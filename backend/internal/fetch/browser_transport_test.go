@@ -358,6 +358,111 @@ func TestPooledBrowserMultiIPFailoverIPv4First(t *testing.T) {
 	if len(dialed) != 2 || dialed[0] != "93.184.216.34:443" || dialed[1] != "93.184.216.35:443" {
 		t.Fatalf("expected IPv4-first failover order [34, 35], got %v", dialed)
 	}
+
+	// Second request must reuse working .35 directly without re-dialing dead .34.
+	dialed = nil
+	resp2, err := client.Do(context.Background(), Request{
+		URL:    "https://WWW.TIKTOK.COM/@i/video/7123456789012345678",
+		Header: http.Header{"Accept": {"text/html"}},
+		Policy: Policy{Purpose: "tiktok-page", AllowedURL: tiktokPageHosts, Timeout: 4 * time.Second, MaxBytes: 1 << 20},
+	})
+	if err != nil || string(resp2.Body) != "recovered" {
+		t.Fatalf("mixed-case second request failed: body=%q err=%v", string(resp2.Body), err)
+	}
+	if len(dialed) != 0 {
+		t.Fatalf("expected mixed-case authority to reuse pooled .35 with 0 new dials, got %v", dialed)
+	}
+}
+
+func TestPooledBrowserCancelDuringColdAndReconnectTLSStall(t *testing.T) {
+	for _, phase := range []string{"cold_tls_stall", "h2_reconnect_tls_stall"} {
+		t.Run(phase, func(t *testing.T) {
+			server, roots := xhsTestServer(t, true, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, "healthy")
+			}), "www.tiktok.com")
+
+			var stallNext atomic.Bool
+			started := make(chan struct{})
+			closed := make(chan struct{})
+			var startedOnce sync.Once
+
+			client := NewWithResolver(resolverFunc(func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+			}))
+			client.tlsRootCAs = roots
+			client.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+				if stallNext.Load() {
+					local, remote := net.Pipe()
+					go func() {
+						defer close(closed)
+						defer remote.Close()
+						_, _ = io.Copy(io.Discard, remote)
+					}()
+					startedOnce.Do(func() { close(started) })
+					return local, nil
+				}
+				return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
+			}
+			client.WithPurposeRules(TikTokPageRule(ProfileChrome150))
+			defer client.CloseIdleConnections()
+
+			req := Request{
+				URL:    "https://www.tiktok.com/@i/video/7123456789012345678",
+				Header: http.Header{"Accept": {"text/html"}},
+				Policy: Policy{Purpose: "tiktok-page", AllowedURL: tiktokPageHosts, Timeout: 2 * time.Second, MaxBytes: 1 << 20},
+			}
+
+			if phase == "h2_reconnect_tls_stall" {
+				// Establish H2 transport in tls-client's cachedTransports, then drop idle sockets
+				// so the next call triggers fhttp/http2's detached dialTLSHTTP2 path.
+				if resp, err := client.Do(context.Background(), req); err != nil || string(resp.Body) != "healthy" {
+					t.Fatalf("warmup request failed: err=%v", err)
+				}
+				client.CloseIdleConnections()
+			}
+
+			stallNext.Store(true)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := client.Do(ctx, req)
+				done <- err
+			}()
+
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("stalled TLS dial did not start")
+			}
+
+			cancelAt := time.Now()
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("expected context.Canceled, got %v", err)
+				}
+				if time.Since(cancelAt) > time.Second {
+					t.Fatalf("pooled cancel stalled for %v (must abort promptly, never 30s)", time.Since(cancelAt))
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("pooled request hung after cancellation (likely 30s H2 redial block)")
+			}
+
+			select {
+			case <-closed:
+			case <-time.After(2 * time.Second):
+				t.Fatal("stalled TLS socket was not closed after cancellation")
+			}
+
+			// Subsequent healthy request recovers cleanly on a fresh pooled client.
+			stallNext.Store(false)
+			if resp, err := client.Do(context.Background(), req); err != nil || string(resp.Body) != "healthy" {
+				t.Fatalf("recovery request after cancel failed: err=%v", err)
+			}
+		})
+	}
 }
 
 func TestBrowserProxyConnectHeadersAndRedaction(t *testing.T) {

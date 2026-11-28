@@ -180,6 +180,132 @@ type browserPoolKey struct {
 type pooledBrowserEntry struct {
 	key    browserPoolKey
 	client tlsclient.HttpClient
+
+	mu      sync.Mutex
+	aborted bool
+	nextID  uint64
+	waiters map[uint64]time.Time
+	conns   map[*trackedPoolConn]struct{}
+}
+
+type trackedPoolConn struct {
+	net.Conn
+	entry     *pooledBrowserEntry
+	closeOnce sync.Once
+}
+
+func (c *trackedPoolConn) Close() error {
+	var err error
+	c.closeOnce.Do(func() {
+		c.entry.untrackConn(c)
+		err = c.Conn.Close()
+	})
+	return err
+}
+
+func (e *pooledBrowserEntry) registerWaiter(dialTimeout time.Duration) (uint64, bool) {
+	if dialTimeout <= 0 || dialTimeout > defaultSingleIPDialTimeout {
+		dialTimeout = defaultSingleIPDialTimeout
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.aborted {
+		return 0, false
+	}
+	if e.waiters == nil {
+		e.waiters = make(map[uint64]time.Time)
+	}
+	e.nextID++
+	id := e.nextID
+	e.waiters[id] = time.Now().Add(dialTimeout)
+	return id, true
+}
+
+func (e *pooledBrowserEntry) unregisterWaiter(id uint64, cancelled bool) bool {
+	e.mu.Lock()
+	delete(e.waiters, id)
+	if !cancelled || len(e.waiters) > 0 || e.aborted {
+		e.mu.Unlock()
+		return false
+	}
+	e.aborted = true
+	conns := make([]*trackedPoolConn, 0, len(e.conns))
+	for conn := range e.conns {
+		conns = append(conns, conn)
+	}
+	e.conns = nil
+	e.mu.Unlock()
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+	return true
+}
+
+func (e *pooledBrowserEntry) dialTimeoutBudget(dialCtx context.Context) time.Duration {
+	if v, ok := dialCtx.Value(dialTimeoutKey{}).(time.Duration); ok && v >= 0 {
+		return v
+	}
+	now := time.Now()
+	e.mu.Lock()
+	var minRem time.Duration
+	first := true
+	for _, dl := range e.waiters {
+		rem := dl.Sub(now)
+		if first || rem < minRem {
+			minRem = rem
+			first = false
+		}
+	}
+	e.mu.Unlock()
+	if first {
+		return defaultSingleIPDialTimeout
+	}
+	if minRem < minMultiIPDialTimeout {
+		return minMultiIPDialTimeout
+	}
+	if minRem > defaultSingleIPDialTimeout {
+		return defaultSingleIPDialTimeout
+	}
+	return minRem
+}
+
+func (e *pooledBrowserEntry) trackConn(raw net.Conn) (net.Conn, error) {
+	tc := &trackedPoolConn{Conn: raw, entry: e}
+	e.mu.Lock()
+	if e.aborted {
+		e.mu.Unlock()
+		_ = raw.Close()
+		return nil, context.Canceled
+	}
+	if e.conns == nil {
+		e.conns = make(map[*trackedPoolConn]struct{})
+	}
+	e.conns[tc] = struct{}{}
+	e.mu.Unlock()
+	return tc, nil
+}
+
+func (e *pooledBrowserEntry) untrackConn(tc *trackedPoolConn) {
+	e.mu.Lock()
+	delete(e.conns, tc)
+	e.mu.Unlock()
+}
+
+func cloneStringBoolMap(in map[string]bool) map[string]bool {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func clonePurposeRule(r PurposeTransportRule) PurposeTransportRule {
+	r.AllowedMethods = cloneStringBoolMap(r.AllowedMethods)
+	r.AllowedHeaders = cloneStringBoolMap(r.AllowedHeaders)
+	return r
 }
 
 var (
@@ -216,7 +342,7 @@ func XiaohongshuPageRule(profile BrowserProfile) PurposeTransportRule {
 		Purpose:           "xiaohongshu-page",
 		Profile:           profile,
 		AllowedHosts:      xhsPageHosts,
-		AllowedHeaders:    anonymousDocAllowedHeaders,
+		AllowedHeaders:    cloneStringBoolMap(anonymousDocAllowedHeaders),
 		HeaderMode:        HeaderModeDocument,
 		AllowHTTPFallback: true,
 		AllowProxy:        false,
@@ -230,7 +356,7 @@ func TikTokPageRule(profile BrowserProfile) PurposeTransportRule {
 		Purpose:        "tiktok-page",
 		Profile:        profile,
 		AllowedHosts:   tiktokPageHosts,
-		AllowedHeaders: anonymousDocAllowedHeaders,
+		AllowedHeaders: cloneStringBoolMap(anonymousDocAllowedHeaders),
 		HeaderMode:     HeaderModeDocument,
 		AllowProxy:     true,
 		MaxTimeout:     15 * time.Second,
@@ -243,7 +369,7 @@ func TikTokShortlinkRule(profile BrowserProfile) PurposeTransportRule {
 		Purpose:        "tiktok-shortlink",
 		Profile:        profile,
 		AllowedHosts:   tiktokShortlinkHosts,
-		AllowedHeaders: anonymousDocAllowedHeaders,
+		AllowedHeaders: cloneStringBoolMap(anonymousDocAllowedHeaders),
 		HeaderMode:     HeaderModeDocument,
 		AllowProxy:     true,
 		MaxTimeout:     10 * time.Second,
@@ -256,7 +382,7 @@ func PinterestResourceRule(profile BrowserProfile) PurposeTransportRule {
 		Purpose:             "pinterest-pin-resource",
 		Profile:             profile,
 		AllowedHosts:        pinterestAPIHosts,
-		AllowedHeaders:      pinterestAPIAllowedHeaders,
+		AllowedHeaders:      cloneStringBoolMap(pinterestAPIAllowedHeaders),
 		HeaderMode:          HeaderModeFetchAPI,
 		DefaultSecFetchSite: "same-origin",
 		AllowProxy:          false,
@@ -270,7 +396,7 @@ func XSyndicationRule(profile BrowserProfile) PurposeTransportRule {
 		Purpose:             "x_syndication_tweet",
 		Profile:             profile,
 		AllowedHosts:        xSyndicationHosts,
-		AllowedHeaders:      xSyndicationAllowedHeaders,
+		AllowedHeaders:      cloneStringBoolMap(xSyndicationAllowedHeaders),
 		HeaderMode:          HeaderModeFetchAPI,
 		DefaultSecFetchSite: "cross-site",
 		AllowProxy:          false,
@@ -303,7 +429,7 @@ func (c *Client) WithPurposeRules(rules ...PurposeTransportRule) *Client {
 		if r.Purpose == "" || !IsBrowserProfile(r.Profile) {
 			continue
 		}
-		table[r.Purpose] = r
+		table[r.Purpose] = clonePurposeRule(r)
 	}
 	if len(table) == 0 {
 		c.transport = c.pooledRoundTrip
@@ -441,6 +567,9 @@ func buildBrowserRequest(req *http.Request, spec BrowserIdentitySpec, rule Purpo
 	if err != nil {
 		return nil, ErrPolicy
 	}
+	if body != nil && req.ContentLength > 0 {
+		out.ContentLength = req.ContentLength
+	}
 	out.Header = make(browserhttp.Header)
 	for key, values := range req.Header {
 		lk := strings.ToLower(key)
@@ -552,7 +681,24 @@ func (c *Client) preferBrowserPooledIP(profile BrowserProfile, maxHeaderBytes in
 	return promoted
 }
 
-func (c *Client) pooledBrowserClient(spec BrowserIdentitySpec, maxHeaderBytes int64, lowerHost, port string, verifiedIP netip.Addr) (tlsclient.HttpClient, error) {
+func (c *Client) evictBrowserEntry(target *pooledBrowserEntry) {
+	if c == nil || target == nil {
+		return
+	}
+	c.browserPoolMu.Lock()
+	var evicted tlsclient.HttpClient
+	if elem, ok := c.browserPool[target.key]; ok && elem.Value.(*pooledBrowserEntry) == target {
+		c.browserPoolLRU.Remove(elem)
+		delete(c.browserPool, target.key)
+		evicted = target.client
+	}
+	c.browserPoolMu.Unlock()
+	if evicted != nil {
+		go evicted.CloseIdleConnections()
+	}
+}
+
+func (c *Client) pooledBrowserEntry(spec BrowserIdentitySpec, maxHeaderBytes int64, lowerHost, port string, verifiedIP netip.Addr) (*pooledBrowserEntry, error) {
 	key := browserPoolKey{
 		profile:        spec.Profile,
 		maxHeaderBytes: maxHeaderBytes,
@@ -566,15 +712,15 @@ func (c *Client) pooledBrowserClient(spec BrowserIdentitySpec, maxHeaderBytes in
 		c.browserPoolLRU = list.New()
 	}
 	if elem, ok := c.browserPool[key]; ok {
+		entry := elem.Value.(*pooledBrowserEntry)
 		c.browserPoolLRU.MoveToFront(elem)
-		cl := elem.Value.(*pooledBrowserEntry).client
 		c.browserPoolMu.Unlock()
 		c.browserPoolHits.Add(1)
-		return cl, nil
+		return entry, nil
 	}
 	c.browserPoolMu.Unlock()
 
-	cl, err := c.newPooledBrowserClient(spec, maxHeaderBytes, lowerHost, port, verifiedIP)
+	entry, err := c.newPooledBrowserEntry(key, spec, maxHeaderBytes, lowerHost, port, verifiedIP)
 	if err != nil {
 		return nil, err
 	}
@@ -582,10 +728,10 @@ func (c *Client) pooledBrowserClient(spec BrowserIdentitySpec, maxHeaderBytes in
 	var evicted []tlsclient.HttpClient
 	c.browserPoolMu.Lock()
 	if elem, ok := c.browserPool[key]; ok {
+		existing := elem.Value.(*pooledBrowserEntry)
 		c.browserPoolLRU.MoveToFront(elem)
-		existing := elem.Value.(*pooledBrowserEntry).client
 		c.browserPoolMu.Unlock()
-		cl.Close()
+		go entry.client.Close()
 		c.browserPoolHits.Add(1)
 		return existing, nil
 	}
@@ -599,25 +745,30 @@ func (c *Client) pooledBrowserClient(spec BrowserIdentitySpec, maxHeaderBytes in
 			break
 		}
 		c.browserPoolLRU.Remove(oldest)
-		entry := oldest.Value.(*pooledBrowserEntry)
-		delete(c.browserPool, entry.key)
-		evicted = append(evicted, entry.client)
+		oldEntry := oldest.Value.(*pooledBrowserEntry)
+		delete(c.browserPool, oldEntry.key)
+		evicted = append(evicted, oldEntry.client)
 	}
-	elem := c.browserPoolLRU.PushFront(&pooledBrowserEntry{key: key, client: cl})
+	elem := c.browserPoolLRU.PushFront(entry)
 	c.browserPool[key] = elem
 	c.browserPoolMu.Unlock()
 
 	c.browserPoolMisses.Add(1)
 	if len(evicted) > 0 {
 		c.browserPoolEvictions.Add(uint64(len(evicted)))
-		for _, old := range evicted {
-			old.CloseIdleConnections()
-		}
+		// Close idle connections asynchronously so an evicted client stalled in
+		// handshake cannot block an unrelated request holding rt.cachedTransportsLck.
+		go func(clients []tlsclient.HttpClient) {
+			for _, old := range clients {
+				old.CloseIdleConnections()
+			}
+		}(evicted)
 	}
-	return cl, nil
+	return entry, nil
 }
 
-func (c *Client) newPooledBrowserClient(spec BrowserIdentitySpec, maxHeaderBytes int64, lowerHost, port string, verifiedIP netip.Addr) (tlsclient.HttpClient, error) {
+func (c *Client) newPooledBrowserEntry(key browserPoolKey, spec BrowserIdentitySpec, maxHeaderBytes int64, lowerHost, port string, verifiedIP netip.Addr) (*pooledBrowserEntry, error) {
+	entry := &pooledBrowserEntry{key: key}
 	pinnedAddr := net.JoinHostPort(verifiedIP.String(), port)
 	dial := c.dialer()
 	dialPinned := func(dialCtx context.Context, network, address string) (net.Conn, error) {
@@ -628,20 +779,17 @@ func (c *Client) newPooledBrowserClient(spec BrowserIdentitySpec, maxHeaderBytes
 		if err != nil || !strings.EqualFold(dialHost, lowerHost) || dialPort != port {
 			return nil, ErrPolicy
 		}
-		timeout := defaultSingleIPDialTimeout
-		if v, ok := dialCtx.Value(dialTimeoutKey{}).(time.Duration); ok && v >= 0 {
-			timeout = v
-		}
+		timeout := entry.dialTimeoutBudget(dialCtx)
 		boundCtx, cancel := context.WithTimeout(dialCtx, timeout)
 		defer cancel()
 		conn, err := dial(boundCtx, "tcp", pinnedAddr)
 		if err != nil {
 			return nil, &pinnedDialError{err: err}
 		}
-		return conn, nil
+		return entry.trackConn(conn)
 	}
 	idleTimeout := browserPooledIdleTimeout
-	return tlsclient.NewHttpClient(
+	cl, err := tlsclient.NewHttpClient(
 		tlsclient.NewNoopLogger(),
 		tlsclient.WithClientProfile(boundedClientProfile(spec.baseTLSProfile, maxHeaderBytes)),
 		tlsclient.WithRandomTLSExtensionOrder(),
@@ -660,6 +808,16 @@ func (c *Client) newPooledBrowserClient(spec BrowserIdentitySpec, maxHeaderBytes
 			ResponseHeaderTimeout:  20 * time.Second,
 		}),
 	)
+	if err != nil {
+		return nil, err
+	}
+	entry.client = cl
+	return entry, nil
+}
+
+type browserDoResult struct {
+	resp *browserhttp.Response
+	err  error
 }
 
 func (c *Client) pooledBrowserRoundTrip(req *http.Request, ips []netip.Addr, policy Policy, rule PurposeTransportRule) (*http.Response, error) {
@@ -686,6 +844,14 @@ func (c *Client) pooledBrowserRoundTrip(req *http.Request, ips []netip.Addr, pol
 	if lowerHost == "" || port != "443" {
 		return nil, ErrPolicy
 	}
+	// Normalize URL authority and Host to lowercase so tls-client's internal
+	// cachedTransports key cannot split on mixed-case hostnames.
+	if lowerAuthority := strings.ToLower(req.URL.Host); req.URL.Host != lowerAuthority || req.Host != strings.ToLower(req.Host) {
+		cloned := req.Clone(req.Context())
+		cloned.URL.Host = lowerAuthority
+		cloned.Host = strings.ToLower(req.Host)
+		req = cloned
+	}
 	orderedIPs := c.preferBrowserPooledIP(spec.Profile, policy.MaxHeaderBytes, lowerHost, port, ips)
 	var lastErr error
 	for i, ip := range orderedIPs {
@@ -707,11 +873,47 @@ func (c *Client) pooledBrowserRoundTrip(req *http.Request, ips []netip.Addr, pol
 		if err != nil {
 			return nil, err
 		}
-		cl, err := c.pooledBrowserClient(spec, policy.MaxHeaderBytes, lowerHost, port, ip)
+		entry, err := c.pooledBrowserEntry(spec, policy.MaxHeaderBytes, lowerHost, port, ip)
 		if err != nil {
 			return nil, err
 		}
-		resp, err := cl.Do(browserReq)
+		waiterID, registered := entry.registerWaiter(dialTimeout)
+		if !registered {
+			c.evictBrowserEntry(entry)
+			entry, err = c.pooledBrowserEntry(spec, policy.MaxHeaderBytes, lowerHost, port, ip)
+			if err != nil {
+				return nil, err
+			}
+			waiterID, registered = entry.registerWaiter(dialTimeout)
+			if !registered {
+				return nil, context.Canceled
+			}
+		}
+
+		resCh := make(chan browserDoResult, 1)
+		go func(cl tlsclient.HttpClient, br *browserhttp.Request) {
+			resp, doErr := cl.Do(br)
+			resCh <- browserDoResult{resp: resp, err: doErr}
+		}(entry.client, browserReq)
+
+		var resp *browserhttp.Response
+		select {
+		case res := <-resCh:
+			entry.unregisterWaiter(waiterID, false)
+			resp, err = res.resp, res.err
+		case <-req.Context().Done():
+			if entry.unregisterWaiter(waiterID, true) {
+				c.evictBrowserEntry(entry)
+				go entry.client.Close()
+			}
+			go func() {
+				if late := <-resCh; late.resp != nil && late.resp.Body != nil {
+					_ = late.resp.Body.Close()
+				}
+			}()
+			return nil, req.Context().Err()
+		}
+
 		if err == nil {
 			return adaptBrowserResponse(req, resp, nil)
 		}
@@ -722,6 +924,8 @@ func (c *Client) pooledBrowserRoundTrip(req *http.Request, ips []netip.Addr, pol
 		if !errors.As(err, &dialErr) {
 			return nil, sanitizeBrowserError(req, err, nil)
 		}
+		// Evict failed-dial entry so subsequent requests promote a working IP.
+		c.evictBrowserEntry(entry)
 		lastErr = sanitizeBrowserError(req, err, nil)
 	}
 	return nil, lastErr

@@ -25,8 +25,9 @@
 | 名称 | 作用 | 是否敏感 |
 | --- | --- | --- |
 | `-listen` | 指定主后端本地回环 HTTP 监听地址与端口 | 否 |
-| `-xhs-page-transport` | 选择小红书分享页与笔记页的 HTTPS 抓取传输实现（`standard` 或 `chrome131`） | 否 |
-| `-tiktok-page-transport` | 选择 TikTok 水合页（`tiktok-page`）的 HTTPS 抓取传输实现（`standard` 或 `chrome131`，默认 `standard`） | 否 |
+| `-xhs-page-transport` | 选择小红书分享页与笔记页的 HTTPS 抓取传输实现（`standard`、`chrome131`、`chrome146` 或 `chrome150`，默认 `standard`） | 否 |
+| `-tiktok-page-transport` | 选择 TikTok 水合页（`tiktok-page`）的 HTTPS 抓取传输实现（`standard`、`chrome131`、`chrome146` 或 `chrome150`，默认 `standard`） | 否 |
+| `-shared-browser-profile` | 为已验证安全的匿名接口目的（`pinterest-pin-resource`、`x_syndication_tweet`）可选启用共享浏览器 TLS+H2 传输画像（`standard`、`chrome131`、`chrome146` 或 `chrome150`，默认 `standard`） | 否 |
 | `-x-tombstone-fallback` | 控制 X 受限推文（墓碑页）的回退行为（直接返回受限错误，或向公开第三方元数据接口查询） | 否 |
 | `-client-identity` | 指定准入控制识别客户端地址的方式（仅接受本地回环直连对端，或校验前置反向代理转发的身份头） | 否 |
 

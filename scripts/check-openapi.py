@@ -549,7 +549,7 @@ def check_openapi_structure(
     require(
         runtime_props["version"].get("type") == "string"
         and runtime_props["shanghai_mode"].get("enum") == ["off", "direct", "pull"]
-        and runtime_props["xhs_transport"].get("enum") == ["standard", "chrome131"],
+        and runtime_props["xhs_transport"].get("enum") == ["standard", "chrome131", "chrome146", "chrome150"],
         "RuntimeConfigSnapshot version/shanghai_mode/xhs_transport schema mismatch",
     )
     for bool_field in EXPECTED_RUNTIME_CONFIG_REQUIRED:

@@ -260,7 +260,7 @@ export function buildRuntimeSwitchRows(stats: StatsSnapshot | null): RuntimeSwit
     flag("shanghai_bilibili", "上海 B 站代理", rt.shanghai_bilibili),
     flag("bilibili_dash", "B 站 DASH 合流", rt.bilibili_dash),
     flag("youtube_helper", "YouTube 客户端助手", rt.youtube_helper),
-    { key: "xhs_transport", label: "小红书传输栈", valueText: rt.xhs_transport || "standard", tone: rt.xhs_transport === "chrome131" ? "accent" : "off" },
+    { key: "xhs_transport", label: "小红书传输栈", valueText: rt.xhs_transport || "standard", tone: rt.xhs_transport && rt.xhs_transport !== "standard" ? "accent" : "off" },
     flag("ytdlp_enabled", "yt-dlp 引擎", rt.ytdlp_enabled),
     flag("ytdlp_generic_enabled", "yt-dlp 通用长尾", rt.ytdlp_generic_enabled),
     flag("tbvideo_pipigx", "皮皮搞笑省流直链", rt.tbvideo_pipigx),

@@ -165,6 +165,9 @@ func (s *gateSession) resolvePublicHostIPs(ctx context.Context, host string) ([]
 }
 
 func (s *gateSession) dialPinnedIPs(ctx context.Context, network string, ips []netip.Addr, port string) (net.Conn, error) {
+	if len(ips) == 0 {
+		return nil, errors.New("no resolved public IPs")
+	}
 	var lastErr error
 	for i, ip := range ips {
 		if err := ctx.Err(); err != nil {
@@ -447,7 +450,9 @@ func (s *gateSession) handleConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "upstream blocked by outbound security policy: "+err.Error(), http.StatusForbidden)
 		return
 	}
-	upstreamConn, err := s.dialPinnedIPs(reqCtx, "tcp", ips, port)
+	dialCtx, dialCancel := context.WithTimeout(reqCtx, s.socketTimeout)
+	upstreamConn, err := s.dialPinnedIPs(dialCtx, "tcp", ips, port)
+	dialCancel()
 	if err != nil {
 		http.Error(w, "upstream connection failed", http.StatusBadGateway)
 		return

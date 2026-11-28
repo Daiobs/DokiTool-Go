@@ -43,10 +43,12 @@ func normalizeShanghaiMode(raw string) string {
 }
 
 func normalizeXHSTransport(raw string) string {
-	if raw == "chrome131" {
-		return "chrome131"
+	switch raw {
+	case "chrome131", "chrome146", "chrome150":
+		return raw
+	default:
+		return "standard"
 	}
-	return "standard"
 }
 
 func normalizeRuntimeConfig(cfg RuntimeConfigSnapshot, shSnap shresolver.StatsSnapshot, hasShSrc bool) RuntimeConfigSnapshot {

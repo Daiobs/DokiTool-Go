@@ -19,7 +19,7 @@
 | **1. 平台协议与会话（Platform Protocol）** | 上游需要怎样的请求链与匿名态？ | 零 Cookie 公开 JSON/HTML、单次即弃匿名访客票据（如头条 `ttwid`）、内存短时匿名访客会话（如微博 `SUB/SUBP`）、302 重定向链、`yt-dlp` / Deno EJS 签名解算 | **服务端自建匿名访客票据 ≠ 窃取用户浏览器登录态**；协议是否需要 `Set-Cookie`/受控 302 决定了它能否在 MV3 浏览器沙箱内运行 |
 | **2. 执行能力形态（Execution Capability）** | 哪套引擎执行取数与规范化？ | 主站原生 Go 适配器（`fast` 池）、主站 `yt-dlp` 受控引擎（`slow` / `generic_slow` 池）、区域拉取 worker、浏览器扩展有限协同（客户端取数 + 服务端 `finalize`） | 取数位置不等于解析代码必须双端复制；优先保持单一规范化真源（`unified-v1`） |
 | **3. 地理区域角色（Geographic Region）** | 请求从哪类逻辑区域发出？ | 公网统一入口所在区域（当前部署为海外主站）、大陆国内取源区域（当前为上海 `pull` 节点）、以及未来按需接入的候选区域（如香港、首尔等） | 逻辑区域角色与具体服务器地名解耦；迁移主站位置与增删内部执行节点属于两类独立运维情景 |
-| **4. 网络出口机制（Network Egress）** | 出站流量如何到达平台上游？ | 本机直连（标准或 `chrome131` TLS 传输层）、出站长轮询内部节点（无公网入站端口）、单平台受控元数据代理（`ProxyProvider`）、未来低优先级可选出口池 | 代理仅允许用于受控元数据页/短链，严禁承载媒体流；`ytengine` 在启用 SSRF 目标策略时禁配通用代理 |
+| **4. 网络出口机制（Network Egress）** | 出站流量如何到达平台上游？ | 本机直连（标准或版本化浏览器 TLS+H2 传输画像：`chrome131`/`chrome146`/`chrome150`）、出站长轮询内部节点（无公网入站端口）、单平台受控元数据代理（`ProxyProvider`）、未来低优先级可选出口池 | 代理仅允许用于受控元数据页/短链，严禁承载媒体流；`ytengine` 在启用 SSRF 目标策略时禁配通用代理 |
 | **5. 媒体源选择与增强（Media Source Selection）** | 如何组织多条候选 CDN 与画质？ | 主站直出、主站与区域节点并行竞速合并（失败自动回退并缩短缓存 TTL）、无签名国内 CDN 镜像确定性前置（如小红书 `xhscdn.com`） | 区域节点属于“增强/优选层”还是“强依赖单点”须显式标注，不把上游未返回的清晰度误判为代码缺陷 |
 | **6. 客户端交付（Client Delivery）** | 最终如何把媒体安全落盘？ | Web 直下（`browser_fetch: "allowed"`）、扩展白名单零 Cookie DNR 直下（`browser_fetch: "blocked"` 或无 CORS 批量）、扩展 Offscreen OPFS 无损合流（`delivery.kind: "mux"`）、Tier-2 非白名单原生下载移交（`chrome.downloads`） | **下载依赖扩展 ≠ 解析也应迁至扩展**；下载决策细化到单条 `source` 与操作级（单项 / 批量 / ZIP / 合流） |
 
@@ -83,7 +83,7 @@ flowchart TB
 | --- | --- | --- | --- | --- | --- |
 | `douyin` | 默认 / `fast` | Go 原生；主站展短链 → 并行国内 `ResolveWork` 与主站 `fetchDetail`；图文/实况主动取消国内调用 | 零 Cookie；MP4 有限 Range 探测 `<= 1 MiB` | `direct` + `browser_fetch: "allowed"`（排除 302 调度器）；国内通道失败回退主站并缩短缓存 TTL 至 `15s` | 需国内出口获取大陆高速无水印源 |
 | `bilibili` | 默认 / `fast` | Go 原生；主站展 `b23.tv` + `view` 选 `cid` → 并行国内 `playurl` 与主站 `playurl`（+可选 DASH）；多 P 按需走 `GET /api/resolve` | 零 Cookie；主站清晰度权威 | 仅 `https://*.bilivideo.com` 标 `allowed`；1080P+ DASH `mux` 由扩展 Offscreen OPFS 合流（DNR `1004` + Akamai 窄规则 `1006–1008`） | `DOKITOOL_SHANGHAI_BILIBILI` / `DOKITOOL_BILIBILI_DASH` 由部署开关控制 |
-| `xiaohongshu` | 默认 / `fast` | Go 原生；支持 `-xhs-page-transport=standard\|chrome131` | 零 Cookie；对 TLS 指纹敏感 | `PreparePublic` 对无签名 `rednotecdn.com` 确定性前置国内 `xhscdn.com` 镜像；`allowed` | 网页直链需含 `xsec_token` |
+| `xiaohongshu` | 默认 / `fast` | Go 原生；支持 `-xhs-page-transport=standard\|chrome131\|chrome146\|chrome150` | 零 Cookie；对 TLS 指纹敏感 | `PreparePublic` 对无签名 `rednotecdn.com` 确定性前置国内 `xhscdn.com` 镜像；`allowed` | 网页直链需含 `xsec_token` |
 | `kuaishou` | 默认 / `fast` | Go 原生；桌面短链与 `m.gifshow.com` 预重写至 `c.kuaishou.com` | 零 Cookie | 已验证 HTTPS `allowed` | 仅公开分享作品 |
 | `toutiao` | 默认 / `fast` | Go 原生 | 单次请求注册即弃匿名 `ttwid` | `*.toutiaovod.com` 无 CORS/附件头，Web 直开另存、扩展直下 | 仅视频 |
 | `weibo` | 默认 / `fast` | Go 原生；`/tv/show` 主走 `POST /tv/api/component` + 可选 `ajax/statuses/show` | 服务端内存 10 分钟 `visitorCookieCache` 持有匿名 `SUB/SUBP` | 全角色统一 `https://*.weibocdn.com` + `browser_fetch: "blocked"`（扩展 DNR `1003`）；Web 屏蔽 `*.sinaimg.cn` 防 ORB | 仅视频；`AGENT-API.md` 排除在 Agent 主批量外；受 Fetch 禁读 `Set-Cookie` 约束不适合零 Cookie 扩展解析 |
