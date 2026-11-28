@@ -1147,4 +1147,41 @@ test('A4-3: shouldPreferAdaptiveExtensionOpfs triggers strictly on >=20MiB + hid
     }),
     false,
   );
+  // HTTP 200 (server ignored Range -> contentRangeExposed undefined) -> false
+  assert.equal(
+    routeProbe.shouldPreferAdaptiveExtensionOpfs({
+      observation: mkObs({ contentRangeExposed: undefined }),
+      sizeBytes: 100 * 1024 * 1024,
+    }),
+    false,
+  );
+});
+
+test('A3/A4-3: HTTP 200 non-Range probe leaves contentRangeExposed undefined so adaptive OPFS does not falsely trigger', async () => {
+  const sources = [
+    { id: 's-200-a', url: 'https://cdn-a.example.test/v.mp4', browser_fetch: 'allowed', size_bytes: 40 * 1024 * 1024 },
+    { id: 's-200-b', url: 'https://cdn-b.example.test/v.mp4', browser_fetch: 'allowed', size_bytes: 40 * 1024 * 1024 },
+  ];
+  const result = await routeProbe.probeAndOrderSources(
+    sources,
+    {},
+    new AbortController().signal,
+    {
+      fetchImpl: async () =>
+        new Response(new Uint8Array(512 * 1024).fill(0x20), {
+          status: 200,
+          headers: { 'content-type': 'video/mp4' },
+        }),
+    },
+  );
+  assert.equal(result.primaryObservation.ok, true);
+  assert.equal(result.primaryObservation.complete, true);
+  assert.equal(result.primaryObservation.contentRangeExposed, undefined);
+  assert.equal(
+    routeProbe.shouldPreferAdaptiveExtensionOpfs({
+      observation: result.primaryObservation,
+      sizeBytes: 40 * 1024 * 1024,
+    }),
+    false,
+  );
 });

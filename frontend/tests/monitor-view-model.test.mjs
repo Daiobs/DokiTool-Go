@@ -434,7 +434,7 @@ test("trend chart normalization, KPI derivations, runtime switches & platform so
 test("B1: TikTok risk and Shanghai detailed telemetry view-models & rolling validation", () => {
   const tkHealthy = vm.buildTikTokRiskViewModel({
     proxy_configured: true,
-    transport_mode: "proxy",
+    transport_mode: "chrome131",
     hydration_ok: 18,
     waf_blocked: 0,
     content_not_found: 2,
@@ -442,19 +442,25 @@ test("B1: TikTok risk and Shanghai detailed telemetry view-models & rolling vali
     play_302_failed: 1,
   });
   assert.equal(tkHealthy.proxyConfigured, true);
+  assert.equal(tkHealthy.transportMode, "chrome131");
+  assert.equal(tkHealthy.transportLabel, "传输栈：chrome131");
+  assert.equal(tkHealthy.transportTone, "ok");
   assert.equal(tkHealthy.statusTone, "ok");
   assert.equal(tkHealthy.hydrationSuccessRateText, "90.0%");
   assert.equal(tkHealthy.play302SuccessRateText, "93.8%");
 
   const tkWafBlocked = vm.buildTikTokRiskViewModel({
     proxy_configured: false,
-    transport_mode: "direct",
+    transport_mode: "standard",
     hydration_ok: 1,
     waf_blocked: 5,
     content_not_found: 0,
     play_302_ok: 0,
     play_302_failed: 2,
   });
+  assert.equal(tkWafBlocked.transportMode, "standard");
+  assert.equal(tkWafBlocked.transportLabel, "传输栈：standard");
+  assert.equal(tkWafBlocked.transportTone, "muted");
   assert.equal(tkWafBlocked.statusTone, "danger");
   assert.equal(tkWafBlocked.wafTone, "danger");
   assert.equal(tkWafBlocked.play302FailTone, "danger");

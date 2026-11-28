@@ -126,10 +126,8 @@ const showShanghaiTelemetryCard = computed(() => {
   return Boolean(
     sh.enabled ||
       (sh.mode && sh.mode !== "off") ||
-      sh.total.hits > 0 ||
-      sh.total.fallbacks > 0 ||
-      sh.total.fallback_reasons ||
-      sh.total.stage_latency_ms,
+      (sh.total?.hits ?? 0) > 0 ||
+      (sh.total?.fallbacks ?? 0) > 0,
   );
 });
 

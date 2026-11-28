@@ -53,7 +53,7 @@ function valueToneTextClass(tone: "ok" | "warn" | "danger" | "muted"): string {
         </span>
         <span
           class="sp-badge mon-yth-variant-badge"
-          :class="vm.proxyConfigured ? 'sp-badge--accent' : 'sp-badge--muted'"
+          :class="vm.transportMode === 'chrome131' ? 'sp-badge--accent' : 'sp-badge--muted'"
           data-testid="tiktok-transport-badge"
         >
           {{ vm.transportLabel }}
@@ -86,10 +86,10 @@ function valueToneTextClass(tone: "ok" | "warn" | "danger" | "muted"): string {
         <span class="mon-yth-item__key">proxy_configured</span>
       </div>
 
-      <div class="mon-yth-item mon-yth-item--ok" data-tiktok-field="transport_mode">
+      <div class="mon-yth-item" :class="`mon-yth-item--${vm.transportTone}`" data-tiktok-field="transport_mode">
         <div class="mon-yth-item__head">
-          <span class="mon-yth-item__label">当前传输模式</span>
-          <span class="mon-yth-pill" :class="vm.proxyConfigured ? 'mon-yth-pill--ok' : 'mon-yth-pill--muted'">
+          <span class="mon-yth-item__label">当前传输栈</span>
+          <span class="mon-yth-pill" :class="`mon-yth-pill--${vm.transportTone}`">
             {{ vm.transportMode }}
           </span>
         </div>

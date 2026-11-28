@@ -926,6 +926,7 @@ export function useMediaDownload({
     savePathLabel: string;
     startStatusText: string;
     selectionKey: string;
+    fallbackOnAllEnqueueErrors?: boolean;
     onBridgeUnavailable?: () => Promise<boolean> | boolean;
   }): Promise<boolean> {
     const {
@@ -1013,8 +1014,8 @@ export function useMediaDownload({
           if (!ownsTask(id, controller)) return false;
           if (
             params.onBridgeUnavailable &&
-            enq.code &&
-            EXTENSION_DIRECT_FALLBACK_CODES.has(enq.code)
+            (params.fallbackOnAllEnqueueErrors ||
+              (enq.code && EXTENSION_DIRECT_FALLBACK_CODES.has(enq.code)))
           ) {
             return await params.onBridgeUnavailable();
           }
@@ -1562,10 +1563,15 @@ export function useMediaDownload({
               ? (target.variant.metadata as { size_bytes?: unknown }).size_bytes
               : undefined;
           const knownSizeBytes =
-            target.source.size_bytes ??
-            (typeof targetMetadataSize === "number" && targetMetadataSize > 0
-              ? targetMetadataSize
-              : undefined);
+            typeof target.source.size_bytes === "number" &&
+            Number.isFinite(target.source.size_bytes) &&
+            target.source.size_bytes > 0
+              ? target.source.size_bytes
+              : typeof targetMetadataSize === "number" &&
+                  Number.isFinite(targetMetadataSize) &&
+                  targetMetadataSize > 0
+                ? targetMetadataSize
+                : undefined;
           if (
             !snapshot.hasClientHelper &&
             hasExternalExtensionRuntime() &&
@@ -1574,10 +1580,14 @@ export function useMediaDownload({
               sizeBytes: knownSizeBytes,
             })
           ) {
-            const adaptiveWhitelistedRoutes = filterWhitelistedExtensionRoutes(
-              target.routes,
-              apiContext,
-            );
+            // Require the probed winning primary URL itself to be extension-whitelisted
+            // so a non-whitelisted winner never delegates a slower/failed backup route.
+            const primaryWhitelisted =
+              filterWhitelistedExtensionRoutes([target.url], apiContext).length >
+              0;
+            const adaptiveWhitelistedRoutes = primaryWhitelisted
+              ? filterWhitelistedExtensionRoutes(target.routes, apiContext)
+              : [];
             if (adaptiveWhitelistedRoutes.length > 0) {
               const bridge = await loadExtensionBridge();
               checkAbort(controller.signal);
@@ -1642,6 +1652,7 @@ export function useMediaDownload({
                   savePathLabel: "保存路径：Chrome 扩展后台加速下载",
                   startStatusText: "单流偏慢，已自动切至扩展 4 路并发加速...",
                   selectionKey: adaptiveSelectionKey,
+                  fallbackOnAllEnqueueErrors: true,
                   onBridgeUnavailable: () => {
                     adaptiveFellBackToWeb = true;
                     return false;

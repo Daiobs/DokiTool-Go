@@ -393,7 +393,9 @@ export function isValidStatsSnapshot(raw: unknown): raw is StatsSnapshot {
   }
 
   if (
-    !isValidOptionalShanghaiTelemetry(raw.shanghai.total) ||
+    (raw.shanghai.total !== undefined &&
+      (!isRecord(raw.shanghai.total) ||
+        !isValidOptionalShanghaiTelemetry(raw.shanghai.total))) ||
     (isRecord(raw.shanghai.by_channel) &&
       (!isValidOptionalShanghaiTelemetry(raw.shanghai.by_channel.anonymous) ||
         !isValidOptionalShanghaiTelemetry(raw.shanghai.by_channel.owner))) ||

@@ -50,11 +50,94 @@ class L3BenchmarkCorpusAndSanitizationTests(unittest.TestCase):
             bm.validate_base_url("https://user:pass@snap.dokitool.com")
 
         self.assertEqual(bm.validate_proxy_url("http://127.0.0.1:8080"), "http://127.0.0.1:8080")
+        self.assertEqual(bm.validate_proxy_url("http://[::1]:8080"), "http://[::1]:8080")
         self.assertIsNone(bm.validate_proxy_url(None))
         with self.assertRaises(bm.BenchmarkError):
             bm.validate_proxy_url("http://user:pass@127.0.0.1:8080")
         with self.assertRaises(bm.BenchmarkError):
             bm.validate_proxy_url("socks5://127.0.0.1:1080")
+        with self.assertRaises(bm.BenchmarkError):
+            bm.validate_proxy_url("http://127.0.0.1:abc")
+        with self.assertRaises(bm.BenchmarkError):
+            bm.validate_proxy_url("http://127.0.0.1:99999")
+        with self.assertRaises(bm.BenchmarkError):
+            bm.main(["--dry-run", "--profile", "proxy"])
+
+    def test_cdn_scheme_redirect_and_mux_extraction_security(self) -> None:
+        import urllib.error
+        import urllib.request
+
+        # Non-HTTP(S) schemes, credentials, loopback, and private suffixes must be rejected
+        for bad in (
+            "file://evil.example/etc/passwd",
+            "ftp://cdn.example.com/v.mp4",
+            "https://user:pass@cdn.example.com/v.mp4",
+            "https://127.0.0.1/v.mp4",
+            "https://internal.lan/v.mp4",
+        ):
+            self.assertEqual(bm.sanitize_cdn_host(bad), "", f"must reject {bad}")
+
+        session = bm.HttpSession(proxy_url=None, timeout_sec=5.0)
+        file_probe = session.probe_cdn_range("file://evil.example/etc/passwd")
+        self.assertFalse(file_probe.ok)
+        self.assertEqual(file_probe.error, "unsafe_or_missing_host")
+
+        # Safe redirect handler strips Authorization cross-origin and blocks unsafe CDN redirect targets
+        api_redir = bm._SafeRedirectHandler(require_public_cdn_host=False)
+        req = urllib.request.Request(
+            "https://snap.dokitool.com/api/parse",
+            headers={"Authorization": "Bearer supersecret123456"},
+        )
+        redirected = api_redir.redirect_request(req, None, 302, "Found", {}, "https://other.example.com/x")
+        self.assertIsNotNone(redirected)
+        self.assertFalse(any(k.lower() == "authorization" for k in redirected.headers))
+
+        cdn_redir = bm._SafeRedirectHandler(require_public_cdn_host=True)
+        cdn_req = urllib.request.Request("https://cdn.example.com/video.mp4")
+        with self.assertRaises(urllib.error.HTTPError):
+            cdn_redir.redirect_request(cdn_req, None, 302, "Found", {}, "http://127.0.0.1:8080/internal")
+        with self.assertRaises(urllib.error.HTTPError):
+            cdn_redir.redirect_request(cdn_req, None, 302, "Found", {}, "file:///etc/passwd")
+
+        # Mux delivery.resources[*].delivery.sources extraction
+        mux_payload = {
+            "data": {
+                "items": [
+                    {
+                        "variants": [
+                            {
+                                "delivery": {
+                                    "kind": "mux",
+                                    "resources": [
+                                        {
+                                            "role": "video",
+                                            "delivery": {
+                                                "kind": "file",
+                                                "sources": [
+                                                    {"url": "https://upos-sz-mirrorcos.bilivideo.com/v.m4s", "browser_fetch": "allowed"}
+                                                ],
+                                            },
+                                        },
+                                        {
+                                            "role": "audio",
+                                            "delivery": {
+                                                "kind": "file",
+                                                "sources": [
+                                                    {"url": "https://upos-sz-mirrorali.bilivideo.com/a.m4s", "browser_fetch": "allowed"}
+                                                ],
+                                            },
+                                        },
+                                    ],
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+        srcs, hosts = bm.extract_candidate_sources(mux_payload)
+        self.assertEqual(len(srcs), 2)
+        self.assertEqual(hosts, ["upos-sz-mirrorcos.bilivideo.com", "upos-sz-mirrorali.bilivideo.com"])
 
     def test_fail_closed_sanitization_blocks_paths_ips_tokens_and_signed_queries(self) -> None:
         clean = json.dumps({"cdn_hosts": ["v26-cold.douyinvod.com"], "code": "OK"})
@@ -63,6 +146,8 @@ class L3BenchmarkCorpusAndSanitizationTests(unittest.TestCase):
         for tainted in (
             "/Users/alice/report.json",
             "/home/ubuntu/report.json",
+            r"C:\Users\alice\report.json",
+            json.dumps({"path": r"C:\Users\alice\report.json"}),
             "file:///tmp/x",
             "127.0.0.1:9999",
             "198.51.100.42",
@@ -136,7 +221,13 @@ class L3BenchmarkCorpusAndSanitizationTests(unittest.TestCase):
                     "",
                 )
 
-            def probe_cdn_range(self, raw_url: str, *, probe_bytes: int = bm.DEFAULT_PROBE_BYTES):
+            def probe_cdn_range(
+                self,
+                raw_url: str,
+                *,
+                probe_bytes: int = bm.DEFAULT_PROBE_BYTES,
+                origin: str = bm.DEFAULT_BASE_URL,
+            ):
                 return bm.CdnProbeMetrics(
                     host=bm.sanitize_cdn_host(raw_url),
                     http_status=206,

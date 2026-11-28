@@ -2723,7 +2723,7 @@ test("B1 MonitorApp.vue: renders TikTokRiskCard and ShanghaiTelemetryCard passiv
   const b1Stats = createRichStatsSnapshot({
     tiktok: {
       proxy_configured: true,
-      transport_mode: "proxy",
+      transport_mode: "chrome131",
       hydration_ok: 24,
       waf_blocked: 2,
       content_not_found: 1,
@@ -2863,12 +2863,12 @@ test("B1 MonitorApp.vue: renders TikTokRiskCard and ShanghaiTelemetryCard passiv
     await mounted.flush();
     assert.equal(fetchCalls, 1, "/monitor must remain passive read-only (single GET /api/stats)");
 
-    // TikTokRiskCard rendered with all fields & WAF banner
+    // TikTokRiskCard rendered with all fields & WAF banner (matching Go DTO transport_mode: chrome131/standard)
     const tkCard = mounted.findByTestId("card-tiktok-risk")[0];
     assert.ok(tkCard, "TikTokRiskCard must render when stats.tiktok is present");
     assert.equal(mounted.findByTestId("tiktok-waf-banner").length, 1);
     const tkText = mounted.textOf(tkCard);
-    assert.match(tkText, /专用代理出口 \(proxy\)/);
+    assert.match(tkText, /传输栈：chrome131/);
     assert.match(tkText, /88\.9%/); // 24 / (24+2+1)
     assert.match(tkText, /91\.7%/); // 22 / (22+2)
 
@@ -2898,5 +2898,65 @@ test("B1 MonitorApp.vue: renders TikTokRiskCard and ShanghaiTelemetryCard passiv
     assertUnlockedReadOnlyAndStrictCsp(mounted, "B1 TikTok + Shanghai telemetry");
   } finally {
     mounted.unmount();
+  }
+
+  // Disabled Shanghai exit (enabled: false, mode: "off", 0 hits/fallbacks) must NOT render card
+  // even when new Go backend populates zero-valued fallback_reasons / stage_latency_ms structs.
+  const disabledShStats = createRichStatsSnapshot({
+    shanghai: {
+      enabled: false,
+      mode: "off",
+      waiting_workers: 0,
+      queued_tasks: 0,
+      pending_tasks: 0,
+      total: {
+        hits: 0,
+        fallbacks: 0,
+        canceled: 0,
+        queue_waits: 0,
+        queue_granted: 0,
+        queue_timeouts: 0,
+        queue_wait_ms_total: 0,
+        queue_wait_ms_max: 0,
+        fallback_reasons: {
+          offline: 0,
+          queue_timeout: 0,
+          worker_timeout: 0,
+          upstream_empty: 0,
+          dns_timeout: 0,
+          validation_failed: 0,
+          quality_mismatch: 0,
+        },
+        stage_latency_ms: {
+          remote_wait: { count: 0, sum_ms: 0, max_ms: 0 },
+          validate: { count: 0, sum_ms: 0, max_ms: 0 },
+          dns_lookup: { count: 0, sum_ms: 0, max_ms: 0 },
+          total: { count: 0, sum_ms: 0, max_ms: 0 },
+        },
+        dns_cache_hits: 0,
+        dns_cache_misses: 0,
+      },
+      by_channel: {
+        anonymous: { hits: 0, fallbacks: 0, canceled: 0, queue_waits: 0, queue_granted: 0, queue_timeouts: 0, queue_wait_ms_total: 0, queue_wait_ms_max: 0 },
+        owner: { hits: 0, fallbacks: 0, canceled: 0, queue_waits: 0, queue_granted: 0, queue_timeouts: 0, queue_wait_ms_total: 0, queue_wait_ms_max: 0 },
+      },
+      by_platform: {
+        douyin: { hits: 0, fallbacks: 0, canceled: 0, queue_waits: 0, queue_granted: 0, queue_timeouts: 0, queue_wait_ms_total: 0, queue_wait_ms_max: 0 },
+        bilibili: { hits: 0, fallbacks: 0, canceled: 0, queue_waits: 0, queue_granted: 0, queue_timeouts: 0, queue_wait_ms_total: 0, queue_wait_ms_max: 0 },
+      },
+    },
+  });
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({ schema_version: "1.0", code: "OK", data: disabledShStats }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  const mountedDisabled = mountSfcTree(MonitorApp);
+  try {
+    await new Promise((r) => setTimeout(r, 25));
+    await mountedDisabled.flush();
+    assert.equal(mountedDisabled.findByTestId("card-shanghai-telemetry").length, 0);
+  } finally {
+    mountedDisabled.unmount();
   }
 });

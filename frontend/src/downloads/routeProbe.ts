@@ -354,6 +354,7 @@ async function probeSingleSource(
   let earlySettled = false;
   const onParentAbort = () => attempt.abort(signal.reason);
   const onEarlySettleAbort = () => {
+    if (attempt.signal.aborted) return;
     earlySettled = true;
     attempt.abort();
   };
@@ -365,6 +366,7 @@ async function probeSingleSource(
     settleSignal.addEventListener("abort", onEarlySettleAbort, { once: true });
   }
   const timer = setTimeout(() => {
+    if (attempt.signal.aborted) return;
     timedOut = true;
     attempt.abort();
   }, timeoutMs);
@@ -394,9 +396,11 @@ async function probeSingleSource(
 
     // Many media CDNs return HTTP 206 with Access-Control-Allow-Origin: * without listing
     // Content-Range in Access-Control-Expose-Headers, so browser CORS filtering hides
-    // Content-Range (null). Record exposure explicitly for downstream capability decisions.
+    // Content-Range (null). Only HTTP 206 carries Content-Range semantics; HTTP 200
+    // (server ignored Range) leaves contentRangeExposed undefined so A4-3 never misclassifies it.
     const contentRange = response.headers.get("content-range");
-    contentRangeExposed = contentRange !== null;
+    contentRangeExposed =
+      response.status === 206 ? contentRange !== null : undefined;
     const validStatus =
       response.status === 206
         ? contentRange === null ||
@@ -474,6 +478,7 @@ async function probeSingleSource(
       bytesPerSecond: (bytesRead * 1000) / elapsedMs,
     };
   } catch {
+    clearTimeout(timer);
     const elapsedMs =
       transferStartedAt !== undefined
         ? Math.max(1, nowFn() - transferStartedAt)
@@ -544,9 +549,13 @@ export async function probeAndOrderSources(
   options: RouteProbeOptions = {},
 ): Promise<RouteProbeResult> {
   throwIfAborted(signal);
+  const rawMaxSources =
+    options.maxSources !== undefined && Number.isFinite(options.maxSources)
+      ? Math.floor(options.maxSources)
+      : ROUTE_PROBE_MAX_SOURCES;
   const maxSources = Math.min(
     ROUTE_PROBE_MAX_SOURCES,
-    Math.max(0, options.maxSources ?? ROUTE_PROBE_MAX_SOURCES),
+    Math.max(0, rawMaxSources),
   );
   const timeoutMs = Math.max(1, options.timeoutMs ?? ROUTE_PROBE_TIMEOUT_MS);
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
@@ -745,9 +754,13 @@ export async function probeFileTarget<
     target.variant.delivery.kind === "file"
       ? (target.variant.delivery.sources ?? [])
       : [];
+  const rawMaxSources =
+    options.maxSources !== undefined && Number.isFinite(options.maxSources)
+      ? Math.floor(options.maxSources)
+      : ROUTE_PROBE_MAX_SOURCES;
   const maxSources = Math.min(
     ROUTE_PROBE_MAX_SOURCES,
-    Math.max(0, options.maxSources ?? ROUTE_PROBE_MAX_SOURCES),
+    Math.max(0, rawMaxSources),
   );
   if (!shouldProbeRoutes(sources, context, maxSources)) return target;
   const metadataSize =

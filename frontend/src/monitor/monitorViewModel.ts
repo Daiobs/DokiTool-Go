@@ -466,6 +466,7 @@ export interface TikTokRiskViewModel {
   proxyConfigured: boolean;
   transportMode: string;
   transportLabel: string;
+  transportTone: TelemetryTone;
   statusLabel: string;
   statusTone: TelemetryTone;
   hydrationOk: number;
@@ -487,14 +488,17 @@ export function buildTikTokRiskViewModel(
   tiktok: TikTokRiskStatsSnapshot,
 ): TikTokRiskViewModel {
   const proxyConfigured = Boolean(tiktok.proxy_configured);
-  const rawMode = typeof tiktok.transport_mode === "string" ? tiktok.transport_mode.trim() : "";
-  const transportMode = rawMode || (proxyConfigured ? "proxy" : "direct");
+  const rawMode =
+    typeof tiktok.transport_mode === "string" ? tiktok.transport_mode.trim() : "";
+  const transportMode = rawMode || "standard";
+  const transportTone: TelemetryTone =
+    transportMode === "chrome131" ? "ok" : "muted";
   const transportLabel =
-    transportMode === "proxy"
-      ? "专用代理出口 (proxy)"
-      : transportMode === "direct"
-        ? "直连出口 (direct)"
-        : `传输模式 (${transportMode})`;
+    transportMode === "chrome131"
+      ? "传输栈：chrome131"
+      : transportMode === "standard"
+        ? "传输栈：standard"
+        : `传输栈：${transportMode}`;
 
   const hydrationOk = safeNonNegInt(tiktok.hydration_ok);
   const wafBlocked = safeNonNegInt(tiktok.waf_blocked);
@@ -546,6 +550,7 @@ export function buildTikTokRiskViewModel(
     proxyConfigured,
     transportMode,
     transportLabel,
+    transportTone,
     statusLabel,
     statusTone,
     hydrationOk,

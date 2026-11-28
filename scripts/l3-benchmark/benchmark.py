@@ -43,13 +43,23 @@ ALLOWED_PROXY_SCHEMES = frozenset({"http", "https"})
 # Fail-closed sanitization rules rejecting local paths, credentials, IPs, and signed query strings.
 FORBIDDEN_OUTPUT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("local-unix-path", re.compile(r"(?:/Users/|/home/|\.gemini/|/brain/)")),
-    ("local-windows-path", re.compile(r"\b[A-Za-z]:\\Users\\")),
+    ("local-windows-path", re.compile(r"\b[A-Za-z]:\\+Users\\+")),
     ("file-uri", re.compile(r"file://", re.IGNORECASE)),
     ("loopback-or-proxy-port", re.compile(r"\b(?:127\.0\.0\.1|localhost):\d{2,5}\b", re.IGNORECASE)),
     ("ipv4-literal", re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")),
     ("bearer-header", re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)),
     ("signed-query-param", re.compile(r"[?&](?:token|sig|signature|ticket|auth_key|x-expires|expires|policy|key)=", re.IGNORECASE)),
     ("private-key", re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")),
+)
+
+UNSAFE_CDN_HOST_SUFFIXES = (
+    ".local",
+    ".localhost",
+    ".localdomain",
+    ".internal",
+    ".lan",
+    ".corp",
+    ".home.arpa",
 )
 
 
@@ -119,11 +129,19 @@ def validate_proxy_url(raw: str | None) -> str | None:
         return None
     value = raw.strip()
     parsed = urllib.parse.urlsplit(value)
-    if parsed.scheme not in ALLOWED_PROXY_SCHEMES or not parsed.hostname or not parsed.port:
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise BenchmarkError("Proxy URL has invalid port") from exc
+    if parsed.scheme not in ALLOWED_PROXY_SCHEMES or not parsed.hostname or port is None:
         raise BenchmarkError("Proxy URL must use http:// or https:// with explicit host and port")
     if parsed.username or parsed.password:
         raise BenchmarkError("Proxy URL must not embed credentials")
-    return f"{parsed.scheme}://{parsed.hostname}:{parsed.port}"
+    if port < 1 or port > 65535:
+        raise BenchmarkError("Proxy URL port out of range")
+    host = parsed.hostname
+    formatted_host = f"[{host}]" if ":" in host else host
+    return f"{parsed.scheme}://{formatted_host}:{port}"
 
 
 def load_corpus(corpus_path: Path) -> list[CorpusScenario]:
@@ -175,12 +193,44 @@ def sanitize_cdn_host(raw_url: str) -> str:
         parsed = urllib.parse.urlsplit(raw_url.strip())
     except ValueError:
         return ""
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host or re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", host) or ":" in host:
+    if parsed.scheme not in {"http", "https"}:
         return ""
-    if host in {"localhost"} or host.endswith(".local"):
+    if parsed.username or parsed.password:
+        return ""
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or "." not in host:
+        return ""
+    if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", host) or ":" in host:
+        return ""
+    if host == "localhost" or any(host.endswith(suffix) for suffix in UNSAFE_CDN_HOST_SUFFIXES):
         return ""
     return host
+
+
+def _collect_delivery_sources(
+    delivery: dict[str, Any],
+    sources: list[dict[str, Any]],
+    hosts: list[str],
+    seen_hosts: set[str],
+) -> None:
+    raw_sources = delivery.get("sources")
+    if isinstance(raw_sources, list):
+        for src in raw_sources:
+            if not isinstance(src, dict) or not isinstance(src.get("url"), str):
+                continue
+            sources.append(src)
+            host = sanitize_cdn_host(src["url"])
+            if host and host not in seen_hosts:
+                seen_hosts.add(host)
+                hosts.append(host)
+    raw_resources = delivery.get("resources")
+    if isinstance(raw_resources, list):
+        for res in raw_resources:
+            if not isinstance(res, dict):
+                continue
+            sub_delivery = res.get("delivery")
+            if isinstance(sub_delivery, dict):
+                _collect_delivery_sources(sub_delivery, sources, hosts, seen_hosts)
 
 
 def extract_candidate_sources(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
@@ -203,18 +253,8 @@ def extract_candidate_sources(payload: dict[str, Any]) -> tuple[list[dict[str, A
             if not isinstance(variant, dict):
                 continue
             delivery = variant.get("delivery")
-            if not isinstance(delivery, dict):
-                continue
-            raw_sources = delivery.get("sources")
-            if isinstance(raw_sources, list):
-                for src in raw_sources:
-                    if not isinstance(src, dict) or not isinstance(src.get("url"), str):
-                        continue
-                    sources.append(src)
-                    host = sanitize_cdn_host(src["url"])
-                    if host and host not in seen_hosts:
-                        seen_hosts.add(host)
-                        hosts.append(host)
+            if isinstance(delivery, dict):
+                _collect_delivery_sources(delivery, sources, hosts, seen_hosts)
     return sources, hosts
 
 
@@ -273,18 +313,74 @@ class PoolPacer:
         return best_idx
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """HTTP(S)-only redirect handler stripping cross-origin Authorization and validating CDN hosts."""
+
+    def __init__(self, *, require_public_cdn_host: bool = False) -> None:
+        super().__init__()
+        self._require_public_cdn_host = require_public_cdn_host
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        parsed_new = urllib.parse.urlsplit(resolved)
+        if parsed_new.scheme not in {"http", "https"} or parsed_new.username or parsed_new.password:
+            raise urllib.error.HTTPError(
+                resolved,
+                code,
+                "Blocked unsafe redirect scheme or credentials",
+                headers,
+                fp,
+            )
+        if self._require_public_cdn_host and not sanitize_cdn_host(resolved):
+            raise urllib.error.HTTPError(
+                resolved,
+                code,
+                "Blocked redirect to unsafe CDN host",
+                headers,
+                fp,
+            )
+        redirected = super().redirect_request(req, fp, code, msg, headers, resolved)
+        if redirected is None:
+            return None
+        parsed_old = urllib.parse.urlsplit(req.full_url)
+        old_origin = (parsed_old.scheme.lower(), parsed_old.netloc.lower())
+        new_origin = (parsed_new.scheme.lower(), parsed_new.netloc.lower())
+        if old_origin != new_origin:
+            for hdr_name in list(redirected.headers.keys()):
+                if hdr_name.lower() == "authorization":
+                    redirected.headers.pop(hdr_name, None)
+            for hdr_name in list(redirected.unredirected_hdrs.keys()):
+                if hdr_name.lower() == "authorization":
+                    redirected.unredirected_hdrs.pop(hdr_name, None)
+        return redirected
+
+
+def _build_http_only_opener(
+    *,
+    proxy_url: str | None,
+    require_public_cdn_host: bool = False,
+) -> urllib.request.OpenerDirector:
+    """Builds an OpenerDirector limited strictly to HTTP(S) (no FileHandler/FTPHandler/DataHandler)."""
+    opener = urllib.request.OpenerDirector()
+    if proxy_url:
+        opener.add_handler(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+    else:
+        opener.add_handler(urllib.request.ProxyHandler({}))
+    opener.add_handler(urllib.request.HTTPHandler())
+    opener.add_handler(urllib.request.HTTPSHandler())
+    opener.add_handler(_SafeRedirectHandler(require_public_cdn_host=require_public_cdn_host))
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    return opener
+
+
 class HttpSession:
-    """Stdlib HTTP client supporting clean direct vs. explicit proxy isolation."""
+    """Stdlib HTTP(S)-only client supporting clean direct vs. explicit proxy isolation."""
 
     def __init__(self, *, proxy_url: str | None, timeout_sec: float) -> None:
         self.proxy_url = proxy_url
         self.timeout_sec = timeout_sec
-        if proxy_url:
-            handler = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
-        else:
-            # Explicit empty proxy map ensures direct mode bypasses ambient env proxies.
-            handler = urllib.request.ProxyHandler({})
-        self._opener = urllib.request.build_opener(handler)
+        self._api_opener = _build_http_only_opener(proxy_url=proxy_url, require_public_cdn_host=False)
+        self._cdn_opener = _build_http_only_opener(proxy_url=proxy_url, require_public_cdn_host=True)
 
     def request_parse(
         self,
@@ -305,7 +401,7 @@ class HttpSession:
         )
         t0 = time.monotonic()
         try:
-            with self._opener.open(req, timeout=self.timeout_sec) as resp:
+            with self._api_opener.open(req, timeout=self.timeout_sec) as resp:
                 raw = resp.read()
                 elapsed_ms = int(round((time.monotonic() - t0) * 1000))
                 headers = {k.lower(): v for k, v in resp.headers.items()}
@@ -325,7 +421,13 @@ class HttpSession:
             elapsed_ms = int(round((time.monotonic() - t0) * 1000))
             return 0, {}, None, elapsed_ms, type(exc).__name__
 
-    def probe_cdn_range(self, raw_url: str, *, probe_bytes: int = DEFAULT_PROBE_BYTES) -> CdnProbeMetrics:
+    def probe_cdn_range(
+        self,
+        raw_url: str,
+        *,
+        probe_bytes: int = DEFAULT_PROBE_BYTES,
+        origin: str = DEFAULT_BASE_URL,
+    ) -> CdnProbeMetrics:
         host = sanitize_cdn_host(raw_url)
         if not host:
             return CdnProbeMetrics(
@@ -343,16 +445,18 @@ class HttpSession:
             method="GET",
             headers={
                 "Range": f"bytes=0-{probe_bytes - 1}",
+                "Origin": origin,
                 "User-Agent": "DokiTool-L3-Benchmark/1.0",
             },
         )
         t0 = time.monotonic()
         try:
-            with self._opener.open(req, timeout=self.timeout_sec) as resp:
+            with self._cdn_opener.open(req, timeout=self.timeout_sec) as resp:
+                final_host = sanitize_cdn_host(resp.geturl()) or host
                 headers = {k.lower(): v for k, v in resp.headers.items()}
                 expose = headers.get("access-control-expose-headers", "").lower()
                 exposed_tokens = {tok.strip() for tok in expose.split(",") if tok.strip()}
-                content_range_exposed = (
+                content_range_exposed = int(resp.status) == 206 and (
                     "content-range" in exposed_tokens or "*" in exposed_tokens
                 )
                 read_t0 = time.monotonic()
@@ -362,7 +466,7 @@ class HttpSession:
                 ok = int(resp.status) in {200, 206} and bytes_read > 0
                 bps = int(round((bytes_read * 1000.0) / elapsed_ms)) if ok else 0
                 return CdnProbeMetrics(
-                    host=host,
+                    host=final_host,
                     http_status=int(resp.status),
                     ok=ok,
                     bytes_read=bytes_read,
@@ -464,7 +568,10 @@ def run_benchmark(
                         ),
                         sources[0],
                     )
-                    cdn_probe = session.probe_cdn_range(str(probe_candidate["url"]))
+                    cdn_probe = session.probe_cdn_range(
+                        str(probe_candidate["url"]),
+                        origin=base_url,
+                    )
 
                 round_results.append(
                     ScenarioRoundResult(
@@ -580,6 +687,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     base_url = validate_base_url(args.base_url)
     proxy_url = validate_proxy_url(args.proxy_url)
+    if args.profile in {"proxy", "dual"} and not proxy_url:
+        raise BenchmarkError(f"--profile {args.profile} requires --proxy-url")
     scenarios = load_corpus(args.corpus)
     if args.platforms.strip():
         wanted = {p.strip().lower() for p in args.platforms.split(",") if p.strip()}
