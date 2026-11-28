@@ -82,6 +82,76 @@ class L3BenchmarkCorpusAndSanitizationTests(unittest.TestCase):
         self.assertFalse(file_probe.ok)
         self.assertEqual(file_probe.error, "unsafe_or_missing_host")
 
+        # Verify HTTP(S)-only opener registers HTTPErrorProcessor & UnknownHandler while excluding File/FTP/Data handlers
+        for opener in (session._api_opener, session._cdn_opener):
+            handler_types = {type(h) for h in opener.handlers}
+            self.assertIn(urllib.request.HTTPErrorProcessor, handler_types)
+            self.assertIn(urllib.request.UnknownHandler, handler_types)
+            self.assertIn(urllib.request.HTTPDefaultErrorHandler, handler_types)
+            self.assertIn(bm._SafeRedirectHandler, handler_types)
+            self.assertNotIn(urllib.request.FileHandler, handler_types)
+            self.assertNotIn(urllib.request.FTPHandler, handler_types)
+            self.assertNotIn(urllib.request.DataHandler, handler_types)
+            self.assertTrue(
+                any(isinstance(h, urllib.request.HTTPErrorProcessor) for h in opener.process_response.get("http", ()))
+            )
+            self.assertTrue(
+                any(isinstance(h, urllib.request.HTTPErrorProcessor) for h in opener.process_response.get("https", ()))
+            )
+            with self.assertRaises(urllib.error.URLError):
+                opener.open(urllib.request.Request("file:///etc/passwd"))
+
+        # Runtime check against loopback HTTP server: 403 HTML raises HTTPError (not JSONDecodeError),
+        # and 302 redirect invokes _SafeRedirectHandler end-to-end.
+        import http.server
+        import threading
+
+        visited_paths: list[str] = []
+
+        class _TestHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                visited_paths.append(self.path)
+                if "case-403" in self.path:
+                    self.send_response(403)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(b"<html>Forbidden</html>")
+                elif "case-302" in self.path:
+                    self.send_response(302)
+                    self.send_header("Location", "/final-ok")
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"code":"OK","data":{"items":[]}}')
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _TestHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_port}"
+            st403, _h403, body403, _ms403, err403 = session.request_parse(
+                base_url=base, target_url="https://example.com/case-403", bearer_token=None
+            )
+            self.assertEqual(st403, 403)
+            self.assertIsNone(body403)
+            self.assertEqual(err403, "HTTP 403")
+
+            st302, _h302, body302, _ms302, err302 = session.request_parse(
+                base_url=base, target_url="https://example.com/case-302", bearer_token=None
+            )
+            self.assertEqual(st302, 200)
+            self.assertEqual((body302 or {}).get("code"), "OK")
+            self.assertEqual(err302, "")
+            self.assertIn("/final-ok", visited_paths)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
         # Safe redirect handler strips Authorization cross-origin and blocks unsafe CDN redirect targets
         api_redir = bm._SafeRedirectHandler(require_public_cdn_host=False)
         req = urllib.request.Request(

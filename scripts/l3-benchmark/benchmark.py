@@ -362,6 +362,7 @@ def _build_http_only_opener(
 ) -> urllib.request.OpenerDirector:
     """Builds an OpenerDirector limited strictly to HTTP(S) (no FileHandler/FTPHandler/DataHandler)."""
     opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.UnknownHandler())
     if proxy_url:
         opener.add_handler(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
     else:
@@ -370,6 +371,7 @@ def _build_http_only_opener(
     opener.add_handler(urllib.request.HTTPSHandler())
     opener.add_handler(_SafeRedirectHandler(require_public_cdn_host=require_public_cdn_host))
     opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
     return opener
 
 
@@ -530,6 +532,12 @@ def run_benchmark(
     effective_pacer = pacer or PoolPacer()
     make_session = session_factory or (lambda p, t: HttpSession(proxy_url=p, timeout_sec=t))
 
+    parsed_base = urllib.parse.urlsplit(base_url)
+    origin_header = (
+        f"{parsed_base.scheme}://{parsed_base.netloc}"
+        if parsed_base.scheme and parsed_base.netloc
+        else base_url
+    )
     started_at = datetime.now(timezone.utc).isoformat()
     results: list[ScenarioRoundResult] = []
     canonical_order = {sc.scenario_id: idx for idx, sc in enumerate(scenarios)}
@@ -570,7 +578,7 @@ def run_benchmark(
                     )
                     cdn_probe = session.probe_cdn_range(
                         str(probe_candidate["url"]),
-                        origin=base_url,
+                        origin=origin_header,
                     )
 
                 round_results.append(
