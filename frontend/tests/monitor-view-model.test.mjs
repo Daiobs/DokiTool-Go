@@ -496,6 +496,45 @@ test("B1: TikTok risk and Shanghai detailed telemetry view-models & rolling vali
   assert.equal(tkWafBlocked.statusTone, "danger");
   assert.equal(tkWafBlocked.wafTone, "danger");
   assert.equal(tkWafBlocked.play302FailTone, "danger");
+  assert.equal(tkWafBlocked.hasFinalizeTelemetry, false);
+  assert.equal(tkWafBlocked.finalizeTotal, 0);
+  assert.equal(tkWafBlocked.finalizeSuccessRateText, "—");
+
+  const tkRouteCOnly = vm.buildTikTokRiskViewModel({
+    proxy_configured: false,
+    transport_mode: "chrome150",
+    hydration_ok: 0,
+    waf_blocked: 0,
+    content_not_found: 0,
+    play_302_ok: 0,
+    play_302_failed: 0,
+    finalize_ok: 9,
+    finalize_failed: 1,
+  });
+  assert.equal(tkRouteCOnly.hasFinalizeTelemetry, true);
+  assert.equal(tkRouteCOnly.finalizeOk, 9);
+  assert.equal(tkRouteCOnly.finalizeFailed, 1);
+  assert.equal(tkRouteCOnly.finalizeTotal, 10);
+  assert.equal(tkRouteCOnly.finalizeSuccessRateText, "90.0%");
+  assert.equal(tkRouteCOnly.finalizeRateTone, "ok");
+  assert.equal(tkRouteCOnly.finalizeFailTone, "warn");
+  assert.equal(tkRouteCOnly.statusLabel, "扩展协作正常");
+  assert.equal(tkRouteCOnly.statusTone, "ok");
+
+  const tkRouteCFailOnly = vm.buildTikTokRiskViewModel({
+    proxy_configured: false,
+    transport_mode: "standard",
+    hydration_ok: 0,
+    waf_blocked: 0,
+    content_not_found: 0,
+    play_302_ok: 0,
+    play_302_failed: 0,
+    finalize_ok: 0,
+    finalize_failed: 3,
+  });
+  assert.equal(tkRouteCFailOnly.finalizeFailTone, "danger");
+  assert.equal(tkRouteCFailOnly.statusLabel, "存在风控/降级");
+  assert.equal(tkRouteCFailOnly.statusTone, "warn");
 
   const shDetailed = {
     enabled: true,

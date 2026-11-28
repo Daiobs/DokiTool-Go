@@ -256,6 +256,9 @@ def cdn_headers_for_url(url: str, byte_offset: int = 0, byte_end: int | None = N
     # Bilibili media CDNs (incl. narrow Akamai UPOS nodes) require Referer: https://www.bilibili.com/ (without Cookie).
     elif security.is_bilibili_media_host(url):
         headers["Referer"] = "https://www.bilibili.com/"
+    # Cookie-free TikTok media CDNs (aligned with Extension DNR Rule 1009) accept Referer: https://www.tiktok.com/ without Cookie.
+    elif security.is_tiktok_media_host(url):
+        headers["Referer"] = "https://www.tiktok.com/"
     if byte_end is not None:
         headers["Range"] = f"bytes={byte_offset}-{byte_end}"
     elif byte_offset > 0:

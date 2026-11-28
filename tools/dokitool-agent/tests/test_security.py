@@ -205,6 +205,58 @@ class SecurityTests(unittest.TestCase):
             headers = security.build_media_headers(url)
             self.assertNotIn("Referer", headers, msg=url)
 
+    def test_narrow_tiktok_referer_policy(self) -> None:
+        import importlib.util
+        batch_path = AGENT_DIR.parent.parent / "examples" / "agent_batch_download.py"
+        spec = importlib.util.spec_from_file_location("agent_batch_download_tiktok_ref", batch_path)
+        assert spec and spec.loader
+        batch_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(batch_mod)
+
+        tiktok_urls = [
+            "https://v16-web-newkey.tiktokcdn.com/abc/video/tos/useast2a/1080.mp4",
+            "https://v16m-default.tiktokcdn-us.com/abc/video/tos/useast5/1080.mp4?x-expires=1800000000",
+            "https://v19-web-newkey.tiktokcdn-eu.com/abc/video/tos/no1a/720.mp4",
+            "https://v16-cold.tiktokv.com/abc/video/tos/alisg/540.mp4",
+            "https://p16-common-sign.tiktokcdn-us.com:443/tos-useast5/cover.jpeg",
+        ]
+        for url in tiktok_urls:
+            self.assertTrue(security.is_tiktok_media_host(url), msg=url)
+            headers = security.build_media_headers(
+                url,
+                extra_headers={"Cookie": "tt_chain_token=secret", "Authorization": "Bearer X", "Referer": "https://evil.example/"},
+            )
+            self.assertEqual(headers.get("Referer"), "https://www.tiktok.com/", msg=url)
+            self.assertNotIn("Cookie", headers)
+            self.assertNotIn("Authorization", headers)
+            batch_headers = batch_mod.cdn_headers_for_url(url)
+            self.assertEqual(batch_headers.get("Referer"), "https://www.tiktok.com/", msg=url)
+            self.assertNotIn("Cookie", batch_headers)
+
+        rejected_urls = [
+            "http://v16-web-newkey.tiktokcdn.com/video/tos/1080.mp4",
+            "https://v16-web-newkey.tiktokcdn.com:8443/video/tos/1080.mp4",
+            "https://tiktokcdn.com/video/tos/1080.mp4",
+            "https://tiktokv.com/video/tos/1080.mp4",
+            "https://www.tiktok.com/aweme/v1/play/?video_id=123",
+            "https://v16-webapp-prime.tiktok.com/video/tos/useast2a/1080.mp4",
+            "https://evil-tiktokcdn.com/video.mp4",
+            "https://tiktokcdn.com.evil.example/video.mp4",
+            "https://..tiktokcdn.com/video.mp4",
+            "https://_bad.tiktokcdn.com/video.mp4",
+            "https://v16-web-newkey.tiktokcdn.com/video.mp4?tk=tt_chain_token",
+            "https://v16-web-newkey.tiktokcdn.com/video.mp4?a=1;tk=tt_chain_token",
+            "https://v16-web-newkey.tiktokcdn.com/video.mp4?TK=TT_CHAIN_TOKEN",
+            "https://v16-web-newkey.tiktokcdn.com/video.mp4?%74%6b=tt%5fchain%5ftoken",
+            "https://user:pass@v16-web-newkey.tiktokcdn.com/video.mp4",
+        ]
+        for url in rejected_urls:
+            self.assertFalse(security.is_tiktok_media_host(url), msg=url)
+            headers = security.build_media_headers(url)
+            self.assertNotIn("Referer", headers, msg=url)
+            batch_headers = batch_mod.cdn_headers_for_url(url)
+            self.assertNotIn("Referer", batch_headers, msg=url)
+
     def test_zero_cookie_and_redirect_revalidation_and_size_caps(self) -> None:
         _CookieAndRedirectHandler.recorded_cookies = []
         _CookieAndRedirectHandler.recorded_referers = []

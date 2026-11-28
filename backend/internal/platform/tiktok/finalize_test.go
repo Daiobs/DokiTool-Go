@@ -513,3 +513,46 @@ func TestFinalizeUntrustedInputSecurityAndErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestFinalizeTelemetryCountersIsolatedFromServerStats(t *testing.T) {
+	now := int64(1795700000)
+	expHex := fmt.Sprintf("%08x", now+21600)
+	p := New(&stubExecutor{}).WithClock(func() time.Time { return time.Unix(now, 0) })
+
+	videoDetail := extractFixtureVideoDetailRaw(t, "video_post.html")
+	okBody, err := json.Marshal(map[string]any{
+		"source_url":   "https://www.tiktok.com/@i/video/7345678901234567890",
+		"video_detail": videoDetail,
+		"resolved_tiers": []map[string]string{{
+			"play_url":   "https://www.tiktok.com/aweme/v1/play/?video_id=tier_1080_hevc",
+			"direct_url": fmt.Sprintf("https://v16-web-newkey.tiktokcdn.com/fedcba9876543210fedcba9876543210/%s/video/tos/useast2a/1080.mp4", expHex),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, status := p.Finalize(context.Background(), okBody, false)
+	if status != http.StatusOK || unified.Str(payload["code"]) != "OK" {
+		t.Fatalf("expected OK finalize, got status=%d payload=%+v", status, payload)
+	}
+
+	// Bad payload and canceled context must both increment FinalizeFailed.
+	_, badStatus := p.Finalize(context.Background(), []byte(`{"bad":true}`), false)
+	if badStatus != http.StatusBadRequest {
+		t.Fatalf("bad finalize status = %d, want 400", badStatus)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, timeoutStatus := p.Finalize(canceledCtx, okBody, false)
+	if timeoutStatus != http.StatusGatewayTimeout {
+		t.Fatalf("canceled finalize status = %d, want 504", timeoutStatus)
+	}
+
+	snap := p.TikTokRiskStatsSnapshot()
+	if snap.FinalizeOK != 1 || snap.FinalizeFailed != 2 {
+		t.Fatalf("finalize telemetry = (ok=%d, failed=%d), want (1, 2)", snap.FinalizeOK, snap.FinalizeFailed)
+	}
+	if snap.HydrationOK != 0 || snap.WAFBlocked != 0 || snap.ContentNotFound != 0 || snap.Play302OK != 0 || snap.Play302Failed != 0 {
+		t.Fatalf("server parse/WAF/302 counters polluted by Finalize: %+v", snap)
+	}
+}

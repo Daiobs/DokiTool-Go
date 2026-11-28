@@ -53,6 +53,8 @@ type Parser struct {
 	contentNotFound atomic.Uint64
 	play302OK       atomic.Uint64
 	play302Failed   atomic.Uint64
+	finalizeOK      atomic.Uint64
+	finalizeFailed  atomic.Uint64
 }
 
 // New constructs a TikTok parser with bounded shortlink caching (2048 entries, 1h TTL)
@@ -136,6 +138,8 @@ func (p *Parser) TikTokRiskStatsSnapshot() telemetry.TikTokRiskStats {
 		ContentNotFound: p.contentNotFound.Load(),
 		Play302OK:       p.play302OK.Load(),
 		Play302Failed:   p.play302Failed.Load(),
+		FinalizeOK:      p.finalizeOK.Load(),
+		FinalizeFailed:  p.finalizeFailed.Load(),
 	}
 }
 

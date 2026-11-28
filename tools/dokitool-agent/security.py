@@ -259,11 +259,73 @@ def is_bilibili_media_host(url: str) -> bool:
     return False
 
 
+_TIKTOK_MEDIA_SUFFIXES = (
+    ".tiktokcdn.com",
+    ".tiktokcdn-us.com",
+    ".tiktokcdn-eu.com",
+    ".tiktokv.com",
+)
+
+
+def _has_tiktok_chain_token(raw_query: str) -> bool:
+    """Detect cookie-bound tk=tt_chain_token query params across '&'/';' and percent-escapes."""
+    if not raw_query:
+        return False
+    for pair in re.split(r"[&;]", raw_query):
+        if "=" not in pair:
+            continue
+        raw_key, raw_val = pair.split("=", 1)
+        key = urllib.parse.unquote_plus(raw_key).strip().lower()
+        if key != "tk":
+            continue
+        val = urllib.parse.unquote_plus(raw_val).strip().lower()
+        if val == "tt_chain_token":
+            return True
+    return False
+
+
+def is_tiktok_media_host(url: str) -> bool:
+    """Narrow zero-Cookie TikTok CDN matcher aligned with backend AllowedMediaURL & Extension DNR Rule 1009.
+
+    Matches strict HTTPS subdomains on standard port 443 under .tiktokcdn.com,
+    .tiktokcdn-us.com, .tiktokcdn-eu.com, and .tiktokv.com; explicitly rejects
+    *-webapp-prime.tiktok.com, *.tiktok.com, IP literals, invalid DNS labels,
+    and cookie-bound tk=tt_chain_token URLs.
+    """
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https" or parsed.username is not None or parsed.password is not None:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host or _parse_ip(host) is not None:
+        return False
+    labels = host.split(".")
+    if len(labels) < 3 or not all(_DNS_LABEL_RE.match(lbl) for lbl in labels):
+        return False
+    if host == "tiktok.com" or host.endswith(".tiktok.com"):
+        return False
+    if not any(host.endswith(suffix) and len(host) > len(suffix) for suffix in _TIKTOK_MEDIA_SUFFIXES):
+        return False
+    if _has_tiktok_chain_token(parsed.query):
+        return False
+    return True
+
+
 def build_media_headers(url: str, *, extra_headers: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Build zero-Cookie CDN headers with narrow Bilibili Referer only."""
+    """Build zero-Cookie CDN headers with narrow Bilibili / TikTok Referer only."""
     headers = {"User-Agent": DEFAULT_USER_AGENT, "Accept": "*/*"}
     if is_bilibili_media_host(url):
         headers["Referer"] = "https://www.bilibili.com/"
+    elif is_tiktok_media_host(url):
+        headers["Referer"] = "https://www.tiktok.com/"
     for key, value in (extra_headers or {}).items():
         if key.lower().strip() not in ("cookie", "authorization", "proxy-authorization", "referer"):
             headers[key] = value

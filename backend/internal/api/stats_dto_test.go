@@ -38,6 +38,8 @@ func TestStatsDTOJSONWireEquivalenceWithSubsystemSnapshots(t *testing.T) {
 		ContentNotFound: 2,
 		Play302OK:       40,
 		Play302Failed:   1,
+		FinalizeOK:      9,
+		FinalizeFailed:  2,
 	}
 	assertJSONEqual(t, "TikTokRiskStats", ttIn, toAPITikTokRiskStats(ttIn))
 

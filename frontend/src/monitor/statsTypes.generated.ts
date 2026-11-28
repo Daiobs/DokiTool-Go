@@ -182,6 +182,8 @@ export interface TikTokRiskStatsSnapshot {
   content_not_found: number;
   play_302_ok: number;
   play_302_failed: number;
+  finalize_ok?: number;
+  finalize_failed?: number;
 }
 
 export interface CircuitBreakerPlatformSnapshot {

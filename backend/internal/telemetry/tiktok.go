@@ -10,4 +10,6 @@ type TikTokRiskStats struct {
 	ContentNotFound uint64 `json:"content_not_found"`
 	Play302OK       uint64 `json:"play_302_ok"`
 	Play302Failed   uint64 `json:"play_302_failed"`
+	FinalizeOK      uint64 `json:"finalize_ok"`
+	FinalizeFailed  uint64 `json:"finalize_failed"`
 }

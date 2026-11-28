@@ -113,7 +113,9 @@ export function isValidTikTokRiskStats(
     isNonNegFiniteNum(raw.waf_blocked) &&
     isNonNegFiniteNum(raw.content_not_found) &&
     isNonNegFiniteNum(raw.play_302_ok) &&
-    isNonNegFiniteNum(raw.play_302_failed)
+    isNonNegFiniteNum(raw.play_302_failed) &&
+    (raw.finalize_ok === undefined || isNonNegFiniteNum(raw.finalize_ok)) &&
+    (raw.finalize_failed === undefined || isNonNegFiniteNum(raw.finalize_failed))
   );
 }
 
