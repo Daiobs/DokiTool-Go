@@ -25,6 +25,7 @@ import {
   appendCanonicalQualitySuffix,
   buildCanonicalArchiveStem,
   isPlaceholderPartTitle,
+  platformUsesTbvideo,
   resolveAdaptiveQualityFilenameTag,
 } from "../core/media";
 import { buildSafeDownloadPath } from "./filenameSanitizer";
@@ -673,7 +674,7 @@ export function buildChecklistZipEnqueueItem(params: {
     params;
 
   if (
-    (media.platform === "pipigx" || media.platform === "zuiyou") &&
+    platformUsesTbvideo(media.platform) &&
     entries.some((e) => e.item.type === "video")
   ) {
     return {

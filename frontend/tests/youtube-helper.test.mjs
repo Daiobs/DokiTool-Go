@@ -7,9 +7,11 @@ import { renderToString } from "vue/server-renderer";
 
 import {
   DEFAULT_MUX_AUDIO_CHUNK_BYTES,
+  DEFAULT_MUX_AUDIO_CONCURRENCY,
   DEFAULT_MUX_CHUNK_BYTES,
   DEFAULT_MUX_INITIAL_CHUNK_BYTES,
   DEFAULT_MUX_PROGRESS_THROTTLE_MS,
+  DEFAULT_MUX_VIDEO_CONCURRENCY,
   DEFAULT_OPFS_CLEANUP_DELAY_MS,
   MAX_OPFS_CLEANUP_DELAY_MS,
   MIN_YOUTUBE_HELPER_VERSION,
@@ -3655,5 +3657,326 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
     } finally {
       unmount();
     }
+  });
+
+  test("A4-1: youtube_mux maintains 3/2 concurrent prefetch past chunk 4 without LRU thrashing, preserves chunk geometry, retries failing chunks, and aborts cleanly on cancel", async () => {
+    // Preserve original chunk geometry invariants (A4-1 scope boundary).
+    assert.equal(DEFAULT_MUX_CHUNK_BYTES, 2 * 1024 * 1024);
+    assert.equal(DEFAULT_MUX_AUDIO_CHUNK_BYTES, 1 * 1024 * 1024);
+    assert.equal(DEFAULT_MUX_INITIAL_CHUNK_BYTES, 512 * 1024);
+    assert.equal(DEFAULT_MUX_VIDEO_CONCURRENCY, 3);
+    assert.equal(DEFAULT_MUX_AUDIO_CONCURRENCY, 2);
+
+    // Synthesize a multi-megabyte valid MP4 video (~6.4 MiB) + M4A audio (~2.6 MiB)
+    // so Mediabunny issues >= 12 sequential CustomSource.read() calls past chunk 4.
+    const avcC = new Uint8Array([
+      1, 0x42, 0xc0, 0x1e, 0xff, 0xe1, 0x00, 0x09, 0x67, 0x42, 0xc0, 0x1e, 0xd9,
+      0x03, 0xc8, 0x40, 0x00, 0x01, 0x00, 0x04, 0x68, 0xcb, 0x83, 0xcb,
+    ]);
+    const bigVideoTarget = new mediabunny.BufferTarget();
+    const bigVideoOut = new mediabunny.Output({
+      format: new mediabunny.Mp4OutputFormat({ fastStart: "in-memory" }),
+      target: bigVideoTarget,
+    });
+    const bigVideoSrc = new mediabunny.EncodedVideoPacketSource("avc");
+    bigVideoOut.addVideoTrack(bigVideoSrc);
+    await bigVideoOut.start();
+    const vFrame = new Uint8Array(40 * 1024);
+    new DataView(vFrame.buffer).setUint32(0, vFrame.byteLength - 4);
+    for (let i = 0; i < 160; i++) {
+      vFrame[4] = i % 30 === 0 ? 0x65 : 0x41;
+      await bigVideoSrc.add(
+        new mediabunny.EncodedPacket(vFrame.slice(), i % 30 === 0 ? "key" : "delta", i * 0.04, 0.04),
+        i === 0
+          ? {
+              decoderConfig: {
+                codec: "avc1.42c01e",
+                codedWidth: 640,
+                codedHeight: 360,
+                description: avcC,
+              },
+            }
+          : undefined,
+      );
+    }
+    bigVideoSrc.close();
+    await bigVideoOut.finalize();
+
+    const bigAudioTarget = new mediabunny.BufferTarget();
+    const bigAudioOut = new mediabunny.Output({
+      format: new mediabunny.Mp4OutputFormat({ fastStart: "in-memory" }),
+      target: bigAudioTarget,
+    });
+    const bigAudioSrc = new mediabunny.EncodedAudioPacketSource("aac");
+    bigAudioOut.addAudioTrack(bigAudioSrc);
+    await bigAudioOut.start();
+    const aFrame = new Uint8Array(16 * 1024);
+    aFrame.fill(0x21);
+    for (let i = 0; i < 160; i++) {
+      await bigAudioSrc.add(
+        new mediabunny.EncodedPacket(aFrame.slice(), "key", i * 0.04, 0.04),
+        i === 0
+          ? {
+              decoderConfig: {
+                codec: "mp4a.40.2",
+                sampleRate: 48000,
+                numberOfChannels: 2,
+                description: new Uint8Array([0x11, 0x90]),
+              },
+            }
+          : undefined,
+      );
+    }
+    bigAudioSrc.close();
+    await bigAudioOut.finalize();
+
+    const fixtures = {
+      mp4VideoBytes: new Uint8Array(bigVideoTarget.buffer),
+      m4aAudioBytes: new Uint8Array(bigAudioTarget.buffer),
+    };
+    const makeSampleUrl = (itag, clen) =>
+      `https://rr1---sn-a41.googlevideo.com/videoplayback?itag=${itag}&clen=${clen}`;
+    const mp4VideoUrl = makeSampleUrl(137, fixtures.mp4VideoBytes.byteLength);
+    const m4aAudioUrl = makeSampleUrl(140, fixtures.m4aAudioBytes.byteLength);
+
+    // 256 KiB initial + 512 KiB video chunks (~14 chunks) and 256 KiB audio chunks (~11 chunks).
+    const testInitialChunk = 256 * 1024;
+    const testVideoChunk = 512 * 1024;
+    const testAudioChunk = 256 * 1024;
+
+    const runTimedMux = async ({
+      videoConcurrency,
+      audioConcurrency,
+      failVideoChunkIdx = -1,
+      cancelAfterVideoChunkIdx = -1,
+      onAbortCount = null,
+    }) => {
+      const eventTarget = new EventTarget();
+      let savedBuffer = null;
+      const inFlightByTrack = { video: 0, audio: 0 };
+      const maxInFlight = { video: 0, audio: 0 };
+      const maxPostChunk4InFlight = { video: 0, audio: 0 };
+      const requestCountsByRange = { video: new Map(), audio: new Map() };
+      const timers = new Set();
+      let abortedHandleCount = 0;
+      let injectedFailureDone = false;
+      let cancelSent = false;
+      const cancelController = new AbortController();
+
+      const chunkIdxForRange = (track, range) => {
+        const start = Number(String(range).split("-")[0]);
+        if (start < testInitialChunk) return 0;
+        const span = track === "video" ? testVideoChunk : testAudioChunk;
+        return 1 + Math.floor((start - testInitialChunk) / span);
+      };
+
+      const controller = createUserscriptController({
+        eventTarget,
+        mediabunny,
+        muxConfig: {
+          initialChunkSize: testInitialChunk,
+          chunkSize: testVideoChunk,
+          audioChunkSize: testAudioChunk,
+          videoConcurrency,
+          audioConcurrency,
+          maxRetries: 2,
+          retryBaseDelayMs: 5,
+          progressThrottleMs: 0,
+        },
+        saveBuffer(buf) {
+          savedBuffer = new Uint8Array(buf);
+        },
+        gmXmlhttpRequest(details) {
+          const u = new URL(details.url);
+          const itag = u.searchParams.get("itag");
+          const track = itag === "137" ? "video" : "audio";
+          const range = u.searchParams.get("range") || "";
+          const cIdx = chunkIdxForRange(track, range);
+          requestCountsByRange[track].set(
+            range,
+            (requestCountsByRange[track].get(range) || 0) + 1,
+          );
+
+          inFlightByTrack[track] += 1;
+          maxInFlight[track] = Math.max(maxInFlight[track], inFlightByTrack[track]);
+          if (track === "video" && cIdx >= 4) {
+            maxPostChunk4InFlight.video = Math.max(
+              maxPostChunk4InFlight.video,
+              inFlightByTrack.video,
+            );
+          }
+          if (track === "audio" && cIdx >= 3) {
+            maxPostChunk4InFlight.audio = Math.max(
+              maxPostChunk4InFlight.audio,
+              inFlightByTrack.audio,
+            );
+          }
+
+          if (
+            cancelAfterVideoChunkIdx >= 0 &&
+            !cancelSent &&
+            track === "video" &&
+            cIdx >= cancelAfterVideoChunkIdx &&
+            inFlightByTrack.video >= 2
+          ) {
+            cancelSent = true;
+            const cancelTimer = setTimeout(() => {
+              timers.delete(cancelTimer);
+              cancelController.abort();
+            }, 5);
+            timers.add(cancelTimer);
+          }
+
+          let done = false;
+          const t = setTimeout(() => {
+            timers.delete(t);
+            if (done) return;
+            done = true;
+            inFlightByTrack[track] = Math.max(0, inFlightByTrack[track] - 1);
+            if (
+              track === "video" &&
+              failVideoChunkIdx >= 0 &&
+              cIdx === failVideoChunkIdx &&
+              !injectedFailureDone
+            ) {
+              injectedFailureDone = true;
+              details.onload({
+                status: 503,
+                responseHeaders: "",
+                response: new ArrayBuffer(0),
+              });
+              return;
+            }
+            const bytes =
+              track === "video" ? fixtures.mp4VideoBytes : fixtures.m4aAudioBytes;
+            details.onload(sliceRangeFromFixture(bytes, details.url));
+          }, 30);
+          timers.add(t);
+
+          return {
+            abort() {
+              if (done) return;
+              done = true;
+              clearTimeout(t);
+              timers.delete(t);
+              inFlightByTrack[track] = Math.max(0, inFlightByTrack[track] - 1);
+              abortedHandleCount += 1;
+              details.onabort?.();
+            },
+          };
+        },
+      });
+
+      const unmount = controller.mount();
+      const startedAt = Date.now();
+      try {
+        const result = await sendHelperRequest(
+          "mux_download",
+          {
+            videoUrl: mp4VideoUrl,
+            audioUrl: m4aAudioUrl,
+            videoSize: fixtures.mp4VideoBytes.byteLength,
+            audioSize: fixtures.m4aAudioBytes.byteLength,
+            filename: "A4_1_Prefetch_Test.mp4",
+            outputContainer: "mp4",
+          },
+          { eventTarget, signal: cancelController.signal, timeoutMs: 15000 },
+        );
+        return {
+          result,
+          elapsedMs: Date.now() - startedAt,
+          savedBuffer,
+          maxInFlight,
+          maxPostChunk4InFlight,
+          requestCountsByRange,
+          abortedHandleCount,
+        };
+      } finally {
+        onAbortCount?.(abortedHandleCount);
+        for (const t of timers) clearTimeout(t);
+        timers.clear();
+        unmount();
+      }
+    };
+
+    // 1. Concurrent (3/2) vs serial (1/1): verify post-chunk-4 concurrency, bounded concurrency, zero thrashing, and real speedup.
+    const serial = await runTimedMux({ videoConcurrency: 1, audioConcurrency: 1 });
+    const concurrent = await runTimedMux({
+      videoConcurrency: 3,
+      audioConcurrency: 2,
+    });
+
+    assert.ok(concurrent.savedBuffer && concurrent.savedBuffer.byteLength > 0);
+    assert.equal(concurrent.maxInFlight.video, 3, "video peak concurrency must reach 3");
+    assert.equal(
+      concurrent.maxPostChunk4InFlight.video,
+      3,
+      "video concurrency past chunk 4 must stay at 3 (no post-chunk-4 prefetch deadlock)",
+    );
+    assert.equal(concurrent.maxInFlight.audio, 2, "audio peak concurrency must reach 2");
+    assert.ok(
+      concurrent.maxPostChunk4InFlight.audio >= 2,
+      `audio concurrency past chunk 3 must stay at 2, got ${concurrent.maxPostChunk4InFlight.audio}`,
+    );
+    assert.ok(
+      concurrent.elapsedMs < serial.elapsedMs * 0.75,
+      `expected concurrent mux (${concurrent.elapsedMs}ms) to be significantly faster than serial (${serial.elapsedMs}ms)`,
+    );
+
+    // Verify zero LRU thrashing: no prefetched chunk requested more than once on clean network.
+    for (const [range, count] of concurrent.requestCountsByRange.video.entries()) {
+      assert.equal(count, 1, `video range ${range} must not be redundantly re-downloaded (got ${count})`);
+    }
+    for (const [range, count] of concurrent.requestCountsByRange.audio.entries()) {
+      assert.equal(count, 1, `audio range ${range} must not be redundantly re-downloaded (got ${count})`);
+    }
+
+    // Verify merged MP4 decodes cleanly via Mediabunny.
+    const verifyIn = new mediabunny.Input({
+      source: new mediabunny.BufferSource(concurrent.savedBuffer),
+      formats: [mediabunny.MP4],
+    });
+    try {
+      assert.equal((await verifyIn.getVideoTracks()).length, 1);
+      assert.equal((await verifyIn.getAudioTracks()).length, 1);
+    } finally {
+      verifyIn.dispose?.();
+    }
+
+    // 2. Per-chunk retry recovery during concurrent prefetch past chunk 4 (fail chunk #6 once with HTTP 503).
+    const retried = await runTimedMux({
+      videoConcurrency: 3,
+      audioConcurrency: 2,
+      failVideoChunkIdx: 6,
+    });
+    assert.ok(retried.savedBuffer && retried.savedBuffer.byteLength > 0);
+    assert.equal(retried.maxPostChunk4InFlight.video, 3);
+    const totalVideoRequests = Array.from(
+      retried.requestCountsByRange.video.values(),
+    ).reduce((a, b) => a + b, 0);
+    assert.equal(
+      totalVideoRequests,
+      retried.requestCountsByRange.video.size + 1,
+      "exactly one retry request expected for injected chunk #6 failure",
+    );
+
+    // 3. Cancellation mid-prefetch past chunk 4 aborts all active concurrent handles cleanly.
+    let cancelAbortedCount = 0;
+    await assert.rejects(
+      () =>
+        runTimedMux({
+          videoConcurrency: 3,
+          audioConcurrency: 2,
+          cancelAfterVideoChunkIdx: 5,
+          onAbortCount: (n) => {
+            cancelAbortedCount = n;
+          },
+        }),
+      (err) => err?.name === "AbortError" || err?.code === "USER_CANCELLED",
+    );
+    assert.ok(
+      cancelAbortedCount >= 2,
+      `expected >= 2 concurrent in-flight chunk handles aborted on cancel, got ${cancelAbortedCount}`,
+    );
   });
 });

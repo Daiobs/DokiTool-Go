@@ -19,7 +19,10 @@ import {
   type YouTubeHelperProgressDetail,
   type YouTubeHelperSaveMode,
 } from "../utils/youtubeHelperCore";
-import { isWhitelistedMediaUrl } from "./hostWhitelist";
+import {
+  isWhitelistedMediaUrl,
+  isWhitelistedYouTubeParseUrl,
+} from "./hostWhitelist";
 import type {
   HandOffBlobDownloadResult,
   OffscreenToBackgroundMessage,
@@ -172,7 +175,13 @@ export function createFetchGmXhrAdapter(
     void (async () => {
       try {
         const extraOrigins = options?.extraAllowedOrigins?.();
-        const check = isWhitelistedMediaUrl(reqUrl, extraOrigins);
+        const isAllowedYouTubeBridgeUrl = (candidateUrl: string) => {
+          const mediaCheck = isWhitelistedMediaUrl(candidateUrl, extraOrigins);
+          if (mediaCheck.allowed) return mediaCheck;
+          const parseCheck = isWhitelistedYouTubeParseUrl(candidateUrl);
+          return parseCheck.allowed ? parseCheck : mediaCheck;
+        };
+        const check = isAllowedYouTubeBridgeUrl(reqUrl);
         if (!check.allowed) {
           throw new Error(
             check.reason || `请求目标不在扩展白名单内：${check.hostname || reqUrl}`,
@@ -201,7 +210,7 @@ export function createFetchGmXhrAdapter(
             ? resp.url.trim()
             : reqUrl;
         if (finalUrl !== reqUrl) {
-          const redirectCheck = isWhitelistedMediaUrl(finalUrl, extraOrigins);
+          const redirectCheck = isAllowedYouTubeBridgeUrl(finalUrl);
           if (!redirectCheck.allowed) {
             void resp.body?.cancel?.().catch(() => {});
             throw new Error(

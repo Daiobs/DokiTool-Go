@@ -1673,4 +1673,35 @@ test("Architecture Boundary Gate: static import direction & planning host-purity
       assert.ok(res.violations.some((v) => v.includes("[view-model-host-side-effect]") && v.includes("navigator-storage")));
     },
   );
+
+  // 5) A1-1 boundary gap regressions: camelCase *Platform.value, extension/planning/** platform literals, and extension tbvideo literals
+  withTempFrontend(
+    {
+      "src/composables/badCamelPlatform.ts":
+        "export const bad = (currentPlatform: { value: string }) => currentPlatform.value === \"youtube\" || currentPlatform.value === \"tiktok\";\n",
+      "src/extension/planning/badPlanningPlatform.ts":
+        "export const bad = (platform: string) => platform === \"zuiyou\" || platform === \"pipigx\";\n",
+      "src/extension/bg/badBgTbvideo.ts":
+        "export const bad = (freshMedia: { platform: string }) => freshMedia.platform === \"pipigx\";\n",
+    },
+    (tmpRoot) => {
+      const res = runArchitectureBoundaryCheck({ frontendRoot: tmpRoot, legacyRatchets: {} });
+      assert.equal(res.passed, false);
+      assert.ok(
+        res.violations.some(
+          (v) => v.includes("[platform-equality-branch]") && v.includes("badCamelPlatform.ts"),
+        ),
+      );
+      assert.ok(
+        res.violations.some(
+          (v) => v.includes("[platform-equality-branch]") && v.includes("badPlanningPlatform.ts"),
+        ),
+      );
+      assert.ok(
+        res.violations.some(
+          (v) => v.includes("[extension-tbvideo-hardcode]") && v.includes("badBgTbvideo.ts"),
+        ),
+      );
+    },
+  );
 });

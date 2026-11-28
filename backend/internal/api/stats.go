@@ -97,7 +97,7 @@ var knownOutcomeCodes = [numOutcomeCodes]string{
 	OutcomeUnauthorized,
 }
 
-// KnownPlatforms returns a copy of the closed 16-element platform vocabulary (15 platforms + "unknown").
+// KnownPlatforms returns a copy of the closed 17-element platform vocabulary (16 core platforms + "unknown").
 func KnownPlatforms() []string {
 	out := make([]string, len(knownPlatforms))
 	copy(out, knownPlatforms[:])

@@ -471,11 +471,38 @@ class ProdSmokeUnitTests(unittest.TestCase):
             self.assertEqual(by_id["api_boundary:unlisted_api_404"]["status"], "PASS")
             self.assertEqual(by_id["api_boundary:unlisted_api_404"]["http_status"], 404)
 
-            # Verify >= 8.0s pacing across all /api/parse calls (17 total: 2 cache + 15 unique platforms)
+            # Verify per-pool pacing across all 17 /api/parse calls (2 cache + 15 unique platforms):
+            # - cache 2nd GET waits >= 2.0s after 1st GET
+            # - every subsequent call within the same pool respects its steady-state interval
+            #   (parse=5.0s, slow_parse=5.0s, youtube_slow=5.0s, generic_slow=10.0s)
+            # - cross-pool interleaving avoids unnecessary global 8s waits across distinct pools
             self.assertEqual(len(srv.parse_Requests), 17)
-            timestamps = [r["timestamp"] for r in srv.parse_Requests]
-            for prev_ts, next_ts in zip(timestamps, timestamps[1:]):
-                self.assertGreaterEqual(next_ts - prev_ts, 8.0)
+            samples_cfg = smoke.load_samples(smoke.DEFAULT_SAMPLES_PATH)
+            pool_by_plat = {
+                pid: str(entry.get("pool") or "parse")
+                for pid, entry in samples_cfg["platforms"].items()
+            }
+            seen_by_pool: dict[str, list[float]] = {}
+            for idx, req in enumerate(srv.parse_Requests):
+                plat = srv.detect_platform(req["query"].get("url", ""))
+                pool = pool_by_plat[plat]
+                prev_list = seen_by_pool.setdefault(pool, [])
+                if prev_list:
+                    delta = req["timestamp"] - prev_list[-1]
+                    min_gap = (
+                        smoke.DEFAULT_CACHE_CHECK_INTERVAL
+                        if idx == 1 and plat == samples_cfg["cache_sample_key"]
+                        else smoke.DEFAULT_POOL_PARSE_INTERVALS[pool]
+                    )
+                    self.assertGreaterEqual(
+                        delta,
+                        min_gap,
+                        msg=f"pool={pool} plat={plat} delta={delta:.2f}s < {min_gap}s",
+                    )
+                prev_list.append(req["timestamp"])
+            # Cross-pool interleaving must finish significantly faster than legacy 16 * 8s = 128s global pacing
+            total_parse_span = srv.parse_Requests[-1]["timestamp"] - srv.parse_Requests[0]["timestamp"]
+            self.assertLess(total_parse_span, 70.0)
 
             # Verify api_boundary requests ran after the last /api/parse without any 8s pacing sleep
             last_parse_ts = srv.parse_Requests[-1]["timestamp"]
@@ -2061,8 +2088,9 @@ class ProdSmokeUnitTests(unittest.TestCase):
             self.assertEqual(by_id["platform:tiktok"]["status"], "WARN")
             self.assertEqual(by_id["platform:tiktok"]["http_status"], 403)
             self.assertEqual(by_id["platform:tiktok"]["code"], "UPSTREAM_BLOCKED")
-            self.assertEqual(by_id["platform:tiktok"]["retry_count"], 2)
-            self.assertEqual(parse_counts["tiktok"], 3)
+            # C1: egress_restricted 403 UPSTREAM_BLOCKED short-circuits on attempt #1 even when retryable=true
+            self.assertEqual(by_id["platform:tiktok"]["retry_count"], 0)
+            self.assertEqual(parse_counts["tiktok"], 1)
             smoke.verify_redacted_output(out)
             self.assertNotIn("SECRET_TT", out)
             self.assertNotIn("203.0.113.42", out)
@@ -2079,12 +2107,14 @@ class ProdSmokeUnitTests(unittest.TestCase):
             by_id_only = {c["id"]: c for c in rep_only["checks"]}
             self.assertEqual(by_id_only["platform:youtube"]["status"], "SKIP")
             self.assertEqual(by_id_only["platform:tiktok"]["status"], "WARN")
+            self.assertEqual(by_id_only["platform:tiktok"]["retry_count"], 0)
+            self.assertEqual(parse_counts["tiktok"], 1)
             self.assertEqual(
                 len([r for r in srv.all_requests if r["path"] == "/api/youtube/context"]),
                 1,
             )
 
-            # 3. TikTok transient 403 recovering to 200 OK on retry reports PASS (not WARN)
+            # 3. TikTok transient 502/504 recovering to 200 OK on retry still retries and reports PASS (not WARN)
             tiktok_attempts = {"n": 0}
 
             def tiktok_recovers(sample_url: str, _rec: dict):
@@ -2092,12 +2122,12 @@ class ProdSmokeUnitTests(unittest.TestCase):
                 if plat == "tiktok":
                     tiktok_attempts["n"] += 1
                     if tiktok_attempts["n"] == 1:
-                        return 403, {
+                        return 502, {
                             "schema_version": "1.0",
-                            "code": "UPSTREAM_BLOCKED",
+                            "code": "UPSTREAM_INVALID_RESPONSE",
                             "error": {
-                                "code": "UPSTREAM_BLOCKED",
-                                "message": "TikTok 当前触发访问验证",
+                                "code": "UPSTREAM_INVALID_RESPONSE",
+                                "message": "上游临时抖动",
                                 "retryable": True,
                             },
                         }
@@ -2112,6 +2142,7 @@ class ProdSmokeUnitTests(unittest.TestCase):
             by_id_rec = {c["id"]: c for c in json.loads(out_rec)["checks"]}
             self.assertEqual(by_id_rec["platform:tiktok"]["status"], "PASS")
             self.assertEqual(by_id_rec["platform:tiktok"]["retry_count"], 1)
+            self.assertEqual(tiktok_attempts["n"], 2)
 
     def test_all_platforms_does_not_blindly_ignore_403_or_503_regressions(self) -> None:
         clock = FakeClock()
@@ -2376,6 +2407,242 @@ class ProdSmokeUnitTests(unittest.TestCase):
             )
             self.assertEqual(rc_strict, 1)
             self.assertEqual(json.loads(out_strict)["passed"], False)
+
+    def test_c1_deterministic_non_retryable_errors_and_shared_reuse_short_circuit(self) -> None:
+        clock = FakeClock()
+        with FakeDokiServer(clock) as srv:
+            cases = [
+                ("douyin", 400, "INVALID_INPUT", "FAIL", None),
+                ("kuaishou", 401, "INVALID_INPUT", "FAIL", None),
+                ("bilibili", 404, "CONTENT_UNAVAILABLE", "SAMPLE_STALE", None),
+                ("xiaohongshu", 404, "NO_MEDIA", "FAIL", None),
+                ("toutiao", 405, "INVALID_INPUT", "FAIL", None),
+                ("weibo", 409, "SCHEMA_VERSION_MISMATCH", "FAIL", None),
+                ("pipixia", 410, "CONTENT_UNAVAILABLE", "SAMPLE_STALE", None),
+                ("pinterest", 503, "SERVICE_NOT_CONFIGURED", "FAIL", False),
+                ("tiktok", 403, "UPSTREAM_BLOCKED", "WARN", True),
+            ]
+            by_plat = {plat: (status, code, retryable) for plat, status, code, _want, retryable in cases}
+            counts: dict[str, int] = {}
+
+            def handler(sample_url: str, _rec: dict):
+                plat = srv.detect_platform(sample_url)
+                counts[plat] = counts.get(plat, 0) + 1
+                if plat in by_plat:
+                    status, code, retryable = by_plat[plat]
+                    err_obj: dict = {"code": code, "message": "deterministic error"}
+                    if retryable is not None:
+                        err_obj["retryable"] = retryable
+                    return status, {"schema_version": "1.0", "code": code, "error": err_obj}
+                if plat == "x":
+                    # Circuit-breaker 503 UPSTREAM_UNAVAILABLE (retryable=true) MUST still retry
+                    return 503, {
+                        "schema_version": "1.0",
+                        "code": "UPSTREAM_UNAVAILABLE",
+                        "error": {
+                            "code": "UPSTREAM_UNAVAILABLE",
+                            "message": "上游临时熔断",
+                            "retryable": True,
+                        },
+                    }
+                return 200, make_envelope(plat)
+
+            srv.custom_parse_handler = handler
+            rc, out, _ = self._run_cli(
+                ["--base-url", srv.base_url, "--only", "all_platforms", "--format", "json"],
+                clock,
+            )
+            self.assertEqual(rc, 1)
+            rep = json.loads(out)
+            checks = {c["id"]: c for c in rep["checks"]}
+
+            for plat, status, _code, want_status, _retryable in cases:
+                with self.subTest(plat=plat, status=status):
+                    self.assertEqual(counts[plat], 1, f"{plat} ({status}) must short-circuit on attempt 1")
+                    self.assertEqual(checks[f"platform:{plat}"]["status"], want_status)
+                    self.assertEqual(checks[f"platform:{plat}"]["retry_count"], 0)
+
+            # Retryable 503 UPSTREAM_UNAVAILABLE still retries full 3 attempts
+            self.assertEqual(counts["x"], 3)
+            self.assertEqual(checks["platform:x"]["status"], "FAIL")
+            self.assertEqual(checks["platform:x"]["retry_count"], 2)
+
+            # check_cache also short-circuits deterministic 400 INVALID_INPUT on attempt #1
+            cache_attempts = {"n": 0}
+
+            def cache_bad(_url: str, _rec: dict):
+                cache_attempts["n"] += 1
+                return 400, {
+                    "schema_version": "1.0",
+                    "code": "INVALID_INPUT",
+                    "error": {"code": "INVALID_INPUT", "message": "bad url"},
+                }
+
+            srv.custom_parse_handler = cache_bad
+            rc_c, out_c, _ = self._run_cli(
+                ["--base-url", srv.base_url, "--only", "cache", "--format", "json"],
+                clock,
+            )
+            self.assertEqual(rc_c, 1)
+            rep_c = json.loads(out_c)
+            self.assertEqual(cache_attempts["n"], 1)
+            self.assertEqual(rep_c["checks"][0]["retry_count"], 0)
+
+            # C1 shared-reuse fix: failed extra_assertion on shared entry does NOT sleep 10s before attempt #1
+            clock_shared = FakeClock()
+            call_n = {"n": 0}
+
+            def shared_fail_then_pass(sample_url: str, _rec: dict):
+                plat = srv.detect_platform(sample_url)
+                if plat == "douyin":
+                    call_n["n"] += 1
+                    if call_n["n"] == 1:
+                        # First call via douyin_domestic succeeds for generic check if cached,
+                        # inject an overseas URL into shared_parses then recover on fresh fetch.
+                        return 200, make_envelope(
+                            "douyin",
+                            media_url="https://v26-cold.douyinvod.com/abc/video.mp4",
+                            browser_fetch="allowed",
+                        )
+                return 200, make_envelope(plat)
+
+            srv.custom_parse_handler = shared_fail_then_pass
+            samples = smoke.load_samples(smoke.DEFAULT_SAMPLES_PATH)
+            with smoke.OriginLockedClient(srv.base_url, clock=clock_shared) as client:
+                runner = smoke.SmokeRunner(client, samples, retry_interval=10.0)
+                douyin_url = samples["platforms"]["douyin"]["url"]
+                bad_body = json.dumps(
+                    make_envelope(
+                        "douyin",
+                        media_url="https://v16-webapp-prime.tiktok.com/overseas.mp4",
+                        browser_fetch="__OMIT__",
+                    )
+                ).encode("utf-8")
+                bad_resp = smoke.RawHttpResponse(
+                    status=200,
+                    headers={"content-type": "application/json"},
+                    body=bad_body,
+                    elapsed_ms=10,
+                )
+                runner.shared_parses[douyin_url] = smoke.SharedParseEntry(
+                    response=bad_resp,
+                    payload=json.loads(bad_body),
+                    retry_count=0,
+                )
+                res = runner.check_douyin_domestic()
+                self.assertEqual(res.status, "PASS")
+                self.assertEqual(res.retry_count, 0)
+                self.assertFalse(
+                    any(s >= 10.0 for s in clock_shared.sleeps),
+                    f"shared reuse fallback must not sleep retry_interval=10s, got sleeps={clock_shared.sleeps}",
+                )
+
+    def test_c2_four_independent_pools_tier_b_generic_slow_and_interleaved_speedup(self) -> None:
+        samples = smoke.load_samples(smoke.DEFAULT_SAMPLES_PATH)
+        self.assertEqual(samples["platforms"]["youtube"]["pool"], "youtube_slow")
+        for site in ("vimeo", "reddit", "soundcloud"):
+            self.assertEqual(samples["tier_b_platforms"][site]["pool"], "generic_slow")
+
+        # 1. Verify Tier-B generic_slow enforces >= 10.0s steady-state spacing
+        clock_tb = FakeClock()
+        with FakeDokiServer(clock_tb) as srv:
+            rc_tb, out_tb, err_tb = self._run_cli(
+                ["--base-url", srv.base_url, "--tier", "tier-b", "--only", "tier_b_platforms", "--format", "json"],
+                clock_tb,
+            )
+            self.assertEqual(rc_tb, 0, msg=err_tb or out_tb)
+            self.assertEqual(len(srv.parse_Requests), 3)
+            ts_tb = [r["timestamp"] for r in srv.parse_Requests]
+            for prev_ts, next_ts in zip(ts_tb, ts_tb[1:]):
+                self.assertGreaterEqual(next_ts - prev_ts, 10.0)
+
+        # 2. Controlled replay with realistic network latency (fast=1.2s, slow=3.0s) + real backend
+        #    4-pool token bucket enforcement (parse/slow/youtube: burst=4, rps=0.2; generic: burst=3, rps=0.1)
+        clock_sim = FakeClock()
+        pool_specs = {
+            "parse": (4.0, 0.2),
+            "slow_parse": (4.0, 0.2),
+            "youtube_slow": (4.0, 0.2),
+            "generic_slow": (3.0, 0.1),
+        }
+        buckets = {k: [cap, clock_sim.now()] for k, (cap, _rps) in pool_specs.items()}
+        pool_by_plat = {
+            pid: str(entry.get("pool") or "parse")
+            for pid, entry in samples["platforms"].items()
+        }
+        observed_order: list[tuple[str, str]] = []
+        cache_seen: set[str] = set()
+
+        def realistic_handler(sample_url: str, _rec: dict):
+            plat = srv_sim.detect_platform(sample_url)
+            pool = pool_by_plat.get(plat, "generic_slow")
+            observed_order.append((plat, pool))
+            is_cache_hit = sample_url in cache_seen
+            cache_seen.add(sample_url)
+            if not is_cache_hit:
+                cap, rps = pool_specs[pool]
+                now_t = clock_sim.now()
+                tokens, last_t = buckets[pool]
+                tokens = min(cap, tokens + (now_t - last_t) * rps)
+                if tokens < 1.0:
+                    return 429, {
+                        "schema_version": "1.0",
+                        "code": "RATE_LIMITED",
+                        "error": {
+                            "code": "RATE_LIMITED",
+                            "message": "rate limited",
+                            "retryable": True,
+                            "retry_after_seconds": 5,
+                        },
+                    }
+                buckets[pool] = [tokens - 1.0, now_t]
+            # Simulate realistic upstream RTT
+            if plat == "youtube":
+                clock_sim.advance(0.2)
+                return 503, {
+                    "schema_version": "1.0",
+                    "code": "SERVICE_NOT_CONFIGURED",
+                    "error": {"code": "SERVICE_NOT_CONFIGURED", "message": "disabled"},
+                }
+            if plat == "tiktok":
+                clock_sim.advance(1.5)
+                return 403, {
+                    "schema_version": "1.0",
+                    "code": "UPSTREAM_BLOCKED",
+                    "error": {"code": "UPSTREAM_BLOCKED", "message": "waf", "retryable": True},
+                }
+            clock_sim.advance(0.1 if is_cache_hit else (3.0 if pool == "slow_parse" else 1.2))
+            return 200, make_envelope(plat)
+
+        with FakeDokiServer(clock_sim) as srv_sim:
+            srv_sim.custom_parse_handler = realistic_handler
+            t0 = clock_sim.now()
+            rc_sim, out_sim, err_sim = self._run_cli(
+                ["--base-url", srv_sim.base_url, "--format", "json"],
+                clock_sim,
+            )
+            elapsed_virtual_s = clock_sim.now() - t0
+            self.assertEqual(rc_sim, 0, msg=err_sim or out_sim)
+            rep_sim = json.loads(out_sim)
+            self.assertTrue(rep_sim["passed"])
+            self.assertEqual(rep_sim["summary"]["fail"], 0)
+            self.assertEqual(rep_sim["summary"]["warn"], 1)
+            # Zero 429s under real backend token-bucket limits AND full run completes well under 90s (vs ~205s baseline)
+            self.assertLess(elapsed_virtual_s, 90.0, f"expected full virtual run < 90s, got {elapsed_virtual_s:.1f}s")
+            # Output checks remain in canonical expected_platforms order despite interleaved execution
+            plat_ids_out = [
+                c["id"].split(":", 1)[1]
+                for c in rep_sim["checks"]
+                if c["group"] == "all_platforms"
+            ]
+            self.assertEqual(plat_ids_out, samples["expected_platforms"])
+            # Verify cross-pool interleaving actually occurred during all_platforms (slow_parse/youtube_slow mixed among parse)
+            tail_pools = [p for _plat, p in observed_order[5:]]
+            self.assertIn("slow_parse", tail_pools)
+            self.assertIn("youtube_slow", tail_pools)
+            first_slow = tail_pools.index("slow_parse")
+            last_parse = len(tail_pools) - 1 - tail_pools[::-1].index("parse")
+            self.assertLess(first_slow, last_parse, f"expected slow_parse interleaved before final parse, got {tail_pools}")
 
 
 if __name__ == "__main__":

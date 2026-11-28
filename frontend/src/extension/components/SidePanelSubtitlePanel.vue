@@ -11,7 +11,7 @@ import {
   type SubtitleTrackOption,
 } from "../../core/media/subtitleEngine";
 import type { UnifiedMedia } from "../../types/media";
-import { isWhitelistedMediaUrl } from "../hostWhitelist";
+import { isWhitelistedSubtitleUrl } from "../hostWhitelist";
 import {
   buildExtraAllowedOrigins,
   copyTextToClipboard,
@@ -44,7 +44,7 @@ const effectiveAllowedOrigins = computed<string[] | undefined>(() =>
 );
 
 const whitelistedRoutesFor = (track: SubtitleTrackOption): string[] =>
-  track.routes.filter((route) => isWhitelistedMediaUrl(route, effectiveAllowedOrigins.value).allowed);
+  track.routes.filter((route) => isWhitelistedSubtitleUrl(route, effectiveAllowedOrigins.value).allowed);
 const isTrackWhitelisted = (track: SubtitleTrackOption): boolean =>
   whitelistedRoutesFor(track).length > 0;
 
@@ -86,7 +86,7 @@ const controller = createSubtitleDownloadController({
       maxBytes: MAX_SUBTITLE_TRACK_BYTES,
       routes: allowed,
       validateFinalUrl: (finalUrl) =>
-        isWhitelistedMediaUrl(finalUrl, effectiveAllowedOrigins.value).allowed,
+        isWhitelistedSubtitleUrl(finalUrl, effectiveAllowedOrigins.value).allowed,
     });
   },
   formatError: formatSubtitleError,

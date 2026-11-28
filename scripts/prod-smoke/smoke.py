@@ -3,10 +3,12 @@
 
 Zero third-party dependencies (Python 3 standard library only, macOS + Windows).
 Sends anonymous GET requests exclusively to --base-url, never sends Cookie or
-Authorization headers, never fetches media CDN URLs, enforces >= 8.0s pacing
-between normal /api/parse calls, retries transient third-party failures after
->= 10.0s (up to 3 attempts total), and scrubs all URLs, query parameters,
-tokens, tickets, signatures, and IP addresses from JSON and Markdown outputs.
+Authorization headers, never fetches media CDN URLs, enforces per-pool steady-state
+pacing matching the backend's 4 independent /api/parse admission pools
+(parse=5s, slow_parse=5s, youtube_slow=5s, generic_slow=10s), retries transient
+third-party failures after >= 10.0s (up to 3 attempts total) while short-circuiting
+deterministic non-retryable / egress-restricted errors, and scrubs all URLs, query
+parameters, tokens, tickets, signatures, and IP addresses from JSON and Markdown outputs.
 """
 from __future__ import annotations
 
@@ -36,9 +38,19 @@ SCHEMA_VERSION = "1.0"
 DEFAULT_BASE_URL = "https://snap.dokitool.com"
 DEFAULT_SAMPLES_PATH = Path(__file__).resolve().parent / "samples.json"
 
-DEFAULT_MIN_PARSE_INTERVAL = 8.0
+DEFAULT_MIN_PARSE_INTERVAL = 5.0
+DEFAULT_POOL_PARSE_INTERVALS: dict[str, float] = {
+    "parse": 5.0,
+    "slow_parse": 5.0,
+    "youtube_slow": 5.0,
+    "generic_slow": 10.0,
+}
+DEFAULT_CACHE_CHECK_INTERVAL = 2.0
 DEFAULT_RETRY_INTERVAL = 10.0
 DEFAULT_MAX_ATTEMPTS = 3
+DEFAULT_NON_RETRYABLE_HTTP_STATUSES: frozenset[int] = frozenset(
+    {400, 401, 404, 405, 409, 410}
+)
 DEFAULT_TIMEOUT_SECONDS = 50.0
 DEFAULT_FRONTEND_CONCURRENCY = 6
 MAX_FRONTEND_CONCURRENCY = 8
@@ -677,6 +689,7 @@ class OriginLockedClient:
         clock: Clock | None = None,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         min_parse_interval: float = DEFAULT_MIN_PARSE_INTERVAL,
+        pool_intervals: dict[str, float] | None = None,
         pool_maxsize: int = DEFAULT_FRONTEND_CONCURRENCY,
         ipv6_probe_timeout: float = DEFAULT_IPV6_PROBE_TIMEOUT,
         idle_connection_ttl: float = DEFAULT_IDLE_CONNECTION_TTL,
@@ -692,6 +705,11 @@ class OriginLockedClient:
         self.clock = clock or Clock()
         self.timeout_seconds = timeout_seconds
         self.min_parse_interval = min_parse_interval
+        self.pool_intervals: dict[str, float] = (
+            dict(pool_intervals)
+            if pool_intervals is not None
+            else dict(DEFAULT_POOL_PARSE_INTERVALS)
+        )
         self.last_parse_ts: float | None = None
         self.last_pool_ts: dict[str, float] = {}
 
@@ -897,17 +915,40 @@ class OriginLockedClient:
                 raise
         raise SmokeError("unreachable HTTP request state")
 
+    def pool_interval(self, pool: str) -> float:
+        key = pool or "parse"
+        if key in self.pool_intervals:
+            return max(0.0, float(self.pool_intervals[key]))
+        return max(0.0, float(self.min_parse_interval))
+
+    def pool_cooldown_remaining(self, pool: str) -> float:
+        key = pool or "parse"
+        last_ts = self.last_pool_ts.get(key)
+        if last_ts is None:
+            return 0.0
+        interval = self.pool_interval(key)
+        return max(0.0, interval - (self.clock.now() - last_ts))
+
     def get_parse(
         self,
         sample_url: str,
         *,
         paced: bool = True,
         pool: str = "parse",
+        min_interval: float | None = None,
     ) -> RawHttpResponse:
-        if paced and self.last_parse_ts is not None:
-            since_last = self.clock.now() - self.last_parse_ts
-            if since_last < self.min_parse_interval:
-                self.clock.sleep(self.min_parse_interval - since_last)
+        pool_key = pool or "parse"
+        if paced:
+            last_ts = self.last_pool_ts.get(pool_key)
+            if last_ts is not None:
+                required_interval = (
+                    max(0.0, float(min_interval))
+                    if min_interval is not None
+                    else self.pool_interval(pool_key)
+                )
+                since_last = self.clock.now() - last_ts
+                if since_last < required_interval:
+                    self.clock.sleep(required_interval - since_last)
 
         query = urllib.parse.urlencode(
             [("schema_version", SCHEMA_VERSION), ("url", sample_url)]
@@ -917,8 +958,7 @@ class OriginLockedClient:
         finally:
             finished = self.clock.now()
             self.last_parse_ts = finished
-            if pool:
-                self.last_pool_ts[pool] = finished
+            self.last_pool_ts[pool_key] = finished
 
     def wait_for_pool_refill(self, pool: str, idle_refill_seconds: float) -> None:
         if idle_refill_seconds <= 0 or pool not in self.last_pool_ts:
@@ -1212,7 +1252,7 @@ def load_samples(samples_path: Path, overrides: Iterable[str] = ()) -> dict[str,
             if not tb_key:
                 raise SmokeError("invalid --set-sample: empty tier_b key")
             existing = tier_b_platforms.get(tb_key)
-            pool = str(existing.get("pool") if isinstance(existing, dict) else "slow_parse")
+            pool = str(existing.get("pool") if isinstance(existing, dict) else "generic_slow")
             tier_b_platforms[tb_key] = {"url": url, "pool": pool, "tier": "tier_b"}
         elif key == "cache":
             base_key = str(config.get("cache_sample_key") or "kuaishou")
@@ -1284,6 +1324,30 @@ def classify_sample_stale(resp: RawHttpResponse | None) -> tuple[bool, str, str]
     if resp.status in (404, 410) and _STALE_MESSAGE_RE.search(message):
         return True, code if code != "-" else f"HTTP_{resp.status}", sanitize_text(message)[:160]
     return False, code, ""
+
+
+def is_non_retryable_parse_response(resp: RawHttpResponse | None) -> bool:
+    """Return True for deterministic HTTP/contract errors that must short-circuit retries."""
+    if resp is None or resp.status == 200:
+        return False
+    is_stale, _orig_code, _reason = classify_sample_stale(resp)
+    if is_stale:
+        return True
+    if resp.status in DEFAULT_NON_RETRYABLE_HTTP_STATUSES:
+        return True
+    if resp.status == 503:
+        try:
+            obj = resp.json_object()
+        except ValueError:
+            return False
+        err_block = obj.get("error")
+        code = obj.get("code")
+        if not isinstance(code, str) and isinstance(err_block, dict):
+            code = err_block.get("code")
+        retryable = err_block.get("retryable") if isinstance(err_block, dict) else None
+        if code == "SERVICE_NOT_CONFIGURED" and retryable is not True:
+            return True
+    return False
 
 
 class SmokeRunner:
@@ -1447,12 +1511,16 @@ class SmokeRunner:
         last_error = "check failed"
         last_hosts: list[str] = []
         total_elapsed_ms = 0
+        attempts_made = 0
 
         for attempt in range(1, self.max_attempts + 1):
-            if attempt > 1 or shared is not None:
+            attempts_made = attempt
+            attempt_resp: RawHttpResponse | None = None
+            if attempt > 1:
                 self.client.clock.sleep(self.retry_interval)
             try:
                 resp = self.client.get_parse(sample_url, paced=True, pool=pool)
+                attempt_resp = resp
                 last_resp = resp
                 total_elapsed_ms = resp.elapsed_ms
                 if server_parse_mode == "optional_with_helper":
@@ -1495,6 +1563,28 @@ class SmokeRunner:
                                 f"cooperative helper {helper_check} failed ({helper_res.code}: {helper_res.note})"
                             ),
                         )
+                if server_parse_mode == "egress_restricted":
+                    matched_blocked, blocked_reason = _matches_parse_error_contract(
+                        resp,
+                        expected_status=403,
+                        expected_code="UPSTREAM_BLOCKED",
+                    )
+                    if matched_blocked:
+                        suffix = f": {blocked_reason}" if blocked_reason else ""
+                        return CheckResult(
+                            id=check_id,
+                            group=group,
+                            status="WARN",
+                            http_status=403,
+                            code="UPSTREAM_BLOCKED",
+                            elapsed_ms=total_elapsed_ms,
+                            retry_count=attempt - 1,
+                            media_hostnames=last_hosts,
+                            note=(
+                                "known server-side egress restriction (403 UPSTREAM_BLOCKED; "
+                                f"degraded server parse, not classified as parser regression){suffix}"
+                            ),
+                        )
                 payload, hosts = validate_parse_envelope(
                     resp,
                     expected_platform,
@@ -1527,7 +1617,10 @@ class SmokeRunner:
                 raise
             except Exception as exc:  # noqa: BLE001
                 last_error = sanitize_text(str(exc)) or exc.__class__.__name__
+                if is_non_retryable_parse_response(attempt_resp):
+                    break
 
+        retry_count = max(0, attempts_made - 1)
         http_status, code = self._extract_status_code(last_resp)
         is_stale, orig_code, stale_reason = classify_sample_stale(last_resp)
         if is_stale:
@@ -1539,32 +1632,10 @@ class SmokeRunner:
                 http_status=http_status,
                 code="SAMPLE_STALE",
                 elapsed_ms=total_elapsed_ms,
-                retry_count=self.max_attempts - 1,
+                retry_count=retry_count,
                 media_hostnames=last_hosts,
                 note=f"upstream sample stale/removed (backend_code={sanitize_text(orig_code)}; refresh sample URL){suffix}",
             )
-        if server_parse_mode == "egress_restricted":
-            matched_blocked, blocked_reason = _matches_parse_error_contract(
-                last_resp,
-                expected_status=403,
-                expected_code="UPSTREAM_BLOCKED",
-            )
-            if matched_blocked:
-                suffix = f": {blocked_reason}" if blocked_reason else ""
-                return CheckResult(
-                    id=check_id,
-                    group=group,
-                    status="WARN",
-                    http_status=403,
-                    code="UPSTREAM_BLOCKED",
-                    elapsed_ms=total_elapsed_ms,
-                    retry_count=self.max_attempts - 1,
-                    media_hostnames=last_hosts,
-                    note=(
-                        "known server-side egress restriction (403 UPSTREAM_BLOCKED; "
-                        f"degraded server parse, not classified as parser regression){suffix}"
-                    ),
-                )
         return CheckResult(
             id=check_id,
             group=group,
@@ -1572,7 +1643,7 @@ class SmokeRunner:
             http_status=http_status,
             code=code,
             elapsed_ms=total_elapsed_ms,
-            retry_count=self.max_attempts - 1,
+            retry_count=retry_count,
             media_hostnames=last_hosts,
             note=last_error,
         )
@@ -1867,12 +1938,16 @@ class SmokeRunner:
         last_error = "cache check failed"
         last_hosts: list[str] = []
         total_elapsed = 0
+        attempts_made = 0
 
         for attempt in range(1, self.max_attempts + 1):
+            attempts_made = attempt
+            attempt_resp: RawHttpResponse | None = None
             if attempt > 1:
                 self.client.clock.sleep(self.retry_interval)
             try:
                 resp1 = self.client.get_parse(sample_url, paced=True, pool=pool)
+                attempt_resp = resp1
                 last_resp = resp1
                 payload1, hosts1 = validate_parse_envelope(
                     resp1,
@@ -1881,7 +1956,9 @@ class SmokeRunner:
                 )
                 last_hosts = hosts1
 
-                resp2 = self.client.get_parse(sample_url, paced=True, pool=pool)
+                self.client.clock.sleep(DEFAULT_CACHE_CHECK_INTERVAL)
+                resp2 = self.client.get_parse(sample_url, paced=False, pool=pool)
+                attempt_resp = resp2
                 last_resp = resp2
                 total_elapsed = resp1.elapsed_ms + resp2.elapsed_ms
                 payload2, hosts2 = validate_parse_envelope(
@@ -1915,12 +1992,14 @@ class SmokeRunner:
                     elapsed_ms=total_elapsed,
                     retry_count=retry_count,
                     media_hostnames=hosts2,
-                    note=f"2x GET >={self.client.min_parse_interval:g}s apart byte-identical (sha256[:12]={sha2[:12]})",
+                    note=f"2x GET >={DEFAULT_CACHE_CHECK_INTERVAL:g}s apart byte-identical (sha256[:12]={sha2[:12]})",
                 )
             except SmokeError:
                 raise
             except Exception as exc:  # noqa: BLE001
                 last_error = sanitize_text(str(exc)) or exc.__class__.__name__
+                if is_non_retryable_parse_response(attempt_resp):
+                    break
 
         http_status, code = self._extract_status_code(last_resp)
         return CheckResult(
@@ -1930,7 +2009,7 @@ class SmokeRunner:
             http_status=http_status,
             code=code,
             elapsed_ms=total_elapsed,
-            retry_count=self.max_attempts - 1,
+            retry_count=max(0, attempts_made - 1),
             media_hostnames=last_hosts,
             note=last_error,
         )
@@ -2070,18 +2149,57 @@ class SmokeRunner:
 
     def check_all_platforms(self) -> list[CheckResult]:
         expected_ids = [str(p) for p in self.samples.get("expected_platforms", [])]
-        results: list[CheckResult] = []
+        results_by_plat: dict[str, CheckResult] = {}
+        reused_ids: list[str] = []
+        pool_queues: dict[str, deque[str]] = {}
+        pool_order: list[str] = []
+
         for plat in expected_ids:
-            results.append(
-                self._run_parse_check(
-                    check_id=f"platform:{plat}",
-                    group="all_platforms",
-                    sample_key=plat,
-                    expected_platform=plat,
-                    respect_server_parse_policy=True,
-                )
+            sample_url, pool = self._sample_entry(plat)
+            if sample_url in self.shared_parses:
+                reused_ids.append(plat)
+                continue
+            pool_key = pool or "parse"
+            if pool_key not in pool_queues:
+                pool_queues[pool_key] = deque()
+                pool_order.append(pool_key)
+            pool_queues[pool_key].append(plat)
+
+        for plat in reused_ids:
+            results_by_plat[plat] = self._run_parse_check(
+                check_id=f"platform:{plat}",
+                group="all_platforms",
+                sample_key=plat,
+                expected_platform=plat,
+                respect_server_parse_policy=True,
             )
-        return results
+
+        # Interleave uncached platforms across independent backend pools by picking
+        # the earliest-ready pool first (tie-breaking on largest remaining queue so
+        # slow/youtube pools overlap with fast-pool cooldown while keeping per-pool
+        # concurrency strictly == 1).
+        while True:
+            non_empty = [p for p in pool_order if pool_queues[p]]
+            if not non_empty:
+                break
+            chosen_pool = min(
+                non_empty,
+                key=lambda p: (
+                    self.client.pool_cooldown_remaining(p),
+                    -len(pool_queues[p]),
+                    pool_order.index(p),
+                ),
+            )
+            plat = pool_queues[chosen_pool].popleft()
+            results_by_plat[plat] = self._run_parse_check(
+                check_id=f"platform:{plat}",
+                group="all_platforms",
+                sample_key=plat,
+                expected_platform=plat,
+                respect_server_parse_policy=True,
+            )
+
+        return [results_by_plat[plat] for plat in expected_ids]
 
     def check_tier_b_platforms(self) -> list[CheckResult]:
         tier_b_cfg = self.samples.get("tier_b_platforms")

@@ -287,8 +287,13 @@ func (c *Client) BilibiliEnabled() bool {
 // The resolve request and DNS verification of both answers share one deadline.
 // No credentials, full media bytes or arbitrary fetch target cross this boundary.
 func (c *Client) ResolveOriginal(parent context.Context, videoID string) (rows []unified.Object, err error) {
+	totalStart := time.Now()
+	reason := fallbackReasonValidationFailed
 	defer func() {
-		c.stats.recordResolveOutcome(parent, platDouyinIdx, err)
+		if !errors.Is(err, douyin.ErrProtocolV1) {
+			c.stats.recordStageDuration(parent, platDouyinIdx, stageTotal, time.Since(totalStart))
+		}
+		c.stats.recordResolveOutcomeWithReason(parent, platDouyinIdx, err, reason)
 	}()
 	if err = parent.Err(); err != nil {
 		return nil, err
@@ -300,14 +305,27 @@ func (c *Client) ResolveOriginal(parent context.Context, videoID string) (rows [
 	defer cancel()
 	body, _ := json.Marshal(map[string]string{"video_id": videoID})
 	headers := http.Header{"Authorization": {"Bearer " + c.token}, "Content-Type": {"application/json"}, "Accept": {"application/json"}}
-	payload, status, err := c.request(ctx, body, headers, clientTimeout)
-	if err := ctx.Err(); err != nil {
+	remoteStart := time.Now()
+	payload, status, reqErr := c.request(ctx, body, headers, clientTimeout)
+	c.stats.recordStageDuration(parent, platDouyinIdx, stageRemoteWait, time.Since(remoteStart))
+	if err = ctx.Err(); err != nil {
+		reason = fallbackReasonWorkerTimeout
 		return nil, err
 	}
-	if err != nil || status != http.StatusOK {
+	if reqErr != nil && status == 0 {
+		reason = fallbackReasonOffline
 		return nil, errUnavailable
 	}
-	return c.validateResponse(ctx, videoID, payload)
+	if reqErr != nil || status != http.StatusOK {
+		reason = fallbackReasonUpstreamEmpty
+		return nil, errUnavailable
+	}
+	valStart := time.Now()
+	var dnsMeta dnsCheckTelemetry
+	rows, reason, dnsMeta, err = c.validateResponseWithTelemetry(ctx, videoID, payload)
+	c.stats.recordStageDuration(parent, platDouyinIdx, stageValidate, time.Since(valStart))
+	c.stats.recordDNSCacheStats(parent, platDouyinIdx, dnsMeta.cacheHits, dnsMeta.cacheMisses, dnsMeta.lookupDur)
+	return rows, err
 }
 
 // ResolveWork requests all domestic rendition URLs and 4K original candidates
@@ -315,8 +333,13 @@ func (c *Client) ResolveOriginal(parent context.Context, videoID string) (rows [
 // rejects the v2 request with HTTP 400, ErrProtocolV1 is returned so the
 // caller can fall back to ResolveOriginal.
 func (c *Client) ResolveWork(parent context.Context, awemeID string) (work *douyin.ShanghaiWork, err error) {
+	totalStart := time.Now()
+	reason := fallbackReasonValidationFailed
 	defer func() {
-		c.stats.recordResolveOutcome(parent, platDouyinIdx, err)
+		if !errors.Is(err, douyin.ErrProtocolV1) {
+			c.stats.recordStageDuration(parent, platDouyinIdx, stageTotal, time.Since(totalStart))
+		}
+		c.stats.recordResolveOutcomeWithReason(parent, platDouyinIdx, err, reason)
 	}()
 	if err = parent.Err(); err != nil {
 		return nil, err
@@ -331,17 +354,30 @@ func (c *Client) ResolveWork(parent context.Context, awemeID string) (work *douy
 		AwemeID  string `json:"aweme_id"`
 	}{Protocol: ProtocolV2, AwemeID: awemeID})
 	headers := http.Header{"Authorization": {"Bearer " + c.token}, "Content-Type": {"application/json"}, "Accept": {"application/json"}}
-	payload, status, err := c.request(ctx, body, headers, WorkTimeout)
-	if err := ctx.Err(); err != nil {
+	remoteStart := time.Now()
+	payload, status, reqErr := c.request(ctx, body, headers, WorkTimeout)
+	c.stats.recordStageDuration(parent, platDouyinIdx, stageRemoteWait, time.Since(remoteStart))
+	if err = ctx.Err(); err != nil {
+		reason = fallbackReasonWorkerTimeout
 		return nil, err
 	}
 	if status == http.StatusBadRequest {
 		return nil, douyin.ErrProtocolV1
 	}
-	if err != nil || status != http.StatusOK {
+	if reqErr != nil && status == 0 {
+		reason = fallbackReasonOffline
 		return nil, errUnavailable
 	}
-	return c.validateWorkResponse(ctx, awemeID, payload)
+	if reqErr != nil || status != http.StatusOK {
+		reason = fallbackReasonUpstreamEmpty
+		return nil, errUnavailable
+	}
+	valStart := time.Now()
+	var dnsMeta dnsCheckTelemetry
+	work, reason, dnsMeta, err = c.validateWorkResponseWithTelemetry(ctx, awemeID, payload)
+	c.stats.recordStageDuration(parent, platDouyinIdx, stageValidate, time.Since(valStart))
+	c.stats.recordDNSCacheStats(parent, platDouyinIdx, dnsMeta.cacheHits, dnsMeta.cacheMisses, dnsMeta.lookupDur)
+	return work, err
 }
 
 // ResolveBilibili requests domestic Bilibili stream observations for (bvid, cid)
@@ -364,9 +400,12 @@ func (c *Client) ResolveBilibiliPending(parent context.Context, bvid string, cid
 	if !c.BilibiliEnabled() {
 		return nil, nil, errUnavailable
 	}
+	totalStart := time.Now()
+	reason := fallbackReasonValidationFailed
 	defer func() {
+		c.stats.recordStageDuration(parent, platBilibiliIdx, stageTotal, time.Since(totalStart))
 		if err != nil {
-			c.stats.recordResolveOutcome(parent, platBilibiliIdx, err)
+			c.stats.recordResolveOutcomeWithReason(parent, platBilibiliIdx, err, reason)
 		}
 	}()
 	if err = parent.Err(); err != nil {
@@ -384,14 +423,26 @@ func (c *Client) ResolveBilibiliPending(parent context.Context, bvid string, cid
 		CID      int64  `json:"cid"`
 	}{Protocol: ProtocolV2, TaskType: TaskBilibili, BVID: bvid, CID: cid})
 	headers := http.Header{"Authorization": {"Bearer " + c.token}, "Content-Type": {"application/json"}, "Accept": {"application/json"}}
-	payload, status, err := c.request(ctx, body, headers, BilibiliTimeout)
-	if err := ctx.Err(); err != nil {
+	remoteStart := time.Now()
+	payload, status, reqErr := c.request(ctx, body, headers, BilibiliTimeout)
+	c.stats.recordStageDuration(parent, platBilibiliIdx, stageRemoteWait, time.Since(remoteStart))
+	if err = ctx.Err(); err != nil {
+		reason = fallbackReasonWorkerTimeout
 		return nil, nil, err
 	}
-	if err != nil || status != http.StatusOK {
+	if reqErr != nil && status == 0 {
+		reason = fallbackReasonOffline
 		return nil, nil, errUnavailable
 	}
-	play, err = c.validateBilibiliResponse(ctx, bvid, cid, payload)
+	if reqErr != nil || status != http.StatusOK {
+		reason = fallbackReasonUpstreamEmpty
+		return nil, nil, errUnavailable
+	}
+	valStart := time.Now()
+	var dnsMeta dnsCheckTelemetry
+	play, reason, dnsMeta, err = c.validateBilibiliResponseWithTelemetry(ctx, bvid, cid, payload)
+	c.stats.recordStageDuration(parent, platBilibiliIdx, stageValidate, time.Since(valStart))
+	c.stats.recordDNSCacheStats(parent, platBilibiliIdx, dnsMeta.cacheHits, dnsMeta.cacheMisses, dnsMeta.lookupDur)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -399,9 +450,9 @@ func (c *Client) ResolveBilibiliPending(parent context.Context, bvid string, cid
 	finish = func(matched bool) {
 		once.Do(func() {
 			if matched {
-				c.stats.recordResolveOutcome(parent, platBilibiliIdx, nil)
+				c.stats.recordResolveOutcomeWithReason(parent, platBilibiliIdx, nil, fallbackReasonNone)
 			} else {
-				c.stats.recordResolveOutcome(parent, platBilibiliIdx, errUnavailable)
+				c.stats.recordResolveOutcomeWithReason(parent, platBilibiliIdx, errUnavailable, fallbackReasonQualityMismatch)
 			}
 		})
 	}
@@ -424,18 +475,34 @@ func (c *Client) PlatformStatsSnapshot() PlatformBreakdown {
 	return c.stats.platformBreakdown()
 }
 
+type dnsCheckTelemetry struct {
+	cacheHits     uint64
+	cacheMisses   uint64
+	lookupDur     time.Duration
+	timedOut      bool
+	timedOutHosts map[string]bool
+}
+
 func (c *responseValidator) validateResponse(ctx context.Context, videoID string, payload []byte) ([]unified.Object, error) {
+	rows, _, _, err := c.validateResponseWithTelemetry(ctx, videoID, payload)
+	return rows, err
+}
+
+func (c *responseValidator) validateResponseWithTelemetry(ctx context.Context, videoID string, payload []byte) ([]unified.Object, fallbackReason, dnsCheckTelemetry, error) {
+	if len(payload) == 0 || bytes.Equal(bytes.TrimSpace(payload), []byte("null")) {
+		return nil, fallbackReasonUpstreamEmpty, dnsCheckTelemetry{}, errUnavailable
+	}
 	if len(payload) > maxV1ResponseBytes {
-		return nil, errUnavailable
+		return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, errUnavailable
 	}
 	d := json.NewDecoder(bytes.NewReader(payload))
 	d.UseNumber()
 	d.DisallowUnknownFields()
 	var result Response
 	if d.Decode(&result) != nil || d.Decode(&struct{}{}) != io.EOF || result.VideoID != videoID || len(result.Candidates) < 1 || len(result.Candidates) > 2 {
-		return nil, errUnavailable
+		return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, errUnavailable
 	}
-	return c.validateCandidates(ctx, result.Candidates, c.currentTime().Unix(), nil)
+	return c.validateCandidatesWithTelemetry(ctx, result.Candidates, c.currentTime().Unix(), nil)
 }
 
 type preparedCandidate struct {
@@ -496,32 +563,40 @@ type preparedRenditionGroup struct {
 }
 
 func (c *responseValidator) validateWorkResponse(ctx context.Context, awemeID string, payload []byte) (*douyin.ShanghaiWork, error) {
-	if len(payload) == 0 || len(payload) > maxResponseBytes || bytes.Equal(bytes.TrimSpace(payload), []byte("null")) {
-		return nil, errUnavailable
+	work, _, _, err := c.validateWorkResponseWithTelemetry(ctx, awemeID, payload)
+	return work, err
+}
+
+func (c *responseValidator) validateWorkResponseWithTelemetry(ctx context.Context, awemeID string, payload []byte) (*douyin.ShanghaiWork, fallbackReason, dnsCheckTelemetry, error) {
+	if len(payload) == 0 || bytes.Equal(bytes.TrimSpace(payload), []byte("null")) {
+		return nil, fallbackReasonUpstreamEmpty, dnsCheckTelemetry{}, errUnavailable
+	}
+	if len(payload) > maxResponseBytes {
+		return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, errUnavailable
 	}
 	d := json.NewDecoder(bytes.NewReader(payload))
 	d.UseNumber()
 	d.DisallowUnknownFields()
 	var result WorkResponse
 	if d.Decode(&result) != nil || d.Decode(&struct{}{}) != io.EOF {
-		return nil, errUnavailable
+		return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, errUnavailable
 	}
 	// Legacy v1 receipt shape (no protocol field): handle with v1 rules.
 	if result.Protocol == 0 {
 		if result.AwemeID != "" || result.Renditions != nil || !ValidVideoID(result.VideoID) {
-			return nil, errUnavailable
+			return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, errUnavailable
 		}
-		rows, err := c.validateResponse(ctx, result.VideoID, payload)
+		rows, reason, dnsMeta, err := c.validateResponseWithTelemetry(ctx, result.VideoID, payload)
 		if err != nil {
-			return nil, err
+			return nil, reason, dnsMeta, err
 		}
-		return &douyin.ShanghaiWork{VideoID: result.VideoID, Candidates: rows}, nil
+		return &douyin.ShanghaiWork{VideoID: result.VideoID, Candidates: rows}, fallbackReasonNone, dnsMeta, nil
 	}
 	if result.Protocol != ProtocolV2 || result.AwemeID != awemeID ||
 		len(result.Candidates) > 2 || len(result.Renditions) > douyin.MaxShanghaiRenditionObjects ||
 		(result.VideoID != "" && !ValidVideoID(result.VideoID)) ||
 		(len(result.Candidates) > 0 && result.VideoID == "") {
-		return nil, errUnavailable
+		return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, errUnavailable
 	}
 	now := c.currentTime().Unix()
 
@@ -531,7 +606,7 @@ func (c *responseValidator) validateWorkResponse(ctx context.Context, awemeID st
 		var err error
 		prepCandidates, err = prepareCandidates(result.Candidates, now)
 		if err != nil {
-			return nil, err
+			return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, err
 		}
 	}
 	hostSeen := map[string]bool{}
@@ -549,7 +624,7 @@ func (c *responseValidator) validateWorkResponse(ctx context.Context, awemeID st
 	var prepRenditions []preparedRenditionGroup
 	for declaredKey, urls := range result.Renditions {
 		if len(urls) > douyin.MaxShanghaiRenditionURLs {
-			return nil, errUnavailable
+			return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, errUnavailable
 		}
 		if declaredKey == "" {
 			continue
@@ -585,18 +660,27 @@ func (c *responseValidator) validateWorkResponse(ctx context.Context, awemeID st
 
 	// Phase 2: Bounded concurrent DNS check with per-host timeout isolation and short TTL cache.
 	var dnsOK map[string]bool
+	var dnsMeta dnsCheckTelemetry
 	if len(hosts) > 0 {
 		var err error
-		dnsOK, err = c.checkPublicHosts(ctx, hosts)
+		dnsOK, dnsMeta, err = c.checkPublicHostsWithTelemetry(ctx, hosts)
 		if err != nil {
-			return nil, err
+			reason := fallbackReasonValidationFailed
+			if dnsMeta.timedOut || errors.Is(err, context.DeadlineExceeded) {
+				reason = fallbackReasonDNSTimeout
+			}
+			return nil, reason, dnsMeta, err
 		}
 	}
 
 	var candidates []unified.Object
 	for _, cand := range prepCandidates {
 		if !dnsOK[cand.route] {
-			return nil, errUnavailable
+			reason := fallbackReasonValidationFailed
+			if dnsMeta.timedOutHosts[cand.route] {
+				reason = fallbackReasonDNSTimeout
+			}
+			return nil, reason, dnsMeta, errUnavailable
 		}
 		row := unified.Object{
 			"url":           cand.url,
@@ -633,13 +717,17 @@ func (c *responseValidator) validateWorkResponse(ctx context.Context, awemeID st
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		reason := fallbackReasonValidationFailed
+		if errors.Is(err, context.DeadlineExceeded) {
+			reason = fallbackReasonDNSTimeout
+		}
+		return nil, reason, dnsMeta, err
 	}
 	return &douyin.ShanghaiWork{
 		VideoID:    result.VideoID,
 		Candidates: candidates,
 		Renditions: renditions,
-	}, nil
+	}, fallbackReasonNone, dnsMeta, nil
 }
 
 type preparedBiliURL struct {
@@ -655,14 +743,22 @@ type preparedBiliTrack struct {
 }
 
 func (c *responseValidator) validateBilibiliResponse(ctx context.Context, bvid string, cid int64, payload []byte) (*bilibili.ShanghaiPlay, error) {
-	if len(payload) == 0 || len(payload) > maxResponseBytes || bytes.Equal(bytes.TrimSpace(payload), []byte("null")) {
-		return nil, errUnavailable
+	play, _, _, err := c.validateBilibiliResponseWithTelemetry(ctx, bvid, cid, payload)
+	return play, err
+}
+
+func (c *responseValidator) validateBilibiliResponseWithTelemetry(ctx context.Context, bvid string, cid int64, payload []byte) (*bilibili.ShanghaiPlay, fallbackReason, dnsCheckTelemetry, error) {
+	if len(payload) == 0 || bytes.Equal(bytes.TrimSpace(payload), []byte("null")) {
+		return nil, fallbackReasonUpstreamEmpty, dnsCheckTelemetry{}, errUnavailable
+	}
+	if len(payload) > maxResponseBytes {
+		return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, errUnavailable
 	}
 	d := json.NewDecoder(bytes.NewReader(payload))
 	d.DisallowUnknownFields()
 	var result bilibili.ShanghaiPlay
 	if d.Decode(&result) != nil || d.Decode(&struct{}{}) != io.EOF {
-		return nil, errUnavailable
+		return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, errUnavailable
 	}
 	if result.BVID != bvid || result.CID != cid || !bilibili.ValidBVID(result.BVID) || !bilibili.ValidCID(result.CID) ||
 		len(result.DURLPieces) > bilibili.MaxShanghaiDURLPieces ||
@@ -670,7 +766,7 @@ func (c *responseValidator) validateBilibiliResponse(ctx context.Context, bvid s
 		len(result.DashAudio) > bilibili.MaxShanghaiDashTracks ||
 		(len(result.DURLPieces) == 0 && result.DURLQuality != 0) ||
 		(len(result.DURLPieces) > 0 && result.DURLQuality <= 0) {
-		return nil, errUnavailable
+		return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, errUnavailable
 	}
 
 	now := c.currentTime().Unix()
@@ -708,7 +804,7 @@ func (c *responseValidator) validateBilibiliResponse(ctx context.Context, bvid s
 	for _, piece := range result.DURLPieces {
 		parsed, err := prepareURLs(piece.URLs)
 		if err != nil {
-			return nil, err
+			return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, err
 		}
 		if len(parsed) == 0 {
 			durlSyntacticallyOK = false
@@ -741,11 +837,11 @@ func (c *responseValidator) validateBilibiliResponse(ctx context.Context, bvid s
 
 	prepVideo, err := prepareTracks(result.DashVideo)
 	if err != nil {
-		return nil, err
+		return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, err
 	}
 	prepAudio, err := prepareTracks(result.DashAudio)
 	if err != nil {
-		return nil, err
+		return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, err
 	}
 
 	hostSeen := map[string]bool{}
@@ -774,13 +870,17 @@ func (c *responseValidator) validateBilibiliResponse(ctx context.Context, bvid s
 		}
 	}
 	if len(hosts) == 0 {
-		return nil, errUnavailable
+		return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, errUnavailable
 	}
 
 	// Phase 2: Bounded concurrent DNS check with per-host 1.5s timeout isolation and short TTL cache.
-	dnsOK, err := c.checkPublicHosts(ctx, hosts)
+	dnsOK, dnsMeta, err := c.checkPublicHostsWithTelemetry(ctx, hosts)
 	if err != nil {
-		return nil, err
+		reason := fallbackReasonValidationFailed
+		if dnsMeta.timedOut || errors.Is(err, context.DeadlineExceeded) {
+			reason = fallbackReasonDNSTimeout
+		}
+		return nil, reason, dnsMeta, err
 	}
 
 	out := &bilibili.ShanghaiPlay{
@@ -834,12 +934,20 @@ func (c *responseValidator) validateBilibiliResponse(ctx context.Context, bvid s
 	out.DashVideo = filterTracks(prepVideo)
 	out.DashAudio = filterTracks(prepAudio)
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		reason := fallbackReasonValidationFailed
+		if errors.Is(err, context.DeadlineExceeded) {
+			reason = fallbackReasonDNSTimeout
+		}
+		return nil, reason, dnsMeta, err
 	}
 	if !out.HasAnyRoute() {
-		return nil, errUnavailable
+		reason := fallbackReasonValidationFailed
+		if dnsMeta.timedOut {
+			reason = fallbackReasonDNSTimeout
+		}
+		return nil, reason, dnsMeta, errUnavailable
 	}
-	return out, nil
+	return out, fallbackReasonNone, dnsMeta, nil
 }
 
 func validWireCodecs(s string) bool {
@@ -878,8 +986,17 @@ func (c *responseValidator) checkPublicHost(ctx context.Context, host string) (b
 }
 
 func (c *responseValidator) checkPublicHosts(ctx context.Context, hosts []string) (map[string]bool, error) {
+	res, _, err := c.checkPublicHostsWithTelemetry(ctx, hosts)
+	return res, err
+}
+
+func (c *responseValidator) checkPublicHostsWithTelemetry(ctx context.Context, hosts []string) (map[string]bool, dnsCheckTelemetry, error) {
+	var meta dnsCheckTelemetry
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		if errors.Is(err, context.DeadlineExceeded) {
+			meta.timedOut = true
+		}
+		return nil, meta, err
 	}
 	unique := make([]string, 0, len(hosts))
 	seen := make(map[string]bool, len(hosts))
@@ -893,7 +1010,7 @@ func (c *responseValidator) checkPublicHosts(ctx context.Context, hosts []string
 	}
 	result := make(map[string]bool, len(unique))
 	if len(unique) == 0 {
-		return result, nil
+		return result, meta, nil
 	}
 
 	now := c.currentTime()
@@ -903,6 +1020,7 @@ func (c *responseValidator) checkPublicHosts(ctx context.Context, hosts []string
 			if cachedIPs, ok := c.dnsCache.get(host, now); ok {
 				if allPublicIPs(cachedIPs) {
 					result[host] = true
+					meta.cacheHits++
 					continue
 				}
 				c.dnsCache.evict(host)
@@ -912,26 +1030,37 @@ func (c *responseValidator) checkPublicHosts(ctx context.Context, hosts []string
 	}
 	if len(misses) == 0 {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			if errors.Is(err, context.DeadlineExceeded) {
+				meta.timedOut = true
+			}
+			return nil, meta, err
 		}
-		return result, nil
+		return result, meta, nil
 	}
+	meta.cacheMisses = uint64(len(misses))
 
 	lookupFn := c.lookup
 	if lookupFn == nil {
 		lookupFn = net.DefaultResolver.LookupNetIP
 	}
 
+	lookupStart := time.Now()
 	sem := make(chan struct{}, maxValidatorDNSConcurrency)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
+	timedOutHosts := make(map[string]bool)
 
 	for _, host := range misses {
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
 			wg.Wait()
-			return nil, ctx.Err()
+			meta.lookupDur = time.Since(lookupStart)
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) || len(timedOutHosts) > 0 {
+				meta.timedOut = true
+				meta.timedOutHosts = timedOutHosts
+			}
+			return nil, meta, ctx.Err()
 		}
 		wg.Add(1)
 		go func(h string) {
@@ -940,14 +1069,23 @@ func (c *responseValidator) checkPublicHosts(ctx context.Context, hosts []string
 
 			hostCtx, cancel := context.WithTimeout(ctx, defaultValidatorHostLookupLimit)
 			ips, err := lookupFn(hostCtx, "ip", h)
+			hostTimedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(hostCtx.Err(), context.DeadlineExceeded)
 			cancel()
 
 			if ctx.Err() != nil {
+				if hostTimedOut || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					mu.Lock()
+					timedOutHosts[h] = true
+					mu.Unlock()
+				}
 				return
 			}
 			if err != nil || len(ips) == 0 {
 				mu.Lock()
 				result[h] = false
+				if hostTimedOut {
+					timedOutHosts[h] = true
+				}
 				mu.Unlock()
 				return
 			}
@@ -969,16 +1107,29 @@ func (c *responseValidator) checkPublicHosts(ctx context.Context, hosts []string
 		}(host)
 	}
 	wg.Wait()
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	meta.lookupDur = time.Since(lookupStart)
+	if len(timedOutHosts) > 0 {
+		meta.timedOut = true
+		meta.timedOutHosts = timedOutHosts
 	}
-	return result, nil
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			meta.timedOut = true
+		}
+		return nil, meta, err
+	}
+	return result, meta, nil
 }
 
 func (c *responseValidator) validateCandidates(ctx context.Context, candidates []Candidate, now int64, dnsOK map[string]bool) ([]unified.Object, error) {
+	rows, _, _, err := c.validateCandidatesWithTelemetry(ctx, candidates, now, dnsOK)
+	return rows, err
+}
+
+func (c *responseValidator) validateCandidatesWithTelemetry(ctx context.Context, candidates []Candidate, now int64, dnsOK map[string]bool) ([]unified.Object, fallbackReason, dnsCheckTelemetry, error) {
 	prep, err := prepareCandidates(candidates, now)
 	if err != nil {
-		return nil, err
+		return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, err
 	}
 	var toCheck []string
 	for _, cand := range prep {
@@ -988,10 +1139,16 @@ func (c *responseValidator) validateCandidates(ctx context.Context, candidates [
 			toCheck = append(toCheck, cand.route)
 		}
 	}
+	var dnsMeta dnsCheckTelemetry
 	if len(toCheck) > 0 {
-		checked, err := c.checkPublicHosts(ctx, toCheck)
+		checked, meta, err := c.checkPublicHostsWithTelemetry(ctx, toCheck)
+		dnsMeta = meta
 		if err != nil {
-			return nil, err
+			reason := fallbackReasonValidationFailed
+			if dnsMeta.timedOut || errors.Is(err, context.DeadlineExceeded) {
+				reason = fallbackReasonDNSTimeout
+			}
+			return nil, reason, dnsMeta, err
 		}
 		if dnsOK == nil {
 			dnsOK = checked
@@ -1004,7 +1161,11 @@ func (c *responseValidator) validateCandidates(ctx context.Context, candidates [
 	rows := make([]unified.Object, 0, len(prep))
 	for _, cand := range prep {
 		if !dnsOK[cand.route] {
-			return nil, errUnavailable
+			reason := fallbackReasonValidationFailed
+			if dnsMeta.timedOutHosts[cand.route] {
+				reason = fallbackReasonDNSTimeout
+			}
+			return nil, reason, dnsMeta, errUnavailable
 		}
 		row := unified.Object{
 			"url":           cand.url,
@@ -1020,9 +1181,13 @@ func (c *responseValidator) validateCandidates(ctx context.Context, candidates [
 		rows = append(rows, row)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		reason := fallbackReasonValidationFailed
+		if errors.Is(err, context.DeadlineExceeded) {
+			reason = fallbackReasonDNSTimeout
+		}
+		return nil, reason, dnsMeta, err
 	}
-	return rows, nil
+	return rows, fallbackReasonNone, dnsMeta, nil
 }
 
 func (c *Client) request(ctx context.Context, body []byte, headers http.Header, timeout time.Duration) ([]byte, int, error) {

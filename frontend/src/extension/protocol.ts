@@ -1,4 +1,8 @@
-import { EXTENSION_RELEASE_ID } from "../core/capabilityHub";
+import {
+  EXTENSION_RELEASE_ID,
+  KNOWN_EXTENSION_CAPABILITIES,
+  type KnownExtensionCapability,
+} from "../core/capabilityHub";
 import type { UnifiedMedia } from "../types/media";
 import type {
   YouTubeHelperPlayerPayload,
@@ -499,12 +503,10 @@ export type OffscreenChannelMessage =
 // Web SPA <-> Installed Extension External Bridge Contracts (Zero-Secret)
 // ============================================================================
 
-export type WebBridgeCapability =
-  | "dash_mux"
-  | "direct_download"
-  | "youtube_parse"
-  | "youtube_mux"
-  | "tiktok_parse";
+export type WebBridgeCapability = KnownExtensionCapability;
+
+export const WEB_BRIDGE_CAPABILITIES: readonly WebBridgeCapability[] =
+  KNOWN_EXTENSION_CAPABILITIES;
 
 export interface WebExtDashMuxPayload {
   videoRoutes: string[];

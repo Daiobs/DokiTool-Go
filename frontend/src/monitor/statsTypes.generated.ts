@@ -210,6 +210,29 @@ export interface RuntimePolicySummary {
   upstream_blocked_neg_ttl_seconds: number;
 }
 
+export interface ShanghaiFallbackReasons {
+  offline: number;
+  queue_timeout: number;
+  worker_timeout: number;
+  upstream_empty: number;
+  dns_timeout: number;
+  validation_failed: number;
+  quality_mismatch: number;
+}
+
+export interface ShanghaiStageTiming {
+  count: number;
+  sum_ms: number;
+  max_ms: number;
+}
+
+export interface ShanghaiStageLatency {
+  remote_wait: ShanghaiStageTiming;
+  validate: ShanghaiStageTiming;
+  dns_lookup: ShanghaiStageTiming;
+  total: ShanghaiStageTiming;
+}
+
 export interface ShanghaiChannelStats {
   hits: number;
   fallbacks: number;
@@ -219,6 +242,10 @@ export interface ShanghaiChannelStats {
   queue_timeouts: number;
   queue_wait_ms_total: number;
   queue_wait_ms_max: number;
+  fallback_reasons?: ShanghaiFallbackReasons;
+  stage_latency_ms?: ShanghaiStageLatency;
+  dns_cache_hits?: number;
+  dns_cache_misses?: number;
 }
 
 export interface ShanghaiChannelBreakdown {

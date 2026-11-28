@@ -124,7 +124,7 @@
     },
     "youtube": {
       "url": "https://www.youtube.com/watch?v=I9JvDaciaFk",
-      "pool": "slow_parse",
+      "pool": "youtube_slow",
       "tier": "tier_a",
       "server_parse": "optional_with_helper",
       "helper_check": "youtube_context"
@@ -148,17 +148,17 @@
   "tier_b_platforms": {
     "vimeo": {
       "url": "https://vimeo.com/76979871",
-      "pool": "slow_parse",
+      "pool": "generic_slow",
       "tier": "tier_b"
     },
     "reddit": {
       "url": "https://www.reddit.com/r/aww/comments/101b6v2/sample/",
-      "pool": "slow_parse",
+      "pool": "generic_slow",
       "tier": "tier_b"
     },
     "soundcloud": {
       "url": "https://soundcloud.com/forss/flickermood",
-      "pool": "slow_parse",
+      "pool": "generic_slow",
       "tier": "tier_b"
     }
   },

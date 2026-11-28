@@ -22,18 +22,30 @@ export const LOOPBACK_HOST_PERMISSIONS = [
 ] as const;
 
 /**
- * Exact non-wildcard page-parse host permissions strictly isolated from
+ * Client-assisted page-parse host permissions strictly isolated from
  * `PRODUCTION_HOST_PERMISSIONS` / `isWhitelistedMediaUrl` / `CDN_REQUEST_DOMAINS`.
  *
- * Used solely by client-assisted zero-cookie page hydration & shortlink /
- * `/aweme/v1/play/` resolution (e.g. TikTok). Media downloads MUST NEVER pass
+ * Used solely by zero-cookie client-assisted page/player parsing (TikTok page
+ * hydration + `/aweme/v1/play/` and YouTube `sw.js_data` / `youtubei/v1/player`
+ * / `oembed` / `api/timedtext`). Media downloads MUST NEVER pass
  * `isWhitelistedMediaUrl()` via these parse-page hosts.
  */
-export const CLIENT_PARSE_PAGE_HOST_PERMISSIONS = [
+export const TIKTOK_PARSE_PAGE_HOST_PERMISSIONS = [
   "https://www.tiktok.com/*",
   "https://vm.tiktok.com/*",
   "https://vt.tiktok.com/*",
   "https://m.tiktok.com/*",
+] as const;
+
+export const YOUTUBE_PARSE_PAGE_HOST_PERMISSIONS = [
+  "https://youtube.com/*",
+  "https://www.youtube.com/*",
+  "https://*.youtube.com/*",
+] as const;
+
+export const CLIENT_PARSE_PAGE_HOST_PERMISSIONS = [
+  ...TIKTOK_PARSE_PAGE_HOST_PERMISSIONS,
+  ...YOUTUBE_PARSE_PAGE_HOST_PERMISSIONS,
 ] as const;
 
 interface PlatformCdnGroup {
@@ -49,9 +61,6 @@ const PLATFORM_CDN_GROUPS: readonly PlatformCdnGroup[] = [
   {
     group: "youtube",
     httpsHosts: [
-      "youtube.com",
-      "www.youtube.com",
-      "*.youtube.com",
       "*.googlevideo.com",
       "*.ytimg.com",
       "*.ggpht.com",
@@ -231,7 +240,7 @@ function buildCdnRequestDomains(): readonly string[] {
     }
   }
   // Deduplicate and collapse strict subdomains when their parent apex domain is already listed
-  // (e.g., `www.youtube.com` -> `youtube.com`, `media.tumblr.com` -> `tumblr.com`).
+  // (e.g., `media.tumblr.com` -> `tumblr.com`).
   const unique = Array.from(new Set(rawDomains));
   const uniqueSet = new Set(unique);
   const deduped = unique.filter((domain) => {
@@ -606,6 +615,107 @@ export function isWhitelistedMediaUrl(
     hostname,
     reason: `媒体域名 ${hostname} 未收录于扩展白名单`,
   };
+}
+
+const PARSED_YOUTUBE_PARSE_RULES: readonly ParsedMatchRule[] =
+  YOUTUBE_PARSE_PAGE_HOST_PERMISSIONS.map((pattern) => {
+    const match = /^(https?):\/\/(\*\.)?([a-z0-9.-]+)\/\*$/.exec(pattern);
+    if (!match) {
+      throw new Error(`Invalid YouTube parse host permission pattern: ${pattern}`);
+    }
+    return {
+      scheme: `${match[1]}:` as "http:" | "https:",
+      host: match[3].toLowerCase(),
+      allowSubdomains: Boolean(match[2]),
+    };
+  });
+
+/**
+ * Checks whether a URL is an authorized YouTube client-parse page/API host
+ * (`https://youtube.com/*`, `https://www.youtube.com/*`, `https://*.youtube.com/*`),
+ * strictly isolated from `isWhitelistedMediaUrl()`.
+ */
+export function isWhitelistedYouTubeParseUrl(
+  rawUrl: string,
+): MediaWhitelistCheckResult {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+    return { allowed: false, hostname: "", reason: "解析链接为空" };
+  }
+  const trimmed = rawUrl.trim();
+  if (trimmed.length > 8192 || hasUnsafeUrlChars(trimmed) || hasRawEmptyPort(trimmed)) {
+    return { allowed: false, hostname: "", reason: "解析链接包含非法字符" };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { allowed: false, hostname: "", reason: "解析链接格式无效" };
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (!hostname) {
+    return { allowed: false, hostname: "", reason: "解析链接缺少主机名" };
+  }
+  if (parsed.username || parsed.password || trimmed.includes("@")) {
+    return { allowed: false, hostname, reason: "解析链接不允许包含凭据信息" };
+  }
+  if (parsed.hash || trimmed.includes("#")) {
+    return { allowed: false, hostname, reason: "解析链接不允许包含片段锚点" };
+  }
+  if (parsed.protocol !== "https:" || parsed.port !== "") {
+    return {
+      allowed: false,
+      hostname,
+      reason: "YouTube 解析接口仅允许标准 HTTPS 地址",
+    };
+  }
+  if (!VALID_DNS_HOSTNAME.test(hostname) || isIpv4Literal(hostname)) {
+    return { allowed: false, hostname, reason: `域名 ${hostname} 不在解析白名单内` };
+  }
+  for (const rule of PARSED_YOUTUBE_PARSE_RULES) {
+    if (parsed.protocol !== rule.scheme) continue;
+    if (hostname === rule.host) {
+      return { allowed: true, hostname };
+    }
+    if (rule.allowSubdomains && hostname.endsWith(`.${rule.host}`)) {
+      return { allowed: true, hostname };
+    }
+  }
+  return {
+    allowed: false,
+    hostname,
+    reason: `域名 ${hostname} 不在 YouTube 解析白名单内`,
+  };
+}
+
+/**
+ * Checks whether a subtitle track URL is permitted to be fetched by the extension.
+ * Allows all `isWhitelistedMediaUrl()` CDNs plus strictly scoped YouTube
+ * `https://(www.)youtube.com/api/timedtext` endpoints (never arbitrary youtube.com pages).
+ */
+export function isWhitelistedSubtitleUrl(
+  rawUrl: string,
+  extraAllowedOrigins?: string[],
+): MediaWhitelistCheckResult {
+  const mediaCheck = isWhitelistedMediaUrl(rawUrl, extraAllowedOrigins);
+  if (mediaCheck.allowed) {
+    return mediaCheck;
+  }
+  const ytParseCheck = isWhitelistedYouTubeParseUrl(rawUrl);
+  if (ytParseCheck.allowed) {
+    try {
+      const parsed = new URL(rawUrl.trim());
+      if (
+        (ytParseCheck.hostname === "www.youtube.com" ||
+          ytParseCheck.hostname === "youtube.com") &&
+        parsed.pathname === "/api/timedtext"
+      ) {
+        return { allowed: true, hostname: ytParseCheck.hostname };
+      }
+    } catch {
+      // fall through to rejection
+    }
+  }
+  return mediaCheck;
 }
 
 export interface NativeBrowserDownloadCheckResult {

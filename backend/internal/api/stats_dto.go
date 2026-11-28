@@ -96,16 +96,47 @@ type YTDLPSlotStatsSnapshot struct {
 	ByChannel        YTDLPChannelBreakdown    `json:"by_channel"`
 }
 
+// ShanghaiFallbackReasons breaks down Shanghai fallbacks across a closed
+// low-cardinality set of 7 failure causes (sum == fallbacks).
+type ShanghaiFallbackReasons struct {
+	Offline          uint64 `json:"offline"`
+	QueueTimeout     uint64 `json:"queue_timeout"`
+	WorkerTimeout    uint64 `json:"worker_timeout"`
+	UpstreamEmpty    uint64 `json:"upstream_empty"`
+	DNSTimeout       uint64 `json:"dns_timeout"`
+	ValidationFailed uint64 `json:"validation_failed"`
+	QualityMismatch  uint64 `json:"quality_mismatch"`
+}
+
+// ShanghaiStageTiming reports count, cumulative ms, and max ms for one stage.
+type ShanghaiStageTiming struct {
+	Count uint64 `json:"count"`
+	SumMS uint64 `json:"sum_ms"`
+	MaxMS uint64 `json:"max_ms"`
+}
+
+// ShanghaiStageLatency reports per-stage Shanghai resolution timings in milliseconds.
+type ShanghaiStageLatency struct {
+	RemoteWait ShanghaiStageTiming `json:"remote_wait"`
+	Validate   ShanghaiStageTiming `json:"validate"`
+	DNSLookup  ShanghaiStageTiming `json:"dns_lookup"`
+	Total      ShanghaiStageTiming `json:"total"`
+}
+
 // ShanghaiChannelStats is the stable HTTP /api/stats DTO for one Shanghai exit channel slice.
 type ShanghaiChannelStats struct {
-	Hits             uint64 `json:"hits"`
-	Fallbacks        uint64 `json:"fallbacks"`
-	Canceled         uint64 `json:"canceled"`
-	QueueWaits       uint64 `json:"queue_waits"`
-	QueueGranted     uint64 `json:"queue_granted"`
-	QueueTimeouts    uint64 `json:"queue_timeouts"`
-	QueueWaitMSTotal uint64 `json:"queue_wait_ms_total"`
-	QueueWaitMSMax   uint64 `json:"queue_wait_ms_max"`
+	Hits             uint64                  `json:"hits"`
+	Fallbacks        uint64                  `json:"fallbacks"`
+	Canceled         uint64                  `json:"canceled"`
+	QueueWaits       uint64                  `json:"queue_waits"`
+	QueueGranted     uint64                  `json:"queue_granted"`
+	QueueTimeouts    uint64                  `json:"queue_timeouts"`
+	QueueWaitMSTotal uint64                  `json:"queue_wait_ms_total"`
+	QueueWaitMSMax   uint64                  `json:"queue_wait_ms_max"`
+	FallbackReasons  ShanghaiFallbackReasons `json:"fallback_reasons"`
+	StageLatencyMS   ShanghaiStageLatency    `json:"stage_latency_ms"`
+	DNSCacheHits     uint64                  `json:"dns_cache_hits"`
+	DNSCacheMisses   uint64                  `json:"dns_cache_misses"`
 }
 
 // ShanghaiChannelBreakdown separates Shanghai metrics between anonymous and owner callers.
@@ -212,6 +243,14 @@ func toAPIYTDLPSlotStats(in ytengine.SlotStatsSnapshot) YTDLPSlotStatsSnapshot {
 	}
 }
 
+func toAPIShanghaiStageTiming(in shresolver.StageTimingSnapshot) ShanghaiStageTiming {
+	return ShanghaiStageTiming{
+		Count: in.Count,
+		SumMS: in.SumMS,
+		MaxMS: in.MaxMS,
+	}
+}
+
 func toAPIShanghaiChannelStats(in shresolver.ChannelStatsSnapshot) ShanghaiChannelStats {
 	return ShanghaiChannelStats{
 		Hits:             in.Hits,
@@ -222,6 +261,23 @@ func toAPIShanghaiChannelStats(in shresolver.ChannelStatsSnapshot) ShanghaiChann
 		QueueTimeouts:    in.QueueTimeouts,
 		QueueWaitMSTotal: in.QueueWaitMSTotal,
 		QueueWaitMSMax:   in.QueueWaitMSMax,
+		FallbackReasons: ShanghaiFallbackReasons{
+			Offline:          in.FallbackReasons.Offline,
+			QueueTimeout:     in.FallbackReasons.QueueTimeout,
+			WorkerTimeout:    in.FallbackReasons.WorkerTimeout,
+			UpstreamEmpty:    in.FallbackReasons.UpstreamEmpty,
+			DNSTimeout:       in.FallbackReasons.DNSTimeout,
+			ValidationFailed: in.FallbackReasons.ValidationFailed,
+			QualityMismatch:  in.FallbackReasons.QualityMismatch,
+		},
+		StageLatencyMS: ShanghaiStageLatency{
+			RemoteWait: toAPIShanghaiStageTiming(in.StageLatencyMS.RemoteWait),
+			Validate:   toAPIShanghaiStageTiming(in.StageLatencyMS.Validate),
+			DNSLookup:  toAPIShanghaiStageTiming(in.StageLatencyMS.DNSLookup),
+			Total:      toAPIShanghaiStageTiming(in.StageLatencyMS.Total),
+		},
+		DNSCacheHits:   in.DNSCacheHits,
+		DNSCacheMisses: in.DNSCacheMisses,
 	}
 }
 

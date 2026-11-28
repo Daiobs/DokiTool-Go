@@ -23,7 +23,7 @@ import {
   isValidGooglevideoPlaybackUrl,
   selectYouTubeMuxPair,
 } from "../../utils/youtubeHelperCore";
-import { isPlaceholderPartTitle } from "../../core/media";
+import { isPlaceholderPartTitle, platformUsesTbvideo } from "../../core/media";
 import {
   computeEarliestExpiresAtMs,
   extractDashMuxSpec,
@@ -69,7 +69,7 @@ function buildFileRoutesWithTbvideoFallback(
   const tbvideo = item.tbvideo;
   if (
     item.type === "video" &&
-    (platform === "zuiyou" || platform === "pipigx") &&
+    platformUsesTbvideo(platform) &&
     tbvideo?.platform === platform
   ) {
     const sourceId = target.source.id;
@@ -625,9 +625,7 @@ export function buildEnqueueItemsForMedia(
         item,
         media.platform,
       );
-      const isYtDirect =
-        media.platform === "youtube" &&
-        isValidGooglevideoPlaybackUrl(routes[0]);
+      const isYtDirect = isValidGooglevideoPlaybackUrl(routes[0]);
       leaves.push({
         title: itemDisplayTitle,
         entryStem: isMultiItemCollection
