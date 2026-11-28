@@ -608,7 +608,24 @@ curl --fail-with-body --silent --show-error --get 'https://snap.example.com/api/
           "queue_granted": 4,
           "queue_timeouts": 2,
           "queue_wait_ms_total": 720,
-          "queue_wait_ms_max": 300
+          "queue_wait_ms_max": 300,
+          "fallback_reasons": {
+            "offline": 0,
+            "queue_timeout": 2,
+            "worker_timeout": 0,
+            "upstream_empty": 0,
+            "dns_timeout": 0,
+            "validation_failed": 0,
+            "quality_mismatch": 0
+          },
+          "stage_latency_ms": {
+            "remote_wait": { "count": 70, "sum_ms": 21000, "max_ms": 840 },
+            "validate": { "count": 70, "sum_ms": 1400, "max_ms": 95 },
+            "dns_lookup": { "count": 6, "sum_ms": 420, "max_ms": 120 },
+            "total": { "count": 72, "sum_ms": 23800, "max_ms": 1250 }
+          },
+          "dns_cache_hits": 64,
+          "dns_cache_misses": 6
         },
         "by_channel": {
           "anonymous": {

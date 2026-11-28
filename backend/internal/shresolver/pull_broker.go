@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/netip"
@@ -229,9 +230,9 @@ func (b *PullBroker) newPullTaskLocked(ctx context.Context, protocol int, taskTy
 	return t
 }
 
-func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, videoID, awemeID, bvid string, cid int64) (*pullTask, error) {
+func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, videoID, awemeID, bvid string, cid int64) (*pullTask, fallbackReason, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, fallbackReasonWorkerTimeout, err
 	}
 	platIdx := platDouyinIdx
 	if taskType == TaskBilibili {
@@ -251,17 +252,17 @@ func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, vi
 			t := b.newPullTaskLocked(ctx, protocol, taskType, videoID, awemeID, bvid, cid)
 			w.job <- t.job
 			b.mu.Unlock()
-			return t, nil
+			return t, fallbackReasonNone, nil
 		}
 		if taskType == "" && protocol == ProtocolV2 && len(b.waiting) > 0 {
 			// Only legacy v1 workers are waiting; preserve their claim so
 			// ResolveOriginal can dispatch a v1 video_id lease after detail completes.
 			b.mu.Unlock()
-			return nil, douyin.ErrProtocolV1
+			return nil, fallbackReasonNone, douyin.ErrProtocolV1
 		}
 	} else if len(b.waiting) > 0 {
 		b.mu.Unlock()
-		return nil, errUnavailable
+		return nil, fallbackReasonQueueTimeout, errUnavailable
 	}
 
 	wait := b.queueWait
@@ -269,9 +270,13 @@ func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, vi
 	if taskType == TaskBilibili {
 		hasRecent = b.hasRecentBilibiliClaimLocked()
 	}
-	if wait <= 0 || b.queueCap <= 0 || len(b.queue) >= b.queueCap || !hasRecent {
+	if !hasRecent {
 		b.mu.Unlock()
-		return nil, errUnavailable
+		return nil, fallbackReasonOffline, errUnavailable
+	}
+	if wait <= 0 || b.queueCap <= 0 || len(b.queue) >= b.queueCap {
+		b.mu.Unlock()
+		return nil, fallbackReasonQueueTimeout, errUnavailable
 	}
 	entry := &pullQueueEntry{
 		ctx:      ctx,
@@ -301,14 +306,14 @@ func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, vi
 				b.mu.Unlock()
 			}
 			b.stats.recordQueueWait(chIdx, platIdx, waitDur, queueOutcomeCanceled)
-			return nil, err
+			return nil, fallbackReasonWorkerTimeout, err
 		}
 		if out.task != nil {
 			b.stats.recordQueueWait(chIdx, platIdx, waitDur, queueOutcomeGranted)
-		} else {
-			b.stats.recordQueueWait(chIdx, platIdx, waitDur, queueOutcomeOther)
+			return out.task, fallbackReasonNone, out.err
 		}
-		return out.task, out.err
+		b.stats.recordQueueWait(chIdx, platIdx, waitDur, queueOutcomeOther)
+		return nil, fallbackReasonQueueTimeout, out.err
 	case <-ctx.Done():
 		waitDur := time.Since(waitStart)
 		b.mu.Lock()
@@ -317,7 +322,7 @@ func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, vi
 			b.queue = slices.DeleteFunc(b.queue, func(v *pullQueueEntry) bool { return v == entry })
 			b.mu.Unlock()
 			b.stats.recordQueueWait(chIdx, platIdx, waitDur, queueOutcomeCanceled)
-			return nil, ctx.Err()
+			return nil, fallbackReasonWorkerTimeout, ctx.Err()
 		}
 		b.mu.Unlock()
 		out := <-entry.ready
@@ -327,7 +332,7 @@ func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, vi
 			b.mu.Unlock()
 		}
 		b.stats.recordQueueWait(chIdx, platIdx, waitDur, queueOutcomeCanceled)
-		return nil, ctx.Err()
+		return nil, fallbackReasonWorkerTimeout, ctx.Err()
 	case <-timer.C:
 		waitDur := time.Since(waitStart)
 		b.mu.Lock()
@@ -336,7 +341,7 @@ func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, vi
 			b.queue = slices.DeleteFunc(b.queue, func(v *pullQueueEntry) bool { return v == entry })
 			b.mu.Unlock()
 			b.stats.recordQueueWait(chIdx, platIdx, waitDur, queueOutcomeTimeout)
-			return nil, errUnavailable
+			return nil, fallbackReasonQueueTimeout, errUnavailable
 		}
 		b.mu.Unlock()
 		out := <-entry.ready
@@ -347,20 +352,25 @@ func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, vi
 				b.mu.Unlock()
 			}
 			b.stats.recordQueueWait(chIdx, platIdx, waitDur, queueOutcomeCanceled)
-			return nil, err
+			return nil, fallbackReasonWorkerTimeout, err
 		}
 		if out.task != nil {
 			b.stats.recordQueueWait(chIdx, platIdx, waitDur, queueOutcomeGranted)
-		} else {
-			b.stats.recordQueueWait(chIdx, platIdx, waitDur, queueOutcomeOther)
+			return out.task, fallbackReasonNone, out.err
 		}
-		return out.task, out.err
+		b.stats.recordQueueWait(chIdx, platIdx, waitDur, queueOutcomeOther)
+		return nil, fallbackReasonQueueTimeout, out.err
 	}
 }
 
 func (b *PullBroker) ResolveOriginal(parent context.Context, videoID string) (rows []unified.Object, err error) {
+	totalStart := time.Now()
+	reason := fallbackReasonValidationFailed
 	defer func() {
-		b.stats.recordResolveOutcome(parent, platDouyinIdx, err)
+		if !errors.Is(err, douyin.ErrProtocolV1) {
+			b.stats.recordStageDuration(parent, platDouyinIdx, stageTotal, time.Since(totalStart))
+		}
+		b.stats.recordResolveOutcomeWithReason(parent, platDouyinIdx, err, reason)
 	}()
 	if err = parent.Err(); err != nil {
 		return nil, err
@@ -370,8 +380,9 @@ func (b *PullBroker) ResolveOriginal(parent context.Context, videoID string) (ro
 	}
 	ctx, cancel := context.WithTimeout(parent, clientTimeout)
 	defer cancel()
-	task, err := b.acquireTask(ctx, 0, "", videoID, "", "", 0)
+	task, acqReason, err := b.acquireTask(ctx, 0, "", videoID, "", "", 0)
 	if err != nil {
+		reason = acqReason
 		return nil, err
 	}
 	defer func() {
@@ -379,20 +390,35 @@ func (b *PullBroker) ResolveOriginal(parent context.Context, videoID string) (ro
 		delete(b.pending, task.job.TaskID)
 		b.mu.Unlock()
 	}()
+	remoteStart := time.Now()
 	select {
 	case <-ctx.Done():
+		b.stats.recordStageDuration(parent, platDouyinIdx, stageRemoteWait, time.Since(remoteStart))
+		reason = fallbackReasonWorkerTimeout
 		return nil, ctx.Err()
 	case data := <-task.result:
-		if err := ctx.Err(); err != nil {
+		b.stats.recordStageDuration(parent, platDouyinIdx, stageRemoteWait, time.Since(remoteStart))
+		if err = ctx.Err(); err != nil {
+			reason = fallbackReasonWorkerTimeout
 			return nil, err
 		}
-		return b.validateResponse(ctx, videoID, data)
+		valStart := time.Now()
+		var dnsMeta dnsCheckTelemetry
+		rows, reason, dnsMeta, err = b.validateResponseWithTelemetry(ctx, videoID, data)
+		b.stats.recordStageDuration(parent, platDouyinIdx, stageValidate, time.Since(valStart))
+		b.stats.recordDNSCacheStats(parent, platDouyinIdx, dnsMeta.cacheHits, dnsMeta.cacheMisses, dnsMeta.lookupDur)
+		return rows, err
 	}
 }
 
 func (b *PullBroker) ResolveWork(parent context.Context, awemeID string) (work *douyin.ShanghaiWork, err error) {
+	totalStart := time.Now()
+	reason := fallbackReasonValidationFailed
 	defer func() {
-		b.stats.recordResolveOutcome(parent, platDouyinIdx, err)
+		if !errors.Is(err, douyin.ErrProtocolV1) {
+			b.stats.recordStageDuration(parent, platDouyinIdx, stageTotal, time.Since(totalStart))
+		}
+		b.stats.recordResolveOutcomeWithReason(parent, platDouyinIdx, err, reason)
 	}()
 	if err = parent.Err(); err != nil {
 		return nil, err
@@ -402,8 +428,9 @@ func (b *PullBroker) ResolveWork(parent context.Context, awemeID string) (work *
 	}
 	ctx, cancel := context.WithTimeout(parent, WorkTimeout)
 	defer cancel()
-	task, err := b.acquireTask(ctx, ProtocolV2, "", "", awemeID, "", 0)
+	task, acqReason, err := b.acquireTask(ctx, ProtocolV2, "", "", awemeID, "", 0)
 	if err != nil {
+		reason = acqReason
 		return nil, err
 	}
 	defer func() {
@@ -411,14 +438,24 @@ func (b *PullBroker) ResolveWork(parent context.Context, awemeID string) (work *
 		delete(b.pending, task.job.TaskID)
 		b.mu.Unlock()
 	}()
+	remoteStart := time.Now()
 	select {
 	case <-ctx.Done():
+		b.stats.recordStageDuration(parent, platDouyinIdx, stageRemoteWait, time.Since(remoteStart))
+		reason = fallbackReasonWorkerTimeout
 		return nil, ctx.Err()
 	case data := <-task.result:
-		if err := ctx.Err(); err != nil {
+		b.stats.recordStageDuration(parent, platDouyinIdx, stageRemoteWait, time.Since(remoteStart))
+		if err = ctx.Err(); err != nil {
+			reason = fallbackReasonWorkerTimeout
 			return nil, err
 		}
-		return b.validateWorkResponse(ctx, awemeID, data)
+		valStart := time.Now()
+		var dnsMeta dnsCheckTelemetry
+		work, reason, dnsMeta, err = b.validateWorkResponseWithTelemetry(ctx, awemeID, data)
+		b.stats.recordStageDuration(parent, platDouyinIdx, stageValidate, time.Since(valStart))
+		b.stats.recordDNSCacheStats(parent, platDouyinIdx, dnsMeta.cacheHits, dnsMeta.cacheMisses, dnsMeta.lookupDur)
+		return work, err
 	}
 }
 
@@ -442,9 +479,12 @@ func (b *PullBroker) ResolveBilibiliPending(parent context.Context, bvid string,
 	if !b.BilibiliEnabled() {
 		return nil, nil, errUnavailable
 	}
+	totalStart := time.Now()
+	reason := fallbackReasonValidationFailed
 	defer func() {
+		b.stats.recordStageDuration(parent, platBilibiliIdx, stageTotal, time.Since(totalStart))
 		if err != nil {
-			b.stats.recordResolveOutcome(parent, platBilibiliIdx, err)
+			b.stats.recordResolveOutcomeWithReason(parent, platBilibiliIdx, err, reason)
 		}
 	}()
 	if err = parent.Err(); err != nil {
@@ -455,8 +495,9 @@ func (b *PullBroker) ResolveBilibiliPending(parent context.Context, bvid string,
 	}
 	ctx, cancel := context.WithTimeout(parent, BilibiliTimeout)
 	defer cancel()
-	task, err := b.acquireTask(ctx, ProtocolV2, TaskBilibili, "", "", bvid, cid)
+	task, acqReason, err := b.acquireTask(ctx, ProtocolV2, TaskBilibili, "", "", bvid, cid)
 	if err != nil {
+		reason = acqReason
 		return nil, nil, err
 	}
 	defer func() {
@@ -464,14 +505,23 @@ func (b *PullBroker) ResolveBilibiliPending(parent context.Context, bvid string,
 		delete(b.pending, task.job.TaskID)
 		b.mu.Unlock()
 	}()
+	remoteStart := time.Now()
 	select {
 	case <-ctx.Done():
+		b.stats.recordStageDuration(parent, platBilibiliIdx, stageRemoteWait, time.Since(remoteStart))
+		reason = fallbackReasonWorkerTimeout
 		return nil, nil, ctx.Err()
 	case data := <-task.result:
-		if err := ctx.Err(); err != nil {
+		b.stats.recordStageDuration(parent, platBilibiliIdx, stageRemoteWait, time.Since(remoteStart))
+		if err = ctx.Err(); err != nil {
+			reason = fallbackReasonWorkerTimeout
 			return nil, nil, err
 		}
-		play, err = b.validateBilibiliResponse(ctx, bvid, cid, data)
+		valStart := time.Now()
+		var dnsMeta dnsCheckTelemetry
+		play, reason, dnsMeta, err = b.validateBilibiliResponseWithTelemetry(ctx, bvid, cid, data)
+		b.stats.recordStageDuration(parent, platBilibiliIdx, stageValidate, time.Since(valStart))
+		b.stats.recordDNSCacheStats(parent, platBilibiliIdx, dnsMeta.cacheHits, dnsMeta.cacheMisses, dnsMeta.lookupDur)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -479,9 +529,9 @@ func (b *PullBroker) ResolveBilibiliPending(parent context.Context, bvid string,
 		finish = func(matched bool) {
 			once.Do(func() {
 				if matched {
-					b.stats.recordResolveOutcome(parent, platBilibiliIdx, nil)
+					b.stats.recordResolveOutcomeWithReason(parent, platBilibiliIdx, nil, fallbackReasonNone)
 				} else {
-					b.stats.recordResolveOutcome(parent, platBilibiliIdx, errUnavailable)
+					b.stats.recordResolveOutcomeWithReason(parent, platBilibiliIdx, errUnavailable, fallbackReasonQualityMismatch)
 				}
 			})
 		}

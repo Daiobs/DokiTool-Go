@@ -2703,6 +2703,106 @@
           }
         }
       },
+      "ShanghaiFallbackReasons": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "offline",
+          "queue_timeout",
+          "worker_timeout",
+          "upstream_empty",
+          "dns_timeout",
+          "validation_failed",
+          "quality_mismatch"
+        ],
+        "properties": {
+          "offline": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Fallbacks caused by no online Shanghai worker / recent claim or direct dial unavailability."
+          },
+          "queue_timeout": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Fallbacks caused by broker 300ms queue timeout or full queue."
+          },
+          "worker_timeout": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Fallbacks caused by remote Shanghai wait exceeding its per-request timeout budget."
+          },
+          "upstream_empty": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Fallbacks caused by Shanghai returning null or a non-200 upstream failure receipt."
+          },
+          "dns_timeout": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Fallbacks caused by Tokyo responseValidator DNS lookup timeout."
+          },
+          "validation_failed": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Fallbacks caused by payload schema, expiry, non-public DNS, or zero surviving routes."
+          },
+          "quality_mismatch": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Fallbacks caused by Shanghai Bilibili quality tier mismatch against Japan."
+          }
+        }
+      },
+      "ShanghaiStageTiming": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "count",
+          "sum_ms",
+          "max_ms"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of observed samples for this stage."
+          },
+          "sum_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cumulative stage duration in milliseconds."
+          },
+          "max_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Maximum single-call stage duration in milliseconds."
+          }
+        }
+      },
+      "ShanghaiStageLatency": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "remote_wait",
+          "validate",
+          "dns_lookup",
+          "total"
+        ],
+        "properties": {
+          "remote_wait": {
+            "$ref": "#/components/schemas/ShanghaiStageTiming"
+          },
+          "validate": {
+            "$ref": "#/components/schemas/ShanghaiStageTiming"
+          },
+          "dns_lookup": {
+            "$ref": "#/components/schemas/ShanghaiStageTiming"
+          },
+          "total": {
+            "$ref": "#/components/schemas/ShanghaiStageTiming"
+          }
+        }
+      },
       "ShanghaiChannelStats": {
         "type": "object",
         "additionalProperties": false,
@@ -2756,6 +2856,22 @@
             "type": "integer",
             "minimum": 0,
             "description": "Maximum broker queue wait milliseconds."
+          },
+          "fallback_reasons": {
+            "$ref": "#/components/schemas/ShanghaiFallbackReasons"
+          },
+          "stage_latency_ms": {
+            "$ref": "#/components/schemas/ShanghaiStageLatency"
+          },
+          "dns_cache_hits": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Validator public-host DNS checks served from the in-memory LRU cache."
+          },
+          "dns_cache_misses": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Validator public-host DNS checks requiring live resolver lookup."
           }
         }
       },

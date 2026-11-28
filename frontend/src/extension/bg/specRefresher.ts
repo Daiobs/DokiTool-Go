@@ -8,6 +8,7 @@ import {
   type TargetContext,
 } from "../../utils/mediaContract";
 import { selectYouTubeMuxPair } from "../../utils/youtubeHelperCore";
+import { platformUsesTbvideo } from "../../core/media";
 import {
   computeEarliestExpiresAtMs,
   extractDashMuxSpec,
@@ -488,8 +489,7 @@ export function createSpecRefresher(deps: SpecRefresherDeps): SpecRefresher {
             const finalRoutes = [...routes];
             if (
               targetItem.type === "video" &&
-              (freshMedia.platform === "zuiyou" ||
-                freshMedia.platform === "pipigx") &&
+              platformUsesTbvideo(freshMedia.platform) &&
               targetItem.tbvideo?.platform === freshMedia.platform
             ) {
               const srcId = avail[0]?.id;

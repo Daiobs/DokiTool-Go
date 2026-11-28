@@ -120,15 +120,77 @@ test("hostWhitelist: zero wildcards, loopback isolated to optional_host_permissi
   assert.ok(devManifest.host_permissions.includes("http://127.0.0.1/*"));
   assert.ok(devManifest.host_permissions.includes("http://localhost/*"));
   assert.deepEqual(devManifest.optional_host_permissions, []);
+
+  // A1-3: YouTube page hosts are isolated into CLIENT_PARSE_PAGE_HOST_PERMISSIONS (never in PRODUCTION_HOST_PERMISSIONS or CDN_REQUEST_DOMAINS)
+  for (const ytPagePerm of [
+    "https://youtube.com/*",
+    "https://www.youtube.com/*",
+    "https://*.youtube.com/*",
+  ]) {
+    assert.ok(
+      hostWhitelist.CLIENT_PARSE_PAGE_HOST_PERMISSIONS.includes(ytPagePerm),
+      `CLIENT_PARSE_PAGE_HOST_PERMISSIONS must include ${ytPagePerm}`,
+    );
+    assert.ok(
+      prodManifest.host_permissions.includes(ytPagePerm),
+      `prod manifest host_permissions must retain ${ytPagePerm} for client-assisted parsing`,
+    );
+    assert.equal(
+      hostWhitelist.PRODUCTION_HOST_PERMISSIONS.includes(ytPagePerm),
+      false,
+      `PRODUCTION_HOST_PERMISSIONS must isolate ${ytPagePerm} out of media whitelist`,
+    );
+  }
+  assert.equal(
+    hostWhitelist.CDN_REQUEST_DOMAINS.includes("youtube.com"),
+    false,
+    "CDN_REQUEST_DOMAINS must exclude youtube.com page host",
+  );
+  for (const ytPageUrl of [
+    "https://www.youtube.com/sw.js_data",
+    "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+    "https://youtube.com/oembed?format=json",
+    "https://www.youtube.com/api/timedtext?v=I9JvDaciaFk",
+  ]) {
+    assert.equal(
+      hostWhitelist.isWhitelistedMediaUrl(ytPageUrl).allowed,
+      false,
+      `isWhitelistedMediaUrl must reject YouTube page host: ${ytPageUrl}`,
+    );
+    assert.equal(
+      hostWhitelist.isWhitelistedYouTubeParseUrl(ytPageUrl).allowed,
+      true,
+      `isWhitelistedYouTubeParseUrl must allow YouTube parse endpoint: ${ytPageUrl}`,
+    );
+  }
+  for (const disallowedYtUrl of [
+    "https://www.youtube.com/watch?v=I9JvDaciaFk",
+    "https://m.youtube.com/watch?v=I9JvDaciaFk",
+    "https://www.youtube.com/account",
+    "http://www.youtube.com/youtubei/v1/player",
+    "https://www.tiktok.com/@i/video/1",
+  ]) {
+    assert.equal(
+      hostWhitelist.isWhitelistedYouTubeParseUrl(disallowedYtUrl).allowed,
+      false,
+      `isWhitelistedYouTubeParseUrl must reject non-parse endpoint: ${disallowedYtUrl}`,
+    );
+  }
+  assert.equal(
+    hostWhitelist.isWhitelistedSubtitleUrl("https://www.youtube.com/api/timedtext?v=I9JvDaciaFk").allowed,
+    true,
+  );
+  assert.equal(
+    hostWhitelist.isWhitelistedSubtitleUrl("https://www.youtube.com/watch?v=I9JvDaciaFk").allowed,
+    false,
+  );
 });
 
 test("hostWhitelist: covers prod API, tbvideo.ixiaochuan.cn, and all 14 platform CDNs while rejecting unwhitelisted hosts", () => {
   const allowedUrls = [
     // Prod API & Weibo relay
     "https://snap.dokitool.com/api/media/weibo?ticket=abc.def",
-    // YouTube
-    "https://www.youtube.com/youtubei/v1/player",
-    "https://youtube.com/oembed?format=json",
+    // YouTube media/thumbnail CDNs (youtube.com page hosts are strictly isolated into CLIENT_PARSE_PAGE_HOST_PERMISSIONS)
     "https://rr1---sn-a5mekn6s.googlevideo.com/videoplayback?expire=1",
     "https://i.ytimg.com/vi/I9JvDaciaFk/maxresdefault.jpg",
     "https://yt3.ggpht.com/ytc/avatar.jpg",

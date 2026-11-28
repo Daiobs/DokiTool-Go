@@ -6,6 +6,7 @@ import {
 import { PROD_API_ORIGIN, isWhitelistedMediaUrl } from "../hostWhitelist";
 import {
   DOKITOOL_EXTENSION_ID,
+  WEB_BRIDGE_CAPABILITIES,
   errRpc,
   isWebToExtensionRequest,
   okRpc,
@@ -13,7 +14,6 @@ import {
   type ExtensionDownloadTask,
   type ExtensionRpcResponse,
   type OffscreenDownloadSpec,
-  type WebBridgeCapability,
   type WebExtTaskPhase,
   type WebToExtensionRequest,
 } from "../protocol";
@@ -31,14 +31,6 @@ import type {
 } from "./types";
 
 const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
-
-const WEB_BRIDGE_CAPABILITIES: readonly WebBridgeCapability[] = [
-  "dash_mux",
-  "direct_download",
-  "youtube_parse",
-  "youtube_mux",
-  "tiktok_parse",
-];
 
 const ALLOWED_WEB_BRIDGE_EXTENSIONS = new Set([
   "mp4",

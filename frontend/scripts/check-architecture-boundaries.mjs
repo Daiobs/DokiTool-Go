@@ -23,6 +23,7 @@ const BUSINESS_SCAN_DIRS = [
   "composables",
   "downloads",
   "services",
+  "extension/planning",
 ];
 
 const KNOWN_PLATFORM_LITERALS =
@@ -32,7 +33,7 @@ const PLATFORM_HARDCODE_PATTERNS = [
   {
     name: "platform-equality-branch",
     regex: new RegExp(
-      `\\bplatform\\s*[!=]==?\\s*["'](?:${KNOWN_PLATFORM_LITERALS})["']`,
+      `\\b[a-zA-Z0-9_]*[pP]latform(?:\\.value)?\\s*[!=]==?\\s*["'](?:${KNOWN_PLATFORM_LITERALS})["']`,
       "i",
     ),
   },
@@ -56,6 +57,9 @@ const PLATFORM_HARDCODE_PATTERNS = [
       /\.endsWith\(\s*["']\.(?:bilivideo|googlevideo|toutiaovod|douyinvod|weibocdn|xhscdn|rednotecdn|twimg|kwimgs|ppxvod|pinimg|tiktokcdn|tiktokv)/i,
   },
 ];
+
+const EXTENSION_TBVIDEO_HARDCODE_RE =
+  /\b[a-zA-Z0-9_]*[pP]latform(?:\.value)?\s*[!=]==?\s*["'](?:zuiyou|pipigx)["']/i;
 
 const PLANNING_FORBIDDEN_TARGETS = new Set([
   "extension/extensionDownload",
@@ -409,6 +413,24 @@ export function runArchitectureBoundaryCheck(options = {}) {
             );
           }
         }
+      }
+    }
+  }
+
+  // 1b. Zero scattered tbvideo platform literals (`zuiyou`/`pipigx`) in `src/extension/**`
+  // (must use `platformUsesTbvideo()` from `src/core/media/cdnTransportHints.ts`).
+  const extensionDir = path.join(targetSrcRoot, "extension");
+  for (const filePath of walkFiles(extensionDir, [".ts", ".js", ".vue"])) {
+    const rel = toPosixRel(targetFrontendRoot, filePath);
+    if (rel === "src/extension/urlMatcher.ts") continue;
+    const raw = fs.readFileSync(filePath, "utf8");
+    const stripped = stripCommentsPreserveLines(raw);
+    const lines = stripped.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      if (EXTENSION_TBVIDEO_HARDCODE_RE.test(lines[i])) {
+        violations.push(
+          `[extension-tbvideo-hardcode] ${rel}:${i + 1}: use platformUsesTbvideo() instead of hardcoding zuiyou/pipigx (${lines[i].trim().slice(0, 100)})`,
+        );
       }
     }
   }

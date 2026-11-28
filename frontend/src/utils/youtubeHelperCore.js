@@ -1075,23 +1075,7 @@ export function createUserscriptController(options = {}) {
 
     activeDownloads.set(requestId, {
       abort() {
-        cancelState.aborted = true;
-        for (const h of Array.from(cancelState.handles)) {
-          try {
-            h?.abort?.();
-          } catch {
-            // Ignore
-          }
-        }
-        cancelState.handles.clear();
-        for (const fn of Array.from(cancelState.abortListeners)) {
-          try {
-            fn();
-          } catch {
-            // Ignore
-          }
-        }
-        cancelState.abortListeners.clear();
+        abortCancelState(cancelState);
       },
     });
 
@@ -1246,9 +1230,31 @@ export function createUserscriptController(options = {}) {
       await saveTarget?.abortAndCleanup?.(err);
       throw err;
     } finally {
+      abortCancelState(cancelState);
       activeDownloads.delete(requestId);
       stream?.clear();
     }
+  }
+
+  function abortCancelState(cancelState) {
+    if (!cancelState) return;
+    cancelState.aborted = true;
+    for (const h of Array.from(cancelState.handles || [])) {
+      try {
+        h?.abort?.();
+      } catch {
+        // Ignore
+      }
+    }
+    cancelState.handles?.clear?.();
+    for (const fn of Array.from(cancelState.abortListeners || [])) {
+      try {
+        fn();
+      } catch {
+        // Ignore
+      }
+    }
+    cancelState.abortListeners?.clear?.();
   }
 
   function abortableSleep(ms, cancelState) {
@@ -1335,6 +1341,9 @@ export function createUserscriptController(options = {}) {
         ontimeout() {
           finish(() => reject(new Error("读取媒体分块超时")));
         },
+        onabort() {
+          finish(() => reject(makeUserCancelledError()));
+        },
       });
       if (handle && !finished) {
         cancelState.handles.add(handle);
@@ -1403,6 +1412,29 @@ export function createUserscriptController(options = {}) {
     const inFlight = new Map();
     const prefetchQueue = [];
     let useTick = 0;
+    let protectedStartChunk = -1;
+    let protectedEndChunk = -1;
+    let activeNetSlots = 0;
+    const netSlotWaiters = [];
+
+    function acquireNetSlot() {
+      if (activeNetSlots < concurrency) {
+        activeNetSlots++;
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        netSlotWaiters.push(resolve);
+      });
+    }
+
+    function releaseNetSlot() {
+      const next = netSlotWaiters.shift();
+      if (next) {
+        next();
+      } else {
+        activeNetSlots = Math.max(0, activeNetSlots - 1);
+      }
+    }
 
     async function ensureMetGate() {
       const metSec = extractMetSeconds(activeBaseUrl);
@@ -1437,15 +1469,36 @@ export function createUserscriptController(options = {}) {
       activeBaseUrl = fu.toString();
     }
 
+    function isProtectedChunk(idx) {
+      return (
+        protectedStartChunk >= 0 &&
+        idx >= protectedStartChunk &&
+        idx <= protectedEndChunk
+      );
+    }
+
     function touchCache(chunkIdx, bytes) {
       cache.set(chunkIdx, { data: bytes, lastUsed: ++useTick });
       while (cache.size > maxCachedChunks) {
         let oldestKey = null;
         let oldestTick = Infinity;
+        // Prefer evicting chunks outside the active read + prefetch window
+        // (such as already-consumed chunks < firstChunk) so unread prefetched
+        // chunks are never evicted ahead of older consumed chunks.
         for (const [k, v] of cache.entries()) {
+          if (k === chunkIdx || isProtectedChunk(k)) continue;
           if (v.lastUsed < oldestTick) {
             oldestTick = v.lastUsed;
             oldestKey = k;
+          }
+        }
+        if (oldestKey === null) {
+          for (const [k, v] of cache.entries()) {
+            if (k === chunkIdx) continue;
+            if (v.lastUsed < oldestTick) {
+              oldestTick = v.lastUsed;
+              oldestKey = k;
+            }
           }
         }
         if (oldestKey !== null) cache.delete(oldestKey);
@@ -1486,98 +1539,104 @@ export function createUserscriptController(options = {}) {
     }
 
     async function downloadSingleChunk(chunkIdx) {
-      await ensureMetGate();
-      const size = await ensureSize();
-      const start = chunkStartOffset(chunkIdx);
-      const end = chunkEndOffset(chunkIdx, size);
-      const expectedLen = end - start + 1;
-
-      let lastErr = null;
+      await acquireNetSlot();
       try {
-        for (let attempt = 0; attempt <= maxRetries; attempt++) {
-          if (cancelState.aborted) throw makeUserCancelledError();
-          inFlightLoaded.delete(chunkIdx);
-          if (attempt > 0) {
-            await abortableSleep(
-              retryBaseDelayMs * Math.pow(2, attempt - 1),
-              cancelState,
-            );
-          }
-          const u = new URL(activeBaseUrl);
-          u.searchParams.set("range", `${start}-${end}`);
-          u.searchParams.set("rn", String(++muxRnCounter));
-          let resp;
-          try {
-            resp = await gmRequestRangeBuffer(
-              u.toString(),
-              chunkTimeoutMs,
-              cancelState,
-              (chunkLoaded) => {
-                if (completedChunks.has(chunkIdx)) return;
-                inFlightLoaded.set(chunkIdx, Math.min(expectedLen, chunkLoaded));
-                onProgressTick(false);
-              },
-            );
-          } catch (err) {
+        if (cancelState.aborted) throw makeUserCancelledError();
+        await ensureMetGate();
+        const size = await ensureSize();
+        const start = chunkStartOffset(chunkIdx);
+        const end = chunkEndOffset(chunkIdx, size);
+        const expectedLen = end - start + 1;
+
+        let lastErr = null;
+        try {
+          for (let attempt = 0; attempt <= maxRetries; attempt++) {
+            if (cancelState.aborted) throw makeUserCancelledError();
             inFlightLoaded.delete(chunkIdx);
-            if (
-              cancelState.aborted ||
-              err?.code === "USER_CANCELLED" ||
-              err?.code === "INVALID_MEDIA_URL"
-            ) {
-              throw err;
+            if (attempt > 0) {
+              await abortableSleep(
+                retryBaseDelayMs * Math.pow(2, attempt - 1),
+                cancelState,
+              );
             }
-            lastErr = err;
-            if (attempt === maxRetries) throw err;
-            continue;
-          }
-          if (resp?.finalUrl) {
-            adoptFinalUrl(resp.finalUrl);
-          }
-          if (resp?.status !== 200 && resp?.status !== 206) {
+            const u = new URL(activeBaseUrl);
+            u.searchParams.set("range", `${start}-${end}`);
+            u.searchParams.set("rn", String(++muxRnCounter));
+            let resp;
+            try {
+              resp = await gmRequestRangeBuffer(
+                u.toString(),
+                chunkTimeoutMs,
+                cancelState,
+                (chunkLoaded) => {
+                  if (completedChunks.has(chunkIdx)) return;
+                  inFlightLoaded.set(chunkIdx, Math.min(expectedLen, chunkLoaded));
+                  onProgressTick(false);
+                },
+              );
+            } catch (err) {
+              inFlightLoaded.delete(chunkIdx);
+              if (
+                cancelState.aborted ||
+                err?.code === "USER_CANCELLED" ||
+                err?.code === "INVALID_MEDIA_URL"
+              ) {
+                throw err;
+              }
+              lastErr = err;
+              if (attempt === maxRetries) throw err;
+              continue;
+            }
+            if (resp?.finalUrl) {
+              adoptFinalUrl(resp.finalUrl);
+            }
+            if (resp?.status !== 200 && resp?.status !== 206) {
+              inFlightLoaded.delete(chunkIdx);
+              lastErr = makeCodedError(
+                "MUX_CHUNK_HTTP_ERROR",
+                `分块 #${chunkIdx} 请求失败（HTTP ${resp?.status ?? 0}）`,
+              );
+              if (attempt === maxRetries) throw lastErr;
+              continue;
+            }
+            const rawBuf = resp?.response;
+            const u8 =
+              rawBuf instanceof Uint8Array
+                ? rawBuf
+                : rawBuf instanceof ArrayBuffer
+                  ? new Uint8Array(rawBuf)
+                  : ArrayBuffer.isView(rawBuf)
+                    ? new Uint8Array(
+                        rawBuf.buffer,
+                        rawBuf.byteOffset,
+                        rawBuf.byteLength,
+                      )
+                    : null;
+            const gotLen = u8 ? u8.byteLength : 0;
+            if (gotLen !== expectedLen) {
+              inFlightLoaded.delete(chunkIdx);
+              lastErr = makeCodedError(
+                "MUX_CHUNK_TRUNCATED",
+                `分块 #${chunkIdx} 字节不完整（收到 ${gotLen}，预期 ${expectedLen}）`,
+              );
+              if (attempt === maxRetries) throw lastErr;
+              continue;
+            }
             inFlightLoaded.delete(chunkIdx);
-            lastErr = makeCodedError(
-              "MUX_CHUNK_HTTP_ERROR",
-              `分块 #${chunkIdx} 请求失败（HTTP ${resp?.status ?? 0}）`,
-            );
-            if (attempt === maxRetries) throw lastErr;
-            continue;
+            if (!completedChunks.has(chunkIdx)) {
+              completedChunks.add(chunkIdx);
+              loadedBytes += gotLen;
+              onProgressTick(true);
+            }
+            touchCache(chunkIdx, u8);
+            return u8;
           }
-          const rawBuf = resp?.response;
-          const u8 =
-            rawBuf instanceof Uint8Array
-              ? rawBuf
-              : rawBuf instanceof ArrayBuffer
-                ? new Uint8Array(rawBuf)
-                : ArrayBuffer.isView(rawBuf)
-                  ? new Uint8Array(
-                      rawBuf.buffer,
-                      rawBuf.byteOffset,
-                      rawBuf.byteLength,
-                    )
-                  : null;
-          const gotLen = u8 ? u8.byteLength : 0;
-          if (gotLen !== expectedLen) {
-            inFlightLoaded.delete(chunkIdx);
-            lastErr = makeCodedError(
-              "MUX_CHUNK_TRUNCATED",
-              `分块 #${chunkIdx} 字节不完整（收到 ${gotLen}，预期 ${expectedLen}）`,
-            );
-            if (attempt === maxRetries) throw lastErr;
-            continue;
-          }
+          throw lastErr || new Error(`分块 #${chunkIdx} 重试耗尽`);
+        } finally {
           inFlightLoaded.delete(chunkIdx);
-          if (!completedChunks.has(chunkIdx)) {
-            completedChunks.add(chunkIdx);
-            loadedBytes += gotLen;
-            onProgressTick(true);
-          }
-          touchCache(chunkIdx, u8);
-          return u8;
         }
-        throw lastErr || new Error(`分块 #${chunkIdx} 重试耗尽`);
       } finally {
-        inFlightLoaded.delete(chunkIdx);
+        releaseNetSlot();
       }
     }
 
@@ -1605,8 +1664,7 @@ export function createUserscriptController(options = {}) {
       while (
         !cancelState.aborted &&
         prefetchQueue.length > 0 &&
-        inFlight.size < concurrency &&
-        cache.size + inFlight.size < maxCachedChunks
+        inFlight.size < concurrency
       ) {
         const nextIdx = prefetchQueue.shift();
         if (cache.has(nextIdx) || inFlight.has(nextIdx)) continue;
@@ -1618,8 +1676,16 @@ export function createUserscriptController(options = {}) {
       }
     }
 
-    function schedulePrefetchFrom(startChunkIdx) {
+    function schedulePrefetchFrom(
+      startChunkIdx,
+      activeStartChunk = Math.max(0, startChunkIdx - 1),
+    ) {
       if (!totalChunks || cancelState.aborted) return;
+      protectedStartChunk = Math.max(0, activeStartChunk);
+      protectedEndChunk = Math.min(
+        Math.max(0, totalChunks - 1),
+        startChunkIdx + concurrency - 1,
+      );
       prefetchQueue.length = 0;
       const limit = Math.min(totalChunks, startChunkIdx + concurrency);
       for (let idx = startChunkIdx; idx < limit; idx++) {
@@ -1644,10 +1710,15 @@ export function createUserscriptController(options = {}) {
 
               const firstChunk = chunkIndexForOffset(start);
               const lastChunk = chunkIndexForOffset(clampedEnd - 1);
+              protectedStartChunk = firstChunk;
+              protectedEndChunk = Math.min(
+                Math.max(0, totalChunks - 1),
+                lastChunk + concurrency,
+              );
 
               if (firstChunk === lastChunk) {
                 const chunkBytes = await getChunk(firstChunk);
-                schedulePrefetchFrom(lastChunk + 1);
+                schedulePrefetchFrom(lastChunk + 1, firstChunk);
                 const offset = start - chunkStartOffset(firstChunk);
                 return chunkBytes.slice(offset, offset + len);
               }
@@ -1657,7 +1728,7 @@ export function createUserscriptController(options = {}) {
                 needed.push(getChunk(c));
               }
               const chunks = await Promise.all(needed);
-              schedulePrefetchFrom(lastChunk + 1);
+              schedulePrefetchFrom(lastChunk + 1, firstChunk);
               const out = new Uint8Array(len);
               let written = 0;
               for (let i = 0; i < chunks.length; i++) {
@@ -1686,6 +1757,7 @@ export function createUserscriptController(options = {}) {
       schedulePrefetchFrom,
       evictChunk: (idx) => {
         cache.delete(idx);
+        pumpPrefetch();
       },
       getKnownSize: () => resolvedSize,
       getLoadedBytes: () => {
@@ -1826,23 +1898,7 @@ export function createUserscriptController(options = {}) {
     };
     activeDownloads.set(requestId, {
       abort() {
-        cancelState.aborted = true;
-        for (const h of Array.from(cancelState.handles)) {
-          try {
-            h?.abort?.();
-          } catch {
-            // Ignore
-          }
-        }
-        cancelState.handles.clear();
-        for (const fn of Array.from(cancelState.abortListeners)) {
-          try {
-            fn();
-          } catch {
-            // Ignore
-          }
-        }
-        cancelState.abortListeners.clear();
+        abortCancelState(cancelState);
       },
     });
 
@@ -1922,7 +1978,7 @@ export function createUserscriptController(options = {}) {
           initialChunkSize,
           concurrency: videoConcurrency,
           maxRetries,
-          maxCachedChunks: 4,
+          maxCachedChunks: Math.max(5, videoConcurrency + 2),
           retryBaseDelayMs,
           chunkTimeoutMs,
           CustomSourceCtor: mediabunny.CustomSource,
@@ -1939,7 +1995,7 @@ export function createUserscriptController(options = {}) {
           initialChunkSize,
           concurrency: audioConcurrency,
           maxRetries,
-          maxCachedChunks: 3,
+          maxCachedChunks: Math.max(4, audioConcurrency + 2),
           retryBaseDelayMs,
           chunkTimeoutMs,
           CustomSourceCtor: mediabunny.CustomSource,
@@ -2101,6 +2157,7 @@ export function createUserscriptController(options = {}) {
       await saveTarget?.abortAndCleanup?.(err);
       throw err;
     } finally {
+      abortCancelState(cancelState);
       activeDownloads.delete(requestId);
       vStream?.clear();
       aStream?.clear();

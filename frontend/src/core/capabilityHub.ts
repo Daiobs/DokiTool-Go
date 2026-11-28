@@ -54,12 +54,16 @@ export const MIN_EXTENSION_YOUTUBE_VERSION = "4.3.0" as const;
  */
 export const MIN_EXTENSION_TIKTOK_VERSION = "4.7.0" as const;
 
+export const KNOWN_EXTENSION_CAPABILITIES = [
+  "dash_mux",
+  "direct_download",
+  "youtube_parse",
+  "youtube_mux",
+  "tiktok_parse",
+] as const;
+
 export type KnownExtensionCapability =
-  | "dash_mux"
-  | "direct_download"
-  | "youtube_parse"
-  | "youtube_mux"
-  | "tiktok_parse";
+  (typeof KNOWN_EXTENSION_CAPABILITIES)[number];
 
 export interface ClientCapabilityEnvironment {
   extensionConnected: boolean;

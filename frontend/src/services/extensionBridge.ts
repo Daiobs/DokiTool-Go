@@ -1,6 +1,7 @@
 import { syncWebSaveFilePickerPreference } from "../downloads/saveFilePicker";
 import {
   DOKITOOL_EXTENSION_ID,
+  WEB_BRIDGE_CAPABILITIES,
   errRpc,
   type ExtensionRpcResponse,
   type WebBridgeCapability,
@@ -22,13 +23,7 @@ export const EXTENSION_BRIDGE_RPC_TIMEOUT_MS = 5000 as const;
 export const EXTENSION_BRIDGE_YOUTUBE_PARSE_TIMEOUT_MS = 30000 as const;
 export const EXTENSION_BRIDGE_TIKTOK_PARSE_TIMEOUT_MS = 35000 as const;
 
-const KNOWN_WEB_BRIDGE_CAPABILITIES = new Set<string>([
-  "dash_mux",
-  "direct_download",
-  "youtube_parse",
-  "youtube_mux",
-  "tiktok_parse",
-]);
+const KNOWN_WEB_BRIDGE_CAPABILITIES = new Set<string>(WEB_BRIDGE_CAPABILITIES);
 
 export interface ExtensionBridgeState {
   connected: boolean;

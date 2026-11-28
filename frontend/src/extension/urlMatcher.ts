@@ -10,134 +10,19 @@
 // IP literal, userinfo URL, non-standard port, or `snap.dokitool.com` strictly returns `null`
 // so browsing history never leaves the browser.
 
-export const SUPPORTED_PLATFORM_IDS = [
-  "douyin",
-  "kuaishou",
-  "bilibili",
-  "xiaohongshu",
-  "toutiao",
-  "weibo",
-  "pipixia",
-  "pipigx",
-  "zuiyou",
-  "pinterest",
-  "tiktok",
-  "x",
-  "youtube",
-  "instagram",
-  "facebook",
-  "tumblr",
-] as const;
+import {
+  PLATFORM_DOMAIN_SPECS,
+  SUPPORTED_PLATFORM_IDS,
+  type PlatformDomainSpec,
+  type PlatformId,
+} from "../core/platformDomains";
 
-export type PlatformId = (typeof SUPPORTED_PLATFORM_IDS)[number];
-
-export interface PlatformDomainSpec {
-  readonly id: PlatformId;
-  readonly label: string;
-  readonly domains?: readonly string[];
-  readonly exactDomains?: readonly string[];
-}
-
-export const PLATFORM_DOMAIN_SPECS: readonly PlatformDomainSpec[] = [
-  {
-    id: "douyin",
-    label: "抖音",
-    domains: ["douyin.com", "iesdouyin.com"],
-  },
-  {
-    id: "kuaishou",
-    label: "快手",
-    domains: ["kuaishou.com"],
-  },
-  {
-    id: "bilibili",
-    label: "B站",
-    domains: ["bilibili.com", "b23.tv"],
-  },
-  {
-    id: "xiaohongshu",
-    label: "小红书",
-    domains: ["xiaohongshu.com", "xhslink.com", "rednote.com"],
-  },
-  {
-    id: "toutiao",
-    label: "今日头条",
-    domains: ["toutiao.com", "toutiaoimg.com"],
-  },
-  {
-    id: "weibo",
-    label: "微博",
-    domains: ["weibo.com", "weibo.cn"],
-  },
-  {
-    id: "pipixia",
-    label: "皮皮虾",
-    domains: ["pipix.com"],
-  },
-  {
-    id: "pipigx",
-    label: "皮皮搞笑",
-    domains: ["pipigx.com", "ippzone.com"],
-  },
-  {
-    id: "zuiyou",
-    label: "最右",
-    domains: ["izuiyou.com"],
-    exactDomains: ["share.xiaochuankeji.cn"],
-  },
-  {
-    id: "pinterest",
-    label: "Pinterest",
-    domains: [
-      "pinterest.com",
-      "pin.it",
-      "pinterest.co.uk",
-      "pinterest.ca",
-      "pinterest.jp",
-      "pinterest.de",
-      "pinterest.fr",
-      "pinterest.es",
-      "pinterest.it",
-      "pinterest.com.au",
-      "pinterest.com.mx",
-    ],
-  },
-  {
-    id: "tiktok",
-    label: "TikTok",
-    domains: ["tiktok.com"],
-  },
-  {
-    id: "x",
-    label: "X",
-    domains: ["x.com", "twitter.com", "t.co"],
-  },
-  {
-    id: "youtube",
-    label: "YouTube",
-    domains: ["youtube.com", "youtu.be"],
-  },
-  {
-    id: "instagram",
-    label: "Instagram",
-    domains: ["instagram.com", "instagr.am"],
-  },
-  {
-    id: "facebook",
-    label: "Facebook",
-    exactDomains: [
-      "www.facebook.com",
-      "facebook.com",
-      "m.facebook.com",
-      "fb.watch",
-    ],
-  },
-  {
-    id: "tumblr",
-    label: "Tumblr",
-    domains: ["tumblr.com"],
-  },
-] as const;
+export {
+  PLATFORM_DOMAIN_SPECS,
+  SUPPORTED_PLATFORM_IDS,
+  type PlatformDomainSpec,
+  type PlatformId,
+};
 
 export interface MatchedPlatformUrl {
   platform: PlatformId | "generic" | string;

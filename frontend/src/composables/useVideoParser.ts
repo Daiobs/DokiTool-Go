@@ -1,4 +1,5 @@
 import { computed, ref, shallowRef, watch, type Ref } from "vue";
+import { detectClientAssistedParseKind } from "../core/platformDomains";
 import { apiConfig } from "../services/apiConfig";
 import type {
   parseTikTokViaExtension as parseTikTokViaExtensionFn,
@@ -336,12 +337,10 @@ export function useVideoParser(options: {
     const url = (hashIdx >= 0 ? extracted.slice(0, hashIdx) : extracted)
       .replace(/[.,;!?]+$/, "")
       .trim();
-    let parsedHost = "";
     try {
       const parsed = new URL(url);
       if (!["http:", "https:"].includes(parsed.protocol) || !parsed.hostname)
         throw new Error();
-      parsedHost = parsed.hostname.toLowerCase().replace(/\.+$/, "");
     } catch {
       invalidate();
       parseError.value = "请输入有效分享链接";
@@ -374,12 +373,12 @@ export function useVideoParser(options: {
           return;
         }
       }
+      const clientAssistedKind = detectClientAssistedParseKind(
+        url,
+        currentPlatform.value,
+      );
       let youtubeVideoId = "";
-      if (
-        (currentPlatform.value === "all" ||
-          currentPlatform.value === "youtube") &&
-        /(?:youtube\.com|youtu\.be)/i.test(url)
-      ) {
+      if (clientAssistedKind === "youtube_helper") {
         const { extractYouTubeVideoId } = await import(
           "../utils/youtubeHelperCore"
         );
@@ -388,11 +387,7 @@ export function useVideoParser(options: {
       }
       if (youtubeVideoId) {
         await parseYouTubeWithHelper(url, youtubeVideoId, run, controller);
-      } else if (
-        (currentPlatform.value === "all" ||
-          currentPlatform.value === "tiktok") &&
-        (parsedHost === "tiktok.com" || parsedHost.endsWith(".tiktok.com"))
-      ) {
+      } else if (clientAssistedKind === "tiktok_helper") {
         await parseTikTokWithHelper(url, run, controller);
       } else {
         const data = await requestStandardParse(url, controller.signal);

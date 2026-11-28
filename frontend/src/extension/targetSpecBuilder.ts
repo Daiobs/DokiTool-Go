@@ -25,6 +25,7 @@ import {
   appendCanonicalQualitySuffix,
   buildCanonicalArchiveStem,
   isPlaceholderPartTitle,
+  platformUsesTbvideo,
   resolveAdaptiveQualityFilenameTag,
 } from "../core/media";
 import { buildSafeDownloadPath } from "./filenameSanitizer";
@@ -313,9 +314,7 @@ export function buildSpecFromOption(params: {
     throw new Error("所选画质当前无可用下载线路");
   }
 
-  const isYouTubeDirect =
-    media.platform === "youtube" &&
-    isValidGooglevideoPlaybackUrl(option.routes[0]);
+  const isYouTubeDirect = isValidGooglevideoPlaybackUrl(option.routes[0]);
 
   return {
     kind: isYouTubeDirect ? "youtube_direct" : "direct_file",
@@ -673,7 +672,7 @@ export function buildChecklistZipEnqueueItem(params: {
     params;
 
   if (
-    (media.platform === "pipigx" || media.platform === "zuiyou") &&
+    platformUsesTbvideo(media.platform) &&
     entries.some((e) => e.item.type === "video")
   ) {
     return {

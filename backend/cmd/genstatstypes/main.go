@@ -54,6 +54,10 @@ var fieldOverrides = map[string]fieldOverride{
 	"StatsSnapshot.circuit_breakers":        {optional: true},
 	"StatsSnapshot.generic_circuit_breaker": {optional: true},
 	"StatsSnapshot.runtime_policy":          {optional: true},
+	"ShanghaiChannelStats.fallback_reasons": {optional: true},
+	"ShanghaiChannelStats.stage_latency_ms": {optional: true},
+	"ShanghaiChannelStats.dns_cache_hits":   {optional: true},
+	"ShanghaiChannelStats.dns_cache_misses": {optional: true},
 }
 
 // extraCompatFields retains strictly read-only legacy wire aliases that the

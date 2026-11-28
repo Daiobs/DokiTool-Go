@@ -480,6 +480,38 @@ def check_openapi_structure(
         and "by_platform" in comp_schemas["ShanghaiStatsSnapshot"]["required"],
         "ShanghaiStatsSnapshot must require by_platform.{douyin,bilibili}",
     )
+    sh_reasons = comp_schemas.get("ShanghaiFallbackReasons") or {}
+    sh_reasons_keys = [
+        "offline",
+        "queue_timeout",
+        "worker_timeout",
+        "upstream_empty",
+        "dns_timeout",
+        "validation_failed",
+        "quality_mismatch",
+    ]
+    require(
+        sh_reasons.get("additionalProperties") is False
+        and sh_reasons.get("required") == sh_reasons_keys
+        and list((sh_reasons.get("properties") or {}).keys()) == sh_reasons_keys,
+        "ShanghaiFallbackReasons must require exact 7 closed fallback reason keys",
+    )
+    sh_stage_lat = comp_schemas.get("ShanghaiStageLatency") or {}
+    require(
+        sh_stage_lat.get("additionalProperties") is False
+        and sh_stage_lat.get("required") == ["remote_wait", "validate", "dns_lookup", "total"],
+        "ShanghaiStageLatency must require remote_wait, validate, dns_lookup, total",
+    )
+    sh_ch = comp_schemas.get("ShanghaiChannelStats") or {}
+    sh_ch_props = sh_ch.get("properties") or {}
+    require(
+        sh_ch.get("additionalProperties") is False
+        and (sh_ch_props.get("fallback_reasons") or {}).get("$ref") == "#/components/schemas/ShanghaiFallbackReasons"
+        and (sh_ch_props.get("stage_latency_ms") or {}).get("$ref") == "#/components/schemas/ShanghaiStageLatency"
+        and (sh_ch_props.get("dns_cache_hits") or {}).get("type") == "integer"
+        and (sh_ch_props.get("dns_cache_misses") or {}).get("type") == "integer",
+        "ShanghaiChannelStats must declare fallback_reasons, stage_latency_ms, dns_cache_hits, and dns_cache_misses properties",
+    )
     require(
         comp_schemas["APIKeyRole"]["enum"] == EXPECTED_API_KEY_ROLES,
         "APIKeyRole enum must equal ['owner', 'agent', 'friend']",
@@ -940,10 +972,28 @@ def check_with_jsonschema(spec: dict, require_installed: bool) -> dict:
         "acquired_count": 0, "wait_count": 0, "canceled_count": 0,
         "wait_ms_total": 0, "wait_ms_max": 0, "wait_ms": zero_hist,
     }
+    zero_sh_stage = {"count": 0, "sum_ms": 0, "max_ms": 0}
     zero_sh = {
         "hits": 0, "fallbacks": 0, "canceled": 0,
         "queue_waits": 0, "queue_granted": 0, "queue_timeouts": 0,
         "queue_wait_ms_total": 0, "queue_wait_ms_max": 0,
+        "fallback_reasons": {
+            "offline": 0,
+            "queue_timeout": 0,
+            "worker_timeout": 0,
+            "upstream_empty": 0,
+            "dns_timeout": 0,
+            "validation_failed": 0,
+            "quality_mismatch": 0,
+        },
+        "stage_latency_ms": {
+            "remote_wait": zero_sh_stage,
+            "validate": zero_sh_stage,
+            "dns_lookup": zero_sh_stage,
+            "total": zero_sh_stage,
+        },
+        "dns_cache_hits": 0,
+        "dns_cache_misses": 0,
     }
     sample_api_key = {
         "id": "agent-bot",

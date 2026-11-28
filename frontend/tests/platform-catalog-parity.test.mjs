@@ -11,6 +11,9 @@ import {
   resolveDisplayDomains,
 } from "../scripts/generate-platform-catalog.mjs";
 import * as urlMatcher from "../src/extension/urlMatcher.ts";
+import { detectUrlPlatform, detectClientAssistedParseKind } from "../src/utils/parseHelpers.ts";
+import { KNOWN_EXTENSION_CAPABILITIES } from "../src/core/capabilityHub.ts";
+import { WEB_BRIDGE_CAPABILITIES } from "../src/extension/protocol.ts";
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const FRONTEND_ROOT = path.resolve(TESTS_DIR, "..");
@@ -254,4 +257,98 @@ test("urlMatcher.ts intentional shortlink/subdomain rules and Facebook exact-hos
       `${rejectedFb} must NOT be classified as core facebook`,
     );
   }
+});
+
+test("parseHelpers.detectUrlPlatform stays in 100% parity with backend/config/platforms.json (pin.it, regional Pinterest, zuiyou exact, facebook exact)", async () => {
+  const { registry } = await loadSingleSourcePlatformConfigs();
+
+  for (const src of registry) {
+    const expectedDomains = Array.isArray(src.domains) ? src.domains : [];
+    const expectedExact = Array.isArray(src.exact_domains)
+      ? src.exact_domains
+      : [];
+
+    for (const domain of expectedDomains) {
+      assert.equal(
+        detectUrlPlatform(`https://${domain}/item/123`),
+        src.id,
+        `detectUrlPlatform must match apex ${domain} -> ${src.id}`,
+      );
+      assert.equal(
+        detectUrlPlatform(`https://www.${domain}/item/123`),
+        src.id,
+        `detectUrlPlatform must match www.${domain} -> ${src.id}`,
+      );
+      assert.equal(
+        detectUrlPlatform(`https://evil${domain}/item/123`),
+        null,
+        `detectUrlPlatform must reject lookalike evil${domain}`,
+      );
+      assert.equal(
+        detectUrlPlatform(`https://${domain}.evil.example/item/123`),
+        null,
+        `detectUrlPlatform must reject lookalike ${domain}.evil.example`,
+      );
+    }
+
+    for (const exactHost of expectedExact) {
+      assert.equal(
+        detectUrlPlatform(`https://${exactHost}/item/123`),
+        src.id,
+        `detectUrlPlatform must match exact host ${exactHost} -> ${src.id}`,
+      );
+      assert.equal(
+        detectUrlPlatform(`https://sub.${exactHost}/item/123`),
+        null,
+        `detectUrlPlatform must reject subdomain sub.${exactHost}`,
+      );
+    }
+  }
+
+  // Explicit drift regressions from A1-1
+  for (const pinUrl of [
+    "https://pin.it/3abcXYZ",
+    "https://www.pinterest.jp/pin/858146903966145191/",
+    "https://pinterest.co.uk/pin/858146903966145191/",
+    "https://de.pinterest.de/pin/858146903966145191/",
+    "https://www.pinterest.com.au/pin/858146903966145191/",
+    "https://www.pinterest.com.mx/pin/858146903966145191/",
+  ]) {
+    assert.equal(detectUrlPlatform(pinUrl), "pinterest", `expected ${pinUrl} -> pinterest`);
+  }
+
+  for (const badZuiyou of [
+    "https://sub.share.xiaochuankeji.cn/hybrid/share/post?pid=123",
+    "https://www.share.xiaochuankeji.cn/hybrid/share/post?pid=123",
+    "https://xiaochuankeji.cn/hybrid/share/post?pid=123",
+  ]) {
+    assert.equal(detectUrlPlatform(badZuiyou), null, `expected ${badZuiyou} -> null`);
+  }
+
+  for (const badFb of [
+    "https://developers.facebook.com/docs/video",
+    "https://business.facebook.com/watch/?v=123",
+    "https://graph.facebook.com/v18.0/video",
+    "https://www.fb.watch/vtkorrRM0p/",
+    "https://sub.fb.watch/vtkorrRM0p/",
+  ]) {
+    assert.equal(detectUrlPlatform(badFb), null, `expected ${badFb} -> null`);
+  }
+
+  // Client-assisted cooperative parse routing helper
+  assert.equal(detectClientAssistedParseKind("https://www.youtube.com/watch?v=I9JvDaciaFk", "all"), "youtube_helper");
+  assert.equal(detectClientAssistedParseKind("https://youtu.be/I9JvDaciaFk", "youtube"), "youtube_helper");
+  assert.equal(detectClientAssistedParseKind("https://www.youtube.com/watch?v=I9JvDaciaFk", "douyin"), null);
+  assert.equal(detectClientAssistedParseKind("https://www.tiktok.com/@i/video/123", "all"), "tiktok_helper");
+  assert.equal(detectClientAssistedParseKind("https://vm.tiktok.com/ZM8abc/", "tiktok"), "tiktok_helper");
+  assert.equal(detectClientAssistedParseKind("https://www.tiktok.com/@i/video/123", "bilibili"), null);
+  assert.equal(detectClientAssistedParseKind("https://evil.example/?q=youtube.com", "all"), null);
+});
+
+test("extension capability SSOT constant is shared identically between capabilityHub and protocol", () => {
+  assert.strictEqual(WEB_BRIDGE_CAPABILITIES, KNOWN_EXTENSION_CAPABILITIES);
+  assert.deepEqual(
+    [...KNOWN_EXTENSION_CAPABILITIES],
+    ["dash_mux", "direct_download", "youtube_parse", "youtube_mux", "tiktok_parse"],
+  );
 });
