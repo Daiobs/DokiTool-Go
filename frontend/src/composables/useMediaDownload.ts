@@ -926,6 +926,7 @@ export function useMediaDownload({
     savePathLabel: string;
     startStatusText: string;
     selectionKey: string;
+    fallbackOnAllEnqueueErrors?: boolean;
     onBridgeUnavailable?: () => Promise<boolean> | boolean;
   }): Promise<boolean> {
     const {
@@ -1013,8 +1014,8 @@ export function useMediaDownload({
           if (!ownsTask(id, controller)) return false;
           if (
             params.onBridgeUnavailable &&
-            enq.code &&
-            EXTENSION_DIRECT_FALLBACK_CODES.has(enq.code)
+            (params.fallbackOnAllEnqueueErrors ||
+              (enq.code && EXTENSION_DIRECT_FALLBACK_CODES.has(enq.code)))
           ) {
             return await params.onBridgeUnavailable();
           }
@@ -1525,6 +1526,9 @@ export function useMediaDownload({
             return blockForExtensionRequired();
           }
         }
+        let probedObservation:
+          | import("../downloads/routeProbe").RouteProbeObservation
+          | undefined;
         if (
           !refresh &&
           !snapshot.pinned &&
@@ -1533,9 +1537,8 @@ export function useMediaDownload({
           delivery.sources.length > 1 &&
           delivery.sources.some((s) => s.browser_fetch === "allowed")
         ) {
-          target = await (
-            await import("../downloads/routeProbe")
-          ).default(
+          const routeProbeMod = await import("../downloads/routeProbe");
+          const probedTarget = await routeProbeMod.default(
             target,
             item,
             snapshot.platform,
@@ -1545,7 +1548,127 @@ export function useMediaDownload({
               ownsTask(id, controller) &&
               videoStore.updateDownload(id, { statusText }),
           );
+          target = probedTarget;
+          probedObservation = probedTarget.probeObservation;
           if (!ownsTask(id, controller)) return false;
+
+          // A4-3 capability + measured-throughput adaptive OPFS upgrade (zero domain/platform hardcoding):
+          // When a large file (>= 20 MiB) omits CORS Content-Range exposure (forcing Web SW into
+          // single-connection fallback) AND measured single-stream throughput is below 5 MiB/s,
+          // upgrade to a connected extension's 4x4 MiB OPFS Range engine on whitelisted routes,
+          // falling back seamlessly to Web SW if the extension bridge is unavailable.
+          const targetMetadataSize =
+            target.variant.metadata &&
+            typeof target.variant.metadata === "object"
+              ? (target.variant.metadata as { size_bytes?: unknown }).size_bytes
+              : undefined;
+          const knownSizeBytes =
+            typeof target.source.size_bytes === "number" &&
+            Number.isFinite(target.source.size_bytes) &&
+            target.source.size_bytes > 0
+              ? target.source.size_bytes
+              : typeof targetMetadataSize === "number" &&
+                  Number.isFinite(targetMetadataSize) &&
+                  targetMetadataSize > 0
+                ? targetMetadataSize
+                : undefined;
+          if (
+            !snapshot.hasClientHelper &&
+            hasExternalExtensionRuntime() &&
+            routeProbeMod.shouldPreferAdaptiveExtensionOpfs({
+              observation: probedObservation,
+              sizeBytes: knownSizeBytes,
+            })
+          ) {
+            // Require the probed winning primary URL itself to be extension-whitelisted
+            // so a non-whitelisted winner never delegates a slower/failed backup route.
+            const primaryWhitelisted =
+              filterWhitelistedExtensionRoutes([target.url], apiContext).length >
+              0;
+            const adaptiveWhitelistedRoutes = primaryWhitelisted
+              ? filterWhitelistedExtensionRoutes(target.routes, apiContext)
+              : [];
+            if (adaptiveWhitelistedRoutes.length > 0) {
+              const bridge = await loadExtensionBridge();
+              checkAbort(controller.signal);
+              if (!ownsTask(id, controller)) return false;
+              const extState = await bridge.pingInstalledExtension();
+              checkAbort(controller.signal);
+              if (!ownsTask(id, controller)) return false;
+              const adaptivePlan = resolveExecutionPlan(
+                {
+                  deliveryKind: "file",
+                  whitelistedForExtension: true,
+                  preferExtensionDirectAcceleration: true,
+                },
+                {
+                  extensionConnected: extState.connected,
+                  extensionVersion: extState.version,
+                  extensionCapabilities: extState.capabilities,
+                },
+              );
+              if (adaptivePlan.channel === "extension_direct") {
+                const preparedAdaptive = preparedSnapshot(snapshot, item, target);
+                videoRetries.set(id, (forceRefresh = false) =>
+                  enqueueItem(preparedAdaptive, id, forceRefresh),
+                );
+                videoStore.updateDownload(id, {
+                  refreshAvailable: refreshable(preparedAdaptive),
+                });
+                const { resolvedExt, formatMime } = resolveFinalMediaExtension(
+                  target,
+                  item,
+                  snapshot.platform,
+                );
+                const adaptiveFilename = filenameFor(
+                  snapshot,
+                  resolvedExt,
+                  target.variant,
+                );
+                videoStore.updateDownload(id, { filename: adaptiveFilename });
+                const adaptiveSelectionKey =
+                  selected ||
+                  JSON.stringify([
+                    snapshot.version,
+                    item.id,
+                    target.variant.id,
+                    "ext-adaptive-opfs",
+                  ]);
+                let adaptiveFellBackToWeb = false;
+                const adaptiveOk = await runExtensionBridgeDownload({
+                  snapshot: preparedAdaptive,
+                  retryId: id,
+                  controller,
+                  filename: adaptiveFilename,
+                  payload: {
+                    kind: "direct_download",
+                    platform: snapshot.platform || "media",
+                    title: snapshot.title || item.title || adaptiveFilename,
+                    filename: adaptiveFilename,
+                    routes: adaptiveWhitelistedRoutes,
+                    ...(knownSizeBytes ? { sizeBytes: knownSizeBytes } : {}),
+                    ...(formatMime ? { mimeType: formatMime } : {}),
+                  },
+                  savePathLabel: "保存路径：Chrome 扩展后台加速下载",
+                  startStatusText: "单流偏慢，已自动切至扩展 4 路并发加速...",
+                  selectionKey: adaptiveSelectionKey,
+                  fallbackOnAllEnqueueErrors: true,
+                  onBridgeUnavailable: () => {
+                    adaptiveFellBackToWeb = true;
+                    return false;
+                  },
+                });
+                if (!adaptiveFellBackToWeb) {
+                  return adaptiveOk;
+                }
+                if (!ownsTask(id, controller)) return false;
+                videoStore.updateDownload(id, {
+                  savePath: undefined,
+                  savePathLabel: undefined,
+                });
+              }
+            }
+          }
         }
         const prepared = preparedSnapshot(snapshot, item, target);
         videoRetries.set(id, (forceRefresh = false) =>

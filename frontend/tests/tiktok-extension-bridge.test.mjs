@@ -1272,3 +1272,230 @@ test("Internal review P1/P2 regressions: CDN/host parity, isTikTokUrl, abort/tim
   assert.equal(offscreenCalled, 1);
   assert.equal(stage2Emitted, false, "mid-aborted signal must not emit stage-2 progress or POST finalize");
 });
+
+test("A4-3 useMediaDownload: requires whitelisted probed primary URL and falls back seamlessly to Web SW on UNWHITELISTED_CDN", async () => {
+  const origFetch = globalThis.fetch;
+  const origChrome = globalThis.chrome;
+  const sizeBytes = 30 * 1024 * 1024; // >= 20 MiB
+
+  const slowHiddenRange206 = () => {
+    let sent = 0;
+    const total = 512 * 1024;
+    const body = new ReadableStream({
+      async pull(controller) {
+        if (sent >= total) {
+          controller.close();
+          return;
+        }
+        // 4 chunks * 128 KiB * 55ms = ~220ms -> ~2.3 MiB/s (< 5 MiB/s threshold)
+        await new Promise((r) => setTimeout(r, 55));
+        const chunk = new Uint8Array(128 * 1024);
+        chunk[3] = 0x18;
+        sent += chunk.byteLength;
+        controller.enqueue(chunk);
+      },
+    });
+    return new Response(body, {
+      status: 206,
+      headers: {
+        "content-type": "video/mp4",
+        "content-length": String(total),
+      },
+    });
+  };
+
+  try {
+    // Case A: Non-whitelisted primary wins routeProbe while whitelisted backup fails with 403 ->
+    // MUST NOT delegate the failed backup to extension!
+    const extMsgsA = [];
+    globalThis.chrome = {
+      runtime: {
+        lastError: null,
+        sendMessage(_extId, msg, cb) {
+          extMsgsA.push(msg);
+          if (msg.type === "WEB_EXT_PING") {
+            cb({ ok: true, data: { version: LATEST_EXTENSION_VERSION, capabilities: ["direct_download"] } });
+            return;
+          }
+          cb({ ok: false, code: "UNSUPPORTED_ACTION" });
+        },
+      },
+    };
+    const unwhitelistedPrimary = "https://unwhitelisted-fast.example.invalid/video.mp4";
+    const whitelistedDeadBackup = "https://v26-cold.douyinvod.com/dead-backup.mp4";
+    const probeFetchUrlsA = [];
+    globalThis.fetch = async (url) => {
+      probeFetchUrlsA.push(String(url));
+      if (String(url).includes("unwhitelisted-fast")) return slowHiddenRange206();
+      return new Response("Forbidden", { status: 403 });
+    };
+    const itemA = {
+      id: "a43-item-a",
+      type: "video",
+      title: "A4-3 Non-Whitelisted Primary",
+      default: { variant_id: "v1", url: unwhitelistedPrimary },
+      variants: [
+        {
+          id: "v1",
+          label: "1080p",
+          metadata: { extension: "mp4", mime_type: "video/mp4", size_bytes: sizeBytes },
+          delivery: {
+            kind: "file",
+            sources: [
+              { id: "s1", url: unwhitelistedPrimary, access: "direct", browser_fetch: "allowed", size_bytes: 0 },
+              { id: "s2", url: whitelistedDeadBackup, access: "direct", browser_fetch: "allowed", size_bytes: sizeBytes },
+            ],
+          },
+        },
+      ],
+    };
+    const storeA = {
+      resultData: { platform: "douyin", title: "A4-3 A", items: [itemA] },
+      resultVersion: 1,
+      downloads: [],
+      addDownload(d) {
+        const entry = { id: this.downloads.length + 1, ...d };
+        this.downloads.push(entry);
+        return entry.id;
+      },
+      updateDownload(id, patch) {
+        const entry = this.downloads.find((x) => x.id === id);
+        if (entry) Object.assign(entry, patch);
+      },
+      removeDownload(id) {
+        this.downloads = this.downloads.filter((x) => x.id !== id);
+      },
+    };
+    const dlA = useMediaDownload({
+      videoStore: storeA,
+      showToast: () => {},
+      selection: {
+        currentVideo: { value: itemA },
+        currentVideoUrl: { value: unwhitelistedPrimary },
+        currentSelection: { value: { variant_id: "v1" } },
+        selectionFor: () => ({ variant_id: "v1" }),
+        choose: () => {},
+      },
+      resolveItem: async (i) => i,
+    });
+    await dlA.downloadMainVideo();
+    storeA.downloads[0]?.abortController?.abort();
+    assert.equal(
+      probeFetchUrlsA.includes(unwhitelistedPrimary),
+      true,
+      "unpinned multi-source item must execute routeProbe before evaluating A4-3",
+    );
+    assert.equal(
+      extMsgsA.some((m) => m.type === "WEB_EXT_ENQUEUE_MEDIA"),
+      false,
+      "non-whitelisted probed primary must never delegate dead whitelisted backup to extension",
+    );
+
+    // Case B: Whitelisted slow primary triggers adaptive OPFS upgrade, older extension rejects with UNWHITELISTED_CDN ->
+    // MUST fall back cleanly to Web download without hard-failing or triggering onRequireExtension!
+    const extMsgsB = [];
+    let requireExtCallsB = 0;
+    globalThis.chrome = {
+      runtime: {
+        lastError: null,
+        sendMessage(_extId, msg, cb) {
+          extMsgsB.push(msg);
+          if (msg.type === "WEB_EXT_PING") {
+            cb({ ok: true, data: { version: "4.5.2", capabilities: ["direct_download"] } });
+            return;
+          }
+          if (msg.type === "WEB_EXT_ENQUEUE_MEDIA") {
+            cb({ ok: false, code: "UNWHITELISTED_CDN", error: "Host not in older whitelist" });
+            return;
+          }
+          cb({ ok: false, code: "UNSUPPORTED_ACTION" });
+        },
+      },
+    };
+    const whitelistedPrimary = "https://v26-cold.douyinvod.com/primary-slow.mp4";
+    const whitelistedBackup = "https://v3-dy-o.zjcdn.com/backup-dead.mp4";
+    const probeFetchUrlsB = [];
+    globalThis.fetch = async (url) => {
+      probeFetchUrlsB.push(String(url));
+      if (String(url).includes("v26-cold")) return slowHiddenRange206();
+      return new Response("Forbidden", { status: 403 });
+    };
+    const itemB = {
+      id: "a43-item-b",
+      type: "video",
+      title: "A4-3 Whitelisted Primary Fallback",
+      default: { variant_id: "v1", url: whitelistedPrimary },
+      variants: [
+        {
+          id: "v1",
+          label: "1080p",
+          metadata: { extension: "mp4", mime_type: "video/mp4", size_bytes: sizeBytes },
+          delivery: {
+            kind: "file",
+            sources: [
+              { id: "s1", url: whitelistedPrimary, access: "direct", browser_fetch: "allowed", size_bytes: 0 },
+              { id: "s2", url: whitelistedBackup, access: "direct", browser_fetch: "allowed", size_bytes: sizeBytes },
+            ],
+          },
+        },
+      ],
+    };
+    const storeB = {
+      resultData: { platform: "douyin", title: "A4-3 B", items: [itemB] },
+      resultVersion: 1,
+      downloads: [],
+      addDownload(d) {
+        const entry = { id: this.downloads.length + 1, ...d };
+        this.downloads.push(entry);
+        return entry.id;
+      },
+      updateDownload(id, patch) {
+        const entry = this.downloads.find((x) => x.id === id);
+        if (entry) Object.assign(entry, patch);
+      },
+      removeDownload(id) {
+        this.downloads = this.downloads.filter((x) => x.id !== id);
+      },
+    };
+    const dlB = useMediaDownload({
+      videoStore: storeB,
+      showToast: () => {},
+      onRequireExtension: () => {
+        requireExtCallsB++;
+      },
+      selection: {
+        currentVideo: { value: itemB },
+        currentVideoUrl: { value: whitelistedPrimary },
+        currentSelection: { value: { variant_id: "v1" } },
+        selectionFor: () => ({ variant_id: "v1" }),
+        choose: () => {},
+      },
+      resolveItem: async (i) => i,
+    });
+    await dlB.downloadMainVideo();
+    storeB.downloads[0]?.abortController?.abort();
+    assert.equal(
+      probeFetchUrlsB.includes(whitelistedPrimary),
+      true,
+      "unpinned multi-source item in Case B must run routeProbe",
+    );
+    assert.equal(
+      extMsgsB.some((m) => m.type === "WEB_EXT_ENQUEUE_MEDIA" && m.payload?.routes?.[0] === whitelistedPrimary),
+      true,
+      "whitelisted slow primary with hidden Content-Range and >=20MiB metadata size must attempt adaptive OPFS upgrade",
+    );
+    assert.equal(requireExtCallsB, 0, "optional A4-3 UNWHITELISTED_CDN must NOT force upgrade modal");
+    assert.equal(
+      storeB.downloads[0]?.url,
+      whitelistedPrimary,
+      "rejected adaptive OPFS enqueue must fall through to Web downloadFile with probed primary URL",
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origChrome === undefined) {
+      delete globalThis.chrome;
+    } else {
+      globalThis.chrome = origChrome;
+    }
+  }
+});

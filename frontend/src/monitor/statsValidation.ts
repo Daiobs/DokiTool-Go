@@ -10,7 +10,12 @@ import type {
   HourlyStatsBucket,
   RuntimeConfigSnapshot,
   RuntimePolicySummary,
+  ShanghaiChannelStats,
+  ShanghaiFallbackReasons,
+  ShanghaiStageLatency,
+  ShanghaiStageTiming,
   StatsSnapshot,
+  TikTokRiskStatsSnapshot,
   YouTubeHelperStatsSnapshot,
   YTDLPCompartmentPoolSnapshot,
   YTDLPPoolsSnapshot,
@@ -95,6 +100,85 @@ export function isValidYouTubeHelperStats(
     isNonNegFiniteNum(raw.challenge_lru_hits) &&
     isNonNegFiniteNum(raw.challenge_lru_misses)
   );
+}
+
+export function isValidTikTokRiskStats(
+  raw: unknown,
+): raw is TikTokRiskStatsSnapshot {
+  if (!isRecord(raw)) return false;
+  return (
+    typeof raw.proxy_configured === "boolean" &&
+    typeof raw.transport_mode === "string" &&
+    isNonNegFiniteNum(raw.hydration_ok) &&
+    isNonNegFiniteNum(raw.waf_blocked) &&
+    isNonNegFiniteNum(raw.content_not_found) &&
+    isNonNegFiniteNum(raw.play_302_ok) &&
+    isNonNegFiniteNum(raw.play_302_failed)
+  );
+}
+
+function isValidShanghaiStageTiming(raw: unknown): raw is ShanghaiStageTiming {
+  if (!isRecord(raw)) return false;
+  return (
+    isNonNegFiniteNum(raw.count) &&
+    isNonNegFiniteNum(raw.sum_ms) &&
+    isNonNegFiniteNum(raw.max_ms)
+  );
+}
+
+export function isValidShanghaiFallbackReasons(
+  raw: unknown,
+): raw is ShanghaiFallbackReasons {
+  if (!isRecord(raw)) return false;
+  return (
+    isNonNegFiniteNum(raw.offline) &&
+    isNonNegFiniteNum(raw.queue_timeout) &&
+    isNonNegFiniteNum(raw.worker_timeout) &&
+    isNonNegFiniteNum(raw.upstream_empty) &&
+    isNonNegFiniteNum(raw.dns_timeout) &&
+    isNonNegFiniteNum(raw.validation_failed) &&
+    isNonNegFiniteNum(raw.quality_mismatch)
+  );
+}
+
+export function isValidShanghaiStageLatency(
+  raw: unknown,
+): raw is ShanghaiStageLatency {
+  if (!isRecord(raw)) return false;
+  return (
+    isValidShanghaiStageTiming(raw.remote_wait) &&
+    isValidShanghaiStageTiming(raw.validate) &&
+    isValidShanghaiStageTiming(raw.dns_lookup) &&
+    isValidShanghaiStageTiming(raw.total)
+  );
+}
+
+function isValidOptionalShanghaiTelemetry(
+  raw: unknown,
+): raw is ShanghaiChannelStats {
+  if (!isRecord(raw)) return true;
+  if (
+    raw.fallback_reasons !== undefined &&
+    !isValidShanghaiFallbackReasons(raw.fallback_reasons)
+  ) {
+    return false;
+  }
+  if (
+    raw.stage_latency_ms !== undefined &&
+    !isValidShanghaiStageLatency(raw.stage_latency_ms)
+  ) {
+    return false;
+  }
+  if (raw.dns_cache_hits !== undefined && !isNonNegFiniteNum(raw.dns_cache_hits)) {
+    return false;
+  }
+  if (
+    raw.dns_cache_misses !== undefined &&
+    !isNonNegFiniteNum(raw.dns_cache_misses)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export function isValidCircuitBreakerPlatform(
@@ -273,6 +357,10 @@ export function isValidStatsSnapshot(raw: unknown): raw is StatsSnapshot {
     return false;
   }
 
+  if (raw.tiktok !== undefined && !isValidTikTokRiskStats(raw.tiktok)) {
+    return false;
+  }
+
   if (
     raw.circuit_breakers !== undefined &&
     (!Array.isArray(raw.circuit_breakers) ||
@@ -300,6 +388,20 @@ export function isValidStatsSnapshot(raw: unknown): raw is StatsSnapshot {
     typeof raw.shanghai.enabled !== "boolean" ||
     typeof raw.shanghai.mode !== "string" ||
     !isFiniteNum(raw.shanghai.waiting_workers)
+  ) {
+    return false;
+  }
+
+  if (
+    (raw.shanghai.total !== undefined &&
+      (!isRecord(raw.shanghai.total) ||
+        !isValidOptionalShanghaiTelemetry(raw.shanghai.total))) ||
+    (isRecord(raw.shanghai.by_channel) &&
+      (!isValidOptionalShanghaiTelemetry(raw.shanghai.by_channel.anonymous) ||
+        !isValidOptionalShanghaiTelemetry(raw.shanghai.by_channel.owner))) ||
+    (isRecord(raw.shanghai.by_platform) &&
+      (!isValidOptionalShanghaiTelemetry(raw.shanghai.by_platform.douyin) ||
+        !isValidOptionalShanghaiTelemetry(raw.shanghai.by_platform.bilibili)))
   ) {
     return false;
   }
