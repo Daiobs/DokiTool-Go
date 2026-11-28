@@ -173,7 +173,7 @@ function valueToneTextClass(tone: "ok" | "warn" | "danger" | "muted"): string {
     <div v-if="vm.hasFinalizeTelemetry" class="mon-yth-panel" data-testid="tiktok-finalize-panel">
       <div class="mon-yth-panel__head">
         <h3 class="mon-yth-panel__title">Route C+ 扩展协作收口（/api/tiktok/finalize）</h3>
-        <span class="sp-badge sp-badge--muted">成功率 {{ vm.finalizeSuccessRateText }}</span>
+        <span class="sp-badge" :class="headerBadgeToneClass(vm.finalizeRateTone)">成功率 {{ vm.finalizeSuccessRateText }}</span>
       </div>
       <div class="mon-yth-metrics-grid">
         <div class="mon-yth-stat" data-tiktok-counter="finalize_ok">

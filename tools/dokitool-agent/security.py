@@ -290,22 +290,34 @@ def is_tiktok_media_host(url: str) -> bool:
     Matches strict HTTPS subdomains on standard port 443 under .tiktokcdn.com,
     .tiktokcdn-us.com, .tiktokcdn-eu.com, and .tiktokv.com; explicitly rejects
     *-webapp-prime.tiktok.com, *.tiktok.com, IP literals, invalid DNS labels,
-    and cookie-bound tk=tt_chain_token URLs.
+    control/non-ASCII/backslash/fragment characters, malformed ports, and
+    cookie-bound tk=tt_chain_token URLs.
     """
+    if not isinstance(url, str):
+        return False
+    trimmed = url.strip()
+    if not trimmed or len(trimmed) > 4096:
+        return False
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F or ch in ("\\", "#") for ch in trimmed):
+        return False
     try:
-        parsed = urllib.parse.urlsplit(url)
+        parsed = urllib.parse.urlsplit(trimmed)
     except ValueError:
         return False
-    if parsed.scheme.lower() != "https" or parsed.username is not None or parsed.password is not None:
+    if parsed.scheme.lower() != "https" or parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         return False
-    try:
-        port = parsed.port
-    except ValueError:
+    netloc = parsed.netloc
+    if not netloc or netloc.endswith(":") or "[" in netloc or "]" in netloc:
         return False
-    if port not in (None, 443):
-        return False
-    host = (parsed.hostname or "").lower().rstrip(".")
-    if not host or _parse_ip(host) is not None:
+    if ":" in netloc:
+        host_part, port_part = netloc.rsplit(":", 1)
+        if port_part != "443" or ":" in host_part:
+            return False
+    else:
+        host_part = netloc
+    host_raw = host_part.lower()
+    host = host_raw[:-1] if host_raw.endswith(".") else host_raw
+    if not host or len(host) > 253 or _parse_ip(host) is not None:
         return False
     labels = host.split(".")
     if len(labels) < 3 or not all(_DNS_LABEL_RE.match(lbl) for lbl in labels):

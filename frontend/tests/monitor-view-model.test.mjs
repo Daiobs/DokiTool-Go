@@ -536,6 +536,36 @@ test("B1: TikTok risk and Shanghai detailed telemetry view-models & rolling vali
   assert.equal(tkRouteCFailOnly.statusLabel, "存在风控/降级");
   assert.equal(tkRouteCFailOnly.statusTone, "warn");
 
+  const tkRouteCHighFail = vm.buildTikTokRiskViewModel({
+    proxy_configured: false,
+    transport_mode: "standard",
+    hydration_ok: 0,
+    waf_blocked: 0,
+    content_not_found: 0,
+    play_302_ok: 0,
+    play_302_failed: 0,
+    finalize_ok: 1,
+    finalize_failed: 9,
+  });
+  assert.equal(tkRouteCHighFail.finalizeRateTone, "danger");
+  assert.equal(tkRouteCHighFail.statusLabel, "存在风控/降级");
+  assert.equal(tkRouteCHighFail.statusTone, "warn");
+
+  const tkHealthyProxyWithSingleBadFinalize = vm.buildTikTokRiskViewModel({
+    proxy_configured: true,
+    transport_mode: "chrome150",
+    hydration_ok: 100,
+    waf_blocked: 0,
+    content_not_found: 0,
+    play_302_ok: 100,
+    play_302_failed: 0,
+    finalize_ok: 0,
+    finalize_failed: 1,
+  });
+  assert.equal(tkHealthyProxyWithSingleBadFinalize.statusLabel, "运行正常");
+  assert.equal(tkHealthyProxyWithSingleBadFinalize.statusTone, "ok");
+  assert.equal(tkHealthyProxyWithSingleBadFinalize.finalizeFailTone, "danger");
+
   const shDetailed = {
     enabled: true,
     mode: "pull",

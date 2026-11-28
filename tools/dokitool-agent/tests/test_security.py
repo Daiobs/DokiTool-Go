@@ -249,7 +249,15 @@ class SecurityTests(unittest.TestCase):
             "https://v16-web-newkey.tiktokcdn.com/video.mp4?TK=TT_CHAIN_TOKEN",
             "https://v16-web-newkey.tiktokcdn.com/video.mp4?%74%6b=tt%5fchain%5ftoken",
             "https://user:pass@v16-web-newkey.tiktokcdn.com/video.mp4",
+            "https://v16-web-newkey.tiktokcdn.com:/video.mp4",
+            "https://v16-web-newkey.tiktokcdn.com:0443/video.mp4",
+            "https://v16-web-newkey.tiktokcdn.com../video.mp4",
+            "https://v16-web-newkey.tiktokcdn.com/video.mp4#frag",
+            "https://v16-web-newkey.tiktokcdn.com/video\\a.mp4",
+            "https://v16-web-newkey.tiktokcdn.com/café.mp4",
+            "https://v16-web-newkey.tiktokcdn.com/video.mp4\r\nX-Inject: 1",
         ]
+        self.assertFalse(security.is_tiktok_media_host(None))  # type: ignore[arg-type]
         for url in rejected_urls:
             self.assertFalse(security.is_tiktok_media_host(url), msg=url)
             headers = security.build_media_headers(url)

@@ -514,8 +514,8 @@ export function buildTikTokRiskViewModel(
   const play302SuccessRateText = formatPercent(play302Ok, play302Total, 1);
 
   const hasFinalizeTelemetry =
-    typeof tiktok.finalize_ok === "number" ||
-    typeof tiktok.finalize_failed === "number";
+    Number.isFinite(tiktok.finalize_ok) ||
+    Number.isFinite(tiktok.finalize_failed);
   const finalizeOk = safeNonNegInt(tiktok.finalize_ok);
   const finalizeFailed = safeNonNegInt(tiktok.finalize_failed);
   const finalizeTotal = finalizeOk + finalizeFailed;
@@ -532,7 +532,10 @@ export function buildTikTokRiskViewModel(
   } else if (
     wafBlocked > 0 ||
     (play302Failed > 0 && play302Ok === 0) ||
-    (finalizeFailed > 0 && finalizeOk === 0)
+    (hydrationTotal === 0 &&
+      play302Total === 0 &&
+      finalizeFailed > 0 &&
+      (finalizeOk === 0 || finalizeFailed >= finalizeOk))
   ) {
     statusLabel = "存在风控/降级";
     statusTone = "warn";
