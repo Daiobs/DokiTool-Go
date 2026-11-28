@@ -7,8 +7,9 @@ import {
   type AdmissionPoolSnapshot, type DailyChartGeometry, type DailyChartPoint,
   type DailyStatsBucket, type HourlyChartGeometry, type HourlyChartPoint,
   type MonitorVersionBadge, type PlatformHealthRange, type PlatformHealthRow,
-  type StatsSnapshot, type TodayVsYesterdaySummary,
-  type YTDLPCompartmentPoolSnapshot, type YTDLPStatsSnapshot,
+  type ShanghaiChannelStats, type ShanghaiFallbackReasons, type ShanghaiStageLatency,
+  type ShanghaiStatsSnapshot, type StatsSnapshot, type TikTokRiskStatsSnapshot,
+  type TodayVsYesterdaySummary, type YTDLPCompartmentPoolSnapshot, type YTDLPStatsSnapshot,
 } from "./statsTypes";
 
 export type MonitorThemeOption = "system" | "light" | "dark";
@@ -457,4 +458,245 @@ export function evaluateMonitorHealthAndAlerts(stats: StatsSnapshot | null): Mon
       : level === "degraded" ? `发现 ${alerts.length} 项预警` : "全部节点与并发池运行健康";
 
   return { level, primaryNodeStatus, shanghaiNodeStatus: shanghai.status, dualNodeDegraded, summaryText, alerts };
+}
+
+export type TelemetryTone = "ok" | "warn" | "danger" | "muted";
+
+export interface TikTokRiskViewModel {
+  proxyConfigured: boolean;
+  transportMode: string;
+  transportLabel: string;
+  statusLabel: string;
+  statusTone: TelemetryTone;
+  hydrationOk: number;
+  wafBlocked: number;
+  contentNotFound: number;
+  hydrationTotal: number;
+  hydrationSuccessRateText: string;
+  hydrationRateTone: TelemetryTone;
+  wafTone: TelemetryTone;
+  play302Ok: number;
+  play302Failed: number;
+  play302Total: number;
+  play302SuccessRateText: string;
+  play302RateTone: TelemetryTone;
+  play302FailTone: TelemetryTone;
+}
+
+export function buildTikTokRiskViewModel(
+  tiktok: TikTokRiskStatsSnapshot,
+): TikTokRiskViewModel {
+  const proxyConfigured = Boolean(tiktok.proxy_configured);
+  const rawMode = typeof tiktok.transport_mode === "string" ? tiktok.transport_mode.trim() : "";
+  const transportMode = rawMode || (proxyConfigured ? "proxy" : "direct");
+  const transportLabel =
+    transportMode === "proxy"
+      ? "专用代理出口 (proxy)"
+      : transportMode === "direct"
+        ? "直连出口 (direct)"
+        : `传输模式 (${transportMode})`;
+
+  const hydrationOk = safeNonNegInt(tiktok.hydration_ok);
+  const wafBlocked = safeNonNegInt(tiktok.waf_blocked);
+  const contentNotFound = safeNonNegInt(tiktok.content_not_found);
+  const hydrationTotal = hydrationOk + wafBlocked + contentNotFound;
+  const hydrationSuccessRateText = formatPercent(hydrationOk, hydrationTotal, 1);
+
+  const play302Ok = safeNonNegInt(tiktok.play_302_ok);
+  const play302Failed = safeNonNegInt(tiktok.play_302_failed);
+  const play302Total = play302Ok + play302Failed;
+  const play302SuccessRateText = formatPercent(play302Ok, play302Total, 1);
+
+  let statusLabel = "运行正常";
+  let statusTone: TelemetryTone = "ok";
+  if (hydrationTotal === 0 && play302Total === 0) {
+    statusLabel = proxyConfigured ? "代理就绪（待流量）" : "直连待命";
+    statusTone = "muted";
+  } else if (wafBlocked > 0 && (hydrationOk === 0 || wafBlocked >= hydrationOk)) {
+    statusLabel = "WAF 高频拦截";
+    statusTone = "danger";
+  } else if (wafBlocked > 0 || (play302Failed > 0 && play302Ok === 0)) {
+    statusLabel = "存在风控/降级";
+    statusTone = "warn";
+  }
+
+  const wafTone: TelemetryTone =
+    wafBlocked <= 0 ? "muted" : hydrationOk === 0 || wafBlocked >= hydrationOk ? "danger" : "warn";
+  const play302FailTone: TelemetryTone =
+    play302Failed <= 0 ? "muted" : play302Ok === 0 ? "danger" : "warn";
+
+  const hydrationRateTone: TelemetryTone =
+    hydrationTotal === 0
+      ? "muted"
+      : hydrationOk / hydrationTotal >= 0.9
+        ? "ok"
+        : hydrationOk / hydrationTotal >= 0.6
+          ? "warn"
+          : "danger";
+  const play302RateTone: TelemetryTone =
+    play302Total === 0
+      ? "muted"
+      : play302Ok / play302Total >= 0.9
+        ? "ok"
+        : play302Ok / play302Total >= 0.6
+          ? "warn"
+          : "danger";
+
+  return {
+    proxyConfigured,
+    transportMode,
+    transportLabel,
+    statusLabel,
+    statusTone,
+    hydrationOk,
+    wafBlocked,
+    contentNotFound,
+    hydrationTotal,
+    hydrationSuccessRateText,
+    hydrationRateTone,
+    wafTone,
+    play302Ok,
+    play302Failed,
+    play302Total,
+    play302SuccessRateText,
+    play302RateTone,
+    play302FailTone,
+  };
+}
+
+export type ShanghaiTelemetryScope = "total" | "douyin" | "bilibili";
+
+export const SHANGHAI_TELEMETRY_SCOPES: ReadonlyArray<{
+  key: ShanghaiTelemetryScope;
+  label: string;
+}> = [
+  { key: "total", label: "汇总" },
+  { key: "douyin", label: "抖音" },
+  { key: "bilibili", label: "B 站" },
+];
+
+export interface ShanghaiFallbackReasonRow {
+  key: keyof ShanghaiFallbackReasons;
+  label: string;
+  count: number;
+}
+
+export interface ShanghaiStageLatencyRow {
+  key: keyof ShanghaiStageLatency;
+  label: string;
+  count: number;
+  avgMs: number | null;
+  maxMs: number;
+  avgText: string;
+  maxText: string;
+}
+
+export interface ShanghaiTelemetryViewModel {
+  scope: ShanghaiTelemetryScope;
+  hasDetailedTelemetry: boolean;
+  hits: number;
+  fallbacks: number;
+  canceled: number;
+  fallbackReasons: ShanghaiFallbackReasonRow[];
+  stageLatencies: ShanghaiStageLatencyRow[];
+  dnsCacheHits: number;
+  dnsCacheMisses: number;
+  dnsTotalLookups: number;
+  dnsHitRateText: string;
+  dnsHitRatioPct: number | null;
+}
+
+const SHANGHAI_REASON_META: ReadonlyArray<{
+  key: keyof ShanghaiFallbackReasons;
+  label: string;
+}> = [
+  { key: "offline", label: "节点离线" },
+  { key: "queue_timeout", label: "队列等待超时" },
+  { key: "worker_timeout", label: "节点执行超时" },
+  { key: "upstream_empty", label: "上游返回空/异常" },
+  { key: "dns_timeout", label: "校验 DNS 超时" },
+  { key: "validation_failed", label: "回包校验失败" },
+  { key: "quality_mismatch", label: "画质不达标回退" },
+];
+
+const SHANGHAI_STAGE_META: ReadonlyArray<{
+  key: keyof ShanghaiStageLatency;
+  label: string;
+}> = [
+  { key: "remote_wait", label: "远程节点等待" },
+  { key: "validate", label: "结果安全校验" },
+  { key: "dns_lookup", label: "校验 DNS 解析" },
+  { key: "total", label: "端到端总耗时" },
+];
+
+export function buildShanghaiTelemetryViewModel(
+  shanghai: ShanghaiStatsSnapshot | null | undefined,
+  scope: ShanghaiTelemetryScope = "total",
+): ShanghaiTelemetryViewModel {
+  const bucket: ShanghaiChannelStats | undefined =
+    scope === "douyin"
+      ? shanghai?.by_platform?.douyin
+      : scope === "bilibili"
+        ? shanghai?.by_platform?.bilibili
+        : shanghai?.total;
+
+  const reasons = bucket?.fallback_reasons;
+  const stages = bucket?.stage_latency_ms;
+  const hasDetailedTelemetry = Boolean(
+    reasons ||
+      stages ||
+      typeof bucket?.dns_cache_hits === "number" ||
+      typeof bucket?.dns_cache_misses === "number",
+  );
+
+  const fallbackReasons: ShanghaiFallbackReasonRow[] = SHANGHAI_REASON_META.map(
+    ({ key, label }) => ({
+      key,
+      label,
+      count: safeNonNegInt(reasons?.[key]),
+    }),
+  );
+
+  const stageLatencies: ShanghaiStageLatencyRow[] = SHANGHAI_STAGE_META.map(
+    ({ key, label }) => {
+      const t = stages?.[key];
+      const count = safeNonNegInt(t?.count);
+      const sumMs = safeNonNegInt(t?.sum_ms);
+      const maxMs = safeNonNegInt(t?.max_ms);
+      const avgMs = count > 0 ? Math.round(sumMs / count) : null;
+      return {
+        key,
+        label,
+        count,
+        avgMs,
+        maxMs,
+        avgText: avgMs !== null ? `${avgMs} ms` : "—",
+        maxText: count > 0 ? `${maxMs} ms` : "—",
+      };
+    },
+  );
+
+  const dnsCacheHits = safeNonNegInt(bucket?.dns_cache_hits);
+  const dnsCacheMisses = safeNonNegInt(bucket?.dns_cache_misses);
+  const dnsTotalLookups = dnsCacheHits + dnsCacheMisses;
+  const dnsHitRateText = formatPercent(dnsCacheHits, dnsTotalLookups, 1);
+  const dnsHitRatioPct =
+    dnsTotalLookups > 0
+      ? Math.max(0, Math.min(100, Math.round((dnsCacheHits / dnsTotalLookups) * 100)))
+      : null;
+
+  return {
+    scope,
+    hasDetailedTelemetry,
+    hits: safeNonNegInt(bucket?.hits),
+    fallbacks: safeNonNegInt(bucket?.fallbacks),
+    canceled: safeNonNegInt(bucket?.canceled),
+    fallbackReasons,
+    stageLatencies,
+    dnsCacheHits,
+    dnsCacheMisses,
+    dnsTotalLookups,
+    dnsHitRateText,
+    dnsHitRatioPct,
+  };
 }

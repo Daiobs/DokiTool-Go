@@ -33,19 +33,19 @@ function rangedStreamResponse(size, delayPerChunkMs = 0, chunkSize = 64 * 1024) 
   });
 }
 
-test('route probe picks the fastest CORS-readable source among up to 3 allowed candidates and preserves backups', async () => {
+test('route probe picks the fastest CORS-readable source among up to 3 diversity-sampled allowed candidates and preserves backups', async () => {
   const sources = [
     { id: 's-slow', url: 'https://v13-cold.douyinvod.com/slow.mp4', browser_fetch: 'allowed' },
-    { id: 's-fast', url: 'https://v26-cold.douyinvod.com/fast.mp4', browser_fetch: 'allowed' },
+    { id: 's-mid-unprobed', url: 'https://v26-cold.douyinvod.com/unprobed.mp4', browser_fetch: 'allowed' },
     { id: 's-mid', url: 'https://v3-dy-o.zjcdn.com/mid.mp4', browser_fetch: 'allowed' },
-    { id: 's-fourth', url: 'https://v9-cold.douyinvod.com/fourth.mp4', browser_fetch: 'allowed' },
+    { id: 's-fast', url: 'https://v9-cold.douyinvod.com/fast.mp4', browser_fetch: 'allowed' },
     { id: 's-dispatch', url: 'https://www.douyin.com/aweme/v1/play/?video_id=1' },
   ];
 
   const seenRequests = [];
   const fetchImpl = async (url, init) => {
     seenRequests.push({ url, init });
-    if (url.includes('v26-cold')) return rangedStreamResponse(512 * 1024, 1);
+    if (url.includes('v9-cold')) return rangedStreamResponse(512 * 1024, 1);
     if (url.includes('v3-dy-o')) return rangedStreamResponse(512 * 1024, 8);
     if (url.includes('v13-cold')) return rangedStreamResponse(512 * 1024, 22);
     throw new Error(`unexpected probe for ${url}`);
@@ -59,7 +59,15 @@ test('route probe picks the fastest CORS-readable source among up to 3 allowed c
   );
 
   assert.equal(result.didProbe, true);
-  assert.equal(seenRequests.length, 3, 'probes at most the first 3 browser_fetch=allowed sources');
+  assert.equal(seenRequests.length, 3, 'probes at most 3 diversity-sampled browser_fetch=allowed sources');
+  assert.deepEqual(
+    seenRequests.map(r => r.url),
+    [
+      'https://v13-cold.douyinvod.com/slow.mp4',
+      'https://v3-dy-o.zjcdn.com/mid.mp4',
+      'https://v9-cold.douyinvod.com/fast.mp4',
+    ],
+  );
   for (const req of seenRequests) {
     assert.equal(req.init.headers.Range, 'bytes=0-524287');
     assert.equal(req.init.mode, 'cors');
@@ -67,16 +75,16 @@ test('route probe picks the fastest CORS-readable source among up to 3 allowed c
     assert.equal(req.init.referrerPolicy, 'no-referrer');
   }
   assert.equal(result.primary.id, 's-fast');
-  assert.equal(result.url, 'https://v26-cold.douyinvod.com/fast.mp4');
+  assert.equal(result.url, 'https://v9-cold.douyinvod.com/fast.mp4');
   assert.deepEqual(
     result.orderedSources.map(s => s.id),
-    ['s-fast', 's-mid', 's-slow', 's-fourth', 's-dispatch'],
+    ['s-fast', 's-mid', 's-slow', 's-mid-unprobed', 's-dispatch'],
   );
   assert.deepEqual(result.routes, [
-    'https://v26-cold.douyinvod.com/fast.mp4',
+    'https://v9-cold.douyinvod.com/fast.mp4',
     'https://v3-dy-o.zjcdn.com/mid.mp4',
     'https://v13-cold.douyinvod.com/slow.mp4',
-    'https://v9-cold.douyinvod.com/fourth.mp4',
+    'https://v26-cold.douyinvod.com/unprobed.mp4',
     'https://www.douyin.com/aweme/v1/play/?video_id=1',
   ]);
 });
@@ -607,7 +615,8 @@ test('#107: probeFileTarget caps probing at first 3 available allowed routes and
     },
   );
 
-  assert.deepEqual(probedUrls, [sources[1].url, sources[2].url, sources[3].url]);
+  // Same-eTLD+1 4-source list samples head primary (sources[1]), head #2 backfill (sources[2]), and tail distinct host (sources[4])
+  assert.deepEqual(probedUrls, [sources[1].url, sources[2].url, sources[4].url]);
   assert.equal(fallbackTarget.source.id, 's-qn');
   assert.equal(fallbackTarget.url, sources[1].url);
   assert.deepEqual(fallbackTarget.routes, [
@@ -808,8 +817,8 @@ test('#107: HTTP 206 with CORS-hidden Content-Range (null) ranks routes and skip
   const sources = [
     { id: 's-qc-403', url: 'https://sns-video-qc.xhscdn.com/v.mp4', browser_fetch: 'allowed' },
     { id: 's-qn-slow', url: 'https://sns-video-qn.xhscdn.com/v.mp4', browser_fetch: 'allowed' },
-    { id: 's-al-fast', url: 'https://sns-video-al.xhscdn.com/v.mp4', browser_fetch: 'allowed' },
-    { id: 's-bd-fourth', url: 'https://sns-video-bd.xhscdn.com/v.mp4', browser_fetch: 'allowed' },
+    { id: 's-al-unprobed', url: 'https://sns-video-al.xhscdn.com/v.mp4', browser_fetch: 'allowed' },
+    { id: 's-bd-fast', url: 'https://sns-video-bd.xhscdn.com/v.mp4', browser_fetch: 'allowed' },
   ];
 
   const result = await routeProbe.probeAndOrderSources(
@@ -824,7 +833,7 @@ test('#107: HTTP 206 with CORS-hidden Content-Range (null) ranks routes and skip
         if (url.includes('sns-video-qn')) {
           return hiddenContentRange206(512 * 1024, 14);
         }
-        if (url.includes('sns-video-al')) {
+        if (url.includes('sns-video-bd')) {
           return hiddenContentRange206(512 * 1024, 1);
         }
         throw new Error(`unexpected probe for ${url}`);
@@ -836,12 +845,14 @@ test('#107: HTTP 206 with CORS-hidden Content-Range (null) ranks routes and skip
   assert.equal(result.observations[0].ok, false);
   assert.equal(result.observations[1].ok, true);
   assert.equal(result.observations[1].bytesRead, 512 * 1024);
+  assert.equal(result.observations[1].contentRangeExposed, false);
   assert.equal(result.observations[2].ok, true);
   assert.equal(result.observations[2].bytesRead, 512 * 1024);
-  assert.equal(result.primary.id, 's-al-fast');
+  assert.equal(result.observations[2].contentRangeExposed, false);
+  assert.equal(result.primary.id, 's-bd-fast');
   assert.deepEqual(
     result.orderedSources.map(s => s.id),
-    ['s-al-fast', 's-qn-slow', 's-qc-403', 's-bd-fourth'],
+    ['s-bd-fast', 's-qn-slow', 's-qc-403', 's-al-unprobed'],
   );
 
   // Exposed but non-zero-start or malformed Content-Range on 206 must still be rejected
@@ -899,4 +910,241 @@ test('#107: HTTP 206 with CORS-hidden Content-Range (null) ranks routes and skip
   );
   assert.equal(liveCalls, 0);
   assert.equal(liveResult, liveTarget);
+});
+
+test('A3: zero-hardcoding unified sampling covers head primary, cross-eTLD+1, and tail heterogeneous full hostnames', () => {
+  assert.equal(routeProbe.extractRegistrableDomain('v26-cold.douyinvod.com'), 'douyinvod.com');
+  assert.equal(routeProbe.extractRegistrableDomain('upos-sz-mirrorcosov.bilivideo.com'), 'bilivideo.com');
+  assert.equal(routeProbe.extractRegistrableDomain('cdn.media.example.co.jp'), 'example.co.jp');
+  assert.equal(routeProbe.extractRegistrableDomain('edge.video.example.com.cn'), 'example.com.cn');
+
+  // 1) Douyin head + cross-eTLD+1 + tail distinct overseas host
+  const douyinSources = [
+    { id: 'd0', url: 'https://v11-cold.douyinvod.com/a.mp4', browser_fetch: 'allowed' },
+    { id: 'd1', url: 'https://v26-cold.douyinvod.com/a.mp4', browser_fetch: 'allowed' },
+    { id: 'd2', url: 'https://v3-dy-o.zjcdn.com/a.mp4', browser_fetch: 'allowed' },
+    { id: 'd3', url: 'https://v5-hl-mly-ov.zjcdn.com/a.mp4', browser_fetch: 'allowed' },
+  ];
+  assert.deepEqual(
+    routeProbe.selectProbeCandidates(douyinSources, {}, 3).map(s => s.id),
+    ['d0', 'd2', 'd3'],
+  );
+
+  // 2) Bilibili same-eTLD+1 list: head primary + head #2 backfill + tail cosov host
+  const biliSources = [
+    { id: 'b0', url: 'https://upos-sz-mirrorcos.bilivideo.com/v.m4s', browser_fetch: 'allowed' },
+    { id: 'b1', url: 'https://upos-sz-mirrorali.bilivideo.com/v.m4s', browser_fetch: 'allowed' },
+    { id: 'b2', url: 'https://upos-sz-mirrorhw.bilivideo.com/v.m4s', browser_fetch: 'allowed' },
+    { id: 'b3', url: 'https://upos-sz-mirrorcosov.bilivideo.com/v.m4s', browser_fetch: 'allowed' },
+  ];
+  assert.deepEqual(
+    routeProbe.selectProbeCandidates(biliSources, {}, 3).map(s => s.id),
+    ['b0', 'b1', 'b3'],
+  );
+
+  // 3) 4 distinct eTLD+1s: head + first cross-eTLD+1 + tail distinct eTLD+1
+  const multiRootSources = [
+    { id: 'm0', url: 'https://a.cdn-one.test/v.mp4', browser_fetch: 'allowed' },
+    { id: 'm1', url: 'https://b.cdn-two.test/v.mp4', browser_fetch: 'allowed' },
+    { id: 'm2', url: 'https://c.cdn-three.test/v.mp4', browser_fetch: 'allowed' },
+    { id: 'm3', url: 'https://d.cdn-four.test/v.mp4', browser_fetch: 'allowed' },
+  ];
+  assert.deepEqual(
+    routeProbe.selectProbeCandidates(multiRootSources, {}, 3).map(s => s.id),
+    ['m0', 'm1', 'm3'],
+  );
+});
+
+test('A3: early-settle grace window avoids 3000ms dead-route stall while letting fast-body routes inside grace win', async () => {
+  const sources = [
+    { id: 's-fast', url: 'https://fast.example.test/v.mp4', browser_fetch: 'allowed' },
+    { id: 's-dead', url: 'https://dead.example.test/v.mp4', browser_fetch: 'allowed' },
+  ];
+  let deadAborted = false;
+  const t0 = Date.now();
+  const result = await routeProbe.probeAndOrderSources(
+    sources,
+    {},
+    new AbortController().signal,
+    {
+      timeoutMs: 3000,
+      earlySettleGraceMs: 80,
+      fetchImpl: async (url, init) => {
+        if (url.includes('fast.example.test')) {
+          return rangedStreamResponse(512 * 1024, 1);
+        }
+        return new Promise((_, reject) => {
+          init.signal.addEventListener(
+            'abort',
+            () => {
+              deadAborted = true;
+              reject(new DOMException('Aborted', 'AbortError'));
+            },
+            { once: true },
+          );
+        });
+      },
+    },
+  );
+  const elapsed = Date.now() - t0;
+  assert.equal(deadAborted, true, 'hung dead route must be aborted by early-settle');
+  assert.ok(elapsed < 1000, `expected early-settle << 3000ms, took ${elapsed}ms`);
+  assert.equal(result.primary.id, 's-fast');
+  const deadObs = result.observations.find(o => o.source.id === 's-dead');
+  assert.equal(deadObs.ok, false);
+  assert.equal(deadObs.earlySettled, true);
+});
+
+test('A3: complete probe strictly outranks timed-out partial burst read (no throughput inversion)', async () => {
+  const clock = createVirtualClock();
+  const sources = [
+    { id: 's-burst-timeout', url: 'https://burst.example.test/v.mp4', browser_fetch: 'allowed' },
+    { id: 's-clean-complete', url: 'https://clean.example.test/v.mp4', browser_fetch: 'allowed' },
+  ];
+
+  const result = await routeProbe.probeAndOrderSources(
+    sources,
+    {},
+    new AbortController().signal,
+    {
+      timeoutMs: 120,
+      earlySettleGraceMs: 500,
+      nowFn: () => clock.now,
+      fetchImpl: async (url, init) => {
+        if (url.includes('burst.example.test')) {
+          // Resolves headers AFTER clean-complete finishes (clock=60), delivers 128 KiB burst,
+          // then stalls until its 120ms timeout fires at clock=65 -> 5ms elapsed = 25.6 MiB/s burst!
+          await new Promise(r => setTimeout(r, 90));
+          let sent = false;
+          const body = new ReadableStream({
+            async pull(controller) {
+              if (!sent) {
+                sent = true;
+                const chunk = new Uint8Array(128 * 1024);
+                chunk[3] = 0x18;
+                controller.enqueue(chunk);
+                return;
+              }
+              await new Promise((_, reject) => {
+                if (init.signal.aborted) {
+                  reject(new DOMException('Aborted', 'AbortError'));
+                  return;
+                }
+                init.signal.addEventListener(
+                  'abort',
+                  () => {
+                    clock.setNow(65);
+                    reject(new DOMException('Aborted', 'AbortError'));
+                  },
+                  { once: true },
+                );
+              });
+            },
+          });
+          return new Response(body, {
+            status: 206,
+            headers: {
+              'content-type': 'video/mp4',
+              'content-range': 'bytes 0-524287/10485760',
+            },
+          });
+        }
+        // Clean complete 512 KiB finishes at ~70ms wall-clock (50ms virtual elapsed 10->60 = 10 MiB/s < 25.6 MiB/s burst),
+        // so early-settle fires at 70 + (120-60) = 130ms > 120ms, letting burst route hit its own timeoutMs (timedOut=true).
+        await new Promise(r => setTimeout(r, 70));
+        clock.setNow(10);
+        let sentClean = false;
+        const body = new ReadableStream({
+          async pull(controller) {
+            if (!sentClean) {
+              sentClean = true;
+              await new Promise(r => setTimeout(r, 5));
+              const chunk = new Uint8Array(512 * 1024);
+              chunk[3] = 0x18;
+              clock.setNow(60);
+              controller.enqueue(chunk);
+              return;
+            }
+            controller.close();
+          },
+        });
+        return new Response(body, {
+          status: 206,
+          headers: {
+            'content-type': 'video/mp4',
+            'content-range': 'bytes 0-524287/10485760',
+          },
+        });
+      },
+    },
+  );
+
+  const obsComplete = result.observations.find(o => o.source.id === 's-clean-complete');
+  const obsBurst = result.observations.find(o => o.source.id === 's-burst-timeout');
+  assert.equal(obsComplete.ok, true);
+  assert.equal(obsComplete.complete, true);
+  assert.equal(obsBurst.ok, true);
+  assert.equal(obsBurst.complete, false);
+  assert.equal(obsBurst.timedOut, true);
+  assert.ok(
+    obsBurst.bytesPerSecond > obsComplete.bytesPerSecond,
+    `expected timed-out burst rate (${obsBurst.bytesPerSecond}) > complete rate (${obsComplete.bytesPerSecond}) to verify anti-inversion`,
+  );
+  assert.equal(result.primary.id, 's-clean-complete', 'complete probe must strictly outrank partial timeout burst');
+});
+
+test('A4-3: shouldPreferAdaptiveExtensionOpfs triggers strictly on >=20MiB + hidden Content-Range + <5MiB/s complete probe', () => {
+  const mkObs = (overrides = {}) => ({
+    source: { id: 's1', url: 'https://cdn.example.test/v.mp4', browser_fetch: 'allowed' },
+    url: 'https://cdn.example.test/v.mp4',
+    ok: true,
+    complete: true,
+    timedOut: false,
+    contentRangeExposed: false,
+    bytesRead: 512 * 1024,
+    elapsedMs: 256,
+    bytesPerSecond: 2 * 1024 * 1024, // 2 MiB/s throttled single stream
+    ...overrides,
+  });
+
+  // Meets all capability + measured-throughput gates -> true
+  assert.equal(
+    routeProbe.shouldPreferAdaptiveExtensionOpfs({
+      observation: mkObs(),
+      sizeBytes: 24 * 1024 * 1024,
+    }),
+    true,
+  );
+  // Mainland fast direct (>= 5 MiB/s) -> stays on Web SW (false)
+  assert.equal(
+    routeProbe.shouldPreferAdaptiveExtensionOpfs({
+      observation: mkObs({ bytesPerSecond: 10 * 1024 * 1024 }),
+      sizeBytes: 200 * 1024 * 1024,
+    }),
+    false,
+  );
+  // Content-Range exposed -> Web SW multi-range works natively (false)
+  assert.equal(
+    routeProbe.shouldPreferAdaptiveExtensionOpfs({
+      observation: mkObs({ contentRangeExposed: true }),
+      sizeBytes: 200 * 1024 * 1024,
+    }),
+    false,
+  );
+  // Small file (< 20 MiB) -> avoid OPFS overhead (false)
+  assert.equal(
+    routeProbe.shouldPreferAdaptiveExtensionOpfs({
+      observation: mkObs(),
+      sizeBytes: 12 * 1024 * 1024,
+    }),
+    false,
+  );
+  // Incomplete / timed-out probe -> false
+  assert.equal(
+    routeProbe.shouldPreferAdaptiveExtensionOpfs({
+      observation: mkObs({ complete: false, timedOut: true }),
+      sizeBytes: 100 * 1024 * 1024,
+    }),
+    false,
+  );
 });

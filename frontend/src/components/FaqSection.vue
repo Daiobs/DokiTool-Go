@@ -13,6 +13,7 @@ const content = {
     faqs: [
       { q: '为什么有些视频无法解析？', a: '部分平台会更新防护策略，可能导致暂时失败，我们会持续维护。受版权限制的内容也可能无法解析。' },
       { q: '下载的视频仍有水印怎么办？', a: '若仍有水印，可能是平台策略变化导致去水印逻辑需更新，欢迎反馈以便我们尽快处理。' },
+      { q: '解析国内平台视频时下载很慢怎么办？', a: '如果你开启了全局代理，抖音、B站、小红书、快手、微博等国内平台的视频流量会被绕行至海外节点，下载速度可能下降 5～20 倍。建议在代理工具中切换为「规则分流（国内直连 / 海外走代理）」，即可直连高速下载国内视频。' },
       { q: '解析和下载是否收费？', a: '本站服务免费。请警惕声称「高级解析」的收费陷阱。' }
     ]
   },
@@ -22,6 +23,7 @@ const content = {
     faqs: [
       { q: 'Why can\'t some videos be parsed?', a: 'Some platforms update their protection mechanisms, causing temporary failures. We maintain continuously. Copyrighted content may also not be parseable.' },
       { q: 'What if the downloaded video still has a watermark?', a: 'If a watermark remains, the platform may have changed its strategy. Please report it so we can update the logic.' },
+      { q: 'Why are downloads slow for Chinese platforms when using a proxy/VPN?', a: 'If global proxy mode is enabled, media traffic from domestic platforms (Douyin, Bilibili, Xiaohongshu, Kuaishou, Weibo, etc.) is detoured through overseas nodes, which can slow downloads by 5–20x. Switch your proxy client to rule-based split routing (direct for domestic CDNs, proxy for overseas platforms) for full speed.' },
       { q: 'Is parsing and downloading free?', a: 'Our service is completely free. Beware of paid "premium parsing" scams.' }
     ]
   }

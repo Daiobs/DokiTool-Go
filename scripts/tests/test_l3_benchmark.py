@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BENCHMARK_PATH = REPO_ROOT / "scripts" / "l3-benchmark" / "benchmark.py"
+CORPUS_PATH = REPO_ROOT / "scripts" / "l3-benchmark" / "corpus.json"
+PLATFORMS_JSON_PATH = REPO_ROOT / "backend" / "config" / "platforms.json"
+
+
+def _load_benchmark_module():
+    spec = importlib.util.spec_from_file_location("l3_benchmark_mod", BENCHMARK_PATH)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    import sys
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+bm = _load_benchmark_module()
+
+
+class L3BenchmarkCorpusAndSanitizationTests(unittest.TestCase):
+    def test_independent_corpus_covers_16_core_and_3_tier_b_scenarios(self) -> None:
+        scenarios = bm.load_corpus(CORPUS_PATH)
+        self.assertEqual(len(scenarios), 19)
+
+        platforms_cfg = json.loads(PLATFORMS_JSON_PATH.read_text(encoding="utf-8"))
+        core_list = platforms_cfg["platforms"] if isinstance(platforms_cfg, dict) else platforms_cfg
+        core_ids = {item["id"] for item in core_list}
+        corpus_core_ids = {sc.platform for sc in scenarios if sc.tier == "core"}
+        corpus_tier_b_ids = {sc.platform for sc in scenarios if sc.tier == "tier_b"}
+        self.assertEqual(corpus_core_ids, core_ids)
+        self.assertEqual(corpus_tier_b_ids, {"vimeo", "reddit", "soundcloud"})
+        for sc in scenarios:
+            if sc.tier == "tier_b":
+                self.assertEqual(sc.pool, "generic_slow")
+
+    def test_validate_base_url_and_proxy_url_fail_closed(self) -> None:
+        self.assertEqual(bm.validate_base_url("https://snap.dokitool.com/"), "https://snap.dokitool.com")
+        self.assertEqual(bm.validate_base_url("http://127.0.0.1:8080"), "http://127.0.0.1:8080")
+        with self.assertRaises(bm.BenchmarkError):
+            bm.validate_base_url("http://snap.dokitool.com")
+        with self.assertRaises(bm.BenchmarkError):
+            bm.validate_base_url("https://user:pass@snap.dokitool.com")
+
+        self.assertEqual(bm.validate_proxy_url("http://127.0.0.1:8080"), "http://127.0.0.1:8080")
+        self.assertIsNone(bm.validate_proxy_url(None))
+        with self.assertRaises(bm.BenchmarkError):
+            bm.validate_proxy_url("http://user:pass@127.0.0.1:8080")
+        with self.assertRaises(bm.BenchmarkError):
+            bm.validate_proxy_url("socks5://127.0.0.1:1080")
+
+    def test_fail_closed_sanitization_blocks_paths_ips_tokens_and_signed_queries(self) -> None:
+        clean = json.dumps({"cdn_hosts": ["v26-cold.douyinvod.com"], "code": "OK"})
+        bm.assert_sanitized_text(clean)
+
+        for tainted in (
+            "/Users/alice/report.json",
+            "/home/ubuntu/report.json",
+            "file:///tmp/x",
+            "127.0.0.1:9999",
+            "198.51.100.42",
+            "Authorization: Bearer abcdefgh12345678",
+            "https://cdn.example.com/v.mp4?token=secret123",
+            "https://cdn.example.com/v.mp4?sig=abc123",
+        ):
+            with self.assertRaises(bm.BenchmarkError, msg=f"must reject {tainted}"):
+                bm.assert_sanitized_text(tainted)
+
+        with self.assertRaises(bm.BenchmarkError):
+            bm.assert_sanitized_text("custom proxy http://proxy.internal:8888", extra_forbidden=("http://proxy.internal:8888",))
+
+    def test_four_pool_interleaving_cold_warm_cache_and_sanitized_outputs(self) -> None:
+        clock = {"now": 0.0}
+        sleeps: list[float] = []
+
+        def fake_now() -> float:
+            return clock["now"]
+
+        def fake_sleep(sec: float) -> None:
+            sleeps.append(sec)
+            clock["now"] += sec
+
+        scenarios = [
+            bm.CorpusScenario("s_parse_1", "douyin", "core", "parse", "domestic", "https://www.douyin.com/video/1"),
+            bm.CorpusScenario("s_parse_2", "bilibili", "core", "parse", "domestic", "https://www.bilibili.com/video/BV1"),
+            bm.CorpusScenario("s_slow_1", "x", "core", "slow_parse", "overseas", "https://x.com/i/status/1"),
+            bm.CorpusScenario("s_yt_1", "youtube", "core", "youtube_slow", "overseas", "https://www.youtube.com/watch?v=abc"),
+            bm.CorpusScenario("s_gen_1", "vimeo", "tier_b", "generic_slow", "overseas", "https://vimeo.com/1"),
+        ]
+
+        seen_calls: list[tuple[str | None, str]] = []
+
+        class FakeSession:
+            def __init__(self, proxy_url: str | None, _timeout: float) -> None:
+                self.proxy_url = proxy_url
+                self.counts: dict[str, int] = {}
+
+            def request_parse(self, *, base_url: str, target_url: str, bearer_token: str | None):
+                seen_calls.append((self.proxy_url, target_url))
+                self.counts[target_url] = self.counts.get(target_url, 0) + 1
+                cache_hdr = "miss" if self.counts[target_url] == 1 else "hit"
+                return (
+                    200,
+                    {"x-dokitool-cache": cache_hdr},
+                    {
+                        "code": "OK",
+                        "data": {
+                            "items": [
+                                {
+                                    "variants": [
+                                        {
+                                            "delivery": {
+                                                "kind": "file",
+                                                "sources": [
+                                                    {
+                                                        "url": "https://v26-cold.douyinvod.com/v.mp4?token=SHOULD_NEVER_LEAK&sig=123",
+                                                        "browser_fetch": "allowed",
+                                                        "access": "direct",
+                                                    }
+                                                ],
+                                            }
+                                        }
+                                    ]
+                                }
+                            ]
+                        },
+                    },
+                    42,
+                    "",
+                )
+
+            def probe_cdn_range(self, raw_url: str, *, probe_bytes: int = bm.DEFAULT_PROBE_BYTES):
+                return bm.CdnProbeMetrics(
+                    host=bm.sanitize_cdn_host(raw_url),
+                    http_status=206,
+                    ok=True,
+                    bytes_read=probe_bytes,
+                    elapsed_ms=50,
+                    bytes_per_second=10_485_760,
+                    content_range_exposed=False,
+                )
+
+        pacer = bm.PoolPacer(now_fn=fake_now, sleep_fn=fake_sleep)
+        fake_proxy = "http://proxy.example.invalid:3128"
+        report = bm.run_benchmark(
+            base_url="https://snap.dokitool.com",
+            scenarios=scenarios,
+            profile="dual",
+            proxy_url=fake_proxy,
+            bearer_token="secret-bearer-token-never-emit",
+            rounds=2,
+            probe_cdn=True,
+            pacer=pacer,
+            session_factory=FakeSession,
+        )
+
+        # 2 exit modes * 2 rounds * 5 scenarios = 20 runs
+        self.assertEqual(report["summary"]["total_runs"], 20)
+        self.assertEqual(report["summary"]["ok_runs"], 20)
+        self.assertEqual(report["summary"]["cache_hit_runs"], 10)
+        # First 4 scenarios in round 1 come from 4 distinct pools -> zero sleep before first 4 calls!
+        self.assertEqual(len(seen_calls), 20)
+        # Canonical output order preserved per round
+        round1_ids = [r["scenario_id"] for r in report["results"][:5]]
+        self.assertEqual(round1_ids, [sc.scenario_id for sc in scenarios])
+        # Sanitized CDN host only (no query strings / tokens)
+        self.assertEqual(report["results"][0]["cdn_hosts"], ["v26-cold.douyinvod.com"])
+        self.assertEqual(report["results"][0]["cdn_probe"]["content_range_exposed"], False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_json = Path(tmp) / "out.json"
+            out_md = Path(tmp) / "out.md"
+            json_text, md_text = bm.write_sanitized_outputs(
+                report,
+                output_json=out_json,
+                output_md=out_md,
+                extra_forbidden=(fake_proxy, "secret-bearer-token-never-emit"),
+            )
+            self.assertNotIn("SHOULD_NEVER_LEAK", json_text)
+            self.assertNotIn(fake_proxy, json_text)
+            self.assertNotIn("secret-bearer-token-never-emit", md_text)
+            self.assertTrue(out_json.is_file())
+            self.assertTrue(out_md.is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -430,3 +430,133 @@ test("trend chart normalization, KPI derivations, runtime switches & platform so
   assert.equal(vm.roleBadgeClass("agent"), "mon-role-badge--agent");
   assert.equal(vm.roleBadgeClass("guest"), "mon-role-badge--other");
 });
+
+test("B1: TikTok risk and Shanghai detailed telemetry view-models & rolling validation", () => {
+  const tkHealthy = vm.buildTikTokRiskViewModel({
+    proxy_configured: true,
+    transport_mode: "proxy",
+    hydration_ok: 18,
+    waf_blocked: 0,
+    content_not_found: 2,
+    play_302_ok: 15,
+    play_302_failed: 1,
+  });
+  assert.equal(tkHealthy.proxyConfigured, true);
+  assert.equal(tkHealthy.statusTone, "ok");
+  assert.equal(tkHealthy.hydrationSuccessRateText, "90.0%");
+  assert.equal(tkHealthy.play302SuccessRateText, "93.8%");
+
+  const tkWafBlocked = vm.buildTikTokRiskViewModel({
+    proxy_configured: false,
+    transport_mode: "direct",
+    hydration_ok: 1,
+    waf_blocked: 5,
+    content_not_found: 0,
+    play_302_ok: 0,
+    play_302_failed: 2,
+  });
+  assert.equal(tkWafBlocked.statusTone, "danger");
+  assert.equal(tkWafBlocked.wafTone, "danger");
+  assert.equal(tkWafBlocked.play302FailTone, "danger");
+
+  const shDetailed = {
+    enabled: true,
+    mode: "pull",
+    waiting_workers: 2,
+    queued_tasks: 0,
+    pending_tasks: 1,
+    total: {
+      hits: 50,
+      fallbacks: 5,
+      canceled: 1,
+      queue_waits: 2,
+      queue_granted: 2,
+      queue_timeouts: 2,
+      queue_wait_ms_total: 400,
+      queue_wait_ms_max: 250,
+      fallback_reasons: {
+        offline: 0,
+        queue_timeout: 2,
+        worker_timeout: 1,
+        upstream_empty: 1,
+        dns_timeout: 0,
+        validation_failed: 0,
+        quality_mismatch: 1,
+      },
+      stage_latency_ms: {
+        remote_wait: { count: 50, sum_ms: 15000, max_ms: 900 },
+        validate: { count: 50, sum_ms: 1000, max_ms: 80 },
+        dns_lookup: { count: 5, sum_ms: 250, max_ms: 90 },
+        total: { count: 55, sum_ms: 17050, max_ms: 1400 },
+      },
+      dns_cache_hits: 45,
+      dns_cache_misses: 5,
+    },
+    by_channel: { anonymous: {}, owner: {} },
+    by_platform: {
+      douyin: {
+        hits: 40,
+        fallbacks: 4,
+        canceled: 1,
+        fallback_reasons: {
+          offline: 0,
+          queue_timeout: 2,
+          worker_timeout: 1,
+          upstream_empty: 1,
+          dns_timeout: 0,
+          validation_failed: 0,
+          quality_mismatch: 0,
+        },
+        stage_latency_ms: {
+          remote_wait: { count: 40, sum_ms: 12000, max_ms: 900 },
+          validate: { count: 40, sum_ms: 800, max_ms: 80 },
+          dns_lookup: { count: 4, sum_ms: 200, max_ms: 90 },
+          total: { count: 44, sum_ms: 13640, max_ms: 1400 },
+        },
+        dns_cache_hits: 36,
+        dns_cache_misses: 4,
+      },
+      bilibili: {
+        hits: 10,
+        fallbacks: 1,
+        canceled: 0,
+        fallback_reasons: {
+          offline: 0,
+          queue_timeout: 0,
+          worker_timeout: 0,
+          upstream_empty: 0,
+          dns_timeout: 0,
+          validation_failed: 0,
+          quality_mismatch: 1,
+        },
+        stage_latency_ms: {
+          remote_wait: { count: 10, sum_ms: 3000, max_ms: 600 },
+          validate: { count: 10, sum_ms: 200, max_ms: 40 },
+          dns_lookup: { count: 1, sum_ms: 50, max_ms: 50 },
+          total: { count: 11, sum_ms: 3410, max_ms: 700 },
+        },
+        dns_cache_hits: 9,
+        dns_cache_misses: 1,
+      },
+    },
+  };
+
+  const totalVm = vm.buildShanghaiTelemetryViewModel(shDetailed, "total");
+  assert.equal(totalVm.hasDetailedTelemetry, true);
+  assert.equal(totalVm.fallbackReasons.length, 7);
+  assert.equal(totalVm.fallbackReasons.find((r) => r.key === "queue_timeout")?.count, 2);
+  assert.equal(totalVm.stageLatencies.find((s) => s.key === "remote_wait")?.avgMs, 300);
+  assert.equal(totalVm.stageLatencies.find((s) => s.key === "remote_wait")?.maxMs, 900);
+  assert.equal(totalVm.dnsHitRateText, "90.0%");
+  assert.equal(totalVm.dnsHitRatioPct, 90);
+
+  const biliVm = vm.buildShanghaiTelemetryViewModel(shDetailed, "bilibili");
+  assert.equal(biliVm.hits, 10);
+  assert.equal(biliVm.fallbackReasons.find((r) => r.key === "quality_mismatch")?.count, 1);
+
+  const legacyVm = vm.buildShanghaiTelemetryViewModel(
+    { enabled: true, mode: "pull", waiting_workers: 1, queued_tasks: 0, pending_tasks: 0, total: { hits: 5, fallbacks: 0 } },
+    "total",
+  );
+  assert.equal(legacyVm.hasDetailedTelemetry, false);
+});

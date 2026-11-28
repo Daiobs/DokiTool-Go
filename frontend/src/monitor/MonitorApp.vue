@@ -40,6 +40,8 @@ import {
   type PlatformSortKey,
 } from "./monitorViewModel";
 import ProtectionPolicySection from "./components/ProtectionPolicySection.vue";
+import ShanghaiTelemetryCard from "./components/ShanghaiTelemetryCard.vue";
+import TikTokRiskCard from "./components/TikTokRiskCard.vue";
 import YouTubeHelperCard from "./components/YouTubeHelperCard.vue";
 
 const AUTO_REFRESH_INTERVAL_MS = 30_000;
@@ -118,6 +120,18 @@ const platformHealthRows = computed(() =>
   buildSortedPlatformHealthRows(stats.value, healthRange.value, sortKey.value, sortDir.value),
 );
 const apiKeyRows = computed(() => stats.value?.api_keys ?? []);
+const showShanghaiTelemetryCard = computed(() => {
+  const sh = stats.value?.shanghai;
+  if (!sh) return false;
+  return Boolean(
+    sh.enabled ||
+      (sh.mode && sh.mode !== "off") ||
+      sh.total.hits > 0 ||
+      sh.total.fallbacks > 0 ||
+      sh.total.fallback_reasons ||
+      sh.total.stage_latency_ms,
+  );
+});
 
 // ============================================================================
 // Auth Unlock, Lock & Refresh State Machine
@@ -1098,11 +1112,21 @@ onUnmounted(() => {
         </section>
 
         <!-- ================================================================ -->
-        <!-- Section 2.4: YouTube 客户端助手遥测（只读）                         -->
+        <!-- Section 2.4: YouTube 客户端助手 / TikTok / 上海细分遥测（只读）      -->
         <!-- ================================================================ -->
         <YouTubeHelperCard
           v-if="stats.youtube_helper"
           :helper="stats.youtube_helper"
+        />
+
+        <TikTokRiskCard
+          v-if="stats.tiktok"
+          :tiktok="stats.tiktok"
+        />
+
+        <ShanghaiTelemetryCard
+          v-if="showShanghaiTelemetryCard"
+          :shanghai="stats.shanghai"
         />
 
         <!-- ================================================================ -->

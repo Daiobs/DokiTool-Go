@@ -1,0 +1,177 @@
+{
+  "schema_version": "1.0",
+  "purpose": "Independent on-demand L3 egress & parse benchmark corpus (never coupled to scripts/prod-smoke/samples.json or /monitor).",
+  "scenarios": [
+    {
+      "scenario_id": "l3_douyin_standard",
+      "platform": "douyin",
+      "tier": "core",
+      "pool": "parse",
+      "access_region": "domestic",
+      "url": "https://www.douyin.com/jingxuan?modal_id=7704056737233449610",
+      "notes": "Domestic multi-CDN video with Shanghai domestic resolver + direct browser_fetch candidates"
+    },
+    {
+      "scenario_id": "l3_kuaishou_standard",
+      "platform": "kuaishou",
+      "tier": "core",
+      "pool": "parse",
+      "access_region": "domestic",
+      "url": "https://www.kuaishou.com/short-video/3xngkmw8vacriqu",
+      "notes": "Domestic short video with CORS-hidden Content-Range CDN candidates"
+    },
+    {
+      "scenario_id": "l3_bilibili_dash",
+      "platform": "bilibili",
+      "tier": "core",
+      "pool": "parse",
+      "access_region": "domestic",
+      "url": "https://www.bilibili.com/video/BV1uv411q7Mv",
+      "notes": "Domestic DASH + progressive stream with mirror/cosov tail CDN hosts"
+    },
+    {
+      "scenario_id": "l3_xiaohongshu_note",
+      "platform": "xiaohongshu",
+      "tier": "core",
+      "pool": "parse",
+      "access_region": "domestic",
+      "url": "http://xhslink.com/o/ATlAvhS71F8",
+      "notes": "Domestic short-link note with multi-host xhscdn routes"
+    },
+    {
+      "scenario_id": "l3_toutiao_video",
+      "platform": "toutiao",
+      "tier": "core",
+      "pool": "parse",
+      "access_region": "domestic",
+      "url": "https://www.toutiao.com/video/7501991960077500979/",
+      "notes": "Domestic Toutiao video stream"
+    },
+    {
+      "scenario_id": "l3_weibo_tv",
+      "platform": "weibo",
+      "tier": "core",
+      "pool": "parse",
+      "access_region": "domestic",
+      "url": "https://weibo.com/tv/show/1034:5339966948180025?from=old_pc_videoshow",
+      "notes": "Domestic Weibo video with signed relay / direct options"
+    },
+    {
+      "scenario_id": "l3_pipixia_item",
+      "platform": "pipixia",
+      "tier": "core",
+      "pool": "parse",
+      "access_region": "domestic",
+      "url": "https://h5.pipix.com/item/6879718018532776200",
+      "notes": "Domestic Pipixia item"
+    },
+    {
+      "scenario_id": "l3_pipigx_post",
+      "platform": "pipigx",
+      "tier": "core",
+      "pool": "parse",
+      "access_region": "domestic",
+      "url": "https://h5.pipigx.com/pp/post/860538173891?pid=860538173891&mid=165822485",
+      "notes": "Domestic Pipigx post with tbvideo direct hint"
+    },
+    {
+      "scenario_id": "l3_zuiyou_post",
+      "platform": "zuiyou",
+      "tier": "core",
+      "pool": "parse",
+      "access_region": "domestic",
+      "url": "https://share.xiaochuankeji.cn/hybrid/share/post?pid=163566379",
+      "notes": "Domestic Zuiyou share post with tbvideo direct hint"
+    },
+    {
+      "scenario_id": "l3_pinterest_pin",
+      "platform": "pinterest",
+      "tier": "core",
+      "pool": "parse",
+      "access_region": "overseas",
+      "url": "https://www.pinterest.com/pin/858146903966145191/",
+      "notes": "Overseas Pinterest pin"
+    },
+    {
+      "scenario_id": "l3_tiktok_egress",
+      "platform": "tiktok",
+      "tier": "core",
+      "pool": "parse",
+      "access_region": "overseas",
+      "url": "https://www.tiktok.com/@i/video/7671176369300327700",
+      "notes": "Overseas TikTok video (server egress / client-assisted comparison)"
+    },
+    {
+      "scenario_id": "l3_x_status",
+      "platform": "x",
+      "tier": "core",
+      "pool": "slow_parse",
+      "access_region": "overseas",
+      "url": "https://x.com/i/status/1575560063510810624",
+      "notes": "Overseas X/Twitter status fast-path"
+    },
+    {
+      "scenario_id": "l3_youtube_watch",
+      "platform": "youtube",
+      "tier": "core",
+      "pool": "youtube_slow",
+      "access_region": "overseas",
+      "url": "https://www.youtube.com/watch?v=I9JvDaciaFk",
+      "notes": "Overseas YouTube watch URL (server / youtube_helper split-mux)"
+    },
+    {
+      "scenario_id": "l3_instagram_post",
+      "platform": "instagram",
+      "tier": "core",
+      "pool": "slow_parse",
+      "access_region": "overseas",
+      "url": "https://www.instagram.com/p/CTApqC8BGWd/",
+      "notes": "Overseas Instagram media post"
+    },
+    {
+      "scenario_id": "l3_facebook_watch",
+      "platform": "facebook",
+      "tier": "core",
+      "pool": "slow_parse",
+      "access_region": "overseas",
+      "url": "https://www.facebook.com/watch/?v=401590806345712",
+      "notes": "Overseas Facebook watch clip"
+    },
+    {
+      "scenario_id": "l3_tumblr_post",
+      "platform": "tumblr",
+      "tier": "core",
+      "pool": "slow_parse",
+      "access_region": "overseas",
+      "url": "https://maskofthedragon.tumblr.com/post/626907179849564160/mona-talking-in-english",
+      "notes": "Overseas Tumblr media post"
+    },
+    {
+      "scenario_id": "l3_vimeo_tierb",
+      "platform": "vimeo",
+      "tier": "tier_b",
+      "pool": "generic_slow",
+      "access_region": "overseas",
+      "url": "https://vimeo.com/76979871",
+      "notes": "Tier-B Vimeo sample routed through generic_slow pool"
+    },
+    {
+      "scenario_id": "l3_reddit_tierb",
+      "platform": "reddit",
+      "tier": "tier_b",
+      "pool": "generic_slow",
+      "access_region": "overseas",
+      "url": "https://www.reddit.com/r/aww/comments/101b6v2/sample/",
+      "notes": "Tier-B Reddit sample routed through generic_slow pool"
+    },
+    {
+      "scenario_id": "l3_soundcloud_tierb",
+      "platform": "soundcloud",
+      "tier": "tier_b",
+      "pool": "generic_slow",
+      "access_region": "overseas",
+      "url": "https://soundcloud.com/forss/flickermood",
+      "notes": "Tier-B SoundCloud sample routed through generic_slow pool"
+    }
+  ]
+}
