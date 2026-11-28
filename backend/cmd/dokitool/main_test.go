@@ -47,15 +47,22 @@ import (
 )
 
 func TestXHSPageTransportSelection(t *testing.T) {
-	for _, mode := range []string{"standard", "chrome131"} {
+	for _, mode := range []string{"standard", "chrome131", "chrome146", "chrome150"} {
 		executor, err := newXHSExecutor(mode)
 		if err != nil || executor == nil {
 			t.Fatalf("valid mode %s failed: %v", mode, err)
 		}
+		shared, err := newSharedExecutor(mode)
+		if err != nil || shared == nil {
+			t.Fatalf("valid shared-browser-profile %s failed: %v", mode, err)
+		}
 	}
-	for _, mode := range []string{"", "auto", "chrome150", "https://proxy.example.test", "Chrome131"} {
+	for _, mode := range []string{"", "auto", "chrome999", "https://proxy.example.test", "Chrome131"} {
 		if executor, err := newXHSExecutor(mode); err == nil || executor != nil {
 			t.Fatalf("invalid mode accepted: %q", mode)
+		}
+		if shared, err := newSharedExecutor(mode); err == nil || shared != nil {
+			t.Fatalf("invalid shared-browser-profile accepted: %q", mode)
 		}
 	}
 }
@@ -881,6 +888,9 @@ func TestPreparePublicMediaWeiboUnifiedDirectBlocked(t *testing.T) {
 	}
 	if _, configured, err := newTikTokExecutor("chrome131", "http://user:pass@gw.proxy.example:8080"); err != nil || !configured {
 		t.Fatalf("chrome131 proxy tiktok executor failed: configured=%v err=%v", configured, err)
+	}
+	if _, configured, err := newTikTokExecutor("chrome150", ""); err != nil || configured {
+		t.Fatalf("chrome150 direct tiktok executor failed: configured=%v err=%v", configured, err)
 	}
 	if _, _, err := newTikTokExecutor("invalid", ""); err == nil {
 		t.Fatal("invalid tiktok-page-transport should fail")

@@ -800,7 +800,7 @@ def check_openapi_structure(
             "waf_blocked", "content_not_found", "play_302_ok", "play_302_failed",
         ]
         and tt_risk_props.get("proxy_configured", {}).get("type") == "boolean"
-        and tt_risk_props.get("transport_mode", {}).get("enum") == ["standard", "chrome131"],
+        and tt_risk_props.get("transport_mode", {}).get("enum") == ["standard", "chrome131", "chrome146", "chrome150"],
         "TikTokRiskStatsSnapshot schema mismatch",
     )
     cb_list_prop = comp_schemas["StatsSnapshot"]["properties"].get("circuit_breakers") or {}

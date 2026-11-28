@@ -491,14 +491,9 @@ export function buildTikTokRiskViewModel(
   const rawMode =
     typeof tiktok.transport_mode === "string" ? tiktok.transport_mode.trim() : "";
   const transportMode = rawMode || "standard";
-  const transportTone: TelemetryTone =
-    transportMode === "chrome131" ? "ok" : "muted";
-  const transportLabel =
-    transportMode === "chrome131"
-      ? "传输栈：chrome131"
-      : transportMode === "standard"
-        ? "传输栈：standard"
-        : `传输栈：${transportMode}`;
+  const isBrowserTransport = transportMode !== "standard";
+  const transportTone: TelemetryTone = isBrowserTransport ? "ok" : "muted";
+  const transportLabel = `传输栈：${transportMode}`;
 
   const hydrationOk = safeNonNegInt(tiktok.hydration_ok);
   const wafBlocked = safeNonNegInt(tiktok.waf_blocked);

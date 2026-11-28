@@ -21,7 +21,11 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/andybalholm/brotli"
+	tlsclient "github.com/bogdanfinn/tls-client"
 )
 
 var (
@@ -122,6 +126,14 @@ type Client struct {
 	dnsMu    sync.Mutex
 	dnsCache map[string]*list.Element
 	dnsLRU   *list.List
+
+	browserPoolMu         sync.Mutex
+	browserPool           map[browserPoolKey]*list.Element
+	browserPoolLRU        *list.List
+	maxBrowserPoolEntries int
+	browserPoolHits       atomic.Uint64
+	browserPoolMisses     atomic.Uint64
+	browserPoolEvictions  atomic.Uint64
 }
 
 func New() *Client {
@@ -135,13 +147,15 @@ func NewWithResolver(r Resolver) *Client {
 		r = net.DefaultResolver
 	}
 	c := &Client{
-		resolver:      r,
-		now:           time.Now,
-		maxDNSEntries: maxDNSCacheEntries,
-		pool:          make(map[transportKey]*list.Element),
-		poolLRU:       list.New(),
-		dnsCache:      make(map[string]*list.Element),
-		dnsLRU:        list.New(),
+		resolver:       r,
+		now:            time.Now,
+		maxDNSEntries:  maxDNSCacheEntries,
+		pool:           make(map[transportKey]*list.Element),
+		poolLRU:        list.New(),
+		dnsCache:       make(map[string]*list.Element),
+		dnsLRU:         list.New(),
+		browserPool:    make(map[browserPoolKey]*list.Element),
+		browserPoolLRU: list.New(),
 	}
 	c.transport = c.pooledRoundTrip
 	return c
@@ -265,7 +279,7 @@ func (c *Client) lookupPublicIPs(ctx context.Context, host string) ([]netip.Addr
 }
 
 // CloseIdleConnections closes all idle Keep-Alive connections in the client's
-// bounded transport pool. Active in-flight requests are unaffected.
+// bounded standard and browser transport pools. Active in-flight requests are unaffected.
 func (c *Client) CloseIdleConnections() {
 	if c == nil {
 		return
@@ -278,6 +292,15 @@ func (c *Client) CloseIdleConnections() {
 	c.poolMu.Unlock()
 	for _, tr := range transports {
 		tr.CloseIdleConnections()
+	}
+	c.browserPoolMu.Lock()
+	browserClients := make([]tlsclient.HttpClient, 0, len(c.browserPool))
+	for _, elem := range c.browserPool {
+		browserClients = append(browserClients, elem.Value.(*pooledBrowserEntry).client)
+	}
+	c.browserPoolMu.Unlock()
+	for _, bc := range browserClients {
+		bc.CloseIdleConnections()
 	}
 }
 
@@ -896,6 +919,12 @@ func mergeMediaTrailers(headers, trailers http.Header) error {
 	return nil
 }
 
+var brotliReaderPool = sync.Pool{
+	New: func() any {
+		return brotli.NewReader(nil)
+	},
+}
+
 func readBody(body io.Reader, encoding string, limit int64) ([]byte, error) {
 	wire, err := io.ReadAll(io.LimitReader(body, limit+1))
 	if err != nil {
@@ -905,6 +934,7 @@ func readBody(body io.Reader, encoding string, limit int64) ([]byte, error) {
 		return nil, ErrLimit
 	}
 	var decoded io.ReadCloser
+	var release func(ok bool)
 	switch strings.ToLower(strings.TrimSpace(encoding)) {
 	case "", "identity":
 		return wire, nil
@@ -915,6 +945,19 @@ func readBody(body io.Reader, encoding string, limit int64) ([]byte, error) {
 		if err != nil {
 			decoded, err = flate.NewReader(bytes.NewReader(wire)), nil
 		}
+	case "br":
+		br := brotliReaderPool.Get().(*brotli.Reader)
+		if resetErr := br.Reset(bytes.NewReader(wire)); resetErr != nil {
+			err = resetErr
+		} else {
+			decoded = io.NopCloser(br)
+			release = func(ok bool) {
+				_ = br.Reset(nil)
+				if ok {
+					brotliReaderPool.Put(br)
+				}
+			}
+		}
 	default:
 		return nil, fmt.Errorf("unsupported response content encoding")
 	}
@@ -923,6 +966,9 @@ func readBody(body io.Reader, encoding string, limit int64) ([]byte, error) {
 	}
 	defer decoded.Close()
 	value, err := io.ReadAll(io.LimitReader(decoded, limit+1))
+	if release != nil {
+		release(err == nil && int64(len(value)) <= limit)
+	}
 	if int64(len(value)) > limit {
 		return nil, ErrLimit
 	}

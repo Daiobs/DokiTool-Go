@@ -183,8 +183,9 @@ func toAPIYouTubeHelperStats(in apitelemetry.YouTubeHelperStats) YouTubeHelperSt
 
 func toAPITikTokRiskStats(in apitelemetry.TikTokRiskStats) TikTokRiskStatsSnapshot {
 	mode := "standard"
-	if in.TransportMode == "chrome131" {
-		mode = "chrome131"
+	switch in.TransportMode {
+	case "chrome131", "chrome146", "chrome150":
+		mode = in.TransportMode
 	}
 	return TikTokRiskStatsSnapshot{
 		ProxyConfigured: in.ProxyConfigured,

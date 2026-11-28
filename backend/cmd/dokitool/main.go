@@ -119,8 +119,9 @@ func run(args []string) error {
 	}
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen := flags.String("listen", "127.0.0.1:9082", "loopback API listener; use an authenticated edge for public traffic")
-	xhsTransport := flags.String("xhs-page-transport", "standard", "XHS HTTPS pages only: standard or chrome131")
-	tiktokTransport := flags.String("tiktok-page-transport", "standard", "TikTok HTTPS hydration pages only: standard or chrome131")
+	xhsTransport := flags.String("xhs-page-transport", "standard", "XHS HTTPS pages only: standard, chrome131, chrome146, or chrome150")
+	tiktokTransport := flags.String("tiktok-page-transport", "standard", "TikTok HTTPS hydration pages only: standard, chrome131, chrome146, or chrome150")
+	sharedBrowserProfile := flags.String("shared-browser-profile", "standard", "opt-in shared browser TLS+H2 profile for verified anonymous purposes (pinterest-pin-resource, x_syndication_tweet): standard, chrome131, chrome146, or chrome150")
 	xTombstoneFallback := flags.String("x-tombstone-fallback", x.TombstoneFallbackOff, "X TweetTombstone metadata fallback: off or fxtwitter")
 	clientIdentity := flags.String("client-identity", "direct", "client identity for admission: direct or authenticated caddy")
 	if err := flags.Parse(args); err != nil {
@@ -150,7 +151,10 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	executor := fetch.New()
+	executor, err := newSharedExecutor(*sharedBrowserProfile)
+	if err != nil {
+		return err
+	}
 	japan := probe.New(executor, douyin.AllowedMediaURL)
 	shanghai, control, err := configureShanghai(executor, os.Getenv)
 	if err != nil {
@@ -560,27 +564,32 @@ func startSignalReloader(
 	}
 }
 
-func newXHSExecutor(mode string) (fetch.Executor, error) {
-	switch mode {
-	case "standard":
-		return fetch.New(), nil
-	case "chrome131":
-		return fetch.NewXiaohongshuPages(), nil
-	default:
-		return nil, fmt.Errorf("xhs-page-transport must be standard or chrome131")
+func newSharedExecutor(mode string) (*fetch.Client, error) {
+	profile, err := fetch.ParseBrowserProfile(mode)
+	if err != nil {
+		return nil, fmt.Errorf("shared-browser-profile: %w", err)
 	}
+	client := fetch.New()
+	if rules := fetch.SharedDefaultBrowserRules(profile); len(rules) > 0 {
+		client.WithPurposeRules(rules...)
+	}
+	return client, nil
+}
+
+func newXHSExecutor(mode string) (fetch.Executor, error) {
+	profile, err := fetch.ParseBrowserProfile(mode)
+	if err != nil {
+		return nil, fmt.Errorf("xhs-page-transport must be standard, chrome131, chrome146, or chrome150")
+	}
+	return fetch.NewXiaohongshuPagesWithProfile(profile), nil
 }
 
 func newTikTokExecutor(mode, rawProxyURL string) (fetch.Executor, bool, error) {
-	var client *fetch.Client
-	switch mode {
-	case "standard":
-		client = fetch.New()
-	case "chrome131":
-		client = fetch.NewTikTokPages()
-	default:
-		return nil, false, fmt.Errorf("tiktok-page-transport must be standard or chrome131")
+	profile, err := fetch.ParseBrowserProfile(mode)
+	if err != nil {
+		return nil, false, fmt.Errorf("tiktok-page-transport must be standard, chrome131, chrome146, or chrome150")
 	}
+	client := fetch.NewTikTokPagesWithProfile(profile)
 	provider, err := fetch.NewEnvPlatformProxyProvider(rawProxyURL)
 	if err != nil {
 		return nil, false, err
