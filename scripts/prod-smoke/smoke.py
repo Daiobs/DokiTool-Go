@@ -1423,7 +1423,7 @@ class SmokeRunner:
         entry = platforms.get(sample_key)
         if not isinstance(entry, dict) or not isinstance(entry.get("url"), str):
             raise SmokeError(f"missing sample configuration for '{sanitize_text(sample_key)}'")
-        return entry["url"], str(entry.get("pool") or ("slow_parse" if tier_b else "parse"))
+        return entry["url"], str(entry.get("pool") or ("generic_slow" if tier_b else "parse"))
 
     def _sample_server_parse_policy(
         self,
@@ -2325,7 +2325,7 @@ class SmokeRunner:
         results: list[CheckResult] = []
 
         # 1. GET /api/stats?schema_version=1.0 without Authorization -> 401 JSON.
-        #    Does NOT count toward /api/parse's 8s pacing interval (last_parse_ts),
+        #    Does NOT consume per-pool /api/parse pacing slots (last_parse_ts_by_pool),
         #    but charges 1 anonymous visitor token on the backend 'parse' pool.
         stats_id = "api_boundary:stats_unauth_401"
         try:
@@ -2359,7 +2359,7 @@ class SmokeRunner:
             )
 
         # 2. GET /api/<random_name> not in Caddy's @api whitelist -> 404 JSON.
-        #    Does NOT count toward /api/parse's 8s pacing interval.
+        #    Does NOT consume per-pool /api/parse pacing slots.
         unlisted_id = "api_boundary:unlisted_api_404"
         random_segment = f"smoke-unlisted-{secrets.token_hex(6)}"
         try:

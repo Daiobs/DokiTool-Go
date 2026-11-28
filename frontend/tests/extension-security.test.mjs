@@ -147,9 +147,9 @@ test("hostWhitelist: zero wildcards, loopback isolated to optional_host_permissi
     "CDN_REQUEST_DOMAINS must exclude youtube.com page host",
   );
   for (const ytPageUrl of [
-    "https://www.youtube.com/youtubei/v1/player",
+    "https://www.youtube.com/sw.js_data",
+    "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
     "https://youtube.com/oembed?format=json",
-    "https://m.youtube.com/watch?v=I9JvDaciaFk",
     "https://www.youtube.com/api/timedtext?v=I9JvDaciaFk",
   ]) {
     assert.equal(
@@ -160,17 +160,22 @@ test("hostWhitelist: zero wildcards, loopback isolated to optional_host_permissi
     assert.equal(
       hostWhitelist.isWhitelistedYouTubeParseUrl(ytPageUrl).allowed,
       true,
-      `isWhitelistedYouTubeParseUrl must allow YouTube parse host: ${ytPageUrl}`,
+      `isWhitelistedYouTubeParseUrl must allow YouTube parse endpoint: ${ytPageUrl}`,
     );
   }
-  assert.equal(
-    hostWhitelist.isWhitelistedYouTubeParseUrl("http://www.youtube.com/youtubei/v1/player").allowed,
-    false,
-  );
-  assert.equal(
-    hostWhitelist.isWhitelistedYouTubeParseUrl("https://www.tiktok.com/@i/video/1").allowed,
-    false,
-  );
+  for (const disallowedYtUrl of [
+    "https://www.youtube.com/watch?v=I9JvDaciaFk",
+    "https://m.youtube.com/watch?v=I9JvDaciaFk",
+    "https://www.youtube.com/account",
+    "http://www.youtube.com/youtubei/v1/player",
+    "https://www.tiktok.com/@i/video/1",
+  ]) {
+    assert.equal(
+      hostWhitelist.isWhitelistedYouTubeParseUrl(disallowedYtUrl).allowed,
+      false,
+      `isWhitelistedYouTubeParseUrl must reject non-parse endpoint: ${disallowedYtUrl}`,
+    );
+  }
   assert.equal(
     hostWhitelist.isWhitelistedSubtitleUrl("https://www.youtube.com/api/timedtext?v=I9JvDaciaFk").allowed,
     true,

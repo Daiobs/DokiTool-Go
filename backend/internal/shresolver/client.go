@@ -356,14 +356,15 @@ func (c *Client) ResolveWork(parent context.Context, awemeID string) (work *douy
 	headers := http.Header{"Authorization": {"Bearer " + c.token}, "Content-Type": {"application/json"}, "Accept": {"application/json"}}
 	remoteStart := time.Now()
 	payload, status, reqErr := c.request(ctx, body, headers, WorkTimeout)
-	c.stats.recordStageDuration(parent, platDouyinIdx, stageRemoteWait, time.Since(remoteStart))
 	if err = ctx.Err(); err != nil {
+		c.stats.recordStageDuration(parent, platDouyinIdx, stageRemoteWait, time.Since(remoteStart))
 		reason = fallbackReasonWorkerTimeout
 		return nil, err
 	}
 	if status == http.StatusBadRequest {
 		return nil, douyin.ErrProtocolV1
 	}
+	c.stats.recordStageDuration(parent, platDouyinIdx, stageRemoteWait, time.Since(remoteStart))
 	if reqErr != nil && status == 0 {
 		reason = fallbackReasonOffline
 		return nil, errUnavailable

@@ -3978,5 +3978,150 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
       cancelAbortedCount >= 2,
       `expected >= 2 concurrent in-flight chunk handles aborted on cancel, got ${cancelAbortedCount}`,
     );
+
+    // 4. Non-cancel permanent failure cleanup: when a read chunk fails permanently while
+    // sibling prefetch chunks are mid-XHR (onabort-only mock) and mid-retry abortableSleep,
+    // `finally` must fire abortListeners, clear retry timers, settle gmRequestRangeBuffer via onabort,
+    // and produce zero unhandled rejections.
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const cleanupEventTarget = new EventTarget();
+    let siblingAborted = 0;
+    const siblingTimers = new Set();
+    const cleanupController = createUserscriptController({
+      eventTarget: cleanupEventTarget,
+      mediabunny,
+      muxConfig: {
+        initialChunkSize: testInitialChunk,
+        chunkSize: testVideoChunk,
+        audioChunkSize: testAudioChunk,
+        videoConcurrency: 3,
+        audioConcurrency: 2,
+        maxRetries: 1,
+        // Long backoff for sibling chunk #2 retry so test proves abortableSleep timer is cleared immediately!
+        retryBaseDelayMs: 4000,
+        progressThrottleMs: 0,
+      },
+      saveBuffer() {},
+      gmXmlhttpRequest(details) {
+        const u = new URL(details.url);
+        const itag = u.searchParams.get("itag");
+        const track = itag === "137" ? "video" : "audio";
+        const range = u.searchParams.get("range") || "";
+        const start = Number(range.split("-")[0]);
+        const cIdx =
+          start < testInitialChunk
+            ? 0
+            : 1 +
+              Math.floor(
+                (start - testInitialChunk) /
+                  (track === "video" ? testVideoChunk : testAudioChunk),
+              );
+
+        if (track === "video" && cIdx === 0) {
+          const t = setTimeout(() => {
+            siblingTimers.delete(t);
+            details.onload(sliceRangeFromFixture(fixtures.mp4VideoBytes, details.url));
+          }, 5);
+          siblingTimers.add(t);
+          return { abort() { clearTimeout(t); siblingTimers.delete(t); } };
+        }
+        if (track === "audio") {
+          const t = setTimeout(() => {
+            siblingTimers.delete(t);
+            details.onload(sliceRangeFromFixture(fixtures.m4aAudioBytes, details.url));
+          }, 5);
+          siblingTimers.add(t);
+          return { abort() { clearTimeout(t); siblingTimers.delete(t); } };
+        }
+        if (track === "video" && cIdx === 1) {
+          // Wait 20ms so sibling chunk #2 enters 4000ms abortableSleep and chunk #3 hangs mid-XHR,
+          // then fail chunk #1 immediately via DISALLOWED_REDIRECT (non-retryable) so mux fails fast.
+          const t = setTimeout(() => {
+            siblingTimers.delete(t);
+            details.onload({
+              status: 200,
+              finalUrl: "https://evil.example.com/videoplayback",
+              responseHeaders: "",
+              response: new ArrayBuffer(0),
+            });
+          }, 25);
+          siblingTimers.add(t);
+          return {
+            abort() {
+              clearTimeout(t);
+              siblingTimers.delete(t);
+              details.onabort?.();
+            },
+          };
+        }
+        if (track === "video" && cIdx === 2) {
+          // Fail once -> enters 4000ms abortableSleep!
+          const t = setTimeout(() => {
+            siblingTimers.delete(t);
+            details.onload({ status: 503, responseHeaders: "", response: new ArrayBuffer(0) });
+          }, 5);
+          siblingTimers.add(t);
+          return {
+            abort() {
+              clearTimeout(t);
+              siblingTimers.delete(t);
+              siblingAborted += 1;
+              details.onabort?.();
+            },
+          };
+        }
+        // Chunk #3+: hang mid-XHR (real Tampermonkey / fetch adapter invokes onabort ONLY on abort)
+        let aborted = false;
+        return {
+          abort() {
+            if (aborted) return;
+            aborted = true;
+            siblingAborted += 1;
+            details.onabort?.();
+          },
+        };
+      },
+    });
+    const unmountCleanup = cleanupController.mount();
+    const cleanupStartedAt = Date.now();
+    try {
+      await assert.rejects(
+        () =>
+          sendHelperRequest(
+            "mux_download",
+            {
+              videoUrl: mp4VideoUrl,
+              audioUrl: m4aAudioUrl,
+              videoSize: fixtures.mp4VideoBytes.byteLength,
+              audioSize: fixtures.m4aAudioBytes.byteLength,
+              filename: "A4_1_Failure_Cleanup.mp4",
+              outputContainer: "mp4",
+            },
+            { eventTarget: cleanupEventTarget, timeoutMs: 8000 },
+          ),
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      const cleanupElapsedMs = Date.now() - cleanupStartedAt;
+      assert.ok(
+        cleanupElapsedMs < 1500,
+        `expected permanent failure cleanup to clear 4000ms retry sleep immediately, took ${cleanupElapsedMs}ms`,
+      );
+      assert.ok(
+        siblingAborted >= 1,
+        `expected hung sibling prefetch XHR to be aborted on permanent failure, got ${siblingAborted}`,
+      );
+      assert.equal(
+        unhandled.length,
+        0,
+        `expected zero unhandled rejections on failure cleanup, got ${unhandled.length}`,
+      );
+    } finally {
+      for (const t of siblingTimers) clearTimeout(t);
+      siblingTimers.clear();
+      unmountCleanup();
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });

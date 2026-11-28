@@ -314,9 +314,7 @@ export function buildSpecFromOption(params: {
     throw new Error("所选画质当前无可用下载线路");
   }
 
-  const isYouTubeDirect =
-    media.platform === "youtube" &&
-    isValidGooglevideoPlaybackUrl(option.routes[0]);
+  const isYouTubeDirect = isValidGooglevideoPlaybackUrl(option.routes[0]);
 
   return {
     kind: isYouTubeDirect ? "youtube_direct" : "direct_file",

@@ -630,10 +630,18 @@ const PARSED_YOUTUBE_PARSE_RULES: readonly ParsedMatchRule[] =
     };
   });
 
+const YOUTUBE_PARSE_ALLOWED_HOSTS = new Set(["youtube.com", "www.youtube.com"]);
+const YOUTUBE_PARSE_ALLOWED_PATHS = new Set([
+  "/sw.js_data",
+  "/youtubei/v1/player",
+  "/oembed",
+  "/api/timedtext",
+]);
+
 /**
- * Checks whether a URL is an authorized YouTube client-parse page/API host
- * (`https://youtube.com/*`, `https://www.youtube.com/*`, `https://*.youtube.com/*`),
- * strictly isolated from `isWhitelistedMediaUrl()`.
+ * Checks whether a URL is an authorized YouTube client-parse endpoint on
+ * `(www.)youtube.com` (`/sw.js_data`, `/youtubei/v1/player`, `/oembed`,
+ * `/api/timedtext`), strictly isolated from `isWhitelistedMediaUrl()`.
  */
 export function isWhitelistedYouTubeParseUrl(
   rawUrl: string,
@@ -670,6 +678,20 @@ export function isWhitelistedYouTubeParseUrl(
   }
   if (!VALID_DNS_HOSTNAME.test(hostname) || isIpv4Literal(hostname)) {
     return { allowed: false, hostname, reason: `域名 ${hostname} 不在解析白名单内` };
+  }
+  if (!YOUTUBE_PARSE_ALLOWED_HOSTS.has(hostname)) {
+    return {
+      allowed: false,
+      hostname,
+      reason: `域名 ${hostname} 不在 YouTube 解析白名单内`,
+    };
+  }
+  if (!YOUTUBE_PARSE_ALLOWED_PATHS.has(parsed.pathname)) {
+    return {
+      allowed: false,
+      hostname,
+      reason: `路径 ${parsed.pathname} 不在 YouTube 解析白名单内`,
+    };
   }
   for (const rule of PARSED_YOUTUBE_PARSE_RULES) {
     if (parsed.protocol !== rule.scheme) continue;

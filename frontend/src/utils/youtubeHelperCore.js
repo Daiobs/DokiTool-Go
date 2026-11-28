@@ -1075,23 +1075,7 @@ export function createUserscriptController(options = {}) {
 
     activeDownloads.set(requestId, {
       abort() {
-        cancelState.aborted = true;
-        for (const h of Array.from(cancelState.handles)) {
-          try {
-            h?.abort?.();
-          } catch {
-            // Ignore
-          }
-        }
-        cancelState.handles.clear();
-        for (const fn of Array.from(cancelState.abortListeners)) {
-          try {
-            fn();
-          } catch {
-            // Ignore
-          }
-        }
-        cancelState.abortListeners.clear();
+        abortCancelState(cancelState);
       },
     });
 
@@ -1246,18 +1230,31 @@ export function createUserscriptController(options = {}) {
       await saveTarget?.abortAndCleanup?.(err);
       throw err;
     } finally {
-      cancelState.aborted = true;
-      for (const h of Array.from(cancelState.handles)) {
-        try {
-          h?.abort?.();
-        } catch {
-          // Ignore
-        }
-      }
-      cancelState.handles.clear();
+      abortCancelState(cancelState);
       activeDownloads.delete(requestId);
       stream?.clear();
     }
+  }
+
+  function abortCancelState(cancelState) {
+    if (!cancelState) return;
+    cancelState.aborted = true;
+    for (const h of Array.from(cancelState.handles || [])) {
+      try {
+        h?.abort?.();
+      } catch {
+        // Ignore
+      }
+    }
+    cancelState.handles?.clear?.();
+    for (const fn of Array.from(cancelState.abortListeners || [])) {
+      try {
+        fn();
+      } catch {
+        // Ignore
+      }
+    }
+    cancelState.abortListeners?.clear?.();
   }
 
   function abortableSleep(ms, cancelState) {
@@ -1343,6 +1340,9 @@ export function createUserscriptController(options = {}) {
         },
         ontimeout() {
           finish(() => reject(new Error("读取媒体分块超时")));
+        },
+        onabort() {
+          finish(() => reject(makeUserCancelledError()));
         },
       });
       if (handle && !finished) {
@@ -1898,23 +1898,7 @@ export function createUserscriptController(options = {}) {
     };
     activeDownloads.set(requestId, {
       abort() {
-        cancelState.aborted = true;
-        for (const h of Array.from(cancelState.handles)) {
-          try {
-            h?.abort?.();
-          } catch {
-            // Ignore
-          }
-        }
-        cancelState.handles.clear();
-        for (const fn of Array.from(cancelState.abortListeners)) {
-          try {
-            fn();
-          } catch {
-            // Ignore
-          }
-        }
-        cancelState.abortListeners.clear();
+        abortCancelState(cancelState);
       },
     });
 
@@ -2173,15 +2157,7 @@ export function createUserscriptController(options = {}) {
       await saveTarget?.abortAndCleanup?.(err);
       throw err;
     } finally {
-      cancelState.aborted = true;
-      for (const h of Array.from(cancelState.handles)) {
-        try {
-          h?.abort?.();
-        } catch {
-          // Ignore
-        }
-      }
-      cancelState.handles.clear();
+      abortCancelState(cancelState);
       activeDownloads.delete(requestId);
       vStream?.clear();
       aStream?.clear();
