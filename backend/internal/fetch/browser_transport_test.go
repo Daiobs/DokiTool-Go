@@ -511,6 +511,153 @@ func TestBrowserProxyConnectHeadersAndRedaction(t *testing.T) {
 	}
 }
 
+func TestPooledBrowserCancelDuringConcurrentBodyReadPreservesHealthyCaller(t *testing.T) {
+	headersFlushed := make(chan struct{})
+	releaseBody := make(chan struct{})
+	reqBEntered := make(chan struct{})
+	serverDone := make(chan struct{})
+	defer close(serverDone)
+
+	server, roots := xhsTestServer(t, true, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/slow-body":
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("chunk-1:"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			select {
+			case <-headersFlushed:
+			default:
+				close(headersFlushed)
+			}
+			select {
+			case <-releaseBody:
+			case <-serverDone:
+				return
+			}
+			_, _ = w.Write([]byte("chunk-2"))
+		case "/stall-headers":
+			select {
+			case <-reqBEntered:
+			default:
+				close(reqBEntered)
+			}
+			select {
+			case <-r.Context().Done():
+			case <-serverDone:
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		}
+	}), "www.tiktok.com")
+
+	var dials atomic.Int32
+	client := NewWithResolver(resolverFunc(func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+	}))
+	client.tlsRootCAs = roots
+	client.dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		dials.Add(1)
+		return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
+	}
+	client.WithPurposeRules(TikTokPageRule(ProfileChrome150))
+	defer client.CloseIdleConnections()
+
+	type doRes struct {
+		resp Response
+		err  error
+	}
+	resACh := make(chan doRes, 1)
+	go func() {
+		resp, err := client.Do(context.Background(), Request{
+			URL: "https://www.tiktok.com/slow-body",
+			Policy: Policy{
+				Purpose:    "tiktok-page",
+				AllowedURL: tiktokPageHosts,
+				Timeout:    5 * time.Second,
+				MaxBytes:   1 << 20,
+			},
+		})
+		resACh <- doRes{resp: resp, err: err}
+	}()
+
+	select {
+	case <-headersFlushed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Request A headers flush")
+	}
+	// Give Request A a moment to exit pooledBrowserRoundTrip and enter readBody.
+	time.Sleep(40 * time.Millisecond)
+
+	ctxB, cancelB := context.WithCancel(context.Background())
+	resBCh := make(chan error, 1)
+	go func() {
+		_, err := client.Do(ctxB, Request{
+			URL: "https://www.tiktok.com/stall-headers",
+			Policy: Policy{
+				Purpose:    "tiktok-page",
+				AllowedURL: tiktokPageHosts,
+				Timeout:    5 * time.Second,
+				MaxBytes:   1 << 20,
+			},
+		})
+		resBCh <- err
+	}()
+
+	select {
+	case <-reqBEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Request B to reach server")
+	}
+
+	cancelStart := time.Now()
+	cancelB()
+	select {
+	case errB := <-resBCh:
+		if !errors.Is(errB, context.Canceled) {
+			t.Fatalf("Request B err = %v, want context.Canceled", errB)
+		}
+		if elapsed := time.Since(cancelStart); elapsed > time.Second {
+			t.Fatalf("Request B cancel took %v, want < 1s", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Request B did not return promptly on cancellation")
+	}
+
+	close(releaseBody)
+	select {
+	case resA := <-resACh:
+		if resA.err != nil {
+			t.Fatalf("Request A failed after sibling cancel: %v", resA.err)
+		}
+		if string(resA.resp.Body) != "chunk-1:chunk-2" {
+			t.Fatalf("Request A body = %q, want %q", string(resA.resp.Body), "chunk-1:chunk-2")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Request A timed out")
+	}
+
+	// Verify the pooled H2 connection stayed alive and reusable after Request A finished.
+	respC, err := client.Do(context.Background(), Request{
+		URL: "https://www.tiktok.com/ok",
+		Policy: Policy{
+			Purpose:    "tiktok-page",
+			AllowedURL: tiktokPageHosts,
+			Timeout:    3 * time.Second,
+			MaxBytes:   1 << 20,
+		},
+	})
+	if err != nil || string(respC.Body) != "ok" {
+		t.Fatalf("Request C failed: resp=%q err=%v", string(respC.Body), err)
+	}
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("expected pooled H2 connection reuse (1 dial), got %d dials", got)
+	}
+}
+
 func BenchmarkBrowserTransportUnpooledVsPooled(b *testing.B) {
 	compressedBody := compressBrotli(b, []byte("synthetic benchmark html payload"))
 	server, roots := xhsTestServer(b, true, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

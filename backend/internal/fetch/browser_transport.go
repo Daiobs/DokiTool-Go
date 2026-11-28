@@ -181,11 +181,12 @@ type pooledBrowserEntry struct {
 	key    browserPoolKey
 	client tlsclient.HttpClient
 
-	mu      sync.Mutex
-	aborted bool
-	nextID  uint64
-	waiters map[uint64]time.Time
-	conns   map[*trackedPoolConn]struct{}
+	mu           sync.Mutex
+	aborted      bool
+	nextID       uint64
+	activeBodies int
+	waiters      map[uint64]time.Time
+	conns        map[*trackedPoolConn]struct{}
 }
 
 type trackedPoolConn struct {
@@ -221,10 +222,27 @@ func (e *pooledBrowserEntry) registerWaiter(dialTimeout time.Duration) (uint64, 
 	return id, true
 }
 
-func (e *pooledBrowserEntry) unregisterWaiter(id uint64, cancelled bool) bool {
+func (e *pooledBrowserEntry) completeWaiter(id uint64, hasBody bool) {
 	e.mu.Lock()
 	delete(e.waiters, id)
-	if !cancelled || len(e.waiters) > 0 || e.aborted {
+	if hasBody {
+		e.activeBodies++
+	}
+	e.mu.Unlock()
+}
+
+func (e *pooledBrowserEntry) releaseBody() {
+	e.mu.Lock()
+	if e.activeBodies > 0 {
+		e.activeBodies--
+	}
+	e.mu.Unlock()
+}
+
+func (e *pooledBrowserEntry) cancelWaiter(id uint64) bool {
+	e.mu.Lock()
+	delete(e.waiters, id)
+	if len(e.waiters) > 0 || e.activeBodies > 0 || e.aborted {
 		e.mu.Unlock()
 		return false
 	}
@@ -247,26 +265,24 @@ func (e *pooledBrowserEntry) dialTimeoutBudget(dialCtx context.Context) time.Dur
 	}
 	now := time.Now()
 	e.mu.Lock()
-	var minRem time.Duration
-	first := true
+	hasWaiter := len(e.waiters) > 0
+	var maxRem time.Duration
 	for _, dl := range e.waiters {
-		rem := dl.Sub(now)
-		if first || rem < minRem {
-			minRem = rem
-			first = false
+		if rem := dl.Sub(now); rem > maxRem {
+			maxRem = rem
 		}
 	}
 	e.mu.Unlock()
-	if first {
+	if !hasWaiter {
 		return defaultSingleIPDialTimeout
 	}
-	if minRem < minMultiIPDialTimeout {
+	if maxRem < minMultiIPDialTimeout {
 		return minMultiIPDialTimeout
 	}
-	if minRem > defaultSingleIPDialTimeout {
+	if maxRem > defaultSingleIPDialTimeout {
 		return defaultSingleIPDialTimeout
 	}
-	return minRem
+	return maxRem
 }
 
 func (e *pooledBrowserEntry) trackConn(raw net.Conn) (net.Conn, error) {
@@ -681,7 +697,7 @@ func (c *Client) preferBrowserPooledIP(profile BrowserProfile, maxHeaderBytes in
 	return promoted
 }
 
-func (c *Client) evictBrowserEntry(target *pooledBrowserEntry) {
+func (c *Client) evictBrowserEntry(target *pooledBrowserEntry, closeIdle bool) {
 	if c == nil || target == nil {
 		return
 	}
@@ -693,7 +709,7 @@ func (c *Client) evictBrowserEntry(target *pooledBrowserEntry) {
 		evicted = target.client
 	}
 	c.browserPoolMu.Unlock()
-	if evicted != nil {
+	if closeIdle && evicted != nil {
 		go evicted.CloseIdleConnections()
 	}
 }
@@ -879,7 +895,7 @@ func (c *Client) pooledBrowserRoundTrip(req *http.Request, ips []netip.Addr, pol
 		}
 		waiterID, registered := entry.registerWaiter(dialTimeout)
 		if !registered {
-			c.evictBrowserEntry(entry)
+			c.evictBrowserEntry(entry, true)
 			entry, err = c.pooledBrowserEntry(spec, policy.MaxHeaderBytes, lowerHost, port, ip)
 			if err != nil {
 				return nil, err
@@ -897,13 +913,20 @@ func (c *Client) pooledBrowserRoundTrip(req *http.Request, ips []netip.Addr, pol
 		}(entry.client, browserReq)
 
 		var resp *browserhttp.Response
+		var releaseBody func()
 		select {
 		case res := <-resCh:
-			entry.unregisterWaiter(waiterID, false)
 			resp, err = res.resp, res.err
+			hasBody := err == nil && resp != nil && resp.Body != nil
+			entry.completeWaiter(waiterID, hasBody)
+			if hasBody {
+				releaseBody = sync.OnceFunc(entry.releaseBody)
+			} else if err != nil && resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
 		case <-req.Context().Done():
-			if entry.unregisterWaiter(waiterID, true) {
-				c.evictBrowserEntry(entry)
+			if entry.cancelWaiter(waiterID) {
+				c.evictBrowserEntry(entry, false)
 				go entry.client.Close()
 			}
 			go func() {
@@ -915,7 +938,7 @@ func (c *Client) pooledBrowserRoundTrip(req *http.Request, ips []netip.Addr, pol
 		}
 
 		if err == nil {
-			return adaptBrowserResponse(req, resp, nil)
+			return adaptBrowserResponse(req, resp, releaseBody)
 		}
 		if ctxErr := req.Context().Err(); ctxErr != nil {
 			return nil, ctxErr
@@ -925,7 +948,7 @@ func (c *Client) pooledBrowserRoundTrip(req *http.Request, ips []netip.Addr, pol
 			return nil, sanitizeBrowserError(req, err, nil)
 		}
 		// Evict failed-dial entry so subsequent requests promote a working IP.
-		c.evictBrowserEntry(entry)
+		c.evictBrowserEntry(entry, true)
 		lastErr = sanitizeBrowserError(req, err, nil)
 	}
 	return nil, lastErr
