@@ -503,11 +503,15 @@ def check_openapi_structure(
         "ShanghaiStageLatency must require remote_wait, validate, dns_lookup, total",
     )
     sh_ch = comp_schemas.get("ShanghaiChannelStats") or {}
-    for req_field in ("fallback_reasons", "stage_latency_ms", "dns_cache_hits", "dns_cache_misses"):
-        require(
-            req_field in (sh_ch.get("required") or []),
-            f"ShanghaiChannelStats must require {req_field}",
-        )
+    sh_ch_props = sh_ch.get("properties") or {}
+    require(
+        sh_ch.get("additionalProperties") is False
+        and (sh_ch_props.get("fallback_reasons") or {}).get("$ref") == "#/components/schemas/ShanghaiFallbackReasons"
+        and (sh_ch_props.get("stage_latency_ms") or {}).get("$ref") == "#/components/schemas/ShanghaiStageLatency"
+        and (sh_ch_props.get("dns_cache_hits") or {}).get("type") == "integer"
+        and (sh_ch_props.get("dns_cache_misses") or {}).get("type") == "integer",
+        "ShanghaiChannelStats must declare fallback_reasons, stage_latency_ms, dns_cache_hits, and dns_cache_misses properties",
+    )
     require(
         comp_schemas["APIKeyRole"]["enum"] == EXPECTED_API_KEY_ROLES,
         "APIKeyRole enum must equal ['owner', 'agent', 'friend']",

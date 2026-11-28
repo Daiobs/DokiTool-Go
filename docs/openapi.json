@@ -2814,11 +2814,7 @@
           "queue_granted",
           "queue_timeouts",
           "queue_wait_ms_total",
-          "queue_wait_ms_max",
-          "fallback_reasons",
-          "stage_latency_ms",
-          "dns_cache_hits",
-          "dns_cache_misses"
+          "queue_wait_ms_max"
         ],
         "properties": {
           "hits": {
