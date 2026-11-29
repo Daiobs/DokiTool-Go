@@ -608,6 +608,129 @@ func TestPullBrokerPostReceiptValidationBudgetDecoupledFromWireTimeout(t *testin
 	}
 }
 
+func TestDouyinTailReceiptValidationPreserves4KAndHonorsParentBudget(t *testing.T) {
+	// 1. Douyin v2 ResolveWork tail-end receipt: Shanghai delivers a 2160p 4K Candidate plus
+	//    domestic *.douyinvod.com Renditions with only ~250ms left on wireCtx. One hanging
+	//    rendition mirror must be isolated at defaultValidatorHostLookupLimit (1500ms) within
+	//    validatorPostReceiptMinBudget (2200ms) while preserving the 4K Candidate and all fast mirrors.
+	c, err := NewClient(testEndpoint, wireToken, fetch.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.WithClock(func() time.Time { return time.Unix(wireNow, 0) })
+	c.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+		if host == "v99-hang.douyinvod.com" {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+	})
+
+	cand4K := goodResponse().Candidates[0]
+	cand4K.URL = "https://v26-cold.douyinvod.com" + mediaPath
+	key1080 := "/video/tos/cn/tos-cn-v-0015/object1080"
+	workPayload, err := json.Marshal(WorkResponse{
+		Protocol:   ProtocolV2,
+		AwemeID:    interopAwemeID,
+		VideoID:    wireVideo,
+		Candidates: []Candidate{cand4K},
+		Renditions: map[string][]string{
+			key1080: {
+				"https://v26-web.douyinvod.com/" + strings.Repeat("b", 32) + "/6ae980c3" + key1080 + "/?a=6383",
+				"https://v11-weba.douyinvod.com/" + strings.Repeat("c", 32) + "/6ae980c3" + key1080 + "/?a=6383",
+				"https://v99-hang.douyinvod.com/" + strings.Repeat("d", 32) + "/6ae980c3" + key1080 + "/?a=6383",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parent := context.Background()
+	lateWireCtx, lateWireCancel := context.WithTimeout(parent, 250*time.Millisecond)
+	defer lateWireCancel()
+	valCtx, valCancel := validationContext(parent, lateWireCtx)
+	defer valCancel()
+
+	work, reason, dnsMeta, err := c.validateWorkResponseWithTelemetry(valCtx, interopAwemeID, workPayload)
+	if err != nil || reason != fallbackReasonNone || work == nil {
+		t.Fatalf("tail-end Douyin 4K WorkResponse failed validation: err=%v reason=%v meta=%+v", err, reason, dnsMeta)
+	}
+	if len(work.Candidates) != 1 || work.VideoID != wireVideo {
+		t.Fatalf("expected 4K Candidate to survive slow rendition mirror isolation, got %+v", work)
+	}
+	if got := len(work.Renditions[key1080]); got != 2 {
+		t.Fatalf("expected 2 fast domestic mirrors kept and 1 hanging mirror isolated, got %d (%+v)", got, work.Renditions[key1080])
+	}
+
+	// 2. Outer parent cancellation (e.g., Douyin album/live cancelSh() or tight outer deadline)
+	//    must immediately abort post-receipt validation rather than extending to 2200ms, and
+	//    record canceled (not fallback) on PullBroker.
+	broker, err := NewPullBroker(wireToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broker.WithClock(func() time.Time { return time.Unix(wireNow, 0) })
+	lookupStarted := make(chan struct{}, 1)
+	broker.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+		select {
+		case lookupStarted <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+
+	parentCancelCtx, parentCancel := context.WithCancel(context.Background())
+	defer parentCancel()
+	wireShortCtx, wireShortCancel := context.WithTimeout(parentCancelCtx, 250*time.Millisecond)
+	defer wireShortCancel()
+	valCancelCtx, valCancelFn := validationContext(parentCancelCtx, wireShortCtx)
+	defer valCancelFn()
+
+	cancelDone := make(chan error, 1)
+	startCancel := time.Now()
+	go func() {
+		_, _, _, vErr := broker.validateWorkResponseWithTelemetry(valCancelCtx, interopAwemeID, workPayload)
+		cancelDone <- vErr
+	}()
+	<-lookupStarted
+	parentCancel()
+	if cErr := <-cancelDone; !errors.Is(cErr, context.Canceled) {
+		t.Fatalf("expected immediate context.Canceled when parent canceled, got %v", cErr)
+	}
+	if elapsed := time.Since(startCancel); elapsed > 500*time.Millisecond {
+		t.Fatalf("parent cancellation took %v (must abort immediately without waiting 2200ms)", elapsed)
+	}
+
+	// 3. Candidate 4K host DNS hang while parent stays alive: falls back cleanly with
+	//    fallbackReasonDNSTimeout (never canceling parent) so Douyin can fall back to Japan.
+	cHangCand, err := NewClient(testEndpoint, wireToken, fetch.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cHangCand.WithClock(func() time.Time { return time.Unix(wireNow, 0) })
+	cHangCand.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+		if host == "v26-cold.douyinvod.com" {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+	})
+	v1Raw, err := json.Marshal(Response{VideoID: wireVideo, Candidates: []Candidate{cand4K}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lateV1Wire, lateV1Cancel := context.WithTimeout(parent, 250*time.Millisecond)
+	defer lateV1Cancel()
+	lateV1Val, lateV1ValCancel := validationContext(parent, lateV1Wire)
+	defer lateV1ValCancel()
+	_, v1Reason, _, v1Err := cHangCand.validateResponseWithTelemetry(lateV1Val, wireVideo, v1Raw)
+	if v1Err == nil || v1Reason != fallbackReasonDNSTimeout || parent.Err() != nil {
+		t.Fatalf("expected clean dns_timeout fallback with live parent, got err=%v reason=%v parentErr=%v", v1Err, v1Reason, parent.Err())
+	}
+}
+
 func formatInt64(v int64) string {
 	var b strings.Builder
 	if v == 0 {
