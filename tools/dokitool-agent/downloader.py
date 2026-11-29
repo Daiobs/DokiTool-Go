@@ -16,6 +16,19 @@ from typing import Any, Callable, Sequence
 import urllib.parse
 
 from api_client import DokiToolClient
+from chunked_downloader import (
+    ChunkedDownloadExpiredError,
+    DEFAULT_CONNECTIONS,
+    DEFAULT_MIN_CHUNKED_BYTES,
+    DEFAULT_MIN_SPLIT_BYTES,
+    build_resume_paths,
+    download_url_chunked_or_stream,
+)
+from hls_downloader import (
+    HLSDownloadError,
+    VALID_HLS_ENGINES,
+    download_hls_to_staged_part,
+)
 from security import (
     HTTPStatusError, MAX_MEDIA_BYTES, MAX_SUBTITLE_BYTES, SecurityError,
     redact_sensitive, resolve_jailed_path, sanitize_filename_stem, validate_output_dir,
@@ -178,7 +191,7 @@ def _select_variant(item: dict[str, Any], variant_id: str | None) -> tuple[dict[
         match = next((v for v in variants if v.get("id") == default_sel["variant_id"]), None)
         if match is not None:
             return match, default_sel.get("source_id")
-    for kind in ("file", "pair", "mux"):
+    for kind in ("file", "pair", "mux", "hls"):
         match = next((v for v in variants if (v.get("delivery") or {}).get("kind") == kind), None)
         if match is not None:
             return match, None
@@ -194,16 +207,27 @@ def _default_stem(data: dict[str, Any], item: dict[str, Any]) -> str:
 def _download_routes_to_staged_part(
     client: DokiToolClient, urls: list[str], output_dir: Path, stem: str,
     meta: dict[str, Any] | None, *, explicit_filename: str | None, max_bytes: int,
-) -> tuple[Path, Path, int, bool]:
+    connections: int = DEFAULT_CONNECTIONS, resume: bool = False, resume_key: str | None = None,
+    min_chunked_bytes: int = DEFAULT_MIN_CHUNKED_BYTES, min_split_bytes: int = DEFAULT_MIN_SPLIT_BYTES,
+) -> tuple[Path, Path, int, bool, Path | None, dict[str, Any]]:
     """Download first succeeding route into a jailed hidden temp file without committing yet."""
-    part_path = resolve_jailed_path(
-        output_dir, f".{sanitize_filename_stem(stem, 52)}.{os.getpid()}.{secrets.token_hex(4)}.part", allow_subdirs=False
-    )
+    record_path: Path | None = None
+    if resume and resume_key:
+        part_path, record_path = build_resume_paths(output_dir, stem, resume_key)
+    else:
+        part_path = resolve_jailed_path(
+            output_dir, f".{sanitize_filename_stem(stem, 52)}.{os.getpid()}.{secrets.token_hex(4)}.part", allow_subdirs=False
+        )
     saw_expired = False
     last_err: Exception | None = None
     for url in urls:
         try:
-            written, hdrs, final_url = client.fetcher.download_to_file(url, part_path, output_dir, max_bytes=max_bytes)
+            written, hdrs, final_url, transfer_stats = download_url_chunked_or_stream(
+                client.fetcher, url, part_path, output_dir,
+                connections=connections, max_bytes=max_bytes,
+                min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                resume=bool(resume and record_path is not None), record_path=record_path,
+            )
             if written <= 0:
                 raise DownloadError("Downloaded file is empty")
             if explicit_filename is not None:
@@ -212,39 +236,53 @@ def _download_routes_to_staged_part(
                 final_path = resolve_jailed_path(
                     output_dir, f"{stem}.{_infer_ext(meta, hdrs, final_url, part_path)}", allow_subdirs=False
                 )
-            return part_path, final_path, written, False
+            return part_path, final_path, written, False, record_path, transfer_stats
         except (SecurityError, DownloadError):
-            _unlink_if_regular(part_path)
+            if not (resume and record_path is not None):
+                _unlink_if_regular(part_path)
             raise
+        except ChunkedDownloadExpiredError as exc:
+            if not (resume and record_path is not None):
+                _unlink_if_regular(part_path)
+            last_err = exc
+            saw_expired = True
         except HTTPStatusError as exc:
-            _unlink_if_regular(part_path)
+            if not (resume and record_path is not None):
+                _unlink_if_regular(part_path)
             last_err = exc
             if exc.status in (403, 410):
                 saw_expired = True
         except Exception as exc:
-            _unlink_if_regular(part_path)
+            if not (resume and record_path is not None):
+                _unlink_if_regular(part_path)
             last_err = exc
     if saw_expired:
-        return part_path, part_path, 0, True
+        return part_path, part_path, 0, True, record_path, {}
     raise DownloadError(f"All {len(urls)} CDN routes failed: {redact_sensitive(str(last_err))}")
 
 
 def _download_routes_atomic(
     client: DokiToolClient, urls: list[str], output_dir: Path, stem: str,
     meta: dict[str, Any] | None, *, explicit_filename: str | None, max_bytes: int,
-    overwrite: bool = False,
-) -> tuple[Path, int, bool]:
+    overwrite: bool = False, connections: int = DEFAULT_CONNECTIONS,
+    resume: bool = False, resume_key: str | None = None,
+    min_chunked_bytes: int = DEFAULT_MIN_CHUNKED_BYTES, min_split_bytes: int = DEFAULT_MIN_SPLIT_BYTES,
+) -> tuple[Path, int, bool, dict[str, Any]]:
     """Download first succeeding route to a jailed temp file, then atomically commit."""
-    part_path, final_path, written, expired = _download_routes_to_staged_part(
+    part_path, final_path, written, expired, record_path, transfer_stats = _download_routes_to_staged_part(
         client, urls, output_dir, stem, meta, explicit_filename=explicit_filename, max_bytes=max_bytes,
+        connections=connections, resume=resume, resume_key=resume_key,
+        min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
     )
     if expired:
-        return part_path, 0, True
+        return part_path, 0, True, transfer_stats
     try:
         _commit_atomic_file(part_path, final_path, overwrite=overwrite)
-        return final_path, written, False
+        _unlink_if_regular(record_path)
+        return final_path, written, False, transfer_stats
     except Exception:
-        _unlink_if_regular(part_path)
+        if not (resume and record_path is not None):
+            _unlink_if_regular(part_path)
         raise
 
 
@@ -334,6 +372,9 @@ def _download_variant_files(
     client: DokiToolClient, variant: dict[str, Any], preferred_source_id: str | None,
     root: Path, stem: str, *, explicit_filename: str | None, allow_ffmpeg: bool,
     max_media_bytes: int, subprocess_runner: Callable[..., Any], overwrite: bool = False,
+    connections: int = DEFAULT_CONNECTIONS, resume: bool = False, resume_key_prefix: str = "",
+    hls_engine: str = "builtin", allow_external_hls: bool = False,
+    min_chunked_bytes: int = DEFAULT_MIN_CHUNKED_BYTES, min_split_bytes: int = DEFAULT_MIN_SPLIT_BYTES,
 ) -> tuple[list[dict[str, Any]], bool]:
     delivery = variant.get("delivery") or {}
     kind = delivery.get("kind")
@@ -341,11 +382,19 @@ def _download_variant_files(
         urls = _collect_direct_urls(delivery.get("sources") or [], preferred_source_id)
         if not urls:
             return [], True
-        path, nbytes, expired = _download_routes_atomic(
+        path, nbytes, expired, transfer_stats = _download_routes_atomic(
             client, urls, root, stem, variant.get("metadata"),
             explicit_filename=explicit_filename, max_bytes=max_media_bytes, overwrite=overwrite,
+            connections=connections, resume=resume,
+            resume_key=(f"{resume_key_prefix}:file" if resume_key_prefix else None),
+            min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
         )
-        return ([], True) if expired else ([{"role": "main", "file": path.name, "bytes": nbytes}], False)
+        if expired:
+            return [], True
+        entry: dict[str, Any] = {"role": "main", "file": path.name, "bytes": nbytes}
+        if transfer_stats:
+            entry["transfer"] = transfer_stats
+        return [entry], False
     if kind == "pair":
         pair_stem = sanitize_filename_stem(Path(explicit_filename).stem, 48) if explicit_filename is not None else stem
         pair_resources: list[tuple[str, list[str], dict[str, Any] | None]] = []
@@ -361,19 +410,22 @@ def _download_variant_files(
 
         # Two-phase commit: download all pair resources into hidden temp files first,
         # precheck all destination paths for no-clobber safety, then publish together.
-        staged: list[tuple[str, Path, Path, int]] = []
+        staged: list[tuple[str, Path, Path, int, Path | None]] = []
         try:
             for role, urls, res_meta in pair_resources:
-                part_path, final_path, nbytes, expired = _download_routes_to_staged_part(
+                part_path, final_path, nbytes, expired, rec_path, _tstats = _download_routes_to_staged_part(
                     client, urls, root, f"{pair_stem}_{role}", res_meta,
                     explicit_filename=None, max_bytes=max_media_bytes,
+                    connections=connections, resume=resume,
+                    resume_key=(f"{resume_key_prefix}:pair:{role}" if resume_key_prefix else None),
+                    min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
                 )
                 if expired:
                     return [], True
-                staged.append((role, part_path, final_path, nbytes))
+                staged.append((role, part_path, final_path, nbytes, rec_path))
 
             seen_targets: set[str] = set()
-            for _role, _part_path, final_path, _nbytes in staged:
+            for _role, _part_path, final_path, _nbytes, _rec_path in staged:
                 if final_path.name in seen_targets:
                     raise DownloadError(f"Duplicate pair output filename: {final_path.name}")
                 seen_targets.add(final_path.name)
@@ -385,8 +437,9 @@ def _download_variant_files(
             saved: list[dict[str, Any]] = []
             committed: list[tuple[Path, tuple[int, int]]] = []
             try:
-                for role, part_path, final_path, nbytes in staged:
+                for role, part_path, final_path, nbytes, rec_path in staged:
                     file_id = _commit_atomic_file(part_path, final_path, overwrite=overwrite)
+                    _unlink_if_regular(rec_path)
                     committed.append((final_path, file_id))
                     saved.append({"role": role, "file": final_path.name, "bytes": nbytes})
             except Exception:
@@ -396,8 +449,9 @@ def _download_variant_files(
                 raise
             return saved, False
         finally:
-            for _role, part_path, _final_path, _nbytes in staged:
-                _unlink_if_regular(part_path)
+            if not resume:
+                for _role, part_path, _final_path, _nbytes, _rec_path in staged:
+                    _unlink_if_regular(part_path)
     if kind == "mux":
         if not allow_ffmpeg:
             raise DownloadError("Selected variant requires muxing; restart or invoke with --allow-ffmpeg")
@@ -413,15 +467,21 @@ def _download_variant_files(
         v_path, a_path = None, None
         mux_nonce = secrets.token_hex(4)
         try:
-            v_path, _, v_exp = _download_routes_atomic(
+            v_path, _, v_exp, _ = _download_routes_atomic(
                 client, v_urls, root, f"{stem}_video_tmp_{mux_nonce}", v_res.get("metadata"),
                 explicit_filename=None, max_bytes=max_media_bytes, overwrite=True,
+                connections=connections, resume=resume,
+                resume_key=(f"{resume_key_prefix}:mux:video" if resume_key_prefix else None),
+                min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
             )
             if v_exp:
                 return [], True
-            a_path, _, a_exp = _download_routes_atomic(
+            a_path, _, a_exp, _ = _download_routes_atomic(
                 client, a_urls, root, f"{stem}_audio_tmp_{mux_nonce}", a_res.get("metadata"),
                 explicit_filename=None, max_bytes=max_media_bytes, overwrite=True,
+                connections=connections, resume=resume,
+                resume_key=(f"{resume_key_prefix}:mux:audio" if resume_key_prefix else None),
+                min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
             )
             if a_exp:
                 return [], True
@@ -441,6 +501,45 @@ def _download_variant_files(
         finally:
             _unlink_if_regular(v_path)
             _unlink_if_regular(a_path)
+    if kind == "hls":
+        urls = _collect_direct_urls(delivery.get("sources") or [], preferred_source_id)
+        if not urls:
+            return [], True
+        try:
+            part_path, nbytes, detected_ext, expired = download_hls_to_staged_part(
+                client.fetcher, urls, root, stem, variant.get("metadata"),
+                hls_engine=hls_engine, connections=connections,
+                allow_ffmpeg=allow_ffmpeg, allow_external_hls=allow_external_hls,
+                max_bytes=max_media_bytes, subprocess_runner=subprocess_runner,
+            )
+        except HLSDownloadError as exc:
+            raise DownloadError(str(exc)) from exc
+        if expired:
+            return [], True
+        try:
+            if explicit_filename is not None:
+                final_path = _validate_explicit_filename(root, explicit_filename)
+                if (
+                    hls_engine == "builtin"
+                    and detected_ext == "ts"
+                    and final_path.suffix.lower().lstrip(".") in ("mp4", "m4a", "mov", "webm", "mkv")
+                ):
+                    raise DownloadError(
+                        f"Refusing to label raw MPEG-TS HLS stream as {final_path.suffix} without remux; "
+                        "use .ts filename or pass --hls-engine ffmpeg --allow-ffmpeg"
+                    )
+            else:
+                ext = detected_ext if detected_ext in _ALLOWED_MEDIA_EXTS else "ts"
+                final_path = resolve_jailed_path(root, f"{stem}.{ext}", allow_subdirs=False)
+            _commit_atomic_file(part_path, final_path, overwrite=overwrite)
+            return [{
+                "role": "hls",
+                "file": final_path.name,
+                "bytes": nbytes,
+                "transfer": {"mode": f"hls:{hls_engine}", "connections": connections},
+            }], False
+        finally:
+            _unlink_if_regular(part_path)
     raise DownloadError(f"Unsupported delivery kind for local download: {kind}")
 
 
@@ -450,11 +549,16 @@ def download_media(
     item_id: str | None = None, variant_id: str | None = None, filename: str | None = None,
     include_subtitles: bool = False, subtitle_lang: str | None = None,
     subtitle_kind: str = "all", subtitle_format: str = "vtt",
+    connections: int = DEFAULT_CONNECTIONS, resume: bool = False,
+    hls_engine: str = "builtin", allow_external_hls: bool = False,
+    min_chunked_bytes: int = DEFAULT_MIN_CHUNKED_BYTES, min_split_bytes: int = DEFAULT_MIN_SPLIT_BYTES,
     max_media_bytes: int = MAX_MEDIA_BYTES, subprocess_runner: Callable[..., Any] = subprocess.run,
 ) -> dict[str, Any]:
     """Parse, optionally resolve/refresh once, and atomically save media inside jailed output_dir."""
     if not allow_write:
         raise SecurityError("Local file write is disabled; explicit --allow-write --output-dir is required")
+    if hls_engine not in VALID_HLS_ENGINES:
+        raise DownloadError(f"Unsupported --hls-engine value: {hls_engine!r}")
     root = validate_output_dir(output_dir, create=True)
     if filename is not None:
         explicit_target = _validate_explicit_filename(root, filename)
@@ -476,10 +580,20 @@ def download_media(
 
     variant, preferred_source_id = _select_variant(item, variant_id)
     stem = _default_stem(data, item)
+    resume_key_prefix = "|".join([
+        str(data.get("platform") or ""),
+        str(data.get("content_id") or ""),
+        str(item.get("id") or ""),
+        str(variant.get("id") or ""),
+        str(filename or ""),
+    ])
     files, expired = _download_variant_files(
         client, variant, preferred_source_id, root, stem,
         explicit_filename=filename, allow_ffmpeg=allow_ffmpeg,
         max_media_bytes=max_media_bytes, subprocess_runner=subprocess_runner, overwrite=overwrite,
+        connections=connections, resume=resume, resume_key_prefix=resume_key_prefix,
+        hls_engine=hls_engine, allow_external_hls=allow_external_hls,
+        min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
     )
     if expired:
         data = client.refresh(data, fallback_url=share_url, item_resolve_url=resolve_url)["data"]
@@ -489,6 +603,9 @@ def download_media(
             client, variant, preferred_source_id, root, stem,
             explicit_filename=filename, allow_ffmpeg=allow_ffmpeg,
             max_media_bytes=max_media_bytes, subprocess_runner=subprocess_runner, overwrite=overwrite,
+            connections=connections, resume=resume, resume_key_prefix=resume_key_prefix,
+            hls_engine=hls_engine, allow_external_hls=allow_external_hls,
+            min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
         )
         if still_expired or not files:
             raise DownloadError("CDN links remained expired (403/410) after refresh")

@@ -26,6 +26,7 @@ from security import (
 
 SCHEMA_VERSION = "1.0"
 _VALID_API_PATHS = frozenset({"/api/platforms", "/api/parse", "/api/resolve"})
+_VALID_PROBE_PATHS = frozenset({"/api/platforms", "/api/parse", "/api/resolve", "/api/stats", "/api/monitor/patrol"})
 
 
 class DokiToolAPIError(RuntimeError):
@@ -58,6 +59,7 @@ def _validate_api_relative_path(
     *,
     required_path: str | None = None,
     require_query: bool = False,
+    allowed_paths: frozenset[str] = _VALID_API_PATHS,
 ) -> str:
     cleaned = (path_and_query or "").strip()
     if not cleaned or any(ord(ch) <= 0x20 or ord(ch) >= 0x7F or ch in ("\\", "#") for ch in cleaned):
@@ -73,7 +75,7 @@ def _validate_api_relative_path(
     if required_path is not None:
         if parsed.path != required_path:
             raise SecurityError(f"Expected exact API path {required_path}")
-    elif parsed.path not in _VALID_API_PATHS:
+    elif parsed.path not in allowed_paths:
         raise SecurityError(f"Unsupported API path: {parsed.path}")
     if require_query and not parsed.query:
         raise SecurityError(f"API path {parsed.path} requires query parameters")
@@ -254,6 +256,52 @@ class DokiToolClient:
     def resolve(self, resolve_url: str) -> dict[str, Any]:
         rel = _validate_api_relative_path(resolve_url, required_path="/api/resolve", require_query=True)
         return self.api_get(rel)
+
+    def probe_endpoint(self, path_and_query: str) -> dict[str, Any]:
+        """Single-shot zero-retry probe for auth verification (returns redacted status/code/latency)."""
+        rel = _validate_api_relative_path(path_and_query, allowed_paths=_VALID_PROBE_PATHS)
+        url = f"{self.api_base}{rel}"
+        t0 = time.monotonic()
+        try:
+            resp = self.fetcher.fetch_bytes(
+                url,
+                max_bytes=MAX_JSON_BYTES,
+                headers=self._auth_headers(),
+                allow_loopback=True,
+                allow_redirects=False,
+                media_mode=False,
+                timeout=self.timeout,
+            )
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            try:
+                payload = json.loads(resp.body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                payload = {}
+            code = str(payload.get("code") or "INVALID_JSON") if isinstance(payload, dict) else "INVALID_JSON"
+            return {
+                "http_status": resp.status,
+                "code": code,
+                "retryable": False,
+                "latency_ms": elapsed_ms,
+            }
+        except HTTPStatusError as exc:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            code, _msg, retryable, _retry_after = _parse_error_payload(exc.body, exc.status)
+            return {
+                "http_status": exc.status,
+                "code": code,
+                "retryable": retryable,
+                "latency_ms": elapsed_ms,
+            }
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            return {
+                "http_status": 0,
+                "code": "NETWORK_ERROR",
+                "retryable": True,
+                "latency_ms": elapsed_ms,
+                "note": redact_sensitive(str(exc)),
+            }
 
     def refresh(
         self,

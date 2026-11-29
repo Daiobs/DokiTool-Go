@@ -99,6 +99,9 @@ _DOWNLOAD_TOOL: dict[str, Any] = {
             "subtitle_kind": {"type": "string", "enum": ["all", "manual", "auto"], "default": "all"},
             "subtitle_format": {"type": "string", "enum": ["text", "vtt", "srt", "raw"], "default": "vtt"},
             "mux_with_ffmpeg": {"type": "boolean", "default": False},
+            "connections": {"type": "integer", "minimum": 1, "maximum": 16, "default": 4},
+            "resume": {"type": "boolean", "default": False},
+            "hls_engine": {"type": "string", "enum": ["builtin", "ffmpeg"], "default": "builtin"},
         },
         "required": ["url"],
         "additionalProperties": False,
@@ -154,6 +157,15 @@ def _opt_bool(arguments: dict[str, Any], key: str, default: bool = False) -> boo
     return val
 
 
+def _opt_int(arguments: dict[str, Any], key: str, default: int, *, minimum: int, maximum: int) -> int:
+    val = arguments.get(key)
+    if val is None:
+        return default
+    if type(val) is not int or val < minimum or val > maximum:
+        raise ValueError(f"Argument '{key}' must be an integer between {minimum} and {maximum}")
+    return val
+
+
 class DokiToolMCPServer:
     """Stdio MCP server exposing read-only DokiTool tools by default, with explicit opt-in write."""
 
@@ -206,6 +218,13 @@ class DokiToolMCPServer:
                 raise ValueError(f"Argument '{key}' must be a string")
             if expected_type == "boolean" and not isinstance(val, bool):
                 raise ValueError(f"Argument '{key}' must be a boolean")
+            if expected_type == "integer":
+                if type(val) is not int:
+                    raise ValueError(f"Argument '{key}' must be an integer")
+                if "minimum" in spec and val < spec["minimum"]:
+                    raise ValueError(f"Argument '{key}' must be >= {spec['minimum']}")
+                if "maximum" in spec and val > spec["maximum"]:
+                    raise ValueError(f"Argument '{key}' must be <= {spec['maximum']}")
             allowed_enum = spec.get("enum")
             if allowed_enum is not None and val not in allowed_enum:
                 raise ValueError(f"Argument '{key}' must be one of {', '.join(str(x) for x in allowed_enum)}")
@@ -258,9 +277,10 @@ class DokiToolMCPServer:
             if not raw_url or not raw_url.strip():
                 return _tool_error("Missing required string argument: url", code="INVALID_INPUT")
             want_ffmpeg = _opt_bool(arguments, "mux_with_ffmpeg", False)
-            if want_ffmpeg and not self.allow_ffmpeg:
+            hls_engine = _opt_str(arguments, "hls_engine") or "builtin"
+            if (want_ffmpeg or hls_engine == "ffmpeg") and not self.allow_ffmpeg:
                 return _tool_error(
-                    "ffmpeg muxing is disabled; restart MCP server with --allow-ffmpeg",
+                    "ffmpeg muxing/remuxing is disabled; restart MCP server with --allow-ffmpeg",
                     code="FFMPEG_DISABLED",
                 )
             assert self.output_dir is not None
@@ -269,7 +289,7 @@ class DokiToolMCPServer:
                 raw_url.strip(),
                 self.output_dir,
                 allow_write=self.allow_write,
-                allow_ffmpeg=(self.allow_ffmpeg and want_ffmpeg),
+                allow_ffmpeg=(self.allow_ffmpeg and (want_ffmpeg or hls_engine == "ffmpeg")),
                 overwrite=_opt_bool(arguments, "overwrite", False),
                 platform=_opt_str(arguments, "platform"),
                 item_id=_opt_str(arguments, "item_id"),
@@ -279,6 +299,10 @@ class DokiToolMCPServer:
                 subtitle_lang=_opt_str(arguments, "subtitle_lang"),
                 subtitle_kind=_opt_str(arguments, "subtitle_kind") or "all",
                 subtitle_format=_opt_str(arguments, "subtitle_format") or "vtt",
+                connections=_opt_int(arguments, "connections", 4, minimum=1, maximum=16),
+                resume=_opt_bool(arguments, "resume", False),
+                hls_engine=hls_engine,
+                allow_external_hls=False,
                 subprocess_runner=self._subprocess_runner,
             )
             return _tool_ok(res)

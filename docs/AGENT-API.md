@@ -841,7 +841,7 @@ curl --fail-with-body --silent --show-error --get 'https://snap.example.com/api/
 | `pair` | `delivery.resources[*]`（`role: "image"` + `role: "motion"`） | **实况照片成对资源**。每个 `resource` 内部各有自己的 `metadata` 与 `delivery`（通常均为 `kind: "file"`），分别按各自扩展名保存为 `<stem>_image.<ext>` 与 `<stem>_motion.<ext>`。 |
 | `mux` | `delivery.resources[*]`（1 个 `role: "video"` + `>=1` 个 `role: "audio"`） | **音视频分离轨道**。服务端不执行混流；若无需本地 `ffmpeg -c copy` 合并，请直接使用 `item.default` 指向的完整 `file` 版本。 |
 | `segments` | `delivery.init`（可选）+ `delivery.pieces[*]` | **显式分片序列**。仅当 `delivery.join == "byte_concat"` 且 `join_evidence == "validated_fragment_layout"` 时可按 `index` 顺序字节拼接；`join == "remux"` 需重封装。 |
-| `hls` / `dash` | `delivery.sources[*]`（清单 URL） | **流媒体清单**（例如单流 fMP4 HLS 清单）。批量脚本若未集成清单分片下载器，可明确记录不支持并跳过。 |
+| `hls` / `dash` | `delivery.sources[*]`（清单 URL） | **流媒体清单**（例如单流 fMP4 / 音频 VOD HLS 清单）。`tools/dokitool-agent` 现已内置零依赖 VOD `hls` 下载器（默认 `--hls-engine builtin`，拒绝直播流与加密流，可选 `--hls-engine ffmpeg --allow-ffmpeg` 本地无损重封装）；其余自定义脚本若未集成清单分片下载器，可明确记录不支持并跳过。 |
 
 > 注意：若单个 `variant` 带有 `"state": "deferred"`，表示它是尚未抓取的预留能力占位项（无 `delivery` 字段），遍历 `variants` 时必须先跳过 `variant.get("state") == "deferred"`。
 
@@ -936,3 +936,30 @@ Agent **必须结合 HTTP 状态码与 `error.code` 执行确定性分支处理*
 
 - **禁止「先全量解析、数小时后再下载」**：切勿先把几百上千条分享链接一次性跑完 `/api/parse` 存成 JSON，隔很久再去拉取 CDN 字节——届时大批直链会返回 HTTP `403` 或 `410`。
 - **采用「解析一条、立即流式下载一条」的流水线**：每条作品拿到 `/api/parse` 结果后立即启动 CDN 下载；若下载中途因大文件耗时长导致 CDN 返回 `403` / `410`，最多对该作品重新调用 **1 次** `/api/parse` 获取新签名 URL 后续传或重下。
+
+### 6.5 最小权限 Agent Key 零明文验收 SOP（`verify-auth`）
+
+为在生产环境安全验收 `role: "agent"`（或 `friend`）密钥的平台白名单与非 `owner` 隔离，**严禁在工单、聊天窗口、命令行参数或仓库日志中粘贴明文 Token**。请由密钥持有者在本机终端通过环境变量直接执行：
+
+```bash
+export DOKITOOL_API_BASE="https://snap.dokitool.com"
+read -rs DOKITOOL_API_TOKEN && export DOKITOOL_API_TOKEN && echo ""
+
+python3 tools/dokitool-agent/dokitool_agent.py verify-auth \
+  --expect-role agent \
+  --authorized-url "https://www.douyin.com/video/<公开作品ID>" \
+  --forbidden-url "https://www.bilibili.com/video/<白名单外平台公开作品ID>" \
+  --format text
+```
+
+验收矩阵自动执行 5 项单次零重试探测（绝不回显令牌或查询参数）：
+
+| 探测项 | 请求路径 | `agent` 角色预期结果 |
+| --- | --- | --- |
+| `catalog_access` | `GET /api/platforms?schema_version=1.0` | `HTTP 200 OK` |
+| `stats_role_isolation` | `GET /api/stats?schema_version=1.0` | `HTTP 401 INVALID_INPUT`（`retryable: false`，确认非 `owner` 隔离） |
+| `patrol_role_isolation` | `GET /api/monitor/patrol?schema_version=1.0` | `HTTP 401 INVALID_INPUT`（兼容未暴露巡检路由的旧版后端返回 `404`） |
+| `authorized_parse` | `GET /api/parse`（白名单内平台） | `HTTP 200 OK` |
+| `forbidden_platform_scope` | `GET /api/parse`（白名单外平台） | `HTTP 401 INVALID_INPUT`（`retryable: false`） |
+
+全部通过时退出码为 `0`；若误用 `owner` 密钥或白名单配置漂移，工具将返回退出码 `1` 并明确标出不匹配的探测项。

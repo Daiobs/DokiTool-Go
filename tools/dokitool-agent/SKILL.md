@@ -49,13 +49,17 @@ python3 tools/dokitool-agent/dokitool_agent.py subtitles "https://example.com/vi
 python3 tools/dokitool-agent/dokitool_agent.py subtitles "https://example.com/video/123" \
   --lang zh,en --track-kind manual --sub-format text --format text
 
-# 5. Explicit opt-in local download (strictly jailed to --output-dir)
+# 5. Explicit opt-in local download (strictly jailed to --output-dir; supports --connections, --resume, --hls-engine)
 python3 tools/dokitool-agent/dokitool_agent.py download "https://example.com/video/123" \
-  --allow-write --output-dir ./downloads --with-subtitles --lang en --sub-format vtt
+  --allow-write --output-dir ./downloads --connections 4 --resume --with-subtitles --lang en --sub-format vtt
 
-# 6. Explicit opt-in local muxing with ffmpeg (only when variant delivery.kind == "mux")
+# 6. Explicit opt-in local muxing or HLS remuxing with ffmpeg
 python3 tools/dokitool-agent/dokitool_agent.py download "https://example.com/video/123" \
-  --allow-write --output-dir ./downloads --allow-ffmpeg
+  --allow-write --output-dir ./downloads --allow-ffmpeg --hls-engine ffmpeg
+
+# 7. Zero-plaintext Agent Key least-privilege verification (reads DOKITOOL_API_TOKEN from env only)
+python3 tools/dokitool-agent/dokitool_agent.py verify-auth \
+  --expect-role agent --authorized-url "https://example.com/allowed" --forbidden-url "https://example.com/denied" --format text
 ```
 
 ## MCP Server Configuration

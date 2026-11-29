@@ -1,0 +1,545 @@
+"""Zero-dependency VOD HLS downloader with optional ffmpeg / N_m3u8DL-RE engines.
+
+Zero third-party dependencies (Python 3.9+ standard library only).
+Security invariants:
+- `builtin` and `ffmpeg` engines fetch EVERY manifest, `#EXT-X-MAP` init segment,
+  and media segment exclusively through SafeHTTPFetcher (zero Cookie, anti-SSRF,
+  per-hop DNS IP pinning, no HTTPS->HTTP downgrade, standard ports, narrow Referer).
+- `ffmpeg` engine NEVER passes remote URLs to ffmpeg; it only remuxes already-fetched
+  jailed local files using `-protocol_whitelist file`.
+- Fail-closed rejections: live playlists without `#EXT-X-ENDLIST`, encrypted streams
+  (`#EXT-X-KEY` with METHOD != NONE), oversized manifests (> 2 MiB), > 4096 segments,
+  and cumulative bytes > max_media_bytes.
+- Passive format honesty: raw MPEG-TS segments save as `.ts` in `builtin` mode and are
+  never mislabeled `.mp4` without remuxing.
+- Optional `n_m3u8dl_re` engine is strictly opt-in (`allow_external_hls=True`) and never
+  required by default.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+from typing import Any, Callable, Sequence
+import urllib.parse
+
+from http_transport import SafeHTTPFetcher
+from security import (
+    HTTPStatusError,
+    MAX_MEDIA_BYTES,
+    STANDARD_HTTP_PORTS,
+    SecurityError,
+    SizeLimitExceededError,
+    redact_sensitive,
+    resolve_jailed_path,
+    sanitize_filename_stem,
+    validate_and_resolve_remote_url,
+)
+
+MAX_HLS_MANIFEST_BYTES = 2 * 1024 * 1024
+MAX_HLS_SEGMENTS = 4096
+MAX_HLS_CONCURRENCY = 8
+VALID_HLS_ENGINES: tuple[str, ...] = ("builtin", "ffmpeg", "n_m3u8dl_re")
+
+_ATTR_RE = re.compile(r'([A-Z0-9-]+)=("([^"]*)"|[^,]*)')
+_BYTERANGE_RE = re.compile(r"^(\d+)(?:@(\d+))?$")
+
+
+class HLSDownloadError(RuntimeError):
+    """Raised when an HLS playlist or segment download fails or is unsupported."""
+
+
+class HLSDownloadExpiredError(HLSDownloadError):
+    """Raised when an HLS manifest or segment returns HTTP 403/410."""
+
+
+@dataclass(frozen=True)
+class HLSSegment:
+    index: int
+    url: str
+    byte_range: tuple[int, int] | None  # (start, end_inclusive)
+    is_init: bool = False
+
+
+@dataclass(frozen=True)
+class ParsedMediaPlaylist:
+    init_segment: HLSSegment | None
+    segments: tuple[HLSSegment, ...]
+    has_discontinuity: bool
+
+
+def _parse_attr_list(raw: str) -> dict[str, str]:
+    attrs: dict[str, str] = {}
+    for match in _ATTR_RE.finditer(raw):
+        key = match.group(1).strip().upper()
+        val = match.group(3) if match.group(3) is not None else match.group(2).strip()
+        attrs[key] = val
+    return attrs
+
+
+def _parse_byterange(raw: str, prev_end_exclusive: int | None) -> tuple[int, int]:
+    m = _BYTERANGE_RE.match((raw or "").strip())
+    if not m:
+        raise HLSDownloadError(f"Invalid #EXT-X-BYTERANGE value: {raw!r}")
+    length = int(m.group(1))
+    if length <= 0:
+        raise HLSDownloadError("Non-positive #EXT-X-BYTERANGE length")
+    if m.group(2) is not None:
+        start = int(m.group(2))
+    else:
+        if prev_end_exclusive is None:
+            raise HLSDownloadError("#EXT-X-BYTERANGE omitted offset without prior byte range")
+        start = prev_end_exclusive
+    return start, start + length - 1
+
+
+def parse_master_playlist_best_uri(text: str, base_url: str) -> str | None:
+    """If text is an HLS master playlist, return the highest-bandwidth stream URI."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines or not lines[0].startswith("#EXTM3U"):
+        raise HLSDownloadError("Invalid HLS playlist: missing #EXTM3U header")
+
+    candidates: list[tuple[int, str]] = []
+    pending_bw: int | None = None
+    has_separate_audio = False
+    for line in lines[1:]:
+        if line.startswith("#EXT-X-MEDIA:"):
+            attrs = _parse_attr_list(line.split(":", 1)[1])
+            if attrs.get("TYPE", "").upper() == "AUDIO" and attrs.get("URI"):
+                has_separate_audio = True
+        elif line.startswith("#EXT-X-STREAM-INF:"):
+            attrs = _parse_attr_list(line.split(":", 1)[1])
+            try:
+                pending_bw = int(attrs.get("BANDWIDTH", "0"))
+            except ValueError:
+                pending_bw = 0
+            if attrs.get("AUDIO") and has_separate_audio:
+                raise HLSDownloadError(
+                    "Multi-track master HLS with separate external AUDIO rendition is not supported in single-stream mode"
+                )
+        elif not line.startswith("#") and pending_bw is not None:
+            candidates.append((pending_bw, urllib.parse.urljoin(base_url, line)))
+            pending_bw = None
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    return candidates[0][1]
+
+
+def parse_vod_media_playlist(text: str, base_url: str) -> ParsedMediaPlaylist:
+    """Strictly parse a single-rendition VOD HLS media playlist (fail-closed on live/encrypted)."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines or not lines[0].startswith("#EXTM3U"):
+        raise HLSDownloadError("Invalid HLS playlist: missing #EXTM3U header")
+
+    has_endlist = False
+    has_discontinuity = False
+    init_seg: HLSSegment | None = None
+    segments: list[HLSSegment] = []
+    pending_byterange: tuple[int, int] | None = None
+    last_end_by_url: dict[str, int] = {}
+    saw_extinf = False
+
+    for line in lines[1:]:
+        if line == "#EXT-X-ENDLIST":
+            has_endlist = True
+            continue
+        if line == "#EXT-X-DISCONTINUITY":
+            has_discontinuity = True
+            continue
+        if line.startswith("#EXT-X-KEY:"):
+            attrs = _parse_attr_list(line.split(":", 1)[1])
+            method = attrs.get("METHOD", "").upper()
+            if method and method != "NONE":
+                raise HLSDownloadError(f"Encrypted HLS streams (#EXT-X-KEY METHOD={method}) are not supported")
+            continue
+        if line.startswith("#EXT-X-MAP:"):
+            if init_seg is not None:
+                raise HLSDownloadError("Multiple #EXT-X-MAP init segments are not supported")
+            attrs = _parse_attr_list(line.split(":", 1)[1])
+            uri = attrs.get("URI", "").strip()
+            if not uri:
+                raise HLSDownloadError("#EXT-X-MAP missing URI")
+            abs_uri = urllib.parse.urljoin(base_url, uri)
+            br: tuple[int, int] | None = None
+            if "BYTERANGE" in attrs:
+                br = _parse_byterange(attrs["BYTERANGE"], None)
+            init_seg = HLSSegment(index=-1, url=abs_uri, byte_range=br, is_init=True)
+            continue
+        if line.startswith("#EXT-X-BYTERANGE:"):
+            raw_br = line.split(":", 1)[1].strip()
+            m = _BYTERANGE_RE.match(raw_br)
+            if not m:
+                raise HLSDownloadError(f"Invalid #EXT-X-BYTERANGE: {raw_br!r}")
+            br_len = int(m.group(1))
+            if br_len <= 0:
+                raise HLSDownloadError("Non-positive #EXT-X-BYTERANGE length")
+            pending_byterange = (br_len, int(m.group(2)) if m.group(2) is not None else -1)
+            continue
+        if line.startswith("#EXTINF:"):
+            saw_extinf = True
+            continue
+        if line.startswith("#"):
+            continue
+        if not saw_extinf:
+            continue
+
+        abs_url = urllib.parse.urljoin(base_url, line)
+        seg_br: tuple[int, int] | None = None
+        if pending_byterange is not None:
+            length, opt_start = pending_byterange
+            if opt_start >= 0:
+                start = opt_start
+            else:
+                prev_end = last_end_by_url.get(abs_url)
+                if prev_end is None:
+                    raise HLSDownloadError("#EXT-X-BYTERANGE omitted offset without prior range for URI")
+                start = prev_end
+            seg_br = (start, start + length - 1)
+            last_end_by_url[abs_url] = start + length
+            pending_byterange = None
+
+        segments.append(HLSSegment(index=len(segments), url=abs_url, byte_range=seg_br))
+        saw_extinf = False
+        if len(segments) > MAX_HLS_SEGMENTS:
+            raise HLSDownloadError(f"HLS playlist exceeds {MAX_HLS_SEGMENTS} segment safety limit")
+
+    if not has_endlist:
+        raise HLSDownloadError("Live HLS streams without #EXT-X-ENDLIST are not supported")
+    if not segments:
+        raise HLSDownloadError("HLS playlist contains no media segments")
+    return ParsedMediaPlaylist(
+        init_segment=init_seg,
+        segments=tuple(segments),
+        has_discontinuity=has_discontinuity,
+    )
+
+
+def _detect_assembled_hls_ext(
+    head: bytes, meta: dict[str, Any] | None, *, has_init_map: bool
+) -> str:
+    """Honest passive extension detection: never mislabel raw MPEG-TS as .mp4."""
+    meta = meta or {}
+    mime = str(meta.get("mime_type") or "").split(";")[0].strip().lower()
+    hint_ext = str(meta.get("extension") or meta.get("container") or "").strip().lower().lstrip(".")
+    is_audio_only = (
+        mime.startswith("audio/")
+        or hint_ext in ("m4a", "aac", "mp3", "opus", "ogg")
+        or (meta.get("has_audio") is True and not meta.get("video_codec") and not meta.get("height"))
+    )
+    if len(head) >= 8 and head[4:8] in (b"ftyp", b"styp"):
+        brand = head[8:12] if len(head) >= 12 else b""
+        if brand in (b"M4A ", b"M4B ") or is_audio_only:
+            return "m4a"
+        return "mp4"
+    if has_init_map:
+        return "m4a" if is_audio_only else "mp4"
+    if head.startswith(b"ID3") or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE6) == 0xE2):
+        return "mp3"
+    if len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xF6) == 0xF0:
+        return "aac"
+    if len(head) >= 189 and head[0] == 0x47 and head[188] == 0x47:
+        return "ts"
+    if len(head) >= 1 and head[0] == 0x47:
+        return "ts"
+    if hint_ext in ("m4a", "mp3", "aac", "mp4", "ts"):
+        return hint_ext
+    return "ts"
+
+
+def _fetch_hls_segment_bytes(
+    fetcher: SafeHTTPFetcher, seg: HLSSegment, max_seg_bytes: int
+) -> bytes:
+    hdrs: dict[str, str] = {}
+    if seg.byte_range is not None:
+        hdrs["Range"] = f"bytes={seg.byte_range[0]}-{seg.byte_range[1]}"
+    try:
+        resp = fetcher.fetch_bytes(
+            seg.url,
+            max_bytes=max_seg_bytes,
+            headers=hdrs or None,
+            allow_loopback=False,
+            allow_redirects=True,
+            media_mode=True,
+        )
+    except HTTPStatusError as exc:
+        if exc.status in (403, 410):
+            raise HLSDownloadExpiredError(f"HLS segment expired (HTTP {exc.status})") from exc
+        raise HLSDownloadError(f"HLS segment failed (HTTP {exc.status})") from exc
+    if seg.byte_range is not None and resp.status == 200:
+        # Server ignored Range on a byterange playlist; slice safely if full segment fits
+        start, end = seg.byte_range
+        if end < len(resp.body):
+            return resp.body[start : end + 1]
+    return resp.body
+
+
+def _resolve_vod_playlist(fetcher: SafeHTTPFetcher, manifest_url: str) -> ParsedMediaPlaylist:
+    try:
+        resp = fetcher.fetch_bytes(
+            manifest_url,
+            max_bytes=MAX_HLS_MANIFEST_BYTES,
+            allow_loopback=False,
+            allow_redirects=True,
+            media_mode=True,
+        )
+    except HTTPStatusError as exc:
+        if exc.status in (403, 410):
+            raise HLSDownloadExpiredError(f"HLS manifest expired (HTTP {exc.status})") from exc
+        raise HLSDownloadError(f"HLS manifest fetch failed (HTTP {exc.status})") from exc
+    text = resp.body.decode("utf-8", errors="replace")
+    sub_uri = parse_master_playlist_best_uri(text, resp.url)
+    if sub_uri is not None:
+        try:
+            sub_resp = fetcher.fetch_bytes(
+                sub_uri,
+                max_bytes=MAX_HLS_MANIFEST_BYTES,
+                allow_loopback=False,
+                allow_redirects=True,
+                media_mode=True,
+            )
+        except HTTPStatusError as exc:
+            if exc.status in (403, 410):
+                raise HLSDownloadExpiredError(f"HLS rendition manifest expired (HTTP {exc.status})") from exc
+            raise HLSDownloadError(f"HLS rendition fetch failed (HTTP {exc.status})") from exc
+        text = sub_resp.body.decode("utf-8", errors="replace")
+        return parse_vod_media_playlist(text, sub_resp.url)
+    return parse_vod_media_playlist(text, resp.url)
+
+
+def _remux_local_file_with_ffmpeg(
+    src_path: Path,
+    tmp_out: Path,
+    output_dir: Path,
+    container: str,
+    subprocess_runner: Callable[..., Any],
+) -> None:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise HLSDownloadError("ffmpeg binary was not found on PATH")
+    fmt_map = {"mp4": "mp4", "m4a": "ipod", "mkv": "matroska", "mov": "mov", "mp3": "mp3", "aac": "adts"}
+    mux_fmt = fmt_map.get(container, "mp4")
+    s_safe = resolve_jailed_path(output_dir, src_path.name, allow_subdirs=False)
+    o_safe = resolve_jailed_path(output_dir, tmp_out.name, allow_subdirs=False)
+    for p in (s_safe, o_safe):
+        if str(p).startswith("-") or p.name.startswith("-") or ":" in p.name:
+            raise SecurityError("Unsafe path rejected before ffmpeg HLS remux")
+    cmd = [
+        ffmpeg_bin, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+        "-protocol_whitelist", "file", "-i", str(s_safe),
+        "-c", "copy", "-f", mux_fmt, str(o_safe),
+    ]
+    proc = subprocess_runner(
+        cmd, shell=False, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300
+    )
+    if getattr(proc, "returncode", 1) != 0:
+        raw_err = getattr(proc, "stderr", b"")
+        err_text = raw_err.decode("utf-8", errors="replace") if isinstance(raw_err, bytes) else str(raw_err)
+        raise HLSDownloadError(f"ffmpeg HLS remux failed (exit {proc.returncode}): {redact_sensitive(err_text.strip())}")
+
+
+def _download_with_n_m3u8dl_re(
+    manifest_url: str,
+    output_dir: Path,
+    stem: str,
+    *,
+    allow_external_hls: bool,
+    max_bytes: int,
+    subprocess_runner: Callable[..., Any],
+) -> tuple[Path, int, str]:
+    if not allow_external_hls:
+        raise HLSDownloadError(
+            "hls-engine=n_m3u8dl_re requires explicit --allow-external-hls opt-in"
+        )
+    validate_and_resolve_remote_url(
+        manifest_url, allow_loopback=False, resolve_dns=True, allowed_ports=STANDARD_HTTP_PORTS
+    )
+    binary = shutil.which("N_m3u8DL-RE") or shutil.which("n_m3u8dl_re")
+    if not binary:
+        raise HLSDownloadError("N_m3u8DL-RE binary was not found on PATH")
+    safe_stem = sanitize_filename_stem(stem, 48)
+    nonce = secrets.token_hex(4)
+    tmp_dir_name = f".hls_re_tmp_{os.getpid()}_{nonce}"
+    work_dir = resolve_jailed_path(output_dir, tmp_dir_name, allow_subdirs=False)
+    work_dir.mkdir(parents=False, exist_ok=False)
+    save_name = f"out_{nonce}"
+    cmd = [
+        binary, manifest_url,
+        "--save-dir", str(work_dir),
+        "--tmp-dir", str(work_dir),
+        "--save-name", save_name,
+        "--auto-select",
+        "--no-log",
+    ]
+    try:
+        proc = subprocess_runner(
+            cmd, shell=False, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600
+        )
+        if getattr(proc, "returncode", 1) != 0:
+            raw_err = getattr(proc, "stderr", b"")
+            err_text = raw_err.decode("utf-8", errors="replace") if isinstance(raw_err, bytes) else str(raw_err)
+            raise HLSDownloadError(f"N_m3u8DL-RE failed (exit {proc.returncode}): {redact_sensitive(err_text.strip())}")
+        outputs = [
+            p for p in work_dir.iterdir()
+            if p.is_file() and not p.is_symlink() and p.name.startswith(save_name + ".")
+        ]
+        if not outputs:
+            raise HLSDownloadError("N_m3u8DL-RE produced no output file")
+        produced = outputs[0]
+        ext = produced.suffix.lower().lstrip(".") or "mp4"
+        part_path = resolve_jailed_path(
+            output_dir, f".{safe_stem}.{os.getpid()}.{nonce}.part", allow_subdirs=False
+        )
+        os.replace(produced, part_path)
+        size = part_path.stat().st_size
+        if size <= 0:
+            part_path.unlink(missing_ok=True)
+            raise HLSDownloadError("N_m3u8DL-RE produced an empty file")
+        if size > max_bytes:
+            part_path.unlink(missing_ok=True)
+            raise SizeLimitExceededError(f"N_m3u8DL-RE output exceeded {max_bytes} byte limit")
+        return part_path, size, ext
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def download_hls_to_staged_part(
+    fetcher: SafeHTTPFetcher,
+    manifest_urls: Sequence[str],
+    output_dir: Path,
+    stem: str,
+    meta: dict[str, Any] | None,
+    *,
+    hls_engine: str = "builtin",
+    connections: int = 4,
+    allow_ffmpeg: bool = False,
+    allow_external_hls: bool = False,
+    max_bytes: int = MAX_MEDIA_BYTES,
+    subprocess_runner: Callable[..., Any] = subprocess.run,
+) -> tuple[Path, int, str, bool]:
+    """Download a VOD HLS variant to a jailed staged .part file.
+
+    Returns (part_path, byte_count, detected_ext, expired_403_410).
+    """
+    if hls_engine not in VALID_HLS_ENGINES:
+        raise HLSDownloadError(f"Unsupported HLS engine: {hls_engine!r}")
+    if hls_engine == "ffmpeg" and not allow_ffmpeg:
+        raise HLSDownloadError("hls-engine=ffmpeg requires explicit --allow-ffmpeg")
+    if hls_engine == "n_m3u8dl_re" and not allow_external_hls:
+        raise HLSDownloadError("hls-engine=n_m3u8dl_re requires explicit --allow-external-hls")
+
+    safe_stem = sanitize_filename_stem(stem, 48)
+    clamped_conns = max(1, min(MAX_HLS_CONCURRENCY, int(connections)))
+    saw_expired = False
+    last_err: Exception | None = None
+
+    for manifest_url in manifest_urls:
+        if hls_engine == "n_m3u8dl_re":
+            try:
+                part_path, nbytes, ext = _download_with_n_m3u8dl_re(
+                    manifest_url, output_dir, stem,
+                    allow_external_hls=allow_external_hls,
+                    max_bytes=max_bytes,
+                    subprocess_runner=subprocess_runner,
+                )
+                return part_path, nbytes, ext, False
+            except SecurityError:
+                raise
+            except Exception as exc:
+                last_err = exc
+                continue
+
+        part_path = resolve_jailed_path(
+            output_dir, f".{safe_stem}.{os.getpid()}.{secrets.token_hex(4)}.hls.part", allow_subdirs=False
+        )
+        remux_out: Path | None = None
+        try:
+            playlist = _resolve_vod_playlist(fetcher, manifest_url)
+            if playlist.has_discontinuity and hls_engine == "builtin":
+                raise HLSDownloadError(
+                    "HLS playlist contains #EXT-X-DISCONTINUITY; retry with --hls-engine ffmpeg --allow-ffmpeg"
+                )
+
+            all_segs: list[HLSSegment] = []
+            if playlist.init_segment is not None:
+                all_segs.append(playlist.init_segment)
+            all_segs.extend(playlist.segments)
+
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            total_written = 0
+            head_sample = b""
+            fd = os.open(part_path, flags, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    # Fetch in bounded concurrent batches (window = 2 * connections) to bound RAM
+                    batch_size = max(1, clamped_conns * 2)
+                    with ThreadPoolExecutor(max_workers=clamped_conns) as pool:
+                        for offset in range(0, len(all_segs), batch_size):
+                            batch = all_segs[offset : offset + batch_size]
+                            rem_cap = max_bytes - total_written
+                            if rem_cap <= 0:
+                                raise SizeLimitExceededError(f"HLS stream exceeded {max_bytes} byte limit")
+                            futs = [
+                                pool.submit(_fetch_hls_segment_bytes, fetcher, seg, rem_cap)
+                                for seg in batch
+                            ]
+                            for fut in futs:
+                                seg_bytes = fut.result()
+                                total_written += len(seg_bytes)
+                                if total_written > max_bytes:
+                                    raise SizeLimitExceededError(f"HLS stream exceeded {max_bytes} byte limit")
+                                if len(head_sample) < 256:
+                                    head_sample += seg_bytes[: 256 - len(head_sample)]
+                                handle.write(seg_bytes)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except Exception:
+                raise
+
+            if total_written <= 0:
+                raise HLSDownloadError("Downloaded HLS stream is empty")
+
+            detected_ext = _detect_assembled_hls_ext(
+                head_sample, meta, has_init_map=(playlist.init_segment is not None)
+            )
+            if hls_engine == "ffmpeg":
+                target_ext = "m4a" if detected_ext in ("m4a", "aac") else ("mp3" if detected_ext == "mp3" else "mp4")
+                remux_out = resolve_jailed_path(
+                    output_dir, f".{safe_stem}.{os.getpid()}.{secrets.token_hex(4)}.remux.{target_ext}", allow_subdirs=False
+                )
+                _remux_local_file_with_ffmpeg(part_path, remux_out, output_dir, target_ext, subprocess_runner)
+                if part_path.exists() and not part_path.is_symlink():
+                    part_path.unlink()
+                final_size = remux_out.stat().st_size
+                return remux_out, final_size, target_ext, False
+
+            return part_path, total_written, detected_ext, False
+        except (SecurityError, SizeLimitExceededError):
+            if part_path.exists() and not part_path.is_symlink():
+                part_path.unlink()
+            if remux_out is not None and remux_out.exists() and not remux_out.is_symlink():
+                remux_out.unlink()
+            raise
+        except HLSDownloadExpiredError as exc:
+            if part_path.exists() and not part_path.is_symlink():
+                part_path.unlink()
+            if remux_out is not None and remux_out.exists() and not remux_out.is_symlink():
+                remux_out.unlink()
+            saw_expired = True
+            last_err = exc
+        except Exception as exc:
+            if part_path.exists() and not part_path.is_symlink():
+                part_path.unlink()
+            if remux_out is not None and remux_out.exists() and not remux_out.is_symlink():
+                remux_out.unlink()
+            last_err = exc
+
+    if saw_expired:
+        return Path(), 0, "", True
+    raise HLSDownloadError(f"All {len(manifest_urls)} HLS routes failed: {redact_sensitive(str(last_err))}")
