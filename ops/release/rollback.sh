@@ -1,43 +1,70 @@
 #!/usr/bin/env bash
-# Method B Production Release Rollback Script
-# Usage: ops/release/rollback.sh <40-char-commit-sha>
+# SLSA-Verified Production Release Rollback Script
+# Usage:
+#   ops/release/rollback.sh <40-char-commit-sha>
+#   ops/release/rollback.sh --release <tag>
 #
 # Security & Operational Invariants:
-# - Accepts ONLY a full 40-character hexadecimal commit SHA already installed on disk.
+# - Accepts ONLY an exact 40-character hex commit SHA or an explicit release tag already installed on disk.
 # - Reads explicit paths, arguments, and URLs from /etc/dokitool/release.conf (0644, root-owned, no secrets)
-#   with zero fallback defaults in the script.
+#   with strict key allowlisting and zero credential handling.
 # - Acquires an exclusive flock shared with ops/release/deploy.sh to prevent concurrent release operations.
-# - Compares active systemd ExecStart arguments against EXEC_ARGS before making any changes.
-# - Verifies the installed binary SHA-256 against release-manifest.json (or verifies existing systemd drop-in
-#   reference and binary version for pre-Method-B releases) before switching.
+# - Fail-closed drop-in precedence guard: refuses to switch if any higher-precedence *.conf defines ExecStart=.
+# - Preserves active runtime flags (via explicit EXEC_ARGS match or EXEC_ARGS=inherit) and SIGHUP ExecReload.
+# - Verifies the installed binary SHA-256 against release-manifest.json (or existing drop-in reference + binary
+#   version for pre-manifest releases) before switching.
 # - Merges current hashed frontend assets (/assets/*) into the target release so open tabs never 404.
-# - Runs full post-switch smoke checks (binary version/SHA-256, systemd active state, local listener,
-#   public /api/platforms, public homepage + all referenced assets/*, and preserved hashed chunk).
-# - Never reads, prints, or writes secret/token values or environment files.
+# - Runs full post-switch smoke checks (ExecStart binary+args, binary version/SHA-256, systemd active state,
+#   local listener, public /api/platforms, homepage + referenced assets/*, and preserved hashed chunk).
 
 set -euo pipefail
 umask 022
 
-if [ "$#" -ne 1 ]; then
-  echo "Usage: $0 <40-char-commit-sha>" >&2
+usage() {
+  echo "Usage: $0 <40-char-commit-sha> | --release <tag>" >&2
   exit 2
-fi
+}
 
-TARGET_SHA="$1"
-if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-  echo "Error: target argument must be an exact 40-character lowercase hexadecimal commit SHA (got: '$TARGET_SHA')" >&2
-  exit 2
+is_valid_sha() {
+  [[ "$1" =~ ^[0-9a-f]{40}$ ]]
+}
+
+is_valid_release_tag() {
+  [[ "$1" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(rc|beta|alpha)\.[1-9][0-9]*)?$ ]] || \
+  [[ "$1" =~ ^build-[0-9a-f]{7}$ ]]
+}
+
+CLI_RELEASE_TAG=""
+TARGET_SHA=""
+
+if [ "$#" -eq 1 ]; then
+  if is_valid_sha "$1"; then
+    TARGET_SHA="$1"
+  elif is_valid_release_tag "$1"; then
+    CLI_RELEASE_TAG="$1"
+  else
+    echo "Error: target argument must be an exact 40-char lowercase hex SHA or valid release tag (got: '$1')" >&2
+    exit 2
+  fi
+elif [ "$#" -eq 2 ] && [ "$1" = "--release" ]; then
+  CLI_RELEASE_TAG="$2"
+  if ! is_valid_release_tag "$CLI_RELEASE_TAG"; then
+    echo "Error: --release must match vX.Y.Z, vX.Y.Z-(rc|beta|alpha).N, or build-<7hex> (got: '$CLI_RELEASE_TAG')" >&2
+    exit 2
+  fi
+elif [ "$#" -eq 1 ] && [[ "$1" == --release=* ]]; then
+  CLI_RELEASE_TAG="${1#--release=}"
+  if ! is_valid_release_tag "$CLI_RELEASE_TAG"; then
+    echo "Error: --release must match vX.Y.Z, vX.Y.Z-(rc|beta|alpha).N, or build-<7hex> (got: '$CLI_RELEASE_TAG')" >&2
+    exit 2
+  fi
+else
+  usage
 fi
 
 RELEASE_CONF="${DOKITOOL_RELEASE_CONF:-/etc/dokitool/release.conf}"
 SERVICE_NAME="${DOKITOOL_SERVICE_NAME:-dokitool-go.service}"
 SYSTEMD_DROPIN_DIR="${DOKITOOL_SYSTEMD_DROPIN_DIR:-/etc/systemd/system/${SERVICE_NAME}.d}"
-DROPIN_FILE="${SYSTEMD_DROPIN_DIR}/${DOKITOOL_DROPIN_FILENAME:-90-release-exec.conf}"
-
-# Compatibility minimum smoke floor (9 legacy core platforms); production runs 14 core platforms
-# and should pass DOKITOOL_EXPECTED_PLATFORMS (or DOKITOOL_MIN_PLATFORMS=14) in release.conf.
-MIN_PLATFORMS="${DOKITOOL_MIN_PLATFORMS:-9}"
-EXPECTED_PLATFORMS="${DOKITOOL_EXPECTED_PLATFORMS:-}"
 STOP_TIMEOUT_SEC="${DOKITOOL_STOP_TIMEOUT_SEC:-315}"
 
 SYSTEMCTL_BIN="${DOKITOOL_SYSTEMCTL_BIN:-systemctl}"
@@ -95,10 +122,11 @@ PY
 }
 
 # ---------------------------------------------------------------------------
-# Phase 0: Load & Validate /etc/dokitool/release.conf and Active Service State
+# Phase 0: Load & Validate /etc/dokitool/release.conf, Drop-in Order, and Active Service State
 # ---------------------------------------------------------------------------
 RELEASE_CONF_ENV="$RELEASE_CONF" "$PYTHON_BIN" - <<'PY'
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -126,6 +154,14 @@ required_keys = {
     "LOCAL_API_URL",
     "PUBLIC_SITE_URL",
 }
+optional_keys = {
+    "DROPIN_FILENAME",
+    "BINARY_NAME",
+    "EXPECTED_PLATFORMS",
+    "MIN_PLATFORMS",
+}
+allowed_keys = required_keys | optional_keys
+
 found = {}
 for lineno, raw_line in enumerate(conf_path.read_text(encoding="utf-8").splitlines(), start=1):
     line = raw_line.strip()
@@ -137,7 +173,7 @@ for lineno, raw_line in enumerate(conf_path.read_text(encoding="utf-8").splitlin
     k, v = line.split("=", 1)
     k = k.strip()
     v = v.strip()
-    if k not in required_keys:
+    if k not in allowed_keys:
         print(f"Error: unsupported or disallowed key '{k}' in {conf_path}", file=sys.stderr)
         sys.exit(1)
     found[k] = v
@@ -146,6 +182,22 @@ missing = sorted(k for k in required_keys if not found.get(k))
 if missing:
     print(f"Error: missing required keys in {conf_path}: {', '.join(missing)}", file=sys.stderr)
     sys.exit(1)
+
+if "DROPIN_FILENAME" in found:
+    if not re.fullmatch(r"[A-Za-z0-9._-]+\.conf", found["DROPIN_FILENAME"]):
+        print(f"Error: invalid DROPIN_FILENAME '{found['DROPIN_FILENAME']}' in {conf_path}", file=sys.stderr)
+        sys.exit(1)
+
+if "BINARY_NAME" in found:
+    if found["BINARY_NAME"] not in ("dokitool", "dokitool-go"):
+        print(f"Error: invalid BINARY_NAME '{found['BINARY_NAME']}' in {conf_path} (allowed: dokitool, dokitool-go)", file=sys.stderr)
+        sys.exit(1)
+
+for int_key in ("EXPECTED_PLATFORMS", "MIN_PLATFORMS"):
+    if int_key in found and found[int_key]:
+        if not re.fullmatch(r"[1-9][0-9]*", found[int_key]):
+            print(f"Error: {int_key} must be a positive integer in {conf_path}", file=sys.stderr)
+            sys.exit(1)
 PY
 
 RELEASES_ROOT=""
@@ -153,6 +205,10 @@ FRONTEND_SYMLINK=""
 EXEC_ARGS=""
 LOCAL_API_URL=""
 PUBLIC_SITE_URL=""
+CONF_DROPIN_FILENAME=""
+CONF_BINARY_NAME=""
+CONF_EXPECTED_PLATFORMS=""
+CONF_MIN_PLATFORMS=""
 while IFS= read -r line || [ -n "$line" ]; do
   line="${line#"${line%%[![:space:]]*}"}"
   case "$line" in
@@ -169,8 +225,30 @@ while IFS= read -r line || [ -n "$line" ]; do
     EXEC_ARGS) EXEC_ARGS="$val" ;;
     LOCAL_API_URL) LOCAL_API_URL="$val" ;;
     PUBLIC_SITE_URL) PUBLIC_SITE_URL="$val" ;;
+    DROPIN_FILENAME) CONF_DROPIN_FILENAME="$val" ;;
+    BINARY_NAME) CONF_BINARY_NAME="$val" ;;
+    EXPECTED_PLATFORMS) CONF_EXPECTED_PLATFORMS="$val" ;;
+    MIN_PLATFORMS) CONF_MIN_PLATFORMS="$val" ;;
   esac
 done < "$RELEASE_CONF"
+
+DROPIN_FILENAME="${DOKITOOL_DROPIN_FILENAME:-${CONF_DROPIN_FILENAME:-90-release-exec.conf}}"
+if [[ ! "$DROPIN_FILENAME" =~ ^[A-Za-z0-9._-]+\.conf$ ]]; then
+  echo "Error: invalid drop-in filename '${DROPIN_FILENAME}'" >&2
+  exit 2
+fi
+DROPIN_FILE="${SYSTEMD_DROPIN_DIR}/${DROPIN_FILENAME}"
+
+BINARY_NAME="${DOKITOOL_BINARY_NAME:-${CONF_BINARY_NAME:-dokitool-go}}"
+if [ "$BINARY_NAME" != "dokitool" ] && [ "$BINARY_NAME" != "dokitool-go" ]; then
+  echo "Error: invalid BINARY_NAME '${BINARY_NAME}' (allowed: dokitool, dokitool-go)" >&2
+  exit 2
+fi
+
+# Compatibility minimum smoke floor (9 legacy core platforms); production runs 16 core platforms
+# and should configure EXPECTED_PLATFORMS=16 (or DOKITOOL_EXPECTED_PLATFORMS=16) in release.conf.
+MIN_PLATFORMS="${DOKITOOL_MIN_PLATFORMS:-${CONF_MIN_PLATFORMS:-9}}"
+EXPECTED_PLATFORMS="${DOKITOOL_EXPECTED_PLATFORMS:-${CONF_EXPECTED_PLATFORMS:-}}"
 
 LOCK_FILE="${DOKITOOL_LOCK_FILE:-${RELEASES_ROOT}/.release.lock}"
 mkdir -p "$(dirname "$LOCK_FILE")"
@@ -180,19 +258,103 @@ if ! flock -n 9; then
   exit 1
 fi
 
+# Resolve --release <tag> strictly against installed release-manifest.json files under RELEASES_ROOT.
+if [ -n "$CLI_RELEASE_TAG" ]; then
+  TARGET_SHA="$(
+    RELEASES_ROOT_ENV="$RELEASES_ROOT" WANT_TAG_ENV="$CLI_RELEASE_TAG" "$PYTHON_BIN" - <<'PY'
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+root = Path(os.environ["RELEASES_ROOT_ENV"])
+want_tag = os.environ["WANT_TAG_ENV"]
+matches = []
+if root.is_dir():
+    for entry in sorted(root.iterdir()):
+        if not entry.is_dir() or entry.is_symlink() or not re.fullmatch(r"[0-9a-f]{40}", entry.name):
+            continue
+        mf = entry / "release-manifest.json"
+        if not mf.is_file() or mf.is_symlink():
+            continue
+        try:
+            doc = json.loads(mf.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if doc.get("release_tag") == want_tag and doc.get("source_sha") == entry.name:
+            matches.append(entry.name)
+
+if len(matches) != 1:
+    print(f"Error: expected exactly 1 installed release matching tag '{want_tag}' under {root}, found {len(matches)}", file=sys.stderr)
+    sys.exit(1)
+print(matches[0])
+PY
+  )"
+fi
+
+# Fail-closed guard against higher-precedence ExecStart drop-ins silently shadowing DROPIN_FILE.
+DROPIN_DIR_ENV="$SYSTEMD_DROPIN_DIR" TARGET_DROPIN_ENV="$DROPIN_FILENAME" "$PYTHON_BIN" - <<'PY'
+import os
+import sys
+from pathlib import Path
+
+dropin_dir = Path(os.environ["DROPIN_DIR_ENV"])
+target_name = os.environ["TARGET_DROPIN_ENV"]
+if not dropin_dir.is_dir():
+    sys.exit(0)
+
+shadowing = []
+for conf in sorted(dropin_dir.glob("*.conf"), key=lambda p: p.name.encode("utf-8")):
+    if conf.name.encode("utf-8") <= target_name.encode("utf-8"):
+        continue
+    try:
+        lines = conf.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        continue
+    in_service = False
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_service = line.lower() == "[service]"
+            continue
+        if in_service and line.startswith("ExecStart="):
+            val = line[len("ExecStart="):].strip()
+            if val:
+                shadowing.append(conf.name)
+                break
+
+if shadowing:
+    joined = ", ".join(shadowing)
+    print(
+        f"Error: higher-precedence systemd drop-in(s) define ExecStart= and would silently shadow "
+        f"'{target_name}': {joined}. Update DROPIN_FILENAME or retire the conflicting ExecStart drop-in(s) first.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+
 RAW_EXEC_START="$("$SYSTEMCTL_BIN" show -p ExecStart "$SERVICE_NAME" 2>/dev/null || true)"
 if [ -z "$RAW_EXEC_START" ]; then
   echo "Error: unable to read ExecStart from systemctl show -p ExecStart ${SERVICE_NAME}" >&2
   exit 1
 fi
+RAW_EXEC_RELOAD="$("$SYSTEMCTL_BIN" show -p ExecReload "$SERVICE_NAME" 2>/dev/null || true)"
 
-ACTIVE_EXEC_PATH="$(
-  RAW_EXEC_ENV="$RAW_EXEC_START" EXPECTED_ARGS_ENV="$EXEC_ARGS" CONF_PATH_ENV="$RELEASE_CONF" "$PYTHON_BIN" - <<'PY'
+ACTIVE_INFO="$(
+  RAW_EXEC_ENV="$RAW_EXEC_START" \
+  RAW_RELOAD_ENV="$RAW_EXEC_RELOAD" \
+  EXPECTED_ARGS_ENV="$EXEC_ARGS" \
+  CONF_PATH_ENV="$RELEASE_CONF" \
+  "$PYTHON_BIN" - <<'PY'
 import os
 import re
 import sys
 
 raw = os.environ["RAW_EXEC_ENV"].strip()
+raw_reload = os.environ["RAW_RELOAD_ENV"].strip()
 expected_args = os.environ["EXPECTED_ARGS_ENV"].strip()
 conf_path = os.environ["CONF_PATH_ENV"]
 
@@ -212,18 +374,38 @@ if not exec_path:
     print(f"Error: could not parse active binary path from systemctl ExecStart: {raw}", file=sys.stderr)
     sys.exit(1)
 
-if exec_args != expected_args:
-    print(f"Error: active systemd ExecStart arguments do not match EXEC_ARGS in {conf_path}:", file=sys.stderr)
-    print(f"  - active (systemctl): {exec_args}", file=sys.stderr)
-    print(f"  + release.conf:       {expected_args}", file=sys.stderr)
-    sys.exit(1)
+if expected_args == "inherit":
+    if not (exec_args == "serve" or exec_args.startswith("serve ")):
+        print(
+            f"Error: EXEC_ARGS=inherit requires active ExecStart arguments to start with 'serve' (got: '{exec_args}')",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in exec_args) or any(tok in exec_args for tok in (";", chr(96), chr(36) + chr(40), "|", "&", "<", ">")):
+        print(f"Error: refusing to inherit unsafe characters in active ExecStart arguments: {exec_args!r}", file=sys.stderr)
+        sys.exit(1)
+    effective_args = exec_args
+else:
+    if exec_args != expected_args:
+        print(f"Error: active systemd ExecStart arguments do not match EXEC_ARGS in {conf_path}:", file=sys.stderr)
+        print(f"  - active (systemctl): {exec_args}", file=sys.stderr)
+        print(f"  + release.conf:       {expected_args}", file=sys.stderr)
+        sys.exit(1)
+    effective_args = expected_args
 
+preserve_sighup = "1" if ("-HUP" in raw_reload or "SIGHUP" in raw_reload) else "0"
 print(exec_path)
+print(effective_args)
+print(preserve_sighup)
 PY
 )"
+ACTIVE_EXEC_PATH="$(printf '%s\n' "$ACTIVE_INFO" | sed -n '1p')"
+EFFECTIVE_EXEC_ARGS="$(printf '%s\n' "$ACTIVE_INFO" | sed -n '2p')"
+PRESERVE_SIGHUP_RELOAD="$(printf '%s\n' "$ACTIVE_INFO" | sed -n '3p')"
 
 RELEASE_TARGET_DIR="${RELEASES_ROOT}/${TARGET_SHA}"
 BACKEND_BIN_DIR="${RELEASE_TARGET_DIR}/bin"
+BACKEND_BIN_PATH="${BACKEND_BIN_DIR}/${BINARY_NAME}"
 FRONTEND_TARGET_DIR="${RELEASE_TARGET_DIR}/frontend/dist"
 
 CUR_FRONTEND_TARGET=""
@@ -231,13 +413,13 @@ if [ -L "$FRONTEND_SYMLINK" ]; then
   CUR_FRONTEND_TARGET="$(readlink "$FRONTEND_SYMLINK")"
 fi
 
-if [ "$ACTIVE_EXEC_PATH" = "${BACKEND_BIN_DIR}/dokitool-go" ] && [ "$CUR_FRONTEND_TARGET" = "$FRONTEND_TARGET_DIR" ]; then
+if [ "$ACTIVE_EXEC_PATH" = "$BACKEND_BIN_PATH" ] && [ "$CUR_FRONTEND_TARGET" = "$FRONTEND_TARGET_DIR" ]; then
   echo "Error: target SHA ${TARGET_SHA} is already the currently active release" >&2
   exit 1
 fi
 
-if [ ! -x "${BACKEND_BIN_DIR}/dokitool-go" ]; then
-  echo "Error: backend release binary ${BACKEND_BIN_DIR}/dokitool-go is missing or not executable" >&2
+if [ ! -x "$BACKEND_BIN_PATH" ]; then
+  echo "Error: backend release binary ${BACKEND_BIN_PATH} is missing or not executable" >&2
   exit 1
 fi
 if [ ! -d "$FRONTEND_TARGET_DIR" ] || [ ! -f "${FRONTEND_TARGET_DIR}/index.html" ]; then
@@ -245,7 +427,7 @@ if [ ! -d "$FRONTEND_TARGET_DIR" ] || [ ! -f "${FRONTEND_TARGET_DIR}/index.html"
   exit 1
 fi
 
-ACTUAL_DOKITOOL_SHA256="$(sha256_file "${BACKEND_BIN_DIR}/dokitool-go")"
+ACTUAL_DOKITOOL_SHA256="$(sha256_file "$BACKEND_BIN_PATH")"
 if [ -f "${RELEASE_TARGET_DIR}/release-manifest.json" ]; then
   EXPECTED_DOKITOOL_SHA256="$(
     MANIFEST_PATH="${RELEASE_TARGET_DIR}/release-manifest.json" TARGET_SHA_ENV="$TARGET_SHA" "$PYTHON_BIN" - <<'PY'
@@ -264,15 +446,14 @@ print(sha)
 PY
   )"
   if [ "$ACTUAL_DOKITOOL_SHA256" != "$EXPECTED_DOKITOOL_SHA256" ]; then
-    echo "Error: binary SHA-256 mismatch in ${BACKEND_BIN_DIR}/dokitool-go (${ACTUAL_DOKITOOL_SHA256} != ${EXPECTED_DOKITOOL_SHA256})" >&2
+    echo "Error: binary SHA-256 mismatch in ${BACKEND_BIN_PATH} (${ACTUAL_DOKITOOL_SHA256} != ${EXPECTED_DOKITOOL_SHA256})" >&2
     exit 1
   fi
 elif [ -f "${RELEASE_TARGET_DIR}/.method-b-release" ]; then
   echo "Error: Method B release ${RELEASE_TARGET_DIR} is missing release-manifest.json" >&2
   exit 1
 else
-  # Pre-Method-B release: require an existing systemd drop-in referencing this binary and matching version output
-  if ! DROPIN_DIR_ENV="$SYSTEMD_DROPIN_DIR" BIN_PATH_ENV="${BACKEND_BIN_DIR}/dokitool-go" "$PYTHON_BIN" - <<'PY'; then
+  if ! DROPIN_DIR_ENV="$SYSTEMD_DROPIN_DIR" BIN_PATH_ENV="$BACKEND_BIN_PATH" "$PYTHON_BIN" - <<'PY'; then
 import os
 import sys
 from pathlib import Path
@@ -295,9 +476,9 @@ PY
   EXPECTED_DOKITOOL_SHA256="$ACTUAL_DOKITOOL_SHA256"
 fi
 
-VER_CHECK="$("${BACKEND_BIN_DIR}/dokitool-go" version 2>/dev/null || true)"
+VER_CHECK="$("$BACKEND_BIN_PATH" version 2>/dev/null || true)"
 if [ "$VER_CHECK" != "$TARGET_SHA" ]; then
-  echo "Error: ${BACKEND_BIN_DIR}/dokitool-go version returned '${VER_CHECK}', want '${TARGET_SHA}'" >&2
+  echo "Error: ${BACKEND_BIN_PATH} version returned '${VER_CHECK}', want '${TARGET_SHA}'" >&2
   exit 1
 fi
 
@@ -352,11 +533,15 @@ stop_and_drain_service() {
 }
 
 mkdir -p "$SYSTEMD_DROPIN_DIR"
-cat > "${DROPIN_FILE}.tmp.$$" <<EOF
-[Service]
-ExecStart=
-ExecStart=${BACKEND_BIN_DIR}/dokitool-go ${EXEC_ARGS}
-EOF
+{
+  printf '[Service]\n'
+  printf 'ExecStart=\n'
+  printf 'ExecStart=%s %s\n' "$BACKEND_BIN_PATH" "$EFFECTIVE_EXEC_ARGS"
+  if [ "$PRESERVE_SIGHUP_RELOAD" = "1" ]; then
+    printf 'ExecReload=\n'
+    printf 'ExecReload=/bin/kill -HUP $MAINPID\n'
+  fi
+} > "${DROPIN_FILE}.tmp.$$"
 chmod 0644 "${DROPIN_FILE}.tmp.$$"
 mv -f "${DROPIN_FILE}.tmp.$$" "$DROPIN_FILE"
 
@@ -369,15 +554,15 @@ atomic_symlink "$FRONTEND_TARGET_DIR" "$FRONTEND_SYMLINK"
 touch "$RELEASE_TARGET_DIR" "$FRONTEND_TARGET_DIR"
 
 # ---------------------------------------------------------------------------
-# Post-Switch Smoke Checks (Same R2 Coverage as deploy.sh)
+# Post-Switch Smoke Checks
 # ---------------------------------------------------------------------------
-VER_OUT="$("${BACKEND_BIN_DIR}/dokitool-go" version 2>/dev/null || true)"
+VER_OUT="$("$BACKEND_BIN_PATH" version 2>/dev/null || true)"
 if [ "$VER_OUT" != "$TARGET_SHA" ]; then
-  echo "Error: rollback smoke check failed: dokitool-go version=${VER_OUT}, want ${TARGET_SHA}" >&2
+  echo "Error: rollback smoke check failed: ${BINARY_NAME} version=${VER_OUT}, want ${TARGET_SHA}" >&2
   exit 1
 fi
 
-INSTALLED_SHA="$(sha256_file "${BACKEND_BIN_DIR}/dokitool-go")"
+INSTALLED_SHA="$(sha256_file "$BACKEND_BIN_PATH")"
 if [ "$INSTALLED_SHA" != "$EXPECTED_DOKITOOL_SHA256" ]; then
   echo "Error: rollback smoke check failed: binary SHA-256=${INSTALLED_SHA}, want ${EXPECTED_DOKITOOL_SHA256}" >&2
   exit 1
@@ -387,6 +572,31 @@ if ! "$SYSTEMCTL_BIN" is-active --quiet "$SERVICE_NAME"; then
   echo "Error: rollback smoke check failed: ${SERVICE_NAME} is not active" >&2
   exit 1
 fi
+
+POST_EXEC="$("$SYSTEMCTL_BIN" show -p ExecStart "$SERVICE_NAME" 2>/dev/null || true)"
+POST_EXEC_ENV="$POST_EXEC" WANT_BIN_ENV="$BACKEND_BIN_PATH" WANT_ARGS_ENV="$EFFECTIVE_EXEC_ARGS" "$PYTHON_BIN" - <<'PY'
+import os
+import re
+import sys
+
+raw = os.environ["POST_EXEC_ENV"].strip()
+want_bin = os.environ["WANT_BIN_ENV"].strip()
+want_args = os.environ["WANT_ARGS_ENV"].strip()
+
+m = re.search(r"argv\[\]=([^\s;]+)(?:\s+([^;]*?))?\s*;", raw)
+if m:
+    got_bin = m.group(1).strip()
+    got_args = (m.group(2) or "").strip()
+else:
+    val = raw[len("ExecStart="):].strip() if raw.startswith("ExecStart=") else raw
+    parts = val.split(None, 1)
+    got_bin = parts[0] if parts else ""
+    got_args = parts[1].strip() if len(parts) > 1 else ""
+
+if got_bin != want_bin or got_args != want_args:
+    print(f"Error: rollback post-switch ExecStart mismatch (got '{got_bin} {got_args}', want '{want_bin} {want_args}')", file=sys.stderr)
+    sys.exit(1)
+PY
 
 LOCAL_RESP=""
 for _ in $(seq 1 25); do

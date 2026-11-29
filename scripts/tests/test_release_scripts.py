@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+"""Offline contract tests for ops/release/deploy.sh and ops/release/rollback.sh.
+
+Verifies manifest-first SLSA v1 verification, SemVer tag (--release v0.1.0) &
+SHA resolution, fail-closed drop-in shadowing protection, EXEC_ARGS=inherit &
+SIGHUP ExecReload preservation, automatic rollback on smoke failure, and
+tag-based rollback without touching any host system or external network.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+DEPLOY_SCRIPT = ROOT / "ops" / "release" / "deploy.sh"
+ROLLBACK_SCRIPT = ROOT / "ops" / "release" / "rollback.sh"
+
+OLD_SHA = "1" * 40
+NEW_SHA = "2" * 40
+ACTIVE_FLAGS = (
+    "serve -listen 127.0.0.1:19963 -xhs-page-transport chrome131 "
+    "-client-identity caddy -x-tombstone-fallback=fxtwitter "
+    "-shared-browser-profile chrome131"
+)
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _write_exec(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _make_fake_binary(sha: str) -> bytes:
+    return f"#!/usr/bin/env bash\nif [ \"${{1:-}}\" = \"version\" ]; then echo '{sha}'; exit 0; fi\nexit 0\n".encode("utf-8")
+
+
+def _make_frontend_tar(files: dict[str, bytes]) -> tuple[bytes, dict[str, str]]:
+    buf = io.BytesIO()
+    dist_hashes: dict[str, str] = {}
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for rel in sorted(files):
+            raw = files[rel]
+            dist_hashes[rel] = _sha256_bytes(raw)
+            info = tarfile.TarInfo(name=rel)
+            info.size = len(raw)
+            info.mode = 0o644
+            tf.addfile(info, io.BytesIO(raw))
+    return buf.getvalue(), dist_hashes
+
+
+class ReleaseScriptsContractTests(unittest.TestCase):
+    def _setup_sandbox(
+        self,
+        tmp: Path,
+        *,
+        exec_args_conf: str = "inherit",
+        dropin_filename: str = "zz-release-exec.conf",
+        binary_name: str = "dokitool",
+        fail_smoke: bool = False,
+        extra_dropins: dict[str, str] | None = None,
+    ) -> dict[str, Path | dict[str, str]]:
+        releases_root = tmp / "releases"
+        dropin_dir = tmp / "systemd" / "dokitool-go.service.d"
+        bin_dir = tmp / "mockbin"
+        artifacts_dir = tmp / "artifacts"
+        state_dir = tmp / "state"
+        for d in (releases_root, dropin_dir, bin_dir, artifacts_dir, state_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        # Install existing active release (OLD_SHA)
+        old_dir = releases_root / OLD_SHA
+        old_bin = old_dir / "bin" / binary_name
+        old_bin_bytes = _make_fake_binary(OLD_SHA)
+        old_bin.parent.mkdir(parents=True, exist_ok=True)
+        old_bin.write_bytes(old_bin_bytes)
+        old_bin.chmod(0o755)
+        old_fe = old_dir / "frontend" / "dist"
+        (old_fe / "assets").mkdir(parents=True, exist_ok=True)
+        (old_fe / "index.html").write_text('<script src="/assets/old-chunk.js"></script>', encoding="utf-8")
+        (old_fe / "assets" / "old-chunk.js").write_text("console.log('old');", encoding="utf-8")
+        (old_dir / "release-manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "release_tag": "build-1111111",
+                    "source_sha": OLD_SHA,
+                    "artifacts": {"dokitool": {"sha256": _sha256_bytes(old_bin_bytes)}},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        frontend_symlink = tmp / "current-frontend"
+        frontend_symlink.symlink_to(old_fe)
+
+        # Active drop-in pointing to OLD_SHA
+        active_dropin = dropin_dir / "a33-transport-exp.conf"
+        active_dropin.write_text(
+            f"[Service]\nExecStart=\nExecStart={old_bin} {ACTIVE_FLAGS}\n"
+            "ExecReload=\nExecReload=/bin/kill -HUP $MAINPID\n",
+            encoding="utf-8",
+        )
+        for name, body in (extra_dropins or {}).items():
+            (dropin_dir / name).write_text(body, encoding="utf-8")
+
+        # Build target release artifacts (v0.1.0 -> NEW_SHA)
+        new_bin_bytes = _make_fake_binary(NEW_SHA)
+        sh_bin_bytes = _make_fake_binary(NEW_SHA)
+        tar_bytes, dist_hashes = _make_frontend_tar(
+            {
+                "index.html": b'<script src="/assets/new-chunk.js"></script>',
+                "assets/new-chunk.js": b"console.log('new');",
+            }
+        )
+        (artifacts_dir / "dokitool").write_bytes(new_bin_bytes)
+        (artifacts_dir / "shanghai-resolver").write_bytes(sh_bin_bytes)
+        (artifacts_dir / "frontend-dist.tar.gz").write_bytes(tar_bytes)
+        manifest = {
+            "schema_version": "1.0",
+            "product_version": "0.1.0",
+            "release_channel": "stable",
+            "source_ref": "refs/heads/main",
+            "source_sha": NEW_SHA,
+            "source_tree": "3" * 40,
+            "release_tag": "v0.1.0",
+            "artifacts": {
+                "dokitool": {"sha256": _sha256_bytes(new_bin_bytes), "size_bytes": len(new_bin_bytes)},
+                "shanghai-resolver": {"sha256": _sha256_bytes(sh_bin_bytes), "size_bytes": len(sh_bin_bytes)},
+                "frontend-dist.tar.gz": {"sha256": _sha256_bytes(tar_bytes), "size_bytes": len(tar_bytes)},
+            },
+            "frontend_dist_files": dist_hashes,
+        }
+        (artifacts_dir / "release-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        # Write /etc/dokitool/release.conf (0644)
+        conf_path = tmp / "release.conf"
+        conf_path.write_text(
+            f"RELEASES_ROOT={releases_root}\n"
+            f"FRONTEND_SYMLINK={frontend_symlink}\n"
+            f"EXEC_ARGS={exec_args_conf}\n"
+            f"LOCAL_API_URL=http://127.0.0.1:19963\n"
+            f"PUBLIC_SITE_URL=https://snap.example.com\n"
+            f"DROPIN_FILENAME={dropin_filename}\n"
+            f"BINARY_NAME={binary_name}\n"
+            f"EXPECTED_PLATFORMS=16\n",
+            encoding="utf-8",
+        )
+        conf_path.chmod(0o644)
+
+        # Mock gh (records verify calls and copies staged artifacts)
+        gh_log = state_dir / "gh.log"
+        _write_exec(
+            bin_dir / "gh",
+            f"""#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "{gh_log}"
+if [ "${{1:-}}" = "release" ] && [ "${{2:-}}" = "download" ]; then
+  out_dir=""
+  patterns=()
+  shift 3
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dir) out_dir="$2"; shift 2 ;;
+      --pattern) patterns+=("$2"); shift 2 ;;
+      --repo) shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  for p in "${{patterns[@]}}"; do
+    cp "{artifacts_dir}/$p" "$out_dir/$p"
+  done
+  exit 0
+fi
+if [ "${{1:-}}" = "attestation" ] && [ "${{2:-}}" = "verify" ]; then
+  test -s "$3"
+  exit 0
+fi
+exit 1
+""",
+        )
+
+        # Mock systemctl that genuinely resolves the highest lexicographical ExecStart/ExecReload drop-in!
+        _write_exec(
+            bin_dir / "systemctl",
+            f"""#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+
+dropin_dir = Path({str(dropin_dir)!r})
+args = sys.argv[1:]
+if not args:
+    sys.exit(0)
+cmd = args[0]
+if cmd in ("daemon-reload", "stop", "start"):
+    sys.exit(0)
+if cmd == "is-active":
+    sys.exit(0)
+if cmd == "show":
+    prop = ""
+    value_only = "--value" in args
+    for i, tok in enumerate(args):
+        if tok == "-p" and i + 1 < len(args):
+            prop = args[i + 1]
+    if prop == "MainPID":
+        print("0")
+        sys.exit(0)
+    exec_start = ""
+    exec_reload = ""
+    for conf in sorted(dropin_dir.glob("*.conf"), key=lambda p: p.name.encode("utf-8")):
+        in_service = False
+        for raw in conf.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                in_service = line.lower() == "[service]"
+                continue
+            if not in_service:
+                continue
+            if line.startswith("ExecStart="):
+                val = line[len("ExecStart="):].strip()
+                if val:
+                    exec_start = val
+            elif line.startswith("ExecReload="):
+                val = line[len("ExecReload="):].strip()
+                if val:
+                    exec_reload = val
+    if prop == "ExecStart":
+        print("ExecStart={{ path=/bin/dokitool ; argv[]=" + exec_start + " ; }}")
+    elif prop == "ExecReload":
+        print("ExecReload={{ path=/bin/kill ; argv[]=" + exec_reload + " ; }}" if exec_reload else "")
+    sys.exit(0)
+sys.exit(0)
+""",
+        )
+
+        # Mock curl serving /api/platforms, /, and symlinked frontend files
+        _write_exec(
+            bin_dir / "curl",
+            f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+fail_smoke = {fail_smoke!r}
+symlink = Path({str(frontend_symlink)!r})
+url = sys.argv[-1]
+if "/api/platforms" in url:
+    if fail_smoke and "snap.example.com" in url:
+        sys.exit(22)
+    print(json.dumps({{"code": "OK", "data": {{"platforms": [{{"id": f"p{{i}}"}} for i in range(16)]}}}}))
+    sys.exit(0)
+if url.endswith("/"):
+    print((symlink / "index.html").read_text(encoding="utf-8"))
+    sys.exit(0)
+if "/assets/" in url:
+    rel = "assets/" + url.split("/assets/", 1)[1]
+    target = symlink / rel
+    if not target.is_file():
+        sys.exit(22)
+    sys.exit(0)
+sys.exit(22)
+""",
+        )
+
+        # Provide portable flock shim only when host lacks util-linux flock (e.g. macOS)
+        if shutil.which("flock") is None:
+            _write_exec(bin_dir / "flock", "#!/usr/bin/env bash\nexit 0\n")
+
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        env["DOKITOOL_RELEASE_CONF"] = str(conf_path)
+        env["DOKITOOL_SYSTEMD_DROPIN_DIR"] = str(dropin_dir)
+        env["DOKITOOL_GH_BIN"] = str(bin_dir / "gh")
+        env["DOKITOOL_SYSTEMCTL_BIN"] = str(bin_dir / "systemctl")
+        env["DOKITOOL_CURL_BIN"] = str(bin_dir / "curl")
+        env["DOKITOOL_PYTHON_BIN"] = sys.executable
+
+        return {
+            "env": env,
+            "releases_root": releases_root,
+            "dropin_dir": dropin_dir,
+            "frontend_symlink": frontend_symlink,
+            "gh_log": gh_log,
+            "old_fe": old_fe,
+        }
+
+    def test_deploy_semver_release_inherits_flags_and_rollback_by_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            sb = self._setup_sandbox(Path(raw_tmp), exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+            proc = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+
+            # Verify manifest-first SLSA attestation verified all 4 artifacts with refs/heads/main
+            gh_lines = sb["gh_log"].read_text(encoding="utf-8").splitlines()  # type: ignore[union-attr]
+            verify_lines = [ln for ln in gh_lines if ln.startswith("attestation verify ")]
+            self.assertEqual(len(verify_lines), 4)
+            self.assertIn("release-manifest.json", verify_lines[0])
+            for ln in verify_lines:
+                self.assertIn("--source-ref refs/heads/main", ln)
+
+            # Verify generated drop-in preserved ALL active flags (including -shared-browser-profile chrome131) & SIGHUP
+            dropin_text = (sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8")  # type: ignore[operator]
+            self.assertIn(f"/{NEW_SHA}/bin/dokitool {ACTIVE_FLAGS}", dropin_text)
+            self.assertIn("ExecReload=/bin/kill -HUP $MAINPID", dropin_text)
+
+            # Verify previous hashed frontend chunk was preserved alongside new chunk
+            fe_link: Path = sb["frontend_symlink"]  # type: ignore[assignment]
+            self.assertEqual(fe_link.resolve(), (sb["releases_root"] / NEW_SHA / "frontend" / "dist").resolve())  # type: ignore[operator]
+            self.assertTrue((fe_link / "assets" / "old-chunk.js").is_file())
+            self.assertTrue((fe_link / "assets" / "new-chunk.js").is_file())
+
+            # Roll back to previous release using --release build-1111111
+            rb = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), "--release", "build-1111111"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rb.returncode, 0, msg=f"stdout:\n{rb.stdout}\nstderr:\n{rb.stderr}")
+            self.assertEqual(fe_link.resolve(), sb["old_fe"].resolve())  # type: ignore[union-attr]
+            # Rollback also retains new-chunk.js in previous release so open tabs never 404
+            self.assertTrue((fe_link / "assets" / "new-chunk.js").is_file())
+            rb_dropin = (sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8")  # type: ignore[operator]
+            self.assertIn(f"/{OLD_SHA}/bin/dokitool {ACTIVE_FLAGS}", rb_dropin)
+            self.assertIn("ExecReload=/bin/kill -HUP $MAINPID", rb_dropin)
+
+    def test_deploy_refuses_higher_precedence_shadowing_dropin(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            # 90-release-exec.conf sorts BEFORE a33-transport-exp.conf ('9' < 'a') -> MUST fail closed!
+            sb = self._setup_sandbox(Path(raw_tmp), exec_args_conf="inherit", dropin_filename="90-release-exec.conf")
+            proc = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("a33-transport-exp.conf", proc.stderr)
+            self.assertFalse((sb["releases_root"] / NEW_SHA).exists())  # type: ignore[operator]
+
+    def test_deploy_refuses_explicit_exec_args_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            stale_args = "serve -listen 127.0.0.1:19963 -xhs-page-transport chrome131 -client-identity caddy"
+            sb = self._setup_sandbox(Path(raw_tmp), exec_args_conf=stale_args, dropin_filename="zz-release-exec.conf")
+            proc = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("do not match EXEC_ARGS", proc.stderr)
+
+    def test_deploy_auto_rolls_back_on_smoke_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            sb = self._setup_sandbox(
+                Path(raw_tmp),
+                exec_args_conf="inherit",
+                dropin_filename="zz-release-exec.conf",
+                fail_smoke=True,
+            )
+            proc = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("automatic rollback", proc.stderr)
+            # Symlink restored to old release, failed drop-in & release dir removed
+            self.assertEqual(sb["frontend_symlink"].resolve(), sb["old_fe"].resolve())  # type: ignore[union-attr]
+            self.assertFalse((sb["dropin_dir"] / "zz-release-exec.conf").exists())  # type: ignore[operator]
+            self.assertFalse((sb["releases_root"] / NEW_SHA).exists())  # type: ignore[operator]
+
+
+if __name__ == "__main__":
+    unittest.main()

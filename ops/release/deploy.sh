@@ -1,54 +1,143 @@
 #!/usr/bin/env bash
-# Method B Production Release Deployment Script
-# Usage: ops/release/deploy.sh <40-char-commit-sha>
+# SLSA-Verified Production Release Deployment Script
+# Usage:
+#   ops/release/deploy.sh --release <tag> [--sha <40-char-commit-sha>]
+#   ops/release/deploy.sh <vX.Y.Z | vX.Y.Z-rc.N | build-<7hex> | 40-char-commit-sha>
 #
 # Security & Operational Invariants:
-# - Accepts ONLY a full 40-character hexadecimal commit SHA (no branch names or 'latest').
+# - Accepts ONLY an explicit SemVer/candidate release tag or exact 40-character lowercase hex SHA
+#   (never branch names or floating 'latest').
 # - Reads explicit paths, arguments, and URLs from /etc/dokitool/release.conf (0644, root-owned, no secrets)
-#   with zero fallback defaults in the script.
+#   with strict key allowlisting and zero credential handling.
 # - Acquires an exclusive flock shared with ops/release/rollback.sh to prevent concurrent release operations.
-# - Compares active systemd ExecStart arguments against EXEC_ARGS before making any changes.
-# - Refuses to overwrite the currently active release SHA or any already-existing ${RELEASES_ROOT}/${TARGET_SHA} directory.
-# - Verifies all 4 artifacts via gh attestation verify (--signer-workflow and --source-ref refs/heads/main),
-#   then verifies all 3 artifact SHA-256 digests against release-manifest.json, then inspects all tar archive
-#   members (rejecting symlinks/hardlinks/devices, absolute paths, and '..') BEFORE extracting with
-#   --no-same-owner --no-same-permissions.
-# - Never reads, prints, or writes secret/token values or environment files.
+# - Fail-closed drop-in precedence guard: refuses to deploy if any *.conf drop-in sorting lexicographically
+#   after DROPIN_FILE defines ExecStart= (prevents silent shadowing by higher-numbered experimental drop-ins).
+# - Production config inheritance: either strictly enforces EXEC_ARGS == active systemd ExecStart args,
+#   or (when EXEC_ARGS=inherit) validates and inherits the active runtime flags & SIGHUP ExecReload verbatim.
+# - Manifest-first SLSA v1 verification: verifies release-manifest.json via gh attestation verify
+#   (--signer-workflow and --source-ref refs/heads/main) BEFORE trusting source_sha or artifact digests,
+#   verifies all remaining release artifacts via gh attestation verify + SHA-256 + size, and audits all tar
+#   archive members (rejecting symlinks/hardlinks/devices, absolute paths, and '..') BEFORE extraction.
+# - Refuses to overwrite the currently active release SHA or any already-existing ${RELEASES_ROOT}/${TARGET_SHA}.
 # - Preserves previous hashed frontend assets (/assets/*) across releases and never unregisters Service Workers.
-# - Verifies binary version/SHA-256, systemd active state, local listener, public /api/platforms,
-#   public homepage + all referenced assets/*, and preserved previous-release hashed chunk;
-#   automatically rolls back 90-release-exec.conf and FRONTEND_SYMLINK on any failure.
-# - Only prunes directories containing .method-b-release that are not referenced by any systemd drop-in or FRONTEND_SYMLINK.
+# - Verifies post-switch ExecStart (binary path + inherited args), binary version/SHA-256, systemd active state,
+#   local listener, public /api/platforms, public homepage + referenced assets/*, and preserved previous chunk;
+#   automatically rolls back DROPIN_FILE and FRONTEND_SYMLINK on any failure.
+# - Only prunes directories containing .method-b-release that are not referenced by any drop-in or FRONTEND_SYMLINK.
 
 set -euo pipefail
 umask 022
 
-if [ "$#" -ne 1 ]; then
-  echo "Usage: $0 <40-char-commit-sha>" >&2
+usage() {
+  echo "Usage: $0 [--release <tag>] [--sha <40-char-commit-sha>] | <release-tag | 40-char-commit-sha>" >&2
+  exit 2
+}
+
+is_valid_sha() {
+  [[ "$1" =~ ^[0-9a-f]{40}$ ]]
+}
+
+is_valid_release_tag() {
+  [[ "$1" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(rc|beta|alpha)\.[1-9][0-9]*)?$ ]] || \
+  [[ "$1" =~ ^build-[0-9a-f]{7}$ ]]
+}
+
+CLI_RELEASE_TAG=""
+CLI_SHA=""
+POSITIONAL=()
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --release)
+      [ "$#" -ge 2 ] || usage
+      CLI_RELEASE_TAG="$2"
+      shift 2
+      ;;
+    --release=*)
+      CLI_RELEASE_TAG="${1#--release=}"
+      shift
+      ;;
+    --sha)
+      [ "$#" -ge 2 ] || usage
+      CLI_SHA="$2"
+      shift 2
+      ;;
+    --sha=*)
+      CLI_SHA="${1#--sha=}"
+      shift
+      ;;
+    -h|--help)
+      usage
+      ;;
+    -*)
+      echo "Error: unknown option '$1'" >&2
+      usage
+      ;;
+    *)
+      POSITIONAL+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [ "${#POSITIONAL[@]}" -gt 1 ]; then
+  usage
+fi
+
+if [ "${#POSITIONAL[@]}" -eq 1 ]; then
+  ARG="${POSITIONAL[0]}"
+  if is_valid_sha "$ARG"; then
+    if [ -n "$CLI_SHA" ] && [ "$CLI_SHA" != "$ARG" ]; then
+      echo "Error: conflicting SHA arguments ('$CLI_SHA' vs '$ARG')" >&2
+      exit 2
+    fi
+    CLI_SHA="$ARG"
+  elif is_valid_release_tag "$ARG"; then
+    if [ -n "$CLI_RELEASE_TAG" ] && [ "$CLI_RELEASE_TAG" != "$ARG" ]; then
+      echo "Error: conflicting release tag arguments ('$CLI_RELEASE_TAG' vs '$ARG')" >&2
+      exit 2
+    fi
+    CLI_RELEASE_TAG="$ARG"
+  else
+    echo "Error: target argument must be an exact 40-char lowercase hex SHA or valid release tag vX.Y.Z[-rc.N] / build-<7hex> (got: '$ARG')" >&2
+    exit 2
+  fi
+fi
+
+if [ -z "$CLI_RELEASE_TAG" ] && [ -z "$CLI_SHA" ]; then
+  usage
+fi
+
+if [ -n "$CLI_SHA" ] && ! is_valid_sha "$CLI_SHA"; then
+  echo "Error: --sha must be an exact 40-character lowercase hexadecimal commit SHA (got: '$CLI_SHA')" >&2
   exit 2
 fi
 
-TARGET_SHA="$1"
-if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-  echo "Error: target argument must be an exact 40-character lowercase hexadecimal commit SHA (got: '$TARGET_SHA')" >&2
+if [ -n "$CLI_RELEASE_TAG" ] && ! is_valid_release_tag "$CLI_RELEASE_TAG"; then
+  echo "Error: --release must match vX.Y.Z, vX.Y.Z-(rc|beta|alpha).N, or build-<7hex> (got: '$CLI_RELEASE_TAG')" >&2
   exit 2
 fi
 
-SHORT_SHA="${TARGET_SHA:0:7}"
 REPO="${DOKITOOL_GITHUB_REPO:-Daiobs/DokiTool-Go}"
-RELEASE_TAG="${DOKITOOL_RELEASE_TAG:-build-${SHORT_SHA}}"
 SIGNER_WORKFLOW="${DOKITOOL_SIGNER_WORKFLOW:-${REPO}/.github/workflows/release-build.yml}"
 SOURCE_REF="${DOKITOOL_SOURCE_REF:-refs/heads/main}"
+
+if [ -n "$CLI_RELEASE_TAG" ]; then
+  RELEASE_TAG="$CLI_RELEASE_TAG"
+elif [ -n "${DOKITOOL_RELEASE_TAG:-}" ]; then
+  RELEASE_TAG="$DOKITOOL_RELEASE_TAG"
+  if ! is_valid_release_tag "$RELEASE_TAG"; then
+    echo "Error: DOKITOOL_RELEASE_TAG '${RELEASE_TAG}' is not a valid release tag" >&2
+    exit 2
+  fi
+else
+  RELEASE_TAG="build-${CLI_SHA:0:7}"
+fi
 
 RELEASE_CONF="${DOKITOOL_RELEASE_CONF:-/etc/dokitool/release.conf}"
 SERVICE_NAME="${DOKITOOL_SERVICE_NAME:-dokitool-go.service}"
 SYSTEMD_DROPIN_DIR="${DOKITOOL_SYSTEMD_DROPIN_DIR:-/etc/systemd/system/${SERVICE_NAME}.d}"
-DROPIN_FILE="${SYSTEMD_DROPIN_DIR}/${DOKITOOL_DROPIN_FILENAME:-90-release-exec.conf}"
 
-# Compatibility minimum smoke floor (9 legacy core platforms); production runs 14 core platforms
-# and should pass DOKITOOL_EXPECTED_PLATFORMS (or DOKITOOL_MIN_PLATFORMS=14) in release.conf.
-MIN_PLATFORMS="${DOKITOOL_MIN_PLATFORMS:-9}"
-EXPECTED_PLATFORMS="${DOKITOOL_EXPECTED_PLATFORMS:-}"
 KEEP_RELEASES="${DOKITOOL_KEEP_RELEASES:-5}"
 STOP_TIMEOUT_SEC="${DOKITOOL_STOP_TIMEOUT_SEC:-315}"
 
@@ -108,10 +197,11 @@ PY
 }
 
 # ---------------------------------------------------------------------------
-# Phase 0: Load & Validate /etc/dokitool/release.conf and Active Service State
+# Phase 0: Load & Validate /etc/dokitool/release.conf, Drop-in Order, and Active Service State
 # ---------------------------------------------------------------------------
 RELEASE_CONF_ENV="$RELEASE_CONF" "$PYTHON_BIN" - <<'PY'
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -139,6 +229,14 @@ required_keys = {
     "LOCAL_API_URL",
     "PUBLIC_SITE_URL",
 }
+optional_keys = {
+    "DROPIN_FILENAME",
+    "BINARY_NAME",
+    "EXPECTED_PLATFORMS",
+    "MIN_PLATFORMS",
+}
+allowed_keys = required_keys | optional_keys
+
 found = {}
 for lineno, raw_line in enumerate(conf_path.read_text(encoding="utf-8").splitlines(), start=1):
     line = raw_line.strip()
@@ -150,7 +248,7 @@ for lineno, raw_line in enumerate(conf_path.read_text(encoding="utf-8").splitlin
     k, v = line.split("=", 1)
     k = k.strip()
     v = v.strip()
-    if k not in required_keys:
+    if k not in allowed_keys:
         print(f"Error: unsupported or disallowed key '{k}' in {conf_path}", file=sys.stderr)
         sys.exit(1)
     found[k] = v
@@ -159,6 +257,22 @@ missing = sorted(k for k in required_keys if not found.get(k))
 if missing:
     print(f"Error: missing required keys in {conf_path}: {', '.join(missing)}", file=sys.stderr)
     sys.exit(1)
+
+if "DROPIN_FILENAME" in found:
+    if not re.fullmatch(r"[A-Za-z0-9._-]+\.conf", found["DROPIN_FILENAME"]):
+        print(f"Error: invalid DROPIN_FILENAME '{found['DROPIN_FILENAME']}' in {conf_path}", file=sys.stderr)
+        sys.exit(1)
+
+if "BINARY_NAME" in found:
+    if found["BINARY_NAME"] not in ("dokitool", "dokitool-go"):
+        print(f"Error: invalid BINARY_NAME '{found['BINARY_NAME']}' in {conf_path} (allowed: dokitool, dokitool-go)", file=sys.stderr)
+        sys.exit(1)
+
+for int_key in ("EXPECTED_PLATFORMS", "MIN_PLATFORMS"):
+    if int_key in found and found[int_key]:
+        if not re.fullmatch(r"[1-9][0-9]*", found[int_key]):
+            print(f"Error: {int_key} must be a positive integer in {conf_path}", file=sys.stderr)
+            sys.exit(1)
 PY
 
 RELEASES_ROOT=""
@@ -166,6 +280,10 @@ FRONTEND_SYMLINK=""
 EXEC_ARGS=""
 LOCAL_API_URL=""
 PUBLIC_SITE_URL=""
+CONF_DROPIN_FILENAME=""
+CONF_BINARY_NAME=""
+CONF_EXPECTED_PLATFORMS=""
+CONF_MIN_PLATFORMS=""
 while IFS= read -r line || [ -n "$line" ]; do
   line="${line#"${line%%[![:space:]]*}"}"
   case "$line" in
@@ -182,8 +300,30 @@ while IFS= read -r line || [ -n "$line" ]; do
     EXEC_ARGS) EXEC_ARGS="$val" ;;
     LOCAL_API_URL) LOCAL_API_URL="$val" ;;
     PUBLIC_SITE_URL) PUBLIC_SITE_URL="$val" ;;
+    DROPIN_FILENAME) CONF_DROPIN_FILENAME="$val" ;;
+    BINARY_NAME) CONF_BINARY_NAME="$val" ;;
+    EXPECTED_PLATFORMS) CONF_EXPECTED_PLATFORMS="$val" ;;
+    MIN_PLATFORMS) CONF_MIN_PLATFORMS="$val" ;;
   esac
 done < "$RELEASE_CONF"
+
+DROPIN_FILENAME="${DOKITOOL_DROPIN_FILENAME:-${CONF_DROPIN_FILENAME:-90-release-exec.conf}}"
+if [[ ! "$DROPIN_FILENAME" =~ ^[A-Za-z0-9._-]+\.conf$ ]]; then
+  echo "Error: invalid drop-in filename '${DROPIN_FILENAME}'" >&2
+  exit 2
+fi
+DROPIN_FILE="${SYSTEMD_DROPIN_DIR}/${DROPIN_FILENAME}"
+
+BINARY_NAME="${DOKITOOL_BINARY_NAME:-${CONF_BINARY_NAME:-dokitool-go}}"
+if [ "$BINARY_NAME" != "dokitool" ] && [ "$BINARY_NAME" != "dokitool-go" ]; then
+  echo "Error: invalid BINARY_NAME '${BINARY_NAME}' (allowed: dokitool, dokitool-go)" >&2
+  exit 2
+fi
+
+# Compatibility minimum smoke floor (9 legacy core platforms); production runs 16 core platforms
+# and should configure EXPECTED_PLATFORMS=16 (or DOKITOOL_EXPECTED_PLATFORMS=16) in release.conf.
+MIN_PLATFORMS="${DOKITOOL_MIN_PLATFORMS:-${CONF_MIN_PLATFORMS:-9}}"
+EXPECTED_PLATFORMS="${DOKITOOL_EXPECTED_PLATFORMS:-${CONF_EXPECTED_PLATFORMS:-}}"
 
 LOCK_FILE="${DOKITOOL_LOCK_FILE:-${RELEASES_ROOT}/.release.lock}"
 mkdir -p "$(dirname "$LOCK_FILE")"
@@ -193,19 +333,69 @@ if ! flock -n 9; then
   exit 1
 fi
 
+# Fail-closed guard against higher-precedence ExecStart drop-ins silently shadowing DROPIN_FILE.
+DROPIN_DIR_ENV="$SYSTEMD_DROPIN_DIR" TARGET_DROPIN_ENV="$DROPIN_FILENAME" "$PYTHON_BIN" - <<'PY'
+import os
+import sys
+from pathlib import Path
+
+dropin_dir = Path(os.environ["DROPIN_DIR_ENV"])
+target_name = os.environ["TARGET_DROPIN_ENV"]
+if not dropin_dir.is_dir():
+    sys.exit(0)
+
+shadowing = []
+for conf in sorted(dropin_dir.glob("*.conf"), key=lambda p: p.name.encode("utf-8")):
+    if conf.name.encode("utf-8") <= target_name.encode("utf-8"):
+        continue
+    try:
+        lines = conf.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        continue
+    in_service = False
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_service = line.lower() == "[service]"
+            continue
+        if in_service and line.startswith("ExecStart="):
+            val = line[len("ExecStart="):].strip()
+            if val:
+                shadowing.append(conf.name)
+                break
+
+if shadowing:
+    joined = ", ".join(shadowing)
+    print(
+        f"Error: higher-precedence systemd drop-in(s) define ExecStart= and would silently shadow "
+        f"'{target_name}': {joined}. Update DROPIN_FILENAME (e.g. zz-release-exec.conf) or retire "
+        f"the conflicting ExecStart drop-in(s) before deploying.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+
 RAW_EXEC_START="$("$SYSTEMCTL_BIN" show -p ExecStart "$SERVICE_NAME" 2>/dev/null || true)"
 if [ -z "$RAW_EXEC_START" ]; then
   echo "Error: unable to read ExecStart from systemctl show -p ExecStart ${SERVICE_NAME}" >&2
   exit 1
 fi
+RAW_EXEC_RELOAD="$("$SYSTEMCTL_BIN" show -p ExecReload "$SERVICE_NAME" 2>/dev/null || true)"
 
-ACTIVE_EXEC_PATH="$(
-  RAW_EXEC_ENV="$RAW_EXEC_START" EXPECTED_ARGS_ENV="$EXEC_ARGS" CONF_PATH_ENV="$RELEASE_CONF" "$PYTHON_BIN" - <<'PY'
+ACTIVE_INFO="$(
+  RAW_EXEC_ENV="$RAW_EXEC_START" \
+  RAW_RELOAD_ENV="$RAW_EXEC_RELOAD" \
+  EXPECTED_ARGS_ENV="$EXEC_ARGS" \
+  CONF_PATH_ENV="$RELEASE_CONF" \
+  "$PYTHON_BIN" - <<'PY'
 import os
 import re
 import sys
 
 raw = os.environ["RAW_EXEC_ENV"].strip()
+raw_reload = os.environ["RAW_RELOAD_ENV"].strip()
 expected_args = os.environ["EXPECTED_ARGS_ENV"].strip()
 conf_path = os.environ["CONF_PATH_ENV"]
 
@@ -225,18 +415,97 @@ if not exec_path:
     print(f"Error: could not parse active binary path from systemctl ExecStart: {raw}", file=sys.stderr)
     sys.exit(1)
 
-if exec_args != expected_args:
-    print(f"Error: active systemd ExecStart arguments do not match EXEC_ARGS in {conf_path}:", file=sys.stderr)
-    print(f"  - active (systemctl): {exec_args}", file=sys.stderr)
-    print(f"  + release.conf:       {expected_args}", file=sys.stderr)
-    sys.exit(1)
+if expected_args == "inherit":
+    if not (exec_args == "serve" or exec_args.startswith("serve ")):
+        print(
+            f"Error: EXEC_ARGS=inherit requires active ExecStart arguments to start with 'serve' (got: '{exec_args}')",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in exec_args) or any(tok in exec_args for tok in (";", chr(96), chr(36) + chr(40), "|", "&", "<", ">")):
+        print(f"Error: refusing to inherit unsafe characters in active ExecStart arguments: {exec_args!r}", file=sys.stderr)
+        sys.exit(1)
+    effective_args = exec_args
+else:
+    if exec_args != expected_args:
+        print(f"Error: active systemd ExecStart arguments do not match EXEC_ARGS in {conf_path}:", file=sys.stderr)
+        print(f"  - active (systemctl): {exec_args}", file=sys.stderr)
+        print(f"  + release.conf:       {expected_args}", file=sys.stderr)
+        print("Hint: update EXEC_ARGS in release.conf (or set EXEC_ARGS=inherit) so active flags are preserved.", file=sys.stderr)
+        sys.exit(1)
+    effective_args = expected_args
 
+preserve_sighup = "1" if ("-HUP" in raw_reload or "SIGHUP" in raw_reload) else "0"
 print(exec_path)
+print(effective_args)
+print(preserve_sighup)
+PY
+)"
+ACTIVE_EXEC_PATH="$(printf '%s\n' "$ACTIVE_INFO" | sed -n '1p')"
+EFFECTIVE_EXEC_ARGS="$(printf '%s\n' "$ACTIVE_INFO" | sed -n '2p')"
+PRESERVE_SIGHUP_RELOAD="$(printf '%s\n' "$ACTIVE_INFO" | sed -n '3p')"
+
+if [ "$EXEC_ARGS" = "inherit" ]; then
+  log "Inherited active ExecStart flags from ${SERVICE_NAME}: ${EFFECTIVE_EXEC_ARGS}"
+fi
+
+# ---------------------------------------------------------------------------
+# Phase 1: Manifest-First Download & Gate 1 SLSA v1 Verification
+# ---------------------------------------------------------------------------
+log "Downloading release-manifest.json for release '${RELEASE_TAG}' from ${REPO}..."
+if [ -n "${DOKITOOL_LOCAL_ARTIFACT_DIR:-}" ]; then
+  cp "${DOKITOOL_LOCAL_ARTIFACT_DIR}/release-manifest.json" "${STAGE_DIR}/release-manifest.json"
+else
+  "$GH_BIN" release download "$RELEASE_TAG" \
+    --repo "$REPO" \
+    --dir "$STAGE_DIR" \
+    --pattern "release-manifest.json"
+fi
+
+if [ ! -s "${STAGE_DIR}/release-manifest.json" ]; then
+  echo "Error: missing or empty release asset 'release-manifest.json'" >&2
+  exit 1
+fi
+
+log "Verifying release-manifest.json SLSA v1 provenance (--signer-workflow ${SIGNER_WORKFLOW} --source-ref ${SOURCE_REF})..."
+"$GH_BIN" attestation verify "${STAGE_DIR}/release-manifest.json" \
+  --repo "$REPO" \
+  --signer-workflow "$SIGNER_WORKFLOW" \
+  --source-ref "$SOURCE_REF" >/dev/null
+
+TARGET_SHA="$(
+  STAGE_DIR_ENV="$STAGE_DIR" \
+  RELEASE_TAG_ENV="$RELEASE_TAG" \
+  CLI_SHA_ENV="$CLI_SHA" \
+  "$PYTHON_BIN" - <<'PY'
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+manifest = json.loads((Path(os.environ["STAGE_DIR_ENV"]) / "release-manifest.json").read_text(encoding="utf-8"))
+source_sha = str(manifest.get("source_sha") or "").strip()
+manifest_tag = str(manifest.get("release_tag") or "").strip()
+expected_tag = os.environ["RELEASE_TAG_ENV"]
+cli_sha = os.environ["CLI_SHA_ENV"].strip()
+
+if not re.fullmatch(r"[0-9a-f]{40}", source_sha):
+    print(f"Error: manifest source_sha is invalid: {source_sha!r}", file=sys.stderr)
+    sys.exit(1)
+if manifest_tag != expected_tag:
+    print(f"Error: manifest release_tag ({manifest_tag!r}) != expected release_tag ({expected_tag!r})", file=sys.stderr)
+    sys.exit(1)
+if cli_sha and source_sha != cli_sha:
+    print(f"Error: manifest source_sha ({source_sha}) != requested SHA ({cli_sha})", file=sys.stderr)
+    sys.exit(1)
+print(source_sha)
 PY
 )"
 
 RELEASE_TARGET_DIR="${RELEASES_ROOT}/${TARGET_SHA}"
 BACKEND_BIN_DIR="${RELEASE_TARGET_DIR}/bin"
+BACKEND_BIN_PATH="${BACKEND_BIN_DIR}/${BINARY_NAME}"
 FRONTEND_TARGET_DIR="${RELEASE_TARGET_DIR}/frontend/dist"
 
 PREV_FRONTEND_TARGET=""
@@ -244,10 +513,10 @@ if [ -L "$FRONTEND_SYMLINK" ]; then
   PREV_FRONTEND_TARGET="$(readlink "$FRONTEND_SYMLINK")"
 fi
 
-if [ "$ACTIVE_EXEC_PATH" = "${BACKEND_BIN_DIR}/dokitool-go" ] || \
+if [ "$ACTIVE_EXEC_PATH" = "$BACKEND_BIN_PATH" ] || \
    [[ "$ACTIVE_EXEC_PATH" == "${RELEASE_TARGET_DIR}/"* ]] || \
    [ "$PREV_FRONTEND_TARGET" = "$FRONTEND_TARGET_DIR" ]; then
-  echo "Error: target SHA ${TARGET_SHA} is already the currently active release; refusing to overwrite active release directory" >&2
+  echo "Error: target SHA ${TARGET_SHA} (${RELEASE_TAG}) is already the currently active release; refusing to overwrite active release directory" >&2
   exit 1
 fi
 
@@ -256,12 +525,9 @@ if [ -e "$RELEASE_TARGET_DIR" ] || [ -L "$RELEASE_TARGET_DIR" ]; then
   exit 1
 fi
 
-# ---------------------------------------------------------------------------
-# Phase 1: Download Release Assets into Isolated Staging Directory
-# ---------------------------------------------------------------------------
-log "Downloading release '${RELEASE_TAG}' for SHA ${TARGET_SHA} from ${REPO}..."
+log "Downloading release binaries and frontend archive for '${RELEASE_TAG}' (${TARGET_SHA})..."
 if [ -n "${DOKITOOL_LOCAL_ARTIFACT_DIR:-}" ]; then
-  for asset in dokitool shanghai-resolver frontend-dist.tar.gz release-manifest.json; do
+  for asset in dokitool shanghai-resolver frontend-dist.tar.gz; do
     cp "${DOKITOOL_LOCAL_ARTIFACT_DIR}/${asset}" "${STAGE_DIR}/${asset}"
   done
 else
@@ -270,11 +536,10 @@ else
     --dir "$STAGE_DIR" \
     --pattern "dokitool" \
     --pattern "shanghai-resolver" \
-    --pattern "frontend-dist.tar.gz" \
-    --pattern "release-manifest.json"
+    --pattern "frontend-dist.tar.gz"
 fi
 
-for asset in dokitool shanghai-resolver frontend-dist.tar.gz release-manifest.json; do
+for asset in dokitool shanghai-resolver frontend-dist.tar.gz; do
   if [ ! -s "${STAGE_DIR}/${asset}" ]; then
     echo "Error: missing or empty release asset '${asset}'" >&2
     exit 1
@@ -282,16 +547,16 @@ for asset in dokitool shanghai-resolver frontend-dist.tar.gz release-manifest.js
 done
 
 # ---------------------------------------------------------------------------
-# Phase 2: Gate 1 — Verify GitHub Build Provenance Attestations (Before Any Extraction)
+# Phase 2: Gate 1 — Verify Remaining Artifacts via SLSA v1 Provenance (Before Any Extraction)
 # ---------------------------------------------------------------------------
-log "Verifying GitHub build provenance attestations (--signer-workflow ${SIGNER_WORKFLOW} --source-ref ${SOURCE_REF})..."
-for asset in dokitool shanghai-resolver frontend-dist.tar.gz release-manifest.json; do
+log "Verifying GitHub build provenance attestations for release artifacts..."
+for asset in dokitool shanghai-resolver frontend-dist.tar.gz; do
   "$GH_BIN" attestation verify "${STAGE_DIR}/${asset}" \
     --repo "$REPO" \
     --signer-workflow "$SIGNER_WORKFLOW" \
     --source-ref "$SOURCE_REF" >/dev/null
 done
-log "All 4 release artifacts passed gh attestation verify."
+log "All 4 deployed release artifacts passed gh attestation verify."
 
 # ---------------------------------------------------------------------------
 # Phase 3: Gate 2 — Verify Manifest & Artifact SHA-256, Inspect Archive Members, Then Extract
@@ -466,7 +731,7 @@ stop_and_drain_service() {
 }
 
 rollback_to_previous() {
-  log "Rolling back 90-release-exec.conf and FRONTEND_SYMLINK to pre-deploy state..."
+  log "Rolling back ${DROPIN_FILENAME} and FRONTEND_SYMLINK to pre-deploy state..."
   if [ "$HAD_PREV_DROPIN" -eq 1 ]; then
     cp -p "$PREV_DROPIN_BACKUP" "$DROPIN_FILE"
   else
@@ -486,7 +751,7 @@ rollback_to_previous() {
 # Phase 5: Stage Release Under ${RELEASES_ROOT}/${TARGET_SHA}
 # ---------------------------------------------------------------------------
 mkdir -p "$BACKEND_BIN_DIR" "${RELEASE_TARGET_DIR}/frontend"
-install -m 0755 "${STAGE_DIR}/dokitool" "${BACKEND_BIN_DIR}/dokitool-go"
+install -m 0755 "${STAGE_DIR}/dokitool" "$BACKEND_BIN_PATH"
 install -m 0755 "${STAGE_DIR}/shanghai-resolver" "${BACKEND_BIN_DIR}/shanghai-resolver"
 install -m 0644 "${STAGE_DIR}/release-manifest.json" "${RELEASE_TARGET_DIR}/release-manifest.json"
 printf '%s\n' "$TARGET_SHA" > "${RELEASE_TARGET_DIR}/.method-b-release"
@@ -505,19 +770,23 @@ mv "${FRONTEND_TARGET_DIR}.new.$$" "$FRONTEND_TARGET_DIR"
 touch "$RELEASE_TARGET_DIR" "$FRONTEND_TARGET_DIR"
 
 # ---------------------------------------------------------------------------
-# Phase 6: Write ExecStart-Only Systemd Drop-in, Drain/Restart, and Switch Symlink
+# Phase 6: Write ExecStart Drop-in (Preserving Inherited Flags & SIGHUP), Drain/Restart, Switch Symlink
 # ---------------------------------------------------------------------------
-cat > "${DROPIN_FILE}.tmp.$$" <<EOF
-[Service]
-ExecStart=
-ExecStart=${BACKEND_BIN_DIR}/dokitool-go ${EXEC_ARGS}
-EOF
+{
+  printf '[Service]\n'
+  printf 'ExecStart=\n'
+  printf 'ExecStart=%s %s\n' "$BACKEND_BIN_PATH" "$EFFECTIVE_EXEC_ARGS"
+  if [ "$PRESERVE_SIGHUP_RELOAD" = "1" ]; then
+    printf 'ExecReload=\n'
+    printf 'ExecReload=/bin/kill -HUP $MAINPID\n'
+  fi
+} > "${DROPIN_FILE}.tmp.$$"
 chmod 0644 "${DROPIN_FILE}.tmp.$$"
 mv -f "${DROPIN_FILE}.tmp.$$" "$DROPIN_FILE"
 
 log "Reloading systemd, draining existing requests, and starting ${SERVICE_NAME}..."
 if ! "$SYSTEMCTL_BIN" daemon-reload || ! stop_and_drain_service || ! "$SYSTEMCTL_BIN" start "$SERVICE_NAME"; then
-  echo "Error: failed to restart ${SERVICE_NAME} on ${TARGET_SHA}" >&2
+  echo "Error: failed to restart ${SERVICE_NAME} on ${TARGET_SHA} (${RELEASE_TAG})" >&2
   rollback_to_previous
   exit 1
 fi
@@ -529,21 +798,50 @@ atomic_symlink "$FRONTEND_TARGET_DIR" "$FRONTEND_SYMLINK"
 # ---------------------------------------------------------------------------
 run_smoke_checks() {
   local ver_out
-  ver_out="$("${BACKEND_BIN_DIR}/dokitool-go" version 2>/dev/null || true)"
+  ver_out="$("$BACKEND_BIN_PATH" version 2>/dev/null || true)"
   if [ "$ver_out" != "$TARGET_SHA" ]; then
-    echo "Smoke check failed: dokitool-go version returned '${ver_out}', want '${TARGET_SHA}'" >&2
+    echo "Smoke check failed: ${BINARY_NAME} version returned '${ver_out}', want '${TARGET_SHA}'" >&2
     return 1
   fi
 
   local installed_sha
-  installed_sha="$(sha256_file "${BACKEND_BIN_DIR}/dokitool-go")"
+  installed_sha="$(sha256_file "$BACKEND_BIN_PATH")"
   if [ "$installed_sha" != "$EXPECTED_DOKITOOL_SHA256" ]; then
-    echo "Smoke check failed: installed dokitool-go SHA-256 (${installed_sha}) != manifest (${EXPECTED_DOKITOOL_SHA256})" >&2
+    echo "Smoke check failed: installed ${BINARY_NAME} SHA-256 (${installed_sha}) != manifest (${EXPECTED_DOKITOOL_SHA256})" >&2
     return 1
   fi
 
   if ! "$SYSTEMCTL_BIN" is-active --quiet "$SERVICE_NAME"; then
     echo "Smoke check failed: ${SERVICE_NAME} is not active" >&2
+    return 1
+  fi
+
+  # Verify systemd resolved ExecStart points to the target binary and preserves all inherited args.
+  local post_exec
+  post_exec="$("$SYSTEMCTL_BIN" show -p ExecStart "$SERVICE_NAME" 2>/dev/null || true)"
+  if ! POST_EXEC_ENV="$post_exec" WANT_BIN_ENV="$BACKEND_BIN_PATH" WANT_ARGS_ENV="$EFFECTIVE_EXEC_ARGS" "$PYTHON_BIN" - <<'PY'; then
+import os
+import re
+import sys
+
+raw = os.environ["POST_EXEC_ENV"].strip()
+want_bin = os.environ["WANT_BIN_ENV"].strip()
+want_args = os.environ["WANT_ARGS_ENV"].strip()
+
+m = re.search(r"argv\[\]=([^\s;]+)(?:\s+([^;]*?))?\s*;", raw)
+if m:
+    got_bin = m.group(1).strip()
+    got_args = (m.group(2) or "").strip()
+else:
+    val = raw[len("ExecStart="):].strip() if raw.startswith("ExecStart=") else raw
+    parts = val.split(None, 1)
+    got_bin = parts[0] if parts else ""
+    got_args = parts[1].strip() if len(parts) > 1 else ""
+
+if got_bin != want_bin or got_args != want_args:
+    print(f"Smoke check failed: post-switch ExecStart mismatch (got '{got_bin} {got_args}', want '{want_bin} {want_args}')", file=sys.stderr)
+    sys.exit(1)
+PY
     return 1
   fi
 
@@ -736,4 +1034,4 @@ PY
 }
 
 prune_old_releases
-log "Deployment of ${TARGET_SHA} succeeded."
+log "Deployment of ${RELEASE_TAG} (${TARGET_SHA}) succeeded."

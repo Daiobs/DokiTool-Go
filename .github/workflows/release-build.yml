@@ -1,14 +1,16 @@
 name: Release build
 
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
     inputs:
-      sha:
-        description: 'Complete 40-character commit SHA on main history to build and publish'
+      release_tag:
+        description: 'Immutable release tag: stable SemVer (v0.1.0), prerelease (v0.1.0-rc.1), or candidate (build-<7hex>)'
         required: true
+        type: string
+      sha:
+        description: 'Optional 40-character commit SHA on main history (defaults to current main HEAD)'
+        required: false
+        default: ''
         type: string
 
 permissions:
@@ -17,7 +19,7 @@ permissions:
   attestations: write
 
 concurrency:
-  group: release-build-${{ github.event.inputs.sha || github.sha }}
+  group: release-build-${{ github.event.inputs.release_tag || github.sha }}
   cancel-in-progress: false
 
 jobs:
@@ -32,52 +34,123 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Resolve and verify target commit SHA
+      - name: Resolve and verify target commit, release tag, and immutability
         id: target
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ github.event.inputs.release_tag }}
           INPUT_SHA: ${{ github.event.inputs.sha }}
-          PUSH_SHA: ${{ github.sha }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            TARGET_SHA="$(printf '%s' "$INPUT_SHA" | tr '[:upper:]' '[:lower:]')"
-            if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "Error: workflow_dispatch input 'sha' must be a full 40-character hex commit SHA" >&2
+
+          RAW_TAG="$(printf '%s' "$INPUT_TAG" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          if [ -z "$RAW_TAG" ]; then
+            echo "Error: workflow_dispatch input 'release_tag' is required" >&2
+            exit 1
+          fi
+
+          RAW_SHA="$(printf '%s' "$INPUT_SHA" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+          if [ -z "$RAW_SHA" ]; then
+            TARGET_SHA="$(printf '%s' "$HEAD_SHA" | tr '[:upper:]' '[:lower:]')"
+          else
+            TARGET_SHA="$RAW_SHA"
+          fi
+
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Error: target commit SHA must be a full 40-character hex SHA (got: '${TARGET_SHA}')" >&2
+            exit 1
+          fi
+          if ! git cat-file -e "${TARGET_SHA}^{commit}" 2>/dev/null; then
+            echo "Error: commit ${TARGET_SHA} does not exist in repository" >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$TARGET_SHA" refs/remotes/origin/main; then
+            echo "Error: commit ${TARGET_SHA} is not on main history" >&2
+            exit 1
+          fi
+
+          CURRENT_MAIN_SHA="$(git rev-parse refs/remotes/origin/main)"
+          if [ "$CURRENT_MAIN_SHA" != "$TARGET_SHA" ]; then
+            TARGET_WF_TREE="$(git rev-parse --verify -q "${TARGET_SHA}:.github/workflows" || true)"
+            MAIN_WF_TREE="$(git rev-parse --verify -q "${CURRENT_MAIN_SHA}:.github/workflows" || true)"
+            if [ "$TARGET_WF_TREE" != "$MAIN_WF_TREE" ]; then
+              echo "Error: target ${TARGET_SHA} has a different .github/workflows/ tree than origin/main (${CURRENT_MAIN_SHA}); GITHUB_TOKEN cannot create a release tag on a commit whose workflow tree differs from main HEAD." >&2
               exit 1
             fi
-            if ! git cat-file -e "${TARGET_SHA}^{commit}" 2>/dev/null; then
-              echo "Error: commit $TARGET_SHA does not exist in repository" >&2
-              exit 1
-            fi
-            if ! git merge-base --is-ancestor "$TARGET_SHA" refs/remotes/origin/main; then
-              echo "Error: commit $TARGET_SHA is not on main history" >&2
+          fi
+
+          SHORT_SHA="${TARGET_SHA:0:7}"
+          RELEASE_CHANNEL=""
+          EXPECTED_PRODUCT_VERSION=""
+
+          if [[ "$RAW_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            RELEASE_CHANNEL="stable"
+            EXPECTED_PRODUCT_VERSION="${RAW_TAG#v}"
+          elif [[ "$RAW_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(rc|beta|alpha)\.[1-9][0-9]*$ ]]; then
+            RELEASE_CHANNEL="prerelease"
+            BASE_TAG="${RAW_TAG%%-*}"
+            EXPECTED_PRODUCT_VERSION="${BASE_TAG#v}"
+          elif [[ "$RAW_TAG" =~ ^build-([0-9a-f]{7})$ ]]; then
+            RELEASE_CHANNEL="prerelease"
+            if [ "${BASH_REMATCH[1]}" != "$SHORT_SHA" ]; then
+              echo "Error: candidate tag '${RAW_TAG}' does not match target short SHA '${SHORT_SHA}'" >&2
               exit 1
             fi
           else
-            TARGET_SHA="$PUSH_SHA"
-            if ! git merge-base --is-ancestor "$TARGET_SHA" refs/remotes/origin/main; then
-              echo "Error: commit $TARGET_SHA is not on main history" >&2
-              exit 1
-            fi
+            echo "Error: release_tag '${RAW_TAG}' must match vX.Y.Z, vX.Y.Z-(rc|beta|alpha).N, or build-<7hex>" >&2
+            exit 1
           fi
+
+          TAG_LS_OUT="$(git ls-remote --tags origin "refs/tags/${RAW_TAG}")"
+          if [ -n "$TAG_LS_OUT" ]; then
+            echo "Error: Git tag '${RAW_TAG}' already exists on origin; refusing to overwrite immutable release" >&2
+            exit 1
+          fi
+          if gh release view "$RAW_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Error: GitHub Release '${RAW_TAG}' already exists; refusing to overwrite immutable release" >&2
+            exit 1
+          fi
+
           git checkout --detach "$TARGET_SHA"
           ACTUAL_SHA="$(git rev-parse HEAD)"
           if [ "$ACTUAL_SHA" != "$TARGET_SHA" ]; then
-            echo "Error: checked out HEAD ($ACTUAL_SHA) does not match target ($TARGET_SHA)" >&2
+            echo "Error: checked out HEAD (${ACTUAL_SHA}) does not match target (${TARGET_SHA})" >&2
             exit 1
           fi
           TREE_SHA="$(git rev-parse HEAD^{tree})"
-          SHORT_SHA="${TARGET_SHA:0:7}"
-          RELEASE_TAG="build-${SHORT_SHA}"
+
+          PRODUCT_VERSION="$(python3 -B - <<'PY'
+          import json
+          from pathlib import Path
+          meta = json.loads(Path("frontend/src/core/extensionReleaseMeta.json").read_text(encoding="utf-8"))
+          ver = str(meta.get("version") or "").strip()
+          if not ver:
+              raise SystemExit("missing version in frontend/src/core/extensionReleaseMeta.json")
+          print(ver)
+          PY
+          )"
+
+          if [ -n "$EXPECTED_PRODUCT_VERSION" ] && [ "$PRODUCT_VERSION" != "$EXPECTED_PRODUCT_VERSION" ]; then
+            echo "Error: release_tag '${RAW_TAG}' expects product version '${EXPECTED_PRODUCT_VERSION}', but repository SSOT declares '${PRODUCT_VERSION}'" >&2
+            exit 1
+          fi
+
           {
             echo "sha=${TARGET_SHA}"
             echo "short_sha=${SHORT_SHA}"
             echo "tree_sha=${TREE_SHA}"
-            echo "release_tag=${RELEASE_TAG}"
+            echo "release_tag=${RAW_TAG}"
+            echo "release_channel=${RELEASE_CHANNEL}"
+            echo "product_version=${PRODUCT_VERSION}"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Verify repository SSOT and public-file guards
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check-public-files.py
+          python3 -B scripts/check-ssot-consistency.py
 
       - name: Set up pinned Go toolchain
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
@@ -137,6 +210,8 @@ jobs:
           TARGET_SHA: ${{ steps.target.outputs.sha }}
           TREE_SHA: ${{ steps.target.outputs.tree_sha }}
           RELEASE_TAG: ${{ steps.target.outputs.release_tag }}
+          RELEASE_CHANNEL: ${{ steps.target.outputs.release_channel }}
+          PRODUCT_VERSION: ${{ steps.target.outputs.product_version }}
           GOTOOLCHAIN: local
           CGO_ENABLED: '0'
           GOOS: linux
@@ -159,6 +234,7 @@ jobs:
           (
             cd frontend
             VITE_API_BASE_URL='' npm run build
+            npm run check:load-budget
           )
 
           find frontend/dist -type d -exec chmod 0755 {} +
@@ -178,7 +254,7 @@ jobs:
           GO_VER="$(go version)"
           NODE_VER="$(node --version)"
           export OUT_DIR GO_VER NODE_VER
-          python3 - <<'PY'
+          python3 -B - <<'PY'
           import hashlib
           import json
           import os
@@ -209,6 +285,9 @@ jobs:
 
           manifest = {
               "schema_version": "1.0",
+              "product_version": os.environ["PRODUCT_VERSION"],
+              "release_channel": os.environ["RELEASE_CHANNEL"],
+              "source_ref": "refs/heads/main",
               "source_sha": os.environ["TARGET_SHA"],
               "source_tree": os.environ["TREE_SHA"],
               "release_tag": os.environ["RELEASE_TAG"],
@@ -222,30 +301,7 @@ jobs:
           manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
           PY
 
-      - name: Check if push commit was superseded by a workflow update on main
-        id: publish_gate
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          TARGET_SHA: ${{ steps.target.outputs.sha }}
-        run: |
-          set -euo pipefail
-          superseded="false"
-          if [ "$EVENT_NAME" = "push" ]; then
-            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-            CURRENT_MAIN_SHA="$(git rev-parse refs/remotes/origin/main)"
-            if [ "$CURRENT_MAIN_SHA" != "$TARGET_SHA" ]; then
-              TARGET_WF_TREE="$(git rev-parse --verify -q "${TARGET_SHA}:.github/workflows" || true)"
-              MAIN_WF_TREE="$(git rev-parse --verify -q "${CURRENT_MAIN_SHA}:.github/workflows" || true)"
-              if [ "$TARGET_WF_TREE" != "$MAIN_WF_TREE" ]; then
-                echo "::notice::Skipping prerelease publish for ${TARGET_SHA}: origin/main (${CURRENT_MAIN_SHA}) has advanced with updated .github/workflows/ (GITHUB_TOKEN cannot tag commits with non-HEAD workflow trees)."
-                superseded="true"
-              fi
-            fi
-          fi
-          echo "superseded=${superseded}" >> "$GITHUB_OUTPUT"
-
       - name: Generate build provenance attestations for release artifacts
-        if: steps.publish_gate.outputs.superseded != 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
@@ -255,55 +311,119 @@ jobs:
             ${{ runner.temp }}/release-out/dokitool-chrome-extension.zip
             ${{ runner.temp }}/release-out/release-manifest.json
 
-      - name: Publish prerelease with verified artifacts and manifest
-        if: steps.publish_gate.outputs.superseded != 'true'
+      - name: Publish immutable release with verified artifacts and manifest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EVENT_NAME: ${{ github.event_name }}
           TARGET_SHA: ${{ steps.target.outputs.sha }}
           SHORT_SHA: ${{ steps.target.outputs.short_sha }}
           TREE_SHA: ${{ steps.target.outputs.tree_sha }}
           RELEASE_TAG: ${{ steps.target.outputs.release_tag }}
+          RELEASE_CHANNEL: ${{ steps.target.outputs.release_channel }}
+          PRODUCT_VERSION: ${{ steps.target.outputs.product_version }}
         run: |
           set -euo pipefail
           OUT_DIR="$RUNNER_TEMP/release-out"
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
-          cat > "$NOTES_FILE" <<EOF
-          Automated prerelease build for commit \`${TARGET_SHA}\` (tree \`${TREE_SHA}\`).
+          export OUT_DIR NOTES_FILE
 
-          - Release tag: \`${RELEASE_TAG}\`
-          - Verification: compare SHA-256 digests against \`release-manifest.json\` and run \`gh attestation verify <artifact> --repo ${GITHUB_REPOSITORY} --signer-workflow ${GITHUB_REPOSITORY}/.github/workflows/release-build.yml --source-ref refs/heads/main\`.
-          EOF
+          python3 -B - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+
+          out_dir = Path(os.environ["OUT_DIR"])
+          notes_path = Path(os.environ["NOTES_FILE"])
+          repo = os.environ["GITHUB_REPOSITORY"]
+          release_tag = os.environ["RELEASE_TAG"]
+          channel = os.environ["RELEASE_CHANNEL"]
+          product_ver = os.environ["PRODUCT_VERSION"]
+          target_sha = os.environ["TARGET_SHA"]
+          tree_sha = os.environ["TREE_SHA"]
+
+          manifest_file = out_dir / "release-manifest.json"
+          manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+          manifest_sha = hashlib.sha256(manifest_file.read_bytes()).hexdigest()
+          manifest_size = manifest_file.stat().st_size
+
+          def extract_changelog_section(version: str) -> str:
+              changelog = Path("CHANGELOG.md")
+              if not changelog.is_file():
+                  return ""
+              text = changelog.read_text(encoding="utf-8")
+              pattern = re.compile(
+                  rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+                  re.MULTILINE | re.DOTALL,
+              )
+              match = pattern.search(text)
+              return match.group(1).strip() if match else ""
+
+          lines = []
+          if channel == "stable":
+              lines.append(f"## DokiTool `{release_tag}`")
+          else:
+              lines.append(f"## DokiTool Pre-release `{release_tag}`")
+          lines.append("")
+          lines.append(f"- **Product Version**: `{product_ver}` (Web / Chrome MV3 Extension / Agent CLI & MCP; API `schema_version: \"1.0\"`)")
+          lines.append(f"- **Channel**: `{channel}`")
+          lines.append(f"- **Commit SHA**: `{target_sha}`")
+          lines.append(f"- **Tree SHA**: `{tree_sha}`")
+          lines.append("")
+
+          changelog_body = extract_changelog_section(product_ver) if release_tag.startswith("v") else ""
+          if changelog_body:
+              lines.append("### Release Highlights")
+              lines.append("")
+              lines.append(changelog_body)
+              lines.append("")
+
+          lines.append("### Verified Artifacts & SHA-256")
+          lines.append("")
+          lines.append("| Artifact | Size (bytes) | SHA-256 |")
+          lines.append("| --- | ---: | --- |")
+          for name in ("dokitool", "shanghai-resolver", "frontend-dist.tar.gz", "dokitool-chrome-extension.zip"):
+              info = manifest["artifacts"][name]
+              lines.append(f"| `{name}` | `{info['size_bytes']}` | `{info['sha256']}` |")
+          lines.append(f"| `release-manifest.json` | `{manifest_size}` | `{manifest_sha}` |")
+          lines.append("")
+          lines.append("### SLSA v1 Provenance Verification")
+          lines.append("")
+          lines.append("```bash")
+          lines.append(f"gh release download {release_tag} --repo {repo}")
+          lines.append("for f in release-manifest.json dokitool shanghai-resolver frontend-dist.tar.gz dokitool-chrome-extension.zip; do")
+          lines.append(f"  gh attestation verify \"$f\" --repo {repo} \\")
+          lines.append(f"    --signer-workflow {repo}/.github/workflows/release-build.yml \\")
+          lines.append("    --source-ref refs/heads/main")
+          lines.append("done")
+          lines.append("```")
+          lines.append("")
+
+          notes_path.write_text("\n".join(lines), encoding="utf-8")
+          PY
 
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Error: release ${RELEASE_TAG} already exists; refusing to overwrite immutable release artifacts" >&2
             exit 1
           fi
 
-          CREATE_ERR_FILE="$RUNNER_TEMP/gh-release-create.err"
-          if ! gh release create "$RELEASE_TAG" \
+          EXTRA_ARGS=()
+          if [ "$RELEASE_CHANNEL" = "stable" ]; then
+            TITLE="DokiTool ${RELEASE_TAG}"
+            EXTRA_ARGS+=(--latest)
+          else
+            TITLE="DokiTool ${RELEASE_TAG} (${SHORT_SHA})"
+            EXTRA_ARGS+=(--prerelease)
+          fi
+
+          gh release create "$RELEASE_TAG" \
             "$OUT_DIR/dokitool" \
             "$OUT_DIR/shanghai-resolver" \
             "$OUT_DIR/frontend-dist.tar.gz" \
             "$OUT_DIR/dokitool-chrome-extension.zip" \
             "$OUT_DIR/release-manifest.json" \
-            --prerelease \
+            "${EXTRA_ARGS[@]}" \
             --target "$TARGET_SHA" \
-            --title "Release Build ${SHORT_SHA} (${TARGET_SHA})" \
+            --title "$TITLE" \
             --notes-file "$NOTES_FILE" \
-            --repo "$GITHUB_REPOSITORY" >"$CREATE_ERR_FILE" 2>&1; then
-            if [ "$EVENT_NAME" = "push" ] && git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main; then
-              CURRENT_MAIN_SHA="$(git rev-parse refs/remotes/origin/main)"
-              if [ "$CURRENT_MAIN_SHA" != "$TARGET_SHA" ]; then
-                TARGET_WF_TREE="$(git rev-parse --verify -q "${TARGET_SHA}:.github/workflows" || true)"
-                MAIN_WF_TREE="$(git rev-parse --verify -q "${CURRENT_MAIN_SHA}:.github/workflows" || true)"
-                if [ "$TARGET_WF_TREE" != "$MAIN_WF_TREE" ]; then
-                  echo "::notice::Skipping prerelease publish for ${TARGET_SHA}: origin/main (${CURRENT_MAIN_SHA}) has advanced with updated .github/workflows/ (GITHUB_TOKEN cannot tag commits with non-HEAD workflow trees)."
-                  exit 0
-                fi
-              fi
-            fi
-            cat "$CREATE_ERR_FILE" >&2
-            exit 1
-          fi
-          cat "$CREATE_ERR_FILE"
+            --repo "$GITHUB_REPOSITORY"
