@@ -146,6 +146,11 @@
     }
   },
   "tier_b_platforms": {
+    "dailymotion": {
+      "url": "https://www.dailymotion.com/video/x84sh87",
+      "pool": "generic_slow",
+      "tier": "tier_b"
+    },
     "vimeo": {
       "url": "https://vimeo.com/76979871",
       "pool": "generic_slow",

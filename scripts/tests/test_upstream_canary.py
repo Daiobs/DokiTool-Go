@@ -757,31 +757,41 @@ class UpstreamCanaryTests(unittest.TestCase):
                 summary_text = summary_file.read_text(encoding='utf-8')
                 return rc, payload, summary_text
 
-            # 1. streak=2 -> issue_created (rc=1, step summary includes allowlisted Issue URL)
+            # 1. streak=2 with degraded_main_only + healthy smoke -> issue_created
+            #    (tracked fallback warning: severity='degraded_fallback', rc=0, step summary links Issue)
             rc1, res1, sum1 = run_cli_case(
                 make_deno_report(tv_ok=True, main_ok=False, main_error_code='EJS_N_PROBE_FAILED'),
                 make_smoke_report(),
                 1,
                 0,
             )
-            self.assertEqual(rc1, 1)
+            self.assertEqual(rc1, 0)
+            self.assertEqual(res1['severity'], 'degraded_fallback')
+            self.assertFalse(res1['workflow_should_fail'])
             self.assertEqual(res1['action'], 'issue_created')
             self.assertEqual(res1['issue_url'], 'https://github.com/Daiobs/DokiTool-Go/issues/100')
             self.assertIn('[告警 Issue](https://github.com/Daiobs/DokiTool-Go/issues/100)', sum1)
 
-            # 2. Same failure while open -> deduplicated (rc=1, step summary keeps Issue URL)
+            # 2. Same degraded_main_only while open AFTER prior rc=0 run recorded conclusion='success'
+            #    -> deduplicated (tracked fallback warning: rc=0) AND consecutive_failures preserves streak (>= 3)!
+            api.workflow_runs.append(
+                make_workflow_run(51, 'success', created_at='2026-11-25T13:30:00Z', event='schedule', run_number=51)
+            )
             rc2, res2, sum2 = run_cli_case(
                 make_deno_report(tv_ok=True, main_ok=False, main_error_code='EJS_N_PROBE_FAILED', elapsed_ms=2500),
                 make_smoke_report(),
                 1,
                 0,
             )
-            self.assertEqual(rc2, 1)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(res2['severity'], 'degraded_fallback')
+            self.assertFalse(res2['workflow_should_fail'])
             self.assertEqual(res2['action'], 'deduplicated')
+            self.assertGreaterEqual(res2['consecutive_failures'], 3)
             self.assertEqual(res2['issue_url'], 'https://github.com/Daiobs/DokiTool-Go/issues/100')
             self.assertIn('[告警 Issue](https://github.com/Daiobs/DokiTool-Go/issues/100)', sum2)
 
-            # 3. Changed failure fingerprint -> issue_updated (rc=1)
+            # 3. Escalation to outage (tv also fails) -> issue_updated (critical: rc=1, streak preserved >= 3)
             rc3, res3, sum3 = run_cli_case(
                 make_deno_report(
                     tv_ok=False,
@@ -794,12 +804,17 @@ class UpstreamCanaryTests(unittest.TestCase):
                 0,
             )
             self.assertEqual(rc3, 1)
+            self.assertEqual(res3['severity'], 'critical')
+            self.assertTrue(res3['workflow_should_fail'])
             self.assertEqual(res3['action'], 'issue_updated')
+            self.assertGreaterEqual(res3['consecutive_failures'], 3)
             self.assertIn('[告警 Issue](https://github.com/Daiobs/DokiTool-Go/issues/100)', sum3)
 
             # 4. Recovery -> issue_closed (rc=0, step summary links the closed Issue)
             rc4, res4, sum4 = run_cli_case(make_deno_report(), make_smoke_report(), 0, 0)
             self.assertEqual(rc4, 0)
+            self.assertEqual(res4['severity'], 'ok')
+            self.assertFalse(res4['workflow_should_fail'])
             self.assertEqual(res4['action'], 'issue_closed')
             self.assertEqual(res4['issue_url'], 'https://github.com/Daiobs/DokiTool-Go/issues/100')
             self.assertIn('[告警 Issue](https://github.com/Daiobs/DokiTool-Go/issues/100)', sum4)
@@ -810,6 +825,86 @@ class UpstreamCanaryTests(unittest.TestCase):
             self.assertEqual(res5['action'], 'healthy_noop')
             self.assertIsNone(res5['issue_url'])
             self.assertNotIn('[告警 Issue]', sum5)
+
+    def test_degraded_fallback_vs_critical_exit_codes_and_actions_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # A. First degraded_main_only hit (suppressed_debounce) MUST still exit 1 to seed Actions streak.
+            deno_p, smoke_p = self._write_reports(
+                tmp,
+                make_deno_report(tv_ok=True, main_ok=False, main_error_code='EJS_EXEC_FAILED'),
+                make_smoke_report(),
+            )
+            api_first = FakeGitHub(
+                workflow_runs=[make_workflow_run(10, 'success', created_at='2026-11-25T01:30:00Z', run_number=10)]
+            )
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            env = {
+                'GITHUB_TOKEN': 'fake-test-value',
+                'GITHUB_REPOSITORY': canary.TARGET,
+                'GITHUB_REPOSITORY_OWNER': canary.OWNER,
+                'GITHUB_ACTIONS': 'true',
+            }
+            with patch.dict(os.environ, env, clear=True), patch.object(
+                canary, 'GitHub', return_value=api_first
+            ), patch('sys.stdout', out_buf), patch('sys.stderr', err_buf):
+                rc_first = canary.cli(
+                    ['--deno-report', str(deno_p), '--smoke-report', str(smoke_p), '--deno-exit-code', '1', '--smoke-exit-code', '0']
+                )
+            self.assertEqual(rc_first, 1)
+            self.assertEqual(json.loads(out_buf.getvalue())['action'], 'suppressed_debounce')
+
+            # B. Tracked degraded_main_only with GITHUB_ACTIONS=true emits sanitized ::warning:: and exits 0.
+            api_tracked = FakeGitHub(
+                workflow_runs=[make_workflow_run(11, 'failure', created_at='2026-11-25T01:30:00Z', run_number=11)]
+            )
+            out_buf2, err_buf2 = io.StringIO(), io.StringIO()
+            with patch.dict(os.environ, env, clear=True), patch.object(
+                canary, 'GitHub', return_value=api_tracked
+            ), patch('sys.stdout', out_buf2), patch('sys.stderr', err_buf2):
+                rc_tracked = canary.cli(
+                    ['--deno-report', str(deno_p), '--smoke-report', str(smoke_p), '--deno-exit-code', '1', '--smoke-exit-code', '0']
+                )
+            self.assertEqual(rc_tracked, 0)
+            self.assertIn('::warning title=YouTube main fallback degraded::', err_buf2.getvalue())
+
+            # C. degraded_tv_only or smoke failure MUST remain critical (rc=1 even when deduplicated).
+            deno_tv_p, smoke_ok_p = self._write_reports(
+                tmp,
+                make_deno_report(tv_ok=False, main_ok=True, tv_error_code='EJS_EXEC_FAILED'),
+                make_smoke_report(),
+            )
+            api_crit = FakeGitHub(
+                workflow_runs=[make_workflow_run(12, 'failure', created_at='2026-11-25T01:30:00Z', run_number=12)]
+            )
+            for expected_action in ('issue_created', 'deduplicated'):
+                out_c, err_c = io.StringIO(), io.StringIO()
+                with patch.dict(os.environ, env, clear=True), patch.object(
+                    canary, 'GitHub', return_value=api_crit
+                ), patch('sys.stdout', out_c), patch('sys.stderr', err_c):
+                    rc_c = canary.cli(
+                        ['--deno-report', str(deno_tv_p), '--smoke-report', str(smoke_ok_p), '--deno-exit-code', '1', '--smoke-exit-code', '0']
+                    )
+                self.assertEqual(rc_c, 1)
+                payload_c = json.loads(out_c.getvalue())
+                self.assertEqual(payload_c['severity'], 'critical')
+                self.assertTrue(payload_c['workflow_should_fail'])
+                self.assertEqual(payload_c['action'], expected_action)
+
+            # D. degraded_main_only combined with failed smoke is critical (rc=1).
+            deno_m_p, smoke_bad_p = self._write_reports(
+                tmp,
+                make_deno_report(tv_ok=True, main_ok=False, main_error_code='EJS_EXEC_FAILED'),
+                make_smoke_report(youtube_status='FAIL', youtube_code='UPSTREAM_UNAVAILABLE', youtube_http=502),
+            )
+            res_bad = canary.evaluate_and_apply(
+                deno=canary.load_deno_report(deno_m_p, exit_code=1),
+                smoke=canary.load_smoke_report(smoke_bad_p, exit_code=1),
+                api=api_crit,
+                now=NOW,
+            )
+            self.assertEqual(res_bad['severity'], 'critical')
+            self.assertTrue(res_bad['workflow_should_fail'])
 
     def test_desensitization_allows_validated_base64_markers_with_tricky_substrings(self) -> None:
         valid_state = {
