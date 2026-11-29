@@ -14,6 +14,8 @@ from pathlib import Path
 import sys
 from typing import Any, Sequence
 
+import urllib.parse
+
 _MODULE_DIR = str(Path(__file__).resolve().parent)
 if _MODULE_DIR not in sys.path:
     sys.path.insert(0, _MODULE_DIR)
@@ -22,10 +24,13 @@ from api_client import (
     DokiToolAPIError,
     DokiToolAuthError,
     DokiToolClient,
+    SCHEMA_VERSION,
     summarize_parse_result,
     summarize_platforms,
 )
+from chunked_downloader import DEFAULT_CONNECTIONS, MAX_CONNECTIONS
 from downloader import DownloadError, download_media, write_subtitle_files
+from hls_downloader import VALID_HLS_ENGINES
 from mcp_server import DokiToolMCPServer
 from security import DEFAULT_API_BASE, MAX_SUBTITLE_BYTES, SecurityError, redact_sensitive
 from subtitles import extract_subtitles_from_data
@@ -107,11 +112,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--allow-write", action="store_true", help="Required explicit opt-in to write files")
     p_dl.add_argument("--output-dir", type=Path, help="Required jailed output directory")
     p_dl.add_argument("--overwrite", action="store_true", help="Allow replacing existing files in --output-dir (default: no-clobber)")
-    p_dl.add_argument("--allow-ffmpeg", action="store_true", help="Explicit opt-in to run local ffmpeg for mux variants")
+    p_dl.add_argument("--allow-ffmpeg", action="store_true", help="Explicit opt-in to run local ffmpeg for mux or HLS remux variants")
+    p_dl.add_argument("--connections", type=int, default=DEFAULT_CONNECTIONS, help=f"Concurrent Range connections for >=4 MiB files or HLS segments (1..{MAX_CONNECTIONS}, default: {DEFAULT_CONNECTIONS})")
+    p_dl.add_argument("--resume", action="store_true", help="Opt-in resumable downloads via jailed .record.json sidecar inside --output-dir")
+    p_dl.add_argument("--hls-engine", choices=VALID_HLS_ENGINES, default="builtin", help="HLS VOD download engine (builtin pure-stdlib or local-only ffmpeg remux)")
     p_dl.add_argument("--with-subtitles", action="store_true", help="Also fetch and save matching subtitles")
     p_dl.add_argument("--lang", help="Subtitle language filter when --with-subtitles is set")
     p_dl.add_argument("--track-kind", choices=("all", "manual", "auto"), default="all")
     p_dl.add_argument("--sub-format", choices=("text", "vtt", "srt", "raw"), default="vtt")
+
+    p_auth = sub.add_parser("verify-auth", help="Verify least-privilege Agent/Friend/Owner Bearer key isolation without printing tokens", allow_abbrev=False)
+    _add_shared_args(p_auth)
+    p_auth.add_argument("--expect-role", choices=("agent", "friend", "owner"), default="agent", help="Expected Bearer key role (default: agent)")
+    p_auth.add_argument("--authorized-url", help="Optional public share URL expected to succeed (HTTP 200 OK) under key platform scope")
+    p_auth.add_argument("--authorized-platform", help="Optional explicit platform ID for --authorized-url")
+    p_auth.add_argument("--forbidden-url", help="Optional public share URL outside key platforms whitelist (expected HTTP 401 INVALID_INPUT)")
+    p_auth.add_argument("--forbidden-platform", help="Optional explicit platform ID for --forbidden-url")
 
     p_mcp = sub.add_parser("mcp", help="Run JSON-RPC 2.0 stdio MCP server (read-only by default)", allow_abbrev=False)
     p_mcp.add_argument(
@@ -212,6 +228,9 @@ def _cmd_download(client: DokiToolClient, args: argparse.Namespace) -> int:
     if not args.allow_write or args.output_dir is None:
         sys.stderr.write("error: download requires both --allow-write and --output-dir <dir>\n")
         return 2
+    if args.connections < 1 or args.connections > MAX_CONNECTIONS:
+        sys.stderr.write(f"error: --connections must be between 1 and {MAX_CONNECTIONS}\n")
+        return 2
     result = download_media(
         client,
         args.url,
@@ -227,9 +246,149 @@ def _cmd_download(client: DokiToolClient, args: argparse.Namespace) -> int:
         subtitle_lang=args.lang,
         subtitle_kind=args.track_kind,
         subtitle_format=args.sub_format,
+        connections=int(args.connections),
+        resume=bool(getattr(args, "resume", False)),
+        hls_engine=str(getattr(args, "hls_engine", "builtin")),
     )
     _emit_output(result, args.format)
     return 0
+
+
+def run_verify_auth(
+    client: DokiToolClient,
+    *,
+    expect_role: str = "agent",
+    authorized_url: str | None = None,
+    authorized_platform: str | None = None,
+    forbidden_url: str | None = None,
+    forbidden_platform: str | None = None,
+) -> dict[str, Any]:
+    """Execute zero-plaintext least-privilege Bearer key verification matrix."""
+    if not client.has_token:
+        raise SecurityError(
+            "verify-auth requires DOKITOOL_API_TOKEN (or DOKITOOL_OWNER_TOKEN) set in the environment"
+        )
+    api_host = (urllib.parse.urlsplit(client.api_base).hostname or "").lower()
+    checks: list[dict[str, Any]] = []
+
+    # 1. Catalog access (/api/platforms -> 200 OK)
+    cat_res = client.probe_endpoint(f"/api/platforms?schema_version={SCHEMA_VERSION}")
+    checks.append({
+        "name": "catalog_access",
+        "expected": "HTTP 200 OK",
+        "passed": cat_res["http_status"] == 200 and cat_res["code"] == "OK",
+        **cat_res,
+    })
+
+    # 2. /api/stats role isolation
+    stats_res = client.probe_endpoint(f"/api/stats?schema_version={SCHEMA_VERSION}")
+    if expect_role == "owner":
+        stats_ok = stats_res["http_status"] == 200 and stats_res["code"] == "OK"
+        stats_expected = "HTTP 200 OK"
+    else:
+        stats_ok = (
+            stats_res["http_status"] == 401
+            and stats_res["code"] == "INVALID_INPUT"
+            and stats_res["retryable"] is False
+        )
+        stats_expected = "HTTP 401 INVALID_INPUT (non-owner isolation)"
+    checks.append({
+        "name": "stats_role_isolation",
+        "expected": stats_expected,
+        "passed": stats_ok,
+        **stats_res,
+    })
+
+    # 3. /api/monitor/patrol role isolation (404 acceptable on older backends without patrol endpoint)
+    patrol_res = client.probe_endpoint(f"/api/monitor/patrol?schema_version={SCHEMA_VERSION}")
+    if expect_role == "owner":
+        patrol_ok = (
+            (patrol_res["http_status"] == 200 and patrol_res["code"] == "OK")
+            or patrol_res["http_status"] == 404
+        )
+        patrol_expected = "HTTP 200 OK (or 404 on pre-patrol backend)"
+    else:
+        patrol_ok = (
+            (
+                patrol_res["http_status"] == 401
+                and patrol_res["code"] == "INVALID_INPUT"
+                and patrol_res["retryable"] is False
+            )
+            or patrol_res["http_status"] == 404
+        )
+        patrol_expected = "HTTP 401 INVALID_INPUT (or 404 on pre-patrol backend)"
+    checks.append({
+        "name": "patrol_role_isolation",
+        "expected": patrol_expected,
+        "passed": patrol_ok,
+        **patrol_res,
+    })
+
+    # 4. Optional authorized platform parse check
+    if authorized_url and authorized_url.strip():
+        params: dict[str, str] = {"schema_version": SCHEMA_VERSION, "url": authorized_url.strip()}
+        if authorized_platform and authorized_platform.strip():
+            params["platform"] = authorized_platform.strip()
+        auth_res = client.probe_endpoint(f"/api/parse?{urllib.parse.urlencode(params)}")
+        checks.append({
+            "name": "authorized_parse",
+            "expected": "HTTP 200 OK",
+            "passed": auth_res["http_status"] == 200 and auth_res["code"] == "OK",
+            **auth_res,
+        })
+
+    # 5. Optional forbidden platform scope check
+    if forbidden_url and forbidden_url.strip():
+        params = {"schema_version": SCHEMA_VERSION, "url": forbidden_url.strip()}
+        if forbidden_platform and forbidden_platform.strip():
+            params["platform"] = forbidden_platform.strip()
+        forb_res = client.probe_endpoint(f"/api/parse?{urllib.parse.urlencode(params)}")
+        checks.append({
+            "name": "forbidden_platform_scope",
+            "expected": "HTTP 401 INVALID_INPUT (platform allowlist enforced)",
+            "passed": (
+                forb_res["http_status"] == 401
+                and forb_res["code"] == "INVALID_INPUT"
+                and forb_res["retryable"] is False
+            ),
+            **forb_res,
+        })
+
+    return {
+        "api_host": api_host,
+        "expected_role": expect_role,
+        "token_configured": True,
+        "passed": all(chk["passed"] for chk in checks),
+        "checks": checks,
+    }
+
+
+def _render_verify_auth_text(report: dict[str, Any]) -> str:
+    lines = [
+        f"api_host: {report['api_host']}",
+        f"expected_role: {report['expected_role']}",
+        f"passed: {report['passed']}",
+    ]
+    for chk in report["checks"]:
+        mark = "PASS" if chk["passed"] else "FAIL"
+        lines.append(
+            f"- [{mark}] {chk['name']}: HTTP {chk['http_status']} {chk['code']} "
+            f"({chk['latency_ms']} ms) | expected: {chk['expected']}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _cmd_verify_auth(client: DokiToolClient, args: argparse.Namespace) -> int:
+    report = run_verify_auth(
+        client,
+        expect_role=args.expect_role,
+        authorized_url=args.authorized_url,
+        authorized_platform=args.authorized_platform,
+        forbidden_url=args.forbidden_url,
+        forbidden_platform=args.forbidden_platform,
+    )
+    _emit_output(report, args.format, _render_verify_auth_text)
+    return 0 if report["passed"] else 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -258,6 +417,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_subtitles(client, args)
         if args.command == "download":
             return _cmd_download(client, args)
+        if args.command == "verify-auth":
+            return _cmd_verify_auth(client, args)
         if args.command == "mcp":
             if (args.allow_write and args.output_dir is None) or (args.output_dir is not None and not args.allow_write):
                 sys.stderr.write("error: MCP opt-in writes require both --allow-write and --output-dir <dir>\n")

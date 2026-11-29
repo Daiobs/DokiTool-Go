@@ -2,7 +2,10 @@
 
 A self-contained, zero-third-party-dependency Python 3.9+ standard-library toolkit for interacting with any DokiTool Unified Media v1 (`schema_version=1.0`) API instance:
 
-- **Single-URL CLI** (`platforms`, `parse`, `subtitles`, opt-in `download`, `mcp`).
+- **Single-URL CLI** (`platforms`, `parse`, `subtitles`, opt-in `download`, `verify-auth`, `mcp`).
+- **Ghost-inspired pure-stdlib concurrent chunked downloader & resume**: automatically activates multi-connection `os.pwrite` Range downloading with dynamic work-stealing on `>= 4 MiB` Range-capable files (`--connections 4`), falls back seamlessly to single-stream on non-Range / small files, and supports opt-in `--resume` via jailed non-secret `.record.json` sidecars.
+- **VOD HLS download support (`delivery.kind == "hls"`)**: built-in pure-stdlib single-rendition VOD HLS engine (default, zero external deps; supports `#EXT-X-MAP` fMP4 init + `#EXT-X-BYTERANGE`, rejects live/encrypted/discontinuity playlists fail-closed, preserves honest `.ts` / `.aac` / `.m4a` / `.mp4` suffixes) plus opt-in `--hls-engine ffmpeg` (`--allow-ffmpeg`, local `-protocol_whitelist file` remux only; EVERY manifest and segment fetch stays 100% inside `SafeHTTPFetcher` with zero external remote fetchers).
+- **Zero-plaintext least-privilege auth verification (`verify-auth`)**: verifies `/api/platforms`, `/api/stats` & `/api/monitor/patrol` role isolation, authorized platform parse, and forbidden platform allowlist rejection reading strictly from `DOKITOOL_API_TOKEN` without ever printing the token.
 - **Client-side subtitle discovery & extraction** leveraging Unified-v1 `Attachment.track_kind` (`manual` | `auto`), language priority matching, format ranking (`vtt > srt > ttml > srv3`), hard `5 MiB` track cap, and pure-stdlib conversion to plain text, VTT, SRT, or raw.
 - **Default 100% read-only JSON-RPC 2.0 stdio MCP server** with explicit opt-in gating for local writes (`--allow-write --output-dir <dir>`) and local `ffmpeg` muxing (`--allow-ffmpeg`).
 - **Agent skill file**: see [SKILL.md](SKILL.md).
@@ -20,7 +23,9 @@ A self-contained, zero-third-party-dependency Python 3.9+ standard-library toolk
 | `http_transport.py` | Zero-Cookie bounded HTTP fetcher with direct-connection IP pinning (mitigating DNS rebinding TOCTOU while preserving `Host` & TLS SNI `server_hostname`), per-hop redirect re-validation/re-pinning, and `--no-proxy` bypass. |
 | `api_client.py` | Unified-v1 API client (`platforms`, `parse`, `resolve`, `refresh_url` fallback), HTTP `401` immediate abort, `429 Retry-After` and retryable `503`/`502`/`504` backoff, normalized summary builders. |
 | `subtitles.py` | `Attachment.track_kind` discovery/filtering, language prefix/exact ranking, `<= 5 MiB` client fetch, pure-stdlib VTT/SRT/TTML/SRV3/XML parsing and rendering (`text`/`vtt`/`srt`/`raw`). |
-| `downloader.py` | Explicit opt-in media & subtitle writer strictly jailed to `--output-dir`, atomic `.part` to target replacement, `403`/`410` single refresh retry, opt-in `ffmpeg` muxer (`shell=False`). |
+| `downloader.py` | Explicit opt-in media & subtitle writer strictly jailed to `--output-dir`, atomic `.part` to target replacement, `403`/`410` single refresh retry, opt-in `ffmpeg` muxer (`shell=False`), and HLS / chunked routing. |
+| `chunked_downloader.py` | Pure-stdlib concurrent Range downloader using `os.pwrite`, dynamic work-stealing tail splitting, automatic single-stream fallback, and opt-in jailed `.record.json` resume (stores integrity metadata only, zero signed URLs or tokens). |
+| `hls_downloader.py` | Pure-stdlib VOD HLS downloader (`#EXT-X-ENDLIST` required, `#EXT-X-KEY` encrypted streams rejected fail-closed, all manifests & segments fetched strictly via `SafeHTTPFetcher`), with optional `--hls-engine ffmpeg` (local `-protocol_whitelist file` remux only). |
 | `mcp_server.py` | Pure-stdlib newline-delimited JSON-RPC 2.0 stdio MCP server (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`). |
 | `cli.py` | Argument parser (`allow_abbrev=False`), `--token`/`-t` rejection, subcommand handlers, JSON/text output formatting. |
 | `dokitool_agent.py` | Directly executable entrypoint and high-level Python facade. |
@@ -52,9 +57,15 @@ python3 tools/dokitool-agent/dokitool_agent.py subtitles "https://example.com/vi
 python3 tools/dokitool-agent/dokitool_agent.py subtitles "https://example.com/video/123" \
   --lang zh,en --track-kind manual --sub-format srt --format text
 
-# Opt-in local download (jailed to --output-dir)
+# Opt-in local download (jailed to --output-dir; concurrent Range + optional --resume / --hls-engine)
 python3 tools/dokitool-agent/dokitool_agent.py download "https://example.com/video/123" \
-  --allow-write --output-dir ./downloads --with-subtitles --lang en
+  --allow-write --output-dir ./downloads --connections 4 --resume --with-subtitles --lang en
+
+# Zero-plaintext minimal-privilege Agent Key verification (reads DOKITOOL_API_TOKEN from env only)
+python3 tools/dokitool-agent/dokitool_agent.py verify-auth \
+  --expect-role agent \
+  --authorized-url "https://www.douyin.com/video/..." \
+  --forbidden-url "https://www.bilibili.com/video/..." --format text
 
 # Start stdio MCP server (read-only default)
 python3 tools/dokitool-agent/dokitool_agent.py mcp
