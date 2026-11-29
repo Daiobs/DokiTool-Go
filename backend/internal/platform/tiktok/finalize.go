@@ -49,10 +49,21 @@ type finalizeResolvedTierReq struct {
 // unified-v1 response using zero outbound network calls.
 func (p *Parser) Finalize(ctx context.Context, body []byte, debug bool) (unified.Object, int) {
 	if ctx != nil && ctx.Err() != nil {
+		if p != nil {
+			p.finalizeFailed.Add(1)
+		}
 		return unified.ContractError("UPSTREAM_TIMEOUT", "TikTok 解析超时，请稍后重试", true), http.StatusGatewayTimeout
 	}
 	now := p.now().Unix()
-	return FinalizePayload(ctx, body, now, debug)
+	payload, status := FinalizePayload(ctx, body, now, debug)
+	if p != nil {
+		if status == http.StatusOK && unified.Str(payload["code"]) == "OK" {
+			p.finalizeOK.Add(1)
+		} else {
+			p.finalizeFailed.Add(1)
+		}
+	}
+	return payload, status
 }
 
 // FinalizePayload validates and formats an untrusted TikTok client-assisted

@@ -3525,6 +3525,16 @@
             "type": "integer",
             "minimum": 0,
             "description": "Cumulative failed or rejected /aweme/v1/play/ 302 resolutions."
+          },
+          "finalize_ok": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cumulative successful client-assisted Route C+ POST /api/tiktok/finalize normalizations."
+          },
+          "finalize_failed": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cumulative failed or rejected client-assisted Route C+ POST /api/tiktok/finalize requests."
           }
         }
       },

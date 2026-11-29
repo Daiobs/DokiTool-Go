@@ -482,6 +482,13 @@ export interface TikTokRiskViewModel {
   play302SuccessRateText: string;
   play302RateTone: TelemetryTone;
   play302FailTone: TelemetryTone;
+  hasFinalizeTelemetry: boolean;
+  finalizeOk: number;
+  finalizeFailed: number;
+  finalizeTotal: number;
+  finalizeSuccessRateText: string;
+  finalizeRateTone: TelemetryTone;
+  finalizeFailTone: TelemetryTone;
 }
 
 export function buildTikTokRiskViewModel(
@@ -506,23 +513,43 @@ export function buildTikTokRiskViewModel(
   const play302Total = play302Ok + play302Failed;
   const play302SuccessRateText = formatPercent(play302Ok, play302Total, 1);
 
+  const hasFinalizeTelemetry =
+    Number.isFinite(tiktok.finalize_ok) ||
+    Number.isFinite(tiktok.finalize_failed);
+  const finalizeOk = safeNonNegInt(tiktok.finalize_ok);
+  const finalizeFailed = safeNonNegInt(tiktok.finalize_failed);
+  const finalizeTotal = finalizeOk + finalizeFailed;
+  const finalizeSuccessRateText = formatPercent(finalizeOk, finalizeTotal, 1);
+
   let statusLabel = "运行正常";
   let statusTone: TelemetryTone = "ok";
-  if (hydrationTotal === 0 && play302Total === 0) {
+  if (hydrationTotal === 0 && play302Total === 0 && finalizeTotal === 0) {
     statusLabel = proxyConfigured ? "代理就绪（待流量）" : "直连待命";
     statusTone = "muted";
   } else if (wafBlocked > 0 && (hydrationOk === 0 || wafBlocked >= hydrationOk)) {
     statusLabel = "WAF 高频拦截";
     statusTone = "danger";
-  } else if (wafBlocked > 0 || (play302Failed > 0 && play302Ok === 0)) {
+  } else if (
+    wafBlocked > 0 ||
+    (play302Failed > 0 && play302Ok === 0) ||
+    (hydrationTotal === 0 &&
+      play302Total === 0 &&
+      finalizeFailed > 0 &&
+      (finalizeOk === 0 || finalizeFailed >= finalizeOk))
+  ) {
     statusLabel = "存在风控/降级";
     statusTone = "warn";
+  } else if (hydrationTotal === 0 && play302Total === 0 && finalizeOk > 0) {
+    statusLabel = "扩展协作正常";
+    statusTone = "ok";
   }
 
   const wafTone: TelemetryTone =
     wafBlocked <= 0 ? "muted" : hydrationOk === 0 || wafBlocked >= hydrationOk ? "danger" : "warn";
   const play302FailTone: TelemetryTone =
     play302Failed <= 0 ? "muted" : play302Ok === 0 ? "danger" : "warn";
+  const finalizeFailTone: TelemetryTone =
+    finalizeFailed <= 0 ? "muted" : finalizeOk === 0 ? "danger" : "warn";
 
   const hydrationRateTone: TelemetryTone =
     hydrationTotal === 0
@@ -538,6 +565,14 @@ export function buildTikTokRiskViewModel(
       : play302Ok / play302Total >= 0.9
         ? "ok"
         : play302Ok / play302Total >= 0.6
+          ? "warn"
+          : "danger";
+  const finalizeRateTone: TelemetryTone =
+    finalizeTotal === 0
+      ? "muted"
+      : finalizeOk / finalizeTotal >= 0.9
+        ? "ok"
+        : finalizeOk / finalizeTotal >= 0.6
           ? "warn"
           : "danger";
 
@@ -561,6 +596,13 @@ export function buildTikTokRiskViewModel(
     play302SuccessRateText,
     play302RateTone,
     play302FailTone,
+    hasFinalizeTelemetry,
+    finalizeOk,
+    finalizeFailed,
+    finalizeTotal,
+    finalizeSuccessRateText,
+    finalizeRateTone,
+    finalizeFailTone,
   };
 }
 
