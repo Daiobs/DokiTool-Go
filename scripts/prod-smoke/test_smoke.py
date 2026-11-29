@@ -1990,7 +1990,7 @@ class ProdSmokeUnitTests(unittest.TestCase):
             )
             self.assertEqual(
                 sum(1 for c in rep_all["checks"] if c["group"] == "tier_b_platforms" and c["status"] == "PASS"),
-                3,
+                4,
             )
 
     def test_samples_json_matches_platforms_json_ssot(self) -> None:
@@ -2540,7 +2540,7 @@ class ProdSmokeUnitTests(unittest.TestCase):
     def test_c2_four_independent_pools_tier_b_generic_slow_and_interleaved_speedup(self) -> None:
         samples = smoke.load_samples(smoke.DEFAULT_SAMPLES_PATH)
         self.assertEqual(samples["platforms"]["youtube"]["pool"], "youtube_slow")
-        for site in ("vimeo", "reddit", "soundcloud"):
+        for site in ("dailymotion", "vimeo", "reddit", "soundcloud"):
             self.assertEqual(samples["tier_b_platforms"][site]["pool"], "generic_slow")
 
         # 1. Verify Tier-B generic_slow enforces >= 10.0s steady-state spacing
@@ -2551,7 +2551,7 @@ class ProdSmokeUnitTests(unittest.TestCase):
                 clock_tb,
             )
             self.assertEqual(rc_tb, 0, msg=err_tb or out_tb)
-            self.assertEqual(len(srv.parse_Requests), 3)
+            self.assertEqual(len(srv.parse_Requests), 4)
             ts_tb = [r["timestamp"] for r in srv.parse_Requests]
             for prev_ts, next_ts in zip(ts_tb, ts_tb[1:]):
                 self.assertGreaterEqual(next_ts - prev_ts, 10.0)
@@ -2643,6 +2643,158 @@ class ProdSmokeUnitTests(unittest.TestCase):
             first_slow = tail_pools.index("slow_parse")
             last_parse = len(tail_pools) - 1 - tail_pools[::-1].index("parse")
             self.assertLess(first_slow, last_parse, f"expected slow_parse interleaved before final parse, got {tail_pools}")
+
+    def test_429_rate_limited_short_circuits_without_intra_run_retry(self) -> None:
+        clock = FakeClock()
+        calls: dict[str, int] = {}
+
+        def handler(sample_url: str, _rec: dict):
+            plat = "instagram" if "instagram.com" in sample_url else "bilibili"
+            calls[plat] = calls.get(plat, 0) + 1
+            if plat == "instagram":
+                return 429, {
+                    "schema_version": "1.0",
+                    "code": "RATE_LIMITED",
+                    "error": {
+                        "code": "RATE_LIMITED",
+                        "message": "上游限流，请稍后重试",
+                        "retryable": True,
+                        "retry_after_seconds": 30,
+                    },
+                }
+            return 200, make_envelope("bilibili")
+
+        with FakeDokiServer(clock) as srv:
+            srv.custom_parse_handler = handler
+            rc, out, err = self._run_cli(
+                [
+                    "--base-url", srv.base_url,
+                    "--profile", "lite",
+                    "--platforms", "instagram,bilibili",
+                    "--format", "json",
+                ],
+                clock,
+            )
+            self.assertEqual(rc, 1)
+            rep = json.loads(out)
+            by_id = {c["id"]: c for c in rep["checks"]}
+            self.assertEqual(by_id["platform:instagram"]["status"], "FAIL")
+            self.assertEqual(by_id["platform:instagram"]["http_status"], 429)
+            self.assertEqual(by_id["platform:instagram"]["code"], "RATE_LIMITED")
+            self.assertEqual(by_id["platform:instagram"]["retry_count"], 0)
+            self.assertEqual(calls["instagram"], 1)
+            self.assertEqual(by_id["platform:bilibili"]["status"], "PASS")
+            self.assertEqual(calls["bilibili"], 1)
+
+    def test_profile_lite_and_platforms_filter_and_dailymotion_sentinel(self) -> None:
+        samples = smoke.load_samples(smoke.DEFAULT_SAMPLES_PATH)
+        self.assertIn("dailymotion", samples["tier_b_platforms"])
+        for retained in ("vimeo", "reddit", "soundcloud"):
+            self.assertIn(retained, samples["tier_b_platforms"])
+
+        clock = FakeClock()
+        parse_calls: list[str] = []
+
+        def track_parse(sample_url: str, _rec: dict):
+            parse_calls.append(sample_url)
+            if "dailymotion.com" in sample_url:
+                return 200, make_envelope("dailymotion")
+            if "bilibili.com" in sample_url:
+                return 200, make_envelope("bilibili")
+            return 200, make_envelope("douyin")
+
+        with FakeDokiServer(clock) as srv:
+            srv.custom_parse_handler = track_parse
+            # 1. Pure --profile lite without --platforms sends ZERO /api/parse requests.
+            rc_lite, out_lite, err_lite = self._run_cli(
+                ["--base-url", srv.base_url, "--profile", "lite", "--format", "json"],
+                clock,
+            )
+            self.assertEqual(rc_lite, 0, msg=err_lite or out_lite)
+            rep_lite = json.loads(out_lite)
+            self.assertEqual(rep_lite["profile"], "lite")
+            self.assertEqual(parse_calls, [])
+            by_id = {c["id"]: c for c in rep_lite["checks"]}
+            self.assertEqual(by_id["platforms"]["status"], "PASS")
+            self.assertEqual(by_id["youtube_context"]["status"], "PASS")
+            self.assertEqual(by_id["all_platforms"]["status"], "SKIP")
+
+            # 2. --profile lite --platforms bilibili,dailymotion runs only those two platforms.
+            rc_p, out_p, err_p = self._run_cli(
+                [
+                    "--base-url", srv.base_url,
+                    "--profile", "lite",
+                    "--platforms", "bilibili,dailymotion",
+                    "--format", "json",
+                ],
+                clock,
+            )
+            self.assertEqual(rc_p, 0, msg=err_p or out_p)
+            rep_p = json.loads(out_p)
+            self.assertEqual(rep_p["platforms_filter"], ["bilibili", "dailymotion"])
+            self.assertEqual(len(parse_calls), 2)
+            ids_p = {c["id"]: c["status"] for c in rep_p["checks"]}
+            self.assertEqual(ids_p["platform:bilibili"], "PASS")
+            self.assertEqual(ids_p["tier_b:dailymotion"], "PASS")
+
+            # 3. Unknown platform fails closed with SmokeError.
+            rc_bad, _, err_bad = self._run_cli(
+                ["--base-url", srv.base_url, "--profile", "lite", "--platforms", "not_a_platform"],
+                clock,
+            )
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("unknown platform", err_bad)
+
+    def test_select_smoke_profile_fail_closed_classifier(self) -> None:
+        import select_smoke_profile as ssp  # noqa: E402
+
+        known = smoke.load_samples(smoke.DEFAULT_SAMPLES_PATH)["expected_platforms"]
+
+        # Pure docs / frontend / agent changes -> lite with empty platforms
+        d_fe = ssp.classify_smoke_profile(
+            ["frontend/src/monitor/MonitorApp.vue", "docs/CONFIGURATION.md", "tools/dokitool-agent/cli.py"],
+            known_platforms=known,
+        )
+        self.assertEqual(d_fe.profile, "lite")
+        self.assertEqual(d_fe.platforms, ())
+
+        # 1-3 isolated platform adapters -> lite targeting exactly those platforms
+        d_plat = ssp.classify_smoke_profile(
+            ["backend/internal/platform/bilibili/parser.go", "backend/internal/platform/instagram/parser.go"],
+            known_platforms=known,
+        )
+        self.assertEqual(d_plat.profile, "lite")
+        self.assertEqual(d_plat.platforms, ("bilibili", "instagram"))
+        self.assertEqual(d_plat.recommended_args(), ["--profile", "lite", "--platforms", "bilibili,instagram"])
+
+        # >= 4 platforms -> full
+        d_many = ssp.classify_smoke_profile(
+            [
+                "backend/internal/platform/douyin/parser.go",
+                "backend/internal/platform/bilibili/parser.go",
+                "backend/internal/platform/x/parser.go",
+                "backend/internal/platform/weibo/parser.go",
+            ],
+            known_platforms=known,
+        )
+        self.assertEqual(d_many.profile, "full")
+
+        # Shared backend / ytgeneric / ops / empty / malformed path -> fail-closed full
+        for risky_paths in (
+            [],
+            ["backend/internal/shresolver/client.go"],
+            ["backend/internal/api/handler.go"],
+            ["backend/internal/fetch/browser_transport.go"],
+            ["backend/internal/ytengine/variants.go"],
+            ["backend/internal/platform/ytgeneric/generic.go"],
+            ["backend/go.mod"],
+            ["ops/examples/snap.caddy"],
+            [".github/workflows/ci.yml"],
+            ["../escape.txt"],
+            ["unknown-root/file.txt"],
+        ):
+            dec = ssp.classify_smoke_profile(risky_paths, known_platforms=known)
+            self.assertEqual(dec.profile, "full", msg=f"expected full for {risky_paths!r}, got {dec}")
 
 
 if __name__ == "__main__":

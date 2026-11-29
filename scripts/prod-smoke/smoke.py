@@ -49,7 +49,7 @@ DEFAULT_CACHE_CHECK_INTERVAL = 2.0
 DEFAULT_RETRY_INTERVAL = 10.0
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_NON_RETRYABLE_HTTP_STATUSES: frozenset[int] = frozenset(
-    {400, 401, 404, 405, 409, 410}
+    {400, 401, 404, 405, 409, 410, 429}
 )
 DEFAULT_TIMEOUT_SECONDS = 50.0
 DEFAULT_FRONTEND_CONCURRENCY = 6
@@ -61,6 +61,7 @@ DEFAULT_YOUTUBE_CONTEXT_FAIL_MS = 15000
 MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024
 
 VALID_TIERS: tuple[str, ...] = ("tier-a", "tier-b", "all")
+VALID_PROFILES: tuple[str, ...] = ("full", "lite")
 VALID_SERVER_PARSE_MODES: tuple[str, ...] = (
     "required",
     "optional_with_helper",
@@ -1298,6 +1299,28 @@ def parse_group_list(raw_values: Iterable[str] | None) -> list[str]:
     return result
 
 
+def parse_platform_list(
+    raw_values: Iterable[str] | None,
+    valid_platforms: Iterable[str],
+) -> list[str]:
+    if not raw_values:
+        return []
+    allowed = set(valid_platforms)
+    result: list[str] = []
+    for item in raw_values:
+        for token in item.split(","):
+            name = token.strip().lower()
+            if not name:
+                continue
+            if name not in allowed:
+                raise SmokeError(
+                    f"unknown platform '{sanitize_text(name)}' in --platforms"
+                )
+            if name not in result:
+                result.append(name)
+    return result
+
+
 def classify_sample_stale(resp: RawHttpResponse | None) -> tuple[bool, str, str]:
     """Distinguish upstream sample takedown/expiry (SAMPLE_STALE) from parser failure."""
     if resp is None or resp.status == 200:
@@ -1362,6 +1385,8 @@ class SmokeRunner:
         only_groups: Iterable[str] = (),
         skip_groups: Iterable[str] = (),
         enable_rate_limit: bool = False,
+        profile: str = "full",
+        platforms: Iterable[str] = (),
         tier: str = "tier-a",
         tier_b_limit: int | None = None,
         youtube_context_warn_ms: int | None = None,
@@ -1377,6 +1402,18 @@ class SmokeRunner:
         self.only_groups = parse_group_list(only_groups)
         self.skip_groups = set(parse_group_list(skip_groups))
         self.enable_rate_limit = enable_rate_limit
+        if profile not in VALID_PROFILES:
+            raise SmokeError(
+                f"invalid --profile {sanitize_text(profile)!r}; valid: {', '.join(VALID_PROFILES)}"
+            )
+        self.profile = profile
+        known_tier_a = set(str(p) for p in samples.get("expected_platforms", []))
+        tier_b_map = samples.get("tier_b_platforms") if isinstance(samples.get("tier_b_platforms"), dict) else {}
+        known_tier_b = set(str(k) for k in tier_b_map.keys())
+        self.selected_platforms = parse_platform_list(platforms, known_tier_a | known_tier_b)
+        self._selected_platform_set = set(self.selected_platforms)
+        self._selected_tier_a = [p for p in (str(x) for x in samples.get("expected_platforms", [])) if p in self._selected_platform_set]
+        self._selected_tier_b = [p for p in sorted(known_tier_b) if p in self._selected_platform_set]
         if tier not in VALID_TIERS:
             raise SmokeError(f"invalid --tier {sanitize_text(tier)!r}; valid: {', '.join(VALID_TIERS)}")
         self.tier = tier
@@ -2081,6 +2118,8 @@ class SmokeRunner:
         for plat, cfg in dm_cfg.items():
             if not isinstance(cfg, dict):
                 continue
+            if self._selected_platform_set and plat not in self._selected_platform_set:
+                continue
             sample_key = str(cfg.get("sample_key") or plat)
             suffixes = tuple(str(s).lower() for s in cfg.get("expected_allowed_suffixes", []))
             require_all_https = bool(cfg.get("require_all_direct_https"))
@@ -2149,6 +2188,17 @@ class SmokeRunner:
 
     def check_all_platforms(self) -> list[CheckResult]:
         expected_ids = [str(p) for p in self.samples.get("expected_platforms", [])]
+        if self._selected_platform_set:
+            expected_ids = [p for p in expected_ids if p in self._selected_platform_set]
+            if not expected_ids:
+                return [
+                    CheckResult(
+                        id="all_platforms",
+                        group="all_platforms",
+                        status="SKIP",
+                        note="no Tier-A platforms matched --platforms filter",
+                    )
+                ]
         results_by_plat: dict[str, CheckResult] = {}
         reused_ids: list[str] = []
         pool_queues: dict[str, deque[str]] = {}
@@ -2213,7 +2263,18 @@ class SmokeRunner:
                 )
             ]
         keys = sorted(str(k) for k in tier_b_cfg.keys())
-        if self.tier_b_limit is not None and self.tier_b_limit < len(keys):
+        if self._selected_platform_set:
+            keys = [k for k in keys if k in self._selected_platform_set]
+            if not keys:
+                return [
+                    CheckResult(
+                        id="tier_b_platforms",
+                        group="tier_b_platforms",
+                        status="SKIP",
+                        note="no Tier-B platforms matched --platforms filter",
+                    )
+                ]
+        elif self.tier_b_limit is not None and self.tier_b_limit < len(keys):
             # Deterministic UTC day-of-year rotation across the Tier-B long-tail pool
             day_ordinal = self.client.clock.utc_now_fn().timetuple().tm_yday
             offset = day_ordinal % len(keys)
@@ -2503,32 +2564,58 @@ class SmokeRunner:
             elif group == "youtube_context":
                 results.append(self.check_youtube_context())
             elif group == "cache":
-                if self.tier == "tier-b" and group not in only_set:
+                cache_key = str(self.samples.get("cache_sample_key") or "kuaishou")
+                if self.profile == "lite" and group not in only_set:
+                    results.append(CheckResult(id="cache", group="cache", status="SKIP", note="skipped in --profile lite"))
+                elif self._selected_platform_set and cache_key not in self._selected_platform_set and group not in only_set:
+                    results.append(CheckResult(id="cache", group="cache", status="SKIP", note="skipped: not in --platforms filter"))
+                elif self.tier == "tier-b" and group not in only_set:
                     results.append(CheckResult(id="cache", group="cache", status="SKIP", note="skipped in --tier tier-b"))
                 else:
                     results.append(self.check_cache())
             elif group == "x_fast_path":
-                if self.tier == "tier-b" and group not in only_set:
+                if self.profile == "lite" and "x" not in self._selected_platform_set and group not in only_set:
+                    results.append(CheckResult(id="x_fast_path", group="x_fast_path", status="SKIP", note="skipped in --profile lite"))
+                elif self._selected_platform_set and "x" not in self._selected_platform_set and group not in only_set:
+                    results.append(CheckResult(id="x_fast_path", group="x_fast_path", status="SKIP", note="skipped: not in --platforms filter"))
+                elif self.tier == "tier-b" and group not in only_set:
                     results.append(CheckResult(id="x_fast_path", group="x_fast_path", status="SKIP", note="skipped in --tier tier-b"))
                 else:
                     results.append(self.check_x_fast_path())
             elif group == "douyin_domestic":
-                if self.tier == "tier-b" and group not in only_set:
+                if self.profile == "lite" and "douyin" not in self._selected_platform_set and group not in only_set:
+                    results.append(CheckResult(id="douyin_domestic", group="douyin_domestic", status="SKIP", note="skipped in --profile lite"))
+                elif self._selected_platform_set and "douyin" not in self._selected_platform_set and group not in only_set:
+                    results.append(CheckResult(id="douyin_domestic", group="douyin_domestic", status="SKIP", note="skipped: not in --platforms filter"))
+                elif self.tier == "tier-b" and group not in only_set:
                     results.append(CheckResult(id="douyin_domestic", group="douyin_domestic", status="SKIP", note="skipped in --tier tier-b"))
                 else:
                     results.append(self.check_douyin_domestic())
             elif group == "direct_markers":
-                if self.tier == "tier-b" and group not in only_set:
+                dm_keys = set(self.samples.get("direct_marker_platforms", {}).keys())
+                if self.profile == "lite" and not (dm_keys & self._selected_platform_set) and group not in only_set:
+                    results.append(CheckResult(id="direct_markers", group="direct_markers", status="SKIP", note="skipped in --profile lite"))
+                elif self._selected_platform_set and not (dm_keys & self._selected_platform_set) and group not in only_set:
+                    results.append(CheckResult(id="direct_markers", group="direct_markers", status="SKIP", note="skipped: not in --platforms filter"))
+                elif self.tier == "tier-b" and group not in only_set:
                     results.append(CheckResult(id="direct_markers", group="direct_markers", status="SKIP", note="skipped in --tier tier-b"))
                 else:
                     results.extend(self.check_direct_markers())
             elif group == "all_platforms":
-                if self.tier == "tier-b" and group not in only_set:
+                if self.profile == "lite" and not self._selected_tier_a and group not in only_set:
+                    results.append(CheckResult(id="all_platforms", group="all_platforms", status="SKIP", note="skipped in --profile lite (pass --platforms <csv> to target specific platforms)"))
+                elif self._selected_platform_set and not self._selected_tier_a and group not in only_set:
+                    results.append(CheckResult(id="all_platforms", group="all_platforms", status="SKIP", note="skipped: no Tier-A platforms in --platforms filter"))
+                elif self.tier == "tier-b" and not self._selected_tier_a and group not in only_set:
                     results.append(CheckResult(id="all_platforms", group="all_platforms", status="SKIP", note="skipped in --tier tier-b"))
                 else:
                     results.extend(self.check_all_platforms())
             elif group == "tier_b_platforms":
-                if self.tier in ("tier-b", "all") or group in only_set:
+                if self._selected_tier_b:
+                    results.extend(self.check_tier_b_platforms())
+                elif self.profile == "lite" and group not in only_set:
+                    results.append(CheckResult(id="tier_b_platforms", group="tier_b_platforms", status="SKIP", note="skipped in --profile lite"))
+                elif self.tier in ("tier-b", "all") or group in only_set:
                     results.extend(self.check_tier_b_platforms())
                 else:
                     results.append(
@@ -2581,11 +2668,14 @@ class SmokeRunner:
             "schema_version": SCHEMA_VERSION,
             "generated_at_utc": self.client.clock.utc_iso(),
             "target_host": self.client.target_host,
+            "profile": self.profile,
             "tier": self.tier,
             "passed": passed,
             "summary": summary,
             "checks": sanitized_items,
         }
+        if self.selected_platforms:
+            report["platforms_filter"] = list(self.selected_platforms)
         return report
 
 
@@ -2694,6 +2784,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Opt in to the unspaced burst rate_limit (HTTP 429) check (runs last)",
     )
     parser.add_argument(
+        "--profile",
+        choices=VALID_PROFILES,
+        default="full",
+        help="Smoke execution profile: full (default, all 16 Tier-A platforms) or lite (control-plane + optional --platforms)",
+    )
+    parser.add_argument(
+        "--platforms",
+        action="append",
+        default=[],
+        help="Optional comma-separated platform IDs to target (validated against samples.json Tier-A + Tier-B keys)",
+    )
+    parser.add_argument(
         "--tier",
         choices=VALID_TIERS,
         default="tier-a",
@@ -2786,6 +2888,8 @@ def main(argv: list[str] | None = None, *, clock: Clock | None = None) -> int:
                 only_groups=args.only,
                 skip_groups=args.skip,
                 enable_rate_limit=args.enable_rate_limit,
+                profile=args.profile,
+                platforms=args.platforms,
                 tier=args.tier,
                 tier_b_limit=args.tier_b_limit,
                 youtube_context_warn_ms=args.youtube_context_warn_ms,

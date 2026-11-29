@@ -88,6 +88,42 @@ DENO_STATUS_LABELS = {
     'probe_exit_error': '探针进程异常退出',
 }
 
+SEVERITY_LABELS = {
+    'ok': '正常',
+    'degraded_fallback': '回退降级告警（主路径 `tv` 与线上冒烟均正常，仅次级回退 `main` 降级）',
+    'critical': '严重告警（主路径 `tv` 或线上服务异常）',
+}
+
+TRACKED_FALLBACK_ACTIONS = frozenset(
+    {
+        'issue_created',
+        'issue_reopened',
+        'issue_updated',
+        'deduplicated',
+        'dry_run_would_create_issue',
+        'dry_run_would_reopen_issue',
+        'dry_run_would_update_issue',
+    }
+)
+
+
+def derive_canary_severity(deno: Dict[str, Any], smoke: Dict[str, Any]) -> str:
+    """Classify canary health into ok, degraded_fallback (main-only with healthy tv+smoke), or critical."""
+    if deno.get('ok') and smoke.get('ok'):
+        return 'ok'
+    if deno.get('status') == 'degraded_main_only' and smoke.get('ok'):
+        return 'degraded_fallback'
+    return 'critical'
+
+
+def compute_workflow_should_fail(severity: str, action: str) -> bool:
+    """Fail the workflow on critical issues and on first un-debounced fallback failure so streak tracking works."""
+    if severity == 'ok':
+        return False
+    if severity == 'degraded_fallback' and action in TRACKED_FALLBACK_ACTIONS:
+        return False
+    return True
+
 
 class CanaryError(RuntimeError):
     """Configuration, GitHub API, state integrity, or security boundary error."""
@@ -737,6 +773,8 @@ def render_summary_markdown(
 ) -> str:
     observed = parse_timestamp(observed_at, 'observation timestamp').astimezone(SHANGHAI)
     overall_ok = deno['ok'] and smoke['ok']
+    severity = derive_canary_severity(deno, smoke)
+    severity_label = SEVERITY_LABELS.get(severity, safe_text(severity))
     deno_label = DENO_STATUS_LABELS.get(deno['status'], safe_text(deno['status']))
     player_cell = f'`{deno["player_id"]}`' if deno['player_id'] else '`-`'
     deno_ver = f'`{deno["deno_version"]}`' if deno['deno_version'] else '`-`'
@@ -745,6 +783,7 @@ def render_summary_markdown(
 
     lines = [
         f'检查时间：{observed:%Y-%m-%d %H:%M:%S}（北京时间）',
+        f'告警级别：{severity_label}',
         f'连续失败次数：`{consecutive_failures}`（防抖阈值：`{debounce_threshold}`）',
         f'故障指纹：`{fingerprint or "none"}`',
         '',
@@ -825,6 +864,7 @@ def evaluate_and_apply(
 
     observed_at = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc).isoformat()
     overall_ok = bool(deno['ok'] and smoke['ok'])
+    severity = derive_canary_severity(deno, smoke)
     fingerprint = compute_failure_fingerprint(deno, smoke)
 
     issue, prev_state = (find_managed_issue(api) if api is not None else (None, None))
@@ -854,6 +894,8 @@ def evaluate_and_apply(
     existing_issue_url = f'https://github.com/{TARGET}/issues/{issue["number"]}' if issue else None
     result: Dict[str, Any] = {
         'overall_ok': overall_ok,
+        'severity': severity,
+        'workflow_should_fail': False,
         'action': 'healthy_noop',
         'consecutive_failures': consecutive_failures,
         'debounce_threshold': debounce_threshold,
@@ -865,6 +907,11 @@ def evaluate_and_apply(
         'issue_url': None,
         'summary_markdown': summary_md,
     }
+
+    def finalize_result(action: str) -> Dict[str, Any]:
+        result['action'] = action
+        result['workflow_should_fail'] = compute_workflow_should_fail(severity, action)
+        return result
 
     if overall_ok:
         if issue_open and issue is not None:
@@ -883,13 +930,12 @@ def evaluate_and_apply(
             )
             body = make_issue_body('上游 Canary 巡检已恢复', summary_md, new_state)
             if dry_run:
-                result['action'] = 'dry_run_would_close_issue'
-                return result
+                return finalize_result('dry_run_would_close_issue')
             if prev_state is None or prev_state.get('status') != 'recovered':
                 api.request('POST', f'/repos/{TARGET}/issues/{issue["number"]}/comments', {'body': body})
             api.request('PATCH', f'/repos/{TARGET}/issues/{issue["number"]}', {'state': 'closed'})
-            result['action'] = 'issue_closed'
-        return result
+            return finalize_result('issue_closed')
+        return finalize_result('healthy_noop')
 
     # Current run failed.
     new_state = normalize_state(
@@ -912,26 +958,21 @@ def evaluate_and_apply(
             and prev_state.get('status') == 'failing'
             and prev_state.get('fingerprint') == fingerprint
         ):
-            result['action'] = 'deduplicated'
-            return result
+            return finalize_result('deduplicated')
         body = make_issue_body('上游 Canary 告警状态变更', summary_md, new_state)
         if dry_run:
-            result['action'] = 'dry_run_would_update_issue'
-            return result
+            return finalize_result('dry_run_would_update_issue')
         api.request('POST', f'/repos/{TARGET}/issues/{issue["number"]}/comments', {'body': body})
-        result['action'] = 'issue_updated'
-        return result
+        return finalize_result('issue_updated')
 
     if consecutive_failures < debounce_threshold:
-        result['action'] = 'suppressed_debounce'
-        return result
+        return finalize_result('suppressed_debounce')
 
     assert_desensitized(TITLE, description='Issue title')
     body = make_issue_body('上游 Canary 连续异常告警', summary_md, new_state)
     if issue is None:
         if dry_run:
-            result['action'] = 'dry_run_would_create_issue'
-            return result
+            return finalize_result('dry_run_would_create_issue')
         base_payload = {'title': TITLE, 'body': body, 'assignees': [OWNER]}
         try:
             created, _ = api.request(
@@ -945,19 +986,16 @@ def evaluate_and_apply(
             created, _ = api.request('POST', '/repos/' + TARGET + '/issues', base_payload)
         if type(created.get('number')) is not int or created['number'] <= 0:
             raise CanaryError('Issue creation outcome is unknown')
-        result['action'] = 'issue_created'
         result['issue_url'] = f'https://github.com/{TARGET}/issues/{created["number"]}'
-        return result
+        return finalize_result('issue_created')
 
     if issue_closed:
         result['issue_url'] = existing_issue_url
         if dry_run:
-            result['action'] = 'dry_run_would_reopen_issue'
-            return result
+            return finalize_result('dry_run_would_reopen_issue')
         api.request('PATCH', f'/repos/{TARGET}/issues/{issue["number"]}', {'state': 'open'})
         api.request('POST', f'/repos/{TARGET}/issues/{issue["number"]}/comments', {'body': body})
-        result['action'] = 'issue_reopened'
-        return result
+        return finalize_result('issue_reopened')
 
     raise CanaryError('Unsupported managed Issue state')
 
@@ -1052,7 +1090,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         with open(summary_file, 'a', encoding='utf-8', newline='\n') as handle:
             handle.write(summary_text)
 
-    return 0 if result['overall_ok'] else 1
+    if result['severity'] == 'degraded_fallback' and not result['workflow_should_fail']:
+        if os.environ.get('GITHUB_ACTIONS') == 'true':
+            warn_msg = (
+                f'YouTube main fallback degraded (player={result["player_id"] or "unknown"}, '
+                f'tv primary + prod smoke healthy; action={result["action"]})'
+            )
+            assert_desensitized(warn_msg, description='Actions warning annotation')
+            print('::warning title=YouTube main fallback degraded::' + warn_msg, file=sys.stderr)
+        return 0
+
+    return 1 if result['workflow_should_fail'] else 0
 
 
 def cli(argv: Optional[Sequence[str]] = None) -> int:
