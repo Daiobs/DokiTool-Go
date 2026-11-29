@@ -119,6 +119,29 @@ class ReleaseChangeSurfaceTests(unittest.TestCase):
         self.assertFalse(res_zero.frontend_static)
         self.assertFalse(res_zero.extension_zip)
         self.assertEqual(res_zero.stage2_browser_profile, "skip")
+        self.assertNotIn("frontend-static", res_zero.reasons)
+        self.assertNotIn("extension-zip", res_zero.reasons)
+        self.assertNotIn("stage2-full-core", res_zero.reasons)
+
+        # Shared core/downloads/brand inputs mark extension_zip=True in path-only mode
+        for shared_ext_path in (
+            "frontend/src/core/capabilityHub.ts",
+            "frontend/src/downloads/session.ts",
+            "frontend/brand-originals/dokitool-favicon.png",
+        ):
+            res_shared = MOD.classify_release_surface([shared_ext_path])
+            self.assertTrue(res_shared.extension_zip, f"{shared_ext_path} should set extension_zip=True")
+            self.assertEqual(res_shared.stage2_browser_profile, "full")
+
+        # P1-1B: Empty path list with two differing manifests MUST still fail closed (never fail open)
+        empty_with_manifests = MOD.classify_release_surface(
+            [],
+            prev_manifest=prev_m,
+            target_manifest=target_m,
+        )
+        self.assertTrue(empty_with_manifests.tokyo_backend)
+        self.assertTrue(empty_with_manifests.frontend_static)
+        self.assertEqual(empty_with_manifests.stage2_browser_profile, "full")
 
     def test_fail_closed_on_empty_or_invalid_paths_and_cli_stdin(self) -> None:
         empty = MOD.classify_release_surface([])
@@ -129,6 +152,34 @@ class ReleaseChangeSurfaceTests(unittest.TestCase):
         bad = MOD.classify_release_surface(["../etc/passwd"])
         self.assertTrue(bad.tokyo_backend)
         self.assertEqual(bad.stage2_browser_profile, "full")
+
+        # P1-1A: Empty --files-stdin with no SHAs MUST fail closed (never fail open)
+        proc_empty = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT_PATH), "--files-stdin"],
+            input="",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_empty.returncode, 0, msg=proc_empty.stderr)
+        payload_empty = json.loads(proc_empty.stdout)
+        self.assertTrue(payload_empty["tokyo_backend"])
+        self.assertTrue(payload_empty["frontend_static"])
+        self.assertEqual(payload_empty["stage2_browser_profile"], "full")
+
+        # Malformed/missing --manifest emits fail-closed JSON and exits 1 (no traceback)
+        proc_bad_manifest = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT_PATH), "--manifest", "/nonexistent/release-manifest.json", "--files-stdin"],
+            input="README.md\n",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_bad_manifest.returncode, 1)
+        self.assertEqual(proc_bad_manifest.stderr, "")
+        payload_bad = json.loads(proc_bad_manifest.stdout)
+        self.assertTrue(payload_bad["tokyo_backend"])
+        self.assertEqual(payload_bad["stage2_browser_profile"], "full")
 
         proc = subprocess.run(
             [sys.executable, "-B", str(SCRIPT_PATH), "--files-stdin"],

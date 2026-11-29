@@ -353,7 +353,7 @@ jobs:
                   return ""
               text = changelog.read_text(encoding="utf-8")
               pattern = re.compile(
-                  rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+                  rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## |\Z)",
                   re.MULTILINE | re.DOTALL,
               )
               match = pattern.search(text)
@@ -402,6 +402,11 @@ jobs:
           notes_path.write_text("\n".join(lines), encoding="utf-8")
           PY
 
+          POST_TAG_LS_OUT="$(git ls-remote --tags origin "refs/tags/${RELEASE_TAG}")"
+          if [ -n "$POST_TAG_LS_OUT" ]; then
+            echo "Error: Git tag '${RELEASE_TAG}' appeared during build; refusing to bind release to an existing tag" >&2
+            exit 1
+          fi
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Error: release ${RELEASE_TAG} already exists; refusing to overwrite immutable release artifacts" >&2
             exit 1

@@ -45,11 +45,17 @@ SHANGHAI_ADVISORY_PREFIXES = (
 )
 SHANGHAI_ADVISORY_EXACT = frozenset({"backend/go.mod", "backend/go.sum"})
 
-EXTENSION_PREFIXES = ("frontend/src/extension/",)
+EXTENSION_PREFIXES = (
+    "frontend/src/extension/",
+    "frontend/src/core/",
+    "frontend/src/downloads/",
+)
 EXTENSION_EXACT = frozenset(
     {
         "frontend/src/core/extensionReleaseMeta.json",
         "frontend/scripts/build-extension.mjs",
+        "frontend/brand-originals/dokitool-favicon.png",
+        "frontend/public/licenses/mediabunny-MPL-2.0.txt",
     }
 )
 
@@ -174,7 +180,7 @@ def classify_release_surface(
     allow_empty_paths: bool = False,
 ) -> ChangeSurface:
     raw_list = list(paths)
-    if not raw_list and not allow_empty_paths and not (prev_manifest and target_manifest):
+    if not raw_list and not allow_empty_paths:
         return _fail_closed_surface("fail-closed: empty changed file list")
 
     tokyo_backend = False
@@ -192,6 +198,10 @@ def classify_release_surface(
     def add_reason(label: str) -> None:
         if label not in reasons:
             reasons.append(label)
+
+    def remove_reason(label: str) -> None:
+        while label in reasons:
+            reasons.remove(label)
 
     for raw in raw_list:
         path = _normalize_path(raw)
@@ -258,6 +268,8 @@ def classify_release_surface(
                 add_reason("manifest:frontend-dist-changed")
             else:
                 frontend_static = False
+                remove_reason("frontend-static")
+                add_reason("manifest:frontend-zero-diff")
 
         if prev_ext and targ_ext:
             if not ext_identical:
@@ -266,9 +278,12 @@ def classify_release_surface(
                 add_reason("manifest:extension-zip-changed")
             else:
                 extension_zip = False
+                remove_reason("extension-zip")
+                add_reason("manifest:extension-zero-diff")
 
         if fe_identical and ext_identical and not caddy_config:
             stage2_full = False
+            remove_reason("stage2-full-core")
 
     if shanghai_required:
         shanghai_mode = "required"
@@ -303,10 +318,11 @@ def changed_files_between_commits(
     repo_root: Path,
     from_sha: str,
     to_sha: str,
-) -> tuple[list[str] | None, str | None]:
+) -> tuple[list[str] | None, bool, str | None]:
     if not COMMIT_SHA_RE.fullmatch(from_sha) or not COMMIT_SHA_RE.fullmatch(to_sha):
-        return None, f"invalid commit SHA format (from={from_sha!r}, to={to_sha!r})"
+        return None, False, f"invalid commit SHA format (from={from_sha!r}, to={to_sha!r})"
 
+    resolved: dict[str, str] = {}
     for label, sha in (("from", from_sha), ("to", to_sha)):
         check = subprocess.run(
             ["git", "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"],
@@ -314,9 +330,12 @@ def changed_files_between_commits(
             capture_output=True,
             text=True,
         )
-        if check.returncode != 0:
-            return None, f"{label} commit {sha} is unavailable in local git history"
+        canonical = check.stdout.strip().lower()
+        if check.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", canonical):
+            return None, False, f"{label} commit {sha} is unavailable in local git history"
+        resolved[label] = canonical
 
+    same_commit = resolved["from"] == resolved["to"]
     diff = subprocess.run(
         [
             "git",
@@ -327,7 +346,7 @@ def changed_files_between_commits(
             "--name-only",
             "--diff-filter=ACDMRTUXB",
             "-z",
-            f"{from_sha}..{to_sha}",
+            f"{resolved['from']}..{resolved['to']}",
             "--",
         ],
         cwd=repo_root,
@@ -335,11 +354,11 @@ def changed_files_between_commits(
     )
     if diff.returncode != 0:
         stderr = diff.stderr.decode("utf-8", errors="replace").strip()
-        return None, f"git diff failed: {stderr or diff.returncode}"
+        return None, False, f"git diff failed: {stderr or diff.returncode}"
 
     raw_items = [item for item in diff.stdout.split(b"\x00") if item]
     paths = [item.decode("utf-8", errors="surrogateescape") for item in raw_items]
-    return paths, None
+    return paths, same_commit, None
 
 
 def _load_manifest(path: Path | None) -> dict[str, Any] | None:
@@ -361,8 +380,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--files-stdin", action="store_true", help="Read changed file paths from stdin instead of git.")
     args = parser.parse_args(argv)
 
-    prev_manifest = _load_manifest(args.prev_manifest)
-    target_manifest = _load_manifest(args.manifest)
+    try:
+        prev_manifest = _load_manifest(args.prev_manifest)
+        target_manifest = _load_manifest(args.manifest)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        surface = _fail_closed_surface(f"fail-closed: invalid manifest ({exc})")
+        print(json.dumps(surface.to_dict(), ensure_ascii=False, indent=2))
+        return 1
 
     from_sha = (args.from_sha or (str(prev_manifest.get("source_sha") or "") if prev_manifest else "")).strip()
     to_sha = (args.to_sha or (str(target_manifest.get("source_sha") or "") if target_manifest else "")).strip()
@@ -370,18 +394,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.files_stdin:
         paths = [line.rstrip("\r\n") for line in sys.stdin if line.rstrip("\r\n")]
         surface = classify_release_surface(
-        paths,
-        prev_manifest=prev_manifest,
-        target_manifest=target_manifest,
-        allow_empty_paths=(from_sha.lower() == to_sha.lower()),
-    )
+            paths,
+            prev_manifest=prev_manifest,
+            target_manifest=target_manifest,
+            allow_empty_paths=(bool(from_sha) and bool(to_sha) and from_sha.lower() == to_sha.lower()),
+        )
         print(json.dumps(surface.to_dict(), ensure_ascii=False, indent=2))
         return 0
 
     if not from_sha or not to_sha:
         parser.error("Provide --from-sha and --to-sha (or --prev-manifest / --manifest), or use --files-stdin")
 
-    paths, err = changed_files_between_commits(args.repo, from_sha, to_sha)
+    paths, same_commit, err = changed_files_between_commits(args.repo, from_sha, to_sha)
     if err is not None or paths is None:
         surface = _fail_closed_surface(f"fail-closed: {err}")
         print(json.dumps(surface.to_dict(), ensure_ascii=False, indent=2))
@@ -391,7 +415,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         paths,
         prev_manifest=prev_manifest,
         target_manifest=target_manifest,
-        allow_empty_paths=(from_sha.lower() == to_sha.lower()),
+        allow_empty_paths=same_commit,
     )
     print(json.dumps(surface.to_dict(), ensure_ascii=False, indent=2))
     return 0

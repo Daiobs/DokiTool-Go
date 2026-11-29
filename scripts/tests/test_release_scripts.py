@@ -329,9 +329,9 @@ sys.exit(22)
             self.assertTrue((fe_link / "assets" / "old-chunk.js").is_file())
             self.assertTrue((fe_link / "assets" / "new-chunk.js").is_file())
 
-            # Roll back to previous release using --release build-1111111
+            # Roll back to previous release using --release=build-1111111 (= form)
             rb = subprocess.run(
-                ["bash", str(ROLLBACK_SCRIPT), "--release", "build-1111111"],
+                ["bash", str(ROLLBACK_SCRIPT), "--release=build-1111111"],
                 env=sb["env"],  # type: ignore[arg-type]
                 capture_output=True,
                 text=True,
@@ -346,8 +346,8 @@ sys.exit(22)
             self.assertIn("ExecReload=/bin/kill -HUP $MAINPID", rb_dropin)
 
     def test_deploy_refuses_higher_precedence_shadowing_dropin(self) -> None:
+        # Case 1: 90-release-exec.conf sorts BEFORE a33-transport-exp.conf ('9' < 'a') -> MUST fail closed
         with tempfile.TemporaryDirectory() as raw_tmp:
-            # 90-release-exec.conf sorts BEFORE a33-transport-exp.conf ('9' < 'a') -> MUST fail closed!
             sb = self._setup_sandbox(Path(raw_tmp), exec_args_conf="inherit", dropin_filename="90-release-exec.conf")
             proc = subprocess.run(
                 ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
@@ -359,6 +359,78 @@ sys.exit(22)
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("a33-transport-exp.conf", proc.stderr)
             self.assertFalse((sb["releases_root"] / NEW_SHA).exists())  # type: ignore[operator]
+
+        # Case 2: Empty ExecStart= or spaced 'ExecStart = ...' in a higher-precedence drop-in MUST fail closed
+        for label, extra_body in (
+            ("empty-clear", "[Service]\nExecStart=\n"),
+            ("spaced-override", "[Service]\nExecStart = /usr/bin/true\n"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as raw_tmp:
+                sb = self._setup_sandbox(
+                    Path(raw_tmp),
+                    exec_args_conf="inherit",
+                    dropin_filename="zm-release-exec.conf",
+                    extra_dropins={"zz-conflict.conf": extra_body},
+                )
+                proc = subprocess.run(
+                    ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                    env=sb["env"],  # type: ignore[arg-type]
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("zz-conflict.conf", proc.stderr)
+
+        # Case 3: Commented '# ExecStart=' or [Unit] section in a higher drop-in does NOT false-positive
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            sb = self._setup_sandbox(
+                Path(raw_tmp),
+                exec_args_conf="inherit",
+                dropin_filename="zm-release-exec.conf",
+                extra_dropins={
+                    "zz-env-only.conf": "[Unit]\nDescription=harmless\n[Service]\n# ExecStart=/ignored\nEnvironment=FOO=bar\n"
+                },
+            )
+            proc = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+        # Case 4: Leading-dot DROPIN_FILENAME (.zz-release.conf) is rejected fail-closed
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            sb = self._setup_sandbox(Path(raw_tmp), exec_args_conf="inherit", dropin_filename=".zz-release.conf")
+            proc = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("invalid DROPIN_FILENAME", proc.stderr)
+
+        # Case 5: Systemd metacharacters (backslash / $) in inherited active ExecStart are rejected
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            sb = self._setup_sandbox(Path(raw_tmp), exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+            bad_conf = sb["dropin_dir"] / "a33-transport-exp.conf"  # type: ignore[operator]
+            bad_conf.write_text(
+                "[Service]\nExecStart=\nExecStart=/bin/dokitool serve -listen 127.0.0.1:19963 $BAD \\\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("disallowed characters", proc.stderr)
 
     def test_deploy_refuses_explicit_exec_args_drift(self) -> None:
         with tempfile.TemporaryDirectory() as raw_tmp:

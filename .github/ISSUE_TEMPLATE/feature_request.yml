@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please check [docs/PLATFORM-ARCHITECTURE.md](../../docs/PLATFORM-ARCHITECTURE.md) before proposing new platforms or architectural changes.
+        Please check [docs/PLATFORM-ARCHITECTURE.md](https://github.com/Daiobs/DokiTool-Go/blob/main/docs/PLATFORM-ARCHITECTURE.md) before proposing new platforms or architectural changes.
         Remember: DokiTool strictly enforces **zero user cookies/login**, **zero server media relay**, and **least-privilege MV3 permissions**.
 
   - type: textarea

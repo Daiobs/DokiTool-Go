@@ -7,7 +7,7 @@ body:
       value: |
         > **Public Repository Redaction Notice**
         > Do **NOT** paste Bearer tokens, API keys, cookies, signed CDN URLs (with query parameters or `xsec_token`/`ticket`/`sig`), server IP addresses, SSH hostnames, or local workstation home paths.
-        > For security vulnerabilities, please follow [SECURITY.md](../../SECURITY.md) instead of opening a public issue.
+        > For security vulnerabilities, please follow [SECURITY.md](https://github.com/Daiobs/DokiTool-Go/blob/main/SECURITY.md) instead of opening a public issue.
 
   - type: dropdown
     id: surface

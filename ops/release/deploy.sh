@@ -151,7 +151,9 @@ cleanup_stage() {
   flock -u 9 2>/dev/null || true
   rm -rf "$STAGE_DIR"
 }
-trap cleanup_stage EXIT INT TERM
+trap cleanup_stage EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 log() {
   printf '[deploy %s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
@@ -259,7 +261,7 @@ if missing:
     sys.exit(1)
 
 if "DROPIN_FILENAME" in found:
-    if not re.fullmatch(r"[A-Za-z0-9._-]+\.conf", found["DROPIN_FILENAME"]):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.conf", found["DROPIN_FILENAME"]):
         print(f"Error: invalid DROPIN_FILENAME '{found['DROPIN_FILENAME']}' in {conf_path}", file=sys.stderr)
         sys.exit(1)
 
@@ -308,7 +310,7 @@ while IFS= read -r line || [ -n "$line" ]; do
 done < "$RELEASE_CONF"
 
 DROPIN_FILENAME="${DOKITOOL_DROPIN_FILENAME:-${CONF_DROPIN_FILENAME:-90-release-exec.conf}}"
-if [[ ! "$DROPIN_FILENAME" =~ ^[A-Za-z0-9._-]+\.conf$ ]]; then
+if [[ ! "$DROPIN_FILENAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.conf$ ]]; then
   echo "Error: invalid drop-in filename '${DROPIN_FILENAME}'" >&2
   exit 2
 fi
@@ -333,9 +335,10 @@ if ! flock -n 9; then
   exit 1
 fi
 
-# Fail-closed guard against higher-precedence ExecStart drop-ins silently shadowing DROPIN_FILE.
+# Fail-closed guard against higher-precedence ExecStart drop-ins silently shadowing or clearing DROPIN_FILE.
 DROPIN_DIR_ENV="$SYSTEMD_DROPIN_DIR" TARGET_DROPIN_ENV="$DROPIN_FILENAME" "$PYTHON_BIN" - <<'PY'
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -350,8 +353,12 @@ for conf in sorted(dropin_dir.glob("*.conf"), key=lambda p: p.name.encode("utf-8
         continue
     try:
         lines = conf.read_text(encoding="utf-8", errors="ignore").splitlines()
-    except OSError:
-        continue
+    except OSError as exc:
+        print(
+            f"Error: unable to inspect higher-precedence systemd drop-in '{conf.name}': {exc}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     in_service = False
     for raw in lines:
         line = raw.strip()
@@ -360,16 +367,14 @@ for conf in sorted(dropin_dir.glob("*.conf"), key=lambda p: p.name.encode("utf-8
         if line.startswith("[") and line.endswith("]"):
             in_service = line.lower() == "[service]"
             continue
-        if in_service and line.startswith("ExecStart="):
-            val = line[len("ExecStart="):].strip()
-            if val:
-                shadowing.append(conf.name)
-                break
+        if in_service and re.match(r"^ExecStart\s*=", line):
+            shadowing.append(conf.name)
+            break
 
 if shadowing:
     joined = ", ".join(shadowing)
     print(
-        f"Error: higher-precedence systemd drop-in(s) define ExecStart= and would silently shadow "
+        f"Error: higher-precedence systemd drop-in(s) define or clear ExecStart= and would silently shadow "
         f"'{target_name}': {joined}. Update DROPIN_FILENAME (e.g. zz-release-exec.conf) or retire "
         f"the conflicting ExecStart drop-in(s) before deploying.",
         file=sys.stderr,
@@ -422,8 +427,8 @@ if expected_args == "inherit":
             file=sys.stderr,
         )
         sys.exit(1)
-    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in exec_args) or any(tok in exec_args for tok in (";", chr(96), chr(36) + chr(40), "|", "&", "<", ">")):
-        print(f"Error: refusing to inherit unsafe characters in active ExecStart arguments: {exec_args!r}", file=sys.stderr)
+    if not re.fullmatch(r"[A-Za-z0-9_.:/=,@+\[\] -]+", exec_args):
+        print(f"Error: refusing to inherit disallowed characters in active ExecStart arguments: {exec_args!r}", file=sys.stderr)
         sys.exit(1)
     effective_args = exec_args
 else:
