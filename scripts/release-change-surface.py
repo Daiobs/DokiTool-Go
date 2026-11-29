@@ -4,6 +4,13 @@
 Zero third-party dependencies (Python 3.9+ stdlib only). Replaces fragile Markdown
 release-issue table parsing with machine-readable diff + SLSA-verified manifest
 classification for Stage 1 (Tokyo/Shanghai) and Stage 2 (headless Chrome) orchestration.
+
+Exit-code & structured-output contract:
+- Always emits a complete JSON object to stdout (never raw tracebacks on abnormal inputs).
+- Exit 0: valid classification succeeded (`fail_closed: false`, `error: null`).
+- Exit 1: abnormal input or diff/manifest failure triggered fail-closed fallback
+  (`fail_closed: true`, `error: "<detail>"`, all conservative deploy/verification gates enabled).
+- Exit 2: invalid CLI syntax (argparse).
 """
 from __future__ import annotations
 
@@ -18,6 +25,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 ROOT = Path(__file__).resolve().parent.parent
 COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 # Paths that directly execute on the Shanghai pull-worker node.
 SHANGHAI_REQUIRED_PREFIXES = ("backend/cmd/shanghai-resolver/",)
@@ -113,9 +121,13 @@ class ChangeSurface:
     stage2_browser_profile: str  # "skip" | "lite" | "full"
     changed_count: int
     reasons: tuple[str, ...]
+    fail_closed: bool = False
+    error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "fail_closed": self.fail_closed,
+            "error": self.error,
             "tokyo_backend": self.tokyo_backend,
             "shanghai_node_upgrade": self.shanghai_node_upgrade,
             "frontend_static": self.frontend_static,
@@ -144,7 +156,8 @@ def _normalize_path(raw: str) -> str | None:
     return normalized
 
 
-def _fail_closed_surface(reason: str, changed_count: int = 0) -> ChangeSurface:
+def _fail_closed_surface(error: str, changed_count: int = 0) -> ChangeSurface:
+    clean_error = error.removeprefix("fail-closed:").strip() or "unknown error"
     return ChangeSurface(
         tokyo_backend=True,
         shanghai_node_upgrade="advisory",
@@ -156,8 +169,29 @@ def _fail_closed_surface(reason: str, changed_count: int = 0) -> ChangeSurface:
         runtime_pins=True,
         stage2_browser_profile="full",
         changed_count=changed_count,
-        reasons=(reason,),
+        reasons=(f"fail-closed: {clean_error}",),
+        fail_closed=True,
+        error=clean_error,
     )
+
+
+def _validate_manifest_object(manifest: Any, label: str) -> str | None:
+    if not isinstance(manifest, Mapping):
+        return f"{label} manifest must be a JSON object"
+    source_sha = manifest.get("source_sha")
+    if source_sha is not None:
+        if not isinstance(source_sha, str) or not COMMIT_SHA_RE.fullmatch(source_sha.strip()):
+            return f"{label} manifest has invalid source_sha: {source_sha!r}"
+    artifacts = manifest.get("artifacts")
+    if not isinstance(artifacts, Mapping):
+        return f"{label} manifest must contain an 'artifacts' object"
+    for name, entry in artifacts.items():
+        if not isinstance(name, str) or not name or not isinstance(entry, Mapping):
+            return f"{label} manifest has invalid artifact entry: {name!r}"
+        digest = entry.get("sha256")
+        if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest.strip()):
+            return f"{label} manifest has invalid sha256 for {name!r}"
+    return None
 
 
 def _artifact_sha(manifest: Mapping[str, Any] | None, name: str) -> str:
@@ -179,9 +213,18 @@ def classify_release_surface(
     target_manifest: Mapping[str, Any] | None = None,
     allow_empty_paths: bool = False,
 ) -> ChangeSurface:
+    if prev_manifest is not None:
+        manifest_err = _validate_manifest_object(prev_manifest, "prev")
+        if manifest_err is not None:
+            return _fail_closed_surface(f"invalid manifest ({manifest_err})")
+    if target_manifest is not None:
+        manifest_err = _validate_manifest_object(target_manifest, "target")
+        if manifest_err is not None:
+            return _fail_closed_surface(f"invalid manifest ({manifest_err})")
+
     raw_list = list(paths)
     if not raw_list and not allow_empty_paths:
-        return _fail_closed_surface("fail-closed: empty changed file list")
+        return _fail_closed_surface("empty changed file list")
 
     tokyo_backend = False
     shanghai_required = False
@@ -323,6 +366,7 @@ def changed_files_between_commits(
         return None, False, f"invalid commit SHA format (from={from_sha!r}, to={to_sha!r})"
 
     resolved: dict[str, str] = {}
+    trees: dict[str, str] = {}
     for label, sha in (("from", from_sha), ("to", to_sha)):
         check = subprocess.run(
             ["git", "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"],
@@ -335,7 +379,18 @@ def changed_files_between_commits(
             return None, False, f"{label} commit {sha} is unavailable in local git history"
         resolved[label] = canonical
 
-    same_commit = resolved["from"] == resolved["to"]
+        tree_check = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{canonical}^{{tree}}"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+        tree_sha = tree_check.stdout.strip().lower()
+        if tree_check.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", tree_sha):
+            return None, False, f"{label} tree for {sha} is unavailable in local git history"
+        trees[label] = tree_sha
+
+    same_tree = resolved["from"] == resolved["to"] or trees["from"] == trees["to"]
     diff = subprocess.run(
         [
             "git",
@@ -358,16 +413,22 @@ def changed_files_between_commits(
 
     raw_items = [item for item in diff.stdout.split(b"\x00") if item]
     paths = [item.decode("utf-8", errors="surrogateescape") for item in raw_items]
-    return paths, same_commit, None
+    return paths, same_tree, None
 
 
-def _load_manifest(path: Path | None) -> dict[str, Any] | None:
+def _load_manifest(path: Path | None, label: str) -> dict[str, Any] | None:
     if path is None:
         return None
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError(f"manifest must be a JSON object: {path}")
+    err = _validate_manifest_object(data, label)
+    if err is not None:
+        raise ValueError(err)
     return data
+
+
+def _emit_surface(surface: ChangeSurface) -> int:
+    print(json.dumps(surface.to_dict(), ensure_ascii=False, indent=2))
+    return 1 if surface.fail_closed else 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -381,17 +442,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        prev_manifest = _load_manifest(args.prev_manifest)
-        target_manifest = _load_manifest(args.manifest)
+        prev_manifest = _load_manifest(args.prev_manifest, "prev")
+        target_manifest = _load_manifest(args.manifest, "target")
     except (OSError, ValueError, json.JSONDecodeError) as exc:
-        surface = _fail_closed_surface(f"fail-closed: invalid manifest ({exc})")
-        print(json.dumps(surface.to_dict(), ensure_ascii=False, indent=2))
-        return 1
+        return _emit_surface(_fail_closed_surface(f"invalid manifest ({exc})"))
 
     from_sha = (args.from_sha or (str(prev_manifest.get("source_sha") or "") if prev_manifest else "")).strip()
     to_sha = (args.to_sha or (str(target_manifest.get("source_sha") or "") if target_manifest else "")).strip()
 
     if args.files_stdin:
+        if (from_sha and not COMMIT_SHA_RE.fullmatch(from_sha)) or (to_sha and not COMMIT_SHA_RE.fullmatch(to_sha)):
+            return _emit_surface(
+                _fail_closed_surface(f"invalid commit SHA format (from={from_sha!r}, to={to_sha!r})")
+            )
         paths = [line.rstrip("\r\n") for line in sys.stdin if line.rstrip("\r\n")]
         surface = classify_release_surface(
             paths,
@@ -399,26 +462,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             target_manifest=target_manifest,
             allow_empty_paths=(bool(from_sha) and bool(to_sha) and from_sha.lower() == to_sha.lower()),
         )
-        print(json.dumps(surface.to_dict(), ensure_ascii=False, indent=2))
-        return 0
+        return _emit_surface(surface)
 
     if not from_sha or not to_sha:
-        parser.error("Provide --from-sha and --to-sha (or --prev-manifest / --manifest), or use --files-stdin")
+        return _emit_surface(
+            _fail_closed_surface(
+                "missing required --from-sha or --to-sha (or manifest source_sha); pass both or use --files-stdin"
+            )
+        )
 
-    paths, same_commit, err = changed_files_between_commits(args.repo, from_sha, to_sha)
+    paths, same_tree, err = changed_files_between_commits(args.repo, from_sha, to_sha)
     if err is not None or paths is None:
-        surface = _fail_closed_surface(f"fail-closed: {err}")
-        print(json.dumps(surface.to_dict(), ensure_ascii=False, indent=2))
-        return 1
+        return _emit_surface(_fail_closed_surface(err or "git diff returned no paths"))
 
     surface = classify_release_surface(
         paths,
         prev_manifest=prev_manifest,
         target_manifest=target_manifest,
-        allow_empty_paths=same_commit,
+        allow_empty_paths=same_tree,
     )
-    print(json.dumps(surface.to_dict(), ensure_ascii=False, indent=2))
-    return 0
+    return _emit_surface(surface)
 
 
 if __name__ == "__main__":

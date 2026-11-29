@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -139,21 +140,27 @@ class ReleaseChangeSurfaceTests(unittest.TestCase):
             prev_manifest=prev_m,
             target_manifest=target_m,
         )
+        self.assertTrue(empty_with_manifests.fail_closed)
+        self.assertIsNotNone(empty_with_manifests.error)
         self.assertTrue(empty_with_manifests.tokyo_backend)
         self.assertTrue(empty_with_manifests.frontend_static)
         self.assertEqual(empty_with_manifests.stage2_browser_profile, "full")
 
-    def test_fail_closed_on_empty_or_invalid_paths_and_cli_stdin(self) -> None:
+    def test_fail_closed_exit_code_and_structured_json_contract_parity(self) -> None:
         empty = MOD.classify_release_surface([])
+        self.assertTrue(empty.fail_closed)
+        self.assertEqual(empty.error, "empty changed file list")
         self.assertTrue(empty.tokyo_backend)
         self.assertTrue(empty.frontend_static)
         self.assertEqual(empty.stage2_browser_profile, "full")
 
         bad = MOD.classify_release_surface(["../etc/passwd"])
+        self.assertTrue(bad.fail_closed)
+        self.assertIn("invalid path", bad.error or "")
         self.assertTrue(bad.tokyo_backend)
         self.assertEqual(bad.stage2_browser_profile, "full")
 
-        # P1-1A: Empty --files-stdin with no SHAs MUST fail closed (never fail open)
+        # Abnormal Case 1: Empty --files-stdin with no SHAs MUST fail closed AND exit 1
         proc_empty = subprocess.run(
             [sys.executable, "-B", str(SCRIPT_PATH), "--files-stdin"],
             input="",
@@ -161,13 +168,66 @@ class ReleaseChangeSurfaceTests(unittest.TestCase):
             text=True,
             check=False,
         )
-        self.assertEqual(proc_empty.returncode, 0, msg=proc_empty.stderr)
+        self.assertEqual(proc_empty.returncode, 1)
+        self.assertEqual(proc_empty.stderr, "")
         payload_empty = json.loads(proc_empty.stdout)
+        self.assertTrue(payload_empty["fail_closed"])
+        self.assertEqual(payload_empty["error"], "empty changed file list")
         self.assertTrue(payload_empty["tokyo_backend"])
         self.assertTrue(payload_empty["frontend_static"])
         self.assertEqual(payload_empty["stage2_browser_profile"], "full")
 
-        # Malformed/missing --manifest emits fail-closed JSON and exits 1 (no traceback)
+        # Abnormal Case 2: Invalid path via --files-stdin MUST fail closed AND exit 1
+        proc_bad_path = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT_PATH), "--files-stdin"],
+            input="../etc/passwd\n",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_bad_path.returncode, 1)
+        self.assertEqual(proc_bad_path.stderr, "")
+        payload_bad_path = json.loads(proc_bad_path.stdout)
+        self.assertTrue(payload_bad_path["fail_closed"])
+        self.assertIn("invalid path", payload_bad_path["error"])
+
+        # Abnormal Case 3: Equal non-SHA strings in --files-stdin MUST NOT fail open
+        proc_bogus_sha = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(SCRIPT_PATH),
+                "--files-stdin",
+                "--from-sha",
+                "bogus",
+                "--to-sha",
+                "bogus",
+            ],
+            input="",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_bogus_sha.returncode, 1)
+        self.assertEqual(proc_bogus_sha.stderr, "")
+        payload_bogus = json.loads(proc_bogus_sha.stdout)
+        self.assertTrue(payload_bogus["fail_closed"])
+        self.assertIn("invalid commit SHA format", payload_bogus["error"])
+
+        # Abnormal Case 4: Missing --from-sha / --to-sha emits structured fail-closed JSON and exits 1
+        proc_missing_shas = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT_PATH), "--from-sha", ""],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_missing_shas.returncode, 1)
+        self.assertEqual(proc_missing_shas.stderr, "")
+        payload_missing = json.loads(proc_missing_shas.stdout)
+        self.assertTrue(payload_missing["fail_closed"])
+        self.assertIn("missing required", payload_missing["error"])
+
+        # Abnormal Case 5: Missing or malformed --manifest emits structured fail-closed JSON and exits 1
         proc_bad_manifest = subprocess.run(
             [sys.executable, "-B", str(SCRIPT_PATH), "--manifest", "/nonexistent/release-manifest.json", "--files-stdin"],
             input="README.md\n",
@@ -178,9 +238,76 @@ class ReleaseChangeSurfaceTests(unittest.TestCase):
         self.assertEqual(proc_bad_manifest.returncode, 1)
         self.assertEqual(proc_bad_manifest.stderr, "")
         payload_bad = json.loads(proc_bad_manifest.stdout)
+        self.assertTrue(payload_bad["fail_closed"])
+        self.assertIn("invalid manifest", payload_bad["error"])
         self.assertTrue(payload_bad["tokyo_backend"])
         self.assertEqual(payload_bad["stage2_browser_profile"], "full")
 
+        with tempfile.TemporaryDirectory() as tmpdir:
+            corrupt_manifest = Path(tmpdir) / "corrupt-manifest.json"
+            corrupt_manifest.write_text(
+                json.dumps({"artifacts": {"frontend-dist.tar.gz": {"sha256": "not-a-64-hex"}}}),
+                encoding="utf-8",
+            )
+            proc_corrupt = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH), "--manifest", str(corrupt_manifest), "--files-stdin"],
+                input="README.md\n",
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_corrupt.returncode, 1)
+            self.assertEqual(proc_corrupt.stderr, "")
+            payload_corrupt = json.loads(proc_corrupt.stdout)
+            self.assertTrue(payload_corrupt["fail_closed"])
+            self.assertIn("invalid sha256", payload_corrupt["error"])
+
+        # Abnormal Case 6: Unavailable git commit emits structured fail-closed JSON and exits 1
+        proc_bad_commit = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(SCRIPT_PATH),
+                "--from-sha",
+                "0000000",
+                "--to-sha",
+                "1111111",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_bad_commit.returncode, 1)
+        self.assertEqual(proc_bad_commit.stderr, "")
+        payload_bad_commit = json.loads(proc_bad_commit.stdout)
+        self.assertTrue(payload_bad_commit["fail_closed"])
+        self.assertIn("unavailable", payload_bad_commit["error"])
+
+        # Valid Case A: Empty --files-stdin with matching valid commit SHAs exits 0 and fail_closed=False
+        proc_same_sha = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(SCRIPT_PATH),
+                "--files-stdin",
+                "--from-sha",
+                "b178100",
+                "--to-sha",
+                "b178100",
+            ],
+            input="",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_same_sha.returncode, 0, msg=proc_same_sha.stderr)
+        payload_same = json.loads(proc_same_sha.stdout)
+        self.assertFalse(payload_same["fail_closed"])
+        self.assertIsNone(payload_same["error"])
+        self.assertFalse(payload_same["tokyo_backend"])
+        self.assertEqual(payload_same["stage2_browser_profile"], "skip")
+
+        # Valid Case B: Normal --files-stdin exits 0 and fail_closed=False
         proc = subprocess.run(
             [sys.executable, "-B", str(SCRIPT_PATH), "--files-stdin"],
             input="scripts/prod-smoke/samples.json\nops/examples/dokitool-patrol.service.example\n",
@@ -190,6 +317,8 @@ class ReleaseChangeSurfaceTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         payload = json.loads(proc.stdout)
+        self.assertFalse(payload["fail_closed"])
+        self.assertIsNone(payload["error"])
         self.assertTrue(payload["patrol_scripts"])
         self.assertTrue(payload["patrol_systemd_units"])
         self.assertFalse(payload["tokyo_backend"])
