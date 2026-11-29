@@ -1,12 +1,14 @@
-"""Zero-dependency VOD HLS downloader with optional ffmpeg / N_m3u8DL-RE engines.
+"""Zero-dependency VOD HLS downloader with optional local-only ffmpeg remux.
 
 Zero third-party dependencies (Python 3.9+ standard library only).
 Security invariants:
-- `builtin` and `ffmpeg` engines fetch EVERY manifest, `#EXT-X-MAP` init segment,
-  and media segment exclusively through SafeHTTPFetcher (zero Cookie, anti-SSRF,
-  per-hop DNS IP pinning, no HTTPS->HTTP downgrade, standard ports, narrow Referer).
+- BOTH `builtin` and `ffmpeg` engines fetch EVERY manifest, `#EXT-X-MAP` init
+  segment, and media segment exclusively through SafeHTTPFetcher (zero Cookie,
+  anti-SSRF, per-hop DNS IP pinning, no HTTPS->HTTP downgrade, standard ports,
+  narrow Referer). No external downloader binary is ever handed remote URLs.
 - Shared atomic byte-budget accounting across concurrent segment workers ensures
-  total bytes in flight + written NEVER exceed `max_bytes` (no 8x multiplier).
+  total bytes in flight + written NEVER exceed `max_bytes` (no 8x multiplier),
+  and deterministically propagates `SizeLimitExceededError`.
 - `ffmpeg` engine NEVER passes remote URLs to ffmpeg; it only remuxes already-fetched
   jailed local files using `-protocol_whitelist file` with sanitized subprocess env
   (stripping `DOKITOOL_API_TOKEN` / `DOKITOOL_OWNER_TOKEN`).
@@ -17,10 +19,6 @@ Security invariants:
 - Passive format honesty: raw MPEG-TS segments save as `.ts` in `builtin` mode and are
   never mislabeled `.mp4` without remuxing; ID3v2-prefixed ADTS AAC segments are
   accurately detected as `.aac`.
-- Optional `n_m3u8dl_re` engine is strictly CLI opt-in (`allow_external_hls=True`) and
-  delegates segment fetching to `N_m3u8DL-RE` outside `SafeHTTPFetcher` with stripped
-  DokiTool tokens, `0o700` jailed workdir, deterministic single-output validation, and
-  hard post-download size caps.
 """
 from __future__ import annotations
 
@@ -41,21 +39,18 @@ from http_transport import SafeHTTPFetcher, _lower_headers
 from security import (
     HTTPStatusError,
     MAX_MEDIA_BYTES,
-    STANDARD_HTTP_PORTS,
     STREAM_CHUNK_BYTES,
     SecurityError,
     SizeLimitExceededError,
     redact_sensitive,
     resolve_jailed_path,
     sanitize_filename_stem,
-    validate_and_resolve_remote_url,
 )
 
 MAX_HLS_MANIFEST_BYTES = 2 * 1024 * 1024
 MAX_HLS_SEGMENTS = 4096
 MAX_HLS_CONCURRENCY = 8
-VALID_HLS_ENGINES: tuple[str, ...] = ("builtin", "ffmpeg", "n_m3u8dl_re")
-_ALLOWED_EXTERNAL_HLS_EXTS = frozenset({"mp4", "m4a", "mkv", "webm", "mov", "ts", "aac", "mp3", "m4v"})
+VALID_HLS_ENGINES: tuple[str, ...] = ("builtin", "ffmpeg")
 
 _ATTR_RE = re.compile(r'([A-Z0-9-]+)=("([^"]*)"|[^,]*)')
 _BYTERANGE_RE = re.compile(r"^(\d+)(?:@(\d+))?$")
@@ -92,12 +87,29 @@ class _SharedByteBudget:
         self.used = 0
         self._lock = threading.Lock()
         self.cancel_event = threading.Event()
+        self.exceeded = False
+
+    def mark_exceeded(self) -> None:
+        with self._lock:
+            self.exceeded = True
+            self.cancel_event.set()
+
+    def check_canceled(self) -> None:
+        if not self.cancel_event.is_set():
+            return
+        with self._lock:
+            if self.exceeded:
+                raise SizeLimitExceededError(f"HLS stream exceeded {self.max_bytes} byte limit")
+        raise HLSDownloadError("HLS download canceled")
 
     def reserve(self, n: int) -> None:
-        if self.cancel_event.is_set():
-            raise HLSDownloadError("HLS download canceled")
         with self._lock:
+            if self.exceeded:
+                raise SizeLimitExceededError(f"HLS stream exceeded {self.max_bytes} byte limit")
+            if self.cancel_event.is_set():
+                raise HLSDownloadError("HLS download canceled")
             if self.used + n > self.max_bytes:
+                self.exceeded = True
                 self.cancel_event.set()
                 raise SizeLimitExceededError(f"HLS stream exceeded {self.max_bytes} byte limit")
             self.used += n
@@ -338,8 +350,7 @@ def _fetch_hls_segment_bytes(
     fetcher: SafeHTTPFetcher, seg: HLSSegment, budget: _SharedByteBudget
 ) -> bytes:
     """Stream one HLS segment under the shared atomic byte budget with strict byterange checks."""
-    if budget.cancel_event.is_set():
-        raise HLSDownloadError("HLS download canceled")
+    budget.check_canceled()
     hdrs: dict[str, str] = {}
     expected_len: int | None = None
     if seg.byte_range is not None:
@@ -375,7 +386,7 @@ def _fetch_hls_segment_bytes(
 
         cl_raw = r_hdrs.get("content-length", "").strip()
         if cl_raw.isdigit() and int(cl_raw) > budget.remaining() and not (seg.byte_range is not None and status == 200):
-            budget.cancel_event.set()
+            budget.mark_exceeded()
             raise SizeLimitExceededError(f"HLS stream exceeded {budget.max_bytes} byte limit")
 
         chunks: list[bytes] = []
@@ -383,8 +394,7 @@ def _fetch_hls_segment_bytes(
         # For a 200 response on a byterange segment, cap raw read at end+1 + reserve exact slice
         raw_hard_cap = (seg.byte_range[1] + 1) if (seg.byte_range is not None and status == 200) else None
         while True:
-            if budget.cancel_event.is_set():
-                raise HLSDownloadError("HLS download canceled")
+            budget.check_canceled()
             chunk = resp.read(STREAM_CHUNK_BYTES)
             if not chunk:
                 break
@@ -396,7 +406,7 @@ def _fetch_hls_segment_bytes(
                 take = chunk[:remaining_for_slice]
                 raw_total += len(take)
                 if raw_total > budget.max_bytes:
-                    budget.cancel_event.set()
+                    budget.mark_exceeded()
                     raise SizeLimitExceededError(f"HLS stream exceeded {budget.max_bytes} byte limit")
                 chunks.append(take)
                 if raw_total >= raw_hard_cap:
@@ -499,86 +509,6 @@ def _remux_local_file_with_ffmpeg(
         raise HLSDownloadError(f"ffmpeg HLS remux failed (exit {proc.returncode}): {redact_sensitive(err_text.strip())}")
 
 
-def _download_with_n_m3u8dl_re(
-    manifest_url: str,
-    output_dir: Path,
-    stem: str,
-    *,
-    allow_external_hls: bool,
-    no_proxy: bool,
-    max_bytes: int,
-    subprocess_runner: Callable[..., Any],
-) -> tuple[Path, int, str]:
-    if not allow_external_hls:
-        raise HLSDownloadError(
-            "hls-engine=n_m3u8dl_re requires explicit --allow-external-hls opt-in"
-        )
-    validate_and_resolve_remote_url(
-        manifest_url, allow_loopback=False, resolve_dns=True, allowed_ports=STANDARD_HTTP_PORTS
-    )
-    binary = shutil.which("N_m3u8DL-RE") or shutil.which("n_m3u8dl_re")
-    if not binary:
-        raise HLSDownloadError("N_m3u8DL-RE binary was not found on PATH")
-    safe_stem = sanitize_filename_stem(stem, 48)
-    nonce = secrets.token_hex(4)
-    tmp_dir_name = f".hls_re_tmp_{os.getpid()}_{nonce}"
-    work_dir = resolve_jailed_path(output_dir, tmp_dir_name, allow_subdirs=False)
-    work_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
-    save_name = f"out_{nonce}"
-    cmd = [
-        binary, manifest_url,
-        "--save-dir", str(work_dir),
-        "--tmp-dir", str(work_dir),
-        "--save-name", save_name,
-        "--auto-select",
-        "--no-log",
-    ]
-    if no_proxy:
-        cmd.extend(["--use-system-proxy", "false"])
-    try:
-        proc = subprocess_runner(
-            cmd, shell=False, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=600, env=sanitized_subprocess_env(strip_proxy=no_proxy),
-        )
-        if getattr(proc, "returncode", 1) != 0:
-            raw_err = getattr(proc, "stderr", b"")
-            err_text = raw_err.decode("utf-8", errors="replace") if isinstance(raw_err, bytes) else str(raw_err)
-            raise HLSDownloadError(f"N_m3u8DL-RE failed (exit {proc.returncode}): {redact_sensitive(err_text.strip())}")
-        outputs = sorted(
-            (
-                p for p in work_dir.iterdir()
-                if p.is_file()
-                and not p.is_symlink()
-                and p.name.startswith(save_name + ".")
-                and p.suffix.lower().lstrip(".") in _ALLOWED_EXTERNAL_HLS_EXTS
-            ),
-            key=lambda p: p.name,
-        )
-        if not outputs:
-            raise HLSDownloadError("N_m3u8DL-RE produced no valid media output file")
-        if len(outputs) > 1:
-            raise HLSDownloadError(
-                f"N_m3u8DL-RE produced {len(outputs)} separate output files (ambiguous multi-track output); "
-                "use --hls-engine builtin or ffmpeg for deterministic single-file output"
-            )
-        produced = outputs[0]
-        ext = produced.suffix.lower().lstrip(".")
-        part_path = resolve_jailed_path(
-            output_dir, f".{safe_stem}.{os.getpid()}.{nonce}.part", allow_subdirs=False
-        )
-        os.replace(produced, part_path)
-        size = part_path.stat().st_size
-        if size <= 0:
-            part_path.unlink(missing_ok=True)
-            raise HLSDownloadError("N_m3u8DL-RE produced an empty file")
-        if size > max_bytes:
-            part_path.unlink(missing_ok=True)
-            raise SizeLimitExceededError(f"N_m3u8DL-RE output exceeded {max_bytes} byte limit")
-        return part_path, size, ext
-    finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
-
-
 def download_hls_to_staged_part(
     fetcher: SafeHTTPFetcher,
     manifest_urls: Sequence[str],
@@ -589,7 +519,6 @@ def download_hls_to_staged_part(
     hls_engine: str = "builtin",
     connections: int = 4,
     allow_ffmpeg: bool = False,
-    allow_external_hls: bool = False,
     target_container: str | None = None,
     max_bytes: int = MAX_MEDIA_BYTES,
     subprocess_runner: Callable[..., Any] = subprocess.run,
@@ -602,8 +531,6 @@ def download_hls_to_staged_part(
         raise HLSDownloadError(f"Unsupported HLS engine: {hls_engine!r}")
     if hls_engine == "ffmpeg" and not allow_ffmpeg:
         raise HLSDownloadError("hls-engine=ffmpeg requires explicit --allow-ffmpeg")
-    if hls_engine == "n_m3u8dl_re" and not allow_external_hls:
-        raise HLSDownloadError("hls-engine=n_m3u8dl_re requires explicit --allow-external-hls")
 
     safe_stem = sanitize_filename_stem(stem, 48)
     clamped_conns = max(1, min(MAX_HLS_CONCURRENCY, int(connections)))
@@ -611,22 +538,6 @@ def download_hls_to_staged_part(
     last_err: Exception | None = None
 
     for manifest_url in manifest_urls:
-        if hls_engine == "n_m3u8dl_re":
-            try:
-                part_path, nbytes, ext = _download_with_n_m3u8dl_re(
-                    manifest_url, output_dir, stem,
-                    allow_external_hls=allow_external_hls,
-                    no_proxy=bool(getattr(fetcher, "no_proxy", False)),
-                    max_bytes=max_bytes,
-                    subprocess_runner=subprocess_runner,
-                )
-                return part_path, nbytes, ext, False
-            except (SecurityError, SizeLimitExceededError):
-                raise
-            except Exception as exc:
-                last_err = exc
-                continue
-
         part_path = resolve_jailed_path(
             output_dir, f".{safe_stem}.{os.getpid()}.{secrets.token_hex(4)}.hls.part", allow_subdirs=False
         )

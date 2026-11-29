@@ -115,8 +115,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--allow-ffmpeg", action="store_true", help="Explicit opt-in to run local ffmpeg for mux or HLS remux variants")
     p_dl.add_argument("--connections", type=int, default=DEFAULT_CONNECTIONS, help=f"Concurrent Range connections for >=4 MiB files or HLS segments (1..{MAX_CONNECTIONS}, default: {DEFAULT_CONNECTIONS})")
     p_dl.add_argument("--resume", action="store_true", help="Opt-in resumable downloads via jailed .record.json sidecar inside --output-dir")
-    p_dl.add_argument("--hls-engine", choices=VALID_HLS_ENGINES, default="builtin", help="HLS VOD download engine (default: builtin pure-stdlib)")
-    p_dl.add_argument("--allow-external-hls", action="store_true", help="Explicit opt-in required to invoke external N_m3u8DL-RE binary (delegates segment fetch/redirects outside SafeHTTPFetcher)")
+    p_dl.add_argument("--hls-engine", choices=VALID_HLS_ENGINES, default="builtin", help="HLS VOD download engine (builtin pure-stdlib or local-only ffmpeg remux)")
     p_dl.add_argument("--with-subtitles", action="store_true", help="Also fetch and save matching subtitles")
     p_dl.add_argument("--lang", help="Subtitle language filter when --with-subtitles is set")
     p_dl.add_argument("--track-kind", choices=("all", "manual", "auto"), default="all")
@@ -250,7 +249,6 @@ def _cmd_download(client: DokiToolClient, args: argparse.Namespace) -> int:
         connections=int(args.connections),
         resume=bool(getattr(args, "resume", False)),
         hls_engine=str(getattr(args, "hls_engine", "builtin")),
-        allow_external_hls=bool(getattr(args, "allow_external_hls", False)),
     )
     _emit_output(result, args.format)
     return 0

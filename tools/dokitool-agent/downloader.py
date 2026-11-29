@@ -379,7 +379,7 @@ def _download_variant_files(
     root: Path, stem: str, *, explicit_filename: str | None, allow_ffmpeg: bool,
     max_media_bytes: int, subprocess_runner: Callable[..., Any], overwrite: bool = False,
     connections: int = DEFAULT_CONNECTIONS, resume: bool = False, resume_key_prefix: str = "",
-    hls_engine: str = "builtin", allow_external_hls: bool = False,
+    hls_engine: str = "builtin",
     min_chunked_bytes: int = DEFAULT_MIN_CHUNKED_BYTES, min_split_bytes: int = DEFAULT_MIN_SPLIT_BYTES,
 ) -> tuple[list[dict[str, Any]], bool]:
     delivery = variant.get("delivery") or {}
@@ -522,7 +522,7 @@ def _download_variant_files(
             part_path, nbytes, detected_ext, expired = download_hls_to_staged_part(
                 client.fetcher, urls, root, stem, variant.get("metadata"),
                 hls_engine=hls_engine, connections=connections,
-                allow_ffmpeg=allow_ffmpeg, allow_external_hls=allow_external_hls,
+                allow_ffmpeg=allow_ffmpeg,
                 target_container=(explicit_ext if hls_engine == "ffmpeg" else None),
                 max_bytes=max_media_bytes, subprocess_runner=subprocess_runner,
             )
@@ -567,7 +567,7 @@ def download_media(
     include_subtitles: bool = False, subtitle_lang: str | None = None,
     subtitle_kind: str = "all", subtitle_format: str = "vtt",
     connections: int = DEFAULT_CONNECTIONS, resume: bool = False,
-    hls_engine: str = "builtin", allow_external_hls: bool = False,
+    hls_engine: str = "builtin",
     min_chunked_bytes: int = DEFAULT_MIN_CHUNKED_BYTES, min_split_bytes: int = DEFAULT_MIN_SPLIT_BYTES,
     max_media_bytes: int = MAX_MEDIA_BYTES, subprocess_runner: Callable[..., Any] = subprocess.run,
 ) -> dict[str, Any]:
@@ -609,7 +609,7 @@ def download_media(
         explicit_filename=filename, allow_ffmpeg=allow_ffmpeg,
         max_media_bytes=max_media_bytes, subprocess_runner=subprocess_runner, overwrite=overwrite,
         connections=connections, resume=resume, resume_key_prefix=resume_key_prefix,
-        hls_engine=hls_engine, allow_external_hls=allow_external_hls,
+        hls_engine=hls_engine,
         min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
     )
     if expired:
@@ -621,7 +621,7 @@ def download_media(
             explicit_filename=filename, allow_ffmpeg=allow_ffmpeg,
             max_media_bytes=max_media_bytes, subprocess_runner=subprocess_runner, overwrite=overwrite,
             connections=connections, resume=resume, resume_key_prefix=resume_key_prefix,
-            hls_engine=hls_engine, allow_external_hls=allow_external_hls,
+            hls_engine=hls_engine,
             min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
         )
         if still_expired or not files:

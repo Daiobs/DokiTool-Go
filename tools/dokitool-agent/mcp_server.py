@@ -302,7 +302,6 @@ class DokiToolMCPServer:
                 connections=_opt_int(arguments, "connections", 4, minimum=1, maximum=16),
                 resume=_opt_bool(arguments, "resume", False),
                 hls_engine=hls_engine,
-                allow_external_hls=False,
                 subprocess_runner=self._subprocess_runner,
             )
             return _tool_ok(res)

@@ -1,5 +1,5 @@
 """Offline tests for Ghost-inspired concurrent chunked downloader, .record.json resume,
-HLS VOD downloader (builtin/ffmpeg/n_m3u8dl_re), and zero-plaintext verify-auth CLI.
+HLS VOD downloader (builtin + local-only ffmpeg remux), and zero-plaintext verify-auth CLI.
 """
 from __future__ import annotations
 
@@ -30,8 +30,10 @@ from chunked_downloader import (  # noqa: E402
     parse_content_range,
 )
 from downloader import DownloadError, download_media  # noqa: E402
+import hls_downloader  # noqa: E402
 from hls_downloader import (  # noqa: E402
     HLSDownloadError,
+    VALID_HLS_ENGINES,
     _detect_assembled_hls_ext,
     download_hls_to_staged_part,
     parse_master_playlist_best_uri,
@@ -497,12 +499,29 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
                     # Verify zero remote http:// URLs ever passed to ffmpeg!
                     self.assertFalse(any("http://" in arg or "https://" in arg for arg in seen_cmds[0]))
 
-                    # n_m3u8dl_re requires explicit --allow-external-hls
+                    # External remote HLS downloaders (e.g. n_m3u8dl_re) are strictly unsupported
+                    # so EVERY manifest/segment fetch stays inside SafeHTTPFetcher guardrails.
                     with self.assertRaises(DownloadError):
                         download_media(
                             client, "https://soundcloud.com/a/b", out_dir,
-                            allow_write=True, hls_engine="n_m3u8dl_re", allow_external_hls=False,
+                            allow_write=True, hls_engine="n_m3u8dl_re",
                         )
+                    self.assertEqual(VALID_HLS_ENGINES, ("builtin", "ffmpeg"))
+                    # CLI parser must reject removed --allow-external-hls and --hls-engine n_m3u8dl_re
+                    with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()):
+                        cli.build_parser().parse_args(["download", "https://example.com/v", "--allow-external-hls"])
+                    with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()):
+                        cli.build_parser().parse_args(["download", "https://example.com/v", "--hls-engine", "n_m3u8dl_re"])
+
+                    # _SharedByteBudget must deterministically raise SizeLimitExceededError once tripped
+                    budget = hls_downloader._SharedByteBudget(100)
+                    budget.reserve(60)
+                    with self.assertRaises(SizeLimitExceededError):
+                        budget.reserve(50)
+                    with self.assertRaises(SizeLimitExceededError):
+                        budget.check_canceled()
+                    with self.assertRaises(SizeLimitExceededError):
+                        budget.reserve(1)
 
                 # SSRF segment URL inside playlist must raise SecurityError fail-closed
                 with self.assertRaises(SecurityError):
