@@ -1,10 +1,16 @@
-name: Platform capability patrol
+name: Platform capability patrol (manual diagnostic)
 
+# Sole scheduled production patrol writer lives on the Tokyo host via systemd
+# timer (see ops/examples/dokitool-patrol.service.example and
+# ops/examples/dokitool-patrol.timer.example), updating
+# DOKITOOL_PATROL_SNAPSHOT_PATH atomically in place (--snapshot == --out) with
+# rolling last_ok_at / consecutive_failures inheritance.
+#
+# This GitHub Actions workflow is intentionally manual-only (workflow_dispatch)
+# so it NEVER duplicates scheduled egress traffic against snap.dokitool.com
+# (avoiding Instagram/TikTok 429 amplification) and holds zero production write
+# credentials.
 on:
-  schedule:
-    # Low-frequency daily off-peak patrol at 03:45 UTC (11:45 Asia/Shanghai),
-    # staggered away from upstream-watch (01:00 UTC) and upstream-canary (01:30 / 13:30 UTC).
-    - cron: '45 3 * * *'
   workflow_dispatch:
     inputs:
       tier:
@@ -17,7 +23,7 @@ on:
           - tier-a
           - tier-b
       platforms:
-        description: 'Optional comma-separated platform IDs for staggered patrol'
+        description: 'Optional comma-separated platform IDs for targeted diagnostic patrol'
         type: string
         required: false
         default: ''
@@ -46,7 +52,7 @@ jobs:
           python3 -B scripts/check-public-files.py --staged
           python3 -B -X utf8 -m unittest scripts/prod-smoke/test_patrol.py -v
 
-      - name: Run gentle 1-shot read-only platform capability patrol
+      - name: Run gentle 1-shot read-only external diagnostic patrol
         env:
           PATROL_TIER: ${{ inputs.tier || 'all' }}
           PATROL_PLATFORMS: ${{ inputs.platforms || '' }}
@@ -57,7 +63,7 @@ jobs:
           args=(
             --tier "$PATROL_TIER"
             --tier-b-limit 2
-            --source patrol
+            --source manual
             --format none
             --out "$out_dir/patrol-snapshot.json"
             --md-out "$out_dir/patrol-summary.md"
@@ -68,7 +74,7 @@ jobs:
           python3 -B scripts/prod-smoke/patrol.py "${args[@]}"
           cat "$out_dir/patrol-summary.md" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload sanitized patrol snapshot artifact
+      - name: Upload sanitized patrol diagnostic artifact
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: platform-patrol-snapshot

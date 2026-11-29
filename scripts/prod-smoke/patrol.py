@@ -15,8 +15,13 @@ capability patrol view without sending duplicate upstream requests.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import copy
 from datetime import datetime
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 import ipaddress
 import json
 import os
@@ -25,7 +30,7 @@ import re
 import secrets
 import stat
 import sys
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 _SMOKE_DIR = Path(__file__).resolve().parent
 if str(_SMOKE_DIR) not in sys.path:
@@ -354,6 +359,8 @@ def render_patrol_markdown(snapshot: dict[str, Any]) -> str:
 
 
 def write_atomic_utf8(path: Path, content: str) -> None:
+    if path.is_symlink():
+        raise PatrolError("output target must not be a symlink")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -368,6 +375,38 @@ def write_atomic_utf8(path: Path, content: str) -> None:
         if tmp.exists() and not tmp.is_symlink():
             tmp.unlink()
         raise
+
+
+@contextmanager
+def _patrol_write_lock(out_path: Path | None) -> Iterator[None]:
+    """Serialize read-modify-write merges on out_path via an exclusive Unix flock.
+
+    Prevents a concurrent scheduled patrol and manual --import-smoke seeding from
+    clobbering each other's rolling history (last_ok_at / consecutive_failures).
+    """
+    if out_path is None or fcntl is None:
+        yield
+        return
+    if out_path.is_symlink():
+        raise PatrolError("output target must not be a symlink")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = out_path.parent / f".{out_path.name}.lock"
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        raise PatrolError(f"patrol write lock must be a regular file (symlinks forbidden): {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PatrolError("patrol write lock must be a regular file (symlinks forbidden)")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _build_filtered_samples(
@@ -429,6 +468,7 @@ def main(argv: Sequence[str] | None = None, *, clock: smoke.Clock | None = None)
         tier_b_map = samples.get("tier_b_platforms") if isinstance(samples.get("tier_b_platforms"), dict) else {}
         valid_ids = set(expected_order) | set(str(k) for k in tier_b_map.keys())
         selected = _parse_platform_filter(args.platforms, valid_ids)
+        # Validate --snapshot upfront before any network requests (fail-fast on corrupt/symlink input).
         existing = load_existing_snapshot(args.snapshot)
 
         if args.import_smoke is not None:
@@ -465,19 +505,26 @@ def main(argv: Sequence[str] | None = None, *, clock: smoke.Clock | None = None)
                 smoke_report, source=args.source
             )
 
-        snapshot = merge_patrol_snapshot(
-            existing,
-            observations,
-            generated_at_utc=observed_at or (clock or smoke.Clock()).utc_iso(),
-            target_host=target_host,
-            source=args.source,
-            platform_order=expected_order + sorted(str(k) for k in tier_b_map.keys()),
-        )
-        json_text = render_patrol_json(snapshot)
-        md_text = render_patrol_markdown(snapshot)
+        generated_at = observed_at or (clock or smoke.Clock()).utc_iso()
+        platform_order = expected_order + sorted(str(k) for k in tier_b_map.keys())
+        with _patrol_write_lock(args.out):
+            # Re-read --snapshot inside the exclusive write lock so a concurrent
+            # release --import-smoke run that landed mid-probe is preserved rather than clobbered.
+            if args.out is not None and args.snapshot is not None:
+                existing = load_existing_snapshot(args.snapshot)
+            snapshot = merge_patrol_snapshot(
+                existing,
+                observations,
+                generated_at_utc=generated_at,
+                target_host=target_host,
+                source=args.source,
+                platform_order=platform_order,
+            )
+            json_text = render_patrol_json(snapshot)
+            md_text = render_patrol_markdown(snapshot)
 
-        if args.out is not None:
-            write_atomic_utf8(args.out, json_text)
+            if args.out is not None:
+                write_atomic_utf8(args.out, json_text)
         if args.md_out is not None:
             write_atomic_utf8(args.md_out, md_text)
 
