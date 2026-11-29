@@ -23,6 +23,7 @@ if str(AGENT_DIR) not in sys.path:
 
 import cli  # noqa: E402
 from api_client import DokiToolClient  # noqa: E402
+import chunked_downloader  # noqa: E402
 from chunked_downloader import (  # noqa: E402
     build_resume_paths,
     download_url_chunked_or_stream,
@@ -31,11 +32,15 @@ from chunked_downloader import (  # noqa: E402
 from downloader import DownloadError, download_media  # noqa: E402
 from hls_downloader import (  # noqa: E402
     HLSDownloadError,
+    _detect_assembled_hls_ext,
     download_hls_to_staged_part,
+    parse_master_playlist_best_uri,
     parse_vod_media_playlist,
+    sanitized_subprocess_env,
 )
 from http_transport import SafeHTTPFetcher  # noqa: E402
-from security import SecurityError  # noqa: E402
+from mcp_server import DokiToolMCPServer  # noqa: E402
+from security import SecurityError, SizeLimitExceededError  # noqa: E402
 
 
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -667,6 +672,162 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
         self.assertIsNone(parse_content_range("bytes 20-10/1024"))
         self.assertIsNone(parse_content_range("bytes 0-1024/1024"))
         self.assertIsNone(parse_content_range("items 0-5/10"))
+
+    def test_round2_p0_p1_p2_regressions(self) -> None:
+        # P0-1: _pwrite_all failure must NOT record unwritten bytes in .record.json
+        body = b"\x00\x00\x00\x18ftypmp42" + b"A" * (128 * 1024 - 12)
+
+        class RangeOnlyHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/big.m3u8":
+                    pl = "#EXTM3U\n#EXTINF:2.0,\nbigseg1.ts\n#EXTINF:2.0,\nbigseg2.ts\n#EXT-X-ENDLIST\n".encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(pl)))
+                    self.end_headers()
+                    self.wfile.write(pl)
+                    return
+                if self.path in ("/bigseg1.ts", "/bigseg2.ts"):
+                    seg = b"\x47" + b"\x33" * (64 * 1024 - 1)
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(seg)))
+                    self.end_headers()
+                    self.wfile.write(seg)
+                    return
+                if self.path == "/shortbr.m3u8":
+                    pl = "#EXTM3U\n#EXTINF:2.0,\n#EXT-X-BYTERANGE:100@50\nshort.bin\n#EXT-X-ENDLIST\n".encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(pl)))
+                    self.end_headers()
+                    self.wfile.write(pl)
+                    return
+                if self.path == "/short.bin":
+                    # Ignores Range and returns only 20 bytes (< end 149)
+                    self.send_response(200)
+                    self.send_header("Content-Length", "20")
+                    self.end_headers()
+                    self.wfile.write(b"0" * 20)
+                    return
+                rng = self.headers.get("Range", "bytes=0-0")
+                s, e = [int(x) for x in rng.split("=", 1)[1].split("-", 1)]
+                e = min(e, len(body) - 1)
+                chunk = body[s : e + 1]
+                self.send_response(206)
+                self.send_header("ETag", '"strong-p0-etag"')
+                self.send_header("Content-Range", f"bytes {s}-{e}/{len(body)}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+
+        srv = _ThreadingHTTPServer(("127.0.0.1", 0), RangeOnlyHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp)
+                fetcher = _make_loopback_fetcher(port)
+
+                # P0-1: Fail every pwrite after byte 0 (probe) -> committed_ranges must stay [[0, 0]] only!
+                part_path, rec_path = build_resume_paths(out_dir, "p0test", "p0-key")
+                real_pwrite = chunked_downloader._pwrite_all
+
+                def failing_pwrite(fd: int, data: bytes, offset: int, seek_lock: object = None) -> None:
+                    if offset > 0:
+                        raise OSError("simulated ENOSPC")
+                    real_pwrite(fd, data, offset, seek_lock)
+
+                with mock.patch.object(chunked_downloader, "_pwrite_all", side_effect=failing_pwrite):
+                    with self.assertRaises(OSError):
+                        download_url_chunked_or_stream(
+                            fetcher, f"http://127.0.0.1:{port}/file.mp4", part_path, out_dir,
+                            connections=2, resume=True, record_path=rec_path,
+                            min_chunked_bytes=32 * 1024, min_split_bytes=32 * 1024,
+                        )
+                rec_doc = json.loads(rec_path.read_text(encoding="utf-8"))
+                self.assertEqual(rec_doc["completed_ranges"], [[0, 0]])
+
+                # P0-2: Shared HLS byte budget enforces max_bytes across concurrent segments
+                with self.assertRaises(SizeLimitExceededError):
+                    download_hls_to_staged_part(
+                        fetcher, [f"http://127.0.0.1:{port}/big.m3u8"], out_dir, "big", None,
+                        connections=2, max_bytes=80 * 1024,
+                    )
+
+                # P1-3: Weak ETag must NOT be accepted for resume
+                self.assertFalse(chunked_downloader._validators_compatible('W/"abc"', "", 'W/"abc"', ""))
+                self.assertTrue(chunked_downloader._validators_compatible('"abc"', "", '"abc"', ""))
+
+                # P1-5: Post-ordered #EXT-X-MEDIA external AUDIO and empty #EXT-X-KEY METHOD fail closed
+                post_order_master = (
+                    "#EXTM3U\n"
+                    '#EXT-X-STREAM-INF:BANDWIDTH=500000,AUDIO="aud"\nvideo.m3u8\n'
+                    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="en",URI="audio.m3u8"\n'
+                )
+                with self.assertRaises(HLSDownloadError):
+                    parse_master_playlist_best_uri(post_order_master, "https://cdn.example.com/m.m3u8")
+                with self.assertRaises(HLSDownloadError):
+                    parse_vod_media_playlist(
+                        "#EXTM3U\n#EXT-X-KEY:URI=\"k.key\"\n#EXTINF:2.0,\ns.ts\n#EXT-X-ENDLIST\n",
+                        "https://cdn.example.com/e.m3u8",
+                    )
+
+                # P1-6: Short 200 on #EXT-X-BYTERANGE must raise HLSDownloadError (never silent corruption)
+                with self.assertRaises(HLSDownloadError):
+                    download_hls_to_staged_part(
+                        fetcher, [f"http://127.0.0.1:{port}/shortbr.m3u8"], out_dir, "shortbr", None,
+                    )
+
+                # P1-7: Subprocess env strips DOKITOOL tokens and optional proxy vars
+                with mock.patch.dict(
+                    os.environ,
+                    {"DOKITOOL_API_TOKEN": "tok_secret_1234", "DOKITOOL_OWNER_TOKEN": "own_secret_1234", "HTTP_PROXY": "http://proxy:8080"},
+                    clear=False,
+                ):
+                    env_clean = sanitized_subprocess_env(strip_proxy=False)
+                    self.assertNotIn("DOKITOOL_API_TOKEN", env_clean)
+                    self.assertNotIn("DOKITOOL_OWNER_TOKEN", env_clean)
+                    self.assertIn("HTTP_PROXY", env_clean)
+                    env_no_proxy = sanitized_subprocess_env(strip_proxy=True)
+                    self.assertNotIn("HTTP_PROXY", env_no_proxy)
+
+                # P2-10: ID3v2-prefixed ADTS AAC detected accurately as .aac (not .mp3)
+                id3_aac = b"ID3\x04\x00\x00\x00\x00\x00\x04TEST" + b"\xff\xf1\x50\x80\x00\x1f\xfc"
+                self.assertEqual(_detect_assembled_hls_ext(id3_aac, None, has_init_map=False), "aac")
+
+                # P2-11: MCP dokitool_download_media argument validation & gating
+                client = DokiToolClient(api_base=f"http://127.0.0.1:{port}", fetcher=fetcher)
+                mcp = DokiToolMCPServer(client, allow_write=True, output_dir=out_dir, allow_ffmpeg=False)
+                # Reject boolean as integer connections
+                r_bool = mcp.handle_request({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "dokitool_download_media", "arguments": {"url": "https://example.com/v", "connections": True}},
+                })
+                self.assertTrue(r_bool["result"]["isError"])
+                # Reject out-of-range connections > 16
+                r_max = mcp.handle_request({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "dokitool_download_media", "arguments": {"url": "https://example.com/v", "connections": 32}},
+                })
+                self.assertTrue(r_max["result"]["isError"])
+                # Reject n_m3u8dl_re in MCP enum
+                r_ext = mcp.handle_request({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": "dokitool_download_media", "arguments": {"url": "https://example.com/v", "hls_engine": "n_m3u8dl_re"}},
+                })
+                self.assertTrue(r_ext["result"]["isError"])
+                # Reject hls_engine=ffmpeg when allow_ffmpeg=False
+                r_ff = mcp.handle_request({
+                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {"name": "dokitool_download_media", "arguments": {"url": "https://example.com/v", "hls_engine": "ffmpeg"}},
+                })
+                self.assertTrue(r_ff["result"]["isError"])
+                self.assertEqual(r_ff["result"]["structuredContent"]["error"]["code"], "FFMPEG_DISABLED")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

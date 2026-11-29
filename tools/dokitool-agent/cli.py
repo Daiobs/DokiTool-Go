@@ -116,7 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--connections", type=int, default=DEFAULT_CONNECTIONS, help=f"Concurrent Range connections for >=4 MiB files or HLS segments (1..{MAX_CONNECTIONS}, default: {DEFAULT_CONNECTIONS})")
     p_dl.add_argument("--resume", action="store_true", help="Opt-in resumable downloads via jailed .record.json sidecar inside --output-dir")
     p_dl.add_argument("--hls-engine", choices=VALID_HLS_ENGINES, default="builtin", help="HLS VOD download engine (default: builtin pure-stdlib)")
-    p_dl.add_argument("--allow-external-hls", action="store_true", help="Explicit opt-in required to invoke external N_m3u8DL-RE binary")
+    p_dl.add_argument("--allow-external-hls", action="store_true", help="Explicit opt-in required to invoke external N_m3u8DL-RE binary (delegates segment fetch/redirects outside SafeHTTPFetcher)")
     p_dl.add_argument("--with-subtitles", action="store_true", help="Also fetch and save matching subtitles")
     p_dl.add_argument("--lang", help="Subtitle language filter when --with-subtitles is set")
     p_dl.add_argument("--track-kind", choices=("all", "manual", "auto"), default="all")
@@ -304,12 +304,20 @@ def run_verify_auth(
     # 3. /api/monitor/patrol role isolation (404 acceptable on older backends without patrol endpoint)
     patrol_res = client.probe_endpoint(f"/api/monitor/patrol?schema_version={SCHEMA_VERSION}")
     if expect_role == "owner":
-        patrol_ok = patrol_res["http_status"] in (200, 404)
+        patrol_ok = (
+            (patrol_res["http_status"] == 200 and patrol_res["code"] == "OK")
+            or patrol_res["http_status"] == 404
+        )
         patrol_expected = "HTTP 200 OK (or 404 on pre-patrol backend)"
     else:
         patrol_ok = (
-            patrol_res["http_status"] == 401 and patrol_res["code"] == "INVALID_INPUT"
-        ) or patrol_res["http_status"] == 404
+            (
+                patrol_res["http_status"] == 401
+                and patrol_res["code"] == "INVALID_INPUT"
+                and patrol_res["retryable"] is False
+            )
+            or patrol_res["http_status"] == 404
+        )
         patrol_expected = "HTTP 401 INVALID_INPUT (or 404 on pre-patrol backend)"
     checks.append({
         "name": "patrol_role_isolation",

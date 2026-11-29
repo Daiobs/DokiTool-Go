@@ -5,11 +5,13 @@ Preserves 100% of dokitool-agent's security invariants:
 - Every probe and Range request flows through SafeHTTPFetcher (zero Cookie,
   anti-SSRF, per-hop DNS IP pinning, no HTTPS->HTTP downgrade, standard ports,
   narrow Bilibili/TikTok Referer).
-- Pre-allocated offset writes use os.pwrite on a jailed O_NOFOLLOW 0600 file.
-- Dynamic work-stealing splits the largest remaining active range when a worker
-  finishes early, minimizing straggler tail latency.
+- Pre-allocated offset writes use os.pwrite (with lock-serialized lseek+write
+  fallback on non-POSIX platforms) on a jailed O_NOFOLLOW 0600 file.
+- Dynamic work-stealing splits only the unreserved tail of the largest active
+  range; committed progress advances ONLY AFTER pwrite succeeds so .record.json
+  never marks unwritten bytes as completed.
 - Optional .record.json resume sidecar stores ONLY non-secret integrity metadata
-  (total_size, etag, last_modified, ext, completed_ranges) — never signed URLs,
+  (total_size, etag, last_modified, completed_ranges) — never signed URLs,
   query strings, or Bearer tokens.
 """
 from __future__ import annotations
@@ -22,12 +24,18 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import stat
 import threading
 import time
 from typing import Any, Mapping
 
-from http_transport import SafeHTTPFetcher, _lower_headers, _stream_bounded
+from http_transport import (
+    SafeHTTPFetcher,
+    _lower_headers,
+    _set_response_socket_timeout,
+    _stream_bounded,
+)
 from security import (
     HTTPStatusError,
     MAX_MEDIA_BYTES,
@@ -45,6 +53,7 @@ DEFAULT_MIN_SPLIT_BYTES = 512 * 1024
 RECORD_VERSION = 1
 MAX_RECORD_BYTES = 256 * 1024
 MAX_RANGE_ATTEMPTS = 2
+MAX_SUBREQUESTS_PER_TASK = 2048
 
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
 
@@ -61,13 +70,14 @@ class ChunkedDownloadFallback(RuntimeError):
 class _RangeTask:
     start: int
     end: int
-    cursor: int
+    reserved: int   # next byte offset not yet claimed for an in-flight write
+    committed: int  # next byte offset durably written via pwrite
     active: bool = False
     done: bool = False
 
     @property
-    def remaining(self) -> int:
-        return max(0, self.end - self.cursor + 1)
+    def unreserved_remaining(self) -> int:
+        return max(0, self.end - self.reserved + 1)
 
 
 def parse_content_range(header_val: str) -> tuple[int, int, int | None] | None:
@@ -125,35 +135,57 @@ def _compute_missing_intervals(completed: list[list[int]], total_size: int) -> l
     return missing
 
 
-def _pwrite_all(fd: int, data: bytes, offset: int) -> None:
+def _pwrite_all(fd: int, data: bytes, offset: int, seek_lock: threading.Lock | None = None) -> None:
+    """Write all bytes at offset without perturbing shared file offset (POSIX pwrite or locked fallback)."""
     view = memoryview(data)
     written = 0
     total = len(view)
-    while written < total:
-        n = os.pwrite(fd, view[written:], offset + written)
-        if n <= 0:
-            raise IOError("Short pwrite returned 0 bytes")
-        written += n
+    if hasattr(os, "pwrite"):
+        while written < total:
+            n = os.pwrite(fd, view[written:], offset + written)
+            if n <= 0:
+                raise IOError("Short pwrite returned 0 bytes")
+            written += n
+        return
+    if seek_lock is None:
+        raise RuntimeError("seek_lock required when os.pwrite is unavailable")
+    with seek_lock:
+        os.lseek(fd, offset, os.SEEK_SET)
+        while written < total:
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise IOError("Short write returned 0 bytes")
+            written += n
 
 
 def _is_strong_etag(etag: str) -> bool:
     val = (etag or "").strip()
-    return bool(val) and not val.startswith("W/")
+    return bool(val) and not val.startswith("W/") and not val.startswith("w/")
 
 
 def _validators_compatible(
     saved_etag: str, saved_lm: str, current_etag: str, current_lm: str
 ) -> bool:
-    """Require ETag match when available, or Last-Modified match if no ETag exists."""
+    """Require strong ETag match (RFC 9110 §8.8.3/§13.1.5), or Last-Modified when no ETag exists."""
     s_etag = (saved_etag or "").strip()
     c_etag = (current_etag or "").strip()
     s_lm = (saved_lm or "").strip()
     c_lm = (current_lm or "").strip()
     if s_etag or c_etag:
-        return bool(s_etag and c_etag and s_etag == c_etag)
+        return bool(_is_strong_etag(s_etag) and _is_strong_etag(c_etag) and s_etag == c_etag)
     if s_lm or c_lm:
         return bool(s_lm and c_lm and s_lm == c_lm)
     return False
+
+
+def _unlink_regular_quiet(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        if path.exists() and not path.is_symlink():
+            path.unlink()
+    except OSError:
+        pass
 
 
 def build_resume_paths(output_dir: Path, stem: str, resume_key: str) -> tuple[Path, Path]:
@@ -166,16 +198,30 @@ def build_resume_paths(output_dir: Path, stem: str, resume_key: str) -> tuple[Pa
 
 
 def _load_resume_record(rec_path: Path, part_path: Path) -> dict[str, Any] | None:
-    if not rec_path.exists() or rec_path.is_symlink() or not rec_path.is_file():
-        return None
-    if not part_path.exists() or part_path.is_symlink() or not part_path.is_file():
+    """Safely load .record.json via O_NOFOLLOW + fstat bounded read (zero symlink TOCTOU or OOM)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        rfd = os.open(rec_path, flags)
+    except OSError:
         return None
     try:
-        raw = rec_path.read_bytes()
-        if len(raw) > MAX_RECORD_BYTES:
+        rst = os.fstat(rfd)
+        if not stat.S_ISREG(rst.st_mode) or rst.st_size <= 0 or rst.st_size > MAX_RECORD_BYTES:
             return None
+        with os.fdopen(rfd, "rb") as handle:
+            rfd = -1
+            raw = handle.read(MAX_RECORD_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        if rfd >= 0:
+            os.close(rfd)
+
+    if len(raw) > MAX_RECORD_BYTES:
+        return None
+    try:
         doc = json.loads(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError):
         return None
     if not isinstance(doc, dict) or doc.get("version") != RECORD_VERSION:
         return None
@@ -183,10 +229,10 @@ def _load_resume_record(rec_path: Path, part_path: Path) -> dict[str, Any] | Non
     if type(total_size) is not int or total_size <= 0 or total_size > MAX_MEDIA_BYTES:
         return None
     try:
-        st = os.lstat(part_path)
+        pst = os.lstat(part_path)
     except OSError:
         return None
-    if not stat.S_ISREG(st.st_mode) or st.st_size != total_size:
+    if not stat.S_ISREG(pst.st_mode) or pst.st_size != total_size:
         return None
     completed = _normalize_intervals(doc.get("completed_ranges") or [], total_size)
     return {
@@ -214,7 +260,7 @@ def _save_resume_record(
         return
     tmp_name = f".{rec_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     tmp_path = resolve_jailed_path(output_dir, tmp_name, allow_subdirs=False)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(tmp_path, flags, 0o600)
         with os.fdopen(fd, "wb") as handle:
@@ -222,11 +268,7 @@ def _save_resume_record(
             handle.flush()
         os.replace(tmp_path, rec_path)
     except OSError:
-        if tmp_path.exists() and not tmp_path.is_symlink():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+        _unlink_regular_quiet(tmp_path)
 
 
 def _build_initial_tasks(
@@ -239,14 +281,14 @@ def _build_initial_tasks(
     target_chunks = max(1, min(connections, total_missing // max(1, min_split_bytes)))
     if target_chunks <= len(missing):
         for s, e in missing:
-            tasks.append(_RangeTask(start=s, end=e, cursor=s))
+            tasks.append(_RangeTask(start=s, end=e, reserved=s, committed=s))
         return tasks
     chunk_size = max(min_split_bytes, (total_missing + target_chunks - 1) // target_chunks)
     for s, e in missing:
         pos = s
         while pos <= e:
             seg_end = min(e, pos + chunk_size - 1)
-            tasks.append(_RangeTask(start=pos, end=seg_end, cursor=pos))
+            tasks.append(_RangeTask(start=pos, end=seg_end, reserved=pos, committed=pos))
             pos = seg_end + 1
     return tasks
 
@@ -267,17 +309,7 @@ def download_url_chunked_or_stream(
     timeout: float | None = None,
     deadline: float | None = None,
 ) -> tuple[int, dict[str, str], str, dict[str, Any]]:
-    """Download URL to jailed part_path using concurrent Range pwrite when supported.
-
-    Falls back seamlessly to single-stream download when:
-    - connections <= 1;
-    - the server ignores Range and returns 200 OK (streams that already-open 200 response
-      directly with zero extra round-trip!);
-    - total size < min_chunked_bytes or unknown;
-    - server returns 416 Range Not Satisfiable.
-
-    Returns (bytes_written, response_headers, final_url, transfer_stats).
-    """
+    """Download URL to jailed part_path using concurrent Range pwrite when supported."""
     safe_part = resolve_jailed_path(output_dir, part_path.name, allow_subdirs=False)
     safe_rec = (
         resolve_jailed_path(output_dir, record_path.name, allow_subdirs=False)
@@ -304,6 +336,7 @@ def download_url_chunked_or_stream(
         )
     except HTTPStatusError as exc:
         if exc.status == 416:
+            _unlink_regular_quiet(safe_rec)
             written, hdrs, final_url = fetcher.download_to_file(
                 url, safe_part, output_dir, max_bytes=max_bytes, headers=headers,
                 timeout=req_timeout, deadline=deadline,
@@ -316,6 +349,7 @@ def download_url_chunked_or_stream(
 
     # Server ignored Range and started sending the full 200 body: consume directly (zero waste!).
     if probe_status == 200:
+        _unlink_regular_quiet(safe_rec)
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
         try:
             fd = os.open(safe_part, flags, 0o600)
@@ -327,8 +361,8 @@ def download_url_chunked_or_stream(
                 handle.flush()
             return written, hdrs, final_url, {"mode": "stream", "connections": 1, "resumed_bytes": 0}
         except Exception:
-            if not resume and safe_part.exists() and not safe_part.is_symlink():
-                safe_part.unlink()
+            # Non-Range 200 streams cannot be resumed; always remove partial file on error.
+            _unlink_regular_quiet(safe_part)
             raise
         finally:
             resp.close()
@@ -341,6 +375,7 @@ def download_url_chunked_or_stream(
 
     cr = parse_content_range(probe_hdrs.get("content-range", "")) if probe_status == 206 else None
     if cr is None or cr[0] != 0 or cr[2] is None:
+        _unlink_regular_quiet(safe_rec)
         written, hdrs, final_url = fetcher.download_to_file(
             url, safe_part, output_dir, max_bytes=max_bytes, headers=headers,
             timeout=req_timeout, deadline=deadline,
@@ -376,10 +411,15 @@ def download_url_chunked_or_stream(
             resumed_bytes = sum(e - s + 1 for s, e in completed_intervals)
             reusing_part = True
 
+    if not reusing_part:
+        # Remove any stale/incompatible .record.json BEFORE truncating safe_part.
+        _unlink_regular_quiet(safe_rec)
+
     open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     if not reusing_part:
         open_flags |= os.O_TRUNC
     fd = os.open(safe_part, open_flags, 0o600)
+    seek_lock = threading.Lock()
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -387,7 +427,7 @@ def download_url_chunked_or_stream(
         if not reusing_part:
             os.ftruncate(fd, total_size)
             if len(first_byte) == 1 and cr[1] == 0:
-                _pwrite_all(fd, first_byte, 0)
+                _pwrite_all(fd, first_byte, 0, seek_lock)
                 completed_intervals = [[0, 0]]
 
         missing = _compute_missing_intervals(completed_intervals, total_size)
@@ -403,6 +443,7 @@ def download_url_chunked_or_stream(
         eff_min_split = max(1, min(min_split_bytes, max(1, total_size // 4)))
         tasks = _build_initial_tasks(missing, clamped_conns, eff_min_split)
         lock = threading.Lock()
+        record_lock = threading.Lock()
         cancel_event = threading.Event()
         fatal_error: list[BaseException] = []
         splits_done = 0
@@ -411,25 +452,26 @@ def download_url_chunked_or_stream(
         def _snapshot_completed_locked() -> list[list[int]]:
             intervals = [list(iv) for iv in completed_intervals]
             for t in tasks:
-                if t.cursor > t.start:
-                    intervals.append([t.start, t.cursor - 1])
+                if t.committed > t.start:
+                    intervals.append([t.start, t.committed - 1])
             return _normalize_intervals(intervals, total_size)
 
         def _maybe_flush_record(force: bool = False) -> None:
             nonlocal last_record_flush
             if safe_rec is None:
                 return
-            now = time.monotonic()
-            if not force and (now - last_record_flush) < 0.5:
-                return
-            with lock:
-                snap = _snapshot_completed_locked()
-                last_record_flush = now
-            _save_resume_record(
-                safe_rec, output_dir,
-                total_size=total_size, etag=etag, last_modified=last_modified,
-                completed=snap,
-            )
+            with record_lock:
+                with lock:
+                    now = time.monotonic()
+                    if not force and (now - last_record_flush) < 0.5:
+                        return
+                    snap = _snapshot_completed_locked()
+                    last_record_flush = now
+                _save_resume_record(
+                    safe_rec, output_dir,
+                    total_size=total_size, etag=etag, last_modified=last_modified,
+                    completed=snap,
+                )
 
         def _claim_or_steal_task() -> _RangeTask | None:
             nonlocal splits_done
@@ -440,18 +482,20 @@ def download_url_chunked_or_stream(
                     if not t.done and not t.active:
                         t.active = True
                         return t
-                # Ghost-style dynamic work stealing: split largest active remaining tail
+                # Ghost-style dynamic work stealing: split ONLY unreserved tail of largest active task
                 best: _RangeTask | None = None
                 best_rem = 0
                 for t in tasks:
                     if t.active and not t.done:
-                        rem = t.remaining
+                        rem = t.unreserved_remaining
                         if rem >= 2 * eff_min_split and rem > best_rem:
                             best = t
                             best_rem = rem
                 if best is not None:
-                    mid = best.cursor + (best.end - best.cursor) // 2
-                    stolen = _RangeTask(start=mid + 1, end=best.end, cursor=mid + 1, active=True)
+                    mid = best.reserved + (best.end - best.reserved) // 2
+                    stolen = _RangeTask(
+                        start=mid + 1, end=best.end, reserved=mid + 1, committed=mid + 1, active=True
+                    )
                     best.end = mid
                     tasks.append(stolen)
                     splits_done += 1
@@ -476,15 +520,16 @@ def download_url_chunked_or_stream(
                         if deadline is not None and time.monotonic() >= deadline:
                             raise TimeoutError("Chunked download exceeded total time budget")
                         with lock:
-                            cur = task.cursor
+                            cur = task.committed
                             end = task.end
+                            task.reserved = cur
                         if cur > end:
                             with lock:
                                 task.done = True
                                 task.active = False
                             break
                         range_requests += 1
-                        if range_requests > 2048:
+                        if range_requests > MAX_SUBREQUESTS_PER_TASK:
                             raise IOError("Exceeded maximum Range sub-requests for chunk task")
                         rng_hdrs = dict(headers or {})
                         rng_hdrs["Range"] = f"bytes={cur}-{end}"
@@ -509,37 +554,55 @@ def download_url_chunked_or_stream(
                             rcr = parse_content_range(r_hdrs.get("content-range", ""))
                             if rcr is None or rcr[0] != cur or rcr[2] != total_size:
                                 raise ChunkedDownloadFallback("Mismatched Content-Range on 206 response")
+                            resp_end = rcr[1]
                             r_etag = r_hdrs.get("etag", "").strip()
                             if _is_strong_etag(etag) and _is_strong_etag(r_etag) and r_etag != etag:
                                 raise IOError("Remote ETag changed during chunked transfer")
+                            r_lm = r_hdrs.get("last-modified", "").strip()
+                            if not _is_strong_etag(etag) and last_modified and r_lm and r_lm != last_modified:
+                                raise IOError("Remote Last-Modified changed during chunked transfer")
 
                             while not cancel_event.is_set():
-                                if deadline is not None and time.monotonic() >= deadline:
-                                    raise TimeoutError("Chunked download exceeded total time budget")
+                                if deadline is not None:
+                                    rem = deadline - time.monotonic()
+                                    if rem <= 0:
+                                        raise TimeoutError("Chunked download exceeded total time budget")
+                                    _set_response_socket_timeout(r, min(req_timeout, rem))
                                 with lock:
-                                    write_off = task.cursor
-                                    cur_end = task.end
+                                    write_off = task.committed
+                                    cur_end = min(task.end, resp_end)
                                 if write_off > cur_end:
                                     break
                                 want = min(STREAM_CHUNK_BYTES, cur_end - write_off + 1)
-                                data = r.read(want)
+                                try:
+                                    data = r.read(want)
+                                except (socket.timeout, TimeoutError) as exc:
+                                    raise TimeoutError("Chunked download read timed out") from exc
                                 if not data:
                                     break
                                 with lock:
-                                    # Re-check task.end after socket read in case another worker stole tail!
-                                    cur_end = task.end
+                                    # Reserve byte window BEFORE pwrite so work-stealing never overlaps;
+                                    # committed advances ONLY AFTER _pwrite_all succeeds.
+                                    cur_end = min(task.end, resp_end)
                                     if write_off > cur_end:
                                         break
                                     allowed = min(len(data), cur_end - write_off + 1)
-                                    task.cursor = write_off + allowed
-                                _pwrite_all(fd, data[:allowed], write_off)
+                                    task.reserved = write_off + allowed
+                                try:
+                                    _pwrite_all(fd, data[:allowed], write_off, seek_lock)
+                                except Exception:
+                                    with lock:
+                                        task.reserved = write_off
+                                    raise
+                                with lock:
+                                    task.committed = write_off + allowed
                                 _maybe_flush_record(False)
                         finally:
                             r.close()
 
                         with lock:
-                            made_progress = task.cursor > cur
-                            finished = task.cursor > task.end
+                            made_progress = task.committed > cur
+                            finished = task.committed > task.end
                             if finished:
                                 task.done = True
                                 task.active = False
@@ -559,7 +622,6 @@ def download_url_chunked_or_stream(
                     return
 
         worker_count = max(1, min(clamped_conns, len(tasks) if tasks else 1))
-        # Use up to clamped_conns workers so idle workers can work-steal active ranges!
         pool_size = clamped_conns if total_size >= 2 * eff_min_split else worker_count
         with ThreadPoolExecutor(max_workers=pool_size) as pool:
             futs = [pool.submit(_worker) for _ in range(pool_size)]
@@ -573,8 +635,8 @@ def download_url_chunked_or_stream(
             if isinstance(err, ChunkedDownloadFallback):
                 os.close(fd)
                 fd = -1
-                if not resume and safe_part.exists() and not safe_part.is_symlink():
-                    safe_part.unlink()
+                _unlink_regular_quiet(safe_rec)
+                _unlink_regular_quiet(safe_part)
                 written, hdrs, s_final = fetcher.download_to_file(
                     url, safe_part, output_dir, max_bytes=max_bytes, headers=headers,
                     timeout=req_timeout, deadline=deadline,
@@ -595,11 +657,8 @@ def download_url_chunked_or_stream(
             "splits": splits_done,
         }
     except Exception:
-        if not resume and safe_part.exists() and not safe_part.is_symlink():
-            try:
-                safe_part.unlink()
-            except OSError:
-                pass
+        if not resume:
+            _unlink_regular_quiet(safe_part)
         raise
     finally:
         if fd >= 0:
