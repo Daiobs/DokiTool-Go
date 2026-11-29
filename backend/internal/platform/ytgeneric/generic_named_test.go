@@ -844,6 +844,114 @@ func TestGenericParserUnifiedContractPlatforms(t *testing.T) {
 		}
 	})
 
+	t.Run("soundcloud-hls-only-audio-contract", func(t *testing.T) {
+		parser := NewGenericNamed(&stubExtractor{
+			enabled: true,
+			extract: func(context.Context, string) (*ytengine.Info, error) {
+				return &ytengine.Info{
+					ID:           "293",
+					Title:        "Flickermood",
+					Uploader:     "Forss",
+					Duration:     genFloat64Ptr(215),
+					Thumbnail:    "https://i1.sndcdn.com/artworks-0002-t500x500.jpg",
+					ExtractorKey: "Soundcloud",
+					Extractor:    "soundcloud",
+					Formats: []ytengine.Format{
+						{
+							FormatID: "hls_aac_160k",
+							URL:      "https://cf-hls-media.sndcdn.com/playlist/aac160.m3u8?Policy=ok",
+							Ext:      "m4a",
+							Protocol: "m3u8_native",
+							VCodec:   "none",
+							ACodec:   "mp4a.40.2",
+							ABR:      genFloat64Ptr(160),
+						},
+						{
+							FormatID: "hls_aac_96k",
+							URL:      "https://cf-hls-media.sndcdn.com/playlist/aac96.m3u8?Policy=ok",
+							Ext:      "m4a",
+							Protocol: "m3u8_native",
+							VCodec:   "none",
+							ACodec:   "mp4a.40.2",
+							ABR:      genFloat64Ptr(96),
+						},
+						{
+							FormatID: "hls_mp3_1_0",
+							URL:      "https://cf-hls-media.sndcdn.com/playlist/mp3.m3u8?Policy=ok",
+							Ext:      "mp3",
+							Protocol: "m3u8_native",
+							VCodec:   "none",
+							ACodec:   "",
+							ABR:      genFloat64Ptr(128),
+						},
+					},
+				}, nil
+			},
+		}, nil, resolver)
+
+		payload, err := parser.Parse(context.Background(), "https://soundcloud.com/forss/flickermood", now)
+		if err != nil {
+			t.Fatalf("Parse failed: %v", err)
+		}
+		assertGenericEnvelopeValid(t, payload, now, "OK")
+		data := unified.Map(payload["data"])
+		item := unified.Map(unified.Slice(data["items"])[0])
+		if unified.Str(item["type"]) != "audio" || !strings.HasPrefix(unified.Str(item["id"]), "audio-") {
+			t.Fatalf("expected audio item with audio- prefix, got type=%v id=%v", item["type"], item["id"])
+		}
+		variants := unified.Slice(item["variants"])
+		if len(variants) != 3 {
+			t.Fatalf("expected 3 HLS audio-only variants (aac160, aac96, mp3), got %d", len(variants))
+		}
+		v0 := unified.Map(variants[0])
+		del0 := unified.Map(v0["delivery"])
+		if unified.Str(del0["kind"]) != "hls" || unified.Str(del0["scope"]) != "single" {
+			t.Fatalf("expected single-rendition HLS delivery, got %+v", del0)
+		}
+		out0 := unified.Map(del0["output"])
+		if unified.Str(out0["container"]) != "mp4" || unified.Str(out0["extension"]) != "m4a" || unified.Str(out0["mime_type"]) != "audio/mp4" {
+			t.Fatalf("unexpected highest-priority HLS audio output: %+v", out0)
+		}
+		if !strings.Contains(unified.Str(v0["label"]), "(HLS)") {
+			t.Fatalf("expected (HLS) suffix in audio label, got %q", unified.Str(v0["label"]))
+		}
+	})
+
+	t.Run("soundcloud-hls-only-live-audio-rejected", func(t *testing.T) {
+		isLive := true
+		parser := NewGenericNamed(&stubExtractor{
+			enabled: true,
+			extract: func(context.Context, string) (*ytengine.Info, error) {
+				return &ytengine.Info{
+					ID:           "live-audio-1",
+					Title:        "Live Radio",
+					IsLive:       &isLive,
+					ExtractorKey: "Soundcloud",
+					Extractor:    "soundcloud",
+					Formats: []ytengine.Format{
+						{
+							FormatID: "hls_aac_160k",
+							URL:      "https://cf-hls-media.sndcdn.com/live/aac160.m3u8",
+							Ext:      "m4a",
+							Protocol: "m3u8_native",
+							VCodec:   "none",
+							ACodec:   "mp4a.40.2",
+							ABR:      genFloat64Ptr(160),
+						},
+					},
+				}, nil
+			},
+		}, nil, resolver)
+
+		payload, err := parser.Parse(context.Background(), "https://soundcloud.com/live/radio", now)
+		if err != nil {
+			t.Fatalf("Parse failed: %v", err)
+		}
+		if unified.Str(payload["code"]) != "NO_MEDIA" {
+			t.Fatalf("live HLS-only audio must not emit finite VOD HLS variants; got code=%v", payload["code"])
+		}
+	})
+
 	t.Run("progressive-webm-unified-contract", func(t *testing.T) {
 		parser := NewGenericNamed(&stubExtractor{
 			enabled: true,

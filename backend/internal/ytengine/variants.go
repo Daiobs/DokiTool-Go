@@ -83,6 +83,16 @@ func buildEntryVariantsWithType(entry, parent *Info, entryKey, itemTitle string,
 		}
 	}
 
+	// 5b. Audio-only HLS VOD entries (e.g., SoundCloud HLS-only AAC/MP3/Opus transcodings)
+	// when no progressive HTTP audio formats exist and the entry is not a live stream.
+	isLive := (entry.IsLive != nil && *entry.IsLive) || (parent != nil && parent.IsLive != nil && *parent.IsLive)
+	if opts.AllowAudioOnly && opts.EnableHLS && !isLive && len(variants) == 0 && len(classified.hlsAudio) > 0 {
+		audioVariants := appendHLSAudioOnlyVariants(variants, seenVariantIDs, classified.hlsAudio, entryKey, opts, now)
+		if len(audioVariants) > 0 {
+			return audioVariants, nil, "audio"
+		}
+	}
+
 	return variants, audioAttachment, "video"
 }
 
@@ -215,6 +225,10 @@ func classifyEntryFormats(entry *Info, opts AdaptOptions) classifiedFormats {
 	if len(out.hlsVideo) > maxAdaptedFormatsPerBucket {
 		sortFormats(out.hlsVideo)
 		out.hlsVideo = out.hlsVideo[:maxAdaptedFormatsPerBucket]
+	}
+	if len(out.hlsAudio) > maxAdaptedFormatsPerBucket {
+		sortAudioFormats(out.hlsAudio)
+		out.hlsAudio = out.hlsAudio[:maxAdaptedFormatsPerBucket]
 	}
 	sortAudioFormats(out.dashAudio)
 	sortFormats(out.hlsVideo)
@@ -459,6 +473,88 @@ func appendAudioOnlyVariants(
 	return variants
 }
 
+func resolveHLSAudioOutputFormat(af Format) (container, extension, mimeType string, ok bool) {
+	if c, e, m, matched := resolveAudioFileFormat(af); matched {
+		return c, e, m, true
+	}
+	ext := strings.ToLower(strings.TrimSpace(af.Ext))
+	if ext != "" && ext != "m3u8" && ext != "m3u" && ext != "ts" {
+		return "", "", "", false
+	}
+	ac := strings.ToLower(cleanCodec(af.ACodec))
+	switch {
+	case strings.HasPrefix(ac, "mp3"):
+		return "mp3", "mp3", "audio/mpeg", true
+	case strings.HasPrefix(ac, "mp4a") || strings.HasPrefix(ac, "aac"):
+		return "mp4", "m4a", "audio/mp4", true
+	case strings.HasPrefix(ac, "opus"):
+		return "ogg", "opus", "audio/ogg", true
+	case strings.HasPrefix(ac, "vorbis"):
+		return "ogg", "ogg", "audio/ogg", true
+	case strings.HasPrefix(ac, "flac"):
+		return "flac", "flac", "audio/flac", true
+	case strings.HasPrefix(ac, "pcm") || strings.HasPrefix(ac, "wav"):
+		return "wav", "wav", "audio/wav", true
+	default:
+		return "", "", "", false
+	}
+}
+
+func appendHLSAudioOnlyVariants(
+	variants unified.Array,
+	seenVariantIDs map[string]bool,
+	hlsAudioFormats []Format,
+	entryKey string,
+	opts AdaptOptions,
+	now int64,
+) unified.Array {
+	seenURL := make(map[string]bool, len(hlsAudioFormats))
+	seenContainerBitrate := make(map[string]bool, len(hlsAudioFormats))
+	for i, candAudio := range hlsAudioFormats {
+		if seenURL[candAudio.URL] {
+			continue
+		}
+		container, extension, mimeType, ok := resolveHLSAudioOutputFormat(candAudio)
+		if !ok {
+			continue
+		}
+		abrKbps := int64(math.Round(derefFloat(pickBitrateKbps(candAudio.ABR, candAudio.TBR))))
+		dedupKey := fmt.Sprintf("%s:%d", container, abrKbps)
+		if seenContainerBitrate[dedupKey] {
+			continue
+		}
+		candKey := nonEmptyOr(candAudio.FormatID, fmt.Sprintf("hls-audio-%s-%d", extension, i+1))
+		audioSources := buildFormatSourcesWithContext(candAudio, opts, entryKey, candKey, "", now)
+		if len(audioSources) == 0 {
+			continue
+		}
+		audioVariantID := "v-" + shortDigest(opts.PlatformID+":hls-audio:"+entryKey+":"+candKey)
+		if seenVariantIDs[audioVariantID] {
+			continue
+		}
+		seenURL[candAudio.URL] = true
+		seenContainerBitrate[dedupKey] = true
+		seenVariantIDs[audioVariantID] = true
+		audioMeta := buildAudioFileMetadataWithFormat(candAudio, container, extension, mimeType)
+		variants = append(variants, unified.Object{
+			"id":       audioVariantID,
+			"label":    formatAudioVariantLabelWithExt(candAudio, extension) + " (HLS)",
+			"metadata": audioMeta,
+			"delivery": unified.Object{
+				"kind":    "hls",
+				"scope":   "single",
+				"sources": audioSources,
+				"output": unified.Object{
+					"container": container,
+					"extension": extension,
+					"mime_type": mimeType,
+				},
+			},
+		})
+	}
+	return variants
+}
+
 func appendAdaptiveHLSVariants(
 	variants unified.Array,
 	seenVariantIDs map[string]bool,
@@ -619,6 +715,8 @@ func resolveAudioFileFormat(af Format) (container, extension, mimeType string, o
 		return "mp3", "mp3", "audio/mpeg", true
 	case "m4a", "mp4":
 		return "mp4", "m4a", "audio/mp4", true
+	case "aac":
+		return "aac", "aac", "audio/aac", true
 	case "webm":
 		return "webm", "webm", "audio/webm", true
 	case "ogg":

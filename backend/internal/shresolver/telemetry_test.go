@@ -9,9 +9,12 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Brilliant666/DokiTool-Go/backend/internal/fetch"
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/platform/bilibili"
 )
 
@@ -297,9 +300,161 @@ func TestPullBrokerWorkerTimeoutReason(t *testing.T) {
 	if snap.Total.StageLatencyMS.RemoteWait.Count != 1 || snap.Total.StageLatencyMS.RemoteWait.MaxMS < 2500 {
 		t.Fatalf("expected remote_wait >= 2500ms, got %+v", snap.Total.StageLatencyMS.RemoteWait)
 	}
-	// Verify DNS TTL/capacity constants remain untouched (A2-1 scope boundary).
-	if defaultValidatorDNSCacheTTL != 60*time.Second || maxValidatorDNSCacheEntries != 256 || BilibiliTimeout != 3*time.Second || WorkTimeout != 9*time.Second {
-		t.Fatalf("A2-1 scope boundary violated: TTL=%v cap=%d bili=%v work=%v", defaultValidatorDNSCacheTTL, maxValidatorDNSCacheEntries, BilibiliTimeout, WorkTimeout)
+	// Verify Wave 1 DNS cache & post-receipt validation decoupling constants while
+	// preserving upstream wire timeouts (BilibiliTimeout=3s, WorkTimeout=9s) unchanged.
+	if defaultValidatorDNSCacheTTL != 10*time.Minute ||
+		maxValidatorDNSCacheEntries != 512 ||
+		validatorPostReceiptMinBudget != 1500*time.Millisecond ||
+		BilibiliTimeout != 3*time.Second ||
+		WorkTimeout != 9*time.Second {
+		t.Fatalf("Wave 1 Shanghai DNS/timeout boundary violated: TTL=%v cap=%d postVal=%v bili=%v work=%v",
+			defaultValidatorDNSCacheTTL, maxValidatorDNSCacheEntries, validatorPostReceiptMinBudget, BilibiliTimeout, WorkTimeout)
+	}
+}
+
+func TestValidatorDNSSingleflightAndCancellationIsolation(t *testing.T) {
+	c, err := NewClient("https://127.0.0.1:19443"+Path, strings.Repeat("d", 32), fetch.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTime := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	c.WithClock(func() time.Time { return baseTime })
+
+	var lookupCalls atomic.Int32
+	gate := make(chan struct{})
+	started := make(chan struct{}, 8)
+	c.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+		lookupCalls.Add(1)
+		started <- struct{}{}
+		select {
+		case <-gate:
+			return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+
+	// 1. Five concurrent callers requesting the same uncached host coalesce into 1 DNS lookup.
+	const n = 5
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, _, lookupErr := c.checkPublicHostsWithTelemetry(context.Background(), []string{"upos-sz-mirrorcosov.bilivideo.com"})
+			if lookupErr != nil || !res["upos-sz-mirrorcosov.bilivideo.com"] {
+				errs <- errors.New("expected coalesced public host result")
+			}
+		}()
+	}
+	<-started
+	time.Sleep(30 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
+	if got := lookupCalls.Load(); got != 1 {
+		t.Fatalf("singleflight lookupCalls = %d, want 1", got)
+	}
+
+	// 2. Canceling 1 of 2 concurrent waiters does NOT abort the shared flight for the other waiter.
+	lookupCalls.Store(0)
+	gate2 := make(chan struct{})
+	started2 := make(chan struct{}, 2)
+	c.WithLookupNetIP(func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+		lookupCalls.Add(1)
+		started2 <- struct{}{}
+		select {
+		case <-gate2:
+			return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	done2 := make(chan bool, 1)
+	go func() {
+		_, _, err := c.checkPublicHostsWithTelemetry(ctx1, []string{"v26-cold.douyinvod.com"})
+		done1 <- err
+	}()
+	<-started2
+	go func() {
+		res, _, err := c.checkPublicHostsWithTelemetry(context.Background(), []string{"v26-cold.douyinvod.com"})
+		done2 <- (err == nil && res["v26-cold.douyinvod.com"])
+	}()
+	time.Sleep(30 * time.Millisecond)
+	cancel1()
+	if err1 := <-done1; !errors.Is(err1, context.Canceled) {
+		t.Fatalf("canceled waiter got %v, want context.Canceled", err1)
+	}
+	close(gate2)
+	if ok2 := <-done2; !ok2 {
+		t.Fatalf("surviving waiter failed after peer cancellation")
+	}
+	if got := lookupCalls.Load(); got != 1 {
+		t.Fatalf("shared lookupCalls = %d, want 1", got)
+	}
+
+	// 3. Cache retains >256 up to 512 entries over the 10-minute TTL window.
+	lookupCalls.Store(0)
+	c.WithLookupNetIP(func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+		lookupCalls.Add(1)
+		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+	})
+	hosts300 := make([]string, 300)
+	for i := range hosts300 {
+		hosts300[i] = "v" + formatInt64(int64(i)) + ".douyinvod.com"
+	}
+	if _, _, err := c.checkPublicHostsWithTelemetry(context.Background(), hosts300); err != nil {
+		t.Fatalf("300-host lookup failed: %v", err)
+	}
+	if got := lookupCalls.Load(); got != 300 {
+		t.Fatalf("initial 300-host calls = %d, want 300", got)
+	}
+	// Advance 9 minutes (< 10m TTL): all 300 hosts must still hit cache (0 new lookups).
+	c.WithClock(func() time.Time { return baseTime.Add(9 * time.Minute) })
+	lookupCalls.Store(0)
+	res300, meta300, err := c.checkPublicHostsWithTelemetry(context.Background(), hosts300)
+	if err != nil || len(res300) != 300 || meta300.cacheHits != 300 || meta300.cacheMisses != 0 {
+		t.Fatalf("9m warm cache check failed: err=%v len=%d meta=%+v", err, len(res300), meta300)
+	}
+	if got := lookupCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 lookups within 10m TTL for 300 hosts, got %d", got)
+	}
+}
+
+func TestPullBrokerPostReceiptValidationBudgetDecoupledFromWireTimeout(t *testing.T) {
+	// Verify that when a Shanghai worker replies near the end of BilibiliTimeout (leaving
+	// only ~350ms on the wire context), post-receipt Tokyo DNS validation receives at least
+	// validatorPostReceiptMinBudget (1500ms) and succeeds instead of falsely timing out.
+	now := time.Now()
+	parent := context.Background()
+	wireCtx, wireCancel := context.WithTimeout(parent, 350*time.Millisecond)
+	defer wireCancel()
+	valCtx, valCancel := validationContext(parent, wireCtx)
+	defer valCancel()
+	dl, ok := valCtx.Deadline()
+	if !ok {
+		t.Fatal("expected deadline on decoupled validation context")
+	}
+	rem := time.Until(dl)
+	if rem < validatorPostReceiptMinBudget-100*time.Millisecond {
+		t.Fatalf("validation budget = %v, want >= %v even when wireCtx only had 350ms left", rem, validatorPostReceiptMinBudget)
+	}
+
+	// Verify outer parent deadline is strictly honored (never extended beyond parent).
+	shortParent, shortCancel := context.WithTimeout(parent, 200*time.Millisecond)
+	defer shortCancel()
+	valShort, valShortCancel := validationContext(shortParent, wireCtx)
+	defer valShortCancel()
+	dlShort, ok := valShort.Deadline()
+	if !ok || dlShort.After(now.Add(300*time.Millisecond)) {
+		t.Fatalf("validation context must never outlive parent deadline: dl=%v now=%v", dlShort, now)
 	}
 }
 
