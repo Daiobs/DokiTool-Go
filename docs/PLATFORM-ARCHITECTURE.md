@@ -29,7 +29,7 @@ flowchart TB
     Catalog["统一目录与策略层: platforms.json · 准入池 · 熔断 · 统一 unified-v1 契约"]
 
     subgraph Exec["执行能力与区域出口层（逻辑角色，与具体机房实例解耦）"]
-        HostGo["主站原生 Go 执行器 (standard / chrome131)"]
+        HostGo["主站原生 Go 执行器 (standard / chrome131 / chrome146 / chrome150)"]
         HostYT["主站受控 yt-dlp + Deno 引擎 (SSRF 隔离)"]
         RegionW["区域拉取执行通道 (当前: 大陆国内 pull worker；候选: 其它区域节点)"]
         OptProxy["可选受控元数据出口 (当前: TikTok 单平台 ProxyProvider；远期: 低优先级扩展点)"]
@@ -67,7 +67,7 @@ flowchart TB
 | 约束项 | 性质 | 精确边界说明 |
 | --- | --- | --- |
 | **零服务端媒体中转** | 项目核心红线 | 自 `v4.6.0` 彻底移除 `/api/media/weibo` 后，服务端不代理任何完整媒体下载流；仅保留受控的容器头/体积有限 Range 探测（`probe.go` 上限 `1 MiB`、前缀 `64 KiB`、`<= 12` 请求）。 |
-| **绝不借用用户浏览器登录态** | 项目核心红线 | 扩展禁止申请 `cookies` 权限，全部 16 核心平台白名单下载与协同请求在 `offscreen` 内强制 `credentials: "omit"` 并由隔离 DNR 规则剥离 `Cookie`/`Origin`。服务端独立内存匿名访客票据（微博 `SUB/SUBP`、头条即弃 `ttwid`）仅由服务端匿名生成，与用户账号完全隔离。 |
+| **绝不借用用户浏览器登录态** | 项目核心红线 | 「零 Cookie 原则」的产品含义是**不依赖用户的第三方平台登录态、不获取用户登录凭据**，而非禁止所有符合访问授权的服务端匿名会话与必要协议状态。扩展禁止申请 `cookies` 权限，全部 16 核心平台白名单下载与协同请求在 `offscreen` 内强制 `credentials: "omit"` 并由隔离 DNR 规则剥离 `Cookie`/`Origin`。服务端独立内存匿名访客票据（微博 `SUB/SUBP`、头条即弃 `ttwid`）仅由服务端匿名生成，与用户账号完全隔离。 |
 | **Tier-2 非白名单原生移交边界** | 权限权衡边界 | 为坚持不申请 `<all_urls>`，不在 16 核心平台白名单内的 Tier-2 长尾渐进式单文件直链交由 `chrome.downloads.download` 原生下载（扩展不代理请求、不读响应体；原生 HTTP(S) 下载遵循 Chrome 自身下载会话行为）。 |
 | **扩展最小显式权限与白名单隔离** | 商店规范 + 构建门禁 | `frontend/scripts/build-extension.mjs` 强制锁死 7 项权限并禁用 `cookies`/`webRequest`/`webRequestBlocking`/`scripting`/`debugger`/全局 `declarativeNetRequest`/`<all_urls>`/`content_scripts`。**白名单物理隔离（`v4.7.0` 已落地）**：客户端解析域权限声明在独立的 `CLIENT_PARSE_PAGE_HOST_PERMISSIONS`（`www/vm/vt/m.tiktok.com`），仅并入 `manifest.host_permissions`，与媒体下载白名单（`PRODUCTION_HOST_PERMISSIONS` / `isWhitelistedMediaUrl` / `CDN_REQUEST_DOMAINS`）完全物理隔离，防止解析域污染媒体直下白名单。 |
 | **MV3 静态合规（无远程代码执行）** | 浏览器与商店硬约束 | 禁止 `eval`、`new Function` 与拉取远程 JS 执行；采用「客户端零 Cookie 取数 → 服务端 `finalize` 校验与规范化」协同架构，避免双端维护完整解析器。 |
@@ -91,7 +91,7 @@ flowchart TB
 | `pipigx` | 默认 / `fast` | Go 原生（单 POST，仅视频） | 零 Cookie | 可选 `tbvideo` 改写，不打包 ZIP | 仅视频 |
 | `zuiyou` | 默认 / `fast` | Go 原生（视频/图片）；`PreparePublic` 升 HTTPS | 零 Cookie | 图片 `allowed`；视频可选 `tbvideo` 或新标签页保存 | 仅公开分享帖 |
 | `pinterest` | 默认 / `fast` | Go 原生；`pin.it` `<= 3` 跳 + 免鉴权 `PinResource/get/` | 零 Cookie | `*.pinimg.com` 无 CORS：Web 单项可播放/保存、禁网页打包 ZIP，扩展逐项直下 | 静图、MP4 视频、Story Pin（HLS-only 保留告警） |
-| `tiktok` | 默认 / `fast` | **双路径并存**：① **扩展协同主路（`v4.7.0+` `tiktok_parse`，Route C+）**：扩展 Offscreen 零 Cookie 展短链 + 水合（`<= 4 MiB`）+ Photo 零 302 / Video 并发 `play302`（`<= 4` 档，DNR `1010`/`1011`）→ `POST /api/tiktok/finalize`（服务端纯 CPU 零出站校验与 `unified-v1` 规范化，不入缓存）；<br>② **保留服务端原生 Go 解析（`GET /api/parse`）**：短链（5 域白名单 + 1h LRU）→ 水合页 → Photo 零 302 / Video `play302` | 零 Cookie；扩展独立解析域权限（`CLIENT_PARSE_PAGE_HOST_PERMISSIONS`，与媒体下载白名单物理隔离）；服务端可选 `DOKITOOL_TIKTOK_PROXY_URL` + `-tiktok-page-transport` + 6 RPM 护栏 | 图/封面/配乐 `allowed`；视频 `blocked`（扩展 DNR `1009`，拒 `webapp-prime`/`tt_chain_token`） | 云机房直连 `GET /api/parse` 易遇 `SlardarWAF`（`403 UPSTREAM_BLOCKED`）；无扩展或旧版扩展（`< v4.7.0`）先试服务端，仅在服务端 TikTok 访问受限（`UPSTREAM_BLOCKED`）或未配置直连解析时精准引导安装/升级扩展，不误归因无效链接或已删作品；扩展协同依赖用户本机可访问 TikTok 的网络出口，不构成全出口可用性承诺 |
+| `tiktok` | 默认 / `fast` | **双路径并存**：① **服务端原生 Go 解析（`GET /api/parse`）**：短链（5 域白名单 + 1h LRU）→ 水合页 → Photo 零 302 / Video `play302`（现有原生服务端能力，后续重点持续提升实际可用性、降低扩展依赖）；<br>② **扩展协同补充路径（`v4.7.0+` `tiktok_parse`，Route C+）**：扩展 Offscreen 零 Cookie 展短链 + 水合（`<= 4 MiB`）+ Photo 零 302 / Video 并发 `play302`（`<= 4` 档，DNR `1010`/`1011`）→ `POST /api/tiktok/finalize`（服务端纯 CPU 零出站校验与 `unified-v1` 规范化，不入缓存） | 零用户登录态；扩展独立解析域权限（`CLIENT_PARSE_PAGE_HOST_PERMISSIONS`，与媒体下载白名单物理隔离）；服务端可选 `DOKITOOL_TIKTOK_PROXY_URL` + `-tiktok-page-transport` + 6 RPM 护栏 | 图/封面/配乐 `allowed`；视频 `blocked`（扩展 DNR `1009`，拒 `webapp-prime`/`tt_chain_token`） | 云机房直连 `GET /api/parse` 易遇 `SlardarWAF`（`403 UPSTREAM_BLOCKED`）；无扩展或旧版扩展（`< v4.7.0`）先试服务端，仅在服务端 TikTok 访问受限（`UPSTREAM_BLOCKED`）或未配置直连解析时精准引导安装/升级扩展，不误归因无效链接或已删作品；扩展协同依赖用户本机可访问 TikTok 的网络出口，不构成全出口可用性承诺 |
 | `x` | 可选 / `slow` | Stage 1 官方免登录 Syndication → Stage 2 `yt-dlp`（5 提取器）→ 可选 `-x-tombstone-fallback=fxtwitter`（默认 `off`） | 零 Cookie；`t.co` 受控单跳 | `*.twimg.com` 直链，Web/扩展均可 | 纯文推文返回 `NO_MEDIA` |
 | `youtube` | 可选 / `slow` + `ejs` | **扩展有限协同主路**：3 路并发预取（`/api/youtube/context` + `sw.js_data` + `oembed`）→ 零 Cookie `TVHTML5` `player`（DNR `1001`）→ `POST /api/youtube/finalize`（服务端无权限 Deno+EJS 解算，不入缓存）；`DOKITOOL_YTDLP_YOUTUBE_ENABLED` 默认 `false` | 零 Cookie；DNR `1001/1002` | 分离高画质扩展 OPFS 本地合流；纯客户端 VTT/SRT/双语字幕 | 生产标准配置下外部直调 `GET /api/parse` 返回 `503 SERVICE_NOT_CONFIGURED`，已明确作为扩展优先协同范例 |
 | `instagram` | 可选 / `slow` | 3 级引擎：`yt-dlp` + 零 Cookie 原生 Embed（非 Reel 并发补图集）+ 零 Cookie 原生 GraphQL | 零 Cookie | `*.cdninstagram.com` / `*.fbcdn.net`（含 DASH `mux`） | Stories 与私密帖返回 `UPSTREAM_BLOCKED` |
@@ -108,8 +108,8 @@ flowchart TB
 | 观测层次 | 定位与职责 | 当前承载机制 | 边界与未来扩展方向 |
 | --- | --- | --- | --- |
 | **Layer 1：静态能力档案** | 记录相对稳定的平台协议、执行路径、支持媒体类型、交付条件与已知限制 | `backend/config/platforms.json` + 本文档（`docs/PLATFORM-ARCHITECTURE.md`）+ 仓库 SSOT 单测 | **不把每日瞬时探测值或测速数字写进静态文档**；任何核心平台增删必须同步更新目录与测试 |
-| **Layer 2：常规可用性巡检** | 低噪发现线上核心契约退化、上游 Canary 漂移与关键路径故障 | ① **被动只读展示**：`/monitor` 与 `GET /api/stats` 严格保持 100% 只读被动统计（无定时器、无探测库、无写接口）；<br>② **外置定时巡检**：GitHub Actions 每 12h 运行 `.github/workflows/upstream-canary.yml`（Deno/EJS YouTube Canary + `smoke.py --only platforms,youtube_context,api_boundary`，连续 2 次失败防抖建单）；<br>③ **发版/按需巡检**：`scripts/prod-smoke/smoke.py`（`>= 8s` 自限速、`SAMPLE_STALE` 隔离、区分目录契约 / 部署服务端开关 / 已知出口受限、零凭据脱敏）与 `stage2_browser.mjs` | 可按需在 Actions 增加低频（如每周 1 次）只读 `smoke.py` 核心平台解析冒烟；绝不在主后端进程内嵌定时探针或复杂持久化数据库 |
-| **Layer 3：跨地域受控对照实验** | 评估新增/调整区域出口、客户端协同或代理策略的真实业务收益 | 按需执行的脱敏受控实验（如微博东京 vs 国内出口对照、TikTok 扩展解析实证） | **实验铁律**：严格拆分「解析出口」与「下载网络」（同一固定代表性下载端 + 冷解析绕开缓存 + 同等画质），综合评估**画质上限、解析成功率、媒体可用性、下载速率与维护成本**（不设单一教条倍数门槛）。**架构保留远期扩展空间**：未来若确有必要，可在外置任务层引入低频定期跨出口对照并输出脱敏摘要，继续与 `/monitor` 保持解耦 |
+| **Layer 2：常规可用性巡检与运行观测** | 低噪发现线上核心契约退化、上游 Canary 漂移与关键路径故障，并统一呈现平台实际能力状态 | ① **统一观测与管理入口（`/monitor`）+ 只读统计接口（`GET /api/stats`）**：`GET /api/stats` 保持 100% 只读被动统计定位；`/monitor` 当前只读展示运行统计，定位为项目运行能力的统一展示与管理入口；<br>② **外置定时巡检**：GitHub Actions 每 12h 运行 `.github/workflows/upstream-canary.yml`（Deno/EJS YouTube Canary + `smoke.py --only platforms,youtube_context,api_boundary`，连续 2 次失败防抖建单）；<br>③ **发版/按需巡检**：`scripts/prod-smoke/smoke.py`（4 池独立自限速、`SAMPLE_STALE` 隔离、区分目录契约 / 部署服务端开关 / 已知出口受限、零凭据脱敏）与 `stage2_browser.mjs` | 未来允许在 `/monitor` 汇总展示低频定时巡检结果（Canary / Smoke / L3 Benchmark 脱敏摘要）、各平台最后验证时间与实际能力状态，并按实际需求提供巡检管理能力；**须严格区分展示、巡检执行与管理职责**，保持 `GET /api/stats` 只读性质，涉及手动触发或配置变更时独立评估 Owner 鉴权、执行频率及操作安全，不提前建设复杂数据库或重型后台 |
+| **Layer 3：跨地域受控对照实验** | 评估新增/调整区域出口、客户端协同或代理策略的真实业务收益 | 按需执行的脱敏受控实验（如 `scripts/l3-benchmark/`、微博东京 vs 国内出口对照、TikTok 扩展解析实证） | **实验铁律**：严格拆分「解析出口」与「下载网络」（同一固定代表性下载端 + 冷解析绕开缓存 + 同等画质），综合评估**画质上限、解析成功率、媒体可用性、下载速率与维护成本**（不设单一教条倍数门槛）。未来若需定期跨出口对照，可输出脱敏摘要供 `/monitor` 统一汇总展示，保持执行层与展示层职责解耦 |
 
 ---
 
@@ -122,7 +122,7 @@ flowchart TB
    - 现状：仓库仅保留单平台极薄 `ProxyProvider` 抽象（`DOKITOOL_TIKTOK_PROXY_URL`，严格限定 `tiktok-page`/`tiktok-shortlink`，不覆盖 `tiktok-play-302` 与任何媒体流）；`ytengine` 在启用 SSRF 目标策略时无条件禁止代理。
    - 演进方向：付费代理池维持低优先级，仅当实证确认存在高价值不可替代缺口且成本/合规边界成立时再评估。
 3. **本轮已落地实证与现阶段结论**：
-   - **TikTok 扩展协同解析（`v4.7.0` 已落地 Route C+）**：基于无头 Chrome MV3 实证结果，已在正式官方扩展与 Go 后端完成协同解析（客户端零 Cookie 取数与 `play302` + `POST /api/tiktok/finalize` 纯 CPU 零出站校验与规范化），同时完整保留服务端 `GET /api/parse` 与可选配置；需注意实验样本与本地海外出口验收不构成生产全覆盖 SLA 承诺，客户端网络若被 TikTok 拦截仍会按实返回 `UPSTREAM_BLOCKED`。
+   - **TikTok 服务端解析与扩展协同补充（`v4.7.0` 已落地 Route C+）**：保留原生 Go 服务端 `GET /api/parse` 及可选配置，同时以正式官方扩展与后端 `POST /api/tiktok/finalize`（纯 CPU 零出站校验与规范化）提供补充协同路径；后续重点提升原生服务端可用性以降低扩展依赖，且实验样本与本地海外出口验收不构成生产全覆盖 SLA 承诺，客户端网络若被 TikTok 拦截仍会按实返回 `UPSTREAM_BLOCKED`。
    - **微博国内出口评估（现阶段维持现状）**：基于受控小样本冷解析对照结果，维持当前主站解析 + 扩展零 Cookie DNR `1003` 直下架构，暂不新增上海微博任务，保留未来重新评估空间。
 
 ---
