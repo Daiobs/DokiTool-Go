@@ -64,6 +64,9 @@ var routePolicies = [routeCount]routePolicy{
 	statsRoute: {
 		nonPlatformReason: "owner-only operational telemetry endpoint",
 	},
+	patrolRoute: {
+		nonPlatformReason: "owner-only read-only platform patrol snapshot endpoint",
+	},
 }
 
 func policyForRoute(kind route) routePolicy {

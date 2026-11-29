@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+"""Continuous low-frequency platform capability patrol runner & snapshot merger.
+
+Zero third-party dependencies (Python 3.9+ standard library only).
+Executes gentle 1-shot read-only probes (max_attempts=1, zero intra-run retries)
+against --base-url via smoke.py's origin-locked, Cookie-free client, merges
+results into a bounded rolling patrol-snapshot.json preserving last_ok_at and
+consecutive_failures per platform, and enforces fail-closed redaction on every
+JSON and Markdown output.
+
+Also supports importing an existing sanitized prod-smoke JSON report via
+--import-smoke so release acceptance runs immediately refresh the Monitor
+capability patrol view without sending duplicate upstream requests.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sys
+from typing import Any, Iterable, Sequence
+
+_SMOKE_DIR = Path(__file__).resolve().parent
+if str(_SMOKE_DIR) not in sys.path:
+    sys.path.insert(0, str(_SMOKE_DIR))
+
+import smoke  # noqa: E402
+
+PATROL_VERSION = 1
+MAX_PATROL_SNAPSHOT_BYTES = 256 * 1024
+MAX_IMPORT_SMOKE_BYTES = 2 * 1024 * 1024
+MAX_PATROL_PLATFORMS = 64
+VALID_SOURCES: tuple[str, ...] = ("patrol", "smoke", "canary", "manual")
+VALID_STATUSES: frozenset[str] = frozenset({"PASS", "WARN", "SAMPLE_STALE", "FAIL", "SKIP"})
+VALID_TIERS: frozenset[str] = frozenset({"tier_a", "tier_b"})
+_PLATFORM_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_SENSITIVE_NOTE_RE = re.compile(
+    r"(?i)(?:https?://|file://|\bBearer\s|/Users/|/home/|[A-Za-z]:\\|\b(?:token|xsec_token|owner_token|access_token|cookie|authorization)\s*[=:])"
+)
+
+
+class PatrolError(RuntimeError):
+    """Raised on invalid patrol arguments, snapshot format, or redaction failures."""
+
+
+def _parse_platform_filter(raw_values: Sequence[str], valid_ids: set[str]) -> list[str]:
+    if not raw_values:
+        return []
+    selected: list[str] = []
+    for item in raw_values:
+        tokens = item.split(",")
+        if not tokens or any(not tok.strip() for tok in tokens):
+            raise PatrolError("invalid --platforms value: empty platform token")
+        for tok in tokens:
+            pid = tok.strip().lower()
+            if pid not in valid_ids:
+                raise PatrolError(f"unknown platform '{smoke.sanitize_text(pid)}' in --platforms")
+            if pid not in selected:
+                selected.append(pid)
+    return selected
+
+
+def _sanitize_code(raw: Any) -> str:
+    val = smoke.sanitize_text(str(raw or "-")).strip() or "-"
+    if not _CODE_RE.fullmatch(val):
+        return "UNKNOWN"
+    return val
+
+
+def _sanitize_note(raw: Any) -> str:
+    cleaned = smoke.sanitize_text(str(raw or "")).replace("\r", " ").replace("\n", " ").strip()
+    if _SENSITIVE_NOTE_RE.search(cleaned):
+        return "[redacted]"
+    return cleaned[:220]
+
+
+def _safe_nonneg_int(raw: Any, *, maximum: int) -> int:
+    if type(raw) is int and raw >= 0:
+        return min(maximum, raw)
+    return 0
+
+
+def _read_bounded_regular_json(path: Path, *, max_bytes: int, label: str) -> Any:
+    if path.is_symlink() or not path.is_file():
+        raise PatrolError(f"{label} must be a regular file (symlinks forbidden)")
+    raw = path.read_bytes()
+    if len(raw) > max_bytes:
+        raise PatrolError(f"{label} exceeds {max_bytes} byte limit")
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PatrolError(f"{label} is not valid JSON: {exc}") from exc
+
+
+def load_existing_snapshot(path: Path | None) -> dict[str, dict[str, Any]]:
+    """Load an existing patrol-snapshot.json as a map of platform_id -> entry (fail-soft if missing)."""
+    if path is None or (not path.exists() and not path.is_symlink()):
+        return {}
+    doc = _read_bounded_regular_json(path, max_bytes=MAX_PATROL_SNAPSHOT_BYTES, label="existing --snapshot")
+    if not isinstance(doc, dict) or doc.get("patrol_version") != PATROL_VERSION:
+        raise PatrolError("existing --snapshot has unsupported patrol_version")
+    entries: dict[str, dict[str, Any]] = {}
+    for item in doc.get("platforms") or []:
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("id") or "").strip().lower()
+        tier = str(item.get("tier") or "")
+        status = str(item.get("status") or "")
+        if not _PLATFORM_ID_RE.fullmatch(pid) or tier not in VALID_TIERS or status not in VALID_STATUSES:
+            continue
+        raw_http = item.get("http_status")
+        http_status = raw_http if (type(raw_http) is int and 100 <= raw_http <= 599) else None
+        entries[pid] = {
+            "id": pid,
+            "tier": tier,
+            "status": status,
+            "http_status": http_status,
+            "code": _sanitize_code(item.get("code")),
+            "latency_ms": _safe_nonneg_int(item.get("latency_ms"), maximum=300000),
+            "last_verified_at": str(item.get("last_verified_at") or ""),
+            "last_ok_at": str(item.get("last_ok_at") or ""),
+            "consecutive_failures": _safe_nonneg_int(item.get("consecutive_failures"), maximum=100000),
+            "source": str(item.get("source") or "patrol") if str(item.get("source") or "") in VALID_SOURCES else "patrol",
+            "note": _sanitize_note(item.get("note")),
+        }
+    if len(entries) > MAX_PATROL_PLATFORMS:
+        raise PatrolError(f"existing --snapshot exceeds {MAX_PATROL_PLATFORMS} platform cap")
+    return entries
+
+
+def extract_platform_observations_from_smoke_report(
+    smoke_report: dict[str, Any],
+    *,
+    source: str,
+) -> tuple[str, str, list[dict[str, Any]]]:
+    """Convert a sanitized prod-smoke JSON report into normalized patrol platform observations."""
+    if not isinstance(smoke_report, dict) or smoke_report.get("schema_version") != smoke.SCHEMA_VERSION:
+        raise PatrolError("smoke report has invalid schema_version")
+    observed_at = str(smoke_report.get("generated_at_utc") or "")
+    target_host = smoke.sanitize_hostname(str(smoke_report.get("target_host") or ""))
+    checks = smoke_report.get("checks")
+    if not isinstance(checks, list):
+        raise PatrolError("smoke report missing checks list")
+
+    observations: list[dict[str, Any]] = []
+    for chk in checks:
+        if not isinstance(chk, dict):
+            continue
+        cid = str(chk.get("id") or "")
+        group = str(chk.get("group") or "")
+        tier: str | None = None
+        pid = ""
+        if group == "all_platforms" and cid.startswith("platform:"):
+            tier = "tier_a"
+            pid = cid.split(":", 1)[1].strip().lower()
+        elif group == "tier_b_platforms" and cid.startswith("tier_b:"):
+            tier = "tier_b"
+            pid = cid.split(":", 1)[1].strip().lower()
+        if tier is None or not _PLATFORM_ID_RE.fullmatch(pid):
+            continue
+        status = str(chk.get("status") or "FAIL")
+        if status not in VALID_STATUSES:
+            status = "FAIL"
+        http_status = chk.get("http_status")
+        if type(http_status) is not int or not (100 <= http_status <= 599):
+            http_status = None
+        observations.append(
+            {
+                "id": pid,
+                "tier": tier,
+                "status": status,
+                "http_status": http_status,
+                "code": _sanitize_code(chk.get("code")),
+                "latency_ms": max(0, int(chk.get("elapsed_ms") or 0)),
+                "observed_at": observed_at,
+                "source": source,
+                "note": _sanitize_note(chk.get("note")),
+            }
+        )
+    return observed_at, target_host, observations
+
+
+def merge_patrol_snapshot(
+    existing_by_id: dict[str, dict[str, Any]],
+    observations: Iterable[dict[str, Any]],
+    *,
+    generated_at_utc: str,
+    target_host: str,
+    source: str,
+    platform_order: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Merge new observations into existing state while preserving last_ok_at and consecutive_failures."""
+    if source not in VALID_SOURCES:
+        raise PatrolError(f"unsupported patrol source: {source!r}")
+    merged = copy.deepcopy(existing_by_id)
+    for obs in observations:
+        pid = obs["id"]
+        prev = merged.get(pid) or {}
+        status = obs["status"]
+        verified_at = obs.get("observed_at") or generated_at_utc
+        prev_ok = str(prev.get("last_ok_at") or "")
+        prev_fails = max(0, int(prev.get("consecutive_failures") or 0))
+        if status == "PASS":
+            last_ok_at = verified_at
+            consec_fails = 0
+        elif status == "FAIL":
+            last_ok_at = prev_ok
+            consec_fails = min(100000, prev_fails + 1)
+        else:
+            # WARN (known egress restriction), SKIP (opt-out helper), SAMPLE_STALE keep history honest
+            last_ok_at = prev_ok
+            consec_fails = prev_fails
+        merged[pid] = {
+            "id": pid,
+            "tier": obs["tier"],
+            "status": status,
+            "http_status": obs["http_status"],
+            "code": _sanitize_code(obs.get("code")),
+            "latency_ms": max(0, int(obs.get("latency_ms") or 0)),
+            "last_verified_at": verified_at,
+            "last_ok_at": last_ok_at,
+            "consecutive_failures": consec_fails,
+            "source": obs.get("source") or source,
+            "note": _sanitize_note(obs.get("note")),
+        }
+
+    order_index = {pid: idx for idx, pid in enumerate(platform_order)}
+    ordered_platforms = sorted(
+        merged.values(),
+        key=lambda row: (
+            0 if row["tier"] == "tier_a" else 1,
+            order_index.get(row["id"], 9999),
+            row["id"],
+        ),
+    )
+    summary = {
+        "total": len(ordered_platforms),
+        "pass": sum(1 for r in ordered_platforms if r["status"] == "PASS"),
+        "warn": sum(1 for r in ordered_platforms if r["status"] == "WARN"),
+        "sample_stale": sum(1 for r in ordered_platforms if r["status"] == "SAMPLE_STALE"),
+        "fail": sum(1 for r in ordered_platforms if r["status"] == "FAIL"),
+        "skip": sum(1 for r in ordered_platforms if r["status"] == "SKIP"),
+    }
+    return {
+        "schema_version": smoke.SCHEMA_VERSION,
+        "patrol_version": PATROL_VERSION,
+        "generated_at_utc": generated_at_utc,
+        "target_host": smoke.sanitize_hostname(target_host) if target_host else "",
+        "source": source,
+        "summary": summary,
+        "platforms": ordered_platforms,
+    }
+
+
+def render_patrol_json(snapshot: dict[str, Any]) -> str:
+    text = json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n"
+    smoke.verify_redacted_output(text)
+    if len(text.encode("utf-8")) > MAX_PATROL_SNAPSHOT_BYTES:
+        raise PatrolError(f"patrol snapshot exceeds {MAX_PATROL_SNAPSHOT_BYTES} byte cap")
+    return text
+
+
+def render_patrol_markdown(snapshot: dict[str, Any]) -> str:
+    s = snapshot["summary"]
+    lines = [
+        f"## 平台能力巡检矩阵（source: `{snapshot['source']}`）",
+        "",
+        (
+            f"- 目标站点: `{snapshot['target_host'] or '-'}` | "
+            f"更新时间 (UTC): `{snapshot['generated_at_utc']}` | "
+            f"汇总: `PASS={s['pass']}, WARN={s['warn']}, SAMPLE_STALE={s['sample_stale']}, "
+            f"FAIL={s['fail']}, SKIP={s['skip']}`"
+        ),
+        "",
+        "| 平台 (`id`) | 分层 | 状态 | HTTP | `code` | 耗时 (ms) | 最近通过 (UTC) | 连续失败 | 来源 | 说明 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for row in snapshot["platforms"]:
+        http_cell = str(row["http_status"]) if row["http_status"] is not None else "-"
+        ok_cell = row["last_ok_at"] or "-"
+        note = row["note"].replace("|", "\\|")
+        lines.append(
+            f"| `{row['id']}` | `{row['tier']}` | **{row['status']}** | `{http_cell}` | "
+            f"`{row['code']}` | {row['latency_ms']} | `{ok_cell}` | {row['consecutive_failures']} | "
+            f"`{row['source']}` | {note} |"
+        )
+    rendered = "\n".join(lines) + "\n"
+    smoke.verify_redacted_output(rendered)
+    return rendered
+
+
+def write_atomic_utf8(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(tmp, flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        if tmp.exists() and not tmp.is_symlink():
+            tmp.unlink()
+        raise
+
+
+def _build_filtered_samples(
+    base_samples: dict[str, Any],
+    *,
+    selected_platforms: Sequence[str],
+    tier: str,
+) -> tuple[dict[str, Any], list[str]]:
+    """Build an in-memory filtered samples dict for SmokeRunner without mutating samples.json."""
+    filtered = copy.deepcopy(base_samples)
+    expected_tier_a = [str(p) for p in base_samples.get("expected_platforms", [])]
+    tier_b_map = base_samples.get("tier_b_platforms") if isinstance(base_samples.get("tier_b_platforms"), dict) else {}
+
+    if selected_platforms:
+        sel_set = set(selected_platforms)
+        filtered["expected_platforms"] = [p for p in expected_tier_a if p in sel_set]
+        filtered["tier_b_platforms"] = {k: v for k, v in tier_b_map.items() if k in sel_set}
+        groups: list[str] = []
+        if filtered["expected_platforms"]:
+            groups.append("all_platforms")
+        if filtered["tier_b_platforms"]:
+            groups.append("tier_b_platforms")
+        return filtered, groups
+
+    if tier == "tier-a":
+        return filtered, ["all_platforms"]
+    if tier == "tier-b":
+        return filtered, ["tier_b_platforms"]
+    return filtered, ["all_platforms", "tier_b_platforms"]
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Low-frequency platform capability patrol runner and Monitor snapshot merger."
+    )
+    parser.add_argument("--base-url", default=smoke.DEFAULT_BASE_URL, help=f"Target origin (default: {smoke.DEFAULT_BASE_URL})")
+    parser.add_argument("--samples", type=Path, default=smoke.DEFAULT_SAMPLES_PATH, help="Path to samples.json")
+    parser.add_argument("--tier", choices=smoke.VALID_TIERS, default="all", help="Tier selection: tier-a, tier-b, or all (default: all)")
+    parser.add_argument("--platforms", action="append", default=[], help="Optional comma-separated platform IDs for staggered patrol")
+    parser.add_argument("--tier-b-limit", type=int, default=None, help="Optional daily rotating cap on Tier-B sites")
+    parser.add_argument("--source", choices=VALID_SOURCES, default="patrol", help="Provenance tag recorded in snapshot (default: patrol)")
+    parser.add_argument("--snapshot", type=Path, default=None, help="Optional existing patrol-snapshot.json to merge into")
+    parser.add_argument("--import-smoke", type=Path, default=None, help="Import an existing sanitized prod-smoke JSON report instead of probing live")
+    parser.add_argument("--out", type=Path, default=None, help="Atomically write merged patrol-snapshot.json (0600)")
+    parser.add_argument("--md-out", type=Path, default=None, help="Write sanitized Markdown capability table")
+    parser.add_argument("--timeout", type=float, default=smoke.DEFAULT_TIMEOUT_SECONDS, help="Per-request HTTP timeout (seconds)")
+    parser.add_argument("--format", choices=("json", "md", "both", "none"), default="json", help="Stdout output format (default: json)")
+    parser.add_argument("--fail-on-error", action="store_true", help="Exit 1 if any Tier-A platform reports FAIL in this run")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None, *, clock: smoke.Clock | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        samples = smoke.load_samples(args.samples)
+        expected_order = [str(p) for p in samples.get("expected_platforms", [])]
+        tier_b_map = samples.get("tier_b_platforms") if isinstance(samples.get("tier_b_platforms"), dict) else {}
+        valid_ids = set(expected_order) | set(str(k) for k in tier_b_map.keys())
+        selected = _parse_platform_filter(args.platforms, valid_ids)
+        existing = load_existing_snapshot(args.snapshot)
+
+        if args.import_smoke is not None:
+            raw_smoke = _read_bounded_regular_json(
+                args.import_smoke, max_bytes=MAX_IMPORT_SMOKE_BYTES, label="--import-smoke"
+            )
+            observed_at, target_host, observations = extract_platform_observations_from_smoke_report(
+                raw_smoke, source=args.source
+            )
+            if selected:
+                sel_set = set(selected)
+                observations = [o for o in observations if o["id"] in sel_set]
+        else:
+            filtered_samples, only_groups = _build_filtered_samples(
+                samples, selected_platforms=selected, tier=args.tier
+            )
+            with smoke.OriginLockedClient(
+                args.base_url,
+                clock=clock,
+                timeout_seconds=args.timeout,
+                min_parse_interval=smoke.DEFAULT_MIN_PARSE_INTERVAL,
+            ) as client:
+                runner = smoke.SmokeRunner(
+                    client,
+                    filtered_samples,
+                    only_groups=only_groups,
+                    tier="all" if "tier_b_platforms" in only_groups else "tier-a",
+                    tier_b_limit=None if selected else args.tier_b_limit,
+                    # Patrol strictly runs 1-shot per platform to avoid amplifying IP rate limits.
+                    max_attempts=1,
+                )
+                smoke_report = runner.run()
+            observed_at, target_host, observations = extract_platform_observations_from_smoke_report(
+                smoke_report, source=args.source
+            )
+
+        snapshot = merge_patrol_snapshot(
+            existing,
+            observations,
+            generated_at_utc=observed_at or (clock or smoke.Clock()).utc_iso(),
+            target_host=target_host,
+            source=args.source,
+            platform_order=expected_order + sorted(str(k) for k in tier_b_map.keys()),
+        )
+        json_text = render_patrol_json(snapshot)
+        md_text = render_patrol_markdown(snapshot)
+
+        if args.out is not None:
+            write_atomic_utf8(args.out, json_text)
+        if args.md_out is not None:
+            write_atomic_utf8(args.md_out, md_text)
+
+        if args.format == "json":
+            sys.stdout.write(json_text)
+        elif args.format == "md":
+            sys.stdout.write(md_text)
+        elif args.format == "both":
+            sys.stdout.write(md_text + "\n```json\n" + json_text + "```\n")
+
+        if args.fail_on_error:
+            tier_a_failed = any(
+                obs["tier"] == "tier_a" and obs["status"] == "FAIL" for obs in observations
+            )
+            if tier_a_failed:
+                return 1
+        return 0
+    except (PatrolError, smoke.SmokeError, OSError, ValueError) as exc:
+        sys.stderr.write(f"platform-patrol error: {smoke.sanitize_text(str(exc))}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

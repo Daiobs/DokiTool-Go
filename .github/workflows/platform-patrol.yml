@@ -1,0 +1,79 @@
+name: Platform capability patrol
+
+on:
+  schedule:
+    # Low-frequency daily off-peak patrol at 03:45 UTC (11:45 Asia/Shanghai),
+    # staggered away from upstream-watch (01:00 UTC) and upstream-canary (01:30 / 13:30 UTC).
+    - cron: '45 3 * * *'
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: 'Platform tier to patrol (tier-a, tier-b, or all)'
+        type: choice
+        required: false
+        default: 'all'
+        options:
+          - all
+          - tier-a
+          - tier-b
+      platforms:
+        description: 'Optional comma-separated platform IDs for staggered patrol'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dokitool-platform-patrol
+  cancel-in-progress: false
+
+jobs:
+  patrol:
+    if: github.repository == 'Daiobs/DokiTool-Go' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the maintained repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Verify public inventory and offline patrol unit tests
+        run: |
+          set -euo pipefail
+          python3 -B scripts/check-public-files.py --staged
+          python3 -B -X utf8 -m unittest scripts/prod-smoke/test_patrol.py -v
+
+      - name: Run gentle 1-shot read-only platform capability patrol
+        env:
+          PATROL_TIER: ${{ inputs.tier || 'all' }}
+          PATROL_PLATFORMS: ${{ inputs.platforms || '' }}
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/patrol"
+          mkdir -p "$out_dir"
+          args=(
+            --tier "$PATROL_TIER"
+            --tier-b-limit 2
+            --source patrol
+            --format none
+            --out "$out_dir/patrol-snapshot.json"
+            --md-out "$out_dir/patrol-summary.md"
+          )
+          if [ -n "$PATROL_PLATFORMS" ]; then
+            args+=(--platforms "$PATROL_PLATFORMS")
+          fi
+          python3 -B scripts/prod-smoke/patrol.py "${args[@]}"
+          cat "$out_dir/patrol-summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload sanitized patrol snapshot artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: platform-patrol-snapshot
+          path: |
+            ${{ runner.temp }}/patrol/patrol-snapshot.json
+            ${{ runner.temp }}/patrol/patrol-summary.md
+          retention-days: 30
+          if-no-files-found: error

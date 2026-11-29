@@ -30,6 +30,7 @@ const (
 	youtubeHelper
 	tiktokHelper
 	statsRoute
+	patrolRoute
 	routeCount
 )
 
@@ -46,6 +47,8 @@ func classify(path string) route {
 		return catalogRoute
 	case "/api/stats":
 		return statsRoute
+	case "/api/monitor/patrol":
+		return patrolRoute
 	case "/api/short_videos", "/api/douyin", "/api/ksjx", "/api/bilibili", "/api/xhsjx", "/api/toutiao":
 		return legacy
 	case tbvideoOutcomePath:
@@ -317,7 +320,7 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	authValues := r.Header.Values("Authorization")
 	r.Header.Del("Authorization")
 	reg := a.keys.Load()
-	if kind == statsRoute {
+	if kind == statsRoute || kind == patrolRoute {
 		if len(authValues) == 0 {
 			if retry := a.public.chargeClient(client, a.now()); retry > 0 {
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
@@ -342,7 +345,11 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			key.recordUnauthorized()
-			rejectUnauthorizedWithMessage(w, r, kind, "当前凭据无权访问统计接口")
+			msg := "当前凭据无权访问统计接口"
+			if kind == patrolRoute {
+				msg = "当前凭据无权访问巡检接口"
+			}
+			rejectUnauthorizedWithMessage(w, r, kind, msg)
 			return
 		}
 		r = r.WithContext(withAuthenticatedKey(r.Context(), key, true))
@@ -1147,7 +1154,7 @@ func rejectUnauthorized(w http.ResponseWriter, r *http.Request, kind route) {
 
 func rejectUnauthorizedWithMessage(w http.ResponseWriter, r *http.Request, kind route, message string) {
 	payload := unified.Object{"code": http.StatusUnauthorized, "msg": message, "data": nil}
-	if kind == parser || kind == catalogRoute || kind == youtubeHelper || kind == tiktokHelper || kind == statsRoute {
+	if kind == parser || kind == catalogRoute || kind == youtubeHelper || kind == tiktokHelper || kind == statsRoute || kind == patrolRoute {
 		payload = contractErrorForStatus(http.StatusUnauthorized, message)
 	}
 	if r.Method == http.MethodHead {
@@ -1168,7 +1175,7 @@ func rejectAdmission(w http.ResponseWriter, r *http.Request, kind route, status,
 	}
 	w.Header().Set("Retry-After", strconv.Itoa(retry))
 	payload := unified.Object{"code": status, "msg": message, "data": nil}
-	if kind == parser || kind == catalogRoute || kind == youtubeHelper || kind == tiktokHelper || kind == statsRoute {
+	if kind == parser || kind == catalogRoute || kind == youtubeHelper || kind == tiktokHelper || kind == statsRoute || kind == patrolRoute {
 		payload = unified.ContractError(code, message, status == 429)
 		if status == 429 {
 			unified.Map(payload["error"])["retry_after_seconds"] = retry

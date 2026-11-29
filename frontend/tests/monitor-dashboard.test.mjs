@@ -1906,9 +1906,17 @@ test("Post-#37: statsTypes & MonitorApp.vue render ytdlp_pools, stale_hits, circ
     await new Promise((r) => setTimeout(r, 25));
     await mounted.flush();
 
-    // Only GET /api/stats — zero write HTTP methods
-    assert.equal(fetchRequests.length, 1);
-    assert.equal(fetchRequests[0].method, "GET");
+    // Only GET /api/stats and read-only GET /api/monitor/patrol — zero write HTTP methods
+    assert.ok(fetchRequests.length >= 1 && fetchRequests.length <= 2);
+    assert.equal(fetchRequests[0].url, "/api/stats?schema_version=1.0");
+    assert.ok(
+      fetchRequests.every(
+        (req) =>
+          req.method === "GET" &&
+          (req.url === "/api/stats?schema_version=1.0" ||
+            req.url === "/api/monitor/patrol?schema_version=1.0"),
+      ),
+    );
 
     // Stale hits rendered on cache KPI card
     const staleEl = mounted.findByTestId("kpi-cache-stale-hits")[0];
@@ -2347,7 +2355,7 @@ test("PR A2 MonitorApp.vue: healthy tv + closed generic breaker renders all 13 f
     await new Promise((r) => setTimeout(r, 25));
     await mounted.flush();
 
-    assert.deepEqual(fetchMethods, ["GET"]);
+    assert.ok(fetchMethods.length >= 1 && fetchMethods.every((m) => m === "GET"));
 
     // YouTubeHelperCard rendered cleanly in healthy tv state
     const ytCard = mounted.findByTestId("card-youtube-helper")[0];
@@ -2848,9 +2856,28 @@ test("B1 MonitorApp.vue: renders TikTokRiskCard and ShanghaiTelemetryCard passiv
     monitorStorage.OWNER_TOKEN_LOCAL_KEY,
     VALID_OWNER_TOKEN,
   );
-  let fetchCalls = 0;
-  globalThis.fetch = async () => {
-    fetchCalls += 1;
+  const fetchedUrls = [];
+  globalThis.fetch = async (url, init) => {
+    fetchedUrls.push({ url: String(url), method: init?.method || "GET" });
+    if (String(url).startsWith("/api/monitor/patrol")) {
+      return new Response(
+        JSON.stringify({
+          schema_version: "1.0",
+          code: "OK",
+          data: {
+            enabled: false,
+            available: false,
+            stale: false,
+            generated_at_utc: "",
+            target_host: "",
+            source: "",
+            summary: { total: 0, pass: 0, warn: 0, sample_stale: 0, fail: 0, skip: 0 },
+            platforms: [],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
     return new Response(
       JSON.stringify({ schema_version: "1.0", code: "OK", data: b1Stats }),
       { status: 200, headers: { "Content-Type": "application/json" } },
@@ -2861,7 +2888,21 @@ test("B1 MonitorApp.vue: renders TikTokRiskCard and ShanghaiTelemetryCard passiv
   try {
     await new Promise((r) => setTimeout(r, 25));
     await mounted.flush();
-    assert.equal(fetchCalls, 1, "/monitor must remain passive read-only (single GET /api/stats)");
+    assert.equal(
+      fetchedUrls.filter((r) => r.url === "/api/stats?schema_version=1.0").length,
+      1,
+      "/monitor must issue single GET /api/stats on unlock",
+    );
+    assert.ok(
+      fetchedUrls.every(
+        (r) =>
+          r.method === "GET" &&
+          (r.url === "/api/stats?schema_version=1.0" ||
+            r.url === "/api/monitor/patrol?schema_version=1.0"),
+      ),
+      "/monitor must remain passive read-only GET",
+    );
+    const initialFetchCount = fetchedUrls.length;
 
     // TikTokRiskCard rendered with all fields & WAF banner (matching Go DTO transport_mode: chrome131/standard)
     const tkCard = mounted.findByTestId("card-tiktok-risk")[0];
@@ -2892,7 +2933,7 @@ test("B1 MonitorApp.vue: renders TikTokRiskCard and ShanghaiTelemetryCard passiv
     assert.ok(biliBtn);
     biliBtn.props.onClick?.();
     await mounted.flush();
-    assert.equal(fetchCalls, 1, "switching telemetry scope must not trigger any network request");
+    assert.equal(fetchedUrls.length, initialFetchCount, "switching telemetry scope must not trigger any network request");
     assert.match(mounted.textOf(shCard), /命中 10 · 回退 1 · 取消 0/);
 
     assertUnlockedReadOnlyAndStrictCsp(mounted, "B1 TikTok + Shanghai telemetry");

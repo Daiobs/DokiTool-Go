@@ -76,6 +76,7 @@
 | `DOKITOOL_PARSE_CACHE` | 控制主后端是否启用 `/api/parse` 与 `/api/resolve` 进程内短时结果缓存及同键并发请求合并 | 否 |
 | `DOKITOOL_RUNTIME_CONFIG_FILE` | 指定统一运行时热配置 JSON 文件路径（体积上限 `64 KiB`，支持 `SIGHUP` 原地无损热更新 `yt-dlp` 三舱并发与队列、`YouTubeEJS` 助手池、快池单平台并发舱壁、平台级熔断器与手动止血列表 `disabled_platforms`、YouTube 短缓存 TTL、`stale-if-error` 窗口及 `UPSTREAM_BLOCKED` 短负缓存；未设置时保持现有环境变量与默认行为不变，详见文末第六节与 `ops/examples/runtime.example.json`） | 否 |
 | `DOKITOOL_STATS_SNAPSHOT_PATH` | 指定 `/api/stats` 统计快照的本地持久化文件路径（默认为空，纯内存运行不执行磁盘读写）；配置路径后，启动时加载未过期的近 30 天（`Asia/Shanghai` UTC+8）日桶与近 24 小时时桶，文件不存在则冷启动，若文件损坏或快照版本不匹配则打印告警并以安全空状态启动、不阻塞主服务；运行期每 5 分钟及收到 `SIGINT`/`SIGTERM` 停机时通过同目录临时文件 + `Sync` + 原子重命名以 `0600` 权限落盘；仅存聚合统计元数据，绝不写入 URL、IP 或令牌 | 否 |
+| `DOKITOOL_PATROL_SNAPSHOT_PATH` | 可选，指定由持续低频平台巡检（`scripts/prod-smoke/patrol.py`）原子写入的只读脱敏快照 JSON 路径，供 `GET /api/monitor/patrol`（仅 `owner` 角色）与 `/monitor` 能力矩阵展示；默认为空（不读盘并返回 `enabled: false`）；读取时拒绝符号链接、限制体积 `<= 256 KiB` 并严格校验白名单字段与零敏感内容，绝不向响应泄漏本地路径或凭据，也不污染 `/api/stats` 计数 | 否 |
 | `DOKITOOL_TBVIDEO_REWRITE_PIPIGX` | 控制是否为皮皮搞笑视频生成同路径跨域可读无水印候选附件信息 | 否 |
 | `DOKITOOL_TBVIDEO_REWRITE_ZUIYOU` | 控制是否为最右视频生成同路径跨域可读无水印候选附件信息 | 否 |
 | `DOKITOOL_YTDLP_X_ENABLED` | 控制是否注册并启用 X 平台解析适配器（默认关闭 `false`，传入非布尔值或并发参数越界时拒绝启动；启用后启动阶段严格校验官方 `yt-dlp` 版本与 SHA-256 摘要，若预检失败则记录告警并自动禁用 `yt-dlp` 平台路由、不阻塞纯 Go 国内平台启动，且 `/api/stats` 如实反映 `ytdlp_enabled: false`） | 否 |
