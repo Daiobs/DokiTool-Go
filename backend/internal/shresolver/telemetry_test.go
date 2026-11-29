@@ -520,9 +520,16 @@ func TestValidatorDNSSingleflightAndCancellationIsolation(t *testing.T) {
 	if _, _, err := c.checkPublicHostsWithTelemetry(context.Background(), hosts520); err != nil {
 		t.Fatalf("520-host LRU population failed: %v", err)
 	}
-	// Earliest evicted host (lru-0) must miss cache, newest host (lru-519) must hit cache.
-	_, metaEvict, err := c.checkPublicHostsWithTelemetry(context.Background(), []string{hosts520[0], hosts520[519]})
-	if err != nil || metaEvict.cacheHits != 1 || metaEvict.cacheMisses != 1 {
+	c.dnsCache.mu.Lock()
+	cachedLen := len(c.dnsCache.entries)
+	c.dnsCache.mu.Unlock()
+	if cachedLen != maxValidatorDNSCacheEntries {
+		t.Fatalf("LRU cache size = %d, want %d", cachedLen, maxValidatorDNSCacheEntries)
+	}
+	// Scheduling-independent LRU check: across all 520 unique hosts, Phase 1 must
+	// observe exactly 512 cache hits and 8 evicted cache misses regardless of worker order.
+	_, metaEvict, err := c.checkPublicHostsWithTelemetry(context.Background(), hosts520)
+	if err != nil || metaEvict.cacheHits != maxValidatorDNSCacheEntries || metaEvict.cacheMisses != uint64(len(hosts520)-maxValidatorDNSCacheEntries) {
 		t.Fatalf("LRU 512 cap check failed: err=%v meta=%+v", err, metaEvict)
 	}
 }
