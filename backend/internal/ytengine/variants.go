@@ -478,7 +478,7 @@ func resolveHLSAudioOutputFormat(af Format) (container, extension, mimeType stri
 		return c, e, m, true
 	}
 	ext := strings.ToLower(strings.TrimSpace(af.Ext))
-	if ext != "" && ext != "m3u8" && ext != "m3u" && ext != "ts" {
+	if ext != "" && ext != "m3u8" && ext != "m3u" {
 		return "", "", "", false
 	}
 	ac := strings.ToLower(cleanCodec(af.ACodec))
@@ -682,7 +682,7 @@ func formatAudioVariantLabel(af Format) string {
 
 func formatAudioVariantLabelWithExt(af Format, fallbackExt string) string {
 	ext := strings.ToUpper(strings.TrimSpace(af.Ext))
-	if ext == "" {
+	if ext == "" || ext == "M3U8" || ext == "M3U" {
 		ext = strings.ToUpper(strings.TrimSpace(fallbackExt))
 	}
 	if ext == "" || ext == "MP4" {
@@ -1083,7 +1083,7 @@ func isProgressiveAudioExtensionFormat(f Format) bool {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(f.Ext)) {
-	case "mp3", "m4a", "ogg", "opus", "flac", "wav":
+	case "mp3", "m4a", "aac", "ogg", "opus", "flac", "wav":
 		return true
 	default:
 		return false

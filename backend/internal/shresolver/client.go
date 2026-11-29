@@ -33,8 +33,11 @@ const (
 	defaultValidatorDNSCacheTTL     = 10 * time.Minute
 	maxValidatorDNSCacheEntries     = 512
 	defaultValidatorHostLookupLimit = 1500 * time.Millisecond
-	validatorPostReceiptMinBudget   = 1500 * time.Millisecond
-	maxValidatorDNSConcurrency      = 8
+	// Strictly exceeds defaultValidatorHostLookupLimit so a single slow mirror
+	// times out cleanly under its per-host limit without aborting fast mirrors
+	// when a Shanghai receipt arrives near the end of its wire timeout.
+	validatorPostReceiptMinBudget = 2200 * time.Millisecond
+	maxValidatorDNSConcurrency    = 8
 )
 
 var errUnavailable = errors.New("Shanghai original address unavailable")
@@ -228,22 +231,85 @@ func validationContext(parent, wireCtx context.Context) (context.Context, contex
 	return context.WithTimeout(parent, budget)
 }
 
-func (c *responseValidator) currentTime() time.Time {
+func (c *responseValidator) currentTimeLocked() time.Time {
 	if c != nil && c.now != nil {
 		return c.now()
 	}
 	return time.Now()
 }
 
+func (c *responseValidator) currentTime() time.Time {
+	if c == nil {
+		return time.Now()
+	}
+	var fn func() time.Time
+	if c.dnsInflight != nil {
+		c.dnsInflight.mu.Lock()
+		fn = c.now
+		c.dnsInflight.mu.Unlock()
+	} else {
+		fn = c.now
+	}
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+func (c *responseValidator) setClock(now func() time.Time) {
+	if c == nil || now == nil {
+		return
+	}
+	if c.dnsInflight != nil {
+		c.dnsInflight.mu.Lock()
+		c.now = now
+		c.dnsInflight.mu.Unlock()
+		return
+	}
+	c.now = now
+}
+
+func (c *responseValidator) getLookup() func(context.Context, string, string) ([]netip.Addr, error) {
+	if c == nil {
+		return net.DefaultResolver.LookupNetIP
+	}
+	var fn func(context.Context, string, string) ([]netip.Addr, error)
+	if c.dnsInflight != nil {
+		c.dnsInflight.mu.Lock()
+		fn = c.lookup
+		c.dnsInflight.mu.Unlock()
+	} else {
+		fn = c.lookup
+	}
+	if fn == nil {
+		return net.DefaultResolver.LookupNetIP
+	}
+	return fn
+}
+
 func (c *responseValidator) setLookup(fn func(context.Context, string, string) ([]netip.Addr, error)) {
 	if c == nil || fn == nil {
+		return
+	}
+	if sf := c.dnsInflight; sf != nil {
+		sf.mu.Lock()
+		c.lookup = fn
+		for host, f := range sf.flights {
+			delete(sf.flights, host)
+			if f != nil && f.cancel != nil {
+				f.cancel()
+			}
+		}
+		if c.dnsCache != nil {
+			c.dnsCache.clear()
+		}
+		sf.mu.Unlock()
 		return
 	}
 	c.lookup = fn
 	if c.dnsCache != nil {
 		c.dnsCache.clear()
 	}
-	c.dnsInflight = &dnsSingleflight{flights: make(map[string]*dnsFlight)}
 }
 
 func (c *responseValidator) setDNSCacheTTL(ttl time.Duration) {
@@ -300,7 +366,7 @@ func (c *Client) WithDNSCacheTTL(ttl time.Duration) *Client {
 // WithClock overrides wall-clock evaluation for deterministic expiry tests.
 func (c *Client) WithClock(now func() time.Time) *Client {
 	if c != nil && now != nil {
-		c.now = now
+		c.setClock(now)
 	}
 	return c
 }
@@ -1036,6 +1102,9 @@ func (c *responseValidator) lookupHostShared(
 	lookupFn func(context.Context, string, string) ([]netip.Addr, error),
 	host string,
 ) ([]netip.Addr, error, bool) {
+	if err := ctx.Err(); err != nil {
+		return nil, err, errors.Is(err, context.DeadlineExceeded)
+	}
 	sf := c.dnsInflight
 	if sf == nil {
 		hostCtx, cancel := context.WithTimeout(ctx, defaultValidatorHostLookupLimit)
@@ -1053,8 +1122,12 @@ func (c *responseValidator) lookupHostShared(
 	}
 
 	sf.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		sf.mu.Unlock()
+		return nil, err, errors.Is(err, context.DeadlineExceeded)
+	}
 	if c.dnsCache != nil {
-		if cachedIPs, ok := c.dnsCache.get(host, c.currentTime()); ok {
+		if cachedIPs, ok := c.dnsCache.get(host, c.currentTimeLocked()); ok {
 			if allPublicIPs(cachedIPs) {
 				sf.mu.Unlock()
 				return cachedIPs, nil, false
@@ -1081,16 +1154,21 @@ func (c *responseValidator) lookupHostShared(
 
 		go func() {
 			ips, err := lookupFn(flightCtx, "ip", host)
-			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(flightCtx.Err(), context.DeadlineExceeded)
+			flightErr := flightCtx.Err()
+			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(flightErr, context.DeadlineExceeded)
 			flightCancel()
-			if err == nil && len(ips) > 0 && c.dnsCache != nil {
+
+			sf.mu.Lock()
+			stillActive := sf.flights[host] == f && flightErr == nil
+			if c.dnsCache != nil && err == nil && len(ips) > 0 {
 				if allPublicIPs(ips) {
-					c.dnsCache.put(host, ips, c.currentTime())
+					if stillActive {
+						c.dnsCache.put(host, ips, c.currentTimeLocked())
+					}
 				} else {
 					c.dnsCache.evict(host)
 				}
 			}
-			sf.mu.Lock()
 			f.ips = append([]netip.Addr(nil), ips...)
 			f.err = err
 			f.timedOut = timedOut
@@ -1166,10 +1244,7 @@ func (c *responseValidator) checkPublicHostsWithTelemetry(ctx context.Context, h
 	}
 	meta.cacheMisses = uint64(len(misses))
 
-	lookupFn := c.lookup
-	if lookupFn == nil {
-		lookupFn = net.DefaultResolver.LookupNetIP
-	}
+	lookupFn := c.getLookup()
 
 	lookupStart := time.Now()
 	sem := make(chan struct{}, maxValidatorDNSConcurrency)

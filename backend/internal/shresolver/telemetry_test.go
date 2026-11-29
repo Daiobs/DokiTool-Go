@@ -304,7 +304,8 @@ func TestPullBrokerWorkerTimeoutReason(t *testing.T) {
 	// preserving upstream wire timeouts (BilibiliTimeout=3s, WorkTimeout=9s) unchanged.
 	if defaultValidatorDNSCacheTTL != 10*time.Minute ||
 		maxValidatorDNSCacheEntries != 512 ||
-		validatorPostReceiptMinBudget != 1500*time.Millisecond ||
+		validatorPostReceiptMinBudget != 2200*time.Millisecond ||
+		validatorPostReceiptMinBudget <= defaultValidatorHostLookupLimit ||
 		BilibiliTimeout != 3*time.Second ||
 		WorkTimeout != 9*time.Second {
 		t.Fatalf("Wave 1 Shanghai DNS/timeout boundary violated: TTL=%v cap=%d postVal=%v bili=%v work=%v",
@@ -426,12 +427,111 @@ func TestValidatorDNSSingleflightAndCancellationIsolation(t *testing.T) {
 	if got := lookupCalls.Load(); got != 0 {
 		t.Fatalf("expected 0 lookups within 10m TTL for 300 hosts, got %d", got)
 	}
+
+	// Advance past 10m TTL: entries must expire and re-query.
+	c.WithClock(func() time.Time { return baseTime.Add(10*time.Minute + time.Second) })
+	resExpired, metaExpired, err := c.checkPublicHostsWithTelemetry(context.Background(), hosts300[:2])
+	if err != nil || len(resExpired) != 2 || metaExpired.cacheHits != 0 || metaExpired.cacheMisses != 2 {
+		t.Fatalf("post-10m TTL expiry failed: err=%v len=%d meta=%+v", err, len(resExpired), metaExpired)
+	}
+
+	// 4. All waiters canceling must abort the underlying singleflight lookup promptly.
+	c.WithClock(func() time.Time { return baseTime })
+	aborted := make(chan struct{}, 1)
+	startedAbort := make(chan struct{}, 1)
+	c.WithLookupNetIP(func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+		startedAbort <- struct{}{}
+		<-ctx.Done()
+		aborted <- struct{}{}
+		return nil, ctx.Err()
+	})
+	abortCtx, abortCancel := context.WithCancel(context.Background())
+	abortDone := make(chan error, 1)
+	go func() {
+		_, _, lookupErr := c.checkPublicHostsWithTelemetry(abortCtx, []string{"abort-host.bilivideo.com"})
+		abortDone <- lookupErr
+	}()
+	<-startedAbort
+	abortCancel()
+	select {
+	case <-aborted:
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("singleflight lookup did not abort promptly after last waiter canceled")
+	}
+	if err := <-abortDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("aborted waiter err=%v, want context.Canceled", err)
+	}
+
+	// 5. Stale canceled flight returning a public IP must NEVER resurrect cache after a
+	//    newer flight observes a private IP (DNS rebinding cache-resurrection protection).
+	f1Started := make(chan struct{}, 1)
+	f1Release := make(chan struct{})
+	f1Finished := make(chan struct{}, 1)
+	var phase atomic.Int32
+	c.WithLookupNetIP(func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+		if phase.Add(1) == 1 {
+			f1Started <- struct{}{}
+			<-f1Release
+			defer func() { f1Finished <- struct{}{} }()
+			// Deliberately ignore ctx.Done() and return a stale public IP after cancel!
+			return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+		}
+		// Flight 2 observes a private IP (must NOT be cached, and must evict any stale entry).
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	})
+
+	staleCtx, staleCancel := context.WithCancel(context.Background())
+	staleDone := make(chan error, 1)
+	go func() {
+		_, _, lookupErr := c.checkPublicHostsWithTelemetry(staleCtx, []string{"rebind.bilivideo.com"})
+		staleDone <- lookupErr
+	}()
+	<-f1Started
+	staleCancel()
+	if err := <-staleDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("stale waiter err=%v, want context.Canceled", err)
+	}
+
+	// Flight 2 sees private IP -> rejected and not cached.
+	resPriv, _, err := c.checkPublicHostsWithTelemetry(context.Background(), []string{"rebind.bilivideo.com"})
+	if err != nil || resPriv["rebind.bilivideo.com"] {
+		t.Fatalf("private IP host should be rejected: err=%v res=%+v", err, resPriv)
+	}
+
+	// Release stale Flight 1 -> must NOT write [1.1.1.1] into dnsCache.
+	close(f1Release)
+	<-f1Finished
+	time.Sleep(15 * time.Millisecond)
+
+	// Flight 3 must miss cache (calling lookup again) and still reject private IP.
+	resPriv2, metaPriv2, err := c.checkPublicHostsWithTelemetry(context.Background(), []string{"rebind.bilivideo.com"})
+	if err != nil || resPriv2["rebind.bilivideo.com"] || metaPriv2.cacheHits != 0 || metaPriv2.cacheMisses != 1 {
+		t.Fatalf("stale flight resurrected public IP in cache! err=%v res=%+v meta=%+v", err, resPriv2, metaPriv2)
+	}
+
+	// 6. LRU capacity enforces maxValidatorDNSCacheEntries (512).
+	c.WithLookupNetIP(func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+	})
+	hosts520 := make([]string, 520)
+	for i := range hosts520 {
+		hosts520[i] = "lru-" + formatInt64(int64(i)) + ".douyinvod.com"
+	}
+	if _, _, err := c.checkPublicHostsWithTelemetry(context.Background(), hosts520); err != nil {
+		t.Fatalf("520-host LRU population failed: %v", err)
+	}
+	// Earliest evicted host (lru-0) must miss cache, newest host (lru-519) must hit cache.
+	_, metaEvict, err := c.checkPublicHostsWithTelemetry(context.Background(), []string{hosts520[0], hosts520[519]})
+	if err != nil || metaEvict.cacheHits != 1 || metaEvict.cacheMisses != 1 {
+		t.Fatalf("LRU 512 cap check failed: err=%v meta=%+v", err, metaEvict)
+	}
 }
 
 func TestPullBrokerPostReceiptValidationBudgetDecoupledFromWireTimeout(t *testing.T) {
 	// Verify that when a Shanghai worker replies near the end of BilibiliTimeout (leaving
 	// only ~350ms on the wire context), post-receipt Tokyo DNS validation receives at least
-	// validatorPostReceiptMinBudget (1500ms) and succeeds instead of falsely timing out.
+	// validatorPostReceiptMinBudget (2200ms > 1500ms per-host limit) and succeeds instead of
+	// falsely timing out.
 	now := time.Now()
 	parent := context.Background()
 	wireCtx, wireCancel := context.WithTimeout(parent, 350*time.Millisecond)
@@ -443,6 +543,9 @@ func TestPullBrokerPostReceiptValidationBudgetDecoupledFromWireTimeout(t *testin
 		t.Fatal("expected deadline on decoupled validation context")
 	}
 	rem := time.Until(dl)
+	if rem <= defaultValidatorHostLookupLimit {
+		t.Fatalf("validation budget = %v, must strictly exceed per-host limit %v for slow-mirror isolation", rem, defaultValidatorHostLookupLimit)
+	}
 	if rem < validatorPostReceiptMinBudget-100*time.Millisecond {
 		t.Fatalf("validation budget = %v, want >= %v even when wireCtx only had 350ms left", rem, validatorPostReceiptMinBudget)
 	}
@@ -455,6 +558,46 @@ func TestPullBrokerPostReceiptValidationBudgetDecoupledFromWireTimeout(t *testin
 	dlShort, ok := valShort.Deadline()
 	if !ok || dlShort.After(now.Add(300*time.Millisecond)) {
 		t.Fatalf("validation context must never outlive parent deadline: dl=%v now=%v", dlShort, now)
+	}
+
+	// End-to-end late-receipt slow-mirror isolation: with only 300ms remaining on wireCtx,
+	// 5 fast mirrors + 1 hanging mirror must isolate the 1 slow host at defaultValidatorHostLookupLimit
+	// (1500ms) BEFORE valCtx (2200ms) expires, preserving all 5 fast mirrors.
+	c, err := NewClient("https://127.0.0.1:19443"+Path, strings.Repeat("e", 32), fetch.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+		if host == "slow-mirror.bilivideo.com" {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+	})
+	lateWireCtx, lateWireCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer lateWireCancel()
+	lateValCtx, lateValCancel := validationContext(context.Background(), lateWireCtx)
+	defer lateValCancel()
+
+	hosts := []string{
+		"fast-1.bilivideo.com",
+		"fast-2.bilivideo.com",
+		"fast-3.bilivideo.com",
+		"fast-4.bilivideo.com",
+		"fast-5.bilivideo.com",
+		"slow-mirror.bilivideo.com",
+	}
+	dnsOK, meta, err := c.checkPublicHostsWithTelemetry(lateValCtx, hosts)
+	if err != nil {
+		t.Fatalf("late-receipt validation aborted instead of isolating 1 slow mirror: err=%v meta=%+v", err, meta)
+	}
+	for _, h := range hosts[:5] {
+		if !dnsOK[h] {
+			t.Fatalf("expected fast mirror %s to survive slow-mirror isolation", h)
+		}
+	}
+	if dnsOK["slow-mirror.bilivideo.com"] {
+		t.Fatal("hanging slow mirror must not be marked OK")
 	}
 }
 

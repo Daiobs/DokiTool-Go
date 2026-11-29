@@ -248,6 +248,41 @@ func TestGoldenBuildEntryVariantsSingleStreamHLSOnly(t *testing.T) {
 	assertGoldenVariantEnvelopeValid(t, envLive, now, "NO_MEDIA")
 }
 
+func TestAdaptInfoHLSAudioOnlyEnableHLSGuard(t *testing.T) {
+	const now int64 = 1762300800
+	info := &Info{
+		ID:    "sc-hls-guard",
+		Title: "HLS Guard Track",
+		Formats: []Format{
+			{
+				FormatID: "hls_aac_160k",
+				URL:      "https://cf-hls-media.sndcdn.com/playlist/aac160.m3u8",
+				Ext:      "m4a",
+				Protocol: "m3u8_native",
+				VCodec:   "none",
+				ACodec:   "mp4a.40.2",
+				ABR:      goldenFloat64Ptr(160),
+			},
+		},
+	}
+
+	disabledOpts := AdaptOptions{
+		PlatformID:     "soundcloud",
+		ContentID:      "sc-hls-guard",
+		SourceURL:      "https://soundcloud.com/artist/track",
+		AllowAudioOnly: true,
+		EnableHLS:      false,
+	}
+	if env := AdaptInfo(info, disabledOpts, now); unified.Str(env["code"]) != "NO_MEDIA" {
+		t.Fatalf("EnableHLS=false must reject HLS-only audio; got code=%v", env["code"])
+	}
+
+	enabledOpts := disabledOpts
+	enabledOpts.EnableHLS = true
+	env := AdaptInfo(info, enabledOpts, now)
+	assertGoldenVariantEnvelopeValid(t, env, now, "OK")
+}
+
 func TestGoldenBuildEntryVariantsMixedDASHProgressiveAndAudio(t *testing.T) {
 	const now int64 = 1762300800
 	const contentID = "vidGolden01"

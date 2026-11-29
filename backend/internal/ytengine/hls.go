@@ -30,10 +30,10 @@ func isAudioFileExtension(raw string) bool {
 }
 
 func isHLSAudioOnly(f Format) bool {
-	if !isNoCodec(f.VCodec) {
+	if !isNoCodec(f.VCodec) || isNoCodec(f.ACodec) {
 		return false
 	}
-	hasAudioCodec := !isNoCodec(f.ACodec) && strings.TrimSpace(f.ACodec) != ""
+	hasAudioCodec := cleanCodec(f.ACodec) != ""
 	if !hasAudioCodec && !isAudioFileExtension(f.Ext) {
 		return false
 	}

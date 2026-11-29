@@ -163,7 +163,7 @@ func (b *PullBroker) WithDNSCacheTTL(ttl time.Duration) *PullBroker {
 // WithClock overrides wall-clock evaluation for deterministic expiry and queue-idle tests.
 func (b *PullBroker) WithClock(now func() time.Time) *PullBroker {
 	if b != nil && now != nil {
-		b.now = now
+		b.setClock(now)
 	}
 	return b
 }
@@ -183,10 +183,7 @@ func (b *PullBroker) BilibiliEnabled() bool {
 }
 
 func (b *PullBroker) currentTime() time.Time {
-	if b.now != nil {
-		return b.now()
-	}
-	return time.Now()
+	return b.responseValidator.currentTime()
 }
 
 func (b *PullBroker) hasRecentClaimLocked() bool {
