@@ -43,16 +43,16 @@ export interface ParsedExtensionVersionPayload {
 /**
  * Minimum DokiTool extension version that supports built-in zero-userscript
  * YouTube parsing & lossless muxing (`youtube_parse` / `youtube_mux`).
- * Keeping this at `"4.3.0"` allows v4.3.0+ users to parse YouTube seamlessly
- * while still receiving update notifications when newer releases ship.
+ * Unified to `"0.1.0"` with the formal SemVer release baseline; actual routing
+ * remains capability-driven (`extensionCapabilities.includes(...)`).
  */
-export const MIN_EXTENSION_YOUTUBE_VERSION = "4.3.0" as const;
+export const MIN_EXTENSION_YOUTUBE_VERSION = "0.1.0" as const;
 
 /**
  * Minimum DokiTool extension version that supports client-assisted zero-cookie
  * TikTok page hydration & /aweme/v1/play/ 302 resolution (`tiktok_parse`).
  */
-export const MIN_EXTENSION_TIKTOK_VERSION = "4.7.0" as const;
+export const MIN_EXTENSION_TIKTOK_VERSION = "0.1.0" as const;
 
 export const KNOWN_EXTENSION_CAPABILITIES = [
   "dash_mux",

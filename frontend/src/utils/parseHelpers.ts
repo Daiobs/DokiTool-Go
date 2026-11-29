@@ -469,7 +469,7 @@ function isServerBlockedOrUnconfigured(err: unknown): boolean {
 
 /**
  * TikTok cooperative parse orchestrator for Web SPA:
- * 1. When a connected extension advertises `tiktok_parse` (v4.7.0+), parses
+ * 1. When a connected extension advertises `tiktok_parse` (v0.1.0+), parses
  *    cooperatively via Offscreen hydration + POST /api/tiktok/finalize (zero
  *    `/api/parse` calls). Real upstream/content/input errors are surfaced
  *    directly without blaming missing extensions.

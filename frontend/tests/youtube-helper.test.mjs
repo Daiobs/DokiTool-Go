@@ -1200,7 +1200,7 @@ describe("YouTube helper userscript static header & validation contract", () => 
     // 2. Outdated userscript mounted -> installed: true, supported: false
     const unmountOld = createUserscriptController({
       eventTarget: target,
-      version: "0.9.0",
+      version: "0.0.9",
     }).mount();
     const oldPing = await pingYouTubeHelper({
       eventTarget: target,
@@ -1208,7 +1208,7 @@ describe("YouTube helper userscript static header & validation contract", () => 
     });
     assert.deepEqual(oldPing, {
       installed: true,
-      version: "0.9.0",
+      version: "0.0.9",
       supported: false,
     });
     unmountOld();
@@ -3292,7 +3292,7 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
         youtube_helper: {
           status,
           provider: "extension",
-          version: status === "outdated" ? "4.1.0" : LATEST_EXTENSION_VERSION,
+          version: status === "outdated" ? "0.0.9" : LATEST_EXTENSION_VERSION,
           min_version: MIN_YOUTUBE_HELPER_VERSION,
         },
       },

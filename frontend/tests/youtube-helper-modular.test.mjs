@@ -147,8 +147,8 @@ describe("youtube/helperValidation pure module", () => {
     assert.equal(helperValidation.compareSemver("1.3.1", "1.3.1"), 0);
     assert.equal(helperValidation.compareSemver("1.2.9", "1.3.1"), -1);
     assert.ok(Number.isNaN(helperValidation.compareSemver("1.3", "1.3.1")));
-    assert.equal(helperValidation.isHelperVersionSupported("1.3.1"), true);
-    assert.equal(helperValidation.isHelperVersionSupported("1.3.0"), false);
+    assert.equal(helperValidation.isHelperVersionSupported("0.1.0"), true);
+    assert.equal(helperValidation.isHelperVersionSupported("0.0.9"), false);
 
     const token = "Cgtsb25nVG9rZW4xMjM49%3D%3D";
     assert.equal(helperValidation.isValidVisitorDataToken(token), true);

@@ -808,7 +808,7 @@ describe("Chrome auto-discovery, ZIP validation, and --sync-local-extension safe
       );
 
       // NV-11: monotonic anti-downgrade refuses older extension version over newer installed directory.
-      const olderZip = buildValidExtensionZip({ version: "4.0.0" });
+      const olderZip = buildValidExtensionZip({ version: "0.0.9" });
       const olderSha = crypto.createHash("sha256").update(olderZip).digest("hex");
       const olderInfo = validateExtensionArchive(olderZip, {
         target: validateBaseUrl("https://snap.dokitool.com"),

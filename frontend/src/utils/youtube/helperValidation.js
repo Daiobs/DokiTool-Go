@@ -1,7 +1,7 @@
 // Stateless validation, URL/ID parsing, semver comparison, and sanitization
 // helpers shared by the DokiTool YouTube userscript, extension, and Web UI.
 
-export const MIN_YOUTUBE_HELPER_VERSION = "1.3.1";
+export const MIN_YOUTUBE_HELPER_VERSION = "0.1.0";
 export const MAX_HELPER_TITLE_CHARS = 200;
 
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;

@@ -1315,7 +1315,7 @@ test('P1 PR-2: CapabilityUpgradeNotice renders non-blocking corner card (zero bo
       youtube_helper: {
         status: 'missing',
         provider: 'extension',
-        min_version: '4.3.0',
+        min_version: '0.1.0',
         message: '需要本地解析能力',
       },
     },
@@ -1389,7 +1389,7 @@ test('P1 PR-2: CapabilityUpgradeNotice renders non-blocking corner card (zero bo
   }
 });
 
-test('P1 PR-2 & Issue #48 B.3: extension-update-badge pill and extension-reload-banner render when connected version 4.1.0/4.3.0/4.4.0 < LATEST, open extension modal on click, and hide on LATEST', async () => {
+test('P1 PR-2 & Issue #48 B.3: extension-update-badge pill and extension-reload-banner render when connected version < LATEST, open extension modal on click, and hide on LATEST', async () => {
   const prevChrome = globalThis.chrome;
   const textOf = node => [node.text || '', ...(node.children || []).map(textOf)].join('');
 
@@ -1412,8 +1412,8 @@ test('P1 PR-2 & Issue #48 B.3: extension-update-badge pill and extension-reload-
     };
   };
 
-  // Case 1: Outdated installed extension (4.1.0 < LATEST) -> shows clickable extension-update-badge + reload banner with .zip overwrite guidance
-  mockChromeVersion('4.1.0');
+  // Case 1: Outdated installed extension (0.0.8 < LATEST) -> shows clickable extension-update-badge + reload banner with .zip overwrite guidance
+  mockChromeVersion('0.0.8');
   const outdatedView = await mount(video);
   let openExtensionCalls = 0;
   outdatedView.state.value = {
@@ -1431,13 +1431,13 @@ test('P1 PR-2 & Issue #48 B.3: extension-update-badge pill and extension-reload-
     );
     const updateBadge = () =>
       outdatedView.findAll(n => n.props['data-testid'] === 'extension-update-badge')[0];
-    assert.ok(updateBadge(), `expected extension-update-badge when installed 4.1.0 < ${LATEST_EXT_VER}`);
+    assert.ok(updateBadge(), `expected extension-update-badge when installed 0.0.8 < ${LATEST_EXT_VER}`);
     assert.equal(textOf(updateBadge()), `有新版 v${LATEST_EXT_VER}`);
     const reloadBanner = () =>
       outdatedView.findAll(n => n.props['data-testid'] === 'extension-reload-banner')[0];
-    assert.ok(reloadBanner(), `expected extension-reload-banner when installed 4.1.0 < ${LATEST_EXT_VER}`);
+    assert.ok(reloadBanner(), `expected extension-reload-banner when installed 0.0.8 < ${LATEST_EXT_VER}`);
     const zhReloadText = textOf(reloadBanner());
-    assert.ok(zhReloadText.includes('v4.1.0') && zhReloadText.includes(`v${LATEST_EXT_VER}`));
+    assert.ok(zhReloadText.includes('v0.0.8') && zhReloadText.includes(`v${LATEST_EXT_VER}`));
     assert.match(zhReloadText, /\.zip/);
     assert.match(zhReloadText, /覆盖/);
     assert.match(zhReloadText, /刷新/);
@@ -1450,7 +1450,7 @@ test('P1 PR-2 & Issue #48 B.3: extension-update-badge pill and extension-reload-
     await outdatedView.flush();
     assert.equal(textOf(updateBadge()), `Update v${LATEST_EXT_VER}`);
     const enReloadText = textOf(reloadBanner());
-    assert.ok(enReloadText.includes('v4.1.0') && enReloadText.includes(`v${LATEST_EXT_VER}`));
+    assert.ok(enReloadText.includes('v0.0.8') && enReloadText.includes(`v${LATEST_EXT_VER}`));
     assert.match(enReloadText, /\.zip/);
     assert.match(enReloadText, /over/i);
     assert.match(enReloadText, /Reload/);
@@ -1458,8 +1458,8 @@ test('P1 PR-2 & Issue #48 B.3: extension-update-badge pill and extension-reload-
     outdatedView.app.unmount();
   }
 
-  // Case 1b: v4.3.0 & v4.4.0 installed extensions -> receive friendly update prompt to LATEST
-  for (const oldVer of ['4.3.0', '4.4.0']) {
+  // Case 1b: older pre-release versions installed -> receive friendly update prompt to LATEST
+  for (const oldVer of ['0.0.7', '0.0.9']) {
     mockChromeVersion(oldVer);
     const oldView = await mount(video);
     await oldView.flush();
@@ -1649,13 +1649,13 @@ test('P1 PR-2: ExtensionDownloadModal displays v4.2.0 badge, 14+1000+ & Bilibili
   }
 });
 
-test('P2: outdated v4.1.0 extension YouTube upgrade notice copy, window-return upgrade probe dismissing update badge, and auto in-place extension-youtube-ready emit', async () => {
+test('P2: outdated v0.0.9 extension YouTube upgrade notice copy, window-return upgrade probe dismissing update badge, and auto in-place extension-youtube-ready emit', async () => {
   const prevChrome = globalThis.chrome;
   const textOf = node => [node.text || '', ...(node.children || []).map(textOf)].join('');
 
   let mockState = {
     connected: true,
-    version: '4.1.0',
+    version: '0.0.9',
     extensionId: 'ihamkldlkdibleacagiejklpfofapkpo',
     capabilities: ['dash_mux', 'direct_download'],
   };
@@ -1686,10 +1686,10 @@ test('P2: outdated v4.1.0 extension YouTube upgrade notice copy, window-return u
       youtube_helper: {
         status: 'outdated',
         provider: 'extension',
-        version: '4.1.0',
-        extensionVersion: '4.1.0',
-        min_version: '4.3.0',
-        message: '检测到已连接的扩展版本（v4.1.0）较低，升级至 v4.3.0+ 即可免油猴解析下载 YouTube',
+        version: '0.0.9',
+        extensionVersion: '0.0.9',
+        min_version: '0.1.0',
+        message: '检测到已连接的扩展版本（v0.0.9）较低，升级至 v0.1.0+ 即可免油猴解析下载 YouTube',
       },
     },
   };
@@ -1706,15 +1706,15 @@ test('P2: outdated v4.1.0 extension YouTube upgrade notice copy, window-return u
   await view.flush();
 
   try {
-    // 1. Outdated v4.1.0 connected state: update badge visible + CapabilityUpgradeNotice shows extension upgrade wording (NOT userscript!)
+    // 1. Outdated v0.0.9 connected state: update badge visible + CapabilityUpgradeNotice shows extension upgrade wording (NOT userscript!)
     assert.equal(view.findAll(n => n.props['data-testid'] === 'extension-connected-badge').length, 1);
     assert.equal(view.findAll(n => n.props['data-testid'] === 'extension-update-badge').length, 1);
     const notice = () => view.portalFindAll(n => n.props['data-capability-upgrade-notice'] !== undefined)[0];
     assert.ok(notice(), 'expected CapabilityUpgradeNotice visible for outdated connected extension');
     assert.equal(notice().props['data-upgrade-reason'], 'outdated_extension');
     const zhNoticeText = textOf(notice());
-    assert.match(zhNoticeText, /v4\.1\.0/);
-    assert.match(zhNoticeText, /v4\.3\.0\+/);
+    assert.match(zhNoticeText, /v0\.0\.9/);
+    assert.match(zhNoticeText, /v0\.1\.0\+/);
     assert.doesNotMatch(zhNoticeText, /检测到旧版 YouTube 下载助手脚本需要更新/);
     assert.equal(readyEmits, 0);
 
@@ -1722,8 +1722,8 @@ test('P2: outdated v4.1.0 extension YouTube upgrade notice copy, window-return u
     view.state.value = { ...view.state.value, locale: 'en' };
     await view.flush();
     const enNoticeText = textOf(notice());
-    assert.match(enNoticeText, /v4\.1\.0/);
-    assert.match(enNoticeText, /v4\.3\.0\+/);
+    assert.match(enNoticeText, /v0\.0\.9/);
+    assert.match(enNoticeText, /v0\.1\.0\+/);
     assert.doesNotMatch(enNoticeText, /Your legacy userscript needs an update/);
     view.state.value = { ...view.state.value, locale: 'zh-CN' };
     await view.flush();
@@ -2511,12 +2511,12 @@ test('Post-#68 Batch 1A: HeaderNav renders 3 states (disconnected, outdated 4.4.
     assert.equal(textOf(headerTrigger()), 'Chrome Ext');
     assert.doesNotMatch(textOf(root), /有新版|Update v\d/i);
 
-    // 2. Outdated connected state (4.4.0 < LATEST): amber desktop pill + mobile amber badge + open-extension emit
+    // 2. Outdated connected state (0.0.9 < LATEST): amber desktop pill + mobile amber badge + open-extension emit
     navState.value = {
       ...navState.value,
       locale: 'zh-CN',
       extensionConnected: true,
-      extensionVersion: '4.4.0',
+      extensionVersion: '0.0.9',
     };
     await nextTick();
     assert.equal(headerTrigger().props['data-extension-connected'], 'true');
@@ -2527,7 +2527,7 @@ test('Post-#68 Batch 1A: HeaderNav renders 3 states (disconnected, outdated 4.4.
     const outdatedDot = findAll(headerTrigger(), (n) => n.props['data-testid'] === 'header-ext-connected-dot')[0];
     assert.ok(outdatedDot);
     assert.match(classStr(outdatedDot), /\bbg-amber-500\b/);
-    assert.equal(textOf(headerTrigger()), `扩展 v4.4.0 · 有新版 v${LATEST_EXT_VER}`);
+    assert.equal(textOf(headerTrigger()), `扩展 v0.0.9 · 有新版 v${LATEST_EXT_VER}`);
 
     headerTrigger().props.onClick();
     await nextTick();
@@ -2544,7 +2544,7 @@ test('Post-#68 Batch 1A: HeaderNav renders 3 states (disconnected, outdated 4.4.
     // Switch outdated to EN -> desktop & mobile EN copy
     navState.value = { ...navState.value, locale: 'en' };
     await nextTick();
-    assert.equal(textOf(headerTrigger()), `Ext v4.4.0 · Update v${LATEST_EXT_VER}`);
+    assert.equal(textOf(headerTrigger()), `Ext v0.0.9 · Update v${LATEST_EXT_VER}`);
     const mobileBadgeEn = findAll(root, (n) => n.props['data-testid'] === 'mobile-ext-outdated-badge')[0];
     assert.ok(mobileBadgeEn);
     assert.equal(textOf(mobileBadgeEn).trim(), `Update v${LATEST_EXT_VER}`);
@@ -2600,14 +2600,14 @@ test('Post-#68 Batch 1A: ExtensionDownloadModal switches between 2-step overwrit
   };
   const countStepItems = (html) => (html.match(/<li\b/g) || []).length;
 
-  // 1. Outdated connected (4.4.0 < LATEST) -> 2-step overwrite upgrade mode (ZH)
+  // 1. Outdated connected (0.0.9 < LATEST) -> 2-step overwrite upgrade mode (ZH)
   const zhUpgradeHtml = await renderModal({
     locale: 'zh-CN',
     extensionConnected: true,
-    extensionVersion: '4.4.0',
+    extensionVersion: '0.0.9',
   });
   assert.match(zhUpgradeHtml, /data-extension-modal-mode="upgrade"/);
-  assert.ok(zhUpgradeHtml.includes(`从 v4.4.0 升级至 v${LATEST_EXT_VER}（保留任务历史与设置）`));
+  assert.ok(zhUpgradeHtml.includes(`从 v0.0.9 升级至 v${LATEST_EXT_VER}（保留任务历史与设置）`));
   assert.ok(zhUpgradeHtml.includes('2 步覆盖升级'));
   assert.ok(zhUpgradeHtml.includes('dokitool-chrome-extension.zip'));
   assert.ok(zhUpgradeHtml.includes('解压覆盖原扩展文件夹'));
@@ -2616,14 +2616,14 @@ test('Post-#68 Batch 1A: ExtensionDownloadModal switches between 2-step overwrit
   assert.equal(countStepItems(zhUpgradeHtml), 2, 'upgrade mode must show strictly 2 overwrite steps');
   assert.equal(zhUpgradeHtml.includes('3 步快速安装'), false);
 
-  // 2. Outdated connected (4.4.0 < LATEST) -> 2-step overwrite upgrade mode (EN)
+  // 2. Outdated connected (0.0.9 < LATEST) -> 2-step overwrite upgrade mode (EN)
   const enUpgradeHtml = await renderModal({
     locale: 'en',
     extensionConnected: true,
-    extensionVersion: '4.4.0',
+    extensionVersion: '0.0.9',
   });
   assert.match(enUpgradeHtml, /data-extension-modal-mode="upgrade"/);
-  assert.ok(enUpgradeHtml.includes(`Upgrade v4.4.0 → v${LATEST_EXT_VER} (keeps history &amp; settings)`));
+  assert.ok(enUpgradeHtml.includes(`Upgrade v0.0.9 → v${LATEST_EXT_VER} (keeps history &amp; settings)`));
   assert.ok(enUpgradeHtml.includes('2-Step Overwrite Upgrade'));
   assert.ok(enUpgradeHtml.includes('dokitool-chrome-extension.zip'));
   assert.ok(enUpgradeHtml.includes('overwriting the existing extension folder'));

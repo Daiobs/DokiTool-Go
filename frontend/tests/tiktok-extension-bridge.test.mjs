@@ -728,11 +728,11 @@ test("WEB_EXT_PARSE_TIKTOK enforces zero-secret, validates target, and SidePanel
   );
 });
 
-test("useVideoParser TikTok routing: with v4.7.0+ extension, without extension, outdated v4.6.0, mobile, accurate error attribution & YouTube non-regression", async () => {
+test("useVideoParser TikTok routing: with v0.1.0+ extension, without extension, outdated v0.0.9, mobile, accurate error attribution & YouTube non-regression", async () => {
   assert.equal(
     resolveClientParseRoute(
       true,
-      { extensionConnected: true, extensionVersion: "4.6.0", extensionCapabilities: ["youtube_parse"] },
+      { extensionConnected: true, extensionVersion: "0.0.9", extensionCapabilities: ["youtube_parse"] },
       "tiktok_parse",
     ).channel,
     "server_api",
@@ -861,10 +861,10 @@ test("useVideoParser TikTok routing: with v4.7.0+ extension, without extension, 
     });
     parserC.inputUrl.value = "https://www.tiktok.com/@a/video/7345678901234567890";
     await parserC.parseVideo();
-    assert.match(parserC.parseError.value, /v4\.7\.0\+/);
+    assert.match(parserC.parseError.value, /v0\.1\.0\+/);
     assert.equal(parserC.extensionErrorAction.value, "install");
 
-    // Case D: Outdated v4.6.0 extension (lacking tiktok_parse) + server 403 -> accurate upgrade prompt + action="upgrade"
+    // Case D: Outdated v0.0.9 extension (lacking tiktok_parse) + server 403 -> accurate upgrade prompt + action="upgrade"
     const storeD = makeStore();
     const parserD = useVideoParser({
       videoStore: storeD,
@@ -872,7 +872,7 @@ test("useVideoParser TikTok routing: with v4.7.0+ extension, without extension, 
       showToast: () => {},
       pingExtension: async () => ({
         connected: true,
-        version: "4.6.0",
+        version: "0.0.9",
         extensionId: "ihamkldlkdibleacagiejklpfofapkpo",
         capabilities: ["dash_mux", "direct_download", "youtube_parse", "youtube_mux"],
         useSaveFilePicker: false,
@@ -880,8 +880,8 @@ test("useVideoParser TikTok routing: with v4.7.0+ extension, without extension, 
     });
     parserD.inputUrl.value = "https://www.tiktok.com/@a/video/7345678901234567890";
     await parserD.parseVideo();
-    assert.match(parserD.parseError.value, /v4\.6\.0/);
-    assert.match(parserD.parseError.value, /v4\.7\.0\+/);
+    assert.match(parserD.parseError.value, /v0\.0\.9/);
+    assert.match(parserD.parseError.value, /v0\.1\.0\+/);
     assert.equal(parserD.extensionErrorAction.value, "upgrade");
 
     // Case E: No extension + server returns 404 CONTENT_UNAVAILABLE -> exact error, NEVER misattributes to missing extension!
@@ -963,7 +963,7 @@ test("useVideoParser TikTok routing: with v4.7.0+ extension, without extension, 
         showToast: () => {},
         pingExtension: async () => ({
           connected: true,
-          version: "4.7.0",
+          version: LATEST_EXTENSION_VERSION,
           extensionId: "ihamkldlkdibleacagiejklpfofapkpo",
           capabilities: ["dash_mux", "direct_download", "youtube_parse", "youtube_mux", "tiktok_parse"],
           useSaveFilePicker: false,
@@ -1042,7 +1042,7 @@ test("useVideoParser TikTok routing: with v4.7.0+ extension, without extension, 
       assert.doesNotMatch(parserH2.parseError.value, /安装并启用/);
     }
 
-    // Case H3 (R87-01): Connected v4.7.0 extension hits older server/Caddy 404 接口不存在 on /api/tiktok/finalize,
+    // Case H3 (R87-01): Connected extension hits older server/Caddy 404 接口不存在 on /api/tiktok/finalize,
     // falls back to /api/parse which returns 403 UPSTREAM_BLOCKED -> accurate server-not-upgraded copy, NO install/upgrade CTA!
     globalThis.fetch = async () =>
       new Response(
@@ -1059,7 +1059,7 @@ test("useVideoParser TikTok routing: with v4.7.0+ extension, without extension, 
       showToast: () => {},
       pingExtension: async () => ({
         connected: true,
-        version: "4.7.0",
+        version: LATEST_EXTENSION_VERSION,
         extensionId: "ihamkldlkdibleacagiejklpfofapkpo",
         capabilities: ["dash_mux", "direct_download", "youtube_parse", "youtube_mux", "tiktok_parse"],
         useSaveFilePicker: false,
@@ -1123,7 +1123,7 @@ test("useVideoParser TikTok routing: with v4.7.0+ extension, without extension, 
     parserH4.inputUrl.value = "https://www.tiktok.com/@a/video/7345678901234567890";
     await parserH4.parseVideo();
     assert.equal(parserH4.extensionErrorAction.value, "install");
-    assert.match(parserH4.parseError.value, /v4\.7\.0\+/);
+    assert.match(parserH4.parseError.value, /v0\.1\.0\+/);
   } finally {
     globalThis.fetch = origFetch;
   }
