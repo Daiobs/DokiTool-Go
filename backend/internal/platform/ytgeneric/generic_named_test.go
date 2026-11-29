@@ -844,6 +844,254 @@ func TestGenericParserUnifiedContractPlatforms(t *testing.T) {
 		}
 	})
 
+	t.Run("soundcloud-hls-only-audio-contract", func(t *testing.T) {
+		parser := NewGenericNamed(&stubExtractor{
+			enabled: true,
+			extract: func(context.Context, string) (*ytengine.Info, error) {
+				return &ytengine.Info{
+					ID:           "293",
+					Title:        "Flickermood",
+					Uploader:     "Forss",
+					Duration:     genFloat64Ptr(215),
+					Thumbnail:    "https://i1.sndcdn.com/artworks-0002-t500x500.jpg",
+					ExtractorKey: "Soundcloud",
+					Extractor:    "soundcloud",
+					Formats: []ytengine.Format{
+						{
+							FormatID: "hls_aac_160k",
+							URL:      "https://cf-hls-media.sndcdn.com/playlist/aac160.m3u8?Policy=ok",
+							Ext:      "m4a",
+							Protocol: "m3u8_native",
+							VCodec:   "none",
+							ACodec:   "mp4a.40.2",
+							ABR:      genFloat64Ptr(160),
+						},
+						{
+							FormatID: "hls_aac_96k",
+							URL:      "https://cf-hls-media.sndcdn.com/playlist/aac96.m3u8?Policy=ok",
+							Ext:      "m4a",
+							Protocol: "m3u8_native",
+							VCodec:   "none",
+							ACodec:   "mp4a.40.2",
+							ABR:      genFloat64Ptr(96),
+						},
+						{
+							FormatID: "hls_mp3_1_0",
+							URL:      "https://cf-hls-media.sndcdn.com/playlist/mp3.m3u8?Policy=ok",
+							Ext:      "mp3",
+							Protocol: "m3u8_native",
+							VCodec:   "none",
+							ACodec:   "",
+							ABR:      genFloat64Ptr(128),
+						},
+					},
+				}, nil
+			},
+		}, nil, resolver)
+
+		payload, err := parser.Parse(context.Background(), "https://soundcloud.com/forss/flickermood", now)
+		if err != nil {
+			t.Fatalf("Parse failed: %v", err)
+		}
+		assertGenericEnvelopeValid(t, payload, now, "OK")
+		data := unified.Map(payload["data"])
+		item := unified.Map(unified.Slice(data["items"])[0])
+		if unified.Str(item["type"]) != "audio" || !strings.HasPrefix(unified.Str(item["id"]), "audio-") {
+			t.Fatalf("expected audio item with audio- prefix, got type=%v id=%v", item["type"], item["id"])
+		}
+		if item["default"] != nil {
+			t.Fatalf("expected nil default on HLS-only audio item, got %+v", item["default"])
+		}
+		if unified.Str(item["default_unavailable_reason"]) != "processing_required" {
+			t.Fatalf("expected default_unavailable_reason=processing_required, got %q", unified.Str(item["default_unavailable_reason"]))
+		}
+		variants := unified.Slice(item["variants"])
+		if len(variants) != 3 {
+			t.Fatalf("expected 3 HLS audio-only variants (aac160, aac96, mp3), got %d", len(variants))
+		}
+		v0 := unified.Map(variants[0])
+		del0 := unified.Map(v0["delivery"])
+		if unified.Str(del0["kind"]) != "hls" || unified.Str(del0["scope"]) != "single" {
+			t.Fatalf("expected single-rendition HLS delivery, got %+v", del0)
+		}
+		out0 := unified.Map(del0["output"])
+		if unified.Str(out0["container"]) != "mp4" || unified.Str(out0["extension"]) != "m4a" || unified.Str(out0["mime_type"]) != "audio/mp4" {
+			t.Fatalf("unexpected highest-priority HLS audio output: %+v", out0)
+		}
+		if !strings.Contains(unified.Str(v0["label"]), "(HLS)") {
+			t.Fatalf("expected (HLS) suffix in audio label, got %q", unified.Str(v0["label"]))
+		}
+	})
+
+	t.Run("soundcloud-hls-only-edge-cases-and-rejections", func(t *testing.T) {
+		parser := NewGenericNamed(&stubExtractor{
+			enabled: true,
+			extract: func(context.Context, string) (*ytengine.Info, error) {
+				return &ytengine.Info{
+					ID:           "edge-hls-audio",
+					Title:        "HLS Edge Cases",
+					ExtractorKey: "Soundcloud",
+					Extractor:    "soundcloud",
+					Formats: []ytengine.Format{
+						// 1. ext="ts" must be rejected fail-closed (never mislabeled as mp4/m4a or mp3).
+						{
+							FormatID: "hls_ts_bad",
+							URL:      "https://cf-hls-media.sndcdn.com/playlist/bad_ts.m3u8",
+							Ext:      "ts",
+							Protocol: "m3u8_native",
+							VCodec:   "none",
+							ACodec:   "mp4a.40.2",
+							ABR:      genFloat64Ptr(320),
+						},
+						// 2. Explicit vcodec="none", acodec="none" with audio ext must be rejected.
+						{
+							FormatID: "hls_noaudio_bad",
+							URL:      "https://cf-hls-media.sndcdn.com/playlist/silent.m3u8",
+							Ext:      "m4a",
+							Protocol: "m3u8_native",
+							VCodec:   "none",
+							ACodec:   "none",
+							ABR:      genFloat64Ptr(256),
+						},
+						// 3. ext="m3u8" with mp4a codec resolves to mp4/m4a AND label uses M4A (not M3U8).
+						{
+							FormatID: "hls_m3u8_aac160",
+							URL:      "https://cf-hls-media.sndcdn.com/playlist/m3u8_aac160.m3u8",
+							Ext:      "m3u8",
+							Protocol: "m3u8_native",
+							VCodec:   "none",
+							ACodec:   "mp4a.40.2",
+							ABR:      genFloat64Ptr(160),
+						},
+						// 4. Duplicate (mp4, 160) must be deduplicated cleanly.
+						{
+							FormatID: "hls_m4a_aac160_dup",
+							URL:      "https://cf-hls-media.sndcdn.com/playlist/m4a_aac160_dup.m3u8",
+							Ext:      "m4a",
+							Protocol: "m3u8_native",
+							VCodec:   "none",
+							ACodec:   "mp4a.40.2",
+							ABR:      genFloat64Ptr(160),
+						},
+						// 5. Raw AAC & Opus variants emitted cleanly.
+						{
+							FormatID: "hls_raw_aac128",
+							URL:      "https://cf-hls-media.sndcdn.com/playlist/raw_aac128.m3u8",
+							Ext:      "aac",
+							Protocol: "m3u8_native",
+							VCodec:   "none",
+							ACodec:   "aac",
+							ABR:      genFloat64Ptr(128),
+						},
+						{
+							FormatID: "hls_opus64",
+							URL:      "https://cf-hls-media.sndcdn.com/playlist/opus64.m3u8",
+							Ext:      "opus",
+							Protocol: "m3u8_native",
+							VCodec:   "none",
+							ACodec:   "opus",
+							ABR:      genFloat64Ptr(64),
+						},
+					},
+				}, nil
+			},
+		}, nil, resolver)
+
+		payload, err := parser.Parse(context.Background(), "https://soundcloud.com/forss/edge-cases", now)
+		if err != nil {
+			t.Fatalf("Parse failed: %v", err)
+		}
+		assertGenericEnvelopeValid(t, payload, now, "OK")
+		item := unified.Map(unified.Slice(unified.Map(payload["data"])["items"])[0])
+		variants := unified.Slice(item["variants"])
+		if len(variants) != 3 {
+			t.Fatalf("expected 3 valid deduplicated HLS audio variants (m4a 160, aac 128, opus 64), got %d: %+v", len(variants), variants)
+		}
+		v0 := unified.Map(variants[0])
+		label0 := unified.Str(v0["label"])
+		if strings.Contains(label0, "M3U8") || !strings.Contains(label0, "M4A") {
+			t.Fatalf("m3u8-ext HLS audio variant label must use resolved M4A, got %q", label0)
+		}
+		out0 := unified.Map(unified.Map(v0["delivery"])["output"])
+		if unified.Str(out0["container"]) != "mp4" || unified.Str(out0["extension"]) != "m4a" {
+			t.Fatalf("unexpected m3u8-ext output: %+v", out0)
+		}
+	})
+
+	t.Run("soundcloud-hls-only-live-audio-rejected", func(t *testing.T) {
+		isLive := true
+		for _, tc := range []struct {
+			name string
+			info *ytengine.Info
+		}{
+			{
+				name: "entry-is-live",
+				info: &ytengine.Info{
+					ID:           "live-audio-1",
+					Title:        "Live Radio",
+					IsLive:       &isLive,
+					ExtractorKey: "Soundcloud",
+					Extractor:    "soundcloud",
+					Formats: []ytengine.Format{
+						{
+							FormatID: "hls_aac_160k",
+							URL:      "https://cf-hls-media.sndcdn.com/live/aac160.m3u8",
+							Ext:      "m4a",
+							Protocol: "m3u8_native",
+							VCodec:   "none",
+							ACodec:   "mp4a.40.2",
+							ABR:      genFloat64Ptr(160),
+						},
+					},
+				},
+			},
+			{
+				name: "parent-playlist-is-live",
+				info: &ytengine.Info{
+					ID:           "live-playlist-1",
+					Title:        "Live Playlist",
+					IsLive:       &isLive,
+					ExtractorKey: "Soundcloud",
+					Extractor:    "soundcloud",
+					Entries: []ytengine.Info{
+						{
+							ID:    "live-child-1",
+							Title: "Live Track",
+							Formats: []ytengine.Format{
+								{
+									FormatID: "hls_aac_160k",
+									URL:      "https://cf-hls-media.sndcdn.com/live/child.m3u8",
+									Ext:      "m4a",
+									Protocol: "m3u8_native",
+									VCodec:   "none",
+									ACodec:   "mp4a.40.2",
+									ABR:      genFloat64Ptr(160),
+								},
+							},
+						},
+					},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				parser := NewGenericNamed(&stubExtractor{
+					enabled: true,
+					extract: func(context.Context, string) (*ytengine.Info, error) {
+						return tc.info, nil
+					},
+				}, nil, resolver)
+
+				payload, err := parser.Parse(context.Background(), "https://soundcloud.com/live/radio", now)
+				if err != nil {
+					t.Fatalf("Parse failed: %v", err)
+				}
+				if unified.Str(payload["code"]) != "NO_MEDIA" {
+					t.Fatalf("%s: live HLS-only audio must not emit finite VOD HLS variants; got code=%v", tc.name, payload["code"])
+				}
+			})
+		}
+	})
+
 	t.Run("progressive-webm-unified-contract", func(t *testing.T) {
 		parser := NewGenericNamed(&stubExtractor{
 			enabled: true,

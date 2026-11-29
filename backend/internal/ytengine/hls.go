@@ -20,11 +20,21 @@ func isHLSVideo(f Format) bool {
 	return strings.Contains(proto, "m3u8") || strings.HasSuffix(urlPath, ".m3u8")
 }
 
-func isHLSAudioOnly(f Format) bool {
-	if !isNoCodec(f.VCodec) {
+func isAudioFileExtension(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "mp3", "m4a", "aac", "opus", "ogg", "flac", "wav":
+		return true
+	default:
 		return false
 	}
-	if isNoCodec(f.ACodec) || strings.TrimSpace(f.ACodec) == "" {
+}
+
+func isHLSAudioOnly(f Format) bool {
+	if !isNoCodec(f.VCodec) || isNoCodec(f.ACodec) {
+		return false
+	}
+	hasAudioCodec := cleanCodec(f.ACodec) != ""
+	if !hasAudioCodec && !isAudioFileExtension(f.Ext) {
 		return false
 	}
 	proto := strings.ToLower(strings.TrimSpace(f.Protocol))

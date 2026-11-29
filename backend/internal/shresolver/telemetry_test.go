@@ -9,9 +9,12 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Brilliant666/DokiTool-Go/backend/internal/fetch"
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/platform/bilibili"
 )
 
@@ -297,9 +300,434 @@ func TestPullBrokerWorkerTimeoutReason(t *testing.T) {
 	if snap.Total.StageLatencyMS.RemoteWait.Count != 1 || snap.Total.StageLatencyMS.RemoteWait.MaxMS < 2500 {
 		t.Fatalf("expected remote_wait >= 2500ms, got %+v", snap.Total.StageLatencyMS.RemoteWait)
 	}
-	// Verify DNS TTL/capacity constants remain untouched (A2-1 scope boundary).
-	if defaultValidatorDNSCacheTTL != 60*time.Second || maxValidatorDNSCacheEntries != 256 || BilibiliTimeout != 3*time.Second || WorkTimeout != 9*time.Second {
-		t.Fatalf("A2-1 scope boundary violated: TTL=%v cap=%d bili=%v work=%v", defaultValidatorDNSCacheTTL, maxValidatorDNSCacheEntries, BilibiliTimeout, WorkTimeout)
+	// Verify Wave 1 DNS cache & post-receipt validation decoupling constants while
+	// preserving upstream wire timeouts (BilibiliTimeout=3s, WorkTimeout=9s) unchanged.
+	if defaultValidatorDNSCacheTTL != 10*time.Minute ||
+		maxValidatorDNSCacheEntries != 512 ||
+		validatorPostReceiptMinBudget != 2200*time.Millisecond ||
+		validatorPostReceiptMinBudget <= defaultValidatorHostLookupLimit ||
+		BilibiliTimeout != 3*time.Second ||
+		WorkTimeout != 9*time.Second {
+		t.Fatalf("Wave 1 Shanghai DNS/timeout boundary violated: TTL=%v cap=%d postVal=%v bili=%v work=%v",
+			defaultValidatorDNSCacheTTL, maxValidatorDNSCacheEntries, validatorPostReceiptMinBudget, BilibiliTimeout, WorkTimeout)
+	}
+}
+
+func TestValidatorDNSSingleflightAndCancellationIsolation(t *testing.T) {
+	c, err := NewClient("https://127.0.0.1:19443"+Path, strings.Repeat("d", 32), fetch.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTime := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	c.WithClock(func() time.Time { return baseTime })
+
+	var lookupCalls atomic.Int32
+	gate := make(chan struct{})
+	started := make(chan struct{}, 8)
+	c.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+		lookupCalls.Add(1)
+		started <- struct{}{}
+		select {
+		case <-gate:
+			return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+
+	// 1. Five concurrent callers requesting the same uncached host coalesce into 1 DNS lookup.
+	const n = 5
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, _, lookupErr := c.checkPublicHostsWithTelemetry(context.Background(), []string{"upos-sz-mirrorcosov.bilivideo.com"})
+			if lookupErr != nil || !res["upos-sz-mirrorcosov.bilivideo.com"] {
+				errs <- errors.New("expected coalesced public host result")
+			}
+		}()
+	}
+	<-started
+	time.Sleep(30 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
+	if got := lookupCalls.Load(); got != 1 {
+		t.Fatalf("singleflight lookupCalls = %d, want 1", got)
+	}
+
+	// 2. Canceling 1 of 2 concurrent waiters does NOT abort the shared flight for the other waiter.
+	lookupCalls.Store(0)
+	gate2 := make(chan struct{})
+	started2 := make(chan struct{}, 2)
+	c.WithLookupNetIP(func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+		lookupCalls.Add(1)
+		started2 <- struct{}{}
+		select {
+		case <-gate2:
+			return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	done2 := make(chan bool, 1)
+	go func() {
+		_, _, err := c.checkPublicHostsWithTelemetry(ctx1, []string{"v26-cold.douyinvod.com"})
+		done1 <- err
+	}()
+	<-started2
+	go func() {
+		res, _, err := c.checkPublicHostsWithTelemetry(context.Background(), []string{"v26-cold.douyinvod.com"})
+		done2 <- (err == nil && res["v26-cold.douyinvod.com"])
+	}()
+	time.Sleep(30 * time.Millisecond)
+	cancel1()
+	if err1 := <-done1; !errors.Is(err1, context.Canceled) {
+		t.Fatalf("canceled waiter got %v, want context.Canceled", err1)
+	}
+	close(gate2)
+	if ok2 := <-done2; !ok2 {
+		t.Fatalf("surviving waiter failed after peer cancellation")
+	}
+	if got := lookupCalls.Load(); got != 1 {
+		t.Fatalf("shared lookupCalls = %d, want 1", got)
+	}
+
+	// 3. Cache retains >256 up to 512 entries over the 10-minute TTL window.
+	lookupCalls.Store(0)
+	c.WithLookupNetIP(func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+		lookupCalls.Add(1)
+		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+	})
+	hosts300 := make([]string, 300)
+	for i := range hosts300 {
+		hosts300[i] = "v" + formatInt64(int64(i)) + ".douyinvod.com"
+	}
+	if _, _, err := c.checkPublicHostsWithTelemetry(context.Background(), hosts300); err != nil {
+		t.Fatalf("300-host lookup failed: %v", err)
+	}
+	if got := lookupCalls.Load(); got != 300 {
+		t.Fatalf("initial 300-host calls = %d, want 300", got)
+	}
+	// Advance 9 minutes (< 10m TTL): all 300 hosts must still hit cache (0 new lookups).
+	c.WithClock(func() time.Time { return baseTime.Add(9 * time.Minute) })
+	lookupCalls.Store(0)
+	res300, meta300, err := c.checkPublicHostsWithTelemetry(context.Background(), hosts300)
+	if err != nil || len(res300) != 300 || meta300.cacheHits != 300 || meta300.cacheMisses != 0 {
+		t.Fatalf("9m warm cache check failed: err=%v len=%d meta=%+v", err, len(res300), meta300)
+	}
+	if got := lookupCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 lookups within 10m TTL for 300 hosts, got %d", got)
+	}
+
+	// Advance past 10m TTL: entries must expire and re-query.
+	c.WithClock(func() time.Time { return baseTime.Add(10*time.Minute + time.Second) })
+	resExpired, metaExpired, err := c.checkPublicHostsWithTelemetry(context.Background(), hosts300[:2])
+	if err != nil || len(resExpired) != 2 || metaExpired.cacheHits != 0 || metaExpired.cacheMisses != 2 {
+		t.Fatalf("post-10m TTL expiry failed: err=%v len=%d meta=%+v", err, len(resExpired), metaExpired)
+	}
+
+	// 4. All waiters canceling must abort the underlying singleflight lookup promptly.
+	c.WithClock(func() time.Time { return baseTime })
+	aborted := make(chan struct{}, 1)
+	startedAbort := make(chan struct{}, 1)
+	c.WithLookupNetIP(func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+		startedAbort <- struct{}{}
+		<-ctx.Done()
+		aborted <- struct{}{}
+		return nil, ctx.Err()
+	})
+	abortCtx, abortCancel := context.WithCancel(context.Background())
+	abortDone := make(chan error, 1)
+	go func() {
+		_, _, lookupErr := c.checkPublicHostsWithTelemetry(abortCtx, []string{"abort-host.bilivideo.com"})
+		abortDone <- lookupErr
+	}()
+	<-startedAbort
+	abortCancel()
+	select {
+	case <-aborted:
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("singleflight lookup did not abort promptly after last waiter canceled")
+	}
+	if err := <-abortDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("aborted waiter err=%v, want context.Canceled", err)
+	}
+
+	// 5. Stale canceled flight returning a public IP must NEVER resurrect cache after a
+	//    newer flight observes a private IP (DNS rebinding cache-resurrection protection).
+	f1Started := make(chan struct{}, 1)
+	f1Release := make(chan struct{})
+	f1Finished := make(chan struct{}, 1)
+	var phase atomic.Int32
+	c.WithLookupNetIP(func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+		if phase.Add(1) == 1 {
+			f1Started <- struct{}{}
+			<-f1Release
+			defer func() { f1Finished <- struct{}{} }()
+			// Deliberately ignore ctx.Done() and return a stale public IP after cancel!
+			return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+		}
+		// Flight 2 observes a private IP (must NOT be cached, and must evict any stale entry).
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	})
+
+	staleCtx, staleCancel := context.WithCancel(context.Background())
+	staleDone := make(chan error, 1)
+	go func() {
+		_, _, lookupErr := c.checkPublicHostsWithTelemetry(staleCtx, []string{"rebind.bilivideo.com"})
+		staleDone <- lookupErr
+	}()
+	<-f1Started
+	staleCancel()
+	if err := <-staleDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("stale waiter err=%v, want context.Canceled", err)
+	}
+
+	// Flight 2 sees private IP -> rejected and not cached.
+	resPriv, _, err := c.checkPublicHostsWithTelemetry(context.Background(), []string{"rebind.bilivideo.com"})
+	if err != nil || resPriv["rebind.bilivideo.com"] {
+		t.Fatalf("private IP host should be rejected: err=%v res=%+v", err, resPriv)
+	}
+
+	// Release stale Flight 1 -> must NOT write [1.1.1.1] into dnsCache.
+	close(f1Release)
+	<-f1Finished
+	time.Sleep(15 * time.Millisecond)
+
+	// Flight 3 must miss cache (calling lookup again) and still reject private IP.
+	resPriv2, metaPriv2, err := c.checkPublicHostsWithTelemetry(context.Background(), []string{"rebind.bilivideo.com"})
+	if err != nil || resPriv2["rebind.bilivideo.com"] || metaPriv2.cacheHits != 0 || metaPriv2.cacheMisses != 1 {
+		t.Fatalf("stale flight resurrected public IP in cache! err=%v res=%+v meta=%+v", err, resPriv2, metaPriv2)
+	}
+
+	// 6. LRU capacity enforces maxValidatorDNSCacheEntries (512).
+	c.WithLookupNetIP(func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+	})
+	hosts520 := make([]string, 520)
+	for i := range hosts520 {
+		hosts520[i] = "lru-" + formatInt64(int64(i)) + ".douyinvod.com"
+	}
+	if _, _, err := c.checkPublicHostsWithTelemetry(context.Background(), hosts520); err != nil {
+		t.Fatalf("520-host LRU population failed: %v", err)
+	}
+	c.dnsCache.mu.Lock()
+	cachedLen := len(c.dnsCache.entries)
+	c.dnsCache.mu.Unlock()
+	if cachedLen != maxValidatorDNSCacheEntries {
+		t.Fatalf("LRU cache size = %d, want %d", cachedLen, maxValidatorDNSCacheEntries)
+	}
+	// Scheduling-independent LRU check: across all 520 unique hosts, Phase 1 must
+	// observe exactly 512 cache hits and 8 evicted cache misses regardless of worker order.
+	_, metaEvict, err := c.checkPublicHostsWithTelemetry(context.Background(), hosts520)
+	if err != nil || metaEvict.cacheHits != maxValidatorDNSCacheEntries || metaEvict.cacheMisses != uint64(len(hosts520)-maxValidatorDNSCacheEntries) {
+		t.Fatalf("LRU 512 cap check failed: err=%v meta=%+v", err, metaEvict)
+	}
+}
+
+func TestPullBrokerPostReceiptValidationBudgetDecoupledFromWireTimeout(t *testing.T) {
+	// Verify that when a Shanghai worker replies near the end of BilibiliTimeout (leaving
+	// only ~350ms on the wire context), post-receipt Tokyo DNS validation receives at least
+	// validatorPostReceiptMinBudget (2200ms > 1500ms per-host limit) and succeeds instead of
+	// falsely timing out.
+	now := time.Now()
+	parent := context.Background()
+	wireCtx, wireCancel := context.WithTimeout(parent, 350*time.Millisecond)
+	defer wireCancel()
+	valCtx, valCancel := validationContext(parent, wireCtx)
+	defer valCancel()
+	dl, ok := valCtx.Deadline()
+	if !ok {
+		t.Fatal("expected deadline on decoupled validation context")
+	}
+	rem := time.Until(dl)
+	if rem <= defaultValidatorHostLookupLimit {
+		t.Fatalf("validation budget = %v, must strictly exceed per-host limit %v for slow-mirror isolation", rem, defaultValidatorHostLookupLimit)
+	}
+	if rem < validatorPostReceiptMinBudget-100*time.Millisecond {
+		t.Fatalf("validation budget = %v, want >= %v even when wireCtx only had 350ms left", rem, validatorPostReceiptMinBudget)
+	}
+
+	// Verify outer parent deadline is strictly honored (never extended beyond parent).
+	shortParent, shortCancel := context.WithTimeout(parent, 200*time.Millisecond)
+	defer shortCancel()
+	valShort, valShortCancel := validationContext(shortParent, wireCtx)
+	defer valShortCancel()
+	dlShort, ok := valShort.Deadline()
+	if !ok || dlShort.After(now.Add(300*time.Millisecond)) {
+		t.Fatalf("validation context must never outlive parent deadline: dl=%v now=%v", dlShort, now)
+	}
+
+	// End-to-end late-receipt slow-mirror isolation: with only 300ms remaining on wireCtx,
+	// 5 fast mirrors + 1 hanging mirror must isolate the 1 slow host at defaultValidatorHostLookupLimit
+	// (1500ms) BEFORE valCtx (2200ms) expires, preserving all 5 fast mirrors.
+	c, err := NewClient("https://127.0.0.1:19443"+Path, strings.Repeat("e", 32), fetch.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+		if host == "slow-mirror.bilivideo.com" {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+	})
+	lateWireCtx, lateWireCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer lateWireCancel()
+	lateValCtx, lateValCancel := validationContext(context.Background(), lateWireCtx)
+	defer lateValCancel()
+
+	hosts := []string{
+		"fast-1.bilivideo.com",
+		"fast-2.bilivideo.com",
+		"fast-3.bilivideo.com",
+		"fast-4.bilivideo.com",
+		"fast-5.bilivideo.com",
+		"slow-mirror.bilivideo.com",
+	}
+	dnsOK, meta, err := c.checkPublicHostsWithTelemetry(lateValCtx, hosts)
+	if err != nil {
+		t.Fatalf("late-receipt validation aborted instead of isolating 1 slow mirror: err=%v meta=%+v", err, meta)
+	}
+	for _, h := range hosts[:5] {
+		if !dnsOK[h] {
+			t.Fatalf("expected fast mirror %s to survive slow-mirror isolation", h)
+		}
+	}
+	if dnsOK["slow-mirror.bilivideo.com"] {
+		t.Fatal("hanging slow mirror must not be marked OK")
+	}
+}
+
+func TestDouyinTailReceiptValidationPreserves4KAndHonorsParentBudget(t *testing.T) {
+	// 1. Douyin v2 ResolveWork tail-end receipt: Shanghai delivers a 2160p 4K Candidate plus
+	//    domestic *.douyinvod.com Renditions with only ~250ms left on wireCtx. One hanging
+	//    rendition mirror must be isolated at defaultValidatorHostLookupLimit (1500ms) within
+	//    validatorPostReceiptMinBudget (2200ms) while preserving the 4K Candidate and all fast mirrors.
+	c, err := NewClient(testEndpoint, wireToken, fetch.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.WithClock(func() time.Time { return time.Unix(wireNow, 0) })
+	c.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+		if host == "v99-hang.douyinvod.com" {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+	})
+
+	cand4K := goodResponse().Candidates[0]
+	cand4K.URL = "https://v26-cold.douyinvod.com" + mediaPath
+	key1080 := "/video/tos/cn/tos-cn-v-0015/object1080"
+	workPayload, err := json.Marshal(WorkResponse{
+		Protocol:   ProtocolV2,
+		AwemeID:    interopAwemeID,
+		VideoID:    wireVideo,
+		Candidates: []Candidate{cand4K},
+		Renditions: map[string][]string{
+			key1080: {
+				"https://v26-web.douyinvod.com/" + strings.Repeat("b", 32) + "/6ae980c3" + key1080 + "/?a=6383",
+				"https://v11-weba.douyinvod.com/" + strings.Repeat("c", 32) + "/6ae980c3" + key1080 + "/?a=6383",
+				"https://v99-hang.douyinvod.com/" + strings.Repeat("d", 32) + "/6ae980c3" + key1080 + "/?a=6383",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parent := context.Background()
+	lateWireCtx, lateWireCancel := context.WithTimeout(parent, 250*time.Millisecond)
+	defer lateWireCancel()
+	valCtx, valCancel := validationContext(parent, lateWireCtx)
+	defer valCancel()
+
+	work, reason, dnsMeta, err := c.validateWorkResponseWithTelemetry(valCtx, interopAwemeID, workPayload)
+	if err != nil || reason != fallbackReasonNone || work == nil {
+		t.Fatalf("tail-end Douyin 4K WorkResponse failed validation: err=%v reason=%v meta=%+v", err, reason, dnsMeta)
+	}
+	if len(work.Candidates) != 1 || work.VideoID != wireVideo {
+		t.Fatalf("expected 4K Candidate to survive slow rendition mirror isolation, got %+v", work)
+	}
+	if got := len(work.Renditions[key1080]); got != 2 {
+		t.Fatalf("expected 2 fast domestic mirrors kept and 1 hanging mirror isolated, got %d (%+v)", got, work.Renditions[key1080])
+	}
+
+	// 2. Outer parent cancellation (e.g., Douyin album/live cancelSh() or tight outer deadline)
+	//    must immediately abort post-receipt validation rather than extending to 2200ms, and
+	//    record canceled (not fallback) on PullBroker.
+	broker, err := NewPullBroker(wireToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broker.WithClock(func() time.Time { return time.Unix(wireNow, 0) })
+	lookupStarted := make(chan struct{}, 1)
+	broker.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+		select {
+		case lookupStarted <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+
+	parentCancelCtx, parentCancel := context.WithCancel(context.Background())
+	defer parentCancel()
+	wireShortCtx, wireShortCancel := context.WithTimeout(parentCancelCtx, 250*time.Millisecond)
+	defer wireShortCancel()
+	valCancelCtx, valCancelFn := validationContext(parentCancelCtx, wireShortCtx)
+	defer valCancelFn()
+
+	cancelDone := make(chan error, 1)
+	startCancel := time.Now()
+	go func() {
+		_, _, _, vErr := broker.validateWorkResponseWithTelemetry(valCancelCtx, interopAwemeID, workPayload)
+		cancelDone <- vErr
+	}()
+	<-lookupStarted
+	parentCancel()
+	if cErr := <-cancelDone; !errors.Is(cErr, context.Canceled) {
+		t.Fatalf("expected immediate context.Canceled when parent canceled, got %v", cErr)
+	}
+	if elapsed := time.Since(startCancel); elapsed > 500*time.Millisecond {
+		t.Fatalf("parent cancellation took %v (must abort immediately without waiting 2200ms)", elapsed)
+	}
+
+	// 3. Candidate 4K host DNS hang while parent stays alive: falls back cleanly with
+	//    fallbackReasonDNSTimeout (never canceling parent) so Douyin can fall back to Japan.
+	cHangCand, err := NewClient(testEndpoint, wireToken, fetch.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cHangCand.WithClock(func() time.Time { return time.Unix(wireNow, 0) })
+	cHangCand.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+		if host == "v26-cold.douyinvod.com" {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+	})
+	v1Raw, err := json.Marshal(Response{VideoID: wireVideo, Candidates: []Candidate{cand4K}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lateV1Wire, lateV1Cancel := context.WithTimeout(parent, 250*time.Millisecond)
+	defer lateV1Cancel()
+	lateV1Val, lateV1ValCancel := validationContext(parent, lateV1Wire)
+	defer lateV1ValCancel()
+	_, v1Reason, _, v1Err := cHangCand.validateResponseWithTelemetry(lateV1Val, wireVideo, v1Raw)
+	if v1Err == nil || v1Reason != fallbackReasonDNSTimeout || parent.Err() != nil {
+		t.Fatalf("expected clean dns_timeout fallback with live parent, got err=%v reason=%v parentErr=%v", v1Err, v1Reason, parent.Err())
 	}
 }
 

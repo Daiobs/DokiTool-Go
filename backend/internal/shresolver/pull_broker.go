@@ -163,7 +163,7 @@ func (b *PullBroker) WithDNSCacheTTL(ttl time.Duration) *PullBroker {
 // WithClock overrides wall-clock evaluation for deterministic expiry and queue-idle tests.
 func (b *PullBroker) WithClock(now func() time.Time) *PullBroker {
 	if b != nil && now != nil {
-		b.now = now
+		b.setClock(now)
 	}
 	return b
 }
@@ -183,10 +183,7 @@ func (b *PullBroker) BilibiliEnabled() bool {
 }
 
 func (b *PullBroker) currentTime() time.Time {
-	if b.now != nil {
-		return b.now()
-	}
-	return time.Now()
+	return b.responseValidator.currentTime()
 }
 
 func (b *PullBroker) hasRecentClaimLocked() bool {
@@ -403,8 +400,10 @@ func (b *PullBroker) ResolveOriginal(parent context.Context, videoID string) (ro
 			return nil, err
 		}
 		valStart := time.Now()
+		valCtx, valCancel := validationContext(parent, ctx)
+		defer valCancel()
 		var dnsMeta dnsCheckTelemetry
-		rows, reason, dnsMeta, err = b.validateResponseWithTelemetry(ctx, videoID, data)
+		rows, reason, dnsMeta, err = b.validateResponseWithTelemetry(valCtx, videoID, data)
 		b.stats.recordStageDuration(parent, platDouyinIdx, stageValidate, time.Since(valStart))
 		b.stats.recordDNSCacheStats(parent, platDouyinIdx, dnsMeta.cacheHits, dnsMeta.cacheMisses, dnsMeta.lookupDur)
 		return rows, err
@@ -451,8 +450,10 @@ func (b *PullBroker) ResolveWork(parent context.Context, awemeID string) (work *
 			return nil, err
 		}
 		valStart := time.Now()
+		valCtx, valCancel := validationContext(parent, ctx)
+		defer valCancel()
 		var dnsMeta dnsCheckTelemetry
-		work, reason, dnsMeta, err = b.validateWorkResponseWithTelemetry(ctx, awemeID, data)
+		work, reason, dnsMeta, err = b.validateWorkResponseWithTelemetry(valCtx, awemeID, data)
 		b.stats.recordStageDuration(parent, platDouyinIdx, stageValidate, time.Since(valStart))
 		b.stats.recordDNSCacheStats(parent, platDouyinIdx, dnsMeta.cacheHits, dnsMeta.cacheMisses, dnsMeta.lookupDur)
 		return work, err
@@ -518,8 +519,10 @@ func (b *PullBroker) ResolveBilibiliPending(parent context.Context, bvid string,
 			return nil, nil, err
 		}
 		valStart := time.Now()
+		valCtx, valCancel := validationContext(parent, ctx)
+		defer valCancel()
 		var dnsMeta dnsCheckTelemetry
-		play, reason, dnsMeta, err = b.validateBilibiliResponseWithTelemetry(ctx, bvid, cid, data)
+		play, reason, dnsMeta, err = b.validateBilibiliResponseWithTelemetry(valCtx, bvid, cid, data)
 		b.stats.recordStageDuration(parent, platBilibiliIdx, stageValidate, time.Since(valStart))
 		b.stats.recordDNSCacheStats(parent, platBilibiliIdx, dnsMeta.cacheHits, dnsMeta.cacheMisses, dnsMeta.lookupDur)
 		if err != nil {
