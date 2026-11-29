@@ -880,6 +880,18 @@ def evaluate_and_apply(
     else:
         consecutive_failures = 1
 
+    # Preserve consecutive failure continuity while a managed failing Issue is already open,
+    # even when tracked degraded_fallback runs exit 0 (recording Actions conclusion='success').
+    if (
+        not overall_ok
+        and issue_open
+        and prev_state is not None
+        and prev_state.get('status') == 'failing'
+    ):
+        prev_streak = prev_state.get('consecutive_failures')
+        if type(prev_streak) is int and prev_streak >= 1:
+            consecutive_failures = min(10000, max(consecutive_failures, prev_streak + 1))
+
     summary_md = render_summary_markdown(
         deno,
         smoke,

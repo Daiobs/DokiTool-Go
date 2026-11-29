@@ -377,6 +377,7 @@ class FakeDokiServer:
             "vimeo.com": "vimeo",
             "reddit.com": "reddit",
             "soundcloud.com": "soundcloud",
+            "dailymotion.com": "dailymotion",
         }
         host = (urllib.parse.urlsplit(url).hostname or "").lower()
         for suffix, plat in mapping.items():
@@ -2737,15 +2738,33 @@ class ProdSmokeUnitTests(unittest.TestCase):
             self.assertEqual(ids_p["platform:bilibili"], "PASS")
             self.assertEqual(ids_p["tier_b:dailymotion"], "PASS")
 
-            # 3. Unknown platform fails closed with SmokeError.
-            rc_bad, _, err_bad = self._run_cli(
-                ["--base-url", srv.base_url, "--profile", "lite", "--platforms", "not_a_platform"],
+            # 3. Unknown or empty --platforms fails closed with SmokeError.
+            for bad_plat in ("not_a_platform", "", " , ", "bilibili,"):
+                rc_bad, _, err_bad = self._run_cli(
+                    ["--base-url", srv.base_url, "--profile", "lite", "--platforms", bad_plat],
+                    clock,
+                )
+                self.assertEqual(rc_bad, 1, msg=f"expected fail-closed for --platforms {bad_plat!r}")
+                self.assertTrue(err_bad.strip())
+
+            # 4. --only direct_markers --platforms bilibili emits explicit SKIP (never empty total=0).
+            rc_dm, out_dm, err_dm = self._run_cli(
+                [
+                    "--base-url", srv.base_url,
+                    "--only", "direct_markers",
+                    "--platforms", "bilibili",
+                    "--format", "json",
+                ],
                 clock,
             )
-            self.assertEqual(rc_bad, 1)
-            self.assertIn("unknown platform", err_bad)
+            self.assertEqual(rc_dm, 0, msg=err_dm or out_dm)
+            rep_dm = json.loads(out_dm)
+            self.assertEqual(rep_dm["summary"]["total"], 1)
+            self.assertEqual(rep_dm["checks"][0]["id"], "direct_markers")
+            self.assertEqual(rep_dm["checks"][0]["status"], "SKIP")
 
     def test_select_smoke_profile_fail_closed_classifier(self) -> None:
+        import subprocess
         import select_smoke_profile as ssp  # noqa: E402
 
         known = smoke.load_samples(smoke.DEFAULT_SAMPLES_PATH)["expected_platforms"]
@@ -2779,7 +2798,7 @@ class ProdSmokeUnitTests(unittest.TestCase):
         )
         self.assertEqual(d_many.profile, "full")
 
-        # Shared backend / ytgeneric / ops / empty / malformed path -> fail-closed full
+        # Shared backend / ytgeneric / ops / empty / malformed / case-variant / surrogate / non-nested platform -> fail-closed full
         for risky_paths in (
             [],
             ["backend/internal/shresolver/client.go"],
@@ -2787,14 +2806,66 @@ class ProdSmokeUnitTests(unittest.TestCase):
             ["backend/internal/fetch/browser_transport.go"],
             ["backend/internal/ytengine/variants.go"],
             ["backend/internal/platform/ytgeneric/generic.go"],
+            ["backend/internal/platform/douyin"],
             ["backend/go.mod"],
             ["ops/examples/snap.caddy"],
             [".github/workflows/ci.yml"],
+            ["docs/OpenAPI.json"],
+            ["docs/Schema/unified-v1.json"],
+            ["scripts/prod-smoke/stage2_browser.mjs"],
+            ["scripts/prod-smoke/SMOKE.py"],
+            ["docs/foo\udcff.md"],
+            ["bad/\udcff"],
+            ["docs/a\nb.md"],
             ["../escape.txt"],
             ["unknown-root/file.txt"],
         ):
             dec = ssp.classify_smoke_profile(risky_paths, known_platforms=known)
             self.assertEqual(dec.profile, "full", msg=f"expected full for {risky_paths!r}, got {dec}")
+            # Must always serialize cleanly as strict UTF-8 JSON without UnicodeEncodeError.
+            json.dumps(dec.to_dict(), ensure_ascii=False).encode("utf-8")
+
+        # Diverged / rollback two-dot git diff must detect reverted backend changes instead of misclassifying as lite.
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            def _git(*git_args: str) -> str:
+                proc = subprocess.run(
+                    ["git", *git_args],
+                    cwd=repo,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                return proc.stdout.strip()
+
+            _git("init", "-q")
+            _git("config", "user.email", "ci@example.com")
+            _git("config", "user.name", "CI")
+            (repo / "README.md").write_text("base\n", encoding="utf-8")
+            (repo / "backend/internal/api").mkdir(parents=True)
+            (repo / "backend/internal/api/handler.go").write_text("package api\n", encoding="utf-8")
+            _git("add", ".")
+            _git("commit", "-q", "-m", "base")
+            base_branch = _git("rev-parse", "--abbrev-ref", "HEAD")
+
+            # Branch A (currently deployed hotfix): changed backend/internal/api/handler.go
+            _git("checkout", "-q", "-b", "deployed-hotfix")
+            (repo / "backend/internal/api/handler.go").write_text("package api // hotfix\n", encoding="utf-8")
+            _git("commit", "-q", "-am", "hotfix")
+            deployed_sha = _git("rev-parse", "HEAD")
+
+            # Branch B (target release): only changed README.md since merge-base
+            _git("checkout", "-q", base_branch)
+            (repo / "README.md").write_text("release\n", encoding="utf-8")
+            _git("commit", "-q", "-am", "docs")
+            target_sha = _git("rev-parse", "HEAD")
+
+            paths, err = ssp.changed_files_from_git(repo, deployed_sha, target_sha)
+            self.assertIsNone(err)
+            assert paths is not None
+            self.assertIn("backend/internal/api/handler.go", paths)
+            dec_div = ssp.classify_smoke_profile(paths, known_platforms=known)
+            self.assertEqual(dec_div.profile, "full")
 
 
 if __name__ == "__main__":

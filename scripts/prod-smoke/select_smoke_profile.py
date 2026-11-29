@@ -51,14 +51,11 @@ LITE_SAFE_PREFIXES = (
     "scripts/",
 )
 
-# Paths inside LITE_SAFE_PREFIXES that still require full smoke verification.
+# Paths inside LITE_SAFE_PREFIXES that still require full smoke verification (matched case-insensitively).
 FORCE_FULL_EXACT_PATHS = frozenset(
     {
         "docs/openapi.json",
         "backend/config/platforms.json",
-        "scripts/prod-smoke/samples.json",
-        "scripts/prod-smoke/smoke.py",
-        "scripts/prod-smoke/select_smoke_profile.py",
     }
 )
 FORCE_FULL_PREFIXES = (
@@ -66,6 +63,7 @@ FORCE_FULL_PREFIXES = (
     "tests/golden-fixtures/",
     ".github/workflows/",
     "ops/",
+    "scripts/prod-smoke/",
     "backend/cmd/",
     "backend/config/",
     "backend/internal/api/",
@@ -118,8 +116,12 @@ def _load_known_core_platforms(samples_path: Path = DEFAULT_SAMPLES_PATH) -> fro
 
 
 def _normalize_path(raw: str) -> str | None:
-    if not raw or "\x00" in raw or "\\" in raw:
+    if not raw or "\\" in raw:
         return None
+    for ch in raw:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or 0xD800 <= code <= 0xDFFF:
+            return None
     normalized = raw
     while normalized.startswith("./"):
         normalized = normalized[2:]
@@ -173,10 +175,11 @@ def classify_smoke_profile(
                 profile="full",
                 platforms=(),
                 changed_count=len(raw_list),
-                reason=f"fail-closed: invalid path {raw!r}",
+                reason=f"fail-closed: invalid path {ascii(raw)}",
             )
 
-        if path in FORCE_FULL_EXACT_PATHS or path.startswith(FORCE_FULL_PREFIXES):
+        lower_path = path.lower()
+        if lower_path in FORCE_FULL_EXACT_PATHS or lower_path.startswith(FORCE_FULL_PREFIXES):
             return SmokeProfileDecision(
                 profile="full",
                 platforms=(),
@@ -186,6 +189,13 @@ def classify_smoke_profile(
 
         if path.startswith("backend/internal/platform/"):
             rest = path[len("backend/internal/platform/") :]
+            if "/" not in rest:
+                return SmokeProfileDecision(
+                    profile="full",
+                    platforms=(),
+                    changed_count=len(raw_list),
+                    reason=f"fail-closed: non-nested platform path {path}",
+                )
             plat = rest.split("/", 1)[0]
             if plat not in valid_platforms:
                 return SmokeProfileDecision(
@@ -199,7 +209,7 @@ def classify_smoke_profile(
             add_reason(f"platform:{plat}")
             continue
 
-        if path.startswith("backend/"):
+        if lower_path.startswith("backend/"):
             return SmokeProfileDecision(
                 profile="full",
                 platforms=(),
@@ -238,18 +248,23 @@ def classify_smoke_profile(
 def changed_files_from_git(repo_root: Path, base_ref: str, head_ref: str) -> tuple[list[str] | None, str | None]:
     if not base_ref or not head_ref:
         return None, "base and head refs are required"
+    resolved: dict[str, str] = {}
     for label, ref in (("base", base_ref), ("head", head_ref)):
         if ref.startswith("-") or not (COMMIT_SHA_RE.fullmatch(ref) or re.fullmatch(r"[A-Za-z0-9._/@^~-]+", ref)):
-            return None, f"invalid {label} git ref {ref!r}"
+            return None, f"invalid {label} git ref {ascii(ref)}"
         chk = subprocess.run(
             ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
             cwd=repo_root,
             capture_output=True,
             text=True,
         )
-        if chk.returncode != 0:
-            return None, f"{label} ref {ref!r} unavailable in local git history"
+        sha = chk.stdout.strip()
+        if chk.returncode != 0 or not COMMIT_SHA_RE.fullmatch(sha):
+            return None, f"{label} ref {ascii(ref)} unavailable in local git history"
+        resolved[label] = sha
 
+    # Two-dot tree-to-tree diff captures all differences between deployed base and target head,
+    # including rollbacks or diverged hotfix branches; --raw also detects symlinks/gitlinks.
     diff = subprocess.run(
         [
             "git",
@@ -257,10 +272,10 @@ def changed_files_from_git(repo_root: Path, base_ref: str, head_ref: str) -> tup
             "core.quotepath=false",
             "diff",
             "--no-renames",
-            "--name-only",
+            "--raw",
             "--diff-filter=ACDMRTUXB",
             "-z",
-            f"{base_ref}...{head_ref}",
+            f"{resolved['base']}..{resolved['head']}",
             "--",
         ],
         cwd=repo_root,
@@ -268,8 +283,26 @@ def changed_files_from_git(repo_root: Path, base_ref: str, head_ref: str) -> tup
     )
     if diff.returncode != 0:
         return None, f"git diff failed (exit {diff.returncode})"
-    raw_items = [item for item in diff.stdout.split(b"\x00") if item]
-    return [item.decode("utf-8", errors="surrogateescape") for item in raw_items], None
+    tokens = diff.stdout.split(b"\x00")
+    paths: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        meta_raw = tokens[idx]
+        if not meta_raw:
+            idx += 1
+            continue
+        if idx + 1 >= len(tokens):
+            return None, "malformed git diff --raw output"
+        meta = meta_raw.decode("ascii", errors="replace").lstrip(":")
+        parts = meta.split()
+        if len(parts) < 5:
+            return None, "malformed git diff --raw metadata"
+        old_mode, new_mode = parts[0], parts[1]
+        if old_mode in ("120000", "160000") or new_mode in ("120000", "160000"):
+            return None, f"symlink or gitlink change detected ({old_mode}->{new_mode})"
+        paths.append(tokens[idx + 1].decode("utf-8", errors="surrogateescape"))
+        idx += 2
+    return paths, None
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

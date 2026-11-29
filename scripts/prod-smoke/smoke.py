@@ -1303,21 +1303,27 @@ def parse_platform_list(
     raw_values: Iterable[str] | None,
     valid_platforms: Iterable[str],
 ) -> list[str]:
-    if not raw_values:
+    if raw_values is None:
+        return []
+    raw_list = list(raw_values)
+    if not raw_list:
         return []
     allowed = set(valid_platforms)
     result: list[str] = []
-    for item in raw_values:
-        for token in item.split(","):
+    for item in raw_list:
+        tokens = item.split(",")
+        if not tokens or any(not tok.strip() for tok in tokens):
+            raise SmokeError("invalid --platforms value: empty platform entry is not allowed")
+        for token in tokens:
             name = token.strip().lower()
-            if not name:
-                continue
             if name not in allowed:
                 raise SmokeError(
                     f"unknown platform '{sanitize_text(name)}' in --platforms"
                 )
             if name not in result:
                 result.append(name)
+    if not result:
+        raise SmokeError("invalid --platforms value: at least one platform ID is required")
     return result
 
 
@@ -2184,6 +2190,15 @@ class SmokeRunner:
                     extra_assertion=make_assertion(plat, suffixes, require_all_https),
                 )
             )
+        if not results and self._selected_platform_set:
+            return [
+                CheckResult(
+                    id="direct_markers",
+                    group="direct_markers",
+                    status="SKIP",
+                    note="no direct_markers platforms matched --platforms filter",
+                )
+            ]
         return results
 
     def check_all_platforms(self) -> list[CheckResult]:
@@ -2578,7 +2593,7 @@ class SmokeRunner:
                     results.append(CheckResult(id="x_fast_path", group="x_fast_path", status="SKIP", note="skipped in --profile lite"))
                 elif self._selected_platform_set and "x" not in self._selected_platform_set and group not in only_set:
                     results.append(CheckResult(id="x_fast_path", group="x_fast_path", status="SKIP", note="skipped: not in --platforms filter"))
-                elif self.tier == "tier-b" and group not in only_set:
+                elif self.tier == "tier-b" and "x" not in self._selected_platform_set and group not in only_set:
                     results.append(CheckResult(id="x_fast_path", group="x_fast_path", status="SKIP", note="skipped in --tier tier-b"))
                 else:
                     results.append(self.check_x_fast_path())
@@ -2587,7 +2602,7 @@ class SmokeRunner:
                     results.append(CheckResult(id="douyin_domestic", group="douyin_domestic", status="SKIP", note="skipped in --profile lite"))
                 elif self._selected_platform_set and "douyin" not in self._selected_platform_set and group not in only_set:
                     results.append(CheckResult(id="douyin_domestic", group="douyin_domestic", status="SKIP", note="skipped: not in --platforms filter"))
-                elif self.tier == "tier-b" and group not in only_set:
+                elif self.tier == "tier-b" and "douyin" not in self._selected_platform_set and group not in only_set:
                     results.append(CheckResult(id="douyin_domestic", group="douyin_domestic", status="SKIP", note="skipped in --tier tier-b"))
                 else:
                     results.append(self.check_douyin_domestic())
@@ -2597,7 +2612,7 @@ class SmokeRunner:
                     results.append(CheckResult(id="direct_markers", group="direct_markers", status="SKIP", note="skipped in --profile lite"))
                 elif self._selected_platform_set and not (dm_keys & self._selected_platform_set) and group not in only_set:
                     results.append(CheckResult(id="direct_markers", group="direct_markers", status="SKIP", note="skipped: not in --platforms filter"))
-                elif self.tier == "tier-b" and group not in only_set:
+                elif self.tier == "tier-b" and not (dm_keys & self._selected_platform_set) and group not in only_set:
                     results.append(CheckResult(id="direct_markers", group="direct_markers", status="SKIP", note="skipped in --tier tier-b"))
                 else:
                     results.extend(self.check_direct_markers())

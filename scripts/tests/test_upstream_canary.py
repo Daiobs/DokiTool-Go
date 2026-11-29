@@ -772,7 +772,11 @@ class UpstreamCanaryTests(unittest.TestCase):
             self.assertEqual(res1['issue_url'], 'https://github.com/Daiobs/DokiTool-Go/issues/100')
             self.assertIn('[告警 Issue](https://github.com/Daiobs/DokiTool-Go/issues/100)', sum1)
 
-            # 2. Same degraded_main_only while open -> deduplicated (tracked fallback warning: rc=0)
+            # 2. Same degraded_main_only while open AFTER prior rc=0 run recorded conclusion='success'
+            #    -> deduplicated (tracked fallback warning: rc=0) AND consecutive_failures preserves streak (>= 3)!
+            api.workflow_runs.append(
+                make_workflow_run(51, 'success', created_at='2026-11-25T13:30:00Z', event='schedule', run_number=51)
+            )
             rc2, res2, sum2 = run_cli_case(
                 make_deno_report(tv_ok=True, main_ok=False, main_error_code='EJS_N_PROBE_FAILED', elapsed_ms=2500),
                 make_smoke_report(),
@@ -783,10 +787,11 @@ class UpstreamCanaryTests(unittest.TestCase):
             self.assertEqual(res2['severity'], 'degraded_fallback')
             self.assertFalse(res2['workflow_should_fail'])
             self.assertEqual(res2['action'], 'deduplicated')
+            self.assertGreaterEqual(res2['consecutive_failures'], 3)
             self.assertEqual(res2['issue_url'], 'https://github.com/Daiobs/DokiTool-Go/issues/100')
             self.assertIn('[告警 Issue](https://github.com/Daiobs/DokiTool-Go/issues/100)', sum2)
 
-            # 3. Escalation to outage (tv also fails) -> issue_updated (critical: rc=1)
+            # 3. Escalation to outage (tv also fails) -> issue_updated (critical: rc=1, streak preserved >= 3)
             rc3, res3, sum3 = run_cli_case(
                 make_deno_report(
                     tv_ok=False,
@@ -802,6 +807,7 @@ class UpstreamCanaryTests(unittest.TestCase):
             self.assertEqual(res3['severity'], 'critical')
             self.assertTrue(res3['workflow_should_fail'])
             self.assertEqual(res3['action'], 'issue_updated')
+            self.assertGreaterEqual(res3['consecutive_failures'], 3)
             self.assertIn('[告警 Issue](https://github.com/Daiobs/DokiTool-Go/issues/100)', sum3)
 
             # 4. Recovery -> issue_closed (rc=0, step summary links the closed Issue)
