@@ -1,44 +1,45 @@
 # 发布检查与回执模板（`RELEASE-RECEIPT`）
 
-本文档固定生产发布（及预演验证）的**服务端核对清单**、**自动化生产冒烟脚本调用方式**、**Mac 无头浏览器复测清单**与**最小回执模板**。后续发布 Issue 直接引用本文档对应章节编号即可，无需每次重写检查步骤。
+本文档固定生产发布（及预演验证）的**服务端核对清单**、**自动化生产冒烟脚本调用方式**、**Mac 无头浏览器复测清单**与**最小脱敏回执模板**。生产发布统一基于 SLSA v1 签名的 GitHub Release（`--release <tag>` + `release-manifest.json`）执行，详细回执归档至**私有运维台账 / 本地持久化运维目录**，不再在公开代码仓开启部署 Issue 或张贴主机运行状态。
 
 > [!IMPORTANT]
-> **公开仓库脱敏与张贴原则**
-> 1. **严禁泄露敏感信息与本机隐私**：仓库与 Issue 公开可见，回执中**禁止出现**任何服务器 IP（IPv4/IPv6）、SSH 用户名/主机名/端口、安全组规则、`DOKITOOL_*` / `SNAP_*` 环境变量值或密钥文件哈希、`xsec_token`、微博中转 `ticket`、完整带签名的媒体 CDN URL（仅保留去重后的媒体域名，如 `v26-cold.douyinvod.com`），以及**执行机器的本机计算机名（hostname）、本地系统用户名与完整本地路径**（一律使用 `<WORK_DIR>` 等占位符）。
+> **脱敏与张贴原则（私有台账亦默认遵守 Fail-Closed 脱敏）**
+> 1. **严禁泄露敏感信息与本机隐私**：回执中**禁止出现**任何服务器 IP（IPv4/IPv6）、SSH 用户名/主机名/端口、安全组规则、`DOKITOOL_*` / `SNAP_*` 环境变量值或密钥文件哈希、`xsec_token`、微博中转 `ticket`、完整带签名的媒体 CDN URL（仅保留去重后的媒体域名，如 `v26-cold.douyinvod.com`），以及**执行机器的本机计算机名（hostname）、本地系统用户名与完整本地路径**（一律使用 `<WORK_DIR>` 等占位符）。
 > 2. **原始输出按需张贴**：**原始命令输出只在某一步不通过（`FAIL`）时贴，并且只贴失败的那一步（脱敏后张贴）**。所有通过（`PASS`）步骤只填结论表与关键摘要（SHA-256、属主权限、计数、耗时、重试次数）。
 
 ---
 
-## 1. 最小发布回执模板（复制到发布 Issue 评论）
+## 1. 最小发布回执模板（归档至私有运维台账）
 
 ````markdown
 ## 发布回执 — `<RELEASE_TAG>` (`<SHORT_SHA>`)
 
 ### 1.1 目标版本与窗口
+- **目标 Release 标签 (`release_tag`)**: `v0.1.0`（或候选 `v0.1.0-rc.1` / `build-<short-sha>`）
 - **目标 Commit SHA**: `<40-char-commit-sha>`
 - **目标 Tree SHA**: `<40-char-tree-sha>`
-- **构建产物标签 (`release_tag`)**: `build-<short-sha>`（`release-manifest.json` SHA-256: `<manifest-sha256>`）
+- **可信清单 (`release-manifest.json`)**: SLSA v1 `5/5 PASS`（`--source-ref refs/heads/main`，SHA-256: `<manifest-sha256>`）
 - **执行时间窗口 (UTC)**: `YYYY-MM-DDTHH:MM:SSZ` ~ `YYYY-MM-DDTHH:MM:SSZ`
-- **本次变更范围**: `日本主站 A: [是/否] | 上海节点 B: [是/否] | 前端静态产物: [是/否] | Mac 浏览器复测 D: [是/否]`
+- **变更面判定 (`scripts/release-change-surface.py`)**: `日本主站 A: [是/否] | 上海节点 B: [required/advisory(SKIP)/skip] | 前端静态产物: [是/否] | Caddy: [是/否] | Patrol 脚本: [是/否] | Mac 浏览器复测 D: [skip/lite/full]`
 
 ### 1.2 步骤结论表
 
 #### A. 日本主站（`dokitool-go.service` + Caddy + 静态站点）
 | 步骤 | 检查内容（参见 `docs/RELEASE-RECEIPT.md` §2.1） | 结论 | 关键核对摘要（无敏感信息） |
 | --- | --- | --- | --- |
-| A1 | 切换前现场保存（旧 PID、旧二进制/drop-in/`snap.caddy` SHA-256、环境变量名、前端软链） | `PASS` | 旧 `exe` SHA-256: `<prev-exe-sha256>`；`snap.caddy` SHA-256: `<caddy-sha256>` |
-| A2 | 构建产物与 `version`/`catalog` 校验、追加上一版 `/assets/*` 哈希 chunk 与 Caddy `@api` 白名单核对 | `PASS` | 产物匹配 `release-manifest.json`；旧 `/assets/*` 已不覆盖并入；`@api` 白名单已核对 |
-| A3 | 排空停机、端口释放确认、drop-in（字母前缀字典序且保留既有启动参数）/ 前端软链原子切换与启动 | `PASS` | 旧进程退出且监听端口释放后启动新实例 |
-| A4 | 切换后 `/proc/$PID/exe`、保留旧 `/assets/*` (`200`) / 缺失 chunk (`404`)、journal 预检及 `/api/stats` (`401`) / `/api/statsx` (`404`) 核对 | `PASS` | 新 `exe` SHA-256: `<new-exe-sha256>`；预检 0 错误；旧 chunk `200`、缺失 chunk `404`；`/api/stats`->`401`、`/api/statsx`->`404` |
-| A5 | 自动化生产冒烟 `scripts/prod-smoke/smoke.py`（见 §1.4） | `PASS` | `PASS=<n>, FAIL=0, SKIP=<k>` |
+| A1 | 切换前现场保存（旧 PID、旧二进制/drop-in/`snap.caddy` SHA-256、活跃 `ExecStart`/`ExecReload` 参数、环境变量名、前端软链） | `PASS` | 旧 `exe` SHA-256: `<prev-exe-sha256>`；`snap.caddy` SHA-256: `<caddy-sha256>`；已核对活跃运行参数与 drop-in 优先级 |
+| A2 | SLSA v1 验签、产物与 `release-manifest.json` 校验、`version`/`catalog` 自检、追加上一版 `/assets/*` 哈希 chunk 与 Caddy `@api` 白名单核对 | `PASS` | SLSA v1 与 `release-manifest.json` 校验通过；旧 `/assets/*` 已不覆盖并入；`@api` 白名单已核对 |
+| A3 | Drop-in 覆盖优先级守卫（无更高字典序 `ExecStart=` 冲突）、保留既有参数与 `ExecReload`、排空停机/端口释放、原子切换并启动 | `PASS` | 无 shadowing 冲突；活跃参数与 `SIGHUP` 完整继承；旧进程退出且端口释放后启动新实例 |
+| A4 | 切换后 `/proc/$PID/exe`、`systemctl show -p ExecStart` 继承核对、保留旧 `/assets/*` (`200`) / 缺失 chunk (`404`)、journal 预检及 `/api/stats` (`401`) / `/api/statsx` (`404`) 核对 | `PASS` | 新 `exe` SHA-256: `<new-exe-sha256>`；继承参数与 `SIGHUP` 重载通过；预检 0 错误；旧 chunk `200`、缺失 chunk `404`；`/api/stats`->`401`、`/api/statsx`->`404` |
+| A5 | 安全头校验 `check-download-headers.py` 与自动化生产冒烟 `scripts/prod-smoke/smoke.py`（见 §1.4） | `PASS` | `headers=18/18 PASS`；`smoke: PASS=<n>, WARN=<w>, FAIL=0, SKIP=<k>` |
 
 #### B. 上海解析节点（`dokitool-sh-pull.service`，未涉及时整表标 `SKIP`）
 | 步骤 | 检查内容（参见 `docs/RELEASE-RECEIPT.md` §2.2） | 结论 | 关键核对摘要（无敏感信息） |
 | --- | --- | --- | --- |
 | B1 | 切换前现场保存（状态、启动参数、旧 `exe`/drop-in SHA-256、内存基线） | `PASS` / `SKIP` | 旧 `exe` SHA-256: `<prev-sh-sha256>`；`pull` 模式运行正常 |
-| B2 | `shanghai-resolver` 产物 SHA-256 校验与落盘 | `PASS` / `SKIP` | 匹配 `release-manifest.json` |
+| B2 | `shanghai-resolver` 产物 SLSA 验签、SHA-256 校验与落盘 | `PASS` / `SKIP` | 匹配 `release-manifest.json` |
 | B3 | 切换重启、`/proc/$PID/exe` SHA-256 与 `pull` 通道就绪核对 | `PASS` / `SKIP` | 新 `exe` SHA-256: `<new-sh-sha256>`；长轮询已连接 |
-| B4 | 停启回退与恢复抽查（按发布单要求执行或 `SKIP`） | `PASS` / `SKIP` | 停机回退无 `500`，恢复后返回 `*.douyinvod.com` |
+| B4 | 停启回退与恢复抽查（按变更要求执行或 `SKIP`） | `PASS` / `SKIP` | 停机回退无 `500`，恢复后返回 `*.douyinvod.com` |
 | B5 | 切换 5 分钟后内存观察（`VmRSS` 与 `free -m`） | `PASS` / `SKIP` | `VmRSS=<n> MiB`，`free -m available=<n> MiB` |
 
 #### D. Mac 阶段二无头静默浏览器复测（按 §3 风险分档执行：`skip` / `lite` / `full`）
@@ -59,11 +60,13 @@
 ### 1.3 新增/变更配置 Drop-in（密钥已脱敏）与 SHA-256
 - Drop-in SHA-256 清单：
   - `/etc/systemd/system/dokitool-go.service.d/<NEW_DROPIN>.conf`: `<sha256>`
-- 新增非机密配置内容（如含机密值一律写 `<REDACTED>`；务必对照 A1 `systemctl show -p ExecStart` 原样保留线上全部既有运行参数，如 `-xhs-page-transport`、`-x-tombstone-fallback`、`-sh-resolver-mode` 等，切勿直接覆盖丢参）：
+- 新增非机密配置内容（如含机密值一律写 `<REDACTED>`；必须对照 A1 `systemctl show -p ExecStart,ExecReload` 原样保留线上全部既有运行参数，如 `-xhs-page-transport chrome131`、`-shared-browser-profile chrome131`、`-client-identity caddy`、`-x-tombstone-fallback=fxtwitter` 等，并清理任何已过期的实验 `ExecStart` drop-in）：
 ```ini
 [Service]
 ExecStart=
 ExecStart=<RELEASES_ROOT>/<TARGET_SHA>/bin/dokitool serve -listen 127.0.0.1:<LISTEN_PORT> -client-identity caddy <KEEP_EXISTING_FLAGS>
+ExecReload=
+ExecReload=/bin/kill -HUP $MAINPID
 ```
 
 ### 1.4 生产冒烟脚本输出（`scripts/prod-smoke/smoke.py`）
@@ -71,11 +74,16 @@ ExecStart=<RELEASES_ROOT>/<TARGET_SHA>/bin/dokitool serve -listen 127.0.0.1:<LIS
 
 ### 1.5 可直接执行的回滚命令
 ```bash
-# 日本主站回滚至上一稳定版本 <PREV_SHA>（参见 docs/DEPLOYMENT.md 与 ops/release/）
-# 1) 移除本次新增的高序号 ExecStart drop-in，daemon-reload 后确认生效定义恢复为 <PREV_SHA>
+# 方式一（推荐，已配置 /etc/dokitool/release.conf 时）:
+sudo ops/release/rollback.sh --release <PREV_RELEASE_TAG>
+# 或指定 40 位 SHA:
+# sudo ops/release/rollback.sh <PREV_SHA>
+
+# 方式二（手工原子回滚至上一稳定版本 <PREV_SHA>）:
+# 1) 移除本次新增的高序号 ExecStart drop-in（或恢复旧 drop-in），daemon-reload 后确认生效定义恢复为 <PREV_SHA>
 sudo rm -f /etc/systemd/system/dokitool-go.service.d/<NEW_DROPIN>.conf
 sudo systemctl daemon-reload
-systemctl show dokitool-go.service -p ExecStart,DropInPaths
+systemctl show dokitool-go.service -p ExecStart,ExecReload,DropInPaths
 # 2) 停机排空，确认本地监听端口释放后重新启动，并核对运行二进制 SHA-256 与 version
 sudo systemctl stop dokitool-go.service
 ! ss -tln | awk -v port=":<LISTEN_PORT>$" '$4 ~ port {found=1} END {exit !found}'
@@ -83,7 +91,7 @@ sudo systemctl start dokitool-go.service
 PID="$(systemctl show -p MainPID --value dokitool-go.service)"
 sudo sha256sum "/proc/${PID}/exe"
 "<RELEASES_ROOT>/<PREV_SHA>/bin/dokitool" version
-# 3) 若涉及静态前端回退（如切换期间已有浏览器加载过失败版本首页，可先不覆盖保留其新增哈希 chunk）：
+# 3) 若涉及静态前端回退（先不覆盖保留失败版本的新增哈希 chunk，避免已打开页面 404）：
 #    cp -n "<RELEASES_ROOT>/<FAILED_SHA>/frontend/dist/assets/"* "<RELEASES_ROOT>/<PREV_SHA>/frontend/dist/assets/"
 ln -sfn "<RELEASES_ROOT>/<PREV_SHA>/frontend/dist" "<FRONTEND_SYMLINK>.tmp"
 mv -T "<FRONTEND_SYMLINK>.tmp" "<FRONTEND_SYMLINK>"
@@ -100,15 +108,15 @@ mv -T "<FRONTEND_SYMLINK>.tmp" "<FRONTEND_SYMLINK>"
 以下命令统一使用占位符（如 `<RELEASES_ROOT>`、`<TARGET_SHA>`、`<PREV_SHA>`、`<FRONTEND_SYMLINK>`、`<LISTEN_PORT>`、`$PID`），在各自目标主机本地终端执行，不在文档或回执中记录任何主机地址与密钥明文。
 
 > [!WARNING]
-> **systemd Drop-in 字典序与 Caddy `@api` 路径白名单规则**
-> 1. **Drop-in 字典序**：systemd 按 ASCII 字典序依次加载 `/etc/systemd/system/<unit>.service.d/*.conf`，同名指令由**排在最后**的文件生效。`100-binary.conf` 的字典序排在 `99-binary.conf` **之前**（`'1' < '9'`），会被 `99-binary.conf` 覆盖而不生效！当目录内已存在 `99-*.conf` 时，新增覆盖片段必须使用字母前缀（如 `a01-binary.conf`、`a02-owner.conf`），并在 `daemon-reload` 后先用 `systemctl show -p ExecStart,DropInPaths` 确认最终生效值。
+> **systemd Drop-in 字典序、覆盖守卫与 Caddy `@api` 路径白名单规则**
+> 1. **Drop-in 字典序与配置继承**：systemd 按 ASCII 字节序依次加载 `/etc/systemd/system/<unit>.service.d/*.conf`，同名指令由**排在最后**的文件生效（`'1' < '9' < 'a' < 'z'`）。例如 `90-release-exec.conf` 或 `a32-binary.conf` 均排在 `a33-transport-exp.conf` **之前**，会被 `a33-transport-exp.conf` 静默覆盖而不生效！切换前必须检查目录内所有含 `ExecStart=` 的 drop-in，完整继承活跃运行参数（如 `-xhs-page-transport chrome131`、`-shared-browser-profile chrome131`、`ExecReload`），并在 `daemon-reload` 后先用 `systemctl show -p ExecStart,ExecReload,DropInPaths` 确认最终生效值。使用 `ops/release/deploy.sh` 时，任何高序号 `ExecStart=` 冲突都会自动触发 Fail-Closed 拦截。
 > 2. **Caddy `@api` 路径白名单**：线上 `/etc/caddy/snap.caddy` 对后端路由采用显式 `@api path ...` 白名单，未列入白名单的 `/api/*` 路径会被 Caddy 直接返回 `404`。**凡是新增 `/api/*` 接口路径的发布，必须同步备份并更新 `/etc/caddy/snap.caddy` 的 `@api` 列表**，校验通过后再重载 Caddy。
 
 ### 2.1 日本主站（`dokitool-go.service` + Caddy + 静态目录）
 
 #### A1. 切换前现场保存
 ```bash
-systemctl show dokitool-go.service -p ActiveState,SubState,MainPID,ExecStart,FragmentPath,DropInPaths
+systemctl show dokitool-go.service -p ActiveState,SubState,MainPID,ExecStart,ExecReload,FragmentPath,DropInPaths
 PID="$(systemctl show -p MainPID --value dokitool-go.service)"
 sudo sha256sum "/proc/${PID}/exe"
 sudo tr '\0' ' ' < "/proc/${PID}/cmdline"; echo
@@ -121,7 +129,7 @@ ss -tln | awk -v port=":<LISTEN_PORT>$" '$4 ~ port {print $1, $4}'
 
 #### A2–A3. 产物校验、Caddy 白名单核对、追加哈希静态资源与原子切换
 ```bash
-# 1) 对照 release-manifest.json 校验新版本不可变目录二进制与前端产物 SHA-256，并核对 version / catalog
+# 1) 对照 SLSA 验签通过的 release-manifest.json 校验不可变目录二进制与前端产物 SHA-256，并核对 version / catalog
 sha256sum "<RELEASES_ROOT>/<TARGET_SHA>/bin/dokitool"
 "<RELEASES_ROOT>/<TARGET_SHA>/bin/dokitool" version
 "<RELEASES_ROOT>/<TARGET_SHA>/bin/dokitool" catalog >/dev/null
@@ -130,15 +138,15 @@ sha256sum "<RELEASES_ROOT>/<TARGET_SHA>/bin/dokitool"
 #    sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
 #    sudo sha256sum /etc/caddy/snap.caddy
 
-# 3) 若本次包含前端变更：确认 npm run build 产出的 index.html、downloads/*、helper/extension-version.json、helper/dokitool-chrome-extension.zip 摘要与清单一致；
+# 3) 若本次包含前端变更：确认解包后的 frontend/dist 全部文件匹配 manifest.frontend_dist_files；
 #    将上一活动版本的 /assets/* 带哈希 chunk 不覆盖并入新版本目录（防止已打开旧页面的浏览器按需懒加载旧 chunk 时遇到 404），随后原子替换静态软链：
 cp -n "<RELEASES_ROOT>/<PREV_SHA>/frontend/dist/assets/"* "<RELEASES_ROOT>/<TARGET_SHA>/frontend/dist/assets/"
 ln -sfn "<RELEASES_ROOT>/<TARGET_SHA>/frontend/dist" "<FRONTEND_SYMLINK>.tmp"
 mv -T "<FRONTEND_SYMLINK>.tmp" "<FRONTEND_SYMLINK>"
 
-# 4) 写入新 drop-in（注意字母前缀字典序如 a01-binary.conf，并完整保留 A1 中的既有运行参数），daemon-reload 后先核对生效的 ExecStart
+# 4) 核对无高字典序 ExecStart= 冲突，写入新 drop-in（完整继承 A1 运行参数与 ExecReload），daemon-reload 后确认生效 ExecStart
 sudo systemctl daemon-reload
-systemctl show dokitool-go.service -p ExecStart,DropInPaths
+systemctl show dokitool-go.service -p ExecStart,ExecReload,DropInPaths
 
 # 5) 停机排空并确认旧进程退出、本地监听端口完全释放后再启动新实例
 sudo systemctl stop dokitool-go.service
@@ -148,7 +156,7 @@ sudo systemctl start dokitool-go.service
 
 #### A4. 切换后核对（含保留旧 chunk 与不读取令牌前提下的网关/鉴权边界校验）
 ```bash
-systemctl show dokitool-go.service -p ActiveState,SubState,MainPID,ExecStart,DropInPaths
+systemctl show dokitool-go.service -p ActiveState,SubState,MainPID,ExecStart,ExecReload,DropInPaths
 PID="$(systemctl show -p MainPID --value dokitool-go.service)"
 sudo sha256sum "/proc/${PID}/exe"
 "<RELEASES_ROOT>/<TARGET_SHA>/bin/dokitool" version
@@ -171,8 +179,8 @@ curl -sS -o /dev/null -w "stats_no_auth=%{http_code}\n" "https://snap.dokitool.c
 curl -sS -o /dev/null -w "unlisted_api=%{http_code}\n" "https://snap.dokitool.com/api/statsx"
 ```
 
-#### A5. 运行生产冒烟脚本（在本地机器执行）
-默认开启前端哈希（传 `--manifest` 时）、平台列表、缓存、X 快路径、抖音国内源、直连标记、15 平台回归与接口边界 `api_boundary`（在全部解析检查之后自动核对无头 `GET /api/stats?schema_version=1.0` -> `401` JSON 与随机未白名单 `GET /api/<random>` -> `404` JSON）：
+#### A5. 运行生产冒烟脚本（在本地或部署控制端执行）
+默认开启前端哈希（传 `--manifest` 时）、平台列表、缓存、X 快路径、抖音国内源、直连标记、16 核心平台回归与接口边界 `api_boundary`（在全部解析检查之后自动核对无头 `GET /api/stats?schema_version=1.0` -> `401` JSON 与随机未白名单 `GET /api/<random>` -> `404` JSON）：
 ```bash
 python3 scripts/prod-smoke/smoke.py \
   --base-url https://snap.dokitool.com \
@@ -212,7 +220,7 @@ PID="$(systemctl show -p MainPID --value dokitool-sh-pull.service)"
 sudo sha256sum "/proc/${PID}/exe"
 sudo tr '\0' ' ' < "/proc/${PID}/cmdline"; echo
 
-# B4（按发布单要求选做）: 停启回退演练
+# B4（按变更要求选做）: 停启回退演练
 #   1) sudo systemctl stop dokitool-sh-pull.service -> 验证主站抖音解析优雅降级（无 500）
 #   2) sudo systemctl start dokitool-sh-pull.service -> 间隔 >= 10s 运行:
 #      python3 scripts/prod-smoke/smoke.py --only douyin_domestic
@@ -251,13 +259,13 @@ sudo sha256sum "/proc/${PID}/exe"
 1. **强制无头静默与零残留**：工具固定携带 `--headless=new --no-first-run --no-default-browser-check --use-mock-keychain --password-store=basic`，使用独立临时 `--user-data-dir`，POSIX 平台通过 `--remote-debugging-pipe` 私有 FD 管道（零本机 TCP 端口暴露）控制 CDP，仅在 Chrome 不支持 `--load-extension` 时按需附带 `--enable-unsafe-extension-debugging`；严禁弹出前台窗口或抢占焦点，`finally` 与信号处理分支强制销毁全部拉起的 Chrome 进程树、关闭所有非保活 HTTP 句柄与临时目录，并在退出前核验 `RESIDUAL_CHROME=0`。
 2. **零本机硬编码与凭据禁令**：自动按 `DOKITOOL_CHROME_BIN` → Playwright 缓存最新 `Google Chrome for Testing` → 系统 Chrome/Chromium 探测浏览器，按 `--proxy` / `HTTPS_PROXY` / `HTTP_PROXY`（遵守 `NO_PROXY` 且回环直连）自动适配网络；拒绝 `--base-url` 或代理 URL 携带任何凭据；默认只读不修改 Git 跟踪文件、不执行 GitHub 写操作。
 3. **可选本地扩展原子同步（Fail-Closed）**：`--sync-local-extension <dir>` 强制要求同时传入 `--manifest <release-manifest.json>`（严格校验 ZIP 的 SHA-256 与 `size_bytes`），仅在目标路径**未被 Git 跟踪**、版本号单调不降级且**全部无头 Chrome 检查通过之后**才以 `{ flag: "wx" }` 原子解压同步。
-4. **运行态元数据与 Fail-Closed 输出脱敏**：常规模式同步校验 `/helper/extension-version.json`（`http_extension_version_json`）并与线上 ZIP 版本及 `sha256` 交叉一致；写入 `--json-out` / `--md-out` 或打印 stdout 前自动拦截任何完整 `http(s)://`/`ws(s)://` URL、IPv4/IPv6、`xsec_token`/`owner_token`/`Bearer`、`ticket=`/`sign=`/`sig=`、查询串、`/api/media/` 路径及 `/Users/`、`/home/`、`C:\Users\` 等本机路径，命中即非零退出。
+4. **运行态元数据与 Fail-Closed 输出脱敏**：常规模式同步校验 `/helper/extension-version.json`（`http_extension_version_json`）并与线上 ZIP 版本及 `sha256` 交叉一致；写入 `--json-out` / `--md-out` 或打印 stdout 前自动拦截任何完整 `http(s)://`/`ws(s)://` URL、IPv4/IPv6、`xsec_token`/`owner_token`/`Bearer`、`ticket=`/`sign=`/`sig=`、查询串、`/api/media/` 路径及本机家目录路径，命中即非零退出。
 
 ### 3.3 三级风险分档（`skip` / `lite` / `full`）
 
 | 风险分档 | 触发条件 | 执行动作与预期耗时 |
 | --- | --- | --- |
-| **`skip`** | 纯后端 Go / 运行时配置 / `yt-dlp` 升级 / 运维脚本发布，且 `frontend-dist.tar.gz`、`dokitool-chrome-extension.zip` 与 `snap.caddy` 与当前线上版本 **`0 diff`（字节级一致）** | **免跑浏览器**；在发布单评论核对阶段一回执、记录前端与 Caddy `0 diff` 证据即可收口关单 |
+| **`skip`** | 纯后端 Go / 运行时配置 / `yt-dlp` 升级 / 运维脚本发布，且 `frontend-dist.tar.gz`、`dokitool-chrome-extension.zip` 与 `snap.caddy` 与当前线上版本 **`0 diff`（字节级一致）** | **免跑浏览器**；在私有运维台账核对阶段一回执、记录前端与 Caddy `0 diff` 证据即可收口 |
 | **`lite`**（默认） | 日常前端页面/样式、`/monitor`、Caddy 安全头/CSP/预压缩或下载 SW 改动（未改动下载合流内核、扩展通信协议或核心解析交互） | 并行执行：① 扩展 ZIP 与安全头/预压缩/真 `404` 核验（已过阶段一时可加 `--skip-http-checks`）；② 纯网页无头 Chrome（`/` 水合 + SW iframe `ping` + `/monitor` 桌面/`390×844` 零溢出）；③ 零修改官方扩展无头 Chrome（`WEB_EXT_PING` + 无「有新版」 + 零油猴 + `0` 报错）。总耗时约 **10–15s** |
 | **`full`** | 改动下载调度、Mediabunny 合流、Chrome 扩展源码/协议、YouTube 免油猴链路或前端解析结果交互 | 在 `lite` 全部检查基础上追加真实解析抽测（国内 B 站 + 强制间隔 `>= 8.5s` 后的海外 YouTube 零油猴链路），校验扩展连接徽标、主下载按钮与 `0` CSP/报错；改动合流或文件名逻辑时追加 `--with-mux-save` 实测 Mediabunny 双轨落盘与非 36 位 UUID 文件名 |
 
@@ -291,7 +299,7 @@ node scripts/prod-smoke/stage2_browser.mjs \
   --json-out "<WORK_DIR>/stage2-report.json"
 ```
 
-### 3.5 最小阶段二回执模板（由 `--md-out` 自动生成，可直接 `gh issue comment`）
+### 3.5 最小阶段二回执模板（由 `--md-out` 自动生成，归档至私有运维台账）
 
 ````markdown
 ## 发布回执（阶段二：无头静默浏览器复测） — `<RELEASE_TAG>` (`<SHORT_SHA>`)
@@ -303,10 +311,10 @@ node scripts/prod-smoke/stage2_browser.mjs \
 
 | 检查项 (`id`) | 分组 (`group`) | 结论 (`status`) | 耗时 (ms) | 媒体域名 (`media_hostnames`) | 关键核对摘要 (`note`) |
 | --- | --- | --- | ---: | --- | --- |
-| `artifact_extension_zip` | `artifact_verify` | **PASS** | 320 | - | `size=<N>B, sha256[:12]=<hex>, files=13, v4.5.2, id=ihamkldlkdibleacagiejklpfofapkpo, manifestMatch=true, zeroContentScripts=true, zeroCookies=true` |
-| `http_extension_version_json` | `http_security` | **PASS** | 90 | - | `version=4.5.2, id=ihamkldlkdibleacagiejklpfofapkpo, sha256Match=true, cacheControl=no-store` |
+| `artifact_extension_zip` | `artifact_verify` | **PASS** | 320 | - | `size=<N>B, sha256[:12]=<hex>, files=13, v0.1.0, id=ihamkldlkdibleacagiejklpfofapkpo, manifestMatch=true, zeroContentScripts=true, zeroCookies=true` |
+| `http_extension_version_json` | `http_security` | **PASS** | 90 | - | `version=0.1.0, id=ihamkldlkdibleacagiejklpfofapkpo, sha256Match=true, cacheControl=no-store` |
 | `web_home_hydration` | `pure_web_chrome` | **PASS** | 450 | - | `hydrated=true, themeBootstrap=true, colorScheme=light, csp=0, consoleErr=0, pageErr=0` |
 | `web_sw_bridge` | `pure_web_chrome` | **PASS** | 120 | - | `scope=/downloads/, bridgeControlled=true, workerBuild=<BUILD>, admission=true` |
 | `web_monitor_responsive` | `pure_web_chrome` | **PASS** | 280 | - | `desktop(1440x900) overflow=0px, mobile(390x844) overflow=0px, csp=0, consoleErr=0, pageErr=0` |
-| `ext_bridge_handshake` | `official_extension_chrome` | **PASS** | 680 | - | `WEB_EXT_PING ok (v4.5.2, id=ihamkldlkdibleacagiejklpfofapkpo, caps=dash_mux,direct_download,youtube_parse,youtube_mux), noUpdateNotice=true, ytHelperGlobal=false, csp=0, consoleErr=0, pageErr=0` |
+| `ext_bridge_handshake` | `official_extension_chrome` | **PASS** | 680 | - | `WEB_EXT_PING ok (v0.1.0, id=ihamkldlkdibleacagiejklpfofapkpo, caps=dash_mux,direct_download,youtube_parse,youtube_mux,tiktok_parse), noUpdateNotice=true, ytHelperGlobal=false, csp=0, consoleErr=0, pageErr=0` |
 ````

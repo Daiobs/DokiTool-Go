@@ -109,12 +109,21 @@ REPO_ONLY_EXACT_PATHS = frozenset(
         "README.md",
         "LICENSE",
         "NOTICE",
+        "SECURITY.md",
+        "CHANGELOG.md",
         "UPSTREAM.json",
         ".gitattributes",
         ".github/upstream-watch-baseline.json",
+        ".github/PULL_REQUEST_TEMPLATE.md",
         "ops/examples/api-keys.example.json",
         "examples/agent_batch_download.py",
     }
+)
+REPO_ONLY_PREFIXES = (
+    ".github/ISSUE_TEMPLATE/",
+    "scripts/",
+    "docs/",
+    "tools/dokitool-agent/",
 )
 
 
@@ -213,7 +222,7 @@ def classify_paths(paths: Iterable[str]) -> Classification:
             add_reason("frontend")
             continue
 
-        if path in REPO_ONLY_EXACT_PATHS or path.startswith(("scripts/", "docs/", "tools/dokitool-agent/")):
+        if path in REPO_ONLY_EXACT_PATHS or path.startswith(REPO_ONLY_PREFIXES):
             add_reason("repo-only")
             continue
 

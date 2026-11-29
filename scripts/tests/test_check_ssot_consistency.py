@@ -38,14 +38,14 @@ def _create_valid_repo(repo: Path) -> None:
     ext_id = "ihamkldlkdibleacagiejklpfofapkpo"
     _write(
         repo / "frontend/src/core/extensionReleaseMeta.json",
-        json.dumps({"version": "4.5.0", "extensionId": ext_id}, indent=2) + "\n",
+        json.dumps({"version": "0.1.0", "extensionId": ext_id}, indent=2) + "\n",
     )
     _write(
         repo / "frontend/package.json",
         json.dumps(
             {
                 "name": "dokitool-web",
-                "version": "4.5.0",
+                "version": "0.1.0",
                 "dependencies": {
                     "@fortawesome/fontawesome-free": "6.7.2",
                     "mediabunny": "1.65.2",
@@ -61,21 +61,25 @@ def _create_valid_repo(repo: Path) -> None:
         json.dumps(
             {
                 "name": "dokitool-web",
-                "version": "4.5.0",
+                "version": "0.1.0",
                 "lockfileVersion": 3,
-                "packages": {"": {"name": "dokitool-web", "version": "4.5.0"}},
+                "packages": {"": {"name": "dokitool-web", "version": "0.1.0"}},
             },
             indent=2,
         )
         + "\n",
     )
-    _write(repo / "frontend/public/llms.txt", "# DokiTool\nChrome MV3 Extension v4.5.0\n")
+    _write(repo / "frontend/public/llms.txt", "# DokiTool\nChrome MV3 Extension v0.1.0\n")
     _write(
         repo / "README.md",
-        "# DokiTool\nGo 1.27.4 | Chrome MV3 v4.5.0 | Mediabunny 1.65.2\n",
+        "# DokiTool\nGo 1.27.4 | Chrome MV3 v0.1.0 | Mediabunny 1.65.2\n",
     )
-    _write(repo / "docs/EXTENSION.md", "# Extension v4.5.0\n")
-    _write(repo / "docs/RELEASE-RECEIPT.md", f"# Receipt v4.5.0 id={ext_id}\n")
+    _write(repo / "SECURITY.md", "# Security Policy\n")
+    _write(repo / "CHANGELOG.md", "# Changelog\n\n## [0.1.0]\n")
+    _write(repo / ".github/PULL_REQUEST_TEMPLATE.md", "## Summary\n")
+    _write(repo / ".github/ISSUE_TEMPLATE/bug_report.yml", "name: Bug report\n")
+    _write(repo / "docs/EXTENSION.md", "# Extension v0.1.0\n")
+    _write(repo / "docs/RELEASE-RECEIPT.md", f"# Receipt v0.1.0 id={ext_id}\n")
     _write(
         repo / "NOTICE",
         "Mediabunny 1.65.2 https://github.com/Vanilagy/mediabunny/tree/v1.65.2\n",
@@ -88,16 +92,17 @@ def _create_valid_repo(repo: Path) -> None:
         repo / "backend/go.mod",
         "module example.com/dokitool/backend\n\ngo 1.27.0\n\ntoolchain go1.27.4\n",
     )
-    # Enrich release-build.yml fixture with required Go/CGO/ref guards
+    # Enrich release-build.yml fixture with required Go/CGO/ref/ancestor guards
     rel_wf = repo / ".github/workflows/release-build.yml"
     rel_wf.write_text(
         rel_wf.read_text(encoding="utf-8")
         + "    if: github.repository == 'Daiobs/DokiTool-Go' && github.ref == 'refs/heads/main'\n"
+        + "          git merge-base --is-ancestor \"$TARGET_SHA\" refs/remotes/origin/main\n"
         + "          go-version-file: backend/go.mod\n"
         + "          CGO_ENABLED: '0'\n",
         encoding="utf-8",
     )
-    _write(repo / "tools/dokitool-agent/security.py", 'AGENT_VERSION = "1.0.0"\n')
+    _write(repo / "tools/dokitool-agent/security.py", 'AGENT_VERSION = "0.1.0"\n')
     _write(repo / "tools/dokitool-agent/dokitool_agent.py", "from security import AGENT_VERSION\n__version__ = AGENT_VERSION\n")
     _write(repo / "tools/dokitool-agent/mcp_server.py", 'from security import AGENT_VERSION\nINFO = {"version": AGENT_VERSION}\n')
     _write(
@@ -138,11 +143,11 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
             self.assertTrue(report["passed"], msg=report["violations"])
             self.assertEqual(report["checks"], 7)
             self.assertEqual(report["summary"]["core_platforms"], 3)
-            self.assertEqual(report["summary"]["extension_version"], "4.5.0")
+            self.assertEqual(report["summary"]["extension_version"], "0.1.0")
             self.assertEqual(report["summary"]["mediabunny_version"], "1.65.2")
             self.assertEqual(report["summary"]["go_toolchain"], "1.27.4")
             self.assertEqual(report["summary"]["runtime_lock_files"], 6)
-            self.assertEqual(report["summary"]["agent_version"], "1.0.0")
+            self.assertEqual(report["summary"]["agent_version"], "0.1.0")
 
             proc = subprocess.run(
                 [sys.executable, "-B", str(SCRIPT_PATH), "--root", str(repo)],
@@ -158,7 +163,7 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
             (
                 "package-json-version-drift",
                 "frontend/package.json",
-                lambda s: s.replace('"4.5.0"', '"4.4.1"'),
+                lambda s: s.replace('"0.1.0"', '"0.0.9"'),
                 "[ext-ssot]",
             ),
             (
@@ -180,6 +185,12 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
                 "[go-ssot]",
             ),
             (
+                "release-build-auto-push-main-drift",
+                ".github/workflows/release-build.yml",
+                lambda s: "on:\n  push:\n    branches: [main]\n" + s,
+                "[go-ssot]",
+            ),
+            (
                 "upstream-canary-deno-drift",
                 ".github/workflows/upstream-canary.yml",
                 lambda s: s.replace("/download/v2.9.8/", "/download/v2.9.7/"),
@@ -188,13 +199,25 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
             (
                 "hardcoded-mcp-version",
                 "tools/dokitool-agent/mcp_server.py",
-                lambda s: s.replace("AGENT_VERSION", '"1.0.0"'),
+                lambda s: s.replace("AGENT_VERSION", '"0.1.0"'),
+                "[agent-ssot]",
+            ),
+            (
+                "agent-version-product-drift",
+                "tools/dokitool-agent/security.py",
+                lambda s: s.replace('"0.1.0"', '"1.0.0"'),
                 "[agent-ssot]",
             ),
             (
                 "docs-home-path-leak",
                 "docs/EXTENSION.md",
                 lambda s: s + "\nSee /Users/alice/dev/repo for details\n",
+                "[docs-desensitize]",
+            ),
+            (
+                "issue-template-path-leak",
+                ".github/ISSUE_TEMPLATE/bug_report.yml",
+                lambda s: s + "\n# /Users/alice/secret\n",
                 "[docs-desensitize]",
             ),
             (

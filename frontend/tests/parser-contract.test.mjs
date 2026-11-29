@@ -583,7 +583,7 @@ test('P2: connected outdated extension (v4.1.0 without youtube_parse) sets outda
       showToast: () => {},
       pingExtension: async () => ({
         connected: true,
-        version: '4.1.0',
+        version: '0.0.9',
         extensionId: 'ihamkldlkdibleacagiejklpfofapkpo',
         capabilities: ['dash_mux', 'direct_download'],
       }),
@@ -594,12 +594,12 @@ test('P2: connected outdated extension (v4.1.0 without youtube_parse) sets outda
     const zhHelper = zhStore.resultData?.extra?.youtube_helper;
     assert.equal(zhHelper?.status, 'outdated');
     assert.equal(zhHelper?.provider, 'extension');
-    assert.equal(zhHelper?.version, '4.1.0');
-    assert.equal(zhHelper?.extensionVersion, '4.1.0');
-    assert.equal(zhHelper?.min_version, '4.3.0');
+    assert.equal(zhHelper?.version, '0.0.9');
+    assert.equal(zhHelper?.extensionVersion, '0.0.9');
+    assert.equal(zhHelper?.min_version, '0.1.0');
     assert.equal(
       zhHelper?.message,
-      '检测到已连接的扩展版本（v4.1.0）较低，升级至 v4.3.0+ 即可解析下载 YouTube',
+      '检测到已连接的扩展版本（v0.0.9）较低，升级至 v0.1.0+ 即可解析下载 YouTube',
     );
     assert.doesNotMatch(JSON.stringify(zhStore.resultData), /googlevideo\.com/);
 
@@ -616,7 +616,7 @@ test('P2: connected outdated extension (v4.1.0 without youtube_parse) sets outda
       showToast: () => {},
       pingExtension: async () => ({
         connected: true,
-        version: '4.1.0',
+        version: '0.0.9',
         extensionId: 'ihamkldlkdibleacagiejklpfofapkpo',
         capabilities: ['dash_mux', 'direct_download'],
       }),
@@ -626,7 +626,7 @@ test('P2: connected outdated extension (v4.1.0 without youtube_parse) sets outda
     const enHelper = enStore.resultData?.extra?.youtube_helper;
     assert.equal(enHelper?.status, 'outdated');
     assert.equal(enHelper?.provider, 'extension');
-    assert.match(enHelper?.message || '', /v4\.1\.0.*v4\.3\.0\+/);
+    assert.match(enHelper?.message || '', /v0\.0\.9.*v0\.1\.0\+/);
     assert.equal(
       outdatedParseCalls,
       0,

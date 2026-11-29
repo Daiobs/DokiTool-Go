@@ -1,0 +1,66 @@
+name: Bug report
+description: Report a reproducible parsing, download, extension, or API bug
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Public Repository Redaction Notice**
+        > Do **NOT** paste Bearer tokens, API keys, cookies, signed CDN URLs (with query parameters or `xsec_token`/`ticket`/`sig`), server IP addresses, SSH hostnames, or local workstation home paths.
+        > For security vulnerabilities, please follow [SECURITY.md](https://github.com/Daiobs/DokiTool-Go/blob/main/SECURITY.md) instead of opening a public issue.
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Affected Surface
+      options:
+        - Web SPA (https://snap.dokitool.com)
+        - Chrome MV3 Extension
+        - Agent CLI / Stdio MCP (tools/dokitool-agent)
+        - Go Backend API (/api/*)
+        - Monitor Dashboard (/monitor)
+        - Ops / Smoke / CI Tooling
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version / Release Tag
+      placeholder: e.g. v0.1.0 (or Extension v0.1.0, Chrome 149)
+    validations:
+      required: true
+
+  - type: input
+    id: platform
+    attributes:
+      label: Target Media Platform (if applicable)
+      placeholder: e.g. douyin, bilibili, youtube, tiktok, soundcloud, etc.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened?
+      description: Describe the observed behavior, HTTP status / unified error code (e.g. UPSTREAM_BLOCKED, INVALID_INPUT), and expected behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction Steps
+      description: Provide sanitized steps and a public, non-private example link (strip personal tokens or signed parameters).
+      placeholder: |
+        1. Open ...
+        2. Paste public URL ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: redaction_confirm
+    attributes:
+      label: Privacy & Redaction Checklist
+      options:
+        - label: I have removed all tokens, cookies, signed media URLs, server IPs, and local paths from this report.
+          required: true

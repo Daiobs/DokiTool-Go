@@ -1,64 +1,83 @@
 # 生产发布、静态缓存与本地验证
 
-本文档说明当前线上 Go + 静态前端站点的生产发布标准流程、Caddy 静态与流式转发要求，以及本地验证方法。所有启动参数与环境变量定义见 [CONFIGURATION.md](CONFIGURATION.md)，PHP 时期与早期迁移部署归档见 [HISTORY.md](HISTORY.md)（完整旧迁移手册封存于永久标签 `archive/php-oracle-final`）。
+本文档说明当前线上 Go + 静态前端站点的生产发布标准流程、生产配置继承规范、Caddy 静态与流式转发要求，以及本地验证方法。所有启动参数与环境变量定义见 [CONFIGURATION.md](CONFIGURATION.md)，PHP 时期与早期迁移部署归档见 [HISTORY.md](HISTORY.md)（完整旧迁移手册封存于永久标签 `archive/php-oracle-final`）。
 
-> **公开仓库安全声明**：本文档及 `ops/examples/` 仅描述通用架构与流程规范，不包含任何服务器地址、主机名、远程连接细节、入站限制规则或生产密钥。仓库代码合入 `main` 不会自动触发线上变更。
+> **公开仓库安全声明**：本文档及 `ops/examples/` 仅描述通用架构与流程规范，不包含任何服务器地址、主机名、远程连接细节、入站限制规则或生产密钥。仓库代码合入 `main` 不会自动触发线上变更，也不会在每次合入时自动签发 GitHub Release。
 
 ---
 
-## 一、生产发布标准流程
+## 一、生产发布标准流程（SLSA v1 正式发行 + 清单驱动）
 
-线上严禁任何自动跟随 `main` 分支的轮询或 Webhook，也严禁在正在对外提供服务的目录上原地编译覆盖。所有生产环境变更一律遵循以下受控闭环：
+线上严禁任何自动跟随 `main` 分支的轮询或 Webhook，也严禁在正在对外提供服务的目录上原地编译覆盖。正式代码仓不再使用公开 GitHub Issue 充当生产部署单或张贴主机运行时回执；所有生产环境变更一律遵循以下受控闭环：
 
-**发布 Issue → 只读预检 → 服务器干净构建 → 清单对齐核验 → 追加静态资源 → systemd drop-in 与软链原子切换 → 冒烟门禁 → 回执归档 → 线上复测**。
+**PR 合入 `main`（CI 全绿） → 显式签发 SLSA 签名 Release → 自动化变更面判定 → 宿主机只读预检 → 产物 SLSA 验签与不可变落盘 → 保留既有启动参数与 drop-in 优先级原子切换 → 冒烟与阶段二复测 → 私有运维台账归档**。
 
-### 1. 发布 Issue 与只读预检
+### 1. 显式签发不可变 GitHub Release（唯一可信构建源）
 
-1. 新建专用**发布 Issue**，写明目标完整 40 位提交 SHA、包含的已合并 PR、是否涉及配置或辅助服务变更（**新增接口路径时必须同时修改 Caddy 白名单**）、冒烟检查项以及回退预案。
-2. 确认目标提交在 GitHub Actions 的代码门禁与发布构建工作流（`.github/workflows/release-build.yml`）均已通过，取得对应的 `release-manifest.json` 清单摘要。
-3. 在目标环境执行只读预检：记录当前生效的 `dokitool-go.service` `ExecStart` 与 drop-in 列表、当前静态目录软链指向的目标版本目录，以及磁盘可用空间。
+1. 日常开发通过 `Feature Branch -> PR -> main` 仅运行 CI（`.github/workflows/ci.yml`），**不再自动产出中间 `build-*` Pre-release**。
+2. 当需要对外发版或推送生产候选时，维护者在 `refs/heads/main` 显式触发 `.github/workflows/release-build.yml`：
+   - **正式版（`Latest` Release）**：`gh workflow run release-build.yml --ref main -f release_tag=vX.Y.Z`（例如 `v0.1.0`；工作流强校验 `X.Y.Z` 与全仓 SSOT 产品版本完全一致，且目标 Tag/Release 尚不存在）。
+   - **按需候选版（Pre-release）**：`gh workflow run release-build.yml --ref main -f release_tag=vX.Y.Z-rc.1`（或 `build-<7hex>`，可选 `-f sha=<40hex>`）。
+3. 工作流严格限定在 `Daiobs/DokiTool-Go` 的 `refs/heads/main` 上运行，以 `CGO_ENABLED=0` + `backend/go.mod` 锁定 Go 工具链与确定性前端打包构建 5 项不可变产物（`dokitool`、`shanghai-resolver`、`frontend-dist.tar.gz`、`dokitool-chrome-extension.zip`、`release-manifest.json`），全部生成 **SLSA v1 Build Provenance 证明**（`--signer-workflow Daiobs/DokiTool-Go/.github/workflows/release-build.yml --source-ref refs/heads/main`）。
 
-### 2. 服务器干净目录构建
+### 2. 跨端唯一事实源与自动化变更面判定
 
-在与线上运行目录隔离的干净源码检出目录执行确定性构建：
+跨端部署（阶段一宿主机部署与阶段二 Mac 无头浏览器复测）统一以 **经 SLSA v1 验签的 `release-manifest.json`** 为唯一事实源，彻底淘汰从自然语言 Markdown 表格人工搬运或正则解析哈希的做法：
 
-1. **精确检出源码树**：执行 `git fetch` 并 `git checkout --detach <40位目标SHA>`，强校验 `git rev-parse HEAD` 与 `git rev-parse HEAD^{tree}` 与目标提交完全一致，且工作区无未跟踪或修改文件。
-2. **后端编译**：使用 `backend/go.mod` 锁定的 Go `1.27.4`（`GOTOOLCHAIN=local`），以 `CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=<40位目标SHA>"` 构建 `./cmd/dokitool`（涉及上海解析端变更时同步构建 `./cmd/shanghai-resolver`），并执行 `<binary> version` 核对输出版本一致。
-3. **前端编译**：在 `frontend/` 执行 `npm ci --ignore-scripts` 与同源模式 `npm run build`（勿单独运行 `vite build`，完整 `npm run build` 会同时产出客户端资源、预渲染首页 HTML 及 SEO 静态文件）。
+1. 拉取并验签 `release-manifest.json` 及目标产物（所有 5 项产物在解包或执行前必须通过 `gh attestation verify` 与 `release-manifest.json` 的 SHA-256 / 字节数双重核验）。
+2. 使用纯标准库工具 [`scripts/release-change-surface.py`](../scripts/release-change-surface.py) 比较现网运行 `running_sha` 与目标 `manifest.source_sha`（可选附加 `--prev-manifest` 做前端与扩展 ZIP 字节级 0-diff 对账），确定性生成变更面 JSON：
+   ```bash
+   python3 -B scripts/release-change-surface.py \
+     --from-sha <running_sha> \
+     --manifest <WORK_DIR>/release-manifest.json \
+     --prev-manifest <WORK_DIR>/prev-release-manifest.json
+   ```
+   - `tokyo_backend`：是否更新东京主站 `dokitool` 二进制；
+   - `shanghai_node_upgrade`：`required`（触及 `backend/cmd/shanghai-resolver/` 或上海 worker/server 协议文件） / `advisory`（仅触及共享 Go 包，**默认维持上海节点 `SKIP`**，除非明确授权升级） / `skip`；
+   - `frontend_static` / `extension_zip` / `caddy_config` / `patrol_scripts` / `patrol_systemd_units` / `runtime_pins`；
+   - `stage2_browser_profile`：`skip` / `lite` / `full`（与 [RELEASE-RECEIPT.md](RELEASE-RECEIPT.md) §3.3 严格对齐）。
 
-### 3. 构建清单与关键产物核验
+### 3. 生产配置继承与 systemd Drop-in 优先级守卫（防静默覆盖与丢参）
 
-将干净构建产出的二进制与 `frontend/dist/` 同 CI 生成的 `release-manifest.json` 逐项核对：
+生产主机运行期参数（例如 `-xhs-page-transport chrome131`、已验证保留的 Ghost `-shared-browser-profile chrome131`、`-client-identity caddy`、`-x-tombstone-fallback=fxtwitter` 与 `ExecReload=/bin/kill -HUP $MAINPID`）和环境隔离片段（如 `a21-ytdlp-binary.conf`、`a32-patrol-snapshot.conf`、密钥引用 drop-in）必须在发版升级时**零丢失继承**：
 
-- 核对 `frontend_dist_files` 的文件集合无缺失或多余项；
-- 核对 `index.html`、`downloads/worker.js`、`downloads/bridge.html`、运行态扩展版本清单 `helper/extension-version.json` 以及 Chrome 扩展安装包 `helper/dokitool-chrome-extension.zip` 的 SHA-256 摘要与预期完全一致；
-- 执行 `./dokitool catalog` 离线自检，确认平台目录 JSON 结构合法。
+1. **职责分离**：环境变量、沙箱与巡检快照路径放在独立静态 drop-in，**切勿与二进制 `ExecStart` 混写**。
+2. **实验 drop-in 收口与优先级守卫**：systemd 按 ASCII 字节字典序加载 `dokitool-go.service.d/*.conf`，排在最后的 `ExecStart=` 胜出（`'9' < 'a' < 'z'`）。若线上存在实验期高序号 `ExecStart` drop-in（例如历史 `a33-transport-exp.conf`），在下次正式切换时必须将其已转正的参数完整并入主二进制 drop-in，并原子移除旧实验 drop-in 或使用更高字典序的规范文件名（如 `zz-release-exec.conf`）。
+3. **Fail-Closed 校验**：`ops/release/deploy.sh` 与 `ops/release/rollback.sh` 已内置两项强制护栏：
+   - **覆盖优先级守卫**：扫描 `dokitool-go.service.d/*.conf`，若存在任何字典序排在目标 `DROPIN_FILENAME` 之后且包含非空 `ExecStart=` 的文件，立即拒绝切换并点名冲突文件；
+   - **启动参数继承**：`/etc/dokitool/release.conf`（脱敏示例见 `ops/examples/release.conf.example`）支持显式锁定 `EXEC_ARGS=serve ...`（与实时 `systemctl show -p ExecStart` 不一致即中止）或显式声明 `EXEC_ARGS=inherit`（自动校验并原样继承实时活跃参数），同时在活跃服务启用 `SIGHUP` 重载时自动保留 `ExecReload=/bin/kill -HUP $MAINPID`。
 
-### 4. 不可变目录落盘与追加哈希静态资源
+### 4. 不可变目录落盘、追加静态资源与原子切换
 
-1. 创建新版本独立不可变目录 `<releases_root>/<target_sha>/`，放入编译通过的二进制与 `frontend/dist/`，规范化目录（`0755`）、普通静态文件（`0644`）与可执行文件（`0755`）权限。
-2. **不覆盖并入上一版带哈希静态资源**：执行 `cp -n <prev_release>/frontend/dist/assets/* <new_release>/frontend/dist/assets/`，将上一活动版本的 `/assets/*` 带哈希 chunk 追加到新版本目录中（绝不覆盖新版本同名文件），保证已打开旧页面的浏览器在切换后按需懒加载旧 chunk 时不会遇到 `404`。
+推荐使用 [`ops/release/deploy.sh`](../ops/release/deploy.sh)（支持 `--release <tag>` 如 `ops/release/deploy.sh --release v0.1.0`，兼容 40 位 SHA）或遵循等价受控步骤（无宿主机 `gh` 时可由部署编排端验签后安全传输至目标主机再校验 SHA-256 落盘）：
 
-### 5. systemd 编号 drop-in 与静态软链原子切换
+1. **只读预检**：记录当前 `MainPID`、`/proc/$PID/exe` SHA-256、`systemctl show -p ExecStart,ExecReload,DropInPaths`、环境变量键名清单（严禁输出值）、`snap.caddy` 摘要与前端软链目标。
+2. **产物校验与不可变目录落盘**：
+   - 验证 `release-manifest.json` 及全部待部署产物通过 SLSA v1 验签与 SHA-256/体积核对；
+   - 对 `frontend-dist.tar.gz` 解包前审查全部归档成员（拒绝绝对路径、`..`、符号链接/硬链接/设备文件），解包后逐文件校验 `frontend_dist_files` 100% 匹配；
+   - 执行 `<binary> version`（等于 `manifest.source_sha`）与 `<binary> catalog` 离线自检；
+   - 落盘至独立不可变目录 `<releases_root>/<target_sha>/`，规范化目录（`0755`）、静态文件（`0644`）与可执行文件（`0755`）权限，绝不覆写活跃目录。
+3. **不覆盖并入上一版带哈希静态资源**：执行 `cp -n <prev_release>/frontend/dist/assets/* <new_release>/frontend/dist/assets/`，保证已打开旧页面的浏览器懒加载旧 chunk 时永不遇到 `404`。
+4. **排空切换与软链原子替换**：
+   - 写入目标 `ExecStart` drop-in（保留完整继承参数与 `ExecReload`），`systemctl daemon-reload` 后先用 `systemctl show -p ExecStart,DropInPaths` 确认最终生效二进制路径与参数无误；
+   - 排空停机并确认本地监听端口完全释放后再启动新服务；
+   - 如 `caddy_config=true`，备份并更新 `/etc/caddy/snap.caddy` 的 `@api` 白名单，经 `caddy validate` 校验后 `systemctl reload caddy`；
+   - 如 `patrol_scripts=true`，同步只读 `/opt/dokitool/prod-smoke/{patrol.py,smoke.py,samples.json}`（`0644 root:root`）；
+   - 通过临时软链 `ln -sfn <new_dist> <frontend_symlink>.tmp && mv -T <frontend_symlink>.tmp <frontend_symlink>` 原子切换静态根目录（不清空站点存储、不注销下载 Service Worker）。
+   - **多密钥鉴权与运行时热配置 `SIGHUP` 热重载（可选）**：若启用 `DOKITOOL_API_KEYS_FILE`（`ops/examples/api-keys.example.json`，宿主机 `0600`，通过 `printf '%s' "$TOKEN" | ./dokitool hash-token` 离线生成摘要）或 `DOKITOOL_RUNTIME_CONFIG_FILE`（`ops/examples/runtime.example.json`，完整规范见 [CONFIGURATION.md](CONFIGURATION.md)），执行 `systemctl reload dokitool-go` 即可原地无损热重载；校验失败的配置文件自动保留原内存策略。
+5. **一键回滚**：若切换后任一冒烟门禁失败，立即执行 [`ops/release/rollback.sh`](../ops/release/rollback.sh)（支持 `ops/release/rollback.sh --release <prev_tag>` 或 `<prev_sha>`）或按 [RELEASE-RECEIPT.md](RELEASE-RECEIPT.md) §1.5 还原 drop-in 与静态软链。
 
-1. **后端平滑切换**：在 `dokitool-go.service.d/` 下新增更高编号的 drop-in 配置文件（先以空 `ExecStart=` 清空旧定义，再指向 `<releases_root>/<target_sha>/bin/dokitool` 并保持原有启动参数不变；既有环境变量、密钥引用与运行时隔离 drop-in 保持原状不触碰）。执行 `systemctl daemon-reload`，排空在途请求后停止旧进程、确认本地回环监听端口释放，再启动新服务并确认处于 `active (running)`。
-   - 若本次发布涉及上海端 `dokitool-sh-pull.service` 的二进制或守护策略更新（如 `Restart=on-failure` drop-in），同样以独立编号 drop-in 更新并执行 `daemon-reload` 与重启。
-   - **多密钥鉴权与运行时热配置 `SIGHUP` 热重载（可选）**：若启用 `DOKITOOL_API_KEYS_FILE`（脱敏示例见 `ops/examples/api-keys.example.json`，建议宿主机文件权限设为 `0600`，并通过 `printf '%s' "$TOKEN" | ./dokitool hash-token` 离线从标准输入生成 SHA-256 摘要）或 `DOKITOOL_RUNTIME_CONFIG_FILE`（脱敏示例见 `ops/examples/runtime.example.json`，控制 `yt-dlp` 三舱并发、`YouTubeEJS` 池、快池单平台舱壁、平台熔断与 `disabled_platforms` 秒级止血、YouTube 短缓存与 `stale-if-error` 窗口，完整规范见 [CONFIGURATION.md](CONFIGURATION.md)），可在 systemd unit / drop-in 中配置可选的 `ExecReload=/bin/kill -HUP $MAINPID`。日常调整密钥或动态策略时，执行 `systemctl reload dokitool-go`（或 `kill -HUP <MainPID>`）即可原地无损热重载，不重启主进程、不中断在途请求且不丢失活跃并发租约（两份配置文件按文件独立校验，校验失败的那份仅记录脱敏告警并完整保留其原内存生效策略）。`GET /api/stats` 保持 100% 只读定位，`/monitor` 当前只读展示当前生效策略与状态（不暴露任何本地文件路径或密钥；Monitor 统一观测与巡检管理演进边界见 [PLATFORM-ARCHITECTURE.md](PLATFORM-ARCHITECTURE.md)）。
-2. **前端软链原子切换**：在同一父目录下创建指向 `<new_release>/frontend/dist` 的临时符号链接，再通过 `ln -sfn <new_dist> <frontend_symlink>.tmp && mv -T <frontend_symlink>.tmp <frontend_symlink>` 原子替换 Caddy 静态根目录软链。整个切换过程不清空站点存储、不强制注销客户端已激活的下载 Service Worker。
-3. 若任一环节异常，立即移除新增 drop-in 并原子切回上一版软链（参见 `ops/release/` 回滚脚本与 [RELEASE-RECEIPT.md](RELEASE-RECEIPT.md)）。
+### 5. 冒烟门禁、Monitor 巡检闭环与私有运维回执归档
 
-### 6. 冒烟门禁、发布回执与线上复测
-
-1. **切换后即时冒烟**：
-   - 本地回环与公网 `GET /api/platforms?schema_version=1.0` 均返回 HTTP `200`、`code: "OK"`，且启用平台数量与列表符合预期（当前为 16 个核心平台）；
-   - 公网首页返回 HTTP `200`，首页引用的全部新 `/assets/*` chunk 及至少一个保留的上一版 `/assets/*` chunk 均返回 HTTP `200`，不存在的 `/assets/*` 路径返回 `404`（不回退 SPA HTML）；
-   - `/downloads/worker.js` 返回正确 JavaScript MIME 与 `Cache-Control: no-cache`；精确 `/downloads/bridge.html` 返回唯一 `X-Frame-Options: SAMEORIGIN` 与 `Cache-Control: no-store`；`/` 与 `/helper/extension-version.json` 返回 `Cache-Control: no-store`（剥离条件请求头及 `ETag`/`Last-Modified`，携带 `If-Modified-Since: Thu, 01 Jan 2026 00:00:00 GMT` 仍返回完整 `200` 严禁 `304`）；`/helper/dokitool-chrome-extension.zip` 状态码（HTTP `200`）与 SHA-256 摘要正确。
-2. **发布回执与线上复测**：
-   - 在发布 Issue 中如实记录切换前后 SHA、二进制与关键静态资源摘要、服务状态与冒烟结果（不含任何敏感环境信息）；
-   - 针对本次上线涉及的平台或前端交互在真实线上站点完成端到端复测，验证通过后关闭发布单与对应问题单。
-3. **Monitor 持续低频平台巡检闭环（可选，推荐东京主站启用）**：
+1. **切换后即时冒烟（阶段一）**：
+   - 校验 `/proc/$PID/exe` SHA-256、`systemctl show -p ExecStart` 继承参数、journal 零 `preflight failed / fatal / panic / error`；
+   - 运行 `scripts/check-download-headers.py`（18 项静态与安全头契约，含 `/` 与 `/helper/extension-version.json` 唯一 `Cache-Control: no-store`、条件请求返回 `200` 零 `304`、精确 `/downloads/bridge.html` 唯一 `X-Frame-Options: SAMEORIGIN`）；
+   - 运行 `scripts/prod-smoke/smoke.py --base-url https://snap.dokitool.com --manifest <release-manifest.json>`，校验 `frontend_dist_files`、16 核心平台目录、缓存、X 快路径、抖音国内源、直连标记与接口边界。
+2. **阶段二无头静默浏览器复测**：按 `scripts/release-change-surface.py` 与 [RELEASE-RECEIPT.md](RELEASE-RECEIPT.md) §3 风险分档（`skip` / `lite` / `full`）在隔离无头 Chrome 上使用零修改官方扩展执行 `scripts/prod-smoke/stage2_browser.mjs`。
+3. **私有运维台账归档（零公开仓污染）**：阶段一与阶段二脱敏回执（仍强制执行 `redaction_scan` 零敏感项门禁）统一归档至**私有运维台账 / 本地持久化运维目录**，不再在公开代码仓开启部署 Issue 或张贴主机运行状态。
+4. **Monitor 持续低频平台巡检闭环（推荐东京主站启用）**：
    - **唯一生产写入源**：在东京宿主机部署只读脚本包 `/opt/dokitool/prod-smoke/{patrol.py,smoke.py,samples.json}`（`0644 root:root`），并参照 `ops/examples/dokitool-patrol.service.example` 与 `ops/examples/dokitool-patrol.timer.example` 启用每日离峰单次巡检（`03:45 UTC` + `15m` 随机抖动 + `Persistent=true`）。单元以与 `dokitool-go.service` **完全相同的非特权 `User`/`Group`** 及 `UMask=0077` 运行（不加载 `owner.env` 或任何密钥，仅发匿名无 Cookie 1-shot `GET`），通过 `--snapshot /var/lib/dokitool/patrol-snapshot.json --out /var/lib/dokitool/patrol-snapshot.json` 原地持锁合并并原子替换落盘，自动继承各平台 `last_ok_at`、`consecutive_failures` 与轮转 Tier-B 历史记录，保持快照持续处于 `48h` 新鲜窗口内。
-   - **主服务只读消费与 Caddy 白名单**：确保 `/etc/caddy/snap.caddy` 的 `@api` 白名单包含 `/api/monitor/patrol`（与 `ops/examples/snap.caddy` 对齐），并在 `dokitool-go.service` drop-in 中配置 `DOKITOOL_PATROL_SNAPSHOT_PATH=/var/lib/dokitool/patrol-snapshot.json`（文件属主与服务用户一致、权限 `0600`）。发版冒烟后可通过 `sudo -u <service-user> /usr/bin/python3 -B /opt/dokitool/prod-smoke/patrol.py --import-smoke <smoke.json> --source smoke --snapshot /var/lib/dokitool/patrol-snapshot.json --out /var/lib/dokitool/patrol-snapshot.json --format none` 零额外请求即时回填首份快照。
+   - **主服务只读消费与 Caddy 白名单**：确保 `/etc/caddy/snap.caddy` 的 `@api` 白名单包含 `/api/monitor/patrol`（与 `ops/examples/snap.caddy` 对齐），并在 `dokitool-go.service` 独立 drop-in（如 `a32-patrol-snapshot.conf`）中配置 `DOKITOOL_PATROL_SNAPSHOT_PATH=/var/lib/dokitool/patrol-snapshot.json`（文件属主与服务用户一致、权限 `0600`）。发版冒烟后可通过 `sudo -u <service-user> /usr/bin/python3 -B /opt/dokitool/prod-smoke/patrol.py --import-smoke <smoke.json> --source smoke --snapshot /var/lib/dokitool/patrol-snapshot.json --out /var/lib/dokitool/patrol-snapshot.json --format none` 零额外请求即时回填首份快照。
    - **避免重复放大海外出口限流**：仓库内 `.github/workflows/platform-patrol.yml` 仅保留手动 `workflow_dispatch` 诊断用途，不配置 `schedule` 定时触发，避免与东京宿主机 `dokitool-patrol.timer` 双重请求叠加触发 Instagram/TikTok 429 冷却。
 
 ---
@@ -77,10 +96,10 @@ Caddy 站点配置（通用示例见 `ops/examples/snap.caddy`）需满足以下
 
 ## 零服务端媒体中转与防盗链视频直连（微博 / TikTok）
 
-自 `v4.6.0` 起，历史 `/api/media/weibo` 签名媒体中转路由与 `SNAP_MEDIA_SIGNING_KEY` 已彻底移除，主后端不再执行任何视频流式转发：
+全站 16 个核心平台统一坚持零服务端媒体中转（历史 `/api/media/weibo` 签名媒体中转路由与 `SNAP_MEDIA_SIGNING_KEY` 已彻底移除）：
 
 1. 微博（`*.weibocdn.com`）与 TikTok（`*.tiktokcdn.com` / `*.tiktokcdn-us.com` / `*.tiktokcdn-eu.com` / `*.tiktokv.com`）视频均在公开边界完成官方 CDN 白名单校验后直接输出 `access: "direct"` + `browser_fetch: "blocked"`；
-2. 桌面浏览器通过 Chrome MV3 官方扩展（`v4.6.0`）的隔离 DNR 规则（`RULE 1003` / `RULE 1009`，严格绑定 `initiatorDomains: [extensionId]` 且移除 `Cookie` 与 `Origin`）完成零中转直连下载；
+2. 桌面浏览器通过 Chrome MV3 官方扩展（`v0.1.0`）的隔离 DNR 规则（`RULE 1003` / `RULE 1009`，严格绑定 `initiatorDomains: [extensionId]` 且移除 `Cookie` 与 `Origin`）完成零中转直连下载；
 3. 针对 TikTok 元数据水合页的规模化放量场景，主后端预留了单环境变量 `DOKITOOL_TIKTOK_PROXY_URL`（仅作用于 `tiktok-page` 与 `tiktok-shortlink`，永不承载 `tiktok-play-302` 或任何媒体流）及可选启动参数 `-tiktok-page-transport=standard|chrome131|chrome146|chrome150`（默认 `standard`）。
 
 ---
@@ -89,7 +108,7 @@ Caddy 站点配置（通用示例见 `ops/examples/snap.caddy`）需满足以下
 
 前后端统一围绕 `schema_version=1.0` 契约协同发布：
 
-- 每次发布或回滚必须同时对齐同一源码提交的后端二进制（内嵌 `backend/config/platforms.json` 目录）与 `frontend/dist/`；公开路由固定为 `/api/platforms`、`/api/parse`、`/api/resolve`、`/api/stats`（严格仅限 `owner` 角色 Bearer 凭据访问；`agent` / `friend` 角色凭据及密钥未授权平台请求均返回 HTTP `401 INVALID_INPUT`，通过鉴权的新鲜缓存命中走零槽位缓存快路径，详见 [API.md](API.md) 与 [AGENT-API.md](AGENT-API.md)）、`/api/downloads/tbvideo-result` 及可选启用的 `/api/youtube/context`、`/api/youtube/finalize`。
+- 每次发布或回滚必须同时对齐同一源码提交的后端二进制（内嵌 `backend/config/platforms.json` 目录）与 `frontend/dist/`；公开路由固定为 `/api/platforms`、`/api/parse`、`/api/resolve`、`/api/stats`、`/api/monitor/patrol`（`/api/stats` 与 `/api/monitor/patrol` 严格仅限 `owner` 角色 Bearer 凭据访问；`agent` / `friend` 角色凭据及密钥未授权平台请求均返回 HTTP `401 INVALID_INPUT`，通过鉴权的新鲜缓存命中走零槽位缓存快路径，详见 [API.md](API.md) 与 [AGENT-API.md](AGENT-API.md)）、`/api/downloads/tbvideo-result` 及可选启用的 `/api/youtube/context`、`/api/youtube/finalize`、`/api/tiktok/finalize`。
 - **Caddy 路径白名单同步**：线上 Caddy 与仓库示例 `ops/examples/snap.caddy` 通过本地回环 `reverse_proxy`（附带 `X-DokiTool-Client-IP` 与 `X-DokiTool-Edge-Key` 边缘认证头；Caddy 直连访客时传 `{remote_host}`，若前置 CDN 或负载均衡器则须在全局 `servers` 块配置 `trusted_proxies` 并改传 `{client_ip}`，避免所有访客共享代理节点限流配额）向 `dokitool` 转发显式白名单路由（公开接口采用 `@api path ...` 逐条列举，上海拉取控制面 `@shanghai path /internal/shanghai/claim /internal/shanghai/result` 置于 `@source` 拦截 `/internal/*` 之前），未列入白名单的 `/api/*` 路径（包括已退役的 `/api/media/weibo`）会被 Caddy 直接返回 HTTP `404` JSON（`接口不存在`）。**新增接口路径时必须同时修改 Caddy 的路径白名单**，经 `caddy validate` 校验通过后执行 `systemctl reload caddy`。
 - 已退役的旧 `/api/short_videos`、`/api/douyin` 等兼容路径固定返回 JSON 版本提示错误（`410`），不得回退为 SPA HTML。接口契约与 Schema 校验规则详见 [API.md](API.md) 与 [schema/unified-v1/README.md](schema/unified-v1/README.md)。
 
@@ -117,5 +136,5 @@ curl --get 'http://127.0.0.1:19186/api/platforms' --data-urlencode 'schema_versi
 
 ## 历史
 
-- **早期 GitHub Release 附件拉取脚本方案（方式 B 草案）**：早期文档曾记录通过 `ops/release/deploy.sh` 在主机侧调用 `gh release download` 与 `gh attestation verify` 拉取预编译包的方案；现网实际运行流程已统一收敛为上文「发布 Issue + 服务器干净检出直编 + `release-manifest.json` 校验 + systemd 编号 drop-in 与软链原子切换」。
+- **早期公开部署 Issue 与服务器直编阶段（Issue #99 及之前）**：早期发布流程曾在公开仓库创建 `Release: deploy build-*` Issue 并记录主机回执；自 `v0.1.0` 发布治理起，公开 Issue 回归 Bug/Feature/上游监控本位，生产部署统一以 SLSA v1 签名 GitHub Release（`release-manifest.json`）为唯一事实源，运维回执归档至私有台账。
 - **PHP-FPM 多池部署与本地 PHP Mock 验证**：Go 全量接管前的三池 PHP-FPM（公开解析池、内部叶子池、媒体池）配置说明及 `php -S` 本地网关验证记录已归档至 [HISTORY.md](HISTORY.md)。

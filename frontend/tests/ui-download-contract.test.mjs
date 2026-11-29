@@ -5725,7 +5725,7 @@ test('Phase 2: pure-contract browser_fetch=blocked video renders extension guide
         ...resultProps(blockedVideoData),
         extensionState: {
           connected: true,
-          version: '4.6.0',
+          version: '0.1.0',
           extensionId: 'ihamkldlkdibleacagiejklpfofapkpo',
           capabilities: ['direct_download'],
         },

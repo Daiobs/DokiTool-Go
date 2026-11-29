@@ -13,7 +13,7 @@ import socket
 from typing import Any, Callable, Mapping, Sequence
 import urllib.parse
 
-AGENT_VERSION = "1.0.0"
+AGENT_VERSION = "0.1.0"
 DEFAULT_API_BASE = "https://snap.dokitool.com"
 DEFAULT_USER_AGENT = f"Mozilla/5.0 (compatible; DokiToolAgent/{AGENT_VERSION})"
 MAX_URL_LENGTH, MAX_REDIRECTS = 8192, 5

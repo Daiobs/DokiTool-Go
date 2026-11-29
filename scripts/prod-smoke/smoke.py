@@ -1253,8 +1253,10 @@ def load_samples(samples_path: Path, overrides: Iterable[str] = ()) -> dict[str,
             if not tb_key:
                 raise SmokeError("invalid --set-sample: empty tier_b key")
             existing = tier_b_platforms.get(tb_key)
-            pool = str(existing.get("pool") if isinstance(existing, dict) else "generic_slow")
-            tier_b_platforms[tb_key] = {"url": url, "pool": pool, "tier": "tier_b"}
+            if isinstance(existing, dict):
+                existing["url"] = url
+            else:
+                tier_b_platforms[tb_key] = {"url": url, "pool": "generic_slow", "tier": "tier_b"}
         elif key == "cache":
             base_key = str(config.get("cache_sample_key") or "kuaishou")
             base_pool = str(platforms.get(base_key, {}).get("pool") or "parse")
@@ -2304,6 +2306,7 @@ class SmokeRunner:
                     sample_key=site_key,
                     expected_platform=None,
                     tier_b=True,
+                    respect_server_parse_policy=True,
                 )
             )
         return results

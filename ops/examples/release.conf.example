@@ -2,7 +2,14 @@
 # Owner: root:root, mode: 0644. Contains NO secrets or tokens.
 # Required explicit configuration for ops/release/deploy.sh and ops/release/rollback.sh.
 RELEASES_ROOT=/srv/dokitool-go/releases
-FRONTEND_SYMLINK=/srv/dokitool-go/releases/22522d154a43300872c78603af0532ab44ff1d64/frontend/dist
-EXEC_ARGS=serve -listen 127.0.0.1:19963 -xhs-page-transport chrome131 -client-identity caddy
+FRONTEND_SYMLINK=/srv/dokitool-go/current-frontend
+# Set EXEC_ARGS=inherit to preserve all active runtime flags from `systemctl show -p ExecStart`,
+# or pin the exact flag list explicitly (deploy.sh fails closed on any mismatch).
+EXEC_ARGS=serve -listen 127.0.0.1:19963 -xhs-page-transport chrome131 -client-identity caddy -x-tombstone-fallback=fxtwitter -shared-browser-profile chrome131
 LOCAL_API_URL=http://127.0.0.1:19963
 PUBLIC_SITE_URL=https://snap.dokitool.com
+
+# Optional overrides (allowlisted by deploy.sh and rollback.sh):
+# DROPIN_FILENAME=zz-release-exec.conf
+# BINARY_NAME=dokitool
+# EXPECTED_PLATFORMS=16

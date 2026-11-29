@@ -464,7 +464,7 @@ test("B1: TikTok risk and Shanghai detailed telemetry view-models & rolling vali
 
   const rtRows = vm.buildRuntimeSwitchRows({
     runtime: {
-      version: "v4.7.0",
+      version: "v0.1.0",
       shanghai_mode: "off",
       shanghai_bilibili: false,
       bilibili_dash: false,

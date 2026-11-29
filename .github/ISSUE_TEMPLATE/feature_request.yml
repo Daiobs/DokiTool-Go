@@ -1,0 +1,31 @@
+name: Feature request
+description: Propose a new capability, platform enhancement, or engineering improvement
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check [docs/PLATFORM-ARCHITECTURE.md](https://github.com/Daiobs/DokiTool-Go/blob/main/docs/PLATFORM-ARCHITECTURE.md) before proposing new platforms or architectural changes.
+        Remember: DokiTool strictly enforces **zero user cookies/login**, **zero server media relay**, and **least-privilege MV3 permissions**.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement / Motivation
+      description: What real user or engineering problem does this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Approach
+      description: Outline the desired behavior, affected surfaces (Web / Extension / Agent / Backend), and any security or maintenance trade-offs.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered (Optional)
+      description: Any alternative approaches or workarounds already evaluated.

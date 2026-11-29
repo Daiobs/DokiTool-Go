@@ -171,6 +171,14 @@ def check_go_toolchain_parity(root: Path) -> Tuple[Dict[str, str], List[str]]:
             violations.append(f"[go-ssot] {wf_rel.as_posix()} build step must set CGO_ENABLED: '0'")
         if "github.ref == 'refs/heads/main'" not in wf_text:
             violations.append(f"[go-ssot] {wf_rel.as_posix()} must restrict execution to refs/heads/main")
+        if re.search(r"^\s*push\s*:", wf_text, re.MULTILINE):
+            violations.append(
+                f"[go-ssot] {wf_rel.as_posix()} must not auto-publish on push (use explicit workflow_dispatch)"
+            )
+        if "git merge-base --is-ancestor" not in wf_text:
+            violations.append(
+                f"[go-ssot] {wf_rel.as_posix()} must verify target SHA is an ancestor of refs/remotes/origin/main"
+            )
 
     return {"go_toolchain": go_ver}, violations
 
@@ -208,16 +216,34 @@ def check_agent_version_ssot(root: Path) -> Tuple[Dict[str, str], List[str]]:
     elif re.search(r'"version"\s*:\s*"\d+\.\d+\.\d+"', mcp_text):
         violations.append(f"[agent-ssot] {mcp_rel.as_posix()} must not hardcode a literal serverInfo version string")
 
+    meta, meta_err = _read_json(root / "frontend/src/core/extensionReleaseMeta.json")
+    if not meta_err and isinstance(meta, dict):
+        ext_ver = meta.get("version")
+        if isinstance(ext_ver, str) and SEMVER_RE.fullmatch(ext_ver) and agent_ver != ext_ver:
+            violations.append(
+                f"[agent-ssot] {sec_rel.as_posix()} AGENT_VERSION {agent_ver!r} != unified product version {ext_ver!r}"
+            )
+
     return {"agent_version": agent_ver}, violations
 
 
 def check_public_docs_desensitization(root: Path) -> Tuple[Dict[str, int], List[str]]:
     violations: List[str] = []
     targets: List[Path] = []
-    for rel in (Path("README.md"), Path("NOTICE"), Path("frontend/public/llms.txt")):
+    for rel in (
+        Path("README.md"),
+        Path("NOTICE"),
+        Path("SECURITY.md"),
+        Path("CHANGELOG.md"),
+        Path("frontend/public/llms.txt"),
+        Path(".github/PULL_REQUEST_TEMPLATE.md"),
+    ):
         candidate = root / rel
         if candidate.is_file():
             targets.append(candidate)
+    issue_tpl_dir = root / ".github/ISSUE_TEMPLATE"
+    if issue_tpl_dir.is_dir():
+        targets.extend(sorted(p for p in issue_tpl_dir.rglob("*") if p.is_file()))
     for folder in (root / "docs", root / "tools/dokitool-agent"):
         if folder.is_dir():
             targets.extend(sorted(p for p in folder.rglob("*.md") if p.is_file()))
