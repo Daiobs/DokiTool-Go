@@ -54,6 +54,7 @@ type Handler struct {
 	observersMu         sync.RWMutex
 	observers           []RuntimeConfigObserver
 	stats               *Stats
+	patrolPath          atomic.Pointer[string]
 	panicLogf           func(string, ...any)
 }
 
@@ -533,6 +534,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch kind {
 	case statsRoute:
 		h.serveStats(w, r)
+		return
+	case patrolRoute:
+		h.servePatrol(w, r)
 		return
 	case telemetry:
 		receiveTBVideoOutcome(w, r, tbvideoLogger)

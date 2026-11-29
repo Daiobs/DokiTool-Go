@@ -56,6 +56,10 @@
 2. **发布回执与线上复测**：
    - 在发布 Issue 中如实记录切换前后 SHA、二进制与关键静态资源摘要、服务状态与冒烟结果（不含任何敏感环境信息）；
    - 针对本次上线涉及的平台或前端交互在真实线上站点完成端到端复测，验证通过后关闭发布单与对应问题单。
+3. **Monitor 持续低频平台巡检闭环（可选，推荐东京主站启用）**：
+   - **唯一生产写入源**：在东京宿主机部署只读脚本包 `/opt/dokitool/prod-smoke/{patrol.py,smoke.py,samples.json}`（`0644 root:root`），并参照 `ops/examples/dokitool-patrol.service.example` 与 `ops/examples/dokitool-patrol.timer.example` 启用每日离峰单次巡检（`03:45 UTC` + `15m` 随机抖动 + `Persistent=true`）。单元以与 `dokitool-go.service` **完全相同的非特权 `User`/`Group`** 及 `UMask=0077` 运行（不加载 `owner.env` 或任何密钥，仅发匿名无 Cookie 1-shot `GET`），通过 `--snapshot /var/lib/dokitool/patrol-snapshot.json --out /var/lib/dokitool/patrol-snapshot.json` 原地持锁合并并原子替换落盘，自动继承各平台 `last_ok_at`、`consecutive_failures` 与轮转 Tier-B 历史记录，保持快照持续处于 `48h` 新鲜窗口内。
+   - **主服务只读消费与 Caddy 白名单**：确保 `/etc/caddy/snap.caddy` 的 `@api` 白名单包含 `/api/monitor/patrol`（与 `ops/examples/snap.caddy` 对齐），并在 `dokitool-go.service` drop-in 中配置 `DOKITOOL_PATROL_SNAPSHOT_PATH=/var/lib/dokitool/patrol-snapshot.json`（文件属主与服务用户一致、权限 `0600`）。发版冒烟后可通过 `sudo -u <service-user> /usr/bin/python3 -B /opt/dokitool/prod-smoke/patrol.py --import-smoke <smoke.json> --source smoke --snapshot /var/lib/dokitool/patrol-snapshot.json --out /var/lib/dokitool/patrol-snapshot.json --format none` 零额外请求即时回填首份快照。
+   - **避免重复放大海外出口限流**：仓库内 `.github/workflows/platform-patrol.yml` 仅保留手动 `workflow_dispatch` 诊断用途，不配置 `schedule` 定时触发，避免与东京宿主机 `dokitool-patrol.timer` 双重请求叠加触发 Instagram/TikTok 429 冷却。
 
 ---
 

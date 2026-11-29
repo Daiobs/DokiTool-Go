@@ -1,0 +1,25 @@
+# /etc/systemd/system/dokitool-patrol.timer
+# Owner: root:root, mode: 0644. Contains NO secrets or tokens.
+#
+# Triggers dokitool-patrol.service once per day during off-peak hours (03:45 UTC /
+# 11:45 Asia/Shanghai), staggered away from upstream-watch (01:00 UTC) and
+# upstream-canary (01:30 / 13:30 UTC). Keeps /var/lib/dokitool/patrol-snapshot.json
+# well within the 48h freshness window (PatrolStaleAfter) without duplicating
+# overseas egress load from GitHub Actions.
+#
+# Enable with:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now dokitool-patrol.timer
+#   systemctl list-timers dokitool-patrol.timer
+
+[Unit]
+Description=Daily off-peak DokiTool platform capability patrol timer
+
+[Timer]
+OnCalendar=*-*-* 03:45:00 UTC
+RandomizedDelaySec=15m
+Persistent=true
+Unit=dokitool-patrol.service
+
+[Install]
+WantedBy=timers.target

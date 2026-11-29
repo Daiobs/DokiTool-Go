@@ -63,6 +63,7 @@ EXPECTED_CADDY_API_WHITELIST = [
     "/api/youtube/finalize",
     "/api/tiktok/finalize",
     "/api/stats",
+    "/api/monitor/patrol",
 ]
 
 ALLOWED_EXAMPLE_STDLIB = {
@@ -93,7 +94,7 @@ ALLOWED_EXAMPLE_STDLIB = {
     "urllib.request",
 }
 
-EXPECTED_PATHS = {"/api/platforms", "/api/parse", "/api/resolve", "/api/stats"}
+EXPECTED_PATHS = {"/api/platforms", "/api/parse", "/api/resolve", "/api/stats", "/api/monitor/patrol"}
 EXPECTED_HISTOGRAM_BUCKETS = [
     "<=10", "<=50", "<=100", "<=250", "<=500",
     "<=1000", "<=2500", "<=5000", "<=10000", "<=30000", "+Inf",
@@ -350,6 +351,7 @@ def check_openapi_structure(
             ("schema_version", True), ("url", True), ("item_id", True), ("platform", False), ("debug", False)
         },
         "/api/stats": {("schema_version", False)},
+        "/api/monitor/patrol": {("schema_version", False)},
     }
     common_statuses = {"200", "400", "401", "405", "409", "429", "500"}
     parse_extra_statuses = {"403", "404", "502", "503", "504"}
@@ -363,8 +365,8 @@ def check_openapi_structure(
 
         # Security requirement check
         sec = op.get("security")
-        if path_name == "/api/stats":
-            require(sec == [{"BearerAuth": []}], "/api/stats must strictly require BearerAuth without anonymous fallback")
+        if path_name in {"/api/stats", "/api/monitor/patrol"}:
+            require(sec == [{"BearerAuth": []}], f"{path_name} must strictly require BearerAuth without anonymous fallback")
         else:
             require(
                 isinstance(sec, list) and {} in sec and {"BearerAuth": []} in sec,
@@ -879,6 +881,7 @@ def check_with_jsonschema(spec: dict, require_installed: bool) -> dict:
     failure_val = make_validator("Failure")
     catalog_val = make_validator("CatalogSuccess")
     stats_val = make_validator("StatsSuccess")
+    patrol_val = make_validator("PatrolSuccess")
     unauth_val = make_validator("UnauthorizedErrorResponse")
     ratelimit_val = make_validator("RateLimitedErrorResponse")
 
@@ -1325,7 +1328,57 @@ def check_with_jsonschema(spec: dict, require_installed: bool) -> dict:
     require(bool(list(success_val.iter_errors(_with_subtitle_attachment(True, "translated")))), "Invalid subtitle track_kind='translated' must be rejected")
     require(bool(list(success_val.iter_errors(_with_subtitle_attachment(True, 123)))), "Non-string subtitle track_kind must be rejected")
 
-    return {"enabled": True, "validated_fixtures": len(fixture_files) + 31 + validate_doc_json_blocks(
+    # Positive & negative checks for /api/monitor/patrol PatrolSuccess envelope
+    sample_patrol_data = {
+        "enabled": True,
+        "available": True,
+        "stale": False,
+        "generated_at_utc": "2026-11-29T10:00:00Z",
+        "target_host": "snap.dokitool.com",
+        "source": "patrol",
+        "summary": {"total": 1, "pass": 1, "warn": 0, "sample_stale": 0, "fail": 0, "skip": 0},
+        "platforms": [
+            {
+                "id": "douyin",
+                "tier": "tier_a",
+                "status": "PASS",
+                "http_status": 200,
+                "code": "OK",
+                "latency_ms": 842,
+                "last_verified_at": "2026-11-29T10:00:00Z",
+                "last_ok_at": "2026-11-29T10:00:00Z",
+                "consecutive_failures": 0,
+                "source": "patrol",
+                "note": "items=1",
+            }
+        ],
+    }
+    require(not list(patrol_val.iter_errors({
+        "schema_version": "1.0",
+        "code": "OK",
+        "data": sample_patrol_data,
+    })), "Valid /api/monitor/patrol payload rejected")
+    require(not list(patrol_val.iter_errors({
+        "schema_version": "1.0",
+        "code": "OK",
+        "data": {
+            "enabled": False,
+            "available": False,
+            "stale": False,
+            "generated_at_utc": "",
+            "target_host": "",
+            "source": "",
+            "summary": {"total": 0, "pass": 0, "warn": 0, "sample_stale": 0, "fail": 0, "skip": 0},
+            "platforms": [],
+        },
+    })), "Valid disabled /api/monitor/patrol payload rejected")
+    require(bool(list(patrol_val.iter_errors({
+        "schema_version": "1.0",
+        "code": "OK",
+        "data": {**sample_patrol_data, "snapshot_path": "/var/lib/dokitool/patrol.json"},
+    }))), "Unknown snapshot_path field in PatrolSnapshot must be rejected")
+
+    return {"enabled": True, "validated_fixtures": len(fixture_files) + 34 + validate_doc_json_blocks(
         success_val, failure_val, catalog_val, stats_val, unauth_val, ratelimit_val
     )}
 

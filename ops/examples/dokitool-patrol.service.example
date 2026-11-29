@@ -1,0 +1,57 @@
+# /etc/systemd/system/dokitool-patrol.service
+# Owner: root:root, mode: 0644. Contains NO secrets or tokens.
+#
+# Sole production scheduled writer for DOKITOOL_PATROL_SNAPSHOT_PATH
+# (/var/lib/dokitool/patrol-snapshot.json). Triggered once daily off-peak by
+# dokitool-patrol.timer (see ops/examples/dokitool-patrol.timer.example).
+#
+# Ownership & least-privilege contract:
+#   - Run as the EXACT SAME unprivileged User/Group as dokitool-go.service
+#     (verify with: systemctl show -p User,Group dokitool-go.service).
+#   - patrol.py writes a 0600 temp file inside /var/lib/dokitool and atomically
+#     replaces patrol-snapshot.json in place (--snapshot == --out), preserving
+#     per-platform last_ok_at, consecutive_failures, and non-rotated Tier-B rows.
+#   - Sends anonymous, Cookie-free, zero-Authorization GET requests (max_attempts=1)
+#     exclusively to https://snap.dokitool.com; never loads owner.env or api-keys.json.
+#   - Deploy read-only script bundle (0644 root:root) to /opt/dokitool/prod-smoke/:
+#       patrol.py, smoke.py, samples.json
+
+[Unit]
+Description=DokiTool low-frequency platform capability patrol
+After=network-online.target dokitool-go.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Align User/Group with `systemctl show -p User,Group dokitool-go.service`.
+User=dokitool
+Group=dokitool
+UMask=0077
+TimeoutStartSec=10min
+
+# Least-privilege systemd sandbox matching ops/examples/dokitool-sandbox.conf.example
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+# Keep /opt/dokitool and /etc/dokitool strictly read-only; allow atomic replace
+# exclusively inside the service state directory.
+ReadWritePaths=/var/lib/dokitool
+
+# Omit --fail-on-error so a single upstream degradation (e.g. Instagram 429)
+# still commits the updated rolling snapshot cleanly without wedging the timer.
+ExecStart=/usr/bin/python3 -B /opt/dokitool/prod-smoke/patrol.py \
+  --base-url https://snap.dokitool.com \
+  --tier all \
+  --tier-b-limit 2 \
+  --source patrol \
+  --format none \
+  --snapshot /var/lib/dokitool/patrol-snapshot.json \
+  --out /var/lib/dokitool/patrol-snapshot.json

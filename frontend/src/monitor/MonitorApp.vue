@@ -4,6 +4,7 @@ import {
   applyMonitorTheme,
   clearStoredOwnerToken,
   copyTextToClipboard,
+  fetchSameOriginOwnerPatrol,
   fetchSameOriginOwnerStats,
   getNextMonitorTheme,
   readMonitorAutoRefresh,
@@ -39,10 +40,12 @@ import {
   roleBadgeClass,
   type PlatformSortKey,
 } from "./monitorViewModel";
+import PlatformPatrolCard from "./components/PlatformPatrolCard.vue";
 import ProtectionPolicySection from "./components/ProtectionPolicySection.vue";
 import ShanghaiTelemetryCard from "./components/ShanghaiTelemetryCard.vue";
 import TikTokRiskCard from "./components/TikTokRiskCard.vue";
 import YouTubeHelperCard from "./components/YouTubeHelperCard.vue";
+import type { PatrolSnapshot } from "./patrolTypes";
 
 const AUTO_REFRESH_INTERVAL_MS = 30_000;
 
@@ -56,6 +59,13 @@ const lastFetchedAt = ref<number | null>(null);
 const initialLoading = ref<boolean>(false);
 const refreshing = ref<boolean>(false);
 const staleError = ref<string>("");
+
+// Continuous platform capability patrol state (independent from /api/stats)
+const patrol = ref<PatrolSnapshot | null>(null);
+const patrolLoading = ref<boolean>(false);
+const patrolUnsupported = ref<boolean>(false);
+const patrolError = ref<string>("");
+let patrolGeneration = 0;
 
 // Owner unlock form state (never persisted until 200 OK)
 let activeToken = "";
@@ -165,6 +175,7 @@ function clearAutoRefreshTimer() {
 
 function lockDashboard(reasonError = "") {
   fetchGeneration += 1;
+  patrolGeneration += 1;
   clearAutoRefreshTimer();
   clearCopiedVersionTimer();
   clearStoredOwnerToken();
@@ -177,12 +188,46 @@ function lockDashboard(reasonError = "") {
   showToken.value = false;
   rememberDevice.value = false;
   stats.value = null;
+  patrol.value = null;
+  patrolLoading.value = false;
+  patrolUnsupported.value = false;
+  patrolError.value = "";
   lastFetchedAt.value = null;
   staleError.value = "";
   authError.value = reasonError;
   initialLoading.value = false;
   refreshing.value = false;
   submitting.value = false;
+}
+
+async function refreshPatrol() {
+  if (!activeToken) return;
+  const myGen = ++patrolGeneration;
+  patrolLoading.value = true;
+  try {
+    const res = await fetchSameOriginOwnerPatrol(activeToken);
+    if (myGen !== patrolGeneration) return;
+    if (res.ok) {
+      patrol.value = res.patrol;
+      patrolUnsupported.value = false;
+      patrolError.value = "";
+      return;
+    }
+    if (res.kind === "not_found") {
+      patrol.value = null;
+      patrolUnsupported.value = true;
+      patrolError.value = "";
+      return;
+    }
+    // Never lock /api/stats or wipe Owner tokens from a /api/monitor/patrol failure:
+    // /api/stats remains the sole lock authority while patrol errors stay self-contained.
+    patrolUnsupported.value = false;
+    patrolError.value = res.message;
+  } finally {
+    if (myGen === patrolGeneration) {
+      patrolLoading.value = false;
+    }
+  }
 }
 
 function handleLockClick() {
@@ -208,6 +253,7 @@ function applyUnlockedSnapshot(
   }
   autoRefreshEnabled.value = readMonitorAutoRefresh();
   syncAutoRefreshTimer();
+  void refreshPatrol();
 }
 
 async function handleUnlock() {
@@ -245,7 +291,7 @@ async function handleUnlock() {
   }
 }
 
-async function refreshStats() {
+async function refreshStats(includePatrol = false) {
   if (!activeToken) {
     lockDashboard("");
     return;
@@ -261,6 +307,9 @@ async function refreshStats() {
       stats.value = res.stats;
       lastFetchedAt.value = res.fetchedAt;
       staleError.value = "";
+      if (includePatrol) {
+        void refreshPatrol();
+      }
       return;
     }
 
@@ -404,6 +453,8 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  fetchGeneration += 1;
+  patrolGeneration += 1;
   clearAutoRefreshTimer();
   clearCopiedVersionTimer();
   if (typeof document !== "undefined") {
@@ -510,7 +561,7 @@ onUnmounted(() => {
               class="sp-btn sp-btn--secondary sp-btn--sm"
               :disabled="refreshing"
               data-testid="monitor-refresh-btn"
-              @click="refreshStats()"
+              @click="refreshStats(true)"
             >
               <span>{{ refreshing ? "刷新中..." : "立即刷新" }}</span>
             </button>
@@ -1728,6 +1779,17 @@ onUnmounted(() => {
             </table>
           </div>
         </section>
+
+        <!-- ================================================================ -->
+        <!-- Section 4.5: 平台能力持续巡检矩阵（只读，独立于 /api/stats）         -->
+        <!-- ================================================================ -->
+        <PlatformPatrolCard
+          :patrol="patrol"
+          :loading="patrolLoading"
+          :unsupported="patrolUnsupported"
+          :error-message="patrolError"
+          @refresh="refreshPatrol()"
+        />
 
         <!-- ================================================================ -->
         <!-- Section 5: 多 Key 调用统计表（严格脱敏）                            -->

@@ -243,6 +243,10 @@ func run(args []string) error {
 		return err
 	}
 	statsSnapshotPath := strings.TrimSpace(os.Getenv(api.EnvStatsSnapshotPath))
+	patrolSnapshotPath := strings.TrimSpace(os.Getenv(api.EnvPatrolSnapshotPath))
+	if patrolSnapshotPath != "" {
+		handler.SetPatrolSnapshotPath(patrolSnapshotPath)
+	}
 	handler.Stats().SetRuntimeConfig(api.RuntimeConfigSnapshot{
 		Version:                 version,
 		ShanghaiMode:            shanghaiMode,

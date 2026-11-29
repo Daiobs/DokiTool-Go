@@ -1,4 +1,5 @@
 import { isValidStatsSnapshot, type StatsSnapshot } from "./statsTypes";
+import { isValidPatrolSnapshot, type PatrolSnapshot } from "./patrolTypes";
 
 // ============================================================================
 // Constants & Types
@@ -13,8 +14,11 @@ export const OWNER_TOKEN_SESSION_KEY = "dokitool_monitor_owner_token_session";
 export const OWNER_TOKEN_LOCAL_KEY = "dokitool_monitor_owner_token_local";
 
 export const SAME_ORIGIN_STATS_URL = "/api/stats?schema_version=1.0";
+export const SAME_ORIGIN_PATROL_URL = "/api/monitor/patrol?schema_version=1.0";
 export const MONITOR_UNAUTHORIZED_MESSAGE =
   "HTTP 401：当前凭据无效或非 owner 角色（/api/stats 仅对 owner 开放）";
+export const MONITOR_PATROL_UNAUTHORIZED_MESSAGE =
+  "HTTP 401：巡检接口鉴权失败（/api/monitor/patrol 仅对 owner 开放）";
 
 export interface StoredOwnerToken {
   token: string;
@@ -30,6 +34,15 @@ export type FetchSameOriginOwnerStatsResult =
   | {
       ok: false;
       kind: "unauthorized" | "error";
+      status: number;
+      message: string;
+    };
+
+export type FetchSameOriginOwnerPatrolResult =
+  | { ok: true; patrol: PatrolSnapshot; fetchedAt: number }
+  | {
+      ok: false;
+      kind: "unauthorized" | "not_found" | "error";
       status: number;
       message: string;
     };
@@ -369,6 +382,98 @@ export async function fetchSameOriginOwnerStats(
         err instanceof Error && err.message
           ? err.message
           : "无法连接监控接口，请检查网络或服务状态",
+    };
+  }
+}
+
+// ============================================================================
+// Same-Origin Cookie-Free Read-Only `/api/monitor/patrol` Client
+// ============================================================================
+
+export async function fetchSameOriginOwnerPatrol(
+  token: string,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<FetchSameOriginOwnerPatrolResult> {
+  const normalizedToken = typeof token === "string" ? token.trim() : "";
+  if (typeof fetchImpl !== "function") {
+    return {
+      ok: false,
+      kind: "error",
+      status: 0,
+      message: "当前运行环境不支持 fetch 请求",
+    };
+  }
+
+  try {
+    const resp = await fetchImpl(SAME_ORIGIN_PATROL_URL, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${normalizedToken}`,
+        Accept: "application/json",
+      },
+      credentials: "omit",
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+    });
+
+    if (resp.status === 404) {
+      return {
+        ok: false,
+        kind: "not_found",
+        status: 404,
+        message: "服务端尚未提供 /api/monitor/patrol 接口",
+      };
+    }
+
+    const payload = await resp.json().catch(() => null);
+
+    if (
+      resp.status === 200 &&
+      payload &&
+      typeof payload === "object" &&
+      (payload as { code?: unknown }).code === "OK" &&
+      isValidPatrolSnapshot((payload as { data?: unknown }).data)
+    ) {
+      return {
+        ok: true,
+        patrol: (payload as { data: PatrolSnapshot }).data,
+        fetchedAt: Date.now(),
+      };
+    }
+
+    if (resp.status === 401) {
+      return {
+        ok: false,
+        kind: "unauthorized",
+        status: 401,
+        message: MONITOR_PATROL_UNAUTHORIZED_MESSAGE,
+      };
+    }
+
+    if (resp.status === 200) {
+      return {
+        ok: false,
+        kind: "error",
+        status: 200,
+        message: "巡检快照响应结构异常，请检查服务端版本",
+      };
+    }
+
+    return {
+      ok: false,
+      kind: "error",
+      status: resp.status,
+      message: `巡检快照接口请求失败（HTTP ${resp.status}）`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      kind: "error",
+      status: 0,
+      message:
+        err instanceof Error && err.message
+          ? err.message
+          : "无法连接巡检快照接口",
     };
   }
 }
