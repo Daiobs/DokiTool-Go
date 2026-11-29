@@ -142,3 +142,29 @@ func TestGateDiagnosticRedactsCredential(t *testing.T) {
 		}
 	}
 }
+
+type staticGateResolver struct {
+	ips []netip.Addr
+}
+
+func (r staticGateResolver) LookupNetIP(context.Context, string, string) ([]netip.Addr, error) {
+	return r.ips, nil
+}
+
+func TestResolvePublicHostIPsOrdersIPv4FirstAndRejectsMixedPrivate(t *testing.T) {
+	v6 := netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1946")
+	v4a := netip.MustParseAddr("93.184.216.34")
+	v4b := netip.MustParseAddr("93.184.216.35")
+
+	got, err := resolvePublicHostIPs(context.Background(), "example.com", func(h string) bool { return h == "example.com" }, staticGateResolver{ips: []netip.Addr{v6, v4a, v4b}})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(got) != 3 || got[0] != v4a || got[1] != v4b || got[2] != v6 {
+		t.Fatalf("expected IPv4-first order [%s, %s, %s], got %v", v4a, v4b, v6, got)
+	}
+
+	if _, err := resolvePublicHostIPs(context.Background(), "example.com", func(h string) bool { return h == "example.com" }, staticGateResolver{ips: []netip.Addr{v4a, netip.MustParseAddr("127.0.0.1")}}); err == nil {
+		t.Fatal("mixed public + private DNS response must be rejected")
+	}
+}

@@ -449,6 +449,38 @@ test("B1: TikTok risk and Shanghai detailed telemetry view-models & rolling vali
   assert.equal(tkHealthy.hydrationSuccessRateText, "90.0%");
   assert.equal(tkHealthy.play302SuccessRateText, "93.8%");
 
+  const tkModern = vm.buildTikTokRiskViewModel({
+    proxy_configured: false,
+    transport_mode: "chrome150",
+    hydration_ok: 5,
+    waf_blocked: 0,
+    content_not_found: 0,
+    play_302_ok: 5,
+    play_302_failed: 0,
+  });
+  assert.equal(tkModern.transportMode, "chrome150");
+  assert.equal(tkModern.transportLabel, "传输栈：chrome150");
+  assert.equal(tkModern.transportTone, "ok");
+
+  const rtRows = vm.buildRuntimeSwitchRows({
+    runtime: {
+      version: "v4.7.0",
+      shanghai_mode: "off",
+      shanghai_bilibili: false,
+      bilibili_dash: false,
+      youtube_helper: false,
+      xhs_transport: "chrome150",
+      ytdlp_enabled: false,
+      ytdlp_generic_enabled: false,
+      tbvideo_pipigx: false,
+      tbvideo_zuiyou: false,
+      stats_persistence_enabled: false,
+    },
+  });
+  const xhsRow = rtRows.find((r) => r.key === "xhs_transport");
+  assert.equal(xhsRow?.valueText, "chrome150");
+  assert.equal(xhsRow?.tone, "accent");
+
   const tkWafBlocked = vm.buildTikTokRiskViewModel({
     proxy_configured: false,
     transport_mode: "standard",

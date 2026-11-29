@@ -32,7 +32,7 @@ import (
 // These roots and the loopback dial mapping exist only in the test binary.
 // The product constructor exposes neither, and production DNS still rejects
 // loopback. Both real fhttp HTTP implementations and real TLS execute here.
-func xhsTestServer(t *testing.T, h2 bool, handler http.Handler, names ...string) (*httptest.Server, *x509.CertPool) {
+func xhsTestServer(t testing.TB, h2 bool, handler http.Handler, names ...string) (*httptest.Server, *x509.CertPool) {
 	t.Helper()
 	if len(names) == 0 {
 		names = []string{"www.rednote.com", "www.xiaohongshu.com", "xhslink.com"}
@@ -125,7 +125,7 @@ func TestXHSChrome131RealTLSAndHTTP(t *testing.T) {
 				if r.Host != "www.rednote.com" || r.RequestURI != strings.TrimPrefix(request.URL, "https://www.rednote.com") {
 					t.Error("authority or signed query bytes changed")
 				}
-				for key, want := range map[string]string{"User-Agent": xhsChrome131UA, "Accept-Encoding": "gzip,deflate", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document", "Sec-Ch-Ua-Platform": `"Windows"`} {
+				for key, want := range map[string]string{"User-Agent": xhsChrome131UA, "Accept-Encoding": "gzip, deflate, br", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document", "Sec-Ch-Ua-Platform": `"Windows"`} {
 					if r.Header.Get(key) != want {
 						t.Errorf("unexpected %s", key)
 					}
@@ -320,7 +320,7 @@ func TestXHSChrome131BodyAndHeaderLimits(t *testing.T) {
 						w.Header().Set("Content-Encoding", "gzip")
 						_, _ = w.Write(body.Bytes())
 					case "unsupported-encoding":
-						w.Header().Set("Content-Encoding", "br")
+						w.Header().Set("Content-Encoding", "zstd")
 						_, _ = io.WriteString(w, "not decoded")
 					case "headers":
 						w.Header().Set("X-Oversized", strings.Repeat("x", 4096))

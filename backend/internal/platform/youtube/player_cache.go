@@ -408,6 +408,7 @@ func (h *Helper) fetchCurrentPlayerID(ctx context.Context) (string, error) {
 		Header: http.Header{
 			"Accept":          {"*/*"},
 			"Accept-Language": {"en-US,en;q=0.9"},
+			"Accept-Encoding": {"gzip, deflate, br"},
 		},
 		Policy: fetch.Policy{
 			Purpose:         "youtube.context.iframe_api",
@@ -469,6 +470,7 @@ func (h *Helper) fetchPlayerJSVariant(ctx context.Context, playerID string, vari
 		Header: http.Header{
 			"Accept":          {"*/*"},
 			"Accept-Language": {"en-US,en;q=0.9"},
+			"Accept-Encoding": {"gzip, deflate, br"},
 		},
 		Policy: fetch.Policy{
 			Purpose:         "youtube.context.player_js",

@@ -3182,7 +3182,9 @@
             "type": "string",
             "enum": [
               "standard",
-              "chrome131"
+              "chrome131",
+              "chrome146",
+              "chrome150"
             ],
             "description": "HTTPS transport profile used for Xiaohongshu page fetches."
           },
@@ -3493,7 +3495,9 @@
             "type": "string",
             "enum": [
               "standard",
-              "chrome131"
+              "chrome131",
+              "chrome146",
+              "chrome150"
             ],
             "description": "Active TikTok metadata hydration TLS transport mode."
           },

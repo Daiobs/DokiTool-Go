@@ -105,15 +105,16 @@ func (p *Parser) WithProxyConfigured(configured bool) *Parser {
 	return p
 }
 
-// WithTransportMode records the configured hydration transport mode ("standard" or "chrome131").
+// WithTransportMode records the configured hydration transport mode
+// ("standard", "chrome131", "chrome146", or "chrome150").
 func (p *Parser) WithTransportMode(mode string) *Parser {
 	if p == nil {
 		return nil
 	}
-	if mode == "chrome131" {
-		p.transportMode = "chrome131"
+	if parsed, err := fetch.ParseBrowserProfile(mode); err == nil {
+		p.transportMode = string(parsed)
 	} else {
-		p.transportMode = "standard"
+		p.transportMode = string(fetch.ProfileStandard)
 	}
 	return p
 }

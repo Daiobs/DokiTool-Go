@@ -53,7 +53,7 @@ function valueToneTextClass(tone: "ok" | "warn" | "danger" | "muted"): string {
         </span>
         <span
           class="sp-badge mon-yth-variant-badge"
-          :class="vm.transportMode === 'chrome131' ? 'sp-badge--accent' : 'sp-badge--muted'"
+          :class="vm.transportMode !== 'standard' ? 'sp-badge--accent' : 'sp-badge--muted'"
           data-testid="tiktok-transport-badge"
         >
           {{ vm.transportLabel }}

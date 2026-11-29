@@ -137,3 +137,27 @@ func TestInstagramCacheKeyParityWithURLPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestTransportModeNormalization(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"standard", "standard"},
+		{"chrome131", "chrome131"},
+		{"chrome146", "chrome146"},
+		{"chrome150", "chrome150"},
+		{"", "standard"},
+		{"Chrome131", "standard"},
+		{"firefox", "standard"},
+	}
+	for _, tc := range cases {
+		if got := normalizeXHSTransport(tc.in); got != tc.want {
+			t.Errorf("normalizeXHSTransport(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		gotTT := toAPITikTokRiskStats(apitelemetry.TikTokRiskStats{TransportMode: tc.in})
+		if gotTT.TransportMode != tc.want {
+			t.Errorf("toAPITikTokRiskStats(TransportMode=%q) = %q, want %q", tc.in, gotTT.TransportMode, tc.want)
+		}
+	}
+}

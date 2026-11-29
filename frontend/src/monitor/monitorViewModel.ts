@@ -260,7 +260,7 @@ export function buildRuntimeSwitchRows(stats: StatsSnapshot | null): RuntimeSwit
     flag("shanghai_bilibili", "上海 B 站代理", rt.shanghai_bilibili),
     flag("bilibili_dash", "B 站 DASH 合流", rt.bilibili_dash),
     flag("youtube_helper", "YouTube 客户端助手", rt.youtube_helper),
-    { key: "xhs_transport", label: "小红书传输栈", valueText: rt.xhs_transport || "standard", tone: rt.xhs_transport === "chrome131" ? "accent" : "off" },
+    { key: "xhs_transport", label: "小红书传输栈", valueText: rt.xhs_transport || "standard", tone: rt.xhs_transport && rt.xhs_transport !== "standard" ? "accent" : "off" },
     flag("ytdlp_enabled", "yt-dlp 引擎", rt.ytdlp_enabled),
     flag("ytdlp_generic_enabled", "yt-dlp 通用长尾", rt.ytdlp_generic_enabled),
     flag("tbvideo_pipigx", "皮皮搞笑省流直链", rt.tbvideo_pipigx),
@@ -491,14 +491,9 @@ export function buildTikTokRiskViewModel(
   const rawMode =
     typeof tiktok.transport_mode === "string" ? tiktok.transport_mode.trim() : "";
   const transportMode = rawMode || "standard";
-  const transportTone: TelemetryTone =
-    transportMode === "chrome131" ? "ok" : "muted";
-  const transportLabel =
-    transportMode === "chrome131"
-      ? "传输栈：chrome131"
-      : transportMode === "standard"
-        ? "传输栈：standard"
-        : `传输栈：${transportMode}`;
+  const isBrowserTransport = transportMode !== "standard";
+  const transportTone: TelemetryTone = isBrowserTransport ? "ok" : "muted";
+  const transportLabel = `传输栈：${transportMode}`;
 
   const hydrationOk = safeNonNegInt(tiktok.hydration_ok);
   const wafBlocked = safeNonNegInt(tiktok.waf_blocked);

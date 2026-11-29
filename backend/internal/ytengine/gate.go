@@ -98,33 +98,58 @@ func (e *Engine) verifyPublicTargetHost(ctx context.Context, rawURL string) *Err
 	return nil
 }
 
-func resolvePublicHostIP(ctx context.Context, host string, allowedOutboundHost func(string) bool, resolver Resolver) (netip.Addr, error) {
+func orderGateIPsIPv4First(ips []netip.Addr) []netip.Addr {
+	ordered := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		unmapped := ip.Unmap()
+		if unmapped.Is4() {
+			ordered = append(ordered, unmapped)
+		}
+	}
+	for _, ip := range ips {
+		unmapped := ip.Unmap()
+		if !unmapped.Is4() {
+			ordered = append(ordered, unmapped)
+		}
+	}
+	return ordered
+}
+
+func resolvePublicHostIPs(ctx context.Context, host string, allowedOutboundHost func(string) bool, resolver Resolver) ([]netip.Addr, error) {
 	cleanHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if cleanHost == "" {
-		return netip.Addr{}, errors.New("empty host")
+		return nil, errors.New("empty host")
 	}
 	if allowedOutboundHost != nil && !allowedOutboundHost(cleanHost) {
-		return netip.Addr{}, fmt.Errorf("outbound host %s is not allowlisted", cleanHost)
+		return nil, fmt.Errorf("outbound host %s is not allowlisted", cleanHost)
 	}
 	if ip, err := netip.ParseAddr(cleanHost); err == nil {
 		if !fetch.PublicIP(ip) {
-			return netip.Addr{}, fmt.Errorf("non-public IP literal %s", ip)
+			return nil, fmt.Errorf("non-public IP literal %s", ip)
 		}
-		return ip.Unmap(), nil
+		return []netip.Addr{ip.Unmap()}, nil
 	}
 	if resolver == nil {
 		resolver = net.DefaultResolver
 	}
 	ips, err := resolver.LookupNetIP(ctx, "ip", cleanHost)
 	if err != nil || len(ips) == 0 {
-		return netip.Addr{}, fmt.Errorf("resolve outbound host %s: %w", cleanHost, err)
+		return nil, fmt.Errorf("resolve outbound host %s: %w", cleanHost, err)
 	}
 	for _, ip := range ips {
 		if !fetch.PublicIP(ip) {
-			return netip.Addr{}, fmt.Errorf("host %s resolved to non-public IP %s", cleanHost, ip)
+			return nil, fmt.Errorf("host %s resolved to non-public IP %s", cleanHost, ip)
 		}
 	}
-	return ips[0].Unmap(), nil
+	return orderGateIPsIPv4First(ips), nil
+}
+
+func resolvePublicHostIP(ctx context.Context, host string, allowedOutboundHost func(string) bool, resolver Resolver) (netip.Addr, error) {
+	ips, err := resolvePublicHostIPs(ctx, host, allowedOutboundHost, resolver)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	return ips[0], nil
 }
 
 func (e *Engine) resolvePublicHostIP(ctx context.Context, host string) (netip.Addr, error) {
@@ -133,6 +158,36 @@ func (e *Engine) resolvePublicHostIP(ctx context.Context, host string) (netip.Ad
 
 func (s *gateSession) resolvePublicHostIP(ctx context.Context, host string) (netip.Addr, error) {
 	return resolvePublicHostIP(ctx, host, s.allowedOutboundHost, s.resolver)
+}
+
+func (s *gateSession) resolvePublicHostIPs(ctx context.Context, host string) ([]netip.Addr, error) {
+	return resolvePublicHostIPs(ctx, host, s.allowedOutboundHost, s.resolver)
+}
+
+func (s *gateSession) dialPinnedIPs(ctx context.Context, network string, ips []netip.Addr, port string) (net.Conn, error) {
+	if len(ips) == 0 {
+		return nil, errors.New("no resolved public IPs")
+	}
+	var lastErr error
+	for i, ip := range ips {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		timeout := s.socketTimeout
+		if len(ips)-i > 1 && timeout > 2*time.Second {
+			timeout = 2 * time.Second
+		}
+		dialer := &net.Dialer{Timeout: timeout}
+		conn, err := dialer.DialContext(ctx, network, s.dialTargetAddr(ip, port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	return nil, lastErr
 }
 
 func (s *gateSession) validateOutboundPort(port string) error {
@@ -390,13 +445,14 @@ func (s *gateSession) handleConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "upstream blocked by outbound security policy: "+err.Error(), http.StatusForbidden)
 		return
 	}
-	ip, err := s.resolvePublicHostIP(reqCtx, host)
+	ips, err := s.resolvePublicHostIPs(reqCtx, host)
 	if err != nil {
 		http.Error(w, "upstream blocked by outbound security policy: "+err.Error(), http.StatusForbidden)
 		return
 	}
-	dialer := &net.Dialer{Timeout: s.socketTimeout}
-	upstreamConn, err := dialer.DialContext(reqCtx, "tcp", s.dialTargetAddr(ip, port))
+	dialCtx, dialCancel := context.WithTimeout(reqCtx, s.socketTimeout)
+	upstreamConn, err := s.dialPinnedIPs(dialCtx, "tcp", ips, port)
+	dialCancel()
 	if err != nil {
 		http.Error(w, "upstream connection failed", http.StatusBadGateway)
 		return
@@ -524,12 +580,11 @@ func (s *gateSession) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "upstream blocked by outbound security policy: "+err.Error(), http.StatusForbidden)
 			return
 		}
-		ip, err := s.resolvePublicHostIP(reqCtx, host)
+		ips, err := s.resolvePublicHostIPs(reqCtx, host)
 		if err != nil {
 			http.Error(w, "upstream blocked by outbound security policy: "+err.Error(), http.StatusForbidden)
 			return
 		}
-		targetAddr := s.dialTargetAddr(ip, port)
 		tlsCfg := &tls.Config{
 			ServerName: host,
 			MinVersion: tls.VersionTLS12,
@@ -555,8 +610,7 @@ func (s *gateSession) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			Proxy:             nil,
 			DisableKeepAlives: true,
 			DialContext: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
-				d := &net.Dialer{Timeout: s.socketTimeout}
-				conn, dialErr := d.DialContext(dialCtx, network, targetAddr)
+				conn, dialErr := s.dialPinnedIPs(dialCtx, network, ips, port)
 				if dialErr != nil {
 					return nil, dialErr
 				}
