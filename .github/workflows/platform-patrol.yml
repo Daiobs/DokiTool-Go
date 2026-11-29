@@ -63,7 +63,7 @@ jobs:
             --md-out "$out_dir/patrol-summary.md"
           )
           if [ -n "$PATROL_PLATFORMS" ]; then
-            args+=(--platforms "$PATROL_PLATFORMS")
+            args+=("--platforms=$PATROL_PLATFORMS")
           fi
           python3 -B scripts/prod-smoke/patrol.py "${args[@]}"
           cat "$out_dir/patrol-summary.md" >> "$GITHUB_STEP_SUMMARY"

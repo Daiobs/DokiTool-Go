@@ -173,6 +173,58 @@ class PlatformPatrolTests(unittest.TestCase):
             self.assertEqual(saved["summary"]["pass"], 1)
             self.assertEqual(saved["summary"]["fail"], 1)
 
+    def test_cross_language_constraints_cjk_utf8_loopback_host_and_bounds(self) -> None:
+        # 1. CJK note > 240 UTF-8 bytes must truncate cleanly to <= 220 UTF-8 bytes without splitting codepoints
+        long_cjk = "上游公开样本返回内容不可用提示需要人工检查并更新样例链接" * 8
+        self.assertGreater(len(long_cjk.encode("utf-8")), 240)
+        truncated = patrol._sanitize_note(long_cjk)
+        self.assertLessEqual(len(truncated.encode("utf-8")), 220)
+        self.assertEqual(truncated.encode("utf-8").decode("utf-8"), truncated)
+
+        # 2. Loopback/IP/redacted target_host normalizes to empty string for Go patrolHostRe parity
+        self.assertEqual(patrol._sanitize_target_host("<ip-redacted>"), "")
+        self.assertEqual(patrol._sanitize_target_host("203.0.113.42"), "")
+        self.assertEqual(patrol._sanitize_target_host("127.0.0.1"), "")
+        self.assertEqual(patrol._sanitize_target_host("snap.dokitool.com"), "snap.dokitool.com")
+
+        # 3. Latency clamped to 300000 and >64 merged platforms rejected fail-closed
+        too_many = {
+            f"plat_{i}": {
+                "id": f"plat_{i}", "tier": "tier_b", "status": "PASS",
+                "http_status": 200, "code": "OK", "latency_ms": 100,
+                "last_verified_at": "2026-11-29T08:00:00Z", "last_ok_at": "2026-11-29T08:00:00Z",
+                "consecutive_failures": 0, "source": "patrol", "note": "",
+            }
+            for i in range(64)
+        }
+        with self.assertRaises(patrol.PatrolError):
+            patrol.merge_patrol_snapshot(
+                too_many,
+                [{
+                    "id": "plat_65", "tier": "tier_b", "status": "PASS",
+                    "http_status": 200, "code": "OK", "latency_ms": 999999,
+                    "observed_at": "2026-11-29T08:00:00Z", "source": "patrol", "note": "",
+                }],
+                generated_at_utc="2026-11-29T08:00:00Z",
+                target_host="snap.dokitool.com",
+                source="patrol",
+            )
+
+        # 4. Oversized --snapshot and symlink --import-smoke rejected fail-closed
+        with tempfile.TemporaryDirectory() as td:
+            big = Path(td) / "big.json"
+            big.write_bytes(b" " * (patrol.MAX_PATROL_SNAPSHOT_BYTES + 16))
+            with self.assertRaises(patrol.PatrolError):
+                patrol.load_existing_snapshot(big)
+
+            real_smoke = Path(td) / "real.json"
+            real_smoke.write_text("{}", encoding="utf-8")
+            sym_smoke = Path(td) / "sym.json"
+            sym_smoke.symlink_to(real_smoke)
+            rc, _out, err = self._run_cli(["--import-smoke", str(sym_smoke)])
+            self.assertEqual(rc, 1)
+            self.assertIn("patrol error", err)
+
 
 if __name__ == "__main__":
     unittest.main()

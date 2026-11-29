@@ -3001,3 +3001,63 @@ test("B1 MonitorApp.vue: renders TikTokRiskCard and ShanghaiTelemetryCard passiv
     mountedDisabled.unmount();
   }
 });
+
+test("MonitorApp.vue: /api/monitor/patrol 401/500/404 failures never lock /api/stats or clear Owner token", async () => {
+  const stats = createRichStatsSnapshot();
+  globalThis.localStorage.setItem(
+    monitorStorage.OWNER_TOKEN_LOCAL_KEY,
+    VALID_OWNER_TOKEN,
+  );
+  let patrolStatus = 401;
+  globalThis.fetch = async (url) => {
+    if (String(url).startsWith("/api/monitor/patrol")) {
+      return new Response(
+        JSON.stringify({
+          schema_version: "1.0",
+          code: "INVALID_INPUT",
+          error: { code: "INVALID_INPUT", message: "denied", retryable: false },
+        }),
+        { status: patrolStatus, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(
+      JSON.stringify({ schema_version: "1.0", code: "OK", data: stats }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+
+  const mounted = mountSfcTree(MonitorApp);
+  try {
+    await new Promise((r) => setTimeout(r, 25));
+    await mounted.flush();
+
+    // Dashboard stays unlocked and Owner token stays intact despite 401 on /api/monitor/patrol
+    assert.equal(mounted.findByTestId("section-kpi-cards").length, 1);
+    assert.equal(mounted.findByTestId("monitor-unlock-form").length, 0);
+    assert.equal(mounted.findByTestId("patrol-error-banner").length, 1);
+    assert.equal(
+      globalThis.localStorage.getItem(monitorStorage.OWNER_TOKEN_LOCAL_KEY),
+      VALID_OWNER_TOKEN,
+    );
+
+    // Explicit click on patrol-refresh-btn receiving 401 STILL keeps /api/stats unlocked!
+    mounted.findByTestId("patrol-refresh-btn")[0].props.onClick();
+    await new Promise((r) => setTimeout(r, 25));
+    await mounted.flush();
+    assert.equal(mounted.findByTestId("section-kpi-cards").length, 1);
+    assert.equal(
+      globalThis.localStorage.getItem(monitorStorage.OWNER_TOKEN_LOCAL_KEY),
+      VALID_OWNER_TOKEN,
+    );
+
+    // 404 degrades gracefully to patrol-unsupported-state
+    patrolStatus = 404;
+    mounted.findByTestId("patrol-refresh-btn")[0].props.onClick();
+    await new Promise((r) => setTimeout(r, 25));
+    await mounted.flush();
+    assert.equal(mounted.findByTestId("patrol-unsupported-state").length, 1);
+    assert.equal(mounted.findByTestId("section-kpi-cards").length, 1);
+  } finally {
+    mounted.unmount();
+  }
+});

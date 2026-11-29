@@ -48,11 +48,17 @@ const headerBadge = computed<{ label: string; cls: string }>(() => {
     };
   }
   const s = props.patrol.summary;
+  if (s.total === 0) {
+    return { label: "0 平台记录", cls: "sp-badge--muted" };
+  }
   if (s.fail > 0) {
     return { label: `${s.pass}/${s.total} 通过 · ${s.fail} 失败`, cls: "mon-badge--danger" };
   }
   if (props.patrol.stale || s.warn > 0 || s.sample_stale > 0) {
     return { label: `${s.pass}/${s.total} 通过`, cls: "sp-badge--warn" };
+  }
+  if (s.skip > 0) {
+    return { label: `${s.pass}/${s.total} 通过（${s.skip} 跳过）`, cls: "sp-badge--saved" };
   }
   return { label: `${s.pass}/${s.total} 全部通过`, cls: "sp-badge--saved" };
 });
@@ -99,6 +105,17 @@ function statusBadgeClass(tone: "ok" | "warn" | "danger" | "muted"): string {
       </div>
     </div>
 
+    <!-- Non-blocking refresh warning (preserves previously loaded matrix below) -->
+    <div
+      v-if="errorMessage && !unsupported"
+      class="mon-yth-banner mon-yth-banner--warn"
+      role="status"
+      data-testid="patrol-error-banner"
+    >
+      <strong>巡检快照暂时不可用：</strong>
+      <span>{{ errorMessage }}</span>
+    </div>
+
     <!-- Graceful fallback notices -->
     <div
       v-if="unsupported"
@@ -106,16 +123,6 @@ function statusBadgeClass(tone: "ok" | "warn" | "danger" | "muted"): string {
       data-testid="patrol-unsupported-state"
     >
       当前后端暂未提供 <code class="mon-mono">/api/monitor/patrol</code> 接口（兼容旧版部署，不影响核心监控）。
-    </div>
-
-    <div
-      v-else-if="errorMessage"
-      class="mon-yth-banner mon-yth-banner--warn"
-      role="status"
-      data-testid="patrol-error-banner"
-    >
-      <strong>巡检快照暂时不可用：</strong>
-      <span>{{ errorMessage }}</span>
     </div>
 
     <div

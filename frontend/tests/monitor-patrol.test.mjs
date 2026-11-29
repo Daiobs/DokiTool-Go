@@ -239,6 +239,7 @@ test("fetchSameOriginOwnerPatrol: enforces Cookie-free GET and gracefully handle
   );
   assert.equal(unauthRes.ok, false);
   assert.equal(unauthRes.kind, "unauthorized");
+  assert.match(unauthRes.message, /\/api\/monitor\/patrol/);
 
   const malformedRes = await monitorStorage.fetchSameOriginOwnerPatrol(
     VALID_OWNER_TOKEN,
@@ -298,6 +299,31 @@ test("PlatformPatrolCard.vue: renders matrix, supports client-side tier filter, 
     // Refresh button emits read-only refresh
     mounted.findByTestId("patrol-refresh-btn")[0].props.onClick();
     assert.equal(refreshClicks, 1);
+
+    // Transient error preserves previously loaded matrix & shows non-blocking banner
+    mounted.propsRef.value = {
+      patrol: createSamplePatrolSnapshot({
+        summary: { total: 3, pass: 2, warn: 0, sample_stale: 0, fail: 0, skip: 1 },
+      }),
+      loading: false,
+      unsupported: false,
+      errorMessage: "HTTP 401：巡检接口鉴权失败（/api/monitor/patrol 仅对 owner 开放）",
+    };
+    await mounted.flush();
+    assert.equal(mounted.findByTestId("patrol-error-banner").length, 1);
+    assert.equal(mounted.findByTestId("patrol-platform-row").length, 2); // still filtered to Tier-A from previous click
+
+    // Skip-aware badge copy (never claims "全部通过" when skip > 0)
+    mounted.propsRef.value = {
+      patrol: createSamplePatrolSnapshot({
+        summary: { total: 3, pass: 2, warn: 0, sample_stale: 0, fail: 0, skip: 1 },
+      }),
+      loading: false,
+      unsupported: false,
+      errorMessage: "",
+    };
+    await mounted.flush();
+    assert.match(mounted.textOf(mounted.findByTestId("patrol-header-badge")[0]), /2\/3 通过（1 跳过）/);
 
     // Disabled state
     mounted.propsRef.value = {

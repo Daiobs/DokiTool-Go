@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -27,15 +28,19 @@ func TestMonitorPatrolAuthAndContract(t *testing.T) {
 
 	ownerTok := strings.Repeat("a", 40)
 	agentTok := strings.Repeat("b", 40)
-	reg := newTestPatrolRegistry(t, ownerTok, agentTok)
-	router, err := WithAdmissionWithRegistry(h, nil, "direct", "", DefaultAdmissionConfig(), reg)
+	friendTok := strings.Repeat("c", 40)
+	reg := newTestPatrolRegistry(t, ownerTok, agentTok, friendTok)
+	cfg := DefaultAdmissionConfig()
+	cfg.Parse.ClientBurst = 4
+	cfg.Parse.ClientRPS = 0.01
+	router, err := WithAdmissionWithRegistry(h, nil, "direct", "", cfg, reg)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	sendReq := func(method, target, tok string) *httptest.ResponseRecorder {
+	sendReqFrom := func(method, target, tok, remote string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, target, nil)
-		req.RemoteAddr = "198.51.100.77:12345"
+		req.RemoteAddr = remote
 		if tok != "" {
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
@@ -43,14 +48,35 @@ func TestMonitorPatrolAuthAndContract(t *testing.T) {
 		router.ServeHTTP(rec, req)
 		return rec
 	}
+	sendReq := func(method, target, tok string) *httptest.ResponseRecorder {
+		return sendReqFrom(method, target, tok, "198.51.100.77:12345")
+	}
 
 	// 1. Unauthenticated -> 401
 	if rec := sendReq(http.MethodGet, "/api/monitor/patrol?schema_version=1.0", ""); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unauth GET /api/monitor/patrol = %d, want 401", rec.Code)
 	}
-	// 2. Agent role -> 401
+	// 2. Agent & Friend roles -> 401
 	if rec := sendReq(http.MethodGet, "/api/monitor/patrol?schema_version=1.0", agentTok); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("agent GET /api/monitor/patrol = %d, want 401", rec.Code)
+	}
+	if rec := sendReq(http.MethodGet, "/api/monitor/patrol?schema_version=1.0", friendTok); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("friend GET /api/monitor/patrol = %d, want 401", rec.Code)
+	}
+	// 2b. Repeated unauthenticated attempts on a separate IP hit 429 RATE_LIMITED with Retry-After
+	got429 := false
+	for i := 0; i < 8; i++ {
+		rec := sendReqFrom(http.MethodGet, "/api/monitor/patrol?schema_version=1.0", "", "198.51.100.88:12345")
+		if rec.Code == http.StatusTooManyRequests {
+			if rec.Header().Get("Retry-After") == "" {
+				t.Fatalf("429 on /api/monitor/patrol missing Retry-After header")
+			}
+			got429 = true
+			break
+		}
+	}
+	if !got429 {
+		t.Fatalf("repeated unauthenticated GET /api/monitor/patrol must trigger 429 RATE_LIMITED")
 	}
 	// 3. POST with owner token -> 405 Allow: GET
 	if rec := sendReq(http.MethodPost, "/api/monitor/patrol", ownerTok); rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET" {
@@ -196,19 +222,85 @@ func TestMonitorPatrolAuthAndContract(t *testing.T) {
 		t.Fatalf("unknown JSON field must be rejected fail-closed: %+v", s)
 	}
 
+	// Oversized file (> 256 KiB) must be rejected fail-closed
+	oversizedPath := filepath.Join(tmpDir, "oversized.json")
+	_ = os.WriteFile(oversizedPath, []byte(strings.Repeat(" ", MaxPatrolSnapshotBytes+16)), 0o600)
+	if s := LoadPatrolSnapshot(oversizedPath, now); s.Available || s.LoadError != "SNAPSHOT_INVALID" {
+		t.Fatalf("oversized patrol file must be rejected fail-closed: %+v", s)
+	}
+
+	// IPv4 literal in target_host or query/sig/IP in note must be rejected fail-closed
+	ipHostPath := filepath.Join(tmpDir, "ip-host.json")
+	_ = os.WriteFile(ipHostPath, []byte(strings.Replace(validJSON, `"snap.dokitool.com"`, `"203.0.113.42"`, 1)), 0o600)
+	if s := LoadPatrolSnapshot(ipHostPath, now); s.Available || s.LoadError != "SNAPSHOT_INVALID" {
+		t.Fatalf("IPv4 literal target_host must be rejected fail-closed: %+v", s)
+	}
+	sigNotePath := filepath.Join(tmpDir, "sig-note.json")
+	_ = os.WriteFile(sigNotePath, []byte(strings.Replace(validJSON, `"items=1"`, `"failed sig=abc123"`, 1)), 0o600)
+	if s := LoadPatrolSnapshot(sigNotePath, now); s.Available || s.LoadError != "SNAPSHOT_INVALID" {
+		t.Fatalf("signature param in note must be rejected fail-closed: %+v", s)
+	}
+
 	// 10. Verify zero /api/monitor/patrol calls polluted /api/parse stats counters!
 	if h.Stats().Snapshot().Requests.Total != 0 {
 		t.Fatalf("patrol endpoint polluted /api/parse request stats: %+v", h.Stats().Snapshot().Requests)
 	}
 }
 
-func newTestPatrolRegistry(t *testing.T, ownerTok, agentTok string) *APIKeyRegistry {
+func TestPatrolCrossLanguagePythonToGoCompatibility(t *testing.T) {
+	pyBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available in test environment")
+	}
+	scriptPath := filepath.Join("..", "..", "..", "scripts", "prod-smoke", "patrol.py")
+	if _, err := os.Stat(scriptPath); err != nil {
+		t.Skipf("patrol.py not found at %s", scriptPath)
+	}
+	tmpDir := t.TempDir()
+	smokePath := filepath.Join(tmpDir, "smoke.json")
+	outPath := filepath.Join(tmpDir, "patrol.json")
+	longCJK := strings.Repeat("上游公开样本返回内容不可用请及时人工检查样例", 10)
+	smokeJSON := `{
+  "schema_version": "1.0",
+  "generated_at_utc": "2026-11-29T10:00:00Z",
+  "target_host": "<ip-redacted>",
+  "passed": true,
+  "checks": [
+    {
+      "id": "platform:douyin",
+      "group": "all_platforms",
+      "status": "PASS",
+      "http_status": 200,
+      "code": "OK",
+      "elapsed_ms": 999999,
+      "note": "` + longCJK + `"
+    }
+  ]
+}`
+	if err := os.WriteFile(smokePath, []byte(smokeJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(pyBin, "-B", scriptPath, "--import-smoke", smokePath, "--source", "smoke", "--format", "none", "--out", outPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("patrol.py --import-smoke failed: %v\n%s", err, string(out))
+	}
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	snap := LoadPatrolSnapshot(outPath, now)
+	if !snap.Enabled || !snap.Available || snap.LoadError != "" {
+		t.Fatalf("Go LoadPatrolSnapshot rejected patrol.py output: %+v", snap)
+	}
+	if snap.TargetHost != "" || len(snap.Platforms) != 1 || snap.Platforms[0].LatencyMS != 300000 {
+		t.Fatalf("unexpected cross-language parsed patrol snapshot: %+v", snap)
+	}
+}
+
+func newTestPatrolRegistry(t *testing.T, ownerTok, agentTok, friendTok string) *APIKeyRegistry {
 	t.Helper()
 	ownerAuth, err := NewOwnerAuth(ownerTok)
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest := `{"keys":[{"id":"agent-1","role":"agent","token_sha256":"` + sha256HexOf(agentTok) + `","enabled":true}]}`
+	manifest := `{"keys":[{"id":"agent-1","role":"agent","token_sha256":"` + sha256HexOf(agentTok) + `","enabled":true},{"id":"friend-1","role":"friend","token_sha256":"` + sha256HexOf(friendTok) + `","enabled":true}]}`
 	reg, err := ParseAPIKeyRegistry([]byte(manifest), true, ownerAuth, DefaultAdmissionConfig(), nil)
 	if err != nil {
 		t.Fatal(err)

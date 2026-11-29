@@ -16,11 +16,14 @@ from __future__ import annotations
 
 import argparse
 import copy
+from datetime import datetime
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import sys
 from typing import Any, Iterable, Sequence
 
@@ -39,9 +42,11 @@ VALID_STATUSES: frozenset[str] = frozenset({"PASS", "WARN", "SAMPLE_STALE", "FAI
 VALID_TIERS: frozenset[str] = frozenset({"tier_a", "tier_b"})
 _PLATFORM_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 _CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,128}$")
 _SENSITIVE_NOTE_RE = re.compile(
-    r"(?i)(?:https?://|file://|\bBearer\s|/Users/|/home/|[A-Za-z]:\\|\b(?:token|xsec_token|owner_token|access_token|cookie|authorization)\s*[=:])"
+    r"(?i)(?:https?://|file://|\bBearer\s|/Users/|/home/|[A-Za-z]:\\|\?[A-Za-z0-9_.-]+=|\b(?:token|xsec_token|owner_token|access_token|cookie|authorization|ticket|sign|signature|sig|hdnts|auth_key)\s*[=:]|\b(?:\d{1,3}\.){3}\d{1,3}\b)"
 )
+MAX_NOTE_UTF8_BYTES = 220
 
 
 class PatrolError(RuntimeError):
@@ -76,7 +81,44 @@ def _sanitize_note(raw: Any) -> str:
     cleaned = smoke.sanitize_text(str(raw or "")).replace("\r", " ").replace("\n", " ").strip()
     if _SENSITIVE_NOTE_RE.search(cleaned):
         return "[redacted]"
-    return cleaned[:220]
+    encoded = cleaned.encode("utf-8")
+    if len(encoded) > MAX_NOTE_UTF8_BYTES:
+        return encoded[:MAX_NOTE_UTF8_BYTES].decode("utf-8", errors="ignore").rstrip()
+    return cleaned
+
+
+def _sanitize_target_host(raw: Any) -> str:
+    candidate = smoke.sanitize_hostname(str(raw or "")).strip() if raw else ""
+    if not candidate or not _HOST_RE.fullmatch(candidate):
+        return ""
+    try:
+        ipaddress.ip_address(candidate)
+        return ""
+    except ValueError:
+        return candidate
+
+
+def _validate_rfc3339(raw: Any, *, required: bool = False) -> str:
+    val = str(raw or "").strip()
+    if not val:
+        if required:
+            raise PatrolError("missing required RFC3339 timestamp")
+        return ""
+    if len(val) > 40:
+        if required:
+            raise PatrolError("RFC3339 timestamp exceeds 40 characters")
+        return ""
+    try:
+        dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+    except ValueError as exc:
+        if required:
+            raise PatrolError(f"invalid RFC3339 timestamp: {exc}") from exc
+        return ""
+    if dt.tzinfo is None:
+        if required:
+            raise PatrolError("RFC3339 timestamp must include timezone offset")
+        return ""
+    return val
 
 
 def _safe_nonneg_int(raw: Any, *, maximum: int) -> int:
@@ -86,9 +128,23 @@ def _safe_nonneg_int(raw: Any, *, maximum: int) -> int:
 
 
 def _read_bounded_regular_json(path: Path, *, max_bytes: int, label: str) -> Any:
-    if path.is_symlink() or not path.is_file():
-        raise PatrolError(f"{label} must be a regular file (symlinks forbidden)")
-    raw = path.read_bytes()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise PatrolError(f"{label} must be an accessible regular file (symlinks forbidden): {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PatrolError(f"{label} must be a regular file (symlinks forbidden)")
+        if st.st_size > max_bytes:
+            raise PatrolError(f"{label} exceeds {max_bytes} byte limit")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if len(raw) > max_bytes:
         raise PatrolError(f"{label} exceeds {max_bytes} byte limit")
     try:
@@ -122,8 +178,8 @@ def load_existing_snapshot(path: Path | None) -> dict[str, dict[str, Any]]:
             "http_status": http_status,
             "code": _sanitize_code(item.get("code")),
             "latency_ms": _safe_nonneg_int(item.get("latency_ms"), maximum=300000),
-            "last_verified_at": str(item.get("last_verified_at") or ""),
-            "last_ok_at": str(item.get("last_ok_at") or ""),
+            "last_verified_at": _validate_rfc3339(item.get("last_verified_at")),
+            "last_ok_at": _validate_rfc3339(item.get("last_ok_at")),
             "consecutive_failures": _safe_nonneg_int(item.get("consecutive_failures"), maximum=100000),
             "source": str(item.get("source") or "patrol") if str(item.get("source") or "") in VALID_SOURCES else "patrol",
             "note": _sanitize_note(item.get("note")),
@@ -141,8 +197,8 @@ def extract_platform_observations_from_smoke_report(
     """Convert a sanitized prod-smoke JSON report into normalized patrol platform observations."""
     if not isinstance(smoke_report, dict) or smoke_report.get("schema_version") != smoke.SCHEMA_VERSION:
         raise PatrolError("smoke report has invalid schema_version")
-    observed_at = str(smoke_report.get("generated_at_utc") or "")
-    target_host = smoke.sanitize_hostname(str(smoke_report.get("target_host") or ""))
+    observed_at = _validate_rfc3339(smoke_report.get("generated_at_utc"))
+    target_host = _sanitize_target_host(smoke_report.get("target_host"))
     checks = smoke_report.get("checks")
     if not isinstance(checks, list):
         raise PatrolError("smoke report missing checks list")
@@ -176,7 +232,7 @@ def extract_platform_observations_from_smoke_report(
                 "status": status,
                 "http_status": http_status,
                 "code": _sanitize_code(chk.get("code")),
-                "latency_ms": max(0, int(chk.get("elapsed_ms") or 0)),
+                "latency_ms": _safe_nonneg_int(chk.get("elapsed_ms"), maximum=300000),
                 "observed_at": observed_at,
                 "source": source,
                 "note": _sanitize_note(chk.get("note")),
@@ -197,14 +253,15 @@ def merge_patrol_snapshot(
     """Merge new observations into existing state while preserving last_ok_at and consecutive_failures."""
     if source not in VALID_SOURCES:
         raise PatrolError(f"unsupported patrol source: {source!r}")
+    gen_ts = _validate_rfc3339(generated_at_utc, required=True)
     merged = copy.deepcopy(existing_by_id)
     for obs in observations:
         pid = obs["id"]
         prev = merged.get(pid) or {}
         status = obs["status"]
-        verified_at = obs.get("observed_at") or generated_at_utc
-        prev_ok = str(prev.get("last_ok_at") or "")
-        prev_fails = max(0, int(prev.get("consecutive_failures") or 0))
+        verified_at = _validate_rfc3339(obs.get("observed_at")) or gen_ts
+        prev_ok = _validate_rfc3339(prev.get("last_ok_at"))
+        prev_fails = _safe_nonneg_int(prev.get("consecutive_failures"), maximum=100000)
         if status == "PASS":
             last_ok_at = verified_at
             consec_fails = 0
@@ -221,7 +278,7 @@ def merge_patrol_snapshot(
             "status": status,
             "http_status": obs["http_status"],
             "code": _sanitize_code(obs.get("code")),
-            "latency_ms": max(0, int(obs.get("latency_ms") or 0)),
+            "latency_ms": _safe_nonneg_int(obs.get("latency_ms"), maximum=300000),
             "last_verified_at": verified_at,
             "last_ok_at": last_ok_at,
             "consecutive_failures": consec_fails,
@@ -229,6 +286,8 @@ def merge_patrol_snapshot(
             "note": _sanitize_note(obs.get("note")),
         }
 
+    if len(merged) > MAX_PATROL_PLATFORMS:
+        raise PatrolError(f"merged patrol snapshot exceeds {MAX_PATROL_PLATFORMS} platform cap")
     order_index = {pid: idx for idx, pid in enumerate(platform_order)}
     ordered_platforms = sorted(
         merged.values(),
@@ -249,8 +308,8 @@ def merge_patrol_snapshot(
     return {
         "schema_version": smoke.SCHEMA_VERSION,
         "patrol_version": PATROL_VERSION,
-        "generated_at_utc": generated_at_utc,
-        "target_host": smoke.sanitize_hostname(target_host) if target_host else "",
+        "generated_at_utc": gen_ts,
+        "target_host": _sanitize_target_host(target_host),
         "source": source,
         "summary": summary,
         "platforms": ordered_platforms,
@@ -297,7 +356,7 @@ def render_patrol_markdown(snapshot: dict[str, Any]) -> str:
 def write_atomic_utf8(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(tmp, flags, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:

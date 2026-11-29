@@ -200,7 +200,7 @@ function lockDashboard(reasonError = "") {
   submitting.value = false;
 }
 
-async function refreshPatrol(lockOnUnauthorized = false) {
+async function refreshPatrol() {
   if (!activeToken) return;
   const myGen = ++patrolGeneration;
   patrolLoading.value = true;
@@ -219,10 +219,8 @@ async function refreshPatrol(lockOnUnauthorized = false) {
       patrolError.value = "";
       return;
     }
-    if (res.kind === "unauthorized" && lockOnUnauthorized) {
-      lockDashboard(res.message);
-      return;
-    }
+    // Never lock /api/stats or wipe Owner tokens from a /api/monitor/patrol failure:
+    // /api/stats remains the sole lock authority while patrol errors stay self-contained.
     patrolUnsupported.value = false;
     patrolError.value = res.message;
   } finally {
@@ -255,7 +253,7 @@ function applyUnlockedSnapshot(
   }
   autoRefreshEnabled.value = readMonitorAutoRefresh();
   syncAutoRefreshTimer();
-  void refreshPatrol(false);
+  void refreshPatrol();
 }
 
 async function handleUnlock() {
@@ -310,7 +308,7 @@ async function refreshStats(includePatrol = false) {
       lastFetchedAt.value = res.fetchedAt;
       staleError.value = "";
       if (includePatrol) {
-        void refreshPatrol(false);
+        void refreshPatrol();
       }
       return;
     }
@@ -455,6 +453,8 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  fetchGeneration += 1;
+  patrolGeneration += 1;
   clearAutoRefreshTimer();
   clearCopiedVersionTimer();
   if (typeof document !== "undefined") {
@@ -1788,7 +1788,7 @@ onUnmounted(() => {
           :loading="patrolLoading"
           :unsupported="patrolUnsupported"
           :error-message="patrolError"
-          @refresh="refreshPatrol(true)"
+          @refresh="refreshPatrol()"
         />
 
         <!-- ================================================================ -->

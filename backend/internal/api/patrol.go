@@ -6,7 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
+	"net/netip"
 	"regexp"
 	"strings"
 	"time"
@@ -35,7 +35,7 @@ var (
 	patrolPlatformIDRe = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
 	patrolCodeRe       = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
 	patrolHostRe       = regexp.MustCompile(`^[A-Za-z0-9.-]{1,128}$`)
-	patrolSensitiveRe  = regexp.MustCompile(`(?i)(?:https?://|file://|\bBearer\s|/Users/|/home/|[A-Za-z]:\\|\b(?:token|xsec_token|owner_token|access_token|cookie|authorization)\s*[=:])`)
+	patrolSensitiveRe  = regexp.MustCompile(`(?i)(?:https?://|file://|\bBearer\s|/Users/|/home/|[A-Za-z]:\\|\?[A-Za-z0-9_.-]+=|\b(?:token|xsec_token|owner_token|access_token|cookie|authorization|ticket|sign|signature|sig|hdnts|auth_key)\s*[=:]|\b(?:\d{1,3}\.){3}\d{1,3}\b)`)
 )
 
 // PatrolSummary aggregates platform status counts in a patrol snapshot.
@@ -146,27 +146,14 @@ func sanitizePatrolNote(raw string) (string, bool) {
 }
 
 func readBoundedPatrolFile(path string) ([]byte, bool, error) {
-	linfo, err := os.Lstat(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, false, nil
-		}
-		return nil, true, errors.New("SNAPSHOT_UNREADABLE")
-	}
-	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
-		return nil, true, errors.New("SNAPSHOT_INVALID")
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, false, nil
-		}
-		return nil, true, errors.New("SNAPSHOT_UNREADABLE")
+	f, exists, err := openPatrolFileNoFollow(path)
+	if err != nil || !exists {
+		return nil, exists, err
 	}
 	defer f.Close()
 
 	finfo, err := f.Stat()
-	if err != nil || !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+	if err != nil || !finfo.Mode().IsRegular() {
 		return nil, true, errors.New("SNAPSHOT_INVALID")
 	}
 	if finfo.Size() < 2 || finfo.Size() > MaxPatrolSnapshotBytes {
@@ -231,8 +218,13 @@ func parseAndValidatePatrolSnapshot(raw []byte, now time.Time) (PatrolSnapshotRe
 		return PatrolSnapshotResponse{}, false
 	}
 	host := strings.TrimSpace(file.TargetHost)
-	if host != "" && !patrolHostRe.MatchString(host) {
-		return PatrolSnapshotResponse{}, false
+	if host != "" {
+		if !patrolHostRe.MatchString(host) {
+			return PatrolSnapshotResponse{}, false
+		}
+		if _, err := netip.ParseAddr(host); err == nil {
+			return PatrolSnapshotResponse{}, false
+		}
 	}
 	if len(file.Platforms) > maxPatrolPlatforms {
 		return PatrolSnapshotResponse{}, false

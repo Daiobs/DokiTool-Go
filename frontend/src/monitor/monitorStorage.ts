@@ -17,6 +17,8 @@ export const SAME_ORIGIN_STATS_URL = "/api/stats?schema_version=1.0";
 export const SAME_ORIGIN_PATROL_URL = "/api/monitor/patrol?schema_version=1.0";
 export const MONITOR_UNAUTHORIZED_MESSAGE =
   "HTTP 401：当前凭据无效或非 owner 角色（/api/stats 仅对 owner 开放）";
+export const MONITOR_PATROL_UNAUTHORIZED_MESSAGE =
+  "HTTP 401：巡检接口鉴权失败（/api/monitor/patrol 仅对 owner 开放）";
 
 export interface StoredOwnerToken {
   token: string;
@@ -444,7 +446,7 @@ export async function fetchSameOriginOwnerPatrol(
         ok: false,
         kind: "unauthorized",
         status: 401,
-        message: MONITOR_UNAUTHORIZED_MESSAGE,
+        message: MONITOR_PATROL_UNAUTHORIZED_MESSAGE,
       };
     }
 
