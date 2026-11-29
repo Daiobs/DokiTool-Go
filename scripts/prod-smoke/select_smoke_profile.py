@@ -37,14 +37,18 @@ LITE_SAFE_EXACT_PATHS = frozenset(
         "README.md",
         "LICENSE",
         "NOTICE",
+        "SECURITY.md",
+        "CHANGELOG.md",
         "Makefile",
         "UPSTREAM.json",
         ".gitattributes",
         ".github/upstream-watch-baseline.json",
+        ".github/PULL_REQUEST_TEMPLATE.md",
         "examples/agent_batch_download.py",
     }
 )
 LITE_SAFE_PREFIXES = (
+    ".github/ISSUE_TEMPLATE/",
     "docs/",
     "frontend/",
     "tools/dokitool-agent/",

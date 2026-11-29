@@ -2304,6 +2304,7 @@ class SmokeRunner:
                     sample_key=site_key,
                     expected_platform=None,
                     tier_b=True,
+                    respect_server_parse_policy=True,
                 )
             )
         return results

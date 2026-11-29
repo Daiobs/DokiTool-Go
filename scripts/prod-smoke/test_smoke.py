@@ -2867,6 +2867,57 @@ class ProdSmokeUnitTests(unittest.TestCase):
             dec_div = ssp.classify_smoke_profile(paths, known_platforms=known)
             self.assertEqual(dec_div.profile, "full")
 
+    def test_tier_b_respects_egress_restricted_policy_for_vimeo_and_fails_on_502(self) -> None:
+        samples = smoke.load_samples(smoke.DEFAULT_SAMPLES_PATH)
+        self.assertEqual(samples["tier_b_platforms"]["vimeo"].get("server_parse"), "egress_restricted")
+        self.assertNotIn("/sample/", samples["tier_b_platforms"]["reddit"]["url"])
+
+        # Case 1: Vimeo 403 UPSTREAM_BLOCKED short-circuits on attempt #1 as WARN (not FAIL)
+        clock = FakeClock()
+        calls: dict[str, int] = {"vimeo": 0, "reddit": 0}
+
+        def handler(sample_url: str, _rec: dict):
+            if "vimeo.com" in sample_url:
+                calls["vimeo"] += 1
+                return 403, {
+                    "schema_version": "1.0",
+                    "code": "UPSTREAM_BLOCKED",
+                    "error": {"code": "UPSTREAM_BLOCKED", "message": "blocked", "retryable": True},
+                }
+            if "reddit.com" in sample_url:
+                calls["reddit"] += 1
+                return 502, {
+                    "schema_version": "1.0",
+                    "code": "UPSTREAM_UNAVAILABLE",
+                    "error": {"code": "UPSTREAM_UNAVAILABLE", "message": "unavailable", "retryable": False},
+                }
+            return 200, make_envelope("dailymotion")
+
+        with FakeDokiServer(clock) as srv:
+            srv.custom_parse_handler = handler
+            rc, out, err = self._run_cli(
+                [
+                    "--base-url",
+                    srv.base_url,
+                    "--tier",
+                    "tier-b",
+                    "--only",
+                    "tier_b_platforms",
+                    "--platforms",
+                    "vimeo,reddit",
+                    "--format",
+                    "json",
+                ],
+                clock,
+            )
+            self.assertEqual(rc, 1, msg=err)
+            rep = json.loads(out)
+            by_id = {c["id"]: c for c in rep["checks"]}
+            self.assertEqual(by_id["tier_b:vimeo"]["status"], "WARN")
+            self.assertEqual(by_id["tier_b:vimeo"]["retry_count"], 0)
+            self.assertEqual(calls["vimeo"], 1)
+            self.assertEqual(by_id["tier_b:reddit"]["status"], "FAIL")
+
 
 if __name__ == "__main__":
     unittest.main()
