@@ -468,6 +468,213 @@ sys.exit(22)
             self.assertFalse((sb["dropin_dir"] / "zz-release-exec.conf").exists())  # type: ignore[operator]
             self.assertFalse((sb["releases_root"] / NEW_SHA).exists())  # type: ignore[operator]
 
+    def test_rollback_auto_recovers_on_start_and_smoke_failure_preserving_target_dir(self) -> None:
+        # Case 1: systemctl start fails when switching to OLD_SHA -> restores NEW_SHA drop-in & restarts service
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            sb = self._setup_sandbox(tmp, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+            deploy = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(deploy.returncode, 0, msg=deploy.stderr)
+            new_fe = (sb["releases_root"] / NEW_SHA / "frontend" / "dist").resolve()  # type: ignore[operator]
+            pre_dropin = (sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8")  # type: ignore[operator]
+            self.assertIn(f"/{NEW_SHA}/bin/dokitool", pre_dropin)
+
+            # Wrap mock systemctl so `start` fails whenever resolved ExecStart targets OLD_SHA
+            systemctl_path = tmp / "mockbin" / "systemctl"
+            orig_systemctl = systemctl_path.read_text(encoding="utf-8")
+            start_log = tmp / "state" / "systemctl-starts.log"
+            patched_systemctl = orig_systemctl.replace(
+                'if cmd in ("daemon-reload", "stop", "start"):\n    sys.exit(0)',
+                f'''if cmd in ("daemon-reload", "stop"):
+    sys.exit(0)
+if cmd == "start":
+    exec_start = ""
+    for conf in sorted(dropin_dir.glob("*.conf"), key=lambda p: p.name.encode("utf-8")):
+        in_service = False
+        for raw in conf.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                in_service = line.lower() == "[service]"
+                continue
+            if in_service and line.startswith("ExecStart="):
+                val = line[len("ExecStart="):].strip()
+                if val:
+                    exec_start = val
+    with open({str(start_log)!r}, "a", encoding="utf-8") as fh:
+        fh.write(exec_start + "\\n")
+    if {OLD_SHA!r} in exec_start:
+        sys.exit(1)
+    sys.exit(0)''',
+            )
+            systemctl_path.write_text(patched_systemctl, encoding="utf-8")
+            systemctl_path.chmod(0o755)
+
+            rb = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), "--release=build-1111111"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(rb.returncode, 0)
+            self.assertIn("automatic recovery", rb.stderr)
+            self.assertEqual((sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8"), pre_dropin)  # type: ignore[operator]
+            self.assertEqual(sb["frontend_symlink"].resolve(), new_fe)  # type: ignore[union-attr]
+            # Target release dir on disk MUST NOT be deleted by rollback recovery
+            self.assertTrue((sb["releases_root"] / OLD_SHA / "bin" / "dokitool").is_file())  # type: ignore[operator]
+            starts = start_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(starts), 2)
+            self.assertIn(OLD_SHA, starts[0])
+            self.assertIn(NEW_SHA, starts[1])
+
+        # Case 2: Post-switch smoke check fails -> restores pre-rollback drop-in & frontend symlink
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            sb = self._setup_sandbox(tmp, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+            deploy = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(deploy.returncode, 0, msg=deploy.stderr)
+            new_fe = (sb["releases_root"] / NEW_SHA / "frontend" / "dist").resolve()  # type: ignore[operator]
+            pre_dropin = (sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8")  # type: ignore[operator]
+
+            # Break public /api/platforms smoke check during rollback
+            curl_path = tmp / "mockbin" / "curl"
+            curl_path.write_text(
+                curl_path.read_text(encoding="utf-8").replace("fail_smoke = False", "fail_smoke = True"),
+                encoding="utf-8",
+            )
+            curl_path.chmod(0o755)
+
+            rb = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), "--release=build-1111111"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(rb.returncode, 0)
+            self.assertIn("post-rollback smoke checks failed", rb.stderr)
+            self.assertEqual((sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8"), pre_dropin)  # type: ignore[operator]
+            self.assertEqual(sb["frontend_symlink"].resolve(), new_fe)  # type: ignore[union-attr]
+            self.assertTrue((sb["releases_root"] / OLD_SHA / "bin" / "dokitool").is_file())  # type: ignore[operator]
+
+    def test_rollback_pre_switch_integrity_checks_frontend_manifest_symlink_and_legacy_dropin(self) -> None:
+        # Case 1: Corrupted frontend dist file listed in release-manifest.json fails closed before switch
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            sb = self._setup_sandbox(tmp, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+            deploy = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(deploy.returncode, 0, msg=deploy.stderr)
+            pre_dropin = (sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8")  # type: ignore[operator]
+            new_fe = (sb["releases_root"] / NEW_SHA / "frontend" / "dist").resolve()  # type: ignore[operator]
+
+            # Add frontend_dist_files to OLD_SHA manifest, then tamper with index.html
+            old_dir = sb["releases_root"] / OLD_SHA  # type: ignore[operator]
+            old_mf = old_dir / "release-manifest.json"
+            mf_doc = json.loads(old_mf.read_text(encoding="utf-8"))
+            mf_doc["frontend_dist_files"] = {
+                "index.html": _sha256_bytes((old_dir / "frontend" / "dist" / "index.html").read_bytes()),
+                "assets/old-chunk.js": _sha256_bytes((old_dir / "frontend" / "dist" / "assets" / "old-chunk.js").read_bytes()),
+            }
+            old_mf.write_text(json.dumps(mf_doc), encoding="utf-8")
+            (old_dir / "frontend" / "dist" / "index.html").write_text("<script>TAMPERED</script>", encoding="utf-8")
+
+            rb_tamper = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(rb_tamper.returncode, 0)
+            self.assertIn("frontend dist SHA-256 mismatch", rb_tamper.stderr)
+            self.assertEqual((sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8"), pre_dropin)  # type: ignore[operator]
+            self.assertEqual(sb["frontend_symlink"].resolve(), new_fe)  # type: ignore[union-attr]
+
+            # Case 2: Symlinked release-manifest.json fails closed before switch
+            decoy_mf = tmp / "decoy-manifest.json"
+            decoy_mf.write_text(old_mf.read_text(encoding="utf-8"), encoding="utf-8")
+            old_mf.unlink()
+            old_mf.symlink_to(decoy_mf)
+            rb_sym = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(rb_sym.returncode, 0)
+            self.assertIn("must not be a symlink", rb_sym.stderr)
+
+        # Case 3: Legacy pre-manifest release rejects commented '# ExecStart=' and accepts real '[Service] ExecStart='
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            sb = self._setup_sandbox(tmp, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+            deploy = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(deploy.returncode, 0, msg=deploy.stderr)
+
+            old_dir = sb["releases_root"] / OLD_SHA  # type: ignore[operator]
+            old_bin = old_dir / "bin" / "dokitool"
+            (old_dir / "release-manifest.json").unlink()
+            # Comment out the reference in a33-transport-exp.conf -> MUST fail closed
+            dropin_a33 = sb["dropin_dir"] / "a33-transport-exp.conf"  # type: ignore[operator]
+            dropin_a33.write_text(
+                f"[Service]\n# ExecStart={old_bin} {ACTIVE_FLAGS}\n",
+                encoding="utf-8",
+            )
+            rb_commented = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(rb_commented.returncode, 0)
+            self.assertIn("active [Service] ExecStart=", rb_commented.stderr)
+
+            # Restore real uncommented [Service] ExecStart= reference -> legacy rollback succeeds
+            dropin_a33.write_text(
+                f"[Service]\nExecStart=\nExecStart={old_bin} {ACTIVE_FLAGS}\n"
+                "ExecReload=\nExecReload=/bin/kill -HUP $MAINPID\n",
+                encoding="utf-8",
+            )
+            # Even if non-critical mtime `touch` fails after smoke checks, rollback completes cleanly with warning
+            _write_exec(tmp / "mockbin" / "touch", "#!/usr/bin/env bash\nexit 1\n")
+            rb_legacy = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rb_legacy.returncode, 0, msg=f"stdout:\n{rb_legacy.stdout}\nstderr:\n{rb_legacy.stderr}")
+            self.assertIn("Warning: failed to refresh mtime", rb_legacy.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
