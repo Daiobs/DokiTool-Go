@@ -190,6 +190,21 @@ export function createBackgroundController(
     return list;
   };
 
+  const getBroadcastTasks = (): ExtensionDownloadTask[] => {
+    const list: ExtensionDownloadTask[] = [];
+    for (const id of taskOrder) {
+      const t = tasks.get(id);
+      if (!t) continue;
+      if (t.retryPayload?.kind === "spec") {
+        const { retryPayload: _omitted, ...lite } = t;
+        list.push({ ...lite, canRetry: true });
+      } else {
+        list.push(t.retryPayload ? { ...t, canRetry: true } : { ...t });
+      }
+    }
+    return list;
+  };
+
   const countActiveTasks = (): number => {
     let count = 0;
     for (const task of tasks.values()) {
@@ -231,7 +246,7 @@ export function createBackgroundController(
     }
     broadcastToSidePanels({
       type: "TASKS_UPDATED",
-      tasks: getOrderedTasks(),
+      tasks: getBroadcastTasks(),
       ...(savedWorkFingerprints ? { savedWorkFingerprints } : {}),
     });
   };
@@ -293,6 +308,7 @@ export function createBackgroundController(
     storage,
     nowFn,
     offscreenIdleCloseMs,
+    maxConcurrentSpecDispatches: maxBatchDownloadConcurrency,
     isDisposed: () => disposed,
     nextId,
     tasks,
@@ -790,7 +806,7 @@ export function createBackgroundController(
   });
 
   chromeApi.permissions?.onAdded?.addListener(() => {
-    void dnrManager.syncDynamicDnrRules().catch(() => {});
+    void dnrManager.syncDynamicDnrRules(undefined, { force: true }).catch(() => {});
   });
 
   chromeApi.runtime.onInstalled?.addListener(() => {
@@ -810,7 +826,7 @@ export function createBackgroundController(
       // Ignore if sidePanel unavailable in unit test stub
     }
     await Promise.all([
-      dnrManager.syncDynamicDnrRules().catch(() => []),
+      dnrManager.syncDynamicDnrRules(undefined, { force: true }).catch(() => []),
       tabSyncFirewall.registerContextMenus().catch(() => {}),
       taskHistoryStore.ensureHydrated().catch(() => []),
     ]);

@@ -1,0 +1,12 @@
+export const MIN_YOUTUBE_HELPER_VERSION: string;
+export const MAX_HELPER_TITLE_CHARS: number;
+export function isValidYouTubeVideoId(videoId: unknown): videoId is string;
+export function extractYouTubeVideoId(rawUrl: string): string;
+export function isValidSignatureTimestamp(sts: unknown): sts is number;
+export function isValidTVHTML5Client(client: unknown): boolean;
+export function isValidVisitorDataToken(token: unknown): token is string;
+export function extractVisitorDataFromSwResponse(text: string): string;
+export function isValidGooglevideoPlaybackUrl(rawUrl: unknown): rawUrl is string;
+export function sanitizeHelperFilename(rawTitle: string, fallback?: string): string;
+export function compareSemver(a: string, b: string): number;
+export function isHelperVersionSupported(version: string): boolean;

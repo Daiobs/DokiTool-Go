@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import AppIcon from "./AppIcon.vue";
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { sourceUrl, readyItem } from "../utils/mediaContract";
 import { variantLabel } from "../utils/mediaSources";
+import { isRefererBlockedWebImageUrl } from "../core/media";
 import { apiConfig } from "../services/apiConfig";
 import type { MediaGroup, MediaItem } from "../types/media";
 
@@ -79,11 +80,34 @@ const handleKeydown = (e: KeyboardEvent, index: number): void => {
 };
 
 const brokenCovers = ref<Record<string, boolean>>({});
+watch(
+  () => props.videos,
+  () => {
+    if (Object.keys(brokenCovers.value).length > 0) {
+      brokenCovers.value = {};
+    }
+  },
+);
 const markCoverBroken = (raw: string): void => {
   if (raw && !brokenCovers.value[raw]) {
     brokenCovers.value = { ...brokenCovers.value, [raw]: true };
   }
 };
+
+const playlistCards = computed(() =>
+  props.videos.map((v, idx) => {
+    const rawCover = cover(v);
+    const safeCover =
+      rawCover && !isRefererBlockedWebImageUrl(rawCover) ? rawCover : "";
+    return {
+      v,
+      idx,
+      safeCover,
+      duration: visibleDuration(v),
+      quality: quality(v),
+    };
+  }),
+);
 </script>
 
 <template>
@@ -127,8 +151,8 @@ const markCoverBroken = (raw: string): void => {
     <!-- 横向滚动卡片列表 -->
     <div class="vlib-scroll ux-scrollbar-hide" role="list">
       <div
-        v-for="(v, idx) in videos"
-        :key="idx"
+        v-for="{ v, idx, safeCover, duration, quality: qualityText } in playlistCards"
+        :key="v.id || idx"
         class="vlib-card"
         :class="{
           'vlib-card--current':
@@ -161,12 +185,14 @@ const markCoverBroken = (raw: string): void => {
 
         <div class="vlib-card-cover">
           <img
-            v-if="cover(v) && !brokenCovers[cover(v)]"
-            :src="cover(v)"
+            v-if="safeCover && !brokenCovers[safeCover]"
+            :src="safeCover"
+            loading="lazy"
+            decoding="async"
             referrerpolicy="no-referrer"
             class="vlib-card-img"
             :alt="v.title || `P${idx + 1}`"
-            @error="markCoverBroken(cover(v))"
+            @error="markCoverBroken(safeCover)"
           />
           <div v-else class="vlib-card-cover-fb">
             <AppIcon class="fas fa-film"></AppIcon>
@@ -191,9 +217,9 @@ const markCoverBroken = (raw: string): void => {
           <div class="vlib-card-meta">
             <span class="vlib-duration">
               <AppIcon class="fas fa-clock"></AppIcon>
-              {{ visibleDuration(v) }}
+              {{ duration }}
             </span>
-            <span v-if="quality(v)" class="vlib-quality">{{ quality(v) }}</span>
+            <span v-if="qualityText" class="vlib-quality">{{ qualityText }}</span>
           </div>
         </div>
       </div>
@@ -365,8 +391,7 @@ const markCoverBroken = (raw: string): void => {
   border-radius: 0.375rem;
   font-size: 0.625rem;
   font-weight: 700;
-  background: rgba(0, 0, 0, 0.55);
-  backdrop-filter: blur(4px);
+  background: rgba(15, 23, 42, 0.72);
   color: #fff;
 }
 .vlib-ep-error {
@@ -402,8 +427,7 @@ const markCoverBroken = (raw: string): void => {
   width: 1.5rem;
   height: 1.5rem;
   border-radius: 0.375rem;
-  background: rgba(0, 0, 0, 0.35);
-  backdrop-filter: blur(4px);
+  background: rgba(15, 23, 42, 0.58);
 }
 
 .vlib-card-body {

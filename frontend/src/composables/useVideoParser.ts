@@ -412,7 +412,7 @@ export function useVideoParser(options: {
       let youtubeVideoId = "";
       if (clientAssistedKind === "youtube_helper") {
         const { extractYouTubeVideoId } = await import(
-          "../utils/youtubeHelperCore"
+          "../utils/youtube/helperValidation.js"
         );
         if (run !== generation || controller.signal.aborted) return;
         youtubeVideoId = extractYouTubeVideoId(url);

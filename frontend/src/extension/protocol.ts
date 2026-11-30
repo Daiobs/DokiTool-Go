@@ -239,6 +239,8 @@ export interface ExtensionDownloadTask {
   filenameWarning?: string;
   createdAt: number;
   updatedAt: number;
+  /** Lightweight retryability flag preserved when heavy spec retryPayload is omitted from Port broadcasts. */
+  canRetry?: boolean;
   retryPayload?: ExtensionTaskRetryPayload;
 }
 

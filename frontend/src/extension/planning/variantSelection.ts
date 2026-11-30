@@ -516,7 +516,7 @@ export function selectVariantByPreference(
 
   if (qualityPreference === "1080p") {
     const within1080 = preferredPool.filter(
-      (c) => c.shortEdge > 0 && c.shortEdge <= 1080,
+      (c) => c.shortEdge > 0 && c.shortEdge <= 1088,
     );
     if (within1080.length > 0) {
       within1080.sort(compareScoredCandidatesDesc);

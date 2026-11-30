@@ -571,6 +571,8 @@ async function handlePendingIntent(intent: PendingPanelIntent | null) {
   await runParseUrl(intent.url, isSameAsTab ? "tab" : "manual");
 }
 
+let snapshotConfirmedEmptyIntent = false;
+
 function applySnapshot(snapshot: ExtensionStateSnapshot) {
   const prevToken = settings.value.bearerToken.trim();
   const prevUrl = settings.value.apiBaseUrl.trim();
@@ -593,9 +595,11 @@ function applySnapshot(snapshot: ExtensionStateSnapshot) {
     void refreshOwnerStatsSilently({ targetSettings: snapshot.settings });
   }
   if (snapshot.pendingIntent) {
+    snapshotConfirmedEmptyIntent = false;
     tabSync.value = snapshot.tabSync;
     void handlePendingIntent(snapshot.pendingIntent);
   } else {
+    snapshotConfirmedEmptyIntent = true;
     evaluateTabSync(snapshot.tabSync);
   }
 }
@@ -719,6 +723,7 @@ function handleLazyItemResolve(
   const nextSet = new Set(resolvingItemIds.value);
   nextSet.add(item.id);
   resolvingItemIds.value = nextSet;
+  const startGen = parseGeneration;
 
   const promise = (async (): Promise<MediaItem | null> => {
     try {
@@ -733,6 +738,9 @@ function handleLazyItemResolve(
             type: "PARSE_URL",
             url: refreshFallbackUrl,
           });
+      if (startGen !== parseGeneration) {
+        return null;
+      }
       if (!rpc.ok) {
         showToast(rpc.error || "分集解析失败", "error");
         return null;
@@ -973,8 +981,8 @@ onMounted(async () => {
     initialStateReady.value = true;
   }
 
-  // Cold-start safety net: check session pending intent directly if none consumed yet
-  if (consumedIntentIds.size === 0) {
+  // Cold-start safety net: check session pending intent directly only if snapshot did not confirm empty intent
+  if (consumedIntentIds.size === 0 && !snapshotConfirmedEmptyIntent) {
     const intentRes = await sendSidePanelRequest({ type: "CONSUME_INTENT" });
     if (intentRes.ok && intentRes.data.intent) {
       await handlePendingIntent(intentRes.data.intent);

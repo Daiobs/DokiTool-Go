@@ -225,7 +225,7 @@ test('checkbox change toggles once and checkbox key events do not select the epi
   const module = { exports: {} };
   const require = createRequire(import.meta.url);
   new Function('require', 'module', 'exports', code.code)(
-    (id) => id === './AppIcon.vue' ? { __esModule:true,default:{render:()=>h('i')} } : id === '../utils/mediaContract' ? mediaContract : id === '../utils/mediaSources' ? mediaSources : id === '../services/apiConfig' ? configuration : require(id),
+    (id) => id === './AppIcon.vue' ? { __esModule:true,default:{render:()=>h('i')} } : id === '../utils/mediaContract' ? mediaContract : id === '../utils/mediaSources' ? mediaSources : id === '../services/apiConfig' ? configuration : id === '../core/media' ? { isRefererBlockedWebImageUrl: () => false } : require(id),
     module, module.exports,
   );
   const element = (type) => ({ type, props: {}, children: [], parent: null });
@@ -3670,7 +3670,10 @@ test('App.vue lazy-loads youtubeHelperCore, useMediaDownload, and DownloadCard w
     warmApp.mount(warmRoot);
     await new Promise(r => setTimeout(r, 10));
     assert.equal(restoreCalls, 1);
-    assert.equal(opfsCalls, 1);
+    // Web SPA homepage must NEVER eagerly import youtubeHelperCore even when navigator.storage.getDirectory exists
+    // (YouTube OPFS muxing runs exclusively in the MV3 extension's Offscreen document).
+    assert.equal(opfsCalls, 0);
+    assert.equal(hooksWarm.loaded.includes('./utils/youtubeHelperCore'), false);
 
     const store = storeMod.useVideoStore(warmPinia);
     store.setResult(fixture(base));

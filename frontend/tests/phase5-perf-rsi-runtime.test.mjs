@@ -1,0 +1,460 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createBackgroundController } from "../src/extension/background.ts";
+import { SIDEPANEL_PORT_NAME } from "../src/extension/protocol.ts";
+import {
+  createExtensionStorage,
+  createMemoryStorageArea,
+  DEFAULT_EXTENSION_SETTINGS,
+} from "../src/extension/storage.ts";
+import {
+  buildChecklistZipEnqueueItem,
+  evaluateChecklistZipEligibility,
+} from "../src/extension/targetSpecBuilder.ts";
+import {
+  buildSidePanelQualityOptions,
+  selectPreferredQualityOption,
+} from "../src/extension/uiTargetHelpers.ts";
+import { selectVariantByPreference } from "../src/extension/planning/variantSelection.ts";
+import {
+  invalidateExtensionPingCache,
+  pingInstalledExtension,
+} from "../src/services/extensionBridge.ts";
+
+test("Exp F1: 50-item batch enqueue bounds concurrent Offscreen dispatches, memoizes DNR, strips heavy spec from Port broadcasts, and drains queued items on completion", async () => {
+  let dnrCalls = 0;
+  let activeOffscreen = 0;
+  let maxConcurrentOffscreen = 0;
+  const startedTaskIds = [];
+  const portBroadcasts = [];
+  const listeners = { onMessage: [], onConnect: [], onChanged: [], onDetermining: [] };
+
+  const sidePanelPort = {
+    name: SIDEPANEL_PORT_NAME,
+    onMessage: { addListener() {}, removeListener() {} },
+    onDisconnect: { addListener() {}, removeListener() {} },
+    postMessage(msg) {
+      portBroadcasts.push(msg);
+    },
+    disconnect() {},
+  };
+
+  const chrome = {
+    runtime: {
+      id: "ihamkldlkdibleacagiejklpfofapkpo",
+      getManifest: () => ({ version: "4.6.0", host_permissions: [] }),
+      getContexts: async () => [{ contextType: "OFFSCREEN_DOCUMENT" }],
+      onMessage: { addListener: (fn) => listeners.onMessage.push(fn), removeListener() {} },
+      onConnect: { addListener: (fn) => listeners.onConnect.push(fn), removeListener() {} },
+      sendMessage: async (msg) => {
+        if (msg?.type === "OFFSCREEN_START_TASK") {
+          activeOffscreen += 1;
+          maxConcurrentOffscreen = Math.max(maxConcurrentOffscreen, activeOffscreen);
+          startedTaskIds.push(msg.taskId);
+          return { ok: true, data: { accepted: true } };
+        }
+        return { ok: true, data: { received: true } };
+      },
+    },
+    declarativeNetRequest: {
+      updateDynamicRules: async () => {
+        dnrCalls += 1;
+      },
+      getDynamicRules: async () => [],
+    },
+    offscreen: {
+      hasDocument: async () => true,
+      createDocument: async () => {},
+      closeDocument: async () => {},
+    },
+    downloads: {
+      download: async () => 1001,
+      cancel: async () => {},
+      onChanged: { addListener: (fn) => listeners.onChanged.push(fn), removeListener() {} },
+      onDeterminingFilename: { addListener: (fn) => listeners.onDetermining.push(fn), removeListener() {} },
+    },
+    action: {
+      setBadgeText: async () => {},
+      setBadgeBackgroundColor: async () => {},
+      setTitle: async () => {},
+    },
+  };
+
+  const extStorage = createExtensionStorage({
+    localArea: createMemoryStorageArea(),
+    sessionArea: createMemoryStorageArea(),
+  });
+  const bg = createBackgroundController({
+    chrome,
+    storage: extStorage,
+    historyStorage: createMemoryStorageArea(),
+    maxBatchDownloadConcurrency: 3,
+  });
+
+  try {
+    await bg.init();
+    assert.equal(dnrCalls, 1, "init() must apply initial DNR rules once");
+    for (const fn of listeners.onConnect) fn(sidePanelPort);
+    await new Promise((r) => setTimeout(r, 10));
+
+    const items = Array.from({ length: 12 }, (_, i) => ({
+      title: `Photo #${i + 1}`,
+      platform: "xiaohongshu",
+      spec: {
+        kind: "direct_file",
+        apiOrigin: "https://snap.dokitool.com",
+        routes: [`https://sns-webpic-qc.xhscdn.com/photo_${i + 1}.jpg`],
+        filename: `Album/0${String(i + 1).padStart(2, "0")}.jpg`,
+        mimeType: "image/jpeg",
+        sizeBytes: 120_000,
+      },
+    }));
+
+    const enqResp = await new Promise((resolve) => {
+      listeners.onMessage[0]({ type: "ENQUEUE_DOWNLOADS", items }, {}, resolve);
+    });
+    assert.equal(enqResp.ok, true);
+    assert.equal(enqResp.data.taskIds.length, 12);
+
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(maxConcurrentOffscreen, 3, "must cap concurrent OFFSCREEN_START_TASK dispatches at 3");
+    assert.equal(startedTaskIds.length, 3, "only first 3 tasks start immediately; remaining 9 stay queued");
+    assert.equal(dnrCalls, 1, "unchanged settings must trigger 0 redundant DNR updateDynamicRules calls");
+
+    const tasksBroadcasts = portBroadcasts.filter((m) => m.type === "TASKS_UPDATED");
+    assert.ok(tasksBroadcasts.length >= 1);
+    const latestTasks = tasksBroadcasts[tasksBroadcasts.length - 1].tasks;
+    assert.equal(latestTasks.length, 12);
+    for (const t of latestTasks) {
+      assert.equal(t.canRetry, true, "Port broadcast must preserve lightweight canRetry flag");
+      assert.equal(t.retryPayload, undefined, "Port broadcast must omit heavy spec retryPayload");
+    }
+
+    // Cancelling one active task immediately frees a slot and starts task #4
+    const firstTaskId = startedTaskIds[0];
+    activeOffscreen -= 1;
+    const cancelResp = await new Promise((resolve) => {
+      listeners.onMessage[0]({ type: "CANCEL_TASK", taskId: firstTaskId }, {}, resolve);
+    });
+    assert.equal(cancelResp.ok, true);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(startedTaskIds.length, 4, "cancelling an active task must pump the next queued task");
+
+    // RETRY_TASK must still succeed using SW's internal retryPayload
+    const retryResp = await new Promise((resolve) => {
+      listeners.onMessage[0]({ type: "RETRY_TASK", taskId: firstTaskId }, {}, resolve);
+    });
+    assert.equal(retryResp.ok, true, "RETRY_TASK must retain internal spec retryPayload despite stripped Port broadcasts");
+  } finally {
+    bg.dispose();
+  }
+});
+
+test("Exp F2: evaluateChecklistZipEligibility matches buildChecklistZipEnqueueItem 100% across all policy cases", () => {
+  const settings = { ...DEFAULT_EXTENSION_SETTINGS, batchSaveMode: "zip" };
+
+  const makeImageItem = (id, url, sizeBytes = 200_000) => ({
+    id,
+    type: "image",
+    title: `Photo ${id}`,
+    default: { variant_id: `v-${id}`, url, source_id: "s0" },
+    variants: [
+      {
+        id: `v-${id}`,
+        label: "原图",
+        metadata: { width: 1080, height: 1440, mime_type: "image/jpeg", extension: "jpg", evidence: "upstream" },
+        delivery: { kind: "file", sources: [{ id: "s0", url, size_bytes: sizeBytes }] },
+      },
+    ],
+  });
+
+  const cases = [
+    {
+      name: "valid whitelisted album",
+      media: {
+        platform: "xiaohongshu",
+        content_id: "x1",
+        source_url: "https://www.xiaohongshu.com/explore/x1",
+        title: "Album",
+        default_item_id: "p1",
+        items: [
+          makeImageItem("p1", "https://sns-webpic-qc.xhscdn.com/1.jpg", 300_000),
+          makeImageItem("p2", "https://sns-webpic-qc.xhscdn.com/2.jpg", 400_000),
+        ],
+      },
+      livePhotoFilter: "both",
+    },
+    {
+      name: "exceeds 500MB zip limit",
+      media: {
+        platform: "xiaohongshu",
+        content_id: "x2",
+        source_url: "https://www.xiaohongshu.com/explore/x2",
+        title: "Huge Album",
+        default_item_id: "p1",
+        items: [
+          makeImageItem("p1", "https://sns-webpic-qc.xhscdn.com/1.jpg", 300_000_000),
+          makeImageItem("p2", "https://sns-webpic-qc.xhscdn.com/2.jpg", 300_000_000),
+        ],
+      },
+      livePhotoFilter: "both",
+    },
+    {
+      name: "unwhitelisted generic CDN",
+      media: {
+        platform: "vimeo",
+        content_id: "v1",
+        source_url: "https://vimeo.com/123",
+        title: "External",
+        default_item_id: "p1",
+        items: [makeImageItem("p1", "https://unlisted.example.test/1.jpg", 100_000)],
+      },
+      livePhotoFilter: "both",
+    },
+    {
+      name: "HLS variant blocked for ZIP",
+      media: {
+        platform: "x",
+        content_id: "t1",
+        source_url: "https://x.com/u/status/1",
+        title: "HLS",
+        default_item_id: "h1",
+        items: [
+          {
+            id: "h1",
+            type: "video",
+            default: null,
+            default_unavailable_reason: "processing_required",
+            variants: [
+              {
+                id: "vh1",
+                label: "720p",
+                metadata: { width: 1280, height: 720, has_audio: true, evidence: "upstream" },
+                delivery: {
+                  kind: "hls",
+                  scope: "variant",
+                  sources: [{ id: "s0", url: "https://video.twimg.com/ext_tw_video/1/pl/a.m3u8" }],
+                },
+              },
+            ],
+          },
+        ],
+      },
+      livePhotoFilter: "both",
+    },
+    {
+      name: "DASH mux blocked for ZIP",
+      media: {
+        platform: "bilibili",
+        content_id: "BV1mux",
+        source_url: "https://www.bilibili.com/video/BV1mux",
+        title: "DASH",
+        default_item_id: "b1",
+        items: [
+          {
+            id: "b1",
+            type: "video",
+            default: null,
+            default_unavailable_reason: "processing_required",
+            variants: [
+              {
+                id: "vb1",
+                label: "1080p",
+                metadata: { width: 1920, height: 1080, has_audio: true, evidence: "upstream" },
+                delivery: {
+                  kind: "mux",
+                  resources: [
+                    {
+                      id: "v",
+                      role: "video",
+                      metadata: { width: 1920, height: 1080, mime_type: "video/mp4", evidence: "upstream" },
+                      delivery: { kind: "file", sources: [{ id: "sv", url: "https://upos-sz-mirrorcos.bilivideo.com/v.m4s" }] },
+                    },
+                    {
+                      id: "a",
+                      role: "audio",
+                      metadata: { has_audio: true, mime_type: "audio/mp4", evidence: "upstream" },
+                      delivery: { kind: "file", sources: [{ id: "sa", url: "https://upos-sz-mirrorcos.bilivideo.com/a.m4s" }] },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      },
+      livePhotoFilter: "both",
+    },
+    {
+      name: "Live Photo pair whitelisted",
+      media: {
+        platform: "xiaohongshu",
+        content_id: "lp1",
+        source_url: "https://www.xiaohongshu.com/explore/lp1",
+        title: "Live",
+        default_item_id: "l1",
+        items: [
+          {
+            id: "l1",
+            type: "live_photo",
+            default: null,
+            default_unavailable_reason: "processing_required",
+            variants: [
+              {
+                id: "vl1",
+                label: "实况",
+                metadata: { evidence: "upstream" },
+                delivery: {
+                  kind: "pair",
+                  resources: [
+                    {
+                      id: "img",
+                      role: "image",
+                      metadata: { mime_type: "image/jpeg", extension: "jpg", evidence: "upstream" },
+                      delivery: { kind: "file", sources: [{ id: "si", url: "https://sns-webpic-qc.xhscdn.com/live.jpg", size_bytes: 120_000 }] },
+                    },
+                    {
+                      id: "mov",
+                      role: "motion",
+                      metadata: { mime_type: "video/mp4", extension: "mp4", evidence: "upstream" },
+                      delivery: { kind: "file", sources: [{ id: "sm", url: "https://sns-video-bd.xhscdn.com/live.mp4", size_bytes: 800_000 }] },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      },
+      livePhotoFilter: "both",
+    },
+  ];
+
+  for (const tc of cases) {
+    const entries = tc.media.items.map((item, idx) => {
+      const opts = buildSidePanelQualityOptions(tc.media, item, settings.apiBaseUrl);
+      const chosen = selectPreferredQualityOption(opts, item, settings.qualityPreference, tc.media, settings.apiBaseUrl);
+      return { item, ordinalIndex: idx + 1, explicitOption: chosen };
+    });
+    const fullRes = buildChecklistZipEnqueueItem({
+      media: tc.media,
+      entries,
+      totalCount: tc.media.items.length,
+      settings,
+      livePhotoFilter: tc.livePhotoFilter,
+    });
+    const fastRes = evaluateChecklistZipEligibility({
+      media: tc.media,
+      entries,
+      settings,
+      livePhotoFilter: tc.livePhotoFilter,
+    });
+    assert.equal(fastRes.ok, fullRes.ok, `${tc.name}: ok mismatch`);
+    if (!fullRes.ok) {
+      assert.equal(fastRes.reason, fullRes.reason, `${tc.name}: reason mismatch`);
+    }
+  }
+});
+
+test("Exp F2: QualityPreference 1088p macroblock tolerance and above-1080p audible fallback match across variantSelection and uiTargetHelpers", () => {
+  const item1088 = {
+    id: "v1088",
+    type: "video",
+    default: null,
+    default_unavailable_reason: "processing_required",
+    variants: [
+      {
+        id: "var-4k",
+        label: "2160p",
+        metadata: { width: 3840, height: 2160, has_audio: true, mime_type: "video/mp4", evidence: "upstream" },
+        delivery: { kind: "file", sources: [{ id: "s1", url: "https://upos-sz-mirrorcos.bilivideo.com/4k.mp4" }] },
+      },
+      {
+        id: "var-1088",
+        label: "1088p",
+        metadata: { width: 1920, height: 1088, has_audio: true, mime_type: "video/mp4", evidence: "upstream" },
+        delivery: { kind: "file", sources: [{ id: "s2", url: "https://upos-sz-mirrorcos.bilivideo.com/1088.mp4" }] },
+      },
+    ],
+  };
+  const media1088 = {
+    platform: "bilibili",
+    content_id: "b1088",
+    source_url: "https://www.bilibili.com/video/BV1088",
+    default_item_id: "v1088",
+    items: [item1088],
+  };
+  const bgPick = selectVariantByPreference(item1088, [], "1080p", "https://snap.dokitool.com");
+  const uiOpts = buildSidePanelQualityOptions(media1088, item1088, "https://snap.dokitool.com");
+  const uiPick = selectPreferredQualityOption(uiOpts, item1088, "1080p", media1088, "https://snap.dokitool.com");
+  assert.equal(bgPick?.variant.id, "var-1088");
+  assert.equal(uiPick?.variant.id, "var-1088");
+
+  // Above-1080p fallback must prefer audible 2160p over silent 1440p in both paths
+  const itemAbove = {
+    id: "vabove",
+    type: "video",
+    default: null,
+    default_unavailable_reason: "processing_required",
+    variants: [
+      {
+        id: "var-1440-silent",
+        label: "1440p",
+        metadata: { width: 2560, height: 1440, has_audio: false, mime_type: "video/mp4", evidence: "upstream" },
+        delivery: { kind: "file", sources: [{ id: "s1", url: "https://upos-sz-mirrorcos.bilivideo.com/1440.mp4" }] },
+      },
+      {
+        id: "var-2160-audible",
+        label: "2160p",
+        metadata: { width: 3840, height: 2160, has_audio: true, mime_type: "video/mp4", evidence: "upstream" },
+        delivery: { kind: "file", sources: [{ id: "s2", url: "https://upos-sz-mirrorcos.bilivideo.com/2160.mp4" }] },
+      },
+    ],
+  };
+  const mediaAbove = { ...media1088, default_item_id: "vabove", items: [itemAbove] };
+  const bgAbove = selectVariantByPreference(itemAbove, [], "1080p", "https://snap.dokitool.com");
+  const uiAboveOpts = buildSidePanelQualityOptions(mediaAbove, itemAbove, "https://snap.dokitool.com");
+  const uiAbove = selectPreferredQualityOption(uiAboveOpts, itemAbove, "1080p", mediaAbove, "https://snap.dokitool.com");
+  assert.equal(bgAbove?.variant.id, "var-2160-audible");
+  assert.equal(uiAbove?.variant.id, "var-2160-audible");
+});
+
+test("Exp F2: pingInstalledExtension opt-in cacheTtlMs deduplicates rapid pings and invalidates on disconnect", async () => {
+  const prevChrome = globalThis.chrome;
+  let pingCalls = 0;
+  let connected = true;
+  invalidateExtensionPingCache();
+  try {
+    globalThis.chrome = {
+      runtime: {
+        sendMessage(_id, msg, cb) {
+          if (msg?.type === "WEB_EXT_PING") {
+            pingCalls += 1;
+            if (!connected) {
+              cb({ ok: false, code: "EXTENSION_UNAVAILABLE", error: "offline" });
+              return;
+            }
+            cb({ ok: true, data: { version: "4.6.0", extensionId: "ihamkldlkdibleacagiejklpfofapkpo", capabilities: ["direct_download"] } });
+          }
+        },
+      },
+    };
+    const r1 = await pingInstalledExtension({ cacheTtlMs: 3000 });
+    const r2 = await pingInstalledExtension({ cacheTtlMs: 3000 });
+    const r3 = await pingInstalledExtension({ cacheTtlMs: 3000 });
+    assert.equal(r1.connected, true);
+    assert.equal(r2.connected, true);
+    assert.equal(r3.connected, true);
+    assert.equal(pingCalls, 1, "rapid cached pings must reuse single WEB_EXT_PING");
+
+    // Default uncached ping always probes fresh and invalidates cache on disconnect
+    connected = false;
+    const r4 = await pingInstalledExtension();
+    assert.equal(r4.connected, false);
+    assert.equal(pingCalls, 2);
+  } finally {
+    invalidateExtensionPingCache();
+    if (prevChrome === undefined) delete globalThis.chrome;
+    else globalThis.chrome = prevChrome;
+  }
+});

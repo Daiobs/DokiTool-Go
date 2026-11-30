@@ -93,8 +93,17 @@ export const useVideoStore = defineStore("video", () => {
   };
   const updateDownload = (id: number, updates: Partial<DownloadTask>) => {
     const index = downloads.value.findIndex((item) => item.id === id);
-    if (index !== -1)
-      downloads.value[index] = { ...downloads.value[index], ...updates };
+    if (index === -1) return;
+    const current = downloads.value[index];
+    let changed = false;
+    for (const key of Object.keys(updates) as Array<keyof DownloadTask>) {
+      if (!Object.is(current[key], updates[key])) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) return;
+    downloads.value[index] = { ...current, ...updates };
   };
   const removeDownload = (id: number) => {
     const index = downloads.value.findIndex((item) => item.id === id);

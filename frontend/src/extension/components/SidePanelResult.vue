@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onUnmounted, ref, watch } from "vue";
 import type { MediaItem, UnifiedMedia } from "../../types/media";
 import { formatMediaWarnings } from "../../core/media";
 import { readyItem } from "../../utils/mediaContract";
@@ -14,6 +14,7 @@ import {
   buildBatchPrimaryCtaLabel,
   buildChecklistMultiPartRequest,
   buildChecklistSubfolderEnqueueItems,
+  evaluateChecklistZipEligibility,
   buildChecklistZipEnqueueItem,
   buildExtensionTargetContext,
   buildPrimarySingleCtaLabel,
@@ -146,7 +147,18 @@ const checklistPool = computed<MediaItem[]>(() =>
   ),
 );
 
+const qualityOptionsByItemId = computed<Map<string, SidePanelQualityOption[]>>(() => {
+  const map = new Map<string, SidePanelQualityOption[]>();
+  const origin = apiOrigin.value;
+  for (const item of props.media.items) {
+    map.set(item.id, buildSidePanelQualityOptions(props.media, item, origin));
+  }
+  return map;
+});
+
 function buildQualityOptionsFor(item: MediaItem): SidePanelQualityOption[] {
+  const cached = qualityOptionsByItemId.value.get(item.id);
+  if (cached) return cached;
   return buildSidePanelQualityOptions(props.media, item, apiOrigin.value);
 }
 
@@ -226,7 +238,7 @@ const activeItem = computed<MediaItem | null>(() =>
 );
 
 const activeQualityOptions = computed<SidePanelQualityOption[]>(() =>
-  buildSidePanelQualityOptions(props.media, activeItem.value, apiOrigin.value),
+  activeItem.value ? buildQualityOptionsFor(activeItem.value) : [],
 );
 
 const activeSelectedOption = computed<SidePanelQualityOption | null>(() =>
@@ -501,20 +513,29 @@ const batchPrimaryCtaLabel = computed(() =>
   }),
 );
 
+onUnmounted(() => {
+  if (copyResetTimer) {
+    clearTimeout(copyResetTimer);
+    copyResetTimer = null;
+  }
+  if (copyOptionResetTimer) {
+    clearTimeout(copyOptionResetTimer);
+    copyOptionResetTimer = null;
+  }
+});
+
 const zipPreviewDecision = computed(() => {
   const readyEntries = selectedChecklistEntries.value.filter((e) =>
     readyItem(e.item),
   );
   if (!readyEntries.length) return { ok: true as const, reason: "" };
-  const res = buildChecklistZipEnqueueItem({
+  return evaluateChecklistZipEligibility({
     media: props.media,
     entries: readyEntries,
-    totalCount: checklistPool.value.length,
     settings: props.settings,
     livePhotoFilter: livePhotoFilter.value,
-    workFingerprint: props.workFingerprint,
+    resolveItemOptions: buildQualityOptionsFor,
   });
-  return res.ok ? { ok: true as const, reason: "" } : { ok: false as const, reason: res.reason };
 });
 
 const effectiveSaveMode = computed<BatchSaveMode>(() =>

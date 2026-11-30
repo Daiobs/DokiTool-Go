@@ -34,7 +34,7 @@ import {
   variantLabel,
   groupVariantsForDisplay,
 } from "../utils/mediaSources";
-import { selectYouTubeMuxPair } from "../utils/youtubeHelperCore";
+import { selectYouTubeMuxPair } from "../utils/youtube/muxSelector.js";
 import { resolvePlatformPresentation } from "../utils/platforms";
 import { apiConfig } from "../services/apiConfig";
 import { t, stripSilentOnlyNotice } from "./result/resultI18n";

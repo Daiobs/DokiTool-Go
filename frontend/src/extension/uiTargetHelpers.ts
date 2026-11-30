@@ -794,38 +794,6 @@ export interface SidePanelQualityOption {
   routes: string[];
 }
 
-function uiVideoCodecPreferenceRank(rawCodec: unknown): number {
-  if (typeof rawCodec !== "string") return 0;
-  const lower = rawCodec.trim().toLowerCase();
-  if (!lower) return 0;
-  if (
-    lower === "h264" ||
-    lower === "h.264" ||
-    lower === "avc" ||
-    lower === "avc1" ||
-    lower.startsWith("avc1.") ||
-    lower === "avc3" ||
-    lower.startsWith("avc3.")
-  ) {
-    return 3;
-  }
-  if (
-    lower === "hevc" ||
-    lower === "h265" ||
-    lower === "h.265" ||
-    lower === "hev1" ||
-    lower.startsWith("hev1.") ||
-    lower === "hvc1" ||
-    lower.startsWith("hvc1.")
-  ) {
-    return 2;
-  }
-  if (lower === "av1" || lower === "av01" || lower.startsWith("av01.")) {
-    return 1;
-  }
-  return 0;
-}
-
 function estimateDashMuxByteTotals(
   variant: ReadyVariant,
   dashMux: OffscreenDashMuxSpec,
@@ -1887,10 +1855,16 @@ export function selectPreferredQualityOption(
     if (defaultOption && !defaultOption.isAudioOnly) {
       return defaultOption;
     }
-    // Fallback to lowest resolution above 1080p if all variants are >1080p, else highest
+    // Fallback to lowest resolution above 1080p with playable audio first, matching variantSelection.ts
     const above1080 = pool
       .filter((opt) => opt.shortEdge > 1088)
-      .sort((a, b) => a.shortEdge - b.shortEdge);
+      .sort((a, b) => {
+        if (a.effectiveHasAudio !== b.effectiveHasAudio) {
+          return a.effectiveHasAudio ? -1 : 1;
+        }
+        if (a.shortEdge !== b.shortEdge) return a.shortEdge - b.shortEdge;
+        return compareVideoQualityDesc(a, b, defaultVariantId);
+      });
     return above1080[0] ?? pool[0];
   }
 
@@ -2118,6 +2092,7 @@ export {
   buildSpecFromOption,
   buildSingleDownloadEnqueueItem,
   buildChecklistSubfolderEnqueueItems,
+  evaluateChecklistZipEligibility,
   buildChecklistZipEnqueueItem,
   buildChecklistMultiPartRequest,
   type ChecklistItemSelectionEntry,

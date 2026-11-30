@@ -8,10 +8,8 @@ import type {
   ToastType,
   YouTubeHelperState,
 } from "../../types/media";
-import {
-  isValidGooglevideoPlaybackUrl,
-  selectYouTubeMuxPair,
-} from "../../utils/youtubeHelperCore";
+import { isValidGooglevideoPlaybackUrl } from "../../utils/youtube/helperValidation.js";
+import { selectYouTubeMuxPair } from "../../utils/youtube/muxSelector.js";
 import {
   readyItem,
   readyVariant,

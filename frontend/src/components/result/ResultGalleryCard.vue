@@ -1,5 +1,5 @@
 <script setup>
-import { ref, watch, onMounted, onUnmounted, nextTick } from "vue";
+import { computed, ref, watch, onMounted, onUnmounted, nextTick } from "vue";
 import AppIcon from "../AppIcon.vue";
 import {
   readyItem,
@@ -63,6 +63,42 @@ const singleImageItemStyle = (item) => {
     "--rs-single-img-ratio": dims ? `${dims.width} / ${dims.height}` : "4 / 3",
   };
 };
+
+const galleryItems = computed(() => {
+  const isSingle = props.imageItems.length === 1;
+  return props.imageItems.map((item) => {
+    const selected = props.selection?.selectionFor(item.id);
+    const result = getDownloadTarget(item, selected, context);
+    const url = result.kind === "file" ? result.url : "";
+    const safeUrl = props.safeImageUrl ? props.safeImageUrl(url) : url;
+    let declaredDims = null;
+    if (readyItem(item)) {
+      const meta =
+        (result && "variant" in result ? result.variant?.metadata : null) ||
+        item.variants?.find((v) => readyVariant(v))?.metadata ||
+        null;
+      const width = Number(meta?.width);
+      const height = Number(meta?.height);
+      if (
+        Number.isFinite(width) &&
+        width > 0 &&
+        Number.isFinite(height) &&
+        height > 0
+      ) {
+        declaredDims = { width, height };
+      }
+    }
+    const effectiveDims = declaredDims || loadedImageDims.value[item.id] || null;
+    const singleStyle = isSingle
+      ? {
+          "--rs-single-img-ratio": effectiveDims
+            ? `${effectiveDims.width} / ${effectiveDims.height}`
+            : "4 / 3",
+        }
+      : undefined;
+    return { item, url, safeUrl, declaredDims, singleStyle };
+  });
+});
 
 const onGalleryImageLoad = (event, itemId) => {
   const img = event?.currentTarget || event?.target;
@@ -187,26 +223,27 @@ onUnmounted(() => {
       }"
     >
       <button
-        v-for="(item, idx) in imageItems"
+        v-for="({ item, url, safeUrl, declaredDims, singleStyle }, idx) in galleryItems"
         :key="item.id"
         @click="openImageModal(idx)"
         class="rs-gallery-item"
-        :style="singleImageItemStyle(item)"
+        :style="singleStyle"
         :data-gallery-single="imageItems.length === 1 ? 'true' : undefined"
         :aria-label="`${t(locale, 'preview')} ${idx + 1}`"
       >
         <img
-          v-if="safeImageUrl(imageUrl(item))"
-          :src="safeImageUrl(imageUrl(item))"
+          v-if="safeUrl"
+          :src="safeUrl"
           :data-gallery-item-id="item.id"
-          :width="declaredImageDimensions(item)?.width || undefined"
-          :height="declaredImageDimensions(item)?.height || undefined"
+          :width="declaredDims?.width || undefined"
+          :height="declaredDims?.height || undefined"
           class="rs-gallery-img"
           :alt="`${t(locale, 'imagesTitle')} ${idx + 1}`"
           referrerpolicy="no-referrer"
           loading="lazy"
+          decoding="async"
           @load="onGalleryImageLoad($event, item.id)"
-          @error="emit('mark-image-broken', imageUrl(item))"
+          @error="emit('mark-image-broken', url)"
         />
         <div class="rs-gallery-mask">
           <AppIcon class="fas fa-search-plus"></AppIcon>
