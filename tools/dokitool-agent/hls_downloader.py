@@ -152,6 +152,18 @@ def _parse_byterange(raw: str, prev_end_exclusive: int | None) -> tuple[int, int
     return start, start + length - 1
 
 
+def _resolve_hls_child_url(base_url: str, child_uri: str) -> str:
+    """Resolve an HLS child URI against base_url while forbidding HTTPS->HTTP downgrade."""
+    resolved = urllib.parse.urljoin(base_url, child_uri)
+    base_scheme = urllib.parse.urlsplit(base_url).scheme.lower()
+    child_scheme = urllib.parse.urlsplit(resolved).scheme.lower()
+    if child_scheme not in ("http", "https"):
+        raise SecurityError(f"Unsupported HLS child URL scheme: {child_scheme or '<empty>'}")
+    if base_scheme == "https" and child_scheme != "https":
+        raise SecurityError("Refusing HTTPS-to-HTTP HLS playlist downgrade")
+    return resolved
+
+
 def parse_master_playlist_best_uri(text: str, base_url: str) -> str | None:
     """If text is an HLS master playlist, return the highest-bandwidth stream URI.
 
@@ -199,7 +211,7 @@ def parse_master_playlist_best_uri(text: str, base_url: str) -> str | None:
         raise HLSDownloadError(
             "Multi-track master HLS with separate external AUDIO rendition is not supported in single-stream mode"
         )
-    return best_uri
+    return _resolve_hls_child_url(base_url, best_uri)
 
 
 def parse_vod_media_playlist(text: str, base_url: str) -> ParsedMediaPlaylist:
@@ -238,7 +250,7 @@ def parse_vod_media_playlist(text: str, base_url: str) -> ParsedMediaPlaylist:
             uri = attrs.get("URI", "").strip()
             if not uri:
                 raise HLSDownloadError("#EXT-X-MAP missing URI")
-            abs_uri = urllib.parse.urljoin(base_url, uri)
+            abs_uri = _resolve_hls_child_url(base_url, uri)
             br: tuple[int, int] | None = None
             if "BYTERANGE" in attrs:
                 br = _parse_byterange(attrs["BYTERANGE"], None)
@@ -262,7 +274,7 @@ def parse_vod_media_playlist(text: str, base_url: str) -> ParsedMediaPlaylist:
         if not saw_extinf:
             continue
 
-        abs_url = urllib.parse.urljoin(base_url, line)
+        abs_url = _resolve_hls_child_url(base_url, line)
         seg_br: tuple[int, int] | None = None
         if pending_byterange is not None:
             length, opt_start = pending_byterange
@@ -385,30 +397,47 @@ def _fetch_hls_segment_bytes(
             raise HLSDownloadError(f"Unexpected HTTP {status} for HLS segment")
 
         cl_raw = r_hdrs.get("content-length", "").strip()
-        if cl_raw.isdigit() and int(cl_raw) > budget.remaining() and not (seg.byte_range is not None and status == 200):
-            budget.mark_exceeded()
-            raise SizeLimitExceededError(f"HLS stream exceeded {budget.max_bytes} byte limit")
+        is_200_byterange = seg.byte_range is not None and status == 200
+        if is_200_byterange:
+            assert seg.byte_range is not None
+            br_start, br_end = seg.byte_range
+            raw_hard_cap: int | None = br_end + 1
+            if raw_hard_cap > budget.remaining():
+                budget.mark_exceeded()
+                raise SizeLimitExceededError(f"HLS stream exceeded {budget.max_bytes} byte limit")
+        else:
+            br_start, br_end = 0, -1
+            raw_hard_cap = None
+            if cl_raw.isdigit() and int(cl_raw) > budget.remaining():
+                budget.mark_exceeded()
+                raise SizeLimitExceededError(f"HLS stream exceeded {budget.max_bytes} byte limit")
 
         chunks: list[bytes] = []
         raw_total = 0
-        # For a 200 response on a byterange segment, cap raw read at end+1 + reserve exact slice
-        raw_hard_cap = (seg.byte_range[1] + 1) if (seg.byte_range is not None and status == 200) else None
         while True:
             budget.check_canceled()
-            chunk = resp.read(STREAM_CHUNK_BYTES)
-            if not chunk:
-                break
             if raw_hard_cap is not None:
-                # Only need bytes up to seg.byte_range[1] + 1
                 remaining_for_slice = raw_hard_cap - raw_total
                 if remaining_for_slice <= 0:
                     break
-                take = chunk[:remaining_for_slice]
-                raw_total += len(take)
-                if raw_total > budget.max_bytes:
-                    budget.mark_exceeded()
-                    raise SizeLimitExceededError(f"HLS stream exceeded {budget.max_bytes} byte limit")
-                chunks.append(take)
+                read_size = min(STREAM_CHUNK_BYTES, remaining_for_slice)
+            else:
+                read_size = STREAM_CHUNK_BYTES
+            chunk = resp.read(read_size)
+            if not chunk:
+                break
+            if raw_hard_cap is not None:
+                take = chunk[: raw_hard_cap - raw_total]
+                chunk_start = raw_total
+                chunk_end = chunk_start + len(take)
+                # Account every wire byte read (including discarded prefix) against the shared
+                # budget so Range-ignoring 200 servers cannot amplify network transfer past max_bytes.
+                budget.reserve(len(take))
+                raw_total = chunk_end
+                # Discard prefix bytes < br_start on the fly so RAM holds at most [br_start, br_end].
+                if chunk_end > br_start:
+                    slice_from = max(0, br_start - chunk_start)
+                    chunks.append(take[slice_from:])
                 if raw_total >= raw_hard_cap:
                     break
             else:
@@ -421,16 +450,13 @@ def _fetch_hls_segment_bytes(
             raise HLSDownloadError(f"Truncated HLS segment ({len(body)} vs Content-Length {cl_raw})")
 
         if seg.byte_range is not None:
-            start, end = seg.byte_range
             assert expected_len is not None
             if status == 200:
-                if len(body) <= end:
+                if raw_total <= br_end or len(body) != expected_len:
                     raise HLSDownloadError(
-                        f"HLS byterange 200 response too short ({len(body)} bytes <= end {end})"
+                        f"HLS byterange 200 response too short ({raw_total} bytes <= end {br_end})"
                     )
-                sliced = body[start : end + 1]
-                budget.reserve(len(sliced))
-                return sliced
+                return body
             if len(body) != expected_len:
                 raise HLSDownloadError(
                     f"HLS byterange 206 length mismatch ({len(body)} vs expected {expected_len})"

@@ -186,12 +186,15 @@ def _render_subtitles_text(result: dict[str, Any]) -> str:
 def _cmd_parse(client: DokiToolClient, args: argparse.Namespace) -> int:
     env = client.parse(args.url, platform=args.platform, debug=args.debug)
     if args.resolve_item:
-        items = env.get("data", {}).get("items") or []
+        data = env.get("data") if isinstance(env, dict) and isinstance(env.get("data"), dict) else {}
+        raw_items = data.get("items")
+        items = raw_items if isinstance(raw_items, list) else []
         target = next((it for it in items if isinstance(it, dict) and it.get("id") == args.resolve_item), None)
         if target is None:
             raise DokiToolAPIError(404, "CONTENT_UNAVAILABLE", f"Item not found: {args.resolve_item}")
-        if target.get("state") == "deferred" and target.get("resolve_url"):
-            env = client.resolve(target["resolve_url"])
+        resolve_url = target.get("resolve_url")
+        if target.get("state") == "deferred" and isinstance(resolve_url, str) and resolve_url.strip():
+            env = client.resolve(resolve_url)
     _emit_output(summarize_parse_result(env, include_raw=args.raw), args.format, _render_parse_text)
     return 0
 
@@ -204,8 +207,11 @@ def _cmd_subtitles(client: DokiToolClient, args: argparse.Namespace) -> int:
         sys.stderr.write("error: writing subtitle files requires explicit --allow-write alongside --output-dir\n")
         return 2
     env = client.parse(args.url, platform=args.platform)
+    data = env.get("data") if isinstance(env, dict) and isinstance(env.get("data"), dict) else None
+    if data is None:
+        raise DokiToolAPIError(200, "INVALID_RESPONSE", "Server returned OK envelope without a valid data object")
     result = extract_subtitles_from_data(
-        env["data"],
+        data,
         client.fetcher,
         lang=args.lang,
         track_kind=args.track_kind,
