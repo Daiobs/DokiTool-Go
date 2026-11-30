@@ -525,44 +525,56 @@ func (s *Stats) RecordParse(platform, code, channel string, elapsed time.Duratio
 	s.latency[ch].observe(elapsed)
 
 	now := s.now()
-	shSnap, shGen, hasSh := s.readShanghaiSnapshot()
+	shHits, shGen, hasSh := s.readShanghaiTotalHits()
 	s.mu.Lock()
 	s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, elapsed)
-	s.applyShanghaiDeltaLocked(now, shSnap, shGen, hasSh)
+	s.applyShanghaiHitsDeltaLocked(now, shHits, shGen, hasSh)
 	s.mu.Unlock()
 }
 
-// RecordDynamicParse records one completed parse outcome supporting both core platforms and
-// bounded dynamic platform keys (up to MaxDynamicPlatforms distinct keys; excess keys spill to ytdlp_other).
-func (s *Stats) RecordDynamicParse(platform, code, channel string, elapsed time.Duration) {
+// recordCachedParse records a fresh cache hit and its parse outcome under a single
+// Stats.mu critical section without polling Shanghai counters (cache hits never hit Shanghai).
+func (s *Stats) recordCachedParse(routePlatform, dynamicPlatform, code, channel string, elapsed time.Duration) {
 	if s == nil {
 		return
 	}
 	cIdx := outcomeCodeIndex(code)
 	ch := channelIdx(channel)
+	s.cacheCh[ch].hits.Add(1)
 	s.latency[ch].observe(elapsed)
 
 	now := s.now()
-	shSnap, shGen, hasSh := s.readShanghaiSnapshot()
-
-	if pIdx := corePlatformIndex(platform); pIdx >= 0 {
-		s.outcomes[pIdx][cIdx][ch].Add(1)
-		s.mu.Lock()
-		s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, elapsed)
-		s.applyShanghaiDeltaLocked(now, shSnap, shGen, hasSh)
-		s.mu.Unlock()
-		return
+	if routePlatform == PlatformGeneric {
+		if dynamicPlatform != "" && IsValidDynamicPlatformKey(dynamicPlatform) {
+			if pIdx := corePlatformIndex(dynamicPlatform); pIdx >= 0 {
+				s.outcomes[pIdx][cIdx][ch].Add(1)
+				s.mu.Lock()
+				s.getDailyBucketLocked(now).cacheHits++
+				s.getHourlyBucketLocked(now).cacheHits++
+				s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, elapsed)
+				s.mu.Unlock()
+				return
+			}
+			s.mu.Lock()
+			s.getDailyBucketLocked(now).cacheHits++
+			s.getHourlyBucketLocked(now).cacheHits++
+			recordedPlat := s.recordDynamicOutcomeLocked(dynamicPlatform, cIdx, ch)
+			s.recordWindowOutcomeLocked(now, recordedPlat, cIdx, elapsed)
+			s.mu.Unlock()
+			return
+		}
+		routePlatform = PlatformUnknown
 	}
-	if !IsValidDynamicPlatformKey(platform) {
-		s.outcomes[platformUnknownIdx][cIdx][ch].Add(1)
-		s.mu.Lock()
-		s.recordWindowOutcomeLocked(now, PlatformUnknown, cIdx, elapsed)
-		s.applyShanghaiDeltaLocked(now, shSnap, shGen, hasSh)
-		s.mu.Unlock()
-		return
-	}
-
+	pIdx := platformIndex(routePlatform)
+	s.outcomes[pIdx][cIdx][ch].Add(1)
 	s.mu.Lock()
+	s.getDailyBucketLocked(now).cacheHits++
+	s.getHourlyBucketLocked(now).cacheHits++
+	s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, elapsed)
+	s.mu.Unlock()
+}
+
+func (s *Stats) recordDynamicOutcomeLocked(platform string, cIdx, ch int) string {
 	recordedPlat := platform
 	if platform == PlatformYTDLPOther {
 		s.dynamicOther.outcomes[cIdx][ch]++
@@ -587,8 +599,43 @@ func (s *Stats) RecordDynamicParse(platform, code, channel string, elapsed time.
 			s.dynamicOther.outcomes[cIdx][ch]++
 		}
 	}
+	return recordedPlat
+}
+
+// RecordDynamicParse records one completed parse outcome supporting both core platforms and
+// bounded dynamic platform keys (up to MaxDynamicPlatforms distinct keys; excess keys spill to ytdlp_other).
+func (s *Stats) RecordDynamicParse(platform, code, channel string, elapsed time.Duration) {
+	if s == nil {
+		return
+	}
+	cIdx := outcomeCodeIndex(code)
+	ch := channelIdx(channel)
+	s.latency[ch].observe(elapsed)
+
+	now := s.now()
+	shHits, shGen, hasSh := s.readShanghaiTotalHits()
+
+	if pIdx := corePlatformIndex(platform); pIdx >= 0 {
+		s.outcomes[pIdx][cIdx][ch].Add(1)
+		s.mu.Lock()
+		s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, elapsed)
+		s.applyShanghaiHitsDeltaLocked(now, shHits, shGen, hasSh)
+		s.mu.Unlock()
+		return
+	}
+	if !IsValidDynamicPlatformKey(platform) {
+		s.outcomes[platformUnknownIdx][cIdx][ch].Add(1)
+		s.mu.Lock()
+		s.recordWindowOutcomeLocked(now, PlatformUnknown, cIdx, elapsed)
+		s.applyShanghaiHitsDeltaLocked(now, shHits, shGen, hasSh)
+		s.mu.Unlock()
+		return
+	}
+
+	s.mu.Lock()
+	recordedPlat := s.recordDynamicOutcomeLocked(platform, cIdx, ch)
 	s.recordWindowOutcomeLocked(now, recordedPlat, cIdx, elapsed)
-	s.applyShanghaiDeltaLocked(now, shSnap, shGen, hasSh)
+	s.applyShanghaiHitsDeltaLocked(now, shHits, shGen, hasSh)
 	s.mu.Unlock()
 }
 

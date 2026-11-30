@@ -233,6 +233,27 @@ func (s *Stats) recordWindowOutcomeLocked(now time.Time, platform string, cIdx i
 	}
 }
 
+type shanghaiHitsReader interface {
+	ShanghaiTotalHits() uint64
+}
+
+func (s *Stats) readShanghaiTotalHits() (uint64, uint64, bool) {
+	if s == nil || !s.hasShSrc.Load() {
+		return 0, 0, false
+	}
+	s.mu.RLock()
+	shSrc := s.shSrc
+	gen := s.shSrcGen
+	s.mu.RUnlock()
+	if shSrc == nil {
+		return 0, gen, false
+	}
+	if fast, ok := shSrc.(shanghaiHitsReader); ok {
+		return fast.ShanghaiTotalHits(), gen, true
+	}
+	return shSrc.ShanghaiStatsSnapshot().Total.Hits, gen, true
+}
+
 func (s *Stats) readShanghaiSnapshot() (shresolver.StatsSnapshot, uint64, bool) {
 	if s == nil || !s.hasShSrc.Load() {
 		return shresolver.StatsSnapshot{Mode: "off"}, 0, false
@@ -247,16 +268,19 @@ func (s *Stats) readShanghaiSnapshot() (shresolver.StatsSnapshot, uint64, bool) 
 	return shSrc.ShanghaiStatsSnapshot(), gen, true
 }
 
-func (s *Stats) applyShanghaiDeltaLocked(now time.Time, shSnap shresolver.StatsSnapshot, shGen uint64, hasSh bool) {
+func (s *Stats) applyShanghaiHitsDeltaLocked(now time.Time, curHits uint64, shGen uint64, hasSh bool) {
 	if !hasSh || s.shSrc == nil || s.shSrcGen != shGen {
 		return
 	}
-	curHits := shSnap.Total.Hits
 	if curHits > s.lastSyncedShanghaiHits {
 		delta := curHits - s.lastSyncedShanghaiHits
 		s.lastSyncedShanghaiHits = curHits
 		s.getDailyBucketLocked(now).shanghaiHits += delta
 	}
+}
+
+func (s *Stats) applyShanghaiDeltaLocked(now time.Time, shSnap shresolver.StatsSnapshot, shGen uint64, hasSh bool) {
+	s.applyShanghaiHitsDeltaLocked(now, shSnap.Total.Hits, shGen, hasSh)
 }
 
 func (s *Stats) syncShanghaiHits(now time.Time) {

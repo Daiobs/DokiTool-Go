@@ -35,10 +35,14 @@ var (
 )
 
 type Policy struct {
-	Platform           string
-	Purpose            string
-	AllowedURL         func(string) bool
-	RewriteRedirect    func(string) string
+	Platform        string
+	Purpose         string
+	AllowedURL      func(string) bool
+	RewriteRedirect func(string) string
+	// StopRedirect, when non-nil and FollowRedirects is true, is invoked with
+	// each policy-approved redirect target URL before dialing that target.
+	// Returning true records the target in Response.History and stops early.
+	StopRedirect       func(string) bool
 	Timeout            time.Duration
 	MaxBytes           int64
 	MaxHeaderBytes     int64
@@ -106,6 +110,14 @@ type dnsCacheEntry struct {
 	expiresAt time.Time
 }
 
+type dnsInflightCall struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	ips     []netip.Addr
+	err     error
+}
+
 type Client struct {
 	resolver       Resolver
 	transport      roundTrip
@@ -123,9 +135,10 @@ type Client struct {
 	pool    map[transportKey]*list.Element
 	poolLRU *list.List
 
-	dnsMu    sync.Mutex
-	dnsCache map[string]*list.Element
-	dnsLRU   *list.List
+	dnsMu       sync.Mutex
+	dnsCache    map[string]*list.Element
+	dnsLRU      *list.List
+	dnsInflight map[string]*dnsInflightCall
 
 	browserPoolMu         sync.Mutex
 	browserPool           map[browserPoolKey]*list.Element
@@ -199,29 +212,92 @@ func (c *Client) lookupPublicIPs(ctx context.Context, host string) ([]netip.Addr
 	key := strings.ToLower(strings.TrimSuffix(host, "."))
 	c.dnsMu.Lock()
 	ttl := c.dnsCacheTTL
-	if ttl > 0 && c.dnsCache != nil {
-		if elem, ok := c.dnsCache[key]; ok {
-			entry := elem.Value.(*dnsCacheEntry)
-			if c.currentTime().Before(entry.expiresAt) {
-				c.dnsLRU.MoveToFront(elem)
-				cached := append([]netip.Addr(nil), entry.ips...)
-				c.dnsMu.Unlock()
-				if len(cached) == 0 {
-					return nil, ErrPolicy
-				}
-				for _, ip := range cached {
-					if !PublicIP(ip) {
+	if ttl > 0 {
+		if c.dnsCache != nil {
+			if elem, ok := c.dnsCache[key]; ok {
+				entry := elem.Value.(*dnsCacheEntry)
+				if c.currentTime().Before(entry.expiresAt) {
+					c.dnsLRU.MoveToFront(elem)
+					cached := append([]netip.Addr(nil), entry.ips...)
+					c.dnsMu.Unlock()
+					if len(cached) == 0 {
 						return nil, ErrPolicy
 					}
+					for _, ip := range cached {
+						if !PublicIP(ip) {
+							return nil, ErrPolicy
+						}
+					}
+					return cached, nil
 				}
-				return cached, nil
+				c.dnsLRU.Remove(elem)
+				delete(c.dnsCache, key)
 			}
-			c.dnsLRU.Remove(elem)
-			delete(c.dnsCache, key)
 		}
+		if c.dnsInflight == nil {
+			c.dnsInflight = make(map[string]*dnsInflightCall)
+		}
+		if call, ok := c.dnsInflight[key]; ok {
+			call.waiters++
+			c.dnsMu.Unlock()
+			return c.awaitDNSInflight(ctx, call)
+		}
+		lookupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		call := &dnsInflightCall{
+			done:    make(chan struct{}),
+			cancel:  cancel,
+			waiters: 1,
+		}
+		c.dnsInflight[key] = call
+		c.dnsMu.Unlock()
+
+		go func() {
+			defer cancel()
+			ips, err := c.resolveAndCachePublicIPs(lookupCtx, key, host, true)
+			c.dnsMu.Lock()
+			call.ips = ips
+			call.err = err
+			if c.dnsInflight[key] == call {
+				delete(c.dnsInflight, key)
+			}
+			close(call.done)
+			c.dnsMu.Unlock()
+		}()
+		return c.awaitDNSInflight(ctx, call)
 	}
 	c.dnsMu.Unlock()
 
+	return c.resolveAndCachePublicIPs(ctx, key, host, false)
+}
+
+func (c *Client) awaitDNSInflight(ctx context.Context, call *dnsInflightCall) ([]netip.Addr, error) {
+	select {
+	case <-call.done:
+		if call.err != nil {
+			return nil, call.err
+		}
+		out := append([]netip.Addr(nil), call.ips...)
+		if len(out) == 0 {
+			return nil, ErrPolicy
+		}
+		for _, ip := range out {
+			if !PublicIP(ip) {
+				return nil, ErrPolicy
+			}
+		}
+		return out, nil
+	case <-ctx.Done():
+		c.dnsMu.Lock()
+		call.waiters--
+		if call.waiters <= 0 && call.cancel != nil {
+			call.cancel()
+		}
+		c.dnsMu.Unlock()
+		return nil, ctx.Err()
+	}
+}
+
+func (c *Client) resolveAndCachePublicIPs(ctx context.Context, key, host string, cacheEnabled bool) ([]netip.Addr, error) {
 	ips, err := c.resolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
 		return nil, err
@@ -231,7 +307,7 @@ func (c *Client) lookupPublicIPs(ctx context.Context, host string) ([]netip.Addr
 	}
 	for _, ip := range ips {
 		if !PublicIP(ip) {
-			if ttl > 0 {
+			if cacheEnabled {
 				c.dnsMu.Lock()
 				if elem, ok := c.dnsCache[key]; ok {
 					c.dnsLRU.Remove(elem)
@@ -242,7 +318,7 @@ func (c *Client) lookupPublicIPs(ctx context.Context, host string) ([]netip.Addr
 			return nil, ErrPolicy
 		}
 	}
-	if ttl > 0 {
+	if cacheEnabled {
 		c.dnsMu.Lock()
 		if c.dnsCacheTTL > 0 {
 			if c.dnsCache == nil {
@@ -464,6 +540,11 @@ func (c *Client) Do(parent context.Context, in Request) (Response, error) {
 		out := Response{StatusCode: response.StatusCode, Header: response.Header.Clone(), URL: current, History: append([]string(nil), history...)}
 		isRedirect := response.StatusCode == 301 || response.StatusCode == 302 || response.StatusCode == 303 || response.StatusCode == 307 || response.StatusCode == 308
 		if isRedirect && p.FollowRedirects {
+			// Drain small redirect bodies before closing so HTTP/1.1 Keep-Alive
+			// connections can return cleanly to the idle pool.
+			if method != http.MethodHead && response.ContentLength <= 4096 {
+				_, _ = io.CopyN(io.Discard, response.Body, 4096)
+			}
 			response.Body.Close()
 			if hop >= p.MaxRedirects {
 				return Response{}, ErrRedirect
@@ -487,6 +568,17 @@ func (c *Client) Do(parent context.Context, in Request) (Response, error) {
 					next = parsed
 				}
 			}
+			nextStr := next.String()
+			if p.StopRedirect != nil {
+				if _, err := checkedURL(nextStr); err != nil || !p.AllowedURL(nextStr) {
+					return Response{}, ErrPolicy
+				}
+				if p.StopRedirect(nextStr) {
+					history = append(history, nextStr)
+					out.History = append([]string(nil), history...)
+					return out, nil
+				}
+			}
 			if p.AutoReferer {
 				// Match libcurl AUTOREFERER, including cross-origin and HTTPS to
 				// HTTP redirects. Every target is still checked before DNS/IO.
@@ -507,7 +599,7 @@ func (c *Client) Do(parent context.Context, in Request) (Response, error) {
 				headers.Del("Content-Type")
 				headers.Del("Content-Length")
 			}
-			current = next.String()
+			current = nextStr
 			history = append(history, current)
 			continue
 		}
@@ -774,8 +866,8 @@ func (c *Client) newPooledTransport(lowerHost, port string, verifiedIP netip.Add
 		// DialContext/TLSClientConfig would otherwise silently downgrade every
 		// non-strict request to HTTP/1.1 and change the upstream fingerprint.
 		ForceAttemptHTTP2:      true,
-		MaxIdleConns:           4,
-		MaxIdleConnsPerHost:    4,
+		MaxIdleConns:           16,
+		MaxIdleConnsPerHost:    16,
 		IdleConnTimeout:        pooledIdleConnTimeout,
 		TLSHandshakeTimeout:    10 * time.Second,
 		ResponseHeaderTimeout:  20 * time.Second,

@@ -1,11 +1,15 @@
 package unified
 
 import (
+	"encoding/json"
 	"math/big"
+	"strconv"
 	"strings"
 )
 
 const maxPublicSourceSize = 9007199254740991
+
+var maxPublicSourceSizeBig = big.NewInt(maxPublicSourceSize)
 
 // projectPublicSources changes only Source fields on PublicView's deep copy.
 // Raw observations and identities keep their PHP-compatible representation.
@@ -47,11 +51,51 @@ func projectPublicSource(source Object) {
 			}
 		}
 	}
-	if size, valid := schemaNumber(source["size_bytes"]); valid {
-		// Keep malformed values for validation to reject. Only an exact
-		// positive integer outside the browser's safe range is omitted.
-		if size.IsInt() && size.Sign() > 0 && size.Num().Cmp(big.NewInt(maxPublicSourceSize)) > 0 {
+	rawSize, exists := source["size_bytes"]
+	if !exists || rawSize == nil {
+		return
+	}
+	switch v := rawSize.(type) {
+	case int:
+		if int64(v) > maxPublicSourceSize {
 			delete(source, "size_bytes")
+		}
+	case int64:
+		if v > maxPublicSourceSize {
+			delete(source, "size_bytes")
+		}
+	case int32:
+		// Always within safe integer range.
+	case uint:
+		if uint64(v) > maxPublicSourceSize {
+			delete(source, "size_bytes")
+		}
+	case uint64:
+		if v > maxPublicSourceSize {
+			delete(source, "size_bytes")
+		}
+	case json.Number:
+		s := v.String()
+		if isCanonicalIntegerText(s) {
+			if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+				if n > maxPublicSourceSize {
+					delete(source, "size_bytes")
+				}
+				return
+			}
+		}
+		if size, valid := schemaNumber(rawSize); valid {
+			if size.IsInt() && size.Sign() > 0 && size.Num().Cmp(maxPublicSourceSizeBig) > 0 {
+				delete(source, "size_bytes")
+			}
+		}
+	default:
+		if size, valid := schemaNumber(rawSize); valid {
+			// Keep malformed values for validation to reject. Only an exact
+			// positive integer outside the browser's safe range is omitted.
+			if size.IsInt() && size.Sign() > 0 && size.Num().Cmp(maxPublicSourceSizeBig) > 0 {
+				delete(source, "size_bytes")
+			}
 		}
 	}
 }

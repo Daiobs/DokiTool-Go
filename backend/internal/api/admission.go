@@ -385,28 +385,52 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Charge the cheap catalog pool only when a fresh entry can actually be served; if it
 	// expires or is evicted at the nanosecond boundary, release catalog immediately and
 	// fall through into the real uncached parse pool.
-	if kind == parser && r.Method == http.MethodGet && a.hasFreshCachedParse(path, r.URL.RawQuery) {
-		catWait := a.catalog.currentQueueWait()
-		if catWait > 0 {
-			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(catWait + serverWriteWindow))
-		}
-		catRelease, catRetry, catCanceled := a.catalog.acquireContextForPlatform(r.Context(), client, a.now(), "")
-		if catCanceled {
-			return
-		}
-		if catRetry > 0 {
-			p, isGeneric := a.classifyParseRoute(path, r.URL.RawQuery)
-			a.stats.RecordParse(admissionStatsPlatform(p, isGeneric), "RATE_LIMITED", ChannelAnonymous, time.Since(wallStart))
-			rejectAdmission(w, r, kind, http.StatusTooManyRequests, catRetry)
-			return
-		}
-		if catWait > 0 {
-			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(serverWriteWindow))
-		}
-		served := a.tryServeFreshCachedParse(w, r, nil, wallStart)
-		catRelease()
-		if served {
-			return
+	if kind == parser && r.Method == http.MethodGet {
+		if probe, hasProbe := a.peekFreshCachedParse(path, r.URL.RawQuery); hasProbe {
+			catWait := a.catalog.currentQueueWait()
+			if catWait > 0 {
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(catWait + serverWriteWindow))
+			}
+			catRelease, catRetry, catCanceled := a.catalog.acquireContextForPlatform(r.Context(), client, a.now(), "")
+			if catCanceled {
+				return
+			}
+			if catRetry > 0 {
+				a.stats.RecordParse(admissionStatsPlatform(probe.platform, probe.platform == PlatformGeneric), "RATE_LIMITED", ChannelAnonymous, time.Since(wallStart))
+				rejectAdmission(w, r, kind, http.StatusTooManyRequests, catRetry)
+				return
+			}
+			if catWait > 0 {
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(serverWriteWindow))
+			}
+			served := a.tryServeFreshCachedParseProbe(w, r, nil, wallStart, probe)
+			catRelease()
+			if served {
+				return
+			}
+		} else if a.hasCustomFreshCachedParse(path, r.URL.RawQuery) {
+			catWait := a.catalog.currentQueueWait()
+			if catWait > 0 {
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(catWait + serverWriteWindow))
+			}
+			catRelease, catRetry, catCanceled := a.catalog.acquireContextForPlatform(r.Context(), client, a.now(), "")
+			if catCanceled {
+				return
+			}
+			if catRetry > 0 {
+				p, isGeneric := a.classifyParseRoute(path, r.URL.RawQuery)
+				a.stats.RecordParse(admissionStatsPlatform(p, isGeneric), "RATE_LIMITED", ChannelAnonymous, time.Since(wallStart))
+				rejectAdmission(w, r, kind, http.StatusTooManyRequests, catRetry)
+				return
+			}
+			if catWait > 0 {
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(serverWriteWindow))
+			}
+			served := a.tryServeFreshCachedParse(w, r, nil, wallStart)
+			catRelease()
+			if served {
+				return
+			}
 		}
 	}
 
@@ -458,8 +482,20 @@ func (a *admission) serveAuthenticated(
 	}
 	var parsedPlatform string
 	var isGeneric bool
+	var cachedProbe cachedParseProbe
+	var hasCachedProbe bool
 	if kind == parser {
-		parsedPlatform, isGeneric = a.classifyParseRoute(path, r.URL.RawQuery)
+		if r.Method == http.MethodGet {
+			if probe, ok := a.peekFreshCachedParse(path, r.URL.RawQuery); ok {
+				cachedProbe = probe
+				hasCachedProbe = true
+				parsedPlatform = probe.platform
+				isGeneric = probe.platform == PlatformGeneric
+			}
+		}
+		if !hasCachedProbe {
+			parsedPlatform, isGeneric = a.classifyParseRoute(path, r.URL.RawQuery)
+		}
 		if parsedPlatform != "" && !key.AllowsPlatform(parsedPlatform) {
 			statsPlat := admissionStatsPlatform(parsedPlatform, isGeneric)
 			if retry := key.pool.chargeFastRead(a.now()); retry > 0 {
@@ -487,15 +523,27 @@ func (a *admission) serveAuthenticated(
 	}
 
 	// 3. Zero-TOCTOU post-auth cache fast-path for fresh GET /api/parse and /api/resolve hits.
-	if kind == parser && r.Method == http.MethodGet && a.hasFreshCachedParse(path, r.URL.RawQuery) {
-		if retry := key.pool.chargeFastRead(a.now()); retry > 0 {
-			key.recordRateLimited()
-			a.stats.RecordParse(admissionStatsPlatform(parsedPlatform, isGeneric), "RATE_LIMITED", ChannelOwner, time.Since(wallStart))
-			rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
-			return
-		}
-		if a.tryServeFreshCachedParse(w, r, key, wallStart) {
-			return
+	if kind == parser && r.Method == http.MethodGet {
+		if hasCachedProbe {
+			if retry := key.pool.chargeFastRead(a.now()); retry > 0 {
+				key.recordRateLimited()
+				a.stats.RecordParse(admissionStatsPlatform(parsedPlatform, isGeneric), "RATE_LIMITED", ChannelOwner, time.Since(wallStart))
+				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
+				return
+			}
+			if a.tryServeFreshCachedParseProbe(w, r, key, wallStart, cachedProbe) {
+				return
+			}
+		} else if a.hasCustomFreshCachedParse(path, r.URL.RawQuery) {
+			if retry := key.pool.chargeFastRead(a.now()); retry > 0 {
+				key.recordRateLimited()
+				a.stats.RecordParse(admissionStatsPlatform(parsedPlatform, isGeneric), "RATE_LIMITED", ChannelOwner, time.Since(wallStart))
+				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
+				return
+			}
+			if a.tryServeFreshCachedParse(w, r, key, wallStart) {
+				return
+			}
 		}
 		// Entry expired at the exact nanosecond boundary: fall through into key.pool acquire.
 	}
@@ -574,9 +622,31 @@ func (a *admission) selectPool(r *http.Request, kind route, path string) (*pool,
 	}
 }
 
-func (a *admission) hasFreshCachedParse(path, rawQuery string) bool {
+func (a *admission) peekFreshCachedParse(path, rawQuery string) (cachedParseProbe, bool) {
+	peeker, ok := a.next.(interface {
+		peekFreshCachedParse(string, string) (cachedParseProbe, bool)
+	})
+	if !ok {
+		return cachedParseProbe{}, false
+	}
+	return peeker.peekFreshCachedParse(path, rawQuery)
+}
+
+func (a *admission) hasCustomFreshCachedParse(path, rawQuery string) bool {
+	if _, ok := a.next.(interface {
+		peekFreshCachedParse(string, string) (cachedParseProbe, bool)
+	}); ok {
+		return false
+	}
 	checker, ok := a.next.(interface{ HasFreshCachedParse(string, string) bool })
 	return ok && checker.HasFreshCachedParse(path, rawQuery)
+}
+
+func (a *admission) tryServeFreshCachedParseProbe(w http.ResponseWriter, r *http.Request, key *apiKeyEntry, wallStart time.Time, probe cachedParseProbe) bool {
+	fastServer, ok := a.next.(interface {
+		tryServeFreshCachedParseProbe(http.ResponseWriter, *http.Request, *apiKeyEntry, time.Time, cachedParseProbe) bool
+	})
+	return ok && fastServer.tryServeFreshCachedParseProbe(w, r, key, wallStart, probe)
 }
 
 func (a *admission) tryServeFreshCachedParse(w http.ResponseWriter, r *http.Request, key *apiKeyEntry, wallStart time.Time) bool {

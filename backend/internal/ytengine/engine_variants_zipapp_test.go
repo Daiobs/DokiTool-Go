@@ -543,9 +543,10 @@ func TestPopulateMissingMP4SizesRecoversProberPanicWithoutDeadlock(t *testing.T)
 	defer cancel()
 
 	const totalFormats = sizeProbeConcurrency + 2
-	w, h := int64(1280), int64(720)
 	formats := make([]Format, 0, totalFormats)
 	for i := 0; i < totalFormats; i++ {
+		h := int64(360 + i*120)
+		w := h * 16 / 9
 		formats = append(formats, Format{
 			FormatID: fmt.Sprintf("mp4-%d", i),
 			URL:      fmt.Sprintf("https://cdn.example.com/media/v%d.mp4", i),

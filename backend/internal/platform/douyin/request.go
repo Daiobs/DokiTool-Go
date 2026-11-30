@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/fetch"
@@ -15,11 +16,12 @@ import (
 )
 
 const (
-	detailEndpoint   = "https://api.amemv.com/aweme/v1/aweme/detail/"
-	originalEndpoint = "https://aweme.snssdk.com/aweme/v1/play/"
-	mobileUA         = "Mozilla/5.0 (Linux; Android 13; 2210132C Build/TKQ1.220829.002) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Mobile Safari/537.36"
-	desktopUA        = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"
-	vidResolveMax    = 30
+	detailEndpoint        = "https://api.amemv.com/aweme/v1/aweme/detail/"
+	originalEndpoint      = "https://aweme.snssdk.com/aweme/v1/play/"
+	mobileUA              = "Mozilla/5.0 (Linux; Android 13; 2210132C Build/TKQ1.220829.002) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Mobile Safari/537.36"
+	desktopUA             = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"
+	vidResolveMax         = 30
+	vidResolveConcurrency = 5
 )
 
 var shareHosts = fetch.AllowHosts(".douyin.com", ".iesdouyin.com")
@@ -74,10 +76,17 @@ func detailRequest(id string) fetch.Request {
 	}
 }
 
+func stopWhenAwemeIDFound(nextURL string) bool {
+	if isCollectionMixURL(nextURL) {
+		return true
+	}
+	return awemeID.MatchString(extractAwemeID(nextURL))
+}
+
 func (p *Parser) resolveRedirect(ctx context.Context, raw string) (string, error) {
 	response, err := p.executor.Do(ctx, fetch.Request{
 		URL: raw, Method: http.MethodGet, Header: http.Header{"User-Agent": {desktopUA}},
-		Policy: fetch.Policy{Purpose: "douyin-share", AllowedURL: allowedShareURL, Timeout: 20 * time.Second, MaxBytes: 2 << 20, FollowRedirects: true, MaxRedirects: 5},
+		Policy: fetch.Policy{Purpose: "douyin-share", AllowedURL: allowedShareURL, StopRedirect: stopWhenAwemeIDFound, Timeout: 20 * time.Second, MaxBytes: 2 << 20, FollowRedirects: true, MaxRedirects: 5},
 	})
 	if ctx.Err() != nil {
 		return "", ctx.Err()
@@ -94,13 +103,20 @@ func (p *Parser) resolveRedirect(ctx context.Context, raw string) (string, error
 	// Shared fetch bounds both attempts and checks every redirect/DNS result.
 	response, err = p.executor.Do(ctx, fetch.Request{
 		URL: raw, Method: http.MethodHead, Header: http.Header{"User-Agent": {desktopUA}},
-		Policy: fetch.Policy{Purpose: "douyin-share-head", AllowedURL: allowedShareURL, Timeout: 10 * time.Second, MaxBytes: 1, FollowRedirects: true, MaxRedirects: 5},
+		Policy: fetch.Policy{Purpose: "douyin-share-head", AllowedURL: allowedShareURL, StopRedirect: stopWhenAwemeIDFound, Timeout: 10 * time.Second, MaxBytes: 1, FollowRedirects: true, MaxRedirects: 5},
 	})
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
-	if err == nil && response.URL != "" {
-		return response.URL, nil
+	if err == nil {
+		for _, location := range response.History {
+			if extractAwemeID(location) != "" {
+				return location, nil
+			}
+		}
+		if response.URL != "" {
+			return response.URL, nil
+		}
 	}
 	return raw, nil
 }
@@ -158,18 +174,27 @@ func (p *Parser) followLocation(ctx context.Context, raw string) (string, error)
 }
 
 func (p *Parser) resolveVidBatch(ctx context.Context, vids []string) (map[string]string, error) {
-	cache := map[string]string{}
+	unique := make([]string, 0, min(len(vids), vidResolveMax))
+	seen := make(map[string]struct{}, min(len(vids), vidResolveMax))
 	for _, vid := range vids {
 		if vid == "" || vid == "0" {
 			continue
 		}
-		if _, exists := cache[vid]; exists {
+		if _, exists := seen[vid]; exists {
 			continue
 		}
-		if len(cache) >= vidResolveMax {
+		seen[vid] = struct{}{}
+		unique = append(unique, vid)
+		if len(unique) >= vidResolveMax {
 			break
 		}
-		fallback := OriginalPlayURL(vid)
+	}
+	cache := make(map[string]string, len(unique))
+	if len(unique) == 0 {
+		return cache, nil
+	}
+	if len(unique) == 1 {
+		fallback := OriginalPlayURL(unique[0])
 		resolved, err := p.followLocation(ctx, fallback)
 		if err != nil {
 			return nil, err
@@ -177,7 +202,63 @@ func (p *Parser) resolveVidBatch(ctx context.Context, vids []string) (map[string
 		if resolved == "" {
 			resolved = fallback
 		}
-		cache[vid] = resolved
+		cache[unique[0]] = resolved
+		return cache, nil
+	}
+
+	batchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	workers := vidResolveConcurrency
+	if len(unique) < workers {
+		workers = len(unique)
+	}
+	results := make([]string, len(unique))
+	jobs := make(chan int, len(unique))
+	for i := range unique {
+		jobs <- i
+	}
+	close(jobs)
+
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if batchCtx.Err() != nil {
+					return
+				}
+				fallback := OriginalPlayURL(unique[idx])
+				resolved, err := p.followLocation(batchCtx, fallback)
+				if err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+						cancel()
+					}
+					errMu.Unlock()
+					return
+				}
+				if resolved == "" {
+					resolved = fallback
+				}
+				results[idx] = resolved
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for i, vid := range unique {
+		cache[vid] = results[i]
 	}
 	return cache, nil
 }

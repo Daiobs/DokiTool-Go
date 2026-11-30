@@ -194,9 +194,121 @@ func parsePositiveContentLength(raw string) (int64, bool) {
 	return n, true
 }
 
-// PopulateMissingMP4Sizes concurrently probes exact byte lengths for progressive video
-// (and, when opts.AllowAudioOnly is enabled, progressive audio) formats that lack an
-// exact Filesize from yt-dlp. Any probe failure is ignored (fail-soft).
+// ProbeURLSizes concurrently probes exact byte lengths for up to maxProbedURLs
+// unique URLs under a shared bounded timeout (sizeProbeTotalTimeout) and
+// concurrency cap (sizeProbeConcurrency). Failures and panics are fail-soft.
+func ProbeURLSizes(ctx context.Context, urls []string, prober SizeProber) map[string]int64 {
+	return ProbeURLSizesWithLabel(ctx, urls, prober, "ytengine")
+}
+
+// ProbeURLSizesWithLabel behaves identically to ProbeURLSizes while tagging
+// panic-recovery logs with the caller's package label.
+func ProbeURLSizesWithLabel(ctx context.Context, urls []string, prober SizeProber, logPrefix string) map[string]int64 {
+	if logPrefix == "" {
+		logPrefix = "ytengine"
+	}
+	if prober == nil || len(urls) == 0 {
+		return nil
+	}
+	uniqueURLs := make([]string, 0, min(len(urls), maxProbedURLs))
+	seen := make(map[string]bool, min(len(urls), maxProbedURLs))
+	for _, u := range urls {
+		if u == "" || seen[u] {
+			continue
+		}
+		seen[u] = true
+		uniqueURLs = append(uniqueURLs, u)
+		if len(uniqueURLs) >= maxProbedURLs {
+			break
+		}
+	}
+	if len(uniqueURLs) == 0 {
+		return nil
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, sizeProbeTotalTimeout)
+	defer cancel()
+
+	var (
+		mu      sync.Mutex
+		results = make(map[string]int64, len(uniqueURLs))
+		sem     = make(chan struct{}, sizeProbeConcurrency)
+		wg      sync.WaitGroup
+	)
+
+	for _, targetURL := range uniqueURLs {
+		wg.Add(1)
+		go func(u string) {
+			defer wg.Done()
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					log.Printf("%s: size probe goroutine panic recovered: panic_type=%T", logPrefix, recovered)
+				}
+			}()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-probeCtx.Done():
+				return
+			}
+			if size, ok := prober(probeCtx, u); ok && size > 0 && size <= maxSafeInteger {
+				mu.Lock()
+				results[u] = size
+				mu.Unlock()
+			}
+		}(targetURL)
+	}
+	wg.Wait()
+	if len(results) == 0 {
+		return nil
+	}
+	return results
+}
+
+func collectPrioritizedProbeCandidates(entry *Info, opts AdaptOptions) []Format {
+	if entry == nil || len(entry.Formats) == 0 {
+		return nil
+	}
+	clearFormats := make([]Format, 0, len(entry.Formats))
+	maybeFormats := make([]Format, 0)
+	for _, f := range entry.Formats {
+		switch f.HasDRM {
+		case DRMConfirmed:
+			continue
+		case DRMMaybe:
+			maybeFormats = append(maybeFormats, f)
+		default:
+			clearFormats = append(clearFormats, f)
+		}
+	}
+	collectFrom := func(formats []Format) []Format {
+		if len(formats) == 0 {
+			return nil
+		}
+		tmp := *entry
+		tmp.Formats = formats
+		classified := classifyEntryFormats(&tmp, opts)
+		out := deduplicateProgressiveFormats(classified.mp4)
+		if opts.AllowAudioOnly && len(classified.dashAudio) > 0 {
+			for _, af := range classified.dashAudio {
+				if isProgressiveAudioExtensionFormat(af) {
+					out = append(out, af)
+				}
+			}
+		}
+		return out
+	}
+	candidates := collectFrom(clearFormats)
+	if len(candidates) == 0 && len(maybeFormats) > 0 {
+		candidates = collectFrom(maybeFormats)
+	}
+	return candidates
+}
+
+// PopulateMissingMP4Sizes concurrently probes exact byte lengths for prioritized,
+// deduplicated progressive video (and, when opts.AllowAudioOnly is enabled,
+// progressive audio) formats that lack an exact Filesize from yt-dlp.
+// Any probe failure is ignored (fail-soft).
 func PopulateMissingMP4Sizes(ctx context.Context, info *Info, prober SizeProber, opts AdaptOptions) {
 	if info == nil || prober == nil || opts.SingleStreamHLSOnly {
 		return
@@ -221,22 +333,12 @@ func PopulateMissingMP4Sizes(ctx context.Context, info *Info, prober SizeProber,
 	var uniqueURLs []string
 	seen := make(map[string]bool)
 	for _, entry := range entries {
-		for _, f := range entry.Formats {
-			if f.HasDRM == DRMConfirmed {
-				continue
-			}
+		for _, f := range collectPrioritizedProbeCandidates(entry, opts) {
 			if f.Filesize != nil && *f.Filesize > 0 {
 				continue
 			}
 			cleanURL := SanitizeMediaURL(f.URL, opts.AllowedMediaURL)
 			if cleanURL == "" {
-				continue
-			}
-			fCopy := f
-			fCopy.URL = cleanURL
-			isVideoCandidate := isProgressiveVideoFormat(fCopy, opts)
-			isAudioCandidate := opts.AllowAudioOnly && isProgressiveAudioExtensionFormat(fCopy)
-			if !isVideoCandidate && !isAudioCandidate {
 				continue
 			}
 			if !seen[cleanURL] {
@@ -252,44 +354,7 @@ func PopulateMissingMP4Sizes(ctx context.Context, info *Info, prober SizeProber,
 		}
 	}
 
-	if len(uniqueURLs) == 0 {
-		return
-	}
-
-	probeCtx, cancel := context.WithTimeout(ctx, sizeProbeTotalTimeout)
-	defer cancel()
-
-	var (
-		mu      sync.Mutex
-		results = make(map[string]int64, len(uniqueURLs))
-		sem     = make(chan struct{}, sizeProbeConcurrency)
-		wg      sync.WaitGroup
-	)
-
-	for _, targetURL := range uniqueURLs {
-		wg.Add(1)
-		go func(u string) {
-			defer wg.Done()
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					log.Printf("ytengine: size probe goroutine panic recovered: panic_type=%T", recovered)
-				}
-			}()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-probeCtx.Done():
-				return
-			}
-			if size, ok := prober(probeCtx, u); ok && size > 0 && size <= maxSafeInteger {
-				mu.Lock()
-				results[u] = size
-				mu.Unlock()
-			}
-		}(targetURL)
-	}
-	wg.Wait()
-
+	results := ProbeURLSizes(ctx, uniqueURLs, prober)
 	if len(results) == 0 {
 		return
 	}
@@ -297,7 +362,7 @@ func PopulateMissingMP4Sizes(ctx context.Context, info *Info, prober SizeProber,
 	for _, entry := range entries {
 		for i := range entry.Formats {
 			f := &entry.Formats[i]
-			if f.Filesize != nil && *f.Filesize > 0 {
+			if f.HasDRM == DRMConfirmed || (f.Filesize != nil && *f.Filesize > 0) {
 				continue
 			}
 			cleanURL := SanitizeMediaURL(f.URL, opts.AllowedMediaURL)

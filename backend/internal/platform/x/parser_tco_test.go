@@ -183,13 +183,15 @@ func TestXChildGoroutinePanicsRecoverWithoutHanging(t *testing.T) {
 		const totalFormats = sizeProbeConcurrency + 2
 		formats := make([]ytengine.Format, 0, totalFormats)
 		for i := 0; i < totalFormats; i++ {
+			h := int64(360 + i*120)
+			w := h * 16 / 9
 			formats = append(formats, ytengine.Format{
 				FormatID: fmt.Sprintf("http-%d", i),
 				URL:      fmt.Sprintf("https://video.twimg.com/ext_tw_video/1790637589910654976/pu/vid/avc1/640x360/v%d.mp4", i),
 				Ext:      "mp4",
 				Protocol: "https",
-				Width:    int64Ptr(640),
-				Height:   int64Ptr(360),
+				Width:    int64Ptr(w),
+				Height:   int64Ptr(h),
 				VCodec:   "avc1.4d001e",
 				ACodec:   "mp4a.40.2",
 			})

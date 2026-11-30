@@ -182,12 +182,15 @@ func TestLiveVIDLimitAndImagePairing(t *testing.T) {
 	// associations; entries beyond the cap retain their own known motion URL.
 	images = append(images, object{"url_list": array{"https://images.example/repeated.jpg"},
 		"video": object{"play_addr": object{"uri": "vid-0", "url_list": array{"https://v5-test.douyinvod.com/repeated.mp4"}}}})
+	var requestsMu sync.Mutex
 	requests := []string{}
 	parser := New(executorFunc(func(ctx context.Context, request fetch.Request) (fetch.Response, error) {
 		if request.Method != http.MethodHead || request.Policy.FollowRedirects || !request.Policy.AllowedURL(request.URL) {
 			t.Fatalf("unbounded live request: %#v", request)
 		}
+		requestsMu.Lock()
 		requests = append(requests, request.URL)
+		requestsMu.Unlock()
 		return fetch.Response{StatusCode: 200, URL: request.URL}, nil
 	}), nil)
 	data, err := parser.formatData(context.Background(), object{"images": images}, "7628438784602389247")

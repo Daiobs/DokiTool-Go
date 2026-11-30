@@ -59,6 +59,7 @@ type gateSession struct {
 	authorization       string
 	allowedOutboundHost func(string) bool
 	resolver            Resolver
+	dnsCache            *gateDNSCache
 	testHooks           *gateTestHooks
 	socketTimeout       time.Duration
 	maxStdoutBytes      int64
@@ -78,6 +79,139 @@ type gateSession struct {
 	handlers    sync.WaitGroup
 }
 
+const (
+	gateDNSCacheTTL        = 30 * time.Second
+	gateDNSCacheMaxEntries = 512
+)
+
+type gateDNSCacheEntry struct {
+	ips       []netip.Addr
+	expiresAt time.Time
+}
+
+type gateDNSInflight struct {
+	done chan struct{}
+	ips  []netip.Addr
+	err  error
+}
+
+// gateDNSCache caches verified public-IP DNS resolutions for a short 30s TTL
+// with singleflight deduplication (matching fetch.Client's SSRF posture).
+// Non-public IP responses and errors are never cached and evict prior entries.
+type gateDNSCache struct {
+	mu       sync.Mutex
+	entries  map[string]gateDNSCacheEntry
+	inflight map[string]*gateDNSInflight
+	now      func() time.Time
+}
+
+func newGateDNSCache() *gateDNSCache {
+	return &gateDNSCache{
+		entries:  make(map[string]gateDNSCacheEntry, 32),
+		inflight: make(map[string]*gateDNSInflight),
+		now:      time.Now,
+	}
+}
+
+func (c *gateDNSCache) invalidate(host string) {
+	if c == nil {
+		return
+	}
+	cleanHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if cleanHost == "" {
+		return
+	}
+	c.mu.Lock()
+	delete(c.entries, cleanHost)
+	c.mu.Unlock()
+}
+
+func (c *gateDNSCache) lookupPublicIPs(ctx context.Context, cleanHost string, resolver Resolver) ([]netip.Addr, error) {
+	if c == nil {
+		return lookupPublicHostIPsUncached(ctx, cleanHost, resolver)
+	}
+	now := c.now()
+	c.mu.Lock()
+	if ent, ok := c.entries[cleanHost]; ok && now.Before(ent.expiresAt) && len(ent.ips) > 0 {
+		out := append([]netip.Addr(nil), ent.ips...)
+		c.mu.Unlock()
+		return out, nil
+	}
+	if call, waiting := c.inflight[cleanHost]; waiting {
+		c.mu.Unlock()
+		select {
+		case <-call.done:
+			if call.err != nil {
+				return nil, call.err
+			}
+			return append([]netip.Addr(nil), call.ips...), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &gateDNSInflight{done: make(chan struct{})}
+	c.inflight[cleanHost] = call
+	c.mu.Unlock()
+
+	ips, err := lookupPublicHostIPsUncached(ctx, cleanHost, resolver)
+
+	c.mu.Lock()
+	delete(c.inflight, cleanHost)
+	if err != nil {
+		// Fail-closed: never cache errors or non-public resolutions; evict any stale entry.
+		delete(c.entries, cleanHost)
+	} else {
+		exp := c.now().Add(gateDNSCacheTTL)
+		if len(c.entries) >= gateDNSCacheMaxEntries {
+			cur := c.now()
+			var oldestKey string
+			var oldestExp time.Time
+			for k, v := range c.entries {
+				if !cur.Before(v.expiresAt) {
+					delete(c.entries, k)
+					continue
+				}
+				if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.expiresAt
+				}
+			}
+			if len(c.entries) >= gateDNSCacheMaxEntries && oldestKey != "" {
+				delete(c.entries, oldestKey)
+			}
+		}
+		c.entries[cleanHost] = gateDNSCacheEntry{
+			ips:       append([]netip.Addr(nil), ips...),
+			expiresAt: exp,
+		}
+	}
+	call.ips = ips
+	call.err = err
+	close(call.done)
+	c.mu.Unlock()
+
+	if err != nil {
+		return nil, err
+	}
+	return append([]netip.Addr(nil), ips...), nil
+}
+
+func lookupPublicHostIPsUncached(ctx context.Context, cleanHost string, resolver Resolver) ([]netip.Addr, error) {
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	ips, err := resolver.LookupNetIP(ctx, "ip", cleanHost)
+	if err != nil || len(ips) == 0 {
+		return nil, fmt.Errorf("resolve outbound host %s: %w", cleanHost, err)
+	}
+	for _, ip := range ips {
+		if !fetch.PublicIP(ip) {
+			return nil, fmt.Errorf("host %s resolved to non-public IP %s", cleanHost, ip)
+		}
+	}
+	return orderGateIPsIPv4First(ips), nil
+}
+
 func (e *Engine) verifyPublicTargetHost(ctx context.Context, rawURL string) *Error {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -91,7 +225,7 @@ func (e *Engine) verifyPublicTargetHost(ctx context.Context, rawURL string) *Err
 		return &Error{Code: CodeUpstreamBlocked, Message: "目标地址不在受控出站白名单内", Retryable: false}
 	}
 	if e.resolver != nil || e.allowedOutboundHost != nil {
-		if _, err := resolvePublicHostIP(ctx, host, e.allowedOutboundHost, e.resolver); err != nil {
+		if _, err := resolvePublicHostIPWithCache(ctx, host, e.allowedOutboundHost, e.resolver, e.gatePorts.sharedDNSCache()); err != nil {
 			return &Error{Code: CodeUpstreamBlocked, Message: "目标地址解析到受限网络，已拒绝访问", Retryable: false, Cause: err}
 		}
 	}
@@ -115,7 +249,7 @@ func orderGateIPsIPv4First(ips []netip.Addr) []netip.Addr {
 	return ordered
 }
 
-func resolvePublicHostIPs(ctx context.Context, host string, allowedOutboundHost func(string) bool, resolver Resolver) ([]netip.Addr, error) {
+func resolvePublicHostIPsWithCache(ctx context.Context, host string, allowedOutboundHost func(string) bool, resolver Resolver, cache *gateDNSCache) ([]netip.Addr, error) {
 	cleanHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if cleanHost == "" {
 		return nil, errors.New("empty host")
@@ -129,39 +263,35 @@ func resolvePublicHostIPs(ctx context.Context, host string, allowedOutboundHost 
 		}
 		return []netip.Addr{ip.Unmap()}, nil
 	}
-	if resolver == nil {
-		resolver = net.DefaultResolver
-	}
-	ips, err := resolver.LookupNetIP(ctx, "ip", cleanHost)
-	if err != nil || len(ips) == 0 {
-		return nil, fmt.Errorf("resolve outbound host %s: %w", cleanHost, err)
-	}
-	for _, ip := range ips {
-		if !fetch.PublicIP(ip) {
-			return nil, fmt.Errorf("host %s resolved to non-public IP %s", cleanHost, ip)
-		}
-	}
-	return orderGateIPsIPv4First(ips), nil
+	return cache.lookupPublicIPs(ctx, cleanHost, resolver)
 }
 
-func resolvePublicHostIP(ctx context.Context, host string, allowedOutboundHost func(string) bool, resolver Resolver) (netip.Addr, error) {
-	ips, err := resolvePublicHostIPs(ctx, host, allowedOutboundHost, resolver)
+func resolvePublicHostIPs(ctx context.Context, host string, allowedOutboundHost func(string) bool, resolver Resolver) ([]netip.Addr, error) {
+	return resolvePublicHostIPsWithCache(ctx, host, allowedOutboundHost, resolver, nil)
+}
+
+func resolvePublicHostIPWithCache(ctx context.Context, host string, allowedOutboundHost func(string) bool, resolver Resolver, cache *gateDNSCache) (netip.Addr, error) {
+	ips, err := resolvePublicHostIPsWithCache(ctx, host, allowedOutboundHost, resolver, cache)
 	if err != nil {
 		return netip.Addr{}, err
 	}
 	return ips[0], nil
 }
 
+func resolvePublicHostIP(ctx context.Context, host string, allowedOutboundHost func(string) bool, resolver Resolver) (netip.Addr, error) {
+	return resolvePublicHostIPWithCache(ctx, host, allowedOutboundHost, resolver, nil)
+}
+
 func (e *Engine) resolvePublicHostIP(ctx context.Context, host string) (netip.Addr, error) {
-	return resolvePublicHostIP(ctx, host, e.allowedOutboundHost, e.resolver)
+	return resolvePublicHostIPWithCache(ctx, host, e.allowedOutboundHost, e.resolver, e.gatePorts.sharedDNSCache())
 }
 
 func (s *gateSession) resolvePublicHostIP(ctx context.Context, host string) (netip.Addr, error) {
-	return resolvePublicHostIP(ctx, host, s.allowedOutboundHost, s.resolver)
+	return resolvePublicHostIPWithCache(ctx, host, s.allowedOutboundHost, s.resolver, s.dnsCache)
 }
 
 func (s *gateSession) resolvePublicHostIPs(ctx context.Context, host string) ([]netip.Addr, error) {
-	return resolvePublicHostIPs(ctx, host, s.allowedOutboundHost, s.resolver)
+	return resolvePublicHostIPsWithCache(ctx, host, s.allowedOutboundHost, s.resolver, s.dnsCache)
 }
 
 func (s *gateSession) dialPinnedIPs(ctx context.Context, network string, ips []netip.Addr, port string) (net.Conn, error) {
@@ -378,11 +508,16 @@ func (e *Engine) startOutboundGate(ctx context.Context) (string, func(), error) 
 			}
 			return "", nil, err
 		}
+		dnsCache := e.gatePorts.sharedDNSCache()
+		if dnsCache == nil {
+			dnsCache = newGateDNSCache()
+		}
 		sess = &gateSession{
 			taskID:              credential.taskID,
 			authorization:       credential.authorization,
 			allowedOutboundHost: e.allowedOutboundHost,
 			resolver:            e.resolver,
+			dnsCache:            dnsCache,
 			testHooks:           e.testHooks,
 			socketTimeout:       socketTimeout,
 			maxStdoutBytes:      maxStdout,
@@ -454,6 +589,7 @@ func (s *gateSession) handleConnect(w http.ResponseWriter, r *http.Request) {
 	upstreamConn, err := s.dialPinnedIPs(dialCtx, "tcp", ips, port)
 	dialCancel()
 	if err != nil {
+		s.dnsCache.invalidate(host)
 		http.Error(w, "upstream connection failed", http.StatusBadGateway)
 		return
 	}
@@ -612,6 +748,7 @@ func (s *gateSession) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			DialContext: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
 				conn, dialErr := s.dialPinnedIPs(dialCtx, network, ips, port)
 				if dialErr != nil {
+					s.dnsCache.invalidate(host)
 					return nil, dialErr
 				}
 				unreg, ok := s.registerConn(func() {

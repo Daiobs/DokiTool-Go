@@ -60,6 +60,31 @@ func (p *Parser) buildNativeEnvelopeWithYTVideos(ctx context.Context, post *nati
 	useYTVideoVariants := len(ytVideos) > 0 && len(ytVideos) == nativeVideoCount
 	ytVideoCursor := 0
 
+	var fallbackProbeSizes map[string]int64
+	if p.sizeProber != nil {
+		probeCursor := 0
+		fallbackURLs := make([]string, 0, nativeVideoCount)
+		for _, entry := range post.Items {
+			if entry.Kind != "video" || entry.VideoURL == "" {
+				continue
+			}
+			cleanVideoURL := ytengine.SanitizeMediaURL(entry.VideoURL, AllowedMediaURL)
+			if cleanVideoURL == "" {
+				continue
+			}
+			ytVariants := peekYTVideoVariants(ytVideos, useYTVideoVariants, probeCursor)
+			if useYTVideoVariants && probeCursor < len(ytVideos) {
+				probeCursor++
+			}
+			if len(ytVariants) == 0 {
+				fallbackURLs = append(fallbackURLs, cleanVideoURL)
+			}
+		}
+		if len(fallbackURLs) > 0 {
+			fallbackProbeSizes = ytengine.ProbeURLSizes(ctx, fallbackURLs, p.sizeProber)
+		}
+	}
+
 	items := make(unified.Array, 0, len(post.Items))
 	imageItemIDs := make(unified.Array, 0, len(post.Items))
 
@@ -69,7 +94,7 @@ func (p *Parser) buildNativeEnvelopeWithYTVideos(ctx context.Context, post *nati
 
 		if entry.Kind == "video" && entry.VideoURL != "" {
 			ytVariants := peekYTVideoVariants(ytVideos, useYTVideoVariants, ytVideoCursor)
-			item, consumedSlot := p.buildNativeVideoItem(ctx, entry, post, ytVariants, shortcode, entryKey, sourceURL, position, now)
+			item, consumedSlot := p.buildNativeVideoItem(entry, post, ytVariants, fallbackProbeSizes, shortcode, entryKey, sourceURL, position, now)
 			if consumedSlot && useYTVideoVariants && ytVideoCursor < len(ytVideos) {
 				ytVideoCursor++
 			}
@@ -135,7 +160,7 @@ func peekYTVideoVariants(ytVideos unified.Array, enabled bool, cursor int) unifi
 	return nil
 }
 
-func (p *Parser) buildFallbackNativeVideoVariant(ctx context.Context, entry nativeMediaItem, cleanVideoURL, shortcode, entryKey string, now int64) (unified.Object, bool) {
+func (p *Parser) buildFallbackNativeVideoVariant(entry nativeMediaItem, cleanVideoURL string, probedSizes map[string]int64, shortcode, entryKey string, now int64) (unified.Object, bool) {
 	rawSource := unified.Object{
 		"url": cleanVideoURL,
 		"private_source_identity": unified.PHPIdentityJSON(unified.Array{
@@ -145,10 +170,8 @@ func (p *Parser) buildFallbackNativeVideoVariant(ctx context.Context, entry nati
 			canonicalInstagramCDNIdentity(cleanVideoURL),
 		}, true),
 	}
-	if p.sizeProber != nil {
-		if sz, ok := p.sizeProber(ctx, cleanVideoURL); ok && sz > 0 {
-			rawSource["size_bytes"] = sz
-		}
+	if sz := probedSizes[cleanVideoURL]; sz > 0 {
+		rawSource["size_bytes"] = sz
 	}
 	sources := unified.Sources(unified.Array{rawSource}, now)
 	if len(sources) == 0 {
@@ -182,7 +205,7 @@ func (p *Parser) buildFallbackNativeVideoVariant(ctx context.Context, entry nati
 	}, true
 }
 
-func (p *Parser) buildNativeVideoItem(ctx context.Context, entry nativeMediaItem, post *nativePost, ytVariants unified.Array, shortcode, entryKey, sourceURL string, position int, now int64) (unified.Object, bool) {
+func (p *Parser) buildNativeVideoItem(entry nativeMediaItem, post *nativePost, ytVariants unified.Array, probedSizes map[string]int64, shortcode, entryKey, sourceURL string, position int, now int64) (unified.Object, bool) {
 	cleanVideoURL := ytengine.SanitizeMediaURL(entry.VideoURL, AllowedMediaURL)
 	if cleanVideoURL == "" {
 		return nil, false
@@ -190,7 +213,7 @@ func (p *Parser) buildNativeVideoItem(ctx context.Context, entry nativeMediaItem
 	itemID := "video-" + shortHash("instagram:item:"+shortcode+":"+entryKey)
 	variants := ytVariants
 	if len(variants) == 0 {
-		fallbackVar, ok := p.buildFallbackNativeVideoVariant(ctx, entry, cleanVideoURL, shortcode, entryKey, now)
+		fallbackVar, ok := p.buildFallbackNativeVideoVariant(entry, cleanVideoURL, probedSizes, shortcode, entryKey, now)
 		if !ok {
 			return nil, true
 		}

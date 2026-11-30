@@ -112,6 +112,18 @@ type gatePortPool struct {
 	listeners []*gateListener
 	nextIdx   uint64
 	closed    bool
+	dnsOnce   sync.Once
+	dnsCache  *gateDNSCache
+}
+
+func (p *gatePortPool) sharedDNSCache() *gateDNSCache {
+	if p == nil {
+		return nil
+	}
+	p.dnsOnce.Do(func() {
+		p.dnsCache = newGateDNSCache()
+	})
+	return p.dnsCache
 }
 
 func parseGatePorts(raw string) ([]int, error) {
