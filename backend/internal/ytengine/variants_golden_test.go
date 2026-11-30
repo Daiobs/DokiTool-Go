@@ -1268,3 +1268,320 @@ func TestFormatSilentVideoSuffix8K(t *testing.T) {
 		t.Fatalf("4K suffix = %q, want %q", got, "4K · 仅视频无声")
 	}
 }
+
+func TestAdaptInfoAudioLanguageRoleAndBitrateFidelity(t *testing.T) {
+	const now int64 = 1762300800
+
+	t.Run("preserves audio_language, audio_language_role, LanguagePreference sort order, and TBR/VBR separation", func(t *testing.T) {
+		opts := AdaptOptions{
+			PlatformID:    "youtube",
+			ContentID:     "langVid01",
+			SourceURL:     "https://www.youtube.com/watch?v=langVid01",
+			MaxEntries:    1,
+			EnableDASHMux: true,
+		}
+		info := &Info{
+			ID:    "langVid01",
+			Title: "Multi-Language Audio Test",
+			Formats: []Format{
+				// Dubbed progressive 720p has HIGHER TBR than original, but negative LanguagePreference -> MUST lose!
+				{
+					FormatID:           "22-dub",
+					URL:                "https://rr1---sn-a.googlevideo.com/videoplayback?expire=1762320000&id=o-1&itag=22&xtags=acont%3Ddubbed&sig=S22D",
+					Ext:                "mp4",
+					Protocol:           "https",
+					Width:              goldenInt64Ptr(1280),
+					Height:             goldenInt64Ptr(720),
+					FPS:                goldenFloat64Ptr(30),
+					TBR:                goldenFloat64Ptr(2600),
+					ABR:                goldenFloat64Ptr(128),
+					VCodec:             "avc1.64001F",
+					ACodec:             "mp4a.40.2",
+					Language:           "en_US",
+					LanguagePreference: goldenIntPtr(-10),
+				},
+				// Original progressive 720p: lower TBR, positive LanguagePreference -> MUST win and preserve ja/main + bitrate_bps (NOT video_bitrate_bps).
+				{
+					FormatID:           "22-orig",
+					URL:                "https://rr1---sn-a.googlevideo.com/videoplayback?expire=1762320000&id=o-1&itag=22&xtags=acont%3Doriginal&sig=S22O",
+					Ext:                "mp4",
+					Protocol:           "https",
+					Width:              goldenInt64Ptr(1280),
+					Height:             goldenInt64Ptr(720),
+					FPS:                goldenFloat64Ptr(30),
+					TBR:                goldenFloat64Ptr(2100),
+					ABR:                goldenFloat64Ptr(128),
+					VCodec:             "avc1.64001F",
+					ACodec:             "mp4a.40.2",
+					Language:           "ja",
+					LanguagePreference: goldenIntPtr(20),
+				},
+				// Video-only 1080p DASH carrying spurious language + TBR only -> MUST omit audio_language and map TBR -> video_bitrate_bps.
+				{
+					FormatID:           "137",
+					URL:                "https://rr1---sn-a.googlevideo.com/videoplayback?expire=1762320000&id=o-1&itag=137&sig=S137",
+					Ext:                "mp4",
+					Protocol:           "https",
+					Width:              goldenInt64Ptr(1920),
+					Height:             goldenInt64Ptr(1080),
+					FPS:                goldenFloat64Ptr(30),
+					TBR:                goldenFloat64Ptr(4200),
+					VCodec:             "avc1.640028",
+					ACodec:             "none",
+					Language:           "ja",
+					LanguagePreference: goldenIntPtr(10),
+				},
+				// Standalone DASH audio: dubbed M4A (higher ABR, lower pref -> loses to original)
+				{
+					FormatID:           "140-dub",
+					URL:                "https://rr1---sn-a.googlevideo.com/videoplayback?expire=1762320000&id=o-1&itag=140&xtags=acont%3Ddubbed&sig=S140D",
+					Ext:                "m4a",
+					Protocol:           "https",
+					VCodec:             "none",
+					ACodec:             "mp4a.40.2",
+					ABR:                goldenFloat64Ptr(192),
+					Language:           "en",
+					LanguagePreference: goldenIntPtr(-10),
+				},
+				// Standalone DASH audio: original M4A
+				{
+					FormatID:           "140-orig",
+					URL:                "https://rr1---sn-a.googlevideo.com/videoplayback?expire=1762320000&id=o-1&itag=140&xtags=acont%3Doriginal&sig=S140O",
+					Ext:                "m4a",
+					Protocol:           "https",
+					VCodec:             "none",
+					ACodec:             "mp4a.40.2",
+					ABR:                goldenFloat64Ptr(128),
+					Language:           "ja",
+					LanguagePreference: goldenIntPtr(20),
+				},
+				// Standalone DASH audio: alternate-only WebM (negative pref -> role=alternate)
+				{
+					FormatID:           "251-alt",
+					URL:                "https://rr1---sn-a.googlevideo.com/videoplayback?expire=1762320000&id=o-1&itag=251&xtags=acont%3Ddubbed&sig=S251A",
+					Ext:                "webm",
+					Protocol:           "https",
+					VCodec:             "none",
+					ACodec:             "opus",
+					ABR:                goldenFloat64Ptr(160),
+					Language:           "es-419",
+					LanguagePreference: goldenIntPtr(-5),
+				},
+			},
+		}
+
+		env := AdaptInfo(info, opts, now)
+		assertGoldenVariantEnvelopeValid(t, env, now, "OK")
+
+		data := unified.Map(env["data"])
+		item := unified.Map(unified.Slice(data["items"])[0])
+		variants := unified.Slice(item["variants"])
+
+		var foundProg, foundDASHVid, foundM4A, foundWebM bool
+		var progVariant unified.Object
+		for _, rawV := range variants {
+			v := unified.Map(rawV)
+			meta := unified.Map(v["metadata"])
+			urlStr := unified.Str(unified.Map(unified.Slice(unified.Map(v["delivery"])["sources"])[0])["url"])
+			switch {
+			case strings.Contains(urlStr, "S22O"):
+				foundProg = true
+				progVariant = v
+				if unified.Str(meta["audio_language"]) != "ja" || unified.Str(meta["audio_language_role"]) != "main" {
+					t.Fatalf("progressive 720p lost language/role: %+v", meta)
+				}
+				if meta["bitrate_bps"] != int64(2100000) || meta["audio_bitrate_bps"] != int64(128000) {
+					t.Fatalf("progressive 720p expected bitrate_bps=2100000 & audio_bitrate_bps=128000, got %+v", meta)
+				}
+				if _, hasVBR := meta["video_bitrate_bps"]; hasVBR {
+					t.Fatalf("progressive 720p without VBR must not mislabel TBR as video_bitrate_bps: %+v", meta)
+				}
+			case strings.Contains(urlStr, "S22D"):
+				t.Fatalf("dubbed progressive 720p should have been outranked and deduplicated by original 720p: %+v", v)
+			case strings.Contains(urlStr, "S137"):
+				foundDASHVid = true
+				if _, hasLang := meta["audio_language"]; hasLang {
+					t.Fatalf("silent video-only DASH must not carry audio_language: %+v", meta)
+				}
+				if meta["video_bitrate_bps"] != int64(4200000) {
+					t.Fatalf("video-only DASH expected video_bitrate_bps=4200000 from TBR fallback, got %+v", meta)
+				}
+			case strings.Contains(urlStr, "S140O"):
+				foundM4A = true
+				if unified.Str(meta["audio_language"]) != "ja" || unified.Str(meta["audio_language_role"]) != "main" {
+					t.Fatalf("standalone M4A expected ja/main, got %+v", meta)
+				}
+			case strings.Contains(urlStr, "S251A"):
+				foundWebM = true
+				if unified.Str(meta["audio_language"]) != "es-419" || unified.Str(meta["audio_language_role"]) != "alternate" {
+					t.Fatalf("standalone WebM expected es-419/alternate, got %+v", meta)
+				}
+			}
+		}
+		if !foundProg || !foundDASHVid || !foundM4A || !foundWebM {
+			t.Fatalf("missing expected variants: prog=%v dashVid=%v m4a=%v webm=%v", foundProg, foundDASHVid, foundM4A, foundWebM)
+		}
+
+		// Background audio attachment must also carry ja/main from bestAudio.
+		atts := unified.Slice(data["attachments"])
+		if len(atts) != 1 {
+			t.Fatalf("expected 1 background_audio attachment, got %d", len(atts))
+		}
+		attMeta := unified.Map(unified.Map(unified.Map(atts[0])["resource"])["metadata"])
+		if unified.Str(attMeta["audio_language"]) != "ja" || unified.Str(attMeta["audio_language_role"]) != "main" {
+			t.Fatalf("background_audio attachment expected ja/main, got %+v", attMeta)
+		}
+
+		// End-to-end policy check: because progressive 720p now preserves audio_language="ja",
+		// FilterItemVariants must NOT suppress an equal-resolution mux carrying an alternate language ("en").
+		altMux := unified.Object{
+			"id": "v-mux-en",
+			"delivery": unified.Object{
+				"kind": "mux",
+				"resources": unified.Array{
+					unified.Object{
+						"id":       "video",
+						"role":     "video",
+						"metadata": unified.Object{"width": int64(1280), "height": int64(720), "fps": int64(30), "evidence": "upstream"},
+						"delivery": unified.Object{"kind": "file", "sources": unified.Array{unified.Object{"url": "https://cdn.example.com/v720.m4s"}}},
+					},
+					unified.Object{
+						"id":       "audio",
+						"role":     "audio",
+						"metadata": unified.Object{"has_audio": true, "audio_language": "en", "audio_channels": int64(2), "evidence": "upstream"},
+						"delivery": unified.Object{"kind": "file", "sources": unified.Array{unified.Object{"url": "https://cdn.example.com/a-en.m4s"}}},
+					},
+				},
+				"output": unified.Object{"container": "mp4", "extension": "mp4", "mime_type": "video/mp4"},
+			},
+		}
+		policyItem := unified.Object{
+			"id":       "item-policy",
+			"type":     "video",
+			"variants": unified.Array{progVariant, altMux},
+		}
+		filtered := unified.FilterItemVariants(policyItem, now)
+		if got := len(unified.Slice(filtered["variants"])); got != 2 {
+			t.Fatalf("expected FilterItemVariants to keep alternate-language mux alongside ja file, got %d variants", got)
+		}
+	})
+
+	t.Run("sanitizes placeholder/invalid languages and never emits orphan audio_language_role", func(t *testing.T) {
+		for _, badLang := range []string{"", "   ", "und", "UND", "none", "unknown", "../bad", "en;drop"} {
+			meta := buildAudioFileMetadata(Format{
+				Ext:                "m4a",
+				ACodec:             "mp4a.40.2",
+				Language:           badLang,
+				LanguagePreference: goldenIntPtr(10),
+			})
+			if _, ok := meta["audio_language"]; ok {
+				t.Fatalf("bad language %q should be omitted, got %+v", badLang, meta)
+			}
+			if _, ok := meta["audio_language_role"]; ok {
+				t.Fatalf("bad language %q must not emit orphan audio_language_role, got %+v", badLang, meta)
+			}
+			if err := unified.ValidateMetadata(meta, ""); err != nil {
+				t.Fatalf("metadata for bad language %q failed validation: %v", badLang, err)
+			}
+		}
+	})
+
+	t.Run("preserves distinct languages in audio-only and HLS audio-only deduplication", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			protocol string
+			urlBase  string
+		}{
+			{name: "progressive_audio_only", protocol: "https", urlBase: "https://cdn.example.com/audio"},
+			{name: "hls_audio_only", protocol: "m3u8_native", urlBase: "https://cdn.example.com/hls"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ext := "m4a"
+				suffix := ".m4a"
+				if tc.protocol == "m3u8_native" {
+					suffix = ".m3u8"
+				}
+				info := &Info{
+					ID:    "multi-" + tc.name,
+					Title: "Multi-language Audio",
+					Formats: []Format{
+						{
+							FormatID:           "aac-160-ja",
+							URL:                tc.urlBase + "/ja" + suffix,
+							Ext:                ext,
+							Protocol:           tc.protocol,
+							VCodec:             "none",
+							ACodec:             "mp4a.40.2",
+							ABR:                goldenFloat64Ptr(160),
+							Language:           "ja",
+							LanguagePreference: goldenIntPtr(10),
+						},
+						{
+							FormatID:           "aac-160-en",
+							URL:                tc.urlBase + "/en" + suffix,
+							Ext:                ext,
+							Protocol:           tc.protocol,
+							VCodec:             "none",
+							ACodec:             "mp4a.40.2",
+							ABR:                goldenFloat64Ptr(160),
+							Language:           "en_US",
+							LanguagePreference: goldenIntPtr(-1),
+						},
+						// Duplicate normalized language (en-us vs en_US) at same container & bitrate -> deduplicated.
+						{
+							FormatID:           "aac-160-en-dup",
+							URL:                tc.urlBase + "/en-dup" + suffix,
+							Ext:                ext,
+							Protocol:           tc.protocol,
+							VCodec:             "none",
+							ACodec:             "mp4a.40.2",
+							ABR:                goldenFloat64Ptr(160),
+							Language:           "en-us",
+							LanguagePreference: goldenIntPtr(-2),
+						},
+					},
+				}
+				env := AdaptInfo(info, AdaptOptions{
+					PlatformID:     "soundcloud",
+					ContentID:      info.ID,
+					SourceURL:      "https://soundcloud.com/artist/" + info.ID,
+					AllowAudioOnly: true,
+					EnableHLS:      true,
+				}, now)
+				assertGoldenVariantEnvelopeValid(t, env, now, "OK")
+				item := unified.Map(unified.Slice(unified.Map(env["data"])["items"])[0])
+				variants := unified.Slice(item["variants"])
+				if len(variants) != 2 {
+					t.Fatalf("expected 2 language-distinct audio variants, got %d: %+v", len(variants), variants)
+				}
+				m0 := unified.Map(unified.Map(variants[0])["metadata"])
+				m1 := unified.Map(unified.Map(variants[1])["metadata"])
+				if unified.Str(m0["audio_language"]) != "ja" || unified.Str(m0["audio_language_role"]) != "main" {
+					t.Fatalf("first audio variant expected ja/main, got %+v", m0)
+				}
+				if unified.Str(m1["audio_language"]) != "en-US" || unified.Str(m1["audio_language_role"]) != "alternate" {
+					t.Fatalf("second audio variant expected en-US/alternate, got %+v", m1)
+				}
+			})
+		}
+	})
+
+	t.Run("preserves explicit VBR alongside TBR on audiovisual stream", func(t *testing.T) {
+		meta := buildFormatMetadata(Format{
+			Ext:    "mp4",
+			VCodec: "avc1.64001F",
+			ACodec: "mp4a.40.2",
+			TBR:    goldenFloat64Ptr(2200),
+			VBR:    goldenFloat64Ptr(2072),
+			ABR:    goldenFloat64Ptr(128),
+		}, boolPtr(true), true)
+		if meta["bitrate_bps"] != int64(2200000) ||
+			meta["video_bitrate_bps"] != int64(2072000) ||
+			meta["audio_bitrate_bps"] != int64(128000) {
+			t.Fatalf("expected separate bitrate_bps/video_bitrate_bps/audio_bitrate_bps, got %+v", meta)
+		}
+		if err := unified.ValidateMetadata(meta, ""); err != nil {
+			t.Fatalf("ValidateMetadata failed: %v", err)
+		}
+	})
+}

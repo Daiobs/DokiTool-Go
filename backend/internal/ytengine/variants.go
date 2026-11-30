@@ -443,7 +443,8 @@ func appendAudioOnlyVariants(
 			continue
 		}
 		abrKbps := int64(math.Round(derefFloat(pickBitrateKbps(candAudio.ABR, candAudio.TBR))))
-		dedupKey := fmt.Sprintf("%s:%d", container, abrKbps)
+		audioLang := strings.ToLower(sanitizeAudioLanguage(candAudio.Language))
+		dedupKey := fmt.Sprintf("%s:%d:%s", container, abrKbps, audioLang)
 		if seenContainerBitrate[dedupKey] {
 			continue
 		}
@@ -519,7 +520,8 @@ func appendHLSAudioOnlyVariants(
 			continue
 		}
 		abrKbps := int64(math.Round(derefFloat(pickBitrateKbps(candAudio.ABR, candAudio.TBR))))
-		dedupKey := fmt.Sprintf("%s:%d", container, abrKbps)
+		audioLang := strings.ToLower(sanitizeAudioLanguage(candAudio.Language))
+		dedupKey := fmt.Sprintf("%s:%d:%s", container, abrKbps, audioLang)
 		if seenContainerBitrate[dedupKey] {
 			continue
 		}
@@ -642,6 +644,7 @@ func buildMuxTrackResourceWithContext(f Format, role string, opts AdaptOptions, 
 		if abr := kbpsToBps(pickBitrateKbps(f.ABR, f.TBR)); abr > 0 {
 			metadata["audio_bitrate_bps"] = abr
 		}
+		applyAudioLanguageMetadata(metadata, f)
 		if f.ASR != nil && *f.ASR > 0 {
 			metadata["sample_rate_hz"] = *f.ASR
 		}
@@ -782,6 +785,7 @@ func buildAudioFileMetadataWithFormat(af Format, container, extension, mimeType 
 	if abr := kbpsToBps(pickBitrateKbps(af.ABR, af.TBR)); abr > 0 {
 		meta["audio_bitrate_bps"] = abr
 	}
+	applyAudioLanguageMetadata(meta, af)
 	if af.ASR != nil && *af.ASR > 0 {
 		meta["sample_rate_hz"] = *af.ASR
 	}
@@ -984,8 +988,17 @@ func buildFormatMetadata(f Format, hasAudio *bool, isFile bool) unified.Object {
 	if vcodec := cleanCodec(f.VCodec); vcodec != "" {
 		meta["video_codec"] = vcodec
 	}
-	if vbr := kbpsToBps(pickBitrateKbps(f.VBR, f.TBR)); vbr > 0 {
-		meta["video_bitrate_bps"] = vbr
+	if hasAudio != nil && !*hasAudio {
+		if vbr := kbpsToBps(pickBitrateKbps(f.VBR, f.TBR)); vbr > 0 {
+			meta["video_bitrate_bps"] = vbr
+		}
+	} else {
+		if tbr := kbpsToBps(f.TBR); tbr > 0 {
+			meta["bitrate_bps"] = tbr
+		}
+		if vbr := kbpsToBps(f.VBR); vbr > 0 {
+			meta["video_bitrate_bps"] = vbr
+		}
 	}
 	if hasAudio != nil && *hasAudio {
 		if acodec := cleanCodec(f.ACodec); acodec != "" {
@@ -994,6 +1007,7 @@ func buildFormatMetadata(f Format, hasAudio *bool, isFile bool) unified.Object {
 		if abr := kbpsToBps(f.ABR); abr > 0 {
 			meta["audio_bitrate_bps"] = abr
 		}
+		applyAudioLanguageMetadata(meta, f)
 		if f.ASR != nil && *f.ASR > 0 {
 			meta["sample_rate_hz"] = *f.ASR
 		}
@@ -1151,6 +1165,33 @@ func cleanCodec(codec string) string {
 	return c
 }
 
+func sanitizeAudioLanguage(raw string) string {
+	cleaned := sanitizeSubtitleLanguageCode(raw)
+	if cleaned == "" {
+		return ""
+	}
+	switch strings.ToLower(cleaned) {
+	case "none", "unknown", "und":
+		return ""
+	}
+	return cleaned
+}
+
+func applyAudioLanguageMetadata(meta unified.Object, f Format) {
+	lang := sanitizeAudioLanguage(f.Language)
+	if lang == "" {
+		return
+	}
+	meta["audio_language"] = lang
+	if f.LanguagePreference != nil {
+		if *f.LanguagePreference > 0 {
+			meta["audio_language_role"] = "main"
+		} else if *f.LanguagePreference < 0 {
+			meta["audio_language_role"] = "alternate"
+		}
+	}
+}
+
 func formatIDQualityRank(raw string) int {
 	id := strings.ToLower(strings.TrimSpace(raw))
 	switch {
@@ -1188,6 +1229,10 @@ func sortFormats(formats []Format) {
 		fa, fb := derefFloat(a.FPS), derefFloat(b.FPS)
 		if math.Abs(fa-fb) > 0.5 {
 			return fa > fb
+		}
+		lpa, lpb := derefLangPref(a.LanguagePreference), derefLangPref(b.LanguagePreference)
+		if lpa != lpb {
+			return lpa > lpb
 		}
 		ta, tb := derefFloat(a.TBR), derefFloat(b.TBR)
 		if ta != tb {
