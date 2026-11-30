@@ -720,6 +720,58 @@ if cmd == "start":
             systemctl_log = (tmp / "state" / "systemctl.log").read_text(encoding="utf-8")
             self.assertIn("reset-failed dokitool-go.service", systemctl_log)
 
+    def test_rollback_recovery_reports_partial_failure_even_when_service_remains_active(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            sb = self._setup_sandbox(tmp, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+            deploy = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(deploy.returncode, 0, msg=deploy.stderr)
+
+            # Force post-rollback smoke check failure AND fail the second `ln` call (inside restore_previous_release)
+            # while mock `systemctl is-active` still returns 0. Recovery MUST NOT claim full restoration.
+            curl_path = tmp / "mockbin" / "curl"
+            curl_path.write_text(
+                curl_path.read_text(encoding="utf-8").replace("fail_smoke = False", "fail_smoke = True"),
+                encoding="utf-8",
+            )
+            curl_path.chmod(0o755)
+            ln_counter = tmp / "state" / "ln.count"
+            _write_exec(
+                tmp / "mockbin" / "ln",
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+n=0
+if [ -f "{ln_counter}" ]; then n="$(cat "{ln_counter}")"; fi
+n=$((n + 1))
+printf '%s' "$n" > "{ln_counter}"
+if [ "$n" -ge 2 ]; then
+  echo "mock ln failure during recovery" >&2
+  exit 1
+fi
+exec /bin/ln "$@"
+""",
+            )
+
+            rb = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(rb.returncode, 0)
+            self.assertNotIn("Pre-rollback release restored", rb.stdout)
+            self.assertNotIn("Pre-rollback release restored", rb.stderr)
+            self.assertIn("partial failures", rb.stderr)
+            self.assertIn("frontend-symlink-restore", rb.stderr)
+            self.assertIn("manual inspection required", rb.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

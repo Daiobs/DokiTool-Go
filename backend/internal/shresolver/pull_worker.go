@@ -35,21 +35,14 @@ var errPullAuth = errors.New("Shanghai pull credential rejected")
 // to MinPullWorkers..MaxPullWorkers). Only the pinned Japanese control endpoints
 // receive its bearer. Detail lookups and media probes use separate transports.
 type PullWorker struct {
-	origin             string
-	token              string
-	workers            int
-	control            fetch.Executor
-	detail             fetch.Executor
-	bilibili           fetch.Executor
-	bilibiliDASH       bool
-	probe              originalProbe
-	pullWait           time.Duration
-	fastEmptyCutoff    time.Duration
-	baseBackoff        time.Duration
-	maxBackoff         time.Duration
-	workTimeout        time.Duration
-	workResolveTimeout time.Duration
-	logf               func(string)
+	origin       string
+	token        string
+	workers      int
+	control      fetch.Executor
+	detail       fetch.Executor
+	bilibili     fetch.Executor
+	bilibiliDASH bool
+	probe        originalProbe
 }
 
 func NewPullWorker(origin, token string, control fetch.Executor, p originalProbe) (*PullWorker, error) {
@@ -160,58 +153,8 @@ func validLeaseID(s string) bool {
 // The boolean result reports whether ClaimPath delivered a valid lease; post-claim
 // task timeouts or result callback errors still return claimed=true so the caller
 // immediately claims the next job without backoff.
-func (w *PullWorker) effectivePullWait() time.Duration {
-	if w != nil && w.pullWait > 0 {
-		return w.pullWait
-	}
-	return PullWait
-}
-
-func (w *PullWorker) effectiveFastEmptyCutoff() time.Duration {
-	if w != nil && w.fastEmptyCutoff > 0 {
-		return w.fastEmptyCutoff
-	}
-	return time.Second
-}
-
-func (w *PullWorker) effectiveBaseBackoff() time.Duration {
-	if w != nil && w.baseBackoff > 0 {
-		return w.baseBackoff
-	}
-	return time.Second
-}
-
-func (w *PullWorker) effectiveMaxBackoff() time.Duration {
-	if w != nil && w.maxBackoff > 0 {
-		return w.maxBackoff
-	}
-	return 10 * time.Second
-}
-
-func (w *PullWorker) effectiveWorkTimeout() time.Duration {
-	if w != nil && w.workTimeout > 0 {
-		return w.workTimeout
-	}
-	return WorkTimeout
-}
-
-func (w *PullWorker) effectiveWorkResolveTimeout() time.Duration {
-	if w != nil && w.workResolveTimeout > 0 {
-		return w.workResolveTimeout
-	}
-	return WorkResolveTimeout
-}
-
-func (w *PullWorker) logMessage(msg string) {
-	if w != nil && w.logf != nil {
-		w.logf(msg)
-		return
-	}
-	log.Print(msg)
-}
-
 func (w *PullWorker) runOnce(ctx context.Context) (bool, error) {
-	res, err := w.post(ctx, ClaimPath, nil, w.effectivePullWait()+10*time.Second)
+	res, err := w.post(ctx, ClaimPath, nil, PullWait+10*time.Second)
 	if err != nil {
 		return false, err
 	}
@@ -310,11 +253,10 @@ func (w *PullWorker) runOnce(ctx context.Context) (bool, error) {
 			}
 			return true, nil
 		}
-		workTimeout := w.effectiveWorkTimeout()
-		leaseBudget = min(remaining, workTimeout)
+		leaseBudget = min(remaining, WorkTimeout)
 		lease, cancel := context.WithTimeout(ctx, leaseBudget)
 		defer cancel()
-		out, workErr := resolveWorkWithBudget(lease, w.detail, w.probe, job.AwemeID, w.effectiveWorkResolveTimeout())
+		out, workErr := resolveWork(lease, w.detail, w.probe, job.AwemeID)
 		if err := lease.Err(); err != nil {
 			return true, err
 		}
@@ -328,7 +270,7 @@ func (w *PullWorker) runOnce(ctx context.Context) (bool, error) {
 		if err != nil {
 			return true, err
 		}
-		ack, err := w.post(lease, ResultPath, body, workTimeout)
+		ack, err := w.post(lease, ResultPath, body, WorkTimeout)
 		if err != nil {
 			return true, err
 		}
@@ -342,11 +284,7 @@ func (w *PullWorker) runOnce(ctx context.Context) (bool, error) {
 }
 
 func (w *PullWorker) runLoop(ctx context.Context) error {
-	baseBackoff := w.effectiveBaseBackoff()
-	maxBackoff := w.effectiveMaxBackoff()
-	pullWait := w.effectivePullWait()
-	fastCutoff := w.effectiveFastEmptyCutoff()
-	backoff := baseBackoff
+	backoff := time.Second
 	fastEmpty := 0
 	for ctx.Err() == nil {
 		start := time.Now()
@@ -357,19 +295,19 @@ func (w *PullWorker) runLoop(ctx context.Context) error {
 		if errors.Is(err, errPullAuth) {
 			return err
 		}
-		if claimed || (err == nil && time.Since(start) >= pullWait/2) {
-			backoff = baseBackoff
+		if claimed || (err == nil && time.Since(start) >= PullWait/2) {
+			backoff = time.Second
 			fastEmpty = 0
 			continue
 		}
-		if err == nil && time.Since(start) < fastCutoff {
+		if err == nil && time.Since(start) < time.Second {
 			fastEmpty++
 			if fastEmpty >= 3 {
 				fastEmpty = 0
 				if closer, ok := w.control.(interface{ CloseIdleConnections() }); ok {
 					closer.CloseIdleConnections()
 				}
-				w.logMessage("shanghai-resolver: consecutive fast empty 204 claims; closing idle connections")
+				log.Print("shanghai-resolver: consecutive fast empty 204 claims; closing idle connections")
 			}
 		} else {
 			fastEmpty = 0
@@ -381,7 +319,7 @@ func (w *PullWorker) runLoop(ctx context.Context) error {
 			return ctx.Err()
 		case <-timer.C:
 		}
-		backoff = min(2*backoff, maxBackoff)
+		backoff = min(2*backoff, 10*time.Second)
 	}
 	return ctx.Err()
 }

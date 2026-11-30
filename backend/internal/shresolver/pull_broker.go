@@ -120,7 +120,6 @@ type PullBroker struct {
 	queueCap                int
 	pullWait                time.Duration
 	resultReadTimeout       time.Duration
-	workTimeout             time.Duration
 	bilibiliTimeout         time.Duration
 	claimSlots, resultSlots chan struct{}
 	mu                      sync.Mutex
@@ -202,13 +201,6 @@ func (b *PullBroker) resultReadLimit() time.Duration {
 		return b.resultReadTimeout
 	}
 	return 3 * time.Second
-}
-
-func (b *PullBroker) douyinWorkTimeout() time.Duration {
-	if b != nil && b.workTimeout > 0 {
-		return b.workTimeout
-	}
-	return WorkTimeout
 }
 
 func (b *PullBroker) biliTimeout() time.Duration {
@@ -457,7 +449,7 @@ func (b *PullBroker) ResolveWork(parent context.Context, awemeID string) (work *
 	if !douyin.ValidAwemeID(awemeID) {
 		return nil, errUnavailable
 	}
-	ctx, cancel := context.WithTimeout(parent, b.douyinWorkTimeout())
+	ctx, cancel := context.WithTimeout(parent, WorkTimeout)
 	defer cancel()
 	task, acqReason, err := b.acquireTask(ctx, ProtocolV2, "", "", awemeID, "", 0)
 	if err != nil {

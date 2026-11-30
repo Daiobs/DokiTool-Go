@@ -335,13 +335,7 @@ func resolveBilibili(ctx context.Context, bilibiliExec fetch.Executor, bvid stri
 }
 
 func resolveWork(ctx context.Context, detailExec fetch.Executor, p originalProbe, awemeID string) (WorkResponse, error) {
-	return resolveWorkWithBudget(ctx, detailExec, p, awemeID, WorkResolveTimeout)
-}
-
-func resolveWorkWithBudget(ctx context.Context, detailExec fetch.Executor, p originalProbe, awemeID string, workBudget time.Duration) (WorkResponse, error) {
-	if workBudget <= 0 {
-		workBudget = WorkResolveTimeout
-	}
+	workBudget := WorkResolveTimeout
 	if deadline, ok := ctx.Deadline(); ok {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
