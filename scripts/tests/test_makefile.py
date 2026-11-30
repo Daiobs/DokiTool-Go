@@ -273,6 +273,9 @@ class MakefileRegressionTest(unittest.TestCase):
         self.assertIn('-ldflags "-X main.version=$(VERSION)"', non_comment)
         self.assertIn("release-build.yml", content)
         self.assertNotIn("kill 0", non_comment)
+        self.assertIn("scripts/prod-smoke/test_patrol.py", non_comment)
+        self.assertIn("gofmt -l backend/internal backend/cmd", non_comment)
+        self.assertIn("scripts/check-openapi.py --allow-partial-schema", non_comment)
 
 
 if __name__ == "__main__":

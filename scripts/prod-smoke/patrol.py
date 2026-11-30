@@ -22,6 +22,10 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None  # type: ignore[assignment]
+try:
+    import grp
+except ImportError:  # pragma: no cover - Windows fallback
+    grp = None  # type: ignore[assignment]
 import ipaddress
 import json
 import os
@@ -45,7 +49,9 @@ MAX_PATROL_PLATFORMS = 64
 VALID_SOURCES: tuple[str, ...] = ("patrol", "smoke", "canary", "manual")
 VALID_STATUSES: frozenset[str] = frozenset({"PASS", "WARN", "SAMPLE_STALE", "FAIL", "SKIP"})
 VALID_TIERS: frozenset[str] = frozenset({"tier_a", "tier_b"})
+VALID_OUT_MODES: dict[str, int] = {"0600": 0o600, "0640": 0o640}
 _PLATFORM_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+_GROUP_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,128}$")
 _SENSITIVE_NOTE_RE = re.compile(
@@ -358,7 +364,16 @@ def render_patrol_markdown(snapshot: dict[str, Any]) -> str:
     return rendered
 
 
-def write_atomic_utf8(path: Path, content: str) -> None:
+def _parse_out_mode(raw: str) -> int:
+    key = str(raw or "").strip()
+    if key not in VALID_OUT_MODES:
+        raise PatrolError(f"unsupported --out-mode {key!r} (allowed: {', '.join(sorted(VALID_OUT_MODES))})")
+    return VALID_OUT_MODES[key]
+
+
+def write_atomic_utf8(path: Path, content: str, *, file_mode: int = 0o600) -> None:
+    if file_mode not in VALID_OUT_MODES.values():
+        raise PatrolError(f"unsupported output file mode: {oct(file_mode)}")
     if path.is_symlink():
         raise PatrolError("output target must not be a symlink")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -369,6 +384,8 @@ def write_atomic_utf8(path: Path, content: str) -> None:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(content)
             handle.flush()
+            if file_mode != 0o600 and hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), file_mode)
             os.fsync(handle.fileno())
         os.replace(tmp, path)
     except Exception:
@@ -438,6 +455,231 @@ def _build_filtered_samples(
     return filtered, ["all_platforms", "tier_b_platforms"]
 
 
+def _sanitize_preflight_error(exc: BaseException, redact_paths: Sequence[Path | None]) -> str:
+    raw = f"{type(exc).__name__}: {exc}"
+    candidates: list[str] = []
+    for p in redact_paths:
+        if p is None:
+            continue
+        for variant in (str(p), str(p.parent)):
+            if variant and len(variant) > 1 and variant not in candidates:
+                candidates.append(variant)
+        try:
+            resolved = str(p.resolve())
+            if resolved and len(resolved) > 1 and resolved not in candidates:
+                candidates.append(resolved)
+        except OSError:
+            pass
+    for token in sorted(candidates, key=len, reverse=True):
+        raw = raw.replace(token, "<path>")
+    return _sanitize_note(raw)
+
+
+def run_preflight(
+    *,
+    base_url: str,
+    samples: dict[str, Any],
+    snapshot_path: Path | None,
+    out_path: Path | None,
+    out_mode: int,
+    expect_group: str | None,
+    timeout: float,
+    clock: smoke.Clock | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Zero-upstream-parse preflight checking live origin reachability, snapshot readability,
+    lock writability, atomic output mode, and expected reader group without mutating --out.
+    """
+    if expect_group is not None:
+        if out_path is None:
+            raise PatrolError("--expect-group requires --out during --preflight")
+        if not _GROUP_NAME_RE.fullmatch(expect_group):
+            raise PatrolError("invalid --expect-group name")
+
+    now_iso = (clock or smoke.Clock()).utc_iso()
+    redact_paths = (snapshot_path, out_path)
+
+    # 1. Live origin reachability check via GET /api/platforms (zero /api/parse upstream load).
+    with smoke.OriginLockedClient(
+        base_url,
+        clock=clock,
+        timeout_seconds=timeout,
+        min_parse_interval=smoke.DEFAULT_MIN_PARSE_INTERVAL,
+    ) as client:
+        runner = smoke.SmokeRunner(
+            client,
+            samples,
+            only_groups=["platforms"],
+            max_attempts=1,
+        )
+        plat_res = runner.check_platforms()
+        target_host = _sanitize_target_host(client.target_host)
+
+    network_ok = plat_res.status == "PASS"
+    network_check: dict[str, Any] = {
+        "ok": network_ok,
+        "status": plat_res.status,
+        "http_status": plat_res.http_status,
+        "code": _sanitize_code(plat_res.code),
+        "latency_ms": _safe_nonneg_int(plat_res.elapsed_ms, maximum=300000),
+        "note": _sanitize_note(plat_res.note),
+    }
+
+    # 2. Existing snapshot readability & schema verification (read-only).
+    snapshot_check: dict[str, Any] = {"configured": snapshot_path is not None, "ok": True}
+    if snapshot_path is not None:
+        if not snapshot_path.exists() and not snapshot_path.is_symlink():
+            snapshot_check.update(
+                {
+                    "exists": False,
+                    "readable": True,
+                    "platform_count": 0,
+                    "mode": None,
+                    "note": "cold start (no existing snapshot)",
+                }
+            )
+        else:
+            try:
+                existing = load_existing_snapshot(snapshot_path)
+                snap_st = os.lstat(snapshot_path)
+                snap_mode = f"{stat.S_IMODE(snap_st.st_mode):04o}" if os.name == "posix" else None
+                snapshot_check.update(
+                    {
+                        "exists": True,
+                        "readable": True,
+                        "platform_count": len(existing),
+                        "mode": snap_mode,
+                        "note": f"loaded {len(existing)} platforms",
+                    }
+                )
+            except (PatrolError, OSError) as exc:
+                snapshot_check.update(
+                    {
+                        "exists": True,
+                        "readable": False,
+                        "ok": False,
+                        "platform_count": 0,
+                        "mode": None,
+                        "note": _sanitize_preflight_error(exc, redact_paths),
+                    }
+                )
+
+    # 3. Output directory, write-lock, atomic probe mode, and expected reader group verification.
+    out_check: dict[str, Any] = {
+        "configured": out_path is not None,
+        "ok": True,
+        "requested_mode": f"{out_mode:04o}",
+    }
+    if out_path is not None:
+        probe_path: Path | None = None
+        try:
+            if out_path.is_symlink():
+                raise PatrolError("output target must not be a symlink")
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            is_posix = os.name == "posix" and hasattr(os, "fchmod")
+            parent_st = os.stat(out_path.parent)
+            dir_mode = stat.S_IMODE(parent_st.st_mode)
+            if is_posix:
+                out_check["dir_mode"] = f"{dir_mode:04o}"
+                if (dir_mode & 0o002) and not (dir_mode & 0o1000):
+                    raise PatrolError("output parent directory is world-writable without sticky bit")
+                if out_mode == 0o640 and not ((dir_mode & 0o010) or (dir_mode & 0o001)):
+                    raise PatrolError("output parent directory lacks group traverse permission for 0640 snapshot")
+
+            with _patrol_write_lock(out_path):
+                out_check["lock_ok"] = True
+                if is_posix and fcntl is not None:
+                    lock_path = out_path.parent / f".{out_path.name}.lock"
+                    lock_mode = stat.S_IMODE(os.lstat(lock_path).st_mode)
+                    out_check["lock_mode"] = f"{lock_mode:04o}"
+                    if lock_mode & 0o022:
+                        raise PatrolError("patrol write lock must not be group- or world-writable")
+
+                probe_path = out_path.parent / f".{out_path.name}.preflight.{os.getpid()}.{secrets.token_hex(4)}.probe"
+                write_atomic_utf8(probe_path, '{"preflight":true}\n', file_mode=out_mode)
+                probe_st = os.lstat(probe_path)
+                if is_posix:
+                    actual_mode = stat.S_IMODE(probe_st.st_mode)
+                    out_check["probe_mode"] = f"{actual_mode:04o}"
+                    out_check["group_readable"] = bool(actual_mode & 0o040)
+                    if actual_mode != out_mode:
+                        raise PatrolError(
+                            f"atomic probe mode mismatch (got {actual_mode:04o}, expected {out_mode:04o})"
+                        )
+                    if expect_group is not None:
+                        if grp is None:
+                            raise PatrolError("--expect-group requires POSIX grp module")
+                        try:
+                            expected_gid = grp.getgrnam(expect_group).gr_gid
+                        except KeyError as exc:
+                            raise PatrolError(f"expected group '{expect_group}' does not exist") from exc
+                        group_match = probe_st.st_gid == expected_gid
+                        dir_traversable = (
+                            (parent_st.st_gid == expected_gid and bool(dir_mode & 0o010))
+                            or bool(dir_mode & 0o001)
+                        )
+                        out_check["expect_group"] = expect_group
+                        out_check["group_match"] = group_match
+                        out_check["dir_group_traversable"] = dir_traversable
+                        if not group_match:
+                            raise PatrolError(
+                                f"probe file group does not match expected reader group '{expect_group}'"
+                            )
+                        if not dir_traversable:
+                            raise PatrolError(
+                                f"output parent directory is not traversable by expected reader group '{expect_group}'"
+                            )
+            out_check["note"] = "atomic probe write, lock, and permissions verified"
+        except (PatrolError, OSError) as exc:
+            out_check["ok"] = False
+            out_check["note"] = _sanitize_preflight_error(exc, redact_paths)
+        finally:
+            if probe_path is not None and probe_path.exists() and not probe_path.is_symlink():
+                try:
+                    probe_path.unlink()
+                except OSError:
+                    pass
+
+    passed = bool(network_check["ok"] and snapshot_check["ok"] and out_check["ok"])
+    report: dict[str, Any] = {
+        "schema_version": smoke.SCHEMA_VERSION,
+        "patrol_version": PATROL_VERSION,
+        "preflight": True,
+        "passed": passed,
+        "generated_at_utc": now_iso,
+        "target_host": target_host,
+        "checks": {
+            "network": network_check,
+            "snapshot": snapshot_check,
+            "output": out_check,
+        },
+    }
+    return passed, report
+
+
+def render_preflight_json(report: dict[str, Any]) -> str:
+    text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    smoke.verify_redacted_output(text)
+    return text
+
+
+def render_preflight_markdown(report: dict[str, Any]) -> str:
+    c = report["checks"]
+    lines = [
+        f"## 巡检前置自检（Patrol Preflight：`{'PASS' if report['passed'] else 'FAIL'}`）",
+        "",
+        f"- 目标站点: `{report['target_host'] or '-'}` | 时间 (UTC): `{report['generated_at_utc']}`",
+        "",
+        "| 检查项 | 结果 | 摘要 |",
+        "| --- | --- | --- |",
+        f"| `network` (`GET /api/platforms`) | **{'PASS' if c['network']['ok'] else 'FAIL'}** | `{c['network']['code']}` ({c['network']['latency_ms']}ms) {c['network']['note']} |",
+        f"| `snapshot` (只读继承校验) | **{'PASS' if c['snapshot']['ok'] else 'FAIL'}** | {c['snapshot'].get('note', 'not configured')} |",
+        f"| `output` (锁与原子写权限) | **{'PASS' if c['output']['ok'] else 'FAIL'}** | mode=`{c['output'].get('probe_mode', c['output']['requested_mode'])}` {c['output'].get('note', 'not configured')} |",
+    ]
+    rendered = "\n".join(lines) + "\n"
+    smoke.verify_redacted_output(rendered)
+    return rendered
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Low-frequency platform capability patrol runner and Monitor snapshot merger."
@@ -450,8 +692,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--source", choices=VALID_SOURCES, default="patrol", help="Provenance tag recorded in snapshot (default: patrol)")
     parser.add_argument("--snapshot", type=Path, default=None, help="Optional existing patrol-snapshot.json to merge into")
     parser.add_argument("--import-smoke", type=Path, default=None, help="Import an existing sanitized prod-smoke JSON report instead of probing live")
-    parser.add_argument("--out", type=Path, default=None, help="Atomically write merged patrol-snapshot.json (0600)")
+    parser.add_argument("--out", type=Path, default=None, help="Atomically write merged patrol-snapshot.json")
+    parser.add_argument(
+        "--out-mode",
+        choices=tuple(sorted(VALID_OUT_MODES.keys())),
+        default="0600",
+        help="File permission mode for --out snapshot on POSIX (default: 0600; use 0640 for dedicated-user group read-only sharing)",
+    )
     parser.add_argument("--md-out", type=Path, default=None, help="Write sanitized Markdown capability table")
+    parser.add_argument(
+        "--preflight",
+        action="store_true",
+        help="Zero-upstream-parse preflight: verify live GET /api/platforms, --snapshot readability, --out lock/mode, and --expect-group without mutating --out",
+    )
+    parser.add_argument(
+        "--expect-group",
+        default=None,
+        help="Optional POSIX reader group name verified during --preflight when --out is set",
+    )
     parser.add_argument("--timeout", type=float, default=smoke.DEFAULT_TIMEOUT_SECONDS, help="Per-request HTTP timeout (seconds)")
     parser.add_argument("--format", choices=("json", "md", "both", "none"), default="json", help="Stdout output format (default: json)")
     parser.add_argument("--fail-on-error", action="store_true", help="Exit 1 if any Tier-A platform reports FAIL in this run")
@@ -463,7 +721,35 @@ def main(argv: Sequence[str] | None = None, *, clock: smoke.Clock | None = None)
     args = parser.parse_args(argv)
 
     try:
+        out_mode = _parse_out_mode(args.out_mode)
         samples = smoke.load_samples(args.samples)
+        if args.preflight:
+            if args.import_smoke is not None:
+                raise PatrolError("--preflight cannot be combined with --import-smoke")
+            passed, report = run_preflight(
+                base_url=args.base_url,
+                samples=samples,
+                snapshot_path=args.snapshot,
+                out_path=args.out,
+                out_mode=out_mode,
+                expect_group=args.expect_group,
+                timeout=args.timeout,
+                clock=clock,
+            )
+            json_text = render_preflight_json(report)
+            md_text = render_preflight_markdown(report)
+            if args.md_out is not None:
+                write_atomic_utf8(args.md_out, md_text)
+            if args.format == "json":
+                sys.stdout.write(json_text)
+            elif args.format == "md":
+                sys.stdout.write(md_text)
+            elif args.format == "both":
+                sys.stdout.write(md_text + "\n```json\n" + json_text + "```\n")
+            return 0 if passed else 1
+
+        if not args.preflight and args.expect_group is not None:
+            raise PatrolError("--expect-group is only supported with --preflight")
         expected_order = [str(p) for p in samples.get("expected_platforms", [])]
         tier_b_map = samples.get("tier_b_platforms") if isinstance(samples.get("tier_b_platforms"), dict) else {}
         valid_ids = set(expected_order) | set(str(k) for k in tier_b_map.keys())
@@ -524,7 +810,7 @@ def main(argv: Sequence[str] | None = None, *, clock: smoke.Clock | None = None)
             md_text = render_patrol_markdown(snapshot)
 
             if args.out is not None:
-                write_atomic_utf8(args.out, json_text)
+                write_atomic_utf8(args.out, json_text, file_mode=out_mode)
         if args.md_out is not None:
             write_atomic_utf8(args.md_out, md_text)
 

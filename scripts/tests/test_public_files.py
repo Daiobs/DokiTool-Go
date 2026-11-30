@@ -63,6 +63,7 @@ class PublicFilesGuardTests(unittest.TestCase):
             ("frontend/dist-extension/manifest.json", b'{"manifest_version":3}\n', "Forbidden directory"),
             ("node_modules/pkg/index.js", b"module.exports = {};\n", "Forbidden directory"),
             (".gemini/cache.json", b"{}\n", "Forbidden directory"),
+            (".venv/pyvenv.cfg", b"home = /usr/bin\n", "Forbidden directory"),
             ("scratch/tmp.txt", b"x\n", "Forbidden directory"),
             (".env.production", b"TOKEN=secret\n", "Only .env.example"),
             ("ops/server.key", b"PRIVATE KEY\n", "Sensitive key/certificate"),

@@ -33,6 +33,7 @@ FORBIDDEN_DIR_PARTS = frozenset({
     '.local',
     '.tools',
     '.gemini',
+    '.venv',
     'node_modules',
     '__pycache__',
     'artifacts',

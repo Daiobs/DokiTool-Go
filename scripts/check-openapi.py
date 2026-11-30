@@ -6,8 +6,8 @@ Performs zero external network requests. Verifies:
 2. Every internal $ref resolves cleanly with zero external/network $refs;
 3. Exact structural & enum parity between docs/openapi.json and docs/schema/unified-v1/unified-v1.schema.json,
    backend/config/platforms.json, and the GET /api/stats StatsSnapshot & APIKeyStatsSnapshot contracts;
-4. Draft 2020-12 JSON Schema validity and fixture conformance (via jsonschema when installed,
-   required when --require-jsonschema is passed in CI);
+4. Draft 2020-12 JSON Schema validity and fixture conformance (fail-closed via jsonschema by default;
+   pass --allow-partial-schema only for explicit structural-only checks when jsonschema is absent);
 5. Caddy example per-path @api whitelist parity and 404 JSON catch-all ordering in ops/examples/snap.caddy,
    plus schema/role/digest/platform-scope validity of ops/examples/api-keys.example.json;
 6. Syntax compilation, stdlib-only import hygiene, 4-step extension determination priority order,
@@ -858,13 +858,47 @@ def check_openapi_structure(
     return ref_count
 
 
-def check_with_jsonschema(spec: dict, require_installed: bool) -> dict:
+def _format_validation_error(err) -> str:
+    """Format a jsonschema ValidationError with its JSON path without echoing instance values."""
+    parts = ["$"]
+    for seg in getattr(err, "absolute_path", ()):
+        if isinstance(seg, int):
+            parts.append(f"[{seg}]")
+        else:
+            parts.append(f".{seg}")
+    loc = "".join(parts)
+    validator = str(getattr(err, "validator", "") or "schema")
+    if validator in {"required", "additionalProperties"}:
+        msg = str(getattr(err, "message", "") or validator).strip()
+        if len(msg) > 160:
+            msg = msg[:157] + "..."
+        return f"{loc}: {msg}"
+    vval = getattr(err, "validator_value", None)
+    if validator in {"type", "minimum", "maximum", "minItems", "maxItems", "minLength", "maxLength", "format", "const"}:
+        return f"{loc}: {validator} expected {vval!r}"
+    if validator == "enum" and isinstance(vval, list):
+        preview = vval[:8]
+        suffix = ", ..." if len(vval) > 8 else ""
+        return f"{loc}: enum mismatch (allowed: {preview!r}{suffix})"
+    if validator == "pattern" and isinstance(vval, str):
+        return f"{loc}: pattern mismatch ({vval!r})"
+    return f"{loc}: failed {validator} constraint"
+
+
+def check_with_jsonschema(spec: dict, require_installed: bool = True) -> dict:
     try:
         from jsonschema import Draft202012Validator, FormatChecker
     except ImportError as exc:
         if require_installed:
-            raise RuntimeError("jsonschema is required by --require-jsonschema") from exc
-        return {"enabled": False, "validated_fixtures": 0}
+            raise RuntimeError(
+                "jsonschema is required for full OpenAPI Draft 2020-12 validation (failing closed). "
+                "Install via `make setup-validation` (or `python3 -m pip install \"jsonschema>=4.17.3,<5\"`), "
+                "or pass `--allow-partial-schema` to run structural checks only."
+            ) from exc
+        sys.stderr.write(
+            "Warning: jsonschema is not installed; --allow-partial-schema skipping Draft 2020-12 fixture validation.\n"
+        )
+        return {"enabled": False, "partial_schema_only": True, "validated_fixtures": 0}
 
     defs = rewrite_component_refs_to_defs(spec["components"]["schemas"])
     for name in defs:
@@ -891,7 +925,8 @@ def check_with_jsonschema(spec: dict, require_installed: bool) -> dict:
         instance = json.loads(fpath.read_text(encoding="utf-8"))
         validator = success_val if instance.get("code") == "OK" else failure_val
         errs = list(validator.iter_errors(instance))
-        require(not errs, f"OpenAPI Success/Failure schema rejected committed fixture {fpath.name}")
+        detail = f" ({_format_validation_error(errs[0])})" if errs else ""
+        require(not errs, f"OpenAPI Success/Failure schema rejected committed fixture {fpath.name}{detail}")
 
     # Synthetic positive & negative checks for 401, 429, /api/platforms, and /api/stats
     require(not list(unauth_val.iter_errors({
@@ -1413,7 +1448,8 @@ def validate_doc_json_blocks(
             errs = list(unauth_val.iter_errors(obj))
         else:
             errs = list(failure_val.iter_errors(obj))
-        require(not errs, f"AGENT-API.md JSON example #{idx} failed OpenAPI schema validation")
+        detail = f" ({_format_validation_error(errs[0])})" if errs else ""
+        require(not errs, f"AGENT-API.md JSON example #{idx} failed OpenAPI schema validation{detail}")
     return len(blocks)
 
 
@@ -2412,9 +2448,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--require-jsonschema",
         action="store_true",
-        help="Fail if the jsonschema Draft 2020-12 validator package is not installed",
+        help="Explicitly require the jsonschema Draft 2020-12 validator package (default behavior)",
+    )
+    parser.add_argument(
+        "--allow-partial-schema",
+        action="store_true",
+        help="Explicitly allow structural-only OpenAPI checks when jsonschema is not installed",
     )
     args = parser.parse_args(argv)
+    if args.require_jsonschema and args.allow_partial_schema:
+        parser.error("--require-jsonschema and --allow-partial-schema are mutually exclusive")
 
     spec = json.loads(OPENAPI_PATH.read_text(encoding="utf-8"))
     unified_schema = json.loads(UNIFIED_SCHEMA_PATH.read_text(encoding="utf-8"))
@@ -2422,7 +2465,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ref_count = check_openapi_structure(spec, unified_schema, platforms_cfg)
     doc_blocks = len(extract_markdown_json_blocks(AGENT_API_DOC_PATH))
-    js_report = check_with_jsonschema(spec, require_installed=args.require_jsonschema)
+    js_report = check_with_jsonschema(spec, require_installed=not args.allow_partial_schema)
     check_python_scripts()
     caddy_paths = check_caddy_whitelist()
     api_keys_count = check_api_keys_example(platforms_cfg)
