@@ -717,7 +717,6 @@ if ! atomic_symlink "$FRONTEND_TARGET_DIR" "$FRONTEND_SYMLINK"; then
   restore_previous_release
   exit 1
 fi
-touch "$RELEASE_TARGET_DIR" "$FRONTEND_TARGET_DIR"
 
 # ---------------------------------------------------------------------------
 # Post-Switch Smoke Checks (Auto-Recover Pre-Rollback State on Any Failure)
@@ -870,6 +869,10 @@ if ! run_rollback_smoke_checks; then
   echo "Error: post-rollback smoke checks failed for ${TARGET_SHA}; triggering automatic recovery." >&2
   restore_previous_release
   exit 1
+fi
+
+if ! touch "$RELEASE_TARGET_DIR" "$FRONTEND_TARGET_DIR" 2>/dev/null; then
+  log "Warning: failed to refresh mtime on ${RELEASE_TARGET_DIR}; rollback is already active and verified healthy."
 fi
 
 log "Rollback to ${TARGET_SHA} succeeded and passed smoke checks."

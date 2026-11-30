@@ -663,6 +663,8 @@ if cmd == "start":
                 "ExecReload=\nExecReload=/bin/kill -HUP $MAINPID\n",
                 encoding="utf-8",
             )
+            # Even if non-critical mtime `touch` fails after smoke checks, rollback completes cleanly with warning
+            _write_exec(tmp / "mockbin" / "touch", "#!/usr/bin/env bash\nexit 1\n")
             rb_legacy = subprocess.run(
                 ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
                 env=sb["env"],  # type: ignore[arg-type]
@@ -671,6 +673,7 @@ if cmd == "start":
                 check=False,
             )
             self.assertEqual(rb_legacy.returncode, 0, msg=f"stdout:\n{rb_legacy.stdout}\nstderr:\n{rb_legacy.stderr}")
+            self.assertIn("Warning: failed to refresh mtime", rb_legacy.stdout)
 
 
 if __name__ == "__main__":
