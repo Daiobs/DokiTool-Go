@@ -675,15 +675,24 @@ fi
 restore_previous_release() {
   log "Restoring ${DROPIN_FILENAME} and FRONTEND_SYMLINK to pre-rollback state..."
   if [ "$HAD_PREV_DROPIN" -eq 1 ]; then
-    cp -p "$PREV_DROPIN_BACKUP" "$DROPIN_FILE"
+    local restore_tmp="${DROPIN_FILE}.restore.$$"
+    if cp -p "$PREV_DROPIN_BACKUP" "$restore_tmp" && mv -f "$restore_tmp" "$DROPIN_FILE"; then
+      :
+    else
+      rm -f "$restore_tmp" 2>/dev/null || true
+      echo "Warning: failed to restore ${DROPIN_FILE} from backup; continuing recovery." >&2
+    fi
   else
-    rm -f "$DROPIN_FILE"
+    rm -f "$DROPIN_FILE" || true
   fi
   if [ -n "$CUR_FRONTEND_TARGET" ]; then
     atomic_symlink "$CUR_FRONTEND_TARGET" "$FRONTEND_SYMLINK" || true
+  elif [ -L "$FRONTEND_SYMLINK" ]; then
+    rm -f "$FRONTEND_SYMLINK" || true
   fi
   "$SYSTEMCTL_BIN" daemon-reload || true
   stop_and_drain_service || true
+  "$SYSTEMCTL_BIN" reset-failed "$SERVICE_NAME" || true
   "$SYSTEMCTL_BIN" start "$SERVICE_NAME" || true
   if "$SYSTEMCTL_BIN" is-active --quiet "$SERVICE_NAME"; then
     log "Pre-rollback release restored and ${SERVICE_NAME} is active."

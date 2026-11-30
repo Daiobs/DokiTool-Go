@@ -255,6 +255,10 @@ func TestPullBrokerWorkerTimeoutReason(t *testing.T) {
 		t.Fatalf("NewPullBroker: %v", err)
 	}
 	broker.WithBilibili(true)
+	if got := broker.biliTimeout(); got != BilibiliTimeout {
+		t.Fatalf("default biliTimeout = %v, want %v", got, BilibiliTimeout)
+	}
+	broker.bilibiliTimeout = 150 * time.Millisecond
 
 	// Attach a waiting worker that claims the job and never posts a result.
 	srv := httptest.NewServer(broker)
@@ -279,17 +283,16 @@ func TestPullBrokerWorkerTimeoutReason(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 	}
 
-	// Simulate worker timeout by acquiring the task via broker.ResolveBilibili with a short deadline?
-	// Wait: parent ctx deadline counts as caller canceled; internal BilibiliTimeout (3s) triggers worker_timeout!
-	// Let's verify using BilibiliTimeout (3s) with background parentCtx so parent.Err() == nil.
+	// Verify worker_timeout classification using scaled broker.bilibiliTimeout with background parentCtx
+	// so parent.Err() == nil while asserting production BilibiliTimeout=3s constant below.
 	start := time.Now()
 	_, err = broker.ResolveBilibili(WithChannel(context.Background(), ChannelOwner), "BV1uv411q7Mv", 1001)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected context.DeadlineExceeded on worker timeout, got %v", err)
 	}
 	<-claimed
-	if elapsed := time.Since(start); elapsed < BilibiliTimeout-100*time.Millisecond {
-		t.Fatalf("expected BilibiliTimeout (~%v) to be preserved unchanged, elapsed=%v", BilibiliTimeout, elapsed)
+	if elapsed := time.Since(start); elapsed < broker.bilibiliTimeout-40*time.Millisecond {
+		t.Fatalf("expected worker timeout near %v, elapsed=%v", broker.bilibiliTimeout, elapsed)
 	}
 
 	snap := broker.ShanghaiStatsSnapshot()
@@ -297,8 +300,8 @@ func TestPullBrokerWorkerTimeoutReason(t *testing.T) {
 	if snap.Total.Fallbacks != 1 || snap.Total.FallbackReasons.WorkerTimeout != 1 {
 		t.Fatalf("expected fallbacks=1 worker_timeout=1, got %+v", snap.Total)
 	}
-	if snap.Total.StageLatencyMS.RemoteWait.Count != 1 || snap.Total.StageLatencyMS.RemoteWait.MaxMS < 2500 {
-		t.Fatalf("expected remote_wait >= 2500ms, got %+v", snap.Total.StageLatencyMS.RemoteWait)
+	if snap.Total.StageLatencyMS.RemoteWait.Count != 1 || snap.Total.StageLatencyMS.RemoteWait.MaxMS < 100 {
+		t.Fatalf("expected remote_wait >= 100ms, got %+v", snap.Total.StageLatencyMS.RemoteWait)
 	}
 	// Verify Wave 1 DNS cache & post-receipt validation decoupling constants while
 	// preserving upstream wire timeouts (BilibiliTimeout=3s, WorkTimeout=9s) unchanged.
@@ -567,13 +570,15 @@ func TestPullBrokerPostReceiptValidationBudgetDecoupledFromWireTimeout(t *testin
 		t.Fatalf("validation context must never outlive parent deadline: dl=%v now=%v", dlShort, now)
 	}
 
-	// End-to-end late-receipt slow-mirror isolation: with only 300ms remaining on wireCtx,
-	// 5 fast mirrors + 1 hanging mirror must isolate the 1 slow host at defaultValidatorHostLookupLimit
-	// (1500ms) BEFORE valCtx (2200ms) expires, preserving all 5 fast mirrors.
+	// End-to-end late-receipt slow-mirror isolation: with only 40ms remaining on wireCtx,
+	// 5 fast mirrors + 1 hanging mirror must isolate the 1 slow host at hostLookupLimit (120ms)
+	// BEFORE decoupled valCtx (260ms) expires, preserving all 5 fast mirrors.
 	c, err := NewClient("https://127.0.0.1:19443"+Path, strings.Repeat("e", 32), fetch.New())
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.hostLookupLimit = 120 * time.Millisecond
+	c.postReceiptMinBudget = 260 * time.Millisecond
 	c.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
 		if host == "slow-mirror.bilivideo.com" {
 			<-ctx.Done()
@@ -581,9 +586,9 @@ func TestPullBrokerPostReceiptValidationBudgetDecoupledFromWireTimeout(t *testin
 		}
 		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
 	})
-	lateWireCtx, lateWireCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	lateWireCtx, lateWireCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer lateWireCancel()
-	lateValCtx, lateValCancel := validationContext(context.Background(), lateWireCtx)
+	lateValCtx, lateValCancel := c.validationContext(context.Background(), lateWireCtx)
 	defer lateValCancel()
 
 	hosts := []string{
@@ -617,6 +622,8 @@ func TestDouyinTailReceiptValidationPreserves4KAndHonorsParentBudget(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.hostLookupLimit = 120 * time.Millisecond
+	c.postReceiptMinBudget = 260 * time.Millisecond
 	c.WithClock(func() time.Time { return time.Unix(wireNow, 0) })
 	c.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
 		if host == "v99-hang.douyinvod.com" {
@@ -647,9 +654,9 @@ func TestDouyinTailReceiptValidationPreserves4KAndHonorsParentBudget(t *testing.
 	}
 
 	parent := context.Background()
-	lateWireCtx, lateWireCancel := context.WithTimeout(parent, 250*time.Millisecond)
+	lateWireCtx, lateWireCancel := context.WithTimeout(parent, 40*time.Millisecond)
 	defer lateWireCancel()
-	valCtx, valCancel := validationContext(parent, lateWireCtx)
+	valCtx, valCancel := c.validationContext(parent, lateWireCtx)
 	defer valCancel()
 
 	work, reason, dnsMeta, err := c.validateWorkResponseWithTelemetry(valCtx, interopAwemeID, workPayload)
@@ -709,6 +716,8 @@ func TestDouyinTailReceiptValidationPreserves4KAndHonorsParentBudget(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	cHangCand.hostLookupLimit = 120 * time.Millisecond
+	cHangCand.postReceiptMinBudget = 260 * time.Millisecond
 	cHangCand.WithClock(func() time.Time { return time.Unix(wireNow, 0) })
 	cHangCand.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
 		if host == "v26-cold.douyinvod.com" {
@@ -721,9 +730,9 @@ func TestDouyinTailReceiptValidationPreserves4KAndHonorsParentBudget(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	lateV1Wire, lateV1Cancel := context.WithTimeout(parent, 250*time.Millisecond)
+	lateV1Wire, lateV1Cancel := context.WithTimeout(parent, 40*time.Millisecond)
 	defer lateV1Cancel()
-	lateV1Val, lateV1ValCancel := validationContext(parent, lateV1Wire)
+	lateV1Val, lateV1ValCancel := cHangCand.validationContext(parent, lateV1Wire)
 	defer lateV1ValCancel()
 	_, v1Reason, _, v1Err := cHangCand.validateResponseWithTelemetry(lateV1Val, wireVideo, v1Raw)
 	if v1Err == nil || v1Reason != fallbackReasonDNSTimeout || parent.Err() != nil {

@@ -36,7 +36,7 @@ class L3BenchmarkCorpusAndSanitizationTests(unittest.TestCase):
         corpus_core_ids = {sc.platform for sc in scenarios if sc.tier == "core"}
         corpus_tier_b_ids = {sc.platform for sc in scenarios if sc.tier == "tier_b"}
         self.assertEqual(corpus_core_ids, core_ids)
-        self.assertEqual(corpus_tier_b_ids, {"vimeo", "reddit", "soundcloud"})
+        self.assertEqual(corpus_tier_b_ids, {"vimeo", "dailymotion", "soundcloud"})
         for sc in scenarios:
             if sc.tier == "tier_b":
                 self.assertEqual(sc.pool, "generic_slow")

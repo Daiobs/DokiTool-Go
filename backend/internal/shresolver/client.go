@@ -200,10 +200,12 @@ type dnsSingleflight struct {
 }
 
 type responseValidator struct {
-	lookup      func(context.Context, string, string) ([]netip.Addr, error)
-	now         func() time.Time
-	dnsCache    *publicHostDNSCache
-	dnsInflight *dnsSingleflight
+	lookup               func(context.Context, string, string) ([]netip.Addr, error)
+	now                  func() time.Time
+	dnsCache             *publicHostDNSCache
+	dnsInflight          *dnsSingleflight
+	hostLookupLimit      time.Duration
+	postReceiptMinBudget time.Duration
 }
 
 func newResponseValidator() responseValidator {
@@ -215,12 +217,33 @@ func newResponseValidator() responseValidator {
 	}
 }
 
+func (c *responseValidator) perHostLookupLimit() time.Duration {
+	if c != nil && c.hostLookupLimit > 0 {
+		return c.hostLookupLimit
+	}
+	return defaultValidatorHostLookupLimit
+}
+
+func (c *responseValidator) postReceiptBudget() time.Duration {
+	if c != nil && c.postReceiptMinBudget > 0 {
+		return c.postReceiptMinBudget
+	}
+	return validatorPostReceiptMinBudget
+}
+
 // validationContext derives a bounded post-receipt validation context from parent
 // so slow cross-border delivery that arrives within the wire timeout still receives
 // at least validatorPostReceiptMinBudget for Tokyo DNS verification, while always
 // honoring parent's cancellation or outer deadline.
 func validationContext(parent, wireCtx context.Context) (context.Context, context.CancelFunc) {
-	budget := validatorPostReceiptMinBudget
+	return validationContextWithMinBudget(parent, wireCtx, validatorPostReceiptMinBudget)
+}
+
+func validationContextWithMinBudget(parent, wireCtx context.Context, minBudget time.Duration) (context.Context, context.CancelFunc) {
+	budget := minBudget
+	if budget <= 0 {
+		budget = validatorPostReceiptMinBudget
+	}
 	if wireCtx != nil {
 		if dl, ok := wireCtx.Deadline(); ok {
 			if rem := time.Until(dl); rem > budget {
@@ -229,6 +252,10 @@ func validationContext(parent, wireCtx context.Context) (context.Context, contex
 		}
 	}
 	return context.WithTimeout(parent, budget)
+}
+
+func (c *responseValidator) validationContext(parent, wireCtx context.Context) (context.Context, context.CancelFunc) {
+	return validationContextWithMinBudget(parent, wireCtx, c.postReceiptBudget())
 }
 
 func (c *responseValidator) currentTimeLocked() time.Time {
@@ -421,7 +448,7 @@ func (c *Client) ResolveOriginal(parent context.Context, videoID string) (rows [
 		return nil, errUnavailable
 	}
 	valStart := time.Now()
-	valCtx, valCancel := validationContext(parent, ctx)
+	valCtx, valCancel := c.validationContext(parent, ctx)
 	defer valCancel()
 	var dnsMeta dnsCheckTelemetry
 	rows, reason, dnsMeta, err = c.validateResponseWithTelemetry(valCtx, videoID, payload)
@@ -476,7 +503,7 @@ func (c *Client) ResolveWork(parent context.Context, awemeID string) (work *douy
 		return nil, errUnavailable
 	}
 	valStart := time.Now()
-	valCtx, valCancel := validationContext(parent, ctx)
+	valCtx, valCancel := c.validationContext(parent, ctx)
 	defer valCancel()
 	var dnsMeta dnsCheckTelemetry
 	work, reason, dnsMeta, err = c.validateWorkResponseWithTelemetry(valCtx, awemeID, payload)
@@ -544,7 +571,7 @@ func (c *Client) ResolveBilibiliPending(parent context.Context, bvid string, cid
 		return nil, nil, errUnavailable
 	}
 	valStart := time.Now()
-	valCtx, valCancel := validationContext(parent, ctx)
+	valCtx, valCancel := c.validationContext(parent, ctx)
 	defer valCancel()
 	var dnsMeta dnsCheckTelemetry
 	play, reason, dnsMeta, err = c.validateBilibiliResponseWithTelemetry(valCtx, bvid, cid, payload)
@@ -1107,7 +1134,7 @@ func (c *responseValidator) lookupHostShared(
 	}
 	sf := c.dnsInflight
 	if sf == nil {
-		hostCtx, cancel := context.WithTimeout(ctx, defaultValidatorHostLookupLimit)
+		hostCtx, cancel := context.WithTimeout(ctx, c.perHostLookupLimit())
 		ips, err := lookupFn(hostCtx, "ip", host)
 		hostTimedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(hostCtx.Err(), context.DeadlineExceeded)
 		cancel()
@@ -1143,7 +1170,7 @@ func (c *responseValidator) lookupHostShared(
 		f.waiters++
 		sf.mu.Unlock()
 	} else {
-		flightCtx, flightCancel := context.WithTimeout(context.Background(), defaultValidatorHostLookupLimit)
+		flightCtx, flightCancel := context.WithTimeout(context.Background(), c.perHostLookupLimit())
 		f = &dnsFlight{
 			done:    make(chan struct{}),
 			cancel:  flightCancel,

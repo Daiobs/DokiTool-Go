@@ -111,14 +111,20 @@ func TestResolveWorkStalledOriginalProbeReturnsRenditionsWithinBudget(t *testing
 		t.Fatalf("unexpected degraded WorkResponse: %+v", got)
 	}
 
-	// 2. End-to-end PullBroker + PullWorker + douyin.Parser with production WorkResolveTimeout (7s) / WorkTimeout (9s):
-	//    Shanghai cuts off stalled original probe at ~7s, delivers domestic Renditions before 9s lease expires,
-	//    and Japan falls back to its own original probe, finishing total Parse well under 10s.
+	// 2. End-to-end PullBroker + PullWorker + douyin.Parser with scaled-down WorkResolveTimeout / WorkTimeout
+	//    (preserving production constant ordering: WorkResolveTimeout 7s < ProbeTimeout 8s < WorkTimeout 9s):
+	//    Shanghai cuts off stalled original probe at WorkResolveTimeout, delivers domestic Renditions before lease
+	//    expires, and Japan falls back to its own original probe.
+	if WorkResolveTimeout != 7*time.Second || ProbeTimeout != 8*time.Second || WorkTimeout != 9*time.Second {
+		t.Fatalf("production timeout invariants changed: resolve=%v probe=%v work=%v",
+			WorkResolveTimeout, ProbeTimeout, WorkTimeout)
+	}
 	const origin = "https://japan.example.org"
 	broker, err := NewPullBroker(wireToken)
 	if err != nil {
 		t.Fatal(err)
 	}
+	broker.workTimeout = 450 * time.Millisecond
 	broker.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
 		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
 	}
@@ -126,10 +132,18 @@ func TestResolveWorkStalledOriginalProbeReturnsRenditionsWithinBudget(t *testing
 	defer srv.Close()
 	control := controlTransportForTLS(srv, origin)
 
-	worker, err := NewPullWorkerWithDetail(origin, wireToken, control, shDetailExec, stalledProbe)
+	stalledProbeE2E := probe.New(resolveExecutor(func(ctx context.Context, _ fetch.Request) (fetch.Response, error) {
+		<-ctx.Done()
+		probeCancelled.Add(1)
+		return fetch.Response{}, ctx.Err()
+	}), douyin.AllowedMediaURL).WithTimeout(350 * time.Millisecond)
+
+	worker, err := NewPullWorkerWithDetail(origin, wireToken, control, shDetailExec, stalledProbeE2E)
 	if err != nil {
 		t.Fatal(err)
 	}
+	worker.workTimeout = 450 * time.Millisecond
+	worker.workResolveTimeout = 250 * time.Millisecond
 	wCtx, wCancel := context.WithCancel(t.Context())
 	defer wCancel()
 	wDone := make(chan error, 1)
@@ -153,8 +167,8 @@ func TestResolveWorkStalledOriginalProbeReturnsRenditionsWithinBudget(t *testing
 	if err != nil {
 		t.Fatalf("end-to-end Parse failed: %v", err)
 	}
-	if e2eElapsed < WorkResolveTimeout-250*time.Millisecond || e2eElapsed > 9*time.Second {
-		t.Fatalf("expected Parse elapsed near WorkResolveTimeout (%v) and <=9s, got %v", WorkResolveTimeout, e2eElapsed)
+	if e2eElapsed < worker.workResolveTimeout-80*time.Millisecond || e2eElapsed > broker.workTimeout+150*time.Millisecond {
+		t.Fatalf("expected Parse elapsed near workResolveTimeout (%v) and <=%v, got %v", worker.workResolveTimeout, broker.workTimeout, e2eElapsed)
 	}
 	if jpProbeCalls.Load() != 1 {
 		t.Fatalf("expected Japan fallback original probe to run once when Shanghai omitted Candidates, got %d", jpProbeCalls.Load())

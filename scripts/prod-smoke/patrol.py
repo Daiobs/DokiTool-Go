@@ -260,14 +260,26 @@ def merge_patrol_snapshot(
     target_host: str,
     source: str,
     platform_order: Sequence[str] = (),
+    allowed_platform_ids: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Merge new observations into existing state while preserving last_ok_at and consecutive_failures."""
     if source not in VALID_SOURCES:
         raise PatrolError(f"unsupported patrol source: {source!r}")
     gen_ts = _validate_rfc3339(generated_at_utc, required=True)
-    merged = copy.deepcopy(existing_by_id)
+    allowed_set: set[str] | None = None
+    if allowed_platform_ids is not None:
+        allowed_set = {str(pid).strip().lower() for pid in allowed_platform_ids if str(pid).strip()}
+        merged = {
+            pid: copy.deepcopy(row)
+            for pid, row in existing_by_id.items()
+            if pid in allowed_set
+        }
+    else:
+        merged = copy.deepcopy(existing_by_id)
     for obs in observations:
         pid = obs["id"]
+        if allowed_set is not None and pid not in allowed_set:
+            continue
         prev = merged.get(pid) or {}
         status = obs["status"]
         verified_at = _validate_rfc3339(obs.get("observed_at")) or gen_ts
@@ -805,6 +817,7 @@ def main(argv: Sequence[str] | None = None, *, clock: smoke.Clock | None = None)
                 target_host=target_host,
                 source=args.source,
                 platform_order=platform_order,
+                allowed_platform_ids=valid_ids,
             )
             json_text = render_patrol_json(snapshot)
             md_text = render_patrol_markdown(snapshot)

@@ -947,19 +947,20 @@ read -rs DOKITOOL_API_TOKEN && export DOKITOOL_API_TOKEN && echo ""
 
 python3 tools/dokitool-agent/dokitool_agent.py verify-auth \
   --expect-role agent \
+  --require-patrol \
   --authorized-url "https://www.douyin.com/video/<公开作品ID>" \
   --forbidden-url "https://www.bilibili.com/video/<白名单外平台公开作品ID>" \
   --format text
 ```
 
-验收矩阵自动执行 5 项单次零重试探测（绝不回显令牌或查询参数）：
+验收矩阵自动执行 5 项单次零重试探测（绝不回显令牌或查询参数），每项显式区分 `PASS` / `FAIL` / `UNVERIFIED` / `SKIP` 状态并在汇总中给出 `passed`、`verified` 与分类计数（`summary`）：
 
 | 探测项 | 请求路径 | `agent` 角色预期结果 |
 | --- | --- | --- |
-| `catalog_access` | `GET /api/platforms?schema_version=1.0` | `HTTP 200 OK` |
+| `catalog_access` | `GET /api/platforms?schema_version=1.0` | `HTTP 200 OK`（`PASS`） |
 | `stats_role_isolation` | `GET /api/stats?schema_version=1.0` | `HTTP 401 INVALID_INPUT`（`retryable: false`，确认非 `owner` 隔离） |
-| `patrol_role_isolation` | `GET /api/monitor/patrol?schema_version=1.0` | `HTTP 401 INVALID_INPUT`（兼容未暴露巡检路由的旧版后端返回 `404`） |
-| `authorized_parse` | `GET /api/parse`（白名单内平台） | `HTTP 200 OK` |
-| `forbidden_platform_scope` | `GET /api/parse`（白名单外平台） | `HTTP 401 INVALID_INPUT`（`retryable: false`） |
+| `patrol_role_isolation` | `GET /api/monitor/patrol?schema_version=1.0` | `HTTP 401 INVALID_INPUT`（`PASS`；若旧版后端返回 `404` 默认标为 `UNVERIFIED` 而非 `PASS`，传 `--require-patrol` 时严格判 `FAIL`） |
+| `authorized_parse` | `GET /api/parse`（白名单内平台） | `HTTP 200 OK`（未传 `--authorized-url` 时显式标为 `SKIP` 且 `verified: false`） |
+| `forbidden_platform_scope` | `GET /api/parse`（白名单外平台） | `HTTP 401 INVALID_INPUT`（`retryable: false`；未传 `--forbidden-url` 时显式标为 `SKIP` 且 `verified: false`） |
 
-全部通过时退出码为 `0`；若误用 `owner` 密钥或白名单配置漂移，工具将返回退出码 `1` 并明确标出不匹配的探测项。
+无 `FAIL` 项时退出码为 `0`（全部 5 项均实测通过时 `verified: true`）；若误用 `owner` 密钥、白名单配置漂移或在 `--require-patrol` 下巡检路由返回 `404`，工具将返回退出码 `1` 并明确标出不匹配的探测项。

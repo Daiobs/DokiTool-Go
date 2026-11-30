@@ -118,6 +118,10 @@ type PullBroker struct {
 	bilibiliEnabled         atomic.Bool
 	queueWait               time.Duration
 	queueCap                int
+	pullWait                time.Duration
+	resultReadTimeout       time.Duration
+	workTimeout             time.Duration
+	bilibiliTimeout         time.Duration
 	claimSlots, resultSlots chan struct{}
 	mu                      sync.Mutex
 	lastClaimAt             time.Time
@@ -184,6 +188,34 @@ func (b *PullBroker) BilibiliEnabled() bool {
 
 func (b *PullBroker) currentTime() time.Time {
 	return b.responseValidator.currentTime()
+}
+
+func (b *PullBroker) claimWait() time.Duration {
+	if b != nil && b.pullWait > 0 {
+		return b.pullWait
+	}
+	return PullWait
+}
+
+func (b *PullBroker) resultReadLimit() time.Duration {
+	if b != nil && b.resultReadTimeout > 0 {
+		return b.resultReadTimeout
+	}
+	return 3 * time.Second
+}
+
+func (b *PullBroker) douyinWorkTimeout() time.Duration {
+	if b != nil && b.workTimeout > 0 {
+		return b.workTimeout
+	}
+	return WorkTimeout
+}
+
+func (b *PullBroker) biliTimeout() time.Duration {
+	if b != nil && b.bilibiliTimeout > 0 {
+		return b.bilibiliTimeout
+	}
+	return BilibiliTimeout
 }
 
 func (b *PullBroker) hasRecentClaimLocked() bool {
@@ -400,7 +432,7 @@ func (b *PullBroker) ResolveOriginal(parent context.Context, videoID string) (ro
 			return nil, err
 		}
 		valStart := time.Now()
-		valCtx, valCancel := validationContext(parent, ctx)
+		valCtx, valCancel := b.validationContext(parent, ctx)
 		defer valCancel()
 		var dnsMeta dnsCheckTelemetry
 		rows, reason, dnsMeta, err = b.validateResponseWithTelemetry(valCtx, videoID, data)
@@ -425,7 +457,7 @@ func (b *PullBroker) ResolveWork(parent context.Context, awemeID string) (work *
 	if !douyin.ValidAwemeID(awemeID) {
 		return nil, errUnavailable
 	}
-	ctx, cancel := context.WithTimeout(parent, WorkTimeout)
+	ctx, cancel := context.WithTimeout(parent, b.douyinWorkTimeout())
 	defer cancel()
 	task, acqReason, err := b.acquireTask(ctx, ProtocolV2, "", "", awemeID, "", 0)
 	if err != nil {
@@ -450,7 +482,7 @@ func (b *PullBroker) ResolveWork(parent context.Context, awemeID string) (work *
 			return nil, err
 		}
 		valStart := time.Now()
-		valCtx, valCancel := validationContext(parent, ctx)
+		valCtx, valCancel := b.validationContext(parent, ctx)
 		defer valCancel()
 		var dnsMeta dnsCheckTelemetry
 		work, reason, dnsMeta, err = b.validateWorkResponseWithTelemetry(valCtx, awemeID, data)
@@ -494,7 +526,7 @@ func (b *PullBroker) ResolveBilibiliPending(parent context.Context, bvid string,
 	if !bilibili.ValidBVID(bvid) || !bilibili.ValidCID(cid) {
 		return nil, nil, errUnavailable
 	}
-	ctx, cancel := context.WithTimeout(parent, BilibiliTimeout)
+	ctx, cancel := context.WithTimeout(parent, b.biliTimeout())
 	defer cancel()
 	task, acqReason, err := b.acquireTask(ctx, ProtocolV2, TaskBilibili, "", "", bvid, cid)
 	if err != nil {
@@ -519,7 +551,7 @@ func (b *PullBroker) ResolveBilibiliPending(parent context.Context, bvid string,
 			return nil, nil, err
 		}
 		valStart := time.Now()
-		valCtx, valCancel := validationContext(parent, ctx)
+		valCtx, valCancel := b.validationContext(parent, ctx)
 		defer valCancel()
 		var dnsMeta dnsCheckTelemetry
 		play, reason, dnsMeta, err = b.validateBilibiliResponseWithTelemetry(valCtx, bvid, cid, data)
@@ -620,7 +652,7 @@ func (b *PullBroker) claim(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), PullWait)
+	ctx, cancel := context.WithTimeout(r.Context(), b.claimWait())
 	defer cancel()
 	proto := 1
 	if r.Header.Get(ProtocolHeader) == "2" {
@@ -707,7 +739,7 @@ func (b *PullBroker) claim(w http.ResponseWriter, r *http.Request) {
 func (b *PullBroker) receive(w http.ResponseWriter, r *http.Request) {
 	// Limit how long a slow sender can occupy one of the result slots.
 	controller := http.NewResponseController(w)
-	_ = controller.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_ = controller.SetReadDeadline(time.Now().Add(b.resultReadLimit()))
 	var result PullResult
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxResponseBytes+512))
 	d.DisallowUnknownFields()

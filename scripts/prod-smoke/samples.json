@@ -157,11 +157,6 @@
       "tier": "tier_b",
       "server_parse": "egress_restricted"
     },
-    "reddit": {
-      "url": "https://www.reddit.com/r/videos/comments/6rrwyj/that_small_heart_attack/",
-      "pool": "generic_slow",
-      "tier": "tier_b"
-    },
     "soundcloud": {
       "url": "https://soundcloud.com/forss/flickermood",
       "pool": "generic_slow",

@@ -209,8 +209,9 @@ def _hash_completed_ranges(
         remaining = end - start + 1
         while remaining > 0:
             want = min(STREAM_CHUNK_BYTES, remaining)
-            if hasattr(os, "pread"):
-                chunk = os.pread(fd, want, pos)
+            pread_fn = getattr(os, "pread", None)
+            if callable(pread_fn):
+                chunk = pread_fn(fd, want, pos)
             else:
                 if seek_lock is None:
                     raise RuntimeError("seek_lock required when os.pread is unavailable")
@@ -271,7 +272,7 @@ def _load_resume_record(rec_path: Path, part_path: Path) -> dict[str, Any] | Non
         if not stat.S_ISREG(pst.st_mode) or pst.st_size != total_size:
             return None
         try:
-            actual_digest = _hash_completed_ranges(pfd, completed)
+            actual_digest = _hash_completed_ranges(pfd, completed, threading.Lock())
         except OSError:
             return None
         if not hmac.compare_digest(actual_digest, raw_digest):

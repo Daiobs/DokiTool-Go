@@ -1991,7 +1991,7 @@ class ProdSmokeUnitTests(unittest.TestCase):
             )
             self.assertEqual(
                 sum(1 for c in rep_all["checks"] if c["group"] == "tier_b_platforms" and c["status"] == "PASS"),
-                4,
+                3,
             )
 
     def test_samples_json_matches_platforms_json_ssot(self) -> None:
@@ -2541,7 +2541,7 @@ class ProdSmokeUnitTests(unittest.TestCase):
     def test_c2_four_independent_pools_tier_b_generic_slow_and_interleaved_speedup(self) -> None:
         samples = smoke.load_samples(smoke.DEFAULT_SAMPLES_PATH)
         self.assertEqual(samples["platforms"]["youtube"]["pool"], "youtube_slow")
-        for site in ("dailymotion", "vimeo", "reddit", "soundcloud"):
+        for site in ("dailymotion", "vimeo", "soundcloud"):
             self.assertEqual(samples["tier_b_platforms"][site]["pool"], "generic_slow")
 
         # 1. Verify Tier-B generic_slow enforces >= 10.0s steady-state spacing
@@ -2552,7 +2552,7 @@ class ProdSmokeUnitTests(unittest.TestCase):
                 clock_tb,
             )
             self.assertEqual(rc_tb, 0, msg=err_tb or out_tb)
-            self.assertEqual(len(srv.parse_Requests), 4)
+            self.assertEqual(len(srv.parse_Requests), 3)
             ts_tb = [r["timestamp"] for r in srv.parse_Requests]
             for prev_ts, next_ts in zip(ts_tb, ts_tb[1:]):
                 self.assertGreaterEqual(next_ts - prev_ts, 10.0)
@@ -2690,7 +2690,8 @@ class ProdSmokeUnitTests(unittest.TestCase):
     def test_profile_lite_and_platforms_filter_and_dailymotion_sentinel(self) -> None:
         samples = smoke.load_samples(smoke.DEFAULT_SAMPLES_PATH)
         self.assertIn("dailymotion", samples["tier_b_platforms"])
-        for retained in ("vimeo", "reddit", "soundcloud"):
+        self.assertNotIn("reddit", samples["tier_b_platforms"])
+        for retained in ("vimeo", "soundcloud"):
             self.assertIn(retained, samples["tier_b_platforms"])
 
         clock = FakeClock()
@@ -2870,11 +2871,11 @@ class ProdSmokeUnitTests(unittest.TestCase):
     def test_tier_b_respects_egress_restricted_policy_for_vimeo_and_fails_on_502(self) -> None:
         samples = smoke.load_samples(smoke.DEFAULT_SAMPLES_PATH)
         self.assertEqual(samples["tier_b_platforms"]["vimeo"].get("server_parse"), "egress_restricted")
-        self.assertNotIn("/sample/", samples["tier_b_platforms"]["reddit"]["url"])
+        self.assertNotIn("/sample/", samples["tier_b_platforms"]["soundcloud"]["url"])
 
         # Case 1: Vimeo 403 UPSTREAM_BLOCKED short-circuits on attempt #1 as WARN (not FAIL)
         clock = FakeClock()
-        calls: dict[str, int] = {"vimeo": 0, "reddit": 0}
+        calls: dict[str, int] = {"vimeo": 0, "soundcloud": 0}
 
         def handler(sample_url: str, _rec: dict):
             if "vimeo.com" in sample_url:
@@ -2884,8 +2885,8 @@ class ProdSmokeUnitTests(unittest.TestCase):
                     "code": "UPSTREAM_BLOCKED",
                     "error": {"code": "UPSTREAM_BLOCKED", "message": "blocked", "retryable": True},
                 }
-            if "reddit.com" in sample_url:
-                calls["reddit"] += 1
+            if "soundcloud.com" in sample_url:
+                calls["soundcloud"] += 1
                 return 502, {
                     "schema_version": "1.0",
                     "code": "UPSTREAM_UNAVAILABLE",
@@ -2904,7 +2905,7 @@ class ProdSmokeUnitTests(unittest.TestCase):
                     "--only",
                     "tier_b_platforms",
                     "--platforms",
-                    "vimeo,reddit",
+                    "vimeo,soundcloud",
                     "--format",
                     "json",
                 ],
@@ -2916,7 +2917,7 @@ class ProdSmokeUnitTests(unittest.TestCase):
             self.assertEqual(by_id["tier_b:vimeo"]["status"], "WARN")
             self.assertEqual(by_id["tier_b:vimeo"]["retry_count"], 0)
             self.assertEqual(calls["vimeo"], 1)
-            self.assertEqual(by_id["tier_b:reddit"]["status"], "FAIL")
+            self.assertEqual(by_id["tier_b:soundcloud"]["status"], "FAIL")
 
 
 if __name__ == "__main__":

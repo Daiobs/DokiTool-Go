@@ -18,6 +18,7 @@
 - [ ] **Douyin & Shanghai Protection**: Protected `api.amemv.com` + Shanghai optimal path; `backend/cmd/shanghai-resolver/` compatibility verified (or `0 diff`).
 - [ ] **Version & Runtime SSOT**: `python3 -B scripts/check-ssot-consistency.py`, `python3 -B scripts/check-upstream-updates.py --check-local-pins`, and `python3 -B scripts/check-supply-chain.py --offline` pass.
 - [ ] **Public Hygiene & Zero-Leak**: `python3 -B scripts/check-public-files.py --staged` passes; PR description and diff contain zero tokens, IPs, hostnames, signed media URLs, or local machine paths.
+- [ ] **Pre-PR Failure-Lineage Self-Critique (`L1`–`L5`)**: High-risk diffs (concurrency, persistence, rollback/ops, security boundaries, cross-layer contracts) traced against [docs/RSI-PLAYBOOK.md](docs/RSI-PLAYBOOK.md) before requesting review.
 
 ## Verification Evidence
 
