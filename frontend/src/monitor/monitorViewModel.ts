@@ -1,5 +1,7 @@
 // Pure View-Model Derivations for `/monitor` Dashboard (zero Vue/DOM/browser side effects).
 
+import { describeUnifiedErrorCode } from "../core/media/errorGuidance";
+import type { PatrolPlatformEntry, PatrolSnapshot } from "./patrolTypes";
 import {
   aggregatePlatformHealth, buildDailyChartPoints, buildHourlyChartPoints,
   computeTodayVsYesterday, formatMonitorVersionBadge, formatPercent,
@@ -78,7 +80,11 @@ export interface MonitorHourlyChartView {
 }
 
 export interface MonitorAlertItem {
-  code: string; severity: "warn" | "danger"; title: string; detail: string;
+  code: string;
+  severity: "warn" | "danger";
+  title: string;
+  detail: string;
+  action?: string;
 }
 
 export interface MonitorHealthSummary {
@@ -275,11 +281,20 @@ export function buildConcurrencyPoolRows(stats: StatsSnapshot | null): PoolWater
     const p = pool ?? ZERO_ADMISSION_POOL;
     const limit = Math.max(0, p.concurrency_limit || 0);
     const active = Math.max(0, p.active || 0);
-    const ratioPct = calcRatioPct(active, limit);
+    const queued = Math.max(0, p.queued || 0);
+    const queueLimit = Math.max(0, p.queue_limit || 0);
+    const sev = classifyPoolQueueSeverity({
+      active,
+      limit,
+      queued,
+      queueLimit,
+      timeout: p.timeout,
+      full: p.full,
+    });
     return {
       id, label, kind: "admission", kindLabel: "排队放行", active, limit,
-      queued: Math.max(0, p.queued || 0), queueLimit: Math.max(0, p.queue_limit || 0),
-      ratioPct, tone: buildPoolWatermarkTone(ratioPct),
+      queued, queueLimit,
+      ratioPct: sev.ratioPct, tone: sev.overallTone,
       footSummary: `排队放行 · 本次启动等待 ${p.waited ?? 0} · 放行 ${p.granted ?? 0} · 超时 ${p.timeout ?? 0} · 满载 ${p.full ?? 0}`,
     };
   };
@@ -287,11 +302,16 @@ export function buildConcurrencyPoolRows(stats: StatsSnapshot | null): PoolWater
     const s = slot ?? ZERO_YTDLP_POOL;
     const limit = Math.max(0, s.concurrency_limit || 0);
     const active = Math.max(0, s.active || 0);
-    const ratioPct = calcRatioPct(active, limit);
+    const queued = resolveYtdlpQueuedCount(slot ?? (ZERO_YTDLP_POOL as YTDLPStatsSnapshot));
+    const sev = classifyPoolQueueSeverity({
+      active,
+      limit,
+      queued,
+      queueLimit: null,
+    });
     return {
       id, label, kind: "slot", kindLabel: "共享总网关槽位", active, limit,
-      queued: resolveYtdlpQueuedCount(slot ?? (ZERO_YTDLP_POOL as YTDLPStatsSnapshot)),
-      queueLimit: null, ratioPct, tone: buildPoolWatermarkTone(ratioPct),
+      queued, queueLimit: null, ratioPct: sev.ratioPct, tone: sev.overallTone,
       footSummary: `共享总网关槽位 · 本次启动获取 ${s.total?.acquired_count ?? 0} · 等待 ${s.total?.wait_count ?? 0} · 最大等待 ${s.total?.wait_ms_max ?? 0} ms`,
     };
   };
@@ -311,11 +331,20 @@ export function buildYtdlpCompartmentPoolRows(stats: StatsSnapshot | null): Comp
   const makeRow = (id: CompartmentPoolRow["id"], label: string, pool?: YTDLPCompartmentPoolSnapshot): CompartmentPoolRow => {
     const limit = Math.max(0, pool?.concurrency_limit || 0);
     const active = Math.max(0, pool?.active || 0);
-    const ratioPct = calcRatioPct(active, limit);
+    const queued = Math.max(0, pool?.queued || 0);
+    const queueLimit = Math.max(0, pool?.queue_limit || 0);
+    const sev = classifyPoolQueueSeverity({
+      active,
+      limit,
+      queued,
+      queueLimit,
+      timeout: pool?.timeout,
+      full: pool?.full,
+    });
     return {
       id, label, enabled: Boolean(pool?.enabled), active, limit,
-      queued: Math.max(0, pool?.queued || 0), queueLimit: Math.max(0, pool?.queue_limit || 0),
-      ratioPct, tone: buildPoolWatermarkTone(ratioPct),
+      queued, queueLimit,
+      ratioPct: sev.ratioPct, tone: sev.overallTone,
       footSummary: `本次启动等待 ${pool?.waited ?? 0} · 放行 ${pool?.granted ?? 0} · 超时 ${pool?.timeout ?? 0} · 满载 ${pool?.full ?? 0} · 最大等待 ${pool?.wait_ms_max ?? 0} ms`,
     };
   };
@@ -392,24 +421,130 @@ export function roleBadgeClass(role: string): string {
   return r === "owner" ? "mon-role-badge--owner" : r === "friend" ? "mon-role-badge--friend" : r === "agent" ? "mon-role-badge--agent" : "mon-role-badge--other";
 }
 
-export function evaluateMonitorHealthAndAlerts(stats: StatsSnapshot | null): MonitorHealthSummary {
+export function describeMonitorErrorCode(code: string): string {
+  const normalized = String(code || "").trim().toUpperCase();
+  if (!normalized || normalized === "OK") return "解析正常";
+  if (normalized === "UPSTREAM_UNAVAILABLE") return "上游服务暂时不可用或返回 5xx";
+  if (normalized === "INTERNAL_ERROR") return "服务端内部异常，建议核查主服务日志";
+  if (normalized === "UNAUTHORIZED") return "鉴权未通过或凭据已失效";
+  if (normalized === "FORBIDDEN") return "访问被拒绝（缺少对应角色权限）";
+  if (normalized === "CLIENT_CANCELED") return "调用方主动取消或连接提前断开";
+  if (normalized === "BAD_REQUEST") return "请求参数格式无效";
+  if (normalized === "UNSUPPORTED_PLATFORM") return "暂不支持该链接或站点域名";
+  return describeUnifiedErrorCode(normalized, "zh-CN") || `错误码 ${normalized}`;
+}
+
+export function buildPatrolRowActionHint(entry: PatrolPlatformEntry): string {
+  switch (entry.status) {
+    case "PASS":
+      return "";
+    case "SAMPLE_STALE":
+      return "样本内容可能已删除或设为私密，请更新 scripts/prod-smoke/samples.json 后复测。";
+    case "WARN": {
+      const code = String(entry.code || "").toUpperCase();
+      if (code === "UPSTREAM_BLOCKED") {
+        return "已知上游出口风控/拦截，主站可引导用户用 Chrome 官方扩展或自有代理复测。";
+      }
+      if (code === "RATE_LIMITED") {
+        return "触发上游限流，保持低频巡检观察并在次轮确认恢复。";
+      }
+      return "存在已知限制或波动，关注连续失败次数与实时有效成功率变化。";
+    }
+    case "FAIL": {
+      const code = String(entry.code || "").toUpperCase();
+      if (code === "UPSTREAM_TIMEOUT") {
+        return "上游响应超时，排查出口链路/DNS 或对照平台实时 P95 延迟。";
+      }
+      if (code === "UPSTREAM_BLOCKED") {
+        return "核心链路遭上游拦截，核查对应平台传输栈、Cookie/Helper 状态或升级解析器。";
+      }
+      return `复测对应样本并核查服务端日志（${describeMonitorErrorCode(code)}）。`;
+    }
+    case "SKIP":
+      return "本轮巡检未执行该平台，确认样本与巡检范围配置。";
+  }
+}
+
+export function evaluateMonitorHealthAndAlerts(
+  stats: StatsSnapshot | null,
+  patrol: PatrolSnapshot | null = null,
+): MonitorHealthSummary {
   if (!stats) {
     return { level: "empty", primaryNodeStatus: "unknown", shanghaiNodeStatus: "off", dualNodeDegraded: false, summaryText: "暂无监控快照", alerts: [] };
   }
   const alerts: MonitorAlertItem[] = [];
-  const push = (code: string, severity: "warn" | "danger", title: string, detail: string) => alerts.push({ code, severity, title, detail });
+  const push = (
+    code: string,
+    severity: "warn" | "danger",
+    title: string,
+    detail: string,
+    action?: string,
+  ) => alerts.push(action ? { code, severity, title, detail, action } : { code, severity, title, detail });
   const shanghai = summarizeShanghaiNodeHealth(stats);
   const today = computeTodayVsYesterday(stats);
 
+  const admissionById: Record<string, AdmissionPoolSnapshot | undefined> = {
+    fast: stats.admission?.fast,
+    slow: stats.admission?.slow,
+    generic_slow: stats.admission?.generic_slow,
+    owner: stats.admission?.owner,
+  };
+  const compartmentById: Record<string, YTDLPCompartmentPoolSnapshot | undefined> = {
+    youtube: stats.ytdlp_pools?.youtube,
+    social: stats.ytdlp_pools?.social,
+    generic: stats.ytdlp_pools?.generic,
+    youtube_ejs: stats.ytdlp_pools?.youtube_ejs,
+  };
+
   const poolChecks = [
-    ...buildConcurrencyPoolRows(stats).map((p) => ({ prefix: "POOL", id: p.id, label: p.label, titleSuffix: "水位告急", active: p.active, limit: p.limit, queued: p.queued, queueLimit: p.queueLimit })),
-    ...buildYtdlpCompartmentPoolRows(stats).filter((c) => c.enabled).map((c) => ({ prefix: "COMPARTMENT", id: c.id, label: c.label, titleSuffix: "拥塞", active: c.active, limit: c.limit, queued: c.queued, queueLimit: c.queueLimit as number | null })),
+    ...buildConcurrencyPoolRows(stats).map((p) => {
+      const adm = p.kind === "admission" ? admissionById[p.id] : undefined;
+      return {
+        prefix: "POOL",
+        id: p.id,
+        label: p.label,
+        titleSuffix: "水位告急",
+        active: p.active,
+        limit: p.limit,
+        queued: p.queued,
+        queueLimit: p.queueLimit,
+        timeout: adm?.timeout,
+        full: adm?.full,
+      };
+    }),
+    ...buildYtdlpCompartmentPoolRows(stats)
+      .filter((c) => c.enabled)
+      .map((c) => {
+        const comp = compartmentById[c.id];
+        return {
+          prefix: "COMPARTMENT",
+          id: c.id,
+          label: c.label,
+          titleSuffix: "拥塞",
+          active: c.active,
+          limit: c.limit,
+          queued: c.queued,
+          queueLimit: c.queueLimit as number | null,
+          timeout: comp?.timeout,
+          full: comp?.full,
+        };
+      }),
   ];
   for (const p of poolChecks) {
     const sev = classifyPoolQueueSeverity(p);
     if (sev.overallTone !== "normal") {
-      push(`${p.prefix}_${p.id.toUpperCase()}_${sev.overallTone.toUpperCase()}`, sev.overallTone, `${p.label} ${p.titleSuffix}`,
-        `活跃 ${p.active}/${p.limit} (${sev.ratioPct}%)，排队 ${p.queued}${p.queueLimit !== null ? `/${p.queueLimit}` : ""}`);
+      const extraCounters = [
+        safeNonNegInt(p.timeout) > 0 ? `超时 ${safeNonNegInt(p.timeout)}` : "",
+        safeNonNegInt(p.full) > 0 ? `满载 ${safeNonNegInt(p.full)}` : "",
+      ].filter(Boolean);
+      const extraText = extraCounters.length > 0 ? `，${extraCounters.join(" / ")}` : "";
+      push(
+        `${p.prefix}_${p.id.toUpperCase()}_${sev.overallTone.toUpperCase()}`,
+        sev.overallTone,
+        `${p.label} ${p.titleSuffix}`,
+        `活跃 ${p.active}/${p.limit} (${sev.ratioPct}%)，排队 ${p.queued}${p.queueLimit !== null ? `/${p.queueLimit}` : ""}${extraText}`,
+        "检查多 Key 调用分布与慢速平台 P95 延迟，确认是否存在突发并发或单平台阻塞。",
+      );
     }
   }
 
@@ -417,22 +552,91 @@ export function evaluateMonitorHealthAndAlerts(stats: StatsSnapshot | null): Mon
   const openBreakers = breakers.filter((b) => b.state === "open" || b.disabled_by_config);
   const halfOpenBreakers = breakers.filter((b) => b.state === "half_open" && !b.disabled_by_config);
   for (const b of openBreakers) {
-    push(`BREAKER_OPEN_${b.platform.toUpperCase()}`, "danger", `${b.platform} 平台熔断保护中`,
-      b.disabled_by_config ? "运维配置已禁用该平台" : `连续失败 ${b.consecutive_failures} 次`);
+    push(
+      `BREAKER_OPEN_${b.platform.toUpperCase()}`,
+      "danger",
+      `${b.platform} 平台熔断保护中`,
+      b.disabled_by_config ? "运维配置已禁用该平台" : `连续失败 ${b.consecutive_failures} 次`,
+      b.disabled_by_config
+        ? "确认运维开关配置是否为预期人工下线。"
+        : "对照平台健康度表主要错误码与巡检矩阵，确认上游风控或网络超时原因。",
+    );
   }
   for (const b of halfOpenBreakers) {
-    push(`BREAKER_HALF_OPEN_${b.platform.toUpperCase()}`, "warn", `${b.platform} 平台半开探活`, `最近失败 ${b.consecutive_failures} 次`);
+    push(
+      `BREAKER_HALF_OPEN_${b.platform.toUpperCase()}`,
+      "warn",
+      `${b.platform} 平台半开探活`,
+      `最近失败 ${b.consecutive_failures} 次`,
+      "观察后续探测请求是否恢复为 closed，如持续跳回 open 需排查上游变更。",
+    );
   }
   const gb = stats.generic_circuit_breaker;
   if (gb && (gb.state === "open" || gb.disabled_by_config || gb.state === "half_open")) {
-    push("GENERIC_BREAKER_DEGRADED", gb.state === "open" || gb.disabled_by_config ? "danger" : "warn",
-      "长尾通用熔断器异常", gb.disabled_by_config ? "运维已禁用通用长尾解析" : `状态 ${gb.state}，连续失败 ${gb.consecutive_failures} 次`);
+    push(
+      "GENERIC_BREAKER_DEGRADED",
+      gb.state === "open" || gb.disabled_by_config ? "danger" : "warn",
+      "长尾通用熔断器异常",
+      gb.disabled_by_config ? "运维已禁用通用长尾解析" : `状态 ${gb.state}，连续失败 ${gb.consecutive_failures} 次`,
+      "检查 yt-dlp 长尾舱拥塞与通用站点失败分布，必要时升级 yt-dlp 依赖。",
+    );
   }
 
   const effRate = today.effectiveSuccessRate;
   if (effRate !== null && today.effectiveTotal >= 5 && effRate < 95) {
-    push(effRate < 80 ? "EFFECTIVE_RATE_CRITICAL" : "EFFECTIVE_RATE_WARN", effRate < 80 ? "danger" : "warn",
-      "今日有效成功率偏低", `有效成功率 ${effRate.toFixed(1)}%（有效样本 ${today.effectiveTotal}）`);
+    push(
+      effRate < 80 ? "EFFECTIVE_RATE_CRITICAL" : "EFFECTIVE_RATE_WARN",
+      effRate < 80 ? "danger" : "warn",
+      "今日有效成功率偏低",
+      `有效成功率 ${effRate.toFixed(1)}%（有效样本 ${today.effectiveTotal}）`,
+      "按「有效成功率」升序排列平台健康度表，优先定位失败集中的平台与错误码。",
+    );
+  }
+
+  const ytHelper = stats.youtube_helper;
+  if (ytHelper?.enabled && !ytHelper.disabled_by_config) {
+    const consecutiveFailures = safeNonNegInt(ytHelper.consecutive_failures);
+    const cooldownSkips = safeNonNegInt(ytHelper.cooldown_skips);
+    const refreshOk = safeNonNegInt(ytHelper.refresh_successes);
+    const refreshFail = safeNonNegInt(ytHelper.refresh_failures);
+    if (ytHelper.in_cooldown) {
+      push(
+        "YOUTUBE_HELPER_COOLDOWN",
+        "warn",
+        "YouTube Helper 处于冷却退避状态",
+        `连续刷新失败 ${consecutiveFailures} 次（累计冷却跳过 ${cooldownSkips} 次）`,
+        "查看 YouTube Helper 遥测卡片确认 player 刷新状态，避免短时间高频重试触发上游风控。",
+      );
+    } else if (refreshFail >= 3 && (refreshOk === 0 || refreshFail >= refreshOk)) {
+      push(
+        "YOUTUBE_HELPER_REFRESH_DEGRADED",
+        "warn",
+        "YouTube Helper 播放器脚本刷新失败率偏高",
+        `刷新成功 ${refreshOk} / 失败 ${refreshFail}`,
+        "核查服务端出网与 Deno EJS 环境状态，确认 YouTube player 资产拉取是否受阻。",
+      );
+    }
+  }
+
+  if (stats.tiktok) {
+    const tkVm = buildTikTokRiskViewModel(stats.tiktok);
+    if (tkVm.statusTone === "danger") {
+      push(
+        "TIKTOK_WAF_BLOCKED",
+        "danger",
+        "TikTok 出口触发高频 WAF 拦截",
+        `Hydration 成功 ${tkVm.hydrationOk} / WAF 拦截 ${tkVm.wafBlocked}（成功率 ${tkVm.hydrationSuccessRateText}）`,
+        "核查 TikTok 专用出口代理状态，或引导用户在 Chrome 官方扩展内使用 Route C+ 协作解析。",
+      );
+    } else if (tkVm.statusTone === "warn") {
+      push(
+        "TIKTOK_RISK_DEGRADED",
+        "warn",
+        "TikTok 链路存在风控或降级",
+        `WAF ${tkVm.wafBlocked} · 302 失败 ${tkVm.play302Failed} · 扩展收口失败 ${tkVm.finalizeFailed}`,
+        "查看 TikTok 出口与风控遥测卡片区分服务端直连与 Route C+ 收口状态。",
+      );
+    }
   }
 
   let primaryNodeStatus: PrimaryNodeStatus = "online";
@@ -442,12 +646,83 @@ export function evaluateMonitorHealthAndAlerts(stats: StatsSnapshot | null): Mon
     primaryNodeStatus = "degraded";
   }
 
-  if (shanghai.status === "offline") push("SHANGHAI_NODE_OFFLINE", "danger", "上海出口节点全部离线", shanghai.summaryText);
-  else if (shanghai.status === "degraded") push("SHANGHAI_NODE_DEGRADED", "warn", "上海出口节点降级", shanghai.summaryText);
+  if (shanghai.status === "offline") {
+    push(
+      "SHANGHAI_NODE_OFFLINE",
+      "danger",
+      "上海出口节点全部离线",
+      shanghai.summaryText,
+      "检查上海节点 shanghai-resolver 服务与长轮询网络连通性，抖音/B 站当前已自动回退主节点。",
+    );
+  } else if (shanghai.status === "degraded") {
+    push(
+      "SHANGHAI_NODE_DEGRADED",
+      "warn",
+      "上海出口节点降级",
+      shanghai.summaryText,
+      "查看上海出口遥测卡片中的回退原因分布（队列超时/执行超时/上游空包）逐项定位。",
+    );
+  }
+
+  if (patrol && patrol.enabled) {
+    if (!patrol.available && patrol.load_error) {
+      push(
+        "PATROL_LOAD_ERROR",
+        "warn",
+        "平台巡检快照校验失败",
+        `服务端读取巡检快照返回 ${patrol.load_error}`,
+        "检查宿主机快照文件权限（0640）与 JSON 完整性，重新执行单轮 patrol.py 原子写入。",
+      );
+    } else if (patrol.available) {
+      if (patrol.stale) {
+        push(
+          "PATROL_STALE",
+          "warn",
+          "平台巡检快照已超过 48 小时未更新",
+          `最近生成时间 ${patrol.generated_at_utc || "未知"}`,
+          "检查宿主机 dokitool-patrol.timer 定时任务日志，必要时手动触发一次单轮巡检。",
+        );
+      }
+      if (patrol.summary.fail > 0) {
+        const failedIds = patrol.platforms
+          .filter((p) => p.status === "FAIL")
+          .map((p) => p.id)
+          .slice(0, 5)
+          .join("、");
+        push(
+          "PATROL_PLATFORM_FAIL",
+          "danger",
+          `巡检矩阵发现 ${patrol.summary.fail} 个平台失败`,
+          failedIds ? `涉及平台：${failedIds}` : "请查看下方平台巡检矩阵详情",
+          "在巡检矩阵切换「异常/受限」筛选，核对 HTTP/错误码并对样本链接执行复测。",
+        );
+      }
+      if (patrol.summary.sample_stale > 0) {
+        const staleIds = patrol.platforms
+          .filter((p) => p.status === "SAMPLE_STALE")
+          .map((p) => p.id)
+          .slice(0, 5)
+          .join("、");
+        push(
+          "PATROL_SAMPLE_STALE",
+          "warn",
+          `巡检样本有 ${patrol.summary.sample_stale} 个平台失效`,
+          staleIds ? `涉及平台：${staleIds}` : "部分巡检样本链接已无法访问",
+          "样本视频可能被删除或设为私密，请更新 scripts/prod-smoke/samples.json 中的公开样本。",
+        );
+      }
+    }
+  }
 
   const dualNodeDegraded = shanghai.status === "offline" && primaryNodeStatus !== "online";
   if (dualNodeDegraded) {
-    alerts.unshift({ code: "DUAL_NODE_DEGRADED", severity: "danger", title: "上海 / 主节点双节点同时异常", detail: `上海节点离线且主节点状态为 ${primaryNodeStatus}` });
+    alerts.unshift({
+      code: "DUAL_NODE_DEGRADED",
+      severity: "danger",
+      title: "上海 / 主节点双节点同时异常",
+      detail: `上海节点离线且主节点状态为 ${primaryNodeStatus}`,
+      action: "优先恢复东京主节点出网与解析服务，再排查上海拉取节点连接状态。",
+    });
   }
 
   const dangerCount = alerts.filter((a) => a.severity === "danger").length;
@@ -532,9 +807,8 @@ export function buildTikTokRiskViewModel(
   } else if (
     wafBlocked > 0 ||
     (play302Failed > 0 && play302Ok === 0) ||
-    (hydrationTotal === 0 &&
-      play302Total === 0 &&
-      finalizeFailed > 0 &&
+    (((hydrationTotal === 0 && play302Total === 0 && finalizeFailed > 0) ||
+      finalizeFailed >= 3) &&
       (finalizeOk === 0 || finalizeFailed >= finalizeOk))
   ) {
     statusLabel = "存在风控/降级";

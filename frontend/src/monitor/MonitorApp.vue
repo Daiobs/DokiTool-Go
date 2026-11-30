@@ -33,6 +33,8 @@ import {
   buildSortedPlatformHealthRows,
   buildYtdlpCompartmentPoolRows,
   computeNextPlatformSort,
+  describeMonitorErrorCode,
+  evaluateMonitorHealthAndAlerts,
   formatRateValue,
   getPlatformSortIndicator,
   HEALTH_RANGE_OPTIONS,
@@ -45,7 +47,12 @@ import ProtectionPolicySection from "./components/ProtectionPolicySection.vue";
 import ShanghaiTelemetryCard from "./components/ShanghaiTelemetryCard.vue";
 import TikTokRiskCard from "./components/TikTokRiskCard.vue";
 import YouTubeHelperCard from "./components/YouTubeHelperCard.vue";
-import type { PatrolSnapshot } from "./patrolTypes";
+import {
+  formatPatrolStatusBadge,
+  formatPatrolTimestamp,
+  type PatrolPlatformEntry,
+  type PatrolSnapshot,
+} from "./patrolTypes";
 
 const AUTO_REFRESH_INTERVAL_MS = 30_000;
 
@@ -129,6 +136,18 @@ const activeHourlyPoint = computed(() => hourlyChartVm.value.activePoint);
 const platformHealthRows = computed(() =>
   buildSortedPlatformHealthRows(stats.value, healthRange.value, sortKey.value, sortDir.value),
 );
+const healthSummary = computed(() =>
+  evaluateMonitorHealthAndAlerts(stats.value, patrol.value),
+);
+const patrolByPlatform = computed(() => {
+  const map = new Map<string, PatrolPlatformEntry>();
+  if (patrol.value?.available) {
+    for (const entry of patrol.value.platforms) {
+      map.set(entry.id, entry);
+    }
+  }
+  return map;
+});
 const apiKeyRows = computed(() => stats.value?.api_keys ?? []);
 const showShanghaiTelemetryCard = computed(() => {
   const sh = stats.value?.shanghai;
@@ -761,6 +780,74 @@ onUnmounted(() => {
             重试
           </button>
         </div>
+
+        <!-- Compact Top System Diagnostic & Actionable Alerts Strip -->
+        <section
+          v-if="healthSummary.level !== 'empty'"
+          class="mon-health-banner"
+          :class="`mon-health-banner--${healthSummary.level}`"
+          aria-label="运行诊断与告警总览"
+          data-testid="monitor-health-banner"
+          :data-health-level="healthSummary.level"
+        >
+          <div class="mon-health-banner__head">
+            <div class="mon-health-banner__summary">
+              <span
+                class="sp-badge"
+                :class="
+                  healthSummary.level === 'critical'
+                    ? 'mon-badge--danger'
+                    : healthSummary.level === 'degraded'
+                      ? 'sp-badge--warn'
+                      : 'sp-badge--saved'
+                "
+              >
+                {{
+                  healthSummary.level === "critical"
+                    ? "高危告警"
+                    : healthSummary.level === "degraded"
+                      ? "关注预警"
+                      : "运行健康"
+                }}
+              </span>
+              <strong>{{ healthSummary.summaryText }}</strong>
+            </div>
+            <div class="mon-health-banner__meta">
+              <span class="mon-mono">主节点：{{ healthSummary.primaryNodeStatus }}</span>
+              <span class="mon-mono">上海出口：{{ healthSummary.shanghaiNodeStatus }}</span>
+              <span v-if="patrol && patrol.available" class="mon-mono">
+                巡检：{{ patrol.summary.pass }}/{{ patrol.summary.total }} 通过
+                <template v-if="patrol.summary.warn > 0"> · {{ patrol.summary.warn }} 受限</template>
+                <template v-if="patrol.summary.fail > 0"> · {{ patrol.summary.fail }} 失败</template>
+              </span>
+            </div>
+          </div>
+
+          <ul v-if="healthSummary.alerts.length > 0" class="mon-health-alerts">
+            <li
+              v-for="alert in healthSummary.alerts"
+              :key="alert.code"
+              class="mon-health-alert"
+              :class="`mon-health-alert--${alert.severity}`"
+              data-testid="monitor-health-alert"
+              :data-alert-code="alert.code"
+            >
+              <div class="mon-health-alert__line">
+                <span
+                  class="sp-badge"
+                  :class="alert.severity === 'danger' ? 'mon-badge--danger' : 'sp-badge--warn'"
+                >
+                  {{ alert.severity === "danger" ? "高危" : "预警" }}
+                </span>
+                <strong>{{ alert.title }}</strong>
+                <span class="mon-health-alert__detail">{{ alert.detail }}</span>
+              </div>
+              <div v-if="alert.action" class="mon-health-alert__action">
+                排查建议：{{ alert.action }}
+              </div>
+            </li>
+          </ul>
+        </section>
 
         <!-- ================================================================ -->
         <!-- Section 1: 核心指标卡 (5-Column KPI Grid with Dual Success Rate)   -->
@@ -1665,7 +1752,18 @@ onUnmounted(() => {
                   <td>
                     <div class="mon-plat-cell">
                       <span class="mon-plat-cell__name">{{ row.label }}</span>
-                      <span class="mon-plat-cell__id">{{ row.platform }}</span>
+                      <div class="mon-plat-cell__sub">
+                        <span class="mon-plat-cell__id">{{ row.platform }}</span>
+                        <span
+                          v-if="patrolByPlatform.get(row.platform)"
+                          class="mon-patrol-inline"
+                          :class="`mon-patrol-inline--${formatPatrolStatusBadge(patrolByPlatform.get(row.platform)!.status).tone}`"
+                          :title="`最近巡检：${formatPatrolTimestamp(patrolByPlatform.get(row.platform)!.last_verified_at)} · ${patrolByPlatform.get(row.platform)!.code}（${describeMonitorErrorCode(patrolByPlatform.get(row.platform)!.code)}）`"
+                          data-testid="platform-patrol-inline-badge"
+                        >
+                          巡检·{{ formatPatrolStatusBadge(patrolByPlatform.get(row.platform)!.status).label }}
+                        </span>
+                      </div>
                     </div>
                   </td>
                   <td class="is-right mon-mono">{{ row.total }}</td>
@@ -1765,6 +1863,7 @@ onUnmounted(() => {
                         :key="err.code"
                         class="mon-err-tag"
                         :class="`mon-err-tag--${err.severity}`"
+                        :title="`${err.code}：${describeMonitorErrorCode(err.code)}`"
                       >
                         {{ err.code }} ×{{ err.count }}
                       </span>

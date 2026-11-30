@@ -44,8 +44,10 @@ import {
 } from "../utils/youtubeHelperCore";
 import { extractDashMuxSpec } from "./dashMuxSpec";
 import {
+  audioTrackRoleRank,
   buildCanonicalVariantDescriptor,
   compareCanonicalVariantDesc,
+  formatAudioLanguageBadge,
   hasMultiCollectionGroups,
   inferDirectVideoExtension,
   isTbvideoVideoItem,
@@ -1077,12 +1079,14 @@ export function findBestStandaloneAudioForYouTube(
       return {
         cand,
         src,
+        roleRank: audioTrackRoleRank(cand),
         isM4a,
         bitrate: Number(meta.audio_bitrate_bps || meta.bitrate_bps || 0),
       };
     })
     .filter((entry) => Boolean(entry.src))
     .sort((a, b) => {
+      if (a.roleRank !== b.roleRank) return b.roleRank - a.roleRank;
       if (a.isM4a !== b.isM4a) return a.isM4a ? -1 : 1;
       return b.bitrate - a.bitrate;
     });
@@ -1515,8 +1519,11 @@ export function buildSidePanelQualityOptions(
 
     let audioBadge: SidePanelAudioBadge | null = null;
     if (isAudioOnly) {
+      const langBadge = formatAudioLanguageBadge(meta, "zh-CN");
       audioBadge = {
-        text: `独立音频 · ${resolvedExt.toUpperCase()}`,
+        text: langBadge
+          ? `独立音频 · ${langBadge} · ${resolvedExt.toUpperCase()}`
+          : `独立音频 · ${resolvedExt.toUpperCase()}`,
         tone: "track",
       };
     } else if (isDashMux) {
@@ -1850,6 +1857,9 @@ export function selectPreferredQualityOption(
     const audioCandidates = downloadable
       .filter((opt) => opt.isAudioOnly)
       .sort((a, b) => {
+        const roleDiff =
+          audioTrackRoleRank(b.variant) - audioTrackRoleRank(a.variant);
+        if (roleDiff !== 0) return roleDiff;
         const extRank = (ext: string) =>
           ext === "m4a" ? 3 : ext === "mp3" ? 2 : ext === "webm" ? 1 : 0;
         const rDiff = extRank(b.resolvedExt) - extRank(a.resolvedExt);

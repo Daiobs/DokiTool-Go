@@ -30,6 +30,7 @@ import {
   buildWorkFingerprint,
   consumePendingIntent,
 } from "./storage";
+import { resolveErrorGuidance, type ErrorGuidance } from "../core/media";
 import {
   applyExtensionTheme,
   createSidePanelBroadcastBridge,
@@ -38,6 +39,7 @@ import {
   mergeEnqueuedTasks,
   mergeMediaAttachmentsById,
   openMonitorDashboardTab,
+  openSafeHttpTab,
   readCachedExtensionTheme,
   sendSidePanelRequest,
 } from "./uiTargetHelpers";
@@ -76,6 +78,7 @@ const urlInput = ref<string>("");
 const isParsing = ref<boolean>(false);
 const parseStageText = ref<string>("");
 const parseError = ref<string>("");
+const parseErrorCode = ref<string | undefined>(undefined);
 const parseErrorStatus = ref<number | undefined>(undefined);
 const activeMedia = ref<UnifiedMedia | null>(null);
 const activeWorkFingerprint = ref<string>("");
@@ -172,6 +175,23 @@ const ownerMetricsTitle = computed<string>(() => {
       ? "上海出口未启用"
       : `上海出口 (${sh.mode}) · 在线 ${ownerShanghaiWorkers.value} 节点`;
   return `有效成功率 ${effText}（剔除限流/无效 ${s.excludedCount} 次） · 原始成功率 ${rawText}（成功 ${s.ok} / 失败 ${s.failed}） · ${shPart} · 点击刷新`;
+});
+
+const parseErrorGuidance = computed<ErrorGuidance | null>(() => {
+  if (!parseError.value) return null;
+  return resolveErrorGuidance({
+    code: parseErrorCode.value,
+    status: parseErrorStatus.value,
+    message: parseError.value,
+    locale: "zh-CN",
+    client: "extension",
+  });
+});
+
+const parseErrorOriginalUrl = computed<string>(() => {
+  const raw = urlInput.value.trim();
+  if (!raw) return "";
+  return /^https?:\/\//i.test(raw) ? raw : "";
 });
 
 const isCurrentWorkSaved = computed<boolean>(() =>
@@ -338,7 +358,8 @@ async function runParseUrl(
     parseGeneration += 1;
     isParsing.value = false;
     parseStageText.value = "";
-    parseErrorStatus.value = undefined;
+    parseErrorCode.value = "INVALID_INPUT";
+    parseErrorStatus.value = 400;
     parseError.value =
       origin === "tab"
         ? "未识别到支持的 16 个核心平台链接（本地隐私保护：未向后端发送任何请求）"
@@ -351,6 +372,7 @@ async function runParseUrl(
   isParsing.value = true;
   parseStageText.value = "";
   parseError.value = "";
+  parseErrorCode.value = undefined;
   parseErrorStatus.value = undefined;
   urlInput.value = matched.url;
   if (origin === "tab") {
@@ -371,6 +393,7 @@ async function runParseUrl(
 
   if (!rpc.ok) {
     parseError.value = rpc.error || "解析失败，请稍后重试";
+    parseErrorCode.value = rpc.code;
     parseErrorStatus.value = rpc.status;
     return;
   }
@@ -427,6 +450,7 @@ async function handlePasteAndParse() {
 function handleClearInput() {
   urlInput.value = "";
   parseError.value = "";
+  parseErrorCode.value = undefined;
   parseErrorStatus.value = undefined;
 }
 
@@ -1140,8 +1164,16 @@ onUnmounted(() => {
         </div>
 
         <!-- Parse Error Banner (preserves exact 401 platform-allowlist or invalid-token messages) -->
-        <div v-if="parseError" class="sp-error-card" role="alert">
+        <div
+          v-if="parseError"
+          class="sp-error-card"
+          role="alert"
+          :data-error-category="parseErrorGuidance?.category || 'unknown'"
+        >
           <div class="sp-error-card__msg">{{ parseError }}</div>
+          <div v-if="parseErrorGuidance?.hint" class="sp-error-card__hint">
+            {{ parseErrorGuidance.hint }}
+          </div>
           <div class="sp-error-card__actions">
             <button
               type="button"
@@ -1151,12 +1183,20 @@ onUnmounted(() => {
               重试解析
             </button>
             <button
-              v-if="parseErrorStatus === 401"
+              v-if="parseErrorStatus === 401 || parseErrorGuidance?.checkAuthRecommended"
               type="button"
               class="sp-btn sp-btn--ghost sp-btn--xs"
               @click="settingsOpen = true"
             >
               检查凭据设置
+            </button>
+            <button
+              v-if="parseErrorGuidance?.openOriginalRecommended && parseErrorOriginalUrl"
+              type="button"
+              class="sp-btn sp-btn--ghost sp-btn--xs"
+              @click="openSafeHttpTab(parseErrorOriginalUrl)"
+            >
+              打开原作品
             </button>
           </div>
         </div>
@@ -1596,8 +1636,16 @@ onUnmounted(() => {
   word-break: break-word;
 }
 
+.sp-error-card__hint {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--sp-text-secondary);
+  word-break: break-word;
+}
+
 .sp-error-card__actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 

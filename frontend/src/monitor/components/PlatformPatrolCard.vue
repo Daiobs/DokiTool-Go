@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import {
+  buildPatrolRowActionHint,
+  describeMonitorErrorCode,
+} from "../monitorViewModel";
+import {
   filterPatrolPlatforms,
   formatPatrolPlatformLabel,
   formatPatrolSourceLabel,
@@ -26,6 +30,14 @@ const tierFilter = ref<PatrolTierFilter>("all");
 
 const filteredPlatforms = computed(() =>
   props.patrol ? filterPatrolPlatforms(props.patrol.platforms, tierFilter.value) : [],
+);
+
+const issueCount = computed(() =>
+  props.patrol
+    ? props.patrol.platforms.filter(
+        (entry) => entry.status !== "PASS" && entry.status !== "SKIP",
+      ).length
+    : 0,
 );
 
 const headerBadge = computed<{ label: string; cls: string }>(() => {
@@ -81,7 +93,7 @@ function statusBadgeClass(tone: "ok" | "warn" | "danger" | "muted"): string {
       <div class="mon-card__title-group">
         <h2 class="mon-card__title">平台能力持续巡检矩阵（只读）</h2>
         <span class="mon-card__subtitle">
-          展示低频单次巡检与发版验收导入的各平台长期可用性快照（独立于实时流量统计，绝不污染 /api/stats）
+          展示低频单次巡检与发版验收导入的各平台长期可用性快照（独立只读快照文件存储，不参与 /api/stats 实时计数）
         </span>
       </div>
       <div class="mon-yth-badges">
@@ -201,6 +213,17 @@ function statusBadgeClass(tone: "ok" | "warn" | "danger" | "muted"): string {
         >
           Tier-B 长尾
         </button>
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="tierFilter === 'issues'"
+          class="mon-seg__btn"
+          :class="{ 'mon-seg__btn--active': tierFilter === 'issues' }"
+          data-testid="patrol-filter-issues"
+          @click="tierFilter = 'issues'"
+        >
+          异常/受限 ({{ issueCount }})
+        </button>
       </div>
 
       <div class="mon-table-wrap">
@@ -212,14 +235,16 @@ function statusBadgeClass(tone: "ok" | "warn" | "danger" | "muted"): string {
               <th>状态</th>
               <th>HTTP / 错误码</th>
               <th class="is-right">耗时</th>
-              <th>最近通过</th>
+              <th>最近验证 / 通过</th>
               <th class="is-right">连续失败</th>
-              <th>说明</th>
+              <th>说明与排查建议</th>
             </tr>
           </thead>
           <tbody>
             <tr v-if="filteredPlatforms.length === 0">
-              <td colspan="8" class="mon-empty-cell">当前分层暂无巡检记录</td>
+              <td colspan="8" class="mon-empty-cell">
+                {{ tierFilter === "issues" ? "当前全部平台巡检状态均正常" : "当前分层暂无巡检记录" }}
+              </td>
             </tr>
             <tr
               v-for="row in filteredPlatforms"
@@ -246,18 +271,35 @@ function statusBadgeClass(tone: "ok" | "warn" | "danger" | "muted"): string {
                   {{ formatPatrolStatusBadge(row.status).label }}
                 </span>
               </td>
-              <td class="mon-mono">
+              <td
+                class="mon-mono"
+                :title="describeMonitorErrorCode(row.code)"
+              >
                 {{ row.http_status !== null ? row.http_status : "—" }} / {{ row.code }}
               </td>
               <td class="is-right mon-mono">{{ row.latency_ms }} ms</td>
-              <td class="mon-mono">{{ formatPatrolTimestamp(row.last_ok_at) }}</td>
+              <td class="mon-mono">
+                <div>{{ formatPatrolTimestamp(row.last_ok_at) }}</div>
+                <div class="mon-patrol-sub">
+                  验证 {{ formatPatrolTimestamp(row.last_verified_at) }} · {{ formatPatrolSourceLabel(row.source) }}
+                </div>
+              </td>
               <td
                 class="is-right mon-mono"
                 :class="row.consecutive_failures > 0 ? 'mon-text-danger' : 'mon-text-muted'"
               >
                 {{ row.consecutive_failures }}
               </td>
-              <td class="mon-text-muted">{{ row.note || "—" }}</td>
+              <td class="mon-text-muted">
+                <div>{{ row.note || "—" }}</div>
+                <div
+                  v-if="buildPatrolRowActionHint(row)"
+                  class="mon-patrol-hint"
+                  data-testid="patrol-row-action-hint"
+                >
+                  {{ buildPatrolRowActionHint(row) }}
+                </div>
+              </td>
             </tr>
           </tbody>
         </table>

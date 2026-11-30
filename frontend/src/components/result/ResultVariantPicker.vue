@@ -1,6 +1,7 @@
 <script setup>
 import { computed, ref } from "vue";
 import AppIcon from "../AppIcon.vue";
+import { formatAudioLanguageBadge } from "../../core/media";
 import {
   formatCodecLabel,
   variantSpecifications,
@@ -109,6 +110,35 @@ defineExpose({ focusFirstOption });
               data-extension-mux-tag
               >{{ t(locale, "extMuxTag") }}</span
             ><span
+              v-else-if="option.source?.browser_fetch === 'blocked'"
+              class="rs-backup-meta-tag rs-backup-meta-tag--ext"
+              data-extension-direct-tag
+              >{{
+                isExtensionConnected
+                  ? locale === "en"
+                    ? "Extension Direct"
+                    : "扩展直下"
+                  : locale === "en"
+                    ? "Extension Required"
+                    : "需扩展直下"
+              }}</span
+            ><span
+              v-if="
+                option.variant.metadata?.has_audio === false &&
+                !option.extensionMux &&
+                !option.clientSplitMux
+              "
+              class="rs-backup-meta-tag"
+              data-silent-video-tag
+              >{{ locale === "en" ? "Video only" : "仅视频无声" }}</span
+            ><span
+              v-if="formatAudioLanguageBadge(option.variant.metadata, locale)"
+              class="rs-backup-meta-tag"
+              data-audio-language-tag
+              >{{
+                formatAudioLanguageBadge(option.variant.metadata, locale)
+              }}</span
+            ><span
               v-if="option.variant.provenance === 'original_endpoint'"
               class="rs-backup-meta-tag"
               >{{ locale === "en" ? "Original" : "原画" }}</span
@@ -171,7 +201,7 @@ defineExpose({ focusFirstOption });
         </div>
         <div class="rs-backup-meta">
           <span
-            v-for="specification in variantSpecifications(option.variant)"
+            v-for="specification in variantSpecifications(option.variant, locale)"
             :key="specification"
             class="rs-backup-meta-tag"
             >{{ specification }}</span

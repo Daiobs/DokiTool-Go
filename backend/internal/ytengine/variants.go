@@ -359,6 +359,8 @@ func appendProgressiveMP4Variants(
 	return variants
 }
 
+const maxStandaloneAudioLangsPerContainer = 4
+
 func appendStandaloneAudioVariantsAndAttachment(
 	variants unified.Array,
 	seenVariantIDs map[string]bool,
@@ -368,14 +370,17 @@ func appendStandaloneAudioVariantsAndAttachment(
 	opts AdaptOptions,
 	now int64,
 ) (unified.Array, unified.Object) {
-	seenAudioContainer := make(map[string]bool, 2)
+	seenAudioContainerLang := make(map[string]bool, 4)
+	audioCountByContainer := make(map[string]int, 2)
 	for _, candAudio := range dashAudioFormats {
 		audioMeta := buildAudioFileMetadata(candAudio)
 		audioContainer := unified.Str(audioMeta["container"])
 		if audioContainer == "" {
 			audioContainer = "mp4"
 		}
-		if seenAudioContainer[audioContainer] {
+		audioLang := strings.ToLower(sanitizeAudioLanguage(candAudio.Language))
+		dedupKey := audioContainer + ":" + audioLang
+		if seenAudioContainerLang[dedupKey] || audioCountByContainer[audioContainer] >= maxStandaloneAudioLangsPerContainer {
 			continue
 		}
 		candKey := nonEmptyOr(candAudio.FormatID, "audio-"+audioContainer)
@@ -387,7 +392,8 @@ func appendStandaloneAudioVariantsAndAttachment(
 		if seenVariantIDs[audioVariantID] {
 			continue
 		}
-		seenAudioContainer[audioContainer] = true
+		seenAudioContainerLang[dedupKey] = true
+		audioCountByContainer[audioContainer]++
 		seenVariantIDs[audioVariantID] = true
 		variants = append(variants, unified.Object{
 			"id":       audioVariantID,
@@ -576,8 +582,15 @@ func appendAdaptiveHLSVariants(
 		if len(sources) == 0 {
 			continue
 		}
-		hasEmbeddedAudio := !isNoCodec(f.ACodec) && strings.TrimSpace(f.ACodec) != ""
-		metadata := buildFormatMetadata(f, boolPtr(hasEmbeddedAudio), false)
+		var hasAudioPtr *bool
+		hasEmbeddedAudio := false
+		if isNoCodec(f.ACodec) {
+			hasAudioPtr = boolPtr(false)
+		} else if cleanCodec(f.ACodec) != "" {
+			hasAudioPtr = boolPtr(true)
+			hasEmbeddedAudio = true
+		}
+		metadata := buildFormatMetadata(f, hasAudioPtr, false)
 		variantID := "v-" + shortDigest(opts.PlatformID+":hls:"+entryKey+":"+formatKey)
 		if seenVariantIDs[variantID] {
 			continue
@@ -691,10 +704,22 @@ func formatAudioVariantLabelWithExt(af Format, fallbackExt string) string {
 	if ext == "" || ext == "MP4" {
 		ext = "M4A"
 	}
-	if abr := derefFloat(pickBitrateKbps(af.ABR, af.TBR)); abr > 0 {
-		return fmt.Sprintf("仅音频 %s (%.0f kbps)", ext, math.Round(abr))
+	base := "仅音频 " + ext
+	if lang := sanitizeAudioLanguage(af.Language); lang != "" {
+		langTag := lang
+		if af.LanguagePreference != nil {
+			if *af.LanguagePreference > 0 {
+				langTag = lang + " 原声"
+			} else if *af.LanguagePreference < 0 {
+				langTag = lang + " 配音"
+			}
+		}
+		base += " · " + langTag
 	}
-	return "仅音频 " + ext
+	if abr := derefFloat(pickBitrateKbps(af.ABR, af.TBR)); abr > 0 {
+		return fmt.Sprintf("%s (%.0f kbps)", base, math.Round(abr))
+	}
+	return base
 }
 
 func formatAudioAttachmentTitle(itemTitle string, af Format) string {

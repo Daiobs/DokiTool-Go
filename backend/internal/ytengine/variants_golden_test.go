@@ -1584,4 +1584,142 @@ func TestAdaptInfoAudioLanguageRoleAndBitrateFidelity(t *testing.T) {
 			t.Fatalf("ValidateMetadata failed: %v", err)
 		}
 	})
+
+	t.Run("preserves same-container multi-language standalone audio on split videos with bounded cap and distinct labels", func(t *testing.T) {
+		info := &Info{
+			ID:    "split-multi-m4a",
+			Title: "Multi-Language Split Video",
+			Formats: []Format{
+				{
+					FormatID: "137",
+					URL:      "https://rr1---sn-test.googlevideo.com/videoplayback?id=M137",
+					Ext:      "mp4",
+					Protocol: "https",
+					Width:    goldenInt64Ptr(1920),
+					Height:   goldenInt64Ptr(1080),
+					FPS:      goldenFloat64Ptr(30),
+					VCodec:   "avc1.640028",
+					ACodec:   "none",
+					VBR:      goldenFloat64Ptr(3800),
+				},
+				{
+					FormatID:           "140-ja",
+					URL:                "https://rr1---sn-test.googlevideo.com/videoplayback?id=M140JA",
+					Ext:                "m4a",
+					Protocol:           "https",
+					VCodec:             "none",
+					ACodec:             "mp4a.40.2",
+					ABR:                goldenFloat64Ptr(128),
+					Language:           "ja",
+					LanguagePreference: goldenIntPtr(10),
+				},
+				{
+					FormatID:           "140-en",
+					URL:                "https://rr1---sn-test.googlevideo.com/videoplayback?id=M140EN",
+					Ext:                "m4a",
+					Protocol:           "https",
+					VCodec:             "none",
+					ACodec:             "mp4a.40.2",
+					ABR:                goldenFloat64Ptr(130),
+					Language:           "en",
+					LanguagePreference: goldenIntPtr(-5),
+				},
+				{
+					FormatID:           "140-es",
+					URL:                "https://rr1---sn-test.googlevideo.com/videoplayback?id=M140ES",
+					Ext:                "m4a",
+					Protocol:           "https",
+					VCodec:             "none",
+					ACodec:             "mp4a.40.2",
+					ABR:                goldenFloat64Ptr(128),
+					Language:           "es-419",
+					LanguagePreference: goldenIntPtr(-10),
+				},
+				{
+					FormatID:           "140-fr",
+					URL:                "https://rr1---sn-test.googlevideo.com/videoplayback?id=M140FR",
+					Ext:                "m4a",
+					Protocol:           "https",
+					VCodec:             "none",
+					ACodec:             "mp4a.40.2",
+					ABR:                goldenFloat64Ptr(128),
+					Language:           "fr",
+					LanguagePreference: goldenIntPtr(-11),
+				},
+				{
+					FormatID:           "140-de-capped",
+					URL:                "https://rr1---sn-test.googlevideo.com/videoplayback?id=M140DE",
+					Ext:                "m4a",
+					Protocol:           "https",
+					VCodec:             "none",
+					ACodec:             "mp4a.40.2",
+					ABR:                goldenFloat64Ptr(128),
+					Language:           "de",
+					LanguagePreference: goldenIntPtr(-12),
+				},
+			},
+		}
+		env := AdaptInfo(info, AdaptOptions{
+			PlatformID:    "youtube",
+			ContentID:     info.ID,
+			SourceURL:     "https://www.youtube.com/watch?v=" + info.ID,
+			EnableDASHMux: true,
+		}, now)
+		assertGoldenVariantEnvelopeValid(t, env, now, "OK")
+		item := unified.Map(unified.Slice(unified.Map(env["data"])["items"])[0])
+		variants := unified.Slice(item["variants"])
+
+		audioLabels := map[string]string{}
+		for _, rawV := range variants {
+			v := unified.Map(rawV)
+			meta := unified.Map(v["metadata"])
+			if meta["has_audio"] == true && unified.Str(meta["video_codec"]) == "" {
+				audioLabels[unified.Str(meta["audio_language"])] = unified.Str(v["label"])
+			}
+		}
+		if len(audioLabels) != 4 {
+			t.Fatalf("expected 4 bounded same-container M4A language variants (ja/en/es-419/fr, capping de), got %d: %+v", len(audioLabels), audioLabels)
+		}
+		if audioLabels["ja"] != "仅音频 M4A · ja 原声 (128 kbps)" {
+			t.Fatalf("unexpected original ja label: %q", audioLabels["ja"])
+		}
+		if audioLabels["en"] != "仅音频 M4A · en 配音 (130 kbps)" {
+			t.Fatalf("unexpected dubbed en label: %q", audioLabels["en"])
+		}
+		if _, hasCapped := audioLabels["de"]; hasCapped {
+			t.Fatalf("expected 5th same-container language 'de' to be capped, got %+v", audioLabels)
+		}
+	})
+
+	t.Run("adaptive HLS with omitted acodec does not falsely assert has_audio=false", func(t *testing.T) {
+		entry := &Info{
+			ID:    "hls-unknown-acodec",
+			Title: "HLS Unknown Audio Codec",
+			Formats: []Format{
+				{
+					FormatID: "hls-720-muxed",
+					URL:      "https://cdn.example.com/hls/720.m3u8",
+					Ext:      "mp4",
+					Protocol: "m3u8_native",
+					Width:    goldenInt64Ptr(1280),
+					Height:   goldenInt64Ptr(720),
+					VCodec:   "avc1.64001f",
+					ACodec:   "",
+				},
+			},
+		}
+		variants, _ := buildEntryVariants(entry, entry, entry.ID, entry.Title, AdaptOptions{
+			PlatformID: "dailymotion",
+			ContentID:  entry.ID,
+			SourceURL:  "https://www.dailymotion.com/video/x12345",
+			EnableHLS:  true,
+		}, now)
+		if len(variants) != 1 {
+			t.Fatalf("expected 1 HLS variant, got %d", len(variants))
+		}
+		meta := unified.Map(unified.Map(variants[0])["metadata"])
+		if _, hasAudio := meta["has_audio"]; hasAudio {
+			t.Fatalf("HLS variant with omitted ACodec must omit has_audio instead of asserting false, got %+v", meta)
+		}
+	})
 }

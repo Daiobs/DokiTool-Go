@@ -83,7 +83,7 @@ _READ_ONLY_TOOLS: tuple[dict[str, Any], ...] = (
 
 _DOWNLOAD_TOOL: dict[str, Any] = {
     "name": "dokitool_download_media",
-    "description": "Download media (and optional subtitles) directly from CDN into the server's configured jailed --output-dir (explicit opt-in only; no-clobber by default unless overwrite=true).",
+    "description": "Download media (and optional subtitles) directly from CDN into the server's configured jailed --output-dir (explicit opt-in only; no-clobber by default unless overwrite=true; set mux_with_ffmpeg=true to merge DASH mux or split video-only streams with best companion audio).",
     "annotations": dict(_WRITE_ANNOTATIONS),
     "inputSchema": {
         "type": "object",
@@ -129,9 +129,23 @@ def _tool_ok(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _tool_error(message: str, *, code: str = "ERROR") -> dict[str, Any]:
+def _tool_error(
+    message: str,
+    *,
+    code: str = "ERROR",
+    category: str | None = None,
+    retryable: bool | None = None,
+    next_steps: list[str] | None = None,
+) -> dict[str, Any]:
     safe_msg = redact_sensitive(message)
-    payload = {"error": {"code": code, "message": safe_msg}}
+    err_obj: dict[str, Any] = {"code": code, "message": safe_msg}
+    if category:
+        err_obj["category"] = category
+    if retryable is not None:
+        err_obj["retryable"] = bool(retryable)
+    if next_steps:
+        err_obj["next_steps"] = [redact_sensitive(str(step)) for step in next_steps if str(step).strip()]
+    payload = {"error": err_obj}
     return {
         "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
         "structuredContent": payload,
@@ -377,10 +391,23 @@ class DokiToolMCPServer:
             except SecurityError as exc:
                 result = _tool_error(str(exc), code="SECURITY_ERROR")
             except DokiToolAPIError as exc:
-                result = _tool_error(str(exc), code=exc.code)
+                guidance = getattr(exc, "guidance", None) or {}
+                result = _tool_error(
+                    str(exc),
+                    code=exc.code,
+                    category=guidance.get("category"),
+                    retryable=guidance.get("retryable"),
+                    next_steps=guidance.get("next_steps"),
+                )
             except ValueError as exc:
-                result = _tool_error(str(exc), code="INVALID_INPUT")
-            except (DownloadError, OSError, RuntimeError) as exc:
+                result = _tool_error(str(exc), code="INVALID_INPUT", category="invalid_input", retryable=False)
+            except DownloadError as exc:
+                result = _tool_error(
+                    str(exc),
+                    code=getattr(exc, "code", "TOOL_ERROR") or "TOOL_ERROR",
+                    next_steps=([exc.next_step] if getattr(exc, "next_step", None) else None),
+                )
+            except (OSError, RuntimeError) as exc:
                 result = _tool_error(str(exc), code="TOOL_ERROR")
             except Exception as exc:
                 result = _tool_error(f"Unexpected tool failure ({type(exc).__name__}): {exc}", code="INTERNAL_ERROR")

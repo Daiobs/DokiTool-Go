@@ -153,24 +153,27 @@ func (p *Parser) AllowedOutboundHost(host string) bool {
 	return false
 }
 
-func (p *Parser) verifyPublicHost(ctx context.Context, host string) bool {
+func (p *Parser) verifyPublicHost(ctx context.Context, host string) (bool, error) {
 	if p == nil || p.resolver == nil {
-		return true
+		return true, nil
 	}
 	cleanHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if cleanHost == "" || net.ParseIP(cleanHost) != nil {
-		return false
+		return false, nil
 	}
 	ips, err := p.resolver.LookupNetIP(ctx, "ip", cleanHost)
-	if err != nil || len(ips) == 0 {
-		return false
+	if err != nil {
+		return false, err
+	}
+	if len(ips) == 0 {
+		return false, nil
 	}
 	for _, ip := range ips {
 		if !fetch.PublicIP(ip) {
-			return false
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }
 
 const defaultInputDNSTimeout = 5 * time.Second
@@ -312,9 +315,10 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 	// fetch.Client), so they are validated syntactically below.
 	parsedURL, err := url.Parse(cleanURL)
 	inputOK := false
+	var lookupErr error
 	if err == nil {
 		lookupCtx, cancel := context.WithTimeout(ctx, defaultInputDNSTimeout)
-		inputOK = p.verifyPublicHost(lookupCtx, parsedURL.Hostname())
+		inputOK, lookupErr = p.verifyPublicHost(lookupCtx, parsedURL.Hostname())
 		cancel()
 	}
 	if !inputOK {
@@ -322,6 +326,11 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 			if errors.Is(ctxErr, context.Canceled) {
 				return nil, ctxErr
 			}
+			return unified.ContractError("UPSTREAM_TIMEOUT", "解析超时，请稍后重试", true), nil
+		}
+		var netErr net.Error
+		if errors.Is(lookupErr, context.DeadlineExceeded) || (errors.As(lookupErr, &netErr) && netErr.Timeout()) {
+			unified.MarkCallerScopedFailure(ctx)
 			return unified.ContractError("UPSTREAM_TIMEOUT", "解析超时，请稍后重试", true), nil
 		}
 		return unified.ContractError("UPSTREAM_BLOCKED", "目标地址解析到受限网络，已拒绝访问", false), nil

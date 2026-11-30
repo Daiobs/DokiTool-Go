@@ -161,6 +161,18 @@ def _render_platforms_text(summary: dict[str, Any]) -> str:
     return ("\n".join(lines) + "\n") if lines else ""
 
 
+def _format_size_short(size_bytes: Any) -> str:
+    if not isinstance(size_bytes, int) or size_bytes <= 0:
+        return ""
+    if size_bytes >= 1024 * 1024 * 1024:
+        return f"{size_bytes / (1024 * 1024 * 1024):.1f}GiB"
+    if size_bytes >= 1024 * 1024:
+        return f"{size_bytes / (1024 * 1024):.1f}MiB"
+    if size_bytes >= 1024:
+        return f"{size_bytes / 1024:.0f}KiB"
+    return f"{size_bytes}B"
+
+
 def _render_parse_text(summary: dict[str, Any]) -> str:
     lines = [
         f"platform: {summary.get('platform')}",
@@ -168,9 +180,36 @@ def _render_parse_text(summary: dict[str, Any]) -> str:
         f"items: {len(summary.get('items') or [])}",
         f"subtitles: {len(summary.get('subtitles') or [])}",
     ]
+    audio_atts = summary.get("audio_attachments") or []
+    if audio_atts:
+        lines.append(f"audio_attachments: {len(audio_atts)}")
     for item in summary.get("items") or []:
         default_url = (item.get("default") or {}).get("url") if isinstance(item.get("default"), dict) else None
-        lines.append(f"- {item.get('id')} [{item.get('type')}/{item.get('state')}] default={default_url or 'none'}")
+        rec = item.get("recommended_selection") if isinstance(item.get("recommended_selection"), dict) else {}
+        rec_vid = rec.get("default_variant_id") or "none"
+        best_ff = rec.get("best_with_ffmpeg_variant_id")
+        rec_note = f"default={rec_vid}" + (f" best_with_ffmpeg={best_ff}" if best_ff and best_ff != rec_vid else "")
+        lines.append(f"- {item.get('id')} [{item.get('type')}/{item.get('state')}] {rec_note} url={default_url or 'none'}")
+        for var in item.get("variants") or []:
+            if not isinstance(var, dict):
+                continue
+            tags: list[str] = [str(var.get("delivery_kind") or "unknown")]
+            if var.get("is_audio_only"):
+                lang = str(var.get("audio_language") or "").strip()
+                role = str(var.get("audio_language_role") or "").strip()
+                if lang:
+                    tags.append(f"audio:{lang}" + (f"/{role}" if role else ""))
+                else:
+                    tags.append("audio")
+            elif var.get("has_audio") is False:
+                tags.append("video-only")
+            size_txt = _format_size_short(var.get("size_bytes"))
+            if size_txt:
+                tags.append(size_txt)
+            cap = var.get("agent_download") if isinstance(var.get("agent_download"), dict) else {}
+            if cap.get("mode"):
+                tags.append(f"agent={cap['mode']}")
+            lines.append(f"    * {var.get('id')} ({var.get('label') or ''}) [{' | '.join(tags)}]")
     return "\n".join(lines) + "\n"
 
 
@@ -524,11 +563,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 130
     except DokiToolAuthError as exc:
         sys.stderr.write(f"auth error: {redact_sensitive(str(exc))}\n")
+        next_steps = exc.guidance.get("next_steps") if isinstance(getattr(exc, "guidance", None), dict) else None
+        if next_steps:
+            sys.stderr.write(f"hint: {redact_sensitive(str(next_steps[0]))}\n")
         return 3
     except SecurityError as exc:
         sys.stderr.write(f"security error: {redact_sensitive(str(exc))}\n")
         return 2
-    except (DokiToolAPIError, DownloadError, ValueError, OSError, RuntimeError) as exc:
+    except DokiToolAPIError as exc:
+        sys.stderr.write(f"error: {redact_sensitive(str(exc))}\n")
+        next_steps = exc.guidance.get("next_steps") if isinstance(getattr(exc, "guidance", None), dict) else None
+        if next_steps:
+            sys.stderr.write(f"hint: {redact_sensitive(str(next_steps[0]))}\n")
+        return 1
+    except DownloadError as exc:
+        sys.stderr.write(f"error: {redact_sensitive(str(exc))}\n")
+        if getattr(exc, "next_step", None):
+            sys.stderr.write(f"hint: {redact_sensitive(str(exc.next_step))}\n")
+        return 1
+    except (ValueError, OSError, RuntimeError) as exc:
         sys.stderr.write(f"error: {redact_sensitive(str(exc))}\n")
         return 1
 

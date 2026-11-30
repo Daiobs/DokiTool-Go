@@ -47,7 +47,10 @@ export function formatCodecLabel(rawCodec: unknown): string {
 }
 
 /** Facts only: keep conflicting layers visible instead of inventing a combined ranking. */
-export function variantSpecifications(variant: Variant): string[] {
+export function variantSpecifications(
+  variant: Variant,
+  locale = "zh-CN",
+): string[] {
   if (variant.state === "deferred") return [];
   const layers = [
     variant.metadata,
@@ -57,13 +60,28 @@ export function variantSpecifications(variant: Variant): string[] {
     sdr: "SDR", hdr10: "HDR10", hdr10_plus: "HDR10+",
     hlg: "HLG", dolby_vision: "Dolby Vision", hdr_unknown: "HDR",
   };
+  const isEn = locale === "en";
+  const formatAudioLangSpec = (metadata: NonNullable<(typeof layers)[number]>): string => {
+    const lang = typeof metadata.audio_language === "string" ? metadata.audio_language.trim() : "";
+    const role = metadata.audio_language_role;
+    const langDisplay = lang ? lang.toUpperCase() : "";
+    if (role === "main") {
+      const tag = isEn ? "Original" : "原声";
+      return langDisplay ? `${tag} · ${langDisplay}` : tag;
+    }
+    if (role === "alternate") {
+      const tag = isEn ? "Dubbed" : "配音";
+      return langDisplay ? `${tag} · ${langDisplay}` : tag;
+    }
+    return langDisplay;
+  };
   const specifications = layers.flatMap((metadata) => metadata ? [
       metadata.width && metadata.height ? `${metadata.width}×${metadata.height}` : metadata.width ? `${metadata.width}w` : "",
       metadata.fps ? `${metadata.fps} fps` : "",
       metadata.hdr_type ? hdrLabels[metadata.hdr_type] : "",
       metadata.video_codec ? formatCodecLabel(metadata.video_codec) : "",
       metadata.audio_codec ? formatCodecLabel(metadata.audio_codec) : "",
-      metadata.audio_language || "",
+      formatAudioLangSpec(metadata),
       metadata.audio_channels ? `${metadata.audio_channels} ch` : "",
     ].filter(Boolean) : [],
   );

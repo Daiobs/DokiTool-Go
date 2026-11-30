@@ -15,7 +15,11 @@ import subprocess
 from typing import Any, Callable, Sequence
 import urllib.parse
 
-from api_client import DokiToolClient
+from api_client import (
+    DokiToolClient,
+    find_best_companion_audio,
+    is_audio_only_variant,
+)
 from chunked_downloader import (
     ChunkedDownloadExpiredError,
     DEFAULT_CONNECTIONS,
@@ -51,6 +55,17 @@ _SAFE_MUX_FORMATS = {"mp4": "mp4", "mkv": "matroska", "matroska": "matroska", "w
 
 class DownloadError(RuntimeError):
     """Raised when media download or opt-in muxing fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "TOOL_ERROR",
+        next_step: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.next_step = next_step
 
 
 def _unlink_if_regular(path: Path | None) -> None:
@@ -179,6 +194,32 @@ def _select_item(data: dict[str, Any], item_id: str | None) -> dict[str, Any]:
     return next((it for it in items if default_id and it.get("id") == default_id), items[0])
 
 
+def _variant_has_direct_urls(variant: dict[str, Any]) -> bool:
+    delivery = variant.get("delivery") or {}
+    kind = delivery.get("kind")
+    if kind in ("file", "hls"):
+        return bool(_collect_direct_urls(delivery.get("sources") or []))
+    if kind == "pair":
+        file_resources = [
+            r for r in (delivery.get("resources") or [])
+            if isinstance(r, dict) and (r.get("delivery") or {}).get("kind") == "file"
+        ]
+        return bool(file_resources) and all(
+            bool(_collect_direct_urls((r.get("delivery") or {}).get("sources") or []))
+            for r in file_resources
+        )
+    if kind == "mux":
+        resources = delivery.get("resources") or []
+        v_res = next((r for r in resources if isinstance(r, dict) and r.get("role") == "video"), None)
+        a_res = next((r for r in resources if isinstance(r, dict) and r.get("role") == "audio"), None)
+        return bool(
+            v_res and a_res
+            and _collect_direct_urls((v_res.get("delivery") or {}).get("sources") or [])
+            and _collect_direct_urls((a_res.get("delivery") or {}).get("sources") or [])
+        )
+    return False
+
+
 def _select_variant(item: dict[str, Any], variant_id: str | None) -> tuple[dict[str, Any], str | None]:
     variants = [v for v in (item.get("variants") or []) if isinstance(v, dict) and v.get("state") != "deferred"]
     if not variants:
@@ -193,10 +234,32 @@ def _select_variant(item: dict[str, Any], variant_id: str | None) -> tuple[dict[
         match = next((v for v in variants if v.get("id") == default_sel["variant_id"]), None)
         if match is not None:
             return match, default_sel.get("source_id")
-    for kind in ("file", "pair", "mux", "hls"):
-        match = next((v for v in variants if (v.get("delivery") or {}).get("kind") == kind), None)
-        if match is not None:
-            return match, None
+    # Prefer audible, directly downloadable progressive files before pair/HLS/mux/silent fallback
+    audible_direct = next(
+        (
+            v for v in variants
+            if (v.get("delivery") or {}).get("kind") == "file"
+            and _variant_has_direct_urls(v)
+            and not is_audio_only_variant(v)
+            and (v.get("metadata") or {}).get("has_audio") is not False
+        ),
+        None,
+    )
+    if audible_direct is not None:
+        return audible_direct, None
+    # Direct-URL-first fallback order aligned strictly with api_client._recommend_item_selection
+    for direct_only in (True, False):
+        for kind in ("pair", "hls", "mux", "file"):
+            match = next(
+                (
+                    v for v in variants
+                    if (v.get("delivery") or {}).get("kind") == kind
+                    and (not direct_only or _variant_has_direct_urls(v))
+                ),
+                None,
+            )
+            if match is not None:
+                return match, None
     return variants[0], None
 
 
@@ -374,6 +437,14 @@ def write_subtitle_files(
     return saved
 
 
+def _raise_no_direct_url(context: str) -> None:
+    raise DownloadError(
+        f"Selected {context} has no direct downloadable CDN URL (relay-only or unavailable)",
+        code="NO_DIRECT_URL",
+        next_step="Choose another variant with direct URLs or download via Web / official Chrome MV3 extension.",
+    )
+
+
 def _download_variant_files(
     client: DokiToolClient, variant: dict[str, Any], preferred_source_id: str | None,
     root: Path, stem: str, *, explicit_filename: str | None, allow_ffmpeg: bool,
@@ -381,13 +452,91 @@ def _download_variant_files(
     connections: int = DEFAULT_CONNECTIONS, resume: bool = False, resume_key_prefix: str = "",
     hls_engine: str = "builtin",
     min_chunked_bytes: int = DEFAULT_MIN_CHUNKED_BYTES, min_split_bytes: int = DEFAULT_MIN_SPLIT_BYTES,
-) -> tuple[list[dict[str, Any]], bool]:
+    item: dict[str, Any] | None = None,
+    attachments: list[Any] | None = None,
+) -> tuple[list[dict[str, Any]], bool, list[str]]:
     delivery = variant.get("delivery") or {}
     kind = delivery.get("kind")
+    warnings: list[str] = []
     if kind == "file":
         urls = _collect_direct_urls(delivery.get("sources") or [], preferred_source_id)
         if not urls:
-            return [], True
+            _raise_no_direct_url("file variant")
+        meta = variant.get("metadata") if isinstance(variant.get("metadata"), dict) else {}
+        is_split_video_only = not is_audio_only_variant(variant) and meta.get("has_audio") is False
+
+        if is_split_video_only and allow_ffmpeg:
+            companion_audio = find_best_companion_audio(item, variant, attachments)
+            if companion_audio is not None:
+                a_urls = _collect_direct_urls((companion_audio.get("delivery") or {}).get("sources") or [])
+                if a_urls:
+                    v_path, a_path = None, None
+                    mux_nonce = secrets.token_hex(4)
+                    try:
+                        v_path, _, v_exp, _ = _download_routes_atomic(
+                            client, urls, root, f"{stem}_video_tmp_{mux_nonce}", meta,
+                            explicit_filename=None, max_bytes=max_media_bytes, overwrite=True,
+                            connections=connections, resume=resume,
+                            resume_key=(f"{resume_key_prefix}:splitmux:video" if resume_key_prefix else None),
+                            resume_stem=f"{stem}_video",
+                            min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                        )
+                        if v_exp:
+                            if resume:
+                                v_path = None
+                            return [], True, []
+                        a_path, _, a_exp, _ = _download_routes_atomic(
+                            client, a_urls, root, f"{stem}_audio_tmp_{mux_nonce}", companion_audio.get("metadata"),
+                            explicit_filename=None, max_bytes=max_media_bytes, overwrite=True,
+                            connections=connections, resume=resume,
+                            resume_key=(f"{resume_key_prefix}:splitmux:audio" if resume_key_prefix else None),
+                            resume_stem=f"{stem}_audio",
+                            min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                        )
+                        if a_exp:
+                            if resume:
+                                a_path = None
+                            return [], True, []
+                        raw_out_ext = str(meta.get("extension") or meta.get("container") or "mp4").strip().lower().lstrip(".")
+                        out_ext = raw_out_ext if raw_out_ext in _SAFE_MUX_FORMATS else "mp4"
+                        final_path = (
+                            _validate_explicit_filename(root, explicit_filename)
+                            if explicit_filename is not None
+                            else resolve_jailed_path(root, f"{stem}.{out_ext}", allow_subdirs=False)
+                        )
+                        mux_container = (
+                            final_path.suffix.lower().lstrip(".")
+                            if final_path.suffix.lower().lstrip(".") in _SAFE_MUX_FORMATS
+                            else out_ext
+                        )
+                        nbytes = _mux_with_ffmpeg(
+                            v_path, a_path, final_path, root, mux_container,
+                            subprocess_runner, overwrite=overwrite,
+                        )
+                        entry: dict[str, Any] = {
+                            "role": "muxed",
+                            "file": final_path.name,
+                            "bytes": nbytes,
+                            "companion_audio_id": companion_audio.get("id"),
+                            "audio_included": True,
+                        }
+                        return [entry], False, warnings
+                    finally:
+                        _unlink_if_regular(v_path)
+                        _unlink_if_regular(a_path)
+            warnings.append(
+                "Selected variant is video-only (has_audio=false) and no compatible companion audio track was available; saved silent video."
+            )
+        elif is_split_video_only:
+            comp = find_best_companion_audio(item, variant, attachments)
+            if comp is not None:
+                warnings.append(
+                    f"Selected variant is video-only (has_audio=false) and was saved without audio; "
+                    f"pass --allow-ffmpeg to auto-mux with companion audio ({comp.get('id')})."
+                )
+            else:
+                warnings.append("Selected variant is video-only (has_audio=false) and was saved without audio.")
+
         path, nbytes, expired, transfer_stats = _download_routes_atomic(
             client, urls, root, stem, variant.get("metadata"),
             explicit_filename=explicit_filename, max_bytes=max_media_bytes, overwrite=overwrite,
@@ -396,11 +545,13 @@ def _download_variant_files(
             min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
         )
         if expired:
-            return [], True
-        entry: dict[str, Any] = {"role": "main", "file": path.name, "bytes": nbytes}
+            return [], True, []
+        entry = {"role": "main", "file": path.name, "bytes": nbytes}
+        if is_split_video_only:
+            entry["audio_included"] = False
         if transfer_stats:
             entry["transfer"] = transfer_stats
-        return [entry], False
+        return [entry], False, warnings
     if kind == "pair":
         pair_stem = sanitize_filename_stem(Path(explicit_filename).stem, 48) if explicit_filename is not None else stem
         pair_resources: list[tuple[str, list[str], dict[str, Any] | None]] = []
@@ -411,7 +562,7 @@ def _download_variant_files(
             role = sanitize_filename_stem(str(res.get("role") or "part"), 16)
             urls = _collect_direct_urls(res_del.get("sources") or [])
             if not urls:
-                return [], True
+                _raise_no_direct_url(f"pair resource ({role})")
             pair_resources.append((role, urls, res.get("metadata")))
 
         # Two-phase commit: download all pair resources into hidden temp files first,
@@ -427,7 +578,7 @@ def _download_variant_files(
                     min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
                 )
                 if expired:
-                    return [], True
+                    return [], True, []
                 staged.append((role, part_path, final_path, nbytes, rec_path))
 
             seen_targets: set[str] = set()
@@ -453,14 +604,17 @@ def _download_variant_files(
                     for path, file_id in committed:
                         _unlink_if_same_file(path, file_id)
                 raise
-            return saved, False
+            return saved, False, warnings
         finally:
             if not resume:
                 for _role, part_path, _final_path, _nbytes, _rec_path in staged:
                     _unlink_if_regular(part_path)
     if kind == "mux":
         if not allow_ffmpeg:
-            raise DownloadError("Selected variant requires muxing; restart or invoke with --allow-ffmpeg")
+            raise DownloadError(
+                "Selected variant requires muxing; restart or invoke with --allow-ffmpeg",
+                next_step="Re-run with --allow-ffmpeg (or mux_with_ffmpeg=true in MCP), or select a direct progressive variant.",
+            )
         resources = delivery.get("resources") or []
         v_res = next((r for r in resources if r.get("role") == "video"), None)
         a_res = next((r for r in resources if r.get("role") == "audio"), None)
@@ -469,7 +623,7 @@ def _download_variant_files(
         v_urls = _collect_direct_urls((v_res.get("delivery") or {}).get("sources") or [])
         a_urls = _collect_direct_urls((a_res.get("delivery") or {}).get("sources") or [])
         if not v_urls or not a_urls:
-            return [], True
+            _raise_no_direct_url("mux variant")
         v_path, a_path = None, None
         mux_nonce = secrets.token_hex(4)
         try:
@@ -482,7 +636,9 @@ def _download_variant_files(
                 min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
             )
             if v_exp:
-                return [], True
+                if resume:
+                    v_path = None
+                return [], True, []
             a_path, _, a_exp, _ = _download_routes_atomic(
                 client, a_urls, root, f"{stem}_audio_tmp_{mux_nonce}", a_res.get("metadata"),
                 explicit_filename=None, max_bytes=max_media_bytes, overwrite=True,
@@ -492,7 +648,9 @@ def _download_variant_files(
                 min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
             )
             if a_exp:
-                return [], True
+                if resume:
+                    a_path = None
+                return [], True, []
             out_meta = delivery.get("output") if isinstance(delivery.get("output"), dict) else {}
             raw_out_ext = str(out_meta.get("extension") or "mp4").strip().lower().lstrip(".")
             out_ext = raw_out_ext if raw_out_ext in _SAFE_MUX_FORMATS else "mp4"
@@ -505,14 +663,14 @@ def _download_variant_files(
                 v_path, a_path, final_path, root, str(out_meta.get("container") or out_ext).lower(),
                 subprocess_runner, overwrite=overwrite,
             )
-            return [{"role": "muxed", "file": final_path.name, "bytes": nbytes}], False
+            return [{"role": "muxed", "file": final_path.name, "bytes": nbytes}], False, warnings
         finally:
             _unlink_if_regular(v_path)
             _unlink_if_regular(a_path)
     if kind == "hls":
         urls = _collect_direct_urls(delivery.get("sources") or [], preferred_source_id)
         if not urls:
-            return [], True
+            _raise_no_direct_url("HLS variant")
         explicit_ext = (
             _validate_explicit_filename(root, explicit_filename).suffix.lower().lstrip(".")
             if explicit_filename is not None
@@ -529,7 +687,7 @@ def _download_variant_files(
         except HLSDownloadError as exc:
             raise DownloadError(str(exc)) from exc
         if expired:
-            return [], True
+            return [], True, []
         try:
             if explicit_filename is not None:
                 final_path = _validate_explicit_filename(root, explicit_filename)
@@ -554,7 +712,7 @@ def _download_variant_files(
                     "mode": f"hls:{hls_engine}",
                     "connections": max(1, min(MAX_HLS_CONCURRENCY, int(connections))),
                 },
-            }], False
+            }], False, warnings
         finally:
             _unlink_if_regular(part_path)
     raise DownloadError(f"Unsupported delivery kind for local download: {kind}")
@@ -604,25 +762,27 @@ def download_media(
         str(variant.get("id") or ""),
         str(filename or ""),
     ])
-    files, expired = _download_variant_files(
+    files, expired, dl_warnings = _download_variant_files(
         client, variant, preferred_source_id, root, stem,
         explicit_filename=filename, allow_ffmpeg=allow_ffmpeg,
         max_media_bytes=max_media_bytes, subprocess_runner=subprocess_runner, overwrite=overwrite,
         connections=connections, resume=resume, resume_key_prefix=resume_key_prefix,
         hls_engine=hls_engine,
         min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+        item=item, attachments=data.get("attachments") or [],
     )
     if expired:
         data = client.refresh(data, fallback_url=share_url, item_resolve_url=resolve_url)["data"]
         item = _select_item(data, item.get("id"))
         variant, preferred_source_id = _select_variant(item, variant_id)
-        files, still_expired = _download_variant_files(
+        files, still_expired, dl_warnings = _download_variant_files(
             client, variant, preferred_source_id, root, stem,
             explicit_filename=filename, allow_ffmpeg=allow_ffmpeg,
             max_media_bytes=max_media_bytes, subprocess_runner=subprocess_runner, overwrite=overwrite,
             connections=connections, resume=resume, resume_key_prefix=resume_key_prefix,
             hls_engine=hls_engine,
             min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+            item=item, attachments=data.get("attachments") or [],
         )
         if still_expired or not files:
             raise DownloadError("CDN links remained expired (403/410) after refresh")
@@ -637,8 +797,11 @@ def download_media(
             sub_files = write_subtitle_files(
                 sub_res["tracks"], root, allow_write=True, stem_prefix=stem, overwrite=overwrite,
             )
-    return {
+    result: dict[str, Any] = {
         "platform": data.get("platform"), "content_id": data.get("content_id"),
         "item_id": item.get("id"), "variant_id": variant.get("id"),
         "output_dir": str(root), "files": files, "subtitle_files": sub_files,
     }
+    if dl_warnings:
+        result["warnings"] = dl_warnings
+    return result

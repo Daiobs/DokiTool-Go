@@ -1,3 +1,4 @@
+import { audioTrackRoleRank } from "../../core/media";
 import { confirmedFormatMime, extensionsFor } from "../../downloads/file";
 import type { WebExtEnqueuePayload } from "../../extension/protocol";
 import type {
@@ -78,6 +79,16 @@ export function findBestYouTubeAudioCandidate(
     }
   }
   const seen = new Set<string>();
+  const scored: Array<{
+    variant: ReadyVariant;
+    url: string;
+    ext: "m4a" | "webm";
+    isPreferred: boolean;
+    roleRank: number;
+    isM4a: boolean;
+    bitrate: number;
+    index: number;
+  }> = [];
   for (const cand of candidates) {
     if (seen.has(cand.id) || cand.delivery.kind !== "file") continue;
     seen.add(cand.id);
@@ -106,13 +117,31 @@ export function findBestYouTubeAudioCandidate(
     if (!src) continue;
     const ext: "m4a" | "webm" =
       rawExt === "webm" || mime === "audio/webm" ? "webm" : "m4a";
-    return {
+    scored.push({
       variant: cand,
       url: sourceUrl(src, apiContext),
       ext,
-    };
+      isPreferred: Boolean(preferredAudioVariant && cand.id === preferredAudioVariant.id),
+      roleRank: audioTrackRoleRank(cand),
+      isM4a: ext === "m4a",
+      bitrate: Number(meta.audio_bitrate_bps || meta.bitrate_bps || 0),
+      index: scored.length,
+    });
   }
-  return null;
+  if (!scored.length) return null;
+  scored.sort((a, b) => {
+    if (a.isPreferred !== b.isPreferred) return a.isPreferred ? -1 : 1;
+    if (a.roleRank !== b.roleRank) return b.roleRank - a.roleRank;
+    if (a.isM4a !== b.isM4a) return a.isM4a ? -1 : 1;
+    if (a.bitrate !== b.bitrate) return b.bitrate - a.bitrate;
+    return a.index - b.index;
+  });
+  const best = scored[0];
+  return {
+    variant: best.variant,
+    url: best.url,
+    ext: best.ext,
+  };
 }
 
 export function createYouTubeDownloadController(deps: {

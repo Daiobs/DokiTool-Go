@@ -19,6 +19,83 @@ export interface VariantResolutionMetrics {
   tierLabel: string;
 }
 
+export type AudioTrackRole = "main" | "alternate" | null;
+
+const DUBBED_AUDIO_LABEL_RE =
+  /配音|\bdub(?:bed)?\b|auto[\s_-]*dub|descriptive|description|translated/i;
+const ORIGINAL_AUDIO_LABEL_RE = /\boriginal\b|原声|原音/i;
+
+/**
+ * Classifies a variant's audio track role from explicit Unified-v1 metadata
+ * (`audio_language_role`) first, falling back to label markers.
+ */
+export function classifyAudioTrackRole(
+  variant:
+    | {
+        state?: string;
+        label?: string;
+        metadata?: { audio_language_role?: string };
+      }
+    | null
+    | undefined,
+): AudioTrackRole {
+  if (!variant || variant.state === "deferred") return null;
+  const role = String(variant.metadata?.audio_language_role || "")
+    .trim()
+    .toLowerCase();
+  if (role === "main") return "main";
+  if (role === "alternate") return "alternate";
+  const label = String(variant.label || "");
+  if (DUBBED_AUDIO_LABEL_RE.test(label)) return "alternate";
+  if (ORIGINAL_AUDIO_LABEL_RE.test(label)) return "main";
+  return null;
+}
+
+/**
+ * Preference rank for standalone audio tracks:
+ * explicit original/main (2) > neutral/untagged (1) > dubbed/alternate (0).
+ */
+export function audioTrackRoleRank(
+  variant:
+    | {
+        state?: string;
+        label?: string;
+        metadata?: { audio_language_role?: string };
+      }
+    | null
+    | undefined,
+): number {
+  const role = classifyAudioTrackRole(variant);
+  if (role === "main") return 2;
+  if (role === "alternate") return 0;
+  return 1;
+}
+
+export function formatAudioLanguageBadge(
+  metadata:
+    | { audio_language?: string; audio_language_role?: string }
+    | null
+    | undefined,
+  locale = "zh-CN",
+): string {
+  if (!metadata) return "";
+  const lang = String(metadata.audio_language || "").trim();
+  const role = String(metadata.audio_language_role || "")
+    .trim()
+    .toLowerCase();
+  const isEn = locale === "en";
+  const langDisplay = lang ? lang.toUpperCase() : "";
+  if (role === "main") {
+    const tag = isEn ? "Original" : "原声";
+    return langDisplay ? `${tag} · ${langDisplay}` : tag;
+  }
+  if (role === "alternate") {
+    const tag = isEn ? "Dubbed" : "配音";
+    return langDisplay ? `${tag} · ${langDisplay}` : tag;
+  }
+  return langDisplay;
+}
+
 export interface CanonicalVariantDescriptor {
   downloadable: boolean;
   isAudioOnly: boolean;
@@ -27,6 +104,8 @@ export interface CanonicalVariantDescriptor {
    * via an active muxer/pair in the current client environment).
    */
   effectiveHasAudio: boolean;
+  /** Audio track role rank (only compared when both variants are audio-only). */
+  audioRoleRank: number;
   isOriginalProvenance: boolean;
   resolutionTier: number;
   shortEdge: number;
@@ -371,6 +450,7 @@ export function buildCanonicalVariantDescriptor(params: {
     downloadable,
     isAudioOnly: inferredAudioOnly,
     effectiveHasAudio,
+    audioRoleRank: inferredAudioOnly ? audioTrackRoleRank(variant) : 0,
     isOriginalProvenance: variant.provenance === "original_endpoint",
     resolutionTier: resolution.resolutionTier,
     shortEdge: resolution.shortEdge,
@@ -389,6 +469,7 @@ export function buildCanonicalVariantDescriptor(params: {
  * 1. Downloadable in current client environment > unavailable
  * 2. Video > audio-only
  * 3. Playable audio (embedded or active mux) > silent-only without muxer
+ * 3b. For audio-only tracks: original/main > neutral > dubbed/alternate
  * 4. Original endpoint provenance (`provenance === "original_endpoint"`)
  * 5. Resolution tier descending (8K > 4K > 2K > 1080p > 720p > 480p > 360p)
  * 6. Frame rate `fps` descending (60fps > 30fps, e.g. cinema 3840x2026@60 > 3840x2160@30)
@@ -407,6 +488,9 @@ export function compareCanonicalVariantDesc(
   }
   if (a.isAudioOnly !== b.isAudioOnly) {
     return a.isAudioOnly ? 1 : -1;
+  }
+  if (a.isAudioOnly && b.isAudioOnly && a.audioRoleRank !== b.audioRoleRank) {
+    return b.audioRoleRank - a.audioRoleRank;
   }
   if (!a.isAudioOnly && a.effectiveHasAudio !== b.effectiveHasAudio) {
     return a.effectiveHasAudio ? -1 : 1;

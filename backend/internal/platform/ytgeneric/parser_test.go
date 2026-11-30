@@ -1293,3 +1293,35 @@ func TestBuiltinSitesCatalogExtraParity(t *testing.T) {
 		}
 	}
 }
+
+type timeoutResolver struct {
+	err error
+}
+
+func (r timeoutResolver) LookupNetIP(_ context.Context, _, _ string) ([]netip.Addr, error) {
+	return nil, r.err
+}
+
+func TestUniversalAdapterDNSTimeoutMapsToUpstreamTimeout(t *testing.T) {
+	const now int64 = 1762300800
+	spec := SiteSpec{
+		PlatformID:      "vimeo",
+		Name:            "Vimeo",
+		SiteURL:         "https://vimeo.com",
+		InputHosts:      []string{"vimeo.com", ".vimeo.com"},
+		MediaHostSuffix: []string{".vimeocdn.com"},
+	}
+
+	parser := NewWithResolver(spec, &stubExtractor{enabled: true}, nil, timeoutResolver{err: context.DeadlineExceeded})
+	payload, err := parser.Parse(context.Background(), "https://vimeo.com/123456", now)
+	if err != nil {
+		t.Fatalf("unexpected Go error: %v", err)
+	}
+	if unified.Str(payload["code"]) != "UPSTREAM_TIMEOUT" {
+		t.Fatalf("expected UPSTREAM_TIMEOUT on DNS lookup timeout while parent ctx is alive, got %+v", payload)
+	}
+	errObj := unified.Map(payload["error"])
+	if errObj["retryable"] != true {
+		t.Fatalf("expected retryable=true for UPSTREAM_TIMEOUT, got %+v", errObj)
+	}
+}
