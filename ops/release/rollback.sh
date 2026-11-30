@@ -11,11 +11,13 @@
 # - Acquires an exclusive flock shared with ops/release/deploy.sh to prevent concurrent release operations.
 # - Fail-closed drop-in precedence guard: refuses to switch if any higher-precedence *.conf defines ExecStart=.
 # - Preserves active runtime flags (via explicit EXEC_ARGS match or EXEC_ARGS=inherit) and SIGHUP ExecReload.
-# - Verifies the installed binary SHA-256 against release-manifest.json (or existing drop-in reference + binary
-#   version for pre-manifest releases) before switching.
+# - Verifies the installed binary SHA-256 and manifest frontend_dist_files integrity against
+#   release-manifest.json (or strict [Service] ExecStart= drop-in match + binary version for
+#   pre-manifest releases) before switching, while staying 100% offline-capable.
 # - Merges current hashed frontend assets (/assets/*) into the target release so open tabs never 404.
 # - Runs full post-switch smoke checks (ExecStart binary+args, binary version/SHA-256, systemd active state,
-#   local listener, public /api/platforms, homepage + referenced assets/*, and preserved hashed chunk).
+#   local listener, public /api/platforms, homepage + referenced assets/*, and preserved hashed chunk)
+#   and automatically restores pre-rollback drop-in, frontend symlink, and service state on failure.
 
 set -euo pipefail
 umask 022
@@ -452,30 +454,102 @@ if [ "$ACTIVE_EXEC_PATH" = "$BACKEND_BIN_PATH" ] && [ "$CUR_FRONTEND_TARGET" = "
   exit 1
 fi
 
-if [ ! -x "$BACKEND_BIN_PATH" ]; then
-  echo "Error: backend release binary ${BACKEND_BIN_PATH} is missing or not executable" >&2
+if [ ! -d "$RELEASE_TARGET_DIR" ] || [ -L "$RELEASE_TARGET_DIR" ]; then
+  echo "Error: release directory ${RELEASE_TARGET_DIR} is missing or is a symlink" >&2
   exit 1
 fi
-if [ ! -d "$FRONTEND_TARGET_DIR" ] || [ ! -f "${FRONTEND_TARGET_DIR}/index.html" ]; then
-  echo "Error: frontend release directory ${FRONTEND_TARGET_DIR} is missing index.html" >&2
+if [ -L "$BACKEND_BIN_PATH" ] || [ ! -f "$BACKEND_BIN_PATH" ] || [ ! -x "$BACKEND_BIN_PATH" ]; then
+  echo "Error: backend release binary ${BACKEND_BIN_PATH} is missing, symlinked, or not executable" >&2
+  exit 1
+fi
+if [ -L "$FRONTEND_TARGET_DIR" ] || [ ! -d "$FRONTEND_TARGET_DIR" ] || [ -L "${FRONTEND_TARGET_DIR}/index.html" ] || [ ! -f "${FRONTEND_TARGET_DIR}/index.html" ]; then
+  echo "Error: frontend release directory ${FRONTEND_TARGET_DIR} is missing a regular index.html" >&2
   exit 1
 fi
 
 ACTUAL_DOKITOOL_SHA256="$(sha256_file "$BACKEND_BIN_PATH")"
-if [ -f "${RELEASE_TARGET_DIR}/release-manifest.json" ]; then
+MANIFEST_FILE="${RELEASE_TARGET_DIR}/release-manifest.json"
+if [ -L "$MANIFEST_FILE" ]; then
+  echo "Error: release manifest ${MANIFEST_FILE} must not be a symlink" >&2
+  exit 1
+fi
+if [ -f "$MANIFEST_FILE" ]; then
   EXPECTED_DOKITOOL_SHA256="$(
-    MANIFEST_PATH="${RELEASE_TARGET_DIR}/release-manifest.json" TARGET_SHA_ENV="$TARGET_SHA" "$PYTHON_BIN" - <<'PY'
+    MANIFEST_PATH="$MANIFEST_FILE" \
+    BIN_PATH_ENV="$BACKEND_BIN_PATH" \
+    FRONTEND_DIR_ENV="$FRONTEND_TARGET_DIR" \
+    TARGET_SHA_ENV="$TARGET_SHA" \
+    "$PYTHON_BIN" - <<'PY'
+import hashlib
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 
-m = json.loads(Path(os.environ["MANIFEST_PATH"]).read_text(encoding="utf-8"))
+def check_local_trust(path: Path, label: str) -> None:
+    if path.is_symlink() or not path.is_file():
+        print(f"Error: {label} {path} must be a regular non-symlink file", file=sys.stderr)
+        sys.exit(1)
+    st = path.stat()
+    mode = stat.S_IMODE(st.st_mode)
+    euid = os.geteuid()
+    if euid == 0:
+        if st.st_uid != 0 or (mode & 0o022) != 0:
+            print(f"Error: {label} {path} must be root-owned and not group/world-writable (uid={st.st_uid}, mode={oct(mode)})", file=sys.stderr)
+            sys.exit(1)
+    else:
+        if st.st_uid not in (0, euid) or (mode & 0o002) != 0:
+            print(f"Error: {label} {path} has unsafe ownership or world-writable mode (uid={st.st_uid}, mode={oct(mode)})", file=sys.stderr)
+            sys.exit(1)
+
+def sha256_path(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+manifest_path = Path(os.environ["MANIFEST_PATH"])
+bin_path = Path(os.environ["BIN_PATH_ENV"])
+fe_root = Path(os.environ["FRONTEND_DIR_ENV"])
+
+check_local_trust(manifest_path, "release manifest")
+check_local_trust(bin_path, "backend binary")
+
+m = json.loads(manifest_path.read_text(encoding="utf-8"))
 if m.get("source_sha") != os.environ["TARGET_SHA_ENV"]:
+    print(f"Error: manifest source_sha ({m.get('source_sha')}) != target SHA ({os.environ['TARGET_SHA_ENV']})", file=sys.stderr)
     sys.exit(1)
 sha = m.get("artifacts", {}).get("dokitool", {}).get("sha256", "")
 if not sha:
+    print("Error: manifest missing artifacts.dokitool.sha256", file=sys.stderr)
     sys.exit(1)
+
+# Verify every manifest-listed frontend dist file when present (superset of merged assets/* is allowed).
+if "frontend_dist_files" in m:
+    dist_files = m.get("frontend_dist_files")
+    if not isinstance(dist_files, dict) or not dist_files:
+        print("Error: manifest frontend_dist_files is invalid or empty", file=sys.stderr)
+        sys.exit(1)
+    for rel, expected_sha in sorted(dist_files.items()):
+        if not isinstance(rel, str) or not rel or rel.startswith("/") or "\\" in rel or ".." in rel.split("/"):
+            print(f"Error: invalid path '{rel}' in manifest frontend_dist_files", file=sys.stderr)
+            sys.exit(1)
+        cur = fe_root
+        for part in rel.split("/"):
+            cur = cur / part
+            if cur.is_symlink():
+                print(f"Error: frontend dist path '{rel}' traverses a symlink", file=sys.stderr)
+                sys.exit(1)
+        if not cur.is_file():
+            print(f"Error: frontend dist file '{rel}' listed in release-manifest.json is missing", file=sys.stderr)
+            sys.exit(1)
+        actual_file_sha = sha256_path(cur)
+        if actual_file_sha != expected_sha:
+            print(f"Error: frontend dist SHA-256 mismatch for '{rel}' ({actual_file_sha} != {expected_sha})", file=sys.stderr)
+            sys.exit(1)
+
 print(sha)
 PY
   )"
@@ -489,22 +563,54 @@ elif [ -f "${RELEASE_TARGET_DIR}/.method-b-release" ]; then
 else
   if ! DROPIN_DIR_ENV="$SYSTEMD_DROPIN_DIR" BIN_PATH_ENV="$BACKEND_BIN_PATH" "$PYTHON_BIN" - <<'PY'; then
 import os
+import re
+import stat
 import sys
 from pathlib import Path
 
 dropin_dir = Path(os.environ["DROPIN_DIR_ENV"])
-bin_path = os.environ["BIN_PATH_ENV"]
+bin_path = Path(os.environ["BIN_PATH_ENV"])
+if bin_path.is_symlink() or not bin_path.is_file():
+    sys.exit(1)
+st = bin_path.stat()
+mode = stat.S_IMODE(st.st_mode)
+euid = os.geteuid()
+if euid == 0:
+    if st.st_uid != 0 or (mode & 0o022) != 0:
+        sys.exit(1)
+elif st.st_uid not in (0, euid) or (mode & 0o002) != 0:
+    sys.exit(1)
+
 if not dropin_dir.is_dir():
     sys.exit(1)
+want = str(bin_path)
 for conf in sorted(dropin_dir.glob("*.conf")):
     try:
-        if bin_path in conf.read_text(encoding="utf-8", errors="ignore"):
-            sys.exit(0)
+        lines = conf.read_text(encoding="utf-8", errors="ignore").splitlines()
     except OSError:
-        pass
+        continue
+    in_service = False
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_service = line.lower() == "[service]"
+            continue
+        if not in_service:
+            continue
+        m = re.match(r"^ExecStart\s*=\s*(.+)$", line)
+        if not m:
+            continue
+        rhs = m.group(1).strip()
+        if not rhs:
+            continue
+        exec_token = rhs.split(None, 1)[0].lstrip("@-+!:")
+        if exec_token == want:
+            sys.exit(0)
 sys.exit(1)
 PY
-    echo "Error: ${RELEASE_TARGET_DIR} has no release-manifest.json and is not referenced by any drop-in in ${SYSTEMD_DROPIN_DIR}" >&2
+    echo "Error: ${RELEASE_TARGET_DIR} has no release-manifest.json and is not referenced by an active [Service] ExecStart= drop-in in ${SYSTEMD_DROPIN_DIR}" >&2
     exit 1
   fi
   EXPECTED_DOKITOOL_SHA256="$ACTUAL_DOKITOOL_SHA256"
@@ -559,6 +665,33 @@ stop_and_drain_service() {
   fi
 }
 
+HAD_PREV_DROPIN=0
+PREV_DROPIN_BACKUP="${STAGE_DIR}/prev-dropin.conf"
+if [ -f "$DROPIN_FILE" ]; then
+  HAD_PREV_DROPIN=1
+  cp -p "$DROPIN_FILE" "$PREV_DROPIN_BACKUP"
+fi
+
+restore_previous_release() {
+  log "Restoring ${DROPIN_FILENAME} and FRONTEND_SYMLINK to pre-rollback state..."
+  if [ "$HAD_PREV_DROPIN" -eq 1 ]; then
+    cp -p "$PREV_DROPIN_BACKUP" "$DROPIN_FILE"
+  else
+    rm -f "$DROPIN_FILE"
+  fi
+  if [ -n "$CUR_FRONTEND_TARGET" ]; then
+    atomic_symlink "$CUR_FRONTEND_TARGET" "$FRONTEND_SYMLINK" || true
+  fi
+  "$SYSTEMCTL_BIN" daemon-reload || true
+  stop_and_drain_service || true
+  "$SYSTEMCTL_BIN" start "$SERVICE_NAME" || true
+  if "$SYSTEMCTL_BIN" is-active --quiet "$SERVICE_NAME"; then
+    log "Pre-rollback release restored and ${SERVICE_NAME} is active."
+  else
+    echo "Error: pre-rollback recovery finished, but ${SERVICE_NAME} is not active; manual inspection required." >&2
+  fi
+}
+
 mkdir -p "$SYSTEMD_DROPIN_DIR"
 {
   printf '[Service]\n'
@@ -573,35 +706,45 @@ chmod 0644 "${DROPIN_FILE}.tmp.$$"
 mv -f "${DROPIN_FILE}.tmp.$$" "$DROPIN_FILE"
 
 log "Reloading systemd, draining active requests, and starting ${SERVICE_NAME} on ${TARGET_SHA}..."
-"$SYSTEMCTL_BIN" daemon-reload
-stop_and_drain_service
-"$SYSTEMCTL_BIN" start "$SERVICE_NAME"
+if ! "$SYSTEMCTL_BIN" daemon-reload || ! stop_and_drain_service || ! "$SYSTEMCTL_BIN" start "$SERVICE_NAME"; then
+  echo "Error: failed to restart ${SERVICE_NAME} on rollback target ${TARGET_SHA}; triggering automatic recovery." >&2
+  restore_previous_release
+  exit 1
+fi
 
-atomic_symlink "$FRONTEND_TARGET_DIR" "$FRONTEND_SYMLINK"
+if ! atomic_symlink "$FRONTEND_TARGET_DIR" "$FRONTEND_SYMLINK"; then
+  echo "Error: failed to switch FRONTEND_SYMLINK to ${FRONTEND_TARGET_DIR}; triggering automatic recovery." >&2
+  restore_previous_release
+  exit 1
+fi
 touch "$RELEASE_TARGET_DIR" "$FRONTEND_TARGET_DIR"
 
 # ---------------------------------------------------------------------------
-# Post-Switch Smoke Checks
+# Post-Switch Smoke Checks (Auto-Recover Pre-Rollback State on Any Failure)
 # ---------------------------------------------------------------------------
-VER_OUT="$("$BACKEND_BIN_PATH" version 2>/dev/null || true)"
-if [ "$VER_OUT" != "$TARGET_SHA" ]; then
-  echo "Error: rollback smoke check failed: ${BINARY_NAME} version=${VER_OUT}, want ${TARGET_SHA}" >&2
-  exit 1
-fi
+run_rollback_smoke_checks() {
+  local ver_out
+  ver_out="$("$BACKEND_BIN_PATH" version 2>/dev/null || true)"
+  if [ "$ver_out" != "$TARGET_SHA" ]; then
+    echo "Error: rollback smoke check failed: ${BINARY_NAME} version=${ver_out}, want ${TARGET_SHA}" >&2
+    return 1
+  fi
 
-INSTALLED_SHA="$(sha256_file "$BACKEND_BIN_PATH")"
-if [ "$INSTALLED_SHA" != "$EXPECTED_DOKITOOL_SHA256" ]; then
-  echo "Error: rollback smoke check failed: binary SHA-256=${INSTALLED_SHA}, want ${EXPECTED_DOKITOOL_SHA256}" >&2
-  exit 1
-fi
+  local installed_sha
+  installed_sha="$(sha256_file "$BACKEND_BIN_PATH")"
+  if [ "$installed_sha" != "$EXPECTED_DOKITOOL_SHA256" ]; then
+    echo "Error: rollback smoke check failed: binary SHA-256=${installed_sha}, want ${EXPECTED_DOKITOOL_SHA256}" >&2
+    return 1
+  fi
 
-if ! "$SYSTEMCTL_BIN" is-active --quiet "$SERVICE_NAME"; then
-  echo "Error: rollback smoke check failed: ${SERVICE_NAME} is not active" >&2
-  exit 1
-fi
+  if ! "$SYSTEMCTL_BIN" is-active --quiet "$SERVICE_NAME"; then
+    echo "Error: rollback smoke check failed: ${SERVICE_NAME} is not active" >&2
+    return 1
+  fi
 
-POST_EXEC="$("$SYSTEMCTL_BIN" show -p ExecStart "$SERVICE_NAME" 2>/dev/null || true)"
-POST_EXEC_ENV="$POST_EXEC" WANT_BIN_ENV="$BACKEND_BIN_PATH" WANT_ARGS_ENV="$EFFECTIVE_EXEC_ARGS" "$PYTHON_BIN" - <<'PY'
+  local post_exec
+  post_exec="$("$SYSTEMCTL_BIN" show -p ExecStart "$SERVICE_NAME" 2>/dev/null || true)"
+  if ! POST_EXEC_ENV="$post_exec" WANT_BIN_ENV="$BACKEND_BIN_PATH" WANT_ARGS_ENV="$EFFECTIVE_EXEC_ARGS" "$PYTHON_BIN" - <<'PY'; then
 import os
 import re
 import sys
@@ -624,19 +767,22 @@ if got_bin != want_bin or got_args != want_args:
     print(f"Error: rollback post-switch ExecStart mismatch (got '{got_bin} {got_args}', want '{want_bin} {want_args}')", file=sys.stderr)
     sys.exit(1)
 PY
-
-LOCAL_RESP=""
-for _ in $(seq 1 25); do
-  if LOCAL_RESP="$("$CURL_BIN" -sS --max-time 3 "${LOCAL_API_URL%/}/api/platforms?schema_version=1.0" 2>/dev/null)" && [ -n "$LOCAL_RESP" ]; then
-    break
+    return 1
   fi
-  sleep 0.2
-done
-if [ -z "$LOCAL_RESP" ]; then
-  echo "Error: rollback smoke check failed: local API listener at ${LOCAL_API_URL%/}/api/platforms?schema_version=1.0 unreachable" >&2
-  exit 1
-fi
-LOCAL_RESP_ENV="$LOCAL_RESP" "$PYTHON_BIN" - <<'PY'
+
+  local local_resp=""
+  local attempt
+  for attempt in $(seq 1 25); do
+    if local_resp="$("$CURL_BIN" -sS --max-time 3 "${LOCAL_API_URL%/}/api/platforms?schema_version=1.0" 2>/dev/null)" && [ -n "$local_resp" ]; then
+      break
+    fi
+    sleep 0.2
+  done
+  if [ -z "$local_resp" ]; then
+    echo "Error: rollback smoke check failed: local API listener at ${LOCAL_API_URL%/}/api/platforms?schema_version=1.0 unreachable" >&2
+    return 1
+  fi
+  if ! LOCAL_RESP_ENV="$local_resp" "$PYTHON_BIN" - <<'PY'; then
 import json
 import os
 import sys
@@ -645,20 +791,22 @@ payload = json.loads(os.environ["LOCAL_RESP_ENV"])
 if payload.get("code") not in ("OK", "SERVICE_NOT_CONFIGURED"):
     sys.exit(1)
 PY
-
-PUBLIC_PLATFORMS_JSON=""
-for _ in $(seq 1 10); do
-  if PUBLIC_PLATFORMS_JSON="$("$CURL_BIN" -fsS --max-time 5 "${PUBLIC_SITE_URL%/}/api/platforms?schema_version=1.0" 2>/dev/null)"; then
-    break
+    return 1
   fi
-  sleep 0.2
-done
-if [ -z "$PUBLIC_PLATFORMS_JSON" ]; then
-  echo "Error: rollback smoke check failed: ${PUBLIC_SITE_URL%/}/api/platforms?schema_version=1.0 unreachable" >&2
-  exit 1
-fi
 
-PLATFORMS_JSON_ENV="$PUBLIC_PLATFORMS_JSON" MIN_PLATFORMS_ENV="$MIN_PLATFORMS" EXPECTED_PLATFORMS_ENV="$EXPECTED_PLATFORMS" "$PYTHON_BIN" - <<'PY'
+  local public_platforms_json=""
+  for attempt in $(seq 1 10); do
+    if public_platforms_json="$("$CURL_BIN" -fsS --max-time 5 "${PUBLIC_SITE_URL%/}/api/platforms?schema_version=1.0" 2>/dev/null)"; then
+      break
+    fi
+    sleep 0.2
+  done
+  if [ -z "$public_platforms_json" ]; then
+    echo "Error: rollback smoke check failed: ${PUBLIC_SITE_URL%/}/api/platforms?schema_version=1.0 unreachable" >&2
+    return 1
+  fi
+
+  if ! PLATFORMS_JSON_ENV="$public_platforms_json" MIN_PLATFORMS_ENV="$MIN_PLATFORMS" EXPECTED_PLATFORMS_ENV="$EXPECTED_PLATFORMS" "$PYTHON_BIN" - <<'PY'; then
 import json
 import os
 import sys
@@ -674,9 +822,17 @@ if exp_p:
 elif count < int(os.environ["MIN_PLATFORMS_ENV"]):
     sys.exit(1)
 PY
+    return 1
+  fi
 
-HOMEPAGE_HTML="$("$CURL_BIN" -fsS --max-time 5 "${PUBLIC_SITE_URL%/}/")"
-ASSET_REFS=$(HOMEPAGE_HTML_ENV="$HOMEPAGE_HTML" "$PYTHON_BIN" - <<'PY'
+  local homepage_html=""
+  if ! homepage_html="$("$CURL_BIN" -fsS --max-time 5 "${PUBLIC_SITE_URL%/}/" 2>/dev/null)" || [ -z "$homepage_html" ]; then
+    echo "Error: rollback smoke check failed: GET ${PUBLIC_SITE_URL%/}/ unreachable" >&2
+    return 1
+  fi
+
+  local asset_refs=""
+  if ! asset_refs=$(HOMEPAGE_HTML_ENV="$homepage_html" "$PYTHON_BIN" - <<'PY'
 import os
 import re
 import sys
@@ -688,15 +844,32 @@ if not refs:
 for r in refs:
     print(r)
 PY
-)
+  ); then
+    echo "Error: rollback smoke check failed: homepage HTML contains no assets/* references" >&2
+    return 1
+  fi
 
-while IFS= read -r asset_rel; do
-  [ -n "$asset_rel" ] || continue
-  "$CURL_BIN" -fsS --max-time 5 -o /dev/null "${PUBLIC_SITE_URL%/}/${asset_rel}"
-done <<< "$ASSET_REFS"
+  local asset_rel
+  while IFS= read -r asset_rel; do
+    [ -n "$asset_rel" ] || continue
+    if ! "$CURL_BIN" -fsS --max-time 5 -o /dev/null "${PUBLIC_SITE_URL%/}/${asset_rel}" 2>/dev/null; then
+      echo "Error: rollback smoke check failed: asset GET ${PUBLIC_SITE_URL%/}/${asset_rel} failed" >&2
+      return 1
+    fi
+  done <<< "$asset_refs"
 
-if [ -n "$PREV_ASSET_SAMPLE" ]; then
-  "$CURL_BIN" -fsS --max-time 5 -o /dev/null "${PUBLIC_SITE_URL%/}/assets/${PREV_ASSET_SAMPLE}"
+  if [ -n "$PREV_ASSET_SAMPLE" ]; then
+    if ! "$CURL_BIN" -fsS --max-time 5 -o /dev/null "${PUBLIC_SITE_URL%/}/assets/${PREV_ASSET_SAMPLE}" 2>/dev/null; then
+      echo "Error: rollback smoke check failed: preserved asset GET ${PUBLIC_SITE_URL%/}/assets/${PREV_ASSET_SAMPLE} failed" >&2
+      return 1
+    fi
+  fi
+}
+
+if ! run_rollback_smoke_checks; then
+  echo "Error: post-rollback smoke checks failed for ${TARGET_SHA}; triggering automatic recovery." >&2
+  restore_previous_release
+  exit 1
 fi
 
 log "Rollback to ${TARGET_SHA} succeeded and passed smoke checks."
