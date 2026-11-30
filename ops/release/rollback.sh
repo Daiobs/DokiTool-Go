@@ -673,22 +673,62 @@ if [ -f "$DROPIN_FILE" ]; then
 fi
 
 restore_previous_release() {
+  local recovery_ok=1
+  local recovery_issues=()
   log "Restoring ${DROPIN_FILENAME} and FRONTEND_SYMLINK to pre-rollback state..."
   if [ "$HAD_PREV_DROPIN" -eq 1 ]; then
-    cp -p "$PREV_DROPIN_BACKUP" "$DROPIN_FILE"
+    local restore_tmp="${DROPIN_FILE}.restore.$$"
+    if cp -p "$PREV_DROPIN_BACKUP" "$restore_tmp" && mv -f "$restore_tmp" "$DROPIN_FILE"; then
+      :
+    else
+      rm -f "$restore_tmp" 2>/dev/null || true
+      recovery_ok=0
+      recovery_issues+=("dropin-restore")
+      echo "Error: failed to restore ${DROPIN_FILE} from backup; continuing recovery." >&2
+    fi
   else
-    rm -f "$DROPIN_FILE"
+    if ! rm -f "$DROPIN_FILE"; then
+      recovery_ok=0
+      recovery_issues+=("dropin-remove")
+      echo "Error: failed to remove ${DROPIN_FILE}; continuing recovery." >&2
+    fi
   fi
   if [ -n "$CUR_FRONTEND_TARGET" ]; then
-    atomic_symlink "$CUR_FRONTEND_TARGET" "$FRONTEND_SYMLINK" || true
+    if ! atomic_symlink "$CUR_FRONTEND_TARGET" "$FRONTEND_SYMLINK"; then
+      recovery_ok=0
+      recovery_issues+=("frontend-symlink-restore")
+      echo "Error: failed to restore ${FRONTEND_SYMLINK} -> ${CUR_FRONTEND_TARGET}; continuing recovery." >&2
+    fi
+  elif [ -L "$FRONTEND_SYMLINK" ]; then
+    if ! rm -f "$FRONTEND_SYMLINK"; then
+      recovery_ok=0
+      recovery_issues+=("frontend-symlink-remove")
+      echo "Error: failed to remove newly created ${FRONTEND_SYMLINK}; continuing recovery." >&2
+    fi
   fi
-  "$SYSTEMCTL_BIN" daemon-reload || true
-  stop_and_drain_service || true
-  "$SYSTEMCTL_BIN" start "$SERVICE_NAME" || true
-  if "$SYSTEMCTL_BIN" is-active --quiet "$SERVICE_NAME"; then
+  if ! "$SYSTEMCTL_BIN" daemon-reload; then
+    recovery_ok=0
+    recovery_issues+=("daemon-reload")
+  fi
+  if ! stop_and_drain_service; then
+    recovery_ok=0
+    recovery_issues+=("stop-and-drain")
+  fi
+  "$SYSTEMCTL_BIN" reset-failed "$SERVICE_NAME" || true
+  if ! "$SYSTEMCTL_BIN" start "$SERVICE_NAME"; then
+    recovery_ok=0
+    recovery_issues+=("service-start")
+  fi
+  local issue_summary="none"
+  if [ "${#recovery_issues[@]}" -gt 0 ]; then
+    issue_summary="${recovery_issues[*]}"
+  fi
+  if [ "$recovery_ok" -eq 1 ] && "$SYSTEMCTL_BIN" is-active --quiet "$SERVICE_NAME"; then
     log "Pre-rollback release restored and ${SERVICE_NAME} is active."
+  elif "$SYSTEMCTL_BIN" is-active --quiet "$SERVICE_NAME"; then
+    echo "Error: ${SERVICE_NAME} is active, but pre-rollback recovery had partial failures (${issue_summary}); manual inspection required." >&2
   else
-    echo "Error: pre-rollback recovery finished, but ${SERVICE_NAME} is not active; manual inspection required." >&2
+    echo "Error: pre-rollback recovery failed (${SERVICE_NAME} is not active; issues: ${issue_summary}); manual inspection required." >&2
   fi
 }
 

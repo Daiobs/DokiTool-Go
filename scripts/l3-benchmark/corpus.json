@@ -156,13 +156,13 @@
       "notes": "Tier-B Vimeo sample routed through generic_slow pool"
     },
     {
-      "scenario_id": "l3_reddit_tierb",
-      "platform": "reddit",
+      "scenario_id": "l3_dailymotion_tierb",
+      "platform": "dailymotion",
       "tier": "tier_b",
       "pool": "generic_slow",
       "access_region": "overseas",
-      "url": "https://www.reddit.com/r/videos/comments/6rrwyj/that_small_heart_attack/",
-      "notes": "Tier-B Reddit sample routed through generic_slow pool"
+      "url": "https://www.dailymotion.com/video/x84sh87",
+      "notes": "Tier-B cookie-free Dailymotion sentinel routed through generic_slow pool"
     },
     {
       "scenario_id": "l3_soundcloud_tierb",

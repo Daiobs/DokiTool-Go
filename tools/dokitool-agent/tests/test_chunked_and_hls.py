@@ -1105,6 +1105,125 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
                 self.assertEqual(written_u, len(body))
                 self.assertEqual(stats_u["resumed_bytes"], 0)
                 self.assertEqual(hashlib.sha256(part_u.read_bytes()).hexdigest(), expected_sha)
+
+                # 6. Platforms without os.pread (e.g. Windows) verify ranges_sha256 via lseek+lock without RuntimeError
+                part_w, rec_w = build_resume_paths(out_dir, "nopread", "nopread-key")
+                half = len(body) // 2
+                part_w.write_bytes(body[:half] + (b"\x00" * (len(body) - half)))
+                half_sha = hashlib.sha256(body[:half]).hexdigest()
+                rec_w.write_text(
+                    json.dumps({
+                        "version": 1,
+                        "total_size": len(body),
+                        "etag": '"resume-integrity-v1"',
+                        "last_modified": "",
+                        "completed_ranges": [[0, half - 1]],
+                        "ranges_sha256": half_sha,
+                    }),
+                    encoding="utf-8",
+                )
+                with mock.patch.object(os, "pread", None, create=True):
+                    written_w, _hw, _fw, stats_w = download_url_chunked_or_stream(
+                        fetcher, f"http://127.0.0.1:{port}/v.mp4", part_w, out_dir,
+                        connections=2, resume=True, record_path=rec_w,
+                        min_chunked_bytes=32 * 1024, min_split_bytes=32 * 1024,
+                    )
+                self.assertEqual(written_w, len(body))
+                self.assertEqual(stats_w["resumed_bytes"], half)
+                self.assertEqual(hashlib.sha256(part_w.read_bytes()).hexdigest(), expected_sha)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_verify_auth_patrol_404_unverified_require_patrol_and_skip_semantics(self) -> None:
+        agent_tok = "agent_verify_404_token_" + ("z" * 24)
+
+        class PrePatrolHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def _json(self, status: int, obj: dict[str, object]) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                if self.headers.get("Authorization") != f"Bearer {agent_tok}":
+                    self._json(401, {"schema_version": "1.0", "code": "INVALID_INPUT", "error": {"code": "INVALID_INPUT", "retryable": False}})
+                    return
+                if self.path.startswith("/api/platforms"):
+                    self._json(200, {"schema_version": "1.0", "code": "OK", "data": {"platforms": []}})
+                    return
+                if self.path.startswith("/api/stats"):
+                    self._json(401, {"schema_version": "1.0", "code": "INVALID_INPUT", "error": {"code": "INVALID_INPUT", "retryable": False}})
+                    return
+                if self.path.startswith("/api/monitor/patrol"):
+                    self._json(404, {"schema_version": "1.0", "code": "INVALID_INPUT", "error": {"code": "INVALID_INPUT", "retryable": False}})
+                    return
+                self._json(404, {"schema_version": "1.0", "code": "INVALID_INPUT"})
+
+        srv = _ThreadingHTTPServer(("127.0.0.1", 0), PrePatrolHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # 1. Default mode: 404 patrol is explicitly UNVERIFIED (never PASS) and omitted URL checks are SKIP
+            out_json = io.StringIO()
+            with mock.patch.dict(os.environ, {"DOKITOOL_API_TOKEN": agent_tok}, clear=False):
+                with mock.patch.object(sys, "stdout", out_json):
+                    rc = cli.main([
+                        "verify-auth",
+                        "--api-base", f"http://127.0.0.1:{port}",
+                        "--expect-role", "agent",
+                    ])
+            self.assertEqual(rc, 0)
+            rep = json.loads(out_json.getvalue())
+            self.assertTrue(rep["passed"])
+            self.assertFalse(rep["verified"])
+            self.assertEqual(rep["summary"], {"pass": 2, "fail": 0, "unverified": 1, "skip": 2})
+            by_name = {c["name"]: c for c in rep["checks"]}
+            self.assertEqual(by_name["patrol_role_isolation"]["status"], "UNVERIFIED")
+            self.assertEqual(by_name["authorized_parse"]["status"], "SKIP")
+            self.assertEqual(by_name["forbidden_platform_scope"]["status"], "SKIP")
+
+            # 2. Text mode clearly displays [UNVERIFIED] and [SKIP] (never [PASS] for 404)
+            out_txt = io.StringIO()
+            with mock.patch.dict(os.environ, {"DOKITOOL_API_TOKEN": agent_tok}, clear=False):
+                with mock.patch.object(sys, "stdout", out_txt):
+                    rc_txt = cli.main([
+                        "verify-auth",
+                        "--api-base", f"http://127.0.0.1:{port}",
+                        "--expect-role", "agent",
+                        "--format", "text",
+                    ])
+            self.assertEqual(rc_txt, 0)
+            txt = out_txt.getvalue()
+            self.assertIn("[UNVERIFIED] patrol_role_isolation", txt)
+            self.assertNotIn("[PASS] patrol_role_isolation", txt)
+            self.assertIn("[SKIP] authorized_parse", txt)
+            self.assertIn("[SKIP] forbidden_platform_scope", txt)
+            self.assertNotIn(agent_tok, txt)
+
+            # 3. --require-patrol fails closed (exit 1, status=FAIL) when /api/monitor/patrol returns 404
+            out_req = io.StringIO()
+            with mock.patch.dict(os.environ, {"DOKITOOL_API_TOKEN": agent_tok}, clear=False):
+                with mock.patch.object(sys, "stdout", out_req):
+                    rc_req = cli.main([
+                        "verify-auth",
+                        "--api-base", f"http://127.0.0.1:{port}",
+                        "--expect-role", "agent",
+                        "--require-patrol",
+                    ])
+            self.assertEqual(rc_req, 1)
+            rep_req = json.loads(out_req.getvalue())
+            self.assertFalse(rep_req["passed"])
+            self.assertFalse(rep_req["verified"])
+            self.assertEqual(rep_req["summary"]["fail"], 1)
+            by_name_req = {c["name"]: c for c in rep_req["checks"]}
+            self.assertEqual(by_name_req["patrol_role_isolation"]["status"], "FAIL")
         finally:
             srv.shutdown()
             srv.server_close()

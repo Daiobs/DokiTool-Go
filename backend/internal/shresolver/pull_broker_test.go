@@ -276,6 +276,10 @@ func (r *delayedReader) Read(p []byte) (int, error) {
 
 func TestSlowResultTimeoutDoesNotPoisonKeepAliveClaim(t *testing.T) {
 	b := pullTestBroker(t)
+	if got := b.resultReadLimit(); got != 3*time.Second {
+		t.Fatalf("default resultReadLimit = %v, want 3s", got)
+	}
+	b.resultReadTimeout = 150 * time.Millisecond
 	srv := httptest.NewUnstartedServer(b)
 	srv.Config.ReadHeaderTimeout = 5 * time.Second
 	srv.Config.WriteTimeout = 50 * time.Second
@@ -297,14 +301,14 @@ func TestSlowResultTimeoutDoesNotPoisonKeepAliveClaim(t *testing.T) {
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr}
 
-	// 1. Send a result request whose body read exceeds the 3s read deadline,
+	// 1. Send a result request whose body read exceeds the read deadline,
 	//    then finishes sending the remaining bytes on the same connection.
 	first := []byte(`{"task_id":"`)
 	rest := []byte(`00000000000000000000000000000000","attempt_id":"00000000000000000000000000000000","result":null}`)
 	req1, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+ResultPath, &delayedReader{
 		first: first,
 		rest:  rest,
-		delay: 3200 * time.Millisecond,
+		delay: 240 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -358,7 +362,7 @@ func TestSlowResultTimeoutDoesNotPoisonKeepAliveClaim(t *testing.T) {
 		}
 		t.Fatalf("claim returned HTTP %d immediately in %v (dials=%d) instead of waiting for work",
 			early.res.StatusCode, early.elapsed, dials.Load())
-	case <-time.After(250 * time.Millisecond):
+	case <-time.After(120 * time.Millisecond):
 	}
 
 	// net/http ReadResponse strips Header["Connection"] and sets Response.Close = true when "Connection: close" is on the wire.
@@ -406,8 +410,8 @@ func TestSlowResultTimeoutDoesNotPoisonKeepAliveClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Connection #2 must remain reused (dials==2) and have no leftover 3s read deadline.
-	holdCtx, cancelHold := context.WithTimeout(t.Context(), 3400*time.Millisecond)
+	// Connection #2 must remain reused (dials==2) and have no leftover read deadline.
+	holdCtx, cancelHold := context.WithTimeout(t.Context(), 280*time.Millisecond)
 	defer cancelHold()
 	req4, err := http.NewRequestWithContext(holdCtx, http.MethodPost, srv.URL+ClaimPath, nil)
 	if err != nil {
@@ -429,6 +433,10 @@ func TestSlowResultTimeoutDoesNotPoisonKeepAliveClaim(t *testing.T) {
 
 func TestPullClaimCanceledContextClosesConnection(t *testing.T) {
 	b := pullTestBroker(t)
+	if PullWait != 15*time.Second || b.claimWait() != PullWait {
+		t.Fatalf("default claimWait = %v (PullWait=%v), want 15s", b.claimWait(), PullWait)
+	}
+	b.pullWait = 250 * time.Millisecond
 	canceledCtx, cancel := context.WithCancel(t.Context())
 	cancel()
 	rec := pullTestRequest(b, canceledCtx, ClaimPath, wireToken, nil)
@@ -475,7 +483,7 @@ func TestPullClaimCanceledContextClosesConnection(t *testing.T) {
 		t.Fatalf("claim on poisoned conn #1: status=%d Close=%v", res1.StatusCode, res1.Close)
 	}
 
-	// Next claim on the same single-connection client must dial conn #2, wait the normal 15s PullWait,
+	// Next claim on the same single-connection client must dial conn #2, wait the normal claimWait,
 	// return 204 without Connection: close, and keep conn #2 reusable.
 	start := time.Now()
 	req2, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+ClaimPath, nil)
@@ -486,11 +494,11 @@ func TestPullClaimCanceledContextClosesConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	res2.Body.Close()
-	if res2.StatusCode != http.StatusNoContent || res2.Close || elapsed < PullWait-500*time.Millisecond {
-		t.Fatalf("normal 15s claim timeout: status=%d Close=%v elapsed=%v", res2.StatusCode, res2.Close, elapsed)
+	if res2.StatusCode != http.StatusNoContent || res2.Close || elapsed < b.pullWait-60*time.Millisecond {
+		t.Fatalf("normal claimWait timeout: status=%d Close=%v elapsed=%v", res2.StatusCode, res2.Close, elapsed)
 	}
 
-	holdCtx, cancelHold := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	holdCtx, cancelHold := context.WithTimeout(t.Context(), 120*time.Millisecond)
 	defer cancelHold()
 	req3, _ := http.NewRequestWithContext(holdCtx, http.MethodPost, srv.URL+ClaimPath, nil)
 	req3.Header.Set("Authorization", "Bearer "+wireToken)

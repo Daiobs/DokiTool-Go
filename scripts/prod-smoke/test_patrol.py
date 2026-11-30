@@ -592,6 +592,136 @@ class PlatformPatrolTests(unittest.TestCase):
                 self.assertIn("does not exist", rep_grp["checks"]["output"]["note"])
                 self.assertNotIn(str(good_dir), out_grp)
 
+    def test_patrol_prunes_retired_platforms_not_in_samples_while_preserving_active_history(self) -> None:
+        clock = test_smoke.FakeClock()
+
+        def handler(sample_url: str, _rec: dict):
+            return 200, test_smoke.make_envelope("bilibili")
+
+        with tempfile.TemporaryDirectory() as td:
+            snap_path = Path(td) / "patrol-snapshot.json"
+            seed = {
+                "schema_version": "1.0",
+                "patrol_version": 1,
+                "generated_at_utc": "2026-11-29T08:00:00Z",
+                "target_host": "snap.dokitool.com",
+                "source": "patrol",
+                "summary": {"total": 3, "pass": 2, "warn": 0, "sample_stale": 0, "fail": 1, "skip": 0},
+                "platforms": [
+                    {
+                        "id": "douyin",
+                        "tier": "tier_a",
+                        "status": "PASS",
+                        "http_status": 200,
+                        "code": "OK",
+                        "latency_ms": 500,
+                        "last_verified_at": "2026-11-29T08:00:00Z",
+                        "last_ok_at": "2026-11-29T08:00:00Z",
+                        "consecutive_failures": 0,
+                        "source": "patrol",
+                        "note": "items=1",
+                    },
+                    {
+                        "id": "soundcloud",
+                        "tier": "tier_b",
+                        "status": "PASS",
+                        "http_status": 200,
+                        "code": "OK",
+                        "latency_ms": 800,
+                        "last_verified_at": "2026-11-29T08:00:00Z",
+                        "last_ok_at": "2026-11-29T08:00:00Z",
+                        "consecutive_failures": 0,
+                        "source": "patrol",
+                        "note": "items=1",
+                    },
+                    {
+                        "id": "reddit",
+                        "tier": "tier_b",
+                        "status": "FAIL",
+                        "http_status": 403,
+                        "code": "UPSTREAM_BLOCKED",
+                        "latency_ms": 1100,
+                        "last_verified_at": "2026-11-29T08:00:00Z",
+                        "last_ok_at": None,
+                        "consecutive_failures": 4,
+                        "source": "patrol",
+                        "note": "legacy strong-cookie sample",
+                    },
+                ],
+            }
+            snap_path.write_text(json.dumps(seed), encoding="utf-8")
+
+            with test_smoke.FakeDokiServer(clock) as srv:
+                srv.custom_parse_handler = handler
+                rc, out, err = self._run_cli(
+                    [
+                        "--base-url", srv.base_url,
+                        "--platforms", "bilibili",
+                        "--snapshot", str(snap_path),
+                        "--out", str(snap_path),
+                    ],
+                    clock=clock,
+                )
+            self.assertEqual(rc, 0, msg=err or out)
+            merged = json.loads(snap_path.read_text(encoding="utf-8"))
+            by_id = {p["id"]: p for p in merged["platforms"]}
+            self.assertNotIn("reddit", by_id)
+            self.assertIn("douyin", by_id)
+            self.assertIn("soundcloud", by_id)
+            self.assertIn("bilibili", by_id)
+            self.assertEqual(merged["summary"]["fail"], 0)
+            self.assertEqual(merged["summary"]["pass"], 3)
+
+            # Also verify --import-smoke skips retired platforms from historical smoke reports
+            old_smoke = Path(td) / "old-smoke.json"
+            old_smoke.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "generated_at_utc": "2026-11-29T09:00:00Z",
+                        "target_host": "snap.dokitool.com",
+                        "passed": False,
+                        "summary": {"total": 2, "pass": 1, "warn": 0, "sample_stale": 0, "fail": 1, "skip": 0},
+                        "checks": [
+                            {
+                                "id": "tier_b:dailymotion",
+                                "group": "tier_b_platforms",
+                                "status": "PASS",
+                                "http_status": 200,
+                                "code": "OK",
+                                "elapsed_ms": 420,
+                                "note": "items=1",
+                            },
+                            {
+                                "id": "tier_b:reddit",
+                                "group": "tier_b_platforms",
+                                "status": "FAIL",
+                                "http_status": 403,
+                                "code": "UPSTREAM_BLOCKED",
+                                "elapsed_ms": 950,
+                                "note": "legacy sample",
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc_imp, out_imp, err_imp = self._run_cli(
+                [
+                    "--import-smoke", str(old_smoke),
+                    "--source", "smoke",
+                    "--snapshot", str(snap_path),
+                    "--out", str(snap_path),
+                ],
+                clock=clock,
+            )
+            self.assertEqual(rc_imp, 0, msg=err_imp or out_imp)
+            imported = json.loads(snap_path.read_text(encoding="utf-8"))
+            imp_ids = {p["id"] for p in imported["platforms"]}
+            self.assertNotIn("reddit", imp_ids)
+            self.assertIn("dailymotion", imp_ids)
+            self.assertEqual(imported["summary"]["fail"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

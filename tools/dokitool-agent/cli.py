@@ -128,6 +128,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_auth.add_argument("--authorized-platform", help="Optional explicit platform ID for --authorized-url")
     p_auth.add_argument("--forbidden-url", help="Optional public share URL outside key platforms whitelist (expected HTTP 401 INVALID_INPUT)")
     p_auth.add_argument("--forbidden-platform", help="Optional explicit platform ID for --forbidden-url")
+    p_auth.add_argument(
+        "--require-patrol",
+        action="store_true",
+        help="Fail closed if /api/monitor/patrol returns HTTP 404 instead of marking it UNVERIFIED",
+    )
 
     p_mcp = sub.add_parser("mcp", help="Run JSON-RPC 2.0 stdio MCP server (read-only by default)", allow_abbrev=False)
     p_mcp.add_argument(
@@ -268,6 +273,7 @@ def run_verify_auth(
     authorized_platform: str | None = None,
     forbidden_url: str | None = None,
     forbidden_platform: str | None = None,
+    require_patrol: bool = False,
 ) -> dict[str, Any]:
     """Execute zero-plaintext least-privilege Bearer key verification matrix."""
     if not client.has_token:
@@ -279,10 +285,12 @@ def run_verify_auth(
 
     # 1. Catalog access (/api/platforms -> 200 OK)
     cat_res = client.probe_endpoint(f"/api/platforms?schema_version={SCHEMA_VERSION}")
+    cat_ok = cat_res["http_status"] == 200 and cat_res["code"] == "OK"
     checks.append({
         "name": "catalog_access",
         "expected": "HTTP 200 OK",
-        "passed": cat_res["http_status"] == 200 and cat_res["code"] == "OK",
+        "status": "PASS" if cat_ok else "FAIL",
+        "passed": cat_ok,
         **cat_res,
     })
 
@@ -301,86 +309,156 @@ def run_verify_auth(
     checks.append({
         "name": "stats_role_isolation",
         "expected": stats_expected,
+        "status": "PASS" if stats_ok else "FAIL",
         "passed": stats_ok,
         **stats_res,
     })
 
-    # 3. /api/monitor/patrol role isolation (404 acceptable on older backends without patrol endpoint)
+    # 3. /api/monitor/patrol role isolation (explicitly distinguish 404 UNVERIFIED vs PASS, or FAIL under --require-patrol)
     patrol_res = client.probe_endpoint(f"/api/monitor/patrol?schema_version={SCHEMA_VERSION}")
     if expect_role == "owner":
-        patrol_ok = (
-            (patrol_res["http_status"] == 200 and patrol_res["code"] == "OK")
-            or patrol_res["http_status"] == 404
+        patrol_verified = patrol_res["http_status"] == 200 and patrol_res["code"] == "OK"
+        patrol_expected = (
+            "HTTP 200 OK" if require_patrol else "HTTP 200 OK (404 reported as UNVERIFIED on pre-patrol backend)"
         )
-        patrol_expected = "HTTP 200 OK (or 404 on pre-patrol backend)"
     else:
-        patrol_ok = (
-            (
-                patrol_res["http_status"] == 401
-                and patrol_res["code"] == "INVALID_INPUT"
-                and patrol_res["retryable"] is False
-            )
-            or patrol_res["http_status"] == 404
+        patrol_verified = (
+            patrol_res["http_status"] == 401
+            and patrol_res["code"] == "INVALID_INPUT"
+            and patrol_res["retryable"] is False
         )
-        patrol_expected = "HTTP 401 INVALID_INPUT (or 404 on pre-patrol backend)"
-    checks.append({
+        patrol_expected = (
+            "HTTP 401 INVALID_INPUT"
+            if require_patrol
+            else "HTTP 401 INVALID_INPUT (404 reported as UNVERIFIED on pre-patrol backend)"
+        )
+    patrol_note = ""
+    if patrol_verified:
+        patrol_status = "PASS"
+        patrol_ok = True
+    elif patrol_res["http_status"] == 404:
+        if require_patrol:
+            patrol_status = "FAIL"
+            patrol_ok = False
+            patrol_note = "endpoint returned HTTP 404 while --require-patrol is enabled"
+        else:
+            patrol_status = "UNVERIFIED"
+            patrol_ok = True
+            patrol_note = "endpoint returned HTTP 404 (pre-patrol backend or unrouted); pass --require-patrol to fail closed"
+    else:
+        patrol_status = "FAIL"
+        patrol_ok = False
+    patrol_entry: dict[str, Any] = {
         "name": "patrol_role_isolation",
         "expected": patrol_expected,
+        "status": patrol_status,
         "passed": patrol_ok,
         **patrol_res,
-    })
+    }
+    if patrol_note:
+        patrol_entry["note"] = patrol_note
+    checks.append(patrol_entry)
 
-    # 4. Optional authorized platform parse check
+    # 4. Optional authorized platform parse check (explicit SKIP when omitted)
     if authorized_url and authorized_url.strip():
         params: dict[str, str] = {"schema_version": SCHEMA_VERSION, "url": authorized_url.strip()}
         if authorized_platform and authorized_platform.strip():
             params["platform"] = authorized_platform.strip()
         auth_res = client.probe_endpoint(f"/api/parse?{urllib.parse.urlencode(params)}")
+        auth_ok = auth_res["http_status"] == 200 and auth_res["code"] == "OK"
         checks.append({
             "name": "authorized_parse",
             "expected": "HTTP 200 OK",
-            "passed": auth_res["http_status"] == 200 and auth_res["code"] == "OK",
+            "status": "PASS" if auth_ok else "FAIL",
+            "passed": auth_ok,
             **auth_res,
         })
+    else:
+        checks.append({
+            "name": "authorized_parse",
+            "expected": "HTTP 200 OK",
+            "status": "SKIP",
+            "passed": True,
+            "http_status": None,
+            "code": "SKIPPED",
+            "retryable": None,
+            "latency_ms": 0,
+            "note": "not tested (--authorized-url not provided)",
+        })
 
-    # 5. Optional forbidden platform scope check
+    # 5. Optional forbidden platform scope check (explicit SKIP when omitted)
     if forbidden_url and forbidden_url.strip():
         params = {"schema_version": SCHEMA_VERSION, "url": forbidden_url.strip()}
         if forbidden_platform and forbidden_platform.strip():
             params["platform"] = forbidden_platform.strip()
         forb_res = client.probe_endpoint(f"/api/parse?{urllib.parse.urlencode(params)}")
+        forb_ok = (
+            forb_res["http_status"] == 401
+            and forb_res["code"] == "INVALID_INPUT"
+            and forb_res["retryable"] is False
+        )
         checks.append({
             "name": "forbidden_platform_scope",
             "expected": "HTTP 401 INVALID_INPUT (platform allowlist enforced)",
-            "passed": (
-                forb_res["http_status"] == 401
-                and forb_res["code"] == "INVALID_INPUT"
-                and forb_res["retryable"] is False
-            ),
+            "status": "PASS" if forb_ok else "FAIL",
+            "passed": forb_ok,
             **forb_res,
         })
+    else:
+        checks.append({
+            "name": "forbidden_platform_scope",
+            "expected": "HTTP 401 INVALID_INPUT (platform allowlist enforced)",
+            "status": "SKIP",
+            "passed": True,
+            "http_status": None,
+            "code": "SKIPPED",
+            "retryable": None,
+            "latency_ms": 0,
+            "note": "not tested (--forbidden-url not provided)",
+        })
 
+    summary = {
+        "pass": sum(1 for c in checks if c["status"] == "PASS"),
+        "fail": sum(1 for c in checks if c["status"] == "FAIL"),
+        "unverified": sum(1 for c in checks if c["status"] == "UNVERIFIED"),
+        "skip": sum(1 for c in checks if c["status"] == "SKIP"),
+    }
+    passed = all(chk["passed"] for chk in checks)
     return {
         "api_host": api_host,
         "expected_role": expect_role,
         "token_configured": True,
-        "passed": all(chk["passed"] for chk in checks),
+        "passed": passed,
+        "verified": passed and summary["unverified"] == 0 and summary["skip"] == 0,
+        "summary": summary,
         "checks": checks,
     }
 
 
 def _render_verify_auth_text(report: dict[str, Any]) -> str:
+    summary = report.get("summary") or {}
     lines = [
         f"api_host: {report['api_host']}",
         f"expected_role: {report['expected_role']}",
-        f"passed: {report['passed']}",
+        (
+            f"passed: {report['passed']} | verified: {report.get('verified', False)} "
+            f"(pass={summary.get('pass', 0)}, fail={summary.get('fail', 0)}, "
+            f"unverified={summary.get('unverified', 0)}, skip={summary.get('skip', 0)})"
+        ),
     ]
     for chk in report["checks"]:
-        mark = "PASS" if chk["passed"] else "FAIL"
-        lines.append(
+        mark = str(chk.get("status") or ("PASS" if chk["passed"] else "FAIL"))
+        if mark == "SKIP":
+            note = chk.get("note") or "skipped"
+            lines.append(f"- [SKIP] {chk['name']}: {note}")
+            continue
+        detail = (
             f"- [{mark}] {chk['name']}: HTTP {chk['http_status']} {chk['code']} "
             f"({chk['latency_ms']} ms) | expected: {chk['expected']}"
         )
+        if chk.get("note"):
+            detail += f" | note: {chk['note']}"
+        lines.append(detail)
     return "\n".join(lines) + "\n"
 
 
@@ -392,6 +470,7 @@ def _cmd_verify_auth(client: DokiToolClient, args: argparse.Namespace) -> int:
         authorized_platform=args.authorized_platform,
         forbidden_url=args.forbidden_url,
         forbidden_platform=args.forbidden_platform,
+        require_patrol=bool(getattr(args, "require_patrol", False)),
     )
     _emit_output(report, args.format, _render_verify_auth_text)
     return 0 if report["passed"] else 1

@@ -97,7 +97,7 @@ flowchart TB
 | `instagram` | 可选 / `slow` | 3 级引擎：`yt-dlp` + 零 Cookie 原生 Embed（非 Reel 并发补图集）+ 零 Cookie 原生 GraphQL | 零 Cookie | `*.cdninstagram.com` / `*.fbcdn.net`（含 DASH `mux`） | Stories 与私密帖返回 `UPSTREAM_BLOCKED` |
 | `facebook` | 可选 / `slow` | `ytgeneric` 表驱动（`facebook` / `facebook:reel`） | 零 Cookie；仅 `www.facebook.com` | `*.fbcdn.net` MP4 | `fb.watch` 提示浏览器展开 |
 | `tumblr` | 可选 / `slow` | `ytgeneric` 表驱动（`Tumblr`，单帖 `<= 4` 视频） | 零 Cookie | `*.media.tumblr.com` MP4 | 仅公开视频帖 |
-| **Tier-2（`ytdlp_generic`）** | 可选 / `generic_slow` | `generic_named.go`：`--use-extractors default,-generic,-<core16>...`；仅 `GET /api/parse` 且 `platform=all`/省略，并发 `2`，缓存 `<= 60s`，不进 `/api/platforms` | 零 Cookie；公网 DNS 防 SSRF；禁 `--impersonate`；仅音视频 | 非白名单 `direct_file` 交原生 `chrome.downloads`；非白名单 HLS/合流/ZIP 拒代理给外链 | 非对外 SLA；代表样本 `vimeo`/`reddit`/`soundcloud`；严格排除全部 16 核心平台及子提取器 |
+| **Tier-2（`ytdlp_generic`）** | 可选 / `generic_slow` | `generic_named.go`：`--use-extractors default,-generic,-<core16>...`；仅 `GET /api/parse` 且 `platform=all`/省略，并发 `2`，缓存 `<= 60s`，不进 `/api/platforms` | 零 Cookie；公网 DNS 防 SSRF；禁 `--impersonate`；仅音视频 | 非白名单 `direct_file` 交原生 `chrome.downloads`；非白名单 HLS/合流/ZIP 拒代理给外链 | 非对外 SLA；代表哨兵样本 `dailymotion`/`vimeo`/`soundcloud`；严格排除全部 16 核心平台及子提取器 |
 
 ---
 

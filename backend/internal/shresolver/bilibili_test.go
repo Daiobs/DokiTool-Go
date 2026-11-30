@@ -930,7 +930,7 @@ func TestBilibiliValidatorConcurrentDNSCacheExpiryEvictionAndSlowHostIsolation(t
 		c.WithLookupNetIP(func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
 			calls.Add(1)
 			select {
-			case <-time.After(300 * time.Millisecond):
+			case <-time.After(60 * time.Millisecond):
 				return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -949,8 +949,8 @@ func TestBilibiliValidatorConcurrentDNSCacheExpiryEvictionAndSlowHostIsolation(t
 		if calls.Load() != 6 {
 			t.Fatalf("expected 6 DNS lookups, got %d", calls.Load())
 		}
-		if elapsed >= 900*time.Millisecond {
-			t.Fatalf("concurrent 6-host DNS validation took %v, want < 900ms (serial would be ~1800ms)", elapsed)
+		if elapsed >= 240*time.Millisecond {
+			t.Fatalf("concurrent 6-host DNS validation took %v, want < 240ms (serial would be ~360ms)", elapsed)
 		}
 	})
 
@@ -1032,11 +1032,15 @@ func TestBilibiliValidatorConcurrentDNSCacheExpiryEvictionAndSlowHostIsolation(t
 		if err != nil {
 			t.Fatal(err)
 		}
+		if got := c.perHostLookupLimit(); got != defaultValidatorHostLookupLimit {
+			t.Fatalf("default perHostLookupLimit = %v, want %v", got, defaultValidatorHostLookupLimit)
+		}
+		c.hostLookupLimit = 120 * time.Millisecond
 		c.WithClock(func() time.Time { return baseTime })
 		c.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
-			delay := 50 * time.Millisecond
+			delay := 15 * time.Millisecond
 			if host == "upos-sz-mirror08h.bilivideo.com" {
-				delay = 2 * time.Second
+				delay = 500 * time.Millisecond
 			}
 			select {
 			case <-time.After(delay):
@@ -1046,7 +1050,7 @@ func TestBilibiliValidatorConcurrentDNSCacheExpiryEvictionAndSlowHostIsolation(t
 			}
 		})
 
-		parentCtx, cancel := context.WithTimeout(t.Context(), BilibiliTimeout)
+		parentCtx, cancel := context.WithTimeout(t.Context(), 450*time.Millisecond)
 		defer cancel()
 		got, err := c.validateBilibiliResponse(parentCtx, biliTestBVID, biliTestCID, payload)
 		if err != nil {
