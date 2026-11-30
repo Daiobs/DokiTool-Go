@@ -4,12 +4,14 @@ Zero third-party dependencies (Python 3.9+ standard library only).
 """
 from __future__ import annotations
 
+from collections import OrderedDict, deque
 import http.client
 import ipaddress
 import os
 from pathlib import Path
 import socket
 import ssl
+import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 import urllib.error
@@ -19,7 +21,22 @@ import urllib.request
 from security import (
     FetchResponse, HTTPStatusError, MAX_ERROR_BODY_BYTES, MAX_MEDIA_BYTES, MAX_REDIRECTS,
     STANDARD_HTTP_PORTS, STREAM_CHUNK_BYTES, SecurityError, SizeLimitExceededError,
-    build_media_headers, is_loopback_host, resolve_jailed_path, validate_and_resolve_remote_url,
+    build_media_headers, is_loopback_host, is_public_ip, resolve_jailed_path,
+    validate_and_resolve_remote_url,
+)
+
+_POOL_MAX_IDLE_TOTAL = 32
+_POOL_MAX_IDLE_PER_KEY = 8
+_POOL_IDLE_TTL_SECONDS = 30.0
+_DNS_CACHE_TTL_SECONDS = 20.0
+_DNS_CACHE_MAX_ENTRIES = 128
+_STALE_KEEPALIVE_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    ConnectionResetError,
+    BrokenPipeError,
 )
 
 
@@ -48,6 +65,7 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
 
     def __init__(self, host: str, *args: Any, pinned_ips: Sequence[str] = (), **kwargs: Any) -> None:
         self._pinned_ips = tuple(pinned_ips)
+        self.connected_ip: str | None = None
         super().__init__(host, *args, **kwargs)
 
     def connect(self) -> None:
@@ -58,6 +76,7 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
         for ip in self._pinned_ips:
             try:
                 self.sock = _connect_pinned_ip(ip, self.port, self.timeout, self.source_address)
+                self.connected_ip = ip
                 if self._tunnel_host:
                     self._tunnel()
                 return
@@ -71,6 +90,7 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
     def __init__(self, host: str, *args: Any, pinned_ips: Sequence[str] = (), **kwargs: Any) -> None:
         self._pinned_ips = tuple(pinned_ips)
+        self.connected_ip: str | None = None
         super().__init__(host, *args, **kwargs)
 
     def connect(self) -> None:
@@ -87,6 +107,7 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
                     self._tunnel()
                 server_hostname = self._tunnel_host or self.host
                 self.sock = self._context.wrap_socket(sock, server_hostname=server_hostname)
+                self.connected_ip = ip
                 return
             except OSError as exc:
                 if sock is not None:
@@ -135,10 +156,15 @@ def has_env_proxy_for(scheme: str, host: str, port: int | None = None) -> bool:
     return not urllib.request.proxy_bypass_environment(hostport)
 
 
-def build_safe_opener(*, bypass_proxy: bool, pinned_ips: Sequence[str] = ()) -> urllib.request.OpenerDirector:
+def build_safe_opener(
+    *,
+    bypass_proxy: bool,
+    pinned_ips: Sequence[str] = (),
+    ssl_context: ssl.SSLContext | None = None,
+) -> urllib.request.OpenerDirector:
     """Build OpenerDirector with NO cookies, NO auto-redirects, NO file/ftp handlers, NO OS proxies."""
     opener = urllib.request.OpenerDirector()
-    ctx = ssl.create_default_context()
+    ctx = ssl_context if ssl_context is not None else ssl.create_default_context()
     use_pin = bypass_proxy and bool(pinned_ips)
     proxy_map = {} if bypass_proxy else _get_env_proxies()
     handlers = (
@@ -151,6 +177,178 @@ def build_safe_opener(*, bypass_proxy: bool, pinned_ips: Sequence[str] = ()) -> 
     for handler in handlers:
         opener.add_handler(handler)
     return opener
+
+
+class _PinnedConnectionPool:
+    """Bounded thread-safe HTTP/1.1 Keep-Alive pool keyed by (scheme, host, port, pinned_ip)."""
+
+    def __init__(
+        self,
+        *,
+        max_idle_total: int = _POOL_MAX_IDLE_TOTAL,
+        max_idle_per_key: int = _POOL_MAX_IDLE_PER_KEY,
+        idle_ttl: float = _POOL_IDLE_TTL_SECONDS,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._max_idle_total = max(1, int(max_idle_total))
+        self._max_idle_per_key = max(1, int(max_idle_per_key))
+        self._idle_ttl = max(1.0, float(idle_ttl))
+        self._idle: dict[tuple[str, str, int, str], deque[tuple[http.client.HTTPConnection, float]]] = {}
+        self._total_idle = 0
+        self._closed = False
+
+    def _evict_expired_locked(self, now: float) -> list[http.client.HTTPConnection]:
+        to_close: list[http.client.HTTPConnection] = []
+        empty_keys: list[tuple[str, str, int, str]] = []
+        for key, dq in self._idle.items():
+            while dq and (now - dq[0][1]) >= self._idle_ttl:
+                conn, _ = dq.popleft()
+                self._total_idle -= 1
+                to_close.append(conn)
+            if not dq:
+                empty_keys.append(key)
+        for key in empty_keys:
+            del self._idle[key]
+        return to_close
+
+    def borrow(
+        self, scheme: str, host: str, port: int, pinned_ips: Sequence[str]
+    ) -> tuple[http.client.HTTPConnection, str] | None:
+        now = time.monotonic()
+        stale: list[http.client.HTTPConnection] = []
+        chosen: tuple[http.client.HTTPConnection, str] | None = None
+        with self._lock:
+            if self._closed:
+                return None
+            stale.extend(self._evict_expired_locked(now))
+            for ip in pinned_ips:
+                key = (scheme, host, port, ip)
+                dq = self._idle.get(key)
+                while dq:
+                    conn, ts = dq.pop()  # LIFO keeps hottest keep-alive socket warm
+                    self._total_idle -= 1
+                    if not dq:
+                        del self._idle[key]
+                    if (now - ts) < self._idle_ttl and conn.sock is not None:
+                        chosen = (conn, ip)
+                        break
+                    stale.append(conn)
+                if chosen is not None:
+                    break
+        for conn in stale:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        return chosen
+
+    def release(self, key: tuple[str, str, int, str], conn: http.client.HTTPConnection) -> None:
+        now = time.monotonic()
+        to_close: list[http.client.HTTPConnection] = []
+        with self._lock:
+            if self._closed or conn.sock is None:
+                to_close.append(conn)
+            else:
+                to_close.extend(self._evict_expired_locked(now))
+                dq = self._idle.setdefault(key, deque())
+                if len(dq) >= self._max_idle_per_key:
+                    old_conn, _ = dq.popleft()
+                    self._total_idle -= 1
+                    to_close.append(old_conn)
+                while self._total_idle >= self._max_idle_total and self._idle:
+                    oldest_key: tuple[str, str, int, str] | None = None
+                    oldest_ts = float("inf")
+                    for k, q in self._idle.items():
+                        if q and q[0][1] < oldest_ts:
+                            oldest_ts = q[0][1]
+                            oldest_key = k
+                    if oldest_key is None:
+                        break
+                    old_conn, _ = self._idle[oldest_key].popleft()
+                    self._total_idle -= 1
+                    if not self._idle[oldest_key]:
+                        del self._idle[oldest_key]
+                    to_close.append(old_conn)
+                dq.append((conn, now))
+                self._total_idle += 1
+        for c in to_close:
+            try:
+                c.close()
+            except OSError:
+                pass
+
+    def close_all(self) -> None:
+        to_close: list[http.client.HTTPConnection] = []
+        with self._lock:
+            self._closed = True
+            for dq in self._idle.values():
+                for conn, _ in dq:
+                    to_close.append(conn)
+            self._idle.clear()
+            self._total_idle = 0
+        for conn in to_close:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+class _PooledHTTPResponse:
+    """Thin HTTPResponse adapter returning cleanly finished keep-alive sockets to _PinnedConnectionPool."""
+
+    def __init__(
+        self,
+        raw_resp: http.client.HTTPResponse,
+        conn: http.client.HTTPConnection,
+        pool: _PinnedConnectionPool,
+        pool_key: tuple[str, str, int, str],
+    ) -> None:
+        self._resp = raw_resp
+        self._conn = conn
+        self._pool = pool
+        self._pool_key = pool_key
+        self._closed = False
+        self._errored = False
+        self.status = raw_resp.status
+        self.headers = raw_resp.headers
+        self.fp = getattr(raw_resp, "fp", None)
+        self.sock = getattr(conn, "sock", None)
+
+    def read(self, amt: int | None = None) -> bytes:
+        try:
+            return self._resp.read(amt)
+        except Exception:
+            self._errored = True
+            raise
+
+    def read1(self, n: int = -1) -> bytes:
+        try:
+            return self._resp.read1(n)
+        except Exception:
+            self._errored = True
+            raise
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        reusable = (
+            not self._errored
+            and not getattr(self._resp, "will_close", True)
+            and self._resp.isclosed()
+            and self._conn.sock is not None
+        )
+        try:
+            self._resp.close()
+        except Exception:
+            reusable = False
+        if reusable:
+            self._pool.release(self._pool_key, self._conn)
+        else:
+            try:
+                self._conn.close()
+            except OSError:
+                pass
 
 
 class SafeRedirectHandler:
@@ -259,6 +457,32 @@ class SafeHTTPFetcher:
         self._allowed_media_ports = allowed_media_ports
         self._allowed_loopback_origin = allowed_loopback_origin
         self._redirects = SafeRedirectHandler(max_redirects=max_redirects)
+        self._ssl_lock = threading.Lock()
+        self._ssl_context: ssl.SSLContext | None = None
+        self._pool = _PinnedConnectionPool()
+        self._dns_lock = threading.Lock()
+        self._dns_cache: OrderedDict[tuple[str, int], tuple[tuple[str, ...], float]] = OrderedDict()
+
+    def close(self) -> None:
+        """Close all idle keep-alive sockets held by this fetcher."""
+        self._pool.close_all()
+
+    def _get_ssl_context(self) -> ssl.SSLContext:
+        ctx = self._ssl_context
+        if ctx is not None:
+            return ctx
+        with self._ssl_lock:
+            if self._ssl_context is None:
+                self._ssl_context = ssl.create_default_context()
+            return self._ssl_context
+
+    def _invalidate_dns_host(self, host: str) -> None:
+        norm = (host or "").lower().rstrip(".")
+        if not norm:
+            return
+        with self._dns_lock:
+            for k in [k for k in self._dns_cache if k[0] == norm]:
+                del self._dns_cache[k]
 
     def _validate_hop(
         self, url: str, *, allow_loopback: bool, media_mode: bool,
@@ -267,6 +491,44 @@ class SafeHTTPFetcher:
         if self._url_validator is None:
             use_std_ports = media_mode if enforce_standard_ports is None else enforce_standard_ports
             ports = self._allowed_media_ports if use_std_ports else None
+            # Only use short-lived public-IP DNS cache when default system resolver is active.
+            if self._resolver is None:
+                parsed_no_dns, literal_ips = validate_and_resolve_remote_url(
+                    url, allow_loopback=allow_loopback, resolve_dns=False,
+                    resolver=None, allowed_ports=ports,
+                    allowed_loopback_origin=self._allowed_loopback_origin,
+                )
+                host = (parsed_no_dns.hostname or "").lower().rstrip(".")
+                eff_port = parsed_no_dns.port or (443 if parsed_no_dns.scheme.lower() == "https" else 80)
+                if literal_ips and not is_loopback_host(host):
+                    return parsed_no_dns, literal_ips
+                if not is_loopback_host(host):
+                    cache_key = (host, eff_port)
+                    now = time.monotonic()
+                    with self._dns_lock:
+                        cached = self._dns_cache.get(cache_key)
+                        if cached is not None:
+                            ips, exp = cached
+                            if now < exp:
+                                self._dns_cache.move_to_end(cache_key)
+                                valid_ips = tuple(
+                                    ip for ip in ips if is_public_ip(ipaddress.ip_address(ip))
+                                )
+                                if valid_ips and len(valid_ips) == len(ips):
+                                    return parsed_no_dns, valid_ips
+                            del self._dns_cache[cache_key]
+                    parsed, resolved_ips = validate_and_resolve_remote_url(
+                        url, allow_loopback=allow_loopback, resolve_dns=True,
+                        resolver=None, allowed_ports=ports,
+                        allowed_loopback_origin=self._allowed_loopback_origin,
+                    )
+                    if resolved_ips and all(is_public_ip(ipaddress.ip_address(ip)) for ip in resolved_ips):
+                        with self._dns_lock:
+                            self._dns_cache[cache_key] = (resolved_ips, time.monotonic() + _DNS_CACHE_TTL_SECONDS)
+                            self._dns_cache.move_to_end(cache_key)
+                            while len(self._dns_cache) > _DNS_CACHE_MAX_ENTRIES:
+                                self._dns_cache.popitem(last=False)
+                    return parsed, resolved_ips
             return validate_and_resolve_remote_url(
                 url, allow_loopback=allow_loopback, resolve_dns=True,
                 resolver=self._resolver, allowed_ports=ports,
@@ -274,6 +536,83 @@ class SafeHTTPFetcher:
             )
         res = self._url_validator(url, allow_loopback=allow_loopback, resolve_dns=True, resolver=self._resolver)
         return (res[0], tuple(res[1])) if (isinstance(res, tuple) and len(res) == 2) else (res, ())
+
+    def _open_direct_pooled(
+        self,
+        parsed: urllib.parse.SplitResult,
+        pinned_ips: tuple[str, ...],
+        req_headers: Mapping[str, str],
+        hop_timeout: float,
+    ) -> _PooledHTTPResponse:
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port or (443 if scheme == "https" else 80)
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+
+        send_headers = {k: v for k, v in req_headers.items() if k.lower() != "connection"}
+        send_headers["Connection"] = "keep-alive"
+
+        for attempt in range(2):
+            borrowed = self._pool.borrow(scheme, host, port, pinned_ips) if attempt == 0 else None
+            reused = borrowed is not None
+            if borrowed is not None:
+                conn, connected_ip = borrowed
+                conn.timeout = hop_timeout
+                if conn.sock is not None:
+                    try:
+                        conn.sock.settimeout(hop_timeout)
+                    except OSError:
+                        pass
+            else:
+                if scheme == "https":
+                    conn = _PinnedHTTPSConnection(
+                        host, port, timeout=hop_timeout,
+                        context=self._get_ssl_context(), pinned_ips=pinned_ips,
+                    )
+                else:
+                    conn = _PinnedHTTPConnection(
+                        host, port, timeout=hop_timeout, pinned_ips=pinned_ips,
+                    )
+                connected_ip = ""
+
+            try:
+                conn.request("GET", target, headers=send_headers)
+                raw_resp = conn.getresponse()
+                effective_ip = connected_ip or getattr(conn, "connected_ip", None) or (pinned_ips[0] if pinned_ips else "")
+                pool_key = (scheme, host, port, effective_ip)
+                return _PooledHTTPResponse(raw_resp, conn, self._pool, pool_key)
+            except _STALE_KEEPALIVE_ERRORS as exc:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                if reused and attempt == 0:
+                    continue
+                raise urllib.error.URLError(exc) from exc
+            except http.client.HTTPException as exc:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                raise urllib.error.URLError(exc) from exc
+            except (socket.timeout, TimeoutError):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                raise
+            except OSError as exc:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                if reused and attempt == 0:
+                    continue
+                self._invalidate_dns_host(host)
+                raise urllib.error.URLError(exc) from exc
+        raise urllib.error.URLError(f"Failed to complete pooled HTTP request to {host}")
 
     def _open_with_redirects(
         self, url: str, *, headers: Mapping[str, str] | None = None,
@@ -308,8 +647,68 @@ class SafeHTTPFetcher:
             host = (parsed.hostname or "").lower().rstrip(".")
             use_proxy = (not self.no_proxy) and (not is_loopback_host(host)) and has_env_proxy_for(curr_scheme, host, parsed.port)
             bypass = not use_proxy
-            opener = self._opener_factory(bypass) if self._opener_factory is not None else build_safe_opener(bypass_proxy=bypass, pinned_ips=pinned_ips if bypass else ())
             hop_timeout = _remaining_timeout(req_timeout, deadline)
+            if self._opener_factory is None and bypass and pinned_ips:
+                try:
+                    resp = self._open_direct_pooled(parsed, pinned_ips, req_headers, hop_timeout)
+                except (socket.timeout, TimeoutError) as exc:
+                    raise TimeoutError("HTTP request exceeded total time budget") from exc
+                except urllib.error.URLError as exc:
+                    if isinstance(exc.reason, (socket.timeout, TimeoutError)) or (
+                        deadline is not None and time.monotonic() >= deadline
+                    ):
+                        raise TimeoutError("HTTP request exceeded total time budget") from exc
+                    raise
+                if deadline is not None and time.monotonic() >= deadline:
+                    resp.close()
+                    raise TimeoutError("HTTP request exceeded total time budget")
+                status = int(getattr(resp, "status", 200))
+                hdrs = _lower_headers(getattr(resp, "headers", None))
+                if status in (301, 302, 303, 307, 308):
+                    cl_raw = hdrs.get("content-length", "").strip()
+                    if cl_raw.isdigit() and int(cl_raw) <= 4096:
+                        try:
+                            resp.read(int(cl_raw) + 1)
+                        except Exception:
+                            pass
+                    resp.close()
+                    current = self._redirects.resolve_next_url(
+                        current, status, hdrs, hops=hops, allow_redirects=allow_redirects
+                    )
+                    hops += 1
+                    continue
+                if status >= 400:
+                    err_chunks: list[bytes] = []
+                    try:
+                        _stream_bounded(
+                            resp, MAX_ERROR_BODY_BYTES, err_chunks.append,
+                            deadline=deadline, req_timeout=req_timeout,
+                        )
+                    except SizeLimitExceededError:
+                        pass
+                    except (TimeoutError, socket.timeout) as to_exc:
+                        raise TimeoutError("HTTP request exceeded total time budget") from to_exc
+                    except Exception:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise TimeoutError("HTTP request exceeded total time budget") from None
+                        err_chunks.clear()
+                    finally:
+                        resp.close()
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("HTTP request exceeded total time budget")
+                    err_body = b"".join(err_chunks)[:MAX_ERROR_BODY_BYTES]
+                    raise HTTPStatusError(status, current, hdrs, err_body)
+                return resp, current
+
+            opener = (
+                self._opener_factory(bypass)
+                if self._opener_factory is not None
+                else build_safe_opener(
+                    bypass_proxy=bypass,
+                    pinned_ips=pinned_ips if bypass else (),
+                    ssl_context=self._get_ssl_context() if curr_scheme == "https" else None,
+                )
+            )
             try:
                 resp = opener.open(urllib.request.Request(current, headers=req_headers, method="GET"), timeout=hop_timeout)
                 if deadline is not None and time.monotonic() >= deadline:

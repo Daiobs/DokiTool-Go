@@ -357,6 +357,8 @@ def download_url_chunked_or_stream(
     min_split_bytes: int = DEFAULT_MIN_SPLIT_BYTES,
     resume: bool = False,
     record_path: Path | None = None,
+    keep_completed_record: bool = False,
+    known_size_bytes: int | None = None,
     headers: Mapping[str, str] | None = None,
     timeout: float | None = None,
     deadline: float | None = None,
@@ -371,7 +373,13 @@ def download_url_chunked_or_stream(
     clamped_conns = max(1, min(MAX_CONNECTIONS, int(connections)))
     req_timeout = fetcher.timeout if timeout is None else timeout
 
-    if clamped_conns <= 1 and not resume:
+    if not resume and (
+        clamped_conns <= 1
+        or (
+            type(known_size_bytes) is int
+            and 0 < known_size_bytes < min_chunked_bytes
+        )
+    ):
         written, hdrs, final_url = fetcher.download_to_file(
             url, safe_part, output_dir, max_bytes=max_bytes, headers=headers,
             timeout=req_timeout, deadline=deadline,
@@ -440,7 +448,7 @@ def download_url_chunked_or_stream(
 
     if total_size < min_chunked_bytes and not resume:
         written, hdrs, final_url = fetcher.download_to_file(
-            url, safe_part, output_dir, max_bytes=max_bytes, headers=headers,
+            final_url, safe_part, output_dir, max_bytes=max_bytes, headers=headers,
             timeout=req_timeout, deadline=deadline,
         )
         return written, hdrs, final_url, {"mode": "stream", "connections": 1, "resumed_bytes": 0}
@@ -512,7 +520,12 @@ def download_url_chunked_or_stream(
             nonlocal last_record_flush
             if safe_rec is None:
                 return
-            with record_lock:
+            if not force and (time.monotonic() - last_record_flush) < 2.0:
+                return
+            acquired = record_lock.acquire(blocking=force)
+            if not acquired:
+                return
+            try:
                 with lock:
                     now = time.monotonic()
                     snap = _snapshot_completed_locked()
@@ -532,6 +545,8 @@ def download_url_chunked_or_stream(
                     total_size=total_size, etag=etag, last_modified=last_modified,
                     completed=snap, ranges_sha256=digest,
                 )
+            finally:
+                record_lock.release()
 
         def _claim_or_steal_task() -> _RangeTask | None:
             nonlocal splits_done
@@ -710,7 +725,8 @@ def download_url_chunked_or_stream(
             raise IOError("Chunked transfer ended with incomplete byte ranges")
 
         os.fsync(fd)
-        _maybe_flush_record(True)
+        if keep_completed_record:
+            _maybe_flush_record(True)
         return total_size, probe_hdrs, final_url, {
             "mode": "chunked",
             "connections": pool_size,

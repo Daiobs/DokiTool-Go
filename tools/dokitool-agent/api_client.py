@@ -4,9 +4,12 @@ Zero third-party dependencies (Python 3.9+ standard library only).
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+import copy
 import json
 import random
 import re
+import threading
 import time
 from typing import Any, Callable
 import urllib.error
@@ -272,6 +275,8 @@ class DokiToolClient:
         no_proxy: bool = False,
         sleep_fn: Callable[[float], None] = time.sleep,
         fetcher: SafeHTTPFetcher | None = None,
+        parse_cache_ttl: float = 0.0,
+        parse_cache_max_entries: int = 32,
     ) -> None:
         self.api_base = validate_api_base(api_base)
         self._token = validate_token(token) if token is not None else load_api_token(required=False)
@@ -280,6 +285,24 @@ class DokiToolClient:
         self.no_proxy = bool(no_proxy)
         self._sleep = sleep_fn
         self.fetcher = fetcher or SafeHTTPFetcher(timeout=timeout, no_proxy=self.no_proxy)
+        self._parse_cache_ttl = max(0.0, float(parse_cache_ttl))
+        self._parse_cache_max = max(1, int(parse_cache_max_entries))
+        self._parse_cache_lock = threading.Lock()
+        self._parse_cache: OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+
+    def close(self) -> None:
+        close_fn = getattr(self.fetcher, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    def invalidate_parse_cache(self, url: str | None = None) -> None:
+        with self._parse_cache_lock:
+            if url is None:
+                self._parse_cache.clear()
+                return
+            cleaned = url.strip()
+            for k in [k for k in self._parse_cache if k[0] == cleaned]:
+                del self._parse_cache[k]
 
     @property
     def has_token(self) -> bool:
@@ -388,17 +411,48 @@ class DokiToolClient:
         qs = urllib.parse.urlencode({"schema_version": SCHEMA_VERSION})
         return self.api_get(f"/api/platforms?{qs}")
 
-    def parse(self, url: str, *, platform: str | None = None, debug: bool = False) -> dict[str, Any]:
+    def parse(
+        self,
+        url: str,
+        *,
+        platform: str | None = None,
+        debug: bool = False,
+        bypass_cache: bool = False,
+    ) -> dict[str, Any]:
         cleaned = (url or "").strip()
         if not cleaned:
             raise DokiToolAPIError(400, "INVALID_INPUT", "URL or share text must not be empty")
+        norm_platform = ""
         params: dict[str, str] = {"schema_version": SCHEMA_VERSION, "url": cleaned}
         if platform and platform.strip().lower() != "all":
-            params["platform"] = platform.strip()
+            norm_platform = platform.strip()
+            params["platform"] = norm_platform
         if debug:
             params["debug"] = "1"
+        use_cache = self._parse_cache_ttl > 0.0 and not debug and not bypass_cache
+        cache_key = (cleaned, norm_platform)
+        if use_cache:
+            now = time.monotonic()
+            with self._parse_cache_lock:
+                entry = self._parse_cache.get(cache_key)
+                if entry is not None:
+                    exp, cached_payload = entry
+                    if now < exp:
+                        self._parse_cache.move_to_end(cache_key)
+                        return copy.deepcopy(cached_payload)
+                    del self._parse_cache[cache_key]
         qs = urllib.parse.urlencode(params)
-        return self.api_get(f"/api/parse?{qs}")
+        payload = self.api_get(f"/api/parse?{qs}")
+        if use_cache:
+            with self._parse_cache_lock:
+                self._parse_cache[cache_key] = (
+                    time.monotonic() + self._parse_cache_ttl,
+                    copy.deepcopy(payload),
+                )
+                self._parse_cache.move_to_end(cache_key)
+                while len(self._parse_cache) > self._parse_cache_max:
+                    self._parse_cache.popitem(last=False)
+        return payload
 
     def resolve(self, resolve_url: str) -> dict[str, Any]:
         rel = _validate_api_relative_path(resolve_url, required_path="/api/resolve", require_query=True)
@@ -458,15 +512,20 @@ class DokiToolClient:
         item_resolve_url: str | None = None,
     ) -> dict[str, Any]:
         """Refresh expired URLs via resolve_url -> data.refresh_url -> re-parse fallback."""
+        source_url = data.get("source_url") if isinstance(data.get("source_url"), str) else None
+        if fallback_url:
+            self.invalidate_parse_cache(fallback_url)
+        if source_url:
+            self.invalidate_parse_cache(source_url)
         if isinstance(item_resolve_url, str) and item_resolve_url.strip():
             return self.resolve(item_resolve_url)
         refresh_url = data.get("refresh_url")
         if isinstance(refresh_url, str) and refresh_url.strip():
             rel = _validate_api_relative_path(refresh_url, required_path="/api/parse", require_query=True)
             return self.api_get(rel)
-        target_url = fallback_url or (data.get("source_url") if isinstance(data.get("source_url"), str) else None)
+        target_url = fallback_url or source_url
         if target_url:
-            return self.parse(target_url)
+            return self.parse(target_url, bypass_cache=True)
         raise DokiToolAPIError(400, "REFRESH_UNAVAILABLE", "No resolve_url, refresh_url, or source_url available")
 
 

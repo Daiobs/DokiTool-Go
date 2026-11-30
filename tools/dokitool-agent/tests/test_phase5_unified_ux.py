@@ -444,8 +444,8 @@ class Phase5UnifiedUXTests(unittest.TestCase):
             v1080 = next(v for v in yt_item["variants"] if v["id"] == "v-1080p-mp4")
             with mock.patch.object(
                 downloader,
-                "_download_routes_atomic",
-                return_value=(preserved_part, 0, True, {}),
+                "_download_routes_to_staged_part",
+                return_value=(preserved_part, preserved_part, 0, True, None, {}),
             ):
                 files, expired, _warnings = downloader._download_variant_files(
                     self.client,

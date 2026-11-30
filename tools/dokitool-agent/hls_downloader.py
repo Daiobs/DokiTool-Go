@@ -22,8 +22,10 @@ Security invariants:
 """
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import http.client
 import os
 from pathlib import Path
 import re
@@ -32,6 +34,7 @@ import shutil
 import subprocess
 import threading
 from typing import Any, Callable, Sequence
+import urllib.error
 import urllib.parse
 
 from chunked_downloader import parse_content_range
@@ -358,11 +361,20 @@ def _detect_assembled_hls_ext(
     return "ts"
 
 
+_HLS_TRANSIENT_STATUSES = frozenset({500, 502, 503, 504})
+_HLS_TRANSIENT_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    ConnectionResetError,
+    BrokenPipeError,
+    urllib.error.URLError,
+)
+
+
 def _fetch_hls_segment_bytes(
     fetcher: SafeHTTPFetcher, seg: HLSSegment, budget: _SharedByteBudget
 ) -> bytes:
     """Stream one HLS segment under the shared atomic byte budget with strict byterange checks."""
-    budget.check_canceled()
     hdrs: dict[str, str] = {}
     expected_len: int | None = None
     if seg.byte_range is not None:
@@ -370,18 +382,27 @@ def _fetch_hls_segment_bytes(
         expected_len = end - start + 1
         hdrs["Range"] = f"bytes={start}-{end}"
 
-    try:
-        resp, _final_url = fetcher.open_url(
-            seg.url,
-            headers=hdrs or None,
-            allow_loopback=False,
-            allow_redirects=True,
-            media_mode=True,
-        )
-    except HTTPStatusError as exc:
-        if exc.status in (403, 410):
-            raise HLSDownloadExpiredError(f"HLS segment expired (HTTP {exc.status})") from exc
-        raise HLSDownloadError(f"HLS segment failed (HTTP {exc.status})") from exc
+    for attempt in range(2):
+        budget.check_canceled()
+        try:
+            resp, _final_url = fetcher.open_url(
+                seg.url,
+                headers=hdrs or None,
+                allow_loopback=False,
+                allow_redirects=True,
+                media_mode=True,
+            )
+        except HTTPStatusError as exc:
+            if exc.status in (403, 410):
+                raise HLSDownloadExpiredError(f"HLS segment expired (HTTP {exc.status})") from exc
+            if attempt == 0 and exc.status in _HLS_TRANSIENT_STATUSES and not budget.cancel_event.is_set():
+                continue
+            raise HLSDownloadError(f"HLS segment failed (HTTP {exc.status})") from exc
+        except _HLS_TRANSIENT_ERRORS as exc:
+            if attempt == 0 and not budget.cancel_event.is_set():
+                continue
+            raise HLSDownloadError(f"HLS segment network error: {redact_sensitive(str(exc))}") from exc
+        break
 
     try:
         status = int(getattr(resp, "status", 200))
@@ -586,30 +607,37 @@ def download_hls_to_staged_part(
             head_sample = b""
             fd = os.open(part_path, flags, 0o600)
             with os.fdopen(fd, "wb") as handle:
-                batch_size = max(1, clamped_conns * 2)
+                window_size = max(1, clamped_conns * 2)
                 pool = ThreadPoolExecutor(max_workers=clamped_conns)
+                pending_window: deque[Any] = deque()
+                next_idx = 0
                 try:
-                    for offset in range(0, len(all_segs), batch_size):
-                        batch = all_segs[offset : offset + batch_size]
-                        futs = [
-                            pool.submit(_fetch_hls_segment_bytes, fetcher, seg, budget)
-                            for seg in batch
-                        ]
-                        try:
-                            for fut in futs:
-                                seg_bytes = fut.result()
-                                total_written += len(seg_bytes)
-                                if total_written > max_bytes:
-                                    budget.cancel_event.set()
-                                    raise SizeLimitExceededError(f"HLS stream exceeded {max_bytes} byte limit")
-                                if len(head_sample) < 4096:
-                                    head_sample += seg_bytes[: 4096 - len(head_sample)]
-                                handle.write(seg_bytes)
-                        except BaseException:
-                            budget.cancel_event.set()
-                            for pending in futs:
-                                pending.cancel()
-                            raise
+                    while next_idx < len(all_segs) and len(pending_window) < window_size:
+                        pending_window.append(
+                            pool.submit(_fetch_hls_segment_bytes, fetcher, all_segs[next_idx], budget)
+                        )
+                        next_idx += 1
+                    try:
+                        while pending_window:
+                            fut = pending_window.popleft()
+                            seg_bytes = fut.result()
+                            total_written += len(seg_bytes)
+                            if total_written > max_bytes:
+                                budget.cancel_event.set()
+                                raise SizeLimitExceededError(f"HLS stream exceeded {max_bytes} byte limit")
+                            if len(head_sample) < 4096:
+                                head_sample += seg_bytes[: 4096 - len(head_sample)]
+                            handle.write(seg_bytes)
+                            if next_idx < len(all_segs) and not budget.cancel_event.is_set():
+                                pending_window.append(
+                                    pool.submit(_fetch_hls_segment_bytes, fetcher, all_segs[next_idx], budget)
+                                )
+                                next_idx += 1
+                    except BaseException:
+                        budget.cancel_event.set()
+                        for pending in pending_window:
+                            pending.cancel()
+                        raise
                 finally:
                     pool.shutdown(wait=True, cancel_futures=True)
                 handle.flush()
