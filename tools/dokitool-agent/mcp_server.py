@@ -247,12 +247,17 @@ class DokiToolMCPServer:
                 platform=_opt_str(arguments, "platform"),
                 debug=_opt_bool(arguments, "debug", False),
             )
+            data = env.get("data") if isinstance(env, dict) and isinstance(env.get("data"), dict) else None
+            if data is None:
+                return _tool_error("Server returned malformed parse response without data object", code="INVALID_RESPONSE")
             resolve_item_id = _opt_str(arguments, "resolve_item_id")
             if resolve_item_id and resolve_item_id.strip():
-                items = env.get("data", {}).get("items") or []
+                raw_items = data.get("items")
+                items = raw_items if isinstance(raw_items, list) else []
                 target = next((it for it in items if isinstance(it, dict) and it.get("id") == resolve_item_id), None)
-                if target and target.get("state") == "deferred" and target.get("resolve_url"):
-                    env = self.client.resolve(target["resolve_url"])
+                resolve_url = target.get("resolve_url") if isinstance(target, dict) else None
+                if target and target.get("state") == "deferred" and isinstance(resolve_url, str) and resolve_url.strip():
+                    env = self.client.resolve(resolve_url)
             return _tool_ok(summarize_parse_result(env))
 
         if name == "dokitool_extract_subtitles":
@@ -260,8 +265,11 @@ class DokiToolMCPServer:
             if not raw_url or not raw_url.strip():
                 return _tool_error("Missing required string argument: url", code="INVALID_INPUT")
             env = self.client.parse(raw_url.strip(), platform=_opt_str(arguments, "platform"))
+            data = env.get("data") if isinstance(env, dict) and isinstance(env.get("data"), dict) else None
+            if data is None:
+                return _tool_error("Server returned malformed parse response without data object", code="INVALID_RESPONSE")
             res = extract_subtitles_from_data(
-                env["data"],
+                data,
                 self.fetcher,
                 lang=_opt_str(arguments, "lang"),
                 track_kind=_opt_str(arguments, "track_kind") or "all",
@@ -374,6 +382,8 @@ class DokiToolMCPServer:
                 result = _tool_error(str(exc), code="INVALID_INPUT")
             except (DownloadError, OSError, RuntimeError) as exc:
                 result = _tool_error(str(exc), code="TOOL_ERROR")
+            except Exception as exc:
+                result = _tool_error(f"Unexpected tool failure ({type(exc).__name__}): {exc}", code="INTERNAL_ERROR")
             return _jsonrpc_result(req_id, result)
 
         return _jsonrpc_error(req_id, -32601, f"Method not found: {method}")

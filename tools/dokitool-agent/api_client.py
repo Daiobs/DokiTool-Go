@@ -235,6 +235,12 @@ class DokiToolClient:
                     str(err.get("message") or "API returned non-OK code"),
                     retryable=bool(err.get("retryable")),
                 )
+            if not isinstance(payload.get("data"), dict):
+                raise DokiToolAPIError(
+                    resp.status,
+                    "INVALID_RESPONSE",
+                    "Server returned OK envelope without a valid data object",
+                )
             return payload
 
     def list_platforms(self) -> dict[str, Any]:
@@ -331,7 +337,7 @@ def summarize_platforms(envelope: dict[str, Any]) -> dict[str, Any]:
             "id": p.get("id"),
             "name": p.get("name"),
             "site_url": p.get("site_url"),
-            "capabilities": list(p.get("capabilities") or []),
+            "capabilities": list(p["capabilities"]) if isinstance(p.get("capabilities"), list) else [],
         }
         for p in raw_list
         if isinstance(p, dict)

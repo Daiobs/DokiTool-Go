@@ -395,6 +395,62 @@ class MCPServerTests(unittest.TestCase):
         self.assertEqual(tool_names, ["dokitool_list_platforms", "dokitool_parse_media", "dokitool_extract_subtitles"])
         self.assertIn("mode=read-only", proc.stderr)
 
+    def test_mcp_and_api_client_survive_malformed_ok_envelopes_without_crashing(self) -> None:
+        # 1. api_client.api_get rejects OK envelope with missing/null/non-dict data cleanly
+        for bad_payload in (
+            {"schema_version": "1.0", "code": "OK"},
+            {"schema_version": "1.0", "code": "OK", "data": None},
+            {"schema_version": "1.0", "code": "OK", "data": ["not-a-dict"]},
+        ):
+            raw = json.dumps(bad_payload).encode("utf-8")
+            fake_resp = security.FetchResponse(status=200, url=f"{self.base_url}/api/parse", headers={}, body=raw)
+            with mock.patch.object(self.local_fetcher, "fetch_bytes", return_value=fake_resp):
+                with self.assertRaises(api_client.DokiToolAPIError) as ctx:
+                    self.client.parse("https://example.com/v/malformed")
+                self.assertEqual(ctx.exception.code, "INVALID_RESPONSE")
+
+        # 2. summarize_platforms tolerates non-list capabilities without TypeError
+        summary = api_client.summarize_platforms({
+            "code": "OK",
+            "data": {"platforms": [{"id": "yt", "name": "YT", "capabilities": 12345}]},
+        })
+        self.assertEqual(summary["count"], 1)
+        self.assertEqual(summary["platforms"][0]["capabilities"], [])
+
+        # 3. MCP server survives malformed client responses and continues serving subsequent RPCs
+        srv = mcp_server.DokiToolMCPServer(self.client, fetcher=self.local_fetcher)
+        with mock.patch.object(self.client, "parse", return_value={"code": "OK", "data": None}):
+            stdin_lines = "\n".join([
+                json.dumps({
+                    "jsonrpc": "2.0", "id": 101, "method": "tools/call",
+                    "params": {"name": "dokitool_extract_subtitles", "arguments": {"url": "https://example.com/v/1"}},
+                }),
+                json.dumps({
+                    "jsonrpc": "2.0", "id": 102, "method": "tools/call",
+                    "params": {"name": "dokitool_parse_media", "arguments": {"url": "https://example.com/v/1", "resolve_item_id": "item-1"}},
+                }),
+                json.dumps({"jsonrpc": "2.0", "id": 103, "method": "ping"}),
+            ]) + "\n"
+            out_buf = io.StringIO()
+            rc = srv.serve_forever(stdin=io.StringIO(stdin_lines), stdout=out_buf, stderr=io.StringIO())
+        self.assertEqual(rc, 0)
+        resps = [json.loads(ln) for ln in out_buf.getvalue().splitlines() if ln.strip()]
+        self.assertEqual([r["id"] for r in resps], [101, 102, 103])
+        self.assertTrue(resps[0]["result"]["isError"])
+        self.assertEqual(resps[0]["result"]["structuredContent"]["error"]["code"], "INVALID_RESPONSE")
+        self.assertTrue(resps[1]["result"]["isError"])
+        self.assertEqual(resps[1]["result"]["structuredContent"]["error"]["code"], "INVALID_RESPONSE")
+        self.assertEqual(resps[2]["result"], {})
+
+        # 4. Unexpected non-RuntimeError inside a tool is caught as INTERNAL_ERROR rather than killing MCP
+        with mock.patch.object(self.client, "list_platforms", side_effect=TypeError("unexpected type drift")):
+            resp = srv.handle_request({
+                "jsonrpc": "2.0", "id": 104, "method": "tools/call",
+                "params": {"name": "dokitool_list_platforms", "arguments": {}},
+            })
+        self.assertTrue(resp["result"]["isError"])
+        self.assertEqual(resp["result"]["structuredContent"]["error"]["code"], "INTERNAL_ERROR")
+
 
 if __name__ == "__main__":
     unittest.main()

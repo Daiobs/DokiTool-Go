@@ -275,6 +275,7 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
                             "etag": etag,
                             "last_modified": "",
                             "completed_ranges": [[0, half - 1]],
+                            "ranges_sha256": hashlib.sha256(body[:half]).hexdigest(),
                         }
                     ),
                     encoding="utf-8",
@@ -844,6 +845,266 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
                 })
                 self.assertTrue(r_ff["result"]["isError"])
                 self.assertEqual(r_ff["result"]["structuredContent"]["error"]["code"], "FFMPEG_DISABLED")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_hls_playlist_blocks_https_to_http_downgrade_and_bad_schemes(self) -> None:
+        # Master playlist HTTPS -> HTTP downgrade must fail closed with SecurityError
+        master_downgrade = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\nhttp://cdn.example.com/sub.m3u8\n"
+        with self.assertRaises(SecurityError):
+            parse_master_playlist_best_uri(master_downgrade, "https://cdn.example.com/master.m3u8")
+
+        # Media playlist #EXT-X-MAP HTTPS -> HTTP downgrade must fail closed
+        map_downgrade = (
+            '#EXTM3U\n#EXT-X-MAP:URI="http://cdn.example.com/init.mp4"\n'
+            "#EXTINF:4.0,\nhttps://cdn.example.com/seg0.m4s\n#EXT-X-ENDLIST\n"
+        )
+        with self.assertRaises(SecurityError):
+            parse_vod_media_playlist(map_downgrade, "https://cdn.example.com/media.m3u8")
+
+        # Media playlist segment HTTPS -> HTTP downgrade must fail closed
+        seg_downgrade = "#EXTM3U\n#EXTINF:4.0,\nhttp://cdn.example.com/seg0.ts\n#EXT-X-ENDLIST\n"
+        with self.assertRaises(SecurityError):
+            parse_vod_media_playlist(seg_downgrade, "https://cdn.example.com/media.m3u8")
+
+        # Non-HTTP scheme (file://) rejected fail-closed
+        file_scheme = "#EXTM3U\n#EXTINF:4.0,\nfile:///etc/passwd\n#EXT-X-ENDLIST\n"
+        with self.assertRaises(SecurityError):
+            parse_vod_media_playlist(file_scheme, "https://cdn.example.com/media.m3u8")
+
+        # HTTPS -> HTTPS relative & absolute children remain allowed
+        ok_media = (
+            '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n'
+            "#EXTINF:4.0,\nhttps://cdn2.example.com/seg0.m4s\n#EXT-X-ENDLIST\n"
+        )
+        parsed = parse_vod_media_playlist(ok_media, "https://cdn.example.com/dir/media.m3u8")
+        self.assertEqual(parsed.init_segment.url, "https://cdn.example.com/dir/init.mp4")
+        self.assertEqual(parsed.segments[0].url, "https://cdn2.example.com/seg0.m4s")
+
+    def test_hls_byterange_200_streaming_prefix_discard_and_shared_budget_cap(self) -> None:
+        # 200 KiB deterministic payload served by a Range-ignoring HTTP 200 server
+        payload = bytes((i * 19 + 7) % 256 for i in range(200 * 1024))
+        stats = {"wire_sent": 0}
+        stats_lock = threading.Lock()
+
+        class RangeIgnoringHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/single_high_offset.m3u8":
+                    pl = (
+                        "#EXTM3U\n"
+                        "#EXTINF:4.0,\n"
+                        "#EXT-X-BYTERANGE:1024@150000\n"
+                        "bundle.m4s\n"
+                        "#EXT-X-ENDLIST\n"
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(pl)))
+                    self.end_headers()
+                    self.wfile.write(pl)
+                    return
+                if self.path == "/amp.m3u8":
+                    # 10 x 4 KiB slices across 0..40 KiB: output is 40 KiB,
+                    # but ignoring Range requires 4+8+...+40 = 220 KiB wire bytes!
+                    lines = ["#EXTM3U"]
+                    for idx in range(10):
+                        lines.append("#EXTINF:2.0,")
+                        lines.append(f"#EXT-X-BYTERANGE:4096@{idx * 4096}")
+                        lines.append("bundle.m4s")
+                    lines.append("#EXT-X-ENDLIST")
+                    pl = ("\n".join(lines) + "\n").encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(pl)))
+                    self.end_headers()
+                    self.wfile.write(pl)
+                    return
+                if self.path == "/bundle.m4s":
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    try:
+                        # Write in 4 KiB chunks so early client close stops sending
+                        for off in range(0, len(payload), 4096):
+                            blk = payload[off : off + 4096]
+                            self.wfile.write(blk)
+                            self.wfile.flush()
+                            with stats_lock:
+                                stats["wire_sent"] += len(blk)
+                    except OSError:
+                        pass
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = _ThreadingHTTPServer(("127.0.0.1", 0), RangeIgnoringHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp)
+                fetcher = _make_loopback_fetcher(port)
+
+                # 1. Single high-offset BYTERANGE on 200 server extracts exact slice while discarding prefix on the fly
+                part, nbytes, _ext, expired = download_hls_to_staged_part(
+                    fetcher,
+                    [f"http://127.0.0.1:{port}/single_high_offset.m3u8"],
+                    out_dir,
+                    "single_br",
+                    None,
+                    connections=1,
+                    max_bytes=200 * 1024,
+                )
+                self.assertFalse(expired)
+                self.assertEqual(nbytes, 1024)
+                self.assertEqual(part.read_bytes(), payload[150000 : 150000 + 1024])
+                part.unlink()
+
+                # 2. Multi-segment BYTERANGE amplification on 200 server MUST trip SizeLimitExceededError at max_bytes
+                with self.assertRaises(SizeLimitExceededError):
+                    download_hls_to_staged_part(
+                        fetcher,
+                        [f"http://127.0.0.1:{port}/amp.m3u8"],
+                        out_dir,
+                        "amp_br",
+                        None,
+                        connections=4,
+                        max_bytes=40 * 1024,
+                    )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_chunked_validator_drift_and_resume_corruption_recovery(self) -> None:
+        body = b"\x00\x00\x00\x18ftypmp42" + bytes((i * 29 + 3) % 256 for i in range(128 * 1024 - 12))
+        expected_sha = hashlib.sha256(body).hexdigest()
+        mode = {"kind": "weak_etag", "fail_after_first_chunk": False}
+        mode_lock = threading.Lock()
+
+        class ValidatorHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                rng = self.headers.get("Range", "bytes=0-0")
+                s, e = [int(x) for x in rng.split("=", 1)[1].split("-", 1)]
+                e = min(e, len(body) - 1)
+                chunk = body[s : e + 1]
+                with mode_lock:
+                    cur_mode = mode["kind"]
+                    should_fail = mode["fail_after_first_chunk"]
+                if cur_mode == "interrupt_once" and s >= len(body) // 2 and should_fail:
+                    self.send_response(503)
+                    self.end_headers()
+                    return
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {s}-{e}/{len(body)}")
+                self.send_header("Content-Length", str(len(chunk)))
+                if cur_mode == "weak_etag":
+                    self.send_header("ETag", '"strong-v1"' if rng == "bytes=0-0" else 'W/"strong-v1"')
+                elif cur_mode == "lm_drift_when_etag_omitted":
+                    if rng == "bytes=0-0":
+                        self.send_header("ETag", '"strong-v1"')
+                        self.send_header("Last-Modified", "Mon, 01 Jan 2026 00:00:00 GMT")
+                    else:
+                        # Edge omits ETag on 206 but serves newer Last-Modified
+                        self.send_header("Last-Modified", "Tue, 02 Jan 2026 00:00:00 GMT")
+                elif cur_mode == "validatorless":
+                    pass
+                else:
+                    self.send_header("ETag", '"resume-integrity-v1"')
+                self.end_headers()
+                self.wfile.write(chunk)
+
+        srv = _ThreadingHTTPServer(("127.0.0.1", 0), ValidatorHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp)
+                fetcher = _make_loopback_fetcher(port)
+
+                # 1. Strong ETag weakened mid-transfer -> rejected
+                mode["kind"] = "weak_etag"
+                with self.assertRaises(IOError):
+                    download_url_chunked_or_stream(
+                        fetcher, f"http://127.0.0.1:{port}/v.mp4", out_dir / ".weak.part", out_dir,
+                        connections=2, min_chunked_bytes=32 * 1024, min_split_bytes=32 * 1024,
+                    )
+
+                # 2. Last-Modified drift when ETag omitted on 206 -> rejected even though probe had strong ETag
+                mode["kind"] = "lm_drift_when_etag_omitted"
+                with self.assertRaises(IOError):
+                    download_url_chunked_or_stream(
+                        fetcher, f"http://127.0.0.1:{port}/v.mp4", out_dir / ".lmdrift.part", out_dir,
+                        connections=2, min_chunked_bytes=32 * 1024, min_split_bytes=32 * 1024,
+                    )
+
+                # 3. Validator-less CDN remains compatible with concurrent chunked download
+                mode["kind"] = "validatorless"
+                part_vl = out_dir / ".vl.part"
+                written_vl, _h, _f, stats_vl = download_url_chunked_or_stream(
+                    fetcher, f"http://127.0.0.1:{port}/v.mp4", part_vl, out_dir,
+                    connections=2, min_chunked_bytes=32 * 1024, min_split_bytes=32 * 1024,
+                )
+                self.assertEqual(written_vl, len(body))
+                self.assertEqual(stats_vl["mode"], "chunked")
+                self.assertEqual(hashlib.sha256(part_vl.read_bytes()).hexdigest(), expected_sha)
+
+                # 4. Interrupted --resume records ranges_sha256; bit-flipping .part forces clean redownload!
+                mode["kind"] = "interrupt_once"
+                mode["fail_after_first_chunk"] = True
+                part_r, rec_r = build_resume_paths(out_dir, "corrupt", "corrupt-key")
+                with self.assertRaises(Exception):
+                    download_url_chunked_or_stream(
+                        fetcher, f"http://127.0.0.1:{port}/v.mp4", part_r, out_dir,
+                        connections=2, resume=True, record_path=rec_r,
+                        min_chunked_bytes=32 * 1024, min_split_bytes=32 * 1024,
+                    )
+                rec_doc = json.loads(rec_r.read_text(encoding="utf-8"))
+                self.assertRegex(rec_doc.get("ranges_sha256", ""), r"^[0-9a-f]{64}$")
+
+                # Corrupt byte 0 in-place while preserving exact file size total_size
+                corrupted = bytearray(part_r.read_bytes())
+                corrupted[0] ^= 0xFF
+                part_r.write_bytes(bytes(corrupted))
+
+                # Resume must detect hash mismatch, discard corrupted .part, and redownload full valid file
+                mode["fail_after_first_chunk"] = False
+                written_ok, _h2, _f2, stats_ok = download_url_chunked_or_stream(
+                    fetcher, f"http://127.0.0.1:{port}/v.mp4", part_r, out_dir,
+                    connections=2, resume=True, record_path=rec_r,
+                    min_chunked_bytes=32 * 1024, min_split_bytes=32 * 1024,
+                )
+                self.assertEqual(written_ok, len(body))
+                self.assertEqual(stats_ok["resumed_bytes"], 0)
+                self.assertEqual(hashlib.sha256(part_r.read_bytes()).hexdigest(), expected_sha)
+
+                # 5. Legacy / unverified .record.json lacking ranges_sha256 MUST fail closed (never reuse unverified bytes)
+                part_u, rec_u = build_resume_paths(out_dir, "unverified", "unverified-key")
+                part_u.write_bytes(b"\x00" * len(body))
+                rec_u.write_text(
+                    json.dumps({
+                        "version": 1,
+                        "total_size": len(body),
+                        "etag": '"resume-integrity-v1"',
+                        "last_modified": "",
+                        "completed_ranges": [[0, len(body) // 2 - 1]],
+                    }),
+                    encoding="utf-8",
+                )
+                written_u, _h3, _f3, stats_u = download_url_chunked_or_stream(
+                    fetcher, f"http://127.0.0.1:{port}/v.mp4", part_u, out_dir,
+                    connections=2, resume=True, record_path=rec_u,
+                    min_chunked_bytes=32 * 1024, min_split_bytes=32 * 1024,
+                )
+                self.assertEqual(written_u, len(body))
+                self.assertEqual(stats_u["resumed_bytes"], 0)
+                self.assertEqual(hashlib.sha256(part_u.read_bytes()).hexdigest(), expected_sha)
         finally:
             srv.shutdown()
             srv.server_close()

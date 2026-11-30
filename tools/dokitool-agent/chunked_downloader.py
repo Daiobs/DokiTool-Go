@@ -19,6 +19,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -56,6 +57,7 @@ MAX_RANGE_ATTEMPTS = 2
 MAX_SUBREQUESTS_PER_TASK = 2048
 
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class ChunkedDownloadExpiredError(RuntimeError):
@@ -197,6 +199,32 @@ def build_resume_paths(output_dir: Path, stem: str, resume_key: str) -> tuple[Pa
     return part_path, rec_path
 
 
+def _hash_completed_ranges(
+    fd: int, completed: list[list[int]], seek_lock: threading.Lock | None = None
+) -> str:
+    """Compute SHA-256 over the committed byte intervals of an open .part descriptor."""
+    hasher = hashlib.sha256()
+    for start, end in completed:
+        pos = start
+        remaining = end - start + 1
+        while remaining > 0:
+            want = min(STREAM_CHUNK_BYTES, remaining)
+            if hasattr(os, "pread"):
+                chunk = os.pread(fd, want, pos)
+            else:
+                if seek_lock is None:
+                    raise RuntimeError("seek_lock required when os.pread is unavailable")
+                with seek_lock:
+                    os.lseek(fd, pos, os.SEEK_SET)
+                    chunk = os.read(fd, want)
+            if not chunk:
+                raise IOError("Unexpected EOF while hashing completed resume ranges")
+            hasher.update(chunk)
+            pos += len(chunk)
+            remaining -= len(chunk)
+    return hasher.hexdigest()
+
+
 def _load_resume_record(rec_path: Path, part_path: Path) -> dict[str, Any] | None:
     """Safely load .record.json via O_NOFOLLOW + fstat bounded read (zero symlink TOCTOU or OOM)."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -228,13 +256,31 @@ def _load_resume_record(rec_path: Path, part_path: Path) -> dict[str, Any] | Non
     total_size = doc.get("total_size")
     if type(total_size) is not int or total_size <= 0 or total_size > MAX_MEDIA_BYTES:
         return None
+    completed = _normalize_intervals(doc.get("completed_ranges") or [], total_size)
+
+    raw_digest = doc.get("ranges_sha256")
+    if not isinstance(raw_digest, str) or not _SHA256_HEX_RE.match(raw_digest):
+        return None
+
     try:
-        pst = os.lstat(part_path)
+        pfd = os.open(part_path, flags)
     except OSError:
         return None
-    if not stat.S_ISREG(pst.st_mode) or pst.st_size != total_size:
+    try:
+        pst = os.fstat(pfd)
+        if not stat.S_ISREG(pst.st_mode) or pst.st_size != total_size:
+            return None
+        try:
+            actual_digest = _hash_completed_ranges(pfd, completed)
+        except OSError:
+            return None
+        if not hmac.compare_digest(actual_digest, raw_digest):
+            return None
+    except OSError:
         return None
-    completed = _normalize_intervals(doc.get("completed_ranges") or [], total_size)
+    finally:
+        os.close(pfd)
+
     return {
         "version": RECORD_VERSION,
         "total_size": total_size,
@@ -247,13 +293,17 @@ def _load_resume_record(rec_path: Path, part_path: Path) -> dict[str, Any] | Non
 def _save_resume_record(
     rec_path: Path, output_dir: Path, *,
     total_size: int, etag: str, last_modified: str, completed: list[list[int]],
+    ranges_sha256: str,
 ) -> None:
-    payload = {
+    if not _SHA256_HEX_RE.match(ranges_sha256):
+        return
+    payload: dict[str, Any] = {
         "version": RECORD_VERSION,
         "total_size": total_size,
         "etag": etag,
         "last_modified": last_modified,
         "completed_ranges": _normalize_intervals(completed, total_size),
+        "ranges_sha256": ranges_sha256,
     }
     raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
     if len(raw) > MAX_RECORD_BYTES:
@@ -266,6 +316,7 @@ def _save_resume_record(
         with os.fdopen(fd, "wb") as handle:
             handle.write(raw)
             handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp_path, rec_path)
     except OSError:
         _unlink_regular_quiet(tmp_path)
@@ -463,14 +514,22 @@ def download_url_chunked_or_stream(
             with record_lock:
                 with lock:
                     now = time.monotonic()
-                    if not force and (now - last_record_flush) < 0.5:
-                        return
                     snap = _snapshot_completed_locked()
+                    if not force:
+                        committed_bytes = sum(e - s + 1 for s, e in snap)
+                        min_interval = max(2.0, committed_bytes / (64 * 1024 * 1024))
+                        if (now - last_record_flush) < min_interval:
+                            return
                     last_record_flush = now
+                try:
+                    os.fsync(fd)
+                    digest = _hash_completed_ranges(fd, snap, seek_lock)
+                except OSError:
+                    return
                 _save_resume_record(
                     safe_rec, output_dir,
                     total_size=total_size, etag=etag, last_modified=last_modified,
-                    completed=snap,
+                    completed=snap, ranges_sha256=digest,
                 )
 
         def _claim_or_steal_task() -> _RangeTask | None:
@@ -556,10 +615,10 @@ def download_url_chunked_or_stream(
                                 raise ChunkedDownloadFallback("Mismatched Content-Range on 206 response")
                             resp_end = rcr[1]
                             r_etag = r_hdrs.get("etag", "").strip()
-                            if _is_strong_etag(etag) and _is_strong_etag(r_etag) and r_etag != etag:
-                                raise IOError("Remote ETag changed during chunked transfer")
+                            if _is_strong_etag(etag) and r_etag and (not _is_strong_etag(r_etag) or r_etag != etag):
+                                raise IOError("Remote ETag changed or weakened during chunked transfer")
                             r_lm = r_hdrs.get("last-modified", "").strip()
-                            if not _is_strong_etag(etag) and last_modified and r_lm and r_lm != last_modified:
+                            if last_modified and r_lm and r_lm != last_modified:
                                 raise IOError("Remote Last-Modified changed during chunked transfer")
 
                             while not cancel_event.is_set():
@@ -628,8 +687,6 @@ def download_url_chunked_or_stream(
             for fut in futs:
                 fut.result()
 
-        _maybe_flush_record(True)
-
         if fatal_error:
             err = fatal_error[0]
             if isinstance(err, ChunkedDownloadFallback):
@@ -642,14 +699,17 @@ def download_url_chunked_or_stream(
                     timeout=req_timeout, deadline=deadline,
                 )
                 return written, hdrs, s_final, {"mode": "stream", "connections": 1, "resumed_bytes": 0}
+            _maybe_flush_record(True)
             raise err
 
         with lock:
             final_completed = _snapshot_completed_locked()
         if _compute_missing_intervals(final_completed, total_size):
+            _maybe_flush_record(True)
             raise IOError("Chunked transfer ended with incomplete byte ranges")
 
         os.fsync(fd)
+        _maybe_flush_record(True)
         return total_size, probe_hdrs, final_url, {
             "mode": "chunked",
             "connections": pool_size,
