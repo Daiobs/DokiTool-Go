@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.server
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -18,7 +19,9 @@ import api_client
 import chunked_downloader
 import downloader
 import hls_downloader
+import http_transport
 from http_transport import SafeHTTPFetcher
+import security
 
 
 class _CountingHTTPServer(http.server.ThreadingHTTPServer):
@@ -383,6 +386,102 @@ class AgentPerfA1Tests(unittest.TestCase):
         r = mcp_client.refresh(p1["data"], fallback_url="https://www.douyin.com/video/123")
         self.assertEqual(calls["parse"], 3)
         self.assertEqual(r["data"]["content_id"], "cid-3")
+
+    def test_pooled_response_context_manager_non_2xx_error_and_unresumable_part_cleanup(self) -> None:
+        # 1. Pooled response supports `with resp:` and raises HTTPStatusError on non-redirect 3xx (e.g., 304)
+        class StatusHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                if self.path == "/ok":
+                    body = b"hello"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/not-modified":
+                    self.send_response(304)
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StatusHandler)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        t.start()
+        port = srv.server_address[1]
+        fetcher = http_transport.SafeHTTPFetcher(
+            no_proxy=True,
+            allowed_loopback_origin=("http", "127.0.0.1", port),
+        )
+        try:
+            resp, _ = fetcher.open_url(f"http://127.0.0.1:{port}/ok", allow_loopback=True, media_mode=False)
+            with resp:
+                self.assertEqual(resp.getcode(), 200)
+                self.assertEqual(resp.read(), b"hello")
+            with self.assertRaises(security.HTTPStatusError) as ctx:
+                fetcher.open_url(f"http://127.0.0.1:{port}/not-modified", allow_loopback=True, media_mode=False)
+            self.assertEqual(ctx.exception.status, 304)
+        finally:
+            fetcher.close()
+            srv.shutdown()
+            srv.server_close()
+
+        # 2. Split-mux with resume=True and resume_key_prefix=None cleans up random unresumable .part on failure
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            v_part = root / ".demo.1234.abcd.part"
+            v_part.write_bytes(b"unresumable-video")
+            item = {
+                "id": "it1",
+                "type": "video",
+                "variants": [
+                    {
+                        "id": "v1080",
+                        "metadata": {"width": 1920, "height": 1080, "has_audio": False, "container": "mp4", "extension": "mp4"},
+                        "delivery": {"kind": "file", "sources": [{"id": "sv", "url": "https://cdn.example.com/v.mp4"}]},
+                    },
+                    {
+                        "id": "a128",
+                        "metadata": {"has_audio": True, "mime_type": "audio/mp4", "extension": "m4a"},
+                        "delivery": {"kind": "file", "sources": [{"id": "sa", "url": "https://cdn.example.com/a.m4a"}]},
+                    },
+                ],
+            }
+            call_idx = {"n": 0}
+
+            def fake_staged(*args, **kwargs):
+                call_idx["n"] += 1
+                if call_idx["n"] == 1:
+                    return (v_part, v_part, len(b"unresumable-video"), False, None, {})
+                raise downloader.DownloadError("simulated audio error", code="AUDIO_FAILED")
+
+            fake_client = api_client.DokiToolClient("https://snap.dokitool.com")
+            try:
+                with mock.patch.object(downloader, "_download_routes_to_staged_part", side_effect=fake_staged):
+                    with self.assertRaises(downloader.DownloadError):
+                        downloader._download_variant_files(
+                            fake_client,
+                            item["variants"][0],
+                            None,
+                            root,
+                            "demo",
+                            explicit_filename=None,
+                            allow_ffmpeg=True,
+                            max_media_bytes=1024 * 1024,
+                            subprocess_runner=subprocess.run,
+                            resume=True,
+                            resume_key_prefix=None,
+                            item=item,
+                            attachments=[],
+                        )
+                self.assertFalse(v_part.exists(), "unresumable random .part must be deleted when resume_key_prefix is None")
+            finally:
+                fake_client.close()
 
 
 def http_transport_ssl_default():

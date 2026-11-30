@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createBackgroundController } from "../src/extension/background.ts";
+import { createDownloadCoordinator } from "../src/extension/bg/downloadCoordinator.ts";
 import { SIDEPANEL_PORT_NAME } from "../src/extension/protocol.ts";
 import {
   createExtensionStorage,
@@ -452,9 +453,116 @@ test("Exp F2: pingInstalledExtension opt-in cacheTtlMs deduplicates rapid pings 
     const r4 = await pingInstalledExtension();
     assert.equal(r4.connected, false);
     assert.equal(pingCalls, 2);
+
+    // Per-call shorter cacheTtlMs must honor cachedAt rather than a prior caller's longer TTL
+    connected = true;
+    await pingInstalledExtension({ cacheTtlMs: 3000 });
+    assert.equal(pingCalls, 3);
+    await new Promise((r) => setTimeout(r, 25));
+    await pingInstalledExtension({ cacheTtlMs: 10 });
+    assert.equal(pingCalls, 4, "shorter cacheTtlMs must re-probe when cachedAt age exceeds caller TTL");
   } finally {
     invalidateExtensionPingCache();
     if (prevChrome === undefined) delete globalThis.chrome;
     else globalThis.chrome = prevChrome;
   }
+});
+
+test("L1-P1-2: downloadCoordinator recovers activeSpecDispatches slot on rejection without stalling queue", async () => {
+  const tasks = new Map();
+  let getSettingsCalls = 0;
+  let offscreenStarts = 0;
+  let broadcastCalls = 0;
+  const fakeChrome = {
+    downloads: {
+      onDeterminingFilename: { addListener() {}, removeListener() {} },
+      onChanged: { addListener() {}, removeListener() {} },
+      download: async () => 1,
+    },
+    permissions: {
+      getAll: async () => ({ origins: [] }),
+    },
+    runtime: {
+      id: "ihamkldlkdibleacagiejklpfofapkpo",
+      sendMessage: async (msg) => {
+        if (msg?.type === "OFFSCREEN_START_TASK") {
+          offscreenStarts += 1;
+          return { ok: true };
+        }
+        return { ok: true };
+      },
+    },
+    offscreen: {
+      hasDocument: async () => true,
+      createDocument: async () => {},
+      closeDocument: async () => {},
+    },
+  };
+  const coordinator = createDownloadCoordinator({
+    chromeApi: fakeChrome,
+    tasks,
+    parseAbortControllers: new Map(),
+    pendingBlobDownloads: new Map(),
+    offscreenIdleCloseMs: 60_000,
+    nextId: (prefix) => `${prefix}-1`,
+    insertOrUpdateTask: (t) => {
+      tasks.set(t.id, t);
+    },
+    countActiveTasks: () =>
+      Array.from(tasks.values()).filter((t) => t.status !== "completed" && t.status !== "failed" && t.status !== "cancelled").length,
+    notifyIfCompletelyIdle: () => {},
+    storage: {
+      getSettings: async () => {
+        getSettingsCalls += 1;
+        if (getSettingsCalls <= 2) {
+          throw new Error("transient storage failure");
+        }
+        return { downloadSubfolder: "", useSaveFilePicker: false, apiBaseUrl: "https://snap.dokitool.com" };
+      },
+    },
+    syncDynamicDnrRules: async () => [],
+    resolveExtraAllowedMediaOrigins: async () => [],
+    prepareSpecForDispatch: async ({ spec }) => ({
+      ok: true,
+      enrichedSpec: spec,
+      effectiveAllowedOrigins: [],
+    }),
+    broadcastTasksUpdated: async () => {
+      broadcastCalls += 1;
+    },
+    updateBadge: () => {},
+    trackBackgroundJob: (p) => p,
+    nowFn: () => Date.now(),
+    isDisposed: () => false,
+    maxConcurrentSpecDispatches: 1,
+  });
+
+  const makeSpec = (id) => ({
+    kind: "direct",
+    taskId: id,
+    filename: `${id}.mp4`,
+    routes: [{ url: `https://v26-web.douyinvod.com/${id}.mp4`, headers: {} }],
+  });
+  for (const id of ["t1", "t2", "t3"]) {
+    tasks.set(id, {
+      id,
+      kind: "direct",
+      title: id,
+      filename: `${id}.mp4`,
+      status: "queued",
+      statusText: "排队中",
+      percent: 0,
+      loaded: 0,
+      speed: 0,
+      createdAt: 1,
+      updatedAt: 1,
+      retryPayload: { kind: "spec", spec: makeSpec(id) },
+    });
+    coordinator.scheduleSpecDispatch(id, makeSpec(id));
+  }
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(tasks.get("t1")?.status, "failed", "rejected dispatch must fail task cleanly");
+  assert.equal(tasks.get("t2")?.status, "failed", "second rejected dispatch must also release slot");
+  assert.equal(offscreenStarts, 1, "third queued task must still dispatch after prior rejections (no permanent slot leak)");
+  assert.ok(broadcastCalls >= 2);
 });

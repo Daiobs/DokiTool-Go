@@ -124,7 +124,36 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
       }
       activeSpecDispatches.add(next.taskId);
       void trackBackgroundJob(
-        dispatchSpecTaskToOffscreen(next.taskId, next.spec, next.dispatchOpts),
+        dispatchSpecTaskToOffscreen(
+          next.taskId,
+          next.spec,
+          next.dispatchOpts,
+        ).catch(async (err) => {
+          const cur = tasks.get(next.taskId);
+          if (cur && !FINISHED_TASK_STATUSES.has(cur.status)) {
+            tasks.set(next.taskId, {
+              ...cur,
+              status: "failed",
+              statusText: "后台调度失败",
+              error: err instanceof Error ? err.message : "下载任务调度异常",
+              updatedAt: nowFn(),
+            });
+            updateBadge();
+            try {
+              await onTaskHistoryChange?.({ immediate: true });
+            } catch {
+              // Ignore secondary history persistence errors during failure recovery
+            }
+            try {
+              await broadcastTasksUpdated();
+            } catch {
+              // Ignore secondary broadcast errors during failure recovery
+            }
+          }
+          releaseSpecDispatchSlot(next.taskId);
+          scheduleOffscreenIdleCloseIfIdle();
+          notifyIfCompletelyIdle();
+        }),
       );
     }
   };

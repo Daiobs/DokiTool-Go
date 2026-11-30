@@ -143,31 +143,12 @@ export function useMediaDownload({
     taskFor(id)?.abortController === controller;
   const monitorTransfer = createTransferMonitor(videoStore, taskFor, ownsTask);
 
-  let cachedExtPing: {
-    state: Awaited<ReturnType<typeof import("../services/extensionBridge").pingInstalledExtension>>;
-    expiresAt: number;
-  } | null = null;
-
   async function pingExtensionForDownload(
     bridge: typeof import("../services/extensionBridge"),
   ) {
-    const now = Date.now();
-    if (cachedExtPing && now < cachedExtPing.expiresAt) {
-      return {
-        ...cachedExtPing.state,
-        capabilities: [...cachedExtPing.state.capabilities],
-      };
-    }
-    const state = await bridge.pingInstalledExtension();
-    if (state.connected) {
-      cachedExtPing = {
-        state: { ...state, capabilities: [...state.capabilities] },
-        expiresAt: Date.now() + bridge.EXTENSION_BRIDGE_PING_CACHE_TTL_MS,
-      };
-    } else {
-      cachedExtPing = null;
-    }
-    return state;
+    return bridge.pingInstalledExtension({
+      cacheTtlMs: bridge.EXTENSION_BRIDGE_PING_CACHE_TTL_MS,
+    });
   }
 
   let pageTaskSequence = 0;
@@ -1041,7 +1022,7 @@ export function useMediaDownload({
 
         const enq = await bridge.enqueueMediaViaExtension(payload);
         if (!enq.ok) {
-          cachedExtPing = null;
+          bridge.invalidateExtensionPingCache();
           checkAbort(controller.signal);
           if (!ownsTask(id, controller)) return false;
           if (

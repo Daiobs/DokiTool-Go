@@ -305,7 +305,6 @@ func (h *Handler) HasFreshCachedParse(path, rawQuery string) bool {
 type cachedParseProbe struct {
 	key      cacheKey
 	platform string
-	snap     *RuntimePolicySnapshot
 }
 
 func (h *Handler) peekFreshCachedParse(path, rawQuery string) (cachedParseProbe, bool) {
@@ -317,7 +316,7 @@ func (h *Handler) peekFreshCachedParse(path, rawQuery string) (cachedParseProbe,
 	if !h.cache.fresh(ck, h.now()) {
 		return cachedParseProbe{}, false
 	}
-	return cachedParseProbe{key: ck, platform: platform, snap: snap}, true
+	return cachedParseProbe{key: ck, platform: platform}, true
 }
 
 // tryServeFreshCachedParse serves a GET /api/parse or /api/resolve directly
@@ -338,7 +337,6 @@ func (h *Handler) tryServeFreshCachedParse(w http.ResponseWriter, r *http.Reques
 	return h.tryServeFreshCachedParseProbe(w, r, key, wallStart, cachedParseProbe{
 		key:      ck,
 		platform: platform,
-		snap:     snap,
 	})
 }
 
@@ -356,7 +354,10 @@ func (h *Handler) tryServeFreshCachedParseProbe(w http.ResponseWriter, r *http.R
 		rejectUnauthorizedWithMessage(w, r, parser, "当前凭据无权访问该平台")
 		return true
 	}
-	if probe.snap != nil && probe.snap.IsPlatformDisabled(probe.platform) {
+	// Re-read the current policy snapshot after any queue wait so SIGHUP hot-reloads
+	// that disable a platform or turn off YouTube cache take effect immediately.
+	snap := h.currentPolicySnapshot()
+	if snap.IsPlatformDisabled(probe.platform) {
 		res := circuitBreakerOpenResponse(probe.platform, disabledPlatformRetryAfterSeconds)
 		h.recordParseTelemetry(probe.platform, res.platform, res.code, channel, time.Since(wallStart))
 		if key != nil {
@@ -364,6 +365,9 @@ func (h *Handler) tryServeFreshCachedParseProbe(w http.ResponseWriter, r *http.R
 		}
 		writeResponse(w, res)
 		return true
+	}
+	if probe.platform == "youtube" && snap.Cache.YouTubeParseTTL <= 0 {
+		return false
 	}
 	res, fresh := h.cache.getFresh(probe.key, h.now())
 	if !fresh {

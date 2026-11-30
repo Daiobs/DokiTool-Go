@@ -240,7 +240,7 @@ func (c *Client) lookupPublicIPs(ctx context.Context, host string) ([]netip.Addr
 		if call, ok := c.dnsInflight[key]; ok {
 			call.waiters++
 			c.dnsMu.Unlock()
-			return c.awaitDNSInflight(ctx, call)
+			return c.awaitDNSInflight(ctx, key, call)
 		}
 		lookupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		call := &dnsInflightCall{
@@ -253,24 +253,34 @@ func (c *Client) lookupPublicIPs(ctx context.Context, host string) ([]netip.Addr
 
 		go func() {
 			defer cancel()
-			ips, err := c.resolveAndCachePublicIPs(lookupCtx, key, host, true)
-			c.dnsMu.Lock()
-			call.ips = ips
-			call.err = err
-			if c.dnsInflight[key] == call {
-				delete(c.dnsInflight, key)
-			}
-			close(call.done)
-			c.dnsMu.Unlock()
+			var ips []netip.Addr
+			var err error
+			completed := false
+			defer func() {
+				c.dnsMu.Lock()
+				if completed {
+					call.ips = ips
+					call.err = err
+				} else {
+					call.err = ErrPolicy
+				}
+				if c.dnsInflight[key] == call {
+					delete(c.dnsInflight, key)
+				}
+				close(call.done)
+				c.dnsMu.Unlock()
+			}()
+			ips, err = c.resolveAndCachePublicIPs(lookupCtx, key, host, true)
+			completed = true
 		}()
-		return c.awaitDNSInflight(ctx, call)
+		return c.awaitDNSInflight(ctx, key, call)
 	}
 	c.dnsMu.Unlock()
 
 	return c.resolveAndCachePublicIPs(ctx, key, host, false)
 }
 
-func (c *Client) awaitDNSInflight(ctx context.Context, call *dnsInflightCall) ([]netip.Addr, error) {
+func (c *Client) awaitDNSInflight(ctx context.Context, key string, call *dnsInflightCall) ([]netip.Addr, error) {
 	select {
 	case <-call.done:
 		if call.err != nil {
@@ -289,8 +299,13 @@ func (c *Client) awaitDNSInflight(ctx context.Context, call *dnsInflightCall) ([
 	case <-ctx.Done():
 		c.dnsMu.Lock()
 		call.waiters--
-		if call.waiters <= 0 && call.cancel != nil {
-			call.cancel()
+		if call.waiters <= 0 {
+			if c.dnsInflight[key] == call {
+				delete(c.dnsInflight, key)
+			}
+			if call.cancel != nil {
+				call.cancel()
+			}
 		}
 		c.dnsMu.Unlock()
 		return nil, ctx.Err()

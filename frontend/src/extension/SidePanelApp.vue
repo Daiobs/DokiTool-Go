@@ -361,6 +361,8 @@ async function runParseUrl(
       : extractFirstActiveParseUrl(rawCandidate);
   if (!matched) {
     parseGeneration += 1;
+    inFlightResolves.clear();
+    resolvingItemIds.value = new Set();
     isParsing.value = false;
     parseStageText.value = "";
     activeMedia.value = null;
@@ -387,6 +389,8 @@ async function runParseUrl(
     activeResultDedupeKey.value = "";
   }
   const myGen = ++parseGeneration;
+  inFlightResolves.clear();
+  resolvingItemIds.value = new Set();
   isParsing.value = true;
   parseStageText.value = "";
   parseError.value = "";
@@ -712,7 +716,9 @@ function handleLazyItemResolve(
     done(item);
     return;
   }
-  const existing = inFlightResolves.get(item.id);
+  const startGen = parseGeneration;
+  const resolveKey = `${startGen}:${item.id}`;
+  const existing = inFlightResolves.get(resolveKey);
   if (existing) {
     void existing.then(done);
     return;
@@ -723,9 +729,9 @@ function handleLazyItemResolve(
   const nextSet = new Set(resolvingItemIds.value);
   nextSet.add(item.id);
   resolvingItemIds.value = nextSet;
-  const startGen = parseGeneration;
 
-  const promise = (async (): Promise<MediaItem | null> => {
+  let promise: Promise<MediaItem | null> | null = null;
+  promise = (async (): Promise<MediaItem | null> => {
     try {
       const rpc = resolveUrl
         ? await sendSidePanelRequest({
@@ -783,14 +789,18 @@ function handleLazyItemResolve(
       }
       return resolvedItem;
     } finally {
-      inFlightResolves.delete(item.id);
-      const cleanSet = new Set(resolvingItemIds.value);
-      cleanSet.delete(item.id);
-      resolvingItemIds.value = cleanSet;
+      if (inFlightResolves.get(resolveKey) === promise) {
+        inFlightResolves.delete(resolveKey);
+      }
+      if (startGen === parseGeneration) {
+        const cleanSet = new Set(resolvingItemIds.value);
+        cleanSet.delete(item.id);
+        resolvingItemIds.value = cleanSet;
+      }
     }
   })();
 
-  inFlightResolves.set(item.id, promise);
+  inFlightResolves.set(resolveKey, promise);
   void promise.then(done);
 }
 

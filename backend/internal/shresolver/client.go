@@ -593,7 +593,6 @@ func (c *Client) ResolveBilibiliPending(parent context.Context, bvid string, cid
 	return play, finish, nil
 }
 
-// ShanghaiStatsSnapshot returns a point-in-time snapshot of direct-mode Shanghai resolution counters.
 // ShanghaiTotalHits returns cumulative Shanghai resolution hits lock-free via atomics.
 func (c *Client) ShanghaiTotalHits() uint64 {
 	if c == nil {
@@ -602,6 +601,7 @@ func (c *Client) ShanghaiTotalHits() uint64 {
 	return c.stats.channels[chAnonIdx].hits.Load() + c.stats.channels[chOwnerIdx].hits.Load()
 }
 
+// ShanghaiStatsSnapshot returns a point-in-time snapshot of direct-mode Shanghai resolution counters.
 func (c *Client) ShanghaiStatsSnapshot() StatsSnapshot {
 	if c == nil {
 		return StatsSnapshot{Mode: "off"}

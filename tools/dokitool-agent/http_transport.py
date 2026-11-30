@@ -4,7 +4,6 @@ Zero third-party dependencies (Python 3.9+ standard library only).
 """
 from __future__ import annotations
 
-from collections import OrderedDict, deque
 import http.client
 import ipaddress
 import os
@@ -193,7 +192,7 @@ class _PinnedConnectionPool:
         self._max_idle_total = max(1, int(max_idle_total))
         self._max_idle_per_key = max(1, int(max_idle_per_key))
         self._idle_ttl = max(1.0, float(idle_ttl))
-        self._idle: dict[tuple[str, str, int, str], deque[tuple[http.client.HTTPConnection, float]]] = {}
+        self._idle: dict[tuple[str, str, int, str], list[tuple[http.client.HTTPConnection, float]]] = {}
         self._total_idle = 0
         self._closed = False
 
@@ -202,7 +201,7 @@ class _PinnedConnectionPool:
         empty_keys: list[tuple[str, str, int, str]] = []
         for key, dq in self._idle.items():
             while dq and (now - dq[0][1]) >= self._idle_ttl:
-                conn, _ = dq.popleft()
+                conn, _ = dq.pop(0)
                 self._total_idle -= 1
                 to_close.append(conn)
             if not dq:
@@ -250,9 +249,9 @@ class _PinnedConnectionPool:
                 to_close.append(conn)
             else:
                 to_close.extend(self._evict_expired_locked(now))
-                dq = self._idle.setdefault(key, deque())
+                dq = self._idle.setdefault(key, [])
                 if len(dq) >= self._max_idle_per_key:
-                    old_conn, _ = dq.popleft()
+                    old_conn, _ = dq.pop(0)
                     self._total_idle -= 1
                     to_close.append(old_conn)
                 while self._total_idle >= self._max_idle_total and self._idle:
@@ -264,7 +263,7 @@ class _PinnedConnectionPool:
                             oldest_key = k
                     if oldest_key is None:
                         break
-                    old_conn, _ = self._idle[oldest_key].popleft()
+                    old_conn, _ = self._idle[oldest_key].pop(0)
                     self._total_idle -= 1
                     if not self._idle[oldest_key]:
                         del self._idle[oldest_key]
@@ -310,9 +309,30 @@ class _PooledHTTPResponse:
         self._closed = False
         self._errored = False
         self.status = raw_resp.status
+        self.reason = getattr(raw_resp, "reason", "")
         self.headers = raw_resp.headers
         self.fp = getattr(raw_resp, "fp", None)
         self.sock = getattr(conn, "sock", None)
+
+    def __enter__(self) -> _PooledHTTPResponse:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if exc_type is not None:
+            self._errored = True
+        self.close()
+
+    def getcode(self) -> int:
+        return self.status
+
+    def info(self) -> Any:
+        return self.headers
+
+    def getheader(self, name: str, default: Any = None) -> Any:
+        return self._resp.getheader(name, default)
+
+    def isclosed(self) -> bool:
+        return self._closed or self._resp.isclosed()
 
     def read(self, amt: int | None = None) -> bytes:
         try:
@@ -461,7 +481,7 @@ class SafeHTTPFetcher:
         self._ssl_context: ssl.SSLContext | None = None
         self._pool = _PinnedConnectionPool()
         self._dns_lock = threading.Lock()
-        self._dns_cache: OrderedDict[tuple[str, int], tuple[tuple[str, ...], float]] = OrderedDict()
+        self._dns_cache: dict[tuple[str, int], tuple[tuple[str, ...], float]] = {}
 
     def close(self) -> None:
         """Close all idle keep-alive sockets held by this fetcher."""
@@ -509,14 +529,14 @@ class SafeHTTPFetcher:
                         cached = self._dns_cache.get(cache_key)
                         if cached is not None:
                             ips, exp = cached
+                            del self._dns_cache[cache_key]
                             if now < exp:
-                                self._dns_cache.move_to_end(cache_key)
                                 valid_ips = tuple(
                                     ip for ip in ips if is_public_ip(ipaddress.ip_address(ip))
                                 )
                                 if valid_ips and len(valid_ips) == len(ips):
+                                    self._dns_cache[cache_key] = (valid_ips, exp)
                                     return parsed_no_dns, valid_ips
-                            del self._dns_cache[cache_key]
                     parsed, resolved_ips = validate_and_resolve_remote_url(
                         url, allow_loopback=allow_loopback, resolve_dns=True,
                         resolver=None, allowed_ports=ports,
@@ -524,10 +544,10 @@ class SafeHTTPFetcher:
                     )
                     if resolved_ips and all(is_public_ip(ipaddress.ip_address(ip)) for ip in resolved_ips):
                         with self._dns_lock:
+                            self._dns_cache.pop(cache_key, None)
                             self._dns_cache[cache_key] = (resolved_ips, time.monotonic() + _DNS_CACHE_TTL_SECONDS)
-                            self._dns_cache.move_to_end(cache_key)
                             while len(self._dns_cache) > _DNS_CACHE_MAX_ENTRIES:
-                                self._dns_cache.popitem(last=False)
+                                del self._dns_cache[next(iter(self._dns_cache))]
                     return parsed, resolved_ips
             return validate_and_resolve_remote_url(
                 url, allow_loopback=allow_loopback, resolve_dns=True,
@@ -665,19 +685,20 @@ class SafeHTTPFetcher:
                 status = int(getattr(resp, "status", 200))
                 hdrs = _lower_headers(getattr(resp, "headers", None))
                 if status in (301, 302, 303, 307, 308):
-                    cl_raw = hdrs.get("content-length", "").strip()
-                    if cl_raw.isdigit() and int(cl_raw) <= 4096:
-                        try:
-                            resp.read(int(cl_raw) + 1)
-                        except Exception:
-                            pass
+                    if allow_redirects:
+                        cl_raw = hdrs.get("content-length", "").strip()
+                        if cl_raw.isdigit() and int(cl_raw) <= 4096:
+                            try:
+                                resp.read(int(cl_raw) + 1)
+                            except Exception:
+                                pass
                     resp.close()
                     current = self._redirects.resolve_next_url(
                         current, status, hdrs, hops=hops, allow_redirects=allow_redirects
                     )
                     hops += 1
                     continue
-                if status >= 400:
+                if status < 200 or status >= 300:
                     err_chunks: list[bytes] = []
                     try:
                         _stream_bounded(

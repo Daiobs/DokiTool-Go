@@ -93,6 +93,11 @@ func (p *Parser) resolveRedirect(ctx context.Context, raw string) (string, error
 	}
 	if err == nil && len(response.History) > 0 {
 		for _, location := range response.History {
+			if stopWhenAwemeIDFound(location) {
+				return location, nil
+			}
+		}
+		for _, location := range response.History {
 			if extractAwemeID(location) != "" {
 				return location, nil
 			}
@@ -109,6 +114,11 @@ func (p *Parser) resolveRedirect(ctx context.Context, raw string) (string, error
 		return "", ctx.Err()
 	}
 	if err == nil {
+		for _, location := range response.History {
+			if stopWhenAwemeIDFound(location) {
+				return location, nil
+			}
+		}
 		for _, location := range response.History {
 			if extractAwemeID(location) != "" {
 				return location, nil

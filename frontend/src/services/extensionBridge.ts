@@ -38,7 +38,7 @@ interface CachedPingEntry {
   sendMessage: ChromeExternalRuntimeLike["sendMessage"];
   extensionId: string;
   state: ExtensionBridgeState;
-  expiresAt: number;
+  cachedAt: number;
 }
 
 let cachedPing: CachedPingEntry | null = null;
@@ -205,7 +205,7 @@ export async function pingInstalledExtension(options?: {
     cachedPing.runtime === runtime &&
     cachedPing.sendMessage === runtime.sendMessage &&
     cachedPing.extensionId === targetExtensionId &&
-    now < cachedPing.expiresAt
+    now - cachedPing.cachedAt < cacheTtlMs
   ) {
     return {
       ...cachedPing.state,
@@ -252,7 +252,7 @@ export async function pingInstalledExtension(options?: {
       sendMessage: runtime.sendMessage,
       extensionId: targetExtensionId,
       state: { ...state, capabilities: [...capabilities] },
-      expiresAt: Date.now() + (cacheTtlMs > 0 ? cacheTtlMs : EXTENSION_BRIDGE_PING_CACHE_TTL_MS),
+      cachedAt: Date.now(),
     };
   }
   return state;

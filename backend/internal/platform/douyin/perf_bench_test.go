@@ -91,4 +91,41 @@ func TestDouyinShortlinkAndLivePhotoPerf(t *testing.T) {
 		}
 		t.Logf("METRIC douyin_live_photo_12_vids elapsed_ms=%d calls=%d max_in_flight=%d", elapsed.Milliseconds(), calls.Load(), maxInFlight.Load())
 	})
+
+	t.Run("head_fallback_prefers_aweme_id_and_mix_id_over_non_numeric_hop", func(t *testing.T) {
+		// Case 1: 2-hop HEAD redirect share/landing -> video/7628438784602389247
+		p1 := New(executorFunc(func(ctx context.Context, req fetch.Request) (fetch.Response, error) {
+			if req.Method == http.MethodGet {
+				return fetch.Response{}, fmt.Errorf("simulated get failure")
+			}
+			return fetch.Response{
+				StatusCode: http.StatusFound,
+				URL:        "https://m.douyin.com/share/landing",
+				History: []string{
+					"https://m.douyin.com/share/landing",
+					"https://www.douyin.com/video/7628438784602389247",
+				},
+			}, nil
+		}), nil)
+		got1, err := p1.resolveRedirect(context.Background(), "https://v.douyin.com/twoHop/")
+		if err != nil || got1 != "https://www.douyin.com/video/7628438784602389247" {
+			t.Fatalf("2-hop HEAD fallback got=%q err=%v, want video URL", got1, err)
+		}
+
+		// Case 2: 1-hop HEAD redirect to query-only ?mix_id=...
+		p2 := New(executorFunc(func(ctx context.Context, req fetch.Request) (fetch.Response, error) {
+			if req.Method == http.MethodGet {
+				return fetch.Response{}, fmt.Errorf("simulated get failure")
+			}
+			return fetch.Response{
+				StatusCode: http.StatusFound,
+				URL:        req.URL,
+				History:    []string{"https://www.douyin.com/?mix_id=7123456789012345678"},
+			}, nil
+		}), nil)
+		got2, err := p2.resolveRedirect(context.Background(), "https://v.douyin.com/mixOnly/")
+		if err != nil || got2 != "https://www.douyin.com/?mix_id=7123456789012345678" {
+			t.Fatalf("mix_id HEAD fallback got=%q err=%v, want mix_id URL", got2, err)
+		}
+	})
 }

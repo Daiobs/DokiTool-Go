@@ -540,14 +540,12 @@ export function createBackgroundController(
           tasks.set(req.taskId, resetTask);
           badgeController.updateBadge();
           await broadcastTasksUpdated();
-          void trackBackgroundJob(
-            downloadCoordinator.dispatchSpecTaskToOffscreen(
-              req.taskId,
-              retryPayload.spec,
-              needsManualRefresh
-                ? { forceRefresh: true, skipAutoRefresh: true }
-                : undefined,
-            ),
+          downloadCoordinator.scheduleSpecDispatch(
+            req.taskId,
+            retryPayload.spec,
+            needsManualRefresh
+              ? { forceRefresh: true, skipAutoRefresh: true }
+              : undefined,
           );
           return okRpc({ task: resetTask });
         }

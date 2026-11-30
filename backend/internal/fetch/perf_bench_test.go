@@ -172,4 +172,47 @@ func TestFetchRedirectKeepAliveAndDNSSingleflightPerf(t *testing.T) {
 			t.Fatal("StopRedirect must never be called for disallowed redirect targets")
 		}
 	})
+
+	t.Run("cold_dns_singleflight_cancel_removes_inflight_for_live_caller", func(t *testing.T) {
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var calls atomic.Int64
+		c := NewWithResolver(resolverFunc(func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			n := calls.Add(1)
+			if n == 1 {
+				close(firstEntered)
+				<-ctx.Done()
+				<-releaseFirst
+				return nil, ctx.Err()
+			}
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		}))
+		c.dnsCacheTTL = 10 * time.Second
+		defer c.CloseIdleConnections()
+
+		ctxA, cancelA := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := c.lookupPublicIPs(ctxA, "slow-cancel.example.test")
+			errCh <- err
+		}()
+		<-firstEntered
+		cancelA()
+		if err := <-errCh; err != context.Canceled {
+			t.Fatalf("caller A expected context.Canceled, got %v", err)
+		}
+		// While first lookup goroutine is still unwinding (releaseFirst blocked),
+		// caller B with a live context MUST start a fresh lookup and succeed cleanly.
+		ips, err := c.lookupPublicIPs(context.Background(), "slow-cancel.example.test")
+		close(releaseFirst)
+		if err != nil {
+			t.Fatalf("caller B must not inherit canceled inflight lookup, got %v", err)
+		}
+		if len(ips) != 1 || ips[0].String() != "93.184.216.34" {
+			t.Fatalf("unexpected caller B ips: %v", ips)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected 2 distinct DNS lookups after caller A canceled, got %d", calls.Load())
+		}
+	})
 }

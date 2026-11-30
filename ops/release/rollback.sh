@@ -98,7 +98,7 @@ SERVICE_NAME="${DOKITOOL_SERVICE_NAME:-dokitool-go.service}"
 SYSTEMD_DROPIN_DIR="${DOKITOOL_SYSTEMD_DROPIN_DIR:-/etc/systemd/system/${SERVICE_NAME}.d}"
 STOP_TIMEOUT_SEC="${DOKITOOL_STOP_TIMEOUT_SEC:-315}"
 SMOKE_POLL_SLEEP="${DOKITOOL_SMOKE_POLL_SLEEP:-0.2}"
-if ! [[ "$SMOKE_POLL_SLEEP" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+if ! [[ "$SMOKE_POLL_SLEEP" =~ ^(0\.[0-9]*[1-9][0-9]*|[1-4](\.[0-9]+)?|5(\.0+)?)$ ]]; then
   SMOKE_POLL_SLEEP="0.2"
 fi
 

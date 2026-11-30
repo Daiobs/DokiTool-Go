@@ -617,10 +617,11 @@ def _download_variant_files(
                         }
                         return [entry], False, warnings
                     finally:
-                        if mux_succeeded or not resume:
+                        if mux_succeeded or not (resume and (v_rec is not None or bool(resume_key_prefix))):
                             _unlink_if_regular(v_part)
-                            _unlink_if_regular(a_part)
                             _unlink_if_regular(v_rec)
+                        if mux_succeeded or not (resume and (a_rec is not None or bool(resume_key_prefix))):
+                            _unlink_if_regular(a_part)
                             _unlink_if_regular(a_rec)
             warnings.append(
                 "Selected variant is video-only (has_audio=false) and no compatible companion audio track was available; saved silent video."
@@ -781,10 +782,11 @@ def _download_variant_files(
             mux_done = True
             return [{"role": "muxed", "file": final_path.name, "bytes": nbytes}], False, warnings
         finally:
-            if mux_done or not resume:
+            if mux_done or not (resume and (v_rec_mux is not None or bool(resume_key_prefix))):
                 _unlink_if_regular(v_part_mux)
-                _unlink_if_regular(a_part_mux)
                 _unlink_if_regular(v_rec_mux)
+            if mux_done or not (resume and (a_rec_mux is not None or bool(resume_key_prefix))):
+                _unlink_if_regular(a_part_mux)
                 _unlink_if_regular(a_rec_mux)
     if kind == "hls":
         urls = _collect_direct_urls(delivery.get("sources") or [], preferred_source_id)

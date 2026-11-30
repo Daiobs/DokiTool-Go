@@ -117,7 +117,7 @@ case "$cmd" in
     exit 0
     ;;
   start)
-    if [ -z "${MOCK_SYSTEMCTL_FAIL_START_SUBSTR:-}" ]; then
+    if [ -z "${MOCK_SYSTEMCTL_FAIL_START_SUBSTR:-}" ] && [ -z "${MOCK_SYSTEMCTL_START_LOG:-}" ]; then
       exit 0
     fi
     ;;
@@ -210,6 +210,7 @@ case "$url" in
     ;;
   *"/assets/"*)
     rel="assets/${url#*/assets/}"
+    rel="${rel%%\?*}"
     if [ ! -f "$MOCK_FRONTEND_SYMLINK/$rel" ]; then
       exit 22
     fi

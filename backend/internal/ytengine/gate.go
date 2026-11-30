@@ -90,9 +90,11 @@ type gateDNSCacheEntry struct {
 }
 
 type gateDNSInflight struct {
-	done chan struct{}
-	ips  []netip.Addr
-	err  error
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	ips     []netip.Addr
+	err     error
 }
 
 // gateDNSCache caches verified public-IP DNS resolutions for a short 30s TTL
@@ -138,62 +140,96 @@ func (c *gateDNSCache) lookupPublicIPs(ctx context.Context, cleanHost string, re
 		return out, nil
 	}
 	if call, waiting := c.inflight[cleanHost]; waiting {
+		call.waiters++
 		c.mu.Unlock()
-		select {
-		case <-call.done:
-			if call.err != nil {
-				return nil, call.err
-			}
-			return append([]netip.Addr(nil), call.ips...), nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+		return c.awaitInflight(ctx, cleanHost, call)
 	}
-	call := &gateDNSInflight{done: make(chan struct{})}
+	lookupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	call := &gateDNSInflight{
+		done:    make(chan struct{}),
+		cancel:  cancel,
+		waiters: 1,
+	}
 	c.inflight[cleanHost] = call
 	c.mu.Unlock()
 
-	ips, err := lookupPublicHostIPsUncached(ctx, cleanHost, resolver)
-
-	c.mu.Lock()
-	delete(c.inflight, cleanHost)
-	if err != nil {
-		// Fail-closed: never cache errors or non-public resolutions; evict any stale entry.
-		delete(c.entries, cleanHost)
-	} else {
-		exp := c.now().Add(gateDNSCacheTTL)
-		if len(c.entries) >= gateDNSCacheMaxEntries {
-			cur := c.now()
-			var oldestKey string
-			var oldestExp time.Time
-			for k, v := range c.entries {
-				if !cur.Before(v.expiresAt) {
-					delete(c.entries, k)
-					continue
+	go func() {
+		defer cancel()
+		var ips []netip.Addr
+		var err error
+		completed := false
+		defer func() {
+			c.mu.Lock()
+			if c.inflight[cleanHost] == call {
+				delete(c.inflight, cleanHost)
+			}
+			if !completed {
+				err = fmt.Errorf("yt-dlp outbound dns lookup aborted for %s", cleanHost)
+				delete(c.entries, cleanHost)
+			} else if err != nil {
+				// Fail-closed: never cache errors or non-public resolutions; evict any stale entry
+				// unless the lookup was merely canceled after all waiters detached.
+				if !errors.Is(err, context.Canceled) {
+					delete(c.entries, cleanHost)
 				}
-				if oldestKey == "" || v.expiresAt.Before(oldestExp) {
-					oldestKey = k
-					oldestExp = v.expiresAt
+			} else {
+				exp := c.now().Add(gateDNSCacheTTL)
+				if len(c.entries) >= gateDNSCacheMaxEntries {
+					cur := c.now()
+					var oldestKey string
+					var oldestExp time.Time
+					for k, v := range c.entries {
+						if !cur.Before(v.expiresAt) {
+							delete(c.entries, k)
+							continue
+						}
+						if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+							oldestKey = k
+							oldestExp = v.expiresAt
+						}
+					}
+					if len(c.entries) >= gateDNSCacheMaxEntries && oldestKey != "" {
+						delete(c.entries, oldestKey)
+					}
+				}
+				c.entries[cleanHost] = gateDNSCacheEntry{
+					ips:       append([]netip.Addr(nil), ips...),
+					expiresAt: exp,
 				}
 			}
-			if len(c.entries) >= gateDNSCacheMaxEntries && oldestKey != "" {
-				delete(c.entries, oldestKey)
+			call.ips = ips
+			call.err = err
+			close(call.done)
+			c.mu.Unlock()
+		}()
+		ips, err = lookupPublicHostIPsUncached(lookupCtx, cleanHost, resolver)
+		completed = true
+	}()
+
+	return c.awaitInflight(ctx, cleanHost, call)
+}
+
+func (c *gateDNSCache) awaitInflight(ctx context.Context, cleanHost string, call *gateDNSInflight) ([]netip.Addr, error) {
+	select {
+	case <-call.done:
+		if call.err != nil {
+			return nil, call.err
+		}
+		return append([]netip.Addr(nil), call.ips...), nil
+	case <-ctx.Done():
+		c.mu.Lock()
+		call.waiters--
+		if call.waiters <= 0 {
+			if c.inflight[cleanHost] == call {
+				delete(c.inflight, cleanHost)
+			}
+			if call.cancel != nil {
+				call.cancel()
 			}
 		}
-		c.entries[cleanHost] = gateDNSCacheEntry{
-			ips:       append([]netip.Addr(nil), ips...),
-			expiresAt: exp,
-		}
+		c.mu.Unlock()
+		return nil, ctx.Err()
 	}
-	call.ips = ips
-	call.err = err
-	close(call.done)
-	c.mu.Unlock()
-
-	if err != nil {
-		return nil, err
-	}
-	return append([]netip.Addr(nil), ips...), nil
 }
 
 func lookupPublicHostIPsUncached(ctx context.Context, cleanHost string, resolver Resolver) ([]netip.Addr, error) {

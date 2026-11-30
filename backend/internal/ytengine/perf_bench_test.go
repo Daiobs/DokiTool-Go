@@ -14,6 +14,12 @@ type slowCountingResolver struct {
 	calls atomic.Int64
 }
 
+type gateFuncResolver func(ctx context.Context, network, host string) ([]netip.Addr, error)
+
+func (f gateFuncResolver) LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	return f(ctx, network, host)
+}
+
 func (r *slowCountingResolver) LookupNetIP(ctx context.Context, _ string, _ string) ([]netip.Addr, error) {
 	r.calls.Add(1)
 	if r.delay > 0 {
@@ -112,5 +118,56 @@ func TestSizeProbeCandidateEfficiencyAndGateDNSCache(t *testing.T) {
 	}
 	if res.calls.Load() != 2 {
 		t.Fatalf("expected invalidated host to re-resolve (calls=2), got %d", res.calls.Load())
+	}
+
+	// Verify singleflight leader cancellation does NOT fail an innocent concurrent waiter
+	started := make(chan struct{})
+	unblock := make(chan struct{})
+	var sfCalls atomic.Int64
+	gateCache := newGateDNSCache()
+	sfResolver := gateFuncResolver(func(ctx context.Context, _ string, _ string) ([]netip.Addr, error) {
+		if sfCalls.Add(1) == 1 {
+			close(started)
+			<-unblock
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return []netip.Addr{netip.MustParseAddr("142.250.190.78")}, nil
+	})
+	ctxA, cancelA := context.WithCancel(context.Background())
+	errA := make(chan error, 1)
+	go func() {
+		_, err := gateCache.lookupPublicIPs(ctxA, "sf-leader-cancel.example", sfResolver)
+		errA <- err
+	}()
+	<-started
+	resB := make(chan error, 1)
+	go func() {
+		ips, err := gateCache.lookupPublicIPs(context.Background(), "sf-leader-cancel.example", sfResolver)
+		if err == nil && len(ips) != 1 {
+			err = context.DeadlineExceeded
+		}
+		resB <- err
+	}()
+	// Wait briefly until waiter B joins inflight
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		gateCache.mu.Lock()
+		c := gateCache.inflight["sf-leader-cancel.example"]
+		joined := c != nil && c.waiters >= 2
+		gateCache.mu.Unlock()
+		if joined {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancelA()
+	if err := <-errA; err != context.Canceled {
+		t.Fatalf("leader A expected context.Canceled, got %v", err)
+	}
+	close(unblock)
+	if err := <-resB; err != nil {
+		t.Fatalf("waiter B must succeed despite leader A cancellation, got %v", err)
 	}
 }
