@@ -110,7 +110,7 @@ class Phase5UnifiedUXTests(unittest.TestCase):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
         self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
         handler_cls.base_url = self.base_url
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         self.thread.start()
         self.local_fetcher = security.SafeHTTPFetcher(
             timeout=5.0,
@@ -681,7 +681,7 @@ class Phase5UnifiedUXTests(unittest.TestCase):
                     self.end_headers()
 
             server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RealMediaHandler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
             try:
                 base_url = f"http://127.0.0.1:{server.server_port}"

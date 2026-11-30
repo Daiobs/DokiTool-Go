@@ -173,7 +173,7 @@ class CLIAndSubtitlesTests(unittest.TestCase):
         handler_cls = type("BoundHandler", (_MockDokiToolHandler,), {"state": self.state})
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
         self.state.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         self.thread.start()
         self.local_fetcher = security.SafeHTTPFetcher(timeout=5.0, url_validator=lambda u, **kw: urllib.parse.urlsplit(u))
 
@@ -548,7 +548,7 @@ class CLIAndSubtitlesTests(unittest.TestCase):
                 self.end_headers()
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), PairHandler)
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         th.start()
         try:
             origin = f"http://127.0.0.1:{srv.server_port}"
@@ -670,7 +670,7 @@ class CLIAndSubtitlesTests(unittest.TestCase):
                 self.end_headers()
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), SlowDripHandler)
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         th.start()
         try:
             origin = f"http://127.0.0.1:{srv.server_port}"

@@ -299,6 +299,7 @@ func (r *countingDNSResolver) LookupNetIP(_ context.Context, _, _ string) ([]net
 }
 
 func TestFBWatchLocalHintZeroOutboundAndNotFound404(t *testing.T) {
+	t.Parallel()
 	const now int64 = 1793448000
 
 	dir := t.TempDir()

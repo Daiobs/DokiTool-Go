@@ -327,6 +327,7 @@ func TestStatsBoundedPlatformCodeChannelMatrix(t *testing.T) {
 
 // 2) Cache hits + singleflight coalescing + Shanghai PullBroker hits/queue_waits/fallbacks + admission queue waits.
 func TestStatsCacheSingleflightShanghaiAndAdmissionQueues(t *testing.T) {
+	t.Parallel()
 	ownerToken := randomPrintableToken(t, 48)
 	pullToken := randomPrintableToken(t, 48)
 	edgeKey := randomPrintableToken(t, 48)
@@ -721,6 +722,7 @@ func TestStatsCacheSingleflightShanghaiAndAdmissionQueues(t *testing.T) {
 
 // 3) End-to-end HTTP yt-dlp contention between owner and anonymous slow-platform requests.
 func TestStatsYTDLPContentionByChannelEndToEnd(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fixture requires unix")
 	}
@@ -1857,6 +1859,7 @@ func TestStatsPersistenceAtomicSaveLoadPruningAndFailSoft(t *testing.T) {
 }
 
 func TestStatsConcurrentRecordSnapshotSaveRace(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	snapPath := filepath.Join(dir, "race-snapshot.json")
 
@@ -1933,6 +1936,7 @@ func (s stubYTDLPStatsSource) StatsSnapshot() ytengine.SlotStatsSnapshot {
 }
 
 func TestStatsGenericYTDLPAndGenericSlowAdmission(t *testing.T) {
+	t.Parallel()
 	// 1. Nil and freshly initialized Stats emit zero-valued admission.generic_slow and ytdlp_generic.
 	var nilStats *Stats
 	nilStats.SetGenericYTDLPEngine(stubYTDLPStatsSource{snap: ytengine.SlotStatsSnapshot{Enabled: true}})

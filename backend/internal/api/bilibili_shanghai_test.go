@@ -466,6 +466,7 @@ func TestBilibiliShanghaiScenario1NormalMergeAndBrowserFetch(t *testing.T) {
 // Scenario 2: Shanghai timeout — bounded wait (~2.5s-3.0s), returns Japan overseas
 // result cleanly with browser_fetch="allowed", increments bilibili.fallbacks (not canceled).
 func TestBilibiliShanghaiScenario2TimeoutFallsBackToJapan(t *testing.T) {
+	t.Parallel()
 	const bvid = "BV1234567891"
 	const cid int64 = 102
 	baseNow := time.Date(2026, 11, 15, 1, 10, 0, 0, time.UTC)

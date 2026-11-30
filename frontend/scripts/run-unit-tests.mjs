@@ -9,6 +9,7 @@
  */
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -35,13 +36,33 @@ if (testFiles.length === 0) {
 }
 
 const extraArgs = process.argv.slice(2);
+const defaultConcurrency = Math.max(
+  1,
+  Math.min(
+    8,
+    typeof os.availableParallelism === "function"
+      ? os.availableParallelism()
+      : os.cpus().length || 1,
+  ),
+);
+const envConcurrency = Number.parseInt(
+  process.env.DOKITOOL_TEST_CONCURRENCY ?? "",
+  10,
+);
+const testConcurrency =
+  Number.isFinite(envConcurrency) && envConcurrency >= 1
+    ? envConcurrency
+    : defaultConcurrency;
+const hasExplicitConcurrency = extraArgs.some(
+  (arg) => arg === "--test-concurrency" || arg.startsWith("--test-concurrency="),
+);
 const result = spawnSync(
   process.execPath,
   [
     "--import",
     "./tests/helpers/register-ts.mjs",
     "--test",
-    "--test-concurrency=1",
+    ...(hasExplicitConcurrency ? [] : [`--test-concurrency=${testConcurrency}`]),
     ...extraArgs,
     ...testFiles,
   ],

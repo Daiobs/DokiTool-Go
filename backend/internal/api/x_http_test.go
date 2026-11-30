@@ -237,6 +237,7 @@ func countInvocationMarkers(t *testing.T, dir string) int {
 }
 
 func TestYTDLPBusyDoesNotExhaustGlobalParsePoolForLegacyPlatforms(t *testing.T) {
+	t.Parallel()
 	const now int64 = 1793448000
 	douyinBytes, err := os.ReadFile("../../../docs/schema/unified-v1/examples/01-douyin-quality-and-cdn.json")
 	if err != nil {

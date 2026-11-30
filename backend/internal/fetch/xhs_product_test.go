@@ -25,6 +25,7 @@ import (
 // synthetic, but the request traverses real TLS/HTTP1 or TLS/HTTP2 -> bounded
 // fetch -> original XHS parser/adapter -> formal parse/resolve API.
 func TestXHSChrome131FormalAPIThroughFrozenPHPPageFixtures(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile("../platform/xiaohongshu/testdata/php-baseline.json")
 	if err != nil {
 		t.Fatal(err)

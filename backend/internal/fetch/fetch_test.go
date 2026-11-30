@@ -674,6 +674,7 @@ func TestStrictMediaHeadersRemainsIsolatedFromKeepAlivePool(t *testing.T) {
 }
 
 func TestCloseIdleConnectionsAndConcurrentPoolEviction(t *testing.T) {
+	t.Parallel()
 	// Safe no-op on nil and zero-value Client.
 	var nilClient *Client
 	nilClient.CloseIdleConnections()
@@ -1254,15 +1255,18 @@ func TestOrderIPv4FirstAndPreferPooledIP(t *testing.T) {
 }
 
 func TestMultiIPDialTimeoutConvergencePreservesBodyRead(t *testing.T) {
+	t.Parallel()
 	blackholeIP := netip.MustParseAddr("93.184.216.10")
 	healthyIP := netip.MustParseAddr("93.184.216.11")
 
 	for _, strict := range []bool{false, true} {
+		strict := strict
 		name := "pooled"
 		if strict {
 			name = "strict-unpooled"
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			srv, roots, _ := newPoolTestServer(t, true, []string{"api.example.test"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if strict {
 					w.Header().Set("Content-Range", "bytes 0-9/100")

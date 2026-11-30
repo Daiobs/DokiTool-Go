@@ -63,6 +63,173 @@ def _make_frontend_tar(files: dict[str, bytes]) -> tuple[bytes, dict[str, str]]:
 
 
 class ReleaseScriptsContractTests(unittest.TestCase):
+    _shared_bin_tmp: tempfile.TemporaryDirectory[str] | None = None
+    _shared_bin_dir: Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls._shared_bin_tmp = tempfile.TemporaryDirectory(prefix="dokitool-release-mockbin-")
+        bin_dir = Path(cls._shared_bin_tmp.name)
+        cls._shared_bin_dir = bin_dir
+
+        # Reusable stateless mock executables (parameterized per-sandbox via MOCK_* env vars)
+        # avoid repeated OS first-exec scanning across sandboxes while keeping sandboxes 100% isolated.
+        _write_exec(
+            bin_dir / "gh",
+            """#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "$MOCK_GH_LOG"
+if [ "${1:-}" = "release" ] && [ "${2:-}" = "download" ]; then
+  out_dir=""
+  patterns=()
+  shift 3
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dir) out_dir="$2"; shift 2 ;;
+      --pattern) patterns+=("$2"); shift 2 ;;
+      --repo) shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  for p in "${patterns[@]}"; do
+    cp "$MOCK_ARTIFACTS_DIR/$p" "$out_dir/$p"
+  done
+  exit 0
+fi
+if [ "${1:-}" = "attestation" ] && [ "${2:-}" = "verify" ]; then
+  test -s "$3"
+  exit 0
+fi
+exit 1
+""",
+        )
+
+        # Reusable systemctl shim: bash fast-path for simple verbs, Python drop-in resolver for show/fail-start
+        _write_exec(
+            bin_dir / "systemctl",
+            """#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "$MOCK_SYSTEMCTL_LOG"
+cmd="${1:-}"
+case "$cmd" in
+  ""|daemon-reload|stop|reset-failed|is-active)
+    exit 0
+    ;;
+  start)
+    if [ -z "${MOCK_SYSTEMCTL_FAIL_START_SUBSTR:-}" ]; then
+      exit 0
+    fi
+    ;;
+  show)
+    if [ "${2:-}" = "-p" ] && [ "${3:-}" = "MainPID" ]; then
+      echo "0"
+      exit 0
+    fi
+    ;;
+esac
+exec "${DOKITOOL_PYTHON_BIN:-python3}" - "$@" <<'PY'
+import os, sys
+from pathlib import Path
+
+dropin_dir = Path(os.environ["MOCK_DROPIN_DIR"])
+args = sys.argv[1:]
+cmd = args[0] if args else ""
+
+def resolve_dropins():
+    exec_start = ""
+    exec_reload = ""
+    for conf in sorted(dropin_dir.glob("*.conf"), key=lambda p: p.name.encode("utf-8")):
+        in_service = False
+        for raw in conf.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                in_service = line.lower() == "[service]"
+                continue
+            if not in_service:
+                continue
+            if line.startswith("ExecStart="):
+                val = line[len("ExecStart="):].strip()
+                if val:
+                    exec_start = val
+            elif line.startswith("ExecReload="):
+                val = line[len("ExecReload="):].strip()
+                if val:
+                    exec_reload = val
+    return exec_start, exec_reload
+
+if cmd == "start":
+    exec_start, _ = resolve_dropins()
+    start_log = os.environ.get("MOCK_SYSTEMCTL_START_LOG", "")
+    if start_log:
+        with open(start_log, "a", encoding="utf-8") as fh:
+            fh.write(exec_start + "\\n")
+    fail_sub = os.environ.get("MOCK_SYSTEMCTL_FAIL_START_SUBSTR", "")
+    if fail_sub and fail_sub in exec_start:
+        sys.exit(1)
+    sys.exit(0)
+
+if cmd == "show":
+    prop = ""
+    for i, tok in enumerate(args):
+        if tok == "-p" and i + 1 < len(args):
+            prop = args[i + 1]
+    if prop == "MainPID":
+        print("0")
+        sys.exit(0)
+    exec_start, exec_reload = resolve_dropins()
+    if prop == "ExecStart":
+        print("ExecStart={ path=/bin/dokitool ; argv[]=" + exec_start + " ; }")
+    elif prop == "ExecReload":
+        print("ExecReload={ path=/bin/kill ; argv[]=" + exec_reload + " ; }" if exec_reload else "")
+    sys.exit(0)
+sys.exit(0)
+PY
+""",
+        )
+
+        # Pure-bash mock curl serving /api/platforms, /, and symlinked frontend files
+        _write_exec(
+            bin_dir / "curl",
+            """#!/usr/bin/env bash
+set -euo pipefail
+url="${!#}"
+case "$url" in
+  *"/api/platforms"*)
+    if [ "${MOCK_FAIL_SMOKE:-0}" = "1" ] && [[ "$url" == *"snap.example.com"* ]]; then
+      exit 22
+    fi
+    printf '{"code":"OK","data":{"platforms":[{"id":"p0"},{"id":"p1"},{"id":"p2"},{"id":"p3"},{"id":"p4"},{"id":"p5"},{"id":"p6"},{"id":"p7"},{"id":"p8"},{"id":"p9"},{"id":"p10"},{"id":"p11"},{"id":"p12"},{"id":"p13"},{"id":"p14"},{"id":"p15"}]}}\\n'
+    exit 0
+    ;;
+  */)
+    cat "$MOCK_FRONTEND_SYMLINK/index.html"
+    exit 0
+    ;;
+  *"/assets/"*)
+    rel="assets/${url#*/assets/}"
+    if [ ! -f "$MOCK_FRONTEND_SYMLINK/$rel" ]; then
+      exit 22
+    fi
+    exit 0
+    ;;
+esac
+exit 22
+""",
+        )
+
+        if shutil.which("flock") is None:
+            _write_exec(bin_dir / "flock", "#!/usr/bin/env bash\nexit 0\n")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._shared_bin_tmp is not None:
+            cls._shared_bin_tmp.cleanup()
+            cls._shared_bin_tmp = None
+        super().tearDownClass()
+
     def _setup_sandbox(
         self,
         tmp: Path,
@@ -161,139 +328,27 @@ class ReleaseScriptsContractTests(unittest.TestCase):
         )
         conf_path.chmod(0o644)
 
-        # Mock gh (records verify calls and copies staged artifacts)
         gh_log = state_dir / "gh.log"
-        _write_exec(
-            bin_dir / "gh",
-            f"""#!/usr/bin/env bash
-set -euo pipefail
-printf '%s\\n' "$*" >> "{gh_log}"
-if [ "${{1:-}}" = "release" ] && [ "${{2:-}}" = "download" ]; then
-  out_dir=""
-  patterns=()
-  shift 3
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --dir) out_dir="$2"; shift 2 ;;
-      --pattern) patterns+=("$2"); shift 2 ;;
-      --repo) shift 2 ;;
-      *) shift ;;
-    esac
-  done
-  for p in "${{patterns[@]}}"; do
-    cp "{artifacts_dir}/$p" "$out_dir/$p"
-  done
-  exit 0
-fi
-if [ "${{1:-}}" = "attestation" ] && [ "${{2:-}}" = "verify" ]; then
-  test -s "$3"
-  exit 0
-fi
-exit 1
-""",
-        )
-
-        # Mock systemctl that genuinely resolves the highest lexicographical ExecStart/ExecReload drop-in!
         systemctl_log = state_dir / "systemctl.log"
-        _write_exec(
-            bin_dir / "systemctl",
-            f"""#!/usr/bin/env python3
-import os, sys
-from pathlib import Path
-
-dropin_dir = Path({str(dropin_dir)!r})
-log_path = Path({str(systemctl_log)!r})
-args = sys.argv[1:]
-with log_path.open("a", encoding="utf-8") as fh:
-    fh.write(" ".join(args) + "\\n")
-if not args:
-    sys.exit(0)
-cmd = args[0]
-if cmd in ("daemon-reload", "stop", "start"):
-    sys.exit(0)
-if cmd == "reset-failed":
-    sys.exit(0)
-if cmd == "is-active":
-    sys.exit(0)
-if cmd == "show":
-    prop = ""
-    value_only = "--value" in args
-    for i, tok in enumerate(args):
-        if tok == "-p" and i + 1 < len(args):
-            prop = args[i + 1]
-    if prop == "MainPID":
-        print("0")
-        sys.exit(0)
-    exec_start = ""
-    exec_reload = ""
-    for conf in sorted(dropin_dir.glob("*.conf"), key=lambda p: p.name.encode("utf-8")):
-        in_service = False
-        for raw in conf.read_text(encoding="utf-8").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("[") and line.endswith("]"):
-                in_service = line.lower() == "[service]"
-                continue
-            if not in_service:
-                continue
-            if line.startswith("ExecStart="):
-                val = line[len("ExecStart="):].strip()
-                if val:
-                    exec_start = val
-            elif line.startswith("ExecReload="):
-                val = line[len("ExecReload="):].strip()
-                if val:
-                    exec_reload = val
-    if prop == "ExecStart":
-        print("ExecStart={{ path=/bin/dokitool ; argv[]=" + exec_start + " ; }}")
-    elif prop == "ExecReload":
-        print("ExecReload={{ path=/bin/kill ; argv[]=" + exec_reload + " ; }}" if exec_reload else "")
-    sys.exit(0)
-sys.exit(0)
-""",
-        )
-
-        # Mock curl serving /api/platforms, /, and symlinked frontend files
-        _write_exec(
-            bin_dir / "curl",
-            f"""#!/usr/bin/env python3
-import json, sys
-from pathlib import Path
-
-fail_smoke = {fail_smoke!r}
-symlink = Path({str(frontend_symlink)!r})
-url = sys.argv[-1]
-if "/api/platforms" in url:
-    if fail_smoke and "snap.example.com" in url:
-        sys.exit(22)
-    print(json.dumps({{"code": "OK", "data": {{"platforms": [{{"id": f"p{{i}}"}} for i in range(16)]}}}}))
-    sys.exit(0)
-if url.endswith("/"):
-    print((symlink / "index.html").read_text(encoding="utf-8"))
-    sys.exit(0)
-if "/assets/" in url:
-    rel = "assets/" + url.split("/assets/", 1)[1]
-    target = symlink / rel
-    if not target.is_file():
-        sys.exit(22)
-    sys.exit(0)
-sys.exit(22)
-""",
-        )
-
-        # Provide portable flock shim only when host lacks util-linux flock (e.g. macOS)
-        if shutil.which("flock") is None:
-            _write_exec(bin_dir / "flock", "#!/usr/bin/env bash\nexit 0\n")
+        shared_bin = self._shared_bin_dir
 
         env = os.environ.copy()
-        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        env["PATH"] = f"{bin_dir}:{shared_bin}:{env.get('PATH', '')}"
         env["DOKITOOL_RELEASE_CONF"] = str(conf_path)
         env["DOKITOOL_SYSTEMD_DROPIN_DIR"] = str(dropin_dir)
-        env["DOKITOOL_GH_BIN"] = str(bin_dir / "gh")
-        env["DOKITOOL_SYSTEMCTL_BIN"] = str(bin_dir / "systemctl")
-        env["DOKITOOL_CURL_BIN"] = str(bin_dir / "curl")
+        env["DOKITOOL_GH_BIN"] = str(shared_bin / "gh")
+        env["DOKITOOL_SYSTEMCTL_BIN"] = str(shared_bin / "systemctl")
+        env["DOKITOOL_CURL_BIN"] = str(shared_bin / "curl")
         env["DOKITOOL_PYTHON_BIN"] = sys.executable
+        env["DOKITOOL_SMOKE_POLL_SLEEP"] = "0.01"
+        env["MOCK_GH_LOG"] = str(gh_log)
+        env["MOCK_ARTIFACTS_DIR"] = str(artifacts_dir)
+        env["MOCK_DROPIN_DIR"] = str(dropin_dir)
+        env["MOCK_SYSTEMCTL_LOG"] = str(systemctl_log)
+        env["MOCK_FRONTEND_SYMLINK"] = str(frontend_symlink)
+        env["MOCK_FAIL_SMOKE"] = "1" if fail_smoke else "0"
+        env.pop("MOCK_SYSTEMCTL_FAIL_START_SUBSTR", None)
+        env.pop("MOCK_SYSTEMCTL_START_LOG", None)
 
         return {
             "env": env,
@@ -491,37 +546,10 @@ sys.exit(22)
             pre_dropin = (sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8")  # type: ignore[operator]
             self.assertIn(f"/{NEW_SHA}/bin/dokitool", pre_dropin)
 
-            # Wrap mock systemctl so `start` fails whenever resolved ExecStart targets OLD_SHA
-            systemctl_path = tmp / "mockbin" / "systemctl"
-            orig_systemctl = systemctl_path.read_text(encoding="utf-8")
+            # Configure mock systemctl so `start` fails whenever resolved ExecStart targets OLD_SHA
             start_log = tmp / "state" / "systemctl-starts.log"
-            patched_systemctl = orig_systemctl.replace(
-                'if cmd in ("daemon-reload", "stop", "start"):\n    sys.exit(0)',
-                f'''if cmd in ("daemon-reload", "stop"):
-    sys.exit(0)
-if cmd == "start":
-    exec_start = ""
-    for conf in sorted(dropin_dir.glob("*.conf"), key=lambda p: p.name.encode("utf-8")):
-        in_service = False
-        for raw in conf.read_text(encoding="utf-8").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("[") and line.endswith("]"):
-                in_service = line.lower() == "[service]"
-                continue
-            if in_service and line.startswith("ExecStart="):
-                val = line[len("ExecStart="):].strip()
-                if val:
-                    exec_start = val
-    with open({str(start_log)!r}, "a", encoding="utf-8") as fh:
-        fh.write(exec_start + "\\n")
-    if {OLD_SHA!r} in exec_start:
-        sys.exit(1)
-    sys.exit(0)''',
-            )
-            systemctl_path.write_text(patched_systemctl, encoding="utf-8")
-            systemctl_path.chmod(0o755)
+            sb["env"]["MOCK_SYSTEMCTL_FAIL_START_SUBSTR"] = OLD_SHA  # type: ignore[index]
+            sb["env"]["MOCK_SYSTEMCTL_START_LOG"] = str(start_log)  # type: ignore[index]
 
             rb = subprocess.run(
                 ["bash", str(ROLLBACK_SCRIPT), "--release=build-1111111"],
@@ -557,12 +585,7 @@ if cmd == "start":
             pre_dropin = (sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8")  # type: ignore[operator]
 
             # Break public /api/platforms smoke check during rollback
-            curl_path = tmp / "mockbin" / "curl"
-            curl_path.write_text(
-                curl_path.read_text(encoding="utf-8").replace("fail_smoke = False", "fail_smoke = True"),
-                encoding="utf-8",
-            )
-            curl_path.chmod(0o755)
+            sb["env"]["MOCK_FAIL_SMOKE"] = "1"  # type: ignore[index]
 
             rb = subprocess.run(
                 ["bash", str(ROLLBACK_SCRIPT), "--release=build-1111111"],
@@ -697,12 +720,7 @@ if cmd == "start":
             # Remove pre-existing frontend symlink to simulate CUR_FRONTEND_TARGET="" before rollback,
             # and force post-rollback smoke failure so restore_previous_release must clean up the new symlink.
             sb["frontend_symlink"].unlink()  # type: ignore[union-attr]
-            curl_path = tmp / "mockbin" / "curl"
-            curl_path.write_text(
-                curl_path.read_text(encoding="utf-8").replace("fail_smoke = False", "fail_smoke = True"),
-                encoding="utf-8",
-            )
-            curl_path.chmod(0o755)
+            sb["env"]["MOCK_FAIL_SMOKE"] = "1"  # type: ignore[index]
 
             rb = subprocess.run(
                 ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
@@ -735,12 +753,7 @@ if cmd == "start":
 
             # Force post-rollback smoke check failure AND fail the second `ln` call (inside restore_previous_release)
             # while mock `systemctl is-active` still returns 0. Recovery MUST NOT claim full restoration.
-            curl_path = tmp / "mockbin" / "curl"
-            curl_path.write_text(
-                curl_path.read_text(encoding="utf-8").replace("fail_smoke = False", "fail_smoke = True"),
-                encoding="utf-8",
-            )
-            curl_path.chmod(0o755)
+            sb["env"]["MOCK_FAIL_SMOKE"] = "1"  # type: ignore[index]
             ln_counter = tmp / "state" / "ln.count"
             _write_exec(
                 tmp / "mockbin" / "ln",

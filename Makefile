@@ -114,8 +114,8 @@ setup-validation:
 test:
 	cd backend && go test -race -count=1 ./...
 	cd frontend && npm test
+	# scripts/tests includes test_dokitool_agent_bridge.py which runs tools/dokitool-agent/tests
 	$(PYTHON) -B -m unittest discover -s scripts/tests -p 'test_*.py'
-	$(PYTHON) -B -m unittest discover -s tools/dokitool-agent/tests -p 'test_*.py'
 	$(PYTHON) -B scripts/prod-smoke/test_smoke.py
 	$(PYTHON) -B scripts/prod-smoke/test_patrol.py
 	DOKITOOL_STAGE2_SKIP_BROWSER=1 node --test scripts/prod-smoke/test_stage2_browser.mjs

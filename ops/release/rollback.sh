@@ -97,6 +97,10 @@ RELEASE_CONF="${DOKITOOL_RELEASE_CONF:-/etc/dokitool/release.conf}"
 SERVICE_NAME="${DOKITOOL_SERVICE_NAME:-dokitool-go.service}"
 SYSTEMD_DROPIN_DIR="${DOKITOOL_SYSTEMD_DROPIN_DIR:-/etc/systemd/system/${SERVICE_NAME}.d}"
 STOP_TIMEOUT_SEC="${DOKITOOL_STOP_TIMEOUT_SEC:-315}"
+SMOKE_POLL_SLEEP="${DOKITOOL_SMOKE_POLL_SLEEP:-0.2}"
+if ! [[ "$SMOKE_POLL_SLEEP" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  SMOKE_POLL_SLEEP="0.2"
+fi
 
 SYSTEMCTL_BIN="${DOKITOOL_SYSTEMCTL_BIN:-systemctl}"
 CURL_BIN="${DOKITOOL_CURL_BIN:-curl}"
@@ -815,7 +819,7 @@ PY
     if local_resp="$("$CURL_BIN" -sS --max-time 3 "${LOCAL_API_URL%/}/api/platforms?schema_version=1.0" 2>/dev/null)" && [ -n "$local_resp" ]; then
       break
     fi
-    sleep 0.2
+    sleep "$SMOKE_POLL_SLEEP"
   done
   if [ -z "$local_resp" ]; then
     echo "Error: rollback smoke check failed: local API listener at ${LOCAL_API_URL%/}/api/platforms?schema_version=1.0 unreachable" >&2
@@ -838,7 +842,7 @@ PY
     if public_platforms_json="$("$CURL_BIN" -fsS --max-time 5 "${PUBLIC_SITE_URL%/}/api/platforms?schema_version=1.0" 2>/dev/null)"; then
       break
     fi
-    sleep 0.2
+    sleep "$SMOKE_POLL_SLEEP"
   done
   if [ -z "$public_platforms_json" ]; then
     echo "Error: rollback smoke check failed: ${PUBLIC_SITE_URL%/}/api/platforms?schema_version=1.0 unreachable" >&2
