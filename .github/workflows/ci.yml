@@ -74,6 +74,7 @@ jobs:
       - name: Verify Python scripts, smoke tests, OpenAPI contract, and locked pins
         run: |
           python3 -B -X utf8 scripts/prod-smoke/test_smoke.py
+          python3 -B -X utf8 scripts/prod-smoke/test_patrol.py
           DOKITOOL_STAGE2_SKIP_BROWSER=1 node --test scripts/prod-smoke/test_stage2_browser.mjs
           python3 -B -X utf8 -m unittest discover -s scripts/tests -v
           python3 -B scripts/check-upstream-updates.py --check-local-pins

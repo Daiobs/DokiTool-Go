@@ -1,6 +1,6 @@
-.PHONY: dev test check build
+.PHONY: dev test check build setup-validation
 
-PYTHON ?= python3
+PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 VERSION ?= $(shell git rev-parse HEAD 2>/dev/null || echo dev)
 ALLOW_PARTIAL_SCHEMA ?= 0
 
@@ -92,16 +92,35 @@ dev:
 	cleanup; \
 	exit "$$status"
 
-# Full unit & contract test suite: Go (-race), frontend unit tests, Python scripts/agent/smoke tests
+# Create a repo-local .venv with validation dependencies (auto-used by `make check`).
+setup-validation:
+	@set -e; \
+	base_py="$(PYTHON)"; \
+	if [ "$$base_py" = ".venv/bin/python" ]; then base_py="python3"; fi; \
+	if [ "$$base_py" = "python3" ]; then \
+		for cand in python3.13 python3.12 python3.11 python3.10 python3; do \
+			if command -v "$$cand" >/dev/null 2>&1; then base_py="$$cand"; break; fi; \
+		done; \
+	fi; \
+	"$$base_py" -m venv .venv; \
+	if .venv/bin/python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"; then \
+		.venv/bin/python -m pip install -r scripts/requirements-validation.txt; \
+	else \
+		echo "Note: Python < 3.10 detected; installing jsonschema for schema/OpenAPI validation (Python 3.10+ required for deno wheel)." >&2; \
+		.venv/bin/python -m pip install "jsonschema>=4.17.3,<5"; \
+	fi
+
+# Full unit & contract test suite: Go (-race), frontend unit tests, Python scripts/agent/smoke/patrol tests
 test:
 	cd backend && go test -race -count=1 ./...
 	cd frontend && npm test
 	$(PYTHON) -B -m unittest discover -s scripts/tests -p 'test_*.py'
 	$(PYTHON) -B -m unittest discover -s tools/dokitool-agent/tests -p 'test_*.py'
 	$(PYTHON) -B scripts/prod-smoke/test_smoke.py
+	$(PYTHON) -B scripts/prod-smoke/test_patrol.py
 	DOKITOOL_STAGE2_SKIP_BROWSER=1 node --test scripts/prod-smoke/test_stage2_browser.mjs
 
-# Static security, hygiene, SSOT, supply-chain, OpenAPI/Schema (fail-closed by default), vet, and typecheck gates
+# Static security, hygiene, SSOT, supply-chain, OpenAPI/Schema (fail-closed by default), gofmt, vet, and typecheck gates
 check:
 	$(PYTHON) -B scripts/check-public-files.py
 	$(PYTHON) -B scripts/check-ssot-consistency.py
@@ -112,12 +131,19 @@ check:
 		$(PYTHON) -B scripts/check-openapi.py --require-jsonschema; \
 	elif [ "$(ALLOW_PARTIAL_SCHEMA)" = "1" ]; then \
 		echo "Warning: ALLOW_PARTIAL_SCHEMA=1 set without jsonschema; skipping Draft 2020-12 schema validation" >&2; \
-		$(PYTHON) -B scripts/check-openapi.py; \
+		$(PYTHON) -B scripts/check-openapi.py --allow-partial-schema; \
 	else \
 		echo "Error: Python package 'jsonschema' is required for full unified-schema & OpenAPI Draft 2020-12 validation." >&2; \
-		echo "Install via: $(PYTHON) -m pip install -r scripts/requirements-validation.txt" >&2; \
+		echo "Run 'make setup-validation' (creates .venv automatically picked up by make check)," >&2; \
+		echo "or install via: $(PYTHON) -m pip install 'jsonschema>=4.17.3,<5' (or -r scripts/requirements-validation.txt on Python 3.10+)" >&2; \
 		echo "Or specify a virtualenv Python: make PYTHON=/path/to/venv/bin/python check" >&2; \
 		echo "To explicitly run structural OpenAPI checks only, pass ALLOW_PARTIAL_SCHEMA=1." >&2; \
+		exit 1; \
+	fi
+	@unformatted="$$(gofmt -l backend/internal backend/cmd)"; \
+	if [ -n "$$unformatted" ]; then \
+		printf 'Go files not formatted with gofmt:\n%s\n' "$$unformatted" >&2; \
+		printf '%s\n' "$$unformatted" | while IFS= read -r f; do gofmt -d "$$f" >&2; done; \
 		exit 1; \
 	fi
 	cd backend && go vet ./... && go run ./cmd/genstatstypes -check -out ../frontend/src/monitor/statsTypes.generated.ts

@@ -2,19 +2,38 @@
 # Owner: root:root, mode: 0644. Contains NO secrets or tokens.
 #
 # Sole production scheduled writer for DOKITOOL_PATROL_SNAPSHOT_PATH
-# (/var/lib/dokitool/patrol-snapshot.json). Triggered once daily off-peak by
+# (/var/lib/dokitool-patrol/patrol-snapshot.json). Triggered once daily off-peak by
 # dokitool-patrol.timer (see ops/examples/dokitool-patrol.timer.example).
 #
-# Ownership & least-privilege contract:
-#   - Run as the EXACT SAME unprivileged User/Group as dokitool-go.service
-#     (verify with: systemctl show -p User,Group dokitool-go.service).
-#   - patrol.py writes a 0600 temp file inside /var/lib/dokitool and atomically
-#     replaces patrol-snapshot.json in place (--snapshot == --out), preserving
-#     per-platform last_ok_at, consecutive_failures, and non-rotated Tier-B rows.
+# Dedicated-identity & least-privilege contract:
+#   - Run as a dedicated unprivileged account (User=dokitool-patrol, Group=dokitool-patrol),
+#     SEPARATE from dokitool-go.service's service account, so the main service's anti-SSRF
+#     egress firewall (e.g. nftables `fib daddr type local reject`) remains 100% intact while
+#     patrol can reach the public HTTPS entrypoint (https://snap.dokitool.com:443).
+#   - Pair User=dokitool-patrol with a narrow dedicated egress policy permitting ONLY local
+#     DNS stub + local public HTTPS (:443) and rejecting all other egress (arbitrary internet,
+#     RFC1918/metadata, and non-443 loopback/admin ports).
+#   - patrol.py keeps the write lock (.patrol-snapshot.json.lock) strictly 0600, writes a
+#     private 0600 temp file inside /var/lib/dokitool-patrol, promotes it via fchmod to 0640
+#     (--out-mode 0640), and atomically replaces patrol-snapshot.json in place
+#     (--snapshot == --out), preserving per-platform last_ok_at, consecutive_failures, and
+#     non-rotated Tier-B rows.
+#   - Grant dokitool-go.service read-only access via its patrol drop-in (e.g. a32-patrol-snapshot.conf):
+#       SupplementaryGroups=dokitool-patrol
+#       Environment=DOKITOOL_PATROL_SNAPSHOT_PATH=/var/lib/dokitool-patrol/patrol-snapshot.json
+#     Under ProtectSystem=strict, dokitool-go can only read 0640 snapshots and cannot write
+#     to /var/lib/dokitool-patrol; dokitool-patrol cannot see /etc/dokitool* or /var/lib/dokitool.
 #   - Sends anonymous, Cookie-free, zero-Authorization GET requests (max_attempts=1)
 #     exclusively to https://snap.dokitool.com; never loads owner.env or api-keys.json.
 #   - Deploy read-only script bundle (0644 root:root) to /opt/dokitool/prod-smoke/:
 #       patrol.py, smoke.py, samples.json
+#   - Verify live reachability, existing snapshot readability, lockfile, 0640 mode, and group
+#     ownership after deployment with zero upstream /api/parse traffic:
+#       sudo -u dokitool-patrol /usr/bin/python3 -B /opt/dokitool/prod-smoke/patrol.py \
+#         --preflight --base-url https://snap.dokitool.com --out-mode 0640 \
+#         --expect-group dokitool-patrol \
+#         --snapshot /var/lib/dokitool-patrol/patrol-snapshot.json \
+#         --out /var/lib/dokitool-patrol/patrol-snapshot.json
 
 [Unit]
 Description=DokiTool low-frequency platform capability patrol
@@ -23,27 +42,37 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-# Align User/Group with `systemctl show -p User,Group dokitool-go.service`.
-User=dokitool
-Group=dokitool
-UMask=0077
+User=dokitool-patrol
+Group=dokitool-patrol
+UMask=0027
+StateDirectory=dokitool-patrol
+StateDirectoryMode=0750
 TimeoutStartSec=10min
 
-# Least-privilege systemd sandbox matching ops/examples/dokitool-sandbox.conf.example
+# Least-privilege systemd sandbox (narrower than dokitool-go.service)
 NoNewPrivileges=yes
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
 RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
 
-# Keep /opt/dokitool and /etc/dokitool strictly read-only; allow atomic replace
-# exclusively inside the service state directory.
-ReadWritePaths=/var/lib/dokitool
+# Hide main-service config/secrets and state; allow atomic replace exclusively inside
+# the dedicated patrol state directory.
+InaccessiblePaths=-/etc/dokitool -/etc/dokitool-go -/var/lib/dokitool
+ReadWritePaths=/var/lib/dokitool-patrol
 
 # Omit --fail-on-error so a single upstream degradation (e.g. Instagram 429)
 # still commits the updated rolling snapshot cleanly without wedging the timer.
@@ -53,5 +82,6 @@ ExecStart=/usr/bin/python3 -B /opt/dokitool/prod-smoke/patrol.py \
   --tier-b-limit 2 \
   --source patrol \
   --format none \
-  --snapshot /var/lib/dokitool/patrol-snapshot.json \
-  --out /var/lib/dokitool/patrol-snapshot.json
+  --out-mode 0640 \
+  --snapshot /var/lib/dokitool-patrol/patrol-snapshot.json \
+  --out /var/lib/dokitool-patrol/patrol-snapshot.json

@@ -32,6 +32,7 @@
 | A3 | Drop-in 覆盖优先级守卫（无更高字典序 `ExecStart=` 冲突）、保留既有参数与 `ExecReload`、排空停机/端口释放、原子切换并启动 | `PASS` | 无 shadowing 冲突；活跃参数与 `SIGHUP` 完整继承；旧进程退出且端口释放后启动新实例 |
 | A4 | 切换后 `/proc/$PID/exe`、`systemctl show -p ExecStart` 继承核对、保留旧 `/assets/*` (`200`) / 缺失 chunk (`404`)、journal 预检及 `/api/stats` (`401`) / `/api/statsx` (`404`) 核对 | `PASS` | 新 `exe` SHA-256: `<new-exe-sha256>`；继承参数与 `SIGHUP` 重载通过；预检 0 错误；旧 chunk `200`、缺失 chunk `404`；`/api/stats`->`401`、`/api/statsx`->`404` |
 | A5 | 安全头校验 `check-download-headers.py` 与自动化生产冒烟 `scripts/prod-smoke/smoke.py`（见 §1.4） | `PASS` | `headers=18/18 PASS`；`smoke: PASS=<n>, WARN=<w>, FAIL=0, SKIP=<k>` |
+| A6 | Patrol 实运行闭环核验（涉及 `patrol_scripts`/`patrol_systemd_units` 或首次启用时必做，否则 `SKIP`）：独立巡检身份 `--preflight`、主服务只读可读与真实 `dokitool-patrol.service` 落盘（禁止仅以 `--import-smoke` 替代） | `PASS` / `SKIP` | `preflight: network/snapshot/output(0640) PASS`；主服务身份可读且 `last_ok_at` 继承完整 |
 
 #### B. 上海解析节点（`dokitool-sh-pull.service`，未涉及时整表标 `SKIP`）
 | 步骤 | 检查内容（参见 `docs/RELEASE-RECEIPT.md` §2.2） | 结论 | 关键核对摘要（无敏感信息） |
@@ -187,6 +188,28 @@ python3 scripts/prod-smoke/smoke.py \
   --manifest "<WORK_DIR>/release-manifest.json" \
   --md-out "<WORK_DIR>/smoke-summary.md" \
   --json-out "<WORK_DIR>/smoke-report.json"
+```
+
+#### A6. Patrol 实运行闭环核验（涉及 `patrol_scripts` / `patrol_systemd_units` 或首次启用时必做）
+`--import-smoke` 仅校验离线回填与 Schema 兼容，**不能替代真实巡检网络与跨用户权限闭环验收**。变更巡检脚本、systemd 单元或防火墙策略后，在宿主机依次完成零 `/api/parse` 上游流量的 `--preflight` 预检、主服务身份只读可读校验与真实 `dokitool-patrol.service` 落盘核对：
+```bash
+# 1) 以真实巡检账号执行零解析流量预检（验证公网 :443 连通、历史快照可读、锁文件可写、0640 权限与读者组）
+sudo -u dokitool-patrol /usr/bin/python3 -B /opt/dokitool/prod-smoke/patrol.py \
+  --preflight \
+  --base-url https://snap.dokitool.com \
+  --out-mode 0640 \
+  --expect-group dokitool-patrol \
+  --snapshot /var/lib/dokitool-patrol/patrol-snapshot.json \
+  --out /var/lib/dokitool-patrol/patrol-snapshot.json
+
+# 2) 验证目录与快照属主权限，以及主服务账号只读可读、不可写（<SERVICE_USER> 为 dokitool-go.service 实际 User）
+stat -c '%a %U:%G %n' /var/lib/dokitool-patrol /var/lib/dokitool-patrol/patrol-snapshot.json /var/lib/dokitool-patrol/.patrol-snapshot.json.lock
+sudo -u "<SERVICE_USER>" -g dokitool-patrol head -c 1 /var/lib/dokitool-patrol/patrol-snapshot.json >/dev/null
+! sudo -u "<SERVICE_USER>" -g dokitool-patrol touch /var/lib/dokitool-patrol/.ro-check 2>/dev/null
+
+# 3) 触发一次真实 systemd 巡检单元（低频，非高峰时段）并核对退出码、generated_at_utc 更新与历史 last_ok_at 保留
+sudo systemctl start dokitool-patrol.service
+systemctl show dokitool-patrol.service -p Result,ExecMainStatus,ExecMainExitTimestamp
 ```
 
 ---

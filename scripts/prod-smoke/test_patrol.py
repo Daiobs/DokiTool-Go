@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+try:
+    import grp
+except ImportError:
+    grp = None  # type: ignore[assignment]
 import io
 import json
+import os
 from pathlib import Path
+import socket
+import stat
 import sys
 import tempfile
 import unittest
@@ -369,17 +376,221 @@ class PlatformPatrolTests(unittest.TestCase):
         self.assertNotIn("cron:", wf_text)
 
         svc_text = (repo_root / "ops" / "examples" / "dokitool-patrol.service.example").read_text(encoding="utf-8")
-        self.assertIn("--snapshot /var/lib/dokitool/patrol-snapshot.json", svc_text)
-        self.assertIn("--out /var/lib/dokitool/patrol-snapshot.json", svc_text)
-        self.assertIn("ProtectSystem=strict", svc_text)
-        self.assertIn("ReadWritePaths=/var/lib/dokitool", svc_text)
+        svc_body = svc_text.split("[Unit]", 1)[1]
+        self.assertIn("User=dokitool-patrol", svc_body)
+        self.assertIn("Group=dokitool-patrol", svc_body)
+        self.assertIn("UMask=0027", svc_body)
+        self.assertIn("StateDirectory=dokitool-patrol", svc_body)
+        self.assertIn("StateDirectoryMode=0750", svc_body)
+        self.assertIn("--out-mode 0640", svc_body)
+        self.assertIn("--snapshot /var/lib/dokitool-patrol/patrol-snapshot.json", svc_body)
+        self.assertIn("--out /var/lib/dokitool-patrol/patrol-snapshot.json", svc_body)
+        self.assertIn("ProtectSystem=strict", svc_body)
+        self.assertIn("ReadWritePaths=/var/lib/dokitool-patrol", svc_body)
+        self.assertIn("InaccessiblePaths=-/etc/dokitool -/etc/dokitool-go -/var/lib/dokitool", svc_body)
+        self.assertIn("CapabilityBoundingSet=", svc_body)
         self.assertNotIn("EnvironmentFile", svc_text)
-        self.assertNotIn("owner.env", svc_text.split("[Unit]", 1)[1])
+        self.assertNotIn("owner.env", svc_body)
 
         tmr_text = (repo_root / "ops" / "examples" / "dokitool-patrol.timer.example").read_text(encoding="utf-8")
         self.assertIn("OnCalendar=", tmr_text)
         self.assertIn("Persistent=true", tmr_text)
         self.assertIn("Unit=dokitool-patrol.service", tmr_text)
+
+    @unittest.skipIf(os.name != "posix", "POSIX file mode tests require POSIX")
+    def test_out_mode_0640_overrides_restrictive_umask_while_lock_stays_0600(self) -> None:
+        clock = test_smoke.FakeClock()
+        with tempfile.TemporaryDirectory() as td:
+            patrol_dir = Path(td) / "patrol"
+            patrol_dir.mkdir(mode=0o750)
+            snap_default = patrol_dir / "default.json"
+            snap_shared = patrol_dir / "shared.json"
+            prev_umask = os.umask(0o077)
+            try:
+                with test_smoke.FakeDokiServer(clock) as srv:
+                    rc_def, _, err_def = self._run_cli(
+                        [
+                            "--base-url", srv.base_url,
+                            "--platforms", "bilibili",
+                            "--out", str(snap_default),
+                            "--format", "none",
+                        ],
+                        clock=clock,
+                    )
+                    self.assertEqual(rc_def, 0, msg=err_def)
+                    self.assertEqual(stat.S_IMODE(snap_default.stat().st_mode), 0o600)
+
+                    rc_grp, _, err_grp = self._run_cli(
+                        [
+                            "--base-url", srv.base_url,
+                            "--platforms", "bilibili",
+                            "--out", str(snap_shared),
+                            "--out-mode", "0640",
+                            "--format", "none",
+                        ],
+                        clock=clock,
+                    )
+                    self.assertEqual(rc_grp, 0, msg=err_grp)
+                    self.assertEqual(stat.S_IMODE(snap_shared.stat().st_mode), 0o640)
+                    lock_path = patrol_dir / f".{snap_shared.name}.lock"
+                    self.assertTrue(lock_path.exists())
+                    self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o600)
+            finally:
+                os.umask(prev_umask)
+
+        # Reject disallowed modes fail-closed (both function-level and CLI argparse).
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(patrol.PatrolError):
+                patrol.write_atomic_utf8(Path(td) / "bad.json", "{}\n", file_mode=0o644)
+            with self.assertRaises(SystemExit) as ctx:
+                self._run_cli(["--out-mode", "0666"])
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_preflight_verifies_network_snapshot_and_permissions_without_mutating_snapshot(self) -> None:
+        clock = test_smoke.FakeClock()
+        with tempfile.TemporaryDirectory() as td:
+            patrol_dir = Path(td) / "patrol"
+            patrol_dir.mkdir(mode=0o750)
+            if os.name == "posix":
+                os.chmod(patrol_dir, 0o750)
+            snap = patrol_dir / "patrol-snapshot.json"
+            original_payload = json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "patrol_version": 1,
+                    "generated_at_utc": "2026-11-29T10:00:00Z",
+                    "target_host": "snap.dokitool.com",
+                    "source": "smoke",
+                    "summary": {"total": 1, "pass": 1, "warn": 0, "sample_stale": 0, "fail": 0, "skip": 0},
+                    "platforms": [
+                        {
+                            "id": "douyin",
+                            "tier": "tier_a",
+                            "status": "PASS",
+                            "http_status": 200,
+                            "code": "OK",
+                            "latency_ms": 500,
+                            "last_verified_at": "2026-11-29T10:00:00Z",
+                            "last_ok_at": "2026-11-29T10:00:00Z",
+                            "consecutive_failures": 0,
+                            "source": "smoke",
+                            "note": "items=1",
+                        }
+                    ],
+                },
+                indent=2,
+            ) + "\n"
+            snap.write_text(original_payload, encoding="utf-8")
+
+            parse_calls = 0
+
+            def fail_if_parse_called(_sample_url: str, _rec: dict):
+                nonlocal parse_calls
+                parse_calls += 1
+                raise AssertionError("preflight must never call /api/parse")
+
+            argv = [
+                "--preflight",
+                "--out-mode", "0640",
+                "--snapshot", str(snap),
+                "--out", str(snap),
+            ]
+            if os.name == "posix" and grp is not None:
+                cur_group = grp.getgrgid(os.stat(patrol_dir).st_gid).gr_name
+                argv.extend(["--expect-group", cur_group])
+
+            with test_smoke.FakeDokiServer(clock) as srv:
+                srv.custom_parse_handler = fail_if_parse_called
+                rc, out, err = self._run_cli(["--base-url", srv.base_url, *argv], clock=clock)
+
+            self.assertEqual(rc, 0, msg=err or out)
+            self.assertEqual(parse_calls, 0, "preflight must send zero /api/parse upstream requests")
+            report = json.loads(out)
+            self.assertTrue(report["preflight"])
+            self.assertTrue(report["passed"])
+            self.assertTrue(report["checks"]["network"]["ok"])
+            self.assertTrue(report["checks"]["snapshot"]["ok"])
+            self.assertEqual(report["checks"]["snapshot"]["platform_count"], 1)
+            self.assertTrue(report["checks"]["output"]["ok"])
+            if os.name == "posix":
+                self.assertEqual(report["checks"]["output"]["probe_mode"], "0640")
+                self.assertTrue(report["checks"]["output"]["group_readable"])
+            # Real snapshot content must remain byte-for-byte untouched and no temp probe files left behind.
+            self.assertEqual(snap.read_text(encoding="utf-8"), original_payload)
+            leftovers = [p.name for p in patrol_dir.iterdir() if ".preflight." in p.name]
+            self.assertEqual(leftovers, [])
+            smoke.verify_redacted_output(out)
+            self.assertNotIn(str(patrol_dir), out)
+
+    def test_preflight_catches_connection_refused_dir_perms_and_flag_conflicts(self) -> None:
+        clock = test_smoke.FakeClock()
+        # 1. Closed local port simulates nftables reject / Connection refused.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+        sock.close()
+
+        rc_refused, out_refused, _ = self._run_cli(
+            ["--preflight", "--base-url", f"http://127.0.0.1:{closed_port}", "--timeout", "1.0"],
+            clock=clock,
+        )
+        self.assertEqual(rc_refused, 1)
+        rep_refused = json.loads(out_refused)
+        self.assertFalse(rep_refused["passed"])
+        self.assertFalse(rep_refused["checks"]["network"]["ok"])
+        self.assertEqual(rep_refused["checks"]["network"]["code"], "NETWORK_ERROR")
+        smoke.verify_redacted_output(out_refused)
+
+        # 2. --preflight + --import-smoke rejected fail-closed.
+        with tempfile.TemporaryDirectory() as td:
+            dummy = Path(td) / "smoke.json"
+            dummy.write_text("{}", encoding="utf-8")
+            rc_conflict, _, err_conflict = self._run_cli(["--preflight", "--import-smoke", str(dummy)])
+            self.assertEqual(rc_conflict, 1)
+            self.assertIn("cannot be combined", err_conflict)
+
+            # 3. 0700 parent dir with --out-mode 0640 must fail closed on POSIX (reader group cannot traverse).
+            if os.name == "posix":
+                strict_dir = Path(td) / "strict700"
+                strict_dir.mkdir(mode=0o700)
+                os.chmod(strict_dir, 0o700)
+                with test_smoke.FakeDokiServer(clock) as srv:
+                    rc_dir, out_dir, _ = self._run_cli(
+                        [
+                            "--preflight",
+                            "--base-url", srv.base_url,
+                            "--out-mode", "0640",
+                            "--out", str(strict_dir / "patrol-snapshot.json"),
+                        ],
+                        clock=clock,
+                    )
+                self.assertEqual(rc_dir, 1)
+                rep_dir = json.loads(out_dir)
+                self.assertFalse(rep_dir["passed"])
+                self.assertFalse(rep_dir["checks"]["output"]["ok"])
+                self.assertIn("traverse", rep_dir["checks"]["output"]["note"])
+                self.assertNotIn(str(strict_dir), out_dir)
+
+                # 4. Nonexistent --expect-group fails closed without leaking local path.
+                good_dir = Path(td) / "good750"
+                good_dir.mkdir(mode=0o750)
+                os.chmod(good_dir, 0o750)
+                with test_smoke.FakeDokiServer(clock) as srv:
+                    rc_grp, out_grp, _ = self._run_cli(
+                        [
+                            "--preflight",
+                            "--base-url", srv.base_url,
+                            "--out-mode", "0640",
+                            "--expect-group", "nonexistent_dokitool_group_xyz",
+                            "--out", str(good_dir / "patrol-snapshot.json"),
+                        ],
+                        clock=clock,
+                    )
+                self.assertEqual(rc_grp, 1)
+                rep_grp = json.loads(out_grp)
+                self.assertFalse(rep_grp["checks"]["output"]["ok"])
+                self.assertIn("does not exist", rep_grp["checks"]["output"]["note"])
+                self.assertNotIn(str(good_dir), out_grp)
 
 
 if __name__ == "__main__":
