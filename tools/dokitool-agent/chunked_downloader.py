@@ -259,11 +259,8 @@ def _load_resume_record(rec_path: Path, part_path: Path) -> dict[str, Any] | Non
     completed = _normalize_intervals(doc.get("completed_ranges") or [], total_size)
 
     raw_digest = doc.get("ranges_sha256")
-    expected_digest: str | None = None
-    if raw_digest is not None:
-        if not isinstance(raw_digest, str) or not _SHA256_HEX_RE.match(raw_digest):
-            return None
-        expected_digest = raw_digest
+    if not isinstance(raw_digest, str) or not _SHA256_HEX_RE.match(raw_digest):
+        return None
 
     try:
         pfd = os.open(part_path, flags)
@@ -273,13 +270,12 @@ def _load_resume_record(rec_path: Path, part_path: Path) -> dict[str, Any] | Non
         pst = os.fstat(pfd)
         if not stat.S_ISREG(pst.st_mode) or pst.st_size != total_size:
             return None
-        if expected_digest is not None:
-            try:
-                actual_digest = _hash_completed_ranges(pfd, completed)
-            except OSError:
-                return None
-            if not hmac.compare_digest(actual_digest, expected_digest):
-                return None
+        try:
+            actual_digest = _hash_completed_ranges(pfd, completed)
+        except OSError:
+            return None
+        if not hmac.compare_digest(actual_digest, raw_digest):
+            return None
     except OSError:
         return None
     finally:
@@ -297,17 +293,18 @@ def _load_resume_record(rec_path: Path, part_path: Path) -> dict[str, Any] | Non
 def _save_resume_record(
     rec_path: Path, output_dir: Path, *,
     total_size: int, etag: str, last_modified: str, completed: list[list[int]],
-    ranges_sha256: str = "",
+    ranges_sha256: str,
 ) -> None:
+    if not _SHA256_HEX_RE.match(ranges_sha256):
+        return
     payload: dict[str, Any] = {
         "version": RECORD_VERSION,
         "total_size": total_size,
         "etag": etag,
         "last_modified": last_modified,
         "completed_ranges": _normalize_intervals(completed, total_size),
+        "ranges_sha256": ranges_sha256,
     }
-    if ranges_sha256:
-        payload["ranges_sha256"] = ranges_sha256
     raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
     if len(raw) > MAX_RECORD_BYTES:
         return
@@ -510,24 +507,25 @@ def download_url_chunked_or_stream(
                     intervals.append([t.start, t.committed - 1])
             return _normalize_intervals(intervals, total_size)
 
-        def _maybe_flush_record(force: bool = False, *, with_digest: bool = False) -> None:
+        def _maybe_flush_record(force: bool = False) -> None:
             nonlocal last_record_flush
             if safe_rec is None:
                 return
             with record_lock:
                 with lock:
                     now = time.monotonic()
-                    if not force and (now - last_record_flush) < 0.5:
-                        return
                     snap = _snapshot_completed_locked()
+                    if not force:
+                        committed_bytes = sum(e - s + 1 for s, e in snap)
+                        min_interval = max(2.0, committed_bytes / (64 * 1024 * 1024))
+                        if (now - last_record_flush) < min_interval:
+                            return
                     last_record_flush = now
-                digest = ""
-                if with_digest:
-                    try:
-                        os.fsync(fd)
-                        digest = _hash_completed_ranges(fd, snap, seek_lock)
-                    except OSError:
-                        digest = ""
+                try:
+                    os.fsync(fd)
+                    digest = _hash_completed_ranges(fd, snap, seek_lock)
+                except OSError:
+                    return
                 _save_resume_record(
                     safe_rec, output_dir,
                     total_size=total_size, etag=etag, last_modified=last_modified,
@@ -701,17 +699,17 @@ def download_url_chunked_or_stream(
                     timeout=req_timeout, deadline=deadline,
                 )
                 return written, hdrs, s_final, {"mode": "stream", "connections": 1, "resumed_bytes": 0}
-            _maybe_flush_record(True, with_digest=True)
+            _maybe_flush_record(True)
             raise err
 
         with lock:
             final_completed = _snapshot_completed_locked()
         if _compute_missing_intervals(final_completed, total_size):
-            _maybe_flush_record(True, with_digest=True)
+            _maybe_flush_record(True)
             raise IOError("Chunked transfer ended with incomplete byte ranges")
 
         os.fsync(fd)
-        _maybe_flush_record(True, with_digest=False)
+        _maybe_flush_record(True)
         return total_size, probe_hdrs, final_url, {
             "mode": "chunked",
             "connections": pool_size,

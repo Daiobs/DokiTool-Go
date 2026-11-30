@@ -275,6 +275,7 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
                             "etag": etag,
                             "last_modified": "",
                             "completed_ranges": [[0, half - 1]],
+                            "ranges_sha256": hashlib.sha256(body[:half]).hexdigest(),
                         }
                     ),
                     encoding="utf-8",
@@ -1082,6 +1083,28 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
                 self.assertEqual(written_ok, len(body))
                 self.assertEqual(stats_ok["resumed_bytes"], 0)
                 self.assertEqual(hashlib.sha256(part_r.read_bytes()).hexdigest(), expected_sha)
+
+                # 5. Legacy / unverified .record.json lacking ranges_sha256 MUST fail closed (never reuse unverified bytes)
+                part_u, rec_u = build_resume_paths(out_dir, "unverified", "unverified-key")
+                part_u.write_bytes(b"\x00" * len(body))
+                rec_u.write_text(
+                    json.dumps({
+                        "version": 1,
+                        "total_size": len(body),
+                        "etag": '"resume-integrity-v1"',
+                        "last_modified": "",
+                        "completed_ranges": [[0, len(body) // 2 - 1]],
+                    }),
+                    encoding="utf-8",
+                )
+                written_u, _h3, _f3, stats_u = download_url_chunked_or_stream(
+                    fetcher, f"http://127.0.0.1:{port}/v.mp4", part_u, out_dir,
+                    connections=2, resume=True, record_path=rec_u,
+                    min_chunked_bytes=32 * 1024, min_split_bytes=32 * 1024,
+                )
+                self.assertEqual(written_u, len(body))
+                self.assertEqual(stats_u["resumed_bytes"], 0)
+                self.assertEqual(hashlib.sha256(part_u.read_bytes()).hexdigest(), expected_sha)
         finally:
             srv.shutdown()
             srv.server_close()
