@@ -1048,8 +1048,30 @@ def summarize_parse_result(envelope: dict[str, Any], *, include_raw: bool = Fals
         "subtitles": _summarize_subtitles(attachments),
         "audio_attachments": _summarize_audio_attachments(attachments),
     }
-    if envelope.get("warnings"):
-        summary["warnings"] = envelope["warnings"]
+    raw_warnings = envelope.get("warnings")
+    if isinstance(raw_warnings, list):
+        cleaned_warnings: list[dict[str, Any]] = []
+        seen_warnings: set[tuple[str, str, str]] = set()
+        for warn in raw_warnings:
+            if not isinstance(warn, dict):
+                continue
+            w_code = str(warn.get("code") or "").strip()
+            w_msg = redact_sensitive(str(warn.get("message") or "").strip())
+            if not w_code or not w_msg:
+                continue
+            w_item = str(warn.get("item_id") or "").strip()
+            dedupe_key = (w_code, w_item, w_msg)
+            if dedupe_key in seen_warnings:
+                continue
+            seen_warnings.add(dedupe_key)
+            w_entry: dict[str, Any] = {"code": w_code, "message": w_msg}
+            if w_item:
+                w_entry["item_id"] = w_item
+            cleaned_warnings.append(w_entry)
+            if len(cleaned_warnings) >= 12:
+                break
+        if cleaned_warnings:
+            summary["warnings"] = cleaned_warnings
     if include_raw:
         summary["raw"] = envelope
     return summary

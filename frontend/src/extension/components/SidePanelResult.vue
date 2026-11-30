@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import type { MediaItem, UnifiedMedia } from "../../types/media";
+import { formatMediaWarnings } from "../../core/media";
 import { readyItem } from "../../utils/mediaContract";
 import type {
   BatchSaveMode,
@@ -101,6 +102,10 @@ const apiOrigin = computed(() => resolveSafeApiOrigin(props.settings.apiBaseUrl)
 const targetContext = computed(() => buildExtensionTargetContext(apiOrigin.value));
 const copyTargetContext = computed(() => ({ apiOrigin: apiOrigin.value }));
 const layoutKind = computed(() => classifyMediaLayout(props.media));
+const mediaWarnings = computed(() => formatMediaWarnings(props.media.warnings, "zh-CN"));
+const hasDrmMaybeWarning = computed(() =>
+  mediaWarnings.value.some((w) => w.code.toUpperCase() === "DRM_MAYBE_PROTECTED"),
+);
 
 const brokenUrls = ref<Record<string, boolean>>({});
 const previewVideoRouteIndex = ref(0);
@@ -689,7 +694,11 @@ async function handleBatchZipSave() {
             @error="handlePreviewVideoError($event)"
           />
           <span v-else class="sp-stage__audio-hint">
-            音频流已就绪，可直接后台下载或复制直链
+            {{
+              hasDrmMaybeWarning
+                ? "部分流可能受 DRM 加密保护，请先查看下方提示"
+                : "音频流已就绪，可直接后台下载或复制直链"
+            }}
           </span>
         </div>
         <video
@@ -717,7 +726,13 @@ async function handleBatchZipSave() {
             <rect x="3" y="4" width="18" height="16" rx="3" />
             <polygon points="10 9 15 12 10 15 10 9" fill="currentColor" />
           </svg>
-          <span>{{ activeItem?.state === 'deferred' ? '点选分集自动加载播放源' : '媒体流已就绪，可直接后台下载' }}</span>
+          <span>{{
+            activeItem?.state === "deferred"
+              ? "点选分集自动加载播放源"
+              : hasDrmMaybeWarning
+                ? "部分流可能受 DRM 加密保护，请先查看下方提示"
+                : "媒体流已就绪，可直接后台下载"
+          }}</span>
         </div>
 
         <div class="sp-stage__badges">
@@ -782,6 +797,23 @@ async function handleBatchZipSave() {
 
         <div v-if="media.author?.name" class="sp-work-meta__author sp-truncate-1">
           @{{ media.author.name }}
+        </div>
+      </div>
+
+      <div
+        v-if="mediaWarnings.length"
+        class="sp-warning-banner"
+        data-testid="sp-warnings-banner"
+        role="alert"
+      >
+        <div
+          v-for="(warn, idx) in mediaWarnings"
+          :key="`${warn.code}-${warn.itemId || idx}`"
+          class="sp-warning-banner__item"
+          :data-warning-code="warn.code"
+        >
+          <div class="sp-warning-banner__title">{{ warn.title }}</div>
+          <div class="sp-warning-banner__msg">{{ warn.message }}</div>
         </div>
       </div>
 
@@ -2302,5 +2334,31 @@ async function handleBatchZipSave() {
   max-height: 72vh;
   object-fit: contain;
   border-radius: 6px;
+}
+
+.sp-warning-banner {
+  margin: 0 10px 8px;
+  padding: 8px 10px;
+  border-radius: var(--sp-radius-sm);
+  border: 1px solid var(--sp-warning-border, rgba(217, 119, 6, 0.35));
+  background: var(--sp-warning-soft, rgba(217, 119, 6, 0.11));
+  color: var(--sp-text-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sp-warning-banner__title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--sp-warning-text, #b45309);
+  line-height: 1.35;
+}
+
+.sp-warning-banner__msg {
+  font-size: 11px;
+  color: var(--sp-text-secondary);
+  line-height: 1.45;
+  word-break: break-word;
 }
 </style>

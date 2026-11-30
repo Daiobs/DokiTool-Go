@@ -193,6 +193,11 @@ export interface YouTubeHelperState {
   min_version?: string;
   message?: string;
 }
+export interface MediaWarning {
+  code: string;
+  message: string;
+  item_id?: string;
+}
 export interface UnifiedMedia {
   platform: string;
   content_id?: string;
@@ -215,6 +220,8 @@ export interface UnifiedMedia {
   tags?: string[];
   groups?: MediaGroup[];
   attachments?: Attachment[];
+  /** Client-projected top-level Unified-v1 envelope warnings (attached via withEnvelopeWarnings). */
+  warnings?: MediaWarning[];
   extra?: Record<string, unknown>;
 }
 export type MediaEnvelope =
@@ -223,7 +230,7 @@ export type MediaEnvelope =
       code: "OK";
       data: UnifiedMedia;
       request_id?: string;
-      warnings?: { code: string; message: string; item_id?: string }[];
+      warnings?: MediaWarning[];
     }
   | {
       schema_version: "1.0";

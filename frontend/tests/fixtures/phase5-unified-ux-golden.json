@@ -369,5 +369,65 @@
       ],
       "attachments": []
     }
+  },
+  "drm_maybe_protected": {
+    "schema_version": "1.0",
+    "code": "OK",
+    "data": {
+      "platform": "vimeo",
+      "content_id": "drmMaybe999000",
+      "title": "Protected Stream Candidate Demo",
+      "source_url": "https://vimeo.com/999000111",
+      "generated_at": "2026-12-01T00:00:00Z",
+      "default_item_id": "video-drm-maybe",
+      "items": [
+        {
+          "id": "video-drm-maybe",
+          "type": "video",
+          "index": 1,
+          "state": "ready",
+          "title": "Protected Stream Candidate Demo",
+          "default": {
+            "variant_id": "v-720p-maybe-drm",
+            "source_id": "src-drm-1",
+            "url": "https://cdn.example.test/vimeo/maybe-drm-720p.mp4",
+            "access": "direct"
+          },
+          "variants": [
+            {
+              "id": "v-720p-maybe-drm",
+              "label": "720p MP4",
+              "state": "ready",
+              "metadata": {
+                "width": 1280,
+                "height": 720,
+                "has_audio": true,
+                "container": "mp4",
+                "extension": "mp4",
+                "mime_type": "video/mp4",
+                "evidence": "upstream"
+              },
+              "delivery": {
+                "kind": "file",
+                "sources": [
+                  {
+                    "id": "src-drm-1",
+                    "url": "https://cdn.example.test/vimeo/maybe-drm-720p.mp4",
+                    "access": "direct",
+                    "size_bytes": 12000000
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "warnings": [
+      {
+        "code": "DRM_MAYBE_PROTECTED",
+        "message": "部分媒体流可能受 DRM 加密保护，下载后可能无法正常播放"
+      }
+    ]
   }
 }

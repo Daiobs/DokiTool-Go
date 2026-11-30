@@ -259,13 +259,19 @@ export function useVideoParser(options: {
             `${apiConfig.parseUrl}?schema_version=1.0&platform=${encodeURIComponent(currentPlatform.value)}&url=${encodeURIComponent(url)}`,
             signal,
           );
-    const [payload, { validateMediaEnvelope }, { withTbvideoItems }] =
-      await Promise.all([
-        payloadPromise,
-        import("../utils/mediaContract"),
-        import("../services/tbvideo"),
-      ]);
-    return withTbvideoItems(validateMediaEnvelope(payload));
+    const [
+      payload,
+      { validateMediaEnvelope, withEnvelopeWarnings },
+      { withTbvideoItems },
+    ] = await Promise.all([
+      payloadPromise,
+      import("../utils/mediaContract"),
+      import("../services/tbvideo"),
+    ]);
+    return withEnvelopeWarnings(
+      withTbvideoItems(validateMediaEnvelope(payload)),
+      payload,
+    );
   }
 
   async function parseYouTubeWithHelper(
@@ -492,19 +498,23 @@ export function useVideoParser(options: {
       if (readyItem(item)) return item;
       throw new Error("条目缺少解析入口");
     }
+    const startVersion = videoStore.resultVersion;
     const url = rawResolveUrl
       ? resolveApiUrl(rawResolveUrl)
       : resolveRefreshApiUrl(rawRefreshUrl);
-    const [rawPayload, { validateMediaEnvelope }, { withTbvideoItems }] =
-      await Promise.all([
-        withRateLimitRetry(
-          () => fetchJSON(url, signal),
-          signal,
-          options?.onRateLimitWait,
-        ),
-        import("../utils/mediaContract"),
-        import("../services/tbvideo"),
-      ]);
+    const [
+      rawPayload,
+      { validateMediaEnvelope, extractEnvelopeWarnings },
+      { withTbvideoItems },
+    ] = await Promise.all([
+      withRateLimitRetry(
+        () => fetchJSON(url, signal),
+        signal,
+        options?.onRateLimitWait,
+      ),
+      import("../utils/mediaContract"),
+      import("../services/tbvideo"),
+    ]);
     const data = withTbvideoItems(validateMediaEnvelope(rawPayload));
     const exactMatch = data.items.find((candidate) => candidate.id === item.id);
     const resolved =
@@ -515,6 +525,10 @@ export function useVideoParser(options: {
         ? { ...data.items[0], id: item.id }
         : undefined);
     if (!resolved) throw new Error("解析响应缺少所请求条目");
+    const resolvedWarnings = extractEnvelopeWarnings(rawPayload, data);
+    if (resolvedWarnings.length) {
+      videoStore.mergeWarnings?.(resolvedWarnings, startVersion);
+    }
     return resolved;
   }
   return {

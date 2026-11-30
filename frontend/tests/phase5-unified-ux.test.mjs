@@ -2,10 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import * as vue from "vue";
-import { loadSfc } from "./helpers/loadSfc.mjs";
+import { loadSfc, loadSfcModule } from "./helpers/loadSfc.mjs";
 import {
   classifyErrorCategory,
   describeUnifiedErrorCode,
+  formatMediaWarnings,
   resolveErrorGuidance,
 } from "../src/core/media/errorGuidance.ts";
 import {
@@ -15,7 +16,12 @@ import {
   formatAudioLanguageBadge,
 } from "../src/core/media/variantSort.ts";
 import { variantSpecifications } from "../src/utils/mediaSources.ts";
-import { validateMediaEnvelope } from "../src/utils/mediaContract.ts";
+import {
+  extractEnvelopeWarnings,
+  mergeMediaWarnings,
+  validateMediaEnvelope,
+  withEnvelopeWarnings,
+} from "../src/utils/mediaContract.ts";
 import { findBestYouTubeAudioCandidate } from "../src/composables/download/youtubeMux.ts";
 import {
   buildSidePanelQualityOptions,
@@ -55,7 +61,9 @@ function mountComponent(Component, initialProps = {}, listeners = {}) {
     }
     node.parent = null;
   };
+  const portal = element("portal");
   const renderer = createRenderer({
+    querySelector: () => portal,
     createElement: element,
     createText: (text) => element("#text", text),
     createComment: (text) => element("#comment", text),
@@ -124,6 +132,7 @@ test("Phase 5 golden error taxonomy matches across Web and Extension guidance", 
     "youtube_multilang_split",
     "dailymotion_hls_no_default",
     "referer_and_relay_item",
+    "drm_maybe_protected",
   ]) {
     validateMediaEnvelope(GOLDEN[key]);
   }
@@ -788,4 +797,210 @@ test("Phase 5 RSI UX: Web silent-video CTA, Bilibili multi-P ZIP block/handoff, 
   assert.match(spAppSrc, /retryable:\s*parseErrorRetryable\.value/);
   assert.match(spAppSrc, /payload\.completionNotice\?\.message/);
   assert.match(spResultSrc, /completionNotice/);
+});
+
+test("Phase 5 PR #106 closeout: top-level DRM_MAYBE_PROTECTED warnings propagate safely across contract, Web SPA, and MV3 SidePanel", async () => {
+  const drmEnvelope = GOLDEN.drm_maybe_protected;
+  const beforeSnapshot = JSON.stringify(drmEnvelope);
+
+  // 1. validateMediaEnvelope keeps its untouched wire-data contract (zero mutation)
+  const rawData = validateMediaEnvelope(drmEnvelope);
+  assert.deepEqual(rawData, drmEnvelope.data);
+  assert.equal(JSON.stringify(drmEnvelope), beforeSnapshot);
+  assert.equal("warnings" in rawData, false);
+
+  // 2. withEnvelopeWarnings attaches sanitized warnings without mutating input
+  const mediaWithWarnings = withEnvelopeWarnings(rawData, drmEnvelope);
+  assert.equal(mediaWithWarnings.warnings?.length, 1);
+  assert.equal(mediaWithWarnings.warnings?.[0].code, "DRM_MAYBE_PROTECTED");
+  assert.match(mediaWithWarnings.warnings?.[0].message || "", /DRM/);
+  assert.equal(JSON.stringify(drmEnvelope), beforeSnapshot);
+
+  // 3. No-warning envelopes return identical reference with zero overhead
+  const cleanData = validateMediaEnvelope(GOLDEN.referer_and_relay_item);
+  assert.equal(withEnvelopeWarnings(cleanData, GOLDEN.referer_and_relay_item), cleanData);
+
+  // 4. Fail-closed warning sanitization: drops unknown item_id, strips control chars, deduplicates, escapes as plain text
+  const dirtyEnvelope = {
+    ...drmEnvelope,
+    warnings: [
+      { code: "DRM_MAYBE_PROTECTED", message: "Line1\r\n<img src=x onerror=alert(1)>" },
+      { code: "DRM_MAYBE_PROTECTED", message: "Line1 <img src=x onerror=alert(1)>" },
+      { code: "PARTIAL_RESULT", message: "Unknown item ref", item_id: "non-existent-item" },
+      { code: "PARTIAL_RESULT", message: "Valid item ref", item_id: "video-drm-maybe" },
+      { code: "BAD\nCODE", message: "control char in code" },
+    ],
+  };
+  const extracted = extractEnvelopeWarnings(dirtyEnvelope, rawData);
+  assert.equal(extracted.length, 2);
+  assert.equal(extracted[0].code, "DRM_MAYBE_PROTECTED");
+  assert.equal(extracted[0].message, "Line1 <img src=x onerror=alert(1)>");
+  assert.equal(extracted[1].item_id, "video-drm-maybe");
+
+  const merged = mergeMediaWarnings(mediaWithWarnings.warnings, [
+    { code: "DRM_MAYBE_PROTECTED", message: drmEnvelope.warnings[0].message },
+    { code: "PARTIAL_RESULT", message: "仅部分条目可用", item_id: "video-drm-maybe" },
+  ]);
+  assert.equal(merged?.length, 2);
+
+  // 5. Shared SSOT formatting (zh-CN + en localization, honest non-bypass DRM copy)
+  const zhFormatted = formatMediaWarnings(mediaWithWarnings.warnings, "zh-CN");
+  assert.equal(zhFormatted.length, 1);
+  assert.match(zhFormatted[0].title, /DRM/);
+  assert.match(zhFormatted[0].message, /DRM/);
+  const enFormatted = formatMediaWarnings(mediaWithWarnings.warnings, "en");
+  assert.equal(enFormatted.length, 1);
+  assert.match(enFormatted[0].title, /DRM/i);
+  assert.match(enFormatted[0].message, /DRM-protected/i);
+  assert.match(enFormatted[0].message, /does not bypass DRM/i);
+
+  // 6. Real MV3 SidePanelResult.vue renders the warning banner visibly (plain text, zero v-html)
+  const SidePanelResult = await loadSfc(
+    new URL("../src/extension/components/SidePanelResult.vue", import.meta.url),
+  );
+  const spMounted = mountComponent(SidePanelResult, {
+    media: mediaWithWarnings,
+    workFingerprint: "vimeo:drmMaybe999000",
+    isSaved: false,
+    settings: {
+      apiBaseUrl: "https://snap.dokitool.com",
+      bearerToken: "",
+      qualityPreference: "best",
+      batchSaveMode: "subfolder",
+      theme: "system",
+      autoSyncTab: true,
+    },
+    resolvingItemIds: new Set(),
+  });
+  try {
+    const banners = spMounted.findByTestId("sp-warnings-banner");
+    assert.equal(banners.length, 1, "MV3 SidePanelResult must render sp-warnings-banner");
+    const bannerText = spMounted.textOf(banners[0]);
+    assert.match(bannerText, /可能受 DRM 加密保护/);
+    assert.match(bannerText, /下载后可能无法正常播放/);
+  } finally {
+    spMounted.unmount();
+  }
+
+  // 7. Real Web ResultSection.vue mounts and renders warning banner in both zh-CN and en (plain interpolation, zero v-html)
+  const { useVideoSelection } = await loadSfcModule(
+    new URL("../src/composables/useVideoSelection.ts", import.meta.url),
+    {
+      modules: {
+        "../services/apiConfig": { apiConfig: { baseUrl: "" } },
+      },
+    },
+  );
+  const ResultSection = await loadSfc(
+    new URL("../src/components/ResultSection.vue", import.meta.url),
+    {
+      modules: {
+        "../services/apiConfig": { apiConfig: { baseUrl: "" } },
+        "./AppIcon.vue": { default: { render: (_, { attrs }) => h("i", attrs) } },
+      },
+    },
+  );
+  const store = vue.reactive({ resultData: mediaWithWarnings });
+  const realSelection = useVideoSelection({ videoStore: store });
+  realSelection.syncResult();
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  globalThis.document = { body: { style: {} } };
+  try {
+    for (const [locale, expectedTitle, expectedDesc] of [
+      ["zh-CN", /可能受 DRM 加密保护/, /下载后可能无法正常播放/],
+      ["en", /Possible DRM Protection/, /does not bypass DRM/],
+    ]) {
+      const rsMounted = mountComponent(ResultSection, {
+        resultData: mediaWithWarnings,
+        resultVersion: 1,
+        locale,
+        selection: markRaw(realSelection),
+        isDownloading: false,
+        resolvingIds: new Set(),
+        formatNumber: (n) => String(n),
+        formatDuration: (n) => String(n),
+        extensionState: { connected: false, version: "", extensionId: "", capabilities: [] },
+      });
+      try {
+        const banners = rsMounted.findByTestId("result-warnings-banner");
+        assert.equal(banners.length, 1, `ResultSection (${locale}) must render result-warnings-banner`);
+        const text = rsMounted.textOf(banners[0]);
+        assert.match(text, expectedTitle);
+        assert.match(text, expectedDesc);
+      } finally {
+        rsMounted.unmount();
+      }
+    }
+  } finally {
+    if (origWindow === undefined) delete globalThis.window;
+    else globalThis.window = origWindow;
+    if (origDocument === undefined) delete globalThis.document;
+    else globalThis.document = origDocument;
+  }
+
+  const resultSectionSrc = readFileSync(
+    new URL("../src/components/ResultSection.vue", import.meta.url),
+    "utf8",
+  );
+  const useVideoParserSrc = readFileSync(
+    new URL("../src/composables/useVideoParser.ts", import.meta.url),
+    "utf8",
+  );
+  const bgApiClientSrc = readFileSync(
+    new URL("../src/extension/bg/apiClient.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(resultSectionSrc, /data-testid="result-warnings-banner"/);
+  assert.match(resultSectionSrc, /formatMediaWarnings\(props\.resultData\?\.warnings/);
+  assert.doesNotMatch(resultSectionSrc, /v-html/);
+  assert.match(useVideoParserSrc, /withEnvelopeWarnings\(/);
+  assert.match(useVideoParserSrc, /extractEnvelopeWarnings\(/);
+  assert.match(bgApiClientSrc, /withEnvelopeWarnings\(/);
+  assert.match(bgApiClientSrc, /mergeMediaWarnings\(/);
+
+  // 8. Real extension bg/apiClient.parseSupportedUrlInternal preserves envelope.warnings end-to-end
+  const { createApiClient } = await import("../src/extension/bg/apiClient.ts");
+  const apiClient = createApiClient({
+    chromeApi: { runtime: { getManifest: () => ({ version: "0.1.0" }) } },
+    storage: {
+      getSettings: async () => ({
+        apiBaseUrl: "https://snap.dokitool.com",
+        bearerToken: "",
+        qualityPreference: "best",
+        batchSaveMode: "subfolder",
+        theme: "system",
+        autoSyncTab: true,
+      }),
+    },
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "Content-Type": "application/json" }),
+      json: async () => structuredClone(drmEnvelope),
+    }),
+    nowFn: () => Date.now(),
+    syncDynamicDnrRules: async () => [],
+    sendToOffscreen: async () => {
+      throw new Error("unexpected offscreen call");
+    },
+  });
+  const extParsed = await apiClient.parseSupportedUrlInternal(
+    {
+      platform: "vimeo",
+      url: "https://vimeo.com/999000111",
+      rawUrl: "https://vimeo.com/999000111",
+    },
+    {
+      apiBaseUrl: "https://snap.dokitool.com",
+      bearerToken: "",
+      qualityPreference: "best",
+      batchSaveMode: "subfolder",
+      theme: "system",
+      autoSyncTab: true,
+    },
+  );
+  assert.equal(extParsed.warnings?.length, 1);
+  assert.equal(extParsed.warnings?.[0].code, "DRM_MAYBE_PROTECTED");
 });

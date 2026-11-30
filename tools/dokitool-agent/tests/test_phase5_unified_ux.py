@@ -1,6 +1,7 @@
 """Phase 5 cross-language golden contract & Agent CLI/MCP capability regression tests."""
 from __future__ import annotations
 
+import copy
 import http.server
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -68,6 +69,17 @@ class _Phase5MockHandler(BaseHTTPRequestHandler):
                 env = json.loads(json.dumps(GOLDEN["referer_and_relay_item"]))
                 self._send_json(200, env)
                 return
+            if "drm-maybe" in target:
+                env = json.loads(json.dumps(GOLDEN["drm_maybe_protected"]))
+                for var in env["data"]["items"][0]["variants"]:
+                    for src in (var.get("delivery") or {}).get("sources") or []:
+                        src["url"] = src["url"].replace("https://cdn.example.test", self.base_url)
+                if env["data"]["items"][0].get("default"):
+                    env["data"]["items"][0]["default"]["url"] = env["data"]["items"][0]["default"]["url"].replace(
+                        "https://cdn.example.test", self.base_url
+                    )
+                self._send_json(200, env)
+                return
             env = json.loads(json.dumps(GOLDEN["youtube_multilang_split"]))
             for var in env["data"]["items"][0]["variants"]:
                 for src in (var.get("delivery") or {}).get("sources") or []:
@@ -79,7 +91,7 @@ class _Phase5MockHandler(BaseHTTPRequestHandler):
             self._send_json(200, env)
             return
 
-        if parsed.path.startswith("/yt/"):
+        if parsed.path.startswith(("/yt/", "/vimeo/")):
             body = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + parsed.path.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
@@ -784,6 +796,70 @@ class Phase5UnifiedUXTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_top_level_drm_maybe_protected_warning_across_cli_json_text_mcp_and_download(self) -> None:
+        """PR #106 closeout: same deterministic DRM_MAYBE_PROTECTED envelope surfaces across CLI json/text, MCP parse, and download."""
+        drm_url = "https://vimeo.com/999000111?case=drm-maybe"
+
+        # 1. Real HTTP parse -> CLI JSON summary preserves structured warnings
+        drm_env = self.client.parse(drm_url)
+        summary = api_client.summarize_parse_result(drm_env)
+        warnings = summary.get("warnings") or []
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0]["code"], "DRM_MAYBE_PROTECTED")
+        self.assertIn("DRM", warnings[0]["message"])
+
+        # 2. CLI parse --format text prints explicit warning line
+        text_out = cli._render_parse_text(summary)
+        self.assertIn("warning: [DRM_MAYBE_PROTECTED]", text_out)
+        self.assertIn("下载后可能无法正常播放", text_out)
+
+        # 3. MCP dokitool_parse_media preserves warnings in structuredContent and JSON text
+        srv = mcp_server.DokiToolMCPServer(self.client)
+        mcp_resp = srv.handle_request({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {
+                "name": "dokitool_parse_media",
+                "arguments": {"url": drm_url},
+            },
+        })
+        assert mcp_resp is not None
+        sc = mcp_resp["result"]["structuredContent"]
+        self.assertEqual(sc["warnings"][0]["code"], "DRM_MAYBE_PROTECTED")
+        self.assertIn("DRM_MAYBE_PROTECTED", mcp_resp["result"]["content"][0]["text"])
+
+        # 4. Real HTTP download_media + MCP dokitool_download_media + CLI download --format text preserve top-level DRM warning
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            dl_res = downloader.download_media(
+                self.client,
+                drm_url,
+                out_dir,
+                allow_write=True,
+                allow_ffmpeg=False,
+                connections=1,
+            )
+            dl_warnings = dl_res.get("warnings") or []
+            self.assertTrue(any("DRM_MAYBE_PROTECTED" in w for w in dl_warnings), msg=f"got {dl_warnings}")
+            dl_text = cli._render_download_text(dl_res)
+            self.assertIn("warning: [DRM_MAYBE_PROTECTED]", dl_text)
+
+            rw_srv = mcp_server.DokiToolMCPServer(self.client, allow_write=True, output_dir=out_dir)
+            mcp_dl = rw_srv.handle_request({
+                "jsonrpc": "2.0",
+                "id": 43,
+                "method": "tools/call",
+                "params": {
+                    "name": "dokitool_download_media",
+                    "arguments": {"url": drm_url, "filename": "drm_check.mp4"},
+                },
+            })
+            assert mcp_dl is not None
+            mcp_dl_warnings = mcp_dl["result"]["structuredContent"].get("warnings") or []
+            self.assertTrue(any("DRM_MAYBE_PROTECTED" in w for w in mcp_dl_warnings), msg=f"got {mcp_dl_warnings}")
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ import {
   sourceUrl,
 } from "../utils/mediaContract";
 import {
+  formatMediaWarnings,
   isAudioOnlyVariant,
   isCorsBlockedDirectUrl,
   isRefererBlockedWebImageUrl,
@@ -114,6 +115,9 @@ const hasMuxVariants = computed(() => muxVariants.value.length > 0);
 const bilibiliDashSummary = computed(() => summarizeMuxTiers(muxVariants.value));
 const youtubeHelper = computed(
   () => props.resultData?.extra?.youtube_helper || null,
+);
+const mediaWarnings = computed(() =>
+  formatMediaWarnings(props.resultData?.warnings, props.locale),
 );
 const isYouTubeHelperBlocked = computed(
   () =>
@@ -1121,6 +1125,25 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
       </p>
     </div>
     <div
+      v-if="mediaWarnings.length"
+      data-testid="result-warnings-banner"
+      class="rs-warning-banner"
+      role="alert"
+    >
+      <div
+        v-for="(warn, idx) in mediaWarnings"
+        :key="`${warn.code}-${warn.itemId || idx}`"
+        class="rs-warning-banner-item"
+        :data-warning-code="warn.code"
+      >
+        <div class="rs-warning-banner-title">
+          <AppIcon class="fas fa-exclamation-triangle rs-warning-banner-icon" />
+          <span>{{ warn.title }}</span>
+        </div>
+        <p class="rs-warning-banner-desc">{{ warn.message }}</p>
+      </div>
+    </div>
+    <div
       class="rs-main"
       :class="{ 'rs-main--align-details': hasDetailsBaseline }"
       :style="detailsLayoutStyle"
@@ -1856,6 +1879,34 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
   font-size: 0.875rem;
   color: var(--c-fg-2);
   line-height: 1.6;
+}
+.rs-warning-banner {
+  margin-bottom: 1.25rem;
+  padding: 0.85rem 1.1rem;
+  border-radius: var(--r-xl);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.1);
+  color: var(--c-fg);
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.rs-warning-banner-title {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--c-warn, #b45309);
+}
+.rs-warning-banner-icon {
+  flex-shrink: 0;
+}
+.rs-warning-banner-desc {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--c-fg-2);
+  line-height: 1.55;
 }
 .rs-ext-reload-banner {
   display: flex;

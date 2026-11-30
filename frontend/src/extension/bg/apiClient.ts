@@ -11,7 +11,12 @@ import type {
   UnifiedMedia,
   YouTubeHelperState,
 } from "../../types/media";
-import { readyItem, validateMediaEnvelope } from "../../utils/mediaContract";
+import {
+  mergeMediaWarnings,
+  readyItem,
+  validateMediaEnvelope,
+  withEnvelopeWarnings,
+} from "../../utils/mediaContract";
 import type { YouTubeHelperContextResponse } from "../../utils/youtubeHelperCore";
 import type { ExtensionDnrRule } from "../dnrRules";
 import { validateApiBaseUrl } from "../hostWhitelist";
@@ -688,8 +693,11 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
         throw err;
       }
 
-      const finalized = withTbvideoItems(
-        validateMediaEnvelope(finalizePayload, { apiOrigin }),
+      const finalized = withEnvelopeWarnings(
+        withTbvideoItems(
+          validateMediaEnvelope(finalizePayload, { apiOrigin }),
+        ),
+        finalizePayload,
       );
       const readyState: YouTubeHelperState = {
         status: "ready",
@@ -774,8 +782,9 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
       throw err;
     }
 
-    return withTbvideoItems(
-      validateMediaEnvelope(finalizePayload, { apiOrigin }),
+    return withEnvelopeWarnings(
+      withTbvideoItems(validateMediaEnvelope(finalizePayload, { apiOrigin })),
+      finalizePayload,
     );
   };
 
@@ -797,7 +806,10 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
         () => fetchApiJson(parseEndpoint, settings, { method: "GET" }, signal),
         signal,
       );
-      return withTbvideoItems(validateMediaEnvelope(payload, { apiOrigin }));
+      return withEnvelopeWarnings(
+        withTbvideoItems(validateMediaEnvelope(payload, { apiOrigin })),
+        payload,
+      );
     };
 
     if (matched.platform === "youtube" && matched.youtubeVideoId) {
@@ -862,8 +874,11 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
       () => fetchApiJson(fullUrl, settings, { method: "GET" }, signal),
       signal,
     );
-    return withTbvideoItems(
-      validateMediaEnvelope(payload, { apiOrigin: validated.origin }),
+    return withEnvelopeWarnings(
+      withTbvideoItems(
+        validateMediaEnvelope(payload, { apiOrigin: validated.origin }),
+      ),
+      payload,
     );
   };
 
@@ -877,6 +892,7 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
     }
     const hydratedItems: MediaItem[] = [];
     const mergedAttachments: Attachment[] = [...(media.attachments ?? [])];
+    let mergedWarnings = media.warnings;
     const attachmentIdxById = new Map<string, number>();
     for (let i = 0; i < mergedAttachments.length; i++) {
       const id =
@@ -913,6 +929,7 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
             mergedAttachments.push(att);
           }
         }
+        mergedWarnings = mergeMediaWarnings(mergedWarnings, resolvedMedia.warnings);
       } else {
         hydratedItems.push(item);
       }
@@ -921,6 +938,7 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
       ...media,
       items: hydratedItems,
       ...(mergedAttachments.length ? { attachments: mergedAttachments } : {}),
+      ...(mergedWarnings?.length ? { warnings: mergedWarnings } : {}),
     };
   };
 

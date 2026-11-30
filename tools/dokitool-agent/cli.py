@@ -183,6 +183,16 @@ def _render_parse_text(summary: dict[str, Any]) -> str:
     audio_atts = summary.get("audio_attachments") or []
     if audio_atts:
         lines.append(f"audio_attachments: {len(audio_atts)}")
+    for warn in summary.get("warnings") or []:
+        if isinstance(warn, dict):
+            w_code = str(warn.get("code") or "WARNING").strip()
+            w_msg = str(warn.get("message") or "").strip()
+            w_item = str(warn.get("item_id") or "").strip()
+            item_part = f" (item={w_item})" if w_item else ""
+            if w_msg:
+                lines.append(f"warning: [{w_code}]{item_part} {w_msg}")
+        elif isinstance(warn, str) and warn.strip():
+            lines.append(f"warning: {warn.strip()}")
     for item in summary.get("items") or []:
         default_url = (item.get("default") or {}).get("url") if isinstance(item.get("default"), dict) else None
         rec = item.get("recommended_selection") if isinstance(item.get("recommended_selection"), dict) else {}

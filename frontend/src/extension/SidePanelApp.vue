@@ -31,6 +31,7 @@ import {
   consumePendingIntent,
 } from "./storage";
 import { resolveErrorGuidance, type ErrorGuidance } from "../core/media";
+import { mergeMediaWarnings } from "../utils/mediaContract";
 import {
   applyExtensionTheme,
   createSidePanelBroadcastBridge,
@@ -759,12 +760,17 @@ function handleLazyItemResolve(
           activeMedia.value.attachments,
           rpc.data.media.attachments,
         );
+        const mergedWarnings = mergeMediaWarnings(
+          activeMedia.value.warnings,
+          rpc.data.media.warnings,
+        );
         activeMedia.value = {
           ...activeMedia.value,
           items: activeMedia.value.items.map((old) =>
             old.id === item.id ? resolvedItem : old,
           ),
           ...(mergedAttachments ? { attachments: mergedAttachments } : {}),
+          ...(mergedWarnings?.length ? { warnings: mergedWarnings } : {}),
         };
       }
       return resolvedItem;

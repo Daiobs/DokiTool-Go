@@ -823,6 +823,32 @@ def _download_variant_files(
     raise DownloadError(f"Unsupported delivery kind for local download: {kind}")
 
 
+def _extract_envelope_warnings_for_item(
+    envelope: dict[str, Any] | None,
+    item_id: str | None,
+) -> list[str]:
+    if not isinstance(envelope, dict):
+        return []
+    raw_warnings = envelope.get("warnings")
+    if not isinstance(raw_warnings, list):
+        return []
+    out: list[str] = []
+    for warn in raw_warnings:
+        if not isinstance(warn, dict):
+            continue
+        w_code = str(warn.get("code") or "").strip()
+        w_msg = redact_sensitive(str(warn.get("message") or "").strip())
+        if not w_code or not w_msg:
+            continue
+        w_item = str(warn.get("item_id") or "").strip()
+        if w_item and item_id and w_item != item_id:
+            continue
+        formatted = f"[{w_code}] {w_msg}"
+        if formatted not in out:
+            out.append(formatted)
+    return out
+
+
 def download_media(
     client: DokiToolClient, share_url: str, output_dir: Path, *,
     allow_write: bool, allow_ffmpeg: bool = False, overwrite: bool = False, platform: str | None = None,
@@ -845,13 +871,15 @@ def download_media(
         if not overwrite and (explicit_target.exists() or explicit_target.is_symlink()):
             _raise_no_clobber(explicit_target.name)
 
-    data = client.parse(share_url, platform=platform)["data"]
+    env = client.parse(share_url, platform=platform)
+    data = env["data"]
     item = _select_item(data, item_id)
     resolve_url = item.get("resolve_url")
     if item.get("state") == "deferred":
         if not isinstance(resolve_url, str) or not resolve_url:
             raise DownloadError("Deferred item cannot be downloaded without resolve_url")
-        data = client.resolve(resolve_url)["data"]
+        env = client.resolve(resolve_url)
+        data = env["data"]
         item = _select_item(data, item.get("id"))
     if item.get("state", "ready") != "ready":
         raise DownloadError(f"Item is not ready (state={item.get('state')})")
@@ -875,7 +903,8 @@ def download_media(
         item=item, attachments=data.get("attachments") or [],
     )
     if expired:
-        data = client.refresh(data, fallback_url=share_url, item_resolve_url=resolve_url)["data"]
+        env = client.refresh(data, fallback_url=share_url, item_resolve_url=resolve_url)
+        data = env["data"]
         item = _select_item(data, item.get("id"))
         variant, preferred_source_id = _select_variant(item, variant_id)
         files, still_expired, dl_warnings = _download_variant_files(
@@ -911,6 +940,11 @@ def download_media(
         "item_id": item.get("id"), "variant_id": variant.get("id"),
         "output_dir": str(root), "files": files, "subtitle_files": sub_files,
     }
-    if dl_warnings:
-        result["warnings"] = dl_warnings
+    env_warnings = _extract_envelope_warnings_for_item(env, str(item.get("id") or ""))
+    merged_warnings: list[str] = []
+    for warn_msg in [*env_warnings, *dl_warnings]:
+        if warn_msg and warn_msg not in merged_warnings:
+            merged_warnings.append(warn_msg)
+    if merged_warnings:
+        result["warnings"] = merged_warnings
     return result
