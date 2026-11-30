@@ -222,6 +222,9 @@ func PopulateMissingMP4Sizes(ctx context.Context, info *Info, prober SizeProber,
 	seen := make(map[string]bool)
 	for _, entry := range entries {
 		for _, f := range entry.Formats {
+			if f.HasDRM == DRMConfirmed {
+				continue
+			}
 			if f.Filesize != nil && *f.Filesize > 0 {
 				continue
 			}

@@ -386,6 +386,37 @@ const activeCollection = computed(
   () => props.selection?.sectionIndex.value || 0,
 );
 const selectedCount = computed(() => props.selection?.selectedCount.value || 0);
+const workHasZipBlockedReadyItem = computed(() => {
+  const allItems = props.resultData?.items || [];
+  return allItems.some((item) => {
+    if (!readyItem(item)) return false;
+    if (isTbvideoVideoItem(item)) return true;
+    const itemTarget = getDownloadTarget(
+      item,
+      props.selection?.selectionFor?.(item.id) || null,
+      context,
+    );
+    if (itemTarget?.kind === "unsupported") return true;
+    if (itemTarget?.kind === "file") {
+      return (
+        itemTarget.source?.browser_fetch === "blocked" ||
+        isCorsBlockedDirectUrl(itemTarget.url) ||
+        (itemTarget.routes || []).some((route) => isCorsBlockedDirectUrl(route))
+      );
+    }
+    return item.variants.some(
+      (v) =>
+        readyVariant(v) &&
+        (v.delivery.kind === "mux" ||
+          (v.delivery.kind === "file" &&
+            v.delivery.sources.some(
+              (src) =>
+                src.browser_fetch === "blocked" ||
+                isCorsBlockedDirectUrl(src.url),
+            ))),
+    );
+  });
+});
 const batchZipAvailable = computed(() => {
   const items = selectedCount.value
     ? props.selection.getBatchVideos()
@@ -397,6 +428,10 @@ const batchZipAvailable = computed(() => {
       props.selection?.selectionFor?.(item.id) || null,
       context,
     );
+    if (itemTarget?.kind === "unsupported") return true;
+    if (itemTarget?.kind === "needs_resolve") {
+      return workHasZipBlockedReadyItem.value;
+    }
     if (itemTarget?.kind !== "file") return false;
     return (
       itemTarget.source?.browser_fetch === "blocked" ||
@@ -615,6 +650,7 @@ const primaryDownloadLabel = computed(() => {
     isActiveYouTubeSplitVideo: isActiveYouTubeSplitVideo.value,
     hasActiveYouTubeMuxPair: Boolean(activeYouTubeMuxPair.value),
     isActiveYouTubeAudioOnly: isActiveYouTubeAudioOnly.value,
+    hasActiveExtensionMux: isActiveExtensionDashMux.value,
     activeVariant: activeVariant.value,
   });
 });

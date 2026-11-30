@@ -285,4 +285,98 @@ func TestPinterestPinItShortLinkResolutionAndCallerScopedFailure(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("http-200-resource-response-business-failure-classification", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			body      string
+			wantCode  string
+			wantRetry bool
+		}{
+			{
+				name:      "success-null-data-is-content-unavailable",
+				body:      `{"resource_response":{"status":"success","code":0,"http_status":200,"data":null}}`,
+				wantCode:  "CONTENT_UNAVAILABLE",
+				wantRetry: false,
+			},
+			{
+				name:      "embedded-404-is-content-unavailable",
+				body:      `{"resource_response":{"status":"failure","http_status":404,"message":"Pin not found","data":null}}`,
+				wantCode:  "CONTENT_UNAVAILABLE",
+				wantRetry: false,
+			},
+			{
+				name:      "error-object-404-is-content-unavailable",
+				body:      `{"resource_response":{"status":"failure","data":null,"error":{"http_status":404,"code":"NOT_FOUND","message":"Pin not found"}}}`,
+				wantCode:  "CONTENT_UNAVAILABLE",
+				wantRetry: false,
+			},
+			{
+				name:      "explicit-not-found-message-without-status-is-content-unavailable",
+				body:      `{"resource_response":{"status":"failure","data":null,"error":{"message":"Sorry, this Pin does not exist or was deleted."}}}`,
+				wantCode:  "CONTENT_UNAVAILABLE",
+				wantRetry: false,
+			},
+			{
+				name:      "embedded-429-is-retryable-rate-limited",
+				body:      `{"resource_response":{"status":"failure","data":null,"error":{"http_status":429,"code":"RATE_LIMIT","message":"Too many requests"}}}`,
+				wantCode:  "RATE_LIMITED",
+				wantRetry: true,
+			},
+			{
+				name:      "embedded-403-is-retryable-upstream-blocked",
+				body:      `{"resource_response":{"status":"failure","http_status":403,"message":"Access denied","data":null}}`,
+				wantCode:  "UPSTREAM_BLOCKED",
+				wantRetry: true,
+			},
+			{
+				name:      "embedded-500-is-retryable-upstream-unavailable",
+				body:      `{"resource_response":{"status":"failure","data":null,"error":{"http_status":500,"code":"API_ERROR","message":"Internal server error"}}}`,
+				wantCode:  "UPSTREAM_UNAVAILABLE",
+				wantRetry: true,
+			},
+			{
+				name:      "transient-api-error-400-generic-glitch-is-retryable-upstream-unavailable",
+				body:      `{"resource_response":{"status":"failure","data":null,"error":{"api_error_code":1,"code":"API_ERROR","http_status":400,"message":"Sorry! Something went wrong on our end. Please try again."}}}`,
+				wantCode:  "UPSTREAM_UNAVAILABLE",
+				wantRetry: true,
+			},
+			{
+				name:      "outer-200-with-error-429-and-string-api-error-code-is-retryable-rate-limited",
+				body:      `{"resource_response":{"status":"failure","http_status":200,"data":null,"error":{"http_status":429,"api_error_code":"RATE_LIMIT","code":"RATE_LIMIT","message":"Too many requests"}}}`,
+				wantCode:  "RATE_LIMITED",
+				wantRetry: true,
+			},
+			{
+				name:      "outer-200-failure-with-explicit-pin-not-found-is-content-unavailable",
+				body:      `{"resource_response":{"status":"failure","http_status":200,"message":"Pin not found","data":null}}`,
+				wantCode:  "CONTENT_UNAVAILABLE",
+				wantRetry: false,
+			},
+			{
+				name:      "empty-unstructured-envelope-is-upstream-invalid-response",
+				body:      `{}`,
+				wantCode:  "UPSTREAM_INVALID_RESPONSE",
+				wantRetry: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				parser := New(stubExecutor(func(_ context.Context, req fetch.Request) (fetch.Response, error) {
+					return fetch.Response{StatusCode: http.StatusOK, Body: []byte(tc.body), URL: req.URL}, nil
+				}))
+				out, err := parser.Parse(t.Context(), "https://www.pinterest.com/pin/858146903966145191/", now)
+				if err != nil {
+					t.Fatalf("unexpected err: %v", err)
+				}
+				errObj := unified.Map(out["error"])
+				retry, _ := errObj["retryable"].(bool)
+				if unified.Str(out["code"]) != tc.wantCode || retry != tc.wantRetry {
+					t.Fatalf("%s -> code=%v retry=%v, want %s/%v (payload=%+v)", tc.name, out["code"], retry, tc.wantCode, tc.wantRetry, out)
+				}
+				if err := unified.ValidateEnvelope(out); err != nil {
+					t.Fatalf("ValidateEnvelope failed for %s: %v", tc.name, err)
+				}
+			})
+		}
+	})
 }

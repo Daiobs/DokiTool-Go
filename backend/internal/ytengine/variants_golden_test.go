@@ -2,7 +2,9 @@ package ytengine
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/unified"
@@ -1720,6 +1722,127 @@ func TestAdaptInfoAudioLanguageRoleAndBitrateFidelity(t *testing.T) {
 		meta := unified.Map(unified.Map(variants[0])["metadata"])
 		if _, hasAudio := meta["has_audio"]; hasAudio {
 			t.Fatalf("HLS variant with omitted ACodec must omit has_audio instead of asserting false, got %+v", meta)
+		}
+	})
+
+	t.Run("per-format has_drm unmarshal and honest DRM filtering/classification", func(t *testing.T) {
+		rawJSON := `{
+			"id": "drm-mixed",
+			"title": "Mixed Clear + DRM",
+			"formats": [
+				{"format_id": "drm-4k", "url": "https://cdn.example.com/drm-4k.mp4", "ext": "mp4", "protocol": "https", "width": 3840, "height": 2160, "vcodec": "avc1.640033", "acodec": "mp4a.40.2", "has_drm": true},
+				{"format_id": "maybe-1080", "url": "https://cdn.example.com/maybe-1080.mp4", "ext": "mp4", "protocol": "https", "width": 1920, "height": 1080, "vcodec": "avc1.640028", "acodec": "mp4a.40.2", "has_drm": "maybe"},
+				{"format_id": "clear-720", "url": "https://cdn.example.com/clear-720.mp4", "ext": "mp4", "protocol": "https", "width": 1280, "height": 720, "vcodec": "avc1.64001f", "acodec": "mp4a.40.2", "has_drm": false}
+			]
+		}`
+		var info Info
+		if err := json.Unmarshal([]byte(rawJSON), &info); err != nil {
+			t.Fatalf("unmarshal mixed DRM info failed: %v", err)
+		}
+		if info.Formats[0].HasDRM != DRMConfirmed || info.Formats[1].HasDRM != DRMMaybe || info.Formats[2].HasDRM != DRMNone {
+			t.Fatalf("unexpected parsed HasDRM statuses: %+v", []DRMStatus{info.Formats[0].HasDRM, info.Formats[1].HasDRM, info.Formats[2].HasDRM})
+		}
+
+		// 1. Mixed clear + confirmed/maybe DRM: only clear format emitted, zero warnings.
+		env := AdaptInfo(&info, AdaptOptions{
+			PlatformID: "vimeo",
+			ContentID:  info.ID,
+			SourceURL:  "https://vimeo.com/123456",
+		}, now)
+		assertGoldenVariantEnvelopeValid(t, env, now, "OK")
+		if env["warnings"] != nil {
+			t.Fatalf("mixed video with clear format must not emit DRM warning, got %+v", env["warnings"])
+		}
+		item := unified.Map(unified.Slice(unified.Map(env["data"])["items"])[0])
+		variants := unified.Slice(item["variants"])
+		if len(variants) != 1 || unified.Str(unified.Map(variants[0])["label"]) != "720p" {
+			t.Fatalf("expected only clear 720p variant, got %+v", variants)
+		}
+
+		// 2. Confirmed DRM-only entry: returns non-retryable UPSTREAM_BLOCKED with honest DRM message (not NO_MEDIA).
+		drmOnly := &Info{
+			ID:    "drm-only",
+			Title: "Protected Movie",
+			Formats: []Format{
+				{
+					FormatID: "widevine-1080",
+					URL:      "https://cdn.example.com/protected.mp4",
+					Ext:      "mp4",
+					Protocol: "https",
+					Width:    goldenInt64Ptr(1920),
+					Height:   goldenInt64Ptr(1080),
+					VCodec:   "avc1.640028",
+					ACodec:   "mp4a.40.2",
+					HasDRM:   DRMConfirmed,
+				},
+			},
+		}
+		drmEnv := AdaptInfo(drmOnly, AdaptOptions{
+			PlatformID: "vimeo",
+			ContentID:  drmOnly.ID,
+			SourceURL:  "https://vimeo.com/999999",
+		}, now)
+		assertGoldenVariantEnvelopeValid(t, drmEnv, now, "UPSTREAM_BLOCKED")
+		drmErr := unified.Map(drmEnv["error"])
+		drmRetry, _ := drmErr["retryable"].(bool)
+		if !strings.Contains(unified.Str(drmErr["message"]), "DRM") || drmRetry {
+			t.Fatalf("expected non-retryable DRM UPSTREAM_BLOCKED error, got %+v", drmErr)
+		}
+
+		// 3. Maybe-DRM-only entry (no clear formats): falls back with explicit DRM_MAYBE_PROTECTED warning.
+		maybeOnly := &Info{
+			ID:    "drm-maybe-only",
+			Title: "Suspected DRM",
+			Formats: []Format{
+				{
+					FormatID: "maybe-720",
+					URL:      "https://cdn.example.com/maybe-only.mp4",
+					Ext:      "mp4",
+					Protocol: "https",
+					Width:    goldenInt64Ptr(1280),
+					Height:   goldenInt64Ptr(720),
+					VCodec:   "avc1.64001f",
+					ACodec:   "mp4a.40.2",
+					HasDRM:   DRMMaybe,
+				},
+			},
+		}
+		maybeEnv := AdaptInfo(maybeOnly, AdaptOptions{
+			PlatformID: "vimeo",
+			ContentID:  maybeOnly.ID,
+			SourceURL:  "https://vimeo.com/888888",
+		}, now)
+		assertGoldenVariantEnvelopeValid(t, maybeEnv, now, "OK")
+		pubMaybe := unified.PublicView(maybeEnv, false, now)
+		if err := unified.ValidateEnvelope(pubMaybe); err != nil {
+			t.Fatalf("PublicView ValidateEnvelope failed for maybe-DRM: %v", err)
+		}
+		warnings := unified.Slice(pubMaybe["warnings"])
+		if len(warnings) != 1 || unified.Str(unified.Map(warnings[0])["code"]) != "DRM_MAYBE_PROTECTED" {
+			t.Fatalf("expected DRM_MAYBE_PROTECTED warning preserved through PublicView, got %+v", warnings)
+		}
+
+		// 4. PopulateMissingMP4Sizes skips confirmed DRM formats (zero wasted probes) while still probing clear formats.
+		var (
+			probedMu   sync.Mutex
+			probedURLs []string
+		)
+		PopulateMissingMP4Sizes(context.Background(), &info, func(_ context.Context, rawURL string) (int64, bool) {
+			probedMu.Lock()
+			probedURLs = append(probedURLs, rawURL)
+			probedMu.Unlock()
+			return 424242, true
+		}, AdaptOptions{})
+		for _, u := range probedURLs {
+			if strings.Contains(u, "drm-4k") {
+				t.Fatalf("PopulateMissingMP4Sizes must not probe confirmed DRM URL %q", u)
+			}
+		}
+		if info.Formats[0].Filesize != nil {
+			t.Fatalf("confirmed DRM format must not receive probed filesize, got %v", *info.Formats[0].Filesize)
+		}
+		if info.Formats[2].Filesize == nil || *info.Formats[2].Filesize != 424242 {
+			t.Fatalf("clear format should still receive probed filesize 424242, got %v", info.Formats[2].Filesize)
 		}
 	})
 }

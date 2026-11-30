@@ -3249,7 +3249,7 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
       );
       assert.equal(
         silentView.textOf(silentView.byClass("rs-btn--primary")[0]),
-        "下载视频",
+        "下载无声视频",
       );
       assert.ok(
         !silentView

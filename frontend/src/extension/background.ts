@@ -674,9 +674,23 @@ export function createBackgroundController(
               : typeof (err as { code?: unknown })?.code === "string"
                 ? (err as { code: string }).code
                 : undefined;
+          const retryable =
+            err instanceof HttpStatusError
+              ? err.retryable
+              : typeof (err as { retryable?: unknown })?.retryable === "boolean"
+                ? (err as { retryable: boolean }).retryable
+                : undefined;
+          const retryAfterSeconds =
+            err instanceof HttpStatusError
+              ? err.retry_after_seconds
+              : typeof (err as { retry_after_seconds?: unknown })?.retry_after_seconds === "number"
+                ? (err as { retry_after_seconds: number }).retry_after_seconds
+                : undefined;
           const message =
             err instanceof Error && err.message ? err.message : "后台处理失败";
-          sendResponse(errRpc(message, { code, status }));
+          sendResponse(
+            errRpc(message, { code, status, retryable, retryAfterSeconds }),
+          );
         });
       return true;
     }

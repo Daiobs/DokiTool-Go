@@ -61,11 +61,25 @@ class DownloadError(RuntimeError):
         message: str,
         *,
         code: str = "TOOL_ERROR",
+        category: str | None = None,
+        retryable: bool | None = None,
         next_step: str | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
+        self.category = category
+        self.retryable = retryable
         self.next_step = next_step
+
+
+def _raise_no_clobber(filename: str) -> None:
+    raise DownloadError(
+        f"Target file already exists (no-clobber default): {filename}; pass --overwrite to replace",
+        code="TOOL_ERROR",
+        category="invalid_input",
+        retryable=False,
+        next_step="Pass --overwrite (or overwrite=true in MCP) or choose a different --filename.",
+    )
 
 
 def _unlink_if_regular(path: Path | None) -> None:
@@ -95,15 +109,17 @@ def _commit_atomic_file(tmp_path: Path, final_path: Path, *, overwrite: bool) ->
     try:
         os.link(tmp_path, final_path)
     except FileExistsError as exc:
-        raise DownloadError(
-            f"Target file already exists (no-clobber default): {final_path.name}; pass --overwrite to replace"
-        ) from exc
+        try:
+            _raise_no_clobber(final_path.name)
+        except DownloadError as dl_err:
+            raise dl_err from exc
     except OSError as exc:
         if exc.errno in (errno.EPERM, errno.EXDEV, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
             if final_path.exists() or final_path.is_symlink():
-                raise DownloadError(
-                    f"Target file already exists (no-clobber default): {final_path.name}; pass --overwrite to replace"
-                ) from exc
+                try:
+                    _raise_no_clobber(final_path.name)
+                except DownloadError as dl_err:
+                    raise dl_err from exc
             os.replace(tmp_path, final_path)
             return file_id
         raise
@@ -184,11 +200,21 @@ def _collect_direct_urls(sources: list[Any], preferred_source_id: str | None = N
 def _select_item(data: dict[str, Any], item_id: str | None) -> dict[str, Any]:
     items = [it for it in (data.get("items") or []) if isinstance(it, dict)]
     if not items:
-        raise DownloadError("Parse result contains no media items")
+        raise DownloadError(
+            "Parse result contains no media items",
+            category="content_unavailable",
+            retryable=False,
+            next_step="Verify the original share URL contains downloadable media.",
+        )
     if item_id:
         match = next((it for it in items if it.get("id") == item_id), None)
         if match is None:
-            raise DownloadError(f"Item not found: {item_id}")
+            raise DownloadError(
+                f"Item not found: {item_id}",
+                category="content_unavailable",
+                retryable=False,
+                next_step="Run parse first to inspect available item_id values.",
+            )
         return match
     default_id = data.get("default_item_id")
     return next((it for it in items if default_id and it.get("id") == default_id), items[0])
@@ -223,11 +249,21 @@ def _variant_has_direct_urls(variant: dict[str, Any]) -> bool:
 def _select_variant(item: dict[str, Any], variant_id: str | None) -> tuple[dict[str, Any], str | None]:
     variants = [v for v in (item.get("variants") or []) if isinstance(v, dict) and v.get("state") != "deferred"]
     if not variants:
-        raise DownloadError("Selected item has no ready variants")
+        raise DownloadError(
+            "Selected item has no ready variants",
+            category="content_unavailable",
+            retryable=False,
+            next_step="Resolve deferred items first or inspect parse output for available variants.",
+        )
     if variant_id:
         match = next((v for v in variants if v.get("id") == variant_id), None)
         if match is None:
-            raise DownloadError(f"Variant not found: {variant_id}")
+            raise DownloadError(
+                f"Variant not found: {variant_id}",
+                category="content_unavailable",
+                retryable=False,
+                next_step="Run parse first to inspect available variant_id values.",
+            )
         return match, None
     default_sel = item.get("default")
     if isinstance(default_sel, dict) and default_sel.get("variant_id"):
@@ -324,7 +360,31 @@ def _download_routes_to_staged_part(
             last_err = exc
     if saw_expired:
         return part_path, part_path, 0, True, record_path, {}
-    raise DownloadError(f"All {len(urls)} CDN routes failed: {redact_sensitive(str(last_err))}")
+    err_cat: str | None = None
+    err_retry: bool | None = None
+    err_next: str | None = None
+    if isinstance(last_err, TimeoutError):
+        err_cat, err_retry = "timeout_or_network", True
+        err_next = "Retry shortly or increase --timeout."
+    elif isinstance(last_err, HTTPStatusError):
+        if last_err.status == 429:
+            err_cat, err_retry = "rate_limited", True
+            err_next = "Wait briefly and retry."
+        elif last_err.status >= 500:
+            err_cat, err_retry = "service_unavailable", True
+            err_next = "Wait briefly and retry once upstream CDN recovers."
+        elif last_err.status in (401, 403):
+            err_cat, err_retry = "upstream_blocked", True
+            err_next = "Retry or download via Web / official Chrome MV3 extension."
+        elif last_err.status == 404:
+            err_cat, err_retry = "content_unavailable", False
+            err_next = "Re-parse the share URL to refresh links or confirm the post is still available."
+    raise DownloadError(
+        f"All {len(urls)} CDN routes failed: {redact_sensitive(str(last_err))}",
+        category=err_cat,
+        retryable=err_retry,
+        next_step=err_next,
+    )
 
 
 def _download_routes_atomic(
@@ -359,7 +419,13 @@ def _mux_with_ffmpeg(
 ) -> int:
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
-        raise DownloadError("ffmpeg binary was not found on PATH")
+        raise DownloadError(
+            "ffmpeg binary was not found on PATH",
+            code="FFMPEG_NOT_FOUND",
+            category="service_unavailable",
+            retryable=False,
+            next_step="Install ffmpeg on PATH or choose a progressive / builtin-HLS variant that does not require ffmpeg.",
+        )
     mux_fmt = _SAFE_MUX_FORMATS.get((container or "").strip().lower(), "mp4")
     v_safe = resolve_jailed_path(output_dir, video_path.name, allow_subdirs=False)
     a_safe = resolve_jailed_path(output_dir, audio_path.name, allow_subdirs=False)
@@ -369,9 +435,7 @@ def _mux_with_ffmpeg(
         if str(p).startswith("-") or p.name.startswith("-") or ":" in p.name:
             raise SecurityError("Unsafe path rejected before ffmpeg invocation")
     if not overwrite and (f_safe.exists() or f_safe.is_symlink()):
-        raise DownloadError(
-            f"Target file already exists (no-clobber default): {f_safe.name}; pass --overwrite to replace"
-        )
+        _raise_no_clobber(f_safe.name)
     cmd = [
         ffmpeg_bin, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
         "-protocol_whitelist", "file", "-i", str(v_safe),
@@ -441,6 +505,8 @@ def _raise_no_direct_url(context: str) -> None:
     raise DownloadError(
         f"Selected {context} has no direct downloadable CDN URL (relay-only or unavailable)",
         code="NO_DIRECT_URL",
+        category="content_unavailable",
+        retryable=False,
         next_step="Choose another variant with direct URLs or download via Web / official Chrome MV3 extension.",
     )
 
@@ -587,9 +653,7 @@ def _download_variant_files(
                     raise DownloadError(f"Duplicate pair output filename: {final_path.name}")
                 seen_targets.add(final_path.name)
                 if not overwrite and (final_path.exists() or final_path.is_symlink()):
-                    raise DownloadError(
-                        f"Target file already exists (no-clobber default): {final_path.name}; pass --overwrite to replace"
-                    )
+                    _raise_no_clobber(final_path.name)
 
             saved: list[dict[str, Any]] = []
             committed: list[tuple[Path, tuple[int, int]]] = []
@@ -613,6 +677,9 @@ def _download_variant_files(
         if not allow_ffmpeg:
             raise DownloadError(
                 "Selected variant requires muxing; restart or invoke with --allow-ffmpeg",
+                code="FFMPEG_DISABLED",
+                category="service_unavailable",
+                retryable=False,
                 next_step="Re-run with --allow-ffmpeg (or mux_with_ffmpeg=true in MCP), or select a direct progressive variant.",
             )
         resources = delivery.get("resources") or []
@@ -659,8 +726,14 @@ def _download_variant_files(
                 if explicit_filename is not None
                 else resolve_jailed_path(root, f"{stem}.{out_ext}", allow_subdirs=False)
             )
+            explicit_mux_ext = final_path.suffix.lower().lstrip(".")
+            mux_container = (
+                explicit_mux_ext
+                if explicit_mux_ext in _SAFE_MUX_FORMATS
+                else str(out_meta.get("container") or out_ext).lower()
+            )
             nbytes = _mux_with_ffmpeg(
-                v_path, a_path, final_path, root, str(out_meta.get("container") or out_ext).lower(),
+                v_path, a_path, final_path, root, mux_container,
                 subprocess_runner, overwrite=overwrite,
             )
             return [{"role": "muxed", "file": final_path.name, "bytes": nbytes}], False, warnings
@@ -685,6 +758,34 @@ def _download_variant_files(
                 max_bytes=max_media_bytes, subprocess_runner=subprocess_runner,
             )
         except HLSDownloadError as exc:
+            msg_lower = str(exc).lower()
+            if "ffmpeg binary was not found" in msg_lower:
+                raise DownloadError(
+                    str(exc),
+                    code="FFMPEG_NOT_FOUND",
+                    category="service_unavailable",
+                    retryable=False,
+                    next_step="Install ffmpeg on PATH or use --hls-engine builtin.",
+                ) from exc
+            if "allow-ffmpeg" in msg_lower or "allow_ffmpeg" in msg_lower:
+                raise DownloadError(
+                    str(exc),
+                    code="FFMPEG_DISABLED",
+                    category="service_unavailable",
+                    retryable=False,
+                    next_step="Re-run with --allow-ffmpeg or use --hls-engine builtin.",
+                ) from exc
+            if any(
+                needle in msg_lower
+                for needle in ("encrypted", "live playlist", "ext-x-endlist", "external #ext-x-media", "unsupported", "not supported")
+            ):
+                raise DownloadError(
+                    str(exc),
+                    code="HLS_UNSUPPORTED",
+                    category="content_unavailable",
+                    retryable=False,
+                    next_step="Select a progressive file variant or download via Web / official Chrome MV3 extension.",
+                ) from exc
             raise DownloadError(str(exc)) from exc
         if expired:
             return [], True, []
@@ -698,7 +799,11 @@ def _download_variant_files(
                 ):
                     raise DownloadError(
                         f"Refusing to label raw MPEG-TS HLS stream as {final_path.suffix} without remux; "
-                        "use .ts filename or pass --hls-engine ffmpeg --allow-ffmpeg"
+                        "use .ts filename or pass --hls-engine ffmpeg --allow-ffmpeg",
+                        code="HLS_REMUX_REQUIRED",
+                        category="invalid_input",
+                        retryable=False,
+                        next_step="Use a .ts filename or pass --hls-engine ffmpeg --allow-ffmpeg (or hls_engine='ffmpeg' with mux_with_ffmpeg=true in MCP).",
                     )
             else:
                 ext = detected_ext if detected_ext in _ALLOWED_MEDIA_EXTS else "ts"
@@ -738,9 +843,7 @@ def download_media(
     if filename is not None:
         explicit_target = _validate_explicit_filename(root, filename)
         if not overwrite and (explicit_target.exists() or explicit_target.is_symlink()):
-            raise DownloadError(
-                f"Target file already exists (no-clobber default): {explicit_target.name}; pass --overwrite to replace"
-            )
+            _raise_no_clobber(explicit_target.name)
 
     data = client.parse(share_url, platform=platform)["data"]
     item = _select_item(data, item_id)
@@ -785,7 +888,13 @@ def download_media(
             item=item, attachments=data.get("attachments") or [],
         )
         if still_expired or not files:
-            raise DownloadError("CDN links remained expired (403/410) after refresh")
+            raise DownloadError(
+                "CDN links remained expired (403/410) after refresh",
+                code="MEDIA_URL_EXPIRED",
+                category="upstream_blocked",
+                retryable=True,
+                next_step="Re-run download shortly; if CDN keeps returning 403/410, try the official Chrome MV3 extension.",
+            )
 
     sub_files: list[dict[str, Any]] = []
     if include_subtitles:

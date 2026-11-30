@@ -10,6 +10,7 @@ import {
 import {
   buildCanonicalVariantDescriptor,
   extractWhitelistedMuxVariants,
+  isAudioOnlyVariant,
   resolveWhitelistedExtensionMuxSpec,
   sortVariantsCanonical,
   summarizeMuxVariants,
@@ -320,6 +321,7 @@ export function resolvePrimaryDownloadCtaLabel(params: {
   isActiveYouTubeSplitVideo: boolean;
   hasActiveYouTubeMuxPair: boolean;
   isActiveYouTubeAudioOnly: boolean;
+  hasActiveExtensionMux?: boolean;
   activeVariant: any;
 }): string {
   if (params.needsQualitySelection) {
@@ -338,6 +340,13 @@ export function resolvePrimaryDownloadCtaLabel(params: {
       return t(params.locale, "downloadAudioFormat").replace("{format}", fmt);
     }
     return t(params.locale, "downloadAudio");
+  }
+  if (
+    !params.hasActiveExtensionMux &&
+    params.activeVariant?.metadata?.has_audio === false &&
+    !isAudioOnlyVariant(params.activeVariant)
+  ) {
+    return t(params.locale, "downloadSilentVideo");
   }
   return t(params.locale, "downloadSingle");
 }

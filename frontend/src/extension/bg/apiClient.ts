@@ -39,12 +39,14 @@ export class HttpStatusError extends Error {
   retry_after_seconds?: number;
   rateLimitRetried?: boolean;
   code?: string;
+  retryable?: boolean;
 
   constructor(
     message: string,
     status: number,
     retryAfterSeconds?: number,
     code?: string,
+    retryable?: boolean,
   ) {
     super(message);
     this.name = "HttpStatusError";
@@ -57,6 +59,9 @@ export class HttpStatusError extends Error {
       this.retry_after_seconds = Math.ceil(retryAfterSeconds);
     }
     this.code = code;
+    if (typeof retryable === "boolean") {
+      this.retryable = retryable;
+    }
   }
 }
 
@@ -128,13 +133,13 @@ function parseRetryAfterHeader(
 function extractApiErrorMessage(
   payload: unknown,
   fallbackStatus: number,
-): { message: string; code?: string } {
+): { message: string; code?: string; retryable?: boolean } {
   if (payload && typeof payload === "object") {
     const rec = payload as {
       code?: unknown;
       msg?: unknown;
       message?: unknown;
-      error?: { code?: unknown; message?: unknown };
+      error?: { code?: unknown; message?: unknown; retryable?: unknown };
     };
     const errMsg =
       (typeof rec.error?.message === "string" && rec.error.message.trim()) ||
@@ -145,12 +150,16 @@ function extractApiErrorMessage(
       (typeof rec.error?.code === "string" && rec.error.code.trim()) ||
       (typeof rec.code === "string" && rec.code.trim()) ||
       undefined;
+    const retryable =
+      typeof rec.error?.retryable === "boolean"
+        ? rec.error.retryable
+        : undefined;
     if (errMsg) {
-      return { message: errMsg, code: errCode };
+      return { message: errMsg, code: errCode, retryable };
     }
   }
   if (fallbackStatus === 401) {
-    return { message: "认证凭据无效", code: "UNAUTHORIZED" };
+    return { message: "认证凭据无效", code: "UNAUTHORIZED", retryable: false };
   }
   return { message: `请求失败（HTTP ${fallbackStatus}）` };
 }
@@ -318,6 +327,7 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
           resp.status,
           parseRetryAfterHeader(resp, payload),
           extracted.code,
+          extracted.retryable,
         );
       }
       if (payload === null) {
@@ -607,15 +617,18 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
       if (playStatus === "LOGIN_REQUIRED") {
         const err = new Error(
           "当前网络出口被 YouTube 要求验证，请更换节点后重试",
-        ) as Error & { code?: string };
+        ) as Error & { code?: string; retryable?: boolean };
         err.code = "LOGIN_REQUIRED";
+        err.retryable = true;
         throw err;
       }
       if (playStatus !== "OK") {
-        throw new Error(
+        const err = new Error(
           playerResult?.playabilityStatus?.reason ||
             `YouTube 返回不可播放状态（${playStatus}）`,
-        );
+        ) as Error & { code?: string };
+        err.code = "CONTENT_UNAVAILABLE";
+        throw err;
       }
 
       const vd = playerResult.videoDetails;

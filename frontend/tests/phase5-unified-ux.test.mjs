@@ -491,9 +491,13 @@ test("Phase 5 Track B2 Monitor diagnostics: pool timeouts, Patrol/Helper/TikTok 
   };
 
   const poolRows = monitorVm.buildConcurrencyPoolRows(stats);
-  assert.equal(poolRows[0].tone, "danger", "fast pool with timeout=2 must color danger even at low active ratio");
+  assert.equal(poolRows[0].tone, "warn", "recovered fast pool (active=1/16, queued=0, timeout=2) must color warn, not critical danger");
+  assert.equal(poolRows[0].liveTone, "normal");
+  assert.equal(poolRows[0].hasHistoricalPressure, true);
   const compRows = monitorVm.buildYtdlpCompartmentPoolRows(stats);
-  assert.equal(compRows[0].tone, "danger", "youtube compartment with timeout=1 must color danger");
+  assert.equal(compRows[0].tone, "warn", "idle youtube compartment with historical timeout=1 must color warn, not critical danger");
+  assert.equal(compRows[0].liveTone, "normal");
+  assert.equal(compRows[0].hasHistoricalPressure, true);
 
   // Sustained Route C+ finalize failures degrade TikTok status even with proxy hydration traffic
   const tkVm = monitorVm.buildTikTokRiskViewModel(stats.tiktok);
@@ -501,10 +505,13 @@ test("Phase 5 Track B2 Monitor diagnostics: pool timeouts, Patrol/Helper/TikTok 
   assert.equal(tkVm.statusTone, "warn");
 
   const summary = monitorVm.evaluateMonitorHealthAndAlerts(stats, patrol);
+  // Still critical because patrol has a live FAIL (PATROL_PLATFORM_FAIL), while recovered pools stay warn
   assert.equal(summary.level, "critical");
   const codes = new Set(summary.alerts.map((a) => a.code));
-  assert.ok(codes.has("POOL_FAST_DANGER"));
-  assert.ok(codes.has("COMPARTMENT_YOUTUBE_DANGER"));
+  assert.ok(codes.has("POOL_FAST_HISTORY_WARN"));
+  assert.ok(codes.has("COMPARTMENT_YOUTUBE_HISTORY_WARN"));
+  assert.equal(codes.has("POOL_FAST_DANGER"), false);
+  assert.equal(codes.has("COMPARTMENT_YOUTUBE_DANGER"), false);
   assert.ok(codes.has("YOUTUBE_HELPER_COOLDOWN"));
   assert.ok(codes.has("TIKTOK_RISK_DEGRADED"));
   assert.ok(codes.has("PATROL_STALE"));
@@ -574,4 +581,211 @@ test("Phase 5 Track B2 Monitor diagnostics: pool timeouts, Patrol/Helper/TikTok 
   } finally {
     patrolCard.unmount();
   }
+});
+
+test("Phase 5 RSI UX: Web silent-video CTA, Bilibili multi-P ZIP block/handoff, and Extension protocol/SidePanelResult regressions", async () => {
+  // 1. Web SPA honest silent-video CTA label (non-YouTube split video without mux)
+  const pres = await import("../src/components/result/resultPresentation.ts");
+  const igSilentVariant = {
+    id: "ig-1080-silent",
+    label: "1080p (仅视频无声)",
+    metadata: { width: 1080, height: 1920, has_audio: false, extension: "mp4", mime_type: "video/mp4" },
+    delivery: { kind: "file", sources: [{ id: "s1", url: "https://scontent.cdninstagram.com/v/1.mp4", access: "direct" }] },
+  };
+  assert.equal(
+    pres.resolvePrimaryDownloadCtaLabel({
+      locale: "zh-CN",
+      needsQualitySelection: false,
+      isActiveYouTubeSplitVideo: false,
+      hasActiveYouTubeMuxPair: false,
+      isActiveYouTubeAudioOnly: false,
+      hasActiveExtensionMux: false,
+      activeVariant: igSilentVariant,
+    }),
+    "下载无声视频",
+  );
+  assert.equal(
+    pres.resolvePrimaryDownloadCtaLabel({
+      locale: "en",
+      needsQualitySelection: false,
+      isActiveYouTubeSplitVideo: false,
+      hasActiveYouTubeMuxPair: false,
+      isActiveYouTubeAudioOnly: false,
+      hasActiveExtensionMux: false,
+      activeVariant: igSilentVariant,
+    }),
+    "Download Silent Video",
+  );
+  // When extension DASH mux IS active, keep normal video CTA (not silent)
+  assert.equal(
+    pres.resolvePrimaryDownloadCtaLabel({
+      locale: "zh-CN",
+      needsQualitySelection: false,
+      isActiveYouTubeSplitVideo: false,
+      hasActiveYouTubeMuxPair: false,
+      isActiveYouTubeAudioOnly: false,
+      hasActiveExtensionMux: true,
+      activeVariant: igSilentVariant,
+    }),
+    "下载视频",
+  );
+
+  // 2. Web SPA multi-P Bilibili ZIP handoff: auto-upgraded mux or deferred-only episodes must NOT crash archiveItems
+  const { createPublicDownloadActions } = await import("../src/composables/download/archive.ts");
+  const biliMultiP = {
+    platform: "bilibili",
+    content_id: "BV1test12345",
+    source_url: "https://www.bilibili.com/video/BV1test12345",
+    default_item_id: "p1",
+    items: [
+      {
+        id: "p1",
+        type: "video",
+        state: "ready",
+        index: 1,
+        default: { variant_id: "p1-mp4", source_id: "s1" },
+        variants: [
+          {
+            id: "p1-dash-1080",
+            label: "1080p DASH",
+            state: "ready",
+            metadata: { width: 1920, height: 1080, has_audio: true, extension: "mp4" },
+            delivery: {
+              kind: "mux",
+              resources: [
+                { role: "video", delivery: { kind: "file", sources: [{ id: "v1", url: "https://upos-sz-mirrorcos.bilivideo.com/v.m4s", access: "direct", browser_fetch: "blocked" }] } },
+                { role: "audio", delivery: { kind: "file", sources: [{ id: "a1", url: "https://upos-sz-mirrorcos.bilivideo.com/a.m4s", access: "direct", browser_fetch: "blocked" }] } },
+              ],
+            },
+          },
+          {
+            id: "p1-mp4",
+            label: "720p MP4",
+            state: "ready",
+            metadata: { width: 1280, height: 720, has_audio: true, extension: "mp4" },
+            delivery: { kind: "file", sources: [{ id: "s1", url: "https://upos-sz-mirrorcos.bilivideo.com/p1.mp4", access: "direct", browser_fetch: "blocked" }] },
+          },
+        ],
+      },
+      { id: "p2", type: "video", state: "deferred", index: 2, resolve_url: "/api/resolve?item_id=p2" },
+    ],
+  };
+  let archivedCalled = 0;
+  const enqueuedIds = [];
+  const toasts = [];
+  const actions = createPublicDownloadActions({
+    videoStore: { resultData: biliMultiP },
+    showToast: (msg, type) => toasts.push({ msg, type }),
+    selection: {
+      list: { value: biliMultiP.items },
+      getBatchVideos: () => biliMultiP.items,
+    },
+    apiContext: { apiOrigin: "https://snap.dokitool.com" },
+    snapshotItem: (item) => ({
+      item,
+      choice: item.id === "p1" ? { variant_id: "p1-dash-1080" } : null,
+      resultData: biliMultiP,
+    }),
+    isExtensionConnected: async () => true,
+    enqueueItem: async (snap) => {
+      enqueuedIds.push(snap.item.id);
+      return true;
+    },
+    archiveItems: async () => {
+      archivedCalled += 1;
+    },
+  });
+  // Trigger A: P1 auto-upgraded to mux + deferred P2 -> delegates to connected extension instead of crashing archiveItems
+  await actions.downloadVideosAsZip(biliMultiP.items);
+  assert.equal(archivedCalled, 0, "mux + deferred Bilibili batch must not enter browser archiveItems");
+  assert.deepEqual(enqueuedIds, ["p1", "p2"]);
+  // Trigger B: Only deferred P2 selected -> still detected via blocked sibling P1
+  enqueuedIds.length = 0;
+  await actions.downloadVideosAsZip([biliMultiP.items[1]]);
+  assert.equal(archivedCalled, 0, "deferred-only Bilibili selection must not enter browser archiveItems");
+  assert.deepEqual(enqueuedIds, ["p2"]);
+
+  // 3. Extension errRpc preserves retryAfterSeconds AND retryable (L4 parity: retryable UPSTREAM_BLOCKED/LOGIN_REQUIRED keep Retry button)
+  const protocol = await import("../src/extension/protocol.ts");
+  const rateLimitedRpc = protocol.errRpc("Too many requests", {
+    code: "RATE_LIMITED",
+    status: 429,
+    retryable: true,
+    retryAfterSeconds: 18,
+  });
+  assert.equal(rateLimitedRpc.ok, false);
+  assert.equal(rateLimitedRpc.retryable, true);
+  assert.equal(rateLimitedRpc.retryAfterSeconds, 18);
+  const ext429Guidance = resolveErrorGuidance({
+    code: rateLimitedRpc.code,
+    status: rateLimitedRpc.status,
+    retryable: rateLimitedRpc.retryable,
+    retryAfterSeconds: rateLimitedRpc.retryAfterSeconds,
+    message: rateLimitedRpc.error,
+    locale: "zh-CN",
+    client: "extension",
+  });
+  assert.equal(ext429Guidance.category, "rate_limited");
+  assert.match(ext429Guidance.hint, /18\s*秒/);
+
+  const retryableBlockedRpc = protocol.errRpc("Pinterest 暂时拒绝访问，请稍后重试", {
+    code: "UPSTREAM_BLOCKED",
+    status: 403,
+    retryable: true,
+  });
+  assert.equal(retryableBlockedRpc.retryable, true);
+  assert.equal(
+    resolveErrorGuidance({
+      code: retryableBlockedRpc.code,
+      status: retryableBlockedRpc.status,
+      retryable: retryableBlockedRpc.retryable,
+      message: retryableBlockedRpc.error,
+      locale: "zh-CN",
+      client: "extension",
+    }).retryRecommended,
+    true,
+    "retryable UPSTREAM_BLOCKED must preserve Retry button in Extension SidePanel",
+  );
+  const nonRetryableBlockedRpc = protocol.errRpc("该内容受 DRM 数字版权保护，无法解析下载", {
+    code: "UPSTREAM_BLOCKED",
+    status: 403,
+    retryable: false,
+  });
+  assert.equal(nonRetryableBlockedRpc.retryable, false);
+  assert.equal(
+    resolveErrorGuidance({
+      code: nonRetryableBlockedRpc.code,
+      status: nonRetryableBlockedRpc.status,
+      retryable: nonRetryableBlockedRpc.retryable,
+      message: nonRetryableBlockedRpc.error,
+      locale: "zh-CN",
+      client: "extension",
+    }).retryRecommended,
+    false,
+    "non-retryable UPSTREAM_BLOCKED (e.g. DRM) must hide Retry button",
+  );
+  assert.equal(
+    resolveErrorGuidance({
+      code: "LOGIN_REQUIRED",
+      retryable: true,
+      message: "当前网络出口被 YouTube 要求验证，请更换节点后重试",
+      locale: "zh-CN",
+      client: "extension",
+    }).retryRecommended,
+    true,
+    "YouTube LOGIN_REQUIRED with retryable=true must preserve Retry button",
+  );
+
+  // 4. L1/L3 regression guard: SidePanelApp wires parseErrorRetryable + completionNotice (no toast clobber on partial-skip ZIP)
+  const spAppSrc = readFileSync(
+    new URL("../src/extension/SidePanelApp.vue", import.meta.url),
+    "utf8",
+  );
+  const spResultSrc = readFileSync(
+    new URL("../src/extension/components/SidePanelResult.vue", import.meta.url),
+    "utf8",
+  );
+  assert.match(spAppSrc, /retryable:\s*parseErrorRetryable\.value/);
+  assert.match(spAppSrc, /payload\.completionNotice\?\.message/);
+  assert.match(spResultSrc, /completionNotice/);
 });

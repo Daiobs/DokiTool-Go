@@ -80,6 +80,8 @@ const parseStageText = ref<string>("");
 const parseError = ref<string>("");
 const parseErrorCode = ref<string | undefined>(undefined);
 const parseErrorStatus = ref<number | undefined>(undefined);
+const parseErrorRetryable = ref<boolean | undefined>(undefined);
+const parseErrorRetryAfter = ref<number | undefined>(undefined);
 const activeMedia = ref<UnifiedMedia | null>(null);
 const activeWorkFingerprint = ref<string>("");
 const activeResultDedupeKey = ref<string>("");
@@ -182,6 +184,8 @@ const parseErrorGuidance = computed<ErrorGuidance | null>(() => {
   return resolveErrorGuidance({
     code: parseErrorCode.value,
     status: parseErrorStatus.value,
+    retryable: parseErrorRetryable.value,
+    retryAfterSeconds: parseErrorRetryAfter.value,
     message: parseError.value,
     locale: "zh-CN",
     client: "extension",
@@ -358,8 +362,12 @@ async function runParseUrl(
     parseGeneration += 1;
     isParsing.value = false;
     parseStageText.value = "";
+    activeMedia.value = null;
+    activeWorkFingerprint.value = "";
+    activeResultDedupeKey.value = "";
     parseErrorCode.value = "INVALID_INPUT";
     parseErrorStatus.value = 400;
+    parseErrorRetryAfter.value = undefined;
     parseError.value =
       origin === "tab"
         ? "未识别到支持的 16 个核心平台链接（本地隐私保护：未向后端发送任何请求）"
@@ -368,12 +376,23 @@ async function runParseUrl(
   }
 
   collapseDownloadsIfIdle();
+  const isSameWorkRefresh = Boolean(
+    activeMedia.value &&
+      (options?.forceRefresh || activeResultDedupeKey.value === matched.dedupeKey),
+  );
+  if (!isSameWorkRefresh) {
+    activeMedia.value = null;
+    activeWorkFingerprint.value = "";
+    activeResultDedupeKey.value = "";
+  }
   const myGen = ++parseGeneration;
   isParsing.value = true;
   parseStageText.value = "";
   parseError.value = "";
   parseErrorCode.value = undefined;
   parseErrorStatus.value = undefined;
+  parseErrorRetryable.value = undefined;
+  parseErrorRetryAfter.value = undefined;
   urlInput.value = matched.url;
   if (origin === "tab") {
     lastAutoParsedDedupeKey = matched.dedupeKey;
@@ -395,6 +414,8 @@ async function runParseUrl(
     parseError.value = rpc.error || "解析失败，请稍后重试";
     parseErrorCode.value = rpc.code;
     parseErrorStatus.value = rpc.status;
+    parseErrorRetryable.value = rpc.retryable;
+    parseErrorRetryAfter.value = rpc.retryAfterSeconds;
     return;
   }
 
@@ -452,6 +473,8 @@ function handleClearInput() {
   parseError.value = "";
   parseErrorCode.value = undefined;
   parseErrorStatus.value = undefined;
+  parseErrorRetryable.value = undefined;
+  parseErrorRetryAfter.value = undefined;
 }
 
 function handleParseCurrentTabClick() {
@@ -760,6 +783,7 @@ function handleLazyItemResolve(
 async function handleEnqueueDownloads(payload: {
   items: EnqueueDownloadItem[];
   groupBatchId?: string;
+  completionNotice?: { message: string; tone?: "success" | "error" | "info" };
 }) {
   if (!payload.items.length) return;
   // Spec B.3 §4: Optional system Save-As streaming direct write for single direct files.
@@ -820,12 +844,19 @@ async function handleEnqueueDownloads(payload: {
   }
   tasks.value = mergeEnqueuedTasks(tasks.value, rpc.data.tasks);
   downloadsExpanded.value = true;
-  showToast(
-    payload.items.length > 1
-      ? `已将 ${payload.items.length} 个文件加入后台落盘队列`
-      : "已开始后台下载（关闭侧边栏不影响落盘）",
-    "success",
-  );
+  if (payload.completionNotice?.message) {
+    showToast(
+      payload.completionNotice.message,
+      payload.completionNotice.tone || "info",
+    );
+  } else {
+    showToast(
+      payload.items.length > 1
+        ? `已将 ${payload.items.length} 个文件加入后台落盘队列`
+        : "已开始后台下载（关闭侧边栏不影响落盘）",
+      "success",
+    );
+  }
 }
 
 async function handleEnqueueMultiPart(
@@ -1154,12 +1185,19 @@ onUnmounted(() => {
           </div>
         </form>
 
-        <!-- Loading Skeleton State -->
-        <div v-if="isParsing && !activeMedia" class="sp-loading-card">
+        <!-- Loading Skeleton State (or compact inline refresh progress when refreshing same work) -->
+        <div v-if="isParsing && !activeMedia" class="sp-loading-card" data-testid="sp-parse-loading">
           <div class="sp-loading-card__spinner sp-spin" />
           <div class="sp-loading-card__text">
             <strong>{{ parseStageText || "正在无痕解析媒体直链..." }}</strong>
             <span>不携带任何浏览器站点 Cookie</span>
+          </div>
+        </div>
+        <div v-else-if="isParsing && activeMedia" class="sp-loading-card" data-testid="sp-parse-refreshing">
+          <div class="sp-loading-card__spinner sp-spin" />
+          <div class="sp-loading-card__text">
+            <strong>{{ parseStageText || "正在刷新当前作品解析链接..." }}</strong>
+            <span>完成后将自动更新可用清晰度与直链</span>
           </div>
         </div>
 
@@ -1176,8 +1214,10 @@ onUnmounted(() => {
           </div>
           <div class="sp-error-card__actions">
             <button
+              v-if="parseErrorGuidance?.retryRecommended !== false"
               type="button"
               class="sp-btn sp-btn--secondary sp-btn--xs"
+              data-testid="sp-error-retry-btn"
               @click="handleManualSubmit"
             >
               重试解析

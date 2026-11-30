@@ -269,8 +269,16 @@ class DokiToolMCPServer:
                 raw_items = data.get("items")
                 items = raw_items if isinstance(raw_items, list) else []
                 target = next((it for it in items if isinstance(it, dict) and it.get("id") == resolve_item_id), None)
+                if target is None:
+                    return _tool_error(
+                        f"Item not found: {resolve_item_id}",
+                        code="CONTENT_UNAVAILABLE",
+                        category="content_unavailable",
+                        retryable=False,
+                        next_steps=["Call dokitool_parse_media without resolve_item_id to inspect available item IDs."],
+                    )
                 resolve_url = target.get("resolve_url") if isinstance(target, dict) else None
-                if target and target.get("state") == "deferred" and isinstance(resolve_url, str) and resolve_url.strip():
+                if target.get("state") == "deferred" and isinstance(resolve_url, str) and resolve_url.strip():
                     env = self.client.resolve(resolve_url)
             return _tool_ok(summarize_parse_result(env))
 
@@ -304,6 +312,11 @@ class DokiToolMCPServer:
                 return _tool_error(
                     "ffmpeg muxing/remuxing is disabled; restart MCP server with --allow-ffmpeg",
                     code="FFMPEG_DISABLED",
+                    category="service_unavailable",
+                    retryable=False,
+                    next_steps=[
+                        "Restart MCP server with --allow-ffmpeg, or select a progressive / builtin-HLS variant that does not require ffmpeg.",
+                    ],
                 )
             assert self.output_dir is not None
             res = download_media(
@@ -405,6 +418,8 @@ class DokiToolMCPServer:
                 result = _tool_error(
                     str(exc),
                     code=getattr(exc, "code", "TOOL_ERROR") or "TOOL_ERROR",
+                    category=getattr(exc, "category", None),
+                    retryable=getattr(exc, "retryable", None),
                     next_steps=([exc.next_step] if getattr(exc, "next_step", None) else None),
                 )
             except (OSError, RuntimeError) as exc:

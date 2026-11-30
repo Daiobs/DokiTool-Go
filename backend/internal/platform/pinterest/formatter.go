@@ -16,10 +16,21 @@ import (
 
 const maxPinterestItems = 50
 
+type pinResourceError struct {
+	HTTPStatus   int    `json:"http_status"`
+	APIErrorCode any    `json:"api_error_code"`
+	Code         any    `json:"code"`
+	Message      string `json:"message"`
+}
+
 type pinResourceEnvelope struct {
 	ResourceResponse struct {
-		Status string       `json:"status"`
-		Data   *pinDataNode `json:"data"`
+		Status     string            `json:"status"`
+		HTTPStatus int               `json:"http_status"`
+		Code       any               `json:"code"`
+		Message    string            `json:"message"`
+		Error      *pinResourceError `json:"error"`
+		Data       *pinDataNode      `json:"data"`
 	} `json:"resource_response"`
 }
 

@@ -261,6 +261,16 @@ export function createArchiveController(deps: {
               ),
           );
           taskSnapshots[index] = preparedSnapshot(snapshot, item, target);
+          if (
+            target.kind === "file" &&
+            (target.source?.browser_fetch === "blocked" ||
+              isCorsBlockedDirectUrl(target.url) ||
+              target.routes.some((route) => isCorsBlockedDirectUrl(route)))
+          ) {
+            throw new Error(
+              "该分集受平台防盗链限制，无法在网页端打包 ZIP，请使用 DokiTool Chrome 官方扩展批量下载",
+            );
+          }
           const base = `${String(index + 1).padStart(3, "0")}_${filenameFor(snapshot, "bin").replace(/\.bin$/, "")}`;
           const collected = await segmentMod.collectArchiveTargetEntries({
             itemId: snapshot.item.id,
@@ -412,12 +422,47 @@ export function createPublicDownloadActions(deps: {
     archiveItems,
   } = deps;
 
+  function workHasZipBlockedReadyItem(): boolean {
+    const allItems = videoStore.resultData?.items || [];
+    return allItems.some((item) => {
+      if (!readyItem(item)) return false;
+      if (isTbvideoVideoItem(item)) return true;
+      const t = getDownloadTarget(item, null, apiContext);
+      if (t.kind === "unsupported") return true;
+      if (t.kind === "file") {
+        return (
+          t.source?.browser_fetch === "blocked" ||
+          isCorsBlockedDirectUrl(t.url) ||
+          t.routes.some((route) => isCorsBlockedDirectUrl(route))
+        );
+      }
+      return item.variants.some(
+        (v) =>
+          readyVariant(v) &&
+          (v.delivery.kind === "mux" ||
+            (v.delivery.kind === "file" &&
+              v.delivery.sources.some(
+                (src) =>
+                  src.browser_fetch === "blocked" ||
+                  isCorsBlockedDirectUrl(src.url),
+              ))),
+      );
+    });
+  }
+
   function hasWebZipBlockedTarget(snapshots: ItemSnapshot[]): boolean {
+    let siblingBlocked: boolean | null = null;
+    const checkSiblingBlocked = () => {
+      if (siblingBlocked === null) siblingBlocked = workHasZipBlockedReadyItem();
+      return siblingBlocked;
+    };
     return snapshots.some((s) => {
       const t =
         typeof snapshotTarget === "function"
           ? snapshotTarget(s, s.item)
           : getDownloadTarget(s.item, s.choice ?? null, apiContext);
+      if (t.kind === "unsupported") return true;
+      if (t.kind === "needs_resolve") return checkSiblingBlocked();
       if (t.kind !== "file") return false;
       return (
         t.source?.browser_fetch === "blocked" ||

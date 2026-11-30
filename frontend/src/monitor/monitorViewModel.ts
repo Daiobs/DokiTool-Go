@@ -32,18 +32,21 @@ export interface RuntimeSwitchRow {
 export interface PoolWatermarkRow {
   id: string; label: string; kind: "admission" | "slot"; kindLabel: string;
   active: number; limit: number; queued: number; queueLimit: number | null;
-  ratioPct: number; tone: PoolWatermarkTone; footSummary: string;
+  ratioPct: number; tone: PoolWatermarkTone; liveTone: PoolWatermarkTone;
+  hasHistoricalPressure: boolean; footSummary: string;
 }
 
 export interface CompartmentPoolRow {
   id: "youtube" | "social" | "generic" | "youtube_ejs"; label: string; enabled: boolean;
   active: number; limit: number; queued: number; queueLimit: number;
-  ratioPct: number; tone: PoolWatermarkTone; footSummary: string;
+  ratioPct: number; tone: PoolWatermarkTone; liveTone: PoolWatermarkTone;
+  hasHistoricalPressure: boolean; footSummary: string;
 }
 
 export interface PoolQueueSeverity {
   ratioPct: number; queueRatioPct: number | null;
-  activeTone: PoolWatermarkTone; queueTone: PoolWatermarkTone; overallTone: PoolWatermarkTone;
+  activeTone: PoolWatermarkTone; queueTone: PoolWatermarkTone;
+  liveTone: PoolWatermarkTone; historicalPressure: boolean; overallTone: PoolWatermarkTone;
 }
 
 export interface ShanghaiPlatformBreakdown {
@@ -53,6 +56,7 @@ export interface ShanghaiPlatformBreakdown {
 export interface ShanghaiNodeHealthSummary {
   mode: string; modeLabel: string; status: ShanghaiNodeStatus;
   waitingWorkers: number; queuedTasks: number; pendingTasks: number; queueTimeouts: number;
+  hasHistoricalQueueTimeouts: boolean;
   totalHits: number; totalFallbacks: number; hitRateText: string; fallbackRatePct: number | null;
   breakdown: ShanghaiPlatformBreakdown; summaryText: string;
 }
@@ -148,17 +152,32 @@ export function classifyPoolQueueSeverity(params: {
   const ratioPct = calcRatioPct(active, limit);
   const activeTone = buildPoolWatermarkTone(ratioPct);
   let queueRatioPct: number | null = null;
-  let queueTone: PoolWatermarkTone = "normal";
+  let liveQueueTone: PoolWatermarkTone = "normal";
 
   if (queueLimit !== null && queueLimit > 0) {
     queueRatioPct = calcRatioPct(queued, queueLimit);
-    queueTone = queueRatioPct >= 80 ? "danger" : queueRatioPct >= 50 || queued > 0 ? "warn" : "normal";
+    liveQueueTone = queueRatioPct >= 80 ? "danger" : queueRatioPct >= 50 || queued > 0 ? "warn" : "normal";
   } else if (queued > 0) {
-    queueTone = limit > 0 && queued >= limit ? "danger" : "warn";
+    liveQueueTone = limit > 0 && queued >= limit ? "danger" : "warn";
   }
-  if (safeNonNegInt(params.full) > 0 || safeNonNegInt(params.timeout) > 0) queueTone = "danger";
+  const liveTone = maxTone(activeTone, liveQueueTone);
+  const historicalPressure = safeNonNegInt(params.full) > 0 || safeNonNegInt(params.timeout) > 0;
+  let queueTone: PoolWatermarkTone = liveQueueTone;
+  if (historicalPressure) {
+    // Only escalate cumulative timeout/full counters to danger when live load or queue is active;
+    // when currently idle/normal, keep warn so recovered historical events never masquerade as critical.
+    queueTone = liveTone !== "normal" ? "danger" : maxTone(queueTone, "warn");
+  }
 
-  return { ratioPct, queueRatioPct, activeTone, queueTone, overallTone: maxTone(activeTone, queueTone) };
+  return {
+    ratioPct,
+    queueRatioPct,
+    activeTone,
+    queueTone,
+    liveTone,
+    historicalPressure,
+    overallTone: maxTone(activeTone, queueTone),
+  };
 }
 
 export function summarizeShanghaiNodeHealth(stats: StatsSnapshot | null): ShanghaiNodeHealthSummary {
@@ -184,21 +203,35 @@ export function summarizeShanghaiNodeHealth(stats: StatsSnapshot | null): Shangh
 
   let status: ShanghaiNodeStatus = "off";
   let summaryText = "上海出口未启用";
+  let hasHistoricalQueueTimeouts = false;
   if (stats && mode !== "off") {
+    const activeQueueCongestion = queuedTasks > 0 && queueTimeouts > 0;
+    const highCumulativeFallback = fallbackRatePct !== null && fallbackRatePct >= 50;
     if (mode === "pull" && waitingWorkers <= 0) {
       status = "offline";
-      summaryText = `上海出口无在线节点（排队 ${queuedTasks}，回退 ${totalFallbacks}）`;
-    } else if (queueTimeouts > 0 || (fallbackRatePct !== null && fallbackRatePct >= 50)) {
+      summaryText = `上海出口无在线节点（当前排队 ${queuedTasks}，启动以来回退 ${totalFallbacks}）`;
+    } else if (activeQueueCongestion) {
       status = "degraded";
-      summaryText = `上海出口降级（${waitingWorkers} 节点在线，回退率 ${fallbackRatePct ?? 0}%，超时 ${queueTimeouts}）`;
+      summaryText = `上海出口排队拥塞（${waitingWorkers} 节点在线，当前排队 ${queuedTasks}，启动以来超时 ${queueTimeouts}）`;
+    } else if (highCumulativeFallback) {
+      status = "degraded";
+      summaryText = `上海出口启动以来回退率偏高（${waitingWorkers} 节点在线，当前排队 ${queuedTasks}，启动以来回退率 ${fallbackRatePct}%，超时 ${queueTimeouts}）`;
+    } else if (queueTimeouts > 0) {
+      status = "online";
+      hasHistoricalQueueTimeouts = true;
+      summaryText = `上海出口在线（${waitingWorkers} 节点在线，启动以来命中率 ${hitRateText}；曾有 ${queueTimeouts} 次队列超时，当前无排队）`;
+    } else if (totalAttempts === 0) {
+      status = "online";
+      summaryText = `上海出口在线待命（${waitingWorkers} 节点在线，本次启动尚无流量）`;
     } else {
       status = "online";
-      summaryText = `上海出口正常（${waitingWorkers} 节点在线，命中率 ${hitRateText}）`;
+      summaryText = `上海出口正常（${waitingWorkers} 节点在线，启动以来命中率 ${hitRateText}）`;
     }
   }
   return {
     mode, modeLabel, status, waitingWorkers, queuedTasks, pendingTasks,
-    queueTimeouts, totalHits, totalFallbacks, hitRateText, fallbackRatePct, breakdown, summaryText,
+    queueTimeouts, hasHistoricalQueueTimeouts, totalHits, totalFallbacks,
+    hitRateText, fallbackRatePct, breakdown, summaryText,
   };
 }
 
@@ -294,8 +327,9 @@ export function buildConcurrencyPoolRows(stats: StatsSnapshot | null): PoolWater
     return {
       id, label, kind: "admission", kindLabel: "排队放行", active, limit,
       queued, queueLimit,
-      ratioPct: sev.ratioPct, tone: sev.overallTone,
-      footSummary: `排队放行 · 本次启动等待 ${p.waited ?? 0} · 放行 ${p.granted ?? 0} · 超时 ${p.timeout ?? 0} · 满载 ${p.full ?? 0}`,
+      ratioPct: sev.ratioPct, tone: sev.overallTone, liveTone: sev.liveTone,
+      hasHistoricalPressure: sev.historicalPressure,
+      footSummary: `排队放行 · 本次启动累计等待 ${p.waited ?? 0} · 放行 ${p.granted ?? 0} · 超时 ${p.timeout ?? 0} · 满载 ${p.full ?? 0}`,
     };
   };
   const makeYtdlp = (id: string, label: string, slot?: YTDLPStatsSnapshot): PoolWatermarkRow => {
@@ -311,8 +345,9 @@ export function buildConcurrencyPoolRows(stats: StatsSnapshot | null): PoolWater
     });
     return {
       id, label, kind: "slot", kindLabel: "共享总网关槽位", active, limit,
-      queued, queueLimit: null, ratioPct: sev.ratioPct, tone: sev.overallTone,
-      footSummary: `共享总网关槽位 · 本次启动获取 ${s.total?.acquired_count ?? 0} · 等待 ${s.total?.wait_count ?? 0} · 最大等待 ${s.total?.wait_ms_max ?? 0} ms`,
+      queued, queueLimit: null, ratioPct: sev.ratioPct, tone: sev.overallTone, liveTone: sev.liveTone,
+      hasHistoricalPressure: false,
+      footSummary: `共享总网关槽位 · 本次启动累计获取 ${s.total?.acquired_count ?? 0} · 等待 ${s.total?.wait_count ?? 0} · 最大等待 ${s.total?.wait_ms_max ?? 0} ms`,
     };
   };
   return [
@@ -344,8 +379,9 @@ export function buildYtdlpCompartmentPoolRows(stats: StatsSnapshot | null): Comp
     return {
       id, label, enabled: Boolean(pool?.enabled), active, limit,
       queued, queueLimit,
-      ratioPct: sev.ratioPct, tone: sev.overallTone,
-      footSummary: `本次启动等待 ${pool?.waited ?? 0} · 放行 ${pool?.granted ?? 0} · 超时 ${pool?.timeout ?? 0} · 满载 ${pool?.full ?? 0} · 最大等待 ${pool?.wait_ms_max ?? 0} ms`,
+      ratioPct: sev.ratioPct, tone: sev.overallTone, liveTone: sev.liveTone,
+      hasHistoricalPressure: sev.historicalPressure,
+      footSummary: `本次启动累计等待 ${pool?.waited ?? 0} · 放行 ${pool?.granted ?? 0} · 超时 ${pool?.timeout ?? 0} · 满载 ${pool?.full ?? 0} · 最大等待 ${pool?.wait_ms_max ?? 0} ms`,
     };
   };
   return [
@@ -537,14 +573,26 @@ export function evaluateMonitorHealthAndAlerts(
         safeNonNegInt(p.timeout) > 0 ? `超时 ${safeNonNegInt(p.timeout)}` : "",
         safeNonNegInt(p.full) > 0 ? `满载 ${safeNonNegInt(p.full)}` : "",
       ].filter(Boolean);
-      const extraText = extraCounters.length > 0 ? `，${extraCounters.join(" / ")}` : "";
-      push(
-        `${p.prefix}_${p.id.toUpperCase()}_${sev.overallTone.toUpperCase()}`,
-        sev.overallTone,
-        `${p.label} ${p.titleSuffix}`,
-        `活跃 ${p.active}/${p.limit} (${sev.ratioPct}%)，排队 ${p.queued}${p.queueLimit !== null ? `/${p.queueLimit}` : ""}${extraText}`,
-        "检查多 Key 调用分布与慢速平台 P95 延迟，确认是否存在突发并发或单平台阻塞。",
-      );
+      const queueText = `排队 ${p.queued}${p.queueLimit !== null ? `/${p.queueLimit}` : ""}`;
+      if (sev.liveTone === "normal" && sev.historicalPressure) {
+        const liveLabel = p.active === 0 ? "当前空闲" : "当前水位正常";
+        push(
+          `${p.prefix}_${p.id.toUpperCase()}_HISTORY_WARN`,
+          "warn",
+          `${p.label} 曾发生超时/满载（${liveLabel}）`,
+          `当前活跃 ${p.active}/${p.limit} (${sev.ratioPct}%)，${queueText}；本次启动累计 ${extraCounters.join(" / ")}`,
+          "当前实时水位已回落正常；如需回溯历史突发拥塞，请对照小时请求分布与慢速平台 P95 延迟。",
+        );
+      } else {
+        const extraText = extraCounters.length > 0 ? `；本次启动累计 ${extraCounters.join(" / ")}` : "";
+        push(
+          `${p.prefix}_${p.id.toUpperCase()}_${sev.overallTone.toUpperCase()}`,
+          sev.overallTone,
+          `${p.label} ${p.titleSuffix}`,
+          `当前活跃 ${p.active}/${p.limit} (${sev.ratioPct}%)，${queueText}${extraText}`,
+          "检查多 Key 调用分布与慢速平台 P95 延迟，确认是否存在突发并发或单平台阻塞。",
+        );
+      }
     }
   }
 
@@ -612,7 +660,7 @@ export function evaluateMonitorHealthAndAlerts(
         "YOUTUBE_HELPER_REFRESH_DEGRADED",
         "warn",
         "YouTube Helper 播放器脚本刷新失败率偏高",
-        `刷新成功 ${refreshOk} / 失败 ${refreshFail}`,
+        `启动以来刷新成功 ${refreshOk} / 失败 ${refreshFail}（当前未处于冷却）`,
         "核查服务端出网与 Deno EJS 环境状态，确认 YouTube player 资产拉取是否受阻。",
       );
     }
@@ -625,7 +673,7 @@ export function evaluateMonitorHealthAndAlerts(
         "TIKTOK_WAF_BLOCKED",
         "danger",
         "TikTok 出口触发高频 WAF 拦截",
-        `Hydration 成功 ${tkVm.hydrationOk} / WAF 拦截 ${tkVm.wafBlocked}（成功率 ${tkVm.hydrationSuccessRateText}）`,
+        `启动以来 Hydration 成功 ${tkVm.hydrationOk} / WAF 拦截 ${tkVm.wafBlocked}（成功率 ${tkVm.hydrationSuccessRateText}）`,
         "核查 TikTok 专用出口代理状态，或引导用户在 Chrome 官方扩展内使用 Route C+ 协作解析。",
       );
     } else if (tkVm.statusTone === "warn") {
@@ -633,7 +681,7 @@ export function evaluateMonitorHealthAndAlerts(
         "TIKTOK_RISK_DEGRADED",
         "warn",
         "TikTok 链路存在风控或降级",
-        `WAF ${tkVm.wafBlocked} · 302 失败 ${tkVm.play302Failed} · 扩展收口失败 ${tkVm.finalizeFailed}`,
+        `启动以来 WAF ${tkVm.wafBlocked} · 302 失败 ${tkVm.play302Failed} · 扩展收口失败 ${tkVm.finalizeFailed}`,
         "查看 TikTok 出口与风控遥测卡片区分服务端直连与 Route C+ 收口状态。",
       );
     }
@@ -658,9 +706,18 @@ export function evaluateMonitorHealthAndAlerts(
     push(
       "SHANGHAI_NODE_DEGRADED",
       "warn",
-      "上海出口节点降级",
+      shanghai.queuedTasks > 0 ? "上海出口节点排队拥塞" : "上海出口启动以来回退率偏高",
       shanghai.summaryText,
       "查看上海出口遥测卡片中的回退原因分布（队列超时/执行超时/上游空包）逐项定位。",
+    );
+  } else if (shanghai.hasHistoricalQueueTimeouts) {
+    const shLiveLabel = shanghai.pendingTasks === 0 ? "当前在线空闲" : "当前在线正常";
+    push(
+      "SHANGHAI_QUEUE_TIMEOUT_HISTORY",
+      "warn",
+      `上海出口曾发生队列超时（${shLiveLabel}）`,
+      shanghai.summaryText,
+      "当前节点已恢复正常无排队；如需回溯历史原因，请查看下方上海出口细分遥测的回退原因分布。",
     );
   }
 

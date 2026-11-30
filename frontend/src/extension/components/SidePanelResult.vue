@@ -39,6 +39,7 @@ import {
   filterDeferredResolvableEntries,
   formatQualityPreferenceLabel,
   invertChecklistIdSet,
+  isChecklistItemCheckable,
   LIVE_PHOTO_FILTER_OPTIONS,
   markPreviewUrlBroken,
   mergeResolvedChecklistEntries,
@@ -74,7 +75,11 @@ const props = defineProps<{
 const emit = defineEmits<{
   (
     e: "enqueue-downloads",
-    payload: { items: EnqueueDownloadItem[]; groupBatchId?: string },
+    payload: {
+      items: EnqueueDownloadItem[];
+      groupBatchId?: string;
+      completionNotice?: { message: string; tone?: "success" | "error" | "info" };
+    },
   ): void;
   (
     e: "enqueue-multipart",
@@ -426,6 +431,19 @@ function invertChecklist() {
   checkedIds.value = invertChecklistIdSet(checklistPool.value, checkedIds.value);
 }
 
+function selectOnlyActiveChecklist() {
+  const item = activeItem.value;
+  if (!item || !isChecklistItemCheckable(item)) return;
+  checkedIds.value = new Set([item.id]);
+}
+
+const canDownloadCurrentSingleItem = computed(() => {
+  const item = activeItem.value;
+  if (!item || !readyItem(item)) return false;
+  if (layoutKind.value === "mixed" && item.type === "live_photo") return true;
+  return Boolean(activeSelectedOption.value?.downloadable);
+});
+
 const checklistSummary = computed(() =>
   summarizeChecklistSelection(checklistPool.value, checkedIds.value),
 );
@@ -590,8 +608,18 @@ async function handleBatchSubfolderSave() {
 
 async function handleBatchZipSave() {
   if (batchPreparingProgress.value) return;
+  const requestedCount = selectedChecklistEntries.value.length;
   const prepared = await prepareResolvedChecklistEntries();
-  if (!prepared || !prepared.length) return;
+  if (!prepared) return;
+  if (!prepared.length) {
+    if (requestedCount > 0) {
+      emit("notify", {
+        message: "所选条目未能完成解析，无法打包 ZIP，请重试",
+        tone: "error",
+      });
+    }
+    return;
+  }
 
   const built = buildChecklistZipEnqueueItem({
     media: props.media,
@@ -606,7 +634,17 @@ async function handleBatchZipSave() {
     emit("notify", { message: built.reason, tone: "error" });
     return;
   }
-  emit("enqueue-downloads", { items: [built.item] });
+  const completionNotice =
+    prepared.length < requestedCount
+      ? {
+          message: `有 ${requestedCount - prepared.length} 项按需解析失败已跳过，已开始打包其余 ${prepared.length}/${requestedCount} 项`,
+          tone: "error" as const,
+        }
+      : undefined;
+  emit("enqueue-downloads", {
+    items: [built.item],
+    ...(completionNotice ? { completionNotice } : {}),
+  });
 }
 </script>
 
@@ -886,6 +924,15 @@ async function handleBatchZipSave() {
             <span class="sp-checklist-hd__count">已选 {{ checkedCount }} / {{ checkableTotalCount }}</span>
           </div>
           <div class="sp-checklist-hd__btns">
+            <button
+              v-if="activeItem && activeItem.state !== 'unavailable'"
+              type="button"
+              class="sp-mini-link"
+              data-testid="sp-checklist-only-current"
+              @click="selectOnlyActiveChecklist"
+            >
+              仅选当前
+            </button>
             <button type="button" class="sp-mini-link" @click="selectAllChecklist">全选</button>
             <button type="button" class="sp-mini-link" @click="invertChecklist">反选</button>
           </div>
@@ -940,6 +987,15 @@ async function handleBatchZipSave() {
             <span class="sp-checklist-hd__count">已选 {{ checkedCount }} / {{ checkableTotalCount }}</span>
           </div>
           <div class="sp-checklist-hd__btns">
+            <button
+              v-if="activeItem && activeItem.state !== 'unavailable'"
+              type="button"
+              class="sp-mini-link"
+              data-testid="sp-checklist-only-current"
+              @click="selectOnlyActiveChecklist"
+            >
+              仅选当前
+            </button>
             <button type="button" class="sp-mini-link" @click="selectAllChecklist">全选</button>
             <button type="button" class="sp-mini-link" @click="invertChecklist">反选</button>
           </div>
@@ -1057,6 +1113,17 @@ async function handleBatchZipSave() {
             <line x1="12" y1="15" x2="12" y2="3" />
           </svg>
           <span class="sp-truncate-1">{{ batchPrimaryCtaLabel }}</span>
+        </button>
+
+        <button
+          v-if="layoutKind === 'multi_video' || layoutKind === 'mixed'"
+          type="button"
+          class="sp-btn sp-btn--secondary sp-btn--sm"
+          :disabled="!canDownloadCurrentSingleItem || Boolean(batchPreparingProgress)"
+          data-testid="sp-download-current-only"
+          @click="handleSinglePrimaryDownload"
+        >
+          仅下载当前项
         </button>
       </div>
     </div>

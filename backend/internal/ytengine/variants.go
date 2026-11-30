@@ -42,7 +42,58 @@ func buildEntryVariants(entry, parent *Info, entryKey, itemTitle string, opts Ad
 	return variants, audioAttachment
 }
 
+func filterFormatsForDRM(formats []Format, allowMaybe bool) ([]Format, bool) {
+	filtered := make([]Format, 0, len(formats))
+	hasMaybe := false
+	for _, f := range formats {
+		switch f.HasDRM {
+		case DRMConfirmed:
+			continue
+		case DRMMaybe:
+			hasMaybe = true
+			if !allowMaybe {
+				continue
+			}
+		}
+		filtered = append(filtered, f)
+	}
+	return filtered, hasMaybe
+}
+
+func hasConfirmedDRMFormats(entries []Info) bool {
+	for _, entry := range entries {
+		for _, f := range entry.Formats {
+			if f.HasDRM == DRMConfirmed {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func buildEntryVariantsWithType(entry, parent *Info, entryKey, itemTitle string, opts AdaptOptions, now int64) (unified.Array, unified.Object, string) {
+	variants, audioAttachment, itemType, _ := buildEntryVariantsWithTypeAndDRM(entry, parent, entryKey, itemTitle, opts, now)
+	return variants, audioAttachment, itemType
+}
+
+func buildEntryVariantsWithTypeAndDRM(entry, parent *Info, entryKey, itemTitle string, opts AdaptOptions, now int64) (unified.Array, unified.Object, string, bool) {
+	clearFormats, hasMaybe := filterFormatsForDRM(entry.Formats, false)
+	clearEntry := *entry
+	clearEntry.Formats = clearFormats
+	variants, audioAttachment, itemType := buildEntryVariantsForFilteredEntry(&clearEntry, parent, entryKey, itemTitle, opts, now)
+	if len(variants) > 0 || !hasMaybe {
+		return variants, audioAttachment, itemType, false
+	}
+	// Fallback only when zero clear non-DRM formats survived: keep "maybe" formats
+	// (still rejecting confirmed has_drm=true) and flag with DRM_MAYBE_PROTECTED.
+	maybeFormats, _ := filterFormatsForDRM(entry.Formats, true)
+	maybeEntry := *entry
+	maybeEntry.Formats = maybeFormats
+	variants, audioAttachment, itemType = buildEntryVariantsForFilteredEntry(&maybeEntry, parent, entryKey, itemTitle, opts, now)
+	return variants, audioAttachment, itemType, len(variants) > 0
+}
+
+func buildEntryVariantsForFilteredEntry(entry, parent *Info, entryKey, itemTitle string, opts AdaptOptions, now int64) (unified.Array, unified.Object, string) {
 	if opts.SingleStreamHLSOnly {
 		variants, audioAttachment := buildSingleStreamHLSVariants(entry, parent, entryKey, opts, now)
 		return variants, audioAttachment, "video"

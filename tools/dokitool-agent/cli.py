@@ -194,22 +194,54 @@ def _render_parse_text(summary: dict[str, Any]) -> str:
             if not isinstance(var, dict):
                 continue
             tags: list[str] = [str(var.get("delivery_kind") or "unknown")]
+            lang = str(var.get("audio_language") or "").strip()
+            role = str(var.get("audio_language_role") or "").strip()
             if var.get("is_audio_only"):
-                lang = str(var.get("audio_language") or "").strip()
-                role = str(var.get("audio_language_role") or "").strip()
                 if lang:
                     tags.append(f"audio:{lang}" + (f"/{role}" if role else ""))
                 else:
                     tags.append("audio")
             elif var.get("has_audio") is False:
                 tags.append("video-only")
+            elif lang:
+                tags.append(f"audio:{lang}" + (f"/{role}" if role else ""))
             size_txt = _format_size_short(var.get("size_bytes"))
             if size_txt:
                 tags.append(size_txt)
             cap = var.get("agent_download") if isinstance(var.get("agent_download"), dict) else {}
             if cap.get("mode"):
                 tags.append(f"agent={cap['mode']}")
+            comp_id = str(cap.get("companion_audio_variant_id") or "").strip()
+            if comp_id:
+                comp_lang = str(cap.get("companion_audio_language") or "").strip()
+                comp_role = str(cap.get("companion_audio_role") or "").strip()
+                comp_suffix = f":{comp_lang}" + (f"/{comp_role}" if comp_role and comp_role != "neutral" else "") if comp_lang else ""
+                tags.append(f"companion={comp_id}{comp_suffix}")
             lines.append(f"    * {var.get('id')} ({var.get('label') or ''}) [{' | '.join(tags)}]")
+    return "\n".join(lines) + "\n"
+
+
+def _render_download_text(result: dict[str, Any]) -> str:
+    lines = [
+        f"platform: {result.get('platform') or ''}",
+        f"item: {result.get('item_id') or ''}  variant: {result.get('variant_id') or ''}",
+        f"output_dir: {result.get('output_dir') or ''}",
+    ]
+    for entry in result.get("files") or []:
+        if not isinstance(entry, dict):
+            continue
+        size_txt = _format_size_short(entry.get("bytes")) or f"{entry.get('bytes', 0)}B"
+        extras: list[str] = [str(entry.get("role") or "file"), size_txt]
+        if entry.get("audio_included") is False:
+            extras.append("silent")
+        elif entry.get("companion_audio_id"):
+            extras.append(f"muxed_audio={entry['companion_audio_id']}")
+        lines.append(f"- {entry.get('file') or ''} [{' | '.join(extras)}]")
+    for sub in result.get("subtitle_files") or []:
+        if isinstance(sub, dict):
+            lines.append(f"- subtitle: {sub.get('file') or ''} ({sub.get('language') or ''}/{sub.get('track_kind') or ''})")
+    for warn in result.get("warnings") or []:
+        lines.append(f"warning: {warn}")
     return "\n".join(lines) + "\n"
 
 
@@ -300,7 +332,7 @@ def _cmd_download(client: DokiToolClient, args: argparse.Namespace) -> int:
         resume=bool(getattr(args, "resume", False)),
         hls_engine=str(getattr(args, "hls_engine", "builtin")),
     )
-    _emit_output(result, args.format)
+    _emit_output(result, args.format, _render_download_text)
     return 0
 
 
