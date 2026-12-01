@@ -52,7 +52,9 @@ import {
   inferDirectVideoExtension,
   isTbvideoVideoItem,
   resolvePreferredMediaTitle,
+  resolveWhitelistedExtensionSplitMuxSpec,
   sortVariantsCanonical,
+  toOffscreenDashMuxSpec,
 } from "../core/media";
 import {
   PROD_API_ORIGIN,
@@ -1271,12 +1273,29 @@ export function buildSidePanelQualityOptions(
       },
       ctx,
     );
-    const dashMux = extractDashMuxSpec(variant, ctx);
+    const rawDashMux = extractDashMuxSpec(variant, ctx);
+    const muxPair = muxPairsByVariantId.get(variant.id) ?? null;
+    const splitMuxSpec =
+      !rawDashMux &&
+      !muxPair &&
+      item.type === "video" &&
+      variant.delivery.kind === "file" &&
+      variant.metadata?.has_audio === false
+        ? resolveWhitelistedExtensionSplitMuxSpec(
+            variant,
+            item.variants,
+            attachments,
+            ctx,
+            extraOrigins,
+            item.id,
+          )
+        : null;
+    const dashMux = rawDashMux ?? toOffscreenDashMuxSpec(splitMuxSpec);
+    const isSplitDashMux = Boolean(!rawDashMux && dashMux);
     const isDashMux = Boolean(dashMux);
     const structurallyDownloadable =
       ["file", "hls", "segments", "pair"].includes(target.kind) || isDashMux;
     const resolvedSource = target.kind === "file" ? target.source : primarySource;
-    const muxPair = muxPairsByVariantId.get(variant.id) ?? null;
     const videoLeafMeta =
       variant.delivery.kind === "mux"
         ? variant.delivery.resources.find((r) => r.role === "video")?.metadata
@@ -1481,9 +1500,10 @@ export function buildSidePanelQualityOptions(
     });
 
     const rawLabel = variantLabel(variant, "zh-CN");
-    const titleLabel = muxPair
-      ? stripSilentOnlyNotice(rawLabel) || rawLabel
-      : rawLabel;
+    const titleLabel =
+      muxPair || isSplitDashMux
+        ? stripSilentOnlyNotice(rawLabel) || rawLabel
+        : rawLabel;
 
     let audioBadge: SidePanelAudioBadge | null = null;
     if (isAudioOnly) {
@@ -1494,6 +1514,8 @@ export function buildSidePanelQualityOptions(
           : `独立音频 · ${resolvedExt.toUpperCase()}`,
         tone: "track",
       };
+    } else if (isSplitDashMux) {
+      audioBadge = { text: "自动无损合流原声", tone: "mux" };
     } else if (isDashMux) {
       audioBadge = { text: "DASH 合流", tone: "mux" };
     } else if (muxPair) {

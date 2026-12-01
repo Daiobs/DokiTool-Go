@@ -306,7 +306,7 @@ export function createArchiveController(deps: {
           if (!targetCheck.ok) {
             if (targetCheck.reason === "cors_or_referer_blocked") {
               throw new Error(
-                "该分集受平台防盗链限制，无法在网页端打包 ZIP，请使用 DokiTool Chrome 官方扩展批量下载",
+                "受浏览器 CORS 或防盗链限制，无法在网页端打包 ZIP，请使用 DokiTool Chrome 官方扩展批量下载",
               );
             }
             throw new Error(
