@@ -129,7 +129,7 @@ _READ_ONLY_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "dokitool_inspect_media",
-        "description": "Recommended first-step media perception digest (read-only): returns bounded title, author, published_at, description/caption, tags, statistics, duration, subtitle catalog, honest asr_audio_candidate (with actionable_via_download_tool and download_variant vs discovery_only consumption_mode), and paginated items with zero raw signed CDN URLs.",
+        "description": "Recommended first-step media perception digest (read-only): returns bounded title, author, published_at, description/caption, tags, statistics, duration, subtitle catalog, honest asr_audio_candidate (with actionable_via_download_tool and download_variant / download_attachment / discovery_only consumption_mode), and paginated items with zero raw signed CDN URLs.",
         "annotations": dict(_READ_ONLY_ANNOTATIONS),
         "inputSchema": {
             "type": "object",

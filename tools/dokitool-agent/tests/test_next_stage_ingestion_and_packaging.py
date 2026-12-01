@@ -853,13 +853,22 @@ class MediaIngestionLayerTests(unittest.TestCase):
         # all initial workers enter in-flight together via a barrier; worker #0 raises HTTP 401
         # while sibling in-flight worker(s) return 200 OK; queued URLs MUST NOT be dispatched and
         # the batch MUST still fail closed with DokiToolAuthError (never misreported as partial ok).
+        orig_submit = concurrent.futures.ThreadPoolExecutor.submit
         for workers in (2, 3):
             with self.subTest(max_workers=workers):
                 barrier = threading.Barrier(workers, timeout=3.0)
+                u0_done = threading.Event()
                 lock = threading.Lock()
                 active = 0
                 peak_active = 0
                 dispatched: list[str] = []
+
+                def _tracked_submit(pool: concurrent.futures.ThreadPoolExecutor, fn, *args, **kwargs):
+                    fut = orig_submit(pool, fn, *args, **kwargs)
+                    # Done-callback runs strictly after _run_one(0, u0) sets auth_abort and returns.
+                    if args and args[0] == 0:
+                        fut.add_done_callback(lambda _f: u0_done.set())
+                    return fut
 
                 def _controlled_parse(url: str, *, platform: str | None = None, debug: bool = False) -> dict:
                     nonlocal active, peak_active
@@ -877,6 +886,9 @@ class MediaIngestionLayerTests(unittest.TestCase):
                             pass
                         if url.endswith("/u0"):
                             raise api_client.DokiToolAuthError(401, "INVALID_INPUT", "Invalid Bearer token")
+                        # Wait until u0's _run_one has set auth_abort so sibling workers never
+                        # finish and dequeue u2 before the 401 abort is even recorded.
+                        u0_done.wait(timeout=2.0)
                         return {
                             "schema_version": "1.0",
                             "code": "OK",
@@ -887,10 +899,12 @@ class MediaIngestionLayerTests(unittest.TestCase):
                             active -= 1
 
                 urls = [f"https://example.com/u{i}" for i in range(8)]
-                with mock.patch.object(self.client, "parse", side_effect=_controlled_parse):
-                    with self.assertRaises(api_client.DokiToolAuthError):
-                        api_client.triage_media_urls(self.client, urls, max_workers=workers, max_urls=10)
+                with mock.patch.object(concurrent.futures.ThreadPoolExecutor, "submit", _tracked_submit):
+                    with mock.patch.object(self.client, "parse", side_effect=_controlled_parse):
+                        with self.assertRaises(api_client.DokiToolAuthError):
+                            api_client.triage_media_urls(self.client, urls, max_workers=workers, max_urls=10)
 
+                self.assertTrue(u0_done.is_set())
                 self.assertLessEqual(peak_active, workers)
                 self.assertLessEqual(
                     len(dispatched),
