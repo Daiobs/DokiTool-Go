@@ -31,21 +31,38 @@ import threading
 import time
 from typing import Any, Mapping
 
-from http_transport import (
-    SafeHTTPFetcher,
-    _lower_headers,
-    _set_response_socket_timeout,
-    _stream_bounded,
-)
-from security import (
-    HTTPStatusError,
-    MAX_MEDIA_BYTES,
-    STREAM_CHUNK_BYTES,
-    SecurityError,
-    SizeLimitExceededError,
-    resolve_jailed_path,
-    sanitize_filename_stem,
-)
+if __package__:
+    from .http_transport import (
+        SafeHTTPFetcher,
+        _lower_headers,
+        _set_response_socket_timeout,
+        _stream_bounded,
+    )
+    from .security import (
+        HTTPStatusError,
+        MAX_MEDIA_BYTES,
+        STREAM_CHUNK_BYTES,
+        SecurityError,
+        SizeLimitExceededError,
+        resolve_jailed_path,
+        sanitize_filename_stem,
+    )
+else:
+    from http_transport import (
+        SafeHTTPFetcher,
+        _lower_headers,
+        _set_response_socket_timeout,
+        _stream_bounded,
+    )
+    from security import (
+        HTTPStatusError,
+        MAX_MEDIA_BYTES,
+        STREAM_CHUNK_BYTES,
+        SecurityError,
+        SizeLimitExceededError,
+        resolve_jailed_path,
+        sanitize_filename_stem,
+    )
 
 DEFAULT_CONNECTIONS = 4
 MAX_CONNECTIONS = 16

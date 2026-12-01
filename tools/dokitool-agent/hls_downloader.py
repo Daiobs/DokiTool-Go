@@ -37,18 +37,32 @@ from typing import Any, Callable, Sequence
 import urllib.error
 import urllib.parse
 
-from chunked_downloader import parse_content_range
-from http_transport import SafeHTTPFetcher, _lower_headers
-from security import (
-    HTTPStatusError,
-    MAX_MEDIA_BYTES,
-    STREAM_CHUNK_BYTES,
-    SecurityError,
-    SizeLimitExceededError,
-    redact_sensitive,
-    resolve_jailed_path,
-    sanitize_filename_stem,
-)
+if __package__:
+    from .chunked_downloader import parse_content_range
+    from .http_transport import SafeHTTPFetcher, _lower_headers
+    from .security import (
+        HTTPStatusError,
+        MAX_MEDIA_BYTES,
+        STREAM_CHUNK_BYTES,
+        SecurityError,
+        SizeLimitExceededError,
+        redact_sensitive,
+        resolve_jailed_path,
+        sanitize_filename_stem,
+    )
+else:
+    from chunked_downloader import parse_content_range
+    from http_transport import SafeHTTPFetcher, _lower_headers
+    from security import (
+        HTTPStatusError,
+        MAX_MEDIA_BYTES,
+        STREAM_CHUNK_BYTES,
+        SecurityError,
+        SizeLimitExceededError,
+        redact_sensitive,
+        resolve_jailed_path,
+        sanitize_filename_stem,
+    )
 
 MAX_HLS_MANIFEST_BYTES = 2 * 1024 * 1024
 MAX_HLS_SEGMENTS = 4096

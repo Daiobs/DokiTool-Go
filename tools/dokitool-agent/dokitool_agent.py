@@ -15,27 +15,50 @@ from pathlib import Path
 import sys
 from typing import Any, Sequence
 
-_AGENT_DIR = str(Path(__file__).resolve().parent)
-if _AGENT_DIR not in sys.path:
-    sys.path.insert(0, _AGENT_DIR)
+if __package__:
+    from .api_client import (
+        DokiToolClient,
+        build_media_digest,
+        summarize_parse_result,
+        summarize_platforms,
+        triage_media_urls,
+    )
+    from .cli import main as cli_main
+    from .mcp_server import DokiToolMCPServer, MCP_PROTOCOL_VERSION, SUPPORTED_MCP_PROTOCOL_VERSIONS
+    from .security import AGENT_VERSION, DEFAULT_API_BASE, MAX_SUBTITLE_BYTES, SafeHTTPFetcher
+    from .subtitles import extract_subtitles_from_data
+else:
+    _AGENT_DIR = str(Path(__file__).resolve().parent)
+    if _AGENT_DIR not in sys.path:
+        sys.path.insert(0, _AGENT_DIR)
 
-from api_client import DokiToolClient, summarize_parse_result, summarize_platforms
-from cli import main as cli_main
-from mcp_server import DokiToolMCPServer, MCP_PROTOCOL_VERSION
-from security import AGENT_VERSION, DEFAULT_API_BASE, MAX_SUBTITLE_BYTES, SafeHTTPFetcher
-from subtitles import extract_subtitles_from_data
+    from api_client import (
+        DokiToolClient,
+        build_media_digest,
+        summarize_parse_result,
+        summarize_platforms,
+        triage_media_urls,
+    )
+    from cli import main as cli_main
+    from mcp_server import DokiToolMCPServer, MCP_PROTOCOL_VERSION, SUPPORTED_MCP_PROTOCOL_VERSIONS
+    from security import AGENT_VERSION, DEFAULT_API_BASE, MAX_SUBTITLE_BYTES, SafeHTTPFetcher
+    from subtitles import extract_subtitles_from_data
 
 __version__ = AGENT_VERSION
 __all__ = (
     "__version__",
     "DEFAULT_API_BASE",
     "MCP_PROTOCOL_VERSION",
+    "SUPPORTED_MCP_PROTOCOL_VERSIONS",
     "DokiToolClient",
     "DokiToolMCPServer",
     "SafeHTTPFetcher",
     "create_client",
     "create_mcp_server",
+    "inspect_media_url",
     "parse_and_summarize",
+    "build_media_digest",
+    "triage_media_urls",
     "extract_subtitles_for_url",
     "summarize_platforms",
     "main",
@@ -62,6 +85,7 @@ def create_mcp_server(
     allow_write: bool = False,
     output_dir: str | Path | None = None,
     allow_ffmpeg: bool = False,
+    allow_anonymous_hosted: bool = False,
 ) -> DokiToolMCPServer:
     """Create a read-only-by-default stdio MCP server (writes/ffmpeg require explicit opt-in)."""
     client = create_client(api_base=api_base, timeout=timeout, no_proxy=no_proxy)
@@ -71,6 +95,28 @@ def create_mcp_server(
         allow_write=allow_write,
         output_dir=resolved_out,
         allow_ffmpeg=allow_ffmpeg,
+        allow_anonymous_hosted=allow_anonymous_hosted,
+    )
+
+
+def inspect_media_url(
+    url: str,
+    *,
+    platform: str | None = None,
+    item_offset: int = 0,
+    item_limit: int = 20,
+    max_description_chars: int = 2000,
+    client: DokiToolClient | None = None,
+) -> dict[str, Any]:
+    """Parse a share URL and return a high-density, signed-URL-free media digest."""
+    active_client = client or create_client()
+    envelope = active_client.parse(url, platform=platform, debug=False)
+    return build_media_digest(
+        envelope,
+        item_offset=item_offset,
+        item_limit=item_limit,
+        max_description_chars=max_description_chars,
+        extra_secrets=active_client._extra_secrets(),
     )
 
 

@@ -19,32 +19,60 @@ from typing import Any, Callable, Sequence
 import urllib.error
 import urllib.parse
 
-from api_client import (
-    DokiToolClient,
-    find_best_companion_audio,
-    is_audio_only_variant,
-)
-from chunked_downloader import (
-    ChunkedDownloadExpiredError,
-    DEFAULT_CONNECTIONS,
-    DEFAULT_MIN_CHUNKED_BYTES,
-    DEFAULT_MIN_SPLIT_BYTES,
-    build_resume_paths,
-    download_url_chunked_or_stream,
-)
-from hls_downloader import (
-    HLSDownloadError,
-    MAX_HLS_CONCURRENCY,
-    VALID_HLS_ENGINES,
-    download_hls_to_staged_part,
-    sanitized_subprocess_env,
-)
-from http_transport import has_env_proxy_for
-from security import (
-    HTTPStatusError, MAX_MEDIA_BYTES, MAX_SUBTITLE_BYTES, STREAM_CHUNK_BYTES, SecurityError,
-    is_loopback_host, redact_sensitive, resolve_jailed_path, sanitize_filename_stem, validate_output_dir,
-)
-from subtitles import extract_subtitles_from_data
+if __package__:
+    from .api_client import (
+        DokiToolClient,
+        find_best_companion_audio,
+        is_audio_only_variant,
+    )
+    from .chunked_downloader import (
+        ChunkedDownloadExpiredError,
+        DEFAULT_CONNECTIONS,
+        DEFAULT_MIN_CHUNKED_BYTES,
+        DEFAULT_MIN_SPLIT_BYTES,
+        build_resume_paths,
+        download_url_chunked_or_stream,
+    )
+    from .hls_downloader import (
+        HLSDownloadError,
+        MAX_HLS_CONCURRENCY,
+        VALID_HLS_ENGINES,
+        download_hls_to_staged_part,
+        sanitized_subprocess_env,
+    )
+    from .http_transport import has_env_proxy_for
+    from .security import (
+        HTTPStatusError, MAX_MEDIA_BYTES, MAX_SUBTITLE_BYTES, STREAM_CHUNK_BYTES, SecurityError,
+        is_loopback_host, redact_sensitive, resolve_jailed_path, sanitize_filename_stem, validate_output_dir,
+    )
+    from .subtitles import extract_subtitles_from_data
+else:
+    from api_client import (
+        DokiToolClient,
+        find_best_companion_audio,
+        is_audio_only_variant,
+    )
+    from chunked_downloader import (
+        ChunkedDownloadExpiredError,
+        DEFAULT_CONNECTIONS,
+        DEFAULT_MIN_CHUNKED_BYTES,
+        DEFAULT_MIN_SPLIT_BYTES,
+        build_resume_paths,
+        download_url_chunked_or_stream,
+    )
+    from hls_downloader import (
+        HLSDownloadError,
+        MAX_HLS_CONCURRENCY,
+        VALID_HLS_ENGINES,
+        download_hls_to_staged_part,
+        sanitized_subprocess_env,
+    )
+    from http_transport import has_env_proxy_for
+    from security import (
+        HTTPStatusError, MAX_MEDIA_BYTES, MAX_SUBTITLE_BYTES, STREAM_CHUNK_BYTES, SecurityError,
+        is_loopback_host, redact_sensitive, resolve_jailed_path, sanitize_filename_stem, validate_output_dir,
+    )
+    from subtitles import extract_subtitles_from_data
 
 _MIME_EXTS = {
     "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm", "video/x-matroska": "mkv",
@@ -767,7 +795,7 @@ def write_subtitle_files(
         lang = sanitize_filename_stem(str(track.get("language") or f"track{idx}"), 20)
         kind = sanitize_filename_stem(str(track.get("track_kind") or "sub"), 12)
         out_fmt = str(track.get("output_format") or "txt").lower()
-        raw_ext = "txt" if out_fmt == "text" else (track.get("source_format") or "vtt" if out_fmt == "raw" else out_fmt)
+        raw_ext = "txt" if out_fmt in ("text", "timestamped") else (track.get("source_format") or "vtt" if out_fmt == "raw" else out_fmt)
         clean_ext = str(raw_ext or "").strip().lower().lstrip(".")
         ext = clean_ext if clean_ext in _ALLOWED_SUBTITLE_EXTS else "txt"
         filename = f"{safe_prefix}.{lang}.{kind}.{ext}"

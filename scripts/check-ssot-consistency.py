@@ -117,6 +117,15 @@ def check_extension_and_web_ssot(root: Path) -> Tuple[Dict[str, str], List[str]]
                 f"[ext-ssot] {lock_rel.as_posix()}: packages[''] name/version mismatch against ('dokitool-web', {ext_ver!r})"
             )
 
+    readme_rel = Path("README.md")
+    readme_text = _read_text(root / readme_rel)
+    if readme_text is not None:
+        badge_match = re.search(r"Chrome_MV3-v(\d+\.\d+\.\d+)-", readme_text)
+        if badge_match and badge_match.group(1) != ext_ver:
+            violations.append(
+                f"[ext-ssot] {readme_rel.as_posix()}: Chrome_MV3 badge v{badge_match.group(1)} != unified product version v{ext_ver}"
+            )
+
     return {"extension_version": ext_ver, "extension_id": ext_id}, violations
 
 
@@ -223,6 +232,46 @@ def check_agent_version_ssot(root: Path) -> Tuple[Dict[str, str], List[str]]:
             violations.append(
                 f"[agent-ssot] {sec_rel.as_posix()} AGENT_VERSION {agent_ver!r} != unified product version {ext_ver!r}"
             )
+
+    pyproj_rel = Path("tools/dokitool-agent/pyproject.toml")
+    pyproj_text = _read_text(root / pyproj_rel)
+    if pyproj_text is None:
+        violations.append(f"[agent-ssot] missing {pyproj_rel.as_posix()}")
+    else:
+        if re.search(r'^\s*version\s*=\s*["\']\d+\.\d+\.\d+["\']', pyproj_text, re.MULTILINE):
+            violations.append(
+                f"[agent-ssot] {pyproj_rel.as_posix()} must use dynamic AGENT_VERSION instead of a literal version string"
+            )
+        if not re.search(r'^\s*dependencies\s*=\s*\[\s*\]\s*$', pyproj_text, re.MULTILINE):
+            violations.append(
+                f"[agent-ssot] {pyproj_rel.as_posix()} must keep zero third-party runtime dependencies (dependencies = [])"
+            )
+        if 'dokitool_agent.security.AGENT_VERSION' not in pyproj_text:
+            violations.append(
+                f"[agent-ssot] {pyproj_rel.as_posix()} must dynamically read version from dokitool_agent.security.AGENT_VERSION"
+            )
+        if 'dokitool-agent = "dokitool_agent.cli:main"' not in pyproj_text:
+            violations.append(
+                f"[agent-ssot] {pyproj_rel.as_posix()} must declare console script dokitool-agent = \"dokitool_agent.cli:main\""
+            )
+
+    srv_tpl_rel = Path("tools/dokitool-agent/server.json.example")
+    if (root / srv_tpl_rel).is_file():
+        srv_tpl, srv_err = _read_json(root / srv_tpl_rel)
+        if srv_err or not isinstance(srv_tpl, dict):
+            violations.append(f"[agent-ssot] {srv_err or 'tools/dokitool-agent/server.json.example must be a JSON object'}")
+        else:
+            if srv_tpl.get("version") != agent_ver:
+                violations.append(
+                    f"[agent-ssot] {srv_tpl_rel.as_posix()} version {srv_tpl.get('version')!r} != AGENT_VERSION {agent_ver!r}"
+                )
+            pkgs = srv_tpl.get("packages") if isinstance(srv_tpl.get("packages"), list) else []
+            for idx, pkg_entry in enumerate(pkgs):
+                if isinstance(pkg_entry, dict) and pkg_entry.get("version") != agent_ver:
+                    violations.append(
+                        f"[agent-ssot] {srv_tpl_rel.as_posix()} packages[{idx}].version "
+                        f"{pkg_entry.get('version')!r} != AGENT_VERSION {agent_ver!r}"
+                    )
 
     return {"agent_version": agent_ver}, violations
 

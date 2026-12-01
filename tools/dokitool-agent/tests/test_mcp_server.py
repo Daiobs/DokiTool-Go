@@ -184,7 +184,13 @@ class MCPServerTests(unittest.TestCase):
         tool_names = [t["name"] for t in by_id[3]["result"]["tools"]]
         self.assertEqual(
             tool_names,
-            ["dokitool_list_platforms", "dokitool_parse_media", "dokitool_extract_subtitles"],
+            [
+                "dokitool_list_platforms",
+                "dokitool_inspect_media",
+                "dokitool_parse_media",
+                "dokitool_extract_subtitles",
+                "dokitool_triage_urls",
+            ],
         )
         self.assertNotIn("dokitool_download_media", tool_names)
 
@@ -392,7 +398,16 @@ class MCPServerTests(unittest.TestCase):
         parsed = [json.loads(line) for line in lines]
         self.assertEqual(parsed[0]["id"], 1)
         tool_names = [t["name"] for t in parsed[1]["result"]["tools"]]
-        self.assertEqual(tool_names, ["dokitool_list_platforms", "dokitool_parse_media", "dokitool_extract_subtitles"])
+        self.assertEqual(
+            tool_names,
+            [
+                "dokitool_list_platforms",
+                "dokitool_inspect_media",
+                "dokitool_parse_media",
+                "dokitool_extract_subtitles",
+                "dokitool_triage_urls",
+            ],
+        )
         self.assertIn("mode=read-only", proc.stderr)
 
     def test_mcp_and_api_client_survive_malformed_ok_envelopes_without_crashing(self) -> None:
