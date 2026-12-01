@@ -457,7 +457,12 @@ def _stream_bounded(
         if total > max_bytes:
             raise SizeLimitExceededError(f"Response body exceeded {max_bytes} byte limit")
         sink(chunk)
-    if check_complete and cl_raw.isdigit() and total != int(cl_raw):
+    if (
+        check_complete
+        and cl_raw.isdigit()
+        and "chunked" not in hdrs.get("transfer-encoding", "").lower()
+        and total != int(cl_raw)
+    ):
         raise IOError(f"Truncated download ({total} bytes vs Content-Length {cl_raw})")
     return total, hdrs
 

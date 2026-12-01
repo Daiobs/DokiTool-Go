@@ -37,7 +37,7 @@ _FORBIDDEN_IPV6_NETS = tuple(ipaddress.ip_network(c) for c in (
 _WINDOWS_RESERVED = frozenset({
     "CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10)),
 })
-_BEARER_RE = re.compile(r"(?i)\bBearer\s+(?:\[REDACTED_TOKEN\]|[\x21-\x7e]{4,})")
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[\x21-\x7e]{4,}")
 _URL_USERINFO_RE = re.compile(r"(?<![A-Za-z0-9+.-])(https?://)[^\s/@#\"'<>]+@")
 _URL_QUERY_RE = re.compile(r"(?<![A-Za-z0-9+.-])(https?://[^\s?#\"'<>]+)\?[^\s#\"'<>]+")
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")

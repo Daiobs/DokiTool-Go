@@ -561,6 +561,19 @@ class AgentPerfA1Tests(unittest.TestCase):
             self.assertFalse(final_io.exists(), "partial destination must be unlinked on fallback write failure")
             self.assertTrue(tmp_io.exists(), "source tmp must remain for caller cleanup/resume")
 
+            # 5) Failure in os.fstat/os.fdopen closes dst_fd cleanly and removes orphan destination
+            tmp_fderr = root / ".part-fderr"
+            tmp_fderr.write_bytes(b"payload")
+            final_fderr = root / "fderr.mp4"
+            with (
+                mock.patch("os.link", side_effect=OSError(errno.ENOSYS, "function not implemented")),
+                mock.patch("os.fdopen", side_effect=OSError(errno.EMFILE, "fdopen failed")),
+            ):
+                with self.assertRaises(OSError):
+                    downloader._commit_atomic_file(tmp_fderr, final_fderr, overwrite=False)
+            self.assertFalse(final_fderr.exists(), "orphan file must be removed if os.fdopen fails")
+            self.assertTrue(tmp_fderr.exists())
+
     def test_token_redaction_charset_constructor_injection_and_owner_fallback_warning(self) -> None:
         import io
         import contextlib
@@ -569,12 +582,19 @@ class AgentPerfA1Tests(unittest.TestCase):
         punct_tok = "tok!@#secret$%^&*()_+:;[]{}|1234567890"
         self.assertEqual(security.validate_token(punct_tok), punct_tok)
 
-        # 1) Unknown Bearer token with ASCII punctuation is fully redacted by _BEARER_RE
+        # 1) Unknown Bearer token with ASCII punctuation is fully redacted by _BEARER_RE,
+        #    and a Bearer token sharing a prefix with an env/extra secret never leaks its tail.
         with mock.patch.dict("os.environ", {}, clear=True):
             cleaned = security.redact_sensitive(f"Authorization: Bearer {punct_tok} failed")
+            prefix_cleaned = security.redact_sensitive(
+                f"Authorization: Bearer {punct_tok}.jwt_tail_secret_XYZ987 failed",
+                extra_secrets=(punct_tok,),
+            )
         self.assertNotIn("secret", cleaned)
         self.assertNotIn("1234567890", cleaned)
         self.assertIn("Bearer [REDACTED]", cleaned)
+        self.assertNotIn("jwt_tail_secret_XYZ987", prefix_cleaned)
+        self.assertIn("Bearer [REDACTED] failed", prefix_cleaned)
 
         # 2) Constructor-injected token (not in os.environ) is redacted across API errors, probes, & MCP
         with mock.patch.dict("os.environ", {}, clear=True):

@@ -99,7 +99,7 @@ def _unlink_if_same_file(path: Path, expected_id: tuple[int, int]) -> None:
             pass
 
 
-def _commit_exclusive_copy(tmp_path: Path, final_path: Path, cause: OSError) -> tuple[int, int]:
+def _commit_exclusive_copy(tmp_path: Path, final_path: Path) -> tuple[int, int]:
     """Fail-closed atomic no-clobber fallback using kernel O_CREAT|O_EXCL when os.link is unavailable."""
     flags = (
         os.O_WRONLY
@@ -121,17 +121,29 @@ def _commit_exclusive_copy(tmp_path: Path, final_path: Path, cause: OSError) -> 
             code="COMMIT_FAILED",
             category="io_error",
             retryable=False,
-        ) from (exc or cause)
+        ) from exc
 
-    dst_st = os.fstat(dst_fd)
-    dst_id = (dst_st.st_dev, dst_st.st_ino)
+    dst_id: tuple[int, int] | None = None
+    src_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
-        with os.fdopen(dst_fd, "wb") as dst_handle, open(tmp_path, "rb") as src_handle:
-            while True:
-                chunk = src_handle.read(STREAM_CHUNK_BYTES)
-                if not chunk:
-                    break
-                dst_handle.write(chunk)
+        dst_st = os.fstat(dst_fd)
+        dst_id = (dst_st.st_dev, dst_st.st_ino)
+        dst_handle = os.fdopen(dst_fd, "wb")
+        dst_fd = -1
+        with dst_handle:
+            src_fd = os.open(tmp_path, src_flags)
+            try:
+                src_handle = os.fdopen(src_fd, "rb")
+                src_fd = -1
+            except Exception:
+                os.close(src_fd)
+                raise
+            with src_handle:
+                while True:
+                    chunk = src_handle.read(STREAM_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    dst_handle.write(chunk)
             dst_handle.flush()
             try:
                 os.fsync(dst_handle.fileno())
@@ -139,7 +151,15 @@ def _commit_exclusive_copy(tmp_path: Path, final_path: Path, cause: OSError) -> 
                 if fsync_exc.errno not in (errno.EINVAL, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
                     raise
     except Exception:
-        _unlink_if_same_file(final_path, dst_id)
+        if dst_fd >= 0:
+            try:
+                os.close(dst_fd)
+            except OSError:
+                pass
+        if dst_id is not None:
+            _unlink_if_same_file(final_path, dst_id)
+        else:
+            _unlink_if_regular(final_path)
         raise
     _unlink_if_regular(tmp_path)
     return dst_id
@@ -160,8 +180,14 @@ def _commit_atomic_file(tmp_path: Path, final_path: Path, *, overwrite: bool) ->
         except DownloadError as dl_err:
             raise dl_err from exc
     except OSError as exc:
-        if exc.errno in (errno.EPERM, errno.EXDEV, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
-            return _commit_exclusive_copy(tmp_path, final_path, exc)
+        if exc.errno in (
+            errno.EPERM,
+            errno.EXDEV,
+            errno.ENOTSUP,
+            getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+            getattr(errno, "ENOSYS", errno.ENOTSUP),
+        ):
+            return _commit_exclusive_copy(tmp_path, final_path)
         raise
     else:
         tmp_path.unlink()

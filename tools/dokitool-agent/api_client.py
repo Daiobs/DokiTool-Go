@@ -172,10 +172,11 @@ class DokiToolAPIError(RuntimeError):
         retry_after: int | None = None,
         extra_secrets: Sequence[str] = (),
     ) -> None:
+        clean_code = redact_sensitive(code, extra_secrets=extra_secrets)
         clean_msg = redact_sensitive(message, extra_secrets=extra_secrets)
-        super().__init__(f"HTTP {status} {code}: {clean_msg}")
+        super().__init__(f"HTTP {status} {clean_code}: {clean_msg}")
         self.status = status
-        self.code = code
+        self.code = clean_code
         self.api_message = clean_msg
         self.retryable = retryable
         self.retry_after = retry_after
@@ -246,7 +247,12 @@ def _parse_error_payload(
     retry_after = err.get("retry_after_seconds")
     if not isinstance(retry_after, int) or retry_after < 1:
         retry_after = None
-    return code, redact_sensitive(message, extra_secrets=extra_secrets), retryable, retry_after
+    return (
+        redact_sensitive(code, extra_secrets=extra_secrets),
+        redact_sensitive(message, extra_secrets=extra_secrets),
+        retryable,
+        retry_after,
+    )
 
 
 def _compute_backoff(

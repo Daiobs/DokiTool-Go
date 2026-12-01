@@ -408,7 +408,9 @@ class DokiToolMCPServer:
                 )
             known_names = {tool["name"] for tool in self.tool_definitions()}
             if name not in known_names:
-                return _jsonrpc_error(req_id, -32602, f"Unknown or disabled tool: {name}")
+                return _jsonrpc_error(
+                    req_id, -32602, f"Unknown or disabled tool: {name}", extra_secrets=self._extra_secrets()
+                )
 
             secrets_tuple = self._extra_secrets()
             try:
