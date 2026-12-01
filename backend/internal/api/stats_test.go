@@ -722,7 +722,6 @@ func TestStatsCacheSingleflightShanghaiAndAdmissionQueues(t *testing.T) {
 
 // 3) End-to-end HTTP yt-dlp contention between owner and anonymous slow-platform requests.
 func TestStatsYTDLPContentionByChannelEndToEnd(t *testing.T) {
-	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fixture requires unix")
 	}
@@ -1936,7 +1935,6 @@ func (s stubYTDLPStatsSource) StatsSnapshot() ytengine.SlotStatsSnapshot {
 }
 
 func TestStatsGenericYTDLPAndGenericSlowAdmission(t *testing.T) {
-	t.Parallel()
 	// 1. Nil and freshly initialized Stats emit zero-valued admission.generic_slow and ytdlp_generic.
 	var nilStats *Stats
 	nilStats.SetGenericYTDLPEngine(stubYTDLPStatsSource{snap: ytengine.SlotStatsSnapshot{Enabled: true}})
