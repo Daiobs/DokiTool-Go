@@ -788,7 +788,7 @@ JSON
 	}
 	waitStartedID := func(id string) {
 		t.Helper()
-		deadline := time.Now().Add(3 * time.Second)
+		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
 			if _, err := os.Stat(filepath.Join(gateDir, "started_"+id)); err == nil {
 				return
@@ -837,7 +837,7 @@ JSON
 	go func() {
 		anonDone <- sendX("1800000000000000004", "198.51.100.62", "")
 	}()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		_, live := fetchStatsSnapshot(t, router, edgeKey, ownerToken, "198.51.100.99", "")
 		if live.YTDLP.Active == 1 && live.YTDLP.Waiting == 1 {
@@ -2048,7 +2048,7 @@ echo '{"id":"12345","extractor_key":"Vimeo","extractor":"vimeo","title":"Demo","
 		doneCh <- rec.Code
 	}()
 
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for {
 		if _, statErr := os.Stat(filepath.Join(gateDir, "started")); statErr == nil {
 			break

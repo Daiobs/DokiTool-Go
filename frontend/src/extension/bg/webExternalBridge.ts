@@ -7,6 +7,7 @@ import { PROD_API_ORIGIN, isWhitelistedMediaUrl } from "../hostWhitelist";
 import {
   DOKITOOL_EXTENSION_ID,
   WEB_BRIDGE_CAPABILITIES,
+  WEB_EXT_EXPOSED_ERROR_CODES,
   errRpc,
   isWebToExtensionRequest,
   okRpc,
@@ -14,6 +15,7 @@ import {
   type ExtensionDownloadTask,
   type ExtensionRpcResponse,
   type OffscreenDownloadSpec,
+  type WebExtTaskErrorCode,
   type WebExtTaskPhase,
   type WebToExtensionRequest,
 } from "../protocol";
@@ -763,6 +765,13 @@ export function createWebExternalBridge(
                   .trim()
                   .slice(0, 160),
               }
+            : {}),
+          ...(task.status === "failed" &&
+          typeof task.lastErrorCode === "string" &&
+          (WEB_EXT_EXPOSED_ERROR_CODES as readonly string[]).includes(
+            task.lastErrorCode,
+          )
+            ? { errorCode: task.lastErrorCode as WebExtTaskErrorCode }
             : {}),
         });
       }

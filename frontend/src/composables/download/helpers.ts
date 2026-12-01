@@ -14,6 +14,7 @@ import type {
   Resource,
   Source,
   ToastType,
+  UnifiedMedia,
 } from "../../types/media";
 import { buildMediaFilename } from "../../utils/videoFilename";
 import { linkAbortSignals } from "../../downloads/buffered";
@@ -43,6 +44,8 @@ export interface UseMediaDownloadOptions {
     options?: {
       onRateLimitWait?: (seconds: number) => void;
       refreshUrl?: string;
+      attachmentId?: string;
+      onRefreshedMedia?: (media: UnifiedMedia) => void;
     },
   ) => Promise<MediaItem>;
 }
@@ -74,6 +77,7 @@ export interface ItemSnapshot {
   refreshUrl?: string;
   hasClientHelper?: boolean;
   isAttachment?: boolean;
+  attachmentId?: string;
   resource?: {
     id: string;
     role: Resource["role"];
@@ -496,19 +500,32 @@ export function createSnapshotHelpers(deps: {
     if (
       snapshot.resource ||
       !readyItem(snapshot.item) ||
-      !(snapshot.item.resolve_url || snapshot.refreshUrl) ||
-      !snapshot.choice?.source_id
+      !(snapshot.item.resolve_url || snapshot.refreshUrl)
     )
       return false;
-    const variant = snapshot.item.variants.find(
-      (candidate) => candidate.id === snapshot.choice!.variant_id,
-    );
-    return (
-      readyVariant(variant) &&
-      variant.delivery.kind === "file" &&
-      variant.delivery.sources.some(
-        (source) => source.id === snapshot.choice!.source_id,
-      )
+    const variantId =
+      snapshot.choice?.variant_id || snapshot.item.default?.variant_id;
+    const variant = variantId
+      ? snapshot.item.variants.find((candidate) => candidate.id === variantId)
+      : undefined;
+    if (!readyVariant(variant)) return false;
+    if (snapshot.isAttachment) {
+      return Boolean(
+        snapshot.attachmentId &&
+          snapshot.refreshUrl &&
+          variant.delivery.kind === "file" &&
+          variant.delivery.sources.length > 0,
+      );
+    }
+    if (variant.delivery.kind === "mux") {
+      return true;
+    }
+    return Boolean(
+      snapshot.choice?.source_id &&
+        variant.delivery.kind === "file" &&
+        variant.delivery.sources.some(
+          (source) => source.id === snapshot.choice!.source_id,
+        ),
     );
   }
 
@@ -604,11 +621,68 @@ export function createSnapshotHelpers(deps: {
     });
   }
 
+  async function refreshSnapshotItem(
+    snapshot: ItemSnapshot,
+    signal: AbortSignal,
+    onRateLimitWait?: (seconds: number) => void,
+    onRefreshedMedia?: (media: UnifiedMedia) => void,
+  ): Promise<MediaItem> {
+    checkAbort(signal);
+    const deadline = new AbortController();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const resetDeadline = () => {
+      clearTimeout(timeout);
+      timeout = setTimeout(
+        () => deadline.abort(new Error("解析准备超过 30 秒，请重试")),
+        30000,
+      );
+    };
+    resetDeadline();
+    const linked = linkAbortSignals([signal, deadline.signal]);
+    const combined = linked.signal;
+    const notifyWait = (seconds: number) => {
+      resetDeadline();
+      onRateLimitWait?.(seconds);
+    };
+    try {
+      const item = await abortable(
+        withRateLimitRetry(
+          () =>
+            resolveItem(snapshot.item, combined, {
+              onRateLimitWait: notifyWait,
+              ...(snapshot.refreshUrl
+                ? { refreshUrl: snapshot.refreshUrl }
+                : {}),
+              ...(snapshot.isAttachment && snapshot.attachmentId
+                ? { attachmentId: snapshot.attachmentId }
+                : {}),
+              ...(onRefreshedMedia ? { onRefreshedMedia } : {}),
+            }),
+          combined,
+          notifyWait,
+        ),
+        combined,
+      );
+      checkAbort(signal);
+      if (item.id !== snapshot.item.id || item.type !== snapshot.item.type)
+        throw new Error("刷新响应与原作品不一致，请重新解析并选择");
+      return item;
+    } catch (error) {
+      if (deadline.signal.aborted && !signal.aborted)
+        throw deadline.signal.reason;
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+      linked.dispose();
+    }
+  }
+
   async function resolvedTarget(
     snapshot: ItemSnapshot,
     signal: AbortSignal,
     refresh = false,
     onRateLimitWait?: (seconds: number) => void,
+    onRefreshedMedia?: (media: UnifiedMedia) => void,
   ) {
     checkAbort(signal);
     let item = snapshot.item;
@@ -620,48 +694,12 @@ export function createSnapshotHelpers(deps: {
     ) {
       if (refresh && !refreshable(snapshot))
         throw new Error("原任务缺少可核对的刷新入口，请重新解析并选择");
-      const deadline = new AbortController();
-      let timeout: ReturnType<typeof setTimeout> | undefined;
-      const resetDeadline = () => {
-        clearTimeout(timeout);
-        timeout = setTimeout(
-          () => deadline.abort(new Error("解析准备超过 30 秒，请重试")),
-          30000,
-        );
-      };
-      resetDeadline();
-      const linked = linkAbortSignals([signal, deadline.signal]);
-      const combined = linked.signal;
-      const notifyWait = (seconds: number) => {
-        resetDeadline();
-        onRateLimitWait?.(seconds);
-      };
-      try {
-        item = await abortable(
-          withRateLimitRetry(
-            () =>
-              resolveItem(item, combined, {
-                onRateLimitWait: notifyWait,
-                ...(snapshot.refreshUrl
-                  ? { refreshUrl: snapshot.refreshUrl }
-                  : {}),
-              }),
-            combined,
-            notifyWait,
-          ),
-          combined,
-        );
-      } catch (error) {
-        if (deadline.signal.aborted && !signal.aborted)
-          throw deadline.signal.reason;
-        throw error;
-      } finally {
-        clearTimeout(timeout);
-        linked.dispose();
-      }
-      checkAbort(signal);
-      if (item.id !== snapshot.item.id || item.type !== snapshot.item.type)
-        throw new Error("刷新响应与原作品不一致，请重新解析并选择");
+      item = await refreshSnapshotItem(
+        snapshot,
+        signal,
+        onRateLimitWait,
+        onRefreshedMedia,
+      );
       target = snapshotTarget(snapshot, item);
       if (refresh && target.kind !== "file" && "variant" in target)
         throw new Error("原版本不再是完整文件，请重新选择");
@@ -676,6 +714,7 @@ export function createSnapshotHelpers(deps: {
     fileSelectionKey,
     snapshotTarget,
     preparedSnapshot,
+    refreshSnapshotItem,
     resolvedTarget,
   };
 }

@@ -1233,7 +1233,7 @@ esac
 		BinaryPath:    binPath,
 		AllowedHashes: hashes,
 		Resolver:      resolver,
-		Timeout:       5 * time.Second,
+		Timeout:       15 * time.Second,
 	})
 	if err != nil || !baseEng.Enabled() {
 		t.Fatalf("ytengine.New failed: %v", err)

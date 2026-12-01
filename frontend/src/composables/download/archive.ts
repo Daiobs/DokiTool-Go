@@ -595,7 +595,11 @@ export function createPublicDownloadActions(deps: {
   function downloadImage(item: MediaItem) {
     void enqueueItem(snapshotItem(item));
   }
-  async function enqueueResource(resource: Resource, title?: string) {
+  async function enqueueResource(
+    resource: Resource,
+    title?: string,
+    attachmentId?: string,
+  ) {
     const item: MediaItem = {
       id: resource.id,
       type: resource.role === "image" ? "image" : "audio",
@@ -614,11 +618,16 @@ export function createPublicDownloadActions(deps: {
       freeze({
         ...snapshotItem(item, { variant_id: "resource" }),
         isAttachment: true,
+        ...(attachmentId ? { attachmentId } : {}),
       }),
     );
   }
   function downloadMusic(attachment: Attachment) {
-    void enqueueResource(freeze(attachment.resource), attachment.title);
+    void enqueueResource(
+      freeze(attachment.resource),
+      attachment.title,
+      attachment.id,
+    );
   }
   function pairResource(item: MediaItem, role: "image" | "motion") {
     if (!readyItem(item)) return;
