@@ -21,6 +21,8 @@ import urllib.parse
 
 if __package__:
     from .api_client import (
+        DokiToolAPIError,
+        DokiToolAuthError,
         DokiToolClient,
         find_best_companion_audio,
         is_audio_only_variant,
@@ -48,6 +50,8 @@ if __package__:
     from .subtitles import extract_subtitles_from_data
 else:
     from api_client import (
+        DokiToolAPIError,
+        DokiToolAuthError,
         DokiToolClient,
         find_best_companion_audio,
         is_audio_only_variant,
@@ -84,6 +88,8 @@ _ALLOWED_MEDIA_EXTS = frozenset({
 })
 _ALLOWED_SUBTITLE_EXTS = frozenset({"txt", "vtt", "srt", "ttml", "srv3", "json3", "xml"})
 _SAFE_MUX_FORMATS = {"mp4": "mp4", "mkv": "matroska", "matroska": "matroska", "webm": "webm", "mov": "mov"}
+MAX_MULTI_ITEM_DOWNLOAD = 20
+_MAX_RAW_ITEM_IDS_INPUT = MAX_MULTI_ITEM_DOWNLOAD * 4
 _TLS_CERT_VERIFY_MARKERS = (
     "certificate verify failed",
     "certificate_verify_failed",
@@ -622,6 +628,124 @@ def _default_stem(data: dict[str, Any], item: dict[str, Any]) -> str:
     platform = sanitize_filename_stem(str(data.get("platform") or "media"), 20)
     raw_cid = str(data.get("content_id") or "") or hashlib.sha256(str(data.get("source_url") or "").encode()).hexdigest()[:12]
     return f"{platform}_{sanitize_filename_stem(raw_cid, 28)}_{sanitize_filename_stem(str(item.get('id') or 'item1'), 24)}"
+
+
+def _indexed_item_stem(data: dict[str, Any], item: dict[str, Any], index_1based: int) -> str:
+    platform = sanitize_filename_stem(str(data.get("platform") or "media"), 16)
+    raw_cid = str(data.get("content_id") or "") or hashlib.sha256(str(data.get("source_url") or "").encode()).hexdigest()[:12]
+    cid_part = sanitize_filename_stem(raw_cid, 24)
+    item_part = sanitize_filename_stem(str(item.get("id") or f"item{index_1based}"), 20)
+    return f"{platform}_{cid_part}_{index_1based:03d}_{item_part}"
+
+
+def _attachment_stem(data: dict[str, Any], attachment: dict[str, Any]) -> str:
+    platform = sanitize_filename_stem(str(data.get("platform") or "media"), 16)
+    raw_cid = str(data.get("content_id") or "") or hashlib.sha256(str(data.get("source_url") or "").encode()).hexdigest()[:12]
+    cid_part = sanitize_filename_stem(raw_cid, 24)
+    role_part = sanitize_filename_stem(str(attachment.get("role") or "attachment"), 18)
+    att_part = sanitize_filename_stem(str(attachment.get("id") or "att"), 20)
+    return f"{platform}_{cid_part}_{role_part}_{att_part}"
+
+
+def _select_attachment(data: dict[str, Any], attachment_id: str) -> dict[str, Any]:
+    attachments = [att for att in (data.get("attachments") or []) if isinstance(att, dict)]
+    match = next((att for att in attachments if str(att.get("id") or "") == attachment_id), None)
+    if match is None:
+        raise DownloadError(
+            f"Attachment not found: {attachment_id}",
+            code="CONTENT_UNAVAILABLE",
+            category="content_unavailable",
+            retryable=False,
+            next_step="Run inspect or parse first to view available audio_attachments IDs (pass item_id for deferred multi-part episodes).",
+        )
+    role = str(match.get("role") or "").strip().lower()
+    if role == "subtitle":
+        raise DownloadError(
+            f"Attachment '{attachment_id}' is a subtitle track; use subtitles extraction instead of download_media",
+            code="INVALID_INPUT",
+            category="invalid_input",
+            retryable=False,
+            next_step="Use dokitool-agent subtitles (or dokitool_extract_subtitles) to inspect or save subtitle tracks.",
+        )
+    res = match.get("resource") if isinstance(match.get("resource"), dict) else {}
+    delivery = res.get("delivery") if isinstance(res.get("delivery"), dict) else {}
+    if delivery.get("kind") != "file":
+        raise DownloadError(
+            f"Attachment '{attachment_id}' has unsupported delivery kind: {delivery.get('kind')!r}",
+            code="UNSUPPORTED_ATTACHMENT",
+            category="content_unavailable",
+            retryable=False,
+            next_step="Select a direct file attachment or download a standard media variant.",
+        )
+    return match
+
+
+def _normalize_requested_item_ids(raw_item_ids: Sequence[str]) -> list[str]:
+    if isinstance(raw_item_ids, (str, bytes, bytearray)):
+        raise DownloadError(
+            "item_ids must be a list of item ID strings, not a single string",
+            code="INVALID_INPUT",
+            category="invalid_input",
+            retryable=False,
+            next_step="Pass item_ids as a non-empty list of item IDs (or use item_id for a single item).",
+        )
+    raw_list = list(raw_item_ids)
+    if not raw_list:
+        raise DownloadError(
+            "item_ids must contain at least one item ID",
+            code="INVALID_INPUT",
+            category="invalid_input",
+            retryable=False,
+            next_step="Provide 1..20 item IDs from inspect/parse output, or omit item_ids.",
+        )
+    if len(raw_list) > _MAX_RAW_ITEM_IDS_INPUT:
+        raise DownloadError(
+            f"Too many entries in item_ids ({len(raw_list)} > {_MAX_RAW_ITEM_IDS_INPUT})",
+            code="INVALID_INPUT",
+            category="invalid_input",
+            retryable=False,
+            next_step=f"Pass at most {MAX_MULTI_ITEM_DOWNLOAD} distinct item IDs per download call.",
+        )
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for entry in raw_list:
+        if not isinstance(entry, str) or not entry.strip():
+            raise DownloadError(
+                "item_ids entries must be non-empty strings",
+                code="INVALID_INPUT",
+                category="invalid_input",
+                retryable=False,
+                next_step="Pass valid item ID strings from inspect/parse output.",
+            )
+        norm = entry.strip()
+        if norm not in seen:
+            seen.add(norm)
+            deduped.append(norm)
+    if len(deduped) > MAX_MULTI_ITEM_DOWNLOAD:
+        raise DownloadError(
+            f"Requested {len(deduped)} unique items, exceeding maximum {MAX_MULTI_ITEM_DOWNLOAD} per download call",
+            code="MULTI_ITEM_LIMIT_EXCEEDED",
+            category="invalid_input",
+            retryable=False,
+            next_step=f"Split item_ids into batches of at most {MAX_MULTI_ITEM_DOWNLOAD} items per call.",
+        )
+    return deduped
+
+
+def _attachment_download_meta(attachment: dict[str, Any]) -> dict[str, Any]:
+    res = attachment.get("resource") if isinstance(attachment.get("resource"), dict) else {}
+    meta = dict(res.get("metadata") or {}) if isinstance(res.get("metadata"), dict) else {}
+    if not meta.get("extension") and not meta.get("container") and not meta.get("mime_type"):
+        acodec = str(meta.get("audio_codec") or "").strip().lower()
+        if acodec.startswith(("mp4a", "aac")):
+            meta["extension"] = "m4a"
+        elif acodec.startswith("mp3"):
+            meta["extension"] = "mp3"
+        elif acodec.startswith("opus"):
+            meta["extension"] = "webm"
+        elif acodec.startswith("flac"):
+            meta["extension"] = "flac"
+    return meta
 
 
 def _first_direct_source_size(sources: list[Any], preferred_source_id: str | None = None) -> int | None:
@@ -1210,10 +1334,98 @@ def _extract_envelope_warnings_for_item(
     return out
 
 
+def _download_attachment_once(
+    client: DokiToolClient,
+    data: dict[str, Any],
+    attachment: dict[str, Any],
+    root: Path,
+    *,
+    explicit_filename: str | None,
+    max_media_bytes: int,
+    overwrite: bool,
+    connections: int,
+    resume: bool,
+    min_chunked_bytes: int,
+    min_split_bytes: int,
+) -> tuple[list[dict[str, Any]], bool]:
+    res = attachment.get("resource") if isinstance(attachment.get("resource"), dict) else {}
+    delivery = res.get("delivery") if isinstance(res.get("delivery"), dict) else {}
+    sources_list = delivery.get("sources") or []
+    urls = _collect_direct_urls(sources_list)
+    if not urls:
+        _raise_no_direct_url(f"attachment ({attachment.get('id') or attachment.get('role') or 'media'})")
+    known_size = _first_direct_source_size(sources_list)
+    stem = _attachment_stem(data, attachment)
+    meta = _attachment_download_meta(attachment)
+    att_id = str(attachment.get("id") or "attachment")
+    att_role = str(attachment.get("role") or "attachment")
+    resume_key = "|".join([
+        str(data.get("platform") or ""),
+        str(data.get("content_id") or ""),
+        "attachment",
+        att_id,
+        str(explicit_filename or ""),
+    ])
+    path, nbytes, expired, transfer_stats = _download_routes_atomic(
+        client, urls, root, stem, meta,
+        explicit_filename=explicit_filename, max_bytes=max_media_bytes, overwrite=overwrite,
+        connections=connections, resume=resume, resume_key=resume_key,
+        known_size_bytes=known_size,
+        min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+    )
+    if expired:
+        return [], True
+    entry: dict[str, Any] = {
+        "role": att_role,
+        "attachment_id": att_id,
+        "file": path.name,
+        "bytes": nbytes,
+    }
+    if transfer_stats:
+        entry["transfer"] = transfer_stats
+    return [entry], False
+
+
+def _structured_item_error(exc: Exception, *, extra_secrets: Sequence[str] = ()) -> dict[str, Any]:
+    if isinstance(exc, DownloadError):
+        err: dict[str, Any] = {
+            "code": exc.code,
+            "category": exc.category,
+            "message": redact_sensitive(str(exc), extra_secrets=extra_secrets),
+            "retryable": exc.retryable,
+        }
+        if exc.next_step:
+            err["next_step"] = redact_sensitive(exc.next_step, extra_secrets=extra_secrets)
+        return err
+    if isinstance(exc, DokiToolAPIError):
+        return {
+            "code": exc.code,
+            "category": "upstream_blocked" if exc.http_status in (403, 429) else "api_error",
+            "message": redact_sensitive(exc.message, extra_secrets=extra_secrets),
+            "retryable": exc.retryable,
+        }
+    if isinstance(exc, SecurityError):
+        return {
+            "code": "SECURITY_ERROR",
+            "category": "security_blocked",
+            "message": redact_sensitive(str(exc), extra_secrets=extra_secrets),
+            "retryable": False,
+        }
+    return {
+        "code": "DOWNLOAD_ERROR",
+        "category": "internal_error",
+        "message": redact_sensitive(str(exc), extra_secrets=extra_secrets),
+        "retryable": False,
+    }
+
+
 def download_media(
     client: DokiToolClient, share_url: str, output_dir: Path, *,
     allow_write: bool, allow_ffmpeg: bool = False, overwrite: bool = False, platform: str | None = None,
     item_id: str | None = None, variant_id: str | None = None, filename: str | None = None,
+    attachment_id: str | None = None,
+    all_items: bool = False,
+    item_ids: Sequence[str] | None = None,
     include_subtitles: bool = False, subtitle_lang: str | None = None,
     subtitle_kind: str = "all", subtitle_format: str = "vtt",
     connections: int = DEFAULT_CONNECTIONS, resume: bool = False,
@@ -1226,6 +1438,43 @@ def download_media(
         raise SecurityError("Local file write is disabled; explicit --allow-write --output-dir is required")
     if hls_engine not in VALID_HLS_ENGINES:
         raise DownloadError(f"Unsupported --hls-engine value: {hls_engine!r}")
+
+    norm_attachment_id = attachment_id.strip() if isinstance(attachment_id, str) and attachment_id.strip() else None
+    if attachment_id is not None and norm_attachment_id is None:
+        raise DownloadError(
+            "attachment_id must be a non-empty string when specified",
+            code="INVALID_INPUT",
+            category="invalid_input",
+            retryable=False,
+        )
+    norm_item_ids: list[str] | None = _normalize_requested_item_ids(item_ids) if item_ids is not None else None
+    is_multi_item = bool(all_items or norm_item_ids is not None)
+
+    if norm_attachment_id is not None and (variant_id or is_multi_item):
+        raise DownloadError(
+            "attachment_id cannot be combined with variant_id, all_items, or item_ids",
+            code="INVALID_INPUT",
+            category="invalid_input",
+            retryable=False,
+            next_step="Specify attachment_id alone (optionally with item_id for deferred episodes).",
+        )
+    if all_items and norm_item_ids is not None:
+        raise DownloadError(
+            "all_items and item_ids are mutually exclusive",
+            code="INVALID_INPUT",
+            category="invalid_input",
+            retryable=False,
+            next_step="Pass either all_items=true (for <=20 items) or an explicit item_ids list.",
+        )
+    if is_multi_item and (item_id or variant_id or filename is not None):
+        raise DownloadError(
+            "all_items/item_ids cannot be combined with item_id, variant_id, or filename",
+            code="INVALID_INPUT",
+            category="invalid_input",
+            retryable=False,
+            next_step="Multi-item downloads generate deterministic indexed filenames automatically; omit item_id, variant_id, and filename.",
+        )
+
     root = validate_output_dir(output_dir, create=True)
     if filename is not None:
         explicit_target = _validate_explicit_filename(root, filename)
@@ -1234,6 +1483,268 @@ def download_media(
 
     env = client.parse(share_url, platform=platform)
     data = env["data"]
+    extra_secrets = getattr(client, "_extra_secrets", lambda: ())()
+
+    # 1. Standalone attachment download mode (e.g. background_audio / ASR audio_attachment)
+    if norm_attachment_id is not None:
+        resolved_item_id: str | None = None
+        resolve_url: str | None = None
+        if item_id:
+            target_item = _select_item(data, item_id)
+            resolved_item_id = str(target_item.get("id") or "") or None
+            raw_rurl = target_item.get("resolve_url")
+            if isinstance(raw_rurl, str) and raw_rurl:
+                resolve_url = raw_rurl
+            if target_item.get("state") == "deferred":
+                if not resolve_url:
+                    raise DownloadError("Deferred item cannot be resolved without resolve_url")
+                env = client.resolve(resolve_url)
+                data = env["data"]
+        att = _select_attachment(data, norm_attachment_id)
+        files, expired = _download_attachment_once(
+            client, data, att, root,
+            explicit_filename=filename, max_media_bytes=max_media_bytes,
+            overwrite=overwrite, connections=connections, resume=resume,
+            min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+        )
+        if expired:
+            env = client.refresh(data, fallback_url=share_url, item_resolve_url=resolve_url)
+            data = env["data"]
+            att = _select_attachment(data, norm_attachment_id)
+            files, still_expired = _download_attachment_once(
+                client, data, att, root,
+                explicit_filename=filename, max_media_bytes=max_media_bytes,
+                overwrite=overwrite, connections=connections, resume=resume,
+                min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+            )
+            if still_expired or not files:
+                raise DownloadError(
+                    "Attachment CDN links remained expired (403/410) after refresh",
+                    code="MEDIA_URL_EXPIRED",
+                    category="upstream_blocked",
+                    retryable=True,
+                    next_step="Re-run download shortly; if CDN keeps returning 403/410, try the official Chrome MV3 extension.",
+                )
+        sub_files: list[dict[str, Any]] = []
+        if include_subtitles:
+            sub_res = extract_subtitles_from_data(
+                data, client.fetcher, lang=subtitle_lang, track_kind=subtitle_kind,
+                output_format=subtitle_format, max_bytes=MAX_SUBTITLE_BYTES,
+            )
+            if sub_res["tracks"]:
+                sub_files = write_subtitle_files(
+                    sub_res["tracks"], root, allow_write=True,
+                    stem_prefix=_attachment_stem(data, att), overwrite=overwrite,
+                )
+        result: dict[str, Any] = {
+            "status": "ok",
+            "platform": data.get("platform"),
+            "content_id": data.get("content_id"),
+            "item_id": resolved_item_id,
+            "variant_id": None,
+            "attachment_id": att.get("id"),
+            "attachment_role": att.get("role"),
+            "output_dir": str(root),
+            "files": files,
+            "subtitle_files": sub_files,
+        }
+        env_warnings = _extract_envelope_warnings_for_item(env, resolved_item_id or "", extra_secrets=extra_secrets)
+        if env_warnings:
+            result["warnings"] = env_warnings
+        return result
+
+    # 2. Single-parse bounded multi-item download mode (albums, carousels, selected multi-P)
+    raw_items = [it for it in (data.get("items") or []) if isinstance(it, dict)]
+    if is_multi_item:
+        if not raw_items:
+            raise DownloadError(
+                "Parse result contains no media items",
+                category="content_unavailable",
+                retryable=False,
+                next_step="Verify the original share URL contains downloadable media.",
+            )
+        if all_items:
+            if len(raw_items) > MAX_MULTI_ITEM_DOWNLOAD:
+                raise DownloadError(
+                    f"Post contains {len(raw_items)} items, exceeding all_items limit ({MAX_MULTI_ITEM_DOWNLOAD})",
+                    code="MULTI_ITEM_LIMIT_EXCEEDED",
+                    category="invalid_input",
+                    retryable=False,
+                    next_step=f"Pass explicit item_ids (up to {MAX_MULTI_ITEM_DOWNLOAD} per call) instead of all_items for large multi-part collections.",
+                )
+            selected_items = list(raw_items)
+        else:
+            assert norm_item_ids is not None
+            items_by_id = {str(it.get("id") or ""): it for it in raw_items if it.get("id")}
+            missing = [iid for iid in norm_item_ids if iid not in items_by_id]
+            if missing:
+                raise DownloadError(
+                    f"Item not found: {missing[0]}",
+                    code="CONTENT_UNAVAILABLE",
+                    category="content_unavailable",
+                    retryable=False,
+                    next_step="Run inspect or parse first to view available item_id values.",
+                )
+            selected_items = [items_by_id[iid] for iid in norm_item_ids]
+
+        all_files: list[dict[str, Any]] = []
+        item_results: list[dict[str, Any]] = []
+        merged_warnings: list[str] = list(_extract_envelope_warnings_for_item(env, "", extra_secrets=extra_secrets))
+        cumulative_bytes = 0
+        ok_count = 0
+        error_count = 0
+        budget_exhausted = False
+
+        for idx, base_item in enumerate(selected_items, start=1):
+            cur_id = str(base_item.get("id") or f"item-{idx}")
+            remaining_bytes = max_media_bytes - cumulative_bytes
+            if budget_exhausted or remaining_bytes <= 0:
+                budget_exhausted = True
+                error_count += 1
+                item_results.append({
+                    "index": idx,
+                    "item_id": cur_id,
+                    "status": "error",
+                    "error": {
+                        "code": "MEDIA_SIZE_LIMIT_EXCEEDED",
+                        "category": "resource_limit",
+                        "message": f"Cumulative multi-item download budget ({max_media_bytes} bytes) exhausted before item {idx}.",
+                        "retryable": False,
+                        "next_step": "Download remaining items in a separate call or select smaller variants.",
+                    },
+                })
+                continue
+
+            item_env = env
+            item_data = data
+            cur_item = base_item
+            cur_resolve_url = cur_item.get("resolve_url") if isinstance(cur_item.get("resolve_url"), str) else None
+            try:
+                if cur_item.get("state") == "deferred":
+                    if not cur_resolve_url:
+                        raise DownloadError("Deferred item cannot be downloaded without resolve_url")
+                    item_env = client.resolve(cur_resolve_url)
+                    item_data = item_env["data"]
+                    cur_item = _select_item(item_data, cur_item.get("id"))
+                if cur_item.get("state", "ready") != "ready":
+                    raise DownloadError(f"Item is not ready (state={cur_item.get('state')})")
+
+                variant, preferred_source_id = _select_variant(cur_item, None)
+                stem = _indexed_item_stem(item_data, cur_item, idx)
+                resume_key_prefix = "|".join([
+                    str(item_data.get("platform") or ""),
+                    str(item_data.get("content_id") or ""),
+                    str(cur_item.get("id") or ""),
+                    str(variant.get("id") or ""),
+                    f"multi:{idx:03d}",
+                ])
+                files, expired, dl_warnings = _download_variant_files(
+                    client, variant, preferred_source_id, root, stem,
+                    explicit_filename=None, allow_ffmpeg=allow_ffmpeg,
+                    max_media_bytes=remaining_bytes, subprocess_runner=subprocess_runner, overwrite=overwrite,
+                    connections=connections, resume=resume, resume_key_prefix=resume_key_prefix,
+                    hls_engine=hls_engine,
+                    min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                    item=cur_item, attachments=item_data.get("attachments") or [],
+                )
+                if expired:
+                    item_env = client.refresh(item_data, fallback_url=share_url, item_resolve_url=cur_resolve_url)
+                    item_data = item_env["data"]
+                    cur_item = _select_item(item_data, cur_item.get("id"))
+                    variant, preferred_source_id = _select_variant(cur_item, None)
+                    files, still_expired, dl_warnings = _download_variant_files(
+                        client, variant, preferred_source_id, root, stem,
+                        explicit_filename=None, allow_ffmpeg=allow_ffmpeg,
+                        max_media_bytes=remaining_bytes, subprocess_runner=subprocess_runner, overwrite=overwrite,
+                        connections=connections, resume=resume, resume_key_prefix=resume_key_prefix,
+                        hls_engine=hls_engine,
+                        min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                        item=cur_item, attachments=item_data.get("attachments") or [],
+                    )
+                    if still_expired or not files:
+                        raise DownloadError(
+                            "CDN links remained expired (403/410) after refresh",
+                            code="MEDIA_URL_EXPIRED",
+                            category="upstream_blocked",
+                            retryable=True,
+                            next_step="Re-run download shortly; if CDN keeps returning 403/410, try the official Chrome MV3 extension.",
+                        )
+                item_bytes = sum(int(f.get("bytes") or 0) for f in files if isinstance(f, dict))
+                cumulative_bytes += item_bytes
+                tagged_files = [{**f, "item_id": cur_item.get("id")} for f in files]
+                all_files.extend(tagged_files)
+                ok_count += 1
+                item_row: dict[str, Any] = {
+                    "index": idx,
+                    "item_id": cur_item.get("id"),
+                    "variant_id": variant.get("id"),
+                    "status": "ok",
+                    "bytes": item_bytes,
+                    "files": tagged_files,
+                }
+                if dl_warnings:
+                    item_row["warnings"] = dl_warnings
+                    for wm in dl_warnings:
+                        if wm and wm not in merged_warnings:
+                            merged_warnings.append(wm)
+                item_results.append(item_row)
+            except DokiToolAuthError:
+                raise
+            except Exception as exc:
+                error_count += 1
+                if isinstance(exc, SecurityError) and "exceed" in str(exc).lower():
+                    budget_exhausted = True
+                item_results.append({
+                    "index": idx,
+                    "item_id": cur_id,
+                    "status": "error",
+                    "error": _structured_item_error(exc, extra_secrets=extra_secrets),
+                })
+
+        if ok_count == 0:
+            first_err = next((r.get("error") for r in item_results if isinstance(r.get("error"), dict)), {})
+            raise DownloadError(
+                f"All {len(selected_items)} requested items failed to download (first error: {first_err.get('message') or 'unknown'})",
+                code=str(first_err.get("code") or "DOWNLOAD_ERROR"),
+                category=str(first_err.get("category") or "upstream_error"),
+                retryable=bool(first_err.get("retryable")),
+                next_step=first_err.get("next_step") or "Inspect per-item errors or retry individual item_id values.",
+            )
+
+        sub_files = []
+        if include_subtitles:
+            sub_res = extract_subtitles_from_data(
+                data, client.fetcher, lang=subtitle_lang, track_kind=subtitle_kind,
+                output_format=subtitle_format, max_bytes=MAX_SUBTITLE_BYTES,
+            )
+            if sub_res["tracks"]:
+                sub_stem = f"{sanitize_filename_stem(str(data.get('platform') or 'media'), 20)}_{sanitize_filename_stem(str(data.get('content_id') or 'batch'), 28)}"
+                sub_files = write_subtitle_files(
+                    sub_res["tracks"], root, allow_write=True, stem_prefix=sub_stem, overwrite=overwrite,
+                )
+
+        batch_status = "ok" if error_count == 0 else "partial"
+        batch_result: dict[str, Any] = {
+            "status": batch_status,
+            "mode": "multi_item",
+            "platform": data.get("platform"),
+            "content_id": data.get("content_id"),
+            "item_id": selected_items[0].get("id") if len(selected_items) == 1 else None,
+            "variant_id": item_results[0].get("variant_id") if len(selected_items) == 1 and item_results[0].get("status") == "ok" else None,
+            "output_dir": str(root),
+            "requested_count": len(selected_items),
+            "ok_count": ok_count,
+            "error_count": error_count,
+            "total_bytes": cumulative_bytes,
+            "files": all_files,
+            "item_results": item_results,
+            "subtitle_files": sub_files,
+        }
+        if merged_warnings:
+            batch_result["warnings"] = merged_warnings
+        return batch_result
+
+    # 3. Single-item download mode (existing default behavior + explicit multi-item omission warning)
     item = _select_item(data, item_id)
     resolve_url = item.get("resolve_url")
     if item.get("state") == "deferred":
@@ -1286,7 +1797,7 @@ def download_media(
                 next_step="Re-run download shortly; if CDN keeps returning 403/410, try the official Chrome MV3 extension.",
             )
 
-    sub_files: list[dict[str, Any]] = []
+    sub_files = []
     if include_subtitles:
         sub_res = extract_subtitles_from_data(
             data, client.fetcher, lang=subtitle_lang, track_kind=subtitle_kind,
@@ -1296,17 +1807,28 @@ def download_media(
             sub_files = write_subtitle_files(
                 sub_res["tracks"], root, allow_write=True, stem_prefix=stem, overwrite=overwrite,
             )
-    result: dict[str, Any] = {
+    result = {
         "platform": data.get("platform"), "content_id": data.get("content_id"),
         "item_id": item.get("id"), "variant_id": variant.get("id"),
         "output_dir": str(root), "files": files, "subtitle_files": sub_files,
     }
-    extra_secrets = getattr(client, "_extra_secrets", lambda: ())()
     env_warnings = _extract_envelope_warnings_for_item(env, str(item.get("id") or ""), extra_secrets=extra_secrets)
-    merged_warnings: list[str] = []
+    merged_warnings = []
     for warn_msg in [*env_warnings, *dl_warnings]:
         if warn_msg and warn_msg not in merged_warnings:
             merged_warnings.append(warn_msg)
+    if item_id is None and len(raw_items) > 1:
+        omitted = len(raw_items) - 1
+        result["omitted_item_count"] = omitted
+        how_hint = (
+            "--all-items (or all_items=true)"
+            if len(raw_items) <= MAX_MULTI_ITEM_DOWNLOAD
+            else f"--item-ids (up to {MAX_MULTI_ITEM_DOWNLOAD} per call)"
+        )
+        merged_warnings.append(
+            f"Post contains {len(raw_items)} items; downloaded default item '{item.get('id')}' only "
+            f"({omitted} more item(s) omitted). Re-run with {how_hint} to save multiple items in one parse."
+        )
     if merged_warnings:
         result["warnings"] = merged_warnings
     return result

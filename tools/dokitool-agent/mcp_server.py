@@ -29,7 +29,7 @@ if __package__:
         summarize_platforms,
         triage_media_urls,
     )
-    from .downloader import DownloadError, download_media
+    from .downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media
     from .security import (
         AGENT_VERSION,
         MAX_SUBTITLE_BYTES,
@@ -65,7 +65,7 @@ else:
         summarize_platforms,
         triage_media_urls,
     )
-    from downloader import DownloadError, download_media
+    from downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media
     from security import (
         AGENT_VERSION,
         MAX_SUBTITLE_BYTES,
@@ -212,16 +212,25 @@ _READ_ONLY_TOOLS: tuple[dict[str, Any], ...] = (
 
 _DOWNLOAD_TOOL: dict[str, Any] = {
     "name": "dokitool_download_media",
-    "description": "Download media (and optional subtitles) directly from CDN into the server's configured jailed --output-dir (explicit opt-in only; no-clobber by default unless overwrite=true; set mux_with_ffmpeg=true to merge DASH mux or split video-only streams with best companion audio).",
+    "description": "Download media (single item, bounded multi-item album/multi-P via all_items/item_ids up to 20 items in one parse, or standalone audio attachment via attachment_id) and optional subtitles directly from CDN into the server's configured jailed --output-dir (explicit opt-in only; no-clobber by default unless overwrite=true; set mux_with_ffmpeg=true to merge DASH mux or split video-only streams with best companion audio).",
     "annotations": dict(_WRITE_ANNOTATIONS),
     "inputSchema": {
         "type": "object",
         "properties": {
             "url": {"type": "string", "description": "Share URL or share text."},
             "platform": {"type": "string", "description": "Optional platform ID."},
-            "item_id": {"type": "string", "description": "Optional item ID to download."},
-            "variant_id": {"type": "string", "description": "Optional variant ID to download."},
-            "filename": {"type": "string", "description": "Optional target basename strictly inside --output-dir (passive media/subtitle extension, no slashes or '..')."},
+            "item_id": {"type": "string", "description": "Optional single item ID to download (or deferred episode ID when resolving an item-scoped attachment_id)."},
+            "variant_id": {"type": "string", "description": "Optional variant ID to download (single-item mode only)."},
+            "attachment_id": {"type": "string", "description": "Optional standalone audio/media attachment ID (e.g. background_audio or ASR audio_attachment) to download directly without ffmpeg."},
+            "all_items": {"type": "boolean", "default": False, "description": f"Download all items of a multi-item album/post in one parse (fails closed if post has >{MAX_MULTI_ITEM_DOWNLOAD} items)."},
+            "item_ids": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 1,
+                "maxItems": MAX_MULTI_ITEM_DOWNLOAD,
+                "description": f"Explicit ordered list of 1..{MAX_MULTI_ITEM_DOWNLOAD} item IDs to download in one parse.",
+            },
+            "filename": {"type": "string", "description": "Optional target basename strictly inside --output-dir (single-item/attachment mode only; passive media/subtitle extension, no slashes or '..')."},
             "overwrite": {"type": "boolean", "default": False, "description": "Allow replacing an existing target file inside --output-dir (default: false, no-clobber)."},
             "include_subtitles": {"type": "boolean", "default": False},
             "subtitle_lang": {"type": "string"},
@@ -565,6 +574,9 @@ class DokiToolMCPServer:
                         "Restart MCP server with --allow-ffmpeg, or select a progressive / builtin-HLS variant that does not require ffmpeg.",
                     ],
                 )
+            raw_item_ids = arguments.get("item_ids")
+            if raw_item_ids is not None and not isinstance(raw_item_ids, list):
+                return _tool_error("item_ids must be an array of item ID strings", code="INVALID_INPUT")
             assert self.output_dir is not None
             res = download_media(
                 self.client,
@@ -576,6 +588,9 @@ class DokiToolMCPServer:
                 platform=_opt_str(arguments, "platform"),
                 item_id=_opt_str(arguments, "item_id"),
                 variant_id=_opt_str(arguments, "variant_id"),
+                attachment_id=_opt_str(arguments, "attachment_id"),
+                all_items=_opt_bool(arguments, "all_items", False),
+                item_ids=raw_item_ids,
                 filename=_opt_str(arguments, "filename"),
                 include_subtitles=_opt_bool(arguments, "include_subtitles", False),
                 subtitle_lang=_opt_str(arguments, "subtitle_lang"),

@@ -1019,6 +1019,7 @@ def _summarize_audio_attachments(attachments: list[Any]) -> list[dict[str, Any]]
         res = att.get("resource") if isinstance(att.get("resource"), dict) else {}
         meta = res.get("metadata") if isinstance(res.get("metadata"), dict) else {}
         delivery = res.get("delivery") if isinstance(res.get("delivery"), dict) else {}
+        delivery_kind = str(delivery.get("kind") or "").strip().lower()
         sources = delivery.get("sources") if isinstance(delivery.get("sources"), list) else []
         entry: dict[str, Any] = {
             "id": att.get("id"),
@@ -1028,6 +1029,8 @@ def _summarize_audio_attachments(attachments: list[Any]) -> list[dict[str, Any]]
             "format": meta.get("extension") or meta.get("container") or "",
             "has_direct_url": _has_direct_source_url(sources),
         }
+        if delivery_kind:
+            entry["delivery_kind"] = delivery_kind
         if meta.get("audio_language_role"):
             entry["audio_language_role"] = meta["audio_language_role"]
         if meta.get("bitrate_bps") or meta.get("audio_bitrate_bps"):
@@ -1159,6 +1162,22 @@ def _attachment_matches_item(att_id: str, item_id: str) -> bool:
     return True
 
 
+def _is_downloadable_audio_attachment(att: dict[str, Any] | None) -> bool:
+    """True iff `downloader.py` can directly download this attachment via `attachment_id`.
+
+    `_select_attachment` strictly requires `resource.delivery.kind == "file"`, a
+    non-empty `id`, and a direct source URL (non-`file` delivery kinds such as
+    schema-valid `hls` or `segments` must remain `discovery_only`).
+    """
+    if not isinstance(att, dict):
+        return False
+    return (
+        bool(str(att.get("id") or "").strip())
+        and att.get("has_direct_url") is True
+        and att.get("delivery_kind") == "file"
+    )
+
+
 def _best_direct_audio_attachment(
     item_id: str,
     audio_attachments: list[dict[str, Any]] | None,
@@ -1172,10 +1191,11 @@ def _best_direct_audio_attachment(
     if not direct_atts:
         return None
 
-    def _att_key(att: dict[str, Any]) -> tuple[int, int]:
+    def _att_key(att: dict[str, Any]) -> tuple[int, int, int]:
+        dl_pen = 0 if _is_downloadable_audio_attachment(att) else 1
         role_pen = 0 if att.get("role") == "audio" else 1
         br = int(att.get("bitrate_bps") or 10**9)
-        return (role_pen, br)
+        return (dl_pen, role_pen, br)
 
     return min(direct_atts, key=_att_key)
 
@@ -1195,12 +1215,13 @@ def select_asr_audio_candidate(
     """Select an honest audio candidate for downstream local ASR/Whisper transcription.
 
     Prioritizes streams that are directly downloadable via `dokitool_download_media` /
-    `dokitool-agent download` (`actionable_via_download_tool=True`, `consumption_mode="download_variant"`):
-      1. `audio_variant` (smallest main/neutral direct audio-only variant)
-      2. `smallest_progressive_video` (smallest direct audible file/hls video variant)
-    Falls back to `audio_attachment` strictly as `discovery_only` (`actionable_via_download_tool=False`)
-    when no directly downloadable variant is available, because `dokitool_download_media` accepts
-    `variant_id` only and never downloads standalone attachments by `attachment_id`.
+    `dokitool-agent download`:
+      1. `audio_variant` (`consumption_mode="download_variant"`)
+      2. `smallest_progressive_video` (`consumption_mode="download_variant"`)
+      3. `audio_attachment`: marked `consumption_mode="download_attachment"` /
+         `actionable_via_download_tool=True` strictly when `delivery_kind == "file"`,
+         `has_direct_url == True`, and `id` is present; otherwise surfaced honestly as
+         `discovery_only` (`actionable_via_download_tool=False`) without `download_args`.
     """
     if item.get("state") == "deferred":
         return {
@@ -1290,38 +1311,77 @@ def select_asr_audio_candidate(
         if isinstance(best_v.get("size_bytes"), int) and best_v["size_bytes"] > 0:
             out["size_bytes"] = best_v["size_bytes"]
         if best_att is not None:
+            att_id = best_att.get("id")
+            att_downloadable = _is_downloadable_audio_attachment(best_att)
+            att_dl_args: dict[str, str] = {}
+            if att_downloadable:
+                if item_id:
+                    att_dl_args["item_id"] = str(item_id)
+                att_dl_args["attachment_id"] = str(att_id)
             out["related_audio_attachment"] = {
-                "attachment_id": best_att.get("id"),
+                "attachment_id": att_id,
                 "role": str(best_att.get("role") or "audio"),
                 "format": best_att.get("format") or "",
-                "consumption_mode": "discovery_only",
-                "actionable_via_download_tool": False,
+                **({"delivery_kind": best_att["delivery_kind"]} if best_att.get("delivery_kind") else {}),
+                "consumption_mode": "download_attachment" if att_downloadable else "discovery_only",
+                "actionable_via_download_tool": att_downloadable,
+                **({"download_args": att_dl_args} if att_downloadable else {}),
             }
         return out
 
-    # 3. Surface item-scoped direct audio / background_audio attachments strictly as discovery_only
-    #    when no directly downloadable audio-bearing variant exists (e.g. DASH-only streams).
+    # 3. Surface item-scoped direct audio / background_audio attachments as directly downloadable
+    #    via `dokitool_download_media(attachment_id=...)` strictly when `delivery_kind == "file"`
+    #    and an addressable `id` is present; non-`file` delivery kinds (e.g. `hls`, `segments`)
+    #    remain honest `discovery_only` candidates without `download_args`.
     if best_att is not None:
         role_name = str(best_att.get("role") or "audio")
+        att_id = best_att.get("id")
+        att_delivery_kind = str(best_att.get("delivery_kind") or "")
+        att_downloadable = _is_downloadable_audio_attachment(best_att)
         bgm_hint = (
             " (may be music/BGM or full soundtrack depending on platform)"
             if role_name != "audio"
             else ""
         )
-        out = {
-            "source": "audio_attachment",
-            "consumption_mode": "discovery_only",
-            "actionable_via_download_tool": False,
-            "attachment_id": best_att.get("id"),
-            "attachment_role": role_name,
-            "format": best_att.get("format") or "",
-            "requires_ffmpeg": False,
-            "note": (
-                f"Direct {role_name} attachment discovered in Unified-v1 metadata{bgm_hint}, "
-                "but dokitool_download_media accepts variant_id only (discovery_only; "
-                "not directly downloadable via dokitool_download_media)."
-            ),
-        }
+        if att_downloadable:
+            att_dl_args = {"attachment_id": str(att_id)}
+            if item_id:
+                att_dl_args["item_id"] = str(item_id)
+            out = {
+                "source": "audio_attachment",
+                "consumption_mode": "download_attachment",
+                "actionable_via_download_tool": True,
+                "attachment_id": att_id,
+                "download_args": att_dl_args,
+                "attachment_role": role_name,
+                "delivery_kind": "file",
+                "format": best_att.get("format") or "",
+                "requires_ffmpeg": False,
+                "note": (
+                    f"Direct {role_name} attachment selected for lightweight ASR/audio download "
+                    f"via dokitool_download_media(attachment_id=...){bgm_hint}."
+                ),
+            }
+        else:
+            non_file_reason = (
+                f"with unsupported delivery kind '{att_delivery_kind}'"
+                if att_delivery_kind and att_delivery_kind != "file"
+                else "without a stable attachment id"
+            )
+            out = {
+                "source": "audio_attachment",
+                "consumption_mode": "discovery_only",
+                "actionable_via_download_tool": False,
+                "attachment_id": att_id if att_id else None,
+                "attachment_role": role_name,
+                **({"delivery_kind": att_delivery_kind} if att_delivery_kind else {}),
+                "format": best_att.get("format") or "",
+                "requires_ffmpeg": False,
+                "note": (
+                    f"Direct {role_name} attachment discovered {non_file_reason}{bgm_hint} "
+                    "(discovery_only; dokitool_download_media(attachment_id=...) supports direct 'file' attachments only)."
+                ),
+            }
         if best_att.get("language"):
             out["language"] = best_att["language"]
         if isinstance(best_att.get("bitrate_bps"), int) and best_att["bitrate_bps"] > 0:
@@ -1868,17 +1928,40 @@ def build_media_digest(
                     f"No public subtitle tracks; if write mode is enabled, call dokitool_download_media({arg_hint}) "
                     f"(asr_audio_candidate source={asr_cand['source']}) for lightweight local ASR/Whisper input."
                 )
+            elif asr_cand.get("actionable_via_download_tool") is True and asr_cand.get("attachment_id"):
+                dl_args = asr_cand.get("download_args") if isinstance(asr_cand.get("download_args"), dict) else {}
+                aid = dl_args.get("attachment_id") or asr_cand.get("attachment_id")
+                iid = dl_args.get("item_id")
+                arg_hint = f"attachment_id='{aid}'" + (f", item_id='{iid}'" if iid else "")
+                next_actions.append(
+                    f"No public subtitle tracks; if write mode is enabled, call dokitool_download_media({arg_hint}) "
+                    "(asr_audio_candidate source=audio_attachment, no ffmpeg required) for lightweight local ASR/Whisper input."
+                )
             elif asr_cand.get("source") == "audio_attachment":
                 ff_hint = ""
                 if isinstance(primary_item, dict) and isinstance(primary_item.get("best_with_ffmpeg"), dict):
                     ff_vid = primary_item["best_with_ffmpeg"].get("variant_id")
                     if ff_vid:
                         ff_hint = f" or mux variant_id='{ff_vid}' with --allow-ffmpeg,"
+                disc_reason = (
+                    f"unsupported delivery kind '{asr_cand.get('delivery_kind')}'"
+                    if asr_cand.get("delivery_kind") and asr_cand.get("delivery_kind") != "file"
+                    else "missing addressable attachment_id"
+                )
                 next_actions.append(
                     "No public subtitle tracks; asr_audio_candidate is a discovery_only audio_attachment "
-                    "(not directly downloadable via dokitool_download_media;"
+                    f"({disc_reason};"
                     f"{ff_hint} use Web / official Chrome MV3 extension for standalone audio)."
                 )
+    if len(raw_items) > 1:
+        if len(raw_items) <= 20:
+            next_actions.append(
+                f"Work contains {len(raw_items)} items; if write mode is enabled, pass all_items=true (or explicit item_ids) to dokitool_download_media to download the whole set in one parse."
+            )
+        else:
+            next_actions.append(
+                f"Work contains {len(raw_items)} items; pass explicit item_ids (up to 20 per call) to dokitool_download_media instead of all_items."
+            )
     if deferred_count > 0:
         next_actions.append(
             "Use resolve_item_id with dokitool_inspect_media or dokitool_parse_media to inspect a specific deferred episode."
