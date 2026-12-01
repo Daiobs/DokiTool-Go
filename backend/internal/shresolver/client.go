@@ -27,17 +27,35 @@ import (
 )
 
 const (
-	clientTimeout                   = probe.Timeout + 2*time.Second
-	maxV1ResponseBytes              = 32 << 10
-	maxResponseBytes                = 128 << 10
-	defaultValidatorDNSCacheTTL     = 10 * time.Minute
-	maxValidatorDNSCacheEntries     = 512
-	defaultValidatorHostLookupLimit = 1500 * time.Millisecond
-	// Strictly exceeds defaultValidatorHostLookupLimit so a single slow mirror
-	// times out cleanly under its per-host limit without aborting fast mirrors
-	// when a Shanghai receipt arrives near the end of its wire timeout.
-	validatorPostReceiptMinBudget = 2200 * time.Millisecond
-	maxValidatorDNSConcurrency    = 8
+	clientTimeout      = probe.Timeout + 2*time.Second
+	maxV1ResponseBytes = 32 << 10
+	maxResponseBytes   = 128 << 10
+	// defaultValidatorDNSCacheTTL aligns Tokyo responseValidator's positive
+	// public-IP DNS cache with real CDN A/CNAME TTLs (30-60s) and DokiTool's
+	// fetch.Client / ytengine gateDNSCache (30s). Only validated all-public IPs
+	// are cached; non-public results and active errors are never cached and evict
+	// prior entries. Note: direct-access CDN URLs are fetched by the user's client,
+	// so this check is a validation-time anti-poisoning gate rather than a
+	// client-side IP pin (see layered URL/host/CID/object-path checks).
+	defaultValidatorDNSCacheTTL      = 30 * time.Second
+	maxValidatorDNSCacheEntries      = 512
+	defaultValidatorHostLookupLimit  = 1500 * time.Millisecond
+	bilibiliValidatorHostLookupLimit = 1000 * time.Millisecond
+	// validatorPostReceiptBudget strictly exceeds defaultValidatorHostLookupLimit
+	// so a single slow Douyin mirror times out cleanly under its per-host limit
+	// without aborting fast mirrors or 4K candidates on a late receipt, while
+	// hard-capping post-receipt validation even when a wire receipt arrives early.
+	validatorPostReceiptBudget = 2000 * time.Millisecond
+	// bilibiliValidatorPostReceiptBudget strictly exceeds
+	// bilibiliValidatorHostLookupLimit (1000ms) while tightening Bilibili's
+	// shorter 3s wire path end-to-end ceiling to <= 4.3s.
+	bilibiliValidatorPostReceiptBudget = 1300 * time.Millisecond
+	// Explicit finite end-to-end worst-case ceilings (wire wait + capped
+	// post-receipt Tokyo DNS validation; always further bounded by parent ctx).
+	ResolveOriginalTotalBudget = clientTimeout + validatorPostReceiptBudget
+	ResolveWorkTotalBudget     = WorkTimeout + validatorPostReceiptBudget
+	ResolveBilibiliTotalBudget = BilibiliTimeout + bilibiliValidatorPostReceiptBudget
+	maxValidatorDNSConcurrency = 8
 )
 
 var errUnavailable = errors.New("Shanghai original address unavailable")
@@ -78,11 +96,18 @@ func newPublicHostDNSCache(ttl time.Duration, maxEntries int) *publicHostDNSCach
 	}
 }
 
+func normalizeDNSHost(raw string) string {
+	return strings.ToLower(strings.TrimRight(strings.TrimSpace(raw), "."))
+}
+
 func (c *publicHostDNSCache) get(host string, now time.Time) ([]netip.Addr, bool) {
 	if c == nil {
 		return nil, false
 	}
-	key := strings.ToLower(strings.TrimSuffix(host, "."))
+	key := normalizeDNSHost(host)
+	if key == "" {
+		return nil, false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.ttl <= 0 || c.entries == nil {
@@ -103,10 +128,13 @@ func (c *publicHostDNSCache) get(host string, now time.Time) ([]netip.Addr, bool
 }
 
 func (c *publicHostDNSCache) put(host string, ips []netip.Addr, now time.Time) {
-	if c == nil || len(ips) == 0 {
+	if c == nil || !allPublicIPs(ips) {
 		return
 	}
-	key := strings.ToLower(strings.TrimSuffix(host, "."))
+	key := normalizeDNSHost(host)
+	if key == "" {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.ttl <= 0 {
@@ -144,7 +172,10 @@ func (c *publicHostDNSCache) evict(host string) {
 	if c == nil {
 		return
 	}
-	key := strings.ToLower(strings.TrimSuffix(host, "."))
+	key := normalizeDNSHost(host)
+	if key == "" {
+		return
+	}
 	c.mu.Lock()
 	if c.entries != nil {
 		if elem, ok := c.entries[key]; ok {
@@ -172,15 +203,12 @@ func (c *publicHostDNSCache) setTTL(ttl time.Duration) {
 	c.mu.Lock()
 	if ttl <= 0 {
 		c.ttl = 0
-		c.entries = make(map[string]*list.Element)
-		c.lru = list.New()
 	} else {
 		c.ttl = ttl
-		if c.entries == nil {
-			c.entries = make(map[string]*list.Element)
-			c.lru = list.New()
-		}
 	}
+	// Clear existing entries so lowering or disabling TTL takes effect immediately.
+	c.entries = make(map[string]*list.Element)
+	c.lru = list.New()
 	c.mu.Unlock()
 }
 
@@ -200,12 +228,14 @@ type dnsSingleflight struct {
 }
 
 type responseValidator struct {
-	lookup               func(context.Context, string, string) ([]netip.Addr, error)
-	now                  func() time.Time
-	dnsCache             *publicHostDNSCache
-	dnsInflight          *dnsSingleflight
-	hostLookupLimit      time.Duration
-	postReceiptMinBudget time.Duration
+	lookup                         func(context.Context, string, string) ([]netip.Addr, error)
+	now                            func() time.Time
+	dnsCache                       *publicHostDNSCache
+	dnsInflight                    *dnsSingleflight
+	hostLookupLimit                time.Duration
+	bilibiliHostLookupLimit        time.Duration
+	postReceiptBudgetLimit         time.Duration
+	bilibiliPostReceiptBudgetLimit time.Duration
 }
 
 func newResponseValidator() responseValidator {
@@ -224,38 +254,56 @@ func (c *responseValidator) perHostLookupLimit() time.Duration {
 	return defaultValidatorHostLookupLimit
 }
 
+func (c *responseValidator) bilibiliPerHostLookupLimit() time.Duration {
+	if c != nil && c.bilibiliHostLookupLimit > 0 {
+		return c.bilibiliHostLookupLimit
+	}
+	if c != nil && c.hostLookupLimit > 0 {
+		return c.hostLookupLimit
+	}
+	return bilibiliValidatorHostLookupLimit
+}
+
 func (c *responseValidator) postReceiptBudget() time.Duration {
-	if c != nil && c.postReceiptMinBudget > 0 {
-		return c.postReceiptMinBudget
+	if c != nil && c.postReceiptBudgetLimit > 0 {
+		return c.postReceiptBudgetLimit
 	}
-	return validatorPostReceiptMinBudget
+	return validatorPostReceiptBudget
 }
 
-// validationContext derives a bounded post-receipt validation context from parent
-// so slow cross-border delivery that arrives within the wire timeout still receives
-// at least validatorPostReceiptMinBudget for Tokyo DNS verification, while always
-// honoring parent's cancellation or outer deadline.
-func validationContext(parent, wireCtx context.Context) (context.Context, context.CancelFunc) {
-	return validationContextWithMinBudget(parent, wireCtx, validatorPostReceiptMinBudget)
+func (c *responseValidator) bilibiliPostReceiptBudget() time.Duration {
+	if c != nil && c.bilibiliPostReceiptBudgetLimit > 0 {
+		return c.bilibiliPostReceiptBudgetLimit
+	}
+	if c != nil && c.postReceiptBudgetLimit > 0 {
+		return c.postReceiptBudgetLimit
+	}
+	return bilibiliValidatorPostReceiptBudget
 }
 
-func validationContextWithMinBudget(parent, wireCtx context.Context, minBudget time.Duration) (context.Context, context.CancelFunc) {
-	budget := minBudget
+// validationContext derives a strictly bounded post-receipt validation context
+// from parent so a valid late receipt arriving near the wire deadline still gets
+// a bounded Tokyo DNS verification & slow-mirror isolation window, while a fast
+// wire receipt is never allowed to burn the full remaining wire budget on
+// pathological DNS waves. Parent cancellation and tighter parent deadlines are
+// always strictly honored.
+func validationContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return validationContextWithBudget(parent, validatorPostReceiptBudget)
+}
+
+func validationContextWithBudget(parent context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
 	if budget <= 0 {
-		budget = validatorPostReceiptMinBudget
-	}
-	if wireCtx != nil {
-		if dl, ok := wireCtx.Deadline(); ok {
-			if rem := time.Until(dl); rem > budget {
-				budget = rem
-			}
-		}
+		budget = validatorPostReceiptBudget
 	}
 	return context.WithTimeout(parent, budget)
 }
 
-func (c *responseValidator) validationContext(parent, wireCtx context.Context) (context.Context, context.CancelFunc) {
-	return validationContextWithMinBudget(parent, wireCtx, c.postReceiptBudget())
+func (c *responseValidator) validationContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return validationContextWithBudget(parent, c.postReceiptBudget())
+}
+
+func (c *responseValidator) bilibiliValidationContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return validationContextWithBudget(parent, c.bilibiliPostReceiptBudget())
 }
 
 func (c *responseValidator) currentTimeLocked() time.Time {
@@ -343,6 +391,22 @@ func (c *responseValidator) setDNSCacheTTL(ttl time.Duration) {
 	if c == nil {
 		return
 	}
+	if sf := c.dnsInflight; sf != nil {
+		sf.mu.Lock()
+		for host, f := range sf.flights {
+			delete(sf.flights, host)
+			if f != nil && f.cancel != nil {
+				f.cancel()
+			}
+		}
+		if c.dnsCache == nil {
+			c.dnsCache = newPublicHostDNSCache(ttl, maxValidatorDNSCacheEntries)
+		} else {
+			c.dnsCache.setTTL(ttl)
+		}
+		sf.mu.Unlock()
+		return
+	}
 	if c.dnsCache == nil {
 		c.dnsCache = newPublicHostDNSCache(ttl, maxValidatorDNSCacheEntries)
 		return
@@ -411,7 +475,9 @@ func (c *Client) BilibiliEnabled() bool {
 	return c != nil && c.bilibiliEnabled.Load()
 }
 
-// The resolve request and DNS verification of both answers share one deadline.
+// ResolveOriginal uses a two-phase budget bounded by parent: up to clientTimeout
+// (8s) for the Shanghai wire wait plus a capped post-receipt Tokyo DNS validation
+// window (validatorPostReceiptBudget = 2s, ResolveOriginalTotalBudget <= 10s).
 // No credentials, full media bytes or arbitrary fetch target cross this boundary.
 func (c *Client) ResolveOriginal(parent context.Context, videoID string) (rows []unified.Object, err error) {
 	totalStart := time.Now()
@@ -447,8 +513,9 @@ func (c *Client) ResolveOriginal(parent context.Context, videoID string) (rows [
 		reason = fallbackReasonUpstreamEmpty
 		return nil, errUnavailable
 	}
+	cancel()
 	valStart := time.Now()
-	valCtx, valCancel := c.validationContext(parent, ctx)
+	valCtx, valCancel := c.validationContext(parent)
 	defer valCancel()
 	var dnsMeta dnsCheckTelemetry
 	rows, reason, dnsMeta, err = c.validateResponseWithTelemetry(valCtx, videoID, payload)
@@ -458,9 +525,11 @@ func (c *Client) ResolveOriginal(parent context.Context, videoID string) (rows [
 }
 
 // ResolveWork requests all domestic rendition URLs and 4K original candidates
-// for awemeID within WorkTimeout. If the remote endpoint speaks only v1 and
-// rejects the v2 request with HTTP 400, ErrProtocolV1 is returned so the
-// caller can fall back to ResolveOriginal.
+// for awemeID using a two-phase budget bounded by parent: up to WorkTimeout (9s)
+// for the Shanghai wire wait plus a capped post-receipt Tokyo DNS validation
+// window (validatorPostReceiptBudget = 2s, ResolveWorkTotalBudget <= 11s).
+// If the remote endpoint speaks only v1 and rejects the v2 request with HTTP 400,
+// ErrProtocolV1 is returned so the caller can fall back to ResolveOriginal.
 func (c *Client) ResolveWork(parent context.Context, awemeID string) (work *douyin.ShanghaiWork, err error) {
 	totalStart := time.Now()
 	reason := fallbackReasonValidationFailed
@@ -502,8 +571,9 @@ func (c *Client) ResolveWork(parent context.Context, awemeID string) (work *douy
 		reason = fallbackReasonUpstreamEmpty
 		return nil, errUnavailable
 	}
+	cancel()
 	valStart := time.Now()
-	valCtx, valCancel := c.validationContext(parent, ctx)
+	valCtx, valCancel := c.validationContext(parent)
 	defer valCancel()
 	var dnsMeta dnsCheckTelemetry
 	work, reason, dnsMeta, err = c.validateWorkResponseWithTelemetry(valCtx, awemeID, payload)
@@ -513,7 +583,9 @@ func (c *Client) ResolveWork(parent context.Context, awemeID string) (work *douy
 }
 
 // ResolveBilibili requests domestic Bilibili stream observations for (bvid, cid)
-// within BilibiliTimeout and immediately commits a hit outcome on success.
+// using a two-phase budget bounded by parent (BilibiliTimeout = 3s wire wait +
+// capped bilibiliValidatorPostReceiptBudget = 1.3s validation,
+// ResolveBilibiliTotalBudget <= 4.3s) and immediately commits a hit outcome on success.
 func (c *Client) ResolveBilibili(parent context.Context, bvid string, cid int64) (*bilibili.ShanghaiPlay, error) {
 	play, finish, err := c.ResolveBilibiliPending(parent, bvid, cid)
 	if err != nil {
@@ -525,9 +597,11 @@ func (c *Client) ResolveBilibili(parent context.Context, bvid string, cid int64)
 	return play, nil
 }
 
-// ResolveBilibiliPending requests domestic Bilibili stream observations within
-// BilibiliTimeout, deferring hit vs fallback classification until finish(matched)
-// is called so quality-tier mismatches with Japan are counted as fallbacks monotonically.
+// ResolveBilibiliPending requests domestic Bilibili stream observations using a
+// two-phase budget bounded by parent (BilibiliTimeout = 3s wire wait + capped
+// bilibiliValidatorPostReceiptBudget = 1.3s validation, ResolveBilibiliTotalBudget
+// <= 4.3s), deferring hit vs fallback classification until finish(matched) is
+// called so quality-tier mismatches with Japan are counted as fallbacks monotonically.
 func (c *Client) ResolveBilibiliPending(parent context.Context, bvid string, cid int64) (play *bilibili.ShanghaiPlay, finish func(bool), err error) {
 	if !c.BilibiliEnabled() {
 		return nil, nil, errUnavailable
@@ -570,8 +644,9 @@ func (c *Client) ResolveBilibiliPending(parent context.Context, bvid string, cid
 		reason = fallbackReasonUpstreamEmpty
 		return nil, nil, errUnavailable
 	}
+	cancel()
 	valStart := time.Now()
-	valCtx, valCancel := c.validationContext(parent, ctx)
+	valCtx, valCancel := c.bilibiliValidationContext(parent)
 	defer valCancel()
 	var dnsMeta dnsCheckTelemetry
 	play, reason, dnsMeta, err = c.validateBilibiliResponseWithTelemetry(valCtx, bvid, cid, payload)
@@ -1015,8 +1090,8 @@ func (c *responseValidator) validateBilibiliResponseWithTelemetry(ctx context.Co
 		return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, errUnavailable
 	}
 
-	// Phase 2: Bounded concurrent DNS check with per-host 1.5s timeout isolation and short TTL cache.
-	dnsOK, dnsMeta, err := c.checkPublicHostsWithTelemetry(ctx, hosts)
+	// Phase 2: Bounded concurrent DNS check with Bilibili per-host timeout isolation and short TTL cache.
+	dnsOK, dnsMeta, err := c.checkPublicHostsWithLimitAndTelemetry(ctx, hosts, c.bilibiliPerHostLookupLimit())
 	if err != nil {
 		reason := fallbackReasonValidationFailed
 		if dnsMeta.timedOut || errors.Is(err, context.DeadlineExceeded) {
@@ -1124,7 +1199,7 @@ func (c *responseValidator) checkPublicHost(ctx context.Context, host string) (b
 	if err != nil {
 		return false, err
 	}
-	return res[strings.ToLower(strings.TrimSuffix(host, "."))], nil
+	return res[normalizeDNSHost(host)], nil
 }
 
 func (c *responseValidator) checkPublicHosts(ctx context.Context, hosts []string) (map[string]bool, error) {
@@ -1136,24 +1211,47 @@ func (c *responseValidator) lookupHostShared(
 	ctx context.Context,
 	lookupFn func(context.Context, string, string) ([]netip.Addr, error),
 	host string,
+	hostLimit time.Duration,
 ) ([]netip.Addr, error, bool) {
 	if err := ctx.Err(); err != nil {
 		return nil, err, errors.Is(err, context.DeadlineExceeded)
 	}
+	host = normalizeDNSHost(host)
+	if host == "" {
+		return nil, errUnavailable, false
+	}
+	if hostLimit <= 0 {
+		hostLimit = c.perHostLookupLimit()
+	}
 	sf := c.dnsInflight
 	if sf == nil {
-		hostCtx, cancel := context.WithTimeout(ctx, c.perHostLookupLimit())
+		lookupStartedAt := c.currentTime()
+		hostCtx, cancel := context.WithTimeout(ctx, hostLimit)
 		ips, err := lookupFn(hostCtx, "ip", host)
-		hostTimedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(hostCtx.Err(), context.DeadlineExceeded)
+		hostErr := hostCtx.Err()
+		hostTimedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(hostErr, context.DeadlineExceeded)
 		cancel()
-		if ctx.Err() == nil && err == nil && len(ips) > 0 && c.dnsCache != nil {
-			if allPublicIPs(ips) {
-				c.dnsCache.put(host, ips, c.currentTime())
-			} else {
+		if err != nil || len(ips) == 0 {
+			if c.dnsCache != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 				c.dnsCache.evict(host)
 			}
+			return nil, err, hostTimedOut
 		}
-		return ips, err, hostTimedOut
+		if !allPublicIPs(ips) {
+			if c.dnsCache != nil {
+				c.dnsCache.evict(host)
+			}
+			return append([]netip.Addr(nil), ips...), nil, hostTimedOut
+		}
+		if hostErr != nil {
+			// Per-host timeout/cancel expired while lookupFn returned stale public IPs;
+			// fail closed and never cache.
+			return nil, hostErr, hostTimedOut
+		}
+		if c.dnsCache != nil && ctx.Err() == nil {
+			c.dnsCache.put(host, ips, lookupStartedAt)
+		}
+		return append([]netip.Addr(nil), ips...), nil, false
 	}
 
 	sf.mu.Lock()
@@ -1161,8 +1259,9 @@ func (c *responseValidator) lookupHostShared(
 		sf.mu.Unlock()
 		return nil, err, errors.Is(err, context.DeadlineExceeded)
 	}
+	lookupStartedAt := c.currentTimeLocked()
 	if c.dnsCache != nil {
-		if cachedIPs, ok := c.dnsCache.get(host, c.currentTimeLocked()); ok {
+		if cachedIPs, ok := c.dnsCache.get(host, lookupStartedAt); ok {
 			if allPublicIPs(cachedIPs) {
 				sf.mu.Unlock()
 				return cachedIPs, nil, false
@@ -1178,7 +1277,7 @@ func (c *responseValidator) lookupHostShared(
 		f.waiters++
 		sf.mu.Unlock()
 	} else {
-		flightCtx, flightCancel := context.WithTimeout(context.Background(), c.perHostLookupLimit())
+		flightCtx, flightCancel := context.WithTimeout(context.Background(), hostLimit)
 		f = &dnsFlight{
 			done:    make(chan struct{}),
 			cancel:  flightCancel,
@@ -1188,36 +1287,59 @@ func (c *responseValidator) lookupHostShared(
 		sf.mu.Unlock()
 
 		go func() {
-			ips, err := lookupFn(flightCtx, "ip", host)
-			flightErr := flightCtx.Err()
-			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(flightErr, context.DeadlineExceeded)
-			flightCancel()
-
-			sf.mu.Lock()
-			stillActive := sf.flights[host] == f && flightErr == nil
-			if c.dnsCache != nil && err == nil && len(ips) > 0 {
-				if allPublicIPs(ips) {
-					if stillActive {
-						c.dnsCache.put(host, ips, c.currentTimeLocked())
-					}
-				} else {
-					c.dnsCache.evict(host)
+			defer flightCancel()
+			var (
+				ips       []netip.Addr
+				err       error
+				completed bool
+			)
+			defer func() {
+				sf.mu.Lock()
+				stillActive := sf.flights[host] == f
+				if stillActive {
+					delete(sf.flights, host)
 				}
-			}
-			f.ips = append([]netip.Addr(nil), ips...)
-			f.err = err
-			f.timedOut = timedOut
-			if sf.flights[host] == f {
-				delete(sf.flights, host)
-			}
-			close(f.done)
-			sf.mu.Unlock()
+				flightErr := flightCtx.Err()
+				timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(flightErr, context.DeadlineExceeded)
+				if !completed {
+					err = errUnavailable
+					if stillActive && c.dnsCache != nil {
+						c.dnsCache.evict(host)
+					}
+				} else if err != nil || len(ips) == 0 {
+					if stillActive && c.dnsCache != nil && !errors.Is(err, context.Canceled) {
+						c.dnsCache.evict(host)
+					}
+				} else if !allPublicIPs(ips) {
+					// Fail-closed: never cache non-public/mixed IPs; evict any prior cached entry
+					// only if this flight is still authoritative (never let a superseded flight
+					// clobber a newer flight's valid cache, matching fetch.Client & ytengine/gate).
+					if stillActive && c.dnsCache != nil {
+						c.dnsCache.evict(host)
+					}
+				} else if flightErr != nil {
+					// Flight timed out or was canceled while lookupFn returned stale public IPs;
+					// never write stale results into the cache.
+					ips = nil
+					err = flightErr
+					timedOut = timedOut || errors.Is(flightErr, context.DeadlineExceeded)
+				} else if stillActive && c.dnsCache != nil {
+					c.dnsCache.put(host, ips, lookupStartedAt)
+				}
+				f.ips = append([]netip.Addr(nil), ips...)
+				f.err = err
+				f.timedOut = timedOut
+				close(f.done)
+				sf.mu.Unlock()
+			}()
+			ips, err = lookupFn(flightCtx, "ip", host)
+			completed = true
 		}()
 	}
 
 	select {
 	case <-f.done:
-		return f.ips, f.err, f.timedOut
+		return append([]netip.Addr(nil), f.ips...), f.err, f.timedOut
 	case <-ctx.Done():
 		sf.mu.Lock()
 		f.waiters--
@@ -1231,6 +1353,10 @@ func (c *responseValidator) lookupHostShared(
 }
 
 func (c *responseValidator) checkPublicHostsWithTelemetry(ctx context.Context, hosts []string) (map[string]bool, dnsCheckTelemetry, error) {
+	return c.checkPublicHostsWithLimitAndTelemetry(ctx, hosts, c.perHostLookupLimit())
+}
+
+func (c *responseValidator) checkPublicHostsWithLimitAndTelemetry(ctx context.Context, hosts []string, hostLimit time.Duration) (map[string]bool, dnsCheckTelemetry, error) {
 	var meta dnsCheckTelemetry
 	if err := ctx.Err(); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -1241,7 +1367,7 @@ func (c *responseValidator) checkPublicHostsWithTelemetry(ctx context.Context, h
 	unique := make([]string, 0, len(hosts))
 	seen := make(map[string]bool, len(hosts))
 	for _, raw := range hosts {
-		key := strings.ToLower(strings.TrimSuffix(raw, "."))
+		key := normalizeDNSHost(raw)
 		if key == "" || seen[key] {
 			continue
 		}
@@ -1304,7 +1430,7 @@ func (c *responseValidator) checkPublicHostsWithTelemetry(ctx context.Context, h
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			ips, err, hostTimedOut := c.lookupHostShared(ctx, lookupFn, h)
+			ips, err, hostTimedOut := c.lookupHostShared(ctx, lookupFn, h, hostLimit)
 
 			if ctx.Err() != nil {
 				if hostTimedOut || errors.Is(ctx.Err(), context.DeadlineExceeded) {

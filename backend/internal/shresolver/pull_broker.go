@@ -384,6 +384,9 @@ func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, vi
 	}
 }
 
+// ResolveOriginal dispatches a v1 video_id lease using a two-phase budget bounded
+// by parent (clientTimeout = 8s wire wait + capped validatorPostReceiptBudget = 2s
+// Tokyo DNS validation, ResolveOriginalTotalBudget <= 10s).
 func (b *PullBroker) ResolveOriginal(parent context.Context, videoID string) (rows []unified.Object, err error) {
 	totalStart := time.Now()
 	reason := fallbackReasonValidationFailed
@@ -423,8 +426,9 @@ func (b *PullBroker) ResolveOriginal(parent context.Context, videoID string) (ro
 			reason = fallbackReasonWorkerTimeout
 			return nil, err
 		}
+		cancel()
 		valStart := time.Now()
-		valCtx, valCancel := b.validationContext(parent, ctx)
+		valCtx, valCancel := b.validationContext(parent)
 		defer valCancel()
 		var dnsMeta dnsCheckTelemetry
 		rows, reason, dnsMeta, err = b.validateResponseWithTelemetry(valCtx, videoID, data)
@@ -434,6 +438,9 @@ func (b *PullBroker) ResolveOriginal(parent context.Context, videoID string) (ro
 	}
 }
 
+// ResolveWork dispatches a v2 Douyin aweme_id lease using a two-phase budget
+// bounded by parent (WorkTimeout = 9s wire wait + capped validatorPostReceiptBudget
+// = 2s Tokyo DNS validation, ResolveWorkTotalBudget <= 11s).
 func (b *PullBroker) ResolveWork(parent context.Context, awemeID string) (work *douyin.ShanghaiWork, err error) {
 	totalStart := time.Now()
 	reason := fallbackReasonValidationFailed
@@ -473,8 +480,9 @@ func (b *PullBroker) ResolveWork(parent context.Context, awemeID string) (work *
 			reason = fallbackReasonWorkerTimeout
 			return nil, err
 		}
+		cancel()
 		valStart := time.Now()
-		valCtx, valCancel := b.validationContext(parent, ctx)
+		valCtx, valCancel := b.validationContext(parent)
 		defer valCancel()
 		var dnsMeta dnsCheckTelemetry
 		work, reason, dnsMeta, err = b.validateWorkResponseWithTelemetry(valCtx, awemeID, data)
@@ -485,7 +493,9 @@ func (b *PullBroker) ResolveWork(parent context.Context, awemeID string) (work *
 }
 
 // ResolveBilibili requests domestic Bilibili stream observations for (bvid, cid)
-// within BilibiliTimeout and immediately commits a hit outcome on success.
+// using a two-phase budget bounded by parent (BilibiliTimeout = 3s wire wait +
+// capped bilibiliValidatorPostReceiptBudget = 1.3s validation,
+// ResolveBilibiliTotalBudget <= 4.3s) and immediately commits a hit outcome on success.
 func (b *PullBroker) ResolveBilibili(parent context.Context, bvid string, cid int64) (*bilibili.ShanghaiPlay, error) {
 	play, finish, err := b.ResolveBilibiliPending(parent, bvid, cid)
 	if err != nil {
@@ -497,9 +507,11 @@ func (b *PullBroker) ResolveBilibili(parent context.Context, bvid string, cid in
 	return play, nil
 }
 
-// ResolveBilibiliPending requests domestic Bilibili stream observations within
-// BilibiliTimeout, deferring hit vs fallback classification until finish(matched)
-// is called so quality-tier mismatches with Japan are counted as fallbacks monotonically.
+// ResolveBilibiliPending requests domestic Bilibili stream observations using a
+// two-phase budget bounded by parent (BilibiliTimeout = 3s wire wait + capped
+// bilibiliValidatorPostReceiptBudget = 1.3s validation, ResolveBilibiliTotalBudget
+// <= 4.3s), deferring hit vs fallback classification until finish(matched) is
+// called so quality-tier mismatches with Japan are counted as fallbacks monotonically.
 func (b *PullBroker) ResolveBilibiliPending(parent context.Context, bvid string, cid int64) (play *bilibili.ShanghaiPlay, finish func(bool), err error) {
 	if !b.BilibiliEnabled() {
 		return nil, nil, errUnavailable
@@ -542,8 +554,9 @@ func (b *PullBroker) ResolveBilibiliPending(parent context.Context, bvid string,
 			reason = fallbackReasonWorkerTimeout
 			return nil, nil, err
 		}
+		cancel()
 		valStart := time.Now()
-		valCtx, valCancel := b.validationContext(parent, ctx)
+		valCtx, valCancel := b.bilibiliValidationContext(parent)
 		defer valCancel()
 		var dnsMeta dnsCheckTelemetry
 		play, reason, dnsMeta, err = b.validateBilibiliResponseWithTelemetry(valCtx, bvid, cid, data)

@@ -303,16 +303,26 @@ func TestPullBrokerWorkerTimeoutReason(t *testing.T) {
 	if snap.Total.StageLatencyMS.RemoteWait.Count != 1 || snap.Total.StageLatencyMS.RemoteWait.MaxMS < 100 {
 		t.Fatalf("expected remote_wait >= 100ms, got %+v", snap.Total.StageLatencyMS.RemoteWait)
 	}
-	// Verify Wave 1 DNS cache & post-receipt validation decoupling constants while
+	// Verify hardened Shanghai DNS TTL & bounded two-phase validation constants while
 	// preserving upstream wire timeouts (BilibiliTimeout=3s, WorkTimeout=9s) unchanged.
-	if defaultValidatorDNSCacheTTL != 10*time.Minute ||
+	if defaultValidatorDNSCacheTTL != 30*time.Second ||
 		maxValidatorDNSCacheEntries != 512 ||
-		validatorPostReceiptMinBudget != 2200*time.Millisecond ||
-		validatorPostReceiptMinBudget <= defaultValidatorHostLookupLimit ||
+		defaultValidatorHostLookupLimit != 1500*time.Millisecond ||
+		bilibiliValidatorHostLookupLimit != 1000*time.Millisecond ||
+		validatorPostReceiptBudget != 2000*time.Millisecond ||
+		validatorPostReceiptBudget <= defaultValidatorHostLookupLimit ||
+		bilibiliValidatorPostReceiptBudget != 1300*time.Millisecond ||
+		bilibiliValidatorPostReceiptBudget <= bilibiliValidatorHostLookupLimit ||
+		ResolveOriginalTotalBudget != clientTimeout+validatorPostReceiptBudget ||
+		ResolveWorkTotalBudget != WorkTimeout+validatorPostReceiptBudget ||
+		ResolveBilibiliTotalBudget != BilibiliTimeout+bilibiliValidatorPostReceiptBudget ||
 		BilibiliTimeout != 3*time.Second ||
 		WorkTimeout != 9*time.Second {
-		t.Fatalf("Wave 1 Shanghai DNS/timeout boundary violated: TTL=%v cap=%d postVal=%v bili=%v work=%v",
-			defaultValidatorDNSCacheTTL, maxValidatorDNSCacheEntries, validatorPostReceiptMinBudget, BilibiliTimeout, WorkTimeout)
+		t.Fatalf("Shanghai DNS/timeout boundary violated: TTL=%v cap=%d host=%v/%v postVal=%v/%v bili=%v work=%v",
+			defaultValidatorDNSCacheTTL, maxValidatorDNSCacheEntries,
+			defaultValidatorHostLookupLimit, bilibiliValidatorHostLookupLimit,
+			validatorPostReceiptBudget, bilibiliValidatorPostReceiptBudget,
+			BilibiliTimeout, WorkTimeout)
 	}
 }
 
@@ -404,7 +414,7 @@ func TestValidatorDNSSingleflightAndCancellationIsolation(t *testing.T) {
 		t.Fatalf("shared lookupCalls = %d, want 1", got)
 	}
 
-	// 3. Cache retains >256 up to 512 entries over the 10-minute TTL window.
+	// 3. Cache retains >256 up to 512 entries over the 30-second TTL window.
 	lookupCalls.Store(0)
 	c.WithLookupNetIP(func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
 		lookupCalls.Add(1)
@@ -420,22 +430,22 @@ func TestValidatorDNSSingleflightAndCancellationIsolation(t *testing.T) {
 	if got := lookupCalls.Load(); got != 300 {
 		t.Fatalf("initial 300-host calls = %d, want 300", got)
 	}
-	// Advance 9 minutes (< 10m TTL): all 300 hosts must still hit cache (0 new lookups).
-	c.WithClock(func() time.Time { return baseTime.Add(9 * time.Minute) })
+	// Advance 25 seconds (< 30s TTL): all 300 hosts must still hit cache (0 new lookups).
+	c.WithClock(func() time.Time { return baseTime.Add(25 * time.Second) })
 	lookupCalls.Store(0)
 	res300, meta300, err := c.checkPublicHostsWithTelemetry(context.Background(), hosts300)
 	if err != nil || len(res300) != 300 || meta300.cacheHits != 300 || meta300.cacheMisses != 0 {
-		t.Fatalf("9m warm cache check failed: err=%v len=%d meta=%+v", err, len(res300), meta300)
+		t.Fatalf("25s warm cache check failed: err=%v len=%d meta=%+v", err, len(res300), meta300)
 	}
 	if got := lookupCalls.Load(); got != 0 {
-		t.Fatalf("expected 0 lookups within 10m TTL for 300 hosts, got %d", got)
+		t.Fatalf("expected 0 lookups within 30s TTL for 300 hosts, got %d", got)
 	}
 
-	// Advance past 10m TTL: entries must expire and re-query.
-	c.WithClock(func() time.Time { return baseTime.Add(10*time.Minute + time.Second) })
+	// Advance past 30s TTL: entries must expire and re-query.
+	c.WithClock(func() time.Time { return baseTime.Add(defaultValidatorDNSCacheTTL + time.Second) })
 	resExpired, metaExpired, err := c.checkPublicHostsWithTelemetry(context.Background(), hosts300[:2])
 	if err != nil || len(resExpired) != 2 || metaExpired.cacheHits != 0 || metaExpired.cacheMisses != 2 {
-		t.Fatalf("post-10m TTL expiry failed: err=%v len=%d meta=%+v", err, len(resExpired), metaExpired)
+		t.Fatalf("post-30s TTL expiry failed: err=%v len=%d meta=%+v", err, len(resExpired), metaExpired)
 	}
 
 	// 4. All waiters canceling must abort the underlying singleflight lookup promptly.
@@ -538,15 +548,14 @@ func TestValidatorDNSSingleflightAndCancellationIsolation(t *testing.T) {
 }
 
 func TestPullBrokerPostReceiptValidationBudgetDecoupledFromWireTimeout(t *testing.T) {
-	// Verify that when a Shanghai worker replies near the end of BilibiliTimeout (leaving
-	// only ~350ms on the wire context), post-receipt Tokyo DNS validation receives at least
-	// validatorPostReceiptMinBudget (2200ms > 1500ms per-host limit) and succeeds instead of
-	// falsely timing out.
+	// Verify that when a Shanghai worker replies near the end of its wire timeout,
+	// post-receipt Tokyo DNS validation receives a bounded validatorPostReceiptBudget
+	// (2000ms > 1500ms per-host limit) and succeeds instead of falsely timing out,
+	// while fast wire receipts are strictly capped at validatorPostReceiptBudget
+	// rather than expanding to 8.5s.
 	now := time.Now()
 	parent := context.Background()
-	wireCtx, wireCancel := context.WithTimeout(parent, 350*time.Millisecond)
-	defer wireCancel()
-	valCtx, valCancel := validationContext(parent, wireCtx)
+	valCtx, valCancel := validationContext(parent)
 	defer valCancel()
 	dl, ok := valCtx.Deadline()
 	if !ok {
@@ -556,21 +565,21 @@ func TestPullBrokerPostReceiptValidationBudgetDecoupledFromWireTimeout(t *testin
 	if rem <= defaultValidatorHostLookupLimit {
 		t.Fatalf("validation budget = %v, must strictly exceed per-host limit %v for slow-mirror isolation", rem, defaultValidatorHostLookupLimit)
 	}
-	if rem < validatorPostReceiptMinBudget-100*time.Millisecond {
-		t.Fatalf("validation budget = %v, want >= %v even when wireCtx only had 350ms left", rem, validatorPostReceiptMinBudget)
+	if rem < validatorPostReceiptBudget-100*time.Millisecond || rem > validatorPostReceiptBudget+100*time.Millisecond {
+		t.Fatalf("validation budget = %v, want bounded near %v", rem, validatorPostReceiptBudget)
 	}
 
 	// Verify outer parent deadline is strictly honored (never extended beyond parent).
 	shortParent, shortCancel := context.WithTimeout(parent, 200*time.Millisecond)
 	defer shortCancel()
-	valShort, valShortCancel := validationContext(shortParent, wireCtx)
+	valShort, valShortCancel := validationContext(shortParent)
 	defer valShortCancel()
 	dlShort, ok := valShort.Deadline()
 	if !ok || dlShort.After(now.Add(300*time.Millisecond)) {
 		t.Fatalf("validation context must never outlive parent deadline: dl=%v now=%v", dlShort, now)
 	}
 
-	// End-to-end late-receipt slow-mirror isolation: with only 40ms remaining on wireCtx,
+	// End-to-end late-receipt slow-mirror isolation: even after wire timeout is near exhaustion,
 	// 5 fast mirrors + 1 hanging mirror must isolate the 1 slow host at hostLookupLimit (120ms)
 	// BEFORE decoupled valCtx (260ms) expires, preserving all 5 fast mirrors.
 	c, err := NewClient("https://127.0.0.1:19443"+Path, strings.Repeat("e", 32), fetch.New())
@@ -578,7 +587,7 @@ func TestPullBrokerPostReceiptValidationBudgetDecoupledFromWireTimeout(t *testin
 		t.Fatal(err)
 	}
 	c.hostLookupLimit = 120 * time.Millisecond
-	c.postReceiptMinBudget = 260 * time.Millisecond
+	c.postReceiptBudgetLimit = 260 * time.Millisecond
 	c.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
 		if host == "slow-mirror.bilivideo.com" {
 			<-ctx.Done()
@@ -586,9 +595,7 @@ func TestPullBrokerPostReceiptValidationBudgetDecoupledFromWireTimeout(t *testin
 		}
 		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
 	})
-	lateWireCtx, lateWireCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
-	defer lateWireCancel()
-	lateValCtx, lateValCancel := c.validationContext(context.Background(), lateWireCtx)
+	lateValCtx, lateValCancel := c.validationContext(context.Background())
 	defer lateValCancel()
 
 	hosts := []string{
@@ -615,15 +622,15 @@ func TestPullBrokerPostReceiptValidationBudgetDecoupledFromWireTimeout(t *testin
 
 func TestDouyinTailReceiptValidationPreserves4KAndHonorsParentBudget(t *testing.T) {
 	// 1. Douyin v2 ResolveWork tail-end receipt: Shanghai delivers a 2160p 4K Candidate plus
-	//    domestic *.douyinvod.com Renditions with only ~250ms left on wireCtx. One hanging
-	//    rendition mirror must be isolated at defaultValidatorHostLookupLimit (1500ms) within
-	//    validatorPostReceiptMinBudget (2200ms) while preserving the 4K Candidate and all fast mirrors.
+	//    domestic *.douyinvod.com Renditions near wire deadline. One hanging rendition mirror
+	//    must be isolated at defaultValidatorHostLookupLimit (1500ms) within
+	//    validatorPostReceiptBudget (2000ms) while preserving the 4K Candidate and fast mirrors.
 	c, err := NewClient(testEndpoint, wireToken, fetch.New())
 	if err != nil {
 		t.Fatal(err)
 	}
 	c.hostLookupLimit = 120 * time.Millisecond
-	c.postReceiptMinBudget = 260 * time.Millisecond
+	c.postReceiptBudgetLimit = 260 * time.Millisecond
 	c.WithClock(func() time.Time { return time.Unix(wireNow, 0) })
 	c.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
 		if host == "v99-hang.douyinvod.com" {
@@ -654,9 +661,7 @@ func TestDouyinTailReceiptValidationPreserves4KAndHonorsParentBudget(t *testing.
 	}
 
 	parent := context.Background()
-	lateWireCtx, lateWireCancel := context.WithTimeout(parent, 40*time.Millisecond)
-	defer lateWireCancel()
-	valCtx, valCancel := c.validationContext(parent, lateWireCtx)
+	valCtx, valCancel := c.validationContext(parent)
 	defer valCancel()
 
 	work, reason, dnsMeta, err := c.validateWorkResponseWithTelemetry(valCtx, interopAwemeID, workPayload)
@@ -671,8 +676,8 @@ func TestDouyinTailReceiptValidationPreserves4KAndHonorsParentBudget(t *testing.
 	}
 
 	// 2. Outer parent cancellation (e.g., Douyin album/live cancelSh() or tight outer deadline)
-	//    must immediately abort post-receipt validation rather than extending to 2200ms, and
-	//    record canceled (not fallback) on PullBroker.
+	//    must immediately abort post-receipt validation rather than waiting validatorPostReceiptBudget,
+	//    and record canceled (not fallback) on PullBroker.
 	broker, err := NewPullBroker(wireToken)
 	if err != nil {
 		t.Fatal(err)
@@ -690,9 +695,7 @@ func TestDouyinTailReceiptValidationPreserves4KAndHonorsParentBudget(t *testing.
 
 	parentCancelCtx, parentCancel := context.WithCancel(context.Background())
 	defer parentCancel()
-	wireShortCtx, wireShortCancel := context.WithTimeout(parentCancelCtx, 250*time.Millisecond)
-	defer wireShortCancel()
-	valCancelCtx, valCancelFn := validationContext(parentCancelCtx, wireShortCtx)
+	valCancelCtx, valCancelFn := validationContext(parentCancelCtx)
 	defer valCancelFn()
 
 	cancelDone := make(chan error, 1)
@@ -707,7 +710,7 @@ func TestDouyinTailReceiptValidationPreserves4KAndHonorsParentBudget(t *testing.
 		t.Fatalf("expected immediate context.Canceled when parent canceled, got %v", cErr)
 	}
 	if elapsed := time.Since(startCancel); elapsed > 500*time.Millisecond {
-		t.Fatalf("parent cancellation took %v (must abort immediately without waiting 2200ms)", elapsed)
+		t.Fatalf("parent cancellation took %v (must abort immediately without waiting %v)", elapsed, validatorPostReceiptBudget)
 	}
 
 	// 3. Candidate 4K host DNS hang while parent stays alive: falls back cleanly with
@@ -717,7 +720,7 @@ func TestDouyinTailReceiptValidationPreserves4KAndHonorsParentBudget(t *testing.
 		t.Fatal(err)
 	}
 	cHangCand.hostLookupLimit = 120 * time.Millisecond
-	cHangCand.postReceiptMinBudget = 260 * time.Millisecond
+	cHangCand.postReceiptBudgetLimit = 260 * time.Millisecond
 	cHangCand.WithClock(func() time.Time { return time.Unix(wireNow, 0) })
 	cHangCand.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
 		if host == "v26-cold.douyinvod.com" {
@@ -730,9 +733,7 @@ func TestDouyinTailReceiptValidationPreserves4KAndHonorsParentBudget(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	lateV1Wire, lateV1Cancel := context.WithTimeout(parent, 40*time.Millisecond)
-	defer lateV1Cancel()
-	lateV1Val, lateV1ValCancel := cHangCand.validationContext(parent, lateV1Wire)
+	lateV1Val, lateV1ValCancel := cHangCand.validationContext(parent)
 	defer lateV1ValCancel()
 	_, v1Reason, _, v1Err := cHangCand.validateResponseWithTelemetry(lateV1Val, wireVideo, v1Raw)
 	if v1Err == nil || v1Reason != fallbackReasonDNSTimeout || parent.Err() != nil {
