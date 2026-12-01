@@ -1,6 +1,7 @@
 """Tests for M1 single-parse multi-item album/multi-P downloads and standalone attachment downloads."""
 from __future__ import annotations
 
+import copy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -494,6 +495,98 @@ class MultiItemAndAttachmentDownloadTests(unittest.TestCase):
             })
             self.assertFalse(dl_mcp_all["result"]["isError"], msg=dl_mcp_all)
             self.assertEqual(dl_mcp_all["result"]["structuredContent"]["ok_count"], 9)
+
+    def test_audio_attachment_delivery_kind_contract_consistency_file_vs_hls(self) -> None:
+        """G3-V4-01: inspect/digest must only claim download_attachment for delivery.kind=='file'."""
+        # 1. Schema-valid background_audio with delivery.kind='hls' (silent video only):
+        #    inspect MUST mark discovery_only (actionable=False, no download_args), matching downloader rejection.
+        hls_only_env = {
+            "schema_version": "1.0",
+            "code": "OK",
+            "data": {
+                "platform": "instagram",
+                "content_id": "ig-hls-att-only",
+                "title": "HLS Audio Attachment Sample",
+                "source_url": "https://www.instagram.com/p/ig-hls-att-only/",
+                "default_item_id": "video-1",
+                "items": [{
+                    "id": "video-1",
+                    "index": 1,
+                    "type": "video",
+                    "state": "ready",
+                    "variants": [{
+                        "id": "v-720-silent",
+                        "label": "720p (video only)",
+                        "metadata": {"extension": "mp4", "mime_type": "video/mp4", "width": 720, "height": 1280, "has_audio": False},
+                        "delivery": {"kind": "file", "sources": [{"id": "s-v", "url": f"{self.api_base}/cdn/ig_silent_720.mp4", "access": "direct"}]},
+                    }],
+                    "default": {"variant_id": "v-720-silent", "source_id": "s-v", "url": f"{self.api_base}/cdn/ig_silent_720.mp4", "access": "direct"},
+                }],
+                "attachments": [{
+                    "id": "att-hls-bgm",
+                    "role": "background_audio",
+                    "title": "HLS Audio Stream",
+                    "resource": {
+                        "id": "res-hls-bgm",
+                        "role": "audio",
+                        "metadata": {"extension": "m3u8", "mime_type": "application/vnd.apple.mpegurl", "audio_bitrate_bps": 64000},
+                        "delivery": {
+                            "kind": "hls",
+                            "sources": [{"id": "s-hls", "url": f"{self.api_base}/cdn/bgm.m3u8", "access": "direct"}],
+                        },
+                    },
+                }],
+            },
+        }
+        hls_digest = api_client.build_media_digest(hls_only_env)
+        hls_asr = hls_digest["items"][0]["asr_audio_candidate"]
+        self.assertEqual(hls_asr["source"], "audio_attachment")
+        self.assertEqual(hls_asr["consumption_mode"], "discovery_only")
+        self.assertFalse(hls_asr["actionable_via_download_tool"])
+        self.assertEqual(hls_asr["delivery_kind"], "hls")
+        self.assertNotIn("download_args", hls_asr)
+        self.assertTrue(any("unsupported delivery kind 'hls'" in hint for hint in hls_digest.get("next_actions", [])))
+        with self.assertRaises(downloader.DownloadError) as ctx:
+            downloader._select_attachment(hls_only_env["data"], "att-hls-bgm")
+        self.assertEqual(ctx.exception.code, "UNSUPPORTED_ATTACHMENT")
+
+        # 2. Audible progressive video + HLS background_audio -> related_audio_attachment stays discovery_only
+        prog_with_hls_att = copy.deepcopy(hls_only_env)
+        prog_with_hls_att["data"]["items"][0]["variants"][0]["metadata"]["has_audio"] = True
+        prog_digest = api_client.build_media_digest(prog_with_hls_att)
+        rel_att = prog_digest["items"][0]["asr_audio_candidate"]["related_audio_attachment"]
+        self.assertEqual(rel_att["attachment_id"], "att-hls-bgm")
+        self.assertEqual(rel_att["consumption_mode"], "discovery_only")
+        self.assertFalse(rel_att["actionable_via_download_tool"])
+        self.assertNotIn("download_args", rel_att)
+
+        # 3. Mixed lower-bitrate HLS + higher-bitrate direct 'file' attachment:
+        #    inspect MUST prefer the directly downloadable 'file' attachment and mark it actionable.
+        mixed_env = copy.deepcopy(hls_only_env)
+        mixed_env["data"]["attachments"].append({
+            "id": "att-file-bgm",
+            "role": "background_audio",
+            "title": "Direct File Audio",
+            "resource": {
+                "id": "res-file-bgm",
+                "role": "audio",
+                "metadata": {"extension": "m4a", "mime_type": "audio/mp4", "audio_codec": "mp4a.40.5", "audio_bitrate_bps": 128000},
+                "delivery": {
+                    "kind": "file",
+                    "sources": [{"id": "s-file", "url": f"{self.api_base}/cdn/ig_audio_track", "access": "direct"}],
+                },
+            },
+        })
+        mixed_digest = api_client.build_media_digest(mixed_env)
+        mixed_asr = mixed_digest["items"][0]["asr_audio_candidate"]
+        self.assertEqual(mixed_asr["source"], "audio_attachment")
+        self.assertEqual(mixed_asr["attachment_id"], "att-file-bgm")
+        self.assertEqual(mixed_asr["delivery_kind"], "file")
+        self.assertEqual(mixed_asr["consumption_mode"], "download_attachment")
+        self.assertTrue(mixed_asr["actionable_via_download_tool"])
+        self.assertEqual(mixed_asr["download_args"], {"item_id": "video-1", "attachment_id": "att-file-bgm"})
+        selected = downloader._select_attachment(mixed_env["data"], "att-file-bgm")
+        self.assertEqual(selected["id"], "att-file-bgm")
 
 
 if __name__ == "__main__":
