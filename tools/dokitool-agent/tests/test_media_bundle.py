@@ -1,0 +1,411 @@
+"""Offline & local-ffmpeg regression tests for optional client-side media_bundle (SE-2)."""
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+AGENT_DIR = Path(__file__).resolve().parents[1]
+if str(AGENT_DIR) not in sys.path:
+    sys.path.insert(0, str(AGENT_DIR))
+
+import api_client  # type: ignore
+import media_bundle  # type: ignore
+import security  # type: ignore
+import subtitles as sub_mod  # type: ignore
+
+
+class _FakeStreamResp:
+    def __init__(self, status: int, headers: dict[str, str], body: bytes) -> None:
+        self.status = status
+        self.headers = dict(headers)
+        self._buf = io.BytesIO(body)
+
+    def read(self, amt: int = -1) -> bytes:
+        return self._buf.read(amt)
+
+    def close(self) -> None:
+        self._buf.close()
+
+
+class _FakeFetcher:
+    """In-memory SafeHTTPFetcher double exercising real DokiToolClient + download_media + subtitles."""
+
+    def __init__(self, responses: dict[str, tuple[int, dict[str, str], bytes]]) -> None:
+        self._responses = responses
+        self.calls: list[tuple[str, str]] = []
+        self.no_proxy = False
+        self.timeout = 30.0
+
+    def _lookup(self, url: str) -> tuple[int, dict[str, str], bytes]:
+        for key, val in self._responses.items():
+            if url == key or url.startswith(key):
+                return val
+        raise security.HTTPStatusError(404, url, {}, b"not found")
+
+    def open_url(self, url: str, *, headers=None, **kwargs):
+        self.calls.append(("OPEN", url))
+        status, hdrs, body = self._lookup(url)
+        return _FakeStreamResp(status, hdrs, body), url
+
+    def fetch_bytes(self, url: str, *, max_bytes: int, headers=None, **kwargs):
+        self.calls.append(("FETCH", url))
+        status, hdrs, body = self._lookup(url)
+        return security.FetchResponse(status=status, url=url, headers=hdrs, body=body)
+
+    def download_to_file(self, url: str, dest_part_path: Path, output_dir: Path, *, max_bytes=None, headers=None, **kwargs):
+        self.calls.append(("DOWNLOAD", url))
+        status, hdrs, body = self._lookup(url)
+        dest_part_path.write_bytes(body)
+        return len(body), hdrs, url
+
+    def close(self) -> None:
+        return None
+
+
+def _ffmpeg_available() -> bool:
+    return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+
+class MediaBundleUnitTests(unittest.TestCase):
+    def test_select_compact_analysis_variant_prefers_576p_or_720p_over_4k(self) -> None:
+        item = {
+            "id": "dy-1",
+            "type": "video",
+            "variants": [
+                {
+                    "id": "v-4k",
+                    "state": "ready",
+                    "metadata": {"width": 3840, "height": 2160, "has_audio": True},
+                    "delivery": {"kind": "file", "sources": [{"url": "https://cdn.example/4k.mp4", "size_bytes": 394_000_000}]},
+                },
+                {
+                    "id": "v-720p-silent",
+                    "state": "ready",
+                    "metadata": {"width": 1280, "height": 720, "has_audio": False},
+                    "delivery": {"kind": "file", "sources": [{"url": "https://cdn.example/720s.mp4", "size_bytes": 4_000_000}]},
+                },
+                {
+                    "id": "v-576p",
+                    "state": "ready",
+                    "metadata": {"width": 1024, "height": 576, "has_audio": True},
+                    "delivery": {"kind": "file", "sources": [{"url": "https://cdn.example/576.mp4", "size_bytes": 6_500_000}]},
+                },
+                {
+                    "id": "v-720p",
+                    "state": "ready",
+                    "metadata": {"width": 1280, "height": 720, "has_audio": True},
+                    "delivery": {"kind": "file", "sources": [{"url": "https://cdn.example/720.mp4", "size_bytes": 15_000_000}]},
+                },
+            ],
+        }
+        self.assertEqual(media_bundle.select_compact_analysis_variant(item), "v-576p")
+
+    def test_stratify_scene_timestamps_covers_full_timeline_not_only_prefix(self) -> None:
+        # 40 rapid cuts across an 80s video (25 of them in the first 30s!)
+        raw = [i * 1.1 for i in range(25)] + [34.0, 41.5, 48.0, 55.2, 62.5, 71.8, 76.2]
+        chosen = media_bundle.stratify_scene_timestamps(
+            raw, duration_sec=80.0, max_frames=12, min_gap_sec=1.5
+        )
+        self.assertLessEqual(len(chosen), 12)
+        self.assertEqual(chosen[0], 0.0)
+        self.assertGreaterEqual(chosen[-1], 70.0, f"Expected full-timeline coverage, got {chosen}")
+        for a, b in zip(chosen, chosen[1:]):
+            self.assertGreaterEqual(b - a, 1.5 - 1e-9)
+
+    def test_cli_forbids_argv_token_and_requires_allow_write(self) -> None:
+        self.assertEqual(media_bundle.main(["https://example.com/v/1", "--token", "secret", "--output-dir", "/tmp"]), 2)
+        with tempfile.TemporaryDirectory() as td:
+            rc = media_bundle.main(["https://example.com/v/1", "--output-dir", td])
+            self.assertEqual(rc, 1)
+
+    def test_degradation_when_ffmpeg_disabled_or_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "dummy.mp4"
+            p.write_bytes(b"0000ftypisom")
+            disabled = media_bundle.extract_stratified_scene_keyframes(
+                p, Path(td) / "kf1", allow_ffmpeg=False, ffmpeg_bin="/usr/bin/ffmpeg"
+            )
+            self.assertEqual(disabled["status"], "skipped_disabled")
+            missing = media_bundle.extract_stratified_scene_keyframes(
+                p, Path(td) / "kf2", allow_ffmpeg=True, ffmpeg_bin=None
+            )
+            self.assertEqual(missing["status"], "skipped_missing_ffmpeg")
+            desc_missing = media_bundle.probe_media_descriptor(p, allow_ffmpeg=True, ffprobe_bin=None)
+            self.assertEqual(desc_missing["status"], "unavailable_missing_ffprobe")
+            asr_missing = media_bundle.export_asr_ready_audio(
+                p, Path(td) / "asr.wav", allow_ffmpeg=True, ffmpeg_bin=None, ffprobe_bin=None
+            )
+            self.assertEqual(asr_missing["status"], "skipped_missing_ffmpeg")
+            self.assertFalse(asr_missing["asr_executed"])
+
+    def test_manifest_sanitization_rejects_signed_cdn_urls(self) -> None:
+        with self.assertRaises(security.SecurityError):
+            media_bundle._assert_manifest_sanitized(
+                {"leak": "https://cdn.example/v.mp4?auth_key=12345&sign=abcdef"}
+            )
+
+    @unittest.skipUnless(_ffmpeg_available(), "ffmpeg/ffprobe not installed")
+    def test_end_to_end_multiscene_subtitled_bundle_single_parse_and_redacted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            synth_mp4 = root / "source_tutorial.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-nostdin", "-y",
+                    "-f", "lavfi", "-i", "color=c=0x1e3a8a:s=640x360:d=3:r=24",
+                    "-f", "lavfi", "-i", "testsrc2=s=640x360:d=3:r=24",
+                    "-f", "lavfi", "-i", "color=c=0xf59e0b:s=640x360:d=3:r=24",
+                    "-f", "lavfi", "-i", "smptebars=s=640x360:d=3:r=24",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=12",
+                    "-filter_complex", "[0:v][1:v][2:v][3:v]concat=n=4:v=1:a=0[v]",
+                    "-map", "[v]", "-map", "4:a",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                    str(synth_mp4),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=30.0,
+            )
+            vtt = "\n".join([
+                "WEBVTT", "",
+                "00:00:00.000 --> 00:00:02.800", "Slide 1: Unified contract.", "",
+                "00:00:03.000 --> 00:00:05.800", "Slide 2: Extension bridge.", "",
+                "00:00:06.000 --> 00:00:08.800", "Slide 3: OPFS muxing.", "",
+                "00:00:09.000 --> 00:00:11.800", "Slide 4: Multimodal bundle.", "",
+            ])
+            fake_env = {
+                "schema_version": "1.0",
+                "code": "OK",
+                "data": {
+                    "platform": "douyin",
+                    "content_id": "se2_demo_001",
+                    "title": "SE2 Multi-Scene Tutorial",
+                    "description": "Tutorial caption preserved in bundle manifest.",
+                    "source_url": "https://www.douyin.com/video/se2_demo_001?xsec_token=SECRET_SHOULD_REDACT",
+                    "published_at": "2026-12-01T00:00:00Z",
+                    "default_item_id": "item-1",
+                    "items": [
+                        {
+                            "id": "item-1",
+                            "index": 1,
+                            "type": "video",
+                            "state": "ready",
+                            "duration_ms": 12000,
+                            "default": {
+                                "variant_id": "v-4k",
+                                "source_id": "s-4k",
+                                "url": "https://cdn.example/4k.mp4?sign=SECRET_SIG",
+                            },
+                            "variants": [
+                                {
+                                    "id": "v-4k",
+                                    "label": "2160p",
+                                    "state": "ready",
+                                    "metadata": {"width": 3840, "height": 2160, "extension": "mp4", "has_audio": True, "evidence": "upstream"},
+                                    "delivery": {"kind": "file", "sources": [{"id": "s-4k", "url": "https://cdn.example/4k.mp4?sign=SECRET_SIG", "size_bytes": 300_000_000}]},
+                                },
+                                {
+                                    "id": "v-540p",
+                                    "label": "540p",
+                                    "state": "ready",
+                                    "metadata": {"width": 960, "height": 540, "extension": "mp4", "has_audio": True, "evidence": "upstream"},
+                                    "delivery": {"kind": "file", "sources": [{"id": "s-540", "url": "https://cdn.example/540p.mp4?sign=SECRET_SIG", "size_bytes": 4_000_000}]},
+                                },
+                            ],
+                        }
+                    ],
+                    "attachments": [
+                        {
+                            "id": "sub-en",
+                            "role": "subtitle",
+                            "language": "en",
+                            "title": "English",
+                            "track_kind": "manual",
+                            "resource": {
+                                "metadata": {"mime_type": "text/vtt", "extension": "vtt"},
+                                "delivery": {
+                                    "kind": "file",
+                                    "sources": [{"id": "sub-s1", "url": "https://cdn.example/en.vtt?sign=SECRET_SUB"}],
+                                },
+                            },
+                        }
+                    ],
+                },
+            }
+
+            mp4_bytes = synth_mp4.read_bytes()
+            fetcher = _FakeFetcher({
+                "https://snap.dokitool.com/api/parse": (
+                    200,
+                    {"content-type": "application/json"},
+                    json.dumps(fake_env).encode("utf-8"),
+                ),
+                "https://cdn.example/540p.mp4": (
+                    200,
+                    {"content-type": "video/mp4", "content-length": str(len(mp4_bytes))},
+                    mp4_bytes,
+                ),
+                "https://cdn.example/en.vtt": (
+                    200,
+                    {"content-type": "text/vtt"},
+                    vtt.encode("utf-8"),
+                ),
+            })
+            client = api_client.DokiToolClient(api_base="https://snap.dokitool.com", fetcher=fetcher)
+
+            out_root = root / "out"
+            res = media_bundle.build_multimodal_bundle(
+                client,
+                "https://www.douyin.com/video/se2_demo_001",
+                out_root,
+                allow_write=True,
+                allow_ffmpeg=True,
+                prepare_asr_audio=True,
+            )
+
+            parse_calls = [c for c in fetcher.calls if "/api/parse" in c[1]]
+            self.assertEqual(len(parse_calls), 1, f"Bundle must reuse a single /api/parse call, got {parse_calls}")
+            dl_calls = [c for c in fetcher.calls if "540p.mp4" in c[1]]
+            self.assertGreaterEqual(len(dl_calls), 1, f"Compact <=720p variant must be downloaded instead of 4K: {fetcher.calls}")
+            self.assertFalse(any("4k.mp4" in c[1] for c in fetcher.calls), "4K variant should not be downloaded")
+
+            manifest_path = Path(res["manifest_path"])
+            self.assertTrue(manifest_path.is_file())
+            manifest_raw = manifest_path.read_text("utf-8")
+            self.assertNotIn("SECRET_SIG", manifest_raw)
+            self.assertNotIn("SECRET_SUB", manifest_raw)
+            self.assertNotIn("SECRET_SHOULD_REDACT", manifest_raw)
+
+            m = res["manifest"]
+            self.assertFalse(m["honesty"]["semantic_video_understanding_executed"])
+            self.assertFalse(m["honesty"]["asr_transcription_executed"])
+            self.assertEqual(m["media"]["selected_variant_id"], "v-540p")
+            self.assertEqual(m["subtitles"]["count"], 1)
+            self.assertEqual(m["keyframes"]["status"], "extracted")
+            self.assertEqual(m["keyframes"]["kept_frames"], 4)
+            self.assertEqual([f["timestamp_ms"] for f in m["keyframes"]["frames"]], [0, 3000, 6000, 9000])
+            self.assertEqual(sum(1 for f in m["keyframes"]["frames"] if f.get("subtitle_excerpt")), 4)
+            self.assertEqual(m["asr_audio"]["status"], "ready_for_downstream_asr_not_executed")
+            self.assertEqual(m["asr_audio"]["descriptor"]["audio"]["sample_rate"], 16000)
+            self.assertEqual(m["asr_audio"]["descriptor"]["audio"]["channels"], 1)
+
+            # No-clobber check when overwrite=False
+            with self.assertRaises(media_bundle.DownloadError):
+                media_bundle.build_multimodal_bundle(
+                    client,
+                    "https://www.douyin.com/video/se2_demo_001",
+                    out_root,
+                    allow_write=True,
+                    allow_ffmpeg=False,
+                    overwrite=False,
+                )
+
+            # Overwrite check: plant a stale keyframe file and verify overwrite cleans it
+            stale_kf = Path(res["bundle_dir"]) / "keyframes" / "kf_999_999000ms.jpg"
+            stale_kf.write_bytes(b"stale")
+            res2 = media_bundle.build_multimodal_bundle(
+                client,
+                "https://www.douyin.com/video/se2_demo_001",
+                out_root,
+                allow_write=True,
+                allow_ffmpeg=True,
+                overwrite=True,
+                max_keyframes=2,
+            )
+            self.assertFalse(stale_kf.exists(), "Stale keyframes must be removed on overwrite")
+            self.assertEqual(res2["manifest"]["keyframes"]["kept_frames"], 2)
+
+    @unittest.skipUnless(_ffmpeg_available(), "ffmpeg/ffprobe not installed")
+    def test_static_single_scene_video_keeps_opening_frame(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            static_mp4 = root / "static.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-nostdin", "-y",
+                    "-f", "lavfi", "-i", "color=c=0x111827:s=320x240:d=4:r=12",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    str(static_mp4),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=20.0,
+            )
+            kf = media_bundle.extract_stratified_scene_keyframes(
+                static_mp4,
+                root / "kf",
+                allow_ffmpeg=True,
+                ffmpeg_bin=shutil.which("ffmpeg"),
+                duration_sec=4.0,
+            )
+            self.assertEqual(kf["status"], "extracted")
+            self.assertEqual(kf["kept_frames"], 1)
+            self.assertEqual(kf["frames"][0]["timestamp_ms"], 0)
+
+    def test_non_video_image_item_skips_keyframes_and_asr_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_jpg = b"\xff\xd8\xff\xe0" + b"\x00" * 64 + b"\xff\xd9"
+            fake_env = {
+                "schema_version": "1.0",
+                "code": "OK",
+                "data": {
+                    "platform": "xiaohongshu",
+                    "content_id": "img_note_001",
+                    "title": "Image Note",
+                    "source_url": "https://www.xiaohongshu.com/explore/img_note_001",
+                    "default_item_id": "img-1",
+                    "items": [
+                        {
+                            "id": "img-1",
+                            "index": 1,
+                            "type": "image",
+                            "state": "ready",
+                            "default": {"variant_id": "orig", "source_id": "s1", "url": "https://cdn.example/p1.jpg?sign=SECRET_IMG"},
+                            "variants": [
+                                {
+                                    "id": "orig",
+                                    "label": "原图",
+                                    "state": "ready",
+                                    "metadata": {"width": 1080, "height": 1440, "extension": "jpg", "mime_type": "image/jpeg", "evidence": "upstream"},
+                                    "delivery": {"kind": "file", "sources": [{"id": "s1", "url": "https://cdn.example/p1.jpg?sign=SECRET_IMG"}]},
+                                }
+                            ],
+                        }
+                    ],
+                },
+            }
+            fetcher = _FakeFetcher({
+                "https://snap.dokitool.com/api/parse": (200, {"content-type": "application/json"}, json.dumps(fake_env).encode("utf-8")),
+                "https://cdn.example/p1.jpg": (200, {"content-type": "image/jpeg"}, fake_jpg),
+            })
+            client = api_client.DokiToolClient(api_base="https://snap.dokitool.com", fetcher=fetcher)
+            res = media_bundle.build_multimodal_bundle(
+                client,
+                "https://www.xiaohongshu.com/explore/img_note_001",
+                root / "out",
+                allow_write=True,
+                allow_ffmpeg=False,
+                prepare_asr_audio=True,
+            )
+            m = res["manifest"]
+            self.assertEqual(m["keyframes"]["status"], "skipped_non_video")
+            self.assertEqual(m["asr_audio"]["status"], "skipped_no_audio")
+            self.assertNotIn("SECRET_IMG", Path(res["manifest_path"]).read_text("utf-8"))
+
+    def test_cli_main_constructs_client_with_no_proxy_and_fails_cleanly_on_allow_write(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rc = media_bundle.main(["https://www.douyin.com/video/1", "--output-dir", td, "--no-proxy"])
+            self.assertEqual(rc, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
