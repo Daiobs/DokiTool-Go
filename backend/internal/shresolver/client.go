@@ -1311,8 +1311,10 @@ func (c *responseValidator) lookupHostShared(
 						c.dnsCache.evict(host)
 					}
 				} else if !allPublicIPs(ips) {
-					// Fail-closed: never cache non-public/mixed IPs and evict any prior cached entry.
-					if c.dnsCache != nil {
+					// Fail-closed: never cache non-public/mixed IPs; evict any prior cached entry
+					// only if this flight is still authoritative (never let a superseded flight
+					// clobber a newer flight's valid cache, matching fetch.Client & ytengine/gate).
+					if stillActive && c.dnsCache != nil {
 						c.dnsCache.evict(host)
 					}
 				} else if flightErr != nil {

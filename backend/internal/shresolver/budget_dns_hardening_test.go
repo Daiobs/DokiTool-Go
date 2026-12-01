@@ -509,6 +509,80 @@ func TestMid8DNSCacheSecurityBoundariesAndRaces(t *testing.T) {
 		}
 	})
 
+	t.Run("stale_canceled_non_public_does_not_evict_newer_flight_and_active_non_public_evicts", func(t *testing.T) {
+		c, err := NewClient(testEndpoint, wireToken, fetch.New())
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+		c.WithClock(func() time.Time { return base })
+
+		f1Started := make(chan struct{}, 1)
+		f1Release := make(chan struct{})
+		var callCount atomic.Int32
+		c.WithLookupNetIP(func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+			n := callCount.Add(1)
+			if n == 1 {
+				f1Started <- struct{}{}
+				<-f1Release
+				// Superseded canceled Flight 1 wakes up late and returns a non-public IP.
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+			}
+			// Newer authoritative Flight 2 observes a valid public IP.
+			return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+		})
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		err1Ch := make(chan error, 1)
+		go func() {
+			_, _, e := c.checkPublicHostsWithTelemetry(ctx1, []string{"rebind-order.bilivideo.com"})
+			err1Ch <- e
+		}()
+		<-f1Started
+		c.dnsInflight.mu.Lock()
+		f1 := c.dnsInflight.flights["rebind-order.bilivideo.com"]
+		c.dnsInflight.mu.Unlock()
+		if f1 == nil {
+			t.Fatal("expected active flight 1")
+		}
+		cancel1()
+		if err1 := <-err1Ch; !errors.Is(err1, context.Canceled) {
+			t.Fatalf("expected context.Canceled for flight 1 waiter, got %v", err1)
+		}
+
+		// Flight 2 populates valid public cache entry.
+		res2, meta2, err := c.checkPublicHostsWithTelemetry(context.Background(), []string{"rebind-order.bilivideo.com"})
+		if err != nil || !res2["rebind-order.bilivideo.com"] || meta2.cacheMisses != 1 {
+			t.Fatalf("flight 2 failed: err=%v res=%+v meta=%+v", err, res2, meta2)
+		}
+
+		// Release superseded Flight 1 returning non-public IP; wait deterministically on f1.done.
+		close(f1Release)
+		<-f1.done
+
+		// Detached Flight 1 must NOT clobber Flight 2's newer authoritative cache entry.
+		res3, meta3, err := c.checkPublicHostsWithTelemetry(context.Background(), []string{"rebind-order.bilivideo.com"})
+		if err != nil || !res3["rebind-order.bilivideo.com"] || meta3.cacheHits != 1 || meta3.cacheMisses != 0 {
+			t.Fatalf("superseded canceled non-public flight clobbered newer valid cache: err=%v res=%+v meta=%+v", err, res3, meta3)
+		}
+
+		// Active (stillActive == true) flight returning a non-public/mixed IP MUST fail closed
+		// and immediately evict any prior cached entry.
+		cActive, _ := NewClient(testEndpoint, wireToken, fetch.New())
+		cActive.WithClock(func() time.Time { return base })
+		cActive.WithLookupNetIP(func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+			cActive.dnsCache.put("active-priv.bilivideo.com", []netip.Addr{netip.MustParseAddr("1.1.1.1")}, base)
+			return []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("10.0.0.1")}, nil
+		})
+		resPriv, _, err := cActive.checkPublicHostsWithTelemetry(context.Background(), []string{"active-priv.bilivideo.com"})
+		if err != nil || resPriv["active-priv.bilivideo.com"] {
+			t.Fatalf("expected active mixed/private IP host to be rejected: err=%v res=%+v", err, resPriv)
+		}
+		if _, ok := cActive.dnsCache.get("active-priv.bilivideo.com", base); ok {
+			t.Fatal("active non-public IP lookup failed to evict stale cache entry")
+		}
+	})
+
 	t.Run("non_singleflight_fallback_rejects_and_never_caches_stale_timeout_ip", func(t *testing.T) {
 		v := newResponseValidator()
 		v.dnsInflight = nil // Exercise sf == nil fallback explicitly.
