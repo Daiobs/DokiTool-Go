@@ -4,6 +4,19 @@ All notable user-facing and operational changes to **DokiTool** are documented i
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) starting from the unified `v0.1.0` formal release baseline. Pre-`0.1.0` migration and engineering history is archived in [docs/HISTORY.md](docs/HISTORY.md).
 
+## [0.1.1] - 2026-12-01
+
+Unified `0.1.1` maintenance and capability release across the Go backend, Web SPA (`dokitool-web`), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
+
+### Highlights
+- **Multi-Surface UX & Error Guidance (`#106`)**: Unified structured `errorGuidance` and warning banners (including `DRM_MAYBE_PROTECTED`) across Web, Chrome MV3 Side Panel, and Agent CLI/MCP; added Agent split-mux (`video_track` + `audio_track`) support, Monitor/Patrol UX polish, and `ytengine` capability improvements.
+- **Runtime Throughput & Cold-Load Performance (`#107`)**: Accelerated Go API hot paths, parallelized probes, added `fetch.Client` & `ytengine` DNS singleflight (`30s` TTL) and pooled keep-alive transport (`MaxResponseHeaderBytes` policy parity + accurate wire header accounting), optimized Web/MV3 cold-load chunk splitting (`84.3 KiB` initial JS <= `100 KiB` budget) and 50-item batch checklist responsiveness, and added Agent HTTP keep-alive connection pooling.
+- **Security & Concurrency Hardening (`#107`, `#108`, `#109`)**:
+  - **Shanghai Resolver (`shresolver`, Tokyo-side only)**: Strictly bounded two-phase post-receipt validation budgets (`ResolveOriginalTotalBudget=10s`, `ResolveWorkTotalBudget=11s`, `ResolveBilibiliTotalBudget=4.3s` with `1.0s`/`1.3s` Bilibili window) eliminating unbounded fast-receipt DNS stalls while preserving Douyin 4K and Bilibili DURL/DASH/CID late-receipt slow-mirror isolation; lowered `defaultValidatorDNSCacheTTL` from `10m` to `30s` with atomic `stillActive`-guarded singleflight/fallback fail-closed hardening.
+  - **Platforms & CI**: Hardened Pinterest/TikTok integer/status bounds and `ytengine` empty-`vcodec` HLS audio classification; switched CI pinned Deno downloads to pre-write SHA-256 verification and expanded `gateway-isolation.yml` path coverage.
+  - **Chrome MV3 Extension & Agent**: Hardened MV3 internal `MessageSender` validation to fail-closed (preserving zero `content_scripts`, zero Cookie, and frozen `hostWhitelist.ts`); hardened Agent `O_EXCL`/`O_NOFOLLOW` no-clobber writes, comprehensive Bearer token redaction, explicit `DOKITOOL_OWNER_TOKEN` fallback notice, Bilibili Referer matching, `#EXT-X-SESSION-KEY` fail-closed rejection, and `fetch_bytes` truncation checks.
+- **Operations & Compatibility**: Zero changes to the Shanghai pull-worker execution plane (`server.go` / `pull_worker.go` / `cmd/shanghai-resolver/` `0 diff`; `shanghai_node_upgrade: "advisory"`, default `SKIP`), Caddy config, Patrol units, or `yt-dlp`/`deno` runtime pins.
+
 ## [0.1.0] - 2026-11-29
 
 First formal `Latest` GitHub Release establishing a unified `0.1.0` product version across the repository release tag, Web SPA (`dokitool-web`), Chrome MV3 Extension, and `tools/dokitool-agent` CLI & Stdio MCP server (while keeping the Unified Media HTTP API wire contract strictly at `schema_version: "1.0"` and preserving the Chrome MV3 extension ID `ihamkldlkdibleacagiejklpfofapkpo`).
