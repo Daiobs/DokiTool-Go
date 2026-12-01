@@ -1509,8 +1509,27 @@ func longEdge(f Format) int64 {
 	return h
 }
 
+func parseResolutionShortEdge(raw string) int64 {
+	parts := strings.Split(strings.ToLower(strings.TrimSpace(raw)), "x")
+	if len(parts) != 2 {
+		return 0
+	}
+	w, err1 := strconv.ParseInt(parts[0], 10, 64)
+	h, err2 := strconv.ParseInt(parts[1], 10, 64)
+	if err1 != nil || err2 != nil || w <= 0 || h <= 0 {
+		return 0
+	}
+	if h < w {
+		return h
+	}
+	return w
+}
+
 func qualityLabel(f Format, suffix string) string {
 	edge := shortEdge(f)
+	if edge <= 0 {
+		edge = parseResolutionShortEdge(f.Resolution)
+	}
 	base := ""
 	if edge > 0 {
 		base = strconv.FormatInt(edge, 10) + "p"

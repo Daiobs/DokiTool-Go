@@ -1211,6 +1211,15 @@ class CliEntrypointTests(unittest.TestCase):
                 self.assertIn('本地配置漂移', comment_body)
                 self.assertIn(expected_fragment, comment_body)
 
+    def test_deno_workflows_verify_sha256_before_writing_without_unzip(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        for rel in ('.github/workflows/release-build.yml', '.github/workflows/upstream-canary.yml'):
+            text = (repo_root / rel).read_text(encoding='utf-8')
+            self.assertNotIn('unzip ', text, f'{rel} must not unpack unverified deno.zip with unzip')
+            self.assertIn('zipfile.ZipFile', text, f'{rel} must inspect Deno zip safely with zipfile')
+            self.assertIn('actual_sha != expected_sha', text, f'{rel} must verify SHA-256 before writing binary')
+            self.assertIn('sha256sum --check --strict', text, f'{rel} must retain sha256sum pin check line')
+
 
 if __name__ == '__main__':
     unittest.main()

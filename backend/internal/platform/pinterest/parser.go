@@ -101,7 +101,7 @@ func (p *Parser) Parse(ctx context.Context, input string, now int64) (unified.Ob
 	switch {
 	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone:
 		return unified.ContractError("CONTENT_UNAVAILABLE", "该 Pinterest 作品不存在或不可访问", false), nil
-	case resp.StatusCode == http.StatusForbidden:
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		return unified.ContractError("UPSTREAM_BLOCKED", "Pinterest 暂时拒绝访问，请稍后重试", true), nil
 	case resp.StatusCode == http.StatusTooManyRequests:
 		return unified.ContractError("RATE_LIMITED", "Pinterest 请求过于频繁，请稍后重试", true), nil
@@ -113,7 +113,7 @@ func (p *Parser) Parse(ctx context.Context, input string, now int64) (unified.Ob
 	if err := json.Unmarshal(resp.Body, &env); err != nil {
 		return unified.ContractError("UPSTREAM_INVALID_RESPONSE", "Pinterest 响应解析失败，请稍后重试", true), nil
 	}
-	if env.ResourceResponse.Status != "success" || env.ResourceResponse.Data == nil {
+	if !strings.EqualFold(strings.TrimSpace(env.ResourceResponse.Status), "success") || env.ResourceResponse.Data == nil {
 		return classifyPinResourceFailure(env), nil
 	}
 
@@ -126,7 +126,8 @@ func classifyPinResourceFailure(env pinResourceEnvelope) unified.Object {
 	httpStatus := rr.HTTPStatus
 	errMsg := ""
 	if rr.Error != nil {
-		if httpStatus < http.StatusBadRequest && rr.Error.HTTPStatus > 0 {
+		if (httpStatus < http.StatusBadRequest && rr.Error.HTTPStatus > 0) ||
+			(httpStatus == http.StatusBadRequest && rr.Error.HTTPStatus > http.StatusBadRequest) {
 			httpStatus = rr.Error.HTTPStatus
 		}
 		errMsg = rr.Error.Message

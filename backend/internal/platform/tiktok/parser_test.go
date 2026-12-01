@@ -3,6 +3,7 @@ package tiktok
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -602,6 +603,74 @@ func TestParseWAFAndUnavailableAndShortlinks(t *testing.T) {
 		tooOldHex := fmt.Sprintf("https://v16.tiktokcdn.com/0123456789abcdef0123456789abcdef/%08x/video/tos/old.mp4", now-2*86400)
 		if got := parseTikTokURLExpiry(tooOldHex, now); got != "" {
 			t.Errorf("hex older than now-86400 should be ignored, got %q", got)
+		}
+	})
+
+	t.Run("ServerParseSanitizesExtremeNumericOverflowInputs", func(t *testing.T) {
+		// Overflow-safe pixelArea even if called directly without pre-sanitization.
+		if got := (videoTierCandidate{width: math.MaxInt64 / 2, height: 4}).pixelArea(); got != math.MaxInt64 {
+			t.Fatalf("pixelArea overflow must saturate to MaxInt64, got %d", got)
+		}
+
+		// Construct hydration HTML with extreme Duration (would overflow Duration*1000 to negative),
+		// huge Width/Height (would overflow width*height), and year>9999 CreateTime (would fail RFC3339).
+		extremeHTML := fmt.Sprintf(`<html><body><script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">{
+			"__DEFAULT_SCOPE__": {
+				"webapp.video-detail": {
+					"statusCode": 0,
+					"itemInfo": {
+						"itemStruct": {
+							"id": "7345678901234567899",
+							"desc": "Extreme numeric bounds test",
+							"createTime": "999999999999",
+							"video": {
+								"width": %d,
+								"height": 4,
+								"duration": %d,
+								"bitrate": 999999999999999,
+								"bitrateInfo": [{
+									"GearName": "extreme",
+									"Bitrate": 999999999999999,
+									"CodecType": "h264",
+									"PlayAddr": {
+										"Width": %d,
+										"Height": 4,
+										"DataSize": 999999999999999,
+										"UrlList": ["https://www.tiktok.com/aweme/v1/play/?video_id=v_extreme"]
+									}
+								}]
+							}
+						}
+					}
+				}
+			}
+		}</script></body></html>`, math.MaxInt64/2, math.MaxInt64/10, math.MaxInt64/2)
+
+		exec := &stubExecutor{
+			fn: func(_ context.Context, _ fetch.Request, policy fetch.Policy) (fetch.Response, error) {
+				if policy.Purpose == "tiktok-page" {
+					return fetch.Response{StatusCode: 200, Body: []byte(extremeHTML)}, nil
+				}
+				return fetch.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": []string{"https://v16-web-newkey.tiktokcdn.com/video/tos/useast2a/ok.mp4"}},
+				}, nil
+			},
+		}
+		p := New(exec)
+		out, err := p.Parse(context.Background(), "https://www.tiktok.com/@i/video/7345678901234567899", now)
+		if err != nil {
+			t.Fatalf("Parse failed: %v", err)
+		}
+		if unified.Str(out["code"]) != "OK" {
+			t.Fatalf("expected OK envelope after sanitizing extreme numeric bounds, got %+v", out)
+		}
+		if err := unified.ValidateEnvelopeAt(out, now); err != nil {
+			t.Fatalf("sanitized Parse envelope must pass Unified-v1 validation: %v", err)
+		}
+		data := unified.Map(out["data"])
+		if _, hasPublished := data["published_at"]; hasPublished {
+			t.Fatalf("implausible CreateTime year>9999 must be cleared, got published_at=%v", data["published_at"])
 		}
 	})
 }

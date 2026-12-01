@@ -8,7 +8,7 @@ import (
 )
 
 func isHLSVideo(f Format) bool {
-	if isNoCodec(f.VCodec) {
+	if isNoCodec(f.VCodec) || isHLSAudioOnly(f) {
 		return false
 	}
 	proto := strings.ToLower(strings.TrimSpace(f.Protocol))
@@ -30,11 +30,22 @@ func isAudioFileExtension(raw string) bool {
 }
 
 func isHLSAudioOnly(f Format) bool {
-	if !isNoCodec(f.VCodec) || isNoCodec(f.ACodec) {
+	if isNoCodec(f.ACodec) {
 		return false
 	}
 	hasAudioCodec := cleanCodec(f.ACodec) != ""
-	if !hasAudioCodec && !isAudioFileExtension(f.Ext) {
+	hasAudioExt := isAudioFileExtension(f.Ext)
+	if isNoCodec(f.VCodec) {
+		if !hasAudioCodec && !hasAudioExt {
+			return false
+		}
+	} else if cleanCodec(f.VCodec) == "" {
+		// Some extractors (e.g. audio-only HLS streams) omit vcodec ("") instead of "none".
+		// Treat as audio-only only when the container ext is unambiguously audio and no video dimensions exist.
+		if !hasAudioExt || derefInt(f.Width) > 0 || derefInt(f.Height) > 0 || parseResolutionShortEdge(f.Resolution) > 0 {
+			return false
+		}
+	} else {
 		return false
 	}
 	proto := strings.ToLower(strings.TrimSpace(f.Protocol))
