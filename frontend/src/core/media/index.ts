@@ -1,4 +1,5 @@
 export * from "./cdnTransportHints";
+export * from "./errorGuidance";
 export * from "./extensionRoutes";
 export * from "./muxSpec";
 export * from "./variantDefaultUpgrade";

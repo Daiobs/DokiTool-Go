@@ -190,6 +190,9 @@ export function useVideoParser(options: {
 
   const inputUrl = shallowRef(""),
     parseError = shallowRef(""),
+    parseErrorCode = shallowRef(""),
+    parseErrorStatus = shallowRef<number | undefined>(undefined),
+    parseErrorRetryAfter = shallowRef<number | undefined>(undefined),
     parseStatusText = shallowRef(""),
     currentPlatform = shallowRef("all"),
     platformMismatchDetected = shallowRef(false),
@@ -225,6 +228,9 @@ export function useVideoParser(options: {
     active = null;
     parseButton.reset();
     parseError.value = "";
+    parseErrorCode.value = "";
+    parseErrorStatus.value = undefined;
+    parseErrorRetryAfter.value = undefined;
     parseStatusText.value = "";
     platformMismatchDetected.value = false;
     extensionErrorAction.value = "";
@@ -253,13 +259,19 @@ export function useVideoParser(options: {
             `${apiConfig.parseUrl}?schema_version=1.0&platform=${encodeURIComponent(currentPlatform.value)}&url=${encodeURIComponent(url)}`,
             signal,
           );
-    const [payload, { validateMediaEnvelope }, { withTbvideoItems }] =
-      await Promise.all([
-        payloadPromise,
-        import("../utils/mediaContract"),
-        import("../services/tbvideo"),
-      ]);
-    return withTbvideoItems(validateMediaEnvelope(payload));
+    const [
+      payload,
+      { validateMediaEnvelope, withEnvelopeWarnings },
+      { withTbvideoItems },
+    ] = await Promise.all([
+      payloadPromise,
+      import("../utils/mediaContract"),
+      import("../services/tbvideo"),
+    ]);
+    return withEnvelopeWarnings(
+      withTbvideoItems(validateMediaEnvelope(payload)),
+      payload,
+    );
   }
 
   async function parseYouTubeWithHelper(
@@ -285,6 +297,9 @@ export function useVideoParser(options: {
       },
       setResult: (media) => videoStore.setResult(media),
       setError: (msg, duration) => {
+        if (!parseErrorCode.value && /验证|登录|login/i.test(msg)) {
+          parseErrorCode.value = "LOGIN_REQUIRED";
+        }
         parseError.value = msg;
         showToast(msg, "error", duration);
       },
@@ -318,6 +333,16 @@ export function useVideoParser(options: {
       },
       setResult: (media) => videoStore.setResult(media),
       setError: (msg, duration) => {
+        if (!parseErrorCode.value) {
+          if (
+            extensionErrorAction.value ||
+            /服务端访问受限|服务端直连访问受限|access is currently restricted/i.test(msg)
+          ) {
+            parseErrorCode.value = "UPSTREAM_BLOCKED";
+          } else if (/验证|登录|login/i.test(msg)) {
+            parseErrorCode.value = "LOGIN_REQUIRED";
+          }
+        }
         parseError.value = msg;
         showToast(msg, "error", duration);
       },
@@ -344,6 +369,8 @@ export function useVideoParser(options: {
     } catch {
       invalidate();
       parseError.value = "请输入有效分享链接";
+      parseErrorCode.value = "INVALID_INPUT";
+      parseErrorStatus.value = 400;
       return;
     }
     if (url !== inputUrl.value) inputUrl.value = url;
@@ -356,6 +383,9 @@ export function useVideoParser(options: {
     active = controller;
     videoStore.clearResult();
     parseError.value = "";
+    parseErrorCode.value = "";
+    parseErrorStatus.value = undefined;
+    parseErrorRetryAfter.value = undefined;
     parseStatusText.value = "";
     platformMismatchDetected.value = false;
     extensionErrorAction.value = "";
@@ -368,6 +398,8 @@ export function useVideoParser(options: {
         if (detected && detected !== currentPlatform.value) {
           invalidate();
           parseError.value = mismatchMsg;
+          parseErrorCode.value = "PLATFORM_MISMATCH";
+          parseErrorStatus.value = 400;
           platformMismatchDetected.value = true;
           showToast(mismatchMsg, "error");
           return;
@@ -397,12 +429,30 @@ export function useVideoParser(options: {
     } catch (error) {
       if (run !== generation || controller.signal.aborted) return;
       const rawMsg = error instanceof Error ? error.message : "解析失败";
+      const errRec = error as
+        | (Error & {
+            code?: string;
+            status?: number;
+            retry_after_seconds?: number;
+          })
+        | null;
       const isMismatch =
         currentPlatform.value !== "all" &&
         ((error instanceof HttpStatusError &&
           error.code === "PLATFORM_MISMATCH") ||
           /对应平台|平台不匹配|platform mismatch/i.test(rawMsg));
       platformMismatchDetected.value = isMismatch;
+      parseErrorCode.value = isMismatch
+        ? "PLATFORM_MISMATCH"
+        : typeof errRec?.code === "string"
+          ? errRec.code
+          : "";
+      parseErrorStatus.value =
+        typeof errRec?.status === "number" ? errRec.status : undefined;
+      parseErrorRetryAfter.value =
+        typeof errRec?.retry_after_seconds === "number"
+          ? errRec.retry_after_seconds
+          : undefined;
       parseError.value =
         isMismatch && (isEn || !rawMsg.includes("所有平台"))
           ? mismatchMsg
@@ -448,19 +498,23 @@ export function useVideoParser(options: {
       if (readyItem(item)) return item;
       throw new Error("条目缺少解析入口");
     }
+    const startVersion = videoStore.resultVersion;
     const url = rawResolveUrl
       ? resolveApiUrl(rawResolveUrl)
       : resolveRefreshApiUrl(rawRefreshUrl);
-    const [rawPayload, { validateMediaEnvelope }, { withTbvideoItems }] =
-      await Promise.all([
-        withRateLimitRetry(
-          () => fetchJSON(url, signal),
-          signal,
-          options?.onRateLimitWait,
-        ),
-        import("../utils/mediaContract"),
-        import("../services/tbvideo"),
-      ]);
+    const [
+      rawPayload,
+      { validateMediaEnvelope, extractEnvelopeWarnings },
+      { withTbvideoItems },
+    ] = await Promise.all([
+      withRateLimitRetry(
+        () => fetchJSON(url, signal),
+        signal,
+        options?.onRateLimitWait,
+      ),
+      import("../utils/mediaContract"),
+      import("../services/tbvideo"),
+    ]);
     const data = withTbvideoItems(validateMediaEnvelope(rawPayload));
     const exactMatch = data.items.find((candidate) => candidate.id === item.id);
     const resolved =
@@ -471,11 +525,18 @@ export function useVideoParser(options: {
         ? { ...data.items[0], id: item.id }
         : undefined);
     if (!resolved) throw new Error("解析响应缺少所请求条目");
+    const resolvedWarnings = extractEnvelopeWarnings(rawPayload, data);
+    if (resolvedWarnings.length) {
+      videoStore.mergeWarnings?.(resolvedWarnings, startVersion);
+    }
     return resolved;
   }
   return {
     inputUrl,
     parseError,
+    parseErrorCode,
+    parseErrorStatus,
+    parseErrorRetryAfter,
     parseStatusText,
     currentPlatform,
     platformMismatchDetected,

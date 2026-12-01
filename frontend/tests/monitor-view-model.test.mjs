@@ -221,7 +221,7 @@ test("pool saturation & extreme high-load queueing severity classification", () 
   assert.equal(slotBacklog.queueTone, "danger");
   assert.equal(slotBacklog.overallTone, "danger");
 
-  // Timeout/full counters force danger even when current queue drained
+  // Recovered idle/low-load pool with historical timeout/full downgrades to warn (never critical danger)
   const pastTimeouts = vm.classifyPoolQueueSeverity({
     active: 1,
     limit: 8,
@@ -230,8 +230,24 @@ test("pool saturation & extreme high-load queueing severity classification", () 
     timeout: 2,
     full: 0,
   });
-  assert.equal(pastTimeouts.queueTone, "danger");
-  assert.equal(pastTimeouts.overallTone, "danger");
+  assert.equal(pastTimeouts.liveTone, "normal");
+  assert.equal(pastTimeouts.historicalPressure, true);
+  assert.equal(pastTimeouts.queueTone, "warn");
+  assert.equal(pastTimeouts.overallTone, "warn");
+
+  // Active queueing combined with historical timeout/full escalates back to danger
+  const activeWithTimeouts = vm.classifyPoolQueueSeverity({
+    active: 4,
+    limit: 8,
+    queued: 2,
+    queueLimit: 32,
+    timeout: 2,
+    full: 0,
+  });
+  assert.equal(activeWithTimeouts.liveTone, "warn");
+  assert.equal(activeWithTimeouts.historicalPressure, true);
+  assert.equal(activeWithTimeouts.queueTone, "danger");
+  assert.equal(activeWithTimeouts.overallTone, "danger");
 
   // Full snapshot under extreme high load across admission + ytdlp + compartments
   const overloaded = makeBaseSnapshot({
@@ -352,6 +368,53 @@ test("Shanghai/Tokyo dual-node offline degradation vs single-node degradation vs
   assert.equal(dualOffline.level, "critical");
   assert.equal(dualOffline.alerts[0].code, "DUAL_NODE_DEGRADED");
   assert.match(dualOffline.summaryText, /上海与主节点同时异常/);
+
+  // 5. Recovery scenario: past pool timeouts + past Shanghai queue_timeouts with current active=0/queued=0 & 99.5% hit rate
+  //    MUST NOT report "水位告急", "高危告警", or shanghaiNodeStatus="degraded", while keeping real history visible.
+  const recoveredSnap = makeBaseSnapshot({
+    admission: {
+      fast: { active: 0, queued: 0, concurrency_limit: 16, queue_limit: 64, waited: 2, granted: 500, timeout: 2, full: 0, canceled: 0, wait_ms_total: 120, wait_ms_max: 80 },
+      slow: { active: 0, queued: 0, concurrency_limit: 8, queue_limit: 32, waited: 0, granted: 200, timeout: 0, full: 0, canceled: 0, wait_ms_total: 0, wait_ms_max: 0 },
+      generic_slow: { active: 0, queued: 0, concurrency_limit: 4, queue_limit: 16, waited: 0, granted: 40, timeout: 0, full: 0, canceled: 0, wait_ms_total: 0, wait_ms_max: 0 },
+      owner: { active: 0, queued: 0, concurrency_limit: 10, queue_limit: 20, waited: 0, granted: 100, timeout: 0, full: 0, canceled: 0, wait_ms_total: 0, wait_ms_max: 0 },
+    },
+    shanghai: {
+      mode: "pull",
+      waiting_workers: 2,
+      queued_tasks: 0,
+      pending_tasks: 0,
+      total: { hits: 199, fallbacks: 1, queue_timeouts: 1 },
+      by_platform: { douyin: { hits: 120, fallbacks: 1 }, bilibili: { hits: 79, fallbacks: 0 } },
+    },
+  });
+  const recovered = vm.evaluateMonitorHealthAndAlerts(recoveredSnap);
+  assert.equal(recovered.level, "degraded", "recovered historical events must not escalate to critical");
+  assert.equal(recovered.shanghaiNodeStatus, "online", "recovered Shanghai with 99.5% hit rate and 0 queued must report online");
+  const poolHist = recovered.alerts.find((a) => a.code === "POOL_FAST_HISTORY_WARN");
+  assert.ok(poolHist, "must retain historical pool timeout warning");
+  assert.equal(poolHist.severity, "warn");
+  assert.match(poolHist.title, /当前空闲/);
+  assert.doesNotMatch(poolHist.title, /水位告急/);
+  assert.equal(recovered.alerts.some((a) => a.code === "SHANGHAI_NODE_DEGRADED"), false);
+  const shHist = recovered.alerts.find((a) => a.code === "SHANGHAI_QUEUE_TIMEOUT_HISTORY");
+  assert.ok(shHist, "must retain historical Shanghai queue timeout visibility");
+  assert.equal(shHist.severity, "warn");
+  assert.match(shHist.title, /当前在线空闲/);
+
+  // 6. Zero-traffic Shanghai standby explicitly indicates lack of traffic evidence
+  const standbySh = vm.summarizeShanghaiNodeHealth(
+    makeBaseSnapshot({
+      shanghai: {
+        mode: "pull",
+        waiting_workers: 2,
+        queued_tasks: 0,
+        pending_tasks: 0,
+        total: { hits: 0, fallbacks: 0, queue_timeouts: 0 },
+      },
+    }),
+  );
+  assert.equal(standbySh.status, "online");
+  assert.match(standbySh.summaryText, /本次启动尚无流量/);
 });
 
 test("trend chart normalization, KPI derivations, runtime switches & platform sorting", () => {

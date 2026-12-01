@@ -1,0 +1,433 @@
+{
+  "schema_version": "1.0",
+  "description": "Phase 5 shared cross-language golden fixture enforcing semantic parity across Web SPA, Chrome MV3 Extension, and Agent CLI/MCP.",
+  "error_guidance_cases": [
+    { "code": "UNAUTHORIZED", "status": 401, "retryable": false, "expected_category": "auth_error", "expected_retry": false },
+    { "code": "INVALID_INPUT", "status": 401, "retryable": false, "expected_category": "auth_error", "expected_retry": false },
+    { "code": "RATE_LIMITED", "status": 429, "retryable": true, "retry_after_seconds": 15, "expected_category": "rate_limited", "expected_retry": true },
+    { "code": "UPSTREAM_BLOCKED", "status": 403, "retryable": false, "expected_category": "upstream_blocked", "expected_retry": false },
+    { "code": "LOGIN_REQUIRED", "status": 403, "retryable": false, "expected_category": "upstream_blocked", "expected_retry": false },
+    { "code": "UPSTREAM_TIMEOUT", "status": 504, "retryable": true, "expected_category": "timeout_or_network", "expected_retry": true },
+    { "code": "NETWORK_ERROR", "status": 0, "retryable": true, "expected_category": "timeout_or_network", "expected_retry": true },
+    { "code": "CONTENT_UNAVAILABLE", "status": 404, "retryable": false, "expected_category": "content_unavailable", "expected_retry": false },
+    { "code": "NO_MEDIA", "status": 404, "retryable": false, "expected_category": "content_unavailable", "expected_retry": false },
+    { "code": "SERVICE_NOT_CONFIGURED", "status": 503, "retryable": false, "expected_category": "service_unavailable", "expected_retry": false },
+    { "code": "UPSTREAM_UNAVAILABLE", "status": 503, "retryable": true, "expected_category": "service_unavailable", "expected_retry": true },
+    { "code": "INVALID_INPUT", "status": 400, "retryable": false, "expected_category": "invalid_input", "expected_retry": false },
+    { "code": "UNSUPPORTED_PLATFORM", "status": 400, "retryable": false, "expected_category": "invalid_input", "expected_retry": false },
+    { "code": "INTERNAL_ERROR", "status": 500, "retryable": false, "expected_category": "unknown", "expected_retry": false }
+  ],
+  "youtube_multilang_split": {
+    "schema_version": "1.0",
+    "code": "OK",
+    "data": {
+      "platform": "youtube",
+      "content_id": "ytPhase5Demo",
+      "title": "Multilingual Split Video Demo",
+      "source_url": "https://www.youtube.com/watch?v=ytPhase5Demo",
+      "default_item_id": "video-1",
+      "items": [
+        {
+          "id": "video-1",
+          "type": "video",
+          "state": "ready",
+          "title": "Multilingual Split Video Demo",
+          "duration_ms": 120000,
+          "default": {
+            "variant_id": "v-360p-mp4",
+            "source_id": "src-360p",
+            "url": "https://cdn.example.test/yt/360p.mp4",
+            "access": "direct"
+          },
+          "variants": [
+            {
+              "id": "v-2160p-webm",
+              "label": "2160p60 (4K · 无音频)",
+              "state": "ready",
+              "metadata": {
+                "width": 3840,
+                "height": 2160,
+                "fps": 60,
+                "has_audio": false,
+                "video_codec": "vp9",
+                "extension": "webm",
+                "container": "webm",
+                "mime_type": "video/webm",
+                "bitrate_bps": 18000000
+              },
+              "delivery": {
+                "kind": "file",
+                "sources": [
+                  {
+                    "id": "src-2160p",
+                    "url": "https://cdn.example.test/yt/2160p.webm",
+                    "access": "direct",
+                    "size_bytes": 120000000
+                  }
+                ]
+              }
+            },
+            {
+              "id": "v-1080p-mp4",
+              "label": "1080p (无音频)",
+              "state": "ready",
+              "metadata": {
+                "width": 1920,
+                "height": 1080,
+                "fps": 30,
+                "has_audio": false,
+                "video_codec": "avc1.640028",
+                "extension": "mp4",
+                "container": "mp4",
+                "mime_type": "video/mp4",
+                "bitrate_bps": 4200000
+              },
+              "delivery": {
+                "kind": "file",
+                "sources": [
+                  {
+                    "id": "src-1080p",
+                    "url": "https://cdn.example.test/yt/1080p.mp4",
+                    "access": "direct",
+                    "size_bytes": 42000000
+                  }
+                ]
+              }
+            },
+            {
+              "id": "v-360p-mp4",
+              "label": "360p (含音频)",
+              "state": "ready",
+              "metadata": {
+                "width": 640,
+                "height": 360,
+                "fps": 30,
+                "has_audio": true,
+                "video_codec": "avc1.42001E",
+                "audio_codec": "mp4a.40.2",
+                "extension": "mp4",
+                "container": "mp4",
+                "mime_type": "video/mp4",
+                "bitrate_bps": 800000
+              },
+              "delivery": {
+                "kind": "file",
+                "sources": [
+                  {
+                    "id": "src-360p",
+                    "url": "https://cdn.example.test/yt/360p.mp4",
+                    "access": "direct",
+                    "size_bytes": 8000000
+                  }
+                ]
+              }
+            },
+            {
+              "id": "a-es-dub-256",
+              "label": "音频 · 256 kbps M4A · es-419 配音",
+              "state": "ready",
+              "metadata": {
+                "has_audio": true,
+                "audio_codec": "mp4a.40.2",
+                "extension": "m4a",
+                "container": "m4a",
+                "mime_type": "audio/mp4",
+                "bitrate_bps": 256000,
+                "audio_language": "es-419",
+                "audio_language_role": "alternate",
+                "evidence": "upstream"
+              },
+              "delivery": {
+                "kind": "file",
+                "sources": [
+                  {
+                    "id": "src-a-es",
+                    "url": "https://cdn.example.test/yt/audio_es_dub.m4a",
+                    "access": "direct",
+                    "size_bytes": 3840000
+                  }
+                ]
+              }
+            },
+            {
+              "id": "a-ja-main-128",
+              "label": "音频 · 128 kbps M4A · ja 原声",
+              "state": "ready",
+              "metadata": {
+                "has_audio": true,
+                "audio_codec": "mp4a.40.2",
+                "extension": "m4a",
+                "container": "m4a",
+                "mime_type": "audio/mp4",
+                "bitrate_bps": 128000,
+                "audio_language": "ja",
+                "audio_language_role": "main",
+                "evidence": "upstream"
+              },
+              "delivery": {
+                "kind": "file",
+                "sources": [
+                  {
+                    "id": "src-a-ja",
+                    "url": "https://cdn.example.test/yt/audio_ja_main.m4a",
+                    "access": "direct",
+                    "size_bytes": 1920000
+                  }
+                ]
+              }
+            },
+            {
+              "id": "a-ja-opus-160",
+              "label": "音频 · 160 kbps WebM · ja 原声",
+              "state": "ready",
+              "metadata": {
+                "has_audio": true,
+                "audio_codec": "opus",
+                "extension": "webm",
+                "container": "webm",
+                "mime_type": "audio/webm",
+                "bitrate_bps": 160000,
+                "audio_language": "ja",
+                "audio_language_role": "main",
+                "evidence": "upstream"
+              },
+              "delivery": {
+                "kind": "file",
+                "sources": [
+                  {
+                    "id": "src-a-opus",
+                    "url": "https://cdn.example.test/yt/audio_ja_main.webm",
+                    "access": "direct",
+                    "size_bytes": 2400000
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "attachments": [
+        {
+          "id": "att-bg-audio",
+          "role": "background_audio",
+          "language": "ja",
+          "title": "Original BGM",
+          "resource": {
+            "id": "res-bg-audio",
+            "role": "audio",
+            "metadata": {
+              "extension": "m4a",
+              "mime_type": "audio/mp4",
+              "bitrate_bps": 128000,
+              "audio_language": "ja",
+              "audio_language_role": "main",
+              "evidence": "upstream"
+            },
+            "delivery": {
+              "kind": "file",
+              "sources": [
+                {
+                  "id": "src-bg",
+                  "url": "https://cdn.example.test/yt/bg.m4a",
+                  "access": "direct"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "expected": {
+      "default_variant_id": "v-360p-mp4",
+      "preferred_mp4_companion_audio_id": "a-ja-main-128",
+      "preferred_webm_companion_audio_id": "a-ja-opus-160",
+      "best_with_ffmpeg_variant_id": "v-2160p-webm"
+    }
+  },
+  "dailymotion_hls_no_default": {
+    "schema_version": "1.0",
+    "code": "OK",
+    "data": {
+      "platform": "dailymotion",
+      "content_id": "dmPhase5Demo",
+      "title": "HLS Only Demo",
+      "source_url": "https://www.dailymotion.com/video/dmPhase5Demo",
+      "default_item_id": "video-1",
+      "items": [
+        {
+          "id": "video-1",
+          "type": "video",
+          "state": "ready",
+          "title": "HLS Only Demo",
+          "default": null,
+          "default_unavailable_reason": "processing_required",
+          "variants": [
+            {
+              "id": "hls-1080p",
+              "label": "1080p HLS",
+              "state": "ready",
+              "metadata": {
+                "width": 1920,
+                "height": 1080,
+                "has_audio": true,
+                "extension": "m3u8",
+                "mime_type": "application/vnd.apple.mpegurl"
+              },
+              "delivery": {
+                "kind": "hls",
+                "scope": "single",
+                "sources": [
+                  {
+                    "id": "src-hls",
+                    "url": "https://cdn.example.test/dm/1080p.m3u8",
+                    "access": "direct"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "attachments": []
+    },
+    "expected": {
+      "recommended_default_variant_id": "hls-1080p",
+      "selection_reason": "hls_fallback",
+      "agent_mode": "hls_builtin_or_ffmpeg"
+    }
+  },
+  "referer_and_relay_item": {
+    "schema_version": "1.0",
+    "code": "OK",
+    "data": {
+      "platform": "bilibili",
+      "content_id": "BV1Phase5Demo",
+      "title": "Referer & Relay Capability Demo",
+      "source_url": "https://www.bilibili.com/video/BV1Phase5Demo",
+      "default_item_id": "video-1",
+      "items": [
+        {
+          "id": "video-1",
+          "type": "video",
+          "state": "ready",
+          "title": "Referer & Relay Capability Demo",
+          "default": {
+            "variant_id": "v-referer-mp4",
+            "source_id": "src-ref",
+            "url": "https://cdn.example.test/bili/ref.mp4",
+            "access": "direct"
+          },
+          "variants": [
+            {
+              "id": "v-referer-mp4",
+              "label": "720p MP4",
+              "state": "ready",
+              "metadata": {
+                "width": 1280,
+                "height": 720,
+                "has_audio": true,
+                "extension": "mp4",
+                "mime_type": "video/mp4"
+              },
+              "delivery": {
+                "kind": "file",
+                "sources": [
+                  {
+                    "id": "src-ref",
+                    "url": "https://cdn.example.test/bili/ref.mp4",
+                    "access": "direct",
+                    "browser_fetch": "blocked",
+                    "size_bytes": 15000000
+                  }
+                ]
+              }
+            },
+            {
+              "id": "v-relay-only",
+              "label": "1080p Relay",
+              "state": "ready",
+              "metadata": {
+                "width": 1920,
+                "height": 1080,
+                "has_audio": true,
+                "extension": "mp4",
+                "mime_type": "video/mp4"
+              },
+              "delivery": {
+                "kind": "file",
+                "sources": [
+                  {
+                    "id": "src-relay",
+                    "url": "/api/relay/bili/1080p.mp4",
+                    "access": "relay"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "attachments": []
+    }
+  },
+  "drm_maybe_protected": {
+    "schema_version": "1.0",
+    "code": "OK",
+    "data": {
+      "platform": "vimeo",
+      "content_id": "drmMaybe999000",
+      "title": "Protected Stream Candidate Demo",
+      "source_url": "https://vimeo.com/999000111",
+      "generated_at": "2026-12-01T00:00:00Z",
+      "default_item_id": "video-drm-maybe",
+      "items": [
+        {
+          "id": "video-drm-maybe",
+          "type": "video",
+          "index": 1,
+          "state": "ready",
+          "title": "Protected Stream Candidate Demo",
+          "default": {
+            "variant_id": "v-720p-maybe-drm",
+            "source_id": "src-drm-1",
+            "url": "https://cdn.example.test/vimeo/maybe-drm-720p.mp4",
+            "access": "direct"
+          },
+          "variants": [
+            {
+              "id": "v-720p-maybe-drm",
+              "label": "720p MP4",
+              "state": "ready",
+              "metadata": {
+                "width": 1280,
+                "height": 720,
+                "has_audio": true,
+                "container": "mp4",
+                "extension": "mp4",
+                "mime_type": "video/mp4",
+                "evidence": "upstream"
+              },
+              "delivery": {
+                "kind": "file",
+                "sources": [
+                  {
+                    "id": "src-drm-1",
+                    "url": "https://cdn.example.test/vimeo/maybe-drm-720p.mp4",
+                    "access": "direct",
+                    "size_bytes": 12000000
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "warnings": [
+      {
+        "code": "DRM_MAYBE_PROTECTED",
+        "message": "部分媒体流可能受 DRM 加密保护，下载后可能无法正常播放"
+      }
+    ]
+  }
+}

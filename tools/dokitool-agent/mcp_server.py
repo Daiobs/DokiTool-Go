@@ -83,7 +83,7 @@ _READ_ONLY_TOOLS: tuple[dict[str, Any], ...] = (
 
 _DOWNLOAD_TOOL: dict[str, Any] = {
     "name": "dokitool_download_media",
-    "description": "Download media (and optional subtitles) directly from CDN into the server's configured jailed --output-dir (explicit opt-in only; no-clobber by default unless overwrite=true).",
+    "description": "Download media (and optional subtitles) directly from CDN into the server's configured jailed --output-dir (explicit opt-in only; no-clobber by default unless overwrite=true; set mux_with_ffmpeg=true to merge DASH mux or split video-only streams with best companion audio).",
     "annotations": dict(_WRITE_ANNOTATIONS),
     "inputSchema": {
         "type": "object",
@@ -129,9 +129,23 @@ def _tool_ok(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _tool_error(message: str, *, code: str = "ERROR") -> dict[str, Any]:
+def _tool_error(
+    message: str,
+    *,
+    code: str = "ERROR",
+    category: str | None = None,
+    retryable: bool | None = None,
+    next_steps: list[str] | None = None,
+) -> dict[str, Any]:
     safe_msg = redact_sensitive(message)
-    payload = {"error": {"code": code, "message": safe_msg}}
+    err_obj: dict[str, Any] = {"code": code, "message": safe_msg}
+    if category:
+        err_obj["category"] = category
+    if retryable is not None:
+        err_obj["retryable"] = bool(retryable)
+    if next_steps:
+        err_obj["next_steps"] = [redact_sensitive(str(step)) for step in next_steps if str(step).strip()]
+    payload = {"error": err_obj}
     return {
         "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
         "structuredContent": payload,
@@ -255,8 +269,16 @@ class DokiToolMCPServer:
                 raw_items = data.get("items")
                 items = raw_items if isinstance(raw_items, list) else []
                 target = next((it for it in items if isinstance(it, dict) and it.get("id") == resolve_item_id), None)
+                if target is None:
+                    return _tool_error(
+                        f"Item not found: {resolve_item_id}",
+                        code="CONTENT_UNAVAILABLE",
+                        category="content_unavailable",
+                        retryable=False,
+                        next_steps=["Call dokitool_parse_media without resolve_item_id to inspect available item IDs."],
+                    )
                 resolve_url = target.get("resolve_url") if isinstance(target, dict) else None
-                if target and target.get("state") == "deferred" and isinstance(resolve_url, str) and resolve_url.strip():
+                if target.get("state") == "deferred" and isinstance(resolve_url, str) and resolve_url.strip():
                     env = self.client.resolve(resolve_url)
             return _tool_ok(summarize_parse_result(env))
 
@@ -290,6 +312,11 @@ class DokiToolMCPServer:
                 return _tool_error(
                     "ffmpeg muxing/remuxing is disabled; restart MCP server with --allow-ffmpeg",
                     code="FFMPEG_DISABLED",
+                    category="service_unavailable",
+                    retryable=False,
+                    next_steps=[
+                        "Restart MCP server with --allow-ffmpeg, or select a progressive / builtin-HLS variant that does not require ffmpeg.",
+                    ],
                 )
             assert self.output_dir is not None
             res = download_media(
@@ -377,10 +404,25 @@ class DokiToolMCPServer:
             except SecurityError as exc:
                 result = _tool_error(str(exc), code="SECURITY_ERROR")
             except DokiToolAPIError as exc:
-                result = _tool_error(str(exc), code=exc.code)
+                guidance = getattr(exc, "guidance", None) or {}
+                result = _tool_error(
+                    str(exc),
+                    code=exc.code,
+                    category=guidance.get("category"),
+                    retryable=guidance.get("retryable"),
+                    next_steps=guidance.get("next_steps"),
+                )
             except ValueError as exc:
-                result = _tool_error(str(exc), code="INVALID_INPUT")
-            except (DownloadError, OSError, RuntimeError) as exc:
+                result = _tool_error(str(exc), code="INVALID_INPUT", category="invalid_input", retryable=False)
+            except DownloadError as exc:
+                result = _tool_error(
+                    str(exc),
+                    code=getattr(exc, "code", "TOOL_ERROR") or "TOOL_ERROR",
+                    category=getattr(exc, "category", None),
+                    retryable=getattr(exc, "retryable", None),
+                    next_steps=([exc.next_step] if getattr(exc, "next_step", None) else None),
+                )
+            except (OSError, RuntimeError) as exc:
                 result = _tool_error(str(exc), code="TOOL_ERROR")
             except Exception as exc:
                 result = _tool_error(f"Unexpected tool failure ({type(exc).__name__}): {exc}", code="INTERNAL_ERROR")

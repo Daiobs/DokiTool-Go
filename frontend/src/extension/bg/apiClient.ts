@@ -11,7 +11,12 @@ import type {
   UnifiedMedia,
   YouTubeHelperState,
 } from "../../types/media";
-import { readyItem, validateMediaEnvelope } from "../../utils/mediaContract";
+import {
+  mergeMediaWarnings,
+  readyItem,
+  validateMediaEnvelope,
+  withEnvelopeWarnings,
+} from "../../utils/mediaContract";
 import type { YouTubeHelperContextResponse } from "../../utils/youtubeHelperCore";
 import type { ExtensionDnrRule } from "../dnrRules";
 import { validateApiBaseUrl } from "../hostWhitelist";
@@ -39,12 +44,14 @@ export class HttpStatusError extends Error {
   retry_after_seconds?: number;
   rateLimitRetried?: boolean;
   code?: string;
+  retryable?: boolean;
 
   constructor(
     message: string,
     status: number,
     retryAfterSeconds?: number,
     code?: string,
+    retryable?: boolean,
   ) {
     super(message);
     this.name = "HttpStatusError";
@@ -57,6 +64,9 @@ export class HttpStatusError extends Error {
       this.retry_after_seconds = Math.ceil(retryAfterSeconds);
     }
     this.code = code;
+    if (typeof retryable === "boolean") {
+      this.retryable = retryable;
+    }
   }
 }
 
@@ -128,13 +138,13 @@ function parseRetryAfterHeader(
 function extractApiErrorMessage(
   payload: unknown,
   fallbackStatus: number,
-): { message: string; code?: string } {
+): { message: string; code?: string; retryable?: boolean } {
   if (payload && typeof payload === "object") {
     const rec = payload as {
       code?: unknown;
       msg?: unknown;
       message?: unknown;
-      error?: { code?: unknown; message?: unknown };
+      error?: { code?: unknown; message?: unknown; retryable?: unknown };
     };
     const errMsg =
       (typeof rec.error?.message === "string" && rec.error.message.trim()) ||
@@ -145,12 +155,16 @@ function extractApiErrorMessage(
       (typeof rec.error?.code === "string" && rec.error.code.trim()) ||
       (typeof rec.code === "string" && rec.code.trim()) ||
       undefined;
+    const retryable =
+      typeof rec.error?.retryable === "boolean"
+        ? rec.error.retryable
+        : undefined;
     if (errMsg) {
-      return { message: errMsg, code: errCode };
+      return { message: errMsg, code: errCode, retryable };
     }
   }
   if (fallbackStatus === 401) {
-    return { message: "认证凭据无效", code: "UNAUTHORIZED" };
+    return { message: "认证凭据无效", code: "UNAUTHORIZED", retryable: false };
   }
   return { message: `请求失败（HTTP ${fallbackStatus}）` };
 }
@@ -318,6 +332,7 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
           resp.status,
           parseRetryAfterHeader(resp, payload),
           extracted.code,
+          extracted.retryable,
         );
       }
       if (payload === null) {
@@ -607,15 +622,18 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
       if (playStatus === "LOGIN_REQUIRED") {
         const err = new Error(
           "当前网络出口被 YouTube 要求验证，请更换节点后重试",
-        ) as Error & { code?: string };
+        ) as Error & { code?: string; retryable?: boolean };
         err.code = "LOGIN_REQUIRED";
+        err.retryable = true;
         throw err;
       }
       if (playStatus !== "OK") {
-        throw new Error(
+        const err = new Error(
           playerResult?.playabilityStatus?.reason ||
             `YouTube 返回不可播放状态（${playStatus}）`,
-        );
+        ) as Error & { code?: string };
+        err.code = "CONTENT_UNAVAILABLE";
+        throw err;
       }
 
       const vd = playerResult.videoDetails;
@@ -675,8 +693,11 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
         throw err;
       }
 
-      const finalized = withTbvideoItems(
-        validateMediaEnvelope(finalizePayload, { apiOrigin }),
+      const finalized = withEnvelopeWarnings(
+        withTbvideoItems(
+          validateMediaEnvelope(finalizePayload, { apiOrigin }),
+        ),
+        finalizePayload,
       );
       const readyState: YouTubeHelperState = {
         status: "ready",
@@ -761,8 +782,9 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
       throw err;
     }
 
-    return withTbvideoItems(
-      validateMediaEnvelope(finalizePayload, { apiOrigin }),
+    return withEnvelopeWarnings(
+      withTbvideoItems(validateMediaEnvelope(finalizePayload, { apiOrigin })),
+      finalizePayload,
     );
   };
 
@@ -784,7 +806,10 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
         () => fetchApiJson(parseEndpoint, settings, { method: "GET" }, signal),
         signal,
       );
-      return withTbvideoItems(validateMediaEnvelope(payload, { apiOrigin }));
+      return withEnvelopeWarnings(
+        withTbvideoItems(validateMediaEnvelope(payload, { apiOrigin })),
+        payload,
+      );
     };
 
     if (matched.platform === "youtube" && matched.youtubeVideoId) {
@@ -849,8 +874,11 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
       () => fetchApiJson(fullUrl, settings, { method: "GET" }, signal),
       signal,
     );
-    return withTbvideoItems(
-      validateMediaEnvelope(payload, { apiOrigin: validated.origin }),
+    return withEnvelopeWarnings(
+      withTbvideoItems(
+        validateMediaEnvelope(payload, { apiOrigin: validated.origin }),
+      ),
+      payload,
     );
   };
 
@@ -864,6 +892,7 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
     }
     const hydratedItems: MediaItem[] = [];
     const mergedAttachments: Attachment[] = [...(media.attachments ?? [])];
+    let mergedWarnings = media.warnings;
     const attachmentIdxById = new Map<string, number>();
     for (let i = 0; i < mergedAttachments.length; i++) {
       const id =
@@ -900,6 +929,7 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
             mergedAttachments.push(att);
           }
         }
+        mergedWarnings = mergeMediaWarnings(mergedWarnings, resolvedMedia.warnings);
       } else {
         hydratedItems.push(item);
       }
@@ -908,6 +938,7 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
       ...media,
       items: hydratedItems,
       ...(mergedAttachments.length ? { attachments: mergedAttachments } : {}),
+      ...(mergedWarnings?.length ? { warnings: mergedWarnings } : {}),
     };
   };
 

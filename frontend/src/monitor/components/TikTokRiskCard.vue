@@ -96,7 +96,7 @@ function valueToneTextClass(tone: "ok" | "warn" | "danger" | "muted"): string {
         <span class="mon-yth-item__key">transport_mode</span>
       </div>
 
-      <div class="mon-yth-item mon-yth-item--ok" data-tiktok-field="hydration_rate">
+      <div class="mon-yth-item" :class="`mon-yth-item--${vm.hydrationRateTone}`" data-tiktok-field="hydration_rate">
         <div class="mon-yth-item__head">
           <span class="mon-yth-item__label">Hydration 成功率</span>
           <span class="mon-yth-pill" :class="`mon-yth-pill--${vm.hydrationRateTone}`">
@@ -106,7 +106,7 @@ function valueToneTextClass(tone: "ok" | "warn" | "danger" | "muted"): string {
         <span class="mon-yth-item__sub">样本总数 {{ vm.hydrationTotal }}</span>
       </div>
 
-      <div class="mon-yth-item mon-yth-item--ok" data-tiktok-field="play_302_rate">
+      <div class="mon-yth-item" :class="`mon-yth-item--${vm.play302RateTone}`" data-tiktok-field="play_302_rate">
         <div class="mon-yth-item__head">
           <span class="mon-yth-item__label">Play 302 成功率</span>
           <span class="mon-yth-pill" :class="`mon-yth-pill--${vm.play302RateTone}`">

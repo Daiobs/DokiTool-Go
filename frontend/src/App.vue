@@ -183,6 +183,9 @@ const locale = ref(initialState.locale);
 const {
   inputUrl,
   parseError,
+  parseErrorCode,
+  parseErrorStatus,
+  parseErrorRetryAfter,
   parseStatusText,
   currentPlatform,
   platformMismatchDetected,
@@ -600,6 +603,9 @@ onUnmounted(() => {
         :is-loading="parseButton.isLoading.value"
         :is-error="!!parseError || parseButton.state.value === 'error'"
         :parse-error="parseError"
+        :parse-error-code="parseErrorCode"
+        :parse-error-status="parseErrorStatus"
+        :parse-error-retry-after="parseErrorRetryAfter"
         :parse-status-text="parseStatusText"
         :platform-mismatch="platformMismatchDetected"
         :extension-action="extensionErrorAction"

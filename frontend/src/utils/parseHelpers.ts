@@ -346,29 +346,39 @@ export async function runYouTubeHelperParse(ctx: {
 
     if (!resp.ok) {
       const isEnResp = ctx.locale === "en";
+      const makeExtErr = (msg: string, code?: string, status?: number) => {
+        const e = new Error(msg) as Error & { code?: string; status?: number };
+        if (code) e.code = code;
+        if (typeof status === "number") e.status = status;
+        return e;
+      };
       if (resp.code === "BRIDGE_TIMEOUT") {
-        throw new Error(
+        throw makeExtErr(
           isEnResp
             ? "Chrome extension timed out while parsing YouTube. Please retry or refresh the page."
             : "Chrome 扩展解析 YouTube 超时，请重试或刷新页面后再试",
+          "BRIDGE_TIMEOUT",
         );
       }
       if (resp.code && EXTENSION_PARSE_TRANSPORT_ERROR_CODES.has(resp.code)) {
-        throw new Error(
+        throw makeExtErr(
           isEnResp
             ? "Communication with the Chrome extension was interrupted. Please retry or refresh the page."
             : "与 Chrome 扩展通信中断，请重试或刷新页面后再试",
+          resp.code,
         );
       }
       if (
         !resp.code ||
         !EXTENSION_PARSE_FALLBACK_ERROR_CODES.has(resp.code)
       ) {
-        throw new Error(
+        throw makeExtErr(
           resp.error ||
             (isEnResp
               ? "Failed to parse YouTube via the Chrome extension"
               : "通过扩展解析 YouTube 失败"),
+          resp.code,
+          resp.status,
         );
       }
       // Extension became unavailable or unsupported after ping -> show install/reconnect fallback with ZERO /api/parse calls.
@@ -556,20 +566,28 @@ export async function runTikTokHelperParse(ctx: {
     }
 
     if (!resp.ok) {
+      const makeExtErr = (msg: string, code?: string, status?: number) => {
+        const e = new Error(msg) as Error & { code?: string; status?: number };
+        if (code) e.code = code;
+        if (typeof status === "number") e.status = status;
+        return e;
+      };
       if (resp.code === "BRIDGE_TIMEOUT") {
         ctx.onExtensionAction?.("");
-        throw new Error(
+        throw makeExtErr(
           isEn
             ? "Chrome extension timed out while parsing TikTok. Please retry or refresh the page."
             : "Chrome 扩展解析 TikTok 超时，请重试或刷新页面后再试",
+          "BRIDGE_TIMEOUT",
         );
       }
       if (resp.code && EXTENSION_PARSE_TRANSPORT_ERROR_CODES.has(resp.code)) {
         ctx.onExtensionAction?.("");
-        throw new Error(
+        throw makeExtErr(
           isEn
             ? "Communication with the Chrome extension was interrupted. Please retry or refresh the page."
             : "与 Chrome 扩展通信中断，请重试或刷新页面后再试",
+          resp.code,
         );
       }
       const isFinalizeMissingOnOlderServer =
@@ -582,11 +600,13 @@ export async function runTikTokHelperParse(ctx: {
         isFinalizeMissingOnOlderServer || isUnsupportedActionFallback;
       if (!shouldFallbackToServer) {
         ctx.onExtensionAction?.("");
-        throw new Error(
+        throw makeExtErr(
           resp.error ||
             (isEn
               ? "Failed to parse TikTok via the Chrome extension"
               : "通过扩展解析 TikTok 失败"),
+          resp.code,
+          resp.status,
         );
       }
       finalizeMissingOnOlderServer = isFinalizeMissingOnOlderServer;

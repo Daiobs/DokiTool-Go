@@ -5,6 +5,7 @@ import type {
   DownloadTask,
   UnifiedMedia,
   MediaItem,
+  MediaWarning,
   ToastMessage,
   ToastType,
 } from "../types/media";
@@ -144,6 +145,32 @@ export const useVideoStore = defineStore("video", () => {
       ),
     };
   };
+  const mergeWarnings = (
+    incoming: MediaWarning[],
+    version = resultVersion.value,
+  ) => {
+    const data = resultData.value;
+    if (!data || version !== resultVersion.value || !incoming.length) return;
+    const seen = new Set<string>();
+    const merged: MediaWarning[] = [];
+    for (const w of [...(data.warnings ?? []), ...incoming]) {
+      if (!w || typeof w.code !== "string" || typeof w.message !== "string") continue;
+      const code = w.code.trim();
+      const message = w.message.replace(/[\x00-\x1f\x7f]+/g, " ").trim();
+      if (!code || !message) continue;
+      const itemId = typeof w.item_id === "string" && w.item_id.trim() ? w.item_id.trim() : undefined;
+      const key = `${code}\0${itemId || ""}\0${message}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(itemId ? { code, message, item_id: itemId } : { code, message });
+      if (merged.length >= 12) break;
+    }
+    if (!merged.length) return;
+    resultData.value = {
+      ...data,
+      warnings: merged,
+    };
+  };
   const setResolving = (id: string, pending: boolean) => {
     const next = new Set(resolvingItems.value);
     if (pending) next.add(id);
@@ -172,6 +199,7 @@ export const useVideoStore = defineStore("video", () => {
     cancelDownload,
     clearCompletedDownloads,
     replaceItem,
+    mergeWarnings,
     resolvingItems,
     setResolving,
   };

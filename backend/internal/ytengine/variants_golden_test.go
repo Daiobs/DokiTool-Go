@@ -2,7 +2,9 @@ package ytengine
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/unified"
@@ -1582,6 +1584,265 @@ func TestAdaptInfoAudioLanguageRoleAndBitrateFidelity(t *testing.T) {
 		}
 		if err := unified.ValidateMetadata(meta, ""); err != nil {
 			t.Fatalf("ValidateMetadata failed: %v", err)
+		}
+	})
+
+	t.Run("preserves same-container multi-language standalone audio on split videos with bounded cap and distinct labels", func(t *testing.T) {
+		info := &Info{
+			ID:    "split-multi-m4a",
+			Title: "Multi-Language Split Video",
+			Formats: []Format{
+				{
+					FormatID: "137",
+					URL:      "https://rr1---sn-test.googlevideo.com/videoplayback?id=M137",
+					Ext:      "mp4",
+					Protocol: "https",
+					Width:    goldenInt64Ptr(1920),
+					Height:   goldenInt64Ptr(1080),
+					FPS:      goldenFloat64Ptr(30),
+					VCodec:   "avc1.640028",
+					ACodec:   "none",
+					VBR:      goldenFloat64Ptr(3800),
+				},
+				{
+					FormatID:           "140-ja",
+					URL:                "https://rr1---sn-test.googlevideo.com/videoplayback?id=M140JA",
+					Ext:                "m4a",
+					Protocol:           "https",
+					VCodec:             "none",
+					ACodec:             "mp4a.40.2",
+					ABR:                goldenFloat64Ptr(128),
+					Language:           "ja",
+					LanguagePreference: goldenIntPtr(10),
+				},
+				{
+					FormatID:           "140-en",
+					URL:                "https://rr1---sn-test.googlevideo.com/videoplayback?id=M140EN",
+					Ext:                "m4a",
+					Protocol:           "https",
+					VCodec:             "none",
+					ACodec:             "mp4a.40.2",
+					ABR:                goldenFloat64Ptr(130),
+					Language:           "en",
+					LanguagePreference: goldenIntPtr(-5),
+				},
+				{
+					FormatID:           "140-es",
+					URL:                "https://rr1---sn-test.googlevideo.com/videoplayback?id=M140ES",
+					Ext:                "m4a",
+					Protocol:           "https",
+					VCodec:             "none",
+					ACodec:             "mp4a.40.2",
+					ABR:                goldenFloat64Ptr(128),
+					Language:           "es-419",
+					LanguagePreference: goldenIntPtr(-10),
+				},
+				{
+					FormatID:           "140-fr",
+					URL:                "https://rr1---sn-test.googlevideo.com/videoplayback?id=M140FR",
+					Ext:                "m4a",
+					Protocol:           "https",
+					VCodec:             "none",
+					ACodec:             "mp4a.40.2",
+					ABR:                goldenFloat64Ptr(128),
+					Language:           "fr",
+					LanguagePreference: goldenIntPtr(-11),
+				},
+				{
+					FormatID:           "140-de-capped",
+					URL:                "https://rr1---sn-test.googlevideo.com/videoplayback?id=M140DE",
+					Ext:                "m4a",
+					Protocol:           "https",
+					VCodec:             "none",
+					ACodec:             "mp4a.40.2",
+					ABR:                goldenFloat64Ptr(128),
+					Language:           "de",
+					LanguagePreference: goldenIntPtr(-12),
+				},
+			},
+		}
+		env := AdaptInfo(info, AdaptOptions{
+			PlatformID:    "youtube",
+			ContentID:     info.ID,
+			SourceURL:     "https://www.youtube.com/watch?v=" + info.ID,
+			EnableDASHMux: true,
+		}, now)
+		assertGoldenVariantEnvelopeValid(t, env, now, "OK")
+		item := unified.Map(unified.Slice(unified.Map(env["data"])["items"])[0])
+		variants := unified.Slice(item["variants"])
+
+		audioLabels := map[string]string{}
+		for _, rawV := range variants {
+			v := unified.Map(rawV)
+			meta := unified.Map(v["metadata"])
+			if meta["has_audio"] == true && unified.Str(meta["video_codec"]) == "" {
+				audioLabels[unified.Str(meta["audio_language"])] = unified.Str(v["label"])
+			}
+		}
+		if len(audioLabels) != 4 {
+			t.Fatalf("expected 4 bounded same-container M4A language variants (ja/en/es-419/fr, capping de), got %d: %+v", len(audioLabels), audioLabels)
+		}
+		if audioLabels["ja"] != "仅音频 M4A · ja 原声 (128 kbps)" {
+			t.Fatalf("unexpected original ja label: %q", audioLabels["ja"])
+		}
+		if audioLabels["en"] != "仅音频 M4A · en 配音 (130 kbps)" {
+			t.Fatalf("unexpected dubbed en label: %q", audioLabels["en"])
+		}
+		if _, hasCapped := audioLabels["de"]; hasCapped {
+			t.Fatalf("expected 5th same-container language 'de' to be capped, got %+v", audioLabels)
+		}
+	})
+
+	t.Run("adaptive HLS with omitted acodec does not falsely assert has_audio=false", func(t *testing.T) {
+		entry := &Info{
+			ID:    "hls-unknown-acodec",
+			Title: "HLS Unknown Audio Codec",
+			Formats: []Format{
+				{
+					FormatID: "hls-720-muxed",
+					URL:      "https://cdn.example.com/hls/720.m3u8",
+					Ext:      "mp4",
+					Protocol: "m3u8_native",
+					Width:    goldenInt64Ptr(1280),
+					Height:   goldenInt64Ptr(720),
+					VCodec:   "avc1.64001f",
+					ACodec:   "",
+				},
+			},
+		}
+		variants, _ := buildEntryVariants(entry, entry, entry.ID, entry.Title, AdaptOptions{
+			PlatformID: "dailymotion",
+			ContentID:  entry.ID,
+			SourceURL:  "https://www.dailymotion.com/video/x12345",
+			EnableHLS:  true,
+		}, now)
+		if len(variants) != 1 {
+			t.Fatalf("expected 1 HLS variant, got %d", len(variants))
+		}
+		meta := unified.Map(unified.Map(variants[0])["metadata"])
+		if _, hasAudio := meta["has_audio"]; hasAudio {
+			t.Fatalf("HLS variant with omitted ACodec must omit has_audio instead of asserting false, got %+v", meta)
+		}
+	})
+
+	t.Run("per-format has_drm unmarshal and honest DRM filtering/classification", func(t *testing.T) {
+		rawJSON := `{
+			"id": "drm-mixed",
+			"title": "Mixed Clear + DRM",
+			"formats": [
+				{"format_id": "drm-4k", "url": "https://cdn.example.com/drm-4k.mp4", "ext": "mp4", "protocol": "https", "width": 3840, "height": 2160, "vcodec": "avc1.640033", "acodec": "mp4a.40.2", "has_drm": true},
+				{"format_id": "maybe-1080", "url": "https://cdn.example.com/maybe-1080.mp4", "ext": "mp4", "protocol": "https", "width": 1920, "height": 1080, "vcodec": "avc1.640028", "acodec": "mp4a.40.2", "has_drm": "maybe"},
+				{"format_id": "clear-720", "url": "https://cdn.example.com/clear-720.mp4", "ext": "mp4", "protocol": "https", "width": 1280, "height": 720, "vcodec": "avc1.64001f", "acodec": "mp4a.40.2", "has_drm": false}
+			]
+		}`
+		var info Info
+		if err := json.Unmarshal([]byte(rawJSON), &info); err != nil {
+			t.Fatalf("unmarshal mixed DRM info failed: %v", err)
+		}
+		if info.Formats[0].HasDRM != DRMConfirmed || info.Formats[1].HasDRM != DRMMaybe || info.Formats[2].HasDRM != DRMNone {
+			t.Fatalf("unexpected parsed HasDRM statuses: %+v", []DRMStatus{info.Formats[0].HasDRM, info.Formats[1].HasDRM, info.Formats[2].HasDRM})
+		}
+
+		// 1. Mixed clear + confirmed/maybe DRM: only clear format emitted, zero warnings.
+		env := AdaptInfo(&info, AdaptOptions{
+			PlatformID: "vimeo",
+			ContentID:  info.ID,
+			SourceURL:  "https://vimeo.com/123456",
+		}, now)
+		assertGoldenVariantEnvelopeValid(t, env, now, "OK")
+		if env["warnings"] != nil {
+			t.Fatalf("mixed video with clear format must not emit DRM warning, got %+v", env["warnings"])
+		}
+		item := unified.Map(unified.Slice(unified.Map(env["data"])["items"])[0])
+		variants := unified.Slice(item["variants"])
+		if len(variants) != 1 || unified.Str(unified.Map(variants[0])["label"]) != "720p" {
+			t.Fatalf("expected only clear 720p variant, got %+v", variants)
+		}
+
+		// 2. Confirmed DRM-only entry: returns non-retryable UPSTREAM_BLOCKED with honest DRM message (not NO_MEDIA).
+		drmOnly := &Info{
+			ID:    "drm-only",
+			Title: "Protected Movie",
+			Formats: []Format{
+				{
+					FormatID: "widevine-1080",
+					URL:      "https://cdn.example.com/protected.mp4",
+					Ext:      "mp4",
+					Protocol: "https",
+					Width:    goldenInt64Ptr(1920),
+					Height:   goldenInt64Ptr(1080),
+					VCodec:   "avc1.640028",
+					ACodec:   "mp4a.40.2",
+					HasDRM:   DRMConfirmed,
+				},
+			},
+		}
+		drmEnv := AdaptInfo(drmOnly, AdaptOptions{
+			PlatformID: "vimeo",
+			ContentID:  drmOnly.ID,
+			SourceURL:  "https://vimeo.com/999999",
+		}, now)
+		assertGoldenVariantEnvelopeValid(t, drmEnv, now, "UPSTREAM_BLOCKED")
+		drmErr := unified.Map(drmEnv["error"])
+		drmRetry, _ := drmErr["retryable"].(bool)
+		if !strings.Contains(unified.Str(drmErr["message"]), "DRM") || drmRetry {
+			t.Fatalf("expected non-retryable DRM UPSTREAM_BLOCKED error, got %+v", drmErr)
+		}
+
+		// 3. Maybe-DRM-only entry (no clear formats): falls back with explicit DRM_MAYBE_PROTECTED warning.
+		maybeOnly := &Info{
+			ID:    "drm-maybe-only",
+			Title: "Suspected DRM",
+			Formats: []Format{
+				{
+					FormatID: "maybe-720",
+					URL:      "https://cdn.example.com/maybe-only.mp4",
+					Ext:      "mp4",
+					Protocol: "https",
+					Width:    goldenInt64Ptr(1280),
+					Height:   goldenInt64Ptr(720),
+					VCodec:   "avc1.64001f",
+					ACodec:   "mp4a.40.2",
+					HasDRM:   DRMMaybe,
+				},
+			},
+		}
+		maybeEnv := AdaptInfo(maybeOnly, AdaptOptions{
+			PlatformID: "vimeo",
+			ContentID:  maybeOnly.ID,
+			SourceURL:  "https://vimeo.com/888888",
+		}, now)
+		assertGoldenVariantEnvelopeValid(t, maybeEnv, now, "OK")
+		pubMaybe := unified.PublicView(maybeEnv, false, now)
+		if err := unified.ValidateEnvelope(pubMaybe); err != nil {
+			t.Fatalf("PublicView ValidateEnvelope failed for maybe-DRM: %v", err)
+		}
+		warnings := unified.Slice(pubMaybe["warnings"])
+		if len(warnings) != 1 || unified.Str(unified.Map(warnings[0])["code"]) != "DRM_MAYBE_PROTECTED" {
+			t.Fatalf("expected DRM_MAYBE_PROTECTED warning preserved through PublicView, got %+v", warnings)
+		}
+
+		// 4. PopulateMissingMP4Sizes skips confirmed DRM formats (zero wasted probes) while still probing clear formats.
+		var (
+			probedMu   sync.Mutex
+			probedURLs []string
+		)
+		PopulateMissingMP4Sizes(context.Background(), &info, func(_ context.Context, rawURL string) (int64, bool) {
+			probedMu.Lock()
+			probedURLs = append(probedURLs, rawURL)
+			probedMu.Unlock()
+			return 424242, true
+		}, AdaptOptions{})
+		for _, u := range probedURLs {
+			if strings.Contains(u, "drm-4k") {
+				t.Fatalf("PopulateMissingMP4Sizes must not probe confirmed DRM URL %q", u)
+			}
+		}
+		if info.Formats[0].Filesize != nil {
+			t.Fatalf("confirmed DRM format must not receive probed filesize, got %v", *info.Formats[0].Filesize)
+		}
+		if info.Formats[2].Filesize == nil || *info.Formats[2].Filesize != 424242 {
+			t.Fatalf("clear format should still receive probed filesize 424242, got %v", info.Formats[2].Filesize)
 		}
 	})
 }

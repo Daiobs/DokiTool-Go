@@ -6,6 +6,7 @@ import {
   type DownloadTarget, type TargetContext,
 } from "../utils/mediaContract";
 import {
+  audioTrackRoleRank,
   buildCanonicalArchiveStem, buildCanonicalVariantDescriptor, compareCanonicalVariantDesc,
   isPlaceholderPartTitle, nonAlbumGroupsOf, sortVariantsCanonical,
 } from "../core/media";
@@ -216,7 +217,13 @@ export function selectDefaultQualityCandidate<TOption extends ResultQualityOptio
     const rank = (ext: string) => (ext === "m4a" ? 3 : ext === "mp3" ? 2 : ext === "webm" ? 1 : 0);
     const audio = downloadable
       .filter((o) => o.isAudioOnly)
-      .sort((a, b) => rank(b.resolvedExt) - rank(a.resolvedExt) || b.bitrateBps - a.bitrateBps || b.sizeBytes - a.sizeBytes);
+      .sort(
+        (a, b) =>
+          audioTrackRoleRank(b.variant) - audioTrackRoleRank(a.variant) ||
+          rank(b.resolvedExt) - rank(a.resolvedExt) ||
+          b.bitrateBps - a.bitrateBps ||
+          b.sizeBytes - a.sizeBytes,
+      );
     return audio[0] ?? defaultOption ?? downloadable[0];
   }
 

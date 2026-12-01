@@ -92,10 +92,11 @@ func AdaptInfo(info *Info, opts AdaptOptions, now int64) unified.Object {
 	seenAttachmentIDs := make(map[string]bool, 1)
 	selectedItemID := ""
 	hasDeliverableItem := false
+	usedDRMMaybe := false
 
 	for idx, entry := range entries {
 		position := idx + 1
-		item, att := buildEntryVideoItem(&entry, info, opts, position, len(entries), now)
+		item, att, entryUsedDRMMaybe := buildEntryVideoItemWithDRM(&entry, info, opts, position, len(entries), now)
 		if item == nil {
 			if opts.SelectedIndex > 0 && position == opts.SelectedIndex {
 				unavail := buildUnavailableEntryVideoItem(&entry, info, opts, position, len(entries), now)
@@ -116,6 +117,9 @@ func AdaptInfo(info *Info, opts AdaptOptions, now int64) unified.Object {
 		}
 		seenItemIDs[itemID] = true
 		hasDeliverableItem = true
+		if entryUsedDRMMaybe {
+			usedDRMMaybe = true
+		}
 		items = append(items, item)
 		if att != nil {
 			attID := unified.Str(att["id"])
@@ -130,6 +134,9 @@ func AdaptInfo(info *Info, opts AdaptOptions, now int64) unified.Object {
 	}
 
 	if !hasDeliverableItem {
+		if hasConfirmedDRMFormats(entries) {
+			return unified.ContractError("UPSTREAM_BLOCKED", "该内容受 DRM 数字版权保护，无法解析下载", false)
+		}
 		if opts.SingleStreamHLSOnly && hasUnsupportedSingleStreamHLSFormat(entries, info, opts.AllowedMediaURL) {
 			return unified.ContractError("NO_MEDIA", "暂不支持该视频的非 fMP4（TS-HLS）流媒体格式", false)
 		}
@@ -219,7 +226,16 @@ func AdaptInfo(info *Info, opts AdaptOptions, now int64) unified.Object {
 		data["statistics"] = stats
 	}
 
-	return unified.FinalizeData(data, now)
+	env := unified.FinalizeData(data, now)
+	if usedDRMMaybe {
+		env["warnings"] = unified.Array{
+			unified.Object{
+				"code":    "DRM_MAYBE_PROTECTED",
+				"message": "部分媒体流可能受 DRM 加密保护，下载后可能无法正常播放",
+			},
+		}
+	}
+	return env
 }
 
 func buildUnavailableEntryVideoItem(entry, parent *Info, opts AdaptOptions, position, total int, now int64) unified.Object {
@@ -257,14 +273,19 @@ func buildUnavailableEntryVideoItem(entry, parent *Info, opts AdaptOptions, posi
 }
 
 func buildEntryVideoItem(entry, parent *Info, opts AdaptOptions, position, total int, now int64) (unified.Object, unified.Object) {
+	item, att, _ := buildEntryVideoItemWithDRM(entry, parent, opts, position, total, now)
+	return item, att
+}
+
+func buildEntryVideoItemWithDRM(entry, parent *Info, opts AdaptOptions, position, total int, now int64) (unified.Object, unified.Object, bool) {
 	if entry == nil {
-		return nil, nil
+		return nil, nil, false
 	}
 	entryKey := resolveEntryKey(entry, opts.ContentID, position)
 	itemTitle := resolveItemTitle(entry, parent, opts.ContentID, position, total)
-	variants, audioAttachment, itemType := buildEntryVariantsWithType(entry, parent, entryKey, itemTitle, opts, now)
+	variants, audioAttachment, itemType, usedDRMMaybe := buildEntryVariantsWithTypeAndDRM(entry, parent, entryKey, itemTitle, opts, now)
 	if len(variants) == 0 {
-		return nil, nil
+		return nil, nil, false
 	}
 	if itemType == "" {
 		itemType = "video"
@@ -301,7 +322,7 @@ func buildEntryVideoItem(entry, parent *Info, opts AdaptOptions, position, total
 	} else if cover := pickSingleCover(parent, opts.AllowedMediaURL, now); cover != nil {
 		item["cover"] = cover
 	}
-	return item, audioAttachment
+	return item, audioAttachment, usedDRMMaybe
 }
 
 func resolveDurationMs(dur *float64) int64 {

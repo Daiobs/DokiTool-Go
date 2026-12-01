@@ -1,6 +1,7 @@
 <script setup>
 import AppIcon from './AppIcon.vue'
 import { computed, watch } from 'vue'
+import { resolveErrorGuidance } from '../core/media/errorGuidance'
 import { platformTabs } from '../utils/platforms'
 
 const props = defineProps({
@@ -9,6 +10,9 @@ const props = defineProps({
   isLoading: Boolean,
   isError: Boolean,
   parseError: String,
+  parseErrorCode: { type: String, default: '' },
+  parseErrorStatus: { type: Number, default: undefined },
+  parseErrorRetryAfter: { type: Number, default: undefined },
   parseStatusText: { type: String, default: '' },
   platformMismatch: { type: Boolean, default: false },
   extensionAction: { type: String, default: '' },
@@ -74,6 +78,19 @@ const content = {
 const getContent = (locale) => content[locale] || content['zh-CN']
 
 const hasParseError = computed(() => Boolean(props.parseError))
+const errorGuidance = computed(() => {
+  if (!props.parseError) return null
+  return resolveErrorGuidance({
+    code: props.parseErrorCode,
+    status: props.parseErrorStatus,
+    message: props.parseError,
+    retryAfterSeconds: props.parseErrorRetryAfter,
+    locale: props.locale || 'zh-CN',
+    client: 'web',
+    extensionAction: props.extensionAction || '',
+    platformMismatch: props.platformMismatch,
+  })
+})
 
 const primaryPlatformTabs = computed(() => platformTabs(props.locale || 'zh-CN'))
 
@@ -207,14 +224,15 @@ const selectPlatform = (tab) => {
             class="theme-colors parse-error-panel"
             role="alert"
             aria-live="assertive"
+            :data-error-category="errorGuidance?.category || 'unknown'"
           >
             <div class="theme-colors parse-error-icon">
               <AppIcon class="fas fa-circle-exclamation"></AppIcon>
             </div>
             <div class="parse-error-copy">
-              <p class="parse-error-title">{{ getContent(locale).errorTitle }}</p>
+              <p class="parse-error-title">{{ errorGuidance?.title || getContent(locale).errorTitle }}</p>
               <p class="parse-error-message">{{ parseError }}</p>
-              <p class="theme-colors parse-error-hint">{{ getContent(locale).errorHint }}</p>
+              <p class="theme-colors parse-error-hint">{{ errorGuidance?.hint || getContent(locale).errorHint }}</p>
               <button
                 v-if="platformMismatch"
                 type="button"

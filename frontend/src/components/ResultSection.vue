@@ -19,6 +19,7 @@ import {
   sourceUrl,
 } from "../utils/mediaContract";
 import {
+  formatMediaWarnings,
   isAudioOnlyVariant,
   isCorsBlockedDirectUrl,
   isRefererBlockedWebImageUrl,
@@ -114,6 +115,9 @@ const hasMuxVariants = computed(() => muxVariants.value.length > 0);
 const bilibiliDashSummary = computed(() => summarizeMuxTiers(muxVariants.value));
 const youtubeHelper = computed(
   () => props.resultData?.extra?.youtube_helper || null,
+);
+const mediaWarnings = computed(() =>
+  formatMediaWarnings(props.resultData?.warnings, props.locale),
 );
 const isYouTubeHelperBlocked = computed(
   () =>
@@ -386,6 +390,37 @@ const activeCollection = computed(
   () => props.selection?.sectionIndex.value || 0,
 );
 const selectedCount = computed(() => props.selection?.selectedCount.value || 0);
+const workHasZipBlockedReadyItem = computed(() => {
+  const allItems = props.resultData?.items || [];
+  return allItems.some((item) => {
+    if (!readyItem(item)) return false;
+    if (isTbvideoVideoItem(item)) return true;
+    const itemTarget = getDownloadTarget(
+      item,
+      props.selection?.selectionFor?.(item.id) || null,
+      context,
+    );
+    if (itemTarget?.kind === "unsupported") return true;
+    if (itemTarget?.kind === "file") {
+      return (
+        itemTarget.source?.browser_fetch === "blocked" ||
+        isCorsBlockedDirectUrl(itemTarget.url) ||
+        (itemTarget.routes || []).some((route) => isCorsBlockedDirectUrl(route))
+      );
+    }
+    return item.variants.some(
+      (v) =>
+        readyVariant(v) &&
+        (v.delivery.kind === "mux" ||
+          (v.delivery.kind === "file" &&
+            v.delivery.sources.some(
+              (src) =>
+                src.browser_fetch === "blocked" ||
+                isCorsBlockedDirectUrl(src.url),
+            ))),
+    );
+  });
+});
 const batchZipAvailable = computed(() => {
   const items = selectedCount.value
     ? props.selection.getBatchVideos()
@@ -397,6 +432,10 @@ const batchZipAvailable = computed(() => {
       props.selection?.selectionFor?.(item.id) || null,
       context,
     );
+    if (itemTarget?.kind === "unsupported") return true;
+    if (itemTarget?.kind === "needs_resolve") {
+      return workHasZipBlockedReadyItem.value;
+    }
     if (itemTarget?.kind !== "file") return false;
     return (
       itemTarget.source?.browser_fetch === "blocked" ||
@@ -615,6 +654,7 @@ const primaryDownloadLabel = computed(() => {
     isActiveYouTubeSplitVideo: isActiveYouTubeSplitVideo.value,
     hasActiveYouTubeMuxPair: Boolean(activeYouTubeMuxPair.value),
     isActiveYouTubeAudioOnly: isActiveYouTubeAudioOnly.value,
+    hasActiveExtensionMux: isActiveExtensionDashMux.value,
     activeVariant: activeVariant.value,
   });
 });
@@ -1083,6 +1123,25 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
             : "本站与助手脚本均采用无 Cookie 匿名请求，不提供也不要求登录 YouTube 账号或导入 Cookie。请切换至未被风控的网络出口节点后重新点击解析。"
         }}
       </p>
+    </div>
+    <div
+      v-if="mediaWarnings.length"
+      data-testid="result-warnings-banner"
+      class="rs-warning-banner"
+      role="alert"
+    >
+      <div
+        v-for="(warn, idx) in mediaWarnings"
+        :key="`${warn.code}-${warn.itemId || idx}`"
+        class="rs-warning-banner-item"
+        :data-warning-code="warn.code"
+      >
+        <div class="rs-warning-banner-title">
+          <AppIcon class="fas fa-exclamation-triangle rs-warning-banner-icon" />
+          <span>{{ warn.title }}</span>
+        </div>
+        <p class="rs-warning-banner-desc">{{ warn.message }}</p>
+      </div>
     </div>
     <div
       class="rs-main"
@@ -1820,6 +1879,34 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
   font-size: 0.875rem;
   color: var(--c-fg-2);
   line-height: 1.6;
+}
+.rs-warning-banner {
+  margin-bottom: 1.25rem;
+  padding: 0.85rem 1.1rem;
+  border-radius: var(--r-xl);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.1);
+  color: var(--c-fg);
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.rs-warning-banner-title {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--c-warn, #b45309);
+}
+.rs-warning-banner-icon {
+  flex-shrink: 0;
+}
+.rs-warning-banner-desc {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--c-fg-2);
+  line-height: 1.55;
 }
 .rs-ext-reload-banner {
   display: flex;

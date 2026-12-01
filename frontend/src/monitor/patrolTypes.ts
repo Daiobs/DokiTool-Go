@@ -4,7 +4,7 @@ import {
 } from "./statsTypes";
 
 export type PatrolTier = "tier_a" | "tier_b";
-export type PatrolTierFilter = "all" | PatrolTier;
+export type PatrolTierFilter = "all" | PatrolTier | "issues";
 export type PatrolStatus = "PASS" | "WARN" | "SAMPLE_STALE" | "FAIL" | "SKIP";
 export type PatrolSource = "" | "patrol" | "smoke" | "canary" | "manual";
 export type PatrolLoadError = "SNAPSHOT_INVALID" | "SNAPSHOT_UNREADABLE";
@@ -204,5 +204,10 @@ export function filterPatrolPlatforms(
   tierFilter: PatrolTierFilter,
 ): PatrolPlatformEntry[] {
   if (tierFilter === "all") return [...platforms];
+  if (tierFilter === "issues") {
+    return platforms.filter(
+      (entry) => entry.status !== "PASS" && entry.status !== "SKIP",
+    );
+  }
   return platforms.filter((entry) => entry.tier === tierFilter);
 }

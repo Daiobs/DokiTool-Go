@@ -294,7 +294,14 @@ export interface ExtensionStateSnapshot {
 
 export type ExtensionRpcResponse<T = unknown> =
   | { ok: true; data: T }
-  | { ok: false; error: string; code?: string; status?: number };
+  | {
+      ok: false;
+      error: string;
+      code?: string;
+      status?: number;
+      retryable?: boolean;
+      retryAfterSeconds?: number;
+    };
 
 export function okRpc<T>(data: T): ExtensionRpcResponse<T> {
   return { ok: true, data };
@@ -302,13 +309,22 @@ export function okRpc<T>(data: T): ExtensionRpcResponse<T> {
 
 export function errRpc(
   error: string,
-  extra?: { code?: string; status?: number },
+  extra?: {
+    code?: string;
+    status?: number;
+    retryable?: boolean;
+    retryAfterSeconds?: number;
+  },
 ): ExtensionRpcResponse<never> {
   return {
     ok: false,
     error,
     ...(extra?.code ? { code: extra.code } : {}),
     ...(extra?.status !== undefined ? { status: extra.status } : {}),
+    ...(typeof extra?.retryable === "boolean" ? { retryable: extra.retryable } : {}),
+    ...(typeof extra?.retryAfterSeconds === "number" && Number.isFinite(extra.retryAfterSeconds) && extra.retryAfterSeconds >= 1
+      ? { retryAfterSeconds: Math.ceil(extra.retryAfterSeconds) }
+      : {}),
   };
 }
 

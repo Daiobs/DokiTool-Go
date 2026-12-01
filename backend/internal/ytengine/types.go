@@ -6,8 +6,45 @@ package ytengine
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 )
+
+// DRMStatus models yt-dlp's per-format has_drm tri-state: false/absent, true, or "maybe".
+type DRMStatus string
+
+const (
+	DRMNone      DRMStatus = ""
+	DRMConfirmed DRMStatus = "true"
+	DRMMaybe     DRMStatus = "maybe"
+)
+
+func (d *DRMStatus) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	switch trimmed {
+	case "", "null", "false", `""`, `"false"`:
+		*d = DRMNone
+		return nil
+	case "true", `"true"`:
+		*d = DRMConfirmed
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "maybe":
+			*d = DRMMaybe
+		case "true":
+			*d = DRMConfirmed
+		default:
+			*d = DRMNone
+		}
+		return nil
+	}
+	*d = DRMNone
+	return nil
+}
 
 // ErrorCode classifies engine-level failures into unified-v1 contract codes.
 type ErrorCode string
@@ -109,6 +146,7 @@ type Format struct {
 	LanguagePreference *int              `json:"language_preference,omitempty"`
 	Filesize           *int64            `json:"filesize"`
 	FilesizeApprox     *int64            `json:"filesize_approx"`
+	HasDRM             DRMStatus         `json:"has_drm,omitempty"`
 	HTTPHeaders        map[string]string `json:"http_headers"`
 }
 

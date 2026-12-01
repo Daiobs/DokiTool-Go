@@ -23,6 +23,7 @@ import {
   selectYouTubeMuxPair,
 } from "../../utils/youtubeHelperCore";
 import {
+  audioTrackRoleRank,
   buildCanonicalVariantDescriptor,
   compareCanonicalVariantDesc,
   inferDirectVideoExtension,
@@ -112,15 +113,6 @@ export function isStandaloneAudioVariant(variant: ReadyVariant): boolean {
       ext === "wav" ||
       ext === "flac" ||
       ext === "webm")
-  );
-}
-
-function isDubbedAudioVariant(variant: ReadyVariant): boolean {
-  const role = (variant.metadata?.audio_language_role || "").toLowerCase();
-  const label = variant.label || "";
-  return (
-    role === "alternate" ||
-    /dubbed|auto-dubbed|配音|descriptive|description/i.test(label)
   );
 }
 
@@ -287,7 +279,7 @@ export function selectVariantByPreference(
       plan: SelectedVariantPlan;
       isDownloadable: boolean;
       prefersM4a: boolean;
-      notDubbed: boolean;
+      audioRoleRank: number;
       bitrate: number;
     }> = [];
 
@@ -324,7 +316,7 @@ export function selectVariantByPreference(
           mime === "audio/mp4" ||
           (variant.metadata?.audio_codec || "").toLowerCase().startsWith("mp4a") ||
           (variant.metadata?.audio_codec || "").toLowerCase() === "aac",
-        notDubbed: !isDubbedAudioVariant(variant),
+        audioRoleRank: audioTrackRoleRank(variant),
         bitrate:
           variant.metadata?.audio_bitrate_bps ||
           variant.metadata?.bitrate_bps ||
@@ -385,7 +377,7 @@ export function selectVariantByPreference(
             allowedOrigins,
           ),
           prefersM4a: ext === "m4a" || mime === "audio/mp4" || ext === "mp3",
-          notDubbed: true,
+          audioRoleRank: audioTrackRoleRank(syntheticVariant),
           bitrate:
             syntheticVariant.metadata?.audio_bitrate_bps ||
             syntheticVariant.metadata?.bitrate_bps ||
@@ -427,7 +419,9 @@ export function selectVariantByPreference(
         if (a.isDownloadable !== b.isDownloadable) {
           return a.isDownloadable ? -1 : 1;
         }
-        if (a.notDubbed !== b.notDubbed) return a.notDubbed ? -1 : 1;
+        if (a.audioRoleRank !== b.audioRoleRank) {
+          return b.audioRoleRank - a.audioRoleRank;
+        }
         if (a.prefersM4a !== b.prefersM4a) return a.prefersM4a ? -1 : 1;
         return b.bitrate - a.bitrate;
       });

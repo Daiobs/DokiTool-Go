@@ -4,6 +4,7 @@ import type {
   Delivery,
   MediaItem,
   MediaSelection,
+  MediaWarning,
   ReadyItem,
   Resource,
   Source,
@@ -56,7 +57,7 @@ const object = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 const nonempty = (value: unknown): value is string =>
   typeof value === "string" && !!value.trim();
-const identity = (value: unknown) =>
+const identity = (value: unknown): value is string =>
   nonempty(value) && !/[\x00-\x1f\x7f]/.test(value);
 const unique = (values: string[], label: string) => {
   if (new Set(values).size !== values.length) fail(`${label}重复`);
@@ -845,4 +846,87 @@ export function validateMediaEnvelope(
   return sanitizedAttachments
     ? { ...media, attachments: sanitizedAttachments }
     : media;
+}
+
+const MAX_ENVELOPE_WARNINGS = 12;
+const MAX_WARNING_MESSAGE_CHARS = 300;
+
+function sanitizeWarningMessage(raw: string): string {
+  const cleaned = raw.replace(/[\x00-\x1f\x7f]+/g, " ").trim();
+  if (!cleaned) return "";
+  return cleaned.length > MAX_WARNING_MESSAGE_CHARS
+    ? `${cleaned.slice(0, MAX_WARNING_MESSAGE_CHARS - 1)}…`
+    : cleaned;
+}
+
+/**
+ * Safely extract and normalize top-level Unified-v1 `envelope.warnings` without
+ * mutating the envelope or changing `validateMediaEnvelope`'s wire-data return contract.
+ */
+export function extractEnvelopeWarnings(
+  value: unknown,
+  data?: UnifiedMedia | null,
+): MediaWarning[] {
+  if (!object(value) || !Array.isArray(value.warnings) || !value.warnings.length) {
+    return [];
+  }
+  const validItemIds = data
+    ? new Set(data.items.map((item) => item.id))
+    : null;
+  const seen = new Set<string>();
+  const out: MediaWarning[] = [];
+  for (const raw of value.warnings) {
+    if (!object(raw) || !identity(raw.code) || !nonempty(raw.message)) continue;
+    const code = raw.code.trim();
+    const message = sanitizeWarningMessage(raw.message);
+    if (!code || !message) continue;
+    let itemId: string | undefined;
+    if (raw.item_id !== undefined) {
+      if (!identity(raw.item_id)) continue;
+      const trimmedItemId = raw.item_id.trim();
+      if (validItemIds && !validItemIds.has(trimmedItemId)) continue;
+      itemId = trimmedItemId;
+    }
+    const dedupeKey = `${code}\0${itemId || ""}\0${message}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    out.push(itemId ? { code, message, item_id: itemId } : { code, message });
+    if (out.length >= MAX_ENVELOPE_WARNINGS) break;
+  }
+  return out;
+}
+
+export function mergeMediaWarnings(
+  existing?: readonly MediaWarning[] | null,
+  incoming?: readonly MediaWarning[] | null,
+): MediaWarning[] | undefined {
+  const combined = [...(existing ?? []), ...(incoming ?? [])];
+  if (!combined.length) return undefined;
+  const seen = new Set<string>();
+  const out: MediaWarning[] = [];
+  for (const w of combined) {
+    if (!w || !identity(w.code) || !nonempty(w.message)) continue;
+    const code = w.code.trim();
+    const message = sanitizeWarningMessage(w.message);
+    if (!code || !message) continue;
+    const itemId =
+      typeof w.item_id === "string" && identity(w.item_id)
+        ? w.item_id.trim()
+        : undefined;
+    const key = `${code}\0${itemId || ""}\0${message}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(itemId ? { code, message, item_id: itemId } : { code, message });
+    if (out.length >= MAX_ENVELOPE_WARNINGS) break;
+  }
+  return out.length ? out : undefined;
+}
+
+export function withEnvelopeWarnings(
+  media: UnifiedMedia,
+  envelope: unknown,
+): UnifiedMedia {
+  const warnings = extractEnvelopeWarnings(envelope, media);
+  if (!warnings.length) return media;
+  return { ...media, warnings };
 }

@@ -161,6 +161,18 @@ def _render_platforms_text(summary: dict[str, Any]) -> str:
     return ("\n".join(lines) + "\n") if lines else ""
 
 
+def _format_size_short(size_bytes: Any) -> str:
+    if not isinstance(size_bytes, int) or size_bytes <= 0:
+        return ""
+    if size_bytes >= 1024 * 1024 * 1024:
+        return f"{size_bytes / (1024 * 1024 * 1024):.1f}GiB"
+    if size_bytes >= 1024 * 1024:
+        return f"{size_bytes / (1024 * 1024):.1f}MiB"
+    if size_bytes >= 1024:
+        return f"{size_bytes / 1024:.0f}KiB"
+    return f"{size_bytes}B"
+
+
 def _render_parse_text(summary: dict[str, Any]) -> str:
     lines = [
         f"platform: {summary.get('platform')}",
@@ -168,9 +180,78 @@ def _render_parse_text(summary: dict[str, Any]) -> str:
         f"items: {len(summary.get('items') or [])}",
         f"subtitles: {len(summary.get('subtitles') or [])}",
     ]
+    audio_atts = summary.get("audio_attachments") or []
+    if audio_atts:
+        lines.append(f"audio_attachments: {len(audio_atts)}")
+    for warn in summary.get("warnings") or []:
+        if isinstance(warn, dict):
+            w_code = str(warn.get("code") or "WARNING").strip()
+            w_msg = str(warn.get("message") or "").strip()
+            w_item = str(warn.get("item_id") or "").strip()
+            item_part = f" (item={w_item})" if w_item else ""
+            if w_msg:
+                lines.append(f"warning: [{w_code}]{item_part} {w_msg}")
+        elif isinstance(warn, str) and warn.strip():
+            lines.append(f"warning: {warn.strip()}")
     for item in summary.get("items") or []:
         default_url = (item.get("default") or {}).get("url") if isinstance(item.get("default"), dict) else None
-        lines.append(f"- {item.get('id')} [{item.get('type')}/{item.get('state')}] default={default_url or 'none'}")
+        rec = item.get("recommended_selection") if isinstance(item.get("recommended_selection"), dict) else {}
+        rec_vid = rec.get("default_variant_id") or "none"
+        best_ff = rec.get("best_with_ffmpeg_variant_id")
+        rec_note = f"default={rec_vid}" + (f" best_with_ffmpeg={best_ff}" if best_ff and best_ff != rec_vid else "")
+        lines.append(f"- {item.get('id')} [{item.get('type')}/{item.get('state')}] {rec_note} url={default_url or 'none'}")
+        for var in item.get("variants") or []:
+            if not isinstance(var, dict):
+                continue
+            tags: list[str] = [str(var.get("delivery_kind") or "unknown")]
+            lang = str(var.get("audio_language") or "").strip()
+            role = str(var.get("audio_language_role") or "").strip()
+            if var.get("is_audio_only"):
+                if lang:
+                    tags.append(f"audio:{lang}" + (f"/{role}" if role else ""))
+                else:
+                    tags.append("audio")
+            elif var.get("has_audio") is False:
+                tags.append("video-only")
+            elif lang:
+                tags.append(f"audio:{lang}" + (f"/{role}" if role else ""))
+            size_txt = _format_size_short(var.get("size_bytes"))
+            if size_txt:
+                tags.append(size_txt)
+            cap = var.get("agent_download") if isinstance(var.get("agent_download"), dict) else {}
+            if cap.get("mode"):
+                tags.append(f"agent={cap['mode']}")
+            comp_id = str(cap.get("companion_audio_variant_id") or "").strip()
+            if comp_id:
+                comp_lang = str(cap.get("companion_audio_language") or "").strip()
+                comp_role = str(cap.get("companion_audio_role") or "").strip()
+                comp_suffix = f":{comp_lang}" + (f"/{comp_role}" if comp_role and comp_role != "neutral" else "") if comp_lang else ""
+                tags.append(f"companion={comp_id}{comp_suffix}")
+            lines.append(f"    * {var.get('id')} ({var.get('label') or ''}) [{' | '.join(tags)}]")
+    return "\n".join(lines) + "\n"
+
+
+def _render_download_text(result: dict[str, Any]) -> str:
+    lines = [
+        f"platform: {result.get('platform') or ''}",
+        f"item: {result.get('item_id') or ''}  variant: {result.get('variant_id') or ''}",
+        f"output_dir: {result.get('output_dir') or ''}",
+    ]
+    for entry in result.get("files") or []:
+        if not isinstance(entry, dict):
+            continue
+        size_txt = _format_size_short(entry.get("bytes")) or f"{entry.get('bytes', 0)}B"
+        extras: list[str] = [str(entry.get("role") or "file"), size_txt]
+        if entry.get("audio_included") is False:
+            extras.append("silent")
+        elif entry.get("companion_audio_id"):
+            extras.append(f"muxed_audio={entry['companion_audio_id']}")
+        lines.append(f"- {entry.get('file') or ''} [{' | '.join(extras)}]")
+    for sub in result.get("subtitle_files") or []:
+        if isinstance(sub, dict):
+            lines.append(f"- subtitle: {sub.get('file') or ''} ({sub.get('language') or ''}/{sub.get('track_kind') or ''})")
+    for warn in result.get("warnings") or []:
+        lines.append(f"warning: {warn}")
     return "\n".join(lines) + "\n"
 
 
@@ -261,7 +342,7 @@ def _cmd_download(client: DokiToolClient, args: argparse.Namespace) -> int:
         resume=bool(getattr(args, "resume", False)),
         hls_engine=str(getattr(args, "hls_engine", "builtin")),
     )
-    _emit_output(result, args.format)
+    _emit_output(result, args.format, _render_download_text)
     return 0
 
 
@@ -524,11 +605,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 130
     except DokiToolAuthError as exc:
         sys.stderr.write(f"auth error: {redact_sensitive(str(exc))}\n")
+        next_steps = exc.guidance.get("next_steps") if isinstance(getattr(exc, "guidance", None), dict) else None
+        if next_steps:
+            sys.stderr.write(f"hint: {redact_sensitive(str(next_steps[0]))}\n")
         return 3
     except SecurityError as exc:
         sys.stderr.write(f"security error: {redact_sensitive(str(exc))}\n")
         return 2
-    except (DokiToolAPIError, DownloadError, ValueError, OSError, RuntimeError) as exc:
+    except DokiToolAPIError as exc:
+        sys.stderr.write(f"error: {redact_sensitive(str(exc))}\n")
+        next_steps = exc.guidance.get("next_steps") if isinstance(getattr(exc, "guidance", None), dict) else None
+        if next_steps:
+            sys.stderr.write(f"hint: {redact_sensitive(str(next_steps[0]))}\n")
+        return 1
+    except DownloadError as exc:
+        sys.stderr.write(f"error: {redact_sensitive(str(exc))}\n")
+        if getattr(exc, "next_step", None):
+            sys.stderr.write(f"hint: {redact_sensitive(str(exc.next_step))}\n")
+        return 1
+    except (ValueError, OSError, RuntimeError) as exc:
         sys.stderr.write(f"error: {redact_sensitive(str(exc))}\n")
         return 1
 

@@ -114,10 +114,64 @@ func (p *Parser) Parse(ctx context.Context, input string, now int64) (unified.Ob
 		return unified.ContractError("UPSTREAM_INVALID_RESPONSE", "Pinterest 响应解析失败，请稍后重试", true), nil
 	}
 	if env.ResourceResponse.Status != "success" || env.ResourceResponse.Data == nil {
-		return unified.ContractError("CONTENT_UNAVAILABLE", "该 Pinterest 作品不存在或不可访问", false), nil
+		return classifyPinResourceFailure(env), nil
 	}
 
 	return formatPinData(env.ResourceResponse.Data, pinID, canonicalURL, now), nil
+}
+
+func classifyPinResourceFailure(env pinResourceEnvelope) unified.Object {
+	rr := env.ResourceResponse
+	status := strings.ToLower(strings.TrimSpace(rr.Status))
+	httpStatus := rr.HTTPStatus
+	errMsg := ""
+	if rr.Error != nil {
+		if httpStatus < http.StatusBadRequest && rr.Error.HTTPStatus > 0 {
+			httpStatus = rr.Error.HTTPStatus
+		}
+		errMsg = rr.Error.Message
+	}
+	combinedMsg := strings.ToLower(strings.TrimSpace(rr.Message + " " + errMsg))
+
+	switch {
+	case httpStatus == http.StatusTooManyRequests:
+		return unified.ContractError("RATE_LIMITED", "Pinterest 请求过于频繁，请稍后重试", true)
+	case httpStatus == http.StatusUnauthorized || httpStatus == http.StatusForbidden:
+		return unified.ContractError("UPSTREAM_BLOCKED", "Pinterest 暂时拒绝访问，请稍后重试", true)
+	case httpStatus == http.StatusNotFound || httpStatus == http.StatusGone:
+		return unified.ContractError("CONTENT_UNAVAILABLE", "该 Pinterest 作品不存在或不可访问", false)
+	case status == "success" && rr.Data == nil:
+		return unified.ContractError("CONTENT_UNAVAILABLE", "该 Pinterest 作品不存在或不可访问", false)
+	case httpStatus >= http.StatusInternalServerError:
+		return unified.ContractError("UPSTREAM_UNAVAILABLE", "Pinterest 上游服务暂时不可用，请稍后重试", true)
+	case (httpStatus == 0 || httpStatus == http.StatusOK || httpStatus == http.StatusBadRequest) && isExplicitPinNotFoundMessage(combinedMsg):
+		return unified.ContractError("CONTENT_UNAVAILABLE", "该 Pinterest 作品不存在或不可访问", false)
+	case status == "" && rr.Error == nil && httpStatus == 0 && combinedMsg == "":
+		return unified.ContractError("UPSTREAM_INVALID_RESPONSE", "Pinterest 响应格式异常，请稍后重试", true)
+	default:
+		return unified.ContractError("UPSTREAM_UNAVAILABLE", "Pinterest 业务接口暂时异常，请稍后重试", true)
+	}
+}
+
+func isExplicitPinNotFoundMessage(lowerMsg string) bool {
+	if lowerMsg == "" {
+		return false
+	}
+	for _, needle := range []string{
+		"pin not found",
+		"not found",
+		"does not exist",
+		"doesn't exist",
+		"has been deleted",
+		"deleted",
+		"private",
+		"secret board",
+	} {
+		if strings.Contains(lowerMsg, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func buildPinResourceURL(pinID string) string {
