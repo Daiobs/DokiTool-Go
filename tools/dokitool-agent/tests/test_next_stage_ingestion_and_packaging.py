@@ -3,6 +3,7 @@ high-density media digest, ASR audio selection, windowed subtitles, and batch tr
 """
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
@@ -877,6 +878,127 @@ class MediaIngestionLayerTests(unittest.TestCase):
                     f"Queued URLs must not run after 401 abort (workers={workers}, dispatched={dispatched})",
                 )
                 self.assertIn("https://example.com/u0", dispatched)
+
+    def test_concurrent_triage_401_confirmed_future_cancel_preserves_auth_error_across_api_mcp_and_cli(self) -> None:
+        # G3-F01 deterministic regression: force queued futures to remain PENDING when
+        # auth_abort triggers pending.cancel() -> True, verifying that as_completed() yielding
+        # cancelled futures NEVER leaks concurrent.futures.CancelledError as MCP INTERNAL_ERROR
+        # or crashes CLI, and ALWAYS preserves DokiToolAuthError (MCP auth_error, CLI rc=3).
+        orig_cancel = concurrent.futures.Future.cancel
+        orig_submit = concurrent.futures.ThreadPoolExecutor.submit
+
+        for workers in (2, 3):
+            urls = [f"https://example.com/u{i}" for i in range(6)]
+            expected_queued = len(urls) - workers
+
+            for layer in ("api", "mcp", "cli"):
+                with self.subTest(max_workers=workers, layer=layer):
+                    entered = threading.Barrier(workers, timeout=3.0)
+                    release_after_cancel = threading.Event()
+                    lock = threading.Lock()
+                    active = 0
+                    peak_active = 0
+                    dispatched: list[str] = []
+                    cancel_transitions = 0
+
+                    def _spy_cancel(fut: concurrent.futures.Future) -> bool:
+                        nonlocal cancel_transitions
+                        was_cancelled = fut.cancelled()
+                        res = orig_cancel(fut)
+                        if res and not was_cancelled:
+                            with lock:
+                                cancel_transitions += 1
+                            release_after_cancel.set()
+                        return res
+
+                    def _tracked_submit(pool: concurrent.futures.ThreadPoolExecutor, fn, *args, **kwargs):
+                        fut = orig_submit(pool, fn, *args, **kwargs)
+                        # Hold u0's worker briefly on done-callback so main thread deterministically
+                        # runs pending.cancel() while u[workers..] are still PENDING in _work_queue.
+                        if args and args[0] == 0:
+                            fut.add_done_callback(lambda _f: release_after_cancel.wait(timeout=3.0))
+                        return fut
+
+                    def _controlled_parse(url: str, *, platform: str | None = None, debug: bool = False) -> dict:
+                        nonlocal active, peak_active
+                        del platform, debug
+                        with lock:
+                            active += 1
+                            if active > peak_active:
+                                peak_active = active
+                            dispatched.append(url)
+                        try:
+                            entered.wait()
+                            if url.endswith("/u0"):
+                                raise api_client.DokiToolAuthError(401, "INVALID_INPUT", "Invalid Bearer token")
+                            release_after_cancel.wait(timeout=3.0)
+                            return {
+                                "schema_version": "1.0",
+                                "code": "OK",
+                                "data": {"platform": "x", "content_id": url.rsplit("/", 1)[-1], "title": "OK", "items": []},
+                            }
+                        finally:
+                            with lock:
+                                active -= 1
+
+                    with mock.patch.object(concurrent.futures.Future, "cancel", _spy_cancel), \
+                         mock.patch.object(concurrent.futures.ThreadPoolExecutor, "submit", _tracked_submit), \
+                         mock.patch.object(self.client, "parse", side_effect=_controlled_parse):
+                        if layer == "api":
+                            with self.assertRaises(api_client.DokiToolAuthError):
+                                api_client.triage_media_urls(self.client, urls, max_workers=workers, max_urls=10)
+                        elif layer == "mcp":
+                            srv = mcp_server.DokiToolMCPServer(self.client, fetcher=self.local_fetcher)
+                            resp = srv.handle_request({
+                                "jsonrpc": "2.0",
+                                "id": 77,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "dokitool_triage_urls",
+                                    "arguments": {"urls": urls, "max_workers": workers},
+                                },
+                            })
+                            self.assertTrue(resp["result"]["isError"])
+                            err = resp["result"]["structuredContent"]["error"]
+                            self.assertEqual(err["code"], "INVALID_INPUT")
+                            self.assertEqual(err["category"], "auth_error")
+                            self.assertFalse(err["retryable"])
+                        else:
+                            err_buf = io.StringIO()
+                            with mock.patch.object(cli, "DokiToolClient", return_value=self.client), \
+                                 mock.patch("sys.stderr", err_buf):
+                                rc = cli.main(["triage", *urls, "--workers", str(workers)])
+                            self.assertEqual(rc, 3, msg=err_buf.getvalue())
+                            self.assertIn("auth error:", err_buf.getvalue())
+
+                    self.assertEqual(
+                        cancel_transitions,
+                        expected_queued,
+                        f"Expected {expected_queued} queued futures cancelled (got {cancel_transitions})",
+                    )
+                    self.assertEqual(len(dispatched), workers)
+                    self.assertLessEqual(peak_active, workers)
+
+    def test_concurrent_triage_does_not_swallow_unexpected_external_cancelled_error(self) -> None:
+        # If a future raises CancelledError WITHOUT auth_abort having cancelled it, it must propagate.
+        orig_submit = concurrent.futures.ThreadPoolExecutor.submit
+
+        def _pre_cancelled_submit(pool: concurrent.futures.ThreadPoolExecutor, fn, *args, **kwargs):
+            if args and args[0] == 1:
+                fut: concurrent.futures.Future = concurrent.futures.Future()
+                fut.cancel()
+                fut.set_running_or_notify_cancel()
+                return fut
+            return orig_submit(pool, fn, *args, **kwargs)
+
+        with mock.patch.object(concurrent.futures.ThreadPoolExecutor, "submit", _pre_cancelled_submit):
+            with self.assertRaises(concurrent.futures.CancelledError):
+                api_client.triage_media_urls(
+                    self.client,
+                    ["https://www.xiaohongshu.com/explore/xhs999", "https://www.youtube.com/watch?v=longsub"],
+                    max_workers=2,
+                    max_urls=10,
+                )
 
     def test_digest_caps_adversarial_oversized_fields_and_redacts_item_errors(self) -> None:
         secret_tok = "SUPER_SECRET_TOKEN_1234567890"

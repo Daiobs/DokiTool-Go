@@ -5,7 +5,7 @@ Zero third-party dependencies (Python 3.9+ standard library only).
 from __future__ import annotations
 
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 import copy
 import json
 import os
@@ -2025,15 +2025,24 @@ def triage_media_urls(
             if row is not None:
                 results_by_idx[i] = row
     else:
+        cancelled_by_abort: set[Any] = set()
         with ThreadPoolExecutor(max_workers=worker_count) as pool:
             futures = [pool.submit(_run_one, i, u) for i, u in enumerate(cleaned_inputs)]
             for fut in as_completed(futures):
-                idx, row = fut.result()
+                if fut in cancelled_by_abort and fut.cancelled():
+                    continue
+                try:
+                    idx, row = fut.result()
+                except CancelledError:
+                    if auth_abort.is_set() and fut in cancelled_by_abort:
+                        continue
+                    raise
                 if row is not None:
                     results_by_idx[idx] = row
                 if auth_abort.is_set():
                     for pending in futures:
-                        pending.cancel()
+                        if pending not in cancelled_by_abort and pending.cancel():
+                            cancelled_by_abort.add(pending)
 
     if auth_error_holder:
         raise auth_error_holder[0]
