@@ -17,24 +17,64 @@ from typing import Any, Sequence
 
 import urllib.parse
 
-_MODULE_DIR = str(Path(__file__).resolve().parent)
-if _MODULE_DIR not in sys.path:
-    sys.path.insert(0, _MODULE_DIR)
+if __package__:
+    from .api_client import (
+        DEFAULT_DIGEST_DESC_CHARS,
+        DEFAULT_DIGEST_ITEM_LIMIT,
+        DokiToolAPIError,
+        DokiToolAuthError,
+        DokiToolClient,
+        MAX_TRIAGE_URLS_CLI,
+        MAX_TRIAGE_WORKERS,
+        SCHEMA_VERSION,
+        build_media_digest,
+        summarize_parse_result,
+        summarize_platforms,
+        triage_media_urls,
+    )
+    from .chunked_downloader import DEFAULT_CONNECTIONS, MAX_CONNECTIONS
+    from .downloader import DownloadError, download_media, write_subtitle_files
+    from .hls_downloader import VALID_HLS_ENGINES
+    from .mcp_server import DokiToolMCPServer
+    from .security import (
+        DEFAULT_API_BASE,
+        MAX_SUBTITLE_BYTES,
+        SecurityError,
+        is_hosted_public_api_base,
+        redact_sensitive,
+    )
+    from .subtitles import DEFAULT_ANCHOR_INTERVAL_SEC, extract_subtitles_from_data
+else:
+    _MODULE_DIR = str(Path(__file__).resolve().parent)
+    if _MODULE_DIR not in sys.path:
+        sys.path.insert(0, _MODULE_DIR)
 
-from api_client import (
-    DokiToolAPIError,
-    DokiToolAuthError,
-    DokiToolClient,
-    SCHEMA_VERSION,
-    summarize_parse_result,
-    summarize_platforms,
-)
-from chunked_downloader import DEFAULT_CONNECTIONS, MAX_CONNECTIONS
-from downloader import DownloadError, download_media, write_subtitle_files
-from hls_downloader import VALID_HLS_ENGINES
-from mcp_server import DokiToolMCPServer
-from security import DEFAULT_API_BASE, MAX_SUBTITLE_BYTES, SecurityError, redact_sensitive
-from subtitles import extract_subtitles_from_data
+    from api_client import (
+        DEFAULT_DIGEST_DESC_CHARS,
+        DEFAULT_DIGEST_ITEM_LIMIT,
+        DokiToolAPIError,
+        DokiToolAuthError,
+        DokiToolClient,
+        MAX_TRIAGE_URLS_CLI,
+        MAX_TRIAGE_WORKERS,
+        SCHEMA_VERSION,
+        build_media_digest,
+        summarize_parse_result,
+        summarize_platforms,
+        triage_media_urls,
+    )
+    from chunked_downloader import DEFAULT_CONNECTIONS, MAX_CONNECTIONS
+    from downloader import DownloadError, download_media, write_subtitle_files
+    from hls_downloader import VALID_HLS_ENGINES
+    from mcp_server import DokiToolMCPServer
+    from security import (
+        DEFAULT_API_BASE,
+        MAX_SUBTITLE_BYTES,
+        SecurityError,
+        is_hosted_public_api_base,
+        redact_sensitive,
+    )
+    from subtitles import DEFAULT_ANCHOR_INTERVAL_SEC, extract_subtitles_from_data
 
 
 def _has_forbidden_token_flag(argv: Sequence[str]) -> bool:
@@ -82,13 +122,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_plat = sub.add_parser("platforms", help="List enabled platforms on the DokiTool instance", allow_abbrev=False)
     _add_shared_args(p_plat)
 
+    p_inspect = sub.add_parser("inspect", help="High-density, context-bounded media digest without raw signed CDN URLs", allow_abbrev=False)
+    _add_shared_args(p_inspect)
+    p_inspect.add_argument("url", help="Share URL or share text containing a URL")
+    p_inspect.add_argument("--platform", help="Optional platform ID (default: auto-routing)")
+    p_inspect.add_argument("--resolve-item", help="Resolve a specific deferred item_id via /api/resolve")
+    p_inspect.add_argument("--item-offset", type=int, default=0, help="Item pagination offset (default: 0)")
+    p_inspect.add_argument("--item-limit", type=int, default=DEFAULT_DIGEST_ITEM_LIMIT, help=f"Max items per page (default: {DEFAULT_DIGEST_ITEM_LIMIT})")
+    p_inspect.add_argument("--max-description-chars", type=int, default=DEFAULT_DIGEST_DESC_CHARS, help=f"Max description characters (default: {DEFAULT_DIGEST_DESC_CHARS})")
+
     p_parse = sub.add_parser("parse", help="Parse a single share URL or share text", allow_abbrev=False)
     _add_shared_args(p_parse)
     p_parse.add_argument("url", help="Share URL or share text containing a URL")
     p_parse.add_argument("--platform", help="Optional platform ID (default: auto-routing)")
     p_parse.add_argument("--debug", action="store_true", help="Request debug diagnostic view")
     p_parse.add_argument("--resolve-item", help="Resolve a specific deferred item_id via /api/resolve")
+    p_parse.add_argument("--item-offset", type=int, default=0, help="Optional item pagination offset (default: 0)")
+    p_parse.add_argument("--item-limit", type=int, default=None, help="Optional max items returned")
     p_parse.add_argument("--raw", action="store_true", help="Include raw Unified-v1 JSON envelope")
+
+    p_triage = sub.add_parser("triage", help=f"Clean, deduplicate, and triage up to {MAX_TRIAGE_URLS_CLI} share URLs/texts", allow_abbrev=False)
+    _add_shared_args(p_triage)
+    p_triage.add_argument("urls", nargs="+", help=f"1..{MAX_TRIAGE_URLS_CLI} share URLs or share-text strings")
+    p_triage.add_argument("--platform", help="Optional explicit platform ID applied to all URLs")
+    p_triage.add_argument("--workers", type=int, default=2, help=f"Bounded concurrency (1..{MAX_TRIAGE_WORKERS}, default: 2)")
 
     p_sub = sub.add_parser("subtitles", help="Discover and extract public subtitle tracks", allow_abbrev=False)
     _add_shared_args(p_sub)
@@ -96,7 +153,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_sub.add_argument("--platform", help="Optional platform ID")
     p_sub.add_argument("--lang", help="Language code or comma-separated list (e.g. zh,en)")
     p_sub.add_argument("--track-kind", choices=("all", "manual", "auto"), default="all")
-    p_sub.add_argument("--sub-format", choices=("text", "vtt", "srt", "raw"), default="text")
+    p_sub.add_argument("--sub-format", choices=("text", "timestamped", "vtt", "srt", "raw"), default="text")
+    p_sub.add_argument("--start-sec", type=float, default=None, help="Optional inclusive window start time in seconds")
+    p_sub.add_argument("--end-sec", type=float, default=None, help="Optional inclusive window end time in seconds")
+    p_sub.add_argument("--anchor-interval", type=int, default=DEFAULT_ANCHOR_INTERVAL_SEC, help=f"Timestamp anchor interval in seconds for --sub-format timestamped (default: {DEFAULT_ANCHOR_INTERVAL_SEC})")
+    p_sub.add_argument("--offset-chars", type=int, default=0, help="Optional character pagination offset (default: 0)")
+    p_sub.add_argument("--max-chars", type=int, default=None, help="Optional maximum characters returned per track")
     p_sub.add_argument("--list-only", action="store_true", help="Only list available subtitle tracks")
     p_sub.add_argument("--all-tracks", action="store_true", help="Fetch all matching subtitle tracks")
     p_sub.add_argument("--allow-write", action="store_true", help="Explicit opt-in to write subtitle files locally")
@@ -120,7 +182,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--with-subtitles", action="store_true", help="Also fetch and save matching subtitles")
     p_dl.add_argument("--lang", help="Subtitle language filter when --with-subtitles is set")
     p_dl.add_argument("--track-kind", choices=("all", "manual", "auto"), default="all")
-    p_dl.add_argument("--sub-format", choices=("text", "vtt", "srt", "raw"), default="vtt")
+    p_dl.add_argument("--sub-format", choices=("text", "timestamped", "vtt", "srt", "raw"), default="vtt")
 
     p_auth = sub.add_parser("verify-auth", help="Verify least-privilege Agent/Friend/Owner Bearer key isolation without printing tokens", allow_abbrev=False)
     _add_shared_args(p_auth)
@@ -146,6 +208,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument("--allow-write", action="store_true", help="Explicit opt-in to expose dokitool_download_media")
     p_mcp.add_argument("--output-dir", type=Path, help="Jailed output root for opt-in writes (requires --allow-write)")
     p_mcp.add_argument("--allow-ffmpeg", action="store_true", help="Explicit opt-in to allow ffmpeg muxing in MCP downloads")
+    p_mcp.add_argument(
+        "--allow-anonymous",
+        action="store_true",
+        help="Explicit opt-in to run MCP without DOKITOOL_API_TOKEN against the public hosted snap.dokitool.com anonymous pool",
+    )
     return parser
 
 
@@ -357,20 +424,131 @@ def _render_subtitles_text(result: dict[str, Any]) -> str:
     return "\n".join(blocks)
 
 
-def _cmd_parse(client: DokiToolClient, args: argparse.Namespace) -> int:
-    env = client.parse(args.url, platform=args.platform, debug=args.debug)
-    if args.resolve_item:
-        data = env.get("data") if isinstance(env, dict) and isinstance(env.get("data"), dict) else {}
-        raw_items = data.get("items")
-        items = raw_items if isinstance(raw_items, list) else []
-        target = next((it for it in items if isinstance(it, dict) and it.get("id") == args.resolve_item), None)
-        if target is None:
-            raise DokiToolAPIError(404, "CONTENT_UNAVAILABLE", f"Item not found: {args.resolve_item}")
-        resolve_url = target.get("resolve_url")
-        if target.get("state") == "deferred" and isinstance(resolve_url, str) and resolve_url.strip():
-            env = client.resolve(resolve_url)
-    _emit_output(summarize_parse_result(env, include_raw=args.raw), args.format, _render_parse_text)
+def _render_inspect_text(digest: dict[str, Any]) -> str:
+    overview = digest.get("media_overview") or {}
+    author_name = (digest.get("author") or {}).get("name") if isinstance(digest.get("author"), dict) else ""
+    lines = [
+        f"platform: {digest.get('platform') or ''}",
+        f"title: {digest.get('title') or ''}",
+    ]
+    if author_name:
+        lines.append(f"author: {author_name}")
+    if digest.get("published_at"):
+        lines.append(f"published_at: {digest['published_at']}")
+    if isinstance(digest.get("duration_ms"), int) and digest["duration_ms"] > 0:
+        lines.append(f"duration_sec: {digest['duration_ms'] / 1000.0:.1f}")
+    if digest.get("statistics"):
+        stats_str = ", ".join(f"{k}={v}" for k, v in digest["statistics"].items())
+        lines.append(f"statistics: {stats_str}")
+    if digest.get("tags"):
+        lines.append(f"tags: {', '.join(digest['tags'])}")
+    if digest.get("description"):
+        lines.append(f"description: {digest['description']}")
+    lines.append(
+        f"items: total={overview.get('items_total', 0)} ready={overview.get('ready_count', 0)} "
+        f"deferred={overview.get('deferred_count', 0)} subtitles={overview.get('subtitle_count', 0)}"
+    )
+    if overview.get("subtitle_languages"):
+        lines.append(f"subtitle_languages: {', '.join(overview['subtitle_languages'])}")
+    for item in digest.get("items") or []:
+        parts = [f"{item.get('type')}/{item.get('state')}"]
+        if item.get("resolutions"):
+            parts.append("res=" + ",".join(f"{h}p" for h in item["resolutions"][:4]))
+        asr = item.get("asr_audio_candidate")
+        if isinstance(asr, dict) and asr.get("source"):
+            parts.append(f"asr={asr['source']}")
+        title_part = f" {item['title']}" if item.get("title") else ""
+        lines.append(f"- {item.get('id')} [{' | '.join(parts)}]{title_part}")
+    pag = digest.get("item_pagination") or {}
+    if pag.get("has_more"):
+        lines.append(f"... more items available (next --item-offset {pag.get('next_offset')})")
+    return "\n".join(lines) + "\n"
+
+
+def _render_triage_text(report: dict[str, Any]) -> str:
+    lines = [
+        f"triage: unique={report.get('unique_count', 0)} ok={report.get('ok_count', 0)} "
+        f"error={report.get('error_count', 0)} duplicates={report.get('duplicate_count', 0)}"
+    ]
+    for row in report.get("results") or []:
+        if row.get("status") == "ok":
+            subs = f"subs={row.get('subtitle_count', 0)}"
+            asr = f"asr={row.get('asr_audio_source', 'none')}"
+            lines.append(
+                f"[{row['index'] + 1}] OK  {row.get('platform') or '-'} | {row.get('title') or ''} "
+                f"({subs}, {asr}, items={row.get('items_total', 0)})"
+            )
+        else:
+            err = row.get("error") or {}
+            lines.append(
+                f"[{row['index'] + 1}] ERR {err.get('code') or 'ERROR'}: {err.get('message') or ''}"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def _resolve_optional_item(client: DokiToolClient, env: dict[str, Any], resolve_item: str | None) -> dict[str, Any]:
+    if not resolve_item:
+        return env
+    data = env.get("data") if isinstance(env, dict) and isinstance(env.get("data"), dict) else {}
+    raw_items = data.get("items")
+    items = raw_items if isinstance(raw_items, list) else []
+    target = next((it for it in items if isinstance(it, dict) and it.get("id") == resolve_item), None)
+    if target is None:
+        raise DokiToolAPIError(404, "CONTENT_UNAVAILABLE", f"Item not found: {resolve_item}")
+    resolve_url = target.get("resolve_url")
+    if target.get("state") == "deferred" and isinstance(resolve_url, str) and resolve_url.strip():
+        return client.resolve(resolve_url)
+    return env
+
+
+def _cmd_inspect(client: DokiToolClient, args: argparse.Namespace) -> int:
+    env = _resolve_optional_item(
+        client,
+        client.parse(args.url, platform=args.platform, debug=False),
+        args.resolve_item,
+    )
+    digest = build_media_digest(
+        env,
+        item_offset=int(args.item_offset),
+        item_limit=int(args.item_limit),
+        max_description_chars=int(args.max_description_chars),
+        extra_secrets=client._extra_secrets(),
+    )
+    _emit_output(digest, args.format, _render_inspect_text)
     return 0
+
+
+def _cmd_parse(client: DokiToolClient, args: argparse.Namespace) -> int:
+    env = _resolve_optional_item(
+        client,
+        client.parse(args.url, platform=args.platform, debug=args.debug),
+        args.resolve_item,
+    )
+    _emit_output(
+        summarize_parse_result(
+            env,
+            include_raw=args.raw,
+            extra_secrets=client._extra_secrets(),
+            item_offset=int(getattr(args, "item_offset", 0) or 0),
+            item_limit=getattr(args, "item_limit", None),
+        ),
+        args.format,
+        _render_parse_text,
+    )
+    return 0
+
+
+def _cmd_triage(client: DokiToolClient, args: argparse.Namespace) -> int:
+    report = triage_media_urls(
+        client,
+        args.urls,
+        platform=args.platform,
+        max_workers=int(args.workers),
+        max_urls=MAX_TRIAGE_URLS_CLI,
+        extra_secrets=client._extra_secrets(),
+    )
+    _emit_output(report, args.format, _render_triage_text)
+    return 0 if report["ok_count"] > 0 else 1
 
 
 def _cmd_subtitles(client: DokiToolClient, args: argparse.Namespace) -> int:
@@ -393,6 +571,11 @@ def _cmd_subtitles(client: DokiToolClient, args: argparse.Namespace) -> int:
         select_all=args.all_tracks,
         list_only=args.list_only,
         max_bytes=MAX_SUBTITLE_BYTES,
+        start_sec=getattr(args, "start_sec", None),
+        end_sec=getattr(args, "end_sec", None),
+        anchor_interval_sec=int(getattr(args, "anchor_interval", DEFAULT_ANCHOR_INTERVAL_SEC)),
+        offset_chars=int(getattr(args, "offset_chars", 0) or 0),
+        max_chars=getattr(args, "max_chars", None),
     )
     if args.allow_write and args.output_dir is not None and result["tracks"]:
         prefix = f"{result.get('platform') or 'media'}_{result.get('content_id') or 'sub'}"
@@ -671,8 +854,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "platforms":
             _emit_output(summarize_platforms(client.list_platforms()), args.format, _render_platforms_text)
             return 0
+        if args.command == "inspect":
+            return _cmd_inspect(client, args)
         if args.command == "parse":
             return _cmd_parse(client, args)
+        if args.command == "triage":
+            return _cmd_triage(client, args)
         if args.command == "subtitles":
             return _cmd_subtitles(client, args)
         if args.command == "download":
@@ -686,11 +873,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.allow_ffmpeg and not (args.allow_write and args.output_dir is not None):
                 sys.stderr.write("error: --allow-ffmpeg requires --allow-write and --output-dir <dir>\n")
                 return 2
+            if (
+                not args.allow_anonymous
+                and is_hosted_public_api_base(client.api_base)
+                and not client.has_token
+            ):
+                sys.stderr.write(
+                    "security error: MCP server targeting hosted https://snap.dokitool.com requires "
+                    "DOKITOOL_API_TOKEN in the environment to protect the shared anonymous human pool.\n"
+                    "hint: Set DOKITOOL_API_TOKEN, point --api-base to a self-hosted instance, or pass "
+                    "--allow-anonymous for explicit low-rate read-only testing.\n"
+                )
+                return 2
             server = DokiToolMCPServer(
                 client,
                 allow_write=args.allow_write,
                 output_dir=args.output_dir,
                 allow_ffmpeg=args.allow_ffmpeg,
+                allow_anonymous_hosted=bool(args.allow_anonymous),
             )
             return server.serve_forever()
         return 2

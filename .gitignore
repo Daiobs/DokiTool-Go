@@ -15,6 +15,8 @@ frontend/.ssg/
 __pycache__/
 *.py[cod]
 *.tsbuildinfo
+*.egg-info/
+tools/dokitool-agent/build/
 
 # Go build & test binaries
 *.test

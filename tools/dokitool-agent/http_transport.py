@@ -17,12 +17,20 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from security import (
-    FetchResponse, HTTPStatusError, MAX_ERROR_BODY_BYTES, MAX_MEDIA_BYTES, MAX_REDIRECTS,
-    STANDARD_HTTP_PORTS, STREAM_CHUNK_BYTES, SecurityError, SizeLimitExceededError,
-    build_media_headers, is_loopback_host, is_public_ip, resolve_jailed_path,
-    validate_and_resolve_remote_url,
-)
+if __package__:
+    from .security import (
+        FetchResponse, HTTPStatusError, MAX_ERROR_BODY_BYTES, MAX_MEDIA_BYTES, MAX_REDIRECTS,
+        STANDARD_HTTP_PORTS, STREAM_CHUNK_BYTES, SecurityError, SizeLimitExceededError,
+        build_media_headers, is_loopback_host, is_public_ip, resolve_jailed_path,
+        validate_and_resolve_remote_url,
+    )
+else:
+    from security import (
+        FetchResponse, HTTPStatusError, MAX_ERROR_BODY_BYTES, MAX_MEDIA_BYTES, MAX_REDIRECTS,
+        STANDARD_HTTP_PORTS, STREAM_CHUNK_BYTES, SecurityError, SizeLimitExceededError,
+        build_media_headers, is_loopback_host, is_public_ip, resolve_jailed_path,
+        validate_and_resolve_remote_url,
+    )
 
 _POOL_MAX_IDLE_TOTAL = 32
 _POOL_MAX_IDLE_PER_KEY = 8

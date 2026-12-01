@@ -6,19 +6,100 @@ Stdout emits strictly newline-delimited JSON-RPC 2.0 responses; diagnostics go t
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
 from typing import Any, Callable, TextIO
 
-from api_client import DokiToolAPIError, DokiToolClient, summarize_parse_result, summarize_platforms
-from downloader import DownloadError, download_media
-from security import AGENT_VERSION, MAX_SUBTITLE_BYTES, SafeHTTPFetcher, SecurityError, redact_sensitive, validate_output_dir
-from subtitles import extract_subtitles_from_data
+if __package__:
+    from .api_client import (
+        DEFAULT_DIGEST_DESC_CHARS,
+        DEFAULT_DIGEST_ITEM_LIMIT,
+        DokiToolAPIError,
+        DokiToolClient,
+        MAX_DIGEST_DESC_CHARS,
+        MAX_DIGEST_ITEM_LIMIT,
+        MAX_TRIAGE_URLS_MCP,
+        MAX_TRIAGE_WORKERS,
+        build_media_digest,
+        summarize_parse_result,
+        summarize_platforms,
+        triage_media_urls,
+    )
+    from .downloader import DownloadError, download_media
+    from .security import (
+        AGENT_VERSION,
+        MAX_SUBTITLE_BYTES,
+        SafeHTTPFetcher,
+        SecurityError,
+        is_hosted_public_api_base,
+        redact_sensitive,
+        validate_output_dir,
+    )
+    from .subtitles import (
+        DEFAULT_ANCHOR_INTERVAL_SEC,
+        DEFAULT_MCP_SUBTITLE_MAX_CHARS,
+        HARD_MAX_SUBTITLE_CHARS,
+        MAX_ANCHOR_INTERVAL_SEC,
+        MIN_ANCHOR_INTERVAL_SEC,
+        extract_subtitles_from_data,
+    )
+else:
+    _MODULE_DIR = str(Path(__file__).resolve().parent)
+    if _MODULE_DIR not in sys.path:
+        sys.path.insert(0, _MODULE_DIR)
+    from api_client import (
+        DEFAULT_DIGEST_DESC_CHARS,
+        DEFAULT_DIGEST_ITEM_LIMIT,
+        DokiToolAPIError,
+        DokiToolClient,
+        MAX_DIGEST_DESC_CHARS,
+        MAX_DIGEST_ITEM_LIMIT,
+        MAX_TRIAGE_URLS_MCP,
+        MAX_TRIAGE_WORKERS,
+        build_media_digest,
+        summarize_parse_result,
+        summarize_platforms,
+        triage_media_urls,
+    )
+    from downloader import DownloadError, download_media
+    from security import (
+        AGENT_VERSION,
+        MAX_SUBTITLE_BYTES,
+        SafeHTTPFetcher,
+        SecurityError,
+        is_hosted_public_api_base,
+        redact_sensitive,
+        validate_output_dir,
+    )
+    from subtitles import (
+        DEFAULT_ANCHOR_INTERVAL_SEC,
+        DEFAULT_MCP_SUBTITLE_MAX_CHARS,
+        HARD_MAX_SUBTITLE_CHARS,
+        MAX_ANCHOR_INTERVAL_SEC,
+        MIN_ANCHOR_INTERVAL_SEC,
+        extract_subtitles_from_data,
+    )
 
-MCP_PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_MCP_PROTOCOL_VERSIONS: tuple[str, ...] = (
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+)
+MCP_PROTOCOL_VERSION = SUPPORTED_MCP_PROTOCOL_VERSIONS[0]
 SERVER_INFO = {"name": "dokitool-agent", "version": AGENT_VERSION}
 MAX_MCP_LINE_BYTES = 1024 * 1024
+
+
+def negotiate_protocol_version(requested: Any) -> str:
+    """Negotiate MCP protocolVersion against declared supported versions (spec-compliant fallback)."""
+    if isinstance(requested, str):
+        candidate = requested.strip()
+        if candidate in SUPPORTED_MCP_PROTOCOL_VERSIONS:
+            return candidate
+    return MCP_PROTOCOL_VERSION
 
 _READ_ONLY_ANNOTATIONS: dict[str, bool] = {
     "readOnlyHint": True,
@@ -45,8 +126,26 @@ _READ_ONLY_TOOLS: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "name": "dokitool_inspect_media",
+        "description": "Recommended first-step media perception digest (read-only): returns title, author, published_at, description/caption, tags, statistics, duration, subtitle/ASR-audio availability, and paginated items with zero raw signed CDN URLs.",
+        "annotations": dict(_READ_ONLY_ANNOTATIONS),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Share URL or share text containing a URL."},
+                "platform": {"type": "string", "description": "Optional platform ID (omit or 'all' for auto-routing)."},
+                "resolve_item_id": {"type": "string", "description": "Optional deferred item_id to resolve via /api/resolve."},
+                "item_offset": {"type": "integer", "minimum": 0, "default": 0, "description": "Start index for item pagination (default: 0)."},
+                "item_limit": {"type": "integer", "minimum": 1, "maximum": MAX_DIGEST_ITEM_LIMIT, "default": DEFAULT_DIGEST_ITEM_LIMIT, "description": f"Max items returned per page (1..{MAX_DIGEST_ITEM_LIMIT}, default: {DEFAULT_DIGEST_ITEM_LIMIT})."},
+                "max_description_chars": {"type": "integer", "minimum": 0, "maximum": MAX_DIGEST_DESC_CHARS, "default": DEFAULT_DIGEST_DESC_CHARS, "description": f"Max description characters to include (0..{MAX_DIGEST_DESC_CHARS}, default: {DEFAULT_DIGEST_DESC_CHARS})."},
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "dokitool_parse_media",
-        "description": "Parse a single share URL or share text into normalized Unified-v1 media items, variants, and subtitle track metadata (read-only).",
+        "description": "Parse a single share URL or share text into full normalized Unified-v1 media items, variants, and subtitle track metadata (read-only; supports optional item_offset/item_limit pagination for multi-part media).",
         "annotations": dict(_READ_ONLY_ANNOTATIONS),
         "inputSchema": {
             "type": "object",
@@ -55,6 +154,8 @@ _READ_ONLY_TOOLS: tuple[dict[str, Any], ...] = (
                 "platform": {"type": "string", "description": "Optional platform ID (omit or 'all' for auto-routing)."},
                 "debug": {"type": "boolean", "description": "Include full diagnostic variants view."},
                 "resolve_item_id": {"type": "string", "description": "Optional deferred item_id to resolve via /api/resolve."},
+                "item_offset": {"type": "integer", "minimum": 0, "description": "Optional start index for item pagination."},
+                "item_limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Optional max items to return."},
             },
             "required": ["url"],
             "additionalProperties": False,
@@ -62,7 +163,7 @@ _READ_ONLY_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "dokitool_extract_subtitles",
-        "description": "Discover and directly fetch public subtitle tracks (<= 5 MiB per track / <= 10 MiB total cap, zero-Cookie, anti-SSRF) rendered as plain text, VTT, SRT, or raw (read-only).",
+        "description": "Discover and directly fetch public subtitle tracks (<= 5 MiB per track / <= 10 MiB total cap, zero-Cookie, anti-SSRF) with optional time-window slicing (start_sec/end_sec), compact timestamp anchors (format='timestamped'), and character pagination (offset_chars/max_chars) (read-only).",
         "annotations": dict(_READ_ONLY_ANNOTATIONS),
         "inputSchema": {
             "type": "object",
@@ -71,11 +172,37 @@ _READ_ONLY_TOOLS: tuple[dict[str, Any], ...] = (
                 "platform": {"type": "string", "description": "Optional platform ID."},
                 "lang": {"type": "string", "description": "Preferred BCP-47 language code or comma-separated priority list (e.g. 'zh,en')."},
                 "track_kind": {"type": "string", "enum": ["all", "manual", "auto"], "default": "all"},
-                "format": {"type": "string", "enum": ["text", "vtt", "srt", "raw"], "default": "text"},
+                "format": {"type": "string", "enum": ["text", "timestamped", "vtt", "srt", "raw"], "default": "text"},
                 "all_tracks": {"type": "boolean", "default": False},
                 "list_only": {"type": "boolean", "default": False},
+                "start_sec": {"type": "number", "minimum": 0, "description": "Optional inclusive window start timestamp in seconds."},
+                "end_sec": {"type": "number", "minimum": 0, "description": "Optional inclusive window end timestamp in seconds (must be > start_sec)."},
+                "anchor_interval_sec": {"type": "integer", "minimum": MIN_ANCHOR_INTERVAL_SEC, "maximum": MAX_ANCHOR_INTERVAL_SEC, "default": DEFAULT_ANCHOR_INTERVAL_SEC, "description": f"Interval in seconds between [MM:SS] anchors for format='timestamped' ({MIN_ANCHOR_INTERVAL_SEC}..{MAX_ANCHOR_INTERVAL_SEC}, default: {DEFAULT_ANCHOR_INTERVAL_SEC})."},
+                "offset_chars": {"type": "integer", "minimum": 0, "default": 0, "description": "Character offset into the rendered subtitle track for pagination."},
+                "max_chars": {"type": "integer", "minimum": 1, "maximum": HARD_MAX_SUBTITLE_CHARS, "default": DEFAULT_MCP_SUBTITLE_MAX_CHARS, "description": f"Max characters returned per track (default: {DEFAULT_MCP_SUBTITLE_MAX_CHARS}, max: {HARD_MAX_SUBTITLE_CHARS})."},
             },
             "required": ["url"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dokitool_triage_urls",
+        "description": f"Clean, deduplicate, and triage up to {MAX_TRIAGE_URLS_MCP} share URLs/texts with bounded concurrency, per-item failure isolation, and immediate HTTP 401 auth abort (read-only).",
+        "annotations": dict(_READ_ONLY_ANNOTATIONS),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "urls": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": MAX_TRIAGE_URLS_MCP,
+                    "description": f"List of 1..{MAX_TRIAGE_URLS_MCP} share URLs or share-text snippets.",
+                },
+                "platform": {"type": "string", "description": "Optional explicit platform ID applied to all URLs."},
+                "max_workers": {"type": "integer", "minimum": 1, "maximum": MAX_TRIAGE_WORKERS, "default": 2, "description": f"Bounded concurrency (1..{MAX_TRIAGE_WORKERS}, default: 2)."},
+            },
+            "required": ["urls"],
             "additionalProperties": False,
         },
     },
@@ -97,7 +224,7 @@ _DOWNLOAD_TOOL: dict[str, Any] = {
             "include_subtitles": {"type": "boolean", "default": False},
             "subtitle_lang": {"type": "string"},
             "subtitle_kind": {"type": "string", "enum": ["all", "manual", "auto"], "default": "all"},
-            "subtitle_format": {"type": "string", "enum": ["text", "vtt", "srt", "raw"], "default": "vtt"},
+            "subtitle_format": {"type": "string", "enum": ["text", "timestamped", "vtt", "srt", "raw"], "default": "vtt"},
             "mux_with_ffmpeg": {"type": "boolean", "default": False},
             "connections": {"type": "integer", "minimum": 1, "maximum": 16, "default": 4},
             "resume": {"type": "boolean", "default": False},
@@ -197,6 +324,7 @@ class DokiToolMCPServer:
         allow_write: bool = False,
         output_dir: Path | None = None,
         allow_ffmpeg: bool = False,
+        allow_anonymous_hosted: bool = False,
         fetcher: SafeHTTPFetcher | None = None,
         subprocess_runner: Callable[..., Any] = subprocess.run,
     ) -> None:
@@ -206,11 +334,23 @@ class DokiToolMCPServer:
             raise SecurityError("--output-dir requires --allow-write")
         if allow_ffmpeg and not (allow_write and output_dir is not None):
             raise SecurityError("--allow-ffmpeg requires both --allow-write and --output-dir")
+        if (
+            not allow_anonymous_hosted
+            and is_hosted_public_api_base(getattr(client, "api_base", ""))
+            and not getattr(client, "has_token", False)
+        ):
+            raise SecurityError(
+                "MCP server targeting the public hosted instance (snap.dokitool.com) requires "
+                "DOKITOOL_API_TOKEN (set env var, point --api-base to a self-hosted instance, "
+                "or pass --allow-anonymous for low-rate read-only testing)"
+            )
 
         self.client = client
         self.allow_write = bool(allow_write and output_dir is not None)
         self.output_dir = validate_output_dir(output_dir, create=True) if self.allow_write and output_dir else None
         self.allow_ffmpeg = bool(allow_ffmpeg and self.allow_write)
+        self.allow_anonymous_hosted = bool(allow_anonymous_hosted)
+        self.negotiated_protocol_version = MCP_PROTOCOL_VERSION
         self.fetcher = fetcher or client.fetcher
         self._subprocess_runner = subprocess_runner
 
@@ -250,9 +390,57 @@ class DokiToolMCPServer:
                     raise ValueError(f"Argument '{key}' must be >= {spec['minimum']}")
                 if "maximum" in spec and val > spec["maximum"]:
                     raise ValueError(f"Argument '{key}' must be <= {spec['maximum']}")
+            if expected_type == "number":
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                    raise ValueError(f"Argument '{key}' must be a finite number")
+                if "minimum" in spec and val < spec["minimum"]:
+                    raise ValueError(f"Argument '{key}' must be >= {spec['minimum']}")
+                if "maximum" in spec and val > spec["maximum"]:
+                    raise ValueError(f"Argument '{key}' must be <= {spec['maximum']}")
+            if expected_type == "array":
+                if not isinstance(val, list):
+                    raise ValueError(f"Argument '{key}' must be an array")
+                if "minItems" in spec and len(val) < spec["minItems"]:
+                    raise ValueError(f"Argument '{key}' must contain at least {spec['minItems']} item(s)")
+                if "maxItems" in spec and len(val) > spec["maxItems"]:
+                    raise ValueError(f"Argument '{key}' must contain at most {spec['maxItems']} item(s)")
+                item_type = (spec.get("items") or {}).get("type")
+                if item_type == "string" and not all(isinstance(x, str) for x in val):
+                    raise ValueError(f"Every item in '{key}' must be a string")
             allowed_enum = spec.get("enum")
             if allowed_enum is not None and val not in allowed_enum:
                 raise ValueError(f"Argument '{key}' must be one of {', '.join(str(x) for x in allowed_enum)}")
+
+    def _parse_and_maybe_resolve(
+        self,
+        raw_url: str | None,
+        *,
+        platform: str | None = None,
+        debug: bool = False,
+        resolve_item_id: str | None = None,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        if not raw_url or not raw_url.strip():
+            return None, _tool_error("Missing required string argument: url", code="INVALID_INPUT")
+        env = self.client.parse(raw_url.strip(), platform=platform, debug=debug)
+        data = env.get("data") if isinstance(env, dict) and isinstance(env.get("data"), dict) else None
+        if data is None:
+            return None, _tool_error("Server returned malformed parse response without data object", code="INVALID_RESPONSE")
+        if resolve_item_id and resolve_item_id.strip():
+            raw_items = data.get("items")
+            items = raw_items if isinstance(raw_items, list) else []
+            target = next((it for it in items if isinstance(it, dict) and it.get("id") == resolve_item_id), None)
+            if target is None:
+                return None, _tool_error(
+                    f"Item not found: {resolve_item_id}",
+                    code="CONTENT_UNAVAILABLE",
+                    category="content_unavailable",
+                    retryable=False,
+                    next_steps=["Call dokitool_inspect_media or dokitool_parse_media without resolve_item_id to inspect available item IDs."],
+                )
+            resolve_url = target.get("resolve_url") if isinstance(target, dict) else None
+            if target.get("state") == "deferred" and isinstance(resolve_url, str) and resolve_url.strip():
+                env = self.client.resolve(resolve_url)
+        return env, None
 
     def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         tool_def = next((t for t in self.tool_definitions() if t["name"] == name), None)
@@ -263,35 +451,47 @@ class DokiToolMCPServer:
         if name == "dokitool_list_platforms":
             return _tool_ok(summarize_platforms(self.client.list_platforms()))
 
+        if name == "dokitool_inspect_media":
+            env, err = self._parse_and_maybe_resolve(
+                _opt_str(arguments, "url"),
+                platform=_opt_str(arguments, "platform"),
+                debug=False,
+                resolve_item_id=_opt_str(arguments, "resolve_item_id"),
+            )
+            if err is not None:
+                return err
+            assert env is not None
+            return _tool_ok(
+                build_media_digest(
+                    env,
+                    item_offset=_opt_int(arguments, "item_offset", 0, minimum=0, maximum=100_000),
+                    item_limit=_opt_int(arguments, "item_limit", DEFAULT_DIGEST_ITEM_LIMIT, minimum=1, maximum=MAX_DIGEST_ITEM_LIMIT),
+                    max_description_chars=_opt_int(arguments, "max_description_chars", DEFAULT_DIGEST_DESC_CHARS, minimum=0, maximum=MAX_DIGEST_DESC_CHARS),
+                    extra_secrets=self._extra_secrets(),
+                )
+            )
+
         if name == "dokitool_parse_media":
-            raw_url = _opt_str(arguments, "url")
-            if not raw_url or not raw_url.strip():
-                return _tool_error("Missing required string argument: url", code="INVALID_INPUT")
-            env = self.client.parse(
-                raw_url.strip(),
+            env, err = self._parse_and_maybe_resolve(
+                _opt_str(arguments, "url"),
                 platform=_opt_str(arguments, "platform"),
                 debug=_opt_bool(arguments, "debug", False),
+                resolve_item_id=_opt_str(arguments, "resolve_item_id"),
             )
-            data = env.get("data") if isinstance(env, dict) and isinstance(env.get("data"), dict) else None
-            if data is None:
-                return _tool_error("Server returned malformed parse response without data object", code="INVALID_RESPONSE")
-            resolve_item_id = _opt_str(arguments, "resolve_item_id")
-            if resolve_item_id and resolve_item_id.strip():
-                raw_items = data.get("items")
-                items = raw_items if isinstance(raw_items, list) else []
-                target = next((it for it in items if isinstance(it, dict) and it.get("id") == resolve_item_id), None)
-                if target is None:
-                    return _tool_error(
-                        f"Item not found: {resolve_item_id}",
-                        code="CONTENT_UNAVAILABLE",
-                        category="content_unavailable",
-                        retryable=False,
-                        next_steps=["Call dokitool_parse_media without resolve_item_id to inspect available item IDs."],
-                    )
-                resolve_url = target.get("resolve_url") if isinstance(target, dict) else None
-                if target.get("state") == "deferred" and isinstance(resolve_url, str) and resolve_url.strip():
-                    env = self.client.resolve(resolve_url)
-            return _tool_ok(summarize_parse_result(env, extra_secrets=self._extra_secrets()))
+            if err is not None:
+                return err
+            assert env is not None
+            item_offset = _opt_int(arguments, "item_offset", 0, minimum=0, maximum=100_000)
+            raw_limit = arguments.get("item_limit")
+            item_limit = None if raw_limit is None else _opt_int(arguments, "item_limit", 20, minimum=1, maximum=100)
+            return _tool_ok(
+                summarize_parse_result(
+                    env,
+                    extra_secrets=self._extra_secrets(),
+                    item_offset=item_offset,
+                    item_limit=item_limit,
+                )
+            )
 
         if name == "dokitool_extract_subtitles":
             raw_url = _opt_str(arguments, "url")
@@ -301,6 +501,8 @@ class DokiToolMCPServer:
             data = env.get("data") if isinstance(env, dict) and isinstance(env.get("data"), dict) else None
             if data is None:
                 return _tool_error("Server returned malformed parse response without data object", code="INVALID_RESPONSE")
+            start_raw = arguments.get("start_sec")
+            end_raw = arguments.get("end_sec")
             res = extract_subtitles_from_data(
                 data,
                 self.fetcher,
@@ -310,6 +512,38 @@ class DokiToolMCPServer:
                 select_all=_opt_bool(arguments, "all_tracks", False),
                 list_only=_opt_bool(arguments, "list_only", False),
                 max_bytes=MAX_SUBTITLE_BYTES,
+                start_sec=(float(start_raw) if start_raw is not None else None),
+                end_sec=(float(end_raw) if end_raw is not None else None),
+                anchor_interval_sec=_opt_int(
+                    arguments,
+                    "anchor_interval_sec",
+                    DEFAULT_ANCHOR_INTERVAL_SEC,
+                    minimum=MIN_ANCHOR_INTERVAL_SEC,
+                    maximum=MAX_ANCHOR_INTERVAL_SEC,
+                ),
+                offset_chars=_opt_int(arguments, "offset_chars", 0, minimum=0, maximum=10_000_000),
+                max_chars=_opt_int(
+                    arguments,
+                    "max_chars",
+                    DEFAULT_MCP_SUBTITLE_MAX_CHARS,
+                    minimum=1,
+                    maximum=HARD_MAX_SUBTITLE_CHARS,
+                ),
+                redact_track_urls=True,
+            )
+            return _tool_ok(res)
+
+        if name == "dokitool_triage_urls":
+            urls = arguments.get("urls")
+            if not isinstance(urls, list):
+                return _tool_error("Argument 'urls' must be an array of strings", code="INVALID_INPUT")
+            res = triage_media_urls(
+                self.client,
+                urls,
+                platform=_opt_str(arguments, "platform"),
+                max_workers=_opt_int(arguments, "max_workers", 2, minimum=1, maximum=MAX_TRIAGE_WORKERS),
+                max_urls=MAX_TRIAGE_URLS_MCP,
+                extra_secrets=self._extra_secrets(),
             )
             return _tool_ok(res)
 
@@ -376,8 +610,8 @@ class DokiToolMCPServer:
             return None
 
         if method == "initialize":
-            client_proto = params.get("protocolVersion")
-            proto = client_proto if isinstance(client_proto, str) and client_proto.strip() else MCP_PROTOCOL_VERSION
+            proto = negotiate_protocol_version(params.get("protocolVersion"))
+            self.negotiated_protocol_version = proto
             return _jsonrpc_result(req_id, {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {"listChanged": False}},
@@ -499,3 +733,16 @@ class DokiToolMCPServer:
                 out_stream.write(json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n")
                 out_stream.flush()
         return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if __package__:
+        from .cli import main as cli_main
+    else:
+        from cli import main as cli_main
+    return cli_main(["mcp", *raw])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

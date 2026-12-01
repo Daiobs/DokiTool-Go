@@ -15,6 +15,7 @@ import urllib.parse
 
 AGENT_VERSION = "0.1.1"
 DEFAULT_API_BASE = "https://snap.dokitool.com"
+HOSTED_PUBLIC_API_HOSTS = frozenset({"snap.dokitool.com", "www.snap.dokitool.com"})
 DEFAULT_USER_AGENT = f"Mozilla/5.0 (compatible; DokiToolAgent/{AGENT_VERSION})"
 MAX_URL_LENGTH, MAX_REDIRECTS = 8192, 5
 MAX_JSON_BYTES, MAX_SUBTITLE_BYTES = 8 * 1024 * 1024, 5 * 1024 * 1024
@@ -161,6 +162,18 @@ def _validate_url_syntax(raw_url: str) -> urllib.parse.SplitResult:
     if port is not None and not (1 <= port <= 65535):
         raise SecurityError("URL port out of range")
     return parsed
+
+
+def is_hosted_public_api_base(api_base: Any) -> bool:
+    """Return True when api_base points to the official public hosted DokiTool origin."""
+    if not isinstance(api_base, str):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(api_base.strip())
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return host in HOSTED_PUBLIC_API_HOSTS
 
 
 def validate_api_base(api_base: str) -> str:
@@ -441,9 +454,15 @@ def resolve_jailed_path(output_dir: Path, relative_target: str | Path, *, allow_
 
 def __getattr__(name: str) -> Any:
     if name in ("SafeHTTPFetcher", "build_safe_opener", "has_env_proxy_for", "SafeRedirectHandler"):
-        import http_transport
+        if __package__:
+            from . import http_transport
+        else:
+            import http_transport
         return getattr(http_transport, name)
     if name == "_build_safe_opener":
-        import http_transport
+        if __package__:
+            from . import http_transport
+        else:
+            import http_transport
         return http_transport.build_safe_opener
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

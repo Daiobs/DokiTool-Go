@@ -14,14 +14,24 @@ from typing import Any, Sequence
 import urllib.parse
 import xml.etree.ElementTree as ET
 
-from security import (
-    HTTPStatusError,
-    MAX_SUBTITLE_BYTES,
-    SafeHTTPFetcher,
-    SecurityError,
-    SizeLimitExceededError,
-    redact_sensitive,
-)
+if __package__:
+    from .security import (
+        HTTPStatusError,
+        MAX_SUBTITLE_BYTES,
+        SafeHTTPFetcher,
+        SecurityError,
+        SizeLimitExceededError,
+        redact_sensitive,
+    )
+else:
+    from security import (
+        HTTPStatusError,
+        MAX_SUBTITLE_BYTES,
+        SafeHTTPFetcher,
+        SecurityError,
+        SizeLimitExceededError,
+        redact_sensitive,
+    )
 
 FORMAT_RANK = {"vtt": 1, "srt": 2, "ttml": 3, "srv3": 4, "json3": 5, "xml": 6}
 _MIME_TO_FORMAT = {
@@ -30,7 +40,12 @@ _MIME_TO_FORMAT = {
     "application/xml": "xml", "text/xml": "xml",
 }
 _VALID_TRACK_KINDS = frozenset({"all", "manual", "auto"})
-_VALID_OUTPUT_FORMATS = frozenset({"text", "vtt", "srt", "raw"})
+_VALID_OUTPUT_FORMATS = frozenset({"text", "timestamped", "vtt", "srt", "raw"})
+DEFAULT_ANCHOR_INTERVAL_SEC = 30
+MIN_ANCHOR_INTERVAL_SEC = 5
+MAX_ANCHOR_INTERVAL_SEC = 600
+DEFAULT_MCP_SUBTITLE_MAX_CHARS = 16_000
+HARD_MAX_SUBTITLE_CHARS = 200_000
 MAX_XML_DEPTH = 32
 MAX_CUES = 50_000
 MAX_URLS_PER_TRACK = 4
@@ -57,12 +72,15 @@ class SubtitleTrack:
     mime_type: str
     urls: tuple[str, ...]
 
-    def to_metadata_dict(self) -> dict[str, Any]:
-        return {
+    def to_metadata_dict(self, *, include_url: bool = True) -> dict[str, Any]:
+        out: dict[str, Any] = {
             "id": self.id, "language": self.language, "title": self.title,
             "track_kind": self.track_kind, "format": self.source_format,
-            "mime_type": self.mime_type, "url": self.urls[0] if self.urls else "",
+            "mime_type": self.mime_type,
         }
+        if include_url:
+            out["url"] = self.urls[0] if self.urls else ""
+        return out
 
 
 @dataclass(frozen=True)
@@ -79,14 +97,38 @@ class ExtractedSubtitle:
     content: str
     cue_count: int
     bytes_fetched: int
+    total_cue_count: int | None = None
+    duration_ms: int | None = None
+    first_cue_ms: int | None = None
+    last_cue_ms: int | None = None
+    total_chars: int | None = None
+    offset_chars: int = 0
+    truncated: bool = False
+    next_offset_chars: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "id": self.track.id, "language": self.track.language, "title": self.track.title,
             "track_kind": self.track.track_kind, "source_format": self.track.source_format,
             "output_format": self.output_format, "cue_count": self.cue_count,
             "bytes_fetched": self.bytes_fetched, "content": self.content,
         }
+        if self.total_cue_count is not None:
+            out["total_cue_count"] = self.total_cue_count
+        if self.duration_ms is not None:
+            out["duration_ms"] = self.duration_ms
+        if self.first_cue_ms is not None:
+            out["first_cue_ms"] = self.first_cue_ms
+        if self.last_cue_ms is not None:
+            out["last_cue_ms"] = self.last_cue_ms
+        total_c = len(self.content) if self.total_chars is None else self.total_chars
+        out["total_chars"] = total_c
+        out["returned_chars"] = len(self.content)
+        if self.offset_chars > 0 or self.truncated:
+            out["offset_chars"] = self.offset_chars
+            out["truncated"] = self.truncated
+            out["next_offset_chars"] = self.next_offset_chars
+        return out
 
 
 def _normalize_lang(lang: str) -> str:
@@ -426,40 +468,173 @@ def _format_ts(ms: int, *, sep: str) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}{sep}{millis:03d}"
 
 
+def _format_compact_ts(ms: int) -> str:
+    total_sec = max(0, int(ms)) // 1000
+    hours, rem = divmod(total_sec, 3600)
+    minutes, seconds = divmod(rem, 60)
+    if hours > 0:
+        return f"[{hours}:{minutes:02d}:{seconds:02d}]"
+    return f"[{minutes:02d}:{seconds:02d}]"
+
+
+def _validate_slice_options(
+    *,
+    output_format: str,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    anchor_interval_sec: int = DEFAULT_ANCHOR_INTERVAL_SEC,
+    offset_chars: int = 0,
+    max_chars: int | None = None,
+) -> tuple[str, int | None, int | None, int, int, int | None]:
+    out_fmt = (output_format or "text").strip().lower()
+    if out_fmt not in _VALID_OUTPUT_FORMATS:
+        raise ValueError(
+            f"Unsupported output format {output_format!r}; expected text, timestamped, vtt, srt, or raw"
+        )
+    start_ms: int | None = None
+    end_ms: int | None = None
+    if start_sec is not None:
+        if isinstance(start_sec, bool) or not isinstance(start_sec, (int, float)) or not math.isfinite(start_sec) or start_sec < 0:
+            raise ValueError("start_sec must be a non-negative finite number")
+        start_ms = int(round(float(start_sec) * 1000.0))
+    if end_sec is not None:
+        if isinstance(end_sec, bool) or not isinstance(end_sec, (int, float)) or not math.isfinite(end_sec) or end_sec < 0:
+            raise ValueError("end_sec must be a non-negative finite number")
+        end_ms = int(round(float(end_sec) * 1000.0))
+    if start_ms is not None and end_ms is not None and end_ms <= start_ms:
+        raise ValueError("end_sec must be strictly greater than start_sec")
+    if out_fmt == "raw" and (start_ms is not None or end_ms is not None):
+        raise ValueError("start_sec/end_sec windowing is not supported with format='raw'; use text, timestamped, vtt, or srt")
+    if type(anchor_interval_sec) is not int or not (MIN_ANCHOR_INTERVAL_SEC <= anchor_interval_sec <= MAX_ANCHOR_INTERVAL_SEC):
+        raise ValueError(
+            f"anchor_interval_sec must be an integer between {MIN_ANCHOR_INTERVAL_SEC} and {MAX_ANCHOR_INTERVAL_SEC}"
+        )
+    if type(offset_chars) is not int or offset_chars < 0:
+        raise ValueError("offset_chars must be a non-negative integer")
+    if max_chars is not None:
+        if type(max_chars) is not int or not (1 <= max_chars <= HARD_MAX_SUBTITLE_CHARS):
+            raise ValueError(f"max_chars must be an integer between 1 and {HARD_MAX_SUBTITLE_CHARS}")
+    return out_fmt, start_ms, end_ms, anchor_interval_sec, offset_chars, max_chars
+
+
+def _filter_cues_by_window(
+    cues: Sequence[SubtitleCue],
+    *,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+) -> list[SubtitleCue]:
+    if start_ms is None and end_ms is None:
+        return list(cues)
+    matched: list[SubtitleCue] = []
+    for cue in cues:
+        if start_ms is not None and cue.end_ms < start_ms:
+            continue
+        if end_ms is not None and cue.start_ms > end_ms:
+            continue
+        matched.append(cue)
+    return matched
+
+
+def _paginate_text(
+    content: str,
+    *,
+    offset_chars: int = 0,
+    max_chars: int | None = None,
+) -> tuple[str, int, bool, int | None]:
+    total_chars = len(content)
+    if offset_chars >= total_chars:
+        return "", total_chars, False, None
+    remaining = content[offset_chars:]
+    if max_chars is None or len(remaining) <= max_chars:
+        return remaining, total_chars, False, None
+    cut = max_chars
+    # Prefer snapping cleanly to a newline boundary in the second half of the window.
+    nl = remaining.rfind("\n", max(0, max_chars // 2), max_chars)
+    if nl > 0:
+        cut = nl + 1
+    chunk = remaining[:cut]
+    next_offset = offset_chars + len(chunk)
+    truncated = next_offset < total_chars
+    return chunk, total_chars, truncated, (next_offset if truncated else None)
+
+
+def _render_cues_to_format(
+    normalized_raw: str,
+    all_cues: Sequence[SubtitleCue],
+    filtered_cues: Sequence[SubtitleCue],
+    out_fmt: str,
+    *,
+    anchor_interval_sec: int = DEFAULT_ANCHOR_INTERVAL_SEC,
+) -> str:
+    if out_fmt == "raw":
+        if not _is_recognized_subtitle_document(normalized_raw, all_cues):
+            raise SecurityError("Subtitle payload does not match a recognized subtitle format")
+        return normalized_raw
+    if out_fmt == "vtt":
+        blocks = [
+            "WEBVTT",
+            *(f"{_format_ts(c.start_ms, sep='.')} --> {_format_ts(c.end_ms, sep='.')}\n{c.text}" for c in filtered_cues),
+        ]
+        return "\n\n".join(blocks) + "\n"
+    if out_fmt == "srt":
+        blocks = [
+            f"{i}\n{_format_ts(c.start_ms, sep=',')} --> {_format_ts(c.end_ms, sep=',')}\n{c.text}"
+            for i, c in enumerate(filtered_cues, 1)
+        ]
+        return ("\n\n".join(blocks) + "\n") if blocks else ""
+    if out_fmt == "timestamped":
+        interval_ms = anchor_interval_sec * 1000
+        lines: list[str] = []
+        last_clean: str | None = None
+        last_anchor_ms: int | None = None
+        for cue in filtered_cues:
+            cue_lines = [line.strip() for line in cue.text.splitlines() if line.strip()]
+            for clean in cue_lines:
+                if clean == last_clean:
+                    continue
+                last_clean = clean
+                if last_anchor_ms is None or (cue.start_ms - last_anchor_ms) >= interval_ms:
+                    lines.append(f"{_format_compact_ts(cue.start_ms)} {clean}")
+                    last_anchor_ms = cue.start_ms
+                else:
+                    lines.append(clean)
+        return ("\n".join(lines) + "\n") if lines else ""
+
+    lines = []
+    for cue in filtered_cues:
+        for line in cue.text.splitlines():
+            clean = line.strip()
+            if clean and (not lines or lines[-1] != clean):
+                lines.append(clean)
+    return ("\n".join(lines) + "\n") if lines else ""
+
+
 def render_subtitles(
     raw_text: str,
     source_format: str,
     output_format: str = "text",
     *,
     max_output_bytes: int = MAX_SUBTITLE_BYTES,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    anchor_interval_sec: int = DEFAULT_ANCHOR_INTERVAL_SEC,
 ) -> tuple[str, int]:
-    """Normalize and render subtitle payload into text, vtt, srt, or raw."""
-    out_fmt = (output_format or "text").strip().lower()
-    if out_fmt not in _VALID_OUTPUT_FORMATS:
-        raise ValueError(f"Unsupported output format {output_format!r}; expected text, vtt, srt, or raw")
+    """Normalize and render subtitle payload into text, timestamped, vtt, srt, or raw."""
+    out_fmt, start_ms, end_ms, interval, _, _ = _validate_slice_options(
+        output_format=output_format,
+        start_sec=start_sec,
+        end_sec=end_sec,
+        anchor_interval_sec=anchor_interval_sec,
+    )
     normalized_raw = raw_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    cues = parse_cues(normalized_raw, source_format)
-    if out_fmt == "raw":
-        if not _is_recognized_subtitle_document(normalized_raw, cues):
-            raise SecurityError("Subtitle payload does not match a recognized subtitle format")
-        rendered = normalized_raw
-    elif out_fmt == "vtt":
-        blocks = ["WEBVTT", *(f"{_format_ts(c.start_ms, sep='.')} --> {_format_ts(c.end_ms, sep='.')}\n{c.text}" for c in cues)]
-        rendered = "\n\n".join(blocks) + "\n"
-    elif out_fmt == "srt":
-        blocks = [f"{i}\n{_format_ts(c.start_ms, sep=',')} --> {_format_ts(c.end_ms, sep=',')}\n{c.text}" for i, c in enumerate(cues, 1)]
-        rendered = ("\n\n".join(blocks) + "\n") if blocks else ""
-    else:
-        lines: list[str] = []
-        for cue in cues:
-            for line in cue.text.splitlines():
-                clean = line.strip()
-                if clean and (not lines or lines[-1] != clean):
-                    lines.append(clean)
-        rendered = ("\n".join(lines) + "\n") if lines else ""
+    all_cues = parse_cues(normalized_raw, source_format)
+    filtered_cues = _filter_cues_by_window(all_cues, start_ms=start_ms, end_ms=end_ms)
+    rendered = _render_cues_to_format(
+        normalized_raw, all_cues, filtered_cues, out_fmt, anchor_interval_sec=interval
+    )
     if len(rendered.encode("utf-8")) > max_output_bytes:
         raise SizeLimitExceededError(f"Rendered subtitle output exceeded {max_output_bytes} byte limit")
-    return rendered, len(cues)
+    return rendered, len(filtered_cues)
 
 
 def fetch_and_extract_track(
@@ -470,8 +645,21 @@ def fetch_and_extract_track(
     max_bytes: int = MAX_SUBTITLE_BYTES,
     url_cache: dict[str, bytes] | None = None,
     deadline: float | None = None,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    anchor_interval_sec: int = DEFAULT_ANCHOR_INTERVAL_SEC,
+    offset_chars: int = 0,
+    max_chars: int | None = None,
 ) -> ExtractedSubtitle:
-    """Directly fetch a subtitle track with anti-SSRF, zero-Cookie, and 5 MiB hard cap."""
+    """Directly fetch a subtitle track with anti-SSRF, zero-Cookie, 5 MiB hard cap, and optional slicing."""
+    out_fmt, start_ms, end_ms, interval, eff_offset, eff_max_chars = _validate_slice_options(
+        output_format=output_format,
+        start_sec=start_sec,
+        end_sec=end_sec,
+        anchor_interval_sec=anchor_interval_sec,
+        offset_chars=offset_chars,
+        max_chars=max_chars,
+    )
     last_err: Exception | None = None
     for url in track.urls[:MAX_URLS_PER_TRACK]:
         remaining_timeout: float | None = None
@@ -498,14 +686,37 @@ def fetch_and_extract_track(
                 body = resp.body
                 if url_cache is not None:
                     url_cache[url] = body
-            rendered, cue_count = render_subtitles(
-                body.decode("utf-8", errors="replace"),
-                track.source_format,
-                output_format,
-                max_output_bytes=max_bytes,
+            decoded = body.decode("utf-8", errors="replace")
+            normalized_raw = decoded.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+            all_cues = parse_cues(normalized_raw, track.source_format)
+            filtered_cues = _filter_cues_by_window(all_cues, start_ms=start_ms, end_ms=end_ms)
+            rendered = _render_cues_to_format(
+                normalized_raw, all_cues, filtered_cues, out_fmt, anchor_interval_sec=interval
             )
-            return ExtractedSubtitle(track, output_format, rendered, cue_count, len(body))
-        except (SecurityError, SizeLimitExceededError):
+            if len(rendered.encode("utf-8")) > max_bytes:
+                raise SizeLimitExceededError(f"Rendered subtitle output exceeded {max_bytes} byte limit")
+            chunk, total_chars, truncated, next_offset = _paginate_text(
+                rendered, offset_chars=eff_offset, max_chars=eff_max_chars
+            )
+            duration_ms = max((c.end_ms for c in all_cues), default=0) if all_cues else None
+            first_ms = filtered_cues[0].start_ms if filtered_cues else None
+            last_ms = filtered_cues[-1].end_ms if filtered_cues else None
+            return ExtractedSubtitle(
+                track=track,
+                output_format=out_fmt,
+                content=chunk,
+                cue_count=len(filtered_cues),
+                bytes_fetched=len(body),
+                total_cue_count=len(all_cues),
+                duration_ms=duration_ms,
+                first_cue_ms=first_ms,
+                last_cue_ms=last_ms,
+                total_chars=total_chars,
+                offset_chars=eff_offset,
+                truncated=truncated,
+                next_offset_chars=next_offset,
+            )
+        except (SecurityError, SizeLimitExceededError, ValueError):
             raise
         except TimeoutError as exc:
             if deadline is not None and time.monotonic() >= deadline:
@@ -531,8 +742,22 @@ def extract_subtitles_from_data(
     max_tracks: int = DEFAULT_MAX_TRACKS,
     max_total_bytes: int = DEFAULT_MAX_TOTAL_SUBTITLE_BYTES,
     total_timeout: float = DEFAULT_SUBTITLE_TOTAL_TIMEOUT_S,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    anchor_interval_sec: int = DEFAULT_ANCHOR_INTERVAL_SEC,
+    offset_chars: int = 0,
+    max_chars: int | None = None,
+    redact_track_urls: bool = False,
 ) -> dict[str, Any]:
-    """High-level subtitle discovery + optional bounded client-side extraction."""
+    """High-level subtitle discovery + optional bounded/windowed client-side extraction."""
+    _validate_slice_options(
+        output_format=output_format,
+        start_sec=start_sec,
+        end_sec=end_sec,
+        anchor_interval_sec=anchor_interval_sec,
+        offset_chars=offset_chars,
+        max_chars=max_chars,
+    )
     available = discover_subtitle_tracks(data)
     selected_all = select_subtitle_tracks(available, lang=lang, track_kind=track_kind, select_all=select_all)
     effective_max_tracks = max(1, min(int(max_tracks), HARD_MAX_TRACKS))
@@ -543,7 +768,7 @@ def extract_subtitles_from_data(
         "content_id": data.get("content_id"),
         "title": data.get("title"),
         "available_count": len(available),
-        "available_tracks": [t.to_metadata_dict() for t in available],
+        "available_tracks": [t.to_metadata_dict(include_url=not redact_track_urls) for t in available],
         "selected_count": len(selected),
     }
     if truncated_tracks:
@@ -571,6 +796,11 @@ def extract_subtitles_from_data(
             max_bytes=track_budget,
             url_cache=url_cache,
             deadline=deadline,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            anchor_interval_sec=anchor_interval_sec,
+            offset_chars=offset_chars,
+            max_chars=max_chars,
         )
         cumulative_bytes += item.bytes_fetched
         extracted.append(item.to_dict())

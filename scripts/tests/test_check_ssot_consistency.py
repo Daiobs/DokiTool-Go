@@ -106,6 +106,16 @@ def _create_valid_repo(repo: Path) -> None:
     _write(repo / "tools/dokitool-agent/dokitool_agent.py", "from security import AGENT_VERSION\n__version__ = AGENT_VERSION\n")
     _write(repo / "tools/dokitool-agent/mcp_server.py", 'from security import AGENT_VERSION\nINFO = {"version": AGENT_VERSION}\n')
     _write(
+        repo / "tools/dokitool-agent/pyproject.toml",
+        '[project]\nname = "dokitool-agent"\ndynamic = ["version"]\nrequires-python = ">=3.9"\ndependencies = []\n'
+        '[project.scripts]\ndokitool-agent = "dokitool_agent.cli:main"\n'
+        '[tool.setuptools.dynamic]\nversion = { attr = "dokitool_agent.security.AGENT_VERSION" }\n',
+    )
+    _write(
+        repo / "tools/dokitool-agent/server.json.example",
+        json.dumps({"version": "0.1.0", "packages": [{"identifier": "dokitool-agent", "version": "0.1.0"}]}, indent=2) + "\n",
+    )
+    _write(
         repo / "backend/config/platforms.json",
         json.dumps([{"id": "douyin"}, {"id": "pinterest"}, {"id": "x"}], indent=2) + "\n",
     )
@@ -207,6 +217,30 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
                 "tools/dokitool-agent/security.py",
                 lambda s: s.replace('"0.1.0"', '"1.0.0"'),
                 "[agent-ssot]",
+            ),
+            (
+                "agent-pyproject-nonempty-deps",
+                "tools/dokitool-agent/pyproject.toml",
+                lambda s: s.replace("dependencies = []", 'dependencies = ["requests"]'),
+                "[agent-ssot]",
+            ),
+            (
+                "agent-pyproject-hardcoded-version",
+                "tools/dokitool-agent/pyproject.toml",
+                lambda s: s.replace('dynamic = ["version"]', 'version = "0.1.0"'),
+                "[agent-ssot]",
+            ),
+            (
+                "agent-server-json-version-drift",
+                "tools/dokitool-agent/server.json.example",
+                lambda s: s.replace('"0.1.0"', '"0.0.9"', 1),
+                "[agent-ssot]",
+            ),
+            (
+                "readme-mv3-badge-version-drift",
+                "README.md",
+                lambda s: s + "\n![Chrome MV3](https://img.shields.io/badge/Chrome_MV3-v0.0.9-10b981)\n",
+                "[ext-ssot]",
             ),
             (
                 "docs-home-path-leak",

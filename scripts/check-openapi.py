@@ -1453,7 +1453,9 @@ def validate_doc_json_blocks(
     return len(blocks)
 
 
-def _check_stdlib_only_imports(script_path: Path, allowed_internal: set[str]) -> None:
+def _check_stdlib_only_imports(
+    script_path: Path, allowed_internal: set[str], *, allow_package_relative: bool = False
+) -> None:
     source = script_path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(script_path))
     stdlib_names = getattr(sys, "stdlib_module_names", None)
@@ -1467,6 +1469,19 @@ def _check_stdlib_only_imports(script_path: Path, allowed_internal: set[str]) ->
                 allowed = (top in stdlib_names) if stdlib_names is not None else (alias.name in ALLOWED_EXAMPLE_STDLIB)
                 require(allowed and alias.name in ALLOWED_EXAMPLE_STDLIB, f"Non-stdlib import in {script_path.name}: {alias.name}")
         elif isinstance(node, ast.ImportFrom):
+            if allow_package_relative and node.level == 1:
+                if node.module is None:
+                    names = [alias.name for alias in node.names]
+                    require(
+                        bool(names) and all(name in allowed_internal for name in names),
+                        f"Disallowed relative import in {script_path.name}: {names}",
+                    )
+                    continue
+                require(
+                    node.module in allowed_internal,
+                    f"Disallowed relative from-import in {script_path.name}: .{node.module}",
+                )
+                continue
             require(node.level == 0 and bool(node.module), f"Relative imports are forbidden in {script_path.name}")
             mod = node.module or ""
             if mod in allowed_internal:
@@ -1490,7 +1505,11 @@ def check_python_scripts() -> None:
     # transport modules, and verify those modules themselves remain 100% stdlib-only.
     _check_stdlib_only_imports(BATCH_EXAMPLE_PATH, allowed_internal=set(AGENT_SHARED_MODULES.keys()))
     for mod_name, mod_path in AGENT_SHARED_MODULES.items():
-        _check_stdlib_only_imports(mod_path, allowed_internal=set(AGENT_SHARED_MODULES.keys()) - {mod_name})
+        _check_stdlib_only_imports(
+            mod_path,
+            allowed_internal=set(AGENT_SHARED_MODULES.keys()) - {mod_name},
+            allow_package_relative=True,
+        )
 
 
 def check_caddy_whitelist() -> int:
