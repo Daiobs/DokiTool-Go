@@ -23,6 +23,8 @@ const brandSvg = (cls, fill) => {
     : "";
 };
 
+const pinterestArtwork = brandSvg("fa-pinterest", "#e60023");
+const tiktokArtwork = brandSvg("fa-tiktok", "#0f172a");
 const xArtwork = brandSvg("fa-x-twitter", "#0f172a");
 const youtubeArtwork = brandSvg("fa-youtube", "#ff0003");
 const facebookArtwork = brandSvg("fa-facebook", "#1877f2");
@@ -78,6 +80,8 @@ const platformArtwork = {
   pipixia: { img: pipixiaArtwork, desc: "解析皮皮虾视频", color: "#ffc700" },
   pipigx: { img: pipigxArtwork, desc: "解析搞笑短视频", color: "#25d68a" },
   zuiyou: { img: zuiyouArtwork, desc: "解析最右短视频", color: "#8854d0" },
+  pinterest: { img: pinterestArtwork, desc: "解析 Pinterest 视频与图片", color: "#e60023" },
+  tiktok: { img: tiktokArtwork, desc: "解析 TikTok 视频与图文", color: "#0f172a" },
   x: { img: xArtwork, desc: "解析 X (Twitter) 视频", color: "#0f172a" },
   youtube: { img: youtubeArtwork, desc: "解析 YouTube 视频", color: "#ff0003" },
   instagram: {

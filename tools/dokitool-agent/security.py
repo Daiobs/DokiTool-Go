@@ -322,6 +322,11 @@ _TIKTOK_MEDIA_SUFFIXES = (
     ".tiktokv.com",
 )
 
+_WEIBO_MEDIA_SUFFIXES = (
+    ".weibocdn.com",
+    ".sinaimg.cn",
+)
+
 
 def _has_tiktok_chain_token(raw_query: str) -> bool:
     """Detect cookie-bound tk=tt_chain_token query params across '&'/';' and percent-escapes."""
@@ -387,13 +392,55 @@ def is_tiktok_media_host(url: str) -> bool:
     return True
 
 
+def is_weibo_media_host(url: str) -> bool:
+    """Narrow zero-Cookie Weibo CDN matcher aligned with backend AllowedMediaURL & Extension DNR Rule 1003.
+
+    Matches strict HTTPS subdomains on standard port 443 under .weibocdn.com
+    and .sinaimg.cn; explicitly rejects cleartext http://, bare weibo.com /
+    *.weibo.com page hosts, apex domains, IP literals, invalid DNS labels,
+    control/non-ASCII/backslash/fragment characters, userinfo, and non-443 ports.
+    """
+    if not isinstance(url, str):
+        return False
+    trimmed = url.strip()
+    if not trimmed or len(trimmed) > 4096:
+        return False
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F or ch in ("\\", "#") for ch in trimmed):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(trimmed)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https" or parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False
+    netloc = parsed.netloc
+    if not netloc or netloc.endswith(":") or "[" in netloc or "]" in netloc:
+        return False
+    if ":" in netloc:
+        host_part, port_part = netloc.rsplit(":", 1)
+        if port_part != "443" or ":" in host_part:
+            return False
+    else:
+        host_part = netloc
+    host_raw = host_part.lower()
+    host = host_raw[:-1] if host_raw.endswith(".") else host_raw
+    if not host or len(host) > 253 or _parse_ip(host) is not None:
+        return False
+    labels = host.split(".")
+    if len(labels) < 3 or not all(_DNS_LABEL_RE.match(lbl) for lbl in labels):
+        return False
+    return any(host.endswith(suffix) and len(host) > len(suffix) for suffix in _WEIBO_MEDIA_SUFFIXES)
+
+
 def build_media_headers(url: str, *, extra_headers: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Build zero-Cookie CDN headers with narrow Bilibili / TikTok Referer only."""
+    """Build zero-Cookie CDN headers with narrow Bilibili / TikTok / Weibo Referer only."""
     headers = {"User-Agent": DEFAULT_USER_AGENT, "Accept": "*/*"}
     if is_bilibili_media_host(url):
         headers["Referer"] = "https://www.bilibili.com/"
     elif is_tiktok_media_host(url):
         headers["Referer"] = "https://www.tiktok.com/"
+    elif is_weibo_media_host(url):
+        headers["Referer"] = "https://weibo.com/"
     for key, value in (extra_headers or {}).items():
         if key.lower().strip() not in ("cookie", "authorization", "proxy-authorization", "referer"):
             headers[key] = value

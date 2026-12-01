@@ -2,6 +2,10 @@
 import AppIcon from './AppIcon.vue'
 import { useVideoStore } from '../stores/video'
 
+defineProps({
+  locale: { type: String, default: 'zh-CN' },
+})
+
 const videoStore = useVideoStore()
 
 const getIcon = (type) => {
@@ -41,7 +45,7 @@ const getToastClass = (type) => {
         <button
           type="button"
           class="shrink-0 text-current/50 hover:text-current transition-colors"
-          aria-label="关闭提示"
+          :aria-label="locale === 'en' ? 'Dismiss notification' : '关闭提示'"
           @click="videoStore.removeToast(toast.id)"
         >
           <AppIcon class="fas fa-times text-xs"></AppIcon>

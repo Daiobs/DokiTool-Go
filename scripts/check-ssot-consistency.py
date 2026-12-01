@@ -126,6 +126,19 @@ def check_extension_and_web_ssot(root: Path) -> Tuple[Dict[str, str], List[str]]
                 f"[ext-ssot] {readme_rel.as_posix()}: Chrome_MV3 badge v{badge_match.group(1)} != unified product version v{ext_ver}"
             )
 
+    ext_doc_rel = Path("docs/EXTENSION.md")
+    ext_doc_text = _read_text(root / ext_doc_rel)
+    if ext_doc_text is not None:
+        for label, pat in (
+            ("title", r"^#\s+[^\n]*?Chrome MV3[^\n]*?`v(\d+\.\d+\.\d+)`"),
+            ("current-version", r"当前版本\s*\*\*`v(\d+\.\d+\.\d+)`\*\*"),
+        ):
+            m = re.search(pat, ext_doc_text, re.MULTILINE)
+            if m and m.group(1) != ext_ver:
+                violations.append(
+                    f"[ext-ssot] {ext_doc_rel.as_posix()} ({label}): v{m.group(1)} != unified product version v{ext_ver}"
+                )
+
     return {"extension_version": ext_ver, "extension_id": ext_id}, violations
 
 
@@ -318,12 +331,17 @@ def check_platform_catalog_ssot(root: Path) -> Tuple[Dict[str, Any], List[str]]:
         return {}, [f"[platform-ssot] {cat_err or 'backend/config/platforms.json must be a non-empty JSON array'}"]
 
     catalog_ids: List[str] = []
+    catalog_names: List[Tuple[str, str]] = []
     for entry in catalog:
         pid = entry.get("id") if isinstance(entry, dict) else None
         if not isinstance(pid, str) or not pid.strip():
             violations.append(f"[platform-ssot] {catalog_rel.as_posix()} contains an entry without valid 'id'")
             continue
-        catalog_ids.append(pid.strip().lower())
+        norm_id = pid.strip().lower()
+        catalog_ids.append(norm_id)
+        pname = entry.get("name") if isinstance(entry, dict) else None
+        if isinstance(pname, str) and pname.strip():
+            catalog_names.append((norm_id, pname.strip()))
     catalog_set = set(catalog_ids)
 
     samples_rel = Path("scripts/prod-smoke/samples.json")
@@ -378,14 +396,101 @@ def check_platform_catalog_ssot(root: Path) -> Tuple[Dict[str, Any], List[str]]:
                     f"[platform-ssot] {generic_rel.as_posix()}: blockedCoreExtractorFamilies missing {yt_family!r}"
                 )
 
+    def _contains_platform_name(text: str, pname: str) -> bool:
+        prefix = r"(?<![A-Za-z0-9])" if pname[0].isascii() and pname[0].isalnum() else ""
+        suffix = r"(?![A-Za-z0-9])" if pname[-1].isascii() and pname[-1].isalnum() else ""
+        return bool(re.search(f"{prefix}{re.escape(pname)}{suffix}", text))
+
+    index_rel = Path("frontend/index.html")
+    if (root / index_rel).is_file() and catalog_names:
+        index_text = _read_text(root / index_rel)
+        if index_text is None:
+            violations.append(f"[platform-ssot] unable to read {index_rel.as_posix()}")
+        else:
+            desc_match = re.search(r'<meta\s+name="description"\s+content="([^"]*)"', index_text)
+            kw_match = re.search(r'<meta\s+name="keywords"\s+content="([^"]*)"', index_text)
+            ld_match = re.search(r'<script\s+type="application/ld\+json">([\s\S]*?)</script>', index_text)
+            meta_desc = desc_match.group(1) if desc_match else ""
+            meta_kw = kw_match.group(1) if kw_match else ""
+            app_desc = ""
+            ld_invalid = False
+            if ld_match:
+                try:
+                    ld_obj = json.loads(ld_match.group(1))
+                    graph = ld_obj.get("@graph") if isinstance(ld_obj, dict) else []
+                    for node in graph if isinstance(graph, list) else []:
+                        if isinstance(node, dict) and node.get("@type") == "WebApplication":
+                            app_desc = str(node.get("description") or "")
+                            break
+                except json.JSONDecodeError as exc:
+                    ld_invalid = True
+                    violations.append(f"[platform-ssot] {index_rel.as_posix()}: invalid JSON-LD ({exc})")
+            if not ld_invalid and not app_desc:
+                violations.append(f"[platform-ssot] {index_rel.as_posix()} missing JSON-LD WebApplication.description")
+            for pid, pname in catalog_names:
+                if not _contains_platform_name(meta_desc, pname):
+                    violations.append(f"[platform-ssot] {index_rel.as_posix()} meta description missing core platform {pid!r} ({pname})")
+                if not _contains_platform_name(meta_kw, pname):
+                    violations.append(f"[platform-ssot] {index_rel.as_posix()} meta keywords missing core platform {pid!r} ({pname})")
+                if app_desc and not _contains_platform_name(app_desc, pname):
+                    violations.append(f"[platform-ssot] {index_rel.as_posix()} JSON-LD WebApplication.description missing core platform {pid!r} ({pname})")
+
     return {"core_platforms": len(catalog_set)}, violations
+
+
+def check_docs_internal_links(root: Path) -> Tuple[Dict[str, int], List[str]]:
+    """Verify relative local Markdown links in public docs resolve inside the repo and exist."""
+    violations: List[str] = []
+    targets: List[Path] = []
+    readme = root / "README.md"
+    if readme.is_file():
+        targets.append(readme)
+    for folder in (root / "docs", root / "tools/dokitool-agent"):
+        if folder.is_dir():
+            targets.extend(sorted(p for p in folder.rglob("*.md") if p.is_file()))
+
+    resolved_root = root.resolve()
+    links_checked = 0
+    md_link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+    for path in targets:
+        text = _read_text(path)
+        rel_str = path.relative_to(root).as_posix()
+        if text is None:
+            violations.append(f"[docs-links] unable to read {rel_str}")
+            continue
+        cleaned = re.sub(r"```[\s\S]*?```", "", text)
+        cleaned = re.sub(r"`[^`\n]+`", "", cleaned)
+        for m in md_link_re.finditer(cleaned):
+            raw_target = m.group(1).strip()
+            if not raw_target:
+                continue
+            if raw_target.startswith("<") and ">" in raw_target:
+                raw_target = raw_target[1:raw_target.index(">")].strip()
+            else:
+                raw_target = raw_target.split()[0]
+            if not raw_target or raw_target.startswith(("#", "http://", "https://", "mailto:", "data:")):
+                continue
+            path_part = raw_target.split("#", 1)[0].split("?", 1)[0].strip()
+            if not path_part:
+                continue
+            links_checked += 1
+            resolved = (path.parent / path_part).resolve()
+            try:
+                resolved.relative_to(resolved_root)
+            except ValueError:
+                violations.append(f"[docs-links] {rel_str}: relative link {raw_target!r} escapes repository root")
+                continue
+            if not resolved.exists():
+                violations.append(f"[docs-links] {rel_str}: broken relative link {raw_target!r}")
+
+    return {"docs_links_checked": links_checked}, violations
 
 
 def run_all_checks(root: Path = ROOT) -> Dict[str, Any]:
     root = Path(root)
     summary: Dict[str, Any] = {}
     violations: List[str] = []
-    for fn in (
+    check_fns = (
         check_extension_and_web_ssot,
         check_mediabunny_parity,
         check_go_toolchain_parity,
@@ -393,13 +498,15 @@ def run_all_checks(root: Path = ROOT) -> Dict[str, Any]:
         check_agent_version_ssot,
         check_platform_catalog_ssot,
         check_public_docs_desensitization,
-    ):
+        check_docs_internal_links,
+    )
+    for fn in check_fns:
         part, errs = fn(root)
         summary.update(part)
         violations.extend(errs)
     return {
         "passed": len(violations) == 0,
-        "checks": 7,
+        "checks": len(check_fns),
         "summary": summary,
         "violations": violations,
     }

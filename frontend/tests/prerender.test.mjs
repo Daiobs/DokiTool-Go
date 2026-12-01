@@ -24,11 +24,33 @@ test('built homepage contains the actual content, local visuals and honest contr
   );
   assert.ok(!html.includes('更多平台'));
   assert.doesNotMatch(html, /data-more-platforms-toggle|data-more-platform-tab/);
-  const supportedSection = html.slice(html.indexOf('id="Supported_Platforms"'));
-  for (const name of ['抖音', '快手', 'B站', '小红书', '今日头条', '微博', '皮皮虾', '皮皮搞笑', '最右', 'X', 'YouTube', 'Instagram', 'Facebook', 'Tumblr']) {
-    assert.ok(supportedSection.includes(name), `prerendered Supported_Platforms must include ${name}`);
+  const corePlatforms = JSON.parse(await readFile(new URL('../../backend/config/platforms.json', import.meta.url), 'utf8'));
+  const supportedStart = html.indexOf('id="Supported_Platforms"');
+  const courseStart = html.indexOf('id="course"');
+  assert.ok(supportedStart !== -1 && courseStart > supportedStart, 'prerendered HTML must contain Supported_Platforms before course');
+  const supportedSection = html.slice(supportedStart, courseStart);
+  for (const platform of corePlatforms) {
+    assert.ok(supportedSection.includes(platform.name), `prerendered Supported_Platforms must include ${platform.name}`);
+    const escapedAlt = platform.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    assert.match(
+      supportedSection,
+      new RegExp(`<img[^>]*alt="${escapedAlt}"[^>]*class="platform-icon-img"`),
+      `prerendered Supported_Platforms must render brand artwork <img> for core platform ${platform.id} (${platform.name})`,
+    );
   }
   assert.ok(!supportedSection.includes('Dailymotion'), 'retired Dailymotion must not appear in Supported_Platforms');
+  const faqStart = html.indexOf('id="faq"');
+  assert.ok(faqStart !== -1, 'prerendered HTML must contain id="faq" section');
+  const faqSection = html.slice(faqStart);
+  assert.match(faqSection, /aria-expanded="false"/, 'prerendered FAQ triggers must declare aria-expanded');
+  assert.match(faqSection, /aria-controls="faq-panel-0"/, 'prerendered FAQ triggers must wire aria-controls');
+  for (const faqSnippet of [
+    '部分平台会更新防护策略',
+    '不需要登录，也不读取或上传任何平台 Cookie',
+    'Chrome MV3 官方扩展',
+  ]) {
+    assert.ok(faqSection.includes(faqSnippet), `prerendered FAQ must expose answer text for crawlers/no-JS: ${faqSnippet}`);
+  }
   assert.match(html, /<noscript>[\s\S]*?解析和下载需要 JavaScript/);
   const logos = [...html.matchAll(/<img[^>]*alt="DokiTool"[^>]*>/g)].map(match => match[0]);
   assert.ok(logos.length >= 1);

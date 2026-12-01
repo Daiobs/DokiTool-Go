@@ -538,10 +538,10 @@ onUnmounted(() => {
 <template>
   <div class="min-h-screen">
     <ParticlesCanvas />
-    <ToastContainer v-if="hasShownToast" />
+    <ToastContainer v-if="hasShownToast" :locale="locale" />
     <!-- Body teleports are created after hydration; the static page has no
          teleport targets, so Vue must not hydrate them against body content. -->
-    <ProgressModal v-if="isReady && videoStore.showProgress" />
+    <ProgressModal v-if="isReady && videoStore.showProgress" :locale="locale" />
     <ExtensionDownloadModal
       v-if="isReady && showExtensionModal"
       :locale="locale"

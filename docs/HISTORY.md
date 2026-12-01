@@ -1,6 +1,6 @@
 # 历史演进、PHP 迁移与早期验收记录
 
-本文档归档原 `README.md` 与 `docs/DEPLOYMENT.md` 中的 PHP 时期说明、Go 迁移过程及早期验收记录，供追溯参考。当前线上架构、14 平台支持矩阵、配置项与发布流程请以根 [README.md](../README.md)、[CONFIGURATION.md](CONFIGURATION.md) 和 [DEPLOYMENT.md](DEPLOYMENT.md) 为准。
+本文档归档原 `README.md` 与 `docs/DEPLOYMENT.md` 中的 PHP 时期说明、Go 迁移过程及早期验收记录，供追溯参考。当前线上架构、16 平台支持矩阵、配置项与发布流程请以根 [README.md](../README.md)、[CONFIGURATION.md](CONFIGURATION.md) 和 [DEPLOYMENT.md](DEPLOYMENT.md) 为准。
 
 ---
 

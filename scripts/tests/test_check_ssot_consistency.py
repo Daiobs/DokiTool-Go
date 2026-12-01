@@ -117,7 +117,23 @@ def _create_valid_repo(repo: Path) -> None:
     )
     _write(
         repo / "backend/config/platforms.json",
-        json.dumps([{"id": "douyin"}, {"id": "pinterest"}, {"id": "x"}], indent=2) + "\n",
+        json.dumps(
+            [
+                {"id": "douyin", "name": "抖音"},
+                {"id": "pinterest", "name": "Pinterest"},
+                {"id": "x", "name": "X"},
+            ],
+            indent=2,
+        ) + "\n",
+    )
+    _write(
+        repo / "frontend/index.html",
+        '<!DOCTYPE html><html><head>\n'
+        '<meta name="description" content="已接入抖音、Pinterest 和 X">\n'
+        '<meta name="keywords" content="DokiTool,抖音,Pinterest,X">\n'
+        '<script type="application/ld+json">'
+        '{"@context":"https://schema.org","@graph":[{"@type":"WebApplication","description":"支持抖音、Pinterest 和 X"}]}'
+        '</script></head><body></body></html>\n',
     )
     _write(
         repo / "scripts/prod-smoke/samples.json",
@@ -151,7 +167,7 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
             _create_valid_repo(repo)
             report = SSOT.run_all_checks(repo)
             self.assertTrue(report["passed"], msg=report["violations"])
-            self.assertEqual(report["checks"], 7)
+            self.assertEqual(report["checks"], 8)
             self.assertEqual(report["summary"]["core_platforms"], 3)
             self.assertEqual(report["summary"]["extension_version"], "0.1.0")
             self.assertEqual(report["summary"]["mediabunny_version"], "1.65.2")
@@ -243,6 +259,30 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
                 "[ext-ssot]",
             ),
             (
+                "extension-doc-title-version-drift",
+                "docs/EXTENSION.md",
+                lambda s: "# DokiTool Chrome MV3 侧边栏原生扩展（`v0.0.9`）\n" + s,
+                "[ext-ssot]",
+            ),
+            (
+                "extension-doc-current-version-drift",
+                "docs/EXTENSION.md",
+                lambda s: s + "\n当前版本 **`v0.0.9`**\n",
+                "[ext-ssot]",
+            ),
+            (
+                "docs-broken-relative-link",
+                "README.md",
+                lambda s: s + "\nSee [missing guide](docs/DOES-NOT-EXIST.md)\n",
+                "[docs-links]",
+            ),
+            (
+                "docs-link-escapes-repo-root",
+                "README.md",
+                lambda s: s + "\nSee [outside](../../outside.md)\n",
+                "[docs-links]",
+            ),
+            (
                 "docs-home-path-leak",
                 "docs/EXTENSION.md",
                 lambda s: s + "\nSee /Users/alice/dev/repo for details\n",
@@ -270,6 +310,24 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
                 "generic-named-missing-core-exclusion",
                 "backend/internal/platform/ytgeneric/generic_named.go",
                 lambda s: s.replace('"-pinterest.*", ', ""),
+                "[platform-ssot]",
+            ),
+            (
+                "index-html-missing-core-platform",
+                "frontend/index.html",
+                lambda s: s.replace("Pinterest", ""),
+                "[platform-ssot]",
+            ),
+            (
+                "index-html-single-letter-x-boundary",
+                "frontend/index.html",
+                lambda s: s.replace("和 X", "和 EXIF").replace(",X", ",EXIF"),
+                "[platform-ssot]",
+            ),
+            (
+                "index-html-missing-jsonld-webapp-desc",
+                "frontend/index.html",
+                lambda s: s.replace('"description":"支持抖音、Pinterest 和 X"', '"description":""'),
                 "[platform-ssot]",
             ),
         ]
