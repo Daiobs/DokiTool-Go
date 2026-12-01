@@ -2463,7 +2463,10 @@ test("PR 1 Web <-> Extension external bridge security: strict origin gate, zero 
             },
           ],
         },
-        { id: DOKITOOL_EXTENSION_ID },
+        {
+          id: DOKITOOL_EXTENSION_ID,
+          url: `chrome-extension://${DOKITOOL_EXTENSION_ID}/sidepanel.html`,
+        },
         (r) => resolveInternal(r),
       );
     });
@@ -3027,7 +3030,10 @@ test("PR-2 Web External Bridge: WEB_EXT_PARSE_YOUTUBE (valid/invalid videoId, ze
             },
           ],
         },
-        { id: DOKITOOL_EXTENSION_ID },
+        {
+          id: DOKITOOL_EXTENSION_ID,
+          url: `chrome-extension://${DOKITOOL_EXTENSION_ID}/sidepanel.html`,
+        },
         (r) => resolveInternal(r),
       );
     });
@@ -3137,8 +3143,16 @@ test("PR-2 Authoritative onDeterminingFilename gatekeeper resists Chromium UUID 
 
   const sendInternal = (msg) =>
     new Promise((resolveResp) => {
-      bg.handleRuntimeMessage(msg, { id: DOKITOOL_EXTENSION_ID }, (resp) =>
-        resolveResp(resp),
+      const page = protocol.isOffscreenToBackgroundMessage(msg)
+        ? "offscreen.html"
+        : "sidepanel.html";
+      bg.handleRuntimeMessage(
+        msg,
+        {
+          id: DOKITOOL_EXTENSION_ID,
+          url: `chrome-extension://${DOKITOOL_EXTENSION_ID}/${page}`,
+        },
+        (resp) => resolveResp(resp),
       );
     });
 
@@ -3524,7 +3538,10 @@ test("Issue #48 [P1-1] Spec B.3: filenameAudit detects UUID/stem tamper, downloa
           blobUrl: "blob:chrome-extension://test/audit-uuid",
           filename: "防篡改审计测试_1080p.mp4",
         },
-        { id: DOKITOOL_EXTENSION_ID },
+        {
+          id: DOKITOOL_EXTENSION_ID,
+          url: `chrome-extension://${DOKITOOL_EXTENSION_ID}/offscreen.html`,
+        },
         resolveHandoff,
       );
     });

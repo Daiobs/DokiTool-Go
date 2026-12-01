@@ -123,6 +123,10 @@ function createMockMv3Env({
         };
         const serverPort = {
           name: name || "",
+          sender: {
+            id: chrome.runtime.id,
+            url: `chrome-extension://${chrome.runtime.id}/${name === protocol.OFFSCREEN_PORT_NAME ? "offscreen.html" : "sidepanel.html"}`,
+          },
           onMessage: {
             addListener: (fn) => serverMsg.add(fn),
             removeListener: (fn) => serverMsg.delete(fn),
@@ -190,8 +194,13 @@ function createMockMv3Env({
             responded = true;
             resolvePromise(resp);
           };
+          const isOffscreenSender = protocol.isOffscreenToBackgroundMessage(message);
+          const sender = {
+            id: chrome.runtime.id,
+            url: `chrome-extension://${chrome.runtime.id}/${isOffscreenSender ? "offscreen.html" : "sidepanel.html"}`,
+          };
           for (const listener of [...messageListeners]) {
-            const ret = listener(message, { id: chrome.runtime.id }, sendResponse);
+            const ret = listener(message, sender, sendResponse);
             if (ret === true) asyncCount += 1;
           }
           if (asyncCount === 0 && !responded) resolvePromise(undefined);

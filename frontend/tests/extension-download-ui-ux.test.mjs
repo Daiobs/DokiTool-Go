@@ -1403,7 +1403,14 @@ test("[PR-C Round 2] FETCH_OWNER_STATS RPC & SidePanelApp.vue owner-stats-pill: 
 
   const sendBgRpc = (msg) =>
     new Promise((resolvePromise) => {
-      rpcBg.handleRuntimeMessage(msg, {}, resolvePromise);
+      rpcBg.handleRuntimeMessage(
+        msg,
+        {
+          id: rpcEnv.chrome.runtime.id,
+          url: `chrome-extension://${rpcEnv.chrome.runtime.id}/sidepanel.html`,
+        },
+        resolvePromise,
+      );
     });
 
   try {

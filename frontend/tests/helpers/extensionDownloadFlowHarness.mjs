@@ -386,8 +386,13 @@ function createMockMv3Environment({
           responded = true;
           resolvePromise(resp);
         };
+        const isOffscreenSender = protocol.isOffscreenToBackgroundMessage(message);
+        const sender = {
+          id: extensionId,
+          url: `chrome-extension://${extensionId}/${isOffscreenSender ? "offscreen.html" : "sidepanel.html"}`,
+        };
         for (const listener of [...messageListeners]) {
-          const ret = listener(message, { id: extensionId }, sendResponse);
+          const ret = listener(message, sender, sendResponse);
           if (ret === true) {
             asyncResponderCount += 1;
           }
@@ -430,6 +435,10 @@ function createMockMv3Environment({
 
       const serverPort = {
         name,
+        sender: {
+          id: extensionId,
+          url: `chrome-extension://${extensionId}/${name === protocol.OFFSCREEN_PORT_NAME ? "offscreen.html" : "sidepanel.html"}`,
+        },
         postMessage(msg) {
           for (const fn of [...clientMsgListeners]) fn(structuredClone(msg));
         },
