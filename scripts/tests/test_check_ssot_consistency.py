@@ -117,7 +117,23 @@ def _create_valid_repo(repo: Path) -> None:
     )
     _write(
         repo / "backend/config/platforms.json",
-        json.dumps([{"id": "douyin"}, {"id": "pinterest"}, {"id": "x"}], indent=2) + "\n",
+        json.dumps(
+            [
+                {"id": "douyin", "name": "抖音"},
+                {"id": "pinterest", "name": "Pinterest"},
+                {"id": "x", "name": "X"},
+            ],
+            indent=2,
+        ) + "\n",
+    )
+    _write(
+        repo / "frontend/index.html",
+        '<!DOCTYPE html><html><head>\n'
+        '<meta name="description" content="已接入抖音、Pinterest 和 X">\n'
+        '<meta name="keywords" content="DokiTool,抖音,Pinterest,X">\n'
+        '<script type="application/ld+json">'
+        '{"@context":"https://schema.org","@graph":[{"@type":"WebApplication","description":"支持抖音、Pinterest 和 X"}]}'
+        '</script></head><body></body></html>\n',
     )
     _write(
         repo / "scripts/prod-smoke/samples.json",
@@ -270,6 +286,24 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
                 "generic-named-missing-core-exclusion",
                 "backend/internal/platform/ytgeneric/generic_named.go",
                 lambda s: s.replace('"-pinterest.*", ', ""),
+                "[platform-ssot]",
+            ),
+            (
+                "index-html-missing-core-platform",
+                "frontend/index.html",
+                lambda s: s.replace("Pinterest", ""),
+                "[platform-ssot]",
+            ),
+            (
+                "index-html-single-letter-x-boundary",
+                "frontend/index.html",
+                lambda s: s.replace("和 X", "和 EXIF").replace(",X", ",EXIF"),
+                "[platform-ssot]",
+            ),
+            (
+                "index-html-missing-jsonld-webapp-desc",
+                "frontend/index.html",
+                lambda s: s.replace('"description":"支持抖音、Pinterest 和 X"', '"description":""'),
                 "[platform-ssot]",
             ),
         ]

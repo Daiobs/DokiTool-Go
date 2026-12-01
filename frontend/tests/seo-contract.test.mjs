@@ -6,6 +6,7 @@ import sharp from 'sharp';
 
 const homepage = 'https://snap.dokitool.com/';
 const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
+const corePlatforms = JSON.parse(await readFile(new URL('../../backend/config/platforms.json', import.meta.url), 'utf8'));
 const meta = [...html.matchAll(/<meta\s+(?:name|property)="([^"]+)"\s+content="([^"]*)"\s*\/?>/g)];
 const metadata = new Map(meta.map(([, name, content]) => [name, content]));
 
@@ -50,10 +51,12 @@ test('structured data declares the application without invented reviews or searc
   assert.equal(app.isPartOf['@id'], website['@id']);
   assert.equal(app.applicationCategory, 'MultimediaApplication');
   assert.equal(app.isAccessibleForFree, true);
-  for (const name of ['抖音', '快手', 'B站', '小红书', '今日头条', '微博', '皮皮虾', '皮皮搞笑', '最右', 'X', 'YouTube', 'Instagram', 'Facebook', 'Tumblr']) {
-    assert.ok(metadata.get('description')?.includes(name), `meta description must include ${name}`);
-    assert.ok(metadata.get('keywords')?.includes(name), `meta keywords must include ${name}`);
-    assert.ok(app.description.includes(name), `WebApplication description must include ${name}`);
+  assert.ok(corePlatforms.length >= 16, 'expected at least 16 core platforms in backend/config/platforms.json');
+  for (const platform of corePlatforms) {
+    const name = platform.name;
+    assert.ok(metadata.get('description')?.includes(name), `meta description must include core platform ${name}`);
+    assert.ok(metadata.get('keywords')?.includes(name), `meta keywords must include core platform ${name}`);
+    assert.ok(app.description.includes(name), `WebApplication description must include core platform ${name}`);
   }
   assert.ok(!metadata.get('description')?.includes('Dailymotion'));
   assert.ok(!metadata.get('keywords')?.includes('Dailymotion'));
@@ -103,32 +106,23 @@ test('Caddy routes crawler, llms.txt, and share files directly before the final 
   }
 });
 
-test('public/llms.txt exists and accurately documents DokiTool, all 14 core platforms, and no-cookie architecture', async () => {
+test('public/llms.txt exists and accurately documents DokiTool, all core platforms from SSOT, no-cookie architecture, and agent CLI/MCP commands', async () => {
   const llms = await readFile(new URL('../public/llms.txt', import.meta.url), 'utf8');
   assert.ok(llms.includes('DokiTool'), 'public/llms.txt must mention DokiTool');
-  for (const [label, pattern] of [
-    ['Douyin', /douyin|抖音/i],
-    ['Kuaishou', /kuaishou|快手/i],
-    ['Bilibili', /bilibili|b站/i],
-    ['Xiaohongshu', /xiaohongshu|小红书/i],
-    ['Toutiao', /toutiao|今日头条/i],
-    ['Weibo', /weibo|微博/i],
-    ['Pipixia', /pipixia|皮皮虾/i],
-    ['Pipigx', /pipigx|皮皮搞笑/i],
-    ['Zuiyou', /zuiyou|最右/i],
-    ['X / Twitter', /\bx\b|twitter/i],
-    ['YouTube', /youtube/i],
-    ['Instagram', /instagram/i],
-    ['Facebook', /facebook/i],
-    ['Tumblr', /tumblr/i],
-  ]) {
-    assert.match(llms, pattern, `public/llms.txt must mention ${label}`);
+  for (const platform of corePlatforms) {
+    const escapedId = platform.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const escapedName = platform.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pat = new RegExp(`\\b${escapedId}\\b|${escapedName}`, 'i');
+    assert.match(llms, pat, `public/llms.txt must mention core platform ${platform.id} (${platform.name})`);
   }
   assert.match(
     llms,
     /no[- ]?cookie|cookie[- ]?free|zero\s+(?:user\s+)?cookies?|无\s*cookie|不(?:需要|收集|携带).*cookie/i,
     'public/llms.txt must describe the no-cookie architecture',
   );
+  for (const needle of ['`inspect`', '`triage`', 'dokitool-agent', '2024-11-05']) {
+    assert.ok(llms.includes(needle), `public/llms.txt must document ${needle}`);
+  }
 });
 
 test('public/llms.txt Chrome extension version matches extensionReleaseMeta.json SSOT', async () => {

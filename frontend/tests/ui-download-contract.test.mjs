@@ -197,9 +197,14 @@ test('all sixteen online catalog platforms are visible in Supported_Platforms wh
     assert.ok(!heroHtml.includes(name));
     assert.ok(!gridHtml.includes(name));
   }
-  // Issue #48 [P2-2]: English PlatformGrid renders zero CJK characters (uses platformEnName)
+  // Issue #48 [P2-2]: English PlatformGrid & FaqSection render zero CJK characters (uses platformEnName)
   const enGridHtml = await renderToString(createSSRApp({ render: () => h(PlatformGrid, { locale: 'en' }) }));
   assert.equal(/[\u4e00-\u9fff]/.test(enGridHtml), false, `EN PlatformGrid must contain zero CJK characters, found: ${enGridHtml.match(/[\u4e00-\u9fff]+/g)}`);
+  const FaqSection = (await vite.ssrLoadModule('/src/components/FaqSection.vue')).default;
+  const enFaqHtml = await renderToString(createSSRApp({ render: () => h(FaqSection, { locale: 'en' }) }));
+  assert.equal(/[\u4e00-\u9fff]/.test(enFaqHtml), false, `EN FaqSection must contain zero CJK characters, found: ${enFaqHtml.match(/[\u4e00-\u9fff]+/g)}`);
+  assert.match(enFaqHtml, /aria-expanded="false"/);
+  assert.ok(enFaqHtml.includes('No login or site cookies'), 'EN FaqSection must include zero-cookie privacy FAQ in SSR');
 });
 
 test('mixed live results retain the complete image gallery and honest metadata', async () => {

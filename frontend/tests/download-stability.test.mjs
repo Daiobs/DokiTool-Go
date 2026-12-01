@@ -186,12 +186,16 @@ test('platform duplicates are hidden from keyboard/assistive navigation and redu
   const source = await readFile(new URL('../src/components/PlatformGrid.vue', import.meta.url), 'utf8');
   assert.match(source, /:aria-hidden="idx >= allPlatforms.length \? true : undefined"/);
   assert.match(source, /:tabindex="idx >= allPlatforms.length \? -1 : undefined"/);
+  assert.match(source, /pinterest:\s*\{\s*img:\s*pinterestArtwork/);
+  assert.match(source, /tiktok:\s*\{\s*img:\s*tiktokArtwork/);
   assert.match(source, /x:\s*\{\s*img:\s*xArtwork/);
   assert.match(source, /youtube:\s*\{\s*img:\s*youtubeArtwork/);
   assert.match(source, /instagram:\s*\{[\s\S]*?img:\s*instagramArtwork/);
   assert.match(source, /facebook:\s*\{[\s\S]*?img:\s*facebookArtwork/);
   assert.match(source, /tumblr:\s*\{[\s\S]*?img:\s*tumblrArtwork/);
   const platformsSource = await readFile(new URL('../src/utils/platforms.ts', import.meta.url), 'utf8');
+  assert.match(platformsSource, /pinterest:\s*"fa-pinterest"/);
+  assert.match(platformsSource, /tiktok:\s*"fa-tiktok"/);
   assert.match(platformsSource, /facebook:\s*"fa-facebook"/);
   assert.match(platformsSource, /tumblr:\s*"fa-tumblr"/);
   const reduced = source.slice(source.indexOf('@media (prefers-reduced-motion: reduce)'));

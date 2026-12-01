@@ -318,12 +318,17 @@ def check_platform_catalog_ssot(root: Path) -> Tuple[Dict[str, Any], List[str]]:
         return {}, [f"[platform-ssot] {cat_err or 'backend/config/platforms.json must be a non-empty JSON array'}"]
 
     catalog_ids: List[str] = []
+    catalog_names: List[Tuple[str, str]] = []
     for entry in catalog:
         pid = entry.get("id") if isinstance(entry, dict) else None
         if not isinstance(pid, str) or not pid.strip():
             violations.append(f"[platform-ssot] {catalog_rel.as_posix()} contains an entry without valid 'id'")
             continue
-        catalog_ids.append(pid.strip().lower())
+        norm_id = pid.strip().lower()
+        catalog_ids.append(norm_id)
+        pname = entry.get("name") if isinstance(entry, dict) else None
+        if isinstance(pname, str) and pname.strip():
+            catalog_names.append((norm_id, pname.strip()))
     catalog_set = set(catalog_ids)
 
     samples_rel = Path("scripts/prod-smoke/samples.json")
@@ -377,6 +382,45 @@ def check_platform_catalog_ssot(root: Path) -> Tuple[Dict[str, Any], List[str]]:
                 violations.append(
                     f"[platform-ssot] {generic_rel.as_posix()}: blockedCoreExtractorFamilies missing {yt_family!r}"
                 )
+
+    def _contains_platform_name(text: str, pname: str) -> bool:
+        prefix = r"(?<![A-Za-z0-9])" if pname[0].isascii() and pname[0].isalnum() else ""
+        suffix = r"(?![A-Za-z0-9])" if pname[-1].isascii() and pname[-1].isalnum() else ""
+        return bool(re.search(f"{prefix}{re.escape(pname)}{suffix}", text))
+
+    index_rel = Path("frontend/index.html")
+    if (root / index_rel).is_file() and catalog_names:
+        index_text = _read_text(root / index_rel)
+        if index_text is None:
+            violations.append(f"[platform-ssot] unable to read {index_rel.as_posix()}")
+        else:
+            desc_match = re.search(r'<meta\s+name="description"\s+content="([^"]*)"', index_text)
+            kw_match = re.search(r'<meta\s+name="keywords"\s+content="([^"]*)"', index_text)
+            ld_match = re.search(r'<script\s+type="application/ld\+json">([\s\S]*?)</script>', index_text)
+            meta_desc = desc_match.group(1) if desc_match else ""
+            meta_kw = kw_match.group(1) if kw_match else ""
+            app_desc = ""
+            ld_invalid = False
+            if ld_match:
+                try:
+                    ld_obj = json.loads(ld_match.group(1))
+                    graph = ld_obj.get("@graph") if isinstance(ld_obj, dict) else []
+                    for node in graph if isinstance(graph, list) else []:
+                        if isinstance(node, dict) and node.get("@type") == "WebApplication":
+                            app_desc = str(node.get("description") or "")
+                            break
+                except json.JSONDecodeError as exc:
+                    ld_invalid = True
+                    violations.append(f"[platform-ssot] {index_rel.as_posix()}: invalid JSON-LD ({exc})")
+            if not ld_invalid and not app_desc:
+                violations.append(f"[platform-ssot] {index_rel.as_posix()} missing JSON-LD WebApplication.description")
+            for pid, pname in catalog_names:
+                if not _contains_platform_name(meta_desc, pname):
+                    violations.append(f"[platform-ssot] {index_rel.as_posix()} meta description missing core platform {pid!r} ({pname})")
+                if not _contains_platform_name(meta_kw, pname):
+                    violations.append(f"[platform-ssot] {index_rel.as_posix()} meta keywords missing core platform {pid!r} ({pname})")
+                if app_desc and not _contains_platform_name(app_desc, pname):
+                    violations.append(f"[platform-ssot] {index_rel.as_posix()} JSON-LD WebApplication.description missing core platform {pid!r} ({pname})")
 
     return {"core_platforms": len(catalog_set)}, violations
 
