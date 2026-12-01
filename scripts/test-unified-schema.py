@@ -761,6 +761,24 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(py_enums, go_enums)
         self.assertEqual(go_enums, ts_enums)
 
+    def test_golden_fixtures_and_golden_tasks_conform_to_unified_v1(self):
+        golden_fixtures_dir = ROOT / 'tests' / 'golden-fixtures'
+        validated_fixtures = 0
+        for path in sorted(golden_fixtures_dir.rglob('*.json')):
+            doc = json.loads(path.read_text(encoding='utf-8'))
+            for key in ('media', 'video_media', 'album_media'):
+                if key in doc:
+                    contract.validate({'schema_version': '1.0', 'code': 'OK', 'data': doc[key]})
+                    validated_fixtures += 1
+        self.assertGreaterEqual(validated_fixtures, 8)
+
+        golden_tasks_path = ROOT / 'tests' / 'golden-tasks' / 'contract.json'
+        golden_tasks = json.loads(golden_tasks_path.read_text(encoding='utf-8'))
+        tasks = golden_tasks.get('tasks') or []
+        self.assertGreaterEqual(len(tasks), 6)
+        for task in tasks:
+            contract.validate(task['envelope'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -2,9 +2,7 @@
   "fixture_id": "youtube-4k60-8k-adaptive",
   "description": "Sanitized YouTube 8K60/4K60/1080p60 adaptive split video + 360p progressive signed attachment + M4A standalone audio fixture.",
   "media": {
-    "schema_version": "1.0",
     "platform": "youtube",
-    "platform_name": "YouTube",
     "content_id": "dQw4w9WgXcQ",
     "title": "Ultra HD 8K60 Nature Showcase",
     "source_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
@@ -14,10 +12,19 @@
       "name": "Cinema8K"
     },
     "statistics": {
-      "views": { "value": 2450000, "state": "verified" },
-      "likes": { "value": 89400, "state": "verified" }
+      "views": {
+        "value": 2450000,
+        "state": "known"
+      },
+      "likes": {
+        "value": 89400,
+        "state": "known"
+      }
     },
-    "tags": ["8K", "HDR"],
+    "tags": [
+      "8K",
+      "HDR"
+    ],
     "extra": {
       "youtube_helper": {
         "status": "ready",
@@ -30,14 +37,15 @@
     "items": [
       {
         "id": "yt-main",
-        "index": 0,
+        "index": 1,
         "type": "video",
         "state": "ready",
         "title": "Ultra HD 8K60 Nature Showcase",
         "duration_ms": 212400,
         "default": {
           "variant_id": "yt-360p",
-          "source_id": "s-360"
+          "source_id": "s-360",
+          "url": "https://rr1---sn-golden.googlevideo.com/videoplayback?itag=18&source=youtube&sparams=itag%2Csource&title=Ultra_HD_8K60"
         },
         "variants": [
           {
@@ -54,7 +62,8 @@
               "extension": "mp4",
               "mime_type": "video/mp4",
               "has_audio": true,
-              "duration_ms": 212400
+              "duration_ms": 212400,
+              "evidence": "upstream"
             },
             "delivery": {
               "kind": "file",
@@ -80,7 +89,8 @@
               "extension": "mp4",
               "mime_type": "video/mp4",
               "has_audio": false,
-              "duration_ms": 212400
+              "duration_ms": 212400,
+              "evidence": "upstream"
             },
             "delivery": {
               "kind": "file",
@@ -106,7 +116,8 @@
               "extension": "mp4",
               "mime_type": "video/mp4",
               "has_audio": false,
-              "duration_ms": 212400
+              "duration_ms": 212400,
+              "evidence": "upstream"
             },
             "delivery": {
               "kind": "file",
@@ -132,7 +143,8 @@
               "extension": "mp4",
               "mime_type": "video/mp4",
               "has_audio": false,
-              "duration_ms": 212400
+              "duration_ms": 212400,
+              "evidence": "upstream"
             },
             "delivery": {
               "kind": "file",
@@ -156,7 +168,8 @@
               "extension": "m4a",
               "mime_type": "audio/mp4",
               "has_audio": true,
-              "duration_ms": 212400
+              "duration_ms": 212400,
+              "evidence": "upstream"
             },
             "delivery": {
               "kind": "file",

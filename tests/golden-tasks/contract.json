@@ -1,0 +1,689 @@
+{
+  "contract_version": "1.0",
+  "description": "Cross-surface (Web-only, Web+MV3 Extension, Agent CLI/MCP) Golden Task Contract grounded in real DokiTool-Go Problem Register incidents. Every media envelope MUST pass Unified-v1 Draft 2020-12 JSON Schema and validate-unified-schema.py semantic validation.",
+  "verification_levels": {
+    "MOCK": "In-process unit/mock assertion with synthetic transport",
+    "RECORD_REPLAY": "Desensitized schema-valid fixture served over isolated loopback HTTP/TLS with real client code and real media bytes",
+    "LIVE_BROWSER": "Real Chrome for Testing (--headless=new) executing built Web SPA and unmodified MV3 extension (SW + DNR + Offscreen OPFS Mediabunny + chrome.downloads) against isolated loopback fixtures",
+    "LIVE_CDN": "Low-frequency public internet check against snap.dokitool.com and real upstream CDNs (subject to regional egress/WAF/proxy differences)"
+  },
+  "tasks": [
+    {
+      "task_id": "xhs-album-9-photos",
+      "problem_ids": ["BL-01", "PRB-14"],
+      "user_intent": "Parse a 9-photo Xiaohongshu album once, preserve note caption/metadata, and save all 9 valid JPEGs without silent truncation.",
+      "source_url": "https://www.xiaohongshu.com/explore/golden_xhs_9photos",
+      "expected_surfaces": {
+        "web_only": {
+          "capability": "supported_zip_or_single",
+          "capability_diff": "Pure Web saves single images directly or bundles <=500 MiB albums as a ZIP via browser fetch; cannot write multi-file subfolders."
+        },
+        "web_plus_mv3": {
+          "capability": "supported_subfolder_or_zip",
+          "capability_diff": "MV3 extension supports unlimited subfolder batch download or ZIP archive."
+        },
+        "agent_cli_mcp": {
+          "capability": "supported_single_parse_all_items",
+          "min_milestone": "PR#114",
+          "inspect_requires_description": true,
+          "inspect_zero_signed_urls": true,
+          "default_single_item_warns_omitted": 8,
+          "all_items_expected_saved_count": 9,
+          "all_items_max_parse_calls": 1,
+          "file_format": "jpeg"
+        }
+      },
+      "envelope": {
+        "schema_version": "1.0",
+        "code": "OK",
+        "data": {
+          "platform": "xiaohongshu",
+          "content_id": "golden_xhs_9photos",
+          "title": "京都秋日九图实录",
+          "description": "京都红叶季九宫格摄影笔记正文，记录清水寺与岚山光线变化。",
+          "source_url": "https://www.xiaohongshu.com/explore/golden_xhs_9photos",
+          "published_at": "2026-11-18T09:30:00Z",
+          "author": {
+            "id": "xhs-author-1",
+            "name": "KyotoLens"
+          },
+          "statistics": {
+            "likes": { "value": 4200, "state": "known" },
+            "saves": { "value": 1800, "state": "known" }
+          },
+          "default_item_id": "xhs-p1",
+          "groups": [
+            {
+              "id": "album-9",
+              "kind": "album",
+              "title": "京都秋日九图实录",
+              "total_count": 9,
+              "item_ids": [
+                "xhs-p1", "xhs-p2", "xhs-p3", "xhs-p4", "xhs-p5",
+                "xhs-p6", "xhs-p7", "xhs-p8", "xhs-p9"
+              ]
+            }
+          ],
+          "items": [
+            {
+              "id": "xhs-p1", "index": 1, "type": "image", "state": "ready",
+              "default": { "variant_id": "v-p1", "source_id": "s-p1", "url": "https://sns-webpic-qc.xhscdn.com/golden/xhs-p1.jpg" },
+              "variants": [{ "id": "v-p1", "label": "原图", "state": "ready", "metadata": { "width": 1080, "height": 1440, "extension": "jpg", "mime_type": "image/jpeg", "evidence": "upstream" }, "delivery": { "kind": "file", "sources": [{ "id": "s-p1", "url": "https://sns-webpic-qc.xhscdn.com/golden/xhs-p1.jpg", "browser_fetch": "allowed" }] } }]
+            },
+            {
+              "id": "xhs-p2", "index": 2, "type": "image", "state": "ready",
+              "default": { "variant_id": "v-p2", "source_id": "s-p2", "url": "https://sns-webpic-qc.xhscdn.com/golden/xhs-p2.jpg" },
+              "variants": [{ "id": "v-p2", "label": "原图", "state": "ready", "metadata": { "width": 1080, "height": 1440, "extension": "jpg", "mime_type": "image/jpeg", "evidence": "upstream" }, "delivery": { "kind": "file", "sources": [{ "id": "s-p2", "url": "https://sns-webpic-qc.xhscdn.com/golden/xhs-p2.jpg", "browser_fetch": "allowed" }] } }]
+            },
+            {
+              "id": "xhs-p3", "index": 3, "type": "image", "state": "ready",
+              "default": { "variant_id": "v-p3", "source_id": "s-p3", "url": "https://sns-webpic-qc.xhscdn.com/golden/xhs-p3.jpg" },
+              "variants": [{ "id": "v-p3", "label": "原图", "state": "ready", "metadata": { "width": 1080, "height": 1440, "extension": "jpg", "mime_type": "image/jpeg", "evidence": "upstream" }, "delivery": { "kind": "file", "sources": [{ "id": "s-p3", "url": "https://sns-webpic-qc.xhscdn.com/golden/xhs-p3.jpg", "browser_fetch": "allowed" }] } }]
+            },
+            {
+              "id": "xhs-p4", "index": 4, "type": "image", "state": "ready",
+              "default": { "variant_id": "v-p4", "source_id": "s-p4", "url": "https://sns-webpic-qc.xhscdn.com/golden/xhs-p4.jpg" },
+              "variants": [{ "id": "v-p4", "label": "原图", "state": "ready", "metadata": { "width": 1080, "height": 1440, "extension": "jpg", "mime_type": "image/jpeg", "evidence": "upstream" }, "delivery": { "kind": "file", "sources": [{ "id": "s-p4", "url": "https://sns-webpic-qc.xhscdn.com/golden/xhs-p4.jpg", "browser_fetch": "allowed" }] } }]
+            },
+            {
+              "id": "xhs-p5", "index": 5, "type": "image", "state": "ready",
+              "default": { "variant_id": "v-p5", "source_id": "s-p5", "url": "https://sns-webpic-qc.xhscdn.com/golden/xhs-p5.jpg" },
+              "variants": [{ "id": "v-p5", "label": "原图", "state": "ready", "metadata": { "width": 1080, "height": 1440, "extension": "jpg", "mime_type": "image/jpeg", "evidence": "upstream" }, "delivery": { "kind": "file", "sources": [{ "id": "s-p5", "url": "https://sns-webpic-qc.xhscdn.com/golden/xhs-p5.jpg", "browser_fetch": "allowed" }] } }]
+            },
+            {
+              "id": "xhs-p6", "index": 6, "type": "image", "state": "ready",
+              "default": { "variant_id": "v-p6", "source_id": "s-p6", "url": "https://sns-webpic-qc.xhscdn.com/golden/xhs-p6.jpg" },
+              "variants": [{ "id": "v-p6", "label": "原图", "state": "ready", "metadata": { "width": 1080, "height": 1440, "extension": "jpg", "mime_type": "image/jpeg", "evidence": "upstream" }, "delivery": { "kind": "file", "sources": [{ "id": "s-p6", "url": "https://sns-webpic-qc.xhscdn.com/golden/xhs-p6.jpg", "browser_fetch": "allowed" }] } }]
+            },
+            {
+              "id": "xhs-p7", "index": 7, "type": "image", "state": "ready",
+              "default": { "variant_id": "v-p7", "source_id": "s-p7", "url": "https://sns-webpic-qc.xhscdn.com/golden/xhs-p7.jpg" },
+              "variants": [{ "id": "v-p7", "label": "原图", "state": "ready", "metadata": { "width": 1080, "height": 1440, "extension": "jpg", "mime_type": "image/jpeg", "evidence": "upstream" }, "delivery": { "kind": "file", "sources": [{ "id": "s-p7", "url": "https://sns-webpic-qc.xhscdn.com/golden/xhs-p7.jpg", "browser_fetch": "allowed" }] } }]
+            },
+            {
+              "id": "xhs-p8", "index": 8, "type": "image", "state": "ready",
+              "default": { "variant_id": "v-p8", "source_id": "s-p8", "url": "https://sns-webpic-qc.xhscdn.com/golden/xhs-p8.jpg" },
+              "variants": [{ "id": "v-p8", "label": "原图", "state": "ready", "metadata": { "width": 1080, "height": 1440, "extension": "jpg", "mime_type": "image/jpeg", "evidence": "upstream" }, "delivery": { "kind": "file", "sources": [{ "id": "s-p8", "url": "https://sns-webpic-qc.xhscdn.com/golden/xhs-p8.jpg", "browser_fetch": "allowed" }] } }]
+            },
+            {
+              "id": "xhs-p9", "index": 9, "type": "image", "state": "ready",
+              "default": { "variant_id": "v-p9", "source_id": "s-p9", "url": "https://sns-webpic-qc.xhscdn.com/golden/xhs-p9.jpg" },
+              "variants": [{ "id": "v-p9", "label": "原图", "state": "ready", "metadata": { "width": 1080, "height": 1440, "extension": "jpg", "mime_type": "image/jpeg", "evidence": "upstream" }, "delivery": { "kind": "file", "sources": [{ "id": "s-p9", "url": "https://sns-webpic-qc.xhscdn.com/golden/xhs-p9.jpg", "browser_fetch": "allowed" }] } }]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "task_id": "instagram-split-hd-mux",
+      "problem_ids": ["BL-03", "PRB-14", "PRB-18"],
+      "user_intent": "Download an Instagram split HD video (has_audio=false + companion M4A attachment) with audio preserved when muxing is available, and fail closed without silent downgrade on 403 refresh.",
+      "source_url": "https://www.instagram.com/p/CTApqC8BGWd/",
+      "expected_surfaces": {
+        "web_only": {
+          "capability": "degraded_honest_silent_with_extension_hint",
+          "capability_diff": "Pure Web cannot mux split video+audio in browser without extension; must label button honestly ('下载无声视频') and show extension mux hint.",
+          "min_milestone": "PR#115"
+        },
+        "web_plus_mv3": {
+          "capability": "supported_lossless_mp4_mux",
+          "min_milestone": "PR#115",
+          "requires_video_and_audio_tracks": true,
+          "zero_cookies": true,
+          "refresh_without_audio_must_fail_closed": true
+        },
+        "agent_cli_mcp": {
+          "capability": "supported_with_opt_in_ffmpeg_or_attachment",
+          "live_cdn_note": "Direct CDN connections to scontent-*.cdninstagram.com may require HTTPS_PROXY depending on local egress (PRB-18); offline loopback verifies full mux/attachment contract."
+        }
+      },
+      "envelope": {
+        "schema_version": "1.0",
+        "code": "OK",
+        "data": {
+          "platform": "instagram",
+          "content_id": "CTApqC8BGWd",
+          "title": "Instagram Split HD Golden",
+          "description": "Split video-only MP4 paired with AAC background_audio attachment.",
+          "source_url": "https://www.instagram.com/p/CTApqC8BGWd/",
+          "generated_at": "2026-12-01T00:00:00Z",
+          "default_item_id": "ig-item-1",
+          "items": [
+            {
+              "id": "ig-item-1",
+              "index": 1,
+              "type": "video",
+              "state": "ready",
+              "default": {
+                "variant_id": "ig-720p-video-only",
+                "source_id": "s-ig-v",
+                "url": "https://scontent.cdninstagram.com/v/ig-720p-v1.mp4",
+                "expires_at": "2099-12-01T00:00:00Z"
+              },
+              "variants": [
+                {
+                  "id": "ig-720p-video-only",
+                  "label": "720p",
+                  "state": "ready",
+                  "metadata": {
+                    "width": 720,
+                    "height": 1280,
+                    "extension": "mp4",
+                    "container": "mp4",
+                    "video_codec": "avc1",
+                    "mime_type": "video/mp4",
+                    "has_audio": false,
+                    "evidence": "upstream"
+                  },
+                  "delivery": {
+                    "kind": "file",
+                    "sources": [
+                      {
+                        "id": "s-ig-v",
+                        "url": "https://scontent.cdninstagram.com/v/ig-720p-v1.mp4",
+                        "size_bytes": 1483,
+                        "expires_at": "2099-12-01T00:00:00Z"
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "attachments": [
+            {
+              "id": "ig-audio-1",
+              "role": "background_audio",
+              "title": "原声音频",
+              "resource": {
+                "id": "ig-audio-res-1",
+                "role": "audio",
+                "metadata": {
+                  "extension": "m4a",
+                  "container": "m4a",
+                  "audio_codec": "mp4a.40.2",
+                  "mime_type": "audio/mp4",
+                  "has_audio": true,
+                  "evidence": "upstream"
+                },
+                "delivery": {
+                  "kind": "file",
+                  "sources": [
+                    {
+                      "id": "s-ig-a",
+                      "url": "https://scontent.cdninstagram.com/a/ig-audio-v1.m4a",
+                      "size_bytes": 872,
+                      "expires_at": "2099-12-01T00:00:00Z"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "task_id": "pinterest-cors-image",
+      "problem_ids": ["BL-04", "PRB-14"],
+      "user_intent": "Save a Pinterest high-resolution image whose CDN omits CORS headers without misleading video guidance on pure Web, and save JPEG directly when extension or Agent is used.",
+      "source_url": "https://www.pinterest.com/pin/858146903966145191/",
+      "expected_surfaces": {
+        "web_only": {
+          "capability": "degraded_honest_manual_image_save",
+          "capability_diff": "i.pinimg.com omits Access-Control-Allow-Origin; pure Web must settle in manual state ('打开源链接') with '图片另存为' guidance and ZERO '视频另存为' text.",
+          "min_milestone": "PR#115"
+        },
+        "web_plus_mv3": {
+          "capability": "supported_direct_jpeg_download",
+          "capability_diff": "MV3 extension has host permission for https://*.pinimg.com/* and saves exact JPEG bytes directly."
+        },
+        "agent_cli_mcp": {
+          "capability": "supported_direct_jpeg_download",
+          "file_format": "jpeg"
+        }
+      },
+      "envelope": {
+        "schema_version": "1.0",
+        "code": "OK",
+        "data": {
+          "platform": "pinterest",
+          "content_id": "858146903966145191",
+          "title": "Pinterest Architecture Poster",
+          "source_url": "https://www.pinterest.com/pin/858146903966145191/",
+          "default_item_id": "pin-img-1",
+          "items": [
+            {
+              "id": "pin-img-1",
+              "index": 1,
+              "type": "image",
+              "state": "ready",
+              "default": {
+                "variant_id": "pin-orig",
+                "source_id": "s-pin",
+                "url": "https://i.pinimg.com/originals/ab/cd/ef/poster.jpg"
+              },
+              "variants": [
+                {
+                  "id": "pin-orig",
+                  "label": "原图",
+                  "state": "ready",
+                  "metadata": {
+                    "width": 1080,
+                    "height": 1920,
+                    "extension": "jpg",
+                    "container": "jpg",
+                    "mime_type": "image/jpeg",
+                    "evidence": "upstream"
+                  },
+                  "delivery": {
+                    "kind": "file",
+                    "sources": [
+                      {
+                        "id": "s-pin",
+                        "url": "https://i.pinimg.com/originals/ab/cd/ef/poster.jpg",
+                        "size_bytes": 631
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "task_id": "douyin-4k-and-bgm-audio",
+      "problem_ids": ["BL-02", "PRB-14"],
+      "user_intent": "Inspect a Douyin video with caption/stats and directly extract its standalone background_audio attachment without downloading the full video or requiring ffmpeg.",
+      "source_url": "https://www.douyin.com/jingxuan?modal_id=7704056737233449610",
+      "expected_surfaces": {
+        "web_only": {
+          "capability": "supported_progressive_video_and_audio"
+        },
+        "web_plus_mv3": {
+          "capability": "supported_progressive_video_and_audio"
+        },
+        "agent_cli_mcp": {
+          "capability": "supported_standalone_attachment_zero_ffmpeg",
+          "min_milestone": "PR#114",
+          "inspect_requires_description": true,
+          "attachment_id": "background-audio",
+          "requires_audio_track": true
+        }
+      },
+      "envelope": {
+        "schema_version": "1.0",
+        "code": "OK",
+        "data": {
+          "platform": "douyin",
+          "content_id": "7704056737233449610",
+          "title": "抖音4K实测样本",
+          "description": "抖音原声与4K测试文案，保留发布时间与互动统计。",
+          "source_url": "https://www.douyin.com/jingxuan?modal_id=7704056737233449610",
+          "published_at": "2026-11-22T12:00:00Z",
+          "statistics": {
+            "likes": { "value": 9800, "state": "known" }
+          },
+          "tags": ["douyin", "4k"],
+          "default_item_id": "dy-v1",
+          "items": [
+            {
+              "id": "dy-v1",
+              "index": 1,
+              "type": "video",
+              "state": "ready",
+              "duration_ms": 18000,
+              "default": {
+                "variant_id": "dy-1080p",
+                "source_id": "s-dy-v",
+                "url": "https://v3-web.douyinvod.com/golden/dy-1080p.mp4"
+              },
+              "variants": [
+                {
+                  "id": "dy-1080p",
+                  "label": "1080p",
+                  "state": "ready",
+                  "metadata": {
+                    "width": 1080,
+                    "height": 1920,
+                    "extension": "mp4",
+                    "container": "mp4",
+                    "video_codec": "avc1",
+                    "mime_type": "video/mp4",
+                    "has_audio": true,
+                    "evidence": "upstream"
+                  },
+                  "delivery": {
+                    "kind": "file",
+                    "sources": [
+                      {
+                        "id": "s-dy-v",
+                        "url": "https://v3-web.douyinvod.com/golden/dy-1080p.mp4",
+                        "size_bytes": 1483
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "attachments": [
+            {
+              "id": "background-audio",
+              "role": "background_audio",
+              "title": "原声配乐",
+              "resource": {
+                "id": "dy-bgm-1",
+                "role": "audio",
+                "metadata": {
+                  "extension": "m4a",
+                  "container": "m4a",
+                  "audio_codec": "mp4a.40.2",
+                  "mime_type": "audio/mp4",
+                  "has_audio": true,
+                  "evidence": "upstream"
+                },
+                "delivery": {
+                  "kind": "file",
+                  "sources": [
+                    {
+                      "id": "s-dy-a",
+                      "url": "https://sf3-cdn-tos.douyinstatic.com/golden/bgm.m4a",
+                      "size_bytes": 872
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "task_id": "hls-audio-attachment-negative",
+      "problem_ids": ["G3-V4-01", "BL-02", "PRB-14"],
+      "user_intent": "Fail closed on a schema-valid background_audio attachment delivered via HLS (not direct file): inspect MUST keep it discovery_only and downloader MUST reject it with UNSUPPORTED_ATTACHMENT.",
+      "source_url": "https://www.instagram.com/p/GoldenHlsAudioNeg/",
+      "expected_surfaces": {
+        "web_only": {
+          "capability": "not_actionable_hls_attachment"
+        },
+        "web_plus_mv3": {
+          "capability": "fail_closed_no_split_mux",
+          "capability_diff": "Split-mux requires direct file audio sources; HLS audio attachment must NOT trigger broken dash_mux."
+        },
+        "agent_cli_mcp": {
+          "capability": "fail_closed_discovery_only",
+          "min_milestone": "PR#114",
+          "expected_consumption_mode": "discovery_only",
+          "expected_actionable_via_download_tool": false
+        }
+      },
+      "envelope": {
+        "schema_version": "1.0",
+        "code": "OK",
+        "data": {
+          "platform": "instagram",
+          "content_id": "GoldenHlsAudioNeg",
+          "title": "HLS Audio Attachment Negative Contract",
+          "source_url": "https://www.instagram.com/p/GoldenHlsAudioNeg/",
+          "default_item_id": "ig-hls-neg-1",
+          "items": [
+            {
+              "id": "ig-hls-neg-1",
+              "index": 1,
+              "type": "video",
+              "state": "ready",
+              "default": {
+                "variant_id": "ig-hls-neg-v",
+                "source_id": "s-ig-neg-v",
+                "url": "https://scontent.cdninstagram.com/v/hls-neg-v.mp4"
+              },
+              "variants": [
+                {
+                  "id": "ig-hls-neg-v",
+                  "label": "720p",
+                  "state": "ready",
+                  "metadata": {
+                    "width": 720,
+                    "height": 1280,
+                    "extension": "mp4",
+                    "container": "mp4",
+                    "video_codec": "avc1",
+                    "mime_type": "video/mp4",
+                    "has_audio": false,
+                    "evidence": "upstream"
+                  },
+                  "delivery": {
+                    "kind": "file",
+                    "sources": [
+                      {
+                        "id": "s-ig-neg-v",
+                        "url": "https://scontent.cdninstagram.com/v/hls-neg-v.mp4",
+                        "size_bytes": 1483
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "attachments": [
+            {
+              "id": "hls-audio-only",
+              "role": "background_audio",
+              "title": "HLS Audio Track",
+              "resource": {
+                "id": "hls-audio-res",
+                "role": "audio",
+                "metadata": {
+                  "extension": "m3u8",
+                  "has_audio": true,
+                  "evidence": "upstream"
+                },
+                "delivery": {
+                  "kind": "hls",
+                  "scope": "single",
+                  "sources": [
+                    {
+                      "id": "s-hls-a",
+                      "url": "https://scontent.cdninstagram.com/a/audio.m3u8"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "task_id": "bilibili-multip-scope-and-403-expiry",
+      "problem_ids": ["G3-V4-02", "BL-12", "PRB-14"],
+      "user_intent": "Download Bilibili multi-P 1080P DASH via MV3 DNR (Referer=bilibili.com, zero Cookie) producing probed video+audio MP4, preserve cross-language bilibili-audio-p300 scope parity, and recover from 403 signed-URL expiry.",
+      "source_url": "https://www.bilibili.com/video/BV14J4114768?p=300",
+      "expected_surfaces": {
+        "web_only": {
+          "capability": "degraded_720p_progressive_only",
+          "capability_diff": "Pure Web plays/downloads 720p progressive MP4; 1080P DASH mux requires MV3 extension."
+        },
+        "web_plus_mv3": {
+          "capability": "supported_1080p_dash_mux_with_dnr",
+          "requires_video_and_audio_tracks": true,
+          "requires_dnr_referer": "https://www.bilibili.com/",
+          "zero_cookies": true,
+          "expiry_403_recovery_known_open_bug": "BL-12"
+        },
+        "agent_cli_mcp": {
+          "capability": "supported_scope_match_and_mux",
+          "expected_scoped_attachment_id": "bilibili-audio-p300"
+        }
+      },
+      "envelope": {
+        "schema_version": "1.0",
+        "code": "OK",
+        "data": {
+          "platform": "bilibili",
+          "content_id": "BV14J4114768",
+          "title": "B站多P作用域契约测试",
+          "description": "多P课程第300讲，检验1080P DASH合流、DNR Referer与403签名过期恢复。",
+          "source_url": "https://www.bilibili.com/video/BV14J4114768?p=300",
+          "generated_at": "2026-12-01T00:00:00Z",
+          "default_item_id": "BV14J4114768-p300",
+          "items": [
+            {
+              "id": "BV14J4114768-p300",
+              "index": 1,
+              "type": "video",
+              "title": "P300 实战",
+              "state": "ready",
+              "default": {
+                "variant_id": "bili-720p-mp4",
+                "source_id": "s-bili-720",
+                "url": "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/p300-720p-v1.mp4",
+                "expires_at": "2099-12-01T00:00:00Z"
+              },
+              "higher_quality_variants": [
+                {
+                  "variant_id": "bili-1080p-dash",
+                  "requires": ["mux"]
+                }
+              ],
+              "variants": [
+                {
+                  "id": "bili-1080p-dash",
+                  "label": "1080P 高清",
+                  "state": "ready",
+                  "metadata": {
+                    "width": 1920,
+                    "height": 1080,
+                    "extension": "mp4",
+                    "container": "mp4",
+                    "video_codec": "avc1.640032",
+                    "audio_codec": "mp4a.40.2",
+                    "mime_type": "video/mp4",
+                    "has_audio": true,
+                    "evidence": "upstream"
+                  },
+                  "delivery": {
+                    "kind": "mux",
+                    "output": {
+                      "container": "mp4",
+                      "extension": "mp4",
+                      "mime_type": "video/mp4"
+                    },
+                    "resources": [
+                      {
+                        "id": "dash-v-1080",
+                        "role": "video",
+                        "metadata": {
+                          "width": 1920,
+                          "height": 1080,
+                          "video_codec": "avc1.640032",
+                          "container": "mp4",
+                          "mime_type": "video/mp4",
+                          "evidence": "upstream"
+                        },
+                        "delivery": {
+                          "kind": "file",
+                          "sources": [
+                            {
+                              "id": "s-bili-v",
+                              "url": "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/p300-video-v1.m4s",
+                              "size_bytes": 1483,
+                              "expires_at": "2099-12-01T00:00:00Z"
+                            }
+                          ]
+                        }
+                      },
+                      {
+                        "id": "dash-a-192k",
+                        "role": "audio",
+                        "metadata": {
+                          "audio_codec": "mp4a.40.2",
+                          "container": "m4a",
+                          "mime_type": "audio/mp4",
+                          "evidence": "upstream"
+                        },
+                        "delivery": {
+                          "kind": "file",
+                          "sources": [
+                            {
+                              "id": "s-bili-a",
+                              "url": "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/p300-audio-v1.m4s",
+                              "size_bytes": 872,
+                              "expires_at": "2099-12-01T00:00:00Z"
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "bili-720p-mp4",
+                  "label": "720p",
+                  "state": "ready",
+                  "metadata": {
+                    "width": 1280,
+                    "height": 720,
+                    "extension": "mp4",
+                    "container": "mp4",
+                    "video_codec": "avc1.64001f",
+                    "audio_codec": "mp4a.40.2",
+                    "mime_type": "video/mp4",
+                    "has_audio": true,
+                    "evidence": "upstream"
+                  },
+                  "delivery": {
+                    "kind": "file",
+                    "sources": [
+                      {
+                        "id": "s-bili-720",
+                        "url": "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/p300-720p-v1.mp4",
+                        "size_bytes": 1483,
+                        "expires_at": "2099-12-01T00:00:00Z"
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "attachments": [
+            {
+              "id": "bilibili-audio-p300",
+              "role": "background_audio",
+              "title": "B站音频",
+              "resource": {
+                "id": "bili-audio-res-p300",
+                "role": "audio",
+                "metadata": {
+                  "extension": "m4a",
+                  "container": "m4a",
+                  "audio_codec": "mp4a.40.2",
+                  "mime_type": "audio/mp4",
+                  "has_audio": true,
+                  "evidence": "upstream"
+                },
+                "delivery": {
+                  "kind": "file",
+                  "sources": [
+                    {
+                      "id": "s-bili-att-a",
+                      "url": "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/p300-audio-v1.m4s",
+                      "size_bytes": 872,
+                      "expires_at": "2099-12-01T00:00:00Z"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

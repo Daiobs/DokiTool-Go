@@ -52,6 +52,7 @@ FULL_PREFIXES = (
     ".github/workflows/",
     "docs/schema/",
     "tests/golden-fixtures/",
+    "tests/golden-tasks/",
     "backend/internal/ytengine/",
 )
 
@@ -77,6 +78,8 @@ L2_E2E_FRONTEND_EXACT_PATHS = frozenset(
         "scripts/test-extension-e2e.mjs",
         "scripts/download-browser-session.mjs",
         "scripts/test-download-claim.mjs",
+        "scripts/media-probe.mjs",
+        "scripts/verify-golden-tasks.mjs",
     }
 )
 
@@ -97,6 +100,8 @@ FRONTEND_EXACT_PATHS = frozenset(
         "scripts/test-extension-e2e.mjs",
         "scripts/download-browser-session.mjs",
         "scripts/test-download-claim.mjs",
+        "scripts/media-probe.mjs",
+        "scripts/verify-golden-tasks.mjs",
         "scripts/prod-smoke/stage2_browser.mjs",
         "scripts/prod-smoke/test_stage2_browser.mjs",
     }

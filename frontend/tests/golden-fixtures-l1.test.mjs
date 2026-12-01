@@ -402,7 +402,8 @@ test("L1 Golden Xiaohongshu 4K original_endpoint & 3-item album: M2/M3 sort orde
 test("L1 Golden Routing Matrix (M1 / M2 / M3): youtube_direct, toutiaovod, tbvideo, relay, and unwhitelisted generic_hls", () => {
   const yt = loadGoldenFixture("youtube/4k60-8k-adaptive.json").media;
   const toutiao = loadGoldenFixture("toutiao/cors-blocked-direct.json").media;
-  const zuiyou = loadGoldenFixture("zuiyou/tbvideo-direct.json").media;
+  const zuiyouFixture = loadGoldenFixture("zuiyou/tbvideo-direct.json");
+  const zuiyou = zuiyouFixture.media;
   const weibo = loadGoldenFixture("weibo/relay-480p-orb.json").media;
   const genericHls = loadGoldenFixture("generic/unwhitelisted-hls.json").media;
 
@@ -463,8 +464,11 @@ test("L1 Golden Routing Matrix (M1 / M2 / M3): youtube_direct, toutiaovod, tbvid
     "extension_direct",
   );
 
-  // 3. tbvideo (zuiyou/pipigx)
-  const zyItem = zuiyou.items[0];
+  // 3. tbvideo (zuiyou/pipigx) — attach post-parse client tbvideo binding kept outside wire ParsedData
+  const zyItem = {
+    ...zuiyou.items[0],
+    tbvideo: zuiyouFixture.client_tbvideo_binding,
+  };
   const zyUrl = zyItem.variants[0].delivery.sources[0].url;
   assert.equal(mediaKernel.isTbvideoVideoItem(zyItem), true);
   assert.equal(hostWhitelist.isWhitelistedMediaUrl(zyUrl).allowed, true);
@@ -591,8 +595,8 @@ test("L1 EN Zero-CJK Gate: PlatformGrid, App.vue formatNumber, ResultDetailsSide
     published_at: "2026-11-20T08:00:00Z",
     author: { id: "eng01", name: "SystemLab" },
     statistics: {
-      views: { value: 2450000, state: "verified" },
-      likes: { value: 11200, state: "verified" },
+      views: { value: 2450000, state: "known" },
+      likes: { value: 11200, state: "known" },
       comments: { value: 0, state: "unverified" },
     },
     tags: ["Engineering", "Video"],

@@ -18,6 +18,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { connect, until } from "./download-browser-session.mjs";
+import { assertMuxedAudioVideoMp4 } from "./media-probe.mjs";
 import { discoverChromeBinary } from "./prod-smoke/stage2_browser.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1243,15 +1244,9 @@ export async function runExtensionE2E({
           finalStatus.filename.endsWith("L2_YouTube_4K60_合流.mp4"),
         `Unexpected youtube_mux filename: ${finalStatus.filename}`,
       );
-      const savedMp4 = await waitForFileOnDisk(
-        path.join(dlDirA, finalStatus.filename),
-        512,
-      );
-      assert.equal(
-        savedMp4.subarray(4, 8).toString("ascii"),
-        "ftyp",
-        "Saved YouTube muxed MP4 must have valid ISO BMFF ftyp header",
-      );
+      const savedMp4Path = path.join(dlDirA, finalStatus.filename);
+      const savedMp4 = await waitForFileOnDisk(savedMp4Path, 512);
+      const ytProbe = assertMuxedAudioVideoMp4(savedMp4Path, "YouTube muxed MP4");
       report.scenarios.youtube_mux = {
         passed: true,
         firstProgressMs,
@@ -1260,6 +1255,9 @@ export async function runExtensionE2E({
         closedSidePanelKeepalive: true,
         savedBytes: savedMp4.length,
         magic: savedMp4.subarray(4, 12).toString("ascii"),
+        probeBackend: ytProbe.probeBackend,
+        hasVideo: ytProbe.hasVideo,
+        hasAudio: ytProbe.hasAudio,
       };
     }
 
@@ -1328,9 +1326,16 @@ export async function runExtensionE2E({
         const done = await waitSidePanelTask(enq.data.taskIds[i], `dash_mux P${i + 1}`);
         assert.equal(done.status, "completed", `dash_mux P${i + 1} failed: ${done.error}`);
         const relPath = path.join("B站多P合集", `架构演进_P${i + 1}.mp4`);
-        const bytes = await waitForFileOnDisk(path.join(dlDirA, relPath), 512);
-        assert.equal(bytes.subarray(4, 8).toString("ascii"), "ftyp");
-        savedSubfolderFiles.push({ relPath, bytes: bytes.length });
+        const absPath = path.join(dlDirA, relPath);
+        const bytes = await waitForFileOnDisk(absPath, 512);
+        const dashProbe = assertMuxedAudioVideoMp4(absPath, `Bilibili dash_mux P${i + 1}`);
+        savedSubfolderFiles.push({
+          relPath,
+          bytes: bytes.length,
+          probeBackend: dashProbe.probeBackend,
+          hasVideo: dashProbe.hasVideo,
+          hasAudio: dashProbe.hasAudio,
+        });
       }
       assert.ok(infra.state.biliRequests.length >= 4, "Expected >= 4 Bilibili track fetches");
       assert.ok(
