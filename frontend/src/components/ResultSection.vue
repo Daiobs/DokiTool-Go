@@ -19,12 +19,12 @@ import {
   sourceUrl,
 } from "../utils/mediaContract";
 import {
+  evaluateWebZipBatchCapability,
   formatMediaWarnings,
+  formatWebZipBlockedMessage,
   isAudioOnlyVariant,
-  isCorsBlockedDirectUrl,
   isRefererBlockedWebImageUrl,
   isSplitSilentVideoVariant,
-  isTbvideoVideoItem,
   listSubtitleTracks,
   resolveEffectiveDefaultVariant,
   resolveWhitelistedExtensionMuxSpec,
@@ -390,59 +390,34 @@ const activeCollection = computed(
   () => props.selection?.sectionIndex.value || 0,
 );
 const selectedCount = computed(() => props.selection?.selectedCount.value || 0);
-const workHasZipBlockedReadyItem = computed(() => {
-  const allItems = props.resultData?.items || [];
-  return allItems.some((item) => {
-    if (!readyItem(item)) return false;
-    if (isTbvideoVideoItem(item)) return true;
-    const itemTarget = getDownloadTarget(
+const batchZipDecision = computed(() => {
+  const items = selectedCount.value
+    ? props.selection?.getBatchVideos?.() || []
+    : props.selection?.list?.value || [];
+  return evaluateWebZipBatchCapability({
+    entries: items.map((item) => ({
       item,
-      props.selection?.selectionFor?.(item.id) || null,
-      context,
-    );
-    if (itemTarget?.kind === "unsupported") return true;
-    if (itemTarget?.kind === "file") {
-      return (
-        itemTarget.source?.browser_fetch === "blocked" ||
-        isCorsBlockedDirectUrl(itemTarget.url) ||
-        (itemTarget.routes || []).some((route) => isCorsBlockedDirectUrl(route))
-      );
-    }
-    return item.variants.some(
-      (v) =>
-        readyVariant(v) &&
-        (v.delivery.kind === "mux" ||
-          (v.delivery.kind === "file" &&
-            v.delivery.sources.some(
-              (src) =>
-                src.browser_fetch === "blocked" ||
-                isCorsBlockedDirectUrl(src.url),
-            ))),
-    );
+      choice: props.selection?.selectionFor?.(item.id) || null,
+    })),
+    allWorkItems: props.resultData?.items || [],
+    selectionFor: (id) => props.selection?.selectionFor?.(id) || null,
+    apiContext: context,
   });
 });
-const batchZipAvailable = computed(() => {
-  const items = selectedCount.value
-    ? props.selection.getBatchVideos()
-    : props.selection.list.value;
-  return !items.some((item) => {
-    if (isTbvideoVideoItem(item)) return true;
-    const itemTarget = getDownloadTarget(
-      item,
-      props.selection?.selectionFor?.(item.id) || null,
-      context,
-    );
-    if (itemTarget?.kind === "unsupported") return true;
-    if (itemTarget?.kind === "needs_resolve") {
-      return workHasZipBlockedReadyItem.value;
-    }
-    if (itemTarget?.kind !== "file") return false;
-    return (
-      itemTarget.source?.browser_fetch === "blocked" ||
-      isCorsBlockedDirectUrl(itemTarget.url) ||
-      (itemTarget.routes || []).some((route) => isCorsBlockedDirectUrl(route))
-    );
-  });
+const batchZipAvailable = computed(() => batchZipDecision.value.eligible);
+const batchZipBlockedHint = computed(() => {
+  if (
+    !isMulti.value ||
+    batchZipDecision.value.eligible ||
+    isExtensionConnected.value
+  ) {
+    return "";
+  }
+  return formatWebZipBlockedMessage(
+    batchZipDecision.value.reason,
+    props.locale,
+    "ui",
+  );
 });
 const selectedTotal = computed(() => props.selection?.total.value || 0);
 const isResolving = computed(() =>
@@ -1180,6 +1155,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
           :is-target-blocked="isTargetBlocked"
           :selected-count="selectedCount"
           :batch-zip-available="batchZipAvailable"
+          :batch-zip-blocked-hint="batchZipBlockedHint"
           :visible-videos="visibleVideos"
           :current-index="currentIndex"
           :selected-set="selection.selectedSet.value"

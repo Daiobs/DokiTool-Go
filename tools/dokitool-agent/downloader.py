@@ -6,13 +6,17 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import http.client
 import os
 from pathlib import Path
 import secrets
 import shutil
+import socket
+import ssl
 import stat
 import subprocess
 from typing import Any, Callable, Sequence
+import urllib.error
 import urllib.parse
 
 from api_client import (
@@ -35,9 +39,10 @@ from hls_downloader import (
     download_hls_to_staged_part,
     sanitized_subprocess_env,
 )
+from http_transport import has_env_proxy_for
 from security import (
     HTTPStatusError, MAX_MEDIA_BYTES, MAX_SUBTITLE_BYTES, STREAM_CHUNK_BYTES, SecurityError,
-    redact_sensitive, resolve_jailed_path, sanitize_filename_stem, validate_output_dir,
+    is_loopback_host, redact_sensitive, resolve_jailed_path, sanitize_filename_stem, validate_output_dir,
 )
 from subtitles import extract_subtitles_from_data
 
@@ -51,6 +56,226 @@ _ALLOWED_MEDIA_EXTS = frozenset({
 })
 _ALLOWED_SUBTITLE_EXTS = frozenset({"txt", "vtt", "srt", "ttml", "srv3", "json3", "xml"})
 _SAFE_MUX_FORMATS = {"mp4": "mp4", "mkv": "matroska", "matroska": "matroska", "webm": "webm", "mov": "mov"}
+_TLS_CERT_VERIFY_MARKERS = (
+    "certificate verify failed",
+    "certificate_verify_failed",
+    "hostname mismatch",
+    "ip address mismatch",
+    "doesn't match",
+    "does not match",
+    "bad certificate",
+    "certificate revoked",
+    "certificate expired",
+    "not yet valid",
+    "self signed certificate",
+    "self-signed certificate",
+    "unable to get local issuer",
+    "certificate has expired",
+    "unknown ca",
+    "unknown_ca",
+    "cert_untrusted",
+)
+_NETWORK_ERRNOS = frozenset(
+    code
+    for name in (
+        "ETIMEDOUT",
+        "ECONNRESET",
+        "ECONNREFUSED",
+        "ECONNABORTED",
+        "EPIPE",
+        "ENETUNREACH",
+        "ENETDOWN",
+        "EHOSTUNREACH",
+        "EHOSTDOWN",
+        "ENETRESET",
+        "WSAETIMEDOUT",
+        "WSAECONNRESET",
+        "WSAECONNREFUSED",
+        "WSAECONNABORTED",
+        "WSAENETUNREACH",
+        "WSAENETDOWN",
+        "WSAEHOSTUNREACH",
+        "WSAEHOSTDOWN",
+        "WSAENETRESET",
+    )
+    if (code := getattr(errno, name, None)) is not None
+)
+_URLERROR_NET_MARKERS = (
+    "eof occurred in violation of protocol",
+    "unexpected_eof_while_reading",
+    "unexpected eof",
+    "connection reset",
+    "connection refused",
+    "connection aborted",
+    "remote end closed connection",
+    "network is unreachable",
+    "no route to host",
+    "timed out",
+    "temporary failure in name resolution",
+    "nodename nor servname provided",
+)
+
+
+def _client_no_proxy(client: Any) -> bool:
+    if bool(getattr(client, "no_proxy", False)):
+        return True
+    fetcher = getattr(client, "fetcher", None)
+    return bool(getattr(fetcher, "no_proxy", False))
+
+
+def _unwrap_transport_error(exc: BaseException | None) -> BaseException | None:
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, urllib.error.URLError) and isinstance(cur.reason, BaseException):
+            cur = cur.reason
+            continue
+        if isinstance(cur, HLSDownloadError) and cur.__cause__ is not None:
+            cur = cur.__cause__
+            continue
+        break
+    return cur
+
+
+def _iter_error_chain(exc: BaseException | None) -> list[BaseException]:
+    chain: list[BaseException] = []
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        if isinstance(cur, urllib.error.URLError) and isinstance(cur.reason, BaseException):
+            cur = cur.reason
+            continue
+        if isinstance(cur, HLSDownloadError) and cur.__cause__ is not None:
+            cur = cur.__cause__
+            continue
+        break
+    return chain
+
+
+def _is_tls_cert_verification_error(err: BaseException | None) -> bool:
+    if err is None:
+        return False
+    if isinstance(err, (ssl.SSLCertVerificationError, ssl.CertificateError)):
+        return True
+    if isinstance(err, ssl.SSLError):
+        low = str(err).lower()
+        return any(marker in low for marker in _TLS_CERT_VERIFY_MARKERS)
+    if isinstance(err, urllib.error.URLError) and isinstance(err.reason, str):
+        low = err.reason.lower()
+        return any(marker in low for marker in _TLS_CERT_VERIFY_MARKERS)
+    return False
+
+
+def _is_cdn_connectivity_or_tls_disconnect(chain: Sequence[BaseException], inner: BaseException | None) -> bool:
+    if inner is None:
+        return False
+    if any(_is_tls_cert_verification_error(e) for e in chain):
+        return False
+    if isinstance(inner, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(inner, (ssl.SSLEOFError, ssl.SSLZeroReturnError, ssl.SSLWantReadError, ssl.SSLWantWriteError, ssl.SSLError)):
+        return True
+    if isinstance(inner, (ConnectionError, http.client.RemoteDisconnected, socket.gaierror)):
+        return True
+    if isinstance(inner, OSError) and getattr(inner, "errno", None) in _NETWORK_ERRNOS:
+        return True
+    for err in chain:
+        if isinstance(err, urllib.error.URLError) and isinstance(err.reason, str):
+            low = err.reason.lower()
+            if any(marker in low for marker in _URLERROR_NET_MARKERS):
+                return True
+    return False
+
+
+def _extract_external_https_targets(urls: Sequence[str]) -> list[tuple[str, int | None]]:
+    targets: list[tuple[str, int | None]] = []
+    seen: set[tuple[str, int | None]] = set()
+    for raw in urls:
+        if not isinstance(raw, str) or not raw:
+            continue
+        try:
+            parsed = urllib.parse.urlsplit(raw)
+        except ValueError:
+            continue
+        if parsed.scheme.lower() != "https":
+            continue
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if not host or is_loopback_host(host):
+            continue
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        key = (host, port)
+        if key not in seen:
+            seen.add(key)
+            targets.append(key)
+    return targets
+
+
+def classify_cdn_transport_error(
+    last_err: BaseException | None,
+    urls: Sequence[str],
+    *,
+    no_proxy: bool = False,
+) -> tuple[str | None, bool | None, str | None]:
+    """Classify CDN download failures with conditional, platform-agnostic proxy guidance.
+
+    Only suggests setting HTTPS_PROXY/HTTP_PROXY when an external HTTPS CDN fails with
+    a network/TLS disconnect, timeout, or unreachable error AND no environment proxy
+    applies (and --no-proxy was not explicitly requested). Never misattributes TLS
+    certificate verification errors, HTTP status errors, or SSRF/security rejections.
+    """
+    if last_err is None:
+        return None, None, None
+    chain = _iter_error_chain(last_err)
+    inner = _unwrap_transport_error(last_err)
+    if any(isinstance(e, SecurityError) for e in chain):
+        return None, None, None
+    http_err = next((e for e in chain if isinstance(e, HTTPStatusError)), None)
+    if http_err is not None:
+        if http_err.status == 429:
+            return "rate_limited", True, "Wait briefly and retry."
+        if http_err.status >= 500:
+            return "service_unavailable", True, "Wait briefly and retry once upstream CDN recovers."
+        if http_err.status in (401, 403):
+            return "upstream_blocked", True, "Retry or download via Web / official Chrome MV3 extension."
+        if http_err.status == 404:
+            return "content_unavailable", False, "Re-parse the share URL to refresh links or confirm the post is still available."
+        return None, None, None
+
+    if any(_is_tls_cert_verification_error(e) for e in chain):
+        return (
+            "timeout_or_network",
+            False,
+            "TLS certificate verification failed for this CDN; verify system CA certificates and clock (do not disable TLS verification).",
+        )
+
+    if _is_cdn_connectivity_or_tls_disconnect(chain, inner):
+        ext_https = _extract_external_https_targets(urls)
+        if ext_https:
+            if no_proxy:
+                hint = (
+                    "Retry shortly or increase --timeout "
+                    "(note: --no-proxy is enabled, so HTTPS_PROXY/HTTP_PROXY environment variables are bypassed)."
+                )
+            elif not any(has_env_proxy_for("https", host, port) for host, port in ext_https):
+                hint = (
+                    "If accessing this CDN from your network requires a proxy, explicitly set "
+                    "HTTPS_PROXY/HTTP_PROXY in the terminal before running dokitool-agent "
+                    "(the agent does not automatically inherit OS/system proxy settings); "
+                    "otherwise retry shortly or increase --timeout."
+                )
+            else:
+                hint = "Retry shortly, increase --timeout, or verify that your configured HTTPS_PROXY/HTTP_PROXY can reach this CDN."
+        else:
+            hint = "Retry shortly or increase --timeout."
+        return "timeout_or_network", True, hint
+
+    return None, None, None
 
 
 class DownloadError(RuntimeError):
@@ -444,25 +669,9 @@ def _download_routes_to_staged_part(
             last_err = exc
     if saw_expired:
         return part_path, part_path, 0, True, record_path, {}
-    err_cat: str | None = None
-    err_retry: bool | None = None
-    err_next: str | None = None
-    if isinstance(last_err, TimeoutError):
-        err_cat, err_retry = "timeout_or_network", True
-        err_next = "Retry shortly or increase --timeout."
-    elif isinstance(last_err, HTTPStatusError):
-        if last_err.status == 429:
-            err_cat, err_retry = "rate_limited", True
-            err_next = "Wait briefly and retry."
-        elif last_err.status >= 500:
-            err_cat, err_retry = "service_unavailable", True
-            err_next = "Wait briefly and retry once upstream CDN recovers."
-        elif last_err.status in (401, 403):
-            err_cat, err_retry = "upstream_blocked", True
-            err_next = "Retry or download via Web / official Chrome MV3 extension."
-        elif last_err.status == 404:
-            err_cat, err_retry = "content_unavailable", False
-            err_next = "Re-parse the share URL to refresh links or confirm the post is still available."
+    err_cat, err_retry, err_next = classify_cdn_transport_error(
+        last_err, urls, no_proxy=_client_no_proxy(client)
+    )
     raise DownloadError(
         f"All {len(urls)} CDN routes failed: {redact_sensitive(str(last_err))}",
         category=err_cat,
@@ -900,7 +1109,15 @@ def _download_variant_files(
                     retryable=False,
                     next_step="Select a progressive file variant or download via Web / official Chrome MV3 extension.",
                 ) from exc
-            raise DownloadError(str(exc)) from exc
+            err_cat, err_retry, err_next = classify_cdn_transport_error(
+                exc.__cause__, urls, no_proxy=_client_no_proxy(client)
+            )
+            raise DownloadError(
+                str(exc),
+                category=err_cat,
+                retryable=err_retry,
+                next_step=err_next,
+            ) from exc
         if expired:
             return [], True, []
         try:

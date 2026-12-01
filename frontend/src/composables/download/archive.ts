@@ -1,5 +1,11 @@
 import { acquireBufferedSlot } from "../../downloads/buffered";
-import { isCorsBlockedDirectUrl, isTbvideoVideoItem } from "../../core/media";
+import {
+  evaluateSingleTargetForWebZip,
+  evaluateWebZipBatchCapability,
+  formatWebZipBlockedMessage,
+  isTbvideoVideoItem,
+  type WebZipCapabilityDecision,
+} from "../../core/media";
 import type {
   Attachment,
   MediaItem,
@@ -9,7 +15,6 @@ import type {
   UnifiedMedia,
 } from "../../types/media";
 import {
-  getDownloadTarget,
   readyItem,
   readyVariant,
   resourceSource,
@@ -62,6 +67,7 @@ export function createArchiveController(deps: {
     bytes?: boolean,
   ) => { receive: (count: number) => void; finish: () => void };
   snapshotTarget: (snapshot: ItemSnapshot, item: MediaItem) => DownloadTarget;
+  selectionFor?: (itemId: string) => MediaSelection | null;
   preparedSnapshot: (
     snapshot: ItemSnapshot,
     item: MediaItem,
@@ -85,6 +91,7 @@ export function createArchiveController(deps: {
     ownsTask,
     monitorTransfer,
     snapshotTarget,
+    selectionFor,
     preparedSnapshot,
     resolvedTarget,
   } = deps;
@@ -148,9 +155,12 @@ export function createArchiveController(deps: {
             statusText: `打包 ${done}/${total}...`,
           });
         },
-        (statusText) => {
+        (statusText, status) => {
           if (ownsTask(id, controller)) {
-            videoStore.updateDownload(id, { statusText });
+            videoStore.updateDownload(
+              id,
+              status ? { status, statusText } : { statusText },
+            );
           }
         },
         segmentMod,
@@ -237,7 +247,26 @@ export function createArchiveController(deps: {
     filename: string,
     retryId?: number,
   ): Promise<void> {
+    if (!snapshots.length) return;
     if (snapshots.some((s) => isTbvideoVideoItem(s.item))) return;
+    if (retryId === undefined) {
+      const precheck = evaluateWebZipBatchCapability({
+        entries: snapshots.map((s) => ({
+          item: s.item,
+          choice: s.choice ?? null,
+          target: snapshotTarget(s, s.item),
+        })),
+        allWorkItems: videoStore.resultData?.items || [],
+        selectionFor: selectionFor || null,
+        apiContext,
+        maxArchiveBytes: MAX_ARCHIVE_BYTES,
+      });
+      if (!precheck.eligible && precheck.reason !== "size_limit_exceeded") {
+        const msg = formatWebZipBlockedMessage(precheck.reason, undefined, "toast");
+        if (msg) showToast(msg, "warning", 5000);
+        return;
+      }
+    }
     const taskSnapshots = [...snapshots];
     await runArchive(
       filename,
@@ -251,6 +280,13 @@ export function createArchiveController(deps: {
         let archiveBytes = 0;
         for (let index = 0; index < taskSnapshots.length; index++) {
           const snapshot = taskSnapshots[index];
+          const preTarget = snapshotTarget(snapshot, snapshot.item);
+          if (preTarget.kind === "needs_resolve") {
+            setStatus(
+              `解析分集 ${index + 1}/${taskSnapshots.length}...`,
+              "preparing",
+            );
+          }
           const { item, target } = await resolvedTarget(
             snapshot,
             signal,
@@ -258,19 +294,32 @@ export function createArchiveController(deps: {
             (sec) =>
               setStatus(
                 `请求受限，等待 ${sec} 秒后重试（${index + 1}/${taskSnapshots.length}）...`,
+                "preparing",
               ),
           );
           taskSnapshots[index] = preparedSnapshot(snapshot, item, target);
-          if (
-            target.kind === "file" &&
-            (target.source?.browser_fetch === "blocked" ||
-              isCorsBlockedDirectUrl(target.url) ||
-              target.routes.some((route) => isCorsBlockedDirectUrl(route)))
-          ) {
+          const targetCheck = evaluateSingleTargetForWebZip(
+            item,
+            target,
+            apiContext,
+          );
+          if (!targetCheck.ok) {
+            if (targetCheck.reason === "cors_or_referer_blocked") {
+              throw new Error(
+                "该分集受平台防盗链限制，无法在网页端打包 ZIP，请使用 DokiTool Chrome 官方扩展批量下载",
+              );
+            }
             throw new Error(
-              "该分集受平台防盗链限制，无法在网页端打包 ZIP，请使用 DokiTool Chrome 官方扩展批量下载",
+              "该分集当前不支持网页打包 ZIP，请刷新条目或使用官方 Chrome 扩展下载",
             );
           }
+          if (archiveBytes + targetCheck.knownBytes > MAX_ARCHIVE_BYTES) {
+            throw new Error(segmentMod.ARCHIVE_LIMIT_ERROR);
+          }
+          setStatus(
+            `打包 ${index}/${taskSnapshots.length}（获取第 ${index + 1} 项）...`,
+            "downloading",
+          );
           const base = `${String(index + 1).padStart(3, "0")}_${filenameFor(snapshot, "bin").replace(/\.bin$/, "")}`;
           const collected = await segmentMod.collectArchiveTargetEntries({
             itemId: snapshot.item.id,
@@ -422,65 +471,49 @@ export function createPublicDownloadActions(deps: {
     archiveItems,
   } = deps;
 
-  function workHasZipBlockedReadyItem(): boolean {
-    const allItems = videoStore.resultData?.items || [];
-    return allItems.some((item) => {
-      if (!readyItem(item)) return false;
-      if (isTbvideoVideoItem(item)) return true;
-      const t = getDownloadTarget(item, null, apiContext);
-      if (t.kind === "unsupported") return true;
-      if (t.kind === "file") {
-        return (
-          t.source?.browser_fetch === "blocked" ||
-          isCorsBlockedDirectUrl(t.url) ||
-          t.routes.some((route) => isCorsBlockedDirectUrl(route))
-        );
-      }
-      return item.variants.some(
-        (v) =>
-          readyVariant(v) &&
-          (v.delivery.kind === "mux" ||
-            (v.delivery.kind === "file" &&
-              v.delivery.sources.some(
-                (src) =>
-                  src.browser_fetch === "blocked" ||
-                  isCorsBlockedDirectUrl(src.url),
-              ))),
-      );
+  const activeZipPreflights = new Set<string>();
+
+  function zipBatchDecision(snapshots: ItemSnapshot[]): WebZipCapabilityDecision {
+    return evaluateWebZipBatchCapability({
+      entries: snapshots.map((s) => ({
+        item: s.item,
+        choice: s.choice ?? null,
+        target:
+          typeof snapshotTarget === "function"
+            ? snapshotTarget(s, s.item)
+            : undefined,
+      })),
+      allWorkItems: videoStore.resultData?.items || [],
+      selectionFor: (id) => selection?.selectionFor?.(id) || null,
+      apiContext,
+      maxArchiveBytes: MAX_ARCHIVE_BYTES,
     });
   }
 
-  function hasWebZipBlockedTarget(snapshots: ItemSnapshot[]): boolean {
-    let siblingBlocked: boolean | null = null;
-    const checkSiblingBlocked = () => {
-      if (siblingBlocked === null) siblingBlocked = workHasZipBlockedReadyItem();
-      return siblingBlocked;
-    };
-    return snapshots.some((s) => {
-      const t =
-        typeof snapshotTarget === "function"
-          ? snapshotTarget(s, s.item)
-          : getDownloadTarget(s.item, s.choice ?? null, apiContext);
-      if (t.kind === "unsupported") return true;
-      if (t.kind === "needs_resolve") return checkSiblingBlocked();
-      if (t.kind !== "file") return false;
-      return (
-        t.source?.browser_fetch === "blocked" ||
-        isCorsBlockedDirectUrl(t.url) ||
-        t.routes.some((route) => isCorsBlockedDirectUrl(route))
-      );
-    });
+  function zipBatchKey(snapshots: ItemSnapshot[]): string {
+    return snapshots
+      .map(
+        (s) =>
+          `${s.item.id}:${s.choice?.variant_id || ""}:${s.choice?.source_id || ""}:${s.version ?? 0}`,
+      )
+      .join("|");
   }
 
   async function handleWebZipBlockedBatch(
     snapshots: ItemSnapshot[],
+    decision: WebZipCapabilityDecision,
   ): Promise<void> {
+    if (!decision.canOfferExtensionFallback) {
+      const msg = formatWebZipBlockedMessage(decision.reason, undefined, "toast");
+      if (msg) showToast(msg, "warning", 5000);
+      return;
+    }
     const extConnected = isExtensionConnected
       ? await isExtensionConnected()
       : false;
     if (extConnected) {
       showToast(
-        "受浏览器 CORS 或防盗链限制无法打包 ZIP，已改为通过扩展逐项下载",
+        formatWebZipBlockedMessage(decision.reason, undefined, "ext_handoff"),
         "info",
         4000,
       );
@@ -490,11 +523,32 @@ export function createPublicDownloadActions(deps: {
       return;
     }
     showToast(
-      "该站点媒体受浏览器 CORS 或防盗链限制，暂不支持网页打包 ZIP；请逐项打开保存，或安装 DokiTool 扩展一键批量下载",
+      formatWebZipBlockedMessage(decision.reason, undefined, "toast"),
       "warning",
       5000,
     );
     onRequireExtension?.();
+  }
+
+  async function runZipOrGuard(
+    snapshots: ItemSnapshot[],
+    zipName: string,
+  ): Promise<void> {
+    const key = zipBatchKey(snapshots);
+    if (activeZipPreflights.has(key)) {
+      return;
+    }
+    activeZipPreflights.add(key);
+    try {
+      const decision = zipBatchDecision(snapshots);
+      if (!decision.eligible && decision.reason !== "size_limit_exceeded") {
+        await handleWebZipBlockedBatch(snapshots, decision);
+        return;
+      }
+      await archiveItems(snapshots, zipName);
+    } finally {
+      activeZipPreflights.delete(key);
+    }
   }
 
   async function downloadVideosAsZip(items: MediaItem[], zipName?: string) {
@@ -503,11 +557,7 @@ export function createPublicDownloadActions(deps: {
       return;
     }
     const snapshots = items.map((item) => snapshotItem(item));
-    if (hasWebZipBlockedTarget(snapshots)) {
-      await handleWebZipBlockedBatch(snapshots);
-      return;
-    }
-    await archiveItems(
+    await runZipOrGuard(
       snapshots,
       zipName || archiveFilenameFor(videoStore.resultData, snapshots),
     );
@@ -642,11 +692,7 @@ export function createPublicDownloadActions(deps: {
       await enqueueItem(snapshots[0]);
       return;
     }
-    if (hasWebZipBlockedTarget(snapshots)) {
-      await handleWebZipBlockedBatch(snapshots);
-      return;
-    }
-    await archiveItems(
+    await runZipOrGuard(
       snapshots,
       archiveFilenameFor(videoStore.resultData, snapshots),
     );

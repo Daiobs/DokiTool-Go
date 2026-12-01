@@ -35,6 +35,7 @@ _VALID_API_PATHS = frozenset({"/api/platforms", "/api/parse", "/api/resolve"})
 _VALID_PROBE_PATHS = frozenset({"/api/platforms", "/api/parse", "/api/resolve", "/api/stats", "/api/monitor/patrol"})
 
 _TIMEOUT_OR_NET_RE = re.compile(r"(超时|timeout|timed out|网络|network|fetch failed|failed to fetch|load failed)", re.IGNORECASE)
+_EGRESS_EXTENSION_HINT_RE = re.compile(r"(tiktok|youtube|访问验证|风控|chrome|扩展|extension|egress|waf)", re.IGNORECASE)
 _DUBBED_AUDIO_RE = re.compile(r"(配音|\bdub(?:bed)?\b|auto[\s_-]*dub|descriptive|description|translated)", re.IGNORECASE)
 _ORIGINAL_AUDIO_RE = re.compile(r"(原声|原音|\boriginal\b)", re.IGNORECASE)
 
@@ -103,10 +104,9 @@ def build_error_guidance(
         retry_rec = True
     elif category == "upstream_blocked":
         summary = "Upstream platform restricted this anonymous server request (risk control or login wall)."
-        steps = [
-            "Retry later or inspect the original post directly to confirm it is publicly accessible.",
-            "For browser-egress restricted platforms (e.g. YouTube/TikTok), use the official Chrome MV3 extension on a desktop browser.",
-        ]
+        ext_step = "For browser-egress restricted platforms (e.g. YouTube/TikTok), use the official Chrome MV3 extension on a desktop browser."
+        retry_step = "Retry later or inspect the original post directly to confirm it is publicly accessible."
+        steps = [ext_step, retry_step] if _EGRESS_EXTENSION_HINT_RE.search(str(message or "")) else [retry_step, ext_step]
         retry_rec = bool(retryable)
     elif category == "timeout_or_network":
         summary = "Upstream or network request timed out."

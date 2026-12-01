@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Any, Sequence
 
@@ -173,6 +174,72 @@ def _format_size_short(size_bytes: Any) -> str:
     return f"{size_bytes}B"
 
 
+_MAX_CLI_HINTS = 4
+_MAX_CLI_HINT_CHARS = 320
+_TEXT_DUBBED_AUDIO_RE = re.compile(r"(配音|\bdub(?:bed)?\b|auto[\s_-]*dub|descriptive|description|translated)", re.IGNORECASE)
+
+
+def _primary_lang_subtag(lang: Any) -> str:
+    text = str(lang or "").strip().lower().replace("_", "-")
+    if not text:
+        return ""
+    return text.split("-", 1)[0]
+
+
+def _format_parse_url_summary(raw_url: Any) -> str:
+    """Render a compact, query-free URL summary for human-readable parse text output."""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return "none"
+    text = raw_url.strip()
+    try:
+        parsed = urllib.parse.urlsplit(text)
+    except ValueError:
+        return "provided (full URL in --format json)"
+    path = parsed.path or "/"
+    if len(path) > 48:
+        path = f"{path[:28]}...{path[-16:]}"
+    has_query = bool(parsed.query)
+    scheme = parsed.scheme.lower()
+    if scheme in ("http", "https") and parsed.hostname:
+        host = parsed.hostname.lower().rstrip(".")
+        host_fmt = f"[{host}]" if ":" in host else host
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        default_port = 443 if scheme == "https" else 80
+        port_suffix = f":{port}" if port and port != default_port else ""
+        base = f"{scheme}://{host_fmt}{port_suffix}{path}"
+        return f"{base} (signed; full URL in --format json)" if has_query else base
+    if text.startswith("/api/"):
+        return f"{path} (signed; full URL in --format json)" if has_query else path
+    return "provided (full URL in --format json)"
+
+
+def _write_cli_hints(steps: Any) -> None:
+    if isinstance(steps, str):
+        raw_steps: Sequence[Any] = (steps,)
+    elif isinstance(steps, Sequence) and not isinstance(steps, (bytes, bytearray)):
+        raw_steps = steps
+    else:
+        return
+    seen: set[str] = set()
+    emitted = 0
+    for raw in raw_steps:
+        text = redact_sensitive(str(raw or "").strip())
+        if not text:
+            continue
+        if len(text) > _MAX_CLI_HINT_CHARS:
+            text = text[: _MAX_CLI_HINT_CHARS - 3].rstrip() + "..."
+        if text in seen:
+            continue
+        seen.add(text)
+        sys.stderr.write(f"hint: {text}\n")
+        emitted += 1
+        if emitted >= _MAX_CLI_HINTS:
+            break
+
+
 def _render_parse_text(summary: dict[str, Any]) -> str:
     lines = [
         f"platform: {summary.get('platform')}",
@@ -199,10 +266,19 @@ def _render_parse_text(summary: dict[str, Any]) -> str:
         rec_vid = rec.get("default_variant_id") or "none"
         best_ff = rec.get("best_with_ffmpeg_variant_id")
         rec_note = f"default={rec_vid}" + (f" best_with_ffmpeg={best_ff}" if best_ff and best_ff != rec_vid else "")
-        lines.append(f"- {item.get('id')} [{item.get('type')}/{item.get('state')}] {rec_note} url={default_url or 'none'}")
-        for var in item.get("variants") or []:
-            if not isinstance(var, dict):
-                continue
+        lines.append(
+            f"- {item.get('id')} [{item.get('type')}/{item.get('state')}] {rec_note} "
+            f"url={_format_parse_url_summary(default_url)}"
+        )
+        variants_list = [v for v in (item.get("variants") or []) if isinstance(v, dict)]
+        main_audio_bases = {
+            _primary_lang_subtag(v.get("audio_language"))
+            for v in variants_list
+            if v.get("is_audio_only")
+            and str(v.get("audio_language_role") or "").strip().lower() == "main"
+            and _primary_lang_subtag(v.get("audio_language"))
+        }
+        for var in variants_list:
             tags: list[str] = [str(var.get("delivery_kind") or "unknown")]
             lang = str(var.get("audio_language") or "").strip()
             role = str(var.get("audio_language_role") or "").strip()
@@ -214,7 +290,19 @@ def _render_parse_text(summary: dict[str, Any]) -> str:
             elif var.get("has_audio") is False:
                 tags.append("video-only")
             elif lang:
-                tags.append(f"audio:{lang}" + (f"/{role}" if role else ""))
+                # Progressive video tracks (e.g. YouTube itag 18) can carry negative upstream
+                # language_preference relative to DASH main audio despite matching the primary
+                # language; omit the ambiguous '/alternate' suffix in human text while keeping
+                # raw Unified-v1 metadata untouched in JSON.
+                display_role = role
+                if (
+                    var.get("delivery_kind") == "file"
+                    and display_role.lower() == "alternate"
+                    and _primary_lang_subtag(lang) in main_audio_bases
+                    and not _TEXT_DUBBED_AUDIO_RE.search(f"{var.get('label') or ''} {var.get('id') or ''}")
+                ):
+                    display_role = ""
+                tags.append(f"audio:{lang}" + (f"/{display_role}" if display_role else ""))
             size_txt = _format_size_short(var.get("size_bytes"))
             if size_txt:
                 tags.append(size_txt)
@@ -612,8 +700,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except DokiToolAuthError as exc:
         sys.stderr.write(f"auth error: {redact_sensitive(str(exc))}\n")
         next_steps = exc.guidance.get("next_steps") if isinstance(getattr(exc, "guidance", None), dict) else None
-        if next_steps:
-            sys.stderr.write(f"hint: {redact_sensitive(str(next_steps[0]))}\n")
+        _write_cli_hints(next_steps)
         return 3
     except SecurityError as exc:
         sys.stderr.write(f"security error: {redact_sensitive(str(exc))}\n")
@@ -621,13 +708,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     except DokiToolAPIError as exc:
         sys.stderr.write(f"error: {redact_sensitive(str(exc))}\n")
         next_steps = exc.guidance.get("next_steps") if isinstance(getattr(exc, "guidance", None), dict) else None
-        if next_steps:
-            sys.stderr.write(f"hint: {redact_sensitive(str(next_steps[0]))}\n")
+        _write_cli_hints(next_steps)
         return 1
     except DownloadError as exc:
         sys.stderr.write(f"error: {redact_sensitive(str(exc))}\n")
-        if getattr(exc, "next_step", None):
-            sys.stderr.write(f"hint: {redact_sensitive(str(exc.next_step))}\n")
+        _write_cli_hints(getattr(exc, "next_step", None))
         return 1
     except (ValueError, OSError, RuntimeError) as exc:
         sys.stderr.write(f"error: {redact_sensitive(str(exc))}\n")

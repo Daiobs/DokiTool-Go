@@ -191,6 +191,17 @@ class CheckDownloadHeadersTest(unittest.TestCase):
         self.assertIn('header @no_store_entry Cache-Control "no-store"', caddy)
         self.assertIn('header @versioned Cache-Control "public, max-age=31536000, immutable"', caddy)
 
+    def test_snap_caddy_defers_proxied_api_security_headers_to_avoid_duplicates(self) -> None:
+        caddy = CADDY_PATH.read_text(encoding="utf-8")
+        self.assertIn("header >X-Content-Type-Options nosniff", caddy)
+        self.assertNotIn("\n    header X-Content-Type-Options nosniff\n", caddy)
+        idx_api = caddy.find("handle @api {")
+        idx_next = caddy.find("handle @shanghai {", idx_api)
+        self.assertGreater(idx_api, 0)
+        self.assertGreater(idx_next, idx_api)
+        api_block = caddy[idx_api:idx_next]
+        self.assertIn('header >Cache-Control "no-store"', api_block)
+
 
 if __name__ == "__main__":
     unittest.main()

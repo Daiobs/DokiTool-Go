@@ -264,6 +264,7 @@ export function useMediaDownload({
     ownsTask,
     monitorTransfer,
     snapshotTarget,
+    selectionFor: (itemId) => selection.selectionFor(itemId),
     preparedSnapshot,
     resolvedTarget,
   });
