@@ -20,6 +20,7 @@ import {
   isTbvideoVideoItem,
   resolveProtectedExtensionAudioRoutes,
   resolveWhitelistedExtensionMuxSpec,
+  resolveWhitelistedExtensionSplitMuxSpec,
 } from "../core/media";
 import {
   LATEST_EXTENSION_VERSION,
@@ -41,6 +42,7 @@ import {
   filenameFor,
   formatYouTubeSavePathLabel,
   isCorsBlockedDirectCdn,
+  isImageDownloadTarget,
   isToutiaovodVideoUrl,
   MAX_ARCHIVE_BYTES,
   resolveFinalMediaExtension,
@@ -554,12 +556,20 @@ export function useMediaDownload({
           }
         }
       }
+      const manualCtx = sourceContexts.get(downloadId);
       const isToutiaoManual = isToutiaovodVideoUrl(url);
-      const openedToutiaoTab = isToutiaoManual
-        ? triggerBrowserDownload(url, filename, true)
-        : false;
-      const nonToutiaoManualHint =
-        "该源站受浏览器跨域（CORS）或附件下载头限制，请点击下载卡片中的「打开源链接」并在新标签页右键选择「视频另存为」（手机端长按保存），或安装 Chrome 扩展一键下载";
+      const isImageManual =
+        !isToutiaoManual &&
+        isImageDownloadTarget(url, filename, manualCtx?.itemType);
+      const openedManualTab =
+        isToutiaoManual || isImageManual
+          ? triggerBrowserDownload(url, filename, true)
+          : false;
+      const nonToutiaoManualHint = isImageManual
+        ? openedManualTab
+          ? "该图源受浏览器跨域（CORS）限制，已在新标签页打开原图，请右键选择「图片另存为」（手机端长按保存图片），或安装 Chrome 扩展一键下载"
+          : "该图源受浏览器跨域（CORS）限制，请点击下载卡片中的「打开源链接」并在新标签页右键选择「图片另存为」（手机端长按保存图片），或安装 Chrome 扩展一键下载"
+        : "该源站受浏览器跨域（CORS）或附件下载头限制，请点击下载卡片中的「打开源链接」并在新标签页右键选择「视频另存为」（手机端长按保存），或安装 Chrome 扩展一键下载";
       videoStore.updateDownload(downloadId, {
         deliveryId,
         transport: undefined,
@@ -584,7 +594,7 @@ export function useMediaDownload({
       });
       showToast(
         isToutiaoManual
-          ? openedToutiaoTab
+          ? openedManualTab
             ? "因头条 CDN 限制跨域直下，已切换为打开源链接，请在新标签页右键选择「视频另存为」（手机端长按保存）"
             : "因头条 CDN 限制跨域直下，已切换为打开源链接；请点击下载卡片中的「打开源链接」，在新标签页右键选择「视频另存为」（手机端长按保存）"
           : nonToutiaoManualHint,
@@ -1428,6 +1438,103 @@ export function useMediaDownload({
         if (!ownsTask(id, controller)) return false;
         const delivery = target.variant.delivery;
         if (
+          !options?.separateOnly &&
+          !snapshot.isAttachment &&
+          !snapshot.hasClientHelper &&
+          item.type === "video" &&
+          target.kind === "file" &&
+          delivery.kind === "file" &&
+          target.variant.metadata?.has_audio === false &&
+          hasExternalExtensionRuntime()
+        ) {
+          const splitMux = resolveWhitelistedExtensionSplitMuxSpec(
+            target.variant,
+            readyItem(item) ? item.variants : [],
+            videoStore.resultData?.attachments || [],
+            apiContext,
+            undefined,
+            item.id,
+          );
+          if (splitMux) {
+            const bridge = await loadExtensionBridge();
+            checkAbort(controller.signal);
+            if (!ownsTask(id, controller)) return false;
+            const extState = await pingExtensionForDownload(bridge);
+            checkAbort(controller.signal);
+            if (!ownsTask(id, controller)) return false;
+            if (
+              extState.connected &&
+              Array.isArray(extState.capabilities) &&
+              extState.capabilities.includes("dash_mux")
+            ) {
+              const preparedSplit = preparedSnapshot(snapshot, item, target);
+              videoRetries.set(id, (forceRefresh = false) =>
+                enqueueItem(preparedSplit, id, forceRefresh, options),
+              );
+              videoStore.updateDownload(id, {
+                refreshAvailable: refreshable(preparedSplit),
+              });
+              const splitFilename = filenameFor(
+                snapshot,
+                splitMux.outputContainer,
+                target.variant,
+              );
+              videoStore.updateDownload(id, { filename: splitFilename });
+              const exactTotal =
+                (splitMux.videoSize || 0) + (splitMux.audioSize || 0);
+              const splitSelectionKey =
+                selected ||
+                JSON.stringify([
+                  snapshot.version,
+                  item.id,
+                  target.variant.id,
+                  "ext-split-dash-mux",
+                ]);
+              let fellBackToWeb = false;
+              const splitOk = await runExtensionBridgeDownload({
+                snapshot: preparedSplit,
+                retryId: id,
+                controller,
+                filename: splitFilename,
+                payload: {
+                  kind: "dash_mux",
+                  platform: snapshot.platform || "media",
+                  title: snapshot.title || item.title || splitFilename,
+                  filename: splitFilename,
+                  dashMux: {
+                    videoRoutes: splitMux.videoRoutes,
+                    audioRoutes: splitMux.audioRoutes,
+                    ...(splitMux.videoSize
+                      ? { videoSize: splitMux.videoSize }
+                      : {}),
+                    ...(splitMux.audioSize
+                      ? { audioSize: splitMux.audioSize }
+                      : {}),
+                    outputContainer: "mp4",
+                  },
+                  ...(exactTotal > 0 ? { sizeBytes: exactTotal } : {}),
+                  mimeType: "video/mp4",
+                },
+                savePathLabel: "保存路径：Chrome 扩展后台无损合流",
+                startStatusText: "扩展已接管，正在无损合流...",
+                selectionKey: splitSelectionKey,
+                onBridgeUnavailable: () => {
+                  fellBackToWeb = true;
+                  return false;
+                },
+              });
+              if (!fellBackToWeb) {
+                return splitOk;
+              }
+              if (!ownsTask(id, controller)) return false;
+              videoStore.updateDownload(id, {
+                savePath: undefined,
+                savePathLabel: undefined,
+              });
+            }
+          }
+        }
+        if (
           target.kind === "file" &&
           delivery.kind === "file" &&
           !snapshot.hasClientHelper
@@ -1753,6 +1860,7 @@ export function useMediaDownload({
             selectedUrl: target.url,
             resultVersion: snapshot.version,
             itemId: item.id,
+            itemType: item.type,
             variantId: target.variant.id,
             selectionKey: snapshot.selectionKey,
             sources: delivery.kind === "file" ? delivery.sources : [],

@@ -23,7 +23,13 @@ import {
   isValidGooglevideoPlaybackUrl,
   selectYouTubeMuxPair,
 } from "../../utils/youtubeHelperCore";
-import { isPlaceholderPartTitle, platformUsesTbvideo } from "../../core/media";
+import {
+  computeSplitMuxEarliestExpiresAtMs,
+  isPlaceholderPartTitle,
+  platformUsesTbvideo,
+  resolveWhitelistedExtensionSplitMuxSpec,
+  toOffscreenDashMuxSpec,
+} from "../../core/media";
 import {
   computeEarliestExpiresAtMs,
   extractDashMuxSpec,
@@ -377,11 +383,32 @@ export function buildEnqueueItemsForMedia(
             };
           }
         }
+        let explicitSplitDashMux: SelectedVariantPlan["dashMux"];
+        if (
+          !youtubeMux &&
+          item.type === "video" &&
+          target.variant.metadata?.has_audio === false &&
+          target.variant.delivery.kind === "file"
+        ) {
+          const splitSpec = resolveWhitelistedExtensionSplitMuxSpec(
+            target.variant,
+            item.variants,
+            media.attachments ?? [],
+            context,
+            extraAllowedOrigins,
+            item.id,
+          );
+          const converted = toOffscreenDashMuxSpec(splitSpec);
+          if (converted) {
+            explicitSplitDashMux = converted;
+          }
+        }
         plan = {
           variant: target.variant,
           target,
           isAudioOnly,
           ...(youtubeMux ? { youtubeMux } : {}),
+          ...(explicitSplitDashMux ? { dashMux: explicitSplitDashMux } : {}),
         };
       }
     } else {
@@ -578,15 +605,29 @@ export function buildEnqueueItemsForMedia(
       continue;
     }
 
-    // Generic lossless DASH video+audio mux (e.g. Bilibili 1080p/4K AVC/HEVC/AV1 + AAC)
+    // Generic lossless DASH video+audio mux (e.g. Bilibili 1080p/4K AVC/HEVC/AV1 + AAC,
+    // or non-YouTube split MP4 + AAC pairs such as Instagram HD)
     if (plan.dashMux) {
       const exactTotalBytes =
         (plan.dashMux.videoSize || 0) + (plan.dashMux.audioSize || 0) ||
         undefined;
-      const dashExpiresAtMs = extractVariantEarliestExpiresAtMs(
-        plan.variant,
-        context.now,
-      );
+      const dashExpiresAtMs =
+        plan.variant.delivery.kind === "file"
+          ? computeSplitMuxEarliestExpiresAtMs(
+              plan.variant,
+              resolveWhitelistedExtensionSplitMuxSpec(
+                plan.variant,
+                item.variants,
+                media.attachments ?? [],
+                context,
+                extraAllowedOrigins,
+                item.id,
+              ),
+              item.variants,
+              media.attachments ?? [],
+              context.now,
+            )
+          : extractVariantEarliestExpiresAtMs(plan.variant, context.now);
       leaves.push({
         title: itemDisplayTitle,
         entryStem: isMultiItemCollection ? distinctEpisodeTitle : rawWorkTitle,

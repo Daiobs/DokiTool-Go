@@ -27,6 +27,8 @@ import {
   buildCanonicalVariantDescriptor,
   compareCanonicalVariantDesc,
   inferDirectVideoExtension,
+  resolveWhitelistedExtensionSplitMuxSpec,
+  toOffscreenDashMuxSpec,
   videoCodecCompatibilityRank,
   type CanonicalVariantDescriptor,
 } from "../../core/media";
@@ -437,7 +439,7 @@ export function selectVariantByPreference(
     if (item.type !== "audio" && isStandaloneAudioVariant(variant)) {
       continue;
     }
-    const dashMux = extractDashMuxSpec(variant, context);
+    let dashMux = extractDashMuxSpec(variant, context);
     const target = getDownloadTarget(item, { variant_id: variant.id }, context);
     if (!("variant" in target) && !dashMux) {
       continue;
@@ -465,6 +467,28 @@ export function selectVariantByPreference(
           audioSource: pair.audioSource,
           outputContainer: pair.outputContainer,
         };
+      }
+    }
+
+    if (
+      !dashMux &&
+      !youtubeMux &&
+      item.type === "video" &&
+      meta?.has_audio === false &&
+      variant.delivery.kind === "file"
+    ) {
+      const splitSpec = resolveWhitelistedExtensionSplitMuxSpec(
+        variant,
+        item.variants,
+        attachments,
+        context,
+        allowedOrigins,
+        item.id,
+      );
+      const splitDashMux = toOffscreenDashMuxSpec(splitSpec);
+      if (splitDashMux) {
+        dashMux = splitDashMux;
+        hasPlayableAudio = true;
       }
     }
 

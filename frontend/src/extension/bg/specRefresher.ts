@@ -8,7 +8,12 @@ import {
   type TargetContext,
 } from "../../utils/mediaContract";
 import { selectYouTubeMuxPair } from "../../utils/youtubeHelperCore";
-import { platformUsesTbvideo } from "../../core/media";
+import {
+  computeSplitMuxEarliestExpiresAtMs,
+  platformUsesTbvideo,
+  resolveWhitelistedExtensionSplitMuxSpec,
+  toOffscreenDashMuxSpec,
+} from "../../core/media";
 import {
   computeEarliestExpiresAtMs,
   extractDashMuxSpec,
@@ -484,6 +489,50 @@ export function createSpecRefresher(deps: SpecRefresherDeps): SpecRefresher {
                   refreshContext: buildNextRefreshContext(expiresAtMs),
                 };
               }
+            }
+
+            if (
+              originalSpec.kind === "dash_mux" &&
+              targetVariant.metadata?.has_audio === false
+            ) {
+              const extraOrigins = Array.isArray(
+                originalSpec.extraAllowedOrigins,
+              )
+                ? originalSpec.extraAllowedOrigins
+                : undefined;
+              const splitSpec = resolveWhitelistedExtensionSplitMuxSpec(
+                targetVariant,
+                targetItem.variants,
+                freshMedia.attachments ?? [],
+                targetCtx,
+                extraOrigins,
+                targetItem.id,
+              );
+              const refreshedDashMux = toOffscreenDashMuxSpec(splitSpec);
+              if (refreshedDashMux) {
+                const expiresAtMs = computeSplitMuxEarliestExpiresAtMs(
+                  targetVariant,
+                  splitSpec,
+                  targetItem.variants,
+                  freshMedia.attachments ?? [],
+                  now,
+                );
+                const sizeBytes =
+                  (refreshedDashMux.videoSize || 0) +
+                    (refreshedDashMux.audioSize || 0) || originalSpec.sizeBytes;
+                return {
+                  ...basePreserved,
+                  kind: "dash_mux",
+                  apiOrigin,
+                  routes: refreshedDashMux.videoRoutes,
+                  mimeType: originalSpec.mimeType || "video/mp4",
+                  ...(sizeBytes ? { sizeBytes } : {}),
+                  dashMux: refreshedDashMux,
+                  refreshContext: buildNextRefreshContext(expiresAtMs),
+                };
+              }
+              // Fail-closed: never silently downgrade an audible dash_mux task into a silent direct_file.
+              throw new Error("重新解析后未找到可用音频轨，无法无损合流");
             }
 
             const finalRoutes = [...routes];

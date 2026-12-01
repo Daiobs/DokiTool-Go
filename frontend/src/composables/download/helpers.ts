@@ -52,6 +52,7 @@ export interface SourceContext {
   resultVersion: number;
   selectedUrl: string;
   itemId?: string;
+  itemType?: MediaItem["type"];
   variantId?: string;
   sources?: Source[];
   formatMime?: string;
@@ -169,6 +170,27 @@ export function inferredVideoFileExtension(
 
 export function isCorsBlockedDirectCdn(rawUrl: string): boolean {
   return isCorsBlockedDirectUrl(rawUrl);
+}
+
+const IMAGE_FILE_EXTENSION_RE =
+  /\.(?:jpe?g|png|webp|gif|avif|heic|heif)$/i;
+
+export function isImageDownloadTarget(
+  rawUrl: string,
+  filename?: string,
+  itemType?: MediaItem["type"],
+): boolean {
+  if (itemType === "image") return true;
+  if (itemType && itemType !== "live_photo") return false;
+  if (typeof filename === "string" && IMAGE_FILE_EXTENSION_RE.test(filename.trim())) {
+    return true;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    return IMAGE_FILE_EXTENSION_RE.test(parsed.pathname);
+  } catch {
+    return false;
+  }
 }
 
 // URL parameters only indicate that a direct attachment attempt can be made;

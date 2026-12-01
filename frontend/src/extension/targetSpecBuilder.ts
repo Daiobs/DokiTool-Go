@@ -24,9 +24,11 @@ import {
 import {
   appendCanonicalQualitySuffix,
   buildCanonicalArchiveStem,
+  computeSplitMuxEarliestExpiresAtMs,
   isPlaceholderPartTitle,
   platformUsesTbvideo,
   resolveAdaptiveQualityFilenameTag,
+  resolveWhitelistedExtensionSplitMuxSpec,
 } from "../core/media";
 import { buildSafeDownloadPath } from "./filenameSanitizer";
 import type {
@@ -151,6 +153,27 @@ export function buildRefreshContextForOption(params: {
     expiresAtMs = computeEarliestExpiresAtMs(
       avail.length ? avail : option.attachment.resource.delivery.sources,
     );
+  } else if (
+    option.dashMux &&
+    option.variant.delivery.kind === "file" &&
+    readyItem(item)
+  ) {
+    const splitSpec = resolveWhitelistedExtensionSplitMuxSpec(
+      option.variant,
+      item.variants,
+      media.attachments ?? [],
+      { now },
+      undefined,
+      item.id,
+    );
+    expiresAtMs =
+      computeSplitMuxEarliestExpiresAtMs(
+        option.variant,
+        splitSpec,
+        item.variants,
+        media.attachments ?? [],
+        now,
+      ) ?? extractVariantEarliestExpiresAtMs(option.variant, now);
   } else {
     expiresAtMs = extractVariantEarliestExpiresAtMs(option.variant, now);
   }

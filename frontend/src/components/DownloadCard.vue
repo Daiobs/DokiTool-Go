@@ -14,6 +14,13 @@ const filenameWarningRemediation = computed(() =>
 )
 const shouldShowFilenameRemediation = (item) =>
   typeof item?.filenameWarning === 'string' && !item.filenameWarning.includes('下载时询问保存位置')
+const IMAGE_MANUAL_EXT_RE = /\.(?:jpe?g|png|webp|gif|avif|heic|heif)$/i
+const isImageManualTask = (item) => {
+  if (typeof item?.filename === 'string' && IMAGE_MANUAL_EXT_RE.test(item.filename.trim())) return true
+  try {
+    return typeof item?.url === 'string' && IMAGE_MANUAL_EXT_RE.test(new URL(item.url).pathname)
+  } catch { return false }
+}
 const isDebug = () => {
   try { if (new URLSearchParams(window.location?.search).get('debug') === '1') return true } catch {}
   try { return window.localStorage?.getItem('dokitool:debug') === '1' } catch { return false }
@@ -255,7 +262,7 @@ onBeforeUnmount(stopCollapseTimer)
               请在浏览器下载列表确认进度和结果，本站无法追踪。
             </div>
             <div v-if="item.status === 'manual'" class="text-xs text-slate-500 mt-2">
-              请点击「打开源链接」，在新标签页右键选择「视频另存为」（手机端长按保存）。
+              {{ isImageManualTask(item) ? '请点击「打开源链接」，在新标签页右键选择「图片另存为」（手机端长按保存图片）。' : '请点击「打开源链接」，在新标签页右键选择「视频另存为」（手机端长按保存）。' }}
             </div>
             <div v-if="isDebug() && item.timing" class="mt-2 text-xs">
               <button type="button" @click="toggleTiming(item.id)" :aria-expanded="timingId === item.id"

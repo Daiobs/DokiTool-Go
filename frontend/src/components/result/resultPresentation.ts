@@ -12,12 +12,13 @@ import {
   extractWhitelistedMuxVariants,
   isAudioOnlyVariant,
   resolveWhitelistedExtensionMuxSpec,
+  resolveWhitelistedExtensionSplitMuxSpec,
   sortVariantsCanonical,
   summarizeMuxVariants,
   type MuxTierSummary,
 } from "../../core/media";
 import { formatMediaSize } from "../../utils/mediaSources";
-import type { ReadyVariant } from "../../types/media";
+import type { Attachment, ReadyVariant } from "../../types/media";
 import {
   t,
   parsePositiveSafeBytes,
@@ -34,11 +35,13 @@ export function buildAllQualityOptions(
   options?: {
     allowExtensionDashMux?: boolean;
     muxPairsByVariantId?: ReadonlyMap<string, unknown>;
+    attachments?: ReadonlyArray<Attachment>;
   },
 ) {
   if (!readyItem(currentItem)) return [];
   const allowExtensionDashMux = Boolean(options?.allowExtensionDashMux);
   const muxPairs = options?.muxPairsByVariantId;
+  const itemAttachments = options?.attachments ?? [];
   const rawOptions = currentItem.variants.map((variant: any) => {
     const active =
       (currentSelection?.variant_id || currentItem.default?.variant_id) ===
@@ -65,11 +68,28 @@ export function buildAllQualityOptions(
       },
       context,
     );
-    const dashMux = readyVariant(variant)
+    const clientSplitMux = Boolean(variant?.id && muxPairs?.has(variant.id));
+    const rawDashMux = readyVariant(variant)
       ? resolveWhitelistedExtensionMuxSpec(variant, context)
       : null;
+    const splitDashMux =
+      !rawDashMux &&
+      !clientSplitMux &&
+      currentItem.type === "video" &&
+      readyVariant(variant) &&
+      variant.delivery.kind === "file" &&
+      variant.metadata?.has_audio === false
+        ? resolveWhitelistedExtensionSplitMuxSpec(
+            variant,
+            currentItem.variants,
+            itemAttachments,
+            context,
+            undefined,
+            currentItem.id,
+          )
+        : null;
+    const dashMux = rawDashMux ?? splitDashMux;
     const extensionMux = Boolean(allowExtensionDashMux && dashMux);
-    const clientSplitMux = Boolean(variant?.id && muxPairs?.has(variant.id));
     const isActive = extensionMux
       ? active
       : active &&

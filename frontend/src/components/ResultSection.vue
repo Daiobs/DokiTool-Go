@@ -28,6 +28,7 @@ import {
   listSubtitleTracks,
   resolveEffectiveDefaultVariant,
   resolveWhitelistedExtensionMuxSpec,
+  resolveWhitelistedExtensionSplitMuxSpec,
   shouldAutoUpgradeDefaultVariant,
 } from "../core/media";
 import {
@@ -113,6 +114,37 @@ const muxVariants = computed(() =>
 );
 const hasMuxVariants = computed(() => muxVariants.value.length > 0);
 const bilibiliDashSummary = computed(() => summarizeMuxTiers(muxVariants.value));
+const splitMuxVariants = computed(() => {
+  if (!readyItem(currentItem.value) || currentItem.value.type !== "video") {
+    return [];
+  }
+  const itemAttachments = props.resultData?.attachments || [];
+  return currentItem.value.variants.filter(
+    (variant) =>
+      readyVariant(variant) &&
+      variant.delivery.kind === "file" &&
+      variant.metadata?.has_audio === false &&
+      resolveWhitelistedExtensionSplitMuxSpec(
+        variant,
+        currentItem.value.variants,
+        itemAttachments,
+        context,
+        undefined,
+        currentItem.value.id,
+      ) !== null,
+  );
+});
+const splitMuxVariantIds = computed(
+  () =>
+    new Set(
+      canExtensionDashMux.value
+        ? splitMuxVariants.value.map((variant) => variant.id)
+        : [],
+    ),
+);
+const extInstallMuxSummary = computed(
+  () => bilibiliDashSummary.value || summarizeMuxTiers(splitMuxVariants.value),
+);
 const youtubeHelper = computed(
   () => props.resultData?.extra?.youtube_helper || null,
 );
@@ -190,12 +222,31 @@ const activeVariant = computed(() =>
         )
       : null,
 );
+const activeSplitMuxSpec = computed(() =>
+  canExtensionDashMux.value &&
+  currentItem.value?.type === "video" &&
+  readyItem(currentItem.value) &&
+  activeVariant.value &&
+  readyVariant(activeVariant.value) &&
+  !activeYouTubeMuxPair.value
+    ? resolveWhitelistedExtensionSplitMuxSpec(
+        activeVariant.value,
+        currentItem.value.variants,
+        attachments.value,
+        context,
+        undefined,
+        currentItem.value.id,
+      )
+    : null,
+);
 const isActiveExtensionDashMux = computed(() =>
   Boolean(
     canExtensionDashMux.value &&
       activeVariant.value &&
       readyVariant(activeVariant.value) &&
-      resolveWhitelistedExtensionMuxSpec(activeVariant.value, context) !== null,
+      (resolveWhitelistedExtensionMuxSpec(activeVariant.value, context) !==
+        null ||
+        activeSplitMuxSpec.value !== null),
   ),
 );
 const playableFallbackVideoUrl = computed(() => {
@@ -271,8 +322,8 @@ const activeVideoUrl = computed(() => {
   if (isActiveRefererProtectedVideo.value) return "";
   if (
     target.value?.kind === "file" &&
-    isActiveYouTubeSplitVideo.value &&
-    activeYouTubeMuxPair.value &&
+    ((isActiveYouTubeSplitVideo.value && activeYouTubeMuxPair.value) ||
+      activeSplitMuxSpec.value) &&
     playableAudibleFallbackVideoUrl.value
   ) {
     return playableAudibleFallbackVideoUrl.value;
@@ -354,7 +405,10 @@ const activeYouTubeMuxPair = computed(() =>
 const displayVariantLabel = (variant) => {
   const raw = variantLabel(variant, props.locale);
   if (!variant) return raw;
-  if (youtubeMuxPairsByVariantId.value.has(variant.id)) {
+  if (
+    youtubeMuxPairsByVariantId.value.has(variant.id) ||
+    splitMuxVariantIds.value.has(variant.id)
+  ) {
     const stripped = stripSilentOnlyNotice(raw);
     const out = stripped || raw;
     return props.locale === "en" && out === "自适应" ? "Adaptive" : out;
@@ -433,6 +487,7 @@ const allQualityOptions = computed(() =>
     {
       allowExtensionDashMux: canExtensionDashMux.value,
       muxPairsByVariantId: youtubeMuxPairsByVariantId.value,
+      attachments: attachments.value,
     },
   ),
 );
@@ -442,6 +497,7 @@ watch(
     currentItem.value?.id,
     currentItem.value?.state,
     readyItem(currentItem.value) ? currentItem.value.variants.length : 0,
+    attachments.value.length,
     canExtensionDashMux.value,
     isYouTubeHelperReady.value,
     youtubeMuxPairsByVariantId.value.size,
@@ -603,7 +659,7 @@ const playerQualityTagText = computed(() =>
   buildPlayerQualityTagText(
     activeVariant.value,
     displayVariantLabel(activeVariant.value),
-    Boolean(activeYouTubeMuxPair.value),
+    Boolean(activeYouTubeMuxPair.value || activeSplitMuxSpec.value),
     props.locale,
   ),
 );
@@ -828,7 +884,7 @@ const extUpdateBadgeTitle = computed(() =>
   ),
 );
 const extInstallHintText = computed(() => {
-  const maxRes = bilibiliDashSummary.value?.maxResolution;
+  const maxRes = extInstallMuxSummary.value?.maxResolution;
   if (maxRes) {
     return t(props.locale, "extInstallHintWithRes").replace("{res}", maxRes);
   }
@@ -1259,7 +1315,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
     </div>
 
     <div
-      v-if="!isExtensionConnected && bilibiliDashSummary"
+      v-if="!isExtensionConnected && extInstallMuxSummary"
       class="rs-ext-hint"
       data-testid="extension-install-hint"
     >

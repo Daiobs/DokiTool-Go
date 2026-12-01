@@ -4,6 +4,8 @@ import type { useVideoStore } from "../../stores/video";
 import {
   clearable,
   clearableUnknown,
+  isCorsBlockedDirectCdn,
+  isImageDownloadTarget,
   isToutiaovodVideoUrl,
   triggerBrowserDownload,
   type SourceContext,
@@ -240,6 +242,28 @@ export function createTaskControls(deps: {
       });
       showToast(
         "已在新标签页打开源视频，请右键选择「视频另存为」（手机端长按保存）",
+        "info",
+        6000,
+      );
+      return;
+    }
+    const ctx = sourceContexts.get(id);
+    if (
+      isCorsBlockedDirectCdn(task.url) &&
+      isImageDownloadTarget(task.url, task.filename, ctx?.itemType)
+    ) {
+      videoStore.updateDownload(id, {
+        status: "manual",
+        statusText: "打开源链接",
+        abortController: null,
+        speed: 0,
+        averageSpeed: 0,
+        percent: 0,
+        error: null,
+        nativeAvailable: true,
+      });
+      showToast(
+        "已在新标签页打开原图，请右键选择「图片另存为」（手机端长按保存图片）",
         "info",
         6000,
       );

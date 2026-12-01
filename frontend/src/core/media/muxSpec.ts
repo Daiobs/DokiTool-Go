@@ -1,8 +1,10 @@
 import type {
   Attachment,
   MediaItem,
+  MediaMetadata,
   ReadyVariant,
   Resource,
+  Source,
   Variant,
 } from "../../types/media";
 import {
@@ -14,11 +16,15 @@ import {
   type TargetContext,
 } from "../../utils/mediaContract";
 import { formatCodecLabel } from "../../utils/mediaSources";
-import { extractDashMuxSpec } from "../../extension/dashMuxSpec";
+import {
+  computeEarliestExpiresAtMs,
+  extractDashMuxSpec,
+} from "../../extension/dashMuxSpec";
 import {
   isWhitelistedMediaUrl,
   validateApiBaseUrl,
 } from "../../extension/hostWhitelist";
+import type { OffscreenDashMuxSpec } from "../../extension/protocol";
 import {
   isRefererProtectedMediaRoute,
   prefersExtensionDirectAcceleration,
@@ -495,6 +501,307 @@ export function normalizeSplitMuxSpec(
       ? { audioAttachmentId: bestAudio.attachmentId }
       : {}),
   };
+}
+
+function isGooglevideoMediaUrl(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return (
+      host === "googlevideo.com" || host.endsWith(".googlevideo.com")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isMp4CompatibleAudioMetadata(meta?: MediaMetadata): boolean {
+  if (!meta) return false;
+  const codec = formatCodecLabel(meta.audio_codec).toLowerCase();
+  const rawCodec = String(meta.audio_codec || "").trim().toLowerCase();
+  const mime = String(meta.mime_type || "").trim().toLowerCase();
+  const ext = String(meta.extension || meta.container || "").trim().toLowerCase();
+  if (
+    codec === "opus" ||
+    codec === "vorbis" ||
+    codec === "mp3" ||
+    codec === "flac" ||
+    rawCodec.startsWith("opus") ||
+    rawCodec.startsWith("vorbis") ||
+    rawCodec.startsWith("mp3") ||
+    mime.includes("webm") ||
+    mime.includes("ogg") ||
+    mime.includes("mpeg") ||
+    mime.includes("flac") ||
+    mime.includes("wav") ||
+    ext === "webm" ||
+    ext === "ogg" ||
+    ext === "opus" ||
+    ext === "mp3" ||
+    ext === "flac" ||
+    ext === "wav"
+  ) {
+    return false;
+  }
+  return (
+    codec === "aac" ||
+    rawCodec.startsWith("mp4a") ||
+    mime === "audio/mp4" ||
+    mime === "audio/m4a" ||
+    mime === "audio/aac" ||
+    ext === "m4a" ||
+    ext === "aac"
+  );
+}
+
+function isAttachmentScopedToItem(att: Attachment, itemId?: string): boolean {
+  if (!itemId) return true;
+  const attId = typeof att?.id === "string" ? att.id.trim() : "";
+  if (attId.startsWith("bilibili-audio-") || attId.startsWith("mux-audio-")) {
+    return (
+      attId === `bilibili-audio-${itemId}` || attId === `mux-audio-${itemId}`
+    );
+  }
+  return true;
+}
+
+function collectWhitelistedNonYouTubeRoutes(
+  sources: ReadonlyArray<Source>,
+  context: TargetContext,
+  allowedOrigins: string[] | undefined,
+): { routes: string[]; sizeBytes?: number } | null {
+  const seen = new Set<string>();
+  const routes: string[] = [];
+  let matchedSize: number | undefined;
+
+  for (const src of sources) {
+    let expanded: string[];
+    try {
+      expanded = sourceRoutes(src, context);
+    } catch {
+      continue;
+    }
+    for (const url of expanded) {
+      if (isGooglevideoMediaUrl(url)) {
+        return null;
+      }
+      if (!seen.has(url) && isWhitelistedMediaUrl(url, allowedOrigins).allowed) {
+        seen.add(url);
+        routes.push(url);
+        if (matchedSize === undefined) {
+          matchedSize = parsePositiveSafeBytes(src.size_bytes);
+        }
+      }
+    }
+  }
+
+  if (!routes.length) return null;
+  return {
+    routes: routes.slice(0, MAX_EXTENSION_BRIDGE_ROUTES),
+    ...(matchedSize !== undefined
+      ? { sizeBytes: matchedSize }
+      : parsePositiveSafeBytes(sources[0]?.size_bytes) !== undefined
+        ? { sizeBytes: parsePositiveSafeBytes(sources[0]?.size_bytes) }
+        : {}),
+  };
+}
+
+/**
+ * Pairs a non-YouTube split silent MP4 video variant (`delivery.kind === "file"`,
+ * `has_audio === false`, e.g. Instagram HD streams) with the best whitelisted,
+ * MP4/AAC-compatible standalone audio variant or attachment for lossless
+ * extension `dash_mux` remuxing.
+ *
+ * Strictly fail-closed:
+ * - Rejects YouTube `*.googlevideo.com` streams (handled by dedicated `youtube_mux`).
+ * - Requires MP4 video container and MP4/AAC-compatible audio (never mixes WebM/Opus/MP3 into MP4).
+ * - Filters both video and audio routes through `isWhitelistedMediaUrl`.
+ */
+export function resolveWhitelistedExtensionSplitMuxSpec(
+  variant: ReadyVariant,
+  itemVariants: ReadonlyArray<Variant>,
+  attachments: ReadonlyArray<Attachment> = [],
+  context: TargetContext = {},
+  extraAllowedOrigins?: string[],
+  itemId?: string,
+): UnifiedMuxSpec | null {
+  if (variant.delivery.kind !== "file" || variant.metadata?.has_audio !== false) {
+    return null;
+  }
+  if (inferContainerFromVariant(variant) !== "mp4") {
+    return null;
+  }
+  const availVideo = availableSources(variant.delivery.sources, context.now);
+  if (!availVideo.length) return null;
+
+  const allowedOrigins = resolveAllowedOriginsFromContext(
+    context,
+    extraAllowedOrigins,
+  );
+  const videoCollected = collectWhitelistedNonYouTubeRoutes(
+    availVideo,
+    context,
+    allowedOrigins,
+  );
+  if (!videoCollected) return null;
+
+  interface WhitelistedAudioCandidate {
+    routes: string[];
+    size?: number;
+    alternate: boolean;
+    bitrate: number;
+    variantId?: string;
+    attachmentId?: string;
+  }
+
+  const candidates: WhitelistedAudioCandidate[] = [];
+
+  for (const v of itemVariants) {
+    if (!readyVariant(v) || v.delivery.kind !== "file" || !isAudioOnlyVariant(v)) {
+      continue;
+    }
+    if (!isMp4CompatibleAudioMetadata(v.metadata)) {
+      continue;
+    }
+    const srcs = availableSources(v.delivery.sources, context.now);
+    if (!srcs.length) continue;
+    const collected = collectWhitelistedNonYouTubeRoutes(
+      srcs,
+      context,
+      allowedOrigins,
+    );
+    if (!collected) continue;
+    candidates.push({
+      routes: collected.routes,
+      size: collected.sizeBytes,
+      alternate: isAlternateAudioTrack(v.metadata, v.label),
+      bitrate:
+        Number(v.metadata?.audio_bitrate_bps || v.metadata?.bitrate_bps || 0) ||
+        0,
+      variantId: v.id,
+    });
+  }
+
+  for (const att of attachments) {
+    if (
+      !att ||
+      !isAttachmentScopedToItem(att, itemId) ||
+      (att.role !== "background_audio" && att.resource?.role !== "audio") ||
+      att.resource?.delivery?.kind !== "file"
+    ) {
+      continue;
+    }
+    const attMeta = att.resource.metadata;
+    if (!isMp4CompatibleAudioMetadata(attMeta)) {
+      continue;
+    }
+    const srcs = availableSources(att.resource.delivery.sources, context.now);
+    if (!srcs.length) continue;
+    const collected = collectWhitelistedNonYouTubeRoutes(
+      srcs,
+      context,
+      allowedOrigins,
+    );
+    if (!collected) continue;
+    candidates.push({
+      routes: collected.routes,
+      size: collected.sizeBytes,
+      alternate: isAlternateAudioTrack(attMeta, att.title),
+      bitrate:
+        Number(attMeta?.audio_bitrate_bps || attMeta?.bitrate_bps || 0) || 0,
+      attachmentId: att.id,
+    });
+  }
+
+  if (!candidates.length) return null;
+
+  candidates.sort((a, b) => {
+    if (a.alternate !== b.alternate) return a.alternate ? 1 : -1;
+    if (a.bitrate !== b.bitrate) return b.bitrate - a.bitrate;
+    return (b.size || 0) - (a.size || 0);
+  });
+
+  const bestAudio = candidates[0];
+  return {
+    kind: "split_mux",
+    videoRoutes: videoCollected.routes,
+    audioRoutes: bestAudio.routes,
+    ...(videoCollected.sizeBytes ? { videoSize: videoCollected.sizeBytes } : {}),
+    ...(bestAudio.size ? { audioSize: bestAudio.size } : {}),
+    outputContainer: "mp4",
+    videoVariantId: variant.id,
+    ...(bestAudio.variantId ? { audioVariantId: bestAudio.variantId } : {}),
+    ...(bestAudio.attachmentId
+      ? { audioAttachmentId: bestAudio.attachmentId }
+      : {}),
+  };
+}
+
+/**
+ * Converts a normalized MP4 `UnifiedMuxSpec` (either `dash_mux` or `split_mux`)
+ * into an `OffscreenDashMuxSpec` consumable by the extension's OPFS Mediabunny
+ * lossless mux pipeline.
+ */
+export function toOffscreenDashMuxSpec(
+  spec: UnifiedMuxSpec | null | undefined,
+): OffscreenDashMuxSpec | null {
+  if (
+    !spec ||
+    spec.outputContainer !== "mp4" ||
+    !spec.videoRoutes.length ||
+    !spec.audioRoutes.length
+  ) {
+    return null;
+  }
+  return {
+    videoRoutes: spec.videoRoutes,
+    audioRoutes: spec.audioRoutes,
+    ...(spec.videoSize ? { videoSize: spec.videoSize } : {}),
+    ...(spec.audioSize ? { audioSize: spec.audioSize } : {}),
+    outputContainer: "mp4",
+  };
+}
+
+/**
+ * Computes the earliest finite `expires_at` timestamp (ms) across both the
+ * split video variant and its paired standalone audio variant/attachment.
+ */
+export function computeSplitMuxEarliestExpiresAtMs(
+  variant: ReadyVariant,
+  spec: UnifiedMuxSpec | null | undefined,
+  itemVariants: ReadonlyArray<Variant>,
+  attachments: ReadonlyArray<Attachment> = [],
+  now?: number,
+): number | undefined {
+  const sources: Source[] = [];
+  if (variant.delivery.kind === "file") {
+    const avail = availableSources(variant.delivery.sources, now);
+    sources.push(...(avail.length ? avail : variant.delivery.sources));
+  }
+  if (spec?.audioVariantId) {
+    const audioVar = itemVariants.find(
+      (v): v is ReadyVariant =>
+        readyVariant(v) &&
+        v.id === spec.audioVariantId &&
+        v.delivery.kind === "file",
+    );
+    if (audioVar && audioVar.delivery.kind === "file") {
+      const avail = availableSources(audioVar.delivery.sources, now);
+      sources.push(...(avail.length ? avail : audioVar.delivery.sources));
+    }
+  } else if (spec?.audioAttachmentId) {
+    const audioAtt = attachments.find(
+      (att) =>
+        att.id === spec.audioAttachmentId &&
+        att.resource?.delivery?.kind === "file",
+    );
+    if (audioAtt && audioAtt.resource.delivery.kind === "file") {
+      const avail = availableSources(audioAtt.resource.delivery.sources, now);
+      sources.push(
+        ...(avail.length ? avail : audioAtt.resource.delivery.sources),
+      );
+    }
+  }
+  return computeEarliestExpiresAtMs(sources);
 }
 
 /**
