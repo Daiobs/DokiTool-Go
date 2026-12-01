@@ -43,9 +43,10 @@ UNIFIED_SCHEMA_PATH = ROOT / "docs/schema/unified-v1/unified-v1.schema.json"
 PLATFORMS_PATH = ROOT / "backend/config/platforms.json"
 EXAMPLES_DIR = ROOT / "docs/schema/unified-v1/examples"
 BATCH_EXAMPLE_PATH = ROOT / "examples/agent_batch_download.py"
+AGENT_DIR_PATH = ROOT / "tools/dokitool-agent"
 AGENT_SHARED_MODULES = {
-    "security": ROOT / "tools/dokitool-agent/security.py",
-    "http_transport": ROOT / "tools/dokitool-agent/http_transport.py",
+    "security": AGENT_DIR_PATH / "security.py",
+    "http_transport": AGENT_DIR_PATH / "http_transport.py",
 }
 
 EXPECTED_CADDY_API_WHITELIST = [
@@ -92,6 +93,20 @@ ALLOWED_EXAMPLE_STDLIB = {
     "urllib.error",
     "urllib.parse",
     "urllib.request",
+}
+ALLOWED_AGENT_STDLIB = ALLOWED_EXAMPLE_STDLIB | {
+    "collections",
+    "copy",
+    "errno",
+    "hmac",
+    "html",
+    "math",
+    "secrets",
+    "stat",
+    "subprocess",
+    "xml",
+    "xml.etree",
+    "xml.etree.ElementTree",
 }
 
 EXPECTED_PATHS = {"/api/platforms", "/api/parse", "/api/resolve", "/api/stats", "/api/monitor/patrol"}
@@ -1454,11 +1469,16 @@ def validate_doc_json_blocks(
 
 
 def _check_stdlib_only_imports(
-    script_path: Path, allowed_internal: set[str], *, allow_package_relative: bool = False
+    script_path: Path,
+    allowed_internal: set[str],
+    *,
+    allow_package_relative: bool = False,
+    allowed_stdlib: set[str] | None = None,
 ) -> None:
     source = script_path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(script_path))
     stdlib_names = getattr(sys, "stdlib_module_names", None)
+    stdlib_allowlist = ALLOWED_EXAMPLE_STDLIB if allowed_stdlib is None else allowed_stdlib
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -1466,14 +1486,18 @@ def _check_stdlib_only_imports(
                 if alias.name in allowed_internal:
                     continue
                 top = alias.name.split(".")[0]
-                allowed = (top in stdlib_names) if stdlib_names is not None else (alias.name in ALLOWED_EXAMPLE_STDLIB)
-                require(allowed and alias.name in ALLOWED_EXAMPLE_STDLIB, f"Non-stdlib import in {script_path.name}: {alias.name}")
+                allowed = (top in stdlib_names) if stdlib_names is not None else (alias.name in stdlib_allowlist)
+                require(allowed and alias.name in stdlib_allowlist, f"Non-stdlib import in {script_path.name}: {alias.name}")
         elif isinstance(node, ast.ImportFrom):
+            names = [alias.name for alias in node.names]
+            require(
+                bool(names) and all(name != "*" for name in names),
+                f"Wildcard imports are forbidden in {script_path.name}",
+            )
             if allow_package_relative and node.level == 1:
                 if node.module is None:
-                    names = [alias.name for alias in node.names]
                     require(
-                        bool(names) and all(name in allowed_internal for name in names),
+                        all(name in allowed_internal for name in names),
                         f"Disallowed relative import in {script_path.name}: {names}",
                     )
                     continue
@@ -1487,28 +1511,43 @@ def _check_stdlib_only_imports(
             if mod in allowed_internal:
                 continue
             top = mod.split(".")[0]
-            allowed = (top in stdlib_names) if stdlib_names is not None else (mod in ALLOWED_EXAMPLE_STDLIB)
-            require(allowed and mod in ALLOWED_EXAMPLE_STDLIB, f"Non-stdlib from-import in {script_path.name}: {mod}")
+            allowed = (top in stdlib_names) if stdlib_names is not None else (mod in stdlib_allowlist)
+            require(allowed and mod in stdlib_allowlist, f"Non-stdlib from-import in {script_path.name}: {mod}")
 
 
 def check_python_scripts() -> None:
     require(BATCH_EXAMPLE_PATH.is_file(), f"Missing example script: {BATCH_EXAMPLE_PATH}")
+    require(AGENT_DIR_PATH.is_dir(), f"Missing agent directory: {AGENT_DIR_PATH}")
     for mod_name, mod_path in AGENT_SHARED_MODULES.items():
         require(mod_path.is_file(), f"Missing shared agent stdlib module {mod_name}: {mod_path}")
 
+    agent_runtime_modules = {p.stem: p for p in sorted(AGENT_DIR_PATH.glob("*.py"))}
+    require(
+        set(AGENT_SHARED_MODULES.keys()) <= set(agent_runtime_modules.keys()),
+        "Shared agent modules must be present under tools/dokitool-agent/",
+    )
+
     with tempfile.TemporaryDirectory(prefix="dokitool-openapi-pyc-") as tmp:
-        for script in (BATCH_EXAMPLE_PATH, *AGENT_SHARED_MODULES.values(), Path(__file__).resolve()):
+        for script in (BATCH_EXAMPLE_PATH, *agent_runtime_modules.values(), Path(__file__).resolve()):
             cfile = Path(tmp) / (script.stem + ".pyc")
             py_compile.compile(str(script), cfile=str(cfile), doraise=True)
 
     # Allow examples/agent_batch_download.py to reuse the repo's pure-stdlib agent
-    # transport modules, and verify those modules themselves remain 100% stdlib-only.
+    # transport modules, and verify EVERY runtime module under tools/dokitool-agent/*.py
+    # remains strictly stdlib-only with zero wildcard or out-of-package relative imports.
     _check_stdlib_only_imports(BATCH_EXAMPLE_PATH, allowed_internal=set(AGENT_SHARED_MODULES.keys()))
-    for mod_name, mod_path in AGENT_SHARED_MODULES.items():
+    all_agent_names = set(agent_runtime_modules.keys())
+    for mod_name, mod_path in agent_runtime_modules.items():
+        is_shared = mod_name in AGENT_SHARED_MODULES
         _check_stdlib_only_imports(
             mod_path,
-            allowed_internal=set(AGENT_SHARED_MODULES.keys()) - {mod_name},
+            allowed_internal=(
+                (set(AGENT_SHARED_MODULES.keys()) - {mod_name})
+                if is_shared
+                else (all_agent_names - {mod_name})
+            ),
             allow_package_relative=True,
+            allowed_stdlib=(ALLOWED_EXAMPLE_STDLIB if is_shared else ALLOWED_AGENT_STDLIB),
         )
 
 

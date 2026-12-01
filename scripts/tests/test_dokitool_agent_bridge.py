@@ -6,13 +6,16 @@ mutating global `sys.path` permanently or writing bytecode into `tools/`.
 """
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 AGENT_DIR = REPO_ROOT / "tools" / "dokitool-agent"
 AGENT_TESTS_DIR = AGENT_DIR / "tests"
+CHECK_OPENAPI_PATH = REPO_ROOT / "scripts" / "check-openapi.py"
 MIN_DISCOVERED_AGENT_TESTS = 19
 
 _LAST_LOAD_TESTS_AGENT_COUNT: int | None = None
@@ -81,6 +84,61 @@ class TestDokiToolAgentBridgeDiscovery(unittest.TestCase):
                     f"load_tests mounted {_LAST_LOAD_TESTS_AGENT_COUNT} agent tests "
                     f"(minimum required: {MIN_DISCOVERED_AGENT_TESTS})"
                 ),
+            )
+
+
+class TestAgentStdlibASTGate(unittest.TestCase):
+    """Controlled-failure tests for full-package stdlib-only AST enforcement in check-openapi.py."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        spec = importlib.util.spec_from_file_location("check_openapi_gate", CHECK_OPENAPI_PATH)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cls.mod = mod
+
+    def test_all_runtime_agent_modules_pass_stdlib_gate(self) -> None:
+        self.mod.check_python_scripts()
+
+    def test_rejects_wildcard_relative_higher_level_and_third_party_imports(self) -> None:
+        cases = (
+            ("wildcard_relative", "from .security import *\n", "Wildcard"),
+            ("wildcard_stdlib", "from os import *\n", "Wildcard"),
+            ("parent_relative", "from ..outside import foo\n", "Relative imports are forbidden"),
+            ("unknown_relative", "from .not_a_module import bar\n", "Disallowed relative"),
+            ("third_party", "import requests\n", "Non-stdlib import"),
+            ("third_party_from", "from httpx import Client\n", "Non-stdlib from-import"),
+        )
+        with tempfile.TemporaryDirectory(prefix="dokitool-ast-gate-") as tmp:
+            for name, code, expected_fragment in cases:
+                with self.subTest(case=name):
+                    p = Path(tmp) / f"{name}.py"
+                    p.write_text(code, encoding="utf-8")
+                    with self.assertRaises(ValueError) as ctx:
+                        self.mod._check_stdlib_only_imports(
+                            p,
+                            allowed_internal={"security", "http_transport"},
+                            allow_package_relative=True,
+                            allowed_stdlib=self.mod.ALLOWED_AGENT_STDLIB,
+                        )
+                    self.assertIn(expected_fragment, str(ctx.exception))
+
+    def test_allows_dual_mode_package_and_script_imports(self) -> None:
+        code = (
+            "if __package__:\n"
+            "    from .security import AGENT_VERSION\n"
+            "else:\n"
+            "    from security import AGENT_VERSION\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="dokitool-ast-ok-") as tmp:
+            p = Path(tmp) / "dual_mode.py"
+            p.write_text(code, encoding="utf-8")
+            self.mod._check_stdlib_only_imports(
+                p,
+                allowed_internal={"security"},
+                allow_package_relative=True,
+                allowed_stdlib=self.mod.ALLOWED_AGENT_STDLIB,
             )
 
 

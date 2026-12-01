@@ -14,7 +14,8 @@ Use this skill whenever an AI agent or automation script needs to inspect suppor
    - Passing `--token` or `-t` on the command line is rejected with exit code `2` so secrets never leak via process `argv`/`ps` or shell history.
    - Never print tokens, `Authorization` headers, or signed CDN query strings into logs, issues, or tool outputs.
 2. **Hosted MCP token guard**:
-   - Running `mcp` against the official public hosted origin (`https://snap.dokitool.com`) without `DOKITOOL_API_TOKEN` fails closed (`rc=2`) so automated MCP sessions do not crowd the shared anonymous human pool. Set `DOKITOOL_API_TOKEN`, point `--api-base` to a self-hosted instance, or explicitly pass `--allow-anonymous` for low-rate read-only testing.
+   - Running `mcp` against the official public hosted hostnames (`snap.dokitool.com` / `www.snap.dokitool.com`) without `DOKITOOL_API_TOKEN` fails closed (`rc=2`) so automated MCP sessions do not crowd the shared anonymous human pool. Set `DOKITOOL_API_TOKEN`, point `--api-base` to a self-hosted instance, or pass `--allow-anonymous` explicitly (custom reverse proxies are outside this hostname check, and `--allow-anonymous` remains subject to server-side anonymous rate limits without auto-throttling batch tools).
+   - MCP protocol scope: implements the handshake-based legacy `initialize` protocol family (`2024-11-05` through `2025-11-25`; stateless `2026-07-28` `server/discover` is not yet implemented and returns `-32601`).
 3. **Read-only by default**:
    - CLI `platforms`, `inspect`, `parse`, `triage`, and `subtitles` (without `--allow-write`) and MCP server `mcp` perform zero local file writes and zero subprocess executions.
    - Local file writing ALWAYS requires BOTH `--allow-write` and `--output-dir <dir>` (all writes are canonicalized and strictly jailed inside `--output-dir`; `..`, absolute paths, and symlinks are rejected).
@@ -28,15 +29,15 @@ Use this skill whenever an AI agent or automation script needs to inspect suppor
 ## Platform Notes
 
 - **Subtitles**: Uses Unified-v1 `data.attachments[role="subtitle"]` with `track_kind: "manual" | "auto"` (YouTube & `ytengine` public captions). Bilibili AI/CC subtitles require login cookies and are intentionally unsupported under the zero-Cookie rule.
-- **No-subtitle short videos**: Douyin, Xiaohongshu, Kuaishou, Weibo, and X typically lack public subtitle tracks. Use `inspect` / `dokitool_inspect_media` first to read `description` (note copy / caption / tweet text) and check `asr_audio_candidate` (`audio_variant` / `audio_attachment` / `smallest_progressive_video`) before deciding whether local ASR download is needed.
+- **No-subtitle short videos**: Douyin, Xiaohongshu, Kuaishou, Weibo, and X typically lack public subtitle tracks. Use `inspect` / `dokitool_inspect_media` first to read `description` (note copy / caption / tweet text) and check `asr_audio_candidate`: only candidates with `actionable_via_download_tool=true` (`source` = `audio_variant` or `smallest_progressive_video`, carrying `download_args`) can be passed directly to `dokitool_download_media`; standalone `audio_attachment` candidates are tagged `consumption_mode="discovery_only"` and must NOT be passed as `variant_id`.
 - **YouTube**: Standard web/extension flows use the browser YouTube Helper; on instances without `DOKITOOL_YTDLP_YOUTUBE_ENABLED`, `/api/parse` returns HTTP `503 SERVICE_NOT_CONFIGURED`.
 
 ## Recommended Agent Workflow
 
 1. Start with `dokitool_inspect_media` (or CLI `inspect`) instead of raw `parse` to get caption/description, publish time, duration, stats, subtitle availability, and `asr_audio_candidate` without raw signed CDN URLs or 500-item context bloat.
 2. If subtitles exist, call `dokitool_extract_subtitles` with `format="timestamped"` (and `start_sec`/`end_sec` or `offset_chars`/`max_chars` for long videos) so every claim has `[MM:SS]` timestamp provenance.
-3. For 2–10 links, call `dokitool_triage_urls` (or CLI `triage`) for a deduplicated comparison table with per-URL failure isolation and immediate HTTP `401` abort.
-4. Only invoke `dokitool_download_media` when opt-in write mode is explicitly enabled and a local file (e.g., `asr_audio_candidate` or requested video) is actually needed.
+3. For 2–10 links, call `dokitool_triage_urls` (or CLI `triage`, exit codes `0`=all ok, `4`=partial, `1`=all failed, `3`=auth error) for a deduplicated comparison table with per-URL failure isolation and HTTP `401` queue cancellation (in-flight requests up to `max_workers` may finish before failing closed).
+4. Only invoke `dokitool_download_media` when opt-in write mode is explicitly enabled and a local file (e.g., an `actionable_via_download_tool=true` `asr_audio_candidate` using its `download_args`, or a requested video variant) is actually needed.
 
 ## CLI Quick Reference
 

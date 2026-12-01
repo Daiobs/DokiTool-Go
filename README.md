@@ -123,13 +123,13 @@ python3 tools/dokitool-agent/dokitool_agent.py platforms
 export DOKITOOL_API_TOKEN='<your-token-from-secret-store>'
 python3 tools/dokitool-agent/dokitool_agent.py inspect 'https://www.douyin.com/video/EXAMPLE_ID' --format text
 
-# 3. 作为默认 100% 只读 Stdio MCP Server 接入 Claude Desktop / Cursor / Codex
+# 3. 作为默认 100% 只读 Stdio MCP Server 接入 Claude Desktop / Cursor / Codex（legacy initialize 2024-11-05..2025-11-25）
 #    （连接官方托管站 snap.dokitool.com 时默认要求配置 DOKITOOL_API_TOKEN 保护共享匿名池；
-#      自建实例或显式测试可指定 --api-base 或 --allow-anonymous）
+#      自建实例或显式测试可指定 --api-base 或 --allow-anonymous，后者仍受服务端匿名限流约束）
 python3 tools/dokitool-agent/dokitool_agent.py mcp
 
 # 4. 或以 PEP 517 零依赖包本地安装为独立命令 `dokitool-agent`
-pip install --no-deps ./tools/dokitool-agent && dokitool-agent --help
+pip install --no-deps ./tools/dokitool-agent && dokitool-agent --version
 ```
 
 更多子命令（`resolve`、`download`、`subtitles`、`--overwrite`、批量脚本）与 MCP 写操作显式开启参数见 [tools/dokitool-agent/README.md](tools/dokitool-agent/README.md) 与 [tools/dokitool-agent/SKILL.md](tools/dokitool-agent/SKILL.md)。

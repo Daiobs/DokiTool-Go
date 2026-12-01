@@ -1,5 +1,7 @@
 """Pure-stdlib JSON-RPC 2.0 stdio MCP server for dokitool-agent.
 
+Implements the handshake-based legacy MCP `initialize` protocol family (2024-11-05 through
+2025-11-25; stateless 2026-07-28 `server/discover` is not yet implemented and returns -32601).
 100% read-only by default. File writes and ffmpeg execution require explicit opt-in flags.
 Stdout emits strictly newline-delimited JSON-RPC 2.0 responses; diagnostics go to stderr.
 """
@@ -127,7 +129,7 @@ _READ_ONLY_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "dokitool_inspect_media",
-        "description": "Recommended first-step media perception digest (read-only): returns title, author, published_at, description/caption, tags, statistics, duration, subtitle/ASR-audio availability, and paginated items with zero raw signed CDN URLs.",
+        "description": "Recommended first-step media perception digest (read-only): returns bounded title, author, published_at, description/caption, tags, statistics, duration, subtitle catalog, honest asr_audio_candidate (with actionable_via_download_tool and download_variant vs discovery_only consumption_mode), and paginated items with zero raw signed CDN URLs.",
         "annotations": dict(_READ_ONLY_ANNOTATIONS),
         "inputSchema": {
             "type": "object",
@@ -187,7 +189,7 @@ _READ_ONLY_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "dokitool_triage_urls",
-        "description": f"Clean, deduplicate, and triage up to {MAX_TRIAGE_URLS_MCP} share URLs/texts with bounded concurrency, per-item failure isolation, and immediate HTTP 401 auth abort (read-only).",
+        "description": f"Clean, deduplicate, and triage up to {MAX_TRIAGE_URLS_MCP} share URLs/texts with bounded concurrency, per-item failure isolation, and HTTP 401 abort (stops dispatching remaining queued URLs and cancels pending tasks where possible; already in-flight requests up to max_workers may finish before failing closed) (read-only).",
         "annotations": dict(_READ_ONLY_ANNOTATIONS),
         "inputSchema": {
             "type": "object",
@@ -342,7 +344,7 @@ class DokiToolMCPServer:
             raise SecurityError(
                 "MCP server targeting the public hosted instance (snap.dokitool.com) requires "
                 "DOKITOOL_API_TOKEN (set env var, point --api-base to a self-hosted instance, "
-                "or pass --allow-anonymous for low-rate read-only testing)"
+                "or pass --allow-anonymous explicitly; anonymous access remains subject to server-side rate limits)"
             )
 
         self.client = client

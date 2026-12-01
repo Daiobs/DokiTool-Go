@@ -3,18 +3,25 @@ high-density media digest, ASR audio selection, windowed subtitles, and batch tr
 """
 from __future__ import annotations
 
+import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
 import io
 import json
 import math
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import threading
 import unittest
 from unittest import mock
 import urllib.parse
+import zipfile
 
 AGENT_DIR = Path(__file__).resolve().parents[1]
 if str(AGENT_DIR) not in sys.path:
@@ -191,6 +198,63 @@ class _IngestionMockHandler(BaseHTTPRequestHandler):
                 active = 299 if "p=300" in target else 1
                 self._send_json(200, _build_540p_bilibili_envelope(self.base_url, active_index=active))
                 return
+            if "dashonly" in target:
+                self._send_json(200, {
+                    "schema_version": "1.0",
+                    "code": "OK",
+                    "data": {
+                        "platform": "bilibili",
+                        "content_id": "BV1DASHONLY1",
+                        "title": "DASH-Only Split Course",
+                        "description": "Video-only and mux tracks with standalone audio attachment.",
+                        "source_url": "https://www.bilibili.com/video/BV1DASHONLY1",
+                        "default_item_id": "BV1DASHONLY1-p1",
+                        "items": [{
+                            "id": "BV1DASHONLY1-p1",
+                            "type": "video",
+                            "state": "ready",
+                            "duration_ms": 180_000,
+                            "default": {"variant_id": "dash-1080p", "url": f"{self.base_url}/cdn/v1080.m4s?sig=SECRET"},
+                            "variants": [
+                                {
+                                    "id": "dash-1080p",
+                                    "label": "1080p",
+                                    "state": "ready",
+                                    "metadata": {"width": 1920, "height": 1080, "has_audio": True, "extension": "mp4"},
+                                    "delivery": {
+                                        "kind": "mux",
+                                        "resources": [
+                                            {"id": "v", "role": "video", "delivery": {"kind": "file", "sources": [{"url": f"{self.base_url}/cdn/v1080.m4s?sig=SECRET"}]}},
+                                            {"id": "a", "role": "audio", "delivery": {"kind": "file", "sources": [{"url": f"{self.base_url}/cdn/a1080.m4s?sig=SECRET"}]}},
+                                        ],
+                                    },
+                                },
+                                {
+                                    "id": "video-only-720p",
+                                    "label": "720p silent",
+                                    "state": "ready",
+                                    "metadata": {"width": 1280, "height": 720, "has_audio": False, "extension": "mp4"},
+                                    "delivery": {
+                                        "kind": "file",
+                                        "sources": [{"url": f"{self.base_url}/cdn/v720.mp4?sig=SECRET"}],
+                                    },
+                                },
+                            ],
+                        }],
+                        "attachments": [{
+                            "id": "bilibili-audio-BV1DASHONLY1-p1",
+                            "role": "background_audio",
+                            "title": "原声音频 (M4A)",
+                            "resource": {
+                                "id": "res-audio",
+                                "role": "audio",
+                                "metadata": {"extension": "m4a", "audio_bitrate_bps": 64000},
+                                "delivery": {"kind": "file", "sources": [{"url": f"{self.base_url}/cdn/a_only.m4a?sig=SECRET"}]},
+                            },
+                        }],
+                    },
+                })
+                return
             if "longsub" in target:
                 self._send_json(200, {
                     "schema_version": "1.0",
@@ -287,6 +351,15 @@ class _IngestionMockHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        if parsed.path.startswith("/cdn/") and parsed.path.endswith((".m4a", ".mp4")):
+            body = b"\x00\x00\x00\x18ftypisom" + (b"MEDIA" * 64)
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mp4" if parsed.path.endswith(".m4a") else "video/mp4")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         self.send_response(404)
         self.end_headers()
 
@@ -375,6 +448,64 @@ class PackagingAndProtocolTests(unittest.TestCase):
         self.assertEqual(lines[0]["result"]["protocolVersion"], mcp_server.MCP_PROTOCOL_VERSION)
         self.assertEqual(lines[1]["result"], {})
 
+    def test_server_discover_returns_method_not_found_and_cli_version_flag(self) -> None:
+        client = api_client.DokiToolClient("http://127.0.0.1:19999")
+        srv = mcp_server.DokiToolMCPServer(client)
+        resp = srv.handle_request({"jsonrpc": "2.0", "id": 7, "method": "server/discover", "params": {}})
+        self.assertEqual(resp["error"]["code"], -32601)
+        self.assertIn("Method not found", resp["error"]["message"])
+
+        out_buf = io.StringIO()
+        with mock.patch("sys.stdout", out_buf):
+            rc = cli.main(["--version"])
+        self.assertEqual(rc, 0)
+        self.assertIn(f"dokitool-agent {security.AGENT_VERSION}", out_buf.getvalue())
+
+    def test_clean_room_wheel_and_sdist_contents_when_setuptools_available(self) -> None:
+        if importlib.util.find_spec("setuptools.build_meta") is None:
+            self.skipTest("setuptools.build_meta not installed in this Python interpreter")
+        import setuptools  # type: ignore[import-not-found]
+        from setuptools import build_meta  # type: ignore[import-not-found]
+
+        major = int(str(getattr(setuptools, "__version__", "0")).split(".", 1)[0] or 0)
+        if major < 64:
+            self.skipTest(f"pyproject.toml requires setuptools>=64 (found {getattr(setuptools, '__version__', '?')})")
+
+        with tempfile.TemporaryDirectory(prefix="dokitool-agent-pkg-") as tmp:
+            tmp_path = Path(tmp)
+            src_copy = tmp_path / "src"
+            dist_dir = tmp_path / "dist"
+            dist_dir.mkdir()
+            shutil.copytree(
+                AGENT_DIR,
+                src_copy,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "build", "*.egg-info"),
+            )
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(src_copy)
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    whl_name = build_meta.build_wheel(str(dist_dir))
+                    sdist_name = build_meta.build_sdist(str(dist_dir))
+            finally:
+                os.chdir(old_cwd)
+
+            with zipfile.ZipFile(dist_dir / whl_name) as zf:
+                names = set(zf.namelist())
+                self.assertIn("dokitool_agent/__init__.py", names)
+                self.assertIn("dokitool_agent/__main__.py", names)
+                self.assertIn("dokitool_agent/SKILL.md", names)
+                self.assertFalse(any("tests/" in n for n in names), f"tests leaked into wheel: {names}")
+                meta_name = next(n for n in names if n.endswith(".dist-info/METADATA"))
+                meta_text = zf.read(meta_name).decode("utf-8")
+                self.assertNotIn("Requires-Dist:", meta_text)
+
+            with tarfile.open(dist_dir / sdist_name, "r:gz") as tf:
+                sdist_names = set(tf.getnames())
+                self.assertTrue(any(n.endswith("/pyproject.toml") for n in sdist_names))
+                self.assertTrue(any(n.endswith("/SKILL.md") for n in sdist_names))
+                self.assertTrue(any(n.endswith("/README.md") for n in sdist_names))
+
 
 class MediaIngestionLayerTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -421,10 +552,16 @@ class MediaIngestionLayerTests(unittest.TestCase):
 
         # Active item #300 outside page 0..20 is surfaced explicitly in focused_item
         self.assertEqual(digest["focused_item"]["id"], "BV14J4114768-p300")
-        # Item-scoped audio attachment matches p300 and skips p999
+        # Progressive audible variant is prioritized as directly downloadable; item-scoped
+        # audio attachment p300 is preserved as discovery_only metadata (skipping p999).
         asr = digest["focused_item"]["asr_audio_candidate"]
-        self.assertEqual(asr["source"], "audio_attachment")
-        self.assertEqual(asr["attachment_id"], "bilibili-audio-p300")
+        self.assertEqual(asr["source"], "smallest_progressive_video")
+        self.assertTrue(asr["actionable_via_download_tool"])
+        self.assertEqual(asr["consumption_mode"], "download_variant")
+        self.assertEqual(asr["download_args"], {"item_id": "BV14J4114768-p300", "variant_id": "prog-720p"})
+        self.assertEqual(asr["related_audio_attachment"]["attachment_id"], "bilibili-audio-p300")
+        self.assertEqual(asr["related_audio_attachment"]["consumption_mode"], "discovery_only")
+        self.assertFalse(asr["related_audio_attachment"]["actionable_via_download_tool"])
 
         # Zero signed CDN URLs leaked into digest
         serialized = json.dumps(digest, ensure_ascii=False)
@@ -442,6 +579,12 @@ class MediaIngestionLayerTests(unittest.TestCase):
         sc_yt = resp_yt["result"]["structuredContent"]
         self.assertEqual(sc_yt["items"][0]["asr_audio_candidate"]["source"], "audio_variant")
         self.assertEqual(sc_yt["items"][0]["asr_audio_candidate"]["variant_id"], "a-orig-64k")
+        self.assertTrue(sc_yt["items"][0]["asr_audio_candidate"]["actionable_via_download_tool"])
+        self.assertEqual(sc_yt["items"][0]["asr_audio_candidate"]["consumption_mode"], "download_variant")
+        self.assertEqual(
+            sc_yt["items"][0]["asr_audio_candidate"]["download_args"],
+            {"item_id": "v1", "variant_id": "a-orig-64k"},
+        )
         self.assertNotIn("SECRET", json.dumps(sc_yt))
 
         # 2. Xiaohongshu 9-image album preserves full note caption, zero signed URLs, no bogus ASR audio
@@ -455,6 +598,83 @@ class MediaIngestionLayerTests(unittest.TestCase):
         self.assertEqual(sc_xhs["media_overview"]["types"], {"image": 9})
         self.assertNotIn("asr_audio_candidate", sc_xhs["items"][0])
         self.assertNotIn("IMG_SECRET", json.dumps(sc_xhs))
+
+    def test_asr_candidate_actionability_matches_real_download_tool_for_all_three_sources(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dokitool-r2-asr-") as tmp:
+            out_dir = Path(tmp)
+            srv = mcp_server.DokiToolMCPServer(
+                self.client,
+                allow_write=True,
+                output_dir=out_dir,
+                fetcher=self.local_fetcher,
+            )
+
+            # 1. audio_variant -> actionable_via_download_tool=True and actually downloadable via download_args
+            insp_yt = srv.handle_request({
+                "jsonrpc": "2.0", "id": 101, "method": "tools/call",
+                "params": {"name": "dokitool_inspect_media", "arguments": {"url": "https://www.youtube.com/watch?v=longsub"}},
+            })
+            asr_yt = insp_yt["result"]["structuredContent"]["items"][0]["asr_audio_candidate"]
+            self.assertEqual(asr_yt["source"], "audio_variant")
+            self.assertTrue(asr_yt["actionable_via_download_tool"])
+            dl_yt = srv.handle_request({
+                "jsonrpc": "2.0", "id": 102, "method": "tools/call",
+                "params": {
+                    "name": "dokitool_download_media",
+                    "arguments": {"url": "https://www.youtube.com/watch?v=longsub", **asr_yt["download_args"]},
+                },
+            })
+            self.assertFalse(dl_yt["result"]["isError"], msg=dl_yt)
+            self.assertTrue(dl_yt["result"]["structuredContent"]["files"])
+
+            # 2. smallest_progressive_video -> actionable_via_download_tool=True and downloadable via download_args
+            insp_bili = srv.handle_request({
+                "jsonrpc": "2.0", "id": 103, "method": "tools/call",
+                "params": {"name": "dokitool_inspect_media", "arguments": {"url": "https://www.bilibili.com/video/bilibili540?p=300"}},
+            })
+            sc_bili = insp_bili["result"]["structuredContent"]
+            asr_bili = sc_bili["focused_item"]["asr_audio_candidate"]
+            self.assertEqual(asr_bili["source"], "smallest_progressive_video")
+            self.assertTrue(asr_bili["actionable_via_download_tool"])
+            self.assertTrue(any("prog-720p" in step for step in sc_bili.get("next_actions", [])))
+            dl_bili = srv.handle_request({
+                "jsonrpc": "2.0", "id": 104, "method": "tools/call",
+                "params": {
+                    "name": "dokitool_download_media",
+                    "arguments": {"url": "https://www.bilibili.com/video/bilibili540?p=300", **asr_bili["download_args"]},
+                },
+            })
+            self.assertFalse(dl_bili["result"]["isError"], msg=dl_bili)
+            self.assertTrue(dl_bili["result"]["structuredContent"]["files"])
+
+            # 3. audio_attachment (DASH-only, no progressive audible variant) -> strictly discovery_only;
+            #    next_actions MUST NOT promise direct download, and passing attachment_id as variant_id fails closed.
+            insp_dash = srv.handle_request({
+                "jsonrpc": "2.0", "id": 105, "method": "tools/call",
+                "params": {"name": "dokitool_inspect_media", "arguments": {"url": "https://www.bilibili.com/video/dashonly"}},
+            })
+            sc_dash = insp_dash["result"]["structuredContent"]
+            asr_dash = sc_dash["items"][0]["asr_audio_candidate"]
+            self.assertEqual(asr_dash["source"], "audio_attachment")
+            self.assertEqual(asr_dash["attachment_id"], "bilibili-audio-BV1DASHONLY1-p1")
+            self.assertFalse(asr_dash["actionable_via_download_tool"])
+            self.assertEqual(asr_dash["consumption_mode"], "discovery_only")
+            self.assertNotIn("download_args", asr_dash)
+            next_text = " ".join(sc_dash.get("next_actions") or [])
+            self.assertIn("discovery_only", next_text)
+            self.assertIn("not directly downloadable", next_text)
+
+            bad_dl = srv.handle_request({
+                "jsonrpc": "2.0", "id": 106, "method": "tools/call",
+                "params": {
+                    "name": "dokitool_download_media",
+                    "arguments": {
+                        "url": "https://www.bilibili.com/video/dashonly",
+                        "variant_id": asr_dash["attachment_id"],
+                    },
+                },
+            })
+            self.assertTrue(bad_dl["result"]["isError"])
 
     def test_long_subtitle_windowing_anchors_pagination_and_fail_closed_validation(self) -> None:
         srv = mcp_server.DokiToolMCPServer(self.client, fetcher=self.local_fetcher)
@@ -552,6 +772,7 @@ class MediaIngestionLayerTests(unittest.TestCase):
         })
         self.assertFalse(resp["result"]["isError"])
         sc = resp["result"]["structuredContent"]
+        self.assertEqual(sc["status"], "partial")
         self.assertEqual(sc["submitted_count"], 4)
         self.assertEqual(sc["unique_count"], 3)
         self.assertEqual(sc["duplicate_count"], 1)
@@ -560,6 +781,7 @@ class MediaIngestionLayerTests(unittest.TestCase):
         self.assertEqual([r["status"] for r in sc["results"]], ["ok", "error", "ok"])
         self.assertEqual(sc["results"][1]["error"]["code"], "CONTENT_UNAVAILABLE")
         self.assertEqual(sc["results"][2]["asr_audio_source"], "audio_variant")
+        self.assertTrue(sc["results"][2]["asr_audio_actionable"])
 
         # 2. HTTP 401 MUST immediately abort remaining URLs (never loop into 429)
         self.handler_cls.parse_calls.clear()
@@ -599,12 +821,101 @@ class MediaIngestionLayerTests(unittest.TestCase):
             api_client.triage_media_urls(self.client, ["https://example.com/" + ("x" * 9000)], max_urls=10)
         with mock.patch.object(self.client, "parse", return_value={"code": "OK", "data": None}):
             malformed_report = api_client.triage_media_urls(self.client, ["https://example.com/malformed"])
+        self.assertEqual(malformed_report["status"], "error")
         self.assertEqual(malformed_report["ok_count"], 0)
         self.assertEqual(malformed_report["error_count"], 1)
         self.assertEqual(malformed_report["results"][0]["status"], "error")
         self.assertEqual(malformed_report["results"][0]["error"]["code"], "INVALID_RESPONSE")
 
-    def test_cli_inspect_and_triage_text_output(self) -> None:
+    def test_concurrent_triage_401_bounds_inflight_and_cancels_queued_urls(self) -> None:
+        # Deterministic concurrency tests for max_workers=2 and max_workers=3 (R2-05):
+        # all initial workers enter in-flight together via a barrier; worker #0 raises HTTP 401
+        # while sibling in-flight worker(s) return 200 OK; queued URLs MUST NOT be dispatched and
+        # the batch MUST still fail closed with DokiToolAuthError (never misreported as partial ok).
+        for workers in (2, 3):
+            with self.subTest(max_workers=workers):
+                barrier = threading.Barrier(workers, timeout=3.0)
+                lock = threading.Lock()
+                active = 0
+                peak_active = 0
+                dispatched: list[str] = []
+
+                def _controlled_parse(url: str, *, platform: str | None = None, debug: bool = False) -> dict:
+                    nonlocal active, peak_active
+                    del platform, debug
+                    with lock:
+                        active += 1
+                        if active > peak_active:
+                            peak_active = active
+                        dispatched.append(url)
+                    try:
+                        # Synchronize the first `workers` requests in flight simultaneously.
+                        try:
+                            barrier.wait()
+                        except threading.BrokenBarrierError:
+                            pass
+                        if url.endswith("/u0"):
+                            raise api_client.DokiToolAuthError(401, "INVALID_INPUT", "Invalid Bearer token")
+                        return {
+                            "schema_version": "1.0",
+                            "code": "OK",
+                            "data": {"platform": "x", "content_id": url.rsplit("/", 1)[-1], "title": "OK", "items": []},
+                        }
+                    finally:
+                        with lock:
+                            active -= 1
+
+                urls = [f"https://example.com/u{i}" for i in range(8)]
+                with mock.patch.object(self.client, "parse", side_effect=_controlled_parse):
+                    with self.assertRaises(api_client.DokiToolAuthError):
+                        api_client.triage_media_urls(self.client, urls, max_workers=workers, max_urls=10)
+
+                self.assertLessEqual(peak_active, workers)
+                self.assertLessEqual(
+                    len(dispatched),
+                    workers,
+                    f"Queued URLs must not run after 401 abort (workers={workers}, dispatched={dispatched})",
+                )
+                self.assertIn("https://example.com/u0", dispatched)
+
+    def test_digest_caps_adversarial_oversized_fields_and_redacts_item_errors(self) -> None:
+        secret_tok = "SUPER_SECRET_TOKEN_1234567890"
+        hostile_env = {
+            "schema_version": "1.0",
+            "code": "OK",
+            "warnings": [{"code": "W" * 200, "message": ("warn " + secret_tok + " ") * 5000}],
+            "data": {
+                "platform": "x",
+                "content_id": "id-" + ("9" * 500),
+                "title": ("T" * 100_000) + secret_tok,
+                "author": {"id": "a" * 50_000, "name": ("N" * 50_000) + secret_tok},
+                "source_url": "https://example.com/p/" + ("s" * 10_000),
+                "description": "D" * 100_000,
+                "tags": [("tag-" + ("x" * 50_000)) for _ in range(30)],
+                "items": [{
+                    "id": "item-1",
+                    "type": "video",
+                    "state": "error",
+                    "title": ("I" * 50_000) + secret_tok,
+                    "variants": [],
+                    "error": {
+                        "code": "UPSTREAM_FAILED",
+                        "message": f"failed with Bearer {secret_tok} https://cdn.example.com/v.mp4?sig=TOPSECRET " + ("E" * 50_000),
+                        "retryable": False,
+                    },
+                }],
+            },
+        }
+        digest = api_client.build_media_digest(hostile_env, extra_secrets=(secret_tok,))
+        serialized = json.dumps(digest, ensure_ascii=False)
+        self.assertLess(len(serialized.encode("utf-8")), 8_192, "Adversarial oversized fields must stay tightly bounded")
+        self.assertNotIn(secret_tok, serialized)
+        self.assertNotIn("TOPSECRET", serialized)
+        self.assertLessEqual(len(digest["title"]), api_client.MAX_DIGEST_TITLE_CHARS)
+        self.assertLessEqual(len(digest["author"]["name"]), api_client.MAX_DIGEST_AUTHOR_CHARS)
+        self.assertLessEqual(len(digest["items"][0]["error"]["message"]), api_client.MAX_DIGEST_ERROR_MSG_CHARS)
+
+    def test_cli_inspect_and_triage_text_output_and_exit_codes(self) -> None:
         out_buf = io.StringIO()
         with mock.patch.object(cli, "DokiToolClient", return_value=self.client):
             with mock.patch("sys.stdout", out_buf):
@@ -615,6 +926,19 @@ class MediaIngestionLayerTests(unittest.TestCase):
         self.assertIn("published_at: 2019-12-21T15:48:07Z", text)
         self.assertIn("more items available", text)
 
+        # All-OK triage -> exit code 0, status=ok
+        out_ok = io.StringIO()
+        with mock.patch.object(cli, "DokiToolClient", return_value=self.client):
+            with mock.patch("sys.stdout", out_ok):
+                rc_ok = cli.main([
+                    "triage",
+                    "https://www.xiaohongshu.com/explore/xhs999",
+                    "--format", "text",
+                ])
+        self.assertEqual(rc_ok, 0)
+        self.assertIn("status=ok", out_ok.getvalue())
+
+        # Partial triage (1 ok, 1 error) -> distinct exit code 4, status=partial
         out_triage = io.StringIO()
         with mock.patch.object(cli, "DokiToolClient", return_value=self.client):
             with mock.patch("sys.stdout", out_triage):
@@ -624,9 +948,25 @@ class MediaIngestionLayerTests(unittest.TestCase):
                     "https://example.com/missing404",
                     "--format", "text",
                 ])
-        self.assertEqual(rc2, 0)
+        self.assertEqual(rc2, 4)
+        self.assertIn("status=partial", out_triage.getvalue())
         self.assertIn("OK  xiaohongshu", out_triage.getvalue())
         self.assertIn("ERR CONTENT_UNAVAILABLE", out_triage.getvalue())
+
+        # All-failed triage -> exit code 1, status=error
+        out_fail = io.StringIO()
+        with mock.patch.object(cli, "DokiToolClient", return_value=self.client):
+            with mock.patch("sys.stdout", out_fail):
+                rc_fail = cli.main(["triage", "https://example.com/missing404", "--format", "text"])
+        self.assertEqual(rc_fail, 1)
+        self.assertIn("status=error", out_fail.getvalue())
+
+        # Auth-failed triage -> exit code 3
+        err_auth = io.StringIO()
+        with mock.patch.object(cli, "DokiToolClient", return_value=self.client):
+            with mock.patch("sys.stderr", err_auth):
+                rc_auth = cli.main(["triage", "https://example.com/auth401", "--workers", "1"])
+        self.assertEqual(rc_auth, 3)
 
 
 if __name__ == "__main__":

@@ -37,6 +37,7 @@ if __package__:
     from .hls_downloader import VALID_HLS_ENGINES
     from .mcp_server import DokiToolMCPServer
     from .security import (
+        AGENT_VERSION,
         DEFAULT_API_BASE,
         MAX_SUBTITLE_BYTES,
         SecurityError,
@@ -68,6 +69,7 @@ else:
     from hls_downloader import VALID_HLS_ENGINES
     from mcp_server import DokiToolMCPServer
     from security import (
+        AGENT_VERSION,
         DEFAULT_API_BASE,
         MAX_SUBTITLE_BYTES,
         SecurityError,
@@ -117,6 +119,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Zero-dependency DokiTool Agent CLI & default read-only stdio MCP server.",
         allow_abbrev=False,
     )
+    parser.add_argument("--version", action="version", version=f"dokitool-agent {AGENT_VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_plat = sub.add_parser("platforms", help="List enabled platforms on the DokiTool instance", allow_abbrev=False)
@@ -141,7 +144,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_parse.add_argument("--item-limit", type=int, default=None, help="Optional max items returned")
     p_parse.add_argument("--raw", action="store_true", help="Include raw Unified-v1 JSON envelope")
 
-    p_triage = sub.add_parser("triage", help=f"Clean, deduplicate, and triage up to {MAX_TRIAGE_URLS_CLI} share URLs/texts", allow_abbrev=False)
+    p_triage = sub.add_parser(
+        "triage",
+        help=(
+            f"Clean, deduplicate, and triage up to {MAX_TRIAGE_URLS_CLI} share URLs/texts "
+            "(exit codes: 0=all ok, 4=partial, 1=all failed, 3=auth error)"
+        ),
+        allow_abbrev=False,
+    )
     _add_shared_args(p_triage)
     p_triage.add_argument("urls", nargs="+", help=f"1..{MAX_TRIAGE_URLS_CLI} share URLs or share-text strings")
     p_triage.add_argument("--platform", help="Optional explicit platform ID applied to all URLs")
@@ -211,7 +221,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument(
         "--allow-anonymous",
         action="store_true",
-        help="Explicit opt-in to run MCP without DOKITOOL_API_TOKEN against the public hosted snap.dokitool.com anonymous pool",
+        help=(
+            "Explicit opt-in to run MCP without DOKITOOL_API_TOKEN against snap.dokitool.com "
+            "(remains subject to server-side anonymous rate limits; does not auto-throttle batch calls)"
+        ),
     )
     return parser
 
@@ -456,7 +469,10 @@ def _render_inspect_text(digest: dict[str, Any]) -> str:
             parts.append("res=" + ",".join(f"{h}p" for h in item["resolutions"][:4]))
         asr = item.get("asr_audio_candidate")
         if isinstance(asr, dict) and asr.get("source"):
-            parts.append(f"asr={asr['source']}")
+            asr_tag = asr["source"]
+            if asr.get("actionable_via_download_tool") is False:
+                asr_tag += ":discovery_only"
+            parts.append(f"asr={asr_tag}")
         title_part = f" {item['title']}" if item.get("title") else ""
         lines.append(f"- {item.get('id')} [{' | '.join(parts)}]{title_part}")
     pag = digest.get("item_pagination") or {}
@@ -466,8 +482,9 @@ def _render_inspect_text(digest: dict[str, Any]) -> str:
 
 
 def _render_triage_text(report: dict[str, Any]) -> str:
+    status_tag = report.get("status") or ("ok" if report.get("error_count", 0) == 0 else "partial")
     lines = [
-        f"triage: unique={report.get('unique_count', 0)} ok={report.get('ok_count', 0)} "
+        f"triage: status={status_tag} unique={report.get('unique_count', 0)} ok={report.get('ok_count', 0)} "
         f"error={report.get('error_count', 0)} duplicates={report.get('duplicate_count', 0)}"
     ]
     for row in report.get("results") or []:
@@ -548,7 +565,11 @@ def _cmd_triage(client: DokiToolClient, args: argparse.Namespace) -> int:
         extra_secrets=client._extra_secrets(),
     )
     _emit_output(report, args.format, _render_triage_text)
-    return 0 if report["ok_count"] > 0 else 1
+    if report["ok_count"] > 0 and report["error_count"] == 0:
+        return 0
+    if report["ok_count"] > 0:
+        return 4
+    return 1
 
 
 def _cmd_subtitles(client: DokiToolClient, args: argparse.Namespace) -> int:
@@ -882,7 +903,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "security error: MCP server targeting hosted https://snap.dokitool.com requires "
                     "DOKITOOL_API_TOKEN in the environment to protect the shared anonymous human pool.\n"
                     "hint: Set DOKITOOL_API_TOKEN, point --api-base to a self-hosted instance, or pass "
-                    "--allow-anonymous for explicit low-rate read-only testing.\n"
+                    "--allow-anonymous explicitly (subject to server-side anonymous rate limits).\n"
                 )
                 return 2
             server = DokiToolMCPServer(

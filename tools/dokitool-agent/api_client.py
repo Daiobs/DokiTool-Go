@@ -1067,7 +1067,34 @@ def _extract_statistics(data: dict[str, Any]) -> dict[str, int] | None:
     return out or None
 
 
-def _extract_tags(data: dict[str, Any], *, max_tags: int = 20, extra_secrets: Sequence[str] = ()) -> list[str] | None:
+def _clip_text(value: Any, max_chars: int) -> str:
+    text = str(value or "").strip()
+    if not text or max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 3:
+        return text[:max_chars]
+    return text[: max_chars - 3].rstrip() + "..."
+
+
+MAX_DIGEST_TITLE_CHARS = 300
+MAX_DIGEST_AUTHOR_CHARS = 120
+MAX_DIGEST_SOURCE_URL_CHARS = 512
+MAX_DIGEST_TAG_CHARS = 80
+MAX_DIGEST_ITEM_TITLE_CHARS = 240
+MAX_DIGEST_ERROR_MSG_CHARS = 400
+MAX_DIGEST_WARNING_MSG_CHARS = 300
+MAX_DIGEST_ATTACH_TITLE_CHARS = 120
+
+
+def _extract_tags(
+    data: dict[str, Any],
+    *,
+    max_tags: int = 20,
+    max_tag_chars: int = MAX_DIGEST_TAG_CHARS,
+    extra_secrets: Sequence[str] = (),
+) -> list[str] | None:
     raw = data.get("tags")
     if not isinstance(raw, list):
         return None
@@ -1076,7 +1103,7 @@ def _extract_tags(data: dict[str, Any], *, max_tags: int = 20, extra_secrets: Se
     for item in raw:
         if not isinstance(item, str):
             continue
-        cleaned = _redact_secrets_only(item.strip(), extra_secrets=extra_secrets)
+        cleaned = _clip_text(_redact_secrets_only(item.strip(), extra_secrets=extra_secrets), max_tag_chars)
         if not cleaned or cleaned in seen:
             continue
         seen.add(cleaned)
@@ -1132,19 +1159,60 @@ def _attachment_matches_item(att_id: str, item_id: str) -> bool:
     return True
 
 
+def _best_direct_audio_attachment(
+    item_id: str,
+    audio_attachments: list[dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    direct_atts = [
+        att for att in (audio_attachments or [])
+        if isinstance(att, dict)
+        and att.get("has_direct_url") is True
+        and _attachment_matches_item(str(att.get("id") or ""), item_id)
+    ]
+    if not direct_atts:
+        return None
+
+    def _att_key(att: dict[str, Any]) -> tuple[int, int]:
+        role_pen = 0 if att.get("role") == "audio" else 1
+        br = int(att.get("bitrate_bps") or 10**9)
+        return (role_pen, br)
+
+    return min(direct_atts, key=_att_key)
+
+
+def _download_args_for_variant(item_id: str, variant_id: Any) -> dict[str, str]:
+    args: dict[str, str] = {"variant_id": str(variant_id)}
+    if item_id:
+        args["item_id"] = item_id
+    return args
+
+
 def select_asr_audio_candidate(
     item: dict[str, Any],
     summarized_variants: list[dict[str, Any]],
     audio_attachments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Select the lightest honest audio source for downstream local ASR/Whisper transcription."""
+    """Select an honest audio candidate for downstream local ASR/Whisper transcription.
+
+    Prioritizes streams that are directly downloadable via `dokitool_download_media` /
+    `dokitool-agent download` (`actionable_via_download_tool=True`, `consumption_mode="download_variant"`):
+      1. `audio_variant` (smallest main/neutral direct audio-only variant)
+      2. `smallest_progressive_video` (smallest direct audible file/hls video variant)
+    Falls back to `audio_attachment` strictly as `discovery_only` (`actionable_via_download_tool=False`)
+    when no directly downloadable variant is available, because `dokitool_download_media` accepts
+    `variant_id` only and never downloads standalone attachments by `attachment_id`.
+    """
     if item.get("state") == "deferred":
         return {
             "source": "none",
+            "consumption_mode": "none",
+            "actionable_via_download_tool": False,
             "requires_ffmpeg": False,
             "note": "Item is deferred; resolve item_id first to inspect audio streams.",
         }
     ready = [v for v in summarized_variants if v.get("state", "ready") != "deferred"]
+    item_id = str(item.get("id") or "").strip()
+    best_att = _best_direct_audio_attachment(item_id, audio_attachments)
 
     # 1. Prefer smallest direct-downloadable audio-only variant (prefer main/neutral over dubbed alternate).
     audio_variants = [
@@ -1165,11 +1233,14 @@ def select_asr_audio_candidate(
         best_av = min(audio_variants, key=_audio_var_key)
         out: dict[str, Any] = {
             "source": "audio_variant",
+            "consumption_mode": "download_variant",
+            "actionable_via_download_tool": True,
             "variant_id": best_av.get("id"),
+            "download_args": _download_args_for_variant(item_id, best_av.get("id")),
             "label": best_av.get("label"),
             "extension": best_av.get("extension") or "",
             "requires_ffmpeg": False,
-            "note": "Direct audio-only stream selected for minimal bandwidth ASR/Whisper input.",
+            "note": "Direct audio-only variant selected for minimal-bandwidth ASR/Whisper download via dokitool_download_media.",
         }
         if best_av.get("audio_language"):
             out["language"] = best_av["audio_language"]
@@ -1183,42 +1254,8 @@ def select_asr_audio_candidate(
             out["bitrate_bps"] = br
         return out
 
-    # 2. Check direct audio / background_audio attachments scoped to this item.
-    item_id = str(item.get("id") or "").strip()
-    direct_atts = [
-        att for att in (audio_attachments or [])
-        if isinstance(att, dict)
-        and att.get("has_direct_url") is True
-        and _attachment_matches_item(str(att.get("id") or ""), item_id)
-    ]
-    if direct_atts:
-        def _att_key(att: dict[str, Any]) -> tuple[int, int]:
-            role_pen = 0 if att.get("role") == "audio" else 1
-            br = int(att.get("bitrate_bps") or 10**9)
-            return (role_pen, br)
-
-        best_att = min(direct_atts, key=_att_key)
-        role_name = str(best_att.get("role") or "audio")
-        note = (
-            "Direct audio attachment available."
-            if role_name == "audio"
-            else "Direct background_audio attachment available (may be music/BGM or full soundtrack depending on platform)."
-        )
-        out = {
-            "source": "audio_attachment",
-            "attachment_id": best_att.get("id"),
-            "attachment_role": role_name,
-            "format": best_att.get("format") or "",
-            "requires_ffmpeg": False,
-            "note": note,
-        }
-        if best_att.get("language"):
-            out["language"] = best_att["language"]
-        if isinstance(best_att.get("bitrate_bps"), int) and best_att["bitrate_bps"] > 0:
-            out["bitrate_bps"] = best_att["bitrate_bps"]
-        return out
-
-    # 3. Fallback to smallest direct-downloadable progressive audible video stream.
+    # 2. Next prefer smallest direct-downloadable audible progressive/HLS video variant so the
+    #    returned candidate is directly executable via `dokitool_download_media(variant_id=...)`.
     audible_videos = [
         v for v in ready
         if not v.get("is_audio_only")
@@ -1239,20 +1276,62 @@ def select_asr_audio_candidate(
         best_v = min(audible_videos, key=_vid_key)
         out = {
             "source": "smallest_progressive_video",
+            "consumption_mode": "download_variant",
+            "actionable_via_download_tool": True,
             "variant_id": best_v.get("id"),
+            "download_args": _download_args_for_variant(item_id, best_v.get("id")),
             "label": best_v.get("label"),
             "extension": best_v.get("extension") or "",
             "requires_ffmpeg": False,
-            "note": "No audio-only track available; smallest audible video selected for local audio extraction/ASR.",
+            "note": "No directly downloadable audio-only variant; smallest audible video variant selected for local audio extraction/ASR via dokitool_download_media.",
         }
         if isinstance(best_v.get("height"), int) and best_v["height"] > 0:
             out["height"] = best_v["height"]
         if isinstance(best_v.get("size_bytes"), int) and best_v["size_bytes"] > 0:
             out["size_bytes"] = best_v["size_bytes"]
+        if best_att is not None:
+            out["related_audio_attachment"] = {
+                "attachment_id": best_att.get("id"),
+                "role": str(best_att.get("role") or "audio"),
+                "format": best_att.get("format") or "",
+                "consumption_mode": "discovery_only",
+                "actionable_via_download_tool": False,
+            }
+        return out
+
+    # 3. Surface item-scoped direct audio / background_audio attachments strictly as discovery_only
+    #    when no directly downloadable audio-bearing variant exists (e.g. DASH-only streams).
+    if best_att is not None:
+        role_name = str(best_att.get("role") or "audio")
+        bgm_hint = (
+            " (may be music/BGM or full soundtrack depending on platform)"
+            if role_name != "audio"
+            else ""
+        )
+        out = {
+            "source": "audio_attachment",
+            "consumption_mode": "discovery_only",
+            "actionable_via_download_tool": False,
+            "attachment_id": best_att.get("id"),
+            "attachment_role": role_name,
+            "format": best_att.get("format") or "",
+            "requires_ffmpeg": False,
+            "note": (
+                f"Direct {role_name} attachment discovered in Unified-v1 metadata{bgm_hint}, "
+                "but dokitool_download_media accepts variant_id only (discovery_only; "
+                "not directly downloadable via dokitool_download_media)."
+            ),
+        }
+        if best_att.get("language"):
+            out["language"] = best_att["language"]
+        if isinstance(best_att.get("bitrate_bps"), int) and best_att["bitrate_bps"] > 0:
+            out["bitrate_bps"] = best_att["bitrate_bps"]
         return out
 
     return {
         "source": "none",
+        "consumption_mode": "none",
+        "actionable_via_download_tool": False,
         "requires_ffmpeg": False,
         "note": "No direct-downloadable audio-bearing stream available for this item.",
     }
@@ -1478,10 +1557,15 @@ def _compact_digest_item(
     *,
     attachments: list[Any],
     audio_attachments: list[dict[str, Any]],
+    extra_secrets: Sequence[str] = (),
 ) -> dict[str, Any]:
     state = str(item.get("state") or "ready")
     variants = item.get("variants") if isinstance(item.get("variants"), list) else []
     dur_ms = _infer_item_duration_ms(item, variants)
+    clean_item_title = _clip_text(
+        _redact_secrets_only(str(item.get("title") or ""), extra_secrets=extra_secrets),
+        MAX_DIGEST_ITEM_TITLE_CHARS,
+    )
 
     if state == "deferred":
         entry: dict[str, Any] = {
@@ -1489,8 +1573,8 @@ def _compact_digest_item(
             "type": item.get("type"),
             "state": "deferred",
         }
-        if item.get("title"):
-            entry["title"] = item["title"]
+        if clean_item_title:
+            entry["title"] = clean_item_title
         if dur_ms is not None:
             entry["duration_ms"] = dur_ms
         return entry
@@ -1510,7 +1594,7 @@ def _compact_digest_item(
         cap = v.get("agent_download") if isinstance(v.get("agent_download"), dict) else {}
         brief: dict[str, Any] = {
             "variant_id": v.get("id"),
-            "label": v.get("label"),
+            "label": _clip_text(v.get("label"), 80) or None,
             "delivery_kind": v.get("delivery_kind"),
             "agent_mode": cap.get("mode"),
         }
@@ -1538,8 +1622,8 @@ def _compact_digest_item(
         "variant_count": len(summarized_variants),
         "has_direct_url": has_direct,
     }
-    if item.get("title"):
-        entry["title"] = item["title"]
+    if clean_item_title:
+        entry["title"] = clean_item_title
     if dur_ms is not None:
         entry["duration_ms"] = dur_ms
     if heights:
@@ -1556,7 +1640,19 @@ def _compact_digest_item(
     if isinstance(asr, dict) and asr.get("source") != "none":
         entry["asr_audio_candidate"] = asr
     if isinstance(item.get("error"), dict):
-        entry["error"] = item["error"]
+        raw_err = item["error"]
+        clean_err: dict[str, Any] = {}
+        if raw_err.get("code"):
+            clean_err["code"] = _clip_text(raw_err.get("code"), 64)
+        if raw_err.get("message"):
+            clean_err["message"] = _clip_text(
+                redact_sensitive(str(raw_err.get("message")), extra_secrets=extra_secrets),
+                MAX_DIGEST_ERROR_MSG_CHARS,
+            )
+        if isinstance(raw_err.get("retryable"), bool):
+            clean_err["retryable"] = raw_err["retryable"]
+        if clean_err:
+            entry["error"] = clean_err
     return entry
 
 
@@ -1586,10 +1682,10 @@ def build_media_digest(
     compact_subs = [
         {
             "id": s.get("id"),
-            "language": s.get("language") or "",
-            "title": s.get("title") or "",
+            "language": _clip_text(s.get("language"), 32),
+            "title": _clip_text(s.get("title"), MAX_DIGEST_ATTACH_TITLE_CHARS),
             "track_kind": s.get("track_kind") or "unknown",
-            "format": s.get("format") or "",
+            "format": _clip_text(s.get("format"), 24),
         }
         for s in raw_subs
     ]
@@ -1613,7 +1709,12 @@ def build_media_digest(
     # Paginate items and ensure default/active ready item is never hidden on large multi-P sets.
     window_items = raw_items[item_offset : item_offset + item_limit]
     compact_items = [
-        _compact_digest_item(it, attachments=attachments, audio_attachments=audio_attachments)
+        _compact_digest_item(
+            it,
+            attachments=attachments,
+            audio_attachments=audio_attachments,
+            extra_secrets=extra_secrets,
+        )
         for it in window_items
     ]
     window_ids = {str(it.get("id") or "") for it in window_items}
@@ -1628,7 +1729,10 @@ def build_media_digest(
         fid = str(focused_item_raw.get("id") or "")
         if fid and fid not in window_ids:
             focused_compact = _compact_digest_item(
-                focused_item_raw, attachments=attachments, audio_attachments=audio_attachments
+                focused_item_raw,
+                attachments=attachments,
+                audio_attachments=audio_attachments,
+                extra_secrets=extra_secrets,
             )
 
     primary_duration_ms: int | None = None
@@ -1643,21 +1747,33 @@ def build_media_digest(
     author = data.get("author") if isinstance(data.get("author"), dict) else None
     raw_src_url = data.get("source_url")
     safe_src_url = (
-        _redact_secrets_only(raw_src_url, extra_secrets=extra_secrets)
+        _clip_text(_redact_secrets_only(raw_src_url, extra_secrets=extra_secrets), MAX_DIGEST_SOURCE_URL_CHARS)
         if isinstance(raw_src_url, str) and raw_src_url.strip()
         else None
     )
+    safe_author: dict[str, Any] | None = None
+    if author:
+        safe_author = {
+            "id": _clip_text(author.get("id"), MAX_DIGEST_AUTHOR_CHARS) or None,
+            "name": _clip_text(
+                _redact_secrets_only(str(author.get("name") or ""), extra_secrets=extra_secrets),
+                MAX_DIGEST_AUTHOR_CHARS,
+            ) or None,
+        }
     digest: dict[str, Any] = {
         "platform": data.get("platform"),
-        "content_id": data.get("content_id"),
-        "title": _redact_secrets_only(str(data.get("title") or ""), extra_secrets=extra_secrets) or None,
-        "author": {"id": author.get("id"), "name": author.get("name")} if author else None,
+        "content_id": _clip_text(data.get("content_id"), 128) or None,
+        "title": _clip_text(
+            _redact_secrets_only(str(data.get("title") or ""), extra_secrets=extra_secrets),
+            MAX_DIGEST_TITLE_CHARS,
+        ) or None,
+        "author": safe_author,
         "source_url": safe_src_url,
         "default_item_id": default_item_id,
     }
     pub = data.get("published_at")
     if isinstance(pub, str) and pub.strip():
-        digest["published_at"] = pub.strip()
+        digest["published_at"] = _clip_text(pub, 64)
     if primary_duration_ms is not None:
         digest["duration_ms"] = primary_duration_ms
 
@@ -1711,28 +1827,58 @@ def build_media_digest(
         if len(compact_subs) > 16:
             digest["subtitles_truncated"] = True
     if audio_attachments:
-        digest["audio_attachments"] = audio_attachments[:8]
+        digest["audio_attachments"] = [
+            {
+                **att,
+                "title": _clip_text(att.get("title"), MAX_DIGEST_ATTACH_TITLE_CHARS),
+            }
+            for att in audio_attachments[:8]
+        ]
 
-    cleaned_warnings = _clean_warnings(envelope, extra_secrets=extra_secrets)
+    cleaned_warnings = [
+        {
+            **w,
+            "code": _clip_text(w.get("code"), 64),
+            "message": _clip_text(w.get("message"), MAX_DIGEST_WARNING_MSG_CHARS),
+        }
+        for w in _clean_warnings(envelope, extra_secrets=extra_secrets)
+    ]
     if cleaned_warnings:
         digest["warnings"] = cleaned_warnings
 
-    # Concise, honest next-action hints for LLM callers.
+    # Concise, honest next-action hints strictly aligned with real tool capabilities.
     next_actions: list[str] = []
     if compact_subs:
         next_actions.append(
             "Call dokitool_extract_subtitles (prefer format='timestamped' with start_sec/end_sec or max_chars) to read spoken transcript."
         )
     else:
-        asr_source = None
-        if focused_compact and isinstance(focused_compact.get("asr_audio_candidate"), dict):
-            asr_source = focused_compact["asr_audio_candidate"].get("source")
-        elif compact_items and isinstance(compact_items[0].get("asr_audio_candidate"), dict):
-            asr_source = compact_items[0]["asr_audio_candidate"].get("source")
-        if asr_source and asr_source != "none":
-            next_actions.append(
-                f"No public subtitle tracks; use asr_audio_candidate (source={asr_source}) for lightweight local ASR/Whisper download if write mode is enabled."
-            )
+        primary_item = focused_compact or next(
+            (it for it in compact_items if it.get("state") != "deferred"),
+            (compact_items[0] if compact_items else None),
+        )
+        asr_cand = primary_item.get("asr_audio_candidate") if isinstance(primary_item, dict) else None
+        if isinstance(asr_cand, dict) and asr_cand.get("source") and asr_cand.get("source") != "none":
+            if asr_cand.get("actionable_via_download_tool") is True and asr_cand.get("variant_id"):
+                dl_args = asr_cand.get("download_args") if isinstance(asr_cand.get("download_args"), dict) else {}
+                vid = dl_args.get("variant_id") or asr_cand.get("variant_id")
+                iid = dl_args.get("item_id")
+                arg_hint = f"variant_id='{vid}'" + (f", item_id='{iid}'" if iid else "")
+                next_actions.append(
+                    f"No public subtitle tracks; if write mode is enabled, call dokitool_download_media({arg_hint}) "
+                    f"(asr_audio_candidate source={asr_cand['source']}) for lightweight local ASR/Whisper input."
+                )
+            elif asr_cand.get("source") == "audio_attachment":
+                ff_hint = ""
+                if isinstance(primary_item, dict) and isinstance(primary_item.get("best_with_ffmpeg"), dict):
+                    ff_vid = primary_item["best_with_ffmpeg"].get("variant_id")
+                    if ff_vid:
+                        ff_hint = f" or mux variant_id='{ff_vid}' with --allow-ffmpeg,"
+                next_actions.append(
+                    "No public subtitle tracks; asr_audio_candidate is a discovery_only audio_attachment "
+                    "(not directly downloadable via dokitool_download_media;"
+                    f"{ff_hint} use Web / official Chrome MV3 extension for standalone audio)."
+                )
     if deferred_count > 0:
         next_actions.append(
             "Use resolve_item_id with dokitool_inspect_media or dokitool_parse_media to inspect a specific deferred episode."
@@ -1751,7 +1897,12 @@ def triage_media_urls(
     max_urls: int = MAX_TRIAGE_URLS_CLI,
     extra_secrets: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Clean, deduplicate, and triage multiple share URLs/texts with bounded concurrency & 401 fast-abort."""
+    """Clean, deduplicate, and triage multiple share URLs/texts with bounded concurrency.
+
+    On HTTP 401 (`DokiToolAuthError`), stops dispatching remaining queued tasks and cancels
+    pending futures where possible; already in-flight requests (up to `max_workers`) may finish
+    before the batch fails closed by re-raising `DokiToolAuthError`.
+    """
     if not isinstance(urls, Sequence) or isinstance(urls, (str, bytes, bytearray)):
         raise ValueError("urls must be a non-empty list of URL or share-text strings")
     if type(max_workers) is not int or not (1 <= max_workers <= MAX_TRIAGE_WORKERS):
@@ -1832,6 +1983,7 @@ def triage_media_urls(
                 "subtitle_count": overview.get("subtitle_count", 0),
                 "subtitle_languages": overview.get("subtitle_languages") or [],
                 "asr_audio_source": (asr.get("source") if isinstance(asr, dict) else "none"),
+                "asr_audio_actionable": bool(asr.get("actionable_via_download_tool")) if isinstance(asr, dict) else False,
             }
             if digest.get("statistics"):
                 row["statistics"] = digest["statistics"]
@@ -1889,7 +2041,9 @@ def triage_media_urls(
     ordered = [results_by_idx[i] for i in range(len(cleaned_inputs)) if i in results_by_idx]
     ok_count = sum(1 for r in ordered if r.get("status") == "ok")
     err_count = sum(1 for r in ordered if r.get("status") == "error")
+    batch_status = "ok" if (ok_count > 0 and err_count == 0) else ("partial" if ok_count > 0 else "error")
     return {
+        "status": batch_status,
         "submitted_count": len(urls),
         "unique_count": len(cleaned_inputs),
         "duplicate_count": duplicate_count,
