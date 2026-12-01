@@ -703,4 +703,6 @@ def download_hls_to_staged_part(
 
     if saw_expired:
         return Path(), 0, "", True
-    raise HLSDownloadError(f"All {len(manifest_urls)} HLS routes failed: {redact_sensitive(str(last_err))}")
+    raise HLSDownloadError(
+        f"All {len(manifest_urls)} HLS routes failed: {redact_sensitive(str(last_err))}"
+    ) from last_err

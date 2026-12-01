@@ -17,7 +17,8 @@ snap.example.com {
     # This file MUST exist. The supplied example fails closed until access is decided.
     import /etc/caddy/snap-access.caddy
     encode @compress zstd gzip
-    header X-Content-Type-Options nosniff
+    # Defer X-Content-Type-Options so reverse_proxy does not duplicate Go's nosniff header.
+    header >X-Content-Type-Options nosniff
     header Referrer-Policy no-referrer
     header Strict-Transport-Security "max-age=31536000"
     header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
@@ -49,6 +50,10 @@ snap.example.com {
     header @no_store_static -Last-Modified
 
     handle @api {
+        # Defer Cache-Control so reverse_proxy never duplicates Go's no-store header
+        # alongside any outer ingress/access snippet header across proxied API
+        # responses (200/4xx/5xx).
+        header >Cache-Control "no-store"
         reverse_proxy 127.0.0.1:9080 {
             header_up X-DokiTool-Client-IP {remote_host}
             header_up X-DokiTool-Edge-Key {env.SNAP_INGRESS_KEY}

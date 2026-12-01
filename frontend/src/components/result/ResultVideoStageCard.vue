@@ -34,6 +34,7 @@ defineProps({
   isTargetBlocked: Boolean,
   selectedCount: { type: Number, default: 0 },
   batchZipAvailable: Boolean,
+  batchZipBlockedHint: { type: String, default: "" },
   visibleVideos: { type: Array, default: () => [] },
   currentIndex: { type: Number, default: 0 },
   selectedSet: Object,
@@ -236,7 +237,9 @@ const emit = defineEmits([
         class="rs-btn rs-btn--ghost"
       >
         <AppIcon class="fas fa-file-archive" />{{
-          t(locale, "downloadAllZip")
+          selectedCount
+            ? t(locale, "downloadSelectedZip")
+            : t(locale, "downloadAllZip")
         }}
       </button>
       <button
@@ -249,6 +252,14 @@ const emit = defineEmits([
         }}</span>
       </button>
     </div>
+    <p
+      v-if="isMulti && !batchZipAvailable && batchZipBlockedHint"
+      class="rs-batch-zip-hint"
+      data-batch-zip-hint
+      role="status"
+    >
+      <AppIcon class="fas fa-info-circle" /><span>{{ batchZipBlockedHint }}</span>
+    </p>
   </div>
 
   <div v-if="isMulti" class="rs-card rs-card--playlist">
@@ -360,6 +371,23 @@ const emit = defineEmits([
   justify-content: center;
   padding: 0.875rem 1.125rem;
   border-top: 1px solid var(--c-border-2);
+}
+.rs-batch-zip-hint {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 0.4rem;
+  margin: 0;
+  padding: 0 1.125rem 0.875rem;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--c-fg-3);
+  text-align: center;
+}
+.rs-batch-zip-hint .fas {
+  flex-shrink: 0;
+  margin-top: 0.15rem;
+  color: var(--c-accent);
 }
 .rs-quality-tag {
   font-size: 0.6875rem;

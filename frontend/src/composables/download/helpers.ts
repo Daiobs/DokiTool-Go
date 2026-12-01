@@ -88,7 +88,7 @@ export type SegmentArchiveModule = typeof import("../../utils/segmentDownload");
 export type ArchiveBuilder = (
   signal: AbortSignal,
   progress: (done: number, total: number) => void,
-  setStatus: (statusText: string) => void,
+  setStatus: (statusText: string, status?: "preparing" | "downloading") => void,
   segmentMod: SegmentArchiveModule,
 ) => Promise<ArchiveEntry[]>;
 
