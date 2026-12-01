@@ -250,6 +250,7 @@ func TestYouTubeHelperRoutesEnabledAndParseAdmission(t *testing.T) {
 }
 
 func TestYouTubeFinalizeBodyReadDeadlineOversizedCloseAndSlowSlotRelease(t *testing.T) {
+	t.Parallel()
 	c, err := catalog.Load()
 	if err != nil {
 		t.Fatal(err)

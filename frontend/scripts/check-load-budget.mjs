@@ -23,6 +23,10 @@ const youtubeHelperKey = 'src/utils/youtubeHelperCore.js';
 const youtubeHelperChunkKey = manifest[youtubeHelperKey]
   ? youtubeHelperKey
   : Object.keys(manifest).find(key => manifest[key].name === 'youtubeHelperCore');
+const youtubeValidationKey = 'src/utils/youtube/helperValidation.js';
+const youtubeValidationChunkKey = manifest[youtubeValidationKey]
+  ? youtubeValidationKey
+  : Object.keys(manifest).find(key => manifest[key].name === 'helperValidation');
 const mediaDownloadKey = 'src/composables/useMediaDownload.ts';
 const mediaDownloadChunkKey = manifest[mediaDownloadKey]
   ? mediaDownloadKey
@@ -31,19 +35,28 @@ const downloadCardKey = 'src/components/DownloadCard.vue';
 const extensionModalKey = 'src/components/ExtensionDownloadModal.vue';
 assert.ok(manifest[resultKey]?.isDynamicEntry, 'Result UI must remain an independent async chunk');
 assert.ok(zipKey && manifest[zipKey].isDynamicEntry, 'ZIP must remain an independent async chunk');
-assert.ok(youtubeHelperChunkKey && manifest[youtubeHelperChunkKey]?.isDynamicEntry, 'YouTube helper core must remain an independent async chunk');
+assert.equal(
+  youtubeHelperChunkKey,
+  undefined,
+  'Heavy youtubeHelperCore.js must stay out of Web SPA dist entirely (extension-only)',
+);
+assert.ok(
+  youtubeValidationChunkKey && manifest[youtubeValidationChunkKey]?.isDynamicEntry,
+  'YouTube helperValidation must remain an independent async chunk',
+);
 assert.ok(mediaDownloadChunkKey && manifest[mediaDownloadChunkKey]?.isDynamicEntry, 'Media download composable must remain an independent async chunk');
 assert.ok(manifest[downloadCardKey]?.isDynamicEntry, 'Download card UI must remain an independent async chunk');
 assert.ok(manifest[extensionModalKey]?.isDynamicEntry, 'Extension download modal must remain an independent async chunk');
 assert.ok(!keys.has(resultKey) && !keys.has(zipKey), 'Result UI/ZIP must not be in the initial static import graph');
 assert.ok(
   !keys.has(youtubeHelperKey) &&
-    !keys.has(youtubeHelperChunkKey) &&
+    !keys.has(youtubeValidationKey) &&
+    !keys.has(youtubeValidationChunkKey) &&
     !keys.has(mediaDownloadKey) &&
     !keys.has(mediaDownloadChunkKey) &&
     !keys.has(downloadCardKey) &&
     !keys.has(extensionModalKey),
-  'youtubeHelperCore, useMediaDownload, DownloadCard, and ExtensionDownloadModal must not be in the initial static import graph',
+  'youtubeHelperCore, helperValidation, useMediaDownload, DownloadCard, and ExtensionDownloadModal must not be in the initial static import graph',
 );
 assert.ok(
   manifest['monitor.html'],

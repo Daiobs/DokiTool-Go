@@ -14,16 +14,22 @@ export interface DnrRulesManagerDeps {
 }
 
 export interface DnrRulesManager {
-  syncDynamicDnrRules(extraOrigins?: string[]): Promise<ExtensionDnrRule[]>;
+  syncDynamicDnrRules(
+    extraOrigins?: string[],
+    options?: { force?: boolean },
+  ): Promise<ExtensionDnrRule[]>;
   resolveExtraAllowedMediaOrigins(settings: ExtensionSettings): Promise<string[]>;
 }
 
 export function createDnrRulesManager(deps: DnrRulesManagerDeps): DnrRulesManager {
   const { chromeApi, storage } = deps;
   let dnrMutex: Promise<unknown> = Promise.resolve();
+  let lastAppliedKey: string | null = null;
+  let lastAppliedRules: ExtensionDnrRule[] | null = null;
 
   const syncDynamicDnrRules = (
     extraOrigins?: string[],
+    options?: { force?: boolean },
   ): Promise<ExtensionDnrRule[]> => {
     const run = async (): Promise<ExtensionDnrRule[]> => {
       const extensionId = chromeApi.runtime.id || "dokitool-ext";
@@ -39,8 +45,14 @@ export function createDnrRulesManager(deps: DnrRulesManagerDeps): DnrRulesManage
           originsSet.add(extraValidated.origin);
         }
       }
+      const sortedOrigins = Array.from(originsSet).sort();
+      const fingerprint = `${extensionId}\0${sortedOrigins.join("\0")}`;
+      if (!options?.force && lastAppliedKey === fingerprint && lastAppliedRules) {
+        return lastAppliedRules;
+      }
+
       const rules = buildExtensionDnrRules(extensionId, {
-        extraApiOrigins: Array.from(originsSet),
+        extraApiOrigins: sortedOrigins,
       });
 
       if (chromeApi.declarativeNetRequest?.updateDynamicRules) {
@@ -49,6 +61,8 @@ export function createDnrRulesManager(deps: DnrRulesManagerDeps): DnrRulesManage
           addRules: rules,
         });
       }
+      lastAppliedKey = fingerprint;
+      lastAppliedRules = rules;
       return rules;
     };
 

@@ -39,23 +39,24 @@ type attributedAdapter interface {
 type PublicMedia func(context.Context, string, unified.Object, int64) (unified.Object, error)
 
 type Handler struct {
-	catalog             *catalog.Catalog
-	adapters            map[string]Adapter
-	genericAdapter      Adapter
-	now                 func() time.Time
-	publicMedia         PublicMedia
-	youtubeHelper       YouTubeHelper
-	tiktokFinalizer     TikTokFinalizer
-	finalizeReadTimeout time.Duration
-	cache               *parseCache
-	cb                  *circuitBreakerManager
-	reloadMu            sync.Mutex
-	policy              atomic.Pointer[RuntimePolicySnapshot]
-	observersMu         sync.RWMutex
-	observers           []RuntimeConfigObserver
-	stats               *Stats
-	patrolPath          atomic.Pointer[string]
-	panicLogf           func(string, ...any)
+	catalog              *catalog.Catalog
+	adapters             map[string]Adapter
+	genericAdapter       Adapter
+	now                  func() time.Time
+	publicMedia          PublicMedia
+	publicMediaPlatforms map[string]bool
+	youtubeHelper        YouTubeHelper
+	tiktokFinalizer      TikTokFinalizer
+	finalizeReadTimeout  time.Duration
+	cache                *parseCache
+	cb                   *circuitBreakerManager
+	reloadMu             sync.Mutex
+	policy               atomic.Pointer[RuntimePolicySnapshot]
+	observersMu          sync.RWMutex
+	observers            []RuntimeConfigObserver
+	stats                *Stats
+	patrolPath           atomic.Pointer[string]
+	panicLogf            func(string, ...any)
 }
 
 func New(c *catalog.Catalog, adapters map[string]Adapter, now func() time.Time, media PublicMedia) (*Handler, error) {
@@ -274,6 +275,22 @@ func (h *Handler) deriveCacheableParseKeyWithPolicy(path, rawQuery string, snap 
 	}, platform, true
 }
 
+// SetPublicMediaPlatforms narrows publicMedia + post-publicMedia contract
+// revalidation to the exact platforms that mutate envelopes in PreparePublic.
+// Callers that omit this keep running publicMedia on every platform.
+func (h *Handler) SetPublicMediaPlatforms(platforms ...string) {
+	if h == nil {
+		return
+	}
+	set := make(map[string]bool, len(platforms))
+	for _, p := range platforms {
+		if p != "" {
+			set[p] = true
+		}
+	}
+	h.publicMediaPlatforms = set
+}
+
 // HasFreshCachedParse reports whether a GET /api/parse or /api/resolve request
 // would be answered from a fresh cache entry. Admission then charges the cheap
 // catalog budget instead of a parse token, so revisiting or re-downloading an
@@ -281,12 +298,25 @@ func (h *Handler) deriveCacheableParseKeyWithPolicy(path, rawQuery string, snap 
 // pre-cache validation guards and cache key derivation in ServeHTTP so invalid
 // requests never masquerade as cache hits, and it never mutates the cache.
 func (h *Handler) HasFreshCachedParse(path, rawQuery string) bool {
+	_, ok := h.peekFreshCachedParse(path, rawQuery)
+	return ok
+}
+
+type cachedParseProbe struct {
+	key      cacheKey
+	platform string
+}
+
+func (h *Handler) peekFreshCachedParse(path, rawQuery string) (cachedParseProbe, bool) {
 	snap := h.currentPolicySnapshot()
-	ck, _, ok := h.deriveCacheableParseKeyWithPolicy(path, rawQuery, snap)
+	ck, platform, ok := h.deriveCacheableParseKeyWithPolicy(path, rawQuery, snap)
 	if !ok {
-		return false
+		return cachedParseProbe{}, false
 	}
-	return h.cache.fresh(ck, h.now())
+	if !h.cache.fresh(ck, h.now()) {
+		return cachedParseProbe{}, false
+	}
+	return cachedParseProbe{key: ck, platform: platform}, true
 }
 
 // tryServeFreshCachedParse serves a GET /api/parse or /api/resolve directly
@@ -299,36 +329,51 @@ func (h *Handler) tryServeFreshCachedParse(w http.ResponseWriter, r *http.Reques
 	if r.Method != http.MethodGet {
 		return false
 	}
-	channel := ChannelAnonymous
-	if key != nil {
-		channel = ChannelOwner
-	}
 	snap := h.currentPolicySnapshot()
 	ck, platform, ok := h.deriveCacheableParseKeyWithPolicy(r.URL.EscapedPath(), r.URL.RawQuery, snap)
 	if !ok {
 		return false
 	}
-	if key != nil && !key.AllowsPlatform(platform) {
+	return h.tryServeFreshCachedParseProbe(w, r, key, wallStart, cachedParseProbe{
+		key:      ck,
+		platform: platform,
+	})
+}
+
+func (h *Handler) tryServeFreshCachedParseProbe(w http.ResponseWriter, r *http.Request, key *apiKeyEntry, wallStart time.Time, probe cachedParseProbe) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	channel := ChannelAnonymous
+	if key != nil {
+		channel = ChannelOwner
+	}
+	if key != nil && !key.AllowsPlatform(probe.platform) {
 		key.recordUnauthorized()
-		h.recordParseTelemetry(platform, "", OutcomeUnauthorized, ChannelOwner, time.Since(wallStart))
+		h.recordParseTelemetry(probe.platform, "", OutcomeUnauthorized, ChannelOwner, time.Since(wallStart))
 		rejectUnauthorizedWithMessage(w, r, parser, "当前凭据无权访问该平台")
 		return true
 	}
-	if snap.IsPlatformDisabled(platform) {
-		res := circuitBreakerOpenResponse(platform, disabledPlatformRetryAfterSeconds)
-		h.recordParseTelemetry(platform, res.platform, res.code, channel, time.Since(wallStart))
+	// Re-read the current policy snapshot after any queue wait so SIGHUP hot-reloads
+	// that disable a platform or turn off YouTube cache take effect immediately.
+	snap := h.currentPolicySnapshot()
+	if snap.IsPlatformDisabled(probe.platform) {
+		res := circuitBreakerOpenResponse(probe.platform, disabledPlatformRetryAfterSeconds)
+		h.recordParseTelemetry(probe.platform, res.platform, res.code, channel, time.Since(wallStart))
 		if key != nil {
 			key.recordCachedParseStatus(res.status)
 		}
 		writeResponse(w, res)
 		return true
 	}
-	res, fresh := h.cache.getFresh(ck, h.now())
+	if probe.platform == "youtube" && snap.Cache.YouTubeParseTTL <= 0 {
+		return false
+	}
+	res, fresh := h.cache.getFresh(probe.key, h.now())
 	if !fresh {
 		return false
 	}
-	h.stats.recordCacheHit(channel)
-	h.recordParseTelemetry(platform, res.platform, res.code, channel, time.Since(wallStart))
+	h.stats.recordCachedParse(probe.platform, res.platform, res.code, channel, time.Since(wallStart))
 	if key != nil {
 		key.recordCachedParseStatus(res.status)
 	}
@@ -390,22 +435,31 @@ func InputURL(input string) string {
 // are required. Keep that behavior for url[]=, repeated keys and debug=1.
 func queryValue(raw, name string) (string, bool) {
 	value, scalar := "", false
-	for _, pair := range strings.Split(raw, "&") {
-		parts := strings.SplitN(pair, "=", 2)
-		key := formDecode(parts[0])
+	rest := raw
+	for {
+		pair, next, hasMore := strings.Cut(rest, "&")
+		rawKey, rawVal, hasEq := strings.Cut(pair, "=")
+		key := formDecode(rawKey)
 		if key == name {
 			value, scalar = "", true
-			if len(parts) == 2 {
-				value = formDecode(parts[1])
+			if hasEq {
+				value = formDecode(rawVal)
 			}
-		} else if strings.HasPrefix(key, name+"[") {
+		} else if len(key) > len(name) && key[len(name)] == '[' && strings.HasPrefix(key, name) {
 			value, scalar = "", false
 		}
+		if !hasMore {
+			break
+		}
+		rest = next
 	}
 	return value, scalar
 }
 
 func formDecode(value string) string {
+	if !strings.ContainsAny(value, "%+") {
+		return value
+	}
 	if decoded, err := url.QueryUnescape(value); err == nil {
 		return decoded
 	}
@@ -696,11 +750,10 @@ func (h *Handler) serveCachedParse(
 	wallStart time.Time,
 ) {
 	if res, ok := h.cache.getFresh(key, h.now()); ok {
-		h.stats.recordCacheHit(channel)
 		if authKey, _ := authKeyFromContext(r.Context()); authKey != nil {
 			authKey.counters.cacheHits.Add(1)
 		}
-		h.recordParseTelemetry(platform, res.platform, res.code, channel, time.Since(wallStart))
+		h.stats.recordCachedParse(platform, res.platform, res.code, channel, time.Since(wallStart))
 		w.Header().Set("X-DokiTool-Cache", "hit")
 		writeResponse(w, res)
 		return
@@ -709,11 +762,10 @@ func (h *Handler) serveCachedParse(
 	now := h.now()
 	if res, ok := h.cache.getLocked(key, now); ok {
 		h.cache.mu.Unlock()
-		h.stats.recordCacheHit(channel)
 		if authKey, _ := authKeyFromContext(r.Context()); authKey != nil {
 			authKey.counters.cacheHits.Add(1)
 		}
-		h.recordParseTelemetry(platform, res.platform, res.code, channel, time.Since(wallStart))
+		h.stats.recordCachedParse(platform, res.platform, res.code, channel, time.Since(wallStart))
 		w.Header().Set("X-DokiTool-Cache", "hit")
 		writeResponse(w, res)
 		return
@@ -977,29 +1029,31 @@ func (h *Handler) executeParse(
 		return errorResult(502, "内部解析接口平台不一致", "")
 	}
 	if h.publicMedia != nil {
-		if ctx.Err() != nil {
-			return errorResult(504, "上游解析超时，请稍后重试", actualPlatform)
-		}
 		targetPlatform := platform
 		if platform == PlatformGeneric {
 			targetPlatform = actualPlatform
 		}
-		payload, err = h.publicMedia(ctx, targetPlatform, payload, now)
-		if err != nil {
-			return errorResult(503, "媒体服务尚未配置，请联系站点维护者", actualPlatform)
-		}
-		if err := unified.ValidateEnvelopeAt(payload, now); err != nil {
-			return errorResult(502, "解析接口合同校验失败", actualPlatform)
-		}
-		if status := Status(payload); status != 200 {
-			res, ok := encodeResponse(status, payload)
-			if platform == PlatformGeneric {
-				res.platform = actualPlatform
+		if h.publicMediaPlatforms == nil || h.publicMediaPlatforms[targetPlatform] {
+			if ctx.Err() != nil {
+				return errorResult(504, "上游解析超时，请稍后重试", actualPlatform)
 			}
-			return res, payload, ok
-		}
-		if unified.Str(unified.Map(payload["data"])["platform"]) != targetPlatform {
-			return errorResult(502, "内部解析接口平台不一致", actualPlatform)
+			payload, err = h.publicMedia(ctx, targetPlatform, payload, now)
+			if err != nil {
+				return errorResult(503, "媒体服务尚未配置，请联系站点维护者", actualPlatform)
+			}
+			if err := unified.ValidateEnvelopeAt(payload, now); err != nil {
+				return errorResult(502, "解析接口合同校验失败", actualPlatform)
+			}
+			if status := Status(payload); status != 200 {
+				res, ok := encodeResponse(status, payload)
+				if platform == PlatformGeneric {
+					res.platform = actualPlatform
+				}
+				return res, payload, ok
+			}
+			if unified.Str(unified.Map(payload["data"])["platform"]) != targetPlatform {
+				return errorResult(502, "内部解析接口平台不一致", actualPlatform)
+			}
 		}
 	}
 	if ctx.Err() != nil {
@@ -1034,11 +1088,18 @@ func (h *Handler) executeParse(
 }
 
 func queryPresent(raw, name string) bool {
-	for _, pair := range strings.Split(raw, "&") {
-		key := formDecode(strings.SplitN(pair, "=", 2)[0])
-		if key == name || strings.HasPrefix(key, name+"[") {
+	rest := raw
+	for {
+		pair, next, hasMore := strings.Cut(rest, "&")
+		rawKey, _, _ := strings.Cut(pair, "=")
+		key := formDecode(rawKey)
+		if key == name || (len(key) > len(name) && key[len(name)] == '[' && strings.HasPrefix(key, name)) {
 			return true
 		}
+		if !hasMore {
+			break
+		}
+		rest = next
 	}
 	return false
 }

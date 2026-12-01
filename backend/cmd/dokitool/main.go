@@ -214,6 +214,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	handler.SetPublicMediaPlatforms("douyin", "bilibili", "xiaohongshu", "kuaishou", "pipixia", "zuiyou", "weibo")
 	handler.Stats().SetTikTokRiskSource(tiktokParser)
 	if ytCfg.genericAdapter != nil {
 		handler.SetGenericAdapter(ytCfg.genericAdapter)
@@ -830,13 +831,16 @@ func configureYTDLPFullWithRuntime(
 	if ytEnabled {
 		youtubeEngine = baseEngine.WithCompartment(youtubeSlots)
 	}
+	// Isolate ephemeral CDN Range size probes from the main API transport pool so
+	// one-shot media edge hosts never evict hot Tier-1 API keep-alive connections.
+	sizeProbeExecutor := fetch.New()
 
 	if xEnabled {
 		if err := c.Register(catalog.XPlatform()); err != nil {
 			return ytdlpConfigResult{}, err
 		}
 		xEngine := newXEngine(socialEngine)
-		xParser, err := x.NewWithSizeProber(xEngine, x.NewSizeProber(executor)).
+		xParser, err := x.NewWithSizeProber(xEngine, x.NewSizeProber(sizeProbeExecutor)).
 			WithFetcher(executor).
 			WithTombstoneFallback(xTombstoneFallback)
 		if err != nil {
@@ -849,14 +853,14 @@ func configureYTDLPFullWithRuntime(
 			return ytdlpConfigResult{}, err
 		}
 		ytEngine := youtubeEngine.WithTargetPolicy(youtube.AllowedTargetURL, youtube.AllowedOutboundHost)
-		adapters["youtube"] = youtube.NewWithSizeProber(ytEngine, ytengine.NewSizeProber(executor, youtube.AllowedMediaURL))
+		adapters["youtube"] = youtube.NewWithSizeProber(ytEngine, ytengine.NewSizeProber(sizeProbeExecutor, youtube.AllowedMediaURL))
 	}
 	if igEnabled {
 		if err := c.Register(catalog.InstagramPlatform()); err != nil {
 			return ytdlpConfigResult{}, err
 		}
 		igEngine := socialEngine.WithTargetPolicy(instagram.AllowedTargetURL, instagram.AllowedOutboundHost)
-		adapters["instagram"] = instagram.NewWithSizeProber(igEngine, ytengine.NewSizeProber(executor, instagram.AllowedMediaURL)).WithFetcher(executor)
+		adapters["instagram"] = instagram.NewWithSizeProber(igEngine, ytengine.NewSizeProber(sizeProbeExecutor, instagram.AllowedMediaURL)).WithFetcher(executor)
 	}
 	for _, spec := range genericSites {
 		if err := c.Register(spec.CatalogEntry()); err != nil {
@@ -868,7 +872,7 @@ func configureYTDLPFullWithRuntime(
 			WithExtractors(spec.Extractors...)
 		var prober ytengine.SizeProber
 		if !spec.SingleStreamHLSOnly {
-			prober = ytengine.NewSizeProber(executor, policyParser.MatchMediaURL)
+			prober = ytengine.NewSizeProber(sizeProbeExecutor, policyParser.MatchMediaURL)
 		}
 		adapters[spec.PlatformID] = ytgeneric.NewWithResolver(spec, siteEngine, prober, net.DefaultResolver)
 	}
@@ -886,7 +890,7 @@ func configureYTDLPFullWithRuntime(
 		res.genericEngine = genericEngine
 		res.genericAdapter = ytgeneric.NewGenericNamed(
 			genericEngine,
-			ytengine.NewSizeProber(executor, ytgeneric.AllowedGenericMediaURL),
+			ytengine.NewSizeProber(sizeProbeExecutor, ytgeneric.AllowedGenericMediaURL),
 			net.DefaultResolver,
 		)
 		log.Printf("dokitool: yt-dlp generic named-extractor fallback enabled (concurrency=%d)", genericConc)

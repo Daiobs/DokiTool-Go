@@ -566,6 +566,15 @@ func (b *PullBroker) ResolveBilibiliPending(parent context.Context, bvid string,
 	}
 }
 
+// ShanghaiTotalHits returns cumulative Shanghai resolution hits lock-free via
+// atomics so high-frequency API telemetry never contends on PullBroker.mu.
+func (b *PullBroker) ShanghaiTotalHits() uint64 {
+	if b == nil {
+		return 0
+	}
+	return b.stats.channels[chAnonIdx].hits.Load() + b.stats.channels[chOwnerIdx].hits.Load()
+}
+
 // ShanghaiStatsSnapshot returns a point-in-time snapshot of PullBroker gauges and per-channel resolution counters.
 func (b *PullBroker) ShanghaiStatsSnapshot() StatsSnapshot {
 	if b == nil {

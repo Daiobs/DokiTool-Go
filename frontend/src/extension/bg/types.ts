@@ -23,6 +23,7 @@ export interface ChromeTabLike {
 
 export interface ChromePortLike {
   name?: string;
+  sender?: unknown;
   postMessage(message: unknown): void;
   disconnect(): void;
   onMessage?: {

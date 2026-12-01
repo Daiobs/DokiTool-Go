@@ -31,6 +31,7 @@ export interface DownloadCoordinatorDeps {
   storage: ExtensionStorageController;
   nowFn: () => number;
   offscreenIdleCloseMs: number;
+  maxConcurrentSpecDispatches?: number;
   isDisposed: () => boolean;
   nextId: (prefix: string) => string;
   tasks: Map<string, ExtensionDownloadTask>;
@@ -61,6 +62,7 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
     storage,
     nowFn,
     offscreenIdleCloseMs,
+    maxConcurrentSpecDispatches = 3,
     isDisposed,
     nextId,
     tasks,
@@ -100,6 +102,77 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
   const authoritativeFilenamesByUrl = new Map<string, string>();
   const authoritativeFilenamesByDownloadId = new Map<number, string>();
   const authoritativeUrlByDownloadId = new Map<number, string>();
+
+  const maxSpecConcurrency = Math.max(1, Math.floor(maxConcurrentSpecDispatches));
+  const activeSpecDispatches = new Set<string>();
+  const pendingSpecQueue: Array<{
+    taskId: string;
+    spec: OffscreenDownloadSpec;
+    dispatchOpts?: { forceRefresh?: boolean; skipAutoRefresh?: boolean };
+  }> = [];
+
+  const pumpSpecDispatchQueue = (): void => {
+    if (isDisposed()) return;
+    while (
+      activeSpecDispatches.size < maxSpecConcurrency &&
+      pendingSpecQueue.length > 0
+    ) {
+      const next = pendingSpecQueue.shift()!;
+      const task = tasks.get(next.taskId);
+      if (!task || FINISHED_TASK_STATUSES.has(task.status)) {
+        continue;
+      }
+      activeSpecDispatches.add(next.taskId);
+      void trackBackgroundJob(
+        dispatchSpecTaskToOffscreen(
+          next.taskId,
+          next.spec,
+          next.dispatchOpts,
+        ).catch(async (err) => {
+          const cur = tasks.get(next.taskId);
+          if (cur && !FINISHED_TASK_STATUSES.has(cur.status)) {
+            tasks.set(next.taskId, {
+              ...cur,
+              status: "failed",
+              statusText: "后台调度失败",
+              error: err instanceof Error ? err.message : "下载任务调度异常",
+              updatedAt: nowFn(),
+            });
+            updateBadge();
+            try {
+              await onTaskHistoryChange?.({ immediate: true });
+            } catch {
+              // Ignore secondary history persistence errors during failure recovery
+            }
+            try {
+              await broadcastTasksUpdated();
+            } catch {
+              // Ignore secondary broadcast errors during failure recovery
+            }
+          }
+          releaseSpecDispatchSlot(next.taskId);
+          scheduleOffscreenIdleCloseIfIdle();
+          notifyIfCompletelyIdle();
+        }),
+      );
+    }
+  };
+
+  const releaseSpecDispatchSlot = (taskId: string): void => {
+    if (activeSpecDispatches.delete(taskId)) {
+      pumpSpecDispatchQueue();
+    }
+  };
+
+  const scheduleSpecDispatch = (
+    taskId: string,
+    spec: OffscreenDownloadSpec,
+    dispatchOpts?: { forceRefresh?: boolean; skipAutoRefresh?: boolean },
+  ): void => {
+    if (isDisposed()) return;
+    pendingSpecQueue.push({ taskId, spec, dispatchOpts });
+    pumpSpecDispatchQueue();
+  };
 
   // 1. Authoritative Filename Gatekeeper (`onDeterminingFilename`)
   const cleanupAuthoritativeFilenameByUrl = (url: string | undefined, excludeDownloadId?: number): void => {
@@ -178,6 +251,7 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
     }
     scheduleOffscreenIdleCloseIfIdle();
     if (notifyIdle) notifyIfCompletelyIdle();
+    releaseSpecDispatchSlot(taskId);
   };
 
   const handleDownloadTerminalDelta = async (
@@ -273,6 +347,7 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
         // Ignore badge failure
       }
       await broadcastTasksUpdated(savedWorkUpdated).catch(() => {});
+      releaseSpecDispatchSlot(record.taskId);
       scheduleOffscreenIdleCloseIfIdle();
       notifyIfCompletelyIdle();
     }
@@ -440,12 +515,14 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
     });
     if (!prepared.ok) {
       await onTaskHistoryChange?.({ immediate: true });
+      releaseSpecDispatchSlot(taskId);
       return;
     }
 
     const { enrichedSpec, effectiveAllowedOrigins } = prepared;
     const latestBeforeStart = tasks.get(taskId);
     if (!latestBeforeStart || FINISHED_TASK_STATUSES.has(latestBeforeStart.status)) {
+      releaseSpecDispatchSlot(taskId);
       scheduleOffscreenIdleCloseIfIdle();
       notifyIfCompletelyIdle();
       return;
@@ -508,6 +585,7 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
       if (!afterDownloadStart || afterDownloadStart.status === "cancelled") {
         cleanupAuthoritativeFilenameByDownloadId(downloadId, nativeUrl);
         void chromeApi.downloads?.cancel?.(downloadId)?.catch?.(() => {});
+        releaseSpecDispatchSlot(taskId);
         scheduleOffscreenIdleCloseIfIdle();
         notifyIfCompletelyIdle();
         return;
@@ -557,6 +635,7 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
     await broadcastTasksUpdated();
 
     if (tasks.get(taskId)?.status === "cancelled") {
+      releaseSpecDispatchSlot(taskId);
       scheduleOffscreenIdleCloseIfIdle();
       return;
     }
@@ -572,6 +651,7 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
           { type: "OFFSCREEN_CANCEL_TASK", taskId },
           { skipEnsure: true },
         ).catch(() => {});
+        releaseSpecDispatchSlot(taskId);
         scheduleOffscreenIdleCloseIfIdle();
       }
     } catch (err) {
@@ -638,11 +718,13 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
 
     for (const created of createdTasks) {
       if (created.retryPayload?.kind === "spec") {
-        void trackBackgroundJob(
-          dispatchSpecTaskToOffscreen(created.taskId, created.retryPayload.spec),
-        );
+        pendingSpecQueue.push({
+          taskId: created.taskId,
+          spec: created.retryPayload.spec,
+        });
       }
     }
+    pumpSpecDispatchQueue();
     return { taskIds: createdIds, tasks: createdTasks };
   };
 
@@ -651,6 +733,11 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
   ): Promise<{ taskId: string; cancelled: boolean }> => {
     const task = tasks.get(taskId);
     if (!task) return { taskId, cancelled: false };
+    for (let i = pendingSpecQueue.length - 1; i >= 0; i--) {
+      if (pendingSpecQueue[i].taskId === taskId) {
+        pendingSpecQueue.splice(i, 1);
+      }
+    }
     parseAbortControllers.get(taskId)?.abort();
     parseAbortControllers.delete(taskId);
 
@@ -686,6 +773,7 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
     updateBadge(countActiveTasks() === 0 ? "clear" : undefined);
     await onTaskHistoryChange?.({ immediate: true });
     await broadcastTasksUpdated();
+    releaseSpecDispatchSlot(taskId);
     scheduleOffscreenIdleCloseIfIdle();
     notifyIfCompletelyIdle();
     return { taskId, cancelled: true };
@@ -783,6 +871,7 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
           }
           await broadcastTasksUpdated().catch(() => {});
         }
+        releaseSpecDispatchSlot(msg.taskId);
         scheduleOffscreenIdleCloseIfIdle();
         notifyIfCompletelyIdle();
         return okRpc({ received: true });
@@ -805,6 +894,7 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
     scheduleOffscreenIdleCloseIfIdle,
     enrichSpecAllowedOrigins,
     dispatchSpecTaskToOffscreen,
+    scheduleSpecDispatch,
     enqueueDownloadItems,
     cancelTaskById,
     handleHandoffBlobDownload,
@@ -812,6 +902,8 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
     onChromeDownloadChanged,
     onChromeDeterminingFilename,
     dispose() {
+      pendingSpecQueue.length = 0;
+      activeSpecDispatches.clear();
       offscreenLifecycle.dispose();
       authoritativeFilenamesByUrl.clear();
       authoritativeFilenamesByDownloadId.clear();

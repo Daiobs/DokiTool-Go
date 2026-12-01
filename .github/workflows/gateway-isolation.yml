@@ -9,8 +9,13 @@ on:
       - backend/internal/ytengine/**
       - backend/internal/fetch/**
       - backend/internal/urlpolicy/**
+      - backend/internal/unified/**
+      - backend/internal/shresolver/**
       - backend/internal/platform/x/**
+      - backend/internal/platform/youtube/**
+      - backend/internal/platform/ytgeneric/**
       - backend/cmd/dokitool/**
+      - tests/golden-fixtures/**
       - scripts/test-gateway-nft.py
       - scripts/check-ytdlp-extractors.py
       - .github/workflows/gateway-isolation.yml

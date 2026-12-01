@@ -2,7 +2,9 @@ package unified
 
 import (
 	_ "embed"
+	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
 	"regexp"
 	"sort"
@@ -22,6 +24,7 @@ import (
 var embeddedSchema []byte
 
 var schemaDocument Object
+var compiledSchemaRoot *compiledNode
 
 func init() {
 	schema, err := Decode(embeddedSchema)
@@ -32,6 +35,7 @@ func init() {
 		panic("unsupported embedded unified-v1 schema: " + err.Error())
 	}
 	schemaDocument = schema
+	compiledSchemaRoot = compileSchemaDocument(schemaDocument)
 }
 
 func SchemaBytes() []byte { return append([]byte(nil), embeddedSchema...) }
@@ -39,7 +43,589 @@ func SchemaBytes() []byte { return append([]byte(nil), embeddedSchema...) }
 // ValidateStructure implements the keywords used by the canonical schema.
 // Independent Draft 2020-12 validation remains an external acceptance check.
 func ValidateStructure(value any) error {
+	if compiledSchemaRoot != nil && compiledSchemaRoot.validFast(value) {
+		return nil
+	}
 	return validateNode(value, schemaDocument, "$", false)
+}
+
+// isCanonicalIntegerText matches `^-?(?:0|[1-9][0-9]*)$` without regexp overhead.
+func isCanonicalIntegerText(s string) bool {
+	n := len(s)
+	if n == 0 {
+		return false
+	}
+	i := 0
+	if s[0] == '-' {
+		if n == 1 {
+			return false
+		}
+		i = 1
+	}
+	if s[i] == '0' {
+		return i == n-1
+	}
+	if s[i] < '1' || s[i] > '9' {
+		return false
+	}
+	for i++; i < n; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+const (
+	schemaTypeAny uint8 = iota
+	schemaTypeObject
+	schemaTypeArray
+	schemaTypeString
+	schemaTypeInteger
+	schemaTypeNumber
+	schemaTypeBoolean
+	schemaTypeNull
+)
+
+const (
+	schemaFormatNone uint8 = iota
+	schemaFormatDateTime
+	schemaFormatURI
+)
+
+const maxExactFloatInt = 1 << 52
+
+type compiledNumBound struct {
+	set   bool
+	rat   *big.Rat
+	i64   int64
+	i64OK bool
+	f64OK bool
+	f64   float64
+}
+
+func compileNumBound(raw any) compiledNumBound {
+	if raw == nil {
+		return compiledNumBound{}
+	}
+	rat, ok := schemaNumber(raw)
+	if !ok {
+		return compiledNumBound{}
+	}
+	b := compiledNumBound{set: true, rat: rat}
+	if rat.IsInt() && rat.Num().IsInt64() {
+		iv := rat.Num().Int64()
+		b.i64 = iv
+		b.i64OK = true
+		if iv >= -maxExactFloatInt && iv <= maxExactFloatInt {
+			b.f64 = float64(iv)
+			b.f64OK = true
+		}
+	}
+	return b
+}
+
+type compiledNode struct {
+	ref *compiledNode
+
+	oneOf []*compiledNode
+	anyOf []*compiledNode
+
+	hasConst    bool
+	constVal    any
+	enumVals    []any
+	enumStrings map[string]struct{}
+
+	typeCode uint8
+
+	hasMinProps           bool
+	minProps              int
+	required              []string
+	properties            map[string]*compiledNode
+	propertyNames         *compiledNode
+	denyAdditionalProps   bool
+	additionalPropsSchema *compiledNode
+
+	hasMinItems bool
+	minItems    int
+	hasMaxItems bool
+	maxItems    int
+	uniqueItems bool
+	items       *compiledNode
+
+	hasMinLen  bool
+	minLen     int
+	hasMaxLen  bool
+	maxLen     int
+	pattern    *regexp.Regexp
+	formatCode uint8
+
+	hasNumBounds bool
+	minBound     compiledNumBound
+	exclMinBound compiledNumBound
+	maxBound     compiledNumBound
+}
+
+func compileSchemaDocument(doc Object) *compiledNode {
+	defsRaw := Map(doc["$defs"])
+	defs := make(map[string]*compiledNode, len(defsRaw))
+	for name := range defsRaw {
+		defs[name] = &compiledNode{}
+	}
+	for name, raw := range defsRaw {
+		populateCompiledNode(defs[name], Map(raw), defs)
+	}
+	root := &compiledNode{}
+	populateCompiledNode(root, doc, defs)
+	return root
+}
+
+func compileSubNode(node Object, defs map[string]*compiledNode) *compiledNode {
+	if node == nil {
+		return nil
+	}
+	out := &compiledNode{}
+	populateCompiledNode(out, node, defs)
+	return out
+}
+
+func populateCompiledNode(dst *compiledNode, node Object, defs map[string]*compiledNode) {
+	if node == nil {
+		return
+	}
+	if reference := Str(node["$ref"]); reference != "" {
+		const prefix = "#/$defs/"
+		if strings.HasPrefix(reference, prefix) {
+			dst.ref = defs[strings.TrimPrefix(reference, prefix)]
+		}
+		return
+	}
+	if alts := Slice(node["oneOf"]); alts != nil {
+		dst.oneOf = make([]*compiledNode, 0, len(alts))
+		for _, alt := range alts {
+			dst.oneOf = append(dst.oneOf, compileSubNode(Map(alt), defs))
+		}
+		return
+	}
+	if alts := Slice(node["anyOf"]); alts != nil {
+		dst.anyOf = make([]*compiledNode, 0, len(alts))
+		for _, alt := range alts {
+			dst.anyOf = append(dst.anyOf, compileSubNode(Map(alt), defs))
+		}
+		return
+	}
+	if wanted, exists := node["const"]; exists {
+		dst.hasConst = true
+		dst.constVal = wanted
+	}
+	if enumeration := Slice(node["enum"]); enumeration != nil {
+		dst.enumVals = enumeration
+		allStrings := len(enumeration) > 0
+		for _, allowed := range enumeration {
+			if _, ok := allowed.(string); !ok {
+				allStrings = false
+				break
+			}
+		}
+		if allStrings {
+			dst.enumStrings = make(map[string]struct{}, len(enumeration))
+			for _, allowed := range enumeration {
+				dst.enumStrings[allowed.(string)] = struct{}{}
+			}
+		}
+	}
+	switch Str(node["type"]) {
+	case "object":
+		dst.typeCode = schemaTypeObject
+		if minimum, ok := Numeric(node["minProperties"]); ok {
+			dst.hasMinProps = true
+			dst.minProps = int(minimum)
+		}
+		if reqs := Slice(node["required"]); len(reqs) > 0 {
+			dst.required = make([]string, 0, len(reqs))
+			for _, r := range reqs {
+				dst.required = append(dst.required, Str(r))
+			}
+		}
+		if props := Map(node["properties"]); len(props) > 0 {
+			dst.properties = make(map[string]*compiledNode, len(props))
+			for k, v := range props {
+				dst.properties[k] = compileSubNode(Map(v), defs)
+			}
+		}
+		if names := Map(node["propertyNames"]); names != nil {
+			dst.propertyNames = compileSubNode(names, defs)
+		}
+		if add, exists := node["additionalProperties"]; exists {
+			if add == false {
+				dst.denyAdditionalProps = true
+			} else if addObj := Map(add); addObj != nil {
+				dst.additionalPropsSchema = compileSubNode(addObj, defs)
+			}
+		}
+	case "array":
+		dst.typeCode = schemaTypeArray
+		if minimum, ok := Numeric(node["minItems"]); ok {
+			dst.hasMinItems = true
+			dst.minItems = int(minimum)
+		}
+		if maximum, ok := Numeric(node["maxItems"]); ok {
+			dst.hasMaxItems = true
+			dst.maxItems = int(maximum)
+		}
+		dst.uniqueItems = node["uniqueItems"] == true
+		if itemSchema := Map(node["items"]); itemSchema != nil {
+			dst.items = compileSubNode(itemSchema, defs)
+		}
+	case "string":
+		dst.typeCode = schemaTypeString
+		if minimum, ok := Numeric(node["minLength"]); ok {
+			dst.hasMinLen = true
+			dst.minLen = int(minimum)
+		}
+		if maximum, ok := Numeric(node["maxLength"]); ok {
+			dst.hasMaxLen = true
+			dst.maxLen = int(maximum)
+		}
+		if pattern := Str(node["pattern"]); pattern != "" {
+			if re, err := compileSchemaPattern(pattern); err == nil {
+				dst.pattern = re
+			}
+		}
+		switch Str(node["format"]) {
+		case "date-time":
+			dst.formatCode = schemaFormatDateTime
+		case "uri":
+			dst.formatCode = schemaFormatURI
+		}
+	case "integer":
+		dst.typeCode = schemaTypeInteger
+	case "number":
+		dst.typeCode = schemaTypeNumber
+	case "boolean":
+		dst.typeCode = schemaTypeBoolean
+	case "null":
+		dst.typeCode = schemaTypeNull
+	}
+	dst.minBound = compileNumBound(node["minimum"])
+	dst.exclMinBound = compileNumBound(node["exclusiveMinimum"])
+	dst.maxBound = compileNumBound(node["maximum"])
+	dst.hasNumBounds = dst.minBound.set || dst.exclMinBound.set || dst.maxBound.set
+}
+
+func (n *compiledNode) checkInt64Bounds(v int64, raw any) bool {
+	if !n.hasNumBounds {
+		return true
+	}
+	if n.minBound.set {
+		if n.minBound.i64OK {
+			if v < n.minBound.i64 {
+				return false
+			}
+		} else if !n.checkSlowBounds(raw) {
+			return false
+		}
+	}
+	if n.exclMinBound.set {
+		if n.exclMinBound.i64OK {
+			if v <= n.exclMinBound.i64 {
+				return false
+			}
+		} else if !n.checkSlowBounds(raw) {
+			return false
+		}
+	}
+	if n.maxBound.set {
+		if n.maxBound.i64OK {
+			if v > n.maxBound.i64 {
+				return false
+			}
+		} else if !n.checkSlowBounds(raw) {
+			return false
+		}
+	}
+	return true
+}
+
+func (n *compiledNode) checkFloat64Bounds(v float64, raw any) bool {
+	if !n.hasNumBounds {
+		return true
+	}
+	if n.minBound.set {
+		if n.minBound.f64OK {
+			if v < n.minBound.f64 {
+				return false
+			}
+		} else if !n.checkSlowBounds(raw) {
+			return false
+		}
+	}
+	if n.exclMinBound.set {
+		if n.exclMinBound.f64OK {
+			if v <= n.exclMinBound.f64 {
+				return false
+			}
+		} else if !n.checkSlowBounds(raw) {
+			return false
+		}
+	}
+	if n.maxBound.set {
+		if n.maxBound.f64OK {
+			if v > n.maxBound.f64 {
+				return false
+			}
+		} else if !n.checkSlowBounds(raw) {
+			return false
+		}
+	}
+	return true
+}
+
+func (n *compiledNode) checkSlowBounds(raw any) bool {
+	num, ok := schemaNumber(raw)
+	if !ok {
+		return false
+	}
+	if n.minBound.set && num.Cmp(n.minBound.rat) < 0 {
+		return false
+	}
+	if n.exclMinBound.set && num.Cmp(n.exclMinBound.rat) <= 0 {
+		return false
+	}
+	if n.maxBound.set && num.Cmp(n.maxBound.rat) > 0 {
+		return false
+	}
+	return true
+}
+
+func (n *compiledNode) validFast(value any) bool {
+	if n == nil {
+		return true
+	}
+	if n.ref != nil {
+		return n.ref.validFast(value)
+	}
+	if len(n.oneOf) > 0 {
+		matches := 0
+		for _, alt := range n.oneOf {
+			if alt.validFast(value) {
+				matches++
+				if matches > 1 {
+					return false
+				}
+			}
+		}
+		return matches == 1
+	}
+	if len(n.anyOf) > 0 {
+		for _, alt := range n.anyOf {
+			if alt.validFast(value) {
+				return true
+			}
+		}
+		return false
+	}
+	if n.hasConst && !Equal(value, n.constVal) {
+		return false
+	}
+	if n.enumStrings != nil {
+		s, ok := value.(string)
+		if !ok {
+			return false
+		}
+		if _, found := n.enumStrings[s]; !found {
+			return false
+		}
+	} else if len(n.enumVals) > 0 {
+		found := false
+		for _, allowed := range n.enumVals {
+			if Equal(value, allowed) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	switch n.typeCode {
+	case schemaTypeObject:
+		obj, ok := value.(map[string]any)
+		if !ok || obj == nil {
+			return false
+		}
+		if n.hasMinProps && len(obj) < n.minProps {
+			return false
+		}
+		for _, req := range n.required {
+			if _, exists := obj[req]; !exists {
+				return false
+			}
+		}
+		for key, childVal := range obj {
+			if n.propertyNames != nil && !n.propertyNames.validFast(key) {
+				return false
+			}
+			if childSchema := n.properties[key]; childSchema != nil {
+				if !childSchema.validFast(childVal) {
+					return false
+				}
+			} else if n.denyAdditionalProps {
+				return false
+			} else if n.additionalPropsSchema != nil {
+				if !n.additionalPropsSchema.validFast(childVal) {
+					return false
+				}
+			}
+		}
+		return true
+	case schemaTypeArray:
+		values := Slice(value)
+		if values == nil {
+			return false
+		}
+		if n.hasMinItems && len(values) < n.minItems {
+			return false
+		}
+		if n.hasMaxItems && len(values) > n.maxItems {
+			return false
+		}
+		for i, child := range values {
+			if n.uniqueItems {
+				for _, prior := range values[:i] {
+					if Equal(prior, child) {
+						return false
+					}
+				}
+			}
+			if n.items != nil && !n.items.validFast(child) {
+				return false
+			}
+		}
+		return true
+	case schemaTypeString:
+		text, ok := value.(string)
+		if !ok {
+			return false
+		}
+		if !utf8.ValidString(text) {
+			return false
+		}
+		if n.hasMinLen || n.hasMaxLen {
+			rc := utf8.RuneCountInString(text)
+			if n.hasMinLen && rc < n.minLen {
+				return false
+			}
+			if n.hasMaxLen && rc > n.maxLen {
+				return false
+			}
+		}
+		if n.pattern != nil && !n.pattern.MatchString(text) {
+			return false
+		}
+		switch n.formatCode {
+		case schemaFormatDateTime:
+			if _, ok := parseContractTime(text); !ok {
+				return false
+			}
+		case schemaFormatURI:
+			if MediaURL(text) != text {
+				return false
+			}
+		}
+		return true
+	case schemaTypeInteger:
+		switch v := value.(type) {
+		case int:
+			return n.checkInt64Bounds(int64(v), value)
+		case int64:
+			return n.checkInt64Bounds(v, value)
+		case int32:
+			return n.checkInt64Bounds(int64(v), value)
+		case uint:
+			if uint64(v) <= math.MaxInt64 {
+				return n.checkInt64Bounds(int64(v), value)
+			}
+			return n.checkSlowBounds(value)
+		case uint64:
+			if v <= math.MaxInt64 {
+				return n.checkInt64Bounds(int64(v), value)
+			}
+			return n.checkSlowBounds(value)
+		case json.Number:
+			s := v.String()
+			if !isCanonicalIntegerText(s) {
+				return false
+			}
+			if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
+				if !n.hasNumBounds {
+					return true
+				}
+				return n.checkInt64Bounds(iv, value)
+			}
+			if _, finite := Numeric(value); !finite {
+				return false
+			}
+			if !n.hasNumBounds {
+				return true
+			}
+			return n.checkSlowBounds(value)
+		default:
+			return false
+		}
+	case schemaTypeNumber:
+		switch v := value.(type) {
+		case int:
+			return n.checkInt64Bounds(int64(v), value)
+		case int64:
+			return n.checkInt64Bounds(v, value)
+		case int32:
+			return n.checkInt64Bounds(int64(v), value)
+		case uint:
+			if uint64(v) <= math.MaxInt64 {
+				return n.checkInt64Bounds(int64(v), value)
+			}
+			return n.checkSlowBounds(value)
+		case uint64:
+			if v <= math.MaxInt64 {
+				return n.checkInt64Bounds(int64(v), value)
+			}
+			return n.checkSlowBounds(value)
+		case float64:
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				return false
+			}
+			return n.checkFloat64Bounds(v, value)
+		case float32:
+			f := float64(v)
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return false
+			}
+			if !n.hasNumBounds {
+				return true
+			}
+			// Delegate bounded float32 values to exact slow bounds so formatting
+			// matches validateNode's numberText(float32) representation identically.
+			return n.checkSlowBounds(value)
+		case json.Number:
+			if _, ok := schemaNumber(value); !ok {
+				return false
+			}
+			if !n.hasNumBounds {
+				return true
+			}
+			return n.checkSlowBounds(value)
+		default:
+			return false
+		}
+	case schemaTypeBoolean:
+		_, ok := value.(bool)
+		return ok
+	case schemaTypeNull:
+		return value == nil
+	default:
+		return true
+	}
 }
 
 func sortedObjectKeys(object Object) []string {
@@ -74,7 +660,11 @@ func schemaInteger(value any) bool {
 	}
 	// Preserve the PHP runtime's integer wire values. Numeric strings and
 	// floating point observations are not integer metadata, even when integral.
-	return integerSpelling.MatchString(text)
+	if !integerSpelling.MatchString(text) {
+		return false
+	}
+	_, finite := Numeric(value)
+	return finite
 }
 
 var integerSpelling = regexp.MustCompile(`^-?(?:0|[1-9][0-9]*)$`)
@@ -281,6 +871,8 @@ func validateNode(value any, node Object, path string, audit bool) error {
 				return fail("outside " + bound.name)
 			}
 		}
+	} else if typeName == "integer" || typeName == "number" {
+		return fail("invalid number")
 	}
 	return nil
 }

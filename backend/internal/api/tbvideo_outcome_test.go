@@ -50,6 +50,7 @@ func TestTBVideoOutcomeLogsOnlyAcceptedFields(t *testing.T) {
 
 // Use a real listener: ResponseRecorder cannot enforce socket read deadlines.
 func TestAdmissionSlowTelemetryReleasesLease(t *testing.T) {
+	t.Parallel()
 	config := DefaultAdmissionConfig()
 	config.Reports.ClientConcurrency, config.Reports.GlobalConcurrency = 1, 1
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))

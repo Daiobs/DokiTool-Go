@@ -3,6 +3,7 @@ package instagram
 import (
 	"context"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -683,9 +684,12 @@ func TestNativeEnvelopeGoldenMixedCarouselYTVideosMatchVsMismatch(t *testing.T) 
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var probedMu sync.Mutex
 			var probed []string
 			p := NewWithSizeProber(nil, func(_ context.Context, rawURL string) (int64, bool) {
+				probedMu.Lock()
 				probed = append(probed, rawURL)
+				probedMu.Unlock()
 				if strings.Contains(rawURL, "native_v1.mp4") {
 					return 3100000, true
 				}
@@ -698,8 +702,12 @@ func TestNativeEnvelopeGoldenMixedCarouselYTVideosMatchVsMismatch(t *testing.T) 
 			env := p.buildNativeEnvelopeWithYTVideos(context.Background(), makeMixedPost(), tc.ytVideos, shortcode, sourceURL, now)
 			assertValidPublicAndDebugEnvelope(t, env, now)
 
-			if len(probed) != 2 {
-				t.Fatalf("expected sizeProber called for both native videos on mismatch, got %v", probed)
+			probedMu.Lock()
+			probedCount := len(probed)
+			probedSnapshot := append([]string(nil), probed...)
+			probedMu.Unlock()
+			if probedCount != 2 {
+				t.Fatalf("expected sizeProber called for both native videos on mismatch, got %v", probedSnapshot)
 			}
 
 			data := unified.Map(unified.PublicView(env, false, now)["data"])

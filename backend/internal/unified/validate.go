@@ -87,80 +87,102 @@ func evidenceValue(value any) bool {
 	return Str(value) == "upstream" || Str(value) == "probe"
 }
 
-func ValidateMetadata(metadata Object, role string) error {
-	technical := make([]string, 0)
-	for field := range metadata {
-		if !hasString([]string{"container", "extension", "mime_type", "evidence", "field_evidence", "field_conflicts"}, field) {
-			technical = append(technical, field)
+func isNonTechnicalMetaField(field string) bool {
+	switch field {
+	case "container", "extension", "mime_type", "evidence", "field_evidence", "field_conflicts":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidMetadataEvidence(v string) bool {
+	return v == "probe" || v == "upstream" || v == "mixed"
+}
+
+func metaHasField(metadata, conflicts Object, field string) bool {
+	if _, ok := metadata[field]; ok {
+		return true
+	}
+	if conflicts != nil {
+		if _, ok := conflicts[field]; ok {
+			return true
 		}
 	}
-	if len(technical) > 0 && !hasString([]string{"probe", "upstream", "mixed"}, Str(metadata["evidence"])) {
+	return false
+}
+
+func ValidateMetadata(metadata Object, role string) error {
+	hasTechnical := false
+	for field := range metadata {
+		if !isNonTechnicalMetaField(field) {
+			hasTechnical = true
+			break
+		}
+	}
+	evidence := Str(metadata["evidence"])
+	if hasTechnical && !isValidMetadataEvidence(evidence) {
 		return fmt.Errorf("technical metadata needs evidence")
 	}
-	if Str(metadata["evidence"]) == "mixed" {
+	if evidence == "mixed" {
 		fields := Map(metadata["field_evidence"])
-		for _, field := range technical {
-			if !evidenceValue(fields[field]) {
+		for field := range metadata {
+			if !isNonTechnicalMetaField(field) && !evidenceValue(fields[field]) {
 				return fmt.Errorf("mixed metadata evidence incomplete")
 			}
 		}
 		for field := range fields {
-			if _, exists := metadata[field]; !exists || hasString([]string{"evidence", "field_evidence", "field_conflicts"}, field) {
+			if _, exists := metadata[field]; !exists || field == "evidence" || field == "field_evidence" || field == "field_conflicts" {
 				return fmt.Errorf("unknown field evidence")
 			}
 		}
 	}
 	conflicts := Map(metadata["field_conflicts"])
-	definitions := Map(Map(Map(schemaDocument["$defs"])["MediaMetadata"])["properties"])
-	for _, field := range sortedObjectKeys(conflicts) {
-		definition := Map(definitions[field])
-		if definition == nil || hasString([]string{"evidence", "field_evidence", "field_conflicts"}, field) {
-			return fmt.Errorf("unknown metadata conflict field")
-		}
-		if _, exists := metadata[field]; exists {
-			return fmt.Errorf("conflicting metadata cannot claim a scalar fact")
-		}
-		facts := Slice(conflicts[field])
-		if len(facts) < 2 {
-			return fmt.Errorf("metadata conflicts need distinct values")
-		}
-		for i, value := range facts {
-			fact := Map(value)
-			if err := validateSchemaNode(fact["value"], definition, "$.metadata.field_conflicts."+field); err != nil {
-				return err
+	if len(conflicts) > 0 {
+		definitions := Map(Map(Map(schemaDocument["$defs"])["MediaMetadata"])["properties"])
+		for _, field := range sortedObjectKeys(conflicts) {
+			definition := Map(definitions[field])
+			if definition == nil || field == "evidence" || field == "field_evidence" || field == "field_conflicts" {
+				return fmt.Errorf("unknown metadata conflict field")
 			}
-			if field == "audio_language" && strings.TrimSpace(Str(fact["value"])) == "" {
-				return fmt.Errorf("language observation must not be blank")
+			if _, exists := metadata[field]; exists {
+				return fmt.Errorf("conflicting metadata cannot claim a scalar fact")
 			}
-			if field == "has_audio" && hasString([]string{"video", "image", "subtitle"}, role) && fact["value"] != false {
-				return fmt.Errorf("track cannot claim embedded audio")
+			facts := Slice(conflicts[field])
+			if len(facts) < 2 {
+				return fmt.Errorf("metadata conflicts need distinct values")
 			}
-			if field == "mime_type" && hasString([]string{"image", "audio"}, role) && !strings.HasPrefix(Str(fact["value"]), role+"/") {
-				return fmt.Errorf("MIME conflicts with media role")
-			}
-			for _, prior := range facts[:i] {
-				if Equal(Map(prior)["value"], fact["value"]) {
-					return fmt.Errorf("metadata conflicts need distinct values")
+			for i, value := range facts {
+				fact := Map(value)
+				if err := validateSchemaNode(fact["value"], definition, "$.metadata.field_conflicts."+field); err != nil {
+					return err
+				}
+				if field == "audio_language" && strings.TrimSpace(Str(fact["value"])) == "" {
+					return fmt.Errorf("language observation must not be blank")
+				}
+				if field == "has_audio" && (role == "video" || role == "image" || role == "subtitle") && fact["value"] != false {
+					return fmt.Errorf("track cannot claim embedded audio")
+				}
+				if field == "mime_type" && (role == "image" || role == "audio") && !strings.HasPrefix(Str(fact["value"]), role+"/") {
+					return fmt.Errorf("MIME conflicts with media role")
+				}
+				for _, prior := range facts[:i] {
+					if Equal(Map(prior)["value"], fact["value"]) {
+						return fmt.Errorf("metadata conflicts need distinct values")
+					}
 				}
 			}
 		}
 	}
-	present := map[string]bool{}
-	for field := range metadata {
-		present[field] = true
-	}
-	for field := range conflicts {
-		present[field] = true
-	}
 	if nonNullField(metadata, "audio_language") && strings.TrimSpace(Str(metadata["audio_language"])) == "" {
 		return fmt.Errorf("language must not be blank")
 	}
-	if present["audio_language_role"] && !present["audio_language"] {
+	if metaHasField(metadata, conflicts, "audio_language_role") && !metaHasField(metadata, conflicts, "audio_language") {
 		return fmt.Errorf("language role requires an explicit language")
 	}
-	if metadata["has_audio"] == false || hasString([]string{"video", "image", "subtitle"}, role) {
-		for _, field := range []string{"audio_codec", "audio_language", "audio_language_role", "audio_channels", "sample_rate_hz", "audio_bitrate_bps"} {
-			if present[field] {
+	if metadata["has_audio"] == false || role == "video" || role == "image" || role == "subtitle" {
+		for _, field := range [6]string{"audio_codec", "audio_language", "audio_language_role", "audio_channels", "sample_rate_hz", "audio_bitrate_bps"} {
+			if metaHasField(metadata, conflicts, field) {
 				return fmt.Errorf("contradictory audio metadata")
 			}
 		}
@@ -169,8 +191,8 @@ func ValidateMetadata(metadata Object, role string) error {
 		}
 	}
 	if role == "audio" {
-		for _, field := range []string{"width", "height", "fps", "hdr_type", "video_codec", "video_bitrate_bps"} {
-			if present[field] {
+		for _, field := range [6]string{"width", "height", "fps", "hdr_type", "video_codec", "video_bitrate_bps"} {
+			if metaHasField(metadata, conflicts, field) {
 				return fmt.Errorf("audio cannot carry video metadata")
 			}
 		}
@@ -184,7 +206,10 @@ func ValidateDelivery(delivery Object, generatedAt *int64, leaf bool) error {
 		return fmt.Errorf("nested composition is unsupported")
 	}
 	for _, sources := range DeliverySources(delivery) {
-		seen := map[string]bool{}
+		var seen map[string]bool
+		if len(sources) > 1 {
+			seen = make(map[string]bool, len(sources))
+		}
 		for _, value := range sources {
 			source := Map(value)
 			if err := ValidateSource(source, generatedAt); err != nil {
@@ -193,7 +218,7 @@ func ValidateDelivery(delivery Object, generatedAt *int64, leaf bool) error {
 			if len(sources) != 1 && !nonNullField(source, "id") {
 				return fmt.Errorf("multiple sources require IDs")
 			}
-			if nonNullField(source, "id") {
+			if seen != nil && nonNullField(source, "id") {
 				id := Str(source["id"])
 				if seen[id] {
 					return fmt.Errorf("duplicate source ID")
@@ -412,14 +437,14 @@ func ValidateEnvelopeAt(payload Object, fallbackNow int64) error {
 				return fmt.Errorf("higher-quality projection mismatch")
 			}
 		} else {
-			expected := SelectDefaultForPlatform(platform, item, now)
-			if expected["default"] != nil {
+			defaultProj, expectedReason, expectedHigher := computeDefaultSelection(platform, item, now)
+			if defaultProj != nil {
 				return fmt.Errorf("eligible complete file has null default")
 			}
-			if !Equal(expected["default_unavailable_reason"], item["default_unavailable_reason"]) {
+			if !Equal(expectedReason, item["default_unavailable_reason"]) {
 				return fmt.Errorf("invalid null-default reason")
 			}
-			if !Equal(normalizeHigher(Slice(expected["higher_quality_variants"])), normalizeHigher(Slice(item["higher_quality_variants"]))) {
+			if !Equal(normalizeHigher(expectedHigher), normalizeHigher(Slice(item["higher_quality_variants"]))) {
 				return fmt.Errorf("higher-quality projection mismatch")
 			}
 		}

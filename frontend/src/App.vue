@@ -509,16 +509,6 @@ onMounted(() => {
       .then((ctrl) => ctrl.restoreDownloads())
       .catch(() => {});
   }
-  if (
-    typeof navigator !== "undefined" &&
-    typeof navigator.storage?.getDirectory === "function"
-  ) {
-    void import("./utils/youtubeHelperCore")
-      .then(({ cleanupLeftoverYouTubeOpfsTempFiles }) =>
-        cleanupLeftoverYouTubeOpfsTempFiles(),
-      )
-      .catch(() => {});
-  }
   // Static HTML and the first client render use the same language and controls.
   // Restore preferences only after hydration; the head bootstrap already applied
   // the background theme before CSS, without mutating the hydrated subtree.

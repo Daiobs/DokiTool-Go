@@ -105,11 +105,25 @@ func hasString(values []string, wanted string) bool {
 // FilterItemVariants requires one usable file to cover every triggered protected
 // capability. It never combines the advantages of different files.
 func FilterItemVariants(input Object, now int64) Object {
-	item := objectCopy(input)
+	return filterItemVariantsInPlace(objectCopy(input), now)
+}
+
+func filterItemVariantsInPlace(item Object, now int64) Object {
 	if !readyState(item) || Str(item["type"]) != "video" {
 		return item
 	}
 	variants := Slice(item["variants"])
+	hasMux := false
+	for _, value := range variants {
+		v := Map(value)
+		if readyState(v) && Str(Map(v["delivery"])["kind"]) == "mux" {
+			hasMux = true
+			break
+		}
+	}
+	if !hasMux {
+		return item
+	}
 	completeFiles, files := make([]Object, 0), make([]Object, 0)
 	for _, value := range variants {
 		v := Map(value)
@@ -242,16 +256,22 @@ func PublicView(payload Object, debug bool, now int64) Object {
 	if Str(payload["code"]) != "OK" {
 		return Clone(payload)
 	}
+	// Single deep clone of data so downstream item filtering, source projection,
+	// and default selection operate in-place without mutating payload.
 	data := objectCopy(Map(payload["data"]))
 	projectPublicSources(data)
 	if nonNullField(data, "refresh_url") {
 		data["refresh_url"] = ViewURL(Str(data["refresh_url"]), debug)
 	}
-	items := make(Array, 0, len(Slice(data["items"])))
-	for _, value := range Slice(data["items"]) {
-		item := objectCopy(Map(value))
+	rawItems := Slice(data["items"])
+	items := make(Array, 0, len(rawItems))
+	for _, value := range rawItems {
+		item := Map(value)
+		if item == nil {
+			item = Object{}
+		}
 		if !debug {
-			item = FilterItemVariants(item, now)
+			item = filterItemVariantsInPlace(item, now)
 		}
 		if nonNullField(item, "resolve_url") {
 			item["resolve_url"] = ViewURL(Str(item["resolve_url"]), debug)
@@ -259,7 +279,7 @@ func PublicView(payload Object, debug bool, now int64) Object {
 		items = append(items, item)
 	}
 	data["items"] = items
-	out := FinalizeData(data, now)
+	out := finalizeDataInPlace(data, now)
 	if warnings := Slice(payload["warnings"]); len(warnings) > 0 {
 		out["warnings"] = CloneValue(warnings)
 	}

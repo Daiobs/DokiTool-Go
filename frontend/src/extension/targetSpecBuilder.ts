@@ -602,16 +602,16 @@ export function buildChecklistSubfolderEnqueueItems(params: {
       }
     }
 
-    const itemOptions = buildSidePanelQualityOptions(media, item, apiOrigin);
     const chosen =
-      (explicitOption && explicitOption.downloadable ? explicitOption : null) ??
-      selectPreferredQualityOption(
-        itemOptions,
-        item,
-        settings.qualityPreference,
-        media,
-        apiOrigin,
-      );
+      explicitOption && explicitOption.downloadable
+        ? explicitOption
+        : selectPreferredQualityOption(
+            buildSidePanelQualityOptions(media, item, apiOrigin),
+            item,
+            settings.qualityPreference,
+            media,
+            apiOrigin,
+          );
     if (!chosen || !chosen.downloadable) continue;
 
     // Images use clean `001.jpg` numbering; multi-P episodes include clean episode title `001_第一集.mp4`
@@ -658,6 +658,201 @@ export function buildChecklistSubfolderEnqueueItems(params: {
   }
 
   return out;
+}
+
+/**
+ * Lightweight ZIP eligibility check for interactive checklist UI state (`zipPreviewDecision`).
+ * Preserves 100% parity with `buildChecklistZipEnqueueItem` while skipping filename,
+ * refreshContext, and zipEntry array allocation on every checkbox toggle.
+ */
+export function evaluateChecklistZipEligibility(params: {
+  media: UnifiedMedia;
+  entries: ChecklistItemSelectionEntry[];
+  settings: ExtensionSettings;
+  livePhotoFilter: LivePhotoSaveFilter;
+  resolveItemOptions?: (item: MediaItem) => SidePanelQualityOption[];
+}): { ok: true; reason: "" } | { ok: false; reason: string } {
+  const { media, entries, settings, livePhotoFilter, resolveItemOptions } = params;
+
+  if (
+    platformUsesTbvideo(media.platform) &&
+    entries.some((e) => e.item.type === "video")
+  ) {
+    return {
+      ok: false,
+      reason: "该平台视频不支持内存打包 ZIP，请使用「存子文件夹」直接落盘",
+    };
+  }
+
+  const apiOrigin = resolveSafeApiOrigin(settings.apiBaseUrl);
+  const extraAllowedOrigins = buildExtraAllowedOrigins(apiOrigin);
+  let knownBytes = 0;
+  let eligibleItemCount = 0;
+
+  const checkLeafResource = (resource: Resource): { ok: true } | { ok: false; reason: string } => {
+    const probe = buildLeafResourceSpec({
+      media,
+      resource,
+      filename: "probe.bin",
+      apiOrigin,
+    });
+    if (probe.spec.kind === "hls") {
+      return {
+        ok: false,
+        reason: "HLS 流媒体分片条目请使用「存子文件夹」流式落盘",
+      };
+    }
+    if (!hasWhitelistedRoute(probe.spec.routes, extraAllowedOrigins)) {
+      return {
+        ok: false,
+        reason:
+          "该长尾站点媒体域名不在扩展打包白名单内，请使用「存子文件夹」直接通过浏览器原生保存",
+      };
+    }
+    if (
+      probe.spec.segments?.some((seg) => {
+        const segRoutes = seg.routes?.length
+          ? seg.routes
+          : seg.url
+            ? [seg.url]
+            : [];
+        return !hasWhitelistedRoute(segRoutes, extraAllowedOrigins);
+      })
+    ) {
+      return {
+        ok: false,
+        reason:
+          "该长尾站点媒体域名不在扩展打包白名单内，请使用「存子文件夹」直接通过浏览器原生保存",
+      };
+    }
+    knownBytes += parsePositiveSafeBytes(probe.spec.sizeBytes);
+    if (knownBytes > MAX_EXTENSION_ZIP_BYTES) {
+      return {
+        ok: false,
+        reason: "已选文件体积超过 500 MB 打包上限，请使用「存子文件夹」（无体积限制）",
+      };
+    }
+    eligibleItemCount += 1;
+    return { ok: true };
+  };
+
+  for (const { item, explicitOption } of entries) {
+    if (!readyItem(item)) continue;
+
+    if (item.type === "live_photo") {
+      const pairVariant = item.variants.find(
+        (v): v is ReadyVariant => readyVariant(v) && v.delivery.kind === "pair",
+      );
+      if (pairVariant && pairVariant.delivery.kind === "pair") {
+        const motionRes = pairVariant.delivery.resources.find(
+          (r) => r.role === "motion" || r.role === "video",
+        );
+        const imageRes = pairVariant.delivery.resources.find(
+          (r) => r.role === "image",
+        );
+        if (
+          (livePhotoFilter === "both" ||
+            livePhotoFilter === "motion" ||
+            livePhotoFilter === "video") &&
+          motionRes
+        ) {
+          const r = checkLeafResource(motionRes);
+          if (!r.ok) return r;
+        }
+        if (
+          (livePhotoFilter === "both" || livePhotoFilter === "image") &&
+          imageRes
+        ) {
+          const r = checkLeafResource(imageRes);
+          if (!r.ok) return r;
+        }
+        continue;
+      }
+    }
+
+    const chosen =
+      explicitOption && explicitOption.downloadable
+        ? explicitOption
+        : selectPreferredQualityOption(
+            resolveItemOptions
+              ? resolveItemOptions(item)
+              : buildSidePanelQualityOptions(media, item, apiOrigin),
+            item,
+            settings.qualityPreference,
+            media,
+            apiOrigin,
+          );
+    if (!chosen || !chosen.downloadable) continue;
+
+    if (chosen.muxPair && chosen.directUrl && isValidGooglevideoPlaybackUrl(chosen.directUrl)) {
+      return {
+        ok: false,
+        reason:
+          "YouTube 4K/高画质分离流需使用「存子文件夹」逐集无损合流（零内存上限）",
+      };
+    }
+    if (chosen.dashMux) {
+      return {
+        ok: false,
+        reason:
+          "DASH 音视频分离流需使用「存子文件夹」逐集无损合流（零内存上限）",
+      };
+    }
+    if (chosen.downloadTarget.kind === "hls") {
+      return {
+        ok: false,
+        reason: "HLS 流媒体分片条目请使用「存子文件夹」流式落盘",
+      };
+    }
+
+    const routes = chosen.routes.length
+      ? chosen.routes
+      : chosen.directUrl
+        ? [chosen.directUrl]
+        : [];
+    if (!hasWhitelistedRoute(routes, extraAllowedOrigins)) {
+      return {
+        ok: false,
+        reason:
+          "该长尾站点媒体域名不在扩展打包白名单内，请使用「存子文件夹」直接通过浏览器原生保存",
+      };
+    }
+    if (
+      chosen.downloadTarget.kind === "segments" &&
+      chosen.variant.delivery.kind === "segments"
+    ) {
+      const targetContext = buildExtensionTargetContext(apiOrigin);
+      const chunks = [
+        ...(chosen.variant.delivery.init ? [chosen.variant.delivery.init] : []),
+        ...chosen.variant.delivery.pieces,
+      ];
+      const hasBlockedSegment = chunks.some((chunk) => {
+        const segRoutes = deliveryRoutes(chunk.sources, targetContext);
+        return !hasWhitelistedRoute(segRoutes, extraAllowedOrigins);
+      });
+      if (hasBlockedSegment) {
+        return {
+          ok: false,
+          reason:
+            "该长尾站点媒体域名不在扩展打包白名单内，请使用「存子文件夹」直接通过浏览器原生保存",
+        };
+      }
+    }
+
+    knownBytes += parsePositiveSafeBytes(chosen.sizeBytes);
+    if (knownBytes > MAX_EXTENSION_ZIP_BYTES) {
+      return {
+        ok: false,
+        reason: "已选文件体积超过 500 MB 打包上限，请使用「存子文件夹」（无体积限制）",
+      };
+    }
+    eligibleItemCount += 1;
+  }
+
+  if (eligibleItemCount === 0) {
+    return { ok: false, reason: "没有可打包的已就绪条目" };
+  }
+  return { ok: true, reason: "" };
 }
 
 export function buildChecklistZipEnqueueItem(params: {

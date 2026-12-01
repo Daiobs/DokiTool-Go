@@ -361,6 +361,8 @@ async function runParseUrl(
       : extractFirstActiveParseUrl(rawCandidate);
   if (!matched) {
     parseGeneration += 1;
+    inFlightResolves.clear();
+    resolvingItemIds.value = new Set();
     isParsing.value = false;
     parseStageText.value = "";
     activeMedia.value = null;
@@ -387,6 +389,8 @@ async function runParseUrl(
     activeResultDedupeKey.value = "";
   }
   const myGen = ++parseGeneration;
+  inFlightResolves.clear();
+  resolvingItemIds.value = new Set();
   isParsing.value = true;
   parseStageText.value = "";
   parseError.value = "";
@@ -571,6 +575,8 @@ async function handlePendingIntent(intent: PendingPanelIntent | null) {
   await runParseUrl(intent.url, isSameAsTab ? "tab" : "manual");
 }
 
+let snapshotConfirmedEmptyIntent = false;
+
 function applySnapshot(snapshot: ExtensionStateSnapshot) {
   const prevToken = settings.value.bearerToken.trim();
   const prevUrl = settings.value.apiBaseUrl.trim();
@@ -593,9 +599,11 @@ function applySnapshot(snapshot: ExtensionStateSnapshot) {
     void refreshOwnerStatsSilently({ targetSettings: snapshot.settings });
   }
   if (snapshot.pendingIntent) {
+    snapshotConfirmedEmptyIntent = false;
     tabSync.value = snapshot.tabSync;
     void handlePendingIntent(snapshot.pendingIntent);
   } else {
+    snapshotConfirmedEmptyIntent = true;
     evaluateTabSync(snapshot.tabSync);
   }
 }
@@ -708,7 +716,9 @@ function handleLazyItemResolve(
     done(item);
     return;
   }
-  const existing = inFlightResolves.get(item.id);
+  const startGen = parseGeneration;
+  const resolveKey = `${startGen}:${item.id}`;
+  const existing = inFlightResolves.get(resolveKey);
   if (existing) {
     void existing.then(done);
     return;
@@ -720,7 +730,8 @@ function handleLazyItemResolve(
   nextSet.add(item.id);
   resolvingItemIds.value = nextSet;
 
-  const promise = (async (): Promise<MediaItem | null> => {
+  let promise: Promise<MediaItem | null> | null = null;
+  promise = (async (): Promise<MediaItem | null> => {
     try {
       const rpc = resolveUrl
         ? await sendSidePanelRequest({
@@ -733,6 +744,9 @@ function handleLazyItemResolve(
             type: "PARSE_URL",
             url: refreshFallbackUrl,
           });
+      if (startGen !== parseGeneration) {
+        return null;
+      }
       if (!rpc.ok) {
         showToast(rpc.error || "分集解析失败", "error");
         return null;
@@ -775,14 +789,18 @@ function handleLazyItemResolve(
       }
       return resolvedItem;
     } finally {
-      inFlightResolves.delete(item.id);
-      const cleanSet = new Set(resolvingItemIds.value);
-      cleanSet.delete(item.id);
-      resolvingItemIds.value = cleanSet;
+      if (inFlightResolves.get(resolveKey) === promise) {
+        inFlightResolves.delete(resolveKey);
+      }
+      if (startGen === parseGeneration) {
+        const cleanSet = new Set(resolvingItemIds.value);
+        cleanSet.delete(item.id);
+        resolvingItemIds.value = cleanSet;
+      }
     }
   })();
 
-  inFlightResolves.set(item.id, promise);
+  inFlightResolves.set(resolveKey, promise);
   void promise.then(done);
 }
 
@@ -973,8 +991,8 @@ onMounted(async () => {
     initialStateReady.value = true;
   }
 
-  // Cold-start safety net: check session pending intent directly if none consumed yet
-  if (consumedIntentIds.size === 0) {
+  // Cold-start safety net: check session pending intent directly only if snapshot did not confirm empty intent
+  if (consumedIntentIds.size === 0 && !snapshotConfirmedEmptyIntent) {
     const intentRes = await sendSidePanelRequest({ type: "CONSUME_INTENT" });
     if (intentRes.ok && intentRes.data.intent) {
       await handlePendingIntent(intentRes.data.intent);

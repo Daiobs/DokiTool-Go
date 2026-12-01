@@ -4,11 +4,15 @@ Zero third-party dependencies (Python 3.9+ standard library only).
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+import copy
 import json
 import random
 import re
+import sys
+import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 import urllib.error
 import urllib.parse
 
@@ -20,6 +24,7 @@ from security import (
     SafeHTTPFetcher,
     SecurityError,
     load_api_token,
+    load_api_token_with_source,
     redact_sensitive,
     validate_api_base,
     validate_token,
@@ -165,11 +170,13 @@ class DokiToolAPIError(RuntimeError):
         *,
         retryable: bool = False,
         retry_after: int | None = None,
+        extra_secrets: Sequence[str] = (),
     ) -> None:
-        clean_msg = redact_sensitive(message)
-        super().__init__(f"HTTP {status} {code}: {clean_msg}")
+        clean_code = redact_sensitive(code, extra_secrets=extra_secrets)
+        clean_msg = redact_sensitive(message, extra_secrets=extra_secrets)
+        super().__init__(f"HTTP {status} {clean_code}: {clean_msg}")
         self.status = status
-        self.code = code
+        self.code = clean_code
         self.api_message = clean_msg
         self.retryable = retryable
         self.retry_after = retry_after
@@ -223,7 +230,9 @@ def _validate_api_relative_path(
     return cleaned
 
 
-def _parse_error_payload(body: bytes, status: int) -> tuple[str, str, bool, int | None]:
+def _parse_error_payload(
+    body: bytes, status: int, *, extra_secrets: Sequence[str] = ()
+) -> tuple[str, str, bool, int | None]:
     raw_text = body.decode("utf-8", errors="replace")
     try:
         payload = json.loads(raw_text) if raw_text else {}
@@ -238,7 +247,12 @@ def _parse_error_payload(body: bytes, status: int) -> tuple[str, str, bool, int 
     retry_after = err.get("retry_after_seconds")
     if not isinstance(retry_after, int) or retry_after < 1:
         retry_after = None
-    return code, redact_sensitive(message), retryable, retry_after
+    return (
+        redact_sensitive(code, extra_secrets=extra_secrets),
+        redact_sensitive(message, extra_secrets=extra_secrets),
+        retryable,
+        retry_after,
+    )
 
 
 def _compute_backoff(
@@ -272,14 +286,46 @@ class DokiToolClient:
         no_proxy: bool = False,
         sleep_fn: Callable[[float], None] = time.sleep,
         fetcher: SafeHTTPFetcher | None = None,
+        parse_cache_ttl: float = 0.0,
+        parse_cache_max_entries: int = 32,
     ) -> None:
         self.api_base = validate_api_base(api_base)
-        self._token = validate_token(token) if token is not None else load_api_token(required=False)
+        if token is not None:
+            self._token: str | None = validate_token(token)
+            self._token_source: str | None = "explicit"
+        else:
+            self._token, self._token_source = load_api_token_with_source(required=False)
+            if self._token_source == "DOKITOOL_OWNER_TOKEN":
+                sys.stderr.write(
+                    "[dokitool-agent] notice: DOKITOOL_API_TOKEN is unset; falling back to privileged "
+                    "DOKITOOL_OWNER_TOKEN (set DOKITOOL_API_TOKEN for least-privilege parse/download)\n"
+                )
         self.timeout = timeout
         self.max_retries = max(0, int(max_retries))
         self.no_proxy = bool(no_proxy)
         self._sleep = sleep_fn
         self.fetcher = fetcher or SafeHTTPFetcher(timeout=timeout, no_proxy=self.no_proxy)
+        self._parse_cache_ttl = max(0.0, float(parse_cache_ttl))
+        self._parse_cache_max = max(1, int(parse_cache_max_entries))
+        self._parse_cache_lock = threading.Lock()
+        self._parse_cache: OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+
+    def _extra_secrets(self) -> tuple[str, ...]:
+        return (self._token,) if self._token else ()
+
+    def close(self) -> None:
+        close_fn = getattr(self.fetcher, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    def invalidate_parse_cache(self, url: str | None = None) -> None:
+        with self._parse_cache_lock:
+            if url is None:
+                self._parse_cache.clear()
+                return
+            cleaned = url.strip()
+            for k in [k for k in self._parse_cache if k[0] == cleaned]:
+                del self._parse_cache[k]
 
     @property
     def has_token(self) -> bool:
@@ -309,13 +355,17 @@ class DokiToolClient:
                     timeout=self.timeout,
                 )
             except HTTPStatusError as exc:
-                code, message, retryable, retry_after = _parse_error_payload(exc.body, exc.status)
+                secrets_tuple = self._extra_secrets()
+                code, message, retryable, retry_after = _parse_error_payload(
+                    exc.body, exc.status, extra_secrets=secrets_tuple
+                )
                 if exc.status == 401:
                     raise DokiToolAuthError(
                         401,
                         code,
                         f"{message} (verify DOKITOOL_API_TOKEN / DOKITOOL_OWNER_TOKEN)",
                         retryable=False,
+                        extra_secrets=secrets_tuple,
                     ) from exc
                 if exc.status == 429:
                     rate_attempts += 1
@@ -326,7 +376,7 @@ class DokiToolClient:
                         continue
                     raise DokiToolAPIError(
                         429, code, f"{message} (rate limit retries exhausted)",
-                        retryable=True, retry_after=retry_after,
+                        retryable=True, retry_after=retry_after, extra_secrets=secrets_tuple,
                     ) from exc
                 if exc.status == 503 and retryable and code != "SERVICE_NOT_CONFIGURED":
                     transient_attempts += 1
@@ -353,14 +403,19 @@ class DokiToolClient:
                         )
                         continue
                 raise DokiToolAPIError(
-                    exc.status, code, message, retryable=retryable, retry_after=retry_after
+                    exc.status, code, message, retryable=retryable, retry_after=retry_after,
+                    extra_secrets=secrets_tuple,
                 ) from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 transient_attempts += 1
                 if transient_attempts <= min(2, self.max_retries):
                     self._sleep(min(10.0, 1.0 * (2 ** (transient_attempts - 1))))
                     continue
-                raise DokiToolAPIError(0, "NETWORK_ERROR", redact_sensitive(str(exc)), retryable=True) from exc
+                secrets_tuple = self._extra_secrets()
+                raise DokiToolAPIError(
+                    0, "NETWORK_ERROR", redact_sensitive(str(exc), extra_secrets=secrets_tuple),
+                    retryable=True, extra_secrets=secrets_tuple,
+                ) from exc
 
             try:
                 payload = json.loads(resp.body.decode("utf-8"))
@@ -375,6 +430,7 @@ class DokiToolClient:
                     str(err.get("code") or payload.get("code") or "UNKNOWN"),
                     str(err.get("message") or "API returned non-OK code"),
                     retryable=bool(err.get("retryable")),
+                    extra_secrets=self._extra_secrets(),
                 )
             if not isinstance(payload.get("data"), dict):
                 raise DokiToolAPIError(
@@ -388,17 +444,48 @@ class DokiToolClient:
         qs = urllib.parse.urlencode({"schema_version": SCHEMA_VERSION})
         return self.api_get(f"/api/platforms?{qs}")
 
-    def parse(self, url: str, *, platform: str | None = None, debug: bool = False) -> dict[str, Any]:
+    def parse(
+        self,
+        url: str,
+        *,
+        platform: str | None = None,
+        debug: bool = False,
+        bypass_cache: bool = False,
+    ) -> dict[str, Any]:
         cleaned = (url or "").strip()
         if not cleaned:
             raise DokiToolAPIError(400, "INVALID_INPUT", "URL or share text must not be empty")
+        norm_platform = ""
         params: dict[str, str] = {"schema_version": SCHEMA_VERSION, "url": cleaned}
         if platform and platform.strip().lower() != "all":
-            params["platform"] = platform.strip()
+            norm_platform = platform.strip()
+            params["platform"] = norm_platform
         if debug:
             params["debug"] = "1"
+        use_cache = self._parse_cache_ttl > 0.0 and not debug and not bypass_cache
+        cache_key = (cleaned, norm_platform)
+        if use_cache:
+            now = time.monotonic()
+            with self._parse_cache_lock:
+                entry = self._parse_cache.get(cache_key)
+                if entry is not None:
+                    exp, cached_payload = entry
+                    if now < exp:
+                        self._parse_cache.move_to_end(cache_key)
+                        return copy.deepcopy(cached_payload)
+                    del self._parse_cache[cache_key]
         qs = urllib.parse.urlencode(params)
-        return self.api_get(f"/api/parse?{qs}")
+        payload = self.api_get(f"/api/parse?{qs}")
+        if use_cache:
+            with self._parse_cache_lock:
+                self._parse_cache[cache_key] = (
+                    time.monotonic() + self._parse_cache_ttl,
+                    copy.deepcopy(payload),
+                )
+                self._parse_cache.move_to_end(cache_key)
+                while len(self._parse_cache) > self._parse_cache_max:
+                    self._parse_cache.popitem(last=False)
+        return payload
 
     def resolve(self, resolve_url: str) -> dict[str, Any]:
         rel = _validate_api_relative_path(resolve_url, required_path="/api/resolve", require_query=True)
@@ -433,7 +520,9 @@ class DokiToolClient:
             }
         except HTTPStatusError as exc:
             elapsed_ms = int((time.monotonic() - t0) * 1000)
-            code, _msg, retryable, _retry_after = _parse_error_payload(exc.body, exc.status)
+            code, _msg, retryable, _retry_after = _parse_error_payload(
+                exc.body, exc.status, extra_secrets=self._extra_secrets()
+            )
             return {
                 "http_status": exc.status,
                 "code": code,
@@ -447,7 +536,7 @@ class DokiToolClient:
                 "code": "NETWORK_ERROR",
                 "retryable": True,
                 "latency_ms": elapsed_ms,
-                "note": redact_sensitive(str(exc)),
+                "note": redact_sensitive(str(exc), extra_secrets=self._extra_secrets()),
             }
 
     def refresh(
@@ -458,15 +547,20 @@ class DokiToolClient:
         item_resolve_url: str | None = None,
     ) -> dict[str, Any]:
         """Refresh expired URLs via resolve_url -> data.refresh_url -> re-parse fallback."""
+        source_url = data.get("source_url") if isinstance(data.get("source_url"), str) else None
+        if fallback_url:
+            self.invalidate_parse_cache(fallback_url)
+        if source_url:
+            self.invalidate_parse_cache(source_url)
         if isinstance(item_resolve_url, str) and item_resolve_url.strip():
             return self.resolve(item_resolve_url)
         refresh_url = data.get("refresh_url")
         if isinstance(refresh_url, str) and refresh_url.strip():
             rel = _validate_api_relative_path(refresh_url, required_path="/api/parse", require_query=True)
             return self.api_get(rel)
-        target_url = fallback_url or (data.get("source_url") if isinstance(data.get("source_url"), str) else None)
+        target_url = fallback_url or source_url
         if target_url:
-            return self.parse(target_url)
+            return self.parse(target_url, bypass_cache=True)
         raise DokiToolAPIError(400, "REFRESH_UNAVAILABLE", "No resolve_url, refresh_url, or source_url available")
 
 
@@ -1001,7 +1095,9 @@ def _recommend_item_selection(
     }
 
 
-def summarize_parse_result(envelope: dict[str, Any], *, include_raw: bool = False) -> dict[str, Any]:
+def summarize_parse_result(
+    envelope: dict[str, Any], *, include_raw: bool = False, extra_secrets: Sequence[str] = ()
+) -> dict[str, Any]:
     """Produce a compact, agent-friendly view of a unified-v1 parse/resolve envelope."""
     data = envelope.get("data") if isinstance(envelope.get("data"), dict) else {}
     raw_items = data.get("items") if isinstance(data.get("items"), list) else []
@@ -1056,7 +1152,7 @@ def summarize_parse_result(envelope: dict[str, Any], *, include_raw: bool = Fals
             if not isinstance(warn, dict):
                 continue
             w_code = str(warn.get("code") or "").strip()
-            w_msg = redact_sensitive(str(warn.get("message") or "").strip())
+            w_msg = redact_sensitive(str(warn.get("message") or "").strip(), extra_secrets=extra_secrets)
             if not w_code or not w_msg:
                 continue
             w_item = str(warn.get("item_id") or "").strip()

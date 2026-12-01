@@ -409,20 +409,19 @@ func SelectDefault(input Object, now int64) Object {
 
 // SelectDefaultForPlatform applies platform-scoped default eligibility rules without mutating input.
 func SelectDefaultForPlatform(platform string, input Object, now int64) Object {
-	item := objectCopy(input)
-	delete(item, "default_unavailable_reason")
-	delete(item, "higher_quality_variants")
-	item["default"] = nil
+	return selectDefaultForPlatformInPlace(platform, objectCopy(input), now)
+}
+
+func computeDefaultSelection(platform string, item Object, now int64) (Object, string, Array) {
 	if !readyState(item) {
 		reason := "unavailable"
 		if Str(item["state"]) == "deferred" {
 			reason = "needs_resolve"
 		}
-		item["default_unavailable_reason"] = reason
-		return item
+		return nil, reason, nil
 	}
 	variants := Slice(item["variants"])
-	usableFiles := make([]Object, 0)
+	usableFiles := make([]Object, 0, len(variants))
 	for _, value := range variants {
 		v := Map(value)
 		if readyState(v) && Str(Map(v["delivery"])["kind"]) == "file" && DeliveryUsable(Map(v["delivery"]), now) {
@@ -461,21 +460,21 @@ func SelectDefaultForPlatform(platform string, input Object, now int64) Object {
 	if len(highest) > 0 {
 		selected := highest[0].variant
 		selectedGeom := highest[0].geom
+		var projection Object
 		for _, value := range Slice(Map(selected["delivery"])["sources"]) {
 			source := Map(value)
 			if !SourceUsable(source, now) {
 				continue
 			}
-			projection := Object{"variant_id": selected["id"], "url": source["url"]}
+			projection = Object{"variant_id": selected["id"], "url": source["url"]}
 			for _, fields := range [][2]string{{"id", "source_id"}, {"access", "access"}, {"expires_at", "expires_at"}} {
 				if nonNullField(source, fields[0]) {
 					projection[fields[1]] = source[fields[0]]
 				}
 			}
-			item["default"] = projection
 			break
 		}
-		higher := Array{}
+		var higher Array
 		if selectedGeom.known {
 			for _, value := range variants {
 				v := Map(value)
@@ -487,10 +486,7 @@ func SelectDefaultForPlatform(platform string, input Object, now int64) Object {
 				}
 			}
 		}
-		if len(higher) > 0 {
-			item["higher_quality_variants"] = higher
-		}
-		return item
+		return projection, "", higher
 	}
 	reason := "unavailable"
 	for _, value := range variants {
@@ -520,17 +516,42 @@ func SelectDefaultForPlatform(platform string, input Object, now int64) Object {
 			}
 		}
 	}
-	item["default_unavailable_reason"] = reason
+	return nil, reason, nil
+}
+
+func selectDefaultForPlatformInPlace(platform string, item Object, now int64) Object {
+	delete(item, "default_unavailable_reason")
+	delete(item, "higher_quality_variants")
+	projection, reason, higher := computeDefaultSelection(platform, item, now)
+	if projection != nil {
+		item["default"] = projection
+		if len(higher) > 0 {
+			item["higher_quality_variants"] = higher
+		}
+		return item
+	}
+	item["default"] = nil
+	if reason != "" {
+		item["default_unavailable_reason"] = reason
+	}
 	return item
 }
 
 func FinalizeData(input Object, now int64) Object {
-	data := objectCopy(input)
+	return finalizeDataInPlace(objectCopy(input), now)
+}
+
+func finalizeDataInPlace(data Object, now int64) Object {
 	platform := Str(data["platform"])
 	data["generated_at"] = time.Unix(now, 0).UTC().Format(time.RFC3339)
-	items := make(Array, 0, len(Slice(data["items"])))
-	for _, value := range Slice(data["items"]) {
-		items = append(items, SelectDefaultForPlatform(platform, Map(value), now))
+	rawItems := Slice(data["items"])
+	items := make(Array, 0, len(rawItems))
+	for _, value := range rawItems {
+		item := Map(value)
+		if item == nil {
+			item = Object{}
+		}
+		items = append(items, selectDefaultForPlatformInPlace(platform, item, now))
 	}
 	data["items"] = items
 	return Object{"schema_version": SchemaVersion, "code": "OK", "data": data}

@@ -190,6 +190,21 @@ export function createBackgroundController(
     return list;
   };
 
+  const getBroadcastTasks = (): ExtensionDownloadTask[] => {
+    const list: ExtensionDownloadTask[] = [];
+    for (const id of taskOrder) {
+      const t = tasks.get(id);
+      if (!t) continue;
+      if (t.retryPayload?.kind === "spec") {
+        const { retryPayload: _omitted, ...lite } = t;
+        list.push({ ...lite, canRetry: true });
+      } else {
+        list.push(t.retryPayload ? { ...t, canRetry: true } : { ...t });
+      }
+    }
+    return list;
+  };
+
   const countActiveTasks = (): number => {
     let count = 0;
     for (const task of tasks.values()) {
@@ -231,7 +246,7 @@ export function createBackgroundController(
     }
     broadcastToSidePanels({
       type: "TASKS_UPDATED",
-      tasks: getOrderedTasks(),
+      tasks: getBroadcastTasks(),
       ...(savedWorkFingerprints ? { savedWorkFingerprints } : {}),
     });
   };
@@ -293,6 +308,7 @@ export function createBackgroundController(
     storage,
     nowFn,
     offscreenIdleCloseMs,
+    maxConcurrentSpecDispatches: maxBatchDownloadConcurrency,
     isDisposed: () => disposed,
     nextId,
     tasks,
@@ -524,14 +540,12 @@ export function createBackgroundController(
           tasks.set(req.taskId, resetTask);
           badgeController.updateBadge();
           await broadcastTasksUpdated();
-          void trackBackgroundJob(
-            downloadCoordinator.dispatchSpecTaskToOffscreen(
-              req.taskId,
-              retryPayload.spec,
-              needsManualRefresh
-                ? { forceRefresh: true, skipAutoRefresh: true }
-                : undefined,
-            ),
+          downloadCoordinator.scheduleSpecDispatch(
+            req.taskId,
+            retryPayload.spec,
+            needsManualRefresh
+              ? { forceRefresh: true, skipAutoRefresh: true }
+              : undefined,
           );
           return okRpc({ task: resetTask });
         }
@@ -619,31 +633,31 @@ export function createBackgroundController(
     sender: unknown,
     expectedPagePath: "/sidepanel.html" | "/offscreen.html",
   ): boolean => {
-    if (!sender || typeof sender !== "object") return true;
+    if (!sender || typeof sender !== "object") return false;
     const s = sender as { id?: unknown; url?: unknown; tab?: unknown };
-    const selfId = chromeApi.runtime.id;
-    if (typeof s.id === "string" && s.id && selfId && s.id !== selfId) {
+    const selfId =
+      typeof chromeApi.runtime.id === "string" ? chromeApi.runtime.id.trim() : "";
+    const senderId = typeof s.id === "string" ? s.id.trim() : "";
+    if (!selfId || !senderId || senderId !== selfId) {
+      return false;
+    }
+    if (s.tab !== undefined && expectedPagePath !== "/sidepanel.html") {
+      // Offscreen documents never run in browser tabs; a tab sender is only
+      // accepted for sidepanel.html when Chrome reports the exact extension URL.
       return false;
     }
     const rawUrl = typeof s.url === "string" ? s.url.trim() : "";
-    if (s.tab !== undefined) {
-      // Offscreen documents never run in browser tabs; a tab sender is only
-      // accepted for sidepanel.html when Chrome reports the exact extension URL.
-      if (expectedPagePath !== "/sidepanel.html" || !rawUrl) {
-        return false;
-      }
+    if (!rawUrl) {
+      return false;
     }
-    if (rawUrl) {
-      try {
-        const parsed = new URL(rawUrl);
-        if (parsed.protocol !== "chrome-extension:") return false;
-        if (selfId && parsed.hostname !== selfId) return false;
-        return parsed.pathname === expectedPagePath;
-      } catch {
-        return false;
-      }
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== "chrome-extension:") return false;
+      if (parsed.hostname !== selfId) return false;
+      return parsed.pathname === expectedPagePath;
+    } catch {
+      return false;
     }
-    return true;
   };
 
   // STRICT MV3 IPC CONTRACT:
@@ -730,6 +744,10 @@ export function createBackgroundController(
 
   chromeApi.runtime.onConnect?.addListener((port) => {
     if (port.name === SIDEPANEL_PORT_NAME) {
+      if (!isTrustedInternalSender(port.sender, "/sidepanel.html")) {
+        port.disconnect?.();
+        return;
+      }
       sidePanelPorts.add(port);
       badgeController.flushIfThrottled();
       port.onDisconnect?.addListener(() => {
@@ -749,6 +767,10 @@ export function createBackgroundController(
     }
 
     if (port.name === OFFSCREEN_PORT_NAME) {
+      if (!isTrustedInternalSender(port.sender, "/offscreen.html")) {
+        port.disconnect?.();
+        return;
+      }
       offscreenPort = port;
       downloadCoordinator.setOffscreenDocumentOpen(true);
       port.onMessage?.addListener((msg) => {
@@ -790,7 +812,7 @@ export function createBackgroundController(
   });
 
   chromeApi.permissions?.onAdded?.addListener(() => {
-    void dnrManager.syncDynamicDnrRules().catch(() => {});
+    void dnrManager.syncDynamicDnrRules(undefined, { force: true }).catch(() => {});
   });
 
   chromeApi.runtime.onInstalled?.addListener(() => {
@@ -810,7 +832,7 @@ export function createBackgroundController(
       // Ignore if sidePanel unavailable in unit test stub
     }
     await Promise.all([
-      dnrManager.syncDynamicDnrRules().catch(() => []),
+      dnrManager.syncDynamicDnrRules(undefined, { force: true }).catch(() => []),
       tabSyncFirewall.registerContextMenus().catch(() => {}),
       taskHistoryStore.ensureHydrated().catch(() => []),
     ]);

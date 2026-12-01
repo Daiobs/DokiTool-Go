@@ -339,7 +339,7 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
               v-if="
                 (task.status === 'failed' || task.status === 'cancelled') &&
                 !task.unwhitelistedHost &&
-                (!task.persistedFromHistory || Boolean(task.retryPayload))
+                (!task.persistedFromHistory || Boolean(task.canRetry ?? task.retryPayload))
               "
               type="button"
               class="sp-btn sp-btn--secondary sp-btn--xs"

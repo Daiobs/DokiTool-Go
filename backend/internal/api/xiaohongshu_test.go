@@ -92,6 +92,7 @@ func xhsHTTPJSON(t *testing.T, got, want any) {
 }
 
 func TestXiaohongshuHTTPFrozenPHP(t *testing.T) {
+	t.Parallel()
 	body, err := os.ReadFile("../platform/xiaohongshu/testdata/php-baseline.json")
 	if err != nil {
 		t.Fatal(err)

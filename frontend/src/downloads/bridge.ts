@@ -29,6 +29,7 @@ export function releaseBridge(id: string): void {
     connection = undefined;
     releaseTimer = undefined;
   }, 4000);
+  (releaseTimer as { unref?: () => void })?.unref?.();
 }
 
 export function connectBridge(): Promise<ServiceWorker> {

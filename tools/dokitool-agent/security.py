@@ -37,7 +37,7 @@ _FORBIDDEN_IPV6_NETS = tuple(ipaddress.ip_network(c) for c in (
 _WINDOWS_RESERVED = frozenset({
     "CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10)),
 })
-_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{4,}")
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[\x21-\x7e]{4,}")
 _URL_USERINFO_RE = re.compile(r"(?<![A-Za-z0-9+.-])(https?://)[^\s/@#\"'<>]+@")
 _URL_QUERY_RE = re.compile(r"(?<![A-Za-z0-9+.-])(https?://[^\s?#\"'<>]+)\?[^\s#\"'<>]+")
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
@@ -70,11 +70,12 @@ class FetchResponse:
 
 
 def redact_sensitive(text: str, extra_secrets: Sequence[str] = ()) -> str:
-    """Strip Bearer headers, env tokens, URL userinfo, and URL query strings from logs/errors."""
-    out = _BEARER_RE.sub("Bearer [REDACTED]", str(text or ""))
+    """Strip env/extra tokens, Bearer headers, URL userinfo, and URL query strings from logs/errors."""
+    out = str(text or "")
     env_vals = [(os.environ.get(k) or "").strip() for k in ("DOKITOOL_API_TOKEN", "DOKITOOL_OWNER_TOKEN")]
-    for secret in sorted({s for s in (*extra_secrets, *env_vals) if s and len(s) >= 8}, key=len, reverse=True):
+    for secret in sorted({s.strip() for s in (*extra_secrets, *env_vals) if isinstance(s, str) and len(s.strip()) >= 8}, key=len, reverse=True):
         out = out.replace(secret, "[REDACTED_TOKEN]")
+    out = _BEARER_RE.sub("Bearer [REDACTED]", out)
     return _URL_QUERY_RE.sub(r"\1?[REDACTED]", _URL_USERINFO_RE.sub(r"\1[REDACTED]@", out))
 
 
@@ -86,15 +87,26 @@ def validate_token(raw: str) -> str:
     return token
 
 
+def load_api_token_with_source(
+    *, required: bool = False, env: Mapping[str, str] | None = None
+) -> tuple[str | None, str | None]:
+    """Read token from DOKITOOL_API_TOKEN (fallback DOKITOOL_OWNER_TOKEN) and return (token, env_var)."""
+    source = os.environ if env is None else env
+    api_raw = (source.get("DOKITOOL_API_TOKEN") or "").strip()
+    if api_raw:
+        return validate_token(api_raw), "DOKITOOL_API_TOKEN"
+    owner_raw = (source.get("DOKITOOL_OWNER_TOKEN") or "").strip()
+    if owner_raw:
+        return validate_token(owner_raw), "DOKITOOL_OWNER_TOKEN"
+    if required:
+        raise SecurityError("Set DOKITOOL_API_TOKEN (or DOKITOOL_OWNER_TOKEN) in the environment")
+    return None, None
+
+
 def load_api_token(*, required: bool = False, env: Mapping[str, str] | None = None) -> str | None:
     """Read token strictly from DOKITOOL_API_TOKEN (fallback DOKITOOL_OWNER_TOKEN)."""
-    source = os.environ if env is None else env
-    raw = (source.get("DOKITOOL_API_TOKEN") or source.get("DOKITOOL_OWNER_TOKEN") or "").strip()
-    if not raw:
-        if required:
-            raise SecurityError("Set DOKITOOL_API_TOKEN (or DOKITOOL_OWNER_TOKEN) in the environment")
-        return None
-    return validate_token(raw)
+    token, _ = load_api_token_with_source(required=required, env=env)
+    return token
 
 
 def _parse_ip(raw_host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -249,12 +261,43 @@ def validate_remote_url(
 
 def is_bilibili_media_host(url: str) -> bool:
     """Narrow Bilibili CDN matcher (bilivideo.com/.cn, hdslb.com, and Bilibili Akamai UPOS/upgcxcode only)."""
-    parsed = urllib.parse.urlsplit(url)
-    host = (parsed.hostname or "").lower().rstrip(".")
+    if not isinstance(url, str):
+        return False
+    trimmed = url.strip()
+    if not trimmed or len(trimmed) > 4096:
+        return False
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F or ch in ("\\", "#") for ch in trimmed):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(trimmed)
+    except ValueError:
+        return False
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return False
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False
+    netloc = parsed.netloc
+    if not netloc or netloc.endswith(":") or "[" in netloc or "]" in netloc:
+        return False
+    if ":" in netloc:
+        host_part, port_part = netloc.rsplit(":", 1)
+        expected_port = "443" if scheme == "https" else "80"
+        if port_part != expected_port or ":" in host_part:
+            return False
+    else:
+        host_part = netloc
+    host_raw = host_part.lower()
+    host = host_raw[:-1] if host_raw.endswith(".") else host_raw
+    if not host or len(host) > 253 or _parse_ip(host) is not None:
+        return False
+    labels = host.split(".")
+    if len(labels) < 2 or not all(_DNS_LABEL_RE.match(lbl) for lbl in labels):
+        return False
     if host in ("bilivideo.com", "bilivideo.cn", "hdslb.com") or host.endswith((".bilivideo.com", ".bilivideo.cn", ".hdslb.com")):
         return True
-    if host.endswith(".akamaized.net"):
-        first = host.split(".", 1)[0]
+    if len(labels) >= 3 and host.endswith(".akamaized.net"):
+        first = labels[0]
         return host.startswith("upos-") or "bili" in first or "/upgcxcode/" in parsed.path.lower()
     return False
 

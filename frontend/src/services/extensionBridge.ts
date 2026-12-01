@@ -19,11 +19,33 @@ import {
 export { DOKITOOL_EXTENSION_ID };
 
 export const EXTENSION_BRIDGE_PING_TIMEOUT_MS = 800 as const;
+export const EXTENSION_BRIDGE_PING_CACHE_TTL_MS = 3000 as const;
 export const EXTENSION_BRIDGE_RPC_TIMEOUT_MS = 5000 as const;
 export const EXTENSION_BRIDGE_YOUTUBE_PARSE_TIMEOUT_MS = 30000 as const;
 export const EXTENSION_BRIDGE_TIKTOK_PARSE_TIMEOUT_MS = 35000 as const;
 
 const KNOWN_WEB_BRIDGE_CAPABILITIES = new Set<string>(WEB_BRIDGE_CAPABILITIES);
+const PING_INVALIDATING_CODES = new Set<string>([
+  "NO_CHROME_RUNTIME",
+  "BRIDGE_TIMEOUT",
+  "EXTENSION_UNAVAILABLE",
+  "EMPTY_RESPONSE",
+  "BRIDGE_ERROR",
+]);
+
+interface CachedPingEntry {
+  runtime: ChromeExternalRuntimeLike;
+  sendMessage: ChromeExternalRuntimeLike["sendMessage"];
+  extensionId: string;
+  state: ExtensionBridgeState;
+  cachedAt: number;
+}
+
+let cachedPing: CachedPingEntry | null = null;
+
+export function invalidateExtensionPingCache(): void {
+  cachedPing = null;
+}
 
 export interface ExtensionBridgeState {
   connected: boolean;
@@ -91,6 +113,9 @@ export async function sendExternalExtensionMessage<
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (!response.ok && response.code && PING_INVALIDATING_CODES.has(response.code)) {
+          cachedPing = null;
+        }
         resolve(response);
       };
 
@@ -163,7 +188,31 @@ export async function sendExternalExtensionMessage<
 export async function pingInstalledExtension(options?: {
   timeoutMs?: number;
   extensionId?: string;
+  force?: boolean;
+  cacheTtlMs?: number;
 }): Promise<ExtensionBridgeState> {
+  const runtime = getChromeExternalRuntime();
+  const targetExtensionId = options?.extensionId || DOKITOOL_EXTENSION_ID;
+  const cacheTtlMs =
+    !options?.force && typeof options?.cacheTtlMs === "number" && options.cacheTtlMs > 0
+      ? options.cacheTtlMs
+      : 0;
+  const now = Date.now();
+  if (
+    cacheTtlMs > 0 &&
+    runtime &&
+    cachedPing &&
+    cachedPing.runtime === runtime &&
+    cachedPing.sendMessage === runtime.sendMessage &&
+    cachedPing.extensionId === targetExtensionId &&
+    now - cachedPing.cachedAt < cacheTtlMs
+  ) {
+    return {
+      ...cachedPing.state,
+      capabilities: [...cachedPing.state.capabilities],
+    };
+  }
+
   const resp = await sendExternalExtensionMessage(
     { type: "WEB_EXT_PING" },
     {
@@ -173,6 +222,7 @@ export async function pingInstalledExtension(options?: {
   );
 
   if (!resp.ok) {
+    cachedPing = null;
     syncWebSaveFilePickerPreference(false);
     return { ...DISCONNECTED_EXTENSION_STATE, capabilities: [] };
   }
@@ -186,16 +236,26 @@ export async function pingInstalledExtension(options?: {
   const useSaveFilePicker = data?.useSaveFilePicker === true;
   syncWebSaveFilePickerPreference(useSaveFilePicker);
 
-  return {
+  const state: ExtensionBridgeState = {
     connected: true,
     version: typeof data?.version === "string" ? data.version : "",
     extensionId:
       typeof data?.extensionId === "string" && data.extensionId
         ? data.extensionId
-        : options?.extensionId || DOKITOOL_EXTENSION_ID,
+        : targetExtensionId,
     capabilities,
     useSaveFilePicker,
   };
+  if (runtime) {
+    cachedPing = {
+      runtime,
+      sendMessage: runtime.sendMessage,
+      extensionId: targetExtensionId,
+      state: { ...state, capabilities: [...capabilities] },
+      cachedAt: Date.now(),
+    };
+  }
+  return state;
 }
 
 export async function parseYouTubeViaExtension(

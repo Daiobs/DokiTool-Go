@@ -572,8 +572,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 2
 
+    client: DokiToolClient | None = None
     try:
-        client = DokiToolClient(api_base=args.api_base, timeout=args.timeout, no_proxy=bool(getattr(args, "no_proxy", False)))
+        client = DokiToolClient(
+            api_base=args.api_base,
+            timeout=args.timeout,
+            no_proxy=bool(getattr(args, "no_proxy", False)),
+            parse_cache_ttl=(60.0 if args.command == "mcp" else 0.0),
+        )
         if args.command == "platforms":
             _emit_output(summarize_platforms(client.list_platforms()), args.format, _render_platforms_text)
             return 0
@@ -626,6 +632,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (ValueError, OSError, RuntimeError) as exc:
         sys.stderr.write(f"error: {redact_sensitive(str(exc))}\n")
         return 1
+    finally:
+        if client is not None:
+            client.close()
 
 
 if __name__ == "__main__":

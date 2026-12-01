@@ -101,7 +101,7 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
 
         srv = _ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             with tempfile.TemporaryDirectory() as tmp:
@@ -145,7 +145,7 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
 
         srv = _ThreadingHTTPServer(("127.0.0.1", 0), NoRangeHandler)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             with tempfile.TemporaryDirectory() as tmp:
@@ -254,7 +254,7 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
 
         srv = _ThreadingHTTPServer(("127.0.0.1", 0), ResumeHandler)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             with tempfile.TemporaryDirectory() as tmp:
@@ -406,7 +406,7 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
 
         srv = _ThreadingHTTPServer(("127.0.0.1", 0), HLSHandler)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             with tempfile.TemporaryDirectory() as tmp:
@@ -579,7 +579,7 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
 
         srv = _ThreadingHTTPServer(("127.0.0.1", 0), AuthHandler)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             # 1. Valid least-privilege agent key passes all 5 checks with zero token leakage
@@ -649,7 +649,7 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
 
         srv = _ThreadingHTTPServer(("127.0.0.1", 0), EtagHandler)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             with tempfile.TemporaryDirectory() as tmp:
@@ -743,7 +743,7 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
 
         srv = _ThreadingHTTPServer(("127.0.0.1", 0), RangeOnlyHandler)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             with tempfile.TemporaryDirectory() as tmp:
@@ -941,7 +941,7 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
 
         srv = _ThreadingHTTPServer(("127.0.0.1", 0), RangeIgnoringHandler)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             with tempfile.TemporaryDirectory() as tmp:
@@ -1021,7 +1021,7 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
 
         srv = _ThreadingHTTPServer(("127.0.0.1", 0), ValidatorHandler)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             with tempfile.TemporaryDirectory() as tmp:
@@ -1167,7 +1167,7 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
 
         srv = _ThreadingHTTPServer(("127.0.0.1", 0), PrePatrolHandler)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             # 1. Default mode: 404 patrol is explicitly UNVERIFIED (never PASS) and omitted URL checks are SKIP

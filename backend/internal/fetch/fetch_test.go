@@ -674,6 +674,7 @@ func TestStrictMediaHeadersRemainsIsolatedFromKeepAlivePool(t *testing.T) {
 }
 
 func TestCloseIdleConnectionsAndConcurrentPoolEviction(t *testing.T) {
+	t.Parallel()
 	// Safe no-op on nil and zero-value Client.
 	var nilClient *Client
 	nilClient.CloseIdleConnections()
@@ -750,7 +751,7 @@ func TestCloseIdleConnectionsAndConcurrentPoolEviction(t *testing.T) {
 	}
 	c.poolMu.Lock()
 	poolLen := len(c.pool)
-	_, firstStillPresent := c.pool[transportKey{host: "api.example.test", port: "443", ip: "93.184.216.1"}]
+	_, firstStillPresent := c.pool[transportKey{host: "api.example.test", port: "443", ip: "93.184.216.1", maxHeaderBytes: maxPolicyHeaderBytes}]
 	c.poolMu.Unlock()
 	if poolLen != maxPooledTransports || firstStillPresent {
 		t.Fatalf("expected pool capped at %d with oldest entry evicted, got len=%d firstStillPresent=%v",
@@ -1013,7 +1014,7 @@ func TestWarmConnectionPoolAffinityAndIdleConnTimeout(t *testing.T) {
 		t.Fatalf("warm ipB failed: body=%q dialsB=%d err=%v", string(res1.Body), dialsB.Load(), err)
 	}
 	c.poolMu.Lock()
-	elemB := c.pool[transportKey{host: "cdn.example.test", port: "443", ip: ipB.String()}]
+	elemB := c.pool[transportKey{host: "cdn.example.test", port: "443", ip: ipB.String(), maxHeaderBytes: maxPolicyHeaderBytes}]
 	c.poolMu.Unlock()
 	if elemB == nil {
 		t.Fatal("expected ipB in transport pool")
@@ -1254,15 +1255,18 @@ func TestOrderIPv4FirstAndPreferPooledIP(t *testing.T) {
 }
 
 func TestMultiIPDialTimeoutConvergencePreservesBodyRead(t *testing.T) {
+	t.Parallel()
 	blackholeIP := netip.MustParseAddr("93.184.216.10")
 	healthyIP := netip.MustParseAddr("93.184.216.11")
 
 	for _, strict := range []bool{false, true} {
+		strict := strict
 		name := "pooled"
 		if strict {
 			name = "strict-unpooled"
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			srv, roots, _ := newPoolTestServer(t, true, []string{"api.example.test"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if strict {
 					w.Header().Set("Content-Range", "bytes 0-9/100")

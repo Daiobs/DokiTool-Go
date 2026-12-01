@@ -113,11 +113,13 @@ def _jsonrpc_result(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
 
-def _jsonrpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
+def _jsonrpc_error(
+    req_id: Any, code: int, message: str, *, extra_secrets: tuple[str, ...] = ()
+) -> dict[str, Any]:
     return {
         "jsonrpc": "2.0",
         "id": req_id,
-        "error": {"code": code, "message": redact_sensitive(message)},
+        "error": {"code": code, "message": redact_sensitive(message, extra_secrets=extra_secrets)},
     }
 
 
@@ -136,15 +138,20 @@ def _tool_error(
     category: str | None = None,
     retryable: bool | None = None,
     next_steps: list[str] | None = None,
+    extra_secrets: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    safe_msg = redact_sensitive(message)
+    safe_msg = redact_sensitive(message, extra_secrets=extra_secrets)
     err_obj: dict[str, Any] = {"code": code, "message": safe_msg}
     if category:
         err_obj["category"] = category
     if retryable is not None:
         err_obj["retryable"] = bool(retryable)
     if next_steps:
-        err_obj["next_steps"] = [redact_sensitive(str(step)) for step in next_steps if str(step).strip()]
+        err_obj["next_steps"] = [
+            redact_sensitive(str(step), extra_secrets=extra_secrets)
+            for step in next_steps
+            if str(step).strip()
+        ]
     payload = {"error": err_obj}
     return {
         "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
@@ -206,6 +213,10 @@ class DokiToolMCPServer:
         self.allow_ffmpeg = bool(allow_ffmpeg and self.allow_write)
         self.fetcher = fetcher or client.fetcher
         self._subprocess_runner = subprocess_runner
+
+    def _extra_secrets(self) -> tuple[str, ...]:
+        fn = getattr(self.client, "_extra_secrets", None)
+        return tuple(fn()) if callable(fn) else ()
 
     def tool_definitions(self) -> list[dict[str, Any]]:
         tools = [dict(tool) for tool in _READ_ONLY_TOOLS]
@@ -280,7 +291,7 @@ class DokiToolMCPServer:
                 resolve_url = target.get("resolve_url") if isinstance(target, dict) else None
                 if target.get("state") == "deferred" and isinstance(resolve_url, str) and resolve_url.strip():
                     env = self.client.resolve(resolve_url)
-            return _tool_ok(summarize_parse_result(env))
+            return _tool_ok(summarize_parse_result(env, extra_secrets=self._extra_secrets()))
 
         if name == "dokitool_extract_subtitles":
             raw_url = _opt_str(arguments, "url")
@@ -397,12 +408,15 @@ class DokiToolMCPServer:
                 )
             known_names = {tool["name"] for tool in self.tool_definitions()}
             if name not in known_names:
-                return _jsonrpc_error(req_id, -32602, f"Unknown or disabled tool: {name}")
+                return _jsonrpc_error(
+                    req_id, -32602, f"Unknown or disabled tool: {name}", extra_secrets=self._extra_secrets()
+                )
 
+            secrets_tuple = self._extra_secrets()
             try:
                 result = self._call_tool(name, arguments)
             except SecurityError as exc:
-                result = _tool_error(str(exc), code="SECURITY_ERROR")
+                result = _tool_error(str(exc), code="SECURITY_ERROR", extra_secrets=secrets_tuple)
             except DokiToolAPIError as exc:
                 guidance = getattr(exc, "guidance", None) or {}
                 result = _tool_error(
@@ -411,9 +425,13 @@ class DokiToolMCPServer:
                     category=guidance.get("category"),
                     retryable=guidance.get("retryable"),
                     next_steps=guidance.get("next_steps"),
+                    extra_secrets=secrets_tuple,
                 )
             except ValueError as exc:
-                result = _tool_error(str(exc), code="INVALID_INPUT", category="invalid_input", retryable=False)
+                result = _tool_error(
+                    str(exc), code="INVALID_INPUT", category="invalid_input", retryable=False,
+                    extra_secrets=secrets_tuple,
+                )
             except DownloadError as exc:
                 result = _tool_error(
                     str(exc),
@@ -421,14 +439,19 @@ class DokiToolMCPServer:
                     category=getattr(exc, "category", None),
                     retryable=getattr(exc, "retryable", None),
                     next_steps=([exc.next_step] if getattr(exc, "next_step", None) else None),
+                    extra_secrets=secrets_tuple,
                 )
             except (OSError, RuntimeError) as exc:
-                result = _tool_error(str(exc), code="TOOL_ERROR")
+                result = _tool_error(str(exc), code="TOOL_ERROR", extra_secrets=secrets_tuple)
             except Exception as exc:
-                result = _tool_error(f"Unexpected tool failure ({type(exc).__name__}): {exc}", code="INTERNAL_ERROR")
+                result = _tool_error(
+                    f"Unexpected tool failure ({type(exc).__name__}): {exc}",
+                    code="INTERNAL_ERROR",
+                    extra_secrets=secrets_tuple,
+                )
             return _jsonrpc_result(req_id, result)
 
-        return _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
+        return _jsonrpc_error(req_id, -32601, f"Method not found: {method}", extra_secrets=self._extra_secrets())
 
     def handle_message(self, raw_line: str) -> dict[str, Any] | None:
         if len(raw_line.encode("utf-8", errors="ignore")) > MAX_MCP_LINE_BYTES:

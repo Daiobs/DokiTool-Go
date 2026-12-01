@@ -270,7 +270,7 @@ class SecurityTests(unittest.TestCase):
         _CookieAndRedirectHandler.recorded_referers = []
         server = ThreadingHTTPServer(("127.0.0.1", 0), _CookieAndRedirectHandler)
         port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             # 1) Real validator rejects direct loopback media fetch immediately.
@@ -393,7 +393,7 @@ class SecurityTests(unittest.TestCase):
         _CookieAndRedirectHandler.recorded_hosts = []
         server = ThreadingHTTPServer(("127.0.0.1", 0), _CookieAndRedirectHandler)
         port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             # 1) DNS flips from public IP on call 1 to 127.0.0.1 on call 2; transport must dial call-1 IP only.

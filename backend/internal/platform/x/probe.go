@@ -2,19 +2,15 @@ package x
 
 import (
 	"context"
-	"log"
-	"sync"
-	"time"
 
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/fetch"
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/ytengine"
 )
 
 const (
-	sizeProbeTotalTimeout       = 1500 * time.Millisecond
-	sizeProbeConcurrency        = 4
-	maxProbedURLs               = 12
-	maxSafeInteger        int64 = 9007199254740991
+	sizeProbeConcurrency       = 4
+	maxProbedURLs              = 12
+	maxSafeInteger       int64 = 9007199254740991
 )
 
 // SizeProber resolves the exact byte length of a progressive MP4 URL on X's CDN.
@@ -44,9 +40,9 @@ func NewHTTPSizeProber(proxyURL string) SizeProber {
 	}
 }
 
-// populateMissingMP4Sizes concurrently probes exact byte lengths for progressive MP4
-// formats that lack an exact Filesize from yt-dlp. Any probe failure or timeout is
-// ignored (fail-soft).
+// populateMissingMP4Sizes concurrently probes exact byte lengths for sorted,
+// deduplicated progressive MP4 formats that lack an exact Filesize from yt-dlp.
+// Any probe failure or timeout is ignored (fail-soft).
 func populateMissingMP4Sizes(ctx context.Context, info *ytengine.Info, prober SizeProber) {
 	if info == nil || prober == nil {
 		return
@@ -68,8 +64,9 @@ func populateMissingMP4Sizes(ctx context.Context, info *ytengine.Info, prober Si
 	var uniqueURLs []string
 	seen := make(map[string]bool)
 	for _, entry := range entries {
+		mp4Formats := make([]ytengine.Format, 0, len(entry.Formats))
 		for _, f := range entry.Formats {
-			if f.Filesize != nil && *f.Filesize > 0 {
+			if f.HasDRM == ytengine.DRMConfirmed {
 				continue
 			}
 			cleanURL := sanitizeXMediaURL(f.URL)
@@ -78,12 +75,18 @@ func populateMissingMP4Sizes(ctx context.Context, info *ytengine.Info, prober Si
 			}
 			fCopy := f
 			fCopy.URL = cleanURL
-			if !isProgressiveMP4(fCopy) {
+			if isProgressiveMP4(fCopy) {
+				mp4Formats = append(mp4Formats, fCopy)
+			}
+		}
+		sortFormats(mp4Formats)
+		for _, f := range deduplicateVideoFormats(mp4Formats) {
+			if f.Filesize != nil && *f.Filesize > 0 {
 				continue
 			}
-			if !seen[cleanURL] {
-				seen[cleanURL] = true
-				uniqueURLs = append(uniqueURLs, cleanURL)
+			if !seen[f.URL] {
+				seen[f.URL] = true
+				uniqueURLs = append(uniqueURLs, f.URL)
 				if len(uniqueURLs) >= maxProbedURLs {
 					break
 				}
@@ -94,44 +97,7 @@ func populateMissingMP4Sizes(ctx context.Context, info *ytengine.Info, prober Si
 		}
 	}
 
-	if len(uniqueURLs) == 0 {
-		return
-	}
-
-	probeCtx, cancel := context.WithTimeout(ctx, sizeProbeTotalTimeout)
-	defer cancel()
-
-	var (
-		mu      sync.Mutex
-		results = make(map[string]int64, len(uniqueURLs))
-		sem     = make(chan struct{}, sizeProbeConcurrency)
-		wg      sync.WaitGroup
-	)
-
-	for _, targetURL := range uniqueURLs {
-		wg.Add(1)
-		go func(u string) {
-			defer wg.Done()
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					log.Printf("x: size probe goroutine panic recovered: panic_type=%T", recovered)
-				}
-			}()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-probeCtx.Done():
-				return
-			}
-			if size, ok := prober(probeCtx, u); ok && size > 0 && size <= maxSafeInteger {
-				mu.Lock()
-				results[u] = size
-				mu.Unlock()
-			}
-		}(targetURL)
-	}
-	wg.Wait()
-
+	results := ytengine.ProbeURLSizesWithLabel(ctx, uniqueURLs, ytengine.SizeProber(prober), "x")
 	if len(results) == 0 {
 		return
 	}
@@ -139,7 +105,7 @@ func populateMissingMP4Sizes(ctx context.Context, info *ytengine.Info, prober Si
 	for _, entry := range entries {
 		for i := range entry.Formats {
 			f := &entry.Formats[i]
-			if f.Filesize != nil && *f.Filesize > 0 {
+			if f.HasDRM == ytengine.DRMConfirmed || (f.Filesize != nil && *f.Filesize > 0) {
 				continue
 			}
 			cleanURL := sanitizeXMediaURL(f.URL)

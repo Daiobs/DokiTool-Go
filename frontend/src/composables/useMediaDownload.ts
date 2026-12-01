@@ -143,6 +143,14 @@ export function useMediaDownload({
     taskFor(id)?.abortController === controller;
   const monitorTransfer = createTransferMonitor(videoStore, taskFor, ownsTask);
 
+  async function pingExtensionForDownload(
+    bridge: typeof import("../services/extensionBridge"),
+  ) {
+    return bridge.pingInstalledExtension({
+      cacheTtlMs: bridge.EXTENSION_BRIDGE_PING_CACHE_TTL_MS,
+    });
+  }
+
   let pageTaskSequence = 0;
   const deliveryTasks = new Map<string, number>();
 
@@ -336,6 +344,7 @@ export function useMediaDownload({
     const deliveryId =
       globalThis.crypto?.randomUUID?.() ??
       `page-${Date.now()}-${++pageTaskSequence}`;
+    let handedOffToExtension = false;
     deliveryTasks.set(deliveryId, downloadId);
     if (isCorsBlockedDirectCdn(url)) {
       if (controller.signal.aborted) {
@@ -375,7 +384,7 @@ export function useMediaDownload({
             "ext-yt-direct",
           ]);
         let fellBackToBrowser = false;
-        await runExtensionBridgeDownload({
+        const extYtAccepted = await runExtensionBridgeDownload({
           retryId: downloadId,
           controller,
           filename,
@@ -397,6 +406,7 @@ export function useMediaDownload({
           },
         });
         if (!fellBackToBrowser) {
+          if (extYtAccepted) handedOffToExtension = true;
           deliveryTasks.delete(deliveryId);
           return;
         }
@@ -477,7 +487,7 @@ export function useMediaDownload({
           if (controller.signal.aborted || !ownsTask(downloadId, controller)) {
             return;
           }
-          const extState = await bridge.pingInstalledExtension();
+          const extState = await pingExtensionForDownload(bridge);
           if (controller.signal.aborted || !ownsTask(downloadId, controller)) {
             return;
           }
@@ -509,7 +519,7 @@ export function useMediaDownload({
                 "ext-cors-direct",
               ]);
             let fellBackToManual = false;
-            await runExtensionBridgeDownload({
+            const extCorsAccepted = await runExtensionBridgeDownload({
               retryId: downloadId,
               controller,
               filename,
@@ -531,6 +541,7 @@ export function useMediaDownload({
               },
             });
             if (!fellBackToManual) {
+              if (extCorsAccepted) handedOffToExtension = true;
               deliveryTasks.delete(deliveryId);
               return;
             }
@@ -780,7 +791,7 @@ export function useMediaDownload({
             const bridge = await loadExtensionBridge();
             checkAbort(controller.signal);
             if (!ownsTask(downloadId, controller)) return false;
-            const extState = await bridge.pingInstalledExtension();
+            const extState = await pingExtensionForDownload(bridge);
             checkAbort(controller.signal);
             if (!ownsTask(downloadId, controller)) return false;
             const plan = resolveExecutionPlan(
@@ -812,7 +823,7 @@ export function useMediaDownload({
               ]);
             let bridgeUnavailable = false;
             deliveryTasks.delete(deliveryId);
-            await runExtensionBridgeDownload({
+            const extSwFallbackAccepted = await runExtensionBridgeDownload({
               retryId: downloadId,
               controller,
               filename,
@@ -843,6 +854,7 @@ export function useMediaDownload({
               }
               return false;
             }
+            if (extSwFallbackAccepted) handedOffToExtension = true;
             delegatedToExtension = true;
             return true;
           },
@@ -912,7 +924,7 @@ export function useMediaDownload({
             : "下载失败",
       });
     } finally {
-      if (ownsTask(downloadId, controller))
+      if (!handedOffToExtension && ownsTask(downloadId, controller))
         videoStore.updateDownload(downloadId, { abortController: null });
     }
   }
@@ -1010,6 +1022,7 @@ export function useMediaDownload({
 
         const enq = await bridge.enqueueMediaViaExtension(payload);
         if (!enq.ok) {
+          bridge.invalidateExtensionPingCache();
           checkAbort(controller.signal);
           if (!ownsTask(id, controller)) return false;
           if (
@@ -1077,105 +1090,137 @@ export function useMediaDownload({
           percent: 0,
         });
 
-        let consecutiveErrors = 0;
-        let pollAttempt = 0;
-        while (!controller.signal.aborted && ownsTask(id, controller)) {
-          await abortableDelay(pollAttempt === 0 ? 40 : 300, controller.signal);
-          pollAttempt++;
-          if (!ownsTask(id, controller)) return false;
+        // Decouple status polling from enqueue acknowledgement so multi-item batches
+        // enqueue all selected items into the extension's concurrent queue immediately.
+        const activeExtTaskId = extTaskId;
+        const activeCancelListener = cancelListener;
+        cancelListener = null;
+        void (async () => {
+          let consecutiveErrors = 0;
+          let pollAttempt = 0;
+          try {
+            while (!controller.signal.aborted && ownsTask(id, controller)) {
+              await abortableDelay(pollAttempt === 0 ? 40 : 300, controller.signal);
+              pollAttempt++;
+              if (!ownsTask(id, controller)) return;
 
-          const statusResp = await bridge.getExtensionTaskStatus(extTaskId);
-          if (!ownsTask(id, controller)) return false;
-          checkAbort(controller.signal);
+              const statusResp = await bridge.getExtensionTaskStatus(activeExtTaskId);
+              if (!ownsTask(id, controller)) return;
+              checkAbort(controller.signal);
 
-          if (!statusResp.ok) {
-            consecutiveErrors++;
-            if (consecutiveErrors >= 5) {
-              const errMsg =
-                statusResp.error || "与 Chrome 扩展通信中断，请检查扩展下载队列";
+              if (!statusResp.ok) {
+                consecutiveErrors++;
+                if (consecutiveErrors >= 5) {
+                  const errMsg =
+                    statusResp.error || "与 Chrome 扩展通信中断，请检查扩展下载队列";
+                  videoStore.updateDownload(id, {
+                    status: "failed",
+                    statusText: "扩展下载失败",
+                    error: errMsg,
+                    speed: 0,
+                    abortController: null,
+                  });
+                  showToast(errMsg, "error", 5000);
+                  return;
+                }
+                continue;
+              }
+
+              consecutiveErrors = 0;
+              const st = statusResp.data;
+              const elapsed = Math.max(0.001, (Date.now() - startedAt) / 1000);
+              const displayName = st.filename || filename;
+
+              if (st.status === "completed") {
+                videoStore.updateDownload(id, {
+                  filename: displayName,
+                  status: "completed",
+                  statusText: "已通过扩展保存",
+                  ...(st.filenameWarning ? { filenameWarning: st.filenameWarning } : {}),
+                  percent: 100,
+                  loaded: st.loadedBytes || st.totalBytes,
+                  total: st.totalBytes || st.loadedBytes,
+                  transferred: st.loadedBytes || st.totalBytes,
+                  speed: 0,
+                  elapsed,
+                  averageSpeed:
+                    (st.loadedBytes || st.totalBytes) > 0
+                      ? (st.loadedBytes || st.totalBytes) / elapsed
+                      : 0,
+                  abortController: null,
+                });
+                showToast(`已通过 Chrome 扩展保存：${displayName}`);
+                return;
+              }
+
+              if (st.status === "failed") {
+                const errMsg = st.error || "Chrome 扩展下载失败";
+                videoStore.updateDownload(id, {
+                  filename: displayName,
+                  status: "failed",
+                  statusText: "扩展下载失败",
+                  error: errMsg,
+                  speed: 0,
+                  elapsed,
+                  abortController: null,
+                });
+                showToast(errMsg, "error", 5000);
+                return;
+              }
+
+              if (st.status === "cancelled") {
+                videoStore.updateDownload(id, {
+                  filename: displayName,
+                  status: "cancelled",
+                  statusText: "已取消",
+                  error: null,
+                  speed: 0,
+                  elapsed,
+                  abortController: null,
+                });
+                return;
+              }
+
               videoStore.updateDownload(id, {
-                status: "failed",
-                statusText: "扩展下载失败",
-                error: errMsg,
-                speed: 0,
-                abortController: null,
+                filename: displayName,
+                status: st.phase === "queued" ? "queued" : "downloading",
+                statusText: st.statusText || extensionPhaseStatusText(st.phase),
+                percent: Math.max(0, Math.min(99, Math.round(st.progress || 0))),
+                loaded: st.loadedBytes || 0,
+                total: st.totalBytes || payload.sizeBytes || 0,
+                transferred: st.loadedBytes || 0,
+                speed: st.speedBytesPerSec || 0,
+                elapsed,
+                averageSpeed:
+                  st.loadedBytes > 0 ? st.loadedBytes / elapsed : 0,
               });
-              showToast(errMsg, "error", 5000);
-              return false;
             }
-            continue;
-          }
-
-          consecutiveErrors = 0;
-          const st = statusResp.data;
-          const elapsed = Math.max(0.001, (Date.now() - startedAt) / 1000);
-          const displayName = st.filename || filename;
-
-          if (st.status === "completed") {
+          } catch (error) {
+            if (!ownsTask(id, controller)) return;
+            const cancelled =
+              controller.signal.aborted ||
+              (error instanceof Error && error.name === "AbortError");
             videoStore.updateDownload(id, {
-              filename: displayName,
-              status: "completed",
-              statusText: "已通过扩展保存",
-              ...(st.filenameWarning ? { filenameWarning: st.filenameWarning } : {}),
-              percent: 100,
-              loaded: st.loadedBytes || st.totalBytes,
-              total: st.totalBytes || st.loadedBytes,
-              transferred: st.loadedBytes || st.totalBytes,
+              status: cancelled ? "cancelled" : "failed",
+              statusText: cancelled ? "已取消" : "扩展下载失败",
+              error: cancelled
+                ? null
+                : error instanceof Error
+                  ? error.message
+                  : "扩展下载失败",
               speed: 0,
-              elapsed,
-              averageSpeed:
-                (st.loadedBytes || st.totalBytes) > 0
-                  ? (st.loadedBytes || st.totalBytes) / elapsed
-                  : 0,
               abortController: null,
             });
-            showToast(`已通过 Chrome 扩展保存：${displayName}`);
-            return true;
+            if (!cancelled && error instanceof Error && error.message) {
+              showToast(error.message, "error", 5000);
+            }
+          } finally {
+            if (activeCancelListener) {
+              controller.signal.removeEventListener("abort", activeCancelListener);
+            }
           }
-
-          if (st.status === "failed") {
-            const errMsg = st.error || "Chrome 扩展下载失败";
-            videoStore.updateDownload(id, {
-              filename: displayName,
-              status: "failed",
-              statusText: "扩展下载失败",
-              error: errMsg,
-              speed: 0,
-              elapsed,
-              abortController: null,
-            });
-            showToast(errMsg, "error", 5000);
-            return false;
-          }
-
-          if (st.status === "cancelled") {
-            videoStore.updateDownload(id, {
-              filename: displayName,
-              status: "cancelled",
-              statusText: "已取消",
-              error: null,
-              speed: 0,
-              elapsed,
-              abortController: null,
-            });
-            return false;
-          }
-
-          videoStore.updateDownload(id, {
-            filename: displayName,
-            status: st.phase === "queued" ? "queued" : "downloading",
-            statusText: st.statusText || extensionPhaseStatusText(st.phase),
-            percent: Math.max(0, Math.min(99, Math.round(st.progress || 0))),
-            loaded: st.loadedBytes || 0,
-            total: st.totalBytes || payload.sizeBytes || 0,
-            transferred: st.loadedBytes || 0,
-            speed: st.speedBytesPerSec || 0,
-            elapsed,
-            averageSpeed:
-              st.loadedBytes > 0 ? st.loadedBytes / elapsed : 0,
-          });
-        }
-        return false;
+        })();
+        return true;
       } catch (error) {
         if (!ownsTask(id, controller)) return false;
         const cancelled =
@@ -1422,7 +1467,7 @@ export function useMediaDownload({
             const bridge = await loadExtensionBridge();
             checkAbort(controller.signal);
             if (!ownsTask(id, controller)) return false;
-            const extState = await bridge.pingInstalledExtension();
+            const extState = await pingExtensionForDownload(bridge);
             checkAbort(controller.signal);
             if (!ownsTask(id, controller)) return false;
             const plan = resolveExecutionPlan(
@@ -1592,7 +1637,7 @@ export function useMediaDownload({
               const bridge = await loadExtensionBridge();
               checkAbort(controller.signal);
               if (!ownsTask(id, controller)) return false;
-              const extState = await bridge.pingInstalledExtension();
+              const extState = await pingExtensionForDownload(bridge);
               checkAbort(controller.signal);
               if (!ownsTask(id, controller)) return false;
               const adaptivePlan = resolveExecutionPlan(
@@ -1760,7 +1805,7 @@ export function useMediaDownload({
       if (!hasExternalExtensionRuntime()) return false;
       try {
         const bridge = await loadExtensionBridge();
-        const extState = await bridge.pingInstalledExtension();
+        const extState = await pingExtensionForDownload(bridge);
         return extState.connected;
       } catch {
         return false;
