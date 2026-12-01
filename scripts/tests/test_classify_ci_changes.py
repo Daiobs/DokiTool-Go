@@ -102,6 +102,8 @@ class ClassifyPathsTests(unittest.TestCase):
             ["scripts/test-extension-e2e.mjs"],
             ["scripts/download-browser-session.mjs"],
             ["scripts/test-download-claim.mjs"],
+            ["scripts/media-probe.mjs"],
+            ["scripts/verify-golden-tasks.mjs"],
         ]
         for paths in cases:
             with self.subTest(paths=paths):
@@ -136,6 +138,7 @@ class ClassifyPathsTests(unittest.TestCase):
             "docs/schema/unified-v1/examples/01-douyin-quality-and-cdn.json",
             "tests/golden-fixtures/bilibili/ugc-season-single-p.json",
             "tests/golden-fixtures/youtube/ytengine-8k-input.json",
+            "tests/golden-tasks/contract.json",
             "backend/internal/ytengine/engine.go",
             "backend/internal/ytengine/variants.go",
             "backend/config/platforms.json",

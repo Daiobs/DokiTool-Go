@@ -2,9 +2,7 @@
   "fixture_id": "weibo-relay-480p-orb",
   "description": "Sanitized Weibo 480p relay video with Referer-blocked sinaimg.cn cover (proactive Web ORB suppression).",
   "media": {
-    "schema_version": "1.0",
     "platform": "weibo",
-    "platform_name": "微博",
     "content_id": "1034:5339966948180025",
     "title": "微博标清中转样本",
     "source_url": "https://weibo.com/tv/show/1034:5339966948180025",
@@ -12,7 +10,7 @@
     "items": [
       {
         "id": "wb-1",
-        "index": 0,
+        "index": 1,
         "type": "video",
         "state": "ready",
         "duration_ms": 18500,
@@ -23,7 +21,8 @@
         "default": {
           "variant_id": "wb-480p",
           "source_id": "s-wb-relay",
-          "access": "relay"
+          "access": "relay",
+          "url": "/api/media/weibo?ticket=mock_golden_relay_ticket"
         },
         "variants": [
           {
@@ -36,7 +35,8 @@
               "container": "mp4",
               "extension": "mp4",
               "mime_type": "video/mp4",
-              "has_audio": true
+              "has_audio": true,
+              "evidence": "upstream"
             },
             "delivery": {
               "kind": "file",

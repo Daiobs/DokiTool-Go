@@ -2,9 +2,7 @@
   "fixture_id": "bilibili-ugc-season-single-p",
   "description": "Sanitized Bilibili ugc_season collection containing a single returned video item whose part title is placeholder 'P1', with 1080P DASH mux, 720P direct fallback, and standalone protected M4A audio.",
   "media": {
-    "schema_version": "1.0",
     "platform": "bilibili",
-    "platform_name": "B站",
     "content_id": "BV1golden0001",
     "title": "【技术实录】全链路架构演进",
     "source_url": "https://www.bilibili.com/video/BV1golden0001",
@@ -14,10 +12,19 @@
       "name": "EngineeringLab"
     },
     "statistics": {
-      "views": { "value": 125000, "state": "verified" },
-      "likes": { "value": 11200, "state": "verified" }
+      "views": {
+        "value": 125000,
+        "state": "known"
+      },
+      "likes": {
+        "value": 11200,
+        "state": "known"
+      }
     },
-    "tags": ["Architecture", "Media"],
+    "tags": [
+      "Architecture",
+      "Media"
+    ],
     "default_item_id": "item-p1",
     "groups": [
       {
@@ -25,21 +32,32 @@
         "kind": "collection",
         "title": "架构演进合集",
         "total_count": 12,
-        "item_ids": ["item-p1"]
+        "item_ids": [
+          "item-p1"
+        ]
       }
     ],
     "items": [
       {
         "id": "item-p1",
-        "index": 0,
+        "index": 1,
         "type": "video",
         "state": "ready",
         "title": "P1",
         "duration_ms": 124600,
         "default": {
           "variant_id": "bili-720p-mp4",
-          "source_id": "s-720"
+          "source_id": "s-720",
+          "url": "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/golden/720p.mp4"
         },
+        "higher_quality_variants": [
+          {
+            "variant_id": "bili-1080p-dash",
+            "requires": [
+              "mux"
+            ]
+          }
+        ],
         "variants": [
           {
             "id": "bili-1080p-dash",
@@ -55,7 +73,8 @@
               "extension": "mp4",
               "mime_type": "video/mp4",
               "has_audio": true,
-              "duration_ms": 124600
+              "duration_ms": 124600,
+              "evidence": "upstream"
             },
             "delivery": {
               "kind": "mux",
@@ -68,7 +87,8 @@
                     "height": 1080,
                     "video_codec": "avc1.640032",
                     "container": "mp4",
-                    "mime_type": "video/mp4"
+                    "mime_type": "video/mp4",
+                    "evidence": "upstream"
                   },
                   "delivery": {
                     "kind": "file",
@@ -88,7 +108,8 @@
                     "audio_codec": "mp4a.40.2",
                     "audio_bitrate_bps": 192000,
                     "container": "m4a",
-                    "mime_type": "audio/mp4"
+                    "mime_type": "audio/mp4",
+                    "evidence": "upstream"
                   },
                   "delivery": {
                     "kind": "file",
@@ -101,7 +122,12 @@
                     ]
                   }
                 }
-              ]
+              ],
+              "output": {
+                "container": "mp4",
+                "extension": "mp4",
+                "mime_type": "video/mp4"
+              }
             }
           },
           {
@@ -118,7 +144,8 @@
               "extension": "mp4",
               "mime_type": "video/mp4",
               "has_audio": true,
-              "duration_ms": 124600
+              "duration_ms": 124600,
+              "evidence": "upstream"
             },
             "delivery": {
               "kind": "file",

@@ -2,9 +2,7 @@
   "fixture_id": "generic-unwhitelisted-hls",
   "description": "Sanitized long-tail generic HLS stream hosted on a non-whitelisted domain to lock zero-egress extension isolation.",
   "media": {
-    "schema_version": "1.0",
     "platform": "generic_hls",
-    "platform_name": "Generic Site",
     "content_id": "gen-hls-001",
     "title": "Long-Tail Unwhitelisted HLS Sample",
     "source_url": "https://media.unlisted-generic.example/watch/gen-hls-001",
@@ -12,11 +10,11 @@
     "items": [
       {
         "id": "gen-1",
-        "index": 0,
+        "index": 1,
         "type": "video",
         "state": "ready",
         "duration_ms": 95000,
-        "default": { "variant_id": "gen-hls-720p", "source_id": "s-hls" },
+        "default": null,
         "variants": [
           {
             "id": "gen-hls-720p",
@@ -28,7 +26,8 @@
               "container": "mp4",
               "extension": "mp4",
               "mime_type": "application/vnd.apple.mpegurl",
-              "has_audio": true
+              "has_audio": true,
+              "evidence": "upstream"
             },
             "delivery": {
               "kind": "hls",
@@ -37,10 +36,12 @@
                   "id": "s-hls",
                   "url": "https://cdn.unlisted-generic.example/hls/master.m3u8"
                 }
-              ]
+              ],
+              "scope": "single"
             }
           }
-        ]
+        ],
+        "default_unavailable_reason": "processing_required"
       }
     ]
   }
