@@ -94,9 +94,10 @@ const (
 )
 
 type transportKey struct {
-	host string
-	port string
-	ip   string
+	host           string
+	port           string
+	ip             string
+	maxHeaderBytes int64
 }
 
 type pooledTransportEntry struct {
@@ -258,26 +259,37 @@ func (c *Client) lookupPublicIPs(ctx context.Context, host string) ([]netip.Addr
 			completed := false
 			defer func() {
 				c.dnsMu.Lock()
-				if completed {
-					call.ips = ips
-					call.err = err
-				} else {
-					call.err = ErrPolicy
-				}
-				if c.dnsInflight[key] == call {
+				stillActive := c.dnsInflight[key] == call
+				if stillActive {
 					delete(c.dnsInflight, key)
 				}
+				if !completed {
+					err = ErrPolicy
+					if stillActive {
+						c.evictDNSCacheLocked(key)
+					}
+				} else if err != nil {
+					if stillActive && !errors.Is(err, context.Canceled) {
+						c.evictDNSCacheLocked(key)
+					}
+				} else if lookupCtx.Err() != nil {
+					err = lookupCtx.Err()
+				} else if stillActive && c.dnsCacheTTL > 0 {
+					c.putDNSCacheLocked(key, ips)
+				}
+				call.ips = ips
+				call.err = err
 				close(call.done)
 				c.dnsMu.Unlock()
 			}()
-			ips, err = c.resolveAndCachePublicIPs(lookupCtx, key, host, true)
+			ips, err = c.resolvePublicIPsUncached(lookupCtx, host)
 			completed = true
 		}()
 		return c.awaitDNSInflight(ctx, key, call)
 	}
 	c.dnsMu.Unlock()
 
-	return c.resolveAndCachePublicIPs(ctx, key, host, false)
+	return c.resolvePublicIPsUncached(ctx, host)
 }
 
 func (c *Client) awaitDNSInflight(ctx context.Context, key string, call *dnsInflightCall) ([]netip.Addr, error) {
@@ -312,7 +324,44 @@ func (c *Client) awaitDNSInflight(ctx context.Context, key string, call *dnsInfl
 	}
 }
 
-func (c *Client) resolveAndCachePublicIPs(ctx context.Context, key, host string, cacheEnabled bool) ([]netip.Addr, error) {
+func (c *Client) evictDNSCacheLocked(key string) {
+	if elem, ok := c.dnsCache[key]; ok {
+		c.dnsLRU.Remove(elem)
+		delete(c.dnsCache, key)
+	}
+}
+
+func (c *Client) putDNSCacheLocked(key string, ips []netip.Addr) {
+	if c.dnsCache == nil {
+		c.dnsCache = make(map[string]*list.Element)
+		c.dnsLRU = list.New()
+	}
+	if old, ok := c.dnsCache[key]; ok {
+		c.dnsLRU.Remove(old)
+		delete(c.dnsCache, key)
+	}
+	limit := c.maxDNSEntries
+	if limit <= 0 {
+		limit = maxDNSCacheEntries
+	}
+	for c.dnsLRU.Len() >= limit {
+		oldest := c.dnsLRU.Back()
+		if oldest == nil {
+			break
+		}
+		c.dnsLRU.Remove(oldest)
+		delete(c.dnsCache, oldest.Value.(*dnsCacheEntry).host)
+	}
+	stored := append([]netip.Addr(nil), ips...)
+	elem := c.dnsLRU.PushFront(&dnsCacheEntry{
+		host:      key,
+		ips:       stored,
+		expiresAt: c.currentTime().Add(c.dnsCacheTTL),
+	})
+	c.dnsCache[key] = elem
+}
+
+func (c *Client) resolvePublicIPsUncached(ctx context.Context, host string) ([]netip.Addr, error) {
 	ips, err := c.resolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
 		return nil, err
@@ -322,49 +371,8 @@ func (c *Client) resolveAndCachePublicIPs(ctx context.Context, key, host string,
 	}
 	for _, ip := range ips {
 		if !PublicIP(ip) {
-			if cacheEnabled {
-				c.dnsMu.Lock()
-				if elem, ok := c.dnsCache[key]; ok {
-					c.dnsLRU.Remove(elem)
-					delete(c.dnsCache, key)
-				}
-				c.dnsMu.Unlock()
-			}
 			return nil, ErrPolicy
 		}
-	}
-	if cacheEnabled {
-		c.dnsMu.Lock()
-		if c.dnsCacheTTL > 0 {
-			if c.dnsCache == nil {
-				c.dnsCache = make(map[string]*list.Element)
-				c.dnsLRU = list.New()
-			}
-			if old, ok := c.dnsCache[key]; ok {
-				c.dnsLRU.Remove(old)
-				delete(c.dnsCache, key)
-			}
-			limit := c.maxDNSEntries
-			if limit <= 0 {
-				limit = maxDNSCacheEntries
-			}
-			for c.dnsLRU.Len() >= limit {
-				oldest := c.dnsLRU.Back()
-				if oldest == nil {
-					break
-				}
-				c.dnsLRU.Remove(oldest)
-				delete(c.dnsCache, oldest.Value.(*dnsCacheEntry).host)
-			}
-			stored := append([]netip.Addr(nil), ips...)
-			elem := c.dnsLRU.PushFront(&dnsCacheEntry{
-				host:      key,
-				ips:       stored,
-				expiresAt: c.currentTime().Add(c.dnsCacheTTL),
-			})
-			c.dnsCache[key] = elem
-		}
-		c.dnsMu.Unlock()
 	}
 	return ips, nil
 }
@@ -744,7 +752,11 @@ func (c *Client) pooledRoundTrip(req *http.Request, ips []netip.Addr, policy Pol
 		cloned.Host = strings.ToLower(req.Host)
 		req = cloned
 	}
-	orderedIPs := c.preferPooledIP(lowerHost, port, ips)
+	maxHeaderBytes := policy.MaxHeaderBytes
+	if maxHeaderBytes <= 0 || maxHeaderBytes > maxPolicyHeaderBytes {
+		maxHeaderBytes = maxPolicyHeaderBytes
+	}
+	orderedIPs := c.preferPooledIP(lowerHost, port, maxHeaderBytes, ips)
 	var lastErr error
 	for i, ip := range orderedIPs {
 		if err := req.Context().Err(); err != nil {
@@ -765,7 +777,7 @@ func (c *Client) pooledRoundTrip(req *http.Request, ips []netip.Addr, policy Pol
 				attempt.Body = bodyCopy
 			}
 		}
-		tr := c.pooledTransport(lowerHost, port, ip)
+		tr := c.pooledTransport(lowerHost, port, ip, maxHeaderBytes)
 		resp, err := tr.RoundTrip(attempt)
 		if err == nil {
 			return resp, nil
@@ -782,7 +794,7 @@ func (c *Client) pooledRoundTrip(req *http.Request, ips []netip.Addr, policy Pol
 	return nil, lastErr
 }
 
-func (c *Client) preferPooledIP(lowerHost, port string, ips []netip.Addr) []netip.Addr {
+func (c *Client) preferPooledIP(lowerHost, port string, maxHeaderBytes int64, ips []netip.Addr) []netip.Addr {
 	ordered := orderIPv4First(ips)
 	if len(ordered) <= 1 {
 		return ordered
@@ -791,7 +803,7 @@ func (c *Client) preferPooledIP(lowerHost, port string, ips []netip.Addr) []neti
 	hitIdx := -1
 	if c.pool != nil {
 		for i, ip := range ordered {
-			key := transportKey{host: lowerHost, port: port, ip: ip.String()}
+			key := transportKey{host: lowerHost, port: port, ip: ip.String(), maxHeaderBytes: maxHeaderBytes}
 			if elem, ok := c.pool[key]; ok {
 				c.poolLRU.MoveToFront(elem)
 				hitIdx = i
@@ -810,8 +822,8 @@ func (c *Client) preferPooledIP(lowerHost, port string, ips []netip.Addr) []neti
 	return promoted
 }
 
-func (c *Client) pooledTransport(lowerHost, port string, ip netip.Addr) *http.Transport {
-	key := transportKey{host: lowerHost, port: port, ip: ip.String()}
+func (c *Client) pooledTransport(lowerHost, port string, ip netip.Addr, maxHeaderBytes int64) *http.Transport {
+	key := transportKey{host: lowerHost, port: port, ip: ip.String(), maxHeaderBytes: maxHeaderBytes}
 	var evicted []*http.Transport
 
 	c.poolMu.Lock()
@@ -839,7 +851,7 @@ func (c *Client) pooledTransport(lowerHost, port string, ip netip.Addr) *http.Tr
 		delete(c.pool, entry.key)
 		evicted = append(evicted, entry.transport)
 	}
-	tr := c.newPooledTransport(lowerHost, port, ip)
+	tr := c.newPooledTransport(lowerHost, port, ip, maxHeaderBytes)
 	elem := c.poolLRU.PushFront(&pooledTransportEntry{key: key, transport: tr})
 	c.pool[key] = elem
 	c.poolMu.Unlock()
@@ -850,7 +862,7 @@ func (c *Client) pooledTransport(lowerHost, port string, ip netip.Addr) *http.Tr
 	return tr
 }
 
-func (c *Client) newPooledTransport(lowerHost, port string, verifiedIP netip.Addr) *http.Transport {
+func (c *Client) newPooledTransport(lowerHost, port string, verifiedIP netip.Addr, maxHeaderBytes int64) *http.Transport {
 	pinnedAddr := net.JoinHostPort(verifiedIP.String(), port)
 	dial := c.dialer()
 	dialPinned := func(dialCtx context.Context, network, address string) (net.Conn, error) {
@@ -886,7 +898,7 @@ func (c *Client) newPooledTransport(lowerHost, port string, verifiedIP netip.Add
 		IdleConnTimeout:        pooledIdleConnTimeout,
 		TLSHandshakeTimeout:    10 * time.Second,
 		ResponseHeaderTimeout:  20 * time.Second,
-		MaxResponseHeaderBytes: maxPolicyHeaderBytes,
+		MaxResponseHeaderBytes: maxHeaderBytes,
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
 			ServerName: lowerHost,
@@ -900,7 +912,8 @@ func minHeaderWireBytes(headers http.Header) int64 {
 	var total int64
 	for key, values := range headers {
 		for _, value := range values {
-			total += int64(len(key) + len(value) + 2)
+			// Each HTTP/1.1 header line occupies at least `Key: Value\r\n` (+4 bytes).
+			total += int64(len(key) + len(value) + 4)
 		}
 	}
 	return total

@@ -2,6 +2,7 @@ package ytengine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"sync/atomic"
@@ -169,5 +170,88 @@ func TestSizeProbeCandidateEfficiencyAndGateDNSCache(t *testing.T) {
 	close(unblock)
 	if err := <-resB; err != nil {
 		t.Fatalf("waiter B must succeed despite leader A cancellation, got %v", err)
+	}
+}
+
+func TestGateDNSCacheCanceledStaleLookupDoesNotClobberFreshCache(t *testing.T) {
+	stalePublic := netip.MustParseAddr("1.1.1.1")
+	freshPublic := netip.MustParseAddr("8.8.8.8")
+	for _, tc := range []struct {
+		name   string
+		aIPs   []netip.Addr
+		aErr   error
+		target string
+	}{
+		{
+			name:   "stale_public_ip",
+			aIPs:   []netip.Addr{stalePublic},
+			target: "gate-stale-public.example",
+		},
+		{
+			name:   "stale_error",
+			aErr:   errors.New("late resolver failure"),
+			target: "gate-stale-error.example",
+		},
+		{
+			name:   "stale_nonpublic_ip",
+			aIPs:   []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+			target: "gate-stale-nonpublic.example",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			aEntered := make(chan struct{})
+			releaseA := make(chan struct{})
+			aDone := make(chan struct{})
+			var calls atomic.Int64
+			gateCache := newGateDNSCache()
+			res := gateFuncResolver(func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				n := calls.Add(1)
+				if n == 1 {
+					close(aEntered)
+					// Ignore ctx.Done() to emulate an uninterruptible OS lookup finishing late.
+					<-releaseA
+					defer close(aDone)
+					return tc.aIPs, tc.aErr
+				}
+				return []netip.Addr{freshPublic}, nil
+			})
+
+			ctxA, cancelA := context.WithCancel(context.Background())
+			errA := make(chan error, 1)
+			go func() {
+				_, err := gateCache.lookupPublicIPs(ctxA, tc.target, res)
+				errA <- err
+			}()
+			<-aEntered
+			gateCache.mu.Lock()
+			callA := gateCache.inflight[tc.target]
+			gateCache.mu.Unlock()
+			if callA == nil {
+				t.Fatal("expected active inflight call for caller A")
+			}
+			cancelA()
+			if err := <-errA; err != context.Canceled {
+				t.Fatalf("caller A expected context.Canceled, got %v", err)
+			}
+
+			// Waiter B starts fresh lookup and populates cache with freshPublic.
+			ipsB, err := gateCache.lookupPublicIPs(context.Background(), tc.target, res)
+			if err != nil || len(ipsB) != 1 || ipsB[0] != freshPublic {
+				t.Fatalf("caller B expected %s, got ips=%v err=%v", freshPublic, ipsB, err)
+			}
+
+			// Release slow A and deterministically wait for A's defer to close callA.done.
+			close(releaseA)
+			<-aDone
+			<-callA.done
+
+			ipsC, err := gateCache.lookupPublicIPs(context.Background(), tc.target, res)
+			if err != nil || len(ipsC) != 1 || ipsC[0] != freshPublic {
+				t.Fatalf("gate cache was corrupted/evicted by stale lookup A: ips=%v err=%v", ipsC, err)
+			}
+			if calls.Load() != 2 {
+				t.Fatalf("expected cache hit (calls=2) without re-resolution, got %d", calls.Load())
+			}
+		})
 	}
 }

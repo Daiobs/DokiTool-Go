@@ -557,11 +557,17 @@ func (n *compiledNode) validFast(value any) bool {
 			if !isCanonicalIntegerText(s) {
 				return false
 			}
+			if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
+				if !n.hasNumBounds {
+					return true
+				}
+				return n.checkInt64Bounds(iv, value)
+			}
+			if _, finite := Numeric(value); !finite {
+				return false
+			}
 			if !n.hasNumBounds {
 				return true
-			}
-			if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
-				return n.checkInt64Bounds(iv, value)
 			}
 			return n.checkSlowBounds(value)
 		default:
@@ -595,7 +601,12 @@ func (n *compiledNode) validFast(value any) bool {
 			if math.IsNaN(f) || math.IsInf(f, 0) {
 				return false
 			}
-			return n.checkFloat64Bounds(f, value)
+			if !n.hasNumBounds {
+				return true
+			}
+			// Delegate bounded float32 values to exact slow bounds so formatting
+			// matches validateNode's numberText(float32) representation identically.
+			return n.checkSlowBounds(value)
 		case json.Number:
 			if _, ok := schemaNumber(value); !ok {
 				return false
@@ -649,7 +660,11 @@ func schemaInteger(value any) bool {
 	}
 	// Preserve the PHP runtime's integer wire values. Numeric strings and
 	// floating point observations are not integer metadata, even when integral.
-	return integerSpelling.MatchString(text)
+	if !integerSpelling.MatchString(text) {
+		return false
+	}
+	_, finite := Numeric(value)
+	return finite
 }
 
 var integerSpelling = regexp.MustCompile(`^-?(?:0|[1-9][0-9]*)$`)
@@ -856,6 +871,8 @@ func validateNode(value any, node Object, path string, audit bool) error {
 				return fail("outside " + bound.name)
 			}
 		}
+	} else if typeName == "integer" || typeName == "number" {
+		return fail("invalid number")
 	}
 	return nil
 }

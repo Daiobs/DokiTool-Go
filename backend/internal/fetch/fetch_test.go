@@ -751,7 +751,7 @@ func TestCloseIdleConnectionsAndConcurrentPoolEviction(t *testing.T) {
 	}
 	c.poolMu.Lock()
 	poolLen := len(c.pool)
-	_, firstStillPresent := c.pool[transportKey{host: "api.example.test", port: "443", ip: "93.184.216.1"}]
+	_, firstStillPresent := c.pool[transportKey{host: "api.example.test", port: "443", ip: "93.184.216.1", maxHeaderBytes: maxPolicyHeaderBytes}]
 	c.poolMu.Unlock()
 	if poolLen != maxPooledTransports || firstStillPresent {
 		t.Fatalf("expected pool capped at %d with oldest entry evicted, got len=%d firstStillPresent=%v",
@@ -1014,7 +1014,7 @@ func TestWarmConnectionPoolAffinityAndIdleConnTimeout(t *testing.T) {
 		t.Fatalf("warm ipB failed: body=%q dialsB=%d err=%v", string(res1.Body), dialsB.Load(), err)
 	}
 	c.poolMu.Lock()
-	elemB := c.pool[transportKey{host: "cdn.example.test", port: "443", ip: ipB.String()}]
+	elemB := c.pool[transportKey{host: "cdn.example.test", port: "443", ip: ipB.String(), maxHeaderBytes: maxPolicyHeaderBytes}]
 	c.poolMu.Unlock()
 	if elemB == nil {
 		t.Fatal("expected ipB in transport pool")

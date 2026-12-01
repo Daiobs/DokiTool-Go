@@ -160,19 +160,24 @@ func (c *gateDNSCache) lookupPublicIPs(ctx context.Context, cleanHost string, re
 		completed := false
 		defer func() {
 			c.mu.Lock()
-			if c.inflight[cleanHost] == call {
+			stillActive := c.inflight[cleanHost] == call
+			if stillActive {
 				delete(c.inflight, cleanHost)
 			}
 			if !completed {
 				err = fmt.Errorf("yt-dlp outbound dns lookup aborted for %s", cleanHost)
-				delete(c.entries, cleanHost)
-			} else if err != nil {
-				// Fail-closed: never cache errors or non-public resolutions; evict any stale entry
-				// unless the lookup was merely canceled after all waiters detached.
-				if !errors.Is(err, context.Canceled) {
+				if stillActive {
 					delete(c.entries, cleanHost)
 				}
-			} else {
+			} else if err != nil {
+				// Fail-closed: never cache errors or non-public resolutions; evict any stale entry
+				// only if this flight is still authoritative (never clobber a newer flight's cache).
+				if stillActive && !errors.Is(err, context.Canceled) {
+					delete(c.entries, cleanHost)
+				}
+			} else if lookupCtx.Err() != nil {
+				err = lookupCtx.Err()
+			} else if stillActive {
 				exp := c.now().Add(gateDNSCacheTTL)
 				if len(c.entries) >= gateDNSCacheMaxEntries {
 					cur := c.now()
