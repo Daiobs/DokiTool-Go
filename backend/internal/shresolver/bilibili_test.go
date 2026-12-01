@@ -991,7 +991,7 @@ func TestBilibiliValidatorConcurrentDNSCacheExpiryEvictionAndSlowHostIsolation(t
 			t.Fatalf("2nd validate within TTL made %d lookups, want 0", calls.Load())
 		}
 
-		// Advance clock past TTL (60s) and poison 1 host with a private IP -> re-resolves all 6, drops poisoned host, never caches it.
+		// Advance clock past TTL (30s) and poison 1 host with a private IP -> re-resolves all 6, drops poisoned host, never caches it.
 		nowVal.Store(baseTime.Add(defaultValidatorDNSCacheTTL + time.Second).UnixNano())
 		poisonHost.Store(true)
 		calls.Store(0)
