@@ -245,13 +245,12 @@ def cdn_headers_for_url(url: str, byte_offset: int = 0, byte_end: int | None = N
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
         raise ValueError("Refusing non-HTTP(S) media URL")
-    host = parsed.hostname.lower().rstrip(".")
     headers = {
         "User-Agent": "Mozilla/5.0 (compatible; DokiToolAgentExample/1.0)",
         "Accept": "*/*",
     }
-    # Weibo raw CDN URLs require Referer: https://weibo.com/ (without Cookie).
-    if host == "weibo.com" or host.endswith(".weibocdn.com") or host.endswith(".sinaimg.cn"):
+    # Narrow HTTPS Weibo media CDNs (aligned with Extension DNR Rule 1003 & backend AllowedMediaURL) require Referer: https://weibo.com/ without Cookie.
+    if security.is_weibo_media_host(url):
         headers["Referer"] = "https://weibo.com/"
     # Bilibili media CDNs (incl. narrow Akamai UPOS nodes) require Referer: https://www.bilibili.com/ (without Cookie).
     elif security.is_bilibili_media_host(url):

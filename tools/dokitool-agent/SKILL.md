@@ -24,7 +24,7 @@ Use this skill whenever an AI agent or automation script needs to inspect suppor
    - Subtitles and media are fetched directly from CDN/timedtext URLs with zero `Cookie` storage/transmission and a hard `5 MiB` cap per subtitle track.
    - Every media, subtitle, and HTTP redirect hop URL is validated client-side against private/loopback/link-local/CGNAT/internal targets and DNS resolution. In direct mode (or with `--no-proxy`), the transport pins the connection to the validated public IP while preserving `Host` and TLS SNI (`server_hostname`).
    - **Proxy trust boundary**: when `HTTP_PROXY` / `HTTPS_PROXY` is configured in the environment and `--no-proxy` is NOT passed, outbound routing and remote DNS resolution are trusted to the user-configured proxy server. Pass `--no-proxy` on any subcommand to force direct IP-pinned connections.
-   - `Referer: https://www.bilibili.com/` is sent only to narrow Bilibili CDN hosts and `Referer: https://www.tiktok.com/` only to narrow HTTPS cookie-free TikTok CDN subdomains; zero `Referer` is sent elsewhere.
+   - `Referer: https://www.bilibili.com/` is sent only to narrow Bilibili CDN hosts, `Referer: https://www.tiktok.com/` only to narrow HTTPS cookie-free TikTok CDN subdomains, and `Referer: https://weibo.com/` only to narrow HTTPS Weibo CDN subdomains (`*.weibocdn.com`, `*.sinaimg.cn`); zero `Referer` is sent elsewhere.
 
 ## Platform Notes
 

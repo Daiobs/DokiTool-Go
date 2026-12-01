@@ -265,6 +265,62 @@ class SecurityTests(unittest.TestCase):
             batch_headers = batch_mod.cdn_headers_for_url(url)
             self.assertNotIn("Referer", batch_headers, msg=url)
 
+    def test_narrow_weibo_referer_policy(self) -> None:
+        import importlib.util
+        batch_path = AGENT_DIR.parent.parent / "examples" / "agent_batch_download.py"
+        spec = importlib.util.spec_from_file_location("agent_batch_download_weibo_ref", batch_path)
+        assert spec and spec.loader
+        batch_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(batch_mod)
+
+        weibo_urls = [
+            "https://f.video.weibocdn.com/o0/abc123.mp4?Expires=1800000000",
+            "https://g.us.sinaimg.cn/o0/xyz789.mp4",
+            "https://wx1.sinaimg.cn:443/large/cover.jpg",
+            "https://f.video.weibocdn.com./o0/trailing-dot.mp4",
+        ]
+        for url in weibo_urls:
+            self.assertTrue(security.is_weibo_media_host(url), msg=url)
+            headers = security.build_media_headers(
+                url,
+                extra_headers={"Cookie": "SUB=secret", "Authorization": "Bearer X", "Referer": "https://evil.example/"},
+            )
+            self.assertEqual(headers.get("Referer"), "https://weibo.com/", msg=url)
+            self.assertNotIn("Cookie", headers)
+            self.assertNotIn("Authorization", headers)
+            batch_headers = batch_mod.cdn_headers_for_url(url)
+            self.assertEqual(batch_headers.get("Referer"), "https://weibo.com/", msg=url)
+            self.assertNotIn("Cookie", batch_headers)
+
+        rejected_urls = [
+            "http://f.video.weibocdn.com/o0/cleartext.mp4",
+            "http://wx1.sinaimg.cn/large/cleartext.jpg",
+            "https://f.video.weibocdn.com:8443/o0/nonstandard-port.mp4",
+            "https://f.video.weibocdn.com:0443/o0/leading-zero-port.mp4",
+            "https://weibocdn.com/o0/apex.mp4",
+            "https://sinaimg.cn/large/apex.jpg",
+            "https://weibo.com/tv/show/1034:123",
+            "https://www.weibo.com/123456/AbC",
+            "https://evil-weibocdn.com/video.mp4",
+            "https://weibocdn.com.evil.example/video.mp4",
+            "https://sinaimg.cn.evil.example/cover.jpg",
+            "https://..weibocdn.com/video.mp4",
+            "https://_bad.weibocdn.com/video.mp4",
+            "https://user:pass@f.video.weibocdn.com/video.mp4",
+            "https://f.video.weibocdn.com:/video.mp4",
+            "https://f.video.weibocdn.com/video.mp4#frag",
+            "https://f.video.weibocdn.com/video\\a.mp4",
+            "https://f.video.weibocdn.com/café.mp4",
+            "https://f.video.weibocdn.com/video.mp4\r\nX-Inject: 1",
+        ]
+        self.assertFalse(security.is_weibo_media_host(None))  # type: ignore[arg-type]
+        for url in rejected_urls:
+            self.assertFalse(security.is_weibo_media_host(url), msg=url)
+            headers = security.build_media_headers(url)
+            self.assertNotIn("Referer", headers, msg=url)
+            batch_headers = batch_mod.cdn_headers_for_url(url)
+            self.assertNotIn("Referer", batch_headers, msg=url)
+
     def test_zero_cookie_and_redirect_revalidation_and_size_caps(self) -> None:
         _CookieAndRedirectHandler.recorded_cookies = []
         _CookieAndRedirectHandler.recorded_referers = []

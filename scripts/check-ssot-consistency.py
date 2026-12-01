@@ -126,6 +126,19 @@ def check_extension_and_web_ssot(root: Path) -> Tuple[Dict[str, str], List[str]]
                 f"[ext-ssot] {readme_rel.as_posix()}: Chrome_MV3 badge v{badge_match.group(1)} != unified product version v{ext_ver}"
             )
 
+    ext_doc_rel = Path("docs/EXTENSION.md")
+    ext_doc_text = _read_text(root / ext_doc_rel)
+    if ext_doc_text is not None:
+        for label, pat in (
+            ("title", r"^#\s+[^\n]*?Chrome MV3[^\n]*?`v(\d+\.\d+\.\d+)`"),
+            ("current-version", r"当前版本\s*\*\*`v(\d+\.\d+\.\d+)`\*\*"),
+        ):
+            m = re.search(pat, ext_doc_text, re.MULTILINE)
+            if m and m.group(1) != ext_ver:
+                violations.append(
+                    f"[ext-ssot] {ext_doc_rel.as_posix()} ({label}): v{m.group(1)} != unified product version v{ext_ver}"
+                )
+
     return {"extension_version": ext_ver, "extension_id": ext_id}, violations
 
 
@@ -425,11 +438,59 @@ def check_platform_catalog_ssot(root: Path) -> Tuple[Dict[str, Any], List[str]]:
     return {"core_platforms": len(catalog_set)}, violations
 
 
+def check_docs_internal_links(root: Path) -> Tuple[Dict[str, int], List[str]]:
+    """Verify relative local Markdown links in public docs resolve inside the repo and exist."""
+    violations: List[str] = []
+    targets: List[Path] = []
+    readme = root / "README.md"
+    if readme.is_file():
+        targets.append(readme)
+    for folder in (root / "docs", root / "tools/dokitool-agent"):
+        if folder.is_dir():
+            targets.extend(sorted(p for p in folder.rglob("*.md") if p.is_file()))
+
+    resolved_root = root.resolve()
+    links_checked = 0
+    md_link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+    for path in targets:
+        text = _read_text(path)
+        rel_str = path.relative_to(root).as_posix()
+        if text is None:
+            violations.append(f"[docs-links] unable to read {rel_str}")
+            continue
+        cleaned = re.sub(r"```[\s\S]*?```", "", text)
+        cleaned = re.sub(r"`[^`\n]+`", "", cleaned)
+        for m in md_link_re.finditer(cleaned):
+            raw_target = m.group(1).strip()
+            if not raw_target:
+                continue
+            if raw_target.startswith("<") and ">" in raw_target:
+                raw_target = raw_target[1:raw_target.index(">")].strip()
+            else:
+                raw_target = raw_target.split()[0]
+            if not raw_target or raw_target.startswith(("#", "http://", "https://", "mailto:", "data:")):
+                continue
+            path_part = raw_target.split("#", 1)[0].split("?", 1)[0].strip()
+            if not path_part:
+                continue
+            links_checked += 1
+            resolved = (path.parent / path_part).resolve()
+            try:
+                resolved.relative_to(resolved_root)
+            except ValueError:
+                violations.append(f"[docs-links] {rel_str}: relative link {raw_target!r} escapes repository root")
+                continue
+            if not resolved.exists():
+                violations.append(f"[docs-links] {rel_str}: broken relative link {raw_target!r}")
+
+    return {"docs_links_checked": links_checked}, violations
+
+
 def run_all_checks(root: Path = ROOT) -> Dict[str, Any]:
     root = Path(root)
     summary: Dict[str, Any] = {}
     violations: List[str] = []
-    for fn in (
+    check_fns = (
         check_extension_and_web_ssot,
         check_mediabunny_parity,
         check_go_toolchain_parity,
@@ -437,13 +498,15 @@ def run_all_checks(root: Path = ROOT) -> Dict[str, Any]:
         check_agent_version_ssot,
         check_platform_catalog_ssot,
         check_public_docs_desensitization,
-    ):
+        check_docs_internal_links,
+    )
+    for fn in check_fns:
         part, errs = fn(root)
         summary.update(part)
         violations.extend(errs)
     return {
         "passed": len(violations) == 0,
-        "checks": 7,
+        "checks": len(check_fns),
         "summary": summary,
         "violations": violations,
     }

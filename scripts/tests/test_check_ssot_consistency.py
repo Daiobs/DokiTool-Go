@@ -167,7 +167,7 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
             _create_valid_repo(repo)
             report = SSOT.run_all_checks(repo)
             self.assertTrue(report["passed"], msg=report["violations"])
-            self.assertEqual(report["checks"], 7)
+            self.assertEqual(report["checks"], 8)
             self.assertEqual(report["summary"]["core_platforms"], 3)
             self.assertEqual(report["summary"]["extension_version"], "0.1.0")
             self.assertEqual(report["summary"]["mediabunny_version"], "1.65.2")
@@ -257,6 +257,30 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
                 "README.md",
                 lambda s: s + "\n![Chrome MV3](https://img.shields.io/badge/Chrome_MV3-v0.0.9-10b981)\n",
                 "[ext-ssot]",
+            ),
+            (
+                "extension-doc-title-version-drift",
+                "docs/EXTENSION.md",
+                lambda s: "# DokiTool Chrome MV3 侧边栏原生扩展（`v0.0.9`）\n" + s,
+                "[ext-ssot]",
+            ),
+            (
+                "extension-doc-current-version-drift",
+                "docs/EXTENSION.md",
+                lambda s: s + "\n当前版本 **`v0.0.9`**\n",
+                "[ext-ssot]",
+            ),
+            (
+                "docs-broken-relative-link",
+                "README.md",
+                lambda s: s + "\nSee [missing guide](docs/DOES-NOT-EXIST.md)\n",
+                "[docs-links]",
+            ),
+            (
+                "docs-link-escapes-repo-root",
+                "README.md",
+                lambda s: s + "\nSee [outside](../../outside.md)\n",
+                "[docs-links]",
             ),
             (
                 "docs-home-path-leak",
