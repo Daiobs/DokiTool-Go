@@ -2,6 +2,7 @@ package pinterest
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -377,6 +378,82 @@ func TestPinterestPinItShortLinkResolutionAndCallerScopedFailure(t *testing.T) {
 					t.Fatalf("ValidateEnvelope failed for %s: %v", tc.name, err)
 				}
 			})
+		}
+	})
+
+	t.Run("overflow-clamping-and-residual-status-classification", func(t *testing.T) {
+		// 1) Outer HTTP 401 -> UPSTREAM_BLOCKED (retryable)
+		p401 := New(stubExecutor(func(_ context.Context, req fetch.Request) (fetch.Response, error) {
+			return fetch.Response{StatusCode: http.StatusUnauthorized, Body: []byte("unauthorized"), URL: req.URL}, nil
+		}))
+		out401, err := p401.Parse(t.Context(), "https://www.pinterest.com/pin/858146903966145191/", now)
+		if err != nil || unified.Str(out401["code"]) != "UPSTREAM_BLOCKED" {
+			t.Fatalf("outer HTTP 401 expected UPSTREAM_BLOCKED, got out=%+v err=%v", out401, err)
+		}
+
+		// 2) Case-insensitive "Success" status with valid data succeeds
+		okBody := strings.Replace(string(loadFixture(t, "static_image.json")), `"status": "success"`, `"status": "Success"`, 1)
+		pCase := New(stubExecutor(func(_ context.Context, req fetch.Request) (fetch.Response, error) {
+			return fetch.Response{StatusCode: http.StatusOK, Body: []byte(okBody), URL: req.URL}, nil
+		}))
+		outCase, err := pCase.Parse(t.Context(), "https://www.pinterest.com/pin/858146903966145191/", now)
+		if err != nil || unified.Str(outCase["code"]) != "OK" {
+			t.Fatalf("case-insensitive Success expected OK, got out=%+v err=%v", outCase, err)
+		}
+
+		// 3) Outer rr.http_status=400 must not shadow nested rr.error.http_status=429
+		nestedBody := `{"resource_response":{"status":"failure","http_status":400,"error":{"http_status":429,"message":"Too many requests"},"data":null}}`
+		pNested := New(stubExecutor(func(_ context.Context, req fetch.Request) (fetch.Response, error) {
+			return fetch.Response{StatusCode: http.StatusOK, Body: []byte(nestedBody), URL: req.URL}, nil
+		}))
+		outNested, err := pNested.Parse(t.Context(), "https://www.pinterest.com/pin/858146903966145191/", now)
+		if err != nil || unified.Str(outNested["code"]) != "RATE_LIMITED" {
+			t.Fatalf("nested 429 under outer 400 expected RATE_LIMITED, got out=%+v err=%v", outNested, err)
+		}
+
+		// 4) Area & likes int64 overflow clamping + negative dimensions + NaN/Inf/huge duration
+		if got := safeArea(-5000, -5000); got != 0 {
+			t.Fatalf("negative dims must yield area 0, got %d", got)
+		}
+		if got := safeArea(math.MaxInt64/2, 4); got != math.MaxInt64 {
+			t.Fatalf("overflow dims must saturate to MaxInt64, got %d", got)
+		}
+		if got := safeDurationMS(math.NaN()); got != 0 {
+			t.Fatalf("NaN duration must yield 0, got %d", got)
+		}
+		if got := safeDurationMS(math.Inf(1)); got != 0 {
+			t.Fatalf("+Inf duration must yield 0, got %d", got)
+		}
+		if got := safeDurationMS(1e20); got != maxSafeJSInt {
+			t.Fatalf("huge duration must clamp to maxSafeJSInt, got %d", got)
+		}
+
+		bestImg, ok := pickBestImageSpec(map[string]pinImageSpec{
+			"neg":   {Width: -9999, Height: -9999, URL: "https://i.pinimg.com/originals/a/b/neg.jpg"},
+			"small": {Width: 640, Height: 480, URL: "https://i.pinimg.com/originals/a/b/small.jpg"},
+			"huge":  {Width: math.MaxInt64 / 2, Height: 4, URL: "https://i.pinimg.com/originals/a/b/huge.jpg"},
+		})
+		if !ok || !strings.HasSuffix(bestImg.URL, "/huge.jpg") {
+			t.Fatalf("expected saturating huge image to beat small and negative, got %+v", bestImg)
+		}
+
+		pin := &pinDataNode{
+			ID: "999",
+			Images: map[string]pinImageSpec{
+				"orig": {Width: 800, Height: 600, URL: "https://i.pinimg.com/originals/a/b/ok.jpg"},
+			},
+			ReactionCounts: map[string]int64{
+				"a": math.MaxInt64/2 + 10,
+				"b": math.MaxInt64/2 + 10,
+			},
+		}
+		formatted := formatPinData(pin, "999", "https://www.pinterest.com/pin/999/", now)
+		if err := unified.ValidateEnvelope(formatted); err != nil {
+			t.Fatalf("formatted saturated-likes pin must pass ValidateEnvelope: %v", err)
+		}
+		likesObj := unified.Map(unified.Map(unified.Map(formatted["data"])["statistics"])["likes"])
+		if !unified.Equal(likesObj["value"], maxSafeJSInt) {
+			t.Fatalf("expected saturated likes=%d, got %+v", maxSafeJSInt, likesObj)
 		}
 	})
 }

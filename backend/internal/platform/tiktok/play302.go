@@ -2,6 +2,7 @@ package tiktok
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -178,10 +179,13 @@ type videoTierCandidate struct {
 }
 
 func (c videoTierCandidate) pixelArea() int64 {
-	if c.width > 0 && c.height > 0 {
-		return c.width * c.height
+	if c.width <= 0 || c.height <= 0 {
+		return 0
 	}
-	return 0
+	if c.width > math.MaxInt64/c.height {
+		return math.MaxInt64
+	}
+	return c.width * c.height
 }
 
 func (c videoTierCandidate) shortEdge() int64 {

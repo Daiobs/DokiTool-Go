@@ -959,3 +959,68 @@ func TestPrA1StderrClassificationAudioProbeAndResolveURLToggle(t *testing.T) {
 		t.Fatalf("Tier-1 default AdaptOptions must not alter data.refresh_url unexpectedly")
 	}
 }
+
+func TestHLSAudioOnlyEmptyVCodecAndResolutionLabelFallback(t *testing.T) {
+	// 1) Audio-only HLS omitting vcodec ("") with audio ext (m4a/mp3) must classify as isHLSAudioOnly, NOT isHLSVideo.
+	audioHLS := Format{
+		FormatID: "hls_aac_160k",
+		URL:      "https://cf-hls-media.sndcdn.com/playlist/track.m3u8",
+		Ext:      "m4a",
+		Protocol: "m3u8_native",
+		VCodec:   "",
+		ACodec:   "mp4a.40.2",
+	}
+	if !isHLSAudioOnly(audioHLS) {
+		t.Fatal("expected audio-only HLS with empty vcodec + ext=m4a to match isHLSAudioOnly")
+	}
+	if isHLSVideo(audioHLS) {
+		t.Fatal("audio-only HLS with empty vcodec + ext=m4a must NOT be misclassified as isHLSVideo")
+	}
+
+	// 2) Video HLS omitting CODECS (vcodec="", acodec="", ext="mp4") must STILL classify as isHLSVideo.
+	videoHLS := Format{
+		FormatID: "hls_720",
+		URL:      "https://cdn.example.com/hls/720.m3u8",
+		Ext:      "mp4",
+		Protocol: "m3u8_native",
+		VCodec:   "",
+		ACodec:   "",
+	}
+	if isHLSAudioOnly(videoHLS) {
+		t.Fatal("video HLS with ext=mp4 must NOT match isHLSAudioOnly")
+	}
+	if !isHLSVideo(videoHLS) {
+		t.Fatal("video HLS with ext=mp4 and empty vcodec must remain isHLSVideo")
+	}
+
+	// 3) End-to-end AdaptInfo classifies empty-vcodec audio HLS as type=audio (not video).
+	now := int64(1793448000)
+	env := AdaptInfo(&Info{
+		ID:      "sc-track-1",
+		Title:   "SoundCloud HLS Audio",
+		Formats: []Format{audioHLS},
+	}, AdaptOptions{
+		PlatformID:     "soundcloud",
+		ContentID:      "sc-track-1",
+		SourceURL:      "https://soundcloud.com/artist/track",
+		AllowAudioOnly: true,
+		EnableHLS:      true,
+	}, now)
+	if err := unified.ValidateEnvelopeAt(env, now); err != nil {
+		t.Fatalf("audio HLS envelope validation failed: %v", err)
+	}
+	item := unified.Map(unified.Slice(unified.Map(env["data"])["items"])[0])
+	if unified.Str(item["type"]) != "audio" {
+		t.Fatalf("expected item.type=audio for empty-vcodec m4a HLS, got %v", item["type"])
+	}
+
+	// 4) qualityLabel uses Format.Resolution "WxH" when Width/Height pointers are nil.
+	fRes := Format{
+		FormatID:   "fmt-res",
+		URL:        "https://cdn.example.com/stream.mp4",
+		Resolution: "1280x720",
+	}
+	if got := qualityLabel(fRes, ""); got != "720p" {
+		t.Fatalf("qualityLabel with Resolution=1280x720 expected 720p, got %q", got)
+	}
+}

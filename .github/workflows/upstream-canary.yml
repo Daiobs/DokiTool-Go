@@ -55,7 +55,39 @@ jobs:
           curl --fail --silent --show-error --location \
             https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-unknown-linux-gnu.zip \
             --output "$RUNNER_TEMP/deno/deno.zip"
-          unzip -q -o "$RUNNER_TEMP/deno/deno.zip" -d "$RUNNER_TEMP/deno"
+          python3 -B - "$RUNNER_TEMP/deno/deno.zip" "$RUNNER_TEMP/deno/deno" "backend/internal/platform/youtube/ejs_sandbox.go" <<'PY'
+          import hashlib, os, pathlib, re, stat, sys, zipfile
+          zip_path, out_path, ssot_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          ssot_text = pathlib.Path(ssot_path).read_text(encoding="utf-8")
+          matches = re.findall(r'"([0-9a-f]{64})"\s*:\s*"deno-x86_64-unknown-linux-gnu"', ssot_text)
+          if len(matches) != 1:
+              raise SystemExit(f"Error: expected 1 pinned deno-x86_64-unknown-linux-gnu SHA-256 in ejs_sandbox.go, got {len(matches)}")
+          expected_sha = matches[0]
+          max_bytes = 200 * 1024 * 1024
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              infos = zf.infolist()
+              if len(infos) != 1 or infos[0].filename != "deno" or infos[0].is_dir():
+                  raise SystemExit(f"Error: unexpected Deno archive members: {[i.filename for i in infos]!r}")
+              info = infos[0]
+              mode = (info.external_attr >> 16) & 0o170000
+              if mode not in (0, stat.S_IFREG):
+                  raise SystemExit(f"Error: refusing non-regular member mode {oct(mode)} in Deno archive")
+              if info.file_size <= 0 or info.file_size > max_bytes:
+                  raise SystemExit(f"Error: unexpected Deno binary size: {info.file_size}")
+              with zf.open(info, "r") as src:
+                  data = src.read(max_bytes + 1)
+          if len(data) != info.file_size or len(data) > max_bytes:
+              raise SystemExit("Error: extracted Deno size mismatch")
+          actual_sha = hashlib.sha256(data).hexdigest()
+          if actual_sha != expected_sha:
+              raise SystemExit(f"Error: Deno SHA-256 mismatch before write: got {actual_sha}, want {expected_sha}")
+          if os.path.lexists(out_path):
+              os.unlink(out_path)
+          flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+          fd = os.open(out_path, flags, 0o755)
+          with os.fdopen(fd, "wb") as dst:
+              dst.write(data)
+          PY
           rm -f "$RUNNER_TEMP/deno/deno.zip"
           echo "368bca08999e02c6911b8f248167b582276b1f547db5712b6e736d7eda1dbda7  $RUNNER_TEMP/deno/deno" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/deno/deno"

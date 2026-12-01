@@ -257,6 +257,9 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 	if strings.TrimSpace(itemStruct.ID) == "" {
 		itemStruct.ID = itemID
 	}
+	// Apply the same numeric bounds and text hygiene on server Parse as finalize
+	// so extreme upstream dimensions/durations/timestamps never overflow int64 or RFC3339.
+	sanitizeFinalizeItemStruct(itemStruct, now)
 
 	// Photo Mode: zero 302 calls.
 	if itemStruct.ImagePost != nil && len(itemStruct.ImagePost.Images) > 0 {

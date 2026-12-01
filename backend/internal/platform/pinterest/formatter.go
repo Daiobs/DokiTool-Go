@@ -152,7 +152,7 @@ func pickBestImageSpec(images map[string]pinImageSpec) (pinImageSpec, bool) {
 		if clean == "" {
 			continue
 		}
-		area := spec.Width * spec.Height
+		area := safeArea(spec.Width, spec.Height)
 		if !found || area > bestArea {
 			spec.URL = clean
 			best = spec
@@ -161,6 +161,32 @@ func pickBestImageSpec(images map[string]pinImageSpec) (pinImageSpec, bool) {
 		}
 	}
 	return best, found
+}
+
+const maxSafeJSInt int64 = 9007199254740991
+
+func safeArea(w, h int64) int64 {
+	if w <= 0 || h <= 0 {
+		return 0
+	}
+	if w > math.MaxInt64/h {
+		return math.MaxInt64
+	}
+	return w * h
+}
+
+func safeDurationMS(raw float64) int64 {
+	if math.IsNaN(raw) || math.IsInf(raw, 0) || raw <= 0 {
+		return 0
+	}
+	rounded := math.Round(raw)
+	if rounded <= 0 {
+		return 0
+	}
+	if rounded >= float64(maxSafeJSInt) {
+		return maxSafeJSInt
+	}
+	return int64(rounded)
 }
 
 func inferImageExtAndMime(rawURL string) (string, string) {
@@ -303,16 +329,16 @@ func classifyVideoList(videoList map[string]pinVideoItem) classifiedVideos {
 	}
 
 	sort.SliceStable(out.mp4s, func(i, j int) bool {
-		ai := out.mp4s[i].Width * out.mp4s[i].Height
-		aj := out.mp4s[j].Width * out.mp4s[j].Height
+		ai := safeArea(out.mp4s[i].Width, out.mp4s[i].Height)
+		aj := safeArea(out.mp4s[j].Width, out.mp4s[j].Height)
 		if ai != aj {
 			return ai > aj
 		}
 		return out.mp4s[i].URL < out.mp4s[j].URL
 	})
 	sort.SliceStable(out.m3u8s, func(i, j int) bool {
-		ai := out.m3u8s[i].Width * out.m3u8s[i].Height
-		aj := out.m3u8s[j].Width * out.m3u8s[j].Height
+		ai := safeArea(out.m3u8s[i].Width, out.m3u8s[i].Height)
+		aj := safeArea(out.m3u8s[j].Width, out.m3u8s[j].Height)
 		if ai != aj {
 			return ai > aj
 		}
@@ -325,8 +351,9 @@ func buildMP4VideoItem(mp4s []pinVideoItem, cover unified.Object, index int, sou
 	variants := make(unified.Array, 0, len(mp4s))
 	var durMS int64
 	for _, v := range mp4s {
-		if durMS == 0 && v.Duration > 0 {
-			durMS = int64(math.Round(v.Duration))
+		d := safeDurationMS(v.Duration)
+		if durMS == 0 && d > 0 {
+			durMS = d
 		}
 		meta := unified.Object{
 			"container": "mp4",
@@ -341,10 +368,8 @@ func buildMP4VideoItem(mp4s []pinVideoItem, cover unified.Object, index int, sou
 		if v.Height > 0 {
 			meta["height"] = v.Height
 		}
-		if v.Duration > 0 {
-			if d := int64(math.Round(v.Duration)); d > 0 {
-				meta["duration_ms"] = d
-			}
+		if d > 0 {
+			meta["duration_ms"] = d
 		}
 		variants = append(variants, unified.Object{
 			"id":       "mp4-" + shortHash(v.URL),
@@ -383,19 +408,18 @@ func buildHLSVideoItem(m3u8s []pinVideoItem, cover unified.Object, index int, so
 	variants := make(unified.Array, 0, len(m3u8s))
 	var durMS int64
 	for _, v := range m3u8s {
-		if durMS == 0 && v.Duration > 0 {
-			durMS = int64(math.Round(v.Duration))
+		d := safeDurationMS(v.Duration)
+		if durMS == 0 && d > 0 {
+			durMS = d
 		}
 		meta := unified.Object{
 			"container": "hls",
 			"extension": "m3u8",
 			"mime_type": "application/vnd.apple.mpegurl",
 		}
-		if v.Duration > 0 {
-			if d := int64(math.Round(v.Duration)); d > 0 {
-				meta["duration_ms"] = d
-				meta["evidence"] = "upstream"
-			}
+		if d > 0 {
+			meta["duration_ms"] = d
+			meta["evidence"] = "upstream"
 		}
 		variants = append(variants, unified.Object{
 			"id":       "hls-" + shortHash(v.URL),
@@ -641,9 +665,14 @@ func formatPinData(pin *pinDataNode, requestedPinID, sourceURL string, now int64
 	if len(pin.ReactionCounts) > 0 {
 		var likes int64
 		for _, n := range pin.ReactionCounts {
-			if n > 0 {
-				likes += n
+			if n <= 0 {
+				continue
 			}
+			if n > maxSafeJSInt-likes {
+				likes = maxSafeJSInt
+				break
+			}
+			likes += n
 		}
 		if likes > 0 {
 			stats["likes"] = unified.Object{"value": likes, "state": "known"}
