@@ -323,7 +323,7 @@ test("Core resolveWhitelistedExtensionSplitMuxSpec pairs Instagram HD split MP4+
     null,
   );
 
-  // 6) Respects multi-P scoped attachment IDs (never pairs p2 audio onto p1)
+  // 6) Respects multi-P scoped attachment IDs across both exact and hyphen-suffixed BVID forms (G3-V4-02)
   const crossPartAtt = {
     ...media.attachments[0],
     id: "bilibili-audio-p2",
@@ -332,6 +332,60 @@ test("Core resolveWhitelistedExtensionSplitMuxSpec pairs Instagram HD split MP4+
     resolveWhitelistedExtensionSplitMuxSpec(v720, [v720], [crossPartAtt], ctx, undefined, "p1"),
     null,
   );
+  // Positive: full BVID item.id paired with both `bilibili-audio-p300` and exact `bilibili-audio-BV14J4114768-p300`
+  const biliSuffixMatch = resolveWhitelistedExtensionSplitMuxSpec(
+    v720,
+    [v720],
+    [{ ...media.attachments[0], id: "bilibili-audio-p300" }],
+    ctx,
+    undefined,
+    "BV14J4114768-p300",
+  );
+  assert.ok(biliSuffixMatch, "BV14J4114768-p300 must pair with bilibili-audio-p300");
+  assert.equal(biliSuffixMatch.audioAttachmentId, "bilibili-audio-p300");
+
+  const biliExactMatch = resolveWhitelistedExtensionSplitMuxSpec(
+    v720,
+    [v720],
+    [{ ...media.attachments[0], id: "bilibili-audio-BV14J4114768-p300" }],
+    ctx,
+    undefined,
+    "BV14J4114768-p300",
+  );
+  assert.ok(biliExactMatch, "BV14J4114768-p300 must pair with exact bilibili-audio-BV14J4114768-p300");
+  assert.equal(biliExactMatch.audioAttachmentId, "bilibili-audio-BV14J4114768-p300");
+
+  const muxSuffixMatch = resolveWhitelistedExtensionSplitMuxSpec(
+    v720,
+    [v720],
+    [{ ...media.attachments[0], id: "mux-audio-p300" }],
+    ctx,
+    undefined,
+    "BV14J4114768-p300",
+  );
+  assert.ok(muxSuffixMatch, "BV14J4114768-p300 must pair with mux-audio-p300");
+
+  // Negative: wrong episode, non-hyphen partial suffix, empty suffix, and p10 vs p1 MUST all be rejected
+  for (const [targetItemId, badAttId] of [
+    ["BV14J4114768-p300", "bilibili-audio-p999"],
+    ["BV14J4114768-p300", "mux-audio-p999"],
+    ["BV14J4114768-p300", "bilibili-audio-00"],
+    ["BV14J4114768-p10", "bilibili-audio-p1"],
+    ["BV14J4114768-p300", "bilibili-audio-"],
+  ]) {
+    assert.equal(
+      resolveWhitelistedExtensionSplitMuxSpec(
+        v720,
+        [v720],
+        [{ ...media.attachments[0], id: badAttId }],
+        ctx,
+        undefined,
+        targetItemId,
+      ),
+      null,
+      `itemId=${targetItemId} must reject scoped attachment ${badAttId}`,
+    );
+  }
 });
 
 test("MV3 Extension SidePanel, planner, real Mediabunny OPFS mux, and specRefresher close Instagram HD audio end-to-end", async () => {

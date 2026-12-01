@@ -554,11 +554,16 @@ function isMp4CompatibleAudioMetadata(meta?: MediaMetadata): boolean {
 }
 
 function isAttachmentScopedToItem(att: Attachment, itemId?: string): boolean {
-  if (!itemId) return true;
+  const normalizedItemId = typeof itemId === "string" ? itemId.trim() : "";
+  if (!normalizedItemId) return true;
   const attId = typeof att?.id === "string" ? att.id.trim() : "";
-  if (attId.startsWith("bilibili-audio-") || attId.startsWith("mux-audio-")) {
+  for (const prefix of ["bilibili-audio-", "mux-audio-"]) {
+    if (!attId.startsWith(prefix)) continue;
+    const scopedSuffix = attId.slice(prefix.length);
+    if (!scopedSuffix) return false;
     return (
-      attId === `bilibili-audio-${itemId}` || attId === `mux-audio-${itemId}`
+      scopedSuffix === normalizedItemId ||
+      normalizedItemId.endsWith(`-${scopedSuffix}`)
     );
   }
   return true;
