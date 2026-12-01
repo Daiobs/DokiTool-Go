@@ -800,10 +800,16 @@ class SafeHTTPFetcher:
         )
         try:
             chunks: list[bytes] = []
+            status_code = int(getattr(resp, "status", 200))
             _, hdrs = _stream_bounded(
-                resp, max_bytes, chunks.append, deadline=deadline, req_timeout=req_timeout,
+                resp,
+                max_bytes,
+                chunks.append,
+                check_complete=(status_code not in (204, 304)),
+                deadline=deadline,
+                req_timeout=req_timeout,
             )
-            return FetchResponse(int(getattr(resp, "status", 200)), final_url, hdrs, b"".join(chunks))
+            return FetchResponse(status_code, final_url, hdrs, b"".join(chunks))
         finally:
             resp.close()
 

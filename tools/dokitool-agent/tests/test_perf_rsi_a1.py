@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -21,6 +22,7 @@ import downloader
 import hls_downloader
 import http_transport
 from http_transport import SafeHTTPFetcher
+import mcp_server
 import security
 
 
@@ -482,6 +484,261 @@ class AgentPerfA1Tests(unittest.TestCase):
                 self.assertFalse(v_part.exists(), "unresumable random .part must be deleted when resume_key_prefix is None")
             finally:
                 fake_client.close()
+
+    def test_no_clobber_o_excl_fallback_blocks_concurrent_race_and_symlinks(self) -> None:
+        import errno
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1) Clean fallback success when os.link raises ENOTSUP returns final inode & removes tmp
+            tmp_ok = root / ".part-ok"
+            tmp_ok.write_bytes(b"clean-fallback-payload")
+            final_ok = root / "clean.mp4"
+            with mock.patch("os.link", side_effect=OSError(errno.ENOTSUP, "hard links unsupported")):
+                fid = downloader._commit_atomic_file(tmp_ok, final_ok, overwrite=False)
+            self.assertFalse(tmp_ok.exists())
+            self.assertEqual(final_ok.read_bytes(), b"clean-fallback-payload")
+            st = os.lstat(final_ok)
+            self.assertEqual(fid, (st.st_dev, st.st_ino))
+
+            # 2) Concurrent 8-thread race on fallback path: exactly 1 wins, 7 raise FILE_EXISTS, zero clobber
+            shared_final = root / "raced.mp4"
+            tmps = []
+            for i in range(8):
+                p = root / f".part-race-{i}"
+                p.write_bytes(f"winner-payload-{i:02d}".encode("ascii"))
+                tmps.append((i, p))
+            barrier = threading.Barrier(8)
+            winners: list[int] = []
+            errors: list[str] = []
+            lock = threading.Lock()
+
+            def worker(idx: int, src: Path) -> None:
+                barrier.wait()
+                try:
+                    downloader._commit_atomic_file(src, shared_final, overwrite=False)
+                    with lock:
+                        winners.append(idx)
+                except downloader.DownloadError as exc:
+                    with lock:
+                        errors.append(f"{exc.code}:{exc}")
+
+            with mock.patch("os.link", side_effect=OSError(errno.EXDEV, "cross-device link")):
+                threads = [threading.Thread(target=worker, args=(i, p)) for i, p in tmps]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(timeout=5)
+            self.assertEqual(len(winners), 1)
+            self.assertEqual(len(errors), 7)
+            self.assertTrue(all(e.startswith("TOOL_ERROR:") and "no-clobber" in e for e in errors), errors)
+            self.assertEqual(shared_final.read_bytes(), f"winner-payload-{winners[0]:02d}".encode("ascii"))
+
+            # 3) Dangling symlink at final_path is never followed or clobbered
+            dangling = root / "dangling.mp4"
+            dangling.symlink_to(root / "nonexistent-target.mp4")
+            tmp_sym = root / ".part-sym"
+            tmp_sym.write_bytes(b"should-not-write")
+            with mock.patch("os.link", side_effect=OSError(errno.EPERM, "operation not permitted")):
+                with self.assertRaises(downloader.DownloadError) as ctx:
+                    downloader._commit_atomic_file(tmp_sym, dangling, overwrite=False)
+            self.assertEqual(ctx.exception.code, "TOOL_ERROR")
+            self.assertIn("no-clobber", str(ctx.exception))
+            self.assertTrue(dangling.is_symlink())
+            self.assertFalse((root / "nonexistent-target.mp4").exists())
+
+            # 4) Copy I/O error removes partial destination without deleting source tmp
+            tmp_io = root / ".part-io"
+            tmp_io.write_bytes(b"0123456789")
+            final_io = root / "partial.mp4"
+            with (
+                mock.patch("os.link", side_effect=OSError(errno.ENOTSUP, "unsupported")),
+                mock.patch("os.fsync", side_effect=OSError(errno.EIO, "simulated disk I/O error")),
+            ):
+                with self.assertRaises(OSError):
+                    downloader._commit_atomic_file(tmp_io, final_io, overwrite=False)
+            self.assertFalse(final_io.exists(), "partial destination must be unlinked on fallback write failure")
+            self.assertTrue(tmp_io.exists(), "source tmp must remain for caller cleanup/resume")
+
+    def test_token_redaction_charset_constructor_injection_and_owner_fallback_warning(self) -> None:
+        import io
+        import contextlib
+
+        # Valid validate_token ASCII punctuation outside old [A-Za-z0-9._~+/=-]
+        punct_tok = "tok!@#secret$%^&*()_+:;[]{}|1234567890"
+        self.assertEqual(security.validate_token(punct_tok), punct_tok)
+
+        # 1) Unknown Bearer token with ASCII punctuation is fully redacted by _BEARER_RE
+        with mock.patch.dict("os.environ", {}, clear=True):
+            cleaned = security.redact_sensitive(f"Authorization: Bearer {punct_tok} failed")
+        self.assertNotIn("secret", cleaned)
+        self.assertNotIn("1234567890", cleaned)
+        self.assertIn("Bearer [REDACTED]", cleaned)
+
+        # 2) Constructor-injected token (not in os.environ) is redacted across API errors, probes, & MCP
+        with mock.patch.dict("os.environ", {}, clear=True):
+            client = api_client.DokiToolClient("https://snap.dokitool.com", token=punct_tok, max_retries=0)
+            try:
+                fake_err = security.HTTPStatusError(
+                    500,
+                    "https://snap.dokitool.com/api/parse?url=x",
+                    {},
+                    json.dumps({"code": "UPSTREAM_ERROR", "error": {"code": "UPSTREAM_ERROR", "message": f"bad key {punct_tok}"}}).encode(),
+                )
+                with mock.patch.object(client.fetcher, "fetch_bytes", side_effect=fake_err):
+                    with self.assertRaises(api_client.DokiToolAPIError) as api_ctx:
+                        client.api_get("/api/platforms")
+                self.assertNotIn(punct_tok, str(api_ctx.exception))
+                self.assertIn("[REDACTED_TOKEN]", str(api_ctx.exception))
+
+                # Network error path in probe_endpoint
+                with mock.patch.object(client.fetcher, "fetch_bytes", side_effect=OSError(f"boom {punct_tok}")):
+                    probe = client.probe_endpoint("/api/stats")
+                self.assertNotIn(punct_tok, probe.get("note", ""))
+
+                # MCP tool error & parse warning paths
+                server = mcp_server.DokiToolMCPServer(client)
+                with mock.patch.object(client, "parse", side_effect=RuntimeError(f"leaked {punct_tok}")):
+                    rpc_resp = server.handle_request({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "dokitool_parse_media", "arguments": {"url": "https://example.com/v"}},
+                    })
+                self.assertNotIn(punct_tok, json.dumps(rpc_resp))
+
+                with mock.patch.object(
+                    client,
+                    "parse",
+                    return_value={
+                        "code": "OK",
+                        "data": {"platform": "douyin", "items": []},
+                        "warnings": [{"code": "TEST_WARN", "message": f"echo {punct_tok}"}],
+                    },
+                ):
+                    warn_resp = server.handle_request({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "dokitool_parse_media", "arguments": {"url": "https://example.com/v"}},
+                    })
+                self.assertNotIn(punct_tok, json.dumps(warn_resp))
+            finally:
+                client.close()
+
+        # 3) DOKITOOL_OWNER_TOKEN fallback emits non-secret stderr notice while keeping stdout empty
+        owner_tok = "owner_" + "Z" * 34
+        api_tok = "agent_" + "A" * 34
+        stderr_buf = io.StringIO()
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.dict("os.environ", {"DOKITOOL_OWNER_TOKEN": owner_tok}, clear=True),
+            contextlib.redirect_stderr(stderr_buf),
+            contextlib.redirect_stdout(stdout_buf),
+        ):
+            c_owner = api_client.DokiToolClient("https://snap.dokitool.com")
+            c_owner.close()
+        self.assertEqual(stdout_buf.getvalue(), "")
+        self.assertIn("DOKITOOL_OWNER_TOKEN", stderr_buf.getvalue())
+        self.assertNotIn(owner_tok, stderr_buf.getvalue())
+
+        stderr_buf2 = io.StringIO()
+        with (
+            mock.patch.dict("os.environ", {"DOKITOOL_API_TOKEN": api_tok, "DOKITOOL_OWNER_TOKEN": owner_tok}, clear=True),
+            contextlib.redirect_stderr(stderr_buf2),
+        ):
+            c_api = api_client.DokiToolClient("https://snap.dokitool.com")
+            c_api.close()
+        self.assertEqual(stderr_buf2.getvalue(), "")
+
+    def test_bilibili_referer_matcher_hardening_and_hls_session_key_and_fetch_bytes_truncation(self) -> None:
+        # 1) Bilibili Referer matcher aligns hygiene with TikTok matcher while keeping real CDNs
+        for good in (
+            "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/12/34/v.m4s",
+            "http://cn-sh-cm-01.bilivideo.cn:80/v.m4s",
+            "https://i0.hdslb.com:443/bfs/archive/cover.jpg",
+            "https://upos-hz-mirrorakam.akamaized.net/v.m4s",
+            "https://bili-overseas.akamaized.net/v.m4s",
+            "https://edge-node.akamaized.net/upgcxcode/99/88/a.m4s",
+        ):
+            self.assertTrue(security.is_bilibili_media_host(good), msg=good)
+        for bad in (
+            "ftp://upos-sz-mirrorcos.bilivideo.com/v.m4s",
+            "https://user:pass@upos-sz-mirrorcos.bilivideo.com/v.m4s",
+            "https://upos-sz-mirrorcos.bilivideo.com:8443/v.m4s",
+            "http://upos-sz-mirrorcos.bilivideo.com:443/v.m4s",
+            "https://1.2.3.4/upgcxcode/a.m4s",
+            "https://upos-sz-mirrorcos.bilivideo.com/v.m4s#frag",
+            "https://upos-sz-mirrorcos.bilivideo.com/v\\m4s",
+            "https://bad_label.bilivideo.com/v.m4s",
+            "https://akamaized.net/upgcxcode/a.m4s",
+        ):
+            self.assertFalse(security.is_bilibili_media_host(bad), msg=bad)
+
+        # 2) HLS #EXT-X-SESSION-KEY rejected fail-closed in master and media playlists
+        enc_master = (
+            "#EXTM3U\n"
+            '#EXT-X-SESSION-KEY:METHOD=AES-128,URI="https://cdn.example.com/key"\n'
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000000\n"
+            "media.m3u8\n"
+        )
+        with self.assertRaises(hls_downloader.HLSDownloadError):
+            hls_downloader.parse_master_playlist_best_uri(enc_master, "https://cdn.example.com/master.m3u8")
+
+        none_master = (
+            "#EXTM3U\n"
+            "#EXT-X-SESSION-KEY:METHOD=NONE\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000000\n"
+            "media.m3u8\n"
+        )
+        self.assertEqual(
+            hls_downloader.parse_master_playlist_best_uri(none_master, "https://cdn.example.com/master.m3u8"),
+            "https://cdn.example.com/media.m3u8",
+        )
+
+        enc_media = (
+            "#EXTM3U\n"
+            '#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI="https://cdn.example.com/key"\n'
+            "#EXTINF:4.0,\n"
+            "seg0.ts\n"
+            "#EXT-X-ENDLIST\n"
+        )
+        with self.assertRaises(hls_downloader.HLSDownloadError):
+            hls_downloader.parse_vod_media_playlist(enc_media, "https://cdn.example.com/media.m3u8")
+
+        # 3) fetch_bytes detects truncated Content-Length response (check_complete=True)
+        class TruncatedHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Type", "text/vtt")
+                self.send_header("Content-Length", "100")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b"WEBVTT\n\n")
+                self.wfile.flush()
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TruncatedHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        th.start()
+        fetcher = security.SafeHTTPFetcher(timeout=5.0, no_proxy=True)
+        try:
+            with self.assertRaises(IOError) as io_ctx:
+                fetcher.fetch_bytes(
+                    f"http://127.0.0.1:{port}/sub.vtt",
+                    max_bytes=1024,
+                    allow_loopback=True,
+                    media_mode=False,
+                )
+            self.assertIn("Truncated download", str(io_ctx.exception))
+        finally:
+            fetcher.close()
+            srv.shutdown()
+            srv.server_close()
 
 
 def http_transport_ssl_default():

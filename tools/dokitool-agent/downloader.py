@@ -36,7 +36,7 @@ from hls_downloader import (
     sanitized_subprocess_env,
 )
 from security import (
-    HTTPStatusError, MAX_MEDIA_BYTES, MAX_SUBTITLE_BYTES, SecurityError,
+    HTTPStatusError, MAX_MEDIA_BYTES, MAX_SUBTITLE_BYTES, STREAM_CHUNK_BYTES, SecurityError,
     redact_sensitive, resolve_jailed_path, sanitize_filename_stem, validate_output_dir,
 )
 from subtitles import extract_subtitles_from_data
@@ -99,6 +99,52 @@ def _unlink_if_same_file(path: Path, expected_id: tuple[int, int]) -> None:
             pass
 
 
+def _commit_exclusive_copy(tmp_path: Path, final_path: Path, cause: OSError) -> tuple[int, int]:
+    """Fail-closed atomic no-clobber fallback using kernel O_CREAT|O_EXCL when os.link is unavailable."""
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        dst_fd = os.open(final_path, flags, 0o600)
+    except FileExistsError as exc:
+        try:
+            _raise_no_clobber(final_path.name)
+        except DownloadError as dl_err:
+            raise dl_err from exc
+    except OSError as exc:
+        raise DownloadError(
+            f"Cannot atomically commit {final_path.name} without clobbering (hard-link and O_EXCL fallback unavailable)",
+            code="COMMIT_FAILED",
+            category="io_error",
+            retryable=False,
+        ) from (exc or cause)
+
+    dst_st = os.fstat(dst_fd)
+    dst_id = (dst_st.st_dev, dst_st.st_ino)
+    try:
+        with os.fdopen(dst_fd, "wb") as dst_handle, open(tmp_path, "rb") as src_handle:
+            while True:
+                chunk = src_handle.read(STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                dst_handle.write(chunk)
+            dst_handle.flush()
+            try:
+                os.fsync(dst_handle.fileno())
+            except OSError as fsync_exc:
+                if fsync_exc.errno not in (errno.EINVAL, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
+                    raise
+    except Exception:
+        _unlink_if_same_file(final_path, dst_id)
+        raise
+    _unlink_if_regular(tmp_path)
+    return dst_id
+
+
 def _commit_atomic_file(tmp_path: Path, final_path: Path, *, overwrite: bool) -> tuple[int, int]:
     """Atomically publish tmp_path to final_path; refuse clobber unless overwrite=True."""
     st = os.lstat(tmp_path)
@@ -115,13 +161,7 @@ def _commit_atomic_file(tmp_path: Path, final_path: Path, *, overwrite: bool) ->
             raise dl_err from exc
     except OSError as exc:
         if exc.errno in (errno.EPERM, errno.EXDEV, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
-            if final_path.exists() or final_path.is_symlink():
-                try:
-                    _raise_no_clobber(final_path.name)
-                except DownloadError as dl_err:
-                    raise dl_err from exc
-            os.replace(tmp_path, final_path)
-            return file_id
+            return _commit_exclusive_copy(tmp_path, final_path, exc)
         raise
     else:
         tmp_path.unlink()
@@ -874,6 +914,8 @@ def _download_variant_files(
 def _extract_envelope_warnings_for_item(
     envelope: dict[str, Any] | None,
     item_id: str | None,
+    *,
+    extra_secrets: Sequence[str] = (),
 ) -> list[str]:
     if not isinstance(envelope, dict):
         return []
@@ -885,7 +927,7 @@ def _extract_envelope_warnings_for_item(
         if not isinstance(warn, dict):
             continue
         w_code = str(warn.get("code") or "").strip()
-        w_msg = redact_sensitive(str(warn.get("message") or "").strip())
+        w_msg = redact_sensitive(str(warn.get("message") or "").strip(), extra_secrets=extra_secrets)
         if not w_code or not w_msg:
             continue
         w_item = str(warn.get("item_id") or "").strip()
@@ -988,7 +1030,8 @@ def download_media(
         "item_id": item.get("id"), "variant_id": variant.get("id"),
         "output_dir": str(root), "files": files, "subtitle_files": sub_files,
     }
-    env_warnings = _extract_envelope_warnings_for_item(env, str(item.get("id") or ""))
+    extra_secrets = getattr(client, "_extra_secrets", lambda: ())()
+    env_warnings = _extract_envelope_warnings_for_item(env, str(item.get("id") or ""), extra_secrets=extra_secrets)
     merged_warnings: list[str] = []
     for warn_msg in [*env_warnings, *dl_warnings]:
         if warn_msg and warn_msg not in merged_warnings:

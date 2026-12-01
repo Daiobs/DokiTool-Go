@@ -177,10 +177,18 @@ def parse_master_playlist_best_uri(text: str, base_url: str) -> str | None:
     if not lines or not lines[0].startswith("#EXTM3U"):
         raise HLSDownloadError("Invalid HLS playlist: missing #EXTM3U header")
 
-    # Pass 1: collect all external AUDIO rendition GROUP-IDs across the entire playlist
+    # Pass 1: reject encrypted session keys fail-closed and collect external AUDIO rendition GROUP-IDs
     external_audio_groups: set[str] = set()
     has_any_external_audio = False
     for line in lines[1:]:
+        if line.startswith("#EXT-X-SESSION-KEY:"):
+            attrs = _parse_attr_list(line.split(":", 1)[1])
+            method = attrs.get("METHOD", "").upper()
+            if method != "NONE":
+                raise HLSDownloadError(
+                    f"Encrypted or malformed HLS stream (#EXT-X-SESSION-KEY METHOD={method or '<missing>'}) is not supported"
+                )
+            continue
         if line.startswith("#EXT-X-MEDIA:"):
             attrs = _parse_attr_list(line.split(":", 1)[1])
             if attrs.get("TYPE", "").upper() == "AUDIO" and attrs.get("URI"):
@@ -238,12 +246,13 @@ def parse_vod_media_playlist(text: str, base_url: str) -> ParsedMediaPlaylist:
         if line == "#EXT-X-DISCONTINUITY":
             has_discontinuity = True
             continue
-        if line.startswith("#EXT-X-KEY:"):
+        if line.startswith("#EXT-X-KEY:") or line.startswith("#EXT-X-SESSION-KEY:"):
+            tag = line.split(":", 1)[0]
             attrs = _parse_attr_list(line.split(":", 1)[1])
             method = attrs.get("METHOD", "").upper()
             if method != "NONE":
                 raise HLSDownloadError(
-                    f"Encrypted or malformed HLS stream (#EXT-X-KEY METHOD={method or '<missing>'}) is not supported"
+                    f"Encrypted or malformed HLS stream ({tag} METHOD={method or '<missing>'}) is not supported"
                 )
             continue
         if line.startswith("#EXT-X-MAP:"):

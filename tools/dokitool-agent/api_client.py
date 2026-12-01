@@ -9,9 +9,10 @@ import copy
 import json
 import random
 import re
+import sys
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 import urllib.error
 import urllib.parse
 
@@ -23,6 +24,7 @@ from security import (
     SafeHTTPFetcher,
     SecurityError,
     load_api_token,
+    load_api_token_with_source,
     redact_sensitive,
     validate_api_base,
     validate_token,
@@ -168,8 +170,9 @@ class DokiToolAPIError(RuntimeError):
         *,
         retryable: bool = False,
         retry_after: int | None = None,
+        extra_secrets: Sequence[str] = (),
     ) -> None:
-        clean_msg = redact_sensitive(message)
+        clean_msg = redact_sensitive(message, extra_secrets=extra_secrets)
         super().__init__(f"HTTP {status} {code}: {clean_msg}")
         self.status = status
         self.code = code
@@ -226,7 +229,9 @@ def _validate_api_relative_path(
     return cleaned
 
 
-def _parse_error_payload(body: bytes, status: int) -> tuple[str, str, bool, int | None]:
+def _parse_error_payload(
+    body: bytes, status: int, *, extra_secrets: Sequence[str] = ()
+) -> tuple[str, str, bool, int | None]:
     raw_text = body.decode("utf-8", errors="replace")
     try:
         payload = json.loads(raw_text) if raw_text else {}
@@ -241,7 +246,7 @@ def _parse_error_payload(body: bytes, status: int) -> tuple[str, str, bool, int 
     retry_after = err.get("retry_after_seconds")
     if not isinstance(retry_after, int) or retry_after < 1:
         retry_after = None
-    return code, redact_sensitive(message), retryable, retry_after
+    return code, redact_sensitive(message, extra_secrets=extra_secrets), retryable, retry_after
 
 
 def _compute_backoff(
@@ -279,7 +284,16 @@ class DokiToolClient:
         parse_cache_max_entries: int = 32,
     ) -> None:
         self.api_base = validate_api_base(api_base)
-        self._token = validate_token(token) if token is not None else load_api_token(required=False)
+        if token is not None:
+            self._token: str | None = validate_token(token)
+            self._token_source: str | None = "explicit"
+        else:
+            self._token, self._token_source = load_api_token_with_source(required=False)
+            if self._token_source == "DOKITOOL_OWNER_TOKEN":
+                sys.stderr.write(
+                    "[dokitool-agent] notice: DOKITOOL_API_TOKEN is unset; falling back to privileged "
+                    "DOKITOOL_OWNER_TOKEN (set DOKITOOL_API_TOKEN for least-privilege parse/download)\n"
+                )
         self.timeout = timeout
         self.max_retries = max(0, int(max_retries))
         self.no_proxy = bool(no_proxy)
@@ -289,6 +303,9 @@ class DokiToolClient:
         self._parse_cache_max = max(1, int(parse_cache_max_entries))
         self._parse_cache_lock = threading.Lock()
         self._parse_cache: OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+
+    def _extra_secrets(self) -> tuple[str, ...]:
+        return (self._token,) if self._token else ()
 
     def close(self) -> None:
         close_fn = getattr(self.fetcher, "close", None)
@@ -332,13 +349,17 @@ class DokiToolClient:
                     timeout=self.timeout,
                 )
             except HTTPStatusError as exc:
-                code, message, retryable, retry_after = _parse_error_payload(exc.body, exc.status)
+                secrets_tuple = self._extra_secrets()
+                code, message, retryable, retry_after = _parse_error_payload(
+                    exc.body, exc.status, extra_secrets=secrets_tuple
+                )
                 if exc.status == 401:
                     raise DokiToolAuthError(
                         401,
                         code,
                         f"{message} (verify DOKITOOL_API_TOKEN / DOKITOOL_OWNER_TOKEN)",
                         retryable=False,
+                        extra_secrets=secrets_tuple,
                     ) from exc
                 if exc.status == 429:
                     rate_attempts += 1
@@ -349,7 +370,7 @@ class DokiToolClient:
                         continue
                     raise DokiToolAPIError(
                         429, code, f"{message} (rate limit retries exhausted)",
-                        retryable=True, retry_after=retry_after,
+                        retryable=True, retry_after=retry_after, extra_secrets=secrets_tuple,
                     ) from exc
                 if exc.status == 503 and retryable and code != "SERVICE_NOT_CONFIGURED":
                     transient_attempts += 1
@@ -376,14 +397,19 @@ class DokiToolClient:
                         )
                         continue
                 raise DokiToolAPIError(
-                    exc.status, code, message, retryable=retryable, retry_after=retry_after
+                    exc.status, code, message, retryable=retryable, retry_after=retry_after,
+                    extra_secrets=secrets_tuple,
                 ) from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 transient_attempts += 1
                 if transient_attempts <= min(2, self.max_retries):
                     self._sleep(min(10.0, 1.0 * (2 ** (transient_attempts - 1))))
                     continue
-                raise DokiToolAPIError(0, "NETWORK_ERROR", redact_sensitive(str(exc)), retryable=True) from exc
+                secrets_tuple = self._extra_secrets()
+                raise DokiToolAPIError(
+                    0, "NETWORK_ERROR", redact_sensitive(str(exc), extra_secrets=secrets_tuple),
+                    retryable=True, extra_secrets=secrets_tuple,
+                ) from exc
 
             try:
                 payload = json.loads(resp.body.decode("utf-8"))
@@ -398,6 +424,7 @@ class DokiToolClient:
                     str(err.get("code") or payload.get("code") or "UNKNOWN"),
                     str(err.get("message") or "API returned non-OK code"),
                     retryable=bool(err.get("retryable")),
+                    extra_secrets=self._extra_secrets(),
                 )
             if not isinstance(payload.get("data"), dict):
                 raise DokiToolAPIError(
@@ -487,7 +514,9 @@ class DokiToolClient:
             }
         except HTTPStatusError as exc:
             elapsed_ms = int((time.monotonic() - t0) * 1000)
-            code, _msg, retryable, _retry_after = _parse_error_payload(exc.body, exc.status)
+            code, _msg, retryable, _retry_after = _parse_error_payload(
+                exc.body, exc.status, extra_secrets=self._extra_secrets()
+            )
             return {
                 "http_status": exc.status,
                 "code": code,
@@ -501,7 +530,7 @@ class DokiToolClient:
                 "code": "NETWORK_ERROR",
                 "retryable": True,
                 "latency_ms": elapsed_ms,
-                "note": redact_sensitive(str(exc)),
+                "note": redact_sensitive(str(exc), extra_secrets=self._extra_secrets()),
             }
 
     def refresh(
@@ -1060,7 +1089,9 @@ def _recommend_item_selection(
     }
 
 
-def summarize_parse_result(envelope: dict[str, Any], *, include_raw: bool = False) -> dict[str, Any]:
+def summarize_parse_result(
+    envelope: dict[str, Any], *, include_raw: bool = False, extra_secrets: Sequence[str] = ()
+) -> dict[str, Any]:
     """Produce a compact, agent-friendly view of a unified-v1 parse/resolve envelope."""
     data = envelope.get("data") if isinstance(envelope.get("data"), dict) else {}
     raw_items = data.get("items") if isinstance(data.get("items"), list) else []
@@ -1115,7 +1146,7 @@ def summarize_parse_result(envelope: dict[str, Any], *, include_raw: bool = Fals
             if not isinstance(warn, dict):
                 continue
             w_code = str(warn.get("code") or "").strip()
-            w_msg = redact_sensitive(str(warn.get("message") or "").strip())
+            w_msg = redact_sensitive(str(warn.get("message") or "").strip(), extra_secrets=extra_secrets)
             if not w_code or not w_msg:
                 continue
             w_item = str(warn.get("item_id") or "").strip()
