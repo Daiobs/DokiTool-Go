@@ -554,15 +554,19 @@ class MediaIngestionLayerTests(unittest.TestCase):
         # Active item #300 outside page 0..20 is surfaced explicitly in focused_item
         self.assertEqual(digest["focused_item"]["id"], "BV14J4114768-p300")
         # Progressive audible variant is prioritized as directly downloadable; item-scoped
-        # audio attachment p300 is preserved as discovery_only metadata (skipping p999).
+        # audio attachment p300 is also directly addressable via attachment_id (skipping p999).
         asr = digest["focused_item"]["asr_audio_candidate"]
         self.assertEqual(asr["source"], "smallest_progressive_video")
         self.assertTrue(asr["actionable_via_download_tool"])
         self.assertEqual(asr["consumption_mode"], "download_variant")
         self.assertEqual(asr["download_args"], {"item_id": "BV14J4114768-p300", "variant_id": "prog-720p"})
         self.assertEqual(asr["related_audio_attachment"]["attachment_id"], "bilibili-audio-p300")
-        self.assertEqual(asr["related_audio_attachment"]["consumption_mode"], "discovery_only")
-        self.assertFalse(asr["related_audio_attachment"]["actionable_via_download_tool"])
+        self.assertEqual(asr["related_audio_attachment"]["consumption_mode"], "download_attachment")
+        self.assertTrue(asr["related_audio_attachment"]["actionable_via_download_tool"])
+        self.assertEqual(
+            asr["related_audio_attachment"]["download_args"],
+            {"item_id": "BV14J4114768-p300", "attachment_id": "bilibili-audio-p300"},
+        )
 
         # Zero signed CDN URLs leaked into digest
         serialized = json.dumps(digest, ensure_ascii=False)
@@ -648,8 +652,9 @@ class MediaIngestionLayerTests(unittest.TestCase):
             self.assertFalse(dl_bili["result"]["isError"], msg=dl_bili)
             self.assertTrue(dl_bili["result"]["structuredContent"]["files"])
 
-            # 3. audio_attachment (DASH-only, no progressive audible variant) -> strictly discovery_only;
-            #    next_actions MUST NOT promise direct download, and passing attachment_id as variant_id fails closed.
+            # 3. audio_attachment (DASH-only, no progressive audible variant) -> now directly executable
+            #    via dokitool_download_media(**asr["download_args"]) (attachment_id, zero ffmpeg);
+            #    passing attachment_id into variant_id still fails closed.
             insp_dash = srv.handle_request({
                 "jsonrpc": "2.0", "id": 105, "method": "tools/call",
                 "params": {"name": "dokitool_inspect_media", "arguments": {"url": "https://www.bilibili.com/video/dashonly"}},
@@ -658,12 +663,27 @@ class MediaIngestionLayerTests(unittest.TestCase):
             asr_dash = sc_dash["items"][0]["asr_audio_candidate"]
             self.assertEqual(asr_dash["source"], "audio_attachment")
             self.assertEqual(asr_dash["attachment_id"], "bilibili-audio-BV1DASHONLY1-p1")
-            self.assertFalse(asr_dash["actionable_via_download_tool"])
-            self.assertEqual(asr_dash["consumption_mode"], "discovery_only")
-            self.assertNotIn("download_args", asr_dash)
+            self.assertTrue(asr_dash["actionable_via_download_tool"])
+            self.assertEqual(asr_dash["consumption_mode"], "download_attachment")
+            self.assertEqual(
+                asr_dash["download_args"],
+                {"item_id": "BV1DASHONLY1-p1", "attachment_id": "bilibili-audio-BV1DASHONLY1-p1"},
+            )
             next_text = " ".join(sc_dash.get("next_actions") or [])
-            self.assertIn("discovery_only", next_text)
-            self.assertIn("not directly downloadable", next_text)
+            self.assertIn("attachment_id='bilibili-audio-BV1DASHONLY1-p1'", next_text)
+
+            dl_att = srv.handle_request({
+                "jsonrpc": "2.0", "id": 107, "method": "tools/call",
+                "params": {
+                    "name": "dokitool_download_media",
+                    "arguments": {"url": "https://www.bilibili.com/video/dashonly", **asr_dash["download_args"]},
+                },
+            })
+            self.assertFalse(dl_att["result"]["isError"], msg=dl_att)
+            att_sc = dl_att["result"]["structuredContent"]
+            self.assertEqual(att_sc["attachment_id"], "bilibili-audio-BV1DASHONLY1-p1")
+            self.assertEqual(len(att_sc["files"]), 1)
+            self.assertTrue((out_dir / att_sc["files"][0]["file"]).is_file())
 
             bad_dl = srv.handle_request({
                 "jsonrpc": "2.0", "id": 106, "method": "tools/call",

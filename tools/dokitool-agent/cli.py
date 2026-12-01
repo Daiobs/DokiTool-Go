@@ -33,7 +33,7 @@ if __package__:
         triage_media_urls,
     )
     from .chunked_downloader import DEFAULT_CONNECTIONS, MAX_CONNECTIONS
-    from .downloader import DownloadError, download_media, write_subtitle_files
+    from .downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media, write_subtitle_files
     from .hls_downloader import VALID_HLS_ENGINES
     from .mcp_server import DokiToolMCPServer
     from .security import (
@@ -65,7 +65,7 @@ else:
         triage_media_urls,
     )
     from chunked_downloader import DEFAULT_CONNECTIONS, MAX_CONNECTIONS
-    from downloader import DownloadError, download_media, write_subtitle_files
+    from downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media, write_subtitle_files
     from hls_downloader import VALID_HLS_ENGINES
     from mcp_server import DokiToolMCPServer
     from security import (
@@ -181,6 +181,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--platform", help="Optional platform ID")
     p_dl.add_argument("--item-id", help="Optional item ID to download")
     p_dl.add_argument("--variant-id", help="Optional variant ID to download")
+    p_dl.add_argument("--attachment-id", help="Optional standalone media/audio attachment ID to download (e.g. background_audio or ASR audio_attachment)")
+    p_dl.add_argument("--all-items", action="store_true", help=f"Download all items of a multi-item album/collection in one parse (fail-closed if >{MAX_MULTI_ITEM_DOWNLOAD} items)")
+    p_dl.add_argument("--item-ids", nargs="+", help=f"Explicit list of 1..{MAX_MULTI_ITEM_DOWNLOAD} item IDs to download in one parse")
     p_dl.add_argument("--filename", help="Optional target basename strictly inside --output-dir")
     p_dl.add_argument("--allow-write", action="store_true", help="Required explicit opt-in to write files")
     p_dl.add_argument("--output-dir", type=Path, help="Required jailed output directory")
@@ -402,19 +405,39 @@ def _render_parse_text(summary: dict[str, Any]) -> str:
 def _render_download_text(result: dict[str, Any]) -> str:
     lines = [
         f"platform: {result.get('platform') or ''}",
-        f"item: {result.get('item_id') or ''}  variant: {result.get('variant_id') or ''}",
-        f"output_dir: {result.get('output_dir') or ''}",
     ]
+    if result.get("mode") == "multi_item":
+        lines.append(
+            f"multi_item: status={result.get('status') or 'ok'} ok={result.get('ok_count', 0)}/{result.get('requested_count', 0)} "
+            f"error={result.get('error_count', 0)}"
+        )
+    elif result.get("attachment_id"):
+        lines.append(
+            f"attachment: {result.get('attachment_id')} ({result.get('attachment_role') or 'attachment'})"
+        )
+    else:
+        lines.append(
+            f"item: {result.get('item_id') or ''}  variant: {result.get('variant_id') or ''}"
+        )
+    lines.append(f"output_dir: {result.get('output_dir') or ''}")
     for entry in result.get("files") or []:
         if not isinstance(entry, dict):
             continue
         size_txt = _format_size_short(entry.get("bytes")) or f"{entry.get('bytes', 0)}B"
         extras: list[str] = [str(entry.get("role") or "file"), size_txt]
+        if entry.get("item_id") and result.get("mode") == "multi_item":
+            extras.append(f"item={entry['item_id']}")
         if entry.get("audio_included") is False:
             extras.append("silent")
         elif entry.get("companion_audio_id"):
             extras.append(f"muxed_audio={entry['companion_audio_id']}")
         lines.append(f"- {entry.get('file') or ''} [{' | '.join(extras)}]")
+    for row in result.get("item_results") or []:
+        if isinstance(row, dict) and row.get("status") == "error":
+            err = row.get("error") if isinstance(row.get("error"), dict) else {}
+            lines.append(
+                f"error: item={row.get('item_id') or ''} [{err.get('code') or 'ERROR'}] {err.get('message') or ''}"
+            )
     for sub in result.get("subtitle_files") or []:
         if isinstance(sub, dict):
             lines.append(f"- subtitle: {sub.get('file') or ''} ({sub.get('language') or ''}/{sub.get('track_kind') or ''})")
@@ -625,6 +648,9 @@ def _cmd_download(client: DokiToolClient, args: argparse.Namespace) -> int:
         platform=args.platform,
         item_id=args.item_id,
         variant_id=args.variant_id,
+        attachment_id=getattr(args, "attachment_id", None),
+        all_items=bool(getattr(args, "all_items", False)),
+        item_ids=getattr(args, "item_ids", None),
         filename=args.filename,
         include_subtitles=args.with_subtitles,
         subtitle_lang=args.lang,
@@ -635,6 +661,8 @@ def _cmd_download(client: DokiToolClient, args: argparse.Namespace) -> int:
         hls_engine=str(getattr(args, "hls_engine", "builtin")),
     )
     _emit_output(result, args.format, _render_download_text)
+    if result.get("status") == "partial":
+        return 4
     return 0
 
 
