@@ -1,0 +1,871 @@
+#!/usr/bin/env python3
+"""Optional client-side multimodal raw-material bundle builder (SE-2 / Media Ingestion v2).
+
+Zero third-party Python dependencies (Python 3.9+ standard library only).
+Builds a reproducible, sanitized, SHA-256-indexed local bundle in ONE `/api/parse` call:
+- `manifest.json` (zero raw signed CDN URLs, zero credentials, zero host absolute paths)
+- Compact progressive video (<= 720p by default for analysis bandwidth/CPU efficiency, or explicit variant)
+- Optional local `ffmpeg` full-timeline stratified scene-cut keyframes with `(timestamp_ms, sha256, bytes, subtitle_excerpt)`
+- Optional `ffprobe` media/audio descriptors and optional 16kHz mono PCM WAV ASR-ready track
+- Optional public subtitle files + `[MM:SS]` timestamp anchors aligned to keyframes
+
+Honesty & security invariants:
+- Keyframe extraction is NOT semantic video understanding (`semantic_video_understanding_executed: false`).
+- ASR-ready audio preparation is NOT speech transcription (`asr_transcription_executed: false`).
+- Zero server-side media proxying, zero online AI tokens, zero Cookie transmission.
+- Strictly jailed to explicit `--allow-write --output-dir`; `--allow-ffmpeg` required for ffmpeg/ffprobe subprocesses.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any, Callable
+
+if __package__:
+    from .api_client import (
+        DEFAULT_API_BASE,
+        DokiToolAPIError,
+        DokiToolAuthError,
+        DokiToolClient,
+        build_media_digest,
+    )
+    from .downloader import DownloadError, download_media
+    from .hls_downloader import sanitized_subprocess_env
+    from .security import (
+        SecurityError,
+        redact_sensitive,
+        resolve_jailed_path,
+        sanitize_filename_stem,
+        validate_api_base,
+        validate_output_dir,
+    )
+    from .subtitles import (
+        SubtitleCue,
+        extract_subtitles_from_data,
+        parse_cues,
+    )
+else:
+    from api_client import (
+        DEFAULT_API_BASE,
+        DokiToolAPIError,
+        DokiToolAuthError,
+        DokiToolClient,
+        build_media_digest,
+    )
+    from downloader import DownloadError, download_media
+    from hls_downloader import sanitized_subprocess_env
+    from security import (
+        SecurityError,
+        redact_sensitive,
+        resolve_jailed_path,
+        sanitize_filename_stem,
+        validate_api_base,
+        validate_output_dir,
+    )
+    from subtitles import (
+        SubtitleCue,
+        extract_subtitles_from_data,
+        parse_cues,
+    )
+
+BUNDLE_SCHEMA_VERSION = "1.0"
+DEFAULT_MAX_KEYFRAMES = 12
+HARD_MAX_KEYFRAMES = 24
+DEFAULT_MAX_KEYFRAME_WIDTH = 960
+HARD_MAX_KEYFRAME_WIDTH = 1280
+DEFAULT_MAX_TOTAL_KEYFRAME_BYTES = 2 * 1024 * 1024
+HARD_MAX_TOTAL_KEYFRAME_BYTES = 4 * 1024 * 1024
+DEFAULT_SCENE_THRESHOLD = 0.28
+DEFAULT_MIN_GAP_SEC = 1.5
+DEFAULT_FFMPEG_TIMEOUT_S = 30.0
+HARD_MAX_FFMPEG_TIMEOUT_S = 60.0
+DEFAULT_SUBTITLE_ALIGN_WINDOW_MS = 2500
+MAX_RAW_SCENE_TIMESTAMPS = 5000
+
+_SHOWINFO_PTS_RE = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
+_SENSITIVE_QUERY_URL_RE = re.compile(
+    r"https?://[^\s\"']+\?[^\s\"']*(?:sign|signature|sig|token|auth_key|xsec_token|hdnts|expires)=",
+    re.IGNORECASE,
+)
+
+
+def probe_local_media_tools(
+    *,
+    which_fn: Callable[[str], str | None] = shutil.which,
+) -> dict[str, Any]:
+    """Probe optional local ffmpeg/ffprobe availability without raising."""
+    ffmpeg_bin = which_fn("ffmpeg")
+    ffprobe_bin = which_fn("ffprobe")
+    return {
+        "ffmpeg_available": bool(ffmpeg_bin),
+        "ffprobe_available": bool(ffprobe_bin),
+        "ffmpeg_path": ffmpeg_bin,
+        "ffprobe_path": ffprobe_bin,
+    }
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _format_ts_label(ts_ms: int) -> str:
+    safe_ms = max(0, int(ts_ms))
+    mins, rem_ms = divmod(safe_ms, 60_000)
+    secs, ms = divmod(rem_ms, 1000)
+    return f"{mins:02d}:{secs:02d}.{ms:03d}"
+
+
+def select_compact_analysis_variant(item: dict[str, Any]) -> str | None:
+    """Choose a compact progressive video variant (preferring 480..720p with audio) for ingestion.
+
+    Avoids downloading multi-hundred-MB 4K streams when the goal is <=960px keyframes and 16kHz ASR audio.
+    """
+    if not isinstance(item, dict) or item.get("type") != "video":
+        return None
+    candidates: list[tuple[int, int, int, str]] = []
+    for var in item.get("variants") or []:
+        if not isinstance(var, dict) or var.get("state") == "deferred":
+            continue
+        vid = var.get("id")
+        if not isinstance(vid, str) or not vid.strip():
+            continue
+        dlv = var.get("delivery") or {}
+        if dlv.get("kind") != "file":
+            continue
+        srcs = dlv.get("sources") or []
+        if not srcs:
+            continue
+        md = var.get("metadata") or {}
+        if md.get("has_audio") is False:
+            continue
+        w = md.get("width") if isinstance(md.get("width"), int) and md["width"] > 0 else 0
+        h = md.get("height") if isinstance(md.get("height"), int) and md["height"] > 0 else 0
+        short_side = min(w, h) if (w and h) else (h or w or 9999)
+        size = srcs[0].get("size_bytes")
+        size_rank = size if isinstance(size, int) and size > 0 else 10**12
+        # Prefer compact 480..720p first, then 721..1080p, then <480p, then >1080p
+        if 480 <= short_side <= 720:
+            tier = 0
+        elif 720 < short_side <= 1080:
+            tier = 1
+        elif short_side < 480:
+            tier = 2
+        else:
+            tier = 3
+        candidates.append((tier, size_rank, short_side, vid))
+    if not candidates:
+        return None
+    candidates.sort()
+    return candidates[0][3]
+
+
+def stratify_scene_timestamps(
+    raw_timestamps: list[float],
+    *,
+    duration_sec: float,
+    max_frames: int,
+    min_gap_sec: float,
+) -> list[float]:
+    """Deduplicate by min_gap_sec and stratify across [0, duration_sec] to prevent front-loaded blindness."""
+    clean = sorted(
+        ts for ts in raw_timestamps
+        if isinstance(ts, (int, float)) and math.isfinite(ts) and ts >= 0.0
+    )[:MAX_RAW_SCENE_TIMESTAMPS]
+    dedup: list[float] = []
+    for ts in clean:
+        if not dedup or (ts - dedup[-1]) >= min_gap_sec:
+            dedup.append(ts)
+    if len(dedup) <= max_frames:
+        return dedup
+
+    safe_dur = max(duration_sec, dedup[-1] if dedup else 1.0, 1.0)
+    chosen: list[float] = [dedup[0]]
+    bucket_span = safe_dur / float(max_frames)
+    for bucket in range(1, max_frames):
+        lo = bucket * bucket_span
+        hi = (bucket + 1) * bucket_span
+        in_bucket = [t for t in dedup if lo <= t < hi and (t - chosen[-1]) >= min_gap_sec]
+        if in_bucket:
+            chosen.append(in_bucket[0])
+
+    if len(chosen) < max_frames:
+        remaining = [t for t in dedup if t not in chosen]
+        if remaining:
+            need = max_frames - len(chosen)
+            step = max(1.0, len(remaining) / float(need))
+            idx = 0.0
+            while len(chosen) < max_frames and int(idx) < len(remaining):
+                cand = remaining[int(idx)]
+                if all(abs(cand - x) >= min_gap_sec for x in chosen):
+                    chosen.append(cand)
+                idx += step
+            chosen.sort()
+    return chosen[:max_frames]
+
+
+def probe_media_descriptor(
+    media_path: Path,
+    *,
+    allow_ffmpeg: bool,
+    ffprobe_bin: str | None,
+    timeout_s: float = 15.0,
+    subprocess_runner: Callable[..., Any] = subprocess.run,
+) -> dict[str, Any]:
+    """Probe codec/duration/resolution/audio stream metadata with fail-safe degradation."""
+    size = media_path.stat().st_size
+    if not allow_ffmpeg:
+        return {"status": "skipped_disabled", "bytes": size}
+    if not ffprobe_bin:
+        return {"status": "unavailable_missing_ffprobe", "bytes": size}
+    try:
+        proc = subprocess_runner(
+            [
+                ffprobe_bin,
+                "-v", "error",
+                "-show_entries",
+                "format=duration,size,bit_rate:stream=codec_type,codec_name,width,height,sample_rate,channels",
+                "-of", "json",
+                str(media_path),
+            ],
+            capture_output=True,
+            text=True,
+            env=sanitized_subprocess_env(),
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {"status": "probe_failed", "bytes": size}
+    if getattr(proc, "returncode", 1) != 0:
+        return {"status": "probe_failed", "bytes": size}
+    try:
+        raw = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError:
+        return {"status": "probe_failed", "bytes": size}
+
+    fmt = raw.get("format") or {}
+    streams = raw.get("streams") or []
+    v_streams = [s for s in streams if s.get("codec_type") == "video"]
+    a_streams = [s for s in streams if s.get("codec_type") == "audio"]
+    duration_ms = None
+    if fmt.get("duration") is not None:
+        try:
+            dur = float(fmt["duration"])
+            if math.isfinite(dur) and dur >= 0:
+                duration_ms = int(round(dur * 1000))
+        except (TypeError, ValueError):
+            duration_ms = None
+
+    return {
+        "status": "probed",
+        "bytes": size,
+        "duration_ms": duration_ms,
+        "video": (
+            {
+                "codec": v_streams[0].get("codec_name"),
+                "width": v_streams[0].get("width"),
+                "height": v_streams[0].get("height"),
+            }
+            if v_streams
+            else None
+        ),
+        "audio": (
+            {
+                "codec": a_streams[0].get("codec_name"),
+                "sample_rate": int(a_streams[0]["sample_rate"]) if a_streams[0].get("sample_rate") else None,
+                "channels": a_streams[0].get("channels"),
+            }
+            if a_streams
+            else None
+        ),
+    }
+
+
+def extract_stratified_scene_keyframes(
+    video_path: Path,
+    keyframes_dir: Path,
+    *,
+    allow_ffmpeg: bool,
+    ffmpeg_bin: str | None,
+    duration_sec: float | None = None,
+    scene_threshold: float = DEFAULT_SCENE_THRESHOLD,
+    max_frames: int = DEFAULT_MAX_KEYFRAMES,
+    max_width: int = DEFAULT_MAX_KEYFRAME_WIDTH,
+    min_gap_sec: float = DEFAULT_MIN_GAP_SEC,
+    max_total_bytes: int = DEFAULT_MAX_TOTAL_KEYFRAME_BYTES,
+    timeout_s: float = DEFAULT_FFMPEG_TIMEOUT_S,
+    cues: list[SubtitleCue] | None = None,
+    subprocess_runner: Callable[..., Any] = subprocess.run,
+) -> dict[str, Any]:
+    """Two-pass bounded full-timeline scene-cut keyframe extraction with subtitle alignment."""
+    t0 = time.monotonic()
+    if not allow_ffmpeg:
+        return {
+            "status": "skipped_disabled",
+            "reason": "--allow-ffmpeg not enabled",
+            "frames": [],
+        }
+    if not ffmpeg_bin:
+        return {
+            "status": "skipped_missing_ffmpeg",
+            "reason": "ffmpeg binary not found on PATH",
+            "frames": [],
+        }
+
+    if not (0.05 <= scene_threshold <= 0.95):
+        raise ValueError("scene_threshold must be within [0.05, 0.95]")
+    if not (1 <= max_frames <= HARD_MAX_KEYFRAMES):
+        raise ValueError(f"max_frames must be within [1, {HARD_MAX_KEYFRAMES}]")
+    if not (160 <= max_width <= HARD_MAX_KEYFRAME_WIDTH):
+        raise ValueError(f"max_width must be within [160, {HARD_MAX_KEYFRAME_WIDTH}]")
+    if not (0.5 <= min_gap_sec <= 30.0):
+        raise ValueError("min_gap_sec must be within [0.5, 30.0]")
+    if not (16_384 <= max_total_bytes <= HARD_MAX_TOTAL_KEYFRAME_BYTES):
+        raise ValueError(f"max_total_bytes must be within [16384, {HARD_MAX_TOTAL_KEYFRAME_BYTES}]")
+    if not (1.0 <= timeout_s <= HARD_MAX_FFMPEG_TIMEOUT_S):
+        raise ValueError(f"timeout_s must be within [1.0, {HARD_MAX_FFMPEG_TIMEOUT_S}]")
+
+    if keyframes_dir.is_symlink():
+        raise SecurityError("Refusing to write into symlinked keyframes directory")
+    keyframes_dir.mkdir(parents=True, exist_ok=True)
+    for stale in keyframes_dir.glob("kf_*.jpg"):
+        if stale.is_file() and not stale.is_symlink():
+            stale.unlink(missing_ok=True)
+    env = sanitized_subprocess_env()
+
+    # Pass 1: Fast downscaled (320px) metadata-only scene detection across full timeline (zero disk writes)
+    try:
+        p1 = subprocess_runner(
+            [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-nostdin",
+                "-i", str(video_path),
+                "-vf", f"scale=320:-2,select='eq(n\\,0)+gt(scene\\,{scene_threshold:.2f})',showinfo",
+                "-an",
+                "-f", "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"status": "failed", "reason": redact_sensitive(str(exc)), "frames": []}
+    if getattr(p1, "returncode", 1) != 0:
+        return {"status": "failed", "reason": f"ffmpeg scene scan exited {p1.returncode}", "frames": []}
+
+    all_pts = [float(m.group(1)) for m in _SHOWINFO_PTS_RE.finditer(p1.stderr or "")]
+    fallback_used = False
+    if not all_pts:
+        fallback_used = True
+        all_pts = [0.0]
+
+    eff_duration = duration_sec if (duration_sec is not None and duration_sec > 0) else (max(all_pts) if all_pts else 1.0)
+    chosen_pts = stratify_scene_timestamps(
+        all_pts,
+        duration_sec=eff_duration,
+        max_frames=max_frames,
+        min_gap_sec=min_gap_sec,
+    )
+
+    # Pass 2: Fast input-seek (-ss before -i) decode of ONLY the chosen <= max_frames timestamps
+    frames: list[dict[str, Any]] = []
+    total_bytes = 0
+    budget_truncated = False
+
+    for ts in chosen_pts:
+        frame_idx = len(frames) + 1
+        ts_ms = int(round(ts * 1000))
+        dest_name = f"kf_{frame_idx:03d}_{ts_ms}ms.jpg"
+        dest_path = keyframes_dir / dest_name
+        try:
+            p2 = subprocess_runner(
+                [
+                    ffmpeg_bin,
+                    "-hide_banner",
+                    "-nostdin",
+                    "-y",
+                    "-ss", f"{ts:.3f}",
+                    "-i", str(video_path),
+                    "-frames:v", "1",
+                    "-vf", f"scale='min({max_width},iw):-2'",
+                    "-q:v", "5",
+                    str(dest_path),
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=min(10.0, timeout_s),
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            dest_path.unlink(missing_ok=True)
+            continue
+        if getattr(p2, "returncode", 1) != 0 or not dest_path.exists():
+            dest_path.unlink(missing_ok=True)
+            continue
+        size = dest_path.stat().st_size
+        if size <= 0 or (total_bytes + size) > max_total_bytes:
+            dest_path.unlink(missing_ok=True)
+            budget_truncated = True
+            break
+        total_bytes += size
+        aligned = []
+        if cues:
+            for cue in cues:
+                if cue.end_ms >= ts_ms - DEFAULT_SUBTITLE_ALIGN_WINDOW_MS and cue.start_ms <= ts_ms + DEFAULT_SUBTITLE_ALIGN_WINDOW_MS:
+                    aligned.append(cue.text)
+        frames.append(
+            {
+                "index": frame_idx,
+                "timestamp_ms": ts_ms,
+                "timestamp_label": _format_ts_label(ts_ms),
+                "relative_path": f"keyframes/{dest_name}",
+                "bytes": size,
+                "sha256": _sha256_file(dest_path),
+                "trigger": (
+                    "static_scene_fallback"
+                    if fallback_used
+                    else ("opening_frame" if frame_idx == 1 else "scene_cut")
+                ),
+                **({"subtitle_excerpt": " ".join(aligned)[:240]} if aligned else {}),
+            }
+        )
+
+    coverage_pct = (
+        round(min(100.0, (frames[-1]["timestamp_ms"] / (eff_duration * 1000.0)) * 100.0), 1)
+        if frames and eff_duration > 0
+        else 0.0
+    )
+    return {
+        "status": "extracted" if frames else "empty",
+        "method": "ffmpeg_two_pass_stratified_scene",
+        "scene_threshold": scene_threshold,
+        "min_gap_sec": min_gap_sec,
+        "raw_scene_candidates": len(all_pts),
+        "kept_frames": len(frames),
+        "timeline_coverage_pct": coverage_pct,
+        "total_bytes": total_bytes,
+        "budget_bytes": max_total_bytes,
+        "budget_truncated": budget_truncated,
+        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        "frames": frames,
+    }
+
+
+def export_asr_ready_audio(
+    source_media: Path,
+    dest_wav: Path,
+    *,
+    allow_ffmpeg: bool,
+    ffmpeg_bin: str | None,
+    ffprobe_bin: str | None,
+    timeout_s: float = DEFAULT_FFMPEG_TIMEOUT_S,
+    subprocess_runner: Callable[..., Any] = subprocess.run,
+) -> dict[str, Any]:
+    """Export 16kHz mono PCM WAV ready for local downstream ASR (e.g. faster-whisper)."""
+    if not allow_ffmpeg:
+        return {"status": "skipped_disabled", "asr_executed": False}
+    if not ffmpeg_bin:
+        return {"status": "skipped_missing_ffmpeg", "asr_executed": False}
+    t0 = time.monotonic()
+    try:
+        proc = subprocess_runner(
+            [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-nostdin",
+                "-y",
+                "-i", str(source_media),
+                "-vn",
+                "-ac", "1",
+                "-ar", "16000",
+                "-c:a", "pcm_s16le",
+                str(dest_wav),
+            ],
+            capture_output=True,
+            text=True,
+            env=sanitized_subprocess_env(),
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        dest_wav.unlink(missing_ok=True)
+        return {"status": "failed", "asr_executed": False}
+    if getattr(proc, "returncode", 1) != 0 or not dest_wav.exists() or dest_wav.stat().st_size <= 44:
+        dest_wav.unlink(missing_ok=True)
+        return {"status": "skipped_no_audio", "asr_executed": False}
+    desc = probe_media_descriptor(
+        dest_wav,
+        allow_ffmpeg=True,
+        ffprobe_bin=ffprobe_bin,
+        subprocess_runner=subprocess_runner,
+    )
+    return {
+        "status": "ready_for_downstream_asr_not_executed",
+        "asr_executed": False,
+        "relative_path": dest_wav.name,
+        "bytes": dest_wav.stat().st_size,
+        "sha256": _sha256_file(dest_wav),
+        "descriptor": desc,
+        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+    }
+
+
+def _assert_manifest_sanitized(manifest: dict[str, Any]) -> None:
+    dumped = json.dumps(manifest, ensure_ascii=False)
+    if _SENSITIVE_QUERY_URL_RE.search(dumped):
+        raise SecurityError("Refusing to write manifest containing signed CDN URL query parameters")
+
+
+def build_multimodal_bundle(
+    client: DokiToolClient,
+    share_url: str,
+    output_dir: Path,
+    *,
+    allow_write: bool,
+    allow_ffmpeg: bool = False,
+    overwrite: bool = False,
+    platform: str | None = None,
+    item_id: str | None = None,
+    variant_id: str | None = None,
+    prefer_compact_video: bool = True,
+    extract_keyframes: bool = True,
+    prepare_asr_audio: bool = False,
+    include_subtitles: bool = True,
+    subtitle_lang: str | None = None,
+    subtitle_kind: str = "all",
+    max_keyframes: int = DEFAULT_MAX_KEYFRAMES,
+    scene_threshold: float = DEFAULT_SCENE_THRESHOLD,
+    min_gap_sec: float = DEFAULT_MIN_GAP_SEC,
+    max_total_keyframe_bytes: int = DEFAULT_MAX_TOTAL_KEYFRAME_BYTES,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    subprocess_runner: Callable[..., Any] = subprocess.run,
+) -> dict[str, Any]:
+    """Parse once, download media into a jailed bundle folder, and write sanitized manifest.json."""
+    if not allow_write:
+        raise SecurityError("Local bundle write is disabled; explicit --allow-write --output-dir is required")
+
+    t0 = time.monotonic()
+    root = validate_output_dir(output_dir, create=True)
+    tools = probe_local_media_tools(which_fn=which_fn)
+
+    # Single-parse wrapper so digest, download, and subtitle discovery share 1 /api/parse call
+    parse_calls = 0
+    env = client.parse(share_url, platform=platform)
+    parse_calls += 1
+    tok = getattr(client, "_token", None)
+    extra_secrets: tuple[str, ...] = (tok,) if isinstance(tok, str) and tok else ()
+    digest = build_media_digest(env, extra_secrets=extra_secrets)
+    data = env["data"]
+    items = data.get("items") or []
+    target_item = next((it for it in items if it.get("id") == item_id), None) if item_id else (items[0] if items else None)
+    if not isinstance(target_item, dict):
+        raise DownloadError("Parsed response contains no target item")
+
+    stem = sanitize_filename_stem(
+        f"{data.get('platform', 'media')}_{data.get('content_id') or target_item.get('id') or 'bundle'}"
+    )
+    bundle_dir = (root / f"{stem}_bundle").resolve()
+    if bundle_dir.parent != root.resolve():
+        raise SecurityError("Bundle directory escaped jailed output_dir")
+    if bundle_dir.exists() or bundle_dir.is_symlink():
+        if bundle_dir.is_symlink():
+            raise SecurityError("Refusing to write into symlinked bundle directory")
+        if not overwrite:
+            raise DownloadError(f"Bundle directory already exists (pass --overwrite to replace): {bundle_dir.name}")
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+
+    chosen_variant = variant_id
+    if chosen_variant is None and prefer_compact_video and target_item.get("type") == "video":
+        chosen_variant = select_compact_analysis_variant(target_item)
+
+    # Reuse the single parsed envelope inside download_media via lightweight client proxy
+    class _SingleParseClientProxy:
+        def __init__(self, wrapped: DokiToolClient, cached: dict[str, Any]) -> None:
+            self._wrapped = wrapped
+            self._cached = cached
+            self._used = False
+
+        def parse(self, url: str, *, platform: str | None = None, debug: bool = False) -> dict[str, Any]:
+            if not self._used:
+                self._used = True
+                return self._cached
+            return self._wrapped.parse(url, platform=platform, debug=debug)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._wrapped, name)
+
+    dl_proxy = _SingleParseClientProxy(client, env)
+    dl_result = download_media(
+        dl_proxy,  # type: ignore[arg-type]
+        share_url,
+        output_dir=bundle_dir,
+        allow_write=True,
+        allow_ffmpeg=allow_ffmpeg,
+        overwrite=overwrite,
+        platform=platform,
+        item_id=item_id,
+        variant_id=chosen_variant,
+        include_subtitles=False,
+        subprocess_runner=subprocess_runner,
+    )
+    dl_files = dl_result.get("files") if isinstance(dl_result.get("files"), list) else []
+    if not dl_files:
+        raise DownloadError("download_media returned no saved media files")
+    primary_entry = next(
+        (f for f in dl_files if isinstance(f, dict) and f.get("role") in ("muxed", "media", "hls", "video")),
+        dl_files[0],
+    )
+    audio_entry = next(
+        (f for f in dl_files if isinstance(f, dict) and f.get("role") == "audio"),
+        None,
+    )
+    saved_media = resolve_jailed_path(bundle_dir, str(primary_entry["file"]), allow_subdirs=False)
+    media_rel = saved_media.relative_to(bundle_dir).as_posix()
+    saved_audio = (
+        resolve_jailed_path(bundle_dir, str(audio_entry["file"]), allow_subdirs=False)
+        if isinstance(audio_entry, dict) and audio_entry.get("file")
+        else None
+    )
+
+    # Optional subtitle extraction & cue parsing for timestamp alignment
+    subtitle_records: list[dict[str, Any]] = []
+    parsed_cues: list[SubtitleCue] = []
+    if include_subtitles:
+        sub_dir = bundle_dir / "subtitles"
+        sub_res = extract_subtitles_from_data(
+            data,
+            client.fetcher,
+            lang=subtitle_lang,
+            track_kind=subtitle_kind,
+            output_format="vtt",
+            select_all=False,
+            redact_track_urls=True,
+        )
+        extracted_subs = sub_res.get("tracks") if isinstance(sub_res, dict) else []
+        if extracted_subs:
+            if sub_dir.is_symlink():
+                raise SecurityError("Refusing to write into symlinked subtitles directory")
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            for idx, sub in enumerate(extracted_subs, 1):
+                if not isinstance(sub, dict):
+                    continue
+                content = str(sub.get("content") or "")
+                lang_stem = sanitize_filename_stem(str(sub.get("language") or "und"), max_chars=24)
+                sub_name = f"sub_{idx:02d}_{lang_stem}.vtt"
+                sub_path = resolve_jailed_path(sub_dir, sub_name, allow_subdirs=False)
+                if sub_path.is_symlink():
+                    raise SecurityError("Refusing to write into symlinked subtitle file")
+                sub_path.write_text(content, encoding="utf-8")
+                if not parsed_cues and content:
+                    parsed_cues = parse_cues(content, "vtt")
+                subtitle_records.append(
+                    {
+                        "id": sub.get("id"),
+                        "language": sub.get("language"),
+                        "track_kind": sub.get("track_kind"),
+                        "cue_count": sub.get("cue_count"),
+                        "relative_path": f"subtitles/{sub_name}",
+                        "bytes": sub_path.stat().st_size,
+                        "sha256": _sha256_file(sub_path),
+                    }
+                )
+
+    media_descriptor = probe_media_descriptor(
+        saved_media,
+        allow_ffmpeg=allow_ffmpeg,
+        ffprobe_bin=tools["ffprobe_path"],
+        subprocess_runner=subprocess_runner,
+    )
+
+    is_video = target_item.get("type") == "video"
+    if not is_video:
+        keyframes_info: dict[str, Any] = {
+            "status": "skipped_non_video",
+            "reason": f"item type is '{target_item.get('type')}'",
+            "frames": [],
+        }
+    elif not extract_keyframes:
+        keyframes_info = {"status": "skipped_disabled", "reason": "keyframes disabled by flag", "frames": []}
+    else:
+        dur_ms = media_descriptor.get("duration_ms") or target_item.get("duration_ms")
+        dur_sec = (float(dur_ms) / 1000.0) if dur_ms else None
+        keyframes_info = extract_stratified_scene_keyframes(
+            saved_media,
+            bundle_dir / "keyframes",
+            allow_ffmpeg=allow_ffmpeg,
+            ffmpeg_bin=tools["ffmpeg_path"],
+            duration_sec=dur_sec,
+            scene_threshold=scene_threshold,
+            max_frames=max_keyframes,
+            min_gap_sec=min_gap_sec,
+            max_total_bytes=max_total_keyframe_bytes,
+            cues=parsed_cues or None,
+            subprocess_runner=subprocess_runner,
+        )
+
+    if not prepare_asr_audio:
+        asr_audio_info: dict[str, Any] = {"status": "skipped_disabled", "asr_executed": False}
+    elif not is_video and target_item.get("type") != "audio":
+        asr_audio_info = {"status": "skipped_no_audio", "asr_executed": False}
+    else:
+        asr_dest = resolve_jailed_path(bundle_dir, "audio_asr_16k.wav", allow_subdirs=False)
+        asr_audio_info = export_asr_ready_audio(
+            saved_audio or saved_media,
+            asr_dest,
+            allow_ffmpeg=allow_ffmpeg,
+            ffmpeg_bin=tools["ffmpeg_path"],
+            ffprobe_bin=tools["ffprobe_path"],
+            subprocess_runner=subprocess_runner,
+        )
+
+    manifest: dict[str, Any] = {
+        "bundle_schema_version": BUNDLE_SCHEMA_VERSION,
+        "honesty": {
+            "semantic_video_understanding_executed": False,
+            "asr_transcription_executed": False,
+            "zero_online_ai_tokens": True,
+            "zero_server_media_proxy": True,
+        },
+        "provenance": {
+            "platform": digest.get("platform"),
+            "content_id": digest.get("content_id"),
+            "source_url": redact_sensitive(str(digest.get("source_url") or ""), extra_secrets=extra_secrets),
+            "title": digest.get("title"),
+            "description": digest.get("description"),
+            "author": digest.get("author"),
+            "published_at": digest.get("published_at"),
+            "statistics": digest.get("statistics"),
+            "tags": digest.get("tags"),
+            "parse_api_calls": parse_calls,
+        },
+        "capabilities_probed": {
+            "ffmpeg_available": tools["ffmpeg_available"],
+            "ffprobe_available": tools["ffprobe_available"],
+            "allow_ffmpeg": allow_ffmpeg,
+        },
+        "media": {
+            "item_id": target_item.get("id"),
+            "item_type": target_item.get("type"),
+            "selected_variant_id": dl_result.get("variant_id"),
+            "compact_analysis_selection": prefer_compact_video and variant_id is None and is_video,
+            "relative_path": media_rel,
+            "bytes": saved_media.stat().st_size,
+            "sha256": _sha256_file(saved_media),
+            "descriptor": media_descriptor,
+            **(
+                {"companion_audio_relative_path": saved_audio.relative_to(bundle_dir).as_posix()}
+                if saved_audio is not None
+                else {}
+            ),
+        },
+        "subtitles": {
+            "count": len(subtitle_records),
+            "tracks": subtitle_records,
+        },
+        "keyframes": keyframes_info,
+        "asr_audio": asr_audio_info,
+        **({"warnings": dl_result["warnings"]} if dl_result.get("warnings") else {}),
+        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+    }
+
+    _assert_manifest_sanitized(manifest)
+    manifest_path = resolve_jailed_path(bundle_dir, "manifest.json", allow_subdirs=False)
+    tmp_manifest = resolve_jailed_path(bundle_dir, ".manifest.json.tmp", allow_subdirs=False)
+    tmp_manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp_manifest, manifest_path)
+
+    return {
+        "bundle_dir": str(bundle_dir),
+        "manifest_path": str(manifest_path),
+        "manifest": manifest,
+    }
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="dokitool-media-bundle",
+        description="Optional client-side multimodal raw-material bundle builder (pure stdlib + optional ffmpeg/ffprobe).",
+    )
+    p.add_argument("url", help="Public share URL or share text.")
+    p.add_argument("--api-base", default=os.environ.get("DOKITOOL_API_BASE", DEFAULT_API_BASE))
+    p.add_argument("--platform", default=None)
+    p.add_argument("--item-id", default=None)
+    p.add_argument("--variant-id", default=None)
+    p.add_argument("--allow-write", action="store_true", help="Required opt-in for local disk writes.")
+    p.add_argument("--output-dir", required=True, help="Jailed local output directory.")
+    p.add_argument("--overwrite", action="store_true", help="Allow overwriting existing bundle directory.")
+    p.add_argument("--allow-ffmpeg", action="store_true", help="Opt-in local ffmpeg/ffprobe for keyframes and ASR WAV.")
+    p.add_argument("--no-keyframes", action="store_true", help="Disable scene-cut keyframe extraction.")
+    p.add_argument("--prepare-asr-audio", action="store_true", help="Also export 16kHz mono PCM WAV for local ASR.")
+    p.add_argument("--no-compact-video", action="store_true", help="Download default highest variant instead of compact <=720p analysis variant.")
+    p.add_argument("--max-keyframes", type=int, default=DEFAULT_MAX_KEYFRAMES)
+    p.add_argument("--scene-threshold", type=float, default=DEFAULT_SCENE_THRESHOLD)
+    p.add_argument("--min-gap-sec", type=float, default=DEFAULT_MIN_GAP_SEC)
+    p.add_argument("--subtitle-lang", default=None)
+    p.add_argument("--no-subtitles", action="store_true")
+    p.add_argument("--no-proxy", action="store_true")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    for tok in raw_argv:
+        if tok in ("--token", "-t") or tok.startswith("--token="):
+            print("error: Passing --token/-t via argv is forbidden; set DOKITOOL_API_TOKEN in env.", file=sys.stderr)
+            return 2
+    args = _build_parser().parse_args(raw_argv)
+    client: DokiToolClient | None = None
+    try:
+        api_base = validate_api_base(args.api_base)
+        client = DokiToolClient(api_base=api_base, token=None, no_proxy=args.no_proxy)
+        res = build_multimodal_bundle(
+            client,
+            args.url,
+            Path(args.output_dir),
+            allow_write=args.allow_write,
+            allow_ffmpeg=args.allow_ffmpeg,
+            overwrite=args.overwrite,
+            platform=args.platform,
+            item_id=args.item_id,
+            variant_id=args.variant_id,
+            prefer_compact_video=not args.no_compact_video,
+            extract_keyframes=not args.no_keyframes,
+            prepare_asr_audio=args.prepare_asr_audio,
+            include_subtitles=not args.no_subtitles,
+            subtitle_lang=args.subtitle_lang,
+            max_keyframes=args.max_keyframes,
+            scene_threshold=args.scene_threshold,
+            min_gap_sec=args.min_gap_sec,
+        )
+        print(json.dumps(res["manifest"], indent=2, ensure_ascii=False))
+        return 0
+    except DokiToolAuthError as exc:
+        print(f"error: {redact_sensitive(str(exc))}", file=sys.stderr)
+        return 3
+    except (SecurityError, DownloadError, DokiToolAPIError, ValueError) as exc:
+        print(f"error: {redact_sensitive(str(exc))}", file=sys.stderr)
+        return 1
+    finally:
+        if client is not None:
+            client.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
