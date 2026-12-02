@@ -1,4 +1,5 @@
 import {
+  formatBitrate,
   parsePositiveSafeBytes,
   resolveVariantDimensions,
   resolveYouTubeAudioFormatLabel,
@@ -796,6 +797,24 @@ export interface SidePanelQualityOption {
   routes: string[];
 }
 
+function buildSidePanelSpecsWithBitrate(
+  variant: ReadyVariant,
+  displayBitrateBps: number,
+): string[] {
+  const specs = variantSpecifications(variant);
+  const bitrateLabel =
+    Number.isFinite(displayBitrateBps) && displayBitrateBps >= 1000
+      ? formatBitrate(displayBitrateBps)
+      : "";
+  if (
+    bitrateLabel &&
+    !specs.some((chip) => /\b(?:mbps|kbps|bps)\b/i.test(chip))
+  ) {
+    return [...specs, bitrateLabel];
+  }
+  return specs;
+}
+
 function estimateDashMuxByteTotals(
   variant: ReadyVariant,
   dashMux: OffscreenDashMuxSpec,
@@ -1574,6 +1593,24 @@ export function buildSidePanelQualityOptions(
       meta.video_codec || videoLeafMeta?.video_codec || "",
     ).trim();
 
+    const effBitrateBps = Number(
+      meta.bitrate_bps ||
+        meta.video_bitrate_bps ||
+        videoLeafMeta?.video_bitrate_bps ||
+        videoLeafMeta?.bitrate_bps ||
+        meta.audio_bitrate_bps ||
+        0,
+    );
+    const displayBitrateBps = isAudioOnly
+      ? Number(meta.audio_bitrate_bps || meta.bitrate_bps || 0)
+      : Number(
+          meta.video_bitrate_bps ||
+            videoLeafMeta?.video_bitrate_bps ||
+            meta.bitrate_bps ||
+            videoLeafMeta?.bitrate_bps ||
+            0,
+        );
+
     qualityOptions.push({
       key: `variant:${variant.id}`,
       kind: "variant",
@@ -1584,7 +1621,7 @@ export function buildSidePanelQualityOptions(
       deliveryMode,
       ...(externalOnlyReason ? { externalOnlyReason } : {}),
       titleLabel,
-      specs: variantSpecifications(variant),
+      specs: buildSidePanelSpecsWithBitrate(variant, displayBitrateBps),
       audioBadge,
       sizeLabel,
       sizeBytes,
@@ -1593,14 +1630,7 @@ export function buildSidePanelQualityOptions(
       shortEdge: effShortEdge,
       pixelArea: effPixelArea,
       fps: effFps,
-      bitrateBps: Number(
-        meta.bitrate_bps ||
-          meta.video_bitrate_bps ||
-          videoLeafMeta?.video_bitrate_bps ||
-          videoLeafMeta?.bitrate_bps ||
-          meta.audio_bitrate_bps ||
-          0,
-      ),
+      bitrateBps: effBitrateBps,
       videoCodec: effVideoCodec,
       muxPair,
       isDashMux,
@@ -1725,7 +1755,7 @@ export function buildSidePanelQualityOptions(
             ? { externalOnlyReason: attClassified.externalOnlyReason }
             : {}),
           titleLabel: syntheticVariant.label || "原声音频",
-          specs: variantSpecifications(syntheticVariant),
+          specs: buildSidePanelSpecsWithBitrate(syntheticVariant, attBitrate),
           audioBadge: {
             text: `提取音频 · ${resolvedExt.toUpperCase()}`,
             tone: "track",

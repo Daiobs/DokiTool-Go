@@ -8,8 +8,9 @@ import {
 import {
   audioTrackRoleRank,
   buildCanonicalArchiveStem, buildCanonicalVariantDescriptor, compareCanonicalVariantDesc,
-  isPlaceholderPartTitle, nonAlbumGroupsOf, sortVariantsCanonical,
+  isPlaceholderPartTitle, nonAlbumGroupsOf, resolveVariantResolution, sortVariantsCanonical,
 } from "../core/media";
+import { formatCodecLabel } from "../utils/mediaSources";
 import { buildSafeDownloadPath } from "./filenameSanitizer";
 import type { BatchSaveMode, QualityPreference } from "./protocol";
 
@@ -24,11 +25,41 @@ export const LIVE_PHOTO_FILTER_OPTIONS: ReadonlyArray<{ value: "both" | "motion"
 
 export interface ResultQualityOptionLike {
   key: string; kind: "variant" | "attachment"; variant: ReadyVariant;
+  titleLabel?: string; videoCodec?: string;
   downloadTarget: DownloadTarget; downloadable: boolean;
   deliveryMode: "opfs" | "native_direct" | "external_only";
   isAudioOnly: boolean; effectiveHasAudio: boolean; shortEdge: number;
   bitrateBps: number; sizeBytes: number; muxPair: unknown | null; isDashMux: boolean;
   resolvedExt: string; directUrl: string; copyUrl: string; routes: string[];
+}
+
+export interface SidePanelQualityGroupEntry<
+  TOption extends ResultQualityOptionLike = ResultQualityOptionLike,
+> {
+  option: TOption;
+  hiddenVariantCount: number;
+  hiddenCodecs: string[];
+}
+
+export interface SidePanelQualityDisplayPlan<
+  TOption extends ResultQualityOptionLike = ResultQualityOptionLike,
+> {
+  compactEntries: SidePanelQualityGroupEntry<TOption>[];
+  allEntries: SidePanelQualityGroupEntry<TOption>[];
+  hasHiddenVariants: boolean;
+  totalCount: number;
+  hiddenCount: number;
+}
+
+export interface SidePanelPreviewVideoSelection<
+  TOption extends Pick<
+    ResultQualityOptionLike,
+    "key" | "titleLabel" | "isAudioOnly" | "muxPair" | "isDashMux" | "variant" | "downloadTarget" | "routes" | "directUrl"
+  >,
+> {
+  candidates: string[];
+  previewOption: TOption | null;
+  isCompatibleFallbackPreview: boolean;
 }
 
 export interface ChecklistSelectionEntry<TOption extends ResultQualityOptionLike = ResultQualityOptionLike> {
@@ -270,6 +301,104 @@ export function buildPreferredOptionKeyMap<TOption extends Pick<ResultQualityOpt
 export const formatQualityPreferenceLabel = (preference: QualityPreference): string =>
   preference === "best" ? "最高画质" : preference === "1080p" ? "1080p 优先" : "仅音频 M4A";
 
+function resolveOptionVideoCodecLabel<TOption extends ResultQualityOptionLike>(opt: TOption): string {
+  const rawFromOption = typeof opt.videoCodec === "string" ? opt.videoCodec : "";
+  if (rawFromOption) return formatCodecLabel(rawFromOption);
+  const metaCodec = opt.variant.metadata?.video_codec;
+  if (metaCodec) return formatCodecLabel(metaCodec);
+  if (opt.variant.delivery.kind === "mux") {
+    const vid = opt.variant.delivery.resources.find((r) => r.role === "video");
+    if (vid?.metadata?.video_codec) return formatCodecLabel(vid.metadata.video_codec);
+  }
+  return "";
+}
+
+/**
+ * Pure presentation-only grouping for SidePanel quality/track selection (U-02).
+ *
+ * - Collapses same-tier downloadable video variants (both `file` and `mux`, e.g.
+ *   Bilibili 1080p H.264/HEVC/AV1 DASH or Douyin multi-bitrate 1080p) into 1
+ *   representative card per `(resolutionTier, fpsBucket, tierSubRank, effectiveHasAudio, provenance)` tier.
+ * - Preserves standalone audio tracks, `external_only`, and non-downloadable options uncollapsed.
+ * - NEVER hides or silently switches `activeSelectedKey`: if the user explicitly selected
+ *   a non-primary variant (e.g. AV1 or a specific bitrate), that variant is promoted as the
+ *   visible representative of its group in compact view.
+ */
+export function groupSidePanelQualityOptions<TOption extends ResultQualityOptionLike>(
+  options: readonly TOption[],
+  activeSelectedKey?: string | null,
+): SidePanelQualityDisplayPlan<TOption> {
+  const allEntries: SidePanelQualityGroupEntry<TOption>[] = options.map((option) => ({
+    option,
+    hiddenVariantCount: 0,
+    hiddenCodecs: [],
+  }));
+
+  const grouped = new Map<string, TOption[]>();
+  const orderedKeys: string[] = [];
+
+  for (let i = 0; i < options.length; i++) {
+    const opt = options[i];
+    const desc = toDescriptor(opt, i);
+    const resBucket = desc.resolutionTier || desc.shortEdge || opt.shortEdge || 0;
+    const canCollapse =
+      opt.downloadable &&
+      opt.deliveryMode !== "external_only" &&
+      !opt.isAudioOnly &&
+      resBucket > 0;
+    const groupKey = canCollapse
+      ? JSON.stringify([
+          "video",
+          resBucket,
+          desc.fps >= 50 ? 60 : 30,
+          desc.tierSubRank,
+          desc.effectiveHasAudio ? 1 : 0,
+          desc.isOriginalProvenance ? 1 : 0,
+        ])
+      : JSON.stringify(["singleton", opt.key]);
+    const bucket = grouped.get(groupKey);
+    if (bucket) {
+      bucket.push(opt);
+    } else {
+      grouped.set(groupKey, [opt]);
+      orderedKeys.push(groupKey);
+    }
+  }
+
+  const compactEntries: SidePanelQualityGroupEntry<TOption>[] = [];
+  for (const key of orderedKeys) {
+    const members = grouped.get(key)!;
+    const activeMatch =
+      activeSelectedKey && members.length > 1
+        ? members.find((m) => m.key === activeSelectedKey)
+        : undefined;
+    const representative = activeMatch ?? members[0];
+    const others = members.filter((m) => m.key !== representative.key);
+    const hiddenCodecs = Array.from(
+      new Set(
+        others
+          .map((m) => resolveOptionVideoCodecLabel(m))
+          .filter((c): c is string => Boolean(c)),
+      ),
+    );
+    compactEntries.push({
+      option: representative,
+      hiddenVariantCount: others.length,
+      hiddenCodecs,
+    });
+  }
+
+  const totalCount = options.length;
+  const hiddenCount = Math.max(0, totalCount - compactEntries.length);
+  return {
+    compactEntries,
+    allEntries,
+    hasHiddenVariants: hiddenCount > 0,
+    totalCount,
+    hiddenCount,
+  };
+}
+
 // ============================================================================
 // 3. Preview Source URL Picking & Failover Decisions
 // ============================================================================
@@ -335,20 +464,31 @@ export function resolvePreviewCoverUrl(params: {
   return pickSafeSourceUrl(media.cover, ctx, brokenUrls);
 }
 
-export function resolvePreviewVideoCandidates<
+export function resolvePreviewVideoSelection<
   TOption extends Pick<
     ResultQualityOptionLike,
-    "isAudioOnly" | "muxPair" | "isDashMux" | "variant" | "downloadTarget" | "routes" | "directUrl"
+    "key" | "titleLabel" | "isAudioOnly" | "muxPair" | "isDashMux" | "variant" | "downloadTarget" | "routes" | "directUrl"
   >,
 >(params: {
   platform: string; activeItem: MediaItem | null; activeOption: TOption | null;
   allOptions: readonly TOption[]; ctx: TargetContext;
-}): string[] {
+}): SidePanelPreviewVideoSelection<TOption> {
   const { platform, activeItem, activeOption, allOptions, ctx } = params;
-  if (!activeItem) return [];
-  if (activeItem.type === "live_photo") return collectUniqueUrls(resolveLivePhotoResourceRoutes(activeItem, "motion", ctx));
-  if ((activeItem.type !== "video" && activeItem.type !== "audio") || !activeOption) return [];
-  const optionUrls = (opt: TOption) => collectUniqueUrls(opt.routes.length > 0 ? opt.routes : opt.directUrl ? [opt.directUrl] : []);
+  if (!activeItem) {
+    return { candidates: [], previewOption: null, isCompatibleFallbackPreview: false };
+  }
+  if (activeItem.type === "live_photo") {
+    return {
+      candidates: collectUniqueUrls(resolveLivePhotoResourceRoutes(activeItem, "motion", ctx)),
+      previewOption: null,
+      isCompatibleFallbackPreview: false,
+    };
+  }
+  if ((activeItem.type !== "video" && activeItem.type !== "audio") || !activeOption) {
+    return { candidates: [], previewOption: null, isCompatibleFallbackPreview: false };
+  }
+  const optionUrls = (opt: TOption) =>
+    collectUniqueUrls(opt.routes.length > 0 ? opt.routes : opt.directUrl ? [opt.directUrl] : []);
 
   if ((platform === "youtube" && activeOption.muxPair) || activeOption.isDashMux) {
     const defaultVarId = readyItem(activeItem) ? activeItem.default?.variant_id : undefined;
@@ -358,10 +498,93 @@ export function resolvePreviewVideoCandidates<
         (platform === "youtube" ? o.variant.metadata?.has_audio === true : o.variant.metadata?.has_audio !== false) &&
         o.downloadTarget.kind === "file" && (o.routes.length > 0 || Boolean(o.directUrl)),
     );
-    const chosen = (defaultVarId ? playable.find((o) => o.variant.id === defaultVarId) : undefined) ?? playable[0];
-    return chosen ? optionUrls(chosen) : [];
+    const chosen = (defaultVarId ? playable.find((o) => o.variant.id === defaultVarId) : undefined) ?? playable[0] ?? null;
+    const candidates = chosen ? optionUrls(chosen) : [];
+    return {
+      candidates,
+      previewOption: chosen,
+      isCompatibleFallbackPreview: Boolean(chosen && candidates.length > 0 && chosen.key !== activeOption.key),
+    };
   }
-  return activeOption.downloadTarget.kind === "file" ? optionUrls(activeOption) : [];
+  const candidates = activeOption.downloadTarget.kind === "file" ? optionUrls(activeOption) : [];
+  return {
+    candidates,
+    previewOption: candidates.length > 0 ? activeOption : null,
+    isCompatibleFallbackPreview: false,
+  };
+}
+
+export function resolvePreviewVideoCandidates<
+  TOption extends Pick<
+    ResultQualityOptionLike,
+    "isAudioOnly" | "muxPair" | "isDashMux" | "variant" | "downloadTarget" | "routes" | "directUrl"
+  > & { key?: string; titleLabel?: string },
+>(params: {
+  platform: string; activeItem: MediaItem | null; activeOption: TOption | null;
+  allOptions: readonly TOption[]; ctx: TargetContext;
+}): string[] {
+  const { platform, activeItem, activeOption, allOptions, ctx } = params;
+  const normalized = allOptions.map((o, idx) => ({
+    ...o,
+    key: o.key ?? `opt-${idx}`,
+  }));
+  const normalizedActive = activeOption
+    ? { ...activeOption, key: activeOption.key ?? "active" }
+    : null;
+  return resolvePreviewVideoSelection({
+    platform,
+    activeItem,
+    activeOption: normalizedActive,
+    allOptions: normalized,
+    ctx,
+  }).candidates;
+}
+
+function compactTierLabelForOption(
+  opt: Pick<ResultQualityOptionLike, "variant" | "titleLabel"> | null | undefined,
+): string {
+  if (!opt) return "";
+  const metrics = resolveVariantResolution(opt.variant);
+  if (metrics.tierLabel) {
+    if (metrics.fps >= 50 && /^(?:8K|4K|2K)$/i.test(metrics.tierLabel)) {
+      return `${metrics.tierLabel}60`;
+    }
+    return metrics.tierLabel;
+  }
+  return (opt.titleLabel || opt.variant.label || "").trim();
+}
+
+/**
+ * Builds an honest, dynamic stage notice when the video player previews a compatible
+ * progressive stream while a higher-spec DASH/YouTube mux variant is selected for download (P3-7).
+ * Never hardcodes `720p`; derives both labels strictly from the resolved preview & download variants.
+ */
+export function formatPreviewDownloadNotice<
+  TOption extends Pick<ResultQualityOptionLike, "variant" | "titleLabel">,
+>(params: {
+  previewOption: TOption | null | undefined;
+  activeOption: TOption | null | undefined;
+}): { badgeText: string; detailTitle: string } | null {
+  const { previewOption, activeOption } = params;
+  if (!previewOption || !activeOption) return null;
+  const previewLabel = compactTierLabelForOption(previewOption);
+  const downloadLabel = compactTierLabelForOption(activeOption);
+  if (previewLabel && downloadLabel && previewLabel.toLowerCase() !== downloadLabel.toLowerCase()) {
+    return {
+      badgeText: `预览 ${previewLabel} · 下载 ${downloadLabel} 合流`,
+      detailTitle: `播放器预览兼容直链（${previewLabel}）；点击下载将由扩展后台无损合流保存所选 ${downloadLabel} 成品`,
+    };
+  }
+  if (downloadLabel) {
+    return {
+      badgeText: `兼容流预览 · 下载 ${downloadLabel} 合流`,
+      detailTitle: `播放器预览兼容直链；点击下载将由扩展后台无损合流保存所选 ${downloadLabel} 成品`,
+    };
+  }
+  return {
+    badgeText: "兼容流预览 · 下载无损合流",
+    detailTitle: "播放器预览兼容直链；点击下载将由扩展后台无损合流保存所选画质",
+  };
 }
 
 export const pickActivePreviewVideoUrl = (

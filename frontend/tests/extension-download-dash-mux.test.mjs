@@ -340,14 +340,30 @@ test("Bilibili DASH SidePanel UI: buildSidePanelQualityOptions & SidePanelResult
     await view.flush();
     const text = view.textOf();
 
-    // Renders DASH 合流 badge, H.264 / HEVC / AV1, 30 fps, 约 42.0 MB estimated size, and audio attachment
+    // Compact view renders DASH 合流 badge, canonical H.264 + "+2 变体" group badge,
+    // 30 fps, bitrate Mbps chip, 约 42.0 MB estimated size, and standalone audio attachment
     assert.ok(text.includes("DASH 合流"), "renders DASH 合流 badge");
     assert.ok(text.includes("H.264"), "renders H.264 codec chip");
-    assert.ok(text.includes("HEVC"), "renders HEVC codec chip");
-    assert.ok(text.includes("AV1"), "renders AV1 codec chip");
+    assert.ok(text.includes("+2 变体"), "collapses HEVC/AV1 into +2 变体 in compact view");
+    assert.ok(text.includes("2.6 Mbps"), "renders explicit Mbps bitrate chip");
     assert.ok(text.includes("30 fps"), "renders fps chip");
     assert.ok(text.includes("约 42.0 MB"), "renders estimated DASH size");
     assert.ok(text.includes("原声音频 (M4A)"), "renders standalone M4A audio option");
+    assert.ok(
+      text.includes("预览 720p · 下载 1080p 合流"),
+      "renders dynamic preview-vs-download indicator on stage",
+    );
+
+    // Expanding "全部版本 (5)" reveals HEVC and AV1 codec cards cleanly
+    const toggleBtn = view.findAll(
+      (n) => n.props["data-testid"] === "sp-quality-display-toggle",
+    )[0];
+    assert.ok(toggleBtn, "renders quality display toggle button");
+    await view.fire(toggleBtn, "onClick");
+    const expandedText = view.textOf();
+    assert.ok(expandedText.includes("HEVC"), "renders HEVC codec chip when expanded");
+    assert.ok(expandedText.includes("AV1"), "renders AV1 codec chip when expanded");
+    await view.fire(toggleBtn, "onClick");
 
     // Top <video> stage stays bound to playable durl MP4 URL while 1080p DASH is selected!
     const stageVideos = view.findAll((n) => n.type === "video");
