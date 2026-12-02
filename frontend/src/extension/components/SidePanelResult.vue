@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from "vue";
 import type { MediaItem, UnifiedMedia } from "../../types/media";
-import { formatMediaWarnings } from "../../core/media";
+import {
+  extractDescriptionTitleFallback,
+  formatMediaWarnings,
+} from "../../core/media";
 import { readyItem } from "../../utils/mediaContract";
 import type {
   BatchSaveMode,
@@ -478,7 +481,14 @@ function mixedItemTypeBadge(item: MediaItem) {
 }
 
 function mixedItemDisplayTitle(item: MediaItem, idx: number): string {
-  return resolveMixedItemDisplayTitle(item, idx, props.media.title);
+  return resolveMixedItemDisplayTitle(
+    item,
+    idx,
+    props.media.title?.trim() ||
+      extractDescriptionTitleFallback(props.media.description, {
+        preserveHashtags: true,
+      }),
+  );
 }
 
 function resolveAlbumThumbUrl(item: MediaItem): string {
@@ -869,8 +879,18 @@ async function handleBatchZipSave() {
           </button>
         </div>
 
-        <h2 class="sp-work-meta__title sp-truncate-2" :title="media.title || ''">
-          {{ media.title || activeItem?.title || `${platformBadgeText} 素材作品` }}
+        <h2
+          class="sp-work-meta__title sp-truncate-2"
+          :title="media.title || activeItem?.title || media.description || ''"
+        >
+          {{
+            media.title?.trim() ||
+            activeItem?.title?.trim() ||
+            extractDescriptionTitleFallback(media.description, {
+              preserveHashtags: true,
+            }) ||
+            `${platformBadgeText} 素材作品`
+          }}
         </h2>
 
         <div v-if="media.author?.name" class="sp-work-meta__author sp-truncate-1">
@@ -1386,7 +1406,12 @@ async function handleBatchZipSave() {
     <SidePanelSubtitlePanel
       :media="media"
       :api-origin="apiOrigin"
-      :base-title="media.title || activeItem?.title || ''"
+      :base-title="
+        media.title?.trim() ||
+        activeItem?.title?.trim() ||
+        extractDescriptionTitleFallback(media.description) ||
+        ''
+      "
       @notify="emit('notify', $event)"
     />
 

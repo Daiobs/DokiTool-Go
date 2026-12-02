@@ -201,6 +201,7 @@ const subtitleBaseTitle = computed(
       isSingleItem: !props.isMulti,
       itemCount: props.resultData?.items?.length,
       workTitle: props.resultData?.title,
+      workDescription: props.resultData?.description,
       itemTitle: props.currentItem?.title,
     }) ||
     props.resultData?.content_id ||
@@ -264,6 +265,8 @@ const infoCards = computed(() => [
         isSingleItem: !props.isMulti,
         itemCount: props.resultData?.items?.length,
         workTitle: props.resultData?.title,
+        workDescription: props.resultData?.description,
+        preserveDescriptionHashtags: true,
         itemTitle: props.currentItem?.title,
       }) || t(props.locale, "unknownTitle"),
   },

@@ -2,6 +2,7 @@ import { acquireBufferedSlot } from "../../downloads/buffered";
 import {
   evaluateSingleTargetForWebZip,
   evaluateWebZipBatchCapability,
+  extractDescriptionTitleFallback,
   formatWebZipBlockedMessage,
   isTbvideoVideoItem,
   type WebZipCapabilityDecision,
@@ -43,7 +44,8 @@ export function archiveFilenameFor(
   return buildArchiveFilename({
     title:
       resultData?.title?.trim() ||
-      snapshots.find((s) => s.item.title?.trim())?.item.title?.trim(),
+      snapshots.find((s) => s.item.title?.trim())?.item.title?.trim() ||
+      extractDescriptionTitleFallback(resultData?.description),
     author: resultData?.author?.name?.trim() || resultData?.author?.id?.trim(),
     count: snapshots.length,
     fallback:

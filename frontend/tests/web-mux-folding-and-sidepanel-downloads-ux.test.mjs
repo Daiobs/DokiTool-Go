@@ -1,5 +1,6 @@
 import test, { before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import * as vue from "vue";
 import { loadSfc } from "./helpers/loadSfc.mjs";
 import {
@@ -10,20 +11,47 @@ import {
 } from "./helpers/extensionDownloadFlowHarness.mjs";
 import { groupVariantsForDisplay } from "../src/utils/mediaSources.ts";
 import { buildAllQualityOptions } from "../src/components/result/resultPresentation.ts";
+import {
+  extractDescriptionTitleFallback,
+  resolvePreferredMediaTitle,
+} from "../src/core/media/index.ts";
+import { filenameFor } from "../src/composables/download/helpers.ts";
+import { archiveFilenameFor } from "../src/composables/download/archive.ts";
 
 let storage;
 let uiTargetHelpersMod;
 let backgroundMod;
 let taskHistoryMod;
+let extensionDownloadMod;
+let opfsStreamTransferMod;
+let sidePanelResultModelMod;
+let enqueuePlanBuilderMod;
 let SidePanelDownloads;
+let SidePanelSettings;
+let SidePanelHeader;
+let SidePanelResult;
 let SidePanelApp;
 let ResultVariantPicker;
+let ResultDetailsSidebar;
 
 before(async () => {
   ({ storage, uiTargetHelpersMod, backgroundMod } = await loadExtensionFlowModules());
   taskHistoryMod = await import("../src/extension/bg/taskHistoryStore.ts");
+  extensionDownloadMod = await import("../src/extension/extensionDownload.ts");
+  opfsStreamTransferMod = await import("../src/extension/opfsStreamTransfer.ts");
+  sidePanelResultModelMod = await import("../src/extension/sidePanelResultModel.ts");
+  enqueuePlanBuilderMod = await import("../src/extension/planning/enqueuePlanBuilder.ts");
   SidePanelDownloads = await loadSidePanelSfc(
     "../src/extension/components/SidePanelDownloads.vue",
+  );
+  SidePanelSettings = await loadSidePanelSfc(
+    "../src/extension/components/SidePanelSettings.vue",
+  );
+  SidePanelHeader = await loadSidePanelSfc(
+    "../src/extension/components/SidePanelHeader.vue",
+  );
+  SidePanelResult = await loadSidePanelSfc(
+    "../src/extension/components/SidePanelResult.vue",
   );
   SidePanelApp = await loadSidePanelSfc("../src/extension/SidePanelApp.vue");
   ResultVariantPicker = await loadSfc(
@@ -36,6 +64,21 @@ before(async () => {
       },
       modules: {
         "../AppIcon.vue": { default: { render: (_, { attrs }) => vue.h("i", attrs) } },
+      },
+    },
+  );
+  ResultDetailsSidebar = await loadSfc(
+    new URL("../src/components/result/ResultDetailsSidebar.vue", import.meta.url),
+    {
+      resolve: (spec) => {
+        if (spec === "vue") return vue;
+        if (spec.endsWith("apiConfig")) return { apiConfig: { baseUrl: "" } };
+        return undefined;
+      },
+      modules: {
+        "../AppIcon.vue": { default: { render: (_, { attrs }) => vue.h("i", attrs) } },
+        "./ResultVariantPicker.vue": { default: { render: () => vue.h("div") } },
+        "./ResultSubtitlePanel.vue": { default: { render: () => vue.h("div") } },
       },
     },
   );
@@ -753,5 +796,540 @@ test("SidePanelApp wires Retry All Failed button in SidePanelDownloads through r
     else globalThis.chrome = prevChrome;
     if (prevDoc === undefined) delete globalThis.document;
     else globalThis.document = prevDoc;
+  }
+});
+
+test("[A1] extractDescriptionTitleFallback & untitled-work title/filename parity across Web and Extension", () => {
+  const xhsDesc =
+    "你船姐真抢过...#胡先煦 #王楚然 #马思纯 #将军在上 #现在就出发\n第二行补充说明";
+
+  // 1) Pure A1 hashtag-stripping rules
+  assert.equal(extractDescriptionTitleFallback(xhsDesc), "你船姐真抢过");
+  assert.equal(
+    extractDescriptionTitleFallback(xhsDesc, { preserveHashtags: true }),
+    "你船姐真抢过...#胡先煦 #王楚然 #马思纯 #将军在上 #现在就出发",
+  );
+  assert.equal(
+    extractDescriptionTitleFallback("哈哈 #胡先煦 #王楚然"),
+    "哈哈 胡先煦 王楚然",
+    "<4 meaningful chars before # must keep de-hashed caption instead of truncating to 2 chars",
+  );
+  assert.equal(
+    extractDescriptionTitleFallback("#胡先煦 #王楚然 #将军在上"),
+    "胡先煦 王楚然 将军在上",
+  );
+  assert.equal(extractDescriptionTitleFallback("...  "), "");
+  assert.equal(extractDescriptionTitleFallback("###"), "");
+  assert.equal(extractDescriptionTitleFallback("\n  东京樱花实拍...  \n第二行"), "东京樱花实拍");
+
+  // 2) Untitled Xiaohongshu work parity across Web & Extension
+  const untitledXhs = {
+    platform: "xiaohongshu",
+    content_id: "6aea9e9c0000000001001234",
+    title: "",
+    description: xhsDesc,
+    author: { name: "婶视" },
+    source_url: "https://www.xiaohongshu.com/explore/6aea9e9c0000000001001234",
+    items: [
+      {
+        id: "it-1",
+        index: 1,
+        type: "video",
+        state: "ready",
+        default: {
+          variant_id: "orig",
+          source_id: "s1",
+          url: "https://sns-video-bd.xhscdn.com/stream/demo.mov",
+        },
+        variants: [
+          {
+            id: "orig",
+            state: "ready",
+            label: "1080p",
+            metadata: { width: 1080, height: 1920, has_audio: true, extension: "mov", mime_type: "video/quicktime" },
+            delivery: {
+              kind: "file",
+              sources: [
+                {
+                  id: "s1",
+                  url: "https://sns-video-bd.xhscdn.com/stream/demo.mov",
+                  size_bytes: 31_400_000,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  assert.equal(
+    resolvePreferredMediaTitle({
+      isSingleItem: true,
+      itemCount: 1,
+      workTitle: untitledXhs.title,
+      workDescription: untitledXhs.description,
+      itemTitle: untitledXhs.items[0].title,
+      authorName: untitledXhs.author.name,
+      fallback: "xiaohongshu_6aea9e9c",
+    }),
+    "你船姐真抢过",
+  );
+
+  // Web filename + Web archive filename
+  const webFilename = filenameFor(
+    {
+      item: untitledXhs.items[0],
+      choice: null,
+      title: untitledXhs.title,
+      description: untitledXhs.description,
+      author: untitledXhs.author.name,
+      contentId: untitledXhs.content_id,
+      total: 1,
+      version: 1,
+      selectionKey: "null",
+      platform: untitledXhs.platform,
+    },
+    "mov",
+    untitledXhs.items[0].variants[0],
+  );
+  assert.equal(webFilename, "你船姐真抢过.mov");
+  assert.equal(
+    archiveFilenameFor(untitledXhs, [
+      {
+        item: untitledXhs.items[0],
+        choice: null,
+        total: 1,
+        version: 1,
+        selectionKey: "null",
+      },
+    ]),
+    "你船姐真抢过_1P.zip",
+  );
+
+  // Extension base title, single enqueue filename, batch subfolder, and plan builder
+  assert.equal(uiTargetHelpersMod.resolveWorkBaseTitle(untitledXhs), "你船姐真抢过");
+  assert.equal(
+    uiTargetHelpersMod.resolveItemBaseName(untitledXhs, untitledXhs.items[0]),
+    "你船姐真抢过",
+  );
+  assert.equal(
+    sidePanelResultModelMod.resolveBatchWorkSubfolderName(untitledXhs),
+    "你船姐真抢过",
+  );
+  const spOpts = uiTargetHelpersMod.buildSidePanelQualityOptions(
+    untitledXhs,
+    untitledXhs.items[0],
+    "https://snap.dokitool.com",
+  );
+  const enqSingle = uiTargetHelpersMod.buildSingleDownloadEnqueueItem({
+    media: untitledXhs,
+    item: untitledXhs.items[0],
+    option: spOpts[0],
+    settings: {
+      apiBaseUrl: "https://snap.dokitool.com",
+      bearerToken: "",
+      qualityPreference: "best",
+      batchSaveMode: "subfolder",
+      subfolderPrefix: "",
+      theme: "system",
+      autoFollowTab: false,
+      useSaveFilePicker: false,
+    },
+  });
+  assert.equal(enqSingle.spec.filename, "你船姐真抢过.mov");
+
+  const builtItems = enqueuePlanBuilderMod.buildEnqueueItemsForMedia(untitledXhs, {
+    apiOrigin: "https://snap.dokitool.com",
+    qualityPreference: "best",
+    batchSaveMode: "subfolder",
+  });
+  assert.equal(builtItems[0].spec.filename, "你船姐真抢过.mov");
+
+  // Explicit title still strictly beats description; empty description still falls back to author
+  const titledXhs = { ...untitledXhs, title: "正式标题优先" };
+  assert.equal(uiTargetHelpersMod.resolveItemBaseName(titledXhs, titledXhs.items[0]), "正式标题优先");
+  const noDescXhs = { ...untitledXhs, description: "###" };
+  assert.equal(uiTargetHelpersMod.resolveItemBaseName(noDescXhs, noDescXhs.items[0]), "婶视");
+
+  // UI card rendering on both SidePanelResult & Web ResultDetailsSidebar
+  const spView = mountSfcTree(SidePanelResult, {
+    media: untitledXhs,
+    settings: {
+      apiBaseUrl: "https://snap.dokitool.com",
+      bearerToken: "",
+      qualityPreference: "best",
+      batchSaveMode: "subfolder",
+      subfolderPrefix: "",
+      theme: "system",
+      autoFollowTab: false,
+      useSaveFilePicker: false,
+    },
+    apiOrigin: "https://snap.dokitool.com",
+    isSaved: false,
+    workFingerprint: "xhs-fp-1",
+    resolvingItemIds: new Set(),
+  });
+  try {
+    const h2 = spView.findAll((n) => n.type === "h2")[0];
+    assert.ok(h2);
+    assert.equal(
+      spView.textOf(h2).trim(),
+      "你船姐真抢过...#胡先煦 #王楚然 #马思纯 #将军在上 #现在就出发",
+      "SidePanelResult heading must show clean description caption instead of generic 小红书 素材作品",
+    );
+  } finally {
+    spView.unmount();
+  }
+
+  const prevWindow = globalThis.window;
+  globalThis.window = {
+    innerWidth: 1200,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  let webSidebar;
+  try {
+    webSidebar = mountSfcTree(ResultDetailsSidebar, {
+      resultData: untitledXhs,
+      locale: "zh",
+      currentItem: untitledXhs.items[0],
+      activeVariant: untitledXhs.items[0].variants[0],
+      metadata: untitledXhs.items[0].variants[0].metadata,
+      attachments: [],
+      hasBackup: false,
+      isYouTubeHelperBlocked: false,
+      activeTab: "info",
+      canAlignBase: false,
+      alignDetails: false,
+      mediaIdentity: "xhs-1",
+      formatNumber: (v) => String(v),
+      formatDuration: (v) => String(v),
+      safeImageUrl: () => "",
+      displayVariantLabel: () => "1080p",
+      formatOptionSize: () => "31.4 MB",
+      qualityOptions: [],
+      otherQualityOptions: [],
+      isMulti: false,
+      isBilibili: false,
+      isExtensionConnected: false,
+    });
+    assert.match(
+      webSidebar.textOf(webSidebar.tree),
+      /你船姐真抢过/,
+      "Web ResultDetailsSidebar Info card must show description caption instead of 未知标题",
+    );
+  } finally {
+    webSidebar?.unmount();
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
+
+test("[B] createSmoothedSpeedEstimator cold-start rebase, fast failover convergence, and formatRemainingEta warmup", () => {
+  const { formatRemainingEta } = uiTargetHelpersMod;
+  const { createSmoothedSpeedEstimator } = extensionDownloadMod;
+
+  // 1) Cold-start idle wait >1s rebases cleanly instead of dragging speed down with TTFB
+  const coldEst = createSmoothedSpeedEstimator({ startedAt: 0 });
+  assert.equal(
+    coldEst.update(64 * 1024, 3200),
+    0,
+    "First bytes after >1s connection/hedge wait must rebase window without fabricating low speed",
+  );
+  const fastTick = coldEst.update(64 * 1024 + 1_500_000, 3350); // 1.5 MB in 150ms = 10 MB/s
+  assert.ok(
+    fastTick >= 9_500_000 && fastTick <= 10_500_000,
+    `expected true ~10 MB/s after cold-start rebase, got ${fastTick}`,
+  );
+
+  // 2) Slow-mirror (50 KB/s) -> fast-mirror (8 MB/s) failover converges rapidly without 37-minute lag
+  const failoverEst = createSmoothedSpeedEstimator({ startedAt: 0 });
+  failoverEst.update(50_000, 1000); // 50 KB/s
+  const slowSpeed = failoverEst.update(100_000, 2000); // ~50 KB/s
+  assert.ok(slowSpeed >= 40_000 && slowSpeed <= 65_000, `expected ~50 KB/s slow baseline, got ${slowSpeed}`);
+  const jumpedSpeed = failoverEst.update(100_000 + 1_200_000, 2150); // 1.2 MB in 150ms = 8 MB/s
+  assert.ok(
+    jumpedSpeed >= 5_500_000,
+    `expected rapid failover convergence >= 5.5 MB/s, got ${jumpedSpeed}`,
+  );
+
+  // 3) Explicit reset cleanly restarts measurement window
+  failoverEst.reset(5000, 2_000_000);
+  assert.equal(failoverEst.current(), 0);
+  assert.equal(failoverEst.update(3_000_000, 5500), 2_000_000);
+
+  // 4) formatRemainingEta enforces gentle warmup threshold so tiny cold-start bytes never flash absurd ETAs
+  assert.equal(
+    formatRemainingEta(64 * 1024, 126_900_000, 58_000, "downloading"),
+    "",
+    "Large file below 256 KiB warmup must suppress premature ETA",
+  );
+  assert.equal(
+    formatRemainingEta(256 * 1024, 126_900_000, 10_000_000, "downloading"),
+    "剩余 13 秒",
+    "Once >= 256 KiB has arrived, accurate ETA renders cleanly",
+  );
+  assert.equal(
+    formatRemainingEta(10_000, 1_000_000, 100_000, "downloading"),
+    "",
+    "Small 1 MB file below 2% (20 KB) warmup suppresses premature ETA",
+  );
+  assert.equal(
+    formatRemainingEta(25_000, 1_000_000, 100_000, "downloading"),
+    "剩余 10 秒",
+  );
+});
+
+test("[C + D1 + E] SidePanel narrow bar compacting, Settings autoFollowTab dedup, and sidepanel.html color-scheme", () => {
+  // C: SidePanelDownloads compacts header bar when Retry All Failed (>=2) coexists with active + finished tasks
+  const concurrentTasks = [
+    {
+      taskId: "c-act",
+      title: "进行中",
+      platform: "bilibili",
+      filename: "a.mp4",
+      status: "downloading",
+      statusText: "正在流式下载...",
+      percent: 40,
+      loaded: 40_000_000,
+      total: 100_000_000,
+      speed: 8_000_000,
+      createdAt: 4000,
+      updatedAt: 4000,
+    },
+    {
+      taskId: "c-done",
+      title: "已完成",
+      platform: "douyin",
+      filename: "b.mp4",
+      status: "completed",
+      statusText: "已完成",
+      percent: 100,
+      loaded: 5_000_000,
+      total: 5_000_000,
+      speed: 0,
+      createdAt: 3000,
+      updatedAt: 3000,
+    },
+    {
+      taskId: "c-f1",
+      title: "失败1",
+      platform: "douyin",
+      filename: "f1.mp4",
+      status: "failed",
+      statusText: "失败",
+      percent: 0,
+      loaded: 0,
+      total: 0,
+      speed: 0,
+      createdAt: 2000,
+      updatedAt: 2000,
+    },
+    {
+      taskId: "c-f2",
+      title: "失败2",
+      platform: "douyin",
+      filename: "f2.mp4",
+      status: "failed",
+      statusText: "失败",
+      percent: 0,
+      loaded: 0,
+      total: 0,
+      speed: 0,
+      createdAt: 1000,
+      updatedAt: 1000,
+    },
+  ];
+  const barTree = mountSfcTree(SidePanelDownloads, {
+    tasks: concurrentTasks,
+    expanded: false,
+  });
+  try {
+    const clearBtn = barTree.findAll((n) => n.props?.class === "sp-clear-btn")[0];
+    assert.ok(clearBtn);
+    assert.equal(barTree.textOf(clearBtn).trim(), "清空", "Compact clear label prevents 360px bar wrap alongside Retry All button");
+    assert.equal(
+      barTree.findAll((n) => n.props?.class === "sp-downloads__speed").length,
+      0,
+      "Header bar total speed hides while Retry All Failed button occupies narrow right slot",
+    );
+  } finally {
+    barTree.unmount();
+  }
+  const dlSource = fs.readFileSync(
+    new URL("../src/extension/components/SidePanelDownloads.vue", import.meta.url),
+    "utf8",
+  );
+  assert.match(dlSource, /\.sp-clear-btn\s*\{[^}]*white-space:\s*nowrap/s);
+  assert.match(dlSource, /\.sp-downloads__toggle\s*\{[^}]*overflow:\s*hidden/s);
+
+  // D1: Auto-follow pill remains in SidePanelHeader; duplicate row removed from SidePanelSettings
+  const baseSettings = {
+    apiBaseUrl: "https://snap.dokitool.com",
+    bearerToken: "",
+    subfolderPrefix: "",
+    batchSaveMode: "subfolder",
+    qualityPreference: "best",
+    autoFollowTab: false,
+    theme: "system",
+    useSaveFilePicker: false,
+  };
+  const headerView = mountSfcTree(SidePanelHeader, {
+    mode: "single",
+    settings: baseSettings,
+    connection: null,
+    batchUrlCount: 0,
+  });
+  try {
+    assert.match(headerView.textOf(headerView.tree), /跟随标签页/);
+  } finally {
+    headerView.unmount();
+  }
+  const settingsView = mountSfcTree(SidePanelSettings, {
+    open: true,
+    settings: baseSettings,
+    connection: null,
+  });
+  try {
+    assert.doesNotMatch(
+      settingsView.textOf(settingsView.tree),
+      /自动跟随当前标签页/,
+      "Duplicate auto-follow switch must be removed from SidePanelSettings",
+    );
+    assert.ok(
+      settingsView.findAll((n) => n.props?.["data-testid"] === "save-file-picker-toggle").length === 1,
+      "Save-as picker toggle must remain intact in SidePanelSettings",
+    );
+  } finally {
+    settingsView.unmount();
+  }
+
+  // E: sidepanel.html declares <meta name="color-scheme" content="light dark" />
+  const htmlSource = fs.readFileSync(
+    new URL("../src/extension/sidepanel.html", import.meta.url),
+    "utf8",
+  );
+  assert.match(htmlSource, /<meta\s+name="color-scheme"\s+content="light dark"\s*\/?>/i);
+});
+
+test("[F] streamResumableRouteToOpfs narrows initial Chunk 0 probe to 1 MiB when >=2 direct CDN mirrors exist", async () => {
+  const {
+    streamResumableRouteToOpfs,
+    DEFAULT_MULTI_MIRROR_PROBE_CHUNK_SIZE_BYTES,
+    DEFAULT_RANGE_CHUNK_SIZE_BYTES,
+  } = opfsStreamTransferMod;
+
+  const totalBytes = 6 * 1024 * 1024; // 6 MiB
+  const makeMockSink = () => {
+    let written = 0;
+    return async () => ({
+      tempName: "t.tmp",
+      write: async (buf) => {
+        written += buf.byteLength;
+      },
+      writeAt: async (_pos, buf) => {
+        written += buf.byteLength;
+      },
+      closeAndGetBlob: async () => new Blob([new Uint8Array(written)]),
+      cleanup: async () => {},
+    });
+  };
+  const makeRangeFetch = (rangesLog) => async (_url, init = {}) => {
+    const rangeHdr = String(init.headers?.Range || "");
+    rangesLog.push(rangeHdr);
+    const m = /^bytes=(\d+)-(\d+)$/.exec(rangeHdr);
+    assert.ok(m, `Expected Range header, got: ${rangeHdr}`);
+    const start = Number(m[1]);
+    const end = Math.min(Number(m[2]), totalBytes - 1);
+    const len = end - start + 1;
+    return new Response(new Uint8Array(len), {
+      status: 206,
+      headers: {
+        "Content-Type": "video/mp4",
+        "Content-Length": String(len),
+        "Content-Range": `bytes ${start}-${end}/${totalBytes}`,
+      },
+    });
+  };
+
+  // 1) Multi-mirror (>=2 direct CDN routes): Chunk 0 probes 1 MiB, Chunk 1 uses 4 MiB, Chunk 2 finishes remainder
+  const multiRanges = [];
+  const resMulti = await streamResumableRouteToOpfs({
+    taskId: "f-multi-probe",
+    routes: [
+      "https://upos-sz-mirrorcos.bilivideo.com/multi-1.mp4",
+      "https://upos-sz-mirrorhw.bilivideo.com/multi-2.mp4",
+    ],
+    spec: {
+      kind: "direct_download",
+      platform: "bilibili",
+      title: "multi",
+      filename: "multi.mp4",
+      routes: [
+        "https://upos-sz-mirrorcos.bilivideo.com/multi-1.mp4",
+        "https://upos-sz-mirrorhw.bilivideo.com/multi-2.mp4",
+      ],
+      apiOrigin: "https://snap.dokitool.com",
+    },
+    apiOrigin: "https://snap.dokitool.com",
+    fetchFn: makeRangeFetch(multiRanges),
+    openOpfsSink: makeMockSink(),
+    signal: new AbortController().signal,
+    probeHedgeDelayMs: 5000,
+    maxConcurrency: 2,
+  });
+  try {
+    assert.equal(
+      multiRanges[0],
+      `bytes=0-${DEFAULT_MULTI_MIRROR_PROBE_CHUNK_SIZE_BYTES - 1}`,
+      "Multi-mirror Chunk 0 must probe 1 MiB for rapid slow-body mirror detection",
+    );
+    assert.ok(
+      multiRanges.includes(
+        `bytes=${DEFAULT_MULTI_MIRROR_PROBE_CHUNK_SIZE_BYTES}-${DEFAULT_MULTI_MIRROR_PROBE_CHUNK_SIZE_BYTES + DEFAULT_RANGE_CHUNK_SIZE_BYTES - 1}`,
+      ),
+      "Subsequent chunks must stay at 4 MiB",
+    );
+    assert.equal(resMulti.byteLength, totalBytes);
+  } finally {
+    await resMulti.sink.cleanup();
+  }
+
+  // 2) Single direct CDN route (+ /api/ relay): Chunk 0 retains full 4 MiB window
+  const singleRanges = [];
+  const resSingle = await streamResumableRouteToOpfs({
+    taskId: "f-single-probe",
+    routes: [
+      "https://upos-sz-mirrorcos.bilivideo.com/single-1.mp4",
+      "https://snap.dokitool.com/api/relay/demo",
+    ],
+    spec: {
+      kind: "direct_download",
+      platform: "bilibili",
+      title: "single",
+      filename: "single.mp4",
+      routes: [
+        "https://upos-sz-mirrorcos.bilivideo.com/single-1.mp4",
+        "https://snap.dokitool.com/api/relay/demo",
+      ],
+      apiOrigin: "https://snap.dokitool.com",
+    },
+    apiOrigin: "https://snap.dokitool.com",
+    fetchFn: makeRangeFetch(singleRanges),
+    openOpfsSink: makeMockSink(),
+    signal: new AbortController().signal,
+    probeHedgeDelayMs: 5000,
+    maxConcurrency: 2,
+  });
+  try {
+    assert.equal(
+      singleRanges[0],
+      `bytes=0-${DEFAULT_RANGE_CHUNK_SIZE_BYTES - 1}`,
+      "Single direct CDN route must keep full 4 MiB Chunk 0 window",
+    );
+    assert.equal(resSingle.byteLength, totalBytes);
+  } finally {
+    await resSingle.sink.cleanup();
   }
 });

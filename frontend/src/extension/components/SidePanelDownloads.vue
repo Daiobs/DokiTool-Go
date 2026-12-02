@@ -205,7 +205,10 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
           关闭侧边栏不断流
         </span>
 
-        <span v-if="totalSpeedLabel" class="sp-downloads__speed">
+        <span
+          v-if="totalSpeedLabel && retryableFailedTaskIds.length < 2"
+          class="sp-downloads__speed"
+        >
           {{ totalSpeedLabel }}
         </span>
       </button>
@@ -234,7 +237,7 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
           title="清除已完成、失败或已取消的记录"
           @click="emit('clear-finished')"
         >
-          清空已完成
+          {{ retryableFailedTaskIds.length >= 2 ? "清空" : "清空已完成" }}
         </button>
 
         <button
@@ -469,6 +472,7 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
 .sp-downloads__toggle {
   flex: 1;
   min-width: 0;
+  overflow: hidden;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -568,6 +572,8 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
   font-family: inherit;
   font-size: 10.5px;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: all 140ms ease;
 }

@@ -41,10 +41,8 @@ const draftBearerToken = ref<string>("");
 const draftSubfolderPrefix = ref<string>("");
 const draftBatchSaveMode = ref<BatchSaveMode>("subfolder");
 const draftQualityPreference = ref<QualityPreference>("best");
-const draftAutoFollowTab = ref<boolean>(false);
 const draftUseSaveFilePicker = ref<boolean>(false);
 const draftTheme = ref<ExtensionThemeMode>("system");
-const autoFollowExplicitlyTouched = ref<boolean>(false);
 let themePreviewActive = false;
 
 const showToken = ref<boolean>(false);
@@ -62,11 +60,9 @@ function syncDraftFromProps() {
   draftSubfolderPrefix.value = props.settings.subfolderPrefix || "";
   draftBatchSaveMode.value = props.settings.batchSaveMode || "subfolder";
   draftQualityPreference.value = props.settings.qualityPreference || "best";
-  draftAutoFollowTab.value = Boolean(props.settings.autoFollowTab);
   draftUseSaveFilePicker.value = Boolean(props.settings.useSaveFilePicker);
   draftTheme.value = normalizeExtensionThemeMode(props.settings.theme);
   themePreviewActive = false;
-  autoFollowExplicitlyTouched.value = false;
   localError.value = "";
   if (props.connection) {
     testBanner.value = formatConnectionBanner(props.connection);
@@ -105,17 +101,6 @@ watch(
   },
   { immediate: true },
 );
-
-// Preview automatic auto-follow default when transitioning between anonymous <-> token mode
-watch(draftBearerToken, (nextToken) => {
-  if (autoFollowExplicitlyTouched.value) return;
-  const trimmed = nextToken.trim();
-  if (!trimmed) {
-    draftAutoFollowTab.value = false;
-  } else if (!props.settings.bearerToken.trim()) {
-    draftAutoFollowTab.value = true;
-  }
-});
 
 const urlValidation = computed(() => validateApiBaseUrl(draftApiBaseUrl.value));
 
@@ -159,16 +144,8 @@ function formatConnectionBanner(res: ConnectionCheckResult): {
   };
 }
 
-function handleToggleAutoFollow() {
-  draftAutoFollowTab.value = !draftAutoFollowTab.value;
-  autoFollowExplicitlyTouched.value = true;
-}
-
 function handleClearTokenToAnonymous() {
   draftBearerToken.value = "";
-  if (!autoFollowExplicitlyTouched.value) {
-    draftAutoFollowTab.value = false;
-  }
   testBanner.value = null;
 }
 
@@ -249,9 +226,6 @@ async function handleSaveSettingsClick() {
       qualityPreference: draftQualityPreference.value,
       theme: draftTheme.value,
       useSaveFilePicker: draftUseSaveFilePicker.value,
-      ...(autoFollowExplicitlyTouched.value
-        ? { autoFollowTab: draftAutoFollowTab.value }
-        : {}),
     };
 
     const rpc = await sendSidePanelRequest({
@@ -566,26 +540,6 @@ onUnmounted(() => {
                 打包 ZIP
               </button>
             </div>
-          </div>
-
-          <!-- Auto-Follow Active Tab Switch -->
-          <div class="sp-switch-row">
-            <div class="sp-switch-row__info">
-              <span class="sp-field__label">自动跟随当前标签页</span>
-              <span class="sp-field__hint">
-                仅本地匹配 16 个支持平台作品页时自动解析；其它网站零外发请求
-              </span>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              :aria-checked="draftAutoFollowTab"
-              class="sp-switch"
-              :class="{ 'sp-switch--on': draftAutoFollowTab }"
-              @click="handleToggleAutoFollow"
-            >
-              <span class="sp-switch__thumb" />
-            </button>
           </div>
 
           <!-- Optional System Save-As Streaming Direct Write (Spec B.3 §4) -->

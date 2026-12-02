@@ -9,6 +9,7 @@ export const OPFS_QUOTA_EXCEEDED_MESSAGE =
 
 export const DEFAULT_MAX_RANGE_RESUME_ATTEMPTS = 3;
 export const DEFAULT_RANGE_CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_MULTI_MIRROR_PROBE_CHUNK_SIZE_BYTES = 1024 * 1024;
 export const DEFAULT_RANGE_CONCURRENCY_THRESHOLD_BYTES = 3 * 1024 * 1024;
 export const DEFAULT_DIRECT_FILE_MAX_CONCURRENCY = 4;
 export const DEFAULT_DASH_VIDEO_MAX_CONCURRENCY = 3;
@@ -1211,11 +1212,30 @@ export async function streamResumableRouteToOpfs(
           return await streamInitial200Response(resp);
         }
 
-        // Zero-waste initial Range probe: request Chunk 0 [0 .. chunkSize - 1].
-        // When multiple direct CDN mirrors exist and the primary route hasn't returned
-        // headers within `effectiveProbeHedgeDelayMs`, hedge onto the next direct mirror
-        // (Happy Eyeballs) and immediately abort the losing request.
-        const probeRangeHeader = { Range: `bytes=0-${effectiveChunkSize - 1}` };
+        // Zero-waste initial Range probe: request Chunk 0 [0 .. probeChunkBytes - 1].
+        // When >= 2 direct CDN mirrors exist, narrow the initial Chunk 0 probe window
+        // to 1 MiB (subsequent chunks stay at `effectiveChunkSize`, 4 MiB) so a fast-header /
+        // slow-body primary node finishes probing within seconds and lets Chunk 1 explore
+        // a faster backup mirror immediately. If headers stall past `effectiveProbeHedgeDelayMs`,
+        // hedge onto the next direct mirror (Happy Eyeballs) and abort the loser.
+        const activeDirectMirrorCount = isSameOriginApiRoute(
+          route,
+          effectiveApiOrigin,
+        )
+          ? 0
+          : cleanRoutes.filter(
+              (cand) =>
+                !knownExpiredRoutes.has(cand) &&
+                !isSameOriginApiRoute(cand, effectiveApiOrigin),
+            ).length;
+        const probeChunkBytes =
+          activeDirectMirrorCount >= 2
+            ? Math.min(
+                effectiveChunkSize,
+                DEFAULT_MULTI_MIRROR_PROBE_CHUNK_SIZE_BYTES,
+              )
+            : effectiveChunkSize;
+        const probeRangeHeader = { Range: `bytes=0-${probeChunkBytes - 1}` };
         const findDirectHedgeCandidate = (): {
           hedgeRoute: string;
           hedgeIdx: number;

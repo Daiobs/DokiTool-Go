@@ -379,22 +379,31 @@ export interface OffscreenDownloadExecutor {
 export const SPEED_WINDOW_MS = 2500;
 export const SPEED_EWMA_TAU_MS = 1200;
 export const SPEED_STALE_ZERO_MS = 2500;
+export const SPEED_COLD_START_REBASE_MS = 1000;
+export const SPEED_FAST_CONVERGE_RATIO = 3;
+export const SPEED_FAST_CONVERGE_MIN_DELTA_BYTES = 64 * 1024;
 
 /**
  * Sliding 2.5s time-window + continuous-time EWMA (tau ≈ 1.2s) speed estimator.
- * Holds smoothed speed across brief chunk transitions and only decays to 0
- * when no new bytes arrive for >= 2500ms, eliminating sawtooth zero flicker.
+ * - Holds smoothed speed across brief chunk transitions and only decays to 0
+ *   when no new bytes arrive for >= 2500ms, eliminating sawtooth zero flicker.
+ * - Rebases on first-byte arrival after a >1s connection/hedge idle wait so
+ *   pre-transfer TTFB latency never drags down reported throughput or ETA.
+ * - Fast-converges when failover onto a faster mirror jumps throughput >= 3x.
  */
 export function createSmoothedSpeedEstimator(options?: {
   startedAt?: number;
   windowMs?: number;
   tauMs?: number;
   staleZeroMs?: number;
+  coldStartRebaseMs?: number;
 }) {
   const windowMs = options?.windowMs ?? SPEED_WINDOW_MS;
   const tauMs = options?.tauMs ?? SPEED_EWMA_TAU_MS;
   const staleZeroMs = options?.staleZeroMs ?? SPEED_STALE_ZERO_MS;
-  const startAt = options?.startedAt ?? Date.now();
+  const coldStartRebaseMs =
+    options?.coldStartRebaseMs ?? SPEED_COLD_START_REBASE_MS;
+  let startAt = options?.startedAt ?? Date.now();
   const samples: Array<{ t: number; bytes: number }> = [{ t: startAt, bytes: 0 }];
   let lastProgressAt = startAt;
   let lastBytes = 0;
@@ -403,33 +412,73 @@ export function createSmoothedSpeedEstimator(options?: {
   let hasSpeed = false;
 
   return {
+    reset(now = Date.now(), currentBytes = 0): void {
+      const cleanBytes =
+        Number.isFinite(currentBytes) && currentBytes > 0 ? currentBytes : 0;
+      startAt = now;
+      samples.length = 0;
+      samples.push({ t: now, bytes: cleanBytes });
+      lastProgressAt = now;
+      lastBytes = cleanBytes;
+      lastUpdateAt = now;
+      ewmaSpeed = 0;
+      hasSpeed = false;
+    },
     update(loadedBytes: number, now: number): number {
       const bytes = Math.max(
         lastBytes,
         Number.isFinite(loadedBytes) && loadedBytes > 0 ? loadedBytes : 0,
       );
       if (bytes > lastBytes) {
-        const tail = samples[samples.length - 1];
-        if (tail && tail.t === now) {
-          tail.bytes = bytes;
-        } else {
+        // Rebase anchor when first bytes arrive after a long connection/hedge wait
+        // so idle pre-transfer latency is never averaged into download throughput.
+        if (lastBytes === 0 && !hasSpeed && now - startAt > coldStartRebaseMs) {
+          startAt = now;
+          samples.length = 0;
           samples.push({ t: now, bytes });
+          lastProgressAt = now;
+          lastBytes = bytes;
+          lastUpdateAt = now;
+          return 0;
         }
-        const cutoff = now - windowMs;
-        while (samples.length > 2 && samples[1].t <= cutoff) {
-          samples.shift();
-        }
-        const anchor = samples[0];
-        const spanSec = (now - anchor.t) / 1000;
-        if (spanSec >= 0.05) {
-          const windowRate = (bytes - anchor.bytes) / spanSec;
-          if (!hasSpeed) {
-            ewmaSpeed = windowRate;
-            hasSpeed = true;
+
+        const deltaBytes = bytes - lastBytes;
+        const dtMs = Math.max(1, now - lastUpdateAt);
+        const instantRate = dtMs >= 50 ? deltaBytes / (dtMs / 1000) : 0;
+        const fastMirrorJump =
+          hasSpeed &&
+          ewmaSpeed > 0 &&
+          dtMs >= 50 &&
+          deltaBytes >= SPEED_FAST_CONVERGE_MIN_DELTA_BYTES &&
+          instantRate >= Math.max(ewmaSpeed * SPEED_FAST_CONVERGE_RATIO, 256 * 1024);
+
+        if (fastMirrorJump) {
+          // Prune stale slow-mirror window samples and rapidly track the new route speed.
+          samples.length = 0;
+          samples.push({ t: lastUpdateAt, bytes: lastBytes }, { t: now, bytes });
+          ewmaSpeed = 0.75 * instantRate + 0.25 * ewmaSpeed;
+        } else {
+          const tail = samples[samples.length - 1];
+          if (tail && tail.t === now) {
+            tail.bytes = bytes;
           } else {
-            const dtMs = Math.max(1, now - lastUpdateAt);
-            const alpha = 1 - Math.exp(-dtMs / tauMs);
-            ewmaSpeed += alpha * (windowRate - ewmaSpeed);
+            samples.push({ t: now, bytes });
+          }
+          const cutoff = now - windowMs;
+          while (samples.length > 2 && samples[1].t <= cutoff) {
+            samples.shift();
+          }
+          const anchor = samples[0];
+          const spanSec = (now - anchor.t) / 1000;
+          if (spanSec >= 0.05) {
+            const windowRate = (bytes - anchor.bytes) / spanSec;
+            if (!hasSpeed) {
+              ewmaSpeed = windowRate;
+              hasSpeed = true;
+            } else {
+              const alpha = 1 - Math.exp(-dtMs / tauMs);
+              ewmaSpeed += alpha * (windowRate - ewmaSpeed);
+            }
           }
         }
         lastProgressAt = now;
@@ -561,6 +610,7 @@ export function createOffscreenDownloadExecutor(
     const speedEstimator = createSmoothedSpeedEstimator({ startedAt });
     let lastEmitAt = 0;
     let highWaterPercent = 0;
+    let hasObservedBytes = false;
 
     return (
       update: {
@@ -571,12 +621,26 @@ export function createOffscreenDownloadExecutor(
         percent?: number;
         speed?: number;
         allowReset?: boolean;
+        resetSpeed?: boolean;
       },
       force = false,
     ) => {
       const now = nowFn();
       if (!force && progressThrottleMs > 0 && now - lastEmitAt < progressThrottleMs) {
         return;
+      }
+      if (
+        update.allowReset ||
+        update.resetSpeed ||
+        (update.loaded === 0 && !hasObservedBytes)
+      ) {
+        speedEstimator.reset(now, update.loaded);
+        if (update.allowReset) {
+          hasObservedBytes = update.loaded > 0;
+        }
+      }
+      if (update.loaded > 0) {
+        hasObservedBytes = true;
       }
       const smoothedSpeed = speedEstimator.update(update.loaded, now);
       lastEmitAt = now;
@@ -962,6 +1026,7 @@ export function createOffscreenDownloadExecutor(
     signal: AbortSignal,
   ): Promise<void> => {
     const reportProgress = createProgressReporter(taskId, "downloading");
+    let sawResumed = false;
     const result = await streamResumableRouteToOpfs({
       taskId,
       routes: spec.routes,
@@ -976,6 +1041,7 @@ export function createOffscreenDownloadExecutor(
       stallTimeoutMs,
       apiOrigin: spec.apiOrigin,
       onRouteStart({ routeIndex, routeCount, total, isFreshRetry }) {
+        sawResumed = false;
         reportProgress(
           {
             status: "downloading",
@@ -988,16 +1054,22 @@ export function createOffscreenDownloadExecutor(
             total,
             percent: 0,
             allowReset: isFreshRetry || routeIndex > 0,
+            resetSpeed: true,
           },
           true,
         );
       },
       onProgress({ loaded, total, resumed }) {
+        const enteredResume = resumed && !sawResumed;
+        if (enteredResume) {
+          sawResumed = true;
+        }
         reportProgress({
           status: "downloading",
           statusText: resumed ? "断点续传下载中..." : "正在流式下载...",
           loaded,
           total,
+          ...(enteredResume ? { resetSpeed: true } : {}),
         });
       },
     });

@@ -88,6 +88,10 @@ export function isSingleVideoWork(
 
 const PLACEHOLDER_PART_TITLE_RE =
   /^(?:P\d+|第?\s*\d+\s*[集话期話]|序列\s*\d+)$/i;
+const HASHTAG_TOKEN_RE = /[#＃][^\s#＃]+/;
+const MEANINGFUL_TEXT_STRIP_RE = /[\s\p{P}\p{S}]+/gu;
+const TRAILING_SEPARATOR_NOISE_RE = /[.。…·\-_—–|/\s]+$/u;
+const MIN_PRE_HASHTAG_MEANINGFUL_CHARS = 4;
 
 /**
  * Identifies meaningless single-part / collection episode placeholders such as
@@ -103,14 +107,72 @@ export function isPlaceholderPartTitle(
 }
 
 /**
+ * Extracts a clean title / filename fallback from `media.description` when an
+ * upstream platform leaves `media.title` empty (e.g. untitled Xiaohongshu /
+ * Instagram / X posts):
+ * - Uses the first non-empty line with collapsed inline whitespace.
+ * - By default (filenames/subfolders), strips trailing `#topic` tags whenever
+ *   at least 4 meaningful characters precede the first hashtag; otherwise
+ *   keeps the caption with bare `#` markers removed.
+ * - When `preserveHashtags` is true (UI card headings), keeps the clean first
+ *   non-empty line intact.
+ */
+export function extractDescriptionTitleFallback(
+  description: string | null | undefined,
+  options?: { preserveHashtags?: boolean },
+): string {
+  const raw = typeof description === "string" ? description : "";
+  if (!raw.trim()) return "";
+  const firstLine = raw
+    .split(/\r?\n/)
+    .map((line) => line.replace(/[ \t]+/g, " ").trim())
+    .find((line) => line.length > 0);
+  if (!firstLine) return "";
+
+  if (options?.preserveHashtags) {
+    return firstLine.replace(/[\s#＃.。…]+/g, "").length > 0 ? firstLine : "";
+  }
+
+  const hashMatch = HASHTAG_TOKEN_RE.exec(firstLine);
+  if (hashMatch && typeof hashMatch.index === "number") {
+    const beforeHash = firstLine
+      .slice(0, hashMatch.index)
+      .replace(TRAILING_SEPARATOR_NOISE_RE, "")
+      .trim();
+    const meaningfulLen = Array.from(
+      beforeHash.replace(MEANINGFUL_TEXT_STRIP_RE, ""),
+    ).length;
+    if (meaningfulLen >= MIN_PRE_HASHTAG_MEANINGFUL_CHARS) {
+      return beforeHash;
+    }
+    const dehashed = firstLine
+      .replace(/[#＃]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const dehashedMeaningful = Array.from(
+      dehashed.replace(MEANINGFUL_TEXT_STRIP_RE, ""),
+    ).length;
+    return dehashedMeaningful > 0 ? dehashed : "";
+  }
+
+  const cleaned = firstLine.replace(TRAILING_SEPARATOR_NOISE_RE, "").trim();
+  const cleanedMeaningful = Array.from(
+    cleaned.replace(MEANINGFUL_TEXT_STRIP_RE, ""),
+  ).length;
+  return cleanedMeaningful > 0 ? cleaned : "";
+}
+
+/**
  * Resolves the cleanest human title for download filenames & result cards:
  * - For single-item works (or responses with `itemCount === 1`), strictly
  *   prioritizes work title (`media.title`) over raw single-part `item.title`
- *   (preventing `mmexport*.mp4` / `序列 01` / `P1` pollution).
+ *   (preventing `mmexport*.mp4` / `序列 01` / `P1` pollution), then falls back
+ *   to non-placeholder `item.title` -> `workDescription` -> `authorName` -> `fallback`.
  * - For audio-only client-session items, strips trailing container hints before
- *   falling back to work title.
+ *   falling back to description / author.
  * - For multi-item works, skips meaningless placeholder episode titles (`P1`,
- *   `第1集`, `序列 01`) in favor of `workTitle`, otherwise uses `itemTitle`.
+ *   `第1集`, `序列 01`) in favor of `workTitle` -> `workDescription`, otherwise
+ *   uses `itemTitle`.
  */
 export function resolvePreferredMediaTitle(params: {
   isSingleItem: boolean;
@@ -118,12 +180,17 @@ export function resolvePreferredMediaTitle(params: {
   isAttachment?: boolean;
   isStandaloneAudioItem?: boolean;
   workTitle?: string | null;
+  workDescription?: string | null;
+  preserveDescriptionHashtags?: boolean;
   itemTitle?: string | null;
   authorName?: string | null;
   fallback?: string | null;
 }): string {
   const workTitle = (params.workTitle ?? "").trim();
   const itemTitle = (params.itemTitle ?? "").trim();
+  const descTitle = extractDescriptionTitleFallback(params.workDescription, {
+    preserveHashtags: params.preserveDescriptionHashtags,
+  });
   const authorName = (params.authorName ?? "").trim();
   const fallback = (params.fallback ?? "").trim();
   const itemIsPlaceholder = isPlaceholderPartTitle(itemTitle);
@@ -135,6 +202,7 @@ export function resolvePreferredMediaTitle(params: {
     return (
       workTitle ||
       itemTitle.replace(/\s*\((?:M4A|WEBM)[^)]*\)$/i, "").trim() ||
+      descTitle ||
       authorName ||
       fallback
     );
@@ -145,15 +213,17 @@ export function resolvePreferredMediaTitle(params: {
         ? itemTitle
         : "") ||
       workTitle ||
+      (itemTitle && !itemIsPlaceholder ? itemTitle : "") ||
+      descTitle ||
       itemTitle ||
       authorName ||
       fallback
     );
   }
   if (itemIsPlaceholder) {
-    return workTitle || itemTitle || authorName || fallback;
+    return workTitle || descTitle || itemTitle || authorName || fallback;
   }
-  return itemTitle || workTitle || authorName || fallback;
+  return itemTitle || workTitle || descTitle || authorName || fallback;
 }
 
 /**

@@ -48,6 +48,7 @@ import {
   audioTrackRoleRank,
   buildCanonicalVariantDescriptor,
   compareCanonicalVariantDesc,
+  extractDescriptionTitleFallback,
   formatAudioLanguageBadge,
   hasMultiCollectionGroups,
   inferDirectVideoExtension,
@@ -744,6 +745,8 @@ export function formatByteProgress(loaded: number, total: number): string {
 }
 
 const MIN_STABLE_ETA_SPEED_BPS = 1024;
+const MIN_ETA_WARMUP_BYTES = 256 * 1024;
+const MIN_ETA_WARMUP_RATIO = 0.02;
 const MAX_PLAUSIBLE_ETA_SECONDS = 24 * 3600;
 const STATUS_TEXT_PERCENT_RE = /\d+(?:\.\d+)?\s*%/;
 
@@ -806,6 +809,13 @@ export function formatRemainingEta(
     loaded <= 0 ||
     loaded >= total
   ) {
+    return "";
+  }
+  const warmupBytes = Math.min(
+    MIN_ETA_WARMUP_BYTES,
+    total * MIN_ETA_WARMUP_RATIO,
+  );
+  if (loaded < warmupBytes) {
     return "";
   }
   if (
@@ -2201,6 +2211,7 @@ export function classifyMediaLayout(media: UnifiedMedia | null): MediaLayoutKind
 export function resolveWorkBaseTitle(media: UnifiedMedia): string {
   return (
     media.title?.trim() ||
+    extractDescriptionTitleFallback(media.description) ||
     media.author?.name?.trim() ||
     `${media.platform}_${media.content_id || "media"}`
   );
@@ -2211,9 +2222,10 @@ export function resolveWorkBaseTitle(media: UnifiedMedia): string {
  * - Single-video/single-item layout (`classifyMediaLayout(media) === "single"`):
  *   ALWAYS prioritizes `media.title` over single-P `item.title` (preventing raw
  *   upload filenames like `mmexport1794208831102.mp4`), falling back to
- *   `item.title` -> `author.name` -> `platform_contentId`.
+ *   non-placeholder `item.title` -> `description` summary -> `author.name` ->
+ *   `platform_contentId`.
  * - Multi-P / multi-item layout: prioritizes distinct `item.title` -> `media.title`
- *   -> `author.name` -> `platform_contentId`.
+ *   -> `description` summary -> `author.name` -> `platform_contentId`.
  */
 export function resolveItemBaseName(
   media: UnifiedMedia,
@@ -2223,6 +2235,7 @@ export function resolveItemBaseName(
     isSingleItem: classifyMediaLayout(media) === "single",
     itemCount: media.items.length,
     workTitle: media.title,
+    workDescription: media.description,
     itemTitle: item?.title,
     authorName: media.author?.name,
     fallback: `${media.platform}_${media.content_id?.trim() || "media"}`,
