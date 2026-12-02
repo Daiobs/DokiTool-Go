@@ -1,7 +1,7 @@
 /* Download-only service worker. It never caches or intercepts the application/API. */
 import { createTaskStore, HISTORY_MS } from "./task-store.js";
 import { attachmentFormat, cleanFilename } from "./media-format.js";
-import { decodedLength } from "./decoded-length.js";
+import { resolveDecodedLength } from "./decoded-length.js";
 import { readCandidate, validCandidate, reportTbvideo } from "./tbvideo.js";
 const PROTOCOL = 1;
 const BUILD = "downloads-20261124.3";
@@ -447,6 +447,9 @@ function settle(task, status, error) {
   clearTimeout(task.claimTimer);
   clearTimeout(task.responseTimer);
   task.state.status = status;
+  if (status === "completed") {
+    task.state.totalIsExact = true;
+  }
   if (task.timing) {
     task.state.timing = task.timing.finish(task.state.loaded);
     task.timing = undefined;
@@ -844,8 +847,8 @@ function createRangeScheduler(task, config) {
 function mediaHeaders(response, filename, formatMime, sourceSize) {
   if (response.status !== 200 || response.headers.has("content-range") || response.type === "opaque" || !response.body) throw new Error(`资源不是完整文件响应（HTTP ${response.status}）`);
   const format = attachmentFormat(filename, response.headers.get("content-type"), formatMime, { allowUnknownMedia: true });
-  const total = decodedLength(response, sourceSize);
-  return { ...format, total };
+  const { total, totalIsExact } = resolveDecodedLength(response, sourceSize);
+  return { ...format, total, totalIsExact };
 }
 
 async function prepare(task) {
@@ -1022,6 +1025,7 @@ async function candidateAttachment(task) {
     (loaded, total) => {
       task.state.loaded = loaded;
       task.state.total = total;
+      task.state.totalIsExact = total > 0;
       task.lastReceivedAt = Date.now();
       publish(task);
     });
@@ -1116,7 +1120,7 @@ self.addEventListener("message", event => {
             token: message.token, routes, tbvideo, tbvideoEvent: tbvideo ? request.tbvideoEvent : undefined, sourceSizes: request.sourceSizes, formatMime: request.formatMime,
             controller: new AbortController(), subscribers: new Set(),
             startedAt, publishedAt: now, revision: 0, admission: message.admission === true,
-            state: { id: request.id, transport: "browser_streaming", status: "queued", filename: cleanFilename(request.filename), url: tbvideo ? "" : routes[0], loaded: 0, total: 0, speed: 0, elapsed: 0, averageSpeed: 0,
+            state: { id: request.id, transport: "browser_streaming", status: "queued", filename: cleanFilename(request.filename), url: tbvideo ? "" : routes[0], loaded: 0, total: 0, totalIsExact: false, speed: 0, elapsed: 0, averageSpeed: 0,
               ...(tbvideo ? { tbvideoAttempted: false } : {}),
               ...(message.admission === true ? { delivery: "waiting" } : {}) },
           };

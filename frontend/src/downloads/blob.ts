@@ -2,7 +2,7 @@ import type { DownloadObserver, DownloadRequest, DownloadSnapshot } from "./type
 import { mediaCredentials, mediaUrl, networkWait, throwIfAborted } from "./file";
 import { attachmentFormat } from "../../public/downloads/media-format.js";
 import { openSource } from "./native";
-import { decodedLength } from "../../public/downloads/decoded-length.js";
+import { resolveDecodedLength } from "../../public/downloads/decoded-length.js";
 
 const IDLE_TIMEOUT_MS = 30000;
 let queue: Promise<void> = Promise.resolve();
@@ -29,7 +29,7 @@ async function acquire(signal: AbortSignal): Promise<() => void> {
 export async function downloadBlob(request: DownloadRequest, signal: AbortSignal, onUpdate: DownloadObserver): Promise<DownloadSnapshot> {
   const startedAt = request.startedAt ?? Date.now();
   let transferStartedAt: number | undefined;
-  let snapshot: DownloadSnapshot = { id: request.id, transport: "browser_blob", status: "queued", filename: request.filename, url: request.url, loaded: 0, total: 0, speed: 0, elapsed: 0, averageSpeed: 0 };
+  let snapshot: DownloadSnapshot = { id: request.id, transport: "browser_blob", status: "queued", filename: request.filename, url: request.url, loaded: 0, total: 0, totalIsExact: false, speed: 0, elapsed: 0, averageSpeed: 0 };
   const publish = (patch: Partial<DownloadSnapshot>) => {
     const now = Date.now();
     const transferElapsed = transferStartedAt === undefined ? 0 : Math.max((now - transferStartedAt) / 1000, 0.001);
@@ -56,16 +56,16 @@ export async function downloadBlob(request: DownloadRequest, signal: AbortSignal
       try {
         const url = mediaUrl(route);
         transferStartedAt = undefined;
-        publish({ status: "preparing", url, loaded: 0, total: 0, speed: 0, averageSpeed: 0, error: undefined });
+        publish({ status: "preparing", url, loaded: 0, total: 0, totalIsExact: false, speed: 0, averageSpeed: 0, error: undefined });
         response = await networkWait(fetch(url, { method: "GET", mode: "cors", credentials: mediaCredentials(url), referrerPolicy: "no-referrer", signal: controller.signal }), controller, IDLE_TIMEOUT_MS);
         throwIfAborted(signal);
         if (response.status !== 200 || response.type === "opaque" || response.headers.has("content-range") || !response.body) throw new Error(`资源不是完整文件响应（HTTP ${response.status}）`);
-        const total = decodedLength(response, request.sourceSizes?.[url]);
+        const { total, totalIsExact } = resolveDecodedLength(response, request.sourceSizes?.[url]);
         const { filename, mime: type } = attachmentFormat(request.filename, response.headers.get("content-type"), request.formatMime);
         reader = response.body.getReader();
         let loaded = 0, sampleBytes = 0, sampleTime = Date.now();
         let lastReceivedAt = 0;
-        publish({ status: "downloading", filename, total });
+        publish({ status: "downloading", filename, total, totalIsExact });
         progressTimer = setInterval(() => {
           const now = Date.now();
           const currentSpeed = (loaded - sampleBytes) / Math.max((now - sampleTime) / 1000, 0.001);
@@ -97,7 +97,7 @@ export async function downloadBlob(request: DownloadRequest, signal: AbortSignal
         chunks.length = 0;
         try { openSource(objectUrl, filename, false); }
         finally { (setTimeout(() => URL.revokeObjectURL(objectUrl), 45_000) as { unref?: () => void })?.unref?.(); }
-        publish({ status: "completed", loaded, total: total || loaded, speed: 0 });
+        publish({ status: "completed", loaded, total: total || loaded, totalIsExact: true, speed: 0 });
         return snapshot;
       } catch (error) {
         throwIfAborted(signal);

@@ -30,6 +30,14 @@ import type { TbvideoItem } from "../../services/tbvideo";
 import type { DownloadSnapshot } from "../../downloads/types";
 import type { useVideoStore } from "../../stores/video";
 import type { VideoSelection } from "../useVideoSelection";
+import {
+  createLocalizedMessage,
+  formatDownloadText,
+  formatSavePathLabel,
+  type DownloadMessageKey,
+  type LocalizedMessage,
+  type SavePathKey,
+} from "../../utils/downloadI18n";
 
 export const MAX_ARCHIVE_BYTES = 500 * 1024 * 1024;
 
@@ -37,6 +45,8 @@ export interface UseMediaDownloadOptions {
   videoStore: ReturnType<typeof useVideoStore>;
   showToast: (message: string, type?: ToastType, duration?: number) => unknown;
   selection: VideoSelection;
+  locale?: { readonly value: string };
+  onRetryingFailedChange?: (retrying: boolean) => void;
   onRequireExtension?: () => unknown;
   resolveItem: (
     item: MediaItem,
@@ -94,13 +104,32 @@ export type SegmentArchiveModule = typeof import("../../utils/segmentDownload");
 export type ArchiveBuilder = (
   signal: AbortSignal,
   progress: (done: number, total: number) => void,
-  setStatus: (statusText: string, status?: "preparing" | "downloading") => void,
+  setStatus: (
+    statusText: string,
+    status?: "preparing" | "downloading",
+    statusMessage?: LocalizedMessage,
+  ) => void,
   segmentMod: SegmentArchiveModule,
 ) => Promise<ArchiveEntry[]>;
 
 export type StreamingLoader = () => Promise<
   typeof import("../../downloads/streaming")
 >;
+
+export const deliveryStatusMessageKey: Record<
+  DownloadSnapshot["status"],
+  DownloadMessageKey
+> = {
+  queued: "status_queued",
+  preparing: "status_preparing",
+  downloading: "status_downloading",
+  completed: "status_completed_browser_confirm",
+  failed: "status_failed",
+  cancelled: "status_cancelled",
+  "handed-off": "status_handed_off",
+  interrupted: "status_interrupted",
+  manual: "status_manual",
+};
 
 export const deliveryStatusText: Record<DownloadSnapshot["status"], string> = {
   queued: "排队中...",
@@ -113,6 +142,13 @@ export const deliveryStatusText: Record<DownloadSnapshot["status"], string> = {
   interrupted: "下载连接已中断",
   manual: "打开源链接",
 };
+
+export function formatDeliveryStatusText(
+  status: DownloadSnapshot["status"],
+  locale?: string,
+): string {
+  return formatDownloadText(deliveryStatusMessageKey[status], locale);
+}
 
 export function triggerBrowserDownload(
   url: string,
@@ -204,21 +240,29 @@ export function canAttemptDirectAttachment(rawUrl: string): boolean {
   return canAttemptSignedDirectAttachment(rawUrl);
 }
 
-export function formatYouTubeSavePathLabel(mode?: string): string | undefined {
+export function resolveYouTubeSavePathKey(mode?: string): SavePathKey | undefined {
   switch (mode) {
     case "opfs":
-      return "保存路径：默认下载目录（OPFS 流式写盘）";
+      return "opfs";
     case "stream_picker":
-      return "保存路径：保存对话框流式写盘";
+      return "stream_picker";
     case "memory_buffer":
-      return "保存路径：内存合成后浏览器下载";
+      return "memory_buffer";
     case "gm_download":
-      return "保存路径：助手直接下载";
+      return "gm_download";
     case "browser_native":
-      return "保存路径：默认下载目录（浏览器附件直下）";
+      return "browser_native";
     default:
       return undefined;
   }
+}
+
+export function formatYouTubeSavePathLabel(
+  mode?: string,
+  locale?: string,
+): string | undefined {
+  const key = resolveYouTubeSavePathKey(mode);
+  return key ? formatSavePathLabel(key, locale) : undefined;
 }
 
 export const freeze = <T>(value: T): T => JSON.parse(JSON.stringify(value));
@@ -293,6 +337,7 @@ export function createTransferMonitor(
   videoStore: ReturnType<typeof useVideoStore>,
   taskFor: (id: number) => DownloadTask | undefined,
   ownsTask: (id: number, controller: AbortController) => boolean,
+  getLocale: () => string = () => "zh-CN",
 ) {
   return function monitorTransfer(
     id: number,
@@ -311,6 +356,9 @@ export function createTransferMonitor(
       const elapsed = Math.max(0, (now - startedAt) / 1000);
       const sampleElapsed = Math.max(0.001, (now - sampleTime) / 1000);
       const task = taskFor(id);
+      const waitingKey = received
+        ? "status_waiting_data"
+        : "status_waiting_server";
       videoStore.updateDownload(id, {
         elapsed,
         speed:
@@ -325,7 +373,10 @@ export function createTransferMonitor(
         bytes &&
         task?.status === "downloading" &&
         now - lastReceivedAt >= 3000
-          ? { statusText: received ? "等待数据..." : "等待服务器响应..." }
+          ? {
+              statusText: formatDownloadText(waitingKey, getLocale()),
+              statusMessage: createLocalizedMessage(waitingKey),
+            }
           : {}),
       });
       sampleBytes = received;
@@ -452,8 +503,11 @@ export function createSnapshotHelpers(deps: {
   selection: VideoSelection;
   resolveItem: UseMediaDownloadOptions["resolveItem"];
   apiContext: { apiOrigin: string };
+  getLocale?: () => string;
 }) {
   const { videoStore, selection, resolveItem, apiContext } = deps;
+  const t = (key: DownloadMessageKey, params?: Record<string, string | number>) =>
+    formatDownloadText(key, deps.getLocale?.() ?? "zh-CN", params);
 
   const snapshotItem = (
     item: MediaItem,
@@ -574,7 +628,7 @@ export function createSnapshotHelpers(deps: {
     if (variant.delivery.kind !== "pair")
       return {
         kind: "invalid",
-        message: "所选实况版本不再包含配对资源，请重新选择",
+        message: t("err_pair_missing_resources"),
       };
     const resource = variant.delivery.resources.find(
       (candidate) =>
@@ -582,7 +636,7 @@ export function createSnapshotHelpers(deps: {
         candidate.role === snapshot.resource!.role,
     );
     if (!resource)
-      return { kind: "invalid", message: "所选实况资源不存在，请重新选择" };
+      return { kind: "invalid", message: t("err_pair_resource_not_found") };
     return getDownloadTarget(
       {
         id: item.id,
@@ -636,7 +690,7 @@ export function createSnapshotHelpers(deps: {
     const resetDeadline = () => {
       clearTimeout(timeout);
       timeout = setTimeout(
-        () => deadline.abort(new Error("解析准备超过 30 秒，请重试")),
+        () => deadline.abort(new Error(t("err_refresh_timeout"))),
         30000,
       );
     };
@@ -668,7 +722,7 @@ export function createSnapshotHelpers(deps: {
       );
       checkAbort(signal);
       if (item.id !== snapshot.item.id || item.type !== snapshot.item.type)
-        throw new Error("刷新响应与原作品不一致，请重新解析并选择");
+        throw new Error(t("err_refresh_work_mismatch"));
       return item;
     } catch (error) {
       if (deadline.signal.aborted && !signal.aborted)
@@ -696,7 +750,7 @@ export function createSnapshotHelpers(deps: {
       target.kind === "needs_refresh"
     ) {
       if (refresh && !refreshable(snapshot))
-        throw new Error("原任务缺少可核对的刷新入口，请重新解析并选择");
+        throw new Error(t("err_refresh_missing_entry"));
       item = await refreshSnapshotItem(
         snapshot,
         signal,
@@ -705,7 +759,7 @@ export function createSnapshotHelpers(deps: {
       );
       target = snapshotTarget(snapshot, item);
       if (refresh && target.kind !== "file" && "variant" in target)
-        throw new Error("原版本不再是完整文件，请重新选择");
+        throw new Error(t("err_refresh_not_complete_file"));
     }
     if (!("variant" in target)) throw new Error(target.message);
     return { item, target };

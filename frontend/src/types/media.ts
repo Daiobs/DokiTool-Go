@@ -1,4 +1,5 @@
 import type { DeliveryStatus, DownloadSnapshot, DownloadTransport } from "../downloads/types";
+import type { LocalizedMessage, SavePathKey } from "../utils/downloadI18n";
 
 export interface Source {
   id?: string;
@@ -260,6 +261,8 @@ export interface DownloadTask {
   percent: number;
   loaded: number;
   total: number;
+  /** Whether `total` is an exact verified byte size rather than a bitrate/metadata estimate. */
+  totalIsExact?: boolean;
   speed: number;
   /** Seconds from the beginning of this attempt, including preparation/waiting. */
   elapsed?: number;
@@ -280,19 +283,27 @@ export interface DownloadTask {
   nativeAvailable?: boolean;
   /** In-memory capability: refresh the owned, pinned complete-file task once. */
   refreshAvailable?: boolean;
+  /** Explicit retryability override (false hides misleading retry actions). */
+  canRetry?: boolean;
   /** Reason displayed on the card when in-browser muxing falls back to separate track downloads. */
   fallbackReason?: string | null;
+  fallbackMessage?: LocalizedMessage | null;
   /** Non-blocking warning when another browser extension overwrote the saved filename. */
   filenameWarning?: string | null;
   /** Actual save path identifier and human-readable label displayed on the task card. */
   savePath?: string;
+  savePathKey?: SavePathKey;
   savePathLabel?: string;
-  /** Associated Chrome extension task ID for bridge-delegated tasks. */
+  /** Associated Chrome extension task ID and current phase for bridge-delegated tasks. */
   extTaskId?: string;
+  extPhase?: "queued" | "downloading" | "muxing" | "saving" | "completed" | "failed" | "cancelled";
+  extErrorCode?: string;
   /** Whether the completed extension download can open its folder in the OS file manager. */
   canOpenFolder?: boolean;
   error: string | null;
+  errorMessage?: LocalizedMessage | null;
   statusText: string;
+  statusMessage?: LocalizedMessage | null;
   show: boolean;
   abortController: AbortController | null;
   [key: string]: unknown;

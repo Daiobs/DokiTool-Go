@@ -37,7 +37,7 @@ Use this skill whenever an AI agent or automation script needs to inspect suppor
 1. Start with `dokitool_inspect_media` (or CLI `inspect`) instead of raw `parse` to get caption/description, publish time, duration, stats, subtitle availability, and `asr_audio_candidate` without raw signed CDN URLs or 500-item context bloat.
 2. If subtitles exist, call `dokitool_extract_subtitles` with `format="timestamped"` (and `start_sec`/`end_sec` or `offset_chars`/`max_chars` for long videos) so every claim has `[MM:SS]` timestamp provenance.
 3. For 2–10 links, call `dokitool_triage_urls` (or CLI `triage`, exit codes `0`=all ok, `4`=partial, `1`=all failed, `3`=auth error) for a deduplicated comparison table with per-URL failure isolation and HTTP `401` queue cancellation (in-flight requests up to `max_workers` may finish before failing closed).
-4. Only invoke `dokitool_download_media` when opt-in write mode is explicitly enabled and a local file (e.g., an `actionable_via_download_tool=true` `asr_audio_candidate` using its `download_args`, or a requested video variant) is actually needed.
+4. Only invoke `dokitool_download_media` or `dokitool_build_bundle` when opt-in write mode is explicitly enabled and local files (e.g., an `actionable_via_download_tool=true` `asr_audio_candidate` using its `download_args`, a requested video variant, or a sanitized single-parse multimodal raw-material bundle) are actually needed. Keep `extract_keyframes`, `prepare_asr_audio`, and `mux_with_ffmpeg` omitted/`false` unless the MCP server was explicitly started with `--allow-ffmpeg`.
 
 ## CLI Quick Reference
 
@@ -121,7 +121,7 @@ Exposes ONLY `dokitool_list_platforms`, `dokitool_inspect_media`, `dokitool_pars
 
 ### Explicit Opt-In Write Mode (Optional)
 
-Adds `dokitool_download_media`, strictly jailed to `--output-dir` (add `"--allow-ffmpeg"` only if local `ffmpeg` muxing is explicitly needed):
+Adds `dokitool_download_media` and `dokitool_build_bundle`, strictly jailed to `--output-dir` (add `"--allow-ffmpeg"` only if local `ffmpeg`/`ffprobe` muxing, scene-cut keyframes, or 16 kHz ASR WAV export is explicitly needed):
 
 ```json
 {

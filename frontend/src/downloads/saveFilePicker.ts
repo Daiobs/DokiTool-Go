@@ -240,6 +240,7 @@ export async function streamRoutesToFileHandle(params: {
   onProgress?: (progress: {
     loaded: number;
     total: number;
+    totalIsExact: boolean;
     percent: number;
   }) => void;
 }): Promise<{ loaded: number; total: number }> {
@@ -369,6 +370,10 @@ export async function streamRoutesToFileHandle(params: {
       contentLength > 0
         ? contentLength
         : 0;
+    const totalIsExact =
+      total > 0 &&
+      (contentEncoding === "identity" ||
+        (!contentEncoding && response.type !== "cors"));
     const writable = await params.handle.createWritable();
     let loaded = 0;
     let closed = false;
@@ -400,7 +405,7 @@ export async function streamRoutesToFileHandle(params: {
           loaded += value.byteLength;
           const percent =
             total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0;
-          params.onProgress?.({ loaded, total, percent });
+          params.onProgress?.({ loaded, total, totalIsExact, percent });
         }
       }
       params.signal?.throwIfAborted();
@@ -411,7 +416,12 @@ export async function streamRoutesToFileHandle(params: {
       }
       await writable.close();
       closed = true;
-      params.onProgress?.({ loaded, total: total || loaded, percent: 100 });
+      params.onProgress?.({
+        loaded,
+        total: total || loaded,
+        totalIsExact: true,
+        percent: 100,
+      });
       return { loaded, total: total || loaded };
     } catch (err) {
       try {

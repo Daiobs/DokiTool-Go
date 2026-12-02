@@ -374,6 +374,7 @@ export type SidePanelToBackgroundRequest =
     }
   | EnqueueMultiPartItemsRequest
   | { type: "CANCEL_TASK"; taskId: string }
+  | { type: "CANCEL_ALL_ACTIVE_TASKS" }
   | { type: "RETRY_TASK"; taskId: string }
   | { type: "CLEAR_FINISHED_TASKS" }
   | {
@@ -407,6 +408,7 @@ export interface SidePanelResponseMap {
     tasks: ExtensionDownloadTask[];
   };
   CANCEL_TASK: { taskId: string; cancelled: boolean };
+  CANCEL_ALL_ACTIVE_TASKS: { cancelledTaskIds: string[]; cancelledCount: number };
   RETRY_TASK: { task: ExtensionDownloadTask };
   CLEAR_FINISHED_TASKS: { remainingCount: number };
   OPEN_DOWNLOAD_FOLDER: { opened: boolean };
@@ -672,6 +674,7 @@ export interface WebExtTaskStatusData {
   progress: number;
   loadedBytes: number;
   totalBytes: number;
+  totalIsExact?: boolean;
   speedBytesPerSec: number;
   filename: string;
   canOpenFolder?: boolean;
@@ -715,6 +718,7 @@ const SIDEPANEL_REQUEST_TYPES = new Set<SidePanelToBackgroundRequest["type"]>([
   "ENQUEUE_BATCH_URLS",
   "ENQUEUE_MULTIPART_ITEMS",
   "CANCEL_TASK",
+  "CANCEL_ALL_ACTIVE_TASKS",
   "RETRY_TASK",
   "CLEAR_FINISHED_TASKS",
   "OPEN_DOWNLOAD_FOLDER",

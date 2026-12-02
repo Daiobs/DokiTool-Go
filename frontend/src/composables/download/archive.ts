@@ -23,6 +23,12 @@ import {
 } from "../../utils/mediaContract";
 import type { HlsSegment } from "../../utils/segmentDownload";
 import { buildArchiveFilename } from "../../utils/videoFilename";
+import {
+  createLocalizedMessage,
+  formatDownloadText,
+  localizeDownloadError,
+  type DownloadMessageKey,
+} from "../../utils/downloadI18n";
 import type { useVideoStore } from "../../stores/video";
 import type { VideoSelection } from "../useVideoSelection";
 import {
@@ -59,6 +65,7 @@ export function archiveFilenameFor(
 export function createArchiveController(deps: {
   videoStore: ReturnType<typeof useVideoStore>;
   showToast: (message: string, type?: ToastType, duration?: number) => unknown;
+  getLocale?: () => string;
   apiContext: { apiOrigin: string };
   archiveRetries: Map<number, () => Promise<void>>;
   ownsTask: (id: number, controller: AbortController) => boolean;
@@ -98,6 +105,12 @@ export function createArchiveController(deps: {
     resolvedTarget,
   } = deps;
 
+  const getLocale = () => deps.getLocale?.() ?? "zh-CN";
+  const t = (
+    key: DownloadMessageKey,
+    params?: Record<string, string | number>,
+  ) => formatDownloadText(key, getLocale(), params);
+
   async function runArchive(
     filename: string,
     build: ArchiveBuilder,
@@ -108,16 +121,19 @@ export function createArchiveController(deps: {
       videoStore.addDownload({
         filename,
         status: "preparing",
-        statusText: "准备中...",
+        statusText: t("status_preparing_generic"),
+        statusMessage: createLocalizedMessage("status_preparing_generic"),
       });
     const controller = new AbortController();
     archiveRetries.set(id, () => runArchive(filename, build, id));
     videoStore.updateDownload(id, {
       abortController: controller,
       status: "preparing",
-      statusText: "准备打包...",
+      statusText: t("status_archive_preparing"),
+      statusMessage: createLocalizedMessage("status_archive_preparing"),
       percent: 0,
       error: null,
+      errorMessage: null,
       progressKind: "archive",
       nativeAvailable: false,
       elapsed: 0,
@@ -129,13 +145,15 @@ export function createArchiveController(deps: {
     try {
       videoStore.updateDownload(id, {
         status: "queued",
-        statusText: "等待分片或打包任务...",
+        statusText: t("status_archive_waiting"),
+        statusMessage: createLocalizedMessage("status_archive_waiting"),
       });
       release = await acquireBufferedSlot(controller.signal);
       checkAbort(controller.signal);
       videoStore.updateDownload(id, {
         status: "preparing",
-        statusText: "准备打包...",
+        statusText: t("status_archive_preparing"),
+        statusMessage: createLocalizedMessage("status_archive_preparing"),
       });
       const [{ default: JSZip }, segmentMod] = await abortable(
         Promise.all([import("jszip"), import("../../utils/segmentDownload")]),
@@ -145,7 +163,8 @@ export function createArchiveController(deps: {
       if (!ownsTask(id, controller)) return;
       videoStore.updateDownload(id, {
         status: "downloading",
-        statusText: "正在打包...",
+        statusText: t("status_archive_packing"),
+        statusMessage: createLocalizedMessage("status_archive_packing"),
       });
       const entries = await build(
         controller.signal,
@@ -154,22 +173,27 @@ export function createArchiveController(deps: {
           if (!ownsTask(id, controller)) return;
           videoStore.updateDownload(id, {
             percent: Math.round((done / total) * 85),
-            statusText: `打包 ${done}/${total}...`,
+            statusText: t("status_archive_progress", { done, total }),
+            statusMessage: createLocalizedMessage("status_archive_progress", {
+              done,
+              total,
+            }),
           });
         },
-        (statusText, status) => {
+        (statusText, status, statusMessage) => {
           if (ownsTask(id, controller)) {
-            videoStore.updateDownload(
-              id,
-              status ? { status, statusText } : { statusText },
-            );
+            videoStore.updateDownload(id, {
+              ...(status ? { status } : {}),
+              statusText,
+              statusMessage: statusMessage ?? null,
+            });
           }
         },
         segmentMod,
       );
       checkAbort(controller.signal);
       if (!ownsTask(id, controller)) return;
-      if (!entries.length) throw new Error("没有可打包的资源");
+      if (!entries.length) throw new Error(t("err_archive_empty"));
       const zip = new JSZip();
       const entryCount = entries.length;
       while (entries.length) {
@@ -190,7 +214,8 @@ export function createArchiveController(deps: {
           if (!ownsTask(id, controller)) return;
           videoStore.updateDownload(id, {
             percent: 85 + Math.round(metadata.percent * 0.14),
-            statusText: "生成压缩包...",
+            statusText: t("status_archive_generating"),
+            statusMessage: createLocalizedMessage("status_archive_generating"),
           });
         },
       );
@@ -206,12 +231,13 @@ export function createArchiveController(deps: {
       monitor.finish();
       videoStore.updateDownload(id, {
         status: "completed",
-        statusText: "已完成",
+        statusText: t("status_completed_short"),
+        statusMessage: createLocalizedMessage("status_completed_short"),
         percent: 100,
         abortController: null,
       });
       archiveRetries.delete(id);
-      showToast(`已打包 ${entryCount} 个文件`);
+      showToast(t("toast_archive_done", { count: entryCount }));
     } catch (error) {
       if (
         videoStore.downloads.find((task) => task.id === id)?.abortController !==
@@ -225,19 +251,28 @@ export function createArchiveController(deps: {
       ) {
         videoStore.updateDownload(id, {
           status: "cancelled",
-          statusText: "已取消",
+          statusText: t("status_cancelled"),
+          statusMessage: createLocalizedMessage("status_cancelled"),
           abortController: null,
         });
         return;
       }
-      const message = error instanceof Error ? error.message : "打包失败";
+      const rawMessage =
+        error instanceof Error && error.message ? error.message : "";
+      const localizedReason = rawMessage
+        ? localizeDownloadError(rawMessage, undefined, getLocale())
+        : t("status_archive_failed");
       videoStore.updateDownload(id, {
         status: "failed",
-        statusText: "打包失败",
-        error: message,
+        statusText: t("status_archive_failed"),
+        statusMessage: createLocalizedMessage("status_archive_failed"),
+        error: localizedReason,
+        errorMessage: rawMessage
+          ? null
+          : createLocalizedMessage("status_archive_failed"),
         abortController: null,
       });
-      showToast("打包失败：" + message, "error");
+      showToast(t("toast_archive_failed", { reason: localizedReason }), "error");
     } finally {
       release?.();
       monitor.finish();
@@ -264,7 +299,11 @@ export function createArchiveController(deps: {
         maxArchiveBytes: MAX_ARCHIVE_BYTES,
       });
       if (!precheck.eligible && precheck.reason !== "size_limit_exceeded") {
-        const msg = formatWebZipBlockedMessage(precheck.reason, undefined, "toast");
+        const msg = formatWebZipBlockedMessage(
+          precheck.reason,
+          getLocale(),
+          "toast",
+        );
         if (msg) showToast(msg, "warning", 5000);
         return;
       }
@@ -284,20 +323,28 @@ export function createArchiveController(deps: {
           const snapshot = taskSnapshots[index];
           const preTarget = snapshotTarget(snapshot, snapshot.item);
           if (preTarget.kind === "needs_resolve") {
+            const msg = createLocalizedMessage("status_archive_resolving_item", {
+              index: index + 1,
+              total: taskSnapshots.length,
+            });
             setStatus(
-              `解析分集 ${index + 1}/${taskSnapshots.length}...`,
+              t(msg.key, msg.params),
               "preparing",
+              msg,
             );
           }
           const { item, target } = await resolvedTarget(
             snapshot,
             signal,
             false,
-            (sec) =>
-              setStatus(
-                `请求受限，等待 ${sec} 秒后重试（${index + 1}/${taskSnapshots.length}）...`,
-                "preparing",
-              ),
+            (sec) => {
+              const msg = createLocalizedMessage("status_rate_limit_wait_item", {
+                sec,
+                index: index + 1,
+                total: taskSnapshots.length,
+              });
+              setStatus(t(msg.key, msg.params), "preparing", msg);
+            },
           );
           taskSnapshots[index] = preparedSnapshot(snapshot, item, target);
           const targetCheck = evaluateSingleTargetForWebZip(
@@ -307,21 +354,22 @@ export function createArchiveController(deps: {
           );
           if (!targetCheck.ok) {
             if (targetCheck.reason === "cors_or_referer_blocked") {
-              throw new Error(
-                "受浏览器 CORS 或防盗链限制，无法在网页端打包 ZIP，请使用 DokiTool Chrome 官方扩展批量下载",
-              );
+              throw new Error(t("err_archive_cors"));
             }
-            throw new Error(
-              "该分集当前不支持网页打包 ZIP，请刷新条目或使用官方 Chrome 扩展下载",
-            );
+            throw new Error(t("err_archive_unsupported"));
           }
           if (archiveBytes + targetCheck.knownBytes > MAX_ARCHIVE_BYTES) {
-            throw new Error(segmentMod.ARCHIVE_LIMIT_ERROR);
+            throw new Error(t("err_archive_limit"));
           }
-          setStatus(
-            `打包 ${index}/${taskSnapshots.length}（获取第 ${index + 1} 项）...`,
-            "downloading",
+          const fetchMsg = createLocalizedMessage(
+            "status_archive_fetching_item",
+            {
+              done: index,
+              total: taskSnapshots.length,
+              index: index + 1,
+            },
           );
+          setStatus(t(fetchMsg.key, fetchMsg.params), "downloading", fetchMsg);
           const base = `${String(index + 1).padStart(3, "0")}_${filenameFor(snapshot, "bin").replace(/\.bin$/, "")}`;
           const collected = await segmentMod.collectArchiveTargetEntries({
             itemId: snapshot.item.id,
@@ -355,6 +403,7 @@ export function createArchiveController(deps: {
       progressKind: "segments",
       nativeAvailable: false,
       error: null,
+      errorMessage: null,
       speed: 0,
       averageSpeed: 0,
       elapsed: 0,
@@ -369,13 +418,15 @@ export function createArchiveController(deps: {
     try {
       videoStore.updateDownload(downloadId, {
         status: "queued",
-        statusText: "等待分片或打包任务...",
+        statusText: t("status_archive_waiting"),
+        statusMessage: createLocalizedMessage("status_archive_waiting"),
       });
       release = await acquireBufferedSlot(abortController.signal);
       checkAbort(abortController.signal);
       videoStore.updateDownload(downloadId, {
         status: "downloading",
-        statusText: "下载分片中...",
+        statusText: t("status_segments_downloading"),
+        statusMessage: createLocalizedMessage("status_segments_downloading"),
         percent: 0,
         loaded: 0,
         total: 0,
@@ -385,20 +436,28 @@ export function createArchiveController(deps: {
       const ok = await mergeAndDownload(segments, {
         signal: abortController.signal,
         filename,
-        onProgress: (p) =>
+        onProgress: (p) => {
+          const msg = createLocalizedMessage("status_segments_progress", {
+            segment: p.segment,
+            total: p.segmentCount,
+            percent: p.percent,
+          });
           videoStore.updateDownload(downloadId, {
             loaded: p.loaded,
             total: p.total,
             percent: p.percent,
-            statusText: `下载分片 ${p.segment}/${p.segmentCount}（${p.percent}%）`,
-          }),
+            statusText: t(msg.key, msg.params),
+            statusMessage: msg,
+          });
+        },
       });
-      if (!ok) throw new Error("没有可用的分片");
+      if (!ok) throw new Error(t("err_segments_empty"));
       if (!ownsTask(downloadId, abortController)) return;
       monitor.finish();
       videoStore.updateDownload(downloadId, {
         status: "completed",
-        statusText: "已完成",
+        statusText: t("status_completed_short"),
+        statusMessage: createLocalizedMessage("status_completed_short"),
         percent: 100,
         loaded: 0,
         total: 0,
@@ -413,19 +472,28 @@ export function createArchiveController(deps: {
       ) {
         videoStore.updateDownload(downloadId, {
           status: "cancelled",
-          statusText: "已取消",
+          statusText: t("status_cancelled"),
+          statusMessage: createLocalizedMessage("status_cancelled"),
           abortController: null,
         });
         return;
       }
-      const message = error instanceof Error ? error.message : "下载失败";
+      const rawMessage =
+        error instanceof Error && error.message ? error.message : "";
+      const localizedReason = rawMessage
+        ? localizeDownloadError(rawMessage, undefined, getLocale())
+        : t("status_failed");
       videoStore.updateDownload(downloadId, {
         status: "failed",
-        statusText: "下载失败",
-        error: message,
+        statusText: t("status_failed"),
+        statusMessage: createLocalizedMessage("status_failed"),
+        error: localizedReason,
+        errorMessage: rawMessage
+          ? null
+          : createLocalizedMessage("status_failed"),
         abortController: null,
       });
-      showToast("分片下载失败：" + message, "error");
+      showToast(t("toast_segments_failed", { reason: localizedReason }), "error");
     } finally {
       release?.();
       monitor.finish();
@@ -442,6 +510,7 @@ export function createArchiveController(deps: {
 export function createPublicDownloadActions(deps: {
   videoStore: ReturnType<typeof useVideoStore>;
   showToast: (message: string, type?: ToastType, duration?: number) => unknown;
+  getLocale?: () => string;
   selection: VideoSelection;
   apiContext: { apiOrigin: string };
   snapshotItem: (item: MediaItem, choice?: MediaSelection | null) => ItemSnapshot;
@@ -472,6 +541,12 @@ export function createPublicDownloadActions(deps: {
     enqueueItem,
     archiveItems,
   } = deps;
+
+  const getLocale = () => deps.getLocale?.() ?? "zh-CN";
+  const t = (
+    key: DownloadMessageKey,
+    params?: Record<string, string | number>,
+  ) => formatDownloadText(key, getLocale(), params);
 
   const activeZipPreflights = new Set<string>();
 
@@ -506,7 +581,11 @@ export function createPublicDownloadActions(deps: {
     decision: WebZipCapabilityDecision,
   ): Promise<void> {
     if (!decision.canOfferExtensionFallback) {
-      const msg = formatWebZipBlockedMessage(decision.reason, undefined, "toast");
+      const msg = formatWebZipBlockedMessage(
+        decision.reason,
+        getLocale(),
+        "toast",
+      );
       if (msg) showToast(msg, "warning", 5000);
       return;
     }
@@ -515,7 +594,7 @@ export function createPublicDownloadActions(deps: {
       : false;
     if (extConnected) {
       showToast(
-        formatWebZipBlockedMessage(decision.reason, undefined, "ext_handoff"),
+        formatWebZipBlockedMessage(decision.reason, getLocale(), "ext_handoff"),
         "info",
         4000,
       );
@@ -525,7 +604,7 @@ export function createPublicDownloadActions(deps: {
       return;
     }
     showToast(
-      formatWebZipBlockedMessage(decision.reason, undefined, "toast"),
+      formatWebZipBlockedMessage(decision.reason, getLocale(), "toast"),
       "warning",
       5000,
     );
@@ -555,7 +634,7 @@ export function createPublicDownloadActions(deps: {
 
   async function downloadVideosAsZip(items: MediaItem[], zipName?: string) {
     if (!items.length) {
-      showToast("没有可下载的条目", "warning");
+      showToast(t("toast_no_downloadable_items"), "warning");
       return;
     }
     const snapshots = items.map((item) => snapshotItem(item));
@@ -641,7 +720,9 @@ export function createPublicDownloadActions(deps: {
         : undefined;
     if (!readyVariant(variant) || variant.delivery.kind !== "pair") {
       showToast(
-        choice ? "所选实况版本已不可用，请重新选择" : "请先选择实况版本",
+        choice
+          ? t("toast_live_version_unavailable")
+          : t("toast_live_select_first"),
         "warning",
       );
       return;
@@ -696,7 +777,7 @@ export function createPublicDownloadActions(deps: {
       ),
     );
     if (!snapshots.length) {
-      showToast("没有可下载的条目", "warning");
+      showToast(t("toast_no_downloadable_items"), "warning");
       return;
     }
     if (snapshots.length === 1 && snapshots[0].item.type !== "live_photo") {

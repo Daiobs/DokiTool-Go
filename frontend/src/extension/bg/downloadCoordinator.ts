@@ -18,6 +18,7 @@ import {
   type PrepareSpecForDispatchResult,
 } from "./specRefresher";
 import {
+  ACTIVE_TASK_STATUSES,
   FINISHED_TASK_STATUSES,
   sanitizeRelativeDownloadPath,
   type ChromeBackgroundApi,
@@ -754,7 +755,9 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
     taskId: string,
   ): Promise<{ taskId: string; cancelled: boolean }> => {
     const task = tasks.get(taskId);
-    if (!task) return { taskId, cancelled: false };
+    if (!task || FINISHED_TASK_STATUSES.has(task.status)) {
+      return { taskId, cancelled: false };
+    }
     for (let i = pendingSpecQueue.length - 1; i >= 0; i--) {
       if (pendingSpecQueue[i].taskId === taskId) {
         pendingSpecQueue.splice(i, 1);
@@ -793,12 +796,95 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
     }
 
     updateBadge(countActiveTasks() === 0 ? "clear" : undefined);
-    await onTaskHistoryChange?.({ immediate: true });
+    try {
+      await onTaskHistoryChange?.({ immediate: true });
+    } catch {
+      // Non-critical history persistence failure must never block cancel broadcast or cleanup
+    }
     await broadcastTasksUpdated();
     releaseSpecDispatchSlot(taskId);
     scheduleOffscreenIdleCloseIfIdle();
     notifyIfCompletelyIdle();
     return { taskId, cancelled: true };
+  };
+
+  const cancelAllActiveTasks = async (): Promise<{
+    cancelledTaskIds: string[];
+    cancelledCount: number;
+  }> => {
+    const activeEntries: Array<[string, ExtensionDownloadTask]> = [];
+    for (const [taskId, task] of tasks.entries()) {
+      if (ACTIVE_TASK_STATUSES.has(task.status)) {
+        activeEntries.push([taskId, task]);
+      }
+    }
+    if (activeEntries.length === 0) {
+      return { cancelledTaskIds: [], cancelledCount: 0 };
+    }
+
+    const cancelledIdSet = new Set(activeEntries.map(([taskId]) => taskId));
+    for (let i = pendingSpecQueue.length - 1; i >= 0; i--) {
+      if (cancelledIdSet.has(pendingSpecQueue[i].taskId)) {
+        pendingSpecQueue.splice(i, 1);
+      }
+    }
+
+    const nowTs = nowFn();
+    const offscreenOpen = offscreenLifecycle.isOffscreenDocumentOpen();
+    const cancelledTaskIds: string[] = [];
+
+    // Synchronously transition every active task to "cancelled" BEFORE any await
+    // so queued batch/multi-P workers never wake up and dispatch cancelled siblings.
+    for (const [taskId, task] of activeEntries) {
+      parseAbortControllers.get(taskId)?.abort();
+      parseAbortControllers.delete(taskId);
+
+      tasks.set(taskId, {
+        ...task,
+        status: "cancelled",
+        statusText: "已取消",
+        speed: 0,
+        error: undefined,
+        updatedAt: nowTs,
+      });
+      cancelledTaskIds.push(taskId);
+
+      if (typeof task.chromeDownloadId === "number") {
+        const pendingRec = pendingBlobDownloads.get(task.chromeDownloadId);
+        if (pendingRec && !pendingRec.blobUrl) {
+          pendingBlobDownloads.delete(task.chromeDownloadId);
+        }
+        cleanupAuthoritativeFilenameByDownloadId(
+          task.chromeDownloadId,
+          pendingRec?.downloadUrl || pendingRec?.blobUrl,
+        );
+        if (chromeApi.downloads?.cancel) {
+          void chromeApi.downloads.cancel(task.chromeDownloadId).catch(() => {});
+        }
+      }
+      if (offscreenOpen) {
+        void sendToOffscreen(
+          { type: "OFFSCREEN_CANCEL_TASK", taskId },
+          { skipEnsure: true },
+        ).catch(() => {});
+      }
+      activeSpecDispatches.delete(taskId);
+    }
+
+    updateBadge(countActiveTasks() === 0 ? "clear" : undefined);
+    try {
+      await onTaskHistoryChange?.({ immediate: true });
+    } catch {
+      // Non-critical history persistence failure must never block cancel broadcast or cleanup
+    }
+    await broadcastTasksUpdated();
+    pumpSpecDispatchQueue();
+    scheduleOffscreenIdleCloseIfIdle();
+    notifyIfCompletelyIdle();
+    return {
+      cancelledTaskIds,
+      cancelledCount: cancelledTaskIds.length,
+    };
   };
 
   const handleOffscreenMessage = async (
@@ -922,6 +1008,7 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
     scheduleSpecDispatch,
     enqueueDownloadItems,
     cancelTaskById,
+    cancelAllActiveTasks,
     handleHandoffBlobDownload,
     handleOffscreenMessage,
     onChromeDownloadChanged,

@@ -15,11 +15,13 @@ const props = defineProps<{
   tasks: ExtensionDownloadTask[];
   expanded: boolean;
   retryingAllFailed?: boolean;
+  cancellingAllActive?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: "update:expanded", val: boolean): void;
   (e: "cancel-task", taskId: string): void;
+  (e: "cancel-all-active"): void;
   (e: "retry-task", taskId: string): void;
   (e: "retry-all-failed", taskIds: string[]): void;
   (e: "clear-finished"): void;
@@ -69,6 +71,14 @@ const retryableFailedTaskIds = computed(() =>
   props.tasks
     .filter((t) => t.status === "failed" && isRetryableTask(t))
     .map((t) => t.taskId),
+);
+
+const hasCompactBatchAction = computed(
+  () => activeCount.value >= 2 || retryableFailedTaskIds.value.length >= 2,
+);
+
+const hasDualBatchActions = computed(
+  () => activeCount.value >= 2 && retryableFailedTaskIds.value.length >= 2,
 );
 
 function formatTaskMetaTooltip(task: ExtensionDownloadTask): string {
@@ -187,7 +197,12 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
           <polyline points="7 10 12 15 17 10" />
           <line x1="12" y1="15" x2="12" y2="3" />
         </svg>
-        <span class="sp-downloads__title">后台任务</span>
+        <span
+          v-if="!hasDualBatchActions"
+          class="sp-downloads__title"
+        >
+          后台任务
+        </span>
 
         <span
           v-if="activeCount > 0"
@@ -212,14 +227,29 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
         </span>
 
         <span
-          v-if="totalSpeedLabel && retryableFailedTaskIds.length < 2"
+          v-if="totalSpeedLabel && !hasCompactBatchAction"
           class="sp-downloads__speed"
         >
           {{ totalSpeedLabel }}
         </span>
       </button>
 
-      <div class="sp-downloads__bar-right">
+      <div
+        class="sp-downloads__bar-right"
+        :class="{ 'sp-downloads__bar-right--compact': hasDualBatchActions }"
+      >
+        <button
+          v-if="activeCount >= 2"
+          type="button"
+          class="sp-cancel-all-btn"
+          data-testid="cancel-all-active-btn"
+          :disabled="Boolean(cancellingAllActive)"
+          :title="`取消全部 ${activeCount} 个进行中任务（不影响已完成项）`"
+          @click="emit('cancel-all-active')"
+        >
+          {{ cancellingAllActive ? "取消中..." : "全部取消" }}
+        </button>
+
         <button
           v-if="retryableFailedTaskIds.length >= 2"
           type="button"
@@ -243,7 +273,7 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
           title="清除已完成、失败或已取消的记录"
           @click="emit('clear-finished')"
         >
-          {{ retryableFailedTaskIds.length >= 2 ? "清空" : "清空已完成" }}
+          {{ hasCompactBatchAction ? "清空" : "清空已完成" }}
         </button>
 
         <button
@@ -563,6 +593,42 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
   flex-shrink: 0;
 }
 
+.sp-downloads__bar-right--compact {
+  gap: 4px;
+}
+
+.sp-downloads__bar-right--compact .sp-cancel-all-btn,
+.sp-downloads__bar-right--compact .sp-retry-all-btn,
+.sp-downloads__bar-right--compact .sp-clear-btn {
+  padding: 2px 6px;
+}
+
+.sp-cancel-all-btn {
+  border: 1px solid var(--sp-border-strong);
+  background: var(--sp-ghost-bg);
+  color: var(--sp-text-secondary);
+  border-radius: var(--sp-radius-xs);
+  padding: 2px 7px;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: all 140ms ease;
+}
+
+.sp-cancel-all-btn:hover:not(:disabled) {
+  color: var(--sp-danger-text);
+  background: var(--sp-danger-soft);
+  border-color: var(--sp-danger-border);
+}
+
+.sp-cancel-all-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
 .sp-retry-all-btn {
   border: 1px solid var(--sp-danger-border);
   background: var(--sp-danger-soft);
@@ -574,6 +640,7 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
   font-weight: 700;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
   transition: all 140ms ease;
 }
 

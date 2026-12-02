@@ -2,8 +2,15 @@ import type { DownloadTask, ToastType } from "../../types/media";
 import type { HlsSegment } from "../../utils/segmentDownload";
 import type { useVideoStore } from "../../stores/video";
 import {
+  createLocalizedMessage,
+  formatDownloadText,
+  localizeDownloadError,
+  type DownloadMessageKey,
+} from "../../utils/downloadI18n";
+import {
   clearable,
   clearableUnknown,
+  comparableUrl,
   isCorsBlockedDirectCdn,
   isImageDownloadTarget,
   isToutiaovodVideoUrl,
@@ -12,9 +19,27 @@ import {
   type StreamingLoader,
 } from "./helpers";
 
+export function isWebTaskRetryable(task: DownloadTask): boolean {
+  return (
+    !task.observation &&
+    !task.recoveryExpired &&
+    task.canRetry !== false &&
+    (!task.deliveryId || Boolean(task.url))
+  );
+}
+
+export function isWebTaskBatchRetryableFailed(task: DownloadTask): boolean {
+  return (
+    isWebTaskRetryable(task) &&
+    (task.status === "failed" || task.status === "interrupted")
+  );
+}
+
 export function createTaskControls(deps: {
   videoStore: ReturnType<typeof useVideoStore>;
   showToast: (message: string, type?: ToastType, duration?: number) => unknown;
+  getLocale?: () => string;
+  onRetryingFailedChange?: (retrying: boolean) => void;
   loadStreaming: StreamingLoader;
   taskFor: (id: number) => DownloadTask | undefined;
   pendingTaskActions: Set<number>;
@@ -53,6 +78,14 @@ export function createTaskControls(deps: {
     downloadSegments,
   } = deps;
 
+  const getLocale = () => deps.getLocale?.() ?? "zh-CN";
+  const t = (
+    key: DownloadMessageKey,
+    params?: Record<string, string | number>,
+  ) => formatDownloadText(key, getLocale(), params);
+
+  let retryingFailedBatch = false;
+
   const matchesSettledAttempt = (snapshot: DownloadTask) => {
     const current = taskFor(snapshot.id);
     return (
@@ -81,7 +114,10 @@ export function createTaskControls(deps: {
     };
     if (!currentAttempt()) return;
     if (task.transport === "browser_streaming" && deliveryId) {
-      videoStore.updateDownload(id, { statusText: "正在确认取消..." });
+      videoStore.updateDownload(id, {
+        statusText: t("status_confirming_cancel"),
+        statusMessage: createLocalizedMessage("status_confirming_cancel"),
+      });
       try {
         const { cancelStreaming, hasStreamingTask } = await loadStreaming();
         const current = currentAttempt();
@@ -95,14 +131,23 @@ export function createTaskControls(deps: {
         }
         await cancelStreaming(deliveryId);
       } catch (error) {
-        if (currentAttempt())
+        if (currentAttempt()) {
+          const fallbackMsg = createLocalizedMessage(
+            "err_check_browser_downloads",
+          );
+          const rawErr =
+            error instanceof Error && error.message ? error.message : "";
           videoStore.updateDownload(id, {
             observation: "unknown",
             speed: 0,
-            statusText: "无法确认取消结果",
-            error:
-              error instanceof Error ? error.message : "请检查浏览器下载列表",
+            statusText: t("status_cancel_unconfirmed"),
+            statusMessage: createLocalizedMessage("status_cancel_unconfirmed"),
+            error: rawErr
+              ? localizeDownloadError(rawErr, undefined, getLocale())
+              : t("err_check_browser_downloads"),
+            errorMessage: rawErr ? null : fallbackMsg,
           });
+        }
         return;
       }
     }
@@ -113,72 +158,203 @@ export function createTaskControls(deps: {
     return handleRetryDownload(id, true);
   }
 
-  async function handleRetryDownload(
+  async function runRetryAttempt(
     id: number,
     refresh = false,
-  ): Promise<void> {
+    options: { silentBusy?: boolean; dispatchOnly?: boolean } = {},
+  ): Promise<boolean> {
     const current = taskFor(id);
     if (
       !current ||
       current.observation ||
+      current.recoveryExpired ||
+      current.canRetry === false ||
       pendingTaskActions.has(id) ||
       ["queued", "preparing", "downloading"].includes(current.status)
     )
-      return;
+      return false;
     if (
       refresh &&
       (!current.refreshAvailable ||
         !videoRetries.has(id) ||
         !["failed", "interrupted"].includes(current.status))
     )
-      return;
+      return false;
     if (selectionInFlight(fileTaskSelections.get(id), id)) {
-      selectionBusyNotice();
-      return;
+      if (!options.silentBusy) selectionBusyNotice();
+      return false;
     }
     const task = { ...current };
     pendingTaskActions.add(id);
+    let delegatedCleanup = false;
     try {
       if (task.deliveryId && task.transport === "browser_streaming") {
         try {
           const { forgetStreaming } = await loadStreaming();
-          if (!matchesSettledAttempt(task)) return;
+          if (!matchesSettledAttempt(task)) return false;
           await forgetStreaming(task.deliveryId);
         } catch (error) {
-          if (matchesSettledAttempt(task))
-            showToast(
-              error instanceof Error
-                ? error.message
-                : "原任务状态未知，请先检查浏览器下载列表",
-              "warning",
-            );
-          return;
+          if (matchesSettledAttempt(task)) {
+            const msg =
+              error instanceof Error && error.message
+                ? localizeDownloadError(error.message, undefined, getLocale())
+                : t("err_task_state_unknown_retry");
+            showToast(msg, "warning");
+          }
+          return false;
         }
       }
-      if (!matchesSettledAttempt(task)) return;
+      if (!matchesSettledAttempt(task)) return false;
       if (task.deliveryId) deliveryTasks.delete(task.deliveryId);
+
+      const finish = (promise: Promise<unknown>): Promise<boolean> => {
+        if (options.dispatchOnly) {
+          delegatedCleanup = true;
+          let settled = false;
+          let outcome = true;
+          const tracked = promise.then(
+            (val) => {
+              settled = true;
+              if (val === false) outcome = false;
+              return outcome;
+            },
+            () => {
+              settled = true;
+              outcome = false;
+              return false;
+            },
+          );
+          void tracked.finally(() => {
+            pendingTaskActions.delete(id);
+          });
+          // Yield two microtask turns so synchronous/microtask refusals (`false`)
+          // or immediate rejections are excluded from batch "started" counts
+          // without blocking on long-running in-flight transfers.
+          return Promise.race([
+            tracked,
+            new Promise<boolean>((resolve) =>
+              queueMicrotask(() =>
+                queueMicrotask(() => resolve(settled ? outcome : true)),
+              ),
+            ),
+          ]);
+        }
+        return promise.then(
+          (val) => val !== false,
+          (err) => {
+            throw err;
+          },
+        );
+      };
+
       const retryArchive = archiveRetries.get(id);
       if (!refresh && retryArchive) {
-        await retryArchive();
-        return;
+        return await finish(retryArchive());
       }
       const retryVideo = videoRetries.get(id);
       if (retryVideo) {
-        await retryVideo(refresh);
-        return;
+        return await finish(retryVideo(refresh));
       }
-      if (refresh) return;
+      if (refresh) return false;
       const rawSegments = task.segments;
       if (Array.isArray(rawSegments) && rawSegments.length > 0) {
         const segments = rawSegments.map((s) =>
           typeof s === "string" ? s : (s as HlsSegment),
         );
-        await downloadSegments(segments, task.filename, id);
-        return;
+        return await finish(downloadSegments(segments, task.filename, id));
       }
-      if (task.url) await downloadFile(task.url, task.filename, id);
+      if (task.url) {
+        return await finish(downloadFile(task.url, task.filename, id));
+      }
+      return false;
     } finally {
-      pendingTaskActions.delete(id);
+      if (!delegatedCleanup) {
+        pendingTaskActions.delete(id);
+      }
+    }
+  }
+
+  async function handleRetryDownload(
+    id: number,
+    refresh = false,
+  ): Promise<void> {
+    await runRetryAttempt(id, refresh);
+  }
+
+  async function handleRetryFailedDownloads(ids?: number[]): Promise<void> {
+    if (retryingFailedBatch) return;
+    const candidateIds = Array.isArray(ids)
+      ? Array.from(new Set(ids))
+      : videoStore.downloads
+          .filter(isWebTaskBatchRetryableFailed)
+          .map((task) => task.id);
+    if (!candidateIds.length) return;
+
+    retryingFailedBatch = true;
+    deps.onRetryingFailedChange?.(true);
+    let started = 0;
+    let skipped = 0;
+    const claimedSelections = new Set<string>();
+    const claimedUrls = new Set<string>();
+
+    try {
+      const dispatchTasks: Array<{ id: number; refresh: boolean }> = [];
+      for (const id of candidateIds) {
+        const current = taskFor(id);
+        if (
+          !current ||
+          !isWebTaskBatchRetryableFailed(current) ||
+          pendingTaskActions.has(id)
+        ) {
+          skipped += 1;
+          continue;
+        }
+        const selKey = fileTaskSelections.get(id);
+        const normUrl = current.url ? comparableUrl(current.url) : "";
+        if (
+          (selKey &&
+            (claimedSelections.has(selKey) || selectionInFlight(selKey, id))) ||
+          (normUrl && claimedUrls.has(normUrl))
+        ) {
+          skipped += 1;
+          continue;
+        }
+        if (selKey) claimedSelections.add(selKey);
+        if (normUrl) claimedUrls.add(normUrl);
+        const shouldRefresh = Boolean(
+          current.refreshAvailable &&
+            videoRetries.has(id) &&
+            current.extErrorCode === "MEDIA_URL_EXPIRED",
+        );
+        dispatchTasks.push({ id, refresh: shouldRefresh });
+      }
+
+      for (const item of dispatchTasks) {
+        try {
+          const ok = await runRetryAttempt(item.id, item.refresh, {
+            silentBusy: true,
+            dispatchOnly: true,
+          });
+          if (ok) started += 1;
+          else skipped += 1;
+        } catch {
+          skipped += 1;
+        }
+      }
+
+      if (started > 0 && skipped > 0) {
+        showToast(
+          t("toast_retry_failed_partial", { started, skipped }),
+          "info",
+        );
+      } else if (started > 0) {
+        showToast(t("toast_retry_failed_started", { count: started }), "info");
+      } else {
+        showToast(t("toast_retry_failed_none"), "info");
+      }
+    } finally {
+      retryingFailedBatch = false;
+      deps.onRetryingFailedChange?.(false);
     }
   }
 
@@ -214,37 +390,33 @@ export function createTaskControls(deps: {
     if (!triggerBrowserDownload(task.url, task.filename, true)) {
       videoStore.updateDownload(id, {
         status: "manual",
-        statusText: "打开源链接",
+        statusText: t("status_manual"),
+        statusMessage: createLocalizedMessage("status_manual"),
         abortController: null,
         speed: 0,
         averageSpeed: 0,
         percent: 0,
         error: null,
+        errorMessage: null,
         nativeAvailable: true,
       });
-      showToast(
-        "浏览器限制了新标签页打开，请允许弹窗后再次点击“打开源链接”",
-        "warning",
-        6000,
-      );
+      showToast(t("toast_popup_blocked_allow_retry"), "warning", 6000);
       return;
     }
     if (isToutiaovodVideoUrl(task.url)) {
       videoStore.updateDownload(id, {
         status: "manual",
-        statusText: "打开源链接",
+        statusText: t("status_manual"),
+        statusMessage: createLocalizedMessage("status_manual"),
         abortController: null,
         speed: 0,
         averageSpeed: 0,
         percent: 0,
         error: null,
+        errorMessage: null,
         nativeAvailable: true,
       });
-      showToast(
-        "已在新标签页打开源视频，请右键选择「视频另存为」（手机端长按保存）",
-        "info",
-        6000,
-      );
+      showToast(t("toast_manual_video_opened"), "info", 6000);
       return;
     }
     const ctx = sourceContexts.get(id);
@@ -254,35 +426,31 @@ export function createTaskControls(deps: {
     ) {
       videoStore.updateDownload(id, {
         status: "manual",
-        statusText: "打开源链接",
+        statusText: t("status_manual"),
+        statusMessage: createLocalizedMessage("status_manual"),
         abortController: null,
         speed: 0,
         averageSpeed: 0,
         percent: 0,
         error: null,
+        errorMessage: null,
         nativeAvailable: true,
       });
-      showToast(
-        "已在新标签页打开原图，请右键选择「图片另存为」（手机端长按保存图片）",
-        "info",
-        6000,
-      );
+      showToast(t("toast_manual_image_opened"), "info", 6000);
       return;
     }
     videoStore.updateDownload(id, {
       status: "handed-off",
-      statusText: "已交给浏览器",
+      statusText: t("status_handed_off"),
+      statusMessage: createLocalizedMessage("status_handed_off"),
       abortController: null,
       speed: 0,
       averageSpeed: 0,
       percent: 0,
       error: null,
+      errorMessage: null,
     });
-    showToast(
-      "请在打开的页面或浏览器下载列表查看进度；本站无法确认下载是否完成",
-      "info",
-      6000,
-    );
+    showToast(t("toast_handed_off_browser"), "info", 6000);
   }
 
   async function handleClearCompleted(id: number | "all"): Promise<void> {
@@ -304,13 +472,13 @@ export function createTaskControls(deps: {
             if (!matchesSettledAttempt(task)) continue;
             await forgetStreaming(task.deliveryId);
           } catch (error) {
-            if (matchesSettledAttempt(task))
-              showToast(
-                error instanceof Error
-                  ? error.message
-                  : "原任务状态未知，暂不能清除",
-                "warning",
-              );
+            if (matchesSettledAttempt(task)) {
+              const msg =
+                error instanceof Error && error.message
+                  ? localizeDownloadError(error.message, undefined, getLocale())
+                  : t("err_task_state_unknown_clear");
+              showToast(msg, "warning");
+            }
             continue;
           }
         }
@@ -332,6 +500,7 @@ export function createTaskControls(deps: {
   return {
     handleCancelDownload,
     handleRetryDownload,
+    handleRetryFailedDownloads,
     handleRefreshDownload,
     handleQueryDownload,
     handleBrowserDownload,

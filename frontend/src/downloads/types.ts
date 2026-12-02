@@ -32,6 +32,8 @@ export interface DownloadSnapshot {
   url: string;
   loaded: number;
   total: number;
+  /** True only when total was verified from the live response headers/range or completion. */
+  totalIsExact?: boolean;
   speed: number;
   elapsed: number;
   averageSpeed: number;

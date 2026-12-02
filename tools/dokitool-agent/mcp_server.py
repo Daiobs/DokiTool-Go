@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from typing import Any, Callable, TextIO
@@ -30,6 +31,17 @@ if __package__:
         triage_media_urls,
     )
     from .downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media
+    from .media_bundle import (
+        DEFAULT_MAX_ASR_WAV_BYTES,
+        DEFAULT_MAX_BUNDLE_BYTES,
+        DEFAULT_MAX_KEYFRAMES,
+        DEFAULT_MIN_GAP_SEC,
+        DEFAULT_SCENE_THRESHOLD,
+        HARD_MAX_ASR_WAV_BYTES,
+        HARD_MAX_BUNDLE_BYTES,
+        HARD_MAX_KEYFRAMES,
+        build_multimodal_bundle,
+    )
     from .security import (
         AGENT_VERSION,
         MAX_SUBTITLE_BYTES,
@@ -66,6 +78,17 @@ else:
         triage_media_urls,
     )
     from downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media
+    from media_bundle import (
+        DEFAULT_MAX_ASR_WAV_BYTES,
+        DEFAULT_MAX_BUNDLE_BYTES,
+        DEFAULT_MAX_KEYFRAMES,
+        DEFAULT_MIN_GAP_SEC,
+        DEFAULT_SCENE_THRESHOLD,
+        HARD_MAX_ASR_WAV_BYTES,
+        HARD_MAX_BUNDLE_BYTES,
+        HARD_MAX_KEYFRAMES,
+        build_multimodal_bundle,
+    )
     from security import (
         AGENT_VERSION,
         MAX_SUBTITLE_BYTES,
@@ -246,6 +269,101 @@ _DOWNLOAD_TOOL: dict[str, Any] = {
     },
 }
 
+_BUNDLE_TOOL: dict[str, Any] = {
+    "name": "dokitool_build_bundle",
+    "description": (
+        "Build a sanitized, SHA-256-indexed local multimodal raw-material bundle "
+        "(manifest.json, media, optional subtitles, and opt-in local ffmpeg keyframes/16kHz ASR WAV) "
+        "inside the server's jailed --output-dir in ONE /api/parse call "
+        "(explicit --allow-write --output-dir required; no-clobber by default unless overwrite=true; "
+        "extract_keyframes, prepare_asr_audio, and mux_with_ffmpeg default to false and additionally require --allow-ffmpeg; "
+        "all_items bundles each item's default downloadable variant and returns status='partial' with failed_item_count if some items fail while usable items remain)."
+    ),
+    "annotations": dict(_WRITE_ANNOTATIONS),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "url": {"type": "string", "description": "Share URL or share text containing a URL."},
+            "platform": {"type": "string", "description": "Optional platform ID."},
+            "item_id": {"type": "string", "description": "Optional single item ID to bundle (cannot be combined with all_items)."},
+            "all_items": {
+                "type": "boolean",
+                "default": False,
+                "description": f"Bundle all items of a multi-item post in one parse using each item's default downloadable variant (fails closed if >{MAX_MULTI_ITEM_DOWNLOAD} items; returns status='partial' and failed_item_count on partial failure).",
+            },
+            "variant_id": {"type": "string", "description": "Optional explicit variant ID to bundle (single-item mode only; cannot be combined with all_items)."},
+            "prefer_compact_video": {
+                "type": "boolean",
+                "default": True,
+                "description": "Prefer a compact <=720p progressive video variant for analysis efficiency when variant_id is omitted (single-item mode only; default: true).",
+            },
+            "overwrite": {
+                "type": "boolean",
+                "default": False,
+                "description": "Allow atomically replacing an existing bundle directory inside --output-dir (default: false, no-clobber).",
+            },
+            "include_subtitles": {"type": "boolean", "default": True, "description": "Extract matching public subtitles into subtitles/ (default: true)."},
+            "subtitle_lang": {"type": "string", "description": "Optional preferred BCP-47 subtitle language code or comma-separated priority list (e.g. 'zh,en')."},
+            "subtitle_kind": {"type": "string", "enum": ["all", "manual", "auto"], "default": "all"},
+            "extract_keyframes": {
+                "type": "boolean",
+                "default": False,
+                "description": "Opt-in local ffmpeg stratified scene-cut keyframe extraction (default: false; requires --allow-ffmpeg).",
+            },
+            "prepare_asr_audio": {
+                "type": "boolean",
+                "default": False,
+                "description": "Opt-in local ffmpeg 16kHz mono PCM WAV export for downstream ASR (default: false; requires --allow-ffmpeg).",
+            },
+            "mux_with_ffmpeg": {
+                "type": "boolean",
+                "default": False,
+                "description": "Opt-in local ffmpeg muxing when downloading split DASH/mux variants (default: false; requires --allow-ffmpeg).",
+            },
+            "max_keyframes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": HARD_MAX_KEYFRAMES,
+                "default": DEFAULT_MAX_KEYFRAMES,
+                "description": f"Maximum extracted keyframes per video item (1..{HARD_MAX_KEYFRAMES}, default: {DEFAULT_MAX_KEYFRAMES}).",
+            },
+            "scene_threshold": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 1.0,
+                "default": DEFAULT_SCENE_THRESHOLD,
+                "description": f"ffmpeg scene-cut threshold (0.01..1.0, default: {DEFAULT_SCENE_THRESHOLD}).",
+            },
+            "min_gap_sec": {
+                "type": "number",
+                "minimum": 0.0,
+                "maximum": 60.0,
+                "default": DEFAULT_MIN_GAP_SEC,
+                "description": f"Minimum gap in seconds between extracted keyframes (0..60, default: {DEFAULT_MIN_GAP_SEC}).",
+            },
+            "max_asr_wav_bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": HARD_MAX_ASR_WAV_BYTES,
+                "default": DEFAULT_MAX_ASR_WAV_BYTES,
+                "description": f"Maximum 16kHz mono PCM WAV bytes (1..{HARD_MAX_ASR_WAV_BYTES}, default: {DEFAULT_MAX_ASR_WAV_BYTES}).",
+            },
+            "max_bundle_bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": HARD_MAX_BUNDLE_BYTES,
+                "default": DEFAULT_MAX_BUNDLE_BYTES,
+                "description": (
+                    f"Maximum total staged bundle bytes (1..{HARD_MAX_BUNDLE_BYTES}, default: {DEFAULT_MAX_BUNDLE_BYTES}; "
+                    "manifest limits.total_bundle_bytes reports media & derivative bytes before writing manifest.json)."
+                ),
+            },
+        },
+        "required": ["url"],
+        "additionalProperties": False,
+    },
+}
+
 
 def _jsonrpc_result(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
@@ -325,6 +443,18 @@ def _opt_int(arguments: dict[str, Any], key: str, default: int, *, minimum: int,
     return val
 
 
+def _opt_float(arguments: dict[str, Any], key: str, default: float, *, minimum: float, maximum: float) -> float:
+    val = arguments.get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        raise ValueError(f"Argument '{key}' must be a finite number")
+    fval = float(val)
+    if fval < minimum or fval > maximum:
+        raise ValueError(f"Argument '{key}' must be between {minimum} and {maximum}")
+    return fval
+
+
 class DokiToolMCPServer:
     """Stdio MCP server exposing read-only DokiTool tools by default, with explicit opt-in write."""
 
@@ -337,6 +467,7 @@ class DokiToolMCPServer:
         allow_ffmpeg: bool = False,
         allow_anonymous_hosted: bool = False,
         fetcher: SafeHTTPFetcher | None = None,
+        which_fn: Callable[[str], str | None] = shutil.which,
         subprocess_runner: Callable[..., Any] = subprocess.run,
     ) -> None:
         if allow_write and output_dir is None:
@@ -363,6 +494,7 @@ class DokiToolMCPServer:
         self.allow_anonymous_hosted = bool(allow_anonymous_hosted)
         self.negotiated_protocol_version = MCP_PROTOCOL_VERSION
         self.fetcher = fetcher or client.fetcher
+        self._which_fn = which_fn
         self._subprocess_runner = subprocess_runner
 
     def _extra_secrets(self) -> tuple[str, ...]:
@@ -373,6 +505,7 @@ class DokiToolMCPServer:
         tools = [dict(tool) for tool in _READ_ONLY_TOOLS]
         if self.allow_write and self.output_dir is not None:
             tools.append(dict(_DOWNLOAD_TOOL))
+            tools.append(dict(_BUNDLE_TOOL))
         return tools
 
     def _validate_tool_arguments(self, tool_def: dict[str, Any], arguments: dict[str, Any]) -> None:
@@ -603,6 +736,90 @@ class DokiToolMCPServer:
             )
             return _tool_ok(res)
 
+        if name == "dokitool_build_bundle":
+            raw_url = _opt_str(arguments, "url")
+            if not raw_url or not raw_url.strip():
+                return _tool_error("Missing required string argument: url", code="INVALID_INPUT")
+            want_keyframes = _opt_bool(arguments, "extract_keyframes", False)
+            want_asr = _opt_bool(arguments, "prepare_asr_audio", False)
+            want_mux = _opt_bool(arguments, "mux_with_ffmpeg", False)
+            want_ffmpeg = want_keyframes or want_asr or want_mux
+            if want_ffmpeg and not self.allow_ffmpeg:
+                return _tool_error(
+                    "Local ffmpeg/ffprobe bundle processing (extract_keyframes / prepare_asr_audio / mux_with_ffmpeg) is disabled; restart MCP server with --allow-ffmpeg",
+                    code="FFMPEG_DISABLED",
+                    category="service_unavailable",
+                    retryable=False,
+                    next_steps=[
+                        "Restart MCP server with --allow-ffmpeg, or omit extract_keyframes / prepare_asr_audio / mux_with_ffmpeg to build a pure-stdlib media+subtitles bundle.",
+                    ],
+                )
+            assert self.output_dir is not None
+            res = build_multimodal_bundle(
+                self.client,
+                raw_url.strip(),
+                self.output_dir,
+                allow_write=self.allow_write,
+                allow_ffmpeg=(self.allow_ffmpeg and want_ffmpeg),
+                overwrite=_opt_bool(arguments, "overwrite", False),
+                platform=_opt_str(arguments, "platform"),
+                item_id=_opt_str(arguments, "item_id"),
+                all_items=_opt_bool(arguments, "all_items", False),
+                variant_id=_opt_str(arguments, "variant_id"),
+                prefer_compact_video=_opt_bool(arguments, "prefer_compact_video", True),
+                extract_keyframes=want_keyframes,
+                prepare_asr_audio=want_asr,
+                include_subtitles=_opt_bool(arguments, "include_subtitles", True),
+                subtitle_lang=_opt_str(arguments, "subtitle_lang"),
+                subtitle_kind=_opt_str(arguments, "subtitle_kind") or "all",
+                max_keyframes=_opt_int(
+                    arguments,
+                    "max_keyframes",
+                    DEFAULT_MAX_KEYFRAMES,
+                    minimum=1,
+                    maximum=HARD_MAX_KEYFRAMES,
+                ),
+                scene_threshold=_opt_float(
+                    arguments,
+                    "scene_threshold",
+                    DEFAULT_SCENE_THRESHOLD,
+                    minimum=0.01,
+                    maximum=1.0,
+                ),
+                min_gap_sec=_opt_float(
+                    arguments,
+                    "min_gap_sec",
+                    DEFAULT_MIN_GAP_SEC,
+                    minimum=0.0,
+                    maximum=60.0,
+                ),
+                max_asr_wav_bytes=_opt_int(
+                    arguments,
+                    "max_asr_wav_bytes",
+                    DEFAULT_MAX_ASR_WAV_BYTES,
+                    minimum=1,
+                    maximum=HARD_MAX_ASR_WAV_BYTES,
+                ),
+                max_bundle_bytes=_opt_int(
+                    arguments,
+                    "max_bundle_bytes",
+                    DEFAULT_MAX_BUNDLE_BYTES,
+                    minimum=1,
+                    maximum=HARD_MAX_BUNDLE_BYTES,
+                ),
+                which_fn=self._which_fn,
+                subprocess_runner=self._subprocess_runner,
+            )
+            manifest = res.get("manifest") if isinstance(res.get("manifest"), dict) else {}
+            return _tool_ok(
+                {
+                    "status": manifest.get("status", "ok"),
+                    "bundle_dir": res.get("bundle_dir"),
+                    "manifest_path": res.get("manifest_path"),
+                    "manifest": manifest,
+                }
+            )
+
         return _tool_error(f"Unknown tool: {name}", code="UNKNOWN_TOOL")
 
     def handle_request(self, request: dict[str, Any]) -> dict[str, Any] | None:
@@ -651,11 +868,13 @@ class DokiToolMCPServer:
             if not isinstance(arguments, dict):
                 return _jsonrpc_error(req_id, -32602, "Invalid params: arguments must be an object")
 
-            if name == "dokitool_download_media" and not (self.allow_write and self.output_dir is not None):
+            if name in ("dokitool_download_media", "dokitool_build_bundle") and not (
+                self.allow_write and self.output_dir is not None
+            ):
                 return _jsonrpc_error(
                     req_id,
                     -32602,
-                    "Tool 'dokitool_download_media' is disabled in read-only mode (start with --allow-write --output-dir)",
+                    f"Tool '{name}' is disabled in read-only mode (start with --allow-write --output-dir)",
                 )
             known_names = {tool["name"] for tool in self.tool_definitions()}
             if name not in known_names:

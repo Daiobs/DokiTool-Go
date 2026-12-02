@@ -826,6 +826,9 @@ export function createWebExternalBridge(
           progress: task.percent,
           loadedBytes: task.loaded,
           totalBytes: task.total,
+          ...(typeof task.totalIsExact === "boolean"
+            ? { totalIsExact: task.totalIsExact }
+            : {}),
           speedBytesPerSec: task.speed,
           filename: task.filename,
           ...(canOpenFolder ? { canOpenFolder: true } : {}),

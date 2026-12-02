@@ -12,17 +12,30 @@ import type {
   ToastType,
   UnifiedMedia,
 } from "../types/media";
+import {
+  createLocalizedMessage,
+  formatDownloadMessage,
+  formatDownloadText,
+  localizeApiErrorMessage,
+  type LocalizedMessage,
+} from "../utils/downloadI18n";
 
 export class HttpStatusError extends Error {
   status: number;
   retry_after_seconds?: number;
   rateLimitRetried?: boolean;
   code?: string;
+  rawMessage?: string;
+  localizedMessage?: LocalizedMessage;
   constructor(
     message: string,
     status: number,
     retryAfterSeconds?: number,
     code?: string,
+    meta?: {
+      rawMessage?: string;
+      localizedMessage?: LocalizedMessage;
+    },
   ) {
     super(message);
     this.status = status;
@@ -30,6 +43,12 @@ export class HttpStatusError extends Error {
       this.retry_after_seconds = Math.ceil(retryAfterSeconds!);
     }
     this.code = code;
+    if (meta && "rawMessage" in meta) {
+      this.rawMessage = meta.rawMessage;
+    }
+    if (meta?.localizedMessage) {
+      this.localizedMessage = meta.localizedMessage;
+    }
   }
 }
 
@@ -37,7 +56,7 @@ function parseRetryAfterSeconds(
   response: Response,
   payload?: unknown,
 ): number | undefined {
-  if (response.status !== 429) return undefined;
+  if (response.status !== 429 && response.status !== 503) return undefined;
   for (const v of [
     (payload as any)?.error?.retry_after_seconds,
     response.headers.get("Retry-After"),
@@ -92,31 +111,71 @@ export async function fetchJSON(
   url: string,
   signal?: AbortSignal,
   init?: RequestInit,
+  locale?: string,
 ): Promise<unknown> {
   const controller = new AbortController();
   const abort = () => controller.abort(signal?.reason);
   if (signal?.aborted) abort();
   else signal?.addEventListener("abort", abort, { once: true });
   const timeout = setTimeout(
-    () => controller.abort(new Error("解析请求超时，请重试")),
+    () =>
+      controller.abort(
+        Object.assign(
+          new Error(formatDownloadText("err_parse_timeout", locale)),
+          { localizedMessage: createLocalizedMessage("err_parse_timeout") },
+        ),
+      ),
     75000,
   );
   try {
     const response = await fetch(url, { ...init, signal: controller.signal });
     const payload = await response.json().catch(() => {
       throw new HttpStatusError(
-        `接口返回无效数据（HTTP ${response.status}）`,
+        formatDownloadText("err_parse_invalid_json", locale, {
+          status: response.status,
+        }),
         response.status,
         parseRetryAfterSeconds(response),
+        undefined,
+        {
+          localizedMessage: createLocalizedMessage("err_parse_invalid_json", {
+            status: response.status,
+          }),
+        },
       );
     });
-    if (!response.ok)
+    if (!response.ok) {
+      const errorCode =
+        (payload as any)?.error?.code || (payload as any)?.code || undefined;
+      const retryAfter = parseRetryAfterSeconds(response, payload);
+      const rawServerMsg =
+        typeof (payload as any)?.error?.message === "string"
+          ? (payload as any).error.message
+          : "";
+      const localizedMsg =
+        localizeApiErrorMessage(rawServerMsg, {
+          code: errorCode,
+          status: response.status,
+          retryAfterSeconds: retryAfter,
+          locale,
+        }) ||
+        formatDownloadText("err_parse_http_failed", locale, {
+          status: response.status,
+        });
       throw new HttpStatusError(
-        (payload as any)?.error?.message || `解析失败（HTTP ${response.status}）`,
+        localizedMsg,
         response.status,
-        parseRetryAfterSeconds(response, payload),
-        (payload as any)?.error?.code || (payload as any)?.code,
+        retryAfter,
+        errorCode,
+        rawServerMsg || errorCode
+          ? { rawMessage: rawServerMsg }
+          : {
+              localizedMessage: createLocalizedMessage("err_parse_http_failed", {
+                status: response.status,
+              }),
+            },
       );
+    }
     return payload;
   } finally {
     clearTimeout(timeout);
@@ -124,9 +183,9 @@ export async function fetchJSON(
   }
 }
 
-export function resolveApiUrl(raw: string): string {
+export function resolveApiUrl(raw: string, locale?: string): string {
   if (!raw.startsWith("/api/resolve?") || /[\\\s#]/.test(raw))
-    throw new Error("条目解析地址无效");
+    throw new Error(formatDownloadText("err_resolve_url_invalid", locale));
   return (
     apiConfig.baseUrl +
     raw +
@@ -136,14 +195,14 @@ export function resolveApiUrl(raw: string): string {
   );
 }
 
-export function resolveRefreshApiUrl(raw: string): string {
+export function resolveRefreshApiUrl(raw: string, locale?: string): string {
   if (
     typeof raw !== "string" ||
     (!raw.startsWith("/api/resolve?") && !raw.startsWith("/api/parse?")) ||
     /[\\\s#]/.test(raw) ||
     raw.includes("..")
   ) {
-    throw new Error("条目刷新地址无效");
+    throw new Error(formatDownloadText("err_refresh_url_invalid", locale));
   }
   const queryPart = raw.slice(raw.indexOf("?") + 1);
   return (
@@ -188,8 +247,20 @@ export function useVideoParser(options: {
       return parse(...args);
     });
 
+  type ParseErrorSource =
+    | { kind: "none" }
+    | { kind: "message"; message: LocalizedMessage }
+    | {
+        kind: "api";
+        rawMessage: string;
+        code: string;
+        status?: number;
+        retryAfterSeconds?: number;
+        isMismatch?: boolean;
+      };
+
   const inputUrl = shallowRef(""),
-    parseError = shallowRef(""),
+    parseErrorSource = ref<ParseErrorSource>({ kind: "none" }),
     parseErrorCode = shallowRef(""),
     parseErrorStatus = shallowRef<number | undefined>(undefined),
     parseErrorRetryAfter = shallowRef<number | undefined>(undefined),
@@ -197,6 +268,50 @@ export function useVideoParser(options: {
     currentPlatform = shallowRef("all"),
     platformMismatchDetected = shallowRef(false),
     extensionErrorAction = shallowRef<"" | "install" | "upgrade">("");
+
+  const parseError = computed<string>({
+    get() {
+      const src = parseErrorSource.value;
+      if (src.kind === "none") return "";
+      const curLocale = options.locale.value;
+      if (src.kind === "message") {
+        return formatDownloadMessage(src.message, curLocale);
+      }
+      if (src.isMismatch) {
+        return curLocale === "en"
+          ? 'Link does not match the selected platform. Please switch back to "All".'
+          : "链接与所选平台不匹配，请切回「所有平台」再试";
+      }
+      const localized = localizeApiErrorMessage(src.rawMessage, {
+        code: src.code,
+        status: src.status,
+        retryAfterSeconds: src.retryAfterSeconds,
+        locale: curLocale,
+      });
+      if (localized) return localized;
+      if (src.rawMessage) return src.rawMessage;
+      return src.status
+        ? formatDownloadText("err_parse_http_failed", curLocale, {
+            status: src.status,
+          })
+        : formatDownloadText("err_parse_failed", curLocale);
+    },
+    set(val: string) {
+      const trimmed = typeof val === "string" ? val : "";
+      if (!trimmed) {
+        parseErrorSource.value = { kind: "none" };
+        return;
+      }
+      parseErrorSource.value = {
+        kind: "api",
+        rawMessage: trimmed,
+        code: parseErrorCode.value,
+        status: parseErrorStatus.value,
+        retryAfterSeconds: parseErrorRetryAfter.value,
+        isMismatch: platformMismatchDetected.value,
+      };
+    },
+  });
   const parseButtonState = ref<string>("idle");
   const parseButtonError = ref<Error | null>(null);
   const parseButton = {
@@ -258,6 +373,8 @@ export function useVideoParser(options: {
         : fetchJSON(
             `${apiConfig.parseUrl}?schema_version=1.0&platform=${encodeURIComponent(currentPlatform.value)}&url=${encodeURIComponent(url)}`,
             signal,
+            undefined,
+            options.locale.value,
           );
     const [
       payload,
@@ -368,21 +485,20 @@ export function useVideoParser(options: {
         throw new Error();
     } catch {
       invalidate();
-      parseError.value = "请输入有效分享链接";
       parseErrorCode.value = "INVALID_INPUT";
       parseErrorStatus.value = 400;
+      parseErrorSource.value = {
+        kind: "message",
+        message: createLocalizedMessage("err_parse_invalid_url"),
+      };
       return;
     }
     if (url !== inputUrl.value) inputUrl.value = url;
-    const isEn = options.locale.value === "en";
-    const mismatchMsg = isEn
-      ? 'Link does not match the selected platform. Please switch back to "All".'
-      : "链接与所选平台不匹配，请切回「所有平台」再试";
     const run = ++generation,
       controller = new AbortController();
     active = controller;
     videoStore.clearResult();
-    parseError.value = "";
+    parseErrorSource.value = { kind: "none" };
     parseErrorCode.value = "";
     parseErrorStatus.value = undefined;
     parseErrorRetryAfter.value = undefined;
@@ -397,11 +513,17 @@ export function useVideoParser(options: {
         const detected = detectUrlPlatform(url);
         if (detected && detected !== currentPlatform.value) {
           invalidate();
-          parseError.value = mismatchMsg;
           parseErrorCode.value = "PLATFORM_MISMATCH";
           parseErrorStatus.value = 400;
           platformMismatchDetected.value = true;
-          showToast(mismatchMsg, "error");
+          parseErrorSource.value = {
+            kind: "api",
+            rawMessage: "",
+            code: "PLATFORM_MISMATCH",
+            status: 400,
+            isMismatch: true,
+          };
+          showToast(parseError.value, "error");
           return;
         }
       }
@@ -428,19 +550,28 @@ export function useVideoParser(options: {
       }
     } catch (error) {
       if (run !== generation || controller.signal.aborted) return;
-      const rawMsg = error instanceof Error ? error.message : "解析失败";
       const errRec = error as
         | (Error & {
             code?: string;
             status?: number;
             retry_after_seconds?: number;
+            rawMessage?: string;
+            localizedMessage?: LocalizedMessage;
           })
         | null;
+      const rawMsg =
+        error instanceof Error
+          ? error.message
+          : formatDownloadText("err_parse_failed", options.locale.value);
+      const sourceRawMsg =
+        typeof errRec?.rawMessage === "string" ? errRec.rawMessage : rawMsg;
       const isMismatch =
         currentPlatform.value !== "all" &&
         ((error instanceof HttpStatusError &&
           error.code === "PLATFORM_MISMATCH") ||
-          /对应平台|平台不匹配|platform mismatch/i.test(rawMsg));
+          /对应平台|平台不匹配|platform mismatch|does not match the selected platform/i.test(
+            sourceRawMsg,
+          ));
       platformMismatchDetected.value = isMismatch;
       parseErrorCode.value = isMismatch
         ? "PLATFORM_MISMATCH"
@@ -453,10 +584,34 @@ export function useVideoParser(options: {
         typeof errRec?.retry_after_seconds === "number"
           ? errRec.retry_after_seconds
           : undefined;
-      parseError.value =
-        isMismatch && (isEn || !rawMsg.includes("所有平台"))
-          ? mismatchMsg
-          : rawMsg;
+      if (isMismatch) {
+        parseErrorSource.value = {
+          kind: "api",
+          rawMessage: sourceRawMsg,
+          code: "PLATFORM_MISMATCH",
+          status: parseErrorStatus.value,
+          retryAfterSeconds: parseErrorRetryAfter.value,
+          isMismatch: true,
+        };
+      } else if (errRec?.localizedMessage) {
+        parseErrorSource.value = {
+          kind: "message",
+          message: errRec.localizedMessage,
+        };
+      } else if (!(error instanceof Error)) {
+        parseErrorSource.value = {
+          kind: "message",
+          message: createLocalizedMessage("err_parse_failed"),
+        };
+      } else {
+        parseErrorSource.value = {
+          kind: "api",
+          rawMessage: sourceRawMsg,
+          code: parseErrorCode.value,
+          status: parseErrorStatus.value,
+          retryAfterSeconds: parseErrorRetryAfter.value,
+        };
+      }
       showToast(parseError.value, "error");
     } finally {
       if (run === generation) {
@@ -483,7 +638,7 @@ export function useVideoParser(options: {
   async function resolveItem(
     item: MediaItem,
     signal?: AbortSignal,
-    options?: {
+    resolveOptions?: {
       onRateLimitWait?: (seconds: number) => void;
       refreshUrl?: string;
       attachmentId?: string;
@@ -493,41 +648,49 @@ export function useVideoParser(options: {
     if (item.state === "unavailable") throw new Error(item.error.message);
     const rawResolveUrl = item.resolve_url?.trim() || "";
     const rawRefreshUrl = !rawResolveUrl
-      ? options?.refreshUrl?.trim() || ""
+      ? resolveOptions?.refreshUrl?.trim() || ""
       : "";
     if (!rawResolveUrl && !rawRefreshUrl) {
       const { readyItem } = await import("../utils/mediaContract");
       if (readyItem(item)) return item;
-      throw new Error("条目缺少解析入口");
+      throw new Error(
+        formatDownloadText("err_resolve_missing_entry", options.locale.value),
+      );
     }
     const startVersion = videoStore.resultVersion;
     const url = rawResolveUrl
-      ? resolveApiUrl(rawResolveUrl)
-      : resolveRefreshApiUrl(rawRefreshUrl);
+      ? resolveApiUrl(rawResolveUrl, options.locale.value)
+      : resolveRefreshApiUrl(rawRefreshUrl, options.locale.value);
     const [
       rawPayload,
       { validateMediaEnvelope, extractEnvelopeWarnings },
       { withTbvideoItems },
     ] = await Promise.all([
       withRateLimitRetry(
-        () => fetchJSON(url, signal),
+        () => fetchJSON(url, signal, undefined, options.locale.value),
         signal,
-        options?.onRateLimitWait,
+        resolveOptions?.onRateLimitWait,
       ),
       import("../utils/mediaContract"),
       import("../services/tbvideo"),
     ]);
     const data = withTbvideoItems(validateMediaEnvelope(rawPayload));
-    options?.onRefreshedMedia?.(data);
+    resolveOptions?.onRefreshedMedia?.(data);
     const resolvedWarnings = extractEnvelopeWarnings(rawPayload, data);
     if (resolvedWarnings.length) {
       videoStore.mergeWarnings?.(resolvedWarnings, startVersion);
     }
-    if (options?.attachmentId) {
+    if (resolveOptions?.attachmentId) {
       const matchedAtt = data.attachments?.find(
-        (candidate) => candidate.id === options.attachmentId,
+        (candidate) => candidate.id === resolveOptions.attachmentId,
       );
-      if (!matchedAtt) throw new Error("解析响应缺少原伴随音轨，请重新解析并选择");
+      if (!matchedAtt)
+        throw new Error(
+          formatDownloadText(
+            "err_resolve_missing_attachment",
+            options.locale.value,
+          ),
+        );
       return {
         id: item.id,
         type: matchedAtt.resource.role === "image" ? "image" : "audio",
@@ -551,7 +714,10 @@ export function useVideoParser(options: {
       data.items[0].type === item.type
         ? { ...data.items[0], id: item.id }
         : undefined);
-    if (!resolved) throw new Error("解析响应缺少所请求条目");
+    if (!resolved)
+      throw new Error(
+        formatDownloadText("err_resolve_missing_item", options.locale.value),
+      );
     return resolved;
   }
   return {

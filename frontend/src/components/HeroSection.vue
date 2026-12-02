@@ -2,6 +2,7 @@
 import AppIcon from './AppIcon.vue'
 import { computed, watch } from 'vue'
 import { resolveErrorGuidance } from '../core/media/errorGuidance'
+import { localizeApiErrorMessage } from '../utils/downloadI18n'
 import { platformTabs } from '../utils/platforms'
 
 const props = defineProps({
@@ -78,6 +79,15 @@ const content = {
 const getContent = (locale) => content[locale] || content['zh-CN']
 
 const hasParseError = computed(() => Boolean(props.parseError))
+const displayParseError = computed(() => {
+  if (!props.parseError) return ''
+  return localizeApiErrorMessage(props.parseError, {
+    code: props.parseErrorCode,
+    status: props.parseErrorStatus,
+    retryAfterSeconds: props.parseErrorRetryAfter,
+    locale: props.locale || 'zh-CN',
+  })
+})
 const errorGuidance = computed(() => {
   if (!props.parseError) return null
   return resolveErrorGuidance({
@@ -233,7 +243,7 @@ const selectPlatform = (tab) => {
             </div>
             <div class="parse-error-copy">
               <p class="parse-error-title">{{ errorGuidance?.title || getContent(locale).errorTitle }}</p>
-              <p class="parse-error-message">{{ parseError }}</p>
+              <p class="parse-error-message">{{ displayParseError }}</p>
               <p class="theme-colors parse-error-hint">{{ errorGuidance?.hint || getContent(locale).errorHint }}</p>
               <button
                 v-if="platformMismatch"

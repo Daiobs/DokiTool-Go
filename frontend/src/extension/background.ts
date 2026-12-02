@@ -503,6 +503,10 @@ export function createBackgroundController(
         await taskHistoryStore.ensureHydrated();
         return okRpc(await downloadCoordinator.cancelTaskById(req.taskId));
 
+      case "CANCEL_ALL_ACTIVE_TASKS":
+        await taskHistoryStore.ensureHydrated();
+        return okRpc(await downloadCoordinator.cancelAllActiveTasks());
+
       case "RETRY_TASK": {
         await taskHistoryStore.ensureHydrated();
         const task = tasks.get(req.taskId);

@@ -439,8 +439,15 @@ export function createTabSyncPrivacyFirewall(
       }
 
       const firstSpec = await enrichSpecAllowedOrigins(first.spec, settings);
+      const placeholderAfterEnrich = tasks.get(placeholderTaskId);
+      if (
+        !placeholderAfterEnrich ||
+        placeholderAfterEnrich.status === "cancelled"
+      ) {
+        return [];
+      }
       tasks.set(placeholderTaskId, {
-        ...currentPlaceholder,
+        ...placeholderAfterEnrich,
         ...(groupBatchId ? { groupBatchId } : {}),
         title: first.title,
         filename: firstSpec.filename,
@@ -462,9 +469,15 @@ export function createTabSyncPrivacyFirewall(
 
       const placeholderIdx = taskOrder.indexOf(placeholderTaskId);
       for (let i = 1; i < enqueueItems.length; i++) {
+        if (tasks.get(placeholderTaskId)?.status === "cancelled") {
+          break;
+        }
         const sibling = enqueueItems[i];
         const sibId = nextId("task");
         const sibSpec = await enrichSpecAllowedOrigins(sibling.spec, settings);
+        if (tasks.get(placeholderTaskId)?.status === "cancelled") {
+          break;
+        }
         const ts = nowFn();
         const sibTask: ExtensionDownloadTask = {
           taskId: sibId,
@@ -500,7 +513,7 @@ export function createTabSyncPrivacyFirewall(
 
       for (const spawnedId of spawnedIds) {
         const t = tasks.get(spawnedId);
-        if (t && t.retryPayload?.kind === "spec") {
+        if (t && t.status !== "cancelled" && t.retryPayload?.kind === "spec") {
           void trackBackgroundJob(
             dispatchSpecTaskToOffscreen(spawnedId, t.retryPayload.spec),
           );
@@ -644,6 +657,10 @@ export function createTabSyncPrivacyFirewall(
           while (inFlightSettles.size >= maxBatchDownloadConcurrency) {
             await Promise.race(inFlightSettles);
           }
+
+          if (isDisposed()) break;
+          const afterWait = tasks.get(taskId);
+          if (!afterWait || afterWait.status === "cancelled") continue;
 
           const spawned = await executeUrlToDownloadFlow({
             placeholderTaskId: taskId,

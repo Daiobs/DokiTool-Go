@@ -58,6 +58,46 @@ class _MCPMockHandler(BaseHTTPRequestHandler):
                     "error": {"code": "INVALID_INPUT", "message": "Rejected https://cdn.example.com/a.mp4?sig=LEAKED_SIG", "retryable": False},
                 })
                 return
+            if "partial-gallery" in target:
+                self._send_json(200, {
+                    "schema_version": "1.0",
+                    "code": "OK",
+                    "data": {
+                        "platform": "xiaohongshu",
+                        "content_id": "gal42",
+                        "title": "Partial Gallery",
+                        "source_url": "https://www.xiaohongshu.com/explore/gal42?xsec_token=SECRET_XSEC",
+                        "items": [
+                            {
+                                "id": "img-1",
+                                "type": "image",
+                                "state": "ready",
+                                "default": {"variant_id": "v1", "source_id": "s1", "url": f"{self.base_url}/cdn/img1.jpg?sign=LEAKED_SIGN_1"},
+                                "variants": [{
+                                    "id": "v1",
+                                    "label": "orig",
+                                    "state": "ready",
+                                    "metadata": {"extension": "jpg", "mime_type": "image/jpeg"},
+                                    "delivery": {"kind": "file", "sources": [{"id": "s1", "url": f"{self.base_url}/cdn/img1.jpg?sign=LEAKED_SIGN_1"}]},
+                                }],
+                            },
+                            {
+                                "id": "img-2",
+                                "type": "image",
+                                "state": "ready",
+                                "default": {"variant_id": "v2", "source_id": "s2", "url": f"{self.base_url}/cdn/missing.jpg"},
+                                "variants": [{
+                                    "id": "v2",
+                                    "label": "orig",
+                                    "state": "ready",
+                                    "metadata": {"extension": "jpg", "mime_type": "image/jpeg"},
+                                    "delivery": {"kind": "file", "sources": [{"id": "s2", "url": f"{self.base_url}/cdn/missing.jpg"}]},
+                                }],
+                            },
+                        ],
+                    },
+                })
+                return
             if "mux" in target:
                 variants = [{
                     "id": "mux-1",
@@ -113,6 +153,15 @@ class _MCPMockHandler(BaseHTTPRequestHandler):
             body = b"WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nMCP subtitle line\n"
             self.send_response(200)
             self.send_header("Content-Type", "text/vtt")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if parsed.path == "/cdn/img1.jpg":
+            body = b"\xff\xd8\xff\xe0" + b"J" * 32 + b"\xff\xd9"
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -465,6 +514,201 @@ class MCPServerTests(unittest.TestCase):
             })
         self.assertTrue(resp["result"]["isError"])
         self.assertEqual(resp["result"]["structuredContent"]["error"]["code"], "INTERNAL_ERROR")
+
+    def test_dokitool_build_bundle_mcp_security_gates_partial_and_ffmpeg(self) -> None:
+        # 1. Read-only mode hides and rejects dokitool_build_bundle with JSON-RPC -32602
+        ro_srv = mcp_server.DokiToolMCPServer(self.client, fetcher=self.local_fetcher)
+        ro_names = [t["name"] for t in ro_srv.tool_definitions()]
+        self.assertNotIn("dokitool_build_bundle", ro_names)
+        ro_rejected = ro_srv.handle_request({
+            "jsonrpc": "2.0", "id": 201, "method": "tools/call",
+            "params": {"name": "dokitool_build_bundle", "arguments": {"url": "https://example.com/v/1"}},
+        })
+        self.assertIn("error", ro_rejected)
+        self.assertEqual(ro_rejected["error"]["code"], -32602)
+        self.assertIn("read-only mode", ro_rejected["error"]["message"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            out_dir = tmp_path / "bundles"
+            out_dir.mkdir()
+            outside_target = tmp_path / "outside_dir"
+            outside_target.mkdir()
+            sentinel = outside_target / "keep.txt"
+            sentinel.write_text("intact", encoding="utf-8")
+
+            spawned_cmds: list[list[str]] = []
+
+            def _forbidden_runner(cmd, **kwargs):
+                spawned_cmds.append(list(cmd))
+                raise AssertionError(f"subprocess should not run when ffmpeg is disabled: {cmd}")
+
+            # 2. Write-enabled mode (without --allow-ffmpeg)
+            rw_srv = mcp_server.DokiToolMCPServer(
+                self.client,
+                allow_write=True,
+                output_dir=out_dir,
+                allow_ffmpeg=False,
+                fetcher=self.local_fetcher,
+                subprocess_runner=_forbidden_runner,
+            )
+            rw_tools = {t["name"]: t for t in rw_srv.tool_definitions()}
+            self.assertIn("dokitool_build_bundle", rw_tools)
+            bundle_def = rw_tools["dokitool_build_bundle"]
+            self.assertTrue(bundle_def["annotations"]["destructiveHint"])
+            self.assertFalse(bundle_def["annotations"]["readOnlyHint"])
+            props = bundle_def["inputSchema"]["properties"]
+            self.assertFalse(props["extract_keyframes"]["default"])
+            self.assertFalse(props["prepare_asr_audio"]["default"])
+            self.assertFalse(props["mux_with_ffmpeg"]["default"])
+            self.assertFalse(props["overwrite"]["default"])
+
+            # 2a. Explicit ffmpeg opt-in flags fail closed BEFORE touching network or disk
+            for flag_name in ("extract_keyframes", "prepare_asr_audio", "mux_with_ffmpeg"):
+                blocked = rw_srv.handle_request({
+                    "jsonrpc": "2.0", "id": 202, "method": "tools/call",
+                    "params": {"name": "dokitool_build_bundle", "arguments": {"url": "https://example.com/v/1", flag_name: True}},
+                })
+                self.assertTrue(blocked["result"]["isError"], msg=flag_name)
+                self.assertEqual(blocked["result"]["structuredContent"]["error"]["code"], "FFMPEG_DISABLED", msg=flag_name)
+            self.assertEqual(spawned_cmds, [])
+
+            # 2b. Default call succeeds with zero subprocesses, builds manifest + media + subtitles
+            ok_resp = rw_srv.handle_request({
+                "jsonrpc": "2.0", "id": 203, "method": "tools/call",
+                "params": {"name": "dokitool_build_bundle", "arguments": {"url": "https://example.com/v/1"}},
+            })
+            self.assertFalse(ok_resp["result"]["isError"], msg=ok_resp)
+            sc = ok_resp["result"]["structuredContent"]
+            self.assertEqual(sc["status"], "ok")
+            self.assertEqual(sc["manifest"]["status"], "ok")
+            self.assertEqual(sc["manifest"]["provenance"]["parse_api_calls"], 1)
+            self.assertEqual(sc["manifest"]["subtitles"]["count"], 1)
+            self.assertEqual(sc["manifest"]["keyframes"]["status"], "skipped_disabled")
+            self.assertEqual(sc["manifest"]["asr_audio"]["status"], "skipped_disabled")
+            self.assertFalse(sc["manifest"]["honesty"]["semantic_video_understanding_executed"])
+            self.assertFalse(sc["manifest"]["honesty"]["asr_transcription_executed"])
+            self.assertTrue(Path(sc["manifest_path"]).is_file())
+            self.assertEqual(spawned_cmds, [])
+
+            # 2c. No-clobber by default; overwrite=True atomically replaces
+            no_clobber = rw_srv.handle_request({
+                "jsonrpc": "2.0", "id": 204, "method": "tools/call",
+                "params": {"name": "dokitool_build_bundle", "arguments": {"url": "https://example.com/v/1"}},
+            })
+            self.assertTrue(no_clobber["result"]["isError"])
+            overwritten = rw_srv.handle_request({
+                "jsonrpc": "2.0", "id": 205, "method": "tools/call",
+                "params": {"name": "dokitool_build_bundle", "arguments": {"url": "https://example.com/v/1", "overwrite": True}},
+            })
+            self.assertFalse(overwritten["result"]["isError"])
+
+            # 2d. Partial multi-item gallery returns isError=False with honest status="partial" & redacted URLs
+            partial_resp = rw_srv.handle_request({
+                "jsonrpc": "2.0", "id": 206, "method": "tools/call",
+                "params": {"name": "dokitool_build_bundle", "arguments": {"url": "https://example.com/partial-gallery", "all_items": True}},
+            })
+            self.assertFalse(partial_resp["result"]["isError"], msg=partial_resp)
+            psc = partial_resp["result"]["structuredContent"]
+            self.assertEqual(psc["status"], "partial")
+            self.assertEqual(psc["manifest"]["status"], "partial")
+            self.assertEqual(psc["manifest"]["ok_item_count"], 1)
+            self.assertEqual(psc["manifest"]["failed_item_count"], 1)
+            dumped = json.dumps(psc)
+            self.assertNotIn("LEAKED_SIGN_1", dumped)
+            self.assertNotIn("SECRET_XSEC", dumped)
+
+            # 2e. Invalid all_items + item_id combination rejected cleanly
+            bad_combo = rw_srv.handle_request({
+                "jsonrpc": "2.0", "id": 207, "method": "tools/call",
+                "params": {"name": "dokitool_build_bundle", "arguments": {"url": "https://example.com/v/1", "all_items": True, "item_id": "item-1"}},
+            })
+            self.assertTrue(bad_combo["result"]["isError"])
+            self.assertEqual(bad_combo["result"]["structuredContent"]["error"]["code"], "INVALID_INPUT")
+
+            # 2f. Pre-planted symlink bundle dir is rejected with SECURITY_ERROR even when overwrite=True
+            sym_out = tmp_path / "sym_bundles"
+            sym_out.mkdir()
+            (sym_out / "youtube_mcp123_bundle").symlink_to(outside_target)
+            sym_srv = mcp_server.DokiToolMCPServer(
+                self.client, allow_write=True, output_dir=sym_out, allow_ffmpeg=False, fetcher=self.local_fetcher
+            )
+            sym_resp = sym_srv.handle_request({
+                "jsonrpc": "2.0", "id": 208, "method": "tools/call",
+                "params": {"name": "dokitool_build_bundle", "arguments": {"url": "https://example.com/v/1", "overwrite": True}},
+            })
+            self.assertTrue(sym_resp["result"]["isError"])
+            self.assertEqual(sym_resp["result"]["structuredContent"]["error"]["code"], "SECURITY_ERROR")
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "intact")
+
+            # 3. Write + --allow-ffmpeg mode
+            ff_calls: list[list[str]] = []
+
+            def _fake_media_runner(cmd, **kwargs):
+                ff_calls.append(list(cmd))
+                exe = Path(cmd[0]).name
+                if exe == "ffprobe":
+                    payload = json.dumps({
+                        "format": {"duration": "4.0", "bit_rate": "128000", "format_name": "mp4"},
+                        "streams": [
+                            {"codec_type": "video", "codec_name": "h264", "width": 640, "height": 360},
+                            {"codec_type": "audio", "codec_name": "aac", "sample_rate": "44100", "channels": 2},
+                        ],
+                    })
+                    return subprocess.CompletedProcess(cmd, 0, payload, "")
+                # ffmpeg invocations: pass1 scene detect, keyframe extract, or ASR WAV export
+                out_arg = cmd[-1]
+                if out_arg == "-":
+                    return subprocess.CompletedProcess(cmd, 0, "", "[Parsed_showinfo] n:0 pts_time:1.0\n")
+                out_path = Path(out_arg)
+                if out_path.suffix == ".jpg":
+                    out_path.write_bytes(b"\xff\xd8\xff\xe0" + b"K" * 64 + b"\xff\xd9")
+                elif out_path.suffix == ".wav":
+                    out_path.write_bytes(b"RIFF" + b"\x00" * 100)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            ff_out = tmp_path / "ff_bundles"
+            ff_out.mkdir()
+            ff_srv = mcp_server.DokiToolMCPServer(
+                self.client,
+                allow_write=True,
+                output_dir=ff_out,
+                allow_ffmpeg=True,
+                fetcher=self.local_fetcher,
+                which_fn=lambda tool: f"/usr/bin/{tool}" if tool in ("ffmpeg", "ffprobe") else None,
+                subprocess_runner=_fake_media_runner,
+            )
+
+            # 3a. Even when --allow-ffmpeg is enabled on server, omitting opt-in flags runs ZERO ffmpeg/ffprobe calls
+            ff_default = ff_srv.handle_request({
+                "jsonrpc": "2.0", "id": 209, "method": "tools/call",
+                "params": {"name": "dokitool_build_bundle", "arguments": {"url": "https://example.com/v/1"}},
+            })
+            self.assertFalse(ff_default["result"]["isError"])
+            self.assertEqual(ff_calls, [], "Default dokitool_build_bundle must not spawn ffmpeg/ffprobe without explicit opt-in")
+
+            # 3b. Opting into extract_keyframes + prepare_asr_audio runs local ffmpeg/ffprobe and indexes outputs
+            ff_optin = ff_srv.handle_request({
+                "jsonrpc": "2.0", "id": 210, "method": "tools/call",
+                "params": {
+                    "name": "dokitool_build_bundle",
+                    "arguments": {
+                        "url": "https://example.com/v/1",
+                        "overwrite": True,
+                        "extract_keyframes": True,
+                        "prepare_asr_audio": True,
+                        "max_keyframes": 4,
+                    },
+                },
+            })
+            self.assertFalse(ff_optin["result"]["isError"], msg=ff_optin)
+            fsc = ff_optin["result"]["structuredContent"]
+            self.assertGreater(len(ff_calls), 0)
+            self.assertEqual(fsc["manifest"]["keyframes"]["status"], "extracted")
+            self.assertGreaterEqual(fsc["manifest"]["keyframes"]["kept_frames"], 1)
+            self.assertEqual(fsc["manifest"]["asr_audio"]["status"], "ready_for_downstream_asr_not_executed")
+            self.assertFalse(fsc["manifest"]["honesty"]["semantic_video_understanding_executed"])
+            self.assertFalse(fsc["manifest"]["honesty"]["asr_transcription_executed"])
 
 
 if __name__ == "__main__":
