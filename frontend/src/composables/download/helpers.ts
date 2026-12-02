@@ -47,6 +47,7 @@ export interface UseMediaDownloadOptions {
   selection: VideoSelection;
   locale?: { readonly value: string };
   onRetryingFailedChange?: (retrying: boolean) => void;
+  onCancellingAllChange?: (cancelling: boolean) => void;
   onRequireExtension?: () => unknown;
   resolveItem: (
     item: MediaItem,

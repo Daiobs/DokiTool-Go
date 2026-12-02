@@ -1,8 +1,12 @@
 <script setup>
 import AppIcon from './AppIcon.vue'
 import { computed, watch } from 'vue'
-import { resolveErrorGuidance } from '../core/media/errorGuidance'
-import { localizeApiErrorMessage } from '../utils/downloadI18n'
+import {
+  getLoadedErrorGuidance,
+  getLoadedParseErrorI18n,
+  loadParseErrorHelpers,
+  parseErrorModulesVersion,
+} from '../utils/parseErrorLoader'
 import { platformTabs } from '../utils/platforms'
 
 const props = defineProps({
@@ -79,9 +83,19 @@ const content = {
 const getContent = (locale) => content[locale] || content['zh-CN']
 
 const hasParseError = computed(() => Boolean(props.parseError))
+watch(
+  hasParseError,
+  (hasErr) => {
+    if (hasErr) void loadParseErrorHelpers().catch(() => {})
+  },
+  { immediate: true },
+)
 const displayParseError = computed(() => {
+  void parseErrorModulesVersion.value
   if (!props.parseError) return ''
-  return localizeApiErrorMessage(props.parseError, {
+  const i18n = getLoadedParseErrorI18n()
+  if (!i18n) return props.parseError
+  return i18n.localizeApiErrorMessage(props.parseError, {
     code: props.parseErrorCode,
     status: props.parseErrorStatus,
     retryAfterSeconds: props.parseErrorRetryAfter,
@@ -89,8 +103,11 @@ const displayParseError = computed(() => {
   })
 })
 const errorGuidance = computed(() => {
+  void parseErrorModulesVersion.value
   if (!props.parseError) return null
-  return resolveErrorGuidance({
+  const mod = getLoadedErrorGuidance()
+  if (!mod) return null
+  return mod.resolveErrorGuidance({
     code: props.parseErrorCode,
     status: props.parseErrorStatus,
     message: props.parseError,

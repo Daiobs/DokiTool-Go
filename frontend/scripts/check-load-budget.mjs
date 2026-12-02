@@ -58,6 +58,19 @@ assert.ok(
     !keys.has(extensionModalKey),
   'youtubeHelperCore, helperValidation, useMediaDownload, DownloadCard, and ExtensionDownloadModal must not be in the initial static import graph',
 );
+const forbiddenInitialChunkTokens = [
+  'downloadI18n',
+  'errorGuidance',
+  'parseErrorI18n',
+  'extendedIconPaths',
+];
+for (const token of forbiddenInitialChunkTokens) {
+  assert.ok(
+    ![...keys].some(key => key.includes(token)) &&
+      ![...files].some(file => file.includes(token)),
+    `${token} must remain outside the index.html initial static import graph`,
+  );
+}
 assert.ok(
   manifest['monitor.html'],
   'Expected monitor.html multi-page entry in Vite manifest',

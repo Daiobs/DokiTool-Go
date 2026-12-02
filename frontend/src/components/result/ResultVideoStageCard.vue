@@ -279,6 +279,7 @@ const emit = defineEmits([
         :collections="collections"
         :active-collection="activeCollection"
         :resolving-ids="resolvingIds"
+        :locale="locale"
         @select="emit('select-video', $event)"
         @toggle="emit('toggle-video', $event)"
         @select-all="emit('select-all-videos')"

@@ -35,11 +35,22 @@ export function isWebTaskBatchRetryableFailed(task: DownloadTask): boolean {
   );
 }
 
+export function isWebTaskBatchCancellable(task: DownloadTask): boolean {
+  return (
+    !task.observation &&
+    !task.recoveryExpired &&
+    (task.status === "queued" ||
+      task.status === "preparing" ||
+      task.status === "downloading")
+  );
+}
+
 export function createTaskControls(deps: {
   videoStore: ReturnType<typeof useVideoStore>;
   showToast: (message: string, type?: ToastType, duration?: number) => unknown;
   getLocale?: () => string;
   onRetryingFailedChange?: (retrying: boolean) => void;
+  onCancellingAllChange?: (cancelling: boolean) => void;
   loadStreaming: StreamingLoader;
   taskFor: (id: number) => DownloadTask | undefined;
   pendingTaskActions: Set<number>;
@@ -85,6 +96,7 @@ export function createTaskControls(deps: {
   ) => formatDownloadText(key, getLocale(), params);
 
   let retryingFailedBatch = false;
+  let cancellingAllBatch = false;
 
   const matchesSettledAttempt = (snapshot: DownloadTask) => {
     const current = taskFor(snapshot.id);
@@ -152,6 +164,77 @@ export function createTaskControls(deps: {
       }
     }
     if (currentAttempt()) videoStore.cancelDownload(id);
+  }
+
+  async function cancelAllDownloads(ids?: number[]): Promise<void> {
+    if (cancellingAllBatch) return;
+    const candidateIds = Array.isArray(ids)
+      ? Array.from(new Set(ids))
+      : videoStore.downloads
+          .filter(isWebTaskBatchCancellable)
+          .map((task) => task.id);
+    if (!candidateIds.length) return;
+
+    cancellingAllBatch = true;
+    deps.onCancellingAllChange?.(true);
+    const claimedIds: number[] = [];
+    try {
+      for (const id of candidateIds) {
+        const current = taskFor(id);
+        if (
+          !current ||
+          !isWebTaskBatchCancellable(current) ||
+          pendingTaskActions.has(id)
+        ) {
+          continue;
+        }
+        pendingTaskActions.add(id);
+        claimedIds.push(id);
+      }
+
+      if (!claimedIds.length) {
+        showToast(t("toast_cancel_all_none"), "info");
+        return;
+      }
+
+      // Cancel every claimed Web task individually via handleCancelDownload so:
+      // - native direct-write / blob / segment / archive transfers abort cleanly,
+      // - SW streaming tasks confirm cancellation through cancelStreaming(deliveryId),
+      // - extension-delegated tasks fire only their own WEB_EXT_CANCEL_TASK via AbortSignal
+      //   without ever cancelling unrelated extension-side tasks.
+      await Promise.allSettled(claimedIds.map((id) => handleCancelDownload(id)));
+
+      let cancelledCount = 0;
+      let unconfirmedCount = 0;
+      for (const id of claimedIds) {
+        const after = taskFor(id);
+        if (!after || after.status === "cancelled") {
+          cancelledCount += 1;
+        } else if (after.observation === "unknown") {
+          unconfirmedCount += 1;
+        }
+      }
+
+      if (cancelledCount > 0 && unconfirmedCount > 0) {
+        showToast(
+          t("toast_cancel_all_partial", {
+            cancelled: cancelledCount,
+            unconfirmed: unconfirmedCount,
+          }),
+          "warning",
+        );
+      } else if (cancelledCount > 0) {
+        showToast(t("toast_cancel_all_done", { count: cancelledCount }), "info");
+      } else if (unconfirmedCount > 0) {
+        showToast(t("err_check_browser_downloads"), "warning");
+      } else {
+        showToast(t("toast_cancel_all_none"), "info");
+      }
+    } finally {
+      for (const id of claimedIds) pendingTaskActions.delete(id);
+      cancellingAllBatch = false;
+      deps.onCancellingAllChange?.(false);
+    }
   }
 
   function handleRefreshDownload(id: number): Promise<void> {
@@ -499,6 +582,7 @@ export function createTaskControls(deps: {
 
   return {
     handleCancelDownload,
+    cancelAllDownloads,
     handleRetryDownload,
     handleRetryFailedDownloads,
     handleRefreshDownload,

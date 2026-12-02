@@ -18,7 +18,10 @@ const props = defineProps<{
   collections?: MediaGroup[];
   /** 当前合集序号 */
   activeCollection?: number;
+  locale?: string;
 }>();
+
+const isEn = computed(() => props.locale === "en");
 
 const emit = defineEmits<{
   (e: "select", index: number): void;
@@ -61,6 +64,7 @@ const quality = (item: MediaItem) =>
         item.variants.find(
           (variant) => variant.id === item.default?.variant_id,
         ),
+        props.locale,
       )
     : "";
 const cover = (item: MediaItem) =>
@@ -135,7 +139,7 @@ const playlistCards = computed(() =>
       class="vlib-toolbar"
     >
       <span class="vlib-toolbar-count">
-        已选 <strong>{{ selectedCount }}</strong> / {{ allCount }}
+        {{ isEn ? "Selected" : "已选" }} <strong>{{ selectedCount }}</strong> / {{ allCount }}
       </span>
       <div class="vlib-toolbar-actions">
         <button
@@ -143,7 +147,15 @@ const playlistCards = computed(() =>
           :disabled="disabled"
           @click="allSelected ? emit('clear-selection') : emit('select-all')"
         >
-          {{ allSelected ? "清空" : "全选" }}
+          {{
+            allSelected
+              ? isEn
+                ? "Clear"
+                : "清空"
+              : isEn
+                ? "Select all"
+                : "全选"
+          }}
         </button>
       </div>
     </div>
@@ -201,7 +213,7 @@ const playlistCards = computed(() =>
           <span
             v-if="resolvingIds?.has(v.id)"
             class="vlib-ep-resolving"
-            aria-label="解析中"
+            :aria-label="isEn ? 'Resolving' : '解析中'"
           >
             <AppIcon class="fas fa-spinner fa-spin"></AppIcon>
           </span>

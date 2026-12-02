@@ -1,4 +1,5 @@
 <script setup>
+import '../utils/extendedIconPaths'
 import AppIcon from './AppIcon.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { formatRemainingEta } from '../core/media/transferEta'
@@ -14,8 +15,9 @@ const props = defineProps({
   downloads: { type: Array, default: () => [] },
   locale: { type: String, default: 'zh-CN' },
   retryingFailed: { type: Boolean, default: false },
+  cancellingAll: { type: Boolean, default: false },
 })
-const emit = defineEmits(['cancel', 'retry', 'retry-failed', 'refresh', 'query', 'handoff', 'clear-completed', 'open-folder'])
+const emit = defineEmits(['cancel', 'cancel-all', 'retry', 'retry-failed', 'refresh', 'query', 'handoff', 'clear-completed', 'open-folder'])
 const isEn = computed(() => props.locale === 'en')
 
 const filenameWarningRemediation = computed(() =>
@@ -91,6 +93,19 @@ const retryableFailedIds = computed(() =>
   props.downloads
     .filter(item => isRowRetryable(item) && (item.status === 'failed' || item.status === 'interrupted'))
     .map(item => item.id),
+)
+const cancellableActiveIds = computed(() =>
+  props.downloads
+    .filter(
+      item =>
+        !item.observation &&
+        !item.recoveryExpired &&
+        ['queued', 'preparing', 'downloading'].includes(item.status),
+    )
+    .map(item => item.id),
+)
+const hasDualBatchActions = computed(
+  () => cancellableActiveIds.value.length >= 2 && retryableFailedIds.value.length >= 2,
 )
 const etaText = (item) => {
   if (
@@ -442,42 +457,87 @@ onBeforeUnmount(stopCollapseTimer)
     </section>
 
     <div
-      class="theme-colors bg-white dark:bg-slate-800 rounded-xl shadow-2xl border border-slate-100 dark:border-slate-700 px-3 py-2 flex items-center justify-between gap-2"
+      class="theme-colors bg-white dark:bg-slate-800 rounded-xl shadow-2xl border border-slate-100 dark:border-slate-700 px-3 py-2"
     >
-      <button type="button" @click="togglePanel" :aria-expanded="expanded" aria-controls="download-panel-list"
-        :aria-label="expanded ? (isEn ? 'Collapse download tasks' : '收起下载任务') : (isEn ? 'Expand download tasks' : '展开下载任务')"
-        class="theme-colors min-w-0 flex-1 flex items-center gap-2 py-1 text-sm text-slate-600 dark:text-slate-300 text-left" :title="summary">
-        <AppIcon class="fas fa-cloud-download-alt text-indigo-500" />
-        <span class="truncate flex-1" aria-live="polite">{{ summary }}</span>
-        <AppIcon :class="['fas text-xs', expanded ? 'fa-chevron-down' : 'fa-chevron-up']" />
-      </button>
+      <div class="flex items-center justify-between gap-2">
+        <button type="button" @click="togglePanel" :aria-expanded="expanded" aria-controls="download-panel-list"
+          :aria-label="expanded ? (isEn ? 'Collapse download tasks' : '收起下载任务') : (isEn ? 'Expand download tasks' : '展开下载任务')"
+          class="theme-colors min-w-0 flex-1 flex items-center gap-2 py-1 text-sm text-slate-600 dark:text-slate-300 text-left" :title="summary">
+          <AppIcon class="fas fa-cloud-download-alt text-indigo-500" />
+          <span class="truncate flex-1" aria-live="polite">{{ summary }}</span>
+          <AppIcon :class="['fas text-xs', expanded ? 'fa-chevron-down' : 'fa-chevron-up']" />
+        </button>
 
-      <button
-        v-if="retryableFailedIds.length >= 2"
-        type="button"
-        data-download-retry-failed
-        :disabled="retryingFailed"
-        @click="emit('retry-failed', retryableFailedIds)"
-        class="px-2 py-0.5 rounded-md text-xs font-medium shrink-0 whitespace-nowrap border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 disabled:opacity-60 disabled:cursor-wait transition-colors"
-        :title="isEn ? `Retry ${retryableFailedIds.length} failed downloads` : `一键重试 ${retryableFailedIds.length} 个失败任务`"
-      >
-        {{
-          retryingFailed
-            ? (isEn ? 'Retrying…' : '重试中…')
-            : (isEn ? `Retry failed (${retryableFailedIds.length})` : `重试失败 (${retryableFailedIds.length})`)
-        }}
-      </button>
+        <button
+          v-if="cancellableActiveIds.length >= 2 && !hasDualBatchActions"
+          type="button"
+          data-download-cancel-all
+          :disabled="cancellingAll"
+          @click="emit('cancel-all', cancellableActiveIds)"
+          class="px-2 py-0.5 rounded-md text-xs font-medium shrink-0 whitespace-nowrap border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 disabled:opacity-60 disabled:cursor-wait transition-colors"
+          :title="isEn ? `Cancel ${cancellableActiveIds.length} active downloads` : `一键取消 ${cancellableActiveIds.length} 个进行中任务`"
+        >
+          {{ cancellingAll ? (isEn ? 'Cancelling…' : '取消中…') : (isEn ? 'Cancel all' : '全部取消') }}
+        </button>
 
-      <button
-        v-if="settledCount"
-        type="button"
-        @click="emit('clear-completed', 'all')"
-        :aria-label="isEn ? 'Clear finished' : '清除已结束'"
-        :title="isEn ? 'Clear finished' : '清除已结束'"
-        class="text-xs shrink-0 whitespace-nowrap text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
+        <button
+          v-if="retryableFailedIds.length >= 2 && !hasDualBatchActions"
+          type="button"
+          data-download-retry-failed
+          :disabled="retryingFailed"
+          @click="emit('retry-failed', retryableFailedIds)"
+          class="px-2 py-0.5 rounded-md text-xs font-medium shrink-0 whitespace-nowrap border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 disabled:opacity-60 disabled:cursor-wait transition-colors"
+          :title="isEn ? `Retry ${retryableFailedIds.length} failed downloads` : `一键重试 ${retryableFailedIds.length} 个失败任务`"
+        >
+          {{
+            retryingFailed
+              ? (isEn ? 'Retrying…' : '重试中…')
+              : (isEn ? `Retry failed (${retryableFailedIds.length})` : `重试失败 (${retryableFailedIds.length})`)
+          }}
+        </button>
+
+        <button
+          v-if="settledCount"
+          type="button"
+          @click="emit('clear-completed', 'all')"
+          :aria-label="isEn ? 'Clear finished' : '清除已结束'"
+          :title="isEn ? 'Clear finished' : '清除已结束'"
+          class="text-xs shrink-0 whitespace-nowrap text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
+        >
+          {{ (retryableFailedIds.length >= 2 || cancellableActiveIds.length >= 2) ? (isEn ? 'Clear' : '清除') : (isEn ? 'Clear finished' : '清除已结束') }}
+        </button>
+      </div>
+
+      <div
+        v-if="hasDualBatchActions"
+        data-download-dual-batch-bar
+        class="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700/70 flex items-center justify-end gap-1.5"
       >
-        {{ retryableFailedIds.length >= 2 ? (isEn ? 'Clear' : '清除') : (isEn ? 'Clear finished' : '清除已结束') }}
-      </button>
+        <button
+          type="button"
+          data-download-cancel-all
+          :disabled="cancellingAll"
+          @click="emit('cancel-all', cancellableActiveIds)"
+          class="px-2 py-0.5 rounded-md text-xs font-medium shrink-0 whitespace-nowrap border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 disabled:opacity-60 disabled:cursor-wait transition-colors"
+          :title="isEn ? `Cancel ${cancellableActiveIds.length} active downloads` : `一键取消 ${cancellableActiveIds.length} 个进行中任务`"
+        >
+          {{ cancellingAll ? (isEn ? 'Cancelling…' : '取消中…') : (isEn ? 'Cancel all' : '全部取消') }}
+        </button>
+        <button
+          type="button"
+          data-download-retry-failed
+          :disabled="retryingFailed"
+          @click="emit('retry-failed', retryableFailedIds)"
+          class="px-2 py-0.5 rounded-md text-xs font-medium shrink-0 whitespace-nowrap border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 disabled:opacity-60 disabled:cursor-wait transition-colors"
+          :title="isEn ? `Retry ${retryableFailedIds.length} failed downloads` : `一键重试 ${retryableFailedIds.length} 个失败任务`"
+        >
+          {{
+            retryingFailed
+              ? (isEn ? 'Retrying…' : '重试中…')
+              : (isEn ? `Retry failed (${retryableFailedIds.length})` : `重试失败 (${retryableFailedIds.length})`)
+          }}
+        </button>
+      </div>
     </div>
   </div>
 </template>

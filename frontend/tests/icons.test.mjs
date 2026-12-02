@@ -4,6 +4,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { createRenderer, createSSRApp, h, markRaw, nextTick, ref } from 'vue';
 import { renderToString } from '@vue/server-renderer';
 import * as icons from '../src/utils/iconPaths.ts';
+import '../src/utils/extendedIconPaths.ts';
 import { loadSfc } from './helpers/loadSfc.mjs';
 
 let AppIcon;
@@ -16,7 +17,7 @@ test('every icon used by templates and dynamic status/platform maps has a local 
     const entries = await readdir(folder, { withFileTypes: true });
     const files = await Promise.all(entries.map(entry => {
       const url = new URL(entry.name + (entry.isDirectory() ? '/' : ''), folder);
-      return entry.isDirectory() ? collect(url) : /\.(vue|ts|js)$/.test(entry.name) && entry.name !== 'iconPaths.ts'
+      return entry.isDirectory() ? collect(url) : /\.(vue|ts|js)$/.test(entry.name) && entry.name !== 'iconPaths.ts' && entry.name !== 'extendedIconPaths.ts'
         ? readFile(url, 'utf8').then(text => [text]) : [];
     }));
     return files.flat();

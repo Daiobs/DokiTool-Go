@@ -1,4 +1,5 @@
 <script setup>
+import '../utils/extendedIconPaths'
 import AppIcon from './AppIcon.vue'
 import { useVideoStore } from '../stores/video'
 

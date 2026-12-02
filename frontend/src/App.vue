@@ -269,6 +269,7 @@ const ensureVideoSelection = () => {
 };
 
 const retryingFailedDownloads = ref(false);
+const cancellingAllDownloads = ref(false);
 let downloadCtrl;
 let mediaDownloadPromise;
 const ensureMediaDownload = () => {
@@ -285,6 +286,9 @@ const ensureMediaDownload = () => {
         locale,
         onRetryingFailedChange: (v) => {
           retryingFailedDownloads.value = v;
+        },
+        onCancellingAllChange: (v) => {
+          cancellingAllDownloads.value = v;
         },
         onRequireExtension: openExtensionModal,
         resolveItem,
@@ -319,6 +323,7 @@ const downloadLiveVideo = forwardDownloadAction("downloadLiveVideo");
 const downloadLiveCover = forwardDownloadAction("downloadLiveCover");
 const downloadImage = forwardDownloadAction("downloadImage");
 const handleCancelDownload = forwardDownloadAction("handleCancelDownload");
+const handleCancelAllDownloads = forwardDownloadAction("cancelAllDownloads");
 const handleRetryDownload = forwardDownloadAction("handleRetryDownload");
 const handleRetryFailedDownloads = forwardDownloadAction(
   "handleRetryFailedDownloads",
@@ -615,7 +620,9 @@ onUnmounted(() => {
       :downloads="videoStore.downloads"
       :locale="locale"
       :retrying-failed="retryingFailedDownloads"
+      :cancelling-all="cancellingAllDownloads"
       @cancel="handleCancelDownload"
+      @cancel-all="handleCancelAllDownloads"
       @retry="handleRetryDownload"
       @retry-failed="handleRetryFailedDownloads"
       @refresh="handleRefreshDownload"
