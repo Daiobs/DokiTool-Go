@@ -96,6 +96,7 @@ const etaText = (item) => {
   if (
     item.progressKind !== 'bytes' ||
     item.status !== 'downloading' ||
+    item.totalIsExact !== true ||
     item.observation ||
     item.recoveryExpired ||
     item.extPhase === 'muxing' ||

@@ -2,7 +2,7 @@ import test, { before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import * as vue from "vue";
-import { loadSfc } from "./helpers/loadSfc.mjs";
+import { loadSfc, loadSfcModule } from "./helpers/loadSfc.mjs";
 import {
   loadExtensionFlowModules,
   loadSidePanelSfc,
@@ -1278,4 +1278,433 @@ test("Finding C: handleRetryFailedDownloads excludes immediate false and immedia
   finishInFlight();
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(pendingTaskActions.has(201), false, "In-flight task releases pending lock after completion");
+});
+
+test("Finding D: parse errors created in EN switch bidirectionally EN <-> zh-CN without losing raw server diagnostics", async () => {
+  const toasts = [];
+  const store = {
+    loading: false,
+    error: "",
+    result: null,
+    selectedItemIndex: 0,
+    parseDuration: 0,
+    parseSource: "",
+    setLoading(v) { this.loading = v; },
+    setError(v) { this.error = v; },
+    setResult(v) { this.result = v; },
+    clearResult() { this.result = null; },
+    setSelectedItemIndex(v) { this.selectedItemIndex = v; },
+    setParseDuration(v) { this.parseDuration = v; },
+    setParseSource(v) { this.parseSource = v; },
+  };
+  const locale = ref("en");
+  const parser = useVideoParser({
+    videoStore: store,
+    locale,
+    showToast: (msg, type) => toasts.push({ msg, type }),
+  });
+
+  const renderHeroError = () => {
+    const tree = mountSfcTree(HeroSection, {
+      inputUrl: parser.inputUrl.value,
+      isReady: true,
+      isLoading: false,
+      isError: Boolean(parser.parseError.value),
+      parseError: parser.parseError.value,
+      parseErrorCode: parser.parseErrorCode.value,
+      parseErrorStatus: parser.parseErrorStatus.value,
+      parseErrorRetryAfter: parser.parseErrorRetryAfter.value,
+      platformMismatch: parser.platformMismatchDetected.value,
+      locale: locale.value,
+      currentPlatform: parser.currentPlatform.value,
+    });
+    try {
+      const msgNode = tree.findAll((n) => String(n.props?.class || "").includes("parse-error-message"))[0];
+      return msgNode ? tree.textOf(msgNode).trim() : "";
+    } finally {
+      tree.unmount();
+    }
+  };
+
+  const prevFetch = globalThis.fetch;
+  try {
+    // 1. Backend known Chinese error triggered while in EN -> EN -> zh-CN -> EN roundtrip
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          schema_version: "1.0",
+          code: "UNSUPPORTED_PLATFORM",
+          error: { code: "UNSUPPORTED_PLATFORM", message: "暂不支持该平台链接解析", retryable: false },
+        }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      );
+    parser.inputUrl.value = "https://unsupported.example.test/post/1";
+    await parser.parseVideo();
+    assert.equal(parser.parseError.value, "This platform is not currently supported.");
+    assert.equal(renderHeroError(), "This platform is not currently supported.");
+
+    locale.value = "zh-CN";
+    assert.equal(parser.parseError.value, "暂不支持该平台链接解析");
+    assert.equal(renderHeroError(), "暂不支持该平台链接解析");
+
+    locale.value = "en";
+    assert.equal(parser.parseError.value, "This platform is not currently supported.");
+    assert.equal(renderHeroError(), "This platform is not currently supported.");
+
+    // 2. Backend 503 circuit breaker with Retry-After triggered in EN -> restores original Chinese in zh-CN
+    const cbRaw = "小红书上游服务暂时响应异常，已触发快速保护，请稍后重试";
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          schema_version: "1.0",
+          code: "UPSTREAM_UNAVAILABLE",
+          error: {
+            code: "UPSTREAM_UNAVAILABLE",
+            message: cbRaw,
+            retryable: true,
+            retry_after_seconds: 15,
+          },
+        }),
+        { status: 503, headers: { "content-type": "application/json", "retry-after": "15" } },
+      );
+    parser.inputUrl.value = "https://www.xiaohongshu.com/explore/abc123";
+    await parser.parseVideo();
+    assert.match(parser.parseError.value, /15s/);
+    assert.ok(!/[\u4e00-\u9fff]/.test(parser.parseError.value));
+
+    locale.value = "zh-CN";
+    assert.equal(parser.parseError.value, cbRaw);
+    assert.equal(renderHeroError(), cbRaw);
+
+    // 3. Invalid URL error triggered in EN -> switches back to zh-CN cleanly
+    locale.value = "en";
+    parser.inputUrl.value = "   ";
+    await parser.parseVideo();
+    assert.equal(parser.parseError.value, "Please enter a valid share link.");
+    locale.value = "zh-CN";
+    assert.equal(parser.parseError.value, "请输入有效分享链接");
+    locale.value = "en";
+    assert.equal(parser.parseError.value, "Please enter a valid share link.");
+
+    // 4. HTTP 502 non-JSON error triggered in EN -> switches back to zh-CN cleanly
+    globalThis.fetch = async () =>
+      new Response("upstream gateway error", { status: 502, headers: { "content-type": "text/plain" } });
+    parser.inputUrl.value = "https://www.douyin.com/video/1234567890123456789";
+    await parser.parseVideo();
+    assert.equal(parser.parseError.value, "API returned invalid data (HTTP 502)");
+    locale.value = "zh-CN";
+    assert.equal(parser.parseError.value, "接口返回无效数据（HTTP 502）");
+
+    // 5. Client platform mismatch triggered in EN -> switches back to zh-CN cleanly
+    locale.value = "en";
+    parser.selectPlatform("bilibili");
+    parser.inputUrl.value = "https://www.douyin.com/video/9876543210987654321";
+    await parser.parseVideo();
+    assert.match(parser.parseError.value, /Link does not match the selected platform/i);
+    locale.value = "zh-CN";
+    assert.equal(parser.parseError.value, "链接与所选平台不匹配，请切回「所有平台」再试");
+
+    // 6. Unknown upstream diagnostic triggered in EN stays verbatim in both EN and zh-CN
+    const unknownDiag = "自定义上游诊断：该稿件仅限认证用户观看 (err=40312)";
+    locale.value = "en";
+    parser.selectPlatform("all");
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          schema_version: "1.0",
+          code: "UPSTREAM_BLOCKED",
+          error: { code: "UPSTREAM_BLOCKED", message: unknownDiag, retryable: false },
+        }),
+        { status: 403, headers: { "content-type": "application/json" } },
+      );
+    parser.inputUrl.value = "https://www.douyin.com/video/1122334455667788990";
+    await parser.parseVideo();
+    assert.equal(parser.parseError.value, unknownDiag);
+    locale.value = "zh-CN";
+    assert.equal(parser.parseError.value, unknownDiag);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("Finding E: Web fails closed (totalIsExact=false, ETA hidden) when paired with legacy v0.1.2 extension omitting totalIsExact", async (t) => {
+  const PROD_ORIGIN = "https://snap.dokitool.com";
+  const { useMediaDownload } = await loadSfcModule(
+    new URL("../src/composables/useMediaDownload.ts", import.meta.url),
+    { modules: { "../services/apiConfig": { apiConfig: { baseUrl: PROD_ORIGIN } } } },
+  );
+  const { useVideoSelection } = await loadSfcModule(
+    new URL("../src/composables/useVideoSelection.ts", import.meta.url),
+    { modules: { "../services/apiConfig": { apiConfig: { baseUrl: PROD_ORIGIN } } } },
+  );
+  const { invalidateExtensionPingCache } = await loadSfcModule(
+    new URL("../src/services/extensionBridge.ts", import.meta.url),
+  );
+
+  const prevChrome = globalThis.chrome;
+  // Simulate legacy v0.1.2 extension first (omits totalIsExact), then modern exact=true, then exact=false, then completed
+  let pollStage = "legacy_omitted";
+  globalThis.chrome = {
+    runtime: {
+      sendMessage(_extId, msg, cb) {
+        if (msg.type === "WEB_EXT_PING") {
+          cb({
+            ok: true,
+            data: {
+              version: "0.1.2",
+              extensionId: "ihamkldlkdibleacagiejklpfofapkpo",
+              capabilities: ["dash_mux", "direct_download"],
+            },
+          });
+          return;
+        }
+        if (msg.type === "WEB_EXT_ENQUEUE_MEDIA") {
+          cb({ ok: true, data: { taskId: "ext-legacy-1", status: "queued" } });
+          return;
+        }
+        if (msg.type === "WEB_EXT_GET_TASK_STATUS") {
+          if (pollStage === "completed") {
+            cb({
+              ok: true,
+              data: {
+                taskId: msg.taskId,
+                status: "completed",
+                phase: "completed",
+                progress: 100,
+                loadedBytes: 40_000_000,
+                totalBytes: 40_000_000,
+                speedBytesPerSec: 0,
+                filename: "bili_legacy.mp4",
+              },
+            });
+            return;
+          }
+          const base = {
+            taskId: msg.taskId,
+            status: "active",
+            phase: "downloading",
+            progress: 50,
+            loadedBytes: 20_000_000,
+            totalBytes: 40_000_000,
+            speedBytesPerSec: 2_000_000,
+            filename: "bili_legacy.mp4",
+          };
+          if (pollStage === "modern_exact_true") {
+            cb({ ok: true, data: { ...base, totalIsExact: true } });
+            return;
+          }
+          if (pollStage === "modern_exact_false") {
+            cb({ ok: true, data: { ...base, totalIsExact: false } });
+            return;
+          }
+          // legacy_omitted: v0.1.2 payload has totalBytes but omits totalIsExact
+          cb({ ok: true, data: base });
+          return;
+        }
+        cb({ ok: true, data: {} });
+      },
+    },
+  };
+  invalidateExtensionPingCache();
+
+  const waitFor = async (pred, timeoutMs = 4000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (pred()) return;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    throw new Error("waitFor timeout");
+  };
+
+  let seq = 1;
+  const store = vue.reactive({
+    resultData: {
+      platform: "bilibili",
+      content_id: "BV1LegacyEtaTest",
+      title: "Legacy Extension ETA Compatibility",
+      source_url: "https://www.bilibili.com/video/BV1LegacyEtaTest",
+      default_item_id: "item-1",
+      items: [
+        {
+          id: "item-1",
+          index: 1,
+          type: "video",
+          title: "P1",
+          state: "ready",
+          default: { variant_id: "bili-1080p" },
+          variants: [
+            {
+              id: "bili-1080p",
+              label: "1080P",
+              state: "ready",
+              metadata: {
+                width: 1920,
+                height: 1080,
+                extension: "mp4",
+                container: "mp4",
+                video_codec: "avc1.640032",
+                audio_codec: "mp4a.40.2",
+                mime_type: "video/mp4",
+                has_audio: true,
+                evidence: "upstream",
+              },
+              delivery: {
+                kind: "mux",
+                output: { container: "mp4", extension: "mp4", mime_type: "video/mp4" },
+                resources: [
+                  {
+                    id: "v",
+                    role: "video",
+                    metadata: { width: 1920, height: 1080, container: "mp4", evidence: "upstream" },
+                    delivery: {
+                      kind: "file",
+                      sources: [
+                        {
+                          id: "sv",
+                          url: "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/v.m4s",
+                          size_bytes: 30_000_000,
+                        },
+                      ],
+                    },
+                  },
+                  {
+                    id: "a",
+                    role: "audio",
+                    metadata: { container: "m4a", evidence: "upstream" },
+                    delivery: {
+                      kind: "file",
+                      sources: [
+                        {
+                          id: "sa",
+                          url: "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/a.m4s",
+                          size_bytes: 10_000_000,
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    },
+    resultVersion: 1,
+    downloads: [],
+    addDownload(init) {
+      const id = seq++;
+      store.downloads.push(
+        vue.reactive({
+          id,
+          status: "queued",
+          progressKind: "bytes",
+          percent: 0,
+          loaded: 0,
+          total: 0,
+          speed: 0,
+          ...init,
+        }),
+      );
+      return id;
+    },
+    updateDownload(id, patch) {
+      const row = store.downloads.find((d) => d.id === id);
+      if (row) Object.assign(row, patch);
+    },
+    removeDownload(id) {
+      const idx = store.downloads.findIndex((d) => d.id === id);
+      if (idx >= 0) store.downloads.splice(idx, 1);
+    },
+    cancelDownload(id) {
+      const row = store.downloads.find((d) => d.id === id);
+      if (row) {
+        row.abortController?.abort();
+        row.status = "cancelled";
+        row.abortController = null;
+      }
+    },
+  });
+
+  try {
+    const selection = useVideoSelection({ videoStore: store });
+    selection.reset();
+    const dl = useMediaDownload({
+      videoStore: store,
+      showToast: () => {},
+      selection,
+    });
+
+    const dlPromise = dl.downloadMainVideo();
+    await waitFor(() => store.downloads[0]?.loaded === 20_000_000);
+
+    // 1. Legacy v0.1.2 extension omits totalIsExact -> Web MUST fail closed to totalIsExact=false
+    assert.equal(store.downloads[0].total, 40_000_000);
+    assert.equal(store.downloads[0].speed, 2_000_000);
+    assert.equal(
+      store.downloads[0].totalIsExact,
+      false,
+      "Legacy extension omitting totalIsExact must fail closed to totalIsExact=false",
+    );
+
+    const view = await mountDownloadCard(t, [{ ...store.downloads[0] }], { locale: "zh-CN" });
+    assert.equal(
+      descendants(view.root, (n) => "data-download-eta" in (n.props || {})).length,
+      0,
+      "Web DownloadCard must suppress ETA when legacy extension omits totalIsExact",
+    );
+
+    // 2. Modern extension explicitly confirms totalIsExact: true -> ETA appears honestly
+    pollStage = "modern_exact_true";
+    await waitFor(() => store.downloads[0]?.totalIsExact === true);
+    view.state.value = [{ ...store.downloads[0] }];
+    await view.flush();
+    const zhEta = descendants(view.root, (n) => "data-download-eta" in (n.props || {}));
+    assert.equal(zhEta.length, 1);
+    assert.match(textOf(zhEta[0]), /剩余 10 秒/);
+
+    view.locale.value = "en";
+    await view.flush();
+    const enEta = descendants(view.root, (n) => "data-download-eta" in (n.props || {}));
+    assert.equal(enEta.length, 1);
+    assert.match(textOf(enEta[0]), /10s left/);
+
+    // 3. Modern extension explicitly marks totalIsExact: false -> ETA hides again
+    pollStage = "modern_exact_false";
+    await waitFor(() => store.downloads[0]?.totalIsExact === false);
+    view.state.value = [{ ...store.downloads[0] }];
+    await view.flush();
+    assert.equal(
+      descendants(view.root, (n) => "data-download-eta" in (n.props || {})).length,
+      0,
+    );
+
+    // 4. Belt-and-suspenders UI guard: even if a task object omits totalIsExact (undefined), DownloadCard hides ETA
+    view.state.value = [
+      {
+        id: 99,
+        filename: "unverified_undefined.mp4",
+        status: "downloading",
+        progressKind: "bytes",
+        loaded: 20_000_000,
+        total: 40_000_000,
+        speed: 2_000_000,
+        percent: 50,
+      },
+    ];
+    await view.flush();
+    assert.equal(
+      descendants(view.root, (n) => "data-download-eta" in (n.props || {})).length,
+      0,
+      "Web DownloadCard must never render ETA unless totalIsExact === true",
+    );
+    view.stop();
+
+    // Finish polling cleanly
+    pollStage = "completed";
+    await waitFor(() => store.downloads[0]?.status === "completed");
+    await dlPromise;
+  } finally {
+    globalThis.chrome = prevChrome;
+    invalidateExtensionPingCache();
+  }
 });

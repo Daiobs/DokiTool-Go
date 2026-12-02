@@ -1086,12 +1086,9 @@ export function useMediaDownload({
     fileTaskSelections.set(id, selectionKey);
     const controller = params.controller ?? new AbortController();
     const startedAt = Date.now();
-    const initialTotalIsExact =
-      payload.kind === "dash_mux"
-        ? Boolean(payload.dashMux.videoSize && payload.dashMux.audioSize)
-        : payload.kind === "youtube_mux"
-          ? Boolean(payload.youtubeMux.videoSize && payload.youtubeMux.audioSize)
-          : false;
+    // Stay fail-closed until the extension explicitly confirms totalIsExact === true
+    // on live status polls (protects against legacy v0.1.2 extensions omitting totalIsExact).
+    const initialTotalIsExact = false;
     videoStore.updateDownload(id, {
       filename,
       ...(payload.kind === "youtube_direct" ? { url: payload.url } : {}),
@@ -1410,12 +1407,11 @@ export function useMediaDownload({
               }
 
               const effectiveTotal = st.totalBytes || payload.sizeBytes || 0;
+              // Fail closed when talking to older extensions (e.g. v0.1.2) that omit
+              // `totalIsExact` in WEB_EXT_GET_TASK_STATUS so Web ETA never treats an
+              // unverified metadata total as confirmed exact.
               const effectiveTotalIsExact =
-                typeof st.totalIsExact === "boolean"
-                  ? st.totalIsExact
-                  : st.totalBytes > 0
-                    ? undefined
-                    : false;
+                typeof st.totalIsExact === "boolean" ? st.totalIsExact : false;
               videoStore.updateDownload(id, {
                 filename: displayName,
                 status: st.phase === "queued" ? "queued" : "downloading",
