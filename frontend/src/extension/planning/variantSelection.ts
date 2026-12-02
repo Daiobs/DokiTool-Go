@@ -439,7 +439,9 @@ export function selectVariantByPreference(
     if (item.type !== "audio" && isStandaloneAudioVariant(variant)) {
       continue;
     }
-    let dashMux = extractDashMuxSpec(variant, context);
+    let dashMux = extractDashMuxSpec(variant, context, {
+      itemDurationMs: item.duration_ms,
+    });
     const target = getDownloadTarget(item, { variant_id: variant.id }, context);
     if (!("variant" in target) && !dashMux) {
       continue;

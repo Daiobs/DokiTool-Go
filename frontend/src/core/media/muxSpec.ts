@@ -46,6 +46,8 @@ export interface UnifiedMuxSpec {
   audioRoutes: string[];
   videoSize?: number;
   audioSize?: number;
+  estimatedVideoSize?: number;
+  estimatedAudioSize?: number;
   outputContainer: "mp4" | "webm";
   videoVariantId?: string;
   audioVariantId?: string;
@@ -110,8 +112,9 @@ export function isSplitSilentVideoVariant(
 export function extractMuxSpec(
   variant: ReadyVariant,
   context: TargetContext = {},
+  options?: { itemDurationMs?: number },
 ): UnifiedMuxSpec | null {
-  const dash = extractDashMuxSpec(variant, context);
+  const dash = extractDashMuxSpec(variant, context, options);
   if (!dash) return null;
   return {
     kind: "dash_mux",
@@ -119,6 +122,12 @@ export function extractMuxSpec(
     audioRoutes: dash.audioRoutes,
     ...(dash.videoSize ? { videoSize: dash.videoSize } : {}),
     ...(dash.audioSize ? { audioSize: dash.audioSize } : {}),
+    ...(dash.estimatedVideoSize
+      ? { estimatedVideoSize: dash.estimatedVideoSize }
+      : {}),
+    ...(dash.estimatedAudioSize
+      ? { estimatedAudioSize: dash.estimatedAudioSize }
+      : {}),
     outputContainer: dash.outputContainer,
     videoVariantId: variant.id,
   };
@@ -162,8 +171,9 @@ export function resolveWhitelistedExtensionMuxSpec(
   variant: ReadyVariant,
   context: TargetContext = {},
   extraAllowedOrigins?: string[],
+  options?: { itemDurationMs?: number },
 ): UnifiedMuxSpec | null {
-  const spec = extractMuxSpec(variant, context);
+  const spec = extractMuxSpec(variant, context, options);
   if (!spec) return null;
   const allowedOrigins = resolveAllowedOriginsFromContext(
     context,
@@ -762,6 +772,12 @@ export function toOffscreenDashMuxSpec(
     audioRoutes: spec.audioRoutes,
     ...(spec.videoSize ? { videoSize: spec.videoSize } : {}),
     ...(spec.audioSize ? { audioSize: spec.audioSize } : {}),
+    ...(spec.estimatedVideoSize
+      ? { estimatedVideoSize: spec.estimatedVideoSize }
+      : {}),
+    ...(spec.estimatedAudioSize
+      ? { estimatedAudioSize: spec.estimatedAudioSize }
+      : {}),
     outputContainer: "mp4",
   };
 }

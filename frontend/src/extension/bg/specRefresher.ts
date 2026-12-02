@@ -425,7 +425,9 @@ export function createSpecRefresher(deps: SpecRefresherDeps): SpecRefresher {
       );
       if (targetVariant) {
         if (targetVariant.delivery.kind === "mux") {
-          const dashMux = extractDashMuxSpec(targetVariant, targetCtx);
+          const dashMux = extractDashMuxSpec(targetVariant, targetCtx, {
+            itemDurationMs: targetItem.duration_ms,
+          });
           if (dashMux) {
             const expiresAtMs = extractVariantEarliestExpiresAtMs(
               targetVariant,

@@ -316,6 +316,9 @@ const handleRefreshDownload = forwardDownloadAction("handleRefreshDownload");
 const handleQueryDownload = forwardDownloadAction("handleQueryDownload");
 const handleBrowserDownload = forwardDownloadAction("handleBrowserDownload");
 const handleClearCompleted = forwardDownloadAction("handleClearCompleted");
+const handleOpenDownloadFolder = forwardDownloadAction(
+  "handleOpenDownloadFolder",
+);
 
 // Start fetching the result UI and media download controller alongside a valid
 // parse request, not on the initial visit and not only after the API finishes.
@@ -559,6 +562,7 @@ onUnmounted(() => {
       @refresh="handleRefreshDownload"
       @query="handleQueryDownload"
       @handoff="handleBrowserDownload"
+      @open-folder="handleOpenDownloadFolder"
       @clear-completed="handleClearCompleted"
     />
 

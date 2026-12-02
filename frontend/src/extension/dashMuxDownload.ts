@@ -30,25 +30,14 @@ export function computePreDownloadDashQuotaBytes(
   spec: OffscreenDownloadSpec,
 ): number {
   const dashMux = spec.dashMux;
+  const parsePos = (raw: unknown): number =>
+    typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : 0;
   const vSize =
-    typeof dashMux?.videoSize === "number" &&
-    Number.isFinite(dashMux.videoSize) &&
-    dashMux.videoSize > 0
-      ? dashMux.videoSize
-      : 0;
+    parsePos(dashMux?.videoSize) || parsePos(dashMux?.estimatedVideoSize);
   const aSize =
-    typeof dashMux?.audioSize === "number" &&
-    Number.isFinite(dashMux.audioSize) &&
-    dashMux.audioSize > 0
-      ? dashMux.audioSize
-      : 0;
+    parsePos(dashMux?.audioSize) || parsePos(dashMux?.estimatedAudioSize);
   const trackSum = vSize + aSize;
-  const specSize =
-    typeof spec.sizeBytes === "number" &&
-    Number.isFinite(spec.sizeBytes) &&
-    spec.sizeBytes > 0
-      ? spec.sizeBytes
-      : 0;
+  const specSize = parsePos(spec.sizeBytes);
   const expectedTotal = trackSum > 0 ? trackSum : specSize;
   return expectedTotal > 0
     ? Math.ceil(expectedTotal * 2.15)
@@ -100,8 +89,8 @@ export async function fetchDashTrackToOpfs(
     maxConcurrency,
     stallTimeoutMs,
     apiOrigin: spec.apiOrigin,
-    onProgress({ loaded, total }) {
-      onProgress({ loaded, total });
+    onProgress({ loaded, total, totalIsExact }) {
+      onProgress({ loaded, total, totalIsExact });
     },
   });
 
@@ -222,6 +211,17 @@ export async function executeDashMux(
         mimeType?: string,
         tag?: string,
       ) => Promise<DashMuxOpfsSink>,
+      onTracksTotalResolved: async ({
+        totalInputBytes,
+        alreadyLoadedBytes,
+      }) => {
+        // 1b) Early mid-flight OPFS quota precheck once both tracks confirm exact sizes
+        const remainingNeeded = Math.max(
+          Math.ceil(totalInputBytes * 1.1),
+          Math.ceil(totalInputBytes * 2.15) - Math.max(0, alreadyLoadedBytes),
+        );
+        await ensureOpfsQuotaAvailable(opfsStorage, remainingNeeded, signal);
+      },
       beforeOpenOutputSink: async ({ totalInputBytes }) => {
         // 2) Pre-mux OPFS quota precheck right before opening the 3rd output sink
         await ensureOpfsQuotaAvailable(

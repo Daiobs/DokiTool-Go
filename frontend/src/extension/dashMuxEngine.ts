@@ -25,12 +25,27 @@ export interface DashMuxOpfsSink {
 
 export type DashMuxTrackRole = "video" | "audio";
 
+export const DEFAULT_MAX_DASH_BUFFER_TARGET_BYTES = 256 * 1024 * 1024;
+export const DASH_STATUS_DOWNLOADING_BOTH = "正在下载音视频轨道...";
+export const DASH_STATUS_AUDIO_DONE_VIDEO_DOWNLOADING =
+  "音频轨已完成，高清视频轨下载中...";
+export const DASH_STATUS_VIDEO_DONE_AUDIO_DOWNLOADING =
+  "视频轨已完成，音频轨下载中...";
+export const DASH_STATUS_MUXING = "无损合流中...";
+
+const FALLBACK_UNKNOWN_VIDEO_WEIGHT = 0.9;
+const FALLBACK_UNKNOWN_AUDIO_WEIGHT = 0.1;
+
 export interface DashMuxTrackFetchParams {
   role: DashMuxTrackRole;
   routes: string[];
   estimatedSize?: number;
   signal: AbortSignal;
-  onProgress: (update: { loaded: number; total: number }) => void;
+  onProgress: (update: {
+    loaded: number;
+    total: number;
+    totalIsExact?: boolean;
+  }) => void;
 }
 
 export interface DashMuxTrackFetchResult {
@@ -59,11 +74,24 @@ export interface RunDashMuxToOpfsParams {
     mimeType?: string,
     tag?: string,
   ) => Promise<DashMuxOpfsSink>;
+  /**
+   * Optional mid-flight callback invoked ONCE as soon as both tracks confirm
+   * exact byte totals (e.g. from initial HTTP `206 Content-Range` / `200 Content-Length`),
+   * allowing early OPFS quota validation before downloading hundreds of megabytes.
+   */
+  onTracksTotalResolved?: (info: {
+    videoBytes: number;
+    audioBytes: number;
+    totalInputBytes: number;
+    alreadyLoadedBytes: number;
+  }) => Promise<void> | void;
   beforeOpenOutputSink?: (info: {
     videoBytes: number;
     audioBytes: number;
     totalInputBytes: number;
   }) => Promise<void> | void;
+  /** Maximum total input bytes permitted when falling back to in-memory `BufferTarget`. */
+  maxBufferTargetBytes?: number;
   signal: AbortSignal;
   onProgress?: (update: DashMuxProgressUpdate) => void;
   mediabunnyMod?: Record<string, unknown> | null;
@@ -299,40 +327,103 @@ export async function runDashMuxToOpfs(
   }
 
   // Phase 1: Concurrent video + audio download into 2 separate OPFS temp files (0% - 82%)
+  const parsePositive = (raw: unknown): number =>
+    typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : 0;
+
   let videoLoaded = 0;
   let audioLoaded = 0;
-  let videoTotal =
-    typeof spec.videoSize === "number" &&
-    Number.isFinite(spec.videoSize) &&
-    spec.videoSize > 0
-      ? spec.videoSize
-      : 0;
-  let audioTotal =
-    typeof spec.audioSize === "number" &&
-    Number.isFinite(spec.audioSize) &&
-    spec.audioSize > 0
-      ? spec.audioSize
-      : 0;
+  let videoExactTotal = parsePositive(spec.videoSize);
+  let audioExactTotal = parsePositive(spec.audioSize);
+  const videoEstTotal = parsePositive(spec.estimatedVideoSize);
+  const audioEstTotal = parsePositive(spec.estimatedAudioSize);
+  let videoDone = false;
+  let audioDone = false;
+  let highWaterPercent = 0;
+  let tracksTotalCheckTriggered = false;
+  let tracksTotalCheckPromise: Promise<void> | null = null;
+
+  const computeTrackFraction = (
+    done: boolean,
+    loadedBytes: number,
+    exactBytes: number,
+    estBytes: number,
+  ): number => {
+    if (done) return 1;
+    if (exactBytes > 0) {
+      return Math.min(1, Math.max(0, loadedBytes / exactBytes));
+    }
+    if (estBytes > 0) {
+      // Cap estimated-only progress at 95% so under-estimation never claims 100% before EOF.
+      return Math.min(0.95, Math.max(0, loadedBytes / estBytes));
+    }
+    return 0;
+  };
+
+  const formatDownloadStatusText = (): string => {
+    if (audioDone && !videoDone) {
+      return DASH_STATUS_AUDIO_DONE_VIDEO_DOWNLOADING;
+    }
+    if (videoDone && !audioDone) {
+      return DASH_STATUS_VIDEO_DONE_AUDIO_DOWNLOADING;
+    }
+    return DASH_STATUS_DOWNLOADING_BOTH;
+  };
 
   const emitDownloadProgress = (force = false) => {
     if (signal.aborted) return;
     const loaded = videoLoaded + audioLoaded;
-    const bothKnown = videoTotal > 0 && audioTotal > 0;
-    const anyKnown = videoTotal > 0 || audioTotal > 0;
-    const total = bothKnown
-      ? videoTotal + audioTotal
-      : anyKnown
-        ? Math.max(videoTotal, videoLoaded) + Math.max(audioTotal, audioLoaded)
-        : 0;
-    const maxPct = bothKnown ? 82 : 80;
-    const percent =
-      total > 0 ? Math.min(maxPct, Math.floor((loaded / total) * maxPct)) : 0;
+    const bothExact = videoExactTotal > 0 && audioExactTotal > 0;
+    let rawPercent = 0;
+    let displayTotal = 0;
+
+    if (bothExact) {
+      const exactSum = videoExactTotal + audioExactTotal;
+      displayTotal = exactSum;
+      rawPercent = Math.min(
+        82,
+        Math.floor((Math.min(exactSum, loaded) / exactSum) * 82),
+      );
+    } else {
+      const videoEff = videoExactTotal || videoEstTotal;
+      const audioEff = audioExactTotal || audioEstTotal;
+      const vFrac = computeTrackFraction(
+        videoDone,
+        videoLoaded,
+        videoExactTotal,
+        videoEstTotal,
+      );
+      const aFrac = computeTrackFraction(
+        audioDone,
+        audioLoaded,
+        audioExactTotal,
+        audioEstTotal,
+      );
+      let wV = FALLBACK_UNKNOWN_VIDEO_WEIGHT;
+      let wA = FALLBACK_UNKNOWN_AUDIO_WEIGHT;
+      if (videoEff > 0 && audioEff > 0) {
+        const effV = Math.max(videoEff, videoLoaded);
+        const effA = Math.max(audioEff, audioLoaded);
+        const effSum = effV + effA;
+        if (effSum > 0) {
+          wV = effV / effSum;
+          wA = effA / effSum;
+        }
+      }
+      rawPercent = Math.min(80, Math.floor((wV * vFrac + wA * aFrac) * 82));
+      // Keep displayTotal = 0 until both tracks report exact totals so UI never
+      // displays a misleading `5.0 MB / 5.0 MB` denominator while video is still pending.
+      displayTotal = 0;
+    }
+
+    const percent = Math.max(highWaterPercent, rawPercent);
+    highWaterPercent = percent;
+
     onProgress?.({
       status: "downloading",
-      statusText: "正在下载音视频轨道...",
+      statusText: formatDownloadStatusText(),
       percent,
       loaded,
-      total,
+      total: displayTotal,
       force,
     });
   };
@@ -356,35 +447,73 @@ export async function runDashMuxToOpfs(
   };
   let firstTrackError: unknown = null;
 
+  const maybeTriggerEarlyTracksTotalCheck = () => {
+    if (
+      tracksTotalCheckTriggered ||
+      !params.onTracksTotalResolved ||
+      videoExactTotal <= 0 ||
+      audioExactTotal <= 0 ||
+      tracksController.signal.aborted ||
+      signal.aborted
+    ) {
+      return;
+    }
+    tracksTotalCheckTriggered = true;
+    const info = {
+      videoBytes: videoExactTotal,
+      audioBytes: audioExactTotal,
+      totalInputBytes: videoExactTotal + audioExactTotal,
+      alreadyLoadedBytes: videoLoaded + audioLoaded,
+    };
+    tracksTotalCheckPromise = Promise.resolve()
+      .then(() => params.onTracksTotalResolved!(info))
+      .catch((err) => {
+        if (firstTrackError === null) {
+          firstTrackError = err;
+        }
+        if (!tracksController.signal.aborted) {
+          tracksController.abort();
+        }
+      });
+  };
+
   const downloadTrack = async (role: DashMuxTrackRole): Promise<void> => {
     try {
       const result = await fetchTrackToOpfs({
         role,
         routes: role === "video" ? videoRoutes : audioRoutes,
-        estimatedSize: role === "video" ? spec.videoSize : spec.audioSize,
+        estimatedSize:
+          role === "video"
+            ? (spec.videoSize ?? spec.estimatedVideoSize)
+            : (spec.audioSize ?? spec.estimatedAudioSize),
         signal: tracksController.signal,
-        onProgress({ loaded, total }) {
+        onProgress({ loaded, total, totalIsExact }) {
           if (tracksController.signal.aborted || signal.aborted) return;
+          const isExact = total > 0 && totalIsExact !== false;
           if (role === "video") {
             videoLoaded = loaded;
-            if (total > 0) videoTotal = total;
+            if (isExact) videoExactTotal = total;
           } else {
             audioLoaded = loaded;
-            if (total > 0) audioTotal = total;
+            if (isExact) audioExactTotal = total;
           }
+          maybeTriggerEarlyTracksTotalCheck();
           emitDownloadProgress(false);
         },
       });
       if (role === "video") {
         trackResults.video = result;
+        videoDone = true;
         videoLoaded = result.byteLength;
-        videoTotal = Math.max(videoTotal, result.byteLength);
+        videoExactTotal = result.byteLength;
       } else {
         trackResults.audio = result;
+        audioDone = true;
         audioLoaded = result.byteLength;
-        audioTotal = Math.max(audioTotal, result.byteLength);
+        audioExactTotal = result.byteLength;
       }
-      emitDownloadProgress(false);
+      maybeTriggerEarlyTracksTotalCheck();
+      emitDownloadProgress(true);
     } catch (err) {
       if (firstTrackError === null) {
         firstTrackError = err;
@@ -409,6 +538,9 @@ export async function runDashMuxToOpfs(
       downloadTrack("video"),
       downloadTrack("audio"),
     ]);
+    if (tracksTotalCheckPromise) {
+      await tracksTotalCheckPromise;
+    }
     signal.removeEventListener("abort", onParentAbortForTracks);
 
     assertNotAborted(signal);
@@ -425,10 +557,11 @@ export async function runDashMuxToOpfs(
     }
 
     const totalInputBytes = videoResult.byteLength + audioResult.byteLength;
+    highWaterPercent = Math.max(highWaterPercent, 82);
     onProgress?.({
       status: "muxing",
-      statusText: "无损合流中...",
-      percent: 82,
+      statusText: DASH_STATUS_MUXING,
+      percent: highWaterPercent,
       loaded: totalInputBytes,
       total: totalInputBytes,
       force: true,
@@ -515,6 +648,13 @@ export async function runDashMuxToOpfs(
         typeof mb.StreamTarget === "function",
     );
 
+    const effectiveMaxBufferBytes =
+      typeof params.maxBufferTargetBytes === "number" &&
+      Number.isFinite(params.maxBufferTargetBytes) &&
+      params.maxBufferTargetBytes > 0
+        ? Math.floor(params.maxBufferTargetBytes)
+        : DEFAULT_MAX_DASH_BUFFER_TARGET_BYTES;
+
     let bufferTarget: { buffer: ArrayBuffer | null } | null = null;
     let target: unknown;
     if (useStreamTarget && outputSink.rawWritable && mb.StreamTarget) {
@@ -524,6 +664,12 @@ export async function runDashMuxToOpfs(
         chunkSize: 8 * 1024 * 1024,
       });
     } else {
+      if (totalInputBytes > effectiveMaxBufferBytes) {
+        throw makeCodedMuxError(
+          "MUX_TOO_LARGE_FOR_MEMORY",
+          "当前环境不支持流式合流写入，且音视频体积超过内存安全上限",
+        );
+      }
       bufferTarget = new mb.BufferTarget();
       target = bufferTarget;
     }
@@ -602,10 +748,14 @@ export async function runDashMuxToOpfs(
 
       const ratio =
         totalInputBytes > 0 ? Math.min(1, muxedBytes / totalInputBytes) : 0;
-      const muxPct = Math.min(97, 82 + Math.floor(ratio * 15));
+      const muxPct = Math.max(
+        highWaterPercent,
+        Math.min(97, 82 + Math.floor(ratio * 15)),
+      );
+      highWaterPercent = muxPct;
       onProgress?.({
         status: "muxing",
-        statusText: "无损合流中...",
+        statusText: DASH_STATUS_MUXING,
         percent: muxPct,
         loaded: totalInputBytes,
         total: totalInputBytes,
@@ -631,10 +781,11 @@ export async function runDashMuxToOpfs(
       await outputSink.write(new Uint8Array(outBuf));
     }
 
+    highWaterPercent = Math.max(highWaterPercent, 98);
     onProgress?.({
       status: "muxing",
-      statusText: "无损合流中...",
-      percent: 98,
+      statusText: DASH_STATUS_MUXING,
+      percent: highWaterPercent,
       loaded: totalInputBytes,
       total: totalInputBytes,
       force: true,
