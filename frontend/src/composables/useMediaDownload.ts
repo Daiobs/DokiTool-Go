@@ -5,7 +5,11 @@ import {
   readWebSaveFilePickerPreference,
   streamRoutesToFileHandle,
 } from "../downloads/saveFilePicker";
-import type { DownloadTask, YouTubeHelperState } from "../types/media";
+import type {
+  DownloadTask,
+  UnifiedMedia,
+  YouTubeHelperState,
+} from "../types/media";
 import {
   availableSources,
   readyItem,
@@ -250,6 +254,7 @@ export function useMediaDownload({
     fileSelectionKey,
     snapshotTarget,
     preparedSnapshot,
+    refreshSnapshotItem,
     resolvedTarget,
   } = createSnapshotHelpers({
     videoStore,
@@ -940,6 +945,12 @@ export function useMediaDownload({
     }
   }
 
+  interface EnqueueItemOptions {
+    separateOnly?: boolean;
+    autoRefreshUsed?: boolean;
+    requireSplitMux?: boolean;
+  }
+
   function runExtensionBridgeDownload(params: {
     snapshot?: ItemSnapshot;
     retryId?: number;
@@ -949,6 +960,8 @@ export function useMediaDownload({
     savePathLabel: string;
     startStatusText: string;
     selectionKey: string;
+    autoRefreshUsed?: boolean;
+    enqueueOptions?: EnqueueItemOptions;
     fallbackOnAllEnqueueErrors?: boolean;
     onBridgeUnavailable?: () => Promise<boolean> | boolean;
   }): Promise<boolean> {
@@ -1004,7 +1017,7 @@ export function useMediaDownload({
     });
     if (snapshot) {
       videoRetries.set(id, (forceRefresh = false) =>
-        enqueueItem(snapshot, id, forceRefresh),
+        enqueueItem(snapshot, id, forceRefresh, params.enqueueOptions),
       );
     } else if (!videoRetries.has(id)) {
       videoRetries.set(id, async () => {
@@ -1165,6 +1178,27 @@ export function useMediaDownload({
               }
 
               if (st.status === "failed") {
+                if (
+                  st.errorCode === "MEDIA_URL_EXPIRED" &&
+                  snapshot &&
+                  refreshable(snapshot) &&
+                  !params.autoRefreshUsed
+                ) {
+                  videoStore.updateDownload(id, {
+                    filename: displayName,
+                    status: "preparing",
+                    statusText: "签名链接已过期，正在自动刷新链接...",
+                    error: null,
+                    speed: 0,
+                    elapsed,
+                    refreshAvailable: true,
+                  });
+                  void enqueueItem(snapshot, id, true, {
+                    ...(params.enqueueOptions || {}),
+                    autoRefreshUsed: true,
+                  });
+                  return;
+                }
                 const errMsg = st.error || "Chrome 扩展下载失败";
                 videoStore.updateDownload(id, {
                   filename: displayName,
@@ -1174,6 +1208,9 @@ export function useMediaDownload({
                   speed: 0,
                   elapsed,
                   abortController: null,
+                  refreshAvailable: snapshot
+                    ? refreshable(snapshot)
+                    : Boolean(taskFor(id)?.refreshAvailable),
                 });
                 showToast(errMsg, "error", 5000);
                 return;
@@ -1261,10 +1298,13 @@ export function useMediaDownload({
     })();
   }
 
-  function tryHandleExtensionBridgeEnqueue(
-    snapshot: ItemSnapshot,
-    retryId?: number,
-  ): Promise<boolean> | null {
+  function buildExtensionBridgeSpec(snapshot: ItemSnapshot): {
+    filename: string;
+    payload: WebExtEnqueuePayload;
+    savePathLabel: string;
+    startStatusText: string;
+    selectionKey: string;
+  } | null {
     if (!readyItem(snapshot.item)) return null;
     const variantId =
       snapshot.choice?.variant_id || snapshot.item.default?.variant_id;
@@ -1277,11 +1317,8 @@ export function useMediaDownload({
       const dashMux = resolveWhitelistedExtensionMuxSpec(variant, apiContext);
       if (!dashMux) return null;
       const filename = filenameFor(snapshot, dashMux.outputContainer, variant);
-      const exactTotal =
-        (dashMux.videoSize || 0) + (dashMux.audioSize || 0);
-      return runExtensionBridgeDownload({
-        snapshot,
-        retryId,
+      const exactTotal = (dashMux.videoSize || 0) + (dashMux.audioSize || 0);
+      return {
         filename,
         payload: {
           kind: "dash_mux",
@@ -1306,7 +1343,7 @@ export function useMediaDownload({
           variant.id,
           "ext-dash-mux",
         ]),
-      });
+      };
     }
 
     if (
@@ -1325,14 +1362,12 @@ export function useMediaDownload({
         };
         const filename = filenameFor(audioBaseSnapshot, "m4a", variant);
         const primaryRoute = routes[0];
-        const matchedSource = availableSources(
-          variant.delivery.sources,
-        ).find((src) => sourceRoutes(src, apiContext).includes(primaryRoute));
+        const matchedSource = availableSources(variant.delivery.sources).find(
+          (src) => sourceRoutes(src, apiContext).includes(primaryRoute),
+        );
         const sizeBytes =
           matchedSource?.size_bytes ?? variant.delivery.sources[0]?.size_bytes;
-        return runExtensionBridgeDownload({
-          snapshot,
-          retryId,
+        return {
           filename,
           payload: {
             kind: "direct_download",
@@ -1351,18 +1386,129 @@ export function useMediaDownload({
             variant.id,
             "ext-direct-audio",
           ]),
-        });
+        };
       }
     }
 
     return null;
   }
 
+  function tryHandleExtensionBridgeEnqueue(
+    snapshot: ItemSnapshot,
+    retryId?: number,
+    refresh = false,
+    options?: EnqueueItemOptions,
+  ): Promise<boolean> | null {
+    const initialSpec = buildExtensionBridgeSpec(snapshot);
+    if (!initialSpec) return null;
+
+    if (!refresh) {
+      return runExtensionBridgeDownload({
+        snapshot,
+        retryId,
+        ...initialSpec,
+        autoRefreshUsed: Boolean(options?.autoRefreshUsed),
+        enqueueOptions: options,
+      });
+    }
+
+    if (selectionInFlight(initialSpec.selectionKey, retryId)) {
+      selectionBusyNotice();
+      return Promise.resolve(false);
+    }
+
+    const id =
+      retryId ??
+      videoStore.addDownload({
+        filename: initialSpec.filename,
+        statusText: "正在刷新链接...",
+      });
+    fileTaskSelections.set(id, initialSpec.selectionKey);
+    const controller = new AbortController();
+    const canRefresh = refreshable(snapshot);
+    videoStore.updateDownload(id, {
+      filename: initialSpec.filename,
+      abortController: controller,
+      status: "preparing",
+      statusText: options?.autoRefreshUsed
+        ? "签名链接已过期，正在自动刷新链接..."
+        : "正在刷新链接...",
+      savePath: "extension",
+      savePathLabel: initialSpec.savePathLabel,
+      error: null,
+      nativeAvailable: false,
+      refreshAvailable: canRefresh,
+      speed: 0,
+      percent: 0,
+    });
+    videoRetries.set(id, (forceRefresh = false) =>
+      enqueueItem(snapshot, id, forceRefresh, options),
+    );
+
+    return (async () => {
+      try {
+        if (!canRefresh) {
+          throw new Error("原任务缺少可核对的刷新入口，请重新解析并选择");
+        }
+        const freshItem = await refreshSnapshotItem(
+          snapshot,
+          controller.signal,
+          (sec) =>
+            ownsTask(id, controller) &&
+            videoStore.updateDownload(id, {
+              statusText: `请求受限，等待 ${sec} 秒后重试...`,
+            }),
+        );
+        if (!ownsTask(id, controller)) return false;
+        const freshSnapshot: ItemSnapshot = Object.freeze({
+          ...snapshot,
+          item: freshItem,
+        });
+        const freshSpec = buildExtensionBridgeSpec(freshSnapshot);
+        if (!freshSpec) {
+          throw new Error("刷新后原版本不再可用于扩展下载，请重新解析并选择");
+        }
+        videoRetries.set(id, (forceRefresh = false) =>
+          enqueueItem(freshSnapshot, id, forceRefresh, options),
+        );
+        return await runExtensionBridgeDownload({
+          snapshot: freshSnapshot,
+          retryId: id,
+          controller,
+          ...freshSpec,
+          autoRefreshUsed: true,
+          enqueueOptions: options,
+        });
+      } catch (error) {
+        if (!ownsTask(id, controller)) return false;
+        const cancelled =
+          controller.signal.aborted ||
+          (error instanceof Error && error.name === "AbortError");
+        const errMsg =
+          error instanceof Error && error.message
+            ? error.message
+            : "刷新链接失败";
+        videoStore.updateDownload(id, {
+          status: cancelled ? "cancelled" : "failed",
+          statusText: cancelled ? "已取消" : "扩展下载失败",
+          error: cancelled ? null : errMsg,
+          abortController: null,
+          speed: 0,
+          refreshAvailable: canRefresh,
+        });
+        if (!cancelled) {
+          showToast(errMsg, "error", 5000);
+        }
+        return false;
+      }
+    })();
+  }
+
   function enqueueItem(
     snapshot: ItemSnapshot,
     retryId?: number,
     refresh = false,
-    options?: { separateOnly?: boolean },
+    options?: EnqueueItemOptions,
   ): Promise<boolean> {
     const ytSplitTask = ytController.tryHandleYouTubeSplitEnqueue({
       snapshot,
@@ -1373,7 +1519,12 @@ export function useMediaDownload({
     });
     if (ytSplitTask !== null) return ytSplitTask;
 
-    const extBridgeTask = tryHandleExtensionBridgeEnqueue(snapshot, retryId);
+    const extBridgeTask = tryHandleExtensionBridgeEnqueue(
+      snapshot,
+      retryId,
+      refresh,
+      options,
+    );
     if (extBridgeTask !== null) return extBridgeTask;
 
     const selected = fileSelectionKey(snapshot);
@@ -1425,6 +1576,7 @@ export function useMediaDownload({
     );
     return (async () => {
       try {
+        let refreshedMedia: UnifiedMedia | null = null;
         let { item, target } = await resolvedTarget(
           snapshot,
           controller.signal,
@@ -1434,6 +1586,9 @@ export function useMediaDownload({
             videoStore.updateDownload(id, {
               statusText: `请求受限，等待 ${sec} 秒后重试...`,
             }),
+          (media) => {
+            refreshedMedia = media;
+          },
         );
         if (!ownsTask(id, controller)) return false;
         const delivery = target.variant.delivery;
@@ -1447,14 +1602,21 @@ export function useMediaDownload({
           target.variant.metadata?.has_audio === false &&
           hasExternalExtensionRuntime()
         ) {
+          const splitAttachments =
+            refreshedMedia !== null
+              ? ((refreshedMedia as UnifiedMedia).attachments ?? [])
+              : (videoStore.resultData?.attachments ?? []);
           const splitMux = resolveWhitelistedExtensionSplitMuxSpec(
             target.variant,
             readyItem(item) ? item.variants : [],
-            videoStore.resultData?.attachments || [],
+            splitAttachments,
             apiContext,
             undefined,
             item.id,
           );
+          if (!splitMux && options?.requireSplitMux) {
+            throw new Error("重新解析后未找到可用音频轨，无法无损合流");
+          }
           if (splitMux) {
             const bridge = await loadExtensionBridge();
             checkAbort(controller.signal);
@@ -1468,8 +1630,12 @@ export function useMediaDownload({
               extState.capabilities.includes("dash_mux")
             ) {
               const preparedSplit = preparedSnapshot(snapshot, item, target);
+              const splitOptions: EnqueueItemOptions = {
+                ...options,
+                requireSplitMux: true,
+              };
               videoRetries.set(id, (forceRefresh = false) =>
-                enqueueItem(preparedSplit, id, forceRefresh, options),
+                enqueueItem(preparedSplit, id, forceRefresh, splitOptions),
               );
               videoStore.updateDownload(id, {
                 refreshAvailable: refreshable(preparedSplit),
@@ -1518,6 +1684,8 @@ export function useMediaDownload({
                 savePathLabel: "保存路径：Chrome 扩展后台无损合流",
                 startStatusText: "扩展已接管，正在无损合流...",
                 selectionKey: splitSelectionKey,
+                autoRefreshUsed: Boolean(refresh || options?.autoRefreshUsed),
+                enqueueOptions: splitOptions,
                 onBridgeUnavailable: () => {
                   fellBackToWeb = true;
                   return false;
@@ -1653,6 +1821,8 @@ export function useMediaDownload({
                   ? "扩展 4 路并发高速下载中..."
                   : "扩展后台保存中...",
                 selectionKey,
+                autoRefreshUsed: Boolean(refresh || options?.autoRefreshUsed),
+                enqueueOptions: options,
                 onBridgeUnavailable: () => {
                   fellBackToWeb = true;
                   return false;
@@ -1805,6 +1975,8 @@ export function useMediaDownload({
                   savePathLabel: "保存路径：Chrome 扩展后台加速下载",
                   startStatusText: "单流偏慢，已自动切至扩展 4 路并发加速...",
                   selectionKey: adaptiveSelectionKey,
+                  autoRefreshUsed: Boolean(refresh || options?.autoRefreshUsed),
+                  enqueueOptions: options,
                   fallbackOnAllEnqueueErrors: true,
                   onBridgeUnavailable: () => {
                     adaptiveFellBackToWeb = true;

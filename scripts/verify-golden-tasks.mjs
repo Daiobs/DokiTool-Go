@@ -417,6 +417,7 @@ export async function runGoldenTasksEvaluation(opts) {
     igForce403Once: false,
     igOmitAudioOnRefresh: false,
     biliForce403: false,
+    biliParseSeq: 0,
   };
 
   function resolveEnvelopeForUrl(targetUrl) {
@@ -431,7 +432,17 @@ export async function runGoldenTasksEvaluation(opts) {
     if (targetUrl.includes("858146903966145191")) return tasksById.get("pinterest-cors-image").envelope;
     if (targetUrl.includes("7704056737233449610")) return tasksById.get("douyin-4k-and-bgm-audio").envelope;
     if (targetUrl.includes("GoldenHlsAudioNeg")) return tasksById.get("hls-audio-attachment-negative").envelope;
-    if (targetUrl.includes("BV14J4114768")) return tasksById.get("bilibili-multip-scope-and-403-expiry").envelope;
+    if (targetUrl.includes("BV14J4114768")) {
+      state.biliParseSeq += 1;
+      const seq = state.biliParseSeq;
+      const base = structuredClone(tasksById.get("bilibili-multip-scope-and-403-expiry").envelope);
+      // Rotate CDN URL path on every /api/parse so 403 refresh proves fresh URLs (never stale v1) are fetched
+      const raw = JSON.stringify(base)
+        .replaceAll("p300-video-v1.m4s", `p300-video-v${seq}.m4s`)
+        .replaceAll("p300-audio-v1.m4s", `p300-audio-v${seq}.m4s`)
+        .replaceAll("p300-720p-v1.mp4", `p300-720p-v${seq}.mp4`);
+      return JSON.parse(raw);
+    }
     return null;
   }
 
@@ -895,7 +906,7 @@ export async function runGoldenTasksEvaluation(opts) {
       });
     }
 
-    // 1d. BL-12 Known Open Bug Tracker: Bilibili 403 signed-URL expiry on Web+MV3
+    // 1d. BL-12 Closure: Bilibili 403 signed-URL expiry auto-recovery (1x cap) + manual refresh-and-retry on Web+MV3
     {
       state.biliForce403 = true;
       await parseInWeb(
@@ -905,6 +916,7 @@ export async function runGoldenTasksEvaluation(opts) {
         "B站多P作用域契约测试",
       );
       const parseBefore = state.parseCalls.filter((u) => u.includes("BV14J4114768")).length;
+      const hitsBefore = state.biliHits.length;
       await instExt.evalIn(webSess, `document.querySelector('button.rs-btn--primary').click()`, true);
       const failCard = await until(
         () =>
@@ -924,21 +936,73 @@ export async function runGoldenTasksEvaluation(opts) {
         "BL-12 failed download card",
         15_000,
       );
-      const parseAfter = state.parseCalls.filter((u) => u.includes("BV14J4114768")).length;
+      const parseAfterAuto = state.parseCalls.filter((u) => u.includes("BV14J4114768")).length;
+      const autoReparseCount = parseAfterAuto - parseBefore;
+      const autoHits = state.biliHits.slice(hitsBefore).map((h) => h.path);
+      const autoUsedRotatedUrl = new Set(autoHits.filter((p) => p.includes("video"))).size >= 2;
+
+      // Now clear 403 and click the manual "刷新链接并重试" button on the failed card to verify fresh recovery saves valid h264+aac MP4!
       state.biliForce403 = false;
+      let manualRecoveryOk = false;
+      let manualProbe = null;
+      let manualParseDelta = 0;
+      let manualUsedFreshUrl = false;
+      if (failCard.hasRefreshLinkBtn) {
+        const beforeManualFiles = new Set(await listSavedFiles(instExt.downloadDir));
+        const hitsBeforeManual = state.biliHits.length;
+        await instExt.evalIn(
+          webSess,
+          `(() => {
+            const failed = [...document.querySelectorAll('[data-download-state]')].find((c) => c.dataset.downloadState === 'failed');
+            const details = failed?.querySelector('details');
+            if (details) details.open = true;
+            const btn = [...(failed?.querySelectorAll('button') || [])].find((b) => /刷新链接|Refresh link/i.test(b.textContent || ''));
+            if (!btn) throw new Error('missing refresh button');
+            btn.click();
+          })()`,
+          true,
+        );
+        const recoveredPath = await until(async () => {
+          const now = await listSavedFiles(instExt.downloadDir);
+          return now.find((f) => !beforeManualFiles.has(f) && f.endsWith(".mp4")) || null;
+        }, "BL-12 manual refresh recovered MP4", 20_000);
+        manualProbe = probeMediaFile(recoveredPath);
+        manualParseDelta =
+          state.parseCalls.filter((u) => u.includes("BV14J4114768")).length - parseAfterAuto;
+        const manualHits = state.biliHits.slice(hitsBeforeManual).map((h) => h.path);
+        const prevVideoPaths = new Set(autoHits.filter((p) => p.includes("video")));
+        manualUsedFreshUrl = manualHits.some((p) => p.includes("video") && !prevVideoPaths.has(p));
+        manualRecoveryOk = Boolean(
+          manualProbe?.validFtyp &&
+            manualProbe?.hasVideo &&
+            manualProbe?.hasAudio &&
+            manualParseDelta === 1 &&
+            manualUsedFreshUrl,
+        );
+      }
+
       addCheck({
         id: "bilibili-multip-scope-and-403-expiry/bl12_403_recovery",
         task_id: "bilibili-multip-scope-and-403-expiry",
         surface: "web_plus_mv3",
         level: "LIVE_BROWSER",
-        problem_ids: ["BL-12"],
-        tier: "strict-all",
-        known_open_bug: "BL-12",
-        passed: parseAfter > parseBefore || failCard.hasRefreshLinkBtn,
+        problem_ids: ["BL-12", "PRB-14"],
+        tier: "candidate",
+        passed:
+          autoReparseCount === 1 &&
+          autoUsedRotatedUrl &&
+          failCard.hasRefreshLinkBtn &&
+          manualRecoveryOk,
         evidence: {
-          autoReparseCount: parseAfter - parseBefore,
+          autoReparseCount,
+          autoUsedRotatedUrl,
           hasRefreshLinkBtn: failCard.hasRefreshLinkBtn,
           buttons: failCard.buttons,
+          manualParseDelta,
+          manualUsedFreshUrl,
+          manualProbeBackend: manualProbe?.probeBackend || null,
+          manualHasVideo: manualProbe?.hasVideo ?? false,
+          manualHasAudio: manualProbe?.hasAudio ?? false,
         },
       });
     }

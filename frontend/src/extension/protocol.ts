@@ -639,6 +639,14 @@ export type WebExtTaskPhase =
   | "failed"
   | "cancelled";
 
+export const WEB_EXT_EXPOSED_ERROR_CODES = [
+  "MEDIA_URL_EXPIRED",
+  "UNWHITELISTED_CDN",
+  "OPFS_QUOTA_EXCEEDED",
+] as const;
+
+export type WebExtTaskErrorCode = (typeof WEB_EXT_EXPOSED_ERROR_CODES)[number];
+
 export interface WebExtTaskStatusData {
   taskId: string;
   status: ExtensionTaskStatus;
@@ -651,6 +659,7 @@ export interface WebExtTaskStatusData {
   filename: string;
   filenameWarning?: string;
   error?: string;
+  errorCode?: WebExtTaskErrorCode;
 }
 
 export interface WebToExtensionResponseMap {

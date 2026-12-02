@@ -514,7 +514,7 @@
           "requires_video_and_audio_tracks": true,
           "requires_dnr_referer": "https://www.bilibili.com/",
           "zero_cookies": true,
-          "expiry_403_recovery_known_open_bug": "BL-12"
+          "expiry_403_auto_and_manual_recovery": true
         },
         "agent_cli_mcp": {
           "capability": "supported_scope_match_and_mux",
@@ -530,6 +530,7 @@
           "title": "B站多P作用域契约测试",
           "description": "多P课程第300讲，检验1080P DASH合流、DNR Referer与403签名过期恢复。",
           "source_url": "https://www.bilibili.com/video/BV14J4114768?p=300",
+          "refresh_url": "/api/parse?schema_version=1.0&platform=bilibili&url=https%3A%2F%2Fwww.bilibili.com%2Fvideo%2FBV14J4114768%3Fp%3D300",
           "generated_at": "2026-12-01T00:00:00Z",
           "default_item_id": "BV14J4114768-p300",
           "items": [

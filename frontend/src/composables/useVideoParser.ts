@@ -486,6 +486,8 @@ export function useVideoParser(options: {
     options?: {
       onRateLimitWait?: (seconds: number) => void;
       refreshUrl?: string;
+      attachmentId?: string;
+      onRefreshedMedia?: (media: UnifiedMedia) => void;
     },
   ): Promise<MediaItem> {
     if (item.state === "unavailable") throw new Error(item.error.message);
@@ -516,6 +518,31 @@ export function useVideoParser(options: {
       import("../services/tbvideo"),
     ]);
     const data = withTbvideoItems(validateMediaEnvelope(rawPayload));
+    options?.onRefreshedMedia?.(data);
+    const resolvedWarnings = extractEnvelopeWarnings(rawPayload, data);
+    if (resolvedWarnings.length) {
+      videoStore.mergeWarnings?.(resolvedWarnings, startVersion);
+    }
+    if (options?.attachmentId) {
+      const matchedAtt = data.attachments?.find(
+        (candidate) => candidate.id === options.attachmentId,
+      );
+      if (!matchedAtt) throw new Error("解析响应缺少原伴随音轨，请重新解析并选择");
+      return {
+        id: item.id,
+        type: matchedAtt.resource.role === "image" ? "image" : "audio",
+        title: matchedAtt.title ?? item.title,
+        variants: [
+          {
+            id: "resource",
+            metadata: matchedAtt.resource.metadata,
+            delivery: matchedAtt.resource.delivery,
+          },
+        ],
+        default: null,
+        default_unavailable_reason: "processing_required",
+      };
+    }
     const exactMatch = data.items.find((candidate) => candidate.id === item.id);
     const resolved =
       exactMatch ??
@@ -525,10 +552,6 @@ export function useVideoParser(options: {
         ? { ...data.items[0], id: item.id }
         : undefined);
     if (!resolved) throw new Error("解析响应缺少所请求条目");
-    const resolvedWarnings = extractEnvelopeWarnings(rawPayload, data);
-    if (resolvedWarnings.length) {
-      videoStore.mergeWarnings?.(resolvedWarnings, startVersion);
-    }
     return resolved;
   }
   return {
