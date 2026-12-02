@@ -210,15 +210,37 @@ export function createTaskControls(deps: {
       const finish = (promise: Promise<unknown>): Promise<boolean> => {
         if (options.dispatchOnly) {
           delegatedCleanup = true;
-          void promise
-            .catch(() => {})
-            .finally(() => {
-              pendingTaskActions.delete(id);
-            });
-          return Promise.resolve(true);
+          let settled = false;
+          let outcome = true;
+          const tracked = promise.then(
+            (val) => {
+              settled = true;
+              if (val === false) outcome = false;
+              return outcome;
+            },
+            () => {
+              settled = true;
+              outcome = false;
+              return false;
+            },
+          );
+          void tracked.finally(() => {
+            pendingTaskActions.delete(id);
+          });
+          // Yield two microtask turns so synchronous/microtask refusals (`false`)
+          // or immediate rejections are excluded from batch "started" counts
+          // without blocking on long-running in-flight transfers.
+          return Promise.race([
+            tracked,
+            new Promise<boolean>((resolve) =>
+              queueMicrotask(() =>
+                queueMicrotask(() => resolve(settled ? outcome : true)),
+              ),
+            ),
+          ]);
         }
         return promise.then(
-          () => true,
+          (val) => val !== false,
           (err) => {
             throw err;
           },

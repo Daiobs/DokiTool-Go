@@ -12,7 +12,10 @@ import type {
   ToastType,
   UnifiedMedia,
 } from "../types/media";
-import { formatDownloadText } from "../utils/downloadI18n";
+import {
+  formatDownloadText,
+  localizeApiErrorMessage,
+} from "../utils/downloadI18n";
 
 export class HttpStatusError extends Error {
   status: number;
@@ -38,7 +41,7 @@ function parseRetryAfterSeconds(
   response: Response,
   payload?: unknown,
 ): number | undefined {
-  if (response.status !== 429) return undefined;
+  if (response.status !== 429 && response.status !== 503) return undefined;
   for (const v of [
     (payload as any)?.error?.retry_after_seconds,
     response.headers.get("Retry-After"),
@@ -117,16 +120,31 @@ export async function fetchJSON(
         parseRetryAfterSeconds(response),
       );
     });
-    if (!response.ok)
+    if (!response.ok) {
+      const errorCode =
+        (payload as any)?.error?.code || (payload as any)?.code || undefined;
+      const retryAfter = parseRetryAfterSeconds(response, payload);
+      const rawServerMsg =
+        typeof (payload as any)?.error?.message === "string"
+          ? (payload as any).error.message
+          : "";
+      const localizedMsg =
+        localizeApiErrorMessage(rawServerMsg, {
+          code: errorCode,
+          status: response.status,
+          retryAfterSeconds: retryAfter,
+          locale,
+        }) ||
+        formatDownloadText("err_parse_http_failed", locale, {
+          status: response.status,
+        });
       throw new HttpStatusError(
-        (payload as any)?.error?.message ||
-          formatDownloadText("err_parse_http_failed", locale, {
-            status: response.status,
-          }),
+        localizedMsg,
         response.status,
-        parseRetryAfterSeconds(response, payload),
-        (payload as any)?.error?.code || (payload as any)?.code,
+        retryAfter,
+        errorCode,
       );
+    }
     return payload;
   } finally {
     clearTimeout(timeout);
@@ -458,7 +476,9 @@ export function useVideoParser(options: {
         currentPlatform.value !== "all" &&
         ((error instanceof HttpStatusError &&
           error.code === "PLATFORM_MISMATCH") ||
-          /对应平台|平台不匹配|platform mismatch/i.test(rawMsg));
+          /对应平台|平台不匹配|platform mismatch|does not match the selected platform/i.test(
+            rawMsg,
+          ));
       platformMismatchDetected.value = isMismatch;
       parseErrorCode.value = isMismatch
         ? "PLATFORM_MISMATCH"
@@ -471,10 +491,16 @@ export function useVideoParser(options: {
         typeof errRec?.retry_after_seconds === "number"
           ? errRec.retry_after_seconds
           : undefined;
+      const localizedMsg = localizeApiErrorMessage(rawMsg, {
+        code: parseErrorCode.value,
+        status: parseErrorStatus.value,
+        retryAfterSeconds: parseErrorRetryAfter.value,
+        locale: options.locale.value,
+      });
       parseError.value =
         isMismatch && (isEn || !rawMsg.includes("所有平台"))
           ? mismatchMsg
-          : rawMsg;
+          : localizedMsg || rawMsg;
       showToast(parseError.value, "error");
     } finally {
       if (run === generation) {

@@ -218,7 +218,12 @@ export function useMediaDownload({
       ),
       loaded: snapshot.loaded,
       total: snapshot.total,
-      totalIsExact: snapshot.total > 0,
+      totalIsExact:
+        snapshot.status === "completed"
+          ? true
+          : typeof snapshot.totalIsExact === "boolean"
+            ? snapshot.totalIsExact
+            : false,
       speed: snapshot.speed,
       elapsed: snapshot.elapsed,
       averageSpeed: snapshot.averageSpeed,
@@ -710,7 +715,7 @@ export function useMediaDownload({
             handle: promptRes.handle,
             routes: directRoutes,
             signal: controller.signal,
-            onProgress: ({ loaded, total, percent }) => {
+            onProgress: ({ loaded, total, totalIsExact, percent }) => {
               if (!ownsTask(downloadId, controller)) return;
               const elapsed = Math.max(0.05, (Date.now() - startedAt) / 1000);
               videoStore.updateDownload(downloadId, {
@@ -721,7 +726,7 @@ export function useMediaDownload({
                 ),
                 loaded,
                 total,
-                totalIsExact: total > 0,
+                totalIsExact: Boolean(totalIsExact),
                 transferred: loaded,
                 percent,
                 elapsed,

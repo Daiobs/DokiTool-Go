@@ -13,16 +13,20 @@ import { formatRemainingEta } from "../src/core/media/index.ts";
 import {
   createLocalizedMessage,
   formatDownloadMessage,
+  localizeApiErrorMessage,
   localizeDownloadError,
   localizeSavePathLabel,
   translateStatusTextForLocale,
 } from "../src/utils/downloadI18n.ts";
+import { resolveDecodedLength } from "../public/downloads/decoded-length.js";
+import { downloadBlob } from "../src/downloads/blob.ts";
 import { createTaskControls } from "../src/composables/download/taskControls.ts";
 import { useVideoParser } from "../src/composables/useVideoParser.ts";
 
 const { createRenderer, h, markRaw, nextTick, ref } = vue;
 
 let DownloadCard;
+let HeroSection;
 let SidePanelDownloads;
 let storage;
 let uiTargetHelpersMod;
@@ -34,6 +38,19 @@ before(async () => {
   DownloadCard = await loadSfc(
     new URL("../src/components/DownloadCard.vue", import.meta.url),
     {
+      modules: {
+        "./AppIcon.vue": { default: { render: () => h("i") } },
+        vue: { ...vue, Transition: transition, TransitionGroup: transition },
+      },
+    },
+  );
+  HeroSection = await loadSfc(
+    new URL("../src/components/HeroSection.vue", import.meta.url),
+    {
+      resolve: (spec) => {
+        if (spec.endsWith("apiConfig")) return { apiConfig: { baseUrl: "" } };
+        return undefined;
+      },
       modules: {
         "./AppIcon.vue": { default: { render: () => h("i") } },
         vue: { ...vue, Transition: transition, TransitionGroup: transition },
@@ -965,4 +982,300 @@ test("downloadI18n helpers preserve diagnostics while localizing standard labels
     formatDownloadMessage(createLocalizedMessage("toast_retry_failed_started", { count: 3 }), "en"),
     "Retrying 3 failed download(s)",
   );
+});
+
+test("Finding A: resolveDecodedLength and downloadBlob never promote unverified sourceSize to totalIsExact=true", async () => {
+  // 1. CORS response without exposed Content-Encoding falls back to sourceSize for integrity check,
+  //    but MUST mark totalIsExact=false so Web ETA does not treat parser metadata as response-verified length.
+  const corsNoEncodingResp = {
+    type: "cors",
+    headers: new Headers({ "content-length": "4096" }),
+  };
+  assert.deepEqual(resolveDecodedLength(corsNoEncodingResp, 4096), {
+    total: 4096,
+    totalIsExact: false,
+  });
+
+  // 2. Explicit Content-Encoding: identity verifies Content-Length independently -> totalIsExact=true
+  const corsIdentityResp = {
+    type: "cors",
+    headers: new Headers({
+      "content-length": "4096",
+      "content-encoding": "identity",
+    }),
+  };
+  assert.deepEqual(resolveDecodedLength(corsIdentityResp, 4096), {
+    total: 4096,
+    totalIsExact: true,
+  });
+
+  // 3. Mismatched identity Content-Length vs sourceSize still throws integrity error
+  assert.throws(
+    () => resolveDecodedLength(corsIdentityResp, 2048),
+    /下载长度与来源声明不一致/,
+  );
+
+  // 4. Non-CORS response without Content-Length + sourceSize -> total preserved, totalIsExact=false
+  const noLenResp = { type: "basic", headers: new Headers() };
+  assert.deepEqual(resolveDecodedLength(noLenResp, 4096), {
+    total: 4096,
+    totalIsExact: false,
+  });
+
+  // 5. End-to-end downloadBlob check: CORS sourceSize fallback vs identity Content-Length
+  const prevFetch = globalThis.fetch;
+  const prevDoc = globalThis.document;
+  const prevCreateObjectURL = URL.createObjectURL;
+  const prevRevokeObjectURL = URL.revokeObjectURL;
+  const prevLocation = globalThis.location;
+  const payload = new Uint8Array(2048).fill(0x55);
+  globalThis.location = {
+    origin: "https://snap.dokitool.com",
+    href: "https://snap.dokitool.com/",
+  };
+  globalThis.document = {
+    createElement: () => ({ click() {}, remove() {}, setAttribute() {} }),
+    body: { appendChild() {} },
+  };
+  URL.createObjectURL = () => "blob:test-a";
+  URL.revokeObjectURL = () => {};
+
+  try {
+    const snapshotsFallback = [];
+    globalThis.fetch = async () => {
+      const resp = new Response(payload, {
+        status: 200,
+        headers: { "content-type": "video/mp4", "content-length": String(payload.byteLength) },
+      });
+      Object.defineProperty(resp, "type", { value: "cors" });
+      return resp;
+    };
+    await downloadBlob(
+      {
+        id: "blob-cors-fallback",
+        url: "https://cdn.example.test/video.mp4",
+        routes: ["https://cdn.example.test/video.mp4"],
+        sourceSizes: { "https://cdn.example.test/video.mp4": payload.byteLength },
+        filename: "sample.mp4",
+      },
+      new AbortController().signal,
+      (snap) => snapshotsFallback.push(snap),
+    );
+    const dlFallback = snapshotsFallback.find((s) => s.status === "downloading");
+    assert.ok(dlFallback);
+    assert.equal(dlFallback.total, payload.byteLength);
+    assert.equal(
+      dlFallback.totalIsExact,
+      false,
+      "CORS fallback to sourceSize must keep totalIsExact=false during downloading",
+    );
+    assert.equal(snapshotsFallback.at(-1)?.status, "completed");
+    assert.equal(snapshotsFallback.at(-1)?.totalIsExact, true);
+
+    const snapshotsIdentity = [];
+    globalThis.fetch = async () => {
+      const resp = new Response(payload, {
+        status: 200,
+        headers: {
+          "content-type": "video/mp4",
+          "content-length": String(payload.byteLength),
+          "content-encoding": "identity",
+        },
+      });
+      Object.defineProperty(resp, "type", { value: "cors" });
+      return resp;
+    };
+    await downloadBlob(
+      {
+        id: "blob-cors-identity",
+        url: "https://cdn.example.test/video2.mp4",
+        routes: ["https://cdn.example.test/video2.mp4"],
+        sourceSizes: { "https://cdn.example.test/video2.mp4": payload.byteLength },
+        filename: "sample2.mp4",
+      },
+      new AbortController().signal,
+      (snap) => snapshotsIdentity.push(snap),
+    );
+    const dlIdentity = snapshotsIdentity.find((s) => s.status === "downloading");
+    assert.ok(dlIdentity);
+    assert.equal(dlIdentity.total, payload.byteLength);
+    assert.equal(
+      dlIdentity.totalIsExact,
+      true,
+      "Verified identity Content-Length must set totalIsExact=true during downloading",
+    );
+  } finally {
+    globalThis.fetch = prevFetch;
+    globalThis.document = prevDoc;
+    URL.createObjectURL = prevCreateObjectURL;
+    URL.revokeObjectURL = prevRevokeObjectURL;
+    globalThis.location = prevLocation;
+  }
+});
+
+test("Finding B: EN mode localizes known structured backend JSON errors while preserving unknown upstream diagnostics", async () => {
+  const toasts = [];
+  const store = {
+    loading: false,
+    error: "",
+    result: null,
+    selectedItemIndex: 0,
+    parseDuration: 0,
+    parseSource: "",
+    setLoading(v) { this.loading = v; },
+    setError(v) { this.error = v; },
+    setResult(v) { this.result = v; },
+    clearResult() { this.result = null; },
+    setSelectedItemIndex(v) { this.selectedItemIndex = v; },
+    setParseDuration(v) { this.parseDuration = v; },
+    setParseSource(v) { this.parseSource = v; },
+  };
+  const locale = ref("en");
+  const parser = useVideoParser({
+    videoStore: store,
+    locale,
+    showToast: (msg, type) => toasts.push({ msg, type }),
+  });
+
+  const prevFetch = globalThis.fetch;
+  try {
+    // 1. Go backend 400 UNSUPPORTED_PLATFORM Chinese JSON -> English in parseError & toast
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          schema_version: "1.0",
+          code: "UNSUPPORTED_PLATFORM",
+          error: { code: "UNSUPPORTED_PLATFORM", message: "暂不支持该平台链接解析", retryable: false },
+        }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      );
+    parser.inputUrl.value = "https://unsupported.example.test/post/1";
+    await parser.parseVideo();
+    assert.equal(parser.parseError.value, "This platform is not currently supported.");
+    assert.equal(toasts.at(-1)?.msg, "This platform is not currently supported.");
+    assert.ok(!/[\u4e00-\u9fff]/.test(parser.parseError.value));
+
+    // 2. Go backend 503 circuit breaker Chinese JSON -> English with retryAfter preserved
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          schema_version: "1.0",
+          code: "UPSTREAM_UNAVAILABLE",
+          error: {
+            code: "UPSTREAM_UNAVAILABLE",
+            message: "小红书上游服务暂时响应异常，已触发快速保护，请稍后重试",
+            retryable: true,
+            retry_after_seconds: 15,
+          },
+        }),
+        { status: 503, headers: { "content-type": "application/json", "retry-after": "15" } },
+      );
+    parser.inputUrl.value = "https://www.xiaohongshu.com/explore/abc123";
+    await parser.parseVideo();
+    assert.match(parser.parseError.value, /15s/);
+    assert.ok(!/[\u4e00-\u9fff]/.test(parser.parseError.value));
+
+    // 3. Unknown detailed upstream diagnostic string MUST be preserved verbatim
+    const unknownDiag = "自定义上游诊断：该稿件仅限认证用户观看 (err=40312)";
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          schema_version: "1.0",
+          code: "UPSTREAM_BLOCKED",
+          error: { code: "UPSTREAM_BLOCKED", message: unknownDiag, retryable: false },
+        }),
+        { status: 403, headers: { "content-type": "application/json" } },
+      );
+    parser.inputUrl.value = "https://www.douyin.com/video/1234567890123456789";
+    await parser.parseVideo();
+    assert.equal(
+      parser.parseError.value,
+      unknownDiag,
+      "Unknown upstream diagnostic must be preserved verbatim instead of being overwritten",
+    );
+
+    // 4. HeroSection reactively localizes a known Chinese backend parseError when toggling zh-CN -> en
+    assert.equal(
+      localizeApiErrorMessage("暂不支持该平台链接解析", { code: "UNSUPPORTED_PLATFORM", locale: "zh-CN" }),
+      "暂不支持该平台链接解析",
+    );
+    const heroTree = mountSfcTree(HeroSection, {
+      inputUrl: "https://unsupported.example.test/post/1",
+      isReady: true,
+      isLoading: false,
+      isError: true,
+      parseError: "暂不支持该平台链接解析",
+      parseErrorCode: "UNSUPPORTED_PLATFORM",
+      parseErrorStatus: 400,
+      locale: "en",
+      currentPlatform: "all",
+    });
+    try {
+      const msgNode = heroTree.findAll((n) => String(n.props?.class || "").includes("parse-error-message"))[0];
+      assert.ok(msgNode);
+      assert.equal(heroTree.textOf(msgNode).trim(), "This platform is not currently supported.");
+    } finally {
+      heroTree.unmount();
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("Finding C: handleRetryFailedDownloads excludes immediate false and immediate rejection from started count", async () => {
+  const tasks = [
+    { id: 201, filename: "ok.mp4", url: "https://cdn.example.test/ok.mp4", status: "failed", progressKind: "bytes", loaded: 0, total: 0, percent: 0 },
+    { id: 202, filename: "refused.mp4", url: "https://cdn.example.test/refused.mp4", status: "failed", progressKind: "bytes", loaded: 0, total: 0, percent: 0 },
+    { id: 203, filename: "rejected.mp4", url: "https://cdn.example.test/rejected.mp4", status: "failed", progressKind: "bytes", loaded: 0, total: 0, percent: 0 },
+  ];
+  const pendingTaskActions = new Set();
+  const toasts = [];
+  let finishInFlight;
+  const inFlightPromise = new Promise((resolve) => {
+    finishInFlight = resolve;
+  });
+
+  const videoRetries = new Map([
+    [201, async () => { await inFlightPromise; return true; }],
+    [202, async () => false],
+    [203, async () => { throw new Error("immediate refusal"); }],
+  ]);
+
+  const controls = createTaskControls({
+    videoStore: {
+      downloads: tasks,
+      updateDownload() {},
+      removeDownload() {},
+      cancelDownload() {},
+    },
+    getLocale: () => "en",
+    showToast: (msg, type) => toasts.push({ msg, type }),
+    loadStreaming: async () => ({ cancelDelivery: async () => {}, queryDelivery: async () => null }),
+    taskFor: (id) => tasks.find((t) => t.id === id),
+    pendingTaskActions,
+    deliveryTasks: new Map(),
+    archiveRetries: new Map(),
+    videoRetries,
+    fileTaskSelections: new Map(),
+    sourceContexts: new Map(),
+    selectionInFlight: () => false,
+    selectionBusyNotice: () => {},
+    downloadFile: async () => {},
+    downloadSegments: async () => {},
+  });
+
+  await controls.handleRetryFailedDownloads([201, 202, 203]);
+  assert.equal(toasts.length, 1);
+  assert.equal(
+    toasts[0].msg,
+    "Retrying 1 failed download(s); 2 skipped",
+    "Only genuinely in-flight retry should be counted as started; immediate false and immediate rejection must be counted as skipped",
+  );
+  assert.equal(pendingTaskActions.has(201), true, "In-flight task keeps pending lock until settlement");
+  assert.equal(pendingTaskActions.has(202), false, "Immediately refused task releases pending lock");
+  assert.equal(pendingTaskActions.has(203), false, "Immediately rejected task releases pending lock");
+
+  finishInFlight();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(pendingTaskActions.has(201), false, "In-flight task releases pending lock after completion");
 });
