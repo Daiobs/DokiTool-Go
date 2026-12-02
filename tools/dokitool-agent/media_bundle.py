@@ -567,6 +567,7 @@ def build_multimodal_bundle(
 
     # Single-parse wrapper so digest, download, and subtitle discovery share 1 /api/parse call
     parse_calls = 0
+    resolve_calls = 0
     env = client.parse(share_url, platform=platform)
     parse_calls += 1
     tok = getattr(client, "_token", None)
@@ -578,9 +579,12 @@ def build_multimodal_bundle(
     if not isinstance(target_item, dict):
         raise DownloadError("Parsed response contains no target item")
 
-    stem = sanitize_filename_stem(
-        f"{data.get('platform', 'media')}_{data.get('content_id') or target_item.get('id') or 'bundle'}"
-    )
+    base_id = data.get("content_id") or target_item.get("id") or "bundle"
+    target_id_str = str(target_item.get("id") or "").strip()
+    if item_id and target_id_str and target_id_str != str(base_id):
+        stem = sanitize_filename_stem(f"{data.get('platform', 'media')}_{base_id}_{target_id_str}")
+    else:
+        stem = sanitize_filename_stem(f"{data.get('platform', 'media')}_{base_id}")
     bundle_dir = (root / f"{stem}_bundle").resolve()
     if bundle_dir.parent != root.resolve():
         raise SecurityError("Bundle directory escaped jailed output_dir")
@@ -589,29 +593,65 @@ def build_multimodal_bundle(
             raise SecurityError("Refusing to write into symlinked bundle directory")
         if not overwrite:
             raise DownloadError(f"Bundle directory already exists (pass --overwrite to replace): {bundle_dir.name}")
+
+    # Resolve deferred items once before variant selection and download so compact selection
+    # and resolved per-item subtitles work without duplicate /api/resolve round trips.
+    active_env = env
+    active_data = data
+    if target_item.get("state") == "deferred":
+        resolve_url = target_item.get("resolve_url")
+        if not isinstance(resolve_url, str) or not resolve_url.strip():
+            raise DownloadError("Deferred item cannot be downloaded without resolve_url")
+        active_env = client.resolve(resolve_url)
+        resolve_calls += 1
+        active_data = active_env["data"]
+        resolved_items = active_data.get("items") or []
+        resolved_target = next(
+            (it for it in resolved_items if isinstance(it, dict) and it.get("id") == target_item.get("id")),
+            resolved_items[0] if resolved_items and isinstance(resolved_items[0], dict) else None,
+        )
+        if not isinstance(resolved_target, dict):
+            raise DownloadError("Resolved response contains no target item")
+        target_item = resolved_target
+
     bundle_dir.mkdir(parents=True, exist_ok=True)
 
     chosen_variant = variant_id
     if chosen_variant is None and prefer_compact_video and target_item.get("type") == "video":
         chosen_variant = select_compact_analysis_variant(target_item)
 
-    # Reuse the single parsed envelope inside download_media via lightweight client proxy
+    # Reuse the single parsed/resolved envelope inside download_media via lightweight client proxy
     class _SingleParseClientProxy:
         def __init__(self, wrapped: DokiToolClient, cached: dict[str, Any]) -> None:
             self._wrapped = wrapped
             self._cached = cached
             self._used = False
+            self.latest_env = cached
 
         def parse(self, url: str, *, platform: str | None = None, debug: bool = False) -> dict[str, Any]:
             if not self._used:
                 self._used = True
                 return self._cached
-            return self._wrapped.parse(url, platform=platform, debug=debug)
+            res_env = self._wrapped.parse(url, platform=platform, debug=debug)
+            self.latest_env = res_env
+            return res_env
+
+        def resolve(self, resolve_url: str) -> dict[str, Any]:
+            nonlocal resolve_calls
+            res_env = self._wrapped.resolve(resolve_url)
+            resolve_calls += 1
+            self.latest_env = res_env
+            return res_env
+
+        def refresh(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            res_env = self._wrapped.refresh(*args, **kwargs)
+            self.latest_env = res_env
+            return res_env
 
         def __getattr__(self, name: str) -> Any:
             return getattr(self._wrapped, name)
 
-    dl_proxy = _SingleParseClientProxy(client, env)
+    dl_proxy = _SingleParseClientProxy(client, active_env)
     dl_result = download_media(
         dl_proxy,  # type: ignore[arg-type]
         share_url,
@@ -629,28 +669,60 @@ def build_multimodal_bundle(
     if not dl_files:
         raise DownloadError("download_media returned no saved media files")
     primary_entry = next(
-        (f for f in dl_files if isinstance(f, dict) and f.get("role") in ("muxed", "media", "hls", "video")),
+        (f for f in dl_files if isinstance(f, dict) and f.get("role") in ("muxed", "main", "media", "hls", "video")),
         dl_files[0],
-    )
-    audio_entry = next(
-        (f for f in dl_files if isinstance(f, dict) and f.get("role") == "audio"),
-        None,
     )
     saved_media = resolve_jailed_path(bundle_dir, str(primary_entry["file"]), allow_subdirs=False)
     media_rel = saved_media.relative_to(bundle_dir).as_posix()
-    saved_audio = (
-        resolve_jailed_path(bundle_dir, str(audio_entry["file"]), allow_subdirs=False)
-        if isinstance(audio_entry, dict) and audio_entry.get("file")
-        else None
-    )
+
+    companion_files: list[dict[str, Any]] = []
+    saved_audio: Path | None = None
+    saved_motion: Path | None = None
+    motion_descriptor: dict[str, Any] = {}
+    for entry in dl_files:
+        if entry is primary_entry or not isinstance(entry, dict) or not entry.get("file"):
+            continue
+        comp_path = resolve_jailed_path(bundle_dir, str(entry["file"]), allow_subdirs=False)
+        comp_role = str(entry.get("role") or "companion")
+        comp_rec: dict[str, Any] = {
+            "role": comp_role,
+            "relative_path": comp_path.relative_to(bundle_dir).as_posix(),
+            "bytes": comp_path.stat().st_size,
+            "sha256": _sha256_file(comp_path),
+        }
+        if comp_role in ("motion", "video", "audio"):
+            comp_desc = probe_media_descriptor(
+                comp_path,
+                allow_ffmpeg=allow_ffmpeg,
+                ffprobe_bin=tools["ffprobe_path"],
+                subprocess_runner=subprocess_runner,
+            )
+            comp_rec["descriptor"] = comp_desc
+            if comp_role == "motion" and saved_motion is None:
+                saved_motion = comp_path
+                motion_descriptor = comp_desc
+        if comp_role == "audio" and saved_audio is None:
+            saved_audio = comp_path
+        companion_files.append(comp_rec)
 
     # Optional subtitle extraction & cue parsing for timestamp alignment
+    latest_data = (
+        dl_proxy.latest_env["data"]
+        if isinstance(dl_proxy.latest_env, dict) and isinstance(dl_proxy.latest_env.get("data"), dict)
+        else active_data
+    )
+    has_latest_subs = any(
+        isinstance(att, dict) and att.get("role") == "subtitle"
+        for att in (latest_data.get("attachments") or [])
+    )
+    subtitle_source_data = latest_data if has_latest_subs else data
+
     subtitle_records: list[dict[str, Any]] = []
     parsed_cues: list[SubtitleCue] = []
     if include_subtitles:
         sub_dir = bundle_dir / "subtitles"
         sub_res = extract_subtitles_from_data(
-            data,
+            subtitle_source_data,
             client.fetcher,
             lang=subtitle_lang,
             track_kind=subtitle_kind,
@@ -695,7 +767,10 @@ def build_multimodal_bundle(
     )
 
     is_video = target_item.get("type") == "video"
-    if not is_video:
+    is_live_photo_motion = target_item.get("type") == "live_photo" and saved_motion is not None
+    keyframe_source = saved_media if is_video else (saved_motion if is_live_photo_motion else None)
+    keyframe_desc = media_descriptor if is_video else (motion_descriptor if is_live_photo_motion else {})
+    if keyframe_source is None:
         keyframes_info: dict[str, Any] = {
             "status": "skipped_non_video",
             "reason": f"item type is '{target_item.get('type')}'",
@@ -704,10 +779,10 @@ def build_multimodal_bundle(
     elif not extract_keyframes:
         keyframes_info = {"status": "skipped_disabled", "reason": "keyframes disabled by flag", "frames": []}
     else:
-        dur_ms = media_descriptor.get("duration_ms") or target_item.get("duration_ms")
+        dur_ms = keyframe_desc.get("duration_ms") or target_item.get("duration_ms")
         dur_sec = (float(dur_ms) / 1000.0) if dur_ms else None
         keyframes_info = extract_stratified_scene_keyframes(
-            saved_media,
+            keyframe_source,
             bundle_dir / "keyframes",
             allow_ffmpeg=allow_ffmpeg,
             ffmpeg_bin=tools["ffmpeg_path"],
@@ -722,12 +797,13 @@ def build_multimodal_bundle(
 
     if not prepare_asr_audio:
         asr_audio_info: dict[str, Any] = {"status": "skipped_disabled", "asr_executed": False}
-    elif not is_video and target_item.get("type") != "audio":
+    elif not is_video and not is_live_photo_motion and target_item.get("type") != "audio":
         asr_audio_info = {"status": "skipped_no_audio", "asr_executed": False}
     else:
         asr_dest = resolve_jailed_path(bundle_dir, "audio_asr_16k.wav", allow_subdirs=False)
+        asr_source = saved_audio or (saved_motion if is_live_photo_motion else saved_media)
         asr_audio_info = export_asr_ready_audio(
-            saved_audio or saved_media,
+            asr_source,
             asr_dest,
             allow_ffmpeg=allow_ffmpeg,
             ffmpeg_bin=tools["ffmpeg_path"],
@@ -754,6 +830,7 @@ def build_multimodal_bundle(
             "statistics": digest.get("statistics"),
             "tags": digest.get("tags"),
             "parse_api_calls": parse_calls,
+            "resolve_api_calls": resolve_calls,
         },
         "capabilities_probed": {
             "ffmpeg_available": tools["ffmpeg_available"],
@@ -764,7 +841,7 @@ def build_multimodal_bundle(
             "item_id": target_item.get("id"),
             "item_type": target_item.get("type"),
             "selected_variant_id": dl_result.get("variant_id"),
-            "compact_analysis_selection": prefer_compact_video and variant_id is None and is_video,
+            "compact_analysis_selection": bool(chosen_variant is not None and variant_id is None and is_video),
             "relative_path": media_rel,
             "bytes": saved_media.stat().st_size,
             "sha256": _sha256_file(saved_media),
@@ -772,6 +849,11 @@ def build_multimodal_bundle(
             **(
                 {"companion_audio_relative_path": saved_audio.relative_to(bundle_dir).as_posix()}
                 if saved_audio is not None
+                else {}
+            ),
+            **(
+                {"companion_files": companion_files}
+                if companion_files
                 else {}
             ),
         },

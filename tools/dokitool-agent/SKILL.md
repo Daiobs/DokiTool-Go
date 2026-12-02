@@ -29,7 +29,7 @@ Use this skill whenever an AI agent or automation script needs to inspect suppor
 ## Platform Notes
 
 - **Subtitles**: Uses Unified-v1 `data.attachments[role="subtitle"]` with `track_kind: "manual" | "auto"` (YouTube & `ytengine` public captions). Bilibili AI/CC subtitles require login cookies and are intentionally unsupported under the zero-Cookie rule.
-- **No-subtitle short videos**: Douyin, Xiaohongshu, Kuaishou, Weibo, and X typically lack public subtitle tracks. Use `inspect` / `dokitool_inspect_media` first to read `description` (note copy / caption / tweet text) and check `asr_audio_candidate`: only candidates with `actionable_via_download_tool=true` (`source` = `audio_variant` or `smallest_progressive_video`, carrying `download_args`) can be passed directly to `dokitool_download_media`; standalone `audio_attachment` candidates are tagged `consumption_mode="discovery_only"` and must NOT be passed as `variant_id`.
+- **No-subtitle short videos**: Douyin, Xiaohongshu, Kuaishou, Weibo, and X typically lack public subtitle tracks. Use `inspect` / `dokitool_inspect_media` first to read `description` (note copy / caption / tweet text) and check `asr_audio_candidate`: candidates with `actionable_via_download_tool=true` (`source` = `audio_variant` / `smallest_progressive_video` with `consumption_mode="download_variant"`, or direct `file` `audio_attachment` with `consumption_mode="download_attachment"`, all carrying ready-to-use `download_args`) can be passed directly to `dokitool_download_media` (passing `attachment_id`, never `variant_id`, for `audio_attachment`); non-`file` (`hls`/`segments`) `audio_attachment` candidates remain honestly tagged `consumption_mode="discovery_only"`.
 - **YouTube**: Standard web/extension flows use the browser YouTube Helper; on instances without `DOKITOOL_YTDLP_YOUTUBE_ENABLED`, `/api/parse` returns HTTP `503 SERVICE_NOT_CONFIGURED`.
 
 ## Recommended Agent Workflow
@@ -64,11 +64,17 @@ dokitool-agent subtitles "https://example.com/video/123" --list-only
 dokitool-agent subtitles "https://example.com/video/123" \
   --lang zh,en --sub-format timestamped --start-sec 120 --end-sec 300 --anchor-interval 30 --format text
 
-# 6. Explicit opt-in local download (strictly jailed to --output-dir)
+# 6. Explicit opt-in local download (strictly jailed to --output-dir; supports --all-items & --attachment-id)
 dokitool-agent download "https://example.com/video/123" \
   --allow-write --output-dir ./downloads --connections 4 --resume --with-subtitles --lang en --sub-format vtt
+dokitool-agent download "https://example.com/gallery/456" --allow-write --output-dir ./downloads --all-items
+dokitool-agent download "https://example.com/video/123" --allow-write --output-dir ./downloads --attachment-id att-audio-1
 
-# 7. Zero-plaintext Agent Key least-privilege verification (reads DOKITOOL_API_TOKEN from env only)
+# 7. Optional client-side multimodal raw-material bundle (single /api/parse; optional --allow-ffmpeg for keyframes & 16kHz ASR WAV)
+python3 -m dokitool_agent.media_bundle "https://example.com/video/123" \
+  --allow-write --output-dir ./bundles --allow-ffmpeg --prepare-asr-audio
+
+# 8. Zero-plaintext Agent Key least-privilege verification (reads DOKITOOL_API_TOKEN from env only)
 dokitool-agent verify-auth \
   --expect-role agent --authorized-url "https://example.com/allowed" --forbidden-url "https://example.com/denied" --format text
 ```

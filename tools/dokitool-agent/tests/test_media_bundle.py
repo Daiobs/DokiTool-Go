@@ -401,6 +401,235 @@ class MediaBundleUnitTests(unittest.TestCase):
             self.assertEqual(m["asr_audio"]["status"], "skipped_no_audio")
             self.assertNotIn("SECRET_IMG", Path(res["manifest_path"]).read_text("utf-8"))
 
+    @unittest.skipUnless(_ffmpeg_available(), "ffmpeg/ffprobe not installed")
+    def test_live_photo_pair_indexes_motion_companion_and_extracts_keyframes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            motion_mp4 = root / "lp_motion.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-nostdin", "-y",
+                    "-f", "lavfi", "-i", "color=c=0x10b981:s=320x240:d=2:r=24",
+                    "-f", "lavfi", "-i", "smptebars=s=320x240:d=2:r=24",
+                    "-f", "lavfi", "-i", "sine=frequency=520:sample_rate=44100:duration=4",
+                    "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                    "-map", "[v]", "-map", "2:a",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                    str(motion_mp4),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=30.0,
+            )
+            fake_jpg = b"\xff\xd8\xff\xe0" + b"\x00" * 48 + b"\xff\xd9"
+            motion_bytes = motion_mp4.read_bytes()
+            lp_env = {
+                "schema_version": "1.0",
+                "code": "OK",
+                "data": {
+                    "platform": "xiaohongshu",
+                    "content_id": "lp_pair_001",
+                    "title": "LivePhoto Motion Test",
+                    "source_url": "https://www.xiaohongshu.com/explore/lp_pair_001?xsec_token=SECRET_LP",
+                    "default_item_id": "lp-1",
+                    "items": [
+                        {
+                            "id": "lp-1",
+                            "index": 1,
+                            "type": "live_photo",
+                            "state": "ready",
+                            "variants": [
+                                {
+                                    "id": "pair-orig",
+                                    "label": "LivePhoto",
+                                    "state": "ready",
+                                    "metadata": {"extension": "jpg", "evidence": "upstream"},
+                                    "delivery": {
+                                        "kind": "pair",
+                                        "resources": [
+                                            {
+                                                "role": "image",
+                                                "metadata": {"extension": "jpg", "mime_type": "image/jpeg"},
+                                                "delivery": {
+                                                    "kind": "file",
+                                                    "sources": [{"id": "s-img", "url": "https://cdn.example/lp.jpg?sign=SECRET_IMG"}],
+                                                },
+                                            },
+                                            {
+                                                "role": "motion",
+                                                "metadata": {"extension": "mp4", "mime_type": "video/mp4"},
+                                                "delivery": {
+                                                    "kind": "file",
+                                                    "sources": [{"id": "s-mov", "url": "https://cdn.example/lp.mp4?sign=SECRET_MOV"}],
+                                                },
+                                            },
+                                        ],
+                                    },
+                                }
+                            ],
+                        }
+                    ],
+                },
+            }
+            fetcher = _FakeFetcher({
+                "https://snap.dokitool.com/api/parse": (200, {"content-type": "application/json"}, json.dumps(lp_env).encode("utf-8")),
+                "https://cdn.example/lp.jpg": (200, {"content-type": "image/jpeg"}, fake_jpg),
+                "https://cdn.example/lp.mp4": (200, {"content-type": "video/mp4", "content-length": str(len(motion_bytes))}, motion_bytes),
+            })
+            client = api_client.DokiToolClient(api_base="https://snap.dokitool.com", fetcher=fetcher)
+            res = media_bundle.build_multimodal_bundle(
+                client,
+                "https://www.xiaohongshu.com/explore/lp_pair_001",
+                root / "out",
+                allow_write=True,
+                allow_ffmpeg=True,
+                prepare_asr_audio=True,
+            )
+            m = res["manifest"]
+            self.assertEqual(m["media"]["item_type"], "live_photo")
+            self.assertTrue(m["media"]["relative_path"].endswith(".jpg"))
+            companions = m["media"].get("companion_files") or []
+            self.assertEqual(len(companions), 1)
+            self.assertEqual(companions[0]["role"], "motion")
+            self.assertTrue(companions[0]["relative_path"].endswith(".mp4"))
+            self.assertEqual(companions[0]["bytes"], len(motion_bytes))
+            self.assertEqual(len(companions[0]["sha256"]), 64)
+            self.assertEqual(companions[0]["descriptor"]["status"], "probed")
+            self.assertEqual(m["keyframes"]["status"], "extracted")
+            self.assertGreaterEqual(m["keyframes"]["kept_frames"], 1)
+            self.assertEqual(m["asr_audio"]["status"], "ready_for_downstream_asr_not_executed")
+            manifest_raw = Path(res["manifest_path"]).read_text("utf-8")
+            self.assertNotIn("SECRET_LP", manifest_raw)
+            self.assertNotIn("SECRET_IMG", manifest_raw)
+            self.assertNotIn("SECRET_MOV", manifest_raw)
+
+    def test_deferred_item_resolves_once_selects_compact_variant_and_extracts_resolved_subtitles(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            def_parse_env = {
+                "schema_version": "1.0",
+                "code": "OK",
+                "data": {
+                    "platform": "bilibili",
+                    "content_id": "BV_DEF_001",
+                    "title": "Deferred Course",
+                    "source_url": "https://www.bilibili.com/video/BV_DEF_001",
+                    "items": [
+                        {
+                            "id": "p1",
+                            "index": 1,
+                            "type": "image",
+                            "state": "ready",
+                            "variants": [
+                                {
+                                    "id": "img-1",
+                                    "state": "ready",
+                                    "metadata": {"extension": "jpg", "mime_type": "image/jpeg"},
+                                    "delivery": {"kind": "file", "sources": [{"id": "s-img", "url": "https://cdn.example/p1.jpg"}]},
+                                }
+                            ],
+                        },
+                        {
+                            "id": "p2",
+                            "index": 2,
+                            "type": "video",
+                            "state": "deferred",
+                            "resolve_url": "/api/resolve?token=def_p2",
+                        },
+                    ],
+                },
+            }
+            def_resolve_env = {
+                "schema_version": "1.0",
+                "code": "OK",
+                "data": {
+                    "platform": "bilibili",
+                    "content_id": "BV_DEF_001",
+                    "title": "Deferred Course P2",
+                    "source_url": "https://www.bilibili.com/video/BV_DEF_001?p=2",
+                    "items": [
+                        {
+                            "id": "p2",
+                            "index": 2,
+                            "type": "video",
+                            "state": "ready",
+                            "duration_ms": 15000,
+                            "default": {"variant_id": "v-4k", "source_id": "s-4k", "url": "https://cdn.example/p2_4k.mp4?sign=SECRET_4K"},
+                            "variants": [
+                                {
+                                    "id": "v-4k",
+                                    "label": "4K",
+                                    "state": "ready",
+                                    "metadata": {"width": 3840, "height": 2160, "extension": "mp4", "has_audio": True},
+                                    "delivery": {"kind": "file", "sources": [{"id": "s-4k", "url": "https://cdn.example/p2_4k.mp4?sign=SECRET_4K", "size_bytes": 500_000_000}]},
+                                },
+                                {
+                                    "id": "v-540p",
+                                    "label": "540p",
+                                    "state": "ready",
+                                    "metadata": {"width": 960, "height": 540, "extension": "mp4", "has_audio": True},
+                                    "delivery": {"kind": "file", "sources": [{"id": "s-540", "url": "https://cdn.example/p2_540p.mp4?sign=SECRET_540", "size_bytes": 5_000_000}]},
+                                },
+                            ],
+                        }
+                    ],
+                    "attachments": [
+                        {
+                            "id": "sub-p2",
+                            "role": "subtitle",
+                            "language": "en",
+                            "track_kind": "manual",
+                            "resource": {
+                                "metadata": {"extension": "vtt", "mime_type": "text/vtt"},
+                                "delivery": {"kind": "file", "sources": [{"id": "ss1", "url": "https://cdn.example/p2.vtt?sign=SECRET_SUB"}]},
+                            },
+                        }
+                    ],
+                },
+            }
+            fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64
+            fake_jpg = b"\xff\xd8\xff\xe0" + b"\x00" * 32 + b"\xff\xd9"
+            fetcher = _FakeFetcher({
+                "https://snap.dokitool.com/api/parse": (200, {"content-type": "application/json"}, json.dumps(def_parse_env).encode("utf-8")),
+                "https://snap.dokitool.com/api/resolve": (200, {"content-type": "application/json"}, json.dumps(def_resolve_env).encode("utf-8")),
+                "https://cdn.example/p2_540p.mp4": (200, {"content-type": "video/mp4"}, fake_mp4),
+                "https://cdn.example/p1.jpg": (200, {"content-type": "image/jpeg"}, fake_jpg),
+                "https://cdn.example/p2.vtt": (200, {"content-type": "text/vtt"}, b"WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nResolved part 2.\n"),
+            })
+            client = api_client.DokiToolClient(api_base="https://snap.dokitool.com", fetcher=fetcher)
+            out_dir = root / "out"
+            res_p2 = media_bundle.build_multimodal_bundle(
+                client,
+                "https://www.bilibili.com/video/BV_DEF_001",
+                out_dir,
+                allow_write=True,
+                allow_ffmpeg=False,
+                item_id="p2",
+            )
+            # Extracting a second distinct item_id (p1) into the same output_dir must not collide with p2's bundle dir
+            res_p1 = media_bundle.build_multimodal_bundle(
+                client,
+                "https://www.bilibili.com/video/BV_DEF_001",
+                out_dir,
+                allow_write=True,
+                allow_ffmpeg=False,
+                item_id="p1",
+            )
+            self.assertNotEqual(res_p2["bundle_dir"], res_p1["bundle_dir"])
+            m = res_p2["manifest"]
+            self.assertEqual(m["provenance"]["parse_api_calls"], 1)
+            self.assertEqual(m["provenance"]["resolve_api_calls"], 1)
+            self.assertEqual(m["media"]["selected_variant_id"], "v-540p")
+            self.assertTrue(m["media"]["compact_analysis_selection"])
+            self.assertEqual(m["subtitles"]["count"], 1)
+            resolve_calls = [c for c in fetcher.calls if "/api/resolve" in c[1]]
+            self.assertEqual(len(resolve_calls), 1, f"Deferred item must resolve exactly once, got {resolve_calls}")
+            self.assertFalse(any("p2_4k.mp4" in c[1] for c in fetcher.calls), "4K variant must not be fetched")
+            manifest_raw = Path(res_p2["manifest_path"]).read_text("utf-8")
+            self.assertNotIn("SECRET_4K", manifest_raw)
+            self.assertNotIn("SECRET_540", manifest_raw)
+            self.assertNotIn("SECRET_SUB", manifest_raw)
+
     def test_cli_main_constructs_client_with_no_proxy_and_fails_cleanly_on_allow_write(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rc = media_bundle.main(["https://www.douyin.com/video/1", "--output-dir", td, "--no-proxy"])
