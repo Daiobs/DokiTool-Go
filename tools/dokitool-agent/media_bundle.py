@@ -24,10 +24,10 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from typing import Any, Callable
 
@@ -112,6 +112,19 @@ def probe_local_media_tools(
         "ffmpeg_path": ffmpeg_bin,
         "ffprobe_path": ffprobe_bin,
     }
+
+
+def _make_private_stage_dir(parent: Path, prefix: str) -> Path:
+    """Atomically create a private 0700 staging directory under parent (zero symlink follow)."""
+    resolved_parent = parent.resolve()
+    for _ in range(32):
+        candidate = resolved_parent / f"{prefix}{secrets.token_hex(8)}"
+        try:
+            os.mkdir(candidate, 0o700)
+            return candidate
+        except FileExistsError:
+            continue
+    raise SecurityError("Failed to allocate unique private staging directory")
 
 
 def _sha256_file(path: Path) -> str:
@@ -393,7 +406,7 @@ def extract_stratified_scene_keyframes(
     frames: list[dict[str, Any]] = []
     total_bytes = 0
     budget_truncated = False
-    stage_dir = Path(tempfile.mkdtemp(dir=str(resolved_kf_dir), prefix=".kf_stage_"))
+    stage_dir = _make_private_stage_dir(resolved_kf_dir, ".kf_stage_")
     try:
         for ts in chosen_pts:
             frame_idx = len(frames) + 1
@@ -508,7 +521,7 @@ def export_asr_ready_audio(
         raise SecurityError("Refusing to write ASR audio into symlinked directory")
     dest_parent.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
-    stage_dir = Path(tempfile.mkdtemp(dir=str(dest_parent.resolve()), prefix=".asr_stage_"))
+    stage_dir = _make_private_stage_dir(dest_parent, ".asr_stage_")
     stage_wav = stage_dir / "audio_asr_16k.wav"
     try:
         try:
@@ -691,7 +704,7 @@ def build_multimodal_bundle(
     # same filesystem, then atomically swap it into bundle_dir. This guarantees:
     # - --overwrite leaves zero stale subtitles / WAVs / old-extension media files
     # - failures leave zero half-baked files and never clobber an existing valid bundle
-    stage_dir = Path(tempfile.mkdtemp(dir=str(resolved_root), prefix=f".{stem}_stage_"))
+    stage_dir = _make_private_stage_dir(resolved_root, f".{stem}_stage_")
     committed = False
     try:
         dl_proxy = _SingleParseClientProxy(client, active_env)
