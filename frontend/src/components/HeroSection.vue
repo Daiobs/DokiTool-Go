@@ -112,7 +112,7 @@ const selectPlatform = (tab) => {
     <div class="hero-glow absolute inset-0 -z-10" aria-hidden="true"></div>
 
     <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 relative">
-      <div class="theme-colors inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800/50 text-indigo-600 dark:text-indigo-400 text-xs sm:text-sm font-medium mb-6 sm:mb-8">
+      <div class="theme-colors inline-flex items-center justify-center gap-2 min-w-[14rem] px-4 py-1.5 rounded-full bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800/50 text-indigo-600 dark:text-indigo-400 text-xs sm:text-sm font-medium mb-6 sm:mb-8">
         <AppIcon class="fas fa-wand-magic-sparkles"></AppIcon>
         <span>{{ getContent(locale).badge }}</span>
       </div>
@@ -123,7 +123,7 @@ const selectPlatform = (tab) => {
         <span class="ux-gradient-text">{{ getContent(locale).title3 }}</span>
       </h2>
 
-      <p class="theme-colors text-base sm:text-lg text-slate-600 dark:text-slate-400 max-w-2xl mx-auto mb-8 sm:mb-10 leading-relaxed">
+      <p class="theme-colors text-base sm:text-lg text-slate-600 dark:text-slate-400 max-w-2xl mx-auto mb-8 sm:mb-10 leading-relaxed sm:min-h-[3.5rem] sm:flex sm:items-center sm:justify-center">
         {{ getContent(locale).desc }}
       </p>
 
@@ -183,7 +183,7 @@ const selectPlatform = (tab) => {
               :disabled="!isReady"
               :data-cancel-parse="isLoading ? 'true' : undefined"
               :aria-label="!isReady ? (locale === 'en' ? 'Preparing…' : '正在准备…') : isLoading ? getContent(locale).cancel : getContent(locale).button"
-              class="m-1 sm:m-1.5 px-5 sm:px-7 py-2.5 sm:py-3 rounded-xl font-semibold flex items-center gap-2 whitespace-nowrap enterprise-btn"
+              class="m-1 sm:m-1.5 px-5 sm:px-7 py-2.5 sm:py-3 rounded-xl font-semibold flex items-center justify-center gap-2 whitespace-nowrap sm:min-w-[11rem] enterprise-btn"
               :class="!isReady
                 ? 'bg-slate-400 dark:bg-slate-500 cursor-not-allowed opacity-60'
                 : isLoading

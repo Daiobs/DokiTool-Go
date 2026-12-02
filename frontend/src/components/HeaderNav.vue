@@ -120,16 +120,16 @@ const handleKeydown = (e) => {
       ></div>
     </div>
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-      <div class="flex items-center justify-between h-16">
+      <div class="flex items-center justify-between lg:grid lg:grid-cols-[1fr_auto_1fr] h-16">
         <a
           href="/"
-          class="flex items-center gap-3 group ux-focus"
+          class="flex items-center gap-3 group ux-focus lg:justify-self-start shrink-0"
           :aria-label="locale === 'en' ? 'DokiTool Video Parser' : 'DokiTool 短视频解析'"
         >
           <div class="w-24 h-10 rounded-xl flex items-center justify-center overflow-hidden shrink-0">
             <BrandWordmark />
           </div>
-          <div class="hidden sm:block">
+          <div class="hidden sm:block sm:min-w-[7.5rem] whitespace-nowrap">
             <h1 class="theme-colors font-bold text-lg text-slate-800 dark:text-white tracking-tight">
               {{ getLabel(locale, 'brand') }}
             </h1>
@@ -139,18 +139,20 @@ const handleKeydown = (e) => {
           </div>
         </a>
 
-        <nav class="hidden md:flex items-center gap-1" role="navigation" aria-label="Main navigation">
+        <nav class="hidden md:flex items-center gap-1 lg:justify-self-center" role="navigation" aria-label="Main navigation">
           <a
             v-for="link in navLinks"
             :key="link.href"
             :href="link.href"
-            class="theme-colors px-4 py-2 text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800/50 ux-focus"
+            class="nav-link-stable theme-colors px-3 xl:px-4 py-2 text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800/50 ux-focus"
+            :data-reserve-zh="getLabel('zh-CN', link.labelKey.split('.')[1])"
+            :data-reserve-en="getLabel('en', link.labelKey.split('.')[1])"
           >
-            {{ getLabel(locale, link.labelKey.split('.')[1]) }}
+            <span>{{ getLabel(locale, link.labelKey.split('.')[1]) }}</span>
           </a>
         </nav>
 
-        <div class="flex items-center gap-2 sm:gap-3">
+        <div class="flex items-center gap-2 sm:gap-3 lg:justify-self-end shrink-0">
           <button
             type="button"
             data-extension-modal-trigger="header"
@@ -159,7 +161,7 @@ const handleKeydown = (e) => {
             :title="extensionConnected && extensionVersion ? `DokiTool Extension v${extensionVersion}` : undefined"
             @click="emit('open-extension')"
             :class="[
-              'theme-colors hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium border ux-focus',
+              'theme-colors hidden sm:inline-flex items-center justify-center gap-1.5 min-w-[8rem] px-3 py-1.5 rounded-full text-xs font-medium border whitespace-nowrap ux-focus',
               isExtensionOutdated
                 ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-400/35 dark:hover:bg-amber-500/25'
                 : extensionConnected
@@ -285,6 +287,31 @@ const handleKeydown = (e) => {
 </template>
 
 <style scoped>
+.nav-link-stable {
+  display: inline-grid;
+  align-items: center;
+  justify-items: center;
+  white-space: nowrap;
+}
+
+.nav-link-stable > span,
+.nav-link-stable::before,
+.nav-link-stable::after {
+  grid-area: 1 / 1;
+}
+
+.nav-link-stable::before {
+  content: attr(data-reserve-zh);
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.nav-link-stable::after {
+  content: attr(data-reserve-en);
+  visibility: hidden;
+  pointer-events: none;
+}
+
 .nav-menu-enter-active {
   transition: var(--theme-color-transition), opacity 200ms ease-out, transform 200ms ease-out;
 }

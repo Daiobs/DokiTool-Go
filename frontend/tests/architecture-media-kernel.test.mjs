@@ -1801,4 +1801,13 @@ test("Theme switching CSS invariants: opaque html root, variable-driven root scr
   const iconPathsTs = fs.readFileSync(path.join(frontendRoot, "src/utils/iconPaths.ts"), "utf8");
   assert.match(iconPathsTs, /"sun":\s*\{\s*"viewBox":\s*"0 0 24 24"/);
   assert.doesNotMatch(iconPathsTs, /M361\.5 1\.2c5 2\.1/);
+
+  // 9) Locale switch (zh-CN <-> en) stability invariants in HeaderNav, HeroSection, and TutorialSection
+  assert.match(headerVue, /lg:grid-cols-\[1fr_auto_1fr\]/);
+  assert.match(headerVue, /nav-link-stable/);
+  assert.match(headerVue, /min-w-\[8rem\]/);
+  assert.match(heroVue, /sm:min-h-\[3\.5rem\]/);
+  assert.match(heroVue, /sm:min-w-\[11rem\]/);
+  const tutorialVue = fs.readFileSync(path.join(frontendRoot, "src/components/TutorialSection.vue"), "utf8");
+  assert.match(tutorialVue, /md:min-h-\[3\.75rem\]/);
 });
