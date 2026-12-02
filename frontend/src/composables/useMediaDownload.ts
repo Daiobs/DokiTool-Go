@@ -145,6 +145,7 @@ export function useMediaDownload({
   selection,
   locale,
   onRetryingFailedChange,
+  onCancellingAllChange,
   onRequireExtension,
   resolveItem,
 }: UseMediaDownloadOptions) {
@@ -2398,6 +2399,7 @@ export function useMediaDownload({
     showToast,
     getLocale,
     onRetryingFailedChange,
+    onCancellingAllChange,
     loadStreaming,
     taskFor,
     pendingTaskActions,

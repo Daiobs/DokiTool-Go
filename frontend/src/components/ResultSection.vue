@@ -1,5 +1,6 @@
 <script setup>
 import { computed, ref, watch, onMounted, onUnmounted, nextTick } from "vue";
+import "../utils/extendedIconPaths";
 import AppIcon from "./AppIcon.vue";
 import ResultVideoStageCard from "./result/ResultVideoStageCard.vue";
 import ResultGalleryCard from "./result/ResultGalleryCard.vue";

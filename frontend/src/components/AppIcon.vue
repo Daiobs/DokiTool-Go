@@ -1,9 +1,36 @@
 <script setup lang="ts">
-import { useAttrs } from 'vue'
-import { iconForClass } from '../utils/iconPaths'
+import { onBeforeUnmount, ref, useAttrs } from 'vue'
+import {
+  ensureExtendedIcons,
+  hasIconToken,
+  iconForClass,
+  onIconRegistryChange,
+  type IconPath,
+} from '../utils/iconPaths'
 
 defineOptions({ inheritAttrs: false })
 const attrs = useAttrs()
+const registryTick = ref(0)
+let unsubscribe: (() => void) | null = null
+
+function resolveIcon(): IconPath | undefined {
+  void registryTick.value
+  const icon = iconForClass(attrs.class)
+  if (!icon && typeof window !== 'undefined' && hasIconToken(attrs.class)) {
+    if (!unsubscribe) {
+      unsubscribe = onIconRegistryChange(() => {
+        registryTick.value += 1
+      })
+    }
+    void ensureExtendedIcons()
+  }
+  return icon
+}
+
+onBeforeUnmount(() => {
+  unsubscribe?.()
+  unsubscribe = null
+})
 // Resolve during render: Vue attrs update with the parent, but are not computed
 // dependencies. This keeps theme, loading and status icons in sync with class.
 </script>
@@ -11,13 +38,13 @@ const attrs = useAttrs()
 <template>
   <i class="app-icon" v-bind="attrs" aria-hidden="true">
     <svg
-      v-if="iconForClass(attrs.class)"
-      :viewBox="iconForClass(attrs.class)!.viewBox"
+      v-if="resolveIcon()"
+      :viewBox="resolveIcon()!.viewBox"
       xmlns="http://www.w3.org/2000/svg"
       focusable="false"
       aria-hidden="true"
     >
-      <path :d="iconForClass(attrs.class)!.path" />
+      <path :d="resolveIcon()!.path" />
     </svg>
   </i>
 </template>

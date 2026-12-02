@@ -408,6 +408,8 @@ test("Phase 5 Web ResultVariantPicker and HeroSection render audio language, sil
     currentPlatform: "all",
   });
   try {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await vue.nextTick();
     const errBox = hero.findAll((n) => n.props?.["data-error-category"] === "upstream_blocked");
     assert.equal(errBox.length, 1);
     const errText = hero.textOf(errBox[0]);

@@ -1211,6 +1211,8 @@ test("Finding B: EN mode localizes known structured backend JSON errors while pr
       currentPlatform: "all",
     });
     try {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await nextTick();
       const msgNode = heroTree.findAll((n) => String(n.props?.class || "").includes("parse-error-message"))[0];
       assert.ok(msgNode);
       assert.equal(heroTree.textOf(msgNode).trim(), "This platform is not currently supported.");
