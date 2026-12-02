@@ -6,7 +6,7 @@ const props = defineProps({
   downloads: { type: Array, default: () => [] },
   locale: { type: String, default: 'zh-CN' },
 })
-const emit = defineEmits(['cancel', 'retry', 'refresh', 'query', 'handoff', 'clear-completed'])
+const emit = defineEmits(['cancel', 'retry', 'refresh', 'query', 'handoff', 'clear-completed', 'open-folder'])
 const isEn = computed(() => props.locale === 'en')
 const CJK_RE = /[\u4e00-\u9fff]/
 
@@ -28,7 +28,16 @@ const EN_STATUS_TEXT_MAP = {
   '扩展无损合流中...': 'Muxing losslessly in extension…',
   '扩展写盘保存中...': 'Saving via extension…',
   '扩展已接管，正在无损合流...': 'Extension muxing losslessly…',
+  '扩展后台保存中...': 'Saving via extension…',
   '扩展后台保存原声中...': 'Saving audio via extension…',
+  '扩展 4 路并发高速下载中...': 'Downloading via extension (4 streams)…',
+  '流式通道不可用，已切至扩展后台下载...': 'Switched to extension background download…',
+  '正在下载音视频轨道...': 'Downloading video & audio tracks…',
+  '音频轨已完成，高清视频轨下载中...': 'Audio ready, downloading HD video…',
+  '视频轨已完成，音频轨下载中...': 'Video ready, downloading audio…',
+  '无损合流中...': 'Muxing losslessly…',
+  '正在交接浏览器落盘...': 'Handing off file to browser…',
+  '落盘中...': 'Saving to disk…',
   '已通过扩展保存': 'Saved via extension',
   '扩展下载失败': 'Extension download failed',
   '扩展版本过旧，请升级': 'Extension update required',
@@ -291,6 +300,16 @@ onBeforeUnmount(stopCollapseTimer)
             </div>
 
             <div class="flex items-center gap-1.5">
+              <button
+                v-if="item.status === 'completed' && item.canOpenFolder"
+                type="button"
+                data-download-open-folder
+                @click="emit('open-folder', item.id)"
+                class="px-2 py-1 rounded-lg text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition-colors shrink-0"
+                :title="isEn ? 'Show saved file in folder' : '在文件管理器中打开所在文件夹'"
+              >
+                {{ isEn ? 'Show in folder' : '打开文件夹' }}
+              </button>
               <button v-if="item.status === 'manual' && item.nativeAvailable && item.url" type="button"
                 @click="emit('handoff', item.id)" class="text-xs text-indigo-600 dark:text-indigo-400 hover:underline">
                 {{ isEn ? 'Open source link' : '打开源链接' }}
@@ -361,7 +380,7 @@ onBeforeUnmount(stopCollapseTimer)
             <div class="flex justify-between text-xs text-slate-500 mb-1">
               <span v-if="item.progressKind === 'bytes'">{{ formatBytes(item.loaded || 0) }}<template v-if="item.total"> / {{ formatBytes(item.total) }}</template><template v-else> / {{ isEn ? 'Size unknown' : '大小未知' }}</template></span>
               <span v-else>{{ item.progressKind === 'archive' ? (isEn ? 'Packaging progress' : '打包进度') : (isEn ? 'Segment progress' : '分片进度') }}</span>
-              <span v-if="item.progressKind !== 'bytes' || item.total">{{ item.percent || 0 }}%</span>
+              <span v-if="item.progressKind !== 'bytes' || item.total || (item.percent || 0) > 0">{{ item.percent || 0 }}%</span>
             </div>
             <div class="h-2 bg-slate-100 dark:bg-slate-700 rounded-full overflow-hidden">
               <div

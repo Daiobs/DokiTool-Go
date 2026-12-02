@@ -997,6 +997,8 @@ export function useMediaDownload({
       statusText: "正在连接 Chrome 扩展...",
       savePath: "extension",
       savePathLabel,
+      extTaskId: undefined,
+      canOpenFolder: false,
       error: null,
       nativeAvailable: false,
       refreshAvailable: snapshot
@@ -1109,6 +1111,8 @@ export function useMediaDownload({
         });
 
         videoStore.updateDownload(id, {
+          extTaskId,
+          canOpenFolder: false,
           status: "downloading",
           statusText: startStatusText,
           percent: 0,
@@ -1158,6 +1162,8 @@ export function useMediaDownload({
               if (st.status === "completed") {
                 videoStore.updateDownload(id, {
                   filename: displayName,
+                  extTaskId: activeExtTaskId,
+                  canOpenFolder: st.canOpenFolder === true,
                   status: "completed",
                   statusText: "已通过扩展保存",
                   ...(st.filenameWarning ? { filenameWarning: st.filenameWarning } : {}),
@@ -1202,6 +1208,7 @@ export function useMediaDownload({
                 const errMsg = st.error || "Chrome 扩展下载失败";
                 videoStore.updateDownload(id, {
                   filename: displayName,
+                  canOpenFolder: false,
                   status: "failed",
                   statusText: "扩展下载失败",
                   error: errMsg,
@@ -1219,6 +1226,7 @@ export function useMediaDownload({
               if (st.status === "cancelled") {
                 videoStore.updateDownload(id, {
                   filename: displayName,
+                  canOpenFolder: false,
                   status: "cancelled",
                   statusText: "已取消",
                   error: null,
@@ -1314,10 +1322,18 @@ export function useMediaDownload({
     if (!readyVariant(variant)) return null;
 
     if (variant.delivery.kind === "mux") {
-      const dashMux = resolveWhitelistedExtensionMuxSpec(variant, apiContext);
+      const dashMux = resolveWhitelistedExtensionMuxSpec(
+        variant,
+        apiContext,
+        undefined,
+        { itemDurationMs: snapshot.item.duration_ms },
+      );
       if (!dashMux) return null;
       const filename = filenameFor(snapshot, dashMux.outputContainer, variant);
-      const exactTotal = (dashMux.videoSize || 0) + (dashMux.audioSize || 0);
+      const exactTotal =
+        dashMux.videoSize && dashMux.audioSize
+          ? dashMux.videoSize + dashMux.audioSize
+          : 0;
       return {
         filename,
         payload: {
@@ -1330,6 +1346,12 @@ export function useMediaDownload({
             audioRoutes: dashMux.audioRoutes,
             ...(dashMux.videoSize ? { videoSize: dashMux.videoSize } : {}),
             ...(dashMux.audioSize ? { audioSize: dashMux.audioSize } : {}),
+            ...(dashMux.estimatedVideoSize
+              ? { estimatedVideoSize: dashMux.estimatedVideoSize }
+              : {}),
+            ...(dashMux.estimatedAudioSize
+              ? { estimatedAudioSize: dashMux.estimatedAudioSize }
+              : {}),
             outputContainer: "mp4",
           },
           ...(exactTotal > 0 ? { sizeBytes: exactTotal } : {}),
@@ -1647,7 +1669,9 @@ export function useMediaDownload({
               );
               videoStore.updateDownload(id, { filename: splitFilename });
               const exactTotal =
-                (splitMux.videoSize || 0) + (splitMux.audioSize || 0);
+                splitMux.videoSize && splitMux.audioSize
+                  ? splitMux.videoSize + splitMux.audioSize
+                  : 0;
               const splitSelectionKey =
                 selected ||
                 JSON.stringify([
@@ -2114,9 +2138,36 @@ export function useMediaDownload({
     downloadSegments,
   });
 
+  async function handleOpenDownloadFolder(id: number): Promise<void> {
+    const task = taskFor(id);
+    if (
+      !task ||
+      task.status !== "completed" ||
+      !task.canOpenFolder ||
+      typeof task.extTaskId !== "string" ||
+      !task.extTaskId
+    ) {
+      return;
+    }
+    try {
+      const bridge = await loadExtensionBridge();
+      const resp = await bridge.openExtensionTaskFolder(task.extTaskId);
+      if (!resp.ok) {
+        showToast(
+          resp.error || "无法打开下载文件夹，请在浏览器下载列表中查看",
+          "warning",
+          4000,
+        );
+      }
+    } catch {
+      showToast("无法打开下载文件夹，请在浏览器下载列表中查看", "warning", 4000);
+    }
+  }
+
   return {
     restoreDownloads,
     downloadFile,
+    handleOpenDownloadFolder,
     ...publicActions,
     ...taskControls,
   };

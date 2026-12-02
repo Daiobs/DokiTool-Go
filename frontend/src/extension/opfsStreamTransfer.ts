@@ -15,6 +15,8 @@ export const DEFAULT_DASH_VIDEO_MAX_CONCURRENCY = 3;
 export const DEFAULT_DASH_AUDIO_MAX_CONCURRENCY = 2;
 export const DEFAULT_MAX_CHUNK_RETRIES = 3;
 export const DEFAULT_STREAM_STALL_TIMEOUT_MS = 45_000;
+export const DEFAULT_CDN_PROBE_HEDGE_DELAY_MS = 2_500;
+export const DEFAULT_SLOW_ROUTE_EXPLORE_THRESHOLD_BPS = 512 * 1024;
 
 export class ExtensionDownloadError extends Error {
   code?: string;
@@ -762,6 +764,19 @@ export interface StreamResumableRouteToOpfsParams {
   minParallelRangeBytes?: number;
   maxChunkRetries?: number;
   stallTimeoutMs?: number;
+  /**
+   * Delay (ms) before hedging an initial multi-CDN Range probe against a direct
+   * backup mirror when the primary route has not returned headers yet. Set to `0`
+   * to disable hedging. Defaults to `DEFAULT_CDN_PROBE_HEDGE_DELAY_MS` (2500ms).
+   */
+  probeHedgeDelayMs?: number;
+  /**
+   * Throughput threshold (bytes/sec) below which an untried direct CDN mirror
+   * is explored on the next chunk to discover a faster route.
+   */
+  slowRouteExploreThresholdBps?: number;
+  /** Clock function for route throughput measurement (defaults to `Date.now`). */
+  now?: () => number;
   apiOrigin?: string;
   onRouteStart?: (info: {
     routeIndex: number;
@@ -772,6 +787,7 @@ export interface StreamResumableRouteToOpfsParams {
   onProgress?: (info: {
     loaded: number;
     total: number;
+    totalIsExact?: boolean;
     resumed: boolean;
   }) => void;
 }
@@ -828,11 +844,27 @@ export async function streamResumableRouteToOpfs(
     minParallelRangeBytes,
     maxChunkRetries,
     stallTimeoutMs,
+    probeHedgeDelayMs,
+    slowRouteExploreThresholdBps,
+    now,
     apiOrigin,
     onRouteStart,
     onProgress,
   } = params;
+  const nowFn = now ?? (() => Date.now());
   const fetchOpts = stallTimeoutMs !== undefined ? { stallTimeoutMs } : undefined;
+  const effectiveProbeHedgeDelayMs =
+    typeof probeHedgeDelayMs === "number" &&
+    Number.isFinite(probeHedgeDelayMs) &&
+    probeHedgeDelayMs >= 0
+      ? Math.floor(probeHedgeDelayMs)
+      : DEFAULT_CDN_PROBE_HEDGE_DELAY_MS;
+  const effectiveSlowExploreBps =
+    typeof slowRouteExploreThresholdBps === "number" &&
+    Number.isFinite(slowRouteExploreThresholdBps) &&
+    slowRouteExploreThresholdBps >= 0
+      ? slowRouteExploreThresholdBps
+      : DEFAULT_SLOW_ROUTE_EXPLORE_THRESHOLD_BPS;
 
   const cleanRoutes = routes.map((r) => r.trim()).filter(Boolean);
   if (cleanRoutes.length === 0) {
@@ -884,6 +916,8 @@ export async function streamResumableRouteToOpfs(
       try {
         const streamInitial200Response = async (
           resp: Response,
+          effectiveRoute: string = route,
+          effectiveRouteIdx: number = idx,
         ): Promise<StreamResumableRouteToOpfsResult> => {
           const contentType = resp.headers.get("Content-Type") || "";
           if (/text\/html/i.test(contentType)) {
@@ -898,6 +932,7 @@ export async function streamResumableRouteToOpfs(
             hasEncoding,
           );
           const total = declaredLen || estimatedSize || 0;
+          const totalIsExact = declaredLen > 0;
 
           sink = await openOpfsSink(
             taskId,
@@ -905,12 +940,12 @@ export async function streamResumableRouteToOpfs(
             sinkTag,
           );
           onRouteStart?.({
-            routeIndex: idx,
+            routeIndex: effectiveRouteIdx,
             routeCount: cleanRoutes.length,
             total,
             isFreshRetry,
           });
-          onProgress?.({ loaded: 0, total, resumed: false });
+          onProgress?.({ loaded: 0, total, totalIsExact, resumed: false });
 
           let sinkWrittenBytes = 0;
           let firstBytesVerified = !isJsonLabeled;
@@ -942,7 +977,7 @@ export async function streamResumableRouteToOpfs(
                 : {}),
               onBytes: (_chunkLen, loaded) => {
                 sinkWrittenBytes = loaded;
-                onProgress?.({ loaded, total, resumed: false });
+                onProgress?.({ loaded, total, totalIsExact, resumed: false });
               },
             });
 
@@ -951,7 +986,7 @@ export async function streamResumableRouteToOpfs(
               byteLength: bytesRead,
               total: total || bytesRead,
               contentType,
-              route,
+              route: effectiveRoute,
               resumedCount: 0,
               parallelUsed: false,
               chunkCount: 1,
@@ -1083,6 +1118,7 @@ export async function streamResumableRouteToOpfs(
                     onProgress?.({
                       loaded: sinkWrittenBytes,
                       total: declaredLen,
+                      totalIsExact: true,
                       resumed: true,
                     });
                   },
@@ -1175,22 +1211,218 @@ export async function streamResumableRouteToOpfs(
           return await streamInitial200Response(resp);
         }
 
-        // Zero-waste initial Range probe: request Chunk 0 [0 .. chunkSize - 1]
-        const probeResp = await whitelistedFetch(
-          fetchFn,
-          route,
-          spec,
-          {
-            method: "GET",
-            headers: { Range: `bytes=0-${effectiveChunkSize - 1}` },
-          },
-          signal,
-          fetchOpts,
-        );
+        // Zero-waste initial Range probe: request Chunk 0 [0 .. chunkSize - 1].
+        // When multiple direct CDN mirrors exist and the primary route hasn't returned
+        // headers within `effectiveProbeHedgeDelayMs`, hedge onto the next direct mirror
+        // (Happy Eyeballs) and immediately abort the losing request.
+        const probeRangeHeader = { Range: `bytes=0-${effectiveChunkSize - 1}` };
+        const findDirectHedgeCandidate = (): {
+          hedgeRoute: string;
+          hedgeIdx: number;
+        } | null => {
+          if (effectiveProbeHedgeDelayMs <= 0) return null;
+          if (isSameOriginApiRoute(route, effectiveApiOrigin)) return null;
+          for (let j = idx + 1; j < cleanRoutes.length; j++) {
+            const cand = cleanRoutes[j];
+            if (
+              !knownExpiredRoutes.has(cand) &&
+              !isSameOriginApiRoute(cand, effectiveApiOrigin)
+            ) {
+              return { hedgeRoute: cand, hedgeIdx: j };
+            }
+          }
+          return null;
+        };
+
+        const probeStartedAt = nowFn();
+        let probeResp: Response;
+        let winningRoute = route;
+        let winningRouteIdx = idx;
+
+        const hedgeCandidate = findDirectHedgeCandidate();
+        if (!hedgeCandidate) {
+          probeResp = await whitelistedFetch(
+            fetchFn,
+            route,
+            spec,
+            {
+              method: "GET",
+              headers: probeRangeHeader,
+            },
+            signal,
+            fetchOpts,
+          );
+        } else {
+          const { hedgeRoute, hedgeIdx } = hedgeCandidate;
+          const primaryCtrl = new AbortController();
+          const hedgeCtrl = new AbortController();
+          const onParentAbortForProbe = () => {
+            if (!primaryCtrl.signal.aborted) primaryCtrl.abort(signal.reason);
+            if (!hedgeCtrl.signal.aborted) hedgeCtrl.abort(signal.reason);
+          };
+          if (signal.aborted) {
+            onParentAbortForProbe();
+          } else {
+            signal.addEventListener("abort", onParentAbortForProbe, {
+              once: true,
+            });
+          }
+
+          let settled = false;
+          let hedgeStarted = false;
+          let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
+          let primaryErr: unknown = null;
+          let hedgeDone = false;
+
+          const isUsableHedgeResp = (resp: Response): boolean => {
+            if (resp.status !== 206 && resp.status !== 200) return false;
+            const ct = resp.headers.get("Content-Type") || "";
+            return !/text\/html/i.test(ct);
+          };
+
+          const winner = await new Promise<{
+            resp: Response;
+            route: string;
+            routeIdx: number;
+          }>((resolve, reject) => {
+            const clearTimer = () => {
+              if (hedgeTimer !== null) {
+                clearTimeout(hedgeTimer);
+                hedgeTimer = null;
+              }
+            };
+            const win = (
+              resp: Response,
+              winnerRoute: string,
+              winnerIdx: number,
+              loserCtrl: AbortController,
+            ) => {
+              if (settled) {
+                void resp.body?.cancel?.().catch(() => {});
+                return;
+              }
+              settled = true;
+              clearTimer();
+              if (!loserCtrl.signal.aborted) {
+                try {
+                  loserCtrl.abort();
+                } catch {
+                  // Ignore abort errors
+                }
+              }
+              resolve({ resp, route: winnerRoute, routeIdx: winnerIdx });
+            };
+            const fail = (err: unknown) => {
+              if (settled) return;
+              settled = true;
+              clearTimer();
+              if (!primaryCtrl.signal.aborted) primaryCtrl.abort();
+              if (!hedgeCtrl.signal.aborted) hedgeCtrl.abort();
+              reject(err);
+            };
+
+            const launchHedge = () => {
+              if (settled || hedgeStarted || signal.aborted) return;
+              hedgeStarted = true;
+              whitelistedFetch(
+                fetchFn,
+                hedgeRoute,
+                spec,
+                { method: "GET", headers: probeRangeHeader },
+                hedgeCtrl.signal,
+                fetchOpts,
+              ).then(
+                (resp) => {
+                  if (settled) {
+                    void resp.body?.cancel?.().catch(() => {});
+                    return;
+                  }
+                  if (isUsableHedgeResp(resp)) {
+                    win(resp, hedgeRoute, hedgeIdx, primaryCtrl);
+                    return;
+                  }
+                  void resp.body?.cancel?.().catch(() => {});
+                  if (resp.status === 403 || resp.status === 410) {
+                    knownExpiredRoutes.add(hedgeRoute);
+                  }
+                  hedgeDone = true;
+                  if (primaryErr !== null) {
+                    fail(primaryErr);
+                  }
+                },
+                () => {
+                  hedgeDone = true;
+                  if (!settled && primaryErr !== null) {
+                    fail(primaryErr);
+                  }
+                },
+              );
+            };
+
+            hedgeTimer = setTimeout(launchHedge, effectiveProbeHedgeDelayMs);
+            (hedgeTimer as { unref?: () => void })?.unref?.();
+
+            whitelistedFetch(
+              fetchFn,
+              route,
+              spec,
+              { method: "GET", headers: probeRangeHeader },
+              primaryCtrl.signal,
+              fetchOpts,
+            ).then(
+              (resp) => {
+                if (settled) {
+                  void resp.body?.cancel?.().catch(() => {});
+                  return;
+                }
+                // Primary wins unless hedge already won; if primary returned non-206/200
+                // while hedge is NOT running yet, return primary so normal status handling runs.
+                if (!hedgeStarted || isUsableHedgeResp(resp)) {
+                  win(resp, route, idx, hedgeCtrl);
+                  return;
+                }
+                // Hedge IS in flight and primary returned an error status: record primary
+                // error and let the already-started hedge finish before failing over.
+                void resp.body?.cancel?.().catch(() => {});
+                if (resp.status === 403 || resp.status === 410) {
+                  knownExpiredRoutes.add(route);
+                }
+                primaryErr = new ExtensionDownloadError(
+                  `${errorLabel}返回 HTTP ${resp.status}`,
+                  { httpStatus: resp.status },
+                );
+                if (hedgeDone) {
+                  fail(primaryErr);
+                }
+              },
+              (err) => {
+                if (settled) return;
+                if (signal.aborted) {
+                  fail(err);
+                  return;
+                }
+                primaryErr = err;
+                if (!hedgeStarted || hedgeDone) {
+                  fail(err);
+                }
+              },
+            );
+          }).finally(() => {
+            if (hedgeTimer !== null) {
+              clearTimeout(hedgeTimer);
+              hedgeTimer = null;
+            }
+            signal.removeEventListener("abort", onParentAbortForProbe);
+          });
+
+          probeResp = winner.resp;
+          winningRoute = winner.route;
+          winningRouteIdx = winner.routeIdx;
+        }
 
         if (probeResp.status === 403 || probeResp.status === 410) {
           void probeResp.body?.cancel?.().catch(() => {});
-          knownExpiredRoutes.add(route);
+          knownExpiredRoutes.add(winningRoute);
           throw new ExtensionDownloadError(
             `${errorLabel}返回 HTTP ${probeResp.status}`,
             { httpStatus: probeResp.status },
@@ -1200,7 +1432,11 @@ export async function streamResumableRouteToOpfs(
         if (probeResp.status === 200) {
           // Server ignored Range header -> seamlessly stream full body at 1x
           // (preserving mid-stream Range resume if it drops partway), 0 wasted bytes!
-          return await streamInitial200Response(probeResp);
+          return await streamInitial200Response(
+            probeResp,
+            winningRoute,
+            winningRouteIdx,
+          );
         }
 
         if (probeResp.status === 416) {
@@ -1254,7 +1490,7 @@ export async function streamResumableRouteToOpfs(
         const finalProbeUrl =
           typeof probeResp.url === "string" && probeResp.url.trim()
             ? probeResp.url.trim()
-            : route;
+            : winningRoute;
         const probeEffectiveConcurrency = isSameOriginApiRoute(
           finalProbeUrl,
           effectiveApiOrigin,
@@ -1270,12 +1506,17 @@ export async function streamResumableRouteToOpfs(
         const sinkHasWriteAt = typeof sink.writeAt === "function";
 
         onRouteStart?.({
-          routeIndex: idx,
+          routeIndex: winningRouteIdx,
           routeCount: cleanRoutes.length,
           total: expectedTotal,
           isFreshRetry,
         });
-        onProgress?.({ loaded: 0, total: expectedTotal, resumed: false });
+        onProgress?.({
+          loaded: 0,
+          total: expectedTotal,
+          totalIsExact: true,
+          resumed: false,
+        });
 
         let totalBytesWritten = 0;
         let lastReportedLoaded = 0;
@@ -1283,7 +1524,7 @@ export async function streamResumableRouteToOpfs(
         let resumedCount = 0;
         let sinkWriteFailed = false;
         let firstBytesVerified = !isJsonLabeled;
-        let activeRoute = route;
+        let activeRoute = winningRoute;
 
         const emitMonotonicProgress = (resumed: boolean) => {
           if (resumed) anyResumed = true;
@@ -1292,6 +1533,7 @@ export async function streamResumableRouteToOpfs(
             onProgress?.({
               loaded: lastReportedLoaded,
               total: expectedTotal,
+              totalIsExact: true,
               resumed: anyResumed,
             });
           }
@@ -1356,32 +1598,113 @@ export async function streamResumableRouteToOpfs(
         }
 
         // Direct CDN candidates for parallel/subsequent Range chunks:
-        // NEVER fan out parallel chunks onto a same-origin `/api/` relay backup.
+        // Put the probe-winning route first and NEVER fan out onto a same-origin `/api/` relay.
         const orderedRoutes = [
-          cleanRoutes[idx],
-          ...cleanRoutes.slice(idx + 1),
-          ...cleanRoutes.slice(0, idx),
+          cleanRoutes[winningRouteIdx],
+          ...cleanRoutes.slice(winningRouteIdx + 1),
+          ...cleanRoutes.slice(0, winningRouteIdx),
         ];
         const directCandidateRoutes = orderedRoutes.filter(
           (r) => !isSameOriginApiRoute(r, effectiveApiOrigin),
         );
         const rejectedMismatchRoutes = new Set<string>();
 
+        interface RouteHealthStat {
+          ewmaBps: number;
+          samples: number;
+          failures: number;
+          inFlight: number;
+        }
+        const routeHealth = new Map<string, RouteHealthStat>();
+        const getHealth = (r: string): RouteHealthStat => {
+          let stat = routeHealth.get(r);
+          if (!stat) {
+            stat = { ewmaBps: 0, samples: 0, failures: 0, inFlight: 0 };
+            routeHealth.set(r, stat);
+          }
+          return stat;
+        };
+        const recordRouteThroughput = (
+          r: string,
+          bytes: number,
+          elapsedMs: number,
+        ): void => {
+          if (bytes <= 0) return;
+          const stat = getHealth(r);
+          const bps = (bytes * 1000) / Math.max(1, elapsedMs);
+          stat.ewmaBps =
+            stat.samples === 0 ? bps : stat.ewmaBps * 0.65 + bps * 0.35;
+          stat.samples += 1;
+        };
+        const recordRouteFailure = (r: string): void => {
+          getHealth(r).failures += 1;
+        };
+
+        if (!chunk0DroppedMidStream && chunk0Cursor > 0) {
+          recordRouteThroughput(
+            winningRoute,
+            chunk0Cursor,
+            nowFn() - probeStartedAt,
+          );
+        }
+        if (winningRoute !== route && directCandidateRoutes.includes(route)) {
+          // Primary route lost the slow-header race -> gently mark it slower than winner
+          recordRouteFailure(route);
+        }
+
         const pickChunkRoute = (
-          startCursor: number,
-        ): { route: string; nextCursor: number } | null => {
-          const n = directCandidateRoutes.length;
-          for (let step = 0; step < n; step++) {
-            const candidateIdx = (startCursor + step) % n;
-            const candidate = directCandidateRoutes[candidateIdx];
+          avoidRoutes?: ReadonlySet<string>,
+        ): string | null => {
+          const eligible = directCandidateRoutes.filter(
+            (r) => !knownExpiredRoutes.has(r) && !rejectedMismatchRoutes.has(r),
+          );
+          if (eligible.length === 0) return null;
+          const preferredPool =
+            avoidRoutes && avoidRoutes.size > 0
+              ? eligible.filter((r) => !avoidRoutes.has(r))
+              : eligible;
+          const pool = preferredPool.length > 0 ? preferredPool : eligible;
+          if (pool.length === 1) return pool[0];
+
+          const bestMeasured = pool
+            .filter((r) => getHealth(r).samples > 0)
+            .sort((a, b) => {
+              const ha = getHealth(a);
+              const hb = getHealth(b);
+              if (ha.failures !== hb.failures) return ha.failures - hb.failures;
+              return hb.ewmaBps - ha.ewmaBps;
+            })[0];
+
+          // If the best measured route is sluggish or has errors, explore an untried mirror once.
+          if (bestMeasured) {
+            const bm = getHealth(bestMeasured);
             if (
-              !knownExpiredRoutes.has(candidate) &&
-              !rejectedMismatchRoutes.has(candidate)
+              bm.failures > 0 ||
+              (effectiveSlowExploreBps > 0 && bm.ewmaBps < effectiveSlowExploreBps)
             ) {
-              return { route: candidate, nextCursor: candidateIdx + 1 };
+              const untried = pool.find((r) => {
+                const h = getHealth(r);
+                return h.samples === 0 && h.failures === 0 && h.inFlight === 0;
+              });
+              if (untried) return untried;
             }
           }
-          return null;
+
+          return [...pool].sort((a, b) => {
+            const ha = getHealth(a);
+            const hb = getHealth(b);
+            if (ha.failures !== hb.failures) return ha.failures - hb.failures;
+            if (ha.samples > 0 && hb.samples > 0 && ha.ewmaBps !== hb.ewmaBps) {
+              return hb.ewmaBps - ha.ewmaBps;
+            }
+            if (ha.samples > 0 !== hb.samples > 0) {
+              return ha.samples > 0 ? -1 : 1;
+            }
+            return (
+              directCandidateRoutes.indexOf(a) -
+              directCandidateRoutes.indexOf(b)
+            );
+          })[0];
         };
 
         const downloadChunkRange = async (
@@ -1393,7 +1716,7 @@ export async function streamResumableRouteToOpfs(
           let cursor = chunk.start;
           const chunkEnd = chunk.end;
           let retriesUsed = initialRetriesUsed;
-          let routeCursor = 0;
+          const failedRoutesThisChunk = new Set<string>();
           let lastChunkErr: unknown = null;
           const maxSubResponses = Math.max(
             16,
@@ -1413,8 +1736,8 @@ export async function streamResumableRouteToOpfs(
               );
             }
 
-            const picked = pickChunkRoute(routeCursor);
-            if (!picked) {
+            const chunkRoute = pickChunkRoute(failedRoutesThisChunk);
+            if (!chunkRoute) {
               if (allRoutesExpired()) {
                 const status =
                   lastChunkErr instanceof ExtensionDownloadError &&
@@ -1432,9 +1755,10 @@ export async function streamResumableRouteToOpfs(
                 new ExtensionDownloadError(`${errorLabel}分块下载缺少可用线路`)
               );
             }
-            const chunkRoute = picked.route;
-            routeCursor = picked.nextCursor;
 
+            const chunkStartedAt = nowFn();
+            const chunkStartCursor = cursor;
+            getHealth(chunkRoute).inFlight += 1;
             try {
               const chunkResp = await whitelistedFetch(
                 fetchFn,
@@ -1451,6 +1775,8 @@ export async function streamResumableRouteToOpfs(
               if (chunkResp.status === 403 || chunkResp.status === 410) {
                 void chunkResp.body?.cancel?.().catch(() => {});
                 knownExpiredRoutes.add(chunkRoute);
+                failedRoutesThisChunk.add(chunkRoute);
+                recordRouteFailure(chunkRoute);
                 const expErr = new ExtensionDownloadError(
                   `${errorLabel}分块返回 HTTP ${chunkResp.status}`,
                   { httpStatus: chunkResp.status },
@@ -1465,7 +1791,7 @@ export async function streamResumableRouteToOpfs(
                     },
                   );
                 }
-                if (!pickChunkRoute(routeCursor)) {
+                if (!pickChunkRoute(failedRoutesThisChunk)) {
                   throw expErr;
                 }
                 retriesUsed += 1;
@@ -1574,6 +1900,14 @@ export async function streamResumableRouteToOpfs(
                   { code: "STREAM_TRUNCATED" },
                 );
               }
+              const bytesThisAttempt = cursor - chunkStartCursor;
+              if (bytesThisAttempt > 0) {
+                recordRouteThroughput(
+                  chunkRoute,
+                  bytesThisAttempt,
+                  nowFn() - chunkStartedAt,
+                );
+              }
             } catch (chunkErr) {
               if (
                 isAbortLikeError(chunkErr, poolSignal) ||
@@ -1582,6 +1916,8 @@ export async function streamResumableRouteToOpfs(
               ) {
                 throw chunkErr;
               }
+              failedRoutesThisChunk.add(chunkRoute);
+              recordRouteFailure(chunkRoute);
               if (
                 chunkErr instanceof ExtensionDownloadError &&
                 (chunkErr.code === "MEDIA_URL_EXPIRED" ||
@@ -1590,7 +1926,7 @@ export async function streamResumableRouteToOpfs(
                 throw chunkErr;
               }
               lastChunkErr = chunkErr;
-              if (!pickChunkRoute(routeCursor)) {
+              if (!pickChunkRoute(failedRoutesThisChunk)) {
                 throw chunkErr;
               }
               retriesUsed += 1;
@@ -1599,6 +1935,9 @@ export async function streamResumableRouteToOpfs(
               }
               anyResumed = true;
               resumedCount += 1;
+            } finally {
+              const stat = getHealth(chunkRoute);
+              stat.inFlight = Math.max(0, stat.inFlight - 1);
             }
           }
 
@@ -1632,6 +1971,7 @@ export async function streamResumableRouteToOpfs(
             onProgress?.({
               loaded: expectedTotal,
               total: expectedTotal,
+              totalIsExact: true,
               resumed: anyResumed,
             });
           }
@@ -1671,6 +2011,7 @@ export async function streamResumableRouteToOpfs(
             onProgress?.({
               loaded: expectedTotal,
               total: expectedTotal,
+              totalIsExact: true,
               resumed: anyResumed,
             });
           }
@@ -1791,6 +2132,7 @@ export async function streamResumableRouteToOpfs(
           onProgress?.({
             loaded: expectedTotal,
             total: expectedTotal,
+            totalIsExact: true,
             resumed: anyResumed,
           });
         }

@@ -115,6 +115,10 @@ export interface OffscreenDashMuxSpec {
   audioRoutes: string[];
   videoSize?: number;
   audioSize?: number;
+  /** Non-authoritative bitrate×duration byte estimate when server omits `size_bytes`. */
+  estimatedVideoSize?: number;
+  /** Non-authoritative bitrate×duration byte estimate when server omits `size_bytes`. */
+  estimatedAudioSize?: number;
   outputContainer: "mp4";
 }
 
@@ -531,6 +535,8 @@ export interface WebExtDashMuxPayload {
   audioRoutes: string[];
   videoSize?: number;
   audioSize?: number;
+  estimatedVideoSize?: number;
+  estimatedAudioSize?: number;
   outputContainer?: "mp4";
 }
 
@@ -603,6 +609,10 @@ export type WebToExtensionRequest =
   | {
       type: "WEB_EXT_CANCEL_TASK";
       taskId: string;
+    }
+  | {
+      type: "WEB_EXT_OPEN_TASK_FOLDER";
+      taskId: string;
     };
 
 export interface WebExtPingData {
@@ -628,6 +638,11 @@ export interface WebExtEnqueueMediaData {
 export interface WebExtCancelTaskData {
   taskId: string;
   cancelled: boolean;
+}
+
+export interface WebExtOpenTaskFolderData {
+  taskId: string;
+  opened: boolean;
 }
 
 export type WebExtTaskPhase =
@@ -657,6 +672,7 @@ export interface WebExtTaskStatusData {
   totalBytes: number;
   speedBytesPerSec: number;
   filename: string;
+  canOpenFolder?: boolean;
   filenameWarning?: string;
   error?: string;
   errorCode?: WebExtTaskErrorCode;
@@ -669,6 +685,7 @@ export interface WebToExtensionResponseMap {
   WEB_EXT_ENQUEUE_MEDIA: WebExtEnqueueMediaData;
   WEB_EXT_GET_TASK_STATUS: WebExtTaskStatusData;
   WEB_EXT_CANCEL_TASK: WebExtCancelTaskData;
+  WEB_EXT_OPEN_TASK_FOLDER: WebExtOpenTaskFolderData;
 }
 
 export type AnyExtensionRuntimeMessage =
@@ -682,6 +699,7 @@ const WEB_TO_EXTENSION_REQUEST_TYPES = new Set<WebToExtensionRequest["type"]>([
   "WEB_EXT_ENQUEUE_MEDIA",
   "WEB_EXT_GET_TASK_STATUS",
   "WEB_EXT_CANCEL_TASK",
+  "WEB_EXT_OPEN_TASK_FOLDER",
 ]);
 
 const SIDEPANEL_REQUEST_TYPES = new Set<SidePanelToBackgroundRequest["type"]>([

@@ -2339,7 +2339,7 @@ test("Batch 1A (v4.4.1): SidePanelHeader silent version check renders upgrade pi
       assert.ok(fullText.includes("下载时询问保存位置"));
       assert.ok(
         fullText.includes(
-          "单文件直下时弹出系统“另存为”窗口自选保存目录（合流 / 批量 / ZIP 仍保存至默认下载目录），同时可避免其他下载插件篡改文件名",
+          "单文件直下、无损合流与单 ZIP 打包保存时弹出系统“另存为”窗口自选保存目录（多文件逐个存子文件夹仍静默写入下载目录，避免连续弹窗）；同时可避免其他下载插件篡改文件名",
         ),
       );
     } finally {

@@ -593,7 +593,7 @@ onUnmounted(() => {
             <div class="sp-switch-row__info">
               <span class="sp-field__label">下载时询问保存位置</span>
               <span class="sp-field__hint">
-                单文件直下时弹出系统“另存为”窗口自选保存目录（合流 / 批量 / ZIP 仍保存至默认下载目录），同时可避免其他下载插件篡改文件名
+                单文件直下、无损合流与单 ZIP 打包保存时弹出系统“另存为”窗口自选保存目录（多文件逐个存子文件夹仍静默写入下载目录，避免连续弹窗）；同时可避免其他下载插件篡改文件名
               </span>
             </div>
             <button

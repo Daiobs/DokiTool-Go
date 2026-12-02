@@ -8,6 +8,7 @@ import {
   type WebExtCancelTaskData,
   type WebExtEnqueueMediaData,
   type WebExtEnqueuePayload,
+  type WebExtOpenTaskFolderData,
   type WebExtParseTikTokData,
   type WebExtParseYouTubeData,
   type WebExtPingData,
@@ -342,6 +343,22 @@ export async function cancelExtensionTask(
   return sendExternalExtensionMessage(
     {
       type: "WEB_EXT_CANCEL_TASK",
+      taskId,
+    },
+    options,
+  );
+}
+
+export async function openExtensionTaskFolder(
+  taskId: string,
+  options?: {
+    timeoutMs?: number;
+    extensionId?: string;
+  },
+): Promise<ExtensionRpcResponse<WebExtOpenTaskFolderData>> {
+  return sendExternalExtensionMessage(
+    {
+      type: "WEB_EXT_OPEN_TASK_FOLDER",
       taskId,
     },
     options,

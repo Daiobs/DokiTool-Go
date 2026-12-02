@@ -382,6 +382,7 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
   const startChromeDownloadWithGate = async (
     url: string,
     rawFilename: string,
+    options?: { saveAs?: boolean },
   ): Promise<{ downloadId: number; safeFilename: string }> => {
     const safeFilename = sanitizeRelativeDownloadPath(rawFilename);
     if (url && safeFilename) authoritativeFilenamesByUrl.set(url, safeFilename);
@@ -389,7 +390,7 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
       const downloadId = await chromeApi.downloads!.download({
         url,
         filename: safeFilename,
-        saveAs: false,
+        saveAs: Boolean(options?.saveAs),
         conflictAction: "uniquify",
       });
       authoritativeFilenamesByDownloadId.set(downloadId, safeFilename);
@@ -415,12 +416,27 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
       throw new Error("chrome.downloads API 不可用");
     }
 
+    let shouldPromptSaveAs = false;
+    try {
+      const settings = await storage.getSettings();
+      shouldPromptSaveAs = Boolean(
+        settings?.useSaveFilePicker === true && !task?.groupBatchId,
+      );
+    } catch {
+      shouldPromptSaveAs = false;
+    }
+    if (tasks.get(msg.taskId)?.status === "cancelled") {
+      await sendReleaseBlobToOffscreen(msg);
+      throw new Error("任务已取消");
+    }
+
     let downloadId: number;
     let safeFilename: string;
     try {
       ({ downloadId, safeFilename } = await startChromeDownloadWithGate(
         msg.blobUrl,
         msg.filename,
+        { saveAs: shouldPromptSaveAs },
       ));
     } catch (err) {
       await sendReleaseBlobToOffscreen(msg);
@@ -563,10 +579,14 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
 
       let downloadId: number;
       let safeFilename: string;
+      const shouldPromptNativeSaveAs = Boolean(
+        settings?.useSaveFilePicker === true && !latestBeforeStart.groupBatchId,
+      );
       try {
         ({ downloadId, safeFilename } = await startChromeDownloadWithGate(
           nativeUrl,
           enrichedSpec.filename,
+          { saveAs: shouldPromptNativeSaveAs },
         ));
       } catch (err) {
         await failActiveTask(taskId, {

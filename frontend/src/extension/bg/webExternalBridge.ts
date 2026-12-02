@@ -428,9 +428,70 @@ export function createWebExternalBridge(
     cancelTaskById,
   } = deps;
 
+  const taskOwnership = new Map<
+    string,
+    { origin: string; tabId?: number }
+  >();
+
+  const extractSenderTabId = (sender: unknown): number | undefined => {
+    if (!sender || typeof sender !== "object") return undefined;
+    const tab = (sender as { tab?: { id?: unknown } }).tab;
+    return typeof tab?.id === "number" && Number.isInteger(tab.id) && tab.id >= 0
+      ? tab.id
+      : undefined;
+  };
+
+  const resolveOwnedBridgeTask = (
+    rawTaskId: unknown,
+    senderCheck: ExternalWebSenderCheckResult,
+    senderTabId: number | undefined,
+    options?: { strictTabMatch?: boolean },
+  ):
+    | { ok: true; taskId: string; task: ExtensionDownloadTask }
+    | { ok: false; response: ExtensionRpcResponse<never> } => {
+    const taskId = typeof rawTaskId === "string" ? rawTaskId.trim() : "";
+    if (!taskId || !webBridgeTaskIds.has(taskId)) {
+      taskOwnership.delete(taskId);
+      return {
+        ok: false,
+        response: errRpc("未找到该桥接下载任务", { code: "TASK_NOT_FOUND" }),
+      };
+    }
+    const task = tasks.get(taskId);
+    if (!task) {
+      webBridgeTaskIds.delete(taskId);
+      taskOwnership.delete(taskId);
+      return {
+        ok: false,
+        response: errRpc("未找到该桥接下载任务", { code: "TASK_NOT_FOUND" }),
+      };
+    }
+    const owner = taskOwnership.get(taskId);
+    if (owner) {
+      if (owner.origin !== senderCheck.origin) {
+        return {
+          ok: false,
+          response: errRpc("未找到该桥接下载任务", { code: "TASK_NOT_FOUND" }),
+        };
+      }
+      if (
+        owner.tabId !== undefined &&
+        ((senderTabId !== undefined && senderTabId !== owner.tabId) ||
+          (options?.strictTabMatch && senderTabId === undefined))
+      ) {
+        return {
+          ok: false,
+          response: errRpc("未找到该桥接下载任务", { code: "TASK_NOT_FOUND" }),
+        };
+      }
+    }
+    return { ok: true, taskId, task };
+  };
+
   const handleWebExternalRequest = async (
     req: WebToExtensionRequest,
     senderCheck: ExternalWebSenderCheckResult,
+    senderTabId: number | undefined,
   ): Promise<ExtensionRpcResponse<unknown>> => {
     const manifest = chromeApi.runtime.getManifest?.();
     const manifestVersion = String(manifest?.version || "0.0.0");
@@ -564,6 +625,12 @@ export function createWebExternalBridge(
           }
           const videoSize = parseOptionalPositiveSafeInt(dashMuxRaw.videoSize);
           const audioSize = parseOptionalPositiveSafeInt(dashMuxRaw.audioSize);
+          const estimatedVideoSize = parseOptionalPositiveSafeInt(
+            dashMuxRaw.estimatedVideoSize,
+          );
+          const estimatedAudioSize = parseOptionalPositiveSafeInt(
+            dashMuxRaw.estimatedAudioSize,
+          );
           const declaredTotal =
             parseOptionalPositiveSafeInt(rec.sizeBytes) ??
             (videoSize && audioSize ? videoSize + audioSize : undefined);
@@ -589,6 +656,8 @@ export function createWebExternalBridge(
               audioRoutes: aRoutesCheck.routes,
               ...(videoSize ? { videoSize } : {}),
               ...(audioSize ? { audioSize } : {}),
+              ...(estimatedVideoSize ? { estimatedVideoSize } : {}),
+              ...(estimatedAudioSize ? { estimatedAudioSize } : {}),
               outputContainer: "mp4",
             },
           };
@@ -723,6 +792,10 @@ export function createWebExternalBridge(
           return errRpc("创建下载任务失败", { code: "ENQUEUE_FAILED" });
         }
         webBridgeTaskIds.add(createdTask.taskId);
+        taskOwnership.set(createdTask.taskId, {
+          origin: senderCheck.origin,
+          ...(senderTabId !== undefined ? { tabId: senderTabId } : {}),
+        });
         return okRpc({
           taskId: createdTask.taskId,
           status: createdTask.status,
@@ -730,15 +803,17 @@ export function createWebExternalBridge(
       }
 
       case "WEB_EXT_GET_TASK_STATUS": {
-        const taskId = typeof req.taskId === "string" ? req.taskId.trim() : "";
-        if (!taskId || !webBridgeTaskIds.has(taskId)) {
-          return errRpc("未找到该桥接下载任务", { code: "TASK_NOT_FOUND" });
-        }
-        const task = tasks.get(taskId);
-        if (!task) {
-          webBridgeTaskIds.delete(taskId);
-          return errRpc("未找到该桥接下载任务", { code: "TASK_NOT_FOUND" });
-        }
+        const owned = resolveOwnedBridgeTask(
+          req.taskId,
+          senderCheck,
+          senderTabId,
+        );
+        if (!owned.ok) return owned.response;
+        const { task } = owned;
+        const canOpenFolder =
+          task.status === "completed" &&
+          typeof task.chromeDownloadId === "number" &&
+          typeof chromeApi.downloads?.show === "function";
         return okRpc({
           taskId: task.taskId,
           status: task.status,
@@ -753,6 +828,7 @@ export function createWebExternalBridge(
           totalBytes: task.total,
           speedBytesPerSec: task.speed,
           filename: task.filename,
+          ...(canOpenFolder ? { canOpenFolder: true } : {}),
           ...(typeof task.filenameWarning === "string" &&
           task.filenameWarning.trim() &&
           !/https?:\/\//i.test(task.filenameWarning)
@@ -777,17 +853,38 @@ export function createWebExternalBridge(
       }
 
       case "WEB_EXT_CANCEL_TASK": {
-        const taskId = typeof req.taskId === "string" ? req.taskId.trim() : "";
-        if (!taskId || !webBridgeTaskIds.has(taskId)) {
-          return errRpc("未找到该桥接下载任务", { code: "TASK_NOT_FOUND" });
-        }
-        const task = tasks.get(taskId);
-        if (!task) {
-          webBridgeTaskIds.delete(taskId);
-          return errRpc("未找到该桥接下载任务", { code: "TASK_NOT_FOUND" });
-        }
-        const res = await cancelTaskById(taskId);
+        const owned = resolveOwnedBridgeTask(
+          req.taskId,
+          senderCheck,
+          senderTabId,
+        );
+        if (!owned.ok) return owned.response;
+        const res = await cancelTaskById(owned.taskId);
         return okRpc(res);
+      }
+
+      case "WEB_EXT_OPEN_TASK_FOLDER": {
+        const owned = resolveOwnedBridgeTask(
+          req.taskId,
+          senderCheck,
+          senderTabId,
+          { strictTabMatch: true },
+        );
+        if (!owned.ok) return owned.response;
+        const { taskId, task } = owned;
+        if (
+          task.status !== "completed" ||
+          typeof task.chromeDownloadId !== "number"
+        ) {
+          return errRpc("该任务尚未完成保存，无法打开所在文件夹", {
+            code: "TASK_NOT_COMPLETED",
+          });
+        }
+        if (typeof chromeApi.downloads?.show !== "function") {
+          return okRpc({ taskId, opened: false });
+        }
+        chromeApi.downloads.show(task.chromeDownloadId);
+        return okRpc({ taskId, opened: true });
       }
     }
   };
@@ -815,7 +912,8 @@ export function createWebExternalBridge(
       );
       return false;
     }
-    void handleWebExternalRequest(msg, senderCheck)
+    const senderTabId = extractSenderTabId(sender);
+    void handleWebExternalRequest(msg, senderCheck, senderTabId)
       .then((resp) => {
         sendResponse(resp);
       })

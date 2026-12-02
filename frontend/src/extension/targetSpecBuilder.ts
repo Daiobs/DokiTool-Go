@@ -19,6 +19,7 @@ import { mediaExtension } from "../utils/mediaDelivery";
 import { isValidGooglevideoPlaybackUrl } from "../utils/youtubeHelperCore";
 import {
   computeEarliestExpiresAtMs,
+  enrichDashMuxSpecWithEstimates,
   extractVariantEarliestExpiresAtMs,
 } from "./dashMuxSpec";
 import {
@@ -248,8 +249,9 @@ export function buildSpecFromOption(params: {
   filename: string;
   apiOrigin: string;
   refreshContext?: MediaRefreshContext;
+  itemDurationMs?: number;
 }): OffscreenDownloadSpec {
-  const { media, option, filename, refreshContext } = params;
+  const { media, option, filename, refreshContext, itemDurationMs } = params;
   const apiOrigin = resolveSafeApiOrigin(params.apiOrigin);
   const ctx = buildExtensionTargetContext(apiOrigin);
   const extraAllowedOrigins = buildExtraAllowedOrigins(apiOrigin);
@@ -285,19 +287,24 @@ export function buildSpecFromOption(params: {
   }
 
   if (option.dashMux) {
+    const enrichedDashMux = enrichDashMuxSpecWithEstimates(
+      option.dashMux,
+      option.variant,
+      itemDurationMs,
+    );
     const exactDashBytes =
-      parsePositiveSafeBytes(option.dashMux.videoSize) +
-      parsePositiveSafeBytes(option.dashMux.audioSize);
+      parsePositiveSafeBytes(enrichedDashMux.videoSize) +
+      parsePositiveSafeBytes(enrichedDashMux.audioSize);
     return {
       kind: "dash_mux",
       apiOrigin,
-      routes: option.dashMux.videoRoutes,
+      routes: enrichedDashMux.videoRoutes,
       filename,
       mimeType: "video/mp4",
       ...(exactDashBytes > 0 ? { sizeBytes: exactDashBytes } : {}),
       ...(extraAllowedOrigins ? { extraAllowedOrigins } : {}),
       ...refreshField,
-      dashMux: option.dashMux,
+      dashMux: enrichedDashMux,
     };
   }
 
@@ -399,6 +406,7 @@ export function buildSingleDownloadEnqueueItem(params: {
     filename,
     apiOrigin,
     refreshContext,
+    itemDurationMs: item.duration_ms,
   });
 
   return {
@@ -668,6 +676,7 @@ export function buildChecklistSubfolderEnqueueItems(params: {
       filename,
       apiOrigin,
       refreshContext,
+      itemDurationMs: item.duration_ms,
     });
 
     out.push({

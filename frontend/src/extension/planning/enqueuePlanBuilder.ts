@@ -343,7 +343,9 @@ export function buildEnqueueItemsForMedia(
           readyVariant(v) && v.id === explicitChoice.variant_id,
       );
       const explicitDashMux = explicitVariant
-        ? extractDashMuxSpec(explicitVariant, context)
+        ? extractDashMuxSpec(explicitVariant, context, {
+            itemDurationMs: item.duration_ms,
+          })
         : null;
 
       if (!("variant" in target)) {
@@ -609,8 +611,9 @@ export function buildEnqueueItemsForMedia(
     // or non-YouTube split MP4 + AAC pairs such as Instagram HD)
     if (plan.dashMux) {
       const exactTotalBytes =
-        (plan.dashMux.videoSize || 0) + (plan.dashMux.audioSize || 0) ||
-        undefined;
+        plan.dashMux.videoSize && plan.dashMux.audioSize
+          ? plan.dashMux.videoSize + plan.dashMux.audioSize
+          : undefined;
       const dashExpiresAtMs =
         plan.variant.delivery.kind === "file"
           ? computeSplitMuxEarliestExpiresAtMs(

@@ -1,4 +1,3 @@
-import JSZip from "jszip";
 import { sourceUrl } from "../utils/mediaContract";
 import {
   YOUTUBE_OPFS_TEMP_PREFIX,
@@ -10,6 +9,7 @@ import {
 } from "../utils/youtubeHelperCore";
 import { executeDashMux } from "./dashMuxDownload";
 import { buildSafeDownloadPath, formatBatchItemIndex } from "./filenameSanitizer";
+import { createStreamingStoreZipWriter } from "./streamingStoreZip";
 import {
   DEFAULT_DIRECT_FILE_MAX_CONCURRENCY,
   ExtensionDownloadError,
@@ -560,6 +560,7 @@ export function createOffscreenDownloadExecutor(
     const startedAt = nowFn();
     const speedEstimator = createSmoothedSpeedEstimator({ startedAt });
     let lastEmitAt = 0;
+    let highWaterPercent = 0;
 
     return (
       update: {
@@ -569,6 +570,7 @@ export function createOffscreenDownloadExecutor(
         total: number;
         percent?: number;
         speed?: number;
+        allowReset?: boolean;
       },
       force = false,
     ) => {
@@ -584,13 +586,18 @@ export function createOffscreenDownloadExecutor(
           : update.total > 0
             ? Math.min(99, Math.floor((update.loaded / update.total) * 100))
             : 0;
+      const clampedPercent = Math.max(0, Math.min(99, computedPercent));
+      const monotonicPercent = update.allowReset
+        ? clampedPercent
+        : Math.max(highWaterPercent, clampedPercent);
+      highWaterPercent = monotonicPercent;
 
       options.onProgress?.({
         type: "OFFSCREEN_TASK_PROGRESS",
         taskId,
         status: update.status ?? defaultStatus,
         statusText: update.statusText,
-        percent: Math.max(0, Math.min(99, computedPercent)),
+        percent: monotonicPercent,
         loaded: update.loaded,
         total: update.total,
         speed:
@@ -980,6 +987,7 @@ export function createOffscreenDownloadExecutor(
             loaded: 0,
             total,
             percent: 0,
+            allowReset: isFreshRetry || routeIndex > 0,
           },
           true,
         );
@@ -1309,6 +1317,8 @@ export function createOffscreenDownloadExecutor(
           },
           onAttemptBytes: (bytesInAttempt) => {
             const loaded = committedOffset + bytesInAttempt;
+            const totalForDisplay =
+              knownTotal > 0 && loaded <= knownTotal ? knownTotal : 0;
             const pct =
               knownTotal > 0
                 ? Math.min(99, Math.floor((loaded / knownTotal) * 100))
@@ -1317,7 +1327,7 @@ export function createOffscreenDownloadExecutor(
               status: "downloading",
               statusText: `正在下载分片 ${i + 1}/${segments.length}...`,
               loaded,
-              total: knownTotal,
+              total: totalForDisplay,
               percent: pct,
             });
           },
@@ -1325,16 +1335,18 @@ export function createOffscreenDownloadExecutor(
           maxBytesError: segMaxBytesError,
         });
         committedOffset += segBytes;
-        const donePct = Math.min(
-          99,
-          Math.floor(((i + 1) / segments.length) * 100),
-        );
+        const doneTotalForDisplay =
+          knownTotal > 0 && committedOffset <= knownTotal ? knownTotal : 0;
+        const donePct =
+          knownTotal > 0
+            ? Math.min(99, Math.floor((committedOffset / knownTotal) * 100))
+            : Math.min(99, Math.floor(((i + 1) / segments.length) * 100));
         reportProgress(
           {
             status: "downloading",
             statusText: `已合并分片 ${i + 1}/${segments.length}...`,
             loaded: committedOffset,
-            total: knownTotal,
+            total: doneTotalForDisplay,
             percent: donePct,
           },
           i === segments.length - 1,
@@ -1397,160 +1409,271 @@ export function createOffscreenDownloadExecutor(
     }
 
     let upfrontBytes = 0;
+    let allSizesKnown = true;
     for (const entry of entries) {
-      upfrontBytes += entry.sizeBytes || 0;
+      const sz =
+        typeof entry.sizeBytes === "number" &&
+        Number.isFinite(entry.sizeBytes) &&
+        entry.sizeBytes > 0
+          ? entry.sizeBytes
+          : 0;
+      if (sz === 0) {
+        allSizesKnown = false;
+      }
+      upfrontBytes += sz;
       if (upfrontBytes > MAX_BATCH_ZIP_BYTES) {
         throw new ExtensionDownloadError(ARCHIVE_LIMIT_ERROR);
       }
     }
 
     const reportProgress = createProgressReporter(taskId, "downloading");
-    const zip = new JSZip();
+    const sink = await openOpfsSink(taskId, "application/zip");
+    const zipWriter = createStreamingStoreZipWriter(sink, { now: nowFn });
     let totalBytes = 0;
 
-    for (let i = 0; i < entries.length; i++) {
-      throwIfAborted(signal);
-      const entry = entries[i];
-      const safeEntryPath = sanitizeZipEntryPath(entry.entryName, i);
-      const remaining = MAX_BATCH_ZIP_BYTES - totalBytes;
-      if (remaining <= 0) {
-        throw new ExtensionDownloadError(ARCHIVE_LIMIT_ERROR);
-      }
+    const resolveZipDisplayTotal = (loadedBytes: number): number =>
+      allSizesKnown && upfrontBytes > 0 && loadedBytes <= upfrontBytes
+        ? upfrontBytes
+        : 0;
 
-      if (entry.segments && entry.segments.length > 0) {
-        const segParts: Uint8Array[] = [];
-        let segBytes = 0;
-        for (const seg of entry.segments) {
-          const left = remaining - segBytes;
-          if (left <= 0) {
-            throw new ExtensionDownloadError(ARCHIVE_LIMIT_ERROR);
-          }
-          await streamSingleSegment({
-            seg,
-            spec,
-            signal,
-            write: async (chunk) => {
-              segParts.push(chunk);
-              segBytes += chunk.byteLength;
-            },
-            maxBytes: left,
-            maxBytesError: ARCHIVE_LIMIT_ERROR,
-          });
+    const computeZipEntryPercent = (
+      entryIdx: number,
+      entryLoaded: number,
+      entryDeclaredLen: number,
+      totalLoaded: number,
+    ): number => {
+      if (allSizesKnown && upfrontBytes > 0) {
+        return Math.min(97, Math.floor((totalLoaded / upfrontBytes) * 97));
+      }
+      const frac =
+        entryDeclaredLen > 0
+          ? Math.min(0.95, entryLoaded / entryDeclaredLen)
+          : entryLoaded > 0
+            ? 0.5
+            : 0;
+      return Math.min(
+        97,
+        Math.floor(((entryIdx + frac) / entries.length) * 97),
+      );
+    };
+
+    try {
+      for (let i = 0; i < entries.length; i++) {
+        throwIfAborted(signal);
+        const entry = entries[i];
+        const safeEntryPath = sanitizeZipEntryPath(entry.entryName, i);
+        const remaining = MAX_BATCH_ZIP_BYTES - totalBytes;
+        if (remaining <= 0) {
+          throw new ExtensionDownloadError(ARCHIVE_LIMIT_ERROR);
         }
-        const merged = new Uint8Array(segBytes);
-        let offset = 0;
-        for (const p of segParts) {
-          merged.set(p, offset);
-          offset += p.byteLength;
-        }
-        totalBytes += merged.byteLength;
-        zip.file(safeEntryPath, merged, { compression: "STORE" });
-      } else {
-        const routes = entry.routes.map((r) => r.trim()).filter(Boolean);
-        if (routes.length === 0) {
-          throw new ExtensionDownloadError(`打包条目 #${i + 1} 缺少下载线路`);
-        }
-        let fetchedBytes: Uint8Array | null = null;
-        let lastRouteErr: unknown;
-        for (const route of routes) {
-          throwIfAborted(signal);
+
+        if (entry.segments && entry.segments.length > 0) {
+          let segBytes = 0;
+          await zipWriter.beginEntry(safeEntryPath);
           try {
-            const resp = await fetchWhitelisted(
-              route,
-              spec,
-              { method: "GET" },
-              signal,
-            );
-            if (resp.status !== 200) {
-              void resp.body?.cancel?.().catch(() => {});
-              throw new ExtensionDownloadError(`条目返回 HTTP ${resp.status}`);
+            for (const seg of entry.segments) {
+              const left = remaining - segBytes;
+              if (left <= 0) {
+                throw new ExtensionDownloadError(ARCHIVE_LIMIT_ERROR);
+              }
+              await streamSingleSegment({
+                seg,
+                spec,
+                signal,
+                write: async (chunk) => {
+                  await zipWriter.writeChunk(chunk);
+                  segBytes += chunk.byteLength;
+                  const curLoaded = totalBytes + segBytes;
+                  reportProgress({
+                    status: "downloading",
+                    statusText: `正在流式写入打包文件 ${i + 1}/${entries.length}...`,
+                    loaded: curLoaded,
+                    total: resolveZipDisplayTotal(curLoaded),
+                    percent: computeZipEntryPercent(
+                      i,
+                      segBytes,
+                      entry.sizeBytes || 0,
+                      curLoaded,
+                    ),
+                  });
+                },
+                maxBytes: left,
+                maxBytesError: ARCHIVE_LIMIT_ERROR,
+              });
             }
-            const contentType = String(
-              resp.headers?.get?.("content-type") || "",
-            )
-              .split(";")[0]
-              .trim()
-              .toLowerCase();
-            if (
-              contentType === "text/html" ||
-              contentType === "application/xhtml+xml" ||
-              contentType === "image/svg+xml"
-            ) {
-              void resp.body?.cancel?.().catch(() => {});
-              throw new ExtensionDownloadError(
-                `打包条目 #${i + 1} 返回非媒体内容类型（${contentType}）`,
-              );
-            }
-            const parts: Uint8Array[] = [];
-            let len = 0;
-            await streamResponseBodyToWriter({
-              response: resp,
-              write: async (chunk) => {
-                parts.push(chunk.slice());
-                len += chunk.byteLength;
-              },
-              signal,
-              stallTimeoutMs,
-              maxBytes: remaining,
-              maxBytesError: ARCHIVE_LIMIT_ERROR,
-            });
-            const combined = new Uint8Array(len);
-            let offset = 0;
-            for (const p of parts) {
-              combined.set(p, offset);
-              offset += p.byteLength;
-            }
-            fetchedBytes = combined;
-            break;
+            await zipWriter.finishEntry();
           } catch (err) {
-            if (isAbortLikeError(err, signal)) throw err;
-            if (
-              err instanceof Error &&
-              err.message === ARCHIVE_LIMIT_ERROR
-            ) {
-              throw err;
-            }
-            lastRouteErr = err;
+            await zipWriter.rollbackEntry();
+            throw err;
           }
+          totalBytes += segBytes;
+        } else {
+          const routes = entry.routes.map((r) => r.trim()).filter(Boolean);
+          if (routes.length === 0) {
+            throw new ExtensionDownloadError(`打包条目 #${i + 1} 缺少下载线路`);
+          }
+          let entryWritten = false;
+          let entryFinalBytes = 0;
+          let lastRouteErr: unknown;
+
+          for (const route of routes) {
+            throwIfAborted(signal);
+            let beganStreamingEntry = false;
+            let sinkWriteFailed = false;
+            try {
+              const resp = await fetchWhitelisted(
+                route,
+                spec,
+                { method: "GET" },
+                signal,
+              );
+              if (resp.status !== 200) {
+                void resp.body?.cancel?.().catch(() => {});
+                throw new ExtensionDownloadError(`条目返回 HTTP ${resp.status}`);
+              }
+              const contentType = String(
+                resp.headers?.get?.("content-type") || "",
+              )
+                .split(";")[0]
+                .trim()
+                .toLowerCase();
+              if (
+                contentType === "text/html" ||
+                contentType === "application/xhtml+xml" ||
+                contentType === "image/svg+xml"
+              ) {
+                void resp.body?.cancel?.().catch(() => {});
+                throw new ExtensionDownloadError(
+                  `打包条目 #${i + 1} 返回非媒体内容类型（${contentType}）`,
+                );
+              }
+              const rawContentLen = resp.headers?.get?.("content-length") || "";
+              const entryDeclaredLen = /^\d+$/.test(rawContentLen.trim())
+                ? Number(rawContentLen.trim())
+                : entry.sizeBytes || 0;
+
+              if (zipWriter.supportsRollback) {
+                await zipWriter.beginEntry(safeEntryPath);
+                beganStreamingEntry = true;
+                let streamedLen = 0;
+                await streamResponseBodyToWriter({
+                  response: resp,
+                  write: async (chunk) => {
+                    await zipWriter.writeChunk(chunk);
+                    streamedLen += chunk.byteLength;
+                    const curLoaded = totalBytes + streamedLen;
+                    reportProgress({
+                      status: "downloading",
+                      statusText: `正在流式写入打包文件 ${i + 1}/${entries.length}...`,
+                      loaded: curLoaded,
+                      total: resolveZipDisplayTotal(curLoaded),
+                      percent: computeZipEntryPercent(
+                        i,
+                        streamedLen,
+                        entryDeclaredLen,
+                        curLoaded,
+                      ),
+                    });
+                  },
+                  signal,
+                  stallTimeoutMs,
+                  maxBytes: remaining,
+                  maxBytesError: ARCHIVE_LIMIT_ERROR,
+                  onSinkWriteError: () => {
+                    sinkWriteFailed = true;
+                  },
+                });
+                await zipWriter.finishEntry();
+                beganStreamingEntry = false;
+                entryFinalBytes = streamedLen;
+              } else {
+                const parts: Uint8Array[] = [];
+                let len = 0;
+                await streamResponseBodyToWriter({
+                  response: resp,
+                  write: async (chunk) => {
+                    parts.push(chunk.slice());
+                    len += chunk.byteLength;
+                    const curLoaded = totalBytes + len;
+                    reportProgress({
+                      status: "downloading",
+                      statusText: `正在流式写入打包文件 ${i + 1}/${entries.length}...`,
+                      loaded: curLoaded,
+                      total: resolveZipDisplayTotal(curLoaded),
+                      percent: computeZipEntryPercent(
+                        i,
+                        len,
+                        entryDeclaredLen,
+                        curLoaded,
+                      ),
+                    });
+                  },
+                  signal,
+                  stallTimeoutMs,
+                  maxBytes: remaining,
+                  maxBytesError: ARCHIVE_LIMIT_ERROR,
+                });
+                await zipWriter.beginEntry(safeEntryPath);
+                beganStreamingEntry = true;
+                for (const p of parts) {
+                  await zipWriter.writeChunk(p);
+                }
+                await zipWriter.finishEntry();
+                beganStreamingEntry = false;
+                entryFinalBytes = len;
+              }
+              entryWritten = true;
+              break;
+            } catch (err) {
+              if (beganStreamingEntry) {
+                await zipWriter.rollbackEntry();
+              }
+              if (isAbortLikeError(err, signal) || sinkWriteFailed) throw err;
+              if (
+                err instanceof Error &&
+                err.message === ARCHIVE_LIMIT_ERROR
+              ) {
+                throw err;
+              }
+              lastRouteErr = err;
+            }
+          }
+          if (!entryWritten) {
+            throw lastRouteErr instanceof Error
+              ? lastRouteErr
+              : new ExtensionDownloadError(`打包条目 #${i + 1} 下载失败`);
+          }
+          totalBytes += entryFinalBytes;
         }
-        if (!fetchedBytes) {
-          throw lastRouteErr instanceof Error
-            ? lastRouteErr
-            : new ExtensionDownloadError(`打包条目 #${i + 1} 下载失败`);
-        }
-        totalBytes += fetchedBytes.byteLength;
-        zip.file(safeEntryPath, fetchedBytes, { compression: "STORE" });
+
+        const donePct =
+          allSizesKnown && upfrontBytes > 0
+            ? Math.min(97, Math.floor((totalBytes / upfrontBytes) * 97))
+            : Math.min(97, Math.round(((i + 1) / entries.length) * 97));
+        reportProgress(
+          {
+            status: "downloading",
+            statusText: `正在收集打包文件 ${i + 1}/${entries.length}...`,
+            loaded: totalBytes,
+            total: resolveZipDisplayTotal(totalBytes),
+            percent: donePct,
+          },
+          true,
+        );
       }
 
+      throwIfAborted(signal);
+      await zipWriter.finalize();
       reportProgress(
         {
           status: "downloading",
-          statusText: `正在收集打包文件 ${i + 1}/${entries.length}...`,
+          statusText: "正在写入 ZIP 压缩包...",
           loaded: totalBytes,
-          total: upfrontBytes || totalBytes,
-          percent: Math.round(((i + 1) / entries.length) * 85),
+          total: totalBytes,
+          percent: 98,
         },
         true,
       );
-    }
-
-    const sink = await openOpfsSink(taskId, "application/zip");
-    try {
-      throwIfAborted(signal);
-      const zipBytes = await zip.generateAsync(
-        { type: "uint8array", compression: "STORE" },
-        (meta) => {
-          reportProgress({
-            status: "downloading",
-            statusText: "正在写入 ZIP 压缩包...",
-            loaded: totalBytes,
-            total: totalBytes,
-            percent: Math.min(98, 85 + Math.round(meta.percent * 0.13)),
-          });
-        },
-      );
-      throwIfAborted(signal);
-      await sink.write(zipBytes);
 
       await handoffSinkAndWaitRelease({
         taskId,

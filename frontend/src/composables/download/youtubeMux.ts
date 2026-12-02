@@ -401,7 +401,9 @@ export function createYouTubeDownloadController(deps: {
       syncTarget.variant,
     );
     const estTotal =
-      (syncTarget.source.size_bytes || 0) + (pair.audioSource.size_bytes || 0);
+      syncTarget.source.size_bytes && pair.audioSource.size_bytes
+        ? syncTarget.source.size_bytes + pair.audioSource.size_bytes
+        : 0;
 
     if (deps.runExtensionBridgeDownload) {
       return deps.runExtensionBridgeDownload({

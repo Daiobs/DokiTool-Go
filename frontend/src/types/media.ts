@@ -287,6 +287,10 @@ export interface DownloadTask {
   /** Actual save path identifier and human-readable label displayed on the task card. */
   savePath?: string;
   savePathLabel?: string;
+  /** Associated Chrome extension task ID for bridge-delegated tasks. */
+  extTaskId?: string;
+  /** Whether the completed extension download can open its folder in the OS file manager. */
+  canOpenFolder?: boolean;
   error: string | null;
   statusText: string;
   show: boolean;
