@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import type { MediaItem, UnifiedMedia } from "../types/media";
 import SidePanelBatchQueue from "./components/SidePanelBatchQueue.vue";
 import SidePanelDownloads from "./components/SidePanelDownloads.vue";
@@ -11,9 +11,11 @@ import SidePanelSettings from "./components/SidePanelSettings.vue";
 import {
   type BackgroundToSidePanelBroadcast,
   type ConnectionCheckResult,
+  type EffectiveExtensionLocale,
   type EnqueueDownloadItem,
   type EnqueueMultiPartItemsRequest,
   type ExtensionDownloadTask,
+  type ExtensionLocaleMode,
   type ExtensionSettings,
   type ExtensionStateSnapshot,
   type MatchedPlatformUrl,
@@ -33,6 +35,12 @@ import {
 import { resolveErrorGuidance, type ErrorGuidance } from "../core/media";
 import { mergeMediaWarnings } from "../utils/mediaContract";
 import {
+  localizeExtensionError,
+  localizeExtensionParseStageText,
+  localizeExtensionPlatformLabel,
+} from "./i18n";
+import {
+  applyExtensionLocale,
   applyExtensionTheme,
   createSidePanelBroadcastBridge,
   extractParseUrlFromRefreshUrl,
@@ -41,7 +49,9 @@ import {
   mergeMediaAttachmentsById,
   openMonitorDashboardTab,
   openSafeHttpTab,
+  readCachedExtensionLocale,
   readCachedExtensionTheme,
+  resolveExtensionLocaleFromPreference,
   sendSidePanelRequest,
 } from "./uiTargetHelpers";
 import {
@@ -68,7 +78,25 @@ const downloadsExpanded = ref<boolean>(false);
 const settings = ref<ExtensionSettings>({
   ...DEFAULT_EXTENSION_SETTINGS,
   theme: readCachedExtensionTheme(),
+  locale: readCachedExtensionLocale(),
 });
+const previewLocale = ref<EffectiveExtensionLocale | null>(null);
+const effectiveLocale = computed<EffectiveExtensionLocale>(
+  () =>
+    previewLocale.value ??
+    resolveExtensionLocaleFromPreference(settings.value.locale),
+);
+const isEn = computed<boolean>(() => effectiveLocale.value === "en");
+
+watch(
+  effectiveLocale,
+  (loc) => {
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = loc;
+    }
+  },
+  { immediate: true },
+);
 const connection = ref<ConnectionCheckResult | null>(null);
 const tabSync = ref<TabSyncState | null>(null);
 const tasks = ref<ExtensionDownloadTask[]>([]);
@@ -169,16 +197,35 @@ const ownerShanghaiOnline = computed<boolean>(
 
 const ownerMetricsTitle = computed<string>(() => {
   const s = ownerTodaySummary.value;
-  if (!s) return "点击刷新统计";
+  if (!s) return isEn.value ? "Click to refresh stats" : "点击刷新统计";
   const effText = formatOwnerRatePct(s.effectiveSuccessRate);
   const rawText = formatOwnerRatePct(s.successRate);
   const sh = ownerStats.value?.stats.shanghai;
+  if (isEn.value) {
+    const shPart =
+      !sh || sh.mode === "off"
+        ? "Shanghai relay off"
+        : `Shanghai (${sh.mode}) · ${ownerShanghaiWorkers.value} online`;
+    return `Effective rate ${effText} (excluded ${s.excludedCount}) · Raw rate ${rawText} (${s.ok} ok / ${s.failed} failed) · ${shPart} · Click to refresh`;
+  }
   const shPart =
     !sh || sh.mode === "off"
       ? "上海出口未启用"
       : `上海出口 (${sh.mode}) · 在线 ${ownerShanghaiWorkers.value} 节点`;
   return `有效成功率 ${effText}（剔除限流/无效 ${s.excludedCount} 次） · 原始成功率 ${rawText}（成功 ${s.ok} / 失败 ${s.failed}） · ${shPart} · 点击刷新`;
 });
+
+const displayParseError = computed<string>(() =>
+  localizeExtensionError(
+    parseError.value,
+    effectiveLocale.value,
+    parseErrorCode.value,
+  ),
+);
+
+const displayParseStageText = computed<string>(() =>
+  localizeExtensionParseStageText(parseStageText.value, effectiveLocale.value),
+);
 
 const parseErrorGuidance = computed<ErrorGuidance | null>(() => {
   if (!parseError.value) return null;
@@ -187,11 +234,20 @@ const parseErrorGuidance = computed<ErrorGuidance | null>(() => {
     status: parseErrorStatus.value,
     retryable: parseErrorRetryable.value,
     retryAfterSeconds: parseErrorRetryAfter.value,
-    message: parseError.value,
-    locale: "zh-CN",
+    message: displayParseError.value,
+    locale: effectiveLocale.value,
     client: "extension",
   });
 });
+
+function displayMatchedPlatform(
+  matched: Pick<MatchedPlatformUrl, "platform" | "platformLabel" | "isGeneric">,
+): string {
+  if (!isEn.value) return matched.platformLabel;
+  return matched.isGeneric
+    ? localizeExtensionPlatformLabel(matched.platformLabel, "en")
+    : localizeExtensionPlatformLabel(matched.platform || matched.platformLabel, "en");
+}
 
 const parseErrorOriginalUrl = computed<string>(() => {
   const raw = urlInput.value.trim();
@@ -407,7 +463,7 @@ async function runParseUrl(
   const rpc = await sendSidePanelRequest({
     type: "PARSE_URL",
     url: matched.url,
-    locale: "zh-CN",
+    locale: effectiveLocale.value,
     ...(options?.forceRefresh ? { forceRefresh: true } : {}),
   });
 
@@ -447,7 +503,12 @@ async function runParseUrl(
 
 function handleManualSubmit() {
   if (!urlInput.value.trim()) {
-    showToast("请先粘贴或输入作品分享链接", "info");
+    showToast(
+      isEn.value
+        ? "Paste or enter a post share link first"
+        : "请先粘贴或输入作品分享链接",
+      "info",
+    );
     return;
   }
   pendingTabSyncOffer.value = null;
@@ -459,7 +520,7 @@ async function handlePasteAndParse() {
     if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
       const clip = (await navigator.clipboard.readText()).trim();
       if (!clip) {
-        showToast("剪贴板为空", "info");
+        showToast(isEn.value ? "Clipboard is empty" : "剪贴板为空", "info");
         return;
       }
       urlInput.value = clip;
@@ -470,7 +531,12 @@ async function handlePasteAndParse() {
   } catch {
     // Clipboard blocked
   }
-  showToast("请在输入框内按 Cmd+V / Ctrl+V 粘贴", "info");
+  showToast(
+    isEn.value
+      ? "Press Cmd+V / Ctrl+V inside the input box"
+      : "请在输入框内按 Cmd+V / Ctrl+V 粘贴",
+    "info",
+  );
 }
 
 function handleClearInput() {
@@ -576,11 +642,25 @@ async function handlePendingIntent(intent: PendingPanelIntent | null) {
 }
 
 let snapshotConfirmedEmptyIntent = false;
+let localeUpdateSeq = 0;
+let inFlightLocaleSeq: number | null = null;
+let queuedLocaleTarget: ExtensionLocaleMode | null = null;
+let lastCommittedLocale: ExtensionLocaleMode = settings.value.locale;
+let lastCommittedLocaleSeq = 0;
 
 function applySnapshot(snapshot: ExtensionStateSnapshot) {
   const prevToken = settings.value.bearerToken.trim();
   const prevUrl = settings.value.apiBaseUrl.trim();
-  settings.value = { ...snapshot.settings };
+  lastCommittedLocale = snapshot.settings.locale;
+  if (inFlightLocaleSeq !== null) {
+    settings.value = {
+      ...snapshot.settings,
+      locale: settings.value.locale,
+    };
+  } else {
+    settings.value = { ...snapshot.settings };
+    applyExtensionLocale(snapshot.settings.locale);
+  }
   applyExtensionTheme(snapshot.settings.theme);
   tasks.value = [...snapshot.tasks];
   savedWorkFingerprints.value = [...snapshot.savedWorkFingerprints];
@@ -653,7 +733,13 @@ async function handleToggleAutoFollowHeader() {
     }
   } else {
     settings.value = { ...settings.value, autoFollowTab: !nextVal };
-    showToast(rpc.error || "更新自动跟随开关失败", "error");
+    showToast(
+      localizeExtensionError(rpc.error, effectiveLocale.value) ||
+        (isEn.value
+          ? "Failed to update tab auto-follow"
+          : "更新自动跟随开关失败"),
+      "error",
+    );
   }
 }
 
@@ -672,15 +758,97 @@ async function handleCycleThemeHeader() {
   } else {
     settings.value = { ...settings.value, theme: prevTheme };
     applyExtensionTheme(prevTheme);
-    showToast(rpc.error || "切换主题失败", "error");
+    showToast(
+      localizeExtensionError(rpc.error, effectiveLocale.value) ||
+        (isEn.value ? "Failed to switch theme" : "切换主题失败"),
+      "error",
+    );
   }
+}
+
+async function flushLocaleToggleQueue(
+  initialTarget: ExtensionLocaleMode,
+  initialSeq: number,
+) {
+  let targetLocale = initialTarget;
+  let targetSeq = initialSeq;
+  while (true) {
+    const rpc = await sendSidePanelRequest({
+      type: "UPDATE_SETTINGS",
+      patch: { locale: targetLocale },
+    });
+    if (rpc.ok && targetSeq >= lastCommittedLocaleSeq) {
+      lastCommittedLocaleSeq = targetSeq;
+      lastCommittedLocale = rpc.data.settings.locale;
+    }
+
+    // Superseded by a Settings drawer save: abort silently without touching UI
+    if (inFlightLocaleSeq === null) {
+      return;
+    }
+
+    // Another rapid click arrived while this RPC was in flight: coalesce and send latest
+    if (queuedLocaleTarget !== null) {
+      targetLocale = queuedLocaleTarget;
+      targetSeq = localeUpdateSeq;
+      queuedLocaleTarget = null;
+      continue;
+    }
+
+    // Superseded by an out-of-band update
+    if (targetSeq !== localeUpdateSeq) {
+      return;
+    }
+
+    inFlightLocaleSeq = null;
+    if (rpc.ok) {
+      settings.value = { ...rpc.data.settings };
+      applyExtensionLocale(rpc.data.settings.locale);
+    } else {
+      settings.value = { ...settings.value, locale: lastCommittedLocale };
+      applyExtensionLocale(lastCommittedLocale);
+      showToast(
+        localizeExtensionError(rpc.error, effectiveLocale.value) ||
+          (isEn.value ? "Failed to switch language" : "切换语言失败"),
+        "error",
+      );
+    }
+    return;
+  }
+}
+
+async function handleToggleLocaleHeader() {
+  const nextLocale: ExtensionLocaleMode =
+    effectiveLocale.value === "en" ? "zh-CN" : "en";
+  const mySeq = ++localeUpdateSeq;
+  previewLocale.value = null;
+  if (inFlightLocaleSeq === null) {
+    lastCommittedLocale = settings.value.locale;
+  }
+  settings.value = { ...settings.value, locale: nextLocale };
+  applyExtensionLocale(nextLocale);
+
+  if (inFlightLocaleSeq !== null) {
+    queuedLocaleTarget = nextLocale;
+    return;
+  }
+
+  inFlightLocaleSeq = mySeq;
+  await flushLocaleToggleQueue(nextLocale, mySeq);
 }
 
 function handleSettingsSaved(nextSettings: ExtensionSettings) {
   const prevToken = settings.value.bearerToken.trim();
   const prevUrl = settings.value.apiBaseUrl.trim();
+  localeUpdateSeq += 1;
+  inFlightLocaleSeq = null;
+  queuedLocaleTarget = null;
+  lastCommittedLocaleSeq = localeUpdateSeq;
+  lastCommittedLocale = nextSettings.locale;
+  previewLocale.value = null;
   settings.value = { ...nextSettings };
   applyExtensionTheme(nextSettings.theme);
+  applyExtensionLocale(nextSettings.locale);
   const nextToken = nextSettings.bearerToken.trim();
   const nextUrl = nextSettings.apiBaseUrl.trim();
   if (!nextToken) {
@@ -738,17 +906,22 @@ function handleLazyItemResolve(
             type: "RESOLVE_LAZY_ITEM",
             resolveUrl,
             platform,
-            locale: "zh-CN",
+            locale: effectiveLocale.value,
           })
         : await sendSidePanelRequest({
             type: "PARSE_URL",
             url: refreshFallbackUrl,
+            locale: effectiveLocale.value,
           });
       if (startGen !== parseGeneration) {
         return null;
       }
       if (!rpc.ok) {
-        showToast(rpc.error || "分集解析失败", "error");
+        showToast(
+          localizeExtensionError(rpc.error, effectiveLocale.value) ||
+            (isEn.value ? "Failed to resolve episode" : "分集解析失败"),
+          "error",
+        );
         return null;
       }
       const exactResolved = rpc.data.media.items.find(
@@ -838,21 +1011,36 @@ async function handleEnqueueDownloads(payload: {
         single.spec.mimeType,
       );
       if (promptRes.status === "cancelled") {
-        showToast("已取消另存为", "info");
+        showToast(isEn.value ? "Save As cancelled" : "已取消另存为", "info");
         return;
       }
       if (promptRes.status === "granted") {
-        showToast("正在通过系统另存为流式直写...", "info");
+        showToast(
+          isEn.value
+            ? "Streaming directly via Save As…"
+            : "正在通过系统另存为流式直写...",
+          "info",
+        );
         try {
           await streamRoutesToFileHandle({
             handle: promptRes.handle,
             routes: whitelistedRoutes,
             validateUrl: validateWhitelistedUrl,
           });
-          showToast(`已直写保存：${promptRes.suggestedName}`, "success");
+          showToast(
+            isEn.value
+              ? `Saved directly: ${promptRes.suggestedName}`
+              : `已直写保存：${promptRes.suggestedName}`,
+            "success",
+          );
           return;
         } catch {
-          showToast("流式直写受限，已自动回退后台队列保存", "info");
+          showToast(
+            isEn.value
+              ? "Direct stream limited — falling back to background queue"
+              : "流式直写受限，已自动回退后台队列保存",
+            "info",
+          );
         }
       }
     }
@@ -863,7 +1051,11 @@ async function handleEnqueueDownloads(payload: {
     ...(payload.groupBatchId ? { groupBatchId: payload.groupBatchId } : {}),
   });
   if (!rpc.ok) {
-    showToast(rpc.error || "提交下载任务失败", "error");
+    showToast(
+      localizeExtensionError(rpc.error, effectiveLocale.value) ||
+        (isEn.value ? "Failed to enqueue download" : "提交下载任务失败"),
+      "error",
+    );
     return;
   }
   tasks.value = mergeEnqueuedTasks(tasks.value, rpc.data.tasks);
@@ -876,8 +1068,12 @@ async function handleEnqueueDownloads(payload: {
   } else {
     showToast(
       payload.items.length > 1
-        ? `已将 ${payload.items.length} 个文件加入后台落盘队列`
-        : "已开始后台下载（关闭侧边栏不影响落盘）",
+        ? isEn.value
+          ? `Added ${payload.items.length} files to background download queue`
+          : `已将 ${payload.items.length} 个文件加入后台落盘队列`
+        : isEn.value
+          ? "Background download started (safe to close side panel)"
+          : "已开始后台下载（关闭侧边栏不影响落盘）",
       "success",
     );
   }
@@ -892,13 +1088,21 @@ async function handleEnqueueMultiPart(
     ...payload,
   });
   if (!rpc.ok) {
-    showToast(rpc.error || "提交多P后台队列失败", "error");
+    showToast(
+      localizeExtensionError(rpc.error, effectiveLocale.value) ||
+        (isEn.value
+          ? "Failed to enqueue multi-part queue"
+          : "提交多P后台队列失败"),
+      "error",
+    );
     return;
   }
   tasks.value = mergeEnqueuedTasks(tasks.value, rpc.data.tasks);
   downloadsExpanded.value = true;
   showToast(
-    `已将 ${rpc.data.tasks.length} 个分集加入后台流式队列（关闭侧边栏不断流）`,
+    isEn.value
+      ? `Queued ${rpc.data.tasks.length} episodes in background (safe to close side panel)`
+      : `已将 ${rpc.data.tasks.length} 个分集加入后台流式队列（关闭侧边栏不断流）`,
     "success",
   );
 }
@@ -915,13 +1119,22 @@ async function handleSubmitBatchUrls(urls: string[]) {
       subfolderPrefix: settings.value.subfolderPrefix,
     });
     if (!rpc.ok) {
-      showToast(rpc.error || "提交批量队列失败", "error");
+      showToast(
+        localizeExtensionError(rpc.error, effectiveLocale.value) ||
+          (isEn.value ? "Failed to submit batch queue" : "提交批量队列失败"),
+        "error",
+      );
       return;
     }
     activeBatchGroupId.value = rpc.data.groupBatchId;
     tasks.value = mergeEnqueuedTasks(tasks.value, rpc.data.tasks);
     downloadsExpanded.value = true;
-    showToast(`已启动 ${urls.length} 条链接后台批量队列`, "success");
+    showToast(
+      isEn.value
+        ? `Started background batch queue for ${urls.length} links`
+        : `已启动 ${urls.length} 条链接后台批量队列`,
+      "success",
+    );
   } finally {
     submittingBatch.value = false;
   }
@@ -936,13 +1149,25 @@ async function handleCancelAllActiveTasks() {
   try {
     const rpc = await sendSidePanelRequest({ type: "CANCEL_ALL_ACTIVE_TASKS" });
     if (!rpc.ok) {
-      showToast(rpc.error || "批量取消失败", "error");
+      showToast(
+        localizeExtensionError(rpc.error, effectiveLocale.value) ||
+          (isEn.value ? "Failed to cancel active tasks" : "批量取消失败"),
+        "error",
+      );
       return;
     }
     if (rpc.data.cancelledCount > 0) {
-      showToast(`已取消 ${rpc.data.cancelledCount} 个进行中任务`, "info");
+      showToast(
+        isEn.value
+          ? `Cancelled ${rpc.data.cancelledCount} active task(s)`
+          : `已取消 ${rpc.data.cancelledCount} 个进行中任务`,
+        "info",
+      );
     } else {
-      showToast("当前没有进行中的任务", "info");
+      showToast(
+        isEn.value ? "No active tasks to cancel" : "当前没有进行中的任务",
+        "info",
+      );
     }
   } finally {
     cancellingAllActive.value = false;
@@ -962,11 +1187,24 @@ async function handleRetryFailedBatch(taskIds: string[]) {
       else failed += 1;
     }
     if (retried > 0 && failed > 0) {
-      showToast(`已重新排队 ${retried} 个失败任务，${failed} 个无法重试`, "info");
+      showToast(
+        isEn.value
+          ? `Re-queued ${retried} failed task(s); ${failed} could not retry`
+          : `已重新排队 ${retried} 个失败任务，${failed} 个无法重试`,
+        "info",
+      );
     } else if (retried > 0) {
-      showToast(`已重新排队 ${retried} 个失败任务`, "info");
+      showToast(
+        isEn.value
+          ? `Re-queued ${retried} failed task(s)`
+          : `已重新排队 ${retried} 个失败任务`,
+        "info",
+      );
     } else {
-      showToast("未能重试失败任务", "error");
+      showToast(
+        isEn.value ? "Could not retry failed tasks" : "未能重试失败任务",
+        "error",
+      );
     }
   } finally {
     retryingFailedBatch.value = false;
@@ -976,21 +1214,33 @@ async function handleRetryFailedBatch(taskIds: string[]) {
 async function handleCancelTask(taskId: string) {
   const rpc = await sendSidePanelRequest({ type: "CANCEL_TASK", taskId });
   if (!rpc.ok) {
-    showToast(rpc.error || "取消失败", "error");
+    showToast(
+      localizeExtensionError(rpc.error, effectiveLocale.value) ||
+        (isEn.value ? "Cancel failed" : "取消失败"),
+      "error",
+    );
   }
 }
 
 async function handleRetryTask(taskId: string) {
   const rpc = await sendSidePanelRequest({ type: "RETRY_TASK", taskId });
   if (!rpc.ok) {
-    showToast(rpc.error || "重试失败", "error");
+    showToast(
+      localizeExtensionError(rpc.error, effectiveLocale.value) ||
+        (isEn.value ? "Retry failed" : "重试失败"),
+      "error",
+    );
   }
 }
 
 async function handleClearFinishedTasks() {
   const rpc = await sendSidePanelRequest({ type: "CLEAR_FINISHED_TASKS" });
   if (!rpc.ok) {
-    showToast(rpc.error || "清理任务记录失败", "error");
+    showToast(
+      localizeExtensionError(rpc.error, effectiveLocale.value) ||
+        (isEn.value ? "Failed to clear task history" : "清理任务记录失败"),
+      "error",
+    );
   }
 }
 
@@ -1004,7 +1254,11 @@ async function handleOpenDownloadFolder(payload: {
     chromeDownloadId: payload.chromeDownloadId,
   });
   if (!rpc.ok) {
-    showToast(rpc.error || "无法打开文件所在目录", "error");
+    showToast(
+      localizeExtensionError(rpc.error, effectiveLocale.value) ||
+        (isEn.value ? "Unable to open download folder" : "无法打开文件所在目录"),
+      "error",
+    );
   }
 }
 
@@ -1056,8 +1310,10 @@ onUnmounted(() => {
       :batch-url-count="batchUrlPreviewCount"
       :owner-confirmed="showOwnerStatsPill"
       :initial-state-ready="initialStateReady"
+      :locale="effectiveLocale"
       @toggle-auto-follow="handleToggleAutoFollowHeader"
       @cycle-theme="handleCycleThemeHeader"
+      @toggle-locale="handleToggleLocaleHeader"
       @open-settings="settingsOpen = true"
     />
 
@@ -1083,7 +1339,11 @@ onUnmounted(() => {
             :class="`sp-owner-pill__dot--${ownerTodayRateTone}`"
           />
           <span class="sp-owner-pill__value">
-            今日 {{ ownerTodaySummary.total }} 次
+            {{
+              isEn
+                ? `Today ${ownerTodaySummary.total}`
+                : `今日 ${ownerTodaySummary.total} 次`
+            }}
           </span>
           <span class="sp-owner-pill__sep">·</span>
           <span
@@ -1104,7 +1364,13 @@ onUnmounted(() => {
                 : 'sp-owner-pill__dot--idle'
             "
           />
-          <span>上海 {{ ownerShanghaiWorkers }} 节点</span>
+          <span>
+            {{
+              isEn
+                ? `SH ${ownerShanghaiWorkers}`
+                : `上海 ${ownerShanghaiWorkers} 节点`
+            }}
+          </span>
         </span>
 
         <svg
@@ -1129,10 +1395,14 @@ onUnmounted(() => {
         type="button"
         class="sp-owner-pill__btn"
         data-testid="open-monitor-dashboard-btn"
-        title="在新标签页打开宽屏解析监控大盘"
+        :title="
+          isEn
+            ? 'Open Parse Monitor dashboard in a new tab'
+            : '在新标签页打开宽屏解析监控大盘'
+        "
         @click="handleOpenMonitorDashboard"
       >
-        <span>解析监控大盘</span>
+        <span>{{ isEn ? "Monitor" : "解析监控大盘" }}</span>
         <span aria-hidden="true">↗</span>
       </button>
     </div>
@@ -1143,8 +1413,14 @@ onUnmounted(() => {
         <!-- Non-destructive Tab Switch Sync Banner (when manual result is protected) -->
         <div v-if="pendingTabSyncOffer" class="sp-sync-banner">
           <div class="sp-sync-banner__text">
-            当前标签页已切换为
-            <strong>{{ pendingTabSyncOffer.platformLabel }}</strong> 新作品
+            <template v-if="isEn">
+              Active tab switched to new
+              <strong>{{ displayMatchedPlatform(pendingTabSyncOffer) }}</strong> post
+            </template>
+            <template v-else>
+              当前标签页已切换为
+              <strong>{{ pendingTabSyncOffer.platformLabel }}</strong> 新作品
+            </template>
           </div>
           <div class="sp-sync-banner__actions">
             <button
@@ -1152,12 +1428,12 @@ onUnmounted(() => {
               class="sp-btn sp-btn--primary sp-btn--xs"
               @click="handleAcceptTabSyncOffer"
             >
-              点击同步解析
+              {{ isEn ? "Parse tab" : "点击同步解析" }}
             </button>
             <button
               type="button"
               class="sp-sync-banner__dismiss"
-              aria-label="忽略提示"
+              :aria-label="isEn ? 'Dismiss banner' : '忽略提示'"
               @click="pendingTabSyncOffer = null"
             >
               ✕
@@ -1172,7 +1448,12 @@ onUnmounted(() => {
         >
           <span class="sp-hint-strip__dot" />
           <span>
-            已识别 <strong>{{ currentTabMatched.platformLabel }}</strong> 首页/信息流 — 点进作品自动解析，或在卡片上右键极速下载
+            <template v-if="isEn">
+              Detected <strong>{{ displayMatchedPlatform(currentTabMatched) }}</strong> feed — open a post to auto-parse, or right-click any card for Quick Download
+            </template>
+            <template v-else>
+              已识别 <strong>{{ currentTabMatched.platformLabel }}</strong> 首页/信息流 — 点进作品自动解析，或在卡片上右键极速下载
+            </template>
           </span>
         </div>
 
@@ -1184,7 +1465,13 @@ onUnmounted(() => {
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
           </svg>
-          <span>当前标签页非自动跟随平台（零外发请求，长尾站点可手动粘贴或右键解析）</span>
+          <span>
+            {{
+              isEn
+                ? "Current tab is not an auto-follow platform (0 requests sent; paste or right-click to parse other sites)"
+                : "当前标签页非自动跟随平台（零外发请求，长尾站点可手动粘贴或右键解析）"
+            }}
+          </span>
         </div>
 
         <!-- Prominent 1-Click Parse Current Tab Button when autoFollowTab is off -->
@@ -1198,7 +1485,13 @@ onUnmounted(() => {
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <polygon points="5 3 19 12 5 21 5 3" />
           </svg>
-          <span>解析当前页 ({{ currentTabMatched.platformLabel }})</span>
+          <span>
+            {{
+              isEn
+                ? `Parse current tab (${displayMatchedPlatform(currentTabMatched)})`
+                : `解析当前页 (${currentTabMatched.platformLabel})`
+            }}
+          </span>
         </button>
 
         <!-- Manual URL / Share Text Input Box -->
@@ -1210,14 +1503,18 @@ onUnmounted(() => {
               spellcheck="false"
               autocomplete="off"
               class="sp-input sp-url-bar__input"
-              placeholder="粘贴作品链接或分享口令（支持 16 核心及长尾站点）"
+              :placeholder="
+                isEn
+                  ? 'Paste post link or share text (16 core + long-tail sites)'
+                  : '粘贴作品链接或分享口令（支持 16 核心及长尾站点）'
+              "
             />
             <button
               v-if="urlInput"
               type="button"
               class="sp-url-bar__clear"
-              title="清空输入"
-              aria-label="清空链接"
+              :title="isEn ? 'Clear input' : '清空输入'"
+              :aria-label="isEn ? 'Clear link' : '清空链接'"
               @click="handleClearInput"
             >
               ✕
@@ -1229,17 +1526,25 @@ onUnmounted(() => {
               type="button"
               class="sp-btn sp-btn--ghost sp-btn--sm"
               :disabled="isParsing"
-              title="读取剪贴板并立即解析"
+              :title="isEn ? 'Read clipboard and parse immediately' : '读取剪贴板并立即解析'"
               @click="handlePasteAndParse"
             >
-              粘贴
+              {{ isEn ? "Paste" : "粘贴" }}
             </button>
             <button
               type="submit"
               class="sp-btn sp-btn--primary sp-btn--sm sp-url-bar__submit"
               :disabled="isParsing || !urlInput.trim()"
             >
-              {{ isParsing ? "解析中..." : "解析" }}
+              {{
+                isParsing
+                  ? isEn
+                    ? "Parsing…"
+                    : "解析中..."
+                  : isEn
+                    ? "Parse"
+                    : "解析"
+              }}
             </button>
           </div>
         </form>
@@ -1248,15 +1553,37 @@ onUnmounted(() => {
         <div v-if="isParsing && !activeMedia" class="sp-loading-card" data-testid="sp-parse-loading">
           <div class="sp-loading-card__spinner sp-spin" />
           <div class="sp-loading-card__text">
-            <strong>{{ parseStageText || "正在无痕解析媒体直链..." }}</strong>
-            <span>不携带任何浏览器站点 Cookie</span>
+            <strong>
+              {{
+                displayParseStageText ||
+                (isEn ? "Parsing media links privately…" : "正在无痕解析媒体直链...")
+              }}
+            </strong>
+            <span>
+              {{
+                isEn
+                  ? "No browser cookies attached"
+                  : "不携带任何浏览器站点 Cookie"
+              }}
+            </span>
           </div>
         </div>
         <div v-else-if="isParsing && activeMedia" class="sp-loading-card" data-testid="sp-parse-refreshing">
           <div class="sp-loading-card__spinner sp-spin" />
           <div class="sp-loading-card__text">
-            <strong>{{ parseStageText || "正在刷新当前作品解析链接..." }}</strong>
-            <span>完成后将自动更新可用清晰度与直链</span>
+            <strong>
+              {{
+                displayParseStageText ||
+                (isEn ? "Refreshing media links…" : "正在刷新当前作品解析链接...")
+              }}
+            </strong>
+            <span>
+              {{
+                isEn
+                  ? "Available qualities and direct links will update automatically"
+                  : "完成后将自动更新可用清晰度与直链"
+              }}
+            </span>
           </div>
         </div>
 
@@ -1267,7 +1594,7 @@ onUnmounted(() => {
           role="alert"
           :data-error-category="parseErrorGuidance?.category || 'unknown'"
         >
-          <div class="sp-error-card__msg">{{ parseError }}</div>
+          <div class="sp-error-card__msg">{{ displayParseError }}</div>
           <div v-if="parseErrorGuidance?.hint" class="sp-error-card__hint">
             {{ parseErrorGuidance.hint }}
           </div>
@@ -1279,7 +1606,7 @@ onUnmounted(() => {
               data-testid="sp-error-retry-btn"
               @click="handleManualSubmit"
             >
-              重试解析
+              {{ isEn ? "Retry parse" : "重试解析" }}
             </button>
             <button
               v-if="parseErrorStatus === 401 || parseErrorGuidance?.checkAuthRecommended"
@@ -1287,7 +1614,7 @@ onUnmounted(() => {
               class="sp-btn sp-btn--ghost sp-btn--xs"
               @click="settingsOpen = true"
             >
-              检查凭据设置
+              {{ isEn ? "Check credentials" : "检查凭据设置" }}
             </button>
             <button
               v-if="parseErrorGuidance?.openOriginalRecommended && parseErrorOriginalUrl"
@@ -1295,7 +1622,7 @@ onUnmounted(() => {
               class="sp-btn sp-btn--ghost sp-btn--xs"
               @click="openSafeHttpTab(parseErrorOriginalUrl)"
             >
-              打开原作品
+              {{ isEn ? "Open original" : "打开原作品" }}
             </button>
           </div>
         </div>
@@ -1308,6 +1635,7 @@ onUnmounted(() => {
           :is-saved="isCurrentWorkSaved"
           :settings="settings"
           :resolving-item-ids="resolvingItemIds"
+          :locale="effectiveLocale"
           @enqueue-downloads="handleEnqueueDownloads"
           @enqueue-multipart="handleEnqueueMultiPart"
           @request-resolve-item="handleLazyItemResolve"
@@ -1320,11 +1648,28 @@ onUnmounted(() => {
           v-else-if="!isParsing && !parseError"
           class="sp-empty-guide"
         >
-          <div class="sp-empty-guide__title">极速素材收集已就绪</div>
+          <div class="sp-empty-guide__title">
+            {{ isEn ? "Fast media collector ready" : "极速素材收集已就绪" }}
+          </div>
           <ul class="sp-empty-guide__list">
-            <li>支持抖音、小红书、B站、微博、Pinterest、TikTok、YouTube 4K60、X、IG 等 16 核心平台，并支持主动粘贴解析 Vimeo、Reddit、SoundCloud 等长尾站点</li>
-            <li>网页任意卡片右键可「极速下载」或按 <kbd>Alt+Shift+D</kbd> 呼出本面板</li>
-            <li>后台独立 Offscreen 引擎写盘，随时关掉侧边栏下载不断流</li>
+            <li v-if="isEn">
+              Supports 16 core platforms (YouTube 4K60, TikTok, X, Instagram, Bilibili, Douyin, Xiaohongshu, Pinterest, etc.) plus manual paste for Vimeo, Reddit, SoundCloud, and more
+            </li>
+            <li v-else>
+              支持抖音、小红书、B站、微博、Pinterest、TikTok、YouTube 4K60、X、IG 等 16 核心平台，并支持主动粘贴解析 Vimeo、Reddit、SoundCloud 等长尾站点
+            </li>
+            <li v-if="isEn">
+              Right-click any media card for "Quick Download", or press <kbd>Alt+Shift+D</kbd> to toggle this panel
+            </li>
+            <li v-else>
+              网页任意卡片右键可「极速下载」或按 <kbd>Alt+Shift+D</kbd> 呼出本面板
+            </li>
+            <li v-if="isEn">
+              Dedicated background Offscreen engine writes to disk — closing the side panel never interrupts downloads
+            </li>
+            <li v-else>
+              后台独立 Offscreen 引擎写盘，随时关掉侧边栏下载不断流
+            </li>
           </ul>
         </div>
       </template>
@@ -1337,6 +1682,7 @@ onUnmounted(() => {
         :tasks="tasks"
         :active-batch-group-id="activeBatchGroupId"
         :submitting="submittingBatch"
+        :locale="effectiveLocale"
         @submit-batch="handleSubmitBatchUrls"
         @retry-failed-batch="handleRetryFailedBatch"
         @open-settings="settingsOpen = true"
@@ -1350,6 +1696,7 @@ onUnmounted(() => {
       :tasks="tasks"
       :retrying-all-failed="retryingFailedBatch"
       :cancelling-all-active="cancellingAllActive"
+      :locale="effectiveLocale"
       @cancel-task="handleCancelTask"
       @cancel-all-active="handleCancelAllActiveTasks"
       @retry-task="handleRetryTask"
@@ -1364,8 +1711,10 @@ onUnmounted(() => {
       :open="settingsOpen"
       :settings="settings"
       :connection="connection"
+      :locale="effectiveLocale"
       @close="settingsOpen = false"
       @saved="handleSettingsSaved"
+      @preview-locale="(loc) => (previewLocale = loc)"
       @connection-checked="(c) => (connection = c)"
       @notify="(p) => showToast(p.message, p.tone)"
     />

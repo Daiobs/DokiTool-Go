@@ -13,6 +13,10 @@ import {
 import type { UnifiedMedia } from "../../types/media";
 import { isWhitelistedSubtitleUrl } from "../hostWhitelist";
 import {
+  normalizeEffectiveExtensionLocale,
+  type EffectiveExtensionLocale,
+} from "../i18n";
+import {
   buildExtraAllowedOrigins,
   copyTextToClipboard,
   openSafeHttpTab,
@@ -25,9 +29,20 @@ const props = withDefaults(
     baseTitle?: string;
     extraAllowedOrigins?: string[];
     fetchImpl?: typeof fetch;
+    locale?: EffectiveExtensionLocale;
   }>(),
-  { baseTitle: "", extraAllowedOrigins: undefined, fetchImpl: undefined },
+  {
+    baseTitle: "",
+    extraAllowedOrigins: undefined,
+    fetchImpl: undefined,
+    locale: "zh-CN",
+  },
 );
+
+const effectiveLocale = computed<EffectiveExtensionLocale>(() =>
+  normalizeEffectiveExtensionLocale(props.locale),
+);
+const isEn = computed(() => effectiveLocale.value === "en");
 
 const emit = defineEmits<{
   (e: "notify", payload: { message: string; tone?: "success" | "error" | "info" }): void;
@@ -55,15 +70,23 @@ const resolvedBaseTitle = computed(() => props.baseTitle?.trim() || props.media.
 function formatSubtitleError(err: unknown): string {
   const code = (err as { code?: string } | null)?.code;
   if (code === "SUBTITLE_UNWHITELISTED") {
-    return "该字幕域名不在扩展安全白名单内，扩展不直连拉取；可复制直链或由浏览器新标签打开保存。";
+    return isEn.value
+      ? "This subtitle host is outside the extension allowlist — copy link or open in a new tab to save."
+      : "该字幕域名不在扩展安全白名单内，扩展不直连拉取；可复制直链或由浏览器新标签打开保存。";
   }
   if (code === "SUBTITLE_TOO_LARGE") {
-    return "字幕文件超过 5 MiB 安全上限，已中止下载。";
+    return isEn.value
+      ? "Subtitle file exceeds the 5 MiB safety limit — download aborted."
+      : "字幕文件超过 5 MiB 安全上限，已中止下载。";
   }
   if (code === "SUBTITLE_FETCH_FAILED" || code === "SUBTITLE_HTTP_ERROR" || err instanceof TypeError) {
-    return "字幕拉取失败（链接可能已过期或被源站拦截），请点击刷新重新解析后再试。";
+    return isEn.value
+      ? "Failed to fetch subtitle (link may have expired or been blocked) — refresh to re-parse and retry."
+      : "字幕拉取失败（链接可能已过期或被源站拦截），请点击刷新重新解析后再试。";
   }
-  return "字幕下载或转换失败，请稍后重试。";
+  return isEn.value
+    ? "Subtitle download or conversion failed — please retry shortly."
+    : "字幕下载或转换失败，请稍后重试。";
 }
 
 const controllerState = ref<SubtitleControllerState | null>(null);
@@ -90,10 +113,21 @@ const controller = createSubtitleDownloadController({
     });
   },
   formatError: formatSubtitleError,
-  formatEmptyCuesError: () => "未能从该字幕轨解析出有效时间轴内容。",
-  formatSuccessStatus: (result) => `已保存 ${result.filename}（共 ${result.cueCount} 条字幕）`,
+  formatEmptyCuesError: () =>
+    isEn.value
+      ? "No valid subtitle cues could be parsed from this track."
+      : "未能从该字幕轨解析出有效时间轴内容。",
+  formatSuccessStatus: (result) =>
+    isEn.value
+      ? `Saved ${result.filename} (${result.cueCount} cues)`
+      : `已保存 ${result.filename}（共 ${result.cueCount} 条字幕）`,
   onSuccess: (result) => {
-    emit("notify", { message: `已保存字幕：${result.filename}`, tone: "success" });
+    emit("notify", {
+      message: isEn.value
+        ? `Saved subtitle: ${result.filename}`
+        : `已保存字幕：${result.filename}`,
+      tone: "success",
+    });
   },
   onStateChange: (next) => {
     controllerState.value = next;
@@ -138,7 +172,15 @@ const statusMessage = computed(() => snap.value.statusMessage);
 const runDownload = controller.runDownload;
 
 const trackKindLabel = (kind: SubtitleTrackOption["trackKind"]): string =>
-  kind === "manual" ? "人工" : kind === "auto" ? "自动" : "";
+  kind === "manual"
+    ? isEn.value
+      ? "Manual"
+      : "人工"
+    : kind === "auto"
+      ? isEn.value
+        ? "Auto"
+        : "自动"
+      : "";
 
 const formatOptionLabel = (track: SubtitleTrackOption): string => {
   const kind = trackKindLabel(track.trackKind);
@@ -155,9 +197,15 @@ async function handleCopyTrackUrl(track: SubtitleTrackOption): Promise<void> {
     copyResetTimer = setTimeout(() => {
       if (copiedTrackId.value === track.id) copiedTrackId.value = "";
     }, 1800);
-    emit("notify", { message: "字幕直链已复制到剪贴板", tone: "success" });
+    emit("notify", {
+      message: isEn.value ? "Subtitle link copied" : "字幕直链已复制到剪贴板",
+      tone: "success",
+    });
   } else {
-    emit("notify", { message: "复制失败，请手动复制", tone: "error" });
+    emit("notify", {
+      message: isEn.value ? "Copy failed — please copy manually" : "复制失败，请手动复制",
+      tone: "error",
+    });
   }
 }
 </script>
@@ -166,10 +214,10 @@ async function handleCopyTrackUrl(track: SubtitleTrackOption): Promise<void> {
   <div v-if="tracks.length > 0" class="sp-panel-card sp-sub" data-testid="sidepanel-subtitle-panel">
     <div class="sp-sub__hd">
       <div class="sp-sub__hd-left">
-        <span class="sp-sub__title">字幕下载</span>
-        <span class="sp-sub__count">{{ tracks.length }} 轨</span>
+        <span class="sp-sub__title">{{ isEn ? "Subtitles" : "字幕下载" }}</span>
+        <span class="sp-sub__count">{{ isEn ? `${tracks.length} tracks` : `${tracks.length} 轨` }}</span>
       </div>
-      <div class="sp-sub__fmt" role="group" aria-label="字幕导出格式">
+      <div class="sp-sub__fmt" role="group" :aria-label="isEn ? 'Subtitle export format' : '字幕导出格式'">
         <button type="button" class="sp-sub__fmt-btn" :class="{ 'sp-sub__fmt-btn--on': targetFormat === 'vtt' }" @click="targetFormat = 'vtt'">VTT</button>
         <button type="button" class="sp-sub__fmt-btn" :class="{ 'sp-sub__fmt-btn--on': targetFormat === 'srt' }" @click="targetFormat = 'srt'">SRT</button>
       </div>
@@ -177,15 +225,15 @@ async function handleCopyTrackUrl(track: SubtitleTrackOption): Promise<void> {
 
     <div v-if="canMergeBilingual" class="sp-sub__merge" data-testid="sidepanel-subtitle-bilingual">
       <label class="sp-sub__field">
-        <span class="sp-sub__field-lbl">主字幕</span>
+        <span class="sp-sub__field-lbl">{{ isEn ? "Primary subtitle" : "主字幕" }}</span>
         <select v-model="primaryId" class="sp-sub__select" :disabled="!!busyKey">
           <option v-for="t in whitelistedTracks" :key="t.id" :value="t.id">{{ formatOptionLabel(t) }}</option>
         </select>
       </label>
       <label class="sp-sub__field">
-        <span class="sp-sub__field-lbl">副字幕（双语可选）</span>
+        <span class="sp-sub__field-lbl">{{ isEn ? "Secondary subtitle (optional bilingual)" : "副字幕（双语可选）" }}</span>
         <select v-model="secondaryId" class="sp-sub__select" :disabled="!!busyKey">
-          <option value="">不合并（单语导出）</option>
+          <option value="">{{ isEn ? "None (single language)" : "不合并（单语导出）" }}</option>
           <option v-for="t in secondaryCandidates" :key="t.id" :value="t.id">{{ formatOptionLabel(t) }}</option>
         </select>
       </label>
@@ -196,12 +244,28 @@ async function handleCopyTrackUrl(track: SubtitleTrackOption): Promise<void> {
         :disabled="!!busyKey || !primaryTrack"
         @click="runDownload(primaryTrack, secondaryTrack, targetFormat, 'configured')"
       >
-        {{ busyKey === "configured" ? "正在生成字幕..." : secondaryTrack ? `下载双语字幕 (.${targetFormat})` : `下载所选字幕 (.${targetFormat})` }}
+        {{
+          busyKey === "configured"
+            ? isEn
+              ? "Generating subtitle…"
+              : "正在生成字幕..."
+            : secondaryTrack
+              ? isEn
+                ? `Download bilingual (.${targetFormat})`
+                : `下载双语字幕 (.${targetFormat})`
+              : isEn
+                ? `Download selected (.${targetFormat})`
+                : `下载所选字幕 (.${targetFormat})`
+        }}
       </button>
     </div>
 
     <p v-if="hasNonWhitelistedTracks" class="sp-sub__notice" data-testid="subtitle-nonwhitelisted-notice">
-      部分长尾字幕域名不在扩展安全白名单内，扩展不直连拉取；可复制直链或由浏览器新标签打开保存。
+      {{
+        isEn
+          ? "Some subtitle hosts are outside the extension allowlist — copy link or open in a new tab to save."
+          : "部分长尾字幕域名不在扩展安全白名单内，扩展不直连拉取；可复制直链或由浏览器新标签打开保存。"
+      }}
     </p>
 
     <p v-if="errorMessage" class="sp-sub__alert sp-sub__alert--err" role="alert" data-testid="sidepanel-subtitle-error">{{ errorMessage }}</p>
@@ -218,7 +282,9 @@ async function handleCopyTrackUrl(track: SubtitleTrackOption): Promise<void> {
               :class="`sp-sub__kind--${track.trackKind}`"
               :data-track-kind="track.trackKind"
             >{{ trackKindLabel(track.trackKind) }}</span>
-            <span v-if="!isTrackWhitelisted(track)" class="sp-sub__kind sp-sub__kind--ext" data-testid="subtitle-nonwhitelisted-badge">非白名单</span>
+            <span v-if="!isTrackWhitelisted(track)" class="sp-sub__kind sp-sub__kind--ext" data-testid="subtitle-nonwhitelisted-badge">
+              {{ isEn ? "External" : "非白名单" }}
+            </span>
           </div>
           <div class="sp-sub__submeta">
             <span v-if="track.language">{{ track.language }}</span>
@@ -231,13 +297,23 @@ async function handleCopyTrackUrl(track: SubtitleTrackOption): Promise<void> {
           <button type="button" class="sp-btn sp-btn--ghost sp-btn--xs" :disabled="!!busyKey" @click="runDownload(track, null, 'srt', `${track.id}:srt`)">SRT</button>
         </div>
         <div v-else class="sp-sub__actions">
-          <button type="button" class="sp-btn sp-btn--ghost sp-btn--xs" @click="handleCopyTrackUrl(track)">{{ copiedTrackId === track.id ? "已复制" : "复制直链" }}</button>
-          <button type="button" class="sp-btn sp-btn--secondary sp-btn--xs" @click="openSafeHttpTab(track.url)">打开</button>
+          <button type="button" class="sp-btn sp-btn--ghost sp-btn--xs" @click="handleCopyTrackUrl(track)">
+            {{ copiedTrackId === track.id ? (isEn ? "Copied" : "已复制") : (isEn ? "Copy link" : "复制直链") }}
+          </button>
+          <button type="button" class="sp-btn sp-btn--secondary sp-btn--xs" @click="openSafeHttpTab(track.url)">
+            {{ isEn ? "Open" : "打开" }}
+          </button>
         </div>
       </li>
     </ul>
 
-    <p class="sp-sub__foot">纯客户端无 Cookie 直连白名单即时转换保存（单轨上限 5 MiB，导出期间请保持侧边栏开启）。</p>
+    <p class="sp-sub__foot">
+      {{
+        isEn
+          ? "Client-side, cookie-free conversion on allowlisted hosts (5 MiB/track max; keep side panel open during export)."
+          : "纯客户端无 Cookie 直连白名单即时转换保存（单轨上限 5 MiB，导出期间请保持侧边栏开启）。"
+      }}
+    </p>
   </div>
 </template>
 

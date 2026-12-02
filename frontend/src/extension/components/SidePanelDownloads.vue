@@ -1,6 +1,16 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import type { ExtensionDownloadTask, ExtensionTaskStatus } from "../protocol";
+import type {
+  EffectiveExtensionLocale,
+  ExtensionDownloadTask,
+  ExtensionTaskStatus,
+} from "../protocol";
+import {
+  localizeExtensionError,
+  localizeExtensionFilenameWarning,
+  localizeExtensionTaskStatusText,
+  normalizeEffectiveExtensionLocale,
+} from "../i18n";
 import {
   copyTextToClipboard,
   formatByteProgress,
@@ -11,12 +21,23 @@ import {
   openSafeHttpTab,
 } from "../uiTargetHelpers";
 
-const props = defineProps<{
-  tasks: ExtensionDownloadTask[];
-  expanded: boolean;
-  retryingAllFailed?: boolean;
-  cancellingAllActive?: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    tasks: ExtensionDownloadTask[];
+    expanded: boolean;
+    locale?: EffectiveExtensionLocale;
+    retryingAllFailed?: boolean;
+    cancellingAllActive?: boolean;
+  }>(),
+  {
+    locale: "zh-CN",
+  },
+);
+
+const effectiveLocale = computed<EffectiveExtensionLocale>(() =>
+  normalizeEffectiveExtensionLocale(props.locale),
+);
+const isEn = computed(() => effectiveLocale.value === "en");
 
 const emit = defineEmits<{
   (e: "update:expanded", val: boolean): void;
@@ -81,12 +102,32 @@ const hasDualBatchActions = computed(
   () => activeCount.value >= 2 && retryableFailedTaskIds.value.length >= 2,
 );
 
+function displayTaskStatusText(task: ExtensionDownloadTask): string {
+  return localizeExtensionTaskStatusText(task.statusText, effectiveLocale.value);
+}
+
+function displayTaskError(task: ExtensionDownloadTask): string {
+  return (
+    localizeExtensionError(task.error, effectiveLocale.value, task.lastErrorCode) ||
+    displayTaskStatusText(task) ||
+    (isEn.value ? "Download failed" : "下载失败")
+  );
+}
+
+function displayFilenameWarning(task: ExtensionDownloadTask): string {
+  return localizeExtensionFilenameWarning(
+    task.filenameWarning,
+    effectiveLocale.value,
+  );
+}
+
 function formatTaskMetaTooltip(task: ExtensionDownloadTask): string {
   if (task.status === "failed") {
-    return task.error || task.statusText || "下载失败";
+    return displayTaskError(task);
   }
   const parts: string[] = [];
-  if (task.statusText) parts.push(task.statusText);
+  const statusStr = displayTaskStatusText(task);
+  if (statusStr) parts.push(statusStr);
   const pct = formatTaskPercent(task);
   if (pct) parts.push(pct);
   const bytes = formatByteProgress(task.loaded, task.total);
@@ -100,6 +141,7 @@ function formatTaskMetaTooltip(task: ExtensionDownloadTask): string {
       task.speed,
       task.status,
       task.totalIsExact,
+      effectiveLocale.value,
     );
     if (eta) parts.push(eta);
   }
@@ -140,24 +182,24 @@ function formatStatusChip(task: ExtensionDownloadTask): {
 } {
   switch (task.status) {
     case "queued":
-      return { label: "排队中", tone: "muted" };
+      return { label: isEn.value ? "Queued" : "排队中", tone: "muted" };
     case "parsing":
-      return { label: "解析中", tone: "active" };
+      return { label: isEn.value ? "Parsing" : "解析中", tone: "active" };
     case "downloading":
-      return { label: "下载中", tone: "active" };
+      return { label: isEn.value ? "Downloading" : "下载中", tone: "active" };
     case "muxing":
       return {
-        label: "无损合流中",
+        label: isEn.value ? "Muxing" : "无损合流中",
         tone: "mux",
       };
     case "saving":
-      return { label: "落盘中", tone: "active" };
+      return { label: isEn.value ? "Saving" : "落盘中", tone: "active" };
     case "completed":
-      return { label: "已完成", tone: "done" };
+      return { label: isEn.value ? "Done" : "已完成", tone: "done" };
     case "failed":
-      return { label: "失败", tone: "err" };
+      return { label: isEn.value ? "Failed" : "失败", tone: "err" };
     case "cancelled":
-      return { label: "已取消", tone: "muted" };
+      return { label: isEn.value ? "Cancelled" : "已取消", tone: "muted" };
   }
 }
 
@@ -171,9 +213,17 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
         copiedTaskId.value = "";
       }
     }, 1600);
-    emit("notify", { message: "备用源链接已复制到剪贴板", tone: "success" });
+    emit("notify", {
+      message: isEn.value
+        ? "Fallback source link copied to clipboard"
+        : "备用源链接已复制到剪贴板",
+      tone: "success",
+    });
   } else {
-    emit("notify", { message: "复制失败", tone: "error" });
+    emit("notify", {
+      message: isEn.value ? "Copy failed" : "复制失败",
+      tone: "error",
+    });
   }
 }
 </script>
@@ -182,9 +232,12 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
   <aside
     class="sp-downloads"
     :class="{ 'sp-downloads--open': expanded && tasks.length > 0 }"
-    aria-label="后台下载任务栏"
+    :aria-label="isEn ? 'Background download queue' : '后台下载任务栏'"
   >
-    <div class="sp-downloads__bar">
+    <div
+      class="sp-downloads__bar"
+      :class="{ 'sp-downloads__bar--compact': hasDualBatchActions }"
+    >
       <button
         type="button"
         class="sp-downloads__toggle"
@@ -201,29 +254,35 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
           v-if="!hasDualBatchActions"
           class="sp-downloads__title"
         >
-          后台任务
+          {{ isEn ? "Tasks" : "后台任务" }}
         </span>
 
         <span
           v-if="activeCount > 0"
           class="sp-dl-count sp-dl-count--active"
         >
-          {{ activeCount }} 进行中
+          {{
+            isEn
+              ? hasDualBatchActions
+                ? `${activeCount}`
+                : `${activeCount} active`
+              : `${activeCount} 进行中`
+          }}
         </span>
         <span
           v-else-if="failedCount > 0"
           class="sp-dl-count sp-dl-count--err"
         >
-          {{ failedCount }} 失败
+          {{ isEn ? `${failedCount} failed` : `${failedCount} 失败` }}
         </span>
         <span
           v-else-if="tasks.length > 0"
           class="sp-dl-count sp-dl-count--done"
         >
-          {{ tasks.length }} 已完成
+          {{ isEn ? `${tasks.length} done` : `${tasks.length} 已完成` }}
         </span>
         <span v-else class="sp-downloads__idle-note sp-truncate-1">
-          关闭侧边栏不断流
+          {{ isEn ? "Runs even when closed" : "关闭侧边栏不断流" }}
         </span>
 
         <span
@@ -244,10 +303,18 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
           class="sp-cancel-all-btn"
           data-testid="cancel-all-active-btn"
           :disabled="Boolean(cancellingAllActive)"
-          :title="`取消全部 ${activeCount} 个进行中任务（不影响已完成项）`"
+          :title="
+            isEn
+              ? `Cancel all ${activeCount} active tasks (finished items untouched)`
+              : `取消全部 ${activeCount} 个进行中任务（不影响已完成项）`
+          "
           @click="emit('cancel-all-active')"
         >
-          {{ cancellingAllActive ? "取消中..." : "全部取消" }}
+          {{
+            cancellingAllActive
+              ? isEn ? "Cancelling…" : "取消中..."
+              : isEn ? "Cancel all" : "全部取消"
+          }}
         </button>
 
         <button
@@ -256,13 +323,19 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
           class="sp-retry-all-btn"
           data-testid="retry-all-failed-btn"
           :disabled="Boolean(retryingAllFailed)"
-          :title="`一键重试全部 ${retryableFailedTaskIds.length} 个失败任务（过期链接将自动刷新）`"
+          :title="
+            isEn
+              ? `Retry all ${retryableFailedTaskIds.length} failed tasks (expired links auto-refresh)`
+              : `一键重试全部 ${retryableFailedTaskIds.length} 个失败任务（过期链接将自动刷新）`
+          "
           @click="emit('retry-all-failed', retryableFailedTaskIds)"
         >
           {{
             retryingAllFailed
-              ? "重试中..."
-              : `重试失败 (${retryableFailedTaskIds.length})`
+              ? isEn ? "Retrying…" : "重试中..."
+              : isEn
+                ? `Retry failed (${retryableFailedTaskIds.length})`
+                : `重试失败 (${retryableFailedTaskIds.length})`
           }}
         </button>
 
@@ -270,17 +343,25 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
           v-if="finishedCount > 0"
           type="button"
           class="sp-clear-btn"
-          title="清除已完成、失败或已取消的记录"
+          :title="isEn ? 'Clear completed, failed, and cancelled tasks' : '清除已完成、失败或已取消的记录'"
           @click="emit('clear-finished')"
         >
-          {{ hasCompactBatchAction ? "清空" : "清空已完成" }}
+          {{
+            hasCompactBatchAction
+              ? isEn ? "Clear" : "清空"
+              : isEn ? "Clear finished" : "清空已完成"
+          }}
         </button>
 
         <button
           v-if="tasks.length > 0"
           type="button"
           class="sp-chevron-btn"
-          :aria-label="expanded ? '收起任务抽屉' : '展开任务抽屉'"
+          :aria-label="
+            expanded
+              ? isEn ? 'Collapse task drawer' : '收起任务抽屉'
+              : isEn ? 'Expand task drawer' : '展开任务抽屉'
+          "
           @click="emit('update:expanded', !expanded)"
         >
           <svg
@@ -315,15 +396,19 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
       >
         <div class="sp-task__row1">
           <span class="sp-task__plat">
-            {{ formatPlatformDisplayName(task.platform) }}
+            {{ formatPlatformDisplayName(task.platform, effectiveLocale) }}
           </span>
           <span
             v-if="task.persistedFromHistory"
             class="sp-task__history"
             data-testid="task-history-badge"
-            title="从本地历史记录恢复（点击重试将重新解析最新直链）"
+            :title="
+              isEn
+                ? 'Restored from local history (click Retry to re-parse fresh links)'
+                : '从本地历史记录恢复（点击重试将重新解析最新直链）'
+            "
           >
-            历史
+            {{ isEn ? "History" : "历史" }}
           </span>
           <span
             class="sp-task__name sp-truncate-1"
@@ -371,12 +456,12 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
 
         <!-- Non-blocking Filename Tampering Warning (Spec B.3 §3) -->
         <div
-          v-if="task.filenameWarning"
+          v-if="displayFilenameWarning(task)"
           data-testid="task-filename-warning"
           role="alert"
           class="sp-task__warning"
         >
-          {{ task.filenameWarning }}
+          {{ displayFilenameWarning(task) }}
         </div>
 
         <!-- Meta & Speed & Actions Row -->
@@ -386,17 +471,21 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
             :title="formatTaskMetaTooltip(task)"
           >
             <template v-if="task.status === 'failed'">
-              <span class="sp-task__err-text" :title="task.error || '下载失败'">
+              <span class="sp-task__err-text" :title="displayTaskError(task)">
                 <template v-if="task.unwhitelistedHost">
-                  域名 {{ task.unwhitelistedHost }} 未在白名单：{{ task.error || "已拦截直连" }}
+                  {{
+                    isEn
+                      ? `Host ${task.unwhitelistedHost} not allowlisted: ${localizeExtensionError(task.error, effectiveLocale) || "Direct fetch blocked"}`
+                      : `域名 ${task.unwhitelistedHost} 未在白名单：${task.error || "已拦截直连"}`
+                  }}
                 </template>
                 <template v-else>
-                  {{ task.error || task.statusText || "下载失败" }}
+                  {{ displayTaskError(task) }}
                 </template>
               </span>
             </template>
             <template v-else>
-              <span>{{ task.statusText }}</span>
+              <span>{{ displayTaskStatusText(task) }}</span>
               <span v-if="formatByteProgress(task.loaded, task.total)">
                 · {{ formatByteProgress(task.loaded, task.total) }}
               </span>
@@ -411,6 +500,7 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
                     task.speed,
                     task.status,
                     task.totalIsExact,
+                    effectiveLocale,
                   )
                 "
                 data-testid="task-eta"
@@ -423,6 +513,7 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
                     task.speed,
                     task.status,
                     task.totalIsExact,
+                    effectiveLocale,
                   )
                 }}
               </span>
@@ -437,7 +528,7 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
               class="sp-btn sp-btn--ghost sp-btn--xs"
               @click="emit('cancel-task', task.taskId)"
             >
-              取消
+              {{ isEn ? "Cancel" : "取消" }}
             </button>
 
             <!-- Completed -> Open Download Folder -->
@@ -448,7 +539,7 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
               "
               type="button"
               class="sp-btn sp-btn--secondary sp-btn--xs"
-              title="在系统文件管理器中定位该文件"
+              :title="isEn ? 'Reveal saved file in folder' : '在系统文件管理器中定位该文件'"
               @click="
                 emit('open-folder', {
                   taskId: task.taskId,
@@ -456,7 +547,7 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
                 })
               "
             >
-              打开文件夹
+              {{ isEn ? "Show folder" : "打开文件夹" }}
             </button>
 
             <!-- Retry Failed / Cancelled -->
@@ -466,7 +557,7 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
               class="sp-btn sp-btn--secondary sp-btn--xs"
               @click="emit('retry-task', task.taskId)"
             >
-              重试
+              {{ isEn ? "Retry" : "重试" }}
             </button>
 
             <!-- Graceful Fallback Actions for unwhitelisted CDN or failed direct transfer -->
@@ -480,10 +571,10 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
                 v-if="task.fallbackUrl"
                 type="button"
                 class="sp-btn sp-btn--ghost sp-btn--xs"
-                title="在新标签页直接打开源链接另存"
+                :title="isEn ? 'Open source URL in a new tab to save manually' : '在新标签页直接打开源链接另存'"
                 @click="openSafeHttpTab(task.fallbackUrl)"
               >
-                打开源链接
+                {{ isEn ? "Open source" : "打开源链接" }}
               </button>
               <button
                 v-if="task.fallbackUrl"
@@ -491,7 +582,11 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
                 class="sp-btn sp-btn--ghost sp-btn--xs"
                 @click="handleCopyFallback(task)"
               >
-                {{ copiedTaskId === task.taskId ? "已复制" : "复制直链" }}
+                {{
+                  copiedTaskId === task.taskId
+                    ? isEn ? "Copied" : "已复制"
+                    : isEn ? "Copy link" : "复制直链"
+                }}
               </button>
             </template>
           </div>
@@ -520,6 +615,20 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
   padding: 6px 10px;
   min-height: 36px;
   min-width: 0;
+}
+
+.sp-downloads__bar--compact {
+  gap: 4px;
+  padding: 6px 8px;
+}
+
+.sp-downloads__bar--compact .sp-downloads__toggle {
+  gap: 4px;
+}
+
+.sp-downloads__bar--compact .sp-dl-count {
+  padding: 1px 5px;
+  font-size: 10px;
 }
 
 .sp-downloads__toggle {
@@ -600,7 +709,8 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
 .sp-downloads__bar-right--compact .sp-cancel-all-btn,
 .sp-downloads__bar-right--compact .sp-retry-all-btn,
 .sp-downloads__bar-right--compact .sp-clear-btn {
-  padding: 2px 6px;
+  padding: 2px 5px;
+  font-size: 10px;
 }
 
 .sp-cancel-all-btn {

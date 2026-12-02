@@ -5,6 +5,8 @@ export type BatchSaveMode = "subfolder" | "zip";
 export type QualityPreference = "best" | "1080p" | "audio";
 export type PanelIntentMode = "inspect" | "quick-download";
 export type ExtensionThemeMode = "system" | "light" | "dark";
+export type ExtensionLocaleMode = "auto" | "zh-CN" | "en";
+export type EffectiveExtensionLocale = "zh-CN" | "en";
 
 export interface ExtensionSettings {
   apiBaseUrl: string;
@@ -14,6 +16,7 @@ export interface ExtensionSettings {
   qualityPreference: QualityPreference;
   autoFollowTab: boolean;
   theme: ExtensionThemeMode;
+  locale: ExtensionLocaleMode;
   useSaveFilePicker: boolean;
 }
 
@@ -43,6 +46,7 @@ export const DEFAULT_EXTENSION_SETTINGS: Readonly<ExtensionSettings> =
     qualityPreference: "best",
     autoFollowTab: false,
     theme: "system",
+    locale: "auto",
     useSaveFilePicker: false,
   });
 
@@ -180,6 +184,18 @@ export function normalizeExtensionThemeMode(
   return isExtensionThemeMode(value) ? value : "system";
 }
 
+export function isExtensionLocaleMode(
+  value: unknown,
+): value is ExtensionLocaleMode {
+  return value === "auto" || value === "zh-CN" || value === "en";
+}
+
+export function normalizeExtensionLocaleMode(
+  value: unknown,
+): ExtensionLocaleMode {
+  return isExtensionLocaleMode(value) ? value : "auto";
+}
+
 function normalizeStoredSettings(raw: unknown): StoredSettingsInternal {
   const obj =
     typeof raw === "object" && raw !== null
@@ -221,6 +237,7 @@ function normalizeStoredSettings(raw: unknown): StoredSettingsInternal {
   }
 
   const theme = normalizeExtensionThemeMode(obj.theme);
+  const locale = normalizeExtensionLocaleMode(obj.locale);
   const useSaveFilePicker = obj.useSaveFilePicker === true;
 
   return {
@@ -231,6 +248,7 @@ function normalizeStoredSettings(raw: unknown): StoredSettingsInternal {
     qualityPreference,
     autoFollowTab,
     theme,
+    locale,
     useSaveFilePicker,
     autoFollowExplicitlySet,
   };
@@ -245,6 +263,7 @@ function toPublicSettings(internal: StoredSettingsInternal): ExtensionSettings {
     qualityPreference: internal.qualityPreference,
     autoFollowTab: internal.autoFollowTab,
     theme: internal.theme,
+    locale: internal.locale,
     useSaveFilePicker: internal.useSaveFilePicker,
   };
 }
@@ -470,6 +489,11 @@ export function createExtensionStorage(
               ? normalizeExtensionThemeMode(patch.theme)
               : current.theme;
 
+          const nextLocale: ExtensionLocaleMode =
+            patch.locale !== undefined
+              ? normalizeExtensionLocaleMode(patch.locale)
+              : current.locale;
+
           const nextUseSaveFilePicker =
             typeof patch.useSaveFilePicker === "boolean"
               ? patch.useSaveFilePicker
@@ -483,6 +507,7 @@ export function createExtensionStorage(
             qualityPreference: nextQuality,
             autoFollowTab: nextAutoFollow,
             theme: nextTheme,
+            locale: nextLocale,
             useSaveFilePicker: nextUseSaveFilePicker,
             autoFollowExplicitlySet: nextExplicit,
           };

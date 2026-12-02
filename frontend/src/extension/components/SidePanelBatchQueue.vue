@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { buildSafeDownloadPath } from "../filenameSanitizer";
+import {
+  localizeExtensionPlatformLabel,
+  normalizeEffectiveExtensionLocale,
+  type EffectiveExtensionLocale,
+} from "../i18n";
 import type {
   ExtensionDownloadTask,
   ExtensionSettings,
@@ -8,13 +13,24 @@ import type {
 } from "../protocol";
 import { extractActiveParseUrlsFromText } from "../urlMatcher";
 
-const props = defineProps<{
-  modelValue: string;
-  settings: ExtensionSettings;
-  tasks: ExtensionDownloadTask[];
-  activeBatchGroupId: string;
-  submitting: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    modelValue: string;
+    settings: ExtensionSettings;
+    tasks: ExtensionDownloadTask[];
+    activeBatchGroupId: string;
+    submitting: boolean;
+    locale?: EffectiveExtensionLocale;
+  }>(),
+  {
+    locale: "zh-CN",
+  },
+);
+
+const effectiveLocale = computed<EffectiveExtensionLocale>(() =>
+  normalizeEffectiveExtensionLocale(props.locale),
+);
+const isEn = computed(() => effectiveLocale.value === "en");
 
 const emit = defineEmits<{
   (e: "update:modelValue", val: string): void;
@@ -40,7 +56,10 @@ async function handlePasteClipboard() {
     if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
       const clip = (await navigator.clipboard.readText()).trim();
       if (!clip) {
-        emit("notify", { message: "剪贴板为空", tone: "info" });
+        emit("notify", {
+          message: isEn.value ? "Clipboard is empty" : "剪贴板为空",
+          tone: "info",
+        });
         return;
       }
       excludedDedupeKeys.value = new Set();
@@ -52,7 +71,9 @@ async function handlePasteClipboard() {
     // Clipboard read blocked
   }
   emit("notify", {
-    message: "请直接在输入框内按 Cmd+V / Ctrl+V 粘贴",
+    message: isEn.value
+      ? "Press Cmd+V / Ctrl+V directly in the text area"
+      : "请直接在输入框内按 Cmd+V / Ctrl+V 粘贴",
     tone: "info",
   });
 }
@@ -78,32 +99,44 @@ const effectiveItems = computed<MatchedPlatformUrl[]>(() =>
   ),
 );
 
+function displayPlatformLabel(item: Pick<MatchedPlatformUrl, "platform" | "platformLabel" | "isGeneric">): string {
+  if (!isEn.value) return item.platformLabel;
+  return item.isGeneric
+    ? localizeExtensionPlatformLabel(item.platformLabel, "en")
+    : localizeExtensionPlatformLabel(item.platform || item.platformLabel, "en");
+}
+
 const platformCounts = computed(() => {
   const counts = new Map<string, { label: string; count: number }>();
   for (const item of effectiveItems.value) {
+    const label = displayPlatformLabel(item);
     const bucketKey = item.isGeneric
-      ? `generic:${item.platformLabel}`
+      ? `generic:${label}`
       : item.platform;
     const prev = counts.get(bucketKey);
     if (prev) {
       prev.count += 1;
     } else {
-      counts.set(bucketKey, { label: item.platformLabel, count: 1 });
+      counts.set(bucketKey, { label, count: 1 });
     }
   }
   return Array.from(counts.values());
 });
 
 const qualityLabel = computed(() => {
-  if (props.settings.qualityPreference === "1080p") return "1080p 优先";
-  if (props.settings.qualityPreference === "audio") return "仅音频 M4A";
-  return "最高画质";
+  if (props.settings.qualityPreference === "1080p") {
+    return isEn.value ? "Prefer 1080p" : "1080p 优先";
+  }
+  if (props.settings.qualityPreference === "audio") {
+    return isEn.value ? "Audio only M4A" : "仅音频 M4A";
+  }
+  return isEn.value ? "Best quality" : "最高画质";
 });
 
 const sampleSavePath = computed(() =>
   buildSafeDownloadPath({
     prefix: props.settings.subfolderPrefix,
-    subfolder: "各作品标题",
+    subfolder: isEn.value ? "PostTitle" : "各作品标题",
     index: 1,
     ext: "mp4",
   }),
@@ -168,14 +201,16 @@ function handleRetryFailed() {
     <!-- Input Card -->
     <div class="sp-batch-card">
       <div class="sp-batch-card__hd">
-        <span class="sp-batch-card__title">多链接 / 分享文案批量提取</span>
+        <span class="sp-batch-card__title">
+          {{ isEn ? "Batch link & share-text extractor" : "多链接 / 分享文案批量提取" }}
+        </span>
         <div class="sp-batch-card__tools">
           <button
             type="button"
             class="sp-btn sp-btn--ghost sp-btn--xs"
             @click="handlePasteClipboard"
           >
-            粘贴剪贴板
+            {{ isEn ? "Paste" : "粘贴剪贴板" }}
           </button>
           <button
             v-if="modelValue"
@@ -183,7 +218,7 @@ function handleRetryFailed() {
             class="sp-btn sp-btn--ghost sp-btn--xs"
             @click="handleClearText"
           >
-            清空
+            {{ isEn ? "Clear" : "清空" }}
           </button>
         </div>
       </div>
@@ -192,7 +227,11 @@ function handleRetryFailed() {
         :value="modelValue"
         rows="5"
         class="sp-textarea sp-batch-textarea"
-        placeholder="粘贴整段分享口令或多行链接（支持 16 核心平台及 Vimeo/Reddit/SoundCloud 等长尾站点混贴，本地自动去重并忽略无关文字与内网地址）..."
+        :placeholder="
+          isEn
+            ? 'Paste share captions or multiple URLs (supports 16 core platforms plus long-tail sites like Vimeo/Reddit/SoundCloud; deduplicates and filters private links locally)…'
+            : '粘贴整段分享口令或多行链接（支持 16 核心平台及 Vimeo/Reddit/SoundCloud 等长尾站点混贴，本地自动去重并忽略无关文字与内网地址）...'
+        "
         @input="onTextInput"
       />
 
@@ -200,20 +239,36 @@ function handleRetryFailed() {
       <div class="sp-batch-stats">
         <div class="sp-batch-stats__row">
           <span class="sp-badge sp-badge--accent">
-            识别有效链接 {{ effectiveItems.length }} 条
+            {{
+              isEn
+                ? `${effectiveItems.length} valid links`
+                : `识别有效链接 ${effectiveItems.length} 条`
+            }}
           </span>
           <span
             v-if="rawExtraction.duplicateCount > 0"
             class="sp-badge sp-badge--muted"
           >
-            已去重 {{ rawExtraction.duplicateCount }} 条
+            {{
+              isEn
+                ? `${rawExtraction.duplicateCount} deduped`
+                : `已去重 ${rawExtraction.duplicateCount} 条`
+            }}
           </span>
           <span
             v-if="rawExtraction.ignoredLineCount > 0"
             class="sp-badge sp-badge--muted"
-            title="纯文字说明、浏览器内部地址或本机/内网链接已在本地过滤，绝不外发"
+            :title="
+              isEn
+                ? 'Plain text, browser-internal URLs, and local/private links are filtered locally and never sent'
+                : '纯文字说明、浏览器内部地址或本机/内网链接已在本地过滤，绝不外发'
+            "
           >
-            已忽略 {{ rawExtraction.ignoredLineCount }} 行无关内容
+            {{
+              isEn
+                ? `${rawExtraction.ignoredLineCount} ignored`
+                : `已忽略 ${rawExtraction.ignoredLineCount} 行无关内容`
+            }}
           </span>
         </div>
 
@@ -238,15 +293,15 @@ function handleRetryFailed() {
           <span class="sp-extracted-row__idx">
             {{ String(idx + 1).padStart(2, "0") }}
           </span>
-          <span class="sp-extracted-row__plat">{{ item.platformLabel }}</span>
+          <span class="sp-extracted-row__plat">{{ displayPlatformLabel(item) }}</span>
           <span class="sp-extracted-row__url sp-truncate-1" :title="item.url">
             {{ item.url }}
           </span>
           <button
             type="button"
             class="sp-extracted-row__rm"
-            title="从本次队列移除"
-            aria-label="移除此链接"
+            :title="isEn ? 'Remove from this batch' : '从本次队列移除'"
+            :aria-label="isEn ? 'Remove link' : '移除此链接'"
             @click="removeExtractedItem(item.dedupeKey)"
           >
             ✕
@@ -257,14 +312,18 @@ function handleRetryFailed() {
       <!-- Active Preference Hint -->
       <div class="sp-pref-hint">
         <span class="sp-pref-hint__text sp-truncate-1" :title="`Downloads/${sampleSavePath}`">
-          策略：{{ qualityLabel }} · 落盘至 Downloads/{{ sampleSavePath }}
+          {{
+            isEn
+              ? `Preset: ${qualityLabel} · Save to Downloads/${sampleSavePath}`
+              : `策略：${qualityLabel} · 落盘至 Downloads/${sampleSavePath}`
+          }}
         </span>
         <button
           type="button"
           class="sp-pref-hint__edit"
           @click="emit('open-settings')"
         >
-          修改偏好
+          {{ isEn ? "Edit" : "修改偏好" }}
         </button>
       </div>
 
@@ -283,8 +342,12 @@ function handleRetryFailed() {
         <span>
           {{
             submitting
-              ? "正在提交批量队列..."
-              : `全部解析并按偏好下载 (${effectiveItems.length})`
+              ? isEn
+                ? "Submitting batch queue…"
+                : "正在提交批量队列..."
+              : isEn
+                ? `Parse & download all (${effectiveItems.length})`
+                : `全部解析并按偏好下载 (${effectiveItems.length})`
           }}
         </span>
       </button>
@@ -293,9 +356,15 @@ function handleRetryFailed() {
     <!-- Live Batch Queue Summary & One-Click Retry Failed -->
     <div v-if="batchSummary.total > 0" class="sp-batch-card sp-batch-summary">
       <div class="sp-batch-summary__hd">
-        <span class="sp-batch-card__title">当前批次进度</span>
+        <span class="sp-batch-card__title">
+          {{ isEn ? "Current batch progress" : "当前批次进度" }}
+        </span>
         <span class="sp-batch-summary__nums">
-          进行中 {{ batchSummary.active }} · 完成 {{ batchSummary.completed }} · 失败 {{ batchSummary.failed }}
+          {{
+            isEn
+              ? `Active ${batchSummary.active} · Done ${batchSummary.completed} · Failed ${batchSummary.failed}`
+              : `进行中 ${batchSummary.active} · 完成 ${batchSummary.completed} · 失败 ${batchSummary.failed}`
+          }}
         </span>
       </div>
 
@@ -308,14 +377,22 @@ function handleRetryFailed() {
 
       <div v-if="failedBatchTaskIds.length > 0" class="sp-batch-summary__retry">
         <span class="sp-batch-summary__err-note">
-          单条失败不影响其余任务继续落盘
+          {{
+            isEn
+              ? "Single failures do not block remaining items"
+              : "单条失败不影响其余任务继续落盘"
+          }}
         </span>
         <button
           type="button"
           class="sp-btn sp-btn--danger-ghost sp-btn--sm"
           @click="handleRetryFailed"
         >
-          一键重试失败项 ({{ failedBatchTaskIds.length }})
+          {{
+            isEn
+              ? `Retry failed (${failedBatchTaskIds.length})`
+              : `一键重试失败项 (${failedBatchTaskIds.length})`
+          }}
         </button>
       </div>
     </div>

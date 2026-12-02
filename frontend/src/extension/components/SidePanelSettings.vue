@@ -8,27 +8,45 @@ import { PROD_API_ORIGIN, validateApiBaseUrl } from "../hostWhitelist";
 import type {
   BatchSaveMode,
   ConnectionCheckResult,
+  EffectiveExtensionLocale,
+  ExtensionLocaleMode,
   ExtensionSettings,
   ExtensionSettingsPatch,
   ExtensionThemeMode,
   QualityPreference,
 } from "../protocol";
-import { normalizeExtensionThemeMode } from "../storage";
 import {
+  localizeExtensionError,
+  normalizeEffectiveExtensionLocale,
+} from "../i18n";
+import {
+  normalizeExtensionLocaleMode,
+  normalizeExtensionThemeMode,
+} from "../storage";
+import {
+  applyExtensionLocale,
   applyExtensionTheme,
   requestLoopbackOriginPermissionOnGesture,
+  resolveExtensionLocaleFromPreference,
   sendSidePanelRequest,
 } from "../uiTargetHelpers";
 
-const props = defineProps<{
-  open: boolean;
-  settings: ExtensionSettings;
-  connection: ConnectionCheckResult | null;
-}>();
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    settings: ExtensionSettings;
+    connection: ConnectionCheckResult | null;
+    locale?: EffectiveExtensionLocale;
+  }>(),
+  {
+    locale: "zh-CN",
+  },
+);
 
 const emit = defineEmits<{
   (e: "close"): void;
   (e: "saved", next: ExtensionSettings): void;
+  (e: "preview-locale", next: EffectiveExtensionLocale | null): void;
   (e: "connection-checked", result: ConnectionCheckResult): void;
   (
     e: "notify",
@@ -43,7 +61,16 @@ const draftBatchSaveMode = ref<BatchSaveMode>("subfolder");
 const draftQualityPreference = ref<QualityPreference>("best");
 const draftUseSaveFilePicker = ref<boolean>(false);
 const draftTheme = ref<ExtensionThemeMode>("system");
+const draftLocale = ref<ExtensionLocaleMode>("auto");
 let themePreviewActive = false;
+const localePreviewActive = ref(false);
+
+const displayLocale = computed<EffectiveExtensionLocale>(() =>
+  localePreviewActive.value
+    ? resolveExtensionLocaleFromPreference(draftLocale.value)
+    : normalizeEffectiveExtensionLocale(props.locale),
+);
+const isEn = computed(() => displayLocale.value === "en");
 
 const showToken = ref<boolean>(false);
 const testingConnection = ref<boolean>(false);
@@ -62,7 +89,10 @@ function syncDraftFromProps() {
   draftQualityPreference.value = props.settings.qualityPreference || "best";
   draftUseSaveFilePicker.value = Boolean(props.settings.useSaveFilePicker);
   draftTheme.value = normalizeExtensionThemeMode(props.settings.theme);
+  draftLocale.value = normalizeExtensionLocaleMode(props.settings.locale);
   themePreviewActive = false;
+  localePreviewActive.value = false;
+  emit("preview-locale", null);
   localError.value = "";
   if (props.connection) {
     testBanner.value = formatConnectionBanner(props.connection);
@@ -79,14 +109,34 @@ function restoreThemeIfPreviewed() {
   });
 }
 
+function restoreLocaleIfPreviewed() {
+  if (!localePreviewActive.value) return;
+  localePreviewActive.value = false;
+  applyExtensionLocale(normalizeExtensionLocaleMode(props.settings.locale), {
+    persistCache: false,
+  });
+  emit("preview-locale", null);
+}
+
 function handleSelectTheme(mode: ExtensionThemeMode) {
   draftTheme.value = mode;
   themePreviewActive = true;
   applyExtensionTheme(mode, { persistCache: false });
 }
 
+function handleSelectLocale(mode: ExtensionLocaleMode) {
+  draftLocale.value = mode;
+  localePreviewActive.value = true;
+  const effective = applyExtensionLocale(mode, { persistCache: false });
+  emit("preview-locale", effective);
+  if (props.connection && testBanner.value) {
+    testBanner.value = formatConnectionBanner(props.connection);
+  }
+}
+
 function handleRequestClose() {
   restoreThemeIfPreviewed();
+  restoreLocaleIfPreviewed();
   emit("close");
 }
 
@@ -97,6 +147,7 @@ watch(
       syncDraftFromProps();
     } else if (wasOpen) {
       restoreThemeIfPreviewed();
+      restoreLocaleIfPreviewed();
     }
   },
   { immediate: true },
@@ -111,7 +162,7 @@ const sanitizedPrefixPreview = computed(() =>
 const livePathPreview = computed(() => {
   const rel = buildSafeDownloadPath({
     prefix: draftSubfolderPrefix.value,
-    subfolder: "作品标题",
+    subfolder: isEn.value ? "Work_Title" : "作品标题",
     index: 1,
     ext: "jpg",
   });
@@ -124,6 +175,14 @@ function formatConnectionBanner(res: ConnectionCheckResult): {
 } {
   if (res.ok) {
     const count = res.platformCount ?? 14;
+    if (isEn.value) {
+      const modeLabel =
+        res.authMode === "authenticated" ? "Bearer auth" : "Anonymous";
+      return {
+        tone: "ok",
+        text: `${res.status || 200} Ready (${count} platforms · ${modeLabel})`,
+      };
+    }
     const modeLabel =
       res.authMode === "authenticated" ? "Bearer 专属鉴权" : "匿名模式";
     return {
@@ -131,16 +190,17 @@ function formatConnectionBanner(res: ConnectionCheckResult): {
       text: `${res.status || 200} 已就绪（已加载 ${count} 个平台 · ${modeLabel}）`,
     };
   }
+  const localizedMsg = localizeExtensionError(res.message, displayLocale.value);
   if (res.status === 401) {
-    const msg = res.message?.includes("401")
-      ? res.message
-      : `401 ${res.message || "认证凭据无效"}`;
+    const msg = localizedMsg?.includes("401")
+      ? localizedMsg
+      : `401 ${localizedMsg || (isEn.value ? "Invalid credentials" : "认证凭据无效")}`;
     return { tone: "err", text: msg };
   }
   const codePrefix = res.status > 0 ? `${res.status} ` : "";
   return {
     tone: "err",
-    text: `${codePrefix}${res.message || "无法连接后端服务"}`,
+    text: `${codePrefix}${localizedMsg || (isEn.value ? "Unable to reach backend server" : "无法连接后端服务")}`,
   };
 }
 
@@ -157,7 +217,9 @@ async function handleTestConnectionClick() {
   localError.value = "";
   const validated = validateApiBaseUrl(draftApiBaseUrl.value);
   if (!validated.ok) {
-    localError.value = validated.error || "后端地址格式无效";
+    localError.value =
+      localizeExtensionError(validated.error, displayLocale.value) ||
+      (isEn.value ? "Invalid backend URL format" : "后端地址格式无效");
     return;
   }
 
@@ -169,7 +231,9 @@ async function handleTestConnectionClick() {
   try {
     const granted = await grantedPromise;
     if (!granted) {
-      localError.value = `未授予本地回环访问权限（${validated.origin}/*），无法连接本地后端`;
+      localError.value = isEn.value
+        ? `Localhost access permission (${validated.origin}/*) was not granted; cannot reach local backend.`
+        : `未授予本地回环访问权限（${validated.origin}/*），无法连接本地后端`;
       return;
     }
 
@@ -183,7 +247,7 @@ async function handleTestConnectionClick() {
       const statusPrefix = rpc.status ? `${rpc.status} ` : "";
       testBanner.value = {
         tone: "err",
-        text: `${statusPrefix}${rpc.error}`,
+        text: `${statusPrefix}${localizeExtensionError(rpc.error, displayLocale.value)}`,
       };
       return;
     }
@@ -203,7 +267,9 @@ async function handleSaveSettingsClick() {
   localError.value = "";
   const validated = validateApiBaseUrl(draftApiBaseUrl.value);
   if (!validated.ok) {
-    localError.value = validated.error || "后端地址格式无效";
+    localError.value =
+      localizeExtensionError(validated.error, displayLocale.value) ||
+      (isEn.value ? "Invalid backend URL format" : "后端地址格式无效");
     return;
   }
 
@@ -214,7 +280,9 @@ async function handleSaveSettingsClick() {
   try {
     const granted = await grantedPromise;
     if (!granted) {
-      localError.value = `未授予本地回环访问权限（${validated.origin}/*），请允许权限后再保存`;
+      localError.value = isEn.value
+        ? `Localhost access permission (${validated.origin}/*) was not granted — allow it before saving.`
+        : `未授予本地回环访问权限（${validated.origin}/*），请允许权限后再保存`;
       return;
     }
 
@@ -225,6 +293,7 @@ async function handleSaveSettingsClick() {
       batchSaveMode: draftBatchSaveMode.value,
       qualityPreference: draftQualityPreference.value,
       theme: draftTheme.value,
+      locale: draftLocale.value,
       useSaveFilePicker: draftUseSaveFilePicker.value,
     };
 
@@ -234,7 +303,9 @@ async function handleSaveSettingsClick() {
     });
 
     if (!rpc.ok) {
-      localError.value = rpc.error || "保存设置失败";
+      localError.value =
+        localizeExtensionError(rpc.error, displayLocale.value) ||
+        (isEn.value ? "Failed to save settings" : "保存设置失败");
       return;
     }
 
@@ -268,9 +339,18 @@ async function handleSaveSettingsClick() {
     });
 
     themePreviewActive = false;
+    localePreviewActive.value = false;
     applyExtensionTheme(rpc.data.settings.theme);
+    const effective = applyExtensionLocale(rpc.data.settings.locale);
+    emit("preview-locale", null);
     emit("saved", rpc.data.settings);
-    emit("notify", { message: "扩展偏好与凭据已保存", tone: "success" });
+    emit("notify", {
+      message:
+        effective === "en"
+          ? "Extension preferences & credentials saved"
+          : "扩展偏好与凭据已保存",
+      tone: "success",
+    });
     emit("close");
   } finally {
     savingSettings.value = false;
@@ -291,6 +371,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   restoreThemeIfPreviewed();
+  restoreLocaleIfPreviewed();
   if (typeof window !== "undefined") {
     window.removeEventListener("keydown", onKeydown);
   }
@@ -304,19 +385,21 @@ onUnmounted(() => {
       class="sp-drawer-mask"
       role="dialog"
       aria-modal="true"
-      aria-label="扩展设置与鉴权配置"
+      :aria-label="isEn ? 'Extension settings & credentials' : '扩展设置与鉴权配置'"
       @click.self="handleRequestClose"
     >
       <div class="sp-drawer-panel">
         <div class="sp-drawer-hd">
           <div class="sp-drawer-hd__left">
-            <span class="sp-drawer-hd__title">设置与专属鉴权</span>
-            <span class="sp-drawer-hd__sub">仅存于本机扩展隔离存储</span>
+            <span class="sp-drawer-hd__title">{{ isEn ? "Settings & Auth" : "设置与专属鉴权" }}</span>
+            <span class="sp-drawer-hd__sub">
+              {{ isEn ? "Stored locally in extension storage only" : "仅存于本机扩展隔离存储" }}
+            </span>
           </div>
           <button
             type="button"
             class="sp-drawer-close"
-            aria-label="关闭设置抽屉"
+            :aria-label="isEn ? 'Close settings' : '关闭设置抽屉'"
             @click="handleRequestClose"
           >
             ✕
@@ -328,7 +411,7 @@ onUnmounted(() => {
           <div class="sp-field">
             <div class="sp-field__label-row">
               <label class="sp-field__label" for="sp-api-url-input">
-                后端服务地址
+                {{ isEn ? "Backend API URL" : "后端服务地址" }}
               </label>
               <button
                 v-if="draftApiBaseUrl.trim() !== PROD_API_ORIGIN"
@@ -336,7 +419,7 @@ onUnmounted(() => {
                 class="sp-field__reset"
                 @click="draftApiBaseUrl = PROD_API_ORIGIN"
               >
-                恢复默认
+                {{ isEn ? "Reset default" : "恢复默认" }}
               </button>
             </div>
             <input
@@ -352,16 +435,24 @@ onUnmounted(() => {
               v-if="!urlValidation.ok"
               class="sp-field__hint sp-field__hint--err"
             >
-              {{ urlValidation.error }}
+              {{ localizeExtensionError(urlValidation.error, displayLocale) }}
             </span>
             <span
               v-else-if="urlValidation.isLoopback"
               class="sp-field__hint sp-field__hint--warn"
             >
-              本地回环模式：点击测试或保存时将按需请求 {{ urlValidation.origin }}/* 权限
+              {{
+                isEn
+                  ? `Loopback mode: permission for ${urlValidation.origin}/* will be requested on Test or Save`
+                  : `本地回环模式：点击测试或保存时将按需请求 ${urlValidation.origin}/* 权限`
+              }}
             </span>
             <span v-else class="sp-field__hint">
-              仅支持 HTTPS 公开域名或本机 http://127.0.0.1 / localhost
+              {{
+                isEn
+                  ? "Supports HTTPS public domains or local http://127.0.0.1 / localhost"
+                  : "仅支持 HTTPS 公开域名或本机 http://127.0.0.1 / localhost"
+              }}
             </span>
           </div>
 
@@ -369,7 +460,7 @@ onUnmounted(() => {
           <div class="sp-field">
             <div class="sp-field__label-row">
               <label class="sp-field__label" for="sp-bearer-input">
-                专属 Bearer Token
+                {{ isEn ? "Bearer Token" : "专属 Bearer Token" }}
               </label>
               <button
                 v-if="draftBearerToken.length > 0"
@@ -377,7 +468,7 @@ onUnmounted(() => {
                 class="sp-field__reset"
                 @click="handleClearTokenToAnonymous"
               >
-                清空切回匿名
+                {{ isEn ? "Clear (Anonymous)" : "清空切回匿名" }}
               </button>
             </div>
 
@@ -389,15 +480,19 @@ onUnmounted(() => {
                 spellcheck="false"
                 autocomplete="off"
                 class="sp-input sp-token-box__input"
-                placeholder="留空则为匿名模式（不发送 Authorization 头）"
+                :placeholder="
+                  isEn
+                    ? 'Leave blank for anonymous mode (no Authorization header)'
+                    : '留空则为匿名模式（不发送 Authorization 头）'
+                "
               />
               <button
                 type="button"
                 class="sp-token-box__eye"
-                :title="showToken ? '隐藏凭据' : '显示凭据'"
+                :title="showToken ? (isEn ? 'Hide token' : '隐藏凭据') : (isEn ? 'Show token' : '显示凭据')"
                 @click="showToken = !showToken"
               >
-                {{ showToken ? "隐藏" : "显示" }}
+                {{ showToken ? (isEn ? "Hide" : "隐藏") : (isEn ? "Show" : "显示") }}
               </button>
             </div>
 
@@ -408,10 +503,18 @@ onUnmounted(() => {
                 :disabled="testingConnection || !urlValidation.ok"
                 @click="handleTestConnectionClick"
               >
-                {{ testingConnection ? "检测中..." : "测试连通性" }}
+                {{
+                  testingConnection
+                    ? isEn ? "Testing…" : "检测中..."
+                    : isEn ? "Test connection" : "测试连通性"
+                }}
               </button>
               <span class="sp-field__hint">
-                {{ draftBearerToken.trim() ? "已填凭据（解锁高频缓存与直链）" : "当前匿名模式" }}
+                {{
+                  draftBearerToken.trim()
+                    ? isEn ? "Token set (higher quota & direct links)" : "已填凭据（解锁高频缓存与直链）"
+                    : isEn ? "Anonymous mode" : "当前匿名模式"
+                }}
               </span>
             </div>
 
@@ -426,13 +529,58 @@ onUnmounted(() => {
 
           <div class="sp-divider" />
 
-          <!-- Theme Appearance -->
+          <!-- Language / Locale -->
           <div class="sp-field">
-            <span class="sp-field__label">外观主题</span>
+            <span class="sp-field__label">{{ isEn ? "Language" : "界面语言" }}</span>
             <div
               class="sp-choice-grid sp-choice-grid--3"
               role="radiogroup"
-              aria-label="外观主题"
+              data-testid="settings-locale-radiogroup"
+              :aria-label="isEn ? 'Language' : '界面语言'"
+            >
+              <button
+                type="button"
+                role="radio"
+                data-locale-choice="auto"
+                :aria-checked="draftLocale === 'auto'"
+                class="sp-choice-btn"
+                :class="{ 'sp-choice-btn--on': draftLocale === 'auto' }"
+                @click="handleSelectLocale('auto')"
+              >
+                {{ isEn ? "Auto" : "跟随浏览器" }}
+              </button>
+              <button
+                type="button"
+                role="radio"
+                data-locale-choice="zh-CN"
+                :aria-checked="draftLocale === 'zh-CN'"
+                class="sp-choice-btn"
+                :class="{ 'sp-choice-btn--on': draftLocale === 'zh-CN' }"
+                @click="handleSelectLocale('zh-CN')"
+              >
+                中文
+              </button>
+              <button
+                type="button"
+                role="radio"
+                data-locale-choice="en"
+                :aria-checked="draftLocale === 'en'"
+                class="sp-choice-btn"
+                :class="{ 'sp-choice-btn--on': draftLocale === 'en' }"
+                @click="handleSelectLocale('en')"
+              >
+                English
+              </button>
+            </div>
+          </div>
+
+          <!-- Theme Appearance -->
+          <div class="sp-field">
+            <span class="sp-field__label">{{ isEn ? "Theme" : "外观主题" }}</span>
+            <div
+              class="sp-choice-grid sp-choice-grid--3"
+              role="radiogroup"
+              :aria-label="isEn ? 'Theme' : '外观主题'"
             >
               <button
                 type="button"
@@ -442,7 +590,7 @@ onUnmounted(() => {
                 :class="{ 'sp-choice-btn--on': draftTheme === 'system' }"
                 @click="handleSelectTheme('system')"
               >
-                跟随系统
+                {{ isEn ? "System" : "跟随系统" }}
               </button>
               <button
                 type="button"
@@ -452,7 +600,7 @@ onUnmounted(() => {
                 :class="{ 'sp-choice-btn--on': draftTheme === 'light' }"
                 @click="handleSelectTheme('light')"
               >
-                浅色
+                {{ isEn ? "Light" : "浅色" }}
               </button>
               <button
                 type="button"
@@ -462,7 +610,7 @@ onUnmounted(() => {
                 :class="{ 'sp-choice-btn--on': draftTheme === 'dark' }"
                 @click="handleSelectTheme('dark')"
               >
-                深色
+                {{ isEn ? "Dark" : "深色" }}
               </button>
             </div>
           </div>
@@ -470,7 +618,7 @@ onUnmounted(() => {
           <!-- Subfolder Prefix -->
           <div class="sp-field">
             <label class="sp-field__label" for="sp-prefix-input">
-              默认子目录前缀（可选）
+              {{ isEn ? "Default subfolder prefix (optional)" : "默认子目录前缀（可选）" }}
             </label>
             <input
               id="sp-prefix-input"
@@ -478,19 +626,25 @@ onUnmounted(() => {
               type="text"
               spellcheck="false"
               class="sp-input"
-              placeholder="例如 DokiTool（留空则直接存下载根目录）"
+              :placeholder="
+                isEn
+                  ? 'e.g. DokiTool (blank saves directly to Downloads)'
+                  : '例如 DokiTool（留空则直接存下载根目录）'
+              "
             />
             <span class="sp-field__hint sp-field__hint--mono" :title="livePathPreview">
-              预览：{{ livePathPreview }}
+              {{ isEn ? "Preview:" : "预览：" }} {{ livePathPreview }}
               <template v-if="draftSubfolderPrefix && !sanitizedPrefixPreview">
-                （非法路径字符已自动剥离）
+                {{ isEn ? "(unsafe path chars stripped)" : "（非法路径字符已自动剥离）" }}
               </template>
             </span>
           </div>
 
           <!-- Quality Preference -->
           <div class="sp-field">
-            <span class="sp-field__label">默认画质偏好（自动记忆预选）</span>
+            <span class="sp-field__label">
+              {{ isEn ? "Default quality preference" : "默认画质偏好（自动记忆预选）" }}
+            </span>
             <div class="sp-choice-grid sp-choice-grid--3">
               <button
                 type="button"
@@ -498,7 +652,7 @@ onUnmounted(() => {
                 :class="{ 'sp-choice-btn--on': draftQualityPreference === 'best' }"
                 @click="draftQualityPreference = 'best'"
               >
-                最高画质
+                {{ isEn ? "Best" : "最高画质" }}
               </button>
               <button
                 type="button"
@@ -506,7 +660,7 @@ onUnmounted(() => {
                 :class="{ 'sp-choice-btn--on': draftQualityPreference === '1080p' }"
                 @click="draftQualityPreference = '1080p'"
               >
-                1080p 优先
+                {{ isEn ? "1080p first" : "1080p 优先" }}
               </button>
               <button
                 type="button"
@@ -514,14 +668,16 @@ onUnmounted(() => {
                 :class="{ 'sp-choice-btn--on': draftQualityPreference === 'audio' }"
                 @click="draftQualityPreference = 'audio'"
               >
-                仅音频 M4A
+                {{ isEn ? "Audio M4A" : "仅音频 M4A" }}
               </button>
             </div>
           </div>
 
           <!-- Default Batch Save Mode -->
           <div class="sp-field">
-            <span class="sp-field__label">图集与多P默认保存方式</span>
+            <span class="sp-field__label">
+              {{ isEn ? "Default album & multi-part save mode" : "图集与多P默认保存方式" }}
+            </span>
             <div class="sp-choice-grid sp-choice-grid--2">
               <button
                 type="button"
@@ -529,7 +685,7 @@ onUnmounted(() => {
                 :class="{ 'sp-choice-btn--on': draftBatchSaveMode === 'subfolder' }"
                 @click="draftBatchSaveMode = 'subfolder'"
               >
-                子文件夹逐个保存
+                {{ isEn ? "Save to subfolder" : "子文件夹逐个保存" }}
               </button>
               <button
                 type="button"
@@ -537,7 +693,7 @@ onUnmounted(() => {
                 :class="{ 'sp-choice-btn--on': draftBatchSaveMode === 'zip' }"
                 @click="draftBatchSaveMode = 'zip'"
               >
-                打包 ZIP
+                {{ isEn ? "Pack as ZIP" : "打包 ZIP" }}
               </button>
             </div>
           </div>
@@ -545,9 +701,15 @@ onUnmounted(() => {
           <!-- Optional System Save-As Streaming Direct Write (Spec B.3 §4) -->
           <div class="sp-switch-row">
             <div class="sp-switch-row__info">
-              <span class="sp-field__label">下载时询问保存位置</span>
+              <span class="sp-field__label">
+                {{ isEn ? "Ask where to save each file" : "下载时询问保存位置" }}
+              </span>
               <span class="sp-field__hint">
-                单文件直下、无损合流与单 ZIP 打包保存时弹出系统“另存为”窗口自选保存目录（多文件逐个存子文件夹仍静默写入下载目录，避免连续弹窗）；同时可避免其他下载插件篡改文件名
+                {{
+                  isEn
+                    ? 'Show system "Save As" dialog for single direct files, lossless mux, and single ZIPs (multi-file subfolder saves stay silent). Also prevents other download extensions from rewriting filenames.'
+                    : "单文件直下、无损合流与单 ZIP 打包保存时弹出系统“另存为”窗口自选保存目录（多文件逐个存子文件夹仍静默写入下载目录，避免连续弹窗）；同时可避免其他下载插件篡改文件名"
+                }}
               </span>
             </div>
             <button
@@ -565,9 +727,15 @@ onUnmounted(() => {
 
           <!-- Privacy & Permission Boundary Disclosure (Q5A + G1) -->
           <div class="sp-field" data-testid="privacy-boundary-disclosure">
-            <span class="sp-field__label">权限与下载边界说明</span>
+            <span class="sp-field__label">
+              {{ isEn ? "Permissions & download boundaries" : "权限与下载边界说明" }}
+            </span>
             <span class="sp-field__hint">
-              非白名单长尾渐进直链会直接移交 Chrome 浏览器原生下载器（扩展不申请 &lt;all_urls&gt;、不代理请求、不读取响应体、不附加 Cookie）；B 站防盗链来源头仅针对扩展自身请求且严格收窄至 B 站 CDN 及海外 Akamai UPOS 节点（DNR 规则 1004 / 1006–1008），绝不干扰其他站点或正常网页访问。
+              {{
+                isEn
+                  ? "Non-allowlisted direct links are handed off directly to Chrome's native downloader (no <all_urls>, no proxy, no body inspection, no cookies). Bilibili Referer DNR rules (1004 / 1006–1008) apply strictly to extension-initiated requests on Bilibili CDN & Akamai UPOS nodes."
+                  : "非白名单长尾渐进直链会直接移交 Chrome 浏览器原生下载器（扩展不申请 <all_urls>、不代理请求、不读取响应体、不附加 Cookie）；B 站防盗链来源头仅针对扩展自身请求且严格收窄至 B 站 CDN 及海外 Akamai UPOS 节点（DNR 规则 1004 / 1006–1008），绝不干扰其他站点或正常网页访问。"
+              }}
             </span>
           </div>
 
@@ -582,7 +750,7 @@ onUnmounted(() => {
             class="sp-btn sp-btn--ghost"
             @click="handleRequestClose"
           >
-            取消
+            {{ isEn ? "Cancel" : "取消" }}
           </button>
           <button
             type="button"
@@ -590,7 +758,11 @@ onUnmounted(() => {
             :disabled="savingSettings || !urlValidation.ok"
             @click="handleSaveSettingsClick"
           >
-            {{ savingSettings ? "保存中..." : "保存设置" }}
+            {{
+              savingSettings
+                ? isEn ? "Saving…" : "保存中..."
+                : isEn ? "Save" : "保存设置"
+            }}
           </button>
         </div>
       </div>

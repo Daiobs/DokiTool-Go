@@ -887,6 +887,7 @@ test("storage & protocol: token isolation, autoFollowTab transition, LRU 200 cap
     autoFollowTab: false,
     useSaveFilePicker: false,
     theme: "system",
+    locale: "auto",
   });
   const anonHeaders = storage.buildApiAuthHeaders(initial, {
     Accept: "application/json",
