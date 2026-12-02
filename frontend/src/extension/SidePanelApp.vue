@@ -642,13 +642,26 @@ async function handlePendingIntent(intent: PendingPanelIntent | null) {
 }
 
 let snapshotConfirmedEmptyIntent = false;
+let localeUpdateSeq = 0;
+let inFlightLocaleSeq: number | null = null;
+let queuedLocaleTarget: ExtensionLocaleMode | null = null;
+let lastCommittedLocale: ExtensionLocaleMode = settings.value.locale;
+let lastCommittedLocaleSeq = 0;
 
 function applySnapshot(snapshot: ExtensionStateSnapshot) {
   const prevToken = settings.value.bearerToken.trim();
   const prevUrl = settings.value.apiBaseUrl.trim();
-  settings.value = { ...snapshot.settings };
+  lastCommittedLocale = snapshot.settings.locale;
+  if (inFlightLocaleSeq !== null) {
+    settings.value = {
+      ...snapshot.settings,
+      locale: settings.value.locale,
+    };
+  } else {
+    settings.value = { ...snapshot.settings };
+    applyExtensionLocale(snapshot.settings.locale);
+  }
   applyExtensionTheme(snapshot.settings.theme);
-  applyExtensionLocale(snapshot.settings.locale);
   tasks.value = [...snapshot.tasks];
   savedWorkFingerprints.value = [...snapshot.savedWorkFingerprints];
   if (snapshot.connection !== undefined) {
@@ -753,34 +766,85 @@ async function handleCycleThemeHeader() {
   }
 }
 
+async function flushLocaleToggleQueue(
+  initialTarget: ExtensionLocaleMode,
+  initialSeq: number,
+) {
+  let targetLocale = initialTarget;
+  let targetSeq = initialSeq;
+  while (true) {
+    const rpc = await sendSidePanelRequest({
+      type: "UPDATE_SETTINGS",
+      patch: { locale: targetLocale },
+    });
+    if (rpc.ok && targetSeq >= lastCommittedLocaleSeq) {
+      lastCommittedLocaleSeq = targetSeq;
+      lastCommittedLocale = rpc.data.settings.locale;
+    }
+
+    // Superseded by a Settings drawer save: abort silently without touching UI
+    if (inFlightLocaleSeq === null) {
+      return;
+    }
+
+    // Another rapid click arrived while this RPC was in flight: coalesce and send latest
+    if (queuedLocaleTarget !== null) {
+      targetLocale = queuedLocaleTarget;
+      targetSeq = localeUpdateSeq;
+      queuedLocaleTarget = null;
+      continue;
+    }
+
+    // Superseded by an out-of-band update
+    if (targetSeq !== localeUpdateSeq) {
+      return;
+    }
+
+    inFlightLocaleSeq = null;
+    if (rpc.ok) {
+      settings.value = { ...rpc.data.settings };
+      applyExtensionLocale(rpc.data.settings.locale);
+    } else {
+      settings.value = { ...settings.value, locale: lastCommittedLocale };
+      applyExtensionLocale(lastCommittedLocale);
+      showToast(
+        localizeExtensionError(rpc.error, effectiveLocale.value) ||
+          (isEn.value ? "Failed to switch language" : "切换语言失败"),
+        "error",
+      );
+    }
+    return;
+  }
+}
+
 async function handleToggleLocaleHeader() {
-  const prevLocale = settings.value.locale;
   const nextLocale: ExtensionLocaleMode =
     effectiveLocale.value === "en" ? "zh-CN" : "en";
+  const mySeq = ++localeUpdateSeq;
   previewLocale.value = null;
+  if (inFlightLocaleSeq === null) {
+    lastCommittedLocale = settings.value.locale;
+  }
   settings.value = { ...settings.value, locale: nextLocale };
   applyExtensionLocale(nextLocale);
-  const rpc = await sendSidePanelRequest({
-    type: "UPDATE_SETTINGS",
-    patch: { locale: nextLocale },
-  });
-  if (rpc.ok) {
-    settings.value = { ...rpc.data.settings };
-    applyExtensionLocale(rpc.data.settings.locale);
-  } else {
-    settings.value = { ...settings.value, locale: prevLocale };
-    applyExtensionLocale(prevLocale);
-    showToast(
-      localizeExtensionError(rpc.error, effectiveLocale.value) ||
-        (isEn.value ? "Failed to switch language" : "切换语言失败"),
-      "error",
-    );
+
+  if (inFlightLocaleSeq !== null) {
+    queuedLocaleTarget = nextLocale;
+    return;
   }
+
+  inFlightLocaleSeq = mySeq;
+  await flushLocaleToggleQueue(nextLocale, mySeq);
 }
 
 function handleSettingsSaved(nextSettings: ExtensionSettings) {
   const prevToken = settings.value.bearerToken.trim();
   const prevUrl = settings.value.apiBaseUrl.trim();
+  localeUpdateSeq += 1;
+  inFlightLocaleSeq = null;
+  queuedLocaleTarget = null;
+  lastCommittedLocaleSeq = localeUpdateSeq;
+  lastCommittedLocale = nextSettings.locale;
   previewLocale.value = null;
   settings.value = { ...nextSettings };
   applyExtensionTheme(nextSettings.theme);

@@ -719,6 +719,146 @@ test("SidePanelApp live switches ZH <-> EN via header toggle, persists UPDATE_SE
   }
 });
 
+test("SidePanelApp rapid header locale toggles coalesce safely without flicker, stale-snapshot overwrite, or stale-error rollback", async () => {
+  const origChrome = globalThis.chrome;
+  const origDoc = globalThis.document;
+  const origLs = globalThis.localStorage;
+  const lsStore = new Map();
+  const fakeDoc = { documentElement: { lang: "zh-CN" }, title: "" };
+  const fakeLs = {
+    getItem: (k) => (lsStore.has(k) ? lsStore.get(k) : null),
+    setItem: (k, v) => lsStore.set(k, String(v)),
+  };
+
+  let currentSettings = {
+    ...storage.DEFAULT_EXTENSION_SETTINGS,
+    locale: "en",
+  };
+  let portListener = null;
+  const pendingUpdates = [];
+
+  globalThis.document = fakeDoc;
+  globalThis.localStorage = fakeLs;
+  globalThis.chrome = {
+    runtime: {
+      sendMessage(req, cb) {
+        if (req.type === "GET_INITIAL_STATE") {
+          cb({
+            ok: true,
+            data: {
+              settings: { ...currentSettings },
+              connection: null,
+              tabSync: null,
+              tasks: [],
+              savedWorkFingerprints: [],
+              pendingIntent: null,
+            },
+          });
+          return;
+        }
+        if (req.type === "UPDATE_SETTINGS") {
+          pendingUpdates.push({ patch: { ...req.patch }, resolve: cb });
+          return;
+        }
+        cb({ ok: true, data: {} });
+      },
+      connect() {
+        return {
+          onMessage: {
+            addListener(fn) {
+              portListener = fn;
+            },
+            removeListener() {},
+          },
+          onDisconnect: { addListener() {}, removeListener() {} },
+          disconnect() {},
+        };
+      },
+      onMessage: { addListener() {}, removeListener() {} },
+    },
+  };
+
+  const tree = mountSfcTree(SidePanelApp, {});
+  try {
+    await tree.flush();
+    await new Promise((r) => setTimeout(r, 10));
+    await tree.flush();
+    assert.equal(fakeDoc.documentElement.lang, "en");
+
+    const localeBtn = tree.findAll(
+      (n) => n.props?.["data-testid"] === "header-locale-btn",
+    )[0];
+
+    // Rapid double click: EN -> ZH -> EN while first UPDATE_SETTINGS is still pending
+    await tree.fire(localeBtn, "onClick");
+    assert.equal(fakeDoc.documentElement.lang, "zh-CN");
+    assert.equal(pendingUpdates.length, 1);
+    assert.equal(pendingUpdates[0].patch.locale, "zh-CN");
+
+    await tree.fire(localeBtn, "onClick");
+    assert.equal(fakeDoc.documentElement.lang, "en");
+    // Serialized coalescing: second click queues instead of racing concurrently
+    assert.equal(pendingUpdates.length, 1);
+
+    // Stale STATE_SNAPSHOT broadcast from first write arrives mid-flight -> MUST NOT revert UI to zh-CN
+    portListener?.({
+      type: "STATE_SNAPSHOT",
+      snapshot: {
+        settings: { ...currentSettings, locale: "zh-CN" },
+        connection: null,
+        tabSync: null,
+        tasks: [],
+        savedWorkFingerprints: [],
+        pendingIntent: null,
+      },
+    });
+    await tree.flush();
+    assert.equal(fakeDoc.documentElement.lang, "en");
+    assert.equal(visibleTextOf(localeBtn).trim(), "中");
+
+    // First RPC fails out-of-band while newer "en" click is queued -> no rollback, immediately dispatches "en"
+    pendingUpdates.shift().resolve({
+      ok: false,
+      error: "后台服务通信中断，请重试",
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    await tree.flush();
+    assert.equal(fakeDoc.documentElement.lang, "en");
+    assert.equal(pendingUpdates.length, 1);
+    assert.equal(pendingUpdates[0].patch.locale, "en");
+
+    // Second RPC succeeds -> settles cleanly on "en" with zero error toast
+    currentSettings = { ...currentSettings, locale: "en" };
+    pendingUpdates.shift().resolve({
+      ok: true,
+      data: { settings: { ...currentSettings } },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    await tree.flush();
+    assert.equal(fakeDoc.documentElement.lang, "en");
+    assert.equal(visibleTextOf(localeBtn).trim(), "中");
+    assert.doesNotMatch(visibleTextOf(tree.root), /Lost connection/);
+
+    // Now test failure of the final toggle: EN -> ZH fails -> rolls back to committed "en"
+    await tree.fire(localeBtn, "onClick");
+    assert.equal(fakeDoc.documentElement.lang, "zh-CN");
+    assert.equal(pendingUpdates.length, 1);
+    pendingUpdates.shift().resolve({
+      ok: false,
+      error: "后台服务通信中断，请重试",
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    await tree.flush();
+    assert.equal(fakeDoc.documentElement.lang, "en");
+    assert.equal(visibleTextOf(localeBtn).trim(), "中");
+  } finally {
+    tree.unmount();
+    globalThis.chrome = origChrome;
+    globalThis.document = origDoc;
+    globalThis.localStorage = origLs;
+  }
+});
+
 test("SidePanel i18n architectural guard: i18n.ts is host-pure and zero new permissions added to extension manifest template", async () => {
   const ts = (await import("typescript")).default;
   const i18nSrc = readFileSync(
