@@ -4,6 +4,21 @@ All notable user-facing and operational changes to **DokiTool** are documented i
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) starting from the unified `v0.1.0` formal release baseline. Pre-`0.1.0` migration and engineering history is archived in [docs/HISTORY.md](docs/HISTORY.md).
 
+## [0.1.3] - 2026-12-02
+
+Unified `0.1.3` user-experience, performance, bilingual i18n, and download-engine release across the Go backend, Web SPA (`dokitool-web`), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
+
+### Highlights
+- **Web Performance, UX & Complete Bilingual Polish (`#121`, `#123`, `#124`, `#125`)**:
+  - Reduced Web initial JS transfer from `97.3 KB` to **`78.8 KB` gzip** (`-18.9%`, well under the `80 KB` / `100 KB` budget) by lazily loading parse error guidance/i18n and splitting non-home icons out of the initial static bundle (`#125`).
+  - Added Web `DownloadCard` honest remaining-time ETA (strictly gated on verified exact totals and active `downloading` phase, failing closed for legacy extensions omitting `totalIsExact`), batch **"Cancel all / 全部取消"** alongside **"Retry failed (N)"**, Web **"Open folder"** via extension bridge, and closed all remaining Web English i18n leaks including bidirectional `ZH ↔ EN` parse error switching (`#121`, `#124`, `#125`).
+  - Fixed Vue scoped `:global(.dark)` truncation, opaque root scrollbar flicker, and theme/locale header drift with automated CSS/DOM regression guards (`#123`).
+- **Chrome MV3 Extension SidePanel i18n, Muxing & Queue Controls (`#121`, `#122`, `#123`, `#124`, `#126`)**:
+  - Added full SidePanel bilingual support (`auto` / `zh-CN` / `en`) with header `中 / EN` toggle (serialized latest-wins coalescing against rapid-click races), Settings 3-way language selector with live preview & cancel rollback, pure dynamic task-status/error/ETA translation preserving unknown upstream diagnostics verbatim, `0 B` Web bundle impact, and verified `320px`/`360px` zero-overflow narrow-panel layout (`#126`).
+  - Added YouTube adaptive two-phase OPFS lossless muxing with automatic `< 2.2×` low-quota `1×` fallback and AV1 MP4 `moov/av1C` `configOBUs` sealing for macOS QuickTime/Finder/iOS compatibility (`#123`), DASH progress/quota fixes, streaming ZIP & optional Save-As (`showSaveFilePicker`), adaptive CDN routing (`#121`), quality variant folding with Mbps & honest preview-vs-download badges (`#122`), and atomic `CANCEL_ALL_ACTIVE_TASKS` / zero-flash theme persistence (`#124`).
+- **Agent CLI & Stdio MCP (`#122`, `#123`, `#124`)**:
+  - Hardened `media_bundle` atomic writes & cleanup (`#122`), added MCP `prepare_media_bundle` tool & multimodal bundle improvements (`#123`, `#124`).
+
 ## [0.1.2] - 2026-12-02
 
 Unified `0.1.2` feature, reliability, and verification release across the Go backend, Web SPA (`dokitool-web`), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).

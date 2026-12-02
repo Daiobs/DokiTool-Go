@@ -7,7 +7,7 @@
 <p align="center">
   <a href="#-5-分钟快速上手"><img src="https://img.shields.io/badge/Quick_Start-5_min-4f46e5?style=for-the-badge" alt="Quick Start" /></a>
   <a href="https://snap.dokitool.com"><img src="https://img.shields.io/badge/Live_Demo-snap.dokitool.com-0ea5e9?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Live Demo" /></a>
-  <a href="docs/EXTENSION.md"><img src="https://img.shields.io/badge/Chrome_MV3-v0.1.2-10b981?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Chrome MV3 v0.1.2" /></a>
+  <a href="docs/EXTENSION.md"><img src="https://img.shields.io/badge/Chrome_MV3-v0.1.3-10b981?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Chrome MV3 v0.1.3" /></a>
   <a href="tools/dokitool-agent/README.md"><img src="https://img.shields.io/badge/Agent_CLI_%26_MCP-Stdlib_Only-8b5cf6?style=for-the-badge&logo=python&logoColor=white" alt="Agent CLI and MCP" /></a>
   <a href="docs/openapi.json"><img src="https://img.shields.io/badge/OpenAPI-3.1.0-0284c7?style=for-the-badge&logo=openapiinitiative&logoColor=white" alt="OpenAPI 3.1.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-64748b?style=for-the-badge" alt="MIT License" /></a>
@@ -26,7 +26,7 @@
 > **🌐 纯 Web 零安装**：访问 [**snap.dokitool.com**](https://snap.dokitool.com)，粘贴分享链接即可解析并由浏览器无 Cookie 直连上游 CDN 流式保存（基于统一媒体契约 `schema_version=1.0`）。
 
 > [!IMPORTANT]
-> **🧩 [Chrome MV3 侧边栏原生扩展 `v0.1.2`](docs/EXTENSION.md)**：免油猴直接支持 **YouTube 4K60** 与 **B 站免登录 1080P DASH** 本地 `Mediabunny` 无损合流、**TikTok 零 Cookie 协同解析**（视频 / Photo Mode 图文 / 短链，DNR `1010/1011` + `POST /api/tiktok/finalize`）、TikTok / 微博防盗链视频零中转直下、纯客户端 VTT/SRT 双语字幕导出、后台多 P 流式队列、运行态 `/helper/extension-version.json` 自动同步检测与宿主级可选回环授权 + 应用层单端口精确源站隔离。
+> **🧩 [Chrome MV3 侧边栏原生扩展 `v0.1.3`](docs/EXTENSION.md)**：免油猴直接支持 **YouTube 4K60** 与 **B 站免登录 1080P DASH** 本地 `Mediabunny` 无损合流、**TikTok 零 Cookie 协同解析**（视频 / Photo Mode 图文 / 短链，DNR `1010/1011` + `POST /api/tiktok/finalize`）、TikTok / 微博防盗链视频零中转直下、纯客户端 VTT/SRT 双语字幕导出、后台多 P 流式队列、运行态 `/helper/extension-version.json` 自动同步检测与宿主级可选回环授权 + 应用层单端口精确源站隔离。
 
 > [!NOTE]
 > **🤖 [零依赖 Agent CLI & Stdio MCP Server](tools/dokitool-agent/README.md)**：仅需 Python 3.9+ 标准库（零第三方 `pip` 依赖，支持 PEP 517 独立打包安装），自带 [`SKILL.md`](tools/dokitool-agent/SKILL.md)，默认 **100% 只读** 接入 Claude Desktop / Cursor / Codex，提供高密度去噪摘要（`inspect`）、时间窗口/锚点字幕切片、受控批量分诊（`triage`）、公网托管 Token 守门、逐跳公网 IP pinning 与默认不覆盖落盘（no-clobber）。
@@ -36,7 +36,7 @@
 ## ✨ 核心亮点
 
 - **🌐 16 个核心平台 + 1000+ Tier-2 长尾站点**：主目录覆盖抖音、快手、B 站、小红书、今日头条、微博、皮皮虾、皮皮搞笑、最右、Pinterest、TikTok、X、YouTube、Instagram、Facebook、Tumblr；可选开启 `DOKITOOL_YTDLP_GENERIC_ENABLED` 后，未命中核心目录的合法公网链接自动走受控具名提取器隔离池（严禁盲抓 `generic`）。
-- **🎬 免油猴 4K60、B 站 1080P 统一两阶段 OPFS 无损合流 & TikTok 协同解析**：Chrome MV3 扩展 `v0.1.2` 采用 `sidePanel` + `background` + `offscreen` 架构，YouTube（`MP4`/`WebM`）与 B 站 DASH 共用两阶段 OPFS + `Mediabunny 1.65.2` 无损合流内核（低磁盘配额 `< 2.2×` 时 YouTube 自动无缝降级为 `1×` 大缓存拉取模式，零重复下载），侧边栏展示进度百分比、诚实剩余时间（ETA）与一键重试全部失败项，并支持 TikTok 零 Cookie 扩展协同解析（`tiktok_parse`），关闭侧边栏不断流，无需安装 Tampermonkey。
+- **🎬 免油猴 4K60、B 站 1080P 统一两阶段 OPFS 无损合流 & TikTok 协同解析**：Chrome MV3 扩展 `v0.1.3` 采用 `sidePanel` + `background` + `offscreen` 架构，YouTube（`MP4`/`WebM`）与 B 站 DASH 共用两阶段 OPFS + `Mediabunny 1.65.2` 无损合流内核（低磁盘配额 `< 2.2×` 时 YouTube 自动无缝降级为 `1×` 大缓存拉取模式，零重复下载），侧边栏展示进度百分比、诚实剩余时间（ETA）与一键重试全部失败项，并支持 TikTok 零 Cookie 扩展协同解析（`tiktok_parse`），关闭侧边栏不断流，无需安装 Tampermonkey。
 - **💬 纯客户端 VTT / SRT / 双语字幕导出**：侧边栏支持单轨 VTT/SRT 转换与双语主副字幕时间轴合并，Agent CLI/MCP 支持多语种轨道筛选导出与 VTT/SRT/`json3` 转换，零服务端字幕代理。
 - **🚀 日本主解析 + 上海国内线路补充**：主后端与上海 `shanghai-resolver` 节点通过出站 `pull` 长轮询（`v2` 协议）协同补充抖音国内 `*.douyinvod.com` 4K 原画及可选 B 站国内线路，前端自动对多条线路并发 Range 测速择优。
 - **📊 `/monitor` 只读运维大盘 + `SIGHUP` 热配置**：原生 SVG + CSS 宽屏监控大盘覆盖 9 大只读观测区块，令牌仅驻留页面内存或单标签页 `sessionStorage`；支持 `SIGHUP` 原地无损热重载多 Key 注册表与分舱/熔断策略。
@@ -46,7 +46,7 @@
 
 ## 🎯 三端能力矩阵
 
-| 能力维度 | 🌐 纯 Web SPA（零安装） | 🧩 Chrome MV3 扩展（`v0.1.2`） | 🤖 Agent CLI & Stdio MCP（`v0.1.2`） |
+| 能力维度 | 🌐 纯 Web SPA（零安装） | 🧩 Chrome MV3 扩展（`v0.1.3`） | 🤖 Agent CLI & Stdio MCP（`v0.1.3`） |
 | --- | --- | --- | --- |
 | **安装与依赖** | 打开网页即用 | 解压加载 `dokitool-chrome-extension.zip`（Chrome/Edge 116+） | Python 3.9+ 标准库（零第三方 `pip` 依赖） |
 | **16 核心平台 + 长尾站点** | 支持（16 核心 + 服务端开启时支持长尾） | 支持（标签页自动跟随严格限 16 核心，主动输入/右键支持长尾） | 支持（受 Key `platforms` 白名单与预算控制） |
@@ -65,7 +65,7 @@
 flowchart LR
     subgraph Clients["客户端（零 Cookie 直连媒体 CDN）"]
         Web["Web SPA (Vue 3 + SW)"]
-        Ext["Chrome MV3 扩展 v0.1.2\n(sidePanel + offscreen OPFS)"]
+        Ext["Chrome MV3 扩展 v0.1.3\n(sidePanel + offscreen OPFS)"]
         Agent["Agent CLI & Stdio MCP\n(Python 3.9+ stdlib)"]
     end
 
@@ -105,7 +105,7 @@ flowchart LR
 
 直接打开 [**https://snap.dokitool.com**](https://snap.dokitool.com)，粘贴任意支持平台的分享口令或链接即可预览画质、切换线路并流式保存到本地。
 
-### 2️⃣ 安装 Chrome MV3 扩展 `v0.1.2`（推荐桌面用户）
+### 2️⃣ 安装 Chrome MV3 扩展 `v0.1.3`（推荐桌面用户）
 
 1. 下载官方预构建包：[`https://snap.dokitool.com/helper/dokitool-chrome-extension.zip`](https://snap.dokitool.com/helper/dokitool-chrome-extension.zip)（根目录直出 `manifest.json`，也可在站点顶部「Chrome 扩展」弹窗下载）；
 2. 解压至本地目录，在 Chrome 打开 `chrome://extensions/` 并开启右上角 **「开发者模式」**；
@@ -169,7 +169,7 @@ make build  # 本地构建：注入 Commit SHA 的 Go 双二进制 + 前端静�
 | Pinterest（`pinterest`） | 视频 / 图片 | `pinterest.com` / 区域子域 `/pin/<id>`、`pin.it/<code>` | 原生 Go 零 Cookie 解析，支持静图、MP4 视频与 Story Pin 图集；`*.pinimg.com` 无 CORS 时有扩展自动直下、无扩展支持新标签页保存 |
 | TikTok（`tiktok`） | 视频 / 图片 | `tiktok.com`（`/@user/video/<id>`、`/@user/photo/<id>`、`/share/`、`m.tiktok.com`）、`vm`/`vt.tiktok.com` | **Chrome 扩展 `v0.1.0+` 零 Cookie 协同解析（`tiktok_parse` → `POST /api/tiktok/finalize`）**，并保留服务端原生 `GET /api/parse`；图文与配乐纯 Web 直下，防盗链视频（`browser_fetch: "blocked"`）由扩展 DNR Rule `1009` 零中转直下 |
 | X（`x`） | 视频 / 图片 | `x.com`、`twitter.com`（状态页、`/photo/<N>`、`/video/<N>`）、`t.co`（受控单跳） | 纯文字推文返回 `NO_MEDIA`；受限推文（`TweetTombstone`）需启用 `-x-tombstone-fallback=fxtwitter` |
-| YouTube（`youtube`） | 视频 / 字幕 | `youtube.com`（`www.`、`m.`、`music.` 的 `/watch`、`/shorts/`、`/live/`、`/embed/`）、`youtu.be` | **使用 Chrome MV3 官方扩展 `v0.1.2` 本地解析、4K60 无损合流与双语字幕导出**（独立油猴脚本已归档至 `archive/youtube-userscript-final`） |
+| YouTube（`youtube`） | 视频 / 字幕 | `youtube.com`（`www.`、`m.`、`music.` 的 `/watch`、`/shorts/`、`/live/`、`/embed/`）、`youtu.be` | **使用 Chrome MV3 官方扩展 `v0.1.3` 本地解析、4K60 无损合流与双语字幕导出**（独立油猴脚本已归档至 `archive/youtube-userscript-final`） |
 | Instagram（`instagram`） | 视频 / 图片 | `instagram.com`（`www.`、`m.`）、`instagr.am`（`/p/`、`/reel/`、`/reels/`、`/tv/`） | 不支持 Stories（`/stories/`）及私密/需登录帖（返回 `UPSTREAM_BLOCKED`） |
 | Facebook（`facebook`） | 视频 | `facebook.com`、`www.`、`m.`、`fb.watch` | `fb.watch` 短链需登录展开，接口提示先在浏览器打开并复制完整链接；受限视频返回 `UPSTREAM_BLOCKED` |
 | Tumblr（`tumblr`） | 视频 | `tumblr.com`、`www.tumblr.com`、`*.tumblr.com` | 仅支持公开视频帖（单帖最多提取 4 个视频条目） |
@@ -252,7 +252,7 @@ make build  # 本地构建：注入 Commit SHA 的 Go 双二进制 + 前端静�
 | --- | --- |
 | [docs/API.md](docs/API.md) · [docs/openapi.json](docs/openapi.json) | 统一媒体 v1（`schema_version=1.0`）接口契约、错误码、YouTube 助手接口与 OpenAPI `3.1.0` 规范 |
 | [docs/PLATFORM-ARCHITECTURE.md](docs/PLATFORM-ARCHITECTURE.md) | 多平台能力分级、执行路由六维模型、三层观测体系与新平台准入能力卡规范 |
-| [docs/EXTENSION.md](docs/EXTENSION.md) | Chrome MV3 原生侧边栏扩展 `v0.1.2` 安装、源码构建、凭据配置与安全边界 |
+| [docs/EXTENSION.md](docs/EXTENSION.md) | Chrome MV3 原生侧边栏扩展 `v0.1.3` 安装、源码构建、凭据配置与安全边界 |
 | [tools/dokitool-agent/README.md](tools/dokitool-agent/README.md) · [SKILL.md](tools/dokitool-agent/SKILL.md) | 零依赖 Python Agent CLI 与默认只读 Stdio MCP Server 使用与集成规范 |
 | [docs/AGENT-API.md](docs/AGENT-API.md) · [docs/AGENT-BATCH-DOWNLOAD.md](docs/AGENT-BATCH-DOWNLOAD.md) | 个人 Agent 通道鉴权、多角色配额、批量直连下载流水线与断点续传实践 |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | `dokitool` 与 `shanghai-resolver` 启动参数、环境变量、多 Key 与 `SIGHUP` 热配置全量参考 |
