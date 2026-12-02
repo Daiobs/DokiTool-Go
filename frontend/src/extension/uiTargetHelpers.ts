@@ -81,12 +81,21 @@ import {
 } from "./protocol";
 import {
   DEFAULT_EXTENSION_SETTINGS,
+  normalizeExtensionLocaleMode,
   normalizeExtensionThemeMode,
 } from "./storage";
+import {
+  localizeExtensionPlatformLabel,
+  normalizeEffectiveExtensionLocale,
+  resolveEffectiveExtensionLocale,
+  type EffectiveExtensionLocale,
+  type ExtensionLocaleMode,
+} from "./i18n";
 import { PLATFORM_DOMAIN_SPECS } from "./urlMatcher";
 
 export const PORT_RECONNECT_DELAY_MS = 250;
 export const EXTENSION_THEME_CACHE_KEY = "dokitool_ext_theme_v1" as const;
+export const EXTENSION_LOCALE_CACHE_KEY = "dokitool_ext_locale_v1" as const;
 
 export type LivePhotoSaveFilter = "both" | "motion" | "video" | "image";
 export type MediaLayoutKind = "single" | "album" | "multi_video" | "mixed";
@@ -252,6 +261,106 @@ export function getNextExtensionTheme(
   if (normalized === "system") return "light";
   if (normalized === "light") return "dark";
   return "system";
+}
+
+// ============================================================================
+// SidePanel Locale Sync Helpers (Zero-Flash Boot + Authoritative Storage Sync)
+// ============================================================================
+
+export function detectExtensionBrowserLanguage(
+  explicitBrowserLang?: string,
+): string {
+  if (typeof explicitBrowserLang === "string" && explicitBrowserLang.trim()) {
+    return explicitBrowserLang.trim();
+  }
+  if (
+    typeof window !== "undefined" &&
+    typeof window.navigator?.language === "string" &&
+    window.navigator.language.trim()
+  ) {
+    return window.navigator.language.trim();
+  }
+  const g = globalThis as unknown as {
+    chrome?: { i18n?: { getUILanguage?: () => string } };
+  };
+  const uiLang = g.chrome?.i18n?.getUILanguage?.();
+  if (typeof uiLang === "string" && uiLang.trim()) {
+    return uiLang.trim();
+  }
+  return "zh-CN";
+}
+
+export function readCachedExtensionLocale(): ExtensionLocaleMode {
+  try {
+    if (typeof localStorage !== "undefined") {
+      return normalizeExtensionLocaleMode(
+        localStorage.getItem(EXTENSION_LOCALE_CACHE_KEY),
+      );
+    }
+  } catch {
+    // Ignore storage access restrictions
+  }
+  return "auto";
+}
+
+export function resolveExtensionLocaleFromPreference(
+  mode: ExtensionLocaleMode | unknown,
+  explicitBrowserLang?: string,
+): EffectiveExtensionLocale {
+  return resolveEffectiveExtensionLocale(
+    normalizeExtensionLocaleMode(mode),
+    detectExtensionBrowserLanguage(explicitBrowserLang),
+  );
+}
+
+export function applyExtensionLocale(
+  mode: ExtensionLocaleMode | unknown,
+  options?: {
+    persistCache?: boolean;
+    rootElement?: HTMLElement | null;
+    browserLanguage?: string;
+  },
+): EffectiveExtensionLocale {
+  const normalized = normalizeExtensionLocaleMode(mode);
+  const effective = resolveExtensionLocaleFromPreference(
+    normalized,
+    options?.browserLanguage,
+  );
+  const root =
+    options?.rootElement !== undefined
+      ? options.rootElement
+      : typeof document !== "undefined"
+        ? document.documentElement
+        : null;
+  if (root) {
+    root.lang = effective;
+  }
+  if (typeof document !== "undefined" && options?.rootElement === undefined) {
+    document.title =
+      effective === "en"
+        ? "DokiTool Media Downloader"
+        : "DokiTool 素材下载助手";
+  }
+  if (options?.persistCache !== false) {
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(EXTENSION_LOCALE_CACHE_KEY, normalized);
+      }
+    } catch {
+      // Ignore storage access restrictions
+    }
+  }
+  return effective;
+}
+
+export function applyCachedExtensionLocale(
+  rootElement?: HTMLElement | null,
+): EffectiveExtensionLocale {
+  const cached = readCachedExtensionLocale();
+  return applyExtensionLocale(cached, {
+    persistCache: false,
+    rootElement,
+  });
 }
 
 // ============================================================================
@@ -730,12 +839,20 @@ const LONG_TAIL_PLATFORM_LABELS: Readonly<Record<string, string>> = {
   unknown: "未知平台",
 };
 
-export function formatPlatformDisplayName(platform?: string): string {
-  if (!platform || !platform.trim()) return "未知平台";
+export function formatPlatformDisplayName(
+  platform?: string,
+  locale?: EffectiveExtensionLocale,
+): string {
+  const isEn = normalizeEffectiveExtensionLocale(locale) === "en";
+  if (!platform || !platform.trim()) return isEn ? "Unknown" : "未知平台";
   const trimmed = platform.trim();
   const key = trimmed.toLowerCase();
+  if (isEn) {
+    const enDirect = localizeExtensionPlatformLabel(key, "en");
+    if (enDirect && enDirect.toLowerCase() !== key) return enDirect;
+  }
   const mapped = PLATFORM_LABEL_MAP.get(key) ?? LONG_TAIL_PLATFORM_LABELS[key];
-  if (mapped) return mapped;
+  if (mapped) return isEn ? localizeExtensionPlatformLabel(mapped, "en") : mapped;
   if (trimmed.includes(".")) return key;
   if (/^[a-z0-9_-]+$/.test(trimmed)) {
     return trimmed
@@ -1000,11 +1117,16 @@ function estimateDashMuxByteTotals(
   };
 }
 
-function formatApproxSizeLabel(bytes: number): string {
+function formatApproxSizeLabel(
+  bytes: number,
+  locale: EffectiveExtensionLocale = "zh-CN",
+): string {
   if (!Number.isSafeInteger(bytes) || bytes <= 0) {
-    return formatMediaSize(0, "zh-CN");
+    return formatMediaSize(0, locale);
   }
-  return `约 ${formatMediaSize(bytes, "zh-CN")}`;
+  return locale === "en"
+    ? `~${formatMediaSize(bytes, "en")}`
+    : `约 ${formatMediaSize(bytes, "zh-CN")}`;
 }
 
 function inferVideoExtFromUrl(
@@ -1371,9 +1493,15 @@ export function buildSidePanelQualityOptions(
   media: UnifiedMedia,
   item: MediaItem | null | undefined,
   rawApiOrigin: string,
-  options?: { now?: number; extraAllowedOrigins?: string[] },
+  options?: {
+    now?: number;
+    extraAllowedOrigins?: string[];
+    locale?: EffectiveExtensionLocale;
+  },
 ): SidePanelQualityOption[] {
   if (!item || !readyItem(item)) return [];
+  const loc = normalizeEffectiveExtensionLocale(options?.locale);
+  const isEn = loc === "en";
   const resolvedApiOrigin = resolveSafeApiOrigin(rawApiOrigin);
   const defaultExtraOrigins = buildExtraAllowedOrigins(resolvedApiOrigin) ?? [];
   const mergedExtraOrigins = Array.from(
@@ -1648,7 +1776,7 @@ export function buildSidePanelQualityOptions(
       dashMux,
     });
 
-    const rawLabel = variantLabel(variant, "zh-CN");
+    const rawLabel = variantLabel(variant, loc);
     const titleLabel =
       muxPair || isSplitDashMux
         ? stripSilentOnlyNotice(rawLabel) || rawLabel
@@ -1656,24 +1784,34 @@ export function buildSidePanelQualityOptions(
 
     let audioBadge: SidePanelAudioBadge | null = null;
     if (isAudioOnly) {
-      const langBadge = formatAudioLanguageBadge(meta, "zh-CN");
+      const langBadge = formatAudioLanguageBadge(meta, loc);
       audioBadge = {
         text: langBadge
-          ? `独立音频 · ${langBadge} · ${resolvedExt.toUpperCase()}`
-          : `独立音频 · ${resolvedExt.toUpperCase()}`,
+          ? isEn
+            ? `Audio · ${langBadge} · ${resolvedExt.toUpperCase()}`
+            : `独立音频 · ${langBadge} · ${resolvedExt.toUpperCase()}`
+          : isEn
+            ? `Audio · ${resolvedExt.toUpperCase()}`
+            : `独立音频 · ${resolvedExt.toUpperCase()}`,
         tone: "track",
       };
     } else if (isSplitDashMux) {
-      audioBadge = { text: "自动无损合流原声", tone: "mux" };
+      audioBadge = {
+        text: isEn ? "Auto lossless mux" : "自动无损合流原声",
+        tone: "mux",
+      };
     } else if (isDashMux) {
-      audioBadge = { text: "DASH 合流", tone: "mux" };
+      audioBadge = { text: isEn ? "DASH mux" : "DASH 合流", tone: "mux" };
     } else if (muxPair) {
-      audioBadge = { text: "4K/高画质自动合流原声", tone: "mux" };
+      audioBadge = {
+        text: isEn ? "4K/HD lossless mux" : "4K/高画质自动合流原声",
+        tone: "mux",
+      };
     } else if (item.type === "video") {
       audioBadge =
         meta.has_audio === false
-          ? { text: "仅视频无声", tone: "silent" }
-          : { text: "音画合一", tone: "audio" };
+          ? { text: isEn ? "Video only" : "仅视频无声", tone: "silent" }
+          : { text: isEn ? "With audio" : "音画合一", tone: "audio" };
     }
 
     let sizeBytes = 0;
@@ -1686,15 +1824,15 @@ export function buildSidePanelQualityOptions(
       );
       if (exactBytes > 0 && estimatedBytes === 0) {
         sizeBytes = exactBytes;
-        sizeLabel = formatMediaSize(exactBytes, "zh-CN");
+        sizeLabel = formatMediaSize(exactBytes, loc);
       } else if (estimatedBytes > 0) {
         sizeBytes = estimatedBytes;
-        sizeLabel = formatApproxSizeLabel(estimatedBytes);
+        sizeLabel = formatApproxSizeLabel(estimatedBytes, loc);
       } else if (exactBytes > 0) {
         sizeBytes = exactBytes;
-        sizeLabel = formatMediaSize(exactBytes, "zh-CN");
+        sizeLabel = formatMediaSize(exactBytes, loc);
       } else {
-        sizeLabel = formatMediaSize(0, "zh-CN");
+        sizeLabel = formatMediaSize(0, loc);
       }
     } else if (muxPair) {
       sizeBytes =
@@ -1703,11 +1841,11 @@ export function buildSidePanelQualityOptions(
       sizeLabel = formatYouTubeMuxOptionSize(
         { variant, source: resolvedSource },
         muxPairsByVariantId,
-        "zh-CN",
+        loc,
       );
     } else {
       sizeBytes = parsePositiveSafeBytes(resolvedSource?.size_bytes);
-      sizeLabel = formatMediaSize(resolvedSource?.size_bytes, "zh-CN");
+      sizeLabel = formatMediaSize(resolvedSource?.size_bytes, loc);
     }
 
     const effW = Number(meta.width || videoLeafMeta?.width || 0) || 0;
@@ -1809,11 +1947,30 @@ export function buildSidePanelQualityOptions(
         }
 
         const rawAttTitle = att.title?.trim() || "";
-        const attLabel = rawAttTitle
-          ? rawAttTitle.startsWith("原声") || rawAttTitle.startsWith("仅音频")
+        const attLabel = (() => {
+          if (!rawAttTitle) {
+            return isEn ? "Audio only (M4A)" : "仅音频 (M4A)";
+          }
+          if (!isEn) {
+            return rawAttTitle.startsWith("原声") || rawAttTitle.startsWith("仅音频")
+              ? rawAttTitle
+              : `原声 · ${rawAttTitle}`;
+          }
+          const zhAudioMatch = rawAttTitle.match(
+            /^(原声音频|原声音轨|原声|仅音频)(?:\s*[（(]([^）)]+)[）)])?$/,
+          );
+          if (zhAudioMatch) {
+            const prefix =
+              zhAudioMatch[1] === "仅音频" ? "Audio only" : "Original Audio";
+            return zhAudioMatch[2]
+              ? `${prefix} (${zhAudioMatch[2].trim()})`
+              : prefix;
+          }
+          return rawAttTitle.startsWith("Original Audio") ||
+            rawAttTitle.startsWith("Audio")
             ? rawAttTitle
-            : `原声 · ${rawAttTitle}`
-          : "仅音频 (M4A)";
+            : `Audio · ${rawAttTitle}`;
+        })();
 
         const syntheticVariant: ReadyVariant = {
           id: `att-${att.id}`,
@@ -1862,10 +2019,10 @@ export function buildSidePanelQualityOptions(
             : 0;
         const attSizeLabel =
           attExactBytes > 0
-            ? formatMediaSize(attExactBytes, "zh-CN")
+            ? formatMediaSize(attExactBytes, loc)
             : attEstBytes > 0
-              ? formatApproxSizeLabel(attEstBytes)
-              : formatMediaSize(0, "zh-CN");
+              ? formatApproxSizeLabel(attEstBytes, loc)
+              : formatMediaSize(0, loc);
 
         const attClassified = classifyDirectFileDeliveryMode(
           attRoutes,
@@ -1884,10 +2041,12 @@ export function buildSidePanelQualityOptions(
           ...(attClassified.externalOnlyReason
             ? { externalOnlyReason: attClassified.externalOnlyReason }
             : {}),
-          titleLabel: syntheticVariant.label || "原声音频",
+          titleLabel: syntheticVariant.label || (isEn ? "Original Audio" : "原声音频"),
           specs: buildSidePanelSpecsWithBitrate(syntheticVariant, attBitrate),
           audioBadge: {
-            text: `提取音频 · ${resolvedExt.toUpperCase()}`,
+            text: isEn
+              ? `Extract audio · ${resolvedExt.toUpperCase()}`
+              : `提取音频 · ${resolvedExt.toUpperCase()}`,
             tone: "track",
           },
           sizeLabel: attSizeLabel,
@@ -2060,27 +2219,33 @@ export function selectPreferredQualityOption(
 export function buildPrimarySingleCtaLabel(params: {
   item: MediaItem | null | undefined;
   option: SidePanelQualityOption | null | undefined;
+  locale?: EffectiveExtensionLocale;
 }): string {
   const { item, option } = params;
+  const isEn = normalizeEffectiveExtensionLocale(params.locale) === "en";
   if (!item || !option || !option.downloadable) {
     return option?.deliveryMode === "external_only"
-      ? "非白名单流（请复制直链或打开原帖）"
-      : "暂无可用下载源";
+      ? isEn
+        ? "External stream (copy link or open post)"
+        : "非白名单流（请复制直链或打开原帖）"
+      : isEn
+        ? "No downloadable source"
+        : "暂无可用下载源";
   }
   const extUpper = (option.resolvedExt || "mp4").toUpperCase();
 
   if (option.isAudioOnly || item.type === "audio") {
     const fmt =
       resolveYouTubeAudioFormatLabel(option.variant) || extUpper || "M4A";
-    return `下载音频 (${fmt})`;
+    return isEn ? `Download audio (${fmt})` : `下载音频 (${fmt})`;
   }
 
   if (item.type === "image") {
-    return `下载原图 (${extUpper})`;
+    return isEn ? `Download image (${extUpper})` : `下载原图 (${extUpper})`;
   }
 
   if (item.type === "live_photo") {
-    return "下载实况照片";
+    return isEn ? "Download Live Photo" : "下载实况照片";
   }
 
   const tier = resolveYouTubeDownloadTier(option.variant);
@@ -2096,25 +2261,33 @@ export function buildPrimarySingleCtaLabel(params: {
       ? option.titleLabel
       : tierWithFps;
 
-  return qualityTag && qualityTag !== "画质未知"
-    ? `下载视频 (${qualityTag})`
-    : `下载视频 (${extUpper})`;
+  return qualityTag && qualityTag !== "画质未知" && qualityTag !== "Unknown quality"
+    ? isEn
+      ? `Download video (${qualityTag})`
+      : `下载视频 (${qualityTag})`
+    : isEn
+      ? `Download video (${extUpper})`
+      : `下载视频 (${extUpper})`;
 }
 
 export function buildBatchPrimaryCtaLabel(params: {
   checkedCount: number;
   checkableTotalCount: number;
   preparing?: { current: number; total: number } | null;
+  locale?: EffectiveExtensionLocale;
 }): string {
+  const isEn = normalizeEffectiveExtensionLocale(params.locale) === "en";
   if (params.preparing) {
-    return `正在解析分P (${params.preparing.current}/${params.preparing.total})...`;
+    return isEn
+      ? `Resolving parts (${params.preparing.current}/${params.preparing.total})…`
+      : `正在解析分P (${params.preparing.current}/${params.preparing.total})...`;
   }
   const selected = Math.max(0, Math.floor(params.checkedCount));
   const total = Math.max(0, Math.floor(params.checkableTotalCount));
   if (total > 0 && selected >= total) {
-    return `下载全部 (${total})`;
+    return isEn ? `Download all (${total})` : `下载全部 (${total})`;
   }
-  return `下载已选 (${selected}/${total})`;
+  return isEn ? `Download selected (${selected}/${total})` : `下载已选 (${selected}/${total})`;
 }
 
 // ============================================================================

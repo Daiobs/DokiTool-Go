@@ -13,6 +13,11 @@ import {
 } from "../core/media";
 import { formatCodecLabel } from "../utils/mediaSources";
 import { buildSafeDownloadPath } from "./filenameSanitizer";
+import {
+  localizeExtensionError,
+  normalizeEffectiveExtensionLocale,
+  type EffectiveExtensionLocale,
+} from "./i18n";
 import type { BatchSaveMode, QualityPreference } from "./protocol";
 
 export type SidePanelLayoutKind = "single" | "album" | "multi_video" | "mixed";
@@ -23,6 +28,19 @@ export const LIVE_PHOTO_FILTER_OPTIONS: ReadonlyArray<{ value: "both" | "motion"
   { value: "motion", label: "仅实况视频" },
   { value: "image", label: "仅静态图" },
 ];
+
+export function getLivePhotoFilterOptions(
+  locale?: EffectiveExtensionLocale,
+): ReadonlyArray<{ value: "both" | "motion" | "image"; label: string }> {
+  if (normalizeEffectiveExtensionLocale(locale) === "en") {
+    return [
+      { value: "both", label: "Video + Cover" },
+      { value: "motion", label: "Motion only" },
+      { value: "image", label: "Cover only" },
+    ];
+  }
+  return LIVE_PHOTO_FILTER_OPTIONS;
+}
 
 export interface ResultQualityOptionLike {
   key: string; kind: "variant" | "attachment"; variant: ReadyVariant;
@@ -161,18 +179,32 @@ export function summarizeChecklistSelection(pool: readonly MediaItem[], checkedI
   return { checkedCount, checkableTotalCount, allChecked: checkableTotalCount > 0 && checkedCount >= checkableTotalCount };
 }
 
-export function resolveMixedItemTypeBadge(item: Pick<MediaItem, "type">): MixedItemTypeBadge {
+export function resolveMixedItemTypeBadge(
+  item: Pick<MediaItem, "type">,
+  locale?: EffectiveExtensionLocale,
+): MixedItemTypeBadge {
+  const isEn = normalizeEffectiveExtensionLocale(locale) === "en";
   if (item.type === "live_photo") return { text: "LIVE", tone: "live" };
-  if (item.type === "image") return { text: "图片", tone: "image" };
-  return item.type === "audio" ? { text: "音频", tone: "audio" } : { text: "视频", tone: "video" };
+  if (item.type === "image") return { text: isEn ? "Photo" : "图片", tone: "image" };
+  return item.type === "audio"
+    ? { text: isEn ? "Audio" : "音频", tone: "audio" }
+    : { text: isEn ? "Video" : "视频", tone: "video" };
 }
 
-export function resolveMixedItemDisplayTitle(item: Pick<MediaItem, "type" | "title">, idx: number, mediaTitle?: string): string {
+export function resolveMixedItemDisplayTitle(
+  item: Pick<MediaItem, "type" | "title">,
+  idx: number,
+  mediaTitle?: string,
+  locale?: EffectiveExtensionLocale,
+): string {
   const rawTitle = item.title?.trim();
   if (rawTitle && rawTitle !== mediaTitle?.trim()) return rawTitle;
-  if (item.type === "live_photo") return `实况照片 #${idx + 1}`;
-  if (item.type === "image") return `高清图片 #${idx + 1}`;
-  return item.type === "audio" ? `独立音频 #${idx + 1}` : `视频片段 #${idx + 1}`;
+  const isEn = normalizeEffectiveExtensionLocale(locale) === "en";
+  if (item.type === "live_photo") return isEn ? `Live Photo #${idx + 1}` : `实况照片 #${idx + 1}`;
+  if (item.type === "image") return isEn ? `HD Image #${idx + 1}` : `高清图片 #${idx + 1}`;
+  return item.type === "audio"
+    ? isEn ? `Audio Track #${idx + 1}` : `独立音频 #${idx + 1}`
+    : isEn ? `Video Clip #${idx + 1}` : `视频片段 #${idx + 1}`;
 }
 
 export function buildSelectedChecklistEntries<TOption extends ResultQualityOptionLike>(
@@ -299,8 +331,15 @@ export function buildPreferredOptionKeyMap<TOption extends Pick<ResultQualityOpt
   return nextMap;
 }
 
-export const formatQualityPreferenceLabel = (preference: QualityPreference): string =>
-  preference === "best" ? "最高画质" : preference === "1080p" ? "1080p 优先" : "仅音频 M4A";
+export const formatQualityPreferenceLabel = (
+  preference: QualityPreference,
+  locale?: EffectiveExtensionLocale,
+): string => {
+  if (normalizeEffectiveExtensionLocale(locale) === "en") {
+    return preference === "best" ? "Best quality" : preference === "1080p" ? "1080p first" : "Audio M4A";
+  }
+  return preference === "best" ? "最高画质" : preference === "1080p" ? "1080p 优先" : "仅音频 M4A";
+};
 
 function resolveOptionVideoCodecLabel<TOption extends ResultQualityOptionLike>(opt: TOption): string {
   const rawFromOption = typeof opt.videoCodec === "string" ? opt.videoCodec : "";
@@ -565,27 +604,44 @@ export function formatPreviewDownloadNotice<
 >(params: {
   previewOption: TOption | null | undefined;
   activeOption: TOption | null | undefined;
+  locale?: EffectiveExtensionLocale;
 }): { badgeText: string; detailTitle: string } | null {
   const { previewOption, activeOption } = params;
   if (!previewOption || !activeOption) return null;
+  const isEn = normalizeEffectiveExtensionLocale(params.locale) === "en";
   const previewLabel = compactTierLabelForOption(previewOption);
   const downloadLabel = compactTierLabelForOption(activeOption);
   if (previewLabel && downloadLabel && previewLabel.toLowerCase() !== downloadLabel.toLowerCase()) {
-    return {
-      badgeText: `预览 ${previewLabel} · 下载 ${downloadLabel} 合流`,
-      detailTitle: `播放器预览兼容直链（${previewLabel}）；点击下载将由扩展后台无损合流保存所选 ${downloadLabel} 成品`,
-    };
+    return isEn
+      ? {
+          badgeText: `Preview ${previewLabel} · Save ${downloadLabel} mux`,
+          detailTitle: `Player previews compatible stream (${previewLabel}); download losslessly muxes selected ${downloadLabel} output in background`,
+        }
+      : {
+          badgeText: `预览 ${previewLabel} · 下载 ${downloadLabel} 合流`,
+          detailTitle: `播放器预览兼容直链（${previewLabel}）；点击下载将由扩展后台无损合流保存所选 ${downloadLabel} 成品`,
+        };
   }
   if (downloadLabel) {
-    return {
-      badgeText: `兼容流预览 · 下载 ${downloadLabel} 合流`,
-      detailTitle: `播放器预览兼容直链；点击下载将由扩展后台无损合流保存所选 ${downloadLabel} 成品`,
-    };
+    return isEn
+      ? {
+          badgeText: `Compat preview · Save ${downloadLabel} mux`,
+          detailTitle: `Player previews compatible stream; download losslessly muxes selected ${downloadLabel} output in background`,
+        }
+      : {
+          badgeText: `兼容流预览 · 下载 ${downloadLabel} 合流`,
+          detailTitle: `播放器预览兼容直链；点击下载将由扩展后台无损合流保存所选 ${downloadLabel} 成品`,
+        };
   }
-  return {
-    badgeText: "兼容流预览 · 下载无损合流",
-    detailTitle: "播放器预览兼容直链；点击下载将由扩展后台无损合流保存所选画质",
-  };
+  return isEn
+    ? {
+        badgeText: "Compat preview · Lossless mux",
+        detailTitle: "Player previews compatible stream; download losslessly muxes the selected quality in background",
+      }
+    : {
+        badgeText: "兼容流预览 · 下载无损合流",
+        detailTitle: "播放器预览兼容直链；点击下载将由扩展后台无损合流保存所选画质",
+      };
 }
 
 export const pickActivePreviewVideoUrl = (
@@ -631,8 +687,17 @@ export function resolveDirectCopyCandidateUrl(params: {
   return media.source_url || "";
 }
 
-export const resolveDirectCopyButtonTitle = (isDashMux: boolean): string =>
-  isDashMux ? "音视频分离流需经扩展无损合流" : "复制当前选中画质直链到剪贴板";
+export const resolveDirectCopyButtonTitle = (
+  isDashMux: boolean,
+  locale?: EffectiveExtensionLocale,
+): string => {
+  if (normalizeEffectiveExtensionLocale(locale) === "en") {
+    return isDashMux
+      ? "Split video/audio streams require lossless muxing via extension"
+      : "Copy direct link for the selected quality";
+  }
+  return isDashMux ? "音视频分离流需经扩展无损合流" : "复制当前选中画质直链到剪贴板";
+};
 
 // ============================================================================
 // 4. Batch Download ZIP / Subdirectory Policy & Naming Decisions
@@ -642,8 +707,19 @@ export const resolveEffectiveBatchSaveMode = (
   requestedMode: BatchSaveMode | undefined, zipDecision: { ok: boolean },
 ): BatchSaveMode => (requestedMode === "zip" && zipDecision.ok ? "zip" : "subfolder");
 
-export function resolveZipModeTooltip(layoutKind: SidePanelLayoutKind, zipDecision: { ok: boolean; reason: string }): string {
-  if (!zipDecision.ok) return zipDecision.reason;
+export function resolveZipModeTooltip(
+  layoutKind: SidePanelLayoutKind,
+  zipDecision: { ok: boolean; reason: string },
+  locale?: EffectiveExtensionLocale,
+): string {
+  const isEn = normalizeEffectiveExtensionLocale(locale) === "en";
+  if (!zipDecision.ok) return localizeExtensionError(zipDecision.reason, locale);
+  if (isEn) {
+    if (layoutKind === "multi_video") return "Pack selected episodes into one ZIP archive (up to 500 MB)";
+    return layoutKind === "mixed"
+      ? "Pack selected mixed items into one uncompressed ZIP archive"
+      : "Pack selected items into one uncompressed ZIP archive";
+  }
   if (layoutKind === "multi_video") return "将已选分P打包为单个 ZIP 文件（500 MB 以内）";
   return layoutKind === "mixed" ? "将已选混排条目无压缩打包为单个 ZIP 文件保存" : "将已选条目无压缩打包为单个 ZIP 文件保存";
 }

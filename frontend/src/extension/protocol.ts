@@ -16,6 +16,8 @@ import type {
 } from "./tiktokExtensionParser";
 import type {
   BatchSaveMode,
+  EffectiveExtensionLocale,
+  ExtensionLocaleMode,
   ExtensionSettings,
   ExtensionSettingsPatch,
   ExtensionThemeMode,
@@ -37,6 +39,8 @@ import type {
 export type {
   BatchSaveMode,
   BatchUrlExtractResult,
+  EffectiveExtensionLocale,
+  ExtensionLocaleMode,
   ExtensionSettings,
   ExtensionSettingsPatch,
   ExtensionThemeMode,

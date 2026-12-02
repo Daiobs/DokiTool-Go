@@ -3,9 +3,11 @@ import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { PROD_API_ORIGIN } from "../hostWhitelist";
 import type {
   ConnectionCheckResult,
+  EffectiveExtensionLocale,
   ExtensionSettings,
   ExtensionThemeMode,
 } from "../protocol";
+import { localizeExtensionError, normalizeEffectiveExtensionLocale } from "../i18n";
 import { normalizeExtensionThemeMode } from "../storage";
 import { openSafeHttpTab } from "../uiTargetHelpers";
 import {
@@ -23,6 +25,7 @@ const props = withDefaults(
     settings: ExtensionSettings;
     connection: ConnectionCheckResult | null;
     mode: PanelViewMode;
+    locale?: EffectiveExtensionLocale;
     batchUrlCount?: number;
     ownerConfirmed?: boolean;
     installedVersion?: string;
@@ -30,6 +33,7 @@ const props = withDefaults(
     initialStateReady?: boolean;
   }>(),
   {
+    locale: "zh-CN",
     initialStateReady: true,
   },
 );
@@ -38,8 +42,14 @@ const emit = defineEmits<{
   (e: "update:mode", next: PanelViewMode): void;
   (e: "toggle-auto-follow"): void;
   (e: "cycle-theme"): void;
+  (e: "toggle-locale"): void;
   (e: "open-settings"): void;
 }>();
+
+const effectiveLocale = computed<EffectiveExtensionLocale>(() =>
+  normalizeEffectiveExtensionLocale(props.locale),
+);
+const isEn = computed(() => effectiveLocale.value === "en");
 
 const updateInfo = ref<ExtensionUpdateInfo | null>(null);
 let versionCheckController: AbortController | null = null;
@@ -147,21 +157,18 @@ const themeToggleMeta = computed<{
   ariaLabel: string;
 }>(() => {
   if (currentTheme.value === "light") {
-    return {
-      title: "主题：浅色（点击切换为深色）",
-      ariaLabel: "切换主题，当前浅色",
-    };
+    return isEn.value
+      ? { title: "Theme: Light (click for Dark)", ariaLabel: "Switch theme, currently Light" }
+      : { title: "主题：浅色（点击切换为深色）", ariaLabel: "切换主题，当前浅色" };
   }
   if (currentTheme.value === "dark") {
-    return {
-      title: "主题：深色（点击切换为跟随系统）",
-      ariaLabel: "切换主题，当前深色",
-    };
+    return isEn.value
+      ? { title: "Theme: Dark (click for System)", ariaLabel: "Switch theme, currently Dark" }
+      : { title: "主题：深色（点击切换为跟随系统）", ariaLabel: "切换主题，当前深色" };
   }
-  return {
-    title: "主题：跟随系统（点击切换为浅色）",
-    ariaLabel: "切换主题，当前跟随系统",
-  };
+  return isEn.value
+    ? { title: "Theme: System (click for Light)", ariaLabel: "Switch theme, currently System" }
+    : { title: "主题：跟随系统（点击切换为浅色）", ariaLabel: "切换主题，当前跟随系统" };
 });
 
 const authStatus = computed<{
@@ -171,36 +178,49 @@ const authStatus = computed<{
 }>(() => {
   const hasToken = props.settings.bearerToken.trim().length > 0;
   if (props.connection && !props.connection.ok) {
+    const connMsg = localizeExtensionError(props.connection.message, effectiveLocale.value);
     return {
       tone: "error",
-      label: "未连通",
-      title: `${props.connection.message}（点击打开设置检查后端或凭据）`,
+      label: isEn.value ? "Offline" : "未连通",
+      title: isEn.value
+        ? `${connMsg} (click to open Settings)`
+        : `${props.connection.message}（点击打开设置检查后端或凭据）`,
     };
   }
   if (hasToken && props.ownerConfirmed) {
     const countSuffix = props.connection?.platformCount
-      ? ` · 已加载 ${props.connection.platformCount} 平台`
+      ? isEn.value
+        ? ` · ${props.connection.platformCount} platforms`
+        : ` · 已加载 ${props.connection.platformCount} 平台`
       : "";
     return {
       tone: "owner",
-      label: "Owner 已就绪",
-      title: `管理员（Owner）凭据已验证${countSuffix}（点击管理设置）`,
+      label: isEn.value ? "Owner" : "Owner 已就绪",
+      title: isEn.value
+        ? `Owner credentials verified${countSuffix} (click to manage settings)`
+        : `管理员（Owner）凭据已验证${countSuffix}（点击管理设置）`,
     };
   }
   if (hasToken) {
     const countSuffix = props.connection?.platformCount
-      ? ` · 已加载 ${props.connection.platformCount} 平台`
+      ? isEn.value
+        ? ` · ${props.connection.platformCount} platforms`
+        : ` · 已加载 ${props.connection.platformCount} 平台`
       : "";
     return {
       tone: "ready",
-      label: "Bearer 已就绪",
-      title: `专属 Bearer 凭据已配置${countSuffix}（点击管理设置）`,
+      label: isEn.value ? "Bearer" : "Bearer 已就绪",
+      title: isEn.value
+        ? `Bearer token configured${countSuffix} (click to manage settings)`
+        : `专属 Bearer 凭据已配置${countSuffix}（点击管理设置）`,
     };
   }
   return {
     tone: "anon",
-    label: "匿名模式",
-    title: "当前为匿名模式，不发送 Authorization 头（点击配置专属 Bearer Token）",
+    label: isEn.value ? "Anon" : "匿名模式",
+    title: isEn.value
+      ? "Anonymous mode (no Authorization header; click to configure Bearer Token)"
+      : "当前为匿名模式，不发送 Authorization 头（点击配置专属 Bearer Token）",
   };
 });
 </script>
@@ -237,6 +257,17 @@ const authStatus = computed<{
         >
           <span class="sp-auth-pill__dot" />
           <span class="sp-auth-pill__text">{{ authStatus.label }}</span>
+        </button>
+
+        <button
+          type="button"
+          class="sp-icon-btn sp-locale-btn"
+          data-testid="header-locale-btn"
+          :title="isEn ? 'Switch language to Chinese (中文)' : '切换界面语言为 English'"
+          :aria-label="isEn ? 'Switch language to Chinese' : '切换为英文'"
+          @click="emit('toggle-locale')"
+        >
+          {{ isEn ? "中" : "EN" }}
         </button>
 
         <button
@@ -306,8 +337,8 @@ const authStatus = computed<{
         <button
           type="button"
           class="sp-icon-btn"
-          title="打开扩展设置与鉴权配置"
-          aria-label="打开设置"
+          :title="isEn ? 'Open extension settings & credentials' : '打开扩展设置与鉴权配置'"
+          :aria-label="isEn ? 'Open settings' : '打开设置'"
           @click="emit('open-settings')"
         >
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
@@ -323,19 +354,25 @@ const authStatus = computed<{
         type="button"
         class="sp-update-pill"
         data-testid="sidepanel-update-pill"
-        :title="`点击下载 DokiTool 扩展 v${updateInfo.latestVersion}（解压覆盖原目录并在 chrome://extensions 刷新即可保留历史与设置）`"
+        :title="
+          isEn
+            ? `Download DokiTool extension v${updateInfo.latestVersion} (extract over existing folder and reload in chrome://extensions)`
+            : `点击下载 DokiTool 扩展 v${updateInfo.latestVersion}（解压覆盖原目录并在 chrome://extensions 刷新即可保留历史与设置）`
+        "
         @click="handleOpenUpdateDownload"
       >
         <span class="sp-update-pill__left">
           <span class="sp-update-pill__dot" aria-hidden="true" />
-          <span class="sp-update-pill__text">新版本 v{{ updateInfo.latestVersion }}</span>
+          <span class="sp-update-pill__text">
+            {{ isEn ? `Update v${updateInfo.latestVersion}` : `新版本 v${updateInfo.latestVersion}` }}
+          </span>
         </span>
-        <span class="sp-update-pill__action">下载更新 ↗</span>
+        <span class="sp-update-pill__action">{{ isEn ? "Download ↗" : "下载更新 ↗" }}</span>
       </button>
     </div>
 
     <div class="sp-header__bar">
-      <div class="sp-seg" role="tablist" aria-label="解析模式切换">
+      <div class="sp-seg" role="tablist" :aria-label="isEn ? 'Parse mode' : '解析模式切换'">
         <button
           type="button"
           role="tab"
@@ -348,7 +385,7 @@ const authStatus = computed<{
             <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
             <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
           </svg>
-          <span>单链</span>
+          <span>{{ isEn ? "Single" : "单链" }}</span>
         </button>
 
         <button
@@ -367,7 +404,7 @@ const authStatus = computed<{
             <line x1="3" y1="12" x2="3.01" y2="12" />
             <line x1="3" y1="18" x2="3.01" y2="18" />
           </svg>
-          <span>批量</span>
+          <span>{{ isEn ? "Batch" : "批量" }}</span>
           <span v-if="batchUrlCount && batchUrlCount > 0" class="sp-seg__count">
             {{ batchUrlCount }}
           </span>
@@ -379,11 +416,15 @@ const authStatus = computed<{
         class="sp-follow-pill"
         :class="{ 'sp-follow-pill--on': settings.autoFollowTab }"
         :aria-pressed="settings.autoFollowTab"
-        title="开启后，切换到 16 个支持平台作品页时自动同步解析；无关网页零外发请求"
+        :title="
+          isEn
+            ? 'Automatically sync & parse supported posts on 16 core platforms; 0 outbound requests on other sites'
+            : '开启后，切换到 16 个支持平台作品页时自动同步解析；无关网页零外发请求'
+        "
         @click="emit('toggle-auto-follow')"
       >
         <span class="sp-follow-pill__indicator" />
-        <span>跟随标签页</span>
+        <span>{{ isEn ? "Follow tab" : "跟随标签页" }}</span>
       </button>
     </div>
   </header>
@@ -549,6 +590,12 @@ const authStatus = computed<{
 .sp-icon-btn:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--sp-focus-ring);
+}
+
+.sp-locale-btn {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
 }
 
 .sp-header__bar {

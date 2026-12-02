@@ -6,6 +6,11 @@ import {
   formatMediaWarnings,
 } from "../../core/media";
 import { readyItem } from "../../utils/mediaContract";
+import {
+  localizeExtensionError,
+  normalizeEffectiveExtensionLocale,
+  type EffectiveExtensionLocale,
+} from "../i18n";
 import type {
   BatchSaveMode,
   EnqueueDownloadItem,
@@ -44,10 +49,10 @@ import {
   filterDeferredResolvableEntries,
   formatPreviewDownloadNotice,
   formatQualityPreferenceLabel,
+  getLivePhotoFilterOptions,
   groupSidePanelQualityOptions,
   invertChecklistIdSet,
   isChecklistItemCheckable,
-  LIVE_PHOTO_FILTER_OPTIONS,
   markPreviewUrlBroken,
   mergeResolvedChecklistEntries,
   pickActivePreviewVideoUrl,
@@ -71,13 +76,27 @@ import {
   toggleChecklistItemId,
 } from "../sidePanelResultModel";
 
-const props = defineProps<{
-  media: UnifiedMedia;
-  workFingerprint: string;
-  isSaved: boolean;
-  settings: ExtensionSettings;
-  resolvingItemIds: ReadonlySet<string>;
-}>();
+const props = withDefaults(
+  defineProps<{
+    media: UnifiedMedia;
+    workFingerprint: string;
+    isSaved: boolean;
+    settings: ExtensionSettings;
+    resolvingItemIds: ReadonlySet<string>;
+    locale?: EffectiveExtensionLocale;
+  }>(),
+  {
+    locale: "zh-CN",
+  },
+);
+
+const effectiveLocale = computed<EffectiveExtensionLocale>(() =>
+  normalizeEffectiveExtensionLocale(props.locale),
+);
+const isEn = computed(() => effectiveLocale.value === "en");
+const livePhotoFilterOptions = computed(() =>
+  getLivePhotoFilterOptions(effectiveLocale.value),
+);
 
 const emit = defineEmits<{
   (
@@ -108,7 +127,9 @@ const apiOrigin = computed(() => resolveSafeApiOrigin(props.settings.apiBaseUrl)
 const targetContext = computed(() => buildExtensionTargetContext(apiOrigin.value));
 const copyTargetContext = computed(() => ({ apiOrigin: apiOrigin.value }));
 const layoutKind = computed(() => classifyMediaLayout(props.media));
-const mediaWarnings = computed(() => formatMediaWarnings(props.media.warnings, "zh-CN"));
+const mediaWarnings = computed(() =>
+  formatMediaWarnings(props.media.warnings, effectiveLocale.value),
+);
 const hasDrmMaybeWarning = computed(() =>
   mediaWarnings.value.some((w) => w.code.toUpperCase() === "DRM_MAYBE_PROTECTED"),
 );
@@ -156,8 +177,12 @@ const checklistPool = computed<MediaItem[]>(() =>
 const qualityOptionsByItemId = computed<Map<string, SidePanelQualityOption[]>>(() => {
   const map = new Map<string, SidePanelQualityOption[]>();
   const origin = apiOrigin.value;
+  const loc = effectiveLocale.value;
   for (const item of props.media.items) {
-    map.set(item.id, buildSidePanelQualityOptions(props.media, item, origin));
+    map.set(
+      item.id,
+      buildSidePanelQualityOptions(props.media, item, origin, { locale: loc }),
+    );
   }
   return map;
 });
@@ -165,7 +190,9 @@ const qualityOptionsByItemId = computed<Map<string, SidePanelQualityOption[]>>((
 function buildQualityOptionsFor(item: MediaItem): SidePanelQualityOption[] {
   const cached = qualityOptionsByItemId.value.get(item.id);
   if (cached) return cached;
-  return buildSidePanelQualityOptions(props.media, item, apiOrigin.value);
+  return buildSidePanelQualityOptions(props.media, item, apiOrigin.value, {
+    locale: effectiveLocale.value,
+  });
 }
 
 function selectPreferredFor(
@@ -275,6 +302,12 @@ function formatHiddenGroupTooltip(
   hiddenCount: number,
   hiddenCodecs: readonly string[],
 ): string {
+  if (isEn.value) {
+    if (hiddenCodecs.length > 0) {
+      return `${hiddenCount} more variants at this resolution (${hiddenCodecs.join(" / ")}) — click "All variants" to switch`;
+    }
+    return `${hiddenCount} more bitrate/codec variants at this resolution — click "All variants" to switch`;
+  }
   if (hiddenCodecs.length > 0) {
     return `同规格另有 ${hiddenCodecs.join(" / ")} 等 ${hiddenCount} 个版本，点击「全部版本」可切换`;
   }
@@ -346,6 +379,7 @@ const previewFallbackNotice = computed(() =>
     ? formatPreviewDownloadNotice({
         previewOption: previewVideoSelection.value.previewOption,
         activeOption: activeSelectedOption.value,
+        locale: effectiveLocale.value,
       })
     : null,
 );
@@ -375,12 +409,13 @@ const durationLabel = computed(() =>
   ),
 );
 const platformBadgeText = computed(() =>
-  formatPlatformDisplayName(props.media.platform),
+  formatPlatformDisplayName(props.media.platform, effectiveLocale.value),
 );
 const singlePrimaryCtaText = computed(() =>
   buildPrimarySingleCtaLabel({
     item: activeItem.value,
     option: activeSelectedOption.value,
+    locale: effectiveLocale.value,
   }),
 );
 const isDashMuxSelected = computed<boolean>(() =>
@@ -395,7 +430,7 @@ const directCopyCandidateUrl = computed<string>(() =>
   }),
 );
 const directCopyButtonTitle = computed<string>(() =>
-  resolveDirectCopyButtonTitle(isDashMuxSelected.value),
+  resolveDirectCopyButtonTitle(isDashMuxSelected.value, effectiveLocale.value),
 );
 
 async function handleCopyDirectLink() {
@@ -408,9 +443,15 @@ async function handleCopyDirectLink() {
     copyResetTimer = setTimeout(() => {
       copiedDirectLink.value = false;
     }, 1800);
-    emit("notify", { message: "直链已复制到剪贴板", tone: "success" });
+    emit("notify", {
+      message: isEn.value ? "Direct link copied" : "直链已复制到剪贴板",
+      tone: "success",
+    });
   } else {
-    emit("notify", { message: "复制失败，请手动复制", tone: "error" });
+    emit("notify", {
+      message: isEn.value ? "Copy failed — please copy manually" : "复制失败，请手动复制",
+      tone: "error",
+    });
   }
 }
 
@@ -424,9 +465,15 @@ async function handleCopyExternalOptionUrl(opt: SidePanelQualityOption) {
     copyOptionResetTimer = setTimeout(() => {
       if (copiedOptionKey.value === opt.key) copiedOptionKey.value = "";
     }, 1800);
-    emit("notify", { message: "直链已复制到剪贴板", tone: "success" });
+    emit("notify", {
+      message: isEn.value ? "Direct link copied" : "直链已复制到剪贴板",
+      tone: "success",
+    });
   } else {
-    emit("notify", { message: "复制失败，请手动复制", tone: "error" });
+    emit("notify", {
+      message: isEn.value ? "Copy failed — please copy manually" : "复制失败，请手动复制",
+      tone: "error",
+    });
   }
 }
 
@@ -447,7 +494,12 @@ function handleSinglePrimaryDownload() {
       if (items.length > 0) emit("enqueue-downloads", { items });
     } catch (err) {
       emit("notify", {
-        message: err instanceof Error ? err.message : "构建下载任务失败",
+        message:
+          err instanceof Error
+            ? localizeExtensionError(err.message, effectiveLocale.value)
+            : isEn.value
+              ? "Failed to build download task"
+              : "构建下载任务失败",
         tone: "error",
       });
     }
@@ -466,7 +518,12 @@ function handleSinglePrimaryDownload() {
     emit("enqueue-downloads", { items: [enqueueItem] });
   } catch (err) {
     emit("notify", {
-      message: err instanceof Error ? err.message : "构建下载任务失败",
+      message:
+        err instanceof Error
+          ? localizeExtensionError(err.message, effectiveLocale.value)
+          : isEn.value
+            ? "Failed to build download task"
+            : "构建下载任务失败",
       tone: "error",
     });
   }
@@ -477,7 +534,7 @@ function resolveSafeLiveResourceUrl(item: MediaItem, role: "image" | "motion"): 
 }
 
 function mixedItemTypeBadge(item: MediaItem) {
-  return resolveMixedItemTypeBadge(item);
+  return resolveMixedItemTypeBadge(item, effectiveLocale.value);
 }
 
 function mixedItemDisplayTitle(item: MediaItem, idx: number): string {
@@ -488,6 +545,7 @@ function mixedItemDisplayTitle(item: MediaItem, idx: number): string {
       extractDescriptionTitleFallback(props.media.description, {
         preserveHashtags: true,
       }),
+    effectiveLocale.value,
   );
 }
 
@@ -569,6 +627,7 @@ const batchPrimaryCtaLabel = computed(() =>
     checkedCount: checkedCount.value,
     checkableTotalCount: checkableTotalCount.value,
     preparing: batchPreparingProgress.value,
+    locale: effectiveLocale.value,
   }),
 );
 
@@ -602,7 +661,11 @@ const effectiveSaveMode = computed<BatchSaveMode>(() =>
 );
 
 const zipModeTooltip = computed<string>(() =>
-  resolveZipModeTooltip(layoutKind.value, zipPreviewDecision.value),
+  resolveZipModeTooltip(
+    layoutKind.value,
+    zipPreviewDecision.value,
+    effectiveLocale.value,
+  ),
 );
 
 async function handleBatchPrimaryDownload() {
@@ -618,7 +681,12 @@ async function prepareResolvedChecklistEntries(): Promise<
 > {
   const rawEntries = selectedChecklistEntries.value;
   if (!rawEntries.length) {
-    emit("notify", { message: "请至少勾选一项要下载的内容", tone: "info" });
+    emit("notify", {
+      message: isEn.value
+        ? "Select at least one item to download"
+        : "请至少勾选一项要下载的内容",
+      tone: "info",
+    });
     return null;
   }
 
@@ -649,7 +717,12 @@ async function handleBatchSubfolderSave() {
   if (batchPreparingProgress.value) return;
   const rawEntries = selectedChecklistEntries.value;
   if (!rawEntries.length) {
-    emit("notify", { message: "请至少勾选一项要下载的内容", tone: "info" });
+    emit("notify", {
+      message: isEn.value
+        ? "Select at least one item to download"
+        : "请至少勾选一项要下载的内容",
+      tone: "info",
+    });
     return;
   }
 
@@ -660,19 +733,35 @@ async function handleBatchSubfolderSave() {
         settings: props.settings, livePhotoFilter: livePhotoFilter.value, workFingerprint: props.workFingerprint,
       });
       if (!req.items.length) {
-        emit("notify", { message: "未生成可下载的文件条目", tone: "error" });
+        emit("notify", {
+          message: isEn.value ? "No downloadable files generated" : "未生成可下载的文件条目",
+          tone: "error",
+        });
         return;
       }
       emit("enqueue-multipart", req);
     } catch (err) {
-      emit("notify", { message: err instanceof Error ? err.message : "构建多P后台下载任务失败", tone: "error" });
+      emit("notify", {
+        message:
+          err instanceof Error
+            ? localizeExtensionError(err.message, effectiveLocale.value)
+            : isEn.value
+              ? "Failed to build multi-part background queue"
+              : "构建多P后台下载任务失败",
+        tone: "error",
+      });
     }
     return;
   }
 
   const prepared = rawEntries.filter((entry) => readyItem(entry.item));
   if (!prepared.length) {
-    emit("notify", { message: "所选条目未能完成解析，请重试", tone: "error" });
+    emit("notify", {
+      message: isEn.value
+        ? "Selected items failed to resolve — please retry"
+        : "所选条目未能完成解析，请重试",
+      tone: "error",
+    });
     return;
   }
 
@@ -682,12 +771,23 @@ async function handleBatchSubfolderSave() {
       settings: props.settings, livePhotoFilter: livePhotoFilter.value, workFingerprint: props.workFingerprint,
     });
     if (!items.length) {
-      emit("notify", { message: "未生成可下载的文件条目", tone: "error" });
+      emit("notify", {
+        message: isEn.value ? "No downloadable files generated" : "未生成可下载的文件条目",
+        tone: "error",
+      });
       return;
     }
     emit("enqueue-downloads", { items, groupBatchId: `subfolder-${Date.now()}` });
   } catch (err) {
-    emit("notify", { message: err instanceof Error ? err.message : "构建子文件夹下载任务失败", tone: "error" });
+    emit("notify", {
+      message:
+        err instanceof Error
+          ? localizeExtensionError(err.message, effectiveLocale.value)
+          : isEn.value
+            ? "Failed to build subfolder download tasks"
+            : "构建子文件夹下载任务失败",
+      tone: "error",
+    });
   }
 }
 
@@ -699,7 +799,9 @@ async function handleBatchZipSave() {
   if (!prepared.length) {
     if (requestedCount > 0) {
       emit("notify", {
-        message: "所选条目未能完成解析，无法打包 ZIP，请重试",
+        message: isEn.value
+          ? "Selected items failed to resolve — unable to pack ZIP"
+          : "所选条目未能完成解析，无法打包 ZIP，请重试",
         tone: "error",
       });
     }
@@ -716,13 +818,18 @@ async function handleBatchZipSave() {
   });
 
   if (!built.ok) {
-    emit("notify", { message: built.reason, tone: "error" });
+    emit("notify", {
+      message: localizeExtensionError(built.reason, effectiveLocale.value),
+      tone: "error",
+    });
     return;
   }
   const completionNotice =
     prepared.length < requestedCount
       ? {
-          message: `有 ${requestedCount - prepared.length} 项按需解析失败已跳过，已开始打包其余 ${prepared.length}/${requestedCount} 项`,
+          message: isEn.value
+            ? `${requestedCount - prepared.length} item(s) failed to resolve and were skipped; packing remaining ${prepared.length}/${requestedCount}`
+            : `有 ${requestedCount - prepared.length} 项按需解析失败已跳过，已开始打包其余 ${prepared.length}/${requestedCount} 项`,
           tone: "error" as const,
         }
       : undefined;
@@ -751,7 +858,7 @@ async function handleBatchZipSave() {
           <img
             v-if="previewCoverUrl"
             :src="previewCoverUrl"
-            alt="音频封面预览"
+            :alt="isEn ? 'Audio cover preview' : '音频封面预览'"
             referrerpolicy="no-referrer"
             class="sp-stage__audio-cover"
             @error="markUrlBroken(previewCoverUrl)"
@@ -776,8 +883,12 @@ async function handleBatchZipSave() {
           <span v-else class="sp-stage__audio-hint">
             {{
               hasDrmMaybeWarning
-                ? "部分流可能受 DRM 加密保护，请先查看下方提示"
-                : "音频流已就绪，可直接后台下载或复制直链"
+                ? isEn
+                  ? "Some streams may be DRM-protected — see notice below"
+                  : "部分流可能受 DRM 加密保护，请先查看下方提示"
+                : isEn
+                  ? "Audio stream ready — download in background or copy link"
+                  : "音频流已就绪，可直接后台下载或复制直链"
             }}
           </span>
         </div>
@@ -796,7 +907,7 @@ async function handleBatchZipSave() {
         <img
           v-else-if="previewCoverUrl"
           :src="previewCoverUrl"
-          alt="作品封面预览"
+          :alt="isEn ? 'Media cover preview' : '作品封面预览'"
           referrerpolicy="no-referrer"
           class="sp-stage__cover"
           @error="markUrlBroken(previewCoverUrl)"
@@ -808,10 +919,16 @@ async function handleBatchZipSave() {
           </svg>
           <span>{{
             activeItem?.state === "deferred"
-              ? "点选分集自动加载播放源"
+              ? isEn
+                ? "Click an episode to load its stream"
+                : "点选分集自动加载播放源"
               : hasDrmMaybeWarning
-                ? "部分流可能受 DRM 加密保护，请先查看下方提示"
-                : "媒体流已就绪，可直接后台下载"
+                ? isEn
+                  ? "Some streams may be DRM-protected — see notice below"
+                  : "部分流可能受 DRM 加密保护，请先查看下方提示"
+                : isEn
+                  ? "Media stream ready for background download"
+                  : "媒体流已就绪，可直接后台下载"
           }}</span>
         </div>
 
@@ -831,9 +948,21 @@ async function handleBatchZipSave() {
           <span
             v-else-if="activeSelectedOption?.muxPair || activeSelectedOption?.isDashMux"
             class="sp-stage__chip sp-stage__chip--mux"
-            title="下载时由后台 Offscreen Mediabunny 自动无损合成音视频轨"
+            :title="
+              isEn
+                ? 'Losslessly muxes video & audio via background Offscreen Mediabunny on download'
+                : '下载时由后台 Offscreen Mediabunny 自动无损合成音视频轨'
+            "
           >
-            {{ activeSelectedOption?.isDashMux ? "DASH 无损合流" : "下载自动无损合流原声" }}
+            {{
+              activeSelectedOption?.isDashMux
+                ? isEn
+                  ? "DASH lossless mux"
+                  : "DASH 无损合流"
+                : isEn
+                  ? "Auto lossless mux"
+                  : "下载自动无损合流原声"
+            }}
           </span>
         </div>
       </div>
@@ -842,20 +971,32 @@ async function handleBatchZipSave() {
       <div class="sp-work-meta">
         <div class="sp-work-meta__badges">
           <span v-if="layoutKind === 'album' && albumItems.length > 1" class="sp-badge sp-badge--accent">
-            {{ platformBadgeText }} · {{ albumItems.length }} 项图集
+            {{
+              isEn
+                ? `${platformBadgeText} · ${albumItems.length} items`
+                : `${platformBadgeText} · ${albumItems.length} 项图集`
+            }}
           </span>
           <span v-else-if="layoutKind === 'mixed'" class="sp-badge sp-badge--accent">
-            {{ platformBadgeText }} · {{ media.items.length }} 项混排
+            {{
+              isEn
+                ? `${platformBadgeText} · ${media.items.length} mixed`
+                : `${platformBadgeText} · ${media.items.length} 项混排`
+            }}
           </span>
           <span
             v-if="isSaved"
             class="sp-badge sp-badge--saved"
-            title="此作品近期已下载保存过，仍可随时重新下载"
+            :title="
+              isEn
+                ? 'Previously saved — you can still download again anytime'
+                : '此作品近期已下载保存过，仍可随时重新下载'
+            "
           >
             <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
               <polyline points="3.5 8.5 6.5 11.5 12.5 4.5" />
             </svg>
-            已保存
+            {{ isEn ? "Saved" : "已保存" }}
           </span>
 
           <div class="sp-work-meta__spacer" />
@@ -864,18 +1005,18 @@ async function handleBatchZipSave() {
             v-if="media.source_url"
             type="button"
             class="sp-link-icon-btn"
-            title="在新标签页打开原作品页"
+            :title="isEn ? 'Open original post in new tab' : '在新标签页打开原作品页'"
             @click="openSafeHttpTab(media.source_url)"
           >
-            原帖 ↗
+            {{ isEn ? "Post ↗" : "原帖 ↗" }}
           </button>
           <button
             type="button"
             class="sp-link-icon-btn"
-            title="强制重新解析最新直链"
+            :title="isEn ? 'Force re-parse fresh direct links' : '强制重新解析最新直链'"
             @click="emit('refresh-parse')"
           >
-            刷新
+            {{ isEn ? "Refresh" : "刷新" }}
           </button>
         </div>
 
@@ -889,7 +1030,7 @@ async function handleBatchZipSave() {
             extractDescriptionTitleFallback(media.description, {
               preserveHashtags: true,
             }) ||
-            `${platformBadgeText} 素材作品`
+            (isEn ? `${platformBadgeText} Media` : `${platformBadgeText} 素材作品`)
           }}
         </h2>
 
@@ -938,7 +1079,7 @@ async function handleBatchZipSave() {
           :title="directCopyButtonTitle"
           @click="handleCopyDirectLink"
         >
-          <span>{{ copiedDirectLink ? "已复制" : "复制直链" }}</span>
+          <span>{{ copiedDirectLink ? (isEn ? "Copied" : "已复制") : (isEn ? "Copy link" : "复制直链") }}</span>
         </button>
       </div>
     </div>
@@ -947,10 +1088,10 @@ async function handleBatchZipSave() {
     <div v-if="layoutKind !== 'single'" class="sp-panel-card">
       <!-- 3-Way Live Photo Mode Pill Selector (Album & Mixed) -->
       <div v-if="(layoutKind === 'album' || layoutKind === 'mixed') && hasLivePhotos" class="sp-live-bar">
-        <span class="sp-live-bar__label">实况保存：</span>
-        <div class="sp-live-pills" role="radiogroup" aria-label="实况照片保存模式">
+        <span class="sp-live-bar__label">{{ isEn ? "Live Photo:" : "实况保存：" }}</span>
+        <div class="sp-live-pills" role="radiogroup" :aria-label="isEn ? 'Live Photo save mode' : '实况照片保存模式'">
           <button
-            v-for="opt in LIVE_PHOTO_FILTER_OPTIONS"
+            v-for="opt in livePhotoFilterOptions"
             :key="opt.value"
             type="button"
             class="sp-live-pill"
@@ -966,14 +1107,18 @@ async function handleBatchZipSave() {
       <template v-if="layoutKind === 'album'">
         <div class="sp-checklist-hd">
           <div class="sp-checklist-hd__title">
-            <span>勾选要保存的条目</span>
+            <span>{{ isEn ? "Select items to save" : "勾选要保存的条目" }}</span>
             <span class="sp-checklist-hd__count">
               {{ checkedCount }} / {{ checkableTotalCount }}
             </span>
           </div>
           <div class="sp-checklist-hd__btns">
-            <button type="button" class="sp-mini-link" @click="selectAllChecklist">全选</button>
-            <button type="button" class="sp-mini-link" @click="invertChecklist">反选</button>
+            <button type="button" class="sp-mini-link" @click="selectAllChecklist">
+              {{ isEn ? "All" : "全选" }}
+            </button>
+            <button type="button" class="sp-mini-link" @click="invertChecklist">
+              {{ isEn ? "Invert" : "反选" }}
+            </button>
           </div>
         </div>
 
@@ -994,7 +1139,7 @@ async function handleBatchZipSave() {
             <img
               v-if="resolveAlbumThumbUrl(item)"
               :src="resolveAlbumThumbUrl(item)"
-              :alt="`图集第 ${idx + 1} 项`"
+              :alt="isEn ? `Album item ${idx + 1}` : `图集第 ${idx + 1} 项`"
               referrerpolicy="no-referrer"
               loading="lazy"
               class="sp-thumb-cell__img"
@@ -1020,8 +1165,8 @@ async function handleBatchZipSave() {
             <button
               type="button"
               class="sp-thumb-cell__zoom"
-              title="放大预览"
-              aria-label="放大预览"
+              :title="isEn ? 'Preview full size' : '放大预览'"
+              :aria-label="isEn ? 'Preview full size' : '放大预览'"
               @click.stop="openAlbumPreview(item)"
             >
               <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -1044,14 +1189,20 @@ async function handleBatchZipSave() {
             :class="{ 'sp-collection-tab--on': activeCollectionIdx === idx }"
             @click="selectCollection(idx)"
           >
-            {{ col.title || `合集 ${idx + 1}` }}
+            {{ col.title || (isEn ? `Collection ${idx + 1}` : `合集 ${idx + 1}`) }}
           </button>
         </div>
 
         <div class="sp-checklist-hd">
           <div class="sp-checklist-hd__title">
-            <span>分P / 剧集列表</span>
-            <span class="sp-checklist-hd__count">已选 {{ checkedCount }} / {{ checkableTotalCount }}</span>
+            <span>{{ isEn ? "Episodes / Parts" : "分P / 剧集列表" }}</span>
+            <span class="sp-checklist-hd__count">
+              {{
+                isEn
+                  ? `${checkedCount} / ${checkableTotalCount}`
+                  : `已选 ${checkedCount} / ${checkableTotalCount}`
+              }}
+            </span>
           </div>
           <div class="sp-checklist-hd__btns">
             <button
@@ -1061,10 +1212,14 @@ async function handleBatchZipSave() {
               data-testid="sp-checklist-only-current"
               @click="selectOnlyActiveChecklist"
             >
-              仅选当前
+              {{ isEn ? "Current" : "仅选当前" }}
             </button>
-            <button type="button" class="sp-mini-link" @click="selectAllChecklist">全选</button>
-            <button type="button" class="sp-mini-link" @click="invertChecklist">反选</button>
+            <button type="button" class="sp-mini-link" @click="selectAllChecklist">
+              {{ isEn ? "All" : "全选" }}
+            </button>
+            <button type="button" class="sp-mini-link" @click="invertChecklist">
+              {{ isEn ? "Invert" : "反选" }}
+            </button>
           </div>
         </div>
 
@@ -1099,10 +1254,26 @@ async function handleBatchZipSave() {
               @click="handleSelectEpisode(ep)"
             >
               <span class="sp-ep-row__p">P{{ ep.index ?? idx + 1 }}</span>
-              <span class="sp-ep-row__title sp-truncate-1">{{ ep.title || `第 ${idx + 1} 集` }}</span>
-              <span v-if="resolvingItemIds.has(ep.id)" class="sp-ep-row__tag sp-ep-row__tag--loading">解析中...</span>
-              <span v-else-if="ep.state === 'deferred'" class="sp-ep-row__tag sp-ep-row__tag--lazy" title="点击预览或直接批量下载时自动按需解析">按需解析</span>
-              <span v-else-if="ep.state === 'unavailable'" class="sp-ep-row__tag sp-ep-row__tag--err">不可用</span>
+              <span class="sp-ep-row__title sp-truncate-1">
+                {{ ep.title || (isEn ? `Episode ${idx + 1}` : `第 ${idx + 1} 集`) }}
+              </span>
+              <span v-if="resolvingItemIds.has(ep.id)" class="sp-ep-row__tag sp-ep-row__tag--loading">
+                {{ isEn ? "Resolving…" : "解析中..." }}
+              </span>
+              <span
+                v-else-if="ep.state === 'deferred'"
+                class="sp-ep-row__tag sp-ep-row__tag--lazy"
+                :title="
+                  isEn
+                    ? 'Resolved automatically on click or batch download'
+                    : '点击预览或直接批量下载时自动按需解析'
+                "
+              >
+                {{ isEn ? "On demand" : "按需解析" }}
+              </span>
+              <span v-else-if="ep.state === 'unavailable'" class="sp-ep-row__tag sp-ep-row__tag--err">
+                {{ isEn ? "Unavailable" : "不可用" }}
+              </span>
               <span v-else-if="ep.duration_ms" class="sp-ep-row__dur">{{ formatDurationMs(ep.duration_ms) }}</span>
             </button>
           </div>
@@ -1113,8 +1284,14 @@ async function handleBatchZipSave() {
       <template v-else-if="layoutKind === 'mixed'">
         <div class="sp-checklist-hd">
           <div class="sp-checklist-hd__title">
-            <span>混排条目列表</span>
-            <span class="sp-checklist-hd__count">已选 {{ checkedCount }} / {{ checkableTotalCount }}</span>
+            <span>{{ isEn ? "Mixed media items" : "混排条目列表" }}</span>
+            <span class="sp-checklist-hd__count">
+              {{
+                isEn
+                  ? `${checkedCount} / ${checkableTotalCount}`
+                  : `已选 ${checkedCount} / ${checkableTotalCount}`
+              }}
+            </span>
           </div>
           <div class="sp-checklist-hd__btns">
             <button
@@ -1124,10 +1301,14 @@ async function handleBatchZipSave() {
               data-testid="sp-checklist-only-current"
               @click="selectOnlyActiveChecklist"
             >
-              仅选当前
+              {{ isEn ? "Current" : "仅选当前" }}
             </button>
-            <button type="button" class="sp-mini-link" @click="selectAllChecklist">全选</button>
-            <button type="button" class="sp-mini-link" @click="invertChecklist">反选</button>
+            <button type="button" class="sp-mini-link" @click="selectAllChecklist">
+              {{ isEn ? "All" : "全选" }}
+            </button>
+            <button type="button" class="sp-mini-link" @click="invertChecklist">
+              {{ isEn ? "Invert" : "反选" }}
+            </button>
           </div>
         </div>
 
@@ -1165,7 +1346,7 @@ async function handleBatchZipSave() {
                 <img
                   v-if="resolveAlbumThumbUrl(item)"
                   :src="resolveAlbumThumbUrl(item)"
-                  :alt="`第 ${idx + 1} 项缩略图`"
+                  :alt="isEn ? `Item ${idx + 1} thumbnail` : `第 ${idx + 1} 项缩略图`"
                   referrerpolicy="no-referrer"
                   loading="lazy"
                   class="sp-mixed-row__thumb-img"
@@ -1180,9 +1361,15 @@ async function handleBatchZipSave() {
               </span>
               <span class="sp-ep-row__title sp-truncate-1">{{ mixedItemDisplayTitle(item, idx) }}</span>
 
-              <span v-if="resolvingItemIds.has(item.id)" class="sp-ep-row__tag sp-ep-row__tag--loading">解析中...</span>
-              <span v-else-if="item.state === 'deferred'" class="sp-ep-row__tag sp-ep-row__tag--lazy">按需解析</span>
-              <span v-else-if="item.state === 'unavailable'" class="sp-ep-row__tag sp-ep-row__tag--err">不可用</span>
+              <span v-if="resolvingItemIds.has(item.id)" class="sp-ep-row__tag sp-ep-row__tag--loading">
+                {{ isEn ? "Resolving…" : "解析中..." }}
+              </span>
+              <span v-else-if="item.state === 'deferred'" class="sp-ep-row__tag sp-ep-row__tag--lazy">
+                {{ isEn ? "On demand" : "按需解析" }}
+              </span>
+              <span v-else-if="item.state === 'unavailable'" class="sp-ep-row__tag sp-ep-row__tag--err">
+                {{ isEn ? "Unavailable" : "不可用" }}
+              </span>
               <span v-else-if="item.duration_ms" class="sp-ep-row__dur">{{ formatDurationMs(item.duration_ms) }}</span>
             </button>
           </div>
@@ -1192,7 +1379,7 @@ async function handleBatchZipSave() {
       <!-- Compact Save-Mode Toggle + Unified Primary Download Action -->
       <div class="sp-batch-actions">
         <div class="sp-save-mode-row">
-          <div class="sp-save-mode-pills" role="radiogroup" aria-label="批量保存方式">
+          <div class="sp-save-mode-pills" role="radiogroup" :aria-label="isEn ? 'Batch save mode' : '批量保存方式'">
             <button
               type="button"
               role="radio"
@@ -1200,10 +1387,14 @@ async function handleBatchZipSave() {
               class="sp-save-mode-pill"
               :class="{ 'sp-save-mode-pill--on': effectiveSaveMode === 'subfolder' }"
               data-save-mode="subfolder"
-              title="逐个流式保存到下载目录的标题子文件夹，零 500 MB 内存打包上限"
+              :title="
+                isEn
+                  ? 'Stream-save files into a titled subfolder under Downloads (no 500 MB ZIP limit)'
+                  : '逐个流式保存到下载目录的标题子文件夹，零 500 MB 内存打包上限'
+              "
               @click="saveMode = 'subfolder'"
             >
-              存子文件夹
+              {{ isEn ? "Subfolder" : "存子文件夹" }}
             </button>
             <button
               type="button"
@@ -1216,7 +1407,7 @@ async function handleBatchZipSave() {
               :title="zipModeTooltip"
               @click="saveMode = 'zip'"
             >
-              打包 ZIP
+              {{ isEn ? "Pack ZIP" : "打包 ZIP" }}
             </button>
           </div>
 
@@ -1227,7 +1418,7 @@ async function handleBatchZipSave() {
             :title="directCopyButtonTitle"
             @click="handleCopyDirectLink"
           >
-            {{ copiedDirectLink ? "已复制" : "复制直链" }}
+            {{ copiedDirectLink ? (isEn ? "Copied" : "已复制") : (isEn ? "Copy link" : "复制直链") }}
           </button>
         </div>
 
@@ -1253,7 +1444,7 @@ async function handleBatchZipSave() {
           data-testid="sp-download-current-only"
           @click="handleSinglePrimaryDownload"
         >
-          仅下载当前项
+          {{ isEn ? "Download current only" : "仅下载当前项" }}
         </button>
       </div>
     </div>
@@ -1270,10 +1461,16 @@ async function handleBatchZipSave() {
       class="sp-panel-card"
     >
       <div class="sp-section-hd">
-        <span class="sp-section-hd__title">画质与音轨选择</span>
+        <span class="sp-section-hd__title">
+          {{ isEn ? "Quality & Audio Tracks" : "画质与音轨选择" }}
+        </span>
         <div class="sp-section-hd__right">
           <span class="sp-section-hd__hint">
-            记忆偏好：{{ formatQualityPreferenceLabel(settings.qualityPreference) }}
+            {{
+              isEn
+                ? `Preset: ${formatQualityPreferenceLabel(settings.qualityPreference, effectiveLocale)}`
+                : `记忆偏好：${formatQualityPreferenceLabel(settings.qualityPreference, effectiveLocale)}`
+            }}
           </span>
           <button
             v-if="qualityDisplayPlan.hasHiddenVariants"
@@ -1285,8 +1482,12 @@ async function handleBatchZipSave() {
           >
             {{
               showAllQualityVariants
-                ? "精简展示"
-                : `全部版本 (${qualityDisplayPlan.totalCount})`
+                ? isEn
+                  ? "Compact"
+                  : "精简展示"
+                : isEn
+                  ? `All (${qualityDisplayPlan.totalCount})`
+                  : `全部版本 (${qualityDisplayPlan.totalCount})`
             }}
           </button>
         </div>
@@ -1325,23 +1526,32 @@ async function handleBatchZipSave() {
                   data-testid="sp-variant-group-badge"
                   :title="formatHiddenGroupTooltip(entry.hiddenVariantCount, entry.hiddenCodecs)"
                 >
-                  +{{ entry.hiddenVariantCount }} 变体
+                  {{ isEn ? `+${entry.hiddenVariantCount} more` : `+${entry.hiddenVariantCount} 变体` }}
                 </span>
                 <span
                   v-if="entry.option.deliveryMode === 'native_direct'"
                   class="sp-variant-badge sp-variant-badge--native"
                   data-testid="native-direct-badge"
-                  title="非白名单域名直链将由 Chrome 原生下载引擎直接保存"
+                  :title="
+                    isEn
+                      ? 'Non-allowlisted direct link will be saved via Chrome native downloader'
+                      : '非白名单域名直链将由 Chrome 原生下载引擎直接保存'
+                  "
                 >
-                  浏览器直下
+                  {{ isEn ? "Browser direct" : "浏览器直下" }}
                 </span>
                 <span
                   v-else-if="entry.option.deliveryMode === 'external_only'"
                   class="sp-variant-badge sp-variant-badge--external"
                   data-testid="external-only-badge"
-                  :title="entry.option.externalOnlyReason || '非白名单流媒体，支持复制直链或打开原帖'"
+                  :title="
+                    localizeExtensionError(entry.option.externalOnlyReason, effectiveLocale) ||
+                    (isEn
+                      ? 'Non-allowlisted stream — copy link or open original post'
+                      : '非白名单流媒体，支持复制直链或打开原帖')
+                  "
                 >
-                  需外链 · 非白名单流
+                  {{ isEn ? "External stream" : "需外链 · 非白名单流" }}
                 </span>
               </div>
               <span class="sp-variant-card__size">{{ entry.option.sizeLabel }}</span>
@@ -1366,7 +1576,11 @@ async function handleBatchZipSave() {
             class="sp-native-notice"
             data-testid="native-direct-notice"
           >
-            该长尾直链域名不在扩展白名单内，将移交浏览器原生下载器直接保存（扩展不代理请求、不读取响应体、不附加 Cookie）。
+            {{
+              isEn
+                ? "This direct-link host is outside the extension allowlist and will be handed to Chrome's native downloader (no proxy, no body inspection, no cookies added)."
+                : "该长尾直链域名不在扩展白名单内，将移交浏览器原生下载器直接保存（扩展不代理请求、不读取响应体、不附加 Cookie）。"
+            }}
           </div>
           <div
             v-else-if="entry.option.deliveryMode === 'external_only'"
@@ -1375,8 +1589,10 @@ async function handleBatchZipSave() {
           >
             <span class="sp-external-fallback__reason">
               {{
-                entry.option.externalOnlyReason ||
-                "该长尾流媒体域名不在扩展权限白名单内，支持复制直链或打开原帖"
+                localizeExtensionError(entry.option.externalOnlyReason, effectiveLocale) ||
+                (isEn
+                  ? "This stream host is outside the extension allowlist — copy link or open original post."
+                  : "该长尾流媒体域名不在扩展权限白名单内，支持复制直链或打开原帖")
               }}
             </span>
             <div class="sp-external-fallback__actions">
@@ -1386,7 +1602,15 @@ async function handleBatchZipSave() {
                 class="sp-btn sp-btn--ghost sp-btn--xs"
                 @click="handleCopyExternalOptionUrl(entry.option)"
               >
-                {{ copiedOptionKey === entry.option.key ? "已复制" : "复制直链" }}
+                {{
+                  copiedOptionKey === entry.option.key
+                    ? isEn
+                      ? "Copied"
+                      : "已复制"
+                    : isEn
+                      ? "Copy link"
+                      : "复制直链"
+                }}
               </button>
               <button
                 v-if="media.source_url"
@@ -1394,7 +1618,7 @@ async function handleBatchZipSave() {
                 class="sp-btn sp-btn--secondary sp-btn--xs"
                 @click="openSafeHttpTab(media.source_url)"
               >
-                打开原帖
+                {{ isEn ? "Open post" : "打开原帖" }}
               </button>
             </div>
           </div>
@@ -1406,6 +1630,7 @@ async function handleBatchZipSave() {
     <SidePanelSubtitlePanel
       :media="media"
       :api-origin="apiOrigin"
+      :locale="effectiveLocale"
       :base-title="
         media.title?.trim() ||
         activeItem?.title?.trim() ||
@@ -1421,7 +1646,7 @@ async function handleBatchZipSave() {
       class="sp-lightbox"
       role="dialog"
       aria-modal="true"
-      aria-label="大图与实况预览"
+      :aria-label="isEn ? 'Full-size & Live Photo preview' : '大图与实况预览'"
       @click.self="previewModalItem = null"
     >
       <div class="sp-lightbox__card">
@@ -1433,7 +1658,7 @@ async function handleBatchZipSave() {
               :class="{ 'sp-live-pill--on': previewLiveMode === 'motion' }"
               @click="previewLiveMode = 'motion'"
             >
-              实况动态
+              {{ isEn ? "Live motion" : "实况动态" }}
             </button>
             <button
               type="button"
@@ -1441,15 +1666,15 @@ async function handleBatchZipSave() {
               :class="{ 'sp-live-pill--on': previewLiveMode === 'image' }"
               @click="previewLiveMode = 'image'"
             >
-              静态封面
+              {{ isEn ? "Still cover" : "静态封面" }}
             </button>
           </div>
-          <span v-else class="sp-lightbox__title">高清预览</span>
+          <span v-else class="sp-lightbox__title">{{ isEn ? "HD Preview" : "高清预览" }}</span>
 
           <button
             type="button"
             class="sp-lightbox__close"
-            aria-label="关闭预览"
+            :aria-label="isEn ? 'Close preview' : '关闭预览'"
             @click="previewModalItem = null"
           >
             ✕
@@ -1477,7 +1702,7 @@ async function handleBatchZipSave() {
           <img
             v-else-if="resolveAlbumThumbUrl(previewModalItem)"
             :src="resolveAlbumThumbUrl(previewModalItem)"
-            alt="预览图"
+            :alt="isEn ? 'Preview image' : '预览图'"
             referrerpolicy="no-referrer"
             class="sp-lightbox__media"
             @error="markUrlBroken(resolveAlbumThumbUrl(previewModalItem))"
