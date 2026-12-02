@@ -4,6 +4,24 @@ All notable user-facing and operational changes to **DokiTool** are documented i
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) starting from the unified `v0.1.0` formal release baseline. Pre-`0.1.0` migration and engineering history is archived in [docs/HISTORY.md](docs/HISTORY.md).
 
+## [0.1.2] - 2026-12-02
+
+Unified `0.1.2` feature, reliability, and verification release across the Go backend, Web SPA (`dokitool-web`), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
+
+### Highlights
+- **Web & Chrome MV3 Extension Resilience (`#111`, `#113`, `#115`, `#118`)**:
+  - Added lossless non-YouTube split MP4 muxing (e.g., Instagram/X/Bilibili video+audio pairs via `offscreen` OPFS + `Mediabunny`) and CORS-blocked gallery image save closure via the MV3 extension bridge (`#115`).
+  - Added 403/410 CDN expiry recovery (`autoReparseCount=1` bounded auto-reparse + manual "刷新链接并重试" / "Refresh & retry" action) across Web and MV3 extension downloads, closing the SE-1 real MV3 Golden Task evaluator to **12/12 (100%)** (`#118`).
+  - Completed `DownloadCard.vue` English i18n with zero CJK leaks in English UI states (`#118`), 16-platform brand/SEO/FAQ parity & EN/A11y polish (`#113`), and non-extension Web multi-P ZIP fallback guards (`#111`).
+- **Agent CLI, Stdio MCP & Multimodal Raw-Material Ingestion (`#112`, `#113`, `#114`, `#117`, `#119`)**:
+  - Added zero-dependency PEP 517 local/offline wheel packaging (`dokitool-agent`, zero `site-packages` top-level pollution), legacy MCP `initialize` protocol negotiation (`2024-11-05`–`2025-11-25`) with hosted `DOKITOOL_API_TOKEN` guard, high-density `inspect` digest, windowed/timestamped `subtitles`, and concurrent `triage` with fail-closed HTTP `401` queue cancellation (`#112`, `#119`).
+  - Added single-parse bounded multi-item downloads (`--all-items` / `item_ids`), direct `file` standalone audio attachment downloads (`--attachment-id` / `attachment_id`), narrow Weibo Referer SSOT, and conditional proxy hints on SSL EOF / network disconnects (`#111`, `#113`, `#114`).
+  - Added optional client-side multimodal raw-material bundle builder (`python -m dokitool_agent.media_bundle`, SE-2) with single-parse compact download, LivePhoto `pair` companion indexing & motion extraction, deferred multi-P `/api/resolve` compact selection & subtitle propagation, stratified local `ffmpeg` keyframes, `ffprobe` descriptors, and optional 16 kHz mono WAV ASR preparation (`#117`, `#119`).
+- **Verification & Operations (`#111`, `#116`, `#118`)**:
+  - Added the cross-surface SE-1 real Chrome MV3 Golden Task harness (`scripts/verify-golden-tasks.mjs`, `tests/golden-tasks/contract.json`), `ffprobe`/ISOBMFF MP4 track checks, and doc-link/SSOT gates (`#113`, `#116`).
+  - Stabilized Go `-race` tests (`stats_test.go` & `generic_named_test.go`) to 3× consecutive zero-flake runs (`#118`).
+  - Updated `ops/examples/snap.caddy` (`header >X-Content-Type-Options nosniff` and `header >Cache-Control "no-store"` in `handle @api`) to eliminate duplicate proxied API headers (`#111`; `caddy_config: true`, `shanghai_node_upgrade: "skip"`, zero changes to Patrol units or runtime pins).
+
 ## [0.1.1] - 2026-12-01
 
 Unified `0.1.1` maintenance and capability release across the Go backend, Web SPA (`dokitool-web`), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
