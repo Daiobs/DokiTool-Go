@@ -129,10 +129,30 @@ export function writeMonitorTheme(mode: MonitorThemeMode): void {
   );
 }
 
+let monitorThemeFrame1 = 0;
+let monitorThemeFrame2 = 0;
+
 export function applyMonitorTheme(mode: MonitorThemeMode): void {
   if (typeof document === "undefined" || !document.documentElement) return;
   const root = document.documentElement;
   const normalized = normalizeMonitorTheme(mode);
+  const hasRaf =
+    typeof window !== "undefined" &&
+    typeof window.requestAnimationFrame === "function" &&
+    typeof window.cancelAnimationFrame === "function";
+
+  if (hasRaf) {
+    if (monitorThemeFrame1) {
+      window.cancelAnimationFrame(monitorThemeFrame1);
+      monitorThemeFrame1 = 0;
+    }
+    if (monitorThemeFrame2) {
+      window.cancelAnimationFrame(monitorThemeFrame2);
+      monitorThemeFrame2 = 0;
+    }
+  }
+  root.classList?.add?.("theme-switching");
+
   if (normalized === "light" || normalized === "dark") {
     if (typeof root.setAttribute === "function") {
       root.setAttribute("data-theme", normalized);
@@ -147,6 +167,21 @@ export function applyMonitorTheme(mode: MonitorThemeMode): void {
     if (root.dataset) {
       delete root.dataset.theme;
     }
+  }
+
+  if (document.body) {
+    void document.body.offsetHeight;
+  }
+  if (hasRaf) {
+    monitorThemeFrame1 = window.requestAnimationFrame(() => {
+      monitorThemeFrame1 = 0;
+      monitorThemeFrame2 = window.requestAnimationFrame(() => {
+        monitorThemeFrame2 = 0;
+        root.classList?.remove?.("theme-switching");
+      });
+    });
+  } else {
+    root.classList?.remove?.("theme-switching");
   }
 }
 

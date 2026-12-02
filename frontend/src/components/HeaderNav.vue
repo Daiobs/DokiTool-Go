@@ -208,7 +208,7 @@ const handleKeydown = (e) => {
             class="theme-colors w-9 h-9 inline-flex items-center justify-center shrink-0 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-indigo-600 dark:hover:text-indigo-400 ux-focus"
             :aria-label="isDark ? 'Switch to light mode' : 'Switch to dark mode'"
           >
-            <AppIcon :class="['fas text-sm transition-transform duration-300', isDark ? 'fa-sun' : 'fa-moon']"></AppIcon>
+            <AppIcon :class="['fas text-base', isDark ? 'fa-sun' : 'fa-moon']"></AppIcon>
           </button>
 
           <button

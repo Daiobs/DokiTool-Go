@@ -247,6 +247,13 @@
   -webkit-tap-highlight-color: transparent;
 }
 
+html.theme-switching,
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: none !important;
+}
+
 html,
 body {
   margin: 0;

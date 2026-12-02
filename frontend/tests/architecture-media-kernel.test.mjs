@@ -1789,4 +1789,16 @@ test("Theme switching CSS invariants: opaque html root, variable-driven root scr
   assert.ok(monThemeBlock, "monitor.css must define .mon-theme-btn");
   assert.match(monThemeBlock[1], /justify-content\s*:\s*center\b/);
   assert.match(monThemeBlock[1], /min-width\s*:\s*\d+px\b/);
+
+  // 7) Atomic theme switching suppresses transitions cleanly (no 300ms body transition lag or rapid-toggle strobe)
+  assert.doesNotMatch(styleCss, /^body,\s*\n?\.theme-colors\s*\{/m, "body must not lag behind html with a 300ms theme transition");
+  assert.match(styleCss, /html\.theme-switching[\s\S]*transition\s*:\s*none\s*!important/);
+  assert.match(monitorCss, /html\.theme-switching[\s\S]*transition\s*:\s*none\s*!important/);
+  const appVue = fs.readFileSync(path.join(frontendRoot, "src/App.vue"), "utf8");
+  assert.match(appVue, /classList\?\.add\?\.\(["']theme-switching["']\)/);
+
+  // 8) Light-mode sun icon uses crisp 24x24 solid-core + detached rays (not gear-like hollow FA6 sun)
+  const iconPathsTs = fs.readFileSync(path.join(frontendRoot, "src/utils/iconPaths.ts"), "utf8");
+  assert.match(iconPathsTs, /"sun":\s*\{\s*"viewBox":\s*"0 0 24 24"/);
+  assert.doesNotMatch(iconPathsTs, /M361\.5 1\.2c5 2\.1/);
 });

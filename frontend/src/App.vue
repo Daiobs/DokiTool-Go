@@ -458,11 +458,56 @@ const formatDuration = (seconds) => {
   return `${m}:${String(s).padStart(2, "0")}`;
 };
 
+let themeSwitchFrame1 = 0;
+let themeSwitchFrame2 = 0;
+
+const cancelThemeSwitchCleanup = () => {
+  if (typeof window === "undefined" || typeof window.cancelAnimationFrame !== "function") return;
+  if (themeSwitchFrame1) {
+    window.cancelAnimationFrame(themeSwitchFrame1);
+    themeSwitchFrame1 = 0;
+  }
+  if (themeSwitchFrame2) {
+    window.cancelAnimationFrame(themeSwitchFrame2);
+    themeSwitchFrame2 = 0;
+  }
+};
+
+const applyDocumentTheme = (dark) => {
+  const root = document.documentElement;
+  if (!root) return;
+  const hasRaf =
+    typeof window !== "undefined" &&
+    typeof window.requestAnimationFrame === "function" &&
+    typeof window.cancelAnimationFrame === "function";
+  cancelThemeSwitchCleanup();
+  root.classList?.add?.("theme-switching");
+  root.classList?.toggle?.("dark", dark);
+  if (root.style) {
+    root.style.colorScheme = dark ? "dark" : "light";
+  }
+  // Flush the entire layout/style tree while CSS transitions are suppressed so
+  // html, body, header, cards, and scrollbar commit in one atomic paint frame.
+  if (document.body) {
+    void document.body.offsetHeight;
+  }
+  if (hasRaf) {
+    themeSwitchFrame1 = window.requestAnimationFrame(() => {
+      themeSwitchFrame1 = 0;
+      themeSwitchFrame2 = window.requestAnimationFrame(() => {
+        themeSwitchFrame2 = 0;
+        root.classList?.remove?.("theme-switching");
+      });
+    });
+  } else {
+    root.classList?.remove?.("theme-switching");
+  }
+};
+
 const toggleTheme = () => {
   isDark.value = !isDark.value;
   persistPreference("theme", isDark.value ? "dark" : "light");
-  document.documentElement.classList.toggle("dark", isDark.value);
-  document.documentElement.style.colorScheme = isDark.value ? "dark" : "light";
+  applyDocumentTheme(isDark.value);
 };
 
 const setLocale = (lang) => {
@@ -518,8 +563,7 @@ onMounted(() => {
   const preferences = readBrowserPreferences();
   isDark.value = preferences.isDark;
   locale.value = preferences.locale;
-  document.documentElement.classList.toggle("dark", isDark.value);
-  document.documentElement.style.colorScheme = isDark.value ? "dark" : "light";
+  applyDocumentTheme(isDark.value);
   document.documentElement.lang = locale.value;
   showInAppBanner.value = isInAppBrowser();
   isReady.value = true;
@@ -531,6 +575,8 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  cancelThemeSwitchCleanup();
+  document.documentElement?.classList?.remove?.("theme-switching");
   document.removeEventListener("visibilitychange", onVisibilityOrFocus);
   window.removeEventListener("focus", onVisibilityOrFocus);
   window.removeEventListener("vite:preloadError", onVitePreloadError);
