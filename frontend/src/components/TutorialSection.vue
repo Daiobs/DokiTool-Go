@@ -51,7 +51,7 @@ const iconPaths = {
           </svg>
         </div>
         <h4 class="font-semibold mb-2">{{ step.title }}</h4>
-        <p class="text-sm text-gray-500 dark:text-gray-400">{{ step.body }}</p>
+        <p class="text-sm text-gray-500 dark:text-gray-400 md:min-h-[3.75rem]">{{ step.body }}</p>
       </div>
     </div>
   </section>

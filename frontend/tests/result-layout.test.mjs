@@ -805,25 +805,54 @@ test('Bilibili DASH mux variants: uncluttered uninstalled state (no purple banne
     assert.equal(connView.elements('rs-ext-hint').length, 0, 'bottom install hint must be hidden when extension is connected');
     assert.equal(connView.elements('rs-bili-dash-callout').length, 0);
 
-    // 3. Quality tab unlocks all 3 1080p DASH variants canonically sorted ABOVE 720p (H.264 > HEVC > AV1 > 720p)
-    // AND automatically upgrades active selection to 1080p H.264 upon extension connect!
+    // 3. Quality tab unlocks all 3 1080p DASH variants canonically sorted ABOVE 720p (H.264 > HEVC > AV1 > 720p),
+    // folds same-tier 1080p DASH variants in compact view (+2 变体), allows expanding to all 4,
+    // and preserves active non-primary selection (e.g. AV1) when collapsing back!
     await connView.tab('画质选项');
-    const items = connView.elements('rs-backup-item');
-    assert.equal(items.length, 4, '720p + 3 unlocked 1080p DASH variants should all be selectable');
-    assert.equal(items[0].props['data-extension-mux'], true);
-    assert.ok(textOf(items[0]).includes('1080p'));
-    assert.ok(textOf(items[0]).includes('扩展无损合流'));
-    assert.ok(textOf(items[0]).includes('当前已选'), 'top-ranked 1080p H.264 must be auto-selected on extension connect');
+    const compactItems = connView.elements('rs-backup-item');
+    assert.equal(compactItems.length, 2, 'compact view folds 3 1080p DASH variants into 1 card + 720p');
+    assert.equal(compactItems[0].props['data-extension-mux'], true);
+    assert.ok(textOf(compactItems[0]).includes('1080p'));
+    assert.ok(textOf(compactItems[0]).includes('扩展无损合流'));
+    assert.ok(textOf(compactItems[0]).includes('+2 变体'), 'compact 1080p DASH card must disclose folded codec variants');
+    assert.ok(textOf(compactItems[0]).includes('当前已选'), 'top-ranked 1080p H.264 must be auto-selected on extension connect');
     assert.deepEqual(connView.state.value.selection.currentSelection.value, { variant_id: 'mux-1080p-avc' });
+    assert.ok(textOf(compactItems[1]).includes('720p'), '720p durl sorts after unlocked 1080p DASH options');
+
+    // Expand to all 4 downloadable versions, select AV1, collapse back -> AV1 stays promoted and active!
+    const toggleBtn = connView.elements('rs-quality-display-toggle')[0];
+    assert.ok(toggleBtn, 'expected 全部可下载版本 toggle button');
+    assert.ok(textOf(toggleBtn).includes('全部可下载版本 (4)'));
+    toggleBtn.props.onClick();
+    await connView.flush();
+
+    const items = connView.elements('rs-backup-item');
+    assert.equal(items.length, 4, 'expanded view exposes all 4 selectable versions (3x 1080p DASH + 720p)');
     assert.ok(textOf(items[3]).includes('720p'), '720p durl sorts after unlocked 1080p DASH options');
 
+    // Pick AV1 (index 2) and collapse back to compact view -> AV1 must remain visible & active
+    items[2].props.onClick();
+    await connView.flush();
+    assert.deepEqual(connView.state.value.selection.currentSelection.value, { variant_id: 'mux-1080p-av1' });
+    connView.elements('rs-quality-display-toggle')[0].props.onClick();
+    await connView.flush();
+    const collapsedAfterAv1 = connView.elements('rs-backup-item');
+    assert.equal(collapsedAfterAv1.length, 2);
+    assert.ok(textOf(collapsedAfterAv1[0]).includes('AV1'), 'collapsing after picking AV1 must promote AV1 in compact view');
+    assert.ok(textOf(collapsedAfterAv1[0]).includes('当前已选'));
+
+    // Re-expand to verify manual switch to 720p and back to 1080p H.264 DASH
+    connView.elements('rs-quality-display-toggle')[0].props.onClick();
+    await connView.flush();
+    const expandedAgain = connView.elements('rs-backup-item');
+
     // 4. Manual switch to 720p is respected; switching back to 1080p DASH keeps playable 720p <video> preview, enables primary 下载视频 CTA, and emits download-main!
-    items[3].props.onClick();
+    expandedAgain[3].props.onClick();
     await connView.flush();
     assert.deepEqual(connView.state.value.selection.currentSelection.value, { variant_id: 'durl-720p' });
     assert.equal(connView.state.value.selection.hasManualChoice(biliItem.id), true);
 
-    items[0].props.onClick();
+    expandedAgain[0].props.onClick();
     await connView.flush();
     assert.deepEqual(connView.state.value.selection.currentSelection.value, { variant_id: 'mux-1080p-avc' });
     assert.equal(connView.elements('rs-video')[0].props.src, durlUrl, 'video stage keeps playable durl fallback while 1080p DASH is selected');

@@ -68,6 +68,7 @@ export interface ItemSnapshot {
   choice: MediaSelection | null;
   pinned?: boolean;
   title?: string;
+  description?: string;
   author?: string;
   contentId?: string;
   total: number;
@@ -398,6 +399,7 @@ export const filenameFor = (
       snapshot.hasClientHelper && snapshot.item.type === "audio",
     ),
     workTitle: snapshot.title,
+    workDescription: snapshot.description,
     itemTitle: snapshot.item.title,
     authorName: snapshot.author,
     fallback: platformFallback,
@@ -483,6 +485,7 @@ export function createSnapshotHelpers(deps: {
       pinned: Boolean(choice?.source_id),
       selectionKey: JSON.stringify(choice),
       title: videoStore.resultData?.title,
+      description: videoStore.resultData?.description,
       author: videoStore.resultData?.author?.name,
       contentId: videoStore.resultData?.content_id,
       total: videoStore.resultData?.items?.length ?? 1,

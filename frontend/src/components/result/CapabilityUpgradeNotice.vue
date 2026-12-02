@@ -172,7 +172,7 @@ const copy = computed(() => {
   font-family: inherit;
 }
 
-:global(.dark) .rs-upgrade-notice {
+.dark .rs-upgrade-notice {
   --cun-bg: #1e293b;
   --cun-bg-subtle: #334155;
   --cun-fg: #f1f5f9;

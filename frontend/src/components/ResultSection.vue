@@ -32,6 +32,7 @@ import {
   shouldAutoUpgradeDefaultVariant,
 } from "../core/media";
 import {
+  formatCodecLabel,
   variantLabel,
   groupVariantsForDisplay,
 } from "../utils/mediaSources";
@@ -529,6 +530,12 @@ watch(
   { immediate: true },
 );
 const showAllQualityVariants = ref(false);
+watch(
+  () => [props.resultVersion, currentItem.value?.id],
+  () => {
+    showAllQualityVariants.value = false;
+  },
+);
 const downloadableQualityOptions = computed(() =>
   allQualityOptions.value.filter((option) => option.downloadable),
 );
@@ -559,6 +566,18 @@ const qualityGroups = computed(() =>
 const hasHiddenQualityVariants = computed(
   () => qualityGroups.value.length < downloadableQualityOptions.value.length,
 );
+const resolveVariantVideoCodec = (variant) => {
+  if (!variant || variant.state === "deferred") return "";
+  const direct = variant.metadata?.video_codec;
+  if (direct) return formatCodecLabel(direct);
+  if (variant.delivery?.kind === "mux") {
+    const vid = variant.delivery.resources?.find((r) => r.role === "video");
+    if (vid?.metadata?.video_codec) {
+      return formatCodecLabel(vid.metadata.video_codec);
+    }
+  }
+  return "";
+};
 const qualityOptions = computed(() => {
   if (showAllQualityVariants.value) return downloadableQualityOptions.value;
   const optionsById = new Map(
@@ -568,8 +587,24 @@ const qualityOptions = computed(() => {
     ]),
   );
   return qualityGroups.value.map((group) => {
-    const options = group.map((variant) => optionsById.get(variant.id));
-    return options.find((option) => option.active) || options[0];
+    const options = group
+      .map((variant) => optionsById.get(variant.id))
+      .filter(Boolean);
+    const chosen = options.find((option) => option.active) || options[0];
+    if (!chosen || options.length <= 1) return chosen;
+    const others = options.filter((opt) => opt !== chosen);
+    const hiddenCodecs = Array.from(
+      new Set(
+        others
+          .map((opt) => resolveVariantVideoCodec(opt.variant))
+          .filter(Boolean),
+      ),
+    );
+    return {
+      ...chosen,
+      hiddenVariantCount: others.length,
+      hiddenCodecs,
+    };
   });
 });
 const hasBackup = computed(() => allQualityOptions.value.length > 0);
@@ -1607,7 +1642,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
   cursor: pointer;
   font-family: inherit;
 }
-:global(.dark) .rs-header-badge--platform {
+.dark .rs-header-badge--platform {
   background: linear-gradient(
     135deg,
     rgba(148, 163, 184, 0.18),
@@ -1616,7 +1651,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
   color: #e2e8f0;
   border-color: rgba(148, 163, 184, 0.28);
 }
-:global(.dark) .rs-header-badge--platform-generic {
+.dark .rs-header-badge--platform-generic {
   background: linear-gradient(
     135deg,
     rgba(34, 211, 238, 0.18),
@@ -1625,7 +1660,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
   color: #67e8f9;
   border-color: rgba(34, 211, 238, 0.3);
 }
-:global(.dark) .rs-header-badge--audio {
+.dark .rs-header-badge--audio {
   background: linear-gradient(
     135deg,
     rgba(16, 185, 129, 0.22),
@@ -1707,12 +1742,12 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
 .rs-ext-update-pill-icon {
   font-size: 0.625rem;
 }
-:global(.dark) .rs-ext-update-pill {
+.dark .rs-ext-update-pill {
   background: rgba(245, 158, 11, 0.16);
   border-color: rgba(251, 191, 36, 0.36);
   color: #fcd34d;
 }
-:global(.dark) .rs-ext-update-pill:hover {
+.dark .rs-ext-update-pill:hover {
   background: rgba(245, 158, 11, 0.24);
   border-color: rgba(251, 191, 36, 0.55);
 }
@@ -1735,7 +1770,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
   font-weight: 600;
   text-decoration: underline;
 }
-:global(.dark) .rs-playback-error {
+.dark .rs-playback-error {
   background: #3b2d14;
   color: #fde68a;
   border-color: #a16207;

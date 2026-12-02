@@ -292,6 +292,7 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
             statusText: "已完成",
             percent: 100,
             loaded: task.total > 0 ? task.total : task.loaded,
+            totalIsExact: true,
             speed: 0,
             chromeDownloadId: record.downloadId,
             ...(filenameWarning ? { filenameWarning } : {}),
@@ -473,6 +474,7 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
       percent: Math.max(latestTask.percent, 99),
       loaded: msg.sizeBytes ?? latestTask.loaded,
       total: msg.sizeBytes ?? latestTask.total,
+      totalIsExact: msg.sizeBytes !== undefined ? true : latestTask.totalIsExact,
       speed: 0,
       chromeDownloadId: downloadId,
       updatedAt: nowFn(),
@@ -639,10 +641,10 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
 
     tasks.set(taskId, {
       ...latestBeforeStart,
-      status: enrichedSpec.kind === "youtube_mux" ? "muxing" : "downloading",
+      status: "downloading",
       statusText:
         enrichedSpec.kind === "youtube_mux"
-          ? "正在准备 YouTube 无损合流..."
+          ? "正在准备 YouTube 音视频下载..."
           : enrichedSpec.kind === "dash_mux"
             ? "正在准备音视频无损合流..."
             : "正在准备下载...",
@@ -818,6 +820,9 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
             percent: msg.percent,
             loaded: msg.loaded,
             total: msg.total,
+            ...(msg.totalIsExact !== undefined
+              ? { totalIsExact: msg.totalIsExact }
+              : {}),
             speed: msg.speed,
             updatedAt: nowFn(),
           });

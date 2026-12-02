@@ -8,6 +8,7 @@ import {
 import {
   audioTrackRoleRank,
   buildCanonicalArchiveStem, buildCanonicalVariantDescriptor, compareCanonicalVariantDesc,
+  extractDescriptionTitleFallback,
   isPlaceholderPartTitle, nonAlbumGroupsOf, resolveVariantResolution, sortVariantsCanonical,
 } from "../core/media";
 import { formatCodecLabel } from "../utils/mediaSources";
@@ -651,8 +652,12 @@ export const shouldStreamBatchViaMultiPart = (layoutKind: SidePanelLayoutKind, e
   layoutKind === "multi_video" || entries.some((e) => e.item.state === "deferred");
 
 export const resolveBatchWorkSubfolderName = (
-  media: Pick<UnifiedMedia, "title" | "author" | "platform" | "content_id">,
-): string => media.title?.trim() || media.author?.name?.trim() || `${media.platform}_${media.content_id || "media"}`;
+  media: Pick<UnifiedMedia, "title" | "description" | "author" | "platform" | "content_id">,
+): string =>
+  media.title?.trim() ||
+  extractDescriptionTitleFallback(media.description) ||
+  media.author?.name?.trim() ||
+  `${media.platform}_${media.content_id || "media"}`;
 
 export function resolveChecklistItemEpisodeStem(item: Pick<MediaItem, "type" | "title">, workSubfolder: string): string | undefined {
   if (item.type === "image") return undefined;
@@ -661,7 +666,7 @@ export function resolveChecklistItemEpisodeStem(item: Pick<MediaItem, "type" | "
 }
 
 export function decideBatchNamingPolicy(params: {
-  media: Pick<UnifiedMedia, "title" | "author" | "platform" | "content_id">;
+  media: Pick<UnifiedMedia, "title" | "description" | "author" | "platform" | "content_id">;
   layoutKind: SidePanelLayoutKind; requestedSaveMode: BatchSaveMode;
   zipDecision: { ok: boolean; reason: string }; subfolderPrefix?: string; totalCount: number;
   item?: Pick<MediaItem, "type" | "title">; ordinalIndex?: number; ext?: string;

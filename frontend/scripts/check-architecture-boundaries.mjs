@@ -65,6 +65,7 @@ const PLANNING_FORBIDDEN_TARGETS = new Set([
   "extension/extensionDownload",
   "extension/offscreen",
   "extension/dashMuxDownload",
+  "extension/youtubeMuxDownload",
   "extension/opfsStreamTransfer",
   "extension/youtubeExtensionBridge",
 ]);
@@ -85,6 +86,7 @@ const VIEW_MODEL_FORBIDDEN_TARGETS = new Set([
   "extension/extensionDownload",
   "extension/offscreen",
   "extension/dashMuxDownload",
+  "extension/youtubeMuxDownload",
   "extension/opfsStreamTransfer",
   "extension/youtubeExtensionBridge",
   "extension/storage",
@@ -281,21 +283,221 @@ function checkExtensionImportDirections(
 
 function extractStyleBlocks(filePath, source) {
   if (!filePath.endsWith(".vue")) {
-    return [{ css: source, baseLine: 1 }];
+    return [{ css: source, baseLine: 1, scoped: false }];
   }
   const blocks = [];
-  const re = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
+  const re = /<style\b([^>]*)>([\s\S]*?)<\/style>/gi;
   let match;
   while ((match = re.exec(source)) !== null) {
     const prefix = source.slice(0, match.index);
     const baseLine = prefix.split("\n").length;
-    blocks.push({ css: match[1], baseLine });
+    const scoped = /\bscoped\b/i.test(match[1]);
+    blocks.push({ css: match[2], baseLine, scoped });
   }
   return blocks;
 }
 
 function stripCssComments(css) {
   return css.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
+}
+
+const BARE_DARK_FORBIDDEN_PROPS = new Set([
+  "background",
+  "background-color",
+  "background-image",
+  "color",
+  "box-shadow",
+  "border",
+  "border-color",
+  "border-top-color",
+  "border-right-color",
+  "border-bottom-color",
+  "border-left-color",
+]);
+
+const NESTED_AT_RULES = new Set([
+  "media",
+  "supports",
+  "layer",
+  "container",
+  "document",
+  "scope",
+]);
+
+function findMatchingBrace(css, openIdx) {
+  let depth = 0;
+  let quote = "";
+  for (let i = openIdx; i < css.length; i++) {
+    const ch = css[i];
+    if (quote) {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function splitTopLevelCss(input, delimiter) {
+  const parts = [];
+  let start = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let quote = "";
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (quote) {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === "(") {
+      parenDepth++;
+    } else if (ch === ")") {
+      parenDepth = Math.max(0, parenDepth - 1);
+    } else if (ch === "[") {
+      bracketDepth++;
+    } else if (ch === "]") {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+    } else if (ch === delimiter && parenDepth === 0 && bracketDepth === 0) {
+      parts.push(input.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(input.slice(start));
+  return parts;
+}
+
+function walkCssStyleRules(css, startOffset = 0, endOffset = css.length, out = []) {
+  let preludeStart = startOffset;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let quote = "";
+
+  for (let i = startOffset; i < endOffset; i++) {
+    const ch = css[i];
+    if (quote) {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth++;
+      continue;
+    }
+    if (ch === ")") {
+      parenDepth = Math.max(0, parenDepth - 1);
+      continue;
+    }
+    if (ch === "[") {
+      bracketDepth++;
+      continue;
+    }
+    if (ch === "]") {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      continue;
+    }
+    if (parenDepth > 0 || bracketDepth > 0) continue;
+
+    if (ch === ";") {
+      preludeStart = i + 1;
+    } else if (ch === "{") {
+      const closeIdx = findMatchingBrace(css, i);
+      if (closeIdx === -1 || closeIdx >= endOffset) break;
+      const prelude = css.slice(preludeStart, i).trim();
+      if (prelude.startsWith("@")) {
+        const atMatch = /^@([a-zA-Z-]+)/.exec(prelude);
+        const atName = atMatch ? atMatch[1].toLowerCase() : "";
+        if (NESTED_AT_RULES.has(atName)) {
+          walkCssStyleRules(css, i + 1, closeIdx, out);
+        }
+      } else if (prelude) {
+        out.push({
+          selectorText: prelude,
+          body: css.slice(i + 1, closeIdx),
+          index: preludeStart,
+        });
+      }
+      i = closeIdx;
+      preludeStart = closeIdx + 1;
+    }
+  }
+  return out;
+}
+
+function checkScopedGlobalDarkTruncation(targetFrontendRoot, filePath, rawSource, violations) {
+  if (!filePath.endsWith(".vue")) return;
+  const rel = toPosixRel(targetFrontendRoot, filePath);
+  const blocks = extractStyleBlocks(filePath, rawSource);
+  for (const { css, baseLine, scoped } of blocks) {
+    if (!scoped) continue;
+    const cleaned = stripCssComments(css);
+    const re = /:global\(\s*([^)]+)\)\s*(?=[>+~.#:\[\w*-])/g;
+    let match;
+    while ((match = re.exec(cleaned)) !== null) {
+      const inner = match[1].trim();
+      const lineOffset = cleaned.slice(0, match.index).split("\n").length - 1;
+      const lineNo = baseLine + lineOffset;
+      violations.push(
+        `[css-scoped-global-truncation] ${rel}:${lineNo}: Vue <style scoped> truncates ":global(${inner}) ..." into a bare global selector; write "${inner} <selector>" directly instead`,
+      );
+    }
+  }
+}
+
+function checkDistBareDarkVisualRules(targetFrontendRoot, filePath, rawSource, violations) {
+  const rel = toPosixRel(targetFrontendRoot, filePath);
+  const cleaned = stripCssComments(rawSource);
+  const rules = walkCssStyleRules(cleaned);
+  for (const rule of rules) {
+    const selectors = splitTopLevelCss(rule.selectorText, ",").map((s) =>
+      s.trim().replace(/\s+/g, " "),
+    );
+    const hasBareDark = selectors.some(
+      (sel) => sel === ".dark" || /^:(?:is|where)\(\s*\.dark\s*\)$/.test(sel),
+    );
+    if (!hasBareDark) continue;
+
+    const badProps = [];
+    for (const decl of splitTopLevelCss(rule.body, ";")) {
+      const colonIdx = decl.indexOf(":");
+      if (colonIdx === -1) continue;
+      const prop = decl.slice(0, colonIdx).trim().toLowerCase();
+      if (!prop || prop.startsWith("--")) continue;
+      if (BARE_DARK_FORBIDDEN_PROPS.has(prop)) {
+        badProps.push(prop);
+      }
+    }
+    if (badProps.length > 0) {
+      const lineNo = cleaned.slice(0, rule.index).split("\n").length;
+      violations.push(
+        `[css-bare-dark-visual-rule] ${rel}:${lineNo}: bare ".dark" rule sets visual property (${[...new Set(badProps)].join(", ")}); scope under a target element/descendant (e.g. "html.dark" or ".dark .target")`,
+      );
+    }
+  }
 }
 
 function checkWhiteGradientCssRules(filePath, rawSource, violations) {
@@ -435,12 +637,13 @@ export function runArchitectureBoundaryCheck(options = {}) {
     }
   }
 
-  // 2. CSS solid-fallback + forced-colors gate across src/** and dist/assets/*.css
+  // 2. CSS solid-fallback + scoped :global() truncation + forced-colors gate across src/** and dist/assets/*.css
   for (const filePath of walkFiles(targetSrcRoot, [".css", ".vue"])) {
     cssFilesChecked++;
     const raw = fs.readFileSync(filePath, "utf8");
     checkWhiteGradientCssRules(filePath, raw, violations);
     checkTailwindGradientWhiteText(filePath, raw, violations);
+    checkScopedGlobalDarkTruncation(targetFrontendRoot, filePath, raw, violations);
   }
 
   const styleCssPath = path.join(targetSrcRoot, "style.css");
@@ -466,6 +669,7 @@ export function runArchitectureBoundaryCheck(options = {}) {
       distCssFilesChecked++;
       const raw = fs.readFileSync(filePath, "utf8");
       checkWhiteGradientCssRules(filePath, raw, violations);
+      checkDistBareDarkVisualRules(targetFrontendRoot, filePath, raw, violations);
     }
   }
 

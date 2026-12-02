@@ -3,6 +3,13 @@
 // and Web URL/mux-pair helpers.
 
 import {
+  extractAv1SequenceHeaderFromAv1C,
+  extractAv1SequenceHeaderObu,
+  isAv1VideoCodec,
+  patchAv1ConfigInMoov,
+  patchAv1ConfigInMp4Buffer,
+} from "./av1Mp4Patch.js";
+import {
   MIN_YOUTUBE_HELPER_VERSION,
   extractVisitorDataFromSwResponse,
   isHelperVersionSupported,
@@ -44,6 +51,8 @@ export function computeOpfsCleanupDelayMs(byteLength) {
 export const DEFAULT_MUX_CHUNK_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_MUX_AUDIO_CHUNK_BYTES = 1 * 1024 * 1024;
 export const DEFAULT_MUX_INITIAL_CHUNK_BYTES = 512 * 1024;
+const DEFAULT_MUX_VIDEO_CACHE_BYTES = 64 * 1024 * 1024;
+const DEFAULT_MUX_AUDIO_CACHE_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_MUX_PROGRESS_THROTTLE_MS = 200;
 export const DEFAULT_MUX_VIDEO_CONCURRENCY = 3;
 export const DEFAULT_MUX_AUDIO_CONCURRENCY = 2;
@@ -220,13 +229,14 @@ export function createUserscriptController(options = {}) {
 
   function wrapLocalWritableStream(rawWritable) {
     if (!rawWritable || typeof rawWritable !== "object") {
-      return { stream: null, forceAbort: async () => {} };
+      return { stream: null, setBeforeClose() {}, forceAbort: async () => {} };
     }
     const hasGetWriter = typeof rawWritable.getWriter === "function";
     const hasWrite = typeof rawWritable.write === "function";
     if (typeof WritableStream !== "function") {
       return {
         stream: rawWritable,
+        setBeforeClose() {},
         async forceAbort(reason) {
           try {
             await rawWritable.abort?.(reason);
@@ -237,9 +247,50 @@ export function createUserscriptController(options = {}) {
       };
     }
     if (!hasGetWriter && !hasWrite) {
-      return { stream: null, forceAbort: async () => {} };
+      return { stream: null, setBeforeClose() {}, forceAbort: async () => {} };
     }
     let underlyingWriter = null;
+    let beforeCloseHook = null;
+    let maxWrittenEnd = 0;
+    let seqCursor = 0;
+
+    const recordWriteSpan = (chunk) => {
+      if (chunk instanceof Uint8Array) {
+        seqCursor += chunk.byteLength;
+        if (seqCursor > maxWrittenEnd) maxWrittenEnd = seqCursor;
+        return;
+      }
+      if (chunk && typeof chunk === "object") {
+        const dataLen =
+          chunk.data instanceof Uint8Array
+            ? chunk.data.byteLength
+            : chunk.data instanceof ArrayBuffer
+              ? chunk.data.byteLength
+              : ArrayBuffer.isView(chunk.data)
+                ? chunk.data.byteLength
+                : 0;
+        if (dataLen > 0) {
+          const startPos =
+            typeof chunk.position === "number" &&
+            Number.isFinite(chunk.position) &&
+            chunk.position >= 0
+              ? chunk.position
+              : seqCursor;
+          seqCursor = startPos + dataLen;
+          if (seqCursor > maxWrittenEnd) maxWrittenEnd = seqCursor;
+        }
+      }
+    };
+
+    const writeRaw = async (chunk) => {
+      if (underlyingWriter) {
+        await underlyingWriter.write(chunk);
+      } else {
+        await rawWritable.write(chunk);
+      }
+      recordWriteSpan(chunk);
+    };
+
     const stream = new WritableStream({
       start() {
         if (hasGetWriter && !hasWrite) {
@@ -247,13 +298,15 @@ export function createUserscriptController(options = {}) {
         }
       },
       async write(chunk) {
-        if (underlyingWriter) {
-          await underlyingWriter.write(chunk);
-        } else {
-          await rawWritable.write(chunk);
-        }
+        await writeRaw(chunk);
       },
       async close() {
+        if (typeof beforeCloseHook === "function") {
+          await beforeCloseHook({
+            maxWrittenEnd,
+            writePatch: (patchChunk) => writeRaw(patchChunk),
+          });
+        }
         if (underlyingWriter) {
           await underlyingWriter.close();
           try {
@@ -282,6 +335,9 @@ export function createUserscriptController(options = {}) {
     });
     return {
       stream,
+      setBeforeClose(fn) {
+        beforeCloseHook = typeof fn === "function" ? fn : null;
+      },
       async forceAbort(reason) {
         try {
           await stream.abort(reason);
@@ -425,6 +481,7 @@ export function createUserscriptController(options = {}) {
       return {
         mode: "stream_picker",
         writable: wrapped.stream,
+        setBeforeClose: wrapped.setBeforeClose,
         tempName: null,
         async verifyResolvedSize() {
           return true;
@@ -539,6 +596,7 @@ export function createUserscriptController(options = {}) {
           return {
             mode: "opfs",
             writable: wrapped.stream,
+            setBeforeClose: wrapped.setBeforeClose,
             tempName,
             async verifyResolvedSize(actualBytes) {
               const remaining = quota - usage;
@@ -1094,13 +1152,16 @@ export function createUserscriptController(options = {}) {
       let lastReportedLoaded = 0;
       let lastEmitAt = 0;
       let currentStatusText = "";
+      let currentPhase = "downloading";
       const emitProgress = (force = false) => {
         if (!stream || cancelState.aborted) return;
         const nowMs = now();
         if (!force && progressThrottleMs > 0 && nowMs - lastEmitAt < progressThrottleMs) {
           return;
         }
-        const total = stream.getKnownSize() || estSize;
+        const knownSize = stream.getKnownSize();
+        const total = knownSize || estSize;
+        const totalIsExact = knownSize > 0;
         const rawLoaded = stream.getLoadedBytes();
         const boundedLoaded = total > 0 ? Math.min(total, rawLoaded) : rawLoaded;
         const loaded = Math.max(lastReportedLoaded, boundedLoaded);
@@ -1112,7 +1173,9 @@ export function createUserscriptController(options = {}) {
           requestId,
           loaded,
           total,
+          totalIsExact,
           percent,
+          phase: currentPhase,
           mode: saveTarget?.mode,
           ...(currentStatusText ? { statusText: currentStatusText } : {}),
         });
@@ -1197,6 +1260,8 @@ export function createUserscriptController(options = {}) {
           // Ignore
         }
         streamWriter = null;
+        currentPhase = "saving";
+        emitProgress(true);
         await saveTarget.finalizeAndSave();
         return { filename: cleanName.filename, mode: saveTarget.mode };
       }
@@ -1211,6 +1276,8 @@ export function createUserscriptController(options = {}) {
         offset += chunk.byteLength;
         stream.evictChunk(idx);
       }
+      currentPhase = "saving";
+      emitProgress(true);
       await defaultSaveBufferToPage(out.buffer, cleanName.filename, mimeType);
       return { filename: cleanName.filename, mode: "memory_buffer" };
     } catch (err) {
@@ -1412,10 +1479,12 @@ export function createUserscriptController(options = {}) {
     const inFlight = new Map();
     const prefetchQueue = [];
     let useTick = 0;
+    let sequentialCursorChunk = -1;
     let protectedStartChunk = -1;
     let protectedEndChunk = -1;
     let activeNetSlots = 0;
     const netSlotWaiters = [];
+    const LOOKAHEAD_PROBE_MAX_BYTES = 256 * 1024;
 
     function acquireNetSlot() {
       if (activeNetSlots < concurrency) {
@@ -1482,16 +1551,29 @@ export function createUserscriptController(options = {}) {
       while (cache.size > maxCachedChunks) {
         let oldestKey = null;
         let oldestTick = Infinity;
-        // Prefer evicting chunks outside the active read + prefetch window
-        // (such as already-consumed chunks < firstChunk) so unread prefetched
-        // chunks are never evicted ahead of older consumed chunks.
-        for (const [k, v] of cache.entries()) {
-          if (k === chunkIdx || isProtectedChunk(k)) continue;
-          if (v.lastUsed < oldestTick) {
-            oldestTick = v.lastUsed;
-            oldestKey = k;
+        // Pass 1: Strictly evict already-consumed chunks strictly behind the active
+        // read cursor first so unconsumed mdat / lookahead chunks are never evicted
+        // ahead of older consumed chunks.
+        if (protectedStartChunk > 0) {
+          for (const [k, v] of cache.entries()) {
+            if (k === chunkIdx || k >= protectedStartChunk) continue;
+            if (v.lastUsed < oldestTick) {
+              oldestTick = v.lastUsed;
+              oldestKey = k;
+            }
           }
         }
+        // Pass 2: Evict oldest chunk outside the protected [start..end] window.
+        if (oldestKey === null) {
+          for (const [k, v] of cache.entries()) {
+            if (k === chunkIdx || isProtectedChunk(k)) continue;
+            if (v.lastUsed < oldestTick) {
+              oldestTick = v.lastUsed;
+              oldestKey = k;
+            }
+          }
+        }
+        // Pass 3: Absolute last resort if the protected window itself exceeds maxCachedChunks.
         if (oldestKey === null) {
           for (const [k, v] of cache.entries()) {
             if (k === chunkIdx) continue;
@@ -1679,13 +1761,17 @@ export function createUserscriptController(options = {}) {
     function schedulePrefetchFrom(
       startChunkIdx,
       activeStartChunk = Math.max(0, startChunkIdx - 1),
+      preserveProtectedEnd = false,
     ) {
       if (!totalChunks || cancelState.aborted) return;
       protectedStartChunk = Math.max(0, activeStartChunk);
-      protectedEndChunk = Math.min(
+      const nextEnd = Math.min(
         Math.max(0, totalChunks - 1),
         startChunkIdx + concurrency - 1,
       );
+      protectedEndChunk = preserveProtectedEnd
+        ? Math.max(protectedEndChunk, nextEnd)
+        : nextEnd;
       prefetchQueue.length = 0;
       const limit = Math.min(totalChunks, startChunkIdx + concurrency);
       for (let idx = startChunkIdx; idx < limit; idx++) {
@@ -1699,7 +1785,7 @@ export function createUserscriptController(options = {}) {
     const customSource =
       typeof CustomSourceCtor === "function"
         ? new CustomSourceCtor({
-            maxCacheSize: 2 * 1024 * 1024,
+            maxCacheSize: 8 * 1024 * 1024,
             getSize: () => ensureSize(),
             read: async (start, end) => {
               if (cancelState.aborted) throw makeUserCancelledError();
@@ -1710,15 +1796,48 @@ export function createUserscriptController(options = {}) {
 
               const firstChunk = chunkIndexForOffset(start);
               const lastChunk = chunkIndexForOffset(clampedEnd - 1);
-              protectedStartChunk = firstChunk;
-              protectedEndChunk = Math.min(
-                Math.max(0, totalChunks - 1),
-                lastChunk + concurrency,
-              );
+              const isForwardHeaderProbe =
+                sequentialCursorChunk >= 0 &&
+                firstChunk > sequentialCursorChunk + 1 &&
+                len <= LOOKAHEAD_PROBE_MAX_BYTES;
+
+              if (isForwardHeaderProbe) {
+                // Mediabunny is peeking ahead at an upcoming moof/sidx box while
+                // still consuming the current fragment's mdat chunks: keep the
+                // active mdat window protected instead of jumping past it!
+                const anchorStart =
+                  protectedStartChunk >= 0
+                    ? Math.min(protectedStartChunk, sequentialCursorChunk)
+                    : sequentialCursorChunk;
+                protectedStartChunk = Math.max(0, anchorStart);
+                protectedEndChunk = Math.max(
+                  protectedEndChunk,
+                  Math.min(Math.max(0, totalChunks - 1), lastChunk),
+                );
+              } else {
+                sequentialCursorChunk = lastChunk;
+                protectedStartChunk = firstChunk;
+                protectedEndChunk = Math.min(
+                  Math.max(0, totalChunks - 1),
+                  lastChunk + concurrency,
+                );
+              }
+
+              const advancePrefetch = () => {
+                if (isForwardHeaderProbe) {
+                  schedulePrefetchFrom(
+                    sequentialCursorChunk + 1,
+                    protectedStartChunk,
+                    true,
+                  );
+                } else {
+                  schedulePrefetchFrom(lastChunk + 1, firstChunk, false);
+                }
+              };
 
               if (firstChunk === lastChunk) {
                 const chunkBytes = await getChunk(firstChunk);
-                schedulePrefetchFrom(lastChunk + 1, firstChunk);
+                advancePrefetch();
                 const offset = start - chunkStartOffset(firstChunk);
                 return chunkBytes.slice(offset, offset + len);
               }
@@ -1728,7 +1847,7 @@ export function createUserscriptController(options = {}) {
                 needed.push(getChunk(c));
               }
               const chunks = await Promise.all(needed);
-              schedulePrefetchFrom(lastChunk + 1, firstChunk);
+              advancePrefetch();
               const out = new Uint8Array(len);
               let written = 0;
               for (let i = 0; i < chunks.length; i++) {
@@ -1938,15 +2057,17 @@ export function createUserscriptController(options = {}) {
       let lastReportedLoaded = 0;
       let lastEmitAt = 0;
       let currentStatusText = "";
+      let currentPhase = "downloading";
       const emitProgress = (force = false) => {
         if (!vStream || !aStream || cancelState.aborted) return;
         const nowMs = now();
         if (!force && progressThrottleMs > 0 && nowMs - lastEmitAt < progressThrottleMs) {
           return;
         }
-        const total =
-          (vStream.getKnownSize() || estVideo) +
-          (aStream.getKnownSize() || estAudio);
+        const vKnown = vStream.getKnownSize();
+        const aKnown = aStream.getKnownSize();
+        const total = (vKnown || estVideo) + (aKnown || estAudio);
+        const totalIsExact = vKnown > 0 && aKnown > 0;
         const rawLoaded = vStream.getLoadedBytes() + aStream.getLoadedBytes();
         const boundedLoaded = total > 0 ? Math.min(total, rawLoaded) : rawLoaded;
         const loaded = Math.max(lastReportedLoaded, boundedLoaded);
@@ -1958,7 +2079,9 @@ export function createUserscriptController(options = {}) {
           requestId,
           loaded,
           total,
+          totalIsExact,
           percent,
+          phase: currentPhase,
           mode: saveTarget?.mode,
           ...(currentStatusText ? { statusText: currentStatusText } : {}),
         });
@@ -1970,6 +2093,21 @@ export function createUserscriptController(options = {}) {
         emitProgress(true);
       };
 
+      const videoCacheBytes =
+        positiveSafeInt(muxConfig.videoCacheBytes) ||
+        DEFAULT_MUX_VIDEO_CACHE_BYTES;
+      const audioCacheBytes =
+        positiveSafeInt(muxConfig.audioCacheBytes) ||
+        DEFAULT_MUX_AUDIO_CACHE_BYTES;
+      const maxVideoCachedChunks = Math.max(
+        videoConcurrency + 2,
+        Math.min(64, Math.max(16, Math.ceil(videoCacheBytes / chunkSize))),
+      );
+      const maxAudioCachedChunks = Math.max(
+        audioConcurrency + 2,
+        Math.min(32, Math.max(8, Math.ceil(audioCacheBytes / audioChunkSize))),
+      );
+
       vStream = createChunkedGooglevideoSource(
         videoUrl,
         estVideo,
@@ -1978,7 +2116,7 @@ export function createUserscriptController(options = {}) {
           initialChunkSize,
           concurrency: videoConcurrency,
           maxRetries,
-          maxCachedChunks: Math.max(5, videoConcurrency + 2),
+          maxCachedChunks: maxVideoCachedChunks,
           retryBaseDelayMs,
           chunkTimeoutMs,
           CustomSourceCtor: mediabunny.CustomSource,
@@ -1995,7 +2133,7 @@ export function createUserscriptController(options = {}) {
           initialChunkSize,
           concurrency: audioConcurrency,
           maxRetries,
-          maxCachedChunks: Math.max(4, audioConcurrency + 2),
+          maxCachedChunks: maxAudioCachedChunks,
           retryBaseDelayMs,
           chunkTimeoutMs,
           CustomSourceCtor: mediabunny.CustomSource,
@@ -2075,10 +2213,48 @@ export function createUserscriptController(options = {}) {
         );
       }
 
+      const isAv1Mp4 = outputContainer === "mp4" && isAv1VideoCodec(vCodec);
+      let av1SeqHeaderObu = null;
+      let capturedMoov = null;
+
+      if (isAv1Mp4 && typeof saveTarget.setBeforeClose === "function") {
+        saveTarget.setBeforeClose(async ({ maxWrittenEnd, writePatch }) => {
+          if (
+            !av1SeqHeaderObu ||
+            !capturedMoov ||
+            capturedMoov.position < 0 ||
+            capturedMoov.position + capturedMoov.data.byteLength !==
+              maxWrittenEnd
+          ) {
+            return;
+          }
+          const patchedMoov = patchAv1ConfigInMoov(
+            capturedMoov.data,
+            av1SeqHeaderObu,
+          );
+          if (patchedMoov) {
+            await writePatch({
+              type: "write",
+              position: capturedMoov.position,
+              data: patchedMoov,
+            });
+          }
+        });
+      }
+
       const format =
         outputContainer === "webm"
           ? new mediabunny.WebMOutputFormat()
-          : new mediabunny.Mp4OutputFormat({ fastStart: false });
+          : new mediabunny.Mp4OutputFormat({
+              fastStart: false,
+              ...(isAv1Mp4
+                ? {
+                    onMoov(data, position) {
+                      capturedMoov = { data, position };
+                    },
+                  }
+                : {}),
+            });
       const target = saveTarget.writable
         ? new mediabunny.StreamTarget(saveTarget.writable, {
             chunked: true,
@@ -2109,6 +2285,9 @@ export function createUserscriptController(options = {}) {
           !vNext.done &&
           (aNext.done || vNext.value.timestamp <= aNext.value.timestamp);
         if (takeVideo) {
+          if (isAv1Mp4 && !av1SeqHeaderObu && vNext.value?.data) {
+            av1SeqHeaderObu = extractAv1SequenceHeaderObu(vNext.value.data);
+          }
           await vOut.add(
             vNext.value,
             vFirst && vDecoderConfig
@@ -2129,16 +2308,40 @@ export function createUserscriptController(options = {}) {
         }
       }
 
+      if (
+        isAv1Mp4 &&
+        !av1SeqHeaderObu &&
+        vDecoderConfig &&
+        typeof vDecoderConfig === "object"
+      ) {
+        av1SeqHeaderObu = extractAv1SequenceHeaderFromAv1C(
+          vDecoderConfig.description,
+        );
+      }
+
       vOut.close();
       aOut.close();
+      currentPhase = "muxing";
+      emitProgress(true);
       await output.finalize();
 
+      currentPhase = "saving";
+      emitProgress(true);
       if (saveTarget.writable) {
         await saveTarget.finalizeAndSave();
       } else {
-        const outBuf = target.buffer;
+        let outBuf = target.buffer;
         if (!outBuf || outBuf.byteLength === 0) {
           throw makeCodedError("MUX_EMPTY_OUTPUT", "合流输出为空");
+        }
+        if (isAv1Mp4 && av1SeqHeaderObu) {
+          const patched = patchAv1ConfigInMp4Buffer(outBuf, av1SeqHeaderObu);
+          if (patched) {
+            outBuf = patched.buffer.slice(
+              patched.byteOffset,
+              patched.byteOffset + patched.byteLength,
+            );
+          }
         }
         if (outBuf.byteLength >= maxBufferBytes) {
           throw makeCodedError(

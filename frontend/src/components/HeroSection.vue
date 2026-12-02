@@ -112,7 +112,7 @@ const selectPlatform = (tab) => {
     <div class="hero-glow absolute inset-0 -z-10" aria-hidden="true"></div>
 
     <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 relative">
-      <div class="theme-colors inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800/50 text-indigo-600 dark:text-indigo-400 text-xs sm:text-sm font-medium mb-6 sm:mb-8">
+      <div class="theme-colors inline-flex items-center justify-center gap-2 min-w-[14rem] px-4 py-1.5 rounded-full bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800/50 text-indigo-600 dark:text-indigo-400 text-xs sm:text-sm font-medium mb-6 sm:mb-8">
         <AppIcon class="fas fa-wand-magic-sparkles"></AppIcon>
         <span>{{ getContent(locale).badge }}</span>
       </div>
@@ -123,7 +123,7 @@ const selectPlatform = (tab) => {
         <span class="ux-gradient-text">{{ getContent(locale).title3 }}</span>
       </h2>
 
-      <p class="theme-colors text-base sm:text-lg text-slate-600 dark:text-slate-400 max-w-2xl mx-auto mb-8 sm:mb-10 leading-relaxed">
+      <p class="theme-colors text-base sm:text-lg text-slate-600 dark:text-slate-400 max-w-2xl mx-auto mb-8 sm:mb-10 leading-relaxed sm:min-h-[3.5rem] sm:flex sm:items-center sm:justify-center">
         {{ getContent(locale).desc }}
       </p>
 
@@ -183,7 +183,7 @@ const selectPlatform = (tab) => {
               :disabled="!isReady"
               :data-cancel-parse="isLoading ? 'true' : undefined"
               :aria-label="!isReady ? (locale === 'en' ? 'Preparing…' : '正在准备…') : isLoading ? getContent(locale).cancel : getContent(locale).button"
-              class="m-1 sm:m-1.5 px-5 sm:px-7 py-2.5 sm:py-3 rounded-xl font-semibold flex items-center gap-2 whitespace-nowrap enterprise-btn"
+              class="m-1 sm:m-1.5 px-5 sm:px-7 py-2.5 sm:py-3 rounded-xl font-semibold flex items-center justify-center gap-2 whitespace-nowrap sm:min-w-[11rem] enterprise-btn"
               :class="!isReady
                 ? 'bg-slate-400 dark:bg-slate-500 cursor-not-allowed opacity-60'
                 : isLoading
@@ -192,7 +192,9 @@ const selectPlatform = (tab) => {
                     ? 'bg-rose-600 hover:bg-rose-700 dark:bg-rose-700 dark:hover:bg-rose-800 text-white shadow-lg shadow-rose-500/20 dark:shadow-rose-900/30 border border-rose-500/30 dark:border-rose-600/30 error-state-btn'
                     : 'bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-700 text-white shadow-lg shadow-indigo-500/25 dark:shadow-indigo-900/40 border border-indigo-500/40 dark:border-indigo-500/30 parse-state-btn'"
             >
-              <AppIcon :class="['fas text-xs sm:text-sm transition-transform duration-300', isLoading ? 'fa-spinner fa-spin' : isError ? 'fa-exclamation-circle' : 'fa-bolt']"></AppIcon>
+              <span class="inline-flex items-center justify-center w-4 shrink-0" aria-hidden="true">
+                <AppIcon :class="['fas text-xs sm:text-sm transition-transform duration-300', isLoading ? 'fa-spinner fa-spin' : isError ? 'fa-exclamation-circle' : 'fa-bolt']"></AppIcon>
+              </span>
               <span
                 class="parse-btn-label parse-btn-label--desktop text-sm"
                 :data-reserve="locale === 'en' ? 'Preparing…' : '正在准备…'"
@@ -441,7 +443,7 @@ const selectPlatform = (tab) => {
   box-shadow: 0 14px 32px rgba(225, 29, 72, 0.1);
 }
 
-:global(.dark) .parse-error-panel {
+.dark .parse-error-panel {
   border-color: rgba(251, 113, 133, 0.26);
   background: rgba(76, 5, 25, 0.56);
   color: #fecdd3;
@@ -460,7 +462,7 @@ const selectPlatform = (tab) => {
   color: #e11d48;
 }
 
-:global(.dark) .parse-error-icon {
+.dark .parse-error-icon {
   background: rgba(251, 113, 133, 0.16);
   color: #fb7185;
 }
@@ -490,7 +492,7 @@ const selectPlatform = (tab) => {
   color: rgba(136, 19, 55, 0.72);
 }
 
-:global(.dark) .parse-error-hint {
+.dark .parse-error-hint {
   color: rgba(254, 205, 211, 0.72);
 }
 
@@ -518,13 +520,13 @@ const selectPlatform = (tab) => {
   cursor: not-allowed;
 }
 
-:global(.dark) .parse-error-action {
+.dark .parse-error-action {
   border-color: rgba(251, 113, 133, 0.45);
   background-color: #e11d48;
   color: #ffffff;
 }
 
-:global(.dark) .parse-error-action:hover:not(:disabled) {
+.dark .parse-error-action:hover:not(:disabled) {
   background-color: #f43f5e;
 }
 

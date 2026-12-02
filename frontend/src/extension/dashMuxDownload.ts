@@ -89,8 +89,8 @@ export async function fetchDashTrackToOpfs(
     maxConcurrency,
     stallTimeoutMs,
     apiOrigin: spec.apiOrigin,
-    onProgress({ loaded, total, totalIsExact }) {
-      onProgress({ loaded, total, totalIsExact });
+    onProgress({ loaded, total, totalIsExact, routeSwitched }) {
+      onProgress({ loaded, total, totalIsExact, routeSwitched });
     },
   });
 
@@ -115,8 +115,10 @@ export interface DashMuxProgressReporter {
       statusText: string;
       loaded: number;
       total: number;
+      totalIsExact?: boolean;
       percent?: number;
       speed?: number;
+      routeSwitched?: boolean;
     },
     force?: boolean,
   ): void;
@@ -239,8 +241,12 @@ export async function executeDashMux(
             statusText: update.statusText,
             loaded: update.loaded,
             total: update.total,
+            ...(update.totalIsExact !== undefined
+              ? { totalIsExact: update.totalIsExact }
+              : {}),
             percent: update.percent,
             ...(update.status === "muxing" ? { speed: 0 } : {}),
+            ...(update.routeSwitched ? { routeSwitched: true } : {}),
           },
           Boolean(update.force),
         );

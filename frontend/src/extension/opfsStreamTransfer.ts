@@ -9,6 +9,7 @@ export const OPFS_QUOTA_EXCEEDED_MESSAGE =
 
 export const DEFAULT_MAX_RANGE_RESUME_ATTEMPTS = 3;
 export const DEFAULT_RANGE_CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_MULTI_MIRROR_PROBE_CHUNK_SIZE_BYTES = 1024 * 1024;
 export const DEFAULT_RANGE_CONCURRENCY_THRESHOLD_BYTES = 3 * 1024 * 1024;
 export const DEFAULT_DIRECT_FILE_MAX_CONCURRENCY = 4;
 export const DEFAULT_DASH_VIDEO_MAX_CONCURRENCY = 3;
@@ -782,6 +783,7 @@ export interface StreamResumableRouteToOpfsParams {
     routeIndex: number;
     routeCount: number;
     total: number;
+    totalIsExact?: boolean;
     isFreshRetry: boolean;
   }) => void;
   onProgress?: (info: {
@@ -789,6 +791,7 @@ export interface StreamResumableRouteToOpfsParams {
     total: number;
     totalIsExact?: boolean;
     resumed: boolean;
+    routeSwitched?: boolean;
   }) => void;
 }
 
@@ -943,6 +946,7 @@ export async function streamResumableRouteToOpfs(
             routeIndex: effectiveRouteIdx,
             routeCount: cleanRoutes.length,
             total,
+            totalIsExact,
             isFreshRetry,
           });
           onProgress?.({ loaded: 0, total, totalIsExact, resumed: false });
@@ -1101,6 +1105,10 @@ export async function streamResumableRouteToOpfs(
                 }
 
                 const baseOffset = sinkWrittenBytes;
+                const switchedResumeRoute = Boolean(
+                  activeRoute && resumeRoute !== activeRoute,
+                );
+                let routeSwitchNotified = false;
                 resumedCount += 1;
                 activeRoute = resumeRoute;
 
@@ -1115,11 +1123,15 @@ export async function streamResumableRouteToOpfs(
                   },
                   onBytes: (_chunkLen, segWritten) => {
                     sinkWrittenBytes = baseOffset + segWritten;
+                    const emitSwitch =
+                      switchedResumeRoute && !routeSwitchNotified;
+                    if (emitSwitch) routeSwitchNotified = true;
                     onProgress?.({
                       loaded: sinkWrittenBytes,
                       total: declaredLen,
                       totalIsExact: true,
                       resumed: true,
+                      ...(emitSwitch ? { routeSwitched: true } : {}),
                     });
                   },
                 });
@@ -1211,11 +1223,30 @@ export async function streamResumableRouteToOpfs(
           return await streamInitial200Response(resp);
         }
 
-        // Zero-waste initial Range probe: request Chunk 0 [0 .. chunkSize - 1].
-        // When multiple direct CDN mirrors exist and the primary route hasn't returned
-        // headers within `effectiveProbeHedgeDelayMs`, hedge onto the next direct mirror
-        // (Happy Eyeballs) and immediately abort the losing request.
-        const probeRangeHeader = { Range: `bytes=0-${effectiveChunkSize - 1}` };
+        // Zero-waste initial Range probe: request Chunk 0 [0 .. probeChunkBytes - 1].
+        // When >= 2 direct CDN mirrors exist, narrow the initial Chunk 0 probe window
+        // to 1 MiB (subsequent chunks stay at `effectiveChunkSize`, 4 MiB) so a fast-header /
+        // slow-body primary node finishes probing within seconds and lets Chunk 1 explore
+        // a faster backup mirror immediately. If headers stall past `effectiveProbeHedgeDelayMs`,
+        // hedge onto the next direct mirror (Happy Eyeballs) and abort the loser.
+        const activeDirectMirrorCount = isSameOriginApiRoute(
+          route,
+          effectiveApiOrigin,
+        )
+          ? 0
+          : cleanRoutes.filter(
+              (cand) =>
+                !knownExpiredRoutes.has(cand) &&
+                !isSameOriginApiRoute(cand, effectiveApiOrigin),
+            ).length;
+        const probeChunkBytes =
+          activeDirectMirrorCount >= 2
+            ? Math.min(
+                effectiveChunkSize,
+                DEFAULT_MULTI_MIRROR_PROBE_CHUNK_SIZE_BYTES,
+              )
+            : effectiveChunkSize;
+        const probeRangeHeader = { Range: `bytes=0-${probeChunkBytes - 1}` };
         const findDirectHedgeCandidate = (): {
           hedgeRoute: string;
           hedgeIdx: number;
@@ -1509,6 +1540,7 @@ export async function streamResumableRouteToOpfs(
           routeIndex: winningRouteIdx,
           routeCount: cleanRoutes.length,
           total: expectedTotal,
+          totalIsExact: true,
           isFreshRetry,
         });
         onProgress?.({
@@ -1526,7 +1558,10 @@ export async function streamResumableRouteToOpfs(
         let firstBytesVerified = !isJsonLabeled;
         let activeRoute = winningRoute;
 
-        const emitMonotonicProgress = (resumed: boolean) => {
+        const emitMonotonicProgress = (
+          resumed: boolean,
+          routeSwitched = false,
+        ) => {
           if (resumed) anyResumed = true;
           if (totalBytesWritten > lastReportedLoaded) {
             lastReportedLoaded = totalBytesWritten;
@@ -1535,6 +1570,7 @@ export async function streamResumableRouteToOpfs(
               total: expectedTotal,
               totalIsExact: true,
               resumed: anyResumed,
+              ...(routeSwitched ? { routeSwitched: true } : {}),
             });
           }
         };
@@ -1867,6 +1903,10 @@ export async function streamResumableRouteToOpfs(
                 );
               }
 
+              const switchedChunkRoute = Boolean(
+                activeRoute && chunkRoute !== activeRoute,
+              );
+              let chunkRouteSwitchNotified = false;
               activeRoute = chunkRoute;
               let segCursor = cursor;
               const expectedAfterSeg = chunkParsedRange.end + 1;
@@ -1884,7 +1924,10 @@ export async function streamResumableRouteToOpfs(
                   segCursor += buf.byteLength;
                   cursor = segCursor;
                   totalBytesWritten += buf.byteLength;
-                  emitMonotonicProgress(retriesUsed > 0);
+                  const emitSwitch =
+                    switchedChunkRoute && !chunkRouteSwitchNotified;
+                  if (emitSwitch) chunkRouteSwitchNotified = true;
+                  emitMonotonicProgress(retriesUsed > 0, emitSwitch);
                 },
                 signal: poolSignal,
                 stallTimeoutMs,

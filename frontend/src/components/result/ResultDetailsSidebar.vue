@@ -201,6 +201,7 @@ const subtitleBaseTitle = computed(
       isSingleItem: !props.isMulti,
       itemCount: props.resultData?.items?.length,
       workTitle: props.resultData?.title,
+      workDescription: props.resultData?.description,
       itemTitle: props.currentItem?.title,
     }) ||
     props.resultData?.content_id ||
@@ -264,6 +265,8 @@ const infoCards = computed(() => [
         isSingleItem: !props.isMulti,
         itemCount: props.resultData?.items?.length,
         workTitle: props.resultData?.title,
+        workDescription: props.resultData?.description,
+        preserveDescriptionHashtags: true,
         itemTitle: props.currentItem?.title,
       }) || t(props.locale, "unknownTitle"),
   },
@@ -1125,7 +1128,7 @@ onUnmounted(() => {
   border: 1px solid rgba(108, 92, 231, 0.22);
   text-align: left;
 }
-:global(.dark) .rs-bili-audio-guide {
+.dark .rs-bili-audio-guide {
   background: linear-gradient(
     135deg,
     rgba(129, 140, 248, 0.14) 0%,

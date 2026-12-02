@@ -49,6 +49,13 @@
 
   --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   --font-mono: 'JetBrains Mono', 'Fira Code', Consolas, monospace;
+
+  --scrollbar-track: transparent;
+  --scrollbar-thumb: rgba(148, 163, 184, 0.35);
+  --scrollbar-thumb-hover: rgba(148, 163, 184, 0.55);
+  --scrollbar-root-track: #ffffff;
+  --scrollbar-root-thumb: #cbd5e1;
+  --scrollbar-root-thumb-hover: #94a3b8;
 }
 
 /* 深色模式：全局基础 token 整体翻转，引用方无需各自覆盖 */
@@ -60,6 +67,12 @@
   --color-text-secondary: var(--color-text-dark-secondary);
   --color-text-muted: var(--color-text-dark-muted);
   --color-border: var(--color-border-dark);
+  --scrollbar-track: transparent;
+  --scrollbar-thumb: rgba(71, 85, 105, 0.65);
+  --scrollbar-thumb-hover: rgba(100, 116, 139, 0.85);
+  --scrollbar-root-track: #0f172a;
+  --scrollbar-root-thumb: #334155;
+  --scrollbar-root-thumb-hover: #475569;
 }
 
 * {
@@ -68,6 +81,13 @@
 
 html {
   scroll-behavior: smooth;
+  background-color: #ffffff;
+  color-scheme: light;
+}
+
+html.dark {
+  background-color: #0f172a;
+  color-scheme: dark;
 }
 
 body {
@@ -87,24 +107,28 @@ body {
 }
 
 ::-webkit-scrollbar-track {
-  background: transparent;
+  background: var(--scrollbar-track);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.3);
+  background: var(--scrollbar-thumb);
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.5);
+  background: var(--scrollbar-thumb-hover);
 }
 
-.dark ::-webkit-scrollbar-thumb {
-  background: rgba(51, 65, 85, 0.5);
+html::-webkit-scrollbar-track {
+  background: var(--scrollbar-root-track);
 }
 
-.dark ::-webkit-scrollbar-thumb:hover {
-  background: rgba(51, 65, 85, 0.7);
+html::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-root-thumb);
+}
+
+html::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-root-thumb-hover);
 }
 
 .ux-focus:focus {

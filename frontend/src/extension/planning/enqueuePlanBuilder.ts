@@ -25,6 +25,7 @@ import {
 } from "../../utils/youtubeHelperCore";
 import {
   computeSplitMuxEarliestExpiresAtMs,
+  extractDescriptionTitleFallback,
   isPlaceholderPartTitle,
   platformUsesTbvideo,
   resolveWhitelistedExtensionSplitMuxSpec,
@@ -300,8 +301,11 @@ export function buildEnqueueItemsForMedia(
     throw new Error("当前作品没有可下载的就绪条目");
   }
 
+  const descriptionTitle = extractDescriptionTitleFallback(media.description);
   const rawWorkTitle =
     media.title?.trim() ||
+    candidateItems.find((i) => i.title?.trim() && !isPlaceholderPartTitle(i.title))?.title?.trim() ||
+    descriptionTitle ||
     candidateItems.find((i) => i.title?.trim())?.title?.trim() ||
     media.author?.name?.trim() ||
     (media.content_id?.trim()
@@ -452,6 +456,8 @@ export function buildEnqueueItemsForMedia(
         : undefined;
     const singleItemStem =
       media.title?.trim() ||
+      cleanEpisodeTitle ||
+      descriptionTitle ||
       item.title?.trim() ||
       media.author?.name?.trim() ||
       (media.content_id?.trim()

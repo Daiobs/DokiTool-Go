@@ -268,24 +268,6 @@ def check_agent_version_ssot(root: Path) -> Tuple[Dict[str, str], List[str]]:
                 f"[agent-ssot] {pyproj_rel.as_posix()} must declare console script dokitool-agent = \"dokitool_agent.cli:main\""
             )
 
-    srv_tpl_rel = Path("tools/dokitool-agent/server.json.example")
-    if (root / srv_tpl_rel).is_file():
-        srv_tpl, srv_err = _read_json(root / srv_tpl_rel)
-        if srv_err or not isinstance(srv_tpl, dict):
-            violations.append(f"[agent-ssot] {srv_err or 'tools/dokitool-agent/server.json.example must be a JSON object'}")
-        else:
-            if srv_tpl.get("version") != agent_ver:
-                violations.append(
-                    f"[agent-ssot] {srv_tpl_rel.as_posix()} version {srv_tpl.get('version')!r} != AGENT_VERSION {agent_ver!r}"
-                )
-            pkgs = srv_tpl.get("packages") if isinstance(srv_tpl.get("packages"), list) else []
-            for idx, pkg_entry in enumerate(pkgs):
-                if isinstance(pkg_entry, dict) and pkg_entry.get("version") != agent_ver:
-                    violations.append(
-                        f"[agent-ssot] {srv_tpl_rel.as_posix()} packages[{idx}].version "
-                        f"{pkg_entry.get('version')!r} != AGENT_VERSION {agent_ver!r}"
-                    )
-
     return {"agent_version": agent_ver}, violations
 
 

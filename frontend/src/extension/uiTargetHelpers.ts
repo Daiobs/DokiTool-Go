@@ -48,6 +48,7 @@ import {
   audioTrackRoleRank,
   buildCanonicalVariantDescriptor,
   compareCanonicalVariantDesc,
+  extractDescriptionTitleFallback,
   formatAudioLanguageBadge,
   hasMultiCollectionGroups,
   inferDirectVideoExtension,
@@ -741,6 +742,112 @@ export function formatByteProgress(loaded: number, total: number): string {
     return fmt(safeLoaded);
   }
   return "";
+}
+
+const MIN_STABLE_ETA_SPEED_BPS = 1024;
+const MIN_ETA_WARMUP_BYTES = 256 * 1024;
+const MIN_ETA_WARMUP_RATIO = 0.02;
+const MAX_PLAUSIBLE_ETA_SECONDS = 24 * 3600;
+const STATUS_TEXT_PERCENT_RE = /\d+(?:\.\d+)?\s*%/;
+
+/**
+ * Formats an explicit percentage label for an active SidePanel download task.
+ * - Returns `""` for non-progressing phases (`queued`/`parsing`/terminal) and
+ *   indeterminate transfers (`percent <= 0 && total <= 0`).
+ * - Returns `""` when `statusText` already embeds a percentage (e.g. YouTube
+ *   fallback copy `YouTube 分块并发下载中（45%）...`) to avoid duplicate `%`.
+ */
+export function formatTaskPercent(
+  task: Pick<ExtensionDownloadTask, "status" | "percent" | "total" | "statusText">,
+): string {
+  if (
+    task.status !== "downloading" &&
+    task.status !== "muxing" &&
+    task.status !== "saving"
+  ) {
+    return "";
+  }
+  if (typeof task.statusText === "string" && STATUS_TEXT_PERCENT_RE.test(task.statusText)) {
+    return "";
+  }
+  const pct =
+    typeof task.percent === "number" && Number.isFinite(task.percent)
+      ? task.percent
+      : -1;
+  const hasKnownTotal =
+    typeof task.total === "number" && Number.isFinite(task.total) && task.total > 0;
+  if (pct < 0 || (pct === 0 && !hasKnownTotal)) {
+    return "";
+  }
+  const rounded = Math.max(0, Math.min(100, Math.round(pct)));
+  return `${rounded}%`;
+}
+
+/**
+ * Computes an honest remaining-time estimate (ETA) strictly when:
+ * - task is actively transferring (`status === "downloading"`),
+ * - exact total byte size is known (`total > 0` and `totalIsExact !== false`),
+ * - partial progress has been recorded (`0 < loaded < total`),
+ * - measured transfer speed is stable & non-trivial (`>= 1 KB/s`), and
+ * - resulting ETA is within a plausible bound (`<= 24h`).
+ * Never fabricates an ETA when total size is unknown (`total <= 0`), only
+ * estimated (`totalIsExact === false`), or during post-transfer `muxing`/`saving` phases.
+ */
+export function formatRemainingEta(
+  loaded: number,
+  total: number,
+  speedBytesPerSec?: number,
+  status?: ExtensionDownloadTask["status"],
+  totalIsExact?: boolean,
+): string {
+  if (totalIsExact === false) {
+    return "";
+  }
+  if (status !== undefined && status !== "downloading") {
+    return "";
+  }
+  if (
+    !Number.isFinite(total) ||
+    total <= 0 ||
+    !Number.isFinite(loaded) ||
+    loaded <= 0 ||
+    loaded >= total
+  ) {
+    return "";
+  }
+  const warmupBytes = Math.min(
+    MIN_ETA_WARMUP_BYTES,
+    total * MIN_ETA_WARMUP_RATIO,
+  );
+  if (loaded < warmupBytes) {
+    return "";
+  }
+  if (
+    typeof speedBytesPerSec !== "number" ||
+    !Number.isFinite(speedBytesPerSec) ||
+    speedBytesPerSec < MIN_STABLE_ETA_SPEED_BPS
+  ) {
+    return "";
+  }
+  const remainingSec = (total - loaded) / speedBytesPerSec;
+  if (!Number.isFinite(remainingSec) || remainingSec <= 0 || remainingSec > MAX_PLAUSIBLE_ETA_SECONDS) {
+    return "";
+  }
+  if (remainingSec < 1) {
+    return "即将完成";
+  }
+  const totalSecs = Math.ceil(remainingSec);
+  if (totalSecs < 60) {
+    return `剩余 ${totalSecs} 秒`;
+  }
+  if (totalSecs < 3600) {
+    const mins = Math.floor(totalSecs / 60);
+    const secs = totalSecs % 60;
+    return secs > 0 ? `剩余 ${mins} 分 ${secs} 秒` : `剩余 ${mins} 分`;
+  }
+  const hours = Math.floor(totalSecs / 3600);
+  const mins = Math.floor((totalSecs % 3600) / 60);
+  return mins > 0 ? `剩余 ${hours} 小时 ${mins} 分` : `剩余 ${hours} 小时`;
 }
 
 // ============================================================================
@@ -2108,6 +2215,7 @@ export function classifyMediaLayout(media: UnifiedMedia | null): MediaLayoutKind
 export function resolveWorkBaseTitle(media: UnifiedMedia): string {
   return (
     media.title?.trim() ||
+    extractDescriptionTitleFallback(media.description) ||
     media.author?.name?.trim() ||
     `${media.platform}_${media.content_id || "media"}`
   );
@@ -2118,9 +2226,10 @@ export function resolveWorkBaseTitle(media: UnifiedMedia): string {
  * - Single-video/single-item layout (`classifyMediaLayout(media) === "single"`):
  *   ALWAYS prioritizes `media.title` over single-P `item.title` (preventing raw
  *   upload filenames like `mmexport1794208831102.mp4`), falling back to
- *   `item.title` -> `author.name` -> `platform_contentId`.
+ *   non-placeholder `item.title` -> `description` summary -> `author.name` ->
+ *   `platform_contentId`.
  * - Multi-P / multi-item layout: prioritizes distinct `item.title` -> `media.title`
- *   -> `author.name` -> `platform_contentId`.
+ *   -> `description` summary -> `author.name` -> `platform_contentId`.
  */
 export function resolveItemBaseName(
   media: UnifiedMedia,
@@ -2130,6 +2239,7 @@ export function resolveItemBaseName(
     isSingleItem: classifyMediaLayout(media) === "single",
     itemCount: media.items.length,
     workTitle: media.title,
+    workDescription: media.description,
     itemTitle: item?.title,
     authorName: media.author?.name,
     fallback: `${media.platform}_${media.content_id?.trim() || "media"}`,

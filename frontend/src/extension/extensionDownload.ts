@@ -8,6 +8,10 @@ import {
   type YouTubeHelperPrefetchResult,
 } from "../utils/youtubeHelperCore";
 import { executeDashMux } from "./dashMuxDownload";
+import {
+  executeYouTubeMux as executeAdaptiveYouTubeMux,
+  type YouTubeMuxExecutionMode,
+} from "./youtubeMuxDownload";
 import { buildSafeDownloadPath, formatBatchItemIndex } from "./filenameSanitizer";
 import { createStreamingStoreZipWriter } from "./streamingStoreZip";
 import {
@@ -323,6 +327,8 @@ export interface CreateOffscreenDownloadExecutorOptions {
     chunkSize?: number;
     audioChunkSize?: number;
     initialChunkSize?: number;
+    videoCacheBytes?: number;
+    audioCacheBytes?: number;
     progressThrottleMs?: number;
     videoConcurrency?: number;
     audioConcurrency?: number;
@@ -331,6 +337,11 @@ export interface CreateOffscreenDownloadExecutorOptions {
     chunkTimeoutMs?: number;
     maxBufferBytes?: number;
   };
+  onYouTubeMuxModeSelected?: (
+    taskId: string,
+    mode: YouTubeMuxExecutionMode,
+    reason?: string,
+  ) => void;
 }
 
 interface PendingBlobRelease {
@@ -379,22 +390,32 @@ export interface OffscreenDownloadExecutor {
 export const SPEED_WINDOW_MS = 2500;
 export const SPEED_EWMA_TAU_MS = 1200;
 export const SPEED_STALE_ZERO_MS = 2500;
+export const SPEED_COLD_START_REBASE_MS = 1000;
 
 /**
- * Sliding 2.5s time-window + continuous-time EWMA (tau ≈ 1.2s) speed estimator.
- * Holds smoothed speed across brief chunk transitions and only decays to 0
- * when no new bytes arrive for >= 2500ms, eliminating sawtooth zero flicker.
+ * Pure mathematical sliding 2.5s time-window + continuous-time EWMA (tau ≈ 1.2s)
+ * speed estimator shared across all download channels:
+ * - Holds smoothed speed across brief chunk transitions and only decays to 0
+ *   when no new bytes arrive for >= 2500ms, eliminating sawtooth zero flicker.
+ * - Rebases on first-byte arrival after a >1s connection/hedge/met-gate idle wait
+ *   so pre-transfer TTFB latency never drags down reported throughput or ETA.
+ * - Never triggers heuristic rate-ratio jumps on single-source concurrent chunk
+ *   bursts; only rebases the measurement anchor when the transport layer
+ *   explicitly signals a route switch (`markRouteSwitch`) or reset (`reset`).
  */
 export function createSmoothedSpeedEstimator(options?: {
   startedAt?: number;
   windowMs?: number;
   tauMs?: number;
   staleZeroMs?: number;
+  coldStartRebaseMs?: number;
 }) {
   const windowMs = options?.windowMs ?? SPEED_WINDOW_MS;
   const tauMs = options?.tauMs ?? SPEED_EWMA_TAU_MS;
   const staleZeroMs = options?.staleZeroMs ?? SPEED_STALE_ZERO_MS;
-  const startAt = options?.startedAt ?? Date.now();
+  const coldStartRebaseMs =
+    options?.coldStartRebaseMs ?? SPEED_COLD_START_REBASE_MS;
+  let startAt = options?.startedAt ?? Date.now();
   const samples: Array<{ t: number; bytes: number }> = [{ t: startAt, bytes: 0 }];
   let lastProgressAt = startAt;
   let lastBytes = 0;
@@ -402,13 +423,46 @@ export function createSmoothedSpeedEstimator(options?: {
   let ewmaSpeed = 0;
   let hasSpeed = false;
 
+  const rebaseWindow = (
+    now: number,
+    currentBytes: number,
+    clearCurrentSpeed: boolean,
+  ): void => {
+    const cleanBytes =
+      Number.isFinite(currentBytes) && currentBytes > 0 ? currentBytes : 0;
+    startAt = now;
+    samples.length = 0;
+    samples.push({ t: now, bytes: cleanBytes });
+    lastProgressAt = now;
+    lastBytes = cleanBytes;
+    lastUpdateAt = now;
+    hasSpeed = false;
+    if (clearCurrentSpeed) {
+      ewmaSpeed = 0;
+    }
+  };
+
   return {
+    reset(now = Date.now(), currentBytes = 0): void {
+      rebaseWindow(now, currentBytes, true);
+    },
+    markRouteSwitch(now = Date.now(), currentBytes = lastBytes): void {
+      rebaseWindow(now, Math.max(lastBytes, currentBytes), false);
+    },
     update(loadedBytes: number, now: number): number {
       const bytes = Math.max(
         lastBytes,
         Number.isFinite(loadedBytes) && loadedBytes > 0 ? loadedBytes : 0,
       );
       if (bytes > lastBytes) {
+        // Rebase anchor when first bytes arrive after a long connection/hedge wait
+        // so idle pre-transfer latency is never averaged into download throughput.
+        if (lastBytes === 0 && !hasSpeed && now - startAt > coldStartRebaseMs) {
+          rebaseWindow(now, bytes, true);
+          return 0;
+        }
+
+        const dtMs = Math.max(1, now - lastUpdateAt);
         const tail = samples[samples.length - 1];
         if (tail && tail.t === now) {
           tail.bytes = bytes;
@@ -427,7 +481,6 @@ export function createSmoothedSpeedEstimator(options?: {
             ewmaSpeed = windowRate;
             hasSpeed = true;
           } else {
-            const dtMs = Math.max(1, now - lastUpdateAt);
             const alpha = 1 - Math.exp(-dtMs / tauMs);
             ewmaSpeed += alpha * (windowRate - ewmaSpeed);
           }
@@ -561,6 +614,7 @@ export function createOffscreenDownloadExecutor(
     const speedEstimator = createSmoothedSpeedEstimator({ startedAt });
     let lastEmitAt = 0;
     let highWaterPercent = 0;
+    let hasObservedBytes = false;
 
     return (
       update: {
@@ -568,15 +622,34 @@ export function createOffscreenDownloadExecutor(
         statusText: string;
         loaded: number;
         total: number;
+        totalIsExact?: boolean;
         percent?: number;
         speed?: number;
         allowReset?: boolean;
+        resetSpeed?: boolean;
+        routeSwitched?: boolean;
       },
       force = false,
     ) => {
       const now = nowFn();
+      if (update.routeSwitched && !update.allowReset && !update.resetSpeed) {
+        speedEstimator.markRouteSwitch(now, update.loaded);
+      }
       if (!force && progressThrottleMs > 0 && now - lastEmitAt < progressThrottleMs) {
         return;
+      }
+      if (
+        update.allowReset ||
+        update.resetSpeed ||
+        (update.loaded === 0 && !hasObservedBytes)
+      ) {
+        speedEstimator.reset(now, update.loaded);
+        if (update.allowReset) {
+          hasObservedBytes = update.loaded > 0;
+        }
+      }
+      if (update.loaded > 0) {
+        hasObservedBytes = true;
       }
       const smoothedSpeed = speedEstimator.update(update.loaded, now);
       lastEmitAt = now;
@@ -592,18 +665,22 @@ export function createOffscreenDownloadExecutor(
         : Math.max(highWaterPercent, clampedPercent);
       highWaterPercent = monotonicPercent;
 
+      const resolvedStatus = update.status ?? defaultStatus;
       options.onProgress?.({
         type: "OFFSCREEN_TASK_PROGRESS",
         taskId,
-        status: update.status ?? defaultStatus,
+        status: resolvedStatus,
         statusText: update.statusText,
         percent: monotonicPercent,
         loaded: update.loaded,
         total: update.total,
+        ...(update.totalIsExact !== undefined
+          ? { totalIsExact: update.totalIsExact }
+          : {}),
         speed:
           update.speed !== undefined
             ? Math.max(0, update.speed)
-            : update.status === "saving"
+            : resolvedStatus === "saving" || resolvedStatus === "muxing"
               ? 0
               : smoothedSpeed,
       });
@@ -928,6 +1005,7 @@ export function createOffscreenDownloadExecutor(
         statusText: "正在交接浏览器落盘...",
         loaded: fileBlob.size,
         total: fileBlob.size,
+        totalIsExact: true,
         percent: 99,
       },
       true,
@@ -962,6 +1040,7 @@ export function createOffscreenDownloadExecutor(
     signal: AbortSignal,
   ): Promise<void> => {
     const reportProgress = createProgressReporter(taskId, "downloading");
+    let sawResumed = false;
     const result = await streamResumableRouteToOpfs({
       taskId,
       routes: spec.routes,
@@ -975,7 +1054,8 @@ export function createOffscreenDownloadExecutor(
       maxConcurrency: DEFAULT_DIRECT_FILE_MAX_CONCURRENCY,
       stallTimeoutMs,
       apiOrigin: spec.apiOrigin,
-      onRouteStart({ routeIndex, routeCount, total, isFreshRetry }) {
+      onRouteStart({ routeIndex, routeCount, total, totalIsExact, isFreshRetry }) {
+        sawResumed = false;
         reportProgress(
           {
             status: "downloading",
@@ -986,18 +1066,27 @@ export function createOffscreenDownloadExecutor(
                 : "正在流式下载...",
             loaded: 0,
             total,
+            ...(totalIsExact !== undefined ? { totalIsExact } : {}),
             percent: 0,
             allowReset: isFreshRetry || routeIndex > 0,
+            resetSpeed: true,
           },
           true,
         );
       },
-      onProgress({ loaded, total, resumed }) {
+      onProgress({ loaded, total, totalIsExact, resumed, routeSwitched }) {
+        const enteredResume = resumed && !sawResumed;
+        if (enteredResume) {
+          sawResumed = true;
+        }
         reportProgress({
           status: "downloading",
           statusText: resumed ? "断点续传下载中..." : "正在流式下载...",
           loaded,
           total,
+          ...(totalIsExact !== undefined ? { totalIsExact } : {}),
+          ...(enteredResume ? { resetSpeed: true } : {}),
+          ...(routeSwitched ? { routeSwitched: true } : {}),
         });
       },
     });
@@ -1271,7 +1360,10 @@ export function createOffscreenDownloadExecutor(
     }
 
     const reportProgress = createProgressReporter(taskId, "downloading");
-    const knownTotal = segments.every((s) => typeof s.length === "number" && s.length > 0)
+    const exactSegmentsTotal = segments.every(
+      (s) => typeof s.length === "number" && s.length > 0,
+    );
+    const knownTotal = exactSegmentsTotal
       ? segments.reduce((sum, s) => sum + (s.length || 0), 0)
       : spec.sizeBytes || 0;
     if (knownTotal > MAX_SEGMENTS_TOTAL_BYTES) {
@@ -1328,6 +1420,7 @@ export function createOffscreenDownloadExecutor(
               statusText: `正在下载分片 ${i + 1}/${segments.length}...`,
               loaded,
               total: totalForDisplay,
+              totalIsExact: exactSegmentsTotal && totalForDisplay > 0,
               percent: pct,
             });
           },
@@ -1347,6 +1440,7 @@ export function createOffscreenDownloadExecutor(
             statusText: `已合并分片 ${i + 1}/${segments.length}...`,
             loaded: committedOffset,
             total: doneTotalForDisplay,
+            totalIsExact: exactSegmentsTotal && doneTotalForDisplay > 0,
             percent: donePct,
           },
           i === segments.length - 1,
@@ -1663,17 +1757,18 @@ export function createOffscreenDownloadExecutor(
       }
 
       throwIfAborted(signal);
-      await zipWriter.finalize();
       reportProgress(
         {
-          status: "downloading",
+          status: "saving",
           statusText: "正在写入 ZIP 压缩包...",
           loaded: totalBytes,
           total: totalBytes,
           percent: 98,
+          speed: 0,
         },
         true,
       );
+      await zipWriter.finalize();
 
       await handoffSinkAndWaitRelease({
         taskId,
@@ -1712,66 +1807,25 @@ export function createOffscreenDownloadExecutor(
         sizeBytes: spec.sizeBytes,
         signal,
         onProgress(detail) {
+          const isSaving = detail.phase === "saving";
           reportProgress(
             {
-              status: "downloading",
-              statusText:
-                detail.statusText ||
-                `YouTube 分块并发下载中（${detail.percent}%）...`,
+              status: isSaving ? "saving" : "downloading",
+              statusText: isSaving
+                ? detail.statusText || "正在交接浏览器落盘..."
+                : detail.statusText ||
+                  `YouTube 分块并发下载中（${detail.percent}%）...`,
               loaded: detail.loaded,
               total: detail.total,
+              ...(isSaving
+                ? { totalIsExact: true }
+                : detail.totalIsExact !== undefined
+                  ? { totalIsExact: detail.totalIsExact }
+                  : {}),
               percent: detail.percent,
+              ...(isSaving ? { speed: 0 } : {}),
             },
-            Boolean(detail.statusText),
-          );
-        },
-      });
-    } finally {
-      activeDynamicAllowedOriginsByTask.delete(taskId);
-      notifyIfIdle();
-    }
-  };
-
-  const executeYouTubeMux = async (
-    taskId: string,
-    spec: OffscreenDownloadSpec,
-    signal: AbortSignal,
-  ): Promise<void> => {
-    const mux = spec.youtubeMux;
-    if (!mux) {
-      throw new ExtensionDownloadError("缺少 YouTube 音视频合流参数");
-    }
-    assertWhitelisted(mux.videoUrl, spec);
-    assertWhitelisted(mux.audioUrl, spec);
-
-    activeDynamicAllowedOriginsByTask.set(
-      taskId,
-      getAllowedOriginsForSpec(spec),
-    );
-    const reportProgress = createProgressReporter(taskId, "muxing");
-
-    try {
-      await youtubeBridge.downloadMux({
-        taskId,
-        videoUrl: mux.videoUrl,
-        audioUrl: mux.audioUrl,
-        videoSize: mux.videoSize,
-        audioSize: mux.audioSize,
-        filename: spec.filename,
-        outputContainer: mux.outputContainer,
-        signal,
-        onProgress(detail) {
-          reportProgress(
-            {
-              status: "muxing",
-              statusText:
-                detail.statusText ||
-                `YouTube 无损合流中（${detail.percent}%）...`,
-              loaded: detail.loaded,
-              total: detail.total,
-              percent: detail.percent,
-            },
-            Boolean(detail.statusText),
+            isSaving || Boolean(detail.statusText),
           );
         },
       });
@@ -1782,9 +1836,9 @@ export function createOffscreenDownloadExecutor(
   };
 
   // Module boundary: each independent download `kind` added in the future (e.g.
-  // `dash_mux` -> `./dashMuxDownload.ts`) MUST live in its own dedicated module
-  // file rather than appending new transport implementations into
-  // `extensionDownload.ts`. Keep `runSingleTask` as a lightweight dispatcher.
+  // `dash_mux` -> `./dashMuxDownload.ts`, `youtube_mux` -> `./youtubeMuxDownload.ts`)
+  // MUST live in its own dedicated module file rather than appending new transport
+  // implementations into `extensionDownload.ts`. Keep `runSingleTask` as a lightweight dispatcher.
   const runSingleTask = async (entry: QueuedTaskEntry): Promise<void> => {
     const { taskId, spec, controller } = entry;
     const { signal } = controller;
@@ -1799,7 +1853,34 @@ export function createOffscreenDownloadExecutor(
           await executeYouTubeDirect(taskId, spec, signal);
           break;
         case "youtube_mux":
-          await executeYouTubeMux(taskId, spec, signal);
+          await executeAdaptiveYouTubeMux({
+            taskId,
+            spec,
+            signal,
+            fetchFn,
+            opfsStorage,
+            openOpfsSink,
+            reportProgress: createProgressReporter(taskId, "downloading"),
+            handoffSinkAndWaitRelease,
+            youtubeBridge,
+            mediabunnyMod: options.mediabunnyImpl,
+            youtubeMuxConfig: options.youtubeMuxConfig,
+            stallTimeoutMs,
+            nowFn,
+            onEnterTask: () => {
+              activeDynamicAllowedOriginsByTask.set(
+                taskId,
+                getAllowedOriginsForSpec(spec),
+              );
+            },
+            onExitTask: () => {
+              activeDynamicAllowedOriginsByTask.delete(taskId);
+              notifyIfIdle();
+            },
+            onExecutionModeSelected: (mode, reason) => {
+              options.onYouTubeMuxModeSelected?.(taskId, mode, reason);
+            },
+          });
           break;
         case "dash_mux":
           await executeDashMux({

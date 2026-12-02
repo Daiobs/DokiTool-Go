@@ -33,6 +33,37 @@ const visibleOtherOptions = computed(() =>
   props.otherQualityOptions.filter((option) => !option?.dashMux),
 );
 
+const effectiveVideoMetadata = (variant) => {
+  if (!variant || variant.state === "deferred") return variant?.metadata;
+  const base = variant.metadata || {};
+  if (variant.delivery?.kind !== "mux") return base;
+  const vid = variant.delivery.resources?.find((r) => r.role === "video")?.metadata;
+  if (!vid) return base;
+  return {
+    ...vid,
+    ...base,
+    width: base.width ?? vid.width,
+    height: base.height ?? vid.height,
+    video_codec: base.video_codec ?? vid.video_codec,
+    video_bitrate_bps: base.video_bitrate_bps ?? vid.video_bitrate_bps ?? vid.bitrate_bps,
+    bitrate_bps: base.bitrate_bps ?? vid.bitrate_bps,
+  };
+};
+
+const foldedVariantsTooltip = (option) => {
+  const count = Number(option?.hiddenVariantCount || 0);
+  if (count <= 0) return "";
+  const codecs = Array.isArray(option?.hiddenCodecs) ? option.hiddenCodecs.filter(Boolean) : [];
+  if (props.locale === "en") {
+    return codecs.length
+      ? `${count} more variant${count > 1 ? "s" : ""} folded (${codecs.join(", ")}). Click "All downloadable versions" to expand.`
+      : `${count} more variant${count > 1 ? "s" : ""} folded. Click "All downloadable versions" to expand.`;
+  }
+  return codecs.length
+    ? `已折叠 ${count} 个同档位变体（${codecs.join(" / ")}），点击上方「全部可下载版本」展开`
+    : `已折叠 ${count} 个同档位变体，点击上方「全部可下载版本」展开`;
+};
+
 const focusFirstOption = () => {
   const panel = panelEl.value;
   panel?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
@@ -143,25 +174,25 @@ defineExpose({ focusFirstOption });
               class="rs-backup-meta-tag"
               >{{ locale === "en" ? "Original" : "原画" }}</span
             ><span
-              v-for="rate in qualityBitrates(option.variant.metadata, locale)"
+              v-for="rate in qualityBitrates(effectiveVideoMetadata(option.variant), locale)"
               :key="rate.key"
               class="rs-backup-meta-tag"
               ><AppIcon class="fas fa-wave-square" />
               {{ rate.label }} {{ formatBitrate(rate.value) }} </span
             ><span
-              v-if="option.variant.metadata?.width"
+              v-if="effectiveVideoMetadata(option.variant)?.width"
               class="rs-backup-meta-tag"
               ><AppIcon class="fas fa-arrows-alt" />{{
-                option.variant.metadata.height
-                  ? `${option.variant.metadata.width}×${option.variant.metadata.height}`
-                  : `${option.variant.metadata.width}w`
+                effectiveVideoMetadata(option.variant).height
+                  ? `${effectiveVideoMetadata(option.variant).width}×${effectiveVideoMetadata(option.variant).height}`
+                  : `${effectiveVideoMetadata(option.variant).width}w`
               }}</span
             ><span
-              v-if="option.variant.metadata?.video_codec"
+              v-if="effectiveVideoMetadata(option.variant)?.video_codec"
               class="rs-backup-meta-tag"
-              :title="option.variant.metadata.video_codec"
+              :title="effectiveVideoMetadata(option.variant).video_codec"
               ><AppIcon class="fas fa-microchip" />{{
-                formatCodecLabel(option.variant.metadata.video_codec)
+                formatCodecLabel(effectiveVideoMetadata(option.variant).video_codec)
               }}</span
             ><span
               v-else-if="option.variant.metadata?.audio_codec"
@@ -174,6 +205,16 @@ defineExpose({ focusFirstOption });
               v-if="option.capabilities.length && !option.extensionMux"
               class="rs-backup-meta-tag"
               >{{ option.capabilities.join(" + ") }}</span
+            ><span
+              v-if="!showAllQualityVariants && option.hiddenVariantCount > 0"
+              class="rs-backup-meta-tag rs-backup-meta-tag--more"
+              data-testid="rs-folded-variants-badge"
+              :title="foldedVariantsTooltip(option)"
+              >{{
+                locale === "en"
+                  ? `+${option.hiddenVariantCount} more`
+                  : `+${option.hiddenVariantCount} 变体`
+              }}</span
             >
           </div>
         </button>
@@ -363,9 +404,14 @@ defineExpose({ focusFirstOption });
   background: rgba(99, 102, 241, 0.12);
   font-weight: 600;
 }
-:global(.dark) .rs-backup-meta-tag--ext {
+.dark .rs-backup-meta-tag--ext {
   color: #c7d2fe;
   background: rgba(129, 140, 248, 0.2);
+}
+.rs-backup-meta-tag--more {
+  color: var(--c-accent);
+  background: rgba(108, 92, 231, 0.08);
+  font-weight: 600;
 }
 .rs-backup-playing {
   display: inline-flex;

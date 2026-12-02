@@ -107,7 +107,9 @@ export interface YouTubeHelperProgressDetail {
   requestId: string;
   loaded: number;
   total: number;
+  totalIsExact?: boolean;
   percent: number;
+  phase?: "downloading" | "muxing" | "saving";
   mode?: YouTubeHelperSaveMode;
   statusText?: string;
 }
@@ -211,6 +213,8 @@ export function createUserscriptController(options?: {
     chunkSize?: number;
     audioChunkSize?: number;
     initialChunkSize?: number;
+    videoCacheBytes?: number;
+    audioCacheBytes?: number;
     progressThrottleMs?: number;
     videoConcurrency?: number;
     audioConcurrency?: number;
