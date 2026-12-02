@@ -32,6 +32,7 @@ import {
   shouldAutoUpgradeDefaultVariant,
 } from "../core/media";
 import {
+  formatCodecLabel,
   variantLabel,
   groupVariantsForDisplay,
 } from "../utils/mediaSources";
@@ -529,6 +530,12 @@ watch(
   { immediate: true },
 );
 const showAllQualityVariants = ref(false);
+watch(
+  () => [props.resultVersion, currentItem.value?.id],
+  () => {
+    showAllQualityVariants.value = false;
+  },
+);
 const downloadableQualityOptions = computed(() =>
   allQualityOptions.value.filter((option) => option.downloadable),
 );
@@ -559,6 +566,18 @@ const qualityGroups = computed(() =>
 const hasHiddenQualityVariants = computed(
   () => qualityGroups.value.length < downloadableQualityOptions.value.length,
 );
+const resolveVariantVideoCodec = (variant) => {
+  if (!variant || variant.state === "deferred") return "";
+  const direct = variant.metadata?.video_codec;
+  if (direct) return formatCodecLabel(direct);
+  if (variant.delivery?.kind === "mux") {
+    const vid = variant.delivery.resources?.find((r) => r.role === "video");
+    if (vid?.metadata?.video_codec) {
+      return formatCodecLabel(vid.metadata.video_codec);
+    }
+  }
+  return "";
+};
 const qualityOptions = computed(() => {
   if (showAllQualityVariants.value) return downloadableQualityOptions.value;
   const optionsById = new Map(
@@ -568,8 +587,24 @@ const qualityOptions = computed(() => {
     ]),
   );
   return qualityGroups.value.map((group) => {
-    const options = group.map((variant) => optionsById.get(variant.id));
-    return options.find((option) => option.active) || options[0];
+    const options = group
+      .map((variant) => optionsById.get(variant.id))
+      .filter(Boolean);
+    const chosen = options.find((option) => option.active) || options[0];
+    if (!chosen || options.length <= 1) return chosen;
+    const others = options.filter((opt) => opt !== chosen);
+    const hiddenCodecs = Array.from(
+      new Set(
+        others
+          .map((opt) => resolveVariantVideoCodec(opt.variant))
+          .filter(Boolean),
+      ),
+    );
+    return {
+      ...chosen,
+      hiddenVariantCount: others.length,
+      hiddenCodecs,
+    };
   });
 });
 const hasBackup = computed(() => allQualityOptions.value.length > 0);

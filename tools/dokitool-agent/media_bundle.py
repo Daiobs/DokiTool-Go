@@ -39,9 +39,10 @@ if __package__:
         DokiToolClient,
         build_media_digest,
     )
-    from .downloader import DownloadError, download_media
+    from .downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media
     from .hls_downloader import sanitized_subprocess_env
     from .security import (
+        MAX_MEDIA_BYTES,
         SecurityError,
         redact_sensitive,
         resolve_jailed_path,
@@ -62,9 +63,10 @@ else:
         DokiToolClient,
         build_media_digest,
     )
-    from downloader import DownloadError, download_media
+    from downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media
     from hls_downloader import sanitized_subprocess_env
     from security import (
+        MAX_MEDIA_BYTES,
         SecurityError,
         redact_sensitive,
         resolve_jailed_path,
@@ -85,6 +87,11 @@ DEFAULT_MAX_KEYFRAME_WIDTH = 960
 HARD_MAX_KEYFRAME_WIDTH = 1280
 DEFAULT_MAX_TOTAL_KEYFRAME_BYTES = 2 * 1024 * 1024
 HARD_MAX_TOTAL_KEYFRAME_BYTES = 4 * 1024 * 1024
+PCM_16K_MONO_BYTES_PER_SEC = 16_000 * 2
+DEFAULT_MAX_ASR_WAV_BYTES = 64 * 1024 * 1024
+HARD_MAX_ASR_WAV_BYTES = 256 * 1024 * 1024
+DEFAULT_MAX_BUNDLE_BYTES = 512 * 1024 * 1024
+HARD_MAX_BUNDLE_BYTES = MAX_MEDIA_BYTES
 DEFAULT_SCENE_THRESHOLD = 0.28
 DEFAULT_MIN_GAP_SEC = 1.5
 DEFAULT_FFMPEG_TIMEOUT_S = 30.0
@@ -321,6 +328,7 @@ def extract_stratified_scene_keyframes(
     max_total_bytes: int = DEFAULT_MAX_TOTAL_KEYFRAME_BYTES,
     timeout_s: float = DEFAULT_FFMPEG_TIMEOUT_S,
     cues: list[SubtitleCue] | None = None,
+    relative_prefix: str = "keyframes",
     subprocess_runner: Callable[..., Any] = subprocess.run,
 ) -> dict[str, Any]:
     """Two-pass bounded full-timeline scene-cut keyframe extraction with subtitle alignment."""
@@ -464,7 +472,7 @@ def extract_stratified_scene_keyframes(
                     "index": frame_idx,
                     "timestamp_ms": ts_ms,
                     "timestamp_label": _format_ts_label(ts_ms),
-                    "relative_path": f"keyframes/{dest_name}",
+                    "relative_path": f"{relative_prefix.strip('/')}/{dest_name}",
                     "bytes": size,
                     "sha256": frame_sha,
                     "trigger": (
@@ -499,6 +507,22 @@ def extract_stratified_scene_keyframes(
     }
 
 
+def _compute_dir_bytes(root: Path) -> int:
+    """Sum regular non-symlink file sizes recursively inside root."""
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        for name in filenames:
+            p = base / name
+            if p.is_symlink():
+                continue
+            try:
+                total += p.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
 def export_asr_ready_audio(
     source_media: Path,
     dest_wav: Path,
@@ -506,6 +530,8 @@ def export_asr_ready_audio(
     allow_ffmpeg: bool,
     ffmpeg_bin: str | None,
     ffprobe_bin: str | None,
+    duration_sec: float | None = None,
+    max_wav_bytes: int = DEFAULT_MAX_ASR_WAV_BYTES,
     timeout_s: float = DEFAULT_FFMPEG_TIMEOUT_S,
     subprocess_runner: Callable[..., Any] = subprocess.run,
 ) -> dict[str, Any]:
@@ -519,10 +545,34 @@ def export_asr_ready_audio(
     dest_parent = dest_wav.parent
     if dest_parent.is_symlink():
         raise SecurityError("Refusing to write ASR audio into symlinked directory")
+
+    effective_max_wav = max(0, min(int(max_wav_bytes), HARD_MAX_ASR_WAV_BYTES))
+    if effective_max_wav <= 44:
+        return {
+            "status": "skipped_exceeds_max_bytes",
+            "asr_executed": False,
+            "max_bytes": effective_max_wav,
+            "reason": f"remaining ASR WAV budget ({effective_max_wav} bytes) is too small",
+        }
+    if duration_sec is not None and math.isfinite(duration_sec) and duration_sec > 0:
+        est_wav_bytes = 44 + int(math.ceil(duration_sec * PCM_16K_MONO_BYTES_PER_SEC))
+        if est_wav_bytes > effective_max_wav:
+            return {
+                "status": "skipped_exceeds_max_bytes",
+                "asr_executed": False,
+                "estimated_bytes": est_wav_bytes,
+                "max_bytes": effective_max_wav,
+                "reason": (
+                    f"estimated 16kHz mono PCM WAV ({est_wav_bytes} bytes) exceeds "
+                    f"max_asr_wav_bytes ({effective_max_wav} bytes)"
+                ),
+            }
+
     dest_parent.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
     stage_dir = _make_private_stage_dir(dest_parent, ".asr_stage_")
     stage_wav = stage_dir / "audio_asr_16k.wav"
+    max_probe_sec = max(1.0, (effective_max_wav / float(PCM_16K_MONO_BYTES_PER_SEC)) + 1.0)
     try:
         try:
             proc = subprocess_runner(
@@ -533,6 +583,7 @@ def export_asr_ready_audio(
                     "-y",
                     "-i", str(source_media),
                     "-vn",
+                    "-t", f"{max_probe_sec:.3f}",
                     "-ac", "1",
                     "-ar", "16000",
                     "-c:a", "pcm_s16le",
@@ -548,9 +599,20 @@ def export_asr_ready_audio(
             return {"status": "failed", "asr_executed": False}
         if getattr(proc, "returncode", 1) != 0 or not stage_wav.is_file() or stage_wav.is_symlink() or stage_wav.stat().st_size <= 44:
             return {"status": "skipped_no_audio", "asr_executed": False}
+        wav_bytes = stage_wav.stat().st_size
+        if wav_bytes > effective_max_wav:
+            return {
+                "status": "skipped_exceeds_max_bytes",
+                "asr_executed": False,
+                "actual_bytes": wav_bytes,
+                "max_bytes": effective_max_wav,
+                "reason": (
+                    f"exported 16kHz mono PCM WAV ({wav_bytes} bytes) exceeds "
+                    f"max_asr_wav_bytes ({effective_max_wav} bytes)"
+                ),
+            }
         if dest_wav.is_symlink():
             raise SecurityError(f"Refusing to overwrite symlinked ASR audio file: {dest_wav.name}")
-        wav_bytes = stage_wav.stat().st_size
         wav_sha = _sha256_file(stage_wav)
         os.replace(stage_wav, dest_wav)
     finally:
@@ -566,6 +628,7 @@ def export_asr_ready_audio(
         "asr_executed": False,
         "relative_path": dest_wav.name,
         "bytes": wav_bytes,
+        "max_bytes": effective_max_wav,
         "sha256": wav_sha,
         "descriptor": desc,
         "elapsed_ms": int((time.monotonic() - t0) * 1000),
@@ -588,6 +651,7 @@ def build_multimodal_bundle(
     overwrite: bool = False,
     platform: str | None = None,
     item_id: str | None = None,
+    all_items: bool = False,
     variant_id: str | None = None,
     prefer_compact_video: bool = True,
     extract_keyframes: bool = True,
@@ -599,12 +663,25 @@ def build_multimodal_bundle(
     scene_threshold: float = DEFAULT_SCENE_THRESHOLD,
     min_gap_sec: float = DEFAULT_MIN_GAP_SEC,
     max_total_keyframe_bytes: int = DEFAULT_MAX_TOTAL_KEYFRAME_BYTES,
+    max_asr_wav_bytes: int = DEFAULT_MAX_ASR_WAV_BYTES,
+    max_bundle_bytes: int = DEFAULT_MAX_BUNDLE_BYTES,
     which_fn: Callable[[str], str | None] = shutil.which,
     subprocess_runner: Callable[..., Any] = subprocess.run,
 ) -> dict[str, Any]:
     """Parse once, download media into a jailed bundle folder, and write sanitized manifest.json."""
     if not allow_write:
         raise SecurityError("Local bundle write is disabled; explicit --allow-write --output-dir is required")
+    if all_items and (item_id is not None or variant_id is not None):
+        raise DownloadError(
+            "all_items cannot be combined with item_id or variant_id",
+            code="INVALID_INPUT",
+            category="invalid_input",
+            retryable=False,
+        )
+    if not isinstance(max_bundle_bytes, int) or max_bundle_bytes <= 0 or max_bundle_bytes > HARD_MAX_BUNDLE_BYTES:
+        raise ValueError(f"max_bundle_bytes must be between 1 and {HARD_MAX_BUNDLE_BYTES}")
+    if not isinstance(max_asr_wav_bytes, int) or max_asr_wav_bytes <= 0 or max_asr_wav_bytes > HARD_MAX_ASR_WAV_BYTES:
+        raise ValueError(f"max_asr_wav_bytes must be between 1 and {HARD_MAX_ASR_WAV_BYTES}")
 
     t0 = time.monotonic()
     root = validate_output_dir(output_dir, create=True)
@@ -620,14 +697,27 @@ def build_multimodal_bundle(
     extra_secrets: tuple[str, ...] = (tok,) if isinstance(tok, str) and tok else ()
     digest = build_media_digest(env, extra_secrets=extra_secrets)
     data = env["data"]
-    items = data.get("items") or []
-    target_item = next((it for it in items if it.get("id") == item_id), None) if item_id else (items[0] if items else None)
-    if not isinstance(target_item, dict):
-        raise DownloadError("Parsed response contains no target item")
+    items = [it for it in (data.get("items") or []) if isinstance(it, dict)]
+    if all_items:
+        if not items:
+            raise DownloadError("Parsed response contains no target items")
+        if len(items) > MAX_MULTI_ITEM_DOWNLOAD:
+            raise DownloadError(
+                f"Post contains {len(items)} items, exceeding all_items limit ({MAX_MULTI_ITEM_DOWNLOAD})",
+                code="MULTI_ITEM_LIMIT_EXCEEDED",
+                category="invalid_input",
+                retryable=False,
+                next_step=f"Pass explicit --item-id per bundle instead of --all-items when >{MAX_MULTI_ITEM_DOWNLOAD} items.",
+            )
+        target_item = items[0]
+    else:
+        target_item = next((it for it in items if it.get("id") == item_id), None) if item_id else (items[0] if items else None)
+        if not isinstance(target_item, dict):
+            raise DownloadError("Parsed response contains no target item")
 
     base_id = data.get("content_id") or target_item.get("id") or "bundle"
     target_id_str = str(target_item.get("id") or "").strip()
-    if item_id and target_id_str and target_id_str != str(base_id):
+    if not all_items and item_id and target_id_str and target_id_str != str(base_id):
         stem = sanitize_filename_stem(f"{data.get('platform', 'media')}_{base_id}_{target_id_str}")
     else:
         stem = sanitize_filename_stem(f"{data.get('platform', 'media')}_{base_id}")
@@ -645,7 +735,7 @@ def build_multimodal_bundle(
     # and resolved per-item subtitles work without duplicate /api/resolve round trips.
     active_env = env
     active_data = data
-    if target_item.get("state") == "deferred":
+    if not all_items and target_item.get("state") == "deferred":
         resolve_url = target_item.get("resolve_url")
         if not isinstance(resolve_url, str) or not resolve_url.strip():
             raise DownloadError("Deferred item cannot be downloaded without resolve_url")
@@ -662,7 +752,7 @@ def build_multimodal_bundle(
         target_item = resolved_target
 
     chosen_variant = variant_id
-    if chosen_variant is None and prefer_compact_video and target_item.get("type") == "video":
+    if not all_items and chosen_variant is None and prefer_compact_video and target_item.get("type") == "video":
         chosen_variant = select_compact_analysis_variant(target_item)
 
     # Reuse the single parsed/resolved envelope inside download_media via lightweight client proxy
@@ -716,50 +806,13 @@ def build_multimodal_bundle(
             allow_ffmpeg=allow_ffmpeg,
             overwrite=True,
             platform=platform,
-            item_id=item_id,
-            variant_id=chosen_variant,
+            item_id=None if all_items else item_id,
+            all_items=all_items,
+            variant_id=None if all_items else chosen_variant,
             include_subtitles=False,
+            max_media_bytes=max_bundle_bytes,
             subprocess_runner=subprocess_runner,
         )
-        dl_files = dl_result.get("files") if isinstance(dl_result.get("files"), list) else []
-        if not dl_files:
-            raise DownloadError("download_media returned no saved media files")
-        primary_entry = next(
-            (f for f in dl_files if isinstance(f, dict) and f.get("role") in ("muxed", "main", "media", "hls", "video")),
-            dl_files[0],
-        )
-        saved_media = resolve_jailed_path(stage_dir, str(primary_entry["file"]), allow_subdirs=False)
-        media_rel = saved_media.relative_to(stage_dir).as_posix()
-
-        companion_files: list[dict[str, Any]] = []
-        saved_audio: Path | None = None
-        saved_motion: Path | None = None
-        motion_descriptor: dict[str, Any] = {}
-        for entry in dl_files:
-            if entry is primary_entry or not isinstance(entry, dict) or not entry.get("file"):
-                continue
-            comp_path = resolve_jailed_path(stage_dir, str(entry["file"]), allow_subdirs=False)
-            comp_role = str(entry.get("role") or "companion")
-            comp_rec: dict[str, Any] = {
-                "role": comp_role,
-                "relative_path": comp_path.relative_to(stage_dir).as_posix(),
-                "bytes": comp_path.stat().st_size,
-                "sha256": _sha256_file(comp_path),
-            }
-            if comp_role in ("motion", "video", "audio"):
-                comp_desc = probe_media_descriptor(
-                    comp_path,
-                    allow_ffmpeg=allow_ffmpeg,
-                    ffprobe_bin=tools["ffprobe_path"],
-                    subprocess_runner=subprocess_runner,
-                )
-                comp_rec["descriptor"] = comp_desc
-                if comp_role == "motion" and saved_motion is None:
-                    saved_motion = comp_path
-                    motion_descriptor = comp_desc
-            if comp_role == "audio" and saved_audio is None:
-                saved_audio = comp_path
-            companion_files.append(comp_rec)
 
         # Optional subtitle extraction & cue parsing for timestamp alignment
         latest_data = (
@@ -815,56 +868,236 @@ def build_multimodal_bundle(
                         }
                     )
 
-        media_descriptor = probe_media_descriptor(
-            saved_media,
-            allow_ffmpeg=allow_ffmpeg,
-            ffprobe_bin=tools["ffprobe_path"],
-            subprocess_runner=subprocess_runner,
-        )
+        bundle_warnings: list[str] = list(dl_result.get("warnings") or [])
 
-        is_video = target_item.get("type") == "video"
-        is_live_photo_motion = target_item.get("type") == "live_photo" and saved_motion is not None
-        keyframe_source = saved_media if is_video else (saved_motion if is_live_photo_motion else None)
-        keyframe_desc = media_descriptor if is_video else (motion_descriptor if is_live_photo_motion else {})
-        if keyframe_source is None:
-            keyframes_info: dict[str, Any] = {
-                "status": "skipped_non_video",
-                "reason": f"item type is '{target_item.get('type')}'",
-                "frames": [],
-            }
-        elif not extract_keyframes:
-            keyframes_info = {"status": "skipped_disabled", "reason": "keyframes disabled by flag", "frames": []}
-        else:
-            dur_ms = keyframe_desc.get("duration_ms") or target_item.get("duration_ms")
-            dur_sec = (float(dur_ms) / 1000.0) if dur_ms else None
-            keyframes_info = extract_stratified_scene_keyframes(
-                keyframe_source,
-                stage_dir / "keyframes",
+        def _process_downloaded_item(
+            item_meta: dict[str, Any],
+            item_files: list[dict[str, Any]],
+            *,
+            selected_variant_id: Any,
+            compact_selected: bool,
+            item_index: int | None,
+        ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+            primary_entry = next(
+                (f for f in item_files if isinstance(f, dict) and f.get("role") in ("muxed", "main", "media", "hls", "video")),
+                item_files[0],
+            )
+            saved_media = resolve_jailed_path(stage_dir, str(primary_entry["file"]), allow_subdirs=False)
+            media_rel = saved_media.relative_to(stage_dir).as_posix()
+
+            companion_files: list[dict[str, Any]] = []
+            saved_audio: Path | None = None
+            saved_motion: Path | None = None
+            motion_descriptor: dict[str, Any] = {}
+            for entry in item_files:
+                if entry is primary_entry or not isinstance(entry, dict) or not entry.get("file"):
+                    continue
+                comp_path = resolve_jailed_path(stage_dir, str(entry["file"]), allow_subdirs=False)
+                comp_role = str(entry.get("role") or "companion")
+                comp_rec: dict[str, Any] = {
+                    "role": comp_role,
+                    "relative_path": comp_path.relative_to(stage_dir).as_posix(),
+                    "bytes": comp_path.stat().st_size,
+                    "sha256": _sha256_file(comp_path),
+                }
+                if comp_role in ("motion", "video", "audio"):
+                    comp_desc = probe_media_descriptor(
+                        comp_path,
+                        allow_ffmpeg=allow_ffmpeg,
+                        ffprobe_bin=tools["ffprobe_path"],
+                        subprocess_runner=subprocess_runner,
+                    )
+                    comp_rec["descriptor"] = comp_desc
+                    if comp_role == "motion" and saved_motion is None:
+                        saved_motion = comp_path
+                        motion_descriptor = comp_desc
+                if comp_role == "audio" and saved_audio is None:
+                    saved_audio = comp_path
+                companion_files.append(comp_rec)
+
+            media_descriptor = probe_media_descriptor(
+                saved_media,
                 allow_ffmpeg=allow_ffmpeg,
-                ffmpeg_bin=tools["ffmpeg_path"],
-                duration_sec=dur_sec,
-                scene_threshold=scene_threshold,
-                max_frames=max_keyframes,
-                min_gap_sec=min_gap_sec,
-                max_total_bytes=max_total_keyframe_bytes,
-                cues=parsed_cues or None,
+                ffprobe_bin=tools["ffprobe_path"],
                 subprocess_runner=subprocess_runner,
             )
 
-        if not prepare_asr_audio:
-            asr_audio_info: dict[str, Any] = {"status": "skipped_disabled", "asr_executed": False}
-        elif not is_video and not is_live_photo_motion and target_item.get("type") != "audio":
-            asr_audio_info = {"status": "skipped_no_audio", "asr_executed": False}
+            is_video = item_meta.get("type") == "video"
+            is_live_photo_motion = item_meta.get("type") == "live_photo" and saved_motion is not None
+            keyframe_source = saved_media if is_video else (saved_motion if is_live_photo_motion else None)
+            keyframe_desc = media_descriptor if is_video else (motion_descriptor if is_live_photo_motion else {})
+            dur_ms = keyframe_desc.get("duration_ms") or item_meta.get("duration_ms")
+            dur_sec = (float(dur_ms) / 1000.0) if dur_ms else None
+
+            if keyframe_source is None:
+                kf_info: dict[str, Any] = {
+                    "status": "skipped_non_video",
+                    "reason": f"item type is '{item_meta.get('type')}'",
+                    "frames": [],
+                }
+            elif not extract_keyframes:
+                kf_info = {"status": "skipped_disabled", "reason": "keyframes disabled by flag", "frames": []}
+            else:
+                rem_for_kf = max(0, max_bundle_bytes - _compute_dir_bytes(stage_dir))
+                eff_kf_budget = min(max_total_keyframe_bytes, rem_for_kf)
+                if eff_kf_budget <= 0:
+                    kf_info = {
+                        "status": "skipped_exceeds_max_bytes",
+                        "reason": f"remaining bundle budget ({rem_for_kf} bytes) exhausted before keyframes",
+                        "frames": [],
+                    }
+                else:
+                    kf_dir = (
+                        stage_dir / "keyframes" / f"item_{item_index:02d}"
+                        if item_index is not None
+                        else stage_dir / "keyframes"
+                    )
+                    kf_rel_prefix = f"keyframes/item_{item_index:02d}" if item_index is not None else "keyframes"
+                    kf_info = extract_stratified_scene_keyframes(
+                        keyframe_source,
+                        kf_dir,
+                        allow_ffmpeg=allow_ffmpeg,
+                        ffmpeg_bin=tools["ffmpeg_path"],
+                        duration_sec=dur_sec,
+                        scene_threshold=scene_threshold,
+                        max_frames=max_keyframes,
+                        min_gap_sec=min_gap_sec,
+                        max_total_bytes=eff_kf_budget,
+                        cues=parsed_cues or None,
+                        relative_prefix=kf_rel_prefix,
+                        subprocess_runner=subprocess_runner,
+                    )
+
+            if not prepare_asr_audio:
+                asr_info: dict[str, Any] = {"status": "skipped_disabled", "asr_executed": False}
+            elif not is_video and not is_live_photo_motion and item_meta.get("type") != "audio":
+                asr_info = {"status": "skipped_no_audio", "asr_executed": False}
+            else:
+                wav_name = f"audio_asr_16k_item_{item_index:02d}.wav" if item_index is not None else "audio_asr_16k.wav"
+                asr_dest = resolve_jailed_path(stage_dir, wav_name, allow_subdirs=False)
+                asr_source = saved_audio or (saved_motion if is_live_photo_motion else saved_media)
+                rem_for_wav = max(0, max_bundle_bytes - _compute_dir_bytes(stage_dir))
+                eff_wav_cap = min(max_asr_wav_bytes, rem_for_wav)
+                asr_info = export_asr_ready_audio(
+                    asr_source,
+                    asr_dest,
+                    allow_ffmpeg=allow_ffmpeg,
+                    ffmpeg_bin=tools["ffmpeg_path"],
+                    ffprobe_bin=tools["ffprobe_path"],
+                    duration_sec=dur_sec,
+                    max_wav_bytes=eff_wav_cap,
+                    subprocess_runner=subprocess_runner,
+                )
+                if asr_info.get("status") == "skipped_exceeds_max_bytes" and asr_info.get("reason"):
+                    warn_msg = f"ASR WAV skipped: {asr_info['reason']}"
+                    if warn_msg not in bundle_warnings:
+                        bundle_warnings.append(warn_msg)
+
+            media_obj: dict[str, Any] = {
+                "item_id": item_meta.get("id"),
+                "item_type": item_meta.get("type"),
+                "selected_variant_id": selected_variant_id,
+                "compact_analysis_selection": bool(compact_selected),
+                "relative_path": media_rel,
+                "bytes": saved_media.stat().st_size,
+                "sha256": _sha256_file(saved_media),
+                "descriptor": media_descriptor,
+                **(
+                    {"companion_audio_relative_path": saved_audio.relative_to(stage_dir).as_posix()}
+                    if saved_audio is not None
+                    else {}
+                ),
+                **(
+                    {"companion_files": companion_files}
+                    if companion_files
+                    else {}
+                ),
+            }
+            return media_obj, kf_info, asr_info
+
+        bundle_items_manifest: list[dict[str, Any]] | None = None
+        if all_items:
+            raw_item_rows = dl_result.get("item_results") if isinstance(dl_result.get("item_results"), list) else []
+            if not raw_item_rows:
+                raise DownloadError("download_media returned no multi-item results")
+            for row in raw_item_rows:
+                if isinstance(row, dict) and row.get("status") == "error":
+                    err_obj = row.get("error") if isinstance(row.get("error"), dict) else {}
+                    if err_obj.get("code") == "MEDIA_SIZE_LIMIT_EXCEEDED":
+                        raise DownloadError(
+                            f"Bundle media download exceeded max_bundle_bytes ({max_bundle_bytes} bytes)",
+                            code="BUNDLE_SIZE_LIMIT_EXCEEDED",
+                            category="resource_limit",
+                            retryable=False,
+                        )
+            items_by_id = {str(it.get("id") or ""): it for it in items}
+            bundle_items_manifest = []
+            primary_media_obj: dict[str, Any] | None = None
+            primary_kf_info: dict[str, Any] = {"status": "skipped_non_video", "frames": []}
+            primary_asr_info: dict[str, Any] = {"status": "skipped_disabled", "asr_executed": False}
+            for row in raw_item_rows:
+                if not isinstance(row, dict):
+                    continue
+                row_idx = int(row.get("index") or (len(bundle_items_manifest) + 1))
+                row_id = str(row.get("item_id") or f"item-{row_idx}")
+                if row.get("status") != "ok":
+                    bundle_items_manifest.append(
+                        {
+                            "index": row_idx,
+                            "item_id": row_id,
+                            "status": "error",
+                            "error": row.get("error") or {"message": "download failed"},
+                        }
+                    )
+                    continue
+                row_files = row.get("files") if isinstance(row.get("files"), list) else []
+                if not row_files:
+                    continue
+                item_meta = items_by_id.get(row_id) or {"id": row_id, "type": "unknown"}
+                m_obj, kf_info, asr_info = _process_downloaded_item(
+                    item_meta,
+                    row_files,
+                    selected_variant_id=row.get("variant_id"),
+                    compact_selected=False,
+                    item_index=row_idx,
+                )
+                if primary_media_obj is None:
+                    primary_media_obj = m_obj
+                    primary_kf_info = kf_info
+                    primary_asr_info = asr_info
+                bundle_items_manifest.append(
+                    {
+                        "index": row_idx,
+                        "status": "ok",
+                        "media": m_obj,
+                        "keyframes": kf_info,
+                        "asr_audio": asr_info,
+                    }
+                )
+            if primary_media_obj is None:
+                raise DownloadError("download_media returned no saved media files")
+            media_obj = primary_media_obj
+            keyframes_info = primary_kf_info
+            asr_audio_info = primary_asr_info
         else:
-            asr_dest = resolve_jailed_path(stage_dir, "audio_asr_16k.wav", allow_subdirs=False)
-            asr_source = saved_audio or (saved_motion if is_live_photo_motion else saved_media)
-            asr_audio_info = export_asr_ready_audio(
-                asr_source,
-                asr_dest,
-                allow_ffmpeg=allow_ffmpeg,
-                ffmpeg_bin=tools["ffmpeg_path"],
-                ffprobe_bin=tools["ffprobe_path"],
-                subprocess_runner=subprocess_runner,
+            dl_files = dl_result.get("files") if isinstance(dl_result.get("files"), list) else []
+            if not dl_files:
+                raise DownloadError("download_media returned no saved media files")
+            media_obj, keyframes_info, asr_audio_info = _process_downloaded_item(
+                target_item,
+                dl_files,
+                selected_variant_id=dl_result.get("variant_id"),
+                compact_selected=bool(chosen_variant is not None and variant_id is None and target_item.get("type") == "video"),
+                item_index=None,
+            )
+
+        pre_manifest_bytes = _compute_dir_bytes(stage_dir)
+        if pre_manifest_bytes > max_bundle_bytes:
+            raise DownloadError(
+                f"Staged bundle ({pre_manifest_bytes} bytes) exceeds max_bundle_bytes ({max_bundle_bytes} bytes)",
+                code="BUNDLE_SIZE_LIMIT_EXCEEDED",
+                category="resource_limit",
+                retryable=False,
             )
 
         manifest: dict[str, Any] = {
@@ -894,33 +1127,28 @@ def build_multimodal_bundle(
                 "ffprobe_available": tools["ffprobe_available"],
                 "allow_ffmpeg": allow_ffmpeg,
             },
-            "media": {
-                "item_id": target_item.get("id"),
-                "item_type": target_item.get("type"),
-                "selected_variant_id": dl_result.get("variant_id"),
-                "compact_analysis_selection": bool(chosen_variant is not None and variant_id is None and is_video),
-                "relative_path": media_rel,
-                "bytes": saved_media.stat().st_size,
-                "sha256": _sha256_file(saved_media),
-                "descriptor": media_descriptor,
-                **(
-                    {"companion_audio_relative_path": saved_audio.relative_to(stage_dir).as_posix()}
-                    if saved_audio is not None
-                    else {}
-                ),
-                **(
-                    {"companion_files": companion_files}
-                    if companion_files
-                    else {}
-                ),
+            "limits": {
+                "max_bundle_bytes": max_bundle_bytes,
+                "max_asr_wav_bytes": max_asr_wav_bytes,
+                "total_bundle_bytes": pre_manifest_bytes,
             },
+            "media": media_obj,
+            **(
+                {
+                    "all_items": True,
+                    "item_count": len(bundle_items_manifest),
+                    "items": bundle_items_manifest,
+                }
+                if bundle_items_manifest is not None
+                else {}
+            ),
             "subtitles": {
                 "count": len(subtitle_records),
                 "tracks": subtitle_records,
             },
             "keyframes": keyframes_info,
             "asr_audio": asr_audio_info,
-            **({"warnings": dl_result["warnings"]} if dl_result.get("warnings") else {}),
+            **({"warnings": bundle_warnings} if bundle_warnings else {}),
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
         }
 
@@ -929,6 +1157,15 @@ def build_multimodal_bundle(
         tmp_manifest = resolve_jailed_path(stage_dir, ".manifest.json.tmp", allow_subdirs=False)
         tmp_manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         os.replace(tmp_manifest, staged_manifest)
+
+        final_stage_bytes = _compute_dir_bytes(stage_dir)
+        if final_stage_bytes > max_bundle_bytes:
+            raise DownloadError(
+                f"Staged bundle ({final_stage_bytes} bytes) exceeds max_bundle_bytes ({max_bundle_bytes} bytes)",
+                code="BUNDLE_SIZE_LIMIT_EXCEEDED",
+                category="resource_limit",
+                retryable=False,
+            )
 
         # Atomic commit of staged directory into bundle_dir (with backup-and-restore on --overwrite)
         if bundle_dir.is_symlink():
@@ -972,6 +1209,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--api-base", default=os.environ.get("DOKITOOL_API_BASE", DEFAULT_API_BASE))
     p.add_argument("--platform", default=None)
     p.add_argument("--item-id", default=None)
+    p.add_argument("--all-items", action="store_true", help=f"Bundle all items in one /api/parse (fail-closed if >{MAX_MULTI_ITEM_DOWNLOAD} items).")
     p.add_argument("--variant-id", default=None)
     p.add_argument("--allow-write", action="store_true", help="Required opt-in for local disk writes.")
     p.add_argument("--output-dir", required=True, help="Jailed local output directory.")
@@ -983,6 +1221,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-keyframes", type=int, default=DEFAULT_MAX_KEYFRAMES)
     p.add_argument("--scene-threshold", type=float, default=DEFAULT_SCENE_THRESHOLD)
     p.add_argument("--min-gap-sec", type=float, default=DEFAULT_MIN_GAP_SEC)
+    p.add_argument("--max-asr-wav-bytes", type=int, default=DEFAULT_MAX_ASR_WAV_BYTES, help=f"Max 16kHz mono PCM WAV bytes (default: {DEFAULT_MAX_ASR_WAV_BYTES}, hard cap: {HARD_MAX_ASR_WAV_BYTES}).")
+    p.add_argument("--max-bundle-bytes", type=int, default=DEFAULT_MAX_BUNDLE_BYTES, help=f"Max total bundle bytes (default: {DEFAULT_MAX_BUNDLE_BYTES}, hard cap: {HARD_MAX_BUNDLE_BYTES}).")
     p.add_argument("--subtitle-lang", default=None)
     p.add_argument("--no-subtitles", action="store_true")
     p.add_argument("--no-proxy", action="store_true")
@@ -1009,6 +1249,7 @@ def main(argv: list[str] | None = None) -> int:
             overwrite=args.overwrite,
             platform=args.platform,
             item_id=args.item_id,
+            all_items=args.all_items,
             variant_id=args.variant_id,
             prefer_compact_video=not args.no_compact_video,
             extract_keyframes=not args.no_keyframes,
@@ -1018,6 +1259,8 @@ def main(argv: list[str] | None = None) -> int:
             max_keyframes=args.max_keyframes,
             scene_threshold=args.scene_threshold,
             min_gap_sec=args.min_gap_sec,
+            max_asr_wav_bytes=args.max_asr_wav_bytes,
+            max_bundle_bytes=args.max_bundle_bytes,
         )
         print(json.dumps(res["manifest"], indent=2, ensure_ascii=False))
         return 0

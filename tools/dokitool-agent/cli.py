@@ -36,6 +36,16 @@ if __package__:
     from .downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media, write_subtitle_files
     from .hls_downloader import VALID_HLS_ENGINES
     from .mcp_server import DokiToolMCPServer
+    from .media_bundle import (
+        DEFAULT_MAX_ASR_WAV_BYTES,
+        DEFAULT_MAX_BUNDLE_BYTES,
+        DEFAULT_MAX_KEYFRAMES,
+        DEFAULT_MIN_GAP_SEC,
+        DEFAULT_SCENE_THRESHOLD,
+        HARD_MAX_ASR_WAV_BYTES,
+        HARD_MAX_BUNDLE_BYTES,
+        build_multimodal_bundle,
+    )
     from .security import (
         AGENT_VERSION,
         DEFAULT_API_BASE,
@@ -68,6 +78,16 @@ else:
     from downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media, write_subtitle_files
     from hls_downloader import VALID_HLS_ENGINES
     from mcp_server import DokiToolMCPServer
+    from media_bundle import (
+        DEFAULT_MAX_ASR_WAV_BYTES,
+        DEFAULT_MAX_BUNDLE_BYTES,
+        DEFAULT_MAX_KEYFRAMES,
+        DEFAULT_MIN_GAP_SEC,
+        DEFAULT_SCENE_THRESHOLD,
+        HARD_MAX_ASR_WAV_BYTES,
+        HARD_MAX_BUNDLE_BYTES,
+        build_multimodal_bundle,
+    )
     from security import (
         AGENT_VERSION,
         DEFAULT_API_BASE,
@@ -196,6 +216,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--lang", help="Subtitle language filter when --with-subtitles is set")
     p_dl.add_argument("--track-kind", choices=("all", "manual", "auto"), default="all")
     p_dl.add_argument("--sub-format", choices=("text", "timestamped", "vtt", "srt", "raw"), default="vtt")
+
+    p_bundle = sub.add_parser(
+        "bundle",
+        help="Build a sanitized multimodal raw-material bundle in one /api/parse (explicit --allow-write --output-dir required)",
+        allow_abbrev=False,
+    )
+    _add_shared_args(p_bundle)
+    p_bundle.add_argument("url", help="Share URL or share text containing a URL")
+    p_bundle.add_argument("--platform", help="Optional platform ID")
+    p_bundle.add_argument("--item-id", help="Optional single item ID to bundle")
+    p_bundle.add_argument(
+        "--all-items",
+        action="store_true",
+        help=f"Bundle all items of a multi-item post in one parse (fail-closed if >{MAX_MULTI_ITEM_DOWNLOAD} items)",
+    )
+    p_bundle.add_argument("--variant-id", help="Optional explicit variant ID to bundle")
+    p_bundle.add_argument("--allow-write", action="store_true", help="Required explicit opt-in to write bundle files")
+    p_bundle.add_argument("--output-dir", type=Path, help="Required jailed output directory")
+    p_bundle.add_argument("--overwrite", action="store_true", help="Allow atomically replacing an existing bundle directory")
+    p_bundle.add_argument("--allow-ffmpeg", action="store_true", help="Explicit opt-in for local ffmpeg/ffprobe keyframes and ASR WAV")
+    p_bundle.add_argument("--no-keyframes", action="store_true", help="Disable scene-cut keyframe extraction")
+    p_bundle.add_argument("--prepare-asr-audio", action="store_true", help="Export 16kHz mono PCM WAV for local downstream ASR")
+    p_bundle.add_argument("--no-compact-video", action="store_true", help="Download default highest variant instead of compact <=720p analysis variant")
+    p_bundle.add_argument("--max-keyframes", type=int, default=DEFAULT_MAX_KEYFRAMES, help=f"Max extracted keyframes (default: {DEFAULT_MAX_KEYFRAMES})")
+    p_bundle.add_argument("--scene-threshold", type=float, default=DEFAULT_SCENE_THRESHOLD, help=f"Scene-cut threshold (default: {DEFAULT_SCENE_THRESHOLD})")
+    p_bundle.add_argument("--min-gap-sec", type=float, default=DEFAULT_MIN_GAP_SEC, help=f"Minimum gap between keyframes in seconds (default: {DEFAULT_MIN_GAP_SEC})")
+    p_bundle.add_argument(
+        "--max-asr-wav-bytes",
+        type=int,
+        default=DEFAULT_MAX_ASR_WAV_BYTES,
+        help=f"Max 16kHz mono PCM WAV bytes (default: {DEFAULT_MAX_ASR_WAV_BYTES}, hard cap: {HARD_MAX_ASR_WAV_BYTES})",
+    )
+    p_bundle.add_argument(
+        "--max-bundle-bytes",
+        type=int,
+        default=DEFAULT_MAX_BUNDLE_BYTES,
+        help=f"Max total staged bundle bytes (default: {DEFAULT_MAX_BUNDLE_BYTES}, hard cap: {HARD_MAX_BUNDLE_BYTES})",
+    )
+    p_bundle.add_argument("--subtitle-lang", help="Optional subtitle language filter")
+    p_bundle.add_argument("--no-subtitles", action="store_true", help="Skip subtitle extraction")
 
     p_auth = sub.add_parser("verify-auth", help="Verify least-privilege Agent/Friend/Owner Bearer key isolation without printing tokens", allow_abbrev=False)
     _add_shared_args(p_auth)
@@ -666,6 +726,65 @@ def _cmd_download(client: DokiToolClient, args: argparse.Namespace) -> int:
     return 0
 
 
+def _render_bundle_text(res: dict[str, Any]) -> str:
+    manifest = res.get("manifest") if isinstance(res.get("manifest"), dict) else {}
+    prov = manifest.get("provenance") if isinstance(manifest.get("provenance"), dict) else {}
+    limits = manifest.get("limits") if isinstance(manifest.get("limits"), dict) else {}
+    subs = manifest.get("subtitles") if isinstance(manifest.get("subtitles"), dict) else {}
+    kf = manifest.get("keyframes") if isinstance(manifest.get("keyframes"), dict) else {}
+    asr = manifest.get("asr_audio") if isinstance(manifest.get("asr_audio"), dict) else {}
+    media = manifest.get("media") if isinstance(manifest.get("media"), dict) else {}
+    lines = [
+        f"bundle_dir: {res.get('bundle_dir', '')}",
+        f"platform: {prov.get('platform', '')} | content_id: {prov.get('content_id', '')}",
+    ]
+    if manifest.get("all_items"):
+        lines.append(f"items: {manifest.get('item_count', 0)} (all_items=true)")
+    elif media.get("relative_path"):
+        lines.append(f"media: {media['relative_path']} ({_format_size_short(media.get('bytes')) or '0B'})")
+    if limits.get("total_bundle_bytes") is not None:
+        lines.append(
+            f"total_bytes: {limits['total_bundle_bytes']} / {limits.get('max_bundle_bytes', '')}"
+        )
+    lines.append(
+        f"subtitles: {subs.get('count', 0)} | keyframes: {kf.get('status', 'none')} "
+        f"({len(kf.get('frames') or [])}) | asr_audio: {asr.get('status', 'none')}"
+    )
+    for warn in manifest.get("warnings") or []:
+        lines.append(f"warning: {warn}")
+    return "\n".join(lines) + "\n"
+
+
+def _cmd_bundle(client: DokiToolClient, args: argparse.Namespace) -> int:
+    if not args.allow_write or args.output_dir is None:
+        sys.stderr.write("error: bundle requires both --allow-write and --output-dir <dir>\n")
+        return 2
+    res = build_multimodal_bundle(
+        client,
+        args.url,
+        args.output_dir,
+        allow_write=True,
+        allow_ffmpeg=bool(args.allow_ffmpeg),
+        overwrite=bool(args.overwrite),
+        platform=args.platform,
+        item_id=args.item_id,
+        all_items=bool(args.all_items),
+        variant_id=args.variant_id,
+        prefer_compact_video=not bool(args.no_compact_video),
+        extract_keyframes=not bool(args.no_keyframes),
+        prepare_asr_audio=bool(args.prepare_asr_audio),
+        include_subtitles=not bool(args.no_subtitles),
+        subtitle_lang=args.subtitle_lang,
+        max_keyframes=int(args.max_keyframes),
+        scene_threshold=float(args.scene_threshold),
+        min_gap_sec=float(args.min_gap_sec),
+        max_asr_wav_bytes=int(args.max_asr_wav_bytes),
+        max_bundle_bytes=int(args.max_bundle_bytes),
+    )
+    _emit_output(res, args.format, _render_bundle_text)
+    return 0
+
+
 def run_verify_auth(
     client: DokiToolClient,
     *,
@@ -913,6 +1032,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_subtitles(client, args)
         if args.command == "download":
             return _cmd_download(client, args)
+        if args.command == "bundle":
+            return _cmd_bundle(client, args)
         if args.command == "verify-auth":
             return _cmd_verify_auth(client, args)
         if args.command == "mcp":

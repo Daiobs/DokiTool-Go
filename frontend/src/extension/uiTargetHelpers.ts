@@ -743,6 +743,99 @@ export function formatByteProgress(loaded: number, total: number): string {
   return "";
 }
 
+const MIN_STABLE_ETA_SPEED_BPS = 1024;
+const MAX_PLAUSIBLE_ETA_SECONDS = 24 * 3600;
+const STATUS_TEXT_PERCENT_RE = /\d+(?:\.\d+)?\s*%/;
+
+/**
+ * Formats an explicit percentage label for an active SidePanel download task.
+ * - Returns `""` for non-progressing phases (`queued`/`parsing`/terminal) and
+ *   indeterminate transfers (`percent <= 0 && total <= 0`).
+ * - Returns `""` when `statusText` already embeds a percentage (e.g. YouTube
+ *   fallback copy `YouTube 分块并发下载中（45%）...`) to avoid duplicate `%`.
+ */
+export function formatTaskPercent(
+  task: Pick<ExtensionDownloadTask, "status" | "percent" | "total" | "statusText">,
+): string {
+  if (
+    task.status !== "downloading" &&
+    task.status !== "muxing" &&
+    task.status !== "saving"
+  ) {
+    return "";
+  }
+  if (typeof task.statusText === "string" && STATUS_TEXT_PERCENT_RE.test(task.statusText)) {
+    return "";
+  }
+  const pct =
+    typeof task.percent === "number" && Number.isFinite(task.percent)
+      ? task.percent
+      : -1;
+  const hasKnownTotal =
+    typeof task.total === "number" && Number.isFinite(task.total) && task.total > 0;
+  if (pct < 0 || (pct === 0 && !hasKnownTotal)) {
+    return "";
+  }
+  const rounded = Math.max(0, Math.min(100, Math.round(pct)));
+  return `${rounded}%`;
+}
+
+/**
+ * Computes an honest remaining-time estimate (ETA) strictly when:
+ * - task is actively transferring (`status === "downloading"`),
+ * - exact total byte size is known (`total > 0`),
+ * - partial progress has been recorded (`0 < loaded < total`),
+ * - measured transfer speed is stable & non-trivial (`>= 1 KB/s`), and
+ * - resulting ETA is within a plausible bound (`<= 24h`).
+ * Never fabricates an ETA when total size is unknown (`total <= 0`) or during
+ * post-transfer `muxing`/`saving` phases.
+ */
+export function formatRemainingEta(
+  loaded: number,
+  total: number,
+  speedBytesPerSec?: number,
+  status?: ExtensionDownloadTask["status"],
+): string {
+  if (status !== undefined && status !== "downloading") {
+    return "";
+  }
+  if (
+    !Number.isFinite(total) ||
+    total <= 0 ||
+    !Number.isFinite(loaded) ||
+    loaded <= 0 ||
+    loaded >= total
+  ) {
+    return "";
+  }
+  if (
+    typeof speedBytesPerSec !== "number" ||
+    !Number.isFinite(speedBytesPerSec) ||
+    speedBytesPerSec < MIN_STABLE_ETA_SPEED_BPS
+  ) {
+    return "";
+  }
+  const remainingSec = (total - loaded) / speedBytesPerSec;
+  if (!Number.isFinite(remainingSec) || remainingSec <= 0 || remainingSec > MAX_PLAUSIBLE_ETA_SECONDS) {
+    return "";
+  }
+  if (remainingSec < 1) {
+    return "即将完成";
+  }
+  const totalSecs = Math.ceil(remainingSec);
+  if (totalSecs < 60) {
+    return `剩余 ${totalSecs} 秒`;
+  }
+  if (totalSecs < 3600) {
+    const mins = Math.floor(totalSecs / 60);
+    const secs = totalSecs % 60;
+    return secs > 0 ? `剩余 ${mins} 分 ${secs} 秒` : `剩余 ${mins} 分`;
+  }
+  const hours = Math.floor(totalSecs / 3600);
+  const mins = Math.floor((totalSecs % 3600) / 60);
+  return mins > 0 ? `剩余 ${hours} 小时 ${mins} 分` : `剩余 ${hours} 小时`;
+}
+
 // ============================================================================
 // Quality Preference Memory & Variant Card Presentation
 // ============================================================================

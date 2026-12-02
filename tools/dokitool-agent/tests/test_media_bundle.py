@@ -17,6 +17,7 @@ if str(AGENT_DIR) not in sys.path:
     sys.path.insert(0, str(AGENT_DIR))
 
 import api_client  # type: ignore
+import cli  # type: ignore
 import media_bundle  # type: ignore
 import security  # type: ignore
 import subtitles as sub_mod  # type: ignore
@@ -844,6 +845,314 @@ class MediaBundleUnitTests(unittest.TestCase):
             self.assertEqual(prov["parse_api_calls"], 1)
             self.assertEqual(prov["resolve_api_calls"], 0)
             self.assertEqual(prov["refresh_api_calls"], 1)
+
+    def test_all_items_multi_item_bundle_and_fail_closed_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            img1 = b"\xff\xd8\xff\xe0" + b"\x11" * 64 + b"\xff\xd9"
+            img2 = b"\xff\xd8\xff\xe0" + b"\x22" * 80 + b"\xff\xd9"
+            img3 = b"\xff\xd8\xff\xe0" + b"\x33" * 96 + b"\xff\xd9"
+            gallery_env = {
+                "schema_version": "1.0",
+                "code": "OK",
+                "data": {
+                    "platform": "xiaohongshu",
+                    "content_id": "album_all_001",
+                    "title": "All Items Gallery",
+                    "source_url": "https://www.xiaohongshu.com/explore/album_all_001",
+                    "default_item_id": "img-1",
+                    "items": [
+                        {
+                            "id": f"img-{i}",
+                            "index": i,
+                            "type": "image",
+                            "state": "ready",
+                            "default": {"variant_id": "orig", "source_id": f"s{i}", "url": f"https://cdn.example/img{i}.jpg"},
+                            "variants": [
+                                {
+                                    "id": "orig",
+                                    "state": "ready",
+                                    "metadata": {"extension": "jpg", "mime_type": "image/jpeg"},
+                                    "delivery": {"kind": "file", "sources": [{"id": f"s{i}", "url": f"https://cdn.example/img{i}.jpg"}]},
+                                }
+                            ],
+                        }
+                        for i in (1, 2, 3)
+                    ],
+                },
+            }
+            fetcher = _FakeFetcher({
+                "https://snap.dokitool.com/api/parse": (200, {"content-type": "application/json"}, json.dumps(gallery_env).encode("utf-8")),
+                "https://cdn.example/img1.jpg": (200, {"content-type": "image/jpeg"}, img1),
+                "https://cdn.example/img2.jpg": (200, {"content-type": "image/jpeg"}, img2),
+                "https://cdn.example/img3.jpg": (200, {"content-type": "image/jpeg"}, img3),
+            })
+            client = api_client.DokiToolClient(api_base="https://snap.dokitool.com", fetcher=fetcher)
+
+            # 1) Mutually exclusive flags fail closed
+            with self.assertRaises(media_bundle.DownloadError):
+                media_bundle.build_multimodal_bundle(
+                    client, "https://www.xiaohongshu.com/explore/album_all_001", root / "out_err",
+                    allow_write=True, all_items=True, item_id="img-1",
+                )
+
+            # 2) Valid 3-item gallery bundles in ONE /api/parse call
+            res = media_bundle.build_multimodal_bundle(
+                client,
+                "https://www.xiaohongshu.com/explore/album_all_001",
+                root / "out_ok",
+                allow_write=True,
+                allow_ffmpeg=False,
+                all_items=True,
+            )
+            manifest = res["manifest"]
+            self.assertEqual(manifest["provenance"]["parse_api_calls"], 1)
+            self.assertTrue(manifest["all_items"])
+            self.assertEqual(manifest["item_count"], 3)
+            self.assertEqual(len(manifest["items"]), 3)
+            rel_paths = [entry["media"]["relative_path"] for entry in manifest["items"]]
+            self.assertEqual(len(set(rel_paths)), 3)
+            for entry in manifest["items"]:
+                self.assertEqual(entry["status"], "ok")
+                self.assertTrue((Path(res["bundle_dir"]) / entry["media"]["relative_path"]).is_file())
+
+            # 3) >20 items fails closed (never truncates)
+            huge_env = json.loads(json.dumps(gallery_env))
+            huge_env["data"]["content_id"] = "album_too_many"
+            huge_env["data"]["items"] = [
+                {
+                    "id": f"img-{i}",
+                    "index": i,
+                    "type": "image",
+                    "state": "ready",
+                    "default": {"variant_id": "orig", "source_id": f"s{i}", "url": f"https://cdn.example/img1.jpg"},
+                    "variants": [
+                        {
+                            "id": "orig",
+                            "state": "ready",
+                            "metadata": {"extension": "jpg", "mime_type": "image/jpeg"},
+                            "delivery": {"kind": "file", "sources": [{"id": f"s{i}", "url": "https://cdn.example/img1.jpg"}]},
+                        }
+                    ],
+                }
+                for i in range(1, media_bundle.MAX_MULTI_ITEM_DOWNLOAD + 2)
+            ]
+            fetcher_huge = _FakeFetcher({
+                "https://snap.dokitool.com/api/parse": (200, {"content-type": "application/json"}, json.dumps(huge_env).encode("utf-8")),
+            })
+            c_huge = api_client.DokiToolClient(api_base="https://snap.dokitool.com", fetcher=fetcher_huge)
+            with self.assertRaises(media_bundle.DownloadError) as ctx:
+                media_bundle.build_multimodal_bundle(
+                    c_huge, "https://www.xiaohongshu.com/explore/album_too_many", root / "out_huge",
+                    allow_write=True, all_items=True,
+                )
+            self.assertEqual(ctx.exception.code, "MULTI_ITEM_LIMIT_EXCEEDED")
+
+    def test_wav_size_cap_and_total_bundle_size_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_media = root / "sample.mp4"
+            src_media.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64)
+
+            # 1) Pre-check skips spawning ffmpeg when duration * 32KB/s exceeds max_asr_wav_bytes
+            spawn_calls = []
+            def _never_run(*args, **kwargs):
+                spawn_calls.append(args)
+                raise AssertionError("ffmpeg must not be spawned when duration pre-check exceeds max_asr_wav_bytes")
+
+            pre_res = media_bundle.export_asr_ready_audio(
+                src_media,
+                root / "pre_cap.wav",
+                allow_ffmpeg=True,
+                ffmpeg_bin="/usr/bin/ffmpeg",
+                ffprobe_bin="/usr/bin/ffprobe",
+                duration_sec=120.0,
+                max_wav_bytes=64 * 1024,
+                subprocess_runner=_never_run,
+            )
+            self.assertEqual(pre_res["status"], "skipped_exceeds_max_bytes")
+            self.assertEqual(spawn_calls, [])
+            self.assertFalse((root / "pre_cap.wav").exists())
+
+            # 2) Post-check discards oversized WAV when duration was unknown
+            def _fake_big_wav(cmd, **_kwargs):
+                out_path = Path(cmd[-1])
+                out_path.write_bytes(b"RIFF" + b"\x00" * 2048)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            post_res = media_bundle.export_asr_ready_audio(
+                src_media,
+                root / "post_cap.wav",
+                allow_ffmpeg=True,
+                ffmpeg_bin="/usr/bin/ffmpeg",
+                ffprobe_bin=None,
+                duration_sec=None,
+                max_wav_bytes=512,
+                subprocess_runner=_fake_big_wav,
+            )
+            self.assertEqual(post_res["status"], "skipped_exceeds_max_bytes")
+            self.assertFalse((root / "post_cap.wav").exists())
+
+            # 3) Total bundle cap fails closed with 0 residue and never clobbers an existing bundle
+            out_dir = root / "bundles"
+            small_img = b"\xff\xd8\xff\xe0" + b"\xaa" * 64 + b"\xff\xd9"
+            big_img = b"\xff\xd8\xff\xe0" + b"\xbb" * 4096 + b"\xff\xd9"
+            env = {
+                "schema_version": "1.0",
+                "code": "OK",
+                "data": {
+                    "platform": "xiaohongshu",
+                    "content_id": "cap_001",
+                    "title": "Cap Test",
+                    "source_url": "https://www.xiaohongshu.com/explore/cap_001",
+                    "default_item_id": "it-1",
+                    "items": [
+                        {
+                            "id": "it-1",
+                            "index": 1,
+                            "type": "image",
+                            "state": "ready",
+                            "default": {"variant_id": "orig", "source_id": "s1", "url": "https://cdn.example/cap.jpg"},
+                            "variants": [
+                                {
+                                    "id": "orig",
+                                    "state": "ready",
+                                    "metadata": {"extension": "jpg", "mime_type": "image/jpeg"},
+                                    "delivery": {"kind": "file", "sources": [{"id": "s1", "url": "https://cdn.example/cap.jpg"}]},
+                                }
+                            ],
+                        }
+                    ],
+                },
+            }
+            c_ok = api_client.DokiToolClient(
+                api_base="https://snap.dokitool.com",
+                fetcher=_FakeFetcher({
+                    "https://snap.dokitool.com/api/parse": (200, {"content-type": "application/json"}, json.dumps(env).encode("utf-8")),
+                    "https://cdn.example/cap.jpg": (200, {"content-type": "image/jpeg"}, small_img),
+                }),
+            )
+            r_ok = media_bundle.build_multimodal_bundle(
+                c_ok, "https://www.xiaohongshu.com/explore/cap_001", out_dir,
+                allow_write=True, allow_ffmpeg=False, max_bundle_bytes=64 * 1024,
+            )
+            orig_manifest_bytes = Path(r_ok["manifest_path"]).read_bytes()
+            self.assertEqual(r_ok["manifest"]["limits"]["max_bundle_bytes"], 64 * 1024)
+
+            c_big = api_client.DokiToolClient(
+                api_base="https://snap.dokitool.com",
+                fetcher=_FakeFetcher({
+                    "https://snap.dokitool.com/api/parse": (200, {"content-type": "application/json"}, json.dumps(env).encode("utf-8")),
+                    "https://cdn.example/cap.jpg": (200, {"content-type": "image/jpeg"}, big_img),
+                }),
+            )
+            with self.assertRaises((media_bundle.DownloadError, security.SecurityError)):
+                media_bundle.build_multimodal_bundle(
+                    c_big, "https://www.xiaohongshu.com/explore/cap_001", out_dir,
+                    allow_write=True, allow_ffmpeg=False, overwrite=True, max_bundle_bytes=2048,
+                )
+            self.assertEqual(Path(r_ok["manifest_path"]).read_bytes(), orig_manifest_bytes)
+            self.assertEqual([p.name for p in out_dir.iterdir()], [Path(r_ok["bundle_dir"]).name])
+
+    def test_cli_bundle_first_class_subcommand_guards_and_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir = root / "cli_out"
+
+            # 1) Missing --allow-write / --output-dir fails closed with rc=2 and zero writes
+            stderr = io.StringIO()
+            with mock.patch("sys.stderr", stderr):
+                rc = cli.main(["bundle", "https://www.xiaohongshu.com/explore/cli_001", "--output-dir", str(out_dir)])
+            self.assertEqual(rc, 2)
+            self.assertFalse(out_dir.exists())
+
+            # 2) Passing --token fails closed with rc=2
+            stderr2 = io.StringIO()
+            with mock.patch("sys.stderr", stderr2):
+                rc2 = cli.main(["bundle", "https://www.xiaohongshu.com/explore/cli_001", "--token", "secret"])
+            self.assertEqual(rc2, 2)
+
+            # 3) Executing dokitool-agent bundle --all-items --format json & text wires through cli.py cleanly
+            img_bytes = b"\xff\xd8\xff\xe0" + b"\x55" * 48 + b"\xff\xd9"
+            env = {
+                "schema_version": "1.0",
+                "code": "OK",
+                "data": {
+                    "platform": "xiaohongshu",
+                    "content_id": "cli_bundle_001",
+                    "title": "CLI Bundle Test",
+                    "source_url": "https://www.xiaohongshu.com/explore/cli_bundle_001",
+                    "default_item_id": "img-1",
+                    "items": [
+                        {
+                            "id": "img-1",
+                            "index": 1,
+                            "type": "image",
+                            "state": "ready",
+                            "default": {"variant_id": "orig", "source_id": "s1", "url": "https://cdn.example/cli1.jpg"},
+                            "variants": [
+                                {
+                                    "id": "orig",
+                                    "state": "ready",
+                                    "metadata": {"extension": "jpg", "mime_type": "image/jpeg"},
+                                    "delivery": {"kind": "file", "sources": [{"id": "s1", "url": "https://cdn.example/cli1.jpg"}]},
+                                }
+                            ],
+                        }
+                    ],
+                },
+            }
+            fake_fetcher = _FakeFetcher({
+                "https://snap.dokitool.com/api/parse": (200, {"content-type": "application/json"}, json.dumps(env).encode("utf-8")),
+                "https://cdn.example/cli1.jpg": (200, {"content-type": "image/jpeg"}, img_bytes),
+            })
+            fake_client = api_client.DokiToolClient(api_base="https://snap.dokitool.com", fetcher=fake_fetcher)
+
+            stdout_json = io.StringIO()
+            with mock.patch.object(cli, "DokiToolClient", return_value=fake_client), mock.patch("sys.stdout", stdout_json):
+                rc_json = cli.main([
+                    "bundle",
+                    "https://www.xiaohongshu.com/explore/cli_bundle_001",
+                    "--allow-write",
+                    "--output-dir",
+                    str(out_dir),
+                    "--all-items",
+                    "--max-asr-wav-bytes",
+                    "1048576",
+                    "--max-bundle-bytes",
+                    "10485760",
+                    "--format",
+                    "json",
+                ])
+            self.assertEqual(rc_json, 0)
+            payload = json.loads(stdout_json.getvalue())
+            self.assertTrue(payload["manifest"]["all_items"])
+            self.assertEqual(payload["manifest"]["limits"]["max_asr_wav_bytes"], 1048576)
+            self.assertEqual(payload["manifest"]["limits"]["max_bundle_bytes"], 10485760)
+            self.assertTrue(Path(payload["manifest_path"]).is_file())
+
+            fake_client2 = api_client.DokiToolClient(
+                api_base="https://snap.dokitool.com",
+                fetcher=_FakeFetcher({
+                    "https://snap.dokitool.com/api/parse": (200, {"content-type": "application/json"}, json.dumps(env).encode("utf-8")),
+                    "https://cdn.example/cli1.jpg": (200, {"content-type": "image/jpeg"}, img_bytes),
+                }),
+            )
+            stdout_text = io.StringIO()
+            with mock.patch.object(cli, "DokiToolClient", return_value=fake_client2), mock.patch("sys.stdout", stdout_text):
+                rc_text = cli.main([
+                    "bundle",
+                    "https://www.xiaohongshu.com/explore/cli_bundle_001",
+                    "--allow-write",
+                    "--output-dir",
+                    str(out_dir),
+                    "--overwrite",
+                    "--format",
+                    "text",
+                ])
+            self.assertEqual(rc_text, 0)
+            self.assertIn("bundle_dir:", stdout_text.getvalue())
+            self.assertIn("xiaohongshu", stdout_text.getvalue())
 
 
 if __name__ == "__main__":

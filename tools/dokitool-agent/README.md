@@ -1,5 +1,3 @@
-<!-- mcp-name: io.github.daiobs/dokitool-agent -->
-
 # `tools/dokitool-agent` — Zero-Dependency CLI & Stdio MCP Server
 
 A self-contained, zero-third-party-dependency Python 3.9+ standard-library toolkit and PEP 517 installable package for interacting with any DokiTool Unified Media v1 (`schema_version=1.0`) API instance:
@@ -35,15 +33,11 @@ python3 tools/dokitool-agent/mcp_server.py --api-base http://127.0.0.1:9080
 Installs a single namespaced `dokitool_agent` package (zero top-level `site-packages` pollution) and exposes both the `dokitool-agent` CLI command and `python -m dokitool_agent`:
 
 ```bash
-# Into a dedicated virtualenv or via pipx / uv:
+# Into a dedicated virtualenv or via pipx (local / offline wheel install):
 pip install --no-deps ./tools/dokitool-agent
 # or:
 pipx install ./tools/dokitool-agent
-# or (once published to PyPI by the project maintainer):
-# uvx dokitool-agent inspect "https://example.com/video/123" --format text
 ```
-
-> Note: Public PyPI and Official MCP Registry publication are maintainer-controlled release steps; see [server.json.example](server.json.example) for the Registry manifest template.
 
 ## Module Layout
 
@@ -58,9 +52,9 @@ pipx install ./tools/dokitool-agent
 | `downloader.py` | Explicit opt-in media & subtitle writer strictly jailed to `--output-dir`, atomic `.part` to target replacement, `403`/`410` single refresh retry, opt-in `ffmpeg` muxer (`shell=False`), and HLS / chunked routing. |
 | `chunked_downloader.py` | Pure-stdlib concurrent Range downloader using `os.pwrite`, dynamic work-stealing tail splitting, automatic single-stream fallback, and opt-in jailed `.record.json` resume (stores integrity metadata only, zero signed URLs or tokens). |
 | `hls_downloader.py` | Pure-stdlib VOD HLS downloader (`#EXT-X-ENDLIST` required, `#EXT-X-KEY` encrypted streams rejected fail-closed, all manifests & segments fetched strictly via `SafeHTTPFetcher`), with optional `--hls-engine ffmpeg` (local `-protocol_whitelist file` remux only). |
-| `media_bundle.py` | Optional client-side multimodal raw-material bundle builder (`python -m dokitool_agent.media_bundle`): single-parse compact download, LivePhoto `pair` companion indexing, optional stratified local `ffmpeg` scene-cut keyframes + subtitle alignment, `ffprobe` descriptors, and optional 16 kHz mono WAV ASR preparation into a sanitized `manifest.json` (zero signed CDN URLs, zero online AI tokens). |
+| `media_bundle.py` | Optional client-side multimodal raw-material bundle builder (`dokitool-agent bundle` / `python -m dokitool_agent.media_bundle`): single-parse compact download (and bounded `--all-items` multi-item bundles), LivePhoto `pair` companion indexing, optional stratified local `ffmpeg` scene-cut keyframes + subtitle alignment, `ffprobe` descriptors, bounded 16 kHz mono WAV ASR preparation (`--max-asr-wav-bytes`), and total bundle size enforcement (`--max-bundle-bytes`) into a sanitized `manifest.json` (zero signed CDN URLs, zero online AI tokens). |
 | `mcp_server.py` | Pure-stdlib newline-delimited JSON-RPC 2.0 stdio MCP server (`initialize` spec negotiation, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) and hosted MCP token guard. |
-| `cli.py` | Argument parser (`allow_abbrev=False`), `--token`/`-t` rejection, subcommand handlers (`platforms`, `inspect`, `parse`, `triage`, `subtitles`, `download`, `verify-auth`, `mcp`), JSON/text formatters. |
+| `cli.py` | Argument parser (`allow_abbrev=False`), `--token`/`-t` rejection, subcommand handlers (`platforms`, `inspect`, `parse`, `triage`, `subtitles`, `download`, `bundle`, `verify-auth`, `mcp`), JSON/text formatters. |
 | `dokitool_agent.py` | Directly executable entrypoint and high-level Python facade. |
 
 ## Security Model
@@ -102,9 +96,11 @@ dokitool-agent download "https://example.com/video/123" \
 dokitool-agent download "https://example.com/gallery/456" --allow-write --output-dir ./downloads --all-items
 dokitool-agent download "https://example.com/video/123" --allow-write --output-dir ./downloads --attachment-id att-audio-1
 
-# Optional client-side multimodal raw-material bundle (single /api/parse; optional --allow-ffmpeg for keyframes & ASR WAV)
-python3 -m dokitool_agent.media_bundle "https://example.com/video/123" \
+# Optional client-side multimodal raw-material bundle (single /api/parse; supports --all-items, --max-asr-wav-bytes, --max-bundle-bytes)
+dokitool-agent bundle "https://example.com/video/123" \
   --allow-write --output-dir ./bundles --allow-ffmpeg --prepare-asr-audio
+dokitool-agent bundle "https://example.com/gallery/456" \
+  --allow-write --output-dir ./bundles --all-items --max-bundle-bytes 268435456
 
 # Start stdio MCP server (read-only default; requires DOKITOOL_API_TOKEN for snap.dokitool.com)
 dokitool-agent mcp

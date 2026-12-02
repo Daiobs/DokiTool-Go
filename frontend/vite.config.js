@@ -29,7 +29,14 @@ function monitorRouteRewritePlugin() {
   }
 }
 
-export default defineConfig(({ mode, isSsrBuild }) => ({
+export default defineConfig(({ mode, isSsrBuild }) => {
+  const devApiTarget =
+    loadEnv(mode, process.cwd(), '').DEV_API_TARGET || 'http://127.0.0.1:8081'
+  const isLoopbackTarget =
+    /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(
+      devApiTarget,
+    )
+  return {
   plugins: [vue(), monitorRouteRewritePlugin()],
   build: {
     manifest: true,
@@ -54,9 +61,10 @@ export default defineConfig(({ mode, isSsrBuild }) => ({
   server: {
     proxy: {
       '/api': {
-        target: loadEnv(mode, process.cwd(), '').DEV_API_TARGET || 'http://127.0.0.1:8081',
-        changeOrigin: false,
+        target: devApiTarget,
+        changeOrigin: !isLoopbackTarget,
       },
     },
   },
-}))
+  }
+})

@@ -70,9 +70,11 @@ dokitool-agent download "https://example.com/video/123" \
 dokitool-agent download "https://example.com/gallery/456" --allow-write --output-dir ./downloads --all-items
 dokitool-agent download "https://example.com/video/123" --allow-write --output-dir ./downloads --attachment-id att-audio-1
 
-# 7. Optional client-side multimodal raw-material bundle (single /api/parse; optional --allow-ffmpeg for keyframes & 16kHz ASR WAV)
-python3 -m dokitool_agent.media_bundle "https://example.com/video/123" \
+# 7. Optional client-side multimodal raw-material bundle (single /api/parse; supports --all-items, --max-asr-wav-bytes, --max-bundle-bytes)
+dokitool-agent bundle "https://example.com/video/123" \
   --allow-write --output-dir ./bundles --allow-ffmpeg --prepare-asr-audio
+dokitool-agent bundle "https://example.com/gallery/456" \
+  --allow-write --output-dir ./bundles --all-items --max-bundle-bytes 268435456
 
 # 8. Zero-plaintext Agent Key least-privilege verification (reads DOKITOOL_API_TOKEN from env only)
 dokitool-agent verify-auth \

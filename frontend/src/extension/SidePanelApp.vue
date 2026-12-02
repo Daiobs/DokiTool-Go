@@ -927,14 +927,29 @@ async function handleSubmitBatchUrls(urls: string[]) {
   }
 }
 
+const retryingFailedBatch = ref(false);
+
 async function handleRetryFailedBatch(taskIds: string[]) {
+  const uniqueIds = Array.from(new Set(taskIds.filter(Boolean)));
+  if (!uniqueIds.length || retryingFailedBatch.value) return;
+  retryingFailedBatch.value = true;
   let retried = 0;
-  for (const taskId of taskIds) {
-    const rpc = await sendSidePanelRequest({ type: "RETRY_TASK", taskId });
-    if (rpc.ok) retried += 1;
-  }
-  if (retried > 0) {
-    showToast(`已重新排队 ${retried} 个失败任务`, "info");
+  let failed = 0;
+  try {
+    for (const taskId of uniqueIds) {
+      const rpc = await sendSidePanelRequest({ type: "RETRY_TASK", taskId });
+      if (rpc.ok) retried += 1;
+      else failed += 1;
+    }
+    if (retried > 0 && failed > 0) {
+      showToast(`已重新排队 ${retried} 个失败任务，${failed} 个无法重试`, "info");
+    } else if (retried > 0) {
+      showToast(`已重新排队 ${retried} 个失败任务`, "info");
+    } else {
+      showToast("未能重试失败任务", "error");
+    }
+  } finally {
+    retryingFailedBatch.value = false;
   }
 }
 
@@ -1313,8 +1328,10 @@ onUnmounted(() => {
     <SidePanelDownloads
       v-model:expanded="downloadsExpanded"
       :tasks="tasks"
+      :retrying-all-failed="retryingFailedBatch"
       @cancel-task="handleCancelTask"
       @retry-task="handleRetryTask"
+      @retry-all-failed="handleRetryFailedBatch"
       @clear-finished="handleClearFinishedTasks"
       @open-folder="handleOpenDownloadFolder"
       @notify="(p) => showToast(p.message, p.tone)"

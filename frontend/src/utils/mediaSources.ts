@@ -88,19 +88,109 @@ export function variantSpecifications(
   return [...new Set(specifications)];
 }
 
+const GROUP_60FPS_RE =
+  /(?:^|[^0-9])(?:\d{3,4}p|2k|4k|8k)60(?=$|[^a-z0-9])|\b60\s*fps\b/i;
+const GROUP_HIGH_BITRATE_PLUS_RE = /(?:^|[^0-9])\d{3,4}p\+(?=$|[^a-z0-9])/i;
+
+function resolveDisplayGroupBucket(variant: Variant): number {
+  if (variant.state === "deferred") return 0;
+  const videoRes =
+    variant.delivery.kind === "mux"
+      ? variant.delivery.resources.find((r) => r.role === "video")
+      : undefined;
+  const meta = variant.metadata;
+  const resMeta = videoRes?.metadata;
+  const rawW = Number(meta?.width ?? resMeta?.width ?? 0);
+  const rawH = Number(meta?.height ?? resMeta?.height ?? 0);
+  const width = Number.isFinite(rawW) && rawW > 0 ? rawW : 0;
+  const height = Number.isFinite(rawH) && rawH > 0 ? rawH : 0;
+  const rawLabel = typeof variant.label === "string" ? variant.label.trim() : "";
+
+  if (width > 0 && height > 0) {
+    const shortEdge = Math.min(width, height);
+    const longEdge = Math.max(width, height);
+    if (shortEdge >= 4320 || longEdge >= 7680 || /\b8k\b/i.test(rawLabel)) return 4320;
+    if (shortEdge >= 2160 || longEdge >= 3840 || /\b4k\b/i.test(rawLabel)) return 2160;
+    if (shortEdge >= 1440 || longEdge >= 2560 || /\b2k\b/i.test(rawLabel)) return 1440;
+    if (shortEdge >= 1080 || longEdge >= 1920) return 1080;
+    if (shortEdge >= 720 || longEdge >= 1280) return 720;
+    return shortEdge;
+  }
+
+  if (variant.delivery.kind === "mux" && rawLabel) {
+    if (/\b8k\b/i.test(rawLabel) || /(?:^|[^0-9])8k60(?=$|[^a-z0-9])/i.test(rawLabel)) return 4320;
+    if (/\b4k\b/i.test(rawLabel) || /(?:^|[^0-9])4k60(?=$|[^a-z0-9])/i.test(rawLabel)) return 2160;
+    if (/\b2k\b/i.test(rawLabel) || /(?:^|[^0-9])2k60(?=$|[^a-z0-9])/i.test(rawLabel)) return 1440;
+    const pMatch = /(?:^|[^0-9])(\d{3,4})p(?:60|\+)?(?=$|[^a-z0-9])/i.exec(rawLabel);
+    if (pMatch) {
+      const p = Number(pMatch[1]);
+      if (Number.isFinite(p) && p > 0) return p;
+    }
+  }
+  return 0;
+}
+
 /** Presentation only: never selects a default or merges delivery identities. */
 export function groupVariantsForDisplay(variants: Variant[]): Variant[][] {
   const groups = new Map<string, Variant[]>();
   for (const variant of variants) {
-    const metadata = variant.state === "deferred" ? undefined : variant.metadata;
-    const canGroup =
-      variant.state !== "deferred" &&
-      variant.delivery.kind === "file" &&
+    const isDeferred = variant.state === "deferred";
+    const meta = isDeferred ? undefined : variant.metadata;
+    const deliveryKind = isDeferred ? "" : variant.delivery.kind;
+    const videoRes =
+      !isDeferred && variant.delivery.kind === "mux"
+        ? variant.delivery.resources.find((r) => r.role === "video")
+        : undefined;
+    const resMeta = videoRes?.metadata;
+    const isAudioOnly = Boolean(
+      !isDeferred &&
+        ((typeof meta?.mime_type === "string" &&
+          meta.mime_type.toLowerCase().startsWith("audio/")) ||
+          (meta?.has_audio === true &&
+            !meta.video_codec &&
+            !meta.width &&
+            !meta.height &&
+            !resMeta?.width &&
+            !resMeta?.height)),
+    );
+    const resBucket =
+      !isDeferred &&
+      (deliveryKind === "file" || deliveryKind === "mux") &&
       variant.provenance !== "original_endpoint" &&
-      metadata?.width && metadata.height;
-    const key = canGroup
-      ? JSON.stringify(["resolution", metadata.width, metadata.height])
-      : JSON.stringify(["variant", variant.id]);
+      !isAudioOnly
+        ? resolveDisplayGroupBucket(variant)
+        : 0;
+    const rawLabel = typeof variant.label === "string" ? variant.label.trim() : "";
+    const rawFps = Number(meta?.fps ?? resMeta?.fps ?? 0);
+    const fps =
+      Number.isFinite(rawFps) && rawFps > 0
+        ? rawFps
+        : GROUP_60FPS_RE.test(rawLabel)
+          ? 60
+          : 0;
+    const fpsBucket = fps >= 50 ? 60 : 30;
+    const tierSubRank = GROUP_HIGH_BITRATE_PLUS_RE.test(rawLabel) ? 1 : 0;
+    const hasAudioBucket =
+      !isDeferred && variant.delivery.kind === "mux"
+        ? variant.delivery.resources.some((r) => r.role === "audio")
+          ? 1
+          : 0
+        : meta?.has_audio === false
+          ? 0
+          : 1;
+    const rawHdr = meta?.hdr_type ?? resMeta?.hdr_type;
+    const hdrTag = rawHdr && rawHdr !== "sdr" ? rawHdr : "";
+    const key =
+      resBucket > 0
+        ? JSON.stringify([
+            "video",
+            resBucket,
+            fpsBucket,
+            tierSubRank,
+            hasAudioBucket,
+            hdrTag,
+          ])
+        : JSON.stringify(["variant", variant.id]);
     const group = groups.get(key);
     if (group) group.push(variant);
     else groups.set(key, [variant]);

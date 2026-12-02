@@ -112,10 +112,6 @@ def _create_valid_repo(repo: Path) -> None:
         '[tool.setuptools.dynamic]\nversion = { attr = "dokitool_agent.security.AGENT_VERSION" }\n',
     )
     _write(
-        repo / "tools/dokitool-agent/server.json.example",
-        json.dumps({"version": "0.1.0", "packages": [{"identifier": "dokitool-agent", "version": "0.1.0"}]}, indent=2) + "\n",
-    )
-    _write(
         repo / "backend/config/platforms.json",
         json.dumps(
             [
@@ -244,12 +240,6 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
                 "agent-pyproject-hardcoded-version",
                 "tools/dokitool-agent/pyproject.toml",
                 lambda s: s.replace('dynamic = ["version"]', 'version = "0.1.0"'),
-                "[agent-ssot]",
-            ),
-            (
-                "agent-server-json-version-drift",
-                "tools/dokitool-agent/server.json.example",
-                lambda s: s.replace('"0.1.0"', '"0.0.9"', 1),
                 "[agent-ssot]",
             ),
             (

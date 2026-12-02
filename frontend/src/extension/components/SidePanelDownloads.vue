@@ -5,6 +5,8 @@ import {
   copyTextToClipboard,
   formatByteProgress,
   formatPlatformDisplayName,
+  formatRemainingEta,
+  formatTaskPercent,
   formatTransferSpeed,
   openSafeHttpTab,
 } from "../uiTargetHelpers";
@@ -12,12 +14,14 @@ import {
 const props = defineProps<{
   tasks: ExtensionDownloadTask[];
   expanded: boolean;
+  retryingAllFailed?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: "update:expanded", val: boolean): void;
   (e: "cancel-task", taskId: string): void;
   (e: "retry-task", taskId: string): void;
+  (e: "retry-all-failed", taskIds: string[]): void;
   (e: "clear-finished"): void;
   (
     e: "open-folder",
@@ -52,6 +56,39 @@ const finishedCount = computed(
 const failedCount = computed(
   () => props.tasks.filter((t) => t.status === "failed").length,
 );
+
+function isRetryableTask(task: ExtensionDownloadTask): boolean {
+  return (
+    (task.status === "failed" || task.status === "cancelled") &&
+    !task.unwhitelistedHost &&
+    (!task.persistedFromHistory || Boolean(task.canRetry ?? task.retryPayload))
+  );
+}
+
+const retryableFailedTaskIds = computed(() =>
+  props.tasks
+    .filter((t) => t.status === "failed" && isRetryableTask(t))
+    .map((t) => t.taskId),
+);
+
+function formatTaskMetaTooltip(task: ExtensionDownloadTask): string {
+  if (task.status === "failed") {
+    return task.error || task.statusText || "下载失败";
+  }
+  const parts: string[] = [];
+  if (task.statusText) parts.push(task.statusText);
+  const pct = formatTaskPercent(task);
+  if (pct) parts.push(pct);
+  const bytes = formatByteProgress(task.loaded, task.total);
+  if (bytes) parts.push(bytes);
+  if (isActiveStatus(task.status)) {
+    const speed = formatTransferSpeed(task.speed);
+    if (speed) parts.push(speed);
+    const eta = formatRemainingEta(task.loaded, task.total, task.speed, task.status);
+    if (eta) parts.push(eta);
+  }
+  return parts.join(" · ");
+}
 
 const totalSpeedLabel = computed(() => {
   const sum = props.tasks.reduce(
@@ -175,6 +212,22 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
 
       <div class="sp-downloads__bar-right">
         <button
+          v-if="retryableFailedTaskIds.length >= 2"
+          type="button"
+          class="sp-retry-all-btn"
+          data-testid="retry-all-failed-btn"
+          :disabled="Boolean(retryingAllFailed)"
+          :title="`一键重试全部 ${retryableFailedTaskIds.length} 个失败任务（过期链接将自动刷新）`"
+          @click="emit('retry-all-failed', retryableFailedTaskIds)"
+        >
+          {{
+            retryingAllFailed
+              ? "重试中..."
+              : `重试失败 (${retryableFailedTaskIds.length})`
+          }}
+        </button>
+
+        <button
           v-if="finishedCount > 0"
           type="button"
           class="sp-clear-btn"
@@ -240,6 +293,13 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
             {{ task.filename || task.title }}
           </span>
           <span
+            v-if="formatTaskPercent(task)"
+            class="sp-task__pct"
+            data-testid="task-percent"
+          >
+            {{ formatTaskPercent(task) }}
+          </span>
+          <span
             class="sp-task__chip"
             :class="`sp-task__chip--${formatStatusChip(task).tone}`"
           >
@@ -282,7 +342,10 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
 
         <!-- Meta & Speed & Actions Row -->
         <div class="sp-task__row2">
-          <div class="sp-task__meta sp-truncate-1">
+          <div
+            class="sp-task__meta sp-truncate-1"
+            :title="formatTaskMetaTooltip(task)"
+          >
             <template v-if="task.status === 'failed'">
               <span class="sp-task__err-text" :title="task.error || '下载失败'">
                 <template v-if="task.unwhitelistedHost">
@@ -300,6 +363,12 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
               </span>
               <span v-if="isActiveStatus(task.status) && formatTransferSpeed(task.speed)">
                 · {{ formatTransferSpeed(task.speed) }}
+              </span>
+              <span
+                v-if="formatRemainingEta(task.loaded, task.total, task.speed, task.status)"
+                data-testid="task-eta"
+              >
+                · {{ formatRemainingEta(task.loaded, task.total, task.speed, task.status) }}
               </span>
             </template>
           </div>
@@ -336,11 +405,7 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
 
             <!-- Retry Failed / Cancelled -->
             <button
-              v-if="
-                (task.status === 'failed' || task.status === 'cancelled') &&
-                !task.unwhitelistedHost &&
-                (!task.persistedFromHistory || Boolean(task.canRetry ?? task.retryPayload))
-              "
+              v-if="isRetryableTask(task)"
               type="button"
               class="sp-btn sp-btn--secondary sp-btn--xs"
               @click="emit('retry-task', task.taskId)"
@@ -471,6 +536,29 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
   flex-shrink: 0;
 }
 
+.sp-retry-all-btn {
+  border: 1px solid var(--sp-danger-border);
+  background: var(--sp-danger-soft);
+  color: var(--sp-danger-text);
+  border-radius: var(--sp-radius-xs);
+  padding: 2px 7px;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 140ms ease;
+}
+
+.sp-retry-all-btn:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+.sp-retry-all-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
 .sp-clear-btn {
   border: 1px solid var(--sp-border);
   background: var(--sp-ghost-bg);
@@ -568,6 +656,15 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
   font-size: 11.5px;
   font-weight: 600;
   color: var(--sp-text-primary);
+}
+
+.sp-task__pct {
+  font-family: var(--sp-font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--sp-accent-text);
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .sp-task__chip {
