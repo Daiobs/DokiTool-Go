@@ -1704,4 +1704,89 @@ test("Architecture Boundary Gate: static import direction & planning host-purity
       );
     },
   );
+
+  // 6) Vue <style scoped> :global(.dark) truncation gate & dist bare .dark visual-property gate
+  withTempFrontend(
+    {
+      "src/components/BadScopedDark.vue":
+        "<template><div class=\"box\" /></template>\n<style scoped>\n:global(.dark) .box { background-color: #f43f5e; }\n:global(.dark) > .child { color: #fff; }\n</style>\n",
+      "src/components/GoodScopedDark.vue":
+        "<template><div class=\"box\" /></template>\n<style scoped>\n/* :global(.dark) .commented { color: red; } */\n.dark .box { background-color: #1e293b; }\n</style>\n",
+      "dist/assets/bad-theme.css":
+        ".dark{--color-page:#020617}html.dark{background-color:#0f172a;color-scheme:dark}.dark{background-color:#f43f5e}@media (min-width:1px){.other,.dark{box-shadow:0 0 10px #000;border-color:#a16207}}.dark .ok[data-v-1]{color:#fff}",
+    },
+    (tmpRoot) => {
+      const res = runArchitectureBoundaryCheck({ frontendRoot: tmpRoot, checkDist: true });
+      assert.equal(res.passed, false);
+      const scopedHits = res.violations.filter((v) => v.includes("[css-scoped-global-truncation]"));
+      assert.equal(scopedHits.length, 2, `expected 2 scoped truncation violations, got: ${scopedHits.join("\n")}`);
+      assert.ok(scopedHits.every((v) => v.includes("BadScopedDark.vue")));
+      const distHits = res.violations.filter((v) => v.includes("[css-bare-dark-visual-rule]"));
+      assert.equal(distHits.length, 2, `expected 2 bare .dark dist violations, got: ${distHits.join("\n")}`);
+      assert.ok(distHits.some((v) => v.includes("background-color")));
+      assert.ok(distHits.some((v) => v.includes("box-shadow") && v.includes("border-color")));
+    },
+  );
+
+  withTempFrontend(
+    {
+      "src/components/CleanScopedDark.vue":
+        "<template><div class=\"box\" /></template>\n<style scoped>\n.dark .box { background: #1e293b; color: #f8fafc; }\n</style>\n",
+      "dist/assets/clean-theme.css":
+        ".dark{--color-page:#020617;--scrollbar-root-track:#0f172a}html.dark{background-color:#0f172a;color-scheme:dark}.dark .box[data-v-123]{background:#1e293b;color:#f8fafc}",
+    },
+    (tmpRoot) => {
+      const res = runArchitectureBoundaryCheck({ frontendRoot: tmpRoot, checkDist: true });
+      assert.equal(res.passed, true, `unexpected violations: ${res.violations.join("\n")}`);
+    },
+  );
+});
+
+test("Theme switching CSS invariants: opaque html root, variable-driven root scrollbar, and zero layout-shift controls", () => {
+  const frontendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const designCss = fs.readFileSync(path.join(frontendRoot, "src/assets/design-system.css"), "utf8");
+  const styleCss = fs.readFileSync(path.join(frontendRoot, "src/style.css"), "utf8");
+  const headerVue = fs.readFileSync(path.join(frontendRoot, "src/components/HeaderNav.vue"), "utf8");
+  const heroVue = fs.readFileSync(path.join(frontendRoot, "src/components/HeroSection.vue"), "utf8");
+  const monitorCss = fs.readFileSync(path.join(frontendRoot, "src/monitor/monitor.css"), "utf8");
+
+  // 1) Opaque html / html.dark root backgrounds + color-scheme, no transition on html
+  const htmlBlock = designCss.match(/\bhtml\s*\{([^}]*)\}/);
+  assert.ok(htmlBlock, "design-system.css must define html rule");
+  assert.match(htmlBlock[1], /background-color\s*:\s*#ffffff\b/i);
+  assert.match(htmlBlock[1], /color-scheme\s*:\s*light\b/i);
+  assert.doesNotMatch(htmlBlock[1], /\btransition\b/i);
+
+  const htmlDarkBlock = designCss.match(/\bhtml\.dark\s*\{([^}]*)\}/);
+  assert.ok(htmlDarkBlock, "design-system.css must define html.dark rule");
+  assert.match(htmlDarkBlock[1], /background-color\s*:\s*#0f172a\b/i);
+  assert.match(htmlDarkBlock[1], /color-scheme\s*:\s*dark\b/i);
+  assert.doesNotMatch(htmlDarkBlock[1], /\btransition\b/i);
+
+  // 2) Variable-driven scrollbar + opaque root viewport scrollbar (no broken `.dark ::-webkit-scrollbar-thumb`)
+  assert.match(designCss, /--scrollbar-track\s*:/);
+  assert.match(designCss, /--scrollbar-thumb\s*:/);
+  assert.match(designCss, /--scrollbar-thumb-hover\s*:/);
+  assert.match(designCss, /--scrollbar-root-track\s*:\s*#ffffff\b/i);
+  assert.match(designCss, /--scrollbar-root-track\s*:\s*#0f172a\b/i);
+  assert.match(designCss, /html::-webkit-scrollbar-track\s*\{[^}]*var\(--scrollbar-root-track\)/);
+  assert.match(designCss, /html::-webkit-scrollbar-thumb\s*\{[^}]*var\(--scrollbar-root-thumb\)/);
+  assert.doesNotMatch(designCss, /\.dark\s+::-webkit-scrollbar-thumb/);
+
+  // 3) No duplicate global .platform-card rule in style.css
+  assert.doesNotMatch(styleCss, /\.platform-card\s*\{/);
+
+  // 4) HeaderNav fixed-dimension icon buttons & no invalid sm:h-18
+  assert.doesNotMatch(headerVue, /\bsm:h-18\b/);
+  const fixedHeaderBtns = headerVue.match(/w-9 h-9 inline-flex items-center justify-center shrink-0/g) || [];
+  assert.equal(fixedHeaderBtns.length, 2, "HeaderNav theme toggle and mobile menu buttons must both use fixed square w-9 h-9 flex boxes");
+
+  // 5) HeroSection parse button icon has fixed-width w-4 box
+  assert.match(heroVue, /inline-flex items-center justify-center w-4 shrink-0/);
+
+  // 6) Monitor theme button has stable min-width + centered layout
+  const monThemeBlock = monitorCss.match(/\.mon-theme-btn\s*\{([^}]*)\}/);
+  assert.ok(monThemeBlock, "monitor.css must define .mon-theme-btn");
+  assert.match(monThemeBlock[1], /justify-content\s*:\s*center\b/);
+  assert.match(monThemeBlock[1], /min-width\s*:\s*\d+px\b/);
 });

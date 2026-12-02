@@ -1128,7 +1128,7 @@ onUnmounted(() => {
   border: 1px solid rgba(108, 92, 231, 0.22);
   text-align: left;
 }
-:global(.dark) .rs-bili-audio-guide {
+.dark .rs-bili-audio-guide {
   background: linear-gradient(
     135deg,
     rgba(129, 140, 248, 0.14) 0%,

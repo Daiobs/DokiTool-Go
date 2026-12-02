@@ -404,7 +404,7 @@ defineExpose({ focusFirstOption });
   background: rgba(99, 102, 241, 0.12);
   font-weight: 600;
 }
-:global(.dark) .rs-backup-meta-tag--ext {
+.dark .rs-backup-meta-tag--ext {
   color: #c7d2fe;
   background: rgba(129, 140, 248, 0.2);
 }

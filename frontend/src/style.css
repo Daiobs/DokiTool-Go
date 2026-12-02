@@ -66,10 +66,6 @@ body,
   @apply bg-gradient-to-r from-indigo-500 to-purple-500 bg-clip-text text-transparent;
 }
 
-.platform-card {
-  @apply bg-white dark:bg-slate-800 rounded-2xl p-6 transition-all duration-300 hover:shadow-xl hover:-translate-y-1;
-}
-
 .tab-active {
   @apply bg-indigo-600 bg-gradient-to-r from-indigo-500 to-purple-500 text-white;
   background-color: #4f46e5;

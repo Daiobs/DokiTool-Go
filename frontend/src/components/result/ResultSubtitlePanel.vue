@@ -259,8 +259,8 @@ const downloadConfigured = controller.downloadConfigured;
 .rs-sub-alert { margin: 0; display: flex; align-items: flex-start; gap: 0.4rem; padding: 0.55rem 0.65rem; border-radius: var(--r-sm); font-size: 0.7rem; line-height: 1.45; }
 .rs-sub-alert--err { background: rgba(239, 68, 68, 0.1); color: #b91c1c; border: 1px solid rgba(239, 68, 68, 0.25); }
 .rs-sub-alert--ok { background: rgba(16, 185, 129, 0.1); color: #047857; border: 1px solid rgba(16, 185, 129, 0.25); }
-:global(.dark) .rs-sub-alert--err { color: #fca5a5; }
-:global(.dark) .rs-sub-alert--ok { color: #6ee7b7; }
+.dark .rs-sub-alert--err { color: #fca5a5; }
+.dark .rs-sub-alert--ok { color: #6ee7b7; }
 .rs-sub-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.45rem; }
 .rs-sub-item { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; padding: 0.55rem 0.65rem; background: var(--c-bg-2); border: 1px solid var(--c-border-2); border-radius: var(--r-md); }
 .rs-sub-meta { min-width: 0; display: flex; flex-direction: column; gap: 0.2rem; }
@@ -269,8 +269,8 @@ const downloadConfigured = controller.downloadConfigured;
 .rs-sub-badge { font-size: 0.625rem; font-weight: 700; padding: 0.08rem 0.4rem; border-radius: 999px; line-height: 1.3; }
 .rs-sub-badge--manual { background: rgba(16, 185, 129, 0.14); color: #047857; border: 1px solid rgba(16, 185, 129, 0.3); }
 .rs-sub-badge--auto { background: rgba(245, 158, 11, 0.14); color: #b45309; border: 1px solid rgba(245, 158, 11, 0.3); }
-:global(.dark) .rs-sub-badge--manual { color: #6ee7b7; }
-:global(.dark) .rs-sub-badge--auto { color: #fcd34d; }
+.dark .rs-sub-badge--manual { color: #6ee7b7; }
+.dark .rs-sub-badge--auto { color: #fcd34d; }
 .rs-sub-submeta { display: flex; align-items: center; gap: 0.4rem; font-size: 0.65rem; color: var(--c-fg-3); }
 .rs-sub-ext { font-weight: 600; letter-spacing: 0.03em; }
 .rs-sub-actions { display: inline-flex; gap: 0.3rem; flex-shrink: 0; }

@@ -1642,7 +1642,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
   cursor: pointer;
   font-family: inherit;
 }
-:global(.dark) .rs-header-badge--platform {
+.dark .rs-header-badge--platform {
   background: linear-gradient(
     135deg,
     rgba(148, 163, 184, 0.18),
@@ -1651,7 +1651,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
   color: #e2e8f0;
   border-color: rgba(148, 163, 184, 0.28);
 }
-:global(.dark) .rs-header-badge--platform-generic {
+.dark .rs-header-badge--platform-generic {
   background: linear-gradient(
     135deg,
     rgba(34, 211, 238, 0.18),
@@ -1660,7 +1660,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
   color: #67e8f9;
   border-color: rgba(34, 211, 238, 0.3);
 }
-:global(.dark) .rs-header-badge--audio {
+.dark .rs-header-badge--audio {
   background: linear-gradient(
     135deg,
     rgba(16, 185, 129, 0.22),
@@ -1742,12 +1742,12 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
 .rs-ext-update-pill-icon {
   font-size: 0.625rem;
 }
-:global(.dark) .rs-ext-update-pill {
+.dark .rs-ext-update-pill {
   background: rgba(245, 158, 11, 0.16);
   border-color: rgba(251, 191, 36, 0.36);
   color: #fcd34d;
 }
-:global(.dark) .rs-ext-update-pill:hover {
+.dark .rs-ext-update-pill:hover {
   background: rgba(245, 158, 11, 0.24);
   border-color: rgba(251, 191, 36, 0.55);
 }
@@ -1770,7 +1770,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
   font-weight: 600;
   text-decoration: underline;
 }
-:global(.dark) .rs-playback-error {
+.dark .rs-playback-error {
   background: #3b2d14;
   color: #fde68a;
   border-color: #a16207;

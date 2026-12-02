@@ -120,7 +120,7 @@ const handleKeydown = (e) => {
       ></div>
     </div>
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-      <div class="flex items-center justify-between h-16 sm:h-18">
+      <div class="flex items-center justify-between h-16">
         <a
           href="/"
           class="flex items-center gap-3 group ux-focus"
@@ -205,7 +205,7 @@ const handleKeydown = (e) => {
           <button
             type="button"
             @click="emit('toggle-theme')"
-            class="theme-colors p-2 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-indigo-600 dark:hover:text-indigo-400 ux-focus"
+            class="theme-colors w-9 h-9 inline-flex items-center justify-center shrink-0 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-indigo-600 dark:hover:text-indigo-400 ux-focus"
             :aria-label="isDark ? 'Switch to light mode' : 'Switch to dark mode'"
           >
             <AppIcon :class="['fas text-sm transition-transform duration-300', isDark ? 'fa-sun' : 'fa-moon']"></AppIcon>
@@ -214,7 +214,7 @@ const handleKeydown = (e) => {
           <button
             type="button"
             @click="toggleMobileMenu"
-            class="theme-colors md:hidden p-2 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 ux-focus"
+            class="theme-colors md:hidden w-9 h-9 inline-flex items-center justify-center shrink-0 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 ux-focus"
             :aria-expanded="isMobileMenuOpen"
             aria-controls="mobile-menu"
             :aria-label="getLabel(locale, isMobileMenuOpen ? 'close' : 'menu')"
