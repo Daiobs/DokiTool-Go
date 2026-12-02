@@ -16,10 +16,10 @@ Referer-protected videos (such as TikTok and Weibo) emit `browser_fetch: "blocke
 1. **切换画质保留多线路并发测速**：
    - 用户在结果区点击画质卡片切换清晰度时，前端仅更新所选 `variant_id`，**不锁死单个 `source_id`**（仅在 `<video>` 播放器当前地址报错自动故障转移，或下载中途切换可用线路回写时才绑定 `source_id`）。
    - 点击下载时，只要所选清晰度包含多条来源且存在支持跨域读取（`browser_fetch: "allowed"`）的线路，下载器会先对最多 **3 条**候选线路并发发起 `0–512 KiB`（最长 `3s`）的 Range 测速（面板提示「`正在优选下载线路...`」），自动择优走最快 CDN（如抖音上海 `*.douyinvod.com` 国内线路与海外源同组竞速）。
-   - 画质卡片直接展示后端确认的画质名称（如 `原画` / `Original`、`1080p` 等）与文件体积，不再展示「N 条线路」角标。
-2. **单张图片直接保存原图，多图/多集打包命名与 `500 MiB` 上限**：
+   - 画质卡片直接展示后端确认的画质名称（如 `原画` / `Original`、`1080p` 等）与文件体积，不再展示「N 条线路」角标；当同清晰度档位存在多种编解码变体（含单文件与 `delivery.kind === "mux"` 分离合流变体，如 B 站 1080p 的 H.264 / HEVC / AV1）时，Web 主站与扩展侧边栏统一默认精简折叠展示最优变体（附 `+N 变体` 角标），一键展开「全部版本」自由切换，切回精简态绝不隐藏或改写当前已选变体。
+2. **单张图片直接保存原图，无标题正文命名回退，多图/多集打包命名与 `500 MiB` 上限**：
    - **单张图片不打 ZIP**：作品仅含 **1 张图片**（`type: "image"`）时，点击「保存全部图片」直接下载单张原图文件，不再额外包裹成 `.zip`（实况照片 `live_photo` 因包含静图与动态视频成对资源，单组下载仍按实况配对包或单资源按钮处理）。
-   - **ZIP 命名与安全截断**：多图或多集批量打包统一命名为 **`<标题或作者>_<N>P.zip`**（标题与作者均缺失时回退 `<哈希>_<N>P.zip`）；基础文件名按 **Unicode 码点**截断（上限 64 个码点），避免切断 UTF-16 代理对产生乱码。
+   - **无标题作品正文回退与 ZIP 命名**：当作品缺少正式 `title`（如小红书纯正文笔记）时，Web 与扩展统一优先提取正文 `description` 首行摘要作为文件名与卡片标题（文件名在 `#` 前已有 `>= 4` 个有效字符时自动剥离尾随 `#话题标签`，纯噪点则回退作者名 `author.name` 或 `<平台>_<ID>`）。多图或多集批量打包统一命名为 **`<标题、正文摘要或作者>_<N>P.zip`**（均缺失时回退 `<哈希>_<N>P.zip`）；基础文件名按 **Unicode 码点**截断（上限 64 个码点），避免切断 UTF-16 代理对产生乱码。
    - **`500 MiB` 打包体积上限（`MAX_ARCHIVE_BYTES`）**：打包前先按已知 `size_bytes` 预检总和，流式拉取成员期间再实时累加实际字节数；任一环节累计超过 **`500 MiB`** 立即中止并提示分批保存，防止单标签页内存溢出。
    - **多 P / 打包遇 `429` 自动退避重试**：批量或按需调用 `/api/resolve` 收到 `429 RATE_LIMITED` 且 `0 < retry_after_seconds <= 15` 时，任务卡片展示 `请求受限，等待 N 秒后重试...` 倒计时并自动重试（最多重试 2 次）。
 3. **调试开关（默认隐藏诊断信息）**：
@@ -31,8 +31,11 @@ Referer-protected videos (such as TikTok and Weibo) emit `browser_fetch: "blocke
    - Blob 兼容下载（`blob.ts`）、fMP4 HLS / 字节分片拼接（`segmentDownload.ts`）以及 ZIP 打包（`useMediaDownload.ts`）在触发浏览器保存后，统一延迟 **`45 秒`（`45_000 ms`）** 再执行 `URL.revokeObjectURL`，防止系统保存对话框未确认前对象地址失效。
 6. **无跨域与附件头直链的「打开源链接」交付（今日头条、最右视频等）**：
    - 对实测既无 `Access-Control-Allow-Origin` 跨域读取头、又无 `Content-Disposition: attachment` 附件头的 CDN 直链（如今日头条 `*.toutiaovod.com`、线上关闭 `tbvideo` 改写的最右视频），任务卡片不再假报 `已交给浏览器`，而是直接置为 `manual`（「`打开源链接`」），使用隔离的 `noopener noreferrer` + `no-referrer` 打开源视频并提示右键「视频另存为」（手机端长按保存）。
-7. **Chrome MV3 原生侧边栏扩展无损合流通道（`v0.1.2`）**：
-   - 桌面 Chrome/Edge 用户安装官方 MV3 扩展后，可在独立的 `offscreen` OPFS 沙箱内完成 **YouTube 4K60** 与 **B 站免登录 1080P DASH** `Mediabunny` 无损合流、纯客户端 VTT/SRT 双语字幕导出及无体积上限的子目录多图/多 P 流式落盘（详见 [docs/EXTENSION.md](EXTENSION.md)；早期独立油猴脚本已于 `v4.5.0` 退役并归档至 `archive/youtube-userscript-final`）。
+7. **Chrome MV3 原生侧边栏扩展：统一两阶段 OPFS 无损合流、低配额自适应降级与诚实速率/ETA（`v0.1.2`）**：
+   - **统一两阶段 OPFS 无损合流与低配额自适应降级**：桌面 Chrome/Edge 安装官方 MV3 扩展后，**B 站免登录 1080P DASH（`dash_mux`）** 与 **YouTube 4K60（`youtube_mux`）** 共用 `dashMuxEngine` 无损合流内核（支持 `mp4`〔AV1/H.264/HEVC + AAC〕与 `webm`〔VP9/AV1 + Opus〕双容器）。YouTube 合流开下前通过 `navigator.storage.estimate()` 预检 OPFS 可用空间：
+     - 可用空间 `>= 2.2 × (videoSize + audioSize)` 且支持 OPFS 时，走**两阶段 OPFS 主路径**（阶段 1 `downloading`：视频轨 `8 MiB × 4` 并发 + 音频轨 `4 MiB × 2` 并发，严守 Chrome 同域 `<= 6` 连接上限，保留 `?range=&rn=`、`4.5s` `met` 就绪门控与 302 `adoptFinalUrl` 固定节点，以 256 KiB 合并流式直写 OPFS、网络严格 `1.0×` 流量零重复下载；阶段 2 `muxing`：本地 OPFS `BlobSource` 由 `Mediabunny` 无损封装至成品 OPFS 后立即删除两轨临时文件；阶段 3 `saving`：交接 `chrome.downloads` 并在权威 `RELEASE_BLOB` 后清理成品临时文件）；
+     - 当可用空间 `< 2.2×`（含磁盘紧张或隐私模式）或 OPFS 不可用时，自动无缝降级为 **`1×` 临时空间的拉取模式**（兼顾 `showSaveFilePicker` / 内存兜底，并将拉取内存缓存提升至 `64 MiB` + `moof` 前瞻探针保护避免 4K60 分片 fMP4 缓存击穿与重复请求），不直接因配额报错中断。
+   - **多镜像首探分片与统一速率/诚实 ETA 契约**：`opfsStreamTransfer` 在存在 `>= 2` 条直连 CDN 镜像时将 `Chunk 0` 探测窗收窄至 `1 MiB`（后续分片保持 `4 MiB`），快速越过慢速节点探索更快镜像；全通道（`direct_file` / `dash_mux` / `youtube_mux` / `hls` / `batch_zip`）统一在网络拉流阶段上报 `downloading`、在本地合流/打包落盘阶段切换 `muxing` / `saving` 且速率归零。速率估算器采用纯数学 2.5s 滑窗 + 连续时间 EWMA（`tau = 1.2s`，冷启动等待 `> 1s` 自动重锚，仅在传输层显式切线/续传时重锚窗口，杜绝单源并发收尾产生虚假 `3×` 速率尖峰），并仅在总大小精确已知、已过冷启动预热阈值且速率稳定有效时显示诚实 ETA（详见 [docs/EXTENSION.md](EXTENSION.md)；早期独立油猴脚本已于 `v4.5.0` 退役并归档至 `archive/youtube-userscript-final`）。
 
 ---
 

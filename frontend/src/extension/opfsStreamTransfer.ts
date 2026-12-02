@@ -790,6 +790,7 @@ export interface StreamResumableRouteToOpfsParams {
     total: number;
     totalIsExact?: boolean;
     resumed: boolean;
+    routeSwitched?: boolean;
   }) => void;
 }
 
@@ -1102,6 +1103,10 @@ export async function streamResumableRouteToOpfs(
                 }
 
                 const baseOffset = sinkWrittenBytes;
+                const switchedResumeRoute = Boolean(
+                  activeRoute && resumeRoute !== activeRoute,
+                );
+                let routeSwitchNotified = false;
                 resumedCount += 1;
                 activeRoute = resumeRoute;
 
@@ -1116,11 +1121,15 @@ export async function streamResumableRouteToOpfs(
                   },
                   onBytes: (_chunkLen, segWritten) => {
                     sinkWrittenBytes = baseOffset + segWritten;
+                    const emitSwitch =
+                      switchedResumeRoute && !routeSwitchNotified;
+                    if (emitSwitch) routeSwitchNotified = true;
                     onProgress?.({
                       loaded: sinkWrittenBytes,
                       total: declaredLen,
                       totalIsExact: true,
                       resumed: true,
+                      ...(emitSwitch ? { routeSwitched: true } : {}),
                     });
                   },
                 });
@@ -1546,7 +1555,10 @@ export async function streamResumableRouteToOpfs(
         let firstBytesVerified = !isJsonLabeled;
         let activeRoute = winningRoute;
 
-        const emitMonotonicProgress = (resumed: boolean) => {
+        const emitMonotonicProgress = (
+          resumed: boolean,
+          routeSwitched = false,
+        ) => {
           if (resumed) anyResumed = true;
           if (totalBytesWritten > lastReportedLoaded) {
             lastReportedLoaded = totalBytesWritten;
@@ -1555,6 +1567,7 @@ export async function streamResumableRouteToOpfs(
               total: expectedTotal,
               totalIsExact: true,
               resumed: anyResumed,
+              ...(routeSwitched ? { routeSwitched: true } : {}),
             });
           }
         };
@@ -1887,6 +1900,10 @@ export async function streamResumableRouteToOpfs(
                 );
               }
 
+              const switchedChunkRoute = Boolean(
+                activeRoute && chunkRoute !== activeRoute,
+              );
+              let chunkRouteSwitchNotified = false;
               activeRoute = chunkRoute;
               let segCursor = cursor;
               const expectedAfterSeg = chunkParsedRange.end + 1;
@@ -1904,7 +1921,10 @@ export async function streamResumableRouteToOpfs(
                   segCursor += buf.byteLength;
                   cursor = segCursor;
                   totalBytesWritten += buf.byteLength;
-                  emitMonotonicProgress(retriesUsed > 0);
+                  const emitSwitch =
+                    switchedChunkRoute && !chunkRouteSwitchNotified;
+                  if (emitSwitch) chunkRouteSwitchNotified = true;
+                  emitMonotonicProgress(retriesUsed > 0, emitSwitch);
                 },
                 signal: poolSignal,
                 stallTimeoutMs,

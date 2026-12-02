@@ -1026,7 +1026,7 @@ test("[A1] extractDescriptionTitleFallback & untitled-work title/filename parity
   }
 });
 
-test("[B] createSmoothedSpeedEstimator cold-start rebase, fast failover convergence, and formatRemainingEta warmup", () => {
+test("[B] createSmoothedSpeedEstimator cold-start rebase, burst-spike immunity, explicit routeSwitch convergence, and formatRemainingEta warmup", () => {
   const { formatRemainingEta } = uiTargetHelpersMod;
   const { createSmoothedSpeedEstimator } = extensionDownloadMod;
 
@@ -1043,23 +1043,43 @@ test("[B] createSmoothedSpeedEstimator cold-start rebase, fast failover converge
     `expected true ~10 MB/s after cold-start rebase, got ${fastTick}`,
   );
 
-  // 2) Slow-mirror (50 KB/s) -> fast-mirror (8 MB/s) failover converges rapidly without 37-minute lag
+  // 2) Single-source concurrent-chunk burst (3.5x in 150ms WITHOUT route switch) MUST NOT spike to 3x!
+  const steadyEst = createSmoothedSpeedEstimator({ startedAt: 0 });
+  let loaded = 0;
+  for (let t = 200; t <= 2000; t += 200) {
+    loaded += 2_000_000; // steady 10 MB/s
+    steadyEst.update(loaded, t);
+  }
+  const beforeBurst = steadyEst.current();
+  assert.ok(
+    beforeBurst >= 9_000_000 && beforeBurst <= 11_000_000,
+    `expected steady ~10 MB/s baseline, got ${beforeBurst}`,
+  );
+  // 3 concurrent chunks finish together inside 150ms -> 5.25 MB (35 MB/s instant = 3.5x!)
+  const afterBurst = steadyEst.update(loaded + 5_250_000, 2150);
+  assert.ok(
+    afterBurst < beforeBurst * 1.4,
+    `single-source concurrent-chunk burst must NOT trigger fake 3x spike (baseline=${beforeBurst}, got=${afterBurst})`,
+  );
+
+  // 3) Explicit transport failover (`markRouteSwitch`) from slow mirror (50 KB/s) -> fast mirror (8 MB/s) converges immediately
   const failoverEst = createSmoothedSpeedEstimator({ startedAt: 0 });
   failoverEst.update(50_000, 1000); // 50 KB/s
   const slowSpeed = failoverEst.update(100_000, 2000); // ~50 KB/s
   assert.ok(slowSpeed >= 40_000 && slowSpeed <= 65_000, `expected ~50 KB/s slow baseline, got ${slowSpeed}`);
+  failoverEst.markRouteSwitch(2000, 100_000);
   const jumpedSpeed = failoverEst.update(100_000 + 1_200_000, 2150); // 1.2 MB in 150ms = 8 MB/s
   assert.ok(
-    jumpedSpeed >= 5_500_000,
-    `expected rapid failover convergence >= 5.5 MB/s, got ${jumpedSpeed}`,
+    jumpedSpeed >= 7_500_000 && jumpedSpeed <= 8_500_000,
+    `expected immediate convergence to ~8 MB/s after explicit markRouteSwitch, got ${jumpedSpeed}`,
   );
 
-  // 3) Explicit reset cleanly restarts measurement window
+  // 4) Explicit reset cleanly restarts measurement window
   failoverEst.reset(5000, 2_000_000);
   assert.equal(failoverEst.current(), 0);
   assert.equal(failoverEst.update(3_000_000, 5500), 2_000_000);
 
-  // 4) formatRemainingEta enforces gentle warmup threshold so tiny cold-start bytes never flash absurd ETAs
+  // 5) formatRemainingEta enforces gentle warmup threshold so tiny cold-start bytes never flash absurd ETAs
   assert.equal(
     formatRemainingEta(64 * 1024, 126_900_000, 58_000, "downloading"),
     "",

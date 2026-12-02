@@ -65,6 +65,7 @@ const PLANNING_FORBIDDEN_TARGETS = new Set([
   "extension/extensionDownload",
   "extension/offscreen",
   "extension/dashMuxDownload",
+  "extension/youtubeMuxDownload",
   "extension/opfsStreamTransfer",
   "extension/youtubeExtensionBridge",
 ]);
@@ -85,6 +86,7 @@ const VIEW_MODEL_FORBIDDEN_TARGETS = new Set([
   "extension/extensionDownload",
   "extension/offscreen",
   "extension/dashMuxDownload",
+  "extension/youtubeMuxDownload",
   "extension/opfsStreamTransfer",
   "extension/youtubeExtensionBridge",
   "extension/storage",

@@ -18,8 +18,8 @@ Use this skill whenever an AI agent or automation script needs to inspect suppor
    - MCP protocol scope: implements the handshake-based legacy `initialize` protocol family (`2024-11-05` through `2025-11-25`; stateless `2026-07-28` `server/discover` is not yet implemented and returns `-32601`).
 3. **Read-only by default**:
    - CLI `platforms`, `inspect`, `parse`, `triage`, and `subtitles` (without `--allow-write`) and MCP server `mcp` perform zero local file writes and zero subprocess executions.
-   - Local file writing ALWAYS requires BOTH `--allow-write` and `--output-dir <dir>` (all writes are canonicalized and strictly jailed inside `--output-dir`; `..`, absolute paths, and symlinks are rejected).
-   - Local `ffmpeg` muxing for `mux` delivery variants requires explicit `--allow-ffmpeg` in addition to `--allow-write --output-dir <dir>`.
+   - Local file writing (`download`, `bundle`, or `subtitles --allow-write`) ALWAYS requires BOTH `--allow-write` and `--output-dir <dir>` (all writes are canonicalized and strictly jailed inside `--output-dir`; `..`, absolute paths, and symlinks are rejected).
+   - Local `ffmpeg` muxing for `mux` delivery variants (and optional keyframe/WAV preparation in `bundle`) requires explicit `--allow-ffmpeg` in addition to `--allow-write --output-dir <dir>`.
 4. **Zero-Cookie, zero server media proxying, secondary anti-SSRF & proxy boundary**:
    - Subtitles and media are fetched directly from CDN/timedtext URLs with zero `Cookie` storage/transmission and a hard `5 MiB` cap per subtitle track.
    - Every media, subtitle, and HTTP redirect hop URL is validated client-side against private/loopback/link-local/CGNAT/internal targets and DNS resolution. In direct mode (or with `--no-proxy`), the transport pins the connection to the validated public IP while preserving `Host` and TLS SNI (`server_hostname`).

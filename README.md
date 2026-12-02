@@ -36,7 +36,7 @@
 ## ✨ 核心亮点
 
 - **🌐 16 个核心平台 + 1000+ Tier-2 长尾站点**：主目录覆盖抖音、快手、B 站、小红书、今日头条、微博、皮皮虾、皮皮搞笑、最右、Pinterest、TikTok、X、YouTube、Instagram、Facebook、Tumblr；可选开启 `DOKITOOL_YTDLP_GENERIC_ENABLED` 后，未命中核心目录的合法公网链接自动走受控具名提取器隔离池（严禁盲抓 `generic`）。
-- **🎬 免油猴 4K60、B 站 1080P 无损合流 & TikTok 协同解析**：Chrome MV3 扩展 `v0.1.2` 采用 `sidePanel` + `background` + `offscreen` OPFS 架构，本地并发拉流并用 `Mediabunny 1.65.2` 无重编码封装完整 `.mp4`，并支持 TikTok 零 Cookie 扩展协同解析（`tiktok_parse`），关闭侧边栏不断流，无需安装 Tampermonkey。
+- **🎬 免油猴 4K60、B 站 1080P 统一两阶段 OPFS 无损合流 & TikTok 协同解析**：Chrome MV3 扩展 `v0.1.2` 采用 `sidePanel` + `background` + `offscreen` 架构，YouTube（`MP4`/`WebM`）与 B 站 DASH 共用两阶段 OPFS + `Mediabunny 1.65.2` 无损合流内核（低磁盘配额 `< 2.2×` 时 YouTube 自动无缝降级为 `1×` 大缓存拉取模式，零重复下载），侧边栏展示进度百分比、诚实剩余时间（ETA）与一键重试全部失败项，并支持 TikTok 零 Cookie 扩展协同解析（`tiktok_parse`），关闭侧边栏不断流，无需安装 Tampermonkey。
 - **💬 纯客户端 VTT / SRT / 双语字幕导出**：侧边栏支持单轨 VTT/SRT 转换与双语主副字幕时间轴合并，Agent CLI/MCP 支持多语种轨道筛选导出与 VTT/SRT/`json3` 转换，零服务端字幕代理。
 - **🚀 日本主解析 + 上海国内线路补充**：主后端与上海 `shanghai-resolver` 节点通过出站 `pull` 长轮询（`v2` 协议）协同补充抖音国内 `*.douyinvod.com` 4K 原画及可选 B 站国内线路，前端自动对多条线路并发 Range 测速择优。
 - **📊 `/monitor` 只读运维大盘 + `SIGHUP` 热配置**：原生 SVG + CSS 宽屏监控大盘覆盖 9 大只读观测区块，令牌仅驻留页面内存或单标签页 `sessionStorage`；支持 `SIGHUP` 原地无损热重载多 Key 注册表与分舱/熔断策略。
@@ -50,9 +50,9 @@
 | --- | --- | --- | --- |
 | **安装与依赖** | 打开网页即用 | 解压加载 `dokitool-chrome-extension.zip`（Chrome/Edge 116+） | Python 3.9+ 标准库（零第三方 `pip` 依赖） |
 | **16 核心平台 + 长尾站点** | 支持（16 核心 + 服务端开启时支持长尾） | 支持（标签页自动跟随严格限 16 核心，主动输入/右键支持长尾） | 支持（受 Key `platforms` 白名单与预算控制） |
-| **YouTube HD / 4K60** | 引导安装 Chrome MV3 官方扩展（纯 Web 不内置油猴） | **内置免油猴**（`TVHTML5` + Deno 沙箱解算 + OPFS `Mediabunny` 合流） | 默认跳过（YouTube 流通常绑定出口 IP，优先走扩展） |
+| **YouTube HD / 4K60** | 引导安装 Chrome MV3 官方扩展（纯 Web 不内置油猴） | **内置免油猴**（`TVHTML5` + Deno 沙箱解算 + 自适应两阶段 OPFS / `1×` 降级 `Mediabunny` `MP4`/`WebM` 无损合流） | 默认跳过（YouTube 流通常绑定出口 IP，优先走扩展） |
 | **TikTok 视频 / 图文** | 优先试服务端解析；服务端遇 WAF 受限时引导安装/升级扩展 | **零 Cookie 协同解析（`tiktok_parse`）+ DNR `1009` 防盗链直下** | 保留服务端 `GET /api/parse`（云机房直连可能受 WAF 限制） |
-| **B 站 1080P DASH** | 渐进式 MP4 预览与下载 | **免登录 1080P（AVC/HEVC/AV1）+ 30280 AAC 无损合流 & 独立 M4A** | 支持渐进式直链与多 P `/api/resolve` |
+| **B 站 1080P DASH** | 渐进式 MP4 预览与下载；连接扩展后同步支持 `mux` 同档画质精简折叠与无损合流 | **免登录 1080P（AVC/HEVC/AV1）+ 30280 AAC 无损合流 & 独立 M4A** | 支持渐进式直链与多 P `/api/resolve` |
 | **字幕提取与双语导出** | 展示字幕附件直链 | **纯客户端 VTT / SRT / 双语合并落盘**（5 MiB 单轨上限） | **CLI/MCP 支持多语种轨道筛选与 VTT / SRT / `json3` 转换导出**（带扇出与字节上限；双语合并为扩展专属） |
 | **多图 / 多 P / 历史** | 单图直存、多图 `<= 500 MiB` ZIP、SW 流式下载 | 子目录无上限流式落盘、后台多 P 队列、G6 脱敏 50 条持久化历史 | 流式 `.part` 落盘、默认 no-clobber 防覆盖、可选 `--overwrite` |
 | **权限与安全边界** | 同源 `/downloads/` SW、零 Cookie 直连 CDN | 零 `<all_urls>`、零 Content Script、DNR `1004/1006–1008`、宿主级可选回环授权 + 应用层单端口精确源站隔离 | 默认 100% 只读 MCP、逐跳公网 IP pinning、严格后缀白名单 |
@@ -132,7 +132,7 @@ python3 tools/dokitool-agent/dokitool_agent.py mcp
 pip install --no-deps ./tools/dokitool-agent && dokitool-agent --version
 ```
 
-更多子命令（`resolve`、`download`、`subtitles`、`--overwrite`、批量脚本）与 MCP 写操作显式开启参数见 [tools/dokitool-agent/README.md](tools/dokitool-agent/README.md) 与 [tools/dokitool-agent/SKILL.md](tools/dokitool-agent/SKILL.md)。
+更多子命令（`resolve`、`download`、`bundle`、`subtitles`、`--overwrite`、批量脚本）与 MCP 写操作显式开启参数见 [tools/dokitool-agent/README.md](tools/dokitool-agent/README.md) 与 [tools/dokitool-agent/SKILL.md](tools/dokitool-agent/SKILL.md)。
 
 ### 4️⃣ 开发者本地全栈启动（4 个标准 `Makefile` 入口）
 

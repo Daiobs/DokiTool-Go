@@ -44,6 +44,8 @@ export function computeOpfsCleanupDelayMs(byteLength) {
 export const DEFAULT_MUX_CHUNK_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_MUX_AUDIO_CHUNK_BYTES = 1 * 1024 * 1024;
 export const DEFAULT_MUX_INITIAL_CHUNK_BYTES = 512 * 1024;
+const DEFAULT_MUX_VIDEO_CACHE_BYTES = 64 * 1024 * 1024;
+const DEFAULT_MUX_AUDIO_CACHE_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_MUX_PROGRESS_THROTTLE_MS = 200;
 export const DEFAULT_MUX_VIDEO_CONCURRENCY = 3;
 export const DEFAULT_MUX_AUDIO_CONCURRENCY = 2;
@@ -1094,6 +1096,7 @@ export function createUserscriptController(options = {}) {
       let lastReportedLoaded = 0;
       let lastEmitAt = 0;
       let currentStatusText = "";
+      let currentPhase = "downloading";
       const emitProgress = (force = false) => {
         if (!stream || cancelState.aborted) return;
         const nowMs = now();
@@ -1113,6 +1116,7 @@ export function createUserscriptController(options = {}) {
           loaded,
           total,
           percent,
+          phase: currentPhase,
           mode: saveTarget?.mode,
           ...(currentStatusText ? { statusText: currentStatusText } : {}),
         });
@@ -1197,6 +1201,8 @@ export function createUserscriptController(options = {}) {
           // Ignore
         }
         streamWriter = null;
+        currentPhase = "saving";
+        emitProgress(true);
         await saveTarget.finalizeAndSave();
         return { filename: cleanName.filename, mode: saveTarget.mode };
       }
@@ -1211,6 +1217,8 @@ export function createUserscriptController(options = {}) {
         offset += chunk.byteLength;
         stream.evictChunk(idx);
       }
+      currentPhase = "saving";
+      emitProgress(true);
       await defaultSaveBufferToPage(out.buffer, cleanName.filename, mimeType);
       return { filename: cleanName.filename, mode: "memory_buffer" };
     } catch (err) {
@@ -1412,10 +1420,12 @@ export function createUserscriptController(options = {}) {
     const inFlight = new Map();
     const prefetchQueue = [];
     let useTick = 0;
+    let sequentialCursorChunk = -1;
     let protectedStartChunk = -1;
     let protectedEndChunk = -1;
     let activeNetSlots = 0;
     const netSlotWaiters = [];
+    const LOOKAHEAD_PROBE_MAX_BYTES = 256 * 1024;
 
     function acquireNetSlot() {
       if (activeNetSlots < concurrency) {
@@ -1482,16 +1492,29 @@ export function createUserscriptController(options = {}) {
       while (cache.size > maxCachedChunks) {
         let oldestKey = null;
         let oldestTick = Infinity;
-        // Prefer evicting chunks outside the active read + prefetch window
-        // (such as already-consumed chunks < firstChunk) so unread prefetched
-        // chunks are never evicted ahead of older consumed chunks.
-        for (const [k, v] of cache.entries()) {
-          if (k === chunkIdx || isProtectedChunk(k)) continue;
-          if (v.lastUsed < oldestTick) {
-            oldestTick = v.lastUsed;
-            oldestKey = k;
+        // Pass 1: Strictly evict already-consumed chunks strictly behind the active
+        // read cursor first so unconsumed mdat / lookahead chunks are never evicted
+        // ahead of older consumed chunks.
+        if (protectedStartChunk > 0) {
+          for (const [k, v] of cache.entries()) {
+            if (k === chunkIdx || k >= protectedStartChunk) continue;
+            if (v.lastUsed < oldestTick) {
+              oldestTick = v.lastUsed;
+              oldestKey = k;
+            }
           }
         }
+        // Pass 2: Evict oldest chunk outside the protected [start..end] window.
+        if (oldestKey === null) {
+          for (const [k, v] of cache.entries()) {
+            if (k === chunkIdx || isProtectedChunk(k)) continue;
+            if (v.lastUsed < oldestTick) {
+              oldestTick = v.lastUsed;
+              oldestKey = k;
+            }
+          }
+        }
+        // Pass 3: Absolute last resort if the protected window itself exceeds maxCachedChunks.
         if (oldestKey === null) {
           for (const [k, v] of cache.entries()) {
             if (k === chunkIdx) continue;
@@ -1679,13 +1702,17 @@ export function createUserscriptController(options = {}) {
     function schedulePrefetchFrom(
       startChunkIdx,
       activeStartChunk = Math.max(0, startChunkIdx - 1),
+      preserveProtectedEnd = false,
     ) {
       if (!totalChunks || cancelState.aborted) return;
       protectedStartChunk = Math.max(0, activeStartChunk);
-      protectedEndChunk = Math.min(
+      const nextEnd = Math.min(
         Math.max(0, totalChunks - 1),
         startChunkIdx + concurrency - 1,
       );
+      protectedEndChunk = preserveProtectedEnd
+        ? Math.max(protectedEndChunk, nextEnd)
+        : nextEnd;
       prefetchQueue.length = 0;
       const limit = Math.min(totalChunks, startChunkIdx + concurrency);
       for (let idx = startChunkIdx; idx < limit; idx++) {
@@ -1699,7 +1726,7 @@ export function createUserscriptController(options = {}) {
     const customSource =
       typeof CustomSourceCtor === "function"
         ? new CustomSourceCtor({
-            maxCacheSize: 2 * 1024 * 1024,
+            maxCacheSize: 8 * 1024 * 1024,
             getSize: () => ensureSize(),
             read: async (start, end) => {
               if (cancelState.aborted) throw makeUserCancelledError();
@@ -1710,15 +1737,48 @@ export function createUserscriptController(options = {}) {
 
               const firstChunk = chunkIndexForOffset(start);
               const lastChunk = chunkIndexForOffset(clampedEnd - 1);
-              protectedStartChunk = firstChunk;
-              protectedEndChunk = Math.min(
-                Math.max(0, totalChunks - 1),
-                lastChunk + concurrency,
-              );
+              const isForwardHeaderProbe =
+                sequentialCursorChunk >= 0 &&
+                firstChunk > sequentialCursorChunk + 1 &&
+                len <= LOOKAHEAD_PROBE_MAX_BYTES;
+
+              if (isForwardHeaderProbe) {
+                // Mediabunny is peeking ahead at an upcoming moof/sidx box while
+                // still consuming the current fragment's mdat chunks: keep the
+                // active mdat window protected instead of jumping past it!
+                const anchorStart =
+                  protectedStartChunk >= 0
+                    ? Math.min(protectedStartChunk, sequentialCursorChunk)
+                    : sequentialCursorChunk;
+                protectedStartChunk = Math.max(0, anchorStart);
+                protectedEndChunk = Math.max(
+                  protectedEndChunk,
+                  Math.min(Math.max(0, totalChunks - 1), lastChunk),
+                );
+              } else {
+                sequentialCursorChunk = lastChunk;
+                protectedStartChunk = firstChunk;
+                protectedEndChunk = Math.min(
+                  Math.max(0, totalChunks - 1),
+                  lastChunk + concurrency,
+                );
+              }
+
+              const advancePrefetch = () => {
+                if (isForwardHeaderProbe) {
+                  schedulePrefetchFrom(
+                    sequentialCursorChunk + 1,
+                    protectedStartChunk,
+                    true,
+                  );
+                } else {
+                  schedulePrefetchFrom(lastChunk + 1, firstChunk, false);
+                }
+              };
 
               if (firstChunk === lastChunk) {
                 const chunkBytes = await getChunk(firstChunk);
-                schedulePrefetchFrom(lastChunk + 1, firstChunk);
+                advancePrefetch();
                 const offset = start - chunkStartOffset(firstChunk);
                 return chunkBytes.slice(offset, offset + len);
               }
@@ -1728,7 +1788,7 @@ export function createUserscriptController(options = {}) {
                 needed.push(getChunk(c));
               }
               const chunks = await Promise.all(needed);
-              schedulePrefetchFrom(lastChunk + 1, firstChunk);
+              advancePrefetch();
               const out = new Uint8Array(len);
               let written = 0;
               for (let i = 0; i < chunks.length; i++) {
@@ -1938,6 +1998,7 @@ export function createUserscriptController(options = {}) {
       let lastReportedLoaded = 0;
       let lastEmitAt = 0;
       let currentStatusText = "";
+      let currentPhase = "downloading";
       const emitProgress = (force = false) => {
         if (!vStream || !aStream || cancelState.aborted) return;
         const nowMs = now();
@@ -1959,6 +2020,7 @@ export function createUserscriptController(options = {}) {
           loaded,
           total,
           percent,
+          phase: currentPhase,
           mode: saveTarget?.mode,
           ...(currentStatusText ? { statusText: currentStatusText } : {}),
         });
@@ -1970,6 +2032,21 @@ export function createUserscriptController(options = {}) {
         emitProgress(true);
       };
 
+      const videoCacheBytes =
+        positiveSafeInt(muxConfig.videoCacheBytes) ||
+        DEFAULT_MUX_VIDEO_CACHE_BYTES;
+      const audioCacheBytes =
+        positiveSafeInt(muxConfig.audioCacheBytes) ||
+        DEFAULT_MUX_AUDIO_CACHE_BYTES;
+      const maxVideoCachedChunks = Math.max(
+        videoConcurrency + 2,
+        Math.min(64, Math.max(16, Math.ceil(videoCacheBytes / chunkSize))),
+      );
+      const maxAudioCachedChunks = Math.max(
+        audioConcurrency + 2,
+        Math.min(32, Math.max(8, Math.ceil(audioCacheBytes / audioChunkSize))),
+      );
+
       vStream = createChunkedGooglevideoSource(
         videoUrl,
         estVideo,
@@ -1978,7 +2055,7 @@ export function createUserscriptController(options = {}) {
           initialChunkSize,
           concurrency: videoConcurrency,
           maxRetries,
-          maxCachedChunks: Math.max(5, videoConcurrency + 2),
+          maxCachedChunks: maxVideoCachedChunks,
           retryBaseDelayMs,
           chunkTimeoutMs,
           CustomSourceCtor: mediabunny.CustomSource,
@@ -1995,7 +2072,7 @@ export function createUserscriptController(options = {}) {
           initialChunkSize,
           concurrency: audioConcurrency,
           maxRetries,
-          maxCachedChunks: Math.max(4, audioConcurrency + 2),
+          maxCachedChunks: maxAudioCachedChunks,
           retryBaseDelayMs,
           chunkTimeoutMs,
           CustomSourceCtor: mediabunny.CustomSource,
@@ -2131,8 +2208,12 @@ export function createUserscriptController(options = {}) {
 
       vOut.close();
       aOut.close();
+      currentPhase = "muxing";
+      emitProgress(true);
       await output.finalize();
 
+      currentPhase = "saving";
+      emitProgress(true);
       if (saveTarget.writable) {
         await saveTarget.finalizeAndSave();
       } else {

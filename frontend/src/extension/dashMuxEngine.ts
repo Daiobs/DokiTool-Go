@@ -24,6 +24,12 @@ export interface DashMuxOpfsSink {
 }
 
 export type DashMuxTrackRole = "video" | "audio";
+export type DashMuxOutputContainer = "mp4" | "webm";
+
+export interface UnifiedMuxSpec
+  extends Omit<OffscreenDashMuxSpec, "outputContainer"> {
+  outputContainer: DashMuxOutputContainer;
+}
 
 export const DEFAULT_MAX_DASH_BUFFER_TARGET_BYTES = 256 * 1024 * 1024;
 export const DASH_STATUS_DOWNLOADING_BOTH = "正在下载音视频轨道...";
@@ -45,7 +51,9 @@ export interface DashMuxTrackFetchParams {
     loaded: number;
     total: number;
     totalIsExact?: boolean;
+    routeSwitched?: boolean;
   }) => void;
+  onStatusNote?: (note: string) => void;
 }
 
 export interface DashMuxTrackFetchResult {
@@ -61,11 +69,12 @@ export interface DashMuxProgressUpdate {
   loaded: number;
   total: number;
   force?: boolean;
+  routeSwitched?: boolean;
 }
 
 export interface RunDashMuxToOpfsParams {
   taskId: string;
-  spec: OffscreenDashMuxSpec;
+  spec: UnifiedMuxSpec;
   fetchTrackToOpfs: (
     params: DashMuxTrackFetchParams,
   ) => Promise<DashMuxTrackFetchResult>;
@@ -226,6 +235,7 @@ function wrapWritableForStreamTarget(
 interface MediabunnyLike {
   ALL_FORMATS?: unknown[];
   MP4?: unknown;
+  WEBM?: unknown;
   Input: new (options: { source: unknown; formats: unknown[] }) => {
     getPrimaryVideoTrack(): Promise<{
       rotation?: number;
@@ -250,6 +260,7 @@ interface MediabunnyLike {
   Mp4OutputFormat: new (options?: {
     fastStart?: false | "in-memory" | "reserve" | "fragmented";
   }) => unknown;
+  WebMOutputFormat?: new () => unknown;
   StreamTarget?: new (
     writable: WritableStream<unknown>,
     options?: { chunked?: boolean; chunkSize?: number },
@@ -272,10 +283,11 @@ interface MediabunnyLike {
 }
 
 /**
- * Downloads separate DASH video + audio tracks concurrently into 2 OPFS temp files,
- * performs lossless MP4 stream-copy muxing via `mediabunny` (zero re-encoding,
- * supports H.264 / HEVC / AV1 + AAC) directly into a 3rd OPFS output sink, and
- * deterministically removes both intermediate OPFS track files in `finally`.
+ * Downloads separate video + audio tracks concurrently into 2 OPFS temp files,
+ * performs lossless MP4 or WebM stream-copy muxing via `mediabunny` (zero
+ * re-encoding; supports H.264 / HEVC / AV1 + AAC in MP4 and VP9 / AV1 + Opus
+ * in WebM) directly into a 3rd OPFS output sink, and deterministically removes
+ * both intermediate OPFS track files in `finally`.
  */
 export async function runDashMuxToOpfs(
   params: RunDashMuxToOpfsParams,
@@ -304,21 +316,26 @@ export async function runDashMuxToOpfs(
       "DASH 无损合流缺少视频轨或音频轨下载地址",
     );
   }
-  if (spec.outputContainer !== "mp4") {
+  const outputContainer = spec.outputContainer;
+  if (outputContainer !== "mp4" && outputContainer !== "webm") {
     throw makeCodedMuxError(
       "MUX_UNSUPPORTED_CONTAINER",
-      `不支持的 DASH 合流输出容器：${String(spec.outputContainer)}`,
+      `不支持的 DASH 合流输出容器：${String(outputContainer)}`,
     );
   }
 
   const mb = (
     mediabunnyMod !== undefined ? mediabunnyMod : defaultMediabunny
   ) as MediabunnyLike | null;
+  const hasOutputFormatCtor =
+    outputContainer === "webm"
+      ? typeof mb?.WebMOutputFormat === "function"
+      : typeof mb?.Mp4OutputFormat === "function";
   if (
     !mb ||
     typeof mb.Input !== "function" ||
     typeof mb.Output !== "function" ||
-    typeof mb.Mp4OutputFormat !== "function" ||
+    !hasOutputFormatCtor ||
     typeof mb.EncodedVideoPacketSource !== "function" ||
     typeof mb.EncodedAudioPacketSource !== "function" ||
     typeof mb.EncodedPacketSink !== "function"
@@ -338,6 +355,7 @@ export async function runDashMuxToOpfs(
   const audioEstTotal = parsePositive(spec.estimatedAudioSize);
   let videoDone = false;
   let audioDone = false;
+  let activeStatusNote = "";
   let highWaterPercent = 0;
   let tracksTotalCheckTriggered = false;
   let tracksTotalCheckPromise: Promise<void> | null = null;
@@ -360,6 +378,9 @@ export async function runDashMuxToOpfs(
   };
 
   const formatDownloadStatusText = (): string => {
+    if (activeStatusNote) {
+      return activeStatusNote;
+    }
     if (audioDone && !videoDone) {
       return DASH_STATUS_AUDIO_DONE_VIDEO_DOWNLOADING;
     }
@@ -369,7 +390,7 @@ export async function runDashMuxToOpfs(
     return DASH_STATUS_DOWNLOADING_BOTH;
   };
 
-  const emitDownloadProgress = (force = false) => {
+  const emitDownloadProgress = (force = false, routeSwitched = false) => {
     if (signal.aborted) return;
     const loaded = videoLoaded + audioLoaded;
     const bothExact = videoExactTotal > 0 && audioExactTotal > 0;
@@ -425,6 +446,7 @@ export async function runDashMuxToOpfs(
       loaded,
       total: displayTotal,
       force,
+      ...(routeSwitched ? { routeSwitched: true } : {}),
     });
   };
 
@@ -487,7 +509,7 @@ export async function runDashMuxToOpfs(
             ? (spec.videoSize ?? spec.estimatedVideoSize)
             : (spec.audioSize ?? spec.estimatedAudioSize),
         signal: tracksController.signal,
-        onProgress({ loaded, total, totalIsExact }) {
+        onProgress({ loaded, total, totalIsExact, routeSwitched }) {
           if (tracksController.signal.aborted || signal.aborted) return;
           const isExact = total > 0 && totalIsExact !== false;
           if (role === "video") {
@@ -498,7 +520,14 @@ export async function runDashMuxToOpfs(
             if (isExact) audioExactTotal = total;
           }
           maybeTriggerEarlyTracksTotalCheck();
-          emitDownloadProgress(false);
+          emitDownloadProgress(false, Boolean(routeSwitched));
+        },
+        onStatusNote(note) {
+          if (tracksController.signal.aborted || signal.aborted) return;
+          const next = typeof note === "string" ? note.trim() : "";
+          if (next === activeStatusNote) return;
+          activeStatusNote = next;
+          emitDownloadProgress(true);
         },
       });
       if (role === "video") {
@@ -595,9 +624,7 @@ export async function runDashMuxToOpfs(
     const inputFormats =
       Array.isArray(mb.ALL_FORMATS) && mb.ALL_FORMATS.length > 0
         ? mb.ALL_FORMATS
-        : mb.MP4
-          ? [mb.MP4]
-          : [];
+        : [mb.MP4, mb.WEBM].filter(Boolean);
 
     vInput = new mb.Input({ source: vSource, formats: inputFormats });
     aInput = new mb.Input({ source: aSource, formats: inputFormats });
@@ -639,7 +666,8 @@ export async function runDashMuxToOpfs(
       assertNotAborted(signal);
     }
 
-    outputSink = await openOpfsSink(taskId, "video/mp4");
+    const outputMime = outputContainer === "webm" ? "video/webm" : "video/mp4";
+    outputSink = await openOpfsSink(taskId, outputMime);
     assertNotAborted(signal);
 
     const useStreamTarget = Boolean(
@@ -674,7 +702,10 @@ export async function runDashMuxToOpfs(
       target = bufferTarget;
     }
 
-    const format = new mb.Mp4OutputFormat({ fastStart: false });
+    const format =
+      outputContainer === "webm"
+        ? new mb.WebMOutputFormat!()
+        : new mb.Mp4OutputFormat({ fastStart: false });
     output = new mb.Output({ format, target });
 
     const vOut = new mb.EncodedVideoPacketSource(vCodec);

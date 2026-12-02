@@ -8,11 +8,14 @@ DokiTool 提供面向桌面 Chrome 的原生 Manifest V3 侧边栏扩展（当�
 
 ## 核心特性
 
-1. **后台保活落盘与脱敏历史记录持久化（v4.4.0，关掉侧边栏不断流，SW 休眠重启不丢记录）**
-   - 媒体拉流、多线路顺序回退、HLS / 字节分片拼接、ZIP 打包与 Mediabunny 音视频无损合流均在独立的 `offscreen` 文档中写入浏览器私有文件系统（OPFS），完成后交由 `chrome.downloads` 落盘，并在收到终态事件（`complete` / `interrupted`）后权威回收 `Blob URL` 与 OPFS 临时文件。
+1. **后台保活落盘、进度百分比 / 诚实 ETA / 批量重试与脱敏历史记录持久化（v4.4.0，关掉侧边栏不断流，SW 休眠重启不丢记录）**
+   - 媒体拉流、多线路顺序回退（多直连镜像自动将 `Chunk 0` 探测窗收窄至 `1 MiB` 加速越过慢速节点）、HLS / 字节分片拼接、ZIP 打包与 Mediabunny 音视频无损合流均在独立的 `offscreen` 文档中写入浏览器私有文件系统（OPFS），完成后交由 `chrome.downloads` 落盘，并在收到终态事件（`complete` / `interrupted`）后权威回收 `Blob URL` 与 OPFS 临时文件。
+   - **下载任务条减磨与诚实进度反馈**：活动任务条明确展示进度百分比（自动去重，不与文案内置百分比重复）、纯数学 2.5s 滑窗 + EWMA 平滑速率（仅在传输层显式切线/续传时重锚，消除并发收尾虚假尖峰）以及**诚实剩余时间（ETA）**（仅在网络 `downloading` 阶段、总大小精确已知、跨过冷启动预热阈值且速率稳定有效时显示，未知总大小或本地 `muxing`/`saving` 阶段不编造 ETA）；当存在 `>= 2` 个可重试失败任务时，底栏自动提供一键 **「重试失败 (N)」** 快捷入口（复用既有过期链接自动刷新逻辑）并在 360px 窄侧边栏自动收紧右侧按钮避免换行挤压。
    - **Guardrail G6 脱敏任务历史持久化（`dokitool_ext_task_history_v1`）**：在 `chrome.storage.local` 持久化最近 50 条任务元数据（标题、平台、文件名、终态、大小、`chromeDownloadId` 及规范化来源页 `sourcePageUrl` / `itemId` / `variantId`），**严格排除任何带签名 CDN URL、合流 Spec、敏感查询参数、Cookie 与 Bearer Token**。Service Worker 休眠重启后自动恢复历史列表并标注 **「历史」** 徽章：休眠前未完成任务统一收敛为失败态（`后台休眠中断，点击重试将重新解析`），点击 **「重试」** 会按来源页重新解析最新直链，已完成历史记录继续支持一键 **「打开文件夹」** 与 **「清空已完成」**。
-2. **内置免油猴 YouTube 4K60 无损合流、TikTok 零 Cookie 协同解析（`v0.1.0`）与纯客户端 VTT/SRT/双语字幕下载**
-   - **YouTube**：零修改复用 `frontend/src/utils/youtubeHelperCore.js` 与 Mediabunny，配合仅作用于扩展自身请求（`initiatorDomains: [chrome.runtime.id]`）的动态 `declarativeNetRequest` 规则（Rule `1001/1002`）完成 `TVHTML5` 取址与 4K60 分离音视频浏览器内无损封装。
+2. **内置免油猴 YouTube 4K60 自适应两阶段 OPFS 合流、TikTok 零 Cookie 协同解析（`v0.1.0`）与纯客户端 VTT/SRT/双语字幕下载**
+   - **YouTube（自适应混合无损合流架构）**：配合仅作用于扩展自身请求（`initiatorDomains: [chrome.runtime.id]`）的动态 `declarativeNetRequest` 规则（Rule `1001/1002`）完成 `TVHTML5` 零 Cookie 取址，并接入与 B 站共享的 `dashMuxEngine`（支持 `MP4`〔AV1/H.264 + AAC〕与 `WebM`〔VP9/AV1 + Opus〕无损封装）：
+     - **两阶段 OPFS 主路径（可用 OPFS 空间 `>= 2.2×`）**：保留 `?range=&rn=`、`4.5s` `met` 就绪门控、`adoptFinalUrl` 302 跟随与严格 `https://*.googlevideo.com/videoplayback` 域名白名单，阶段 1（`downloading`）以视频轨 `8 MiB × 4` + 音频轨 `4 MiB × 2`（严格 `<= 6` 同域连接上限）流式直写 OPFS 临时文件（零重复下载、实时上报速率与诚实 ETA），阶段 2（`muxing`）由 `Mediabunny` 从本地 OPFS `BlobSource` 无损合流后立即删除两轨临时文件，阶段 3（`saving`）交接 `chrome.downloads` 并在 `RELEASE_BLOB` 后清理成品文件；
+     - **低磁盘配额自动降级（`< 2.2×` 或不支持 OPFS）**：自动无缝回落至 `youtubeHelperCore.js` 的 `1×` 临时空间拉取模式（内存缓存提升至 `64 MiB` 并加固 `moof` 前瞻探针保护避免 4K60 分片 fMP4 缓存击穿与重复请求，且下载阶段统一上报 `downloading` 提供诚实 ETA），不直接因配额报错失败。
    - **TikTok 零 Cookie 协同解析（`v0.1.0` · `tiktok_parse`）**：支持公开视频、Photo Mode 图文与 `vm`/`vt.tiktok.com`、`tiktok.com/t/` 短链。扩展在 `offscreen` 内以 `credentials: "omit"` 配合严格隔离的 `xmlhttprequest` DNR 规则（Rule `1010` 仅限 `/aweme/v1/play/` 注入 `Referer: https://www.tiktok.com/` 并剥离 `Origin`/`Cookie`，Rule `1011` 对 `www/vm/vt/m.tiktok.com` 剥离 `Origin`/`Cookie`）读取有界水合页（`<= 4 MiB`）并在响应头到达时立即中止体流解析最多 4 档 CDN 直链（Photo Mode 零 302），随后提交给后端 `POST /api/tiktok/finalize` 进行纯 CPU 零出站校验与 `unified-v1` 格式化，媒体落盘继续复用 Rule `1009` 零 Cookie 直下。依赖用户本机可访问 TikTok 的网络出口，不借用用户登录态。
    - **纯客户端字幕下载与双语合并导出**：侧边栏直接列出媒体返回的全部 `attachments[role="subtitle"]` 字幕轨，清晰标注语言与 **「人工」 / 「自动」**（`track_kind`）标签，支持单轨 `.vtt` / `.srt` 转换以及双语主副字幕时间轴合并导出（纯本地 Blob 落盘，不持久化签名链接）。白名单字幕（含 `www.youtube.com/api/timedtext`，由 DNR Rule `1002` 剥离 Cookie/Origin）强制 `credentials: "omit"`、`referrerPolicy: "no-referrer"` 与流式 `<= 5 MiB` 安全上限；非白名单长尾字幕域名绝不绕过白名单，诚实标注 **「非白名单」** 并提供 **「复制直链」** 与 **「打开」** 移交浏览器处理。
 3. **内置 B 站 1080P（免登录）DASH 无损合流（AVC/HEVC/AV1 + 30280 AAC + 独立 M4A）**
@@ -27,7 +30,8 @@ DokiTool 提供面向桌面 Chrome 的原生 Manifest V3 侧边栏扩展（当�
      - 「用 DokiTool 解析此链接」：展开侧边栏预览、选画质或勾选图集条目（支持 16 个核心平台及后端启用 `DOKITOOL_YTDLP_GENERIC_ENABLED` 时的长尾公网媒体链接）；
      - 「用 DokiTool 极速下载（最高画质 / 全部图集）」：无需打开侧边栏，后台直接按画质偏好静默落盘，工具栏角标实时显示进度与完成状态；
      - 「用 DokiTool 解析选中链接」（v4.4.0，`contexts: ["selection"]`）：在网页选中包含分享口令或纯文本链接的文字后右键一键提取首个合法公网链接并在首行同步打开侧边栏解析，无需额外权限或页面脚本注入。
-   - **跟随标签页自动同步（严格核心 16 平台隐私防火墙）**：仅在本地命中 16 个核心受支持平台作品链接时自动解析（支持防抖、同作品去重与手动结果防覆盖提示条）；浏览任何长尾或外部网站时绝不自动外发后端请求。
+   - **跟随标签页自动同步（顶栏独立开关 · 严格核心 16 平台隐私防火墙）**：入口位于侧边栏顶部导航栏 **「跟随标签页」** 胶囊（默认关闭，已移除设置抽屉中的重复开关）；开启后仅在本地命中 16 个核心受支持平台作品链接时自动解析（支持防抖、同作品去重与手动结果防覆盖提示条），浏览任何长尾或外部网站时绝不自动外发后端请求。
+   - **无标题作品正文命名回退**：遇到无正式标题的帖子（如小红书纯正文视频/图集）时，结果卡片标题自动展示正文首行文案，落盘文件名与批量子目录名智能提取正文摘要（在 `#` 前已有 `>= 4` 个有效字符时剥离尾随 `#话题标签`，纯噪点则回退作者名）。
    - **主动输入与批量链接队列模式（支持长尾平台与三档安全交付）**：用户主动在侧边栏输入框或批量队列粘贴分享文本时，自动提取并去重核心 16 平台及合法公网长尾分享链接（拒绝 `chrome://`、`file://`、IP、内网主机名、本站域名及裸根域名），按序解析并落盘。下载执行按目标媒体域名自动分级：
      - **白名单 CDN（OPFS / 无损合流）**：继续走 `offscreen` OPFS 拉流、多线路回退与 `Mediabunny` 无损封装；
      - **非白名单单文件直链（移交浏览器原生下载器）**：无需申请 `<all_urls>` 扩展通配权限，直接移交 Chrome 原生 `chrome.downloads.download` 下载器保存并追踪进度与打开文件夹——在此模式下扩展**不代理请求、不读取响应体、不附加 Cookie**，等价于浏览器原生点击下载；
@@ -37,7 +41,7 @@ DokiTool 提供面向桌面 Chrome 的原生 Manifest V3 侧边栏扩展（当�
    - **多 P 后台流式队列（`ENQUEUE_MULTIPART_ITEMS`）**：勾选包含多 P 或按需延迟解析分集（`deferred`）点击保存子文件夹时，立即返回排队任务至底部任务抽屉并交由后台 Service Worker 以受控并发（解析并发 `<= 2`、下载并发受限于队列上限）边解析边下载，绝不阻塞侧边栏交互，支持单任务即时取消与 Tier-2 `refresh_url` 回退。
    - 默认按 `<可选前缀>/<安全标题>/001.jpg` 逐个流式落盘（无内存体积上限），同时保留 `500 MiB` 以内的一键 ZIP 打包按钮；下载完成后可一键「打开文件夹」在系统文件管理器中定位文件。
 6. **浅色 / 深色 / 跟随系统主题切换与动态工具栏状态**
-   - 侧边栏支持 **浅色（Light）/ 深色（Dark）/ 跟随系统（System）** 三态主题切换，即时持久化保存且与系统深浅色联动。
+   - 侧边栏支持 **浅色（Light）/ 深色（Dark）/ 跟随系统（System）** 三态主题切换（内置 `<meta name="color-scheme" content="light dark">` 防深色冷启白闪），即时持久化保存且与系统深浅色联动。
    - 后台下载或极速下载进行时，扩展工具栏图标实时更新 **百分比进度角标（Badge）** 与 **动态悬停提示（Tooltip）**，无需展开侧边栏即可一眼掌握当前任务进度与完成状态。
 7. **管理员只读状态胶囊与 Web 端宽屏解析监控大盘入口（`/monitor`）**
    - **侧边栏只读状态胶囊（严格 `owner` 权限隔离）**：仅当用户在设置中配置了 `owner` 角色 Bearer Token 且后台 `GET /api/stats?schema_version=1.0` 返回 `200 OK` 时，侧边栏才会展示紧凑的管理员状态胶囊，一眼呈现今日解析次数、今日成功率、上海节点在线状态灯以及 **「解析监控大盘 ↗」** 入口按钮；匿名访客（未配置 Token，不向 `/api/stats` 发起请求）或普通 `friend` / `agent` 角色密钥（服务端返回 `401`）下该状态胶囊静默隐藏，绝不弹出任何报错提示。
@@ -103,7 +107,7 @@ npm run build:extension:zip
   - 点击 **「测试连通性」** 会请求 `GET /api/platforms?schema_version=1.0`：凭据有效显示 `200 已就绪`；凭据错误或已停用明确返回 `401 认证凭据无效`；留空保存则进入匿名模式（完全省略 `Authorization` 请求头）；
   - 当保存的凭据属于 `owner` 角色时，侧边栏会自动解锁只读管理员状态胶囊及 Web 端宽屏 **解析监控大盘（`${apiOrigin}/monitor`）** 新标签页入口（扩展不再内置重复的 `monitor.html`，打开的 URL 严格不含查询参数、`#hash` 或令牌）；使用 `friend` / `agent` 角色凭据或匿名模式时，该入口静默隐藏且不影响常规解析与下载；
   - 若使用限定平台的受限密钥（如仅授权部分平台的 `friend` 密钥）解析未授权平台，侧边栏会原样展示服务端返回的 `当前凭据无权访问该平台`。
-- **下载偏好**：可配置默认子目录前缀（如 `DokiTool`，内置跨平台非法字符、路径穿越 `..` 与 Windows 保留设备名清洗）、默认批量保存方式（子文件夹逐个保存 / 打包 ZIP）、默认画质偏好（最高画质 / 1080p 优先 / 仅音频）以及是否自动跟随标签页。
+- **下载偏好**：可配置默认子目录前缀（如 `DokiTool`，内置跨平台非法字符、路径穿越 `..` 与 Windows 保留设备名清洗）、默认批量保存方式（子文件夹逐个保存 / 打包 ZIP）、默认画质偏好（最高画质 / 1080p 优先 / 仅音频）以及是否启用「每次保存询问位置（另存为）」（「跟随标签页」开关固定位于侧边栏顶部导航栏，随时一键启停）。
 
 ---
 

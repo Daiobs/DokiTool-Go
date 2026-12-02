@@ -639,10 +639,10 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
 
     tasks.set(taskId, {
       ...latestBeforeStart,
-      status: enrichedSpec.kind === "youtube_mux" ? "muxing" : "downloading",
+      status: "downloading",
       statusText:
         enrichedSpec.kind === "youtube_mux"
-          ? "正在准备 YouTube 无损合流..."
+          ? "正在准备 YouTube 音视频下载..."
           : enrichedSpec.kind === "dash_mux"
             ? "正在准备音视频无损合流..."
             : "正在准备下载...",
