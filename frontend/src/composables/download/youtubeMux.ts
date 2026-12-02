@@ -17,6 +17,15 @@ import {
   type DownloadTarget,
 } from "../../utils/mediaContract";
 import { mediaExtension } from "../../utils/mediaDelivery";
+import {
+  createLocalizedMessage,
+  formatDownloadMessage,
+  formatDownloadText,
+  formatSavePathLabel,
+  type DownloadMessageKey,
+  type LocalizedMessage,
+  type SavePathKey,
+} from "../../utils/downloadI18n";
 import type { useVideoStore } from "../../stores/video";
 import {
   filenameFor,
@@ -145,6 +154,7 @@ export function findBestYouTubeAudioCandidate(
 export function createYouTubeDownloadController(deps: {
   videoStore: ReturnType<typeof useVideoStore>;
   showToast: (message: string, type?: ToastType, duration?: number) => unknown;
+  getLocale?: () => string;
   apiContext: { apiOrigin: string };
   currentYouTubeHelper: () => YouTubeHelperState | undefined;
   sourceContexts: Map<number, SourceContext>;
@@ -166,7 +176,9 @@ export function createYouTubeDownloadController(deps: {
     controller?: AbortController;
     filename: string;
     payload: WebExtEnqueuePayload;
+    savePathKey?: SavePathKey;
     savePathLabel: string;
+    startStatusKey?: DownloadMessageKey;
     startStatusText: string;
     selectionKey: string;
   }) => Promise<boolean>;
@@ -184,6 +196,11 @@ export function createYouTubeDownloadController(deps: {
     selectionBusyNotice,
     downloadFile,
   } = deps;
+  const getLocale = () => deps.getLocale?.() ?? "zh-CN";
+  const t = (
+    key: DownloadMessageKey,
+    params?: Record<string, string | number>,
+  ) => formatDownloadText(key, getLocale(), params);
 
   async function runYouTubeSeparateTrackSave(params: {
     snapshot: ItemSnapshot;
@@ -192,6 +209,7 @@ export function createYouTubeDownloadController(deps: {
     preferredAudioVariant?: ReadyVariant;
     primaryTaskId?: number;
     fallbackReason: string | null;
+    fallbackMessage?: LocalizedMessage | null;
     startedAt: number;
   }): Promise<boolean> {
     const {
@@ -201,6 +219,7 @@ export function createYouTubeDownloadController(deps: {
       preferredAudioVariant,
       primaryTaskId,
       fallbackReason,
+      fallbackMessage,
       startedAt,
     } = params;
     const videoExt = resolveYouTubeVideoExt(
@@ -214,12 +233,20 @@ export function createYouTubeDownloadController(deps: {
       apiContext,
       preferredAudioVariant,
     );
-    const effectiveReason =
-      !audioCand && fallbackReason
-        ? `${fallbackReason}（未找到独立音轨，仅保存视频轨）`
-        : !audioCand
-          ? "未找到独立音轨，仅保存视频轨"
-          : fallbackReason;
+    let effectiveMessage: LocalizedMessage | null = fallbackMessage ?? null;
+    let effectiveReason: string | null = fallbackReason;
+    if (!audioCand) {
+      if (fallbackReason) {
+        effectiveMessage = createLocalizedMessage(
+          "fallback_yt_no_audio_with_reason",
+          { reason: fallbackReason },
+        );
+        effectiveReason = formatDownloadMessage(effectiveMessage, getLocale());
+      } else {
+        effectiveMessage = createLocalizedMessage("fallback_yt_no_audio");
+        effectiveReason = formatDownloadMessage(effectiveMessage, getLocale());
+      }
+    }
 
     const videoTaskId =
       primaryTaskId ??
@@ -227,15 +254,19 @@ export function createYouTubeDownloadController(deps: {
         filename: videoFilename,
         url: videoTarget.url,
         fallbackReason: effectiveReason,
-        statusText: "准备下载视频轨...",
+        fallbackMessage: effectiveMessage,
+        statusText: t("status_yt_preparing_video"),
+        statusMessage: createLocalizedMessage("status_yt_preparing_video"),
       });
     const videoController = new AbortController();
     videoStore.updateDownload(videoTaskId, {
       filename: videoFilename,
       url: videoTarget.url,
       fallbackReason: effectiveReason,
+      fallbackMessage: effectiveMessage,
       abortController: videoController,
       error: null,
+      errorMessage: null,
       refreshAvailable: false,
     });
     sourceContexts.set(videoTaskId, {
@@ -286,7 +317,9 @@ export function createYouTubeDownloadController(deps: {
       filename: audioFilename,
       url: audioCand.url,
       fallbackReason: effectiveReason,
-      statusText: "准备下载音轨...",
+      fallbackMessage: effectiveMessage,
+      statusText: t("status_yt_preparing_audio"),
+      statusMessage: createLocalizedMessage("status_yt_preparing_audio"),
       abortController: audioController,
     });
     sourceContexts.set(audioTaskId, {
@@ -333,12 +366,12 @@ export function createYouTubeDownloadController(deps: {
       options?: { separateOnly?: boolean },
     ) => Promise<boolean>;
   }): Promise<boolean> | null {
-    const { snapshot, retryId, refresh, separateOnly, enqueueItem } = params;
+    const { snapshot, retryId, refresh, separateOnly } = params;
     const ytHelper = currentYouTubeHelper();
     if (!ytHelper) return null;
     if (ytHelper.status !== "ready") {
       showToast(
-        ytHelper.message || "请先安装并启用 DokiTool Chrome 官方扩展后再下载",
+        ytHelper.message || t("toast_install_ext_first"),
         "warning",
         5000,
       );
@@ -378,11 +411,19 @@ export function createYouTubeDownloadController(deps: {
         preferredAudioVariant: pair.ok ? pair.audioVariant : undefined,
         primaryTaskId: retryId,
         fallbackReason: null,
+        fallbackMessage: null,
         startedAt: Date.now(),
       });
     }
     if (!pair.ok) {
-      const fallbackReason = `合并保存不可用（${pair.reason}），已自动回退为音视频分开保存`;
+      const fallbackMessage = createLocalizedMessage(
+        "toast_yt_separate_fallback",
+        { reason: pair.reason },
+      );
+      const fallbackReason = formatDownloadMessage(
+        fallbackMessage,
+        getLocale(),
+      );
       showToast(fallbackReason, "warning", 6000);
       return runYouTubeSeparateTrackSave({
         snapshot,
@@ -391,6 +432,7 @@ export function createYouTubeDownloadController(deps: {
         preferredAudioVariant: undefined,
         primaryTaskId: retryId,
         fallbackReason,
+        fallbackMessage,
         startedAt: Date.now(),
       });
     }
@@ -430,8 +472,10 @@ export function createYouTubeDownloadController(deps: {
           mimeType:
             pair.outputContainer === "webm" ? "video/webm" : "video/mp4",
         },
-        savePathLabel: "保存路径：Chrome 扩展后台无损合流",
-        startStatusText: "扩展已接管，正在无损合流...",
+        savePathKey: "ext_mux",
+        savePathLabel: formatSavePathLabel("ext_mux", getLocale()),
+        startStatusKey: "status_ext_mux_taken_over",
+        startStatusText: t("status_ext_mux_taken_over"),
         selectionKey:
           selectedKey ||
           JSON.stringify([
@@ -443,11 +487,7 @@ export function createYouTubeDownloadController(deps: {
       });
     }
 
-    showToast(
-      "请先安装并启用 DokiTool Chrome 官方扩展以进行无损合流下载",
-      "warning",
-      5000,
-    );
+    showToast(t("toast_install_ext_mux"), "warning", 5000);
     return Promise.resolve(false);
   }
 

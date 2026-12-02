@@ -1583,6 +1583,7 @@ export function createOffscreenDownloadExecutor(
                     statusText: `正在流式写入打包文件 ${i + 1}/${entries.length}...`,
                     loaded: curLoaded,
                     total: resolveZipDisplayTotal(curLoaded),
+                    totalIsExact: false,
                     percent: computeZipEntryPercent(
                       i,
                       segBytes,
@@ -1661,6 +1662,7 @@ export function createOffscreenDownloadExecutor(
                       statusText: `正在流式写入打包文件 ${i + 1}/${entries.length}...`,
                       loaded: curLoaded,
                       total: resolveZipDisplayTotal(curLoaded),
+                      totalIsExact: false,
                       percent: computeZipEntryPercent(
                         i,
                         streamedLen,
@@ -1694,6 +1696,7 @@ export function createOffscreenDownloadExecutor(
                       statusText: `正在流式写入打包文件 ${i + 1}/${entries.length}...`,
                       loaded: curLoaded,
                       total: resolveZipDisplayTotal(curLoaded),
+                      totalIsExact: false,
                       percent: computeZipEntryPercent(
                         i,
                         len,
@@ -1750,6 +1753,7 @@ export function createOffscreenDownloadExecutor(
             statusText: `正在收集打包文件 ${i + 1}/${entries.length}...`,
             loaded: totalBytes,
             total: resolveZipDisplayTotal(totalBytes),
+            totalIsExact: false,
             percent: donePct,
           },
           true,
@@ -1763,6 +1767,7 @@ export function createOffscreenDownloadExecutor(
           statusText: "正在写入 ZIP 压缩包...",
           loaded: totalBytes,
           total: totalBytes,
+          totalIsExact: true,
           percent: 98,
           speed: 0,
         },

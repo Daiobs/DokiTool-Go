@@ -8,3 +8,4 @@ export * from "./layoutAndFilename";
 export * from "./subtitleEngine";
 export * from "./subtitleController";
 export * from "./webZipCapability";
+export * from "./transferEta";

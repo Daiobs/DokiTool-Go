@@ -308,6 +308,15 @@
   -webkit-tap-highlight-color: transparent;
 }
 
+/* Atomic light/dark theme swap: suppress staggered CSS color transitions
+   while preserving @keyframes animations (.sp-spin / indeterminate progress). */
+html.sp-theme-switching,
+html.sp-theme-switching *,
+html.sp-theme-switching *::before,
+html.sp-theme-switching *::after {
+  transition: none !important;
+}
+
 html,
 body {
   margin: 0;

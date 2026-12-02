@@ -1,68 +1,37 @@
 <script setup>
 import AppIcon from './AppIcon.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { formatRemainingEta } from '../core/media/transferEta'
+import {
+  formatDownloadMessage,
+  localizeDownloadError,
+  localizeFilenameWarning,
+  localizeSavePathLabel,
+  translateStatusTextForLocale,
+} from '../utils/downloadI18n'
 
 const props = defineProps({
   downloads: { type: Array, default: () => [] },
   locale: { type: String, default: 'zh-CN' },
+  retryingFailed: { type: Boolean, default: false },
 })
-const emit = defineEmits(['cancel', 'retry', 'refresh', 'query', 'handoff', 'clear-completed', 'open-folder'])
+const emit = defineEmits(['cancel', 'retry', 'retry-failed', 'refresh', 'query', 'handoff', 'clear-completed', 'open-folder'])
 const isEn = computed(() => props.locale === 'en')
-const CJK_RE = /[\u4e00-\u9fff]/
-
-const EN_STATUS_TEXT_MAP = {
-  '排队中': 'Queued',
-  '准备下载': 'Preparing',
-  '准备下载...': 'Preparing…',
-  '下载中…': 'Downloading…',
-  '下载中...': 'Downloading…',
-  '传输完成': 'Transfer complete',
-  '下载失败': 'Download failed',
-  '已取消': 'Cancelled',
-  '下载连接已中断': 'Connection interrupted',
-  '已交给浏览器': 'Handed off to browser',
-  '打开源链接': 'Open source link',
-  '正在连接 Chrome 扩展...': 'Connecting to Chrome extension…',
-  '扩展排队中...': 'Queued in extension…',
-  '扩展下载中...': 'Downloading via extension…',
-  '扩展无损合流中...': 'Muxing losslessly in extension…',
-  '扩展写盘保存中...': 'Saving via extension…',
-  '扩展已接管，正在无损合流...': 'Extension muxing losslessly…',
-  '扩展后台保存中...': 'Saving via extension…',
-  '扩展后台保存原声中...': 'Saving audio via extension…',
-  '扩展 4 路并发高速下载中...': 'Downloading via extension (4 streams)…',
-  '流式通道不可用，已切至扩展后台下载...': 'Switched to extension background download…',
-  '正在下载音视频轨道...': 'Downloading video & audio tracks…',
-  '音频轨已完成，高清视频轨下载中...': 'Audio ready, downloading HD video…',
-  '视频轨已完成，音频轨下载中...': 'Video ready, downloading audio…',
-  '无损合流中...': 'Muxing losslessly…',
-  '正在交接浏览器落盘...': 'Handing off file to browser…',
-  '落盘中...': 'Saving to disk…',
-  '已通过扩展保存': 'Saved via extension',
-  '扩展下载失败': 'Extension download failed',
-  '扩展版本过旧，请升级': 'Extension update required',
-  '正在刷新链接...': 'Refreshing link…',
-  '签名链接已过期，正在自动刷新链接...': 'Link expired, refreshing automatically…',
-  '正在确认取消...': 'Confirming cancellation…',
-  '无法确认取消结果': 'Unable to confirm cancellation',
-  '单流偏慢，已自动切至扩展 4 路并发加速...': 'Switched to extension 4-stream acceleration…',
-}
-
-const EN_SAVE_PATH_MAP = {
-  '保存路径：Chrome 扩展后台无损合流': 'Save path: Chrome extension lossless mux',
-  '保存路径：Chrome 扩展后台下载': 'Save path: Chrome extension background download',
-  '保存路径：Chrome 扩展后台加速下载': 'Save path: Chrome extension accelerated download',
-}
 
 const filenameWarningRemediation = computed(() =>
   isEn.value
     ? 'Tip: Enable "Ask where to save each file" in DokiTool extension settings, or disable conflicting download extensions.'
     : '建议：在 DokiTool 扩展设置中开启「下载时询问保存位置」，或停用冲突的第三方下载插件。',
 )
-const shouldShowFilenameRemediation = (item) =>
-  typeof item?.filenameWarning === 'string' &&
-  !item.filenameWarning.includes('下载时询问保存位置') &&
-  !item.filenameWarning.includes('Ask where to save each file')
+const displayFilenameWarning = (item) => localizeFilenameWarning(item?.filenameWarning, props.locale)
+const shouldShowFilenameRemediation = (item) => {
+  const warning = displayFilenameWarning(item)
+  return Boolean(
+    warning &&
+    !warning.includes('下载时询问保存位置') &&
+    !warning.includes('Ask where to save each file'),
+  )
+}
 
 const IMAGE_MANUAL_EXT_RE = /\.(?:jpe?g|png|webp|gif|avif|heic|heif)$/i
 const isImageManualTask = (item) => {
@@ -110,9 +79,39 @@ const observationText = (item) => {
 const isActive = (item) => !item.recoveryExpired && (['queued', 'preparing', 'downloading'].includes(item.status) || item.observation === 'unknown')
 const isSettled = (item) => (item.transport === 'browser_streaming' && item.observation === 'unknown' && item.ownerGone === true && item.recoveryExpired === true)
   || (!item.observation && ['completed', 'failed', 'cancelled', 'interrupted', 'handed-off', 'manual'].includes(item.status))
+const isRowRetryable = (item) =>
+  !item.observation &&
+  !item.recoveryExpired &&
+  item.canRetry !== false &&
+  (!item.deliveryId || Boolean(item.url))
 const orderedDownloads = computed(() => [...props.downloads.filter(isActive), ...props.downloads.filter(item => !isActive(item))])
 const activeCount = computed(() => props.downloads.filter(isActive).length)
 const settledCount = computed(() => props.downloads.filter(isSettled).length)
+const retryableFailedIds = computed(() =>
+  props.downloads
+    .filter(item => isRowRetryable(item) && (item.status === 'failed' || item.status === 'interrupted'))
+    .map(item => item.id),
+)
+const etaText = (item) => {
+  if (
+    item.progressKind !== 'bytes' ||
+    item.status !== 'downloading' ||
+    item.observation ||
+    item.recoveryExpired ||
+    item.extPhase === 'muxing' ||
+    item.extPhase === 'saving'
+  ) {
+    return ''
+  }
+  return formatRemainingEta(
+    item.loaded,
+    item.total,
+    item.speed,
+    item.status,
+    item.totalIsExact,
+    props.locale,
+  )
+}
 const outcomeSummary = computed(() => {
   const labels = isEn.value
     ? [['completed', 'Completed'], ['failed', 'Failed'], ['cancelled', 'Cancelled'], ['interrupted', 'Interrupted'], ['handed-off', 'Browser'], ['manual', 'Open source']]
@@ -138,45 +137,36 @@ const summary = computed(() => {
 const statusText = (item) => {
   const obs = observationText(item)
   if (obs) return obs
+  if (item.status === 'completed') {
+    return isEn.value ? 'Transfer complete' : '传输完成'
+  }
+  const translated = translateStatusTextForLocale(item.statusText, item.statusMessage, props.locale)
+  if (translated) return translated
   if (isEn.value) {
     const enFallbacks = {
       queued: 'Queued',
       preparing: 'Preparing',
       downloading: 'Downloading…',
-      completed: 'Transfer complete',
       failed: 'Download failed',
       cancelled: 'Cancelled',
       interrupted: 'Connection interrupted',
       'handed-off': 'Handed off to browser',
       manual: 'Open source link',
     }
-    if (item.status === 'completed') return 'Transfer complete'
-    const raw = typeof item.statusText === 'string' ? item.statusText.trim() : ''
-    if (raw) {
-      if (EN_STATUS_TEXT_MAP[raw]) return EN_STATUS_TEXT_MAP[raw]
-      const rateMatch = raw.match(/等待\s*(\d+)\s*秒/)
-      if (rateMatch) return `Rate limited, retrying in ${rateMatch[1]}s…`
-      if (!CJK_RE.test(raw)) return raw
-    }
     return enFallbacks[item.status] || item.status
   }
-  return (item.status === 'completed' ? '传输完成' : item.statusText)
-    || ({ queued: '排队中', preparing: '准备下载', downloading: '下载中…', failed: '下载失败', cancelled: '已取消', interrupted: '下载连接已中断', 'handed-off': '已交给浏览器', manual: '打开源链接' }[item.status] || item.status)
+  return ({ queued: '排队中', preparing: '准备下载', downloading: '下载中…', failed: '下载失败', cancelled: '已取消', interrupted: '下载连接已中断', 'handed-off': '已交给浏览器', manual: '打开源链接' }[item.status] || item.status)
 }
-const displaySavePathLabel = (item) => {
-  const raw = typeof item?.savePathLabel === 'string' ? item.savePathLabel.trim() : ''
-  if (!raw) return ''
-  if (!isEn.value) return raw
-  if (EN_SAVE_PATH_MAP[raw]) return EN_SAVE_PATH_MAP[raw]
-  if (raw.startsWith('保存路径：')) {
-    const rest = raw.slice('保存路径：'.length).trim()
-    if (!CJK_RE.test(rest)) return `Save path: ${rest}`
-    return item.savePath === 'extension'
-      ? 'Save path: Chrome extension'
-      : 'Save path: Browser download'
+const displaySavePathLabel = (item) =>
+  localizeSavePathLabel(item?.savePathLabel, item?.savePathKey, item?.savePath, props.locale)
+const displayFallbackReason = (item) => {
+  if (item?.fallbackMessage) {
+    return formatDownloadMessage(item.fallbackMessage, props.locale)
   }
-  return CJK_RE.test(raw) ? 'Save path: Chrome extension' : raw
+  return typeof item?.fallbackReason === 'string' ? item.fallbackReason : ''
 }
+const displayError = (item) =>
+  localizeDownloadError(item?.error, item?.errorMessage, props.locale, item?.extErrorCode)
 const hostOf = (item) => {
   try {
     const u = typeof item?.url === 'string' && new URL(item.url)
@@ -280,13 +270,23 @@ onBeforeUnmount(stopCollapseTimer)
               <div class="theme-colors font-medium text-slate-800 dark:text-slate-200 truncate text-sm" :title="item.filename">
                 {{ item.filename || (isEn ? 'Download file' : '下载文件') }}
               </div>
-              <div class="flex items-center gap-2 mt-1">
+              <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1">
                 <AppIcon :class="['fas', item.observation ? 'fa-hourglass-half' : getStatusIcon(item.status), getStatusColor(item.status)]"></AppIcon>
                 <span class="text-xs" :class="getStatusColor(item.status)">
                   {{ statusText(item) }}
                 </span>
-                <span v-if="item.progressKind === 'bytes' && item.status === 'downloading' && !item.observation" class="text-xs text-slate-400">
+                <span
+                  v-if="item.progressKind === 'bytes' && item.status === 'downloading' && !item.observation && item.extPhase !== 'muxing' && item.extPhase !== 'saving'"
+                  class="text-xs text-slate-400"
+                >
                   {{ formatSpeed(item.speed) }}
+                </span>
+                <span
+                  v-if="etaText(item)"
+                  data-download-eta
+                  class="text-xs text-slate-400"
+                >
+                  · {{ etaText(item) }}
                 </span>
               </div>
               <div
@@ -315,7 +315,7 @@ onBeforeUnmount(stopCollapseTimer)
                 {{ isEn ? 'Open source link' : '打开源链接' }}
               </button>
               <button
-                v-if="!item.observation && ['failed', 'cancelled', 'handed-off', 'interrupted'].includes(item.status) && (!item.deliveryId || item.url)"
+                v-if="isRowRetryable(item) && ['failed', 'cancelled', 'handed-off', 'interrupted'].includes(item.status)"
                 @click="emit('retry', item.id)"
                 class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-500 hover:text-blue-500 transition-colors"
                 :title="isEn ? 'Retry' : '重试'"
@@ -352,20 +352,20 @@ onBeforeUnmount(stopCollapseTimer)
           </div>
 
           <div
-            v-if="item.fallbackReason"
+            v-if="displayFallbackReason(item)"
             data-download-fallback-reason
             class="mt-2 text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200/80 dark:border-amber-800/60 rounded-lg px-2.5 py-1.5 leading-snug"
           >
-            {{ item.fallbackReason }}
+            {{ displayFallbackReason(item) }}
           </div>
 
           <div
-            v-if="item.filenameWarning"
+            v-if="displayFilenameWarning(item)"
             data-download-filename-warning
             role="alert"
             class="mt-2 text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200/80 dark:border-amber-800/60 rounded-lg px-2.5 py-1.5 leading-snug"
           >
-            <div>{{ item.filenameWarning }}</div>
+            <div>{{ displayFilenameWarning(item) }}</div>
             <div v-if="shouldShowFilenameRemediation(item)" data-download-filename-remediation class="mt-1 opacity-90">
               {{ filenameWarningRemediation }}
             </div>
@@ -431,9 +431,9 @@ onBeforeUnmount(stopCollapseTimer)
               :title="isEn ? 'Re-parse once and verify the original variant and source; will not switch to a different default' : '重新解析一次并核对原版本与来源；不会改用新的默认版本'">
               {{ isEn ? 'Refresh link & retry' : '刷新链接并重试' }}
             </button>
-            <div v-if="['failed', 'interrupted', 'cancelled'].includes(item.status) && item.error" class="text-xs mt-1"
+            <div v-if="['failed', 'interrupted', 'cancelled'].includes(item.status) && displayError(item)" class="text-xs mt-1"
               :class="item.status === 'cancelled' ? 'text-slate-500 dark:text-slate-400' : 'text-red-500'">
-              {{ item.error }}
+              {{ displayError(item) }}
             </div>
           </details>
         </div>
@@ -452,11 +452,30 @@ onBeforeUnmount(stopCollapseTimer)
       </button>
 
       <button
-        v-if="settledCount"
-        @click="emit('clear-completed', 'all')"
-        class="text-xs shrink-0 text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
+        v-if="retryableFailedIds.length >= 2"
+        type="button"
+        data-download-retry-failed
+        :disabled="retryingFailed"
+        @click="emit('retry-failed', retryableFailedIds)"
+        class="px-2 py-0.5 rounded-md text-xs font-medium shrink-0 whitespace-nowrap border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 disabled:opacity-60 disabled:cursor-wait transition-colors"
+        :title="isEn ? `Retry ${retryableFailedIds.length} failed downloads` : `一键重试 ${retryableFailedIds.length} 个失败任务`"
       >
-        {{ isEn ? 'Clear finished' : '清除已结束' }}
+        {{
+          retryingFailed
+            ? (isEn ? 'Retrying…' : '重试中…')
+            : (isEn ? `Retry failed (${retryableFailedIds.length})` : `重试失败 (${retryableFailedIds.length})`)
+        }}
+      </button>
+
+      <button
+        v-if="settledCount"
+        type="button"
+        @click="emit('clear-completed', 'all')"
+        :aria-label="isEn ? 'Clear finished' : '清除已结束'"
+        :title="isEn ? 'Clear finished' : '清除已结束'"
+        class="text-xs shrink-0 whitespace-nowrap text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
+      >
+        {{ retryableFailedIds.length >= 2 ? (isEn ? 'Clear' : '清除') : (isEn ? 'Clear finished' : '清除已结束') }}
       </button>
     </div>
   </div>

@@ -42,14 +42,16 @@ import {
   comparableUrl,
   createSnapshotHelpers,
   createTransferMonitor,
-  deliveryStatusText,
+  deliveryStatusMessageKey,
   filenameFor,
+  formatDeliveryStatusText,
   formatYouTubeSavePathLabel,
   isCorsBlockedDirectCdn,
   isImageDownloadTarget,
   isToutiaovodVideoUrl,
   MAX_ARCHIVE_BYTES,
   resolveFinalMediaExtension,
+  resolveYouTubeSavePathKey,
   triggerBrowserDownload,
   type ItemSnapshot,
   type SourceContext,
@@ -61,6 +63,14 @@ import {
 } from "./download/archive";
 import { createYouTubeDownloadController } from "./download/youtubeMux";
 import { createTaskControls } from "./download/taskControls";
+import {
+  createLocalizedMessage,
+  formatDownloadText,
+  formatSavePathLabel,
+  localizeDownloadError,
+  type DownloadMessageKey,
+  type SavePathKey,
+} from "../utils/downloadI18n";
 
 export { MAX_ARCHIVE_BYTES };
 
@@ -103,33 +113,47 @@ function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-function extensionPhaseStatusText(phase: WebExtTaskPhase): string {
+function extensionPhaseMessageKey(phase: WebExtTaskPhase): DownloadMessageKey {
   switch (phase) {
     case "queued":
-      return "扩展排队中...";
+      return "status_ext_queued";
     case "downloading":
-      return "扩展下载中...";
+      return "status_ext_downloading";
     case "muxing":
-      return "扩展无损合流中...";
+      return "status_ext_muxing";
     case "saving":
-      return "扩展写盘保存中...";
+      return "status_ext_saving";
     case "completed":
-      return "已通过扩展保存";
+      return "status_ext_completed";
     case "cancelled":
-      return "已取消";
+      return "status_cancelled";
     default:
-      return "扩展下载失败";
+      return "status_ext_failed";
   }
+}
+
+function extensionPhaseStatusText(
+  phase: WebExtTaskPhase,
+  locale?: string,
+): string {
+  return formatDownloadText(extensionPhaseMessageKey(phase), locale);
 }
 
 export function useMediaDownload({
   videoStore,
   showToast,
   selection,
+  locale,
+  onRetryingFailedChange,
   onRequireExtension,
   resolveItem,
 }: UseMediaDownloadOptions) {
   const apiContext = { apiOrigin: apiConfig.baseUrl };
+  const getLocale = () => locale?.value ?? "zh-CN";
+  const t = (
+    key: DownloadMessageKey,
+    params?: Record<string, string | number>,
+  ) => formatDownloadText(key, getLocale(), params);
   const currentYouTubeHelper = (): YouTubeHelperState | undefined =>
     (videoStore.resultData?.extra as Record<string, unknown> | undefined)
       ?.youtube_helper as YouTubeHelperState | undefined;
@@ -147,7 +171,12 @@ export function useMediaDownload({
     videoStore.downloads.find((task) => task.id === id);
   const ownsTask = (id: number, controller: AbortController) =>
     taskFor(id)?.abortController === controller;
-  const monitorTransfer = createTransferMonitor(videoStore, taskFor, ownsTask);
+  const monitorTransfer = createTransferMonitor(
+    videoStore,
+    taskFor,
+    ownsTask,
+    getLocale,
+  );
 
   async function pingExtensionForDownload(
     bridge: typeof import("../services/extensionBridge"),
@@ -183,9 +212,13 @@ export function useMediaDownload({
       filename: snapshot.filename,
       url,
       status: snapshot.status,
-      statusText: deliveryStatusText[snapshot.status],
+      statusText: formatDeliveryStatusText(snapshot.status, getLocale()),
+      statusMessage: createLocalizedMessage(
+        deliveryStatusMessageKey[snapshot.status],
+      ),
       loaded: snapshot.loaded,
       total: snapshot.total,
+      totalIsExact: snapshot.total > 0,
       speed: snapshot.speed,
       elapsed: snapshot.elapsed,
       averageSpeed: snapshot.averageSpeed,
@@ -199,6 +232,9 @@ export function useMediaDownload({
       ownerGone: snapshot.ownerGone,
       transferred: snapshot.loaded,
       error: snapshot.error || null,
+      errorMessage: null,
+      extPhase: undefined,
+      extErrorCode: undefined,
       progressKind: "bytes",
       percent:
         snapshot.status === "completed"
@@ -245,7 +281,7 @@ export function useMediaDownload({
   }
 
   function selectionBusyNotice(): void {
-    showToast("该版本和来源已有任务正在处理，请在下载列表查看进度", "info");
+    showToast(t("toast_selection_busy"), "info");
   }
 
   const {
@@ -261,11 +297,13 @@ export function useMediaDownload({
     selection,
     resolveItem,
     apiContext,
+    getLocale,
   });
 
   const { archiveItems, downloadSegments } = createArchiveController({
     videoStore,
     showToast,
+    getLocale,
     apiContext,
     archiveRetries,
     ownsTask,
@@ -279,6 +317,7 @@ export function useMediaDownload({
   const ytController = createYouTubeDownloadController({
     videoStore,
     showToast,
+    getLocale,
     apiContext,
     currentYouTubeHelper,
     sourceContexts,
@@ -346,7 +385,7 @@ export function useMediaDownload({
       videoRetries.delete(downloadId);
       fileTaskSelections.delete(downloadId);
       sourceContexts.delete(downloadId);
-      showToast("该资源已有下载任务", "info");
+      showToast(t("toast_duplicate_task"), "info");
       return;
     }
     const deliveryId =
@@ -359,9 +398,11 @@ export function useMediaDownload({
         videoStore.updateDownload(downloadId, {
           deliveryId,
           status: "cancelled",
-          statusText: "已取消",
+          statusText: t("status_cancelled"),
+          statusMessage: createLocalizedMessage("status_cancelled"),
           abortController: null,
-          error: "用户取消下载",
+          error: t("err_user_cancelled"),
+          errorMessage: createLocalizedMessage("err_user_cancelled"),
           nativeAvailable: true,
         });
         return;
@@ -370,7 +411,7 @@ export function useMediaDownload({
       if (ytHelper && ytHelper.status !== "ready") {
         videoStore.removeDownload(downloadId);
         showToast(
-          ytHelper.message || "请先安装并启用 DokiTool Chrome 官方扩展后再下载",
+          ytHelper.message || t("toast_install_ext_first"),
           "warning",
           5000,
         );
@@ -405,8 +446,10 @@ export function useMediaDownload({
             ...(knownSize ? { sizeBytes: knownSize } : {}),
             ...(formatMime ? { mimeType: formatMime } : {}),
           },
-          savePathLabel: "保存路径：Chrome 扩展后台下载",
-          startStatusText: "扩展后台保存中...",
+          savePathKey: "ext_direct",
+          savePathLabel: formatSavePathLabel("ext_direct", getLocale()),
+          startStatusKey: "status_ext_bg_saving",
+          startStatusText: t("status_ext_bg_saving"),
           selectionKey,
           onBridgeUnavailable: () => {
             fellBackToBrowser = true;
@@ -421,6 +464,7 @@ export function useMediaDownload({
         if (!ownsTask(downloadId, controller)) return;
         videoStore.updateDownload(downloadId, {
           savePath: undefined,
+          savePathKey: undefined,
           savePathLabel: undefined,
         });
       }
@@ -430,9 +474,14 @@ export function useMediaDownload({
             deliveryId,
             transport: "browser_native",
             status: "handed-off",
-            statusText: "已交给浏览器",
+            statusText: t("status_handed_off"),
+            statusMessage: createLocalizedMessage("status_handed_off"),
             savePath: "browser_native",
-            savePathLabel: formatYouTubeSavePathLabel("browser_native"),
+            savePathKey: resolveYouTubeSavePathKey("browser_native"),
+            savePathLabel: formatYouTubeSavePathLabel(
+              "browser_native",
+              getLocale(),
+            ),
             abortController: null,
             percent: 0,
             loaded: 0,
@@ -442,6 +491,7 @@ export function useMediaDownload({
             averageSpeed: 0,
             transferred: 0,
             error: null,
+            errorMessage: null,
             progressKind: "bytes",
             nativeAvailable: true,
             observation: undefined,
@@ -449,18 +499,15 @@ export function useMediaDownload({
             timing: undefined,
             workerBuild: undefined,
           });
-          showToast(
-            "已在新标签页尝试浏览器附件下载，请在浏览器下载列表或打开的标签页查看",
-            "info",
-            6000,
-          );
+          showToast(t("toast_native_attachment_started"), "info", 6000);
           return;
         }
         videoStore.updateDownload(downloadId, {
           deliveryId,
           transport: undefined,
           status: "manual",
-          statusText: "打开源链接",
+          statusText: t("status_manual"),
+          statusMessage: createLocalizedMessage("status_manual"),
           abortController: null,
           percent: 0,
           loaded: 0,
@@ -470,6 +517,7 @@ export function useMediaDownload({
           averageSpeed: 0,
           transferred: 0,
           error: null,
+          errorMessage: null,
           progressKind: "bytes",
           nativeAvailable: true,
           observation: undefined,
@@ -477,11 +525,7 @@ export function useMediaDownload({
           timing: undefined,
           workerBuild: undefined,
         });
-        showToast(
-          "浏览器限制了新标签页打开，请点击下载卡片中的“打开源链接”继续",
-          "info",
-          6000,
-        );
+        showToast(t("toast_popup_blocked_open_source"), "info", 6000);
         return;
       }
       if (!ytHelper && hasExternalExtensionRuntime()) {
@@ -540,8 +584,10 @@ export function useMediaDownload({
                 ...(knownSize ? { sizeBytes: knownSize } : {}),
                 ...(formatMime ? { mimeType: formatMime } : {}),
               },
-              savePathLabel: "保存路径：Chrome 扩展后台下载",
-              startStatusText: "扩展后台保存中...",
+              savePathKey: "ext_direct",
+              savePathLabel: formatSavePathLabel("ext_direct", getLocale()),
+              startStatusKey: "status_ext_bg_saving",
+              startStatusText: t("status_ext_bg_saving"),
               selectionKey,
               onBridgeUnavailable: () => {
                 fellBackToManual = true;
@@ -556,6 +602,7 @@ export function useMediaDownload({
             if (!ownsTask(downloadId, controller)) return;
             videoStore.updateDownload(downloadId, {
               savePath: undefined,
+              savePathKey: undefined,
               savePathLabel: undefined,
             });
           }
@@ -570,16 +617,18 @@ export function useMediaDownload({
         isToutiaoManual || isImageManual
           ? triggerBrowserDownload(url, filename, true)
           : false;
-      const nonToutiaoManualHint = isImageManual
+      const nonToutiaoManualKey: DownloadMessageKey = isImageManual
         ? openedManualTab
-          ? "该图源受浏览器跨域（CORS）限制，已在新标签页打开原图，请右键选择「图片另存为」（手机端长按保存图片），或安装 Chrome 扩展一键下载"
-          : "该图源受浏览器跨域（CORS）限制，请点击下载卡片中的「打开源链接」并在新标签页右键选择「图片另存为」（手机端长按保存图片），或安装 Chrome 扩展一键下载"
-        : "该源站受浏览器跨域（CORS）或附件下载头限制，请点击下载卡片中的「打开源链接」并在新标签页右键选择「视频另存为」（手机端长按保存），或安装 Chrome 扩展一键下载";
+          ? "toast_manual_cors_image_opened"
+          : "toast_manual_cors_image_click"
+        : "toast_manual_cors_video_click";
+      const nonToutiaoManualHint = t(nonToutiaoManualKey);
       videoStore.updateDownload(downloadId, {
         deliveryId,
         transport: undefined,
         status: "manual",
-        statusText: "打开源链接",
+        statusText: t("status_manual"),
+        statusMessage: createLocalizedMessage("status_manual"),
         abortController: null,
         percent: 0,
         loaded: 0,
@@ -589,7 +638,11 @@ export function useMediaDownload({
         averageSpeed: 0,
         transferred: 0,
         error: null,
+        errorMessage: null,
         fallbackReason: isToutiaoManual ? null : nonToutiaoManualHint,
+        fallbackMessage: isToutiaoManual
+          ? null
+          : createLocalizedMessage(nonToutiaoManualKey),
         progressKind: "bytes",
         nativeAvailable: true,
         observation: undefined,
@@ -600,8 +653,8 @@ export function useMediaDownload({
       showToast(
         isToutiaoManual
           ? openedManualTab
-            ? "因头条 CDN 限制跨域直下，已切换为打开源链接，请在新标签页右键选择「视频另存为」（手机端长按保存）"
-            : "因头条 CDN 限制跨域直下，已切换为打开源链接；请点击下载卡片中的「打开源链接」，在新标签页右键选择「视频另存为」（手机端长按保存）"
+            ? t("toast_manual_toutiao_opened")
+            : t("toast_manual_toutiao_click")
           : nonToutiaoManualHint,
         "info",
         6000,
@@ -624,8 +677,10 @@ export function useMediaDownload({
         deliveryTasks.delete(deliveryId);
         videoStore.updateDownload(downloadId, {
           status: "cancelled",
-          statusText: "已取消",
+          statusText: t("status_cancelled"),
+          statusMessage: createLocalizedMessage("status_cancelled"),
           error: null,
+          errorMessage: null,
           speed: 0,
           abortController: null,
         });
@@ -639,13 +694,16 @@ export function useMediaDownload({
         videoStore.updateDownload(downloadId, {
           filename: promptRes.suggestedName,
           status: "downloading",
-          statusText: "系统另存为直写中...",
+          statusText: t("status_save_picker_writing"),
+          statusMessage: createLocalizedMessage("status_save_picker_writing"),
           savePath: "save_picker",
-          savePathLabel: "保存路径：系统另存为流式直写",
+          savePathKey: "save_picker",
+          savePathLabel: formatSavePathLabel("save_picker", getLocale()),
           progressKind: "bytes",
           percent: 0,
           loaded: 0,
           total: savePickerCtx?.sources?.[0]?.size_bytes ?? 0,
+          totalIsExact: false,
         });
         try {
           const result = await streamRoutesToFileHandle({
@@ -657,9 +715,13 @@ export function useMediaDownload({
               const elapsed = Math.max(0.05, (Date.now() - startedAt) / 1000);
               videoStore.updateDownload(downloadId, {
                 status: "downloading",
-                statusText: "系统另存为直写中...",
+                statusText: t("status_save_picker_writing"),
+                statusMessage: createLocalizedMessage(
+                  "status_save_picker_writing",
+                ),
                 loaded,
                 total,
+                totalIsExact: total > 0,
                 transferred: loaded,
                 percent,
                 elapsed,
@@ -674,17 +736,21 @@ export function useMediaDownload({
           videoStore.updateDownload(downloadId, {
             filename: promptRes.suggestedName,
             status: "completed",
-            statusText: "已通过系统另存为直写保存",
+            statusText: t("status_save_picker_done"),
+            statusMessage: createLocalizedMessage("status_save_picker_done"),
             percent: 100,
             loaded: result.loaded,
             total: result.total,
+            totalIsExact: true,
             transferred: result.loaded,
             speed: 0,
             elapsed,
             averageSpeed: result.loaded / elapsed,
             abortController: null,
           });
-          showToast(`已直写保存：${promptRes.suggestedName}`);
+          showToast(
+            t("toast_save_picker_saved", { filename: promptRes.suggestedName }),
+          );
           return;
         } catch (err) {
           if (!ownsTask(downloadId, controller)) return;
@@ -695,8 +761,10 @@ export function useMediaDownload({
             deliveryTasks.delete(deliveryId);
             videoStore.updateDownload(downloadId, {
               status: "cancelled",
-              statusText: "已取消",
+              statusText: t("status_cancelled"),
+              statusMessage: createLocalizedMessage("status_cancelled"),
               error: null,
+              errorMessage: null,
               speed: 0,
               abortController: null,
             });
@@ -705,6 +773,7 @@ export function useMediaDownload({
           // Fall back cleanly to standard SW/Blob download if direct fetch is CORS-blocked.
           videoStore.updateDownload(downloadId, {
             savePath: undefined,
+            savePathKey: undefined,
             savePathLabel: undefined,
           });
         }
@@ -714,15 +783,20 @@ export function useMediaDownload({
       deliveryId,
       abortController: controller,
       status: "queued",
-      statusText: "排队中...",
+      statusText: t("status_queued"),
+      statusMessage: createLocalizedMessage("status_queued"),
       percent: 0,
       loaded: 0,
       total: 0,
+      totalIsExact: false,
       speed: 0,
       elapsed: 0,
       averageSpeed: 0,
       transferred: 0,
       error: null,
+      errorMessage: null,
+      extPhase: undefined,
+      extErrorCode: undefined,
       progressKind: "bytes",
       nativeAvailable: true,
       observation: undefined,
@@ -852,8 +926,10 @@ export function useMediaDownload({
                 ...(knownSize ? { sizeBytes: knownSize } : {}),
                 ...(context?.formatMime ? { mimeType: context.formatMime } : {}),
               },
-              savePathLabel: "保存路径：Chrome 扩展后台下载",
-              startStatusText: "流式通道不可用，已切至扩展后台下载...",
+              savePathKey: "ext_direct",
+              savePathLabel: formatSavePathLabel("ext_direct", getLocale()),
+              startStatusKey: "status_ext_sw_fallback",
+              startStatusText: t("status_ext_sw_fallback"),
               selectionKey,
               onBridgeUnavailable: () => {
                 bridgeUnavailable = true;
@@ -865,6 +941,7 @@ export function useMediaDownload({
               if (ownsTask(downloadId, controller)) {
                 videoStore.updateDownload(downloadId, {
                   savePath: undefined,
+                  savePathKey: undefined,
                   savePathLabel: undefined,
                 });
               }
@@ -910,7 +987,7 @@ export function useMediaDownload({
             },
             context.itemId,
           );
-        showToast("下载已切换到同画质可用线路，播放器与复制链接已同步", "info");
+        showToast(t("toast_route_switched"), "info");
       }
     } catch (error) {
       if (!ownsTask(downloadId, controller)) return;
@@ -921,23 +998,33 @@ export function useMediaDownload({
         videoStore.updateDownload(downloadId, {
           observation: "unknown",
           speed: 0,
-          statusText: "下载状态待确认",
+          statusText: t("status_state_pending"),
+          statusMessage: createLocalizedMessage("status_state_pending"),
           error: error.message,
+          errorMessage: null,
         });
         return;
       }
       const cancelled =
         controller.signal.aborted ||
         (error instanceof Error && error.name === "AbortError");
+      const rawErr =
+        error instanceof Error && error.message ? error.message : "";
       videoStore.updateDownload(downloadId, {
         status: cancelled ? "cancelled" : "failed",
-        statusText: cancelled ? "已取消" : "下载失败",
+        statusText: cancelled ? t("status_cancelled") : t("status_failed"),
+        statusMessage: createLocalizedMessage(
+          cancelled ? "status_cancelled" : "status_failed",
+        ),
         speed: 0,
         error: cancelled
           ? (cancellationReason ?? null)
-          : error instanceof Error
-            ? error.message
-            : "下载失败",
+          : rawErr || t("status_failed"),
+        errorMessage: cancelled
+          ? null
+          : rawErr
+            ? null
+            : createLocalizedMessage("status_failed"),
       });
     } finally {
       if (!handedOffToExtension && ownsTask(downloadId, controller))
@@ -957,7 +1044,9 @@ export function useMediaDownload({
     controller?: AbortController;
     filename: string;
     payload: WebExtEnqueuePayload;
+    savePathKey?: SavePathKey;
     savePathLabel: string;
+    startStatusKey?: DownloadMessageKey;
     startStatusText: string;
     selectionKey: string;
     autoRefreshUsed?: boolean;
@@ -970,7 +1059,9 @@ export function useMediaDownload({
       retryId,
       filename,
       payload,
+      savePathKey,
       savePathLabel,
+      startStatusKey,
       startStatusText,
       selectionKey,
     } = params;
@@ -984,22 +1075,34 @@ export function useMediaDownload({
       retryId ??
       videoStore.addDownload({
         filename,
-        statusText: "正在连接 Chrome 扩展...",
+        statusText: t("status_ext_connecting"),
+        statusMessage: createLocalizedMessage("status_ext_connecting"),
       });
     fileTaskSelections.set(id, selectionKey);
     const controller = params.controller ?? new AbortController();
     const startedAt = Date.now();
+    const initialTotalIsExact =
+      payload.kind === "dash_mux"
+        ? Boolean(payload.dashMux.videoSize && payload.dashMux.audioSize)
+        : payload.kind === "youtube_mux"
+          ? Boolean(payload.youtubeMux.videoSize && payload.youtubeMux.audioSize)
+          : false;
     videoStore.updateDownload(id, {
       filename,
       ...(payload.kind === "youtube_direct" ? { url: payload.url } : {}),
       abortController: controller,
       status: "preparing",
-      statusText: "正在连接 Chrome 扩展...",
+      statusText: t("status_ext_connecting"),
+      statusMessage: createLocalizedMessage("status_ext_connecting"),
       savePath: "extension",
+      savePathKey,
       savePathLabel,
       extTaskId: undefined,
+      extPhase: "queued",
+      extErrorCode: undefined,
       canOpenFolder: false,
       error: null,
+      errorMessage: null,
       nativeAvailable: false,
       refreshAvailable: snapshot
         ? refreshable(snapshot)
@@ -1007,6 +1110,7 @@ export function useMediaDownload({
       filenameWarning: null,
       loaded: 0,
       total: payload.sizeBytes ?? 0,
+      totalIsExact: initialTotalIsExact,
       transferred: 0,
       progressKind: "bytes",
       elapsed: 0,
@@ -1070,11 +1174,21 @@ export function useMediaDownload({
               filterWhitelistedExtensionRoutes(payloadRoutes, apiContext)
                 .length > 0
             ) {
-              const upgradeMsg = `扩展版本过旧，请升级至最新版 v${LATEST_EXTENSION_VERSION} 后重试`;
+              const upgradeMessage = createLocalizedMessage(
+                "toast_ext_upgrade_required",
+                { version: LATEST_EXTENSION_VERSION },
+              );
+              const upgradeMsg = t("toast_ext_upgrade_required", {
+                version: LATEST_EXTENSION_VERSION,
+              });
               videoStore.updateDownload(id, {
                 status: "failed",
-                statusText: "扩展版本过旧，请升级",
+                statusText: t("status_ext_outdated"),
+                statusMessage: createLocalizedMessage("status_ext_outdated"),
+                extPhase: "failed",
+                extErrorCode: enq.code,
                 error: upgradeMsg,
+                errorMessage: upgradeMessage,
                 speed: 0,
                 abortController: null,
               });
@@ -1083,11 +1197,20 @@ export function useMediaDownload({
               return false;
             }
           }
-          const errMsg = enq.error || "连接 Chrome 扩展失败，请确认扩展已启用";
+          const rawEnqErr = enq.error || "";
+          const errMsg = rawEnqErr
+            ? localizeDownloadError(rawEnqErr, undefined, getLocale(), enq.code)
+            : t("err_ext_connect_failed");
           videoStore.updateDownload(id, {
             status: "failed",
-            statusText: "扩展下载失败",
+            statusText: t("status_ext_failed"),
+            statusMessage: createLocalizedMessage("status_ext_failed"),
+            extPhase: "failed",
+            extErrorCode: enq.code,
             error: errMsg,
+            errorMessage: rawEnqErr
+              ? null
+              : createLocalizedMessage("err_ext_connect_failed"),
             speed: 0,
             abortController: null,
           });
@@ -1112,9 +1235,13 @@ export function useMediaDownload({
 
         videoStore.updateDownload(id, {
           extTaskId,
+          extPhase: "downloading",
           canOpenFolder: false,
           status: "downloading",
           statusText: startStatusText,
+          statusMessage: startStatusKey
+            ? createLocalizedMessage(startStatusKey)
+            : null,
           percent: 0,
         });
 
@@ -1139,12 +1266,25 @@ export function useMediaDownload({
               if (!statusResp.ok) {
                 consecutiveErrors++;
                 if (consecutiveErrors >= 5) {
-                  const errMsg =
-                    statusResp.error || "与 Chrome 扩展通信中断，请检查扩展下载队列";
+                  const rawPollErr = statusResp.error || "";
+                  const errMsg = rawPollErr
+                    ? localizeDownloadError(
+                        rawPollErr,
+                        undefined,
+                        getLocale(),
+                        statusResp.code,
+                      )
+                    : t("err_ext_comm_lost");
                   videoStore.updateDownload(id, {
                     status: "failed",
-                    statusText: "扩展下载失败",
+                    statusText: t("status_ext_failed"),
+                    statusMessage: createLocalizedMessage("status_ext_failed"),
+                    extPhase: "failed",
+                    extErrorCode: statusResp.code,
                     error: errMsg,
+                    errorMessage: rawPollErr
+                      ? null
+                      : createLocalizedMessage("err_ext_comm_lost"),
                     speed: 0,
                     abortController: null,
                   });
@@ -1163,13 +1303,17 @@ export function useMediaDownload({
                 videoStore.updateDownload(id, {
                   filename: displayName,
                   extTaskId: activeExtTaskId,
+                  extPhase: "completed",
+                  extErrorCode: undefined,
                   canOpenFolder: st.canOpenFolder === true,
                   status: "completed",
-                  statusText: "已通过扩展保存",
+                  statusText: t("status_ext_completed"),
+                  statusMessage: createLocalizedMessage("status_ext_completed"),
                   ...(st.filenameWarning ? { filenameWarning: st.filenameWarning } : {}),
                   percent: 100,
                   loaded: st.loadedBytes || st.totalBytes,
                   total: st.totalBytes || st.loadedBytes,
+                  totalIsExact: true,
                   transferred: st.loadedBytes || st.totalBytes,
                   speed: 0,
                   elapsed,
@@ -1179,7 +1323,7 @@ export function useMediaDownload({
                       : 0,
                   abortController: null,
                 });
-                showToast(`已通过 Chrome 扩展保存：${displayName}`);
+                showToast(t("toast_ext_saved", { filename: displayName }));
                 return;
               }
 
@@ -1193,8 +1337,14 @@ export function useMediaDownload({
                   videoStore.updateDownload(id, {
                     filename: displayName,
                     status: "preparing",
-                    statusText: "签名链接已过期，正在自动刷新链接...",
+                    statusText: t("status_expired_auto_refresh"),
+                    statusMessage: createLocalizedMessage(
+                      "status_expired_auto_refresh",
+                    ),
+                    extPhase: "queued",
+                    extErrorCode: st.errorCode,
                     error: null,
+                    errorMessage: null,
                     speed: 0,
                     elapsed,
                     refreshAvailable: true,
@@ -1205,13 +1355,27 @@ export function useMediaDownload({
                   });
                   return;
                 }
-                const errMsg = st.error || "Chrome 扩展下载失败";
+                const rawExtErr = st.error || "";
+                const errMsg = rawExtErr
+                  ? localizeDownloadError(
+                      rawExtErr,
+                      undefined,
+                      getLocale(),
+                      st.errorCode,
+                    )
+                  : t("err_ext_download_failed");
                 videoStore.updateDownload(id, {
                   filename: displayName,
                   canOpenFolder: false,
                   status: "failed",
-                  statusText: "扩展下载失败",
+                  statusText: t("status_ext_failed"),
+                  statusMessage: createLocalizedMessage("status_ext_failed"),
+                  extPhase: "failed",
+                  extErrorCode: st.errorCode,
                   error: errMsg,
+                  errorMessage: rawExtErr
+                    ? null
+                    : createLocalizedMessage("err_ext_download_failed"),
                   speed: 0,
                   elapsed,
                   abortController: null,
@@ -1228,8 +1392,11 @@ export function useMediaDownload({
                   filename: displayName,
                   canOpenFolder: false,
                   status: "cancelled",
-                  statusText: "已取消",
+                  statusText: t("status_cancelled"),
+                  statusMessage: createLocalizedMessage("status_cancelled"),
+                  extPhase: "cancelled",
                   error: null,
+                  errorMessage: null,
                   speed: 0,
                   elapsed,
                   abortController: null,
@@ -1237,13 +1404,26 @@ export function useMediaDownload({
                 return;
               }
 
+              const effectiveTotal = st.totalBytes || payload.sizeBytes || 0;
+              const effectiveTotalIsExact =
+                typeof st.totalIsExact === "boolean"
+                  ? st.totalIsExact
+                  : st.totalBytes > 0
+                    ? undefined
+                    : false;
               videoStore.updateDownload(id, {
                 filename: displayName,
                 status: st.phase === "queued" ? "queued" : "downloading",
-                statusText: st.statusText || extensionPhaseStatusText(st.phase),
+                extPhase: st.phase,
+                statusText:
+                  st.statusText || extensionPhaseStatusText(st.phase, getLocale()),
+                statusMessage: st.statusText
+                  ? null
+                  : createLocalizedMessage(extensionPhaseMessageKey(st.phase)),
                 percent: Math.max(0, Math.min(99, Math.round(st.progress || 0))),
                 loaded: st.loadedBytes || 0,
-                total: st.totalBytes || payload.sizeBytes || 0,
+                total: effectiveTotal,
+                totalIsExact: effectiveTotalIsExact,
                 transferred: st.loadedBytes || 0,
                 speed: st.speedBytesPerSec || 0,
                 elapsed,
@@ -1256,19 +1436,31 @@ export function useMediaDownload({
             const cancelled =
               controller.signal.aborted ||
               (error instanceof Error && error.name === "AbortError");
+            const rawErr =
+              error instanceof Error && error.message ? error.message : "";
+            const errMsg = rawErr
+              ? localizeDownloadError(rawErr, undefined, getLocale())
+              : t("status_ext_failed");
             videoStore.updateDownload(id, {
               status: cancelled ? "cancelled" : "failed",
-              statusText: cancelled ? "已取消" : "扩展下载失败",
-              error: cancelled
+              statusText: cancelled
+                ? t("status_cancelled")
+                : t("status_ext_failed"),
+              statusMessage: createLocalizedMessage(
+                cancelled ? "status_cancelled" : "status_ext_failed",
+              ),
+              extPhase: cancelled ? "cancelled" : "failed",
+              error: cancelled ? null : errMsg,
+              errorMessage: cancelled
                 ? null
-                : error instanceof Error
-                  ? error.message
-                  : "扩展下载失败",
+                : rawErr
+                  ? null
+                  : createLocalizedMessage("status_ext_failed"),
               speed: 0,
               abortController: null,
             });
-            if (!cancelled && error instanceof Error && error.message) {
-              showToast(error.message, "error", 5000);
+            if (!cancelled && rawErr) {
+              showToast(errMsg, "error", 5000);
             }
           } finally {
             if (activeCancelListener) {
@@ -1282,19 +1474,31 @@ export function useMediaDownload({
         const cancelled =
           controller.signal.aborted ||
           (error instanceof Error && error.name === "AbortError");
+        const rawErr =
+          error instanceof Error && error.message ? error.message : "";
+        const errMsg = rawErr
+          ? localizeDownloadError(rawErr, undefined, getLocale())
+          : t("status_ext_failed");
         videoStore.updateDownload(id, {
           status: cancelled ? "cancelled" : "failed",
-          statusText: cancelled ? "已取消" : "扩展下载失败",
-          error: cancelled
+          statusText: cancelled
+            ? t("status_cancelled")
+            : t("status_ext_failed"),
+          statusMessage: createLocalizedMessage(
+            cancelled ? "status_cancelled" : "status_ext_failed",
+          ),
+          extPhase: cancelled ? "cancelled" : "failed",
+          error: cancelled ? null : errMsg,
+          errorMessage: cancelled
             ? null
-            : error instanceof Error
-              ? error.message
-              : "扩展下载失败",
+            : rawErr
+              ? null
+              : createLocalizedMessage("status_ext_failed"),
           speed: 0,
           abortController: null,
         });
-        if (!cancelled && error instanceof Error && error.message) {
-          showToast(error.message, "error", 5000);
+        if (!cancelled && rawErr) {
+          showToast(errMsg, "error", 5000);
         }
         return false;
       } finally {
@@ -1309,7 +1513,9 @@ export function useMediaDownload({
   function buildExtensionBridgeSpec(snapshot: ItemSnapshot): {
     filename: string;
     payload: WebExtEnqueuePayload;
+    savePathKey: SavePathKey;
     savePathLabel: string;
+    startStatusKey: DownloadMessageKey;
     startStatusText: string;
     selectionKey: string;
   } | null {
@@ -1357,8 +1563,10 @@ export function useMediaDownload({
           ...(exactTotal > 0 ? { sizeBytes: exactTotal } : {}),
           mimeType: "video/mp4",
         },
-        savePathLabel: "保存路径：Chrome 扩展后台无损合流",
-        startStatusText: "扩展已接管，正在无损合流...",
+        savePathKey: "ext_mux",
+        savePathLabel: formatSavePathLabel("ext_mux", getLocale()),
+        startStatusKey: "status_ext_mux_taken_over",
+        startStatusText: t("status_ext_mux_taken_over"),
         selectionKey: JSON.stringify([
           snapshot.version,
           snapshot.item.id,
@@ -1400,8 +1608,10 @@ export function useMediaDownload({
             ...(sizeBytes ? { sizeBytes } : {}),
             mimeType: "audio/mp4",
           },
-          savePathLabel: "保存路径：Chrome 扩展后台下载",
-          startStatusText: "扩展后台保存原声中...",
+          savePathKey: "ext_direct",
+          savePathLabel: formatSavePathLabel("ext_direct", getLocale()),
+          startStatusKey: "status_ext_bg_audio",
+          startStatusText: t("status_ext_bg_audio"),
           selectionKey: JSON.stringify([
             snapshot.version,
             snapshot.item.id,
@@ -1443,21 +1653,26 @@ export function useMediaDownload({
       retryId ??
       videoStore.addDownload({
         filename: initialSpec.filename,
-        statusText: "正在刷新链接...",
+        statusText: t("status_refreshing_link"),
+        statusMessage: createLocalizedMessage("status_refreshing_link"),
       });
     fileTaskSelections.set(id, initialSpec.selectionKey);
     const controller = new AbortController();
     const canRefresh = refreshable(snapshot);
+    const refreshStatusKey: DownloadMessageKey = options?.autoRefreshUsed
+      ? "status_expired_auto_refresh"
+      : "status_refreshing_link";
     videoStore.updateDownload(id, {
       filename: initialSpec.filename,
       abortController: controller,
       status: "preparing",
-      statusText: options?.autoRefreshUsed
-        ? "签名链接已过期，正在自动刷新链接..."
-        : "正在刷新链接...",
+      statusText: t(refreshStatusKey),
+      statusMessage: createLocalizedMessage(refreshStatusKey),
       savePath: "extension",
+      savePathKey: initialSpec.savePathKey,
       savePathLabel: initialSpec.savePathLabel,
       error: null,
+      errorMessage: null,
       nativeAvailable: false,
       refreshAvailable: canRefresh,
       speed: 0,
@@ -1470,16 +1685,21 @@ export function useMediaDownload({
     return (async () => {
       try {
         if (!canRefresh) {
-          throw new Error("原任务缺少可核对的刷新入口，请重新解析并选择");
+          throw new Error(t("err_refresh_missing_entry"));
         }
         const freshItem = await refreshSnapshotItem(
           snapshot,
           controller.signal,
-          (sec) =>
-            ownsTask(id, controller) &&
+          (sec) => {
+            if (!ownsTask(id, controller)) return;
+            const waitMsg = createLocalizedMessage("status_rate_limit_wait", {
+              sec,
+            });
             videoStore.updateDownload(id, {
-              statusText: `请求受限，等待 ${sec} 秒后重试...`,
-            }),
+              statusText: t(waitMsg.key, waitMsg.params),
+              statusMessage: waitMsg,
+            });
+          },
         );
         if (!ownsTask(id, controller)) return false;
         const freshSnapshot: ItemSnapshot = Object.freeze({
@@ -1488,7 +1708,7 @@ export function useMediaDownload({
         });
         const freshSpec = buildExtensionBridgeSpec(freshSnapshot);
         if (!freshSpec) {
-          throw new Error("刷新后原版本不再可用于扩展下载，请重新解析并选择");
+          throw new Error(t("err_refresh_not_ext_eligible"));
         }
         videoRetries.set(id, (forceRefresh = false) =>
           enqueueItem(freshSnapshot, id, forceRefresh, options),
@@ -1506,14 +1726,25 @@ export function useMediaDownload({
         const cancelled =
           controller.signal.aborted ||
           (error instanceof Error && error.name === "AbortError");
-        const errMsg =
-          error instanceof Error && error.message
-            ? error.message
-            : "刷新链接失败";
+        const rawErr =
+          error instanceof Error && error.message ? error.message : "";
+        const errMsg = rawErr
+          ? localizeDownloadError(rawErr, undefined, getLocale())
+          : t("err_refresh_failed");
         videoStore.updateDownload(id, {
           status: cancelled ? "cancelled" : "failed",
-          statusText: cancelled ? "已取消" : "扩展下载失败",
+          statusText: cancelled
+            ? t("status_cancelled")
+            : t("status_ext_failed"),
+          statusMessage: createLocalizedMessage(
+            cancelled ? "status_cancelled" : "status_ext_failed",
+          ),
           error: cancelled ? null : errMsg,
+          errorMessage: cancelled
+            ? null
+            : rawErr
+              ? null
+              : createLocalizedMessage("err_refresh_failed"),
           abortController: null,
           speed: 0,
           refreshAvailable: canRefresh,
@@ -1564,7 +1795,8 @@ export function useMediaDownload({
       retryId ??
       videoStore.addDownload({
         filename: filenameFor(snapshot, placeholderExt),
-        statusText: "准备下载...",
+        statusText: t("status_preparing"),
+        statusMessage: createLocalizedMessage("status_preparing"),
       });
     if (selected) fileTaskSelections.set(id, selected);
     const controller = new AbortController();
@@ -1572,11 +1804,16 @@ export function useMediaDownload({
     videoStore.updateDownload(id, {
       abortController: controller,
       status: "preparing",
-      statusText: "准备下载...",
+      statusText: t("status_preparing"),
+      statusMessage: createLocalizedMessage("status_preparing"),
       error: null,
+      errorMessage: null,
+      extPhase: undefined,
+      extErrorCode: undefined,
       nativeAvailable: false,
       loaded: 0,
       total: 0,
+      totalIsExact: false,
       transferred: 0,
       progressKind: undefined,
       elapsed: 0,
@@ -1603,11 +1840,16 @@ export function useMediaDownload({
           snapshot,
           controller.signal,
           refresh,
-          (sec) =>
-            ownsTask(id, controller) &&
+          (sec) => {
+            if (!ownsTask(id, controller)) return;
+            const waitMsg = createLocalizedMessage("status_rate_limit_wait", {
+              sec,
+            });
             videoStore.updateDownload(id, {
-              statusText: `请求受限，等待 ${sec} 秒后重试...`,
-            }),
+              statusText: t(waitMsg.key, waitMsg.params),
+              statusMessage: waitMsg,
+            });
+          },
           (media) => {
             refreshedMedia = media;
           },
@@ -1637,7 +1879,7 @@ export function useMediaDownload({
             item.id,
           );
           if (!splitMux && options?.requireSplitMux) {
-            throw new Error("重新解析后未找到可用音频轨，无法无损合流");
+            throw new Error(t("err_split_mux_no_audio"));
           }
           if (splitMux) {
             const bridge = await loadExtensionBridge();
@@ -1705,8 +1947,10 @@ export function useMediaDownload({
                   ...(exactTotal > 0 ? { sizeBytes: exactTotal } : {}),
                   mimeType: "video/mp4",
                 },
-                savePathLabel: "保存路径：Chrome 扩展后台无损合流",
-                startStatusText: "扩展已接管，正在无损合流...",
+                savePathKey: "ext_mux",
+                savePathLabel: formatSavePathLabel("ext_mux", getLocale()),
+                startStatusKey: "status_ext_mux_taken_over",
+                startStatusText: t("status_ext_mux_taken_over"),
                 selectionKey: splitSelectionKey,
                 autoRefreshUsed: Boolean(refresh || options?.autoRefreshUsed),
                 enqueueOptions: splitOptions,
@@ -1721,6 +1965,7 @@ export function useMediaDownload({
               if (!ownsTask(id, controller)) return false;
               videoStore.updateDownload(id, {
                 savePath: undefined,
+                savePathKey: undefined,
                 savePathLabel: undefined,
               });
             }
@@ -1755,11 +2000,7 @@ export function useMediaDownload({
             videoRetries.delete(id);
             fileTaskSelections.delete(id);
             sourceContexts.delete(id);
-            showToast(
-              "该视频源受防盗链保护，请安装或启用最新版 DokiTool Chrome 扩展以零中转直下",
-              "warning",
-              6000,
-            );
+            showToast(t("toast_ext_protected_source"), "warning", 6000);
             onRequireExtension?.();
             return false;
           };
@@ -1838,12 +2079,23 @@ export function useMediaDownload({
                   ...(knownSize ? { sizeBytes: knownSize } : {}),
                   ...(formatMime ? { mimeType: formatMime } : {}),
                 },
-                savePathLabel: traits.preferExtensionDirectAcceleration
-                  ? "保存路径：Chrome 扩展后台加速下载"
-                  : "保存路径：Chrome 扩展后台下载",
-                startStatusText: traits.preferExtensionDirectAcceleration
-                  ? "扩展 4 路并发高速下载中..."
-                  : "扩展后台保存中...",
+                savePathKey: traits.preferExtensionDirectAcceleration
+                  ? "ext_accel"
+                  : "ext_direct",
+                savePathLabel: formatSavePathLabel(
+                  traits.preferExtensionDirectAcceleration
+                    ? "ext_accel"
+                    : "ext_direct",
+                  getLocale(),
+                ),
+                startStatusKey: traits.preferExtensionDirectAcceleration
+                  ? "status_ext_accel_4"
+                  : "status_ext_bg_saving",
+                startStatusText: t(
+                  traits.preferExtensionDirectAcceleration
+                    ? "status_ext_accel_4"
+                    : "status_ext_bg_saving",
+                ),
                 selectionKey,
                 autoRefreshUsed: Boolean(refresh || options?.autoRefreshUsed),
                 enqueueOptions: options,
@@ -1861,6 +2113,7 @@ export function useMediaDownload({
               }
               videoStore.updateDownload(id, {
                 savePath: undefined,
+                savePathKey: undefined,
                 savePathLabel: undefined,
               });
             } else if (
@@ -1891,9 +2144,13 @@ export function useMediaDownload({
             snapshot.platform,
             apiContext,
             controller.signal,
-            (statusText) =>
-              ownsTask(id, controller) &&
-              videoStore.updateDownload(id, { statusText }),
+            () => {
+              if (!ownsTask(id, controller)) return;
+              videoStore.updateDownload(id, {
+                statusText: t("status_route_probing"),
+                statusMessage: createLocalizedMessage("status_route_probing"),
+              });
+            },
           );
           target = probedTarget;
           probedObservation = probedTarget.probeObservation;
@@ -1996,8 +2253,10 @@ export function useMediaDownload({
                     ...(knownSizeBytes ? { sizeBytes: knownSizeBytes } : {}),
                     ...(formatMime ? { mimeType: formatMime } : {}),
                   },
-                  savePathLabel: "保存路径：Chrome 扩展后台加速下载",
-                  startStatusText: "单流偏慢，已自动切至扩展 4 路并发加速...",
+                  savePathKey: "ext_accel",
+                  savePathLabel: formatSavePathLabel("ext_accel", getLocale()),
+                  startStatusKey: "status_ext_slow_upgrade",
+                  startStatusText: t("status_ext_slow_upgrade"),
                   selectionKey: adaptiveSelectionKey,
                   autoRefreshUsed: Boolean(refresh || options?.autoRefreshUsed),
                   enqueueOptions: options,
@@ -2013,6 +2272,7 @@ export function useMediaDownload({
                 if (!ownsTask(id, controller)) return false;
                 videoStore.updateDownload(id, {
                   savePath: undefined,
+                  savePathKey: undefined,
                   savePathLabel: undefined,
                 });
               }
@@ -2027,7 +2287,7 @@ export function useMediaDownload({
           refreshAvailable: refreshable(prepared),
         });
         if (target.kind === "pair") {
-          if (delivery.kind !== "pair") throw new Error("实况资源不完整");
+          if (delivery.kind !== "pair") throw new Error(t("err_pair_incomplete"));
           videoStore.updateDownload(id, { abortController: null });
           await archiveItems([prepared], filenameFor(snapshot, "zip"), id);
           return true;
@@ -2066,7 +2326,7 @@ export function useMediaDownload({
           void downloadFile(target.url, filename, id, controller, startedAt);
         } else {
           if (delivery.kind !== "hls" && delivery.kind !== "segments")
-            throw new Error("该版本暂不支持");
+            throw new Error(t("err_variant_unsupported"));
           const { declaredSegments } = await import("../utils/segmentDownload");
           const segments = await declaredSegments(
             delivery,
@@ -2083,14 +2343,24 @@ export function useMediaDownload({
         const cancelled =
           controller.signal.aborted ||
           (error instanceof Error && error.name === "AbortError");
+        const rawErr =
+          error instanceof Error && error.message ? error.message : "";
         videoStore.updateDownload(id, {
           status: cancelled ? "cancelled" : "failed",
-          statusText: cancelled ? "已取消" : "下载失败",
+          statusText: cancelled ? t("status_cancelled") : t("status_failed"),
+          statusMessage: createLocalizedMessage(
+            cancelled ? "status_cancelled" : "status_failed",
+          ),
           error: cancelled
             ? null
-            : error instanceof Error
-              ? error.message
-              : "下载失败",
+            : rawErr
+              ? localizeDownloadError(rawErr, undefined, getLocale())
+              : t("status_failed"),
+          errorMessage: cancelled
+            ? null
+            : rawErr
+              ? null
+              : createLocalizedMessage("status_failed"),
           abortController: null,
           speed: 0,
         });
@@ -2102,6 +2372,7 @@ export function useMediaDownload({
   const publicActions = createPublicDownloadActions({
     videoStore,
     showToast,
+    getLocale,
     selection,
     apiContext,
     snapshotItem,
@@ -2124,6 +2395,8 @@ export function useMediaDownload({
   const taskControls = createTaskControls({
     videoStore,
     showToast,
+    getLocale,
+    onRetryingFailedChange,
     loadStreaming,
     taskFor,
     pendingTaskActions,
@@ -2154,13 +2427,15 @@ export function useMediaDownload({
       const resp = await bridge.openExtensionTaskFolder(task.extTaskId);
       if (!resp.ok) {
         showToast(
-          resp.error || "无法打开下载文件夹，请在浏览器下载列表中查看",
+          resp.error
+            ? localizeDownloadError(resp.error, undefined, getLocale(), resp.code)
+            : t("toast_open_folder_failed"),
           "warning",
           4000,
         );
       }
     } catch {
-      showToast("无法打开下载文件夹，请在浏览器下载列表中查看", "warning", 4000);
+      showToast(t("toast_open_folder_failed"), "warning", 4000);
     }
   }
 

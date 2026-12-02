@@ -50,6 +50,7 @@ import {
   compareCanonicalVariantDesc,
   extractDescriptionTitleFallback,
   formatAudioLanguageBadge,
+  formatRemainingEta,
   hasMultiCollectionGroups,
   inferDirectVideoExtension,
   isTbvideoVideoItem,
@@ -107,11 +108,62 @@ export function readCachedExtensionTheme(): ExtensionThemeMode {
   return "system";
 }
 
+export const EXTENSION_THEME_SWITCHING_CLASS = "sp-theme-switching" as const;
+
+let pendingThemeSwitchRaf1: number | null = null;
+let pendingThemeSwitchRaf2: number | null = null;
+
+function resolveEffectiveExtensionTheme(
+  theme: ExtensionThemeMode,
+): "light" | "dark" {
+  if (theme === "light" || theme === "dark") {
+    return theme;
+  }
+  try {
+    if (
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-color-scheme: dark)").matches
+    ) {
+      return "dark";
+    }
+  } catch {
+    // Ignore matchMedia errors in stubbed test environments
+  }
+  return "light";
+}
+
+function readCurrentEffectiveRootTheme(
+  root: HTMLElement | null,
+): "light" | "dark" {
+  const raw = root?.dataset?.theme;
+  if (raw === "light" || raw === "dark") {
+    return raw;
+  }
+  return resolveEffectiveExtensionTheme("system");
+}
+
+function clearPendingThemeSwitchRafs(): void {
+  const cancelRaf =
+    typeof globalThis.cancelAnimationFrame === "function"
+      ? globalThis.cancelAnimationFrame.bind(globalThis)
+      : null;
+  if (pendingThemeSwitchRaf1 !== null) {
+    cancelRaf?.(pendingThemeSwitchRaf1);
+    pendingThemeSwitchRaf1 = null;
+  }
+  if (pendingThemeSwitchRaf2 !== null) {
+    cancelRaf?.(pendingThemeSwitchRaf2);
+    pendingThemeSwitchRaf2 = null;
+  }
+}
+
 export function applyExtensionTheme(
   theme: ExtensionThemeMode | unknown,
   options?: {
     persistCache?: boolean;
     rootElement?: HTMLElement | null;
+    suppressTransitions?: boolean;
   },
 ): ExtensionThemeMode {
   const normalized = normalizeExtensionThemeMode(theme);
@@ -122,11 +174,50 @@ export function applyExtensionTheme(
         ? document.documentElement
         : null;
 
+  const prevEffective = readCurrentEffectiveRootTheme(root);
+  const nextEffective = resolveEffectiveExtensionTheme(normalized);
+  const themeVisuallyChanged = prevEffective !== nextEffective;
+  const hasClassList = Boolean(
+    root?.classList &&
+      typeof root.classList.add === "function" &&
+      typeof root.classList.remove === "function",
+  );
+  const shouldSuppressTransitions =
+    options?.suppressTransitions !== false &&
+    themeVisuallyChanged &&
+    hasClassList;
+
+  if (shouldSuppressTransitions && root) {
+    clearPendingThemeSwitchRafs();
+    root.classList.add(EXTENSION_THEME_SWITCHING_CLASS);
+  }
+
   if (root && root.dataset) {
     if (normalized === "light" || normalized === "dark") {
       root.dataset.theme = normalized;
     } else {
       delete root.dataset.theme;
+    }
+  }
+
+  if (shouldSuppressTransitions && root) {
+    // Flush computed styles synchronously while transitions are suppressed so
+    // surfaces and controls snap atomically to the new theme.
+    void (root.ownerDocument?.body?.offsetHeight ?? root.offsetHeight);
+    const scheduleRaf =
+      typeof globalThis.requestAnimationFrame === "function"
+        ? globalThis.requestAnimationFrame.bind(globalThis)
+        : null;
+    if (scheduleRaf) {
+      pendingThemeSwitchRaf1 = scheduleRaf(() => {
+        pendingThemeSwitchRaf1 = null;
+        pendingThemeSwitchRaf2 = scheduleRaf(() => {
+          pendingThemeSwitchRaf2 = null;
+          root.classList.remove(EXTENSION_THEME_SWITCHING_CLASS);
+        });
+      });
+    } else {
+      root.classList.remove(EXTENSION_THEME_SWITCHING_CLASS);
     }
   }
 
@@ -150,6 +241,7 @@ export function applyCachedExtensionTheme(
   return applyExtensionTheme(cached, {
     persistCache: false,
     rootElement,
+    suppressTransitions: false,
   });
 }
 
@@ -744,10 +836,6 @@ export function formatByteProgress(loaded: number, total: number): string {
   return "";
 }
 
-const MIN_STABLE_ETA_SPEED_BPS = 1024;
-const MIN_ETA_WARMUP_BYTES = 256 * 1024;
-const MIN_ETA_WARMUP_RATIO = 0.02;
-const MAX_PLAUSIBLE_ETA_SECONDS = 24 * 3600;
 const STATUS_TEXT_PERCENT_RE = /\d+(?:\.\d+)?\s*%/;
 
 /**
@@ -783,72 +871,7 @@ export function formatTaskPercent(
   return `${rounded}%`;
 }
 
-/**
- * Computes an honest remaining-time estimate (ETA) strictly when:
- * - task is actively transferring (`status === "downloading"`),
- * - exact total byte size is known (`total > 0` and `totalIsExact !== false`),
- * - partial progress has been recorded (`0 < loaded < total`),
- * - measured transfer speed is stable & non-trivial (`>= 1 KB/s`), and
- * - resulting ETA is within a plausible bound (`<= 24h`).
- * Never fabricates an ETA when total size is unknown (`total <= 0`), only
- * estimated (`totalIsExact === false`), or during post-transfer `muxing`/`saving` phases.
- */
-export function formatRemainingEta(
-  loaded: number,
-  total: number,
-  speedBytesPerSec?: number,
-  status?: ExtensionDownloadTask["status"],
-  totalIsExact?: boolean,
-): string {
-  if (totalIsExact === false) {
-    return "";
-  }
-  if (status !== undefined && status !== "downloading") {
-    return "";
-  }
-  if (
-    !Number.isFinite(total) ||
-    total <= 0 ||
-    !Number.isFinite(loaded) ||
-    loaded <= 0 ||
-    loaded >= total
-  ) {
-    return "";
-  }
-  const warmupBytes = Math.min(
-    MIN_ETA_WARMUP_BYTES,
-    total * MIN_ETA_WARMUP_RATIO,
-  );
-  if (loaded < warmupBytes) {
-    return "";
-  }
-  if (
-    typeof speedBytesPerSec !== "number" ||
-    !Number.isFinite(speedBytesPerSec) ||
-    speedBytesPerSec < MIN_STABLE_ETA_SPEED_BPS
-  ) {
-    return "";
-  }
-  const remainingSec = (total - loaded) / speedBytesPerSec;
-  if (!Number.isFinite(remainingSec) || remainingSec <= 0 || remainingSec > MAX_PLAUSIBLE_ETA_SECONDS) {
-    return "";
-  }
-  if (remainingSec < 1) {
-    return "即将完成";
-  }
-  const totalSecs = Math.ceil(remainingSec);
-  if (totalSecs < 60) {
-    return `剩余 ${totalSecs} 秒`;
-  }
-  if (totalSecs < 3600) {
-    const mins = Math.floor(totalSecs / 60);
-    const secs = totalSecs % 60;
-    return secs > 0 ? `剩余 ${mins} 分 ${secs} 秒` : `剩余 ${mins} 分`;
-  }
-  const hours = Math.floor(totalSecs / 3600);
-  const mins = Math.floor((totalSecs % 3600) / 60);
-  return mins > 0 ? `剩余 ${hours} 小时 ${mins} 分` : `剩余 ${hours} 小时`;
-}
+export { formatRemainingEta };
 
 // ============================================================================
 // Quality Preference Memory & Variant Card Presentation

@@ -226,7 +226,10 @@ const resolveSelectedItem = async (item) => {
     videoStore.replaceItem(resolved, version);
   } catch (error) {
     if (videoStore.resultVersion === version)
-      showToast(error.message || "解析失败", "error");
+      showToast(
+        error.message || (locale.value === "en" ? "Parse failed" : "解析失败"),
+        "error",
+      );
   } finally {
     if (videoStore.resultVersion === version)
       videoStore.setResolving(item.id, false);
@@ -265,6 +268,7 @@ const ensureVideoSelection = () => {
     }));
 };
 
+const retryingFailedDownloads = ref(false);
 let downloadCtrl;
 let mediaDownloadPromise;
 const ensureMediaDownload = () => {
@@ -278,6 +282,10 @@ const ensureMediaDownload = () => {
         videoStore,
         showToast,
         selection,
+        locale,
+        onRetryingFailedChange: (v) => {
+          retryingFailedDownloads.value = v;
+        },
         onRequireExtension: openExtensionModal,
         resolveItem,
       });
@@ -312,6 +320,9 @@ const downloadLiveCover = forwardDownloadAction("downloadLiveCover");
 const downloadImage = forwardDownloadAction("downloadImage");
 const handleCancelDownload = forwardDownloadAction("handleCancelDownload");
 const handleRetryDownload = forwardDownloadAction("handleRetryDownload");
+const handleRetryFailedDownloads = forwardDownloadAction(
+  "handleRetryFailedDownloads",
+);
 const handleRefreshDownload = forwardDownloadAction("handleRefreshDownload");
 const handleQueryDownload = forwardDownloadAction("handleQueryDownload");
 const handleBrowserDownload = forwardDownloadAction("handleBrowserDownload");
@@ -361,14 +372,14 @@ watch(
 
 const copyUrl = async (url) => {
   if (!url) {
-    showToast("复制失败", "error");
+    showToast(locale.value === "en" ? "Copy failed" : "复制失败", "error");
     return;
   }
   try {
     await navigator.clipboard.writeText(String(url));
-    showToast("已复制到剪贴板");
+    showToast(locale.value === "en" ? "Copied to clipboard" : "已复制到剪贴板");
   } catch (e) {
-    showToast("复制失败", "error");
+    showToast(locale.value === "en" ? "Copy failed" : "复制失败", "error");
   }
 };
 
@@ -603,8 +614,10 @@ onUnmounted(() => {
       v-if="videoStore.downloads.length > 0"
       :downloads="videoStore.downloads"
       :locale="locale"
+      :retrying-failed="retryingFailedDownloads"
       @cancel="handleCancelDownload"
       @retry="handleRetryDownload"
+      @retry-failed="handleRetryFailedDownloads"
       @refresh="handleRefreshDownload"
       @query="handleQueryDownload"
       @handoff="handleBrowserDownload"

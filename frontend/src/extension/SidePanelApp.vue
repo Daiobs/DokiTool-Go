@@ -928,6 +928,26 @@ async function handleSubmitBatchUrls(urls: string[]) {
 }
 
 const retryingFailedBatch = ref(false);
+const cancellingAllActive = ref(false);
+
+async function handleCancelAllActiveTasks() {
+  if (cancellingAllActive.value) return;
+  cancellingAllActive.value = true;
+  try {
+    const rpc = await sendSidePanelRequest({ type: "CANCEL_ALL_ACTIVE_TASKS" });
+    if (!rpc.ok) {
+      showToast(rpc.error || "批量取消失败", "error");
+      return;
+    }
+    if (rpc.data.cancelledCount > 0) {
+      showToast(`已取消 ${rpc.data.cancelledCount} 个进行中任务`, "info");
+    } else {
+      showToast("当前没有进行中的任务", "info");
+    }
+  } finally {
+    cancellingAllActive.value = false;
+  }
+}
 
 async function handleRetryFailedBatch(taskIds: string[]) {
   const uniqueIds = Array.from(new Set(taskIds.filter(Boolean)));
@@ -1329,7 +1349,9 @@ onUnmounted(() => {
       v-model:expanded="downloadsExpanded"
       :tasks="tasks"
       :retrying-all-failed="retryingFailedBatch"
+      :cancelling-all-active="cancellingAllActive"
       @cancel-task="handleCancelTask"
+      @cancel-all-active="handleCancelAllActiveTasks"
       @retry-task="handleRetryTask"
       @retry-all-failed="handleRetryFailedBatch"
       @clear-finished="handleClearFinishedTasks"

@@ -186,6 +186,7 @@ export function redactServerBoundYouTubeMedia(
 export function buildFallbackYouTubeMedia(
   videoId: string,
   helperState: YouTubeHelperState,
+  locale = "zh-CN",
 ): UnifiedMedia {
   return {
     platform: "youtube",
@@ -206,7 +207,9 @@ export function buildFallbackYouTubeMedia(
               : "HELPER_REQUIRED",
           message:
             helperState.message ||
-            "安装 DokiTool Chrome 官方扩展即可本地解析并无损下载 YouTube",
+            (locale === "en"
+              ? "Install the official DokiTool Chrome extension to parse and download YouTube losslessly."
+              : "安装 DokiTool Chrome 官方扩展即可本地解析并无损下载 YouTube"),
         },
       },
     ],
@@ -330,7 +333,10 @@ export async function runYouTubeHelperParse(ctx: {
 
     if (!resp.ok && resp.code === "LOGIN_REQUIRED") {
       const loginMsg =
-        resp.error || "当前网络出口被 YouTube 要求验证，请更换节点后重试";
+        resp.error ||
+        (ctx.locale === "en"
+          ? "YouTube requires verification on your current network — switch nodes and retry."
+          : "当前网络出口被 YouTube 要求验证，请更换节点后重试");
       const helperState: YouTubeHelperState = {
         status: "login_required",
         provider: "extension",
@@ -339,7 +345,7 @@ export async function runYouTubeHelperParse(ctx: {
         min_version: MIN_EXTENSION_YOUTUBE_VERSION,
         message: loginMsg,
       };
-      ctx.setResult(buildFallbackYouTubeMedia(videoId, helperState));
+      ctx.setResult(buildFallbackYouTubeMedia(videoId, helperState, ctx.locale));
       ctx.setError(helperState.message!, 5000);
       return;
     }
@@ -431,7 +437,7 @@ export async function runYouTubeHelperParse(ctx: {
           : "当前未检测到 DokiTool Chrome 官方扩展，请先安装并启用扩展后重试",
       };
   if (isCurrent()) {
-    ctx.setResult(buildFallbackYouTubeMedia(videoId, helperState));
+    ctx.setResult(buildFallbackYouTubeMedia(videoId, helperState, ctx.locale));
   }
 }
 

@@ -287,9 +287,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_mcp.add_argument("--timeout", type=float, default=60.0, help="HTTP timeout in seconds (default: 60)")
     p_mcp.add_argument("--no-proxy", action="store_true", help="Bypass HTTP_PROXY/HTTPS_PROXY and enforce direct IP-pinned connections")
-    p_mcp.add_argument("--allow-write", action="store_true", help="Explicit opt-in to expose dokitool_download_media")
+    p_mcp.add_argument("--allow-write", action="store_true", help="Explicit opt-in to expose dokitool_download_media and dokitool_build_bundle")
     p_mcp.add_argument("--output-dir", type=Path, help="Jailed output root for opt-in writes (requires --allow-write)")
-    p_mcp.add_argument("--allow-ffmpeg", action="store_true", help="Explicit opt-in to allow ffmpeg muxing in MCP downloads")
+    p_mcp.add_argument("--allow-ffmpeg", action="store_true", help="Explicit opt-in to allow local ffmpeg/ffprobe muxing, keyframes, and ASR WAV in MCP write tools")
     p_mcp.add_argument(
         "--allow-anonymous",
         action="store_true",

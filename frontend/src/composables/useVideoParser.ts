@@ -12,6 +12,7 @@ import type {
   ToastType,
   UnifiedMedia,
 } from "../types/media";
+import { formatDownloadText } from "../utils/downloadI18n";
 
 export class HttpStatusError extends Error {
   status: number;
@@ -92,27 +93,36 @@ export async function fetchJSON(
   url: string,
   signal?: AbortSignal,
   init?: RequestInit,
+  locale?: string,
 ): Promise<unknown> {
   const controller = new AbortController();
   const abort = () => controller.abort(signal?.reason);
   if (signal?.aborted) abort();
   else signal?.addEventListener("abort", abort, { once: true });
   const timeout = setTimeout(
-    () => controller.abort(new Error("解析请求超时，请重试")),
+    () =>
+      controller.abort(
+        new Error(formatDownloadText("err_parse_timeout", locale)),
+      ),
     75000,
   );
   try {
     const response = await fetch(url, { ...init, signal: controller.signal });
     const payload = await response.json().catch(() => {
       throw new HttpStatusError(
-        `接口返回无效数据（HTTP ${response.status}）`,
+        formatDownloadText("err_parse_invalid_json", locale, {
+          status: response.status,
+        }),
         response.status,
         parseRetryAfterSeconds(response),
       );
     });
     if (!response.ok)
       throw new HttpStatusError(
-        (payload as any)?.error?.message || `解析失败（HTTP ${response.status}）`,
+        (payload as any)?.error?.message ||
+          formatDownloadText("err_parse_http_failed", locale, {
+            status: response.status,
+          }),
         response.status,
         parseRetryAfterSeconds(response, payload),
         (payload as any)?.error?.code || (payload as any)?.code,
@@ -124,9 +134,9 @@ export async function fetchJSON(
   }
 }
 
-export function resolveApiUrl(raw: string): string {
+export function resolveApiUrl(raw: string, locale?: string): string {
   if (!raw.startsWith("/api/resolve?") || /[\\\s#]/.test(raw))
-    throw new Error("条目解析地址无效");
+    throw new Error(formatDownloadText("err_resolve_url_invalid", locale));
   return (
     apiConfig.baseUrl +
     raw +
@@ -136,14 +146,14 @@ export function resolveApiUrl(raw: string): string {
   );
 }
 
-export function resolveRefreshApiUrl(raw: string): string {
+export function resolveRefreshApiUrl(raw: string, locale?: string): string {
   if (
     typeof raw !== "string" ||
     (!raw.startsWith("/api/resolve?") && !raw.startsWith("/api/parse?")) ||
     /[\\\s#]/.test(raw) ||
     raw.includes("..")
   ) {
-    throw new Error("条目刷新地址无效");
+    throw new Error(formatDownloadText("err_refresh_url_invalid", locale));
   }
   const queryPart = raw.slice(raw.indexOf("?") + 1);
   return (
@@ -258,6 +268,8 @@ export function useVideoParser(options: {
         : fetchJSON(
             `${apiConfig.parseUrl}?schema_version=1.0&platform=${encodeURIComponent(currentPlatform.value)}&url=${encodeURIComponent(url)}`,
             signal,
+            undefined,
+            options.locale.value,
           );
     const [
       payload,
@@ -368,7 +380,10 @@ export function useVideoParser(options: {
         throw new Error();
     } catch {
       invalidate();
-      parseError.value = "请输入有效分享链接";
+      parseError.value = formatDownloadText(
+        "err_parse_invalid_url",
+        options.locale.value,
+      );
       parseErrorCode.value = "INVALID_INPUT";
       parseErrorStatus.value = 400;
       return;
@@ -428,7 +443,10 @@ export function useVideoParser(options: {
       }
     } catch (error) {
       if (run !== generation || controller.signal.aborted) return;
-      const rawMsg = error instanceof Error ? error.message : "解析失败";
+      const rawMsg =
+        error instanceof Error
+          ? error.message
+          : formatDownloadText("err_parse_failed", options.locale.value);
       const errRec = error as
         | (Error & {
             code?: string;
@@ -483,7 +501,7 @@ export function useVideoParser(options: {
   async function resolveItem(
     item: MediaItem,
     signal?: AbortSignal,
-    options?: {
+    resolveOptions?: {
       onRateLimitWait?: (seconds: number) => void;
       refreshUrl?: string;
       attachmentId?: string;
@@ -493,41 +511,49 @@ export function useVideoParser(options: {
     if (item.state === "unavailable") throw new Error(item.error.message);
     const rawResolveUrl = item.resolve_url?.trim() || "";
     const rawRefreshUrl = !rawResolveUrl
-      ? options?.refreshUrl?.trim() || ""
+      ? resolveOptions?.refreshUrl?.trim() || ""
       : "";
     if (!rawResolveUrl && !rawRefreshUrl) {
       const { readyItem } = await import("../utils/mediaContract");
       if (readyItem(item)) return item;
-      throw new Error("条目缺少解析入口");
+      throw new Error(
+        formatDownloadText("err_resolve_missing_entry", options.locale.value),
+      );
     }
     const startVersion = videoStore.resultVersion;
     const url = rawResolveUrl
-      ? resolveApiUrl(rawResolveUrl)
-      : resolveRefreshApiUrl(rawRefreshUrl);
+      ? resolveApiUrl(rawResolveUrl, options.locale.value)
+      : resolveRefreshApiUrl(rawRefreshUrl, options.locale.value);
     const [
       rawPayload,
       { validateMediaEnvelope, extractEnvelopeWarnings },
       { withTbvideoItems },
     ] = await Promise.all([
       withRateLimitRetry(
-        () => fetchJSON(url, signal),
+        () => fetchJSON(url, signal, undefined, options.locale.value),
         signal,
-        options?.onRateLimitWait,
+        resolveOptions?.onRateLimitWait,
       ),
       import("../utils/mediaContract"),
       import("../services/tbvideo"),
     ]);
     const data = withTbvideoItems(validateMediaEnvelope(rawPayload));
-    options?.onRefreshedMedia?.(data);
+    resolveOptions?.onRefreshedMedia?.(data);
     const resolvedWarnings = extractEnvelopeWarnings(rawPayload, data);
     if (resolvedWarnings.length) {
       videoStore.mergeWarnings?.(resolvedWarnings, startVersion);
     }
-    if (options?.attachmentId) {
+    if (resolveOptions?.attachmentId) {
       const matchedAtt = data.attachments?.find(
-        (candidate) => candidate.id === options.attachmentId,
+        (candidate) => candidate.id === resolveOptions.attachmentId,
       );
-      if (!matchedAtt) throw new Error("解析响应缺少原伴随音轨，请重新解析并选择");
+      if (!matchedAtt)
+        throw new Error(
+          formatDownloadText(
+            "err_resolve_missing_attachment",
+            options.locale.value,
+          ),
+        );
       return {
         id: item.id,
         type: matchedAtt.resource.role === "image" ? "image" : "audio",
@@ -551,7 +577,10 @@ export function useVideoParser(options: {
       data.items[0].type === item.type
         ? { ...data.items[0], id: item.id }
         : undefined);
-    if (!resolved) throw new Error("解析响应缺少所请求条目");
+    if (!resolved)
+      throw new Error(
+        formatDownloadText("err_resolve_missing_item", options.locale.value),
+      );
     return resolved;
   }
   return {
