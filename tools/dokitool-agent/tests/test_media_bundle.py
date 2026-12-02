@@ -63,6 +63,8 @@ class _FakeFetcher:
     def download_to_file(self, url: str, dest_part_path: Path, output_dir: Path, *, max_bytes=None, headers=None, **kwargs):
         self.calls.append(("DOWNLOAD", url))
         status, hdrs, body = self._lookup(url)
+        if status >= 400:
+            raise security.HTTPStatusError(status, url, hdrs, body)
         dest_part_path.write_bytes(body)
         return len(body), hdrs, url
 
@@ -634,6 +636,214 @@ class MediaBundleUnitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             rc = media_bundle.main(["https://www.douyin.com/video/1", "--output-dir", td, "--no-proxy"])
             self.assertEqual(rc, 1)
+
+    def test_keyframe_and_asr_reject_preplanted_symlinks_without_writing_outside_jail(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside_target = root / "outside_secret.txt"
+            outside_target.write_bytes(b"ORIGINAL_OUTSIDE_CONTENT")
+            dummy_vid = root / "dummy.mp4"
+            dummy_vid.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+            kf_dir = root / "keyframes"
+            kf_dir.mkdir()
+            (kf_dir / "kf_001_0ms.jpg").symlink_to(outside_target)
+
+            with self.assertRaises(security.SecurityError):
+                media_bundle.extract_stratified_scene_keyframes(
+                    dummy_vid,
+                    kf_dir,
+                    allow_ffmpeg=True,
+                    ffmpeg_bin="/usr/bin/ffmpeg",
+                    subprocess_runner=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("ffmpeg must not run")),
+                )
+            self.assertEqual(outside_target.read_bytes(), b"ORIGINAL_OUTSIDE_CONTENT")
+
+            # Direct ASR symlink attack check
+            asr_symlink = root / "audio_asr_16k.wav"
+            asr_symlink.symlink_to(outside_target)
+            with self.assertRaises(security.SecurityError):
+                media_bundle.export_asr_ready_audio(
+                    dummy_vid,
+                    asr_symlink,
+                    allow_ffmpeg=True,
+                    ffmpeg_bin="/usr/bin/ffmpeg",
+                    ffprobe_bin=None,
+                    subprocess_runner=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("ffmpeg must not run")),
+                )
+            self.assertEqual(outside_target.read_bytes(), b"ORIGINAL_OUTSIDE_CONTENT")
+
+    def test_overwrite_replaces_atomically_cleans_stale_artifacts_and_preserves_existing_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_jpg_v1 = b"\xff\xd8\xff\xe0" + b"\x11" * 64 + b"\xff\xd9"
+            fake_jpg_v2 = b"\xff\xd8\xff\xe0" + b"\x22" * 64 + b"\xff\xd9"
+            sub_vtt = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nOld subtitle.\n"
+            env_v1 = {
+                "schema_version": "1.0",
+                "code": "OK",
+                "data": {
+                    "platform": "xiaohongshu",
+                    "content_id": "atomic_001",
+                    "title": "Atomic Bundle V1",
+                    "source_url": "https://www.xiaohongshu.com/explore/atomic_001",
+                    "default_item_id": "it-1",
+                    "items": [
+                        {
+                            "id": "it-1",
+                            "index": 1,
+                            "type": "image",
+                            "state": "ready",
+                            "default": {"variant_id": "orig", "source_id": "s1", "url": "https://cdn.example/v1.jpg"},
+                            "variants": [
+                                {
+                                    "id": "orig",
+                                    "state": "ready",
+                                    "metadata": {"extension": "jpg", "mime_type": "image/jpeg"},
+                                    "delivery": {"kind": "file", "sources": [{"id": "s1", "url": "https://cdn.example/v1.jpg"}]},
+                                }
+                            ],
+                        }
+                    ],
+                    "attachments": [
+                        {
+                            "id": "sub-1",
+                            "role": "subtitle",
+                            "language": "en",
+                            "track_kind": "manual",
+                            "resource": {
+                                "metadata": {"extension": "vtt", "mime_type": "text/vtt"},
+                                "delivery": {"kind": "file", "sources": [{"id": "ss1", "url": "https://cdn.example/old.vtt"}]},
+                            },
+                        }
+                    ],
+                },
+            }
+            out_dir = root / "out"
+            fetcher_v1 = _FakeFetcher({
+                "https://snap.dokitool.com/api/parse": (200, {"content-type": "application/json"}, json.dumps(env_v1).encode("utf-8")),
+                "https://cdn.example/v1.jpg": (200, {"content-type": "image/jpeg"}, fake_jpg_v1),
+                "https://cdn.example/old.vtt": (200, {"content-type": "text/vtt"}, sub_vtt),
+            })
+            c1 = api_client.DokiToolClient(api_base="https://snap.dokitool.com", fetcher=fetcher_v1)
+            r1 = media_bundle.build_multimodal_bundle(
+                c1,
+                "https://www.xiaohongshu.com/explore/atomic_001",
+                out_dir,
+                allow_write=True,
+                allow_ffmpeg=False,
+                include_subtitles=True,
+            )
+            bundle_dir = Path(r1["bundle_dir"])
+            stale_sub = bundle_dir / "subtitles" / "sub_01_en.vtt"
+            stale_wav = bundle_dir / "audio_asr_16k.wav"
+            stale_wav.write_bytes(b"STALE_WAV")
+            self.assertTrue(stale_sub.is_file())
+            self.assertEqual(r1["manifest"]["provenance"]["refresh_api_calls"], 0)
+            v1_manifest_bytes = Path(r1["manifest_path"]).read_bytes()
+
+            # Failed --overwrite MUST leave existing valid bundle untouched & leave 0 staging dirs
+            fetcher_fail = _FakeFetcher({
+                "https://snap.dokitool.com/api/parse": (200, {"content-type": "application/json"}, json.dumps(env_v1).encode("utf-8")),
+                # v1.jpg intentionally missing -> 404 download error
+            })
+            c_fail = api_client.DokiToolClient(api_base="https://snap.dokitool.com", fetcher=fetcher_fail)
+            with self.assertRaises(media_bundle.DownloadError):
+                media_bundle.build_multimodal_bundle(
+                    c_fail,
+                    "https://www.xiaohongshu.com/explore/atomic_001",
+                    out_dir,
+                    allow_write=True,
+                    allow_ffmpeg=False,
+                    overwrite=True,
+                )
+            self.assertEqual(Path(r1["manifest_path"]).read_bytes(), v1_manifest_bytes)
+            self.assertEqual([p.name for p in out_dir.iterdir()], [bundle_dir.name])
+
+            # Successful --overwrite with include_subtitles=False replaces cleanly with 0 stale files
+            fetcher_v2 = _FakeFetcher({
+                "https://snap.dokitool.com/api/parse": (200, {"content-type": "application/json"}, json.dumps(env_v1).encode("utf-8")),
+                "https://cdn.example/v1.jpg": (200, {"content-type": "image/jpeg"}, fake_jpg_v2),
+            })
+            c2 = api_client.DokiToolClient(api_base="https://snap.dokitool.com", fetcher=fetcher_v2)
+            r2 = media_bundle.build_multimodal_bundle(
+                c2,
+                "https://www.xiaohongshu.com/explore/atomic_001",
+                out_dir,
+                allow_write=True,
+                allow_ffmpeg=False,
+                overwrite=True,
+                include_subtitles=False,
+            )
+            self.assertFalse(stale_sub.exists(), "stale subtitle must be removed on --overwrite")
+            self.assertFalse(stale_wav.exists(), "stale WAV must be removed on --overwrite")
+            self.assertFalse((bundle_dir / "subtitles").exists())
+            self.assertEqual([p.name for p in out_dir.iterdir()], [bundle_dir.name])
+            self.assertEqual(r2["manifest"]["media"]["bytes"], len(fake_jpg_v2))
+
+    def test_provenance_records_refresh_api_calls_when_expired_url_refreshes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_jpg = b"\xff\xd8\xff\xe0" + b"\x33" * 48 + b"\xff\xd9"
+            expired_env = {
+                "schema_version": "1.0",
+                "code": "OK",
+                "data": {
+                    "platform": "xiaohongshu",
+                    "content_id": "refresh_001",
+                    "title": "Refresh Accounting Test",
+                    "source_url": "https://www.xiaohongshu.com/explore/refresh_001",
+                    "refresh_url": "/api/parse?url=https%3A%2F%2Fwww.xiaohongshu.com%2Fexplore%2Frefresh_001&fresh=1",
+                    "default_item_id": "it-1",
+                    "items": [
+                        {
+                            "id": "it-1",
+                            "index": 1,
+                            "type": "image",
+                            "state": "ready",
+                            "default": {"variant_id": "orig", "source_id": "s1", "url": "https://cdn.example/expired.jpg"},
+                            "variants": [
+                                {
+                                    "id": "orig",
+                                    "state": "ready",
+                                    "metadata": {"extension": "jpg", "mime_type": "image/jpeg"},
+                                    "delivery": {"kind": "file", "sources": [{"id": "s1", "url": "https://cdn.example/expired.jpg"}]},
+                                }
+                            ],
+                        }
+                    ],
+                },
+            }
+            fresh_env = json.loads(json.dumps(expired_env))
+            fresh_env["data"]["items"][0]["default"]["url"] = "https://cdn.example/fresh.jpg"
+            fresh_env["data"]["items"][0]["variants"][0]["delivery"]["sources"][0]["url"] = "https://cdn.example/fresh.jpg"
+
+            fetcher = _FakeFetcher({
+                "https://snap.dokitool.com/api/parse?url=https%3A%2F%2Fwww.xiaohongshu.com%2Fexplore%2Frefresh_001&fresh=1": (
+                    200,
+                    {"content-type": "application/json"},
+                    json.dumps(fresh_env).encode("utf-8"),
+                ),
+                "https://snap.dokitool.com/api/parse": (
+                    200,
+                    {"content-type": "application/json"},
+                    json.dumps(expired_env).encode("utf-8"),
+                ),
+                "https://cdn.example/expired.jpg": (403, {}, b"expired"),
+                "https://cdn.example/fresh.jpg": (200, {"content-type": "image/jpeg"}, fake_jpg),
+            })
+            client = api_client.DokiToolClient(api_base="https://snap.dokitool.com", fetcher=fetcher)
+            res = media_bundle.build_multimodal_bundle(
+                client,
+                "https://www.xiaohongshu.com/explore/refresh_001",
+                root / "out",
+                allow_write=True,
+                allow_ffmpeg=False,
+            )
+            prov = res["manifest"]["provenance"]
+            self.assertEqual(prov["parse_api_calls"], 1)
+            self.assertEqual(prov["resolve_api_calls"], 0)
+            self.assertEqual(prov["refresh_api_calls"], 1)
 
 
 if __name__ == "__main__":

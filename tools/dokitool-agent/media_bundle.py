@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable
 
@@ -340,8 +341,11 @@ def extract_stratified_scene_keyframes(
     if keyframes_dir.is_symlink():
         raise SecurityError("Refusing to write into symlinked keyframes directory")
     keyframes_dir.mkdir(parents=True, exist_ok=True)
+    resolved_kf_dir = keyframes_dir.resolve()
     for stale in keyframes_dir.glob("kf_*.jpg"):
-        if stale.is_file() and not stale.is_symlink():
+        if stale.is_symlink():
+            raise SecurityError(f"Refusing to overwrite symlinked keyframe file: {stale.name}")
+        if stale.is_file():
             stale.unlink(missing_ok=True)
     env = sanitized_subprocess_env()
 
@@ -383,69 +387,83 @@ def extract_stratified_scene_keyframes(
         min_gap_sec=min_gap_sec,
     )
 
-    # Pass 2: Fast input-seek (-ss before -i) decode of ONLY the chosen <= max_frames timestamps
+    # Pass 2: Fast input-seek (-ss before -i) decode into a private 0700 staging
+    # directory, then atomically os.replace() into keyframes_dir so ffmpeg -y
+    # can never follow a pre-planted symlink at a predictable kf_*.jpg filename.
     frames: list[dict[str, Any]] = []
     total_bytes = 0
     budget_truncated = False
-
-    for ts in chosen_pts:
-        frame_idx = len(frames) + 1
-        ts_ms = int(round(ts * 1000))
-        dest_name = f"kf_{frame_idx:03d}_{ts_ms}ms.jpg"
-        dest_path = keyframes_dir / dest_name
-        try:
-            p2 = subprocess_runner(
-                [
-                    ffmpeg_bin,
-                    "-hide_banner",
-                    "-nostdin",
-                    "-y",
-                    "-ss", f"{ts:.3f}",
-                    "-i", str(video_path),
-                    "-frames:v", "1",
-                    "-vf", f"scale='min({max_width},iw):-2'",
-                    "-q:v", "5",
-                    str(dest_path),
-                ],
-                capture_output=True,
-                text=True,
-                env=env,
-                timeout=min(10.0, timeout_s),
-                check=False,
+    stage_dir = Path(tempfile.mkdtemp(dir=str(resolved_kf_dir), prefix=".kf_stage_"))
+    try:
+        for ts in chosen_pts:
+            frame_idx = len(frames) + 1
+            ts_ms = int(round(ts * 1000))
+            dest_name = f"kf_{frame_idx:03d}_{ts_ms}ms.jpg"
+            dest_path = keyframes_dir / dest_name
+            if dest_path.is_symlink():
+                raise SecurityError(f"Refusing to overwrite symlinked keyframe file: {dest_name}")
+            if dest_path.parent.resolve() != resolved_kf_dir:
+                raise SecurityError("Keyframe path escaped jailed keyframes directory")
+            stage_path = stage_dir / f"frame_{frame_idx:03d}.jpg"
+            try:
+                p2 = subprocess_runner(
+                    [
+                        ffmpeg_bin,
+                        "-hide_banner",
+                        "-nostdin",
+                        "-y",
+                        "-ss", f"{ts:.3f}",
+                        "-i", str(video_path),
+                        "-frames:v", "1",
+                        "-vf", f"scale='min({max_width},iw):-2'",
+                        "-q:v", "5",
+                        str(stage_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=min(10.0, timeout_s),
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                stage_path.unlink(missing_ok=True)
+                continue
+            if getattr(p2, "returncode", 1) != 0 or not stage_path.is_file() or stage_path.is_symlink():
+                stage_path.unlink(missing_ok=True)
+                continue
+            size = stage_path.stat().st_size
+            if size <= 0 or (total_bytes + size) > max_total_bytes:
+                stage_path.unlink(missing_ok=True)
+                budget_truncated = True
+                break
+            frame_sha = _sha256_file(stage_path)
+            if dest_path.is_symlink():
+                raise SecurityError(f"Refusing to overwrite symlinked keyframe file: {dest_name}")
+            os.replace(stage_path, dest_path)
+            total_bytes += size
+            aligned = []
+            if cues:
+                for cue in cues:
+                    if cue.end_ms >= ts_ms - DEFAULT_SUBTITLE_ALIGN_WINDOW_MS and cue.start_ms <= ts_ms + DEFAULT_SUBTITLE_ALIGN_WINDOW_MS:
+                        aligned.append(cue.text)
+            frames.append(
+                {
+                    "index": frame_idx,
+                    "timestamp_ms": ts_ms,
+                    "timestamp_label": _format_ts_label(ts_ms),
+                    "relative_path": f"keyframes/{dest_name}",
+                    "bytes": size,
+                    "sha256": frame_sha,
+                    "trigger": (
+                        "static_scene_fallback"
+                        if fallback_used
+                        else ("opening_frame" if frame_idx == 1 else "scene_cut")
+                    ),
+                    **({"subtitle_excerpt": " ".join(aligned)[:240]} if aligned else {}),
+                }
             )
-        except (OSError, subprocess.SubprocessError):
-            dest_path.unlink(missing_ok=True)
-            continue
-        if getattr(p2, "returncode", 1) != 0 or not dest_path.exists():
-            dest_path.unlink(missing_ok=True)
-            continue
-        size = dest_path.stat().st_size
-        if size <= 0 or (total_bytes + size) > max_total_bytes:
-            dest_path.unlink(missing_ok=True)
-            budget_truncated = True
-            break
-        total_bytes += size
-        aligned = []
-        if cues:
-            for cue in cues:
-                if cue.end_ms >= ts_ms - DEFAULT_SUBTITLE_ALIGN_WINDOW_MS and cue.start_ms <= ts_ms + DEFAULT_SUBTITLE_ALIGN_WINDOW_MS:
-                    aligned.append(cue.text)
-        frames.append(
-            {
-                "index": frame_idx,
-                "timestamp_ms": ts_ms,
-                "timestamp_label": _format_ts_label(ts_ms),
-                "relative_path": f"keyframes/{dest_name}",
-                "bytes": size,
-                "sha256": _sha256_file(dest_path),
-                "trigger": (
-                    "static_scene_fallback"
-                    if fallback_used
-                    else ("opening_frame" if frame_idx == 1 else "scene_cut")
-                ),
-                **({"subtitle_excerpt": " ".join(aligned)[:240]} if aligned else {}),
-            }
-        )
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
     coverage_pct = (
         round(min(100.0, (frames[-1]["timestamp_ms"] / (eff_duration * 1000.0)) * 100.0), 1)
@@ -483,33 +501,47 @@ def export_asr_ready_audio(
         return {"status": "skipped_disabled", "asr_executed": False}
     if not ffmpeg_bin:
         return {"status": "skipped_missing_ffmpeg", "asr_executed": False}
+    if dest_wav.is_symlink():
+        raise SecurityError(f"Refusing to overwrite symlinked ASR audio file: {dest_wav.name}")
+    dest_parent = dest_wav.parent
+    if dest_parent.is_symlink():
+        raise SecurityError("Refusing to write ASR audio into symlinked directory")
+    dest_parent.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
+    stage_dir = Path(tempfile.mkdtemp(dir=str(dest_parent.resolve()), prefix=".asr_stage_"))
+    stage_wav = stage_dir / "audio_asr_16k.wav"
     try:
-        proc = subprocess_runner(
-            [
-                ffmpeg_bin,
-                "-hide_banner",
-                "-nostdin",
-                "-y",
-                "-i", str(source_media),
-                "-vn",
-                "-ac", "1",
-                "-ar", "16000",
-                "-c:a", "pcm_s16le",
-                str(dest_wav),
-            ],
-            capture_output=True,
-            text=True,
-            env=sanitized_subprocess_env(),
-            timeout=timeout_s,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        dest_wav.unlink(missing_ok=True)
-        return {"status": "failed", "asr_executed": False}
-    if getattr(proc, "returncode", 1) != 0 or not dest_wav.exists() or dest_wav.stat().st_size <= 44:
-        dest_wav.unlink(missing_ok=True)
-        return {"status": "skipped_no_audio", "asr_executed": False}
+        try:
+            proc = subprocess_runner(
+                [
+                    ffmpeg_bin,
+                    "-hide_banner",
+                    "-nostdin",
+                    "-y",
+                    "-i", str(source_media),
+                    "-vn",
+                    "-ac", "1",
+                    "-ar", "16000",
+                    "-c:a", "pcm_s16le",
+                    str(stage_wav),
+                ],
+                capture_output=True,
+                text=True,
+                env=sanitized_subprocess_env(),
+                timeout=timeout_s,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return {"status": "failed", "asr_executed": False}
+        if getattr(proc, "returncode", 1) != 0 or not stage_wav.is_file() or stage_wav.is_symlink() or stage_wav.stat().st_size <= 44:
+            return {"status": "skipped_no_audio", "asr_executed": False}
+        if dest_wav.is_symlink():
+            raise SecurityError(f"Refusing to overwrite symlinked ASR audio file: {dest_wav.name}")
+        wav_bytes = stage_wav.stat().st_size
+        wav_sha = _sha256_file(stage_wav)
+        os.replace(stage_wav, dest_wav)
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
     desc = probe_media_descriptor(
         dest_wav,
         allow_ffmpeg=True,
@@ -520,8 +552,8 @@ def export_asr_ready_audio(
         "status": "ready_for_downstream_asr_not_executed",
         "asr_executed": False,
         "relative_path": dest_wav.name,
-        "bytes": dest_wav.stat().st_size,
-        "sha256": _sha256_file(dest_wav),
+        "bytes": wav_bytes,
+        "sha256": wav_sha,
         "descriptor": desc,
         "elapsed_ms": int((time.monotonic() - t0) * 1000),
     }
@@ -568,6 +600,7 @@ def build_multimodal_bundle(
     # Single-parse wrapper so digest, download, and subtitle discovery share 1 /api/parse call
     parse_calls = 0
     resolve_calls = 0
+    refresh_calls = 0
     env = client.parse(share_url, platform=platform)
     parse_calls += 1
     tok = getattr(client, "_token", None)
@@ -585,8 +618,9 @@ def build_multimodal_bundle(
         stem = sanitize_filename_stem(f"{data.get('platform', 'media')}_{base_id}_{target_id_str}")
     else:
         stem = sanitize_filename_stem(f"{data.get('platform', 'media')}_{base_id}")
-    bundle_dir = (root / f"{stem}_bundle").resolve()
-    if bundle_dir.parent != root.resolve():
+    resolved_root = root.resolve()
+    bundle_dir = (resolved_root / f"{stem}_bundle").resolve()
+    if bundle_dir.parent != resolved_root:
         raise SecurityError("Bundle directory escaped jailed output_dir")
     if bundle_dir.exists() or bundle_dir.is_symlink():
         if bundle_dir.is_symlink():
@@ -614,8 +648,6 @@ def build_multimodal_bundle(
             raise DownloadError("Resolved response contains no target item")
         target_item = resolved_target
 
-    bundle_dir.mkdir(parents=True, exist_ok=True)
-
     chosen_variant = variant_id
     if chosen_variant is None and prefer_compact_video and target_item.get("type") == "video":
         chosen_variant = select_compact_analysis_variant(target_item)
@@ -629,10 +661,12 @@ def build_multimodal_bundle(
             self.latest_env = cached
 
         def parse(self, url: str, *, platform: str | None = None, debug: bool = False) -> dict[str, Any]:
+            nonlocal parse_calls
             if not self._used:
                 self._used = True
                 return self._cached
             res_env = self._wrapped.parse(url, platform=platform, debug=debug)
+            parse_calls += 1
             self.latest_env = res_env
             return res_env
 
@@ -644,235 +678,271 @@ def build_multimodal_bundle(
             return res_env
 
         def refresh(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            nonlocal refresh_calls
             res_env = self._wrapped.refresh(*args, **kwargs)
+            refresh_calls += 1
             self.latest_env = res_env
             return res_env
 
         def __getattr__(self, name: str) -> Any:
             return getattr(self._wrapped, name)
 
-    dl_proxy = _SingleParseClientProxy(client, active_env)
-    dl_result = download_media(
-        dl_proxy,  # type: ignore[arg-type]
-        share_url,
-        output_dir=bundle_dir,
-        allow_write=True,
-        allow_ffmpeg=allow_ffmpeg,
-        overwrite=overwrite,
-        platform=platform,
-        item_id=item_id,
-        variant_id=chosen_variant,
-        include_subtitles=False,
-        subprocess_runner=subprocess_runner,
-    )
-    dl_files = dl_result.get("files") if isinstance(dl_result.get("files"), list) else []
-    if not dl_files:
-        raise DownloadError("download_media returned no saved media files")
-    primary_entry = next(
-        (f for f in dl_files if isinstance(f, dict) and f.get("role") in ("muxed", "main", "media", "hls", "video")),
-        dl_files[0],
-    )
-    saved_media = resolve_jailed_path(bundle_dir, str(primary_entry["file"]), allow_subdirs=False)
-    media_rel = saved_media.relative_to(bundle_dir).as_posix()
-
-    companion_files: list[dict[str, Any]] = []
-    saved_audio: Path | None = None
-    saved_motion: Path | None = None
-    motion_descriptor: dict[str, Any] = {}
-    for entry in dl_files:
-        if entry is primary_entry or not isinstance(entry, dict) or not entry.get("file"):
-            continue
-        comp_path = resolve_jailed_path(bundle_dir, str(entry["file"]), allow_subdirs=False)
-        comp_role = str(entry.get("role") or "companion")
-        comp_rec: dict[str, Any] = {
-            "role": comp_role,
-            "relative_path": comp_path.relative_to(bundle_dir).as_posix(),
-            "bytes": comp_path.stat().st_size,
-            "sha256": _sha256_file(comp_path),
-        }
-        if comp_role in ("motion", "video", "audio"):
-            comp_desc = probe_media_descriptor(
-                comp_path,
-                allow_ffmpeg=allow_ffmpeg,
-                ffprobe_bin=tools["ffprobe_path"],
-                subprocess_runner=subprocess_runner,
-            )
-            comp_rec["descriptor"] = comp_desc
-            if comp_role == "motion" and saved_motion is None:
-                saved_motion = comp_path
-                motion_descriptor = comp_desc
-        if comp_role == "audio" and saved_audio is None:
-            saved_audio = comp_path
-        companion_files.append(comp_rec)
-
-    # Optional subtitle extraction & cue parsing for timestamp alignment
-    latest_data = (
-        dl_proxy.latest_env["data"]
-        if isinstance(dl_proxy.latest_env, dict) and isinstance(dl_proxy.latest_env.get("data"), dict)
-        else active_data
-    )
-    has_latest_subs = any(
-        isinstance(att, dict) and att.get("role") == "subtitle"
-        for att in (latest_data.get("attachments") or [])
-    )
-    subtitle_source_data = latest_data if has_latest_subs else data
-
-    subtitle_records: list[dict[str, Any]] = []
-    parsed_cues: list[SubtitleCue] = []
-    if include_subtitles:
-        sub_dir = bundle_dir / "subtitles"
-        sub_res = extract_subtitles_from_data(
-            subtitle_source_data,
-            client.fetcher,
-            lang=subtitle_lang,
-            track_kind=subtitle_kind,
-            output_format="vtt",
-            select_all=False,
-            redact_track_urls=True,
-        )
-        extracted_subs = sub_res.get("tracks") if isinstance(sub_res, dict) else []
-        if extracted_subs:
-            if sub_dir.is_symlink():
-                raise SecurityError("Refusing to write into symlinked subtitles directory")
-            sub_dir.mkdir(parents=True, exist_ok=True)
-            for idx, sub in enumerate(extracted_subs, 1):
-                if not isinstance(sub, dict):
-                    continue
-                content = str(sub.get("content") or "")
-                lang_stem = sanitize_filename_stem(str(sub.get("language") or "und"), max_chars=24)
-                sub_name = f"sub_{idx:02d}_{lang_stem}.vtt"
-                sub_path = resolve_jailed_path(sub_dir, sub_name, allow_subdirs=False)
-                if sub_path.is_symlink():
-                    raise SecurityError("Refusing to write into symlinked subtitle file")
-                sub_path.write_text(content, encoding="utf-8")
-                if not parsed_cues and content:
-                    parsed_cues = parse_cues(content, "vtt")
-                subtitle_records.append(
-                    {
-                        "id": sub.get("id"),
-                        "language": sub.get("language"),
-                        "track_kind": sub.get("track_kind"),
-                        "cue_count": sub.get("cue_count"),
-                        "relative_path": f"subtitles/{sub_name}",
-                        "bytes": sub_path.stat().st_size,
-                        "sha256": _sha256_file(sub_path),
-                    }
-                )
-
-    media_descriptor = probe_media_descriptor(
-        saved_media,
-        allow_ffmpeg=allow_ffmpeg,
-        ffprobe_bin=tools["ffprobe_path"],
-        subprocess_runner=subprocess_runner,
-    )
-
-    is_video = target_item.get("type") == "video"
-    is_live_photo_motion = target_item.get("type") == "live_photo" and saved_motion is not None
-    keyframe_source = saved_media if is_video else (saved_motion if is_live_photo_motion else None)
-    keyframe_desc = media_descriptor if is_video else (motion_descriptor if is_live_photo_motion else {})
-    if keyframe_source is None:
-        keyframes_info: dict[str, Any] = {
-            "status": "skipped_non_video",
-            "reason": f"item type is '{target_item.get('type')}'",
-            "frames": [],
-        }
-    elif not extract_keyframes:
-        keyframes_info = {"status": "skipped_disabled", "reason": "keyframes disabled by flag", "frames": []}
-    else:
-        dur_ms = keyframe_desc.get("duration_ms") or target_item.get("duration_ms")
-        dur_sec = (float(dur_ms) / 1000.0) if dur_ms else None
-        keyframes_info = extract_stratified_scene_keyframes(
-            keyframe_source,
-            bundle_dir / "keyframes",
+    # Build the entire bundle inside a private 0700 sibling staging directory on the
+    # same filesystem, then atomically swap it into bundle_dir. This guarantees:
+    # - --overwrite leaves zero stale subtitles / WAVs / old-extension media files
+    # - failures leave zero half-baked files and never clobber an existing valid bundle
+    stage_dir = Path(tempfile.mkdtemp(dir=str(resolved_root), prefix=f".{stem}_stage_"))
+    committed = False
+    try:
+        dl_proxy = _SingleParseClientProxy(client, active_env)
+        dl_result = download_media(
+            dl_proxy,  # type: ignore[arg-type]
+            share_url,
+            output_dir=stage_dir,
+            allow_write=True,
             allow_ffmpeg=allow_ffmpeg,
-            ffmpeg_bin=tools["ffmpeg_path"],
-            duration_sec=dur_sec,
-            scene_threshold=scene_threshold,
-            max_frames=max_keyframes,
-            min_gap_sec=min_gap_sec,
-            max_total_bytes=max_total_keyframe_bytes,
-            cues=parsed_cues or None,
+            overwrite=True,
+            platform=platform,
+            item_id=item_id,
+            variant_id=chosen_variant,
+            include_subtitles=False,
             subprocess_runner=subprocess_runner,
         )
+        dl_files = dl_result.get("files") if isinstance(dl_result.get("files"), list) else []
+        if not dl_files:
+            raise DownloadError("download_media returned no saved media files")
+        primary_entry = next(
+            (f for f in dl_files if isinstance(f, dict) and f.get("role") in ("muxed", "main", "media", "hls", "video")),
+            dl_files[0],
+        )
+        saved_media = resolve_jailed_path(stage_dir, str(primary_entry["file"]), allow_subdirs=False)
+        media_rel = saved_media.relative_to(stage_dir).as_posix()
 
-    if not prepare_asr_audio:
-        asr_audio_info: dict[str, Any] = {"status": "skipped_disabled", "asr_executed": False}
-    elif not is_video and not is_live_photo_motion and target_item.get("type") != "audio":
-        asr_audio_info = {"status": "skipped_no_audio", "asr_executed": False}
-    else:
-        asr_dest = resolve_jailed_path(bundle_dir, "audio_asr_16k.wav", allow_subdirs=False)
-        asr_source = saved_audio or (saved_motion if is_live_photo_motion else saved_media)
-        asr_audio_info = export_asr_ready_audio(
-            asr_source,
-            asr_dest,
+        companion_files: list[dict[str, Any]] = []
+        saved_audio: Path | None = None
+        saved_motion: Path | None = None
+        motion_descriptor: dict[str, Any] = {}
+        for entry in dl_files:
+            if entry is primary_entry or not isinstance(entry, dict) or not entry.get("file"):
+                continue
+            comp_path = resolve_jailed_path(stage_dir, str(entry["file"]), allow_subdirs=False)
+            comp_role = str(entry.get("role") or "companion")
+            comp_rec: dict[str, Any] = {
+                "role": comp_role,
+                "relative_path": comp_path.relative_to(stage_dir).as_posix(),
+                "bytes": comp_path.stat().st_size,
+                "sha256": _sha256_file(comp_path),
+            }
+            if comp_role in ("motion", "video", "audio"):
+                comp_desc = probe_media_descriptor(
+                    comp_path,
+                    allow_ffmpeg=allow_ffmpeg,
+                    ffprobe_bin=tools["ffprobe_path"],
+                    subprocess_runner=subprocess_runner,
+                )
+                comp_rec["descriptor"] = comp_desc
+                if comp_role == "motion" and saved_motion is None:
+                    saved_motion = comp_path
+                    motion_descriptor = comp_desc
+            if comp_role == "audio" and saved_audio is None:
+                saved_audio = comp_path
+            companion_files.append(comp_rec)
+
+        # Optional subtitle extraction & cue parsing for timestamp alignment
+        latest_data = (
+            dl_proxy.latest_env["data"]
+            if isinstance(dl_proxy.latest_env, dict) and isinstance(dl_proxy.latest_env.get("data"), dict)
+            else active_data
+        )
+        has_latest_subs = any(
+            isinstance(att, dict) and att.get("role") == "subtitle"
+            for att in (latest_data.get("attachments") or [])
+        )
+        subtitle_source_data = latest_data if has_latest_subs else data
+
+        subtitle_records: list[dict[str, Any]] = []
+        parsed_cues: list[SubtitleCue] = []
+        if include_subtitles:
+            sub_dir = stage_dir / "subtitles"
+            sub_res = extract_subtitles_from_data(
+                subtitle_source_data,
+                client.fetcher,
+                lang=subtitle_lang,
+                track_kind=subtitle_kind,
+                output_format="vtt",
+                select_all=False,
+                redact_track_urls=True,
+            )
+            extracted_subs = sub_res.get("tracks") if isinstance(sub_res, dict) else []
+            if extracted_subs:
+                if sub_dir.is_symlink():
+                    raise SecurityError("Refusing to write into symlinked subtitles directory")
+                sub_dir.mkdir(parents=True, exist_ok=True)
+                for idx, sub in enumerate(extracted_subs, 1):
+                    if not isinstance(sub, dict):
+                        continue
+                    content = str(sub.get("content") or "")
+                    lang_stem = sanitize_filename_stem(str(sub.get("language") or "und"), max_chars=24)
+                    sub_name = f"sub_{idx:02d}_{lang_stem}.vtt"
+                    sub_path = resolve_jailed_path(sub_dir, sub_name, allow_subdirs=False)
+                    if sub_path.is_symlink():
+                        raise SecurityError("Refusing to write into symlinked subtitle file")
+                    sub_path.write_text(content, encoding="utf-8")
+                    if not parsed_cues and content:
+                        parsed_cues = parse_cues(content, "vtt")
+                    subtitle_records.append(
+                        {
+                            "id": sub.get("id"),
+                            "language": sub.get("language"),
+                            "track_kind": sub.get("track_kind"),
+                            "cue_count": sub.get("cue_count"),
+                            "relative_path": f"subtitles/{sub_name}",
+                            "bytes": sub_path.stat().st_size,
+                            "sha256": _sha256_file(sub_path),
+                        }
+                    )
+
+        media_descriptor = probe_media_descriptor(
+            saved_media,
             allow_ffmpeg=allow_ffmpeg,
-            ffmpeg_bin=tools["ffmpeg_path"],
             ffprobe_bin=tools["ffprobe_path"],
             subprocess_runner=subprocess_runner,
         )
 
-    manifest: dict[str, Any] = {
-        "bundle_schema_version": BUNDLE_SCHEMA_VERSION,
-        "honesty": {
-            "semantic_video_understanding_executed": False,
-            "asr_transcription_executed": False,
-            "zero_online_ai_tokens": True,
-            "zero_server_media_proxy": True,
-        },
-        "provenance": {
-            "platform": digest.get("platform"),
-            "content_id": digest.get("content_id"),
-            "source_url": redact_sensitive(str(digest.get("source_url") or ""), extra_secrets=extra_secrets),
-            "title": digest.get("title"),
-            "description": digest.get("description"),
-            "author": digest.get("author"),
-            "published_at": digest.get("published_at"),
-            "statistics": digest.get("statistics"),
-            "tags": digest.get("tags"),
-            "parse_api_calls": parse_calls,
-            "resolve_api_calls": resolve_calls,
-        },
-        "capabilities_probed": {
-            "ffmpeg_available": tools["ffmpeg_available"],
-            "ffprobe_available": tools["ffprobe_available"],
-            "allow_ffmpeg": allow_ffmpeg,
-        },
-        "media": {
-            "item_id": target_item.get("id"),
-            "item_type": target_item.get("type"),
-            "selected_variant_id": dl_result.get("variant_id"),
-            "compact_analysis_selection": bool(chosen_variant is not None and variant_id is None and is_video),
-            "relative_path": media_rel,
-            "bytes": saved_media.stat().st_size,
-            "sha256": _sha256_file(saved_media),
-            "descriptor": media_descriptor,
-            **(
-                {"companion_audio_relative_path": saved_audio.relative_to(bundle_dir).as_posix()}
-                if saved_audio is not None
-                else {}
-            ),
-            **(
-                {"companion_files": companion_files}
-                if companion_files
-                else {}
-            ),
-        },
-        "subtitles": {
-            "count": len(subtitle_records),
-            "tracks": subtitle_records,
-        },
-        "keyframes": keyframes_info,
-        "asr_audio": asr_audio_info,
-        **({"warnings": dl_result["warnings"]} if dl_result.get("warnings") else {}),
-        "elapsed_ms": int((time.monotonic() - t0) * 1000),
-    }
+        is_video = target_item.get("type") == "video"
+        is_live_photo_motion = target_item.get("type") == "live_photo" and saved_motion is not None
+        keyframe_source = saved_media if is_video else (saved_motion if is_live_photo_motion else None)
+        keyframe_desc = media_descriptor if is_video else (motion_descriptor if is_live_photo_motion else {})
+        if keyframe_source is None:
+            keyframes_info: dict[str, Any] = {
+                "status": "skipped_non_video",
+                "reason": f"item type is '{target_item.get('type')}'",
+                "frames": [],
+            }
+        elif not extract_keyframes:
+            keyframes_info = {"status": "skipped_disabled", "reason": "keyframes disabled by flag", "frames": []}
+        else:
+            dur_ms = keyframe_desc.get("duration_ms") or target_item.get("duration_ms")
+            dur_sec = (float(dur_ms) / 1000.0) if dur_ms else None
+            keyframes_info = extract_stratified_scene_keyframes(
+                keyframe_source,
+                stage_dir / "keyframes",
+                allow_ffmpeg=allow_ffmpeg,
+                ffmpeg_bin=tools["ffmpeg_path"],
+                duration_sec=dur_sec,
+                scene_threshold=scene_threshold,
+                max_frames=max_keyframes,
+                min_gap_sec=min_gap_sec,
+                max_total_bytes=max_total_keyframe_bytes,
+                cues=parsed_cues or None,
+                subprocess_runner=subprocess_runner,
+            )
 
-    _assert_manifest_sanitized(manifest)
+        if not prepare_asr_audio:
+            asr_audio_info: dict[str, Any] = {"status": "skipped_disabled", "asr_executed": False}
+        elif not is_video and not is_live_photo_motion and target_item.get("type") != "audio":
+            asr_audio_info = {"status": "skipped_no_audio", "asr_executed": False}
+        else:
+            asr_dest = resolve_jailed_path(stage_dir, "audio_asr_16k.wav", allow_subdirs=False)
+            asr_source = saved_audio or (saved_motion if is_live_photo_motion else saved_media)
+            asr_audio_info = export_asr_ready_audio(
+                asr_source,
+                asr_dest,
+                allow_ffmpeg=allow_ffmpeg,
+                ffmpeg_bin=tools["ffmpeg_path"],
+                ffprobe_bin=tools["ffprobe_path"],
+                subprocess_runner=subprocess_runner,
+            )
+
+        manifest: dict[str, Any] = {
+            "bundle_schema_version": BUNDLE_SCHEMA_VERSION,
+            "honesty": {
+                "semantic_video_understanding_executed": False,
+                "asr_transcription_executed": False,
+                "zero_online_ai_tokens": True,
+                "zero_server_media_proxy": True,
+            },
+            "provenance": {
+                "platform": digest.get("platform"),
+                "content_id": digest.get("content_id"),
+                "source_url": redact_sensitive(str(digest.get("source_url") or ""), extra_secrets=extra_secrets),
+                "title": digest.get("title"),
+                "description": digest.get("description"),
+                "author": digest.get("author"),
+                "published_at": digest.get("published_at"),
+                "statistics": digest.get("statistics"),
+                "tags": digest.get("tags"),
+                "parse_api_calls": parse_calls,
+                "resolve_api_calls": resolve_calls,
+                "refresh_api_calls": refresh_calls,
+            },
+            "capabilities_probed": {
+                "ffmpeg_available": tools["ffmpeg_available"],
+                "ffprobe_available": tools["ffprobe_available"],
+                "allow_ffmpeg": allow_ffmpeg,
+            },
+            "media": {
+                "item_id": target_item.get("id"),
+                "item_type": target_item.get("type"),
+                "selected_variant_id": dl_result.get("variant_id"),
+                "compact_analysis_selection": bool(chosen_variant is not None and variant_id is None and is_video),
+                "relative_path": media_rel,
+                "bytes": saved_media.stat().st_size,
+                "sha256": _sha256_file(saved_media),
+                "descriptor": media_descriptor,
+                **(
+                    {"companion_audio_relative_path": saved_audio.relative_to(stage_dir).as_posix()}
+                    if saved_audio is not None
+                    else {}
+                ),
+                **(
+                    {"companion_files": companion_files}
+                    if companion_files
+                    else {}
+                ),
+            },
+            "subtitles": {
+                "count": len(subtitle_records),
+                "tracks": subtitle_records,
+            },
+            "keyframes": keyframes_info,
+            "asr_audio": asr_audio_info,
+            **({"warnings": dl_result["warnings"]} if dl_result.get("warnings") else {}),
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }
+
+        _assert_manifest_sanitized(manifest)
+        staged_manifest = resolve_jailed_path(stage_dir, "manifest.json", allow_subdirs=False)
+        tmp_manifest = resolve_jailed_path(stage_dir, ".manifest.json.tmp", allow_subdirs=False)
+        tmp_manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp_manifest, staged_manifest)
+
+        # Atomic commit of staged directory into bundle_dir (with backup-and-restore on --overwrite)
+        if bundle_dir.is_symlink():
+            raise SecurityError("Refusing to write into symlinked bundle directory")
+        backup_dir: Path | None = None
+        if bundle_dir.exists():
+            if not overwrite:
+                raise DownloadError(f"Bundle directory already exists (pass --overwrite to replace): {bundle_dir.name}")
+            backup_dir = resolved_root / f".{stem}_old_{os.getpid()}_{time.monotonic_ns()}"
+            os.rename(bundle_dir, backup_dir)
+        try:
+            os.rename(stage_dir, bundle_dir)
+            committed = True
+        except Exception:
+            if backup_dir is not None and backup_dir.exists() and not bundle_dir.exists():
+                try:
+                    os.rename(backup_dir, bundle_dir)
+                except OSError:
+                    pass
+            raise
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+    finally:
+        if not committed and stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
     manifest_path = resolve_jailed_path(bundle_dir, "manifest.json", allow_subdirs=False)
-    tmp_manifest = resolve_jailed_path(bundle_dir, ".manifest.json.tmp", allow_subdirs=False)
-    tmp_manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp_manifest, manifest_path)
-
     return {
         "bundle_dir": str(bundle_dir),
         "manifest_path": str(manifest_path),

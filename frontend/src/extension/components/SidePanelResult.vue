@@ -39,7 +39,9 @@ import {
   buildSelectedChecklistEntries,
   deriveSidePanelCollections,
   filterDeferredResolvableEntries,
+  formatPreviewDownloadNotice,
   formatQualityPreferenceLabel,
+  groupSidePanelQualityOptions,
   invertChecklistIdSet,
   isChecklistItemCheckable,
   LIVE_PHOTO_FILTER_OPTIONS,
@@ -58,7 +60,7 @@ import {
   resolveMixedItemDisplayTitle,
   resolveMixedItemTypeBadge,
   resolvePreviewCoverUrl,
-  resolvePreviewVideoCandidates,
+  resolvePreviewVideoSelection,
   resolveSafeLivePhotoResourceUrl,
   resolveZipModeTooltip,
   shouldStreamBatchViaMultiPart,
@@ -115,6 +117,7 @@ const livePhotoFilter = ref<LivePhotoSaveFilter>("both");
 const saveMode = ref<BatchSaveMode>(props.settings.batchSaveMode || "subfolder");
 const activeItemId = ref<string>("");
 const selectedOptionKeyByItem = ref<Record<string, string>>({});
+const showAllQualityVariants = ref(false);
 const checkedIds = ref<Set<string>>(new Set());
 const previewModalItem = ref<MediaItem | null>(null);
 const previewLiveMode = ref<"motion" | "image">("motion");
@@ -186,6 +189,7 @@ function initSelectionForMedia() {
   previewModalItem.value = null;
   livePhotoFilter.value = "both";
   saveMode.value = props.settings.batchSaveMode || "subfolder";
+  showAllQualityVariants.value = false;
   batchPreparingProgress.value = null;
 
   const initial = resolveInitialActiveSelection(props.media, collections.value);
@@ -251,6 +255,36 @@ const activeSelectedOption = computed<SidePanelQualityOption | null>(() =>
   }),
 );
 
+const qualityDisplayPlan = computed(() =>
+  groupSidePanelQualityOptions(
+    activeQualityOptions.value,
+    activeSelectedOption.value?.key,
+  ),
+);
+
+const displayedQualityEntries = computed(() =>
+  showAllQualityVariants.value || !qualityDisplayPlan.value.hasHiddenVariants
+    ? qualityDisplayPlan.value.allEntries
+    : qualityDisplayPlan.value.compactEntries,
+);
+
+function formatHiddenGroupTooltip(
+  hiddenCount: number,
+  hiddenCodecs: readonly string[],
+): string {
+  if (hiddenCodecs.length > 0) {
+    return `同规格另有 ${hiddenCodecs.join(" / ")} 等 ${hiddenCount} 个版本，点击「全部版本」可切换`;
+  }
+  return `同规格另有 ${hiddenCount} 个码率/编码变体，点击「全部版本」可切换`;
+}
+
+watch(
+  () => activeItem.value?.id ?? "",
+  () => {
+    showAllQualityVariants.value = false;
+  },
+);
+
 function chooseQualityOption(opt: SidePanelQualityOption) {
   if (!activeItem.value || !opt.downloadable) return;
   selectedOptionKeyByItem.value = {
@@ -269,14 +303,18 @@ const previewCoverUrl = computed<string>(() =>
   }),
 );
 
-const previewVideoCandidates = computed<string[]>(() =>
-  resolvePreviewVideoCandidates({
+const previewVideoSelection = computed(() =>
+  resolvePreviewVideoSelection({
     platform: props.media.platform,
     activeItem: activeItem.value,
     activeOption: activeSelectedOption.value,
     allOptions: activeQualityOptions.value,
     ctx: targetContext.value,
   }),
+);
+
+const previewVideoCandidates = computed<string[]>(
+  () => previewVideoSelection.value.candidates,
 );
 
 watch(
@@ -296,6 +334,17 @@ const previewVideoUrl = computed<string>(() =>
     previewVideoRouteIndex.value,
     brokenUrls.value,
   ),
+);
+
+const previewFallbackNotice = computed(() =>
+  previewVideoSelection.value.isCompatibleFallbackPreview &&
+  Boolean(previewVideoUrl.value) &&
+  activeSelectedOption.value
+    ? formatPreviewDownloadNotice({
+        previewOption: previewVideoSelection.value.previewOption,
+        activeOption: activeSelectedOption.value,
+      })
+    : null,
 );
 
 function handlePreviewVideoError(event?: Event) {
@@ -762,7 +811,15 @@ async function handleBatchZipSave() {
             {{ durationLabel }}
           </span>
           <span
-            v-if="activeSelectedOption?.muxPair || activeSelectedOption?.isDashMux"
+            v-if="previewFallbackNotice"
+            class="sp-stage__chip sp-stage__chip--mux"
+            data-testid="sp-preview-download-diff-chip"
+            :title="previewFallbackNotice.detailTitle"
+          >
+            {{ previewFallbackNotice.badgeText }}
+          </span>
+          <span
+            v-else-if="activeSelectedOption?.muxPair || activeSelectedOption?.isDashMux"
             class="sp-stage__chip sp-stage__chip--mux"
             title="下载时由后台 Offscreen Mediabunny 自动无损合成音视频轨"
           >
@@ -1194,40 +1251,64 @@ async function handleBatchZipSave() {
     >
       <div class="sp-section-hd">
         <span class="sp-section-hd__title">画质与音轨选择</span>
-        <span class="sp-section-hd__hint">
-          记忆偏好：{{ formatQualityPreferenceLabel(settings.qualityPreference) }}
-        </span>
+        <div class="sp-section-hd__right">
+          <span class="sp-section-hd__hint">
+            记忆偏好：{{ formatQualityPreferenceLabel(settings.qualityPreference) }}
+          </span>
+          <button
+            v-if="qualityDisplayPlan.hasHiddenVariants"
+            type="button"
+            class="sp-quality-toggle"
+            data-testid="sp-quality-display-toggle"
+            :aria-expanded="showAllQualityVariants"
+            @click="showAllQualityVariants = !showAllQualityVariants"
+          >
+            {{
+              showAllQualityVariants
+                ? "精简展示"
+                : `全部版本 (${qualityDisplayPlan.totalCount})`
+            }}
+          </button>
+        </div>
       </div>
 
       <div class="sp-variant-list">
         <div
-          v-for="opt in activeQualityOptions"
-          :key="opt.key"
+          v-for="entry in displayedQualityEntries"
+          :key="entry.option.key"
           class="sp-variant-entry"
         >
           <button
             type="button"
             class="sp-variant-card"
             :class="{
-              'sp-variant-card--active': activeSelectedOption?.key === opt.key,
-              'sp-variant-card--disabled': !opt.downloadable,
+              'sp-variant-card--active': activeSelectedOption?.key === entry.option.key,
+              'sp-variant-card--disabled': !entry.option.downloadable,
             }"
-            :disabled="!opt.downloadable"
-            @click="chooseQualityOption(opt)"
+            :disabled="!entry.option.downloadable"
+            @click="chooseQualityOption(entry.option)"
           >
             <div class="sp-variant-card__top">
               <div class="sp-variant-card__title-group">
                 <span class="sp-variant-card__radio" />
-                <span class="sp-variant-card__label">{{ opt.titleLabel }}</span>
+                <span class="sp-variant-card__label">{{ entry.option.titleLabel }}</span>
                 <span
-                  v-if="opt.audioBadge"
+                  v-if="entry.option.audioBadge"
                   class="sp-variant-badge"
-                  :class="`sp-variant-badge--${opt.audioBadge.tone}`"
+                  :class="`sp-variant-badge--${entry.option.audioBadge.tone}`"
                 >
-                  {{ opt.audioBadge.text }}
+                  {{ entry.option.audioBadge.text }}
                 </span>
                 <span
-                  v-if="opt.deliveryMode === 'native_direct'"
+                  v-if="!showAllQualityVariants && entry.hiddenVariantCount > 0"
+                  class="sp-variant-badge sp-variant-badge--group"
+                  data-testid="sp-variant-group-badge"
+                  :title="formatHiddenGroupTooltip(entry.hiddenVariantCount, entry.hiddenCodecs)"
+                >
+                  +{{ entry.hiddenVariantCount }} 变体
+                </span>
+                <span
+                  v-if="entry.option.deliveryMode === 'native_direct'"
                   class="sp-variant-badge sp-variant-badge--native"
                   data-testid="native-direct-badge"
                   title="非白名单域名直链将由 Chrome 原生下载引擎直接保存"
@@ -1235,57 +1316,57 @@ async function handleBatchZipSave() {
                   浏览器直下
                 </span>
                 <span
-                  v-else-if="opt.deliveryMode === 'external_only'"
+                  v-else-if="entry.option.deliveryMode === 'external_only'"
                   class="sp-variant-badge sp-variant-badge--external"
                   data-testid="external-only-badge"
-                  :title="opt.externalOnlyReason || '非白名单流媒体，支持复制直链或打开原帖'"
+                  :title="entry.option.externalOnlyReason || '非白名单流媒体，支持复制直链或打开原帖'"
                 >
                   需外链 · 非白名单流
                 </span>
               </div>
-              <span class="sp-variant-card__size">{{ opt.sizeLabel }}</span>
+              <span class="sp-variant-card__size">{{ entry.option.sizeLabel }}</span>
             </div>
 
-            <div v-if="opt.specs.length > 0" class="sp-variant-card__specs">
+            <div v-if="entry.option.specs.length > 0" class="sp-variant-card__specs">
               <span
-                v-for="spec in opt.specs"
+                v-for="spec in entry.option.specs"
                 :key="spec"
                 class="sp-variant-spec-chip"
               >
                 {{ spec }}
               </span>
               <span class="sp-variant-spec-chip sp-variant-spec-chip--ext">
-                {{ opt.resolvedExt.toUpperCase() }}
+                {{ entry.option.resolvedExt.toUpperCase() }}
               </span>
             </div>
           </button>
 
           <div
-            v-if="opt.deliveryMode === 'native_direct'"
+            v-if="entry.option.deliveryMode === 'native_direct'"
             class="sp-native-notice"
             data-testid="native-direct-notice"
           >
             该长尾直链域名不在扩展白名单内，将移交浏览器原生下载器直接保存（扩展不代理请求、不读取响应体、不附加 Cookie）。
           </div>
           <div
-            v-else-if="opt.deliveryMode === 'external_only'"
+            v-else-if="entry.option.deliveryMode === 'external_only'"
             class="sp-external-fallback"
             data-testid="external-only-fallback"
           >
             <span class="sp-external-fallback__reason">
               {{
-                opt.externalOnlyReason ||
+                entry.option.externalOnlyReason ||
                 "该长尾流媒体域名不在扩展权限白名单内，支持复制直链或打开原帖"
               }}
             </span>
             <div class="sp-external-fallback__actions">
               <button
-                v-if="opt.copyUrl"
+                v-if="entry.option.copyUrl"
                 type="button"
                 class="sp-btn sp-btn--ghost sp-btn--xs"
-                @click="handleCopyExternalOptionUrl(opt)"
+                @click="handleCopyExternalOptionUrl(entry.option)"
               >
-                {{ copiedOptionKey === opt.key ? "已复制" : "复制直链" }}
+                {{ copiedOptionKey === entry.option.key ? "已复制" : "复制直链" }}
               </button>
               <button
                 v-if="media.source_url"
@@ -2098,6 +2179,36 @@ async function handleBatchZipSave() {
 .sp-section-hd__hint {
   font-size: 10.5px;
   color: var(--sp-text-muted);
+}
+
+.sp-section-hd__right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.sp-quality-toggle {
+  border: 1px solid var(--sp-accent-border);
+  background: var(--sp-accent-soft);
+  color: var(--sp-accent-text-strong);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.sp-quality-toggle:hover {
+  border-color: var(--sp-accent-solid);
+}
+
+.sp-variant-badge--group {
+  background: var(--sp-muted-pill-bg);
+  color: var(--sp-text-secondary);
+  border: 1px solid var(--sp-border);
 }
 
 .sp-variant-list {
