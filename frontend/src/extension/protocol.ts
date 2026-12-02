@@ -232,6 +232,7 @@ export interface ExtensionDownloadTask {
   percent: number;
   loaded: number;
   total: number;
+  totalIsExact?: boolean;
   speed: number;
   error?: string;
   lastErrorCode?: string;
@@ -494,6 +495,7 @@ export type OffscreenToBackgroundMessage =
       percent: number;
       loaded: number;
       total: number;
+      totalIsExact?: boolean;
       speed: number;
     }
   | {

@@ -70,7 +70,7 @@ dokitool-agent download "https://example.com/video/123" \
 dokitool-agent download "https://example.com/gallery/456" --allow-write --output-dir ./downloads --all-items
 dokitool-agent download "https://example.com/video/123" --allow-write --output-dir ./downloads --attachment-id att-audio-1
 
-# 7. Optional client-side multimodal raw-material bundle (single /api/parse; supports --all-items, --max-asr-wav-bytes, --max-bundle-bytes)
+# 7. Optional client-side multimodal raw-material bundle (single /api/parse; --all-items uses each item's default downloadable variant, sets manifest status=partial + failed_item_count and exits 4 on partial failure; limits.total_bundle_bytes counts media & derivatives before writing manifest.json)
 dokitool-agent bundle "https://example.com/video/123" \
   --allow-write --output-dir ./bundles --allow-ffmpeg --prepare-asr-audio
 dokitool-agent bundle "https://example.com/gallery/456" \

@@ -1,4 +1,11 @@
 import * as defaultMediabunny from "mediabunny";
+import {
+  extractAv1SequenceHeaderFromAv1C,
+  extractAv1SequenceHeaderObu,
+  isAv1VideoCodec,
+  patchAv1ConfigInMoov,
+  patchAv1ConfigInMp4Buffer,
+} from "../utils/av1Mp4Patch";
 import type { OffscreenDashMuxSpec } from "./protocol";
 
 export interface DashMuxWritableChunk {
@@ -68,6 +75,7 @@ export interface DashMuxProgressUpdate {
   percent: number;
   loaded: number;
   total: number;
+  totalIsExact?: boolean;
   force?: boolean;
   routeSwitched?: boolean;
 }
@@ -140,18 +148,71 @@ interface WrappedWritableStream {
   forceAbort(reason?: unknown): Promise<void>;
 }
 
+interface WrappedWritableBeforeCloseContext {
+  maxWrittenEnd: number;
+  writePatch(chunk: DashMuxWritableChunk): Promise<void>;
+}
+
 /**
  * Wraps an OPFS `FileSystemWritableFileStream` (or mock writable object supporting
  * `{ type: "write", data, position }`) into a standard `WritableStream` instance
  * required by `mediabunny`'s `StreamTarget`, while keeping an unlocked `forceAbort`
- * escape hatch for deterministic cleanup on cancellation or failure.
+ * escape hatch for deterministic cleanup on cancellation or failure and an optional
+ * `beforeClose` hook for in-place trailing `moov` patching before `close()`.
  */
 function wrapWritableForStreamTarget(
   rawWritable: DashMuxWritableLike,
+  options?: {
+    beforeClose?: (ctx: WrappedWritableBeforeCloseContext) => Promise<void>;
+  },
 ): WrappedWritableStream {
   const hasWrite = typeof rawWritable.write === "function";
   const hasGetWriter = typeof rawWritable.getWriter === "function";
+  const beforeClose = options?.beforeClose;
   let underlyingWriter: WritableStreamDefaultWriter<unknown> | null = null;
+  let maxWrittenEnd = 0;
+  let seqCursor = 0;
+
+  const recordWriteSpan = (chunk: unknown): void => {
+    if (chunk instanceof Uint8Array) {
+      seqCursor += chunk.byteLength;
+      if (seqCursor > maxWrittenEnd) maxWrittenEnd = seqCursor;
+      return;
+    }
+    if (chunk && typeof chunk === "object") {
+      const c = chunk as {
+        data?: unknown;
+        position?: unknown;
+      };
+      const dataLen =
+        c.data instanceof Uint8Array
+          ? c.data.byteLength
+          : c.data instanceof ArrayBuffer
+            ? c.data.byteLength
+            : ArrayBuffer.isView(c.data)
+              ? c.data.byteLength
+              : 0;
+      if (dataLen > 0) {
+        const startPos =
+          typeof c.position === "number" &&
+          Number.isFinite(c.position) &&
+          c.position >= 0
+            ? c.position
+            : seqCursor;
+        seqCursor = startPos + dataLen;
+        if (seqCursor > maxWrittenEnd) maxWrittenEnd = seqCursor;
+      }
+    }
+  };
+
+  const writeRaw = async (chunk: unknown): Promise<void> => {
+    if (underlyingWriter) {
+      await underlyingWriter.write(chunk);
+    } else {
+      await rawWritable.write(chunk as Uint8Array | DashMuxWritableChunk);
+    }
+    recordWriteSpan(chunk);
+  };
 
   const stream = new WritableStream<unknown>({
     start() {
@@ -160,13 +221,15 @@ function wrapWritableForStreamTarget(
       }
     },
     async write(chunk) {
-      if (underlyingWriter) {
-        await underlyingWriter.write(chunk);
-      } else {
-        await rawWritable.write(chunk as Uint8Array | DashMuxWritableChunk);
-      }
+      await writeRaw(chunk);
     },
     async close() {
+      if (beforeClose) {
+        await beforeClose({
+          maxWrittenEnd,
+          writePatch: (patchChunk) => writeRaw(patchChunk),
+        });
+      }
       if (underlyingWriter) {
         await underlyingWriter.close();
         try {
@@ -259,6 +322,7 @@ interface MediabunnyLike {
   };
   Mp4OutputFormat: new (options?: {
     fastStart?: false | "in-memory" | "reserve" | "fragmented";
+    onMoov?: (data: Uint8Array, position: number) => void;
   }) => unknown;
   WebMOutputFormat?: new () => unknown;
   StreamTarget?: new (
@@ -445,6 +509,7 @@ export async function runDashMuxToOpfs(
       percent,
       loaded,
       total: displayTotal,
+      totalIsExact: bothExact,
       force,
       ...(routeSwitched ? { routeSwitched: true } : {}),
     });
@@ -593,6 +658,7 @@ export async function runDashMuxToOpfs(
       percent: highWaterPercent,
       loaded: totalInputBytes,
       total: totalInputBytes,
+      totalIsExact: true,
       force: true,
     });
 
@@ -683,10 +749,39 @@ export async function runDashMuxToOpfs(
         ? Math.floor(params.maxBufferTargetBytes)
         : DEFAULT_MAX_DASH_BUFFER_TARGET_BYTES;
 
+    const isAv1Mp4 = outputContainer === "mp4" && isAv1VideoCodec(vCodec);
+    let av1SeqHeaderObu: Uint8Array | null = null;
+    let capturedMoov: { data: Uint8Array; position: number } | null = null;
+
     let bufferTarget: { buffer: ArrayBuffer | null } | null = null;
     let target: unknown;
     if (useStreamTarget && outputSink.rawWritable && mb.StreamTarget) {
-      wrappedWritable = wrapWritableForStreamTarget(outputSink.rawWritable);
+      wrappedWritable = wrapWritableForStreamTarget(outputSink.rawWritable, {
+        beforeClose: isAv1Mp4
+          ? async ({ maxWrittenEnd, writePatch }) => {
+              if (
+                !av1SeqHeaderObu ||
+                !capturedMoov ||
+                capturedMoov.position < 0 ||
+                capturedMoov.position + capturedMoov.data.byteLength !==
+                  maxWrittenEnd
+              ) {
+                return;
+              }
+              const patchedMoov = patchAv1ConfigInMoov(
+                capturedMoov.data,
+                av1SeqHeaderObu,
+              );
+              if (patchedMoov) {
+                await writePatch({
+                  type: "write",
+                  position: capturedMoov.position,
+                  data: patchedMoov,
+                });
+              }
+            }
+          : undefined,
+      });
       target = new mb.StreamTarget(wrappedWritable.stream, {
         chunked: true,
         chunkSize: 8 * 1024 * 1024,
@@ -705,7 +800,16 @@ export async function runDashMuxToOpfs(
     const format =
       outputContainer === "webm"
         ? new mb.WebMOutputFormat!()
-        : new mb.Mp4OutputFormat({ fastStart: false });
+        : new mb.Mp4OutputFormat({
+            fastStart: false,
+            ...(isAv1Mp4
+              ? {
+                  onMoov(data: Uint8Array, position: number) {
+                    capturedMoov = { data, position };
+                  },
+                }
+              : {}),
+          });
     output = new mb.Output({ format, target });
 
     const vOut = new mb.EncodedVideoPacketSource(vCodec);
@@ -755,6 +859,11 @@ export async function runDashMuxToOpfs(
         (aNext.done || vNext.value.timestamp <= aNext.value.timestamp);
       if (takeVideo) {
         const pkt = vNext.value;
+        if (isAv1Mp4 && !av1SeqHeaderObu && pkt.data) {
+          av1SeqHeaderObu = extractAv1SequenceHeaderObu(
+            pkt.data as Uint8Array | ArrayBuffer | ArrayBufferView,
+          );
+        }
         await vOut.add(
           pkt,
           vFirst && vDecoderConfig
@@ -790,10 +899,22 @@ export async function runDashMuxToOpfs(
         percent: muxPct,
         loaded: totalInputBytes,
         total: totalInputBytes,
+        totalIsExact: true,
       });
     }
 
     assertNotAborted(signal);
+    if (
+      isAv1Mp4 &&
+      !av1SeqHeaderObu &&
+      vDecoderConfig &&
+      typeof vDecoderConfig === "object"
+    ) {
+      const desc = (vDecoderConfig as { description?: unknown }).description;
+      av1SeqHeaderObu = extractAv1SequenceHeaderFromAv1C(
+        desc as Uint8Array | ArrayBuffer | ArrayBufferView | null | undefined,
+      );
+    }
     vOut.close();
     aOut.close();
     await output.finalize();
@@ -809,7 +930,14 @@ export async function runDashMuxToOpfs(
       if (!outBuf || outBuf.byteLength === 0) {
         throw makeCodedMuxError("MUX_EMPTY_OUTPUT", "无损合流输出为空");
       }
-      await outputSink.write(new Uint8Array(outBuf));
+      let outBytes: Uint8Array = new Uint8Array(outBuf);
+      if (isAv1Mp4 && av1SeqHeaderObu) {
+        const patched = patchAv1ConfigInMp4Buffer(outBytes, av1SeqHeaderObu);
+        if (patched) {
+          outBytes = patched;
+        }
+      }
+      await outputSink.write(outBytes);
     }
 
     highWaterPercent = Math.max(highWaterPercent, 98);
@@ -819,6 +947,7 @@ export async function runDashMuxToOpfs(
       percent: highWaterPercent,
       loaded: totalInputBytes,
       total: totalInputBytes,
+      totalIsExact: true,
       force: true,
     });
 

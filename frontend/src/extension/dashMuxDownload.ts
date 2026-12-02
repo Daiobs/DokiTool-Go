@@ -115,6 +115,7 @@ export interface DashMuxProgressReporter {
       statusText: string;
       loaded: number;
       total: number;
+      totalIsExact?: boolean;
       percent?: number;
       speed?: number;
       routeSwitched?: boolean;
@@ -240,6 +241,9 @@ export async function executeDashMux(
             statusText: update.statusText,
             loaded: update.loaded,
             total: update.total,
+            ...(update.totalIsExact !== undefined
+              ? { totalIsExact: update.totalIsExact }
+              : {}),
             percent: update.percent,
             ...(update.status === "muxing" ? { speed: 0 } : {}),
             ...(update.routeSwitched ? { routeSwitched: true } : {}),

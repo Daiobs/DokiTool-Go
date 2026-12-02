@@ -2,6 +2,13 @@ import test, { before } from "node:test";
 import assert from "node:assert/strict";
 import * as mediabunny from "mediabunny";
 import {
+  extractAv1SequenceHeaderFromAv1C,
+  extractAv1SequenceHeaderObu,
+  inspectAv1ConfigBoxesInMp4,
+  patchAv1ConfigInMoov,
+  patchAv1ConfigInMp4Buffer,
+} from "../src/utils/av1Mp4Patch.js";
+import {
   loadExtensionFlowModules,
   createMockOpfs,
   createTrackedUrlApi,
@@ -14,13 +21,19 @@ let extensionDownloadMod;
 let youtubeMuxMod;
 let uiTargetHelpersMod;
 let opfsStreamTransferMod;
+let downloadCoordinatorMod;
+let storageMod;
 
 before(async () => {
   const mods = await loadExtensionFlowModules();
   extensionDownloadMod = mods.extensionDownloadMod;
   uiTargetHelpersMod = mods.uiTargetHelpersMod;
   opfsStreamTransferMod = mods.opfsStreamTransferMod;
+  storageMod = await import("../src/extension/storage.ts");
   youtubeMuxMod = await import("../src/extension/youtubeMuxDownload.ts");
+  downloadCoordinatorMod = await import(
+    "../src/extension/bg/downloadCoordinator.ts"
+  );
 });
 
 /**
@@ -1031,12 +1044,19 @@ test("[Process SLO 3] Cross-channel contract across direct_file, dash_mux, hls, 
         const name = `slo-${Date.now()}.tmp`;
         const h = await dir.getFileHandle(name, { create: true });
         const w = await h.createWritable();
+        let closed = false;
         return {
           tempName: name,
           async write(c) { await w.write(c); },
           async writeAt(pos, c) { await w.write({ type: "write", position: pos, data: c }); },
-          async closeAndGetBlob() { await w.close(); return h.getFile(); },
-          async cleanup() { await dir.removeEntry(name).catch(() => {}); },
+          async closeAndGetBlob() { closed = true; await w.close(); return h.getFile(); },
+          async cleanup() {
+            if (!closed) {
+              closed = true;
+              await w.abort?.().catch(() => {});
+            }
+            await dir.removeEntry(name).catch(() => {});
+          },
         };
       },
       signal: new AbortController().signal,
@@ -1241,5 +1261,753 @@ test("[Process SLO 3] Cross-channel contract across direct_file, dash_mux, hls, 
     } finally {
       executor.dispose();
     }
+  }
+});
+
+const SAMPLE_AV1_SEQ_HEADER_OBU = new Uint8Array([
+  0x0a, 0x0b, 0x00, 0x00, 0x00, 0x04, 0x3c, 0xfe, 0xcc, 0x6a, 0xf9, 0x80, 0x40,
+]);
+
+/**
+ * Generates a realistic fragmented AV1+AAC fixture whose first video sample
+ * begins with an optional Temporal Delimiter OBU (`0x12 0x00`) followed by a
+ * genuine `OBU_SEQUENCE_HEADER` (`obu_type === 1`) and a frame OBU.
+ */
+async function createRealisticAv1TrackBuffers() {
+  const videoTarget = new mediabunny.BufferTarget();
+  const videoOut = new mediabunny.Output({
+    format: new mediabunny.Mp4OutputFormat({ fastStart: "fragmented" }),
+    target: videoTarget,
+  });
+  const videoSrc = new mediabunny.EncodedVideoPacketSource("av1");
+  videoOut.addVideoTrack(videoSrc);
+  await videoOut.start();
+
+  // Frame 0: Temporal Delimiter (0x12 0x00) + OBU_SEQUENCE_HEADER + dummy frame OBU (0x32 0x10 ...)
+  const frameObu = new Uint8Array(18);
+  frameObu[0] = 0x32; // obu_type=6 (OBU_FRAME), has_size_field=1
+  frameObu[1] = 16;
+  frameObu.fill(0xaa, 2);
+
+  const keyPacket = new Uint8Array(
+    2 + SAMPLE_AV1_SEQ_HEADER_OBU.byteLength + frameObu.byteLength,
+  );
+  keyPacket[0] = 0x12; // Temporal Delimiter OBU
+  keyPacket[1] = 0x00;
+  keyPacket.set(SAMPLE_AV1_SEQ_HEADER_OBU, 2);
+  keyPacket.set(frameObu, 2 + SAMPLE_AV1_SEQ_HEADER_OBU.byteLength);
+
+  const deltaPacket = new Uint8Array(2 + frameObu.byteLength);
+  deltaPacket[0] = 0x12;
+  deltaPacket[1] = 0x00;
+  deltaPacket.set(frameObu, 2);
+
+  const videoCfg = {
+    codec: "av01.0.01M.08",
+    codedWidth: 320,
+    codedHeight: 184,
+  };
+
+  for (let i = 0; i < 6; i++) {
+    await videoSrc.add(
+      new mediabunny.EncodedPacket(
+        i === 0 ? keyPacket : deltaPacket,
+        i === 0 ? "key" : "delta",
+        i * 0.04,
+        0.04,
+      ),
+      i === 0 ? { decoderConfig: videoCfg } : undefined,
+    );
+  }
+  videoSrc.close();
+  await videoOut.finalize();
+
+  const audioTarget = new mediabunny.BufferTarget();
+  const audioOut = new mediabunny.Output({
+    format: new mediabunny.Mp4OutputFormat({ fastStart: "fragmented" }),
+    target: audioTarget,
+  });
+  const audioSrc = new mediabunny.EncodedAudioPacketSource("aac");
+  audioOut.addAudioTrack(audioSrc);
+  await audioOut.start();
+  const audioFrame = new Uint8Array(512);
+  audioFrame[0] = 0xde;
+  for (let i = 0; i < 6; i++) {
+    await audioSrc.add(
+      new mediabunny.EncodedPacket(audioFrame, "key", i * 0.04, 0.04),
+      i === 0
+        ? {
+            decoderConfig: {
+              codec: "mp4a.40.2",
+              numberOfChannels: 2,
+              sampleRate: 48000,
+              description: new Uint8Array([0x11, 0x90]),
+            },
+          }
+        : undefined,
+    );
+  }
+  audioSrc.close();
+  await audioOut.finalize();
+
+  return {
+    videoBytes: new Uint8Array(videoTarget.buffer),
+    audioBytes: new Uint8Array(audioTarget.buffer),
+  };
+}
+
+function assertValidPatchedAv1Mp4(mp4Bytes, label) {
+  const boxes = inspectAv1ConfigBoxesInMp4(mp4Bytes);
+  assert.equal(boxes.length, 1, `${label}: expected exactly 1 av1C box`);
+  const av1c = boxes[0];
+  assert.ok(
+    av1c.payloadLength > 4,
+    `${label}: av1C payloadLength must be > 4 (got ${av1c.payloadLength})`,
+  );
+  assert.equal(
+    av1c.payloadLength,
+    4 + SAMPLE_AV1_SEQ_HEADER_OBU.byteLength,
+    `${label}: av1C payload must equal 4-byte header + Sequence Header OBU`,
+  );
+  assert.deepEqual(
+    Array.from(av1c.configObus),
+    Array.from(SAMPLE_AV1_SEQ_HEADER_OBU),
+    `${label}: av1C configOBUs must contain exact Sequence Header OBU`,
+  );
+  const extracted = extractAv1SequenceHeaderObu(av1c.configObus);
+  assert.ok(extracted, `${label}: configOBUs must parse as valid OBU_SEQUENCE_HEADER`);
+  // Patcher must be idempotent once configOBUs is present
+  assert.equal(
+    patchAv1ConfigInMp4Buffer(mp4Bytes, SAMPLE_AV1_SEQ_HEADER_OBU),
+    null,
+    `${label}: already-patched AV1 MP4 must be a safe no-op`,
+  );
+}
+
+test("[Process SLO 4] AV1 MP4 av1C configOBUs (Apple VideoToolbox -12911 fix): OBU extraction + YouTube two-phase OPFS + Bilibili DASH (StreamTarget & BufferTarget) + YouTube 1x pull-stream fallback (OPFS & BufferTarget)", async () => {
+  // 4A) Pure OBU extraction edge cases
+  {
+    const withTdAndMeta = new Uint8Array([
+      0x12, 0x00, // Temporal Delimiter (obu_type=2)
+      0x2a, 0x02, 0x01, 0x02, // Metadata OBU (obu_type=5, size=2)
+      ...SAMPLE_AV1_SEQ_HEADER_OBU,
+      0x32, 0x01, 0xff, // Frame OBU
+    ]);
+    assert.deepEqual(
+      Array.from(extractAv1SequenceHeaderObu(withTdAndMeta)),
+      Array.from(SAMPLE_AV1_SEQ_HEADER_OBU),
+      "must skip Temporal Delimiter (0x12 0x00) and Metadata OBUs to extract OBU_SEQUENCE_HEADER",
+    );
+    assert.equal(
+      extractAv1SequenceHeaderObu(new Uint8Array([0x8a, 0x01, 0x00])),
+      null,
+      "must reject OBU with forbidden MSB=1",
+    );
+    assert.equal(
+      extractAv1SequenceHeaderObu(new Uint8Array([0x08, 0x00, 0x00])),
+      null,
+      "must reject OBU without obu_has_size_field",
+    );
+    const fullAv1C = new Uint8Array([
+      0x81, 0x01, 0x0c, 0x00,
+      ...SAMPLE_AV1_SEQ_HEADER_OBU,
+    ]);
+    assert.deepEqual(
+      Array.from(extractAv1SequenceHeaderFromAv1C(fullAv1C)),
+      Array.from(SAMPLE_AV1_SEQ_HEADER_OBU),
+      "fallback av1C description extractor must recover Sequence Header OBU",
+    );
+    assert.equal(
+      patchAv1ConfigInMoov(new Uint8Array([0, 0, 0, 8, 0x6d, 0x6f, 0x6f, 0x76]), SAMPLE_AV1_SEQ_HEADER_OBU),
+      null,
+      "empty moov without av1C must return null",
+    );
+  }
+
+  const av1Tracks = await createRealisticAv1TrackBuffers();
+
+  // 4B) YouTube two-phase OPFS (`youtube_mux` -> dashMuxEngine StreamTarget)
+  {
+    const videoUrl = `https://rr1---sn-av1c.googlevideo.com/videoplayback?itag=399&clen=${av1Tracks.videoBytes.byteLength}`;
+    const audioUrl = `https://rr1---sn-av1c.googlevideo.com/videoplayback?itag=140&clen=${av1Tracks.audioBytes.byteLength}`;
+    const opfs = createMockOpfs({ quota: 200_000_000 });
+    const urlApi = createTrackedUrlApi();
+    const net = createGooglevideoRangeFetch({
+      videoBytes: av1Tracks.videoBytes,
+      audioBytes: av1Tracks.audioBytes,
+      videoItag: "399",
+      audioItag: "140",
+    });
+    const modes = [];
+    const errors = [];
+    let handedOffBytes = null;
+
+    let executor;
+    executor = extensionDownloadMod.createOffscreenDownloadExecutor({
+      fetchImpl: net.fetchImpl,
+      opfsStorage: opfs.storage,
+      webLocks: opfs.locks,
+      urlApi,
+      mediabunnyImpl: mediabunny,
+      onYouTubeMuxModeSelected: (_id, mode) => modes.push(mode),
+      onError: (msg) => errors.push(msg),
+      async handoffBlobDownload(msg) {
+        const blob = urlApi.activeBlobs.get(msg.blobUrl);
+        handedOffBytes = new Uint8Array(await blob.arrayBuffer());
+        setTimeout(() => {
+          executor.releaseBlob({
+            taskId: msg.taskId,
+            blobUrl: msg.blobUrl,
+            opfsTempName: msg.opfsTempName,
+          });
+        }, 0);
+        return { chromeDownloadId: 401 };
+      },
+    });
+    try {
+      executor.startTask("yt-av1c-twophase", {
+        kind: "youtube_mux",
+        apiOrigin: "https://snap.dokitool.com",
+        routes: [videoUrl],
+        filename: "yt-av1c.mp4",
+        mimeType: "video/mp4",
+        youtubeMux: {
+          videoUrl,
+          audioUrl,
+          videoSize: av1Tracks.videoBytes.byteLength,
+          audioSize: av1Tracks.audioBytes.byteLength,
+          outputContainer: "mp4",
+        },
+      });
+      await executor.waitForIdle();
+      assert.equal(errors.length, 0, `unexpected errors: ${JSON.stringify(errors)}`);
+      assert.deepEqual(modes, ["two_phase_opfs"]);
+      assert.ok(handedOffBytes && handedOffBytes.byteLength > 0);
+      assertValidPatchedAv1Mp4(handedOffBytes, "youtube_mux two_phase_opfs");
+
+      const verifyIn = new mediabunny.Input({
+        source: new mediabunny.BufferSource(handedOffBytes),
+        formats: [mediabunny.MP4],
+      });
+      try {
+        assert.equal(await (await verifyIn.getPrimaryVideoTrack()).getCodec(), "av1");
+        assert.equal(await (await verifyIn.getPrimaryAudioTrack()).getCodec(), "aac");
+      } finally {
+        verifyIn.dispose();
+      }
+      assert.equal(opfs.files.size, 0);
+    } finally {
+      executor.dispose();
+    }
+  }
+
+  // 4C) Bilibili AV1 DASH (`dash_mux` -> both StreamTarget OPFS and BufferTarget fallback)
+  for (const useOpfs of [true, false]) {
+    const vUrl = "https://upos-sz-mirrorcos.bilivideo.com/av1c-dash-v.m4s";
+    const aUrl = "https://upos-sz-mirrorcos.bilivideo.com/av1c-dash-a.m4s";
+    const opfs = useOpfs ? createMockOpfs({ quota: 200_000_000 }) : null;
+    const urlApi = createTrackedUrlApi();
+    const errors = [];
+    let handedOffBytes = null;
+
+    let executor;
+    executor = extensionDownloadMod.createOffscreenDownloadExecutor({
+      fetchImpl: async (rawUrl) => {
+        const isV = String(rawUrl) === vUrl;
+        const buf = isV ? av1Tracks.videoBytes : av1Tracks.audioBytes;
+        return new Response(buf.slice(), {
+          status: 200,
+          headers: {
+            "Content-Type": isV ? "video/mp4" : "audio/mp4",
+            "Content-Length": String(buf.byteLength),
+          },
+        });
+      },
+      opfsStorage: useOpfs ? opfs.storage : null,
+      webLocks: useOpfs ? opfs.locks : null,
+      urlApi,
+      mediabunnyImpl: mediabunny,
+      onError: (msg) => errors.push(msg),
+      async handoffBlobDownload(msg) {
+        const blob = urlApi.activeBlobs.get(msg.blobUrl);
+        handedOffBytes = new Uint8Array(await blob.arrayBuffer());
+        setTimeout(() => {
+          executor.releaseBlob({
+            taskId: msg.taskId,
+            blobUrl: msg.blobUrl,
+            opfsTempName: msg.opfsTempName,
+          });
+        }, 0);
+        return { chromeDownloadId: useOpfs ? 402 : 403 };
+      },
+    });
+    try {
+      executor.startTask(useOpfs ? "bili-av1c-stream" : "bili-av1c-buffer", {
+        kind: "dash_mux",
+        apiOrigin: "https://snap.dokitool.com",
+        routes: [vUrl],
+        filename: "bili-av1c.mp4",
+        mimeType: "video/mp4",
+        dashMux: {
+          videoRoutes: [vUrl],
+          audioRoutes: [aUrl],
+          videoSize: av1Tracks.videoBytes.byteLength,
+          audioSize: av1Tracks.audioBytes.byteLength,
+          outputContainer: "mp4",
+        },
+      });
+      await executor.waitForIdle();
+      assert.equal(errors.length, 0, `unexpected errors (useOpfs=${useOpfs}): ${JSON.stringify(errors)}`);
+      assert.ok(handedOffBytes && handedOffBytes.byteLength > 0);
+      assertValidPatchedAv1Mp4(
+        handedOffBytes,
+        useOpfs ? "dash_mux StreamTarget OPFS" : "dash_mux BufferTarget",
+      );
+      if (opfs) assert.equal(opfs.files.size, 0);
+    } finally {
+      executor.dispose();
+    }
+  }
+
+  // 4D) YouTube 1x pull-streaming fallback (`youtubeHelperCore.js` -> both OPFS StreamTarget & BufferTarget)
+  for (const mode of ["low_quota_opfs", "no_opfs_buffer"]) {
+    const videoUrl = `https://rr2---sn-av1c-fb.googlevideo.com/videoplayback?itag=399&clen=${av1Tracks.videoBytes.byteLength}`;
+    const audioUrl = `https://rr2---sn-av1c-fb.googlevideo.com/videoplayback?itag=140&clen=${av1Tracks.audioBytes.byteLength}`;
+    const totalInput = av1Tracks.videoBytes.byteLength + av1Tracks.audioBytes.byteLength;
+    const opfs =
+      mode === "low_quota_opfs"
+        ? createMockOpfs({ quota: Math.floor(totalInput * 1.6) }) // < 2.2x -> triggers 1x pull fallback in OPFS
+        : null;
+    const urlApi = createTrackedUrlApi();
+    const net = createGooglevideoRangeFetch({
+      videoBytes: av1Tracks.videoBytes,
+      audioBytes: av1Tracks.audioBytes,
+      videoItag: "399",
+      audioItag: "140",
+    });
+    const modes = [];
+    const errors = [];
+    let handedOffBytes = null;
+
+    let executor;
+    executor = extensionDownloadMod.createOffscreenDownloadExecutor({
+      fetchImpl: net.fetchImpl,
+      opfsStorage: opfs ? opfs.storage : null,
+      webLocks: opfs ? opfs.locks : null,
+      urlApi,
+      mediabunnyImpl: mediabunny,
+      onYouTubeMuxModeSelected: (_id, m) => modes.push(m),
+      onError: (msg) => errors.push(msg),
+      async handoffBlobDownload(msg) {
+        const blob = urlApi.activeBlobs.get(msg.blobUrl);
+        handedOffBytes = new Uint8Array(await blob.arrayBuffer());
+        setTimeout(() => {
+          executor.releaseBlob({
+            taskId: msg.taskId,
+            blobUrl: msg.blobUrl,
+            opfsTempName: msg.opfsTempName,
+          });
+        }, 0);
+        return { chromeDownloadId: mode === "low_quota_opfs" ? 404 : 405 };
+      },
+    });
+    try {
+      executor.startTask(`yt-av1c-fallback-${mode}`, {
+        kind: "youtube_mux",
+        apiOrigin: "https://snap.dokitool.com",
+        routes: [videoUrl],
+        filename: `yt-av1c-${mode}.mp4`,
+        mimeType: "video/mp4",
+        youtubeMux: {
+          videoUrl,
+          audioUrl,
+          videoSize: av1Tracks.videoBytes.byteLength,
+          audioSize: av1Tracks.audioBytes.byteLength,
+          outputContainer: "mp4",
+        },
+      });
+      await executor.waitForIdle();
+      assert.equal(errors.length, 0, `unexpected errors (${mode}): ${JSON.stringify(errors)}`);
+      assert.deepEqual(modes, ["pull_stream_fallback"]);
+      assert.ok(handedOffBytes && handedOffBytes.byteLength > 0);
+      assertValidPatchedAv1Mp4(handedOffBytes, `youtube_mux pull_stream_fallback (${mode})`);
+      const verifyIn = new mediabunny.Input({
+        source: new mediabunny.BufferSource(handedOffBytes),
+        formats: [mediabunny.MP4],
+      });
+      try {
+        assert.equal(await (await verifyIn.getPrimaryVideoTrack()).getCodec(), "av1");
+        assert.equal(await (await verifyIn.getPrimaryAudioTrack()).getCodec(), "aac");
+      } finally {
+        verifyIn.dispose();
+      }
+      if (opfs) assert.equal(opfs.files.size, 0);
+    } finally {
+      executor.dispose();
+    }
+  }
+});
+
+test("[Process SLO 5] ETA totalIsExact end-to-end suppression for estimated totals & youtubeMuxDownload response validation hardening", async () => {
+  // 5A) Direct formatRemainingEta unit check with totalIsExact
+  assert.equal(
+    uiTargetHelpersMod.formatRemainingEta(
+      2 * 1024 * 1024,
+      10 * 1024 * 1024,
+      1024 * 1024,
+      "downloading",
+      true,
+    ),
+    "剩余 8 秒",
+  );
+  assert.equal(
+    uiTargetHelpersMod.formatRemainingEta(
+      2 * 1024 * 1024,
+      10 * 1024 * 1024,
+      1024 * 1024,
+      "downloading",
+      false,
+    ),
+    "",
+    "estimated-only total (totalIsExact === false) must never fabricate an ETA countdown",
+  );
+
+  // 5B) End-to-end propagation: direct_file without Content-Length (only spec.sizeBytes estimate)
+  //     flows totalIsExact: false through offscreen -> downloadCoordinator -> task -> formatRemainingEta === ""
+  {
+    const chunkA = makeDeterministicPayload(512 * 1024, 11);
+    const chunkB = makeDeterministicPayload(512 * 1024, 12);
+    const estimatedTotal = 4 * 1024 * 1024;
+    const opfs = createMockOpfs({ quota: 50_000_000 });
+    const urlApi = createTrackedUrlApi();
+    const tasksMap = new Map();
+    let fakeNow = 10_000;
+    const observedCoordinatorTasks = [];
+
+    const storage = storageMod.createExtensionStorage({
+      chromeStorage: {
+        local: {
+          async get() { return {}; },
+          async set() {},
+        },
+      },
+    });
+    const coordinator = downloadCoordinatorMod.createDownloadCoordinator({
+      chromeApi: { runtime: { id: "test-ext-id" } },
+      storage,
+      nowFn: () => fakeNow,
+      offscreenIdleCloseMs: 60_000,
+      isDisposed: () => false,
+      nextId: (p) => `${p}-1`,
+      tasks: tasksMap,
+      parseAbortControllers: new Map(),
+      pendingBlobDownloads: new Map(),
+      insertOrUpdateTask: (t) => tasksMap.set(t.taskId, t),
+      countActiveTasks: () => 1,
+      trackBackgroundJob: (p) => p,
+      notifyIfCompletelyIdle: () => {},
+      updateBadge: () => {},
+      broadcastTasksUpdated: async () => {
+        const t = tasksMap.get("task-est-1");
+        if (t) observedCoordinatorTasks.push({ ...t });
+      },
+      syncDynamicDnrRules: async () => [],
+      resolveExtraAllowedMediaOrigins: async () => [],
+      prepareSpecForDispatch: async () => ({ ok: false }),
+    });
+    tasksMap.set("task-est-1", {
+      taskId: "task-est-1",
+      title: "Estimated Size Video",
+      filename: "est.mp4",
+      platform: "douyin",
+      status: "downloading",
+      statusText: "正在准备下载...",
+      percent: 0,
+      loaded: 0,
+      total: estimatedTotal,
+      speed: 0,
+      createdAt: fakeNow,
+      updatedAt: fakeNow,
+    });
+
+    const progressMsgs = [];
+    const errors = [];
+    let executor;
+    executor = extensionDownloadMod.createOffscreenDownloadExecutor({
+      fetchImpl: async () => {
+        // Respond 200 OK WITHOUT Content-Length (streaming estimated total only)
+        const stream = new ReadableStream({
+          async start(controller) {
+            fakeNow += 300;
+            controller.enqueue(chunkA);
+            await new Promise((r) => setTimeout(r, 5));
+            fakeNow += 300;
+            controller.enqueue(chunkB);
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "video/mp4" },
+        });
+      },
+      opfsStorage: opfs.storage,
+      webLocks: opfs.locks,
+      urlApi,
+      now: () => fakeNow,
+      progressThrottleMs: 0,
+      onProgress: (msg) => {
+        progressMsgs.push(msg);
+        void coordinator.handleOffscreenMessage(msg);
+      },
+      onError: (msg) => errors.push(msg),
+      async handoffBlobDownload(msg) {
+        setTimeout(() => {
+          executor.releaseBlob({
+            taskId: msg.taskId,
+            blobUrl: msg.blobUrl,
+            opfsTempName: msg.opfsTempName,
+          });
+        }, 0);
+        return { chromeDownloadId: 501 };
+      },
+    });
+    try {
+      executor.startTask("task-est-1", {
+        kind: "direct_file",
+        apiOrigin: "https://snap.dokitool.com",
+        routes: ["https://v3-web.douyinvod.com/est-video.mp4"],
+        filename: "est.mp4",
+        mimeType: "video/mp4",
+        sizeBytes: estimatedTotal,
+      });
+      await executor.waitForIdle();
+      await new Promise((r) => setTimeout(r, 10));
+
+      assert.equal(errors.length, 0, `unexpected errors: ${JSON.stringify(errors)}`);
+      const dlMsgs = progressMsgs.filter((m) => m.status === "downloading" && m.loaded > 0);
+      assert.ok(dlMsgs.length >= 1);
+      for (const m of dlMsgs) {
+        assert.equal(m.total, estimatedTotal);
+        assert.equal(
+          m.totalIsExact,
+          false,
+          "direct_file without Content-Length must propagate totalIsExact: false",
+        );
+      }
+      const coordDlTasks = observedCoordinatorTasks.filter(
+        (t) => t.status === "downloading" && t.loaded > 0,
+      );
+      assert.ok(coordDlTasks.length >= 1);
+      for (const t of coordDlTasks) {
+        assert.equal(t.totalIsExact, false);
+        assert.equal(
+          uiTargetHelpersMod.formatRemainingEta(
+            t.loaded,
+            t.total,
+            t.speed || 1024 * 1024,
+            t.status,
+            t.totalIsExact,
+          ),
+          "",
+          "SidePanel ETA must stay hidden when task.totalIsExact === false",
+        );
+      }
+    } finally {
+      executor.dispose();
+      coordinator.dispose();
+    }
+  }
+
+  // 5C) youtubeMuxDownload lightweight response validation:
+  //     - preserves 200 OK without Content-Range
+  //     - accepts 206 with exact Content-Range
+  //     - rejects 206 missing Content-Range / mismatched Content-Range / 200 with mismatched Content-Range
+  //     - rejects 200/206 text/html error page on both chunk fetch and range=0-0 probe
+  {
+    const sampleTrack = makeDeterministicPayload(64 * 1024, 99);
+    const baseSpec = {
+      kind: "youtube_mux",
+      apiOrigin: "https://snap.dokitool.com",
+      routes: [],
+      filename: "check.mp4",
+      youtubeMux: {
+        videoUrl: `https://rr1---sn-val.googlevideo.com/videoplayback?itag=399&clen=${sampleTrack.byteLength}`,
+        audioUrl: `https://rr1---sn-val.googlevideo.com/videoplayback?itag=140&clen=1024`,
+        outputContainer: "mp4",
+      },
+    };
+
+    const runFetchTrack = async ({ url, estimatedSize, fetchFn }) => {
+      const opfs = createMockOpfs({ quota: 50_000_000 });
+      const openOpfsSink = async (tid, mime, tag) => {
+        const dir = await opfs.storage.getDirectory();
+        const name = `${tid}-${tag || "t"}.tmp`;
+        const h = await dir.getFileHandle(name, { create: true });
+        const w = await h.createWritable();
+        let closed = false;
+        return {
+          tempName: name,
+          async write(c) { await w.write(c); },
+          async writeAt(pos, c) { await w.write({ type: "write", position: pos, data: c }); },
+          async closeAndGetBlob() { closed = true; await w.close(); return h.getFile(); },
+          async cleanup() {
+            if (!closed) {
+              closed = true;
+              await w.abort?.().catch(() => {});
+            }
+            await dir.removeEntry(name).catch(() => {});
+          },
+        };
+      };
+      try {
+        const res = await youtubeMuxMod.fetchYouTubeTrackToOpfs({
+          taskId: "yt-val",
+          spec: baseSpec,
+          trackParams: {
+            role: "video",
+            routes: [url],
+            estimatedSize,
+            signal: new AbortController().signal,
+            onProgress() {},
+          },
+          fetchFn,
+          openOpfsSink,
+          chunkSizeBytes: 32 * 1024,
+          concurrency: 2,
+          maxRetries: 0,
+          retryBaseDelayMs: 0,
+        });
+        await res.sink.cleanup();
+        return { ok: true, byteLength: res.byteLength, leftoverFiles: opfs.files.size };
+      } catch (err) {
+        return { ok: false, err, leftoverFiles: opfs.files.size };
+      }
+    };
+
+    // (1) Normal Googlevideo `?range=` returning 200 OK without Content-Range succeeds
+    const r200 = await runFetchTrack({
+      url: baseSpec.youtubeMux.videoUrl,
+      estimatedSize: sampleTrack.byteLength,
+      fetchFn: async (rawUrl) => {
+        const [s, e] = new URL(String(rawUrl)).searchParams.get("range").split("-").map(Number);
+        const slice = sampleTrack.subarray(s, e + 1);
+        return new Response(slice.slice(), {
+          status: 200,
+          headers: { "Content-Type": "video/mp4", "Content-Length": String(slice.byteLength) },
+        });
+      },
+    });
+    assert.equal(r200.ok, true);
+    assert.equal(r200.byteLength, sampleTrack.byteLength);
+    assert.equal(r200.leftoverFiles, 0);
+
+    // (2) Valid 206 Partial Content with exact matching Content-Range succeeds
+    const r206Ok = await runFetchTrack({
+      url: baseSpec.youtubeMux.videoUrl,
+      estimatedSize: sampleTrack.byteLength,
+      fetchFn: async (rawUrl) => {
+        const [s, e] = new URL(String(rawUrl)).searchParams.get("range").split("-").map(Number);
+        const slice = sampleTrack.subarray(s, e + 1);
+        return new Response(slice.slice(), {
+          status: 206,
+          headers: {
+            "Content-Type": "video/mp4",
+            "Content-Length": String(slice.byteLength),
+            "Content-Range": `bytes ${s}-${e}/${sampleTrack.byteLength}`,
+          },
+        });
+      },
+    });
+    assert.equal(r206Ok.ok, true);
+    assert.equal(r206Ok.byteLength, sampleTrack.byteLength);
+    assert.equal(r206Ok.leftoverFiles, 0);
+
+    // (3) 206 missing Content-Range is rejected
+    const r206Missing = await runFetchTrack({
+      url: baseSpec.youtubeMux.videoUrl,
+      estimatedSize: sampleTrack.byteLength,
+      fetchFn: async (rawUrl) => {
+        const [s, e] = new URL(String(rawUrl)).searchParams.get("range").split("-").map(Number);
+        const slice = sampleTrack.subarray(s, e + 1);
+        return new Response(slice.slice(), {
+          status: 206,
+          headers: { "Content-Type": "video/mp4", "Content-Length": String(slice.byteLength) },
+        });
+      },
+    });
+    assert.equal(r206Missing.ok, false);
+    assert.equal(r206Missing.err.code, "MUX_CONTENT_RANGE_MISMATCH");
+    assert.equal(r206Missing.leftoverFiles, 0);
+
+    // (4) 206 with mismatched start/end/total Content-Range is rejected
+    const r206Mismatch = await runFetchTrack({
+      url: baseSpec.youtubeMux.videoUrl,
+      estimatedSize: sampleTrack.byteLength,
+      fetchFn: async (rawUrl) => {
+        const [s, e] = new URL(String(rawUrl)).searchParams.get("range").split("-").map(Number);
+        const slice = sampleTrack.subarray(s, e + 1);
+        return new Response(slice.slice(), {
+          status: 206,
+          headers: {
+            "Content-Type": "video/mp4",
+            "Content-Length": String(slice.byteLength),
+            "Content-Range": `bytes ${s}-${e}/${sampleTrack.byteLength + 100}`,
+          },
+        });
+      },
+    });
+    assert.equal(r206Mismatch.ok, false);
+    assert.equal(r206Mismatch.err.code, "MUX_CONTENT_RANGE_MISMATCH");
+    assert.equal(r206Mismatch.leftoverFiles, 0);
+
+    // (5) 200 carrying a mismatched Content-Range header is also rejected
+    const r200BadCr = await runFetchTrack({
+      url: baseSpec.youtubeMux.videoUrl,
+      estimatedSize: sampleTrack.byteLength,
+      fetchFn: async (rawUrl) => {
+        const [s, e] = new URL(String(rawUrl)).searchParams.get("range").split("-").map(Number);
+        const slice = sampleTrack.subarray(s, e + 1);
+        return new Response(slice.slice(), {
+          status: 200,
+          headers: {
+            "Content-Type": "video/mp4",
+            "Content-Length": String(slice.byteLength),
+            "Content-Range": `bytes ${s + 1}-${e}/${sampleTrack.byteLength}`,
+          },
+        });
+      },
+    });
+    assert.equal(r200BadCr.ok, false);
+    assert.equal(r200BadCr.err.code, "MUX_CONTENT_RANGE_MISMATCH");
+    assert.equal(r200BadCr.leftoverFiles, 0);
+
+    // (6) text/html error page on chunk fetch is rejected
+    const rHtmlChunk = await runFetchTrack({
+      url: baseSpec.youtubeMux.videoUrl,
+      estimatedSize: sampleTrack.byteLength,
+      fetchFn: async () =>
+        new Response("<html><body>Blocked</body></html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        }),
+    });
+    assert.equal(rHtmlChunk.ok, false);
+    assert.equal(rHtmlChunk.err.code, "MUX_INVALID_CONTENT_TYPE");
+    assert.equal(rHtmlChunk.leftoverFiles, 0);
+
+    // (7) text/html error page on range=0-0 size probe (no clen / no estimatedSize) is rejected
+    const rHtmlProbe = await runFetchTrack({
+      url: "https://rr1---sn-val.googlevideo.com/videoplayback?itag=399",
+      estimatedSize: 0,
+      fetchFn: async () =>
+        new Response("<!doctype html><title>Error</title>", {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=UTF-8" },
+        }),
+    });
+    assert.equal(rHtmlProbe.ok, false);
+    assert.equal(rHtmlProbe.err.code, "MUX_INVALID_CONTENT_TYPE");
+    assert.equal(rHtmlProbe.leftoverFiles, 0);
   }
 });

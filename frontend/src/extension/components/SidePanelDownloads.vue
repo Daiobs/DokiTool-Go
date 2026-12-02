@@ -84,7 +84,13 @@ function formatTaskMetaTooltip(task: ExtensionDownloadTask): string {
   if (isActiveStatus(task.status)) {
     const speed = formatTransferSpeed(task.speed);
     if (speed) parts.push(speed);
-    const eta = formatRemainingEta(task.loaded, task.total, task.speed, task.status);
+    const eta = formatRemainingEta(
+      task.loaded,
+      task.total,
+      task.speed,
+      task.status,
+      task.totalIsExact,
+    );
     if (eta) parts.push(eta);
   }
   return parts.join(" · ");
@@ -368,10 +374,27 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
                 · {{ formatTransferSpeed(task.speed) }}
               </span>
               <span
-                v-if="formatRemainingEta(task.loaded, task.total, task.speed, task.status)"
+                v-if="
+                  formatRemainingEta(
+                    task.loaded,
+                    task.total,
+                    task.speed,
+                    task.status,
+                    task.totalIsExact,
+                  )
+                "
                 data-testid="task-eta"
               >
-                · {{ formatRemainingEta(task.loaded, task.total, task.speed, task.status) }}
+                ·
+                {{
+                  formatRemainingEta(
+                    task.loaded,
+                    task.total,
+                    task.speed,
+                    task.status,
+                    task.totalIsExact,
+                  )
+                }}
               </span>
             </template>
           </div>

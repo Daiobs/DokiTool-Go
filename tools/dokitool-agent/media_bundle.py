@@ -722,14 +722,15 @@ def build_multimodal_bundle(
     else:
         stem = sanitize_filename_stem(f"{data.get('platform', 'media')}_{base_id}")
     resolved_root = root.resolve()
-    bundle_dir = (resolved_root / f"{stem}_bundle").resolve()
-    if bundle_dir.parent != resolved_root:
+    raw_bundle_dir = resolved_root / f"{stem}_bundle"
+    if raw_bundle_dir.is_symlink():
+        raise SecurityError("Refusing to write into symlinked bundle directory")
+    bundle_dir = raw_bundle_dir.resolve()
+    if bundle_dir.parent != resolved_root or bundle_dir != raw_bundle_dir:
         raise SecurityError("Bundle directory escaped jailed output_dir")
-    if bundle_dir.exists() or bundle_dir.is_symlink():
-        if bundle_dir.is_symlink():
-            raise SecurityError("Refusing to write into symlinked bundle directory")
+    if raw_bundle_dir.exists():
         if not overwrite:
-            raise DownloadError(f"Bundle directory already exists (pass --overwrite to replace): {bundle_dir.name}")
+            raise DownloadError(f"Bundle directory already exists (pass --overwrite to replace): {raw_bundle_dir.name}")
 
     # Resolve deferred items once before variant selection and download so compact selection
     # and resolved per-item subtitles work without duplicate /api/resolve round trips.
@@ -1016,6 +1017,9 @@ def build_multimodal_bundle(
             return media_obj, kf_info, asr_info
 
         bundle_items_manifest: list[dict[str, Any]] | None = None
+        ok_item_count = 0
+        failed_item_count = 0
+        bundle_status = "ok"
         if all_items:
             raw_item_rows = dl_result.get("item_results") if isinstance(dl_result.get("item_results"), list) else []
             if not raw_item_rows:
@@ -1041,6 +1045,7 @@ def build_multimodal_bundle(
                 row_idx = int(row.get("index") or (len(bundle_items_manifest) + 1))
                 row_id = str(row.get("item_id") or f"item-{row_idx}")
                 if row.get("status") != "ok":
+                    failed_item_count += 1
                     bundle_items_manifest.append(
                         {
                             "index": row_idx,
@@ -1052,6 +1057,15 @@ def build_multimodal_bundle(
                     continue
                 row_files = row.get("files") if isinstance(row.get("files"), list) else []
                 if not row_files:
+                    failed_item_count += 1
+                    bundle_items_manifest.append(
+                        {
+                            "index": row_idx,
+                            "item_id": row_id,
+                            "status": "error",
+                            "error": {"code": "EMPTY_ITEM_FILES", "message": "download returned no files"},
+                        }
+                    )
                     continue
                 item_meta = items_by_id.get(row_id) or {"id": row_id, "type": "unknown"}
                 m_obj, kf_info, asr_info = _process_downloaded_item(
@@ -1065,6 +1079,7 @@ def build_multimodal_bundle(
                     primary_media_obj = m_obj
                     primary_kf_info = kf_info
                     primary_asr_info = asr_info
+                ok_item_count += 1
                 bundle_items_manifest.append(
                     {
                         "index": row_idx,
@@ -1076,6 +1091,14 @@ def build_multimodal_bundle(
                 )
             if primary_media_obj is None:
                 raise DownloadError("download_media returned no saved media files")
+            if failed_item_count > 0:
+                bundle_status = "partial"
+                partial_warn = (
+                    f"Partial bundle: {failed_item_count} of {len(bundle_items_manifest)} "
+                    f"item(s) failed to download; {ok_item_count} usable item(s) retained."
+                )
+                if partial_warn not in bundle_warnings:
+                    bundle_warnings.append(partial_warn)
             media_obj = primary_media_obj
             keyframes_info = primary_kf_info
             asr_audio_info = primary_asr_info
@@ -1102,6 +1125,7 @@ def build_multimodal_bundle(
 
         manifest: dict[str, Any] = {
             "bundle_schema_version": BUNDLE_SCHEMA_VERSION,
+            "status": bundle_status,
             "honesty": {
                 "semantic_video_understanding_executed": False,
                 "asr_transcription_executed": False,
@@ -1137,6 +1161,8 @@ def build_multimodal_bundle(
                 {
                     "all_items": True,
                     "item_count": len(bundle_items_manifest),
+                    "ok_item_count": ok_item_count,
+                    "failed_item_count": failed_item_count,
                     "items": bundle_items_manifest,
                 }
                 if bundle_items_manifest is not None
@@ -1167,27 +1193,30 @@ def build_multimodal_bundle(
                 retryable=False,
             )
 
-        # Atomic commit of staged directory into bundle_dir (with backup-and-restore on --overwrite)
-        if bundle_dir.is_symlink():
+        # Atomic commit of staged directory into raw_bundle_dir (with backup-and-restore on --overwrite)
+        if raw_bundle_dir.is_symlink():
             raise SecurityError("Refusing to write into symlinked bundle directory")
         backup_dir: Path | None = None
-        if bundle_dir.exists():
+        if raw_bundle_dir.exists():
             if not overwrite:
-                raise DownloadError(f"Bundle directory already exists (pass --overwrite to replace): {bundle_dir.name}")
+                raise DownloadError(f"Bundle directory already exists (pass --overwrite to replace): {raw_bundle_dir.name}")
             backup_dir = resolved_root / f".{stem}_old_{os.getpid()}_{time.monotonic_ns()}"
-            os.rename(bundle_dir, backup_dir)
+            os.rename(raw_bundle_dir, backup_dir)
         try:
-            os.rename(stage_dir, bundle_dir)
+            os.rename(stage_dir, raw_bundle_dir)
             committed = True
         except Exception:
-            if backup_dir is not None and backup_dir.exists() and not bundle_dir.exists():
+            if backup_dir is not None and backup_dir.exists() and not raw_bundle_dir.exists():
                 try:
-                    os.rename(backup_dir, bundle_dir)
+                    os.rename(backup_dir, raw_bundle_dir)
                 except OSError:
                     pass
             raise
         if backup_dir is not None and backup_dir.exists():
-            shutil.rmtree(backup_dir, ignore_errors=True)
+            if backup_dir.is_dir() and not backup_dir.is_symlink():
+                shutil.rmtree(backup_dir, ignore_errors=True)
+            else:
+                backup_dir.unlink(missing_ok=True)
     finally:
         if not committed and stage_dir.exists():
             shutil.rmtree(stage_dir, ignore_errors=True)
@@ -1209,7 +1238,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--api-base", default=os.environ.get("DOKITOOL_API_BASE", DEFAULT_API_BASE))
     p.add_argument("--platform", default=None)
     p.add_argument("--item-id", default=None)
-    p.add_argument("--all-items", action="store_true", help=f"Bundle all items in one /api/parse (fail-closed if >{MAX_MULTI_ITEM_DOWNLOAD} items).")
+    p.add_argument(
+        "--all-items",
+        action="store_true",
+        help=(
+            f"Bundle all items in one /api/parse using each item's default downloadable variant "
+            f"(fail-closed if >{MAX_MULTI_ITEM_DOWNLOAD} items; exits 4 with manifest status=partial if some items fail while others succeed)."
+        ),
+    )
     p.add_argument("--variant-id", default=None)
     p.add_argument("--allow-write", action="store_true", help="Required opt-in for local disk writes.")
     p.add_argument("--output-dir", required=True, help="Jailed local output directory.")
@@ -1222,7 +1258,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--scene-threshold", type=float, default=DEFAULT_SCENE_THRESHOLD)
     p.add_argument("--min-gap-sec", type=float, default=DEFAULT_MIN_GAP_SEC)
     p.add_argument("--max-asr-wav-bytes", type=int, default=DEFAULT_MAX_ASR_WAV_BYTES, help=f"Max 16kHz mono PCM WAV bytes (default: {DEFAULT_MAX_ASR_WAV_BYTES}, hard cap: {HARD_MAX_ASR_WAV_BYTES}).")
-    p.add_argument("--max-bundle-bytes", type=int, default=DEFAULT_MAX_BUNDLE_BYTES, help=f"Max total bundle bytes (default: {DEFAULT_MAX_BUNDLE_BYTES}, hard cap: {HARD_MAX_BUNDLE_BYTES}).")
+    p.add_argument(
+        "--max-bundle-bytes",
+        type=int,
+        default=DEFAULT_MAX_BUNDLE_BYTES,
+        help=(
+            f"Max total staged bundle bytes (default: {DEFAULT_MAX_BUNDLE_BYTES}, hard cap: {HARD_MAX_BUNDLE_BYTES}; "
+            "manifest limits.total_bundle_bytes records media and derivative bytes before writing manifest.json)."
+        ),
+    )
     p.add_argument("--subtitle-lang", default=None)
     p.add_argument("--no-subtitles", action="store_true")
     p.add_argument("--no-proxy", action="store_true")
@@ -1263,6 +1307,8 @@ def main(argv: list[str] | None = None) -> int:
             max_bundle_bytes=args.max_bundle_bytes,
         )
         print(json.dumps(res["manifest"], indent=2, ensure_ascii=False))
+        if res["manifest"].get("status") == "partial":
+            return 4
         return 0
     except DokiToolAuthError as exc:
         print(f"error: {redact_sensitive(str(exc))}", file=sys.stderr)

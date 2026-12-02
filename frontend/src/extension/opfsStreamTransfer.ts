@@ -783,6 +783,7 @@ export interface StreamResumableRouteToOpfsParams {
     routeIndex: number;
     routeCount: number;
     total: number;
+    totalIsExact?: boolean;
     isFreshRetry: boolean;
   }) => void;
   onProgress?: (info: {
@@ -945,6 +946,7 @@ export async function streamResumableRouteToOpfs(
             routeIndex: effectiveRouteIdx,
             routeCount: cleanRoutes.length,
             total,
+            totalIsExact,
             isFreshRetry,
           });
           onProgress?.({ loaded: 0, total, totalIsExact, resumed: false });
@@ -1538,6 +1540,7 @@ export async function streamResumableRouteToOpfs(
           routeIndex: winningRouteIdx,
           routeCount: cleanRoutes.length,
           total: expectedTotal,
+          totalIsExact: true,
           isFreshRetry,
         });
         onProgress?.({

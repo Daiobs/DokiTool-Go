@@ -1152,7 +1152,213 @@ class MediaBundleUnitTests(unittest.TestCase):
                 ])
             self.assertEqual(rc_text, 0)
             self.assertIn("bundle_dir:", stdout_text.getvalue())
+            self.assertIn("status: ok", stdout_text.getvalue())
             self.assertIn("xiaohongshu", stdout_text.getvalue())
+
+    def test_same_root_symlink_bundle_dir_rejected_before_overwrite_and_preserves_target(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir = root / "bundles"
+            out_dir.mkdir()
+            victim_dir = out_dir / "precious_existing_dir"
+            victim_dir.mkdir()
+            sentinel = victim_dir / "keep.txt"
+            sentinel.write_text("do-not-delete", encoding="utf-8")
+
+            # Symlink pointing to a sibling directory INSIDE the same output_dir root.
+            # Previously calling .resolve() before .is_symlink() caused the symlink check
+            # to pass and --overwrite to rename + rmtree victim_dir!
+            bundle_link = out_dir / "xiaohongshu_sym_001_bundle"
+            bundle_link.symlink_to(victim_dir)
+
+            img_bytes = b"\xff\xd8\xff\xe0" + b"\x11" * 48 + b"\xff\xd9"
+            env = {
+                "schema_version": "1.0",
+                "code": "OK",
+                "data": {
+                    "platform": "xiaohongshu",
+                    "content_id": "sym_001",
+                    "title": "Symlink Bypass Guard",
+                    "source_url": "https://www.xiaohongshu.com/explore/sym_001",
+                    "default_item_id": "img-1",
+                    "items": [
+                        {
+                            "id": "img-1",
+                            "index": 1,
+                            "type": "image",
+                            "state": "ready",
+                            "default": {"variant_id": "orig", "source_id": "s1", "url": "https://cdn.example/sym1.jpg"},
+                            "variants": [
+                                {
+                                    "id": "orig",
+                                    "state": "ready",
+                                    "metadata": {"extension": "jpg", "mime_type": "image/jpeg"},
+                                    "delivery": {"kind": "file", "sources": [{"id": "s1", "url": "https://cdn.example/sym1.jpg"}]},
+                                }
+                            ],
+                        }
+                    ],
+                },
+            }
+            client = api_client.DokiToolClient(
+                api_base="https://snap.dokitool.com",
+                fetcher=_FakeFetcher({
+                    "https://snap.dokitool.com/api/parse": (200, {"content-type": "application/json"}, json.dumps(env).encode("utf-8")),
+                    "https://cdn.example/sym1.jpg": (200, {"content-type": "image/jpeg"}, img_bytes),
+                }),
+            )
+
+            with self.assertRaises(security.SecurityError) as ctx:
+                media_bundle.build_multimodal_bundle(
+                    client,
+                    "https://www.xiaohongshu.com/explore/sym_001",
+                    out_dir,
+                    allow_write=True,
+                    allow_ffmpeg=False,
+                    overwrite=True,
+                )
+            self.assertIn("symlinked bundle directory", str(ctx.exception))
+            self.assertTrue(bundle_link.is_symlink())
+            self.assertTrue(victim_dir.is_dir())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "do-not-delete")
+            self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ["precious_existing_dir", "xiaohongshu_sym_001_bundle"])
+
+    def test_all_items_partial_failure_manifest_cli_text_and_exit_code_4(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir = root / "partial_bundles"
+            img_bytes = b"\xff\xd8\xff\xe0" + b"\x42" * 64 + b"\xff\xd9"
+            env = {
+                "schema_version": "1.0",
+                "code": "OK",
+                "data": {
+                    "platform": "xiaohongshu",
+                    "content_id": "partial_001",
+                    "title": "Partial Gallery",
+                    "source_url": "https://www.xiaohongshu.com/explore/partial_001",
+                    "default_item_id": "img-1",
+                    "items": [
+                        {
+                            "id": "img-1",
+                            "index": 1,
+                            "type": "image",
+                            "state": "ready",
+                            "default": {"variant_id": "orig", "source_id": "s1", "url": "https://cdn.example/ok1.jpg"},
+                            "variants": [
+                                {
+                                    "id": "orig",
+                                    "state": "ready",
+                                    "metadata": {"extension": "jpg", "mime_type": "image/jpeg"},
+                                    "delivery": {"kind": "file", "sources": [{"id": "s1", "url": "https://cdn.example/ok1.jpg"}]},
+                                }
+                            ],
+                        },
+                        {
+                            "id": "img-2",
+                            "index": 2,
+                            "type": "image",
+                            "state": "ready",
+                            "default": {"variant_id": "orig", "source_id": "s2", "url": "https://cdn.example/broken2.jpg"},
+                            "variants": [
+                                {
+                                    "id": "orig",
+                                    "state": "ready",
+                                    "metadata": {"extension": "jpg", "mime_type": "image/jpeg"},
+                                    "delivery": {"kind": "file", "sources": [{"id": "s2", "url": "https://cdn.example/broken2.jpg"}]},
+                                }
+                            ],
+                        },
+                        {
+                            "id": "img-3",
+                            "index": 3,
+                            "type": "image",
+                            "state": "ready",
+                            "default": {"variant_id": "orig", "source_id": "s3", "url": "https://cdn.example/ok3.jpg"},
+                            "variants": [
+                                {
+                                    "id": "orig",
+                                    "state": "ready",
+                                    "metadata": {"extension": "jpg", "mime_type": "image/jpeg"},
+                                    "delivery": {"kind": "file", "sources": [{"id": "s3", "url": "https://cdn.example/ok3.jpg"}]},
+                                }
+                            ],
+                        },
+                    ],
+                },
+            }
+
+            def make_client() -> api_client.DokiToolClient:
+                return api_client.DokiToolClient(
+                    api_base="https://snap.dokitool.com",
+                    fetcher=_FakeFetcher({
+                        "https://snap.dokitool.com/api/parse": (200, {"content-type": "application/json"}, json.dumps(env).encode("utf-8")),
+                        "https://cdn.example/ok1.jpg": (200, {"content-type": "image/jpeg"}, img_bytes),
+                        "https://cdn.example/broken2.jpg": (500, {"content-type": "text/plain"}, b"upstream failed"),
+                        "https://cdn.example/ok3.jpg": (200, {"content-type": "image/jpeg"}, img_bytes),
+                    }),
+                )
+
+            # 1) CLI JSON mode returns exit code 4 and explicit partial manifest fields
+            stdout_json = io.StringIO()
+            with mock.patch.object(cli, "DokiToolClient", return_value=make_client()), mock.patch("sys.stdout", stdout_json):
+                rc_json = cli.main([
+                    "bundle",
+                    "https://www.xiaohongshu.com/explore/partial_001",
+                    "--allow-write",
+                    "--output-dir",
+                    str(out_dir),
+                    "--all-items",
+                    "--format",
+                    "json",
+                ])
+            self.assertEqual(rc_json, 4)
+            payload = json.loads(stdout_json.getvalue())
+            manifest = payload["manifest"]
+            self.assertEqual(manifest["status"], "partial")
+            self.assertEqual(manifest["item_count"], 3)
+            self.assertEqual(manifest["ok_item_count"], 2)
+            self.assertEqual(manifest["failed_item_count"], 1)
+            self.assertEqual([row["status"] for row in manifest["items"]], ["ok", "error", "ok"])
+            self.assertTrue(any("1 of 3" in w for w in (manifest.get("warnings") or [])))
+            on_disk = json.loads(Path(payload["manifest_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(on_disk["status"], "partial")
+            self.assertEqual(on_disk["failed_item_count"], 1)
+
+            # 2) CLI text mode returns exit code 4 and prominently surfaces partial status + failed item details
+            stdout_text = io.StringIO()
+            with mock.patch.object(cli, "DokiToolClient", return_value=make_client()), mock.patch("sys.stdout", stdout_text):
+                rc_text = cli.main([
+                    "bundle",
+                    "https://www.xiaohongshu.com/explore/partial_001",
+                    "--allow-write",
+                    "--output-dir",
+                    str(out_dir),
+                    "--all-items",
+                    "--overwrite",
+                    "--format",
+                    "text",
+                ])
+            self.assertEqual(rc_text, 4)
+            text_out = stdout_text.getvalue()
+            self.assertIn("status: partial", text_out)
+            self.assertIn("ok=2/3 failed=1", text_out)
+            self.assertIn("failed_item: index=2 item=img-2", text_out)
+
+            # 3) Standalone media_bundle.main also exits 4 on partial bundle
+            stdout_standalone = io.StringIO()
+            with mock.patch.object(media_bundle, "DokiToolClient", return_value=make_client()), mock.patch("sys.stdout", stdout_standalone):
+                rc_standalone = media_bundle.main([
+                    "https://www.xiaohongshu.com/explore/partial_001",
+                    "--allow-write",
+                    "--output-dir",
+                    str(out_dir),
+                    "--all-items",
+                    "--overwrite",
+                ])
+            self.assertEqual(rc_standalone, 4)
+            standalone_manifest = json.loads(stdout_standalone.getvalue())
+            self.assertEqual(standalone_manifest["status"], "partial")
+            self.assertEqual(standalone_manifest["failed_item_count"], 1)
 
 
 if __name__ == "__main__":

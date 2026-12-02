@@ -219,7 +219,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_bundle = sub.add_parser(
         "bundle",
-        help="Build a sanitized multimodal raw-material bundle in one /api/parse (explicit --allow-write --output-dir required)",
+        help=(
+            "Build a sanitized multimodal raw-material bundle in one /api/parse "
+            "(explicit --allow-write --output-dir required; exit codes: 0=ok, 4=partial under --all-items, 1=failed, 2=invalid args, 3=auth error)"
+        ),
         allow_abbrev=False,
     )
     _add_shared_args(p_bundle)
@@ -229,7 +232,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_bundle.add_argument(
         "--all-items",
         action="store_true",
-        help=f"Bundle all items of a multi-item post in one parse (fail-closed if >{MAX_MULTI_ITEM_DOWNLOAD} items)",
+        help=(
+            f"Bundle all items of a multi-item post in one parse using each item's default downloadable variant "
+            f"(fail-closed if >{MAX_MULTI_ITEM_DOWNLOAD} items; exits 4 with manifest status=partial if some items fail while others succeed)"
+        ),
     )
     p_bundle.add_argument("--variant-id", help="Optional explicit variant ID to bundle")
     p_bundle.add_argument("--allow-write", action="store_true", help="Required explicit opt-in to write bundle files")
@@ -252,7 +258,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-bundle-bytes",
         type=int,
         default=DEFAULT_MAX_BUNDLE_BYTES,
-        help=f"Max total staged bundle bytes (default: {DEFAULT_MAX_BUNDLE_BYTES}, hard cap: {HARD_MAX_BUNDLE_BYTES})",
+        help=(
+            f"Max total staged bundle bytes (default: {DEFAULT_MAX_BUNDLE_BYTES}, hard cap: {HARD_MAX_BUNDLE_BYTES}; "
+            "manifest limits.total_bundle_bytes records media and derivative bytes before writing manifest.json)"
+        ),
     )
     p_bundle.add_argument("--subtitle-lang", help="Optional subtitle language filter")
     p_bundle.add_argument("--no-subtitles", action="store_true", help="Skip subtitle extraction")
@@ -734,17 +743,36 @@ def _render_bundle_text(res: dict[str, Any]) -> str:
     kf = manifest.get("keyframes") if isinstance(manifest.get("keyframes"), dict) else {}
     asr = manifest.get("asr_audio") if isinstance(manifest.get("asr_audio"), dict) else {}
     media = manifest.get("media") if isinstance(manifest.get("media"), dict) else {}
+    bundle_status = str(manifest.get("status") or "ok")
     lines = [
         f"bundle_dir: {res.get('bundle_dir', '')}",
+        f"status: {bundle_status}",
         f"platform: {prov.get('platform', '')} | content_id: {prov.get('content_id', '')}",
     ]
     if manifest.get("all_items"):
-        lines.append(f"items: {manifest.get('item_count', 0)} (all_items=true)")
+        total_items = int(manifest.get("item_count") or 0)
+        failed_items = int(manifest.get("failed_item_count") or 0)
+        ok_items = int(
+            manifest.get("ok_item_count")
+            if manifest.get("ok_item_count") is not None
+            else max(0, total_items - failed_items)
+        )
+        lines.append(
+            f"items: status={bundle_status} ok={ok_items}/{total_items} "
+            f"failed={failed_items} (all_items=true)"
+        )
+        for row in manifest.get("items") or []:
+            if isinstance(row, dict) and row.get("status") != "ok":
+                err = row.get("error") if isinstance(row.get("error"), dict) else {}
+                lines.append(
+                    f"failed_item: index={row.get('index', '')} item={row.get('item_id') or ''} "
+                    f"[{err.get('code') or 'ERROR'}] {err.get('message') or ''}"
+                )
     elif media.get("relative_path"):
         lines.append(f"media: {media['relative_path']} ({_format_size_short(media.get('bytes')) or '0B'})")
     if limits.get("total_bundle_bytes") is not None:
         lines.append(
-            f"total_bytes: {limits['total_bundle_bytes']} / {limits.get('max_bundle_bytes', '')}"
+            f"total_bytes (pre-manifest): {limits['total_bundle_bytes']} / {limits.get('max_bundle_bytes', '')}"
         )
     lines.append(
         f"subtitles: {subs.get('count', 0)} | keyframes: {kf.get('status', 'none')} "
@@ -782,6 +810,8 @@ def _cmd_bundle(client: DokiToolClient, args: argparse.Namespace) -> int:
         max_bundle_bytes=int(args.max_bundle_bytes),
     )
     _emit_output(res, args.format, _render_bundle_text)
+    if isinstance(res.get("manifest"), dict) and res["manifest"].get("status") == "partial":
+        return 4
     return 0
 
 

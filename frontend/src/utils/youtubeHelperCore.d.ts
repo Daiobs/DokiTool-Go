@@ -107,6 +107,7 @@ export interface YouTubeHelperProgressDetail {
   requestId: string;
   loaded: number;
   total: number;
+  totalIsExact?: boolean;
   percent: number;
   phase?: "downloading" | "muxing" | "saving";
   mode?: YouTubeHelperSaveMode;

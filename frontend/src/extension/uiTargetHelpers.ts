@@ -786,19 +786,23 @@ export function formatTaskPercent(
 /**
  * Computes an honest remaining-time estimate (ETA) strictly when:
  * - task is actively transferring (`status === "downloading"`),
- * - exact total byte size is known (`total > 0`),
+ * - exact total byte size is known (`total > 0` and `totalIsExact !== false`),
  * - partial progress has been recorded (`0 < loaded < total`),
  * - measured transfer speed is stable & non-trivial (`>= 1 KB/s`), and
  * - resulting ETA is within a plausible bound (`<= 24h`).
- * Never fabricates an ETA when total size is unknown (`total <= 0`) or during
- * post-transfer `muxing`/`saving` phases.
+ * Never fabricates an ETA when total size is unknown (`total <= 0`), only
+ * estimated (`totalIsExact === false`), or during post-transfer `muxing`/`saving` phases.
  */
 export function formatRemainingEta(
   loaded: number,
   total: number,
   speedBytesPerSec?: number,
   status?: ExtensionDownloadTask["status"],
+  totalIsExact?: boolean,
 ): string {
+  if (totalIsExact === false) {
+    return "";
+  }
   if (status !== undefined && status !== "downloading") {
     return "";
   }

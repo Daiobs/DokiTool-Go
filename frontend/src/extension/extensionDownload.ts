@@ -622,6 +622,7 @@ export function createOffscreenDownloadExecutor(
         statusText: string;
         loaded: number;
         total: number;
+        totalIsExact?: boolean;
         percent?: number;
         speed?: number;
         allowReset?: boolean;
@@ -673,6 +674,9 @@ export function createOffscreenDownloadExecutor(
         percent: monotonicPercent,
         loaded: update.loaded,
         total: update.total,
+        ...(update.totalIsExact !== undefined
+          ? { totalIsExact: update.totalIsExact }
+          : {}),
         speed:
           update.speed !== undefined
             ? Math.max(0, update.speed)
@@ -1001,6 +1005,7 @@ export function createOffscreenDownloadExecutor(
         statusText: "正在交接浏览器落盘...",
         loaded: fileBlob.size,
         total: fileBlob.size,
+        totalIsExact: true,
         percent: 99,
       },
       true,
@@ -1049,7 +1054,7 @@ export function createOffscreenDownloadExecutor(
       maxConcurrency: DEFAULT_DIRECT_FILE_MAX_CONCURRENCY,
       stallTimeoutMs,
       apiOrigin: spec.apiOrigin,
-      onRouteStart({ routeIndex, routeCount, total, isFreshRetry }) {
+      onRouteStart({ routeIndex, routeCount, total, totalIsExact, isFreshRetry }) {
         sawResumed = false;
         reportProgress(
           {
@@ -1061,6 +1066,7 @@ export function createOffscreenDownloadExecutor(
                 : "正在流式下载...",
             loaded: 0,
             total,
+            ...(totalIsExact !== undefined ? { totalIsExact } : {}),
             percent: 0,
             allowReset: isFreshRetry || routeIndex > 0,
             resetSpeed: true,
@@ -1068,7 +1074,7 @@ export function createOffscreenDownloadExecutor(
           true,
         );
       },
-      onProgress({ loaded, total, resumed, routeSwitched }) {
+      onProgress({ loaded, total, totalIsExact, resumed, routeSwitched }) {
         const enteredResume = resumed && !sawResumed;
         if (enteredResume) {
           sawResumed = true;
@@ -1078,6 +1084,7 @@ export function createOffscreenDownloadExecutor(
           statusText: resumed ? "断点续传下载中..." : "正在流式下载...",
           loaded,
           total,
+          ...(totalIsExact !== undefined ? { totalIsExact } : {}),
           ...(enteredResume ? { resetSpeed: true } : {}),
           ...(routeSwitched ? { routeSwitched: true } : {}),
         });
@@ -1353,7 +1360,10 @@ export function createOffscreenDownloadExecutor(
     }
 
     const reportProgress = createProgressReporter(taskId, "downloading");
-    const knownTotal = segments.every((s) => typeof s.length === "number" && s.length > 0)
+    const exactSegmentsTotal = segments.every(
+      (s) => typeof s.length === "number" && s.length > 0,
+    );
+    const knownTotal = exactSegmentsTotal
       ? segments.reduce((sum, s) => sum + (s.length || 0), 0)
       : spec.sizeBytes || 0;
     if (knownTotal > MAX_SEGMENTS_TOTAL_BYTES) {
@@ -1410,6 +1420,7 @@ export function createOffscreenDownloadExecutor(
               statusText: `正在下载分片 ${i + 1}/${segments.length}...`,
               loaded,
               total: totalForDisplay,
+              totalIsExact: exactSegmentsTotal && totalForDisplay > 0,
               percent: pct,
             });
           },
@@ -1429,6 +1440,7 @@ export function createOffscreenDownloadExecutor(
             statusText: `已合并分片 ${i + 1}/${segments.length}...`,
             loaded: committedOffset,
             total: doneTotalForDisplay,
+            totalIsExact: exactSegmentsTotal && doneTotalForDisplay > 0,
             percent: donePct,
           },
           i === segments.length - 1,
@@ -1805,6 +1817,11 @@ export function createOffscreenDownloadExecutor(
                   `YouTube 分块并发下载中（${detail.percent}%）...`,
               loaded: detail.loaded,
               total: detail.total,
+              ...(isSaving
+                ? { totalIsExact: true }
+                : detail.totalIsExact !== undefined
+                  ? { totalIsExact: detail.totalIsExact }
+                  : {}),
               percent: detail.percent,
               ...(isSaving ? { speed: 0 } : {}),
             },

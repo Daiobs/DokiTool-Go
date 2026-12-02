@@ -3,6 +3,13 @@
 // and Web URL/mux-pair helpers.
 
 import {
+  extractAv1SequenceHeaderFromAv1C,
+  extractAv1SequenceHeaderObu,
+  isAv1VideoCodec,
+  patchAv1ConfigInMoov,
+  patchAv1ConfigInMp4Buffer,
+} from "./av1Mp4Patch.js";
+import {
   MIN_YOUTUBE_HELPER_VERSION,
   extractVisitorDataFromSwResponse,
   isHelperVersionSupported,
@@ -222,13 +229,14 @@ export function createUserscriptController(options = {}) {
 
   function wrapLocalWritableStream(rawWritable) {
     if (!rawWritable || typeof rawWritable !== "object") {
-      return { stream: null, forceAbort: async () => {} };
+      return { stream: null, setBeforeClose() {}, forceAbort: async () => {} };
     }
     const hasGetWriter = typeof rawWritable.getWriter === "function";
     const hasWrite = typeof rawWritable.write === "function";
     if (typeof WritableStream !== "function") {
       return {
         stream: rawWritable,
+        setBeforeClose() {},
         async forceAbort(reason) {
           try {
             await rawWritable.abort?.(reason);
@@ -239,9 +247,50 @@ export function createUserscriptController(options = {}) {
       };
     }
     if (!hasGetWriter && !hasWrite) {
-      return { stream: null, forceAbort: async () => {} };
+      return { stream: null, setBeforeClose() {}, forceAbort: async () => {} };
     }
     let underlyingWriter = null;
+    let beforeCloseHook = null;
+    let maxWrittenEnd = 0;
+    let seqCursor = 0;
+
+    const recordWriteSpan = (chunk) => {
+      if (chunk instanceof Uint8Array) {
+        seqCursor += chunk.byteLength;
+        if (seqCursor > maxWrittenEnd) maxWrittenEnd = seqCursor;
+        return;
+      }
+      if (chunk && typeof chunk === "object") {
+        const dataLen =
+          chunk.data instanceof Uint8Array
+            ? chunk.data.byteLength
+            : chunk.data instanceof ArrayBuffer
+              ? chunk.data.byteLength
+              : ArrayBuffer.isView(chunk.data)
+                ? chunk.data.byteLength
+                : 0;
+        if (dataLen > 0) {
+          const startPos =
+            typeof chunk.position === "number" &&
+            Number.isFinite(chunk.position) &&
+            chunk.position >= 0
+              ? chunk.position
+              : seqCursor;
+          seqCursor = startPos + dataLen;
+          if (seqCursor > maxWrittenEnd) maxWrittenEnd = seqCursor;
+        }
+      }
+    };
+
+    const writeRaw = async (chunk) => {
+      if (underlyingWriter) {
+        await underlyingWriter.write(chunk);
+      } else {
+        await rawWritable.write(chunk);
+      }
+      recordWriteSpan(chunk);
+    };
+
     const stream = new WritableStream({
       start() {
         if (hasGetWriter && !hasWrite) {
@@ -249,13 +298,15 @@ export function createUserscriptController(options = {}) {
         }
       },
       async write(chunk) {
-        if (underlyingWriter) {
-          await underlyingWriter.write(chunk);
-        } else {
-          await rawWritable.write(chunk);
-        }
+        await writeRaw(chunk);
       },
       async close() {
+        if (typeof beforeCloseHook === "function") {
+          await beforeCloseHook({
+            maxWrittenEnd,
+            writePatch: (patchChunk) => writeRaw(patchChunk),
+          });
+        }
         if (underlyingWriter) {
           await underlyingWriter.close();
           try {
@@ -284,6 +335,9 @@ export function createUserscriptController(options = {}) {
     });
     return {
       stream,
+      setBeforeClose(fn) {
+        beforeCloseHook = typeof fn === "function" ? fn : null;
+      },
       async forceAbort(reason) {
         try {
           await stream.abort(reason);
@@ -427,6 +481,7 @@ export function createUserscriptController(options = {}) {
       return {
         mode: "stream_picker",
         writable: wrapped.stream,
+        setBeforeClose: wrapped.setBeforeClose,
         tempName: null,
         async verifyResolvedSize() {
           return true;
@@ -541,6 +596,7 @@ export function createUserscriptController(options = {}) {
           return {
             mode: "opfs",
             writable: wrapped.stream,
+            setBeforeClose: wrapped.setBeforeClose,
             tempName,
             async verifyResolvedSize(actualBytes) {
               const remaining = quota - usage;
@@ -1103,7 +1159,9 @@ export function createUserscriptController(options = {}) {
         if (!force && progressThrottleMs > 0 && nowMs - lastEmitAt < progressThrottleMs) {
           return;
         }
-        const total = stream.getKnownSize() || estSize;
+        const knownSize = stream.getKnownSize();
+        const total = knownSize || estSize;
+        const totalIsExact = knownSize > 0;
         const rawLoaded = stream.getLoadedBytes();
         const boundedLoaded = total > 0 ? Math.min(total, rawLoaded) : rawLoaded;
         const loaded = Math.max(lastReportedLoaded, boundedLoaded);
@@ -1115,6 +1173,7 @@ export function createUserscriptController(options = {}) {
           requestId,
           loaded,
           total,
+          totalIsExact,
           percent,
           phase: currentPhase,
           mode: saveTarget?.mode,
@@ -2005,9 +2064,10 @@ export function createUserscriptController(options = {}) {
         if (!force && progressThrottleMs > 0 && nowMs - lastEmitAt < progressThrottleMs) {
           return;
         }
-        const total =
-          (vStream.getKnownSize() || estVideo) +
-          (aStream.getKnownSize() || estAudio);
+        const vKnown = vStream.getKnownSize();
+        const aKnown = aStream.getKnownSize();
+        const total = (vKnown || estVideo) + (aKnown || estAudio);
+        const totalIsExact = vKnown > 0 && aKnown > 0;
         const rawLoaded = vStream.getLoadedBytes() + aStream.getLoadedBytes();
         const boundedLoaded = total > 0 ? Math.min(total, rawLoaded) : rawLoaded;
         const loaded = Math.max(lastReportedLoaded, boundedLoaded);
@@ -2019,6 +2079,7 @@ export function createUserscriptController(options = {}) {
           requestId,
           loaded,
           total,
+          totalIsExact,
           percent,
           phase: currentPhase,
           mode: saveTarget?.mode,
@@ -2152,10 +2213,48 @@ export function createUserscriptController(options = {}) {
         );
       }
 
+      const isAv1Mp4 = outputContainer === "mp4" && isAv1VideoCodec(vCodec);
+      let av1SeqHeaderObu = null;
+      let capturedMoov = null;
+
+      if (isAv1Mp4 && typeof saveTarget.setBeforeClose === "function") {
+        saveTarget.setBeforeClose(async ({ maxWrittenEnd, writePatch }) => {
+          if (
+            !av1SeqHeaderObu ||
+            !capturedMoov ||
+            capturedMoov.position < 0 ||
+            capturedMoov.position + capturedMoov.data.byteLength !==
+              maxWrittenEnd
+          ) {
+            return;
+          }
+          const patchedMoov = patchAv1ConfigInMoov(
+            capturedMoov.data,
+            av1SeqHeaderObu,
+          );
+          if (patchedMoov) {
+            await writePatch({
+              type: "write",
+              position: capturedMoov.position,
+              data: patchedMoov,
+            });
+          }
+        });
+      }
+
       const format =
         outputContainer === "webm"
           ? new mediabunny.WebMOutputFormat()
-          : new mediabunny.Mp4OutputFormat({ fastStart: false });
+          : new mediabunny.Mp4OutputFormat({
+              fastStart: false,
+              ...(isAv1Mp4
+                ? {
+                    onMoov(data, position) {
+                      capturedMoov = { data, position };
+                    },
+                  }
+                : {}),
+            });
       const target = saveTarget.writable
         ? new mediabunny.StreamTarget(saveTarget.writable, {
             chunked: true,
@@ -2186,6 +2285,9 @@ export function createUserscriptController(options = {}) {
           !vNext.done &&
           (aNext.done || vNext.value.timestamp <= aNext.value.timestamp);
         if (takeVideo) {
+          if (isAv1Mp4 && !av1SeqHeaderObu && vNext.value?.data) {
+            av1SeqHeaderObu = extractAv1SequenceHeaderObu(vNext.value.data);
+          }
           await vOut.add(
             vNext.value,
             vFirst && vDecoderConfig
@@ -2206,6 +2308,17 @@ export function createUserscriptController(options = {}) {
         }
       }
 
+      if (
+        isAv1Mp4 &&
+        !av1SeqHeaderObu &&
+        vDecoderConfig &&
+        typeof vDecoderConfig === "object"
+      ) {
+        av1SeqHeaderObu = extractAv1SequenceHeaderFromAv1C(
+          vDecoderConfig.description,
+        );
+      }
+
       vOut.close();
       aOut.close();
       currentPhase = "muxing";
@@ -2217,9 +2330,18 @@ export function createUserscriptController(options = {}) {
       if (saveTarget.writable) {
         await saveTarget.finalizeAndSave();
       } else {
-        const outBuf = target.buffer;
+        let outBuf = target.buffer;
         if (!outBuf || outBuf.byteLength === 0) {
           throw makeCodedError("MUX_EMPTY_OUTPUT", "合流输出为空");
+        }
+        if (isAv1Mp4 && av1SeqHeaderObu) {
+          const patched = patchAv1ConfigInMp4Buffer(outBuf, av1SeqHeaderObu);
+          if (patched) {
+            outBuf = patched.buffer.slice(
+              patched.byteOffset,
+              patched.byteOffset + patched.byteLength,
+            );
+          }
         }
         if (outBuf.byteLength >= maxBufferBytes) {
           throw makeCodedError(

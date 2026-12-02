@@ -13,6 +13,7 @@ import {
   ExtensionDownloadError,
   assertWhitelistedUrl,
   isAbortLikeError,
+  parseContentRangeHeader,
   streamResponseBodyToWriter,
   throwIfAborted,
   whitelistedFetch,
@@ -63,6 +64,7 @@ export interface YouTubeMuxProgressReporter {
       statusText: string;
       loaded: number;
       total: number;
+      totalIsExact?: boolean;
       percent?: number;
       speed?: number;
       allowReset?: boolean;
@@ -96,6 +98,16 @@ class YouTubeTwoPhaseFallbackSignal extends Error {
 function positiveSafeInt(raw: unknown): number {
   const n = typeof raw === "string" ? Number(raw.trim()) : Number(raw);
   return Number.isSafeInteger(n) && n > 0 ? n : 0;
+}
+
+function getHtmlErrorContentType(headers: Headers | null | undefined): string {
+  const raw = headers?.get?.("Content-Type");
+  if (typeof raw !== "string" || !raw.trim()) return "";
+  const mime = raw.split(";")[0].trim().toLowerCase();
+  if (mime === "text/html" || mime === "application/xhtml+xml") {
+    return mime;
+  }
+  return "";
 }
 
 function isQuotaExceededDomError(err: unknown): boolean {
@@ -429,11 +441,37 @@ export async function fetchYouTubeTrackToOpfs(
         { code: "MEDIA_URL_EXPIRED", httpStatus: probeResp.status },
       );
     }
-    const crHeader = probeResp.headers.get("Content-Range") || "";
-    const crMatch = /bytes\s+0-0\/(\d+)/i.exec(crHeader);
-    const parsedSize = crMatch
-      ? Number(crMatch[1])
-      : extractUrlClen(probeResp.url || activeBaseUrl);
+    if (probeResp.status !== 200 && probeResp.status !== 206) {
+      throw new ExtensionDownloadError(
+        `无法获取${trackLabel}总字节数（HTTP ${probeResp.status}）`,
+        { code: "MUX_SIZE_UNKNOWN", httpStatus: probeResp.status },
+      );
+    }
+    const probeHtmlType = getHtmlErrorContentType(probeResp.headers);
+    if (probeHtmlType) {
+      throw new ExtensionDownloadError(
+        `${trackLabel}探测返回非媒体页面（${probeHtmlType}）`,
+        { code: "MUX_INVALID_CONTENT_TYPE", httpStatus: probeResp.status },
+      );
+    }
+    const crHeader = probeResp.headers?.get?.("Content-Range")?.trim() || "";
+    let parsedSize = 0;
+    if (probeResp.status === 206 || crHeader !== "") {
+      const parsedProbeRange = parseContentRangeHeader(crHeader);
+      if (
+        !parsedProbeRange ||
+        parsedProbeRange.start !== 0 ||
+        parsedProbeRange.end !== 0
+      ) {
+        throw new ExtensionDownloadError(
+          `${trackLabel}探测响应字节区间校验失败（${crHeader || "缺失 Content-Range"}）`,
+          { code: "MUX_CONTENT_RANGE_MISMATCH", httpStatus: probeResp.status },
+        );
+      }
+      parsedSize = parsedProbeRange.total;
+    } else {
+      parsedSize = extractUrlClen(probeResp.url || activeBaseUrl);
+    }
     if (!Number.isSafeInteger(parsedSize) || parsedSize <= 0) {
       throw new ExtensionDownloadError(
         `无法获取${trackLabel}总字节数（HTTP ${probeResp.status}）`,
@@ -566,6 +604,40 @@ export async function fetchYouTubeTrackToOpfs(
           continue;
         }
 
+        const htmlContentType = getHtmlErrorContentType(resp.headers);
+        if (htmlContentType) {
+          void resp.body?.cancel?.().catch(() => {});
+          throw new ExtensionDownloadError(
+            `${trackLabel}分块 #${chunk.index} 返回非媒体页面（${htmlContentType}）`,
+            {
+              code: "MUX_INVALID_CONTENT_TYPE",
+              httpStatus: resp.status,
+            },
+          );
+        }
+
+        // Preserve Googlevideo's normal `?range=` `200 OK` response without `Content-Range`,
+        // but strictly verify start/end/total whenever `206` or `Content-Range` is present.
+        const rawContentRange = resp.headers?.get?.("Content-Range")?.trim() || "";
+        if (resp.status === 206 || rawContentRange !== "") {
+          const parsedRange = parseContentRangeHeader(rawContentRange);
+          if (
+            !parsedRange ||
+            parsedRange.start !== committedCursor ||
+            parsedRange.end !== chunk.end ||
+            parsedRange.total !== totalSize
+          ) {
+            void resp.body?.cancel?.().catch(() => {});
+            throw new ExtensionDownloadError(
+              `${trackLabel}分块 #${chunk.index} 响应字节区间校验失败（预期 ${committedCursor}-${chunk.end}/${totalSize}，实际 ${rawContentRange || "缺失 Content-Range"}）`,
+              {
+                code: "MUX_CONTENT_RANGE_MISMATCH",
+                httpStatus: resp.status,
+              },
+            );
+          }
+        }
+
         await streamResponseBodyToWriter({
           response: resp,
           expectedBytes: remainingLen,
@@ -607,7 +679,9 @@ export async function fetchYouTubeTrackToOpfs(
           (err instanceof ExtensionDownloadError &&
             (err.code === "INVALID_MEDIA_URL" ||
               err.code === "DISALLOWED_REDIRECT" ||
-              err.code === "UNWHITELISTED_CDN"))
+              err.code === "UNWHITELISTED_CDN" ||
+              err.code === "MUX_INVALID_CONTENT_TYPE" ||
+              err.code === "MUX_CONTENT_RANGE_MISMATCH"))
         ) {
           throw err;
         }
@@ -821,6 +895,7 @@ export async function executeYouTubeMux(
               statusText: detail.statusText || "正在交接浏览器落盘...",
               loaded: detail.loaded,
               total: detail.total,
+              totalIsExact: detail.totalIsExact ?? detail.total > 0,
               percent: Math.max(99, detail.percent),
               speed: 0,
             },
@@ -835,6 +910,7 @@ export async function executeYouTubeMux(
               statusText: detail.statusText || "无损合流收尾中...",
               loaded: detail.loaded,
               total: detail.total,
+              totalIsExact: detail.totalIsExact ?? detail.total > 0,
               percent: Math.max(95, detail.percent),
               speed: 0,
             },
@@ -849,6 +925,9 @@ export async function executeYouTubeMux(
               detail.statusText || YOUTUBE_PULL_FALLBACK_DOWNLOAD_STATUS,
             loaded: detail.loaded,
             total: detail.total,
+            ...(detail.totalIsExact !== undefined
+              ? { totalIsExact: detail.totalIsExact }
+              : {}),
             percent: detail.percent,
           },
           Boolean(detail.statusText),
@@ -981,6 +1060,9 @@ export async function executeYouTubeMux(
               statusText: update.statusText,
               loaded: update.loaded,
               total: update.total,
+              ...(update.totalIsExact !== undefined
+                ? { totalIsExact: update.totalIsExact }
+                : {}),
               percent: update.percent,
               ...(update.status === "muxing" ? { speed: 0 } : {}),
               ...(update.routeSwitched ? { routeSwitched: true } : {}),
