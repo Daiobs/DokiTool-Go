@@ -6,6 +6,7 @@ import ResultSubtitlePanel from "./ResultSubtitlePanel.vue";
 import { resourceSource, sourceUrl } from "../../utils/mediaContract";
 import {
   hasRefererProtectedAudioSource,
+  isAttachmentScopedToItem,
   listSubtitleTracks,
   resolvePreferredMediaTitle,
   resolveProtectedExtensionAudioRoutes,
@@ -112,27 +113,21 @@ const localizeAttachment = (att) =>
 
 const visibleAttachments = computed(() => {
   const currentId = props.currentItem?.id;
-  const list = props.attachments.filter((att) => {
-    if (att?.role === "subtitle") return false;
-    if (
-      typeof att?.id === "string" &&
-      (att.id.startsWith("bilibili-audio-") ||
-        att.id.startsWith("mux-audio-")) &&
-      currentId &&
-      att.id !== `bilibili-audio-${currentId}` &&
-      att.id !== `mux-audio-${currentId}`
-    ) {
-      return false;
-    }
-    return true;
-  }).map(localizeAttachment);
+  const list = props.attachments
+    .filter((att) => {
+      if (att?.role === "subtitle") return false;
+      return isAttachmentScopedToItem(att, currentId);
+    })
+    .map(localizeAttachment);
 
   if (
     currentId &&
     !list.some(
       (att) =>
-        att?.id === `bilibili-audio-${currentId}` ||
-        att?.id === `mux-audio-${currentId}`,
+        typeof att?.id === "string" &&
+        (att.id.startsWith("bilibili-audio-") ||
+          att.id.startsWith("mux-audio-")) &&
+        isAttachmentScopedToItem(att, currentId),
     ) &&
     props.currentItem?.state !== "deferred" &&
     props.currentItem?.state !== "unavailable" &&

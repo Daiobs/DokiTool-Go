@@ -25,6 +25,7 @@ import {
 } from "../utils/mediaContract";
 import {
   evaluateWebZipBatchCapability,
+  filterWhitelistedExtensionRoutes,
   formatMediaWarnings,
   formatWebZipBlockedMessage,
   inspectDirectFileExtensionTraits,
@@ -598,15 +599,22 @@ const activeExecutionPlan = computed(() => {
     };
   }
   if (tVal.kind === "hls") {
+    const hlsRoutes =
+      tVal.variant?.delivery?.kind === "hls"
+        ? deliveryRoutes(tVal.variant.delivery.sources, context)
+        : [];
+    const whitelistedForExtension =
+      filterWhitelistedExtensionRoutes(hlsRoutes, context).length > 0;
     return {
       plan: resolveExecutionPlan(
         {
           deliveryKind: "hls",
           requiresClientSession: Boolean(youtubeHelper.value),
+          whitelistedForExtension,
         },
         env,
       ),
-      whitelistedForExtension: true,
+      whitelistedForExtension,
     };
   }
   return null;

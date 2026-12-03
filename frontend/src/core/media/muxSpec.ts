@@ -442,7 +442,10 @@ function isMp4CompatibleAudioMetadata(meta?: MediaMetadata): boolean {
   );
 }
 
-function isAttachmentScopedToItem(att: Attachment, itemId?: string): boolean {
+export function isAttachmentScopedToItem(
+  att: Pick<Attachment, "id"> | null | undefined,
+  itemId?: string | null,
+): boolean {
   const normalizedItemId = typeof itemId === "string" ? itemId.trim() : "";
   if (!normalizedItemId) return true;
   const attId = typeof att?.id === "string" ? att.id.trim() : "";
