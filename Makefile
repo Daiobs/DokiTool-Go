@@ -1,4 +1,4 @@
-.PHONY: dev test check build setup-validation
+.PHONY: dev test check build setup-validation golden-tasks
 
 PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 VERSION ?= $(shell git rev-parse HEAD 2>/dev/null || echo dev)
@@ -156,3 +156,8 @@ build:
 	mkdir -p dist
 	cd backend && go build -trimpath -ldflags "-X main.version=$(VERSION)" -o ../dist/dokitool ./cmd/dokitool && go build -trimpath -ldflags "-X main.version=$(VERSION)" -o ../dist/shanghai-resolver ./cmd/shanghai-resolver
 	cd frontend && VITE_API_BASE_URL='' npm run build && npm run check:load-budget
+
+# Deterministic offline Golden Tasks contract verification (strict-all profile, headless Chrome).
+# Complements—and does not replace—live CDN verification or Stage 2 production acceptance.
+golden-tasks:
+	node scripts/verify-golden-tasks.mjs --profile strict-all

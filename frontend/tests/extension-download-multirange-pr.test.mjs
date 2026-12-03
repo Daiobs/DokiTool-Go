@@ -551,6 +551,12 @@ test("[PR-A Item 4d] Mid-chunk drop + independent offset retry + backup route fa
       rangeChunkSizeBytes: 2048,
       minParallelRangeBytes: 4096,
       maxChunkRetries: 3,
+      // Keep route-failover assertions deterministic under CI VM scheduling jitter:
+      // a 2 KiB mock chunk taking >= 4ms on a busy runner would otherwise fall below
+      // DEFAULT_SLOW_ROUTE_EXPLORE_THRESHOLD_BPS (512 KiB/s) and explore r2/r3 early.
+      probeHedgeDelayMs: 0,
+      slowRouteExploreThresholdBps: 0,
+      now: () => 1_000,
       fetchFn: async (url, init) => {
         const s = String(url);
         const parsed = parseTestRangeHeader(init?.headers?.Range);

@@ -1870,6 +1870,14 @@ test("P1-2: YouTube PARSE_URL without downloading (both preview OK and LOGIN_REQ
   });
   await bg.init();
 
+  const waitUntilOffscreenClosed = async (label, timeoutMs = 500) => {
+    const deadline = Date.now() + timeoutMs;
+    while (env.isOffscreenOpen() && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(env.isOffscreenOpen(), false, label);
+  };
+
   // 1) Parse-only success (user previews without clicking download)
   playerMode = "ok";
   const okParse = await env.chrome.runtime.sendMessage({
@@ -1878,8 +1886,7 @@ test("P1-2: YouTube PARSE_URL without downloading (both preview OK and LOGIN_REQ
   });
   assert.equal(okParse.ok, true);
   assert.equal(env.isOffscreenOpen(), true);
-  await new Promise((r) => setTimeout(r, 80));
-  assert.equal(env.isOffscreenOpen(), false, "offscreen closed after preview-only YouTube parse");
+  await waitUntilOffscreenClosed("offscreen closed after preview-only YouTube parse");
   assert.equal(env.getOffscreenCloseCount(), 1);
 
   // 2) LOGIN_REQUIRED error path
@@ -1891,8 +1898,7 @@ test("P1-2: YouTube PARSE_URL without downloading (both preview OK and LOGIN_REQ
   assert.equal(loginParse.ok, false);
   assert.equal(loginParse.code, "LOGIN_REQUIRED");
   assert.equal(env.isOffscreenOpen(), true);
-  await new Promise((r) => setTimeout(r, 80));
-  assert.equal(env.isOffscreenOpen(), false, "offscreen closed after LOGIN_REQUIRED");
+  await waitUntilOffscreenClosed("offscreen closed after LOGIN_REQUIRED");
   assert.equal(env.getOffscreenCloseCount(), 2);
 
   // 3) Offscreen player RPC rejection (503)
@@ -1902,8 +1908,7 @@ test("P1-2: YouTube PARSE_URL without downloading (both preview OK and LOGIN_REQ
     url: "https://www.youtube.com/watch?v=I9JvDaciaFk",
   });
   assert.equal(errParse.ok, false);
-  await new Promise((r) => setTimeout(r, 80));
-  assert.equal(env.isOffscreenOpen(), false, "offscreen closed after player RPC error");
+  await waitUntilOffscreenClosed("offscreen closed after player RPC error");
   assert.equal(env.getOffscreenCloseCount(), 3);
 
   offscreenCtrl?.dispose();

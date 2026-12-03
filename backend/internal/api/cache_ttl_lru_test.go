@@ -583,7 +583,26 @@ func TestParseCacheCanceledWaiterDoesNotAffectOtherCallers(t *testing.T) {
 				h.ServeHTTP(recs[idx], req)
 			}(i)
 		}
-		time.Sleep(20 * time.Millisecond)
+		// Deterministically wait until all 9 extra waiters + leader (10 total) have
+		// registered on the shared singleflight entry before canceling leader + waiter #4.
+		waitDeadline := time.Now().Add(5 * time.Second)
+		joinedAll := false
+		for time.Now().Before(waitDeadline) {
+			h.cache.mu.RLock()
+			totalWaiters := 0
+			for _, fl := range h.cache.inflight {
+				totalWaiters += fl.waiters
+			}
+			h.cache.mu.RUnlock()
+			if totalWaiters == waiters+1 {
+				joinedAll = true
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		if !joinedAll {
+			t.Fatalf("timed out waiting for all %d singleflight waiters to join", waiters+1)
+		}
 
 		// Cancel BOTH the initiating leader and middle waiter #4 while upstream is still blocked!
 		cancelLeader()

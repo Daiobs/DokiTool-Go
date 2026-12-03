@@ -405,7 +405,9 @@ func TestStatsCacheSingleflightShanghaiAndAdmissionQueues(t *testing.T) {
 	cfg.Parse.GlobalBurst = 100
 	cfg.Parse.GlobalRPS = 100
 	cfg.Parse.QueueSize = 2
-	cfg.Parse.QueueWait = 60 * time.Millisecond
+	// Generous wait budget for C1/C3 under `-race` + parallel CI CPU contention
+	// (C1/C3 release after 15-20ms; C2 explicitly tests timeout with 80ms).
+	cfg.Parse.QueueWait = 250 * time.Millisecond
 
 	cfg.SlowParse.GlobalConcurrency = 1
 	cfg.SlowParse.ClientConcurrency = 1
@@ -414,11 +416,11 @@ func TestStatsCacheSingleflightShanghaiAndAdmissionQueues(t *testing.T) {
 	cfg.SlowParse.GlobalBurst = 100
 	cfg.SlowParse.GlobalRPS = 100
 	cfg.SlowParse.QueueSize = 1
-	cfg.SlowParse.QueueWait = 60 * time.Millisecond
+	cfg.SlowParse.QueueWait = 80 * time.Millisecond
 
 	cfg.OwnerConcurrency = 1
 	cfg.OwnerQueueSize = 2
-	cfg.OwnerQueueWait = 60 * time.Millisecond
+	cfg.OwnerQueueWait = 250 * time.Millisecond
 
 	auth, err := NewOwnerAuth(ownerToken)
 	if err != nil {
@@ -458,14 +460,10 @@ func TestStatsCacheSingleflightShanghaiAndAdmissionQueues(t *testing.T) {
 		ownerJoinDone <- sendParse(context.Background(), sfURL, "198.51.100.11", ownerToken)
 	}()
 	// Wait until inflight waiters == 2 so singleflight coalescing is deterministic.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	waitForStatsCondition(t, 5*time.Second, "owner singleflight waiter to join", func() bool {
 		_, snap := fetchStatsSnapshot(t, router, edgeKey, ownerToken, "198.51.100.99", "")
-		if snap.Cache.ByChannel.Owner.SingleflightShared == 1 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+		return snap.Cache.ByChannel.Owner.SingleflightShared == 1
+	})
 	biliGate.Do(func() { close(biliRelease) })
 
 	if code := <-leaderDone; code != 200 {
@@ -527,13 +525,9 @@ func TestStatsCacheSingleflightShanghaiAndAdmissionQueues(t *testing.T) {
 	go func() {
 		claimRecCh <- claimOnce(context.Background())
 	}()
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if broker.ShanghaiStatsSnapshot().WaitingWorkers == 1 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitForStatsCondition(t, 5*time.Second, "shanghai worker to park in claim queue", func() bool {
+		return broker.ShanghaiStatsSnapshot().WaitingWorkers == 1
+	})
 	dyOwnerDone := make(chan int, 1)
 	go func() {
 		dyOwnerDone <- sendParse(context.Background(), "https://www.douyin.com/video/7700000000000000001", "198.51.100.20", ownerToken)
@@ -553,13 +547,9 @@ func TestStatsCacheSingleflightShanghaiAndAdmissionQueues(t *testing.T) {
 	go func() {
 		dyAnonQueuedDone <- sendParse(context.Background(), "https://www.douyin.com/video/7700000000000000002", "198.51.100.21", "")
 	}()
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if broker.ShanghaiStatsSnapshot().QueuedTasks == 1 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitForStatsCondition(t, 5*time.Second, "anon douyin task to enter shanghai queue", func() bool {
+		return broker.ShanghaiStatsSnapshot().QueuedTasks == 1
+	})
 	time.Sleep(25 * time.Millisecond)
 	claimRec2 := claimOnce(context.Background())
 	var job2 shresolver.PullJob
@@ -594,14 +584,10 @@ func TestStatsCacheSingleflightShanghaiAndAdmissionQueues(t *testing.T) {
 	go func() {
 		fastGrantedDone <- sendParse(context.Background(), "https://www.bilibili.com/video/BV1fastgrant", "198.51.100.32", "")
 	}()
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	waitForStatsCondition(t, 5*time.Second, "fast admission pool to reach active=1 queued=2", func() bool {
 		_, s := fetchStatsSnapshot(t, router, edgeKey, ownerToken, "198.51.100.99", "")
-		if s.Admission.Fast.Active == 1 && s.Admission.Fast.Queued == 2 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+		return s.Admission.Fast.Active == 1 && s.Admission.Fast.Queued == 2
+	})
 	// Queue is now full (2/2): 3rd waiter is rejected immediately with 429 and increments Full.
 	if code := sendParse(context.Background(), "https://www.bilibili.com/video/BV1fastfull", "198.51.100.33", ""); code != 429 {
 		t.Fatalf("expected fast queue full 429, got %d", code)
@@ -617,7 +603,7 @@ func TestStatsCacheSingleflightShanghaiAndAdmissionQueues(t *testing.T) {
 		t.Fatalf("fast granted waiter got %d", code)
 	}
 
-	// C2: Slow pool (conc=1, queue=1, wait=60ms): hold active past 60ms so 1 queued waiter times out (429), and 2nd overflows Full (429).
+	// C2: Slow pool (conc=1, queue=1, wait=80ms): hold active past 80ms so 1 queued waiter times out (429), and 2nd overflows Full (429).
 	slowActiveDone := make(chan int, 1)
 	go func() {
 		slowActiveDone <- sendParse(context.Background(), "https://x.com/i/status/1900000000000000001", "198.51.100.40", "")
@@ -627,14 +613,10 @@ func TestStatsCacheSingleflightShanghaiAndAdmissionQueues(t *testing.T) {
 	go func() {
 		slowTimeoutDone <- sendParse(context.Background(), "https://x.com/i/status/1900000000000000002", "198.51.100.41", "")
 	}()
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	waitForStatsCondition(t, 5*time.Second, "slow admission pool to reach queued=1", func() bool {
 		_, s := fetchStatsSnapshot(t, router, edgeKey, ownerToken, "198.51.100.99", "")
-		if s.Admission.Slow.Queued == 1 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+		return s.Admission.Slow.Queued == 1
+	})
 	if code := sendParse(context.Background(), "https://x.com/i/status/1900000000000000003", "198.51.100.42", ""); code != 429 {
 		t.Fatalf("expected slow queue full 429, got %d", code)
 	}
@@ -646,7 +628,7 @@ func TestStatsCacheSingleflightShanghaiAndAdmissionQueues(t *testing.T) {
 		t.Fatalf("slow active got %d", code)
 	}
 
-	// C3: Owner pool (conc=1, queue=2, wait=60ms): hold active, grant 1 queued waiter after 20ms.
+	// C3: Owner pool (conc=1, queue=2, wait=250ms): hold active, grant 1 queued waiter after 20ms.
 	ownerActiveDone := make(chan int, 1)
 	go func() {
 		ownerActiveDone <- sendParse(context.Background(), "https://www.toutiao.com/video/7900000000000000001/", "198.51.100.50", ownerToken)
@@ -656,14 +638,10 @@ func TestStatsCacheSingleflightShanghaiAndAdmissionQueues(t *testing.T) {
 	go func() {
 		ownerWaitDone <- sendParse(context.Background(), "https://www.toutiao.com/video/7900000000000000002/", "198.51.100.50", ownerToken)
 	}()
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	waitForStatsCondition(t, 5*time.Second, "owner admission pool to reach queued=1", func() bool {
 		_, s := fetchStatsSnapshot(t, router, edgeKey, ownerToken, "198.51.100.99", "")
-		if s.Admission.Owner.Queued == 1 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+		return s.Admission.Owner.Queued == 1
+	})
 	time.Sleep(20 * time.Millisecond)
 	close(ownerHoldRelease)
 	if code := <-ownerActiveDone; code != 200 {
@@ -837,14 +815,10 @@ JSON
 	go func() {
 		anonDone <- sendX("1800000000000000004", "198.51.100.62", "")
 	}()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
+	waitForStatsCondition(t, 10*time.Second, "anon yt-dlp waiter to enter queue", func() bool {
 		_, live := fetchStatsSnapshot(t, router, edgeKey, ownerToken, "198.51.100.99", "")
-		if live.YTDLP.Active == 1 && live.YTDLP.Waiting == 1 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+		return live.YTDLP.Active == 1 && live.YTDLP.Waiting == 1
+	})
 	time.Sleep(35 * time.Millisecond)
 	releaseID("1800000000000000003")
 	if code := <-ownerDone; code != 200 {
@@ -871,14 +845,10 @@ JSON
 	go func() {
 		ownerWaitDone <- sendX("1800000000000000006", "198.51.100.61", ownerToken)
 	}()
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	waitForStatsCondition(t, 10*time.Second, "owner yt-dlp waiter to enter queue", func() bool {
 		_, live := fetchStatsSnapshot(t, router, edgeKey, ownerToken, "198.51.100.99", "")
-		if live.YTDLP.Active == 1 && live.YTDLP.Waiting == 1 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+		return live.YTDLP.Active == 1 && live.YTDLP.Waiting == 1
+	})
 	time.Sleep(35 * time.Millisecond)
 	releaseID("1800000000000000005")
 	if code := <-anonHoldDone; code != 200 {
@@ -892,6 +862,18 @@ JSON
 	if snap2.YTDLP.ByChannel.Owner.WaitCount != 1 || snap2.YTDLP.ByChannel.Owner.WaitMSTotal < 25 {
 		t.Fatalf("expected owner WaitCount=1 (>=25ms), got %+v", snap2.YTDLP.ByChannel.Owner)
 	}
+}
+
+func waitForStatsCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %v waiting for %s", timeout, desc)
 }
 
 // 4) GET /api/stats auth matrix, brute-force charging, and instant response under 100% saturated ownerPool.
