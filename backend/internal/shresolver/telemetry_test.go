@@ -348,6 +348,25 @@ func TestValidatorDNSSingleflightAndCancellationIsolation(t *testing.T) {
 		}
 	})
 
+	waitForDNSFlightWaiters := func(host string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			c.dnsInflight.mu.Lock()
+			f := c.dnsInflight.flights[host]
+			got := 0
+			if f != nil {
+				got = f.waiters
+			}
+			c.dnsInflight.mu.Unlock()
+			if got == want {
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d DNS singleflight waiters on %s", want, host)
+	}
+
 	// 1. Five concurrent callers requesting the same uncached host coalesce into 1 DNS lookup.
 	const n = 5
 	var wg sync.WaitGroup
@@ -363,7 +382,7 @@ func TestValidatorDNSSingleflightAndCancellationIsolation(t *testing.T) {
 		}()
 	}
 	<-started
-	time.Sleep(30 * time.Millisecond)
+	waitForDNSFlightWaiters("upos-sz-mirrorcosov.bilivideo.com", n)
 	close(gate)
 	wg.Wait()
 	close(errs)
@@ -401,7 +420,7 @@ func TestValidatorDNSSingleflightAndCancellationIsolation(t *testing.T) {
 		res, _, err := c.checkPublicHostsWithTelemetry(context.Background(), []string{"v26-cold.douyinvod.com"})
 		done2 <- (err == nil && res["v26-cold.douyinvod.com"])
 	}()
-	time.Sleep(30 * time.Millisecond)
+	waitForDNSFlightWaiters("v26-cold.douyinvod.com", 2)
 	cancel1()
 	if err1 := <-done1; !errors.Is(err1, context.Canceled) {
 		t.Fatalf("canceled waiter got %v, want context.Canceled", err1)
