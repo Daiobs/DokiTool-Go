@@ -4,6 +4,24 @@ All notable user-facing and operational changes to **DokiTool** are documented i
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) starting from the unified `v0.1.0` formal release baseline. Pre-`0.1.0` migration and engineering history is archived in [docs/HISTORY.md](docs/HISTORY.md).
 
+## [0.1.4] - 2026-12-03
+
+Unified `0.1.4` reliability, pre-action delivery honesty, expiry auto-refresh parity, and cross-surface CDN policy governance release across the Go backend (zero production Go changes), Web SPA (`dokitool-web`), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
+
+### Highlights
+- **Web Pre-Action Honesty, Locked HD Visibility, Subtitle Fallbacks & 403/SW Recovery (`#130`)**:
+  - Split `capabilityHub.ts` into lightweight static `extensionRelease.ts` and strictly async `executionPlanner.ts` (enforced by `check-load-budget.mjs`), keeping Web initial JS at **`79.0 KB` gzip** (`< 80 KB` soft target).
+  - Added upfront pre-action delivery honesty notices across single videos, galleries, LivePhotos, and mixed multi-video batches (disclosing Referer-protected, CORS manual-save, and HLS constraints before clicking download), inline locked ready DASH-mux quality preview in `ResultVariantPicker.vue`, subtitle CORS disclosure with safe `Copy` / `Open` fallbacks in `ResultSubtitlePanel.vue`, and `> 500 MiB` gallery ZIP handoff to the connected extension.
+  - Closed Web 403/410 auto-refresh parity for LivePhoto `resource`/`pair`/`hls`/`segments` and YouTube/TikTok extension-assisted refresh (with zero server `/api/v1/resolve` calls on YouTube), persisted `workerInstance` pre-START in `downloads/streaming.ts` for truthful `ownerGone` recovery without relaxing OOM/clearability guards, included `stalled` tasks in batch cancel, and closed ~30 remaining Web EN i18n gaps.
+- **Chrome MV3 Extension 403/410 Expiry Auto-Refresh Parity & SidePanel State Reliability (`#129`)**:
+  - Unified 403/410 `MEDIA_URL_EXPIRED` tagging and bounded `1×` auto-refresh across `hls`, `segments`, `batch_zip`, `youtube_direct`, `youtube_mux`, and conservative native `chrome.downloads` `SERVER_FORBIDDEN` recovery via shared `tryAutoRefreshExpiredTask`, with YouTube/TikTok refresh routing through zero-cookie client helpers and fail-closed `youtube_mux` audio checks.
+  - Added strict fail-closed identity verification for whole-archive `batch_zip` refresh (including missing/changed `content_id`, item/variant/delivery drift, host whitelist, and 500 MiB cap), upfront deferred multi-P ZIP guidance, serialized per-key SidePanel header toggles (`locale` / `theme` / `autoFollowTab`), `!builtItem?.spec` queue guard, and complete EN i18n coverage.
+- **Cross-Surface CDN/Referer/G6 SSOT Policy Gate (`#131`)**:
+  - Introduced declarative `scripts/cdn-host-policy.json` and Check #9 (`check_cross_surface_cdn_host_parity`) in `scripts/check-ssot-consistency.py` governing 40 pure media CDN suffixes, 5 exact media hosts, 13 canonical page-capable redirect hosts, and 28 cross-surface parity vectors across Web, Extension Guardrail G6 / DNR, and Agent CLI.
+  - Closed the 7 missing pure media CDN suffixes + `ci.xiaohongshu.com` in Guardrail G6 (`taskHistoryStore.ts`), aligned Bilibili Akamai/subdomain matching across TypeScript and Python, and removed the unused `normalizeSplitMuxSpec` export.
+- **Agent CLI & Stdio MCP Error Serialization (`#128`)**:
+  - Fixed `DokiToolAPIError` serialization in `tools/dokitool-agent/downloader.py` via `exc.to_error_dict()` with secret redaction, preserved `retry_after_seconds`/`next_steps`/`next_step` and deduplicated per-item resolve/refresh warnings, and added regression tests covering 401 fast-abort and partial multi-item failures.
+
 ## [0.1.3] - 2026-12-02
 
 Unified `0.1.3` user-experience, performance, bilingual i18n, and download-engine release across the Go backend, Web SPA (`dokitool-web`), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
