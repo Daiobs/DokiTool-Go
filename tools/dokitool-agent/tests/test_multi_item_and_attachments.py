@@ -21,6 +21,7 @@ import api_client  # noqa: E402
 import cli  # noqa: E402
 import downloader  # noqa: E402
 import mcp_server  # noqa: E402
+import media_bundle  # noqa: E402
 import security  # noqa: E402
 
 
@@ -30,15 +31,19 @@ class _MockM1Handler(BaseHTTPRequestHandler):
     media_hits: list[str] = []
     expire_once_keys: set[str] = set()
     auth_fail_on_resolve_id: str | None = None
+    api_fail_on_resolve: dict[str, tuple[int, str, str, bool, int | None]] = {}
+    resolve_warnings_by_id: dict[str, list[dict[str, str]]] = {}
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         return
 
-    def _send_json(self, status: int, obj: dict) -> None:
+    def _send_json(self, status: int, obj: dict, headers: dict[str, str] | None = None) -> None:
         raw = json.dumps(obj).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(raw)
 
@@ -136,6 +141,31 @@ class _MockM1Handler(BaseHTTPRequestHandler):
                 })
                 return
 
+            if "bili-bundle3" in target:
+                items = [
+                    {
+                        "id": f"ep-{i}",
+                        "type": "video",
+                        "state": "ready" if i == 1 else "deferred",
+                        "resolve_url": f"/api/resolve?schema_version=1.0&url={urllib.parse.quote(target, safe='')}&item_id=ep-{i}",
+                        "variants": ([{
+                            "id": "v-ep1", "state": "ready",
+                            "metadata": {"extension": "mp4", "mime_type": "video/mp4", "has_audio": True},
+                            "delivery": {"kind": "file", "sources": [{"id": "s1", "url": f"{base}/cdn/ep/1.mp4"}]},
+                        }] if i == 1 else []),
+                    }
+                    for i in range(1, 4)
+                ]
+                self._send_json(200, {
+                    "schema_version": "1.0", "code": "OK",
+                    "data": {
+                        "platform": "bilibili", "content_id": "BV1BND3",
+                        "title": "3-part bundle test", "source_url": target,
+                        "default_item_id": "ep-1", "items": items,
+                    },
+                })
+                return
+
             if "bili-huge25" in target:
                 items = [
                     {
@@ -216,8 +246,20 @@ class _MockM1Handler(BaseHTTPRequestHandler):
                     "error": {"code": "INVALID_INPUT", "message": "Invalid Bearer token", "retryable": False},
                 })
                 return
+            if iid in self.__class__.api_fail_on_resolve:
+                st, err_code, err_msg, err_retryable, retry_after = self.__class__.api_fail_on_resolve[iid]
+                hdrs = {"Retry-After": str(retry_after)} if retry_after is not None else None
+                err_obj: dict = {"code": err_code, "message": err_msg, "retryable": err_retryable}
+                if retry_after is not None:
+                    err_obj["retry_after_seconds"] = retry_after
+                self._send_json(st, {
+                    "schema_version": "1.0",
+                    "code": err_code,
+                    "error": err_obj,
+                }, headers=hdrs)
+                return
             ep_num = iid.replace("ep-", "")
-            self._send_json(200, {
+            env_obj: dict = {
                 "schema_version": "1.0", "code": "OK",
                 "data": {
                     "platform": "bilibili", "content_id": "BV1HUGE25",
@@ -243,7 +285,10 @@ class _MockM1Handler(BaseHTTPRequestHandler):
                         },
                     }],
                 },
-            })
+            }
+            if iid in self.__class__.resolve_warnings_by_id:
+                env_obj["warnings"] = list(self.__class__.resolve_warnings_by_id[iid])
+            self._send_json(200, env_obj)
             return
 
         if parsed.path.startswith("/cdn/"):
@@ -301,6 +346,8 @@ class MultiItemAndAttachmentDownloadTests(unittest.TestCase):
         _MockM1Handler.media_hits = []
         _MockM1Handler.expire_once_keys = set()
         _MockM1Handler.auth_fail_on_resolve_id = None
+        _MockM1Handler.api_fail_on_resolve = {}
+        _MockM1Handler.resolve_warnings_by_id = {}
         self.fetcher = security.SafeHTTPFetcher(
             timeout=5.0,
             url_validator=lambda u, **kw: urllib.parse.urlsplit(u),
@@ -587,6 +634,191 @@ class MultiItemAndAttachmentDownloadTests(unittest.TestCase):
         self.assertEqual(mixed_asr["download_args"], {"item_id": "video-1", "attachment_id": "att-file-bgm"})
         selected = downloader._select_attachment(mixed_env["data"], "att-file-bgm")
         self.assertEqual(selected["id"], "att-file-bgm")
+
+    def test_structured_item_error_handles_api_error_without_attribute_error(self) -> None:
+        """P0-1 regression: _structured_item_error must use DokiToolAPIError.to_error_dict()."""
+        secret = "tok_super_secret_9876"
+        cases = [
+            (429, "RATE_LIMITED", f"Too many requests for {secret}", True, 15, "rate_limited"),
+            (403, "UPSTREAM_BLOCKED", "Blocked by upstream", False, None, "upstream_blocked"),
+            (502, "UPSTREAM_UNAVAILABLE", "Upstream gateway error", True, None, "service_unavailable"),
+            (404, "CONTENT_UNAVAILABLE", "Episode deleted", False, None, "content_unavailable"),
+        ]
+        for status, code, msg, retryable, retry_after, expected_cat in cases:
+            exc = api_client.DokiToolAPIError(
+                status,
+                code,
+                msg,
+                retryable=retryable,
+                retry_after=retry_after,
+            )
+            structured = downloader._structured_item_error(exc, extra_secrets=(secret,))
+            self.assertEqual(structured["code"], code)
+            self.assertEqual(structured["category"], expected_cat)
+            self.assertEqual(structured["retryable"], exc.guidance["retryable"])
+            self.assertNotIn(secret, structured["message"])
+            self.assertTrue(isinstance(structured.get("next_step"), str) and structured["next_step"])
+            self.assertEqual(structured["next_step"], structured["next_steps"][0])
+            if retry_after is not None:
+                self.assertEqual(structured.get("retry_after_seconds"), retry_after)
+
+    def test_multi_item_resolve_api_error_returns_partial_and_preserves_item_warnings(self) -> None:
+        """Per-item DokiToolAPIError in multi-item mode degrades to partial; 401 still fails closed."""
+        _MockM1Handler.api_fail_on_resolve = {
+            "ep-2": (429, "RATE_LIMITED", "Slow down", True, 12),
+            "ep-4": (502, "UPSTREAM_UNAVAILABLE", "Gateway down", True, None),
+        }
+        _MockM1Handler.resolve_warnings_by_id = {
+            "ep-3": [
+                {"code": "AUDIO_TRACK_FALLBACK", "message": "Fallback audio selected", "item_id": "ep-3"},
+                {"code": "OTHER_ITEM_WARN", "message": "Should be filtered", "item_id": "ep-9"},
+            ],
+        }
+        fast_client = api_client.DokiToolClient(
+            api_base=self.api_base,
+            fetcher=self.fetcher,
+            max_retries=0,
+            sleep_fn=lambda _: None,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            res = downloader.download_media(
+                fast_client,
+                "https://www.bilibili.com/video/BV1HUGE25?p=bili-huge25",
+                output_dir=td,
+                allow_write=True,
+                item_ids=["ep-1", "ep-2", "ep-3", "ep-4"],
+            )
+            self.assertEqual(res["status"], "partial")
+            self.assertEqual(res["ok_count"], 2)
+            self.assertEqual(res["error_count"], 2)
+            by_id = {r["item_id"]: r for r in res["item_results"]}
+            self.assertEqual(by_id["ep-1"]["status"], "ok")
+            self.assertEqual(by_id["ep-2"]["status"], "error")
+            self.assertEqual(by_id["ep-2"]["error"]["code"], "RATE_LIMITED")
+            self.assertEqual(by_id["ep-2"]["error"]["category"], "rate_limited")
+            self.assertTrue(by_id["ep-2"]["error"]["retryable"])
+            self.assertEqual(by_id["ep-2"]["error"].get("retry_after_seconds"), 12)
+            self.assertTrue(by_id["ep-2"]["error"].get("next_step"))
+            self.assertEqual(by_id["ep-3"]["status"], "ok")
+            self.assertEqual(
+                by_id["ep-3"].get("warnings"),
+                ["[AUDIO_TRACK_FALLBACK] Fallback audio selected"],
+            )
+            self.assertIn("[AUDIO_TRACK_FALLBACK] Fallback audio selected", res.get("warnings") or [])
+            self.assertNotIn("[OTHER_ITEM_WARN] Should be filtered", res.get("warnings") or [])
+            self.assertEqual(by_id["ep-4"]["status"], "error")
+            self.assertEqual(by_id["ep-4"]["error"]["code"], "UPSTREAM_UNAVAILABLE")
+            self.assertEqual(by_id["ep-4"]["error"]["category"], "service_unavailable")
+
+        # When ALL requested items fail with DokiToolAPIError, raised DownloadError inherits first error's taxonomy & next_step.
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(downloader.DownloadError) as ctx:
+                downloader.download_media(
+                    fast_client,
+                    "https://www.bilibili.com/video/BV1HUGE25?p=bili-huge25",
+                    output_dir=td,
+                    allow_write=True,
+                    item_ids=["ep-2", "ep-4"],
+                )
+            self.assertEqual(ctx.exception.code, "RATE_LIMITED")
+            self.assertEqual(ctx.exception.category, "rate_limited")
+            self.assertTrue(ctx.exception.retryable)
+            self.assertIn("12s", ctx.exception.next_step or "")
+
+        # HTTP 401 DokiToolAuthError must still fail closed immediately without degrading to partial.
+        _MockM1Handler.api_fail_on_resolve = {}
+        _MockM1Handler.auth_fail_on_resolve_id = "ep-2"
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(api_client.DokiToolAuthError):
+                downloader.download_media(
+                    fast_client,
+                    "https://www.bilibili.com/video/BV1HUGE25?p=bili-huge25",
+                    output_dir=td,
+                    allow_write=True,
+                    item_ids=["ep-1", "ep-2", "ep-3"],
+                )
+
+    def test_mcp_and_media_bundle_survive_multi_item_api_error_as_partial(self) -> None:
+        """Both MCP dokitool_download_media and dokitool_build_bundle must return structured partial, not AttributeError."""
+        _MockM1Handler.api_fail_on_resolve = {
+            "ep-2": (429, "RATE_LIMITED", "Rate limited on ep-2", True, 10),
+        }
+        fast_client = api_client.DokiToolClient(
+            api_base=self.api_base,
+            fetcher=self.fetcher,
+            max_retries=0,
+            sleep_fn=lambda _: None,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Direct media_bundle.build_multimodal_bundle(all_items=True)
+            bundle_res = media_bundle.build_multimodal_bundle(
+                fast_client,
+                "https://www.bilibili.com/video/BV1BND3?p=bili-bundle3",
+                output_dir=Path(td),
+                allow_write=True,
+                all_items=True,
+                allow_ffmpeg=False,
+                extract_keyframes=False,
+                prepare_asr_audio=False,
+                include_subtitles=False,
+            )
+            manifest = bundle_res["manifest"]
+            self.assertEqual(manifest["status"], "partial")
+            self.assertEqual(manifest["ok_item_count"], 2)
+            self.assertEqual(manifest["failed_item_count"], 1)
+            err_rows = [r for r in manifest["items"] if r.get("status") == "error"]
+            self.assertEqual(len(err_rows), 1)
+            self.assertEqual(err_rows[0]["item_id"], "ep-2")
+            self.assertEqual(err_rows[0]["error"]["code"], "RATE_LIMITED")
+            self.assertEqual(err_rows[0]["error"]["category"], "rate_limited")
+
+        with tempfile.TemporaryDirectory() as td:
+            srv = mcp_server.DokiToolMCPServer(
+                fast_client,
+                allow_write=True,
+                output_dir=Path(td),
+                fetcher=self.fetcher,
+            )
+            # 2. MCP dokitool_download_media with item_ids
+            dl_resp = srv.handle_request({
+                "jsonrpc": "2.0",
+                "id": 91,
+                "method": "tools/call",
+                "params": {
+                    "name": "dokitool_download_media",
+                    "arguments": {
+                        "url": "https://www.bilibili.com/video/BV1BND3?p=bili-bundle3",
+                        "item_ids": ["ep-1", "ep-2", "ep-3"],
+                    },
+                },
+            })
+            self.assertFalse(dl_resp["result"]["isError"], msg=dl_resp)
+            dl_sc = dl_resp["result"]["structuredContent"]
+            self.assertEqual(dl_sc["status"], "partial")
+            self.assertEqual(dl_sc["ok_count"], 2)
+            self.assertEqual(dl_sc["error_count"], 1)
+
+            # 3. MCP dokitool_build_bundle with all_items=True
+            bnd_resp = srv.handle_request({
+                "jsonrpc": "2.0",
+                "id": 92,
+                "method": "tools/call",
+                "params": {
+                    "name": "dokitool_build_bundle",
+                    "arguments": {
+                        "url": "https://www.bilibili.com/video/BV1BND3?p=bili-bundle3",
+                        "all_items": True,
+                        "extract_keyframes": False,
+                        "prepare_asr_audio": False,
+                        "include_subtitles": False,
+                    },
+                },
+            })
+            self.assertFalse(bnd_resp["result"]["isError"], msg=bnd_resp)
+            bnd_sc = bnd_resp["result"]["structuredContent"]
+            self.assertEqual(bnd_sc["status"], "partial")
+            self.assertEqual(bnd_sc["manifest"]["ok_item_count"], 2)
+            self.assertEqual(bnd_sc["manifest"]["failed_item_count"], 1)
 
 
 if __name__ == "__main__":

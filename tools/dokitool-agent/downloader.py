@@ -1398,12 +1398,24 @@ def _structured_item_error(exc: Exception, *, extra_secrets: Sequence[str] = ())
             err["next_step"] = redact_sensitive(exc.next_step, extra_secrets=extra_secrets)
         return err
     if isinstance(exc, DokiToolAPIError):
-        return {
-            "code": exc.code,
-            "category": "upstream_blocked" if exc.http_status in (403, 429) else "api_error",
-            "message": redact_sensitive(exc.message, extra_secrets=extra_secrets),
-            "retryable": exc.retryable,
+        raw = exc.to_error_dict()
+        err_dict: dict[str, Any] = {
+            "code": redact_sensitive(str(raw.get("code") or exc.code), extra_secrets=extra_secrets),
+            "category": str(raw.get("category") or "api_error"),
+            "message": redact_sensitive(str(raw.get("message") or exc.api_message), extra_secrets=extra_secrets),
+            "retryable": bool(raw.get("retryable")),
         }
+        if isinstance(exc.retry_after, int) and exc.retry_after >= 1:
+            err_dict["retry_after_seconds"] = exc.retry_after
+        raw_steps = [
+            redact_sensitive(str(step), extra_secrets=extra_secrets)
+            for step in (raw.get("next_steps") or [])
+            if isinstance(step, str) and step.strip()
+        ]
+        if raw_steps:
+            err_dict["next_step"] = raw_steps[0]
+            err_dict["next_steps"] = raw_steps
+        return err_dict
     if isinstance(exc, SecurityError):
         return {
             "code": "SECURITY_ERROR",
@@ -1619,6 +1631,7 @@ def download_media(
             item_data = data
             cur_item = base_item
             cur_resolve_url = cur_item.get("resolve_url") if isinstance(cur_item.get("resolve_url"), str) else None
+            item_env_warnings: list[str] = []
             try:
                 if cur_item.get("state") == "deferred":
                     if not cur_resolve_url:
@@ -1626,6 +1639,13 @@ def download_media(
                     item_env = client.resolve(cur_resolve_url)
                     item_data = item_env["data"]
                     cur_item = _select_item(item_data, cur_item.get("id"))
+                    for wm in _extract_envelope_warnings_for_item(
+                        item_env,
+                        str(cur_item.get("id") or cur_id),
+                        extra_secrets=extra_secrets,
+                    ):
+                        if wm and wm not in item_env_warnings:
+                            item_env_warnings.append(wm)
                 if cur_item.get("state", "ready") != "ready":
                     raise DownloadError(f"Item is not ready (state={cur_item.get('state')})")
 
@@ -1651,6 +1671,13 @@ def download_media(
                     item_env = client.refresh(item_data, fallback_url=share_url, item_resolve_url=cur_resolve_url)
                     item_data = item_env["data"]
                     cur_item = _select_item(item_data, cur_item.get("id"))
+                    for wm in _extract_envelope_warnings_for_item(
+                        item_env,
+                        str(cur_item.get("id") or cur_id),
+                        extra_secrets=extra_secrets,
+                    ):
+                        if wm and wm not in item_env_warnings:
+                            item_env_warnings.append(wm)
                     variant, preferred_source_id = _select_variant(cur_item, None)
                     files, still_expired, dl_warnings = _download_variant_files(
                         client, variant, preferred_source_id, root, stem,
@@ -1682,9 +1709,13 @@ def download_media(
                     "bytes": item_bytes,
                     "files": tagged_files,
                 }
-                if dl_warnings:
-                    item_row["warnings"] = dl_warnings
-                    for wm in dl_warnings:
+                combined_warnings: list[str] = []
+                for wm in (*item_env_warnings, *dl_warnings):
+                    if wm and wm not in combined_warnings:
+                        combined_warnings.append(wm)
+                if combined_warnings:
+                    item_row["warnings"] = combined_warnings
+                    for wm in combined_warnings:
                         if wm and wm not in merged_warnings:
                             merged_warnings.append(wm)
                 item_results.append(item_row)
