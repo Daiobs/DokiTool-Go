@@ -148,6 +148,7 @@ class ClassifyPathsTests(unittest.TestCase):
             "scripts/classify-ci-changes.py",
             "scripts/check-supply-chain.py",
             "scripts/supply-chain-exceptions.json",
+            "scripts/cdn-host-policy.json",
             "scripts/check-ssot-consistency.py",
         ]
         for path in full_triggers:

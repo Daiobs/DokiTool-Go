@@ -307,11 +307,11 @@ def is_bilibili_media_host(url: str) -> bool:
     labels = host.split(".")
     if len(labels) < 2 or not all(_DNS_LABEL_RE.match(lbl) for lbl in labels):
         return False
-    if host in ("bilivideo.com", "bilivideo.cn", "hdslb.com") or host.endswith((".bilivideo.com", ".bilivideo.cn", ".hdslb.com")):
+    if len(labels) >= 3 and host.endswith((".bilivideo.com", ".bilivideo.cn", ".hdslb.com")):
         return True
     if len(labels) >= 3 and host.endswith(".akamaized.net"):
-        first = labels[0]
-        return host.startswith("upos-") or "bili" in first or "/upgcxcode/" in parsed.path.lower()
+        sub_prefix = ".".join(labels[:-2])
+        return host.startswith("upos-") or "bili" in sub_prefix or "/upgcxcode/" in parsed.path.lower()
     return False
 
 

@@ -102,7 +102,33 @@ def _create_valid_repo(repo: Path) -> None:
         + "          CGO_ENABLED: '0'\n",
         encoding="utf-8",
     )
-    _write(repo / "tools/dokitool-agent/security.py", 'AGENT_VERSION = "0.1.0"\n')
+    _write(
+        repo / "tools/dokitool-agent/security.py",
+        'AGENT_VERSION = "0.1.0"\n'
+        'import urllib.parse\n'
+        'def is_bilibili_media_host(url):\n'
+        '    p = urllib.parse.urlsplit(url)\n'
+        '    h = (p.hostname or "").lower().rstrip(".")\n'
+        '    parts = h.split(".")\n'
+        '    if len(parts) >= 3 and h.endswith((".bilivideo.com", ".bilivideo.cn", ".hdslb.com")):\n'
+        '        return True\n'
+        '    if len(parts) >= 3 and h.endswith(".akamaized.net"):\n'
+        '        return h.startswith("upos-") or "bili" in ".".join(parts[:-2]) or "/upgcxcode/" in p.path.lower()\n'
+        '    return False\n'
+        'def is_weibo_media_host(url):\n'
+        '    p = urllib.parse.urlsplit(url)\n'
+        '    h = (p.hostname or "").lower().rstrip(".")\n'
+        '    return p.scheme == "https" and len(h.split(".")) >= 3 and h.endswith((".weibocdn.com", ".sinaimg.cn"))\n'
+        'def is_tiktok_media_host(url):\n'
+        '    p = urllib.parse.urlsplit(url)\n'
+        '    h = (p.hostname or "").lower().rstrip(".")\n'
+        '    return p.scheme == "https" and "tt_chain_token" not in p.query and len(h.split(".")) >= 3 and h.endswith((".tiktokcdn.com", ".tiktokcdn-us.com", ".tiktokcdn-eu.com", ".tiktokv.com"))\n'
+        'def build_media_headers(url):\n'
+        '    if is_bilibili_media_host(url): return {"Referer": "https://www.bilibili.com/"}\n'
+        '    if is_tiktok_media_host(url): return {"Referer": "https://www.tiktok.com/"}\n'
+        '    if is_weibo_media_host(url): return {"Referer": "https://weibo.com/"}\n'
+        '    return {}\n',
+    )
     _write(repo / "tools/dokitool-agent/dokitool_agent.py", "from security import AGENT_VERSION\n__version__ = AGENT_VERSION\n")
     _write(repo / "tools/dokitool-agent/mcp_server.py", 'from security import AGENT_VERSION\nINFO = {"version": AGENT_VERSION}\n')
     _write(
@@ -154,6 +180,113 @@ def _create_valid_repo(repo: Path) -> None:
         'var blockedCoreExtractorFamilies = []string{"douyin", "pinterest", "twitter",}\n'
         'var blockedNormalizedPlatforms = map[string]bool{"douyin": true, "pinterest": true, "x": true, "twitter": true}\n',
     )
+    _write(
+        repo / "scripts/cdn-host-policy.json",
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "g6_host_classification": {
+                    "pure_media_cdn_suffixes": [
+                        "bilivideo.com", "bilivideo.cn", "hdslb.com", "akamaized.net",
+                        "weibocdn.com", "sinaimg.cn", "pinimg.com",
+                        "tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com", "tiktokv.com",
+                    ],
+                    "pure_media_cdn_exact_hosts": ["ci.xiaohongshu.com"],
+                    "page_capable_redirect_hosts": ["douyin.com"],
+                },
+                "referer_policies": {
+                    "bilibili": {
+                        "referer": "https://www.bilibili.com/",
+                        "dnr_domains": ["bilivideo.com", "bilivideo.cn", "hdslb.com"],
+                        "akamai_dnr_filters": [
+                            "||upos-*.akamaized.net/",
+                            "://*bili*.akamaized.net/",
+                            "/upgcxcode/",
+                        ],
+                        "ts_protected_suffixes": [".bilivideo.com", ".bilivideo.cn"],
+                        "go_dash_suffixes": [".bilivideo.com", ".bilivideo.cn", ".akamaized.net"],
+                    },
+                    "weibo": {
+                        "referer": "https://weibo.com/",
+                        "dnr_domains": ["weibocdn.com", "sinaimg.cn"],
+                        "ts_image_blocked_suffixes": [".sinaimg.cn", ".weibocdn.com"],
+                        "go_video_suffixes": [".weibocdn.com"],
+                    },
+                    "tiktok": {
+                        "referer": "https://www.tiktok.com/",
+                        "dnr_domains": ["tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com", "tiktokv.com"],
+                        "go_media_suffixes": [".tiktokcdn.com", ".tiktokcdn-us.com", ".tiktokcdn-eu.com", ".tiktokv.com"],
+                    },
+                },
+                "parity_vectors": {
+                    "bilibili_positive": [
+                        "https://upos-sz.bilivideo.com/upgcxcode/a.m4s",
+                        "https://sub.bili.akamaized.net/a.m4s",
+                        "https://edge.akamaized.net/mirror/upgcxcode/a.m4s",
+                    ],
+                    "bilibili_negative": [
+                        "https://bilivideo.com/upgcxcode/apex.m4s",
+                        "https://vod-progressive.akamaized.net/vimeo/a.mp4",
+                    ],
+                    "weibo_positive": ["https://f.video.weibocdn.com/o0/a.mp4"],
+                    "weibo_negative": ["https://weibocdn.com/o0/apex.mp4"],
+                    "tiktok_positive": ["https://v16.tiktokcdn.com/video/tos/a.mp4"],
+                    "tiktok_negative": [
+                        "https://tiktokcdn.com/apex.mp4",
+                        "https://v16.tiktokcdn.com/a.mp4?tk=tt_chain_token",
+                    ],
+                },
+            },
+            indent=2,
+        ) + "\n",
+    )
+    _write(
+        repo / "frontend/src/extension/hostWhitelist.ts",
+        'const PLATFORM_CDN_GROUPS = [\n'
+        '  { group: "b", httpsHosts: ["*.bilivideo.com", "*.bilivideo.cn", "*.hdslb.com", "*.akamaized.net"] },\n'
+        '  { group: "w", httpsHosts: ["*.weibocdn.com", "*.sinaimg.cn"] },\n'
+        '  { group: "p", httpsHosts: ["*.pinimg.com", "ci.xiaohongshu.com", "*.douyin.com"] },\n'
+        '  { group: "t", httpsHosts: ["*.tiktokcdn.com", "*.tiktokcdn-us.com", "*.tiktokcdn-eu.com", "*.tiktokv.com"] },\n'
+        '] as const;\n',
+    )
+    _write(
+        repo / "frontend/src/extension/bg/taskHistoryStore.ts",
+        'const BLOCKED_CDN_HOST_SUFFIXES: readonly string[] = [\n'
+        '  "bilivideo.com", "bilivideo.cn", "hdslb.com", "akamaized.net",\n'
+        '  "weibocdn.com", "sinaimg.cn", "pinimg.com",\n'
+        '  "tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com", "tiktokv.com",\n'
+        '];\n'
+        'const BLOCKED_CDN_EXACT_HOSTS = new Set<string>(["ci.xiaohongshu.com"]);\n',
+    )
+    _write(
+        repo / "frontend/src/extension/dnrRules.ts",
+        'const RULE_1003_WEIBO_DOMAINS = ["weibocdn.com", "sinaimg.cn"] as const;\n'
+        'const RULE_1004_BILIBILI_DOMAINS = ["bilivideo.com", "bilivideo.cn", "hdslb.com"] as const;\n'
+        'const RULE_1009_TIKTOK_DOMAINS = ["tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com", "tiktokv.com"] as const;\n'
+        'const RULE_1006_1008_BILIBILI_AKAMAI_RULES = [\n'
+        '  { id: 1006, urlFilter: "||upos-*.akamaized.net/" },\n'
+        '  { id: 1007, urlFilter: "://*bili*.akamaized.net/" },\n'
+        '  { id: 1008, urlFilter: "/upgcxcode/" },\n'
+        '] as const;\n',
+    )
+    _write(
+        repo / "frontend/src/core/media/cdnTransportHints.ts",
+        'const REFERER_PROTECTED_AUDIO_HOST_SUFFIXES = [".bilivideo.com", ".bilivideo.cn"] as const;\n'
+        'const REFERER_BLOCKED_WEB_IMAGE_HOST_SUFFIXES = [".sinaimg.cn", ".weibocdn.com"] as const;\n'
+        'const ok = host.startsWith("upos-") || host.includes("bili") || lowerPath.includes("/upgcxcode/");\n',
+    )
+    _write(
+        repo / "backend/internal/platform/bilibili/adapter.go",
+        'package bilibili\nvar _ = []string{".bilivideo.com", ".bilivideo.cn", ".akamaized.net"}\n',
+    )
+    _write(
+        repo / "backend/internal/platform/weibo/public_media.go",
+        'package weibo\nconst _ = ".weibocdn.com"\n',
+    )
+    _write(
+        repo / "backend/internal/platform/tiktok/play302.go",
+        'package tiktok\nvar _ = []string{".tiktokcdn.com", ".tiktokcdn-us.com", ".tiktokcdn-eu.com", ".tiktokv.com"}\n',
+    )
 
 
 class CheckSSOTConsistencyTests(unittest.TestCase):
@@ -163,7 +296,7 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
             _create_valid_repo(repo)
             report = SSOT.run_all_checks(repo)
             self.assertTrue(report["passed"], msg=report["violations"])
-            self.assertEqual(report["checks"], 8)
+            self.assertEqual(report["checks"], 9)
             self.assertEqual(report["summary"]["core_platforms"], 3)
             self.assertEqual(report["summary"]["extension_version"], "0.1.0")
             self.assertEqual(report["summary"]["mediabunny_version"], "1.65.2")
@@ -319,6 +452,36 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
                 "frontend/index.html",
                 lambda s: s.replace('"description":"支持抖音、Pinterest 和 X"', '"description":""'),
                 "[platform-ssot]",
+            ),
+            (
+                "cdn-unclassified-whitelist-host",
+                "frontend/src/extension/hostWhitelist.ts",
+                lambda s: s.replace('"*.pinimg.com"', '"*.pinimg.com", "*.newcdn.example"'),
+                "[cdn-ssot]",
+            ),
+            (
+                "cdn-g6-missing-pure-suffix",
+                "frontend/src/extension/bg/taskHistoryStore.ts",
+                lambda s: s.replace('"pinimg.com",', ""),
+                "[cdn-ssot]",
+            ),
+            (
+                "cdn-g6-overblocks-page-capable-host",
+                "frontend/src/extension/bg/taskHistoryStore.ts",
+                lambda s: s.replace('"pinimg.com",', '"pinimg.com", "douyin.com",'),
+                "[cdn-ssot]",
+            ),
+            (
+                "cdn-ts-akamai-path-drift",
+                "frontend/src/core/media/cdnTransportHints.ts",
+                lambda s: s.replace('lowerPath.includes("/upgcxcode/")', 'lowerPath.startsWith("/upgcxcode/")'),
+                "[cdn-ssot]",
+            ),
+            (
+                "cdn-agent-bilibili-apex-regression",
+                "tools/dokitool-agent/security.py",
+                lambda s: s.replace('len(parts) >= 3 and h.endswith((".bilivideo.com"', 'h == "bilivideo.com" or h.endswith((".bilivideo.com"'),
+                "[cdn-ssot]",
             ),
         ]
         for label, rel, mutate, expected_tag in mutations:

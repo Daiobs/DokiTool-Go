@@ -187,7 +187,9 @@ class SecurityTests(unittest.TestCase):
             "https://i0.hdslb.com/bfs/archive/cover.jpg",
             "https://upos-hz-mirrorakam.akamaized.net/video.m4s",
             "https://bili-overseas.akamaized.net/video.m4s",
+            "https://sub.bili.akamaized.net/video.m4s",
             "https://edge-node.akamaized.net/upgcxcode/99/88/audio.m4s",
+            "https://edge-node.akamaized.net/mirror/upgcxcode/99/88/audio.m4s",
         ]
         for url in bili_urls:
             headers = security.build_media_headers(url, extra_headers={"Cookie": "bad=1", "Authorization": "Bearer X"})
@@ -196,6 +198,10 @@ class SecurityTests(unittest.TestCase):
             self.assertNotIn("Authorization", headers)
 
         non_bili_urls = [
+            "https://bilivideo.com/upgcxcode/apex.m4s",
+            "https://bilivideo.cn/upgcxcode/apex.m4s",
+            "https://hdslb.com/bfs/archive/apex.jpg",
+            "https://akamaized.net/upgcxcode/apex.m4s",
             "https://vod-progressive.akamaized.net/vimeo/video.mp4",
             "https://www.youtube.com/api/timedtext?v=abc12345678&fmt=vtt",
             "https://evil-bilivideo.com/video.mp4",

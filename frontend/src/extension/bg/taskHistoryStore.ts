@@ -20,21 +20,28 @@ const TERMINAL_HISTORY_STATUSES = new Set<PersistedTaskHistoryStatus>([
   "completed", "failed", "cancelled",
 ]);
 
-/** Media CDN domains that MUST NEVER be persisted as `sourcePageUrl` (Guardrail G6). */
+/** Pure media CDN domains that MUST NEVER be persisted as `sourcePageUrl` (Guardrail G6).
+ * Keep strictly synchronized with `scripts/cdn-host-policy.json` (`pure_media_cdn_suffixes`);
+ * canonical page-capable redirect hosts (e.g. `douyin.com`, `kuaishou.com`, `instagram.com`)
+ * MUST NOT be listed here so valid work-page URLs remain reloadable.
+ */
 const BLOCKED_CDN_HOST_SUFFIXES: readonly string[] = [
   "googlevideo.com", "ytimg.com", "ggpht.com", "googleusercontent.com",
   "bilivideo.com", "bilivideo.cn", "hdslb.com", "akamaized.net",
   "weibocdn.com", "sinaimg.cn",
   "douyinvod.com", "douyinstatic.com", "douyinpic.com", "zjcdn.com", "byteimg.com",
   "toutiaovod.com", "toutiaoimg.com", "ppxvod.com", "ibytedtos.com", "pstatp.com",
-  "snssdk.com", "amemv.com", "xhscdn.com", "rednotecdn.com",
-  "kwimgs.com", "yximgs.com", "kwaicdn.com", "ixiaochuan.cn", "szsttkj.com",
+  "snssdk.com", "amemv.com", "bytedgame.com", "xhscdn.com", "rednotecdn.com",
+  "kwimgs.com", "yximgs.com", "kwaicdn.com", "chenzhongtech.com",
+  "ixiaochuan.cn", "szsttkj.com",
   "twimg.com", "cdninstagram.com", "fbcdn.net", "media.tumblr.com",
+  "pinimg.com", "tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com", "tiktokv.com",
 ];
 
 const BLOCKED_CDN_EXACT_HOSTS = new Set<string>([
   "cdn.xiaochuankeji.cn", "img.xiaochuankeji.cn",
   "img.ixiaochuankeji.cn", "file.ippzone.com",
+  "ci.xiaohongshu.com",
 ]);
 
 const SENSITIVE_QUERY_KEYS = new Set<string>([

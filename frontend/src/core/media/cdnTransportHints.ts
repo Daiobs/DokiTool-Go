@@ -224,7 +224,7 @@ function isBilibiliAkamaiMediaUrl(host: string, pathname: string): boolean {
   return (
     host.startsWith("upos-") ||
     host.includes("bili") ||
-    lowerPath.startsWith("/upgcxcode/")
+    lowerPath.includes("/upgcxcode/")
   );
 }
 

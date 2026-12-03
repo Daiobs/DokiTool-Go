@@ -1,0 +1,146 @@
+{
+  "schema_version": "1.0",
+  "description": "Cross-surface declarative SSOT for media CDN host classification, narrow Referer parity, and Guardrail G6 history-sanitization boundaries across Go backend, Web/Extension TypeScript, MV3 DNR, and Python dokitool-agent.",
+  "g6_host_classification": {
+    "pure_media_cdn_suffixes": [
+      "googlevideo.com",
+      "ytimg.com",
+      "ggpht.com",
+      "googleusercontent.com",
+      "bilivideo.com",
+      "bilivideo.cn",
+      "hdslb.com",
+      "akamaized.net",
+      "weibocdn.com",
+      "sinaimg.cn",
+      "douyinvod.com",
+      "douyinstatic.com",
+      "douyinpic.com",
+      "zjcdn.com",
+      "byteimg.com",
+      "toutiaovod.com",
+      "toutiaoimg.com",
+      "ppxvod.com",
+      "ibytedtos.com",
+      "pstatp.com",
+      "snssdk.com",
+      "amemv.com",
+      "bytedgame.com",
+      "xhscdn.com",
+      "rednotecdn.com",
+      "kwimgs.com",
+      "yximgs.com",
+      "kwaicdn.com",
+      "chenzhongtech.com",
+      "ixiaochuan.cn",
+      "szsttkj.com",
+      "twimg.com",
+      "cdninstagram.com",
+      "fbcdn.net",
+      "media.tumblr.com",
+      "pinimg.com",
+      "tiktokcdn.com",
+      "tiktokcdn-us.com",
+      "tiktokcdn-eu.com",
+      "tiktokv.com"
+    ],
+    "pure_media_cdn_exact_hosts": [
+      "cdn.xiaochuankeji.cn",
+      "img.xiaochuankeji.cn",
+      "img.ixiaochuankeji.cn",
+      "file.ippzone.com",
+      "ci.xiaohongshu.com"
+    ],
+    "page_capable_redirect_hosts": [
+      "douyin.com",
+      "iesdouyin.com",
+      "toutiao.com",
+      "ixigua.com",
+      "pipix.com",
+      "kuaishou.com",
+      "izuiyou.com",
+      "pipigx.com",
+      "xiaochuankeji.cn",
+      "ixiaochuankeji.cn",
+      "ippzone.com",
+      "instagram.com",
+      "tumblr.com"
+    ]
+  },
+  "referer_policies": {
+    "bilibili": {
+      "referer": "https://www.bilibili.com/",
+      "dnr_domains": ["bilivideo.com", "bilivideo.cn", "hdslb.com"],
+      "akamai_dnr_filters": [
+        "||upos-*.akamaized.net/",
+        "://*bili*.akamaized.net/",
+        "/upgcxcode/"
+      ],
+      "ts_protected_suffixes": [".bilivideo.com", ".bilivideo.cn"],
+      "go_dash_suffixes": [".bilivideo.com", ".bilivideo.cn", ".akamaized.net"]
+    },
+    "weibo": {
+      "referer": "https://weibo.com/",
+      "dnr_domains": ["weibocdn.com", "sinaimg.cn"],
+      "ts_image_blocked_suffixes": [".sinaimg.cn", ".weibocdn.com"],
+      "go_video_suffixes": [".weibocdn.com"]
+    },
+    "tiktok": {
+      "referer": "https://www.tiktok.com/",
+      "dnr_domains": [
+        "tiktokcdn.com",
+        "tiktokcdn-us.com",
+        "tiktokcdn-eu.com",
+        "tiktokv.com"
+      ],
+      "go_media_suffixes": [
+        ".tiktokcdn.com",
+        ".tiktokcdn-us.com",
+        ".tiktokcdn-eu.com",
+        ".tiktokv.com"
+      ]
+    }
+  },
+  "parity_vectors": {
+    "bilibili_positive": [
+      "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/12/34/video.m4s",
+      "https://cn-sh-cm-01.bilivideo.cn/upgcxcode/12/34/video.m4s",
+      "https://i0.hdslb.com/bfs/archive/cover.jpg",
+      "https://upos-hz-mirrorakam.akamaized.net/upgcxcode/12/34/video.m4s",
+      "https://bili-overseas.akamaized.net/video.m4s",
+      "https://sub.bili.akamaized.net/video.m4s",
+      "https://edge-node.akamaized.net/upgcxcode/99/88/audio.m4s",
+      "https://edge-node.akamaized.net/mirror/upgcxcode/99/88/audio.m4s"
+    ],
+    "bilibili_negative": [
+      "https://bilivideo.com/upgcxcode/apex.m4s",
+      "https://bilivideo.cn/upgcxcode/apex.m4s",
+      "https://hdslb.com/bfs/archive/apex.jpg",
+      "https://akamaized.net/upgcxcode/apex.m4s",
+      "https://vod-progressive.akamaized.net/vimeo/video.mp4",
+      "https://evil-bilivideo.com/video.mp4"
+    ],
+    "weibo_positive": [
+      "https://f.video.weibocdn.com/o0/abc123.mp4",
+      "https://wx1.sinaimg.cn/large/cover.jpg"
+    ],
+    "weibo_negative": [
+      "https://weibocdn.com/o0/apex.mp4",
+      "https://sinaimg.cn/large/apex.jpg",
+      "https://weibo.com/123456/status",
+      "http://f.video.weibocdn.com/o0/cleartext.mp4"
+    ],
+    "tiktok_positive": [
+      "https://v16-web-newkey.tiktokcdn.com/video/tos/useast2a/v.mp4",
+      "https://v16m-default.tiktokcdn-us.com/video/tos/useast5/v.mp4",
+      "https://v19-web-newkey.tiktokcdn-eu.com/video/tos/no1a/v.mp4",
+      "https://v16-webapp.tiktokv.com/video/tos/v.mp4"
+    ],
+    "tiktok_negative": [
+      "https://tiktokcdn.com/video/tos/apex.mp4",
+      "https://v16-webapp-prime.tiktok.com/video/tos/v.mp4",
+      "https://www.tiktok.com/@user/video/1234567890",
+      "https://v16-web-newkey.tiktokcdn.com/video/tos/v.mp4?tk=tt_chain_token"
+    ]
+  }
+}
