@@ -57,7 +57,9 @@ if __package__:
         HARD_MAX_SUBTITLE_CHARS,
         MAX_ANCHOR_INTERVAL_SEC,
         MIN_ANCHOR_INTERVAL_SEC,
+        SubtitleDownloadError,
         extract_subtitles_from_data,
+        extract_subtitles_with_refresh,
     )
 else:
     _MODULE_DIR = str(Path(__file__).resolve().parent)
@@ -104,7 +106,9 @@ else:
         HARD_MAX_SUBTITLE_CHARS,
         MAX_ANCHOR_INTERVAL_SEC,
         MIN_ANCHOR_INTERVAL_SEC,
+        SubtitleDownloadError,
         extract_subtitles_from_data,
+        extract_subtitles_with_refresh,
     )
 
 SUPPORTED_MCP_PROTOCOL_VERSIONS: tuple[str, ...] = (
@@ -647,9 +651,11 @@ class DokiToolMCPServer:
                 return _tool_error("Server returned malformed parse response without data object", code="INVALID_RESPONSE")
             start_raw = arguments.get("start_sec")
             end_raw = arguments.get("end_sec")
-            res = extract_subtitles_from_data(
+            res = extract_subtitles_with_refresh(
+                self.client,
+                raw_url.strip(),
                 data,
-                self.fetcher,
+                fetcher=self.fetcher,
                 lang=_opt_str(arguments, "lang"),
                 track_kind=_opt_str(arguments, "track_kind") or "all",
                 output_format=_opt_str(arguments, "format") or "text",
@@ -909,6 +915,15 @@ class DokiToolMCPServer:
                     category=getattr(exc, "category", None),
                     retryable=getattr(exc, "retryable", None),
                     next_steps=([exc.next_step] if getattr(exc, "next_step", None) else None),
+                    extra_secrets=secrets_tuple,
+                )
+            except SubtitleDownloadError as exc:
+                result = _tool_error(
+                    str(exc),
+                    code=exc.code or "SUBTITLE_FETCH_FAILED",
+                    category=exc.category,
+                    retryable=exc.retryable,
+                    next_steps=(exc.next_steps or None),
                     extra_secrets=secrets_tuple,
                 )
             except (OSError, RuntimeError) as exc:

@@ -54,7 +54,12 @@ if __package__:
         is_hosted_public_api_base,
         redact_sensitive,
     )
-    from .subtitles import DEFAULT_ANCHOR_INTERVAL_SEC, extract_subtitles_from_data
+    from .subtitles import (
+        DEFAULT_ANCHOR_INTERVAL_SEC,
+        SubtitleDownloadError,
+        extract_subtitles_from_data,
+        extract_subtitles_with_refresh,
+    )
 else:
     _MODULE_DIR = str(Path(__file__).resolve().parent)
     if _MODULE_DIR not in sys.path:
@@ -96,7 +101,12 @@ else:
         is_hosted_public_api_base,
         redact_sensitive,
     )
-    from subtitles import DEFAULT_ANCHOR_INTERVAL_SEC, extract_subtitles_from_data
+    from subtitles import (
+        DEFAULT_ANCHOR_INTERVAL_SEC,
+        SubtitleDownloadError,
+        extract_subtitles_from_data,
+        extract_subtitles_with_refresh,
+    )
 
 
 def _has_forbidden_token_flag(argv: Sequence[str]) -> bool:
@@ -264,6 +274,12 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_bundle.add_argument("--subtitle-lang", help="Optional subtitle language filter")
+    p_bundle.add_argument(
+        "--subtitle-kind",
+        choices=("all", "manual", "auto"),
+        default="all",
+        help="Optional subtitle track kind filter (default: all)",
+    )
     p_bundle.add_argument("--no-subtitles", action="store_true", help="Skip subtitle extraction")
 
     p_auth = sub.add_parser("verify-auth", help="Verify least-privilege Agent/Friend/Owner Bearer key isolation without printing tokens", allow_abbrev=False)
@@ -675,9 +691,10 @@ def _cmd_subtitles(client: DokiToolClient, args: argparse.Namespace) -> int:
     data = env.get("data") if isinstance(env, dict) and isinstance(env.get("data"), dict) else None
     if data is None:
         raise DokiToolAPIError(200, "INVALID_RESPONSE", "Server returned OK envelope without a valid data object")
-    result = extract_subtitles_from_data(
+    result = extract_subtitles_with_refresh(
+        client,
+        args.url,
         data,
-        client.fetcher,
         lang=args.lang,
         track_kind=args.track_kind,
         output_format=args.sub_format,
@@ -803,6 +820,7 @@ def _cmd_bundle(client: DokiToolClient, args: argparse.Namespace) -> int:
         prepare_asr_audio=bool(args.prepare_asr_audio),
         include_subtitles=not bool(args.no_subtitles),
         subtitle_lang=args.subtitle_lang,
+        subtitle_kind=str(getattr(args, "subtitle_kind", "all") or "all"),
         max_keyframes=int(args.max_keyframes),
         scene_threshold=float(args.scene_threshold),
         min_gap_sec=float(args.min_gap_sec),
@@ -1113,6 +1131,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except DownloadError as exc:
         sys.stderr.write(f"error: {redact_sensitive(str(exc))}\n")
         _write_cli_hints(getattr(exc, "next_step", None))
+        return 1
+    except SubtitleDownloadError as exc:
+        sys.stderr.write(f"error: {redact_sensitive(str(exc))}\n")
+        _write_cli_hints(exc.next_steps)
         return 1
     except (ValueError, OSError, RuntimeError) as exc:
         sys.stderr.write(f"error: {redact_sensitive(str(exc))}\n")

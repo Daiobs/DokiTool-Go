@@ -38,6 +38,8 @@ if __package__:
         DokiToolAuthError,
         DokiToolClient,
         build_media_digest,
+        classify_audio_track_role,
+        is_audio_only_variant,
     )
     from .downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media
     from .hls_downloader import sanitized_subprocess_env
@@ -52,7 +54,7 @@ if __package__:
     )
     from .subtitles import (
         SubtitleCue,
-        extract_subtitles_from_data,
+        extract_subtitles_with_refresh,
         parse_cues,
     )
 else:
@@ -62,6 +64,8 @@ else:
         DokiToolAuthError,
         DokiToolClient,
         build_media_digest,
+        classify_audio_track_role,
+        is_audio_only_variant,
     )
     from downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media
     from hls_downloader import sanitized_subprocess_env
@@ -76,7 +80,7 @@ else:
     )
     from subtitles import (
         SubtitleCue,
-        extract_subtitles_from_data,
+        extract_subtitles_with_refresh,
         parse_cues,
     )
 
@@ -147,6 +151,51 @@ def _format_ts_label(ts_ms: int) -> str:
     mins, rem_ms = divmod(safe_ms, 60_000)
     secs, ms = divmod(rem_ms, 1000)
     return f"{mins:02d}:{secs:02d}.{ms:03d}"
+
+
+def select_asr_audio_variant(item: dict[str, Any]) -> str | None:
+    """Choose the smallest directly downloadable standalone audio variant for ASR-only bundles.
+
+    Used when keyframes are disabled and `prepare_asr_audio=True` so ASR ingestion does not
+    download a full video file when a direct audio-only stream (e.g. M4A/Opus) is already available.
+    """
+    if not isinstance(item, dict) or item.get("type") not in ("video", "audio"):
+        return None
+    candidates: list[tuple[int, int, int, int, str]] = []
+    for var in item.get("variants") or []:
+        if not isinstance(var, dict) or var.get("state") == "deferred":
+            continue
+        vid = var.get("id")
+        if not isinstance(vid, str) or not vid.strip():
+            continue
+        if not is_audio_only_variant(var):
+            continue
+        dlv = var.get("delivery") or {}
+        if dlv.get("kind") != "file":
+            continue
+        direct_srcs = [
+            s for s in (dlv.get("sources") or [])
+            if isinstance(s, dict)
+            and s.get("access", "direct") != "relay"
+            and s.get("availability") != "unavailable"
+            and isinstance(s.get("url"), str)
+            and s["url"].strip()
+        ]
+        if not direct_srcs:
+            continue
+        role = classify_audio_track_role(var)
+        role_penalty = 0 if role == "main" else (1 if role == "neutral" else 2)
+        size = direct_srcs[0].get("size_bytes")
+        has_size = 0 if isinstance(size, int) and size > 0 else 1
+        size_val = size if isinstance(size, int) and size > 0 else 10**12
+        md = var.get("metadata") or {}
+        br = md.get("audio_bitrate_bps") or md.get("bitrate_bps")
+        br_val = br if isinstance(br, int) and br > 0 else 10**9
+        candidates.append((role_penalty, has_size, size_val, br_val, vid))
+    if not candidates:
+        return None
+    candidates.sort()
+    return candidates[0][4]
 
 
 def select_compact_analysis_variant(item: dict[str, Any]) -> str | None:
@@ -753,8 +802,15 @@ def build_multimodal_bundle(
         target_item = resolved_target
 
     chosen_variant = variant_id
+    asr_audio_only_selected = False
     if not all_items and chosen_variant is None and prefer_compact_video and target_item.get("type") == "video":
-        chosen_variant = select_compact_analysis_variant(target_item)
+        if prepare_asr_audio and not extract_keyframes:
+            asr_var = select_asr_audio_variant(target_item)
+            if asr_var is not None:
+                chosen_variant = asr_var
+                asr_audio_only_selected = True
+        if chosen_variant is None:
+            chosen_variant = select_compact_analysis_variant(target_item)
 
     # Reuse the single parsed/resolved envelope inside download_media via lightweight client proxy
     class _SingleParseClientProxy:
@@ -831,9 +887,11 @@ def build_multimodal_bundle(
         parsed_cues: list[SubtitleCue] = []
         if include_subtitles:
             sub_dir = stage_dir / "subtitles"
-            sub_res = extract_subtitles_from_data(
+            sub_res = extract_subtitles_with_refresh(
+                dl_proxy,
+                share_url,
                 subtitle_source_data,
-                client.fetcher,
+                fetcher=client.fetcher,
                 lang=subtitle_lang,
                 track_kind=subtitle_kind,
                 output_format="vtt",
@@ -877,6 +935,7 @@ def build_multimodal_bundle(
             *,
             selected_variant_id: Any,
             compact_selected: bool,
+            asr_audio_only: bool = False,
             item_index: int | None,
         ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
             primary_entry = next(
@@ -999,6 +1058,7 @@ def build_multimodal_bundle(
                 "item_type": item_meta.get("type"),
                 "selected_variant_id": selected_variant_id,
                 "compact_analysis_selection": bool(compact_selected),
+                **({"asr_audio_only_selection": True} if asr_audio_only else {}),
                 "relative_path": media_rel,
                 "bytes": saved_media.stat().st_size,
                 "sha256": _sha256_file(saved_media),
@@ -1111,6 +1171,7 @@ def build_multimodal_bundle(
                 dl_files,
                 selected_variant_id=dl_result.get("variant_id"),
                 compact_selected=bool(chosen_variant is not None and variant_id is None and target_item.get("type") == "video"),
+                asr_audio_only=asr_audio_only_selected,
                 item_index=None,
             )
 

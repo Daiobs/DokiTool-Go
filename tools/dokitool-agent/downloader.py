@@ -47,7 +47,7 @@ if __package__:
         HTTPStatusError, MAX_MEDIA_BYTES, MAX_SUBTITLE_BYTES, STREAM_CHUNK_BYTES, SecurityError,
         is_loopback_host, redact_sensitive, resolve_jailed_path, sanitize_filename_stem, validate_output_dir,
     )
-    from .subtitles import extract_subtitles_from_data
+    from .subtitles import extract_subtitles_with_refresh
 else:
     from api_client import (
         DokiToolAPIError,
@@ -76,7 +76,7 @@ else:
         HTTPStatusError, MAX_MEDIA_BYTES, MAX_SUBTITLE_BYTES, STREAM_CHUNK_BYTES, SecurityError,
         is_loopback_host, redact_sensitive, resolve_jailed_path, sanitize_filename_stem, validate_output_dir,
     )
-    from subtitles import extract_subtitles_from_data
+    from subtitles import extract_subtitles_with_refresh
 
 _MIME_EXTS = {
     "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm", "video/x-matroska": "mkv",
@@ -1744,8 +1744,8 @@ def download_media(
 
         sub_files = []
         if include_subtitles:
-            sub_res = extract_subtitles_from_data(
-                data, client.fetcher, lang=subtitle_lang, track_kind=subtitle_kind,
+            sub_res = extract_subtitles_with_refresh(
+                client, share_url, data, lang=subtitle_lang, track_kind=subtitle_kind,
                 output_format=subtitle_format, max_bytes=MAX_SUBTITLE_BYTES,
             )
             if sub_res["tracks"]:
@@ -1830,9 +1830,9 @@ def download_media(
 
     sub_files = []
     if include_subtitles:
-        sub_res = extract_subtitles_from_data(
-            data, client.fetcher, lang=subtitle_lang, track_kind=subtitle_kind,
-            output_format=subtitle_format, max_bytes=MAX_SUBTITLE_BYTES,
+        sub_res = extract_subtitles_with_refresh(
+            client, share_url, data, item_resolve_url=resolve_url, lang=subtitle_lang,
+            track_kind=subtitle_kind, output_format=subtitle_format, max_bytes=MAX_SUBTITLE_BYTES,
         )
         if sub_res["tracks"]:
             sub_files = write_subtitle_files(
