@@ -539,7 +539,67 @@ test("executeAdaptiveHlsMux fails closed on unwhitelisted redirect, HTTP 403 MED
   );
   assert.equal(opfs403.files.size, 0);
 
-  // 3) Unintended Mediabunny track discard (reason: "cannot_copy") -> HLS_LOSSLESS_COPY_UNSUPPORTED
+  // 3) 206 Range mismatch (wrong start offset returned by server) -> HLS_RANGE_MISMATCH
+  const { videoBytes } = await createSyntheticMp4MuxStreams();
+  const vParts = splitFragmentedMp4(videoBytes);
+  const combined = new Uint8Array(vParts.init.byteLength + vParts.media.byteLength);
+  combined.set(vParts.init, 0);
+  combined.set(vParts.media, vParts.init.byteLength);
+  const byterangePlaylist = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:7",
+    "#EXT-X-TARGETDURATION:4",
+    `#EXT-X-MAP:URI="seg.cmfv",BYTERANGE="${vParts.init.byteLength}@0"`,
+    "#EXTINF:2.0,",
+    `#EXT-X-BYTERANGE:${vParts.media.byteLength}@${vParts.init.byteLength}`,
+    "seg.cmfv",
+    "#EXT-X-ENDLIST",
+  ].join("\n");
+  const rangeBaseUrl = "https://v1.pinimg.com/videos/iht/hls/range-check/video.m3u8";
+  const rangeSegUrl = "https://v1.pinimg.com/videos/iht/hls/range-check/seg.cmfv";
+
+  const opfsRangeMismatch = createMockOpfs();
+  await assert.rejects(
+    () =>
+      executeAdaptiveHlsMux({
+        taskId: "hls-range-mismatch",
+        spec: {
+          kind: "hls",
+          apiOrigin: "https://snap.dokitool.com",
+          routes: [rangeBaseUrl],
+          filename: "range_bad.mp4",
+          hlsOptions: { mode: "adaptive" },
+        },
+        signal: new AbortController().signal,
+        fetchFn: async (rawUrl) => {
+          const u = String(rawUrl);
+          if (u === rangeBaseUrl) {
+            return makeResponseWithUrl(byterangePlaylist, { status: 200, headers: { "content-type": "application/vnd.apple.mpegurl" } }, u);
+          }
+          // Server lies with wrong start offset (99 instead of requested start)
+          return makeResponseWithUrl(
+            combined.slice(0, 64),
+            {
+              status: 206,
+              headers: {
+                "content-type": "video/mp4",
+                "content-range": `bytes 99-162/${combined.byteLength}`,
+              },
+            },
+            u,
+          );
+        },
+        opfsStorage: opfsRangeMismatch.storage,
+        openOpfsSink: makeTestOpfsSink(opfsRangeMismatch),
+        reportProgress: () => {},
+        handoffSinkAndWaitRelease: async () => {},
+        mediabunnyMod: mediabunny,
+      }),
+    (err) => err?.code === "HLS_RANGE_MISMATCH",
+  );
+  assert.equal(opfsRangeMismatch.files.size, 0);
+
+  // 4) Unintended Mediabunny track discard (reason: "cannot_copy") -> HLS_LOSSLESS_COPY_UNSUPPORTED
   const opfsDiscard = createMockOpfs();
   const fakeTrack = {
     id: 1,
@@ -720,4 +780,474 @@ test("SidePanel planning unlocks whitelisted Pinterest/X adaptive HLS to OPFS MP
   assert.equal(tier2Opts[0].deliveryMode, "external_only");
   assert.equal(tier2Opts[0].downloadable, false);
   assert.match(tier2Opts[0].externalOnlyReason || "", /白名单/);
+});
+
+test("executeAdaptiveHlsMux blocks HTTPS->HTTP AES-128 key redirect downgrade even on whitelisted httpHosts CDN", async () => {
+  const { videoBytes } = await createSyntheticMp4MuxStreams();
+  const vParts = splitFragmentedMp4(videoBytes);
+  const rawKey = new Uint8Array(16).fill(0x2a);
+  const baseUrl = "https://upos-sz-mirrorcos.bilivideo.com/hls/aes/";
+  const playlistUrl = `${baseUrl}vod.m3u8`;
+  const keyHttpsUrl = `${baseUrl}k.key`;
+  const keyHttpUrl = "http://upos-sz-mirrorcos.bilivideo.com/hls/aes/k.key";
+
+  const vodM3u8 = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:7",
+    "#EXT-X-TARGETDURATION:4",
+    `#EXT-X-KEY:METHOD=AES-128,URI="${keyHttpsUrl}",IV=0x00000000000000000000000000000001`,
+    '#EXT-X-MAP:URI="init.mp4"',
+    "#EXTINF:2.0,",
+    "seg.m4s",
+    "#EXT-X-ENDLIST",
+  ].join("\n");
+
+  const opfs = createMockOpfs();
+  await assert.rejects(
+    () =>
+      executeAdaptiveHlsMux({
+        taskId: "hls-key-downgrade",
+        spec: {
+          kind: "hls",
+          apiOrigin: "https://snap.dokitool.com",
+          routes: [playlistUrl],
+          filename: "downgrade.mp4",
+          hlsOptions: { mode: "adaptive" },
+        },
+        signal: new AbortController().signal,
+        fetchFn: async (rawUrl) => {
+          const u = String(rawUrl);
+          if (u === playlistUrl) {
+            return makeResponseWithUrl(vodM3u8, { status: 200, headers: { "content-type": "application/vnd.apple.mpegurl" } }, u);
+          }
+          if (u === keyHttpsUrl) {
+            // Simulates 302 redirect from https://*.bilivideo.com -> http://*.bilivideo.com (which is in httpHosts!)
+            return makeResponseWithUrl(rawKey, { status: 200, headers: { "content-type": "application/octet-stream" } }, keyHttpUrl);
+          }
+          if (u === `${baseUrl}init.mp4`) {
+            return makeResponseWithUrl(vParts.init, { status: 200, headers: { "content-type": "video/mp4" } }, u);
+          }
+          return makeResponseWithUrl(vParts.media, { status: 200, headers: { "content-type": "video/mp4" } }, u);
+        },
+        opfsStorage: opfs.storage,
+        openOpfsSink: makeTestOpfsSink(opfs),
+        reportProgress: () => {},
+        handoffSinkAndWaitRelease: async () => {},
+        mediabunnyMod: mediabunny,
+      }),
+    (err) => err?.code === "HLS_INSECURE_KEY_URI",
+  );
+  assert.equal(opfs.files.size, 0);
+});
+
+test("executeAdaptiveHlsMux enforces task-level request and byte budgets across multiple candidate routes and internal retries", async () => {
+  const route1 = "https://v1.pinimg.com/videos/mc/hls/budget/r1.m3u8";
+  const route2 = "https://v1.pinimg.com/videos/mc/hls/budget/r2.m3u8";
+
+  // 1) Task-level maxRequests=3 across 2 routes with HTTP 500 internal retries:
+  //    route1 consumes 2 actual fetch calls (attempt 0 + attempt 1), route2 attempt 0 is #3,
+  //    route2 attempt 1 exceeds maxRequests=3 -> HLS_REQUEST_LIMIT with exactly 3 fetchFn calls!
+  let fetchCalls = 0;
+  const opfsReq = createMockOpfs();
+  await assert.rejects(
+    () =>
+      executeAdaptiveHlsMux({
+        taskId: "hls-task-req-budget",
+        spec: {
+          kind: "hls",
+          apiOrigin: "https://snap.dokitool.com",
+          routes: [route1, route2],
+          filename: "req_cap.mp4",
+          hlsOptions: { mode: "adaptive" },
+        },
+        signal: new AbortController().signal,
+        maxRequests: 3,
+        fetchFn: async (rawUrl) => {
+          fetchCalls += 1;
+          return makeResponseWithUrl("Server Error", { status: 503 }, String(rawUrl));
+        },
+        opfsStorage: opfsReq.storage,
+        openOpfsSink: makeTestOpfsSink(opfsReq),
+        reportProgress: () => {},
+        handoffSinkAndWaitRelease: async () => {},
+        mediabunnyMod: mediabunny,
+      }),
+    (err) => err?.code === "HLS_REQUEST_LIMIT",
+  );
+  assert.equal(fetchCalls, 3);
+  assert.equal(opfsReq.files.size, 0);
+
+  // 2) Task-level maxTotalBytes across 2 routes: route1 reads 700 B playlist then fails on child,
+  //    route2 reads another 700 B playlist -> cumulative 1400 B > maxTotalBytes(1000) -> HLS_SIZE_LIMIT!
+  const padComment = `# ${"x".repeat(620)}`;
+  const paddedMaster = [
+    "#EXTM3U",
+    padComment,
+    "#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360",
+    "missing_child.m3u8",
+  ].join("\n");
+  assert.ok(Buffer.byteLength(paddedMaster) > 600 && Buffer.byteLength(paddedMaster) < 900);
+
+  const opfsBytes = createMockOpfs();
+  await assert.rejects(
+    () =>
+      executeAdaptiveHlsMux({
+        taskId: "hls-task-byte-budget",
+        spec: {
+          kind: "hls",
+          apiOrigin: "https://snap.dokitool.com",
+          routes: [route1, route2],
+          filename: "byte_cap.mp4",
+          hlsOptions: { mode: "adaptive" },
+        },
+        signal: new AbortController().signal,
+        maxTotalBytes: 1000,
+        fetchFn: async (rawUrl) => {
+          const u = String(rawUrl);
+          if (u === route1 || u === route2) {
+            return makeResponseWithUrl(paddedMaster, { status: 200, headers: { "content-type": "application/vnd.apple.mpegurl" } }, u);
+          }
+          return makeResponseWithUrl("Not Found", { status: 404 }, u);
+        },
+        opfsStorage: opfsBytes.storage,
+        openOpfsSink: makeTestOpfsSink(opfsBytes),
+        reportProgress: () => {},
+        handoffSinkAndWaitRelease: async () => {},
+        mediabunnyMod: mediabunny,
+      }),
+    (err) => err?.code === "HLS_SIZE_LIMIT",
+  );
+  assert.equal(opfsBytes.files.size, 0);
+});
+
+test("executeAdaptiveHlsMux handles mid-stream media stall timeout, truncated 206 body, bounded Range errors, and Range-ignoring 200 sequential fallback", async () => {
+  const { videoBytes } = await createSyntheticMp4MuxStreams();
+  const vParts = splitFragmentedMp4(videoBytes);
+  const combined = new Uint8Array(vParts.init.byteLength + vParts.media.byteLength);
+  combined.set(vParts.init, 0);
+  combined.set(vParts.media, vParts.init.byteLength);
+
+  const baseUrl = "https://v1.pinimg.com/videos/iht/hls/stream-bounds/";
+  const playlistUrl = `${baseUrl}video.m3u8`;
+  const segUrl = `${baseUrl}seg.cmfv`;
+  const byterangePlaylist = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:7",
+    "#EXT-X-TARGETDURATION:4",
+    `#EXT-X-MAP:URI="seg.cmfv",BYTERANGE="${vParts.init.byteLength}@0"`,
+    "#EXTINF:2.0,",
+    `#EXT-X-BYTERANGE:${vParts.media.byteLength}@${vParts.init.byteLength}`,
+    "seg.cmfv",
+    "#EXT-X-ENDLIST",
+  ].join("\n");
+
+  // 1) HTTP 200 headers arrive immediately, then media segment body stalls forever -> HLS_TIMEOUT
+  const opfsStall = createMockOpfs();
+  const t0 = Date.now();
+  await assert.rejects(
+    () =>
+      executeAdaptiveHlsMux({
+        taskId: "hls-media-stall",
+        spec: {
+          kind: "hls",
+          apiOrigin: "https://snap.dokitool.com",
+          routes: [playlistUrl],
+          filename: "stall.mp4",
+          hlsOptions: { mode: "adaptive" },
+        },
+        signal: new AbortController().signal,
+        stallTimeoutMs: 60,
+        fetchFn: async (rawUrl) => {
+          const u = String(rawUrl);
+          if (u === playlistUrl) {
+            return makeResponseWithUrl(byterangePlaylist, { status: 200, headers: { "content-type": "application/vnd.apple.mpegurl" } }, u);
+          }
+          const stalledBody = new ReadableStream({
+            pull() {
+              return new Promise(() => {}); // hangs forever after 200 headers
+            },
+          });
+          const r = new Response(stalledBody, { status: 200, headers: { "content-type": "video/mp4" } });
+          Object.defineProperty(r, "url", { value: u });
+          return r;
+        },
+        opfsStorage: opfsStall.storage,
+        openOpfsSink: makeTestOpfsSink(opfsStall),
+        reportProgress: () => {},
+        handoffSinkAndWaitRelease: async () => {},
+        mediabunnyMod: mediabunny,
+      }),
+    (err) => err?.code === "HLS_TIMEOUT",
+  );
+  assert.ok(Date.now() - t0 < 2000, "stalled media segment must abort quickly on stallTimeoutMs");
+  assert.equal(opfsStall.files.size, 0);
+
+  // 2) Truncated 206 body (Content-Range promises full length, server closes cleanly after 24 bytes) -> HLS_RANGE_MISMATCH
+  const opfsTrunc = createMockOpfs();
+  await assert.rejects(
+    () =>
+      executeAdaptiveHlsMux({
+        taskId: "hls-206-truncated",
+        spec: {
+          kind: "hls",
+          apiOrigin: "https://snap.dokitool.com",
+          routes: [playlistUrl],
+          filename: "trunc206.mp4",
+          hlsOptions: { mode: "adaptive" },
+        },
+        signal: new AbortController().signal,
+        fetchFn: async (rawUrl, init) => {
+          const u = String(rawUrl);
+          if (u === playlistUrl) {
+            return makeResponseWithUrl(byterangePlaylist, { status: 200, headers: { "content-type": "application/vnd.apple.mpegurl" } }, u);
+          }
+          const rangeHdr = new Headers(init?.headers).get("range") || "bytes=0-";
+          const m = /^bytes=(\d+)-/.exec(rangeHdr);
+          const start = m ? Number(m[1]) : 0;
+          const end = combined.byteLength - 1;
+          return makeResponseWithUrl(
+            combined.slice(start, Math.min(combined.byteLength, start + 24)),
+            {
+              status: 206,
+              headers: {
+                "content-type": "video/mp4",
+                "content-range": `bytes ${start}-${end}/${combined.byteLength}`,
+              },
+            },
+            u,
+          );
+        },
+        opfsStorage: opfsTrunc.storage,
+        openOpfsSink: makeTestOpfsSink(opfsTrunc),
+        reportProgress: () => {},
+        handoffSinkAndWaitRelease: async () => {},
+        mediabunnyMod: mediabunny,
+      }),
+    (err) => err?.code === "HLS_RANGE_MISMATCH",
+  );
+  assert.equal(opfsTrunc.files.size, 0);
+
+  // 3) Explicit bounded Range (bytes=100-199) getting incomplete 206 (100-149/1000) OR ignoring-Range 200 -> HLS_RANGE_MISMATCH
+  for (const mode of ["incomplete-206", "ignored-200"]) {
+    const opfsBounded = createMockOpfs();
+    const fakeMbBounded = {
+      HLS_FORMATS: [{}],
+      UrlSource: class {
+        constructor(_url, opts) {
+          this._fetchFn = opts.fetchFn;
+        }
+      },
+      Input: class {
+        constructor({ source }) {
+          this._source = source;
+        }
+        async getVideoTracks() {
+          await this._source._fetchFn(segUrl, { headers: { Range: "bytes=100-199" } });
+          return [];
+        }
+        async getAudioTracks() {
+          return [];
+        }
+        dispose() {}
+      },
+      Mp4OutputFormat: class {},
+      StreamTarget: class {},
+      Output: class {},
+      Conversion: { async init() { return {}; } },
+    };
+    await assert.rejects(
+      () =>
+        executeAdaptiveHlsMux({
+          taskId: `hls-bounded-${mode}`,
+          spec: {
+            kind: "hls",
+            apiOrigin: "https://snap.dokitool.com",
+            routes: [playlistUrl],
+            filename: "bounded.mp4",
+            hlsOptions: { mode: "adaptive" },
+          },
+          signal: new AbortController().signal,
+          fetchFn: async (u) => {
+            if (mode === "incomplete-206") {
+              return makeResponseWithUrl(
+                new Uint8Array(50),
+                { status: 206, headers: { "content-range": "bytes 100-149/1000" } },
+                String(u),
+              );
+            }
+            return makeResponseWithUrl(new Uint8Array(1000), { status: 200 }, String(u));
+          },
+          opfsStorage: opfsBounded.storage,
+          openOpfsSink: makeTestOpfsSink(opfsBounded),
+          reportProgress: () => {},
+          handoffSinkAndWaitRelease: async () => {},
+          mediabunnyMod: fakeMbBounded,
+        }),
+      (err) => err?.code === "HLS_RANGE_MISMATCH",
+    );
+    assert.equal(opfsBounded.files.size, 0);
+  }
+
+  // 4) Real Mediabunny EXT-X-BYTERANGE when server ignores open-ended Range (bytes=X-) and returns HTTP 200 OK
+  //    -> Mediabunny sequential mode slices exact init+media bytes and remuxes cleanly!
+  const opfs200 = createMockOpfs();
+  let outBlob200 = null;
+  await executeAdaptiveHlsMux({
+    taskId: "hls-byterange-200-fallback",
+    spec: {
+      kind: "hls",
+      apiOrigin: "https://snap.dokitool.com",
+      routes: [playlistUrl],
+      filename: "fallback200.mp4",
+      hlsOptions: { mode: "adaptive" },
+    },
+    signal: new AbortController().signal,
+    fetchFn: async (rawUrl) => {
+      const u = String(rawUrl);
+      if (u === playlistUrl) {
+        return makeResponseWithUrl(byterangePlaylist, { status: 200, headers: { "content-type": "application/vnd.apple.mpegurl" } }, u);
+      }
+      return makeResponseWithUrl(
+        combined,
+        { status: 200, headers: { "content-type": "video/mp4", "content-length": String(combined.byteLength) } },
+        u,
+      );
+    },
+    opfsStorage: opfs200.storage,
+    openOpfsSink: makeTestOpfsSink(opfs200),
+    reportProgress: () => {},
+    handoffSinkAndWaitRelease: async ({ sink }) => {
+      outBlob200 = await sink.closeAndGetBlob();
+      await sink.cleanup();
+    },
+    mediabunnyMod: mediabunny,
+  });
+  assert.ok(outBlob200 && outBlob200.size > 0);
+  assert.equal(opfs200.files.size, 0);
+});
+
+test("EXT-X-SESSION-KEY validates AES-128 URIs, preserves clear variants on mixed Master, and classifies DRM failures accurately", async () => {
+  const base = "https://v1.pinimg.com/videos/mc/hls/session/";
+
+  // 1) Master with FairPlay EXT-X-SESSION-KEY sets hasDrmSessionKey=true without blind false-reject
+  const fairPlayMaster = [
+    "#EXTM3U",
+    '#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,KEYFORMAT="com.apple.streamingkeydelivery",URI="skd://drm.example.com/key"',
+    "#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=640x360",
+    "clear.m3u8",
+  ].join("\n");
+  const inspectedFp = inspectHlsPlaylistText(fairPlayMaster, `${base}master.m3u8`);
+  assert.equal(inspectedFp.hasDrmSessionKey, true);
+  assert.equal(inspectedFp.requiresMediabunny, true);
+
+  // 2) Master with insecure http:// AES-128 EXT-X-SESSION-KEY fails closed immediately
+  assert.throws(
+    () =>
+      inspectHlsPlaylistText(
+        '#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=AES-128,URI="http://v1.pinimg.com/k.key"\n#EXT-X-STREAM-INF:BANDWIDTH=500000\nc.m3u8\n',
+        `${base}master.m3u8`,
+      ),
+    (err) => err?.code === "HLS_INSECURE_KEY_URI",
+  );
+
+  // 3) Master with valid https:// whitelisted AES-128 EXT-X-SESSION-KEY registers key URL for 16B/HTTPS checks
+  const aesSessionInsp = inspectHlsPlaylistText(
+    '#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=AES-128,URI="https://v1.pinimg.com/k.key"\n#EXT-X-STREAM-INF:BANDWIDTH=500000\nc.m3u8\n',
+    `${base}master.m3u8`,
+  );
+  assert.deepEqual(aesSessionInsp.keyUrls, ["https://v1.pinimg.com/k.key"]);
+
+  // 4) Mixed Master (FairPlay EXT-X-SESSION-KEY + unencrypted clear child variant) still remuxes cleanly
+  const { videoBytes } = await createSyntheticMp4MuxStreams();
+  const vParts = splitFragmentedMp4(videoBytes);
+  const clearChild = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:7",
+    "#EXT-X-TARGETDURATION:4",
+    '#EXT-X-MAP:URI="init.mp4"',
+    "#EXTINF:2.0,",
+    "seg.m4s",
+    "#EXT-X-ENDLIST",
+  ].join("\n");
+  const opfsMixed = createMockOpfs();
+  let mixedBlob = null;
+  await executeAdaptiveHlsMux({
+    taskId: "hls-session-key-mixed-clear",
+    spec: {
+      kind: "hls",
+      apiOrigin: "https://snap.dokitool.com",
+      routes: [`${base}master.m3u8`],
+      filename: "mixed_clear.mp4",
+      hlsOptions: { mode: "adaptive" },
+    },
+    signal: new AbortController().signal,
+    fetchFn: async (rawUrl) => {
+      const u = String(rawUrl);
+      if (u === `${base}master.m3u8`) return makeResponseWithUrl(fairPlayMaster, { status: 200 }, u);
+      if (u === `${base}clear.m3u8`) return makeResponseWithUrl(clearChild, { status: 200 }, u);
+      if (u === `${base}init.mp4`) return makeResponseWithUrl(vParts.init, { status: 200 }, u);
+      return makeResponseWithUrl(vParts.media, { status: 200 }, u);
+    },
+    opfsStorage: opfsMixed.storage,
+    openOpfsSink: makeTestOpfsSink(opfsMixed),
+    reportProgress: () => {},
+    handoffSinkAndWaitRelease: async ({ sink }) => {
+      mixedBlob = await sink.closeAndGetBlob();
+      await sink.cleanup();
+    },
+    mediabunnyMod: mediabunny,
+  });
+  assert.ok(mixedBlob && mixedBlob.size > 0);
+  assert.equal(opfsMixed.files.size, 0);
+
+  // 5) DRM Master (FairPlay EXT-X-SESSION-KEY + unreadable/empty encrypted child) classifies as DRM_NOT_SUPPORTED
+  const opfsDrm = createMockOpfs();
+  const fakeDrmMb = {
+    HLS_FORMATS: [{}],
+    UrlSource: class {
+      constructor(url, opts) {
+        this._url = url;
+        this._fetchFn = opts.fetchFn;
+      }
+    },
+    Input: class {
+      constructor({ source }) {
+        this._source = source;
+      }
+      async getVideoTracks() {
+        await this._source._fetchFn(this._source._url);
+        return [];
+      }
+      async getAudioTracks() {
+        return [];
+      }
+      dispose() {}
+    },
+    Mp4OutputFormat: class {},
+    StreamTarget: class {},
+    Output: class {},
+    Conversion: { async init() { return {}; } },
+  };
+  await assert.rejects(
+    () =>
+      executeAdaptiveHlsMux({
+        taskId: "hls-session-key-drm-classified",
+        spec: {
+          kind: "hls",
+          apiOrigin: "https://snap.dokitool.com",
+          routes: [`${base}master.m3u8`],
+          filename: "drm.mp4",
+          hlsOptions: { mode: "adaptive" },
+        },
+        signal: new AbortController().signal,
+        fetchFn: async (u) => makeResponseWithUrl(fairPlayMaster, { status: 200 }, String(u)),
+        opfsStorage: opfsDrm.storage,
+        openOpfsSink: makeTestOpfsSink(opfsDrm),
+        reportProgress: () => {},
+        handoffSinkAndWaitRelease: async () => {},
+        mediabunnyMod: fakeDrmMb,
+      }),
+    (err) => err?.code === "DRM_NOT_SUPPORTED",
+  );
+  assert.equal(opfsDrm.files.size, 0);
 });

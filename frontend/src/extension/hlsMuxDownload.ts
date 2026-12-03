@@ -39,6 +39,7 @@ export interface HlsPlaylistInspection {
   hasMediaGroup: boolean;
   hasDiscontinuity: boolean;
   hasAes128: boolean;
+  hasDrmSessionKey: boolean;
   keyUrls: string[];
   durationSeconds: number;
   requiresMediabunny: boolean;
@@ -192,6 +193,7 @@ export function inspectHlsPlaylistText(
   const hasMediaGroup = /#EXT-X-MEDIA:/i.test(cleaned);
   const hasDiscontinuity = /#EXT-X-DISCONTINUITY\b/i.test(cleaned);
   let hasAes128 = false;
+  let hasDrmSessionKey = false;
   const keyUrlsSet = new Set<string>();
   let durationSeconds = 0;
   let hasEndList = false;
@@ -228,22 +230,34 @@ export function inspectHlsPlaylistText(
       continue;
     }
 
-    if (line.toUpperCase().startsWith("#EXT-X-KEY:")) {
-      const attrs = parseHlsAttributeList(line.slice("#EXT-X-KEY:".length));
+    const upperLine = line.toUpperCase();
+    const isMediaKey = upperLine.startsWith("#EXT-X-KEY:");
+    const isSessionKey = !isMediaKey && upperLine.startsWith("#EXT-X-SESSION-KEY:");
+    if (isMediaKey || isSessionKey) {
+      const prefixLen = isMediaKey
+        ? "#EXT-X-KEY:".length
+        : "#EXT-X-SESSION-KEY:".length;
+      const attrs = parseHlsAttributeList(line.slice(prefixLen));
       const method = (attrs.METHOD || "").trim().toUpperCase();
       if (!method || method === "NONE") {
         continue;
       }
-      if (method !== "AES-128") {
-        throw new ExtensionDownloadError(
-          "该 HLS 视频受 DRM 加密保护，暂不支持下载",
-          { code: "DRM_NOT_SUPPORTED" },
-        );
-      }
       const keyFormat = (attrs.KEYFORMAT || "identity").trim().toLowerCase();
-      if (keyFormat !== "" && keyFormat !== "identity") {
+      const isDrmMethodOrFormat =
+        method !== "AES-128" || (keyFormat !== "" && keyFormat !== "identity");
+      if (isDrmMethodOrFormat) {
+        if (isSessionKey) {
+          // Per RFC 8216 §4.3.4.5, EXT-X-SESSION-KEY in a Master Playlist is a preload
+          // hint and may coexist with unencrypted variants; record DRM hint without
+          // false-rejecting clear variants, while Media Playlist #EXT-X-KEY or opaque
+          // demux failures still fail closed with DRM_NOT_SUPPORTED.
+          hasDrmSessionKey = true;
+          continue;
+        }
         throw new ExtensionDownloadError(
-          "该 HLS 视频受 DRM 加密保护（非标准密钥格式），暂不支持下载",
+          method !== "AES-128"
+            ? "该 HLS 视频受 DRM 加密保护，暂不支持下载"
+            : "该 HLS 视频受 DRM 加密保护（非标准密钥格式），暂不支持下载",
           { code: "DRM_NOT_SUPPORTED" },
         );
       }
@@ -293,10 +307,11 @@ export function inspectHlsPlaylistText(
     hasMediaGroup,
     hasDiscontinuity,
     hasAes128,
+    hasDrmSessionKey,
     keyUrls: Array.from(keyUrlsSet),
     durationSeconds,
     requiresMediabunny:
-      isMaster || hasMediaGroup || hasDiscontinuity || hasAes128,
+      isMaster || hasMediaGroup || hasDiscontinuity || hasAes128 || hasDrmSessionKey,
   };
 }
 
@@ -315,10 +330,17 @@ function parseSingleByteRangeRequest(
   return { start, ...(end !== undefined ? { end } : {}) };
 }
 
+interface ValidatedContentRange {
+  start: number;
+  end: number;
+  total: number | null;
+  expectedBytes: number;
+}
+
 function validate206ContentRangeAlignment(
   requested: { start: number; end?: number },
   contentRangeHeader: string | null,
-): void {
+): ValidatedContentRange {
   const match = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(
     (contentRangeHeader || "").trim(),
   );
@@ -329,6 +351,18 @@ function validate206ContentRangeAlignment(
   }
   const actualStart = Number(match[1]);
   const actualEnd = Number(match[2]);
+  const declaredTotal = match[3] === "*" ? null : Number(match[3]);
+  if (
+    !Number.isSafeInteger(actualStart) ||
+    !Number.isSafeInteger(actualEnd) ||
+    actualEnd < actualStart ||
+    (declaredTotal !== null &&
+      (!Number.isSafeInteger(declaredTotal) || actualEnd >= declaredTotal))
+  ) {
+    throw new ExtensionDownloadError("分片服务器返回了非法的 Content-Range 区间", {
+      code: "HLS_RANGE_MISMATCH",
+    });
+  }
   if (actualStart !== requested.start) {
     throw new ExtensionDownloadError(
       `分片服务器返回了不匹配的起始字节偏移（预期 ${requested.start}，实际 ${actualStart}）`,
@@ -340,6 +374,21 @@ function validate206ContentRangeAlignment(
       code: "HLS_RANGE_MISMATCH",
     });
   }
+  if (
+    requested.end !== undefined &&
+    actualEnd < requested.end &&
+    (declaredTotal === null || actualEnd + 1 < declaredTotal)
+  ) {
+    throw new ExtensionDownloadError("分片服务器返回了不完整的 206 字节范围", {
+      code: "HLS_RANGE_MISMATCH",
+    });
+  }
+  return {
+    start: actualStart,
+    end: actualEnd,
+    total: declaredTotal,
+    expectedBytes: actualEnd - actualStart + 1,
+  };
 }
 
 function videoCodecRankForMp4(codec: string | null | undefined): number {
@@ -831,10 +880,17 @@ function readStreamWithByteCap(
       while (true) {
         throwIfAborted(signal);
         let timer: ReturnType<typeof setTimeout> | null = null;
+        let timedOut = false;
+        const timeoutErr = new ExtensionDownloadError("HLS 清单读取超时，请重试", {
+          code: "HLS_TIMEOUT",
+        });
         const readPromise = reader.read();
         const timeoutPromise = new Promise<never>((_res, rej) => {
           timer = setTimeout(() => {
-            rej(new ExtensionDownloadError("HLS 清单读取超时，请重试", { code: "HLS_TIMEOUT" }));
+            timedOut = true;
+            void readPromise.catch(() => {});
+            rej(timeoutErr);
+            void reader.cancel(timeoutErr).catch(() => {});
           }, stallTimeoutMs);
         });
         let chunk: ReadableStreamReadResult<Uint8Array>;
@@ -842,6 +898,9 @@ function readStreamWithByteCap(
           chunk = await Promise.race([readPromise, timeoutPromise]);
         } finally {
           if (timer !== null) clearTimeout(timer);
+        }
+        if (timedOut) {
+          throw timeoutErr;
         }
         if (chunk.done) break;
         if (chunk.value && chunk.value.byteLength > 0) {
@@ -886,6 +945,7 @@ interface MediabunnyHlsModuleLike {
       maxCacheSize?: number;
       parallelism?: number;
       getRetryDelay?: (attempt: number) => number | null;
+      handleUnhandledError?: (error: unknown) => void;
     },
   ) => unknown;
   Output: new (opts: { format: unknown; target: unknown }) => {
@@ -945,12 +1005,22 @@ function isNonRetriableFatalHlsError(err: unknown): boolean {
  * Security & correctness invariants:
  * - Zero `<all_urls>` / zero whitelist relaxation: every master, child playlist,
  *   init segment, media segment, redirect target, and AES-128 key URL is checked
- *   against `isWhitelistedMediaUrl(url, allowedOrigins)` with `credentials: "omit"`.
+ *   against `isWhitelistedMediaUrl(url, allowedOrigins)` with `credentials: "omit"`
+ *   and `referrerPolicy: "no-referrer"`.
+ * - Honest redirect boundary (consistent with `opfsStreamTransfer.ts`): WHATWG
+ *   Fetch hides `Location` on `redirect: "manual"` (`opaqueredirect`) even for
+ *   legitimate CDN 302 hops, so `redirect: "follow"` is used to reject consuming
+ *   any unwhitelisted redirect response (`UNWHITELISTED_CDN`) and block any
+ *   HTTPS->HTTP AES-128 key downgrade (`HLS_INSECURE_KEY_URI`) with zero cookies/
+ *   referer, rather than claiming outbound 302 GET prevention at the socket layer.
+ * - Task-level hard caps (`maxRequests`, `maxTotalBytes`) accumulate across all
+ *   candidate routes and internal HTTP retries.
  * - Rejects DRM (`SAMPLE-AES*`, non-`identity` `KEYFORMAT`), live streams, and
  *   excessive playlist/byte/request/duration budgets fail-closed.
  * - Never passes `resolveKeyId` to Mediabunny.
- * - Strips open-ended `Range: bytes=0-` on `.m3u8` manifests and strictly verifies
- *   `206 Content-Range` start-byte alignment when `Range` IS sent.
+ * - Strips open-ended `Range: bytes=0-` on `.m3u8` manifests, verifies `206
+ *   Content-Range` alignment + body completeness, and enforces per-chunk stall
+ *   timeouts on both manifests and streaming media segments.
  * - Propagates HTTP 403/410 as `MEDIA_URL_EXPIRED` for `specRefresher` 1x refresh.
  * - Verifies `conversion.isValid` and ZERO unintended track discards.
  */
@@ -1007,13 +1077,15 @@ export async function executeAdaptiveHlsMux(
   onEnterTask?.();
   try {
     let lastErr: unknown;
+    // Task-level hard budgets shared across ALL candidate routes and internal retries
+    let requestCount = 0;
+    let totalBytesFetched = 0;
 
     for (let routeIdx = 0; routeIdx < manifestRoutes.length; routeIdx++) {
       throwIfAborted(signal);
       const masterUrl = manifestRoutes[routeIdx];
       const knownKeyUrls = new Set<string>();
-      let requestCount = 0;
-      let totalBytesFetched = 0;
+      let sawDrmSessionKey = false;
       let fatalError: ExtensionDownloadError | null = null;
 
       const internalAbort = new AbortController();
@@ -1084,15 +1156,6 @@ export async function executeAdaptiveHlsMux(
           }
         }
 
-        requestCount += 1;
-        if (requestCount > maxRequests) {
-          failFast(
-            new ExtensionDownloadError("HLS 请求次数超过安全上限", {
-              code: "HLS_REQUEST_LIMIT",
-            }),
-          );
-        }
-
         const headers = new Headers(initArg?.headers);
         const playlistUrl = isLikelyPlaylistUrl(rawUrl);
         if (playlistUrl || isKeyRequest) {
@@ -1104,10 +1167,20 @@ export async function executeAdaptiveHlsMux(
         const sentRange = parseSingleByteRangeRequest(headers.get("range"));
 
         let resp: Response | null = null;
+        let activeReqController: AbortController | null = null;
+        let releaseRequestLinks: () => void = () => {};
         let lastNetErr: unknown;
         for (let attempt = 0; attempt < 2; attempt++) {
           throwIfAborted(signal);
           if (fatalError) throw fatalError;
+          requestCount += 1;
+          if (requestCount > maxRequests) {
+            failFast(
+              new ExtensionDownloadError("HLS 请求次数超过安全上限", {
+                code: "HLS_REQUEST_LIMIT",
+              }),
+            );
+          }
           const reqController = new AbortController();
           const linkAbort = () => reqController.abort(internalAbort.signal.reason);
           if (internalAbort.signal.aborted) {
@@ -1121,8 +1194,18 @@ export async function executeAdaptiveHlsMux(
             if (extSignal.aborted) linkExt();
             else extSignal.addEventListener("abort", linkExt, { once: true });
           }
+          const detachLinks = () => {
+            internalAbort.signal.removeEventListener("abort", linkAbort);
+            extSignal?.removeEventListener("abort", linkExt);
+          };
+          let timedOut = false;
           const timer = setTimeout(() => {
-            reqController.abort(new Error("HLS_FETCH_TIMEOUT"));
+            timedOut = true;
+            reqController.abort(
+              new ExtensionDownloadError("HLS 网络请求超时，请重试", {
+                code: "HLS_TIMEOUT",
+              }),
+            );
           }, stallTimeoutMs);
           try {
             const candidateResp = await fetchFn(rawUrl, {
@@ -1135,30 +1218,43 @@ export async function executeAdaptiveHlsMux(
               signal: reqController.signal,
             });
             clearTimeout(timer);
-            internalAbort.signal.removeEventListener("abort", linkAbort);
-            extSignal?.removeEventListener("abort", linkExt);
 
             if (candidateResp.status >= 500 && candidateResp.status < 600 && attempt === 0) {
+              detachLinks();
               void candidateResp.body?.cancel?.().catch(() => {});
               continue;
             }
             resp = candidateResp;
+            activeReqController = reqController;
+            releaseRequestLinks = detachLinks;
             break;
           } catch (err) {
             clearTimeout(timer);
-            internalAbort.signal.removeEventListener("abort", linkAbort);
-            extSignal?.removeEventListener("abort", linkExt);
+            detachLinks();
             if (signal.aborted || fatalError) throw fatalError ?? err;
-            lastNetErr = err;
-            if (attempt === 1) throw err;
+            const normErr = timedOut
+              ? new ExtensionDownloadError("HLS 网络请求超时，请重试", {
+                  code: "HLS_TIMEOUT",
+                })
+              : err;
+            lastNetErr = normErr;
+            if (attempt === 1) throw normErr;
           }
         }
 
-        if (!resp) {
+        if (!resp || !activeReqController) {
+          releaseRequestLinks();
           throw lastNetErr instanceof Error
             ? lastNetErr
             : new ExtensionDownloadError("HLS 网络请求失败");
         }
+
+        const abortAndFailFast = (err: ExtensionDownloadError): never => {
+          activeReqController!.abort(err);
+          releaseRequestLinks();
+          void resp!.body?.cancel?.().catch(() => {});
+          return failFast(err);
+        };
 
         const finalUrl =
           typeof resp.url === "string" && resp.url.trim()
@@ -1166,8 +1262,7 @@ export async function executeAdaptiveHlsMux(
             : rawUrl;
         const postWl = isWhitelistedMediaUrl(finalUrl, allowedOrigins);
         if (!postWl.allowed) {
-          void resp.body?.cancel?.().catch(() => {});
-          failFast(
+          abortAndFailFast(
             new ExtensionDownloadError(
               postWl.reason || "HLS 重定向目标不在扩展白名单内，已拦截下载",
               {
@@ -1178,9 +1273,30 @@ export async function executeAdaptiveHlsMux(
           );
         }
 
+        // Re-verify HTTPS transport after redirects for AES-128 keys (blocks HTTPS -> HTTP downgrade on whitelisted httpHosts)
+        if (isKeyRequest) {
+          let parsedFinalKey: URL;
+          try {
+            parsedFinalKey = new URL(finalUrl);
+          } catch {
+            abortAndFailFast(
+              new ExtensionDownloadError("HLS 密钥重定向地址无效", {
+                code: "HLS_KEY_INVALID",
+              }),
+            );
+          }
+          if (!isAllowedKeyTransportOrigin(parsedFinalKey!, allowedOrigins)) {
+            abortAndFailFast(
+              new ExtensionDownloadError(
+                "HLS AES-128 密钥重定向后必须保持 HTTPS 安全传输",
+                { code: "HLS_INSECURE_KEY_URI" },
+              ),
+            );
+          }
+        }
+
         if (resp.status === 403 || resp.status === 410) {
-          void resp.body?.cancel?.().catch(() => {});
-          failFast(
+          abortAndFailFast(
             new ExtensionDownloadError(
               `媒体源签名链接已过期（HTTP ${resp.status}）`,
               { code: "MEDIA_URL_EXPIRED", httpStatus: resp.status },
@@ -1189,43 +1305,64 @@ export async function executeAdaptiveHlsMux(
         }
 
         if (resp.status !== 200 && resp.status !== 206) {
+          activeReqController.abort();
+          releaseRequestLinks();
           void resp.body?.cancel?.().catch(() => {});
           throw new ExtensionDownloadError(`HLS 分片请求返回 HTTP ${resp.status}`, {
             httpStatus: resp.status,
           });
         }
 
+        let validated206: ValidatedContentRange | null = null;
         if (sentRange && resp.status === 206) {
           try {
-            validate206ContentRangeAlignment(
+            validated206 = validate206ContentRangeAlignment(
               sentRange,
               resp.headers.get("content-range"),
             );
           } catch (err) {
+            if (err instanceof ExtensionDownloadError) {
+              abortAndFailFast(err);
+            }
+            activeReqController.abort(err);
+            releaseRequestLinks();
             void resp.body?.cancel?.().catch(() => {});
-            if (err instanceof ExtensionDownloadError) failFast(err);
             throw err;
           }
+        } else if (sentRange && sentRange.end !== undefined && resp.status === 200) {
+          // Open-ended Range (bytes=X-) receiving 200 OK is safely handled by Mediabunny's
+          // sequential fallback; an explicit bounded Range (bytes=X-Y) receiving 200 OK
+          // would misalign byte offsets and must fail closed.
+          abortAndFailFast(
+            new ExtensionDownloadError(
+              "分片服务器忽略了有界 Range 请求并返回了 HTTP 200",
+              { code: "HLS_RANGE_MISMATCH" },
+            ),
+          );
         }
 
         // Strict AES-128 key verification (HTTPS + exact 16 bytes + zero key logging)
         if (isKeyRequest) {
           if (resp.status !== 200) {
-            void resp.body?.cancel?.().catch(() => {});
-            failFast(
+            abortAndFailFast(
               new ExtensionDownloadError(`HLS 密钥返回异常状态 HTTP ${resp.status}`, {
                 code: "HLS_KEY_INVALID",
                 httpStatus: resp.status,
               }),
             );
           }
-          const keyBytes = await readStreamWithByteCap(
-            resp,
-            internalAbort.signal,
-            stallTimeoutMs,
-            MAX_HLS_AES128_KEY_BYTES,
-            "HLS AES-128 密钥体积超过 16 字节上限",
-          );
+          let keyBytes: Uint8Array<ArrayBuffer>;
+          try {
+            keyBytes = await readStreamWithByteCap(
+              resp,
+              activeReqController.signal,
+              stallTimeoutMs,
+              MAX_HLS_AES128_KEY_BYTES,
+              "HLS AES-128 密钥体积超过 16 字节上限",
+            );
+          } finally {
+            releaseRequestLinks();
+          }
           if (keyBytes.byteLength !== MAX_HLS_AES128_KEY_BYTES) {
             failFast(
               new ExtensionDownloadError("HLS AES-128 密钥长度无效（必须为 16 字节）", {
@@ -1234,6 +1371,13 @@ export async function executeAdaptiveHlsMux(
             );
           }
           totalBytesFetched += keyBytes.byteLength;
+          if (totalBytesFetched > maxTotalBytes) {
+            failFast(
+              new ExtensionDownloadError("HLS 下载总大小超过 8 GiB 安全上限", {
+                code: "HLS_SIZE_LIMIT",
+              }),
+            );
+          }
           const keyResp = new Response(keyBytes, {
             status: 200,
             statusText: "OK",
@@ -1250,13 +1394,18 @@ export async function executeAdaptiveHlsMux(
           isLikelyPlaylistContentType(contentType);
 
         if (treatAsPlaylist) {
-          const playlistBytes = await readStreamWithByteCap(
-            resp,
-            internalAbort.signal,
-            stallTimeoutMs,
-            MAX_HLS_MANIFEST_BYTES,
-            "HLS 清单体积超过 2 MiB 安全上限",
-          );
+          let playlistBytes: Uint8Array<ArrayBuffer>;
+          try {
+            playlistBytes = await readStreamWithByteCap(
+              resp,
+              activeReqController.signal,
+              stallTimeoutMs,
+              MAX_HLS_MANIFEST_BYTES,
+              "HLS 清单体积超过 2 MiB 安全上限",
+            );
+          } finally {
+            releaseRequestLinks();
+          }
           totalBytesFetched += playlistBytes.byteLength;
           if (totalBytesFetched > maxTotalBytes) {
             failFast(
@@ -1276,6 +1425,9 @@ export async function executeAdaptiveHlsMux(
             if (err instanceof ExtensionDownloadError) failFast(err);
             throw err;
           }
+          if (inspection.hasDrmSessionKey) {
+            sawDrmSessionKey = true;
+          }
           for (const kUrl of inspection.keyUrls) {
             knownKeyUrls.add(kUrl);
           }
@@ -1288,26 +1440,128 @@ export async function executeAdaptiveHlsMux(
           return cloned;
         }
 
-        // Media segment: stream-count bytes against hard 8 GiB cap
+        // Media segment: stream-count bytes against task-level cap, enforce per-chunk
+        // stall timeout, and verify body completeness on natural server EOF.
         if (resp.body) {
           const reader = resp.body.getReader();
+          const hasContentEncoding = Boolean(resp.headers.get("content-encoding")?.trim());
+          let expectedResponseBytes: number | null = null;
+          if (!hasContentEncoding) {
+            if (validated206 !== null) {
+              expectedResponseBytes = validated206.expectedBytes;
+            } else if (resp.status === 200) {
+              const rawCl = resp.headers.get("content-length")?.trim();
+              if (rawCl && /^\d+$/.test(rawCl)) {
+                const parsedCl = Number(rawCl);
+                if (Number.isSafeInteger(parsedCl) && parsedCl >= 0) {
+                  expectedResponseBytes = parsedCl;
+                }
+              }
+            }
+          }
+          let streamedResponseBytes = 0;
+          let consumerCancelled = false;
+          let linksReleased = false;
+          const releaseOnce = () => {
+            if (!linksReleased) {
+              linksReleased = true;
+              releaseRequestLinks();
+            }
+          };
+          const reqCtrl = activeReqController;
+          const respStatus = resp.status;
+
           const countedStream = new ReadableStream<Uint8Array>({
             async pull(controller) {
+              let timer: ReturnType<typeof setTimeout> | null = null;
+              let timedOut = false;
               try {
                 throwIfAborted(internalAbort.signal);
-                const { done, value } = await reader.read();
+                throwIfAborted(reqCtrl.signal);
+                const timeoutErr = new ExtensionDownloadError(
+                  "HLS 媒体分片读取超时，请重试",
+                  { code: "HLS_TIMEOUT" },
+                );
+                const readPromise = reader.read();
+                const timeoutPromise = new Promise<never>((_res, rej) => {
+                  timer = setTimeout(() => {
+                    timedOut = true;
+                    fatalError = fatalError ?? timeoutErr;
+                    if (!internalAbort.signal.aborted) {
+                      internalAbort.abort(timeoutErr);
+                    }
+                    void readPromise.catch(() => {});
+                    rej(timeoutErr);
+                    reqCtrl.abort(timeoutErr);
+                    void reader.cancel(timeoutErr).catch(() => {});
+                  }, stallTimeoutMs);
+                });
+                let readRes: ReadableStreamReadResult<Uint8Array>;
+                try {
+                  readRes = await Promise.race([readPromise, timeoutPromise]);
+                } finally {
+                  if (timer !== null) clearTimeout(timer);
+                }
+                if (timedOut) {
+                  throw timeoutErr;
+                }
+                const { done, value } = readRes;
                 if (done) {
+                  releaseOnce();
+                  if (
+                    !consumerCancelled &&
+                    !reqCtrl.signal.aborted &&
+                    expectedResponseBytes !== null &&
+                    streamedResponseBytes < expectedResponseBytes
+                  ) {
+                    const truncErr = new ExtensionDownloadError(
+                      `HLS 媒体分片响应体不完整（预期 ${expectedResponseBytes} 字节，实收 ${streamedResponseBytes} 字节）`,
+                      {
+                        code:
+                          respStatus === 206
+                            ? "HLS_RANGE_MISMATCH"
+                            : "HLS_TRUNCATED_RESPONSE",
+                      },
+                    );
+                    fatalError = fatalError ?? truncErr;
+                    if (!internalAbort.signal.aborted) {
+                      internalAbort.abort(truncErr);
+                    }
+                    controller.error(truncErr);
+                    return;
+                  }
                   controller.close();
                   return;
                 }
                 if (value && value.byteLength > 0) {
+                  streamedResponseBytes += value.byteLength;
+                  if (
+                    expectedResponseBytes !== null &&
+                    streamedResponseBytes > expectedResponseBytes
+                  ) {
+                    releaseOnce();
+                    const overErr = new ExtensionDownloadError(
+                      "HLS 媒体分片响应体超出声明长度",
+                      { code: "HLS_RANGE_MISMATCH" },
+                    );
+                    reqCtrl.abort(overErr);
+                    void reader.cancel(overErr).catch(() => {});
+                    fatalError = fatalError ?? overErr;
+                    if (!internalAbort.signal.aborted) {
+                      internalAbort.abort(overErr);
+                    }
+                    controller.error(overErr);
+                    return;
+                  }
                   totalBytesFetched += value.byteLength;
                   if (totalBytesFetched > maxTotalBytes) {
-                    void reader.cancel().catch(() => {});
+                    releaseOnce();
                     const limErr = new ExtensionDownloadError(
                       "HLS 下载总大小超过 8 GiB 安全上限",
                       { code: "HLS_SIZE_LIMIT" },
                     );
+                    reqCtrl.abort(limErr);
+                    void reader.cancel(limErr).catch(() => {});
                     fatalError = fatalError ?? limErr;
                     if (!internalAbort.signal.aborted) {
                       internalAbort.abort(limErr);
@@ -1318,11 +1572,21 @@ export async function executeAdaptiveHlsMux(
                   controller.enqueue(value);
                 }
               } catch (err) {
+                releaseOnce();
                 void reader.cancel().catch(() => {});
+                if (timedOut && err instanceof ExtensionDownloadError) {
+                  fatalError = fatalError ?? err;
+                  if (!internalAbort.signal.aborted) {
+                    internalAbort.abort(err);
+                  }
+                }
                 controller.error(err);
               }
             },
             cancel(reason) {
+              consumerCancelled = true;
+              reqCtrl.abort(reason);
+              releaseOnce();
               return reader.cancel(reason);
             },
           });
@@ -1335,6 +1599,7 @@ export async function executeAdaptiveHlsMux(
           return countedResp;
         }
 
+        releaseRequestLinks();
         return resp;
       };
 
@@ -1386,6 +1651,14 @@ export async function executeAdaptiveHlsMux(
           parallelism: 2,
           maxCacheSize: 16 * 1024 * 1024,
           getRetryDelay: () => null,
+          handleUnhandledError: (err: unknown) => {
+            if (!fatalError && err instanceof ExtensionDownloadError) {
+              fatalError = err;
+            }
+            if (!internalAbort.signal.aborted) {
+              internalAbort.abort(err);
+            }
+          },
         });
         input = new mb.Input({
           source,
@@ -1530,7 +1803,20 @@ export async function executeAdaptiveHlsMux(
         });
         return;
       } catch (err) {
-        const effectiveErr = fatalError ?? err;
+        let effectiveErr: unknown = fatalError ?? err;
+        if (
+          sawDrmSessionKey &&
+          !fatalError &&
+          !isAbortLikeError(effectiveErr, signal) &&
+          (!(effectiveErr instanceof ExtensionDownloadError) ||
+            effectiveErr.code === "HLS_NO_COPYABLE_TRACKS" ||
+            effectiveErr.code === "HLS_LOSSLESS_COPY_UNSUPPORTED")
+        ) {
+          effectiveErr = new ExtensionDownloadError(
+            "该 HLS 视频受 DRM 加密保护（EXT-X-SESSION-KEY），暂不支持下载",
+            { code: "DRM_NOT_SUPPORTED" },
+          );
+        }
         if (!outputFinalized) {
           try {
             await conversion?.cancel?.();
