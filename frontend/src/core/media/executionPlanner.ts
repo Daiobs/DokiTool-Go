@@ -241,6 +241,11 @@ export function formatPreActionNoticeMessage(
       : "音视频分离高画质需通过 DokiTool Chrome 扩展本地无损合流保存。";
   }
   if (notice === "hls_browser_cors_notice") {
+    if (options?.whitelistedForExtension === false) {
+      return en
+        ? "HLS segmented stream — this CDN is outside the extension whitelist and browser fetch may be blocked by CORS; try direct download or copy the stream URL."
+        : "当前为 HLS 分片流，该站点域名不在扩展白名单内且网页直拉可能受源站 CORS 限制；建议直接尝试或复制流链接使用外部播放器保存。";
+    }
     return options?.isExtensionConnected
       ? en
           ? "HLS segmented stream — browser tab fetch may be restricted by upstream CORS; you can also open the post in the DokiTool SidePanel or copy the stream URL."
