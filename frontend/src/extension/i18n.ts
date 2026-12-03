@@ -286,7 +286,39 @@ const KNOWN_EXTENSION_ERROR_TO_EN: Readonly<Record<string, string>> = {
     'YouTube 4K/HD split streams require "Subfolder" mode for lossless background muxing (no memory limit).',
   "DASH 音视频分离流需使用「存子文件夹」逐集无损合流（零内存上限）":
     'DASH split audio/video streams require "Subfolder" mode for lossless muxing (no memory limit).',
+  "多P延迟解析条目请使用「存子文件夹」后台流式下载（支持断点与自动刷新）":
+    'Deferred multi-part episodes require "Subfolder" background streaming (supports auto-refresh and per-part recovery).',
   "没有可打包的已就绪条目": "No ready items available to pack.",
+  "分集解析完成但当前无可下载的媒体线路":
+    "Episode resolved, but no downloadable media route is available.",
+  "当前压缩包不支持自动整包刷新，请重新解析或改用「存子文件夹」下载":
+    'This ZIP archive cannot be auto-refreshed as a whole — re-parse or switch to "Subfolder" mode.',
+  "整包刷新失败：重新解析的平台与原作品不一致":
+    "Archive refresh failed: re-parsed platform does not match the original work.",
+  "整包刷新失败：重新解析的作品身份已变化，已中止打包":
+    "Archive refresh aborted: re-parsed work identity changed.",
+  "整包刷新失败：重新解析的响应缺少作品身份，已中止打包":
+    "Archive refresh aborted: re-parsed response is missing work identity.",
+  "整包刷新失败：原选中的部分条目已不可用或变为延迟解析，请重新解析或改用「存子文件夹」":
+    'Archive refresh failed: some selected items are no longer directly available — re-parse or use "Subfolder" mode.',
+  "整包刷新失败：原选中的附件条目已消失或格式变化，已中止打包":
+    "Archive refresh aborted: a selected attachment is missing or changed format.",
+  "整包刷新失败：原选中的画质/条目版本已变化，已中止打包":
+    "Archive refresh aborted: a selected variant is no longer available.",
+  "整包刷新失败：实况媒体资源身份不匹配，已中止打包":
+    "Archive refresh aborted: Live Photo resource identity mismatch.",
+  "整包刷新失败：实况条目传输方式已变化，请改用「存子文件夹」":
+    'Archive refresh failed: Live Photo delivery changed — use "Subfolder" mode.',
+  "整包刷新失败：分段条目重建失败，请改用「存子文件夹」":
+    'Archive refresh failed: unable to rebuild segmented entry — use "Subfolder" mode.',
+  "整包刷新失败：条目交付方式已变化，请重新解析或改用「存子文件夹」":
+    'Archive refresh failed: item delivery kind changed — re-parse or use "Subfolder" mode.',
+  "整包刷新失败：刷新后的媒体域名不在扩展打包白名单内，请改用「存子文件夹」":
+    'Archive refresh failed: refreshed media host is outside the ZIP allowlist — use "Subfolder" mode.',
+  "整包刷新失败：刷新后的分段域名不在扩展打包白名单内，请改用「存子文件夹」":
+    'Archive refresh failed: refreshed segment host is outside the ZIP allowlist — use "Subfolder" mode.',
+  "重新解析后未找到可用音频轨，无法无损合流":
+    "No matching audio track found after refresh; lossless muxing aborted.",
   // SidePanel local validation errors
   "未识别到支持的 16 个核心平台链接（本地隐私保护：未向后端发送任何请求）":
     "No supported core platform link detected (local privacy guard: 0 requests sent).",

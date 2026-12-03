@@ -271,6 +271,7 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
     const task = tasks.get(record.taskId);
     let savedWorkUpdated = false;
     let outcome: "completed" | "failed" | undefined;
+    let autoRefreshedNative = false;
 
     try {
       if (state === "complete") {
@@ -321,6 +322,22 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
         const errReason = delta.error?.current || "DOWNLOAD_INTERRUPTED";
         const userCancelled =
           task?.status === "cancelled" || /USER_CANCELED|USER_SHUTDOWN/i.test(errReason);
+        // Conservative native-download expiry recovery (empirically verified on Chromium 149):
+        // ONLY `SERVER_FORBIDDEN` unambiguously maps HTTP 403 / 302->403; 404 maps to
+        // `SERVER_BAD_CONTENT` and 410/429/500 map to `SERVER_FAILED`, so those fail closed.
+        if (
+          !record.blobUrl &&
+          !userCancelled &&
+          errReason === "SERVER_FORBIDDEN" &&
+          (await tryAutoRefreshExpiredTask(record.taskId, {
+            code: "MEDIA_URL_EXPIRED",
+            httpStatus: 403,
+            clearChromeDownloadId: true,
+          }))
+        ) {
+          autoRefreshedNative = true;
+          return;
+        }
         if (task) {
           tasks.set(record.taskId, {
             ...task,
@@ -328,6 +345,11 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
             statusText: userCancelled ? "已取消" : "保存中断",
             speed: 0,
             error: userCancelled ? undefined : `浏览器保存中断（${errReason}）`,
+            ...(userCancelled
+              ? {}
+              : errReason === "SERVER_FORBIDDEN"
+                ? { lastErrorCode: "MEDIA_URL_EXPIRED", lastErrorHttpStatus: 403 }
+                : {}),
             updatedAt: nowFn(),
           });
         }
@@ -343,15 +365,17 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
       if (record.blobUrl) {
         await sendReleaseBlobToOffscreen(record).catch(() => {});
       }
-      try {
-        updateBadge(outcome);
-      } catch {
-        // Ignore badge failure
+      if (!autoRefreshedNative) {
+        try {
+          updateBadge(outcome);
+        } catch {
+          // Ignore badge failure
+        }
+        await broadcastTasksUpdated(savedWorkUpdated).catch(() => {});
+        releaseSpecDispatchSlot(record.taskId);
+        scheduleOffscreenIdleCloseIfIdle();
+        notifyIfCompletelyIdle();
       }
-      await broadcastTasksUpdated(savedWorkUpdated).catch(() => {});
-      releaseSpecDispatchSlot(record.taskId);
-      scheduleOffscreenIdleCloseIfIdle();
-      notifyIfCompletelyIdle();
     }
   };
 
@@ -887,6 +911,50 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
     };
   };
 
+  const tryAutoRefreshExpiredTask = async (
+    taskId: string,
+    info: {
+      code?: string;
+      httpStatus?: number;
+      clearChromeDownloadId?: boolean;
+    },
+  ): Promise<boolean> => {
+    const task = tasks.get(taskId);
+    if (!task || task.status === "completed" || task.status === "cancelled") {
+      return false;
+    }
+    const specPayload =
+      task.retryPayload?.kind === "spec" ? task.retryPayload.spec : undefined;
+    if (!specPayload?.refreshContext || (task.autoRefreshCount ?? 0) >= 1) {
+      return false;
+    }
+    tasks.set(taskId, {
+      ...task,
+      status: "parsing",
+      statusText: "签名链接已过期，正在自动重新解析...",
+      percent: 0,
+      loaded: 0,
+      speed: 0,
+      error: undefined,
+      ...(info.clearChromeDownloadId ? { chromeDownloadId: undefined } : {}),
+      lastErrorCode: info.code ?? "MEDIA_URL_EXPIRED",
+      ...(info.httpStatus !== undefined
+        ? { lastErrorHttpStatus: info.httpStatus }
+        : {}),
+      autoRefreshCount: (task.autoRefreshCount ?? 0) + 1,
+      updatedAt: nowFn(),
+    });
+    updateBadge();
+    await broadcastTasksUpdated();
+    void trackBackgroundJob(
+      dispatchSpecTaskToOffscreen(taskId, specPayload, {
+        forceRefresh: true,
+        skipAutoRefresh: true,
+      }),
+    );
+    return true;
+  };
+
   const handleOffscreenMessage = async (
     msg: OffscreenToBackgroundMessage,
   ): Promise<ExtensionRpcResponse<unknown>> => {
@@ -922,37 +990,14 @@ export function createDownloadCoordinator(deps: DownloadCoordinatorDeps) {
         const task = tasks.get(msg.taskId);
         if (task && task.status !== "completed" && task.status !== "cancelled") {
           const isCancelled = msg.cancelled === true;
-          const specPayload =
-            task.retryPayload?.kind === "spec" ? task.retryPayload.spec : undefined;
           if (
             !isCancelled &&
             msg.code === "MEDIA_URL_EXPIRED" &&
-            specPayload?.refreshContext &&
-            (task.autoRefreshCount ?? 0) < 1
+            (await tryAutoRefreshExpiredTask(msg.taskId, {
+              code: msg.code,
+              httpStatus: msg.httpStatus,
+            }))
           ) {
-            tasks.set(msg.taskId, {
-              ...task,
-              status: "parsing",
-              statusText: "签名链接已过期，正在自动重新解析...",
-              percent: 0,
-              loaded: 0,
-              speed: 0,
-              error: undefined,
-              lastErrorCode: msg.code ?? "MEDIA_URL_EXPIRED",
-              ...(msg.httpStatus !== undefined
-                ? { lastErrorHttpStatus: msg.httpStatus }
-                : {}),
-              autoRefreshCount: (task.autoRefreshCount ?? 0) + 1,
-              updatedAt: nowFn(),
-            });
-            updateBadge();
-            await broadcastTasksUpdated();
-            void trackBackgroundJob(
-              dispatchSpecTaskToOffscreen(msg.taskId, specPayload, {
-                forceRefresh: true,
-                skipAutoRefresh: true,
-              }),
-            );
             return okRpc({ received: true });
           }
 

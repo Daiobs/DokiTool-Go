@@ -134,9 +134,19 @@ export interface OffscreenZipEntrySpec {
   segments?: OffscreenSegmentSpec[];
 }
 
+export interface BatchZipRefreshEntry {
+  entryName: string;
+  itemId: string;
+  variantId?: string;
+  attachmentId?: string;
+  resourceRole?: "motion" | "video" | "image";
+  expectedKind: "direct_file" | "segments";
+}
+
 export interface MediaRefreshContext {
   parseUrl: string;
   platform: string;
+  contentId?: string;
   itemId: string;
   variantId?: string;
   attachmentId?: string;
@@ -148,6 +158,12 @@ export interface MediaRefreshContext {
    */
   refreshUrl?: string;
   expiresAtMs?: number;
+  /**
+   * Populated strictly for single-parse albums (zero deferred items) packed into
+   * `batch_zip`, enabling one controlled identity-preserving archive refresh on
+   * HTTP 403/410 expiry.
+   */
+  batchEntries?: BatchZipRefreshEntry[];
 }
 
 export interface OffscreenDownloadSpec {

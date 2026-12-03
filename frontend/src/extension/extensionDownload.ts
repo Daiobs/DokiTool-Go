@@ -1105,6 +1105,19 @@ export function createOffscreenDownloadExecutor(
     }
   };
 
+  const makeHttpStatusDownloadError = (
+    status: number,
+    fallbackMessage: string,
+  ): ExtensionDownloadError => {
+    if (status === 403 || status === 410) {
+      return new ExtensionDownloadError(
+        `媒体源签名链接已过期（HTTP ${status}）`,
+        { code: "MEDIA_URL_EXPIRED", httpStatus: status },
+      );
+    }
+    return new ExtensionDownloadError(fallbackMessage, { httpStatus: status });
+  };
+
   const resolveHlsVodSegments = async (
     manifestUrl: string,
     spec: OffscreenDownloadSpec,
@@ -1118,7 +1131,10 @@ export function createOffscreenDownloadExecutor(
     );
     if (resp.status !== 200) {
       void resp.body?.cancel?.().catch(() => {});
-      throw new ExtensionDownloadError(`HLS 清单返回 HTTP ${resp.status}`);
+      throw makeHttpStatusDownloadError(
+        resp.status,
+        `HLS 清单返回 HTTP ${resp.status}`,
+      );
     }
     const baseManifestUrl =
       typeof resp.url === "string" && resp.url.trim()
@@ -1272,6 +1288,13 @@ export function createOffscreenDownloadExecutor(
           { method: "GET", headers },
           signal,
         );
+        if (resp.status === 403 || resp.status === 410) {
+          void resp.body?.cancel?.().catch(() => {});
+          throw makeHttpStatusDownloadError(
+            resp.status,
+            `分片请求失败（HTTP ${resp.status}）`,
+          );
+        }
         if (hasRange) {
           const cr = /^bytes (\d+)-(\d+)\/(?:\d+|\*)$/i.exec(
             resp.headers.get("Content-Range") || "",
@@ -1284,11 +1307,15 @@ export function createOffscreenDownloadExecutor(
             Number(cr[2]) !== expectedEnd
           ) {
             void resp.body?.cancel?.().catch(() => {});
-            throw new ExtensionDownloadError("分片服务器未返回预期字节区间");
+            throw new ExtensionDownloadError(
+              `分片服务器未返回预期字节区间（HTTP ${resp.status}）`,
+              { httpStatus: resp.status },
+            );
           }
         } else if (resp.status !== 200) {
           void resp.body?.cancel?.().catch(() => {});
-          throw new ExtensionDownloadError(
+          throw makeHttpStatusDownloadError(
+            resp.status,
             `分片请求失败（HTTP ${resp.status}）`,
           );
         }
@@ -1333,6 +1360,7 @@ export function createOffscreenDownloadExecutor(
         if (
           err instanceof ExtensionDownloadError &&
           (err.code === "UNWHITELISTED_CDN" ||
+            err.code === "MEDIA_URL_EXPIRED" ||
             err.message === ARCHIVE_LIMIT_ERROR ||
             (maxBytesError && err.message === maxBytesError))
         ) {
@@ -1624,7 +1652,10 @@ export function createOffscreenDownloadExecutor(
               );
               if (resp.status !== 200) {
                 void resp.body?.cancel?.().catch(() => {});
-                throw new ExtensionDownloadError(`条目返回 HTTP ${resp.status}`);
+                throw makeHttpStatusDownloadError(
+                  resp.status,
+                  `条目返回 HTTP ${resp.status}`,
+                );
               }
               const contentType = String(
                 resp.headers?.get?.("content-type") || "",

@@ -214,9 +214,12 @@ export function createUserscriptController(options = {}) {
   const activeOpfsTempNames = new Set();
   let muxRnCounter = 0;
 
-  function makeCodedError(code, message) {
+  function makeCodedError(code, message, httpStatus) {
     const err = new Error(message);
     err.code = code;
+    if (typeof httpStatus === "number" && Number.isFinite(httpStatus)) {
+      err.httpStatus = httpStatus;
+    }
     return err;
   }
 
@@ -1604,6 +1607,13 @@ export function createUserscriptController(options = {}) {
         cancelState,
       );
       if (resp?.finalUrl) adoptFinalUrl(resp.finalUrl);
+      if (resp?.status === 403 || resp?.status === 410) {
+        throw makeCodedError(
+          "MEDIA_URL_EXPIRED",
+          `媒体源签名链接已过期（HTTP ${resp.status}）`,
+          resp.status,
+        );
+      }
       const clenParam = extractUrlClen(resp?.finalUrl || activeBaseUrl);
       const headerMatch = /bytes\s+0-0\/(\d+)/i.exec(
         String(resp?.responseHeaders || ""),
@@ -1674,9 +1684,17 @@ export function createUserscriptController(options = {}) {
             }
             if (resp?.status !== 200 && resp?.status !== 206) {
               inFlightLoaded.delete(chunkIdx);
+              if (resp?.status === 403 || resp?.status === 410) {
+                throw makeCodedError(
+                  "MEDIA_URL_EXPIRED",
+                  `分块 #${chunkIdx} 签名链接已过期（HTTP ${resp.status}）`,
+                  resp.status,
+                );
+              }
               lastErr = makeCodedError(
                 "MUX_CHUNK_HTTP_ERROR",
                 `分块 #${chunkIdx} 请求失败（HTTP ${resp?.status ?? 0}）`,
+                typeof resp?.status === "number" ? resp.status : undefined,
               );
               if (attempt === maxRetries) throw lastErr;
               continue;
@@ -2445,6 +2463,10 @@ export function createUserscriptController(options = {}) {
               ? error.code
               : "HELPER_REJECTED",
           message: error instanceof Error ? error.message : "助手执行失败",
+          ...(typeof error?.httpStatus === "number" &&
+          Number.isFinite(error.httpStatus)
+            ? { httpStatus: error.httpStatus }
+            : {}),
         },
       };
     }
@@ -2587,6 +2609,12 @@ export function sendHelperRequest(action, payload = {}, options = {}) {
         }
         if (code) {
           err.code = code;
+        }
+        if (
+          typeof errInfo.httpStatus === "number" &&
+          Number.isFinite(errInfo.httpStatus)
+        ) {
+          err.httpStatus = errInfo.httpStatus;
         }
         reject(err);
       }

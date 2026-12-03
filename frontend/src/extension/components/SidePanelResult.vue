@@ -643,9 +643,30 @@ onUnmounted(() => {
 });
 
 const zipPreviewDecision = computed(() => {
-  const readyEntries = selectedChecklistEntries.value.filter((e) =>
-    readyItem(e.item),
-  );
+  const selected = selectedChecklistEntries.value;
+  if (!selected.length) return { ok: true as const, reason: "" };
+  const hasDeferredSelected = selected.some((e) => e.item.state === "deferred");
+  if (hasDeferredSelected) {
+    const readySiblings = props.media.items
+      .map((item, idx) => ({ item, ordinalIndex: idx + 1 }))
+      .filter((e) => readyItem(e.item));
+    if (readySiblings.length > 0) {
+      const siblingDecision = evaluateChecklistZipEligibility({
+        media: props.media,
+        entries: readySiblings,
+        settings: props.settings,
+        livePhotoFilter: livePhotoFilter.value,
+        resolveItemOptions: buildQualityOptionsFor,
+      });
+      if (!siblingDecision.ok) return siblingDecision;
+    }
+    return {
+      ok: false as const,
+      reason:
+        "多P延迟解析条目请使用「存子文件夹」后台流式下载（支持断点与自动刷新）",
+    };
+  }
+  const readyEntries = selected.filter((e) => readyItem(e.item));
   if (!readyEntries.length) return { ok: true as const, reason: "" };
   return evaluateChecklistZipEligibility({
     media: props.media,
