@@ -818,6 +818,93 @@ def fetch_and_extract_track(
     )
 
 
+def _norm_track_title(title: str) -> str:
+    return re.sub(r"\s+", " ", (title or "").strip()).lower()
+
+
+def _track_lang_known(language: str) -> bool:
+    norm = _normalize_lang(language)
+    return bool(norm) and norm != "und"
+
+
+def _tracks_semantically_compatible(orig: SubtitleTrack, cand: SubtitleTrack) -> bool:
+    """Require strict manual/auto track_kind and normalized language parity across refresh."""
+    if orig.track_kind != cand.track_kind:
+        return False
+    orig_lang = _normalize_lang(orig.language)
+    cand_lang = _normalize_lang(cand.language)
+    orig_known = bool(orig_lang) and orig_lang != "und"
+    cand_known = bool(cand_lang) and cand_lang != "und"
+    if orig_known != cand_known:
+        return False
+    if orig_known:
+        return orig_lang == cand_lang
+    return True
+
+
+def _match_refreshed_subtitle_tracks(
+    orig_selected: Sequence[SubtitleTrack],
+    fresh_available: Sequence[SubtitleTrack],
+) -> list[SubtitleTrack]:
+    """Match each pre-refresh selected track to its semantic counterpart without requiring immutable IDs.
+
+    Priority per original track (each fresh track may be claimed at most once):
+    1. Same attachment ID + same semantic (normalized language, track_kind) — guards against ID reuse across tracks.
+    2. Same semantic (normalized language, track_kind, normalized title) — tolerates ephemeral upstream IDs.
+    3. Same semantic (normalized language, track_kind) when language is known — tolerates minor label/ID churn.
+    """
+    used_indices: set[int] = set()
+    matched: list[SubtitleTrack] = []
+
+    def _pick_best(candidates: list[tuple[int, SubtitleTrack]], orig: SubtitleTrack) -> tuple[int, SubtitleTrack]:
+        candidates.sort(
+            key=lambda pair: (
+                0 if pair[1].source_format == orig.source_format else 1,
+                FORMAT_RANK.get(pair[1].source_format, 99),
+                pair[0],
+            )
+        )
+        return candidates[0]
+
+    for orig in orig_selected:
+        compatible = [
+            (idx, cand)
+            for idx, cand in enumerate(fresh_available)
+            if idx not in used_indices and _tracks_semantically_compatible(orig, cand)
+        ]
+        chosen: tuple[int, SubtitleTrack] | None = None
+
+        # Tier 1: Exact ID with verified semantic compatibility
+        if orig.id:
+            id_hits = [(idx, c) for idx, c in compatible if c.id == orig.id]
+            if id_hits:
+                chosen = _pick_best(id_hits, orig)
+
+        # Tier 2: Semantic (language + track_kind + normalized title), resilient to regenerated attachment IDs
+        orig_title = _norm_track_title(orig.title)
+        if chosen is None and orig_title:
+            title_hits = [(idx, c) for idx, c in compatible if _norm_track_title(c.title) == orig_title]
+            if title_hits:
+                chosen = _pick_best(title_hits, orig)
+
+        # Tier 3: Semantic (language + track_kind) fallback only when language is explicitly known
+        if chosen is None and _track_lang_known(orig.language) and compatible:
+            chosen = _pick_best(compatible, orig)
+
+        if chosen is None:
+            desc = f"{orig.language or orig.id} ({orig.track_kind})"
+            raise SubtitleDownloadError(
+                f"Matching subtitle track {desc} disappeared or changed identity after refresh",
+                code="SUBTITLE_TRACK_MISSING_AFTER_REFRESH",
+                category="content_unavailable",
+                retryable=False,
+            )
+        used_indices.add(chosen[0])
+        matched.append(chosen[1])
+
+    return matched
+
+
 def extract_subtitles_from_data(
     data: dict[str, Any],
     fetcher: SafeHTTPFetcher,
@@ -837,6 +924,7 @@ def extract_subtitles_from_data(
     offset_chars: int = 0,
     max_chars: int | None = None,
     redact_track_urls: bool = False,
+    _preselected_tracks: Sequence[SubtitleTrack] | None = None,
 ) -> dict[str, Any]:
     """High-level subtitle discovery + optional bounded/windowed client-side extraction."""
     _validate_slice_options(
@@ -848,10 +936,14 @@ def extract_subtitles_from_data(
         max_chars=max_chars,
     )
     available = discover_subtitle_tracks(data)
-    selected_all = select_subtitle_tracks(available, lang=lang, track_kind=track_kind, select_all=select_all)
     effective_max_tracks = max(1, min(int(max_tracks), HARD_MAX_TRACKS))
-    truncated_tracks = len(selected_all) > effective_max_tracks
-    selected = selected_all[:effective_max_tracks]
+    if _preselected_tracks is not None:
+        selected = list(_preselected_tracks)[:effective_max_tracks]
+        truncated_tracks = len(_preselected_tracks) > effective_max_tracks
+    else:
+        selected_all = select_subtitle_tracks(available, lang=lang, track_kind=track_kind, select_all=select_all)
+        truncated_tracks = len(selected_all) > effective_max_tracks
+        selected = selected_all[:effective_max_tracks]
     result: dict[str, Any] = {
         "platform": data.get("platform"),
         "content_id": data.get("content_id"),
@@ -983,8 +1075,23 @@ def extract_subtitles_with_refresh(
                 category="upstream_error",
                 retryable=False,
             ) from exc
+        orig_available = discover_subtitle_tracks(data)
+        effective_max_tracks = max(1, min(int(max_tracks), HARD_MAX_TRACKS))
+        orig_selected = select_subtitle_tracks(
+            orig_available, lang=lang, track_kind=track_kind, select_all=select_all
+        )[:effective_max_tracks]
+        fresh_available = discover_subtitle_tracks(fresh_data)
         try:
-            refreshed_res = extract_subtitles_from_data(fresh_data, active_fetcher, **extract_kwargs)
+            matched_fresh_tracks = _match_refreshed_subtitle_tracks(orig_selected, fresh_available)
+        except SubtitleDownloadError as match_exc:
+            raise match_exc from exc
+        try:
+            refreshed_res = extract_subtitles_from_data(
+                fresh_data,
+                active_fetcher,
+                _preselected_tracks=matched_fresh_tracks,
+                **extract_kwargs,
+            )
         except SubtitleDownloadError as exc2:
             if exc2.expired:
                 raise SubtitleDownloadError(

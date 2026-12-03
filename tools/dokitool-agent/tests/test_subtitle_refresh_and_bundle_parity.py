@@ -470,6 +470,169 @@ class SubtitleRefreshAndBundleParityTests(unittest.TestCase):
             self.assertEqual(manifest["subtitles"]["count"], 1)
             self.assertEqual(manifest["subtitles"]["tracks"][0]["track_kind"], "manual")
 
+    def test_refresh_conserves_semantic_track_identity_without_requiring_immutable_ids(self) -> None:
+        def _att(att_id: str, lang: str, kind: str, title: str, url: str) -> dict:
+            return {
+                "id": att_id,
+                "role": "subtitle",
+                "language": lang,
+                "track_kind": kind,
+                "title": title,
+                "resource": {
+                    "id": f"res-{att_id}",
+                    "role": "subtitle",
+                    "metadata": {"extension": "vtt", "mime_type": "text/vtt"},
+                    "delivery": {
+                        "kind": "file",
+                        "sources": [{"id": f"src-{att_id}", "url": url, "access": "direct"}],
+                    },
+                },
+            }
+
+        stale_en = "https://cdn.example.com/en-manual-stale.vtt"
+        fresh_en = "https://cdn.example.com/en-manual-fresh.vtt"
+        fresh_ja = "https://cdn.example.com/ja-auto-fresh.vtt"
+        fresh_en_auto = "https://cdn.example.com/en-auto-fresh.vtt"
+        fresh_fr = "https://cdn.example.com/fr-auto-fresh.vtt"
+        stale_zh = "https://cdn.example.com/zh-manual-stale.vtt"
+        fresh_zh = "https://cdn.example.com/zh-manual-fresh.vtt"
+
+        def handler(url: str, _kwargs: dict) -> FetchResponse:
+            if url in (stale_en, stale_zh):
+                raise HTTPStatusError(403, url, {}, b"Forbidden")
+            if url == fresh_en:
+                return FetchResponse(status=200, url=url, headers={"content-type": "text/vtt"}, body=MANUAL_VTT)
+            if url == fresh_zh:
+                return FetchResponse(status=200, url=url, headers={"content-type": "text/vtt"}, body=SAMPLE_VTT)
+            return FetchResponse(status=200, url=url, headers={"content-type": "text/vtt"}, body=AUTO_VTT)
+
+        # 1) Language drift guard (lang=None, track_kind="all"): en/manual vanishes leaving only ja/auto -> MUST fail closed
+        init1 = _make_sub_envelope(
+            stale_en,
+            include_sub=False,
+            extra_subs=[
+                _att("sub-en", "en", "manual", "English", stale_en),
+                _att("sub-ja", "ja", "auto", "Japanese (auto)", fresh_ja),
+            ],
+        )["data"]
+        fresh1 = _make_sub_envelope(
+            fresh_ja,
+            include_sub=False,
+            extra_subs=[_att("sub-ja", "ja", "auto", "Japanese (auto)", fresh_ja)],
+        )
+        f1 = _StubFetcher(handler)
+        with self.assertRaises(SubtitleDownloadError) as ctx1:
+            extract_subtitles_with_refresh(_StubClient(f1, [fresh1]), "https://www.youtube.com/watch?v=vid123", init1)
+        self.assertEqual(ctx1.exception.code, "SUBTITLE_TRACK_MISSING_AFTER_REFRESH")
+        self.assertEqual(f1.calls, [stale_en])
+
+        # 2) Track-kind downgrade guard (lang="en", track_kind="all"): en/manual vanishes leaving en/auto -> MUST fail closed
+        init2 = _make_sub_envelope(
+            stale_en,
+            include_sub=False,
+            extra_subs=[
+                _att("sub-en-m", "en", "manual", "English", stale_en),
+                _att("sub-en-a", "en", "auto", "English (auto)", fresh_en_auto),
+            ],
+        )["data"]
+        fresh2 = _make_sub_envelope(
+            fresh_en_auto,
+            include_sub=False,
+            extra_subs=[_att("sub-en-a", "en", "auto", "English (auto)", fresh_en_auto)],
+        )
+        f2 = _StubFetcher(handler)
+        with self.assertRaises(SubtitleDownloadError) as ctx2:
+            extract_subtitles_with_refresh(
+                _StubClient(f2, [fresh2]), "https://www.youtube.com/watch?v=vid123", init2, lang="en", track_kind="all"
+            )
+        self.assertEqual(ctx2.exception.code, "SUBTITLE_TRACK_MISSING_AFTER_REFRESH")
+        self.assertEqual(f2.calls, [stale_en])
+
+        # 3) ID reuse across semantic change (sub-0 switches from en/manual -> fr/auto) -> MUST fail closed
+        init3 = _make_sub_envelope(
+            stale_en,
+            include_sub=False,
+            extra_subs=[_att("sub-0", "en", "manual", "English", stale_en)],
+        )["data"]
+        fresh3 = _make_sub_envelope(
+            fresh_fr,
+            include_sub=False,
+            extra_subs=[_att("sub-0", "fr", "auto", "French (auto)", fresh_fr)],
+        )
+        f3 = _StubFetcher(handler)
+        with self.assertRaises(SubtitleDownloadError) as ctx3:
+            extract_subtitles_with_refresh(_StubClient(f3, [fresh3]), "https://www.youtube.com/watch?v=vid123", init3)
+        self.assertEqual(ctx3.exception.code, "SUBTITLE_TRACK_MISSING_AFTER_REFRESH")
+
+        # 4) Ephemeral upstream attachment ID regeneration (sub-old-1 -> sub-ephemeral-99) with same (en, manual) -> SUCCEEDS
+        init4 = _make_sub_envelope(
+            stale_en,
+            include_sub=False,
+            extra_subs=[
+                _att("sub-old-1", "en", "manual", "English", stale_en),
+                _att("sub-ja-1", "ja", "auto", "Japanese (auto)", fresh_ja),
+            ],
+        )["data"]
+        fresh4 = _make_sub_envelope(
+            fresh_en,
+            include_sub=False,
+            extra_subs=[
+                _att("sub-ja-new", "ja", "auto", "Japanese (auto)", fresh_ja),
+                _att("sub-ephemeral-99", "en", "manual", "English", fresh_en),
+            ],
+        )
+        f4 = _StubFetcher(handler)
+        res4 = extract_subtitles_with_refresh(_StubClient(f4, [fresh4]), "https://www.youtube.com/watch?v=vid123", init4)
+        self.assertTrue(res4.get("refreshed"))
+        self.assertEqual(len(res4["tracks"]), 1)
+        self.assertEqual(res4["tracks"][0]["id"], "sub-ephemeral-99")
+        self.assertEqual(res4["tracks"][0]["language"], "en")
+        self.assertEqual(res4["tracks"][0]["track_kind"], "manual")
+        self.assertIn("Manual track line", res4["tracks"][0]["content"])
+
+        # 5) select_all=True: succeeds when both tracks keep semantics under new IDs, fails closed if one vanishes
+        init5 = _make_sub_envelope(
+            stale_en,
+            include_sub=False,
+            extra_subs=[
+                _att("sub-old-en", "en", "manual", "English", stale_en),
+                _att("sub-old-zh", "zh-Hans", "manual", "Chinese", stale_zh),
+            ],
+        )["data"]
+        fresh5_ok = _make_sub_envelope(
+            fresh_en,
+            include_sub=False,
+            extra_subs=[
+                _att("sub-new-en", "en", "manual", "English", fresh_en),
+                _att("sub-new-zh", "zh-Hans", "manual", "Chinese", fresh_zh),
+            ],
+        )
+        res5 = extract_subtitles_with_refresh(
+            _StubClient(_StubFetcher(handler), [fresh5_ok]),
+            "https://www.youtube.com/watch?v=vid123",
+            init5,
+            select_all=True,
+        )
+        self.assertTrue(res5.get("refreshed"))
+        self.assertEqual([t["language"] for t in res5["tracks"]], ["en", "zh-Hans"])
+
+        fresh5_partial = _make_sub_envelope(
+            fresh_en,
+            include_sub=False,
+            extra_subs=[
+                _att("sub-new-en", "en", "manual", "English", fresh_en),
+                _att("sub-new-fr", "fr", "auto", "French", fresh_fr),
+            ],
+        )
+        with self.assertRaises(SubtitleDownloadError) as ctx5:
+            extract_subtitles_with_refresh(
+                _StubClient(_StubFetcher(handler), [fresh5_partial]),
+                "https://www.youtube.com/watch?v=vid123",
+                init5,
+                select_all=True,
+            )
+        self.assertEqual(ctx5.exception.code, "SUBTITLE_TRACK_MISSING_AFTER_REFRESH")
+
 
 if __name__ == "__main__":
     unittest.main()
