@@ -7,6 +7,7 @@ The notification and its observed state share one atomic Issue/comment POST.
 import argparse
 import base64
 import datetime as dt
+import hashlib
 import html
 import json
 import os
@@ -20,14 +21,19 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = 'Daiobs/DokiTool-Go'
 OWNER = 'Daiobs'
-UPSTREAMS = ('yt-dlp/yt-dlp', 'denoland/deno')
+LEGACY_V2_UPSTREAMS = ('yt-dlp/yt-dlp', 'denoland/deno')
+UPSTREAMS = ('yt-dlp/yt-dlp', 'denoland/deno', 'yt-dlp/ejs')
 BOT = 'github-actions[bot]'
 TITLE = 'DokiTool-Go 上游运行时版本检查'
-SCHEMA_VERSION = 2
-MARKER = '<!-- dokitool-upstream-watch-state:v2:'
+SCHEMA_VERSION = 3
+LEGACY_V2_SCHEMA_VERSION = 2
+MARKER = '<!-- dokitool-upstream-watch-state:v3:'
+LEGACY_V2_MARKER = '<!-- dokitool-upstream-watch-state:v2:'
 STATE_RE = re.compile(re.escape(MARKER) + r'([A-Za-z0-9+/=]+) -->')
+LEGACY_V2_STATE_RE = re.compile(re.escape(LEGACY_V2_MARKER) + r'([A-Za-z0-9+/=]+) -->')
 YTDLP_VERSION_RE = re.compile(r'^\d{4}\.\d{2}\.\d{2}(?:\.\d+)?\Z', re.ASCII)
 DENO_VERSION_RE = re.compile(r'^\d+\.\d+\.\d+\Z', re.ASCII)
+EJS_VERSION_RE = re.compile(r'^\d+\.\d+\.\d+\Z', re.ASCII)
 SHA256_HEX_RE = re.compile(r'^[0-9a-f]{64}\Z', re.ASCII)
 YTDLP_SOURCE_REL = Path('backend/internal/ytengine/engine.go')
 DENO_SOURCE_REL = Path('backend/internal/platform/youtube/ejs_sandbox.go')
@@ -35,6 +41,12 @@ RELEASE_BUILD_WORKFLOW_REL = Path('.github/workflows/release-build.yml')
 UPSTREAM_CANARY_WORKFLOW_REL = Path('.github/workflows/upstream-canary.yml')
 GATEWAY_ISOLATION_WORKFLOW_REL = Path('.github/workflows/gateway-isolation.yml')
 VALIDATION_REQUIREMENTS_REL = Path('scripts/requirements-validation.txt')
+EJS_LIB_ASSET_REL = Path('backend/internal/platform/youtube/testdata/ejs/yt.solver.lib.min.js')
+EJS_CORE_ASSET_REL = Path('backend/internal/platform/youtube/testdata/ejs/yt.solver.core.min.js')
+EJS_ASSET_FILES = (
+    EJS_LIB_ASSET_REL,
+    EJS_CORE_ASSET_REL,
+)
 LOCK_FILES = (
     YTDLP_SOURCE_REL,
     DENO_SOURCE_REL,
@@ -45,6 +57,9 @@ LOCK_FILES = (
 )
 YTDLP_CONST_RE = re.compile(r'^[ \t]*const[ \t]+PinnedVersion[ \t]*=[ \t]*"([^"\r\n]*)"[ \t]*(?://.*)?$', re.MULTILINE)
 DENO_CONST_RE = re.compile(r'^[ \t]*(?:const[ \t]+)?PinnedDenoVersion[ \t]*=[ \t]*"([^"\r\n]*)"[ \t]*(?://.*)?$', re.MULTILINE)
+EJS_CONST_RE = re.compile(r'^[ \t]*(?:const[ \t]+)?PinnedEJSVersion[ \t]*=[ \t]*"([^"\r\n]*)"[ \t]*(?://.*)?$', re.MULTILINE)
+EJS_LIB_SHA_CONST_RE = re.compile(r'^[ \t]*(?:const[ \t]+)?OfficialEJSLibSHA256[ \t]*=[ \t]*"([^"\r\n]*)"[ \t]*(?://.*)?$', re.MULTILINE)
+EJS_CORE_SHA_CONST_RE = re.compile(r'^[ \t]*(?:const[ \t]+)?OfficialEJSCoreSHA256[ \t]*=[ \t]*"([^"\r\n]*)"[ \t]*(?://.*)?$', re.MULTILINE)
 YTDLP_HASH_MAP_RE = re.compile(r'\bvar[ \t]+OfficialSHA256Sums\w*[ \t]*=[ \t]*map\[string\]string\{([^}]*)\}')
 YTDLP_LINUX_ENTRY_RE = re.compile(r'"([^"\r\n]*)"[ \t]*:[ \t]*"yt-dlp_linux"')
 DENO_HASH_MAP_RE = re.compile(r'\bvar[ \t]+OfficialDenoSHA256Sums\w*[ \t]*=[ \t]*map\[string\]string\{([^}]*)\}')
@@ -73,11 +88,12 @@ STATUS_LABELS = {
     'unparseable': '版本不一致（需人工核对）',
 }
 UPGRADE_REMINDER = (
-    '升级提醒：升级 `yt-dlp` 或 `Deno` 需通过经人工审查的 PR 同步更新源码、工作流与验证依赖中的锁定版本号及官方 SHA-256 校验摘要'
+    '升级提醒：升级 `yt-dlp`、`Deno` 或 `yt-dlp/ejs` 需通过经人工审查的 PR 同步更新源码、工作流、验证依赖与内置 EJS 资产中的锁定版本号及官方 SHA-256 校验摘要'
     '（`backend/internal/ytengine/engine.go`、`backend/internal/platform/youtube/ejs_sandbox.go`、'
+    '`backend/internal/platform/youtube/testdata/ejs/`、'
     '`.github/workflows/release-build.yml`、`.github/workflows/upstream-canary.yml`、'
     '`.github/workflows/gateway-isolation.yml`、`scripts/requirements-validation.txt`）。'
-    '本检查仅读取 GitHub 公开 Release 元数据并发送 Issue 通知，不下载执行上游产物，也不会自动修改仓库代码或部署。'
+    '本检查仅读取 GitHub 公开 Release 元数据并发送 Issue 通知（不代表会自动修复上游 Canary 告警），不下载执行上游产物，也不会自动修改仓库代码或部署。'
     '后续机器人评论携带最新观察状态；关闭此 Issue 不会停用检查。'
 )
 
@@ -128,11 +144,14 @@ def validate_pinned_versions(pinned):
         raise WatchError('Pinned versions must cover exactly the configured upstreams')
     ytdlp = pinned.get('yt-dlp/yt-dlp')
     deno = pinned.get('denoland/deno')
+    ejs = pinned.get('yt-dlp/ejs')
     if not isinstance(ytdlp, str) or not YTDLP_VERSION_RE.fullmatch(ytdlp):
         raise WatchError('Invalid pinned yt-dlp version')
     if not isinstance(deno, str) or not DENO_VERSION_RE.fullmatch(deno):
         raise WatchError('Invalid pinned Deno version')
-    return {'yt-dlp/yt-dlp': ytdlp, 'denoland/deno': deno}
+    if not isinstance(ejs, str) or not EJS_VERSION_RE.fullmatch(ejs):
+        raise WatchError('Invalid pinned yt-dlp/ejs version')
+    return {'yt-dlp/yt-dlp': ytdlp, 'denoland/deno': deno, 'yt-dlp/ejs': ejs}
 
 
 def load_pinned_versions(root=ROOT):
@@ -149,12 +168,18 @@ def load_pinned_versions(root=ROOT):
         DENO_VERSION_RE,
         'Deno PinnedDenoVersion in backend/internal/platform/youtube/ejs_sandbox.go',
     )
-    return validate_pinned_versions({'yt-dlp/yt-dlp': ytdlp, 'denoland/deno': deno})
+    ejs = _extract_go_constant(
+        root / DENO_SOURCE_REL,
+        EJS_CONST_RE,
+        EJS_VERSION_RE,
+        'EJS PinnedEJSVersion in backend/internal/platform/youtube/ejs_sandbox.go',
+    )
+    return validate_pinned_versions({'yt-dlp/yt-dlp': ytdlp, 'denoland/deno': deno, 'yt-dlp/ejs': ejs})
 
 
 def comparable_version(repo, tag_name):
     checked = checked_text(tag_name, 'release tag', 256)
-    if repo == 'denoland/deno' and len(checked) > 1 and checked[0] == 'v' and checked[1].isdigit():
+    if repo in ('denoland/deno', 'yt-dlp/ejs') and len(checked) > 1 and checked[0] == 'v' and checked[1].isdigit():
         return checked[1:]
     return checked
 
@@ -164,6 +189,10 @@ def parse_version_tuple(repo, version_text):
         return None
     if repo == 'denoland/deno':
         if not DENO_VERSION_RE.fullmatch(version_text):
+            return None
+        return tuple(int(part) for part in version_text.split('.'))
+    if repo == 'yt-dlp/ejs':
+        if not EJS_VERSION_RE.fullmatch(version_text):
             return None
         return tuple(int(part) for part in version_text.split('.'))
     if repo == 'yt-dlp/yt-dlp':
@@ -262,13 +291,57 @@ def _collect_deno_workflow_drift(root, wf_path_rel, deno_ver, deno_linux_sha, dr
             )
 
 
+def _sha256_file(path):
+    try:
+        if not path.is_file() or path.is_symlink():
+            return None
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _collect_ejs_pin_drift(root, sandbox_text, ejs_ver, drift):
+    sandbox_rel = DENO_SOURCE_REL.as_posix()
+    if sandbox_text is None:
+        drift['yt-dlp/ejs'].append(f'无法读取 `{sandbox_rel}`')
+        return
+    ver_matches = EJS_CONST_RE.findall(sandbox_text)
+    if len(ver_matches) != 1:
+        drift['yt-dlp/ejs'].append(f'`{sandbox_rel}` 缺失或重复定义 `PinnedEJSVersion`')
+    elif ver_matches[0] != ejs_ver:
+        drift['yt-dlp/ejs'].append(
+            f'`{sandbox_rel}` 中 `PinnedEJSVersion`（{safe_text(ver_matches[0], 80)}）'
+            f'与预期锁定版本 `{ejs_ver}` 不一致'
+        )
+    for const_name, pattern, asset_rel in (
+        ('OfficialEJSLibSHA256', EJS_LIB_SHA_CONST_RE, EJS_LIB_ASSET_REL),
+        ('OfficialEJSCoreSHA256', EJS_CORE_SHA_CONST_RE, EJS_CORE_ASSET_REL),
+    ):
+        matches = pattern.findall(sandbox_text)
+        if len(matches) != 1 or not SHA256_HEX_RE.fullmatch(matches[0]):
+            drift['yt-dlp/ejs'].append(
+                f'`{sandbox_rel}` 缺失或非法定义 `{const_name}` SHA-256'
+            )
+            continue
+        expected_sha = matches[0]
+        actual_sha = _sha256_file(root / asset_rel)
+        if actual_sha is None:
+            drift['yt-dlp/ejs'].append(f'无法读取内置 EJS 资产 `{asset_rel.as_posix()}`')
+        elif actual_sha != expected_sha:
+            drift['yt-dlp/ejs'].append(
+                f'`{asset_rel.as_posix()}` SHA-256（`{actual_sha}`）'
+                f'与 `{sandbox_rel}` 中 `{const_name}`（`{expected_sha}`）不一致'
+            )
+
+
 def collect_local_pin_drift(root=ROOT, pinned=None):
-    """Inspect all 6 repository lock files and return drift warnings per upstream."""
+    """Inspect all 6 repository lock files and vendored EJS assets and return drift warnings per upstream."""
     root = Path(root)
     pinned = load_pinned_versions(root) if pinned is None else validate_pinned_versions(pinned)
     ytdlp_ver = pinned['yt-dlp/yt-dlp']
     deno_ver = pinned['denoland/deno']
-    drift = {'yt-dlp/yt-dlp': [], 'denoland/deno': []}
+    ejs_ver = pinned['yt-dlp/ejs']
+    drift = {repo: [] for repo in UPSTREAMS}
 
     ytdlp_linux_sha = None
     engine_text = _read_repo_text(root / YTDLP_SOURCE_REL)
@@ -309,6 +382,7 @@ def collect_local_pin_drift(root=ROOT, pinned=None):
                 ' `deno-x86_64-unknown-linux-gnu` SHA-256'
             )
 
+    _collect_ejs_pin_drift(root, sandbox_text, ejs_ver, drift)
     _collect_deno_workflow_drift(root, RELEASE_BUILD_WORKFLOW_REL, deno_ver, deno_linux_sha, drift)
     _collect_deno_workflow_drift(root, UPSTREAM_CANARY_WORKFLOW_REL, deno_ver, deno_linux_sha, drift)
 
@@ -471,18 +545,25 @@ def normalize_snapshot(snapshot):
     }
 
 
-def normalize_state(state):
-    if not isinstance(state, dict) or state.get('schema') != SCHEMA_VERSION:
+def normalize_state(state, *, allow_legacy_v2=False):
+    if not isinstance(state, dict):
         raise WatchError('Unsupported observation state schema')
+    schema = state.get('schema')
     repos = state.get('repositories')
-    if not isinstance(repos, dict) or set(repos) != set(UPSTREAMS):
-        raise WatchError('Observation state does not cover exactly the two upstreams')
+    if schema == SCHEMA_VERSION:
+        expected_repos = UPSTREAMS
+    elif allow_legacy_v2 and schema == LEGACY_V2_SCHEMA_VERSION:
+        expected_repos = LEGACY_V2_UPSTREAMS
+    else:
+        raise WatchError('Unsupported observation state schema')
+    if not isinstance(repos, dict) or set(repos) != set(expected_repos):
+        raise WatchError('Observation state does not cover exactly the configured upstreams')
     observed_at = checked_text(state.get('observed_at'), 'observation timestamp', 64)
     parse_timestamp(observed_at, 'observation timestamp')
     return {
-        'schema': SCHEMA_VERSION,
+        'schema': schema,
         'observed_at': observed_at,
-        'repositories': {name: normalize_snapshot(repos[name]) for name in UPSTREAMS},
+        'repositories': {name: normalize_snapshot(repos[name]) for name in expected_repos},
     }
 
 
@@ -491,14 +572,35 @@ def state_marker(state):
     return MARKER + base64.b64encode(raw).decode('ascii') + ' -->'
 
 
+def _has_state_marker(body):
+    return isinstance(body, str) and (MARKER in body or LEGACY_V2_MARKER in body)
+
+
 def extract_state(body):
-    if not isinstance(body, str) or MARKER not in body:
+    if not isinstance(body, str):
         raise WatchError('Observation state marker is missing')
-    matches = STATE_RE.findall(body)
-    if len(matches) != 1 or body.count(MARKER) != 1:
+    v3_count = body.count(MARKER)
+    v2_count = body.count(LEGACY_V2_MARKER)
+    if v3_count + v2_count == 0:
+        raise WatchError('Observation state marker is missing')
+    if v3_count + v2_count != 1:
+        raise WatchError('Observation state marker is malformed or duplicated')
+    if v3_count == 1:
+        matches = STATE_RE.findall(body)
+        if len(matches) != 1:
+            raise WatchError('Observation state marker is malformed or duplicated')
+        try:
+            return normalize_state(json.loads(base64.b64decode(matches[0], validate=True).decode('utf-8')))
+        except (ValueError, UnicodeError) as error:
+            raise WatchError('Observation state could not be decoded') from error
+    matches = LEGACY_V2_STATE_RE.findall(body)
+    if len(matches) != 1:
         raise WatchError('Observation state marker is malformed or duplicated')
     try:
-        return normalize_state(json.loads(base64.b64decode(matches[0], validate=True).decode('utf-8')))
+        return normalize_state(
+            json.loads(base64.b64decode(matches[0], validate=True).decode('utf-8')),
+            allow_legacy_v2=True,
+        )
     except (ValueError, UnicodeError) as error:
         raise WatchError('Observation state could not be decoded') from error
 
@@ -659,7 +761,7 @@ def find_issue(api):
         if not isinstance(comment, dict) or type(comment.get('id')) is not int or comment['id'] <= 0:
             raise WatchError('Invalid Issue comment metadata')
     for comment in sorted(comments, key=lambda c: c['id']):
-        if is_bot(comment) and MARKER in (comment.get('body') or ''):
+        if is_bot(comment) and _has_state_marker(comment.get('body')):
             state = extract_state(comment['body'])
     return issue, state
 
@@ -781,11 +883,27 @@ def report_initial_divergence(pinned, current):
     return '\n\n'.join(sections)
 
 
+def _describe_added_upstream(repo, locked, snap):
+    relation = compare_upstream_version(repo, snap['latest_tag'], locked)
+    latest_rec = next((r for r in snap['releases'] if r['id'] == snap['latest_id']), None)
+    label = _format_release_label(latest_rec) if latest_rec else safe_text(snap['latest_tag'])
+    lines = [
+        f'新增上游监控组件：当前本地锁定 `{locked}`，上游最新正式版 {label}'
+        f'（ID {snap["latest_id"]}；发布时间 {safe_text(snap["latest_published_at"])}；状态：{STATUS_LABELS[relation]}）',
+    ]
+    lines.extend(f'本地配置漂移：{detail}' for detail in snap.get('local_drift', []))
+    return lines
+
+
 def report_changes(pinned, previous, current):
     sections = []
+    prev_repos = previous['repositories']
     for repo in UPSTREAMS:
-        old, new = previous['repositories'][repo], current['repositories'][repo]
-        changes = describe_changes(repo, pinned[repo], old, new)
+        new = current['repositories'][repo]
+        if repo not in prev_repos:
+            changes = _describe_added_upstream(repo, pinned[repo], new)
+        else:
+            changes = describe_changes(repo, pinned[repo], prev_repos[repo], new)
         if changes:
             lines = [
                 f'### [{repo}](https://github.com/{repo})',
@@ -841,7 +959,7 @@ def run_check(api, pinned, *, dry_run=False, verify_notification=False, now=None
     else:
         change_sections = report_changes(pinned, previous, current)
     changed = bool(change_sections)
-    summary = table + '\n\n' + (change_sections or '两个上游正式版均无新变化。')
+    summary = table + '\n\n' + (change_sections or '已监控的上游正式版均无新变化。')
     issue_url = f'https://github.com/{TARGET}/issues/{issue["number"]}' if issue else None
     result = {
         'changed': changed,
@@ -902,7 +1020,7 @@ def main(argv=None):
     parser.add_argument(
         '--check-local-pins',
         action='store_true',
-        help='Verify all 6 local runtime version/SHA-256 lock files offline without network or GITHUB_TOKEN',
+        help='Verify all 6 local runtime lock files and vendored EJS assets offline without network or GITHUB_TOKEN',
     )
     parser.add_argument('--root', type=Path, default=ROOT, help='Repository root directory (defaults to checkout root)')
     args = parser.parse_args(argv)

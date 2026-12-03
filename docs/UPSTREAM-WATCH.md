@@ -4,12 +4,13 @@ GitHub Actions 的 **Watch upstream updates**（[`.github/workflows/upstream-wat
 
 ## 监控对象与本地基线对比
 
-`DokiTool-Go` 在生产环境与门禁流水线中锁定了经 SHA-256 严格校验的外部运行时版本。脚本 [`scripts/check-upstream-updates.py`](../scripts/check-upstream-updates.py) 从仓库 Go 源码读取当前锁定版本，校验全仓 6 处锁定文件的一致性，并与两个上游仓库的**公开正式版 Release**（`draft: false` 且 `prerelease: false`）进行版本序对比：
+`DokiTool-Go` 在生产环境与门禁流水线中锁定了经 SHA-256 严格校验的外部运行时版本。脚本 [`scripts/check-upstream-updates.py`](../scripts/check-upstream-updates.py) 从仓库 Go 源码读取当前锁定版本，校验全仓 6 处锁定文件与内置 EJS solver 资产的一致性，并与三个上游仓库的**公开正式版 Release**（`draft: false` 且 `prerelease: false`）进行版本序对比：
 
 | 上游仓库 | 本地权威锁定与跨文件一致性校验范围 | 版本序比对规则 |
 | --- | --- | --- |
 | [yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp) | `backend/internal/ytengine/engine.go`（`const PinnedVersion` 与 `OfficialSHA256Sums` 中的 `yt-dlp_linux` SHA-256）、`.github/workflows/gateway-isolation.yml`（下载 URL 版本与 `yt-dlp_linux` SHA-256） | 按 3/4 段零填充 CalVer `YYYY.MM.DD[.N]` 解析为 4 元整数元组 `(year, month, day, patch_or_0)` 与本地锁定版本比较 |
 | [denoland/deno](https://github.com/denoland/deno) | `backend/internal/platform/youtube/ejs_sandbox.go`（`PinnedDenoVersion` 与 `OfficialDenoSHA256Sums` 中的 `deno-x86_64-unknown-linux-gnu` SHA-256）、`.github/workflows/release-build.yml` 与 `.github/workflows/upstream-canary.yml`（步骤标题、`v{version}` 下载 URL、`deno {version}` 版本断言与解压后 `deno` 的 Linux x86_64 SHA-256）、`scripts/requirements-validation.txt`（`deno=={version}`） | 剥离上游正式版标签前导 `v`（如 `v2.9.8` → `2.9.8`）后按 3 段 SemVer 解析为 `(major, minor, patch)` 与本地锁定版本比较 |
+| [yt-dlp/ejs](https://github.com/yt-dlp/ejs) | `backend/internal/platform/youtube/ejs_sandbox.go`（`PinnedEJSVersion`、`OfficialEJSLibSHA256`、`OfficialEJSCoreSHA256`）与仓库内置 solver 资产 `backend/internal/platform/youtube/testdata/ejs/yt.solver.{lib,core}.min.js` 的实际 SHA-256 | 可选剥离前导 `v`（如 `0.8.0` / `v0.8.0` → `0.8.0`）后按 3 段 SemVer 解析为 `(major, minor, patch)` 与本地锁定版本比较；新版本通知仅用于提醒人工复核并走经审查的 PR，不代表会自动修复上游 Canary 告警 |
 
 汇总表与变更通知按版本序区分四种状态：
 - `upstream == locked`：`已对齐`
@@ -22,8 +23,8 @@ GitHub Actions 的 **Watch upstream updates**（[`.github/workflows/upstream-wat
 
 为什么只监控正式版 Release 的核心发布标识：
 
-- `yt-dlp/yt-dlp` 与 `denoland/deno` 的默认分支每天都有大量常规提交，且可能存在草稿（`draft: true`）或预发布版本（`prerelease: true`，如 RC / canary）；而 `DokiTool-Go` 只固定采用官方正式版 Release 及其 SHA-256 摘要。
-- 脚本仅请求 `GET /repos/{upstream}/releases?per_page=20` 与 `GET /repos/{upstream}/releases/latest`，将非草稿、非预发布的正式版归一化为确定性快照（`schema: 2`），并严格按 `(id, tag_name, published_at)` 判定正式版一致性与变更（不记录也不比对 `updated_at`，纯 Release 标题 `name` 润色或发布后补传构建产物不会触发误报噪音）。只有当上游正式版新增、标签/发布时间变更、正式版撤回或本地锁定配置漂移状态变化时才会触发通知。
+- `yt-dlp/yt-dlp`、`denoland/deno` 与 `yt-dlp/ejs` 的默认分支每天都有常规提交，且可能存在草稿（`draft: true`）或预发布版本（`prerelease: true`，如 RC / canary）；而 `DokiTool-Go` 只固定采用官方正式版 Release 及其 SHA-256 摘要。
+- 脚本仅请求 `GET /repos/{upstream}/releases?per_page=20` 与 `GET /repos/{upstream}/releases/latest`，将非草稿、非预发布的正式版归一化为确定性快照（`schema: 3`，向后兼容读取既有受管 Issue 的 2 仓库 `v2` 状态并在首次运行时原子迁移写入 `v3`），并严格按 `(id, tag_name, published_at)` 判定正式版一致性与变更（不记录也不比对 `updated_at`，纯 Release 标题 `name` 润色或发布后补传构建产物不会触发误报噪音）。只有当上游正式版新增、标签/发布时间变更、正式版撤回、新增受控监控组件或本地锁定配置漂移状态变化时才会触发通知。
 - 早期 PHP 后端与 Vue 前端的来源归属继续保留在 `UPSTREAM.json` 与 [上游来源与维护方式](UPSTREAM-MAINTENANCE.md) 中，本工作流不会改写这些文件。
 
 ## 通知、状态保存与去重

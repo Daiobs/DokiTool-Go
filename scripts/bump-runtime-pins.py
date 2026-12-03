@@ -792,6 +792,12 @@ def run_bump(
             dest = stage_root / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(staged_texts[rel].encode('utf-8'))
+        for rel in getattr(_WATCH, 'EJS_ASSET_FILES', ()):
+            src = root / rel
+            if src.is_file() and not src.is_symlink():
+                dest = stage_root / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(src.read_bytes())
         try:
             verified_pinned = verify_local_pin_consistency(stage_root)
         except WatchError as error:

@@ -57,6 +57,11 @@ NEXT_DENO_HASHES = {
     for asset in bump.REQUIRED_DENO_ASSETS
 }
 
+SEED_EJS_LIB_BYTES = b'// synthetic yt.solver.lib.min.js\nexport const lib = 1;\n'
+SEED_EJS_CORE_BYTES = b'// synthetic yt.solver.core.min.js\nexport const core = 1;\n'
+SEED_EJS_LIB_SHA = hashlib.sha256(SEED_EJS_LIB_BYTES).hexdigest()
+SEED_EJS_CORE_SHA = hashlib.sha256(SEED_EJS_CORE_BYTES).hexdigest()
+
 
 def write_realistic_lock_files(
     dest_root,
@@ -89,6 +94,8 @@ def write_realistic_lock_files(
             'const (\n'
             f'\tPinnedDenoVersion = "{deno_version}"\n'
             '\tPinnedEJSVersion  = "0.8.0"\n'
+            f'\tOfficialEJSLibSHA256  = "{SEED_EJS_LIB_SHA}"\n'
+            f'\tOfficialEJSCoreSHA256 = "{SEED_EJS_CORE_SHA}"\n'
             ')\n\n'
             'var OfficialDenoSHA256Sums = map[string]string{\n'
             f'{deno_entries}'
@@ -152,6 +159,13 @@ def write_realistic_lock_files(
         target = Path(dest_root) / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding='utf-8')
+    for rel, raw_bytes in (
+        (bump._WATCH.EJS_LIB_ASSET_REL, SEED_EJS_LIB_BYTES),
+        (bump._WATCH.EJS_CORE_ASSET_REL, SEED_EJS_CORE_BYTES),
+    ):
+        target = Path(dest_root) / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw_bytes)
 
 
 def snapshot_lock_bytes(root):
@@ -263,7 +277,7 @@ class OfflineBumpTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     result['pinned'],
-                    {'yt-dlp/yt-dlp': target_ver, 'denoland/deno': SEED_DENO_VERSION},
+                    {'yt-dlp/yt-dlp': target_ver, 'denoland/deno': SEED_DENO_VERSION, 'yt-dlp/ejs': '0.8.0'},
                 )
                 self.assertEqual(bump.verify_local_pin_consistency(root), result['pinned'])
 
@@ -720,7 +734,7 @@ class FetchOfficialMockTransportTests(unittest.TestCase):
             self.assertEqual(len(result['changed_files']), 6)
             self.assertEqual(
                 bump.verify_local_pin_consistency(root),
-                {'yt-dlp/yt-dlp': ytdlp_ver, 'denoland/deno': deno_ver},
+                {'yt-dlp/yt-dlp': ytdlp_ver, 'denoland/deno': deno_ver, 'yt-dlp/ejs': '0.8.0'},
             )
             sandbox_text = (root / bump.DENO_SOURCE_REL).read_text(encoding='utf-8')
             for asset, inner_sha in expected_deno_inner.items():
