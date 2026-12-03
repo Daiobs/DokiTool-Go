@@ -675,3 +675,66 @@ func TestXSourceIdentityPreservedAcrossSignatureRenewal(t *testing.T) {
 		t.Fatalf("expected X source_id to change when non-credential query param (tag) changes")
 	}
 }
+
+func TestBuildEntryVariantsSkipsConfirmedDRM(t *testing.T) {
+	const now int64 = 1790000000
+	info := &ytengine.Info{
+		ID:       "1800000000000000099",
+		Title:    "X DRM Guard Test",
+		Uploader: "tester",
+		Formats: []ytengine.Format{
+			{
+				FormatID: "hls-drm-1080",
+				URL:      "https://video.twimg.com/ext_tw_video/1800000000000000099/pu/pl/drm_master.m3u8",
+				Ext:      "mp4",
+				Protocol: "m3u8_native",
+				VCodec:   "avc1.640028",
+				ACodec:   "mp4a.40.2",
+				Width:    int64Ptr(1920),
+				Height:   int64Ptr(1080),
+				HasDRM:   ytengine.DRMConfirmed,
+			},
+			{
+				FormatID: "http-720",
+				URL:      "https://video.twimg.com/ext_tw_video/1800000000000000099/pu/vid/avc1/1280x720/clear.mp4",
+				Ext:      "mp4",
+				Protocol: "https",
+				VCodec:   "avc1.4d401f",
+				ACodec:   "mp4a.40.2",
+				Width:    int64Ptr(1280),
+				Height:   int64Ptr(720),
+				HasDRM:   ytengine.DRMNone,
+			},
+		},
+	}
+
+	variants := buildEntryVariants(info, info.ID, "video-1", now)
+	if len(variants) != 1 {
+		t.Fatalf("expected only 1 non-DRM variant, got %d", len(variants))
+	}
+	v0 := unified.Map(variants[0])
+	dlv := unified.Map(v0["delivery"])
+	if unified.Str(dlv["kind"]) != "file" {
+		t.Fatalf("expected clear MP4 file variant to survive, got delivery.kind=%q", unified.Str(dlv["kind"]))
+	}
+
+	// All formats confirmed DRM -> zero variants emitted
+	allDRM := &ytengine.Info{
+		ID: "1800000000000000100",
+		Formats: []ytengine.Format{
+			{
+				FormatID: "hls-drm-only",
+				URL:      "https://video.twimg.com/ext_tw_video/1800000000000000100/pu/pl/drm_only.m3u8",
+				Ext:      "mp4",
+				Protocol: "m3u8_native",
+				VCodec:   "avc1.640028",
+				Width:    int64Ptr(1280),
+				Height:   int64Ptr(720),
+				HasDRM:   ytengine.DRMConfirmed,
+			},
+		},
+	}
+	if got := buildEntryVariants(allDRM, allDRM.ID, "video-1", now); len(got) != 0 {
+		t.Fatalf("expected 0 variants when all formats are DRMConfirmed, got %d", len(got))
+	}
+}

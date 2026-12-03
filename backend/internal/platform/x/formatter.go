@@ -231,6 +231,9 @@ func buildEntryVariants(entry *ytengine.Info, contentID, entryKey string, now in
 	var hlsAudioFormats []ytengine.Format
 
 	for _, f := range entry.Formats {
+		if f.HasDRM == ytengine.DRMConfirmed {
+			continue
+		}
 		cleanURL := sanitizeXMediaURL(f.URL)
 		if cleanURL == "" {
 			continue

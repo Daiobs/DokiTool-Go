@@ -835,11 +835,16 @@ export function createSpecRefresher(deps: SpecRefresherDeps): SpecRefresher {
           const routes = deliveryRoutes(avail, targetCtx);
           if (routes.length > 0) {
             const expiresAtMs = computeEarliestExpiresAtMs(avail);
+            const hlsOptions =
+              targetVariant.delivery.scope === "adaptive"
+                ? { ...(originalSpec.hlsOptions ?? {}), mode: "adaptive" as const }
+                : originalSpec.hlsOptions;
             return {
               ...basePreserved,
               kind: "hls",
               apiOrigin,
               routes,
+              ...(hlsOptions ? { hlsOptions } : {}),
               refreshContext: buildNextRefreshContext(expiresAtMs),
             };
           }

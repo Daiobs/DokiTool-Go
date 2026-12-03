@@ -126,6 +126,20 @@ export interface OffscreenDashMuxSpec {
   outputContainer: "mp4";
 }
 
+export interface OffscreenHlsOptions {
+  /** `"adaptive"` routes directly to the Mediabunny HLS lossless MP4 remux engine. */
+  mode?: "single" | "adaptive";
+  /** User quality preference when selecting from a multi-variant HLS master playlist. */
+  qualityPreference?: QualityPreference;
+  /** Optional explicit target height hint from the chosen SidePanel variant metadata. */
+  preferredHeight?: number;
+  /** Optional explicit target bitrate hint from the chosen SidePanel variant metadata. */
+  preferredBitrate?: number;
+  /** Optional explicit representation IDs for deterministic re-selection on refresh. */
+  videoRepresentationId?: string;
+  audioRepresentationId?: string;
+}
+
 export interface OffscreenZipEntrySpec {
   entryName: string;
   routes: string[];
@@ -179,6 +193,7 @@ export interface OffscreenDownloadSpec {
   segments?: OffscreenSegmentSpec[];
   youtubeMux?: OffscreenYouTubeMuxSpec;
   dashMux?: OffscreenDashMuxSpec;
+  hlsOptions?: OffscreenHlsOptions;
   zipEntries?: OffscreenZipEntrySpec[];
   refreshContext?: MediaRefreshContext;
 }

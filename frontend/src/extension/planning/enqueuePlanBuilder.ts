@@ -151,6 +151,7 @@ interface PreparedLeafItem {
   segments?: OffscreenSegmentSpec[];
   youtubeMux?: OffscreenDownloadSpec["youtubeMux"];
   dashMux?: OffscreenDownloadSpec["dashMux"];
+  hlsOptions?: OffscreenDownloadSpec["hlsOptions"];
   refreshContext?: MediaRefreshContext;
 }
 
@@ -707,6 +708,18 @@ export function buildEnqueueItemsForMedia(
       if (!routes.length) {
         throw new Error("HLS 资源缺少可用下载线路");
       }
+      const isAdaptive = plan.variant.delivery.scope === "adaptive";
+      const meta = plan.variant.metadata;
+      const preferredHeight =
+        typeof meta?.height === "number" && Number.isFinite(meta.height) && meta.height > 0
+          ? meta.height
+          : undefined;
+      const preferredBitrate =
+        typeof (meta?.bitrate_bps ?? meta?.video_bitrate_bps) === "number" &&
+        Number.isFinite(meta?.bitrate_bps ?? meta?.video_bitrate_bps) &&
+        (meta?.bitrate_bps ?? meta?.video_bitrate_bps ?? 0) > 0
+          ? (meta?.bitrate_bps ?? meta?.video_bitrate_bps)
+          : undefined;
       leaves.push({
         title: itemDisplayTitle,
         entryStem: isMultiItemCollection ? distinctEpisodeTitle : itemDisplayTitle,
@@ -717,6 +730,16 @@ export function buildEnqueueItemsForMedia(
         fallbackUrl: fallbackUrl || routes[0],
         specKind: "hls",
         routes,
+        ...(isAdaptive
+          ? {
+              hlsOptions: {
+                mode: "adaptive" as const,
+                qualityPreference,
+                ...(preferredHeight ? { preferredHeight } : {}),
+                ...(preferredBitrate ? { preferredBitrate } : {}),
+              },
+            }
+          : {}),
         refreshContext: buildLeafRefreshContext(variantExpiresAtMs),
       });
       continue;
@@ -943,6 +966,7 @@ export function buildEnqueueItemsForMedia(
         ...(leaf.segments ? { segments: leaf.segments } : {}),
         ...(leaf.youtubeMux ? { youtubeMux: leaf.youtubeMux } : {}),
         ...(leaf.dashMux ? { dashMux: leaf.dashMux } : {}),
+        ...(leaf.hlsOptions ? { hlsOptions: leaf.hlsOptions } : {}),
         ...(leaf.refreshContext ? { refreshContext: leaf.refreshContext } : {}),
       },
     };

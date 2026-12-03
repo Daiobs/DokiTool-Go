@@ -9,6 +9,10 @@ import {
 } from "../utils/youtubeHelperCore";
 import { executeDashMux } from "./dashMuxDownload";
 import {
+  executeAdaptiveHlsMux,
+  inspectHlsPlaylistText,
+} from "./hlsMuxDownload";
+import {
   executeYouTubeMux as executeAdaptiveYouTubeMux,
   type YouTubeMuxExecutionMode,
 } from "./youtubeMuxDownload";
@@ -1161,16 +1165,13 @@ export function createOffscreenDownloadExecutor(
       manifestOffset += part.byteLength;
     }
     const text = new TextDecoder("utf-8").decode(manifestBuf);
-    if (
-      !text.trimStart().startsWith("#EXTM3U") ||
-      !text.includes("#EXT-X-ENDLIST") ||
-      /#EXT-X-STREAM-INF|#EXT-X-MEDIA:|#EXT-X-KEY|#EXT-X-DISCONTINUITY/.test(
-        text,
-      )
-    ) {
-      throw new ExtensionDownloadError(
-        "当前 HLS 清单包含加密、多轨或非完整点播流，暂不支持直接拼接",
-      );
+    const inspection = inspectHlsPlaylistText(text, baseManifestUrl, {
+      allowedOrigins: getAllowedOriginsForSpec(spec),
+    });
+    if (inspection.requiresMediabunny) {
+      throw new ExtensionDownloadError("ESCALATE_ADAPTIVE_HLS", {
+        code: "ESCALATE_ADAPTIVE_HLS",
+      });
     }
 
     const segments: OffscreenSegmentSpec[] = [];
@@ -1498,6 +1499,37 @@ export function createOffscreenDownloadExecutor(
       throw new ExtensionDownloadError("缺少 HLS 清单地址");
     }
 
+    const runAdaptive = async (): Promise<void> => {
+      await executeAdaptiveHlsMux({
+        taskId,
+        spec,
+        signal,
+        fetchFn,
+        opfsStorage,
+        openOpfsSink,
+        reportProgress: createProgressReporter(taskId, "downloading"),
+        handoffSinkAndWaitRelease,
+        allowedOrigins: getAllowedOriginsForSpec(spec),
+        mediabunnyMod: options.mediabunnyImpl,
+        stallTimeoutMs,
+        onEnterTask: () => {
+          activeDynamicAllowedOriginsByTask.set(
+            taskId,
+            getAllowedOriginsForSpec(spec),
+          );
+        },
+        onExitTask: () => {
+          activeDynamicAllowedOriginsByTask.delete(taskId);
+          notifyIfIdle();
+        },
+      });
+    };
+
+    if (spec.hlsOptions?.mode === "adaptive") {
+      await runAdaptive();
+      return;
+    }
+
     let resolvedSegments: OffscreenSegmentSpec[] | null = null;
     let lastErr: unknown;
     for (const route of manifestRoutes) {
@@ -1507,6 +1539,22 @@ export function createOffscreenDownloadExecutor(
         break;
       } catch (err) {
         if (isAbortLikeError(err, signal)) throw err;
+        if (
+          err instanceof ExtensionDownloadError &&
+          err.code === "ESCALATE_ADAPTIVE_HLS"
+        ) {
+          await runAdaptive();
+          return;
+        }
+        if (
+          err instanceof ExtensionDownloadError &&
+          (err.code === "DRM_NOT_SUPPORTED" ||
+            err.code === "HLS_LIVE_NOT_SUPPORTED" ||
+            err.code === "HLS_INSECURE_KEY_URI" ||
+            err.code === "HLS_DURATION_LIMIT")
+        ) {
+          throw err;
+        }
         lastErr = err;
       }
     }
