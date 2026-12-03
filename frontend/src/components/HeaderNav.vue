@@ -2,7 +2,7 @@
 import AppIcon from './AppIcon.vue'
 import { computed, ref, onMounted, onUnmounted } from 'vue'
 import BrandWordmark from './BrandWordmark.vue'
-import { LATEST_EXTENSION_VERSION, isExtensionVersionOutdated } from '../core/capabilityHub'
+import { LATEST_EXTENSION_VERSION, isExtensionVersionOutdated } from '../core/extensionRelease'
 
 const props = defineProps({
   isDark: Boolean,

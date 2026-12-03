@@ -622,7 +622,16 @@ export function createPublicDownloadActions(deps: {
     activeZipPreflights.add(key);
     try {
       const decision = zipBatchDecision(snapshots);
-      if (!decision.eligible && decision.reason !== "size_limit_exceeded") {
+      if (!decision.eligible) {
+        if (decision.reason === "size_limit_exceeded") {
+          const extConnected = isExtensionConnected
+            ? await isExtensionConnected()
+            : false;
+          if (!extConnected) {
+            await archiveItems(snapshots, zipName);
+            return;
+          }
+        }
         await handleWebZipBlockedBatch(snapshots, decision);
         return;
       }

@@ -37,7 +37,7 @@ export function isWebTaskBatchRetryableFailed(task: DownloadTask): boolean {
 
 export function isWebTaskBatchCancellable(task: DownloadTask): boolean {
   return (
-    !task.observation &&
+    (!task.observation || task.observation === "stalled") &&
     !task.recoveryExpired &&
     (task.status === "queued" ||
       task.status === "preparing" ||

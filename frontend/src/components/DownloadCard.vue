@@ -98,7 +98,7 @@ const cancellableActiveIds = computed(() =>
   props.downloads
     .filter(
       item =>
-        !item.observation &&
+        (!item.observation || item.observation === 'stalled') &&
         !item.recoveryExpired &&
         ['queued', 'preparing', 'downloading'].includes(item.status),
     )

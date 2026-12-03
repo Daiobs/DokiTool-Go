@@ -10,7 +10,11 @@ import CapabilityUpgradeNotice from "./result/CapabilityUpgradeNotice.vue";
 import {
   LATEST_EXTENSION_VERSION,
   isExtensionVersionOutdated,
-} from "../core/capabilityHub";
+} from "../core/extensionRelease";
+import {
+  formatPreActionNoticeMessage,
+  resolveExecutionPlan,
+} from "../core/media/executionPlanner";
 import { useExtensionRuntime } from "../composables/useExtensionRuntime";
 import {
   deliveryRoutes,
@@ -23,9 +27,11 @@ import {
   evaluateWebZipBatchCapability,
   formatMediaWarnings,
   formatWebZipBlockedMessage,
+  inspectDirectFileExtensionTraits,
   isAudioOnlyVariant,
   isRefererBlockedWebImageUrl,
   isSplitSilentVideoVariant,
+  isTbvideoVideoItem,
   listSubtitleTracks,
   resolveEffectiveDefaultVariant,
   resolveWhitelistedExtensionMuxSpec,
@@ -475,6 +481,238 @@ const batchZipBlockedHint = computed(() => {
     "ui",
   );
 });
+
+const galleryZipDecision = computed(() => {
+  if (imageItems.value.length <= 1) return { eligible: true, canOfferExtensionFallback: false };
+  return evaluateWebZipBatchCapability({
+    entries: imageItems.value.map((item) => ({
+      item,
+      choice: props.selection?.selectionFor?.(item.id) || null,
+    })),
+    allWorkItems: props.resultData?.items || [],
+    selectionFor: (id) => props.selection?.selectionFor?.(id) || null,
+    apiContext: context,
+  });
+});
+const galleryBatchHint = computed(() => {
+  if (imageItems.value.length <= 1) {
+    // Single CORS-blocked image (e.g. Pinterest pin) still benefits from honest pre-action note
+    const single = imageItems.value[0];
+    if (!single || isExtensionConnected.value) return "";
+    const singleTarget = getDownloadTarget(
+      single,
+      props.selection?.selectionFor?.(single.id) || null,
+      context,
+    );
+    if (singleTarget.kind !== "file") return "";
+    const traits = inspectDirectFileExtensionTraits({
+      routes: singleTarget.routes,
+      source: singleTarget.source,
+      context,
+    });
+    if (!traits.corsBlockedDirect) return "";
+    return formatPreActionNoticeMessage("cors_manual_save", props.locale, {
+      isExtensionConnected: false,
+      whitelistedForExtension: traits.whitelistedForExtension,
+    });
+  }
+  if (galleryZipDecision.value.eligible) return "";
+  return formatWebZipBlockedMessage(
+    galleryZipDecision.value.reason,
+    props.locale,
+    isExtensionConnected.value ? "ext_handoff" : "ui",
+  );
+});
+const galleryOfferExtension = computed(() => {
+  if (isExtensionConnected.value) return false;
+  if (imageItems.value.length <= 1) return Boolean(galleryBatchHint.value);
+  return Boolean(
+    !galleryZipDecision.value.eligible &&
+      galleryZipDecision.value.canOfferExtensionFallback,
+  );
+});
+
+const liveZipDecision = computed(() => {
+  if (!liveItems.value.length) return { eligible: true, canOfferExtensionFallback: false };
+  return evaluateWebZipBatchCapability({
+    entries: liveItems.value.map((item) => ({
+      item,
+      choice: props.selection?.selectionFor?.(item.id) || null,
+    })),
+    allWorkItems: props.resultData?.items || [],
+    selectionFor: (id) => props.selection?.selectionFor?.(id) || null,
+    apiContext: context,
+  });
+});
+const liveBatchHint = computed(() => {
+  if (!liveItems.value.length || liveZipDecision.value.eligible) return "";
+  return formatWebZipBlockedMessage(
+    liveZipDecision.value.reason,
+    props.locale,
+    isExtensionConnected.value ? "ext_handoff" : "ui",
+  );
+});
+const liveOfferExtension = computed(() =>
+  Boolean(
+    !isExtensionConnected.value &&
+      liveItems.value.length > 0 &&
+      !liveZipDecision.value.eligible &&
+      liveZipDecision.value.canOfferExtensionFallback,
+  ),
+);
+
+const activeExecutionPlan = computed(() => {
+  if (!hasVideo.value || !currentItem.value || isYouTubeHelperBlocked.value) {
+    return null;
+  }
+  const tVal = target.value;
+  if (!tVal) return null;
+  const env = {
+    extensionConnected: isExtensionConnected.value,
+    extensionVersion: extensionBridgeState.value.version,
+    extensionCapabilities: extensionBridgeState.value.capabilities,
+  };
+  if (tVal.kind === "file") {
+    const traits = inspectDirectFileExtensionTraits({
+      routes: tVal.routes,
+      source: tVal.source,
+      context,
+      item: currentItem.value,
+    });
+    return {
+      plan: resolveExecutionPlan(
+        {
+          deliveryKind: "file",
+          requiresClientSession: Boolean(youtubeHelper.value),
+          whitelistedForExtension: traits.whitelistedForExtension,
+          browserFetchBlocked: traits.browserFetchBlocked,
+          requiresRefererOrBlockedFetch: traits.requiresRefererOrBlockedFetch,
+          corsBlockedDirect: traits.corsBlockedDirect,
+          hasTbvideo: isTbvideoVideoItem(currentItem.value),
+          preferExtensionDirectAcceleration:
+            traits.preferExtensionDirectAcceleration,
+        },
+        env,
+      ),
+      whitelistedForExtension: traits.whitelistedForExtension,
+    };
+  }
+  if (tVal.kind === "hls") {
+    return {
+      plan: resolveExecutionPlan(
+        {
+          deliveryKind: "hls",
+          requiresClientSession: Boolean(youtubeHelper.value),
+        },
+        env,
+      ),
+      whitelistedForExtension: true,
+    };
+  }
+  return null;
+});
+
+const multiBatchPreActionSummary = computed(() => {
+  if (!isMulti.value || isYouTubeHelperBlocked.value) {
+    return null;
+  }
+  const batchItems = selectedCount.value
+    ? props.selection?.getBatchVideos?.() || []
+    : props.selection?.list?.value || [];
+  let blockedExtCount = 0;
+  let corsManualCount = 0;
+  let hlsCount = 0;
+  let offersExtension = false;
+  for (const item of batchItems) {
+    if (!item || !readyItem(item)) continue;
+    const itemTarget = getDownloadTarget(
+      item,
+      props.selection?.selectionFor?.(item.id) || null,
+      context,
+    );
+    if (itemTarget.kind === "hls") {
+      hlsCount += 1;
+      continue;
+    }
+    if (itemTarget.kind !== "file" || isExtensionConnected.value) continue;
+    const traits = inspectDirectFileExtensionTraits({
+      routes: itemTarget.routes,
+      source: itemTarget.source,
+      context,
+      item,
+    });
+    if (traits.browserFetchBlocked) {
+      blockedExtCount += 1;
+      if (traits.whitelistedForExtension) offersExtension = true;
+    } else if (traits.corsBlockedDirect && !isTbvideoVideoItem(item)) {
+      corsManualCount += 1;
+      if (traits.whitelistedForExtension) offersExtension = true;
+    }
+  }
+  if (!blockedExtCount && !corsManualCount && !hlsCount) return null;
+  return { blockedExtCount, corsManualCount, hlsCount, offersExtension };
+});
+
+const preActionDeliveryHint = computed(() => {
+  const batch = multiBatchPreActionSummary.value;
+  if (batch) {
+    const en = props.locale === "en";
+    const parts = [];
+    if (batch.blockedExtCount > 0) {
+      parts.push(
+        en
+          ? `${batch.blockedExtCount} referer-protected item${batch.blockedExtCount > 1 ? "s" : ""} (requires Chrome extension)`
+          : `${batch.blockedExtCount} 项受防盗链保护视频（需 Chrome 扩展直下）`,
+      );
+    }
+    if (batch.corsManualCount > 0) {
+      parts.push(
+        en
+          ? `${batch.corsManualCount} CORS-restricted item${batch.corsManualCount > 1 ? "s" : ""} (manual save on Web)`
+          : `${batch.corsManualCount} 项受 CORS 限制视频（网页需打开另存）`,
+      );
+    }
+    if (batch.hlsCount > 0) {
+      parts.push(
+        en
+          ? `${batch.hlsCount} HLS segmented stream${batch.hlsCount > 1 ? "s" : ""} (subject to upstream CORS)`
+          : `${batch.hlsCount} 项 HLS 分片流（网页直拉受源站 CORS 限制）`,
+      );
+    }
+    if (parts.length) {
+      const prefix = selectedCount.value
+        ? en
+          ? "Selected batch includes "
+          : "当前选中批次包含 "
+        : en
+          ? "This batch includes "
+          : "当前待下载批次包含 ";
+      return en
+        ? `${prefix}${parts.join("; ")}.`
+        : `${prefix}${parts.join("、")}。`;
+    }
+  }
+  const entry = activeExecutionPlan.value;
+  if (!entry?.plan.preActionNotice) return "";
+  // Referer-protected video already displays dedicated CTA/notice via isActiveRefererProtectedVideo
+  if (
+    entry.plan.preActionNotice === "extension_direct_required" &&
+    isActiveRefererProtectedVideo.value
+  ) {
+    return "";
+  }
+  return formatPreActionNoticeMessage(entry.plan.preActionNotice, props.locale, {
+    isExtensionConnected: isExtensionConnected.value,
+    whitelistedForExtension: entry.whitelistedForExtension,
+  });
+});
+const preActionOfferExtension = computed(() =>
+  Boolean(
+    !isExtensionConnected.value &&
+      (activeExecutionPlan.value?.plan.requiresUpgradeNotice ||
+        multiBatchPreActionSummary.value?.offersExtension),
+  ),
+);
 const selectedTotal = computed(() => props.selection?.total.value || 0);
 const isResolving = computed(() =>
   props.resolvingIds?.has(currentItem.value?.id),
@@ -1248,6 +1486,8 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
           :selected-count="selectedCount"
           :batch-zip-available="batchZipAvailable"
           :batch-zip-blocked-hint="batchZipBlockedHint"
+          :pre-action-delivery-hint="preActionDeliveryHint"
+          :pre-action-offer-extension="preActionOfferExtension"
           :visible-videos="visibleVideos"
           :current-index="currentIndex"
           :selected-set="selection.selectedSet.value"
@@ -1284,10 +1524,14 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
           :result-version="resultVersion"
           :suspend-keys="false"
           :safe-image-url="safeImageUrl"
+          :batch-action-hint="galleryBatchHint"
+          :batch-offer-extension="galleryOfferExtension"
+          :is-extension-connected="isExtensionConnected"
           @download-images="emit('download-images')"
           @download-image="emit('download-image', $event)"
           @mark-image-broken="markImageBroken"
           @modal-open-change="onImageModalOpenChange"
+          @open-extension="emit('open-extension')"
         />
 
         <ResultLivePhotoCard
@@ -1297,12 +1541,16 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
           :selection="selection"
           :result-version="resultVersion"
           :safe-image-url="safeImageUrl"
+          :batch-action-hint="liveBatchHint"
+          :batch-offer-extension="liveOfferExtension"
+          :is-extension-connected="isExtensionConnected"
           @select-live-quality="handleSelectLiveQuality"
           @download-live-video="emit('download-live-video', $event)"
           @download-live-cover="emit('download-live-cover', $event)"
           @download-all-live="emit('download-all-live')"
           @download-all-live-covers="emit('download-all-live-covers')"
           @mark-image-broken="markImageBroken"
+          @open-extension="emit('open-extension')"
         />
       </div>
 

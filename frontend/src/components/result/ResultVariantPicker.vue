@@ -2,6 +2,7 @@
 import { computed, ref } from "vue";
 import AppIcon from "../AppIcon.vue";
 import { formatAudioLanguageBadge } from "../../core/media";
+import { localizeDownloadError } from "../../utils/downloadI18n";
 import {
   formatCodecLabel,
   variantSpecifications,
@@ -25,13 +26,52 @@ const props = defineProps({
   formatOptionSize: Function,
 });
 
-const emit = defineEmits(["select-quality", "toggle-show-all", "copy-url"]);
+const emit = defineEmits([
+  "select-quality",
+  "toggle-show-all",
+  "copy-url",
+  "open-extension",
+]);
 
 const panelEl = ref(null);
+const showAllLockedOptions = ref(false);
+
+const LOCKED_INLINE_PREVIEW_LIMIT = 3;
+
+// Decision 4A: preserve real parsed ready dashMux high-quality candidates inline
+// as locked options with concise unlock guidance when extension is disconnected
+// (strictly excluding `deferred` or speculative candidates).
+const lockedExtensionMuxOptions = computed(() =>
+  props.isExtensionConnected
+    ? []
+    : props.otherQualityOptions.filter(
+        (option) =>
+          Boolean(option?.dashMux) && option?.variant?.state !== "deferred",
+      ),
+);
+const visibleLockedExtensionMuxOptions = computed(() =>
+  showAllLockedOptions.value
+    ? lockedExtensionMuxOptions.value
+    : lockedExtensionMuxOptions.value.slice(0, LOCKED_INLINE_PREVIEW_LIMIT),
+);
+const hiddenLockedCount = computed(() =>
+  Math.max(
+    0,
+    lockedExtensionMuxOptions.value.length -
+      visibleLockedExtensionMuxOptions.value.length,
+  ),
+);
 
 const visibleOtherOptions = computed(() =>
   props.otherQualityOptions.filter((option) => !option?.dashMux),
 );
+
+const localizedOtherReason = (option) =>
+  localizeDownloadError(
+    option?.downloadTarget?.message,
+    undefined,
+    props.locale,
+  );
 
 const effectiveVideoMetadata = (variant) => {
   if (!variant || variant.state === "deferred") return variant?.metadata;
@@ -219,6 +259,71 @@ defineExpose({ focusFirstOption });
           </div>
         </button>
       </div>
+      <div
+        v-for="option in visibleLockedExtensionMuxOptions"
+        :key="`locked-${option.variant.id}`"
+        class="rs-backup-group"
+      >
+        <div
+          class="rs-locked-item"
+          data-locked-extension-mux="true"
+          :aria-disabled="true"
+        >
+          <div class="rs-backup-hd">
+            <span class="rs-backup-name"
+              ><AppIcon class="fas fa-lock rs-backup-lock" />
+              {{ formatOptionSize(option) }} ·
+              {{ displayVariantLabel(option.variant) }}</span
+            ><button
+              type="button"
+              class="rs-backup-unlock-btn"
+              data-locked-unlock-cta
+              @click="emit('open-extension')"
+            >
+              {{ locale === "en" ? "Unlock with extension" : "装扩展解锁" }}
+            </button>
+          </div>
+          <div class="rs-backup-meta">
+            <span class="rs-backup-meta-tag rs-backup-meta-tag--locked">{{
+              locale === "en" ? "Requires extension mux" : "需扩展本地合流"
+            }}</span
+            ><span
+              v-if="effectiveVideoMetadata(option.variant)?.width"
+              class="rs-backup-meta-tag"
+              ><AppIcon class="fas fa-arrows-alt" />{{
+                effectiveVideoMetadata(option.variant).height
+                  ? `${effectiveVideoMetadata(option.variant).width}×${effectiveVideoMetadata(option.variant).height}`
+                  : `${effectiveVideoMetadata(option.variant).width}w`
+              }}</span
+            ><span
+              v-if="effectiveVideoMetadata(option.variant)?.video_codec"
+              class="rs-backup-meta-tag"
+              :title="effectiveVideoMetadata(option.variant).video_codec"
+              ><AppIcon class="fas fa-microchip" />{{
+                formatCodecLabel(effectiveVideoMetadata(option.variant).video_codec)
+              }}</span
+            >
+          </div>
+        </div>
+      </div>
+      <button
+        v-if="lockedExtensionMuxOptions.length > LOCKED_INLINE_PREVIEW_LIMIT"
+        type="button"
+        class="rs-quality-display-toggle rs-locked-more-btn"
+        data-locked-toggle-more
+        :aria-expanded="showAllLockedOptions"
+        @click="showAllLockedOptions = !showAllLockedOptions"
+      >
+        {{
+          showAllLockedOptions
+            ? locale === "en"
+              ? "Hide extra locked tiers"
+              : "收起其余需扩展高画质"
+            : locale === "en"
+              ? `Show ${hiddenLockedCount} more extension-only HD tiers`
+              : `展开其余 ${hiddenLockedCount} 个需扩展高画质`
+        }}
+      </button>
     </div>
     <details
       v-if="visibleOtherOptions.length"
@@ -251,7 +356,7 @@ defineExpose({ focusFirstOption });
             option.capabilities.join(" + ")
           }}</span>
         </div>
-        <p class="rs-stat-note">{{ option.downloadTarget.message }}</p>
+        <p class="rs-stat-note">{{ localizedOtherReason(option) }}</p>
         <div v-if="option.streamCopyUrl" class="rs-other-version-actions">
           <button
             type="button"
@@ -422,6 +527,48 @@ defineExpose({ focusFirstOption });
   font-size: 0.625rem;
   font-weight: 600;
   color: var(--c-accent);
+}
+.rs-locked-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  width: 100%;
+  padding: 0.7rem 0.8rem;
+  border-radius: 0.65rem;
+  border: 1px dashed var(--c-border);
+  background: var(--c-bg-soft);
+  text-align: left;
+  opacity: 0.84;
+  cursor: default;
+}
+.rs-backup-lock {
+  margin-right: 0.25rem;
+  color: var(--c-fg-3);
+  font-size: 0.7rem;
+}
+.rs-backup-unlock-btn {
+  flex-shrink: 0;
+  border: 1px solid var(--c-accent);
+  background: transparent;
+  color: var(--c-accent);
+  font-size: 0.65rem;
+  font-weight: 600;
+  padding: 0.16rem 0.5rem;
+  border-radius: 999px;
+  cursor: pointer;
+  font-family: inherit;
+}
+.rs-backup-unlock-btn:hover {
+  background: rgba(108, 92, 231, 0.1);
+}
+.rs-backup-meta-tag--locked {
+  color: var(--c-fg-2);
+  background: rgba(148, 163, 184, 0.16);
+  font-weight: 600;
+}
+.rs-locked-more-btn {
+  align-self: flex-start;
+  margin-top: 0.2rem;
 }
 @keyframes rsFadeIn {
   from {

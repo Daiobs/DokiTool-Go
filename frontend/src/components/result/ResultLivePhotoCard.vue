@@ -16,6 +16,9 @@ const props = defineProps({
   selection: Object,
   resultVersion: Number,
   safeImageUrl: Function,
+  batchActionHint: { type: String, default: "" },
+  batchOfferExtension: Boolean,
+  isExtensionConnected: Boolean,
 });
 
 const emit = defineEmits([
@@ -25,6 +28,7 @@ const emit = defineEmits([
   "download-all-live",
   "download-all-live-covers",
   "mark-image-broken",
+  "open-extension",
 ]);
 
 const context = { apiOrigin: apiConfig.baseUrl };
@@ -202,6 +206,23 @@ watch(
         {{ t(locale, "downloadAllCovers") }} ({{ totalLivePhotos }})
       </button>
     </div>
+    <p
+      v-if="batchActionHint"
+      class="rs-live-batch-hint"
+      data-live-batch-hint
+      role="status"
+    >
+      <span>{{ batchActionHint }}</span>
+      <button
+        v-if="batchOfferExtension && !isExtensionConnected"
+        type="button"
+        class="rs-live-ext-link"
+        data-live-install-cta
+        @click="emit('open-extension')"
+      >
+        {{ locale === "en" ? "Install extension" : "安装扩展" }}
+      </button>
+    </p>
   </div>
 </template>
 
@@ -472,6 +493,27 @@ watch(
     opacity: 0.45;
     transform: scale(0.75);
   }
+}
+.rs-live-batch-hint {
+  margin: 0 1rem 0.9rem;
+  font-size: 0.72rem;
+  line-height: 1.5;
+  color: var(--c-fg-2);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.rs-live-ext-link {
+  border: none;
+  background: transparent;
+  color: var(--c-accent);
+  font-size: inherit;
+  font-weight: 600;
+  padding: 0;
+  cursor: pointer;
+  text-decoration: underline;
+  font-family: inherit;
 }
 @media (prefers-reduced-motion: reduce) {
   .rs-live-dot {

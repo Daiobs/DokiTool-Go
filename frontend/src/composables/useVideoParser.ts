@@ -676,53 +676,41 @@ export function useVideoParser(options: {
   function cancelParse(): void {
     if (active) invalidate();
   }
-  async function resolveItem(
+  function extractCandidateShareUrl(
+    rawResolveUrl: string,
+    rawRefreshUrl: string,
     item: MediaItem,
-    signal?: AbortSignal,
+  ): string {
+    for (const candidate of [rawResolveUrl, rawRefreshUrl]) {
+      if (!candidate) continue;
+      try {
+        const parsed = new URL(candidate, "https://snap.dokitool.com");
+        const u = parsed.searchParams.get("url")?.trim();
+        if (u) return u;
+        if (
+          /^https?:\/\//i.test(candidate) &&
+          !parsed.pathname.startsWith("/api/")
+        ) {
+          return candidate;
+        }
+      } catch {
+        // ignore malformed relative query
+      }
+    }
+    if (item.state !== "unavailable" && item.source_url?.trim()) {
+      return item.source_url.trim();
+    }
+    return videoStore.resultData?.source_url?.trim() || "";
+  }
+
+  function matchResolvedMediaItem(
+    data: UnifiedMedia,
+    item: MediaItem,
+    rawResolveUrl: string,
     resolveOptions?: {
-      onRateLimitWait?: (seconds: number) => void;
-      refreshUrl?: string;
       attachmentId?: string;
-      onRefreshedMedia?: (media: UnifiedMedia) => void;
     },
-  ): Promise<MediaItem> {
-    if (item.state === "unavailable") throw new Error(item.error.message);
-    const rawResolveUrl = item.resolve_url?.trim() || "";
-    const rawRefreshUrl = !rawResolveUrl
-      ? resolveOptions?.refreshUrl?.trim() || ""
-      : "";
-    if (!rawResolveUrl && !rawRefreshUrl) {
-      const { readyItem } = await import("../utils/mediaContract");
-      if (readyItem(item)) return item;
-      throw new Error(
-        options.locale.value === "en"
-          ? "Item is missing a resolve URL."
-          : "条目缺少解析入口",
-      );
-    }
-    const startVersion = videoStore.resultVersion;
-    const url = rawResolveUrl
-      ? resolveApiUrl(rawResolveUrl, options.locale.value)
-      : resolveRefreshApiUrl(rawRefreshUrl, options.locale.value);
-    const [
-      rawPayload,
-      { validateMediaEnvelope, extractEnvelopeWarnings },
-      { withTbvideoItems },
-    ] = await Promise.all([
-      withRateLimitRetry(
-        () => fetchJSON(url, signal, undefined, options.locale.value),
-        signal,
-        resolveOptions?.onRateLimitWait,
-      ),
-      import("../utils/mediaContract"),
-      import("../services/tbvideo"),
-    ]);
-    const data = withTbvideoItems(validateMediaEnvelope(rawPayload));
-    resolveOptions?.onRefreshedMedia?.(data);
-    const resolvedWarnings = extractEnvelopeWarnings(rawPayload, data);
-    if (resolvedWarnings.length) {
-      videoStore.mergeWarnings?.(resolvedWarnings, startVersion);
-    }
+  ): MediaItem {
     if (resolveOptions?.attachmentId) {
       const matchedAtt = data.attachments?.find(
         (candidate) => candidate.id === resolveOptions.attachmentId,
@@ -763,6 +751,158 @@ export function useVideoParser(options: {
           : "解析响应缺少所请求条目",
       );
     return resolved;
+  }
+
+  async function resolveItem(
+    item: MediaItem,
+    signal?: AbortSignal,
+    resolveOptions?: {
+      onRateLimitWait?: (seconds: number) => void;
+      refreshUrl?: string;
+      attachmentId?: string;
+      onRefreshedMedia?: (media: UnifiedMedia) => void;
+    },
+  ): Promise<MediaItem> {
+    if (item.state === "unavailable") throw new Error(item.error.message);
+    const rawResolveUrl = item.resolve_url?.trim() || "";
+    const rawRefreshUrl = !rawResolveUrl
+      ? resolveOptions?.refreshUrl?.trim() || ""
+      : "";
+    const candidateShareUrl = extractCandidateShareUrl(
+      rawResolveUrl,
+      rawRefreshUrl,
+      item,
+    );
+    const clientAssistedKind = candidateShareUrl
+      ? detectClientAssistedParseKind(candidateShareUrl, "all")
+      : null;
+
+    if (
+      clientAssistedKind === "youtube_helper" ||
+      clientAssistedKind === "tiktok_helper"
+    ) {
+      const startVersion = videoStore.resultVersion;
+      const effectiveSignal = signal ?? new AbortController().signal;
+      let refreshedData: UnifiedMedia | null = null;
+      let helperErr = "";
+      if (clientAssistedKind === "youtube_helper") {
+        const [{ extractYouTubeVideoId }, { runYouTubeHelperParse }] =
+          await Promise.all([
+            import("../utils/youtube/helperValidation.js"),
+            import("../utils/parseHelpers"),
+          ]);
+        const videoId = extractYouTubeVideoId(candidateShareUrl);
+        if (videoId) {
+          await runYouTubeHelperParse({
+            videoId,
+            locale: options.locale.value,
+            signal: effectiveSignal,
+            isCurrent: () => !effectiveSignal.aborted,
+            pingExtension,
+            parseYouTubeViaExtension,
+            onHelperReady: () => {},
+            onStageChange: () => {},
+            setResult: (media) => {
+              refreshedData = media;
+            },
+            setError: (msg) => {
+              helperErr = msg;
+            },
+          });
+        }
+      } else {
+        const { runTikTokHelperParse } = await import("../utils/parseHelpers");
+        await runTikTokHelperParse({
+          url: candidateShareUrl,
+          locale: options.locale.value,
+          signal: effectiveSignal,
+          isCurrent: () => !effectiveSignal.aborted,
+          pingExtension,
+          parseTikTokViaExtension,
+          requestStandardParse,
+          onStageChange: () => {},
+          onExtensionAction: () => {},
+          setResult: (media) => {
+            refreshedData = media;
+          },
+          setError: (msg) => {
+            helperErr = msg;
+          },
+        });
+      }
+      if (effectiveSignal.aborted) throw new DOMException("Aborted", "AbortError");
+      if (refreshedData) {
+        const resolvedMedia = refreshedData as UnifiedMedia;
+        const helperState = (resolvedMedia.extra?.youtube_helper ??
+          resolvedMedia.extra?.client_helper) as
+          | { status?: string; message?: string }
+          | undefined;
+        if (
+          clientAssistedKind === "youtube_helper" &&
+          (helperState?.status === "missing" ||
+            helperState?.status === "outdated")
+        ) {
+          throw new Error(
+            helperState.message ||
+              (options.locale.value === "en"
+                ? "DokiTool Chrome extension is required to refresh YouTube links."
+                : "刷新 YouTube 链接需要启用新版 DokiTool Chrome 官方扩展"),
+          );
+        }
+        resolveOptions?.onRefreshedMedia?.(resolvedMedia);
+        if (resolvedMedia.warnings?.length) {
+          videoStore.mergeWarnings?.(resolvedMedia.warnings, startVersion);
+        }
+        return matchResolvedMediaItem(
+          resolvedMedia,
+          item,
+          rawResolveUrl,
+          resolveOptions,
+        );
+      }
+      if (helperErr) {
+        throw new Error(helperErr);
+      }
+      throw new Error(
+        options.locale.value === "en"
+          ? "Failed to refresh the media link — please parse again."
+          : "链接刷新失败，请重新解析后重试",
+      );
+    }
+
+    if (!rawResolveUrl && !rawRefreshUrl) {
+      const { readyItem } = await import("../utils/mediaContract");
+      if (readyItem(item)) return item;
+      throw new Error(
+        options.locale.value === "en"
+          ? "Item is missing a resolve URL."
+          : "条目缺少解析入口",
+      );
+    }
+    const startVersion = videoStore.resultVersion;
+    const url = rawResolveUrl
+      ? resolveApiUrl(rawResolveUrl, options.locale.value)
+      : resolveRefreshApiUrl(rawRefreshUrl, options.locale.value);
+    const [
+      rawPayload,
+      { validateMediaEnvelope, extractEnvelopeWarnings },
+      { withTbvideoItems },
+    ] = await Promise.all([
+      withRateLimitRetry(
+        () => fetchJSON(url, signal, undefined, options.locale.value),
+        signal,
+        resolveOptions?.onRateLimitWait,
+      ),
+      import("../utils/mediaContract"),
+      import("../services/tbvideo"),
+    ]);
+    const data = withTbvideoItems(validateMediaEnvelope(rawPayload));
+    resolveOptions?.onRefreshedMedia?.(data);
+    const resolvedWarnings = extractEnvelopeWarnings(rawPayload, data);
+    if (resolvedWarnings.length) {
+      videoStore.mergeWarnings?.(resolvedWarnings, startVersion);
+    }
+    return matchResolvedMediaItem(data, item, rawResolveUrl, resolveOptions);
   }
   return {
     inputUrl,

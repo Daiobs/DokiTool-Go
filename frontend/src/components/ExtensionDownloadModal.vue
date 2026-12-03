@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import {
   LATEST_EXTENSION_VERSION,
   isExtensionVersionOutdated,
-} from "../core/capabilityHub";
+} from "../core/extensionRelease";
 
 const props = withDefaults(
   defineProps<{

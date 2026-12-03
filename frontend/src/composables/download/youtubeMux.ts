@@ -181,6 +181,12 @@ export function createYouTubeDownloadController(deps: {
     startStatusKey?: DownloadMessageKey;
     startStatusText: string;
     selectionKey: string;
+    autoRefreshUsed?: boolean;
+    enqueueOptions?: {
+      separateOnly?: boolean;
+      autoRefreshUsed?: boolean;
+      requireSplitMux?: boolean;
+    };
   }) => Promise<boolean>;
 }) {
   const {
@@ -359,6 +365,12 @@ export function createYouTubeDownloadController(deps: {
     retryId?: number;
     refresh: boolean;
     separateOnly?: boolean;
+    autoRefreshUsed?: boolean;
+    enqueueOptions?: {
+      separateOnly?: boolean;
+      autoRefreshUsed?: boolean;
+      requireSplitMux?: boolean;
+    };
     enqueueItem: (
       snapshot: ItemSnapshot,
       retryId?: number,
@@ -484,6 +496,8 @@ export function createYouTubeDownloadController(deps: {
             syncTarget.variant.id,
             "ext-yt-mux",
           ]),
+        autoRefreshUsed: Boolean(refresh || params.autoRefreshUsed),
+        enqueueOptions: params.enqueueOptions,
       });
     }
 
