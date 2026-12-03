@@ -72,6 +72,13 @@ export interface SourceContext {
   formatMime?: string;
   tbvideo?: { item: TbvideoItem; candidate: string };
   selectionKey?: string;
+  snapshot?: ItemSnapshot;
+  autoRefreshUsed?: boolean;
+  enqueueOptions?: {
+    separateOnly?: boolean;
+    autoRefreshUsed?: boolean;
+    requireSplitMux?: boolean;
+  };
 }
 
 export interface ItemSnapshot {
@@ -533,7 +540,14 @@ export function createSnapshotHelpers(deps: {
         }
       }
     }
-    const refreshUrl = videoStore.resultData?.refresh_url?.trim() || undefined;
+    const hasClientHelper = Boolean(
+      (videoStore.resultData?.extra as Record<string, unknown> | undefined)
+        ?.youtube_helper,
+    );
+    const refreshUrl =
+      videoStore.resultData?.refresh_url?.trim() ||
+      (hasClientHelper ? videoStore.resultData?.source_url?.trim() : "") ||
+      undefined;
     return freeze({
       item,
       choice: pinnedChoice,
@@ -546,17 +560,13 @@ export function createSnapshotHelpers(deps: {
       total: videoStore.resultData?.items?.length ?? 1,
       platform: videoStore.resultData?.platform,
       ...(refreshUrl ? { refreshUrl } : {}),
-      hasClientHelper: Boolean(
-        (videoStore.resultData?.extra as Record<string, unknown> | undefined)
-          ?.youtube_helper,
-      ),
+      hasClientHelper,
       version: videoStore.resultVersion,
     });
   };
 
   function refreshable(snapshot: ItemSnapshot): boolean {
     if (
-      snapshot.resource ||
       !readyItem(snapshot.item) ||
       !(snapshot.item.resolve_url || snapshot.refreshUrl)
     )
@@ -567,6 +577,16 @@ export function createSnapshotHelpers(deps: {
       ? snapshot.item.variants.find((candidate) => candidate.id === variantId)
       : undefined;
     if (!readyVariant(variant)) return false;
+    if (snapshot.resource) {
+      return (
+        variant.delivery.kind === "pair" &&
+        variant.delivery.resources.some(
+          (res) =>
+            res.id === snapshot.resource!.id ||
+            res.role === snapshot.resource!.role,
+        )
+      );
+    }
     if (snapshot.isAttachment) {
       return Boolean(
         snapshot.attachmentId &&
@@ -575,15 +595,19 @@ export function createSnapshotHelpers(deps: {
           variant.delivery.sources.length > 0,
       );
     }
-    if (variant.delivery.kind === "mux") {
+    if (
+      variant.delivery.kind === "mux" ||
+      variant.delivery.kind === "pair" ||
+      variant.delivery.kind === "hls" ||
+      variant.delivery.kind === "segments"
+    ) {
       return true;
     }
-    return Boolean(
-      snapshot.choice?.source_id &&
-        variant.delivery.kind === "file" &&
-        variant.delivery.sources.some(
-          (source) => source.id === snapshot.choice!.source_id,
-        ),
+    if (variant.delivery.kind !== "file" || !snapshot.choice?.source_id) {
+      return false;
+    }
+    return variant.delivery.sources.some(
+      (source) => source.id === snapshot.choice!.source_id,
     );
   }
 

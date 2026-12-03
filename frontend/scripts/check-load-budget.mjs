@@ -63,6 +63,7 @@ const forbiddenInitialChunkTokens = [
   'errorGuidance',
   'parseErrorI18n',
   'extendedIconPaths',
+  'executionPlanner',
 ];
 for (const token of forbiddenInitialChunkTokens) {
   assert.ok(

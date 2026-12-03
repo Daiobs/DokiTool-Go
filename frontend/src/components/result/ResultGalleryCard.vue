@@ -16,6 +16,9 @@ const props = defineProps({
   resultVersion: Number,
   suspendKeys: Boolean,
   safeImageUrl: Function,
+  batchActionHint: { type: String, default: "" },
+  batchOfferExtension: Boolean,
+  isExtensionConnected: Boolean,
 });
 
 const emit = defineEmits([
@@ -23,6 +26,7 @@ const emit = defineEmits([
   "download-image",
   "mark-image-broken",
   "modal-open-change",
+  "open-extension",
 ]);
 
 const context = { apiOrigin: apiConfig.baseUrl };
@@ -257,6 +261,23 @@ onUnmounted(() => {
         <span>{{ t(locale, "allImages") }} ({{ imageItems.length }})</span>
       </button>
     </div>
+    <p
+      v-if="batchActionHint"
+      class="rs-gallery-batch-hint"
+      data-gallery-batch-hint
+      role="status"
+    >
+      <span>{{ batchActionHint }}</span>
+      <button
+        v-if="batchOfferExtension && !isExtensionConnected"
+        type="button"
+        class="rs-gallery-ext-link"
+        data-gallery-install-cta
+        @click="emit('open-extension')"
+      >
+        {{ locale === "en" ? "Install extension" : "安装扩展" }}
+      </button>
+    </p>
   </div>
 
   <Teleport to="body"
@@ -655,6 +676,27 @@ onUnmounted(() => {
 }
 .rs-modal-leave-active {
   transition: opacity 0.18s ease;
+}
+.rs-gallery-batch-hint {
+  margin: 0 1rem 0.9rem;
+  font-size: 0.72rem;
+  line-height: 1.5;
+  color: var(--c-fg-2);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.rs-gallery-ext-link {
+  border: none;
+  background: transparent;
+  color: var(--c-accent);
+  font-size: inherit;
+  font-weight: 600;
+  padding: 0;
+  cursor: pointer;
+  text-decoration: underline;
+  font-family: inherit;
 }
 .rs-modal-enter-from,
 .rs-modal-leave-to {

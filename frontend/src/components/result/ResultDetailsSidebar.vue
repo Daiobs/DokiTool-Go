@@ -345,6 +345,22 @@ const attachmentUrl = (attachment) =>
     ? urlOf(resourceSource(attachment.resource))
     : "";
 
+const attachmentStreamUrl = (attachment) => {
+  if (props.isYouTubeHelperBlocked || isBilibiliDashAudio(attachment)) {
+    return "";
+  }
+  const delivery = attachment?.resource?.delivery;
+  if (!delivery || delivery.kind === "file") return "";
+  const raw =
+    ("sources" in delivery && Array.isArray(delivery.sources)
+      ? urlOf(delivery.sources[0])
+      : "") ||
+    ("segments" in delivery && Array.isArray(delivery.segments)
+      ? urlOf(delivery.segments[0]?.sources?.[0])
+      : "");
+  return /^https?:\/\//i.test(raw) ? raw : "";
+};
+
 const infoColumnEl = ref(null);
 const authorCardEl = ref(null);
 const infoCardEl = ref(null);
@@ -636,6 +652,7 @@ onUnmounted(() => {
         @select-quality="emit('select-quality', $event)"
         @toggle-show-all="emit('toggle-show-all-qualities')"
         @copy-url="emit('copy-url', $event)"
+        @open-extension="emit('open-extension')"
       />
 
       <div v-if="activeTab === 'tags'" class="rs-tab-panel">
@@ -728,6 +745,7 @@ onUnmounted(() => {
               }}
             </p>
             <button
+              v-if="attachment.resource?.delivery?.kind === 'file'"
               @click="emit('download-music', attachment)"
               class="rs-btn rs-btn--primary rs-btn--sm rs-btn--block"
               :disabled="isYouTubeHelperBlocked"
@@ -736,6 +754,25 @@ onUnmounted(() => {
                 locale === "en" ? "Download" : "下载附件"
               }}
             </button>
+            <div v-else class="rs-music-nonfile" data-nonfile-audio-notice>
+              <p class="rs-stat-note">
+                {{
+                  locale === "en"
+                    ? "Segmented/stream audio cannot be saved directly as a single file on Web."
+                    : "该附件为分段流媒体，暂不支持网页端直接单文件下载。"
+                }}
+              </p>
+              <button
+                v-if="attachmentStreamUrl(attachment)"
+                type="button"
+                class="rs-btn rs-btn--ghost rs-btn--sm rs-btn--block"
+                @click="emit('copy-url', attachmentStreamUrl(attachment))"
+              >
+                <AppIcon class="fas fa-copy" />{{
+                  locale === "en" ? "Copy stream URL" : "复制音频流链接"
+                }}
+              </button>
+            </div>
           </template>
         </div>
       </div>
@@ -746,6 +783,7 @@ onUnmounted(() => {
         :base-title="subtitleBaseTitle"
         :locale="locale"
         :disabled="isYouTubeHelperBlocked"
+        @copy-url="emit('copy-url', $event)"
       />
     </div>
   </div>

@@ -26,10 +26,8 @@ import {
   resolveWhitelistedExtensionMuxSpec,
   resolveWhitelistedExtensionSplitMuxSpec,
 } from "../core/media";
-import {
-  LATEST_EXTENSION_VERSION,
-  resolveExecutionPlan,
-} from "../core/capabilityHub";
+import { LATEST_EXTENSION_VERSION } from "../core/extensionRelease";
+import { resolveExecutionPlan } from "../core/media/executionPlanner";
 import type {
   WebExtEnqueuePayload,
   WebExtTaskPhase,
@@ -440,6 +438,7 @@ export function useMediaDownload({
           ]);
         let fellBackToBrowser = false;
         const extYtAccepted = await runExtensionBridgeDownload({
+          snapshot: ctx?.snapshot,
           retryId: downloadId,
           controller,
           filename,
@@ -457,6 +456,8 @@ export function useMediaDownload({
           startStatusKey: "status_ext_bg_saving",
           startStatusText: t("status_ext_bg_saving"),
           selectionKey,
+          autoRefreshUsed: ctx?.autoRefreshUsed,
+          enqueueOptions: ctx?.enqueueOptions,
           onBridgeUnavailable: () => {
             fellBackToBrowser = true;
             return false;
@@ -578,6 +579,7 @@ export function useMediaDownload({
               ]);
             let fellBackToManual = false;
             const extCorsAccepted = await runExtensionBridgeDownload({
+              snapshot: ctx?.snapshot,
               retryId: downloadId,
               controller,
               filename,
@@ -595,6 +597,8 @@ export function useMediaDownload({
               startStatusKey: "status_ext_bg_saving",
               startStatusText: t("status_ext_bg_saving"),
               selectionKey,
+              autoRefreshUsed: ctx?.autoRefreshUsed,
+              enqueueOptions: ctx?.enqueueOptions,
               onBridgeUnavailable: () => {
                 fellBackToManual = true;
                 return false;
@@ -920,6 +924,7 @@ export function useMediaDownload({
             let bridgeUnavailable = false;
             deliveryTasks.delete(deliveryId);
             const extSwFallbackAccepted = await runExtensionBridgeDownload({
+              snapshot: context?.snapshot,
               retryId: downloadId,
               controller,
               filename,
@@ -937,6 +942,8 @@ export function useMediaDownload({
               startStatusKey: "status_ext_sw_fallback",
               startStatusText: t("status_ext_sw_fallback"),
               selectionKey,
+              autoRefreshUsed: context?.autoRefreshUsed,
+              enqueueOptions: context?.enqueueOptions,
               onBridgeUnavailable: () => {
                 bridgeUnavailable = true;
                 return false;
@@ -1770,6 +1777,8 @@ export function useMediaDownload({
       retryId,
       refresh,
       separateOnly: options?.separateOnly,
+      autoRefreshUsed: Boolean(refresh || options?.autoRefreshUsed),
+      enqueueOptions: options,
       enqueueItem,
     });
     if (ytSplitTask !== null) return ytSplitTask;
@@ -1858,6 +1867,81 @@ export function useMediaDownload({
         );
         if (!ownsTask(id, controller)) return false;
         const delivery = target.variant.delivery;
+        if (
+          refresh &&
+          snapshot.hasClientHelper &&
+          !options?.separateOnly &&
+          !snapshot.isAttachment &&
+          item.type === "video" &&
+          target.kind === "file" &&
+          delivery.kind === "file" &&
+          target.variant.metadata?.has_audio === false
+        ) {
+          const { selectYouTubeMuxPair } = await import(
+            "../utils/youtube/muxSelector.js"
+          );
+          const refreshedAttachments =
+            refreshedMedia !== null
+              ? ((refreshedMedia as UnifiedMedia).attachments ?? [])
+              : (videoStore.resultData?.attachments ?? []);
+          const pair = selectYouTubeMuxPair(
+            target.variant,
+            readyItem(item) ? item.variants : [],
+            refreshedAttachments,
+          );
+          if (!pair.ok) {
+            throw new Error(t("err_split_mux_no_audio"));
+          }
+          const mergedFilename = filenameFor(
+            snapshot,
+            pair.outputExtension,
+            target.variant,
+          );
+          const estTotal =
+            target.source.size_bytes && pair.audioSource.size_bytes
+              ? target.source.size_bytes + pair.audioSource.size_bytes
+              : 0;
+          return await runExtensionBridgeDownload({
+            snapshot,
+            retryId: id,
+            controller,
+            filename: mergedFilename,
+            payload: {
+              kind: "youtube_mux",
+              platform: snapshot.platform || "media",
+              title: snapshot.title || item.title || mergedFilename,
+              filename: mergedFilename,
+              youtubeMux: {
+                videoUrl: target.url,
+                audioUrl: sourceUrl(pair.audioSource, apiContext),
+                ...(target.source.size_bytes
+                  ? { videoSize: target.source.size_bytes }
+                  : {}),
+                ...(pair.audioSource.size_bytes
+                  ? { audioSize: pair.audioSource.size_bytes }
+                  : {}),
+                outputContainer: pair.outputContainer,
+              },
+              ...(estTotal > 0 ? { sizeBytes: estTotal } : {}),
+              mimeType:
+                pair.outputContainer === "webm" ? "video/webm" : "video/mp4",
+            },
+            savePathKey: "ext_mux",
+            savePathLabel: formatSavePathLabel("ext_mux", getLocale()),
+            startStatusKey: "status_ext_mux_taken_over",
+            startStatusText: t("status_ext_mux_taken_over"),
+            selectionKey:
+              selected ||
+              JSON.stringify([
+                snapshot.version,
+                item.id,
+                target.variant.id,
+                "ext-yt-mux",
+              ]),
+            autoRefreshUsed: Boolean(refresh || options?.autoRefreshUsed),
+            enqueueOptions: options,
+          });
+        }
         if (
           !options?.separateOnly &&
           !snapshot.isAttachment &&
@@ -2132,7 +2216,6 @@ export function useMediaDownload({
           | import("../downloads/routeProbe").RouteProbeObservation
           | undefined;
         if (
-          !refresh &&
           !snapshot.pinned &&
           target.kind === "file" &&
           delivery.kind === "file" &&
@@ -2323,6 +2406,9 @@ export function useMediaDownload({
             selectionKey: snapshot.selectionKey,
             sources: delivery.kind === "file" ? delivery.sources : [],
             formatMime,
+            snapshot,
+            autoRefreshUsed: Boolean(refresh || options?.autoRefreshUsed),
+            enqueueOptions: options,
           });
           videoStore.updateDownload(id, { url: target.url });
           void downloadFile(target.url, filename, id, controller, startedAt);

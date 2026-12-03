@@ -5,7 +5,7 @@ import { existingWorker, PROTOCOL, rpc, WorkerRequestError, workerSession, type 
 const STORAGE_KEY = "dokitool-downloads-v1";
 const RECOVERY_MS = 60_000;
 type SavedSnapshot = Omit<DownloadSnapshot, "url">;
-interface TaskKey { id: string; token: string; filename: string; savedAt: number; cancelRequested?: boolean; recoveryDeadline?: number; ownerGone?: boolean; last?: SavedSnapshot; result?: SavedSnapshot }
+interface TaskKey { id: string; token: string; filename: string; savedAt: number; workerInstance?: string; cancelRequested?: boolean; recoveryDeadline?: number; ownerGone?: boolean; last?: SavedSnapshot; result?: SavedSnapshot }
 interface TaskRecord {
   key: TaskKey;
   snapshot: DownloadSnapshot;
@@ -46,7 +46,9 @@ function retained(records: TaskKey[]): TaskKey[] {
 function saveTasks(): void {
   const records = [...tasks.values()].map(({ key, snapshot, confirmed, cancelRequested }) => {
     const { url: _url, ...last } = snapshot;
+    const workerInstance = snapshot.workerInstance || key.workerInstance;
     return { id: key.id, token: key.token, filename: snapshot.filename, savedAt: key.savedAt,
+      ...(workerInstance ? { workerInstance } : {}),
       ...(key.recoveryDeadline ? { recoveryDeadline: key.recoveryDeadline } : {}), ...(key.ownerGone ? { ownerGone: true } : {}), ...(cancelRequested ? { cancelRequested: true } : {}),
       ...(confirmed ? (terminal(snapshot) ? { result: last } : { last }) : {}) };
   });
@@ -62,8 +64,9 @@ function record(key: TaskKey): TaskRecord {
     delete key.result;
     key.last = saved;
   }
-  return { key, confirmed: !!saved, uncertain: !!key.recoveryDeadline, cancelRequested: key.cancelRequested === true, observers: new Set(), snapshot: saved ? { ...saved, url: "" } : {
+  return { key, confirmed: !!saved, uncertain: !!key.recoveryDeadline, cancelRequested: key.cancelRequested === true, observers: new Set(), snapshot: saved ? { ...saved, ...(key.workerInstance && !saved.workerInstance ? { workerInstance: key.workerInstance } : {}), url: "" } : {
     id: key.id, transport: "browser_streaming", status: "queued", filename: key.filename,
+    ...(key.workerInstance ? { workerInstance: key.workerInstance } : {}),
     url: "", loaded: 0, total: 0, speed: 0, elapsed: 0, averageSpeed: 0,
   } };
 }
@@ -256,7 +259,9 @@ export async function downloadStreaming(request: DownloadRequest, signal: AbortS
   listen();
   const task = record({ id: request.id, token: crypto.randomUUID().replaceAll("-", ""), filename: request.filename, savedAt: Date.now() });
   task.owner = owner;
+  if (owner.instance) task.key.workerInstance = owner.instance;
   task.snapshot = { ...task.snapshot, url: request.url, workerBuild: owner.build,
+    ...(owner.instance ? { workerInstance: owner.instance } : {}),
     elapsed: Math.max(0, (Date.now() - (request.startedAt || Date.now())) / 1000) };
   tasks.set(request.id, task); saveTasks();
   return new Promise<DownloadSnapshot>((resolve, reject) => {

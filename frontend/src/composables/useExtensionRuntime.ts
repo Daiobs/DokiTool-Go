@@ -4,7 +4,7 @@ import {
   LATEST_EXTENSION_VERSION,
   parseExtensionVersionPayload,
   resolveEffectiveLatestExtensionVersion,
-} from "../core/capabilityHub";
+} from "../core/extensionRelease";
 import type { ExtensionBridgeState } from "../services/extensionBridge";
 
 export const MODAL_VERSION_CHECK_COOLDOWN_MS = 60_000 as const;

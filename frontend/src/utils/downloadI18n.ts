@@ -832,6 +832,31 @@ const KNOWN_EXACT_ERROR_TO_EN: Record<string, string> = {
   "浏览器中止下载请求": "Browser aborted the download request",
   "下载服务未就绪，请重试": "Download service is not ready — please retry.",
   "下载服务版本不兼容": "Download service version is incompatible.",
+  "下载服务版本不兼容，请刷新页面后重试": "Download service version is incompatible — please refresh the page and retry.",
+  "下载服务应答超时，状态未知；请勿重复启动，刷新后检查任务": "Download service timed out with unknown status; please do not restart — refresh and check tasks.",
+  "下载服务查询或注册超时": "Timed out discovering or registering the download service.",
+  "下载服务安装失败": "Download service failed to install.",
+  "下载服务激活超时": "Download service activation timed out.",
+  "下载服务未激活": "Download service is not active.",
+  "下载服务正在更新，请稍后重试": "Download service is updating — please retry shortly.",
+  "当前浏览器不支持流式下载": "Streaming downloads are not supported in this browser.",
+  "下载连接页面加载失败": "Download bridge page failed to load.",
+  "下载连接页面无效": "Download bridge page is invalid.",
+  "下载连接未受下载服务控制": "Download bridge is not controlled by the download service.",
+  "无法确认下载连接的控制关系": "Unable to verify download bridge control.",
+  "下载连接页面加载超时": "Timed out loading the download bridge page.",
+  "下载连接已释放": "Download bridge was released.",
+  "等待下载空位超过 2 分钟，请在其他下载结束后重试": "Waited over 2 minutes for a download slot — please retry after other downloads finish.",
+  "当前排队或进行中的下载过多，请稍后重试": "Too many queued or active downloads — please retry shortly.",
+  "来源超过 45 秒没有返回数据，请重新下载": "Upstream returned no data for over 45 seconds — please download again.",
+  "浏览器未接收下载，请重试或手动打开源链接": "Browser did not accept the download — retry or open the source link manually.",
+  "下载响应无效": "Invalid download response.",
+  "不支持并发分片下载": "Concurrent range downloads are not supported by this source.",
+  "分片校验失败，来源内容可能已变化": "Range validation failed — source content may have changed.",
+  "分片未返回完整内容": "Range response was truncated.",
+  "分片连接空闲超时": "Range stream timed out while idle.",
+  "下载连接空闲超时": "Download stream timed out while idle.",
+  "无法读取媒体内容，请重试": "Unable to read media content — please retry.",
   "下载服务返回了无效交付地址": "Download service returned an invalid delivery URL.",
   "无法确认原下载任务状态": "Unable to confirm previous download status.",
   "无法确认下载结果，请查看浏览器下载列表。": "Unable to confirm download result; please check your browser downloads list.",
@@ -841,6 +866,10 @@ const KNOWN_EXACT_ERROR_TO_EN: Record<string, string> = {
   "没有可用的下载线路": "No available download routes.",
   "资源没有可用来源，请重新解析": "No available media source — please parse again.",
   "该版本需要重封装，当前暂不支持": "This variant requires remuxing, which is not currently supported.",
+  "该版本所需来源已过期": "The source for this variant has expired.",
+  "该版本缺少可用的完整资源": "This variant is missing an available complete resource.",
+  "来源已过期，请刷新此条目": "Source expired — please refresh this item.",
+  "该条目暂无可用来源": "No available source for this item.",
   "自适应 HLS 需要服务端选定完整清单，当前暂不支持": "Adaptive HLS requires a server-selected playlist and is not currently supported.",
   "HLS 清单不可读取，或需要当前不支持的处理能力": "HLS playlist could not be read or requires unsupported processing.",
   "该资源不支持分段交付": "This media resource does not support segmented delivery.",
@@ -922,6 +951,19 @@ export function localizeDownloadError(
   if ((m = raw.match(/^下载不完整：期望\s*(\S+)\s*字节，实际\s*(\d+)\s*字节$/))) {
     const expected = m[1] === "未知" ? "unknown" : m[1];
     return `Incomplete download: expected ${expected} bytes, received ${m[2]} bytes.`;
+  }
+  if ((m = raw.match(/^该版本需要\s+(.+?)，当前暂不支持$/))) {
+    const caps = m[1].split("、").join(", ");
+    return `This variant requires ${caps}, which is not currently supported.`;
+  }
+  if ((m = raw.match(/^待解析，当前暂不可用：(.+)$/))) {
+    return `Pending resolution (currently unavailable): ${m[1]}`;
+  }
+  if ((m = raw.match(/^分片响应异常（HTTP\s*(\d+)）$/))) {
+    return `Range request failed (HTTP ${m[1]}).`;
+  }
+  if ((m = raw.match(/^来源返回异常（HTTP\s*(\d+)）$/))) {
+    return `Upstream returned HTTP ${m[1]}.`;
   }
   if ((m = raw.match(/^浏览器保存中断（([^）]+)）$/))) {
     return `Browser save interrupted (${m[1]}).`;

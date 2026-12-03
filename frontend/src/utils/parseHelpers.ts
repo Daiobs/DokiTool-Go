@@ -13,7 +13,7 @@ import {
   MIN_EXTENSION_YOUTUBE_VERSION,
   resolveClientParseRoute,
   type ClientCapabilityEnvironment,
-} from "../core/capabilityHub";
+} from "../core/extensionRelease";
 import type {
   parseTikTokViaExtension as parseTikTokViaExtensionFn,
   parseYouTubeViaExtension as parseYouTubeViaExtensionFn,

@@ -1210,3 +1210,44 @@ test('Issue #48 [B2-Polish-2]: activated() hands off to non-redundant replacemen
   h.update(state('completed'), replacement);
   assert.equal((await task).status, 'completed');
 });
+
+test('v0.1.4 PR-3: persists ping workerInstance before START so lost START ACK + SW restart truthfully reports ownerGone', async t => {
+  let currentInstance = 'sw-instance-alpha';
+  const queryTasks = [];
+  const h = await harness(t, message => {
+    if (message.action === 'ping') return { ...admissionPing, workerInstance: currentInstance };
+    if (message.action === 'start') return undefined; // simulate dropped START ACK
+    if (message.action === 'query') {
+      queryTasks.push(...(message.tasks || []));
+      return {
+        workerInstance: currentInstance,
+        snapshots: [],
+        unavailable: (message.tasks || [])
+          .filter(item => item.workerInstance && item.workerInstance !== currentInstance)
+          .map(item => ({ id: item.id, ownerGone: true })),
+      };
+    }
+    return undefined;
+  });
+  const observed = [];
+  const task = h.api.downloadStreaming(request, new AbortController().signal, snapshot => observed.push(snapshot));
+  void task.catch(() => {});
+  await flush();
+  // Persisted record BEFORE START ACK completes must already record workerInstance
+  const persisted = JSON.parse(h.storage.get('dokitool-downloads-v1') || '[]');
+  assert.equal(persisted.length, 1);
+  assert.equal(persisted[0].workerInstance, 'sw-instance-alpha');
+
+  // Timeout the START RPC (8000ms) -> enters unknown recovery rather than falling back to Blob
+  h.tick(8000);
+  await flush();
+  assert.equal(observed.at(-1)?.observation, 'unknown');
+
+  // Now simulate SW restart with a new workerInstance -> next query carries saved workerInstance and proves previous owner is gone!
+  currentInstance = 'sw-instance-beta';
+  await h.poll();
+  assert.equal(queryTasks.at(-1)?.workerInstance, 'sw-instance-alpha');
+  const afterRestart = observed.at(-1);
+  assert.equal(afterRestart?.ownerGone, true, 'SW restart after lost START ACK must set ownerGone: true');
+  assert.equal(afterRestart?.observation, 'unknown');
+});

@@ -35,6 +35,8 @@ defineProps({
   selectedCount: { type: Number, default: 0 },
   batchZipAvailable: Boolean,
   batchZipBlockedHint: { type: String, default: "" },
+  preActionDeliveryHint: { type: String, default: "" },
+  preActionOfferExtension: Boolean,
   visibleVideos: { type: Array, default: () => [] },
   currentIndex: { type: Number, default: 0 },
   selectedSet: Object,
@@ -252,6 +254,23 @@ const emit = defineEmits([
         }}</span>
       </button>
     </div>
+    <p
+      v-if="preActionDeliveryHint"
+      class="rs-batch-zip-hint rs-preaction-hint"
+      data-preaction-delivery-hint
+      role="status"
+    >
+      <span>{{ preActionDeliveryHint }}</span>
+      <button
+        v-if="preActionOfferExtension && !isExtensionConnected"
+        type="button"
+        class="rs-preaction-ext-link"
+        data-preaction-install-cta
+        @click="emit('open-extension')"
+      >
+        {{ locale === "en" ? "Install extension" : "安装扩展" }}
+      </button>
+    </p>
     <p
       v-if="isMulti && !batchZipAvailable && batchZipBlockedHint"
       class="rs-batch-zip-hint"
@@ -555,6 +574,24 @@ const emit = defineEmits([
   border-color: var(--c-accent);
   color: var(--c-fg);
   transform: translateY(-1px);
+}
+
+.rs-preaction-hint {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.rs-preaction-ext-link {
+  border: none;
+  background: transparent;
+  color: var(--c-accent);
+  font-size: inherit;
+  font-weight: 600;
+  padding: 0;
+  cursor: pointer;
+  text-decoration: underline;
+  font-family: inherit;
 }
 
 @keyframes rsFadeIn {

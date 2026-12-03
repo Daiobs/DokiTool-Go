@@ -1,0 +1,253 @@
+import {
+  hasClientExtensionCapability,
+  type ClientCapabilityEnvironment,
+} from "../extensionRelease";
+
+/**
+ * Strictly async-only pre-action & runtime execution planner.
+ *
+ * Guarded by `frontend/scripts/check-load-budget.mjs` (`executionPlanner` MUST
+ * stay outside the `index.html` initial static import graph).
+ */
+
+export interface ExecutionPlanInput {
+  /** Delivery kind from unified-v1 contract (`file`, `mux`, `hls`, `segments`, `pair`, etc.) */
+  deliveryKind: string;
+  /** True when the variant is a silent split video (`has_audio === false`) with a compatible audio pair */
+  hasSplitMuxPair?: boolean;
+  /** True when the media requires a client-side session/helper (e.g. `extra.youtube_helper`) */
+  requiresClientSession?: boolean;
+  /** True when the option's routes are covered by the extension's static host whitelist */
+  whitelistedForExtension?: boolean;
+  /** True when upstream requires Referer/Origin header injection or blocks browser fetch */
+  requiresRefererOrBlockedFetch?: boolean;
+  /** True when the unified-v1 source explicitly marks `browser_fetch: "blocked"` (hard Referer/anti-hotlink protection) */
+  browserFetchBlocked?: boolean;
+  /** True when the item carries `item.tbvideo` browser-only download hints */
+  hasTbvideo?: boolean;
+  /** True when upstream CDN blocks cross-origin browser fetch (e.g. CORS-blocked direct URL) */
+  corsBlockedDirect?: boolean;
+  /** True when direct progressive stream is known to benefit from extension 4-way OPFS acceleration */
+  preferExtensionDirectAcceleration?: boolean;
+}
+
+export type ExecutionChannel =
+  | "extension_youtube_mux"
+  | "extension_mux"
+  | "extension_direct"
+  | "web_sw_stream"
+  | "browser_direct"
+  | "external_link"
+  | "blocked";
+
+export type PreActionDeliveryNoticeKind =
+  | "cors_manual_save"
+  | "extension_direct_required"
+  | "extension_mux_required"
+  | "hls_browser_cors_notice";
+
+export interface ExecutionPlan {
+  channel: ExecutionChannel;
+  canDownload: boolean;
+  usesExtension: boolean;
+  requiresUpgradeNotice: boolean;
+  /** True when pure-Web execution cannot stream-save directly due to upstream CORS and must open source / manual save. */
+  manualSaveRequired?: boolean;
+  /** Structured pre-action disclosure hint for Web UI cards (never over-promises runtime-only outcomes). */
+  preActionNotice?: PreActionDeliveryNoticeKind;
+  reason?: string;
+}
+
+/**
+ * Unified execution plan resolver for any media option across all platforms.
+ * Priority: Connected Extension > Web SW Stream > Native Direct / Manual Save.
+ */
+export function resolveExecutionPlan(
+  option: ExecutionPlanInput,
+  env: ClientCapabilityEnvironment,
+): ExecutionPlan {
+  const extDashMux = hasClientExtensionCapability(env, "dash_mux");
+  const extYouTubeMux = hasClientExtensionCapability(env, "youtube_mux");
+  const extDirect = hasClientExtensionCapability(env, "direct_download");
+
+  // 1. Standard `delivery.kind === "mux"` (any platform: Bilibili, Vimeo, Reddit, Tier-2)
+  if (option.deliveryKind === "mux") {
+    if (extDashMux && option.whitelistedForExtension !== false) {
+      return {
+        channel: "extension_mux",
+        canDownload: true,
+        usesExtension: true,
+        requiresUpgradeNotice: false,
+      };
+    }
+    return {
+      channel: "blocked",
+      canDownload: false,
+      usesExtension: false,
+      requiresUpgradeNotice: true,
+      preActionNotice: "extension_mux_required",
+      reason: "extension_mux_required",
+    };
+  }
+
+  // 2. Split silent video + audio pair (e.g. YouTube 4K60/1080p adaptive streams)
+  if (option.hasSplitMuxPair) {
+    if (extYouTubeMux && option.whitelistedForExtension !== false) {
+      return {
+        channel: "extension_youtube_mux",
+        canDownload: true,
+        usesExtension: true,
+        requiresUpgradeNotice: false,
+      };
+    }
+    if (option.requiresClientSession) {
+      return {
+        channel: "blocked",
+        canDownload: false,
+        usesExtension: false,
+        requiresUpgradeNotice: true,
+        reason: "client_mux_required",
+      };
+    }
+  }
+
+  // 3. Client-session-only direct files (e.g. YouTube audio-only / progressive 360p)
+  if (option.requiresClientSession) {
+    if (extDirect && option.whitelistedForExtension !== false) {
+      return {
+        channel: "extension_direct",
+        canDownload: true,
+        usesExtension: true,
+        requiresUpgradeNotice: false,
+      };
+    }
+    return {
+      channel: "blocked",
+      canDownload: false,
+      usesExtension: false,
+      requiresUpgradeNotice: true,
+      reason: "client_session_required",
+    };
+  }
+
+  // 4. Protected, CORS-blocked, tbvideo, slow-CDN, or SW-unavailable whitelisted direct files via connected extension
+  if (
+    option.deliveryKind === "file" &&
+    extDirect &&
+    option.whitelistedForExtension !== false &&
+    (option.browserFetchBlocked ||
+      option.requiresRefererOrBlockedFetch ||
+      option.preferExtensionDirectAcceleration ||
+      option.corsBlockedDirect ||
+      option.hasTbvideo ||
+      env.swMultiRangeAvailable === false)
+  ) {
+    return {
+      channel: "extension_direct",
+      canDownload: true,
+      usesExtension: true,
+      requiresUpgradeNotice: false,
+    };
+  }
+
+  // 4b. Hard referer-protected (`browser_fetch: "blocked"`) direct files cannot be fetched in a Web tab without the extension
+  if (option.deliveryKind === "file" && option.browserFetchBlocked === true) {
+    return {
+      channel: "blocked",
+      canDownload: false,
+      usesExtension: false,
+      requiresUpgradeNotice: true,
+      reason: "extension_direct_required",
+    };
+  }
+
+  // 5. Web Service Worker multi-Range stream vs browser direct / manual save / HLS
+  if (
+    option.deliveryKind === "file" ||
+    option.deliveryKind === "hls" ||
+    option.deliveryKind === "segments" ||
+    option.deliveryKind === "pair"
+  ) {
+    if (option.corsBlockedDirect && !option.hasTbvideo) {
+      return {
+        channel: "browser_direct",
+        canDownload: true,
+        usesExtension: false,
+        requiresUpgradeNotice: option.whitelistedForExtension !== false,
+        manualSaveRequired: true,
+        preActionNotice: "cors_manual_save",
+        reason: "cors_manual_save",
+      };
+    }
+    if (option.deliveryKind === "hls") {
+      return {
+        channel: "browser_direct",
+        canDownload: true,
+        usesExtension: false,
+        requiresUpgradeNotice: false,
+        preActionNotice: "hls_browser_cors_notice",
+        reason: "hls_browser_cors_notice",
+      };
+    }
+    if (env.swMultiRangeAvailable !== false && option.deliveryKind === "file") {
+      return {
+        channel: "web_sw_stream",
+        canDownload: true,
+        usesExtension: false,
+        requiresUpgradeNotice: false,
+      };
+    }
+    return {
+      channel: "browser_direct",
+      canDownload: true,
+      usesExtension: false,
+      requiresUpgradeNotice: false,
+    };
+  }
+
+  return {
+    channel: "external_link",
+    canDownload: false,
+    usesExtension: false,
+    requiresUpgradeNotice: false,
+  };
+}
+
+export function formatPreActionNoticeMessage(
+  notice: PreActionDeliveryNoticeKind | undefined,
+  locale?: string | null,
+  options?: { isExtensionConnected?: boolean; whitelistedForExtension?: boolean },
+): string {
+  if (!notice) return "";
+  const en = locale === "en";
+  if (notice === "cors_manual_save") {
+    if (options?.whitelistedForExtension === false) {
+      return en
+        ? "This CDN blocks direct browser fetch (CORS) — clicking opens or requires manual Save As."
+        : "源站 CDN 限制浏览器跨域直连（CORS），点击后需通过源链接右键另存。";
+    }
+    return en
+      ? "This CDN blocks direct browser fetch (CORS) — Web opens/requires manual Save As; install the Chrome extension for one-click direct saving."
+      : "源站限制浏览器跨域直连（CORS），网页端需打开源链接另存；安装 Chrome 扩展可一键后台保存。";
+  }
+  if (notice === "extension_direct_required") {
+    return en
+      ? "This stream requires Referer protection — install the DokiTool Chrome extension to save directly."
+      : "该媒体受防盗链 Referer 保护，安装 DokiTool Chrome 扩展即可直接保存。";
+  }
+  if (notice === "extension_mux_required") {
+    return en
+      ? "Split audio/video streams require the DokiTool Chrome extension for local lossless muxing."
+      : "音视频分离高画质需通过 DokiTool Chrome 扩展本地无损合流保存。";
+  }
+  if (notice === "hls_browser_cors_notice") {
+    return options?.isExtensionConnected
+      ? en
+          ? "HLS segmented stream — browser tab fetch may be restricted by upstream CORS; you can also open the post in the DokiTool SidePanel or copy the stream URL."
+          : "当前为 HLS 分片流，网页直拉可能受源站 CORS 限制；也可在扩展侧边栏中流式保存或复制流链接。"
+      : en
+          ? "HLS segmented stream — browser fetch may be blocked if the CDN omits CORS headers; install the Chrome extension or copy the stream URL if needed."
+          : "当前为 HLS 分片流，若源站未开放 CORS 网页可能无法直拉；必要时可改用 Chrome 扩展或复制流链接。";
+  }
+  return "";
+}

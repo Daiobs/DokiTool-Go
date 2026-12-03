@@ -23,7 +23,30 @@ const props = withDefaults(
   },
 );
 
+const emit = defineEmits<{
+  (e: "copy-url", url: string): void;
+}>();
+
 const isEn = computed(() => props.locale === "en");
+
+const safeTrackUrl = (track: SubtitleTrackOption): string => {
+  const raw = (track.url || track.routes?.[0] || "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" || parsed.protocol === "http:"
+      ? parsed.href
+      : "";
+  } catch {
+    return "";
+  }
+};
+
+const handleCopyTrackUrl = (track: SubtitleTrackOption) => {
+  const url = safeTrackUrl(track);
+  if (!url) return;
+  emit("copy-url", url);
+};
 
 const formatDownloadError = (err: unknown): string => {
   const rec = err as { code?: string; name?: string } | null;
@@ -227,15 +250,32 @@ const downloadConfigured = controller.downloadConfigured;
             :disabled="disabled || !!busyKey"
             @click="runDownload(track, null, 'srt', `${track.id}:srt`)"
           >SRT</button>
+          <button
+            v-if="safeTrackUrl(track)"
+            type="button"
+            class="rs-sub-mini-btn"
+            data-testid="subtitle-copy-btn"
+            :title="isEn ? 'Copy subtitle track URL' : '复制字幕直链'"
+            @click="handleCopyTrackUrl(track)"
+          >{{ isEn ? "Copy" : "复制" }}</button>
+          <a
+            v-if="safeTrackUrl(track)"
+            class="rs-sub-mini-btn rs-sub-mini-link"
+            data-testid="subtitle-open-link"
+            :href="safeTrackUrl(track)"
+            target="_blank"
+            rel="noopener noreferrer"
+            :title="isEn ? 'Open subtitle URL in new tab' : '在新标签页打开字幕链接'"
+          >{{ isEn ? "Open" : "打开" }}</a>
         </div>
       </li>
     </ul>
 
-    <p class="rs-sub-footnote">
+    <p class="rs-sub-footnote" data-testid="subtitle-cors-notice">
       {{
         isEn
-          ? "Fetched directly in your browser without cookies (5 MiB track cap)."
-          : "字幕正文在浏览器本地无 Cookie 直连拉取并转换（单轨上限 5 MiB）。"
+          ? "Fetched directly in your browser without cookies (5 MiB cap). Some sites block cross-origin browser fetch (CORS) — use Copy or Open on any track as a safe fallback."
+          : "字幕正文在浏览器本地无 Cookie 直连拉取（单轨上限 5 MiB）。部分源站限制跨域直连（CORS），若导出受限可使用每轨右侧「复制 / 打开」作为回退。"
       }}
     </p>
   </div>
@@ -273,8 +313,8 @@ const downloadConfigured = controller.downloadConfigured;
 .dark .rs-sub-badge--auto { color: #fcd34d; }
 .rs-sub-submeta { display: flex; align-items: center; gap: 0.4rem; font-size: 0.65rem; color: var(--c-fg-3); }
 .rs-sub-ext { font-weight: 600; letter-spacing: 0.03em; }
-.rs-sub-actions { display: inline-flex; gap: 0.3rem; flex-shrink: 0; }
-.rs-sub-mini-btn { padding: 0.28rem 0.5rem; font-size: 0.6875rem; font-weight: 600; border-radius: 0.4rem; border: 1px solid var(--c-border); background: var(--c-bg-elevated); color: var(--c-fg-2); cursor: pointer; font-family: inherit; transition: border-color var(--t-fast), color var(--t-fast); }
+.rs-sub-actions { display: inline-flex; flex-wrap: wrap; gap: 0.3rem; flex-shrink: 0; }
+.rs-sub-mini-btn { padding: 0.28rem 0.5rem; font-size: 0.6875rem; font-weight: 600; border-radius: 0.4rem; border: 1px solid var(--c-border); background: var(--c-bg-elevated); color: var(--c-fg-2); cursor: pointer; font-family: inherit; transition: border-color var(--t-fast), color var(--t-fast); text-decoration: none; display: inline-flex; align-items: center; }
 .rs-sub-mini-btn:hover:not(:disabled) { border-color: var(--c-accent); color: var(--c-accent); }
 .rs-sub-mini-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .rs-sub-footnote { margin: 0; font-size: 0.65rem; line-height: 1.45; color: var(--c-fg-3); }

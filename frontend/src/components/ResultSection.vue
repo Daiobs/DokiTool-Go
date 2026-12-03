@@ -10,7 +10,11 @@ import CapabilityUpgradeNotice from "./result/CapabilityUpgradeNotice.vue";
 import {
   LATEST_EXTENSION_VERSION,
   isExtensionVersionOutdated,
-} from "../core/capabilityHub";
+} from "../core/extensionRelease";
+import {
+  formatPreActionNoticeMessage,
+  resolveExecutionPlan,
+} from "../core/media/executionPlanner";
 import { useExtensionRuntime } from "../composables/useExtensionRuntime";
 import {
   deliveryRoutes,
@@ -23,9 +27,11 @@ import {
   evaluateWebZipBatchCapability,
   formatMediaWarnings,
   formatWebZipBlockedMessage,
+  inspectDirectFileExtensionTraits,
   isAudioOnlyVariant,
   isRefererBlockedWebImageUrl,
   isSplitSilentVideoVariant,
+  isTbvideoVideoItem,
   listSubtitleTracks,
   resolveEffectiveDefaultVariant,
   resolveWhitelistedExtensionMuxSpec,
@@ -475,6 +481,158 @@ const batchZipBlockedHint = computed(() => {
     "ui",
   );
 });
+
+const galleryZipDecision = computed(() => {
+  if (imageItems.value.length <= 1) return { eligible: true, canOfferExtensionFallback: false };
+  return evaluateWebZipBatchCapability({
+    entries: imageItems.value.map((item) => ({
+      item,
+      choice: props.selection?.selectionFor?.(item.id) || null,
+    })),
+    allWorkItems: props.resultData?.items || [],
+    selectionFor: (id) => props.selection?.selectionFor?.(id) || null,
+    apiContext: context,
+  });
+});
+const galleryBatchHint = computed(() => {
+  if (imageItems.value.length <= 1) {
+    // Single CORS-blocked image (e.g. Pinterest pin) still benefits from honest pre-action note
+    const single = imageItems.value[0];
+    if (!single || isExtensionConnected.value) return "";
+    const singleTarget = getDownloadTarget(
+      single,
+      props.selection?.selectionFor?.(single.id) || null,
+      context,
+    );
+    if (singleTarget.kind !== "file") return "";
+    const traits = inspectDirectFileExtensionTraits({
+      routes: singleTarget.routes,
+      source: singleTarget.source,
+      context,
+    });
+    if (!traits.corsBlockedDirect) return "";
+    return formatPreActionNoticeMessage("cors_manual_save", props.locale, {
+      isExtensionConnected: false,
+      whitelistedForExtension: traits.whitelistedForExtension,
+    });
+  }
+  if (galleryZipDecision.value.eligible) return "";
+  return formatWebZipBlockedMessage(
+    galleryZipDecision.value.reason,
+    props.locale,
+    isExtensionConnected.value ? "ext_handoff" : "ui",
+  );
+});
+const galleryOfferExtension = computed(() => {
+  if (isExtensionConnected.value) return false;
+  if (imageItems.value.length <= 1) return Boolean(galleryBatchHint.value);
+  return Boolean(
+    !galleryZipDecision.value.eligible &&
+      galleryZipDecision.value.canOfferExtensionFallback,
+  );
+});
+
+const liveZipDecision = computed(() => {
+  if (!liveItems.value.length) return { eligible: true, canOfferExtensionFallback: false };
+  return evaluateWebZipBatchCapability({
+    entries: liveItems.value.map((item) => ({
+      item,
+      choice: props.selection?.selectionFor?.(item.id) || null,
+    })),
+    allWorkItems: props.resultData?.items || [],
+    selectionFor: (id) => props.selection?.selectionFor?.(id) || null,
+    apiContext: context,
+  });
+});
+const liveBatchHint = computed(() => {
+  if (!liveItems.value.length || liveZipDecision.value.eligible) return "";
+  return formatWebZipBlockedMessage(
+    liveZipDecision.value.reason,
+    props.locale,
+    isExtensionConnected.value ? "ext_handoff" : "ui",
+  );
+});
+const liveOfferExtension = computed(() =>
+  Boolean(
+    !isExtensionConnected.value &&
+      liveItems.value.length > 0 &&
+      !liveZipDecision.value.eligible &&
+      liveZipDecision.value.canOfferExtensionFallback,
+  ),
+);
+
+const activeExecutionPlan = computed(() => {
+  if (!hasVideo.value || !currentItem.value || isYouTubeHelperBlocked.value) {
+    return null;
+  }
+  const tVal = target.value;
+  if (!tVal) return null;
+  const env = {
+    extensionConnected: isExtensionConnected.value,
+    extensionVersion: extensionBridgeState.value.version,
+    extensionCapabilities: extensionBridgeState.value.capabilities,
+  };
+  if (tVal.kind === "file") {
+    const traits = inspectDirectFileExtensionTraits({
+      routes: tVal.routes,
+      source: tVal.source,
+      context,
+      item: currentItem.value,
+    });
+    return {
+      plan: resolveExecutionPlan(
+        {
+          deliveryKind: "file",
+          requiresClientSession: Boolean(youtubeHelper.value),
+          whitelistedForExtension: traits.whitelistedForExtension,
+          browserFetchBlocked: traits.browserFetchBlocked,
+          requiresRefererOrBlockedFetch: traits.requiresRefererOrBlockedFetch,
+          corsBlockedDirect: traits.corsBlockedDirect,
+          hasTbvideo: isTbvideoVideoItem(currentItem.value),
+          preferExtensionDirectAcceleration:
+            traits.preferExtensionDirectAcceleration,
+        },
+        env,
+      ),
+      whitelistedForExtension: traits.whitelistedForExtension,
+    };
+  }
+  if (tVal.kind === "hls") {
+    return {
+      plan: resolveExecutionPlan(
+        {
+          deliveryKind: "hls",
+          requiresClientSession: Boolean(youtubeHelper.value),
+        },
+        env,
+      ),
+      whitelistedForExtension: true,
+    };
+  }
+  return null;
+});
+
+const preActionDeliveryHint = computed(() => {
+  const entry = activeExecutionPlan.value;
+  if (!entry?.plan.preActionNotice) return "";
+  // Referer-protected video already displays dedicated CTA/notice via isActiveRefererProtectedVideo
+  if (
+    entry.plan.preActionNotice === "extension_direct_required" &&
+    isActiveRefererProtectedVideo.value
+  ) {
+    return "";
+  }
+  return formatPreActionNoticeMessage(entry.plan.preActionNotice, props.locale, {
+    isExtensionConnected: isExtensionConnected.value,
+    whitelistedForExtension: entry.whitelistedForExtension,
+  });
+});
+const preActionOfferExtension = computed(() =>
+  Boolean(
+    !isExtensionConnected.value &&
+      activeExecutionPlan.value?.plan.requiresUpgradeNotice,
+  ),
+);
 const selectedTotal = computed(() => props.selection?.total.value || 0);
 const isResolving = computed(() =>
   props.resolvingIds?.has(currentItem.value?.id),
@@ -1248,6 +1406,8 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
           :selected-count="selectedCount"
           :batch-zip-available="batchZipAvailable"
           :batch-zip-blocked-hint="batchZipBlockedHint"
+          :pre-action-delivery-hint="preActionDeliveryHint"
+          :pre-action-offer-extension="preActionOfferExtension"
           :visible-videos="visibleVideos"
           :current-index="currentIndex"
           :selected-set="selection.selectedSet.value"
@@ -1284,10 +1444,14 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
           :result-version="resultVersion"
           :suspend-keys="false"
           :safe-image-url="safeImageUrl"
+          :batch-action-hint="galleryBatchHint"
+          :batch-offer-extension="galleryOfferExtension"
+          :is-extension-connected="isExtensionConnected"
           @download-images="emit('download-images')"
           @download-image="emit('download-image', $event)"
           @mark-image-broken="markImageBroken"
           @modal-open-change="onImageModalOpenChange"
+          @open-extension="emit('open-extension')"
         />
 
         <ResultLivePhotoCard
@@ -1297,12 +1461,16 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
           :selection="selection"
           :result-version="resultVersion"
           :safe-image-url="safeImageUrl"
+          :batch-action-hint="liveBatchHint"
+          :batch-offer-extension="liveOfferExtension"
+          :is-extension-connected="isExtensionConnected"
           @select-live-quality="handleSelectLiveQuality"
           @download-live-video="emit('download-live-video', $event)"
           @download-live-cover="emit('download-live-cover', $event)"
           @download-all-live="emit('download-all-live')"
           @download-all-live-covers="emit('download-all-live-covers')"
           @mark-image-broken="markImageBroken"
+          @open-extension="emit('open-extension')"
         />
       </div>
 
