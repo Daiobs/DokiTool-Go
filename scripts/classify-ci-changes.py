@@ -45,6 +45,7 @@ FULL_EXACT_PATHS = frozenset(
         "scripts/classify-ci-changes.py",
         "scripts/check-supply-chain.py",
         "scripts/supply-chain-exceptions.json",
+        "scripts/cdn-host-policy.json",
         "scripts/check-ssot-consistency.py",
     }
 )

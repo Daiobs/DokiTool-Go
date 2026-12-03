@@ -468,6 +468,229 @@ def check_docs_internal_links(root: Path) -> Tuple[Dict[str, int], List[str]]:
     return {"docs_links_checked": links_checked}, violations
 
 
+def _extract_ts_string_array(text: str, const_name: str) -> Optional[List[str]]:
+    m = re.search(
+        rf"const\s+{re.escape(const_name)}\b[^=]*=\s*(?:new\s+Set(?:<[^>]+>)?\(\s*)?\[([\s\S]*?)\]",
+        text,
+    )
+    if not m:
+        return None
+    return re.findall(r'"([^"]+)"', m.group(1))
+
+
+def _extract_platform_cdn_hosts(text: str) -> Tuple[Optional[List[str]], Optional[List[str]]]:
+    m = re.search(r"const\s+PLATFORM_CDN_GROUPS\b[^=]*=\s*\[([\s\S]*?)\]\s*as\s+const;", text)
+    if not m:
+        return None, None
+    body = m.group(1)
+    wildcards: List[str] = []
+    exacts: List[str] = []
+    for arr_match in re.finditer(r"(?:httpsHosts|httpHosts)\s*:\s*\[([\s\S]*?)\]", body):
+        for host in re.findall(r'"([^"]+)"', arr_match.group(1)):
+            h = host.strip().lower()
+            if h.startswith("*."):
+                wildcards.append(h[2:])
+            elif h:
+                exacts.append(h)
+    return sorted(set(wildcards)), sorted(set(exacts))
+
+
+def check_cross_surface_cdn_host_parity(root: Path) -> Tuple[Dict[str, Any], List[str]]:
+    """Verify cross-language CDN/Referer/G6 host-policy parity across Go, TS, MV3 DNR, and Agent."""
+    violations: List[str] = []
+    policy_rel = Path("scripts/cdn-host-policy.json")
+    policy, err = _read_json(root / policy_rel)
+    if err or not isinstance(policy, dict):
+        return {}, [f"[cdn-ssot] {err or 'scripts/cdn-host-policy.json must be a JSON object'}"]
+
+    g6 = policy.get("g6_host_classification")
+    ref_policies = policy.get("referer_policies")
+    vectors = policy.get("parity_vectors")
+    if not isinstance(g6, dict) or not isinstance(ref_policies, dict) or not isinstance(vectors, dict):
+        return {}, [f"[cdn-ssot] {policy_rel.as_posix()} missing g6_host_classification/referer_policies/parity_vectors"]
+
+    pure_suffixes = sorted(set(str(x).strip().lower() for x in (g6.get("pure_media_cdn_suffixes") or []) if str(x).strip()))
+    pure_exact = sorted(set(str(x).strip().lower() for x in (g6.get("pure_media_cdn_exact_hosts") or []) if str(x).strip()))
+    page_capable = sorted(set(str(x).strip().lower() for x in (g6.get("page_capable_redirect_hosts") or []) if str(x).strip()))
+    pure_suffix_set = set(pure_suffixes)
+    pure_exact_set = set(pure_exact)
+    page_capable_set = set(page_capable)
+
+    overlap_suffix = sorted(pure_suffix_set & page_capable_set)
+    overlap_exact = sorted(pure_exact_set & page_capable_set)
+    if overlap_suffix or overlap_exact:
+        violations.append(
+            f"[cdn-ssot] {policy_rel.as_posix()}: pure media CDN set overlaps page_capable_redirect_hosts: "
+            f"suffix={overlap_suffix} exact={overlap_exact}"
+        )
+
+    # 1. Extension hostWhitelist.ts classification completeness
+    wl_rel = Path("frontend/src/extension/hostWhitelist.ts")
+    wl_text = _read_text(root / wl_rel)
+    if wl_text is None:
+        violations.append(f"[cdn-ssot] unable to read {wl_rel.as_posix()}")
+    else:
+        wl_wildcards, wl_exacts = _extract_platform_cdn_hosts(wl_text)
+        if wl_wildcards is None or wl_exacts is None:
+            violations.append(f"[cdn-ssot] {wl_rel.as_posix()}: unable to parse PLATFORM_CDN_GROUPS")
+        else:
+            unclassified_wildcards = sorted(set(wl_wildcards) - pure_suffix_set - page_capable_set)
+            unclassified_exacts = sorted(set(wl_exacts) - pure_exact_set - pure_suffix_set - page_capable_set)
+            if unclassified_wildcards:
+                violations.append(
+                    f"[cdn-ssot] {wl_rel.as_posix()}: unclassified wildcard CDN hosts (classify in {policy_rel.as_posix()}): "
+                    f"{unclassified_wildcards}"
+                )
+            if unclassified_exacts:
+                violations.append(
+                    f"[cdn-ssot] {wl_rel.as_posix()}: unclassified exact CDN hosts (classify in {policy_rel.as_posix()}): "
+                    f"{unclassified_exacts}"
+                )
+            stale_page_hosts = sorted(page_capable_set - set(wl_wildcards) - set(wl_exacts))
+            if stale_page_hosts:
+                violations.append(
+                    f"[cdn-ssot] {policy_rel.as_posix()}: page_capable_redirect_hosts not present in {wl_rel.as_posix()}: "
+                    f"{stale_page_hosts}"
+                )
+
+    # 2. Extension Guardrail G6 taskHistoryStore.ts parity + anti-overblocking guard
+    g6_rel = Path("frontend/src/extension/bg/taskHistoryStore.ts")
+    g6_text = _read_text(root / g6_rel)
+    if g6_text is None:
+        violations.append(f"[cdn-ssot] unable to read {g6_rel.as_posix()}")
+    else:
+        g6_suffixes = _extract_ts_string_array(g6_text, "BLOCKED_CDN_HOST_SUFFIXES")
+        g6_exact = _extract_ts_string_array(g6_text, "BLOCKED_CDN_EXACT_HOSTS")
+        if g6_suffixes is None or g6_exact is None:
+            violations.append(f"[cdn-ssot] {g6_rel.as_posix()}: unable to parse BLOCKED_CDN_HOST_SUFFIXES/EXACT_HOSTS")
+        else:
+            g6_suffix_set = set(s.lower() for s in g6_suffixes)
+            g6_exact_set = set(s.lower() for s in g6_exact)
+            missing_g6 = sorted(pure_suffix_set - g6_suffix_set)
+            extra_g6 = sorted(g6_suffix_set - pure_suffix_set)
+            overblocked_g6 = sorted((g6_suffix_set | g6_exact_set) & page_capable_set)
+            if missing_g6:
+                violations.append(f"[cdn-ssot] {g6_rel.as_posix()}: BLOCKED_CDN_HOST_SUFFIXES missing pure CDN suffixes: {missing_g6}")
+            if extra_g6:
+                violations.append(f"[cdn-ssot] {g6_rel.as_posix()}: BLOCKED_CDN_HOST_SUFFIXES has unclassified entries: {extra_g6}")
+            if overblocked_g6:
+                violations.append(f"[cdn-ssot] {g6_rel.as_posix()}: G6 MUST NOT block page_capable_redirect_hosts: {overblocked_g6}")
+            missing_exact = sorted(pure_exact_set - g6_exact_set)
+            extra_exact = sorted(g6_exact_set - pure_exact_set)
+            if missing_exact or extra_exact:
+                violations.append(
+                    f"[cdn-ssot] {g6_rel.as_posix()}: BLOCKED_CDN_EXACT_HOSTS drift: missing={missing_exact} extra={extra_exact}"
+                )
+
+    # 3. Extension DNR rule parity (dnrRules.ts)
+    dnr_rel = Path("frontend/src/extension/dnrRules.ts")
+    dnr_text = _read_text(root / dnr_rel)
+    if dnr_text is None:
+        violations.append(f"[cdn-ssot] unable to read {dnr_rel.as_posix()}")
+    else:
+        for const_name, pol_key in (
+            ("RULE_1003_WEIBO_DOMAINS", "weibo"),
+            ("RULE_1004_BILIBILI_DOMAINS", "bilibili"),
+            ("RULE_1009_TIKTOK_DOMAINS", "tiktok"),
+        ):
+            actual = _extract_ts_string_array(dnr_text, const_name)
+            expected = list((ref_policies.get(pol_key) or {}).get("dnr_domains") or [])
+            if actual is None or sorted(actual) != sorted(expected):
+                violations.append(
+                    f"[cdn-ssot] {dnr_rel.as_posix()}: {const_name} {actual!r} != SSOT {expected!r}"
+                )
+        for ak_filter in (ref_policies.get("bilibili") or {}).get("akamai_dnr_filters") or []:
+            if f'urlFilter: "{ak_filter}"' not in dnr_text:
+                violations.append(f"[cdn-ssot] {dnr_rel.as_posix()}: missing Bilibili Akamai DNR urlFilter {ak_filter!r}")
+
+    # 4. Shared TS cdnTransportHints.ts parity
+    hints_rel = Path("frontend/src/core/media/cdnTransportHints.ts")
+    hints_text = _read_text(root / hints_rel)
+    if hints_text is None:
+        violations.append(f"[cdn-ssot] unable to read {hints_rel.as_posix()}")
+    else:
+        bili_ts = _extract_ts_string_array(hints_text, "REFERER_PROTECTED_AUDIO_HOST_SUFFIXES")
+        expected_bili_ts = list((ref_policies.get("bilibili") or {}).get("ts_protected_suffixes") or [])
+        if bili_ts is None or sorted(bili_ts) != sorted(expected_bili_ts):
+            violations.append(f"[cdn-ssot] {hints_rel.as_posix()}: REFERER_PROTECTED_AUDIO_HOST_SUFFIXES {bili_ts!r} != {expected_bili_ts!r}")
+        weibo_ts = _extract_ts_string_array(hints_text, "REFERER_BLOCKED_WEB_IMAGE_HOST_SUFFIXES")
+        expected_weibo_ts = list((ref_policies.get("weibo") or {}).get("ts_image_blocked_suffixes") or [])
+        if weibo_ts is None or sorted(weibo_ts) != sorted(expected_weibo_ts):
+            violations.append(f"[cdn-ssot] {hints_rel.as_posix()}: REFERER_BLOCKED_WEB_IMAGE_HOST_SUFFIXES {weibo_ts!r} != {expected_weibo_ts!r}")
+        for required_expr in ('host.startsWith("upos-")', 'host.includes("bili")', 'lowerPath.includes("/upgcxcode/")'):
+            if required_expr not in hints_text:
+                violations.append(f"[cdn-ssot] {hints_rel.as_posix()}: Bilibili Akamai matcher missing {required_expr!r}")
+
+    # 5. Go backend suffix parity (read-only verification of canonical backend rules)
+    go_checks = (
+        (Path("backend/internal/platform/bilibili/adapter.go"), (ref_policies.get("bilibili") or {}).get("go_dash_suffixes") or []),
+        (Path("backend/internal/platform/weibo/public_media.go"), (ref_policies.get("weibo") or {}).get("go_video_suffixes") or []),
+        (Path("backend/internal/platform/tiktok/play302.go"), (ref_policies.get("tiktok") or {}).get("go_media_suffixes") or []),
+    )
+    for go_rel, expected_suffixes in go_checks:
+        go_text = _read_text(root / go_rel)
+        if go_text is None:
+            violations.append(f"[cdn-ssot] unable to read {go_rel.as_posix()}")
+            continue
+        for suffix in expected_suffixes:
+            if f'"{suffix}"' not in go_text:
+                violations.append(f"[cdn-ssot] {go_rel.as_posix()}: missing canonical suffix {suffix!r}")
+
+    # 6. Python dokitool-agent/security.py executable parity vector check
+    sec_rel = Path("tools/dokitool-agent/security.py")
+    sec_path = root / sec_rel
+    vectors_checked = 0
+    if not sec_path.is_file():
+        violations.append(f"[cdn-ssot] unable to read {sec_rel.as_posix()}")
+    else:
+        try:
+            mod_name = f"dokitool_ssot_agent_security_{abs(hash(sec_path.resolve()))}"
+            spec = importlib.util.spec_from_file_location(mod_name, sec_path)
+            if spec is None or spec.loader is None:
+                raise RuntimeError(f"cannot load spec for {sec_path}")
+            sec_mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = sec_mod
+            try:
+                spec.loader.exec_module(sec_mod)
+            finally:
+                sys.modules.pop(mod_name, None)
+        except Exception as exc:
+            violations.append(f"[cdn-ssot] failed importing {sec_rel.as_posix()}: {exc}")
+            sec_mod = None
+        if sec_mod is not None:
+            checks = (
+                ("is_bilibili_media_host", "bilibili", "bilibili_positive", "bilibili_negative"),
+                ("is_weibo_media_host", "weibo", "weibo_positive", "weibo_negative"),
+                ("is_tiktok_media_host", "tiktok", "tiktok_positive", "tiktok_negative"),
+            )
+            build_headers = getattr(sec_mod, "build_media_headers", None)
+            for fn_name, pol_key, pos_key, neg_key in checks:
+                fn = getattr(sec_mod, fn_name, None)
+                if not callable(fn):
+                    violations.append(f"[cdn-ssot] {sec_rel.as_posix()} missing callable {fn_name}")
+                    continue
+                expected_ref = (ref_policies.get(pol_key) or {}).get("referer")
+                for url in vectors.get(pos_key) or []:
+                    vectors_checked += 1
+                    if not fn(url):
+                        violations.append(f"[cdn-ssot] {sec_rel.as_posix()}:{fn_name} rejected positive vector {url!r}")
+                    elif callable(build_headers) and expected_ref and build_headers(url).get("Referer") != expected_ref:
+                        violations.append(
+                            f"[cdn-ssot] {sec_rel.as_posix()}:build_media_headers({url!r}) Referer != {expected_ref!r}"
+                        )
+                for url in vectors.get(neg_key) or []:
+                    vectors_checked += 1
+                    if fn(url):
+                        violations.append(f"[cdn-ssot] {sec_rel.as_posix()}:{fn_name} accepted negative vector {url!r}")
+
+    return {
+        "cdn_pure_suffixes": len(pure_suffixes),
+        "cdn_pure_exact_hosts": len(pure_exact),
+        "cdn_page_capable_hosts": len(page_capable),
+        "cdn_parity_vectors_checked": vectors_checked,
+    }, violations
+
+
 def run_all_checks(root: Path = ROOT) -> Dict[str, Any]:
     root = Path(root)
     summary: Dict[str, Any] = {}
@@ -481,6 +704,7 @@ def run_all_checks(root: Path = ROOT) -> Dict[str, Any]:
         check_platform_catalog_ssot,
         check_public_docs_desensitization,
         check_docs_internal_links,
+        check_cross_surface_cdn_host_parity,
     )
     for fn in check_fns:
         part, errs = fn(root)
