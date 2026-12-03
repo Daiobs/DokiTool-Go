@@ -755,12 +755,17 @@ test("single-parse album batch_zip attaches batchEntries and refreshes strictly 
   assert.match(refreshed.zipEntries[0].routes[0], /v2_1\.jpg$/);
   assert.match(refreshed.zipEntries[1].routes[0], /v2_2\.jpg$/);
 
-  // 2. Fail-closed adversarial cases: contentId drift, missing item, variant change, unwhitelisted host, oversize
+  // 2. Fail-closed adversarial cases: contentId drift, missing content_id, unexpected content_id, missing item, variant change, unwhitelisted host, oversize
   const adversarialCases = [
     {
       name: "content_id mismatch",
       media: makeAlbumMedia({ contentId: "xhs_other_work", version: "v2" }),
       pattern: /作品身份已变化/,
+    },
+    {
+      name: "refreshed content_id missing while original had contentId",
+      media: { ...makeAlbumMedia({ version: "v2" }), content_id: undefined },
+      pattern: /缺少作品身份/,
     },
     {
       name: "missing item 2",
@@ -797,6 +802,27 @@ test("single-parse album batch_zip attaches batchEntries and refreshes strictly 
       `${ac.name} must fail closed`,
     );
   }
+
+  // Original missing contentId + refreshed suddenly introducing content_id must also fail closed
+  const noIdSpec = {
+    ...zipSpec,
+    refreshContext: {
+      ...zipSpec.refreshContext,
+      contentId: undefined,
+    },
+  };
+  const refresherUnexpectedId = specRefresherMod.createSpecRefresher({
+    parseSupportedUrlInternal: async () =>
+      makeAlbumMedia({ contentId: "xhs_unexpected_id", version: "v2" }),
+    resolveLazyItemInternal: async () => {
+      throw new Error("unexpected resolve");
+    },
+    nowFn: () => 1_700_000_000_000,
+  });
+  await assert.rejects(
+    refresherUnexpectedId.refreshSpecFromContext(noIdSpec, BASE_SETTINGS),
+    /作品身份已变化/,
+  );
 });
 
 test("multiPartQueue fails with clean user-facing error (never TypeError) when resolved part yields no downloadable spec", async () => {

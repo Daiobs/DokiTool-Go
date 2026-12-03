@@ -297,6 +297,8 @@ const KNOWN_EXTENSION_ERROR_TO_EN: Readonly<Record<string, string>> = {
     "Archive refresh failed: re-parsed platform does not match the original work.",
   "整包刷新失败：重新解析的作品身份已变化，已中止打包":
     "Archive refresh aborted: re-parsed work identity changed.",
+  "整包刷新失败：重新解析的响应缺少作品身份，已中止打包":
+    "Archive refresh aborted: re-parsed response is missing work identity.",
   "整包刷新失败：原选中的部分条目已不可用或变为延迟解析，请重新解析或改用「存子文件夹」":
     'Archive refresh failed: some selected items are no longer directly available — re-parse or use "Subfolder" mode.',
   "整包刷新失败：原选中的附件条目已消失或格式变化，已中止打包":

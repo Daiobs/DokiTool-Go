@@ -334,12 +334,14 @@ export function createSpecRefresher(deps: SpecRefresherDeps): SpecRefresher {
       if (freshMedia.platform !== ctx.platform) {
         throw new Error("整包刷新失败：重新解析的平台与原作品不一致");
       }
-      if (
-        ctx.contentId &&
-        freshMedia.content_id &&
-        freshMedia.content_id !== ctx.contentId
-      ) {
-        throw new Error("整包刷新失败：重新解析的作品身份已变化，已中止打包");
+      const expectedContentId = ctx.contentId?.trim() || "";
+      const freshContentId = freshMedia.content_id?.trim() || "";
+      if (expectedContentId !== freshContentId) {
+        throw new Error(
+          expectedContentId && !freshContentId
+            ? "整包刷新失败：重新解析的响应缺少作品身份，已中止打包"
+            : "整包刷新失败：重新解析的作品身份已变化，已中止打包",
+        );
       }
 
       const MAX_BATCH_ZIP_REFRESH_BYTES = 500 * 1024 * 1024;
