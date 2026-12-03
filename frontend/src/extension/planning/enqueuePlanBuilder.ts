@@ -486,6 +486,9 @@ export function buildEnqueueItemsForMedia(
         ? {
             parseUrl: parseUrlForItem,
             platform: media.platform,
+            ...(media.content_id?.trim()
+              ? { contentId: media.content_id.trim() }
+              : {}),
             itemId: item.id,
             ...(plan.attachmentId
               ? { attachmentId: plan.attachmentId }
@@ -800,21 +803,84 @@ export function buildEnqueueItemsForMedia(
       ext: "zip",
     });
 
-    const zipEntries: OffscreenZipEntrySpec[] = leaves.map((leaf, idx) => {
+    const zipEntries: OffscreenZipEntrySpec[] = [];
+    const batchEntries: NonNullable<MediaRefreshContext["batchEntries"]> = [];
+    let canRefreshWholeArchive = true;
+    let earliestExpiresAtMs: number | undefined;
+    let sharedParseUrl = "";
+    let sharedRefreshUrl: string | undefined;
+
+    for (let idx = 0; idx < leaves.length; idx++) {
+      const leaf = leaves[idx];
       const entryPath = buildSafeDownloadPath({
         index: leaf.index ?? idx + 1,
         totalCount: Math.max(totalCount, leaves.length),
         stem: leaf.entryStem,
         ext: leaf.ext,
       });
-      return {
+      zipEntries.push({
         entryName: entryPath,
         routes: leaf.routes,
         ...(leaf.mimeType ? { mimeType: leaf.mimeType } : {}),
         ...(leaf.sizeBytes ? { sizeBytes: leaf.sizeBytes } : {}),
         ...(leaf.segments ? { segments: leaf.segments } : {}),
-      };
-    });
+      });
+      const leafCtx = leaf.refreshContext;
+      if (
+        canRefreshWholeArchive &&
+        leafCtx &&
+        !leafCtx.resolveUrl &&
+        (leaf.specKind === "direct_file" || leaf.specKind === "segments") &&
+        (leafCtx.variantId || leafCtx.attachmentId)
+      ) {
+        if (!sharedParseUrl && leafCtx.parseUrl) sharedParseUrl = leafCtx.parseUrl;
+        if (!sharedRefreshUrl && leafCtx.refreshUrl) sharedRefreshUrl = leafCtx.refreshUrl;
+        if (
+          typeof leafCtx.expiresAtMs === "number" &&
+          Number.isFinite(leafCtx.expiresAtMs)
+        ) {
+          earliestExpiresAtMs =
+            earliestExpiresAtMs === undefined
+              ? leafCtx.expiresAtMs
+              : Math.min(earliestExpiresAtMs, leafCtx.expiresAtMs);
+        }
+        batchEntries.push({
+          entryName: entryPath,
+          itemId: leafCtx.itemId,
+          ...(leafCtx.variantId ? { variantId: leafCtx.variantId } : {}),
+          ...(leafCtx.attachmentId ? { attachmentId: leafCtx.attachmentId } : {}),
+          ...(leafCtx.resourceRole ? { resourceRole: leafCtx.resourceRole } : {}),
+          expectedKind: leaf.specKind,
+        });
+      } else {
+        canRefreshWholeArchive = false;
+      }
+    }
+
+    const archiveRefreshContext: MediaRefreshContext | undefined =
+      canRefreshWholeArchive &&
+      batchEntries.length === zipEntries.length &&
+      batchEntries.length > 0 &&
+      (sharedParseUrl || sharedRefreshUrl)
+        ? {
+            parseUrl:
+              sharedParseUrl ||
+              media.source_url?.trim() ||
+              options.sourceUrl?.trim() ||
+              extractParseUrlFromRefreshUrl(sharedRefreshUrl) ||
+              "",
+            platform: media.platform,
+            ...(media.content_id?.trim()
+              ? { contentId: media.content_id.trim() }
+              : {}),
+            itemId: batchEntries[0].itemId,
+            ...(sharedRefreshUrl ? { refreshUrl: sharedRefreshUrl } : {}),
+            ...(earliestExpiresAtMs !== undefined
+              ? { expiresAtMs: earliestExpiresAtMs }
+              : {}),
+            batchEntries,
+          }
+        : undefined;
 
     return [
       {
@@ -822,6 +888,7 @@ export function buildEnqueueItemsForMedia(
         platform: media.platform,
         ...(workFingerprint ? { workFingerprint } : {}),
         ...(media.source_url ? { fallbackUrl: media.source_url } : {}),
+        ...(archiveRefreshContext ? { refreshContext: archiveRefreshContext } : {}),
         spec: {
           kind: "batch_zip",
           apiOrigin,
@@ -833,6 +900,7 @@ export function buildEnqueueItemsForMedia(
             ? { extraAllowedOrigins }
             : {}),
           zipEntries,
+          ...(archiveRefreshContext ? { refreshContext: archiveRefreshContext } : {}),
         },
       },
     ];

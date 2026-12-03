@@ -600,7 +600,7 @@ export async function fetchYouTubeTrackToOpfs(
               httpStatus: resp.status,
             },
           );
-          if (attempt === maxRetries) throw lastErr;
+          if (expired || attempt === maxRetries) throw lastErr;
           continue;
         }
 
@@ -680,6 +680,7 @@ export async function fetchYouTubeTrackToOpfs(
             (err.code === "INVALID_MEDIA_URL" ||
               err.code === "DISALLOWED_REDIRECT" ||
               err.code === "UNWHITELISTED_CDN" ||
+              err.code === "MEDIA_URL_EXPIRED" ||
               err.code === "MUX_INVALID_CONTENT_TYPE" ||
               err.code === "MUX_CONTENT_RANGE_MISMATCH"))
         ) {

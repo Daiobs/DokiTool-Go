@@ -182,6 +182,7 @@ export function buildRefreshContextForOption(params: {
   return {
     parseUrl,
     platform: media.platform,
+    ...(media.content_id?.trim() ? { contentId: media.content_id.trim() } : {}),
     itemId: item.id,
     ...(option.kind === "attachment" && option.attachment?.id
       ? { attachmentId: option.attachment.id }
@@ -234,6 +235,7 @@ export function buildRefreshContextForResource(params: {
   return {
     parseUrl,
     platform: media.platform,
+    ...(media.content_id?.trim() ? { contentId: media.content_id.trim() } : {}),
     itemId: item.id,
     ...(variantId ? { variantId } : {}),
     ...(resourceRole ? { resourceRole } : {}),
@@ -926,6 +928,11 @@ export function buildChecklistZipEnqueueItem(params: {
 
   let knownBytes = 0;
   const zipEntries: OffscreenZipEntrySpec[] = [];
+  const batchEntries: NonNullable<MediaRefreshContext["batchEntries"]> = [];
+  let canRefreshWholeArchive = true;
+  let earliestExpiresAtMs: number | undefined;
+  let sharedParseUrl = "";
+  let sharedRefreshUrl: string | undefined;
 
   for (const sub of subfolderItems) {
     if (sub.spec.kind === "youtube_mux") {
@@ -992,6 +999,37 @@ export function buildChecklistZipEnqueueItem(params: {
       ...(size > 0 ? { sizeBytes: size } : {}),
       ...(sub.spec.segments ? { segments: sub.spec.segments } : {}),
     });
+
+    const leafCtx = sub.spec.refreshContext;
+    if (
+      canRefreshWholeArchive &&
+      leafCtx &&
+      !leafCtx.resolveUrl &&
+      (sub.spec.kind === "direct_file" || sub.spec.kind === "segments") &&
+      (leafCtx.variantId || leafCtx.attachmentId)
+    ) {
+      if (!sharedParseUrl && leafCtx.parseUrl) sharedParseUrl = leafCtx.parseUrl;
+      if (!sharedRefreshUrl && leafCtx.refreshUrl) sharedRefreshUrl = leafCtx.refreshUrl;
+      if (
+        typeof leafCtx.expiresAtMs === "number" &&
+        Number.isFinite(leafCtx.expiresAtMs)
+      ) {
+        earliestExpiresAtMs =
+          earliestExpiresAtMs === undefined
+            ? leafCtx.expiresAtMs
+            : Math.min(earliestExpiresAtMs, leafCtx.expiresAtMs);
+      }
+      batchEntries.push({
+        entryName,
+        itemId: leafCtx.itemId,
+        ...(leafCtx.variantId ? { variantId: leafCtx.variantId } : {}),
+        ...(leafCtx.attachmentId ? { attachmentId: leafCtx.attachmentId } : {}),
+        ...(leafCtx.resourceRole ? { resourceRole: leafCtx.resourceRole } : {}),
+        expectedKind: sub.spec.kind,
+      });
+    } else {
+      canRefreshWholeArchive = false;
+    }
   }
 
   const workTitle = resolveWorkBaseTitle(media);
@@ -1001,6 +1039,30 @@ export function buildChecklistZipEnqueueItem(params: {
     ext: "zip",
   });
 
+  const archiveRefreshContext: MediaRefreshContext | undefined =
+    canRefreshWholeArchive &&
+    batchEntries.length === zipEntries.length &&
+    batchEntries.length > 0 &&
+    (sharedParseUrl || sharedRefreshUrl)
+      ? {
+          parseUrl:
+            sharedParseUrl ||
+            media.source_url?.trim() ||
+            extractParseUrlFromRefreshUrl(sharedRefreshUrl) ||
+            "",
+          platform: media.platform,
+          ...(media.content_id?.trim()
+            ? { contentId: media.content_id.trim() }
+            : {}),
+          itemId: batchEntries[0].itemId,
+          ...(sharedRefreshUrl ? { refreshUrl: sharedRefreshUrl } : {}),
+          ...(earliestExpiresAtMs !== undefined
+            ? { expiresAtMs: earliestExpiresAtMs }
+            : {}),
+          batchEntries,
+        }
+      : undefined;
+
   return {
     ok: true,
     item: {
@@ -1008,6 +1070,7 @@ export function buildChecklistZipEnqueueItem(params: {
       platform: media.platform,
       ...(workFingerprint ? { workFingerprint } : {}),
       fallbackUrl: media.source_url,
+      ...(archiveRefreshContext ? { refreshContext: archiveRefreshContext } : {}),
       spec: {
         kind: "batch_zip",
         apiOrigin,
@@ -1017,6 +1080,7 @@ export function buildChecklistZipEnqueueItem(params: {
         ...(knownBytes > 0 ? { sizeBytes: knownBytes } : {}),
         ...(extraAllowedOrigins ? { extraAllowedOrigins } : {}),
         zipEntries,
+        ...(archiveRefreshContext ? { refreshContext: archiveRefreshContext } : {}),
       },
     },
   };

@@ -642,26 +642,38 @@ async function handlePendingIntent(intent: PendingPanelIntent | null) {
 }
 
 let snapshotConfirmedEmptyIntent = false;
-let localeUpdateSeq = 0;
-let inFlightLocaleSeq: number | null = null;
-let queuedLocaleTarget: ExtensionLocaleMode | null = null;
-let lastCommittedLocale: ExtensionLocaleMode = settings.value.locale;
-let lastCommittedLocaleSeq = 0;
+type HeaderToggleKey = "locale" | "theme" | "autoFollowTab";
+let headerSettingsResetEpoch = 0;
+let headerSettingsFlushing = false;
+const inFlightHeaderKeys = new Set<HeaderToggleKey>();
+const queuedHeaderPatches: Partial<Pick<ExtensionSettings, HeaderToggleKey>> = {};
+const lastCommittedHeader: Pick<ExtensionSettings, HeaderToggleKey> = {
+  locale: settings.value.locale,
+  theme: settings.value.theme,
+  autoFollowTab: settings.value.autoFollowTab,
+};
+
+function isHeaderKeyPending(key: HeaderToggleKey): boolean {
+  return inFlightHeaderKeys.has(key) || queuedHeaderPatches[key] !== undefined;
+}
 
 function applySnapshot(snapshot: ExtensionStateSnapshot) {
   const prevToken = settings.value.bearerToken.trim();
   const prevUrl = settings.value.apiBaseUrl.trim();
-  lastCommittedLocale = snapshot.settings.locale;
-  if (inFlightLocaleSeq !== null) {
-    settings.value = {
-      ...snapshot.settings,
-      locale: settings.value.locale,
-    };
-  } else {
-    settings.value = { ...snapshot.settings };
-    applyExtensionLocale(snapshot.settings.locale);
-  }
-  applyExtensionTheme(snapshot.settings.theme);
+  lastCommittedHeader.locale = snapshot.settings.locale;
+  lastCommittedHeader.theme = snapshot.settings.theme;
+  lastCommittedHeader.autoFollowTab = snapshot.settings.autoFollowTab;
+  const mergedSettings: ExtensionSettings = {
+    ...snapshot.settings,
+    ...(isHeaderKeyPending("locale") ? { locale: settings.value.locale } : {}),
+    ...(isHeaderKeyPending("theme") ? { theme: settings.value.theme } : {}),
+    ...(isHeaderKeyPending("autoFollowTab")
+      ? { autoFollowTab: settings.value.autoFollowTab }
+      : {}),
+  };
+  settings.value = mergedSettings;
+  applyExtensionLocale(mergedSettings.locale);
+  applyExtensionTheme(mergedSettings.theme);
   tasks.value = [...snapshot.tasks];
   savedWorkFingerprints.value = [...snapshot.savedWorkFingerprints];
   if (snapshot.connection !== undefined) {
@@ -717,134 +729,169 @@ function handleBackgroundBroadcast(msg: BackgroundToSidePanelBroadcast) {
 // Header / Settings / Lazy Resolve / Download Task Handlers
 // ============================================================================
 
+function headerToggleErrorFallback(keys: HeaderToggleKey[]): string {
+  if (keys.length === 1) {
+    if (keys[0] === "autoFollowTab") {
+      return isEn.value
+        ? "Failed to update tab auto-follow"
+        : "更新自动跟随开关失败";
+    }
+    if (keys[0] === "theme") {
+      return isEn.value ? "Failed to switch theme" : "切换主题失败";
+    }
+    return isEn.value ? "Failed to switch language" : "切换语言失败";
+  }
+  return isEn.value ? "Failed to update settings" : "更新设置失败";
+}
+
+async function flushHeaderSettingsQueue() {
+  if (headerSettingsFlushing) return;
+  headerSettingsFlushing = true;
+  try {
+    while (true) {
+      const patchKeys = (
+        Object.keys(queuedHeaderPatches) as HeaderToggleKey[]
+      ).filter((k) => queuedHeaderPatches[k] !== undefined);
+      if (patchKeys.length === 0) return;
+
+      const batchPatch: Partial<Pick<ExtensionSettings, HeaderToggleKey>> = {};
+      inFlightHeaderKeys.clear();
+      for (const key of patchKeys) {
+        (batchPatch as Record<string, unknown>)[key] = queuedHeaderPatches[key];
+        delete queuedHeaderPatches[key];
+        inFlightHeaderKeys.add(key);
+      }
+      const batchEpoch = headerSettingsResetEpoch;
+
+      const rpc = await sendSidePanelRequest({
+        type: "UPDATE_SETTINGS",
+        patch: batchPatch,
+      });
+
+      // Superseded by a Settings drawer save: abort silently without touching UI
+      if (batchEpoch !== headerSettingsResetEpoch) {
+        return;
+      }
+
+      inFlightHeaderKeys.clear();
+      const hasMoreQueued = (
+        Object.keys(queuedHeaderPatches) as HeaderToggleKey[]
+      ).some((k) => queuedHeaderPatches[k] !== undefined);
+
+      if (rpc.ok) {
+        for (const key of patchKeys) {
+          (lastCommittedHeader as Record<string, unknown>)[key] =
+            rpc.data.settings[key];
+        }
+        const merged: ExtensionSettings = {
+          ...rpc.data.settings,
+          ...(queuedHeaderPatches.locale !== undefined
+            ? { locale: settings.value.locale }
+            : {}),
+          ...(queuedHeaderPatches.theme !== undefined
+            ? { theme: settings.value.theme }
+            : {}),
+          ...(queuedHeaderPatches.autoFollowTab !== undefined
+            ? { autoFollowTab: settings.value.autoFollowTab }
+            : {}),
+        };
+        settings.value = merged;
+        applyExtensionLocale(merged.locale);
+        applyExtensionTheme(merged.theme);
+        if (
+          patchKeys.includes("autoFollowTab") &&
+          queuedHeaderPatches.autoFollowTab === undefined
+        ) {
+          if (merged.autoFollowTab) {
+            evaluateTabSync(tabSync.value);
+          } else {
+            pendingTabSyncOffer.value = null;
+          }
+        }
+      } else {
+        const rolledBack: ExtensionSettings = { ...settings.value };
+        const failedKeys: HeaderToggleKey[] = [];
+        for (const key of patchKeys) {
+          if (queuedHeaderPatches[key] === undefined) {
+            if (key === "locale") {
+              rolledBack.locale = lastCommittedHeader.locale;
+            } else if (key === "theme") {
+              rolledBack.theme = lastCommittedHeader.theme;
+            } else {
+              rolledBack.autoFollowTab = lastCommittedHeader.autoFollowTab;
+            }
+            failedKeys.push(key);
+          }
+        }
+        if (failedKeys.length > 0) {
+          settings.value = rolledBack;
+          if (failedKeys.includes("locale")) {
+            applyExtensionLocale(rolledBack.locale);
+          }
+          if (failedKeys.includes("theme")) {
+            applyExtensionTheme(rolledBack.theme);
+          }
+          showToast(
+            localizeExtensionError(rpc.error, effectiveLocale.value) ||
+              headerToggleErrorFallback(failedKeys),
+            "error",
+          );
+        }
+      }
+
+      if (!hasMoreQueued) return;
+    }
+  } finally {
+    inFlightHeaderKeys.clear();
+    headerSettingsFlushing = false;
+  }
+}
+
+async function enqueueHeaderSettingToggle<K extends HeaderToggleKey>(
+  key: K,
+  nextValue: ExtensionSettings[K],
+) {
+  if (!isHeaderKeyPending(key)) {
+    (lastCommittedHeader as Record<string, unknown>)[key] = settings.value[key];
+  }
+  settings.value = { ...settings.value, [key]: nextValue };
+  if (key === "locale") {
+    previewLocale.value = null;
+    applyExtensionLocale(nextValue as ExtensionLocaleMode);
+  } else if (key === "theme") {
+    applyExtensionTheme(nextValue as ExtensionSettings["theme"]);
+  }
+  (queuedHeaderPatches as Record<string, unknown>)[key] = nextValue;
+  await flushHeaderSettingsQueue();
+}
+
 async function handleToggleAutoFollowHeader() {
   const nextVal = !settings.value.autoFollowTab;
-  settings.value = { ...settings.value, autoFollowTab: nextVal };
-  const rpc = await sendSidePanelRequest({
-    type: "UPDATE_SETTINGS",
-    patch: { autoFollowTab: nextVal },
-  });
-  if (rpc.ok) {
-    settings.value = { ...rpc.data.settings };
-    if (settings.value.autoFollowTab) {
-      evaluateTabSync(tabSync.value);
-    } else {
-      pendingTabSyncOffer.value = null;
-    }
-  } else {
-    settings.value = { ...settings.value, autoFollowTab: !nextVal };
-    showToast(
-      localizeExtensionError(rpc.error, effectiveLocale.value) ||
-        (isEn.value
-          ? "Failed to update tab auto-follow"
-          : "更新自动跟随开关失败"),
-      "error",
-    );
-  }
+  await enqueueHeaderSettingToggle("autoFollowTab", nextVal);
 }
 
 async function handleCycleThemeHeader() {
-  const prevTheme = settings.value.theme;
-  const nextTheme = getNextExtensionTheme(prevTheme);
-  settings.value = { ...settings.value, theme: nextTheme };
-  applyExtensionTheme(nextTheme);
-  const rpc = await sendSidePanelRequest({
-    type: "UPDATE_SETTINGS",
-    patch: { theme: nextTheme },
-  });
-  if (rpc.ok) {
-    settings.value = { ...rpc.data.settings };
-    applyExtensionTheme(rpc.data.settings.theme);
-  } else {
-    settings.value = { ...settings.value, theme: prevTheme };
-    applyExtensionTheme(prevTheme);
-    showToast(
-      localizeExtensionError(rpc.error, effectiveLocale.value) ||
-        (isEn.value ? "Failed to switch theme" : "切换主题失败"),
-      "error",
-    );
-  }
-}
-
-async function flushLocaleToggleQueue(
-  initialTarget: ExtensionLocaleMode,
-  initialSeq: number,
-) {
-  let targetLocale = initialTarget;
-  let targetSeq = initialSeq;
-  while (true) {
-    const rpc = await sendSidePanelRequest({
-      type: "UPDATE_SETTINGS",
-      patch: { locale: targetLocale },
-    });
-    if (rpc.ok && targetSeq >= lastCommittedLocaleSeq) {
-      lastCommittedLocaleSeq = targetSeq;
-      lastCommittedLocale = rpc.data.settings.locale;
-    }
-
-    // Superseded by a Settings drawer save: abort silently without touching UI
-    if (inFlightLocaleSeq === null) {
-      return;
-    }
-
-    // Another rapid click arrived while this RPC was in flight: coalesce and send latest
-    if (queuedLocaleTarget !== null) {
-      targetLocale = queuedLocaleTarget;
-      targetSeq = localeUpdateSeq;
-      queuedLocaleTarget = null;
-      continue;
-    }
-
-    // Superseded by an out-of-band update
-    if (targetSeq !== localeUpdateSeq) {
-      return;
-    }
-
-    inFlightLocaleSeq = null;
-    if (rpc.ok) {
-      settings.value = { ...rpc.data.settings };
-      applyExtensionLocale(rpc.data.settings.locale);
-    } else {
-      settings.value = { ...settings.value, locale: lastCommittedLocale };
-      applyExtensionLocale(lastCommittedLocale);
-      showToast(
-        localizeExtensionError(rpc.error, effectiveLocale.value) ||
-          (isEn.value ? "Failed to switch language" : "切换语言失败"),
-        "error",
-      );
-    }
-    return;
-  }
+  const nextTheme = getNextExtensionTheme(settings.value.theme);
+  await enqueueHeaderSettingToggle("theme", nextTheme);
 }
 
 async function handleToggleLocaleHeader() {
   const nextLocale: ExtensionLocaleMode =
     effectiveLocale.value === "en" ? "zh-CN" : "en";
-  const mySeq = ++localeUpdateSeq;
-  previewLocale.value = null;
-  if (inFlightLocaleSeq === null) {
-    lastCommittedLocale = settings.value.locale;
-  }
-  settings.value = { ...settings.value, locale: nextLocale };
-  applyExtensionLocale(nextLocale);
-
-  if (inFlightLocaleSeq !== null) {
-    queuedLocaleTarget = nextLocale;
-    return;
-  }
-
-  inFlightLocaleSeq = mySeq;
-  await flushLocaleToggleQueue(nextLocale, mySeq);
+  await enqueueHeaderSettingToggle("locale", nextLocale);
 }
 
 function handleSettingsSaved(nextSettings: ExtensionSettings) {
   const prevToken = settings.value.bearerToken.trim();
   const prevUrl = settings.value.apiBaseUrl.trim();
-  localeUpdateSeq += 1;
-  inFlightLocaleSeq = null;
-  queuedLocaleTarget = null;
-  lastCommittedLocaleSeq = localeUpdateSeq;
-  lastCommittedLocale = nextSettings.locale;
+  headerSettingsResetEpoch += 1;
+  inFlightHeaderKeys.clear();
+  delete queuedHeaderPatches.locale;
+  delete queuedHeaderPatches.theme;
+  delete queuedHeaderPatches.autoFollowTab;
+  lastCommittedHeader.locale = nextSettings.locale;
+  lastCommittedHeader.theme = nextSettings.theme;
+  lastCommittedHeader.autoFollowTab = nextSettings.autoFollowTab;
   previewLocale.value = null;
   settings.value = { ...nextSettings };
   applyExtensionTheme(nextSettings.theme);

@@ -26,15 +26,27 @@ import {
   validateApiBaseUrl,
 } from "../hostWhitelist";
 import type {
+  BatchZipRefreshEntry,
   ExtensionDownloadTask,
   ExtensionSettings,
   MatchedPlatformUrl,
   MediaRefreshContext,
   OffscreenDownloadSpec,
+  OffscreenZipEntrySpec,
 } from "../protocol";
 import { extractParseUrlFromRefreshUrl } from "../targetSpecBuilder";
 import { buildExtensionTargetContext } from "../uiTargetHelpers";
 import { matchActiveParseUrl } from "../urlMatcher";
+
+const isBilibiliAudioAttachmentScopedToItem = (
+  attIdRaw: unknown,
+  itemId: string,
+): boolean => {
+  const attId = typeof attIdRaw === "string" ? attIdRaw.trim() : "";
+  if (!attId.startsWith("bilibili-audio-")) return false;
+  const suffix = attId.slice("bilibili-audio-".length);
+  return Boolean(suffix && (suffix === itemId || itemId.endsWith(`-${suffix}`)));
+};
 
 export function isSpecExpiredForDispatch(
   spec: OffscreenDownloadSpec,
@@ -265,14 +277,282 @@ export function createSpecRefresher(deps: SpecRefresherDeps): SpecRefresher {
     let freshMedia: UnifiedMedia;
     const parseCandidate =
       ctx.parseUrl?.trim() || extractParseUrlFromRefreshUrl(ctx.refreshUrl);
-    if (ctx.resolveUrl && ctx.resolveUrl.startsWith("/api/resolve?")) {
-      freshMedia = await resolveLazyItemInternal(ctx.resolveUrl, settings, signal);
-    } else if (parseCandidate) {
-      const matched = matchActiveParseUrl(parseCandidate);
-      if (!matched) {
+    const matchedParseCandidate = parseCandidate
+      ? matchActiveParseUrl(parseCandidate)
+      : null;
+    const preferClientAssistedParse =
+      matchedParseCandidate !== null &&
+      (ctx.platform === "youtube" ||
+        ctx.platform === "tiktok" ||
+        matchedParseCandidate.platform === "youtube" ||
+        matchedParseCandidate.platform === "tiktok");
+
+    const stripTransportFields = (
+      base: OffscreenDownloadSpec,
+    ): Omit<
+      OffscreenDownloadSpec,
+      "segments" | "youtubeMux" | "dashMux" | "zipEntries" | "sizeBytes"
+    > => {
+      const {
+        segments: _s,
+        youtubeMux: _y,
+        dashMux: _d,
+        zipEntries: _z,
+        sizeBytes: _sz,
+        ...rest
+      } = base;
+      return rest;
+    };
+
+    const basePreserved = stripTransportFields(originalSpec);
+
+    // 0) Controlled single-parse album `batch_zip` refresh (Decision #2:
+    //    only when all entries came from one `/api/parse` with explicit identity
+    //    descriptors; fail closed on any missing/changed/oversized entry).
+    if (originalSpec.kind === "batch_zip") {
+      const batchEntries: BatchZipRefreshEntry[] = Array.isArray(ctx.batchEntries)
+        ? ctx.batchEntries
+        : [];
+      const expectedCount = originalSpec.zipEntries?.length ?? 0;
+      if (
+        !batchEntries.length ||
+        batchEntries.length !== expectedCount ||
+        Boolean(ctx.resolveUrl)
+      ) {
+        throw new Error(
+          "当前压缩包不支持自动整包刷新，请重新解析或改用「存子文件夹」下载",
+        );
+      }
+      if (!matchedParseCandidate) {
         throw new Error("刷新链接无效或不受允许");
       }
-      freshMedia = await parseSupportedUrlInternal(matched, settings, signal);
+      freshMedia = await parseSupportedUrlInternal(
+        matchedParseCandidate,
+        settings,
+        signal,
+      );
+      if (freshMedia.platform !== ctx.platform) {
+        throw new Error("整包刷新失败：重新解析的平台与原作品不一致");
+      }
+      if (
+        ctx.contentId &&
+        freshMedia.content_id &&
+        freshMedia.content_id !== ctx.contentId
+      ) {
+        throw new Error("整包刷新失败：重新解析的作品身份已变化，已中止打包");
+      }
+
+      const MAX_BATCH_ZIP_REFRESH_BYTES = 500 * 1024 * 1024;
+      const extraOrigins = Array.isArray(originalSpec.extraAllowedOrigins)
+        ? originalSpec.extraAllowedOrigins
+        : undefined;
+      const isAllowed = (url: string): boolean =>
+        isWhitelistedMediaUrl(url, extraOrigins).allowed;
+      const rebuiltZipEntries: OffscreenZipEntrySpec[] = [];
+      let knownTotalBytes = 0;
+      let earliestExpiresAtMs: number | undefined;
+      const recordExpiry = (candidate?: number) => {
+        if (typeof candidate === "number" && Number.isFinite(candidate)) {
+          earliestExpiresAtMs =
+            earliestExpiresAtMs === undefined
+              ? candidate
+              : Math.min(earliestExpiresAtMs, candidate);
+        }
+      };
+
+      for (const entry of batchEntries) {
+        const freshItem = freshMedia.items.find((it) => it.id === entry.itemId);
+        if (!freshItem || !readyItem(freshItem)) {
+          throw new Error(
+            "整包刷新失败：原选中的部分条目已不可用或变为延迟解析，请重新解析或改用「存子文件夹」",
+          );
+        }
+        let nextRoutes: string[] = [];
+        let nextSegments: OffscreenZipEntrySpec["segments"] | undefined;
+        let nextSizeBytes: number | undefined;
+        let nextMimeType: string | undefined;
+
+        if (entry.attachmentId) {
+          const att = freshMedia.attachments?.find(
+            (a) =>
+              a &&
+              (a.id === entry.attachmentId ||
+                (entry.attachmentId!.startsWith("bilibili-audio-") &&
+                  isBilibiliAudioAttachmentScopedToItem(a.id, freshItem.id))) &&
+              a.resource?.delivery?.kind === "file",
+          );
+          if (!att || att.resource.delivery.kind !== "file") {
+            throw new Error(
+              "整包刷新失败：原选中的附件条目已消失或格式变化，已中止打包",
+            );
+          }
+          const avail = availableSources(att.resource.delivery.sources, now);
+          nextRoutes = deliveryRoutes(avail, targetCtx);
+          nextSizeBytes = avail[0]?.size_bytes;
+          nextMimeType = att.resource.metadata?.mime_type;
+          recordExpiry(computeEarliestExpiresAtMs(avail));
+        } else {
+          const freshVariant = entry.variantId
+            ? freshItem.variants.find(
+                (v): v is ReadyVariant =>
+                  readyVariant(v) && v.id === entry.variantId,
+              )
+            : undefined;
+          if (!freshVariant) {
+            throw new Error(
+              "整包刷新失败：原选中的画质/条目版本已变化，已中止打包",
+            );
+          }
+          if (freshVariant.delivery.kind === "pair") {
+            const matchedRes =
+              entry.resourceRole === "image"
+                ? freshVariant.delivery.resources.find((r) => r.role === "image")
+                : entry.resourceRole === "motion" ||
+                    entry.resourceRole === "video"
+                  ? freshVariant.delivery.resources.find(
+                      (r) => r.role === "motion" || r.role === "video",
+                    )
+                  : undefined;
+            if (!matchedRes) {
+              throw new Error(
+                "整包刷新失败：实况媒体资源身份不匹配，已中止打包",
+              );
+            }
+            if (
+              entry.expectedKind === "direct_file" &&
+              matchedRes.delivery.kind === "file"
+            ) {
+              const avail = availableSources(matchedRes.delivery.sources, now);
+              nextRoutes = deliveryRoutes(avail, targetCtx);
+              nextSizeBytes = avail[0]?.size_bytes;
+              nextMimeType = matchedRes.metadata?.mime_type;
+              recordExpiry(computeEarliestExpiresAtMs(avail));
+            } else {
+              throw new Error(
+                "整包刷新失败：实况条目传输方式已变化，请改用「存子文件夹」",
+              );
+            }
+          } else if (
+            entry.expectedKind === "direct_file" &&
+            freshVariant.delivery.kind === "file"
+          ) {
+            const avail = availableSources(freshVariant.delivery.sources, now);
+            nextRoutes = deliveryRoutes(avail, targetCtx);
+            nextSizeBytes = avail[0]?.size_bytes;
+            nextMimeType = freshVariant.metadata?.mime_type;
+            recordExpiry(computeEarliestExpiresAtMs(avail));
+          } else if (
+            entry.expectedKind === "segments" &&
+            freshVariant.delivery.kind === "segments"
+          ) {
+            const rebuilt = buildEnqueueItemsForMedia(freshMedia, {
+              apiOrigin,
+              itemIds: [freshItem.id],
+              variantSelections: {
+                [freshItem.id]: { variant_id: freshVariant.id },
+              },
+              sourceUrl: parseCandidate || ctx.parseUrl,
+              now,
+            });
+            if (!rebuilt.length || !rebuilt[0].spec.segments?.length) {
+              throw new Error(
+                "整包刷新失败：分段条目重建失败，请改用「存子文件夹」",
+              );
+            }
+            nextRoutes = rebuilt[0].spec.routes;
+            nextSegments = rebuilt[0].spec.segments;
+            nextSizeBytes = rebuilt[0].spec.sizeBytes;
+            nextMimeType = rebuilt[0].spec.mimeType;
+            recordExpiry(rebuilt[0].spec.refreshContext?.expiresAtMs);
+          } else {
+            throw new Error(
+              "整包刷新失败：条目交付方式已变化，请重新解析或改用「存子文件夹」",
+            );
+          }
+        }
+
+        if (!nextRoutes.length || !nextRoutes.some(isAllowed)) {
+          throw new Error(
+            "整包刷新失败：刷新后的媒体域名不在扩展打包白名单内，请改用「存子文件夹」",
+          );
+        }
+        if (
+          nextSegments?.some((seg) => {
+            const segRoutes = seg.routes?.length
+              ? seg.routes
+              : seg.url
+                ? [seg.url]
+                : [];
+            return !segRoutes.some(isAllowed);
+          })
+        ) {
+          throw new Error(
+            "整包刷新失败：刷新后的分段域名不在扩展打包白名单内，请改用「存子文件夹」",
+          );
+        }
+        if (
+          typeof nextSizeBytes === "number" &&
+          Number.isFinite(nextSizeBytes) &&
+          nextSizeBytes > 0
+        ) {
+          knownTotalBytes += nextSizeBytes;
+          if (knownTotalBytes > MAX_BATCH_ZIP_REFRESH_BYTES) {
+            throw new Error(
+              "已选文件体积超过 500 MB 打包上限，请使用「存子文件夹」（无体积限制）",
+            );
+          }
+        }
+        rebuiltZipEntries.push({
+          entryName: entry.entryName,
+          routes: nextRoutes,
+          ...(nextMimeType ? { mimeType: nextMimeType } : {}),
+          ...(nextSizeBytes && nextSizeBytes > 0
+            ? { sizeBytes: nextSizeBytes }
+            : {}),
+          ...(nextSegments ? { segments: nextSegments } : {}),
+        });
+      }
+
+      const freshRefreshUrlRaw = freshMedia.refresh_url?.trim() || "";
+      const freshRefreshUrl =
+        freshRefreshUrlRaw.startsWith("/api/parse?") &&
+        !/[\\\s#]/.test(freshRefreshUrlRaw)
+          ? freshRefreshUrlRaw
+          : ctx.refreshUrl;
+      return {
+        ...basePreserved,
+        kind: "batch_zip",
+        apiOrigin,
+        routes: rebuiltZipEntries[0].routes,
+        mimeType: "application/zip",
+        ...(knownTotalBytes > 0 ? { sizeBytes: knownTotalBytes } : {}),
+        zipEntries: rebuiltZipEntries,
+        refreshContext: {
+          ...ctx,
+          ...(freshMedia.content_id ? { contentId: freshMedia.content_id } : {}),
+          ...(freshRefreshUrl ? { refreshUrl: freshRefreshUrl } : {}),
+          ...(earliestExpiresAtMs !== undefined
+            ? { expiresAtMs: earliestExpiresAtMs }
+            : {}),
+        },
+      };
+    }
+
+    if (
+      !preferClientAssistedParse &&
+      ctx.resolveUrl &&
+      ctx.resolveUrl.startsWith("/api/resolve?")
+    ) {
+      freshMedia = await resolveLazyItemInternal(ctx.resolveUrl, settings, signal);
+    } else if (parseCandidate) {
+      if (!matchedParseCandidate) {
+        throw new Error("刷新链接无效或不受允许");
+      }
+      freshMedia = await parseSupportedUrlInternal(
+        matchedParseCandidate,
+        settings,
+        signal,
+      );
       const deferredMatch = freshMedia.items.find(
         (it) =>
           it.id === ctx.itemId &&
@@ -352,34 +632,14 @@ export function createSpecRefresher(deps: SpecRefresherDeps): SpecRefresher {
       };
     };
 
-    const stripTransportFields = (
-      base: OffscreenDownloadSpec,
-    ): Omit<
-      OffscreenDownloadSpec,
-      "segments" | "youtubeMux" | "dashMux" | "zipEntries" | "sizeBytes"
-    > => {
-      const {
-        segments: _s,
-        youtubeMux: _y,
-        dashMux: _d,
-        zipEntries: _z,
-        sizeBytes: _sz,
-        ...rest
-      } = base;
-      return rest;
-    };
-
-    const basePreserved = stripTransportFields(originalSpec);
-
     // 1) Attachment-targeted refresh (e.g. standalone Bilibili M4A or BGM)
     if (ctx.attachmentId) {
-      const expectedBiliId = `bilibili-audio-${targetItem.id}`;
       let audioRes: Resource | undefined = freshMedia.attachments?.find(
         (att) =>
           att &&
           (att.id === ctx.attachmentId ||
             (ctx.attachmentId!.startsWith("bilibili-audio-") &&
-              att.id === expectedBiliId)) &&
+              isBilibiliAudioAttachmentScopedToItem(att.id, targetItem.id))) &&
           att.resource?.delivery?.kind === "file",
       )?.resource;
 
@@ -491,6 +751,8 @@ export function createSpecRefresher(deps: SpecRefresherDeps): SpecRefresher {
                   refreshContext: buildNextRefreshContext(expiresAtMs),
                 };
               }
+              // Fail-closed: never silently downgrade an audible youtube_mux task into a silent direct_file.
+              throw new Error("重新解析后未找到可用音频轨，无法无损合流");
             }
 
             if (

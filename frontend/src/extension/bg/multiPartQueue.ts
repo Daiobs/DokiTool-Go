@@ -348,6 +348,9 @@ export function createMultiPartQueue(deps: MultiPartQueueDeps): MultiPartQueue {
           settings: latestSettings, qualityPreference, subfolderPrefix, workTitle,
           totalCount, workFingerprint, canonicalPageUrl, extraAllowedOrigins, now: deps.nowFn(),
         });
+        if (!builtItem?.spec) {
+          throw new Error("分集解析完成但当前无可下载的媒体线路");
+        }
         const enrichedSpec = await deps.enrichSpecAllowedOrigins(builtItem.spec, latestSettings);
         const latest = deps.tasks.get(taskId);
         if (deps.isDisposed() || abortCtrl.signal.aborted || !latest || latest.status === "cancelled") return;
