@@ -31,7 +31,7 @@ Referer-protected videos (such as TikTok and Weibo) emit `browser_fetch: "blocke
    - Blob 兼容下载（`blob.ts`）、fMP4 HLS / 字节分片拼接（`segmentDownload.ts`）以及 ZIP 打包（`useMediaDownload.ts`）在触发浏览器保存后，统一延迟 **`45 秒`（`45_000 ms`）** 再执行 `URL.revokeObjectURL`，防止系统保存对话框未确认前对象地址失效。
 6. **无跨域与附件头直链的「打开源链接」交付（今日头条、最右视频等）**：
    - 对实测既无 `Access-Control-Allow-Origin` 跨域读取头、又无 `Content-Disposition: attachment` 附件头的 CDN 直链（如今日头条 `*.toutiaovod.com`、线上关闭 `tbvideo` 改写的最右视频），任务卡片不再假报 `已交给浏览器`，而是直接置为 `manual`（「`打开源链接`」），使用隔离的 `noopener noreferrer` + `no-referrer` 打开源视频并提示右键「视频另存为」（手机端长按保存）。
-7. **Chrome MV3 原生侧边栏扩展：统一两阶段 OPFS 无损合流、低配额自适应降级与诚实速率/ETA（`v0.1.3`）**：
+7. **Chrome MV3 原生侧边栏扩展：统一两阶段 OPFS 无损合流、低配额自适应降级与诚实速率/ETA（`v0.1.4`）**：
    - **统一两阶段 OPFS 无损合流与低配额自适应降级**：桌面 Chrome/Edge 安装官方 MV3 扩展后，**B 站免登录 1080P DASH（`dash_mux`）** 与 **YouTube 4K60（`youtube_mux`）** 共用 `dashMuxEngine` 无损合流内核（支持 `mp4`〔AV1/H.264/HEVC + AAC〕与 `webm`〔VP9/AV1 + Opus〕双容器；所有 AV1 MP4 产出在封口时自动从首帧提取 `OBU_SEQUENCE_HEADER` 补齐末尾 `moov/av1C` `configOBUs`，兼容 macOS QuickTime / 访达 / iOS 原生解码）。YouTube 合流开下前通过 `navigator.storage.estimate()` 预检 OPFS 可用空间：
      - 可用空间 `>= 2.2 × (videoSize + audioSize)` 且支持 OPFS 时，走**两阶段 OPFS 主路径**（阶段 1 `downloading`：单任务视频轨 `8 MiB × 4` 并发 + 音频轨 `4 MiB × 2` 并发，单任务并发预算 `<= 6` 以匹配 Chrome 同域 6 连接上限，保留 `?range=&rn=`、`4.5s` `met` 就绪门控、302 `adoptFinalUrl` 固定节点与 `206`/`Content-Range`/非 HTML 响应校验，以 256 KiB 合并流式直写 OPFS、网络严格 `1.0×` 流量零重复下载；阶段 2 `muxing`：本地 OPFS `BlobSource` 由 `Mediabunny` 无损封装至成品 OPFS 后立即删除两轨临时文件；阶段 3 `saving`：交接 `chrome.downloads` 并在权威 `RELEASE_BLOB` 后清理成品临时文件）；
      - 当可用空间 `< 2.2×`（含磁盘紧张或隐私模式）或 OPFS 不可用时，自动无缝降级为 **`1×` 临时空间的拉取模式**（兼顾 `showSaveFilePicker` / 内存兜底，同样补齐 AV1 MP4 `av1C` `configOBUs`，并将拉取内存缓存提升至 `64 MiB` + `moof` 前瞻探针保护避免 4K60 分片 fMP4 缓存击穿与重复请求），不直接因配额报错中断。
@@ -845,7 +845,7 @@ HTTP 升级不是可用性证明：实际浏览器仍须通过 TLS、CORS、完�
 
 ### YouTube：Chrome MV3 扩展分块并发拉取与本地无损合并（含早期油猴内存基线归档）
 
-YouTube 下载全程不经过本站服务器中转媒体字节，当前统一由 **Chrome MV3 官方扩展（`v0.1.3`）** 复用 `youtubeHelperCore.js` 在独立 `offscreen` OPFS 沙箱内分块并发拉取并使用 `Mediabunny` 无损封装（早期独立油猴用户脚本 `dokitool-youtube.user.js` 已于 `v4.5.0` 退役并永久归档至 `archive/youtube-userscript-final`，详见 [HISTORY.md](HISTORY.md#已退役-youtube-油猴用户脚本正式归档记录)）：
+YouTube 下载全程不经过本站服务器中转媒体字节，当前统一由 **Chrome MV3 官方扩展（`v0.1.4`）** 复用 `youtubeHelperCore.js` 在独立 `offscreen` OPFS 沙箱内分块并发拉取并使用 `Mediabunny` 无损封装（早期独立油猴用户脚本 `dokitool-youtube.user.js` 已于 `v4.5.0` 退役并永久归档至 `archive/youtube-userscript-final`，详见 [HISTORY.md](HISTORY.md#已退役-youtube-油猴用户脚本正式归档记录)）：
 
 - **自带音频直链（如 `360p`，`itag=18`）**：支持直接交给浏览器原生附件保存，或经脚本拉取保存。
 - **高画质分离音视频（如 `1080p`、`1440p`、`4K` 仅视频轨 + 最优配对音轨）**：点击主下载按钮时，页面通过 `mux_download` 委托用户脚本以 `anonymous: true`（不带 Cookie）分块并发从 `*.googlevideo.com` 拉取视频轨与配对音轨，并在浏览器内使用内嵌的 **Mediabunny**（`1.65.2`）执行无损容器封装，直接输出完整有声 `.mp4` 或 `.webm` 文件：
