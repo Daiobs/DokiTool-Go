@@ -350,14 +350,16 @@ const attachmentStreamUrl = (attachment) => {
     return "";
   }
   const delivery = attachment?.resource?.delivery;
-  if (!delivery || delivery.kind === "file") return "";
-  const raw =
-    ("sources" in delivery && Array.isArray(delivery.sources)
-      ? urlOf(delivery.sources[0])
-      : "") ||
-    ("segments" in delivery && Array.isArray(delivery.segments)
-      ? urlOf(delivery.segments[0]?.sources?.[0])
-      : "");
+  if (
+    !delivery ||
+    (delivery.kind !== "hls" && delivery.kind !== "dash") ||
+    !Array.isArray(delivery.sources)
+  ) {
+    return "";
+  }
+  // Only single manifest URLs (HLS/DASH) are meaningful standalone stream URLs;
+  // multi-piece `SegmentDelivery` (`delivery.pieces`) intentionally omits a single-piece copy link.
+  const raw = urlOf(delivery.sources[0]);
   return /^https?:\/\//i.test(raw) ? raw : "";
 };
 

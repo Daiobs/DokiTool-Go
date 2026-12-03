@@ -389,6 +389,44 @@ test("PR-3 [Decision #3]: ResultSubtitlePanel discloses CORS + offers Copy & saf
   assert.match(sidebarHtml, /data-nonfile-audio-notice/);
   assert.match(sidebarHtml, /Copy stream URL/);
   assert.equal(CJK_RE.test(sidebarHtml), false);
+
+  // Multi-piece SegmentDelivery (`delivery.pieces`) shows non-file notice without misleading piece-0 copy link
+  const segmentsHtml = await renderToString(
+    createSSRApp({
+      render: () =>
+        h(ResultDetailsSidebar, {
+          locale: "en",
+          activeTab: "music",
+          hasVideo: true,
+          qualityOptions: [],
+          attachments: [
+            {
+              id: "aud-seg-1",
+              kind: "background_audio",
+              title: "Segmented Audio Track",
+              resource: {
+                role: "audio",
+                delivery: {
+                  kind: "segments",
+                  join: "byte_concat",
+                  pieces: [
+                    { index: 0, sources: [{ id: "p0", url: "https://media.test/seg0.ts" }] },
+                  ],
+                },
+              },
+            },
+          ],
+          resultData: { platform: "bilibili", title: "Demo", items: [] },
+          displayVariantLabel: () => "",
+          formatOptionSize: () => "",
+          formatDuration: () => "",
+          formatCount: () => "",
+          formatDate: () => "",
+        }),
+    }),
+  );
+  assert.match(segmentsHtml, /data-nonfile-audio-notice/);
+  assert.doesNotMatch(segmentsHtml, /Copy stream URL/);
 });
 
 test("PR-3 [Pre-action UI + >500 MB Extension Handoff]: ResultSection renders pre-action CORS & HLS hints, and connected extension hands off >500 MiB albums", async () => {
@@ -520,6 +558,104 @@ test("PR-3 [Pre-action UI + >500 MB Extension Handoff]: ResultSection renders pr
   );
   assert.match(htmlImg, /data-gallery-batch-hint/);
   assert.match(htmlImg, /CORS/);
+
+  // Mixed multi-video batch where current video (P1) is plain MP4, P2 is referer-protected, P3 is CORS-blocked:
+  // pre-action batch hint must disclose restricted items upfront BEFORE clicking Download All / Download Selected
+  const mixedBatchData = {
+    platform: "douyin",
+    title: "Mixed Multi Batch",
+    source_url: "https://www.douyin.com/video/999",
+    default_item_id: "p1",
+    items: [
+      {
+        id: "p1",
+        index: 1,
+        type: "video",
+        state: "ready",
+        default: { variant_id: "mp4", source_id: "s1", url: "https://media.test/p1.mp4" },
+        variants: [
+          {
+            id: "mp4",
+            label: "720p",
+            state: "ready",
+            metadata: { width: 1280, height: 720, extension: "mp4", has_audio: true },
+            delivery: { kind: "file", sources: [{ id: "s1", url: "https://media.test/p1.mp4" }] },
+          },
+        ],
+      },
+      {
+        id: "p2",
+        index: 2,
+        type: "video",
+        state: "ready",
+        default: { variant_id: "mp4", source_id: "s2", url: "https://v16m-default.tiktokcdn-us.com/p2.mp4" },
+        variants: [
+          {
+            id: "mp4",
+            label: "1080p",
+            state: "ready",
+            metadata: { width: 1080, height: 1920, extension: "mp4", has_audio: true },
+            delivery: {
+              kind: "file",
+              sources: [{ id: "s2", url: "https://v16m-default.tiktokcdn-us.com/p2.mp4", access: "direct", browser_fetch: "blocked" }],
+            },
+          },
+        ],
+      },
+      {
+        id: "p3",
+        index: 3,
+        type: "video",
+        state: "ready",
+        default: { variant_id: "mp4", source_id: "s3", url: "https://v1.pinimg.com/videos/mc/720p/p3.mp4" },
+        variants: [
+          {
+            id: "mp4",
+            label: "720p",
+            state: "ready",
+            metadata: { width: 720, height: 1280, extension: "mp4", has_audio: true },
+            delivery: { kind: "file", sources: [{ id: "s3", url: "https://v1.pinimg.com/videos/mc/720p/p3.mp4" }] },
+          },
+        ],
+      },
+    ],
+  };
+  const storeMix = reactive({ resultData: mixedBatchData });
+  const selMix = useVideoSelection({ videoStore: storeMix });
+  selMix.reset();
+  const htmlMixDisconnected = await renderToString(
+    createSSRApp({
+      render: () =>
+        h(ResultSection, {
+          resultData: mixedBatchData,
+          selection: selMix,
+          locale: "en",
+          extensionState: { connected: false, version: "", capabilities: [] },
+        }),
+    }),
+  );
+  assert.match(htmlMixDisconnected, /data-preaction-delivery-hint/);
+  assert.match(htmlMixDisconnected, /1 referer-protected item/);
+  assert.match(htmlMixDisconnected, /1 CORS-restricted item/);
+  assert.match(htmlMixDisconnected, /data-preaction-install-cta/);
+
+  // Once extension connects, referer-protected & CORS items are handled seamlessly -> batch warning clears
+  const htmlMixConnected = await renderToString(
+    createSSRApp({
+      render: () =>
+        h(ResultSection, {
+          resultData: mixedBatchData,
+          selection: selMix,
+          locale: "en",
+          extensionState: {
+            connected: true,
+            version: "0.1.3",
+            capabilities: ["direct_download", "dash_mux"],
+          },
+        }),
+    }),
+  );
+  assert.doesNotMatch(htmlMixConnected, /data-preaction-delivery-hint/);
 
   // >500 MiB album with connected extension hands off cleanly via extension instead of failing ZIP card
   const origChrome = globalThis.chrome;

@@ -612,7 +612,86 @@ const activeExecutionPlan = computed(() => {
   return null;
 });
 
+const multiBatchPreActionSummary = computed(() => {
+  if (!isMulti.value || isYouTubeHelperBlocked.value) {
+    return null;
+  }
+  const batchItems = selectedCount.value
+    ? props.selection?.getBatchVideos?.() || []
+    : props.selection?.list?.value || [];
+  let blockedExtCount = 0;
+  let corsManualCount = 0;
+  let hlsCount = 0;
+  let offersExtension = false;
+  for (const item of batchItems) {
+    if (!item || !readyItem(item)) continue;
+    const itemTarget = getDownloadTarget(
+      item,
+      props.selection?.selectionFor?.(item.id) || null,
+      context,
+    );
+    if (itemTarget.kind === "hls") {
+      hlsCount += 1;
+      continue;
+    }
+    if (itemTarget.kind !== "file" || isExtensionConnected.value) continue;
+    const traits = inspectDirectFileExtensionTraits({
+      routes: itemTarget.routes,
+      source: itemTarget.source,
+      context,
+      item,
+    });
+    if (traits.browserFetchBlocked) {
+      blockedExtCount += 1;
+      if (traits.whitelistedForExtension) offersExtension = true;
+    } else if (traits.corsBlockedDirect && !isTbvideoVideoItem(item)) {
+      corsManualCount += 1;
+      if (traits.whitelistedForExtension) offersExtension = true;
+    }
+  }
+  if (!blockedExtCount && !corsManualCount && !hlsCount) return null;
+  return { blockedExtCount, corsManualCount, hlsCount, offersExtension };
+});
+
 const preActionDeliveryHint = computed(() => {
+  const batch = multiBatchPreActionSummary.value;
+  if (batch) {
+    const en = props.locale === "en";
+    const parts = [];
+    if (batch.blockedExtCount > 0) {
+      parts.push(
+        en
+          ? `${batch.blockedExtCount} referer-protected item${batch.blockedExtCount > 1 ? "s" : ""} (requires Chrome extension)`
+          : `${batch.blockedExtCount} 项受防盗链保护视频（需 Chrome 扩展直下）`,
+      );
+    }
+    if (batch.corsManualCount > 0) {
+      parts.push(
+        en
+          ? `${batch.corsManualCount} CORS-restricted item${batch.corsManualCount > 1 ? "s" : ""} (manual save on Web)`
+          : `${batch.corsManualCount} 项受 CORS 限制视频（网页需打开另存）`,
+      );
+    }
+    if (batch.hlsCount > 0) {
+      parts.push(
+        en
+          ? `${batch.hlsCount} HLS segmented stream${batch.hlsCount > 1 ? "s" : ""} (subject to upstream CORS)`
+          : `${batch.hlsCount} 项 HLS 分片流（网页直拉受源站 CORS 限制）`,
+      );
+    }
+    if (parts.length) {
+      const prefix = selectedCount.value
+        ? en
+          ? "Selected batch includes "
+          : "当前选中批次包含 "
+        : en
+          ? "This batch includes "
+          : "当前待下载批次包含 ";
+      return en
+        ? `${prefix}${parts.join("; ")}.`
+        : `${prefix}${parts.join("、")}。`;
+    }
+  }
   const entry = activeExecutionPlan.value;
   if (!entry?.plan.preActionNotice) return "";
   // Referer-protected video already displays dedicated CTA/notice via isActiveRefererProtectedVideo
@@ -630,7 +709,8 @@ const preActionDeliveryHint = computed(() => {
 const preActionOfferExtension = computed(() =>
   Boolean(
     !isExtensionConnected.value &&
-      activeExecutionPlan.value?.plan.requiresUpgradeNotice,
+      (activeExecutionPlan.value?.plan.requiresUpgradeNotice ||
+        multiBatchPreActionSummary.value?.offersExtension),
   ),
 );
 const selectedTotal = computed(() => props.selection?.total.value || 0);
