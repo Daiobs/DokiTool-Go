@@ -2,6 +2,7 @@
 import base64
 import copy
 import datetime as dt
+import hashlib
 import importlib.util
 import io
 import json
@@ -21,7 +22,7 @@ SPEC.loader.exec_module(watch)
 
 NOW = dt.datetime(2026, 10, 29, 1, 0, tzinfo=dt.timezone.utc)
 BOT = {'login': watch.BOT, 'type': 'Bot'}
-PINNED = {'yt-dlp/yt-dlp': '2026.10.26', 'denoland/deno': '2.9.8'}
+PINNED = {'yt-dlp/yt-dlp': '2026.10.26', 'denoland/deno': '2.9.8', 'yt-dlp/ejs': '0.8.0'}
 
 
 def api_release(ident, tag_name, published_at='2026-10-26T00:00:00Z', updated_at=None, *,
@@ -54,6 +55,13 @@ def seed_upstream_data():
             ],
             'latest': api_release(201, 'v2.9.8', '2026-10-20T00:00:00Z'),
         },
+        'yt-dlp/ejs': {
+            'releases': [
+                api_release(301, '0.8.0', '2026-10-15T00:00:00Z', name='yt-dlp-ejs 0.8.0'),
+                api_release(300, '0.7.0', '2026-10-01T00:00:00Z', name='yt-dlp-ejs 0.7.0'),
+            ],
+            'latest': api_release(301, '0.8.0', '2026-10-15T00:00:00Z', name='yt-dlp-ejs 0.8.0'),
+        },
     }
 
 
@@ -82,6 +90,10 @@ def managed_issue(state, issue_state='open'):
 
 SYNTHETIC_YTDLP_SHA = '767ba9dce7052aa196f8b12652f433d76de128ba168966fa84b6394d5e6c6795'
 SYNTHETIC_DENO_SHA = '368bca08999e02c6911b8f248167b582276b1f547db5712b6e736d7eda1dbda7'
+SYNTHETIC_EJS_LIB_BYTES = b'// synthetic yt.solver.lib.min.js\nexport const lib = 1;\n'
+SYNTHETIC_EJS_CORE_BYTES = b'// synthetic yt.solver.core.min.js\nexport const core = 1;\n'
+SYNTHETIC_EJS_LIB_SHA = hashlib.sha256(SYNTHETIC_EJS_LIB_BYTES).hexdigest()
+SYNTHETIC_EJS_CORE_SHA = hashlib.sha256(SYNTHETIC_EJS_CORE_BYTES).hexdigest()
 
 
 def write_synthetic_lock_files(
@@ -91,6 +103,11 @@ def write_synthetic_lock_files(
     ytdlp_linux_sha=SYNTHETIC_YTDLP_SHA,
     deno_version='2.9.8',
     deno_linux_sha=SYNTHETIC_DENO_SHA,
+    ejs_version='0.8.0',
+    ejs_lib_sha=SYNTHETIC_EJS_LIB_SHA,
+    ejs_core_sha=SYNTHETIC_EJS_CORE_SHA,
+    ejs_lib_bytes=SYNTHETIC_EJS_LIB_BYTES,
+    ejs_core_bytes=SYNTHETIC_EJS_CORE_BYTES,
 ):
     files = {
         watch.YTDLP_SOURCE_REL: (
@@ -105,7 +122,9 @@ def write_synthetic_lock_files(
             'package youtube\n\n'
             'const (\n'
             f'\tPinnedDenoVersion = "{deno_version}"\n'
-            '\tPinnedEJSVersion  = "0.8.0"\n'
+            f'\tPinnedEJSVersion  = "{ejs_version}"\n'
+            f'\tOfficialEJSLibSHA256  = "{ejs_lib_sha}"\n'
+            f'\tOfficialEJSCoreSHA256 = "{ejs_core_sha}"\n'
             ')\n\n'
             'var OfficialDenoSHA256Sums2098 = map[string]string{\n'
             f'\t"{deno_linux_sha}": "deno-x86_64-unknown-linux-gnu",\n'
@@ -166,6 +185,13 @@ def write_synthetic_lock_files(
         target = dest_root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding='utf-8')
+    for rel, raw_bytes in (
+        (watch.EJS_LIB_ASSET_REL, ejs_lib_bytes),
+        (watch.EJS_CORE_ASSET_REL, ejs_core_bytes),
+    ):
+        target = dest_root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw_bytes)
 
 
 class FakeGitHub:
@@ -249,10 +275,10 @@ class PinnedVersionAndConsistencyTests(unittest.TestCase):
             root = Path(tmp)
             write_synthetic_lock_files(root)
             pinned = watch.verify_local_pin_consistency(root)
-            self.assertEqual(pinned, {'yt-dlp/yt-dlp': '2026.10.26', 'denoland/deno': '2.9.8'})
+            self.assertEqual(pinned, {'yt-dlp/yt-dlp': '2026.10.26', 'denoland/deno': '2.9.8', 'yt-dlp/ejs': '0.8.0'})
             self.assertEqual(
                 watch.collect_local_pin_drift(root, pinned),
-                {'yt-dlp/yt-dlp': [], 'denoland/deno': []},
+                {'yt-dlp/yt-dlp': [], 'denoland/deno': [], 'yt-dlp/ejs': []},
             )
 
             stdout = io.StringIO()
@@ -270,7 +296,7 @@ class PinnedVersionAndConsistencyTests(unittest.TestCase):
                 {
                     'passed': True,
                     'lock_files': 6,
-                    'pinned': {'yt-dlp/yt-dlp': '2026.10.26', 'denoland/deno': '2.9.8'},
+                    'pinned': {'yt-dlp/yt-dlp': '2026.10.26', 'denoland/deno': '2.9.8', 'yt-dlp/ejs': '0.8.0'},
                 },
             )
 
@@ -292,22 +318,25 @@ class PinnedVersionAndConsistencyTests(unittest.TestCase):
             engine.parent.mkdir(parents=True, exist_ok=True)
             sandbox.parent.mkdir(parents=True, exist_ok=True)
             engine.write_text('package ytengine\nconst PinnedVersion = "2026.10.26.1"\n', encoding='utf-8')
-            sandbox.write_text('package youtube\nconst (\n\tPinnedDenoVersion = "2.10.0"\n)\n', encoding='utf-8')
+            sandbox.write_text('package youtube\nconst (\n\tPinnedDenoVersion = "2.10.0"\n\tPinnedEJSVersion = "0.8.1"\n)\n', encoding='utf-8')
             self.assertEqual(
                 watch.load_pinned_versions(root),
-                {'yt-dlp/yt-dlp': '2026.10.26.1', 'denoland/deno': '2.10.0'},
+                {'yt-dlp/yt-dlp': '2026.10.26.1', 'denoland/deno': '2.10.0', 'yt-dlp/ejs': '0.8.1'},
             )
 
     def test_missing_or_corrupt_go_constants_raise_watch_error_and_fail_cli(self):
         bad_cases = [
             ('missing-files', None, None),
-            ('missing-ytdlp-const', 'package ytengine\n', 'const PinnedDenoVersion = "2.9.8"\n'),
-            ('missing-deno-const', 'const PinnedVersion = "2026.10.26"\n', 'package youtube\n'),
-            ('v-prefixed-ytdlp', 'const PinnedVersion = "v2026.10.26"\n', 'const PinnedDenoVersion = "2.9.8"\n'),
-            ('malformed-ytdlp', 'const PinnedVersion = "2026-10-26"\n', 'const PinnedDenoVersion = "2.9.8"\n'),
-            ('v-prefixed-deno', 'const PinnedVersion = "2026.10.26"\n', 'const PinnedDenoVersion = "v2.9.8"\n'),
-            ('prerelease-deno', 'const PinnedVersion = "2026.10.26"\n', 'const PinnedDenoVersion = "2.9.8-rc.1"\n'),
-            ('duplicate-ytdlp', 'const PinnedVersion = "2026.10.26"\nconst PinnedVersion = "2026.10.27"\n', 'const PinnedDenoVersion = "2.9.8"\n'),
+            ('missing-ytdlp-const', 'package ytengine\n', 'const (\n\tPinnedDenoVersion = "2.9.8"\n\tPinnedEJSVersion = "0.8.0"\n)\n'),
+            ('missing-deno-const', 'const PinnedVersion = "2026.10.26"\n', 'const PinnedEJSVersion = "0.8.0"\n'),
+            ('missing-ejs-const', 'const PinnedVersion = "2026.10.26"\n', 'const PinnedDenoVersion = "2.9.8"\n'),
+            ('v-prefixed-ytdlp', 'const PinnedVersion = "v2026.10.26"\n', 'const (\n\tPinnedDenoVersion = "2.9.8"\n\tPinnedEJSVersion = "0.8.0"\n)\n'),
+            ('malformed-ytdlp', 'const PinnedVersion = "2026-10-26"\n', 'const (\n\tPinnedDenoVersion = "2.9.8"\n\tPinnedEJSVersion = "0.8.0"\n)\n'),
+            ('v-prefixed-deno', 'const PinnedVersion = "2026.10.26"\n', 'const (\n\tPinnedDenoVersion = "v2.9.8"\n\tPinnedEJSVersion = "0.8.0"\n)\n'),
+            ('prerelease-deno', 'const PinnedVersion = "2026.10.26"\n', 'const (\n\tPinnedDenoVersion = "2.9.8-rc.1"\n\tPinnedEJSVersion = "0.8.0"\n)\n'),
+            ('v-prefixed-ejs', 'const PinnedVersion = "2026.10.26"\n', 'const (\n\tPinnedDenoVersion = "2.9.8"\n\tPinnedEJSVersion = "v0.8.0"\n)\n'),
+            ('prerelease-ejs', 'const PinnedVersion = "2026.10.26"\n', 'const (\n\tPinnedDenoVersion = "2.9.8"\n\tPinnedEJSVersion = "0.8.0-rc.1"\n)\n'),
+            ('duplicate-ytdlp', 'const PinnedVersion = "2026.10.26"\nconst PinnedVersion = "2026.10.27"\n', 'const (\n\tPinnedDenoVersion = "2.9.8"\n\tPinnedEJSVersion = "0.8.0"\n)\n'),
         ]
         for label, engine_src, sandbox_src in bad_cases:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
@@ -341,14 +370,14 @@ class PinnedVersionAndConsistencyTests(unittest.TestCase):
             )
             self.assertEqual(
                 watch.verify_local_pin_consistency(root),
-                {'yt-dlp/yt-dlp': '2026.10.26.1', 'denoland/deno': '2.10.0'},
+                {'yt-dlp/yt-dlp': '2026.10.26.1', 'denoland/deno': '2.10.0', 'yt-dlp/ejs': '0.8.0'},
             )
             stdout = io.StringIO()
             with patch.dict(os.environ, {}, clear=True), patch.object(sys, 'stdout', stdout):
                 self.assertEqual(watch.cli(['--check-local-pins', '--root', str(root)]), 0)
             self.assertEqual(
                 json.loads(stdout.getvalue())['pinned'],
-                {'yt-dlp/yt-dlp': '2026.10.26.1', 'denoland/deno': '2.10.0'},
+                {'yt-dlp/yt-dlp': '2026.10.26.1', 'denoland/deno': '2.10.0', 'yt-dlp/ejs': '0.8.0'},
             )
 
     def test_detects_drift_across_all_five_lock_files_in_library_and_cli(self):
@@ -459,6 +488,27 @@ class PinnedVersionAndConsistencyTests(unittest.TestCase):
                 'denoland/deno',
                 'backend/internal/platform/youtube/ejs_sandbox.go',
             ),
+            (
+                'ejs-lib-asset-sha256-tampered',
+                watch.EJS_LIB_ASSET_REL,
+                lambda s: s + '// tampered\n',
+                'yt-dlp/ejs',
+                'backend/internal/platform/youtube/testdata/ejs/yt.solver.lib.min.js',
+            ),
+            (
+                'ejs-core-asset-sha256-tampered',
+                watch.EJS_CORE_ASSET_REL,
+                lambda s: s + '// tampered\n',
+                'yt-dlp/ejs',
+                'backend/internal/platform/youtube/testdata/ejs/yt.solver.core.min.js',
+            ),
+            (
+                'sandbox-ejs-lib-sha256-mismatch',
+                watch.DENO_SOURCE_REL,
+                lambda s: s.replace(SYNTHETIC_EJS_LIB_SHA, wrong_sha),
+                'yt-dlp/ejs',
+                'OfficialEJSLibSHA256',
+            ),
         ]
         for label, rel, mutate, target_repo, expected_fragment in mutations:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
@@ -467,9 +517,10 @@ class PinnedVersionAndConsistencyTests(unittest.TestCase):
                 path = root / rel
                 path.write_text(mutate(path.read_text(encoding='utf-8')), encoding='utf-8')
                 drift = watch.collect_local_pin_drift(root)
-                other_repo = 'yt-dlp/yt-dlp' if target_repo == 'denoland/deno' else 'denoland/deno'
                 self.assertTrue(drift[target_repo], f'Expected drift for {label}')
-                self.assertEqual(drift[other_repo], [])
+                for other_repo in watch.UPSTREAMS:
+                    if other_repo != target_repo:
+                        self.assertEqual(drift[other_repo], [])
                 self.assertTrue(any(expected_fragment in item for item in drift[target_repo]))
                 with self.assertRaises(watch.WatchError):
                     watch.verify_local_pin_consistency(root)
@@ -511,10 +562,20 @@ class VersionOrderingTests(unittest.TestCase):
         self.assertEqual(watch.compare_upstream_version('yt-dlp/yt-dlp', '2026.10.26', '2026.10.26.1'), 'behind')
         self.assertEqual(watch.compare_upstream_version('yt-dlp/yt-dlp', '2026.09.20', '2026.10.26'), 'behind')
 
+        # yt-dlp/ejs 3-part SemVer (plain 0.8.0 or optional v-prefix)
+        self.assertEqual(watch.parse_version_tuple('yt-dlp/ejs', '0.8.0'), (0, 8, 0))
+        self.assertEqual(watch.compare_upstream_version('yt-dlp/ejs', '0.8.0', '0.8.0'), 'aligned')
+        self.assertEqual(watch.compare_upstream_version('yt-dlp/ejs', 'v0.8.0', '0.8.0'), 'aligned')
+        self.assertEqual(watch.compare_upstream_version('yt-dlp/ejs', '0.8.1', '0.8.0'), 'ahead')
+        self.assertEqual(watch.compare_upstream_version('yt-dlp/ejs', 'v0.9.0', '0.8.0'), 'ahead')
+        self.assertEqual(watch.compare_upstream_version('yt-dlp/ejs', '0.7.0', '0.8.0'), 'behind')
+
         # Malformed or hostile tags degrade gracefully without raising
         for repo, locked, bad_tag in (
             ('denoland/deno', '2.9.8', 'v2.9.9-@Daiobs|[evil](https://evil.test)<script>'),
             ('denoland/deno', '2.9.8', 'v2.9'),
+            ('yt-dlp/ejs', '0.8.0', '0.8.1-rc.1'),
+            ('yt-dlp/ejs', '0.8.0', 'ejs-0.8.0'),
             ('yt-dlp/yt-dlp', '2026.10.26', 'v2026.10.26'),
             ('yt-dlp/yt-dlp', '2026.10.26', '2026.10.26.0'),
             ('yt-dlp/yt-dlp', '2026.10.26', '2026-10-26'),
@@ -546,12 +607,13 @@ class WatchBehaviorTests(unittest.TestCase):
         self.assertIn('| 组件 | 当前锁定版本 | 上游最新正式版 | 发布时间 | 状态 |', payload['body'])
         self.assertIn('`2026.10.26`', payload['body'])
         self.assertIn('`2.9.8`', payload['body'])
+        self.assertIn('`0.8.0`', payload['body'])
         self.assertIn('已对齐', payload['body'])
         self.assertIn('SHA-256', payload['body'])
         self.assertIn('2026-10-29 09:00:00', payload['body'])
         self.assertIn(watch.MARKER, payload['body'])
         extracted = watch.extract_state(payload['body'])
-        self.assertEqual(extracted['schema'], 2)
+        self.assertEqual(extracted['schema'], 3)
         self.assertEqual(extracted['repositories'], self.seed['repositories'])
         for repo in watch.UPSTREAMS:
             for rec in extracted['repositories'][repo]['releases']:
@@ -654,7 +716,7 @@ class WatchBehaviorTests(unittest.TestCase):
         with self.assertRaises(watch.WatchError):
             self.run_watch(api)
 
-    def test_legacy_v2_state_with_updated_at_and_without_local_drift_is_accepted_without_noise(self):
+    def test_legacy_v2_two_repo_state_migrates_once_to_v3_and_then_produces_zero_noise(self):
         legacy_payload = {
             'schema': 2,
             'observed_at': '2026-10-28T01:00:00Z',
@@ -684,13 +746,30 @@ class WatchBehaviorTests(unittest.TestCase):
             'number': 17,
             'title': watch.TITLE,
             'user': copy.deepcopy(BOT),
-            'body': f'Legacy v2 state.\n{watch.MARKER}{encoded} -->',
+            'body': f'Legacy v2 state.\n{watch.LEGACY_V2_MARKER}{encoded} -->',
             'state': 'open',
         }
         api = FakeGitHub(self.upstreams, issue)
-        result = self.run_watch(api)
-        self.assertFalse(result['changed'])
-        self.assertEqual(api.writes, [])
+        # First run on a legacy 2-repo Issue posts exactly one onboarding comment migrating state to v3.
+        first = self.run_watch(api)
+        self.assertTrue(first['changed'])
+        self.assertTrue(first['notification_posted'])
+        self.assertEqual(len(api.writes), 1)
+        migration_body = api.writes[0][2]['body']
+        self.assertIn('新增上游监控组件', migration_body)
+        self.assertIn('yt-dlp/ejs', migration_body)
+        self.assertIn(watch.MARKER, migration_body)
+        migrated_state = watch.extract_state(migration_body)
+        self.assertEqual(migrated_state['schema'], 3)
+        self.assertEqual(set(migrated_state['repositories']), set(watch.UPSTREAMS))
+        # Second run reads the persisted v3 comment state and produces zero noise.
+        second = self.run_watch(api)
+        self.assertFalse(second['changed'])
+        self.assertEqual(len(api.writes), 1)
+
+        # Malformed duplicate v2+v3 markers in the same body still fail closed.
+        with self.assertRaises(watch.WatchError):
+            watch.extract_state(migration_body + '\n' + watch.LEGACY_V2_MARKER + encoded + ' -->')
 
     def test_canary_flood_pushing_20th_item_keeps_10_release_window_stable(self):
         many = seed_upstream_data()
@@ -715,6 +794,7 @@ class WatchBehaviorTests(unittest.TestCase):
         cases = [
             ('yt-dlp/yt-dlp', api_release(105, '2026.10.26.1', '2026-10-26T18:00:00Z', name='yt-dlp 2026.10.26.1'), '`2026.10.26`'),
             ('denoland/deno', api_release(205, 'v2.9.9', '2026-11-06T03:00:00Z', name='Deno 2.9.9'), '`2.9.8`'),
+            ('yt-dlp/ejs', api_release(305, '0.8.1', '2026-11-07T03:00:00Z', name='yt-dlp-ejs 0.8.1'), '`0.8.0`'),
         ]
         for repo, new_rel, locked_cell in cases:
             with self.subTest(repo=repo):
@@ -993,6 +1073,7 @@ class BoundaryAndSecurityTests(unittest.TestCase):
             ('PUT', '/repos/Daiobs/DokiTool-Go/contents/README.md', {}),
             ('POST', '/repos/yt-dlp/yt-dlp/issues', {}),
             ('POST', '/repos/denoland/deno/issues', {}),
+            ('POST', '/repos/yt-dlp/ejs/issues', {}),
             ('POST', '/repos/Daiobs/DokiTool/issues', {}),
             ('POST', '/repos/Brilliant666/DokiTool-Go/issues', {}),
             ('PATCH', '/repos/Daiobs/DokiTool-Go/issues/17', {'body': 'overwrite'}),
