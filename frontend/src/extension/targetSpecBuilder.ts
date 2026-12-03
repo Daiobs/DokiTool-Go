@@ -315,6 +315,18 @@ export function buildSpecFromOption(params: {
   if (delivery.kind === "hls") {
     const routes = deliveryRoutes(delivery.sources, ctx);
     if (!routes.length) throw new Error("HLS 清单缺少可用来源");
+    const isAdaptive = delivery.scope === "adaptive";
+    const meta = option.variant.metadata;
+    const preferredHeight =
+      typeof meta?.height === "number" && Number.isFinite(meta.height) && meta.height > 0
+        ? meta.height
+        : undefined;
+    const preferredBitrate =
+      typeof (meta?.bitrate_bps ?? meta?.video_bitrate_bps) === "number" &&
+      Number.isFinite(meta?.bitrate_bps ?? meta?.video_bitrate_bps) &&
+      (meta?.bitrate_bps ?? meta?.video_bitrate_bps ?? 0) > 0
+        ? (meta?.bitrate_bps ?? meta?.video_bitrate_bps)
+        : undefined;
     return {
       kind: "hls",
       apiOrigin,
@@ -322,6 +334,16 @@ export function buildSpecFromOption(params: {
       filename,
       ...(option.formatMime ? { mimeType: option.formatMime } : {}),
       ...(extraAllowedOrigins ? { extraAllowedOrigins } : {}),
+      ...(isAdaptive
+        ? {
+            hlsOptions: {
+              mode: "adaptive" as const,
+              ...(option.isAudioOnly ? { qualityPreference: "audio" as const } : {}),
+              ...(preferredHeight ? { preferredHeight } : {}),
+              ...(preferredBitrate ? { preferredBitrate } : {}),
+            },
+          }
+        : {}),
       ...refreshField,
     };
   }

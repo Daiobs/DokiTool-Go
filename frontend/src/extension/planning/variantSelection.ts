@@ -577,6 +577,12 @@ export function resolveExtensionForTarget(
   isAudioOnly: boolean,
 ): { ext: string; mimeType?: string } {
   const delivery = target.variant.delivery;
+  if (delivery.kind === "hls" && delivery.scope === "adaptive") {
+    return {
+      ext: isAudioOnly || item.type === "audio" ? "m4a" : "mp4",
+      mimeType: isAudioOnly || item.type === "audio" ? "audio/mp4" : "video/mp4",
+    };
+  }
   const baseExt = mediaExtension(
     target.variant.metadata,
     delivery.kind === "mux" || delivery.kind === "pair" ? undefined : delivery,

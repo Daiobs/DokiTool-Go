@@ -886,6 +886,7 @@ export function buildExtensionTargetContext(
   return {
     apiOrigin: resolvedOrigin,
     ...(now !== undefined ? { now } : {}),
+    allowAdaptiveHls: true,
     preferRelayDirect: (directUrl: string) => {
       try {
         const parsed = new URL(directUrl);
@@ -1203,6 +1204,13 @@ export function resolveVariantExtension(params: {
     };
   }
   const delivery = variant.delivery;
+  if (delivery.kind === "hls" && delivery.scope === "adaptive") {
+    const audioOnly = isStandaloneAudioMetadata(variant.metadata, itemType);
+    return {
+      ext: audioOnly ? "m4a" : "mp4",
+      formatMime: audioOnly ? "audio/mp4" : "video/mp4",
+    };
+  }
   const leafDelivery =
     delivery.kind === "mux" || delivery.kind === "pair" ? undefined : delivery;
   const baseExt = mediaExtension(variant.metadata, leafDelivery);

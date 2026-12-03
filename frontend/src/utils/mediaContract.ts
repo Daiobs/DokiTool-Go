@@ -25,6 +25,12 @@ export interface TargetContext {
    * completely ignores `direct_url`.
    */
   preferRelayDirect?: boolean | ((directUrl: string) => boolean);
+  /**
+   * Optional opt-in for privileged extension clients with an Offscreen adaptive
+   * HLS lossless MP4 remux engine. Defaults falsy so Web SPA retains strict
+   * single-stream HLS limits.
+   */
+  allowAdaptiveHls?: boolean;
 }
 export type DownloadTarget =
   | {
@@ -616,8 +622,11 @@ export function getDownloadTarget(
     return readFile(item, variant, source, context);
   }
   const capabilities = requiredCapabilities(delivery);
+  const adaptiveHlsBlocked =
+    hasAdaptiveHls(delivery) &&
+    !(context.allowAdaptiveHls === true && delivery.kind === "hls");
   if (
-    hasAdaptiveHls(delivery) ||
+    adaptiveHlsBlocked ||
     capabilities.some((capability) =>
       ["dash", "mux", "segment_remux"].includes(capability),
     )
