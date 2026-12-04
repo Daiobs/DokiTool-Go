@@ -559,11 +559,12 @@ class PhaseB1AgentConcurrencyAndPerfTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
                 # 1. Mux with resume=True & connections=4 MUST NOT deadlock on file_lock RLock
-                res_mux = downloader.download_media(
-                    client, "https://example.com/mux", root / "mux",
-                    allow_write=True, allow_ffmpeg=True, connections=4, resume=True,
-                    subprocess_runner=fake_mux_runner,
-                )
+                with mock.patch.object(downloader.shutil, "which", return_value="/usr/bin/ffmpeg"):
+                    res_mux = downloader.download_media(
+                        client, "https://example.com/mux", root / "mux",
+                        allow_write=True, allow_ffmpeg=True, connections=4, resume=True,
+                        subprocess_runner=fake_mux_runner,
+                    )
                 self.assertEqual(len(res_mux["files"]), 1)
                 self.assertEqual(res_mux["files"][0]["role"], "muxed")
 
