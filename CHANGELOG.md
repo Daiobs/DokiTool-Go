@@ -4,6 +4,25 @@ All notable user-facing and operational changes to **DokiTool** are documented i
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) starting from the unified `v0.1.0` formal release baseline. Pre-`0.1.0` migration and engineering history is archived in [docs/HISTORY.md](docs/HISTORY.md).
 
+## [0.1.5] - 2026-12-04
+
+Unified `0.1.5` adaptive HLS lossless remuxing, Agent subtitle refresh parity, Web Tier-2 HLS honesty, CI determinism, and `yt-dlp/ejs` upstream watch release across the Go backend (`backend/internal/platform/x` DRM guard), Web SPA (`dokitool-web`, initial JS **`79.0 KB` gzip** `< 80 KB`), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, zero permission-surface changes, Mediabunny isolated strictly to `assets/offscreen-*.js`), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
+
+### Highlights
+- **Chrome MV3 Offscreen Adaptive HLS Lossless MP4 Remux & X DRM Guard (`#137`)**:
+  - Unlocked whitelisted Pinterest (`v1.pinimg.com` MPEG-TS Master & split-audio `.cmfv` `EXT-X-BYTERANGE`) and X (`video.twimg.com` split-audio fMP4 `.m4s`) adaptive HLS VOD streams in the MV3 Offscreen sandbox via locked `mediabunny@1.65.2` with `copy: { mode: "forced", shiftTolerance: 0 }` and fail-closed `utilizedTracks`/`discardedTracks` verification — zero `<all_urls>`, zero whitelist expansion, and zero silent transcoding or audio drops.
+  - Enforced zero-trust per-hop `guardedFetch` across master/media playlists, init/media segments, redirects, and RFC 8216 `AES-128` keys (blocking `SAMPLE-AES*`/non-`identity` DRM, blocking HTTPS→HTTP AES-128 key redirect downgrades on whitelisted `httpHosts`, stripping open-ended `Range: bytes=0-` on `.m3u8` manifests, validating `206 Content-Range` alignment & natural-EOF completeness, enforcing per-chunk `stallTimeoutMs` on streaming media segments, handling `EXT-X-SESSION-KEY`, and enforcing task-level 2,500-request / 8 GiB / 4 h budgets across all routes and retries).
+  - Preserved `hlsOptions` across 403/410 `specRefresher` refreshes and added `DRMConfirmed` format filtering in `backend/internal/platform/x/formatter.go`.
+- **Agent Subtitle 403/410 Semantic-Identity Auto-Refresh, CLI/MCP Bundle Parity & ASR-Only Audio Selection (`#136`)**:
+  - Added bounded `1×` 403/410 subtitle auto-refresh in `tools/dokitool-agent/subtitles.py` with semantic track identity conservation (`language` + `track_kind`, resilient to regenerated upstream attachment IDs while failing closed against language drift, `manual`→`auto` downgrade, or ID reuse across tracks).
+  - Aligned CLI `bundle --subtitle-kind` with MCP `dokitool_build_bundle`, invalidated parse cache cleanly on MCP subtitle 403 refresh, and optimized ASR-only bundles to prefer compact audio-only variants.
+- **Web Non-Whitelisted Tier-2 HLS Pre-Action Honesty & Audio Attachment Scoping (`#135`)**:
+  - Updated `ResultSection.vue` and `executionPlanner.ts` to disclose honestly when a Tier-2 HLS media host is outside the extension whitelist rather than implying extension download support, and unified per-item vs shared audio attachment scoping in `muxSpec.ts` and `ResultDetailsSidebar.vue`.
+- **CI Timing-Flake Fixes & `make golden-tasks` Gate (`#134`)**:
+  - Eliminated scheduling-sensitive test flakes in Go (`api`, `shresolver`) and frontend unit suites without weakening `-race` coverage, and added `make golden-tasks` (`verify-golden-tasks.mjs --profile strict-all`).
+- **Upstream `yt-dlp/ejs` Release & Vendored SHA-256 Pin Monitoring (`#133`)**:
+  - Extended `scripts/check-upstream-updates.py`, `scripts/bump-runtime-pins.py`, and `docs/UPSTREAM-WATCH.md` to track `yt-dlp/ejs` releases against `PinnedEJSVersion` and verify vendored EJS SHA-256 pins.
+
 ## [0.1.4] - 2026-12-03
 
 Unified `0.1.4` reliability, pre-action delivery honesty, expiry auto-refresh parity, and cross-surface CDN policy governance release across the Go backend (zero production Go changes), Web SPA (`dokitool-web`), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
