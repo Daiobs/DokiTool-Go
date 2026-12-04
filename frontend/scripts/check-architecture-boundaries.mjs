@@ -64,6 +64,7 @@ const EXTENSION_TBVIDEO_HARDCODE_RE =
 const PLANNING_FORBIDDEN_TARGETS = new Set([
   "extension/extensionDownload",
   "extension/offscreen",
+  "extension/transport",
   "extension/dashMuxDownload",
   "extension/youtubeMuxDownload",
   "extension/opfsStreamTransfer",
@@ -76,6 +77,7 @@ const PLANNING_FORBIDDEN_TARGETS = new Set([
 const BG_FORBIDDEN_TARGETS = new Set([
   "extension/extensionDownload",
   "extension/offscreen",
+  "extension/transport",
   "extension/sidePanelHost",
 ]);
 
@@ -93,6 +95,7 @@ const PURE_EXTENSION_HELPER_FILES = [
       "extension/targetSpecBuilder",
       "extension/extensionDownload",
       "extension/offscreen",
+      "extension/transport",
     ]),
     forbidComponents: true,
   },
@@ -103,6 +106,7 @@ const PURE_EXTENSION_HELPER_FILES = [
       "extension/targetSpecBuilder",
       "extension/extensionDownload",
       "extension/offscreen",
+      "extension/transport",
     ]),
     forbidComponents: false,
   },
@@ -113,6 +117,7 @@ const VIEW_MODEL_FORBIDDEN_PACKAGES = new Set(["vue", "pinia", "jszip"]);
 const VIEW_MODEL_FORBIDDEN_TARGETS = new Set([
   "extension/extensionDownload",
   "extension/offscreen",
+  "extension/transport",
   "extension/dashMuxDownload",
   "extension/youtubeMuxDownload",
   "extension/opfsStreamTransfer",
@@ -222,6 +227,7 @@ function checkExtensionImportDirections(
             target.normalized.startsWith("jszip/"))) ||
         (target.isRelative &&
           (PLANNING_FORBIDDEN_TARGETS.has(target.normalized) ||
+            target.normalized.startsWith("extension/transport/") ||
             target.normalized === "extension/bg" ||
             target.normalized.startsWith("extension/bg/") ||
             target.normalized === "components" ||
@@ -262,6 +268,7 @@ function checkExtensionImportDirections(
             target.normalized.startsWith("jszip/"))) ||
         (target.isRelative &&
           (BG_FORBIDDEN_TARGETS.has(target.normalized) ||
+            target.normalized.startsWith("extension/transport/") ||
             target.normalized === "components" ||
             target.normalized.startsWith("components/")));
       if (isForbidden) {
@@ -293,6 +300,7 @@ function checkExtensionImportDirections(
         (!target.isRelative && VIEW_MODEL_FORBIDDEN_PACKAGES.has(pkgRoot)) ||
         (target.isRelative &&
           (VIEW_MODEL_FORBIDDEN_TARGETS.has(target.normalized) ||
+            target.normalized.startsWith("extension/transport/") ||
             target.normalized === "extension/bg" ||
             target.normalized.startsWith("extension/bg/")));
       if (isForbidden) {
@@ -330,6 +338,7 @@ function checkExtensionImportDirections(
       const isForbidden =
         target.isRelative &&
         (helperSpec.forbiddenTargets.has(target.normalized) ||
+          target.normalized.startsWith("extension/transport/") ||
           (helperSpec.forbidComponents &&
             (target.normalized === "components" ||
               target.normalized.startsWith("components/"))));

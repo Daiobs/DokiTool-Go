@@ -55,6 +55,11 @@ export interface FetchDashTrackToOpfsParams {
     mimeType?: string,
     tag?: string,
   ) => Promise<OpfsSinkLike>;
+  openRawOpfsWritable?: (
+    taskId: string,
+    mimeType?: string,
+    tag?: string,
+  ) => Promise<DashMuxOpfsSink>;
 }
 
 /**
@@ -135,6 +140,11 @@ export interface ExecuteDashMuxParams {
     mimeType?: string,
     tag?: string,
   ) => Promise<OpfsSinkLike>;
+  openRawOpfsWritable?: (
+    taskId: string,
+    mimeType?: string,
+    tag?: string,
+  ) => Promise<DashMuxOpfsSink>;
   reportProgress: DashMuxProgressReporter;
   handoffSinkAndWaitRelease: (params: {
     taskId: string;
@@ -168,6 +178,7 @@ export async function executeDashMux(
     fetchFn,
     opfsStorage,
     openOpfsSink,
+    openRawOpfsWritable,
     reportProgress,
     handoffSinkAndWaitRelease,
     mediabunnyMod,
@@ -213,6 +224,7 @@ export async function executeDashMux(
         mimeType?: string,
         tag?: string,
       ) => Promise<DashMuxOpfsSink>,
+      ...(openRawOpfsWritable ? { openRawOpfsWritable } : {}),
       onTracksTotalResolved: async ({
         totalInputBytes,
         alreadyLoadedBytes,
