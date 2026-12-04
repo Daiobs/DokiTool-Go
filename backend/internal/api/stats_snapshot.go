@@ -351,8 +351,19 @@ func (s *Stats) Snapshot() StatsSnapshot {
 		GeneratedAt:   now.Format(time.RFC3339),
 		UptimeSeconds: uptime,
 		Requests: RequestStatsSnapshot{
-			Total:                 anonReq + ownerReq,
-			ByChannel:             RequestChannelBreakdown{Anonymous: anonReq, Owner: ownerReq},
+			Total:     anonReq + ownerReq,
+			ByChannel: RequestChannelBreakdown{Anonymous: anonReq, Owner: ownerReq},
+			ByTrafficSource: RequestTrafficSourceBreakdown{
+				Organic: s.trafficSources[srcOrganicIdx].Load(),
+				Patrol:  s.trafficSources[srcPatrolIdx].Load(),
+				Smoke:   s.trafficSources[srcSmokeIdx].Load(),
+			},
+			EndpointSignals: RequestEndpointSignals{
+				ParseRequests:                s.parseRequests.Load(),
+				ResolveRequests:              s.resolveRequests.Load(),
+				BilibiliExplicitPartRequests: s.bilibiliExplicitPartRequests.Load(),
+				BilibiliMultiPartParses:      s.bilibiliMultiPartParses.Load(),
+			},
 			ByPlatformCodeChannel: cells,
 		},
 		Cache:                 cacheSnap,

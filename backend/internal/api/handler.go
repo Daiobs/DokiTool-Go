@@ -196,16 +196,16 @@ func (h *Handler) adapterForPlatform(platform string) Adapter {
 	return h.adapters[platform]
 }
 
-func (h *Handler) recordParseTelemetry(routePlatform, dynamicPlatform, code, channel string, elapsed time.Duration) {
+func (h *Handler) recordParseTelemetry(routePlatform, dynamicPlatform, code, channel string, meta parseRequestMeta, elapsed time.Duration) {
 	if routePlatform == PlatformGeneric {
 		if dynamicPlatform != "" && IsValidDynamicPlatformKey(dynamicPlatform) {
-			h.stats.RecordDynamicParse(dynamicPlatform, code, channel, elapsed)
+			h.stats.recordDynamicParseWithMeta(dynamicPlatform, code, channel, meta, elapsed)
 		} else {
-			h.stats.RecordParse(PlatformUnknown, code, channel, elapsed)
+			h.stats.recordParseWithMeta(PlatformUnknown, code, channel, meta, elapsed)
 		}
 		return
 	}
-	h.stats.RecordParse(routePlatform, code, channel, elapsed)
+	h.stats.recordParseWithMeta(routePlatform, code, channel, meta, elapsed)
 }
 
 func (h *Handler) deriveCacheableParseKey(path, rawQuery string) (cacheKey, string, bool) {
@@ -348,9 +348,10 @@ func (h *Handler) tryServeFreshCachedParseProbe(w http.ResponseWriter, r *http.R
 	if key != nil {
 		channel = ChannelOwner
 	}
+	reqMeta := parseRequestMetaForRequest(r, probe.platform)
 	if key != nil && !key.AllowsPlatform(probe.platform) {
 		key.recordUnauthorized()
-		h.recordParseTelemetry(probe.platform, "", OutcomeUnauthorized, ChannelOwner, time.Since(wallStart))
+		h.recordParseTelemetry(probe.platform, "", OutcomeUnauthorized, ChannelOwner, reqMeta, time.Since(wallStart))
 		rejectUnauthorizedWithMessage(w, r, parser, "当前凭据无权访问该平台")
 		return true
 	}
@@ -359,7 +360,7 @@ func (h *Handler) tryServeFreshCachedParseProbe(w http.ResponseWriter, r *http.R
 	snap := h.currentPolicySnapshot()
 	if snap.IsPlatformDisabled(probe.platform) {
 		res := circuitBreakerOpenResponse(probe.platform, disabledPlatformRetryAfterSeconds)
-		h.recordParseTelemetry(probe.platform, res.platform, res.code, channel, time.Since(wallStart))
+		h.recordParseTelemetry(probe.platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
 		if key != nil {
 			key.recordCachedParseStatus(res.status)
 		}
@@ -373,7 +374,8 @@ func (h *Handler) tryServeFreshCachedParseProbe(w http.ResponseWriter, r *http.R
 	if !fresh {
 		return false
 	}
-	h.stats.recordCachedParse(probe.platform, res.platform, res.code, channel, time.Since(wallStart))
+	reqMeta.bilibiliMultiPart = probe.platform == "bilibili" && res.multiItem
+	h.stats.recordCachedParseWithMeta(probe.platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
 	if key != nil {
 		key.recordCachedParseStatus(res.status)
 	}
@@ -618,7 +620,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method != http.MethodGet {
 		if isParse {
-			h.stats.RecordParse(h.ParsePlatform(r.URL.RawQuery), "INVALID_INPUT", channel, time.Since(wallStart))
+			p := h.ParsePlatform(r.URL.RawQuery)
+			h.stats.recordParseWithMeta(p, "INVALID_INPUT", channel, parseRequestMetaForRequest(r, p), time.Since(wallStart))
 		}
 		w.Header().Set("Allow", "GET")
 		sendError(w, 405, "仅支持 GET 请求")
@@ -627,7 +630,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	version, scalar := queryValue(r.URL.RawQuery, "schema_version")
 	if !scalar || version != unified.SchemaVersion {
 		if isParse {
-			h.stats.RecordParse(h.ParsePlatform(r.URL.RawQuery), "INVALID_INPUT", channel, time.Since(wallStart))
+			p := h.ParsePlatform(r.URL.RawQuery)
+			h.stats.recordParseWithMeta(p, "INVALID_INPUT", channel, parseRequestMetaForRequest(r, p), time.Since(wallStart))
 		}
 		sendError(w, 409, schemaVersionConflictMessage(r.Context()))
 		return
@@ -639,37 +643,42 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	input, scalar := queryValue(r.URL.RawQuery, "url")
 	source := InputURL(input)
 	platform := h.catalog.PlatformForURL(source)
+	reqMeta := parseRequestMeta{
+		trafficSource:        ClassifyTrafficSource(r.UserAgent()),
+		isResolve:            path == "/api/resolve",
+		bilibiliExplicitPart: platform == "bilibili" && hasBilibiliExplicitPart(source),
+	}
 	requested, requestedScalar := queryValue(r.URL.RawQuery, "platform")
 	// Absence is different from an explicit array assignment.
 	if !queryPresent(r.URL.RawQuery, "platform") {
 		requested, requestedScalar = "all", true
 	}
 	if !scalar || source == "" || !requestedScalar || !h.catalog.ValidInputURL(source) {
-		h.stats.RecordParse(platform, "INVALID_INPUT", channel, time.Since(wallStart))
+		h.stats.recordParseWithMeta(platform, "INVALID_INPUT", channel, reqMeta, time.Since(wallStart))
 		sendError(w, 400, "请输入对应平台的有效分享链接")
 		return
 	}
 	if platform == "" {
 		if h.genericAdapter != nil && path == "/api/parse" && requested == "all" {
 			if !ytgeneric.AllowedGenericInputURL(source) {
-				h.stats.RecordParse(PlatformUnknown, "INVALID_INPUT", channel, time.Since(wallStart))
+				h.stats.recordParseWithMeta(PlatformUnknown, "INVALID_INPUT", channel, reqMeta, time.Since(wallStart))
 				sendError(w, 400, "请输入有效的公网分享链接")
 				return
 			}
 			platform = PlatformGeneric
 		} else {
-			h.stats.RecordParse(platform, "UNSUPPORTED_PLATFORM", channel, time.Since(wallStart))
+			h.stats.recordParseWithMeta(platform, "UNSUPPORTED_PLATFORM", channel, reqMeta, time.Since(wallStart))
 			send(w, 400, unified.ContractError("UNSUPPORTED_PLATFORM", "暂不支持该平台链接解析", false))
 			return
 		}
 	} else {
 		if requested != "all" && !h.catalog.Has(requested) {
-			h.stats.RecordParse(platform, "UNSUPPORTED_PLATFORM", channel, time.Since(wallStart))
+			h.stats.recordParseWithMeta(platform, "UNSUPPORTED_PLATFORM", channel, reqMeta, time.Since(wallStart))
 			send(w, 400, unified.ContractError("UNSUPPORTED_PLATFORM", "暂不支持该平台链接解析", false))
 			return
 		}
 		if requested != "all" && requested != platform {
-			h.stats.RecordParse(platform, "INVALID_INPUT", channel, time.Since(wallStart))
+			h.stats.recordParseWithMeta(platform, "INVALID_INPUT", channel, reqMeta, time.Since(wallStart))
 			sendError(w, 400, "链接与所选平台不匹配，请切换对应平台或选择自动识别")
 			return
 		}
@@ -678,19 +687,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if authKey, viaAdm := authKeyFromContext(r.Context()); authKey != nil && !viaAdm {
 			authKey.recordUnauthorized()
 		}
-		h.recordParseTelemetry(platform, "", OutcomeUnauthorized, channel, time.Since(wallStart))
+		h.recordParseTelemetry(platform, "", OutcomeUnauthorized, channel, reqMeta, time.Since(wallStart))
 		sendError(w, http.StatusUnauthorized, "当前凭据无权访问该平台")
 		return
 	}
 	itemID, scalarID := queryValue(r.URL.RawQuery, "item_id")
 	if path == "/api/resolve" && (!scalarID || itemID == "" || len(itemID) > 256) {
-		h.stats.RecordParse(platform, "INVALID_INPUT", channel, time.Since(wallStart))
+		h.stats.recordParseWithMeta(platform, "INVALID_INPUT", channel, reqMeta, time.Since(wallStart))
 		sendError(w, 400, "缺少有效的媒体条目标识")
 		return
 	}
 	adapter := h.adapterForPlatform(platform)
 	if adapter == nil {
-		h.recordParseTelemetry(platform, "", "SERVICE_NOT_CONFIGURED", channel, time.Since(wallStart))
+		h.recordParseTelemetry(platform, "", "SERVICE_NOT_CONFIGURED", channel, reqMeta, time.Since(wallStart))
 		sendError(w, 503, "解析服务未配置完成")
 		return
 	}
@@ -703,7 +712,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	policySnap := h.currentPolicySnapshot()
 	if policySnap.IsPlatformDisabled(platform) {
 		res := circuitBreakerOpenResponse(platform, disabledPlatformRetryAfterSeconds)
-		h.recordParseTelemetry(platform, res.platform, res.code, channel, time.Since(wallStart))
+		h.recordParseTelemetry(platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
 		writeResponse(w, res)
 		return
 	}
@@ -713,7 +722,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		allowed, retryAfterSec, halfOpenGen := h.cb.Allow(platform, h.now())
 		if !allowed {
 			res := circuitBreakerOpenResponse(platform, retryAfterSec)
-			h.recordParseTelemetry(platform, res.platform, res.code, channel, time.Since(wallStart))
+			h.recordParseTelemetry(platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
 			writeResponse(w, res)
 			return
 		}
@@ -726,7 +735,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			cbCode = ""
 		}
 		h.cb.Finish(platform, cbCode, halfOpenGen, h.now())
-		h.recordParseTelemetry(platform, res.platform, res.code, channel, time.Since(wallStart))
+		reqMeta.bilibiliMultiPart = platform == "bilibili" && res.multiItem
+		h.recordParseTelemetry(platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
 		writeResponse(w, res)
 		return
 	}
@@ -737,7 +747,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		itemID:   resolveItemID,
 		debug:    debugView,
 	}
-	h.serveCachedParse(w, r, key, path, platform, parseSource, resolveItemID, debugView, channel, wallStart)
+	h.serveCachedParse(w, r, key, path, platform, parseSource, resolveItemID, debugView, channel, reqMeta, wallStart)
 }
 
 func (h *Handler) serveCachedParse(
@@ -747,13 +757,15 @@ func (h *Handler) serveCachedParse(
 	path, platform, source, itemID string,
 	debug bool,
 	channel string,
+	reqMeta parseRequestMeta,
 	wallStart time.Time,
 ) {
 	if res, ok := h.cache.getFresh(key, h.now()); ok {
 		if authKey, _ := authKeyFromContext(r.Context()); authKey != nil {
 			authKey.counters.cacheHits.Add(1)
 		}
-		h.stats.recordCachedParse(platform, res.platform, res.code, channel, time.Since(wallStart))
+		reqMeta.bilibiliMultiPart = platform == "bilibili" && res.multiItem
+		h.stats.recordCachedParseWithMeta(platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
 		w.Header().Set("X-DokiTool-Cache", "hit")
 		writeResponse(w, res)
 		return
@@ -765,7 +777,8 @@ func (h *Handler) serveCachedParse(
 		if authKey, _ := authKeyFromContext(r.Context()); authKey != nil {
 			authKey.counters.cacheHits.Add(1)
 		}
-		h.stats.recordCachedParse(platform, res.platform, res.code, channel, time.Since(wallStart))
+		reqMeta.bilibiliMultiPart = platform == "bilibili" && res.multiItem
+		h.stats.recordCachedParseWithMeta(platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
 		w.Header().Set("X-DokiTool-Cache", "hit")
 		writeResponse(w, res)
 		return
@@ -783,7 +796,8 @@ func (h *Handler) serveCachedParse(
 				if staleRes, ok := h.cache.getStaleLocked(key, now, curSnap.Cache.StaleIfErrorTTL); ok {
 					h.cache.mu.Unlock()
 					h.stats.recordCacheStaleHit(channel)
-					h.recordParseTelemetry(platform, staleRes.platform, staleRes.code, channel, time.Since(wallStart))
+					reqMeta.bilibiliMultiPart = platform == "bilibili" && staleRes.multiItem
+					h.recordParseTelemetry(platform, staleRes.platform, staleRes.code, channel, reqMeta, time.Since(wallStart))
 					w.Header().Set("X-DokiTool-Cache", "stale")
 					writeResponse(w, staleRes)
 					return
@@ -791,7 +805,7 @@ func (h *Handler) serveCachedParse(
 			}
 			h.cache.mu.Unlock()
 			res := circuitBreakerOpenResponse(platform, retryAfterSec)
-			h.recordParseTelemetry(platform, res.platform, res.code, channel, time.Since(wallStart))
+			h.recordParseTelemetry(platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
 			writeResponse(w, res)
 			return
 		}
@@ -817,7 +831,8 @@ func (h *Handler) serveCachedParse(
 			h.stats.recordCacheStaleHit(channel)
 			w.Header().Set("X-DokiTool-Cache", "stale")
 		}
-		h.recordParseTelemetry(platform, call.res.platform, call.res.code, channel, time.Since(wallStart))
+		reqMeta.bilibiliMultiPart = platform == "bilibili" && call.res.multiItem
+		h.recordParseTelemetry(platform, call.res.platform, call.res.code, channel, reqMeta, time.Since(wallStart))
 		writeResponse(w, call.res)
 	case <-r.Context().Done():
 		h.cache.onWaiterCanceled(key, call)
@@ -1081,8 +1096,12 @@ func (h *Handler) executeParse(
 		return errorResult(502, "解析接口合同校验失败", actualPlatform)
 	}
 	res, ok := encodeResponse(200, payload)
-	if platform == PlatformGeneric && ok {
-		res.platform = actualPlatform
+	if ok {
+		if platform == PlatformGeneric {
+			res.platform = actualPlatform
+		} else if platform == "bilibili" {
+			res.multiItem = len(unified.Slice(unified.Map(payload["data"])["items"])) > 1
+		}
 	}
 	return res, payload, ok
 }

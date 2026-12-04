@@ -9,6 +9,19 @@ export interface RequestChannelBreakdown {
   owner: number;
 }
 
+export interface RequestTrafficSourceBreakdown {
+  organic: number;
+  patrol: number;
+  smoke: number;
+}
+
+export interface RequestEndpointSignals {
+  parse_requests: number;
+  resolve_requests: number;
+  bilibili_explicit_part_requests: number;
+  bilibili_multi_part_parses?: number;
+}
+
 export interface PlatformOutcomeCount {
   platform: string;
   code: string;
@@ -19,6 +32,8 @@ export interface PlatformOutcomeCount {
 export interface RequestStatsSnapshot {
   total: number;
   by_channel: RequestChannelBreakdown;
+  by_traffic_source?: RequestTrafficSourceBreakdown;
+  endpoint_signals?: RequestEndpointSignals;
   by_platform_code_channel: PlatformOutcomeCount[];
 }
 
@@ -172,6 +187,11 @@ export interface YouTubeHelperStatsSnapshot {
   challenge_lru_entries: number;
   challenge_lru_hits: number;
   challenge_lru_misses: number;
+  finalize_requests?: number;
+  finalize_ok?: number;
+  finalize_errors?: number;
+  finalize_latency_sum_ms?: number;
+  finalize_latency_max_ms?: number;
 }
 
 export interface TikTokRiskStatsSnapshot {
@@ -248,6 +268,9 @@ export interface ShanghaiChannelStats {
   stage_latency_ms?: ShanghaiStageLatency;
   dns_cache_hits?: number;
   dns_cache_misses?: number;
+  dns_host_timeouts?: number;
+  dns_host_errors?: number;
+  dns_non_public_rejected?: number;
 }
 
 export interface ShanghaiChannelBreakdown {
@@ -316,6 +339,11 @@ export interface DailyStatsBucket {
   failed: number;
   cache_hits: number;
   shanghai_hits: number;
+  synthetic_probe_total?: number;
+  youtube_finalize_ok?: number;
+  youtube_finalize_failed?: number;
+  tiktok_finalize_ok?: number;
+  tiktok_finalize_failed?: number;
   latency_ms: DailyLatencySummary;
   by_platform: Record<string, DailyPlatformStats>;
 }

@@ -533,7 +533,7 @@ func (c *Client) ResolveOriginal(parent context.Context, videoID string) (rows [
 	var dnsMeta dnsCheckTelemetry
 	rows, reason, dnsMeta, err = c.validateResponseWithTelemetry(valCtx, videoID, payload)
 	c.stats.recordStageDuration(parent, platDouyinIdx, stageValidate, time.Since(valStart))
-	c.stats.recordDNSCacheStats(parent, platDouyinIdx, dnsMeta.cacheHits, dnsMeta.cacheMisses, dnsMeta.lookupDur)
+	c.stats.recordDNSCacheStats(parent, platDouyinIdx, dnsMeta)
 	return rows, err
 }
 
@@ -591,7 +591,7 @@ func (c *Client) ResolveWork(parent context.Context, awemeID string) (work *douy
 	var dnsMeta dnsCheckTelemetry
 	work, reason, dnsMeta, err = c.validateWorkResponseWithTelemetry(valCtx, awemeID, payload)
 	c.stats.recordStageDuration(parent, platDouyinIdx, stageValidate, time.Since(valStart))
-	c.stats.recordDNSCacheStats(parent, platDouyinIdx, dnsMeta.cacheHits, dnsMeta.cacheMisses, dnsMeta.lookupDur)
+	c.stats.recordDNSCacheStats(parent, platDouyinIdx, dnsMeta)
 	return work, err
 }
 
@@ -664,7 +664,7 @@ func (c *Client) ResolveBilibiliPending(parent context.Context, bvid string, cid
 	var dnsMeta dnsCheckTelemetry
 	play, reason, dnsMeta, err = c.validateBilibiliResponseWithTelemetry(valCtx, bvid, cid, payload)
 	c.stats.recordStageDuration(parent, platBilibiliIdx, stageValidate, time.Since(valStart))
-	c.stats.recordDNSCacheStats(parent, platBilibiliIdx, dnsMeta.cacheHits, dnsMeta.cacheMisses, dnsMeta.lookupDur)
+	c.stats.recordDNSCacheStats(parent, platBilibiliIdx, dnsMeta)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -706,11 +706,13 @@ func (c *Client) PlatformStatsSnapshot() PlatformBreakdown {
 }
 
 type dnsCheckTelemetry struct {
-	cacheHits     uint64
-	cacheMisses   uint64
-	lookupDur     time.Duration
-	timedOut      bool
-	timedOutHosts map[string]bool
+	cacheHits        uint64
+	cacheMisses      uint64
+	lookupDur        time.Duration
+	timedOut         bool
+	timedOutHosts    map[string]bool
+	hostErrors       uint64
+	nonPublicRejects uint64
 }
 
 func (c *responseValidator) validateResponse(ctx context.Context, videoID string, payload []byte) ([]unified.Object, error) {
@@ -1506,6 +1508,8 @@ func (c *responseValidator) checkPublicHostsWithHostLimitsAndTelemetry(ctx conte
 				result[h] = false
 				if hostTimedOut {
 					timedOutHosts[h] = true
+				} else {
+					meta.hostErrors++
 				}
 				mu.Unlock()
 				return
@@ -1513,6 +1517,7 @@ func (c *responseValidator) checkPublicHostsWithHostLimitsAndTelemetry(ctx conte
 			if !allPublicIPs(ips) {
 				mu.Lock()
 				result[h] = false
+				meta.nonPublicRejects++
 				mu.Unlock()
 				return
 			}

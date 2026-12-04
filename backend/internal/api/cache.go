@@ -124,6 +124,7 @@ type cachedResponse struct {
 	body       []byte
 	retryAfter string
 	retryable  bool
+	multiItem  bool
 }
 
 type cacheEntry struct {

@@ -2379,7 +2379,7 @@ test("PR A2 MonitorApp.vue: healthy tv + closed generic breaker renders all 13 f
     assert.equal(mounted.findByTestId("yt-helper-cooldown-banner").length, 0);
     assert.equal(mounted.findByTestId("yt-helper-degraded-banner").length, 0);
 
-    // All 13 data-yt-helper-field elements present
+    // All 18 data-yt-helper-field elements present
     const fieldNames = mounted
       .findAll((n) => typeof n.props?.["data-yt-helper-field"] === "string")
       .map((n) => n.props["data-yt-helper-field"])
@@ -2394,6 +2394,11 @@ test("PR A2 MonitorApp.vue: healthy tv + closed generic breaker renders all 13 f
       "cooldown_skips",
       "disabled_by_config",
       "enabled",
+      "finalize_errors",
+      "finalize_latency_max_ms",
+      "finalize_latency_sum_ms",
+      "finalize_ok",
+      "finalize_requests",
       "in_cooldown",
       "refresh_attempts",
       "refresh_failures",

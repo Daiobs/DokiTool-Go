@@ -254,8 +254,16 @@ type decodedFinalizeRequest struct {
 
 // Finalize implements POST /api/youtube/finalize?schema_version=1.0.
 // It never makes any network request to googlevideo.com or youtube.com.
-func (h *Helper) Finalize(ctx context.Context, body []byte, debug bool) (unified.Object, int) {
-	if h == nil || h.sandbox == nil {
+func (h *Helper) Finalize(ctx context.Context, body []byte, debug bool) (resp unified.Object, status int) {
+	if h == nil {
+		return unified.ContractError("SERVICE_NOT_CONFIGURED", "YouTube 助手服务尚未配置", false), http.StatusServiceUnavailable
+	}
+	start := time.Now()
+	defer func() {
+		ok := status == http.StatusOK && unified.Str(resp["code"]) == "OK"
+		h.recordFinalize(ok, time.Since(start))
+	}()
+	if h.sandbox == nil {
 		return unified.ContractError("SERVICE_NOT_CONFIGURED", "YouTube 助手服务尚未配置", false), http.StatusServiceUnavailable
 	}
 	if h.disabled.Load() {

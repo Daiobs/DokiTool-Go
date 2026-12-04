@@ -81,16 +81,21 @@ func (r *dailyPlatformRecord) snapshot() (DailyPlatformStats, bool) {
 }
 
 type dailyBucket struct {
-	valid        bool
-	dayID        int64
-	total        uint64
-	ok           uint64
-	failed       uint64
-	cacheHits    uint64
-	shanghaiHits uint64
-	latencyBins  [11]uint64
-	maxMS        uint64
-	byPlatform   map[string]*dailyPlatformRecord
+	valid                 bool
+	dayID                 int64
+	total                 uint64
+	ok                    uint64
+	failed                uint64
+	cacheHits             uint64
+	shanghaiHits          uint64
+	syntheticProbeTotal   uint64
+	youtubeFinalizeOK     uint64
+	youtubeFinalizeFailed uint64
+	tiktokFinalizeOK      uint64
+	tiktokFinalizeFailed  uint64
+	latencyBins           [11]uint64
+	maxMS                 uint64
+	byPlatform            map[string]*dailyPlatformRecord
 }
 
 func (b *dailyBucket) reset(dayID int64) {
@@ -125,6 +130,11 @@ func (b *dailyBucket) snapshotForDay(dayID int64) DailyStatsBucket {
 	out.Failed = b.failed
 	out.CacheHits = b.cacheHits
 	out.ShanghaiHits = b.shanghaiHits
+	out.SyntheticProbeTotal = b.syntheticProbeTotal
+	out.YouTubeFinalizeOK = b.youtubeFinalizeOK
+	out.YouTubeFinalizeFailed = b.youtubeFinalizeFailed
+	out.TikTokFinalizeOK = b.tiktokFinalizeOK
+	out.TikTokFinalizeFailed = b.tiktokFinalizeFailed
 	out.LatencyMS = DailyLatencySummary{
 		P50MS: computeLatencyQuantileMS(b.latencyBins, b.maxMS, 50),
 		P95MS: computeLatencyQuantileMS(b.latencyBins, b.maxMS, 95),
@@ -211,13 +221,16 @@ func (s *Stats) getHourlyBucketLocked(now time.Time) *hourlyBucket {
 	return b
 }
 
-func (s *Stats) recordWindowOutcomeLocked(now time.Time, platform string, cIdx int, elapsed time.Duration) {
+func (s *Stats) recordWindowOutcomeLocked(now time.Time, platform string, cIdx int, isSynthetic bool, elapsed time.Duration) {
 	db := s.getDailyBucketLocked(now)
 	db.total++
 	if cIdx == outcomeOKIdx {
 		db.ok++
 	} else {
 		db.failed++
+	}
+	if isSynthetic {
+		db.syntheticProbeTotal++
 	}
 	observeLatencyBins(&db.latencyBins, &db.maxMS, elapsed)
 	prec := db.getOrCreatePlatform(platform)

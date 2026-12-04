@@ -41,15 +41,20 @@ type persistedDailyPlatform struct {
 }
 
 type persistedDailyBucket struct {
-	Date         string                            `json:"date"`
-	Total        uint64                            `json:"total"`
-	OK           uint64                            `json:"ok"`
-	Failed       uint64                            `json:"failed"`
-	CacheHits    uint64                            `json:"cache_hits"`
-	ShanghaiHits uint64                            `json:"shanghai_hits"`
-	LatencyBins  [11]uint64                        `json:"latency_bins"`
-	MaxMS        uint64                            `json:"max_ms"`
-	ByPlatform   map[string]persistedDailyPlatform `json:"by_platform"`
+	Date                  string                            `json:"date"`
+	Total                 uint64                            `json:"total"`
+	OK                    uint64                            `json:"ok"`
+	Failed                uint64                            `json:"failed"`
+	CacheHits             uint64                            `json:"cache_hits"`
+	ShanghaiHits          uint64                            `json:"shanghai_hits"`
+	SyntheticProbeTotal   uint64                            `json:"synthetic_probe_total,omitempty"`
+	YouTubeFinalizeOK     uint64                            `json:"youtube_finalize_ok,omitempty"`
+	YouTubeFinalizeFailed uint64                            `json:"youtube_finalize_failed,omitempty"`
+	TikTokFinalizeOK      uint64                            `json:"tiktok_finalize_ok,omitempty"`
+	TikTokFinalizeFailed  uint64                            `json:"tiktok_finalize_failed,omitempty"`
+	LatencyBins           [11]uint64                        `json:"latency_bins"`
+	MaxMS                 uint64                            `json:"max_ms"`
+	ByPlatform            map[string]persistedDailyPlatform `json:"by_platform"`
 }
 
 type persistedHourlyBucket struct {
@@ -279,6 +284,11 @@ func (s *Stats) LoadSnapshot(path string, logf func(string, ...any)) error {
 		slot.total += okCount + failCount
 		slot.cacheHits += d.CacheHits
 		slot.shanghaiHits += d.ShanghaiHits
+		slot.syntheticProbeTotal += d.SyntheticProbeTotal
+		slot.youtubeFinalizeOK += d.YouTubeFinalizeOK
+		slot.youtubeFinalizeFailed += d.YouTubeFinalizeFailed
+		slot.tiktokFinalizeOK += d.TikTokFinalizeOK
+		slot.tiktokFinalizeFailed += d.TikTokFinalizeFailed
 		for b := 0; b < len(slot.latencyBins); b++ {
 			slot.latencyBins[b] += d.LatencyBins[b]
 		}
@@ -354,7 +364,9 @@ func (s *Stats) SaveSnapshot(path string) error {
 		if !b.valid || b.dayID != dID {
 			continue
 		}
-		if b.total == 0 && b.cacheHits == 0 && b.shanghaiHits == 0 {
+		if b.total == 0 && b.cacheHits == 0 && b.shanghaiHits == 0 &&
+			b.syntheticProbeTotal == 0 && b.youtubeFinalizeOK == 0 && b.youtubeFinalizeFailed == 0 &&
+			b.tiktokFinalizeOK == 0 && b.tiktokFinalizeFailed == 0 {
 			continue
 		}
 		byPlat := make(map[string]persistedDailyPlatform, len(b.byPlatform))
@@ -384,15 +396,20 @@ func (s *Stats) SaveSnapshot(path string) error {
 			}
 		}
 		dailyOut = append(dailyOut, persistedDailyBucket{
-			Date:         formatShanghaiDayID(dID),
-			Total:        b.total,
-			OK:           b.ok,
-			Failed:       b.failed,
-			CacheHits:    b.cacheHits,
-			ShanghaiHits: b.shanghaiHits,
-			LatencyBins:  b.latencyBins,
-			MaxMS:        b.maxMS,
-			ByPlatform:   byPlat,
+			Date:                  formatShanghaiDayID(dID),
+			Total:                 b.total,
+			OK:                    b.ok,
+			Failed:                b.failed,
+			CacheHits:             b.cacheHits,
+			ShanghaiHits:          b.shanghaiHits,
+			SyntheticProbeTotal:   b.syntheticProbeTotal,
+			YouTubeFinalizeOK:     b.youtubeFinalizeOK,
+			YouTubeFinalizeFailed: b.youtubeFinalizeFailed,
+			TikTokFinalizeOK:      b.tiktokFinalizeOK,
+			TikTokFinalizeFailed:  b.tiktokFinalizeFailed,
+			LatencyBins:           b.latencyBins,
+			MaxMS:                 b.maxMS,
+			ByPlatform:            byPlat,
 		})
 	}
 

@@ -58,6 +58,7 @@ DEFAULT_IPV6_PROBE_TIMEOUT = 1.5
 DEFAULT_IDLE_CONNECTION_TTL = 55.0
 DEFAULT_YOUTUBE_CONTEXT_WARN_MS = 2000
 DEFAULT_YOUTUBE_CONTEXT_FAIL_MS = 15000
+DEFAULT_USER_AGENT = "DokiTool-ProdSmoke/1.0"
 MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024
 
 VALID_TIERS: tuple[str, ...] = ("tier-a", "tier-b", "all")
@@ -697,8 +698,13 @@ class OriginLockedClient:
         dialer: _DualStackDialer | None = None,
         ssl_context: ssl.SSLContext | None = None,
         use_env_proxies: bool = True,
+        user_agent: str = DEFAULT_USER_AGENT,
     ) -> None:
         self.origin, self.scheme, self.netloc = parse_base_url(base_url)
+        ua = str(user_agent or DEFAULT_USER_AGENT).strip()
+        if not ua or "\r" in ua or "\n" in ua:
+            raise SmokeError("invalid user_agent header")
+        self.user_agent = ua
         parsed = urllib.parse.urlsplit(self.origin)
         self.host = parsed.hostname or ""
         self.port = int(parsed.port or (443 if self.scheme == "https" else 80))
@@ -852,7 +858,7 @@ class OriginLockedClient:
         headers: dict[str, str] = {
             "Accept": accept,
             "Accept-Encoding": "identity",
-            "User-Agent": "DokiTool-ProdSmoke/1.0",
+            "User-Agent": self.user_agent,
             "Connection": "keep-alive",
         }
         if self.scheme == "http" and self._proxy is not None:

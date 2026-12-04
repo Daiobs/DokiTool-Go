@@ -91,6 +91,25 @@ const challengeLruQueries = computed(
   () => challengeLruHits.value + challengeLruMisses.value,
 );
 
+const finalizeRequests = computed(() =>
+  safeCount(props.helper.finalize_requests),
+);
+const finalizeOk = computed(() => safeCount(props.helper.finalize_ok));
+const finalizeErrors = computed(() => safeCount(props.helper.finalize_errors));
+const finalizeLatencySumMs = computed(() =>
+  safeCount(props.helper.finalize_latency_sum_ms),
+);
+const finalizeLatencyMaxMs = computed(() =>
+  safeCount(props.helper.finalize_latency_max_ms),
+);
+const finalizeSuccessRateLabel = computed(() =>
+  formatPercent(finalizeOk.value, finalizeRequests.value, 1),
+);
+const finalizeAvgMsLabel = computed(() => {
+  if (finalizeRequests.value <= 0) return "0 ms";
+  return `${Math.round(finalizeLatencySumMs.value / finalizeRequests.value)} ms`;
+});
+
 const refreshSuccessRateLabel = computed(() =>
   formatPercent(refreshSuccesses.value, refreshAttempts.value, 1),
 );
@@ -416,6 +435,63 @@ const statusFlagRows = computed<HelperStatusRow[]>(() => {
             <span class="mon-yth-stat__sub">
               累计查询 {{ challengeLruQueries }}
             </span>
+          </div>
+        </div>
+      </div>
+
+      <div class="mon-yth-panel">
+        <div class="mon-yth-panel__head">
+          <h3 class="mon-yth-panel__title">Finalize 解密调用统计</h3>
+          <span class="sp-badge sp-badge--muted">
+            成功率 {{ finalizeSuccessRateLabel }}
+          </span>
+        </div>
+        <div class="mon-yth-metrics-grid">
+          <div class="mon-yth-stat" data-yt-helper-field="finalize_requests">
+            <span class="mon-yth-stat__label">Finalize 请求</span>
+            <span class="mon-yth-stat__value">{{ finalizeRequests }}</span>
+            <span class="mon-yth-stat__sub">finalize_requests</span>
+          </div>
+
+          <div class="mon-yth-stat" data-yt-helper-field="finalize_ok">
+            <span class="mon-yth-stat__label">解密成功</span>
+            <span class="mon-yth-stat__value mon-text-ok">
+              {{ finalizeOk }}
+            </span>
+            <span class="mon-yth-stat__sub">
+              成功率 {{ finalizeSuccessRateLabel }}
+            </span>
+          </div>
+
+          <div class="mon-yth-stat" data-yt-helper-field="finalize_errors">
+            <span class="mon-yth-stat__label">解密失败</span>
+            <span
+              class="mon-yth-stat__value"
+              :class="finalizeErrors > 0 ? 'mon-text-warn' : ''"
+            >
+              {{ finalizeErrors }}
+            </span>
+            <span class="mon-yth-stat__sub">finalize_errors</span>
+          </div>
+
+          <div
+            class="mon-yth-stat"
+            data-yt-helper-field="finalize_latency_sum_ms"
+          >
+            <span class="mon-yth-stat__label">平均耗时</span>
+            <span class="mon-yth-stat__value">{{ finalizeAvgMsLabel }}</span>
+            <span class="mon-yth-stat__sub">
+              累计 {{ finalizeLatencySumMs }} ms
+            </span>
+          </div>
+
+          <div
+            class="mon-yth-stat"
+            data-yt-helper-field="finalize_latency_max_ms"
+          >
+            <span class="mon-yth-stat__label">最大耗时</span>
+            <span class="mon-yth-stat__value">{{ finalizeLatencyMaxMs }} ms</span>
+            <span class="mon-yth-stat__sub">finalize_latency_max_ms</span>
           </div>
         </div>
       </div>

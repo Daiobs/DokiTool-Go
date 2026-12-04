@@ -21,11 +21,35 @@ type RequestChannelBreakdown struct {
 	Owner     uint64 `json:"owner"`
 }
 
+// RequestTrafficSourceBreakdown separates parse/resolve requests into organic
+// traffic vs automated DokiTool patrol/smoke probes inferred heuristically from
+// the unauthenticated User-Agent header (observability only; not a trusted
+// identity and never grants rate-limit or admission exemptions).
+type RequestTrafficSourceBreakdown struct {
+	Organic uint64 `json:"organic"`
+	Patrol  uint64 `json:"patrol"`
+	Smoke   uint64 `json:"smoke"`
+}
+
+// RequestEndpointSignals exposes low-cardinality route and query/response-shape
+// signals for capacity planning without recording any URLs, IDs, or query values.
+type RequestEndpointSignals struct {
+	ParseRequests                uint64 `json:"parse_requests"`
+	ResolveRequests              uint64 `json:"resolve_requests"`
+	BilibiliExplicitPartRequests uint64 `json:"bilibili_explicit_part_requests"`
+	BilibiliMultiPartParses      uint64 `json:"bilibili_multi_part_parses"`
+}
+
 // RequestStatsSnapshot summarizes parse/resolve request outcomes across closed dimensions.
+// Because Snapshot reads independent lock-free atomic groups without a stop-the-world
+// barrier, sums across Total, ByTrafficSource, and EndpointSignals may differ transiently
+// by in-flight requests under active load and converge to exact equality at quiescence.
 type RequestStatsSnapshot struct {
-	Total                 uint64                  `json:"total"`
-	ByChannel             RequestChannelBreakdown `json:"by_channel"`
-	ByPlatformCodeChannel []PlatformOutcomeCount  `json:"by_platform_code_channel"`
+	Total                 uint64                        `json:"total"`
+	ByChannel             RequestChannelBreakdown       `json:"by_channel"`
+	ByTrafficSource       RequestTrafficSourceBreakdown `json:"by_traffic_source"`
+	EndpointSignals       RequestEndpointSignals        `json:"endpoint_signals"`
+	ByPlatformCodeChannel []PlatformOutcomeCount        `json:"by_platform_code_channel"`
 }
 
 // CacheChannelCounts reports parseCache and singleflight outcomes for one channel (or total).
@@ -107,14 +131,19 @@ type DailyPlatformStats struct {
 
 // DailyStatsBucket reports one Asia/Shanghai (UTC+8) natural day aggregate bucket.
 type DailyStatsBucket struct {
-	Date         string                        `json:"date"`
-	Total        uint64                        `json:"total"`
-	OK           uint64                        `json:"ok"`
-	Failed       uint64                        `json:"failed"`
-	CacheHits    uint64                        `json:"cache_hits"`
-	ShanghaiHits uint64                        `json:"shanghai_hits"`
-	LatencyMS    DailyLatencySummary           `json:"latency_ms"`
-	ByPlatform   map[string]DailyPlatformStats `json:"by_platform"`
+	Date                  string                        `json:"date"`
+	Total                 uint64                        `json:"total"`
+	OK                    uint64                        `json:"ok"`
+	Failed                uint64                        `json:"failed"`
+	CacheHits             uint64                        `json:"cache_hits"`
+	ShanghaiHits          uint64                        `json:"shanghai_hits"`
+	SyntheticProbeTotal   uint64                        `json:"synthetic_probe_total"`
+	YouTubeFinalizeOK     uint64                        `json:"youtube_finalize_ok"`
+	YouTubeFinalizeFailed uint64                        `json:"youtube_finalize_failed"`
+	TikTokFinalizeOK      uint64                        `json:"tiktok_finalize_ok"`
+	TikTokFinalizeFailed  uint64                        `json:"tiktok_finalize_failed"`
+	LatencyMS             DailyLatencySummary           `json:"latency_ms"`
+	ByPlatform            map[string]DailyPlatformStats `json:"by_platform"`
 }
 
 // HourlyStatsBucket reports one Asia/Shanghai (UTC+8) clock hour aggregate bucket.

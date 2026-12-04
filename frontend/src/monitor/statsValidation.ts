@@ -98,7 +98,14 @@ export function isValidYouTubeHelperStats(
     typeof raw.in_cooldown === "boolean" &&
     isNonNegFiniteNum(raw.challenge_lru_entries) &&
     isNonNegFiniteNum(raw.challenge_lru_hits) &&
-    isNonNegFiniteNum(raw.challenge_lru_misses)
+    isNonNegFiniteNum(raw.challenge_lru_misses) &&
+    (raw.finalize_requests === undefined || isNonNegFiniteNum(raw.finalize_requests)) &&
+    (raw.finalize_ok === undefined || isNonNegFiniteNum(raw.finalize_ok)) &&
+    (raw.finalize_errors === undefined || isNonNegFiniteNum(raw.finalize_errors)) &&
+    (raw.finalize_latency_sum_ms === undefined ||
+      isNonNegFiniteNum(raw.finalize_latency_sum_ms)) &&
+    (raw.finalize_latency_max_ms === undefined ||
+      isNonNegFiniteNum(raw.finalize_latency_max_ms))
   );
 }
 
@@ -177,6 +184,24 @@ function isValidOptionalShanghaiTelemetry(
   if (
     raw.dns_cache_misses !== undefined &&
     !isNonNegFiniteNum(raw.dns_cache_misses)
+  ) {
+    return false;
+  }
+  if (
+    raw.dns_host_timeouts !== undefined &&
+    !isNonNegFiniteNum(raw.dns_host_timeouts)
+  ) {
+    return false;
+  }
+  if (
+    raw.dns_host_errors !== undefined &&
+    !isNonNegFiniteNum(raw.dns_host_errors)
+  ) {
+    return false;
+  }
+  if (
+    raw.dns_non_public_rejected !== undefined &&
+    !isNonNegFiniteNum(raw.dns_non_public_rejected)
   ) {
     return false;
   }
@@ -259,6 +284,20 @@ function isValidDailyBucket(raw: unknown): raw is DailyStatsBucket {
   ) {
     return false;
   }
+  if (
+    (raw.synthetic_probe_total !== undefined &&
+      !isNonNegFiniteNum(raw.synthetic_probe_total)) ||
+    (raw.youtube_finalize_ok !== undefined &&
+      !isNonNegFiniteNum(raw.youtube_finalize_ok)) ||
+    (raw.youtube_finalize_failed !== undefined &&
+      !isNonNegFiniteNum(raw.youtube_finalize_failed)) ||
+    (raw.tiktok_finalize_ok !== undefined &&
+      !isNonNegFiniteNum(raw.tiktok_finalize_ok)) ||
+    (raw.tiktok_finalize_failed !== undefined &&
+      !isNonNegFiniteNum(raw.tiktok_finalize_failed))
+  ) {
+    return false;
+  }
   if (!isRecord(raw.latency_ms)) return false;
   if (
     !isFiniteNum(raw.latency_ms.p50_ms) ||
@@ -296,6 +335,32 @@ export function isValidStatsSnapshot(raw: unknown): raw is StatsSnapshot {
     !isFiniteNum(raw.requests.total) ||
     !isRecord(raw.requests.by_channel) ||
     !Array.isArray(raw.requests.by_platform_code_channel)
+  ) {
+    return false;
+  }
+
+  if (
+    raw.requests.by_traffic_source !== undefined &&
+    (!isRecord(raw.requests.by_traffic_source) ||
+      !isNonNegFiniteNum(raw.requests.by_traffic_source.organic) ||
+      !isNonNegFiniteNum(raw.requests.by_traffic_source.patrol) ||
+      !isNonNegFiniteNum(raw.requests.by_traffic_source.smoke))
+  ) {
+    return false;
+  }
+
+  if (
+    raw.requests.endpoint_signals !== undefined &&
+    (!isRecord(raw.requests.endpoint_signals) ||
+      !isNonNegFiniteNum(raw.requests.endpoint_signals.parse_requests) ||
+      !isNonNegFiniteNum(raw.requests.endpoint_signals.resolve_requests) ||
+      !isNonNegFiniteNum(
+        raw.requests.endpoint_signals.bilibili_explicit_part_requests,
+      ) ||
+      (raw.requests.endpoint_signals.bilibili_multi_part_parses !== undefined &&
+        !isNonNegFiniteNum(
+          raw.requests.endpoint_signals.bilibili_multi_part_parses,
+        )))
   ) {
     return false;
   }

@@ -43,6 +43,7 @@ if str(_SMOKE_DIR) not in sys.path:
 import smoke  # noqa: E402
 
 PATROL_VERSION = 1
+PATROL_USER_AGENT = "DokiTool-Patrol/1.0"
 MAX_PATROL_SNAPSHOT_BYTES = 256 * 1024
 MAX_IMPORT_SMOKE_BYTES = 2 * 1024 * 1024
 MAX_PATROL_PLATFORMS = 64
@@ -516,6 +517,7 @@ def run_preflight(
         clock=clock,
         timeout_seconds=timeout,
         min_parse_interval=smoke.DEFAULT_MIN_PARSE_INTERVAL,
+        user_agent=PATROL_USER_AGENT,
     ) as client:
         runner = smoke.SmokeRunner(
             client,
@@ -788,6 +790,7 @@ def main(argv: Sequence[str] | None = None, *, clock: smoke.Clock | None = None)
                 clock=clock,
                 timeout_seconds=args.timeout,
                 min_parse_interval=smoke.DEFAULT_MIN_PARSE_INTERVAL,
+                user_agent=PATROL_USER_AGENT,
             ) as client:
                 runner = smoke.SmokeRunner(
                     client,

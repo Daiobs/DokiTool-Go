@@ -722,6 +722,62 @@ class PlatformPatrolTests(unittest.TestCase):
             self.assertIn("dailymotion", imp_ids)
             self.assertEqual(imported["summary"]["fail"], 0)
 
+    def test_patrol_sends_dedicated_patrol_user_agent(self) -> None:
+        import http.server
+        import threading
+
+        seen_uas: list[str] = []
+
+        class _UAHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                seen_uas.append(self.headers.get("User-Agent", ""))
+                body = json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "code": "OK",
+                        "data": {
+                            "platforms": [
+                                {"id": "douyin", "name": "抖音", "site_url": "https://www.douyin.com/", "icon": "/platforms/douyin.png", "capabilities": ["video"]}
+                            ]
+                        },
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _UAHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            samples = {
+                "expected_platforms": ["douyin"],
+                "platforms": {},
+                "tier_b_platforms": {},
+            }
+            passed, _report = patrol.run_preflight(
+                base_url=base,
+                samples=samples,
+                snapshot_path=None,
+                out_path=None,
+                out_mode=0o600,
+                expect_group=None,
+                timeout=5.0,
+            )
+            self.assertTrue(passed)
+            self.assertTrue(seen_uas, "expected at least one preflight request")
+            self.assertTrue(all(ua == patrol.PATROL_USER_AGENT for ua in seen_uas), msg=f"seen UAs: {seen_uas}")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()
