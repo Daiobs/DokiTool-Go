@@ -1,4 +1,5 @@
 import {
+  OFFSCREEN_KIND_BRIDGE_MATRIX,
   hasClientExtensionCapability,
   type ClientCapabilityEnvironment,
 } from "../extensionRelease";
@@ -13,6 +14,8 @@ import {
 export interface ExecutionPlanInput {
   /** Delivery kind from unified-v1 contract (`file`, `mux`, `hls`, `segments`, `pair`, etc.) */
   deliveryKind: string;
+  /** HLS manifest scope (`"single"` vs `"adaptive"`), used when `deliveryKind === "hls"` */
+  hlsScope?: "single" | "adaptive";
   /** True when the variant is a silent split video (`has_audio === false`) with a compatible audio pair */
   hasSplitMuxPair?: boolean;
   /** True when the media requires a client-side session/helper (e.g. `extra.youtube_helper`) */
@@ -34,6 +37,7 @@ export interface ExecutionPlanInput {
 export type ExecutionChannel =
   | "extension_youtube_mux"
   | "extension_mux"
+  | "extension_hls"
   | "extension_direct"
   | "web_sw_stream"
   | "browser_direct"
@@ -44,6 +48,7 @@ export type PreActionDeliveryNoticeKind =
   | "cors_manual_save"
   | "extension_direct_required"
   | "extension_mux_required"
+  | "extension_hls_required"
   | "hls_browser_cors_notice";
 
 export interface ExecutionPlan {
@@ -66,15 +71,28 @@ export function resolveExecutionPlan(
   option: ExecutionPlanInput,
   env: ClientCapabilityEnvironment,
 ): ExecutionPlan {
-  const extDashMux = hasClientExtensionCapability(env, "dash_mux");
-  const extYouTubeMux = hasClientExtensionCapability(env, "youtube_mux");
-  const extDirect = hasClientExtensionCapability(env, "direct_download");
+  const extDashMux = hasClientExtensionCapability(
+    env,
+    OFFSCREEN_KIND_BRIDGE_MATRIX.dash_mux.requiredCapability,
+  );
+  const extYouTubeMux = hasClientExtensionCapability(
+    env,
+    OFFSCREEN_KIND_BRIDGE_MATRIX.youtube_mux.requiredCapability,
+  );
+  const extDirect = hasClientExtensionCapability(
+    env,
+    OFFSCREEN_KIND_BRIDGE_MATRIX.direct_file.requiredCapability,
+  );
+  const extHls = hasClientExtensionCapability(
+    env,
+    OFFSCREEN_KIND_BRIDGE_MATRIX.hls.requiredCapability,
+  );
 
   // 1. Standard `delivery.kind === "mux"` (any platform: Bilibili, Vimeo, Reddit, Tier-2)
   if (option.deliveryKind === "mux") {
     if (extDashMux && option.whitelistedForExtension !== false) {
       return {
-        channel: "extension_mux",
+        channel: OFFSCREEN_KIND_BRIDGE_MATRIX.dash_mux.executionChannel,
         canDownload: true,
         usesExtension: true,
         requiresUpgradeNotice: false,
@@ -84,7 +102,7 @@ export function resolveExecutionPlan(
       channel: "blocked",
       canDownload: false,
       usesExtension: false,
-      requiresUpgradeNotice: true,
+      requiresUpgradeNotice: option.whitelistedForExtension !== false,
       preActionNotice: "extension_mux_required",
       reason: "extension_mux_required",
     };
@@ -94,7 +112,7 @@ export function resolveExecutionPlan(
   if (option.hasSplitMuxPair) {
     if (extYouTubeMux && option.whitelistedForExtension !== false) {
       return {
-        channel: "extension_youtube_mux",
+        channel: OFFSCREEN_KIND_BRIDGE_MATRIX.youtube_mux.executionChannel,
         canDownload: true,
         usesExtension: true,
         requiresUpgradeNotice: false,
@@ -115,7 +133,7 @@ export function resolveExecutionPlan(
   if (option.requiresClientSession) {
     if (extDirect && option.whitelistedForExtension !== false) {
       return {
-        channel: "extension_direct",
+        channel: OFFSCREEN_KIND_BRIDGE_MATRIX.direct_file.executionChannel,
         canDownload: true,
         usesExtension: true,
         requiresUpgradeNotice: false,
@@ -143,7 +161,7 @@ export function resolveExecutionPlan(
       env.swMultiRangeAvailable === false)
   ) {
     return {
-      channel: "extension_direct",
+      channel: OFFSCREEN_KIND_BRIDGE_MATRIX.direct_file.executionChannel,
       canDownload: true,
       usesExtension: true,
       requiresUpgradeNotice: false,
@@ -161,10 +179,49 @@ export function resolveExecutionPlan(
     };
   }
 
-  // 5. Web Service Worker multi-Range stream vs browser direct / manual save / HLS
+  // 4c. HLS streams (adaptive & single-stream VOD) via connected extension with `hls_download` capability
+  if (option.deliveryKind === "hls") {
+    if (extHls && option.whitelistedForExtension !== false) {
+      return {
+        channel: OFFSCREEN_KIND_BRIDGE_MATRIX.hls.executionChannel,
+        canDownload: true,
+        usesExtension: true,
+        requiresUpgradeNotice: false,
+      };
+    }
+    if (option.hlsScope === "adaptive") {
+      if (option.whitelistedForExtension !== false) {
+        return {
+          channel: "blocked",
+          canDownload: false,
+          usesExtension: false,
+          requiresUpgradeNotice: true,
+          preActionNotice: "extension_hls_required",
+          reason: "extension_hls_required",
+        };
+      }
+      return {
+        channel: "blocked",
+        canDownload: false,
+        usesExtension: false,
+        requiresUpgradeNotice: false,
+        preActionNotice: "hls_browser_cors_notice",
+        reason: "hls_unwhitelisted",
+      };
+    }
+    return {
+      channel: "browser_direct",
+      canDownload: true,
+      usesExtension: false,
+      requiresUpgradeNotice: false,
+      preActionNotice: "hls_browser_cors_notice",
+      reason: "hls_browser_cors_notice",
+    };
+  }
+
+  // 5. Web Service Worker multi-Range stream vs browser direct / manual save / segments
   if (
     option.deliveryKind === "file" ||
-    option.deliveryKind === "hls" ||
     option.deliveryKind === "segments" ||
     option.deliveryKind === "pair"
   ) {
@@ -177,16 +234,6 @@ export function resolveExecutionPlan(
         manualSaveRequired: true,
         preActionNotice: "cors_manual_save",
         reason: "cors_manual_save",
-      };
-    }
-    if (option.deliveryKind === "hls") {
-      return {
-        channel: "browser_direct",
-        canDownload: true,
-        usesExtension: false,
-        requiresUpgradeNotice: false,
-        preActionNotice: "hls_browser_cors_notice",
-        reason: "hls_browser_cors_notice",
       };
     }
     if (env.swMultiRangeAvailable !== false && option.deliveryKind === "file") {
@@ -240,6 +287,15 @@ export function formatPreActionNoticeMessage(
       ? "Split audio/video streams require the DokiTool Chrome extension for local lossless muxing."
       : "音视频分离高画质需通过 DokiTool Chrome 扩展本地无损合流保存。";
   }
+  if (notice === "extension_hls_required") {
+    return options?.isExtensionConnected
+      ? en
+          ? "Adaptive HLS lossless MP4 remuxing requires upgrading your DokiTool Chrome extension to the latest version."
+          : "当前已连接的 DokiTool 扩展版本暂不支持网页端自适应 HLS 委托，请升级扩展至最新版即可一键本地无损封装 MP4。"
+      : en
+          ? "Adaptive HLS streams require the DokiTool Chrome extension for local lossless MP4 remuxing."
+          : "自适应 HLS 流需通过 DokiTool Chrome 扩展本地无损封装为 MP4 后保存。";
+  }
   if (notice === "hls_browser_cors_notice") {
     if (options?.whitelistedForExtension === false) {
       return en
@@ -248,8 +304,8 @@ export function formatPreActionNoticeMessage(
     }
     return options?.isExtensionConnected
       ? en
-          ? "HLS segmented stream — browser tab fetch may be restricted by upstream CORS; you can also open the post in the DokiTool SidePanel or copy the stream URL."
-          : "当前为 HLS 分片流，网页直拉可能受源站 CORS 限制；也可在扩展侧边栏中流式保存或复制流链接。"
+          ? "HLS segmented stream — upgrade your DokiTool Chrome extension for one-click background HLS saving, or open it in the SidePanel / copy the stream URL."
+          : "当前为 HLS 分片流，升级 DokiTool 扩展至最新版即可一键后台保存，也可在扩展侧边栏中流式保存或复制流链接。"
       : en
           ? "HLS segmented stream — browser fetch may be blocked if the CDN omits CORS headers; install the Chrome extension or copy the stream URL if needed."
           : "当前为 HLS 分片流，若源站未开放 CORS 网页可能无法直拉；必要时可改用 Chrome 扩展或复制流链接。";

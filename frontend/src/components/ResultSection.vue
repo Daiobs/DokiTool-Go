@@ -9,6 +9,8 @@ import ResultDetailsSidebar from "./result/ResultDetailsSidebar.vue";
 import CapabilityUpgradeNotice from "./result/CapabilityUpgradeNotice.vue";
 import {
   LATEST_EXTENSION_VERSION,
+  OFFSCREEN_KIND_BRIDGE_MATRIX,
+  hasClientExtensionCapability,
   isExtensionVersionOutdated,
 } from "../core/extensionRelease";
 import {
@@ -35,6 +37,7 @@ import {
   isTbvideoVideoItem,
   listSubtitleTracks,
   resolveEffectiveDefaultVariant,
+  resolveWhitelistedExtensionHlsRoutes,
   resolveWhitelistedExtensionMuxSpec,
   resolveWhitelistedExtensionSplitMuxSpec,
   shouldAutoUpgradeDefaultVariant,
@@ -209,17 +212,27 @@ const isExtensionOutdated = computed(
       effectiveLatestExtensionVersion.value,
     ),
 );
-const canExtensionDashMux = computed(
-  () =>
-    isExtensionConnected.value &&
-    Array.isArray(extensionBridgeState.value.capabilities) &&
-    extensionBridgeState.value.capabilities.includes("dash_mux"),
+const extensionCapabilityEnv = computed(() => ({
+  extensionConnected: isExtensionConnected.value,
+  extensionVersion: extensionBridgeState.value.version,
+  extensionCapabilities: Array.isArray(extensionBridgeState.value.capabilities)
+    ? extensionBridgeState.value.capabilities
+    : [],
+}));
+const canExtensionDashMux = computed(() =>
+  hasClientExtensionCapability(
+    extensionCapabilityEnv.value,
+    OFFSCREEN_KIND_BRIDGE_MATRIX.dash_mux.requiredCapability,
+  ),
 );
-const canExtensionYouTubeParse = computed(
-  () =>
-    isExtensionConnected.value &&
-    Array.isArray(extensionBridgeState.value.capabilities) &&
-    extensionBridgeState.value.capabilities.includes("youtube_parse"),
+const canExtensionHls = computed(() =>
+  hasClientExtensionCapability(
+    extensionCapabilityEnv.value,
+    OFFSCREEN_KIND_BRIDGE_MATRIX.hls.requiredCapability,
+  ),
+);
+const canExtensionYouTubeParse = computed(() =>
+  hasClientExtensionCapability(extensionCapabilityEnv.value, "youtube_parse"),
 );
 
 const activeVariant = computed(() =>
@@ -256,6 +269,15 @@ const isActiveExtensionDashMux = computed(() =>
       (resolveWhitelistedExtensionMuxSpec(activeVariant.value, context) !==
         null ||
         activeSplitMuxSpec.value !== null),
+  ),
+);
+const isActiveExtensionHls = computed(() =>
+  Boolean(
+    canExtensionHls.value &&
+      activeVariant.value &&
+      readyVariant(activeVariant.value) &&
+      resolveWhitelistedExtensionHlsRoutes(activeVariant.value, context) !==
+        null,
   ),
 );
 const playableFallbackVideoUrl = computed(() => {
@@ -598,17 +620,30 @@ const activeExecutionPlan = computed(() => {
       whitelistedForExtension: traits.whitelistedForExtension,
     };
   }
-  if (tVal.kind === "hls") {
-    const hlsRoutes =
-      tVal.variant?.delivery?.kind === "hls"
-        ? deliveryRoutes(tVal.variant.delivery.sources, context)
-        : [];
+  if (
+    tVal.kind === "hls" ||
+    (activeVariant.value &&
+      readyVariant(activeVariant.value) &&
+      activeVariant.value.delivery.kind === "hls")
+  ) {
+    const hlsVariant =
+      tVal.kind === "hls" ? tVal.variant : activeVariant.value;
+    const hlsDelivery =
+      hlsVariant && readyVariant(hlsVariant) && hlsVariant.delivery.kind === "hls"
+        ? hlsVariant.delivery
+        : null;
+    const hlsRoutes = hlsDelivery
+      ? deliveryRoutes(hlsDelivery.sources, context)
+      : [];
     const whitelistedForExtension =
       filterWhitelistedExtensionRoutes(hlsRoutes, context).length > 0;
+    const hlsScope =
+      hlsDelivery?.scope === "single" ? "single" : "adaptive";
     return {
       plan: resolveExecutionPlan(
         {
           deliveryKind: "hls",
+          hlsScope,
           requiresClientSession: Boolean(youtubeHelper.value),
           whitelistedForExtension,
         },
@@ -636,10 +671,19 @@ const multiBatchPreActionSummary = computed(() => {
     const itemTarget = getDownloadTarget(
       item,
       props.selection?.selectionFor?.(item.id) || null,
-      context,
+      {
+        ...context,
+        allowAdaptiveHls: canExtensionHls.value,
+      },
     );
     if (itemTarget.kind === "hls") {
-      hlsCount += 1;
+      const hlsWhitelisted =
+        resolveWhitelistedExtensionHlsRoutes(itemTarget.variant, context) !==
+        null;
+      if (!(canExtensionHls.value && hlsWhitelisted)) {
+        hlsCount += 1;
+        if (hlsWhitelisted) offersExtension = true;
+      }
       continue;
     }
     if (itemTarget.kind !== "file" || isExtensionConnected.value) continue;
@@ -716,8 +760,11 @@ const preActionDeliveryHint = computed(() => {
 });
 const preActionOfferExtension = computed(() =>
   Boolean(
-    !isExtensionConnected.value &&
-      (activeExecutionPlan.value?.plan.requiresUpgradeNotice ||
+    activeExecutionPlan.value?.plan.requiresUpgradeNotice ||
+      (!isExtensionConnected.value &&
+        multiBatchPreActionSummary.value?.offersExtension) ||
+      (isExtensionConnected.value &&
+        !canExtensionHls.value &&
         multiBatchPreActionSummary.value?.offersExtension),
   ),
 );
@@ -734,6 +781,7 @@ const allQualityOptions = computed(() =>
     context,
     {
       allowExtensionDashMux: canExtensionDashMux.value,
+      allowExtensionHls: canExtensionHls.value,
       muxPairsByVariantId: youtubeMuxPairsByVariantId.value,
       attachments: attachments.value,
     },
@@ -747,23 +795,37 @@ watch(
     readyItem(currentItem.value) ? currentItem.value.variants.length : 0,
     attachments.value.length,
     canExtensionDashMux.value,
+    canExtensionHls.value,
     isYouTubeHelperReady.value,
     youtubeMuxPairsByVariantId.value.size,
   ],
   () => {
     const item = currentItem.value;
-    if (!item || !readyItem(item) || !item.default?.variant_id) return;
+    if (!item || !readyItem(item)) return;
     if (typeof props.selection?.applyAutoChoice !== "function") return;
     if (props.selection?.hasManualChoice?.(item.id)) return;
     const options = allQualityOptions.value;
-    const best = resolveEffectiveDefaultVariant(options, null);
-    const defaultOption =
-      options.find((opt) => opt.variant.id === item.default?.variant_id) ||
-      null;
-    if (!shouldAutoUpgradeDefaultVariant(defaultOption, best)) return;
-    const currentVariantId =
+    let currentVariantId =
       props.selection?.currentSelection?.value?.variant_id ||
-      item.default.variant_id;
+      item.default?.variant_id;
+    const currentOpt = currentVariantId
+      ? options.find((opt) => opt.variant.id === currentVariantId) || null
+      : null;
+    if (
+      props.selection?.currentSelection?.value?.variant_id &&
+      currentOpt &&
+      !currentOpt.downloadable &&
+      typeof props.selection?.resetDefault === "function"
+    ) {
+      props.selection.resetDefault(item.id);
+      currentVariantId = item.default?.variant_id;
+    }
+    const best = resolveEffectiveDefaultVariant(options, null);
+    const defaultOption = item.default?.variant_id
+      ? options.find((opt) => opt.variant.id === item.default?.variant_id) ||
+        null
+      : null;
+    if (!shouldAutoUpgradeDefaultVariant(defaultOption, best)) return;
     if (best && best.variant.id !== currentVariantId) {
       props.selection.applyAutoChoice(
         {
@@ -796,7 +858,10 @@ const unavailableQualityReason = computed(() => {
   if (
     !currentItem.value ||
     downloadableQualityOptions.value.some(
-      (option) => option.downloadTarget.kind === "file",
+      (option) =>
+        option.downloadTarget.kind === "file" ||
+        option.extensionMux ||
+        option.extensionHls,
     )
   )
     return "";
@@ -858,6 +923,7 @@ const hasBackup = computed(() => allQualityOptions.value.length > 0);
 const isTargetBlocked = computed(
   () =>
     !isActiveExtensionDashMux.value &&
+    !isActiveExtensionHls.value &&
     (!target.value ||
       target.value.kind === "unsupported" ||
       target.value.kind === "unavailable" ||
@@ -911,30 +977,21 @@ const sourceHint = computed(() =>
       : "sourceHint",
   ),
 );
-const youtubeHelperDisplayVersion = computed(() =>
-  youtubeHelper.value?.provider === "extension"
-    ? youtubeHelper.value?.extensionVersion ||
-      youtubeHelper.value?.version ||
-      extensionBridgeState.value.version ||
-      null
-    : youtubeHelper.value?.version,
+const youtubeHelperDisplayVersion = computed(
+  () =>
+    youtubeHelper.value?.extensionVersion ||
+    youtubeHelper.value?.version ||
+    extensionBridgeState.value.version ||
+    null,
 );
 const headerStatusText = computed(() =>
   isYouTubeHelperReady.value
-    ? formatHeaderReadyStatus(
-        youtubeHelperDisplayVersion.value,
-        props.locale,
-        youtubeHelper.value?.provider,
-      )
+    ? formatHeaderReadyStatus(youtubeHelperDisplayVersion.value, props.locale)
     : sourceHint.value,
 );
 const headerStatusTitle = computed(() =>
   isYouTubeHelperReady.value
-    ? formatHeaderReadyTitle(
-        youtubeHelperDisplayVersion.value,
-        props.locale,
-        youtubeHelper.value?.provider,
-      )
+    ? formatHeaderReadyTitle(youtubeHelperDisplayVersion.value, props.locale)
     : undefined,
 );
 const playerQualityTagText = computed(() =>
@@ -1433,7 +1490,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
         {{
           locale === "en"
             ? "This site and helper use cookie-free anonymous requests and never ask for YouTube sign-in or cookies. Switch to an unblocked network exit and parse again."
-            : "本站与助手脚本均采用无 Cookie 匿名请求，不提供也不要求登录 YouTube 账号或导入 Cookie。请切换至未被风控的网络出口节点后重新点击解析。"
+            : "本站与 Chrome 扩展均采用无 Cookie 匿名请求，不提供也不要求登录 YouTube 账号或导入 Cookie。请切换至未被风控的网络出口节点后重新点击解析。"
         }}
       </p>
     </div>

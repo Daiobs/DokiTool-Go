@@ -1,16 +1,28 @@
-import { computed, ref } from "vue";
+import { computed, ref, type Ref } from "vue";
 import type { MediaItem, MediaSelection } from "../types/media";
 import type { useVideoStore } from "../stores/video";
 import { getDownloadTarget } from "../utils/mediaContract";
 import { hasMultiCollectionGroups, nonAlbumGroupsOf } from "../core/media";
+import {
+  OFFSCREEN_KIND_BRIDGE_MATRIX,
+  hasClientExtensionCapability,
+} from "../core/extensionRelease";
+import {
+  getSharedClientExtensionRuntimeState,
+  type WebExtensionRuntimeState,
+} from "./useExtensionRuntime";
 import { apiConfig } from "../services/apiConfig";
 
 /** Selection is an explicit identity; resolving an item never resets the user's choice. */
 export function useVideoSelection({
   videoStore,
+  extensionState,
 }: {
   videoStore: ReturnType<typeof useVideoStore>;
+  extensionState?: Readonly<Ref<WebExtensionRuntimeState>>;
 }) {
+  const activeExtensionState =
+    extensionState ?? getSharedClientExtensionRuntimeState();
   const selectedItemId = ref(""),
     sectionIndex = ref(0),
     selectedSet = ref(new Set<number>());
@@ -47,10 +59,22 @@ export function useVideoSelection({
   const currentSelection = computed(
     () => choices.value.get(selectedItemId.value) || null,
   );
+  const allowAdaptiveHls = computed(() => {
+    const ext = activeExtensionState.value;
+    return hasClientExtensionCapability(
+      {
+        extensionConnected: ext.connected,
+        extensionVersion: ext.version,
+        extensionCapabilities: ext.capabilities,
+      },
+      OFFSCREEN_KIND_BRIDGE_MATRIX.hls.requiredCapability,
+    );
+  });
   const currentTarget = computed(() =>
     currentVideo.value
       ? getDownloadTarget(currentVideo.value, currentSelection.value, {
           apiOrigin: apiConfig.baseUrl,
+          allowAdaptiveHls: allowAdaptiveHls.value,
         })
       : null,
   );

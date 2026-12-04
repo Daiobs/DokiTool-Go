@@ -43,6 +43,50 @@ interface CachedPingEntry {
 }
 
 let cachedPing: CachedPingEntry | null = null;
+let lastNotifiedStateKey = "";
+const bridgeStateListeners = new Set<(state: ExtensionBridgeState) => void>();
+
+function serializeBridgeStateKey(state: ExtensionBridgeState): string {
+  return [
+    state.connected ? "1" : "0",
+    state.version,
+    state.extensionId,
+    state.useSaveFilePicker ? "1" : "0",
+    state.capabilities.join(","),
+  ].join("|");
+}
+
+function cloneBridgeState(state: ExtensionBridgeState): ExtensionBridgeState {
+  return {
+    connected: state.connected,
+    version: state.version,
+    extensionId: state.extensionId,
+    capabilities: [...state.capabilities],
+    useSaveFilePicker: state.useSaveFilePicker,
+  };
+}
+
+function notifyBridgeState(state: ExtensionBridgeState): void {
+  const key = serializeBridgeStateKey(state);
+  if (key === lastNotifiedStateKey) return;
+  lastNotifiedStateKey = key;
+  for (const listener of [...bridgeStateListeners]) {
+    try {
+      listener(cloneBridgeState(state));
+    } catch {
+      // Never let a UI subscriber failure break extension RPC resolution.
+    }
+  }
+}
+
+export function subscribeExtensionBridgeState(
+  listener: (state: ExtensionBridgeState) => void,
+): () => void {
+  bridgeStateListeners.add(listener);
+  return () => {
+    bridgeStateListeners.delete(listener);
+  };
+}
 
 export function invalidateExtensionPingCache(): void {
   cachedPing = null;
@@ -116,6 +160,8 @@ export async function sendExternalExtensionMessage<
         clearTimeout(timer);
         if (!response.ok && response.code && PING_INVALIDATING_CODES.has(response.code)) {
           cachedPing = null;
+          syncWebSaveFilePickerPreference(false);
+          notifyBridgeState(DISCONNECTED_EXTENSION_STATE);
         }
         resolve(response);
       };
@@ -225,7 +271,9 @@ export async function pingInstalledExtension(options?: {
   if (!resp.ok) {
     cachedPing = null;
     syncWebSaveFilePickerPreference(false);
-    return { ...DISCONNECTED_EXTENSION_STATE, capabilities: [] };
+    const disconnected = cloneBridgeState(DISCONNECTED_EXTENSION_STATE);
+    notifyBridgeState(disconnected);
+    return disconnected;
   }
 
   const data = resp.data as WebExtPingData | undefined;
@@ -256,6 +304,7 @@ export async function pingInstalledExtension(options?: {
       cachedAt: Date.now(),
     };
   }
+  notifyBridgeState(state);
   return state;
 }
 

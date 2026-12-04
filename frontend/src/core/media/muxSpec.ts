@@ -25,6 +25,7 @@ import {
   validateApiBaseUrl,
 } from "../../extension/hostWhitelist";
 import type { OffscreenDashMuxSpec } from "../../extension/protocol";
+import { filterWhitelistedExtensionRoutes } from "./extensionRoutes";
 import {
   isRefererProtectedMediaRoute,
   prefersExtensionDirectAcceleration,
@@ -774,4 +775,41 @@ export function summarizeMuxVariants(
     audioCodec,
     specText,
   };
+}
+
+const MAX_WEB_BRIDGE_HLS_ROUTES = 8;
+
+/**
+ * Extracts deduplicated extension-whitelisted HLS manifest routes from a ready
+ * HLS variant or HLS delivery (capped to the external bridge's 8-route limit).
+ * Returns `null` if the input is not HLS or has zero whitelisted manifest URLs.
+ */
+export function resolveWhitelistedExtensionHlsRoutes(
+  variantOrDelivery:
+    | ReadyVariant
+    | { delivery?: { kind: string; sources?: Source[] } }
+    | { kind: "hls"; sources: Source[] }
+    | null
+    | undefined,
+  context: { apiOrigin?: string } = {},
+  extraAllowedOrigins?: string[],
+): string[] | null {
+  if (!variantOrDelivery) return null;
+  const delivery =
+    "kind" in variantOrDelivery
+      ? variantOrDelivery
+      : variantOrDelivery.delivery;
+  if (!delivery || delivery.kind !== "hls" || !Array.isArray(delivery.sources)) {
+    return null;
+  }
+  const avail = availableSources(delivery.sources);
+  const sources = avail.length ? avail : delivery.sources;
+  const rawRoutes = sources.flatMap((src) => sourceRoutes(src, context));
+  const whitelisted = filterWhitelistedExtensionRoutes(
+    rawRoutes,
+    context,
+    extraAllowedOrigins,
+  );
+  if (whitelisted.length === 0) return null;
+  return whitelisted.slice(0, MAX_WEB_BRIDGE_HLS_ROUTES);
 }

@@ -38,16 +38,15 @@ const showAllLockedOptions = ref(false);
 
 const LOCKED_INLINE_PREVIEW_LIMIT = 3;
 
-// Decision 4A: preserve real parsed ready dashMux high-quality candidates inline
-// as locked options with concise unlock guidance when extension is disconnected
-// (strictly excluding `deferred` or speculative candidates).
+// Decision 4A: preserve real parsed ready extension-only high-quality candidates
+// (DASH mux + whitelisted adaptive HLS) inline as locked options with concise
+// install/upgrade guidance (strictly excluding `deferred` or unwhitelisted CDNs).
 const lockedExtensionMuxOptions = computed(() =>
-  props.isExtensionConnected
-    ? []
-    : props.otherQualityOptions.filter(
-        (option) =>
-          Boolean(option?.dashMux) && option?.variant?.state !== "deferred",
-      ),
+  props.otherQualityOptions.filter((option) => {
+    if (option?.variant?.state === "deferred") return false;
+    if (option?.lockedAdaptiveHls) return true;
+    return !props.isExtensionConnected && Boolean(option?.dashMux);
+  }),
 );
 const visibleLockedExtensionMuxOptions = computed(() =>
   showAllLockedOptions.value
@@ -63,7 +62,9 @@ const hiddenLockedCount = computed(() =>
 );
 
 const visibleOtherOptions = computed(() =>
-  props.otherQualityOptions.filter((option) => !option?.dashMux),
+  props.otherQualityOptions.filter(
+    (option) => !option?.dashMux && !option?.lockedAdaptiveHls,
+  ),
 );
 
 const localizedOtherReason = (option) =>
@@ -163,6 +164,7 @@ defineExpose({ focusFirstOption });
           class="rs-backup-item"
           :class="{ 'rs-backup-item--cur': option.active }"
           :data-extension-mux="option.extensionMux || undefined"
+          :data-extension-hls="option.extensionHls || undefined"
         >
           <div class="rs-backup-hd">
             <span class="rs-backup-name"
@@ -180,6 +182,11 @@ defineExpose({ focusFirstOption });
               class="rs-backup-meta-tag rs-backup-meta-tag--ext"
               data-extension-mux-tag
               >{{ t(locale, "extMuxTag") }}</span
+            ><span
+              v-else-if="option.extensionHls"
+              class="rs-backup-meta-tag rs-backup-meta-tag--ext"
+              data-extension-hls-tag
+              >{{ t(locale, "extHlsTag") }}</span
             ><span
               v-else-if="option.source?.browser_fetch === 'blocked'"
               class="rs-backup-meta-tag rs-backup-meta-tag--ext"
@@ -242,7 +249,11 @@ defineExpose({ focusFirstOption });
                 formatCodecLabel(option.variant.metadata.audio_codec)
               }}</span
             ><span
-              v-if="option.capabilities.length && !option.extensionMux"
+              v-if="
+                option.capabilities.length &&
+                !option.extensionMux &&
+                !option.extensionHls
+              "
               class="rs-backup-meta-tag"
               >{{ option.capabilities.join(" + ") }}</span
             ><span
@@ -266,7 +277,10 @@ defineExpose({ focusFirstOption });
       >
         <div
           class="rs-locked-item"
-          data-locked-extension-mux="true"
+          :data-locked-extension-mux="option.dashMux ? 'true' : undefined"
+          :data-locked-extension-hls="
+            option.lockedAdaptiveHls ? 'true' : undefined
+          "
           :aria-disabled="true"
         >
           <div class="rs-backup-hd">
@@ -280,12 +294,30 @@ defineExpose({ focusFirstOption });
               data-locked-unlock-cta
               @click="emit('open-extension')"
             >
-              {{ locale === "en" ? "Unlock with extension" : "装扩展解锁" }}
+              {{
+                option.lockedAdaptiveHls && isExtensionConnected
+                  ? locale === "en"
+                    ? "Upgrade extension"
+                    : "升级扩展解锁"
+                  : locale === "en"
+                    ? "Unlock with extension"
+                    : "装扩展解锁"
+              }}
             </button>
           </div>
           <div class="rs-backup-meta">
             <span class="rs-backup-meta-tag rs-backup-meta-tag--locked">{{
-              locale === "en" ? "Requires extension mux" : "需扩展本地合流"
+              option.lockedAdaptiveHls
+                ? isExtensionConnected
+                  ? locale === "en"
+                    ? "Upgrade extension for HLS MP4"
+                    : "需升级扩展无损封装"
+                  : locale === "en"
+                    ? "Requires extension HLS MP4"
+                    : "需扩展无损封装"
+                : locale === "en"
+                  ? "Requires extension mux"
+                  : "需扩展本地合流"
             }}</span
             ><span
               v-if="effectiveVideoMetadata(option.variant)?.width"

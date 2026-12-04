@@ -6,6 +6,7 @@ export function normalizeWebLocale(locale?: string | null): WebLocale {
 
 export type SavePathKey =
   | "ext_mux"
+  | "ext_hls"
   | "ext_direct"
   | "ext_accel"
   | "save_picker"
@@ -19,6 +20,10 @@ const SAVE_PATH_TEMPLATES: Record<SavePathKey, { zh: string; en: string }> = {
   ext_mux: {
     zh: "保存路径：Chrome 扩展后台无损合流",
     en: "Save path: Chrome extension lossless mux",
+  },
+  ext_hls: {
+    zh: "保存路径：Chrome 扩展自适应 HLS 无损封装",
+    en: "Save path: Chrome extension adaptive HLS lossless MP4",
   },
   ext_direct: {
     zh: "保存路径：Chrome 扩展后台下载",
@@ -139,6 +144,7 @@ export type DownloadMessageKey =
   | "status_ext_muxing"
   | "status_ext_saving"
   | "status_ext_mux_taken_over"
+  | "status_ext_hls_taken_over"
   | "status_ext_bg_saving"
   | "status_ext_bg_audio"
   | "status_ext_accel_4"
@@ -152,6 +158,7 @@ export type DownloadMessageKey =
   | "toast_duplicate_task"
   | "toast_install_ext_first"
   | "toast_install_ext_mux"
+  | "toast_install_ext_hls"
   | "toast_native_attachment_started"
   | "toast_popup_blocked_open_source"
   | "toast_popup_blocked_allow_retry"
@@ -354,6 +361,10 @@ const MESSAGE_TEMPLATES: Record<DownloadMessageKey, { zh: string; en: string }> 
     zh: "扩展已接管，正在无损合流...",
     en: "Extension muxing losslessly…",
   },
+  status_ext_hls_taken_over: {
+    zh: "扩展已接管，正在无损封装 HLS 为 MP4...",
+    en: "Extension remuxing HLS to MP4…",
+  },
   status_ext_bg_saving: {
     zh: "扩展后台保存中...",
     en: "Saving via extension…",
@@ -401,6 +412,10 @@ const MESSAGE_TEMPLATES: Record<DownloadMessageKey, { zh: string; en: string }> 
   toast_install_ext_mux: {
     zh: "请先安装并启用 DokiTool Chrome 官方扩展以进行无损合流下载",
     en: "Please install and enable the official DokiTool Chrome extension for lossless mux downloads.",
+  },
+  toast_install_ext_hls: {
+    zh: "请安装或升级 DokiTool Chrome 官方扩展以解锁自适应 HLS 本地无损封装",
+    en: "Please install or upgrade the official DokiTool Chrome extension to unlock adaptive HLS lossless MP4 remuxing.",
   },
   toast_native_attachment_started: {
     zh: "已在新标签页尝试浏览器附件下载，请在浏览器下载列表或打开的标签页查看",
@@ -726,6 +741,9 @@ const KNOWN_EXACT_STATUS_TO_EN: Record<string, string> = {
   "扩展无损合流中...": "Muxing losslessly in extension…",
   "扩展写盘保存中...": "Saving via extension…",
   "扩展已接管，正在无损合流...": "Extension muxing losslessly…",
+  "扩展已接管，正在无损封装 HLS 为 MP4...": "Extension remuxing HLS to MP4…",
+  "正在解析自适应 HLS 轨道...": "Parsing adaptive HLS tracks…",
+  "正在无损封装 HLS 为 MP4...": "Remuxing HLS to MP4 losslessly…",
   "扩展后台保存中...": "Saving via extension…",
   "扩展后台保存原声中...": "Saving audio via extension…",
   "扩展 4 路并发高速下载中...": "Downloading via extension (4 streams)…",
@@ -916,6 +934,20 @@ const EXT_ERROR_CODE_TO_EN: Record<string, string> = {
   MEDIA_URL_EXPIRED: "Signed media link expired — refresh the link or parse again.",
   UNWHITELISTED_CDN: "Media host is outside the extension security allowlist.",
   OPFS_QUOTA_EXCEEDED: "Insufficient browser storage space for this download.",
+  DRM_NOT_SUPPORTED: "This HLS stream is DRM-protected and cannot be downloaded.",
+  HLS_LIVE_NOT_SUPPORTED: "Live HLS streams are not supported — only complete VOD streams can be saved.",
+  HLS_DURATION_LIMIT: "HLS stream exceeds the maximum supported VOD duration limit (4 hours).",
+  HLS_INSECURE_KEY_URI: "Blocked insecure non-HTTPS AES-128 HLS decryption key URL.",
+  HLS_KEY_INVALID: "HLS AES-128 decryption key response is invalid.",
+  HLS_LOSSLESS_COPY_UNSUPPORTED: "This HLS stream codec cannot be losslessly remuxed into MP4.",
+  HLS_NO_COPYABLE_TRACKS: "No copyable audio/video tracks were found in this HLS stream.",
+  HLS_REQUEST_LIMIT: "HLS stream exceeded the per-task HTTP request safety budget.",
+  HLS_SIZE_LIMIT: "HLS stream exceeded the per-task download size safety budget.",
+  HLS_RANGE_MISMATCH: "HLS CDN returned an unexpected byte range response.",
+  HLS_TRUNCATED_RESPONSE: "HLS media segment response was truncated before completion.",
+  HLS_TIMEOUT: "HLS stream stalled and timed out while waiting for media data.",
+  HLS_INVALID_MANIFEST: "HLS playlist manifest is invalid or unreadable.",
+  HLS_ENGINE_UNAVAILABLE: "Adaptive HLS remux engine failed to initialize in the extension.",
 };
 
 /**

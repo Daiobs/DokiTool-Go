@@ -1,8 +1,10 @@
 import {
   EXTENSION_RELEASE_ID,
   KNOWN_EXTENSION_CAPABILITIES,
+  type BridgedWebEnqueueKind,
   type KnownExtensionCapability,
-} from "../core/capabilityHub";
+  type OffscreenDownloadKind,
+} from "../core/extensionRelease";
 import type { UnifiedMedia } from "../types/media";
 import type {
   YouTubeHelperPlayerPayload,
@@ -90,14 +92,7 @@ export interface ConnectionCheckResult {
   checkedAt: number;
 }
 
-export type OffscreenDownloadKind =
-  | "direct_file"
-  | "youtube_direct"
-  | "youtube_mux"
-  | "dash_mux"
-  | "hls"
-  | "segments"
-  | "batch_zip";
+export type { OffscreenDownloadKind };
 
 export interface OffscreenSegmentSpec {
   url: string;
@@ -587,6 +582,15 @@ export interface WebExtYouTubeMuxPayload {
   outputContainer: "mp4" | "webm";
 }
 
+export interface WebExtHlsOptionsPayload {
+  mode: "single" | "adaptive";
+  qualityPreference?: QualityPreference;
+  preferredHeight?: number;
+  preferredBitrate?: number;
+  videoRepresentationId?: string;
+  audioRepresentationId?: string;
+}
+
 export type WebExtEnqueuePayload =
   | {
       kind: "dash_mux";
@@ -607,6 +611,16 @@ export type WebExtEnqueuePayload =
       mimeType?: string;
     }
   | {
+      kind: "hls_download";
+      platform: string;
+      title?: string;
+      filename: string;
+      routes: string[];
+      hls: WebExtHlsOptionsPayload;
+      sizeBytes?: number;
+      mimeType?: "video/mp4" | "audio/mp4" | "video/mp2t";
+    }
+  | {
       kind: "youtube_mux";
       platform: string;
       title?: string;
@@ -624,6 +638,17 @@ export type WebExtEnqueuePayload =
       sizeBytes?: number;
       mimeType?: string;
     };
+
+// Compile-time bidirectional exhaustiveness lock:
+// `WebExtEnqueuePayload["kind"]` and `BridgedWebEnqueueKind` MUST stay identical.
+type AssertExactEqual<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
+    ? true
+    : never;
+export type _WebBridgeKindExhaustivenessCheck = AssertExactEqual<
+  WebExtEnqueuePayload["kind"],
+  BridgedWebEnqueueKind
+>;
 
 export type WebToExtensionRequest =
   | { type: "WEB_EXT_PING" }
@@ -697,6 +722,20 @@ export const WEB_EXT_EXPOSED_ERROR_CODES = [
   "MEDIA_URL_EXPIRED",
   "UNWHITELISTED_CDN",
   "OPFS_QUOTA_EXCEEDED",
+  "DRM_NOT_SUPPORTED",
+  "HLS_LIVE_NOT_SUPPORTED",
+  "HLS_DURATION_LIMIT",
+  "HLS_INSECURE_KEY_URI",
+  "HLS_KEY_INVALID",
+  "HLS_LOSSLESS_COPY_UNSUPPORTED",
+  "HLS_NO_COPYABLE_TRACKS",
+  "HLS_REQUEST_LIMIT",
+  "HLS_SIZE_LIMIT",
+  "HLS_RANGE_MISMATCH",
+  "HLS_TRUNCATED_RESPONSE",
+  "HLS_TIMEOUT",
+  "HLS_INVALID_MANIFEST",
+  "HLS_ENGINE_UNAVAILABLE",
 ] as const;
 
 export type WebExtTaskErrorCode = (typeof WEB_EXT_EXPOSED_ERROR_CODES)[number];
