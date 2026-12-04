@@ -136,3 +136,27 @@ DOKITOOL_STAGE2_REQUIRE_BROWSER=1 node --test scripts/prod-smoke/test_stage2_bro
 ```
 
 退出码约定：`report.passed == true`（`FAIL == 0` 且 `RESIDUAL_CHROME == 0` 且脱敏扫描 `0` 敏感项）时返回 `0`，否则返回 `1`。
+
+---
+
+## `patrol.py` — 宿主机低频定时平台巡检闭环
+
+零第三方依赖 Python 3 标准库巡检包装器（复用 `smoke.py` 与 `samples.json`），用于生产宿主机通过独立非特权账号 `dokitool-patrol` + `systemd` 定时器（`ops/examples/dokitool-patrol.{service,timer}.example`）执行低频离峰匿名巡检，并原子输出只读脱敏快照供主服务 `GET /api/monitor/patrol` 与 `/monitor` 大盘消费（详见 [DEPLOYMENT.md](../../docs/DEPLOYMENT.md)）。
+
+### 核心特性与安全边界
+
+- **无 TOCTOU 竞争原子落盘**：写入锁 `.patrol-snapshot.json.lock` 保持 `0600`，先写临时文件再以 `--out-mode 0640`（`fchmod`）原子替换目标快照，使 `dokitool-go.service`（加入 `SupplementaryGroups=dokitool-patrol`）仅具只读权限。
+- **零解析流量在线预检（`--preflight`）**：验证宿主机巡检身份、预期所属组（`--expect-group dokitool-patrol`）、目录权限、目标 HTTPS 入口可达性与原子写盘闭环，**不发送任何 `/api/parse` 上游请求**。
+- **历史状态继承与发版回填（`--import-smoke`）**：通过 `--snapshot == --out` 继承各平台 `last_ok_at`、`consecutive_failures` 与 Tier-B 轮转状态；发版冒烟后可通过 `--import-smoke <smoke.json>` 零额外请求回填快照（不可替代部署后的 `--preflight` 与真实 systemd 触发实证验收）。
+
+```bash
+# 1. 宿主机启用或变更巡检单元后的零解析流量预检
+sudo -u dokitool-patrol /usr/bin/python3 -B /opt/dokitool/prod-smoke/patrol.py \
+  --preflight --base-url https://snap.dokitool.com --out-mode 0640 \
+  --expect-group dokitool-patrol \
+  --snapshot /var/lib/dokitool-patrol/patrol-snapshot.json \
+  --out /var/lib/dokitool-patrol/patrol-snapshot.json
+
+# 2. 运行离线单元测试（零外网请求）
+python3 -B scripts/prod-smoke/test_patrol.py
+```

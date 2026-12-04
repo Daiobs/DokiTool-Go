@@ -26,7 +26,7 @@
 > **🌐 纯 Web 零安装**：访问 [**snap.dokitool.com**](https://snap.dokitool.com)，粘贴分享链接即可解析并由浏览器无 Cookie 直连上游 CDN 流式保存（基于统一媒体契约 `schema_version=1.0`）。
 
 > [!IMPORTANT]
-> **🧩 [Chrome MV3 侧边栏原生扩展 `v0.1.5`](docs/EXTENSION.md)**：免油猴直接支持 **YouTube 4K60** 与 **B 站免登录 1080P DASH** 本地 `Mediabunny` 无损合流、**TikTok 零 Cookie 协同解析**（视频 / Photo Mode 图文 / 短链，DNR `1010/1011` + `POST /api/tiktok/finalize`）、TikTok / 微博防盗链视频零中转直下、纯客户端 VTT/SRT 双语字幕导出、后台多 P 流式队列、运行态 `/helper/extension-version.json` 自动同步检测与宿主级可选回环授权 + 应用层单端口精确源站隔离。
+> **🧩 [Chrome MV3 侧边栏原生扩展 `v0.1.5`](docs/EXTENSION.md)**：免油猴直接支持 **YouTube 4K60**、**B 站免登录 1080P DASH** 与 **Pinterest / X 自适应 HLS** 本地 `Mediabunny` 无损封装、**Web+扩展桥接委托**（支持 `direct_file` / `dash_mux` / `youtube_mux` / `youtube_direct` 与按握手能力门控的 `hls_download`）、**TikTok 零 Cookie 协同解析**（视频 / Photo Mode 图文 / 短链，DNR `1010/1011` + `POST /api/tiktok/finalize`）、TikTok / 微博防盗链视频零中转直下、全通道 403/410 过期自动刷新、纯客户端 VTT/SRT 双语字幕导出、后台多 P 流式队列、运行态 `/helper/extension-version.json` 自动同步检测与宿主级可选回环授权 + 应用层单端口精确源站隔离。
 
 > [!NOTE]
 > **🤖 [零依赖 Agent CLI & Stdio MCP Server](tools/dokitool-agent/README.md)**：仅需 Python 3.9+ 标准库（零第三方 `pip` 依赖，支持 PEP 517 独立打包安装），自带 [`SKILL.md`](tools/dokitool-agent/SKILL.md)，默认 **100% 只读** 接入 Claude Desktop / Cursor / Codex，提供高密度去噪摘要（`inspect`）、时间窗口/锚点字幕切片、受控批量分诊（`triage`）、公网托管 Token 守门、逐跳公网 IP pinning 与默认不覆盖落盘（no-clobber）。
@@ -36,26 +36,28 @@
 ## ✨ 核心亮点
 
 - **🌐 16 个核心平台 + 1000+ Tier-2 长尾站点**：主目录覆盖抖音、快手、B 站、小红书、今日头条、微博、皮皮虾、皮皮搞笑、最右、Pinterest、TikTok、X、YouTube、Instagram、Facebook、Tumblr；可选开启 `DOKITOOL_YTDLP_GENERIC_ENABLED` 后，未命中核心目录的合法公网链接自动走受控具名提取器隔离池（严禁盲抓 `generic`）。
-- **🎬 免油猴 4K60、B 站 1080P 统一两阶段 OPFS 无损合流 & TikTok 协同解析**：Chrome MV3 扩展 `v0.1.5` 采用 `sidePanel` + `background` + `offscreen` 架构，YouTube（`MP4`/`WebM`）与 B 站 DASH 共用两阶段 OPFS + `Mediabunny 1.65.2` 无损合流内核（低磁盘配额 `< 2.2×` 时 YouTube 自动无缝降级为 `1×` 大缓存拉取模式，零重复下载），侧边栏展示进度百分比、诚实剩余时间（ETA）与一键重试全部失败项，并支持 TikTok 零 Cookie 扩展协同解析（`tiktok_parse`），关闭侧边栏不断流，无需安装 Tampermonkey。
-- **💬 纯客户端 VTT / SRT / 双语字幕导出**：侧边栏支持单轨 VTT/SRT 转换与双语主副字幕时间轴合并，Agent CLI/MCP 支持多语种轨道筛选导出与 VTT/SRT/`json3` 转换，零服务端字幕代理。
+- **🎬 免油猴 4K60、B 站 1080P DASH 与自适应 HLS 统一无损封装**：Chrome MV3 扩展 `v0.1.5` 采用 `sidePanel` + `background` + `offscreen` 架构（已彻底退役历史油猴/`GM_xmlhttpRequest` 兼容壳），YouTube（`MP4`/`WebM`）、B 站/Instagram DASH 与白名单自适应 HLS（Pinterest `v1.pinimg.com`、X `video.twimg.com`）共用 OPFS + `Mediabunny 1.65.2` 无损封装内核（YouTube 低磁盘配额 `< 2.2×` 时自动无缝降级 `1×` 大缓存拉取；自适应 HLS 内置 AES-128 与 DRM 阻断及任务级 2,500 请求 / 8 GiB 硬预算），连接新版扩展后 Web 端与侧边栏均可无缝委托执行，关闭侧边栏不断流。
+- **💬 纯客户端 VTT / SRT / 双语字幕导出 & Agent 语义身份刷新**：侧边栏支持单轨 VTT/SRT 转换与双语主副字幕时间轴合并；Agent CLI/MCP 支持多语种轨道筛选、时间窗/分页导出、VTT/SRT/TTML/SRV3/`json3` 转换与 403/410 语义身份守恒自动刷新，以及多模态素材包（`bundle` / `dokitool_build_bundle`）与 ASR 最小音频优先选轨，零服务端字幕代理。
 - **🚀 日本主解析 + 上海国内线路补充**：主后端与上海 `shanghai-resolver` 节点通过出站 `pull` 长轮询（`v2` 协议）协同补充抖音国内 `*.douyinvod.com` 4K 原画及可选 B 站国内线路，前端自动对多条线路并发 Range 测速择优。
-- **📊 `/monitor` 只读运维大盘 + `SIGHUP` 热配置**：原生 SVG + CSS 宽屏监控大盘覆盖 9 大只读观测区块，令牌仅驻留页面内存或单标签页 `sessionStorage`；支持 `SIGHUP` 原地无损热重载多 Key 注册表与分舱/熔断策略。
-- **🛡️ 供应链与契约硬门禁**：`yt-dlp` 与 `Deno` 全仓 6 处锁定文件 SHA-256 强制对账、GitHub Actions 40 位 SHA 引脚、SLSA v1 构件溯源验签、SSOT 全栈一致性门禁与 L1–L4 自动化回归。
+- **📊 `/monitor` 只读运维大盘 + 持续巡检闭环 + `SIGHUP` 热配置**：原生 SVG + CSS 宽屏监控大盘覆盖 **10 大只读观测区块**（含宿主机低频 Patrol 巡检快照 `GET /api/monitor/patrol`、YouTube 助手、TikTok 风控、上海节点遥测与熔断热策略），令牌仅驻留页面内存或单标签页 `sessionStorage`；支持 `SIGHUP` 原地无损热重载多 Key 注册表与分舱/熔断策略。
+- **🛡️ 供应链与契约硬门禁**：`yt-dlp`、`Deno` 与 `yt-dlp/ejs` 全仓 6 处锁定文件 SHA-256 强制对账、GitHub Actions 40 位 SHA 引脚、SLSA v1 构件溯源验签、SSOT 全栈一致性门禁、Web 首屏双层体积预算与 L1–L4 自动化回归。
 
 ---
 
-## 🎯 三端能力矩阵
+## 🎯 四入口能力矩阵
 
-| 能力维度 | 🌐 纯 Web SPA（零安装） | 🧩 Chrome MV3 扩展（`v0.1.5`） | 🤖 Agent CLI & Stdio MCP（`v0.1.5`） |
-| --- | --- | --- | --- |
-| **安装与依赖** | 打开网页即用 | 解压加载 `dokitool-chrome-extension.zip`（Chrome/Edge 116+） | Python 3.9+ 标准库（零第三方 `pip` 依赖） |
-| **16 核心平台 + 长尾站点** | 支持（16 核心 + 服务端开启时支持长尾） | 支持（标签页自动跟随严格限 16 核心，主动输入/右键支持长尾） | 支持（受 Key `platforms` 白名单与预算控制） |
-| **YouTube HD / 4K60** | 引导安装 Chrome MV3 官方扩展（纯 Web 不内置油猴） | **内置免油猴**（`TVHTML5` + Deno 沙箱解算 + 自适应两阶段 OPFS / `1×` 降级 `Mediabunny` `MP4`/`WebM` 无损合流） | 默认跳过（YouTube 流通常绑定出口 IP，优先走扩展） |
-| **TikTok 视频 / 图文** | 优先试服务端解析；服务端遇 WAF 受限时引导安装/升级扩展 | **零 Cookie 协同解析（`tiktok_parse`）+ DNR `1009` 防盗链直下** | 保留服务端 `GET /api/parse`（云机房直连可能受 WAF 限制） |
-| **B 站 1080P DASH** | 渐进式 MP4 预览与下载；连接扩展后同步支持 `mux` 同档画质精简折叠与无损合流 | **免登录 1080P（AVC/HEVC/AV1）+ 30280 AAC 无损合流 & 独立 M4A** | 支持渐进式直链与多 P `/api/resolve` |
-| **字幕提取与双语导出** | 展示字幕附件直链 | **纯客户端 VTT / SRT / 双语合并落盘**（5 MiB 单轨上限） | **CLI/MCP 支持多语种轨道筛选与 VTT / SRT / `json3` 转换导出**（带扇出与字节上限；双语合并为扩展专属） |
-| **多图 / 多 P / 历史** | 单图直存、多图 `<= 500 MiB` ZIP、SW 流式下载 | 子目录无上限流式落盘、后台多 P 队列、G6 脱敏 50 条持久化历史 | 流式 `.part` 落盘、默认 no-clobber 防覆盖、可选 `--overwrite` |
-| **权限与安全边界** | 同源 `/downloads/` SW、零 Cookie 直连 CDN | 零 `<all_urls>`、零 Content Script、DNR `1004/1006–1008`、宿主级可选回环授权 + 应用层单端口精确源站隔离 | 默认 100% 只读 MCP、逐跳公网 IP pinning、严格后缀白名单 |
+| 能力维度 | 🌐 纯 Web SPA（零安装） | 🔗 Web SPA + 已连接扩展桥接（`WEB_EXT_*`） | 🧩 Chrome MV3 侧边栏原生（`Offscreen`） | 🤖 Agent CLI & Stdio MCP（`v0.1.5`） |
+| --- | --- | --- | --- | --- |
+| **安装与依赖** | 打开网页即用 | 网页 + 解压加载 `dokitool-chrome-extension.zip`（按握手 `capabilities` 驱动能力） | 解压加载 `dokitool-chrome-extension.zip`（Chrome/Edge 116+） | Python 3.9+ 标准库（零第三方 `pip` 依赖） |
+| **16 核心平台 + 长尾站点** | 支持（16 核心 + 服务端开启时支持长尾） | 同纯 Web，且自动接管白名单防盗链直下与协同解析 | 支持（标签页自动跟随严格限 16 核心，主动输入/右键支持长尾） | 支持（受 Key `platforms` 白名单与预算控制） |
+| **YouTube HD / 4K60** | 引导安装 Chrome MV3 官方扩展（纯 Web 不内置油猴） | **支持**：经 `WEB_EXT_PARSE_YOUTUBE` + `youtube_mux` / `youtube_direct` 桥接完成零 Cookie 解析与无损合流 | **内置免油猴**（`TVHTML5` + Deno 沙箱解算 + 自适应两阶段 OPFS / `1×` 降级 `Mediabunny` `MP4`/`WebM` 无损合流） | 默认跳过（YouTube 流通常绑定出口 IP，优先走扩展） |
+| **TikTok 视频 / 图文** | 优先试服务端解析；服务端遇 WAF 受限时引导安装/升级扩展 | **支持**：经 `WEB_EXT_PARSE_TIKTOK` 协同解析 + `direct_file` 走扩展 DNR `1009` 防盗链直下 | **零 Cookie 协同解析（`tiktok_parse`）+ DNR `1009` 防盗链直下** | 保留服务端 `GET /api/parse`（云机房直连可能受 WAF 限制） |
+| **B 站 / Instagram DASH 合流** | 锁定态画质预览 + 渐进式 MP4 预览与下载；预操作提示装扩展 | **支持**：同档画质折叠 + `dash_mux` 桥接至扩展 OPFS + `Mediabunny` 无损合流 | **免登录 1080P（AVC/HEVC/AV1）+ 30280 AAC 无损合流 & 独立 M4A** | 支持渐进式直链、多 P `/api/resolve` 与显式 `--allow-ffmpeg` 本地混流 |
+| **自适应 HLS 无损 MP4 封装（Pinterest / X 等）** | 仅支持单流 fMP4 拼接；非白名单或自适应 HLS 事前诚实披露 | **按扩展握手能力委托**：新版扩展声明 `hlsMux` 时经 `hls_download` 桥接走 Offscreen `Mediabunny` 无损封装；旧版 `v0.1.5` 扩展自动降级并提示前往侧边栏或升级 | **原生支持**：`Offscreen` `hlsMuxDownload` + `Mediabunny` 无损封装 MP4（AES-128 / DRM 阻断 / 2,500 请求 & 8 GiB 硬预算） | 内置 stdlib 单档 VOD HLS 下载器（拒绝加密/直播），可选 `--hls-engine ffmpeg --allow-ffmpeg` |
+| **403/410 过期自动刷新** | 有界 `1×` 自动重解析刷新（含实况 `pair`/`hls`/`segments`） | 同纯 Web，YouTube / TikTok 自动经扩展协同刷新 | **全通道对齐**（`direct_file`/`hls`[保 `hlsOptions`]/`segments`/`batch_zip`/`dash_mux`/`youtube_mux`/保守原生） | 媒体 `1×` 刷新 + 字幕 `1×` 语义身份守恒刷新（`extract_subtitles_with_refresh`） |
+| **字幕提取与双语导出** | 展示字幕附件直链 + CORS 披露与安全复制/打开回退 | 同纯 Web（双语合并归属侧边栏原生界面） | **纯客户端 VTT / SRT / 双语合并落盘**（5 MiB 单轨上限） | 多语种轨道筛选、时间窗/分页与 VTT/SRT/TTML/SRV3/`json3` 转换（**无双语合并**） |
+| **多图 / 多 P / 多模态素材包** | 单图直存、多图 `<= 500 MiB` ZIP、SW 流式下载 | 超 `500 MiB` 或 CORS 受阻图集自动接力逐项交扩展下载，支持「打开文件夹」 | 子目录无上限流式落盘、后台多 P 队列、批量 URL 队列、G6 脱敏 50 条历史 | 流式 `.part` 落盘（no-clobber）、`--all-items`/`--item-ids`、**独占多模态 `bundle`（`dokitool_build_bundle`）与 ASR-only 选轨** |
+| **权限与安全边界** | 同源 `/downloads/` SW、零 Cookie 直连 CDN | 显式类型化 `WEB_EXT_*` 桥接白名单（不暴露内部 `OffscreenDownloadSpec`）、`sender.url` 白名单校验 | 零 `<all_urls>`、零 Content Script、DNR `1001–1011`、宿主级可选回环授权 + 应用层单端口精确源站隔离 | 默认 100% 只读 MCP、逐跳公网 IP pinning、严格后缀白名单 |
 
 ---
 
@@ -132,17 +134,19 @@ python3 tools/dokitool-agent/dokitool_agent.py mcp
 pip install --no-deps ./tools/dokitool-agent && dokitool-agent --version
 ```
 
-更多子命令（`resolve`、`download`、`bundle`、`subtitles`、`--overwrite`、批量脚本）与 MCP 写操作显式开启参数见 [tools/dokitool-agent/README.md](tools/dokitool-agent/README.md) 与 [tools/dokitool-agent/SKILL.md](tools/dokitool-agent/SKILL.md)。
+更多子命令（`platforms`、`inspect`、`parse`、`triage`、`subtitles`、`download`、`bundle`、`verify-auth`、`mcp`；多 P 分集按需解析通过 `inspect`/`parse --resolve-item` 触发）与 MCP 写操作显式开启参数见 [tools/dokitool-agent/README.md](tools/dokitool-agent/README.md) 与 [tools/dokitool-agent/SKILL.md](tools/dokitool-agent/SKILL.md)。
 
-### 4️⃣ 开发者本地全栈启动（4 个标准 `Makefile` 入口）
+### 4️⃣ 开发者本地全栈启动（6 个标准 `Makefile` 入口）
 
-环境要求：**Go `1.27.4`**（见 `backend/go.mod`）、**Node.js `20+`**（CI 锁定 `24`）、**Python `3.9+`**。首次克隆先执行 `cd frontend && npm ci --ignore-scripts`，之后根目录直接使用 4 个零黑魔法 `Makefile` 命令：
+环境要求：**Go `1.27.4`**（见 `backend/go.mod`）、**Node.js `20+`**（CI 锁定 `24`）、**Python `3.9+`**。首次克隆先执行 `cd frontend && npm ci --ignore-scripts`，之后根目录直接使用 6 个零黑魔法 `Makefile` 命令：
 
 ```bash
-make dev    # 本地并行启动 Go 后端 (127.0.0.1:8081) 与 Vite 前端开发服务器
-make test   # 全量回归：Go -race 单测 + 前端单测 + Python 契约 / Agent / 冒烟单测
-make check  # 安全与契约总检：公开仓凭据守门 + SSOT + 供应链离线 + OpenAPI/Schema（默认强校验 jsonschema）+ typecheck + go vet
-make build  # 本地构建：注入 Commit SHA 的 Go 双二进制 + 前端静态资源 + Chrome MV3 扩展 ZIP + 首屏体积预算校验（正式 Linux + SLSA 发布件由 release-build.yml 产出）
+make dev               # 本地并行启动 Go 后端 (127.0.0.1:8081) 与 Vite 前端开发服务器
+make test              # 全量回归：Go -race 单测 + 前端单测 + Python 契约 / Agent / 冒烟单测
+make setup-validation  # 创建本地 .venv 并安装 jsonschema（供 make check 完整契约校验使用）
+make check             # 安全与契约总检：公开仓凭据守门 + SSOT + 供应链离线 + OpenAPI/Schema（默认强校验 jsonschema）+ typecheck + go vet
+make golden-tasks      # 运行跨端真实 Chrome MV3 黄金任务验收门禁（verify-golden-tasks.mjs --profile strict-all）
+make build             # 本地构建：注入 Commit SHA 的 Go 双二进制 + 前端静态资源 + Chrome MV3 扩展 ZIP + 双层首屏体积预算校验（正式 Linux + SLSA 发布件由 release-build.yml 产出）
 ```
 
 ---
@@ -159,18 +163,18 @@ make build  # 本地构建：注入 Commit SHA 的 Go 双二进制 + 前端静�
 | --- | --- | --- | --- |
 | 抖音（`douyin`） | 视频 / 图片 / 实况 | `douyin.com`（`www.`、`v.`）、`iesdouyin.com` | 上海 `pull` 通道补充国内 4K 原画，不支持合集链接（`mix_id`） |
 | 快手（`kuaishou`） | 视频 / 图片 | `kuaishou.com`（`/short-video/`、`/f/`、`v.`、`c.`） | 仅公开分享作品；触发上游页面风控时返回 `UPSTREAM_BLOCKED` |
-| 哔哩哔哩（`bilibili`） | 视频 / 多 P | `bilibili.com`（`www.`、`m.`）、`b23.tv` | Chrome 扩展支持免登录 1080P DASH 合流与独立 M4A；多 P 按需调用 `/api/resolve`；不支持番剧/付费/大会员专享 |
+| 哔哩哔哩（`bilibili`） | 视频 / 多 P / 合集（`collection`） | `bilibili.com`（`www.`、`m.`）、`b23.tv` | Chrome 扩展支持免登录 1080P DASH 合流与独立 M4A；多 P 按需调用 `/api/resolve`；不支持番剧/付费/大会员专享 |
 | 小红书（`xiaohongshu`） | 视频 / 图片 / 实况 | `xiaohongshu.com`、`xhslink.com`、`rednote.com` | 网页直链须含 `xsec_token`，缺失时请从小红书 App 复制分享链接 |
 | 今日头条（`toutiao`） | 视频 | `toutiao.com`（`www.`、`m.` 的 `/video/`、`/group/`、`/i<id>`） | `*.toutiaovod.com` 无 CORS 与附件头，Web 端通过「打开源链接」右键另存为 |
 | 微博（`weibo`） | 视频 | `weibo.com`、`www.weibo.com`、`video.weibo.com/show?fid=...`、`m.weibo.cn` | 统一输出 `*.weibocdn.com` 直链（`browser_fetch: "blocked"`），零服务端中转，桌面扩展通过隔离 DNR Rule `1003` 零 Cookie 直下 |
 | 皮皮虾（`pipixia`） | 视频 / 图片 | `pipix.com`（`h5.pipix.com/item/...`、`/ppx/item/...`） | 仅支持公开分享帖子 |
 | 皮皮搞笑（`pipigx`） | 视频 | `pipigx.com`（`h5.pipigx.com/pp/post/...`）、`ippzone.com` | 优先校验 `tbvideo.ixiaochuan.cn` 无水印 MP4 直下（不支持 ZIP），失败回退手动打开 |
 | 最右（`zuiyou`） | 视频 / 图片 | `izuiyou.com`、`share.xiaochuankeji.cn` | 线上关闭视频 `tbvideo` 改写，视频通过「打开源链接」手动保存；图片支持直下与打包 |
-| Pinterest（`pinterest`） | 视频 / 图片 | `pinterest.com` / 区域子域 `/pin/<id>`、`pin.it/<code>` | 原生 Go 零 Cookie 解析，支持静图、MP4 视频与 Story Pin 图集；`*.pinimg.com` 无 CORS 时有扩展自动直下、无扩展支持新标签页保存 |
+| Pinterest（`pinterest`） | 视频 / 图片 | `pinterest.com` / 区域子域 `/pin/<id>`、`pin.it/<code>` | 原生 Go 零 Cookie 解析，支持静图、MP4 视频与 Story Pin 图集；`v1.pinimg.com` 自适应 HLS 视频可由扩展 `Offscreen` + `Mediabunny` 无损封装 MP4；无扩展时 `*.pinimg.com` 静图/单文件支持新标签页保存 |
 | TikTok（`tiktok`） | 视频 / 图片 | `tiktok.com`（`/@user/video/<id>`、`/@user/photo/<id>`、`/share/`、`m.tiktok.com`）、`vm`/`vt.tiktok.com` | **Chrome 扩展 `v0.1.0+` 零 Cookie 协同解析（`tiktok_parse` → `POST /api/tiktok/finalize`）**，并保留服务端原生 `GET /api/parse`；图文与配乐纯 Web 直下，防盗链视频（`browser_fetch: "blocked"`）由扩展 DNR Rule `1009` 零中转直下 |
-| X（`x`） | 视频 / 图片 | `x.com`、`twitter.com`（状态页、`/photo/<N>`、`/video/<N>`）、`t.co`（受控单跳） | 纯文字推文返回 `NO_MEDIA`；受限推文（`TweetTombstone`）需启用 `-x-tombstone-fallback=fxtwitter` |
-| YouTube（`youtube`） | 视频 / 字幕 | `youtube.com`（`www.`、`m.`、`music.` 的 `/watch`、`/shorts/`、`/live/`、`/embed/`）、`youtu.be` | **使用 Chrome MV3 官方扩展 `v0.1.5` 本地解析、4K60 无损合流与双语字幕导出**（独立油猴脚本已归档至 `archive/youtube-userscript-final`） |
-| Instagram（`instagram`） | 视频 / 图片 | `instagram.com`（`www.`、`m.`）、`instagr.am`（`/p/`、`/reel/`、`/reels/`、`/tv/`） | 不支持 Stories（`/stories/`）及私密/需登录帖（返回 `UPSTREAM_BLOCKED`） |
+| X（`x`） | 视频 / 图片 | `x.com`、`twitter.com`（状态页、`/photo/<N>`、`/video/<N>`）、`t.co`（受控单跳） | 纯文字推文返回 `NO_MEDIA`；内置 `DRMConfirmed` 格式守门；`video.twimg.com` 自适应 HLS 支持扩展 `Offscreen` 无损封装 MP4；受限推文（`TweetTombstone`）需启用 `-x-tombstone-fallback=fxtwitter` |
+| YouTube（`youtube`） | 视频 / 字幕 | `youtube.com`（`www.`、`m.`、`music.` 的 `/watch`、`/shorts/`、`/live/`、`/embed/`）、`youtu.be` | **使用 Chrome MV3 官方扩展 `v0.1.5` 本地解析、4K60 无损合流与双语字幕导出**（独立油猴脚本及历史 `GM_xmlhttpRequest` 运行时兼容壳均已退役归档至 `archive/youtube-userscript-final`） |
+| Instagram（`instagram`） | 视频 / 图片 | `instagram.com`（`www.`、`m.`）、`instagr.am`（`/p/`、`/reel/`、`/reels/`、`/tv/`） | 支持渐进式视频、图集与 DASH 分离流（扩展无损合流）；不支持 Stories（`/stories/`）及私密/需登录帖（返回 `UPSTREAM_BLOCKED`） |
 | Facebook（`facebook`） | 视频 | `facebook.com`、`www.`、`m.`、`fb.watch` | `fb.watch` 短链需登录展开，接口提示先在浏览器打开并复制完整链接；受限视频返回 `UPSTREAM_BLOCKED` |
 | Tumblr（`tumblr`） | 视频 | `tumblr.com`、`www.tumblr.com`、`*.tumblr.com` | 仅支持公开视频帖（单帖最多提取 4 个视频条目） |
 
@@ -180,7 +184,7 @@ make build  # 本地构建：注入 Commit SHA 的 Go 双二进制 + 前端静�
 
 ## 📊 监控大盘与运维热配置
 
-- **宽屏只读监控面板（`/monitor`）**：纯原生 SVG + CSS 渲染（零第三方图表库、严格 `noindex`、零写入端点），需携带 `owner` 角色 Bearer Token 查询 `GET /api/stats`；令牌仅存页面内存或可选单标签页 `sessionStorage`（绝不写入 `localStorage` / Cookie / URL 参数）。集中展示核心指标卡、11 项脱敏运行开关、准入与 `yt-dlp` 分舱水位、16 平台熔断器状态、TikTok 风控观测、近 30 天日趋势 / 近 24 小时时趋势、平台健康度排行与多 Key 统计表。
+- **宽屏只读监控面板（`/monitor`）**：纯原生 SVG + CSS 渲染（零第三方图表库、严格 `noindex`、零写入端点），需携带 `owner` 角色 Bearer Token 查询 `GET /api/stats` 与 `GET /api/monitor/patrol`；令牌仅存页面内存或可选单标签页 `sessionStorage`（绝不写入 `localStorage` / Cookie / URL 参数）。集中展示 **10 大只读观测区块**：核心指标卡、11 项脱敏运行开关与准入/`yt-dlp` 分舱水位、YouTube 助手状态、TikTok 风控观测、上海节点遥测、16 平台熔断器与热策略、近 30 天日趋势 / 近 24 小时时趋势、平台健康度排行、低频宿主机巡检快照（Patrol）与多 Key 统计表。
 - **`SIGHUP` 无损热重载**：配置 `DOKITOOL_API_KEYS_FILE` 或 `DOKITOOL_RUNTIME_CONFIG_FILE` 后，执行 `kill -HUP <PID>` 或 `systemctl reload dokitool-go` 即可原地热更新多角色密钥、分舱并发、单平台熔断与 `disabled_platforms` 秒级止血策略，新配置校验失败自动回退保留原内存策略。
 
 <details>
@@ -205,9 +209,9 @@ make build  # 本地构建：注入 Commit SHA 的 Go 双二进制 + 前端静�
 
 - **零 Cookie 与逐跳防 SSRF**：服务端与三端客户端均不采集或转发平台账号 Cookie；服务端出站请求执行逐跳公网 IP 绑定拨号、标准端口校验与跨站或 `https -> http` 重定向强制剥离敏感头，`tools/dokitool-agent` 与示例批量下载器进一步在逐跳重验与公网 IP 绑定拨号基础上直接阻断 `https -> http` 降级（拦截回环、私网、链路本地与云元数据地址）。
 - **零服务端媒体中转**：全站 16 个核心平台全部坚持零服务端媒体流中转；音视频、图片与字幕字节均由用户端或官方扩展零 Cookie 直连上游 CDN 拉取（历史 `/api/media/weibo` 已在 `v4.6.0` 退役）。
-- **Chrome MV3 最小权限隔离**：零 `content_scripts`、零 `<all_urls>`、零 `cookies` 权限；TikTok 解析域权限（`CLIENT_PARSE_PAGE_HOST_PERMISSIONS`）与媒体下载白名单（`isWhitelistedMediaUrl`）物理隔离；DNR 规则（含 B 站国内 Rule `1004`、海外 Akamai UPOS 窄匹配 Rule `1006–1008`、TikTok 媒体 Rule `1009` 与解析 XHR Rule `1010–1011`）严格限定 `initiatorDomains: [chrome.runtime.id]`；本机调试回环地址采用宿主级可选回环授权 + 应用层单端口精确源站隔离并在切换源站时自动回收；被动落盘执行严格安全后缀白名单。
+- **Chrome MV3 最小权限隔离**：零 `content_scripts`、零 `<all_urls>`、零 `cookies` 权限；客户端解析域权限（`CLIENT_PARSE_PAGE_HOST_PERMISSIONS`，包含 TikTok 与 YouTube 解析页域名）与媒体下载白名单（`isWhitelistedMediaUrl`）物理隔离；11 条动态 DNR 规则（YouTube Rule `1001–1002`、微博 Rule `1003`、B 站国内 Rule `1004`、通用 CDN 剥离 Rule `1005`、海外 Akamai UPOS 窄匹配 Rule `1006–1008`、TikTok 媒体 Rule `1009` 与解析 XHR Rule `1010–1011`）严格限定 `initiatorDomains: [chrome.runtime.id]`；本机调试回环地址采用宿主级可选回环授权 + 应用层单端口精确源站隔离并在切换源站时自动回收；被动落盘执行严格安全后缀白名单。
 - **Agent 与运维脚本边界**：`tools/dokitool-agent` 默认只读 MCP、下载默认 `overwrite=False`（原子 `os.link` 防静默覆盖）、字幕与多轨解析带深度/字节/墙钟上限；阶段二无头验收工具 `stage2_browser.mjs` 强制 `--headless=new`、`--remote-debugging-pipe` 私有管道与 Fail-Closed 脱敏扫描。
-- **供应链与生产治理**：`yt-dlp` 与 `Deno` 全仓 6 处锁定文件 SHA-256 强门禁、GitHub Actions 40 位 commit SHA 引脚、npm SRI 禁弱 `sha1-`、`.github/workflows/release-build.yml`（显式 `workflow_dispatch` on `refs/heads/main`）静态 `CGO_ENABLED=0` + SLSA v1 构件溯源；**合入 `main` 不自动上线，一切生产变更基于 SLSA 验签的正式 Release（`release-manifest.json`）受控执行**。
+- **供应链与生产治理**：`yt-dlp`、`Deno` 与 `yt-dlp/ejs` 全仓 6 处锁定文件 SHA-256 强门禁、GitHub Actions 40 位 commit SHA 引脚、npm SRI 禁弱 `sha1-`、`.github/workflows/release-build.yml`（显式 `workflow_dispatch` on `refs/heads/main`）静态 `CGO_ENABLED=0` + SLSA v1 构件溯源；**合入 `main` 不自动上线，一切生产变更基于 SLSA 验签的正式 Release（`release-manifest.json`）受控执行**。
 
 ---
 
@@ -215,9 +219,9 @@ make build  # 本地构建：注入 Commit SHA 的 Go 双二进制 + 前端静�
 
 | 层级 | 覆盖范围 | 核心入口 |
 | --- | --- | --- |
-| **L1 离线契约 & 单测** | Go `-race` 全量包单测、统一 Schema v1、OpenAPI 3.1.0、6 文件运行时锁、SSOT 7 项一致性门禁、供应链离线审计、前端全量单测 & 首屏体积预算 | `make test` · `make check` · `.github/workflows/ci.yml` |
-| **L2 无头浏览器 E2E** | 真实 `--headless=new` Chrome（`--remote-debugging-pipe`）加载扩展与 SW：水合、主题、桥接握手、OPFS 合流、文件名冲突对抗、零残余进程 `RESIDUAL_CHROME=0` | `scripts/test-extension-e2e.mjs` · `scripts/test-download-browser.mjs` · `scripts/prod-smoke/test_stage2_browser.mjs` |
-| **L3 定时线上巡检** | 每日 `yt-dlp` / `Deno` 正式版监控（`upstream-watch.yml`）+ 每 12 小时零权限 Deno/EJS `tv`+`main` 变体与只读接口低噪 Canary（`upstream-canary.yml`） | `scripts/check-upstream-updates.py` · `scripts/check-upstream-canary.py` |
+| **L1 离线契约 & 单测** | Go `-race` 全量包单测、统一 Schema v1、OpenAPI 3.1.0、6 文件运行时锁、SSOT 全栈一致性门禁（含文档内链/锚点与事实对账）、供应链离线审计、前端全量单测、架构边界零环检与双层首屏体积预算（`120 KB` 软告警 / `150 KB` 硬阻断 + `npm run bench:load-perf`） | `make test` · `make check` · `.github/workflows/ci.yml` |
+| **L2 无头浏览器 E2E** | 真实 `--headless=new` Chrome（`--remote-debugging-pipe`）加载扩展与 SW：水合、主题、桥接握手、OPFS 合流、文件名冲突对抗、黄金任务验收、零残余进程 `RESIDUAL_CHROME=0` | `make golden-tasks` · `scripts/test-extension-e2e.mjs` · `scripts/test-download-browser.mjs` · `scripts/prod-smoke/test_stage2_browser.mjs` |
+| **L3 定时线上巡检** | 每日 `yt-dlp` / `Deno` / `yt-dlp/ejs` 正式版监控（`upstream-watch.yml`）+ 每 12 小时零权限 Deno/EJS `tv`+`main` 变体与只读接口低噪 Canary（`upstream-canary.yml`）+ 宿主机低频离峰 Patrol（`patrol.py`） | `scripts/check-upstream-updates.py` · `scripts/check-upstream-canary.py` · `scripts/prod-smoke/patrol.py` |
 | **L4 发布后生产验收** | 阶段一服务端/静态全量 SHA-256 + 16 平台 API 冒烟（`smoke.py`）+ 阶段二零修改官方扩展无头 Chrome 复测（`stage2_browser.mjs`） | `scripts/prod-smoke/smoke.py` · `scripts/prod-smoke/stage2_browser.mjs` · [docs/RELEASE-RECEIPT.md](docs/RELEASE-RECEIPT.md) |
 
 <details>
@@ -239,7 +243,7 @@ make build  # 本地构建：注入 Commit SHA 的 Go 双二进制 + 前端静�
 ├── scripts/                   # 公开仓凭据守门、SSOT 一致性门禁、供应链审计、运行时锁同步、OpenAPI 校验、生产冒烟（prod-smoke/）与 L2 浏览器测试
 ├── docs/                      # 接口契约、配置、扩展、下载、发布回执、上游监控、Agent 指南与历史归档文档
 ├── examples/                  # 独立 Python 3.9+ 标准库个人 Agent 批量直连下载参考脚本
-└── Makefile                   # 本地开发、测试、安全契约检查与本地构建统一入口（dev / test / check / build）
+└── Makefile                   # 本地开发、测试、安全契约检查、黄金任务验收与本地构建统一入口（dev / test / setup-validation / check / golden-tasks / build）
 ```
 
 </details>
@@ -258,7 +262,7 @@ make build  # 本地构建：注入 Commit SHA 的 Go 双二进制 + 前端静�
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | `dokitool` 与 `shanghai-resolver` 启动参数、环境变量、多 Key 与 `SIGHUP` 热配置全量参考 |
 | [docs/DOWNLOADS.md](docs/DOWNLOADS.md) | 浏览器流式 SW 下载、多线路 Range 测速、ZIP 上限与历史下载验收记录 |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) · [docs/RELEASE-RECEIPT.md](docs/RELEASE-RECEIPT.md) | 生产发布受控闭环、阶段一/二脱敏回执模板与原子回滚说明 |
-| [docs/UPSTREAM-WATCH.md](docs/UPSTREAM-WATCH.md) · [docs/UPSTREAM-CANARY.md](docs/UPSTREAM-CANARY.md) | `yt-dlp` / `Deno` 6 文件锁同步、每日版本巡检与 12 小时低噪 Canary 探针 |
+| [docs/UPSTREAM-WATCH.md](docs/UPSTREAM-WATCH.md) · [docs/UPSTREAM-CANARY.md](docs/UPSTREAM-CANARY.md) | `yt-dlp` / `Deno` / `yt-dlp/ejs` 6 文件锁同步、每日版本巡检与 12 小时低噪 Canary 探针 |
 | [CHANGELOG.md](CHANGELOG.md) · [SECURITY.md](SECURITY.md) | 面向用户的正式版变更日志、漏洞私密披露政策与安全红线说明 |
 | [docs/RSI-PLAYBOOK.md](docs/RSI-PLAYBOOK.md) | 双环 RSI 演进手册、开源方法实证选型矩阵与提交前失败谱系对抗自检协议（`L1`–`L5`） |
 | [docs/HISTORY.md](docs/HISTORY.md) | Go 迁移历程、早期架构记录与永久归档快照索引（`archive/php-oracle-final`、`archive/youtube-userscript-final`） |
@@ -270,5 +274,5 @@ make build  # 本地构建：注入 Commit SHA 的 Go 双二进制 + 前端静�
 本仓库原创与衍生代码采用 [MIT License](LICENSE)，完整第三方组件与许可证声明见 [NOTICE](NOTICE)：
 
 - **早期架构与解析参考**：[jiuhunwl/short_videos](https://github.com/jiuhunwl/short_videos)（MIT）与 [jiuhunwl/shortvideo-html](https://github.com/jiuhunwl/shortvideo-html)（MIT）— 详见 [NOTICE](NOTICE) 与 [docs/HISTORY.md](docs/HISTORY.md)。
-- **Mediabunny**（`1.65.2`，`MPL-2.0`，Vanilagy）：作为未修改上游库内嵌于 Chrome MV3 扩展的 `offscreen` 打包产物（`dokitool-chrome-extension.zip`）中，用于在浏览器本地对 YouTube 分离轨与 B 站 DASH 音视频执行无损封装；完整 MPL-2.0 文本保留在 `frontend/public/licenses/mediabunny-MPL-2.0.txt` 与 [NOTICE](NOTICE)。
+- **Mediabunny**（`1.65.2`，`MPL-2.0`，Vanilagy）：作为未修改上游库内嵌于 Chrome MV3 扩展的 `offscreen` 打包产物（`dokitool-chrome-extension.zip`）中，用于在浏览器本地对 YouTube 分离轨、B 站/Instagram DASH 与白名单自适应 HLS（Pinterest / X）音视频执行无损封装；完整 MPL-2.0 文本保留在 `frontend/public/licenses/mediabunny-MPL-2.0.txt` 与 [NOTICE](NOTICE)。
 - **FixTweet**（`api.fxtwitter.com`）：在服务端显式启用 `-x-tombstone-fallback=fxtwitter` 时，作为 X 受限推文（`TweetTombstone`）的可选公开 HTTP 元数据查询源；本仓库未复制或分发 FixTweet 源代码（详见 [NOTICE](NOTICE)）。

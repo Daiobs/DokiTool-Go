@@ -28,7 +28,7 @@ Use this skill whenever an AI agent or automation script needs to inspect suppor
 
 ## Platform Notes
 
-- **Subtitles**: Uses Unified-v1 `data.attachments[role="subtitle"]` with `track_kind: "manual" | "auto"` (YouTube & `ytengine` public captions). Bilibili AI/CC subtitles require login cookies and are intentionally unsupported under the zero-Cookie rule.
+- **Subtitles**: Uses Unified-v1 `data.attachments[role="subtitle"]` with `track_kind: "manual" | "auto"` (YouTube & `ytengine` public captions), with bounded `1×` `403/410` auto-refresh preserving semantic track identity (`language` + `track_kind`) and invalidating stale MCP parse cache on refresh. Bilibili AI/CC subtitles require login cookies and are intentionally unsupported under the zero-Cookie rule; bilingual timeline merging is exclusive to the Chrome MV3 Extension SidePanel.
 - **No-subtitle short videos**: Douyin, Xiaohongshu, Kuaishou, Weibo, and X typically lack public subtitle tracks. Use `inspect` / `dokitool_inspect_media` first to read `description` (note copy / caption / tweet text) and check `asr_audio_candidate`: candidates with `actionable_via_download_tool=true` (`source` = `audio_variant` / `smallest_progressive_video` with `consumption_mode="download_variant"`, or direct `file` `audio_attachment` with `consumption_mode="download_attachment"`, all carrying ready-to-use `download_args`) can be passed directly to `dokitool_download_media` (passing `attachment_id`, never `variant_id`, for `audio_attachment`); non-`file` (`hls`/`segments`) `audio_attachment` candidates remain honestly tagged `consumption_mode="discovery_only"`.
 - **YouTube**: Standard web/extension flows use the browser YouTube Helper; on instances without `DOKITOOL_YTDLP_YOUTUBE_ENABLED`, `/api/parse` returns HTTP `503 SERVICE_NOT_CONFIGURED`.
 
@@ -70,9 +70,9 @@ dokitool-agent download "https://example.com/video/123" \
 dokitool-agent download "https://example.com/gallery/456" --allow-write --output-dir ./downloads --all-items
 dokitool-agent download "https://example.com/video/123" --allow-write --output-dir ./downloads --attachment-id att-audio-1
 
-# 7. Optional client-side multimodal raw-material bundle (single /api/parse; --all-items uses each item's default downloadable variant, sets manifest status=partial + failed_item_count and exits 4 on partial failure; limits.total_bundle_bytes counts media & derivatives before writing manifest.json)
+# 7. Optional client-side multimodal raw-material bundle (single /api/parse; supports --subtitle-kind {all,manual,auto}, --no-keyframes --prepare-asr-audio compact ASR-only audio selection, and --all-items)
 dokitool-agent bundle "https://example.com/video/123" \
-  --allow-write --output-dir ./bundles --allow-ffmpeg --prepare-asr-audio
+  --allow-write --output-dir ./bundles --allow-ffmpeg --subtitle-kind manual --no-keyframes --prepare-asr-audio
 dokitool-agent bundle "https://example.com/gallery/456" \
   --allow-write --output-dir ./bundles --all-items --max-bundle-bytes 268435456
 

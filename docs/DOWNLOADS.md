@@ -35,19 +35,25 @@ Referer-protected videos (such as TikTok and Weibo) emit `browser_fetch: "blocke
    - **统一两阶段 OPFS 无损合流与低配额自适应降级**：桌面 Chrome/Edge 安装官方 MV3 扩展后，**B 站免登录 1080P DASH（`dash_mux`）** 与 **YouTube 4K60（`youtube_mux`）** 共用 `dashMuxEngine` 无损合流内核（支持 `mp4`〔AV1/H.264/HEVC + AAC〕与 `webm`〔VP9/AV1 + Opus〕双容器；所有 AV1 MP4 产出在封口时自动从首帧提取 `OBU_SEQUENCE_HEADER` 补齐末尾 `moov/av1C` `configOBUs`，兼容 macOS QuickTime / 访达 / iOS 原生解码）。YouTube 合流开下前通过 `navigator.storage.estimate()` 预检 OPFS 可用空间：
      - 可用空间 `>= 2.2 × (videoSize + audioSize)` 且支持 OPFS 时，走**两阶段 OPFS 主路径**（阶段 1 `downloading`：单任务视频轨 `8 MiB × 4` 并发 + 音频轨 `4 MiB × 2` 并发，单任务并发预算 `<= 6` 以匹配 Chrome 同域 6 连接上限，保留 `?range=&rn=`、`4.5s` `met` 就绪门控、302 `adoptFinalUrl` 固定节点与 `206`/`Content-Range`/非 HTML 响应校验，以 256 KiB 合并流式直写 OPFS、网络严格 `1.0×` 流量零重复下载；阶段 2 `muxing`：本地 OPFS `BlobSource` 由 `Mediabunny` 无损封装至成品 OPFS 后立即删除两轨临时文件；阶段 3 `saving`：交接 `chrome.downloads` 并在权威 `RELEASE_BLOB` 后清理成品临时文件）；
      - 当可用空间 `< 2.2×`（含磁盘紧张或隐私模式）或 OPFS 不可用时，自动无缝降级为 **`1×` 临时空间的拉取模式**（兼顾 `showSaveFilePicker` / 内存兜底，同样补齐 AV1 MP4 `av1C` `configOBUs`，并将拉取内存缓存提升至 `64 MiB` + `moof` 前瞻探针保护避免 4K60 分片 fMP4 缓存击穿与重复请求），不直接因配额报错中断。
-   - **多镜像首探分片与统一速率/诚实 ETA 契约**：`opfsStreamTransfer` 在存在 `>= 2` 条直连 CDN 镜像时将 `Chunk 0` 探测窗收窄至 `1 MiB`（后续分片保持 `4 MiB`），快速越过慢速节点探索更快镜像；全通道（`direct_file` / `dash_mux` / `youtube_mux` / `hls` / `batch_zip`）统一在网络拉流阶段上报 `downloading` 并透传 `totalIsExact`、在本地合流/打包落盘阶段切换 `muxing` / `saving` 且速率归零。速率估算器采用纯数学 2.5s 滑窗 + 连续时间 EWMA（`tau = 1.2s`，冷启动等待 `> 1s` 自动重锚，仅在传输层显式切线/续传时重锚窗口，杜绝单源并发收尾产生虚假 `3×` 速率尖峰），并仅在总大小精确已知（`totalIsExact !== false`）、已过冷启动预热阈值且速率稳定有效时显示诚实 ETA（详见 [docs/EXTENSION.md](EXTENSION.md)；早期独立油猴脚本已于 `v4.5.0` 退役并归档至 `archive/youtube-userscript-final`）。
+   - **多镜像首探分片与统一速率/诚实 ETA 契约**：`opfsStreamTransfer` 在存在 `>= 2` 条直连 CDN 镜像时将 `Chunk 0` 探测窗收窄至 `1 MiB`（后续分片保持 `4 MiB`），快速越过慢速节点探索更快镜像；全通道（`direct_file` / `dash_mux` / `youtube_mux` / `hls` / `batch_zip`）统一在网络拉流阶段上报 `downloading` 并透传 `totalIsExact`、在本地合流/打包落盘阶段切换 `muxing` / `saving` 且速率归零。速率估算器采用纯数学 2.5s 滑窗 + 连续时间 EWMA（`tau = 1.2s`，冷启动等待 `> 1s` 自动重锚，仅在传输层显式切线/续传时重锚窗口，杜绝单源并发收尾产生虚假 `3×` 速率尖峰），并仅在总大小精确已知（`totalIsExact !== false`）、已过冷启动预热阈值且速率稳定有效时显示诚实 ETA（详见 [docs/EXTENSION.md](EXTENSION.md)；早期独立油猴脚本及 `GM_xmlhttpRequest` 运行时兼容壳均已退役并归档至 `archive/youtube-userscript-final`）。
+8. **自适应 HLS 无损封装与全通道 `403/410` 过期自动刷新（`v0.1.4` / `v0.1.5` 及 Post-v0.1.5 跨端桥接）**：
+   - **白名单自适应 HLS 无损封装（`hlsMuxDownload.ts` + `Mediabunny`）**：扩展 `offscreen` 沙箱支持 Pinterest（`v1.pinimg.com`）与 X（`video.twimg.com`）等白名单自适应 HLS VOD 无损封装为完整 MP4（内置 AES-128、DRM 阻断、`206 Content-Range`/EOF 校验、流式停滞超时与任务级 2,500 请求 / 8 GiB 硬预算）；Web 端连接支持 `capabilities.hlsMux` 的新版扩展时通过 `WEB_EXT_ENQUEUE_MEDIA`（`hls_download`）无缝委托执行，连接旧版扩展或未安装扩展时事前诚实提示。
+   - **全通道 `403/410` 过期链接有界 `1×` 自动刷新**：Web 端（含单文件、LivePhoto `pair`/单资源、`hls`、`segments` 及 YouTube/TikTok 协同刷新）与扩展端（含 `direct_file`、`hls`〔保 `hlsOptions`〕、`segments`、`batch_zip`、`dash_mux`、`youtube_mux` 与保守原生下载）均已实现有界 `1×` 自动重解析刷新与手动「刷新链接并重试」入口，并严格校验身份守恒与不跨版本静默替换。
 
 ---
 
+> [!NOTE]
+> **以下为历史交付基线与早期 PR 验收归档（2026-10 / 2026-11）**：下文保留了早期 PR #7 / #8 / #9 / #11 / #30 / #31 / #32 / #33 阶段的演进证据与架构决策上下文；其中关于今日头条 `handed-off`、DASH/mux 暂不支持、无自动 403 刷新等历史表述均已由上方「当前前端下载交互与保护规则」现役实现取代。
+
 ### 早期九平台生产交付基线记录
 
-下表保留早期九平台生产按钮验收、浏览器直接打开附件实测及手动保存入口记录。截至历史 [#33 发布回执](https://github.com/Brilliant666/DokiTool-Go/pull/33#issuecomment-6649301507)（早期 `douyin-shanghai.md` 迁移记录封存于永久标签 `archive/php-oracle-final`，16 平台完整矩阵见根 [README.md](../README.md)）：
+下表保留早期九平台生产按钮验收、浏览器直接打开附件实测及手动保存入口记录。截至历史 [#33 发布回执](https://github.com/Daiobs/DokiTool-Go/pull/33#issuecomment-6649301507)（早期 `douyin-shanghai.md` 迁移记录封存于永久标签 `archive/php-oracle-final`，16 平台完整矩阵见根 [README.md](../README.md)）：
 
 | 平台 | 已确认的能力和边界 |
 | --- | --- |
 | 抖音 | 上海主动领取取址已启用，4K 原画有历史生产基线及维护者保存记录（详见标签 `archive/php-oracle-final` 中的 `docs/go-migration/douyin-shanghai.md`）。上海提供候选地址，文件由浏览器从 CDN 下载。 |
-| 小红书实况 | **生产 d82ff77 仍有新增 HTTP v28 导致 ZIP 失败的缺口。** 本次修复候选对适配器已提取的实况 motion 直连来源做同址 HTTPS 准备，不再枚举 CDN 节点或域名；尚未部署，也不等同于声明每个来源均可跨域读取。历史 #30 只覆盖 v11/v27：一笔生产样本的两个地址均已升级，原按钮保存了视频、对应封面及同组 ZIP；单视频和 ZIP 中的视频实取 v11，封面沿用自己的来源。视频和封面完整解码，ZIP 通过 CRC，成员与单项的长度及 SHA-256 一致。v27 未单独整存；这不是小红书 4K 全量验收。[发布回执](https://github.com/Brilliant666/DokiTool-Go/pull/30#issuecomment-6628340403) · [Chat 接收记录（非独立生产复测）](https://github.com/Brilliant666/DokiTool-Go/pull/30#issuecomment-6629159922) |
-| 今日头条 | 作品 `7501991960077500979` 原选 1080p：上游缺少允许网页读取的跨域响应头，带 `Content-Disposition: attachment` 且不校验 Referer；下载按钮已将 `*.toutiaovod.com` 接入隔离的浏览器原生附件路线（`noopener`、`no-referrer`，任务状态记为 `handed-off`「已交给浏览器」，不读取跨域字节、不经服务端中转；本地验证通过，生产保存结果待上线后补）。独立 Edge 此前直接接收该附件时，以系统命名 `download.mp4` 实际保存 25,912,280 字节，H.264 视频和 AAC 音轨全片解码通过。进度由浏览器下载管理器管理，页面只能确认交接。此前一次仅收到 15,662 字节，未证实慢的原因。 |
+| 小红书实况 | **生产 d82ff77 仍有新增 HTTP v28 导致 ZIP 失败的缺口。** 本次修复候选对适配器已提取的实况 motion 直连来源做同址 HTTPS 准备，不再枚举 CDN 节点或域名；尚未部署，也不等同于声明每个来源均可跨域读取。历史 #30 只覆盖 v11/v27：一笔生产样本的两个地址均已升级，原按钮保存了视频、对应封面及同组 ZIP；单视频和 ZIP 中的视频实取 v11，封面沿用自己的来源。视频和封面完整解码，ZIP 通过 CRC，成员与单项的长度及 SHA-256 一致。v27 未单独整存；这不是小红书 4K 全量验收。[发布回执](https://github.com/Daiobs/DokiTool-Go/pull/30#issuecomment-6628340403) · [Chat 接收记录（非独立生产复测）](https://github.com/Daiobs/DokiTool-Go/pull/30#issuecomment-6629159922) |
+| 今日头条 | （历史 #33 阶段曾测试 `handed-off`，现已统一调整为上方第 6 条的 `manual`「打开源链接」交付。）作品 `7501991960077500979` 原选 1080p：上游缺少允许网页读取的跨域响应头，早期直测记录中独立 Edge 直接接收附件保存 25,912,280 字节，H.264 视频和 AAC 音轨全片解码通过。 |
 | 皮皮搞笑、最右 | 已测作品（分别为 `860538173891`、`163566379`）的 HTTP 媒体被浏览器拦截。同址 HTTPS 可预览，但不允许网页跨域读取，直接打开也未触发附件下载。保留「打开原视频，手动保存」入口；该轮未发现原域名上可一键保存的候选；未启动中继。 |
 
 后三个平台引自 2026-11-04 本地验收原件《三平台无中继保存能力：最终结果记录》。其中只有头条新增一次原生附件保存；皮皮搞笑与最右复用已有记录。非浏览器客户端下载成功不计为网页一键保存。
@@ -106,11 +112,14 @@ outcome records and bounded observation, without changing frozen media plans,
 admission, transport selection or natural Worker upgrades.
 
 Explicit HLS, validated byte-concatenable segments and live-photo pairs use their
-corresponding media preparation paths. DASH/mux/remux are preserved and explained
-as unsupported, never downloaded as naked video tracks. A deferred variant has no
-delivery URL and cannot be passed to the manager. The historical browser records
-below prove PR #7 lifecycle behavior; they are not new end-to-end acceptance of
-the unified parser or of any real platform's current availability.
+corresponding media preparation paths. In pure Web mode without the official
+extension, DASH/mux/adaptive HLS are preserved and explained upfront, never
+downloaded as naked video tracks (when the Chrome MV3 extension is connected,
+lossless DASH/mux and whitelisted adaptive HLS remuxing run locally in the
+Offscreen OPFS sandbox via Mediabunny). A deferred variant has no delivery URL
+and cannot be passed to the manager. The historical browser records below prove
+PR #7 lifecycle behavior; they are not new end-to-end acceptance of the unified
+parser or of any real platform's current availability.
 
 ## Policy and modules
 
@@ -296,22 +305,19 @@ user has manually folded it; that preference is stored locally when available.
 After all tasks end, the panel folds after five seconds without pointer hover or
 keyboard focus. Automatic folding does not overwrite the manual preference.
 
-### Explicit link refresh
+### Explicit link refresh (Historical PR #11 baseline; superseded by v0.1.2–v0.1.5 bounded `1×` auto-refresh)
 
-Owned, settled single-file failures can offer **刷新链接并重试** in the details.
-Unlike ordinary retry, this user action calls the original item's resolver once,
+Owned, settled single-file failures originally introduced **刷新链接并重试** in the details as a manual-only action (subsequent `v0.1.2` / `v0.1.4` / `v0.1.5` releases expanded this with bounded `1×` 403/410 auto-refresh across single files, LivePhoto pairs, `hls`, `segments`, `batch_zip`, `dash_mux`, and `youtube_mux`, while keeping strict identity verification and manual refresh fallback).
+Unlike ordinary retry, refresh calls the original item's resolver once,
 even when the old URL has no expiry timestamp. It retains the pinned item,
 variant and source IDs; a missing selection fails rather than borrowing a new
 default. The existing 30-second preparation deadline, cancellation and Worker
-acknowledgement protect the old/new attempt boundary. This does not diagnose all
-403 responses as expired and never starts an automatic refresh loop.
+acknowledgement protect the old/new attempt boundary.
 
-Only in-memory tasks with an identified file source and resolver are eligible.
-Restored URL-only history, archives, Live pairs, active/unknown, completed or
-cancelled tasks do not gain a guessed recovery path. Fresh source size/format
+Fresh source size/format
 metadata replaces the prior attempt's data; this is a fresh download, not a byte
 resume. Existing transport fallback among the same variant's sources is unchanged.
-See [implementation evidence and remaining identity limitation](https://github.com/Brilliant666/DokiTool-Go/blob/7a44c02fdc19fa85e7b959d9146e5e9ae322b188/docs/go-migration/refresh-recovery.md).
+See [implementation evidence and remaining identity limitation](https://github.com/Daiobs/DokiTool-Go/blob/7a44c02fdc19fa85e7b959d9146e5e9ae322b188/docs/go-migration/refresh-recovery.md).
 
 ## Deployment
 
@@ -802,7 +808,7 @@ change timeouts, media routing, quality defaults, proxy settings or the Worker.
 
 | 原报告范围 | 本次处理及边界 |
 | --- | --- |
-| B-01 / B-02 / B-04 | 独立 [PR #32](https://github.com/Brilliant666/DokiTool-Go/pull/32) 处理可配置准入、目录隔离、慢请求体和客户表回收；本前端变更不重复修改后端。 |
+| B-01 / B-02 / B-04 | 独立 [PR #32](https://github.com/Daiobs/DokiTool-Go/pull/32) 处理可配置准入、目录隔离、慢请求体和客户表回收；本前端变更不重复修改后端。 |
 | F-01 分片与 ZIP | 分片元数据 HEAD 最多四路，并共享五秒预探测预算。不可读取的长度保持未知，实际 GET 决定字节完整性。分片按序组成 Blob，不再额外分配整件连续 Uint8Array。ZIP 仍由 JSZip 缓冲生成，不宣称零内存或流式 ZIP；转换成员后及时释放原 Blob 引用。 |
 | F-01 请求与任务生命周期 | 分片、HLS 清单和 ZIP 资源的响应头及每次 body.read 最多等待三十秒；正常持续传输没有总下载时长限制。超时/取消关闭对应请求和 reader。ZIP 与分片成品在页面内共用一个可取消、最多一项执行的缓冲队列；普通 Worker 流式下载的两并发与原生交付不改。已有分片最多两次重试保留，取消不重试。 |
 | F-02 | 删除当前产品没有使用的前端自签自验 AntiReplay 及其导入时周期定时器；不触碰 tbvideo 文件完整性 MD5、服务器认证或签票。 |
@@ -821,7 +827,7 @@ change timeouts, media routing, quality defaults, proxy settings or the Worker.
 `http://sns-v28.rednotecdn.com/...` 未被 #30 的两域名规则升级；单视频
 按备用顺序保存了 v11，ZIP 首来源请求被 mixed-content 拦截。旧、新版
 均受该规则影响，因此该回执未宣布新稳定基线，也未因这项旧限制回退。
-参见 [发布与缺口记录](https://github.com/Brilliant666/DokiTool-Go/pull/33#issuecomment-6649301507)。
+参见 [发布与缺口记录](https://github.com/Daiobs/DokiTool-Go/pull/33#issuecomment-6649301507)。
 
 本次产品规则在 ID 生成后的 `xiaohongshu.PreparePublic` 实施：对已解析
 `live_photo → pair → motion → file` 的直接来源，以及同源凭据备用 URL，
@@ -845,13 +851,12 @@ HTTP 升级不是可用性证明：实际浏览器仍须通过 TLS、CORS、完�
 
 ### YouTube：Chrome MV3 扩展分块并发拉取与本地无损合并（含早期油猴内存基线归档）
 
-YouTube 下载全程不经过本站服务器中转媒体字节，当前统一由 **Chrome MV3 官方扩展（`v0.1.5`）** 复用 `youtubeHelperCore.js` 在独立 `offscreen` OPFS 沙箱内分块并发拉取并使用 `Mediabunny` 无损封装（早期独立油猴用户脚本 `dokitool-youtube.user.js` 已于 `v4.5.0` 退役并永久归档至 `archive/youtube-userscript-final`，详见 [HISTORY.md](HISTORY.md#已退役-youtube-油猴用户脚本正式归档记录)）：
+YouTube 下载全程不经过本站服务器中转媒体字节，当前统一由 **Chrome MV3 官方扩展（`v0.1.5`）** 在独立 `offscreen` OPFS 沙箱内通过原生运行时（`dashMuxEngine.ts` + `youtubeHelperCore.js`）分块并发拉取并使用 `Mediabunny`（`1.65.2`）无损封装（早期独立油猴用户脚本 `dokitool-youtube.user.js` 及其历史 `GM_xmlhttpRequest` 运行时兼容层均已退役并永久归档至 `archive/youtube-userscript-final`，详见 [HISTORY.md](HISTORY.md#已退役-youtube-油猴用户脚本正式归档记录)）：
 
-- **自带音频直链（如 `360p`，`itag=18`）**：支持直接交给浏览器原生附件保存，或经脚本拉取保存。
-- **高画质分离音视频（如 `1080p`、`1440p`、`4K` 仅视频轨 + 最优配对音轨）**：点击主下载按钮时，页面通过 `mux_download` 委托用户脚本以 `anonymous: true`（不带 Cookie）分块并发从 `*.googlevideo.com` 拉取视频轨与配对音轨，并在浏览器内使用内嵌的 **Mediabunny**（`1.65.2`）执行无损容器封装，直接输出完整有声 `.mp4` 或 `.webm` 文件：
-  - 支持 OPFS（Origin Private File System）流式写入时优先走 `StreamTarget` 分块写盘，避免整片常驻 JS 堆内存；
-  - OPFS 不可用时回退内存 `BufferTarget`，并强制设置 **`1 GiB` 内存上限保护**（超出立即中止清理）。
-- **单轨独立保存与历史第一阶段 `GM_download` 模式对比**：用户也可单独保存仅视频轨或 `.m4a` 音轨。以下保留第一阶段纯 `GM_download` 单轨模式的内存实测基线供参考（同一条 `tO01J-M3g0U` `1440p60` `itag=700` 仅视频轨，`267,476,589` 字节 ≈ 255.09 MiB，Chrome 147 + Tampermonkey 5.5.1）：
-- **Tampermonkey「默认」（`default`）下载模式**：`GM_download` 会在扩展后台通过 XHR 将完整响应读入内存（`responseType: "blob"`）后再触发保存。实测耗时 `83.84s`，保存期间 Chrome 进程总 RSS 从基线 `1106.39 MiB` 升至峰值 `1808.09 MiB`（峰值增量 `+701.70 MiB`，页面 JS Heap 峰值 `13.17 MiB`）；超大体积（如数 GiB 的 4K 60fps 长视频）在该模式下受扩展单进程 Blob 内存上限约束。
-- **Tampermonkey「浏览器 API」（`chrome`）下载模式**：对 `.mp4` 仅视频轨直接调用 `chrome.downloads.download` 流式落盘，无需在扩展内存中缓冲整段视频。实测耗时 `83.92s`，保存期间 Chrome 进程总 RSS 从基线 `1280.42 MiB` 到峰值 `1312.44 MiB`（峰值增量仅 `+32.02 MiB`，下载完成后 `1234.42 MiB`，页面 JS Heap 峰值 `7.67 MiB`）。
-- **`.m4a` 扩展名保留与 `mode: "native"`**：Chromium 的 `chrome.downloads.download` 会根据上游 `Content-Type: audio/mp4` 将 `.m4a` 文件名改写为 `.mp4`。因此用户脚本对 `.m4a` 音轨显式传入 `mode: "native"`，由扩展走 Blob 锚点保存以保留 `<标题>_audio.m4a` 后缀；音轨体积通常较小（数 MiB 至数十 MiB），在内存边界之内。
+- **自带音频直链（如 `360p`，`itag=18`）**：支持经扩展桥接 `youtube_direct` 或浏览器原生附件保存。
+- **高画质分离音视频（如 `1080p`、`1440p`、`4K` 仅视频轨 + 最优配对音轨）**：点击主下载按钮时，Web 端通过 `WEB_EXT_ENQUEUE_MEDIA`（`youtube_mux`）或侧边栏原生队列交由扩展 `offscreen` 沙箱以 `credentials: "omit"`（不带 Cookie）分块并发从 `*.googlevideo.com` 拉取视频轨与配对音轨，并在浏览器内使用内嵌的 **Mediabunny**（`1.65.2`）执行无损容器封装，直接输出完整有声 `.mp4` 或 `.webm` 文件：
+  - 可用 OPFS 空间 `>= 2.2×` 时优先走 `dashMuxEngine` 两阶段 OPFS 流式写盘，避免整片常驻 JS 堆内存；
+  - 低磁盘配额（`< 2.2×`）或 OPFS 不可用时无缝降级至原生 Offscreen `1×` 临时空间拉取模式（内存 `BufferTarget` 强制 `1 GiB` 上限保护，超出立即中止清理）。
+- **历史归档参考（已退役 Tampermonkey 第一阶段内存实测基线）**：以下保留早期油猴时代针对同一条 `tO01J-M3g0U` `1440p60` `itag=700` 仅视频轨（`267,476,589` 字节 ≈ 255.09 MiB，Chrome 147 + Tampermonkey 5.5.1）的历史内存对比数据，解释了为何现役 Chrome MV3 扩展选择基于 OPFS + `chrome.downloads` 流式落盘而非扩展内存 Blob 缓冲：
+  - **历史 Tampermonkey「默认」（`default`）模式**：后台 XHR 整片读入内存 Blob，耗时 `83.84s`，Chrome 总 RSS 峰值增量 `+701.70 MiB`；
+  - **历史 Tampermonkey「浏览器 API」（`chrome`）模式**：流式落盘耗时 `83.92s`，Chrome 总 RSS 峰值增量仅 `+32.02 MiB`（历史上曾因 Chromium 对 `audio/mp4` 改写 `.m4a` 后缀而需单独处理，现役扩展统一通过 `chrome.downloads` 文件名安全映射处理）。

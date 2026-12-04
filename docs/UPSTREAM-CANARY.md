@@ -50,7 +50,7 @@ GitHub Actions 的 **Upstream canary probe**（[`.github/workflows/upstream-cana
    - **第 1 次孤立失败（`consecutive_failures == 1`）**：若当前没有已开启的告警 Issue，脚本会**静默抑制建单**（零写入），但仍以非零退出码（`1`）结束工作流，使 GitHub Actions 记录本次 `conclusion: failure` 供 12 小时后的下一次巡检计数。
    - **连续 ≥ 2 次失败（`consecutive_failures >= 2`）**：创建（或重新打开）唯一受管告警 Issue，指派给 `Daiobs`。
 2. **唯一受管 Issue 与指纹去重**：
-   - 告警 Issue 严格通过创建者 `github-actions[bot]`（`type: Bot`）及内嵌状态标记 `<!-- dokitool-upstream-canary-state:v1:<base64> -->` 识别（与版本检查 `#9` 的 `dokitool-upstream-watch-state:v2:` 完全隔离）；任何人工创建的伪造 Issue 或伪造评论标记均被严格忽略。
+   - 告警 Issue 严格通过创建者 `github-actions[bot]`（`type: Bot`）及内嵌状态标记 `<!-- dokitool-upstream-canary-state:v1:<base64> -->` 识别（与版本检查 `#9` 的 `dokitool-upstream-watch-state:v3:` 完全隔离）；任何人工创建的伪造 Issue 或伪造评论标记均被严格忽略。
    - 告警开启期间，若后续运行的 16 位故障指纹（基于 `deno` 变体状态/错误码/`player_id` 与失败的 `smoke` 检查项 `(id, group, status, code, http_status)`，排除耗时与时间戳）未变化，则**去重跳过评论**，绝不刷屏；仅当故障指纹发生变化（如单变体降级扩大为全中断）时追加一条变更评论。
 3. **恢复自动关闭**：
    - 一旦后续运行全部恢复通过且受管告警 Issue 仍处于开启状态，脚本追加一条脱敏恢复评论（携带 `recovered` 状态标记）并自动关闭该 Issue。
@@ -62,7 +62,7 @@ GitHub Actions 的 **Upstream canary probe**（[`.github/workflows/upstream-cana
 - **零新增 Secret**：工作流仅使用 GitHub Actions 默认提供的 `GITHUB_TOKEN`，权限收紧至 `contents: read`、`issues: write`、`actions: read`；不使用 `DOKITOOL_OWNER_TOKEN`、不使用 Cookie、不启用 `persist-credentials`。
 - **固定 SHA 引脚**：所有第三方 Action（`actions/checkout`、`actions/setup-go`）均固定至 40 位完整 commit SHA；Deno 2.9.8 二进制经官方 SHA-256 严格校验后才进入零权限沙箱（`--deny-net --deny-read --deny-write --deny-env --deny-run --deny-ffi --deny-sys --deny-import`）。
 - **Fail-Closed 脱敏门禁**：`scripts/check-upstream-canary.py` 在渲染正文与发送任何 GitHub API 写入前均强制校验 `assert_desensitized`，拒绝任何含本机路径、IPv4/IPv6、令牌/认证头、签名查询参数（`sig=`、`upsig=`、`ticket=`、`ip=` 等）或非白名单 URL 的输出。
-- **只检测不自动变更**：本巡检不会自动修改仓库代码、提交 PR 或触发生产部署；若告警确认由上游变更引起，仍须通过人工审查的 PR 与正式发布 Issue 处理（本工作流已纳入全仓 6 文件 Deno 锁，升级 Deno 时使用 `scripts/bump-runtime-pins.py` 自动同步更新并由 `check-upstream-updates.py --check-local-pins` 强门禁校验）。
+- **只检测不自动变更**：本巡检不会自动修改仓库代码、提交 PR 或触发生产部署；若告警确认由上游变更引起，仍须通过人工审查的 PR 与 SLSA v1 签名正式 Release 受控部署处理（本工作流已纳入全仓 6 文件 Deno 锁，升级 Deno 时使用 `scripts/bump-runtime-pins.py` 自动同步更新并由 `check-upstream-updates.py --check-local-pins` 强门禁校验）。
 
 ## 本地离线验证
 

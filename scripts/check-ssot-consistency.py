@@ -13,7 +13,9 @@ import json
 from pathlib import Path
 import re
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+import unicodedata
+from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -288,7 +290,7 @@ def check_public_docs_desensitization(root: Path) -> Tuple[Dict[str, int], List[
     issue_tpl_dir = root / ".github/ISSUE_TEMPLATE"
     if issue_tpl_dir.is_dir():
         targets.extend(sorted(p for p in issue_tpl_dir.rglob("*") if p.is_file()))
-    for folder in (root / "docs", root / "tools/dokitool-agent"):
+    for folder in (root / "docs", root / "tools/dokitool-agent", root / "scripts", root / "backend/docs"):
         if folder.is_dir():
             targets.extend(sorted(p for p in folder.rglob("*.md") if p.is_file()))
 
@@ -420,20 +422,68 @@ def check_platform_catalog_ssot(root: Path) -> Tuple[Dict[str, Any], List[str]]:
     return {"core_platforms": len(catalog_set)}, violations
 
 
+def _github_heading_slug(heading: str) -> str:
+    s = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", heading)
+    s = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", s)
+    s = s.replace("`", "")
+    s = s.strip().lower()
+    out: List[str] = []
+    for ch in s:
+        if ch == " ":
+            out.append("-")
+        elif ch in ("-", "_"):
+            out.append(ch)
+        else:
+            cat = unicodedata.category(ch)
+            if cat and cat[0] in ("L", "N", "M"):
+                out.append(ch)
+    return "".join(out)
+
+
+def _extract_markdown_anchors(text: str) -> Set[str]:
+    cleaned = re.sub(r"```[\s\S]*?```", "", text)
+    anchors: Set[str] = set()
+    counts: Dict[str, int] = {}
+    for m in re.finditer(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", cleaned, re.MULTILINE):
+        base = _github_heading_slug(m.group(1))
+        if not base:
+            continue
+        idx = counts.get(base, 0)
+        counts[base] = idx + 1
+        anchors.add(base if idx == 0 else f"{base}-{idx}")
+    for m in re.finditer(r"<a\b[^>]*\b(?:id|name)=[\"']([^\"']+)[\"']", cleaned, re.IGNORECASE):
+        anchors.add(m.group(1).strip().lower())
+    return anchors
+
+
 def check_docs_internal_links(root: Path) -> Tuple[Dict[str, int], List[str]]:
-    """Verify relative local Markdown links in public docs resolve inside the repo and exist."""
+    """Verify relative local Markdown links and #fragment heading anchors resolve cleanly."""
     violations: List[str] = []
     targets: List[Path] = []
-    readme = root / "README.md"
-    if readme.is_file():
-        targets.append(readme)
-    for folder in (root / "docs", root / "tools/dokitool-agent"):
+    for rel in (Path("README.md"), Path("CHANGELOG.md"), Path("SECURITY.md")):
+        candidate = root / rel
+        if candidate.is_file():
+            targets.append(candidate)
+    for folder in (root / "docs", root / "tools/dokitool-agent", root / "scripts"):
         if folder.is_dir():
             targets.extend(sorted(p for p in folder.rglob("*.md") if p.is_file()))
 
     resolved_root = root.resolve()
     links_checked = 0
+    anchors_checked = 0
+    anchor_cache: Dict[Path, Set[str]] = {}
     md_link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+
+    def _get_anchors(md_path: Path) -> Optional[Set[str]]:
+        if md_path in anchor_cache:
+            return anchor_cache[md_path]
+        content = _read_text(md_path)
+        if content is None:
+            return None
+        parsed = _extract_markdown_anchors(content)
+        anchor_cache[md_path] = parsed
+        return parsed
+
     for path in targets:
         text = _read_text(path)
         rel_str = path.relative_to(root).as_posix()
@@ -450,22 +500,39 @@ def check_docs_internal_links(root: Path) -> Tuple[Dict[str, int], List[str]]:
                 raw_target = raw_target[1:raw_target.index(">")].strip()
             else:
                 raw_target = raw_target.split()[0]
-            if not raw_target or raw_target.startswith(("#", "http://", "https://", "mailto:", "data:")):
+            if not raw_target or raw_target.startswith(("http://", "https://", "mailto:", "data:")):
                 continue
-            path_part = raw_target.split("#", 1)[0].split("?", 1)[0].strip()
-            if not path_part:
-                continue
-            links_checked += 1
-            resolved = (path.parent / path_part).resolve()
-            try:
-                resolved.relative_to(resolved_root)
-            except ValueError:
-                violations.append(f"[docs-links] {rel_str}: relative link {raw_target!r} escapes repository root")
-                continue
-            if not resolved.exists():
-                violations.append(f"[docs-links] {rel_str}: broken relative link {raw_target!r}")
 
-    return {"docs_links_checked": links_checked}, violations
+            if "#" in raw_target:
+                before_hash, frag_raw = raw_target.split("#", 1)
+                frag = unquote(frag_raw).strip().lower()
+            else:
+                before_hash, frag = raw_target, ""
+            path_part = before_hash.split("?", 1)[0].strip()
+
+            if path_part:
+                links_checked += 1
+                resolved = (path.parent / path_part).resolve()
+                try:
+                    resolved.relative_to(resolved_root)
+                except ValueError:
+                    violations.append(f"[docs-links] {rel_str}: relative link {raw_target!r} escapes repository root")
+                    continue
+                if not resolved.exists():
+                    violations.append(f"[docs-links] {rel_str}: broken relative link {raw_target!r}")
+                    continue
+            else:
+                resolved = path.resolve()
+
+            if frag and resolved.is_file() and resolved.suffix.lower() == ".md":
+                anchors_checked += 1
+                anchors = _get_anchors(resolved)
+                if anchors is None:
+                    violations.append(f"[docs-links] {rel_str}: unable to read anchor target for {raw_target!r}")
+                elif frag not in anchors:
+                    violations.append(f"[docs-links] {rel_str}: broken heading anchor {raw_target!r}")
+
+    return {"docs_links_checked": links_checked, "docs_anchors_checked": anchors_checked}, violations
 
 
 def _extract_ts_string_array(text: str, const_name: str) -> Optional[List[str]]:
@@ -691,6 +758,210 @@ def check_cross_surface_cdn_host_parity(root: Path) -> Tuple[Dict[str, Any], Lis
     }, violations
 
 
+ACTIVE_DOCS_ARCHIVE_EXCLUSIONS: Tuple[str, ...] = (
+    "CHANGELOG.md",
+    "docs/HISTORY.md",
+    "docs/UNIFIED-MEDIA-ACCEPTANCE.md",
+    "docs/incidents/",
+    "docs/research/",
+    "backend/docs/",
+)
+
+RETIRED_ACTIVE_DOC_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("retired-php-gateway", re.compile(r"backend/lib/gateway\.php")),
+    ("retired-php-media-policy", re.compile(r"media-policy\.php")),
+    ("retired-php-unified-export", re.compile(r"unified-export\.php")),
+    ("retired-php-validate-script", re.compile(r"backend/tests/validate\.py")),
+    ("retired-userscript-mux-protocol", re.compile(r"\bmux_download\b")),
+    ("retired-userscript-delegation", re.compile(r"委托用户脚本")),
+    ("stale-repo-owner-url", re.compile(r"github\.com/Brilliant666/")),
+    ("retired-release-issue-workflow", re.compile(r"(?:通过(?:正式)?发布\s*Issue|发布\s*Issue\s*驱动|正式发布\s*Issue)")),
+    ("phantom-mcp-tool-name", re.compile(r"\bprepare_media_bundle\b")),
+    ("false-agent-bilingual-subtitles", re.compile(r"双语字幕提取")),
+)
+
+
+NON_MCP_DOKITOOL_IDENTIFIERS = frozenset({"dokitool_agent"})
+
+
+def check_docs_fact_and_capability_parity(root: Path) -> Tuple[Dict[str, int], List[str]]:
+    """Fail-closed verification that public docs align with OpenAPI routes, Agent CLI/MCP tools, core platforms, watch state marker & retired-fact bans."""
+    violations: List[str] = []
+    facts_checked = 0
+
+    # A. OpenAPI paths <-> docs/API.md coverage (fail-closed on missing files or empty paths)
+    oa_path = root / "docs/openapi.json"
+    api_doc_path = root / "docs/API.md"
+    oa_data, oa_err = _read_json(oa_path)
+    if oa_err or not isinstance(oa_data, dict):
+        violations.append(f"[docs-facts] {oa_err or 'invalid docs/openapi.json'}")
+    else:
+        raw_paths = oa_data.get("paths")
+        if not isinstance(raw_paths, dict) or not raw_paths:
+            violations.append("[docs-facts] docs/openapi.json extracted 0 OpenAPI paths")
+        else:
+            api_text = _read_text(api_doc_path)
+            if api_text is None:
+                violations.append("[docs-facts] missing or unreadable required doc docs/API.md")
+            else:
+                for route in sorted(raw_paths.keys()):
+                    facts_checked += 1
+                    if route not in api_text:
+                        violations.append(f"[docs-facts] docs/API.md missing OpenAPI path {route!r}")
+
+    # B. Agent CLI subcommands & MCP tools <-> tools/dokitool-agent/{README,SKILL}.md & frontend/public/llms.txt
+    cli_py = root / "tools/dokitool-agent/cli.py"
+    mcp_py = root / "tools/dokitool-agent/mcp_server.py"
+    agent_readme = root / "tools/dokitool-agent/README.md"
+    agent_skill = root / "tools/dokitool-agent/SKILL.md"
+    llms_path = root / "frontend/public/llms.txt"
+
+    cli_src = _read_text(cli_py)
+    if cli_src is None:
+        violations.append("[docs-facts] missing or unreadable required source tools/dokitool-agent/cli.py")
+    else:
+        cli_cmds = sorted(set(re.findall(r'add_parser\(\s*["\']([a-z0-9-]+)["\']', cli_src)))
+        if not cli_cmds:
+            violations.append("[docs-facts] tools/dokitool-agent/cli.py extracted 0 CLI subcommands")
+        else:
+            readme_txt = _read_text(agent_readme)
+            if readme_txt is None:
+                violations.append("[docs-facts] missing or unreadable required doc tools/dokitool-agent/README.md")
+            else:
+                for cmd in cli_cmds:
+                    facts_checked += 1
+                    if not re.search(rf"(?<![A-Za-z0-9_-]){re.escape(cmd)}(?![A-Za-z0-9_-])", readme_txt):
+                        violations.append(f"[docs-facts] tools/dokitool-agent/README.md missing CLI subcommand {cmd!r}")
+
+            llms_txt = _read_text(llms_path)
+            if llms_txt is None:
+                violations.append("[docs-facts] missing or unreadable required doc frontend/public/llms.txt")
+            else:
+                for cmd in cli_cmds:
+                    if cmd == "mcp":
+                        continue
+                    facts_checked += 1
+                    if not re.search(rf"(?<![A-Za-z0-9_-]){re.escape(cmd)}(?![A-Za-z0-9_-])", llms_txt):
+                        violations.append(f"[docs-facts] frontend/public/llms.txt missing Agent CLI subcommand {cmd!r}")
+
+    mcp_src = _read_text(mcp_py)
+    if mcp_src is None:
+        violations.append("[docs-facts] missing or unreadable required source tools/dokitool-agent/mcp_server.py")
+    else:
+        mcp_tools = sorted(set(re.findall(r'"name"\s*:\s*"(dokitool_[a-z0-9_]+)"', mcp_src)))
+        if not mcp_tools:
+            violations.append("[docs-facts] tools/dokitool-agent/mcp_server.py extracted 0 MCP tools")
+        else:
+            mcp_tool_set = set(mcp_tools)
+            for doc_rel, doc_path in (
+                ("tools/dokitool-agent/README.md", agent_readme),
+                ("tools/dokitool-agent/SKILL.md", agent_skill),
+            ):
+                doc_txt = _read_text(doc_path)
+                if doc_txt is None:
+                    violations.append(f"[docs-facts] missing or unreadable required doc {doc_rel}")
+                    continue
+                for tool in mcp_tools:
+                    facts_checked += 1
+                    if tool not in doc_txt:
+                        violations.append(f"[docs-facts] {doc_rel} missing MCP tool {tool!r}")
+                # Bidirectional guard: reject phantom/renamed `dokitool_*` tool identifiers in Agent docs.
+                for mentioned in sorted(set(re.findall(r"\b(dokitool_[a-z0-9_]+)\b", doc_txt))):
+                    if mentioned in NON_MCP_DOKITOOL_IDENTIFIERS:
+                        continue
+                    facts_checked += 1
+                    if mentioned not in mcp_tool_set:
+                        violations.append(f"[docs-facts] {doc_rel} references unknown MCP tool {mentioned!r}")
+
+    # C. Core platforms catalog <-> README.md, frontend/public/llms.txt, docs/PLATFORM-ARCHITECTURE.md
+    catalog, cat_err = _read_json(root / "backend/config/platforms.json")
+    if cat_err or not isinstance(catalog, list) or not catalog:
+        violations.append(f"[docs-facts] {cat_err or 'backend/config/platforms.json must be a non-empty JSON array'}")
+    else:
+        platforms: List[Tuple[str, str]] = []
+        for entry in catalog:
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"].strip():
+                pid = entry["id"].strip().lower()
+                pname = str(entry.get("name") or pid).strip()
+                platforms.append((pid, pname))
+        if not platforms:
+            violations.append("[docs-facts] backend/config/platforms.json extracted 0 valid core platforms")
+        else:
+            for doc_rel in ("README.md", "frontend/public/llms.txt", "docs/PLATFORM-ARCHITECTURE.md"):
+                doc_txt = _read_text(root / doc_rel)
+                if doc_txt is None:
+                    violations.append(f"[docs-facts] missing or unreadable required doc {doc_rel}")
+                    continue
+                doc_lower = doc_txt.lower()
+                for pid, pname in platforms:
+                    facts_checked += 1
+                    id_hit = bool(re.search(rf"(?<![a-z0-9]){re.escape(pid)}(?![a-z0-9])", doc_lower))
+                    name_hit = pname in doc_txt
+                    if not id_hit and not name_hit:
+                        violations.append(f"[docs-facts] {doc_rel} missing core platform {pid!r} ({pname})")
+
+    # D. Upstream watch state marker parity (v3:)
+    watch_py = root / "scripts/check-upstream-updates.py"
+    watch_src = _read_text(watch_py)
+    if watch_src is None:
+        violations.append("[docs-facts] missing or unreadable required source scripts/check-upstream-updates.py")
+    else:
+        m_prefix = re.search(r'^\s*MARKER\s*=\s*["\']([^"\']+)["\']', watch_src, re.MULTILINE)
+        if not m_prefix or not m_prefix.group(1).strip():
+            violations.append("[docs-facts] scripts/check-upstream-updates.py missing MARKER definition")
+        else:
+            active_marker = m_prefix.group(1).strip()
+            normalized_marker = active_marker.removeprefix("<!--").strip()
+            for doc_rel, expected_token in (
+                ("docs/UPSTREAM-WATCH.md", active_marker),
+                ("docs/UPSTREAM-CANARY.md", normalized_marker),
+            ):
+                doc_txt = _read_text(root / doc_rel)
+                if doc_txt is None:
+                    violations.append(f"[docs-facts] missing or unreadable required doc {doc_rel}")
+                    continue
+                facts_checked += 1
+                if expected_token not in doc_txt:
+                    violations.append(f"[docs-facts] {doc_rel} missing active watch state marker {expected_token!r}")
+
+    # E. Active-docs retired-fact fail-closed ban list
+    active_targets: List[Path] = []
+    for rel in (Path("README.md"), Path("frontend/public/llms.txt")):
+        candidate = root / rel
+        if not candidate.is_file():
+            violations.append(f"[docs-facts] missing required active doc {rel.as_posix()}")
+        else:
+            active_targets.append(candidate)
+    for folder_rel in (Path("docs"), Path("tools/dokitool-agent"), Path("scripts/prod-smoke")):
+        folder = root / folder_rel
+        if not folder.is_dir():
+            violations.append(f"[docs-facts] missing required active doc directory {folder_rel.as_posix()}")
+        else:
+            active_targets.extend(sorted(p for p in folder.rglob("*.md") if p.is_file()))
+
+    active_docs_scanned = 0
+    for path in active_targets:
+        rel_str = path.relative_to(root).as_posix()
+        if any(rel_str == excl or rel_str.startswith(excl) for excl in ACTIVE_DOCS_ARCHIVE_EXCLUSIONS):
+            continue
+        text = _read_text(path)
+        if text is None:
+            violations.append(f"[docs-facts] unable to read {rel_str}")
+            continue
+        active_docs_scanned += 1
+        for label, pattern in RETIRED_ACTIVE_DOC_PATTERNS:
+            if pattern.search(text):
+                violations.append(f"[docs-facts] {rel_str} matched retired-fact pattern '{label}'")
+
+    if active_docs_scanned == 0:
+        violations.append("[docs-facts] active-doc retired-fact ban scanned 0 files")
+
+    return {
+        "docs_facts_checked": facts_checked,
+        "active_docs_fact_scanned": active_docs_scanned,
+    }, violations
+
+
 def run_all_checks(root: Path = ROOT) -> Dict[str, Any]:
     root = Path(root)
     summary: Dict[str, Any] = {}
@@ -705,6 +976,7 @@ def run_all_checks(root: Path = ROOT) -> Dict[str, Any]:
         check_public_docs_desensitization,
         check_docs_internal_links,
         check_cross_surface_cdn_host_parity,
+        check_docs_fact_and_capability_parity,
     )
     for fn in check_fns:
         part, errs = fn(root)

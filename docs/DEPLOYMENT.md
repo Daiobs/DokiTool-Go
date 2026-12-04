@@ -98,7 +98,7 @@ Caddy 站点配置（通用示例见 `ops/examples/snap.caddy`）需满足以下
 - **下载 Worker 与同源 Bridge 头策略**：
   - `/downloads/worker.js` 及其同目录模块仅注册 `/downloads/` 作用域，返回有效 JavaScript MIME 与 `Cache-Control: no-cache`；
   - 仅精确路径 `/downloads/bridge.html` 允许同源 iframe 嵌入（返回唯一 `X-Frame-Options: SAMEORIGIN` 与 `Cache-Control: no-store`，并在反向代理层剥离条件请求头 `If-None-Match` / `If-Modified-Since` 以避免 Chromium `304` 合并旧 `DENY` 头）；首页、Worker 与其他路径保持 `X-Frame-Options: DENY`。可用 `python3 scripts/check-download-headers.py --base-url https://snap.example.com --output /tmp/headers.json` 检查公开响应头契约。
-- **首屏体积与预渲染检查**：生产前端构建会自动输出中文预渲染首页 HTML 与 SEO 资源；可通过 `cd frontend && npm run build && npm run check:load-budget` 校验首屏 JS/CSS 体积预算（结果区与 ZIP 打包模块保持按需动态加载，不进入首屏静态依赖）。详细历史下载收尾背景见 [下载说明](DOWNLOADS.md#state-and-admission-consolidation-2026-10-30) 与 [统一验收收尾](UNIFIED-MEDIA-ACCEPTANCE.md#pr11-closeout)。
+- **首屏双层体积预算、预渲染与真实性能基线**：生产前端构建会自动输出中文预渲染首页 HTML 与 SEO 资源；通过 `cd frontend && npm run build && npm run check:load-budget` 执行双层预算治理（Gzip 软告警 / 硬阻断：`initialJavaScriptBytes` `120,000 B` / `150,000 B`、`initialCssBytes` `16,000 B` / `20,000 B`、`initialHtmlBytes` `18,000 B` / `24,000 B`、`conservativeInitialBytes` `230,000 B` / `280,000 B` 及 `parsePhaseAsyncJsBytes` `160,000 B` 软观测），同步输出 Brotli（q11）实际线上传输体积，并保持结果区、ZIP 打包、`executionPlanner`、`ParticlesCanvas`、`monitor-*`、`youtubeHelperCore` 等按需模块的静态异步隔离红线。如需复验冷/热缓存 Web Vitals（FCP/LCP/Ready/TBT/CLS/Layout）与解析渲染交互延迟，可运行 `cd frontend && npm run bench:load-perf`。详细历史下载收尾背景见 [下载说明](DOWNLOADS.md#state-and-admission-consolidation-2026-10-30) 与 [统一验收收尾](UNIFIED-MEDIA-ACCEPTANCE.md#pr11-closeout)。
 
 ---
 
@@ -107,7 +107,7 @@ Caddy 站点配置（通用示例见 `ops/examples/snap.caddy`）需满足以下
 全站 16 个核心平台统一坚持零服务端媒体中转（历史 `/api/media/weibo` 签名媒体中转路由与 `SNAP_MEDIA_SIGNING_KEY` 已彻底移除）：
 
 1. 微博（`*.weibocdn.com`）与 TikTok（`*.tiktokcdn.com` / `*.tiktokcdn-us.com` / `*.tiktokcdn-eu.com` / `*.tiktokv.com`）视频均在公开边界完成官方 CDN 白名单校验后直接输出 `access: "direct"` + `browser_fetch: "blocked"`；
-2. 桌面浏览器通过 Chrome MV3 官方扩展（`v0.1.0`）的隔离 DNR 规则（`RULE 1003` / `RULE 1009`，严格绑定 `initiatorDomains: [extensionId]` 且移除 `Cookie` 与 `Origin`）完成零中转直连下载；
+2. 桌面浏览器通过 Chrome MV3 官方扩展的隔离 DNR 规则（`RULE 1003` / `RULE 1009`，严格绑定 `initiatorDomains: [extensionId]` 且移除 `Cookie` 与 `Origin`）完成零中转直连下载；
 3. 针对 TikTok 元数据水合页的规模化放量场景，主后端预留了单环境变量 `DOKITOOL_TIKTOK_PROXY_URL`（仅作用于 `tiktok-page` 与 `tiktok-shortlink`，永不承载 `tiktok-play-302` 或任何媒体流）及可选启动参数 `-tiktok-page-transport=standard|chrome131|chrome146|chrome150`（默认 `standard`）。
 
 ---

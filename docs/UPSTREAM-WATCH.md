@@ -29,9 +29,9 @@ GitHub Actions 的 **Watch upstream updates**（[`.github/workflows/upstream-wat
 
 ## 通知、状态保存与去重
 
-- **专用跟踪 Issue**：首次成功运行会在 `Daiobs/DokiTool-Go` 创建一个标题为 **`DokiTool-Go 上游运行时版本检查`** 的 Issue，指派给仓库所有者 `Daiobs`，并在正文中输出版本对比汇总表（`组件 | 当前锁定版本 | 上游最新正式版 | 发布时间 | 状态`）及初始观察状态标记 `<!-- dokitool-upstream-watch-state:v2:... -->`。
-- **增量评论与原子更新**：后续定时检查若未发现上游正式版 `(id, tag_name, published_at)` 变化或本地锁定漂移状态变化，不会写入任何评论；一旦发现上游发布新正式版、变更标签/发布时间、撤回正式版或本地配置漂移状态变化，会在同一 Issue 下发布一条包含最新汇总表、变更明细、升级提醒与最新 `v2` 状态标记（含 `local_drift`）的评论（同一请求原子提交）。若该 Issue 已被关闭，发现新变化时会自动重新打开后再追加评论。
-- **状态可信边界**：脚本仅信任由 `github-actions[bot]` 创建的受管 Issue 及评论中的 `v2` 状态标记；人工评论不会被当作观察状态。若受管 Issue 缺失状态标记、机器人状态损坏、本地 Go 锁定常量缺失或格式非法，或任一 GitHub API 读取/写入未确认成功，脚本会抛出 `WatchError` 以退出码 `1` 失败退出（fail-closed），绝不推进观察状态或把失败误记为“无更新”。
+- **专用跟踪 Issue**：首次成功运行会在 `Daiobs/DokiTool-Go` 创建一个标题为 **`DokiTool-Go 上游运行时版本检查`** 的 Issue，指派给仓库所有者 `Daiobs`，并在正文中输出版本对比汇总表（`组件 | 当前锁定版本 | 上游最新正式版 | 发布时间 | 状态`）及初始观察状态标记 `<!-- dokitool-upstream-watch-state:v3:... -->`（向后兼容读取既有受管 Issue 中的 `v2` 状态并在首次运行时原子迁移写入 `v3`）。
+- **增量评论与原子更新**：后续定时检查若未发现上游正式版 `(id, tag_name, published_at)` 变化或本地锁定漂移状态变化，不会写入任何评论；一旦发现上游发布新正式版、变更标签/发布时间、撤回正式版或本地配置漂移状态变化，会在同一 Issue 下发布一条包含最新汇总表、变更明细、升级提醒与最新 `v3` 状态标记（含 `local_drift`）的评论（同一请求原子提交）。若该 Issue 已被关闭，发现新变化时会自动重新打开后再追加评论。
+- **状态可信边界**：脚本仅信任由 `github-actions[bot]` 创建的受管 Issue 及评论中的 `v3`（兼容迁移期 `v2`）状态标记；人工评论不会被当作观察状态。若受管 Issue 缺失状态标记、机器人状态损坏、本地 Go 锁定常量缺失或格式非法，或任一 GitHub API 读取/写入未确认成功，脚本会抛出 `WatchError` 以退出码 `1` 失败退出（fail-closed），绝不推进观察状态或把失败误记为“无更新”。
 - **手动验证通知通道**：在仓库 Actions 页面手动执行 **Watch upstream updates** 时勾选 `verify_notification`（对应命令行 `--verify-notification`），会向受管 Issue 发送一条明确标注为测试的验证评论；该评论不包含状态标记，不会改变真实观察状态。本地或只读调试可使用 `--dry-run`。
 
 ## 权限、安全边界与升级方式
@@ -46,7 +46,7 @@ GitHub Actions 的 **Watch upstream updates**（[`.github/workflows/upstream-wat
 
 - **零二进制执行与原子化自检**：脚本绝不执行任何下载或本地二进制文件；写入前先在临时镜像目录对全部 6 处锁定文件执行 `verify_local_pin_consistency` 闭环自检，任一锚点未命中、摘要异常或写入失败均会 fail-closed 报错并保持/回滚工作区原文件不变。
 - **区分 Deno 归档哈希与内部可执行文件哈希**：`OfficialDenoSHA256Sums`、`release-build.yml` 与 `upstream-canary.yml` 锁定的是 `.zip` 解压后内部单一 `deno` 可执行文件本体的 SHA-256（而非外层 `.zip` 归档本身的 SHA-256）。`--deno-zip` 与 `--fetch-official` 均通过标准库 `zipfile` 在内存中校验成员路径（防 Zip Slip、符号链接、多成员与解压体积越界）并流式计算内部 `deno` 二进制摘要，不落盘解压可执行文件。
-- **治理边界**：脚本仅在维护者本地显式调用时修改工作区文件（`--dry-run` 不写盘），**绝不会自动 `git commit`、`git push`、创建 PR 或触发生产部署**；所有运行时版本升级仍必须经过人工代码审查、PR 门禁验证与正式发布 Issue 流程。
+- **治理边界**：脚本仅在维护者本地显式调用时修改工作区文件（`--dry-run` 不写盘），**绝不会自动 `git commit`、`git push`、创建 PR 或触发生产部署**；所有运行时版本升级仍必须经过人工代码审查、PR 门禁验证与经 SLSA v1 签名的正式 Release 受控部署流程（详见 [DEPLOYMENT.md](DEPLOYMENT.md)）。
 
 常用命令示例：
 

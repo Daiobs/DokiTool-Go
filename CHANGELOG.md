@@ -54,7 +54,7 @@ Unified `0.1.3` user-experience, performance, bilingual i18n, and download-engin
   - Added full SidePanel bilingual support (`auto` / `zh-CN` / `en`) with header `中 / EN` toggle (serialized latest-wins coalescing against rapid-click races), Settings 3-way language selector with live preview & cancel rollback, pure dynamic task-status/error/ETA translation preserving unknown upstream diagnostics verbatim, `0 B` Web bundle impact, and verified `320px`/`360px` zero-overflow narrow-panel layout (`#126`).
   - Added YouTube adaptive two-phase OPFS lossless muxing with automatic `< 2.2×` low-quota `1×` fallback and AV1 MP4 `moov/av1C` `configOBUs` sealing for macOS QuickTime/Finder/iOS compatibility (`#123`), DASH progress/quota fixes, streaming ZIP & optional Save-As (`showSaveFilePicker`), adaptive CDN routing (`#121`), quality variant folding with Mbps & honest preview-vs-download badges (`#122`), and atomic `CANCEL_ALL_ACTIVE_TASKS` / zero-flash theme persistence (`#124`).
 - **Agent CLI & Stdio MCP (`#122`, `#123`, `#124`)**:
-  - Hardened `media_bundle` atomic writes & cleanup (`#122`), added MCP `prepare_media_bundle` tool & multimodal bundle improvements (`#123`, `#124`).
+  - Hardened `media_bundle` atomic writes & cleanup (`#122`), added MCP `dokitool_build_bundle` tool & multimodal bundle improvements (`#123`, `#124`).
 
 ## [0.1.2] - 2026-12-02
 
