@@ -20,7 +20,6 @@ import PlatformGrid from "./components/PlatformGrid.vue";
 import TutorialSection from "./components/TutorialSection.vue";
 import FaqSection from "./components/FaqSection.vue";
 import FooterSection from "./components/FooterSection.vue";
-import ParticlesCanvas from "./components/ParticlesCanvas.vue";
 import { useVideoParser } from "./composables/useVideoParser";
 import {
   MODAL_VERSION_CHECK_COOLDOWN_MS,
@@ -43,6 +42,11 @@ const initialState = inject(homeInitialStateKey, {
 });
 const isReady = ref(!initialState.prerendered);
 const showInAppBanner = ref(false);
+
+// Decorative ambient background canvas: defer out of the initial JS bundle and SSR HTML.
+const ParticlesCanvas = defineAsyncComponent(
+  () => import("./components/ParticlesCanvas.vue"),
+);
 
 // Share the preload with the async component, but allow a later parse to retry
 // after a transient chunk-loading failure.
@@ -492,15 +496,22 @@ const cancelThemeSwitchCleanup = () => {
 const applyDocumentTheme = (dark) => {
   const root = document.documentElement;
   if (!root) return;
+  const targetDark = Boolean(dark);
+  const expectedColorScheme = targetDark ? "dark" : "light";
+  const alreadyMatches =
+    typeof root.classList?.contains === "function" &&
+    root.classList.contains("dark") === targetDark &&
+    (!root.style || root.style.colorScheme === expectedColorScheme);
+  if (alreadyMatches) return;
   const hasRaf =
     typeof window !== "undefined" &&
     typeof window.requestAnimationFrame === "function" &&
     typeof window.cancelAnimationFrame === "function";
   cancelThemeSwitchCleanup();
   root.classList?.add?.("theme-switching");
-  root.classList?.toggle?.("dark", dark);
+  root.classList?.toggle?.("dark", targetDark);
   if (root.style) {
-    root.style.colorScheme = dark ? "dark" : "light";
+    root.style.colorScheme = expectedColorScheme;
   }
   // Flush the entire layout/style tree while CSS transitions are suppressed so
   // html, body, header, cards, and scrollbar commit in one atomic paint frame.
@@ -602,7 +613,7 @@ onUnmounted(() => {
 
 <template>
   <div class="min-h-screen">
-    <ParticlesCanvas />
+    <ParticlesCanvas v-if="isReady" />
     <ToastContainer v-if="hasShownToast" :locale="locale" />
     <!-- Body teleports are created after hydration; the static page has no
          teleport targets, so Vue must not hydrate them against body content. -->

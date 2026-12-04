@@ -90,19 +90,16 @@ const showProjectPromotions = false
           <ul class="space-y-3">
             <li>
               <a href="/" class="footer-link">
-                <AppIcon class="fas fa-home text-xs mr-2"></AppIcon>
                 {{ getContent(locale).home }}
               </a>
             </li>
             <li>
               <a href="#Supported_Platforms" class="footer-link">
-                <AppIcon class="fas fa-th text-xs mr-2"></AppIcon>
                 {{ getContent(locale).platforms }}
               </a>
             </li>
             <li>
               <a href="#course" class="footer-link">
-                <AppIcon class="fas fa-book text-xs mr-2"></AppIcon>
                 {{ getContent(locale).course }}
               </a>
             </li>
@@ -117,7 +114,6 @@ const showProjectPromotions = false
           <ul class="space-y-3">
             <li>
               <a href="#faq" class="footer-link">
-                <AppIcon class="fas fa-comments text-xs mr-2"></AppIcon>
                 {{ getContent(locale).faq }}
               </a>
             </li>
@@ -133,7 +129,6 @@ const showProjectPromotions = false
             </li>
             <li>
               <a href="#ours" class="footer-link">
-                <AppIcon class="fas fa-info-circle text-xs mr-2"></AppIcon>
                 {{ getContent(locale).about }}
               </a>
             </li>
@@ -277,11 +272,6 @@ const showProjectPromotions = false
   text-decoration: none;
   transition: all 0.2s ease;
   padding: 0.25rem 0;
-}
-
-/* Temporarily simplify link rows while keeping their labels and destinations. */
-.footer-link > i {
-  display: none;
 }
 
 .dark .footer-link {
