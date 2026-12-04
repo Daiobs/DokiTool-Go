@@ -402,6 +402,68 @@ print(json.dumps(saved))
             payloads = {(out_dir / name).read_text(encoding="utf-8").strip() for name in disk_files}
             self.assertEqual(payloads, {f"subtitle-payload-worker-{i}" for i in range(6)})
 
+    @unittest.skipUnless(os.name == "posix", "SIGKILL flock recovery requires POSIX")
+    def test_sigkill_orphan_lock_recovers_without_deadlock_and_cleans_up(self) -> None:
+        """Killing a lock holder with SIGKILL leaves an orphaned .lock file that the
+        next process must acquire cleanly without deadlock and unlink on normal exit."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            holder_code = """
+import sys, time
+from pathlib import Path
+from file_lock import acquire_path_lock
+
+out_dir = Path(sys.argv[1])
+with acquire_path_lock(out_dir, "sigkill-recovery-key") as lock_path:
+    print(lock_path.name, flush=True)
+    time.sleep(60)
+"""
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(AGENT_DIR)
+            proc = subprocess.Popen(
+                [sys.executable, "-c", holder_code, str(out_dir)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            try:
+                assert proc.stdout is not None
+                lock_name = proc.stdout.readline().strip()
+                self.assertTrue(lock_name.startswith(".dokitool.") and lock_name.endswith(".lock"))
+                lock_file = out_dir / lock_name
+                self.assertTrue(lock_file.exists())
+
+                # Hard-kill the lock holder (no __exit__ runs; OS releases flock).
+                proc.kill()
+                proc.wait(timeout=5)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
+            # Orphaned 0-byte .lock file remains after SIGKILL.
+            self.assertTrue(lock_file.exists())
+
+            # Next process must immediately acquire the same key (no deadlock) and clean up.
+            recovery_code = """
+import sys
+from pathlib import Path
+from file_lock import acquire_path_lock
+
+out_dir = Path(sys.argv[1])
+with acquire_path_lock(out_dir, "sigkill-recovery-key"):
+    (out_dir / "recovered.txt").write_text("ok", encoding="utf-8")
+"""
+            res = _spawn_agent_workers(recovery_code, [[str(out_dir)]])[0]
+            self.assertEqual(res.returncode, 0, msg=f"recovery worker failed:\n{res.stderr}")
+            self.assertEqual((out_dir / "recovered.txt").read_text(encoding="utf-8"), "ok")
+            self.assertFalse(lock_file.exists(), "orphaned .lock file should be unlinked after recovery")
+
 
 if __name__ == "__main__":
     unittest.main()

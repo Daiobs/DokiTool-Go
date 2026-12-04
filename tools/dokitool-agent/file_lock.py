@@ -11,14 +11,24 @@ Design & security invariants:
 - On POSIX (Linux / macOS), mutual exclusion across processes uses
   ``fcntl.flock(fd, LOCK_EX)`` combined with the canonical ``fstat(fd) ==
   lstat(lock_path)`` inode verification loop and unlink-under-lock cleanup so
-  zero stray ``.lock`` files remain in ``output_dir`` after completion while
+  zero stray ``.lock`` files remain in ``output_dir`` on normal exit while
   never allowing two processes to enter the critical section simultaneously.
+- Abnormal termination (``SIGKILL`` / ``os._exit`` / power loss): the POSIX
+  kernel automatically releases ``flock`` when the process's file descriptors
+  close. An orphaned 0-byte ``.dokitool.<hash>.lock`` file may remain on disk
+  until the next process acquires the same lock key, which reuses and unlinks
+  it cleanly on normal exit (no deadlock). Advisory locks guarantee mutual
+  exclusion of active writers and lock recovery, not transactional atomicity
+  across multi-step filesystem renames interrupted by ``SIGKILL`` (e.g., an
+  interrupted ``media_bundle --overwrite`` backup swap may leave a backup
+  directory for manual inspection/cleanup).
 - In-process concurrency uses a reference-counted per-key ``threading.RLock``
   plus per-thread depth tracking so nested acquisitions of the same lock key in
   one thread are re-entrant without self-deadlock and long-lived MCP processes
   never leak lock-table entries.
-- Non-POSIX platforms (where ``fcntl`` is absent) import cleanly and retain
-  in-process thread serialization without attempting unsupported OS lock hacks.
+- Non-POSIX / Windows platforms (where ``fcntl`` is absent) import cleanly and
+  retain **in-process thread serialization only** — they do **not** provide
+  cross-process mutual exclusion across separate OS processes on Windows.
 """
 from __future__ import annotations
 
