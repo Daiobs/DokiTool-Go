@@ -7,7 +7,12 @@ export const DEFAULT_HLS_PREFETCH_MAX_IN_FLIGHT = 6;
 export const DEFAULT_HLS_PREFETCH_BG_CONCURRENCY = 4;
 /** Forward lookahead window (segments ahead of the active foreground segment). */
 export const DEFAULT_HLS_PREFETCH_LOOKAHEAD = 6;
-/** Hard RAM ceiling for buffered + in-flight reserved prefetch bytes (16 MiB). */
+/**
+ * Logical accounting ceiling for buffered + in-flight reserved prefetch bytes (16 MiB).
+ * Note: bounds prefetcher-held segment payloads (`bufferedBytes + inFlightReservedBytes`);
+ * total browser process RSS additionally includes transient `Response` slices handed to
+ * Mediabunny, V8/Chromium stream buffers, and muxer state.
+ */
 export const DEFAULT_HLS_PREFETCH_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 /** Single-segment ceiling above which prefetch aborts and falls back to streaming passthrough (4 MiB). */
 export const DEFAULT_HLS_PREFETCH_MAX_SEGMENT_BYTES = 4 * 1024 * 1024;
@@ -417,8 +422,7 @@ export function createHlsSegmentPrefetcher(
       const ref = segmentIndexLookup.get(cachedUrl);
       const pl = ref ? playlists.get(ref.playlistUrl) : undefined;
       if (!pl || ref!.index < pl.cursor) {
-        cache.delete(cachedUrl);
-        bufferedBytes = Math.max(0, bufferedBytes - cachedEntry.bytes.byteLength);
+        evictCacheEntryIfPresent(cachedEntry);
         if (bufferedBytes + inFlightReservedBytes + neededBytes <= maxBufferBytes) {
           return;
         }
@@ -748,8 +752,7 @@ export function createHlsSegmentPrefetcher(
           contentType,
           bytes: merged,
         };
-        cache.set(url, cached);
-        bufferedBytes += merged.byteLength;
+        setCacheEntry(cached);
         updatePeakMemory();
         return cached;
       } catch {
@@ -801,15 +804,35 @@ export function createHlsSegmentPrefetcher(
     }
   };
 
+  const setCacheEntry = (entry: CachedSegmentEntry): void => {
+    const prev = cache.get(entry.url);
+    if (prev) {
+      bufferedBytes = Math.max(0, bufferedBytes - prev.bytes.byteLength);
+    }
+    cache.set(entry.url, entry);
+    bufferedBytes += entry.bytes.byteLength;
+  };
+
+  const evictCacheEntryIfPresent = (entry: CachedSegmentEntry): boolean => {
+    // Only decrement `bufferedBytes` when this exact entry is still present in `cache`
+    // so multiple foreground waiters coalesced onto one singleflight promise NEVER
+    // double-decrement `bufferedBytes` or undercount remaining cached segments.
+    if (cache.get(entry.url) !== entry) {
+      return false;
+    }
+    cache.delete(entry.url);
+    bufferedBytes = Math.max(0, bufferedBytes - entry.bytes.byteLength);
+    return true;
+  };
+
   const buildResponseFromCache = (
     cached: CachedSegmentEntry,
     requestedRange: { start: number; end?: number } | null,
   ): Response | null => {
     const total = cached.bytes.byteLength;
     if (!requestedRange) {
-      // Full GET -> consume-and-evict immediately
-      cache.delete(cached.url);
-      bufferedBytes = Math.max(0, bufferedBytes - total);
+      // Full GET -> consume-and-evict at most once across coalesced waiters
+      evictCacheEntryIfPresent(cached);
       const resp = new Response(cached.bytes, {
         status: 200,
         statusText: "OK",
@@ -835,11 +858,11 @@ export function createHlsSegmentPrefetcher(
     }
     const slice = cached.bytes.slice(start, end + 1);
     if (end === total - 1) {
-      // Tail reached -> consume-and-evict immediately
-      cache.delete(cached.url);
-      bufferedBytes = Math.max(0, bufferedBytes - total);
-    } else {
-      // Touch LRU order while remaining tail may still be read
+      // Tail reached -> consume-and-evict at most once across coalesced waiters
+      evictCacheEntryIfPresent(cached);
+    } else if (cache.get(cached.url) === cached) {
+      // Touch LRU order ONLY while this entry is still live in `cache`
+      // (never resurrect an already-evicted entry without accounting its bytes).
       cache.delete(cached.url);
       cache.set(cached.url, cached);
     }
@@ -963,6 +986,9 @@ export function createHlsSegmentPrefetcher(
           },
         );
         throwIfAborted(signal);
+        if (disposed) {
+          return null;
+        }
         if (completed) {
           const resp = buildResponseFromCache(completed, requestedRange);
           if (resp) {

@@ -649,3 +649,209 @@ test("B5 End-to-End Real Mediabunny 20-segment Adaptive HLS @ 35ms RTT: >= 2.5x 
     `[B5 Adaptive HLS 20-seg @ ${rttMs}ms RTT] Before=${before.elapsedMs.toFixed(1)}ms -> After=${after.elapsedMs.toFixed(1)}ms (${speedup.toFixed(2)}x), peakInFlight=${after.statsSnapshot.peakInFlight}, hits=${after.statsSnapshot.cacheHits}+${after.statsSnapshot.inFlightCoalescedHits}, peakMem=${after.statsSnapshot.peakTotalMemoryBytes}B`,
   );
 });
+
+test("B-R3: singleflight multi-foreground waiters never double-decrement bufferedBytes, never resurrect evicted entries, and keep subsequent rescheduling within logical maxBufferBytes", async () => {
+  const SEG_BYTES = 4 * 1024 * 1024; // 4 MiB
+  const MAX_BUF = 12 * 1024 * 1024; // 12 MiB logical budget (holds at most 3 x 4 MiB segments)
+  const base = "https://v1.pinimg.com/videos/hls/br3/";
+  const playlistUrl = `${base}media.m3u8`;
+  const segUrls = Array.from({ length: 8 }, (_, i) => `${base}seg${i}.m4s`);
+  const playlistText = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:7",
+    "#EXT-X-TARGETDURATION:2",
+    ...segUrls.flatMap((u) => ["#EXTINF:2.0,", u.slice(base.length)]),
+    "#EXT-X-ENDLIST",
+  ].join("\n");
+
+  const runInterleavedScenario = async (mode) => {
+    const gates = new Map();
+    const fetchCounts = new Map();
+    const payloads = new Map();
+    for (let i = 0; i < segUrls.length; i++) {
+      const b = new Uint8Array(SEG_BYTES);
+      b[0] = i + 1;
+      b[SEG_BYTES - 1] = (i + 1) ^ 0xa5;
+      payloads.set(segUrls[i], b);
+    }
+
+    const fetchFn = async (rawUrl, init) => {
+      const url = String(rawUrl);
+      fetchCounts.set(url, (fetchCounts.get(url) || 0) + 1);
+      // Let seg2 resolve immediately so a live ahead-of-cursor segment (4 MiB) stays in `cache`
+      // while seg1 is gated in-flight for two coalesced foreground waiters!
+      if (url !== segUrls[2]) {
+        await new Promise((resolve, reject) => {
+          if (init?.signal?.aborted) return reject(new DOMException("Aborted", "AbortError"));
+          const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+          init?.signal?.addEventListener("abort", onAbort, { once: true });
+          const existing = gates.get(url);
+          if (existing?.released) {
+            init?.signal?.removeEventListener("abort", onAbort);
+            return resolve();
+          }
+          gates.set(url, {
+            released: false,
+            release: () => {
+              init?.signal?.removeEventListener("abort", onAbort);
+              resolve();
+            },
+          });
+        });
+      }
+      const data = payloads.get(url);
+      return makeResponseWithUrl(
+        data,
+        {
+          status: 200,
+          headers: {
+            "content-type": "video/iso.segment",
+            "content-length": String(data.byteLength),
+          },
+        },
+        url,
+      );
+    };
+
+    const prefetcher = createHlsSegmentPrefetcher({
+      taskSignal: new AbortController().signal,
+      fetchFn,
+      stallTimeoutMs: 5000,
+      tryConsumeRequestBudget: () => true,
+      tryAddFetchedBytes: () => true,
+      onFatalError: (err) => {
+        throw err;
+      },
+      config: {
+        enabled: true,
+        maxInFlight: 6,
+        bgConcurrency: 4,
+        lookahead: 6,
+        maxBufferBytes: MAX_BUF,
+        maxSegmentBytes: SEG_BYTES,
+        unknownReserveBytes: SEG_BYTES,
+      },
+    });
+
+    prefetcher.registerMediaPlaylist(playlistUrl, playlistText);
+    prefetcher.activate();
+
+    // Advance cursor to seg0 -> launches background prefetches for:
+    //   seg1 (gated in-flight, 4 MiB reserved)
+    //   seg2 (resolves immediately -> live in cache, 4 MiB buffered, ahead of seg1!)
+    //   seg3 (gated in-flight, 4 MiB reserved)
+    // Total logical budget: 4 + 4 + 4 = 12 MiB (MAX_BUF).
+    const miss0 = await prefetcher.tryServeOrScheduleForeground(
+      segUrls[0],
+      null,
+      new AbortController().signal,
+    );
+    assert.equal(miss0, null);
+
+    // Wait for seg2 to finish caching (4 MiB) and seg1 + seg3 to hit their gates
+    for (
+      let t = 0;
+      t < 50 &&
+      (prefetcher.getStats().bufferedBytes < SEG_BYTES || !gates.has(segUrls[1]) || !gates.has(segUrls[3]));
+      t++
+    ) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(prefetcher.getStats().bufferedBytes, SEG_BYTES, `[${mode}] seg2 (4 MiB) must be cached`);
+    assert.equal(prefetcher.getStats().cachedEntryCount, 1);
+
+    // Launch TWO concurrent foreground waiters coalesced onto the EXACT same in-flight `seg1`!
+    // Cursor advances to 1, so `seg2` (index 2 >= cursor 1) CANNOT be evicted behind cursor.
+    const sig = new AbortController().signal;
+    const req1Range = null;
+    const req2Range =
+      mode === "two_full"
+        ? null
+        : mode === "full_and_tail_range"
+          ? { start: SEG_BYTES - 1024, end: SEG_BYTES - 1 }
+          : { start: 0, end: 1023 };
+
+    const p1 = prefetcher.tryServeOrScheduleForeground(segUrls[1], req1Range, sig);
+    const p2 = prefetcher.tryServeOrScheduleForeground(segUrls[1], req2Range, sig);
+
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(fetchCounts.get(segUrls[1]), 1, `[${mode}] both waiters must coalesce onto single seg1 fetch`);
+
+    // Release seg1 -> both p1 and p2 wake up on the same `completed` entry!
+    gates.get(segUrls[1]).release();
+    const [r1, r2] = await Promise.all([p1, p2]);
+
+    assert.ok(r1 && r2, `[${mode}] both coalesced waiters must receive valid Responses`);
+    const b1 = new Uint8Array(await r1.arrayBuffer());
+    const b2 = new Uint8Array(await r2.arrayBuffer());
+    assert.equal(b1.byteLength, SEG_BYTES);
+    assert.equal(b1[0], 2);
+    assert.equal(b1[SEG_BYTES - 1], 2 ^ 0xa5);
+    if (mode === "two_full") {
+      assert.equal(b2.byteLength, SEG_BYTES);
+      assert.equal(b2[0], 2);
+    } else if (mode === "full_and_tail_range") {
+      assert.equal(r2.status, 206);
+      assert.equal(b2.byteLength, 1024);
+      assert.equal(b2[1023], 2 ^ 0xa5);
+    } else {
+      assert.equal(r2.status, 206);
+      assert.equal(b2.byteLength, 1024);
+      assert.equal(b2[0], 2);
+    }
+
+    // Immediate post-coalesce invariant (before releasing seg3..seg7):
+    // seg1 MUST be evicted at most once (zero double-decrement of seg2's 4 MiB!) and NEVER resurrected!
+    const midStats = prefetcher.getStats();
+    assert.equal(
+      midStats.cachedEntryCount,
+      1,
+      `[${mode}] expected only seg2 in cache (no zombie seg1 resurrection), got ${midStats.cachedEntryCount}`,
+    );
+    assert.equal(
+      midStats.bufferedBytes,
+      SEG_BYTES,
+      `[${mode}] bufferedBytes drifted after coalesced consume: expected ${SEG_BYTES}, got ${midStats.bufferedBytes}`,
+    );
+
+    // Now release seg3..seg7 so any newly scheduled background prefetches complete!
+    // Because seg2 is still live in cache (4 MiB), at most 2 more segments (seg3 + seg4) may fit in MAX_BUF (12 MiB).
+    for (let i = 3; i < segUrls.length; i++) {
+      gates.get(segUrls[i])?.release();
+      gates.set(segUrls[i], { released: true, release: () => {} });
+    }
+    await new Promise((r) => setTimeout(r, 40));
+
+    const stats = prefetcher.getStats();
+    assert.equal(
+      stats.cachedEntryCount,
+      3,
+      `[${mode}] expected exactly 3 cached segments (12 MiB cap), got ${stats.cachedEntryCount}`,
+    );
+    assert.equal(
+      stats.bufferedBytes,
+      stats.cachedEntryCount * SEG_BYTES,
+      `[${mode}] bufferedBytes (${stats.bufferedBytes}) drifted from cachedEntryCount*SEG_BYTES (${stats.cachedEntryCount * SEG_BYTES})`,
+    );
+    assert.ok(
+      stats.bufferedBytes + stats.inFlightReservedBytes <= MAX_BUF,
+      `[${mode}] live logical budget exceeded MAX_BUF: buf=${stats.bufferedBytes} res=${stats.inFlightReservedBytes} max=${MAX_BUF}`,
+    );
+    assert.ok(
+      stats.peakTotalMemoryBytes <= MAX_BUF,
+      `[${mode}] peakTotalMemoryBytes (${stats.peakTotalMemoryBytes}) exceeded MAX_BUF (${MAX_BUF})`,
+    );
+    assert.equal(stats.inFlightCoalescedHits, 2);
+    assert.equal(
+      fetchCounts.get(segUrls[5]) || 0,
+      0,
+      `[${mode}] seg5 must NOT be prefetched while 12 MiB logical budget is full`,
+    );
+
+    prefetcher.dispose();
+  };
+
+  await runInterleavedScenario("two_full");
+  await runInterleavedScenario("full_and_tail_range");
+  await runInterleavedScenario("full_and_nontail_range");
+});
