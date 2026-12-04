@@ -1,5 +1,8 @@
 # 小红书原画传输对照：2026-10-30
 
+> [!NOTE]
+> **已结案历史研究归档（2026-10-30 PHP 迁移前期）**：本记录为 Go 后端接管前针对小红书 TLS 指纹差异的早期对照研究，现役 Go 原生浏览器传输画像（`-xhs-page-transport=chrome131`）与平台架构说明见 [PLATFORM-ARCHITECTURE.md](../PLATFORM-ARCHITECTURE.md)。
+
 本记录为统一媒体输出 PR 的研究证据，不是小红书原画已上线的验收声明。审计基线为 `9e69b7674d491d3b3a8b71614358b0d29d765496`。本轮由用户明确决定：**不引入 Python / curl_cffi 产品运行依赖**；原画能力用统一合同中的 `state: deferred` 版本预留，留待后续 Go 迁移验证。
 
 样本统一称为 **XHS-V4K-A**。本文件不包含笔记 ID、分享 token、origin key、签名媒体 URL、Cookie 或原始 SSR。历史报告由用户另行提供，未原样复制进公共仓库。

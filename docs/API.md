@@ -12,11 +12,12 @@
 | `GET /api/resolve` | `schema_version=1.0`（必填）；使用后端给出的 `resolve_url`，携带原分享 `url`、`platform` 与不透明的 `item_id`（必填，长度 `<= 256`）解析指定分集；同样支持 `debug=1`。客户端不能从 ID 拼平台参数或借用其他分 P 的地址。 |
 | `GET /api/platforms` | `schema_version=1.0`（必填）；返回当前已启用平台的公开目录。 |
 | `GET /api/stats` | 可选 `schema_version=1.0`；仅限 `owner` 角色 Bearer 凭据访问（`DOKITOOL_OWNER_TOKEN` 或 `DOKITOOL_API_KEYS_FILE` 中的 `role: "owner"` 密钥），返回进程内请求、缓存、准入池（`admission.{fast,slow,generic_slow,owner}`）、`ytdlp` 与 `ytdlp_generic` 并发槽位、各 API 密钥池（`data.api_keys`）、只读脱敏运行开关（`data.runtime`）以及按 `Asia/Shanghai`（UTC+8）统计的近 30 天日桶（`data.daily`）与近 24 小时时桶（`data.hourly`）快照；`agent` / `friend` 角色密钥访问时返回 HTTP `401`（`code: "INVALID_INPUT"`，`retryable: false`）。 |
+| `GET /api/monitor/patrol` | 可选 `schema_version=1.0`；仅限 `owner` 角色 Bearer 凭据访问，只读返回由独立宿主机定时巡检进程（`scripts/prod-smoke/patrol.py`）写入的脱敏平台巡检快照（未配置快照路径时返回 `configured: false`）；`agent` / `friend` 角色密钥访问时返回 HTTP `401`。 |
 | `GET /api/youtube/context` | `schema_version=1.0`（必填）；在启用 `DOKITOOL_YOUTUBE_HELPER` 时返回当前缓存的 YouTube `player_id`、`signature_timestamp` 与固定客户端参数，供官方 Chrome MV3 扩展在浏览器端请求播放清单。未启用时返回 `404`。 |
 | `POST /api/youtube/finalize` | `schema_version=1.0`（必填），可选 `debug=1`；接收官方 Chrome MV3 扩展提交的流清单载荷（`<= 512 KiB`），在无权限 Deno `ejs` 沙箱内完成签名解算并返回标准统一媒体 v1 结果。未启用时返回 `404`。 |
 | `POST /api/tiktok/finalize` | `schema_version=1.0`（必填），可选 `debug=1`；接收官方 Chrome MV3 扩展（`v0.1.0+` `tiktok_parse`）提交的已展开 `source_url`、`webapp.video-detail` 水合数据与客户端解析出的 `resolved_tiers`（`<= 512 KiB`），在服务端以**纯 CPU、零出站网络请求**完成严格白名单校验与标准统一媒体 v1 格式化（不写入共享解析缓存）。 |
 
-> **OpenAPI 契约覆盖范围**：[docs/openapi.json](openapi.json) 面向通用客户端与个人 Agent，覆盖统一媒体 v1 公开接口与 Owner 统计接口（`/api/platforms`、`/api/parse`、`/api/resolve`、`/api/stats`）；Chrome MV3 官方扩展内部协作端点（`/api/youtube/context`、`POST /api/youtube/finalize`、`POST /api/tiktok/finalize`）属于内部专用配套接口，不在通用 OpenAPI 客户端生成契约内暴露，其协议规范见本文档并由 `scripts/check-openapi.py` 的 Caddy 路由对账门禁持续校验。全站所有平台均坚持零服务端媒体流中转。
+> **OpenAPI 契约覆盖范围**：[docs/openapi.json](openapi.json) 面向通用客户端与个人 Agent，覆盖统一媒体 v1 公开接口与 Owner 监控统计接口（`/api/platforms`、`/api/parse`、`/api/resolve`、`/api/stats`、`/api/monitor/patrol`）；Chrome MV3 官方扩展内部协作端点（`/api/youtube/context`、`POST /api/youtube/finalize`、`POST /api/tiktok/finalize`）属于内部专用配套接口，不在通用 OpenAPI 客户端生成契约内暴露，其协议规范见本文档并由 `scripts/check-openapi.py` 的 Caddy 路由对账门禁持续校验。全站所有平台均坚持零服务端媒体流中转。
 
 ```sh
 curl --get 'https://snap.example.com/api/parse' \
@@ -83,10 +84,10 @@ curl --get 'https://snap.example.com/api/parse' \
 | delivery | 行为说明 |
 | --- | --- |
 | `file` | 完整视频、音频或图片；读取服务端默认或用户显式选择，接入下载管理器（YouTube 分离轨道由 Chrome MV3 官方扩展并发拉取并使用 Mediabunny 无损合并）。 |
-| `hls` | 保留显式清单及作用域（如单流 fMP4 HLS 清单），由浏览器按序下载初始化段与媒体分片拼接保存；不作为完整 `file` 默认。 |
+| `hls` | 保留显式清单及作用域：纯 Web 端仅支持单流 fMP4 拼接并对自适应/非白名单 HLS 事前诚实披露；Chrome MV3 扩展（`v0.1.5+`）在 `offscreen` 沙箱通过 `Mediabunny` 支持白名单自适应 HLS（如 Pinterest `v1.pinimg.com`、X `video.twimg.com`，含 AES-128 与 DRM 阻断）无损封装 MP4，且新版扩展支持 Web 桥接按握手能力委托；不作为完整 `file` 默认。 |
 | `segments` | 只有具备布局验证证据的 `byte_concat` 才允许拼接；`remux` 明确暂不支持。 |
 | `pair` | 静图与动态片段有明确角色，按实况操作处理。 |
-| `dash`、`mux` | 服务端不执行音视频合流；纯 Web 端保留结构与能力识别，Chrome MV3 扩展（`v0.1.5`，运行态元数据位于 `/helper/extension-version.json`）在客户端 `offscreen` OPFS 中支持 YouTube 与 B 站免登录 1080P DASH `Mediabunny` 本地无损合流。 |
+| `dash`、`mux` | 服务端不执行音视频合流；纯 Web 端保留结构与能力识别，Chrome MV3 扩展（`v0.1.5`，运行态元数据位于 `/helper/extension-version.json`）在客户端 `offscreen` OPFS 中支持 YouTube、B 站免登录 1080P DASH 与 Instagram DASH 分离流的 `Mediabunny` 本地无损合流。 |
 
 variant 的 `state:"deferred"` 是待解析能力预留，只有 ID、可选标签/来源说明和 `reason`，没有媒体地址、规格或交付结构；不能进入默认选择或更高画质可交付引用。它也不代表已经拿到 4K。当前预留没有隐含的抓取器或自动重试入口。
 
@@ -153,7 +154,7 @@ variant 的 `state:"deferred"` 是待解析能力预留，只有 ID、可选标�
 | `CONTENT_UNAVAILABLE` | `404` | 目标作品不存在、已被作者或平台删除，或 `/api/resolve` 请求的 `item_id` 在作品中不存在或不可用。 |
 | `RATE_LIMITED` | `429` | 触发单客户端或全局令牌桶/并发上限。响应同时携带 `Retry-After` HTTP 头以及 `error.retryable: true` 和正整数 `error.retry_after_seconds`。<br>**前端自动等待重试策略**：前端在请求收到 `429` 且 `0 < retry_after_seconds <= 15` 时，自动按秒倒计时等待并重试（单次操作最多重试 **2 次**；若 `retry_after_seconds > 15` 或重试耗尽仍受限，则立即向用户展示限流提示）。 |
 | `UPSTREAM_TIMEOUT` / `UPSTREAM_UNAVAILABLE` / `UPSTREAM_INVALID_RESPONSE` | `504` / `502` | 上游抓取超时（`504`）、上游暂不可用或提取失败（`502`）、上游响应不符合预期结构（`502`）。 |
-| `SERVICE_NOT_CONFIGURED` / `INTERNAL_ERROR` | `503` / `500` | 平台适配器或媒体签名密钥未配置完成（`503`），或内部响应编码异常（`500`）。 |
+| `SERVICE_NOT_CONFIGURED` / `INTERNAL_ERROR` | `503` / `500` | 平台适配器或对应运行开关未配置完成（`503`），或内部响应编码异常（`500`）。 |
 
 ## 零服务端媒体中转与防盗链视频直连边界
 

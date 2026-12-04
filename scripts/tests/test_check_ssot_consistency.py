@@ -69,10 +69,13 @@ def _create_valid_repo(repo: Path) -> None:
         )
         + "\n",
     )
-    _write(repo / "frontend/public/llms.txt", "# DokiTool\nChrome MV3 Extension v0.1.0\n")
+    _write(
+        repo / "frontend/public/llms.txt",
+        "# DokiTool\nChrome MV3 Extension v0.1.0\nPlatforms: douyin, pinterest, x\nCLI: platforms inspect bundle\n",
+    )
     _write(
         repo / "README.md",
-        "# DokiTool\nGo 1.27.4 | Chrome MV3 v0.1.0 | Mediabunny 1.65.2\n",
+        "# DokiTool\nGo 1.27.4 | Chrome MV3 v0.1.0 | Mediabunny 1.65.2\nPlatforms: 抖音、Pinterest、X\nSee [Guide](docs/EXTENSION.md#extension-v010)\n",
     )
     _write(repo / "SECURITY.md", "# Security Policy\n")
     _write(repo / "CHANGELOG.md", "# Changelog\n\n## [0.1.0]\n")
@@ -80,6 +83,14 @@ def _create_valid_repo(repo: Path) -> None:
     _write(repo / ".github/ISSUE_TEMPLATE/bug_report.yml", "name: Bug report\n")
     _write(repo / "docs/EXTENSION.md", "# Extension v0.1.0\n")
     _write(repo / "docs/RELEASE-RECEIPT.md", f"# Receipt v0.1.0 id={ext_id}\n")
+    _write(
+        repo / "docs/openapi.json",
+        json.dumps({"openapi": "3.1.0", "paths": {"/api/platforms": {}, "/api/monitor/patrol": {}}}, indent=2) + "\n",
+    )
+    _write(repo / "docs/API.md", "# API\n- `GET /api/platforms`\n- `GET /api/monitor/patrol`\n")
+    _write(repo / "docs/PLATFORM-ARCHITECTURE.md", "# Architecture\nPlatforms: douyin, pinterest, x\n")
+    _write(repo / "docs/HISTORY.md", "# History\nHistorical archive mentioning backend/lib/gateway.php and mux_download.\n")
+    _write(repo / "scripts/prod-smoke/README.md", "# Prod Smoke\nSafe doc.\n")
     _write(
         repo / "NOTICE",
         "Mediabunny 1.65.2 https://github.com/Vanilagy/mediabunny/tree/v1.65.2\n",
@@ -130,7 +141,27 @@ def _create_valid_repo(repo: Path) -> None:
         '    return {}\n',
     )
     _write(repo / "tools/dokitool-agent/dokitool_agent.py", "from security import AGENT_VERSION\n__version__ = AGENT_VERSION\n")
-    _write(repo / "tools/dokitool-agent/mcp_server.py", 'from security import AGENT_VERSION\nINFO = {"version": AGENT_VERSION}\n')
+    _write(
+        repo / "tools/dokitool-agent/cli.py",
+        'def build_parser(subparsers):\n'
+        '    subparsers.add_parser("platforms")\n'
+        '    subparsers.add_parser("inspect")\n'
+        '    subparsers.add_parser("bundle")\n',
+    )
+    _write(
+        repo / "tools/dokitool-agent/mcp_server.py",
+        'from security import AGENT_VERSION\n'
+        'INFO = {"version": AGENT_VERSION}\n'
+        'TOOLS = [{"name": "dokitool_inspect_media"}, {"name": "dokitool_build_bundle"}]\n',
+    )
+    _write(
+        repo / "tools/dokitool-agent/README.md",
+        "# Agent\nCommands: `platforms`, `inspect`, `bundle`\nTools: `dokitool_inspect_media`, `dokitool_build_bundle`\n",
+    )
+    _write(
+        repo / "tools/dokitool-agent/SKILL.md",
+        "# Skill\nTools: `dokitool_inspect_media`, `dokitool_build_bundle`\n",
+    )
     _write(
         repo / "tools/dokitool-agent/pyproject.toml",
         '[project]\nname = "dokitool-agent"\ndynamic = ["version"]\nrequires-python = ">=3.9"\ndependencies = []\n'
@@ -296,7 +327,7 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
             _create_valid_repo(repo)
             report = SSOT.run_all_checks(repo)
             self.assertTrue(report["passed"], msg=report["violations"])
-            self.assertEqual(report["checks"], 9)
+            self.assertEqual(report["checks"], 10)
             self.assertEqual(report["summary"]["core_platforms"], 3)
             self.assertEqual(report["summary"]["extension_version"], "0.1.0")
             self.assertEqual(report["summary"]["mediabunny_version"], "1.65.2")
@@ -483,6 +514,78 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
                 lambda s: s.replace('len(parts) >= 3 and h.endswith((".bilivideo.com"', 'h == "bilivideo.com" or h.endswith((".bilivideo.com"'),
                 "[cdn-ssot]",
             ),
+            (
+                "docs-broken-heading-anchor",
+                "README.md",
+                lambda s: s + "\nSee [Bad Anchor](docs/EXTENSION.md#does-not-exist)\n",
+                "[docs-links]",
+            ),
+            (
+                "docs-broken-intra-file-anchor",
+                "README.md",
+                lambda s: s + "\nJump to [Missing](#no-such-heading)\n",
+                "[docs-links]",
+            ),
+            (
+                "scripts-readme-path-leak",
+                "scripts/prod-smoke/README.md",
+                lambda s: s + "\nDebug path: /Users/bob/private\n",
+                "[docs-desensitize]",
+            ),
+            (
+                "api-doc-missing-openapi-route",
+                "docs/API.md",
+                lambda s: s.replace("/api/monitor/patrol", "/api/other"),
+                "[docs-facts]",
+            ),
+            (
+                "agent-readme-missing-cli-subcommand",
+                "tools/dokitool-agent/README.md",
+                lambda s: s.replace("`bundle`", "`other`"),
+                "[docs-facts]",
+            ),
+            (
+                "agent-skill-missing-mcp-tool",
+                "tools/dokitool-agent/SKILL.md",
+                lambda s: s.replace("dokitool_build_bundle", "dokitool_other"),
+                "[docs-facts]",
+            ),
+            (
+                "llms-missing-core-platform",
+                "frontend/public/llms.txt",
+                lambda s: s.replace("pinterest, ", ""),
+                "[docs-facts]",
+            ),
+            (
+                "active-doc-retired-php-path",
+                "docs/API.md",
+                lambda s: s + "\nLegacy entry: backend/lib/gateway.php\n",
+                "[docs-facts]",
+            ),
+            (
+                "active-doc-retired-userscript-mux",
+                "docs/EXTENSION.md",
+                lambda s: s + "\nCalls mux_download via userscript.\n",
+                "[docs-facts]",
+            ),
+            (
+                "active-doc-phantom-mcp-tool",
+                "tools/dokitool-agent/README.md",
+                lambda s: s + "\nAlso exposes prepare_media_bundle.\n",
+                "[docs-facts]",
+            ),
+            (
+                "active-doc-stale-repo-owner",
+                "README.md",
+                lambda s: s + "\nRepo: https://github.com/Brilliant666/DokiTool-Go\n",
+                "[docs-facts]",
+            ),
+            (
+                "active-doc-retired-release-issue",
+                "docs/EXTENSION.md",
+                lambda s: s + "\n通过正式发布 Issue 部署。\n",
+                "[docs-facts]",
+            ),
         ]
         for label, rel, mutate, expected_tag in mutations:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
@@ -502,10 +605,10 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
             repo = Path(tmp)
             _create_valid_repo(repo)
             # Narrative Markdown prose should NOT be coupled to patch-level literal versions.
-            _write(repo / "README.md", "# DokiTool\nZero-Cookie Media Downloader\n")
+            _write(repo / "README.md", "# DokiTool\nZero-Cookie Media Downloader: 抖音, Pinterest, X\n")
             _write(repo / "docs/EXTENSION.md", "# Chrome MV3 Extension\n")
             _write(repo / "docs/RELEASE-RECEIPT.md", "# Release Receipt Template\n")
-            _write(repo / "frontend/public/llms.txt", "# DokiTool\n")
+            _write(repo / "frontend/public/llms.txt", "# DokiTool\ndouyin pinterest x | platforms inspect bundle\n")
             report = SSOT.run_all_checks(repo)
             self.assertTrue(report["passed"], msg=report["violations"])
 

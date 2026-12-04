@@ -157,7 +157,7 @@ export async function createExtensionManifest({ devLoopback = false } = {}) {
     name: "DokiTool 素材下载助手",
     version: releaseMetaVersion,
     description:
-      "DokiTool 多平台无水印短视频、图集、实况照片与 YouTube 4K60 无损合流侧边栏下载扩展（零 Cookie、显式白名单、后台保活落盘）",
+      "DokiTool 多平台无水印短视频、图集、实况照片、YouTube 4K60/B 站 DASH 与自适应 HLS 无损封装侧边栏扩展（零 Cookie、显式白名单、后台保活）",
     permissions: [...EXPECTED_PERMISSIONS],
     icons: iconMap,
     action: {

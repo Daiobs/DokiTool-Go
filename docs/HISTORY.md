@@ -109,14 +109,14 @@ python3 -B scripts/check-public-files.py
 python3 scripts/validate-unified-schema.py
 ```
 
-- 历史 PHP 本地 HTTP 冒烟、微博签名密钥配置与状态收敛说明分别见 [本地 HTTP 验证](DEPLOYMENT.md#本地-http-验证)、[微博播放与下载](DEPLOYMENT.md#微博播放与下载) 与 [下载验收记录](DOWNLOADS.md#state-and-admission-consolidation-2026-10-30)。
+- 历史 PHP 本地 HTTP 冒烟、微博/TikTok 零中转防盗链直连与状态收敛说明分别见 [本地 HTTP 验证](DEPLOYMENT.md#本地-http-验证)、[零服务端媒体中转与防盗链视频直连](DEPLOYMENT.md#零服务端媒体中转与防盗链视频直连微博--tiktok) 与 [下载验收记录](DOWNLOADS.md#state-and-admission-consolidation-2026-10-30)。
 - 上游变更自动观察工作流位于 [`.github/workflows/upstream-watch.yml`](../.github/workflows/upstream-watch.yml)，仅提交观察报告或提醒 Issue，不自动合入上游代码（详见 [UPSTREAM-WATCH.md](UPSTREAM-WATCH.md)）。
 
 ---
 
 ## 二、PHP 时期与早期方式 B 部署切换归档
 
-1. **早期 GitHub Release + `gh attestation verify` 方式 B 方案**：
-   在切换为服务器本地干净检出直编（`git checkout --detach <40-char SHA>` + `git rev-parse HEAD^{tree}` 校验）前，文档曾规划由 `.github/workflows/release.yml` 产出带构建来源证明（Build Provenance Attestation）的二进制与前端压缩包，并由主机侧脚本验证签名后解压至 `/srv/dokitool-go/releases/<sha>/`。现网实际采用并稳定运行的流程是**发布 Issue 驱动 + 服务器干净目录直编 + CI `release-manifest.json` 哈希对齐 + systemd 编号 drop-in 覆盖 `ExecStart` + 前端软链原子切换**（详见 [DEPLOYMENT.md](DEPLOYMENT.md)）。
+1. **早期过渡期发布 Issue + 服务器干净检出直编阶段（已由 `v0.1.0+` SLSA v1 正式 Release 流程替代）**：
+   在 Go 迁移过渡期（Issue `#99` 及之前），项目曾采用发布 Issue 驱动 + 服务器干净目录直编 + systemd drop-in 覆盖 `ExecStart` 的过渡方案。自 `v0.1.0` 发布治理完成起，线上已全面切换回 `.github/workflows/release-build.yml`（显式 `workflow_dispatch` on `refs/heads/main`）产出 SLSA v1 签名 GitHub Release（`release-manifest.json`）+ `ops/release/deploy.sh --release <tag>` 受控部署闭环，不再使用公开部署 Issue 或服务器原地编译（现役规范见 [DEPLOYMENT.md](DEPLOYMENT.md)）。
 2. **PHP 时期 Nginx / Apache / PHP-FPM 部署说明**：
    PHP 时期由 `frontend/dist` 承载静态首页，`/api/*` 交由 PHP-FPM 执行 `api/*.php`（如 `api/platforms.php`、`api/parse.php`、`api/resolve.php`、`api/media/weibo.php`），并通过 FastCGI 参数或进程环境注入 `SNAP_MEDIA_SIGNING_KEY`。自 Go 后端全量接管后，线上统一由 Caddy 托管静态资源并将 `/api/*` 反代至本机回环 Go 服务，不再运行 PHP-FPM。

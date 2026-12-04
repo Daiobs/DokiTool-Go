@@ -1,8 +1,8 @@
 # 统一媒体 v1 合同
 
-本目录是 DokiTool 前后端共同使用的公开合同，采用 JSON Schema Draft 2020-12。`unified-v1.schema.json` 定义结构；PHP 运行时验证与独立 Python 验证另检查引用、默认选择、过期时间和交付语义。仅结构合法不能证明默认正确、上游可用或浏览器完成保存。
+本目录是 DokiTool 前后端共同使用的公开合同，采用 JSON Schema Draft 2020-12。`unified-v1.schema.json` 定义结构；Go 后端运行时校验（`backend/internal/unified`）与独立 Python 验证器（`scripts/validate-unified-schema.py`）另检查引用、默认选择、过期时间和交付语义。仅结构合法不能证明默认正确、上游可用或浏览器完成保存。
 
-设计审计基线为 `9e69b7674d491d3b3a8b71614358b0d29d765496`，统一格式实现从同一 main 开始。附件生成器只是设计验证工具，没有作为 PHP 后端实现接入。原始设计的 26 个示例保留为合成样例；第 27 个覆盖 deferred variant，第 28、29 个覆盖受保护能力与冲突证据。所有示例均非真实平台验收，详见 `fixtures-manifest.json`。
+设计审计基线为 `9e69b7674d491d3b3a8b71614358b0d29d765496`（早期 PHP 时期建立的 29 份合成夹具继续保留为 Go 时代与前端跨语言离线回归基线，详见 `fixtures-manifest.json`，所有示例均非真实平台验收）。
 
 ## 结构
 
@@ -35,7 +35,7 @@ variant/source ID 标识媒体版本和来源线路，URL、签名与到期时�
 4. 已知更高尺寸、可用但需要处理的 variant 通过 `higher_quality_variants` 引用，能力由 delivery 递归推导，不能遗漏音频等依赖。mux 的尺寸可以来自其视频 resource，不要求在 variant 上重复声明。没有可靠可比较规格时不虚称更高画质；这些候选仍保留在 variants 中。
 5. 前端只读取、校验引用与当前时效，不重新排序挑默认。显式选择的 identity 独立保留，默认变化不得覆盖；无效引用明确报错。交付任务保存自己的不可变计划，后续解析不修改旧任务。
 
-`browser_fetch:"blocked"` 不代表不存在完整文件，也不自动取消其默认资格；实际交付能力另检查。没有音轨的作品可以是完整 file，但未取得音频的 DASH 裸视频轨不能因此冒充完整作品。DASH/mux/remux 在本 PR 只识别并提示暂不支持，合流执行器另行实现。
+`browser_fetch:"blocked"` 不代表不存在完整文件，也不自动取消其默认资格；实际交付能力另检查。没有音轨的作品可以是完整 file，但未取得音频的 DASH 裸视频轨不能因此冒充完整作品。纯 Web 端对 DASH / `mux` / 自适应 HLS 保留结构识别与事前诚实引导，实际本地无损合流与自适应 HLS 无损封装由 Chrome MV3 官方扩展（`offscreen` OPFS + `Mediabunny`）执行。
 
 ## 普通产品视图与诊断视图
 
@@ -68,7 +68,7 @@ variant/source ID 标识媒体版本和来源线路，URL、签名与到期时�
 
 跨字段矛盾也必须处理：例如同身份的一次观察明确无音轨，另一次给出音轨声道。聚合不能输出合同禁止的 `has_audio:false + audio_channels`，也不能猜成有声。受影响的版本保留稳定 ID，使用既有 `deferred / CONFLICTING_MEDIA_FACTS` 明确标记；只隔离该文件或关联组合，不影响其他有效候选。它不参与 default 或覆盖 mux，普通与 debug 都保留明确原因。formatter 的去重只消除相同交付/配对下完全重复的观察，先缺后有或相互矛盾的事实仍须到达聚合，观察去重键不参与媒体身份生成。
 
-抖音读取当前表示的明确 fps、HDR、video_extra/sub_info，音频字段只来自明确 audio_file_id 匹配的 audio_meta/sub_info；未知标识不猜含义。B 站读取所选 DASH video 的 frameRate（支持分数）、明确 HDR 字段或已定义的 HDR 125/Dolby Vision 126 质量 ID；语言与声道来自实际 audio 表示。语言只接受明确语言标签并规范大小写/下划线，不用音轨 ID、编码或非默认身份代替语言证据。两平台都先保留真实配对，再进入同一个 `media-policy.php`。
+抖音读取当前表示的明确 fps、HDR、video_extra/sub_info，音频字段只来自明确 audio_file_id 匹配的 audio_meta/sub_info；未知标识不猜含义。B 站读取所选 DASH video 的 frameRate（支持分数）、明确 HDR 字段或已定义的 HDR 125/Dolby Vision 126 质量 ID；语言与声道来自实际 audio 表示。语言只接受明确语言标签并规范大小写/下划线，不用音轨 ID、编码或非默认身份代替语言证据。两平台都先保留真实配对，再进入统一的 Go 产品视图策略管线（`backend/internal/unified`）。
 
 ## 两层 deferred
 
@@ -80,55 +80,24 @@ variant 的 `state:"deferred"` 用于已经知道有能力缺口、尚不能交�
 
 ## 实现与验证
 
-平台目录为 `backend/config/platforms.json`。PHP 解析器保留平台内部抽取格式，在 `backend/lib/media-adapters.php` 转成统一 item/delivery；`media-contract.php` 计算选择并验证，`media-metadata.php` 规范明确技术字段，`media-policy.php` 生成产品/诊断视图，`gateway.php` 负责公开入口、版本、resolve 与微博签名。旧格式只可存在于私有解析器边界，不能穿过内部/公开 JSON 网关。
+平台目录唯一真值为 `backend/config/platforms.json`（当前注册 16 个核心平台，详见 [平台架构规范](../../PLATFORM-ARCHITECTURE.md)）。现役后端全部采用 Go 实现：`backend/internal/platform/*` 负责各平台解析与统一 item/delivery 映射，`backend/internal/unified` 负责结构校验、默认选择计算、能力保护与普通/诊断视图过滤，`backend/internal/api` 负责公开 HTTP 入口（`/api/platforms`、`/api/parse`、`/api/resolve`、`/api/stats`、`/api/monitor/patrol` 等）。早期 PHP 后端实现已于 Go 全量接管后退役，永久封存于标签 `archive/php-oracle-final`（见 [HISTORY.md](../../HISTORY.md)）。
 
-前端使用 `utils/mediaContract.ts` 读合同，`useVideoParser.ts` 统一 parse/resolve，`useVideoSelection.ts` 保存显式选择，`useMediaDownload.ts` 把统一文件计划交给原有下载模块。新增已有媒体能力的平台只需新增后端适配并登记；专用图标属于可选展示素材。
+前端使用 `frontend/src/utils/mediaContract.ts` 校验与读取合同，`useVideoParser.ts` 统一 parse/resolve，`useVideoSelection.ts` 保存显式选择，`core/executionPlanner.ts` 与 `useMediaDownload.ts` 结合扩展实时握手能力决定 Web 直下、SW 流式下载或扩展桥接无损合流/自适应 HLS 封装。
 
 ```sh
-# 开发/CI 验证依赖，非 PHP 产品运行依赖
-python -m pip install -r scripts/requirements-validation.txt
-python scripts/test-unified-schema.py
+# 1. 准备本地 Schema 验证环境（一次性安装 jsonschema 至 .venv）
+make setup-validation
 
-# 实际解析器抽取函数 + 实际适配器，输入仍是离线合成夹具
-python scripts/validate-unified-schema.py --php /path/to/php --output .local/unified-validation.json
+# 2. 运行统一媒体 v1 Schema 与 29 份离线合成夹具强校验
+.venv/bin/python scripts/test-unified-schema.py
+.venv/bin/python scripts/check-openapi.py --require-jsonschema
 
-# 本轮平台及续签回归的实际输出，另交独立验证器检查
-php backend/tests/unified-review-platforms.php --export > .local/platform-review-output.json
-php backend/tests/unified-review-identity.php --export-validation > .local/identity-review-output.json
-python scripts/validate-unified-schema.py .local/platform-review-output.json .local/identity-review-output.json --output .local/review-schema-validation.json
+# 3. 验证单份本地导出的统一媒体 v1 响应（勿将含真实 token/签名 URL 的文件纳入 Git）
+.venv/bin/python scripts/validate-unified-schema.py .local/adapter-response.json
 
-# 实际抖音/B站适配器的普通/诊断视图，以及来源资格与能力保护反例
-php backend/tests/media-policy-contract.php
-php backend/tests/media-policy-contract.php --export > .local/media-policy-output.json
-php backend/tests/media-merge-contract.php --export > .local/media-merge-output.json
-php backend/tests/douyin-observation-contract.php --export > .local/douyin-observation-output.json
-python scripts/validate-unified-schema.py .local/media-policy-output.json .local/media-merge-output.json .local/douyin-observation-output.json --output .local/media-policy-schema.json
-
-# 已单独启动两个 loopback 服务后，测试真实公开 HTTP 路径
-# mock: php -S 127.0.0.1:19287 backend/tests/media-policy-http-router.php
-# public: 设置 SNAP_INTERNAL_ORIGIN=http://127.0.0.1:19287、SNAP_INTERNAL_HOST=snap.dokitool.com
-#         和 32 字符以上的本地测试 SNAP_MEDIA_SIGNING_KEY，再单独启动
-#         php -S 127.0.0.1:19286 backend/public/index.php
-php backend/tests/media-policy-http.php http://127.0.0.1:19286
-php backend/tests/media-policy-http.php http://127.0.0.1:19286 --export > .local/media-policy-http-output.json
-python scripts/validate-unified-schema.py .local/media-policy-http-output.json
-
-# 也可验证另行保存在本地的一份响应
-python scripts/validate-unified-schema.py .local/adapter-response.json
-
-# 后端离线回归和前端行为回归
-python backend/tests/validate.py --php /path/to/php --output .local/backend-validation.json
-cd frontend
-npm test
-npm run test:media-integration
-npm run build
-npm run check:load-budget
+# 4. 运行全量 Go (-race) / 前端 / Python 回归与契约门禁
+make test
+make check
 ```
 
-`unified-export.php` 每个进程选择一个平台，九平台 ID 见注册表；输出响应本身经过实际 adapter，独立 Python 再运行 JSON Schema 与语义验证。Windows PowerShell 保存 JSON 时使用 UTF-8；验证器可读 UTF-8 BOM。真实平台响应可用同一验证器，但应保存在被忽略的 `.local/`，不要把 token 和签名地址提交。
-
-`npm test` 保持前端独立运行，不要求 PHP。`npm run test:media-integration` 单独调用实际 PHP 回归导出，再将响应交给实际前端下载 composable，覆盖播放入口及 CDN 主线路的默认快照、显式选源、原画入口和微博续签；下载交付受测试控制，不请求真实平台。PHP 选择顺序是环境变量 `DOKITOOL_PHP_BINARY`、仓库已有的 `.tools/php-8.4.27-1/php.exe`、PATH 中的 `php`。也可设置 `DOKITOOL_RENEWAL_FIXTURE`，读取 `unified-review-identity.php --export` 保存的响应，作为离线跨进程衔接输入。
-
-基于 `016e147` 的收尾验证为后端 594/594、前端 258/258、跨语言集成 8/8、SSG 4/4。独立验证包含 27 个设计夹具与 9 组检查、21 份平台输出、20 份续签与 mux 输出。跨语言集成包含实际最右输出进入 `useVideoParser.resolveItem` 的缺项验证；具体修前失败、修复及真实验收边界见 [统一媒体验收记录](../../UNIFIED-MEDIA-ACCEPTANCE.md)。
-
-验收分四层记录：设计合成夹具、实际适配器离线输出、目标后端真实请求/媒体探测、浏览器完整保存与哈希。前一层通过不能替代后一层。发布要求见 [切换部署说明](../../DEPLOYMENT.md#统一媒体-v1-切换)，小红书证据见 [传输对照](../../research/xhs-4k-transport-comparison-2026-10-30.md)。
+验收分四层记录：设计合成夹具（`docs/schema/unified-v1/examples/*.json`）、Go 适配器离线黄金夹具单测、L2 真实无头 Chrome 黄金任务（`make golden-tasks`）以及 L4 发布后生产冒烟与巡检（`scripts/prod-smoke/`）。前一层通过不能替代后一层。发布要求见 [切换部署说明](../../DEPLOYMENT.md#统一媒体-v1-切换)，历史 PHP 验收与小红书早期传输对照归档见 [统一媒体验收记录](../../UNIFIED-MEDIA-ACCEPTANCE.md) 与 [传输对照](../../research/xhs-4k-transport-comparison-2026-10-30.md)。
