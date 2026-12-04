@@ -2317,6 +2317,7 @@ test("PR 1 Web <-> Extension external bridge security: strict origin gate, zero 
         capabilities: [
           "dash_mux",
           "direct_download",
+          "hls_download",
           "youtube_parse",
           "youtube_mux",
           "tiktok_parse",

@@ -63,20 +63,43 @@ export function shouldAutoUpgradeDefaultVariant(
     variant: Variant;
     downloadable?: boolean;
     extensionMux?: boolean;
+    extensionHls?: boolean;
     clientSplitMux?: boolean;
   } | null,
   bestOption: {
     variant: Variant;
     downloadable: boolean;
     extensionMux?: boolean;
+    extensionHls?: boolean;
     clientSplitMux?: boolean;
   } | null,
 ): boolean {
-  if (!defaultOption || !bestOption || !bestOption.downloadable) return false;
+  if (!bestOption || !bestOption.downloadable) return false;
+  if (!defaultOption) {
+    // Allow auto-selecting an unlocked extension adaptive HLS variant when the
+    // server omitted `item.default` (`default_unavailable_reason: "processing_required"`,
+    // e.g. Pinterest pure-HLS posts), achieving one-click parity with SidePanel.
+    return Boolean(bestOption.extensionHls);
+  }
   if (bestOption.variant.id === defaultOption.variant.id) return false;
 
   if (bestOption.extensionMux && !defaultOption.extensionMux) {
     return true;
+  }
+  if (bestOption.extensionHls && !defaultOption.extensionHls) {
+    if (defaultOption.downloadable === false) {
+      return true;
+    }
+    const defaultRes = resolveVariantResolution(defaultOption.variant);
+    const bestRes = resolveVariantResolution(bestOption.variant);
+    if (
+      bestRes.resolutionTier > defaultRes.resolutionTier ||
+      (bestRes.resolutionTier === defaultRes.resolutionTier &&
+        bestRes.fps > defaultRes.fps)
+    ) {
+      return true;
+    }
+    return false;
   }
   if (bestOption.clientSplitMux && !defaultOption.clientSplitMux) {
     const defaultRes = resolveVariantResolution(defaultOption.variant);

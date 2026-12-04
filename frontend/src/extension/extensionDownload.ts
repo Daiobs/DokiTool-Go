@@ -1499,23 +1499,23 @@ export function createOffscreenDownloadExecutor(
       throw new ExtensionDownloadError("缺少 HLS 清单地址");
     }
 
-    const runAdaptive = async (): Promise<void> => {
+    const runAdaptive = async (adaptiveSpec: OffscreenDownloadSpec): Promise<void> => {
       await executeAdaptiveHlsMux({
         taskId,
-        spec,
+        spec: adaptiveSpec,
         signal,
         fetchFn,
         opfsStorage,
         openOpfsSink,
         reportProgress: createProgressReporter(taskId, "downloading"),
         handoffSinkAndWaitRelease,
-        allowedOrigins: getAllowedOriginsForSpec(spec),
+        allowedOrigins: getAllowedOriginsForSpec(adaptiveSpec),
         mediabunnyMod: options.mediabunnyImpl,
         stallTimeoutMs,
         onEnterTask: () => {
           activeDynamicAllowedOriginsByTask.set(
             taskId,
-            getAllowedOriginsForSpec(spec),
+            getAllowedOriginsForSpec(adaptiveSpec),
           );
         },
         onExitTask: () => {
@@ -1526,7 +1526,7 @@ export function createOffscreenDownloadExecutor(
     };
 
     if (spec.hlsOptions?.mode === "adaptive") {
-      await runAdaptive();
+      await runAdaptive(spec);
       return;
     }
 
@@ -1543,7 +1543,21 @@ export function createOffscreenDownloadExecutor(
           err instanceof ExtensionDownloadError &&
           err.code === "ESCALATE_ADAPTIVE_HLS"
         ) {
-          await runAdaptive();
+          const audioOnly = spec.hlsOptions?.qualityPreference === "audio";
+          const targetExt = audioOnly ? ".m4a" : ".mp4";
+          const normalizedFilename = /\.ts$/i.test(spec.filename)
+            ? spec.filename.replace(/\.ts$/i, targetExt)
+            : spec.filename;
+          const escalatedSpec: OffscreenDownloadSpec = {
+            ...spec,
+            filename: normalizedFilename,
+            mimeType: audioOnly ? "audio/mp4" : "video/mp4",
+            hlsOptions: {
+              ...(spec.hlsOptions || {}),
+              mode: "adaptive",
+            },
+          };
+          await runAdaptive(escalatedSpec);
           return;
         }
         if (
@@ -1999,8 +2013,11 @@ export function createOffscreenDownloadExecutor(
         case "batch_zip":
           await executeBatchZip(taskId, spec, signal);
           break;
-        default:
+        default: {
+          const _exhaustive: never = spec.kind;
+          void _exhaustive;
           throw new ExtensionDownloadError("未知的下载任务类型");
+        }
       }
     } catch (err) {
       const cancelled = isAbortLikeError(err, signal);

@@ -349,6 +349,13 @@ test("extension capability SSOT constant is shared identically between capabilit
   assert.strictEqual(WEB_BRIDGE_CAPABILITIES, KNOWN_EXTENSION_CAPABILITIES);
   assert.deepEqual(
     [...KNOWN_EXTENSION_CAPABILITIES],
-    ["dash_mux", "direct_download", "youtube_parse", "youtube_mux", "tiktok_parse"],
+    [
+      "dash_mux",
+      "direct_download",
+      "hls_download",
+      "youtube_parse",
+      "youtube_mux",
+      "tiktok_parse",
+    ],
   );
 });

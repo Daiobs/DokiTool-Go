@@ -1,4 +1,23 @@
 import extensionReleaseMeta from "./extensionReleaseMeta.json";
+import type { KnownExtensionCapability } from "./extensionBridgeContract";
+
+export {
+  BRIDGED_WEB_ENQUEUE_KINDS,
+  EXTENSION_DOWNLOAD_CAPABILITIES,
+  EXTENSION_PARSE_CAPABILITIES,
+  KNOWN_EXTENSION_CAPABILITIES,
+  OFFSCREEN_DOWNLOAD_KINDS,
+  OFFSCREEN_KIND_BRIDGE_MATRIX,
+  WEB_ENQUEUE_KIND_TO_CAPABILITY,
+  deriveAdvertisedBridgeCapabilities,
+  type BridgedWebEnqueueKind,
+  type ExtensionDownloadCapability,
+  type ExtensionExecutionChannel,
+  type ExtensionParseCapability,
+  type KnownExtensionCapability,
+  type OffscreenBridgePolicy,
+  type OffscreenDownloadKind,
+} from "./extensionBridgeContract";
 
 /**
  * Lightweight extension release metadata & SemVer comparison utilities.
@@ -40,17 +59,6 @@ export interface ParsedExtensionVersionPayload {
 
 export const MIN_EXTENSION_YOUTUBE_VERSION = "0.1.0" as const;
 export const MIN_EXTENSION_TIKTOK_VERSION = "0.1.0" as const;
-
-export const KNOWN_EXTENSION_CAPABILITIES = [
-  "dash_mux",
-  "direct_download",
-  "youtube_parse",
-  "youtube_mux",
-  "tiktok_parse",
-] as const;
-
-export type KnownExtensionCapability =
-  (typeof KNOWN_EXTENSION_CAPABILITIES)[number];
 
 export interface ClientCapabilityEnvironment {
   extensionConnected: boolean;

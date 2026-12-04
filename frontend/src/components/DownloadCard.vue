@@ -408,7 +408,13 @@ onBeforeUnmount(stopCollapseTimer)
 
           <details :open="isActive(item)" class="download-details">
             <summary :hidden="isActive(item)" class="mt-1 text-xs text-slate-500 dark:text-slate-400 cursor-pointer">{{ isEn ? 'View details' : '查看详情' }}</summary>
-            <div v-if="item.status === 'completed'" class="text-xs text-slate-500 mt-2">{{ isEn ? 'Transfer complete; please confirm the saved file in your browser.' : '传输完成，请在浏览器确认保存。' }}</div>
+            <div v-if="item.status === 'completed'" class="text-xs text-slate-500 mt-2">
+              {{
+                item.savePath === 'extension'
+                  ? (isEn ? 'Saved via Chrome extension to your default downloads folder.' : '已通过 Chrome 扩展保存至浏览器默认下载目录。')
+                  : (isEn ? 'Transfer complete; please confirm the saved file in your browser.' : '传输完成，请在浏览器确认保存。')
+              }}
+            </div>
             <div v-if="item.elapsed !== undefined && item.status !== 'handed-off'" class="text-xs text-slate-500 mt-2"
               :title="isEn ? 'Total time includes preparation and queueing; average speed measures delivered data, not disk write completion or bandwidth tests' : '总用时包含准备与排队；传输均速统计交付的数据，不代表文件已保存到磁盘，也不是宽带测速'">
               {{ isEn ? 'Total time' : '总用时' }} {{ formatElapsed(item.elapsed) }}

@@ -11,6 +11,7 @@ import {
   buildCanonicalVariantDescriptor,
   extractWhitelistedMuxVariants,
   isAudioOnlyVariant,
+  resolveWhitelistedExtensionHlsRoutes,
   resolveWhitelistedExtensionMuxSpec,
   resolveWhitelistedExtensionSplitMuxSpec,
   sortVariantsCanonical,
@@ -34,12 +35,14 @@ export function buildAllQualityOptions(
   context: { apiOrigin: string },
   options?: {
     allowExtensionDashMux?: boolean;
+    allowExtensionHls?: boolean;
     muxPairsByVariantId?: ReadonlyMap<string, unknown>;
     attachments?: ReadonlyArray<Attachment>;
   },
 ) {
   if (!readyItem(currentItem)) return [];
   const allowExtensionDashMux = Boolean(options?.allowExtensionDashMux);
+  const allowExtensionHls = Boolean(options?.allowExtensionHls);
   const muxPairs = options?.muxPairsByVariantId;
   const itemAttachments = options?.attachments ?? [];
   const rawOptions = currentItem.variants.map((variant: any) => {
@@ -60,13 +63,33 @@ export function buildAllQualityOptions(
           variant.delivery.sources.find((src: any) => sourceAvailable(src)) ||
           variant.delivery.sources[0]
         : null;
+    const hlsScope =
+      readyVariant(variant) && variant.delivery.kind === "hls"
+        ? variant.delivery.scope === "single"
+          ? "single"
+          : "adaptive"
+        : undefined;
+    const whitelistedHlsRoutes =
+      hlsScope !== undefined
+        ? resolveWhitelistedExtensionHlsRoutes(variant, context)
+        : null;
+    const whitelistedHls = Boolean(
+      whitelistedHlsRoutes && whitelistedHlsRoutes.length > 0,
+    );
+    const extensionHls = Boolean(allowExtensionHls && whitelistedHls);
+    const lockedAdaptiveHls = Boolean(
+      hlsScope === "adaptive" && whitelistedHls && !allowExtensionHls,
+    );
     const downloadTarget = getDownloadTarget(
       currentItem,
       {
         variant_id: variant.id,
         ...(source?.id ? { source_id: source.id } : {}),
       },
-      context,
+      {
+        ...context,
+        allowAdaptiveHls: extensionHls,
+      },
     );
     const clientSplitMux = Boolean(variant?.id && muxPairs?.has(variant.id));
     const rawDashMux = readyVariant(variant)
@@ -90,15 +113,17 @@ export function buildAllQualityOptions(
         : null;
     const dashMux = rawDashMux ?? splitDashMux;
     const extensionMux = Boolean(allowExtensionDashMux && dashMux);
-    const isActive = extensionMux
-      ? active
-      : active &&
-        currentTarget?.kind === downloadTarget.kind &&
-        (downloadTarget.kind !== "file" ||
-          currentTarget.url === downloadTarget.url);
+    const isActive =
+      extensionMux || extensionHls
+        ? active
+        : active &&
+          currentTarget?.kind === downloadTarget.kind &&
+          (downloadTarget.kind !== "file" ||
+            currentTarget.url === downloadTarget.url);
     const downloadable =
       ["file", "hls", "segments", "pair"].includes(downloadTarget.kind) ||
-      extensionMux;
+      extensionMux ||
+      extensionHls;
     let streamCopyUrl = "";
     if (
       !downloadable &&
@@ -128,6 +153,10 @@ export function buildAllQualityOptions(
       downloadTarget,
       dashMux,
       extensionMux,
+      extensionHls,
+      whitelistedHls,
+      ...(hlsScope ? { hlsScope } : {}),
+      lockedAdaptiveHls,
       clientSplitMux,
       downloadable,
       ...(streamCopyUrl ? { streamCopyUrl } : {}),
@@ -144,18 +173,10 @@ export function buildAllQualityOptions(
     );
     const meta =
       option.variant?.state !== "deferred" ? option.variant?.metadata : undefined;
-    const isAudioOnly = Boolean(
-      meta &&
-        ((typeof meta.mime_type === "string" &&
-          meta.mime_type.toLowerCase().startsWith("audio/")) ||
-          (meta.has_audio === true &&
-            !meta.video_codec &&
-            !meta.width &&
-            !meta.height)),
-    );
+    const isAudioOnly = isAudioOnlyVariant(option.variant);
     const effectiveHasAudio = isAudioOnly
       ? true
-      : hasActiveMuxPair
+      : hasActiveMuxPair || option.extensionHls
         ? true
         : meta?.has_audio !== false;
     return buildCanonicalVariantDescriptor({
@@ -266,7 +287,6 @@ export function formatYouTubeMuxOptionSize(
 export function formatHeaderReadyStatus(
   version: string | null | undefined,
   locale?: string,
-  _provider?: "extension",
 ): string {
   const ver = version ? `v${version}` : "";
   if (locale === "en") {
@@ -282,7 +302,6 @@ export function formatHeaderReadyStatus(
 export function formatHeaderReadyTitle(
   version: string | null | undefined,
   locale?: string,
-  _provider?: "extension",
 ): string {
   const ver = version ? ` (v${version})` : "";
   return locale === "en"

@@ -1,3 +1,7 @@
+import {
+  deriveAdvertisedBridgeCapabilities,
+  type BridgedWebEnqueueKind,
+} from "../../core/extensionRelease";
 import type { UnifiedMedia } from "../../types/media";
 import {
   buildSafeDownloadPath,
@@ -6,7 +10,6 @@ import {
 import { PROD_API_ORIGIN, isWhitelistedMediaUrl } from "../hostWhitelist";
 import {
   DOKITOOL_EXTENSION_ID,
-  WEB_BRIDGE_CAPABILITIES,
   WEB_EXT_EXPOSED_ERROR_CODES,
   errRpc,
   isWebToExtensionRequest,
@@ -15,6 +18,8 @@ import {
   type ExtensionDownloadTask,
   type ExtensionRpcResponse,
   type OffscreenDownloadSpec,
+  type OffscreenHlsOptions,
+  type QualityPreference,
   type WebExtTaskErrorCode,
   type WebExtTaskPhase,
   type WebToExtensionRequest,
@@ -58,6 +63,20 @@ const ALLOWED_WEB_BRIDGE_EXTENSIONS = new Set([
 ]);
 
 const ALLOWED_YOUTUBE_DIRECT_EXTENSIONS = new Set(["mp4", "m4a", "webm"]);
+const ALLOWED_HLS_SINGLE_EXTENSIONS = new Set(["mp4", "m4a", "ts"]);
+const ALLOWED_HLS_QUALITY_PREFERENCES = new Set<QualityPreference>([
+  "best",
+  "1080p",
+  "audio",
+]);
+const ALLOWED_HLS_MIME_TYPES = new Set([
+  "video/mp4",
+  "audio/mp4",
+  "video/mp2t",
+]);
+const MAX_HLS_PREFERRED_HEIGHT = 8640;
+const MAX_HLS_PREFERRED_BITRATE = 200_000_000;
+const SAFE_HLS_REPRESENTATION_ID_RE = /^[A-Za-z0-9._:@/+=-]{1,128}$/;
 
 export const WEB_EXT_PING_SETTINGS_TIMEOUT_MS = 200;
 
@@ -390,6 +409,418 @@ function inferYouTubeDirectMime(filename: string, safeMimeType?: string): string
   return "video/mp4";
 }
 
+function parseOptionalBoundedHlsInt(
+  raw: unknown,
+  maxValue: number,
+  fieldLabel: string,
+): { ok: true; value?: number } | { ok: false; error: string; code: string } {
+  if (raw === undefined) return { ok: true };
+  if (
+    typeof raw !== "number" ||
+    !Number.isSafeInteger(raw) ||
+    raw < 1 ||
+    raw > maxValue
+  ) {
+    return {
+      ok: false,
+      error: `${fieldLabel}参数无效`,
+      code: "INVALID_PAYLOAD",
+    };
+  }
+  return { ok: true, value: raw };
+}
+
+function parseOptionalHlsRepresentationId(
+  raw: unknown,
+  fieldLabel: string,
+): { ok: true; value?: string } | { ok: false; error: string; code: string } {
+  if (raw === undefined) return { ok: true };
+  if (typeof raw !== "string") {
+    return {
+      ok: false,
+      error: `${fieldLabel}参数无效`,
+      code: "INVALID_PAYLOAD",
+    };
+  }
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.includes("://") ||
+    !SAFE_HLS_REPRESENTATION_ID_RE.test(trimmed)
+  ) {
+    return {
+      ok: false,
+      error: `${fieldLabel}格式无效`,
+      code: "INVALID_PAYLOAD",
+    };
+  }
+  return { ok: true, value: trimmed };
+}
+
+function validateWebBridgeHlsOptions(
+  rawHls: unknown,
+): { ok: true; hlsOptions: OffscreenHlsOptions } | { ok: false; error: string; code: string } {
+  if (!rawHls || typeof rawHls !== "object" || Array.isArray(rawHls)) {
+    return {
+      ok: false,
+      error: "缺少 HLS 封装参数",
+      code: "INVALID_PAYLOAD",
+    };
+  }
+  const hlsRec = rawHls as Record<string, unknown>;
+  const mode = hlsRec.mode;
+  if (mode !== "adaptive" && mode !== "single") {
+    return {
+      ok: false,
+      error: "HLS 模式仅支持 adaptive 或 single",
+      code: "INVALID_PAYLOAD",
+    };
+  }
+  let qualityPreference: QualityPreference | undefined;
+  if (hlsRec.qualityPreference !== undefined) {
+    if (
+      typeof hlsRec.qualityPreference !== "string" ||
+      !ALLOWED_HLS_QUALITY_PREFERENCES.has(
+        hlsRec.qualityPreference as QualityPreference,
+      )
+    ) {
+      return {
+        ok: false,
+        error: "HLS 画质偏好参数无效",
+        code: "INVALID_PAYLOAD",
+      };
+    }
+    qualityPreference = hlsRec.qualityPreference as QualityPreference;
+  }
+  const heightCheck = parseOptionalBoundedHlsInt(
+    hlsRec.preferredHeight,
+    MAX_HLS_PREFERRED_HEIGHT,
+    "HLS 目标高度",
+  );
+  if (!heightCheck.ok) return heightCheck;
+  const bitrateCheck = parseOptionalBoundedHlsInt(
+    hlsRec.preferredBitrate,
+    MAX_HLS_PREFERRED_BITRATE,
+    "HLS 目标码率",
+  );
+  if (!bitrateCheck.ok) return bitrateCheck;
+  const videoRepCheck = parseOptionalHlsRepresentationId(
+    hlsRec.videoRepresentationId,
+    "HLS 视频轨道 ID",
+  );
+  if (!videoRepCheck.ok) return videoRepCheck;
+  const audioRepCheck = parseOptionalHlsRepresentationId(
+    hlsRec.audioRepresentationId,
+    "HLS 音频轨道 ID",
+  );
+  if (!audioRepCheck.ok) return audioRepCheck;
+
+  return {
+    ok: true,
+    hlsOptions: {
+      mode,
+      ...(qualityPreference ? { qualityPreference } : {}),
+      ...(heightCheck.value !== undefined
+        ? { preferredHeight: heightCheck.value }
+        : {}),
+      ...(bitrateCheck.value !== undefined
+        ? { preferredBitrate: bitrateCheck.value }
+        : {}),
+      ...(videoRepCheck.value
+        ? { videoRepresentationId: videoRepCheck.value }
+        : {}),
+      ...(audioRepCheck.value
+        ? { audioRepresentationId: audioRepCheck.value }
+        : {}),
+    },
+  };
+}
+
+function inferHlsSingleMime(filename: string, safeMimeType?: string): string {
+  if (safeMimeType && ALLOWED_HLS_MIME_TYPES.has(safeMimeType)) {
+    return safeMimeType;
+  }
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".m4a")) return "audio/mp4";
+  if (lower.endsWith(".ts")) return "video/mp2t";
+  return "video/mp4";
+}
+
+interface WebBridgeEnqueueBuildContext {
+  senderCheck: ExternalWebSenderCheckResult;
+  apiOrigin: string;
+  webBridgeExtraOrigins?: string[];
+  subfolderPrefix: string;
+  safeMimeType?: string;
+}
+
+type WebBridgeEnqueueBuildResult =
+  | { ok: true; spec: OffscreenDownloadSpec }
+  | { ok: false; error: string; code: string };
+
+type WebBridgeEnqueueHandlerMap = Readonly<
+  Record<
+    BridgedWebEnqueueKind,
+    (
+      rec: Record<string, unknown>,
+      ctx: WebBridgeEnqueueBuildContext,
+    ) => WebBridgeEnqueueBuildResult
+  >
+>;
+
+/**
+ * Compile-time exhaustive external bridge enqueue handlers keyed by
+ * `BridgedWebEnqueueKind`. Adding any new bridged kind in
+ * `OFFSCREEN_KIND_BRIDGE_MATRIX` requires implementing and validating its
+ * handler here, and `WEB_EXT_PING` derives advertised capabilities directly
+ * from the registered keys of this map.
+ */
+const WEB_BRIDGE_ENQUEUE_HANDLERS: WebBridgeEnqueueHandlerMap = {
+  dash_mux(rec, ctx) {
+    const dashMuxRaw = rec.dashMux as Record<string, unknown> | undefined;
+    if (!dashMuxRaw || typeof dashMuxRaw !== "object") {
+      return { ok: false, error: "缺少 DASH 合流轨参数", code: "INVALID_PAYLOAD" };
+    }
+    const outputContainer =
+      dashMuxRaw.outputContainer === undefined
+        ? "mp4"
+        : dashMuxRaw.outputContainer;
+    if (outputContainer !== "mp4") {
+      return { ok: false, error: "仅支持 MP4 无损合流输出", code: "INVALID_PAYLOAD" };
+    }
+    const vRoutesCheck = validateWebBridgeRoutes(
+      dashMuxRaw.videoRoutes,
+      "视频轨线路",
+      ctx.webBridgeExtraOrigins,
+    );
+    if (!vRoutesCheck.ok) return vRoutesCheck;
+    const aRoutesCheck = validateWebBridgeRoutes(
+      dashMuxRaw.audioRoutes,
+      "音频轨线路",
+      ctx.webBridgeExtraOrigins,
+    );
+    if (!aRoutesCheck.ok) return aRoutesCheck;
+    const videoSize = parseOptionalPositiveSafeInt(dashMuxRaw.videoSize);
+    const audioSize = parseOptionalPositiveSafeInt(dashMuxRaw.audioSize);
+    const estimatedVideoSize = parseOptionalPositiveSafeInt(
+      dashMuxRaw.estimatedVideoSize,
+    );
+    const estimatedAudioSize = parseOptionalPositiveSafeInt(
+      dashMuxRaw.estimatedAudioSize,
+    );
+    const declaredTotal =
+      parseOptionalPositiveSafeInt(rec.sizeBytes) ??
+      (videoSize && audioSize ? videoSize + audioSize : undefined);
+    const safeFilename = sanitizeWebBridgeFilename(
+      rec.filename,
+      "mp4",
+      ctx.subfolderPrefix,
+      "mp4",
+    );
+    return {
+      ok: true,
+      spec: {
+        kind: "dash_mux",
+        apiOrigin: ctx.apiOrigin,
+        routes: vRoutesCheck.routes,
+        filename: safeFilename,
+        mimeType: "video/mp4",
+        isolateExtraAllowedOrigins: true,
+        ...(declaredTotal ? { sizeBytes: declaredTotal } : {}),
+        ...(ctx.webBridgeExtraOrigins
+          ? { extraAllowedOrigins: ctx.webBridgeExtraOrigins }
+          : {}),
+        dashMux: {
+          videoRoutes: vRoutesCheck.routes,
+          audioRoutes: aRoutesCheck.routes,
+          ...(videoSize ? { videoSize } : {}),
+          ...(audioSize ? { audioSize } : {}),
+          ...(estimatedVideoSize ? { estimatedVideoSize } : {}),
+          ...(estimatedAudioSize ? { estimatedAudioSize } : {}),
+          outputContainer: "mp4",
+        },
+      },
+    };
+  },
+
+  youtube_mux(rec, ctx) {
+    const ytMuxRaw = rec.youtubeMux as Record<string, unknown> | undefined;
+    if (!ytMuxRaw || typeof ytMuxRaw !== "object") {
+      return { ok: false, error: "缺少 YouTube 合流轨参数", code: "INVALID_PAYLOAD" };
+    }
+    const outputContainer = ytMuxRaw.outputContainer;
+    if (outputContainer !== "mp4" && outputContainer !== "webm") {
+      return {
+        ok: false,
+        error: "YouTube 合流仅支持 MP4 或 WebM 输出格式",
+        code: "INVALID_PAYLOAD",
+      };
+    }
+    const vCheck = validateYouTubeMediaUrl(
+      ytMuxRaw.videoUrl,
+      "YouTube 视频轨链接",
+      ctx.senderCheck,
+      ctx.webBridgeExtraOrigins,
+    );
+    if (!vCheck.ok) return vCheck;
+    const aCheck = validateYouTubeMediaUrl(
+      ytMuxRaw.audioUrl,
+      "YouTube 音频轨链接",
+      ctx.senderCheck,
+      ctx.webBridgeExtraOrigins,
+    );
+    if (!aCheck.ok) return aCheck;
+    const videoSize = parseOptionalPositiveSafeInt(ytMuxRaw.videoSize);
+    const audioSize = parseOptionalPositiveSafeInt(ytMuxRaw.audioSize);
+    const declaredTotal =
+      parseOptionalPositiveSafeInt(rec.sizeBytes) ??
+      (videoSize && audioSize ? videoSize + audioSize : undefined);
+    const safeFilename = sanitizeWebBridgeFilename(
+      rec.filename,
+      outputContainer,
+      ctx.subfolderPrefix,
+      outputContainer,
+    );
+    return {
+      ok: true,
+      spec: {
+        kind: "youtube_mux",
+        apiOrigin: ctx.apiOrigin,
+        routes: [vCheck.url],
+        filename: safeFilename,
+        mimeType: outputContainer === "webm" ? "video/webm" : "video/mp4",
+        isolateExtraAllowedOrigins: true,
+        ...(declaredTotal ? { sizeBytes: declaredTotal } : {}),
+        ...(ctx.webBridgeExtraOrigins
+          ? { extraAllowedOrigins: ctx.webBridgeExtraOrigins }
+          : {}),
+        youtubeMux: {
+          videoUrl: vCheck.url,
+          audioUrl: aCheck.url,
+          ...(videoSize ? { videoSize } : {}),
+          ...(audioSize ? { audioSize } : {}),
+          outputContainer,
+        },
+      },
+    };
+  },
+
+  youtube_direct(rec, ctx) {
+    const urlCheck = validateYouTubeMediaUrl(
+      rec.url,
+      "YouTube 下载链接",
+      ctx.senderCheck,
+      ctx.webBridgeExtraOrigins,
+    );
+    if (!urlCheck.ok) return urlCheck;
+    const sizeBytes = parseOptionalPositiveSafeInt(rec.sizeBytes);
+    const defaultExt = inferYouTubeDirectDefaultExt(ctx.safeMimeType);
+    const safeFilename = sanitizeWebBridgeFilename(
+      rec.filename,
+      defaultExt,
+      ctx.subfolderPrefix,
+      undefined,
+      ALLOWED_YOUTUBE_DIRECT_EXTENSIONS,
+    );
+    return {
+      ok: true,
+      spec: {
+        kind: "youtube_direct",
+        apiOrigin: ctx.apiOrigin,
+        routes: [urlCheck.url],
+        filename: safeFilename,
+        mimeType: inferYouTubeDirectMime(safeFilename, ctx.safeMimeType),
+        isolateExtraAllowedOrigins: true,
+        ...(sizeBytes ? { sizeBytes } : {}),
+        ...(ctx.webBridgeExtraOrigins
+          ? { extraAllowedOrigins: ctx.webBridgeExtraOrigins }
+          : {}),
+      },
+    };
+  },
+
+  direct_download(rec, ctx) {
+    const routesCheck = validateWebBridgeRoutes(
+      rec.routes,
+      "下载线路",
+      ctx.webBridgeExtraOrigins,
+    );
+    if (!routesCheck.ok) return routesCheck;
+    const sizeBytes = parseOptionalPositiveSafeInt(rec.sizeBytes);
+    const safeFilename = sanitizeWebBridgeFilename(
+      rec.filename,
+      "mp4",
+      ctx.subfolderPrefix,
+    );
+    return {
+      ok: true,
+      spec: {
+        kind: "direct_file",
+        apiOrigin: ctx.apiOrigin,
+        routes: routesCheck.routes,
+        filename: safeFilename,
+        isolateExtraAllowedOrigins: true,
+        ...(ctx.safeMimeType ? { mimeType: ctx.safeMimeType } : {}),
+        ...(sizeBytes ? { sizeBytes } : {}),
+        ...(ctx.webBridgeExtraOrigins
+          ? { extraAllowedOrigins: ctx.webBridgeExtraOrigins }
+          : {}),
+      },
+    };
+  },
+
+  hls_download(rec, ctx) {
+    const routesCheck = validateWebBridgeRoutes(
+      rec.routes,
+      "HLS 清单线路",
+      ctx.webBridgeExtraOrigins,
+    );
+    if (!routesCheck.ok) return routesCheck;
+    const hlsCheck = validateWebBridgeHlsOptions(rec.hls);
+    if (!hlsCheck.ok) return hlsCheck;
+    const sizeBytes = parseOptionalPositiveSafeInt(rec.sizeBytes);
+    const { hlsOptions } = hlsCheck;
+    const isAdaptive = hlsOptions.mode === "adaptive";
+    const adaptiveExt =
+      hlsOptions.qualityPreference === "audio" ? "m4a" : "mp4";
+    const safeFilename = isAdaptive
+      ? sanitizeWebBridgeFilename(
+          rec.filename,
+          adaptiveExt,
+          ctx.subfolderPrefix,
+          adaptiveExt,
+        )
+      : sanitizeWebBridgeFilename(
+          rec.filename,
+          "mp4",
+          ctx.subfolderPrefix,
+          undefined,
+          ALLOWED_HLS_SINGLE_EXTENSIONS,
+        );
+    const mimeType = isAdaptive
+      ? adaptiveExt === "m4a"
+        ? "audio/mp4"
+        : "video/mp4"
+      : inferHlsSingleMime(safeFilename, ctx.safeMimeType);
+    return {
+      ok: true,
+      spec: {
+        kind: "hls",
+        apiOrigin: ctx.apiOrigin,
+        routes: routesCheck.routes,
+        filename: safeFilename,
+        mimeType,
+        isolateExtraAllowedOrigins: true,
+        ...(sizeBytes ? { sizeBytes } : {}),
+        ...(ctx.webBridgeExtraOrigins
+          ? { extraAllowedOrigins: ctx.webBridgeExtraOrigins }
+          : {}),
+        hlsOptions,
+      },
+    };
+  },
+};
+
 export interface WebExternalBridgeDeps {
   chromeApi: ChromeBackgroundApi;
   storage: ExtensionStorageController;
@@ -499,10 +930,17 @@ export function createWebExternalBridge(
     switch (req.type) {
       case "WEB_EXT_PING": {
         const useSaveFilePicker = await readSaveFilePickerPrefBounded(storage);
+        const advertisedCapabilities = deriveAdvertisedBridgeCapabilities({
+          registeredEnqueueKinds: Object.keys(
+            WEB_BRIDGE_ENQUEUE_HANDLERS,
+          ) as BridgedWebEnqueueKind[],
+          hasYouTubeParse: typeof parseYouTubeViaOffscreen === "function",
+          hasTikTokParse: typeof parseTikTokViaOffscreen === "function",
+        });
         return okRpc({
           version: manifestVersion,
           extensionId: chromeApi.runtime.id || DOKITOOL_EXTENSION_ID,
-          capabilities: [...WEB_BRIDGE_CAPABILITIES],
+          capabilities: advertisedCapabilities,
           useSaveFilePicker,
         });
       }
@@ -561,12 +999,12 @@ export function createWebExternalBridge(
         }
         const rec = payload as Record<string, unknown>;
         const kind = rec.kind;
-        if (
-          kind !== "dash_mux" &&
-          kind !== "direct_download" &&
-          kind !== "youtube_mux" &&
-          kind !== "youtube_direct"
-        ) {
+        const handler =
+          typeof kind === "string" &&
+          Object.hasOwn(WEB_BRIDGE_ENQUEUE_HANDLERS, kind)
+            ? WEB_BRIDGE_ENQUEUE_HANDLERS[kind as BridgedWebEnqueueKind]
+            : undefined;
+        if (!handler) {
           return errRpc("不支持的外部下载任务类型", { code: "INVALID_PAYLOAD" });
         }
         const platform =
@@ -594,191 +1032,17 @@ export function createWebExternalBridge(
             ? rec.mimeType.trim().toLowerCase()
             : undefined;
 
-        let spec: OffscreenDownloadSpec;
-        if (kind === "dash_mux") {
-          const dashMuxRaw = rec.dashMux as Record<string, unknown> | undefined;
-          if (!dashMuxRaw || typeof dashMuxRaw !== "object") {
-            return errRpc("缺少 DASH 合流轨参数", { code: "INVALID_PAYLOAD" });
-          }
-          const outputContainer =
-            dashMuxRaw.outputContainer === undefined
-              ? "mp4"
-              : dashMuxRaw.outputContainer;
-          if (outputContainer !== "mp4") {
-            return errRpc("仅支持 MP4 无损合流输出", { code: "INVALID_PAYLOAD" });
-          }
-          const vRoutesCheck = validateWebBridgeRoutes(
-            dashMuxRaw.videoRoutes,
-            "视频轨线路",
-            webBridgeExtraOrigins,
-          );
-          if (!vRoutesCheck.ok) {
-            return errRpc(vRoutesCheck.error, { code: vRoutesCheck.code });
-          }
-          const aRoutesCheck = validateWebBridgeRoutes(
-            dashMuxRaw.audioRoutes,
-            "音频轨线路",
-            webBridgeExtraOrigins,
-          );
-          if (!aRoutesCheck.ok) {
-            return errRpc(aRoutesCheck.error, { code: aRoutesCheck.code });
-          }
-          const videoSize = parseOptionalPositiveSafeInt(dashMuxRaw.videoSize);
-          const audioSize = parseOptionalPositiveSafeInt(dashMuxRaw.audioSize);
-          const estimatedVideoSize = parseOptionalPositiveSafeInt(
-            dashMuxRaw.estimatedVideoSize,
-          );
-          const estimatedAudioSize = parseOptionalPositiveSafeInt(
-            dashMuxRaw.estimatedAudioSize,
-          );
-          const declaredTotal =
-            parseOptionalPositiveSafeInt(rec.sizeBytes) ??
-            (videoSize && audioSize ? videoSize + audioSize : undefined);
-          const safeFilename = sanitizeWebBridgeFilename(
-            rec.filename,
-            "mp4",
-            settings.subfolderPrefix,
-            "mp4",
-          );
-          spec = {
-            kind: "dash_mux",
-            apiOrigin,
-            routes: vRoutesCheck.routes,
-            filename: safeFilename,
-            mimeType: "video/mp4",
-            isolateExtraAllowedOrigins: true,
-            ...(declaredTotal ? { sizeBytes: declaredTotal } : {}),
-            ...(webBridgeExtraOrigins
-              ? { extraAllowedOrigins: webBridgeExtraOrigins }
-              : {}),
-            dashMux: {
-              videoRoutes: vRoutesCheck.routes,
-              audioRoutes: aRoutesCheck.routes,
-              ...(videoSize ? { videoSize } : {}),
-              ...(audioSize ? { audioSize } : {}),
-              ...(estimatedVideoSize ? { estimatedVideoSize } : {}),
-              ...(estimatedAudioSize ? { estimatedAudioSize } : {}),
-              outputContainer: "mp4",
-            },
-          };
-        } else if (kind === "youtube_mux") {
-          const ytMuxRaw = rec.youtubeMux as Record<string, unknown> | undefined;
-          if (!ytMuxRaw || typeof ytMuxRaw !== "object") {
-            return errRpc("缺少 YouTube 合流轨参数", { code: "INVALID_PAYLOAD" });
-          }
-          const outputContainer = ytMuxRaw.outputContainer;
-          if (outputContainer !== "mp4" && outputContainer !== "webm") {
-            return errRpc("YouTube 合流仅支持 MP4 或 WebM 输出格式", {
-              code: "INVALID_PAYLOAD",
-            });
-          }
-          const vCheck = validateYouTubeMediaUrl(
-            ytMuxRaw.videoUrl,
-            "YouTube 视频轨链接",
-            senderCheck,
-            webBridgeExtraOrigins,
-          );
-          if (!vCheck.ok) {
-            return errRpc(vCheck.error, { code: vCheck.code });
-          }
-          const aCheck = validateYouTubeMediaUrl(
-            ytMuxRaw.audioUrl,
-            "YouTube 音频轨链接",
-            senderCheck,
-            webBridgeExtraOrigins,
-          );
-          if (!aCheck.ok) {
-            return errRpc(aCheck.error, { code: aCheck.code });
-          }
-          const videoSize = parseOptionalPositiveSafeInt(ytMuxRaw.videoSize);
-          const audioSize = parseOptionalPositiveSafeInt(ytMuxRaw.audioSize);
-          const declaredTotal =
-            parseOptionalPositiveSafeInt(rec.sizeBytes) ??
-            (videoSize && audioSize ? videoSize + audioSize : undefined);
-          const safeFilename = sanitizeWebBridgeFilename(
-            rec.filename,
-            outputContainer,
-            settings.subfolderPrefix,
-            outputContainer,
-          );
-          spec = {
-            kind: "youtube_mux",
-            apiOrigin,
-            routes: [vCheck.url],
-            filename: safeFilename,
-            mimeType: outputContainer === "webm" ? "video/webm" : "video/mp4",
-            isolateExtraAllowedOrigins: true,
-            ...(declaredTotal ? { sizeBytes: declaredTotal } : {}),
-            ...(webBridgeExtraOrigins
-              ? { extraAllowedOrigins: webBridgeExtraOrigins }
-              : {}),
-            youtubeMux: {
-              videoUrl: vCheck.url,
-              audioUrl: aCheck.url,
-              ...(videoSize ? { videoSize } : {}),
-              ...(audioSize ? { audioSize } : {}),
-              outputContainer,
-            },
-          };
-        } else if (kind === "youtube_direct") {
-          const urlCheck = validateYouTubeMediaUrl(
-            rec.url,
-            "YouTube 下载链接",
-            senderCheck,
-            webBridgeExtraOrigins,
-          );
-          if (!urlCheck.ok) {
-            return errRpc(urlCheck.error, { code: urlCheck.code });
-          }
-          const sizeBytes = parseOptionalPositiveSafeInt(rec.sizeBytes);
-          const defaultExt = inferYouTubeDirectDefaultExt(safeMimeType);
-          const safeFilename = sanitizeWebBridgeFilename(
-            rec.filename,
-            defaultExt,
-            settings.subfolderPrefix,
-            undefined,
-            ALLOWED_YOUTUBE_DIRECT_EXTENSIONS,
-          );
-          spec = {
-            kind: "youtube_direct",
-            apiOrigin,
-            routes: [urlCheck.url],
-            filename: safeFilename,
-            mimeType: inferYouTubeDirectMime(safeFilename, safeMimeType),
-            isolateExtraAllowedOrigins: true,
-            ...(sizeBytes ? { sizeBytes } : {}),
-            ...(webBridgeExtraOrigins
-              ? { extraAllowedOrigins: webBridgeExtraOrigins }
-              : {}),
-          };
-        } else {
-          const routesCheck = validateWebBridgeRoutes(
-            rec.routes,
-            "下载线路",
-            webBridgeExtraOrigins,
-          );
-          if (!routesCheck.ok) {
-            return errRpc(routesCheck.error, { code: routesCheck.code });
-          }
-          const sizeBytes = parseOptionalPositiveSafeInt(rec.sizeBytes);
-          const safeFilename = sanitizeWebBridgeFilename(
-            rec.filename,
-            "mp4",
-            settings.subfolderPrefix,
-          );
-          spec = {
-            kind: "direct_file",
-            apiOrigin,
-            routes: routesCheck.routes,
-            filename: safeFilename,
-            isolateExtraAllowedOrigins: true,
-            ...(safeMimeType ? { mimeType: safeMimeType } : {}),
-            ...(sizeBytes ? { sizeBytes } : {}),
-            ...(webBridgeExtraOrigins
-              ? { extraAllowedOrigins: webBridgeExtraOrigins }
-              : {}),
-          };
+        const built = handler(rec, {
+          senderCheck,
+          apiOrigin,
+          webBridgeExtraOrigins,
+          subfolderPrefix: settings.subfolderPrefix,
+          safeMimeType,
+        });
+        if (!built.ok) {
+          return errRpc(built.error, { code: built.code });
         }
+        const spec = built.spec;
 
         const enqueued = await enqueueDownloadItems([
           {

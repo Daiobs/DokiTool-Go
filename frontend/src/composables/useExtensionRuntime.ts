@@ -4,6 +4,7 @@ import {
   LATEST_EXTENSION_VERSION,
   parseExtensionVersionPayload,
   resolveEffectiveLatestExtensionVersion,
+  type KnownExtensionCapability,
 } from "../core/extensionRelease";
 import type { ExtensionBridgeState } from "../services/extensionBridge";
 
@@ -15,7 +16,7 @@ export interface WebExtensionRuntimeState {
   connected: boolean;
   version: string;
   extensionId: string;
-  capabilities: string[];
+  capabilities: KnownExtensionCapability[];
   useSaveFilePicker: boolean;
 }
 
@@ -27,6 +28,20 @@ export function createEmptyExtensionRuntimeState(): WebExtensionRuntimeState {
     capabilities: [],
     useSaveFilePicker: false,
   };
+}
+
+const sharedClientExtensionState = ref<WebExtensionRuntimeState>(
+  createEmptyExtensionRuntimeState(),
+);
+
+/**
+ * Client-only shared reactive snapshot kept in sync with the primary browser
+ * `useExtensionRuntime` instance (never populated during SSR or mocked unit tests).
+ */
+export function getSharedClientExtensionRuntimeState(): Readonly<
+  Ref<WebExtensionRuntimeState>
+> {
+  return sharedClientExtensionState;
 }
 
 export interface UseExtensionRuntimeOptions {
@@ -74,6 +89,21 @@ export function useExtensionRuntime(
   let versionAbortController: AbortController | null = null;
   let idleHandle: number | ReturnType<typeof setTimeout> | null = null;
   let idleUsesRic = false;
+  let unsubscribeBridgeState: (() => void) | null = null;
+
+  const isClientSingletonRuntime =
+    !options.pingImpl && typeof window !== "undefined";
+
+  const isSameState = (
+    a: WebExtensionRuntimeState,
+    b: WebExtensionRuntimeState,
+  ): boolean =>
+    a.connected === b.connected &&
+    a.version === b.version &&
+    a.extensionId === b.extensionId &&
+    a.useSaveFilePicker === b.useSaveFilePicker &&
+    a.capabilities.length === b.capabilities.length &&
+    a.capabilities.every((cap, idx) => cap === b.capabilities[idx]);
 
   const applyState = (next: Partial<WebExtensionRuntimeState> | null | undefined) => {
     const normalized: WebExtensionRuntimeState = {
@@ -81,11 +111,29 @@ export function useExtensionRuntime(
       version: typeof next?.version === "string" ? next.version : "",
       extensionId: typeof next?.extensionId === "string" ? next.extensionId : "",
       capabilities: Array.isArray(next?.capabilities)
-        ? [...next.capabilities]
+        ? ([...next.capabilities] as KnownExtensionCapability[])
         : [],
       useSaveFilePicker: Boolean(next?.connected && next?.useSaveFilePicker),
     };
+    if (isSameState(extensionState.value, normalized)) {
+      if (
+        isClientSingletonRuntime &&
+        !isSameState(sharedClientExtensionState.value, normalized)
+      ) {
+        sharedClientExtensionState.value = {
+          ...normalized,
+          capabilities: [...normalized.capabilities],
+        };
+      }
+      return extensionState.value;
+    }
     extensionState.value = normalized;
+    if (isClientSingletonRuntime) {
+      sharedClientExtensionState.value = {
+        ...normalized,
+        capabilities: [...normalized.capabilities],
+      };
+    }
     options.onStateChange?.(normalized);
     return normalized;
   };
@@ -96,13 +144,25 @@ export function useExtensionRuntime(
 
     probeInFlight = (async () => {
       try {
-        const state = options.pingImpl
-          ? await options.pingImpl()
-          : await import("../services/extensionBridge").then(
-              ({ pingInstalledExtension }) => pingInstalledExtension(),
-            );
+        if (options.pingImpl) {
+          const state = await options.pingImpl();
+          if (disposed) return extensionState.value;
+          return applyState(state);
+        }
+        const bridge = await import("../services/extensionBridge");
+        if (!disposed && !unsubscribeBridgeState) {
+          unsubscribeBridgeState = bridge.subscribeExtensionBridgeState(
+            (observed) => {
+              if (!disposed) applyState(observed);
+            },
+          );
+        }
+        await bridge.pingInstalledExtension();
         if (disposed) return extensionState.value;
-        return applyState(state);
+        // Reconcile against the sequence-ordered authoritative bridge snapshot
+        // so an out-of-order earlier ping can never overwrite a newer disconnect,
+        // reconnect, or extension upgrade notification.
+        return applyState(bridge.getLatestExtensionBridgeState());
       } catch {
         if (disposed) return extensionState.value;
         return applyState(createEmptyExtensionRuntimeState());
@@ -218,6 +278,8 @@ export function useExtensionRuntime(
 
   const dispose = () => {
     disposed = true;
+    unsubscribeBridgeState?.();
+    unsubscribeBridgeState = null;
     versionAbortController?.abort();
     versionAbortController = null;
     if (idleHandle !== null) {
