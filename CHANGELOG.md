@@ -4,6 +4,25 @@ All notable user-facing and operational changes to **DokiTool** are documented i
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) starting from the unified `v0.1.0` formal release baseline. Pre-`0.1.0` migration and engineering history is archived in [docs/HISTORY.md](docs/HISTORY.md).
 
+## [0.1.6] - 2026-12-04
+
+Unified `0.1.6` cross-surface adaptive HLS delegation, architecture health & legacy userscript retirement, empirical initial-load performance governance, and fail-closed public docs SSOT release across the Web SPA (`dokitool-web`, initial JS **`76.2 KB` gzip / `66.7 KB` Brotli**), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, zero permission-surface changes, zero Go backend production changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
+
+### Highlights
+- **Web + Connected Extension Adaptive HLS Delegation & Exhaustive Bridge Contract (`#139`)**:
+  - Unlocked Web + Connected Extension adaptive HLS (`hls_download`) lossless MP4 remuxing for whitelisted hosts (Pinterest `v1.pinimg.com`, X `video.twimg.com`) strictly gated by live extension handshake capabilities (`capabilities` containing `hls_download`) while degrading honestly with upgrade guidance when connected to older `v0.1.5` extensions or unwhitelisted Tier-2 CDNs.
+  - Established compile-time exhaustive bridge contracts (`frontend/src/core/extensionBridgeContract.ts`, `AssertTrue<IsExactEqual<...>>` in `protocol.ts`, and `WEB_BRIDGE_ENQUEUE_HANDLERS` in `webExternalBridge.ts`) verified by positive/negative `tsc` compilation tests, deriving advertised `WEB_EXT_PING` capabilities directly from active handlers.
+  - Hardened bridge handshake causal ordering in `extensionBridge.ts` & `useExtensionRuntime.ts` with separated `latestAuthoritativeSeq` and `latestLiveResponseSeq` watermarks (preventing stale Ping/RPC timeouts after newer live RPCs from falsely disconnecting the bridge without blocking in-flight capability commits).
+  - Extracted `frontend/src/composables/download/extensionBridgeRunner.ts` with fail-closed post-acknowledgement task reconciliation (`unconfirmedExtTasks`): reconnect auto-reattach/completed-adopt, confirmed cancel verification (`cancelled:false` status probe, cancel RPC failure/timeout fail-closed blocking), and optional-extension fallback guards preventing duplicate downloads.
+- **Architecture Health, Legacy Userscript Shell Retirement & Cross-Module Drift Fixes (`#140`)**:
+  - Retired the obsolete Tampermonkey/`GM_xmlhttpRequest` runtime compatibility layer from `youtubeHelperCore.js` and `youtubeExtensionBridge.ts` while preserving the native MV3 Offscreen engine intact.
+  - Broke the `uiTargetHelpers.ts <-> targetSpecBuilder.ts` circular dependency by extracting `targetContext.ts` and `sidePanelHost.ts`, added a zero-cycle DFS gate over `src/extension/**/*.{ts,js}` in `frontend/scripts/check-architecture-boundaries.mjs`, and cleaned stale `hlsOptions` representation IDs across 403/410 refreshes in `specRefresher.ts`.
+- **Dual-Tier Web Load Budget & Initial-Load Latency Optimization (`#141`)**:
+  - Recalibrated `frontend/scripts/check-load-budget.mjs` with empirical dual-tier soft/hard gzip budgets (`120 KB` / `150 KB` initial JS) plus Brotli transfer and `parsePhaseAsyncJsBytes` observability, and added the Headless Chrome benchmark `frontend/scripts/measure-load-perf.mjs` (`npm run bench:load-perf`).
+  - Eliminated initial mount layout reflow in `App.vue`, lazy-loaded `ParticlesCanvas.vue`, extracted 7 inline platform SVGs from `PlatformGrid.vue`, disabled `__VUE_OPTIONS_API__`, and added a 3 s `pingInstalledExtension` TTL cache.
+- **Public Documentation Calibration, 4-Surface RSI Playbook & Fail-Closed SSOT Check #10 (`#142`)**:
+  - Calibrated public docs and UI copy against actual shipped behavior across Web, Web+Extension, SidePanel, and Agent CLI/MCP, codified `[L6]` 4-surface capability parity & historical premise-reversal review in `docs/RSI-PLAYBOOK.md`, and added `#fragment` anchor validation plus fail-closed Check #10 (`docs_facts_checked=100`, including bidirectional ghost `dokitool_*` tool detection and `MARKER` verification) in `scripts/check-ssot-consistency.py`.
+
 ## [0.1.5] - 2026-12-04
 
 Unified `0.1.5` adaptive HLS lossless remuxing, Agent subtitle refresh parity, Web Tier-2 HLS honesty, CI determinism, and `yt-dlp/ejs` upstream watch release across the Go backend (`backend/internal/platform/x` DRM guard), Web SPA (`dokitool-web`, initial JS **`79.0 KB` gzip** `< 80 KB`), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, zero permission-surface changes, Mediabunny isolated strictly to `assets/offscreen-*.js`), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
