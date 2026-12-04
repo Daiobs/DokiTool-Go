@@ -48,7 +48,8 @@ if __package__:
     )
     from .http_transport import has_env_proxy_for
     from .security import (
-        HTTPStatusError, MAX_MEDIA_BYTES, MAX_SUBTITLE_BYTES, STREAM_CHUNK_BYTES, SecurityError,
+        BudgetYieldError, HTTPStatusError, MAX_MEDIA_BYTES, MAX_SUBTITLE_BYTES, STREAM_CHUNK_BYTES,
+        SecurityError, SharedByteBudget, SizeLimitExceededError,
         is_loopback_host, redact_sensitive, resolve_jailed_path, sanitize_filename_stem, validate_output_dir,
     )
     from .subtitles import extract_subtitles_from_data, extract_subtitles_with_refresh
@@ -79,7 +80,8 @@ else:
     )
     from http_transport import has_env_proxy_for
     from security import (
-        HTTPStatusError, MAX_MEDIA_BYTES, MAX_SUBTITLE_BYTES, STREAM_CHUNK_BYTES, SecurityError,
+        BudgetYieldError, HTTPStatusError, MAX_MEDIA_BYTES, MAX_SUBTITLE_BYTES, STREAM_CHUNK_BYTES,
+        SecurityError, SharedByteBudget, SizeLimitExceededError,
         is_loopback_host, redact_sensitive, resolve_jailed_path, sanitize_filename_stem, validate_output_dir,
     )
     from subtitles import extract_subtitles_from_data, extract_subtitles_with_refresh
@@ -778,6 +780,7 @@ def _download_routes_to_staged_part(
     keep_completed_record: bool = False,
     known_size_bytes: int | None = None,
     min_chunked_bytes: int = DEFAULT_MIN_CHUNKED_BYTES, min_split_bytes: int = DEFAULT_MIN_SPLIT_BYTES,
+    byte_budget: Any | None = None,
     _resume_lock_held: bool = False,
 ) -> tuple[Path, Path, int, bool, Path | None, dict[str, Any]]:
     """Download first succeeding route into a jailed hidden temp file without committing yet."""
@@ -799,6 +802,7 @@ def _download_routes_to_staged_part(
                 resume=bool(resume and record_path is not None), record_path=record_path,
                 keep_completed_record=keep_completed_record,
                 known_size_bytes=(known_size_bytes if idx == 0 else None),
+                byte_budget=byte_budget,
                 _resume_lock_held=_resume_lock_held,
             )
             if written <= 0:
@@ -810,7 +814,7 @@ def _download_routes_to_staged_part(
                     output_dir, f"{stem}.{_infer_ext(meta, hdrs, final_url, part_path)}", allow_subdirs=False
                 )
             return part_path, final_path, written, False, record_path, transfer_stats
-        except (SecurityError, DownloadError):
+        except (SecurityError, DownloadError, BudgetYieldError):
             if not (resume and record_path is not None):
                 _unlink_if_regular(part_path)
             raise
@@ -877,8 +881,8 @@ def _download_routes_atomic(
 def _mux_with_ffmpeg(
     video_path: Path, audio_path: Path, final_path: Path,
     output_dir: Path, container: str, subprocess_runner: Callable[..., Any],
-    *, overwrite: bool = False,
-) -> int:
+    *, overwrite: bool = False, defer_commit: bool = False,
+) -> int | tuple[Path, int]:
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         raise DownloadError(
@@ -904,6 +908,7 @@ def _mux_with_ffmpeg(
         "-protocol_whitelist", "file", "-i", str(a_safe),
         "-c", "copy", "-f", mux_fmt, str(tmp_out),
     ]
+    keep_tmp = False
     try:
         proc = subprocess_runner(
             cmd, shell=False, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -913,10 +918,15 @@ def _mux_with_ffmpeg(
             raw_err = getattr(proc, "stderr", b"")
             err_text = raw_err.decode("utf-8", errors="replace") if isinstance(raw_err, bytes) else str(raw_err)
             raise DownloadError(f"ffmpeg mux failed (exit {proc.returncode}): {redact_sensitive(err_text.strip())}")
+        if defer_commit:
+            staged_size = tmp_out.stat().st_size
+            keep_tmp = True
+            return tmp_out, staged_size
         _commit_atomic_file(tmp_out, f_safe, overwrite=overwrite)
         return f_safe.stat().st_size
     finally:
-        _unlink_if_regular(tmp_out)
+        if not keep_tmp:
+            _unlink_if_regular(tmp_out)
 
 
 def write_subtitle_files(
@@ -987,6 +997,62 @@ def _raise_no_direct_url(context: str) -> None:
     )
 
 
+def _cleanup_staged_entries(entries: Sequence[dict[str, Any]], *, keep_resume: bool = False) -> None:
+    """Remove only temporary staged files (never final target paths)."""
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        staged_path = entry.get("_staged_path")
+        rec_path = entry.get("_rec_path")
+        if keep_resume and isinstance(rec_path, Path):
+            continue
+        if isinstance(staged_path, Path):
+            _unlink_if_regular(staged_path)
+        if isinstance(rec_path, Path):
+            _unlink_if_regular(rec_path)
+
+
+def _commit_staged_entries(
+    entries: Sequence[dict[str, Any]], *, overwrite: bool, resume: bool
+) -> list[dict[str, Any]]:
+    """Atomically commit staged temp files to their final paths; rollback on partial failure."""
+    seen_targets: set[str] = set()
+    for entry in entries:
+        final_path = entry.get("_final_path")
+        if not isinstance(final_path, Path):
+            continue
+        if final_path.name in seen_targets:
+            raise DownloadError(f"Duplicate output filename: {final_path.name}")
+        seen_targets.add(final_path.name)
+        if not overwrite and (final_path.exists() or final_path.is_symlink()):
+            _raise_no_clobber(final_path.name)
+
+    committed: list[tuple[Path, tuple[int, int]]] = []
+    published: list[dict[str, Any]] = []
+    try:
+        for entry in entries:
+            staged_path = entry.get("_staged_path")
+            final_path = entry.get("_final_path")
+            rec_path = entry.get("_rec_path")
+            if isinstance(staged_path, Path) and isinstance(final_path, Path):
+                file_id = _commit_atomic_file(staged_path, final_path, overwrite=overwrite)
+                if isinstance(rec_path, Path):
+                    _unlink_if_regular(rec_path)
+                committed.append((final_path, file_id))
+            clean = {
+                k: v for k, v in entry.items()
+                if k not in ("_staged_path", "_final_path", "_rec_path")
+            }
+            published.append(clean)
+        return published
+    except Exception:
+        if not overwrite:
+            for path, file_id in committed:
+                _unlink_if_same_file(path, file_id)
+        _cleanup_staged_entries(entries, keep_resume=resume)
+        raise
+
+
 def _download_variant_files(
     client: DokiToolClient, variant: dict[str, Any], preferred_source_id: str | None,
     root: Path, stem: str, *, explicit_filename: str | None, allow_ffmpeg: bool,
@@ -996,6 +1062,8 @@ def _download_variant_files(
     min_chunked_bytes: int = DEFAULT_MIN_CHUNKED_BYTES, min_split_bytes: int = DEFAULT_MIN_SPLIT_BYTES,
     item: dict[str, Any] | None = None,
     attachments: list[Any] | None = None,
+    defer_commit: bool = False,
+    byte_budget: Any | None = None,
 ) -> tuple[list[dict[str, Any]], bool, list[str]]:
     delivery = variant.get("delivery") or {}
     kind = delivery.get("kind")
@@ -1045,6 +1113,7 @@ def _download_variant_files(
                                         keep_completed_record=bool(resume),
                                         known_size_bytes=known_size,
                                         min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                                        byte_budget=byte_budget,
                                         _resume_lock_held=bool(split_v_key),
                                     )
                                     a_fut = stream_pool.submit(
@@ -1057,6 +1126,7 @@ def _download_variant_files(
                                         keep_completed_record=bool(resume),
                                         known_size_bytes=a_known_size,
                                         min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                                        byte_budget=byte_budget,
                                         _resume_lock_held=bool(split_a_key),
                                     )
                                     v_part, _, _, v_exp, v_rec, _ = v_fut.result()
@@ -1071,6 +1141,7 @@ def _download_variant_files(
                                     keep_completed_record=bool(resume),
                                     known_size_bytes=known_size,
                                     min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                                    byte_budget=byte_budget,
                                     _resume_lock_held=bool(split_v_key),
                                 )
                                 if v_exp:
@@ -1084,6 +1155,7 @@ def _download_variant_files(
                                     keep_completed_record=bool(resume),
                                     known_size_bytes=a_known_size,
                                     min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                                    byte_budget=byte_budget,
                                     _resume_lock_held=bool(split_a_key),
                                 )
                             if v_exp or a_exp:
@@ -1100,12 +1172,27 @@ def _download_variant_files(
                                 if final_path.suffix.lower().lstrip(".") in _SAFE_MUX_FORMATS
                                 else out_ext
                             )
-                            nbytes = _mux_with_ffmpeg(
+                            mux_res = _mux_with_ffmpeg(
                                 v_part, a_part, final_path, root, mux_container,
-                                subprocess_runner, overwrite=overwrite,
+                                subprocess_runner, overwrite=overwrite, defer_commit=defer_commit,
                             )
                             mux_succeeded = True
-                            entry: dict[str, Any] = {
+                            if defer_commit:
+                                assert isinstance(mux_res, tuple)
+                                staged_mux_path, nbytes = mux_res
+                                entry: dict[str, Any] = {
+                                    "role": "muxed",
+                                    "file": final_path.name,
+                                    "bytes": nbytes,
+                                    "companion_audio_id": companion_audio.get("id"),
+                                    "audio_included": True,
+                                    "_staged_path": staged_mux_path,
+                                    "_final_path": final_path,
+                                }
+                                return [entry], False, warnings
+                            assert isinstance(mux_res, int)
+                            nbytes = mux_res
+                            entry = {
                                 "role": "muxed",
                                 "file": final_path.name,
                                 "bytes": nbytes,
@@ -1132,6 +1219,39 @@ def _download_variant_files(
                 )
             else:
                 warnings.append("Selected variant is video-only (has_audio=false) and was saved without audio.")
+
+        if defer_commit:
+            file_resume_key = f"{resume_key_prefix}:file" if resume_key_prefix else None
+            lock_keys: list[str] = []
+            if resume and file_resume_key:
+                det_part, _ = build_resume_paths(root, stem, file_resume_key)
+                lock_keys.append(resume_lock_key(det_part))
+            with acquire_path_locks(root, lock_keys):
+                part_path, final_path, nbytes, expired, rec_path, transfer_stats = _download_routes_to_staged_part(
+                    client, urls, root, stem, variant.get("metadata"),
+                    explicit_filename=explicit_filename, max_bytes=max_media_bytes,
+                    connections=connections, resume=resume, resume_key=file_resume_key,
+                    keep_completed_record=bool(resume),
+                    known_size_bytes=known_size,
+                    min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                    byte_budget=byte_budget,
+                    _resume_lock_held=bool(lock_keys),
+                )
+            if expired:
+                return [], True, []
+            entry = {
+                "role": "main",
+                "file": final_path.name,
+                "bytes": nbytes,
+                "_staged_path": part_path,
+                "_final_path": final_path,
+                "_rec_path": rec_path,
+            }
+            if is_split_video_only:
+                entry["audio_included"] = False
+            if transfer_stats:
+                entry["transfer"] = transfer_stats
+            return [entry], False, warnings
 
         path, nbytes, expired, transfer_stats = _download_routes_atomic(
             client, urls, root, stem, variant.get("metadata"),
@@ -1171,6 +1291,7 @@ def _download_variant_files(
                 det_part, _ = build_resume_paths(root, f"{pair_stem}_{role}", f"{resume_key_prefix}:pair:{role}")
                 pair_lock_keys.append(resume_lock_key(det_part))
         with acquire_path_locks(root, pair_lock_keys):
+            deferred_returned = False
             try:
                 if connections > 1 and len(pair_resources) >= 2:
                     pair_workers = min(len(pair_resources), 4)
@@ -1188,6 +1309,7 @@ def _download_variant_files(
                                     resume_key=(f"{resume_key_prefix}:pair:{role}" if resume_key_prefix else None),
                                     keep_completed_record=bool(resume),
                                     min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                                    byte_budget=byte_budget,
                                     _resume_lock_held=lock_held,
                                 ),
                             )
@@ -1218,6 +1340,7 @@ def _download_variant_files(
                             resume_key=(f"{resume_key_prefix}:pair:{role}" if resume_key_prefix else None),
                             keep_completed_record=bool(resume),
                             min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                            byte_budget=byte_budget,
                             _resume_lock_held=bool(resume and resume_key_prefix),
                         )
                         if expired:
@@ -1231,6 +1354,21 @@ def _download_variant_files(
                     seen_targets.add(final_path.name)
                     if not overwrite and (final_path.exists() or final_path.is_symlink()):
                         _raise_no_clobber(final_path.name)
+
+                if defer_commit:
+                    deferred_saved = [
+                        {
+                            "role": role,
+                            "file": final_path.name,
+                            "bytes": nbytes,
+                            "_staged_path": part_path,
+                            "_final_path": final_path,
+                            "_rec_path": rec_path,
+                        }
+                        for role, part_path, final_path, nbytes, rec_path in staged
+                    ]
+                    deferred_returned = True
+                    return deferred_saved, False, warnings
 
                 saved: list[dict[str, Any]] = []
                 committed: list[tuple[Path, tuple[int, int]]] = []
@@ -1247,7 +1385,7 @@ def _download_variant_files(
                     raise
                 return saved, False, warnings
             finally:
-                if not resume:
+                if not deferred_returned and not resume:
                     for _role, part_path, _final_path, _nbytes, _rec_path in staged:
                         _unlink_if_regular(part_path)
     if kind == "mux":
@@ -1301,6 +1439,7 @@ def _download_variant_files(
                             keep_completed_record=bool(resume),
                             known_size_bytes=v_known_size,
                             min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                            byte_budget=byte_budget,
                             _resume_lock_held=bool(mux_v_key),
                         )
                         a_fut = mux_pool.submit(
@@ -1313,6 +1452,7 @@ def _download_variant_files(
                             keep_completed_record=bool(resume),
                             known_size_bytes=a_known_size,
                             min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                            byte_budget=byte_budget,
                             _resume_lock_held=bool(mux_a_key),
                         )
                         v_part_mux, _, _, v_exp, v_rec_mux, _ = v_fut.result()
@@ -1327,6 +1467,7 @@ def _download_variant_files(
                         keep_completed_record=bool(resume),
                         known_size_bytes=v_known_size,
                         min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                        byte_budget=byte_budget,
                         _resume_lock_held=bool(mux_v_key),
                     )
                     if v_exp:
@@ -1340,6 +1481,7 @@ def _download_variant_files(
                         keep_completed_record=bool(resume),
                         known_size_bytes=a_known_size,
                         min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                        byte_budget=byte_budget,
                         _resume_lock_held=bool(mux_a_key),
                     )
                 if v_exp or a_exp:
@@ -1358,12 +1500,23 @@ def _download_variant_files(
                     if explicit_mux_ext in _SAFE_MUX_FORMATS
                     else str(out_meta.get("container") or out_ext).lower()
                 )
-                nbytes = _mux_with_ffmpeg(
+                mux_res = _mux_with_ffmpeg(
                     v_part_mux, a_part_mux, final_path, root, mux_container,
-                    subprocess_runner, overwrite=overwrite,
+                    subprocess_runner, overwrite=overwrite, defer_commit=defer_commit,
                 )
                 mux_done = True
-                return [{"role": "muxed", "file": final_path.name, "bytes": nbytes}], False, warnings
+                if defer_commit:
+                    assert isinstance(mux_res, tuple)
+                    staged_mux_path, nbytes = mux_res
+                    return [{
+                        "role": "muxed",
+                        "file": final_path.name,
+                        "bytes": nbytes,
+                        "_staged_path": staged_mux_path,
+                        "_final_path": final_path,
+                    }], False, warnings
+                assert isinstance(mux_res, int)
+                return [{"role": "muxed", "file": final_path.name, "bytes": mux_res}], False, warnings
             finally:
                 if mux_done or not (resume and (v_rec_mux is not None or bool(resume_key_prefix))):
                     _unlink_if_regular(v_part_mux)
@@ -1387,6 +1540,7 @@ def _download_variant_files(
                 allow_ffmpeg=allow_ffmpeg,
                 target_container=(explicit_ext if hls_engine == "ffmpeg" else None),
                 max_bytes=max_media_bytes, subprocess_runner=subprocess_runner,
+                byte_budget=byte_budget,
             )
         except HLSDownloadError as exc:
             msg_lower = str(exc).lower()
@@ -1428,6 +1582,7 @@ def _download_variant_files(
             ) from exc
         if expired:
             return [], True, []
+        hls_deferred_returned = False
         try:
             if explicit_filename is not None:
                 final_path = _validate_explicit_filename(root, explicit_filename)
@@ -1447,8 +1602,7 @@ def _download_variant_files(
             else:
                 ext = detected_ext if detected_ext in _ALLOWED_MEDIA_EXTS else "ts"
                 final_path = resolve_jailed_path(root, f"{stem}.{ext}", allow_subdirs=False)
-            _commit_atomic_file(part_path, final_path, overwrite=overwrite)
-            return [{
+            hls_entry: dict[str, Any] = {
                 "role": "hls",
                 "file": final_path.name,
                 "bytes": nbytes,
@@ -1456,9 +1610,17 @@ def _download_variant_files(
                     "mode": f"hls:{hls_engine}",
                     "connections": max(1, min(MAX_HLS_CONCURRENCY, int(connections))),
                 },
-            }], False, warnings
+            }
+            if defer_commit:
+                hls_entry["_staged_path"] = part_path
+                hls_entry["_final_path"] = final_path
+                hls_deferred_returned = True
+                return [hls_entry], False, warnings
+            _commit_atomic_file(part_path, final_path, overwrite=overwrite)
+            return [hls_entry], False, warnings
         finally:
-            _unlink_if_regular(part_path)
+            if not hls_deferred_returned:
+                _unlink_if_regular(part_path)
     raise DownloadError(f"Unsupported delivery kind for local download: {kind}")
 
 
@@ -1810,19 +1972,14 @@ def download_media(
                     )
                 )
 
-        # Bound item concurrency: tightly capped max_media_bytes (<512 KiB) runs serially to guarantee
-        # zero N-item disk amplification; normal multi-item albums run up to item_concurrency (default 6).
         eff_item_workers = max(1, min(int(item_concurrency), MAX_MULTI_ITEM_CONCURRENCY, len(selected_items)))
-        if max_media_bytes < 512 * 1024:
-            eff_item_workers = 1
         per_item_conns = (
             connections
             if eff_item_workers <= 1
             else max(1, min(connections, max(1, (connections * 2) // eff_item_workers)))
         )
 
-        budget_lock = threading.Lock()
-        budget_state = {"used": 0, "exhausted": False}
+        shared_budget = SharedByteBudget(max_media_bytes)
         auth_abort = threading.Event()
 
         def _budget_error_row(idx: int, cur_id: str) -> dict[str, Any]:
@@ -1848,109 +2005,141 @@ def download_media(
             if pre_err_row is not None:
                 return idx, pre_err_row, [], 0, []
             assert item_data is not None and cur_item is not None
-            with budget_lock:
-                remaining_bytes = max_media_bytes - budget_state["used"]
-                if budget_state["exhausted"] or remaining_bytes <= 0:
-                    budget_state["exhausted"] = True
-                    return idx, _budget_error_row(idx, cur_id), [], 0, []
+            lease = shared_budget.open_lease(idx)
             try:
-                variant, preferred_source_id = _select_variant(cur_item, None)
-                stem = _indexed_item_stem(item_data, cur_item, idx)
-                resume_key_prefix = "|".join([
-                    str(item_data.get("platform") or ""),
-                    str(item_data.get("content_id") or ""),
-                    str(cur_item.get("id") or ""),
-                    str(variant.get("id") or ""),
-                    f"multi:{idx:03d}",
-                ])
-                files, expired, dl_warnings = _download_variant_files(
-                    client, variant, preferred_source_id, root, stem,
-                    explicit_filename=None, allow_ffmpeg=allow_ffmpeg,
-                    max_media_bytes=remaining_bytes, subprocess_runner=subprocess_runner, overwrite=overwrite,
-                    connections=per_item_conns, resume=resume, resume_key_prefix=resume_key_prefix,
-                    hls_engine=hls_engine,
-                    min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
-                    item=cur_item, attachments=item_data.get("attachments") or [],
-                )
-                if expired:
-                    refreshed_env = client.refresh(item_data, fallback_url=share_url, item_resolve_url=cur_resolve_url)
-                    item_data = refreshed_env["data"]
-                    cur_item = _select_item(item_data, cur_item.get("id"))
-                    for wm in _extract_envelope_warnings_for_item(
-                        refreshed_env,
-                        str(cur_item.get("id") or cur_id),
-                        extra_secrets=extra_secrets,
-                    ):
-                        if wm and wm not in item_env_warnings:
-                            item_env_warnings.append(wm)
-                    variant, preferred_source_id = _select_variant(cur_item, None)
-                    files, still_expired, dl_warnings = _download_variant_files(
-                        client, variant, preferred_source_id, root, stem,
-                        explicit_filename=None, allow_ffmpeg=allow_ffmpeg,
-                        max_media_bytes=remaining_bytes, subprocess_runner=subprocess_runner, overwrite=overwrite,
-                        connections=per_item_conns, resume=resume, resume_key_prefix=resume_key_prefix,
-                        hls_engine=hls_engine,
-                        min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
-                        item=cur_item, attachments=item_data.get("attachments") or [],
-                    )
-                    if still_expired or not files:
-                        raise DownloadError(
-                            "CDN links remained expired (403/410) after refresh",
-                            code="MEDIA_URL_EXPIRED",
-                            category="upstream_blocked",
-                            retryable=True,
-                            next_step="Re-run download shortly; if CDN keeps returning 403/410, try the official Chrome MV3 extension.",
+                while True:
+                    if auth_abort.is_set():
+                        return idx, _budget_error_row(idx, cur_id), [], 0, []
+                    remaining_bytes = shared_budget.remaining_committed()
+                    if remaining_bytes <= 0:
+                        return idx, _budget_error_row(idx, cur_id), [], 0, []
+                    staged_entries: list[dict[str, Any]] = []
+                    try:
+                        variant, preferred_source_id = _select_variant(cur_item, None)
+                        stem = _indexed_item_stem(item_data, cur_item, idx)
+                        resume_key_prefix = "|".join([
+                            str(item_data.get("platform") or ""),
+                            str(item_data.get("content_id") or ""),
+                            str(cur_item.get("id") or ""),
+                            str(variant.get("id") or ""),
+                            f"multi:{idx:03d}",
+                        ])
+                        # Upfront fail-fast when declared size alone already exceeds remaining committed budget.
+                        deliv = variant.get("delivery") or {}
+                        if deliv.get("kind") == "file":
+                            decl_size = _first_direct_source_size(deliv.get("sources") or [], preferred_source_id)
+                            if decl_size is not None and decl_size > remaining_bytes:
+                                return idx, _budget_error_row(idx, cur_id), [], 0, []
+                        staged_entries, expired, dl_warnings = _download_variant_files(
+                            client, variant, preferred_source_id, root, stem,
+                            explicit_filename=None, allow_ffmpeg=allow_ffmpeg,
+                            max_media_bytes=remaining_bytes, subprocess_runner=subprocess_runner, overwrite=overwrite,
+                            connections=per_item_conns, resume=resume, resume_key_prefix=resume_key_prefix,
+                            hls_engine=hls_engine,
+                            min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                            item=cur_item, attachments=item_data.get("attachments") or [],
+                            defer_commit=True, byte_budget=lease,
                         )
-                item_bytes = sum(int(f.get("bytes") or 0) for f in files if isinstance(f, dict))
-                with budget_lock:
-                    if budget_state["exhausted"] or (budget_state["used"] + item_bytes) > max_media_bytes:
-                        budget_state["exhausted"] = True
-                        over_budget = True
-                    else:
-                        budget_state["used"] += item_bytes
-                        over_budget = False
-                if over_budget:
-                    for f in files:
-                        fname = f.get("file") if isinstance(f, dict) else None
-                        if isinstance(fname, str) and fname:
-                            _unlink_if_regular(root / fname)
-                    return idx, _budget_error_row(idx, cur_id), [], 0, []
+                        if expired:
+                            _cleanup_staged_entries(staged_entries)
+                            staged_entries = []
+                            lease.release_all()
+                            refreshed_env = client.refresh(item_data, fallback_url=share_url, item_resolve_url=cur_resolve_url)
+                            item_data = refreshed_env["data"]
+                            cur_item = _select_item(item_data, cur_item.get("id"))
+                            for wm in _extract_envelope_warnings_for_item(
+                                refreshed_env,
+                                str(cur_item.get("id") or cur_id),
+                                extra_secrets=extra_secrets,
+                            ):
+                                if wm and wm not in item_env_warnings:
+                                    item_env_warnings.append(wm)
+                            variant, preferred_source_id = _select_variant(cur_item, None)
+                            remaining_after_refresh = shared_budget.remaining_committed()
+                            if remaining_after_refresh <= 0:
+                                return idx, _budget_error_row(idx, cur_id), [], 0, []
+                            staged_entries, still_expired, dl_warnings = _download_variant_files(
+                                client, variant, preferred_source_id, root, stem,
+                                explicit_filename=None, allow_ffmpeg=allow_ffmpeg,
+                                max_media_bytes=remaining_after_refresh, subprocess_runner=subprocess_runner, overwrite=overwrite,
+                                connections=per_item_conns, resume=resume, resume_key_prefix=resume_key_prefix,
+                                hls_engine=hls_engine,
+                                min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                                item=cur_item, attachments=item_data.get("attachments") or [],
+                                defer_commit=True, byte_budget=lease,
+                            )
+                            if still_expired or not staged_entries:
+                                raise DownloadError(
+                                    "CDN links remained expired (403/410) after refresh",
+                                    code="MEDIA_URL_EXPIRED",
+                                    category="upstream_blocked",
+                                    retryable=True,
+                                    next_step="Re-run download shortly; if CDN keeps returning 403/410, try the official Chrome MV3 extension.",
+                                )
+                        item_bytes = sum(int(f.get("bytes") or 0) for f in staged_entries if isinstance(f, dict))
+                        # Two-phase transaction boundary: lock exact budget reservation BEFORE
+                        # touching any destination path, then publish files atomically, and only
+                        # advance committed budget AFTER disk commit succeeds (so commit failures
+                        # such as no-clobber release their reservation cleanly for sibling items).
+                        lease.prepare_commit(item_bytes)
+                        files = _commit_staged_entries(staged_entries, overwrite=overwrite, resume=resume)
+                        staged_entries = []
+                        lease.mark_committed(item_bytes)
 
-                tagged_files = [{**f, "item_id": cur_item.get("id")} for f in files]
-                item_row: dict[str, Any] = {
-                    "index": idx,
-                    "item_id": cur_item.get("id"),
-                    "variant_id": variant.get("id"),
-                    "status": "ok",
-                    "bytes": item_bytes,
-                    "files": tagged_files,
-                }
-                combined_warnings: list[str] = []
-                for wm in (*item_env_warnings, *dl_warnings):
-                    if wm and wm not in combined_warnings:
-                        combined_warnings.append(wm)
-                if combined_warnings:
-                    item_row["warnings"] = combined_warnings
-                return idx, item_row, tagged_files, item_bytes, combined_warnings
-            except DokiToolAuthError:
-                auth_abort.set()
-                raise
-            except Exception as exc:
-                if isinstance(exc, SecurityError) and "exceed" in str(exc).lower():
-                    with budget_lock:
-                        budget_state["exhausted"] = True
-                return (
-                    idx,
-                    {
-                        "index": idx,
-                        "item_id": cur_id,
-                        "status": "error",
-                        "error": _structured_item_error(exc, extra_secrets=extra_secrets),
-                    },
-                    [],
-                    0,
-                    [],
-                )
+                        tagged_files = [{**f, "item_id": cur_item.get("id")} for f in files]
+                        item_row: dict[str, Any] = {
+                            "index": idx,
+                            "item_id": cur_item.get("id"),
+                            "variant_id": variant.get("id"),
+                            "status": "ok",
+                            "bytes": item_bytes,
+                            "files": tagged_files,
+                        }
+                        combined_warnings: list[str] = []
+                        for wm in (*item_env_warnings, *dl_warnings):
+                            if wm and wm not in combined_warnings:
+                                combined_warnings.append(wm)
+                        if combined_warnings:
+                            item_row["warnings"] = combined_warnings
+                        return idx, item_row, tagged_files, item_bytes, combined_warnings
+                    except BudgetYieldError:
+                        _cleanup_staged_entries(staged_entries)
+                        staged_entries = []
+                        gen = shared_budget.generation
+                        lease.release_all()
+                        if auth_abort.is_set():
+                            return idx, _budget_error_row(idx, cur_id), [], 0, []
+                        shared_budget.wait_for_progress(idx, gen)
+                        continue
+                    except SizeLimitExceededError:
+                        _cleanup_staged_entries(staged_entries)
+                        staged_entries = []
+                        lease.release_all()
+                        return idx, _budget_error_row(idx, cur_id), [], 0, []
+                    except DokiToolAuthError:
+                        _cleanup_staged_entries(staged_entries)
+                        staged_entries = []
+                        auth_abort.set()
+                        shared_budget.abort_all()
+                        raise
+                    except Exception as exc:
+                        _cleanup_staged_entries(staged_entries, keep_resume=resume)
+                        staged_entries = []
+                        lease.release_all()
+                        return (
+                            idx,
+                            {
+                                "index": idx,
+                                "item_id": cur_id,
+                                "status": "error",
+                                "error": _structured_item_error(exc, extra_secrets=extra_secrets),
+                            },
+                            [],
+                            0,
+                            [],
+                        )
+            finally:
+                lease.close()
 
         outcomes_by_idx: dict[int, tuple[dict[str, Any], list[dict[str, Any]], int, list[str]]] = {}
         auth_exc: DokiToolAuthError | None = None
@@ -1976,6 +2165,7 @@ def download_media(
                         if auth_exc is None:
                             auth_exc = exc
                         auth_abort.set()
+                        shared_budget.abort_all()
                         for pending in futs:
                             if pending not in cancelled_futs and pending.cancel():
                                 cancelled_futs.add(pending)

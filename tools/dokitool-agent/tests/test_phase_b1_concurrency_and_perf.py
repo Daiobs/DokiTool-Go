@@ -649,6 +649,289 @@ class PhaseB1AgentConcurrencyAndPerfTests(unittest.TestCase):
             self.assertEqual(len(spawned), 4, f"Expected 4 fused subprocesses, got {len(spawned)}: {spawned}")
             self.assertEqual(spawned.count("ffprobe"), 1, f"WAV probe must use zero-subprocess stdlib wave, got {spawned}")
 
+    def test_br1_overwrite_true_over_budget_preserves_preexisting_files_and_caps_disk(self) -> None:
+        """B-R1 negative test: concurrent overwrite=True over-budget must NEVER clobber/delete preexisting files
+        and peak live disk occupancy across concurrent workers must stay <= max_media_bytes."""
+        item_size = 200 * 1024  # 200 KiB per item
+        budget_cap = 320 * 1024  # fits strictly 1 item (200 KiB), NOT 2 items (400 KiB)
+        chunk_size = 32 * 1024
+        payloads = {
+            f"i{i}": bytes([0x40 + i]) * item_size
+            for i in range(1, 5)
+        }
+        barrier = threading.Barrier(2, timeout=2.0)
+
+        class _BR1Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                path = self.path.split("?", 1)[0]
+                if path.startswith("/media/unknown/"):
+                    iid = path.rsplit("/", 1)[-1].replace(".mp4", "")
+                    body = payloads[iid]
+                    # Synchronize first two workers so both enter streaming concurrently
+                    if iid in ("i1", "i2"):
+                        try:
+                            barrier.wait()
+                        except threading.BrokenBarrierError:
+                            pass
+                    # Omit Content-Length (Transfer-Encoding: chunked) to exercise live streaming budget
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    for off in range(0, len(body), chunk_size):
+                        piece = body[off : off + chunk_size]
+                        try:
+                            self.wfile.write(f"{len(piece):x}\r\n".encode("ascii"))
+                            self.wfile.write(piece)
+                            self.wfile.write(b"\r\n")
+                            self.wfile.flush()
+                            time.sleep(0.005)
+                        except OSError:
+                            return
+                    try:
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    return
+                if path.startswith("/media/known/"):
+                    iid = path.rsplit("/", 1)[-1].replace(".mp4", "")
+                    body = payloads[iid]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(body)
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    return
+                if path.startswith("/media/refresh/"):
+                    iid = path.rsplit("/", 1)[-1].replace(".mp4", "")
+                    if "fresh=1" not in self.path:
+                        self.send_response(403)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    body = payloads[iid]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if path == "/media/flaky/i2.mp4":
+                    self.send_response(500)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _BR1Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            class _FakeBR1Client:
+                def __init__(self, fetcher: http_transport.SafeHTTPFetcher, mode: str) -> None:
+                    self.fetcher = fetcher
+                    self.no_proxy = True
+                    self.mode = mode
+                    self.refreshed = 0
+
+                def _make_data(self, fresh: bool = False) -> dict[str, Any]:
+                    items = []
+                    for i in range(1, 5):
+                        iid = f"i{i}"
+                        if self.mode == "unknown":
+                            url = f"http://127.0.0.1:{port}/media/unknown/{iid}.mp4"
+                            src: dict[str, Any] = {"id": "s1", "url": url, "access": "direct"}
+                        elif self.mode == "known":
+                            url = f"http://127.0.0.1:{port}/media/known/{iid}.mp4"
+                            src = {"id": "s1", "url": url, "access": "direct", "size_bytes": item_size}
+                        else:
+                            if i == 1:
+                                q = "?fresh=1" if fresh else ""
+                                url = f"http://127.0.0.1:{port}/media/refresh/{iid}.mp4{q}"
+                            else:
+                                url = f"http://127.0.0.1:{port}/media/flaky/{iid}.mp4"
+                            src = {"id": "s1", "url": url, "access": "direct"}
+                        items.append({
+                            "id": iid,
+                            "type": "video",
+                            "state": "ready",
+                            "variants": [{
+                                "id": f"v{i}",
+                                "state": "ready",
+                                "metadata": {"extension": "mp4", "has_audio": True},
+                                "delivery": {"kind": "file", "sources": [src]},
+                            }],
+                        })
+                    return {
+                        "schema_version": "1",
+                        "platform": "demo",
+                        "content_id": "br1cid",
+                        "source_url": "https://example.com/br1",
+                        "items": items if self.mode != "refresh_flaky" else items[:2],
+                        "attachments": [],
+                    }
+
+                def parse(self, url: str, **kw: Any) -> dict[str, Any]:
+                    return {"ok": True, "data": self._make_data(fresh=False)}
+
+                def refresh(self, data: dict[str, Any], **kw: Any) -> dict[str, Any]:
+                    self.refreshed += 1
+                    return {"ok": True, "data": self._make_data(fresh=True)}
+
+            import urllib.parse
+            fetcher = http_transport.SafeHTTPFetcher(
+                timeout=5.0, no_proxy=True,
+                url_validator=lambda u, **kw: urllib.parse.urlsplit(u),
+                resolver=lambda h, p: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))],
+                allowed_media_ports=frozenset({80, 443, port}),
+            )
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+
+                    # Case 1: Unknown-length chunked streams + overwrite=True + preexisting valid files + disk sampling
+                    dir_unknown = root / "unknown_overwrite"
+                    dir_unknown.mkdir()
+                    sentinels: dict[int, tuple[Path, bytes]] = {}
+                    for i in range(1, 5):
+                        fname = f"demo_br1cid_{i:03d}_i{i}.mp4"
+                        sentinel = f"PREEXISTING_VALID_CONTENT_ITEM_{i}".encode("ascii") * 4
+                        p = dir_unknown / fname
+                        p.write_bytes(sentinel)
+                        sentinels[i] = (p, sentinel)
+
+                    # Monitor live disk usage in dir_unknown (excluding the preexisting small sentinels)
+                    sentinel_total = sum(len(s) for _, s in sentinels.values())
+                    peak_new_disk_bytes = 0
+                    stop_monitor = threading.Event()
+
+                    def _monitor_disk() -> None:
+                        nonlocal peak_new_disk_bytes
+                        while not stop_monitor.is_set():
+                            cur_total = 0
+                            for entry in list(dir_unknown.iterdir()):
+                                try:
+                                    cur_total += entry.stat().st_size
+                                except OSError:
+                                    pass
+                            # Subtract only unchanged sentinel bytes that haven't been overwritten yet
+                            new_bytes = max(0, cur_total - sentinel_total)
+                            if new_bytes > peak_new_disk_bytes:
+                                peak_new_disk_bytes = new_bytes
+                            time.sleep(0.002)
+
+                    mon = threading.Thread(target=_monitor_disk, daemon=True)
+                    mon.start()
+                    try:
+                        res = downloader.download_media(
+                            _FakeBR1Client(fetcher, "unknown"),  # type: ignore[arg-type]
+                            "https://example.com/br1",
+                            dir_unknown,
+                            allow_write=True,
+                            all_items=True,
+                            overwrite=True,
+                            max_media_bytes=budget_cap,
+                            item_concurrency=4,
+                            connections=1,
+                        )
+                    finally:
+                        stop_monitor.set()
+                        mon.join(timeout=2.0)
+
+                    self.assertEqual(res["status"], "partial")
+                    self.assertEqual(res["ok_count"], 1, f"expected 1 item to succeed without starvation: {res}")
+                    self.assertEqual(res["error_count"], 3)
+                    self.assertEqual(res["total_bytes"], item_size)
+                    self.assertLessEqual(
+                        peak_new_disk_bytes,
+                        budget_cap,
+                        f"Concurrent live disk occupancy {peak_new_disk_bytes} exceeded cumulative budget {budget_cap}",
+                    )
+                    # Every rejected item MUST still have its EXACT original preexisting bytes intact!
+                    for row in res["item_results"]:
+                        idx = row["index"]
+                        fpath, orig_bytes = sentinels[idx]
+                        self.assertTrue(fpath.exists(), f"Preexisting file {fpath.name} was deleted!")
+                        if row["status"] == "ok":
+                            self.assertEqual(fpath.read_bytes(), payloads[f"i{idx}"])
+                        else:
+                            self.assertEqual(row["error"]["code"], "MEDIA_SIZE_LIMIT_EXCEEDED")
+                            self.assertEqual(
+                                fpath.read_bytes(),
+                                orig_bytes,
+                                f"Preexisting file {fpath.name} was clobbered/corrupted on over-budget rejection!",
+                            )
+                    # Zero leftover .part/.staged temp files
+                    leftovers = [p.name for p in dir_unknown.iterdir() if p.name.startswith(".")]
+                    self.assertEqual(leftovers, [], f"Orphan temp files remained: {leftovers}")
+
+                    # Case 2: overwrite=False collision on item 1 refunds budget so item 2 succeeds cleanly
+                    dir_noclobber = root / "noclobber_refund"
+                    dir_noclobber.mkdir()
+                    p1 = dir_noclobber / "demo_br1cid_001_i1.mp4"
+                    p1.write_bytes(b"PROTECTED_ITEM_1")
+                    res_nc = downloader.download_media(
+                        _FakeBR1Client(fetcher, "known"),  # type: ignore[arg-type]
+                        "https://example.com/br1",
+                        dir_noclobber,
+                        allow_write=True,
+                        item_ids=["i1", "i2"],
+                        overwrite=False,
+                        max_media_bytes=budget_cap,
+                        item_concurrency=2,
+                        connections=1,
+                    )
+                    self.assertEqual(res_nc["status"], "partial")
+                    self.assertEqual(res_nc["ok_count"], 1)
+                    self.assertEqual(res_nc["error_count"], 1)
+                    self.assertEqual(p1.read_bytes(), b"PROTECTED_ITEM_1")
+                    p2 = dir_noclobber / "demo_br1cid_002_i2.mp4"
+                    self.assertEqual(p2.read_bytes(), payloads["i2"])
+                    self.assertEqual([p.name for p in dir_noclobber.iterdir() if p.name.startswith(".")], [])
+
+                    # Case 3: 403 refresh succeeds on item 1 while item 2 error preserves preexisting overwrite=True file
+                    dir_rf = root / "refresh_and_error"
+                    dir_rf.mkdir()
+                    p2_rf = dir_rf / "demo_br1cid_002_i2.mp4"
+                    p2_rf.write_bytes(b"KEEP_EXISTING_ON_ERROR")
+                    fake_rf = _FakeBR1Client(fetcher, "refresh_flaky")
+                    res_rf = downloader.download_media(
+                        fake_rf,  # type: ignore[arg-type]
+                        "https://example.com/br1",
+                        dir_rf,
+                        allow_write=True,
+                        all_items=True,
+                        overwrite=True,
+                        max_media_bytes=budget_cap,
+                        item_concurrency=2,
+                        connections=1,
+                    )
+                    self.assertEqual(fake_rf.refreshed, 1)
+                    self.assertEqual(res_rf["ok_count"], 1)
+                    self.assertEqual(res_rf["error_count"], 1)
+                    self.assertEqual((dir_rf / "demo_br1cid_001_i1.mp4").read_bytes(), payloads["i1"])
+                    self.assertEqual(p2_rf.read_bytes(), b"KEEP_EXISTING_ON_ERROR")
+                    self.assertEqual([p.name for p in dir_rf.iterdir() if p.name.startswith(".")], [])
+            finally:
+                fetcher.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

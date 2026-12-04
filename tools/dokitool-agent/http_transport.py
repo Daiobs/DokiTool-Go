@@ -508,42 +508,77 @@ def _stream_bounded(
     check_complete: bool = False,
     deadline: float | None = None,
     req_timeout: float | None = None,
+    byte_budget: Any | None = None,
+    release_budget_on_error: bool = True,
+    reserved_out: list[int] | None = None,
 ) -> tuple[int, dict[str, str]]:
     hdrs = _lower_headers(getattr(resp, "headers", None))
     cl_raw = hdrs.get("content-length", "").strip()
     if cl_raw.isdigit() and int(cl_raw) > max_bytes:
         raise SizeLimitExceededError(f"Response Content-Length exceeds {max_bytes} byte limit")
+    budget_reserved = 0
+    if byte_budget is not None and cl_raw.isdigit():
+        cl_val = int(cl_raw)
+        if cl_val > 0:
+            byte_budget.reserve(cl_val)
+            budget_reserved = cl_val
+            if reserved_out is not None:
+                reserved_out[0] = budget_reserved
     read_fn = getattr(resp, "read1", None) if deadline is not None else None
     if not callable(read_fn):
         read_fn = resp.read
     total = 0
-    while True:
-        if deadline is not None:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
+    try:
+        while True:
+            if byte_budget is not None:
+                byte_budget.check_preempted()
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("HTTP response exceeded total time budget")
+                effective_timeout = min(req_timeout, rem) if req_timeout is not None else rem
+                _set_response_socket_timeout(resp, effective_timeout)
+            try:
+                chunk = read_fn(min(STREAM_CHUNK_BYTES, max_bytes - total + 1))
+            except (socket.timeout, TimeoutError) as exc:
+                raise TimeoutError("HTTP response read exceeded total time budget") from exc
+            if deadline is not None and time.monotonic() > deadline:
                 raise TimeoutError("HTTP response exceeded total time budget")
-            effective_timeout = min(req_timeout, rem) if req_timeout is not None else rem
-            _set_response_socket_timeout(resp, effective_timeout)
-        try:
-            chunk = read_fn(min(STREAM_CHUNK_BYTES, max_bytes - total + 1))
-        except (socket.timeout, TimeoutError) as exc:
-            raise TimeoutError("HTTP response read exceeded total time budget") from exc
-        if deadline is not None and time.monotonic() > deadline:
-            raise TimeoutError("HTTP response exceeded total time budget")
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > max_bytes:
-            raise SizeLimitExceededError(f"Response body exceeded {max_bytes} byte limit")
-        sink(chunk)
-    if (
-        check_complete
-        and cl_raw.isdigit()
-        and "chunked" not in hdrs.get("transfer-encoding", "").lower()
-        and total != int(cl_raw)
-    ):
-        raise IOError(f"Truncated download ({total} bytes vs Content-Length {cl_raw})")
-    return total, hdrs
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise SizeLimitExceededError(f"Response body exceeded {max_bytes} byte limit")
+            if byte_budget is not None:
+                if total > budget_reserved:
+                    extra = total - budget_reserved
+                    byte_budget.reserve(extra)
+                    budget_reserved = total
+                    if reserved_out is not None:
+                        reserved_out[0] = budget_reserved
+                else:
+                    byte_budget.check_preempted()
+            sink(chunk)
+        if (
+            check_complete
+            and cl_raw.isdigit()
+            and "chunked" not in hdrs.get("transfer-encoding", "").lower()
+            and total != int(cl_raw)
+        ):
+            raise IOError(f"Truncated download ({total} bytes vs Content-Length {cl_raw})")
+        if byte_budget is not None and budget_reserved > total:
+            byte_budget.release(budget_reserved - total)
+            budget_reserved = total
+            if reserved_out is not None:
+                reserved_out[0] = budget_reserved
+        return total, hdrs
+    except BaseException:
+        if release_budget_on_error and byte_budget is not None and budget_reserved > 0:
+            byte_budget.release(budget_reserved)
+            budget_reserved = 0
+            if reserved_out is not None:
+                reserved_out[0] = 0
+        raise
 
 
 class SafeHTTPFetcher:
@@ -944,6 +979,7 @@ class SafeHTTPFetcher:
         self, url: str, dest_part_path: Path, output_dir: Path, *,
         max_bytes: int = MAX_MEDIA_BYTES, headers: Mapping[str, str] | None = None,
         timeout: float | None = None, deadline: float | None = None,
+        byte_budget: Any | None = None,
     ) -> tuple[int, dict[str, str], str]:
         safe_part = resolve_jailed_path(output_dir, dest_part_path.name, allow_subdirs=False)
         req_timeout = self.timeout if timeout is None else timeout
@@ -952,18 +988,27 @@ class SafeHTTPFetcher:
             media_mode=True, timeout=req_timeout, deadline=deadline,
         )
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        reserved_box = [0]
         try:
             fd = os.open(safe_part, flags, 0o600)
             with os.fdopen(fd, "wb") as handle:
                 written, hdrs = _stream_bounded(
                     resp, max_bytes, handle.write, check_complete=True,
                     deadline=deadline, req_timeout=req_timeout,
+                    byte_budget=byte_budget,
+                    release_budget_on_error=False,
+                    reserved_out=reserved_box,
                 )
                 handle.flush()
             return written, hdrs, final_url
-        except Exception:
+        except BaseException:
+            # Always unlink partial temp file BEFORE releasing shared byte budget
+            # so peak live disk occupancy across concurrent workers never exceeds cap.
             if safe_part.exists() and not safe_part.is_symlink():
                 safe_part.unlink()
+            if byte_budget is not None and reserved_box[0] > 0:
+                byte_budget.release(reserved_box[0])
+                reserved_box[0] = 0
             raise
         finally:
             resp.close()

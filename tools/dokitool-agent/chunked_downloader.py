@@ -40,6 +40,7 @@ if __package__:
         _stream_bounded,
     )
     from .security import (
+        BudgetYieldError,
         HTTPStatusError,
         MAX_MEDIA_BYTES,
         STREAM_CHUNK_BYTES,
@@ -57,6 +58,7 @@ else:
         _stream_bounded,
     )
     from security import (
+        BudgetYieldError,
         HTTPStatusError,
         MAX_MEDIA_BYTES,
         STREAM_CHUNK_BYTES,
@@ -386,6 +388,7 @@ def download_url_chunked_or_stream(
     headers: Mapping[str, str] | None = None,
     timeout: float | None = None,
     deadline: float | None = None,
+    byte_budget: Any | None = None,
     _resume_lock_held: bool = False,
 ) -> tuple[int, dict[str, str], str, dict[str, Any]]:
     """Download URL to jailed part_path using concurrent Range pwrite when supported."""
@@ -403,7 +406,7 @@ def download_url_chunked_or_stream(
                 min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
                 resume=resume, keep_completed_record=keep_completed_record,
                 known_size_bytes=known_size_bytes, headers=headers,
-                timeout=timeout, deadline=deadline,
+                timeout=timeout, deadline=deadline, byte_budget=byte_budget,
             )
     return _download_url_chunked_or_stream_locked(
         fetcher, url, safe_part, safe_rec, output_dir,
@@ -411,7 +414,7 @@ def download_url_chunked_or_stream(
         min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
         resume=resume, keep_completed_record=keep_completed_record,
         known_size_bytes=known_size_bytes, headers=headers,
-        timeout=timeout, deadline=deadline,
+        timeout=timeout, deadline=deadline, byte_budget=byte_budget,
     )
 
 
@@ -432,6 +435,7 @@ def _download_url_chunked_or_stream_locked(
     headers: Mapping[str, str] | None = None,
     timeout: float | None = None,
     deadline: float | None = None,
+    byte_budget: Any | None = None,
 ) -> tuple[int, dict[str, str], str, dict[str, Any]]:
     clamped_conns = max(1, min(MAX_CONNECTIONS, int(connections)))
     req_timeout = fetcher.timeout if timeout is None else timeout
@@ -445,7 +449,7 @@ def _download_url_chunked_or_stream_locked(
     ):
         written, hdrs, final_url = fetcher.download_to_file(
             url, safe_part, output_dir, max_bytes=max_bytes, headers=headers,
-            timeout=req_timeout, deadline=deadline,
+            timeout=req_timeout, deadline=deadline, byte_budget=byte_budget,
         )
         return written, hdrs, final_url, {"mode": "stream", "connections": 1, "resumed_bytes": 0}
 
@@ -462,7 +466,7 @@ def _download_url_chunked_or_stream_locked(
             _unlink_regular_quiet(safe_rec)
             written, hdrs, final_url = fetcher.download_to_file(
                 url, safe_part, output_dir, max_bytes=max_bytes, headers=headers,
-                timeout=req_timeout, deadline=deadline,
+                timeout=req_timeout, deadline=deadline, byte_budget=byte_budget,
             )
             return written, hdrs, final_url, {"mode": "stream", "connections": 1, "resumed_bytes": 0}
         raise
@@ -474,18 +478,25 @@ def _download_url_chunked_or_stream_locked(
     if probe_status == 200:
         _unlink_regular_quiet(safe_rec)
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        reserved_box = [0]
         try:
             fd = os.open(safe_part, flags, 0o600)
             with os.fdopen(fd, "wb") as handle:
                 written, hdrs = _stream_bounded(
                     resp, max_bytes, handle.write, check_complete=True,
                     deadline=deadline, req_timeout=req_timeout,
+                    byte_budget=byte_budget,
+                    release_budget_on_error=False,
+                    reserved_out=reserved_box,
                 )
                 handle.flush()
             return written, hdrs, final_url, {"mode": "stream", "connections": 1, "resumed_bytes": 0}
-        except Exception:
-            # Non-Range 200 streams cannot be resumed; always remove partial file on error.
+        except BaseException:
+            # Non-Range 200 streams cannot be resumed; always remove partial file BEFORE releasing budget.
             _unlink_regular_quiet(safe_part)
+            if byte_budget is not None and reserved_box[0] > 0:
+                byte_budget.release(reserved_box[0])
+                reserved_box[0] = 0
             raise
         finally:
             resp.close()
@@ -501,7 +512,7 @@ def _download_url_chunked_or_stream_locked(
         _unlink_regular_quiet(safe_rec)
         written, hdrs, final_url = fetcher.download_to_file(
             url, safe_part, output_dir, max_bytes=max_bytes, headers=headers,
-            timeout=req_timeout, deadline=deadline,
+            timeout=req_timeout, deadline=deadline, byte_budget=byte_budget,
         )
         return written, hdrs, final_url, {"mode": "stream", "connections": 1, "resumed_bytes": 0}
 
@@ -512,9 +523,14 @@ def _download_url_chunked_or_stream_locked(
     if total_size < min_chunked_bytes and not resume:
         written, hdrs, final_url = fetcher.download_to_file(
             final_url, safe_part, output_dir, max_bytes=max_bytes, headers=headers,
-            timeout=req_timeout, deadline=deadline,
+            timeout=req_timeout, deadline=deadline, byte_budget=byte_budget,
         )
         return written, hdrs, final_url, {"mode": "stream", "connections": 1, "resumed_bytes": 0}
+
+    chunked_reserved = 0
+    if byte_budget is not None:
+        byte_budget.reserve(total_size)
+        chunked_reserved = total_size
 
     etag = probe_hdrs.get("etag", "").strip()
     last_modified = probe_hdrs.get("last-modified", "").strip()
@@ -701,6 +717,8 @@ def _download_url_chunked_or_stream_locked(
                                 raise IOError("Remote Last-Modified changed during chunked transfer")
 
                             while not cancel_event.is_set():
+                                if byte_budget is not None:
+                                    byte_budget.check_preempted()
                                 if deadline is not None:
                                     rem = deadline - time.monotonic()
                                     if rem <= 0:
@@ -773,9 +791,12 @@ def _download_url_chunked_or_stream_locked(
                 fd = -1
                 _unlink_regular_quiet(safe_rec)
                 _unlink_regular_quiet(safe_part)
+                if byte_budget is not None and chunked_reserved > 0:
+                    byte_budget.release(chunked_reserved)
+                    chunked_reserved = 0
                 written, hdrs, s_final = fetcher.download_to_file(
                     url, safe_part, output_dir, max_bytes=max_bytes, headers=headers,
-                    timeout=req_timeout, deadline=deadline,
+                    timeout=req_timeout, deadline=deadline, byte_budget=byte_budget,
                 )
                 return written, hdrs, s_final, {"mode": "stream", "connections": 1, "resumed_bytes": 0}
             _maybe_flush_record(True)
@@ -796,9 +817,17 @@ def _download_url_chunked_or_stream_locked(
             "resumed_bytes": resumed_bytes,
             "splits": splits_done,
         }
-    except Exception:
-        if not resume:
+    except BaseException as exc:
+        if fd >= 0:
+            os.close(fd)
+            fd = -1
+        if not resume or (isinstance(exc, (SizeLimitExceededError, BudgetYieldError)) and not reusing_part):
             _unlink_regular_quiet(safe_part)
+            if isinstance(exc, (SizeLimitExceededError, BudgetYieldError)) and not reusing_part:
+                _unlink_regular_quiet(safe_rec)
+        if byte_budget is not None and chunked_reserved > 0:
+            byte_budget.release(chunked_reserved)
+            chunked_reserved = 0
         raise
     finally:
         if fd >= 0:

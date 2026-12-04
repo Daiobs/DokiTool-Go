@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import threading
 from typing import Any, Callable, Mapping, Sequence
 import urllib.parse
 
@@ -51,6 +52,233 @@ class SecurityError(ValueError):
 
 class SizeLimitExceededError(SecurityError):
     """Raised when an HTTP response exceeds its configured hard byte cap."""
+
+
+class BudgetYieldError(RuntimeError):
+    """Internal cooperative preemption signal for lower-priority concurrent downloads."""
+
+
+class _ItemBudgetLease:
+    """Per-item byte-reservation lease bound to a SharedByteBudget."""
+
+    def __init__(self, parent: SharedByteBudget, priority: int) -> None:
+        self._parent = parent
+        self.priority = priority
+        self.reserved = 0
+        self.yield_requested = False
+        self.committing = False
+        self.closed = False
+
+    def reserve(self, delta: int) -> None:
+        self._parent._reserve_for_lease(self, delta)
+
+    def release(self, delta: int) -> None:
+        self._parent._release_for_lease(self, delta)
+
+    def release_all(self) -> None:
+        self._parent._release_all_for_lease(self)
+
+    def check_preempted(self) -> None:
+        self._parent._check_preempted(self)
+
+    def prepare_commit(self, final_bytes: int) -> None:
+        self._parent._prepare_commit(self, final_bytes)
+
+    def mark_committed(self, final_bytes: int) -> None:
+        self._parent._mark_committed(self, final_bytes)
+
+    def close(self) -> None:
+        self._parent._close_lease(self)
+
+
+class SharedByteBudget:
+    """Thread-safe cooperative cumulative byte budget bounding concurrent disk writes.
+
+    Guarantees two invariants across concurrent multi-item download workers:
+    1. Peak live disk occupancy across committed outputs + in-flight temp files
+       never exceeds `limit_bytes`.
+    2. Priority-ordered preemption (lower `priority` index wins) prevents
+       interleaved partial-chunk starvation deadlocks when multiple workers race
+       on a tight budget.
+    """
+
+    def __init__(self, limit_bytes: int) -> None:
+        self.limit_bytes = max(0, int(limit_bytes))
+        self._cond = threading.Condition()
+        self._committed = 0
+        self._leases: dict[int, _ItemBudgetLease] = {}
+        self._aborted = False
+        self._generation = 0
+
+    @property
+    def committed_bytes(self) -> int:
+        with self._cond:
+            return self._committed
+
+    def remaining_committed(self) -> int:
+        with self._cond:
+            return max(0, self.limit_bytes - self._committed)
+
+    def remaining_live(self) -> int:
+        with self._cond:
+            live = self._committed + sum(l.reserved for l in self._leases.values())
+            return max(0, self.limit_bytes - live)
+
+    def abort_all(self) -> None:
+        with self._cond:
+            self._aborted = True
+            self._generation += 1
+            for lease in self._leases.values():
+                lease.yield_requested = True
+            self._cond.notify_all()
+
+    def open_lease(self, priority: int) -> _ItemBudgetLease:
+        with self._cond:
+            lease = _ItemBudgetLease(self, priority)
+            self._leases[priority] = lease
+            return lease
+
+    def wait_for_progress(self, priority: int, after_generation: int) -> int:
+        """Wait briefly after a cooperative yield until a higher-priority item settles."""
+        with self._cond:
+            while (
+                not self._aborted
+                and self._generation == after_generation
+                and any(
+                    other.priority < priority and not other.closed
+                    for other in self._leases.values()
+                )
+            ):
+                self._cond.wait(timeout=0.05)
+            return self._generation
+
+    @property
+    def generation(self) -> int:
+        with self._cond:
+            return self._generation
+
+    def _check_preempted(self, lease: _ItemBudgetLease) -> None:
+        with self._cond:
+            if self._aborted:
+                raise BudgetYieldError("Multi-item download aborted")
+            if lease.yield_requested:
+                raise BudgetYieldError("Yielding temporary budget to higher-priority item")
+
+    def _reserve_for_lease(self, lease: _ItemBudgetLease, delta: int) -> None:
+        if delta <= 0:
+            return
+        with self._cond:
+            while True:
+                if self._aborted:
+                    raise BudgetYieldError("Multi-item download aborted")
+                if lease.yield_requested:
+                    raise BudgetYieldError("Yielding temporary budget to higher-priority item")
+                if self._committed + lease.reserved + delta > self.limit_bytes:
+                    raise SizeLimitExceededError(
+                        f"Cumulative download budget ({self.limit_bytes} bytes) exceeded"
+                    )
+                live = self._committed + sum(l.reserved for l in self._leases.values())
+                if live + delta <= self.limit_bytes:
+                    lease.reserved += delta
+                    return
+                # Preempt lower-priority (higher index) leases currently holding temp bytes.
+                preempted_any = False
+                for other in self._leases.values():
+                    if (
+                        other is not lease
+                        and not other.committing
+                        and other.priority > lease.priority
+                        and other.reserved > 0
+                    ):
+                        other.yield_requested = True
+                        preempted_any = True
+                if preempted_any:
+                    self._cond.notify_all()
+                    self._cond.wait(timeout=0.05)
+                    continue
+                # All competing reserved bytes belong to committing or higher-priority items.
+                if lease.reserved > 0:
+                    raise BudgetYieldError("Yielding temporary budget to higher-priority item")
+                # We hold 0 temp bytes: wait cleanly for active items to settle.
+                self._cond.wait(timeout=0.05)
+
+    def _release_for_lease(self, lease: _ItemBudgetLease, delta: int) -> None:
+        if delta <= 0:
+            return
+        with self._cond:
+            lease.reserved = max(0, lease.reserved - delta)
+            self._generation += 1
+            self._cond.notify_all()
+
+    def _release_all_for_lease(self, lease: _ItemBudgetLease) -> None:
+        with self._cond:
+            changed = lease.reserved > 0 or lease.yield_requested or lease.committing
+            lease.reserved = 0
+            lease.yield_requested = False
+            lease.committing = False
+            if changed:
+                self._generation += 1
+                self._cond.notify_all()
+
+    def _prepare_commit(self, lease: _ItemBudgetLease, final_bytes: int) -> None:
+        """Reserve exact `final_bytes` and lock lease against preemption before disk commit."""
+        need = max(0, int(final_bytes))
+        with self._cond:
+            while True:
+                if self._aborted:
+                    raise BudgetYieldError("Multi-item download aborted")
+                if lease.yield_requested:
+                    raise BudgetYieldError("Yielding temporary budget to higher-priority item")
+                if self._committed + need > self.limit_bytes:
+                    raise SizeLimitExceededError(
+                        f"Cumulative download budget ({self.limit_bytes} bytes) exceeded"
+                    )
+                extra = max(0, need - lease.reserved)
+                live = self._committed + sum(l.reserved for l in self._leases.values())
+                if live + extra <= self.limit_bytes:
+                    lease.reserved = need
+                    lease.committing = True
+                    return
+                preempted_any = False
+                for other in self._leases.values():
+                    if (
+                        other is not lease
+                        and not other.committing
+                        and other.priority > lease.priority
+                        and other.reserved > 0
+                    ):
+                        other.yield_requested = True
+                        preempted_any = True
+                if preempted_any:
+                    self._cond.notify_all()
+                    self._cond.wait(timeout=0.05)
+                    continue
+                if lease.reserved > 0 and extra > 0:
+                    raise BudgetYieldError("Yielding temporary budget to higher-priority item")
+                self._cond.wait(timeout=0.05)
+
+    def _mark_committed(self, lease: _ItemBudgetLease, final_bytes: int) -> None:
+        """Finalize committed bytes AFTER durable destination commit succeeds."""
+        need = max(0, int(final_bytes))
+        with self._cond:
+            lease.reserved = 0
+            lease.yield_requested = False
+            lease.committing = False
+            lease.closed = True
+            self._leases.pop(lease.priority, None)
+            self._committed += need
+            self._generation += 1
+            self._cond.notify_all()
+
+    def _close_lease(self, lease: _ItemBudgetLease) -> None:
+        with self._cond:
+            lease.reserved = 0
+            lease.yield_requested = False
+            lease.committing = False
+            lease.closed = True
+            self._leases.pop(lease.priority, None)
+            self._generation += 1
+            self._cond.notify_all()
 
 
 class HTTPStatusError(RuntimeError):
