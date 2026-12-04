@@ -4,6 +4,26 @@ All notable user-facing and operational changes to **DokiTool** are documented i
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) starting from the unified `v0.1.0` formal release baseline. Pre-`0.1.0` migration and engineering history is archived in [docs/HISTORY.md](docs/HISTORY.md).
 
+## [0.1.7] - 2026-12-04
+
+Unified `0.1.7` Phase A performance, concurrency integrity, live latency surgery, and zero-sensitivity observability release across the Go backend (Tokyo `dokitool` + Shanghai `shanghai-resolver`, **`shanghai_node_upgrade: required`**), Web SPA (`dokitool-web`, initial JS **`76.2 KB` gzip / `66.6 KB` Brotli**), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
+
+### Highlights
+- **Dev Inner-Loop Speedup & Multi-Image Gallery `@load` Guard (`#144`)**:
+  - Eliminated $O(N^2)$ `safeImageUrl` recomputation on ready multi-image galleries in `ResultGalleryCard.vue` (`10,100 -> 100` calls for 100-image galleries).
+  - Deduplicated OpenAPI JSON Schema meta-validation (`check-openapi.py`: `4.80x` faster), parallelized release script tests (`test_release_scripts.py`), batched `tsc` invocations in `extension-bridge-capability-contract.test.mjs`, and sped up `go test -race` in `shresolver` and `ytengine`.
+- **Agent CLI POSIX Cross-Process File Locks (`#145`)**:
+  - Added pure-stdlib `tools/dokitool-agent/file_lock.py` (`fcntl.flock` + `O_NOFOLLOW` symlink rejection + `fstat == lstat` inode verification loop + canonical sorted multi-lock ordering + unlink-under-lock cleanup + interrupted `rlock.acquire()` refcount rollback) protecting concurrent `--resume` downloads, `media_bundle --overwrite` atomic swaps, and subtitle file writes across POSIX OS processes (explicitly scoping non-POSIX/Windows `fcntl=None` fallback to in-process thread serialization only), backed by real multi-process and `SIGKILL` recovery regression tests.
+- **Live Latency Surgery Across Instagram, Douyin, Xiaohongshu, Bilibili & Tokyo `shresolver` DNS (`#146`)**:
+  - Fixed deterministic Instagram `/p/` `LocalBusy` early-return bug that discarded in-flight `nativeCh` results without changing `/p/` routing priority.
+  - Short-circuited Douyin `probe.Originals` attempt 2 strictly when attempt 1 parses a valid, audible, 64-hex-fingerprinted sub-4K `moov` (cutting sub-4K upstream dispatches by 50% while preserving full 2-dispatch recovery for 4K, silent, and anomalous objects; requires synchronized Shanghai worker upgrade).
+  - Capped Douyin degraded Japan fallback probe at `2.5s` when Shanghai already timed out with verified domestic renditions (leaving Shanghai-offline fallback uncapped), and tightened Tokyo `shresolver` backup-mirror-only DNS caller timeout to `450ms` while preserving dual public-IP anti-SSRF checks and `30s` TTL.
+  - Added opt-in bounded staggered CDN hedging (`750ms` delay, max `2` in-flight, HTTP `429` sequential backoff to concurrency `1`, clean `probeCtx` timeout exit) for Xiaohongshu `originVideoKey` probing.
+  - Added 30s/256-entry LRU `/view` cache (`3 -> 1` upstream calls on 3-P parses), zero-JSON-roundtrip isomorphic `normalizeLegacyInMemory` (`5.35x` faster, `-71.4%` B/op, differential-verified against `legacyWire` and `php-baseline.json`), and zero-alloc `PreparePublic` fast-skip for Bilibili.
+- **Zero-Sensitivity Observability Telemetry & Production-Calibrated Loadtest (`#147`)**:
+  - Added YouTube Helper `Finalize` latency/outcome telemetry (rendered in `YouTubeHelperCard.vue`), persistent daily `synthetic_probe_total` and `youtube_finalize_*` / `tiktok_finalize_*` counters, heuristic `by_traffic_source` (`organic`/`patrol`/`smoke`, read-only with zero rate-limit bypass), `endpoint_signals` (`parse_requests`, `resolve_requests`, `bilibili_explicit_part_requests`, `bilibili_multi_part_parses`), and per-host `shresolver` DNS telemetry (`dns_host_timeouts`, `dns_host_errors`, `dns_non_public_rejected`) synced across `genstatstypes`, OpenAPI, and JSON Schema contracts.
+  - Added `backend/cmd/loadtest -profile prod-calibrated` aligned to live Shanghai worker latency and split YouTube/Social slow pools.
+
 ## [0.1.6] - 2026-12-04
 
 Unified `0.1.6` cross-surface adaptive HLS delegation, architecture health & legacy userscript retirement, empirical initial-load performance governance, and fail-closed public docs SSOT release across the Web SPA (`dokitool-web`, initial JS **`76.2 KB` gzip / `66.7 KB` Brotli**), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, zero permission-surface changes, zero Go backend production changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
