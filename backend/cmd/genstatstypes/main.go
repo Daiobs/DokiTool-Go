@@ -70,6 +70,7 @@ var fieldOverrides = map[string]fieldOverride{
 	"YouTubeHelperStatsSnapshot.finalize_latency_max_ms": {optional: true},
 	"RequestStatsSnapshot.by_traffic_source":             {optional: true},
 	"RequestStatsSnapshot.endpoint_signals":              {optional: true},
+	"RequestEndpointSignals.bilibili_multi_part_parses":  {optional: true},
 	"DailyStatsBucket.synthetic_probe_total":             {optional: true},
 	"DailyStatsBucket.youtube_finalize_ok":               {optional: true},
 	"DailyStatsBucket.youtube_finalize_failed":           {optional: true},

@@ -1151,6 +1151,7 @@ def check_with_jsonschema(spec: dict, require_installed: bool = True) -> dict:
                 "parse_requests": 1,
                 "resolve_requests": 1,
                 "bilibili_explicit_part_requests": 1,
+                "bilibili_multi_part_parses": 1,
             },
             "by_platform_code_channel": [
                 {"platform": "douyin", "code": "OK", "channel": "owner", "count": 1},

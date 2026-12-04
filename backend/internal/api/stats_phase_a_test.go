@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -103,6 +104,9 @@ func TestClassifyTrafficSourceAndAdmissionObservabilityOnly(t *testing.T) {
 
 func TestEndpointSignalsParseResolveAndBilibiliExplicitPart(t *testing.T) {
 	biliAdapter := AdapterFunc(func(_ context.Context, source string, now int64) (unified.Object, error) {
+		if strings.Contains(source, "BV1single1111") {
+			return makeSyntheticEnvelope("bilibili", source, now, "", "part-1"), nil
+		}
 		return makeSyntheticEnvelope("bilibili", source, now, "", "part-1", "part-2"), nil
 	})
 	h, err := New(makeStatsTestCatalog(t), map[string]Adapter{
@@ -124,27 +128,79 @@ func TestEndpointSignalsParseResolveAndBilibiliExplicitPart(t *testing.T) {
 		}
 	}
 
-	// 1. Bilibili with explicit ?p=2 (miss) + repeat (cache hit) -> 2 parse_requests, 2 bilibili_explicit_part_requests
+	// 1. Bilibili multi-P with explicit ?p=2 (miss) + repeat (cache hit) -> 2 parse_requests, 2 explicit_part, 2 multi_part
 	biliPart2 := "/api/parse?schema_version=1.0&url=" + url.QueryEscape("https://www.bilibili.com/video/BV1xx411c7mD?p=2")
 	call(biliPart2)
 	call(biliPart2)
 
-	// 2. Bilibili bare URL (no ?p=) -> 1 parse_request, 0 bilibili_explicit_part_requests
-	call("/api/parse?schema_version=1.0&url=" + url.QueryEscape("https://www.bilibili.com/video/BV1xx411c7mD"))
+	// 2. Bilibili bare multi-P URL (no ?p=) -> miss + cache hit -> 2 parse_requests, 0 explicit_part, 2 multi_part
+	biliBareMulti := "/api/parse?schema_version=1.0&url=" + url.QueryEscape("https://www.bilibili.com/video/BV1xx411c7mD")
+	call(biliBareMulti)
+	call(biliBareMulti)
 
-	// 3. Bilibili /api/resolve with ?p=3 -> 1 resolve_request, 1 bilibili_explicit_part_request
+	// 3. Bilibili single-P bare URL -> 1 parse_request, 0 explicit_part, 0 multi_part
+	call("/api/parse?schema_version=1.0&url=" + url.QueryEscape("https://www.bilibili.com/video/BV1single1111"))
+
+	// 4. Bilibili /api/resolve with ?p=3 -> 1 resolve_request, 1 explicit_part, 1 multi_part
 	call("/api/resolve?schema_version=1.0&item_id=part-2&url=" + url.QueryEscape("https://www.bilibili.com/video/BV1xx411c7mD?p=3"))
 
-	// 4. Non-Bilibili URL carrying ?p=2 must NOT count as bilibili_explicit_part_requests
+	// 5. Non-Bilibili URL carrying ?p=2 must NOT count as bilibili_explicit_part_requests or bilibili_multi_part_parses
 	call("/api/parse?schema_version=1.0&url=" + url.QueryEscape("https://www.douyin.com/video/7400000000000000099?p=2"))
 
 	snap := h.Stats().Snapshot()
 	sig := snap.Requests.EndpointSignals
-	if sig.ParseRequests != 4 || sig.ResolveRequests != 1 || sig.BilibiliExplicitPartRequests != 3 {
-		t.Fatalf("endpoint_signals = %+v, want {Parse:4 Resolve:1 BilibiliExplicitPart:3}", sig)
+	if sig.ParseRequests != 6 || sig.ResolveRequests != 1 || sig.BilibiliExplicitPartRequests != 3 || sig.BilibiliMultiPartParses != 5 {
+		t.Fatalf("endpoint_signals = %+v, want {Parse:6 Resolve:1 BilibiliExplicitPart:3 BilibiliMultiPart:5}", sig)
 	}
 	if sig.ParseRequests+sig.ResolveRequests != snap.Requests.Total {
 		t.Fatalf("parse+resolve (%d) != total (%d)", sig.ParseRequests+sig.ResolveRequests, snap.Requests.Total)
+	}
+}
+
+func TestFinalizePrecheckRejectionsDoNotIncrementFinalizeCounters(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 4, 10, 30, 0, 0, shanghaiZone)
+	h, err := New(makeStatsTestCatalog(t), map[string]Adapter{}, func() time.Time { return fixedNow }, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	h.stats.clock = func() time.Time { return fixedNow }
+
+	// 1. Unconfigured endpoints (404) must not increment daily finalize counters.
+	for _, path := range []string{"/api/youtube/finalize?schema_version=1.0", "/api/tiktok/finalize?schema_version=1.0"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, bytes.NewReader([]byte(`{}`))))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("unconfigured %s status = %d, want 404", path, rec.Code)
+		}
+	}
+
+	// 2. Configured endpoints rejecting HTTP pre-checks (405 method, 409 schema_version, 400 oversized body)
+	// must NOT increment daily finalize counters.
+	h.SetYouTubeHelper(stubHelperFinalizer{status: http.StatusOK})
+	h.SetTikTokFinalizer(stubHelperFinalizer{status: http.StatusOK})
+	oversized := bytes.Repeat([]byte("a"), 513<<10)
+	for _, base := range []string{"/api/youtube/finalize", "/api/tiktok/finalize"} {
+		rec405 := httptest.NewRecorder()
+		h.ServeHTTP(rec405, httptest.NewRequest(http.MethodGet, base+"?schema_version=1.0", nil))
+		if rec405.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("GET %s status = %d, want 405", base, rec405.Code)
+		}
+		rec409 := httptest.NewRecorder()
+		h.ServeHTTP(rec409, httptest.NewRequest(http.MethodPost, base, bytes.NewReader([]byte(`{}`))))
+		if rec409.Code != http.StatusConflict {
+			t.Fatalf("missing schema_version %s status = %d, want 409", base, rec409.Code)
+		}
+		rec400 := httptest.NewRecorder()
+		h.ServeHTTP(rec400, httptest.NewRequest(http.MethodPost, base+"?schema_version=1.0", bytes.NewReader(oversized)))
+		if rec400.Code != http.StatusBadRequest {
+			t.Fatalf("oversized body %s status = %d, want 400", base, rec400.Code)
+		}
+	}
+
+	today := h.Stats().Snapshot().Daily[DailyStatsWindowDays-1]
+	if today.YouTubeFinalizeOK != 0 || today.YouTubeFinalizeFailed != 0 ||
+		today.TikTokFinalizeOK != 0 || today.TikTokFinalizeFailed != 0 {
+		t.Fatalf("HTTP/unconfigured pre-check rejections must not increment finalize counters: %+v", today)
 	}
 }
 

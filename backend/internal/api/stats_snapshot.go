@@ -362,6 +362,7 @@ func (s *Stats) Snapshot() StatsSnapshot {
 				ParseRequests:                s.parseRequests.Load(),
 				ResolveRequests:              s.resolveRequests.Load(),
 				BilibiliExplicitPartRequests: s.bilibiliExplicitPartRequests.Load(),
+				BilibiliMultiPartParses:      s.bilibiliMultiPartParses.Load(),
 			},
 			ByPlatformCodeChannel: cells,
 		},

@@ -22,23 +22,28 @@ type RequestChannelBreakdown struct {
 }
 
 // RequestTrafficSourceBreakdown separates parse/resolve requests into organic
-// traffic vs automated DokiTool patrol/smoke probes classified strictly from
-// User-Agent for observability only (never grants rate-limit or admission bypass).
+// traffic vs automated DokiTool patrol/smoke probes inferred heuristically from
+// the unauthenticated User-Agent header (observability only; not a trusted
+// identity and never grants rate-limit or admission exemptions).
 type RequestTrafficSourceBreakdown struct {
 	Organic uint64 `json:"organic"`
 	Patrol  uint64 `json:"patrol"`
 	Smoke   uint64 `json:"smoke"`
 }
 
-// RequestEndpointSignals exposes low-cardinality route and query-shape signals
-// for capacity planning without recording any URLs, IDs, or query values.
+// RequestEndpointSignals exposes low-cardinality route and query/response-shape
+// signals for capacity planning without recording any URLs, IDs, or query values.
 type RequestEndpointSignals struct {
 	ParseRequests                uint64 `json:"parse_requests"`
 	ResolveRequests              uint64 `json:"resolve_requests"`
 	BilibiliExplicitPartRequests uint64 `json:"bilibili_explicit_part_requests"`
+	BilibiliMultiPartParses      uint64 `json:"bilibili_multi_part_parses"`
 }
 
 // RequestStatsSnapshot summarizes parse/resolve request outcomes across closed dimensions.
+// Because Snapshot reads independent lock-free atomic groups without a stop-the-world
+// barrier, sums across Total, ByTrafficSource, and EndpointSignals may differ transiently
+// by in-flight requests under active load and converge to exact equality at quiescence.
 type RequestStatsSnapshot struct {
 	Total                 uint64                        `json:"total"`
 	ByChannel             RequestChannelBreakdown       `json:"by_channel"`

@@ -316,6 +316,7 @@ type Stats struct {
 	parseRequests                atomic.Uint64
 	resolveRequests              atomic.Uint64
 	bilibiliExplicitPartRequests atomic.Uint64
+	bilibiliMultiPartParses      atomic.Uint64
 	cacheCh                      [numCh]cacheAtomicCounters
 	latency                      [numCh]apiAtomicHistogram
 	hasShSrc                     atomic.Bool
@@ -536,11 +537,13 @@ type parseRequestMeta struct {
 	trafficSource        string
 	isResolve            bool
 	bilibiliExplicitPart bool
+	bilibiliMultiPart    bool
 }
 
-// ClassifyTrafficSource maps a request User-Agent into the closed three-value
-// observability vocabulary ("organic", "patrol", "smoke"). It is strictly for
-// read-only metrics and never affects admission, caching, or rate limits.
+// ClassifyTrafficSource heuristically maps an unauthenticated request User-Agent
+// into the closed three-value observability vocabulary ("organic", "patrol",
+// "smoke"). It is NOT a trusted identity and never affects admission, caching,
+// or rate limits.
 func ClassifyTrafficSource(userAgent string) string {
 	ua := strings.TrimSpace(userAgent)
 	switch {
@@ -606,6 +609,9 @@ func (s *Stats) recordRequestMeta(meta parseRequestMeta) bool {
 	}
 	if meta.bilibiliExplicitPart {
 		s.bilibiliExplicitPartRequests.Add(1)
+	}
+	if meta.bilibiliMultiPart {
+		s.bilibiliMultiPartParses.Add(1)
 	}
 	return srcIdx != srcOrganicIdx
 }

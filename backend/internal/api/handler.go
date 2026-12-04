@@ -374,6 +374,7 @@ func (h *Handler) tryServeFreshCachedParseProbe(w http.ResponseWriter, r *http.R
 	if !fresh {
 		return false
 	}
+	reqMeta.bilibiliMultiPart = probe.platform == "bilibili" && res.multiItem
 	h.stats.recordCachedParseWithMeta(probe.platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
 	if key != nil {
 		key.recordCachedParseStatus(res.status)
@@ -734,6 +735,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			cbCode = ""
 		}
 		h.cb.Finish(platform, cbCode, halfOpenGen, h.now())
+		reqMeta.bilibiliMultiPart = platform == "bilibili" && res.multiItem
 		h.recordParseTelemetry(platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
 		writeResponse(w, res)
 		return
@@ -762,6 +764,7 @@ func (h *Handler) serveCachedParse(
 		if authKey, _ := authKeyFromContext(r.Context()); authKey != nil {
 			authKey.counters.cacheHits.Add(1)
 		}
+		reqMeta.bilibiliMultiPart = platform == "bilibili" && res.multiItem
 		h.stats.recordCachedParseWithMeta(platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
 		w.Header().Set("X-DokiTool-Cache", "hit")
 		writeResponse(w, res)
@@ -774,6 +777,7 @@ func (h *Handler) serveCachedParse(
 		if authKey, _ := authKeyFromContext(r.Context()); authKey != nil {
 			authKey.counters.cacheHits.Add(1)
 		}
+		reqMeta.bilibiliMultiPart = platform == "bilibili" && res.multiItem
 		h.stats.recordCachedParseWithMeta(platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
 		w.Header().Set("X-DokiTool-Cache", "hit")
 		writeResponse(w, res)
@@ -792,6 +796,7 @@ func (h *Handler) serveCachedParse(
 				if staleRes, ok := h.cache.getStaleLocked(key, now, curSnap.Cache.StaleIfErrorTTL); ok {
 					h.cache.mu.Unlock()
 					h.stats.recordCacheStaleHit(channel)
+					reqMeta.bilibiliMultiPart = platform == "bilibili" && staleRes.multiItem
 					h.recordParseTelemetry(platform, staleRes.platform, staleRes.code, channel, reqMeta, time.Since(wallStart))
 					w.Header().Set("X-DokiTool-Cache", "stale")
 					writeResponse(w, staleRes)
@@ -826,6 +831,7 @@ func (h *Handler) serveCachedParse(
 			h.stats.recordCacheStaleHit(channel)
 			w.Header().Set("X-DokiTool-Cache", "stale")
 		}
+		reqMeta.bilibiliMultiPart = platform == "bilibili" && call.res.multiItem
 		h.recordParseTelemetry(platform, call.res.platform, call.res.code, channel, reqMeta, time.Since(wallStart))
 		writeResponse(w, call.res)
 	case <-r.Context().Done():
@@ -1090,8 +1096,12 @@ func (h *Handler) executeParse(
 		return errorResult(502, "解析接口合同校验失败", actualPlatform)
 	}
 	res, ok := encodeResponse(200, payload)
-	if platform == PlatformGeneric && ok {
-		res.platform = actualPlatform
+	if ok {
+		if platform == PlatformGeneric {
+			res.platform = actualPlatform
+		} else if platform == "bilibili" {
+			res.multiItem = len(unified.Slice(unified.Map(payload["data"])["items"])) > 1
+		}
 	}
 	return res, payload, ok
 }

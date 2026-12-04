@@ -2336,21 +2336,22 @@
           "patrol",
           "smoke"
         ],
+        "description": "Heuristic observability split inferred from the unauthenticated User-Agent header (not a trusted identity; never affects admission or rate limits). Read lock-free independently from requests.total so totals may differ transiently under active load and converge at quiescence.",
         "properties": {
           "organic": {
             "type": "integer",
             "minimum": 0,
-            "description": "Parse/resolve requests from standard visitors and API clients (non-probe User-Agent)."
+            "description": "Parse/resolve requests whose User-Agent does not match a DokiTool probe prefix."
           },
           "patrol": {
             "type": "integer",
             "minimum": 0,
-            "description": "Automated capability patrol probes classified by DokiTool-Patrol User-Agent (observability only; grants no admission bypass)."
+            "description": "Heuristic count of requests bearing a DokiTool-Patrol User-Agent prefix (observability only; not a trusted identity and grants no admission bypass)."
           },
           "smoke": {
             "type": "integer",
             "minimum": 0,
-            "description": "Automated prod-smoke or Stage 2 browser smoke probes classified by User-Agent (observability only; grants no admission bypass)."
+            "description": "Heuristic count of requests bearing a DokiTool-ProdSmoke or DokiTool-Stage2BrowserSmoke User-Agent prefix (observability only; not a trusted identity and grants no admission bypass)."
           }
         }
       },
@@ -2362,6 +2363,7 @@
           "resolve_requests",
           "bilibili_explicit_part_requests"
         ],
+        "description": "Low-cardinality route and query/response-shape signals read lock-free without a global barrier (exact equality with requests.total at quiescence).",
         "properties": {
           "parse_requests": {
             "type": "integer",
@@ -2377,6 +2379,11 @@
             "type": "integer",
             "minimum": 0,
             "description": "Cumulative Bilibili parse/resolve requests whose input URL carried an explicit positive ?p=N part parameter."
+          },
+          "bilibili_multi_part_parses": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cumulative HTTP 200 OK Bilibili parse/resolve responses (uncached or cached) whose returned item list contains more than 1 part, capturing multi-P usage even on bare BVID URLs without ?p=."
           }
         }
       },
@@ -3444,27 +3451,27 @@
           "synthetic_probe_total": {
             "type": "integer",
             "minimum": 0,
-            "description": "Automated patrol/smoke parse/resolve probes recorded on this date (persisted across restarts)."
+            "description": "Heuristic count of parse/resolve requests with patrol/smoke User-Agent prefixes recorded on this date (observability only; persisted across restarts)."
           },
           "youtube_finalize_ok": {
             "type": "integer",
             "minimum": 0,
-            "description": "Successful POST /api/youtube/finalize requests recorded on this date (persisted across restarts)."
+            "description": "POST /api/youtube/finalize executions returning HTTP 200 and code='OK' after passing HTTP/policy pre-checks (persisted across restarts; excludes 404 unconfigured, 401/503 policy rejections, 405, 409, and 400 body-read/limit failures)."
           },
           "youtube_finalize_failed": {
             "type": "integer",
             "minimum": 0,
-            "description": "Failed POST /api/youtube/finalize requests recorded on this date (persisted across restarts)."
+            "description": "POST /api/youtube/finalize executions failing inside Helper.Finalize after passing HTTP/policy pre-checks (persisted across restarts; 1:1 aligned with youtube_helper.finalize_errors)."
           },
           "tiktok_finalize_ok": {
             "type": "integer",
             "minimum": 0,
-            "description": "Successful POST /api/tiktok/finalize requests recorded on this date (persisted across restarts)."
+            "description": "POST /api/tiktok/finalize executions returning HTTP 200 and code='OK' after passing HTTP/policy pre-checks (persisted across restarts; 1:1 aligned with tiktok.finalize_ok)."
           },
           "tiktok_finalize_failed": {
             "type": "integer",
             "minimum": 0,
-            "description": "Failed POST /api/tiktok/finalize requests recorded on this date (persisted across restarts)."
+            "description": "POST /api/tiktok/finalize executions failing inside TikTok Finalize after passing HTTP/policy pre-checks (persisted across restarts; 1:1 aligned with tiktok.finalize_failed)."
           },
           "latency_ms": {
             "$ref": "#/components/schemas/DailyLatencySummary"
@@ -4013,17 +4020,17 @@
           "finalize_requests": {
             "type": "integer",
             "minimum": 0,
-            "description": "Cumulative POST /api/youtube/finalize calls processed since startup."
+            "description": "Cumulative POST /api/youtube/finalize calls entering Helper.Finalize after HTTP/policy pre-checks (excludes 404 unconfigured, 401/503 policy/breaker rejections, 405, 409, and 400 body-read/limit failures)."
           },
           "finalize_ok": {
             "type": "integer",
             "minimum": 0,
-            "description": "Cumulative HTTP 200 OK POST /api/youtube/finalize responses since startup."
+            "description": "Cumulative Helper.Finalize calls returning HTTP 200 with code='OK' (1:1 aligned with daily youtube_finalize_ok)."
           },
           "finalize_errors": {
             "type": "integer",
             "minimum": 0,
-            "description": "Cumulative non-200 POST /api/youtube/finalize responses since startup."
+            "description": "Cumulative Helper.Finalize calls returning any non-OK outcome including disabled kill-switch, unconfigured sandbox, bad JSON, or solver error (1:1 aligned with daily youtube_finalize_failed)."
           },
           "finalize_latency_sum_ms": {
             "type": "integer",

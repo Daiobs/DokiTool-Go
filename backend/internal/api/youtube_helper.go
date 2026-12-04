@@ -148,7 +148,7 @@ func (h *Handler) serveYouTubeHelper(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
 		payload, status := h.youtubeHelper.Finalize(ctx, body, debug == "1")
-		h.stats.RecordYouTubeFinalize(status == http.StatusOK)
+		h.stats.RecordYouTubeFinalize(status == http.StatusOK && unified.Str(payload["code"]) == "OK")
 		send(w, status, payload)
 	default:
 		sendError(w, 404, "接口不存在")

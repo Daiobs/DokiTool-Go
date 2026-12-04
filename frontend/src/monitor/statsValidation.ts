@@ -356,7 +356,11 @@ export function isValidStatsSnapshot(raw: unknown): raw is StatsSnapshot {
       !isNonNegFiniteNum(raw.requests.endpoint_signals.resolve_requests) ||
       !isNonNegFiniteNum(
         raw.requests.endpoint_signals.bilibili_explicit_part_requests,
-      ))
+      ) ||
+      (raw.requests.endpoint_signals.bilibili_multi_part_parses !== undefined &&
+        !isNonNegFiniteNum(
+          raw.requests.endpoint_signals.bilibili_multi_part_parses,
+        )))
   ) {
     return false;
   }

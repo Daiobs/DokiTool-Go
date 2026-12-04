@@ -19,6 +19,7 @@ export interface RequestEndpointSignals {
   parse_requests: number;
   resolve_requests: number;
   bilibili_explicit_part_requests: number;
+  bilibili_multi_part_parses?: number;
 }
 
 export interface PlatformOutcomeCount {
