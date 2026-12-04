@@ -200,6 +200,8 @@ export type DownloadMessageKey =
   | "err_task_state_unknown_clear"
   | "err_ext_connect_failed"
   | "err_ext_comm_lost"
+  | "err_ext_cancel_unconfirmed"
+  | "err_ext_state_unconfirmed"
   | "err_ext_download_failed"
   | "err_refresh_missing_entry"
   | "err_refresh_not_ext_eligible"
@@ -568,6 +570,14 @@ const MESSAGE_TEMPLATES: Record<DownloadMessageKey, { zh: string; en: string }> 
     zh: "与 Chrome 扩展通信中断，请检查扩展下载队列",
     en: "Lost connection to Chrome extension — check the extension download queue.",
   },
+  err_ext_cancel_unconfirmed: {
+    zh: "无法确认原扩展任务已取消，已阻止重复下载；请检查扩展下载队列或稍后重试",
+    en: "Could not confirm the previous extension task was cancelled; duplicate download prevented — check the extension queue or retry later.",
+  },
+  err_ext_state_unconfirmed: {
+    zh: "无法确认原扩展任务状态，已暂停切换下载以避免重复保存；请检查扩展下载队列或重连后重试",
+    en: "Could not verify the previous extension task; skipped fallback to avoid duplicate downloads — check the extension queue or retry after reconnecting.",
+  },
   err_ext_download_failed: {
     zh: "Chrome 扩展下载失败",
     en: "Chrome extension download failed",
@@ -925,6 +935,8 @@ const KNOWN_EXACT_ERROR_TO_EN: Record<string, string> = {
   "原任务失效，请重新解析": "Previous task expired — please parse again.",
   "连接 Chrome 扩展失败，请确认扩展已启用": "Failed to connect to Chrome extension — please confirm it is enabled.",
   "与 Chrome 扩展通信中断，请检查扩展下载队列": "Lost connection to Chrome extension — check the extension download queue.",
+  "无法确认原扩展任务已取消，已阻止重复下载；请检查扩展下载队列或稍后重试": "Could not confirm the previous extension task was cancelled; duplicate download prevented — check the extension queue or retry later.",
+  "无法确认原扩展任务状态，已暂停切换下载以避免重复保存；请检查扩展下载队列或重连后重试": "Could not verify the previous extension task; skipped fallback to avoid duplicate downloads — check the extension queue or retry after reconnecting.",
   "Chrome 扩展下载失败": "Chrome extension download failed",
   "扩展下载失败": "Extension download failed",
   "请检查浏览器下载列表": "Please check your browser downloads list",

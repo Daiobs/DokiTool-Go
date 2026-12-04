@@ -253,6 +253,8 @@ export function useMediaDownload({
     runExtensionBridgeDownload,
     tryDelegateOptionalExtensionBridge,
     tryHandleExtensionBridgeEnqueue,
+    hasUnconfirmedExtensionTask,
+    reconcileUnconfirmedBeforeWebRetry,
   } = createExtensionBridgeRunner({
     videoStore,
     apiContext,
@@ -345,6 +347,27 @@ export function useMediaDownload({
       sourceContexts.delete(downloadId);
       showToast(t("toast_duplicate_task"), "info");
       return;
+    }
+    if (hasUnconfirmedExtensionTask(downloadId)) {
+      if (!ownsTask(downloadId, controller)) {
+        videoStore.updateDownload(downloadId, {
+          abortController: controller,
+          status: "preparing",
+          statusText: t("status_ext_connecting"),
+          statusMessage: createLocalizedMessage("status_ext_connecting"),
+          error: null,
+          errorMessage: null,
+        });
+      }
+      const settled = await reconcileUnconfirmedBeforeWebRetry({
+        id: downloadId,
+        controller,
+        preferCancel: false,
+      });
+      if (settled !== "proceed" && settled !== "none") {
+        return;
+      }
+      if (!ownsTask(downloadId, controller)) return;
     }
     const deliveryId =
       globalThis.crypto?.randomUUID?.() ??
@@ -1055,6 +1078,22 @@ export function useMediaDownload({
     );
     return (async () => {
       try {
+        if (
+          !refresh &&
+          retryId !== undefined &&
+          hasUnconfirmedExtensionTask(id)
+        ) {
+          const settled = await reconcileUnconfirmedBeforeWebRetry({
+            id,
+            controller,
+            preferCancel: Boolean(options?.autoRefreshUsed),
+            snapshot,
+          });
+          if (settled !== "proceed" && settled !== "none") {
+            return settled === "handled_true";
+          }
+          if (!ownsTask(id, controller)) return false;
+        }
         let refreshedMedia: UnifiedMedia | null = null;
         let { item, target } = await resolvedTarget(
           snapshot,
@@ -1075,6 +1114,22 @@ export function useMediaDownload({
           },
         );
         if (!ownsTask(id, controller)) return false;
+        if (
+          refresh &&
+          retryId !== undefined &&
+          hasUnconfirmedExtensionTask(id)
+        ) {
+          const settled = await reconcileUnconfirmedBeforeWebRetry({
+            id,
+            controller,
+            preferCancel: true,
+            snapshot,
+          });
+          if (settled !== "proceed" && settled !== "none") {
+            return settled === "handled_true";
+          }
+          if (!ownsTask(id, controller)) return false;
+        }
         const delivery = target.variant.delivery;
         if (
           refresh &&

@@ -46,6 +46,7 @@ let cachedPing: CachedPingEntry | null = null;
 let lastNotifiedStateKey = "";
 let nextBridgeRpcSeq = 0;
 let latestAuthoritativeSeq = 0;
+let latestLiveResponseSeq = 0;
 let cacheInvalidationEpoch = 0;
 let latestBridgeState: ExtensionBridgeState = {
   connected: false,
@@ -89,14 +90,40 @@ function notifyBridgeState(state: ExtensionBridgeState): void {
   }
 }
 
+function isLiveAuthenticatedBridgeResponse(
+  resp: ExtensionRpcResponse<unknown>,
+): boolean {
+  if (resp.ok) return true;
+  if (resp.code === "FORBIDDEN_ORIGIN") return false;
+  if (resp.code && PING_INVALIDATING_CODES.has(resp.code)) return false;
+  return true;
+}
+
+function recordLiveBridgeResponse(rpcSeq: number): void {
+  if (rpcSeq > latestLiveResponseSeq) {
+    latestLiveResponseSeq = rpcSeq;
+  }
+}
+
 function commitAuthoritativeBridgeState(
   rpcSeq: number,
   nextState: ExtensionBridgeState,
 ): ExtensionBridgeState {
-  if (rpcSeq < latestAuthoritativeSeq) {
+  // Reject stale commits whose sequence predates a newer authoritative state,
+  // and reject stale disconnect commits whose sequence predates any newer live
+  // authenticated RPC response (e.g. an older Ping timing out after a newer
+  // business RPC already succeeded) without blocking a legitimate in-flight
+  // Ping from committing its capability snapshot.
+  if (
+    rpcSeq < latestAuthoritativeSeq ||
+    (!nextState.connected && rpcSeq < latestLiveResponseSeq)
+  ) {
     return cloneBridgeState(latestBridgeState);
   }
   latestAuthoritativeSeq = rpcSeq;
+  if (nextState.connected) {
+    recordLiveBridgeResponse(rpcSeq);
+  }
   latestBridgeState = cloneBridgeState(nextState);
   syncWebSaveFilePickerPreference(
     latestBridgeState.connected && latestBridgeState.useSaveFilePicker,
@@ -205,6 +232,8 @@ async function sendExternalExtensionMessageWithSeq<
       clearTimeout(timer);
       if (!resp.ok && resp.code && PING_INVALIDATING_CODES.has(resp.code)) {
         commitAuthoritativeBridgeState(rpcSeq, DISCONNECTED_EXTENSION_STATE);
+      } else if (isLiveAuthenticatedBridgeResponse(resp)) {
+        recordLiveBridgeResponse(rpcSeq);
       }
       resolve(resp);
     };

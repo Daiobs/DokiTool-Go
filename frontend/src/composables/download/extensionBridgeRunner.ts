@@ -644,6 +644,382 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
     })();
   }
 
+  function markUnconfirmedTaskBlocked(params: {
+    id: number;
+    rec: UnconfirmedExtTaskRecord;
+    statusKey: "status_cancel_unconfirmed" | "status_state_pending";
+    errorKey: "err_ext_cancel_unconfirmed" | "err_ext_state_unconfirmed";
+    errorCode?: string;
+    snapshot?: ItemSnapshot;
+  }): void {
+    const { id, rec, statusKey, errorKey, errorCode, snapshot } = params;
+    // Keep the unconfirmed record keyed by its known extTaskId so reconnect
+    // reconciliation or a later retry can still inspect/reattach/adopt it.
+    unconfirmedExtTasks.set(id, rec);
+    const errMsg = t(errorKey);
+    videoStore.updateDownload(id, {
+      extTaskId: rec.extTaskId,
+      status: "failed",
+      statusText: t(statusKey),
+      statusMessage: createLocalizedMessage(statusKey),
+      extPhase: "failed",
+      extErrorCode: errorCode,
+      error: errMsg,
+      errorMessage: createLocalizedMessage(errorKey),
+      speed: 0,
+      abortController: null,
+      refreshAvailable: snapshot
+        ? refreshable(snapshot)
+        : Boolean(taskFor(id)?.refreshAvailable),
+    });
+    showToast(errMsg, "warning", 5000);
+  }
+
+  function createExtensionCancelListener(params: {
+    bridge: typeof import("../../services/extensionBridge");
+    id: number;
+    extTaskId: string;
+    record: UnconfirmedExtTaskRecord;
+  }): () => void {
+    const { bridge, id, extTaskId, record } = params;
+    return () => {
+      unconfirmedExtTasks.delete(id);
+      const restoreIfStillOwnedAndIdle = () => {
+        const current = taskFor(id);
+        if (
+          current &&
+          current.extTaskId === extTaskId &&
+          current.abortController === null
+        ) {
+          unconfirmedExtTasks.set(id, record);
+        }
+      };
+      void bridge
+        .cancelExtensionTask(extTaskId)
+        .then((resp) => {
+          const confirmedStopped =
+            (resp.ok && resp.data.cancelled === true) ||
+            (!resp.ok &&
+              typeof resp.code === "string" &&
+              DEFINITIVE_MISSING_POLL_CODES.has(resp.code));
+          if (!confirmedStopped) {
+            restoreIfStillOwnedAndIdle();
+          }
+        })
+        .catch(() => {
+          restoreIfStillOwnedAndIdle();
+        });
+    };
+  }
+
+  function reattachRunningExtensionTask(params: {
+    bridge: typeof import("../../services/extensionBridge");
+    id: number;
+    controller: AbortController;
+    rec: UnconfirmedExtTaskRecord;
+    filename: string;
+    payload: WebExtEnqueuePayload;
+    st: {
+      filename?: string;
+      phase: WebExtTaskPhase;
+      statusText?: string;
+      progress?: number;
+      loadedBytes?: number;
+      totalBytes?: number;
+      totalIsExact?: boolean;
+      speedBytesPerSec?: number;
+    };
+    snapshot?: ItemSnapshot;
+    autoRefreshUsed?: boolean;
+    enqueueOptions?: BridgeEnqueueItemOptions;
+  }): void {
+    const {
+      bridge,
+      id,
+      controller,
+      rec,
+      filename,
+      payload,
+      st,
+      snapshot,
+      autoRefreshUsed,
+      enqueueOptions,
+    } = params;
+    const activeRecord: UnconfirmedExtTaskRecord = {
+      extTaskId: rec.extTaskId,
+      filename,
+      payload,
+      startedAt: rec.startedAt,
+      snapshot: snapshot ?? rec.snapshot,
+      autoRefreshUsed: autoRefreshUsed ?? rec.autoRefreshUsed,
+      enqueueOptions: enqueueOptions ?? rec.enqueueOptions,
+    };
+    const activeCancelListener = createExtensionCancelListener({
+      bridge,
+      id,
+      extTaskId: rec.extTaskId,
+      record: activeRecord,
+    });
+    controller.signal.addEventListener("abort", activeCancelListener, {
+      once: true,
+    });
+    videoStore.updateDownload(id, {
+      abortController: controller,
+    });
+    applyRunningExtensionStatus(
+      id,
+      rec.extTaskId,
+      filename,
+      payload,
+      rec.startedAt,
+      st,
+    );
+    startExtensionStatusPolling({
+      bridge,
+      id,
+      controller,
+      activeExtTaskId: rec.extTaskId,
+      activeCancelListener,
+      filename,
+      payload,
+      startedAt: rec.startedAt,
+      snapshot: activeRecord.snapshot,
+      autoRefreshUsed: activeRecord.autoRefreshUsed,
+      enqueueOptions: activeRecord.enqueueOptions,
+    });
+  }
+
+  /**
+   * Settles a previously acknowledged extension task (`extTaskId` known, but
+   * status polling lost contact or an earlier cancel was unconfirmed) BEFORE
+   * allowing a fresh `WEB_EXT_ENQUEUE_MEDIA` or pure-Web fallback.
+   *
+   * Guarantee boundary (NOT distributed exactly-once):
+   * - Covered: once `WEB_EXT_ENQUEUE_MEDIA` returns `taskId`, subsequent
+   *   polling loss, reconnects, cancel failures, `cancelled:false` responses,
+   *   and fallback retries fail closed or adopt/reattach to prevent unintended
+   *   duplicate downloads.
+   * - Not covered: if `WEB_EXT_ENQUEUE_MEDIA` itself created a task in the
+   *   extension but its RPC response was lost (`BRIDGE_TIMEOUT` / channel drop)
+   *   before Web received `taskId`, Web has no `extTaskId` to probe or cancel.
+   */
+  async function settlePrevUnconfirmedExtensionTask(params: {
+    bridge: typeof import("../../services/extensionBridge");
+    id: number;
+    controller: AbortController;
+    rec: UnconfirmedExtTaskRecord;
+    mode: "cancel_for_replace" | "reattach_or_probe";
+    filename: string;
+    payload: WebExtEnqueuePayload;
+    snapshot?: ItemSnapshot;
+    autoRefreshUsed?: boolean;
+    enqueueOptions?: BridgeEnqueueItemOptions;
+  }): Promise<
+    | { outcome: "proceed" }
+    | { outcome: "handled"; accepted: boolean }
+  > {
+    const {
+      bridge,
+      id,
+      controller,
+      rec,
+      mode,
+      filename,
+      payload,
+      snapshot,
+      autoRefreshUsed,
+      enqueueOptions,
+    } = params;
+
+    if (mode === "cancel_for_replace") {
+      const cancelResp = await bridge.cancelExtensionTask(rec.extTaskId);
+      checkAbort(controller.signal);
+      if (!ownsTask(id, controller)) {
+        return { outcome: "handled", accepted: false };
+      }
+
+      if (cancelResp.ok && cancelResp.data.cancelled === true) {
+        unconfirmedExtTasks.delete(id);
+        return { outcome: "proceed" };
+      }
+
+      if (
+        !cancelResp.ok &&
+        typeof cancelResp.code === "string" &&
+        DEFINITIVE_MISSING_POLL_CODES.has(cancelResp.code)
+      ) {
+        unconfirmedExtTasks.delete(id);
+        return { outcome: "proceed" };
+      }
+
+      if (!cancelResp.ok) {
+        markUnconfirmedTaskBlocked({
+          id,
+          rec,
+          statusKey: "status_cancel_unconfirmed",
+          errorKey: "err_ext_cancel_unconfirmed",
+          errorCode: cancelResp.code || "CANCEL_UNCONFIRMED",
+          snapshot,
+        });
+        return { outcome: "handled", accepted: false };
+      }
+
+      // `cancelResp.ok && cancelResp.data.cancelled === false`:
+      // Verify the actual task state before proceeding — in the extension
+      // `cancelled:false` usually means the task already reached a terminal
+      // state (`completed`, `failed`, or `cancelled`), or an abnormal/race
+      // state left it running. Never blindly enqueue a duplicate.
+      const verifyResp = await bridge.getExtensionTaskStatus(rec.extTaskId);
+      checkAbort(controller.signal);
+      if (!ownsTask(id, controller)) {
+        return { outcome: "handled", accepted: false };
+      }
+
+      if (verifyResp.ok) {
+        const st = verifyResp.data;
+        if (st.status === "completed") {
+          unconfirmedExtTasks.delete(id);
+          applyCompletedExtensionStatus(
+            id,
+            rec.extTaskId,
+            filename,
+            rec.startedAt,
+            st,
+          );
+          return { outcome: "handled", accepted: true };
+        }
+        if (st.status === "failed" || st.status === "cancelled") {
+          unconfirmedExtTasks.delete(id);
+          return { outcome: "proceed" };
+        }
+        // Task is still active despite `cancelled:false`: fail closed so we
+        // never duplicate an in-progress download.
+        markUnconfirmedTaskBlocked({
+          id,
+          rec,
+          statusKey: "status_cancel_unconfirmed",
+          errorKey: "err_ext_cancel_unconfirmed",
+          errorCode: "CANCEL_UNCONFIRMED",
+          snapshot,
+        });
+        return { outcome: "handled", accepted: false };
+      }
+
+      if (
+        typeof verifyResp.code === "string" &&
+        DEFINITIVE_MISSING_POLL_CODES.has(verifyResp.code)
+      ) {
+        unconfirmedExtTasks.delete(id);
+        return { outcome: "proceed" };
+      }
+
+      markUnconfirmedTaskBlocked({
+        id,
+        rec,
+        statusKey: "status_cancel_unconfirmed",
+        errorKey: "err_ext_cancel_unconfirmed",
+        errorCode: verifyResp.code || "CANCEL_UNCONFIRMED",
+        snapshot,
+      });
+      return { outcome: "handled", accepted: false };
+    }
+
+    // `mode === "reattach_or_probe"`
+    const prevStatus = await bridge.getExtensionTaskStatus(rec.extTaskId);
+    checkAbort(controller.signal);
+    if (!ownsTask(id, controller)) {
+      return { outcome: "handled", accepted: false };
+    }
+
+    if (prevStatus.ok) {
+      const st = prevStatus.data;
+      unconfirmedExtTasks.delete(id);
+      if (st.status === "completed") {
+        applyCompletedExtensionStatus(
+          id,
+          rec.extTaskId,
+          filename,
+          rec.startedAt,
+          st,
+        );
+        return { outcome: "handled", accepted: true };
+      }
+      if (st.status === "failed" || st.status === "cancelled") {
+        return { outcome: "proceed" };
+      }
+      reattachRunningExtensionTask({
+        bridge,
+        id,
+        controller,
+        rec,
+        filename,
+        payload,
+        st,
+        snapshot,
+        autoRefreshUsed,
+        enqueueOptions,
+      });
+      return { outcome: "handled", accepted: true };
+    }
+
+    if (
+      typeof prevStatus.code === "string" &&
+      DEFINITIVE_MISSING_POLL_CODES.has(prevStatus.code)
+    ) {
+      unconfirmedExtTasks.delete(id);
+      return { outcome: "proceed" };
+    }
+
+    // Prior extension task could not be verified: fail closed without creating
+    // a duplicate extension task or falling back blindly to pure Web.
+    markUnconfirmedTaskBlocked({
+      id,
+      rec,
+      statusKey: "status_state_pending",
+      errorKey: "err_ext_state_unconfirmed",
+      errorCode: prevStatus.code,
+      snapshot,
+    });
+    return { outcome: "handled", accepted: false };
+  }
+
+  function hasUnconfirmedExtensionTask(id: number): boolean {
+    return unconfirmedExtTasks.has(id);
+  }
+
+  async function reconcileUnconfirmedBeforeWebRetry(params: {
+    id: number;
+    controller: AbortController;
+    preferCancel: boolean;
+    snapshot?: ItemSnapshot;
+  }): Promise<"none" | "proceed" | "handled_true" | "handled_false"> {
+    const rec = unconfirmedExtTasks.get(params.id);
+    if (!rec) return "none";
+    try {
+      const bridge = await loadExtensionBridge();
+      ensureBridgeReconnectSubscription(bridge);
+      checkAbort(params.controller.signal);
+      if (!ownsTask(params.id, params.controller)) return "handled_false";
+      const settled = await settlePrevUnconfirmedExtensionTask({
+        bridge,
+        id: params.id,
+        controller: params.controller,
+        rec,
+        mode: params.preferCancel ? "cancel_for_replace" : "reattach_or_probe",
+        filename: rec.filename,
+        payload: rec.payload,
+        snapshot: params.snapshot ?? rec.snapshot,
+        autoRefreshUsed: params.preferCancel || rec.autoRefreshUsed,
+        enqueueOptions: rec.enqueueOptions,
+      });
+      if (settled.outcome === "proceed") return "proceed";
+      return settled.accepted ? "handled_true" : "handled_false";
+    } catch (error) {
+      finalizeBridgeTaskError(params.id, params.controller, error);
+      return "handled_false";
+    }
+  }
+
   async function reconcileUnconfirmedExtTasks(
     bridge: typeof import("../../services/extensionBridge"),
   ): Promise<void> {
@@ -675,6 +1051,7 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
             DEFINITIVE_MISSING_POLL_CODES.has(statusResp.code)
           ) {
             unconfirmedExtTasks.delete(id);
+            videoStore.updateDownload(id, { extTaskId: undefined });
           }
           continue;
         }
@@ -737,35 +1114,16 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
           continue;
         }
         // Task is still actively running in the extension: reattach polling and
-        // restore cancel control so the task is neither orphaned nor duplicated.
+        // restore cancel control so the known extTaskId is neither orphaned nor duplicated.
         const controller = new AbortController();
-        const activeCancelListener = () => {
-          unconfirmedExtTasks.delete(id);
-          void bridge.cancelExtensionTask(rec.extTaskId).catch(() => {});
-        };
-        controller.signal.addEventListener("abort", activeCancelListener, {
-          once: true,
-        });
-        videoStore.updateDownload(id, {
-          abortController: controller,
-        });
-        applyRunningExtensionStatus(
-          id,
-          rec.extTaskId,
-          rec.filename,
-          rec.payload,
-          rec.startedAt,
-          st,
-        );
-        startExtensionStatusPolling({
+        reattachRunningExtensionTask({
           bridge,
           id,
           controller,
-          activeExtTaskId: rec.extTaskId,
-          activeCancelListener,
+          rec,
           filename: rec.filename,
           payload: rec.payload,
-          startedAt: rec.startedAt,
+          st,
           snapshot: rec.snapshot,
           autoRefreshUsed: rec.autoRefreshUsed,
           enqueueOptions: rec.enqueueOptions,
@@ -950,23 +1308,28 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
         checkAbort(controller.signal);
         if (!ownsTask(id, controller)) return false;
 
-        const cancelPrevUnconfirmedOnFallback = () => {
-          if (prevUnconfirmed) {
-            unconfirmedExtTasks.delete(id);
-            void bridge
-              .cancelExtensionTask(prevUnconfirmed.extTaskId)
-              .catch(() => {});
-          }
-        };
-
         if (params.verifyRequiredCapability) {
           const requiredCap = WEB_ENQUEUE_KIND_TO_CAPABILITY[payload.kind];
           const extState = await pingExtensionForDownload(bridge);
           checkAbort(controller.signal);
           if (!ownsTask(id, controller)) return false;
           if (!extState.connected) {
+            if (prevUnconfirmed) {
+              // Extension is currently unreachable while a previously
+              // acknowledged task (`prevUnconfirmed.extTaskId`) has an unknown
+              // outcome: fail closed and preserve tracking instead of dropping
+              // the record or starting a duplicate pure-Web fallback.
+              markUnconfirmedTaskBlocked({
+                id,
+                rec: prevUnconfirmed,
+                statusKey: "status_state_pending",
+                errorKey: "err_ext_state_unconfirmed",
+                errorCode: "EXTENSION_UNAVAILABLE",
+                snapshot,
+              });
+              return false;
+            }
             if (params.onBridgeUnavailable) {
-              cancelPrevUnconfirmedOnFallback();
               return await params.onBridgeUnavailable();
             }
             const toastKey =
@@ -998,7 +1361,23 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
             )
           ) {
             if (params.onBridgeUnavailable) {
-              cancelPrevUnconfirmedOnFallback();
+              if (prevUnconfirmed) {
+                const settled = await settlePrevUnconfirmedExtensionTask({
+                  bridge,
+                  id,
+                  controller,
+                  rec: prevUnconfirmed,
+                  mode: "cancel_for_replace",
+                  filename,
+                  payload,
+                  snapshot,
+                  autoRefreshUsed: params.autoRefreshUsed,
+                  enqueueOptions: params.enqueueOptions,
+                });
+                if (settled.outcome === "handled") {
+                  return settled.accepted;
+                }
+              }
               return await params.onBridgeUnavailable();
             }
             markExtensionUpgradeRequired(id, "UNSUPPORTED_CAPABILITY");
@@ -1006,119 +1385,36 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
           }
         }
 
-        // Before enqueuing a retry for a task whose previous status polling lost
-        // contact, probe or cancel the prior extension task to prevent orphaned
-        // background downloads and duplicate files.
+        // Before enqueuing a retry for a task whose previous status polling
+        // lost contact (or whose earlier cancel was unconfirmed), explicitly
+        // probe or confirm cancellation of the known extTaskId so we never
+        // blind-enqueue a duplicate or silently drop unconfirmed tracking.
         if (prevUnconfirmed) {
-          if (params.autoRefreshUsed) {
-            unconfirmedExtTasks.delete(id);
-            await bridge
-              .cancelExtensionTask(prevUnconfirmed.extTaskId)
-              .catch(() => {});
-            checkAbort(controller.signal);
-            if (!ownsTask(id, controller)) return false;
-          } else {
-            const prevStatus = await bridge.getExtensionTaskStatus(
-              prevUnconfirmed.extTaskId,
-            );
-            checkAbort(controller.signal);
-            if (!ownsTask(id, controller)) return false;
-            if (prevStatus.ok) {
-              const st = prevStatus.data;
-              unconfirmedExtTasks.delete(id);
-              if (st.status === "completed") {
-                applyCompletedExtensionStatus(
-                  id,
-                  prevUnconfirmed.extTaskId,
-                  filename,
-                  prevUnconfirmed.startedAt,
-                  st,
-                );
-                return true;
-              }
-              if (st.status !== "failed" && st.status !== "cancelled") {
-                extTaskId = prevUnconfirmed.extTaskId;
-                cancelListener = () => {
-                  if (extTaskId) {
-                    unconfirmedExtTasks.delete(id);
-                    void bridge.cancelExtensionTask(extTaskId).catch(() => {});
-                  }
-                };
-                controller.signal.addEventListener("abort", cancelListener, {
-                  once: true,
-                });
-                applyRunningExtensionStatus(
-                  id,
-                  extTaskId,
-                  filename,
-                  payload,
-                  prevUnconfirmed.startedAt,
-                  st,
-                );
-                const activeExtTaskId = extTaskId;
-                const activeCancelListener = cancelListener;
-                cancelListener = null;
-                startExtensionStatusPolling({
-                  bridge,
-                  id,
-                  controller,
-                  activeExtTaskId,
-                  activeCancelListener,
-                  filename,
-                  payload,
-                  startedAt: prevUnconfirmed.startedAt,
-                  snapshot,
-                  autoRefreshUsed: params.autoRefreshUsed,
-                  enqueueOptions: params.enqueueOptions,
-                });
-                return true;
-              }
-            } else if (
-              typeof prevStatus.code === "string" &&
-              DEFINITIVE_MISSING_POLL_CODES.has(prevStatus.code)
-            ) {
-              unconfirmedExtTasks.delete(id);
-            } else {
-              // Extension still unreachable while probing prior task: do NOT blind-enqueue
-              // a duplicate task; preserve unconfirmed record or cleanly fall back.
-              if (
-                params.onBridgeUnavailable &&
-                (params.fallbackOnAllEnqueueErrors ||
-                  (prevStatus.code &&
-                    EXTENSION_DIRECT_FALLBACK_CODES.has(prevStatus.code)))
-              ) {
-                cancelPrevUnconfirmedOnFallback();
-                return await params.onBridgeUnavailable();
-              }
-              const rawErr = prevStatus.error || "";
-              const errMsg = rawErr
-                ? localizeDownloadError(
-                    rawErr,
-                    undefined,
-                    getLocale(),
-                    prevStatus.code,
-                  )
-                : t("err_ext_comm_lost");
-              videoStore.updateDownload(id, {
-                extTaskId: prevUnconfirmed.extTaskId,
-                status: "failed",
-                statusText: t("status_ext_failed"),
-                statusMessage: createLocalizedMessage("status_ext_failed"),
-                extPhase: "failed",
-                extErrorCode: prevStatus.code,
-                error: errMsg,
-                errorMessage: rawErr
-                  ? null
-                  : createLocalizedMessage("err_ext_comm_lost"),
-                speed: 0,
-                abortController: null,
-              });
-              showToast(errMsg, "error", 5000);
-              return false;
-            }
+          const settled = await settlePrevUnconfirmedExtensionTask({
+            bridge,
+            id,
+            controller,
+            rec: prevUnconfirmed,
+            mode: params.autoRefreshUsed
+              ? "cancel_for_replace"
+              : "reattach_or_probe",
+            filename,
+            payload,
+            snapshot,
+            autoRefreshUsed: params.autoRefreshUsed,
+            enqueueOptions: params.enqueueOptions,
+          });
+          if (settled.outcome === "handled") {
+            return settled.accepted;
           }
         }
 
+        // Note: `unconfirmedExtTasks` guarantees reconciliation/fail-closed
+        // duplicate prevention only AFTER `WEB_EXT_ENQUEUE_MEDIA` acknowledges
+        // an `extTaskId`. If `WEB_EXT_ENQUEUE_MEDIA` itself times out after the
+        // extension created a task but before the response reached Web, Web has
+        // no `extTaskId` to probe or cancel (best-effort, not distributed
+        // exactly-once enqueue).
         const enq = await bridge.enqueueMediaViaExtension(payload);
         if (!enq.ok) {
           bridge.invalidateExtensionPingCache();
@@ -1170,12 +1466,20 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
           checkAbort(controller.signal);
           return false;
         }
-        cancelListener = () => {
-          if (extTaskId) {
-            unconfirmedExtTasks.delete(id);
-            void bridge.cancelExtensionTask(extTaskId).catch(() => {});
-          }
-        };
+        cancelListener = createExtensionCancelListener({
+          bridge,
+          id,
+          extTaskId,
+          record: {
+            extTaskId,
+            filename,
+            payload,
+            startedAt,
+            snapshot,
+            autoRefreshUsed: params.autoRefreshUsed,
+            enqueueOptions: params.enqueueOptions,
+          },
+        });
         controller.signal.addEventListener("abort", cancelListener, {
           once: true,
         });
@@ -1547,5 +1851,7 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
     tryDelegateOptionalExtensionBridge,
     buildExtensionBridgeSpec,
     tryHandleExtensionBridgeEnqueue,
+    hasUnconfirmedExtensionTask,
+    reconcileUnconfirmedBeforeWebRetry,
   };
 }
