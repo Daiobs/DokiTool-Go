@@ -6,7 +6,14 @@
  * `index.html`, immutable long-cache for `/assets/*`) and precompressed `.br`/`.gz`
  * sidecar negotiation, then drives Headless Chrome (`--headless=new`) over CDP to
  * measure Cold/Warm initial load across Broadband, Fast 4G (4x CPU), and Slow 4G
- * (4x CPU), plus parse-click-to-ResultSection-rendered interaction latency.
+ * (4x CPU), plus synthetic client-side Parse->Result render latency.
+ *
+ * Methodology boundary:
+ * - `Parse->Result` intercepts `/api/parse` with a local synthetic Unified v1
+ *   response to isolate async parse-chunk loading + Vue rendering latency; it does
+ *   NOT measure live upstream platform parsing or network round-trip latency.
+ * - Simulated CDP network/CPU profiles provide repeatable relative regression
+ *   baselines rather than direct production RUM measurements.
  *
  * Usage:
  *   node scripts/measure-load-perf.mjs [--runs=3] [--json]
@@ -626,7 +633,7 @@ async function main() {
     } else {
       console.log(`DokiTool Headless Chrome Performance Benchmark (median of ${runs} runs):`);
       console.log(
-        "| Profile | FCP | LCP | Ready | TBT | CLS | Script | Layout | JS Xfer | HTML Xfer | Total Xfer | Parse->Result |",
+        "| Profile | FCP | LCP | Ready | TBT | CLS | Script | Layout | JS Xfer | HTML Xfer | Total Xfer | Parse->Result (Synthetic) |",
       );
       console.log("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
       for (const [name, data] of Object.entries(summary)) {
@@ -635,6 +642,9 @@ async function main() {
           `| ${name} | ${m.fcpMs}ms | ${m.lcpMs}ms | ${m.readyMs}ms | ${m.tbtMs}ms | ${m.cls} | ${m.scriptMs}ms | ${m.layoutMs}ms | ${(m.jsTransferBytes / 1024).toFixed(1)} KB | ${(m.htmlTransferBytes / 1024).toFixed(1)} KB | ${(m.totalTransferBytes / 1024).toFixed(1)} KB | ${m.parseInteractionMs !== null ? `${m.parseInteractionMs}ms` : "—"} |`,
         );
       }
+      console.log(
+        "\nNote: Parse->Result uses a local synthetic /api/parse fixture to isolate client async-chunk load and Vue render latency; it does not measure live upstream platform parsing latency.",
+      );
       console.log("\nJSON:\n" + JSON.stringify(summary, null, 2));
     }
   } finally {
