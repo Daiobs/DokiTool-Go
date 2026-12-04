@@ -251,6 +251,52 @@ test("B6 OPFS semantics 2: createContiguousWriteCoalescer batches 128x16KiB into
   assert.equal(writes.length, 1);
 });
 
+test("B6 OPFS semantics 2b (#151 ownership contract): reusing & mutating a scratch Uint8Array after append() never corrupts buffered or flushed bytes", async () => {
+  const retainedChunks = [];
+  const coalescer = writeCoalescerMod.createContiguousWriteCoalescer({
+    thresholdBytes: 8,
+    async write(chunk) {
+      // Retain raw reference without copying to verify sink isolation too
+      retainedChunks.push(chunk);
+    },
+  });
+
+  // Case 1: Caller reuses a single 3-byte scratch buffer across multiple sub-threshold appends
+  const scratch = new Uint8Array([1, 2, 3]);
+  await coalescer.append(scratch);
+  scratch.set([0xff, 0xff, 0xff]); // Mutate immediately after append()!
+
+  scratch.set([4, 5, 6]);
+  await coalescer.append(scratch);
+  scratch.fill(0xee);
+
+  // Case 2: Next append crosses threshold (6 + 3 > 8) -> flushes [1..6], buffers [7, 8, 9]
+  scratch.set([7, 8, 9]);
+  await coalescer.append(scratch);
+  scratch.fill(0xdd);
+
+  // Case 3: >= threshold single chunk immediately flushes buffered [7, 8, 9] and writes [10..17]
+  const bigScratch = new Uint8Array([10, 11, 12, 13, 14, 15, 16, 17]);
+  await coalescer.append(bigScratch);
+  bigScratch.fill(0xcc); // Mutate immediately after append()!
+
+  // Case 4: Trailing sub-threshold chunk + explicit flush
+  scratch.set([18, 19, 20]);
+  await coalescer.append(scratch);
+  scratch.fill(0xbb);
+  await coalescer.flush();
+
+  const combined = [];
+  for (const c of retainedChunks) {
+    combined.push(...c);
+  }
+  assert.deepEqual(
+    combined,
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+    "mutating caller scratch buffers after append() must NEVER corrupt coalesced writes",
+  );
+});
+
 test("B6 OPFS semantics 3: createCoalescedZipSink handles in-RAM writeAt patching, out-of-buffer writeAt, in/pre-buffer truncate, and dirty discard on cleanup", async () => {
   const opfs = createInstrumentedMockOpfs();
   const opener = opfsSinkMod.createOpfsSinkOpener({

@@ -34,7 +34,14 @@ export interface ContiguousWriteCoalescer {
   readonly pendingBytes: number;
   readonly committedBytes: number;
   readonly committedOffset: number;
-  /** Buffers `chunk` and automatically flushes once `pendingBytes >= thresholdBytes`. */
+  /**
+   * Copies and buffers `chunk` into the coalescer's internal staging buffer,
+   * automatically flushing once `pendingBytes >= thresholdBytes`.
+   *
+   * Ownership contract: callers may freely mutate or reuse `chunk` immediately
+   * after `append()` resolves (including BYOB / scratch-buffer readers);
+   * buffered bytes are copied synchronously and never alias the caller's view.
+   */
   append(chunk: Uint8Array): Promise<void>;
   /** Flushes all buffered bytes to the underlying sink. Returns bytes flushed. */
   flush(): Promise<number>;
@@ -80,16 +87,11 @@ export function createContiguousWriteCoalescer(
       ? options.startOffset
       : 0;
   let committedBytes = 0;
-  let pendingParts: Uint8Array[] = [];
+  let stageBuf: Uint8Array | null = null;
   let pendingBytes = 0;
 
-  const flush = async (): Promise<number> => {
-    if (pendingBytes <= 0) return 0;
-    const bytesToFlush = pendingBytes;
-    const parts = pendingParts;
-    pendingParts = [];
-    pendingBytes = 0;
-    const batch = mergeByteParts(parts, bytesToFlush);
+  const writeBatch = async (batch: Uint8Array): Promise<number> => {
+    const bytesToFlush = batch.byteLength;
     const writePos = baseOffset + committedBytes;
     try {
       if (writeAtFn) {
@@ -104,6 +106,24 @@ export function createContiguousWriteCoalescer(
     committedBytes += bytesToFlush;
     options.onCommitted?.(bytesToFlush, baseOffset + committedBytes);
     return bytesToFlush;
+  };
+
+  const flush = async (): Promise<number> => {
+    if (pendingBytes <= 0 || !stageBuf) return 0;
+    const bytesToFlush = pendingBytes;
+    const buf = stageBuf;
+    pendingBytes = 0;
+    // When flushing a full threshold buffer, hand `buf` directly (single copy total)
+    // and allocate lazily on the next append; for partial flushes, slice an owned copy
+    // so retained sink references can never alias subsequent staged writes.
+    let batch: Uint8Array;
+    if (bytesToFlush === buf.byteLength) {
+      stageBuf = null;
+      batch = buf;
+    } else {
+      batch = buf.slice(0, bytesToFlush);
+    }
+    return writeBatch(batch);
   };
 
   return {
@@ -121,7 +141,22 @@ export function createContiguousWriteCoalescer(
     },
     async append(chunk: Uint8Array): Promise<void> {
       if (!chunk || chunk.byteLength === 0) return;
-      pendingParts.push(chunk);
+      if (chunk.byteLength >= thresholdBytes) {
+        if (pendingBytes > 0) {
+          await flush();
+        }
+        // Defensive copy protects against callers reusing `chunk` after append()
+        // when the underlying sink retains the Uint8Array reference.
+        await writeBatch(chunk.slice());
+        return;
+      }
+      if (pendingBytes + chunk.byteLength > thresholdBytes) {
+        await flush();
+      }
+      if (!stageBuf) {
+        stageBuf = new Uint8Array(thresholdBytes);
+      }
+      stageBuf.set(chunk, pendingBytes);
       pendingBytes += chunk.byteLength;
       if (pendingBytes >= thresholdBytes) {
         await flush();
@@ -129,12 +164,12 @@ export function createContiguousWriteCoalescer(
     },
     flush,
     discard(): void {
-      pendingParts = [];
       pendingBytes = 0;
+      stageBuf = null;
     },
     resetOffset(newStartOffset: number): void {
-      pendingParts = [];
       pendingBytes = 0;
+      stageBuf = null;
       baseOffset = Math.max(0, Math.floor(newStartOffset));
       committedBytes = 0;
     },
