@@ -4,6 +4,7 @@ Zero third-party dependencies (Python 3.9+ standard library only).
 """
 from __future__ import annotations
 
+from collections import deque
 import http.client
 import ipaddress
 import os
@@ -186,6 +187,18 @@ def build_safe_opener(
     return opener
 
 
+class _InflightDNS:
+    """Singleflight slot coalescing concurrent cold DNS lookups for one (host, port)."""
+
+    __slots__ = ("done", "generation", "ips", "error")
+
+    def __init__(self, generation: int) -> None:
+        self.done = threading.Event()
+        self.generation = generation
+        self.ips: tuple[str, ...] = ()
+        self.error: BaseException | None = None
+
+
 class _PinnedConnectionPool:
     """Bounded thread-safe HTTP/1.1 Keep-Alive pool keyed by (scheme, host, port, pinned_ip)."""
 
@@ -200,22 +213,75 @@ class _PinnedConnectionPool:
         self._max_idle_total = max(1, int(max_idle_total))
         self._max_idle_per_key = max(1, int(max_idle_per_key))
         self._idle_ttl = max(1.0, float(idle_ttl))
-        self._idle: dict[tuple[str, str, int, str], list[tuple[http.client.HTTPConnection, float]]] = {}
+        self._sweep_interval = min(5.0, self._idle_ttl / 2.0)
+        self._last_sweep_ts = 0.0
+        self._idle: dict[tuple[str, str, int, str], deque[tuple[http.client.HTTPConnection, float]]] = {}
+        # Global insertion order for O(1)-amortized oldest eviction; stale entries are discarded lazily.
+        self._fifo: deque[tuple[tuple[str, str, int, str], http.client.HTTPConnection]] = deque()
         self._total_idle = 0
         self._closed = False
 
-    def _evict_expired_locked(self, now: float) -> list[http.client.HTTPConnection]:
+    def _evict_key_expired_locked(
+        self, key: tuple[str, str, int, str], dq: deque[tuple[http.client.HTTPConnection, float]], now: float
+    ) -> list[http.client.HTTPConnection]:
+        to_close: list[http.client.HTTPConnection] = []
+        while dq and (now - dq[0][1]) >= self._idle_ttl:
+            conn, _ = dq.popleft()
+            self._total_idle -= 1
+            to_close.append(conn)
+        if not dq:
+            self._idle.pop(key, None)
+        return to_close
+
+    def _evict_expired_locked(self, now: float, *, force: bool = False) -> list[http.client.HTTPConnection]:
+        if not force and (now - self._last_sweep_ts) < self._sweep_interval:
+            return []
+        self._last_sweep_ts = now
         to_close: list[http.client.HTTPConnection] = []
         empty_keys: list[tuple[str, str, int, str]] = []
         for key, dq in self._idle.items():
             while dq and (now - dq[0][1]) >= self._idle_ttl:
-                conn, _ = dq.pop(0)
+                conn, _ = dq.popleft()
                 self._total_idle -= 1
                 to_close.append(conn)
             if not dq:
                 empty_keys.append(key)
         for key in empty_keys:
             del self._idle[key]
+        if self._total_idle == 0:
+            self._fifo.clear()
+        return to_close
+
+    def _evict_global_oldest_locked(self) -> list[http.client.HTTPConnection]:
+        to_close: list[http.client.HTTPConnection] = []
+        while self._total_idle >= self._max_idle_total and self._idle:
+            evicted = False
+            while self._fifo:
+                cand_key, cand_conn = self._fifo.popleft()
+                dq = self._idle.get(cand_key)
+                if dq and dq[0][0] is cand_conn:
+                    dq.popleft()
+                    self._total_idle -= 1
+                    if not dq:
+                        del self._idle[cand_key]
+                    to_close.append(cand_conn)
+                    evicted = True
+                    break
+            if not evicted:
+                # Defensive fallback if _fifo drifted behind LIFO pops.
+                oldest_key: tuple[str, str, int, str] | None = None
+                oldest_ts = float("inf")
+                for k, q in self._idle.items():
+                    if q and q[0][1] < oldest_ts:
+                        oldest_ts = q[0][1]
+                        oldest_key = k
+                if oldest_key is None:
+                    break
+                old_conn, _ = self._idle[oldest_key].popleft()
+                self._total_idle -= 1
+                if not self._idle[oldest_key]:
+                    del self._idle[oldest_key]
+                to_close.append(old_conn)
         return to_close
 
     def borrow(
@@ -231,8 +297,12 @@ class _PinnedConnectionPool:
             for ip in pinned_ips:
                 key = (scheme, host, port, ip)
                 dq = self._idle.get(key)
+                if not dq:
+                    continue
+                stale.extend(self._evict_key_expired_locked(key, dq, now))
+                dq = self._idle.get(key)
                 while dq:
-                    conn, ts = dq.pop()  # LIFO keeps hottest keep-alive socket warm
+                    conn, ts = dq.pop()  # LIFO keeps hottest keep-alive socket warm (O(1))
                     self._total_idle -= 1
                     if not dq:
                         del self._idle[key]
@@ -256,28 +326,28 @@ class _PinnedConnectionPool:
             if self._closed or conn.sock is None:
                 to_close.append(conn)
             else:
-                to_close.extend(self._evict_expired_locked(now))
-                dq = self._idle.setdefault(key, [])
+                force_sweep = self._total_idle >= self._max_idle_total
+                to_close.extend(self._evict_expired_locked(now, force=force_sweep))
+                dq = self._idle.get(key)
+                if dq is None:
+                    dq = deque()
+                    self._idle[key] = dq
                 if len(dq) >= self._max_idle_per_key:
-                    old_conn, _ = dq.pop(0)
+                    old_conn, _ = dq.popleft()
                     self._total_idle -= 1
                     to_close.append(old_conn)
-                while self._total_idle >= self._max_idle_total and self._idle:
-                    oldest_key: tuple[str, str, int, str] | None = None
-                    oldest_ts = float("inf")
-                    for k, q in self._idle.items():
-                        if q and q[0][1] < oldest_ts:
-                            oldest_ts = q[0][1]
-                            oldest_key = k
-                    if oldest_key is None:
-                        break
-                    old_conn, _ = self._idle[oldest_key].pop(0)
-                    self._total_idle -= 1
-                    if not self._idle[oldest_key]:
-                        del self._idle[oldest_key]
-                    to_close.append(old_conn)
+                if self._total_idle >= self._max_idle_total:
+                    to_close.extend(self._evict_global_oldest_locked())
                 dq.append((conn, now))
+                self._fifo.append((key, conn))
                 self._total_idle += 1
+                # Prevent unbounded growth of lazy-discarded _fifo entries under heavy LIFO churn.
+                if len(self._fifo) > self._max_idle_total * 4:
+                    self._fifo = deque(
+                        (k, c)
+                        for k, q in self._idle.items()
+                        for c, _ts in q
+                    )
         for c in to_close:
             try:
                 c.close()
@@ -292,6 +362,7 @@ class _PinnedConnectionPool:
                 for conn, _ in dq:
                     to_close.append(conn)
             self._idle.clear()
+            self._fifo.clear()
             self._total_idle = 0
         for conn in to_close:
             try:
@@ -495,6 +566,8 @@ class SafeHTTPFetcher:
         self._pool = _PinnedConnectionPool()
         self._dns_lock = threading.Lock()
         self._dns_cache: dict[tuple[str, int], tuple[tuple[str, ...], float]] = {}
+        self._dns_inflight: dict[tuple[str, int], _InflightDNS] = {}
+        self._dns_generation = 0
 
     def close(self) -> None:
         """Close all idle keep-alive sockets held by this fetcher."""
@@ -514,17 +587,19 @@ class SafeHTTPFetcher:
         if not norm:
             return
         with self._dns_lock:
+            self._dns_generation += 1
             for k in [k for k in self._dns_cache if k[0] == norm]:
                 del self._dns_cache[k]
 
     def _validate_hop(
         self, url: str, *, allow_loopback: bool, media_mode: bool,
         enforce_standard_ports: bool | None = None,
+        deadline: float | None = None,
     ) -> tuple[urllib.parse.SplitResult, tuple[str, ...]]:
         if self._url_validator is None:
             use_std_ports = media_mode if enforce_standard_ports is None else enforce_standard_ports
             ports = self._allowed_media_ports if use_std_ports else None
-            # Only use short-lived public-IP DNS cache when default system resolver is active.
+            # Only use short-lived public-IP DNS cache + singleflight when default system resolver is active.
             if self._resolver is None:
                 parsed_no_dns, literal_ips = validate_and_resolve_remote_url(
                     url, allow_loopback=allow_loopback, resolve_dns=False,
@@ -538,6 +613,9 @@ class SafeHTTPFetcher:
                 if not is_loopback_host(host):
                     cache_key = (host, eff_port)
                     now = time.monotonic()
+                    flight: _InflightDNS | None = None
+                    is_leader = False
+                    start_gen = 0
                     with self._dns_lock:
                         cached = self._dns_cache.get(cache_key)
                         if cached is not None:
@@ -550,18 +628,53 @@ class SafeHTTPFetcher:
                                 if valid_ips and len(valid_ips) == len(ips):
                                     self._dns_cache[cache_key] = (valid_ips, exp)
                                     return parsed_no_dns, valid_ips
-                    parsed, resolved_ips = validate_and_resolve_remote_url(
-                        url, allow_loopback=allow_loopback, resolve_dns=True,
-                        resolver=None, allowed_ports=ports,
-                        allowed_loopback_origin=self._allowed_loopback_origin,
-                    )
-                    if resolved_ips and all(is_public_ip(ipaddress.ip_address(ip)) for ip in resolved_ips):
+                        existing = self._dns_inflight.get(cache_key)
+                        if existing is not None and existing.generation == self._dns_generation:
+                            flight = existing
+                        else:
+                            start_gen = self._dns_generation
+                            flight = _InflightDNS(start_gen)
+                            self._dns_inflight[cache_key] = flight
+                            is_leader = True
+                    if not is_leader:
+                        wait_timeout: float | None = None
+                        if deadline is not None:
+                            wait_timeout = max(0.0, deadline - time.monotonic())
+                        if not flight.done.wait(timeout=wait_timeout):
+                            raise TimeoutError("DNS resolution exceeded total time budget")
+                        if flight.error is not None:
+                            raise flight.error
+                        valid_shared = tuple(
+                            ip for ip in flight.ips if is_public_ip(ipaddress.ip_address(ip))
+                        )
+                        if valid_shared and len(valid_shared) == len(flight.ips):
+                            return parsed_no_dns, valid_shared
+                        raise SecurityError(f"Host {host} resolved to non-public IP address")
+                    try:
+                        parsed, resolved_ips = validate_and_resolve_remote_url(
+                            url, allow_loopback=allow_loopback, resolve_dns=True,
+                            resolver=None, allowed_ports=ports,
+                            allowed_loopback_origin=self._allowed_loopback_origin,
+                        )
+                        if resolved_ips and all(is_public_ip(ipaddress.ip_address(ip)) for ip in resolved_ips):
+                            flight.ips = resolved_ips
+                            with self._dns_lock:
+                                if self._dns_generation == start_gen:
+                                    self._dns_cache.pop(cache_key, None)
+                                    self._dns_cache[cache_key] = (resolved_ips, time.monotonic() + _DNS_CACHE_TTL_SECONDS)
+                                    while len(self._dns_cache) > _DNS_CACHE_MAX_ENTRIES:
+                                        del self._dns_cache[next(iter(self._dns_cache))]
+                        else:
+                            flight.ips = ()
+                        return parsed, resolved_ips
+                    except BaseException as exc:
+                        flight.error = exc
+                        raise
+                    finally:
                         with self._dns_lock:
-                            self._dns_cache.pop(cache_key, None)
-                            self._dns_cache[cache_key] = (resolved_ips, time.monotonic() + _DNS_CACHE_TTL_SECONDS)
-                            while len(self._dns_cache) > _DNS_CACHE_MAX_ENTRIES:
-                                del self._dns_cache[next(iter(self._dns_cache))]
-                    return parsed, resolved_ips
+                            if self._dns_inflight.get(cache_key) is flight:
+                                del self._dns_inflight[cache_key]
+                        flight.done.set()
             return validate_and_resolve_remote_url(
                 url, allow_loopback=allow_loopback, resolve_dns=True,
                 resolver=self._resolver, allowed_ports=ports,
@@ -667,6 +780,7 @@ class SafeHTTPFetcher:
             parsed, pinned_ips = self._validate_hop(
                 current, allow_loopback=hop_allow_loopback, media_mode=media_mode,
                 enforce_standard_ports=enforce_standard_ports,
+                deadline=deadline,
             )
             curr_scheme = parsed.scheme.lower()
             if hops > 0 and prev_scheme == "https" and curr_scheme != "https":

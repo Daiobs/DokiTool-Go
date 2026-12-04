@@ -386,6 +386,7 @@ def download_url_chunked_or_stream(
     headers: Mapping[str, str] | None = None,
     timeout: float | None = None,
     deadline: float | None = None,
+    _resume_lock_held: bool = False,
 ) -> tuple[int, dict[str, str], str, dict[str, Any]]:
     """Download URL to jailed part_path using concurrent Range pwrite when supported."""
     safe_part = resolve_jailed_path(output_dir, part_path.name, allow_subdirs=False)
@@ -394,7 +395,7 @@ def download_url_chunked_or_stream(
         if (resume and record_path is not None)
         else None
     )
-    if safe_rec is not None:
+    if safe_rec is not None and not _resume_lock_held:
         with acquire_path_lock(output_dir, resume_lock_key(safe_part)):
             return _download_url_chunked_or_stream_locked(
                 fetcher, url, safe_part, safe_rec, output_dir,
