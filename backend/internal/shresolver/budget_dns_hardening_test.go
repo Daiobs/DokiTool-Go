@@ -763,3 +763,180 @@ func TestMid8DNSCacheSecurityBoundariesAndRaces(t *testing.T) {
 		}
 	})
 }
+
+func TestBackupMirrorShortDNSTimeoutAndPrimaryIsolation(t *testing.T) {
+	baseTime := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	expUnix := baseTime.Add(2 * time.Hour).Unix()
+
+	// 1. Default constants preserve strict 30s DNS TTL and tighten secondary backup mirror
+	//    timeout strictly below both Douyin (1500ms) and Bilibili (1000ms) primary limits.
+	if defaultValidatorDNSCacheTTL != 30*time.Second {
+		t.Fatalf("defaultValidatorDNSCacheTTL = %v, want 30s", defaultValidatorDNSCacheTTL)
+	}
+	if defaultValidatorBackupHostLookupLimit >= bilibiliValidatorHostLookupLimit ||
+		defaultValidatorBackupHostLookupLimit >= defaultValidatorHostLookupLimit {
+		t.Fatalf("backup limit (%v) must be strictly tighter than Bilibili (%v) and Douyin (%v)",
+			defaultValidatorBackupHostLookupLimit, bilibiliValidatorHostLookupLimit, defaultValidatorHostLookupLimit)
+	}
+
+	// 2. Douyin WorkResponse: stalled secondary backup mirror drops at backupLimit (~80ms)
+	//    while slow-but-valid primary host (150ms < 400ms primaryLimit) still succeeds and
+	//    private-IP backup mirror fails closed without caching.
+	t.Run("douyin_secondary_backup_drops_fast_while_primary_kept_and_private_blocked", func(t *testing.T) {
+		c, err := NewClient(testEndpoint, wireToken, fetch.New())
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.WithClock(func() time.Time { return baseTime })
+		c.hostLookupLimit = 400 * time.Millisecond
+		c.backupHostLookupLimit = 80 * time.Millisecond
+		c.postReceiptBudgetLimit = 600 * time.Millisecond
+		c.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+			switch host {
+			case "v26-primary.douyinvod.com":
+				select {
+				case <-time.After(140 * time.Millisecond):
+					return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			case "v11-slowbackup.douyinvod.com":
+				<-ctx.Done()
+				return nil, ctx.Err()
+			case "v9-privatebackup.douyinvod.com":
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+			default:
+				return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+			}
+		})
+
+		objKey := "/video/tos/cn/tos-cn-v-0015c001-alinc2/oBackupTest"
+		primaryURL := "https://v26-primary.douyinvod.com/" + strings.Repeat("1", 32) + "/6a000001" + objKey + "/?a=6383&mime_type=video_mp4"
+		slowBackupURL := "https://v11-slowbackup.douyinvod.com/" + strings.Repeat("2", 32) + "/6a000001" + objKey + "/?a=6383&mime_type=video_mp4"
+		privateBackupURL := "https://v9-privatebackup.douyinvod.com/" + strings.Repeat("3", 32) + "/6a000001" + objKey + "/?a=6383&mime_type=video_mp4"
+
+		payload, _ := json.Marshal(WorkResponse{
+			Protocol: ProtocolV2,
+			AwemeID:  interopAwemeID,
+			Renditions: map[string][]string{
+				objKey: {primaryURL, slowBackupURL, privateBackupURL},
+			},
+			Candidates: []Candidate{},
+		})
+
+		start := time.Now()
+		work, reason, _, err := c.validateWorkResponseWithTelemetry(context.Background(), interopAwemeID, payload)
+		elapsed := time.Since(start)
+		if err != nil || reason != fallbackReasonNone || work == nil {
+			t.Fatalf("validateWorkResponse failed: err=%v reason=%v work=%+v", err, reason, work)
+		}
+		// Must finish near primary's 140ms (well below primaryLimit 400ms), proving slow backup dropped at ~80ms!
+		if elapsed > 320*time.Millisecond {
+			t.Fatalf("slow backup mirror stalled validation to %v (expected < 320ms)", elapsed)
+		}
+		kept := work.Renditions[objKey]
+		if len(kept) != 1 || kept[0].(map[string]any)["url"] != primaryURL {
+			t.Fatalf("expected only primaryURL kept (slow & private backups dropped), got %+v", kept)
+		}
+		if _, cached := c.dnsCache.get("v9-privatebackup.douyinvod.com", baseTime); cached {
+			t.Fatal("private IP backup mirror must never be cached")
+		}
+	})
+
+	// 3. Bilibili: fast primary DURL mirror (10ms) + hanging backup mirror -> finishes near
+	//    backupLimit (70ms), NOT bilibiliHostLookupLimit (350ms).
+	t.Run("bilibili_secondary_backup_drops_at_backup_limit", func(t *testing.T) {
+		c, err := NewClient(testEndpoint, wireToken, fetch.New())
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.WithBilibili(true)
+		c.WithClock(func() time.Time { return baseTime })
+		c.bilibiliHostLookupLimit = 350 * time.Millisecond
+		c.backupHostLookupLimit = 70 * time.Millisecond
+		c.bilibiliPostReceiptBudgetLimit = 500 * time.Millisecond
+		c.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+			if host == "upos-sz-hangbackup.bilivideo.com" {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+		})
+
+		const bvid = "BV1uv411q7Mv"
+		const cid int64 = 1001
+		primaryURL := fmt.Sprintf("https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/12/34/1001/1001-1-80.mp4?deadline=%d&e=sigA", expUnix)
+		backupURL := fmt.Sprintf("https://upos-sz-hangbackup.bilivideo.com/upgcxcode/12/34/1001/1001-1-80.mp4?deadline=%d&e=sigB", expUnix)
+		payload, _ := json.Marshal(bilibili.ShanghaiPlay{
+			BVID:        bvid,
+			CID:         cid,
+			DURLQuality: 80,
+			DURLPieces:  []bilibili.ShanghaiDURLPiece{{URLs: []string{primaryURL, backupURL}}},
+		})
+
+		start := time.Now()
+		play, _, _, err := c.validateBilibiliResponseWithTelemetry(context.Background(), bvid, cid, payload)
+		elapsed := time.Since(start)
+		if err != nil || play == nil {
+			t.Fatalf("validateBilibiliResponse failed: err=%v play=%+v", err, play)
+		}
+		if elapsed > 220*time.Millisecond {
+			t.Fatalf("hanging backup mirror stalled Bilibili validation to %v (want ~70ms, << 350ms primary limit)", elapsed)
+		}
+		if len(play.DURLPieces) != 1 || len(play.DURLPieces[0].URLs) != 1 || play.DURLPieces[0].URLs[0] != primaryURL {
+			t.Fatalf("unexpected DURL pieces after backup timeout drop: %+v", play.DURLPieces)
+		}
+	})
+
+	// 4. Shared singleflight isolation: backup caller dropping at 60ms must NOT cancel a
+	//    concurrent primary caller waiting up to 300ms on the same host (resolves at 120ms).
+	t.Run("backup_caller_timeout_does_not_abort_concurrent_primary_singleflight", func(t *testing.T) {
+		c, err := NewClient(testEndpoint, wireToken, fetch.New())
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.WithClock(func() time.Time { return baseTime })
+		c.hostLookupLimit = 300 * time.Millisecond
+		var lookups atomic.Int32
+		started := make(chan struct{})
+		c.WithLookupNetIP(func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+			if lookups.Add(1) == 1 {
+				close(started)
+			}
+			select {
+			case <-time.After(120 * time.Millisecond):
+				return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+
+		var wg sync.WaitGroup
+		var backupTimedOut bool
+		var primaryIPs []netip.Addr
+		var primaryErr error
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, backupTimedOut = c.lookupHostShared(context.Background(), c.getLookup(), "shared-host.douyinvod.com", 50*time.Millisecond)
+		}()
+		<-started
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			primaryIPs, primaryErr, _ = c.lookupHostShared(context.Background(), c.getLookup(), "shared-host.douyinvod.com", 300*time.Millisecond)
+		}()
+		wg.Wait()
+
+		if !backupTimedOut {
+			t.Fatal("expected backup caller to time out at 50ms")
+		}
+		if primaryErr != nil || len(primaryIPs) != 1 || primaryIPs[0] != netip.MustParseAddr("1.1.1.1") {
+			t.Fatalf("backup caller timeout aborted concurrent primary caller: ips=%v err=%v", primaryIPs, primaryErr)
+		}
+		if lookups.Load() != 1 {
+			t.Fatalf("expected 1 coalesced lookup, got %d", lookups.Load())
+		}
+	})
+}

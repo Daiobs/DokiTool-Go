@@ -108,8 +108,34 @@ func (p *Probe) Originals(parent context.Context, rawURL string) ([]unified.Obje
 		if value != nil && value["prefix_sha256"] != nil {
 			results = append(results, value)
 		}
+		// Short-circuit attempt 2 only when attempt 1 validly parsed an audible,
+		// fingerprinted MP4 moov from a redirected CDN object and proved the stream
+		// is strictly sub-4K; silent/unparsed/error/changed-object/redispatch/
+		// oversized/4K cases still exercise the full 2-dispatch budget.
+		if attempt == 0 && confirmedSub4KOriginal(value, rawURL) {
+			break
+		}
 	}
 	return results, parent.Err()
+}
+
+func confirmedSub4KOriginal(value unified.Object, rawURL string) bool {
+	if value == nil || unified.Str(value["url"]) == "" || unified.Str(value["url"]) == rawURL {
+		return false
+	}
+	if len(unified.Str(value["prefix_sha256"])) != 64 {
+		return false
+	}
+	meta := unified.Map(value["metadata"])
+	if meta == nil || meta["metadata_source"] != "mp4" || meta["has_audio"] != true {
+		return false
+	}
+	w, wOK := unified.PHPInt(meta["width"])
+	h, hOK := unified.PHPInt(meta["height"])
+	if !wOK || !hOK || w <= 0 || h <= 0 {
+		return false
+	}
+	return min(w, h) < 2160 || max(w, h) < 3840
 }
 
 func (r *reader) inspect(rawURL string, parent context.Context) (unified.Object, error) {

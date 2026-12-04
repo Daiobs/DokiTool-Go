@@ -270,11 +270,15 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 			}
 			var engineErr *ytengine.Error
 			if errors.As(err, &engineErr) && engineErr.LocalBusy {
-				resp := unified.ContractError(string(engineErr.Code), engineErr.Message, engineErr.Retryable)
-				if engineErr.Retryable && engineErr.RetryAfter > 0 {
-					unified.Map(resp["error"])["retry_after_seconds"] = engineErr.RetryAfter
+				// Only short-circuit when no parallel native fetch is already running;
+				// for /p/ posts, let the already-launched nativeCh resolve or fall back.
+				if nativeCh == nil {
+					resp := unified.ContractError(string(engineErr.Code), engineErr.Message, engineErr.Retryable)
+					if engineErr.Retryable && engineErr.RetryAfter > 0 {
+						unified.Map(resp["error"])["retry_after_seconds"] = engineErr.RetryAfter
+					}
+					return resp, nil
 				}
-				return resp, nil
 			}
 			ytErr = err
 		} else {
@@ -352,7 +356,9 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 		}
 	}
 
-	if nativeLoginRequired || isInstagramLoginRequiredError(ytErr) {
+	var busyEngineErr *ytengine.Error
+	isLocalBusy := errors.As(ytErr, &busyEngineErr) && busyEngineErr.LocalBusy
+	if !isLocalBusy && (nativeLoginRequired || isInstagramLoginRequiredError(ytErr)) {
 		return unified.ContractError("UPSTREAM_BLOCKED", instagramLoginBlockedMessage, false), nil
 	}
 

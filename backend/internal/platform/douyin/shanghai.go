@@ -291,6 +291,14 @@ type shanghaiValidated struct {
 	metadata  object
 }
 
+// shanghaiDegradedJapanProbeTimeout caps Tokyo's fallback original probe when
+// Shanghai already spent its budget, failed its own original probe (VideoID == ""),
+// and still returned verified domestic Renditions. This is an intentional tail-latency
+// trade-off (2.5s vs 6s) that accommodates normal 3-RTT TLS + moov recovery while
+// bounding 7-9s Shanghai + 6s Japan serial hangs; offline/empty-rendition cases
+// keep the full uncapped probe.Timeout.
+const shanghaiDegradedJapanProbeTimeout = 2500 * time.Millisecond
+
 // The official dispatcher and validated service response establish provenance.
 // Compare against this work's own duration and declared renditions before
 // allowing an optional resolver to replace or supplement the Japan route.
@@ -327,11 +335,20 @@ func (p *Parser) probeOriginalWithShanghai(ctx context.Context, vid, entry strin
 	if p.prober == nil {
 		return nil, nil, false, nil
 	}
-	probed, err := p.prober.Probe(ctx, entry)
+	probeCtx := ctx
+	var cancelProbe context.CancelFunc
+	if shState.work != nil && len(shState.work.Renditions) > 0 && shState.work.VideoID == "" {
+		probeCtx, cancelProbe = context.WithTimeout(ctx, shanghaiDegradedJapanProbeTimeout)
+		defer cancelProbe()
+	}
+	probed, err := p.prober.Probe(probeCtx, entry)
 	if ctx.Err() != nil {
 		return nil, nil, false, ctx.Err()
 	}
 	if err != nil {
+		if cancelProbe != nil && probeCtx.Err() != nil {
+			return nil, nil, false, nil
+		}
 		return nil, nil, false, nil
 	}
 	// With the feature enabled the same confirmed CDN object keeps its version

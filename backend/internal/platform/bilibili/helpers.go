@@ -2,10 +2,13 @@ package bilibili
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/unified"
 )
@@ -134,6 +137,127 @@ func floatString(value float64) string {
 		text = mantissa + "E" + sign + exponent
 	}
 	return text
+}
+
+// normalizeLegacyInMemory preserves PHP JSON_NUMERIC_CHECK + unified.Decode +
+// canonicalZero semantics directly in memory on the hot Parse() path without a
+// full JSON encode+decode roundtrip, returning the exact same Go types and
+// json.Number spellings as legacyWire (including error parity on NaN/Inf/invalid UTF-8).
+func normalizeLegacyInMemory(value object) (object, error) {
+	if len(value) == 0 {
+		return nil, errors.New("JSON object required")
+	}
+	norm, err := normalizeLegacyValue(value)
+	if err != nil {
+		return nil, err
+	}
+	return unified.Map(norm), nil
+}
+
+func formatLegacyFloatNumber(value float64) (json.Number, error) {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return "", errors.New("value cannot be encoded as PHP identity JSON")
+	}
+	if value == 0 {
+		return json.Number("0"), nil
+	}
+	if abs := math.Abs(value); abs >= 0.0001 && abs < 1e17 {
+		return json.Number(strconv.FormatFloat(value, 'f', -1, 64)), nil
+	}
+	parts := strings.Split(strconv.FormatFloat(value, 'e', -1, 64), "e")
+	if !strings.ContainsRune(parts[0], '.') {
+		parts[0] += ".0"
+	}
+	exponent, _ := strconv.Atoi(parts[1])
+	sign := "+"
+	if exponent < 0 {
+		sign = "-"
+		exponent = -exponent
+	}
+	return json.Number(parts[0] + "e" + sign + strconv.Itoa(exponent)), nil
+}
+
+func normalizeLegacyValue(value any) (any, error) {
+	if value == nil {
+		return nil, nil
+	}
+	switch v := value.(type) {
+	case bool:
+		return v, nil
+	case string:
+		if !utf8.ValidString(v) {
+			return nil, errors.New("value cannot be encoded as PHP identity JSON")
+		}
+		if number, numeric := unified.Numeric(v); numeric {
+			trimmed := strings.Trim(v, " \t\n\r\v\f")
+			if !strings.ContainsAny(trimmed, ".eE") {
+				if integer, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+					return json.Number(strconv.FormatInt(integer, 10)), nil
+				}
+			}
+			return formatLegacyFloatNumber(number)
+		}
+		return v, nil
+	case json.Number:
+		text := string(v)
+		if integer, err := strconv.ParseInt(text, 10, 64); err == nil {
+			return json.Number(strconv.FormatInt(integer, 10)), nil
+		}
+		n, err := strconv.ParseFloat(text, 64)
+		if err != nil {
+			return nil, errors.New("value cannot be encoded as PHP identity JSON")
+		}
+		return formatLegacyFloatNumber(n)
+	case int:
+		return json.Number(strconv.FormatInt(int64(v), 10)), nil
+	case int32:
+		return json.Number(strconv.FormatInt(int64(v), 10)), nil
+	case int64:
+		return json.Number(strconv.FormatInt(v, 10)), nil
+	case uint:
+		if uint64(v) <= math.MaxInt64 {
+			return json.Number(strconv.FormatInt(int64(v), 10)), nil
+		}
+		return formatLegacyFloatNumber(float64(v))
+	case uint64:
+		if v <= math.MaxInt64 {
+			return json.Number(strconv.FormatInt(int64(v), 10)), nil
+		}
+		return formatLegacyFloatNumber(float64(v))
+	case float32:
+		return formatLegacyFloatNumber(float64(v))
+	case float64:
+		return formatLegacyFloatNumber(v)
+	}
+	if fields := unified.Map(value); fields != nil {
+		if len(fields) == 0 {
+			return array{}, nil
+		}
+		out := make(object, len(fields))
+		for key, child := range fields {
+			if !utf8.ValidString(key) {
+				return nil, errors.New("value cannot be encoded as PHP identity JSON")
+			}
+			normChild, err := normalizeLegacyValue(child)
+			if err != nil {
+				return nil, err
+			}
+			out[key] = normChild
+		}
+		return out, nil
+	}
+	if values := unified.Slice(value); values != nil {
+		out := make(array, len(values))
+		for i, child := range values {
+			normChild, err := normalizeLegacyValue(child)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = normChild
+		}
+		return out, nil
+	}
+	return nil, errors.New("value cannot be encoded as PHP identity JSON")
 }
 
 // The legacy entrypoint JSON_NUMERIC_CHECK encoding is part of the existing

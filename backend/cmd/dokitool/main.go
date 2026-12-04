@@ -190,7 +190,7 @@ func run(args []string) error {
 		"pipixia":     pipixia.New(executor),
 		"pipigx":      pipigx.NewWithTBVideo(executor, pipigxSave),
 		"zuiyou":      zuiyou.NewWithTBVideo(executor, zuiyouSave),
-		"xiaohongshu": xiaohongshu.New(xhsExecutor),
+		"xiaohongshu": xiaohongshu.New(xhsExecutor).WithConcurrentCDNProbe(true),
 		"pinterest":   pinterest.New(executor),
 		"tiktok":      tiktokParser,
 	}
@@ -368,7 +368,7 @@ func newShanghaiParsers(executor fetch.Executor, japan *probe.Probe, shanghai do
 			}
 		}
 	}
-	return douyinParser, bilibiliParser.WithDASH(bilibiliDASH)
+	return douyinParser, bilibiliParser.WithDASH(bilibiliDASH).WithViewCache(bilibili.DefaultViewCacheTTL, bilibili.DefaultViewCacheMaxEntries)
 }
 
 // An existing #27 endpoint remains opt-in for direct mode. Pull never invokes that endpoint.

@@ -2,9 +2,12 @@ package xiaohongshu
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -492,6 +495,320 @@ func TestShortLinkSecondHopSecurityRedirectRetainsNoteURLAndMapsUpstreamBlocked(
 					if unified.Str(got["code"]) != "UPSTREAM_BLOCKED" {
 						t.Fatalf("expected UPSTREAM_BLOCKED when xhs returned 403 and rednote failed, got %#v", got)
 					}
+				}
+			})
+		}
+	})
+}
+
+func syntheticMP4WithDimensions(w, h uint16) []byte {
+	box := func(kind string, body []byte) []byte {
+		out := make([]byte, 8+len(body))
+		binary.BigEndian.PutUint32(out[0:4], uint32(len(out)))
+		copy(out[4:8], kind)
+		copy(out[8:], body)
+		return out
+	}
+	words := func(vals ...uint32) []byte {
+		out := make([]byte, len(vals)*4)
+		for i, v := range vals {
+			binary.BigEndian.PutUint32(out[i*4:], v)
+		}
+		return out
+	}
+	ftyp := box("ftyp", append([]byte("isom"), append(words(0), []byte("isom")...)...))
+	entry := make([]byte, 78)
+	binary.BigEndian.PutUint16(entry[24:], w)
+	binary.BigEndian.PutUint16(entry[26:], h)
+	stsd := box("stsd", append(words(0, 1), box("avc1", entry)...))
+	stsz := box("stsz", words(0, 10, 10))
+	mdhd := box("mdhd", words(0, 0, 0, 1000, 10000))
+	hdlr := box("hdlr", append(make([]byte, 8), []byte("vide")...))
+	minf := box("minf", box("stbl", append(stsd, stsz...)))
+	mdia := box("mdia", append(append(mdhd, hdlr...), minf...))
+	moov := box("moov", box("trak", mdia))
+	return append(ftyp, moov...)
+}
+
+func TestXiaohongshuConcurrentCDNProbeHedgeAndCancellation(t *testing.T) {
+	mp4 := syntheticMP4WithDimensions(1920, 1080)
+	mp4RangeHeader := fmt.Sprintf("bytes 0-%d/%d", len(mp4)-1, len(mp4))
+
+	t.Run("fast_primary_qn_issues_only_one_probe_request", func(t *testing.T) {
+		var probeCalls atomic.Int32
+		exec := requestFunc(func(_ context.Context, req fetch.Request) (fetch.Response, error) {
+			if req.Policy.Purpose == "media-probe" {
+				probeCalls.Add(1)
+				return fetch.Response{
+					StatusCode: http.StatusPartialContent,
+					URL:        req.URL,
+					Header:     http.Header{"Content-Type": {"video/mp4"}, "Content-Range": {mp4RangeHeader}},
+					Body:       mp4,
+				}, nil
+			}
+			return fetch.Response{StatusCode: http.StatusOK, URL: req.URL, Body: []byte(controlledNote)}, nil
+		})
+		p := New(exec).WithConcurrentCDNProbe(true)
+		p.cdnHedgeDelay = 200 * time.Millisecond
+		legacy, err := p.parseLegacy(context.Background(), "https://www.xiaohongshu.com/explore/abc123")
+		if err != nil || legacy["code"] != 200 {
+			t.Fatalf("parseLegacy failed: err=%v legacy=%+v", err, legacy)
+		}
+		if probeCalls.Load() != 1 {
+			t.Fatalf("healthy fast qn must issue only 1 CDN probe (no wasted fan-out), got %d", probeCalls.Load())
+		}
+		orig := unified.Map(unified.Slice(unified.Map(legacy["data"])["video_candidates"])[1])
+		if unified.Str(orig["url"]) != "https://sns-video-qn.xhscdn.com/synthetic/original" {
+			t.Fatalf("expected qn winner, got %q", unified.Str(orig["url"]))
+		}
+		if w, _ := unified.PHPInt(orig["width"]); w != 1920 {
+			t.Fatalf("expected measured width=1920, got %+v", orig["width"])
+		}
+	})
+
+	t.Run("stalled_qn_hedges_with_bounded_concurrency_2_picks_qc_and_never_touches_bd", func(t *testing.T) {
+		var qnCanceled atomic.Bool
+		var bdCalls atomic.Int32
+		var inFlight atomic.Int32
+		var peakInFlight atomic.Int32
+		exec := requestFunc(func(ctx context.Context, req fetch.Request) (fetch.Response, error) {
+			if req.Policy.Purpose != "media-probe" {
+				return fetch.Response{StatusCode: http.StatusOK, URL: req.URL, Body: []byte(controlledNote)}, nil
+			}
+			cur := inFlight.Add(1)
+			for {
+				prev := peakInFlight.Load()
+				if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+			switch {
+			case strings.Contains(req.URL, "sns-video-qn."):
+				<-ctx.Done()
+				qnCanceled.Store(true)
+				return fetch.Response{}, ctx.Err()
+			case strings.Contains(req.URL, "sns-video-al."):
+				return fetch.Response{StatusCode: http.StatusForbidden, URL: req.URL}, nil
+			case strings.Contains(req.URL, "sns-video-qc."):
+				select {
+				case <-time.After(15 * time.Millisecond):
+					return fetch.Response{
+						StatusCode: http.StatusPartialContent,
+						URL:        req.URL,
+						Header:     http.Header{"Content-Type": {"video/mp4"}, "Content-Range": {mp4RangeHeader}},
+						Body:       mp4,
+					}, nil
+				case <-ctx.Done():
+					return fetch.Response{}, ctx.Err()
+				}
+			case strings.Contains(req.URL, "sns-video-bd."):
+				bdCalls.Add(1)
+				return fetch.Response{StatusCode: http.StatusForbidden, URL: req.URL}, nil
+			}
+			return fetch.Response{StatusCode: http.StatusNotFound, URL: req.URL}, nil
+		})
+		p := New(exec).WithConcurrentCDNProbe(true)
+		p.cdnHedgeDelay = 30 * time.Millisecond
+
+		start := time.Now()
+		legacy, err := p.parseLegacy(context.Background(), "https://www.xiaohongshu.com/explore/abc123")
+		elapsed := time.Since(start)
+		if err != nil || legacy["code"] != 200 {
+			t.Fatalf("parseLegacy failed: err=%v legacy=%+v", err, legacy)
+		}
+		if elapsed > 400*time.Millisecond {
+			t.Fatalf("hedged concurrent probe took too long: %v", elapsed)
+		}
+		if !qnCanceled.Load() {
+			t.Fatal("expected stalled qn probe to be canceled on qc win")
+		}
+		if peakInFlight.Load() > maxConcurrentCDNProbes {
+			t.Fatalf("peak concurrent CDN probes = %d, want <= %d", peakInFlight.Load(), maxConcurrentCDNProbes)
+		}
+		if bdCalls.Load() != 0 {
+			t.Fatalf("bd mirror must not be probed when qc wins under bounded concurrency, got %d calls", bdCalls.Load())
+		}
+		orig := unified.Map(unified.Slice(unified.Map(legacy["data"])["video_candidates"])[1])
+		if unified.Str(orig["url"]) != "https://sns-video-qc.xhscdn.com/synthetic/original" {
+			t.Fatalf("expected qc winner, got %q", unified.Str(orig["url"]))
+		}
+		sources := unified.Slice(orig["sources"])
+		if len(sources) != 4 {
+			t.Fatalf("expected 4 sources in canonical order, got %d", len(sources))
+		}
+		if unified.Str(unified.Map(sources[1])["availability"]) != "unavailable" ||
+			unified.Str(unified.Map(sources[2])["availability"]) != "available" {
+			t.Fatalf("unexpected source availability statuses: %+v", sources)
+		}
+	})
+
+	t.Run("http_429_rate_limit_drops_hedging_to_sequential_concurrency_1", func(t *testing.T) {
+		var inFlight atomic.Int32
+		var peakInFlight atomic.Int32
+		exec := requestFunc(func(_ context.Context, req fetch.Request) (fetch.Response, error) {
+			if req.Policy.Purpose != "media-probe" {
+				return fetch.Response{StatusCode: http.StatusOK, URL: req.URL, Body: []byte(controlledNote)}, nil
+			}
+			cur := inFlight.Add(1)
+			for {
+				prev := peakInFlight.Load()
+				if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+			if strings.Contains(req.URL, "sns-video-qn.") {
+				return fetch.Response{StatusCode: http.StatusTooManyRequests, URL: req.URL}, nil
+			}
+			time.Sleep(25 * time.Millisecond)
+			if strings.Contains(req.URL, "sns-video-qc.") {
+				return fetch.Response{
+					StatusCode: http.StatusPartialContent,
+					URL:        req.URL,
+					Header:     http.Header{"Content-Type": {"video/mp4"}, "Content-Range": {mp4RangeHeader}},
+					Body:       mp4,
+				}, nil
+			}
+			return fetch.Response{StatusCode: http.StatusForbidden, URL: req.URL}, nil
+		})
+		p := New(exec).WithConcurrentCDNProbe(true)
+		p.cdnHedgeDelay = 5 * time.Millisecond
+
+		legacy, err := p.parseLegacy(context.Background(), "https://www.xiaohongshu.com/explore/abc123")
+		if err != nil || legacy["code"] != 200 {
+			t.Fatalf("parseLegacy failed after 429 fallback: err=%v legacy=%+v", err, legacy)
+		}
+		if peakInFlight.Load() != 1 {
+			t.Fatalf("HTTP 429 must disable concurrent hedging (peakInFlight=%d, want 1)", peakInFlight.Load())
+		}
+	})
+
+	t.Run("immediate_403_on_qn_fans_out_without_waiting_for_hedge_delay", func(t *testing.T) {
+		exec := requestFunc(func(_ context.Context, req fetch.Request) (fetch.Response, error) {
+			if req.Policy.Purpose != "media-probe" {
+				return fetch.Response{StatusCode: http.StatusOK, URL: req.URL, Body: []byte(controlledNote)}, nil
+			}
+			if strings.Contains(req.URL, "sns-video-bd.") {
+				return fetch.Response{
+					StatusCode: http.StatusPartialContent,
+					URL:        req.URL,
+					Header:     http.Header{"Content-Type": {"video/mp4"}, "Content-Range": {mp4RangeHeader}},
+					Body:       mp4,
+				}, nil
+			}
+			return fetch.Response{StatusCode: http.StatusForbidden, URL: req.URL}, nil
+		})
+		p := New(exec).WithConcurrentCDNProbe(true)
+		p.cdnHedgeDelay = 2 * time.Second // must NOT wait 2s when qn immediately returns 403!
+
+		start := time.Now()
+		legacy, err := p.parseLegacy(context.Background(), "https://www.xiaohongshu.com/explore/abc123")
+		elapsed := time.Since(start)
+		if err != nil || legacy["code"] != 200 {
+			t.Fatalf("parseLegacy failed: err=%v legacy=%+v", err, legacy)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("immediate 403 on qn waited on hedge delay: elapsed=%v", elapsed)
+		}
+		orig := unified.Map(unified.Slice(unified.Map(legacy["data"])["video_candidates"])[1])
+		if unified.Str(orig["url"]) != "https://sns-video-bd.xhscdn.com/synthetic/original" {
+			t.Fatalf("expected bd winner, got %q", unified.Str(orig["url"]))
+		}
+	})
+
+	t.Run("probe_timeout_before_parent_returns_degraded_without_deadlock", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			withDeadline bool
+			hedgeDelay   time.Duration
+			wantMaxCalls int32
+		}{
+			{
+				// Single in-flight probe (qn) hits probeCtx timeout while al/qc/bd remain unprobed
+				// and parent has no deadline: previously deadlocked once inFlight dropped to 0.
+				name:         "no_parent_deadline_single_inflight_drains_to_zero",
+				withDeadline: false,
+				hedgeDelay:   5 * time.Second,
+				wantMaxCalls: 1,
+			},
+			{
+				// Two in-flight probes (qn + al) hit probeCtx timeout while qc/bd remain unprobed
+				// and parent has a 5s deadline: must return degraded original (err==nil) promptly,
+				// never hanging until parent expires with context.DeadlineExceeded.
+				name:         "long_parent_deadline_two_inflight_leaves_unprobed_cdns",
+				withDeadline: true,
+				hedgeDelay:   10 * time.Millisecond,
+				wantMaxCalls: 2,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var probeCalls atomic.Int32
+				var unprobedTailCalls atomic.Int32
+				exec := requestFunc(func(ctx context.Context, req fetch.Request) (fetch.Response, error) {
+					if req.Policy.Purpose != "media-probe" {
+						return fetch.Response{StatusCode: http.StatusOK, URL: req.URL, Body: []byte(controlledNote)}, nil
+					}
+					probeCalls.Add(1)
+					if strings.Contains(req.URL, "sns-video-qc.") || strings.Contains(req.URL, "sns-video-bd.") {
+						unprobedTailCalls.Add(1)
+					}
+					<-ctx.Done()
+					return fetch.Response{}, ctx.Err()
+				})
+				p := New(exec).WithConcurrentCDNProbe(true)
+				p.cdnHedgeDelay = tc.hedgeDelay
+				p.cdnProbeTimeout = 50 * time.Millisecond
+
+				parent := context.Background()
+				if tc.withDeadline {
+					var cancel context.CancelFunc
+					parent, cancel = context.WithTimeout(parent, 5*time.Second)
+					defer cancel()
+				}
+
+				type parseRes struct {
+					legacy unified.Object
+					err    error
+				}
+				done := make(chan parseRes, 1)
+				start := time.Now()
+				go func() {
+					legacy, err := p.parseLegacy(parent, "https://www.xiaohongshu.com/explore/abc123")
+					done <- parseRes{legacy: legacy, err: err}
+				}()
+
+				var got parseRes
+				select {
+				case got = <-done:
+				case <-time.After(1 * time.Second):
+					t.Fatal("probeOriginalCDNsConcurrent deadlocked/hung after probeCtx expired before parent")
+				}
+				elapsed := time.Since(start)
+				if got.err != nil {
+					t.Fatalf("expected graceful degraded result (err == nil), got err=%v", got.err)
+				}
+				if got.legacy["code"] != 200 {
+					t.Fatalf("expected legacy code 200, got %+v", got.legacy)
+				}
+				if elapsed > 500*time.Millisecond {
+					t.Fatalf("probeCtx expiry took too long (blocked toward parent deadline): elapsed=%v", elapsed)
+				}
+				if unprobedTailCalls.Load() != 0 {
+					t.Fatalf("expected qc/bd not to be probed after probeCtx timeout, got %d calls", unprobedTailCalls.Load())
+				}
+				if probeCalls.Load() > tc.wantMaxCalls {
+					t.Fatalf("probeCalls = %d, want <= %d", probeCalls.Load(), tc.wantMaxCalls)
+				}
+				orig := unified.Map(unified.Slice(unified.Map(got.legacy["data"])["video_candidates"])[1])
+				if unified.Str(orig["url"]) != "https://sns-video-qn.xhscdn.com/synthetic/original" {
+					t.Fatalf("expected degraded fallback url to qn, got %q", unified.Str(orig["url"]))
+				}
+				if orig["width"] != nil {
+					t.Fatalf("expected unmeasured degraded original (width==nil), got %+v", orig["width"])
+				}
+				if sources := unified.Slice(orig["sources"]); len(sources) != 4 {
+					t.Fatalf("expected 4 canonical sources preserved on degraded fallback, got %d", len(sources))
 				}
 			})
 		}
