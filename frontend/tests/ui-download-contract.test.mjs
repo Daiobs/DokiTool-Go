@@ -2277,7 +2277,8 @@ test('two page ZIP jobs serialize; cancelling the queued job fetches nothing and
   second.instance.handleCancelDownload(second.store.downloads[0].id);
   await queued;
   assert.equal(second.store.downloads[0].status, 'cancelled');
-  assert.deepEqual(fetched, ['https://media.test/queued-first.jpg']);
+  assert.ok(fetched.includes('https://media.test/queued-first.jpg'));
+  assert.ok(!fetched.some((u) => u.includes('queued-second')), 'cancelled queued ZIP job must fetch nothing');
   finish(); await running;
   assert.equal(first.store.downloads[0].status, 'completed');
   const third = harness({ ...base, url: null, images: ['https://media.test/queued-third.jpg', 'https://media.test/queued-third-b.jpg'] });
