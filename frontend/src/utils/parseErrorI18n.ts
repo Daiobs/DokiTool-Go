@@ -4,6 +4,8 @@
  * never pulls in download lifecycle copy, and lazy-loaded on first parse/error.
  */
 
+import { SHARED_BACKEND_API_ERROR_TO_EN } from "../core/media/sharedErrorI18n";
+
 const CJK_RE = /[\u4e00-\u9fff]/;
 
 export type ParseErrorLocale = "zh-CN" | "en";
@@ -99,21 +101,7 @@ export function formatParseErrorMessage(
 }
 
 const KNOWN_API_ERROR_TO_EN: Readonly<Record<string, string>> = {
-  "暂不支持该平台链接解析": "This platform is not currently supported.",
-  "请输入对应平台的有效分享链接": "Please enter a valid share link for a supported platform.",
-  "请输入有效的公网分享链接": "Please enter a valid public share link.",
-  "链接与所选平台不匹配，请切换对应平台或选择自动识别":
-    'Link does not match the selected platform. Switch to the matching platform or choose "All".',
-  "当前凭据无权访问该平台": "Your current credentials do not have access to this platform.",
-  "认证凭据无效": "Authentication credentials are invalid.",
-  "缺少有效的媒体条目标识": "Missing a valid media item ID.",
-  "解析服务未配置完成": "This parsing service is not enabled on this server.",
-  "请求的媒体条目暂时不可用": "The requested media item is currently unavailable.",
-  "作品未提供可用媒体": "No downloadable media was found in this post.",
-  "未找到可下载的媒体内容": "No downloadable media was found in this post.",
-  "作品不存在或已删除": "This post was deleted or is unavailable.",
-  "作品已删除或不可见": "This post was deleted or is unavailable.",
-  "内容不存在或已删除": "This content was deleted or is unavailable.",
+  ...SHARED_BACKEND_API_ERROR_TO_EN,
   "接口已更新，请等待当前下载结束后刷新页面":
     "The API has been updated — please refresh the page once active downloads finish.",
   "接口版本已更新，请等待当前下载结束后刷新页面":
@@ -127,9 +115,6 @@ const KNOWN_API_ERROR_TO_EN: Readonly<Record<string, string>> = {
   "读取请求体失败": "Failed to read request body.",
   "请求体大小超出限制或为空": "Request body is empty or exceeds the size limit.",
   "请求体格式无效或包含未允许的字段": "Request body is invalid or contains disallowed fields.",
-  "解析请求过于频繁，请稍后重试": "Too many parse requests — please retry shortly.",
-  "请求过于频繁，请稍后重试": "Too many requests — please retry shortly.",
-  "解析器返回格式异常": "Upstream parser returned an unexpected response format.",
   "YouTube 助手服务尚未配置": "YouTube helper service is not configured on this server.",
   "player_id 不在缓存中或已过期，请重新获取上下文":
     "YouTube helper session expired — please retry parsing.",

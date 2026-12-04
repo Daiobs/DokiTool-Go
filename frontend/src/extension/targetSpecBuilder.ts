@@ -1,4 +1,4 @@
-import { parsePositiveSafeBytes } from "../components/result/resultI18n";
+import { parsePositiveSafeBytes } from "../core/media/resultFormatters";
 import { confirmedFormatMime } from "../downloads/file";
 import type {
   Chunk,

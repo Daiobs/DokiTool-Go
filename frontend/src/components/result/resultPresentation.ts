@@ -18,15 +18,14 @@ import {
   summarizeMuxVariants,
   type MuxTierSummary,
 } from "../../core/media";
-import { formatMediaSize } from "../../utils/mediaSources";
 import type { Attachment, ReadyVariant } from "../../types/media";
 import {
   t,
-  parsePositiveSafeBytes,
   resolveYouTubeHighResTier,
   resolveYouTubeDownloadTier,
   resolveYouTubeAudioFormatLabel,
 } from "./resultI18n";
+export { formatYouTubeMuxOptionSize } from "../../core/media/resultFormatters";
 
 export function buildAllQualityOptions(
   currentItem: any,
@@ -188,100 +187,6 @@ export function buildAllQualityOptions(
       originalIndex,
     });
   });
-}
-
-function estimateDashOptionSizeLabel(
-  option: any,
-  locale?: string,
-  itemDurationMs?: number,
-): string {
-  const dashMux = option?.dashMux;
-  if (!dashMux) return formatMediaSize(undefined, locale);
-  const vExact = parsePositiveSafeBytes(dashMux.videoSize);
-  const aExact = parsePositiveSafeBytes(dashMux.audioSize);
-  if (vExact > 0 && aExact > 0 && Number.isSafeInteger(vExact + aExact)) {
-    return formatMediaSize(vExact + aExact, locale);
-  }
-  const variant = option.variant;
-  const resources =
-    variant?.state !== "deferred" && variant?.delivery?.kind === "mux"
-      ? variant.delivery.resources
-      : [];
-  const vMeta = resources.find((r: any) => r?.role === "video")?.metadata;
-  const aMeta = resources.find((r: any) => r?.role === "audio")?.metadata;
-  const durationMs =
-    Number(
-      variant?.metadata?.duration_ms ||
-        vMeta?.duration_ms ||
-        aMeta?.duration_ms ||
-        itemDurationMs ||
-        0,
-    ) || 0;
-  const videoBps =
-    Number(
-      variant?.metadata?.video_bitrate_bps ||
-        vMeta?.video_bitrate_bps ||
-        vMeta?.bitrate_bps ||
-        0,
-    ) || 0;
-  const audioBps =
-    Number(
-      variant?.metadata?.audio_bitrate_bps ||
-        aMeta?.audio_bitrate_bps ||
-        aMeta?.bitrate_bps ||
-        0,
-    ) || 0;
-  const combinedBps =
-    videoBps + audioBps || Number(variant?.metadata?.bitrate_bps || 0) || 0;
-  const estimatedBytes =
-    combinedBps > 0 && durationMs > 0
-      ? Math.round((combinedBps * durationMs) / 8000)
-      : 0;
-  if (estimatedBytes > 0) {
-    const base = formatMediaSize(estimatedBytes, locale);
-    if (locale === "en") {
-      return base.startsWith("<") ? base : `~${base}`;
-    }
-    return `约 ${base}`;
-  }
-  if (vExact + aExact > 0) {
-    return formatMediaSize(vExact + aExact, locale);
-  }
-  return formatMediaSize(undefined, locale);
-}
-
-export function formatYouTubeMuxOptionSize(
-  option: any,
-  muxPairsByVariantId: Map<string, any>,
-  locale?: string,
-  itemDurationMs?: number,
-): string {
-  if (option?.extensionMux && option?.dashMux) {
-    return estimateDashOptionSizeLabel(option, locale, itemDurationMs);
-  }
-  const pair = option?.variant?.id
-    ? muxPairsByVariantId.get(option.variant.id)
-    : null;
-  if (pair) {
-    const videoBytes = parsePositiveSafeBytes(
-      option.source?.size_bytes ?? pair.videoSource?.size_bytes,
-    );
-    const audioBytes = parsePositiveSafeBytes(pair.audioSource?.size_bytes);
-    if (
-      videoBytes > 0 &&
-      audioBytes > 0 &&
-      Number.isSafeInteger(videoBytes + audioBytes)
-    ) {
-      const base = formatMediaSize(videoBytes + audioBytes, locale);
-      if (locale === "en") {
-        return base.startsWith("<") ? base : `~${base}`;
-      }
-      return `约 ${base}`;
-    }
-    if (videoBytes > 0) return formatMediaSize(videoBytes, locale);
-    return formatMediaSize(undefined, locale);
-  }
-  return formatMediaSize(option?.source?.size_bytes, locale);
 }
 
 export function formatHeaderReadyStatus(

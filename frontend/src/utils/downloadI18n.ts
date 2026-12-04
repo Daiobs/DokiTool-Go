@@ -1,3 +1,9 @@
+import {
+  SHARED_EXT_ERROR_CODE_TO_EN,
+  SHARED_FILENAME_WARNING_EN,
+} from "../core/media/sharedErrorI18n";
+import { VARIANT_TARGET_REASON_TO_EN } from "../core/media/resultFormatters";
+
 export type WebLocale = "zh-CN" | "en";
 
 export function normalizeWebLocale(locale?: string | null): WebLocale {
@@ -891,19 +897,7 @@ const KNOWN_EXACT_ERROR_TO_EN: Record<string, string> = {
   "正在确认取消结果，请勿重复启动": "Confirming cancellation; please do not restart yet.",
   "暂时无法获取进度，传输可能仍在继续；请勿重复启动": "Progress temporarily unavailable; transfer may still be running. Please do not restart yet.",
   "下载中断": "Download interrupted",
-  "没有可用的下载线路": "No available download routes.",
-  "资源没有可用来源，请重新解析": "No available media source — please parse again.",
-  "该版本需要重封装，当前暂不支持": "This variant requires remuxing, which is not currently supported.",
-  "该版本所需来源已过期": "The source for this variant has expired.",
-  "该版本缺少可用的完整资源": "This variant is missing an available complete resource.",
-  "来源已过期，请刷新此条目": "Source expired — please refresh this item.",
-  "该条目暂无可用来源": "No available source for this item.",
-  "自适应 HLS 需要服务端选定完整清单，当前暂不支持": "Adaptive HLS requires a server-selected playlist and is not currently supported.",
-  "HLS 清单不可读取，或需要当前不支持的处理能力": "HLS playlist could not be read or requires unsupported processing.",
-  "该资源不支持分段交付": "This media resource does not support segmented delivery.",
-  "该资源需要处理，当前不能作为完整文件下载": "This resource requires additional processing and cannot be downloaded as a complete file.",
-  "该资源需要 DASH 处理，当前暂不支持": "This resource requires DASH processing, which is not currently supported.",
-  "音视频合并尚未支持": "Audio/video muxing is not supported in this flow.",
+  ...VARIANT_TARGET_REASON_TO_EN,
   "资源返回了页面或播放清单，不能作为完整视频保存": "Upstream returned a web page or playlist instead of a complete video.",
   "资源返回了页面或播放清单，不能作为完整媒体保存": "Upstream returned a web page or playlist instead of a complete media file.",
   "下载内容超过声明大小，文件不完整或响应异常": "Received more bytes than declared — response is incomplete or corrupted.",
@@ -942,25 +936,8 @@ const KNOWN_EXACT_ERROR_TO_EN: Record<string, string> = {
   "请检查浏览器下载列表": "Please check your browser downloads list",
 };
 
-const EXT_ERROR_CODE_TO_EN: Record<string, string> = {
-  MEDIA_URL_EXPIRED: "Signed media link expired — refresh the link or parse again.",
-  UNWHITELISTED_CDN: "Media host is outside the extension security allowlist.",
-  OPFS_QUOTA_EXCEEDED: "Insufficient browser storage space for this download.",
-  DRM_NOT_SUPPORTED: "This HLS stream is DRM-protected and cannot be downloaded.",
-  HLS_LIVE_NOT_SUPPORTED: "Live HLS streams are not supported — only complete VOD streams can be saved.",
-  HLS_DURATION_LIMIT: "HLS stream exceeds the maximum supported VOD duration limit (4 hours).",
-  HLS_INSECURE_KEY_URI: "Blocked insecure non-HTTPS AES-128 HLS decryption key URL.",
-  HLS_KEY_INVALID: "HLS AES-128 decryption key response is invalid.",
-  HLS_LOSSLESS_COPY_UNSUPPORTED: "This HLS stream codec cannot be losslessly remuxed into MP4.",
-  HLS_NO_COPYABLE_TRACKS: "No copyable audio/video tracks were found in this HLS stream.",
-  HLS_REQUEST_LIMIT: "HLS stream exceeded the per-task HTTP request safety budget.",
-  HLS_SIZE_LIMIT: "HLS stream exceeded the per-task download size safety budget.",
-  HLS_RANGE_MISMATCH: "HLS CDN returned an unexpected byte range response.",
-  HLS_TRUNCATED_RESPONSE: "HLS media segment response was truncated before completion.",
-  HLS_TIMEOUT: "HLS stream stalled and timed out while waiting for media data.",
-  HLS_INVALID_MANIFEST: "HLS playlist manifest is invalid or unreadable.",
-  HLS_ENGINE_UNAVAILABLE: "Adaptive HLS remux engine failed to initialize in the extension.",
-};
+const EXT_ERROR_CODE_TO_EN: Readonly<Record<string, string>> =
+  SHARED_EXT_ERROR_CODE_TO_EN;
 
 /**
  * Localizes client/transport/extension error messages for English display while
@@ -1034,7 +1011,7 @@ export function localizeFilenameWarning(
     raw.includes("其他下载类扩展改写了保存文件名") &&
     (raw.includes("下载时询问保存位置") || raw.includes("停用冲突"))
   ) {
-    return 'Another download extension rewrote the saved filename. Enable "Ask where to save each file" in DokiTool extension settings or disable conflicting download extensions.';
+    return SHARED_FILENAME_WARNING_EN;
   }
   return raw;
 }
