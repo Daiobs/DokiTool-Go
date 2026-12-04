@@ -108,7 +108,10 @@ func (p *Parser) Parse(ctx context.Context, input string, now int64) (unified.Ob
 	if err != nil {
 		return nil, err
 	}
-	legacy = normalizeLegacyInMemory(legacy)
+	legacy, err = normalizeLegacyInMemory(legacy)
+	if err != nil {
+		return nil, err
+	}
 	code := intValue(legacy["code"])
 	raw := unified.Map(legacy["data"])
 	if code != 200 || raw == nil {

@@ -566,13 +566,23 @@ func TestXiaohongshuConcurrentCDNProbeHedgeAndCancellation(t *testing.T) {
 		}
 	})
 
-	t.Run("stalled_qn_hedges_concurrently_picks_qc_and_cancels_slow_cdns", func(t *testing.T) {
+	t.Run("stalled_qn_hedges_with_bounded_concurrency_2_picks_qc_and_never_touches_bd", func(t *testing.T) {
 		var qnCanceled atomic.Bool
-		var bdCanceled atomic.Bool
+		var bdCalls atomic.Int32
+		var inFlight atomic.Int32
+		var peakInFlight atomic.Int32
 		exec := requestFunc(func(ctx context.Context, req fetch.Request) (fetch.Response, error) {
 			if req.Policy.Purpose != "media-probe" {
 				return fetch.Response{StatusCode: http.StatusOK, URL: req.URL, Body: []byte(controlledNote)}, nil
 			}
+			cur := inFlight.Add(1)
+			for {
+				prev := peakInFlight.Load()
+				if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
 			switch {
 			case strings.Contains(req.URL, "sns-video-qn."):
 				<-ctx.Done()
@@ -593,9 +603,8 @@ func TestXiaohongshuConcurrentCDNProbeHedgeAndCancellation(t *testing.T) {
 					return fetch.Response{}, ctx.Err()
 				}
 			case strings.Contains(req.URL, "sns-video-bd."):
-				<-ctx.Done()
-				bdCanceled.Store(true)
-				return fetch.Response{}, ctx.Err()
+				bdCalls.Add(1)
+				return fetch.Response{StatusCode: http.StatusForbidden, URL: req.URL}, nil
 			}
 			return fetch.Response{StatusCode: http.StatusNotFound, URL: req.URL}, nil
 		})
@@ -611,8 +620,14 @@ func TestXiaohongshuConcurrentCDNProbeHedgeAndCancellation(t *testing.T) {
 		if elapsed > 400*time.Millisecond {
 			t.Fatalf("hedged concurrent probe took too long: %v", elapsed)
 		}
-		if !qnCanceled.Load() || !bdCanceled.Load() {
-			t.Fatalf("expected stalled qn and bd probes to be canceled on qc win (qn=%v bd=%v)", qnCanceled.Load(), bdCanceled.Load())
+		if !qnCanceled.Load() {
+			t.Fatal("expected stalled qn probe to be canceled on qc win")
+		}
+		if peakInFlight.Load() > maxConcurrentCDNProbes {
+			t.Fatalf("peak concurrent CDN probes = %d, want <= %d", peakInFlight.Load(), maxConcurrentCDNProbes)
+		}
+		if bdCalls.Load() != 0 {
+			t.Fatalf("bd mirror must not be probed when qc wins under bounded concurrency, got %d calls", bdCalls.Load())
 		}
 		orig := unified.Map(unified.Slice(unified.Map(legacy["data"])["video_candidates"])[1])
 		if unified.Str(orig["url"]) != "https://sns-video-qc.xhscdn.com/synthetic/original" {
@@ -625,6 +640,47 @@ func TestXiaohongshuConcurrentCDNProbeHedgeAndCancellation(t *testing.T) {
 		if unified.Str(unified.Map(sources[1])["availability"]) != "unavailable" ||
 			unified.Str(unified.Map(sources[2])["availability"]) != "available" {
 			t.Fatalf("unexpected source availability statuses: %+v", sources)
+		}
+	})
+
+	t.Run("http_429_rate_limit_drops_hedging_to_sequential_concurrency_1", func(t *testing.T) {
+		var inFlight atomic.Int32
+		var peakInFlight atomic.Int32
+		exec := requestFunc(func(_ context.Context, req fetch.Request) (fetch.Response, error) {
+			if req.Policy.Purpose != "media-probe" {
+				return fetch.Response{StatusCode: http.StatusOK, URL: req.URL, Body: []byte(controlledNote)}, nil
+			}
+			cur := inFlight.Add(1)
+			for {
+				prev := peakInFlight.Load()
+				if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+			if strings.Contains(req.URL, "sns-video-qn.") {
+				return fetch.Response{StatusCode: http.StatusTooManyRequests, URL: req.URL}, nil
+			}
+			time.Sleep(25 * time.Millisecond)
+			if strings.Contains(req.URL, "sns-video-qc.") {
+				return fetch.Response{
+					StatusCode: http.StatusPartialContent,
+					URL:        req.URL,
+					Header:     http.Header{"Content-Type": {"video/mp4"}, "Content-Range": {mp4RangeHeader}},
+					Body:       mp4,
+				}, nil
+			}
+			return fetch.Response{StatusCode: http.StatusForbidden, URL: req.URL}, nil
+		})
+		p := New(exec).WithConcurrentCDNProbe(true)
+		p.cdnHedgeDelay = 5 * time.Millisecond
+
+		legacy, err := p.parseLegacy(context.Background(), "https://www.xiaohongshu.com/explore/abc123")
+		if err != nil || legacy["code"] != 200 {
+			t.Fatalf("parseLegacy failed after 429 fallback: err=%v legacy=%+v", err, legacy)
+		}
+		if peakInFlight.Load() != 1 {
+			t.Fatalf("HTTP 429 must disable concurrent hedging (peakInFlight=%d, want 1)", peakInFlight.Load())
 		}
 	})
 

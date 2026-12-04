@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -235,27 +239,132 @@ func TestPreparePublicSkipsRedundantAnnotationWhenAlreadyAnnotated(t *testing.T)
 }
 
 func TestNormalizeLegacyInMemoryParityWithLegacyWire(t *testing.T) {
-	sample := object{
-		"code": 200,
-		"msg":  "解析成功",
-		"data": object{
-			"title":   "00102",
-			"zero":    json.Number("-0"),
-			"empty":   object{},
-			"nested":  array{object{"n": "42", "f": "3.5", "s": "hello", "m": object{}}},
-			"numZero": "0",
+	cases := []struct {
+		name  string
+		input object
+	}{
+		{
+			name: "boundary_numbers_types_and_nesting",
+			input: object{
+				"code":        200,
+				"int32":       int32(-5),
+				"int64_max":   int64(math.MaxInt64),
+				"int64_min":   int64(math.MinInt64),
+				"uint64_big":  uint64(math.MaxInt64) + 1024,
+				"float32":     float32(1.5),
+				"float_1e6":   float64(1e6),
+				"float_1e_4":  float64(1e-4),
+				"float_1e_5":  float64(1e-5),
+				"float_1e16":  float64(1e16),
+				"float_1e17":  float64(1e17),
+				"float_1e20":  float64(1e20),
+				"float_neg20": float64(-1e20),
+				"neg_zero_f":  math.Copysign(0, -1),
+				"neg_zero_s":  "-0",
+				"neg_zero_fs": "-0.0",
+				"pos_zero_s":  "+0",
+				"padded_int":  " 0042 ",
+				"overflow_s":  "9223372036854775808",
+				"hex_str":     "0x10",
+				"jn_neg_zero": json.Number("-0"),
+				"jn_1_00":     json.Number("1.00"),
+				"jn_1e6":      json.Number("1e6"),
+				"jn_1e_5":     json.Number("1e-5"),
+				"msg":         "解析成功 🚀",
+				"bool_t":      true,
+				"bool_f":      false,
+				"nil_val":     nil,
+				"empty_map":   object{},
+				"empty_arr":   array{},
+				"data": object{
+					"title":   "00102",
+					"zero":    json.Number("-0"),
+					"empty":   object{},
+					"nested":  array{object{"n": "42", "f": "3.5", "s": "hello", "m": object{}}},
+					"numZero": "0",
+				},
+			},
 		},
 	}
-	want, err := legacyWire(sample)
-	if err != nil {
-		t.Fatalf("legacyWire failed: %v", err)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := legacyWire(tc.input)
+			if err != nil {
+				t.Fatalf("legacyWire failed: %v", err)
+			}
+			got, err := normalizeLegacyInMemory(tc.input)
+			if err != nil {
+				t.Fatalf("normalizeLegacyInMemory failed: %v", err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				a, _ := unified.Encode(got)
+				b, _ := unified.Encode(want)
+				t.Fatalf("normalizeLegacyInMemory != legacyWire (deep type/value mismatch):\ngot:  %#v (%s)\nwant: %#v (%s)", got, a, want, b)
+			}
+		})
 	}
-	got := normalizeLegacyInMemory(sample)
-	if !unified.Equal(got, want) {
-		a, _ := unified.Encode(got)
-		b, _ := unified.Encode(want)
-		t.Fatalf("normalizeLegacyInMemory != legacyWire:\ngot:  %s\nwant: %s", a, b)
-	}
+
+	t.Run("error_parity_on_nan_inf_invalid_utf8_and_empty_top_object", func(t *testing.T) {
+		badInputs := []object{
+			{},
+			{"x": int8(1)},
+			{"x": math.NaN()},
+			{"x": math.Inf(1)},
+			{"x": math.Inf(-1)},
+			{"x": string([]byte{0xff, 0xfe})},
+			{string([]byte{0xff}): "ok"},
+			{"x": json.Number("not-a-number")},
+		}
+		for i, bad := range badInputs {
+			_, errWant := legacyWire(bad)
+			_, errGot := normalizeLegacyInMemory(bad)
+			if errWant == nil || errGot == nil {
+				t.Fatalf("case %d: expected both to fail, legacyWire=%v normalizeLegacyInMemory=%v", i, errWant, errGot)
+			}
+		}
+	})
+
+	t.Run("differential_parity_across_all_golden_php_baseline_fixtures", func(t *testing.T) {
+		rawBytes, err := os.ReadFile(filepath.Join("testdata", "php-baseline.json"))
+		if err != nil {
+			t.Fatalf("read php-baseline.json: %v", err)
+		}
+		doc, err := unified.Decode(rawBytes)
+		if err != nil {
+			t.Fatalf("decode php-baseline.json: %v", err)
+		}
+		fixtures := unified.Slice(doc["cases"])
+		if len(fixtures) == 0 {
+			t.Fatal("expected non-empty php-baseline.json cases")
+		}
+		checked := 0
+		for _, item := range fixtures {
+			entry := unified.Map(item)
+			for _, key := range []string{"legacy", "expected_legacy", "raw", "view", "play"} {
+				if sub := unified.Map(entry[key]); sub != nil {
+					want, errW := legacyWire(sub)
+					got, errG := normalizeLegacyInMemory(sub)
+					if (errW != nil) != (errG != nil) {
+						t.Fatalf("fixture %v.%s error mismatch: wire=%v inmem=%v", entry["name"], key, errW, errG)
+					}
+					if errW == nil && !reflect.DeepEqual(got, want) {
+						t.Fatalf("fixture %v.%s diverged from legacyWire", entry["name"], key)
+					}
+					checked++
+				}
+			}
+			want, errW := legacyWire(entry)
+			got, errG := normalizeLegacyInMemory(entry)
+			if (errW != nil) != (errG != nil) || (errW == nil && !reflect.DeepEqual(got, want)) {
+				t.Fatalf("fixture %v full-object diverged from legacyWire (errW=%v errG=%v)", entry["name"], errW, errG)
+			}
+			checked++
+		}
+		if checked < len(fixtures) {
+			t.Fatalf("expected at least %d fixture differential checks, got %d", len(fixtures), checked)
+		}
+	})
 }
 
 func BenchmarkBilibiliLegacyWireVsInMemory(b *testing.B) {
@@ -277,9 +386,9 @@ func BenchmarkBilibiliLegacyWireVsInMemory(b *testing.B) {
 	b.Run("normalizeLegacyInMemory", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			out := normalizeLegacyInMemory(legacy)
-			if out == nil {
-				b.Fatal("nil output")
+			out, err := normalizeLegacyInMemory(legacy)
+			if err != nil || out == nil {
+				b.Fatal(err)
 			}
 		}
 	})

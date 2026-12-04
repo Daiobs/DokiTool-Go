@@ -21,7 +21,10 @@ const desktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 
 var notePath = regexp.MustCompile(`/(?:discovery/item|explore|item|note)/([a-zA-Z0-9]+)(?:/|$)`)
 var authority = regexp.MustCompile(`(?i)^https?://[^/?#]+`)
 
-const defaultCDNHedgeDelay = 250 * time.Millisecond
+// defaultCDNHedgeDelay stays above typical healthy Tokyo->CN single-CDN probe
+// completion (~300-650ms) so healthy primary (qn) responses incur 1.0x upstream
+// cost with zero fan-out amplification, while blackholed CDNs hedge promptly.
+const defaultCDNHedgeDelay = 750 * time.Millisecond
 
 type Parser struct {
 	executor           fetch.Executor

@@ -292,10 +292,12 @@ type shanghaiValidated struct {
 }
 
 // shanghaiDegradedJapanProbeTimeout caps Tokyo's fallback original probe when
-// Shanghai already returned verified domestic Renditions after hitting its own
-// original-probe deadline (VideoID == ""), preventing 7-9s Shanghai + 6s Japan
-// serial pileups while still preserving fast (<1.5s) Japan 4K original recovery.
-const shanghaiDegradedJapanProbeTimeout = 1500 * time.Millisecond
+// Shanghai already spent its budget, failed its own original probe (VideoID == ""),
+// and still returned verified domestic Renditions. This is an intentional tail-latency
+// trade-off (2.5s vs 6s) that accommodates normal 3-RTT TLS + moov recovery while
+// bounding 7-9s Shanghai + 6s Japan serial hangs; offline/empty-rendition cases
+// keep the full uncapped probe.Timeout.
+const shanghaiDegradedJapanProbeTimeout = 2500 * time.Millisecond
 
 // The official dispatcher and validated service response establish provenance.
 // Compare against this work's own duration and declared renditions before

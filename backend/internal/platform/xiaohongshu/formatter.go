@@ -2,6 +2,7 @@ package xiaohongshu
 
 import (
 	"context"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
@@ -186,6 +187,8 @@ type cdnProbeOutcome struct {
 	status   int64
 }
 
+const maxConcurrentCDNProbes = 2
+
 func (p *Parser) probeOriginalCDNsConcurrent(parent context.Context, key string) (unified.Object, error) {
 	if err := parent.Err(); err != nil {
 		return nil, err
@@ -201,8 +204,10 @@ func (p *Parser) probeOriginalCDNsConcurrent(parent context.Context, key string)
 	resCh := make(chan cdnProbeOutcome, len(urls))
 	var wg sync.WaitGroup
 	launched := 0
+	inFlight := 0
 	launch := func(idx int) {
 		launched++
+		inFlight++
 		wg.Add(1)
 		go func(i int, rawURL string) {
 			defer wg.Done()
@@ -219,89 +224,111 @@ func (p *Parser) probeOriginalCDNsConcurrent(parent context.Context, key string)
 		}(idx, urls[idx])
 	}
 
-	// Hedged fan-out: probe primary CDN (qn) first so healthy fast responses cost only 1 RTT;
-	// on primary failure or hedge-timer expiry, probe remaining mirrors [al, qc, bd] concurrently
-	// and cancel slower in-flight probes the moment any valid MP4 metadata arrives.
-	launch(0)
+	// Bounded staggered hedging (at most 2 in-flight probes at any moment):
+	// 1) Healthy primary (qn) finishing within effectiveCDNHedgeDelay costs 1 request (1.0x).
+	// 2) On primary slowness, launch one staggered hedge at a time (never 4x burst).
+	// 3) On fast primary error (403/404/410), fill up to 2 in-flight mirrors.
+	// 4) On HTTP 429 rate-limit from any CDN, immediately drop concurrency to 1 (sequential)
+	//    to prevent amplifying upstream rate-limit storms.
+	nextIdx := 0
+	maxInFlight := maxConcurrentCDNProbes
+	rateLimited := false
 	outcomes := make([]*cdnProbeOutcome, len(urls))
 	completed := 0
 	winnerIdx := -1
-	fannedOut := false
 
 	recordOutcome := func(o cdnProbeOutcome) {
 		completed++
+		inFlight--
 		cp := o
 		outcomes[o.idx] = &cp
 		if o.measured && (winnerIdx == -1 || o.idx < winnerIdx) {
 			winnerIdx = o.idx
 		}
+		if o.status == http.StatusTooManyRequests {
+			rateLimited = true
+			maxInFlight = 1
+		}
 	}
 
-	hedgeTimer := time.NewTimer(p.effectiveCDNHedgeDelay())
-	select {
-	case o := <-resCh:
+	hedgeDelay := p.effectiveCDNHedgeDelay()
+	var hedgeTimer *time.Timer
+	stopHedgeTimer := func() {
+		if hedgeTimer == nil {
+			return
+		}
 		if !hedgeTimer.Stop() {
 			select {
 			case <-hedgeTimer.C:
 			default:
 			}
 		}
-		recordOutcome(o)
-		if parent.Err() != nil {
-			probeCancel()
-			wg.Wait()
-			return nil, parent.Err()
-		}
-		if winnerIdx == -1 && probeCtx.Err() == nil {
-			fannedOut = true
-			for i := 1; i < len(urls); i++ {
-				launch(i)
-			}
-		}
-	case <-hedgeTimer.C:
-		if parent.Err() != nil {
-			probeCancel()
-			wg.Wait()
-			return nil, parent.Err()
-		}
-		if probeCtx.Err() == nil {
-			fannedOut = true
-			for i := 1; i < len(urls); i++ {
-				launch(i)
-			}
-		}
-	case <-parent.Done():
-		if !hedgeTimer.Stop() {
-			select {
-			case <-hedgeTimer.C:
-			default:
-			}
-		}
-		probeCancel()
-		wg.Wait()
-		return nil, parent.Err()
+		hedgeTimer = nil
 	}
+	armHedgeTimer := func() {
+		stopHedgeTimer()
+		if !rateLimited && inFlight > 0 && inFlight < maxInFlight && nextIdx < len(urls) && probeCtx.Err() == nil {
+			hedgeTimer = time.NewTimer(hedgeDelay)
+		}
+	}
+	defer stopHedgeTimer()
 
-	if winnerIdx == -1 && fannedOut {
-		for completed < launched {
-			select {
-			case o := <-resCh:
-				recordOutcome(o)
-				if winnerIdx != -1 {
-					probeCancel()
-					break
-				}
-			case <-parent.Done():
+	launch(nextIdx)
+	nextIdx++
+	armHedgeTimer()
+
+	for winnerIdx == -1 && (inFlight > 0 || nextIdx < len(urls)) {
+		if inFlight == 0 && nextIdx < len(urls) && probeCtx.Err() == nil {
+			launch(nextIdx)
+			nextIdx++
+			armHedgeTimer()
+		}
+		var hedgeCh <-chan time.Time
+		if hedgeTimer != nil {
+			hedgeCh = hedgeTimer.C
+		}
+		select {
+		case o := <-resCh:
+			recordOutcome(o)
+			if parent.Err() != nil {
+				stopHedgeTimer()
 				probeCancel()
 				wg.Wait()
 				return nil, parent.Err()
 			}
 			if winnerIdx != -1 {
+				stopHedgeTimer()
+				probeCancel()
 				break
 			}
+			if probeCtx.Err() == nil {
+				for inFlight < maxInFlight && nextIdx < len(urls) {
+					launch(nextIdx)
+					nextIdx++
+				}
+			}
+			armHedgeTimer()
+		case <-hedgeCh:
+			hedgeTimer = nil
+			if parent.Err() != nil {
+				probeCancel()
+				wg.Wait()
+				return nil, parent.Err()
+			}
+			if !rateLimited && inFlight < maxInFlight && nextIdx < len(urls) && probeCtx.Err() == nil {
+				launch(nextIdx)
+				nextIdx++
+			}
+			armHedgeTimer()
+		case <-parent.Done():
+			stopHedgeTimer()
+			probeCancel()
+			wg.Wait()
+			return nil, parent.Err()
 		}
 	}
 
+	stopHedgeTimer()
 	probeCancel()
 	wg.Wait()
 	// Drain any outcomes that completed right before cancellation and preserve deterministic

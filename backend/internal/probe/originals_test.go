@@ -149,7 +149,7 @@ func TestOriginalsShortCircuitsSub4KValidMoov(t *testing.T) {
 	}{
 		{"1080p-landscape-audible", 1920, 1080, true, 1, 1},
 		{"1080p-portrait-audible", 1080, 1920, true, 1, 1},
-		{"720p-portrait-silent", 720, 1280, false, 1, 0},
+		{"720p-portrait-silent-keeps-two-dispatches", 720, 1280, false, 2, 0},
 		{"4k-landscape-audible-keeps-two-dispatches", 3840, 2160, true, 2, 2},
 	}
 
@@ -172,5 +172,47 @@ func TestOriginalsShortCircuitsSub4KValidMoov(t *testing.T) {
 				t.Fatalf("starts=%d (want %d) observed=%d (want %d)", starts, tc.wantStarts, len(got), tc.wantObserved)
 			}
 		})
+	}
+}
+
+// Negative regression: if attempt 1 returns a valid but silent sub-4K stream
+// (no has_audio, no prefix_sha256), Originals must NOT short-circuit attempt 2
+// because attempt 2 may still return a valid audible 4K original candidate.
+func TestOriginalsDoesNotShortCircuitSilentSub4KWhenAttempt2ReturnsAudible4K(t *testing.T) {
+	silent720 := tailMedia(makeMovie(720, 1280, "avc1", 500000, 0, false))
+	audible4K := originalMovie(true)
+
+	starts := 0
+	cdn1 := shCDN
+	cdn2 := strings.Replace(shCDN, "v26-cold", "v3-cold", 1)
+	ex := executorFunc(func(_ context.Context, q fetch.Request) (fetch.Response, error) {
+		if q.URL == testOriginal {
+			starts++
+			if starts == 1 {
+				return fetch.Response{StatusCode: 302, Header: http.Header{"Location": {cdn1}}}, nil
+			}
+			return fetch.Response{StatusCode: 302, Header: http.Header{"Location": {cdn2}}}, nil
+		}
+		if q.URL == cdn1 {
+			return silent720.response(t, q), nil
+		}
+		return audible4K.response(t, q), nil
+	})
+
+	got, err := New(ex, testAllowedURL).Originals(context.Background(), testOriginal)
+	if err != nil {
+		t.Fatalf("Originals failed: %v", err)
+	}
+	if starts != 2 {
+		t.Fatalf("expected 2 dispatches so silent attempt 1 can recover audible 4K on attempt 2, got starts=%d", starts)
+	}
+	if len(got) != 1 {
+		t.Fatalf("expected 1 recovered audible 4K candidate, got %d (%+v)", len(got), got)
+	}
+	meta := unified.Map(got[0]["metadata"])
+	w, _ := unified.PHPInt(meta["width"])
+	h, _ := unified.PHPInt(meta["height"])
+	if w != 2160 && h != 2160 || meta["has_audio"] != true || len(unified.Str(got[0]["prefix_sha256"])) != 64 {
+		t.Fatalf("recovered candidate lost 4K audible metadata: %+v", got[0])
 	}
 }
