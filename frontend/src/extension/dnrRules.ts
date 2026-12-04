@@ -1,7 +1,8 @@
 import { CDN_REQUEST_DOMAINS, validateApiBaseUrl } from "./hostWhitelist";
 
 /**
- * Smart-TV Tizen User-Agent matching `frontend/src/utils/youtubeHelperCore.js:1469`.
+ * Smart-TV Tizen User-Agent matching `YOUTUBE_TVHTML5_USER_AGENT` in
+ * `frontend/src/utils/youtubeHelperCore.js`.
  */
 export const YOUTUBE_TVHTML5_USER_AGENT =
   "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1" as const;

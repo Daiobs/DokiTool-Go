@@ -20,6 +20,7 @@ import { archiveFilenameFor } from "../src/composables/download/archive.ts";
 
 let storage;
 let uiTargetHelpersMod;
+let targetSpecBuilderMod;
 let backgroundMod;
 let taskHistoryMod;
 let extensionDownloadMod;
@@ -35,7 +36,7 @@ let ResultVariantPicker;
 let ResultDetailsSidebar;
 
 before(async () => {
-  ({ storage, uiTargetHelpersMod, backgroundMod } = await loadExtensionFlowModules());
+  ({ storage, uiTargetHelpersMod, targetSpecBuilderMod, backgroundMod } = await loadExtensionFlowModules());
   taskHistoryMod = await import("../src/extension/bg/taskHistoryStore.ts");
   extensionDownloadMod = await import("../src/extension/extensionDownload.ts");
   opfsStreamTransferMod = await import("../src/extension/opfsStreamTransfer.ts");
@@ -922,7 +923,7 @@ test("[A1] extractDescriptionTitleFallback & untitled-work title/filename parity
     untitledXhs.items[0],
     "https://snap.dokitool.com",
   );
-  const enqSingle = uiTargetHelpersMod.buildSingleDownloadEnqueueItem({
+  const enqSingle = targetSpecBuilderMod.buildSingleDownloadEnqueueItem({
     media: untitledXhs,
     item: untitledXhs.items[0],
     option: spOpts[0],

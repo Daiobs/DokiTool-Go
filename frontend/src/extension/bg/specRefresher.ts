@@ -34,8 +34,10 @@ import type {
   OffscreenDownloadSpec,
   OffscreenZipEntrySpec,
 } from "../protocol";
-import { extractParseUrlFromRefreshUrl } from "../targetSpecBuilder";
-import { buildExtensionTargetContext } from "../uiTargetHelpers";
+import {
+  buildExtensionTargetContext,
+  extractParseUrlFromRefreshUrl,
+} from "../targetContext";
 import { matchActiveParseUrl } from "../urlMatcher";
 
 const isBilibiliAudioAttachmentScopedToItem = (
@@ -835,9 +837,29 @@ export function createSpecRefresher(deps: SpecRefresherDeps): SpecRefresher {
           const routes = deliveryRoutes(avail, targetCtx);
           if (routes.length > 0) {
             const expiresAtMs = computeEarliestExpiresAtMs(avail);
+            const freshSel = targetVariant.delivery.selection;
+            const freshVideoRepId =
+              typeof freshSel?.video_representation_id === "string" &&
+              freshSel.video_representation_id.trim()
+                ? freshSel.video_representation_id.trim()
+                : undefined;
+            const freshAudioRepId =
+              typeof freshSel?.audio_representation_id === "string" &&
+              freshSel.audio_representation_id.trim()
+                ? freshSel.audio_representation_id.trim()
+                : undefined;
             const hlsOptions =
               targetVariant.delivery.scope === "adaptive"
-                ? { ...(originalSpec.hlsOptions ?? {}), mode: "adaptive" as const }
+                ? {
+                    ...(originalSpec.hlsOptions ?? {}),
+                    mode: "adaptive" as const,
+                    ...(freshVideoRepId
+                      ? { videoRepresentationId: freshVideoRepId }
+                      : {}),
+                    ...(freshAudioRepId
+                      ? { audioRepresentationId: freshAudioRepId }
+                      : {}),
+                  }
                 : originalSpec.hlsOptions;
             return {
               ...basePreserved,

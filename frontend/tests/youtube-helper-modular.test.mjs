@@ -83,7 +83,7 @@ describe("youtube/helperValidation pure module", () => {
     }
   });
 
-  test("validates video IDs, URLs, TVHTML5 client, thumbnails, semver, visitorData, filenames, and helper text", () => {
+  test("validates video IDs, URLs, TVHTML5 client, thumbnails, visitorData, filenames, and helper text", () => {
     assert.equal(helperValidation.isValidYouTubeVideoId("dQw4w9WgXcQ"), true);
     assert.equal(helperValidation.isValidYouTubeVideoId("short"), false);
     assert.equal(helperValidation.isValidYouTubeVideoId("bad$char123"), false);
@@ -142,13 +142,6 @@ describe("youtube/helperValidation pure module", () => {
       helperValidation.isValidYouTubeThumbnailUrl("https://evil.com/thumb.jpg"),
       false,
     );
-
-    assert.equal(helperValidation.compareSemver("1.3.2", "1.3.1"), 1);
-    assert.equal(helperValidation.compareSemver("1.3.1", "1.3.1"), 0);
-    assert.equal(helperValidation.compareSemver("1.2.9", "1.3.1"), -1);
-    assert.ok(Number.isNaN(helperValidation.compareSemver("1.3", "1.3.1")));
-    assert.equal(helperValidation.isHelperVersionSupported("0.1.0"), true);
-    assert.equal(helperValidation.isHelperVersionSupported("0.0.9"), false);
 
     const token = "Cgtsb25nVG9rZW4xMjM49%3D%3D";
     assert.equal(helperValidation.isValidVisitorDataToken(token), true);
@@ -516,7 +509,6 @@ describe("youtube/muxSelector pure module", () => {
 describe("youtubeHelperCore.js re-export identity contract", () => {
   test("re-exports every moved symbol identically by reference from its submodule", () => {
     const validationSymbols = [
-      "MIN_YOUTUBE_HELPER_VERSION",
       "MAX_HELPER_TITLE_CHARS",
       "isValidYouTubeVideoId",
       "extractYouTubeVideoId",
@@ -524,8 +516,6 @@ describe("youtubeHelperCore.js re-export identity contract", () => {
       "isValidTVHTML5Client",
       "isValidGooglevideoPlaybackUrl",
       "isValidYouTubeThumbnailUrl",
-      "compareSemver",
-      "isHelperVersionSupported",
       "isValidVisitorDataToken",
       "extractVisitorDataFromSwResponse",
       "sanitizeHelperFilename",
@@ -561,7 +551,34 @@ describe("youtubeHelperCore.js re-export identity contract", () => {
       );
     }
 
-    // Ensure youtubeHelperCore preserves exact 49 exported symbols (after retiring standalone YOUTUBE_HELPER_VERSION & YOUTUBE_HELPER_SCRIPT_URL)
-    assert.equal(Object.keys(youtubeHelperCore).length, 49);
+    // Retired userscript/Tampermonkey compatibility shells must stay absent
+    for (const retiredSym of [
+      "MIN_YOUTUBE_HELPER_VERSION",
+      "isHelperVersionSupported",
+      "compareSemver",
+      "YOUTUBE_FILE_PICKER_ID",
+      "DEFAULT_OPFS_CLEANUP_DELAY_MS",
+      "MAX_OPFS_CLEANUP_DELAY_MS",
+      "OPFS_CLEANUP_BYTES_PER_SECOND",
+      "computeOpfsCleanupDelayMs",
+      "YOUTUBE_HELPER_REQUEST_EVENT",
+      "YOUTUBE_HELPER_RESPONSE_EVENT",
+      "YOUTUBE_HELPER_PROGRESS_EVENT",
+      "createUserscriptController",
+      "sendHelperRequest",
+      "pingYouTubeHelper",
+      "requestYouTubePrefetchViaHelper",
+      "requestYouTubePlayerViaHelper",
+      "downloadViaYouTubeHelper",
+      "muxDownloadViaYouTubeHelper",
+    ]) {
+      assert.equal(
+        retiredSym in youtubeHelperCore,
+        false,
+        `retired userscript symbol ${retiredSym} must not be exported from youtubeHelperCore`,
+      );
+    }
+    assert.equal(typeof youtubeHelperCore.createYouTubeOffscreenRuntime, "function");
+    assert.equal(Object.keys(youtubeHelperCore).length, 33);
   });
 });

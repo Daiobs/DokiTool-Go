@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as sanitizer from "../src/extension/filenameSanitizer.ts";
+import * as specBuilder from "../src/extension/targetSpecBuilder.ts";
 import * as uiHelpers from "../src/extension/uiTargetHelpers.ts";
 
 function hasLoneSurrogate(str) {
@@ -219,7 +220,7 @@ test("single-video resolveItemBaseName prioritizes media.title over raw mmexport
     media1.items[0],
     "https://snap.dokitool.com",
   );
-  const enq1 = uiHelpers.buildSingleDownloadEnqueueItem({
+  const enq1 = specBuilder.buildSingleDownloadEnqueueItem({
     media: media1,
     item: media1.items[0],
     option: opts[0],
@@ -243,7 +244,7 @@ test("single-video resolveItemBaseName prioritizes media.title over raw mmexport
     uiHelpers.resolveItemBaseName(media2, media2.items[0]),
     "mmexport1794208831102.mp4",
   );
-  const enq2 = uiHelpers.buildSingleDownloadEnqueueItem({
+  const enq2 = specBuilder.buildSingleDownloadEnqueueItem({
     media: media2,
     item: media2.items[0],
     option: opts[0],
@@ -304,7 +305,7 @@ test("Issue #48 [P2-3]: M2 videoFilename and M3 uiTargetHelpers produce aligned 
       default: { variant_id: "orig", url: `https://sns-webpic-qc.xhscdn.com/p${idx + 1}.jpg` },
     })),
   };
-  const m3Zip = uiHelpers.buildChecklistZipEnqueueItem({
+  const m3Zip = specBuilder.buildChecklistZipEnqueueItem({
     media: galleryMedia,
     entries: galleryMedia.items.map((item, idx) => ({
       item,
@@ -371,15 +372,15 @@ test("Issue #48 [P2-3]: M2 videoFilename and M3 uiTargetHelpers produce aligned 
   const optAudio = opts.find((o) => o.variant.id === "a-140");
   assert.ok(opt4k && opt1080 && optAudio);
   assert.equal(
-    uiHelpers.buildSingleDownloadEnqueueItem({ media: ytMultiMedia, item: ytMultiMedia.items[0], option: opt4k, settings: baseSettings }).spec.filename,
+    specBuilder.buildSingleDownloadEnqueueItem({ media: ytMultiMedia, item: ytMultiMedia.items[0], option: opt4k, settings: baseSettings }).spec.filename,
     "多画质命名对齐测试_2160p.mp4",
   );
   assert.equal(
-    uiHelpers.buildSingleDownloadEnqueueItem({ media: ytMultiMedia, item: ytMultiMedia.items[0], option: opt1080, settings: baseSettings }).spec.filename,
+    specBuilder.buildSingleDownloadEnqueueItem({ media: ytMultiMedia, item: ytMultiMedia.items[0], option: opt1080, settings: baseSettings }).spec.filename,
     "多画质命名对齐测试_1080p.mp4",
   );
   assert.equal(
-    uiHelpers.buildSingleDownloadEnqueueItem({ media: ytMultiMedia, item: ytMultiMedia.items[0], option: optAudio, settings: baseSettings }).spec.filename,
+    specBuilder.buildSingleDownloadEnqueueItem({ media: ytMultiMedia, item: ytMultiMedia.items[0], option: optAudio, settings: baseSettings }).spec.filename,
     "多画质命名对齐测试_audio.m4a",
   );
 });

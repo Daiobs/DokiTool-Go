@@ -68,16 +68,44 @@ const PLANNING_FORBIDDEN_TARGETS = new Set([
   "extension/youtubeMuxDownload",
   "extension/opfsStreamTransfer",
   "extension/youtubeExtensionBridge",
+  "extension/sidePanelHost",
+  "extension/uiTargetHelpers",
+  "extension/targetSpecBuilder",
 ]);
 
 const BG_FORBIDDEN_TARGETS = new Set([
   "extension/extensionDownload",
   "extension/offscreen",
+  "extension/sidePanelHost",
 ]);
 
 const PURE_VIEW_MODEL_FILES = [
   path.join("monitor", "monitorViewModel.ts"),
   path.join("extension", "sidePanelResultModel.ts"),
+];
+
+const PURE_EXTENSION_HELPER_FILES = [
+  {
+    relPath: path.join("extension", "targetContext.ts"),
+    forbiddenTargets: new Set([
+      "extension/sidePanelHost",
+      "extension/uiTargetHelpers",
+      "extension/targetSpecBuilder",
+      "extension/extensionDownload",
+      "extension/offscreen",
+    ]),
+    forbidComponents: true,
+  },
+  {
+    relPath: path.join("extension", "uiTargetHelpers.ts"),
+    forbiddenTargets: new Set([
+      "extension/sidePanelHost",
+      "extension/targetSpecBuilder",
+      "extension/extensionDownload",
+      "extension/offscreen",
+    ]),
+    forbidComponents: false,
+  },
 ];
 
 const VIEW_MODEL_FORBIDDEN_PACKAGES = new Set(["vue", "pinia", "jszip"]);
@@ -89,6 +117,8 @@ const VIEW_MODEL_FORBIDDEN_TARGETS = new Set([
   "extension/youtubeMuxDownload",
   "extension/opfsStreamTransfer",
   "extension/youtubeExtensionBridge",
+  "extension/sidePanelHost",
+  "extension/uiTargetHelpers",
   "extension/storage",
   "monitor/monitorStorage",
 ]);
@@ -193,7 +223,9 @@ function checkExtensionImportDirections(
         (target.isRelative &&
           (PLANNING_FORBIDDEN_TARGETS.has(target.normalized) ||
             target.normalized === "extension/bg" ||
-            target.normalized.startsWith("extension/bg/")));
+            target.normalized.startsWith("extension/bg/") ||
+            target.normalized === "components" ||
+            target.normalized.startsWith("components/")));
       if (isForbidden) {
         violations.push(
           `[import-direction] ${rel}:${lineNo}: planning module must not import "${specifier}" (${target.normalized})`,
@@ -228,7 +260,10 @@ function checkExtensionImportDirections(
         (!target.isRelative &&
           (target.normalized === "jszip" ||
             target.normalized.startsWith("jszip/"))) ||
-        (target.isRelative && BG_FORBIDDEN_TARGETS.has(target.normalized));
+        (target.isRelative &&
+          (BG_FORBIDDEN_TARGETS.has(target.normalized) ||
+            target.normalized === "components" ||
+            target.normalized.startsWith("components/")));
       if (isForbidden) {
         violations.push(
           `[import-direction] ${rel}:${lineNo}: background module must not import "${specifier}" (${target.normalized}); import from ../planning/* instead`,
@@ -275,6 +310,108 @@ function checkExtensionImportDirections(
           );
         }
       }
+    }
+  }
+
+  // 4d. Pure extension helper modules (targetContext.ts, uiTargetHelpers.ts)
+  // must stay host-pure (zero DOM/Chrome/localStorage) and strictly acyclic (no sidePanelHost / targetSpecBuilder)
+  for (const helperSpec of PURE_EXTENSION_HELPER_FILES) {
+    const filePath = path.join(targetSrcRoot, helperSpec.relPath);
+    if (!fs.existsSync(filePath)) continue;
+    checked++;
+    const rel = toPosixRel(targetFrontendRoot, filePath);
+    const stripped = stripCommentsPreserveLines(fs.readFileSync(filePath, "utf8"));
+    for (const { specifier, lineNo } of extractModuleSpecifiers(stripped)) {
+      const target = normalizeResolvedModuleTarget(
+        targetSrcRoot,
+        filePath,
+        specifier,
+      );
+      const isForbidden =
+        target.isRelative &&
+        (helperSpec.forbiddenTargets.has(target.normalized) ||
+          (helperSpec.forbidComponents &&
+            (target.normalized === "components" ||
+              target.normalized.startsWith("components/"))));
+      if (isForbidden) {
+        violations.push(
+          `[extension-helper-import-direction] ${rel}:${lineNo}: pure helper must not import "${specifier}" (${target.normalized})`,
+        );
+      }
+    }
+    const lines = stripped.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      for (const rule of VIEW_MODEL_HOST_SIDE_EFFECT_PATTERNS) {
+        if (rule.regex.test(lines[i])) {
+          violations.push(
+            `[extension-helper-host-side-effect] ${rel}:${i + 1} (${rule.name}): pure extension helper must not access browser/DOM/Chrome side-effect globals (move host calls to sidePanelHost.ts)`,
+          );
+        }
+      }
+    }
+  }
+
+  // 4e. Zero circular static imports across all src/extension/**/*.{ts,js}
+  const extensionDir = path.join(targetSrcRoot, "extension");
+  const extFiles = walkFiles(extensionDir, [".ts", ".js"]);
+  const nodeMap = new Map();
+  for (const filePath of extFiles) {
+    const norm = toPosixRel(targetSrcRoot, filePath).replace(
+      /\.(?:mts|cts|tsx|ts|mjs|cjs|jsx|js)$/i,
+      "",
+    );
+    nodeMap.set(norm, filePath);
+  }
+  const adjacency = new Map();
+  for (const [norm, filePath] of nodeMap.entries()) {
+    const stripped = stripCommentsPreserveLines(fs.readFileSync(filePath, "utf8"));
+    const deps = new Set();
+    for (const { specifier } of extractModuleSpecifiers(stripped)) {
+      const target = normalizeResolvedModuleTarget(
+        targetSrcRoot,
+        filePath,
+        specifier,
+      );
+      if (target.isRelative && nodeMap.has(target.normalized) && target.normalized !== norm) {
+        deps.add(target.normalized);
+      }
+    }
+    adjacency.set(norm, [...deps].sort());
+  }
+  const visitState = new Map(); // 0/undef=unvisited, 1=visiting, 2=done
+  const stack = [];
+  const reportedCycles = new Set();
+  const dfs = (node) => {
+    visitState.set(node, 1);
+    stack.push(node);
+    for (const next of adjacency.get(node) ?? []) {
+      const st = visitState.get(next) ?? 0;
+      if (st === 1) {
+        const startIdx = stack.indexOf(next);
+        const cyclePath = [...stack.slice(startIdx), next];
+        const minNode = [...cyclePath.slice(0, -1)].sort()[0];
+        const minIdx = cyclePath.indexOf(minNode);
+        const canonical = [
+          ...cyclePath.slice(minIdx, -1),
+          ...cyclePath.slice(0, minIdx),
+          minNode,
+        ].join(" -> ");
+        if (!reportedCycles.has(canonical)) {
+          reportedCycles.add(canonical);
+          violations.push(
+            `[extension-import-cycle] circular static import detected in src/extension: ${canonical}`,
+          );
+        }
+      } else if (st === 0) {
+        dfs(next);
+      }
+    }
+    stack.pop();
+    visitState.set(node, 2);
+  };
+  for (const node of [...nodeMap.keys()].sort()) {
+    if ((visitState.get(node) ?? 0) === 0) {
+      dfs(node);
     }
   }
 

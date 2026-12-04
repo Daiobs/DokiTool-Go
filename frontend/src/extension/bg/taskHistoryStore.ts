@@ -7,7 +7,7 @@ import type {
   QualityPreference,
 } from "../protocol";
 import type { StorageAreaLike } from "../storage";
-import { extractParseUrlFromRefreshUrl } from "../targetSpecBuilder";
+import { extractParseUrlFromRefreshUrl } from "../targetContext";
 import { matchActiveParseUrl } from "../urlMatcher";
 import type { ChromeBackgroundApi } from "./types";
 

@@ -21,7 +21,7 @@ import {
   createExtensionStorage,
   type StorageAreaLike,
 } from "./storage";
-import { formatPlatformDisplayName } from "./uiTargetHelpers";
+import { formatPlatformDisplayName } from "./targetContext";
 import { matchActiveParseUrl } from "./urlMatcher";
 import {
   HttpStatusError,

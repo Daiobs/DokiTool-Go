@@ -9,7 +9,7 @@ import type {
 } from "../protocol";
 import { localizeExtensionError, normalizeEffectiveExtensionLocale } from "../i18n";
 import { normalizeExtensionThemeMode } from "../storage";
-import { openSafeHttpTab } from "../uiTargetHelpers";
+import { openSafeHttpTab } from "../sidePanelHost";
 import {
   checkForExtensionUpdate,
   resolveAllowedVersionCheckOrigin,

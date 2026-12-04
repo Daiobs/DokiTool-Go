@@ -19,23 +19,29 @@ import type {
 } from "../protocol";
 import SidePanelSubtitlePanel from "./SidePanelSubtitlePanel.vue";
 import {
-  buildBatchPrimaryCtaLabel,
-  buildChecklistMultiPartRequest,
-  buildChecklistSubfolderEnqueueItems,
-  evaluateChecklistZipEligibility,
-  buildChecklistZipEnqueueItem,
-  buildExtensionTargetContext,
-  buildPrimarySingleCtaLabel,
-  buildSidePanelQualityOptions,
-  buildSingleDownloadEnqueueItem,
-  classifyMediaLayout,
   copyTextToClipboard,
+  openSafeHttpTab,
+} from "../sidePanelHost";
+import {
+  buildExtensionTargetContext,
   formatDurationMs,
   formatPlatformDisplayName,
-  openSafeHttpTab,
   resolveSafeApiOrigin,
-  selectPreferredQualityOption,
+} from "../targetContext";
+import {
+  buildChecklistMultiPartRequest,
+  buildChecklistSubfolderEnqueueItems,
+  buildChecklistZipEnqueueItem,
+  buildSingleDownloadEnqueueItem,
+  evaluateChecklistZipEligibility,
   type ChecklistItemSelectionEntry,
+} from "../targetSpecBuilder";
+import {
+  buildBatchPrimaryCtaLabel,
+  buildPrimarySingleCtaLabel,
+  buildSidePanelQualityOptions,
+  classifyMediaLayout,
+  selectPreferredQualityOption,
   type LivePhotoSaveFilter,
   type SidePanelQualityOption,
 } from "../uiTargetHelpers";

@@ -1,15 +1,9 @@
 import type { Attachment, ReadyVariant, Source, Variant } from "../types/media";
 import type { ProjectedYouTubeCaptions } from "../core/media/subtitleEngine";
 
-export const MIN_YOUTUBE_HELPER_VERSION: string;
 export const YOUTUBE_OPFS_TEMP_PREFIX: string;
-export const YOUTUBE_FILE_PICKER_ID: string;
-export const DEFAULT_OPFS_CLEANUP_DELAY_MS: number;
-export const MAX_OPFS_CLEANUP_DELAY_MS: number;
-export const OPFS_CLEANUP_BYTES_PER_SECOND: number;
 export const OPFS_STALE_TEMP_MAX_AGE_MS: number;
 export const OPFS_QUOTA_HEADROOM_FACTOR: number;
-export function computeOpfsCleanupDelayMs(byteLength: number): number;
 
 export const DEFAULT_MUX_CHUNK_BYTES: number;
 export const DEFAULT_MUX_AUDIO_CHUNK_BYTES: number;
@@ -20,13 +14,10 @@ export const DEFAULT_MUX_AUDIO_CONCURRENCY: number;
 export const DEFAULT_MUX_MAX_RETRIES: number;
 export const MAX_IN_MEMORY_MUX_BYTES: number;
 
-export const YOUTUBE_HELPER_REQUEST_EVENT: string;
-export const YOUTUBE_HELPER_RESPONSE_EVENT: string;
-export const YOUTUBE_HELPER_PROGRESS_EVENT: string;
-
 export const YOUTUBE_SW_DATA_URL: string;
 export const YOUTUBE_PLAYER_API_URL: string;
 export const VISITOR_DATA_TTL_MS: number;
+export const YOUTUBE_TVHTML5_USER_AGENT: string;
 export const MAX_HELPER_TITLE_CHARS: number;
 
 export interface YouTubeHelperClientInfo {
@@ -40,12 +31,6 @@ export interface YouTubeHelperContextResponse {
   client: YouTubeHelperClientInfo;
   expires_at: string;
   supports_captions?: boolean;
-}
-
-export interface YouTubeHelperPingResult {
-  installed: boolean;
-  version: string | null;
-  supported: boolean;
 }
 
 export interface YouTubeHelperPrefetchOembed {
@@ -97,11 +82,7 @@ export interface YouTubeHelperPlayerResult {
   captions?: ProjectedYouTubeCaptions;
 }
 
-export type YouTubeHelperSaveMode =
-  | "opfs"
-  | "stream_picker"
-  | "memory_buffer"
-  | "gm_download";
+export type YouTubeHelperSaveMode = "opfs" | "memory_buffer";
 
 export interface YouTubeHelperProgressDetail {
   requestId: string;
@@ -114,6 +95,19 @@ export interface YouTubeHelperProgressDetail {
   statusText?: string;
 }
 
+export type YouTubeSaveOpfsFileFn = (
+  file: File | Blob,
+  filename: string,
+  mimeType: string,
+  tempName: string,
+) => void | Promise<void>;
+
+export type YouTubeSaveBufferFn = (
+  buffer: ArrayBuffer,
+  filename: string,
+  mimeType: string,
+) => void | Promise<void>;
+
 export interface YouTubeHelperDownloadPayload {
   url: string;
   filename: string;
@@ -121,6 +115,8 @@ export interface YouTubeHelperDownloadPayload {
   taskId?: string;
   onProgress?: (detail: YouTubeHelperProgressDetail) => void;
   signal?: AbortSignal;
+  saveOpfsFile?: YouTubeSaveOpfsFileFn;
+  saveBuffer?: YouTubeSaveBufferFn;
 }
 
 export interface YouTubeHelperMuxDownloadPayload {
@@ -133,6 +129,8 @@ export interface YouTubeHelperMuxDownloadPayload {
   taskId?: string;
   onProgress?: (detail: YouTubeHelperProgressDetail) => void;
   signal?: AbortSignal;
+  saveOpfsFile?: YouTubeSaveOpfsFileFn;
+  saveBuffer?: YouTubeSaveBufferFn;
 }
 
 export type YouTubeMuxPairResult =
@@ -169,11 +167,6 @@ export function selectYouTubeMuxPair(
   allVariants: Variant[] | null | undefined,
   attachments?: Attachment[] | null,
 ): YouTubeMuxPairResult;
-export function compareSemver(a: string, b: string): number;
-export function isHelperVersionSupported(
-  version: string,
-  minVersion?: string,
-): boolean;
 export function isValidVisitorDataToken(token: unknown): token is string;
 export function extractVisitorDataFromSwResponse(rawText: string): string;
 export function sanitizeHelperText(raw: unknown, maxChars?: number): string;
@@ -196,18 +189,13 @@ export function cleanupLeftoverYouTubeOpfsTempFiles(options?: {
   now?: () => number;
   maxAgeMs?: number;
   activeNames?: Set<string> | null;
-  pageWindow?: Window | typeof globalThis;
 }): Promise<number>;
-export function createUserscriptController(options?: {
-  gmXmlhttpRequest?: (details: Record<string, unknown>) => unknown;
-  gmDownload?: (details: Record<string, unknown>) => { abort?: () => void } | void;
-  eventTarget?: EventTarget;
-  pageWindow?: Window | typeof globalThis;
+
+export interface YouTubeOffscreenRuntimeOptions {
+  fetchFn?: typeof fetch;
   opfsStorage?: StorageManager | Record<string, unknown> | null;
   webLocks?: LockManager | Record<string, unknown> | null;
-  storage?: Pick<Storage, "getItem" | "setItem"> | null;
   now?: () => number;
-  version?: string;
   mediabunny?: Record<string, unknown> | null;
   muxConfig?: {
     chunkSize?: number;
@@ -222,64 +210,34 @@ export function createUserscriptController(options?: {
     retryBaseDelayMs?: number;
     chunkTimeoutMs?: number;
     maxBufferBytes?: number;
-    opfsCleanupDelayMs?: number;
   };
-  saveBuffer?: (
-    buffer: ArrayBuffer,
-    filename: string,
-    mimeType: string,
-  ) => void | Promise<void>;
-  saveOpfsFile?: (
-    file: File | Blob,
-    filename: string,
-    mimeType: string,
-    tempName: string,
-  ) => void | Promise<void>;
-}): {
-  mount: () => () => void;
-  handleRequestObject: (message: unknown) => Promise<Record<string, unknown> | null>;
-  getVisitorData: () => Promise<string>;
-};
-export function sendHelperRequest(
-  action: string,
-  payload?: Record<string, unknown>,
-  options?: {
-    eventTarget?: EventTarget;
-    timeoutMs?: number;
-    signal?: AbortSignal;
-    onProgress?: (detail: YouTubeHelperProgressDetail) => void;
-  },
-): Promise<any>;
-export function pingYouTubeHelper(options?: {
-  timeoutMs?: number;
-  eventTarget?: EventTarget;
-}): Promise<YouTubeHelperPingResult>;
-export function requestYouTubePrefetchViaHelper(
-  payload: YouTubeHelperPrefetchPayload,
-  options?: {
-    timeoutMs?: number;
-    signal?: AbortSignal;
-    eventTarget?: EventTarget;
-  },
-): Promise<YouTubeHelperPrefetchResult>;
+  saveBuffer?: YouTubeSaveBufferFn | null;
+  saveOpfsFile?: YouTubeSaveOpfsFileFn | null;
+}
 
-export function requestYouTubePlayerViaHelper(
-  payload: YouTubeHelperPlayerPayload,
-  options?: {
+export interface YouTubeOffscreenRuntime {
+  getVisitorData(options?: {
     timeoutMs?: number;
     signal?: AbortSignal;
-    eventTarget?: EventTarget;
-  },
-): Promise<YouTubeHelperPlayerResult>;
-export function downloadViaYouTubeHelper(
-  payload: YouTubeHelperDownloadPayload,
-  options?: {
-    eventTarget?: EventTarget;
-  },
-): Promise<{ filename: string; mode?: YouTubeHelperSaveMode }>;
-export function muxDownloadViaYouTubeHelper(
-  payload: YouTubeHelperMuxDownloadPayload,
-  options?: {
-    eventTarget?: EventTarget;
-  },
-): Promise<{ filename: string; mode: YouTubeHelperSaveMode }>;
+  }): Promise<string>;
+  requestPrefetch(
+    payload: YouTubeHelperPrefetchPayload,
+    options?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<YouTubeHelperPrefetchResult>;
+  requestPlayer(
+    payload: YouTubeHelperPlayerPayload,
+    options?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<YouTubeHelperPlayerResult>;
+  downloadDirect(
+    payload: YouTubeHelperDownloadPayload,
+  ): Promise<{ filename: string; mode: YouTubeHelperSaveMode }>;
+  downloadMux(
+    payload: YouTubeHelperMuxDownloadPayload,
+  ): Promise<{ filename: string; mode: YouTubeHelperSaveMode }>;
+  cleanupStaleOpfsTempFiles(): Promise<number>;
+  dispose(): void;
+}
+
+export function createYouTubeOffscreenRuntime(
+  options?: YouTubeOffscreenRuntimeOptions,
+): YouTubeOffscreenRuntime;

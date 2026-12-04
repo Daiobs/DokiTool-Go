@@ -5,11 +5,7 @@ import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 import { createRenderer, createSSRApp, h, markRaw, nextTick } from "vue";
 import { renderToString } from "vue/server-renderer";
-import {
-  YOUTUBE_HELPER_REQUEST_EVENT,
-  YOUTUBE_HELPER_RESPONSE_EVENT,
-  sanitizePlayerApiResponse,
-} from "../src/utils/youtubeHelperCore.js";
+import { sanitizePlayerApiResponse } from "../src/utils/youtubeHelperCore.js";
 import { loadSfc } from "./helpers/loadSfc.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));

@@ -31,6 +31,7 @@ function isAutonymLocaleControl(node) {
 }
 
 let storage;
+let sidePanelHost;
 let uiTargetHelpers;
 let i18nMod;
 let resultModelMod;
@@ -43,7 +44,7 @@ let SidePanelResult;
 let SidePanelApp;
 
 before(async () => {
-  ({ storage, uiTargetHelpersMod: uiTargetHelpers } =
+  ({ storage, sidePanelHostMod: sidePanelHost, uiTargetHelpersMod: uiTargetHelpers } =
     await loadExtensionFlowModules());
   i18nMod = await import("../src/extension/i18n.ts");
   resultModelMod = await import("../src/extension/sidePanelResultModel.ts");
@@ -131,30 +132,30 @@ test("SidePanel i18n storage defaults, persistence, migration fallback, and auto
     globalThis.document = fakeDoc;
     globalThis.localStorage = fakeLs;
 
-    const effEn = uiTargetHelpers.applyExtensionLocale("en");
+    const effEn = sidePanelHost.applyExtensionLocale("en");
     assert.equal(effEn, "en");
     assert.equal(fakeDoc.documentElement.lang, "en");
     assert.equal(fakeDoc.title, "DokiTool Media Downloader");
     assert.equal(
-      store.get(uiTargetHelpers.EXTENSION_LOCALE_CACHE_KEY),
+      store.get(sidePanelHost.EXTENSION_LOCALE_CACHE_KEY),
       "en",
     );
-    assert.equal(uiTargetHelpers.readCachedExtensionLocale(), "en");
+    assert.equal(sidePanelHost.readCachedExtensionLocale(), "en");
 
     // Reset DOM and confirm boot helper restores cached "en"
     fakeDoc.documentElement.lang = "zh-CN";
     fakeDoc.title = "";
-    assert.equal(uiTargetHelpers.applyCachedExtensionLocale(), "en");
+    assert.equal(sidePanelHost.applyCachedExtensionLocale(), "en");
     assert.equal(fakeDoc.documentElement.lang, "en");
     assert.equal(fakeDoc.title, "DokiTool Media Downloader");
 
     // Preview without persisting cache keeps cached value untouched
-    const previewZh = uiTargetHelpers.applyExtensionLocale("zh-CN", {
+    const previewZh = sidePanelHost.applyExtensionLocale("zh-CN", {
       persistCache: false,
     });
     assert.equal(previewZh, "zh-CN");
     assert.equal(fakeDoc.documentElement.lang, "zh-CN");
-    assert.equal(uiTargetHelpers.readCachedExtensionLocale(), "en");
+    assert.equal(sidePanelHost.readCachedExtensionLocale(), "en");
   } finally {
     globalThis.document = origDoc;
     globalThis.localStorage = origLs;

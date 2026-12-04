@@ -53,6 +53,7 @@ let capabilityHub;
 let resultPresentation;
 let resultI18n;
 let uiTargetHelpers;
+let targetSpecBuilder;
 let videoFilename;
 let hostWhitelist;
 let youtubeHelperCore;
@@ -80,6 +81,9 @@ test.before(async () => {
   resultI18n = await vite.ssrLoadModule("/src/components/result/resultI18n.ts");
   uiTargetHelpers = await vite.ssrLoadModule(
     "/src/extension/uiTargetHelpers.ts",
+  );
+  targetSpecBuilder = await vite.ssrLoadModule(
+    "/src/extension/targetSpecBuilder.ts",
   );
   videoFilename = await vite.ssrLoadModule("/src/utils/videoFilename.ts");
   hostWhitelist = await vite.ssrLoadModule("/src/extension/hostWhitelist.ts");
@@ -206,7 +210,7 @@ test("L1 Golden Bilibili ugc_season single-P: title & filename never degrade to 
   );
   assert.equal(selectedExtOpt?.variant?.id, webOptions[0].variant.id);
 
-  const extEnqueue = uiTargetHelpers.buildSingleDownloadEnqueueItem({
+  const extEnqueue = targetSpecBuilder.buildSingleDownloadEnqueueItem({
     media,
     item,
     option: selectedExtOpt,
@@ -301,7 +305,7 @@ test("L1 Golden YouTube 8K/4K60 adaptive: 4320p labeled 8K (never 4K), deduped t
   ]) {
     const extOpt = extOptions.find((o) => o.variant?.id === variantId);
     assert.ok(extOpt, `Missing extension option for ${variantId}`);
-    const extEnqueue = uiTargetHelpers.buildSingleDownloadEnqueueItem({
+    const extEnqueue = targetSpecBuilder.buildSingleDownloadEnqueueItem({
       media,
       item,
       option: extOpt,
@@ -365,7 +369,7 @@ test("L1 Golden Xiaohongshu 4K original_endpoint & 3-item album: M2/M3 sort orde
     );
     return { item: it, option: opts[0] };
   });
-  const extZipBoth = uiTargetHelpers.buildChecklistZipEnqueueItem({
+  const extZipBoth = targetSpecBuilder.buildChecklistZipEnqueueItem({
     media: albumMedia,
     entries,
     totalCount: albumMedia.items.length,
@@ -382,7 +386,7 @@ test("L1 Golden Xiaohongshu 4K original_endpoint & 3-item album: M2/M3 sort orde
   assert.equal(webArchiveBoth, "京都秋日胶片实况_4P.zip");
   assert.equal(extZipBoth.item.spec.filename, webArchiveBoth);
 
-  const extZipImagesOnly = uiTargetHelpers.buildChecklistZipEnqueueItem({
+  const extZipImagesOnly = targetSpecBuilder.buildChecklistZipEnqueueItem({
     media: albumMedia,
     entries,
     totalCount: albumMedia.items.length,

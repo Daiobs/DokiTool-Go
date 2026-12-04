@@ -29,6 +29,7 @@ let DownloadCard;
 let HeroSection;
 let SidePanelDownloads;
 let storage;
+let sidePanelHostMod;
 let uiTargetHelpersMod;
 let backgroundMod;
 let extensionDownloadMod;
@@ -57,7 +58,7 @@ before(async () => {
       },
     },
   );
-  ({ storage, uiTargetHelpersMod, backgroundMod } = await loadExtensionFlowModules());
+  ({ storage, sidePanelHostMod, uiTargetHelpersMod, backgroundMod } = await loadExtensionFlowModules());
   extensionDownloadMod = await import("../src/extension/extensionDownload.ts");
   SidePanelDownloads = await loadSidePanelSfc(
     "../src/extension/components/SidePanelDownloads.vue",
@@ -903,7 +904,7 @@ test("Extension applyExtensionTheme: atomic sp-theme-switching class suppression
     };
 
     // Boot cache apply suppresses nothing
-    uiTargetHelpersMod.applyExtensionTheme("light", {
+    sidePanelHostMod.applyExtensionTheme("light", {
       persistCache: false,
       rootElement: fakeRoot,
       suppressTransitions: false,
@@ -913,7 +914,7 @@ test("Extension applyExtensionTheme: atomic sp-theme-switching class suppression
     assert.equal(flushReads, 0);
 
     // Repeating same resolved theme is a no-op (zero reflow, zero switching class)
-    uiTargetHelpersMod.applyExtensionTheme("light", {
+    sidePanelHostMod.applyExtensionTheme("light", {
       persistCache: false,
       rootElement: fakeRoot,
     });
@@ -921,7 +922,7 @@ test("Extension applyExtensionTheme: atomic sp-theme-switching class suppression
     assert.equal(flushReads, 0);
 
     // Flipping light -> dark adds sp-theme-switching, forces style flush, removes after double rAF
-    uiTargetHelpersMod.applyExtensionTheme("dark", {
+    sidePanelHostMod.applyExtensionTheme("dark", {
       persistCache: false,
       rootElement: fakeRoot,
     });

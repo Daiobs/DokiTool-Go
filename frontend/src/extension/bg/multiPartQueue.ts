@@ -16,12 +16,12 @@ import type {
 } from "../protocol";
 import { buildWorkFingerprint, type ExtensionStorageController } from "../storage";
 import {
-  buildSingleDownloadEnqueueItem,
   extractParseUrlFromRefreshUrl,
-} from "../targetSpecBuilder";
+  resolveSafeApiOrigin,
+} from "../targetContext";
+import { buildSingleDownloadEnqueueItem } from "../targetSpecBuilder";
 import {
   buildSidePanelQualityOptions,
-  resolveSafeApiOrigin,
   selectPreferredQualityOption,
 } from "../uiTargetHelpers";
 import { matchActiveParseUrl } from "../urlMatcher";

@@ -17,10 +17,10 @@ import {
   type EffectiveExtensionLocale,
 } from "../i18n";
 import {
-  buildExtraAllowedOrigins,
   copyTextToClipboard,
   openSafeHttpTab,
-} from "../uiTargetHelpers";
+} from "../sidePanelHost";
+import { buildExtraAllowedOrigins } from "../targetContext";
 
 const props = withDefaults(
   defineProps<{

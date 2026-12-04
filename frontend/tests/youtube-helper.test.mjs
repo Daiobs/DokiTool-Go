@@ -12,34 +12,25 @@ import {
   DEFAULT_MUX_INITIAL_CHUNK_BYTES,
   DEFAULT_MUX_PROGRESS_THROTTLE_MS,
   DEFAULT_MUX_VIDEO_CONCURRENCY,
-  DEFAULT_OPFS_CLEANUP_DELAY_MS,
-  MAX_OPFS_CLEANUP_DELAY_MS,
-  MIN_YOUTUBE_HELPER_VERSION,
-  OPFS_CLEANUP_BYTES_PER_SECOND,
   OPFS_QUOTA_HEADROOM_FACTOR,
   OPFS_STALE_TEMP_MAX_AGE_MS,
-  YOUTUBE_FILE_PICKER_ID,
   YOUTUBE_OPFS_TEMP_PREFIX,
   buildTVHTML5PlayerPayload,
   cleanupLeftoverYouTubeOpfsTempFiles,
-  compareSemver,
-  computeOpfsCleanupDelayMs,
-  createUserscriptController,
+  createYouTubeOffscreenRuntime,
   extractUrlClen,
   extractVisitorDataFromSwResponse,
   extractYouTubeVideoId,
-  isHelperVersionSupported,
   isValidGooglevideoPlaybackUrl,
   isValidSignatureTimestamp,
   isValidTVHTML5Client,
   isValidYouTubeVideoId,
-  pingYouTubeHelper,
   sanitizeHelperFilename,
   sanitizePlayerApiResponse,
   sanitizeVideoDetails,
   selectYouTubeMuxPair,
-  sendHelperRequest,
 } from "../src/utils/youtubeHelperCore.js";
+import { createGuardedYouTubeFetch } from "../src/extension/youtubeExtensionBridge.ts";
 import * as mediabunny from "mediabunny";
 import { LATEST_EXTENSION_VERSION } from "../src/core/capabilityHub.ts";
 
@@ -397,24 +388,23 @@ async function createSyntheticMuxFixtures() {
   };
 }
 
-function sliceRangeFromFixture(bytes, rawUrl) {
+function sliceRangeResponse(bytes, rawUrl) {
   const u = new URL(rawUrl);
   const rangeStr = u.searchParams.get("range") || `0-${bytes.byteLength - 1}`;
   const [startStr, endStr] = rangeStr.split("-");
   const start = Number(startStr);
   const end = Math.min(bytes.byteLength - 1, Number(endStr));
   const slice = bytes.slice(start, end + 1);
-  return {
-    status: 200,
-    responseHeaders: `content-range: bytes ${start}-${end}/${bytes.byteLength}\r\n`,
-    response: slice.buffer.slice(
-      slice.byteOffset,
-      slice.byteOffset + slice.byteLength,
-    ),
-  };
+  return new Response(slice, {
+    status: 206,
+    headers: {
+      "content-range": `bytes ${start}-${end}/${bytes.byteLength}`,
+      "content-length": String(slice.byteLength),
+    },
+  });
 }
 
-describe("YouTube helper userscript static header & validation contract", () => {
+describe("YouTube Offscreen runtime & validation contract", () => {
   test("userscript validators reject invalid video_id, non-googlevideo URLs, and invalid suffixes", () => {
     // 1. video_id validation
     assert.equal(isValidYouTubeVideoId("I9JvDaciaFk"), true);
@@ -532,35 +522,27 @@ describe("YouTube helper userscript static header & validation contract", () => 
     }
   });
 
-  test("userscript controller enforces strict action allowlist, anonymous requests, memory-only visitorData cache, and field stripping", async () => {
-    const gmRequests = [];
-    const gmDownloads = [];
+  test("Offscreen runtime enforces cookie-free anonymous fetch, memory-only visitorData cache, field stripping, and 1 GiB memory cap", async () => {
+    const fetchRequests = [];
     const savedBuffers = [];
     const sampleTrackBytes = new Uint8Array(2048);
     for (let i = 0; i < sampleTrackBytes.length; i++) sampleTrackBytes[i] = i & 0xff;
-    const controller = createUserscriptController({
-      version: "1.3.0",
-      pageWindow: {},
+    const runtime = createYouTubeOffscreenRuntime({
+      opfsStorage: null,
       saveBuffer(buf, filename, mimeType) {
         savedBuffers.push({ byteLength: buf.byteLength, filename, mimeType });
       },
-      gmXmlhttpRequest(details) {
-        gmRequests.push(details);
-        if (details.url === "https://www.youtube.com/sw.js_data") {
-          details.onload({
-            status: 200,
-            responseText:
-              ')]}\'\n[["yt.sw.adr",null,[[["en","US",null,"198.51.100.7",null,null,null,null,null,null,null,null,null,"Cgt0ZXN0VmlzaXRvckRhdGFTdHJpbmc%3D"]]]]]',
-          });
-          return;
+      async fetchFn(url, init) {
+        fetchRequests.push({ url, init });
+        if (url === "https://www.youtube.com/sw.js_data") {
+          return new Response(
+            ')]}\'\n[["yt.sw.adr",null,[[["en","US",null,"198.51.100.7",null,null,null,null,null,null,null,null,null,"Cgt0ZXN0VmlzaXRvckRhdGFTdHJpbmc%3D"]]]]]',
+            { status: 200 },
+          );
         }
-        if (
-          details.url ===
-          "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
-        ) {
-          details.onload({
-            status: 200,
-            responseText: JSON.stringify({
+        if (url === "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") {
+          return new Response(
+            JSON.stringify({
               playabilityStatus: {
                 status: "OK",
                 reason: "ok",
@@ -594,173 +576,119 @@ describe("YouTube helper userscript static header & validation contract", () => 
                 adaptiveFormats: [],
               },
             }),
-          });
-          return;
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
         }
-        if (details.url.startsWith("https://rr1---sn-test.googlevideo.com/videoplayback")) {
-          details.onload(sliceRangeFromFixture(sampleTrackBytes, details.url));
-          return;
+        if (url.startsWith("https://rr1---sn-test.googlevideo.com/videoplayback")) {
+          return sliceRangeResponse(sampleTrackBytes, url);
         }
-        details.onerror();
-      },
-      gmDownload(details) {
-        gmDownloads.push(details);
-        details.onload();
+        throw new Error(`unexpected url: ${url}`);
       },
     });
 
-    // Reject unknown actions (cannot be used as a generic proxy)
-    const unknownResp = await controller.handleRequestObject({
-      requestId: "req-unknown",
-      action: "generic_fetch",
-      payload: { url: "https://www.youtube.com/account" },
-    });
-    assert.equal(unknownResp.ok, false);
-    assert.equal(unknownResp.error.code, "UNSUPPORTED_ACTION");
+    try {
+      await assert.rejects(
+        runtime.requestPlayer({
+          video_id: "invalid",
+          signature_timestamp: 20760,
+          client: { name: "TVHTML5", version: "7.20260728.13.00" },
+        }),
+        /非法的 video_id/,
+      );
 
-    // Reject invalid player parameters
-    const badPlayerResp = await controller.handleRequestObject({
-      requestId: "req-bad-player",
-      action: "player",
-      payload: {
-        video_id: "invalid",
-        signature_timestamp: 20760,
-        client: { name: "TVHTML5", version: "7.20260728.13.00" },
-      },
-    });
-    assert.equal(badPlayerResp.ok, false);
-
-    // Valid player request: fetches visitorData with anonymous:true, calls player with anonymous:true, strips extra fields
-    const okPlayerResp = await controller.handleRequestObject({
-      requestId: "req-ok-player",
-      action: "player",
-      payload: {
+      const okPlayerData = await runtime.requestPlayer({
         video_id: "I9JvDaciaFk",
         signature_timestamp: 20760,
         client: { name: "TVHTML5", version: "7.20260728.13.00" },
-      },
-    });
-    assert.equal(okPlayerResp.ok, true);
-    assert.equal(gmRequests.length, 2);
-    assert.equal(gmRequests[0].anonymous, true);
-    assert.equal(gmRequests[1].anonymous, true);
-    assert.equal(
-      gmRequests[1].headers["X-Goog-Visitor-Id"],
-      "Cgt0ZXN0VmlzaXRvckRhdGFTdHJpbmc%3D",
-    );
-    assert.deepEqual(okPlayerResp.data.videoDetails, {
-      title: "Me at the zoo",
-      author: "jawed",
-      lengthSeconds: 19,
-      thumbnail: "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg",
-    });
-    assert.equal(
-      okPlayerResp.data.playabilityStatus.extraSecretField,
-      undefined,
-    );
-    assert.equal(
-      okPlayerResp.data.streamingData.formats[0].unexpectedField,
-      undefined,
-    );
+      });
+      assert.equal(fetchRequests.length, 2);
+      assert.equal(fetchRequests[0].init.credentials, "omit");
+      assert.equal(fetchRequests[0].init.referrerPolicy, "no-referrer");
+      assert.equal(fetchRequests[1].init.credentials, "omit");
+      assert.equal(fetchRequests[1].init.referrerPolicy, "no-referrer");
+      assert.equal(
+        fetchRequests[1].init.headers["X-Goog-Visitor-Id"],
+        "Cgt0ZXN0VmlzaXRvckRhdGFTdHJpbmc%3D",
+      );
+      assert.deepEqual(okPlayerData.videoDetails, {
+        title: "Me at the zoo",
+        author: "jawed",
+        lengthSeconds: 19,
+        thumbnail: "https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg",
+      });
+      assert.equal(okPlayerData.playabilityStatus.extraSecretField, undefined);
+      assert.equal(okPlayerData.streamingData.formats[0].unexpectedField, undefined);
 
-    // Second player request reuses in-memory visitorData without calling sw.js_data again
-    const okPlayerResp2 = await controller.handleRequestObject({
-      requestId: "req-ok-player-2",
-      action: "player",
-      payload: {
+      // Second player request reuses in-memory visitorData without calling sw.js_data again
+      await runtime.requestPlayer({
         video_id: "I9JvDaciaFk",
         signature_timestamp: 20760,
         client: { name: "TVHTML5", version: "7.20260728.13.00" },
-      },
-    });
-    assert.equal(okPlayerResp2.ok, true);
-    assert.equal(gmRequests.length, 3);
-    assert.equal(
-      gmRequests[2].url,
-      "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-    );
+      });
+      assert.equal(fetchRequests.length, 3);
+      assert.equal(
+        fetchRequests[2].url,
+        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+      );
 
-    // Reject download of non-googlevideo URL or disallowed suffix
-    const badDlUrl = await controller.handleRequestObject({
-      requestId: "req-bad-dl-url",
-      action: "download",
-      payload: {
-        url: "https://www.youtube.com/watch?v=I9JvDaciaFk",
-        filename: "video.mp4",
-      },
-    });
-    assert.equal(badDlUrl.ok, false);
+      // Reject download of non-googlevideo URL or disallowed suffix
+      await assert.rejects(
+        runtime.downloadDirect({
+          url: "https://www.youtube.com/watch?v=I9JvDaciaFk",
+          filename: "video.mp4",
+        }),
+        (err) => err.code === "INVALID_MEDIA_URL",
+      );
 
-    const badDlExt = await controller.handleRequestObject({
-      requestId: "req-bad-dl-ext",
-      action: "download",
-      payload: {
-        url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=248",
-        filename: "video.mkv",
-      },
-    });
-    assert.equal(badDlExt.ok, false);
-    assert.equal(gmDownloads.length, 0);
-    assert.equal(savedBuffers.length, 0);
+      await assert.rejects(
+        runtime.downloadDirect({
+          url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=248",
+          filename: "video.mkv",
+        }),
+        (err) => err.code === "INVALID_FILENAME",
+      );
+      assert.equal(savedBuffers.length, 0);
 
-    // Valid MP4, M4A, and WebM downloads use chunked anonymous GM_xmlhttpRequest (not single-connection GM_download)
-    const okDl = await controller.handleRequestObject({
-      requestId: "req-ok-dl",
-      action: "download",
-      payload: {
+      // Valid MP4, M4A, and WebM downloads use chunked anonymous fetch
+      const okDl = await runtime.downloadDirect({
         url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=299",
         filename: "Sample 1080p.mp4",
-      },
-    });
-    assert.equal(okDl.ok, true);
-    assert.equal(okDl.data.filename, "Sample_1080p.mp4");
-    assert.equal(okDl.data.mode, "memory_buffer");
-    assert.equal(savedBuffers.length, 1);
-    assert.equal(savedBuffers[0].filename, "Sample_1080p.mp4");
-    assert.equal(savedBuffers[0].byteLength, sampleTrackBytes.byteLength);
+      });
+      assert.equal(okDl.filename, "Sample_1080p.mp4");
+      assert.equal(okDl.mode, "memory_buffer");
+      assert.equal(savedBuffers.length, 1);
+      assert.equal(savedBuffers[0].filename, "Sample_1080p.mp4");
+      assert.equal(savedBuffers[0].byteLength, sampleTrackBytes.byteLength);
 
-    const okM4aDl = await controller.handleRequestObject({
-      requestId: "req-ok-m4a-dl",
-      action: "download",
-      payload: {
+      const okM4aDl = await runtime.downloadDirect({
         url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=140",
         filename: "Sample_audio.m4a",
-      },
-    });
-    assert.equal(okM4aDl.ok, true);
-    assert.equal(okM4aDl.data.filename, "Sample_audio.m4a");
-    assert.equal(okM4aDl.data.mode, "memory_buffer");
-    assert.equal(savedBuffers[1].mimeType, "audio/mp4");
+      });
+      assert.equal(okM4aDl.filename, "Sample_audio.m4a");
+      assert.equal(okM4aDl.mode, "memory_buffer");
+      assert.equal(savedBuffers[1].mimeType, "audio/mp4");
 
-    const okWebmDl = await controller.handleRequestObject({
-      requestId: "req-ok-webm-dl",
-      action: "download",
-      payload: {
+      const okWebmDl = await runtime.downloadDirect({
         url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=315",
         filename: "Sample_2160p.webm",
-      },
-    });
-    assert.equal(okWebmDl.ok, true);
-    assert.equal(okWebmDl.data.filename, "Sample_2160p.webm");
-    assert.equal(okWebmDl.data.mode, "memory_buffer");
-    assert.equal(savedBuffers[2].mimeType, "video/webm");
-    assert.equal(gmDownloads.length, 0);
-    assert.ok(gmRequests.every((r) => r.anonymous === true));
+      });
+      assert.equal(okWebmDl.filename, "Sample_2160p.webm");
+      assert.equal(okWebmDl.mode, "memory_buffer");
+      assert.equal(savedBuffers[2].mimeType, "video/webm");
+      assert.ok(fetchRequests.every((r) => r.init.credentials === "omit"));
 
-    // Only when >= 1 GiB and both OPFS & showSaveFilePicker are unavailable does download fall back to gmDownload
-    const hugeM4aDl = await controller.handleRequestObject({
-      requestId: "req-huge-m4a-dl",
-      action: "download",
-      payload: {
-        url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=140&clen=1200000000",
-        filename: "Huge_audio.m4a",
-        size: 1_200_000_000,
-      },
-    });
-    assert.equal(hugeM4aDl.ok, true);
-    assert.equal(hugeM4aDl.data.mode, "gm_download");
-    assert.equal(gmDownloads.length, 1);
-    assert.equal(gmDownloads[0].mode, "native");
+      // >= 1 GiB without OPFS fails closed with MUX_TOO_LARGE_FOR_MEMORY
+      await assert.rejects(
+        runtime.downloadDirect({
+          url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=140&clen=1200000000",
+          filename: "Huge_audio.m4a",
+          size: 1_200_000_000,
+        }),
+        (err) => err.code === "MUX_TOO_LARGE_FOR_MEMORY",
+      );
+    } finally {
+      runtime.dispose();
+    }
   });
 
   test("sanitizePlayerApiResponse prunes 118-stream multi-audio TVHTML5 responses to default original audioTrack, enforces strict wire keys, and leaves single-language streams untouched", () => {
@@ -1178,56 +1106,66 @@ describe("YouTube helper userscript static header & validation contract", () => 
     assert.equal(muxPair.audioVariant.id, "a-ja-orig");
   });
 
-  test("CustomEvent handshake and semver version check", async () => {
-    assert.equal(compareSemver("1.0.0", "1.0.0"), 0);
-    assert.equal(compareSemver("1.1.0", "1.0.0"), 1);
-    assert.equal(compareSemver("0.9.9", "1.0.0"), -1);
-    assert.equal(isHelperVersionSupported("0.9.9", "1.0.0"), false);
-    assert.equal(isHelperVersionSupported("1.0.0", "1.0.0"), true);
+  test("createGuardedYouTubeFetch enforces pre-request & post-redirect whitelist, strips forbidden headers, and omits credentials", async () => {
+    const calls = [];
+    let bodyCancelled = false;
+    const guardedFetch = createGuardedYouTubeFetch({
+      async fetchImpl(url, init) {
+        calls.push({ url, init });
+        if (url.includes("redirect-evil")) {
+          const fakeResp = new Response("nope", { status: 200 });
+          Object.defineProperty(fakeResp, "url", {
+            value: "https://evil.example.com/steal",
+          });
+          Object.defineProperty(fakeResp, "body", {
+            value: {
+              cancel: async () => {
+                bodyCancelled = true;
+              },
+            },
+          });
+          return fakeResp;
+        }
+        return new Response("ok", { status: 200 });
+      },
+    });
 
-    const target = new EventTarget();
-    // 1. No userscript mounted -> installed: false
-    const missingPing = await pingYouTubeHelper({
-      eventTarget: target,
-      timeoutMs: 30,
-    });
-    assert.deepEqual(missingPing, {
-      installed: false,
-      version: null,
-      supported: false,
-    });
+    await assert.rejects(
+      guardedFetch("https://evil.example.com/api"),
+      /白名单/,
+    );
+    assert.equal(calls.length, 0);
 
-    // 2. Outdated userscript mounted -> installed: true, supported: false
-    const unmountOld = createUserscriptController({
-      eventTarget: target,
-      version: "0.0.9",
-    }).mount();
-    const oldPing = await pingYouTubeHelper({
-      eventTarget: target,
-      timeoutMs: 50,
-    });
-    assert.deepEqual(oldPing, {
-      installed: true,
-      version: "0.0.9",
-      supported: false,
-    });
-    unmountOld();
+    await assert.rejects(
+      guardedFetch("https://rr1---sn-test.googlevideo.com/videoplayback?redirect-evil=1"),
+      /白名单/,
+    );
+    assert.equal(bodyCancelled, true);
 
-    // 3. Current userscript mounted -> installed: true, supported: true
-    const unmountCurrent = createUserscriptController({
-      eventTarget: target,
-      version: LATEST_EXTENSION_VERSION,
-    }).mount();
-    const readyPing = await pingYouTubeHelper({
-      eventTarget: target,
-      timeoutMs: 50,
+    const resp = await guardedFetch(
+      "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": "forbidden",
+          Origin: "https://www.youtube.com",
+          Referer: "https://www.youtube.com/tv",
+          Cookie: "SID=secret",
+          "Sec-Fetch-Site": "none",
+          "X-YouTube-Client-Name": "7",
+        },
+        body: "{}",
+      },
+    );
+    assert.equal(resp.status, 200);
+    const last = calls.at(-1);
+    assert.equal(last.init.credentials, "omit");
+    assert.equal(last.init.referrerPolicy, "no-referrer");
+    assert.deepEqual(last.init.headers, {
+      "Content-Type": "application/json",
+      "X-YouTube-Client-Name": "7",
     });
-    assert.deepEqual(readyPing, {
-      installed: true,
-      version: LATEST_EXTENSION_VERSION,
-      supported: true,
-    });
-    unmountCurrent();
   });
 });
 
@@ -1416,142 +1354,73 @@ describe("YouTube Phase 2 pair selection and chunked Mediabunny muxing", () => {
     assert.equal(noAudioResult.ok, false);
   });
 
-  test("mux_download recovers from per-chunk 403/network/truncated failures, muxes MP4 and WebM via StreamTarget & BufferTarget, enforces 1 GiB memory cap, and supports cancel_download", async () => {
+  test("downloadMux recovers from per-chunk 503/network/truncated failures, muxes MP4 and WebM via OPFS StreamTarget & BufferTarget, enforces 1 GiB memory cap, and supports AbortSignal cancel", async () => {
     const fixtures = await createSyntheticMuxFixtures();
     const mp4VideoUrl = sampleUrl(137, fixtures.mp4VideoBytes.byteLength);
     const m4aAudioUrl = sampleUrl(140, fixtures.m4aAudioBytes.byteLength);
     const webmVideoUrl = sampleUrl(315, fixtures.webmVideoBytes.byteLength);
     const opusAudioUrl = sampleUrl(251, fixtures.webmAudioBytes.byteLength);
 
-    function createMemoryStreamPicker() {
-      let fileBytes = new Uint8Array(0);
-      let closed = false;
-      return {
-        getBytes: () => fileBytes,
-        isClosed: () => closed,
-        pageWindow: {
-          async showSaveFilePicker(opts) {
-            assert.ok(opts.suggestedName);
-            return {
-              async createWritable() {
-                let cursor = 0;
-                return {
-                  async write(chunk) {
-                    let data;
-                    let pos = cursor;
-                    if (
-                      chunk &&
-                      typeof chunk === "object" &&
-                      chunk.type === "write"
-                    ) {
-                      if (typeof chunk.position === "number") {
-                        pos = chunk.position;
-                      }
-                      data = chunk.data;
-                    } else {
-                      data = chunk;
-                    }
-                    const u8 =
-                      data instanceof Uint8Array
-                        ? data
-                        : new Uint8Array(data);
-                    const end = pos + u8.byteLength;
-                    if (end > fileBytes.byteLength) {
-                      const grown = new Uint8Array(end);
-                      grown.set(fileBytes);
-                      fileBytes = grown;
-                    }
-                    fileBytes.set(u8, pos);
-                    cursor = end;
-                  },
-                  async close() {
-                    closed = true;
-                  },
-                  async abort() {
-                    closed = false;
-                  },
-                };
-              },
-            };
-          },
-        },
-      };
-    }
-
-    // 1. Per-chunk retry recovery (403 -> network error -> truncated -> valid) + MP4 StreamTarget
+    // 1. Per-chunk retry recovery (503 -> network error -> truncated -> valid) + MP4 OPFS StreamTarget
     let chunk4096Attempts = 0;
-    const seenAnonymous = [];
-    const mp4Picker = createMemoryStreamPicker();
-    const retryTarget = new EventTarget();
-    const unmountRetry = createUserscriptController({
-      eventTarget: retryTarget,
-      pageWindow: mp4Picker.pageWindow,
+    const seenCredentials = [];
+    const mp4Opfs = createMockOpfsEnvironment({ quota: 500_000_000 });
+    let mergedMp4 = null;
+    const retryRuntime = createYouTubeOffscreenRuntime({
+      opfsStorage: mp4Opfs.storage,
+      webLocks: mp4Opfs.locks,
       mediabunny,
       muxConfig: {
         chunkSize: 4096,
         maxRetries: 3,
         retryBaseDelayMs: 5,
       },
-      gmXmlhttpRequest(details) {
-        seenAnonymous.push(details.anonymous);
-        const u = new URL(details.url);
+      async saveOpfsFile(file) {
+        mergedMp4 = new Uint8Array(await file.arrayBuffer());
+      },
+      async fetchFn(url, init) {
+        seenCredentials.push(init?.credentials);
+        const u = new URL(url);
         const itag = u.searchParams.get("itag");
         const range = u.searchParams.get("range") || "";
         if (itag === "137" && range.startsWith("4096-")) {
           chunk4096Attempts += 1;
           if (chunk4096Attempts === 1) {
-            details.onload({
-              status: 403,
-              responseHeaders: "",
-              response: new ArrayBuffer(0),
-            });
-            return;
+            return new Response(new ArrayBuffer(0), { status: 503 });
           }
           if (chunk4096Attempts === 2) {
-            details.onerror(new Error("transient reset"));
-            return;
+            throw new Error("transient reset");
           }
           if (chunk4096Attempts === 3) {
-            details.onload({
-              status: 200,
-              responseHeaders: "",
-              response: new ArrayBuffer(64),
-            });
-            return;
+            return new Response(new ArrayBuffer(64), { status: 200 });
           }
         }
         const bytes =
           itag === "137" ? fixtures.mp4VideoBytes : fixtures.m4aAudioBytes;
-        details.onload(sliceRangeFromFixture(bytes, details.url));
+        return sliceRangeResponse(bytes, url);
       },
-    }).mount();
+    });
 
     try {
       const progressEvents = [];
-      const res = await sendHelperRequest(
-        "mux_download",
-        {
-          videoUrl: mp4VideoUrl,
-          audioUrl: m4aAudioUrl,
-          videoSize: fixtures.mp4VideoBytes.byteLength,
-          audioSize: fixtures.m4aAudioBytes.byteLength,
-          filename: "Retry_Test_1080p.mp4",
-          outputContainer: "mp4",
-        },
-        {
-          eventTarget: retryTarget,
-          timeoutMs: 10000,
-          onProgress: (p) => progressEvents.push(p),
-        },
-      );
+      const res = await retryRuntime.downloadMux({
+        videoUrl: mp4VideoUrl,
+        audioUrl: m4aAudioUrl,
+        videoSize: fixtures.mp4VideoBytes.byteLength,
+        audioSize: fixtures.m4aAudioBytes.byteLength,
+        filename: "Retry_Test_1080p.mp4",
+        outputContainer: "mp4",
+        onProgress: (p) => progressEvents.push(p),
+      });
       assert.equal(res.filename, "Retry_Test_1080p.mp4");
-      assert.equal(res.mode, "stream_picker");
+      assert.equal(res.mode, "opfs");
       assert.equal(chunk4096Attempts, 4);
-      assert.ok(seenAnonymous.every((v) => v === true));
-      assert.equal(mp4Picker.isClosed(), true);
+      assert.ok(seenCredentials.every((v) => v === "omit"));
+      assert.equal(mp4Opfs.files.size, 0, "OPFS temp file must be removed immediately after saveOpfsFile");
+      assert.equal((await mp4Opfs.locks.query()).held.length, 0);
       assert.ok(progressEvents.length > 0);
+      assert.ok(mergedMp4 && mergedMp4.byteLength > 0);
 
-      const mergedMp4 = mp4Picker.getBytes();
       const verifyIn = new mediabunny.Input({
         source: new mediabunny.BufferSource(mergedMp4),
         formats: [mediabunny.MP4],
@@ -1564,182 +1433,133 @@ describe("YouTube Phase 2 pair selection and chunked Mediabunny muxing", () => {
       assert.equal(aTracks[0].codec, "aac");
       verifyIn.dispose();
     } finally {
-      unmountRetry();
+      retryRuntime.dispose();
     }
 
-    // 2. WebM StreamTarget (VP9 + Opus -> .webm)
-    const webmPicker = createMemoryStreamPicker();
-    const webmTarget = new EventTarget();
-    const unmountWebm = createUserscriptController({
-      eventTarget: webmTarget,
-      pageWindow: webmPicker.pageWindow,
+    // 2. WebM OPFS StreamTarget (VP9 + Opus -> .webm)
+    const webmOpfs = createMockOpfsEnvironment({ quota: 500_000_000 });
+    let mergedWebm = null;
+    const webmRuntime = createYouTubeOffscreenRuntime({
+      opfsStorage: webmOpfs.storage,
+      webLocks: webmOpfs.locks,
       mediabunny,
       muxConfig: { chunkSize: 4096, maxRetries: 2, retryBaseDelayMs: 5 },
-      gmXmlhttpRequest(details) {
-        const itag = new URL(details.url).searchParams.get("itag");
+      async saveOpfsFile(file) {
+        mergedWebm = new Uint8Array(await file.arrayBuffer());
+      },
+      async fetchFn(url) {
+        const itag = new URL(url).searchParams.get("itag");
         const bytes =
           itag === "315" ? fixtures.webmVideoBytes : fixtures.webmAudioBytes;
-        details.onload(sliceRangeFromFixture(bytes, details.url));
+        return sliceRangeResponse(bytes, url);
       },
-    }).mount();
+    });
     try {
-      const res = await sendHelperRequest(
-        "mux_download",
-        {
-          videoUrl: webmVideoUrl,
-          audioUrl: opusAudioUrl,
-          videoSize: fixtures.webmVideoBytes.byteLength,
-          audioSize: fixtures.webmAudioBytes.byteLength,
-          filename: "WebM_Test_2160p.webm",
-          outputContainer: "webm",
-        },
-        { eventTarget: webmTarget, timeoutMs: 10000 },
-      );
+      const res = await webmRuntime.downloadMux({
+        videoUrl: webmVideoUrl,
+        audioUrl: opusAudioUrl,
+        videoSize: fixtures.webmVideoBytes.byteLength,
+        audioSize: fixtures.webmAudioBytes.byteLength,
+        filename: "WebM_Test_2160p.webm",
+        outputContainer: "webm",
+      });
       assert.equal(res.filename, "WebM_Test_2160p.webm");
-      assert.equal(res.mode, "stream_picker");
+      assert.equal(res.mode, "opfs");
+      assert.equal(webmOpfs.files.size, 0);
       const verifyWebm = new mediabunny.Input({
-        source: new mediabunny.BufferSource(webmPicker.getBytes()),
+        source: new mediabunny.BufferSource(mergedWebm),
         formats: [mediabunny.WEBM],
       });
       assert.equal((await verifyWebm.getVideoTracks())[0].codec, "vp9");
       assert.equal((await verifyWebm.getAudioTracks())[0].codec, "opus");
       verifyWebm.dispose();
     } finally {
-      unmountWebm();
+      webmRuntime.dispose();
     }
 
-    // 3. < 1 GiB BufferTarget fallback when showSaveFilePicker is unavailable, and >= 1 GiB rejection
+    // 3. < 1 GiB BufferTarget fallback when OPFS is unavailable, and >= 1 GiB rejection
     const savedBuffers = [];
-    const bufTarget = new EventTarget();
-    const unmountBuf = createUserscriptController({
-      eventTarget: bufTarget,
-      pageWindow: {}, // No showSaveFilePicker
+    const bufRuntime = createYouTubeOffscreenRuntime({
+      opfsStorage: null,
       mediabunny,
       muxConfig: { chunkSize: 4096, maxRetries: 2, retryBaseDelayMs: 5 },
       saveBuffer(arrayBuffer, filename, mimeType) {
         savedBuffers.push({ arrayBuffer, filename, mimeType });
       },
-      gmXmlhttpRequest(details) {
-        const itag = new URL(details.url).searchParams.get("itag");
+      async fetchFn(url) {
+        const itag = new URL(url).searchParams.get("itag");
         const bytes =
           itag === "137" ? fixtures.mp4VideoBytes : fixtures.m4aAudioBytes;
-        details.onload(sliceRangeFromFixture(bytes, details.url));
+        return sliceRangeResponse(bytes, url);
       },
-    }).mount();
+    });
     try {
-      const bufRes = await sendHelperRequest(
-        "mux_download",
-        {
-          videoUrl: mp4VideoUrl,
-          audioUrl: m4aAudioUrl,
-          videoSize: fixtures.mp4VideoBytes.byteLength,
-          audioSize: fixtures.m4aAudioBytes.byteLength,
-          filename: "Memory_Fallback_1080p.mp4",
-          outputContainer: "mp4",
-        },
-        { eventTarget: bufTarget, timeoutMs: 10000 },
-      );
+      const bufRes = await bufRuntime.downloadMux({
+        videoUrl: mp4VideoUrl,
+        audioUrl: m4aAudioUrl,
+        videoSize: fixtures.mp4VideoBytes.byteLength,
+        audioSize: fixtures.m4aAudioBytes.byteLength,
+        filename: "Memory_Fallback_1080p.mp4",
+        outputContainer: "mp4",
+      });
       assert.equal(bufRes.mode, "memory_buffer");
       assert.equal(savedBuffers.length, 1);
       assert.equal(savedBuffers[0].filename, "Memory_Fallback_1080p.mp4");
       assert.equal(savedBuffers[0].mimeType, "video/mp4");
       assert.ok(savedBuffers[0].arrayBuffer.byteLength > 1000);
 
-      // >= 1 GiB without showSaveFilePicker -> rejects with MUX_TOO_LARGE_FOR_MEMORY
       await assert.rejects(
         () =>
-          sendHelperRequest(
-            "mux_download",
-            {
-              videoUrl: sampleUrl(701, 900_000_000),
-              audioUrl: sampleUrl(140, 250_000_000),
-              videoSize: 900_000_000,
-              audioSize: 250_000_000,
-              filename: "Huge_2160p.mp4",
-              outputContainer: "mp4",
-            },
-            { eventTarget: bufTarget, timeoutMs: 5000 },
-          ),
+          bufRuntime.downloadMux({
+            videoUrl: sampleUrl(701, 900_000_000),
+            audioUrl: sampleUrl(140, 250_000_000),
+            videoSize: 900_000_000,
+            audioSize: 250_000_000,
+            filename: "Huge_2160p.mp4",
+            outputContainer: "mp4",
+          }),
         (err) => err.code === "MUX_TOO_LARGE_FOR_MEMORY",
       );
     } finally {
-      unmountBuf();
+      bufRuntime.dispose();
     }
 
-    // 4. User cancelling showSaveFilePicker -> AbortError / USER_CANCELLED, and cancel_download aborts XHR
-    const cancelPickerTarget = new EventTarget();
-    const unmountCancelPicker = createUserscriptController({
-      eventTarget: cancelPickerTarget,
-      pageWindow: {
-        async showSaveFilePicker() {
-          throw new DOMException("The user aborted a request.", "AbortError");
-        },
-      },
+    // 4. In-flight AbortSignal cancels active chunk fetches cleanly
+    let abortedChunkFetch = false;
+    const inFlightRuntime = createYouTubeOffscreenRuntime({
+      opfsStorage: null,
       mediabunny,
-      gmXmlhttpRequest() {
-        throw new Error("must not fetch chunks after picker cancel");
-      },
-    }).mount();
-    try {
-      await assert.rejects(
-        () =>
-          sendHelperRequest(
-            "mux_download",
-            {
-              videoUrl: mp4VideoUrl,
-              audioUrl: m4aAudioUrl,
-              videoSize: fixtures.mp4VideoBytes.byteLength,
-              audioSize: fixtures.m4aAudioBytes.byteLength,
-              filename: "Cancelled_1080p.mp4",
-              outputContainer: "mp4",
+      fetchFn(_url, init) {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              abortedChunkFetch = true;
+              reject(new DOMException("Aborted", "AbortError"));
             },
-            { eventTarget: cancelPickerTarget, timeoutMs: 5000 },
-          ),
-        (err) => err.name === "AbortError" && err.code === "USER_CANCELLED",
-      );
-    } finally {
-      unmountCancelPicker();
-    }
-
-    let abortedChunkXhr = false;
-    const inFlightTarget = new EventTarget();
-    const unmountInFlight = createUserscriptController({
-      eventTarget: inFlightTarget,
-      pageWindow: createMemoryStreamPicker().pageWindow,
-      mediabunny,
-      gmXmlhttpRequest() {
-        return {
-          abort() {
-            abortedChunkXhr = true;
-          },
-        };
+            { once: true },
+          );
+        });
       },
-    }).mount();
+    });
     try {
       const ac = new AbortController();
-      const pending = sendHelperRequest(
-        "mux_download",
-        {
-          videoUrl: mp4VideoUrl,
-          audioUrl: m4aAudioUrl,
-          videoSize: fixtures.mp4VideoBytes.byteLength,
-          audioSize: fixtures.m4aAudioBytes.byteLength,
-          filename: "InFlightCancel_1080p.mp4",
-          outputContainer: "mp4",
-        },
-        {
-          eventTarget: inFlightTarget,
-          timeoutMs: 5000,
-          signal: ac.signal,
-        },
-      );
+      const pending = inFlightRuntime.downloadMux({
+        videoUrl: mp4VideoUrl,
+        audioUrl: m4aAudioUrl,
+        videoSize: fixtures.mp4VideoBytes.byteLength,
+        audioSize: fixtures.m4aAudioBytes.byteLength,
+        filename: "InFlightCancel_1080p.mp4",
+        outputContainer: "mp4",
+        signal: ac.signal,
+      });
       await new Promise((r) => setTimeout(r, 25));
       ac.abort();
       await assert.rejects(pending, (err) => err.name === "AbortError");
       await new Promise((r) => setTimeout(r, 25));
-      assert.equal(abortedChunkXhr, true);
+      assert.equal(abortedChunkFetch, true);
     } finally {
-      unmountInFlight();
+      inFlightRuntime.dispose();
     }
   });
 });
@@ -2214,11 +2034,9 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
     );
   });
 
-  test("OPFS quota headroom (< 1.2x -> showSaveFilePicker with id 'dokitool-youtube'), immediate temp-file deletion on cancel/error, and page-load leftover temp-file sweep", async () => {
+  test("OPFS quota headroom (< 1.2x -> memory_buffer fallback), immediate temp-file deletion on cancel/error, and leftover temp-file sweep", async () => {
     assert.equal(OPFS_QUOTA_HEADROOM_FACTOR, 1.2);
-    assert.equal(YOUTUBE_FILE_PICKER_ID, "dokitool-youtube");
 
-    // 1. Page-load sweep only deletes dokitool-yt-tmp-* files older than 1 hour (> 3,600,000 ms), keeping <= 1h temp files and unrelated OPFS files
     const sweepNow = 1_800_000_000_000;
     const sweepOpfs = createMockOpfsEnvironment({
       now: () => sweepNow,
@@ -2260,124 +2078,90 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
       ].sort(),
     );
 
-    // 2. Insufficient OPFS quota (remaining = 1.1x < 1.2x estimatedBytes) -> falls back to showSaveFilePicker({ id: "dokitool-youtube" })
+    // 2. Insufficient OPFS quota (remaining = 1.1x < 1.2x estimatedBytes) -> falls back to memory_buffer cleanly
     const totalEstimated =
       fixtures.mp4VideoBytes.byteLength + fixtures.m4aAudioBytes.byteLength;
     const tightOpfs = createMockOpfsEnvironment({
       quota: Math.floor(totalEstimated * 1.1),
       usage: 0,
     });
-    const pickerInvocations = [];
-    const tightBus = new EventTarget();
-    const unmountTight = createUserscriptController({
-      eventTarget: tightBus,
-      version: LATEST_EXTENSION_VERSION,
+    const savedMemory = [];
+    const tightRuntime = createYouTubeOffscreenRuntime({
+      opfsStorage: tightOpfs.storage,
+      webLocks: tightOpfs.locks,
       mediabunny,
       muxConfig: { chunkSize: 4096, maxRetries: 1, retryBaseDelayMs: 5 },
-      pageWindow: {
-        navigator: { storage: tightOpfs.storage, locks: tightOpfs.locks },
-        async showSaveFilePicker(opts) {
-          pickerInvocations.push(opts);
-          return {
-            name: opts.suggestedName,
-            async createWritable() {
-              return {
-                async write() {},
-                async close() {},
-                async abort() {},
-              };
-            },
-          };
-        },
+      saveBuffer(buf, filename) {
+        savedMemory.push({ filename, byteLength: buf.byteLength });
       },
-      gmXmlhttpRequest(details) {
-        const itag = new URL(details.url).searchParams.get("itag");
+      async fetchFn(url) {
+        const itag = new URL(url).searchParams.get("itag");
         const bytes =
           itag === "299" ? fixtures.mp4VideoBytes : fixtures.m4aAudioBytes;
-        details.onload(sliceRangeFromFixture(bytes, details.url));
+        return sliceRangeResponse(bytes, url);
       },
-    }).mount();
+    });
 
     try {
-      const res = await sendHelperRequest(
-        "mux_download",
-        {
-          taskId: "quota-check-1",
-          videoUrl: makeItagUrl(299, fixtures.mp4VideoBytes.byteLength),
-          audioUrl: makeItagUrl(140, fixtures.m4aAudioBytes.byteLength),
-          videoSize: fixtures.mp4VideoBytes.byteLength,
-          audioSize: fixtures.m4aAudioBytes.byteLength,
-          filename: "Quota_Test_1080p.mp4",
-          outputContainer: "mp4",
-        },
-        { eventTarget: tightBus },
-      );
-      assert.equal(res.mode, "stream_picker");
-      assert.equal(pickerInvocations.length, 1);
-      assert.equal(pickerInvocations[0].id, "dokitool-youtube");
+      const res = await tightRuntime.downloadMux({
+        taskId: "quota-check-1",
+        videoUrl: makeItagUrl(299, fixtures.mp4VideoBytes.byteLength),
+        audioUrl: makeItagUrl(140, fixtures.m4aAudioBytes.byteLength),
+        videoSize: fixtures.mp4VideoBytes.byteLength,
+        audioSize: fixtures.m4aAudioBytes.byteLength,
+        filename: "Quota_Test_1080p.mp4",
+        outputContainer: "mp4",
+      });
+      assert.equal(res.mode, "memory_buffer");
+      assert.equal(savedMemory.length, 1);
       assert.equal(tightOpfs.files.size, 0);
       assert.equal((await tightOpfs.locks.query()).held.length, 0);
     } finally {
-      unmountTight();
+      tightRuntime.dispose();
     }
 
     // 3. Cancellation mid-mux immediately unlocks (both OPFS writable and Web Lock) & deletes the OPFS temp file
     const cancelOpfs = createMockOpfsEnvironment({ quota: 500_000_000 });
-    const cancelBus = new EventTarget();
-    let pendingAudioLoad = null;
-    const unmountCancel = createUserscriptController({
-      eventTarget: cancelBus,
-      version: LATEST_EXTENSION_VERSION,
+    let resolvePendingAudio = null;
+    const cancelRuntime = createYouTubeOffscreenRuntime({
+      opfsStorage: cancelOpfs.storage,
+      webLocks: cancelOpfs.locks,
       mediabunny,
       muxConfig: {
         chunkSize: 4096,
         maxRetries: 0,
         retryBaseDelayMs: 5,
-        opfsCleanupDelayMs: 60_000,
       },
-      pageWindow: {
-        navigator: { storage: cancelOpfs.storage, locks: cancelOpfs.locks },
-        URL: { createObjectURL: () => "blob:unused", revokeObjectURL() {} },
-        document: {
-          body: { appendChild() {} },
-          createElement: () => ({ style: {}, click() {}, remove() {} }),
-        },
-      },
-      gmXmlhttpRequest(details) {
-        const itag = new URL(details.url).searchParams.get("itag");
+      saveOpfsFile: async () => {},
+      fetchFn(url, init) {
+        const itag = new URL(url).searchParams.get("itag");
         if (itag === "140") {
-          pendingAudioLoad = () =>
-            details.onload({
-              status: 403,
-              responseHeaders: "",
-              response: new ArrayBuffer(0),
-            });
-          return {
-            abort() {
-              details.onabort?.();
-            },
-          };
+          return new Promise((resolve, reject) => {
+            resolvePendingAudio = () =>
+              resolve(new Response(new ArrayBuffer(0), { status: 403 }));
+            init?.signal?.addEventListener(
+              "abort",
+              () => reject(new DOMException("Aborted", "AbortError")),
+              { once: true },
+            );
+          });
         }
-        details.onload(sliceRangeFromFixture(fixtures.mp4VideoBytes, details.url));
-        return {};
+        return Promise.resolve(sliceRangeResponse(fixtures.mp4VideoBytes, url));
       },
-    }).mount();
+    });
 
     try {
       const abortController = new AbortController();
-      const muxPromise = sendHelperRequest(
-        "mux_download",
-        {
-          taskId: "cancel-opfs-99",
-          videoUrl: makeItagUrl(299, fixtures.mp4VideoBytes.byteLength),
-          audioUrl: makeItagUrl(140, fixtures.m4aAudioBytes.byteLength),
-          videoSize: fixtures.mp4VideoBytes.byteLength,
-          audioSize: fixtures.m4aAudioBytes.byteLength,
-          filename: "Cancel_Test_1080p.mp4",
-          outputContainer: "mp4",
-        },
-        { eventTarget: cancelBus, signal: abortController.signal },
-      );
+      const muxPromise = cancelRuntime.downloadMux({
+        taskId: "cancel-opfs-99",
+        videoUrl: makeItagUrl(299, fixtures.mp4VideoBytes.byteLength),
+        audioUrl: makeItagUrl(140, fixtures.m4aAudioBytes.byteLength),
+        videoSize: fixtures.mp4VideoBytes.byteLength,
+        audioSize: fixtures.m4aAudioBytes.byteLength,
+        filename: "Cancel_Test_1080p.mp4",
+        outputContainer: "mp4",
+        signal: abortController.signal,
+      });
       await new Promise((r) => setTimeout(r, 20));
       assert.equal(cancelOpfs.files.size, 1, "temp OPFS file must exist while muxing");
       const tempFileName = [...cancelOpfs.files.keys()][0];
@@ -2394,52 +2178,32 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
       assert.equal(cancelOpfs.files.size, 0, "OPFS temp file must be deleted immediately on cancel");
 
       // 4. Error mid-mux ALSO immediately unlocks (OPFS writable + Web Lock) & deletes OPFS temp file
-      pendingAudioLoad = null;
-      const errPromise = sendHelperRequest(
-        "mux_download",
-        {
-          taskId: "error-opfs-100",
-          videoUrl: makeItagUrl(299, fixtures.mp4VideoBytes.byteLength),
-          audioUrl: makeItagUrl(140, fixtures.m4aAudioBytes.byteLength),
-          videoSize: fixtures.mp4VideoBytes.byteLength,
-          audioSize: fixtures.m4aAudioBytes.byteLength,
-          filename: "Error_Test_1080p.mp4",
-          outputContainer: "mp4",
-        },
-        { eventTarget: cancelBus },
-      );
+      resolvePendingAudio = null;
+      const errPromise = cancelRuntime.downloadMux({
+        taskId: "error-opfs-100",
+        videoUrl: makeItagUrl(299, fixtures.mp4VideoBytes.byteLength),
+        audioUrl: makeItagUrl(140, fixtures.m4aAudioBytes.byteLength),
+        videoSize: fixtures.mp4VideoBytes.byteLength,
+        audioSize: fixtures.m4aAudioBytes.byteLength,
+        filename: "Error_Test_1080p.mp4",
+        outputContainer: "mp4",
+      });
       await new Promise((r) => setTimeout(r, 20));
       assert.equal(cancelOpfs.files.size, 1);
       assert.equal((await cancelOpfs.locks.query()).held.length, 1);
-      pendingAudioLoad?.();
+      resolvePendingAudio?.();
       await assert.rejects(() => errPromise, /HTTP 403/);
       assert.equal(cancelOpfs.activeLocks.size, 0);
       assert.equal((await cancelOpfs.locks.query()).held.length, 0, "Web Lock must be released immediately on error");
       assert.equal(cancelOpfs.files.size, 0, "OPFS temp file must be deleted immediately on error");
     } finally {
-      unmountCancel();
+      cancelRuntime.dispose();
     }
   });
 
-  test("OPFS conservative post-handoff cleanup timing (120s min, size / 5 MiB/s, 30m max), multi-controller shared OPFS Web Locks protection, and lockless environment fallback", async () => {
-    const MIB = 1024 * 1024;
-    const GIB = 1024 * MIB;
-    assert.equal(DEFAULT_OPFS_CLEANUP_DELAY_MS, 120_000);
-    assert.equal(MAX_OPFS_CLEANUP_DELAY_MS, 1_800_000);
-    assert.equal(OPFS_CLEANUP_BYTES_PER_SECOND, 5 * MIB);
+  test("Authoritative OPFS post-handoff Web Lock protection, immediate cleanup after saveOpfsFile resolves, and lockless sweep fallback", async () => {
     assert.equal(OPFS_STALE_TEMP_MAX_AGE_MS, 3_600_000);
 
-    // 1. Conservative formula verification across small, >600 MiB, >=1 GiB, 4.4 GB, and >9000 MiB sizes
-    assert.equal(computeOpfsCleanupDelayMs(0), 120_000);
-    assert.equal(computeOpfsCleanupDelayMs(10 * MIB), 120_000);
-    assert.equal(computeOpfsCleanupDelayMs(600 * MIB), 120_000);
-    assert.equal(computeOpfsCleanupDelayMs(601 * MIB), 121_000);
-    assert.equal(computeOpfsCleanupDelayMs(GIB), 205_000);
-    assert.equal(computeOpfsCleanupDelayMs(4_400_000_000), 840_000);
-    assert.equal(computeOpfsCleanupDelayMs(9000 * MIB), 1_800_000);
-    assert.equal(computeOpfsCleanupDelayMs(16 * GIB), 1_800_000);
-
-    // 2. Two independent controller instances sharing one OPFS directory & Web Locks manager do NOT delete each other's active or post-handoff files
     let clockNow = 1_800_000_000_000;
     const staleOldName = `${YOUTUBE_OPFS_TEMP_PREFIX}orphan-2h-old.mp4.part`;
     const recentUnheldName = `${YOUTUBE_OPFS_TEMP_PREFIX}unheld-15m-old.mp4.part`;
@@ -2458,235 +2222,153 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
       },
     });
 
-    const scheduledTimersA = [];
-    const scheduledTimersB = [];
-    const busA = new EventTarget();
-    const busB = new EventTarget();
-
-    const makeTabWindow = (timersArr, withLocks = true) => ({
-      navigator: {
-        storage: sharedOpfs.storage,
-        ...(withLocks ? { locks: sharedOpfs.locks } : {}),
-      },
-      setTimeout(fn, ms) {
-        timersArr.push({ fn, ms });
-        return { unref() {} };
-      },
-      URL: {
-        createObjectURL(file) {
-          return `blob:shared-${file.name}`;
-        },
-        revokeObjectURL() {},
-      },
-      document: {
-        body: { appendChild() {} },
-        createElement: () => ({ style: {}, click() {}, remove() {} }),
-      },
-    });
-
-    const gmMock = (details) => {
-      const itag = new URL(details.url).searchParams.get("itag");
+    const fetchMock = async (url) => {
+      const itag = new URL(url).searchParams.get("itag");
       const bytes =
         itag === "299" ? fixtures.mp4VideoBytes : fixtures.m4aAudioBytes;
-      details.onload(sliceRangeFromFixture(bytes, details.url));
-      return {};
+      return sliceRangeResponse(bytes, url);
     };
 
-    const controllerA = createUserscriptController({
-      eventTarget: busA,
+    let releaseHandoffA = null;
+    let handoffAReached = false;
+    const runtimeA = createYouTubeOffscreenRuntime({
+      opfsStorage: sharedOpfs.storage,
+      webLocks: sharedOpfs.locks,
       now: () => clockNow,
-      version: LATEST_EXTENSION_VERSION,
       mediabunny,
       muxConfig: { chunkSize: 4096, maxRetries: 1, retryBaseDelayMs: 5 },
-      pageWindow: makeTabWindow(scheduledTimersA, true),
-      gmXmlhttpRequest: gmMock,
+      fetchFn: fetchMock,
+      saveOpfsFile() {
+        handoffAReached = true;
+        return new Promise((resolve) => {
+          releaseHandoffA = resolve;
+        });
+      },
     });
-    const unmountA = controllerA.mount();
 
-    // Give controllerA's mount() sweep a turn: it must delete staleOldName (>1h) while keeping recentUnheldName (15m <= 1h)
-    await new Promise((r) => setTimeout(r, 20));
+    await runtimeA.cleanupStaleOpfsTempFiles();
     assert.equal(sharedOpfs.files.has(staleOldName), false);
     assert.equal(sharedOpfs.files.has(recentUnheldName), true);
 
-    let unmountB = () => {};
+    let runtimeB = null;
     try {
-      // Tab A muxes & hands off a file (default conservative cleanup timer = 120,000 ms, NOT overridden)
-      const resA = await sendHelperRequest(
-        "mux_download",
-        {
-          taskId: "tab-a-active",
-          videoUrl: makeItagUrl(299, fixtures.mp4VideoBytes.byteLength),
-          audioUrl: makeItagUrl(140, fixtures.m4aAudioBytes.byteLength),
-          videoSize: fixtures.mp4VideoBytes.byteLength,
-          audioSize: fixtures.m4aAudioBytes.byteLength,
-          filename: "Tab_A_1080p.mp4",
-          outputContainer: "mp4",
-        },
-        { eventTarget: busA },
-      );
-      assert.equal(resA.mode, "opfs");
-      assert.equal(scheduledTimersA.length, 1);
-      assert.equal(
-        scheduledTimersA[0].ms,
-        120_000,
-        "unoverridden small/medium file cleanup timer must use conservative 120s minimum",
-      );
+      const promiseA = runtimeA.downloadMux({
+        taskId: "tab-a-active",
+        videoUrl: makeItagUrl(299, fixtures.mp4VideoBytes.byteLength),
+        audioUrl: makeItagUrl(140, fixtures.m4aAudioBytes.byteLength),
+        videoSize: fixtures.mp4VideoBytes.byteLength,
+        audioSize: fixtures.m4aAudioBytes.byteLength,
+        filename: "Tab_A_1080p.mp4",
+        outputContainer: "mp4",
+      });
+      for (let i = 0; i < 60 && !handoffAReached; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(handoffAReached, true);
 
       const tabATempName = [...sharedOpfs.files.keys()].find((k) =>
         k.startsWith(`${YOUTUBE_OPFS_TEMP_PREFIX}tab-a-active-`),
       );
-      assert.ok(tabATempName, "Tab A temp file must remain in OPFS during post-handoff copy window");
-      assert.equal(
-        sharedOpfs.activeLocks.size,
-        0,
-        "OPFS writable stream is already closed after handoff",
-      );
+      assert.ok(tabATempName, "Runtime A temp file must remain in OPFS while awaiting authoritative RELEASE_BLOB");
+      assert.equal(sharedOpfs.activeLocks.size, 0, "OPFS writable stream is already closed during handoff");
       assert.deepEqual((await sharedOpfs.locks.query()).held, [
         { name: tabATempName, mode: "exclusive" },
       ]);
 
-      // Tab B also starts its own concurrent OPFS download while mounting & sweeping the shared OPFS directory!
-      // Even if clock jumps forward by +3 hours (so tabATempName's lastModified > 1h), Tab B's { ifAvailable: true } Web Lock check MUST skip tabATempName!
       clockNow += 3 * 3_600_000;
-      const controllerB = createUserscriptController({
-        eventTarget: busB,
+      let releaseHandoffB = null;
+      let handoffBReached = false;
+      runtimeB = createYouTubeOffscreenRuntime({
+        opfsStorage: sharedOpfs.storage,
+        webLocks: sharedOpfs.locks,
         now: () => clockNow,
-        version: LATEST_EXTENSION_VERSION,
         mediabunny,
         muxConfig: { chunkSize: 4096, maxRetries: 1, retryBaseDelayMs: 5 },
-        pageWindow: makeTabWindow(scheduledTimersB, true),
-        gmXmlhttpRequest: gmMock,
-      });
-      unmountB = controllerB.mount();
-      await new Promise((r) => setTimeout(r, 20));
-
-      assert.equal(
-        sharedOpfs.files.has(recentUnheldName),
-        false,
-        "unlocked file now >3h old is swept by Tab B",
-      );
-      assert.equal(
-        sharedOpfs.files.has(tabATempName),
-        true,
-        "Tab B MUST NOT delete Tab A's post-handoff temp file protected by Web Lock",
-      );
-
-      const resB = await sendHelperRequest(
-        "download",
-        {
-          taskId: "tab-b-audio",
-          url: makeItagUrl(140, fixtures.m4aAudioBytes.byteLength),
-          size: fixtures.m4aAudioBytes.byteLength,
-          filename: "Tab_B_audio.m4a",
+        fetchFn: fetchMock,
+        saveOpfsFile() {
+          handoffBReached = true;
+          return new Promise((resolve) => {
+            releaseHandoffB = resolve;
+          });
         },
-        { eventTarget: busB },
-      );
-      assert.equal(resB.mode, "opfs");
+      });
+      await runtimeB.cleanupStaleOpfsTempFiles();
+      assert.equal(sharedOpfs.files.has(recentUnheldName), false);
+      assert.equal(sharedOpfs.files.has(tabATempName), true);
+
+      const promiseB = runtimeB.downloadDirect({
+        taskId: "tab-b-audio",
+        url: makeItagUrl(140, fixtures.m4aAudioBytes.byteLength),
+        size: fixtures.m4aAudioBytes.byteLength,
+        filename: "Tab_B_audio.m4a",
+      });
+      for (let i = 0; i < 60 && !handoffBReached; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(handoffBReached, true);
       const tabBTempName = [...sharedOpfs.files.keys()].find((k) =>
         k.startsWith(`${YOUTUBE_OPFS_TEMP_PREFIX}tab-b-audio-`),
       );
       assert.ok(tabBTempName);
       assert.equal((await sharedOpfs.locks.query()).held.length, 2);
 
-      // Independent page-load sweep (e.g. App.vue onMounted in Tab C) skips BOTH locked files
       const sweptWhileBothHeld = await cleanupLeftoverYouTubeOpfsTempFiles({
         storage: sharedOpfs.storage,
         locks: sharedOpfs.locks,
         now: () => clockNow + 5 * 3_600_000,
       });
       assert.equal(sweptWhileBothHeld, 0);
-      assert.equal(sharedOpfs.files.has(tabATempName), true);
-      assert.equal(sharedOpfs.files.has(tabBTempName), true);
 
-      // Firing Tab A's conservative timer removes ONLY Tab A's temp file & releases Tab A's Web Lock
-      await scheduledTimersA[0].fn();
-      await new Promise((r) => setTimeout(r, 10));
+      releaseHandoffA();
+      const resA = await promiseA;
+      assert.equal(resA.mode, "opfs");
       assert.equal(sharedOpfs.files.has(tabATempName), false);
       assert.equal(sharedOpfs.files.has(tabBTempName), true);
       assert.deepEqual((await sharedOpfs.locks.query()).held, [
         { name: tabBTempName, mode: "exclusive" },
       ]);
 
-      // Firing Tab B's conservative timer removes Tab B's temp file & releases Tab B's Web Lock
-      await scheduledTimersB[0].fn();
-      await new Promise((r) => setTimeout(r, 10));
+      releaseHandoffB();
+      const resB = await promiseB;
+      assert.equal(resB.mode, "opfs");
       assert.equal(sharedOpfs.files.size, 0);
       assert.equal((await sharedOpfs.locks.query()).held.length, 0);
     } finally {
-      unmountB();
-      unmountA();
+      runtimeB?.dispose();
+      runtimeA.dispose();
     }
 
-    // 3. Graceful fallback when navigator.locks is absent or throws SecurityError
     let noLockClock = 1_900_000_000_000;
     const noLockOpfs = createMockOpfsEnvironment({
       quota: 500_000_000,
       now: () => noLockClock,
+      initialFiles: {
+        [`${YOUTUBE_OPFS_TEMP_PREFIX}nolock-orphan.part`]: {
+          content: "orphan",
+          lastModified: noLockClock,
+        },
+      },
     });
-    const noLockTimers = [];
-    const noLockBus = new EventTarget();
     const throwingLocks = {
       request() {
         return Promise.reject(new DOMException("Denied", "SecurityError"));
       },
     };
-    const unmountNoLock = createUserscriptController({
-      eventTarget: noLockBus,
-      now: () => noLockClock,
-      webLocks: throwingLocks,
-      version: LATEST_EXTENSION_VERSION,
-      mediabunny,
-      muxConfig: { chunkSize: 4096, maxRetries: 1, retryBaseDelayMs: 5 },
-      pageWindow: {
-        navigator: { storage: noLockOpfs.storage },
-        setTimeout(fn, ms) {
-          noLockTimers.push({ fn, ms });
-          return { unref() {} };
-        },
-        URL: { createObjectURL: () => "blob:nolock", revokeObjectURL() {} },
-        document: {
-          body: { appendChild() {} },
-          createElement: () => ({ style: {}, click() {}, remove() {} }),
-        },
-      },
-      gmXmlhttpRequest: gmMock,
-    }).mount();
+    const removedAt30m = await cleanupLeftoverYouTubeOpfsTempFiles({
+      storage: noLockOpfs.storage,
+      locks: null,
+      now: () => noLockClock + 30 * 60_000,
+    });
+    assert.equal(removedAt30m, 0);
+    assert.equal(noLockOpfs.files.size, 1);
 
-    try {
-      const resNoLock = await sendHelperRequest(
-        "download",
-        {
-          taskId: "nolock-task",
-          url: makeItagUrl(140, fixtures.m4aAudioBytes.byteLength),
-          size: fixtures.m4aAudioBytes.byteLength,
-          filename: "NoLock_audio.m4a",
-        },
-        { eventTarget: noLockBus },
-      );
-      assert.equal(resNoLock.mode, "opfs");
-      assert.equal(noLockOpfs.files.size, 1);
-
-      // Sweep 30m later without navigator.locks keeps file because age <= 1h
-      const removedAt30m = await cleanupLeftoverYouTubeOpfsTempFiles({
-        storage: noLockOpfs.storage,
-        locks: null,
-        now: () => noLockClock + 30 * 60_000,
-      });
-      assert.equal(removedAt30m, 0);
-      assert.equal(noLockOpfs.files.size, 1);
-
-      // Sweep >1h later with throwing navigator.locks falls back to age filter and deletes stale file
-      const removedAfter2h = await cleanupLeftoverYouTubeOpfsTempFiles({
-        storage: noLockOpfs.storage,
-        locks: throwingLocks,
-        now: () => noLockClock + 2 * 3_600_000,
-      });
-      assert.equal(removedAfter2h, 1);
-      assert.equal(noLockOpfs.files.size, 0);
-      await noLockTimers[0]?.fn?.();
-    } finally {
-      unmountNoLock();
-    }
+    const removedAfter2h = await cleanupLeftoverYouTubeOpfsTempFiles({
+      storage: noLockOpfs.storage,
+      locks: throwingLocks,
+      now: () => noLockClock + 2 * 3_600_000,
+    });
+    assert.equal(removedAfter2h, 1);
+    assert.equal(noLockOpfs.files.size, 0);
   });
 
   test("cleanupLeftoverYouTubeOpfsTempFiles protects Chromium .crswap swap files under parent .part Web Lock", async () => {
@@ -3293,7 +2975,7 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
           status,
           provider: "extension",
           version: status === "outdated" ? "0.0.9" : LATEST_EXTENSION_VERSION,
-          min_version: MIN_YOUTUBE_HELPER_VERSION,
+          min_version: "0.1.0",
         },
       },
       attachments: [
@@ -3542,27 +3224,17 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
     assert.equal(DEFAULT_MUX_INITIAL_CHUNK_BYTES, 512 * 1024);
     assert.equal(DEFAULT_MUX_PROGRESS_THROTTLE_MS, 200);
 
-    // Build deterministic byte stream spanning chunk 0 (512B), chunk 1 (2048B), chunk 2 (2048B), chunk 3 (392B) = 5000B
     const totalBytes = 5000;
     const expectedBytes = new Uint8Array(totalBytes);
     for (let i = 0; i < totalBytes; i++) expectedBytes[i] = (i * 31 + 7) & 0xff;
 
     let fakeNow = 10_000;
-    const metSec = (fakeNow - 1500) / 1000; // met + 4.5s -> waitMs = 3000ms (> 300ms)
-    const testUrl = `https://rr1---sn-test.googlevideo.com/videoplayback?itag=18&clen=${totalBytes}&met=${metSec.toFixed(2)}`;
     const observedRanges = [];
     let chunk1Attempts = 0;
     let savedBuffer = null;
-
-    const eventTarget = new EventTarget();
     const progressEvents = [];
-    eventTarget.addEventListener("dokitool:youtube-helper:progress", (ev) => {
-      const detail = typeof ev.detail === "string" ? JSON.parse(ev.detail) : ev.detail;
-      progressEvents.push(detail);
-    });
 
-    const controller = createUserscriptController({
-      eventTarget,
+    const runtime = createYouTubeOffscreenRuntime({
       now: () => fakeNow,
       opfsStorage: null,
       saveBuffer(buf) {
@@ -3576,8 +3248,8 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
         retryBaseDelayMs: 1,
         progressThrottleMs: 200,
       },
-      gmXmlhttpRequest(details) {
-        const u = new URL(details.url);
+      async fetchFn(url) {
+        const u = new URL(url);
         const range = u.searchParams.get("range") || "";
         observedRanges.push(range);
         const [startStr, endStr] = range.split("-");
@@ -3585,62 +3257,64 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
         const end = Number(endStr);
         const slice = expectedBytes.slice(start, end + 1);
 
-        queueMicrotask(() => {
-          // Simulate chunk 1 failing halfway on first attempt to verify monotonic progress clamp!
-          if (start === 512 && chunk1Attempts === 0) {
-            chunk1Attempts++;
-            fakeNow += 250;
-            details.onprogress?.({ loaded: 1200, total: slice.byteLength, lengthComputable: true });
-            details.onerror?.(new Error("transient chunk drop"));
-            return;
-          }
-          // Simulate 2 incremental in-flight ticks before chunk completion
-          fakeNow += 250;
-          details.onprogress?.({ loaded: Math.floor(slice.byteLength / 2), total: slice.byteLength, lengthComputable: true });
-          // Within 200ms throttle window -> should be coalesced
-          fakeNow += 50;
-          details.onprogress?.({ loaded: Math.floor(slice.byteLength * 0.75), total: slice.byteLength, lengthComputable: true });
-          fakeNow += 250;
-          details.onload?.({
-            status: 206,
-            statusText: "Partial Content",
-            finalUrl: details.url,
-            responseHeaders: `content-range: bytes ${start}-${end}/${totalBytes}`,
-            response: slice.buffer,
-            responseText: "",
+        if (start === 512 && chunk1Attempts === 0) {
+          chunk1Attempts++;
+          const half = slice.subarray(0, 1200);
+          const failingStream = new ReadableStream({
+            start(ctrl) {
+              fakeNow += 250;
+              ctrl.enqueue(half);
+              ctrl.error(new Error("transient chunk drop"));
+            },
           });
+          return new Response(failingStream, {
+            status: 206,
+            headers: { "content-range": `bytes ${start}-${end}/${totalBytes}` },
+          });
+        }
+
+        const cut1 = Math.floor(slice.byteLength / 2);
+        const cut2 = Math.floor(slice.byteLength * 0.75);
+        const stream = new ReadableStream({
+          start(ctrl) {
+            fakeNow += 250;
+            ctrl.enqueue(slice.subarray(0, cut1));
+            fakeNow += 50;
+            ctrl.enqueue(slice.subarray(cut1, cut2));
+            fakeNow += 250;
+            ctrl.enqueue(slice.subarray(cut2));
+            ctrl.close();
+          },
         });
-        return { abort() {} };
+        return new Response(stream, {
+          status: 206,
+          headers: { "content-range": `bytes ${start}-${end}/${totalBytes}` },
+        });
       },
     });
-    const unmount = controller.mount();
     try {
-      // Advance clock right as met-gate sleep starts so abortableSleep finishes fast? Note: setTimeout uses real timers,
-      // so test ensureMetGate with waitMs=350ms (triggers >300ms statusText cleanly in ~350ms!).
-      const fastMetSec = (fakeNow - 4150) / 1000; // met + 4.5s - fakeNow = 350ms
+      const fastMetSec = (fakeNow - 4150) / 1000;
       const fastUrl = `https://rr1---sn-test.googlevideo.com/videoplayback?itag=18&clen=${totalBytes}&met=${fastMetSec.toFixed(3)}`;
-      const res = await sendHelperRequest(
-        "download",
-        { url: fastUrl, filename: "smooth_test.mp4", size: totalBytes },
-        { eventTarget, timeoutMs: 10_000 },
-      );
+      const res = await runtime.downloadDirect({
+        url: fastUrl,
+        filename: "smooth_test.mp4",
+        size: totalBytes,
+        onProgress: (detail) => progressEvents.push(detail),
+      });
       assert.equal(res.filename, "smooth_test.mp4");
       assert.ok(savedBuffer, "must produce exact saved output buffer");
       assert.deepEqual(savedBuffer, expectedBytes, "chunk 0 (512B) + 2048B chunks must reassemble byte-for-byte");
 
-      // Exact chunk range geometry: 0-511, 512-2559 (retried), 2560-4607, 4608-4999
       assert.equal(observedRanges[0], "0-511", "chunk 0 must use fast 512B initialChunkSize");
       assert.ok(observedRanges.includes("512-2559"));
       assert.ok(observedRanges.includes("2560-4607"));
       assert.ok(observedRanges.includes("4608-4999"));
 
-      // Met-gate waiting statusText emitted before sleep
       assert.ok(
         progressEvents.some((e) => typeof e.statusText === "string" && e.statusText.includes("等待媒体节点就绪")),
         "ensureMetGate (>300ms) must emit waiting statusText immediately",
       );
 
-      // In-flight incremental progress emitted AND strictly monotonic despite chunk 1 retry
       assert.ok(progressEvents.length >= 6, `expected incremental progress ticks, got ${progressEvents.length}`);
       for (let i = 1; i < progressEvents.length; i++) {
         assert.ok(
@@ -3648,27 +3322,22 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
           `loaded bytes must remain monotonic across chunk retries (idx=${i}: ${progressEvents[i].loaded} < ${progressEvents[i - 1].loaded})`,
         );
       }
-      // Verify at least one in-flight intermediate loaded value appeared (not just chunk-end boundaries)
       assert.ok(
         progressEvents.some((e) => e.loaded > 0 && e.loaded < 512),
         "must report in-flight progress before chunk 0 completes",
       );
-      void testUrl;
     } finally {
-      unmount();
+      runtime.dispose();
     }
   });
 
   test("A4-1: youtube_mux maintains 3/2 concurrent prefetch past chunk 4 without LRU thrashing, preserves chunk geometry, retries failing chunks, and aborts cleanly on cancel", async () => {
-    // Preserve original chunk geometry invariants (A4-1 scope boundary).
     assert.equal(DEFAULT_MUX_CHUNK_BYTES, 2 * 1024 * 1024);
     assert.equal(DEFAULT_MUX_AUDIO_CHUNK_BYTES, 1 * 1024 * 1024);
     assert.equal(DEFAULT_MUX_INITIAL_CHUNK_BYTES, 512 * 1024);
     assert.equal(DEFAULT_MUX_VIDEO_CONCURRENCY, 3);
     assert.equal(DEFAULT_MUX_AUDIO_CONCURRENCY, 2);
 
-    // Synthesize a multi-megabyte valid MP4 video (~6.4 MiB) + M4A audio (~2.6 MiB)
-    // so Mediabunny issues >= 12 sequential CustomSource.read() calls past chunk 4.
     const avcC = new Uint8Array([
       1, 0x42, 0xc0, 0x1e, 0xff, 0xe1, 0x00, 0x09, 0x67, 0x42, 0xc0, 0x1e, 0xd9,
       0x03, 0xc8, 0x40, 0x00, 0x01, 0x00, 0x04, 0x68, 0xcb, 0x83, 0xcb,
@@ -3739,7 +3408,6 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
     const mp4VideoUrl = makeSampleUrl(137, fixtures.mp4VideoBytes.byteLength);
     const m4aAudioUrl = makeSampleUrl(140, fixtures.m4aAudioBytes.byteLength);
 
-    // 256 KiB initial + 512 KiB video chunks (~14 chunks) and 256 KiB audio chunks (~11 chunks).
     const testInitialChunk = 256 * 1024;
     const testVideoChunk = 512 * 1024;
     const testAudioChunk = 256 * 1024;
@@ -3751,7 +3419,6 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
       cancelAfterVideoChunkIdx = -1,
       onAbortCount = null,
     }) => {
-      const eventTarget = new EventTarget();
       let savedBuffer = null;
       const inFlightByTrack = { video: 0, audio: 0 };
       const maxInFlight = { video: 0, audio: 0 };
@@ -3770,8 +3437,8 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
         return 1 + Math.floor((start - testInitialChunk) / span);
       };
 
-      const controller = createUserscriptController({
-        eventTarget,
+      const runtime = createYouTubeOffscreenRuntime({
+        opfsStorage: null,
         mediabunny,
         muxConfig: {
           initialChunkSize: testInitialChunk,
@@ -3786,8 +3453,8 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
         saveBuffer(buf) {
           savedBuffer = new Uint8Array(buf);
         },
-        gmXmlhttpRequest(details) {
-          const u = new URL(details.url);
+        fetchFn(url, init) {
+          const u = new URL(url);
           const itag = u.searchParams.get("itag");
           const track = itag === "137" ? "video" : "audio";
           const range = u.searchParams.get("range") || "";
@@ -3827,61 +3494,61 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
             timers.add(cancelTimer);
           }
 
-          let done = false;
-          const t = setTimeout(() => {
-            timers.delete(t);
-            if (done) return;
-            done = true;
-            inFlightByTrack[track] = Math.max(0, inFlightByTrack[track] - 1);
-            if (
-              track === "video" &&
-              failVideoChunkIdx >= 0 &&
-              cIdx === failVideoChunkIdx &&
-              !injectedFailureDone
-            ) {
-              injectedFailureDone = true;
-              details.onload({
-                status: 503,
-                responseHeaders: "",
-                response: new ArrayBuffer(0),
-              });
-              return;
-            }
-            const bytes =
-              track === "video" ? fixtures.mp4VideoBytes : fixtures.m4aAudioBytes;
-            details.onload(sliceRangeFromFixture(bytes, details.url));
-          }, 30);
-          timers.add(t);
-
-          return {
-            abort() {
+          return new Promise((resolve, reject) => {
+            let done = false;
+            const onAbort = () => {
               if (done) return;
               done = true;
               clearTimeout(t);
               timers.delete(t);
               inFlightByTrack[track] = Math.max(0, inFlightByTrack[track] - 1);
               abortedHandleCount += 1;
-              details.onabort?.();
-            },
-          };
+              reject(new DOMException("Aborted", "AbortError"));
+            };
+            if (init?.signal?.aborted) {
+              inFlightByTrack[track] = Math.max(0, inFlightByTrack[track] - 1);
+              abortedHandleCount += 1;
+              reject(new DOMException("Aborted", "AbortError"));
+              return;
+            }
+            init?.signal?.addEventListener("abort", onAbort, { once: true });
+
+            const t = setTimeout(() => {
+              timers.delete(t);
+              if (done) return;
+              done = true;
+              init?.signal?.removeEventListener("abort", onAbort);
+              inFlightByTrack[track] = Math.max(0, inFlightByTrack[track] - 1);
+              if (
+                track === "video" &&
+                failVideoChunkIdx >= 0 &&
+                cIdx === failVideoChunkIdx &&
+                !injectedFailureDone
+              ) {
+                injectedFailureDone = true;
+                resolve(new Response(new ArrayBuffer(0), { status: 503 }));
+                return;
+              }
+              const bytes =
+                track === "video" ? fixtures.mp4VideoBytes : fixtures.m4aAudioBytes;
+              resolve(sliceRangeResponse(bytes, url));
+            }, 30);
+            timers.add(t);
+          });
         },
       });
 
-      const unmount = controller.mount();
       const startedAt = Date.now();
       try {
-        const result = await sendHelperRequest(
-          "mux_download",
-          {
-            videoUrl: mp4VideoUrl,
-            audioUrl: m4aAudioUrl,
-            videoSize: fixtures.mp4VideoBytes.byteLength,
-            audioSize: fixtures.m4aAudioBytes.byteLength,
-            filename: "A4_1_Prefetch_Test.mp4",
-            outputContainer: "mp4",
-          },
-          { eventTarget, signal: cancelController.signal, timeoutMs: 15000 },
-        );
+        const result = await runtime.downloadMux({
+          videoUrl: mp4VideoUrl,
+          audioUrl: m4aAudioUrl,
+          videoSize: fixtures.mp4VideoBytes.byteLength,
+          audioSize: fixtures.m4aAudioBytes.byteLength,
+          filename: "A4_1_Prefetch_Test.mp4",
+          outputContainer: "mp4",
+          signal: cancelController.signal,
+        });
         return {
           result,
           elapsedMs: Date.now() - startedAt,
@@ -3895,11 +3562,10 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
         onAbortCount?.(abortedHandleCount);
         for (const t of timers) clearTimeout(t);
         timers.clear();
-        unmount();
+        runtime.dispose();
       }
     };
 
-    // 1. Concurrent (3/2) vs serial (1/1): verify post-chunk-4 concurrency, bounded concurrency, zero thrashing, and real speedup.
     const serial = await runTimedMux({ videoConcurrency: 1, audioConcurrency: 1 });
     const concurrent = await runTimedMux({
       videoConcurrency: 3,
@@ -3923,7 +3589,6 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
       `expected concurrent mux (${concurrent.elapsedMs}ms) to be significantly faster than serial (${serial.elapsedMs}ms)`,
     );
 
-    // Verify zero LRU thrashing: no prefetched chunk requested more than once on clean network.
     for (const [range, count] of concurrent.requestCountsByRange.video.entries()) {
       assert.equal(count, 1, `video range ${range} must not be redundantly re-downloaded (got ${count})`);
     }
@@ -3931,7 +3596,6 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
       assert.equal(count, 1, `audio range ${range} must not be redundantly re-downloaded (got ${count})`);
     }
 
-    // Verify merged MP4 decodes cleanly via Mediabunny.
     const verifyIn = new mediabunny.Input({
       source: new mediabunny.BufferSource(concurrent.savedBuffer),
       formats: [mediabunny.MP4],
@@ -3943,7 +3607,6 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
       verifyIn.dispose?.();
     }
 
-    // 2. Per-chunk retry recovery during concurrent prefetch past chunk 4 (fail chunk #6 once with HTTP 503).
     const retried = await runTimedMux({
       videoConcurrency: 3,
       audioConcurrency: 2,
@@ -3960,7 +3623,6 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
       "exactly one retry request expected for injected chunk #6 failure",
     );
 
-    // 3. Cancellation mid-prefetch past chunk 4 aborts all active concurrent handles cleanly.
     let cancelAbortedCount = 0;
     await assert.rejects(
       () =>
@@ -3979,18 +3641,13 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
       `expected >= 2 concurrent in-flight chunk handles aborted on cancel, got ${cancelAbortedCount}`,
     );
 
-    // 4. Non-cancel permanent failure cleanup: when a read chunk fails permanently while
-    // sibling prefetch chunks are mid-XHR (onabort-only mock) and mid-retry abortableSleep,
-    // `finally` must fire abortListeners, clear retry timers, settle gmRequestRangeBuffer via onabort,
-    // and produce zero unhandled rejections.
     const unhandled = [];
     const onUnhandled = (reason) => unhandled.push(reason);
     process.on("unhandledRejection", onUnhandled);
-    const cleanupEventTarget = new EventTarget();
     let siblingAborted = 0;
     const siblingTimers = new Set();
-    const cleanupController = createUserscriptController({
-      eventTarget: cleanupEventTarget,
+    const cleanupRuntime = createYouTubeOffscreenRuntime({
+      opfsStorage: null,
       mediabunny,
       muxConfig: {
         initialChunkSize: testInitialChunk,
@@ -3999,13 +3656,12 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
         videoConcurrency: 3,
         audioConcurrency: 2,
         maxRetries: 1,
-        // Long backoff for sibling chunk #2 retry so test proves abortableSleep timer is cleared immediately!
         retryBaseDelayMs: 4000,
         progressThrottleMs: 0,
       },
       saveBuffer() {},
-      gmXmlhttpRequest(details) {
-        const u = new URL(details.url);
+      fetchFn(url, init) {
+        const u = new URL(url);
         const itag = u.searchParams.get("itag");
         const track = itag === "137" ? "video" : "audio";
         const range = u.searchParams.get("range") || "";
@@ -4019,88 +3675,82 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
                   (track === "video" ? testVideoChunk : testAudioChunk),
               );
 
-        if (track === "video" && cIdx === 0) {
-          const t = setTimeout(() => {
-            siblingTimers.delete(t);
-            details.onload(sliceRangeFromFixture(fixtures.mp4VideoBytes, details.url));
-          }, 5);
-          siblingTimers.add(t);
-          return { abort() { clearTimeout(t); siblingTimers.delete(t); } };
-        }
-        if (track === "audio") {
-          const t = setTimeout(() => {
-            siblingTimers.delete(t);
-            details.onload(sliceRangeFromFixture(fixtures.m4aAudioBytes, details.url));
-          }, 5);
-          siblingTimers.add(t);
-          return { abort() { clearTimeout(t); siblingTimers.delete(t); } };
-        }
-        if (track === "video" && cIdx === 1) {
-          // Wait 20ms so sibling chunk #2 enters 4000ms abortableSleep and chunk #3 hangs mid-XHR,
-          // then fail chunk #1 immediately via DISALLOWED_REDIRECT (non-retryable) so mux fails fast.
-          const t = setTimeout(() => {
-            siblingTimers.delete(t);
-            details.onload({
-              status: 200,
-              finalUrl: "https://evil.example.com/videoplayback",
-              responseHeaders: "",
-              response: new ArrayBuffer(0),
-            });
-          }, 25);
-          siblingTimers.add(t);
-          return {
-            abort() {
-              clearTimeout(t);
-              siblingTimers.delete(t);
-              details.onabort?.();
-            },
-          };
-        }
-        if (track === "video" && cIdx === 2) {
-          // Fail once -> enters 4000ms abortableSleep!
-          const t = setTimeout(() => {
-            siblingTimers.delete(t);
-            details.onload({ status: 503, responseHeaders: "", response: new ArrayBuffer(0) });
-          }, 5);
-          siblingTimers.add(t);
-          return {
-            abort() {
-              clearTimeout(t);
-              siblingTimers.delete(t);
-              siblingAborted += 1;
-              details.onabort?.();
-            },
-          };
-        }
-        // Chunk #3+: hang mid-XHR (real Tampermonkey / fetch adapter invokes onabort ONLY on abort)
-        let aborted = false;
-        return {
-          abort() {
-            if (aborted) return;
-            aborted = true;
+        return new Promise((resolve, reject) => {
+          const onAbort = () => {
             siblingAborted += 1;
-            details.onabort?.();
-          },
-        };
+            reject(new DOMException("Aborted", "AbortError"));
+          };
+          if (track === "video" && cIdx === 0) {
+            const t = setTimeout(() => {
+              siblingTimers.delete(t);
+              resolve(sliceRangeResponse(fixtures.mp4VideoBytes, url));
+            }, 5);
+            siblingTimers.add(t);
+            init?.signal?.addEventListener("abort", () => {
+              clearTimeout(t);
+              siblingTimers.delete(t);
+              reject(new DOMException("Aborted", "AbortError"));
+            }, { once: true });
+            return;
+          }
+          if (track === "audio") {
+            const t = setTimeout(() => {
+              siblingTimers.delete(t);
+              resolve(sliceRangeResponse(fixtures.m4aAudioBytes, url));
+            }, 5);
+            siblingTimers.add(t);
+            init?.signal?.addEventListener("abort", () => {
+              clearTimeout(t);
+              siblingTimers.delete(t);
+              reject(new DOMException("Aborted", "AbortError"));
+            }, { once: true });
+            return;
+          }
+          if (track === "video" && cIdx === 1) {
+            const t = setTimeout(() => {
+              siblingTimers.delete(t);
+              const badResp = new Response(new ArrayBuffer(0), { status: 200 });
+              Object.defineProperty(badResp, "url", {
+                value: "https://evil.example.com/videoplayback",
+              });
+              resolve(badResp);
+            }, 25);
+            siblingTimers.add(t);
+            init?.signal?.addEventListener("abort", () => {
+              clearTimeout(t);
+              siblingTimers.delete(t);
+              reject(new DOMException("Aborted", "AbortError"));
+            }, { once: true });
+            return;
+          }
+          if (track === "video" && cIdx === 2) {
+            const t = setTimeout(() => {
+              siblingTimers.delete(t);
+              resolve(new Response(new ArrayBuffer(0), { status: 503 }));
+            }, 5);
+            siblingTimers.add(t);
+            init?.signal?.addEventListener("abort", () => {
+              clearTimeout(t);
+              siblingTimers.delete(t);
+              onAbort();
+            }, { once: true });
+            return;
+          }
+          init?.signal?.addEventListener("abort", onAbort, { once: true });
+        });
       },
     });
-    const unmountCleanup = cleanupController.mount();
     const cleanupStartedAt = Date.now();
     try {
-      await assert.rejects(
-        () =>
-          sendHelperRequest(
-            "mux_download",
-            {
-              videoUrl: mp4VideoUrl,
-              audioUrl: m4aAudioUrl,
-              videoSize: fixtures.mp4VideoBytes.byteLength,
-              audioSize: fixtures.m4aAudioBytes.byteLength,
-              filename: "A4_1_Failure_Cleanup.mp4",
-              outputContainer: "mp4",
-            },
-            { eventTarget: cleanupEventTarget, timeoutMs: 8000 },
-          ),
+      await assert.rejects(() =>
+        cleanupRuntime.downloadMux({
+          videoUrl: mp4VideoUrl,
+          audioUrl: m4aAudioUrl,
+          videoSize: fixtures.mp4VideoBytes.byteLength,
+          audioSize: fixtures.m4aAudioBytes.byteLength,
+          filename: "A4_1_Failure_Cleanup.mp4",
+          outputContainer: "mp4",
+        }),
       );
       await new Promise((r) => setTimeout(r, 30));
       const cleanupElapsedMs = Date.now() - cleanupStartedAt;
@@ -4110,7 +3760,7 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
       );
       assert.ok(
         siblingAborted >= 1,
-        `expected hung sibling prefetch XHR to be aborted on permanent failure, got ${siblingAborted}`,
+        `expected hung sibling prefetch fetch to be aborted on permanent failure, got ${siblingAborted}`,
       );
       assert.equal(
         unhandled.length,
@@ -4120,7 +3770,7 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
     } finally {
       for (const t of siblingTimers) clearTimeout(t);
       siblingTimers.clear();
-      unmountCleanup();
+      cleanupRuntime.dispose();
       process.off("unhandledRejection", onUnhandled);
     }
   });
