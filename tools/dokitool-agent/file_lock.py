@@ -1,0 +1,244 @@
+"""POSIX cross-process + in-process re-entrant advisory path locking for dokitool-agent.
+
+Zero third-party dependencies (Python 3.9+ standard library only).
+
+Design & security invariants:
+- Lock files live strictly inside the caller's already-validated ``output_dir``
+  jail via ``resolve_jailed_path`` (never writing outside ``--output-dir``).
+- Opened with ``O_CREAT | O_RDWR | O_NOFOLLOW`` (mode ``0o600``) and verified
+  via ``stat.S_ISREG`` so pre-planted symlinks or FIFOs fail closed with
+  ``SecurityError``.
+- On POSIX (Linux / macOS), mutual exclusion across processes uses
+  ``fcntl.flock(fd, LOCK_EX)`` combined with the canonical ``fstat(fd) ==
+  lstat(lock_path)`` inode verification loop and unlink-under-lock cleanup so
+  zero stray ``.lock`` files remain in ``output_dir`` after completion while
+  never allowing two processes to enter the critical section simultaneously.
+- In-process concurrency uses a reference-counted per-key ``threading.RLock``
+  plus per-thread depth tracking so nested acquisitions of the same lock key in
+  one thread are re-entrant without self-deadlock and long-lived MCP processes
+  never leak lock-table entries.
+- Non-POSIX platforms (where ``fcntl`` is absent) import cleanly and retain
+  in-process thread serialization without attempting unsupported OS lock hacks.
+"""
+from __future__ import annotations
+
+import errno
+import hashlib
+import os
+from pathlib import Path
+import stat
+import threading
+from typing import Any, Sequence
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
+if __package__:
+    from .security import SecurityError, resolve_jailed_path
+else:
+    from security import SecurityError, resolve_jailed_path
+
+_TABLE_GUARD = threading.Lock()
+_LOCK_TABLE: dict[tuple[str, str], tuple[threading.RLock, int]] = {}
+_THREAD_STATE = threading.local()
+
+
+def _lock_filename_for_key(resource_key: str) -> str:
+    digest = hashlib.sha256(resource_key.encode("utf-8")).hexdigest()[:16]
+    return f".dokitool.{digest}.lock"
+
+
+def _thread_depths() -> dict[tuple[str, str], int]:
+    depths = getattr(_THREAD_STATE, "depths", None)
+    if depths is None:
+        depths = {}
+        _THREAD_STATE.depths = depths
+    return depths
+
+
+def _acquire_thread_lock(table_key: tuple[str, str]) -> threading.RLock:
+    with _TABLE_GUARD:
+        entry = _LOCK_TABLE.get(table_key)
+        if entry is None:
+            rlock = threading.RLock()
+            _LOCK_TABLE[table_key] = (rlock, 1)
+        else:
+            rlock, refcount = entry
+            _LOCK_TABLE[table_key] = (rlock, refcount + 1)
+    rlock.acquire()
+    return rlock
+
+
+def _release_thread_lock(table_key: tuple[str, str], rlock: threading.RLock) -> None:
+    try:
+        rlock.release()
+    finally:
+        with _TABLE_GUARD:
+            entry = _LOCK_TABLE.get(table_key)
+            if entry is not None:
+                cur_lock, refcount = entry
+                if cur_lock is rlock:
+                    if refcount <= 1:
+                        del _LOCK_TABLE[table_key]
+                    else:
+                        _LOCK_TABLE[table_key] = (cur_lock, refcount - 1)
+
+
+def _open_and_flock_verified(lock_path: Path) -> tuple[int, os.stat_result]:
+    """Open lock_path with O_NOFOLLOW and acquire LOCK_EX on its live inode."""
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    symlink_errnos = {errno.ELOOP}
+    if hasattr(errno, "EMLINK"):
+        symlink_errnos.add(errno.EMLINK)
+
+    while True:
+        try:
+            fd = os.open(lock_path, flags, 0o600)
+        except OSError as exc:
+            if exc.errno in symlink_errnos:
+                raise SecurityError(f"Refusing to acquire lock on symlinked path: {lock_path.name}") from exc
+            raise
+
+        try:
+            fd_st = os.fstat(fd)
+            if not stat.S_ISREG(fd_st.st_mode):
+                raise SecurityError(f"Refusing to acquire lock on non-regular path: {lock_path.name}")
+            if fcntl is not None:
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX)
+                        break
+                    except InterruptedError:
+                        continue
+            try:
+                path_st = os.lstat(lock_path)
+            except FileNotFoundError:
+                os.close(fd)
+                continue
+            if not stat.S_ISREG(path_st.st_mode):
+                raise SecurityError(f"Refusing to acquire lock on non-regular path: {lock_path.name}")
+            if fd_st.st_dev == path_st.st_dev and fd_st.st_ino == path_st.st_ino:
+                return fd, fd_st
+        except BaseException:
+            os.close(fd)
+            raise
+        os.close(fd)
+
+
+def _unlink_and_close_lock(lock_path: Path, fd: int, fd_st: os.stat_result) -> None:
+    """Unlink lock_path while still holding LOCK_EX on fd, then close fd."""
+    try:
+        try:
+            path_st = os.lstat(lock_path)
+            if (
+                stat.S_ISREG(path_st.st_mode)
+                and fd_st.st_dev == path_st.st_dev
+                and fd_st.st_ino == path_st.st_ino
+            ):
+                os.unlink(lock_path)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+
+
+class _PathLockGuard:
+    """Exclusive, re-entrant POSIX + in-process path lock context manager."""
+
+    def __init__(self, output_dir: Path, resource_key: str) -> None:
+        if not isinstance(resource_key, str) or not resource_key.strip():
+            raise ValueError("resource_key must be a non-empty string")
+        lock_name = _lock_filename_for_key(resource_key)
+        self._lock_path = resolve_jailed_path(output_dir, lock_name, allow_subdirs=False)
+        self._table_key = (str(self._lock_path.parent), self._lock_path.name)
+        self._rlock: threading.RLock | None = None
+        self._fd: int | None = None
+        self._fd_st: os.stat_result | None = None
+        self._nested = False
+
+    def __enter__(self) -> Path:
+        rlock = _acquire_thread_lock(self._table_key)
+        self._rlock = rlock
+        depths = _thread_depths()
+        cur_depth = depths.get(self._table_key, 0)
+        if cur_depth > 0:
+            self._nested = True
+            depths[self._table_key] = cur_depth + 1
+            return self._lock_path
+        try:
+            if fcntl is not None:
+                self._fd, self._fd_st = _open_and_flock_verified(self._lock_path)
+            depths[self._table_key] = 1
+            return self._lock_path
+        except BaseException:
+            if self._fd is not None and self._fd_st is not None:
+                _unlink_and_close_lock(self._lock_path, self._fd, self._fd_st)
+                self._fd = None
+                self._fd_st = None
+            _release_thread_lock(self._table_key, rlock)
+            self._rlock = None
+            raise
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        rlock = self._rlock
+        self._rlock = None
+        if rlock is None:
+            return
+        depths = _thread_depths()
+        try:
+            if self._nested:
+                remaining = depths.get(self._table_key, 1) - 1
+                if remaining <= 0:
+                    depths.pop(self._table_key, None)
+                else:
+                    depths[self._table_key] = remaining
+            else:
+                depths.pop(self._table_key, None)
+                if self._fd is not None and self._fd_st is not None:
+                    _unlink_and_close_lock(self._lock_path, self._fd, self._fd_st)
+                    self._fd = None
+                    self._fd_st = None
+        finally:
+            _release_thread_lock(self._table_key, rlock)
+
+
+class _MultiPathLockGuard:
+    """Acquires multiple path locks in canonical sorted order to prevent AB-BA deadlocks."""
+
+    def __init__(self, output_dir: Path, resource_keys: Sequence[str]) -> None:
+        self._output_dir = output_dir
+        self._ordered = sorted({k for k in resource_keys if isinstance(k, str) and k.strip()})
+        self._entered: list[_PathLockGuard] = []
+
+    def __enter__(self) -> None:
+        try:
+            for key in self._ordered:
+                guard = _PathLockGuard(self._output_dir, key)
+                guard.__enter__()
+                self._entered.append(guard)
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        while self._entered:
+            guard = self._entered.pop()
+            guard.__exit__(exc_type, exc, tb)
+
+
+def acquire_path_lock(output_dir: Path, resource_key: str) -> _PathLockGuard:
+    """Acquire an exclusive, re-entrant POSIX + in-process lock scoped to output_dir.
+
+    ``resource_key`` is hashed into a short hidden ``.dokitool.<hash>.lock``
+    filename jailed inside ``output_dir`` so filenames never leak metadata or
+    exceed filesystem ``NAME_MAX``. The lock file is unlinked under the active
+    ``LOCK_EX`` before closing so zero stray dotfiles remain on normal exit.
+    """
+    return _PathLockGuard(output_dir, resource_key)
+
+
+def acquire_path_locks(output_dir: Path, resource_keys: Sequence[str]) -> _MultiPathLockGuard:
+    """Acquire multiple path locks in canonical sorted order to prevent AB-BA deadlocks."""
+    return _MultiPathLockGuard(output_dir, resource_keys)

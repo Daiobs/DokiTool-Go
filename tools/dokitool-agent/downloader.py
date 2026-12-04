@@ -34,7 +34,9 @@ if __package__:
         DEFAULT_MIN_SPLIT_BYTES,
         build_resume_paths,
         download_url_chunked_or_stream,
+        resume_lock_key,
     )
+    from .file_lock import acquire_path_lock, acquire_path_locks
     from .hls_downloader import (
         HLSDownloadError,
         MAX_HLS_CONCURRENCY,
@@ -63,7 +65,9 @@ else:
         DEFAULT_MIN_SPLIT_BYTES,
         build_resume_paths,
         download_url_chunked_or_stream,
+        resume_lock_key,
     )
+    from file_lock import acquire_path_lock, acquire_path_locks
     from hls_downloader import (
         HLSDownloadError,
         MAX_HLS_CONCURRENCY,
@@ -841,22 +845,27 @@ def _download_routes_atomic(
     min_chunked_bytes: int = DEFAULT_MIN_CHUNKED_BYTES, min_split_bytes: int = DEFAULT_MIN_SPLIT_BYTES,
 ) -> tuple[Path, int, bool, dict[str, Any]]:
     """Download first succeeding route to a jailed temp file, then atomically commit."""
-    part_path, final_path, written, expired, record_path, transfer_stats = _download_routes_to_staged_part(
-        client, urls, output_dir, stem, meta, explicit_filename=explicit_filename, max_bytes=max_bytes,
-        connections=connections, resume=resume, resume_key=resume_key, resume_stem=resume_stem,
-        known_size_bytes=known_size_bytes,
-        min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
-    )
-    if expired:
-        return part_path, 0, True, transfer_stats
-    try:
-        _commit_atomic_file(part_path, final_path, overwrite=overwrite)
-        _unlink_if_regular(record_path)
-        return final_path, written, False, transfer_stats
-    except Exception:
-        if not (resume and record_path is not None):
-            _unlink_if_regular(part_path)
-        raise
+    lock_keys: list[str] = []
+    if resume and resume_key:
+        det_part, _ = build_resume_paths(output_dir, resume_stem or stem, resume_key)
+        lock_keys.append(resume_lock_key(det_part))
+    with acquire_path_locks(output_dir, lock_keys):
+        part_path, final_path, written, expired, record_path, transfer_stats = _download_routes_to_staged_part(
+            client, urls, output_dir, stem, meta, explicit_filename=explicit_filename, max_bytes=max_bytes,
+            connections=connections, resume=resume, resume_key=resume_key, resume_stem=resume_stem,
+            known_size_bytes=known_size_bytes,
+            min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+        )
+        if expired:
+            return part_path, 0, True, transfer_stats
+        try:
+            _commit_atomic_file(part_path, final_path, overwrite=overwrite)
+            _unlink_if_regular(record_path)
+            return final_path, written, False, transfer_stats
+        except Exception:
+            if not (resume and record_path is not None):
+                _unlink_if_regular(part_path)
+            raise
 
 
 def _mux_with_ffmpeg(
@@ -922,29 +931,43 @@ def write_subtitle_files(
         raw_ext = "txt" if out_fmt in ("text", "timestamped") else (track.get("source_format") or "vtt" if out_fmt == "raw" else out_fmt)
         clean_ext = str(raw_ext or "").strip().lower().lstrip(".")
         ext = clean_ext if clean_ext in _ALLOWED_SUBTITLE_EXTS else "txt"
-        filename = f"{safe_prefix}.{lang}.{kind}.{ext}"
-        dup_n = 2
-        while filename in used_names or (
-            not overwrite and ((root / filename).exists() or (root / filename).is_symlink())
-        ):
-            filename = f"{safe_prefix}.{lang}.{kind}.{dup_n}.{ext}"
-            dup_n += 1
-        used_names.add(filename)
-        target = resolve_jailed_path(root, filename, allow_subdirs=False)
-        tmp = resolve_jailed_path(root, f".{filename}.{os.getpid()}.{secrets.token_hex(4)}.part", allow_subdirs=False)
         content_bytes = str(track.get("content") or "").encode("utf-8")
         if len(content_bytes) > MAX_SUBTITLE_BYTES:
             raise SecurityError(f"Subtitle file exceeds {MAX_SUBTITLE_BYTES} byte limit")
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(tmp, flags, 0o600)
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(content_bytes)
-                handle.flush()
-            _commit_atomic_file(tmp, target, overwrite=overwrite)
-        finally:
-            _unlink_if_regular(tmp)
-        saved.append({"file": target.name, "bytes": len(content_bytes), "language": track.get("language"), "track_kind": track.get("track_kind")})
+        lock_key = f"subtitle:{safe_prefix}.{lang}.{kind}.{ext}"
+        with acquire_path_lock(root, lock_key):
+            filename = f"{safe_prefix}.{lang}.{kind}.{ext}"
+            dup_n = 2
+            committed_target: Path | None = None
+            for _attempt in range(1000):
+                while filename in used_names or (
+                    not overwrite and ((root / filename).exists() or (root / filename).is_symlink())
+                ):
+                    filename = f"{safe_prefix}.{lang}.{kind}.{dup_n}.{ext}"
+                    dup_n += 1
+                target = resolve_jailed_path(root, filename, allow_subdirs=False)
+                tmp = resolve_jailed_path(root, f".{filename}.{os.getpid()}.{secrets.token_hex(4)}.part", allow_subdirs=False)
+                try:
+                    fd = os.open(tmp, flags, 0o600)
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(content_bytes)
+                        handle.flush()
+                    _commit_atomic_file(tmp, target, overwrite=overwrite)
+                    committed_target = target
+                    used_names.add(filename)
+                    break
+                except DownloadError as exc:
+                    if not overwrite and exc.code == "FILE_EXISTS":
+                        filename = f"{safe_prefix}.{lang}.{kind}.{dup_n}.{ext}"
+                        dup_n += 1
+                        continue
+                    raise
+                finally:
+                    _unlink_if_regular(tmp)
+            if committed_target is None:
+                raise DownloadError(f"Unable to allocate unique subtitle filename for {safe_prefix}.{lang}.{kind}.{ext}")
+        saved.append({"file": committed_target.name, "bytes": len(content_bytes), "language": track.get("language"), "track_kind": track.get("track_kind")})
     return saved
 
 
@@ -993,63 +1016,71 @@ def _download_variant_files(
                     a_rec: Path | None = None
                     mux_succeeded = False
                     mux_nonce = secrets.token_hex(4)
-                    try:
-                        v_part, _, _, v_exp, v_rec, _ = _download_routes_to_staged_part(
-                            client, urls, root, f"{stem}_video_tmp_{mux_nonce}", meta,
-                            explicit_filename=None, max_bytes=max_media_bytes,
-                            connections=connections, resume=resume,
-                            resume_key=(f"{resume_key_prefix}:splitmux:video" if resume_key_prefix else None),
-                            resume_stem=f"{stem}_video",
-                            keep_completed_record=bool(resume),
-                            known_size_bytes=known_size,
-                            min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
-                        )
-                        if v_exp:
-                            return [], True, []
-                        a_part, _, _, a_exp, a_rec, _ = _download_routes_to_staged_part(
-                            client, a_urls, root, f"{stem}_audio_tmp_{mux_nonce}", companion_audio.get("metadata"),
-                            explicit_filename=None, max_bytes=max_media_bytes,
-                            connections=connections, resume=resume,
-                            resume_key=(f"{resume_key_prefix}:splitmux:audio" if resume_key_prefix else None),
-                            resume_stem=f"{stem}_audio",
-                            keep_completed_record=bool(resume),
-                            known_size_bytes=a_known_size,
-                            min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
-                        )
-                        if a_exp:
-                            return [], True, []
-                        raw_out_ext = str(meta.get("extension") or meta.get("container") or "mp4").strip().lower().lstrip(".")
-                        out_ext = raw_out_ext if raw_out_ext in _SAFE_MUX_FORMATS else "mp4"
-                        final_path = (
-                            _validate_explicit_filename(root, explicit_filename)
-                            if explicit_filename is not None
-                            else resolve_jailed_path(root, f"{stem}.{out_ext}", allow_subdirs=False)
-                        )
-                        mux_container = (
-                            final_path.suffix.lower().lstrip(".")
-                            if final_path.suffix.lower().lstrip(".") in _SAFE_MUX_FORMATS
-                            else out_ext
-                        )
-                        nbytes = _mux_with_ffmpeg(
-                            v_part, a_part, final_path, root, mux_container,
-                            subprocess_runner, overwrite=overwrite,
-                        )
-                        mux_succeeded = True
-                        entry: dict[str, Any] = {
-                            "role": "muxed",
-                            "file": final_path.name,
-                            "bytes": nbytes,
-                            "companion_audio_id": companion_audio.get("id"),
-                            "audio_included": True,
-                        }
-                        return [entry], False, warnings
-                    finally:
-                        if mux_succeeded or not (resume and (v_rec is not None or bool(resume_key_prefix))):
-                            _unlink_if_regular(v_part)
-                            _unlink_if_regular(v_rec)
-                        if mux_succeeded or not (resume and (a_rec is not None or bool(resume_key_prefix))):
-                            _unlink_if_regular(a_part)
-                            _unlink_if_regular(a_rec)
+                    split_v_key = f"{resume_key_prefix}:splitmux:video" if (resume and resume_key_prefix) else None
+                    split_a_key = f"{resume_key_prefix}:splitmux:audio" if (resume and resume_key_prefix) else None
+                    split_lock_keys: list[str] = []
+                    if split_v_key:
+                        split_lock_keys.append(resume_lock_key(build_resume_paths(root, f"{stem}_video", split_v_key)[0]))
+                    if split_a_key:
+                        split_lock_keys.append(resume_lock_key(build_resume_paths(root, f"{stem}_audio", split_a_key)[0]))
+                    with acquire_path_locks(root, split_lock_keys):
+                        try:
+                            v_part, _, _, v_exp, v_rec, _ = _download_routes_to_staged_part(
+                                client, urls, root, f"{stem}_video_tmp_{mux_nonce}", meta,
+                                explicit_filename=None, max_bytes=max_media_bytes,
+                                connections=connections, resume=resume,
+                                resume_key=split_v_key,
+                                resume_stem=f"{stem}_video",
+                                keep_completed_record=bool(resume),
+                                known_size_bytes=known_size,
+                                min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                            )
+                            if v_exp:
+                                return [], True, []
+                            a_part, _, _, a_exp, a_rec, _ = _download_routes_to_staged_part(
+                                client, a_urls, root, f"{stem}_audio_tmp_{mux_nonce}", companion_audio.get("metadata"),
+                                explicit_filename=None, max_bytes=max_media_bytes,
+                                connections=connections, resume=resume,
+                                resume_key=split_a_key,
+                                resume_stem=f"{stem}_audio",
+                                keep_completed_record=bool(resume),
+                                known_size_bytes=a_known_size,
+                                min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                            )
+                            if a_exp:
+                                return [], True, []
+                            raw_out_ext = str(meta.get("extension") or meta.get("container") or "mp4").strip().lower().lstrip(".")
+                            out_ext = raw_out_ext if raw_out_ext in _SAFE_MUX_FORMATS else "mp4"
+                            final_path = (
+                                _validate_explicit_filename(root, explicit_filename)
+                                if explicit_filename is not None
+                                else resolve_jailed_path(root, f"{stem}.{out_ext}", allow_subdirs=False)
+                            )
+                            mux_container = (
+                                final_path.suffix.lower().lstrip(".")
+                                if final_path.suffix.lower().lstrip(".") in _SAFE_MUX_FORMATS
+                                else out_ext
+                            )
+                            nbytes = _mux_with_ffmpeg(
+                                v_part, a_part, final_path, root, mux_container,
+                                subprocess_runner, overwrite=overwrite,
+                            )
+                            mux_succeeded = True
+                            entry: dict[str, Any] = {
+                                "role": "muxed",
+                                "file": final_path.name,
+                                "bytes": nbytes,
+                                "companion_audio_id": companion_audio.get("id"),
+                                "audio_included": True,
+                            }
+                            return [entry], False, warnings
+                        finally:
+                            if mux_succeeded or not (resume and (v_rec is not None or bool(resume_key_prefix))):
+                                _unlink_if_regular(v_part)
+                                _unlink_if_regular(v_rec)
+                            if mux_succeeded or not (resume and (a_rec is not None or bool(resume_key_prefix))):
+                                _unlink_if_regular(a_part)
+                                _unlink_if_regular(a_rec)
             warnings.append(
                 "Selected variant is video-only (has_audio=false) and no compatible companion audio track was available; saved silent video."
             )
@@ -1095,46 +1126,52 @@ def _download_variant_files(
         # Two-phase commit: download all pair resources into hidden temp files first,
         # precheck all destination paths for no-clobber safety, then publish together.
         staged: list[tuple[str, Path, Path, int, Path | None]] = []
-        try:
-            for role, urls, res_meta in pair_resources:
-                part_path, final_path, nbytes, expired, rec_path, _tstats = _download_routes_to_staged_part(
-                    client, urls, root, f"{pair_stem}_{role}", res_meta,
-                    explicit_filename=None, max_bytes=max_media_bytes,
-                    connections=connections, resume=resume,
-                    resume_key=(f"{resume_key_prefix}:pair:{role}" if resume_key_prefix else None),
-                    keep_completed_record=bool(resume),
-                    min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
-                )
-                if expired:
-                    return [], True, []
-                staged.append((role, part_path, final_path, nbytes, rec_path))
-
-            seen_targets: set[str] = set()
-            for _role, _part_path, final_path, _nbytes, _rec_path in staged:
-                if final_path.name in seen_targets:
-                    raise DownloadError(f"Duplicate pair output filename: {final_path.name}")
-                seen_targets.add(final_path.name)
-                if not overwrite and (final_path.exists() or final_path.is_symlink()):
-                    _raise_no_clobber(final_path.name)
-
-            saved: list[dict[str, Any]] = []
-            committed: list[tuple[Path, tuple[int, int]]] = []
+        pair_lock_keys: list[str] = []
+        if resume and resume_key_prefix:
+            for role, _urls, _res_meta in pair_resources:
+                det_part, _ = build_resume_paths(root, f"{pair_stem}_{role}", f"{resume_key_prefix}:pair:{role}")
+                pair_lock_keys.append(resume_lock_key(det_part))
+        with acquire_path_locks(root, pair_lock_keys):
             try:
-                for role, part_path, final_path, nbytes, rec_path in staged:
-                    file_id = _commit_atomic_file(part_path, final_path, overwrite=overwrite)
-                    _unlink_if_regular(rec_path)
-                    committed.append((final_path, file_id))
-                    saved.append({"role": role, "file": final_path.name, "bytes": nbytes})
-            except Exception:
-                if not overwrite:
-                    for path, file_id in committed:
-                        _unlink_if_same_file(path, file_id)
-                raise
-            return saved, False, warnings
-        finally:
-            if not resume:
-                for _role, part_path, _final_path, _nbytes, _rec_path in staged:
-                    _unlink_if_regular(part_path)
+                for role, urls, res_meta in pair_resources:
+                    part_path, final_path, nbytes, expired, rec_path, _tstats = _download_routes_to_staged_part(
+                        client, urls, root, f"{pair_stem}_{role}", res_meta,
+                        explicit_filename=None, max_bytes=max_media_bytes,
+                        connections=connections, resume=resume,
+                        resume_key=(f"{resume_key_prefix}:pair:{role}" if resume_key_prefix else None),
+                        keep_completed_record=bool(resume),
+                        min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                    )
+                    if expired:
+                        return [], True, []
+                    staged.append((role, part_path, final_path, nbytes, rec_path))
+
+                seen_targets: set[str] = set()
+                for _role, _part_path, final_path, _nbytes, _rec_path in staged:
+                    if final_path.name in seen_targets:
+                        raise DownloadError(f"Duplicate pair output filename: {final_path.name}")
+                    seen_targets.add(final_path.name)
+                    if not overwrite and (final_path.exists() or final_path.is_symlink()):
+                        _raise_no_clobber(final_path.name)
+
+                saved: list[dict[str, Any]] = []
+                committed: list[tuple[Path, tuple[int, int]]] = []
+                try:
+                    for role, part_path, final_path, nbytes, rec_path in staged:
+                        file_id = _commit_atomic_file(part_path, final_path, overwrite=overwrite)
+                        _unlink_if_regular(rec_path)
+                        committed.append((final_path, file_id))
+                        saved.append({"role": role, "file": final_path.name, "bytes": nbytes})
+                except Exception:
+                    if not overwrite:
+                        for path, file_id in committed:
+                            _unlink_if_same_file(path, file_id)
+                    raise
+                return saved, False, warnings
+            finally:
+                if not resume:
+                    for _role, part_path, _final_path, _nbytes, _rec_path in staged:
+                        _unlink_if_regular(part_path)
     if kind == "mux":
         if not allow_ffmpeg:
             raise DownloadError(
@@ -1163,58 +1200,66 @@ def _download_variant_files(
         a_rec_mux: Path | None = None
         mux_done = False
         mux_nonce = secrets.token_hex(4)
-        try:
-            v_part_mux, _, _, v_exp, v_rec_mux, _ = _download_routes_to_staged_part(
-                client, v_urls, root, f"{stem}_video_tmp_{mux_nonce}", v_res.get("metadata"),
-                explicit_filename=None, max_bytes=max_media_bytes,
-                connections=connections, resume=resume,
-                resume_key=(f"{resume_key_prefix}:mux:video" if resume_key_prefix else None),
-                resume_stem=f"{stem}_video",
-                keep_completed_record=bool(resume),
-                known_size_bytes=v_known_size,
-                min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
-            )
-            if v_exp:
-                return [], True, []
-            a_part_mux, _, _, a_exp, a_rec_mux, _ = _download_routes_to_staged_part(
-                client, a_urls, root, f"{stem}_audio_tmp_{mux_nonce}", a_res.get("metadata"),
-                explicit_filename=None, max_bytes=max_media_bytes,
-                connections=connections, resume=resume,
-                resume_key=(f"{resume_key_prefix}:mux:audio" if resume_key_prefix else None),
-                resume_stem=f"{stem}_audio",
-                keep_completed_record=bool(resume),
-                known_size_bytes=a_known_size,
-                min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
-            )
-            if a_exp:
-                return [], True, []
-            out_meta = delivery.get("output") if isinstance(delivery.get("output"), dict) else {}
-            raw_out_ext = str(out_meta.get("extension") or "mp4").strip().lower().lstrip(".")
-            out_ext = raw_out_ext if raw_out_ext in _SAFE_MUX_FORMATS else "mp4"
-            final_path = (
-                _validate_explicit_filename(root, explicit_filename)
-                if explicit_filename is not None
-                else resolve_jailed_path(root, f"{stem}.{out_ext}", allow_subdirs=False)
-            )
-            explicit_mux_ext = final_path.suffix.lower().lstrip(".")
-            mux_container = (
-                explicit_mux_ext
-                if explicit_mux_ext in _SAFE_MUX_FORMATS
-                else str(out_meta.get("container") or out_ext).lower()
-            )
-            nbytes = _mux_with_ffmpeg(
-                v_part_mux, a_part_mux, final_path, root, mux_container,
-                subprocess_runner, overwrite=overwrite,
-            )
-            mux_done = True
-            return [{"role": "muxed", "file": final_path.name, "bytes": nbytes}], False, warnings
-        finally:
-            if mux_done or not (resume and (v_rec_mux is not None or bool(resume_key_prefix))):
-                _unlink_if_regular(v_part_mux)
-                _unlink_if_regular(v_rec_mux)
-            if mux_done or not (resume and (a_rec_mux is not None or bool(resume_key_prefix))):
-                _unlink_if_regular(a_part_mux)
-                _unlink_if_regular(a_rec_mux)
+        mux_v_key = f"{resume_key_prefix}:mux:video" if (resume and resume_key_prefix) else None
+        mux_a_key = f"{resume_key_prefix}:mux:audio" if (resume and resume_key_prefix) else None
+        mux_lock_keys: list[str] = []
+        if mux_v_key:
+            mux_lock_keys.append(resume_lock_key(build_resume_paths(root, f"{stem}_video", mux_v_key)[0]))
+        if mux_a_key:
+            mux_lock_keys.append(resume_lock_key(build_resume_paths(root, f"{stem}_audio", mux_a_key)[0]))
+        with acquire_path_locks(root, mux_lock_keys):
+            try:
+                v_part_mux, _, _, v_exp, v_rec_mux, _ = _download_routes_to_staged_part(
+                    client, v_urls, root, f"{stem}_video_tmp_{mux_nonce}", v_res.get("metadata"),
+                    explicit_filename=None, max_bytes=max_media_bytes,
+                    connections=connections, resume=resume,
+                    resume_key=mux_v_key,
+                    resume_stem=f"{stem}_video",
+                    keep_completed_record=bool(resume),
+                    known_size_bytes=v_known_size,
+                    min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                )
+                if v_exp:
+                    return [], True, []
+                a_part_mux, _, _, a_exp, a_rec_mux, _ = _download_routes_to_staged_part(
+                    client, a_urls, root, f"{stem}_audio_tmp_{mux_nonce}", a_res.get("metadata"),
+                    explicit_filename=None, max_bytes=max_media_bytes,
+                    connections=connections, resume=resume,
+                    resume_key=mux_a_key,
+                    resume_stem=f"{stem}_audio",
+                    keep_completed_record=bool(resume),
+                    known_size_bytes=a_known_size,
+                    min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                )
+                if a_exp:
+                    return [], True, []
+                out_meta = delivery.get("output") if isinstance(delivery.get("output"), dict) else {}
+                raw_out_ext = str(out_meta.get("extension") or "mp4").strip().lower().lstrip(".")
+                out_ext = raw_out_ext if raw_out_ext in _SAFE_MUX_FORMATS else "mp4"
+                final_path = (
+                    _validate_explicit_filename(root, explicit_filename)
+                    if explicit_filename is not None
+                    else resolve_jailed_path(root, f"{stem}.{out_ext}", allow_subdirs=False)
+                )
+                explicit_mux_ext = final_path.suffix.lower().lstrip(".")
+                mux_container = (
+                    explicit_mux_ext
+                    if explicit_mux_ext in _SAFE_MUX_FORMATS
+                    else str(out_meta.get("container") or out_ext).lower()
+                )
+                nbytes = _mux_with_ffmpeg(
+                    v_part_mux, a_part_mux, final_path, root, mux_container,
+                    subprocess_runner, overwrite=overwrite,
+                )
+                mux_done = True
+                return [{"role": "muxed", "file": final_path.name, "bytes": nbytes}], False, warnings
+            finally:
+                if mux_done or not (resume and (v_rec_mux is not None or bool(resume_key_prefix))):
+                    _unlink_if_regular(v_part_mux)
+                    _unlink_if_regular(v_rec_mux)
+                if mux_done or not (resume and (a_rec_mux is not None or bool(resume_key_prefix))):
+                    _unlink_if_regular(a_part_mux)
+                    _unlink_if_regular(a_rec_mux)
     if kind == "hls":
         urls = _collect_direct_urls(delivery.get("sources") or [], preferred_source_id)
         if not urls:
