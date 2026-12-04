@@ -293,7 +293,7 @@ export function createSpecRefresher(deps: SpecRefresherDeps): SpecRefresher {
       base: OffscreenDownloadSpec,
     ): Omit<
       OffscreenDownloadSpec,
-      "segments" | "youtubeMux" | "dashMux" | "zipEntries" | "sizeBytes"
+      "segments" | "youtubeMux" | "dashMux" | "zipEntries" | "sizeBytes" | "hlsOptions"
     > => {
       const {
         segments: _s,
@@ -301,6 +301,7 @@ export function createSpecRefresher(deps: SpecRefresherDeps): SpecRefresher {
         dashMux: _d,
         zipEntries: _z,
         sizeBytes: _sz,
+        hlsOptions: _hls,
         ...rest
       } = base;
       return rest;
@@ -848,11 +849,44 @@ export function createSpecRefresher(deps: SpecRefresherDeps): SpecRefresher {
               freshSel.audio_representation_id.trim()
                 ? freshSel.audio_representation_id.trim()
                 : undefined;
+            const freshMeta = targetVariant.metadata;
+            const freshHeight =
+              typeof freshMeta?.height === "number" &&
+              Number.isFinite(freshMeta.height) &&
+              freshMeta.height > 0
+                ? freshMeta.height
+                : undefined;
+            const freshBitrate =
+              typeof (freshMeta?.bitrate_bps ?? freshMeta?.video_bitrate_bps) ===
+                "number" &&
+              Number.isFinite(
+                freshMeta?.bitrate_bps ?? freshMeta?.video_bitrate_bps,
+              ) &&
+              (freshMeta?.bitrate_bps ?? freshMeta?.video_bitrate_bps ?? 0) > 0
+                ? (freshMeta?.bitrate_bps ?? freshMeta?.video_bitrate_bps)
+                : undefined;
+            // Strip stale upstream representation IDs and mode on refresh:
+            // `delivery.selection` IDs are best-effort preference hints (falling
+            // back to preferredHeight/preferredBitrate when demuxer track IDs differ)
+            // and must NEVER linger from an older manifest if the refreshed variant
+            // omits or changes them.
+            const {
+              videoRepresentationId: _staleVideoRepId,
+              audioRepresentationId: _staleAudioRepId,
+              mode: _staleMode,
+              ...preservedHlsPrefs
+            } = originalSpec.hlsOptions ?? {};
             const hlsOptions =
               targetVariant.delivery.scope === "adaptive"
                 ? {
-                    ...(originalSpec.hlsOptions ?? {}),
+                    ...preservedHlsPrefs,
                     mode: "adaptive" as const,
+                    ...(freshHeight !== undefined
+                      ? { preferredHeight: freshHeight }
+                      : {}),
+                    ...(freshBitrate !== undefined
+                      ? { preferredBitrate: freshBitrate }
+                      : {}),
                     ...(freshVideoRepId
                       ? { videoRepresentationId: freshVideoRepId }
                       : {}),
@@ -860,7 +894,7 @@ export function createSpecRefresher(deps: SpecRefresherDeps): SpecRefresher {
                       ? { audioRepresentationId: freshAudioRepId }
                       : {}),
                   }
-                : originalSpec.hlsOptions;
+                : undefined;
             return {
               ...basePreserved,
               kind: "hls",

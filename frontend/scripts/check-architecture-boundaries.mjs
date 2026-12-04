@@ -351,7 +351,12 @@ function checkExtensionImportDirections(
     }
   }
 
-  // 4e. Zero circular static imports across all src/extension/**/*.{ts,js}
+  // 4e. Zero circular static imports across src/extension/**/*.{ts,js}.
+  // Explicit scope boundary: inspects relative static ESM `import`/`export ... from`
+  // edges between `.ts`/`.js` files rooted under `src/extension/` (resolved via
+  // extension-stripped relative paths). Does not parse `.vue` SFC `<script>` blocks,
+  // path aliases, dynamic `import()`, or indirect cycles that leave `src/extension/`
+  // (e.g. through `src/core/`) and re-enter it.
   const extensionDir = path.join(targetSrcRoot, "extension");
   const extFiles = walkFiles(extensionDir, [".ts", ".js"]);
   const nodeMap = new Map();

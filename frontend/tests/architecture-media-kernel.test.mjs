@@ -1991,6 +1991,171 @@ test("PR 2 Architecture Health: zero-cycle src/extension DFS gate, host-purity o
   assert.equal(refreshedHls.hlsOptions?.videoRepresentationId, "vid-720-avc-v2");
   assert.equal(refreshedHls.hlsOptions?.audioRepresentationId, "aud-aac-en-v2");
 
+  // 3b) Refresh MUST clear stale videoRepresentationId/audioRepresentationId when the
+  // refreshed variant omits selection (or drops audio_representation_id), and strip
+  // hlsOptions.mode="adaptive" if the refreshed variant downgrades to scope="single".
+  const refresherWithoutSel = specRefresherMod.createSpecRefresher({
+    parseSupportedUrlInternal: async () => ({
+      ...adaptiveHlsMedia,
+      items: [
+        {
+          ...adaptiveHlsMedia.items[0],
+          variants: [
+            {
+              ...adaptiveHlsMedia.items[0].variants[0],
+              metadata: {
+                ...adaptiveHlsMedia.items[0].variants[0].metadata,
+                height: 1080,
+                bitrate_bps: 3_200_000,
+              },
+              delivery: {
+                kind: "hls",
+                scope: "adaptive",
+                sources: [
+                  { id: "s1", url: "https://video.twimg.com/ext_tw_video/1/pu/pl/fresh.m3u8" },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    }),
+    resolveLazyItemInternal: async () => {
+      throw new Error("unexpected resolve");
+    },
+    nowFn: () => Date.now(),
+  });
+  const refreshedCleared = await refresherWithoutSel.refreshSpecFromContext(builtSingle.spec, {
+    apiBaseUrl: PROD_API_ORIGIN,
+    bearerToken: "",
+    qualityPreference: "best",
+    batchSaveMode: "subfolder",
+    subfolderPrefix: "",
+    autoFollowTab: true,
+    useSaveFilePicker: false,
+    theme: "system",
+    locale: "zh-CN",
+  });
+  assert.equal(refreshedCleared.hlsOptions?.mode, "adaptive");
+  assert.equal(refreshedCleared.hlsOptions?.videoRepresentationId, undefined);
+  assert.equal(refreshedCleared.hlsOptions?.audioRepresentationId, undefined);
+  assert.equal(refreshedCleared.hlsOptions?.preferredHeight, 1080);
+  assert.equal(refreshedCleared.hlsOptions?.preferredBitrate, 3_200_000);
+
+  const refresherSingleScope = specRefresherMod.createSpecRefresher({
+    parseSupportedUrlInternal: async () => ({
+      ...adaptiveHlsMedia,
+      items: [
+        {
+          ...adaptiveHlsMedia.items[0],
+          variants: [
+            {
+              ...adaptiveHlsMedia.items[0].variants[0],
+              delivery: {
+                kind: "hls",
+                scope: "single",
+                sources: [
+                  { id: "s1", url: "https://video.twimg.com/ext_tw_video/1/pu/pl/single.m3u8" },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    }),
+    resolveLazyItemInternal: async () => {
+      throw new Error("unexpected resolve");
+    },
+    nowFn: () => Date.now(),
+  });
+  const refreshedSingle = await refresherSingleScope.refreshSpecFromContext(builtSingle.spec, {
+    apiBaseUrl: PROD_API_ORIGIN,
+    bearerToken: "",
+    qualityPreference: "best",
+    batchSaveMode: "subfolder",
+    subfolderPrefix: "",
+    autoFollowTab: true,
+    useSaveFilePicker: false,
+    theme: "system",
+    locale: "zh-CN",
+  });
+  assert.equal(refreshedSingle.kind, "hls");
+  assert.equal(refreshedSingle.hlsOptions, undefined);
+
+  // 3c) Explicit contract verification of best-effort representation preference semantics
+  // in selectAdaptiveHlsTracks:
+  // - Exact demuxer track.id match wins when present (e.g. "2")
+  // - Upstream extractor IDs (e.g. X's "hls-1080" / "hls-audio-128000-Audio") that do not
+  //   equal Mediabunny's sequential numeric track.id ("1", "2") deterministically fall back
+  //   to preferredHeight/preferredBitrate + audio disposition/bitrate instead of breaking X HLS.
+  const hlsMuxMod = await import("../src/extension/hlsMuxDownload.ts");
+  const mockAudioLow = {
+    id: 10,
+    getCodec: async () => "aac",
+    getBitrate: async () => 64_000,
+    getDisposition: async () => ({ default: false }),
+  };
+  const mockAudioMain = {
+    id: 11,
+    getCodec: async () => "aac",
+    getBitrate: async () => 128_000,
+    getDisposition: async () => ({ default: true }),
+  };
+  const mockVideo720 = {
+    id: 1,
+    getCodec: async () => "avc",
+    getDisplayWidth: async () => 1280,
+    getDisplayHeight: async () => 720,
+    getBitrate: async () => 1_500_000,
+    getPairableAudioTracks: async () => [mockAudioLow, mockAudioMain],
+  };
+  const mockVideo1080 = {
+    id: 2,
+    getCodec: async () => "avc",
+    getDisplayWidth: async () => 1920,
+    getDisplayHeight: async () => 1080,
+    getBitrate: async () => 3_500_000,
+    getPairableAudioTracks: async () => [mockAudioLow, mockAudioMain],
+  };
+  const exactTrackMatch = await hlsMuxMod.selectAdaptiveHlsTracks({
+    videoTracks: [mockVideo720, mockVideo1080],
+    audioTracks: [mockAudioLow, mockAudioMain],
+    supportedVideoCodecs: new Set(["avc"]),
+    supportedAudioCodecs: new Set(["aac"]),
+    hlsOptions: {
+      mode: "adaptive",
+      videoRepresentationId: "1",
+      audioRepresentationId: "10",
+      preferredHeight: 1080,
+    },
+  });
+  assert.equal(exactTrackMatch.videoTrack?.id, 1);
+  assert.equal(exactTrackMatch.audioTrack?.id, 10);
+
+  const upstreamHintFallback = await hlsMuxMod.selectAdaptiveHlsTracks({
+    videoTracks: [mockVideo720, mockVideo1080],
+    audioTracks: [mockAudioLow, mockAudioMain],
+    supportedVideoCodecs: new Set(["avc"]),
+    supportedAudioCodecs: new Set(["aac"]),
+    hlsOptions: {
+      mode: "adaptive",
+      videoRepresentationId: "hls-720-upstream",
+      audioRepresentationId: "hls-audio-128000-Audio",
+      preferredHeight: 720,
+      preferredBitrate: 1_500_000,
+    },
+  });
+  assert.equal(
+    upstreamHintFallback.videoTrack?.id,
+    1,
+    "Unmatched upstream extractor representation ID must deterministically fall back to preferredHeight/preferredBitrate (720p)",
+  );
+  assert.equal(
+    upstreamHintFallback.audioTrack?.id,
+    11,
+    "Unmatched upstream audio representation ID must deterministically fall back to default/highest-bitrate pairable audio",
+  );
+
   // 4) Drift 2: mux-audio- scoping honors isAttachmentScopedToItem in both uiTargetHelpers & planning/variantSelection
   assert.equal(
     uiTargetHelpers.isAttachmentApplicableToItem({ id: "mux-audio-p1" }, { id: "item-p1" }),
