@@ -37,10 +37,11 @@ const (
 	// prior entries. Note: direct-access CDN URLs are fetched by the user's client,
 	// so this check is a validation-time anti-poisoning gate rather than a
 	// client-side IP pin (see layered URL/host/CID/object-path checks).
-	defaultValidatorDNSCacheTTL      = 30 * time.Second
-	maxValidatorDNSCacheEntries      = 512
-	defaultValidatorHostLookupLimit  = 1500 * time.Millisecond
-	bilibiliValidatorHostLookupLimit = 1000 * time.Millisecond
+	defaultValidatorDNSCacheTTL           = 30 * time.Second
+	maxValidatorDNSCacheEntries           = 512
+	defaultValidatorHostLookupLimit       = 1500 * time.Millisecond
+	bilibiliValidatorHostLookupLimit      = 1000 * time.Millisecond
+	defaultValidatorBackupHostLookupLimit = 450 * time.Millisecond
 	// validatorPostReceiptBudget strictly exceeds defaultValidatorHostLookupLimit
 	// so a single slow Douyin mirror times out cleanly under its per-host limit
 	// without aborting fast mirrors or 4K candidates on a late receipt, while
@@ -234,6 +235,7 @@ type responseValidator struct {
 	dnsInflight                    *dnsSingleflight
 	hostLookupLimit                time.Duration
 	bilibiliHostLookupLimit        time.Duration
+	backupHostLookupLimit          time.Duration
 	postReceiptBudgetLimit         time.Duration
 	bilibiliPostReceiptBudgetLimit time.Duration
 }
@@ -262,6 +264,17 @@ func (c *responseValidator) bilibiliPerHostLookupLimit() time.Duration {
 		return c.hostLookupLimit
 	}
 	return bilibiliValidatorHostLookupLimit
+}
+
+func (c *responseValidator) backupPerHostLookupLimit(primaryLimit time.Duration) time.Duration {
+	limit := defaultValidatorBackupHostLookupLimit
+	if c != nil && c.backupHostLookupLimit > 0 {
+		limit = c.backupHostLookupLimit
+	}
+	if primaryLimit > 0 && limit > primaryLimit {
+		return primaryLimit
+	}
+	return limit
 }
 
 func (c *responseValidator) postReceiptBudget() time.Duration {
@@ -826,16 +839,27 @@ func (c *responseValidator) validateWorkResponseWithTelemetry(ctx context.Contex
 			return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, err
 		}
 	}
+	primaryLimit := c.perHostLookupLimit()
+	backupLimit := c.backupPerHostLookupLimit(primaryLimit)
 	hostSeen := map[string]bool{}
+	hostLimits := map[string]time.Duration{}
 	var hosts []string
-	addHost := func(h string) {
-		if h != "" && !hostSeen[h] {
+	addHost := func(h string, primary bool) {
+		if h == "" {
+			return
+		}
+		if !hostSeen[h] {
 			hostSeen[h] = true
 			hosts = append(hosts, h)
 		}
+		if primary {
+			hostLimits[h] = primaryLimit
+		} else if _, exists := hostLimits[h]; !exists {
+			hostLimits[h] = backupLimit
+		}
 	}
 	for _, cand := range prepCandidates {
-		addHost(cand.route)
+		addHost(cand.route, true)
 	}
 
 	var prepRenditions []preparedRenditionGroup
@@ -863,7 +887,7 @@ func (c *responseValidator) validateWorkResponseWithTelemetry(ctx context.Contex
 			}
 			host := strings.ToLower(u.Hostname())
 			seen[normalized] = true
-			addHost(host)
+			addHost(host, len(items) == 0)
 			items = append(items, preparedRenditionURL{
 				normalized: normalized,
 				host:       host,
@@ -875,12 +899,13 @@ func (c *responseValidator) validateWorkResponseWithTelemetry(ctx context.Contex
 		}
 	}
 
-	// Phase 2: Bounded concurrent DNS check with per-host timeout isolation and short TTL cache.
+	// Phase 2: Bounded concurrent DNS check with primary-vs-backup per-host timeout isolation
+	// and strict 30s public-IP cache (secondary-only backup mirrors drop fast without stalling).
 	var dnsOK map[string]bool
 	var dnsMeta dnsCheckTelemetry
 	if len(hosts) > 0 {
 		var err error
-		dnsOK, dnsMeta, err = c.checkPublicHostsWithTelemetry(ctx, hosts)
+		dnsOK, dnsMeta, err = c.checkPublicHostsWithHostLimitsAndTelemetry(ctx, hosts, hostLimits, primaryLimit)
 		if err != nil {
 			reason := fallbackReasonValidationFailed
 			if dnsMeta.timedOut || errors.Is(err, context.DeadlineExceeded) {
@@ -1061,37 +1086,49 @@ func (c *responseValidator) validateBilibiliResponseWithTelemetry(ctx context.Co
 		return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, err
 	}
 
+	primaryLimit := c.bilibiliPerHostLookupLimit()
+	backupLimit := c.backupPerHostLookupLimit(primaryLimit)
 	hostSeen := map[string]bool{}
+	hostLimits := map[string]time.Duration{}
 	var hosts []string
-	addHost := func(h string) {
-		if h != "" && !hostSeen[h] {
+	addHost := func(h string, primary bool) {
+		if h == "" {
+			return
+		}
+		if !hostSeen[h] {
 			hostSeen[h] = true
 			hosts = append(hosts, h)
+		}
+		if primary {
+			hostLimits[h] = primaryLimit
+		} else if _, exists := hostLimits[h]; !exists {
+			hostLimits[h] = backupLimit
 		}
 	}
 	if durlSyntacticallyOK {
 		for _, piece := range prepDURL {
-			for _, u := range piece {
-				addHost(u.host)
+			for idx, u := range piece {
+				addHost(u.host, idx == 0)
 			}
 		}
 	}
 	for _, tr := range prepVideo {
-		for _, u := range tr.urls {
-			addHost(u.host)
+		for idx, u := range tr.urls {
+			addHost(u.host, idx == 0)
 		}
 	}
 	for _, tr := range prepAudio {
-		for _, u := range tr.urls {
-			addHost(u.host)
+		for idx, u := range tr.urls {
+			addHost(u.host, idx == 0)
 		}
 	}
 	if len(hosts) == 0 {
 		return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, errUnavailable
 	}
 
-	// Phase 2: Bounded concurrent DNS check with Bilibili per-host timeout isolation and short TTL cache.
-	dnsOK, dnsMeta, err := c.checkPublicHostsWithLimitAndTelemetry(ctx, hosts, c.bilibiliPerHostLookupLimit())
+	// Phase 2: Bounded concurrent DNS check with Bilibili primary-vs-backup per-host timeout
+	// isolation and strict 30s public-IP cache.
+	dnsOK, dnsMeta, err := c.checkPublicHostsWithHostLimitsAndTelemetry(ctx, hosts, hostLimits, primaryLimit)
 	if err != nil {
 		reason := fallbackReasonValidationFailed
 		if dnsMeta.timedOut || errors.Is(err, context.DeadlineExceeded) {
@@ -1277,7 +1314,8 @@ func (c *responseValidator) lookupHostShared(
 		f.waiters++
 		sf.mu.Unlock()
 	} else {
-		flightCtx, flightCancel := context.WithTimeout(context.Background(), hostLimit)
+		flightBudget := max(hostLimit, c.perHostLookupLimit())
+		flightCtx, flightCancel := context.WithTimeout(context.Background(), flightBudget)
 		f = &dnsFlight{
 			done:    make(chan struct{}),
 			cancel:  flightCancel,
@@ -1337,9 +1375,24 @@ func (c *responseValidator) lookupHostShared(
 		}()
 	}
 
+	// Enforce this caller's per-host deadline independently so a tighter backup-mirror
+	// caller drops cleanly on timeout without aborting a concurrent primary caller, while
+	// still canceling the flight immediately if no waiters remain.
+	waitTimer := time.NewTimer(hostLimit)
+	defer waitTimer.Stop()
+
 	select {
 	case <-f.done:
 		return append([]netip.Addr(nil), f.ips...), f.err, f.timedOut
+	case <-waitTimer.C:
+		sf.mu.Lock()
+		f.waiters--
+		if f.waiters <= 0 && sf.flights[host] == f {
+			delete(sf.flights, host)
+			f.cancel()
+		}
+		sf.mu.Unlock()
+		return nil, context.DeadlineExceeded, true
 	case <-ctx.Done():
 		sf.mu.Lock()
 		f.waiters--
@@ -1357,6 +1410,10 @@ func (c *responseValidator) checkPublicHostsWithTelemetry(ctx context.Context, h
 }
 
 func (c *responseValidator) checkPublicHostsWithLimitAndTelemetry(ctx context.Context, hosts []string, hostLimit time.Duration) (map[string]bool, dnsCheckTelemetry, error) {
+	return c.checkPublicHostsWithHostLimitsAndTelemetry(ctx, hosts, nil, hostLimit)
+}
+
+func (c *responseValidator) checkPublicHostsWithHostLimitsAndTelemetry(ctx context.Context, hosts []string, hostLimits map[string]time.Duration, defaultHostLimit time.Duration) (map[string]bool, dnsCheckTelemetry, error) {
 	var meta dnsCheckTelemetry
 	if err := ctx.Err(); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -1430,7 +1487,11 @@ func (c *responseValidator) checkPublicHostsWithLimitAndTelemetry(ctx context.Co
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			ips, err, hostTimedOut := c.lookupHostShared(ctx, lookupFn, h, hostLimit)
+			limit := defaultHostLimit
+			if custom := hostLimits[h]; custom > 0 {
+				limit = custom
+			}
+			ips, err, hostTimedOut := c.lookupHostShared(ctx, lookupFn, h, limit)
 
 			if ctx.Err() != nil {
 				if hostTimedOut || errors.Is(ctx.Err(), context.DeadlineExceeded) {

@@ -1833,3 +1833,116 @@ func TestInstagrAmShortlinkRewriteAndRejectionBoundaries(t *testing.T) {
 		t.Fatalf("rejected instagr.am inputs triggered outbound work: extract=%d fetch=%d", extractCalls.Load(), fetchCalls.Load())
 	}
 }
+
+func TestParseInstagramLocalBusyFallsBackToAlreadyLaunchedNative(t *testing.T) {
+	const now int64 = 1762300800
+
+	busyErr := &ytengine.Error{
+		Code:       ytengine.CodeRateLimited,
+		Message:    "解析队列繁忙，请稍后重试",
+		Retryable:  true,
+		LocalBusy:  true,
+		RetryAfter: 5,
+	}
+
+	embedPhotoHTML := `<!doctype html><html><body><img class="EmbeddedMediaImage" src="https://scontent-nrt1-1.cdninstagram.com/v/t51.29350-15/native_busy_fallback.jpg" width="1080" height="1350" /><a class="UsernameText">doki_creator</a></body></html>`
+
+	t.Run("post_local_busy_rescued_by_parallel_native_fetch", func(t *testing.T) {
+		var nativeCalls atomic.Int32
+		p := NewWithFetcher(
+			&stubExtractor{
+				enabled: true,
+				extract: func(ctx context.Context, rawURL string) (*ytengine.Info, error) {
+					return nil, busyErr
+				},
+			},
+			nil,
+			fakeFetcher{
+				fn: func(_ context.Context, req fetch.Request) (fetch.Response, error) {
+					nativeCalls.Add(1)
+					if strings.Contains(req.URL, "/embed/captioned/") {
+						return fetch.Response{StatusCode: 200, URL: req.URL, Body: []byte(embedPhotoHTML)}, nil
+					}
+					return fetch.Response{StatusCode: 404, URL: req.URL}, nil
+				},
+			},
+		)
+		env, err := p.Parse(context.Background(), "https://www.instagram.com/p/BusyRescue1/", now)
+		if err != nil {
+			t.Fatalf("Parse returned Go error: %v", err)
+		}
+		pub := unified.PublicView(env, false, now)
+		if unified.Str(pub["code"]) != "OK" {
+			t.Fatalf("expected /p/ LocalBusy to succeed via already-launched nativeCh, got %+v", pub)
+		}
+		if err := unified.ValidateEnvelopeAt(pub, now); err != nil {
+			t.Fatalf("ValidateEnvelopeAt failed: %v", err)
+		}
+		if nativeCalls.Load() < 1 {
+			t.Fatalf("expected nativeCh to complete, got %d calls", nativeCalls.Load())
+		}
+	})
+
+	t.Run("post_local_busy_with_native_login_required_preserves_retryable_busy", func(t *testing.T) {
+		p := NewWithFetcher(
+			&stubExtractor{
+				enabled: true,
+				extract: func(ctx context.Context, rawURL string) (*ytengine.Info, error) {
+					return nil, busyErr
+				},
+			},
+			nil,
+			fakeFetcher{
+				fn: func(_ context.Context, req fetch.Request) (fetch.Response, error) {
+					// Simulate anonymous login wall across native tiers
+					return fetch.Response{
+						StatusCode: 200,
+						URL:        "https://www.instagram.com/accounts/login/",
+						Body:       []byte(`{"require_login":true}`),
+					}, nil
+				},
+			},
+		)
+		env, err := p.Parse(context.Background(), "https://www.instagram.com/p/BusyLogin2/", now)
+		if err != nil {
+			t.Fatalf("Parse returned Go error: %v", err)
+		}
+		errObj := unified.Map(env["error"])
+		if unified.Str(env["code"]) != "RATE_LIMITED" || errObj["retryable"] != true {
+			t.Fatalf("LocalBusy + native login wall must preserve retryable RATE_LIMITED (not non-retryable UPSTREAM_BLOCKED), got %+v", env)
+		}
+		if ra, ok := unified.PHPInt(errObj["retry_after_seconds"]); !ok || ra != 5 {
+			t.Fatalf("expected retry_after_seconds=5, got %+v", errObj)
+		}
+	})
+
+	t.Run("reel_local_busy_returns_immediately_without_native_fetch", func(t *testing.T) {
+		var nativeCalls atomic.Int32
+		p := NewWithFetcher(
+			&stubExtractor{
+				enabled: true,
+				extract: func(ctx context.Context, rawURL string) (*ytengine.Info, error) {
+					return nil, busyErr
+				},
+			},
+			nil,
+			fakeFetcher{
+				fn: func(_ context.Context, req fetch.Request) (fetch.Response, error) {
+					nativeCalls.Add(1)
+					return fetch.Response{StatusCode: 200, URL: req.URL, Body: []byte(embedPhotoHTML)}, nil
+				},
+			},
+		)
+		env, err := p.Parse(context.Background(), "https://www.instagram.com/reel/BusyReel3/", now)
+		if err != nil {
+			t.Fatalf("Parse returned Go error: %v", err)
+		}
+		errObj := unified.Map(env["error"])
+		if unified.Str(env["code"]) != "RATE_LIMITED" || errObj["retryable"] != true {
+			t.Fatalf("expected Reel LocalBusy to return retryable RATE_LIMITED, got %+v", env)
+		}
+		if nativeCalls.Load() != 0 {
+			t.Fatalf("expected 0 native fetches on Reel LocalBusy, got %d", nativeCalls.Load())
+		}
+	})
+}

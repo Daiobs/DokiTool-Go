@@ -127,3 +127,50 @@ func TestOriginalsPreserveFirstWhenRemainingBudgetCannotReadAnotherPrefix(t *tes
 		t.Fatalf("got %d candidates / %d dispatches / %d bytes / %v", len(got), starts, read, err)
 	}
 }
+
+func TestOriginalsShortCircuitsSub4KValidMoov(t *testing.T) {
+	makeSub4K := func(w, h int, audio bool) sparseMedia {
+		m := makeMovie(uint16(w), uint16(h), "avc1", 500000, 0, false)
+		if audio {
+			handler := makeBox("hdlr", append(make([]byte, 8), []byte("soun")...))
+			minf := makeBox("minf", makeBox("stbl", makeBox("stsz", words(0, 5, 10))))
+			track := makeBox("trak", makeBox("mdia", append(handler, minf...)))
+			m = makeBox("moov", append(m[8:], track...))
+		}
+		return tailMedia(m)
+	}
+
+	cases := []struct {
+		name         string
+		w, h         int
+		audio        bool
+		wantStarts   int
+		wantObserved int
+	}{
+		{"1080p-landscape-audible", 1920, 1080, true, 1, 1},
+		{"1080p-portrait-audible", 1080, 1920, true, 1, 1},
+		{"720p-portrait-silent", 720, 1280, false, 1, 0},
+		{"4k-landscape-audible-keeps-two-dispatches", 3840, 2160, true, 2, 2},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			media := makeSub4K(tc.w, tc.h, tc.audio)
+			starts := 0
+			ex := executorFunc(func(_ context.Context, q fetch.Request) (fetch.Response, error) {
+				if q.URL == testOriginal {
+					starts++
+					return fetch.Response{StatusCode: 302, Header: http.Header{"Location": {shCDN}}}, nil
+				}
+				return media.response(t, q), nil
+			})
+			got, err := New(ex, testAllowedURL).Originals(context.Background(), testOriginal)
+			if err != nil {
+				t.Fatalf("Originals failed: %v", err)
+			}
+			if starts != tc.wantStarts || len(got) != tc.wantObserved {
+				t.Fatalf("starts=%d (want %d) observed=%d (want %d)", starts, tc.wantStarts, len(got), tc.wantObserved)
+			}
+		})
+	}
+}

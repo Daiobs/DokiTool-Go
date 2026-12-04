@@ -19,6 +19,10 @@ func PreparePublic(ctx context.Context, platform string, payload unified.Object,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	origData := unified.Map(payload["data"])
+	if origData == nil || !bilibiliDataNeedsAnnotation(origData) {
+		return payload, nil
+	}
 	result := unified.Clone(payload)
 	data := unified.Map(result["data"])
 	if data == nil {
@@ -32,6 +36,60 @@ func PreparePublic(ctx context.Context, platform string, payload unified.Object,
 	}
 	annotateBilibiliData(data, evalNow)
 	return result, nil
+}
+
+// bilibiliDataNeedsAnnotation performs a zero-allocation scan to avoid cloning
+// and re-annotating envelopes already annotated in bilibili.Parser.Parse().
+func bilibiliDataNeedsAnnotation(data unified.Object) bool {
+	for _, rawItem := range unified.Slice(data["items"]) {
+		item := unified.Map(rawItem)
+		if item == nil {
+			continue
+		}
+		for _, rawVariant := range unified.Slice(item["variants"]) {
+			variant := unified.Map(rawVariant)
+			if variant == nil || unified.Str(variant["state"]) == "deferred" {
+				continue
+			}
+			if bilibiliDeliveryNeedsAnnotation(unified.Map(variant["delivery"])) {
+				return true
+			}
+		}
+	}
+	for _, rawAttachment := range unified.Slice(data["attachments"]) {
+		resource := unified.Map(unified.Map(rawAttachment)["resource"])
+		if bilibiliDeliveryNeedsAnnotation(unified.Map(resource["delivery"])) {
+			return true
+		}
+	}
+	return false
+}
+
+func bilibiliDeliveryNeedsAnnotation(delivery unified.Object) bool {
+	if delivery == nil {
+		return false
+	}
+	for _, group := range unified.DeliverySources(delivery) {
+		for _, rawSource := range group {
+			source := unified.Map(rawSource)
+			if source == nil {
+				continue
+			}
+			if source["access"] != nil && source["access"] != "direct" {
+				continue
+			}
+			rawURL := unified.Str(source["url"])
+			if AllowedBrowserFetchURL(rawURL) && (source["browser_fetch"] == nil || source["browser_fetch"] == "unknown") {
+				return true
+			}
+			if source["expires_at"] == nil {
+				if _, ok := bilibiliMediaURLDeadline(rawURL); ok {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func annotateBilibiliData(data unified.Object, now int64) {

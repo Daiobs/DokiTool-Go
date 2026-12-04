@@ -25,6 +25,8 @@ type Parser struct {
 	shanghai         ShanghaiResolver
 	enableDASH       bool
 	dashGraceTimeout time.Duration
+	viewCache        *viewLRUCache
+	clock            func() time.Time
 }
 
 func New(executor fetch.Executor) *Parser { return &Parser{executor: executor} }
@@ -68,6 +70,33 @@ func (p *Parser) effectiveDASHGraceTimeout() time.Duration {
 	return defaultDASHGraceTimeout
 }
 
+// WithViewCache enables a bounded short-TTL LRU cache for anonymous public
+// /x/web-interface/view responses keyed by bvid (defensively cloned on read/write).
+// Non-positive ttl disables view caching.
+func (p *Parser) WithViewCache(ttl time.Duration, maxEntries int) *Parser {
+	if p == nil {
+		return nil
+	}
+	p.viewCache = newViewLRUCache(ttl, maxEntries)
+	return p
+}
+
+// WithClock overrides the clock used for view cache TTL evaluation (defaults to time.Now).
+func (p *Parser) WithClock(clock func() time.Time) *Parser {
+	if p == nil {
+		return nil
+	}
+	p.clock = clock
+	return p
+}
+
+func (p *Parser) nowTime() time.Time {
+	if p != nil && p.clock != nil {
+		return p.clock()
+	}
+	return time.Now()
+}
+
 var partNumber = regexp.MustCompile(`^[1-9][0-9]{0,5}$`)
 var videoID = regexp.MustCompile(`^BV[a-zA-Z0-9]{10}$`)
 var videoPath = regexp.MustCompile(`/video/(BV[a-zA-Z0-9]{10})(?:/|$)`)
@@ -79,10 +108,7 @@ func (p *Parser) Parse(ctx context.Context, input string, now int64) (unified.Ob
 	if err != nil {
 		return nil, err
 	}
-	legacy, err = legacyWire(legacy)
-	if err != nil {
-		return nil, err
-	}
+	legacy = normalizeLegacyInMemory(legacy)
 	code := intValue(legacy["code"])
 	raw := unified.Map(legacy["data"])
 	if code != 200 || raw == nil {
@@ -182,9 +208,20 @@ func (p *Parser) parseLegacyWithShanghai(parent context.Context, source string) 
 	if bvid == "" {
 		return legacyFailure(404, "获取视频ID失败"), nil, nil
 	}
-	view := p.apiRequest(ctx, viewRequest(bvid, remaining(ctx, 20*time.Second)))
-	if err := parent.Err(); err != nil {
-		return nil, nil, err
+	var view object
+	if p.viewCache != nil {
+		if cached, ok := p.viewCache.get(bvid, p.nowTime()); ok {
+			view = cached
+		}
+	}
+	if view == nil {
+		view = p.apiRequest(ctx, viewRequest(bvid, remaining(ctx, 20*time.Second)))
+		if err := parent.Err(); err != nil {
+			return nil, nil, err
+		}
+		if p.viewCache != nil && strictInteger(view["code"], 0) && phpArray(view["data"]) {
+			p.viewCache.put(bvid, view, p.nowTime())
+		}
 	}
 	if !strictInteger(view["code"], 0) || !phpArray(view["data"]) {
 		return failure(view, "视频信息"), nil, nil

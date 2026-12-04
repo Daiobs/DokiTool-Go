@@ -21,9 +21,13 @@ const desktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 
 var notePath = regexp.MustCompile(`/(?:discovery/item|explore|item|note)/([a-zA-Z0-9]+)(?:/|$)`)
 var authority = regexp.MustCompile(`(?i)^https?://[^/?#]+`)
 
+const defaultCDNHedgeDelay = 250 * time.Millisecond
+
 type Parser struct {
-	executor fetch.Executor
-	clock    func() time.Time
+	executor           fetch.Executor
+	clock              func() time.Time
+	concurrentCDNProbe bool
+	cdnHedgeDelay      time.Duration
 }
 
 func New(executor fetch.Executor) *Parser { return NewWithClock(executor, time.Now) }
@@ -32,6 +36,25 @@ func NewWithClock(executor fetch.Executor, clock func() time.Time) *Parser {
 		clock = time.Now
 	}
 	return &Parser{executor: executor, clock: clock}
+}
+
+// WithConcurrentCDNProbe enables hedged bounded-concurrent probing across
+// originVideoKey CDN mirrors (qn first, fanning out al/qc/bd concurrently on
+// failure or hedge timeout and canceling slower probes upon first valid MP4).
+// Defaults to false so frozen PHP sequential tape fixtures stay deterministic.
+func (p *Parser) WithConcurrentCDNProbe(enabled bool) *Parser {
+	if p == nil {
+		return nil
+	}
+	p.concurrentCDNProbe = enabled
+	return p
+}
+
+func (p *Parser) effectiveCDNHedgeDelay() time.Duration {
+	if p != nil && p.cdnHedgeDelay > 0 {
+		return p.cdnHedgeDelay
+	}
+	return defaultCDNHedgeDelay
 }
 
 func AllowedURL(raw string) bool {

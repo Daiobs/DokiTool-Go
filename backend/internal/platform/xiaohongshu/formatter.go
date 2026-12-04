@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/unified"
@@ -131,38 +132,211 @@ func (p *Parser) videoCandidates(parent context.Context, video *jsonNode) (unifi
 	}
 	key, validKey := video.field("consumer", "originVideoKey").val().(string)
 	if validKey && originalKey.MatchString(key) && !strings.Contains(key, "..") && !strings.HasPrefix(key, "/") {
-		original := unified.Object{"is_original": true, "label": "原始入口", "sources": unified.Array{}}
-		ctx, cancel := context.WithTimeout(parent, 10*time.Second)
-		defer cancel()
-		deadline := p.clock().Add(10 * time.Second)
-		measured := false
-		for _, cdn := range []string{"qn", "al", "qc", "bd"} {
-			source := unified.Object{"url": "https://sns-video-" + cdn + ".xhscdn.com/" + key}
-			if !measured && ctx.Err() == nil && p.clock().Before(deadline) {
-				observed, _ := p.inspect(ctx, unified.Str(source["url"]))
-				if err := parent.Err(); err != nil {
-					return nil, err
-				}
-				metadata := unified.Map(unified.Map(observed["result"])["metadata"])
-				if metadata["width"] != nil && metadata["height"] != nil {
-					for field, value := range metadata {
-						original[field] = value
-					}
-					source["availability"] = "available"
-					original["url"] = source["url"]
-					measured = true
-				} else if status, _ := unified.PHPInt(observed["http_status"]); status == 403 || status == 404 || status == 410 {
-					source["availability"] = "unavailable"
-				}
-			}
-			original["sources"] = append(unified.Slice(original["sources"]), source)
-		}
-		if original["url"] == nil {
-			original["url"] = unified.Map(unified.Slice(original["sources"])[0])["url"]
+		original, err := p.probeOriginalCDNs(parent, key)
+		if err != nil {
+			return nil, err
 		}
 		candidates = append(candidates, original)
 	}
 	return mergeCandidates(candidates), nil
+}
+
+var originVideoCDNs = []string{"qn", "al", "qc", "bd"}
+
+func (p *Parser) probeOriginalCDNs(parent context.Context, key string) (unified.Object, error) {
+	if p != nil && p.concurrentCDNProbe {
+		return p.probeOriginalCDNsConcurrent(parent, key)
+	}
+	original := unified.Object{"is_original": true, "label": "原始入口", "sources": unified.Array{}}
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	deadline := p.clock().Add(10 * time.Second)
+	measured := false
+	for _, cdn := range originVideoCDNs {
+		source := unified.Object{"url": "https://sns-video-" + cdn + ".xhscdn.com/" + key}
+		if !measured && ctx.Err() == nil && p.clock().Before(deadline) {
+			observed, _ := p.inspect(ctx, unified.Str(source["url"]))
+			if err := parent.Err(); err != nil {
+				return nil, err
+			}
+			metadata := unified.Map(unified.Map(observed["result"])["metadata"])
+			if metadata["width"] != nil && metadata["height"] != nil {
+				for field, value := range metadata {
+					original[field] = value
+				}
+				source["availability"] = "available"
+				original["url"] = source["url"]
+				measured = true
+			} else if status, _ := unified.PHPInt(observed["http_status"]); status == 403 || status == 404 || status == 410 {
+				source["availability"] = "unavailable"
+			}
+		}
+		original["sources"] = append(unified.Slice(original["sources"]), source)
+	}
+	if original["url"] == nil {
+		original["url"] = unified.Map(unified.Slice(original["sources"])[0])["url"]
+	}
+	return original, nil
+}
+
+type cdnProbeOutcome struct {
+	idx      int
+	metadata unified.Object
+	measured bool
+	status   int64
+}
+
+func (p *Parser) probeOriginalCDNsConcurrent(parent context.Context, key string) (unified.Object, error) {
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
+	urls := make([]string, len(originVideoCDNs))
+	for i, cdn := range originVideoCDNs {
+		urls[i] = "https://sns-video-" + cdn + ".xhscdn.com/" + key
+	}
+
+	probeCtx, probeCancel := context.WithTimeout(parent, 10*time.Second)
+	defer probeCancel()
+
+	resCh := make(chan cdnProbeOutcome, len(urls))
+	var wg sync.WaitGroup
+	launched := 0
+	launch := func(idx int) {
+		launched++
+		wg.Add(1)
+		go func(i int, rawURL string) {
+			defer wg.Done()
+			observed, _ := p.inspect(probeCtx, rawURL)
+			meta := unified.Map(unified.Map(observed["result"])["metadata"])
+			measured := meta != nil && meta["width"] != nil && meta["height"] != nil
+			status, _ := unified.PHPInt(observed["http_status"])
+			resCh <- cdnProbeOutcome{
+				idx:      i,
+				metadata: meta,
+				measured: measured,
+				status:   status,
+			}
+		}(idx, urls[idx])
+	}
+
+	// Hedged fan-out: probe primary CDN (qn) first so healthy fast responses cost only 1 RTT;
+	// on primary failure or hedge-timer expiry, probe remaining mirrors [al, qc, bd] concurrently
+	// and cancel slower in-flight probes the moment any valid MP4 metadata arrives.
+	launch(0)
+	outcomes := make([]*cdnProbeOutcome, len(urls))
+	completed := 0
+	winnerIdx := -1
+	fannedOut := false
+
+	recordOutcome := func(o cdnProbeOutcome) {
+		completed++
+		cp := o
+		outcomes[o.idx] = &cp
+		if o.measured && (winnerIdx == -1 || o.idx < winnerIdx) {
+			winnerIdx = o.idx
+		}
+	}
+
+	hedgeTimer := time.NewTimer(p.effectiveCDNHedgeDelay())
+	select {
+	case o := <-resCh:
+		if !hedgeTimer.Stop() {
+			select {
+			case <-hedgeTimer.C:
+			default:
+			}
+		}
+		recordOutcome(o)
+		if parent.Err() != nil {
+			probeCancel()
+			wg.Wait()
+			return nil, parent.Err()
+		}
+		if winnerIdx == -1 && probeCtx.Err() == nil {
+			fannedOut = true
+			for i := 1; i < len(urls); i++ {
+				launch(i)
+			}
+		}
+	case <-hedgeTimer.C:
+		if parent.Err() != nil {
+			probeCancel()
+			wg.Wait()
+			return nil, parent.Err()
+		}
+		if probeCtx.Err() == nil {
+			fannedOut = true
+			for i := 1; i < len(urls); i++ {
+				launch(i)
+			}
+		}
+	case <-parent.Done():
+		if !hedgeTimer.Stop() {
+			select {
+			case <-hedgeTimer.C:
+			default:
+			}
+		}
+		probeCancel()
+		wg.Wait()
+		return nil, parent.Err()
+	}
+
+	if winnerIdx == -1 && fannedOut {
+		for completed < launched {
+			select {
+			case o := <-resCh:
+				recordOutcome(o)
+				if winnerIdx != -1 {
+					probeCancel()
+					break
+				}
+			case <-parent.Done():
+				probeCancel()
+				wg.Wait()
+				return nil, parent.Err()
+			}
+			if winnerIdx != -1 {
+				break
+			}
+		}
+	}
+
+	probeCancel()
+	wg.Wait()
+	// Drain any outcomes that completed right before cancellation and preserve deterministic
+	// CDN preference (qn > al > qc > bd) if multiple CDNs resolved in the same instant.
+	for completed < launched {
+		select {
+		case o := <-resCh:
+			recordOutcome(o)
+		default:
+			completed = launched
+		}
+	}
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
+
+	original := unified.Object{"is_original": true, "label": "原始入口", "sources": unified.Array{}}
+	for i, rawURL := range urls {
+		source := unified.Object{"url": rawURL}
+		if i == winnerIdx && outcomes[i] != nil {
+			for field, value := range outcomes[i].metadata {
+				original[field] = value
+			}
+			source["availability"] = "available"
+			original["url"] = rawURL
+		} else if outcomes[i] != nil && !outcomes[i].measured &&
+			(outcomes[i].status == 403 || outcomes[i].status == 404 || outcomes[i].status == 410) {
+			source["availability"] = "unavailable"
+		}
+		original["sources"] = append(unified.Slice(original["sources"]), source)
+	}
+	if original["url"] == nil {
+		original["url"] = urls[0]
+	}
+	return original, nil
 }
 
 func mergeCandidates(candidates unified.Array) unified.Array {

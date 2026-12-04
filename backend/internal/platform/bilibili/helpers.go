@@ -136,6 +136,63 @@ func floatString(value float64) string {
 	return text
 }
 
+// normalizeLegacyInMemory preserves PHP JSON_NUMERIC_CHECK semantics (numeric
+// strings -> numbers, empty objects -> empty arrays, -0 -> 0) directly in memory
+// on the hot Parse() path without a full JSON encode+decode roundtrip.
+func normalizeLegacyInMemory(value object) object {
+	return unified.Map(normalizeLegacyValue(value))
+}
+
+func normalizeLegacyValue(value any) any {
+	switch v := value.(type) {
+	case string:
+		if number, numeric := unified.Numeric(v); numeric {
+			trimmed := strings.Trim(v, " \t\n\r\v\f")
+			if !strings.ContainsAny(trimmed, ".eE") {
+				if integer, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+					if integer == 0 {
+						return json.Number("0")
+					}
+					return json.Number(strconv.FormatInt(integer, 10))
+				}
+			}
+			if number == 0 {
+				return json.Number("0")
+			}
+			return json.Number(strconv.FormatFloat(number, 'g', -1, 64))
+		}
+		return v
+	case json.Number:
+		if v == json.Number("-0") {
+			return json.Number("0")
+		}
+		return v
+	case float64:
+		if v == 0 {
+			return float64(0)
+		}
+		return v
+	}
+	if fields := unified.Map(value); fields != nil {
+		if len(fields) == 0 {
+			return array{}
+		}
+		out := make(object, len(fields))
+		for key, child := range fields {
+			out[key] = normalizeLegacyValue(child)
+		}
+		return out
+	}
+	if values := unified.Slice(value); values != nil {
+		out := make(array, len(values))
+		for i, child := range values {
+			out[i] = normalizeLegacyValue(child)
+		}
+		return out
+	}
+	return value
+}
+
 // The legacy entrypoint JSON_NUMERIC_CHECK encoding is part of the existing
 // parser/gateway boundary. Preserve it before adapting private fields, without
 // routing integer tokens through float64 or changing upstream response bytes.
