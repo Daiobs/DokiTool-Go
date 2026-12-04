@@ -2948,6 +2948,107 @@ test('image parse results preserve original aspect ratio for single images, use 
   } finally {
     view.app.unmount();
   }
+
+  // Multi-image galleries (100 images) must ignore @load dimension tracking so galleryItems
+  // never recomputes O(N^2) times as images finish loading.
+  const largeGallery = {
+    platform: 'x',
+    title: '百图画廊',
+    default_item_id: 'img-1',
+    items: Array.from({ length: 100 }, (_, i) => ({
+      id: `img-${i + 1}`,
+      type: 'image',
+      state: 'ready',
+      default: { variant_id: 'v0', source_id: 's0', url: `https://media.test/large-${i + 1}.jpg` },
+      variants: [
+        {
+          id: 'v0',
+          metadata: { extension: 'jpg' },
+          delivery: { kind: 'file', sources: [{ id: 's0', url: `https://media.test/large-${i + 1}.jpg` }] },
+        },
+      ],
+    })),
+  };
+  let safeUrlCalls = 0;
+  const ResultGalleryCard = await loadSfc(
+    new URL('../src/components/result/ResultGalleryCard.vue', import.meta.url),
+    {
+      modules: {
+        '../AppIcon.vue': { default: { render: (_, { attrs }) => h('i', attrs) } },
+        '../../services/apiConfig': { apiConfig: { baseUrl: '' } },
+      },
+    },
+  );
+  const { createRenderer } = await import('vue');
+  const elem = (type, text = '') => ({
+    type,
+    text,
+    props: {},
+    children: [],
+    parent: null,
+    style: {},
+    addEventListener() {},
+    removeEventListener() {},
+    getAttribute(name) { return this.props[name]; },
+  });
+  const detachNode = (node) => {
+    if (!node?.parent) return;
+    node.parent.children = node.parent.children.filter((c) => c !== node);
+    node.parent = null;
+  };
+  const galleryRenderer = createRenderer({
+    querySelector: () => elem('portal'),
+    createElement: elem,
+    createText: (text) => elem('#text', text),
+    createComment: (text) => elem('#comment', text),
+    setText(node, text) { node.text = text; },
+    setElementText(node, text) { node.text = text; node.children = []; },
+    parentNode: (node) => node.parent,
+    nextSibling: (node) => node.parent?.children[node.parent.children.indexOf(node) + 1] ?? null,
+    insert(node, parent, anchor) {
+      detachNode(node);
+      node.parent = parent;
+      const idx = parent.children.indexOf(anchor);
+      parent.children.splice(idx < 0 ? parent.children.length : idx, 0, node);
+    },
+    remove: detachNode,
+    patchProp(node, key, _, value) { node.props[key] = value; },
+  });
+  const rootEl = elem('root');
+  const galleryApp = galleryRenderer.createApp({
+    render: () => h(ResultGalleryCard, {
+      imageItems: largeGallery.items,
+      locale: 'zh-CN',
+      resultVersion: 1,
+      safeImageUrl: (url) => {
+        safeUrlCalls += 1;
+        return url;
+      },
+    }),
+  });
+  galleryApp.mount(rootEl);
+  await nextTick();
+  try {
+    const collectNodes = (node, pred, out = []) => {
+      if (pred(node)) out.push(node);
+      for (const child of node.children || []) collectNodes(child, pred, out);
+      return out;
+    };
+    const imgs = collectNodes(rootEl, (n) => n.type === 'img');
+    assert.equal(imgs.length, 100);
+    assert.equal(safeUrlCalls, 100, 'initial mount computes galleryItems once across all 100 images');
+    for (let i = 0; i < imgs.length; i += 1) {
+      imgs[i].props.onLoad({ currentTarget: { naturalWidth: 1080, naturalHeight: 1440 } });
+    }
+    await nextTick();
+    assert.equal(
+      safeUrlCalls,
+      100,
+      `multi-image @load must not trigger galleryItems recomputation (got ${safeUrlCalls} calls)`,
+    );
+  } finally {
+    galleryApp.unmount();
+  }
 });
 
 test('file download speed-probes browser_fetch=allowed sources before starting transfer unless user explicitly pins source_id', async () => {

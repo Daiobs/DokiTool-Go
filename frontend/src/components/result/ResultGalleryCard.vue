@@ -92,7 +92,9 @@ const galleryItems = computed(() => {
         declaredDims = { width, height };
       }
     }
-    const effectiveDims = declaredDims || loadedImageDims.value[item.id] || null;
+    const effectiveDims = isSingle
+      ? declaredDims || loadedImageDims.value[item.id] || null
+      : null;
     const singleStyle = isSingle
       ? {
           "--rs-single-img-ratio": effectiveDims
@@ -105,6 +107,7 @@ const galleryItems = computed(() => {
 });
 
 const onGalleryImageLoad = (event, itemId) => {
+  if (props.imageItems.length !== 1) return;
   const img = event?.currentTarget || event?.target;
   const width = Number(img?.naturalWidth);
   const height = Number(img?.naturalHeight);
@@ -126,6 +129,7 @@ const onGalleryImageLoad = (event, itemId) => {
 };
 
 const syncCachedGalleryImageDimensions = () => {
+  if (props.imageItems.length !== 1) return;
   const imgs = galleryEl.value?.querySelectorAll?.("img[data-gallery-item-id]");
   if (!imgs) return;
   imgs.forEach((img) => {

@@ -16,22 +16,35 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
+var (
+	testGatePortsMu sync.Mutex
+	usedTestPorts   = map[int]struct{}{}
+)
+
 func testGatePorts(t *testing.T, count int) []int {
 	t.Helper()
+	testGatePortsMu.Lock()
+	defer testGatePortsMu.Unlock()
 	var listeners []net.Listener
 	var ports []int
-	for i := 0; i < count; i++ {
+	for len(ports) < count {
 		ln, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
+		port := ln.Addr().(*net.TCPAddr).Port
 		listeners = append(listeners, ln)
-		ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
+		if _, exists := usedTestPorts[port]; exists {
+			continue
+		}
+		usedTestPorts[port] = struct{}{}
+		ports = append(ports, port)
 	}
 	for _, ln := range listeners {
 		_ = ln.Close()

@@ -916,9 +916,9 @@ def check_with_jsonschema(spec: dict, require_installed: bool = True) -> dict:
         return {"enabled": False, "partial_schema_only": True, "validated_fixtures": 0}
 
     defs = rewrite_component_refs_to_defs(spec["components"]["schemas"])
-    for name in defs:
-        wrapper = {"$defs": defs, "$ref": f"#/$defs/{name}"}
-        Draft202012Validator.check_schema(wrapper)
+    # Draft 2020-12 meta-schema validates every schema under "$defs" in a single pass;
+    # avoid O(N^2) redundant re-validation of the entire "$defs" map per schema name.
+    Draft202012Validator.check_schema({"$defs": defs})
 
     def make_validator(target_name: str) -> Draft202012Validator:
         return Draft202012Validator(

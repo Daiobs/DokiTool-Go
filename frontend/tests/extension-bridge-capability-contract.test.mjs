@@ -774,93 +774,41 @@ test("Compile-time exhaustiveness locks truly fail tsc on missing/extra bridge k
   );
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dokitool-bridge-tsc-neg-"));
-  const runTscSnippet = (filename, content) => {
-    const filePath = path.join(tmpDir, filename);
-    fs.writeFileSync(filePath, content, "utf8");
-    const res = spawnSync(
-      tscBin,
-      [
-        "--noEmit",
-        "--strict",
-        "--skipLibCheck",
-        "--target",
-        "ES2022",
-        "--module",
-        "ESNext",
-        "--moduleResolution",
-        "bundler",
-        filePath,
-      ],
-      { cwd: frontendRoot, encoding: "utf8" },
-    );
-    return {
-      status: res.status,
-      output: `${res.stdout || ""}\n${res.stderr || ""}`.trim(),
-    };
-  };
-
   const relProtocol = path.relative(tmpDir, protocolPath).replace(/\\/g, "/").replace(/\.ts$/, "");
   const relContract = path.relative(tmpDir, contractPath).replace(/\\/g, "/").replace(/\.ts$/, "");
 
   try {
-    // 1) Positive baseline: real exported types satisfy exact equality lock
-    const positive = runTscSnippet(
-      "positive.ts",
-      `import type { WebExtEnqueuePayload, WebBridgeCapability } from "${relProtocol}";
+    // Write positive baseline + 4 negative lock probes into one temporary tsc program so
+    // TypeScript loads lib.d.ts and shared contract sources once instead of 5 serial startups.
+    const snippets = {
+      "positive.ts": `import type { WebExtEnqueuePayload, WebBridgeCapability } from "${relProtocol}";
 import type { BridgedWebEnqueueKind, KnownExtensionCapability } from "${relContract}";
 type IsExactEqual<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
 type AssertTrue<T extends true> = T;
 export type _OkKinds = AssertTrue<IsExactEqual<WebExtEnqueuePayload["kind"], BridgedWebEnqueueKind>>;
 export type _OkCaps = AssertTrue<IsExactEqual<WebBridgeCapability, KnownExtensionCapability>>;
 `,
-    );
-    assert.equal(positive.status, 0, `positive baseline must compile cleanly:\n${positive.output}`);
-
-    // 2) Negative: missing bridged kind in payload union MUST fail with TS2344
-    const missingKind = runTscSnippet(
-      "missing_kind.ts",
-      `import type { WebExtEnqueuePayload } from "${relProtocol}";
+      "missing_kind.ts": `import type { WebExtEnqueuePayload } from "${relProtocol}";
 import type { BridgedWebEnqueueKind } from "${relContract}";
 type IsExactEqual<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
 type AssertTrue<T extends true> = T;
 type BrokenPayloadKind = Exclude<WebExtEnqueuePayload["kind"], "hls_download">;
 export type _MustFail = AssertTrue<IsExactEqual<BrokenPayloadKind, BridgedWebEnqueueKind>>;
 `,
-    );
-    assert.notEqual(missingKind.status, 0, "missing bridged kind must fail tsc");
-    assert.match(missingKind.output, /TS2344/);
-
-    // 3) Negative: extra unregistered kind in payload union MUST fail with TS2344
-    const extraKind = runTscSnippet(
-      "extra_kind.ts",
-      `import type { WebExtEnqueuePayload } from "${relProtocol}";
+      "extra_kind.ts": `import type { WebExtEnqueuePayload } from "${relProtocol}";
 import type { BridgedWebEnqueueKind } from "${relContract}";
 type IsExactEqual<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
 type AssertTrue<T extends true> = T;
 type BrokenPayloadKind = WebExtEnqueuePayload["kind"] | "unregistered_ghost";
 export type _MustFail = AssertTrue<IsExactEqual<BrokenPayloadKind, BridgedWebEnqueueKind>>;
 `,
-    );
-    assert.notEqual(extraKind.status, 0, "extra unregistered kind must fail tsc");
-    assert.match(extraKind.output, /TS2344/);
-
-    // 4) Negative: OFFSCREEN_KIND_BRIDGE_MATRIX omitting a new OffscreenDownloadKind MUST fail tsc
-    const missingMatrix = runTscSnippet(
-      "missing_matrix.ts",
-      `import { OFFSCREEN_KIND_BRIDGE_MATRIX, type OffscreenBridgePolicy, type OffscreenDownloadKind } from "${relContract}";
+      "missing_matrix.ts": `import { OFFSCREEN_KIND_BRIDGE_MATRIX, type OffscreenBridgePolicy, type OffscreenDownloadKind } from "${relContract}";
 type ExtendedKind = OffscreenDownloadKind | "future_engine";
 export const brokenMatrix = {
   ...OFFSCREEN_KIND_BRIDGE_MATRIX,
 } satisfies Readonly<Record<ExtendedKind, OffscreenBridgePolicy>>;
 `,
-    );
-    assert.notEqual(missingMatrix.status, 0, "matrix missing new OffscreenDownloadKind must fail tsc");
-    assert.match(missingMatrix.output, /TS1360|TS2741/);
-
-    // 5) Negative: handler map omitting a BridgedWebEnqueueKind MUST fail tsc
-    const missingHandler = runTscSnippet(
-      "missing_handler.ts",
-      `import type { BridgedWebEnqueueKind } from "${relContract}";
+      "missing_handler.ts": `import type { BridgedWebEnqueueKind } from "${relContract}";
 type HandlerMap = Readonly<Record<BridgedWebEnqueueKind, () => void>>;
 export const brokenHandlers: HandlerMap = {
   dash_mux: () => {},
@@ -869,9 +817,69 @@ export const brokenHandlers: HandlerMap = {
   direct_download: () => {},
 };
 `,
+    };
+
+    const filePaths = Object.entries(snippets).map(([filename, content]) => {
+      const filePath = path.join(tmpDir, filename);
+      fs.writeFileSync(filePath, content, "utf8");
+      return filePath;
+    });
+
+    const res = spawnSync(
+      tscBin,
+      [
+        "--noEmit",
+        "--strict",
+        "--skipLibCheck",
+        "--pretty",
+        "false",
+        "--target",
+        "ES2022",
+        "--module",
+        "ESNext",
+        "--moduleResolution",
+        "bundler",
+        ...filePaths,
+      ],
+      { cwd: frontendRoot, encoding: "utf8" },
     );
-    assert.notEqual(missingHandler.status, 0, "handler map missing hls_download must fail tsc");
-    assert.match(missingHandler.output, /TS2741/);
+    const output = `${res.stdout || ""}\n${res.stderr || ""}`.trim();
+    const diagnosticsFor = (filename) =>
+      output
+        .split(/\r?\n/)
+        .filter((line) => line.includes(`${filename}(`) && /:\s*error\s+TS\d+:/.test(line))
+        .join("\n");
+
+    assert.notEqual(res.status, 0, "negative lock probes must fail tsc");
+
+    // 1) Positive baseline + real source contracts compile with zero diagnostics
+    assert.equal(diagnosticsFor("positive.ts"), "", `positive baseline must compile cleanly:\n${output}`);
+    assert.equal(diagnosticsFor("protocol.ts"), "", `protocol.ts must compile cleanly:\n${output}`);
+    assert.equal(
+      diagnosticsFor("extensionBridgeContract.ts"),
+      "",
+      `extensionBridgeContract.ts must compile cleanly:\n${output}`,
+    );
+
+    // 2) Negative: missing bridged kind in payload union MUST fail with TS2344
+    assert.match(diagnosticsFor("missing_kind.ts"), /TS2344/, `missing bridged kind must fail with TS2344:\n${output}`);
+
+    // 3) Negative: extra unregistered kind in payload union MUST fail with TS2344
+    assert.match(diagnosticsFor("extra_kind.ts"), /TS2344/, `extra unregistered kind must fail with TS2344:\n${output}`);
+
+    // 4) Negative: OFFSCREEN_KIND_BRIDGE_MATRIX omitting a new OffscreenDownloadKind MUST fail tsc
+    assert.match(
+      diagnosticsFor("missing_matrix.ts"),
+      /TS1360|TS2741/,
+      `matrix missing new OffscreenDownloadKind must fail tsc:\n${output}`,
+    );
+
+    // 5) Negative: handler map omitting a BridgedWebEnqueueKind MUST fail tsc
+    assert.match(
+      diagnosticsFor("missing_handler.ts"),
+      /TS2741/,
+      `handler map missing hls_download must fail with TS2741:\n${output}`,
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -1168,11 +1176,19 @@ test("Handshake causal ordering prevents stale in-flight pings from resurrecting
 test("Status polling loss prevents orphaned/duplicate extension tasks across retry, reconnect, cancel, completed-adopt, refresh-retry, and TASK_NOT_FOUND", async () => {
   const prevChrome = globalThis.chrome;
   const prevFetch = globalThis.fetch;
+  const origSetTimeout = globalThis.setTimeout;
+  // Compress real wall-clock poll-backoff timers ([40, 300, 450, 600, 800]ms x 10 subcases)
+  // while keeping strict async timer ordering and abort-signal semantics intact.
+  globalThis.setTimeout = ((fn, delay = 0, ...args) => {
+    const ms = Number(delay);
+    const scaled = Number.isFinite(ms) && ms > 10 ? Math.min(Math.max(2, Math.round(ms / 100)), 10) : delay;
+    return origSetTimeout(fn, scaled, ...args);
+  });
   const waitUntil = async (pred, timeoutMs = 5000) => {
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
       if (pred()) return;
-      await new Promise((r) => setTimeout(r, 25));
+      await new Promise((r) => origSetTimeout(r, 5));
     }
     throw new Error("Timed out waiting for condition");
   };
@@ -2325,6 +2341,7 @@ test("Status polling loss prevents orphaned/duplicate extension tasks across ret
       assert.deepEqual(events, ["enqueue", "cancel:timeout", "cancel:ok", "web-fallback"]);
     }
   } finally {
+    globalThis.setTimeout = origSetTimeout;
     invalidateExtensionPingCache();
     globalThis.chrome = prevChrome;
     globalThis.fetch = prevFetch;
