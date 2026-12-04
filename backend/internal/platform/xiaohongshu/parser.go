@@ -24,13 +24,17 @@ var authority = regexp.MustCompile(`(?i)^https?://[^/?#]+`)
 // defaultCDNHedgeDelay stays above typical healthy Tokyo->CN single-CDN probe
 // completion (~300-650ms) so healthy primary (qn) responses incur 1.0x upstream
 // cost with zero fan-out amplification, while blackholed CDNs hedge promptly.
-const defaultCDNHedgeDelay = 750 * time.Millisecond
+const (
+	defaultCDNHedgeDelay   = 750 * time.Millisecond
+	defaultCDNProbeTimeout = 10 * time.Second
+)
 
 type Parser struct {
 	executor           fetch.Executor
 	clock              func() time.Time
 	concurrentCDNProbe bool
 	cdnHedgeDelay      time.Duration
+	cdnProbeTimeout    time.Duration
 }
 
 func New(executor fetch.Executor) *Parser { return NewWithClock(executor, time.Now) }
@@ -58,6 +62,13 @@ func (p *Parser) effectiveCDNHedgeDelay() time.Duration {
 		return p.cdnHedgeDelay
 	}
 	return defaultCDNHedgeDelay
+}
+
+func (p *Parser) effectiveCDNProbeTimeout() time.Duration {
+	if p != nil && p.cdnProbeTimeout > 0 {
+		return p.cdnProbeTimeout
+	}
+	return defaultCDNProbeTimeout
 }
 
 func AllowedURL(raw string) bool {

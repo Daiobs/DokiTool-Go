@@ -198,7 +198,7 @@ func (p *Parser) probeOriginalCDNsConcurrent(parent context.Context, key string)
 		urls[i] = "https://sns-video-" + cdn + ".xhscdn.com/" + key
 	}
 
-	probeCtx, probeCancel := context.WithTimeout(parent, 10*time.Second)
+	probeCtx, probeCancel := context.WithTimeout(parent, p.effectiveCDNProbeTimeout())
 	defer probeCancel()
 
 	resCh := make(chan cdnProbeOutcome, len(urls))
@@ -277,7 +277,8 @@ func (p *Parser) probeOriginalCDNsConcurrent(parent context.Context, key string)
 	nextIdx++
 	armHedgeTimer()
 
-	for winnerIdx == -1 && (inFlight > 0 || nextIdx < len(urls)) {
+loop:
+	for winnerIdx == -1 && (inFlight > 0 || (nextIdx < len(urls) && probeCtx.Err() == nil)) {
 		if inFlight == 0 && nextIdx < len(urls) && probeCtx.Err() == nil {
 			launch(nextIdx)
 			nextIdx++
@@ -299,7 +300,7 @@ func (p *Parser) probeOriginalCDNsConcurrent(parent context.Context, key string)
 			if winnerIdx != -1 {
 				stopHedgeTimer()
 				probeCancel()
-				break
+				break loop
 			}
 			if probeCtx.Err() == nil {
 				for inFlight < maxInFlight && nextIdx < len(urls) {
@@ -320,6 +321,14 @@ func (p *Parser) probeOriginalCDNsConcurrent(parent context.Context, key string)
 				nextIdx++
 			}
 			armHedgeTimer()
+		case <-probeCtx.Done():
+			if parent.Err() != nil {
+				stopHedgeTimer()
+				probeCancel()
+				wg.Wait()
+				return nil, parent.Err()
+			}
+			break loop
 		case <-parent.Done():
 			stopHedgeTimer()
 			probeCancel()

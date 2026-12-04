@@ -716,4 +716,101 @@ func TestXiaohongshuConcurrentCDNProbeHedgeAndCancellation(t *testing.T) {
 			t.Fatalf("expected bd winner, got %q", unified.Str(orig["url"]))
 		}
 	})
+
+	t.Run("probe_timeout_before_parent_returns_degraded_without_deadlock", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			withDeadline bool
+			hedgeDelay   time.Duration
+			wantMaxCalls int32
+		}{
+			{
+				// Single in-flight probe (qn) hits probeCtx timeout while al/qc/bd remain unprobed
+				// and parent has no deadline: previously deadlocked once inFlight dropped to 0.
+				name:         "no_parent_deadline_single_inflight_drains_to_zero",
+				withDeadline: false,
+				hedgeDelay:   5 * time.Second,
+				wantMaxCalls: 1,
+			},
+			{
+				// Two in-flight probes (qn + al) hit probeCtx timeout while qc/bd remain unprobed
+				// and parent has a 5s deadline: must return degraded original (err==nil) promptly,
+				// never hanging until parent expires with context.DeadlineExceeded.
+				name:         "long_parent_deadline_two_inflight_leaves_unprobed_cdns",
+				withDeadline: true,
+				hedgeDelay:   10 * time.Millisecond,
+				wantMaxCalls: 2,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var probeCalls atomic.Int32
+				var unprobedTailCalls atomic.Int32
+				exec := requestFunc(func(ctx context.Context, req fetch.Request) (fetch.Response, error) {
+					if req.Policy.Purpose != "media-probe" {
+						return fetch.Response{StatusCode: http.StatusOK, URL: req.URL, Body: []byte(controlledNote)}, nil
+					}
+					probeCalls.Add(1)
+					if strings.Contains(req.URL, "sns-video-qc.") || strings.Contains(req.URL, "sns-video-bd.") {
+						unprobedTailCalls.Add(1)
+					}
+					<-ctx.Done()
+					return fetch.Response{}, ctx.Err()
+				})
+				p := New(exec).WithConcurrentCDNProbe(true)
+				p.cdnHedgeDelay = tc.hedgeDelay
+				p.cdnProbeTimeout = 50 * time.Millisecond
+
+				parent := context.Background()
+				if tc.withDeadline {
+					var cancel context.CancelFunc
+					parent, cancel = context.WithTimeout(parent, 5*time.Second)
+					defer cancel()
+				}
+
+				type parseRes struct {
+					legacy unified.Object
+					err    error
+				}
+				done := make(chan parseRes, 1)
+				start := time.Now()
+				go func() {
+					legacy, err := p.parseLegacy(parent, "https://www.xiaohongshu.com/explore/abc123")
+					done <- parseRes{legacy: legacy, err: err}
+				}()
+
+				var got parseRes
+				select {
+				case got = <-done:
+				case <-time.After(1 * time.Second):
+					t.Fatal("probeOriginalCDNsConcurrent deadlocked/hung after probeCtx expired before parent")
+				}
+				elapsed := time.Since(start)
+				if got.err != nil {
+					t.Fatalf("expected graceful degraded result (err == nil), got err=%v", got.err)
+				}
+				if got.legacy["code"] != 200 {
+					t.Fatalf("expected legacy code 200, got %+v", got.legacy)
+				}
+				if elapsed > 500*time.Millisecond {
+					t.Fatalf("probeCtx expiry took too long (blocked toward parent deadline): elapsed=%v", elapsed)
+				}
+				if unprobedTailCalls.Load() != 0 {
+					t.Fatalf("expected qc/bd not to be probed after probeCtx timeout, got %d calls", unprobedTailCalls.Load())
+				}
+				if probeCalls.Load() > tc.wantMaxCalls {
+					t.Fatalf("probeCalls = %d, want <= %d", probeCalls.Load(), tc.wantMaxCalls)
+				}
+				orig := unified.Map(unified.Slice(unified.Map(got.legacy["data"])["video_candidates"])[1])
+				if unified.Str(orig["url"]) != "https://sns-video-qn.xhscdn.com/synthetic/original" {
+					t.Fatalf("expected degraded fallback url to qn, got %q", unified.Str(orig["url"]))
+				}
+				if orig["width"] != nil {
+					t.Fatalf("expected unmeasured degraded original (width==nil), got %+v", orig["width"])
+				}
+				if sources := unified.Slice(orig["sources"]); len(sources) != 4 {
+					t.Fatalf("expected 4 canonical sources preserved on degraded fallback, got %d", len(sources))
+				}
+			})
+		}
+	})
 }
