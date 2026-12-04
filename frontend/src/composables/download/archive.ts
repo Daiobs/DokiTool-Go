@@ -642,6 +642,16 @@ export function createArchiveController(deps: {
                     maxArchiveBytes: MAX_ARCHIVE_BYTES,
                     currentBytes: archiveBytes + bufferedWindowBytes,
                     onDeltaBytes: async (delta) => {
+                      if (delta < 0) {
+                        const release = Math.min(itemLiveDelta, -delta);
+                        itemLiveDelta -= release;
+                        liveInFlightBytes = Math.max(
+                          0,
+                          liveInFlightBytes - release,
+                        );
+                        notify();
+                        return;
+                      }
                       itemLiveDelta += delta;
                       liveInFlightBytes += delta;
                       if (
@@ -658,7 +668,8 @@ export function createArchiveController(deps: {
                         throw capErr;
                       }
                       // True ReadableStream backpressure: non-head producers pause once live+buffered
-                      // window reaches 16 MiB so unknown-size streams cannot amplify browser RAM.
+                      // window reaches 16 MiB so unknown-size streams (both `file` and `hls`/`segments`)
+                      // cannot amplify browser RAM.
                       while (
                         delta > 0 &&
                         pos !== nextConsume &&

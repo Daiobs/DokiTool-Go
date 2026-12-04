@@ -396,3 +396,414 @@ test("B4 archiveItems producer-consumer pipeline: 6-way concurrency speedup, str
     Object.defineProperty(globalThis, "navigator", { value: origNav, configurable: true });
   }
 });
+
+test("B-R2: multi-item HLS/segments ZIP pauses upstream ReadableStream reads at 16 MiB window, propagates async budget/abort with zero unhandled rejections, rolls back retry deltas, and distinguishes OPFS vs Blob memory semantics", async () => {
+  const { mergeSegments, collectArchiveTargetEntries, ARCHIVE_LIMIT_ERROR } = await import(
+    "../src/utils/segmentDownload.ts"
+  );
+  const { createArchiveController } = await import("../src/composables/download/archive.ts");
+  const { getDownloadTarget } = await import("../src/utils/mediaContract.ts");
+  const API_CTX = { apiOrigin: "https://api.example.test" };
+
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+
+  const origFetch = globalThis.fetch;
+  const origCreateObj = URL.createObjectURL;
+  const origRevokeObj = URL.revokeObjectURL;
+  const origDoc = globalThis.document;
+  const origNav = globalThis.navigator;
+
+  try {
+    // 1. Direct unit test: mergeSegments awaits async onDeltaBytes & rolls back on route failure
+    {
+      const events = [];
+      let route0Done = false;
+      globalThis.fetch = async (url) => {
+        const s = String(url);
+        if (s.endsWith("/seg-route0.ts")) {
+          let step = 0;
+          const stream = new ReadableStream({
+            pull(ctrl) {
+              if (step === 0) {
+                step = 1;
+                ctrl.enqueue(new Uint8Array(64 * 1024));
+              } else {
+                route0Done = true;
+                ctrl.error(new Error("mid-stream reset"));
+              }
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "video/mp2t", "Content-Length": String(128 * 1024) },
+          });
+        }
+        return new Response(new Uint8Array(128 * 1024).fill(0x55), {
+          status: 200,
+          headers: { "Content-Type": "video/mp2t", "Content-Length": String(128 * 1024) },
+        });
+      };
+      const blob = await mergeSegments(
+        [{ url: "https://cdn.example.test/seg-route0.ts", routes: ["https://cdn.example.test/seg-route1.ts"] }],
+        {
+          onDeltaBytes: async (delta) => {
+            await new Promise((r) => setTimeout(r, 2));
+            events.push(delta);
+          },
+        },
+      );
+      assert.equal(route0Done, true);
+      assert.equal(blob.size, 128 * 1024);
+      const netDelta = events.reduce((a, b) => a + b, 0);
+      assert.equal(netDelta, 128 * 1024, `retry rollback must yield exact net delta, got events=${JSON.stringify(events)}`);
+      assert.ok(events.includes(-(64 * 1024)), `expected negative rollback delta, got ${JSON.stringify(events)}`);
+    }
+
+    // 2. Async budget error inside onDeltaBytes propagates cleanly out of collectArchiveTargetEntries with 0 retries & 0 unhandled rejections
+    {
+      let segFetches = 0;
+      globalThis.fetch = async (_url, init) => {
+        if (init?.method === "HEAD") {
+          return new Response(null, { status: 200, headers: { "Content-Length": String(64 * 1024) } });
+        }
+        segFetches += 1;
+        return new Response(new Uint8Array(64 * 1024), {
+          status: 200,
+          headers: { "Content-Type": "video/mp2t", "Content-Length": String(64 * 1024) },
+        });
+      };
+      const target = {
+        kind: "segments",
+        item: { id: "s1", type: "video", state: "ready", variants: [] },
+        variant: {
+          id: "v1",
+          state: "ready",
+          metadata: { extension: "ts" },
+          delivery: {
+            kind: "segments",
+            join: "byte_concat",
+            join_evidence: "validated_fragment_layout",
+            pieces: [
+              { sources: [{ id: "p1", url: "https://cdn.example.test/s1.ts", browser_fetch: "allowed" }] },
+              { sources: [{ id: "p2", url: "https://cdn.example.test/s2.ts", browser_fetch: "allowed" }] },
+              { sources: [{ id: "p3", url: "https://cdn.example.test/s3.ts", browser_fetch: "allowed" }] },
+            ],
+          },
+        },
+      };
+      await assert.rejects(
+        () =>
+          collectArchiveTargetEntries({
+            itemId: "s1",
+            target,
+            base: "clip",
+            apiContext: API_CTX,
+            signal: new AbortController().signal,
+            maxArchiveBytes: 500 * 1024 * 1024,
+            currentBytes: 0,
+            onDeltaBytes: async () => {
+              await new Promise((r) => setTimeout(r, 5));
+              throw new Error(ARCHIVE_LIMIT_ERROR);
+            },
+          }),
+        (err) => err instanceof Error && err.message === ARCHIVE_LIMIT_ERROR,
+      );
+      assert.equal(segFetches, 1, "must abort immediately after async onDeltaBytes budget throw without fetching remaining segments");
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(unhandled.length, 0, `unexpected unhandled rejections: ${unhandled}`);
+    }
+
+    // 3. Multi-item segments ZIP exceeding 16 MiB window (4 items x 4 segs x 2 MiB = 32 MiB):
+    //    Verify non-head producers genuinely PAUSE upstream pulls at 16 MiB window on BOTH OPFS and Blob fallback!
+    const runMultiItemSegmentsArchive = async (useOpfs) => {
+      const fakeOpfs = makeFakeOpfsStorage();
+      Object.defineProperty(globalThis, "navigator", {
+        value: useOpfs ? { storage: fakeOpfs.storage } : {},
+        configurable: true,
+      });
+      const capturedBlobs = [];
+      URL.createObjectURL = (blob) => {
+        capturedBlobs.push(blob);
+        return `blob:seg-test/${capturedBlobs.length}`;
+      };
+      URL.revokeObjectURL = () => {};
+      globalThis.document = {
+        createElement: () => ({ click() {}, remove() {}, set href(_) {}, set download(_) {} }),
+        body: { appendChild() {} },
+      };
+
+      const ITEM_COUNT = 4;
+      const SEGS_PER_ITEM = 4;
+      const CHUNK_BYTES = 512 * 1024; // 512 KiB chunks
+      const CHUNKS_PER_SEG = 4; // 2 MiB per segment -> 8 MiB per item -> 32 MiB total (> 16 MiB window!)
+      const SEG_BYTES = CHUNK_BYTES * CHUNKS_PER_SEG;
+
+      let releaseHeadItem0;
+      const headGate = new Promise((r) => {
+        releaseHeadItem0 = r;
+      });
+      let headItem0Paused = false;
+      let totalPulledBytes = 0;
+      let pulledByNonHeadWhileHeadBlocked = 0;
+      const pullCountsPerItem = new Array(ITEM_COUNT).fill(0);
+
+      globalThis.fetch = async (url, init) => {
+        if (init?.method === "HEAD") {
+          return new Response(null, { status: 200, headers: { "Content-Length": String(SEG_BYTES) } });
+        }
+        const m = /seg-(\d+)-(\d+)\.ts$/.exec(String(url));
+        const itemIdx = Number(m[1]);
+        const segIdx = Number(m[2]);
+        let chunksSent = 0;
+        const stream = new ReadableStream(
+          {
+            async pull(controller) {
+              if (init?.signal?.aborted) {
+                controller.error(new DOMException("Aborted", "AbortError"));
+                return;
+              }
+              // Hold item 0 at seg 1 chunk 0 so non-head producers (items 1, 2, 3) race into the 16 MiB window!
+              if (itemIdx === 0 && segIdx === 1 && chunksSent === 0) {
+                headItem0Paused = true;
+                await headGate;
+                if (init?.signal?.aborted) {
+                  controller.error(new DOMException("Aborted", "AbortError"));
+                  return;
+                }
+              }
+              if (chunksSent >= CHUNKS_PER_SEG) {
+                controller.close();
+                return;
+              }
+              const buf = new Uint8Array(CHUNK_BYTES);
+              buf[0] = itemIdx;
+              buf[1] = segIdx;
+              buf[CHUNK_BYTES - 1] = chunksSent;
+              chunksSent += 1;
+              totalPulledBytes += CHUNK_BYTES;
+              pullCountsPerItem[itemIdx] += CHUNK_BYTES;
+              if (itemIdx > 0 && headItem0Paused) {
+                pulledByNonHeadWhileHeadBlocked += CHUNK_BYTES;
+              }
+              controller.enqueue(buf);
+            },
+          },
+          { highWaterMark: 0 },
+        );
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "video/mp2t", "Content-Length": String(SEG_BYTES) },
+        });
+      };
+
+      const items = Array.from({ length: ITEM_COUNT }, (_, i) => ({
+        id: `seg-item-${i}`,
+        index: i + 1,
+        type: "video",
+        state: "ready",
+        variants: [
+          {
+            id: "v1",
+            label: "HD",
+            state: "ready",
+            metadata: { extension: "ts" },
+            delivery: {
+              kind: "segments",
+              join: "byte_concat",
+              join_evidence: "validated_fragment_layout",
+              pieces: Array.from({ length: SEGS_PER_ITEM }, (_, s) => ({
+                sources: [{ id: `p-${i}-${s}`, url: `https://media.example.test/seg-${i}-${s}.ts`, browser_fetch: "allowed" }],
+              })),
+            },
+          },
+        ],
+      }));
+
+      const downloads = [];
+      const videoStore = {
+        resultData: { platform: "demo", title: "SegZip", items },
+        downloads,
+        addDownload: (entry) => {
+          const rec = { id: downloads.length + 1, ...entry };
+          downloads.push(rec);
+          return rec.id;
+        },
+        updateDownload: (id, patch) => {
+          Object.assign(downloads.find((d) => d.id === id), patch);
+        },
+      };
+      const ctrl = createArchiveController({
+        videoStore,
+        showToast: () => {},
+        apiContext: API_CTX,
+        archiveRetries: new Map(),
+        ownsTask: () => true,
+        monitorTransfer: () => ({ receive: () => {}, finish: () => {} }),
+        snapshotTarget: (s, item) => getDownloadTarget(item, s.choice ?? null, API_CTX),
+        preparedSnapshot: (s, item) => ({ ...s, item }),
+        resolvedTarget: async (snap) => ({ item: snap.item, target: getDownloadTarget(snap.item, snap.choice ?? null, API_CTX) }),
+      });
+
+      const runPromise = ctrl.archiveItems(
+        items.map((item, i) => ({ item, choice: { variant_id: "v1" }, version: 1, total: ITEM_COUNT, selectionKey: `seg-${i}` })),
+        useOpfs ? "seg-opfs.zip" : "seg-blob.zip",
+      );
+
+      // Wait for head item 0 to pause and non-head producers to fill the 16 MiB window and stall!
+      for (let t = 0; t < 60 && !headItem0Paused; t++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(headItem0Paused, true, "head item 0 must have reached hold point");
+      await new Promise((r) => setTimeout(r, 80));
+
+      const pausedTotalPulled = totalPulledBytes;
+      // Wait another 60ms to prove upstream pulls have GENUINELY STOPPED (0 extra bytes pulled while paused!)
+      await new Promise((r) => setTimeout(r, 60));
+      const pausedTotalPulledAfterWait = totalPulledBytes;
+
+      assert.equal(
+        pausedTotalPulledAfterWait,
+        pausedTotalPulled,
+        `non-head segments producers kept pulling while window was full (${pausedTotalPulled} -> ${pausedTotalPulledAfterWait})`,
+      );
+      // 16 MiB window + at most 1 in-flight chunk per non-head producer (3 * 512 KiB = 1.5 MiB) -> strictly <= 18 MiB (far below 32 MiB!)
+      assert.ok(
+        pausedTotalPulled <= 18 * 1024 * 1024,
+        `segments backpressure window breached! pulled ${pausedTotalPulled} B while head held (expected <= 18 MiB, total archive = 32 MiB)`,
+      );
+
+      // Release head item 0 and let all 4 items stream to completion
+      releaseHeadItem0();
+      await runPromise;
+
+      assert.equal(downloads[0].status, "completed");
+      assert.equal(totalPulledBytes, 32 * 1024 * 1024);
+      assert.equal(capturedBlobs.length, 1);
+      assert.ok(capturedBlobs[0].size > 32 * 1024 * 1024, "final ZIP must contain all 32 MiB of segment payloads + ZIP headers");
+      if (useOpfs) {
+        // OPFS path: archive bytes were flushed to origin-private disk sink (kept alive during 45s download handoff window)
+        assert.equal(fakeOpfs.files.size, 1, "OPFS path must back the completed archive with a disk-flushed OPFS temp file");
+      } else {
+        // Blob fallback path: no OPFS file created; all 32 MiB ZIP BlobParts reside in RAM until browser download finishes
+        assert.equal(fakeOpfs.files.size, 0, "Blob fallback path must not touch OPFS");
+      }
+      return { pausedTotalPulled, finalBlobSize: capturedBlobs[0].size };
+    };
+
+    const opfsRes = await runMultiItemSegmentsArchive(true);
+    const blobRes = await runMultiItemSegmentsArchive(false);
+    // Both paths enforce identical <= 16 MiB producer-side window pausing; Blob fallback retains final 32 MiB BlobPart[] in RAM
+    assert.ok(opfsRes.pausedTotalPulled <= 18 * 1024 * 1024);
+    assert.ok(blobRes.pausedTotalPulled <= 18 * 1024 * 1024);
+    // OPFS patches Local File Headers in-place via writeAt; append-only Blob fallback emits 16-byte ZIP Data Descriptor per entry (4 * 16 = 64 B)
+    assert.equal(blobRes.finalBlobSize, opfsRes.finalBlobSize + 4 * 16);
+
+    // 4. Abort while non-head segments producers are paused at the 16 MiB window -> immediate clean cancel & 0 unhandled rejections
+    {
+      const fakeOpfs = makeFakeOpfsStorage();
+      Object.defineProperty(globalThis, "navigator", {
+        value: { storage: fakeOpfs.storage },
+        configurable: true,
+      });
+      let headBlocked = false;
+      globalThis.fetch = async (url, init) => {
+        if (init?.method === "HEAD") {
+          return new Response(null, { status: 200, headers: { "Content-Length": String(10 * 1024 * 1024) } });
+        }
+        const isHead = String(url).includes("abort-0-");
+        let sent = 0;
+        const stream = new ReadableStream(
+          {
+            async pull(controller) {
+              if (init?.signal?.aborted) {
+                controller.error(new DOMException("Aborted", "AbortError"));
+                return;
+              }
+              if (isHead && sent === 1) {
+                headBlocked = true;
+                await new Promise((_r, rej) => {
+                  init?.signal?.addEventListener("abort", () => rej(new DOMException("Aborted", "AbortError")), { once: true });
+                });
+              }
+              if (sent >= 20) {
+                controller.close();
+                return;
+              }
+              sent += 1;
+              controller.enqueue(new Uint8Array(512 * 1024));
+            },
+          },
+          { highWaterMark: 0 },
+        );
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "video/mp2t", "Content-Length": String(10 * 1024 * 1024) },
+        });
+      };
+      const abortItems = Array.from({ length: 3 }, (_, i) => ({
+        id: `ab-${i}`,
+        index: i + 1,
+        type: "video",
+        state: "ready",
+        variants: [{
+          id: "v1",
+          state: "ready",
+          metadata: { extension: "ts" },
+          delivery: {
+            kind: "segments",
+            join: "byte_concat",
+            join_evidence: "validated_fragment_layout",
+            pieces: [
+              { sources: [{ id: `abp-${i}`, url: `https://media.example.test/abort-${i}-0.ts`, browser_fetch: "allowed" }] },
+            ],
+          },
+        }],
+      }));
+      const dlAbort = [];
+      const storeAbort = {
+        resultData: { platform: "demo", title: "AbortSeg", items: abortItems },
+        downloads: dlAbort,
+        addDownload: (e) => {
+          const r = { id: dlAbort.length + 1, ...e };
+          dlAbort.push(r);
+          return r.id;
+        },
+        updateDownload: (id, p) => Object.assign(dlAbort.find((d) => d.id === id), p),
+      };
+      const ctrl = createArchiveController({
+        videoStore: storeAbort,
+        showToast: () => {},
+        apiContext: API_CTX,
+        archiveRetries: new Map(),
+        ownsTask: () => true,
+        monitorTransfer: () => ({ receive: () => {}, finish: () => {} }),
+        snapshotTarget: (s, item) => getDownloadTarget(item, s.choice ?? null, API_CTX),
+        preparedSnapshot: (s, item) => ({ ...s, item }),
+        resolvedTarget: async (snap) => ({ item: snap.item, target: getDownloadTarget(snap.item, snap.choice ?? null, API_CTX) }),
+      });
+      const p = ctrl.archiveItems(
+        abortItems.map((item, i) => ({ item, choice: { variant_id: "v1" }, version: 1, total: 3, selectionKey: `ab-${i}` })),
+        "abort-seg.zip",
+      );
+      for (let t = 0; t < 60 && !headBlocked; t++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await new Promise((r) => setTimeout(r, 60));
+      dlAbort[0].abortController.abort();
+      await p;
+      assert.equal(dlAbort[0].status, "cancelled");
+      assert.equal(fakeOpfs.files.size, 0, "aborted OPFS ZIP temp file deleted immediately");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(unhandled.length, 0, `unexpected unhandled rejections after abort: ${unhandled}`);
+    }
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    globalThis.fetch = origFetch;
+    URL.createObjectURL = origCreateObj;
+    URL.revokeObjectURL = origRevokeObj;
+    globalThis.document = origDoc;
+    Object.defineProperty(globalThis, "navigator", { value: origNav, configurable: true });
+  }
+});
