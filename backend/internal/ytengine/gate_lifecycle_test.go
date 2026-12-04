@@ -13,6 +13,7 @@ func gateLeases(e *Engine) int {
 }
 
 func TestGateExtractSharedConcurrencyAndCancellation(t *testing.T) {
+	t.Parallel()
 	bin, hashes := writeFakeYTDLP(t, "sleep 30")
 	e, err := New(Config{BinaryPath: bin, AllowedHashes: hashes, Resolver: &countingGateResolver{}, GatePorts: testGatePorts(t, 2)})
 	if err != nil {
@@ -63,6 +64,7 @@ func TestGateExtractSharedConcurrencyAndCancellation(t *testing.T) {
 }
 
 func TestGateExtractCompletionReleasesPorts(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, script string
 		timeout      bool
@@ -73,8 +75,13 @@ func TestGateExtractCompletionReleasesPorts(t *testing.T) {
 		{"timeout", "sleep 30", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			bin, hashes := writeFakeYTDLP(t, tc.script)
-			e, err := New(Config{BinaryPath: bin, AllowedHashes: hashes, Resolver: &countingGateResolver{}, MaxConcurrency: 1, GatePorts: testGatePorts(t, 1), Timeout: 2 * time.Second})
+			timeout := 5 * time.Second
+			if tc.timeout {
+				timeout = 2 * time.Second
+			}
+			e, err := New(Config{BinaryPath: bin, AllowedHashes: hashes, Resolver: &countingGateResolver{}, MaxConcurrency: 1, GatePorts: testGatePorts(t, 1), Timeout: timeout})
 			if err != nil {
 				t.Fatal(err)
 			}

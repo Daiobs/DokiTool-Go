@@ -209,14 +209,17 @@ func TestPullWorkerRebuildsConnectionAfterFastEmpty204s(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	w.baseBackoff = 30 * time.Millisecond
+	w.maxBackoff = 300 * time.Millisecond
+	w.fastEmptyThreshold = 30 * time.Millisecond
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- w.Run(ctx) }()
 
-	// Wait up to 9s (1s + 2s + 4s backoffs across 3 fast-204 retries -> CloseIdleConnections -> fresh conns).
-	deadline := time.After(9 * time.Second)
+	// Wait for 3 fast-204 retries (30ms + 60ms + 120ms backoffs) -> CloseIdleConnections -> fresh conns.
+	deadline := time.After(5 * time.Second)
 	for {
 		b.mu.Lock()
 		n := len(b.waiting)
@@ -257,9 +260,9 @@ func TestPullWorkerNormalLongPollAndReceiptKeepConnection(t *testing.T) {
 	var slowPolls atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.EscapedPath() == ClaimPath && slowPolls.Add(1) <= 3*pullWorkers {
-			// Normal >=1s empty 204 poll must not be treated as an instant-204 anomaly.
+			// Normal >=fastEmptyThreshold empty 204 poll must not be treated as an instant-204 anomaly.
 			select {
-			case <-time.After(1050 * time.Millisecond):
+			case <-time.After(110 * time.Millisecond):
 			case <-r.Context().Done():
 			}
 			w.WriteHeader(http.StatusNoContent)
@@ -283,15 +286,18 @@ func TestPullWorkerNormalLongPollAndReceiptKeepConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	w.baseBackoff = 30 * time.Millisecond
+	w.maxBackoff = 300 * time.Millisecond
+	w.fastEmptyThreshold = 80 * time.Millisecond
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- w.Run(ctx) }()
 
-	// Wait for the >=1s empty 204 polls (plus their backoffs) to finish and all pullWorkers claims to register on b,
-	// then run 3 fast (<1s) job deliveries in a row reusing the existing pooled connections.
-	deadline := time.After(14 * time.Second)
+	// Wait for the >=fastEmptyThreshold empty 204 polls (plus their backoffs) to finish and all pullWorkers claims to register on b,
+	// then run 3 fast (<fastEmptyThreshold) job deliveries in a row reusing the existing pooled connections.
+	deadline := time.After(5 * time.Second)
 	for {
 		b.mu.Lock()
 		n := len(b.waiting)
@@ -465,6 +471,8 @@ func TestPullWorkerNoBackoffOnLeaseTimeoutOrResultError(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		w.baseBackoff = 80 * time.Millisecond
+		w.maxBackoff = 800 * time.Millisecond
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		loopDone := make(chan error, 1)
@@ -472,7 +480,7 @@ func TestPullWorkerNoBackoffOnLeaseTimeoutOrResultError(t *testing.T) {
 
 		select {
 		case <-thirdClaim:
-		case <-time.After(5 * time.Second):
+		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for backed-off claim retries")
 		}
 		cancel()
@@ -480,11 +488,11 @@ func TestPullWorkerNoBackoffOnLeaseTimeoutOrResultError(t *testing.T) {
 
 		mu.Lock()
 		defer mu.Unlock()
-		if firstBackoff := claimTimes[1].Sub(claimTimes[0]); firstBackoff < 900*time.Millisecond {
-			t.Fatalf("claim network error did not back off ~1s: got %v", firstBackoff)
+		if firstBackoff := claimTimes[1].Sub(claimTimes[0]); firstBackoff < 65*time.Millisecond {
+			t.Fatalf("claim network error did not back off ~80ms: got %v", firstBackoff)
 		}
-		if secondBackoff := claimTimes[2].Sub(claimTimes[1]); secondBackoff < 1800*time.Millisecond {
-			t.Fatalf("claim HTTP 502 did not double backoff ~2s: got %v", secondBackoff)
+		if secondBackoff := claimTimes[2].Sub(claimTimes[1]); secondBackoff < 135*time.Millisecond {
+			t.Fatalf("claim HTTP 502 did not double backoff ~160ms: got %v", secondBackoff)
 		}
 	})
 }

@@ -169,6 +169,7 @@ JSON
 }
 
 func TestSubprocessCancellationAndStderrClassification(t *testing.T) {
+	t.Parallel()
 	sleepScript := `
 sleep 10
 `
@@ -211,7 +212,9 @@ sleep 10
 		{"ERROR: [facebook] 123456: The video is not available, Facebook said: \"You must log in to continue.\"", CodeUpstreamBlocked, false, ""},
 		{"ERROR: [facebook] 123456: Cannot parse data; please report this issue on https://github.com/yt-dlp/yt-dlp/issues", CodeUpstreamBlocked, false, ""},
 	}
-	for _, tc := range cases {
+	// Verify stderr classification (pure unit check + single parameterized subprocess fixture to avoid 9x script exec overhead)
+	var caseBranches strings.Builder
+	for idx, tc := range cases {
 		classified := classifyStderr(tc.stderr, errors.New("exit status 1"))
 		if classified.Code != tc.wantCode || classified.Retryable != tc.wantRetryable {
 			t.Fatalf("classifyStderr(%q) = (code=%s, retryable=%v), want (code=%s, retryable=%v)",
@@ -223,16 +226,23 @@ sleep 10
 		if strings.Contains(classified.Message, "推文") {
 			t.Fatalf("classifyStderr(%q).Message must be platform-neutral, got %q", tc.stderr, classified.Message)
 		}
-		errBin, errHashes := writeFakeYTDLP(t, "echo '"+tc.stderr+"' >&2\nexit 1")
-		errEng, err := New(Config{BinaryPath: errBin, AllowedHashes: errHashes})
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, extractErr := errEng.Extract(context.Background(), "https://x.com/i/status/123")
-		var eErr *Error
-		if !errors.As(extractErr, &eErr) || eErr.Code != tc.wantCode || eErr.Retryable != tc.wantRetryable {
-			t.Fatalf("stderr %q => %#v (%v), want code=%s retryable=%v", tc.stderr, eErr, extractErr, tc.wantCode, tc.wantRetryable)
-		}
+		fmt.Fprintf(&caseBranches, "  *case-%d)\n    printf '%%s\\n' '%s' >&2\n    exit 1\n    ;;\n", idx, tc.stderr)
+	}
+	errScript := "target=\"\"\nfor arg in \"$@\"; do target=\"$arg\"; done\ncase \"$target\" in\n" + caseBranches.String() + "esac\nexit 1\n"
+	errBin, errHashes := writeFakeYTDLP(t, errScript)
+	errEng, err := New(Config{BinaryPath: errBin, AllowedHashes: errHashes, MaxConcurrency: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for idx, tc := range cases {
+		t.Run(fmt.Sprintf("stderr_%d", idx), func(t *testing.T) {
+			t.Parallel()
+			_, extractErr := errEng.Extract(context.Background(), fmt.Sprintf("https://x.com/i/status/case-%d", idx))
+			var eErr *Error
+			if !errors.As(extractErr, &eErr) || eErr.Code != tc.wantCode || eErr.Retryable != tc.wantRetryable {
+				t.Fatalf("stderr %q => %#v (%v), want code=%s retryable=%v", tc.stderr, eErr, extractErr, tc.wantCode, tc.wantRetryable)
+			}
+		})
 	}
 
 	// Missing binary / generic "not found" errors must stay retryable UPSTREAM_UNAVAILABLE rather than CONTENT_UNAVAILABLE.
@@ -300,6 +310,7 @@ func TestPathDiscoveryAndSHA256Verification(t *testing.T) {
 }
 
 func TestCrossPlatformSharedConcurrencyLimitAndRelease(t *testing.T) {
+	t.Parallel()
 	coordDir := t.TempDir()
 	countFile := filepath.Join(coordDir, "invocations.log")
 	releaseFile := filepath.Join(coordDir, "release.flag")
@@ -473,6 +484,7 @@ echo '{"id":"ok","formats":[{"format_id":"18","url":"https://video.twimg.com/ext
 }
 
 func TestExtractSlotLifecycleAcrossSuccessFailureTimeoutAndCancel(t *testing.T) {
+	t.Parallel()
 	coordDir := t.TempDir()
 	countFile := filepath.Join(coordDir, "invocations.log")
 	startedCancelFile := filepath.Join(coordDir, "started_cancel")
@@ -597,6 +609,7 @@ func (s stubResolver) LookupNetIP(_ context.Context, _, host string) ([]netip.Ad
 }
 
 func TestOutboundSecurityGateAndDNSProtection(t *testing.T) {
+	t.Parallel()
 	binPath, hashes := writeFakeYTDLP(t, `echo '{"id":"should-not-run"}'`)
 	resolver := stubResolver{
 		ips: map[string][]netip.Addr{

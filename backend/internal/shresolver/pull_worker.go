@@ -35,14 +35,17 @@ var errPullAuth = errors.New("Shanghai pull credential rejected")
 // to MinPullWorkers..MaxPullWorkers). Only the pinned Japanese control endpoints
 // receive its bearer. Detail lookups and media probes use separate transports.
 type PullWorker struct {
-	origin       string
-	token        string
-	workers      int
-	control      fetch.Executor
-	detail       fetch.Executor
-	bilibili     fetch.Executor
-	bilibiliDASH bool
-	probe        originalProbe
+	origin             string
+	token              string
+	workers            int
+	control            fetch.Executor
+	detail             fetch.Executor
+	bilibili           fetch.Executor
+	bilibiliDASH       bool
+	probe              originalProbe
+	baseBackoff        time.Duration
+	maxBackoff         time.Duration
+	fastEmptyThreshold time.Duration
 }
 
 func NewPullWorker(origin, token string, control fetch.Executor, p originalProbe) (*PullWorker, error) {
@@ -284,7 +287,19 @@ func (w *PullWorker) runOnce(ctx context.Context) (bool, error) {
 }
 
 func (w *PullWorker) runLoop(ctx context.Context) error {
-	backoff := time.Second
+	baseBackoff := w.baseBackoff
+	if baseBackoff <= 0 {
+		baseBackoff = time.Second
+	}
+	maxBackoff := w.maxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = 10 * time.Second
+	}
+	fastEmptyThreshold := w.fastEmptyThreshold
+	if fastEmptyThreshold <= 0 {
+		fastEmptyThreshold = time.Second
+	}
+	backoff := baseBackoff
 	fastEmpty := 0
 	for ctx.Err() == nil {
 		start := time.Now()
@@ -296,11 +311,11 @@ func (w *PullWorker) runLoop(ctx context.Context) error {
 			return err
 		}
 		if claimed || (err == nil && time.Since(start) >= PullWait/2) {
-			backoff = time.Second
+			backoff = baseBackoff
 			fastEmpty = 0
 			continue
 		}
-		if err == nil && time.Since(start) < time.Second {
+		if err == nil && time.Since(start) < fastEmptyThreshold {
 			fastEmpty++
 			if fastEmpty >= 3 {
 				fastEmpty = 0
@@ -319,7 +334,7 @@ func (w *PullWorker) runLoop(ctx context.Context) error {
 			return ctx.Err()
 		case <-timer.C:
 		}
-		backoff = min(2*backoff, 10*time.Second)
+		backoff = min(2*backoff, maxBackoff)
 	}
 	return ctx.Err()
 }

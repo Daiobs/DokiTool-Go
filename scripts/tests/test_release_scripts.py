@@ -8,6 +8,7 @@ tag-based rollback without touching any host system or external network.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
@@ -105,7 +106,7 @@ exit 1
 """,
         )
 
-        # Reusable systemctl shim: bash fast-path for simple verbs, Python drop-in resolver for show/fail-start
+        # Reusable pure-bash + POSIX awk systemctl shim (zero Python cold starts per invocation)
         _write_exec(
             bin_dir / "systemctl",
             """#!/usr/bin/env bash
@@ -128,65 +129,88 @@ case "$cmd" in
     fi
     ;;
 esac
-exec "${DOKITOOL_PYTHON_BIN:-python3}" - "$@" <<'PY'
-import os, sys
-from pathlib import Path
 
-dropin_dir = Path(os.environ["MOCK_DROPIN_DIR"])
-args = sys.argv[1:]
-cmd = args[0] if args else ""
+resolve_dropin_prop() {
+  local want="$1"
+  local files=()
+  LC_ALL=C
+  shopt -s nullglob
+  files=("$MOCK_DROPIN_DIR"/*.conf)
+  shopt -u nullglob
+  if [ "${#files[@]}" -eq 0 ]; then
+    return 0
+  fi
+  awk -v want="$want" '
+    FNR == 1 { in_service = 0 }
+    {
+      line = $0
+      sub(/^[ \t\r]+/, "", line)
+      sub(/[ \t\r]+$/, "", line)
+      if (line == "" || substr(line, 1, 1) == "#") next
+      if (substr(line, 1, 1) == "[" && substr(line, length(line), 1) == "]") {
+        in_service = (tolower(line) == "[service]")
+        next
+      }
+      if (!in_service) next
+      if (substr(line, 1, 10) == "ExecStart=") {
+        val = substr(line, 11)
+        sub(/^[ \t]+/, "", val)
+        sub(/[ \t]+$/, "", val)
+        if (val != "") exec_start = val
+      } else if (substr(line, 1, 11) == "ExecReload=") {
+        val = substr(line, 12)
+        sub(/^[ \t]+/, "", val)
+        sub(/[ \t]+$/, "", val)
+        if (val != "") exec_reload = val
+      }
+    }
+    END {
+      if (want == "ExecStart") printf "%s", exec_start
+      else if (want == "ExecReload") printf "%s", exec_reload
+    }
+  ' "${files[@]}"
+}
 
-def resolve_dropins():
-    exec_start = ""
-    exec_reload = ""
-    for conf in sorted(dropin_dir.glob("*.conf"), key=lambda p: p.name.encode("utf-8")):
-        in_service = False
-        for raw in conf.read_text(encoding="utf-8").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("[") and line.endswith("]"):
-                in_service = line.lower() == "[service]"
-                continue
-            if not in_service:
-                continue
-            if line.startswith("ExecStart="):
-                val = line[len("ExecStart="):].strip()
-                if val:
-                    exec_start = val
-            elif line.startswith("ExecReload="):
-                val = line[len("ExecReload="):].strip()
-                if val:
-                    exec_reload = val
-    return exec_start, exec_reload
+if [ "$cmd" = "start" ]; then
+  exec_start="$(resolve_dropin_prop ExecStart)"
+  if [ -n "${MOCK_SYSTEMCTL_START_LOG:-}" ]; then
+    printf '%s\\n' "$exec_start" >> "$MOCK_SYSTEMCTL_START_LOG"
+  fi
+  if [ -n "${MOCK_SYSTEMCTL_FAIL_START_SUBSTR:-}" ] && [[ "$exec_start" == *"$MOCK_SYSTEMCTL_FAIL_START_SUBSTR"* ]]; then
+    exit 1
+  fi
+  exit 0
+fi
 
-if cmd == "start":
-    exec_start, _ = resolve_dropins()
-    start_log = os.environ.get("MOCK_SYSTEMCTL_START_LOG", "")
-    if start_log:
-        with open(start_log, "a", encoding="utf-8") as fh:
-            fh.write(exec_start + "\\n")
-    fail_sub = os.environ.get("MOCK_SYSTEMCTL_FAIL_START_SUBSTR", "")
-    if fail_sub and fail_sub in exec_start:
-        sys.exit(1)
-    sys.exit(0)
-
-if cmd == "show":
-    prop = ""
-    for i, tok in enumerate(args):
-        if tok == "-p" and i + 1 < len(args):
-            prop = args[i + 1]
-    if prop == "MainPID":
-        print("0")
-        sys.exit(0)
-    exec_start, exec_reload = resolve_dropins()
-    if prop == "ExecStart":
-        print("ExecStart={ path=/bin/dokitool ; argv[]=" + exec_start + " ; }")
-    elif prop == "ExecReload":
-        print("ExecReload={ path=/bin/kill ; argv[]=" + exec_reload + " ; }" if exec_reload else "")
-    sys.exit(0)
-sys.exit(0)
-PY
+if [ "$cmd" = "show" ]; then
+  prop=""
+  shift
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "-p" ] && [ "$#" -ge 2 ]; then
+      prop="$2"
+      shift 2
+    else
+      shift
+    fi
+  done
+  if [ "$prop" = "MainPID" ]; then
+    echo "0"
+    exit 0
+  fi
+  if [ "$prop" = "ExecStart" ]; then
+    exec_start="$(resolve_dropin_prop ExecStart)"
+    printf 'ExecStart={ path=/bin/dokitool ; argv[]=%s ; }\\n' "$exec_start"
+  elif [ "$prop" = "ExecReload" ]; then
+    exec_reload="$(resolve_dropin_prop ExecReload)"
+    if [ -n "$exec_reload" ]; then
+      printf 'ExecReload={ path=/bin/kill ; argv[]=%s ; }\\n' "$exec_reload"
+    else
+      printf '\\n'
+    fi
+  fi
+  exit 0
+fi
+exit 0
 """,
         )
 
@@ -408,32 +432,21 @@ exit 22
             self.assertIn("ExecReload=/bin/kill -HUP $MAINPID", rb_dropin)
 
     def test_deploy_refuses_higher_precedence_shadowing_dropin(self) -> None:
-        # Case 1: 90-release-exec.conf sorts BEFORE a33-transport-exp.conf ('9' < 'a') -> MUST fail closed
-        with tempfile.TemporaryDirectory() as raw_tmp:
-            sb = self._setup_sandbox(Path(raw_tmp), exec_args_conf="inherit", dropin_filename="90-release-exec.conf")
-            proc = subprocess.run(
-                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
-                env=sb["env"],  # type: ignore[arg-type]
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("a33-transport-exp.conf", proc.stderr)
-            self.assertFalse((sb["releases_root"] / NEW_SHA).exists())  # type: ignore[operator]
-
-        # Case 2: Empty ExecStart= or spaced 'ExecStart = ...' in a higher-precedence drop-in MUST fail closed
-        for label, extra_body in (
-            ("empty-clear", "[Service]\nExecStart=\n"),
-            ("spaced-override", "[Service]\nExecStart = /usr/bin/true\n"),
-        ):
-            with self.subTest(case=label), tempfile.TemporaryDirectory() as raw_tmp:
+        def _run_case(
+            *,
+            dropin_filename: str,
+            extra_dropins: dict[str, str] | None = None,
+            corrupt_a33: str | None = None,
+        ) -> tuple[int, str, bool]:
+            with tempfile.TemporaryDirectory() as raw_tmp:
                 sb = self._setup_sandbox(
                     Path(raw_tmp),
                     exec_args_conf="inherit",
-                    dropin_filename="zm-release-exec.conf",
-                    extra_dropins={"zz-conflict.conf": extra_body},
+                    dropin_filename=dropin_filename,
+                    extra_dropins=extra_dropins,
                 )
+                if corrupt_a33 is not None:
+                    (sb["dropin_dir"] / "a33-transport-exp.conf").write_text(corrupt_a33, encoding="utf-8")  # type: ignore[operator]
                 proc = subprocess.run(
                     ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
                     env=sb["env"],  # type: ignore[arg-type]
@@ -441,58 +454,61 @@ exit 22
                     text=True,
                     check=False,
                 )
-                self.assertNotEqual(proc.returncode, 0)
-                self.assertIn("zz-conflict.conf", proc.stderr)
+                return proc.returncode, proc.stderr, (sb["releases_root"] / NEW_SHA).exists()  # type: ignore[operator]
 
-        # Case 3: Commented '# ExecStart=' or [Unit] section in a higher drop-in does NOT false-positive
-        with tempfile.TemporaryDirectory() as raw_tmp:
-            sb = self._setup_sandbox(
-                Path(raw_tmp),
-                exec_args_conf="inherit",
+        # Run independent shadowing sandboxes concurrently while asserting deterministically on main thread.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_case1 = pool.submit(_run_case, dropin_filename="90-release-exec.conf")
+            f_case2_empty = pool.submit(
+                _run_case,
+                dropin_filename="zm-release-exec.conf",
+                extra_dropins={"zz-conflict.conf": "[Service]\nExecStart=\n"},
+            )
+            f_case2_spaced = pool.submit(
+                _run_case,
+                dropin_filename="zm-release-exec.conf",
+                extra_dropins={"zz-conflict.conf": "[Service]\nExecStart = /usr/bin/true\n"},
+            )
+            f_case3 = pool.submit(
+                _run_case,
                 dropin_filename="zm-release-exec.conf",
                 extra_dropins={
                     "zz-env-only.conf": "[Unit]\nDescription=harmless\n[Service]\n# ExecStart=/ignored\nEnvironment=FOO=bar\n"
                 },
             )
-            proc = subprocess.run(
-                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
-                env=sb["env"],  # type: ignore[arg-type]
-                capture_output=True,
-                text=True,
-                check=False,
+            f_case4 = pool.submit(_run_case, dropin_filename=".zz-release.conf")
+            f_case5 = pool.submit(
+                _run_case,
+                dropin_filename="zz-release-exec.conf",
+                corrupt_a33="[Service]\nExecStart=\nExecStart=/bin/dokitool serve -listen 127.0.0.1:19963 $BAD \\\n",
             )
-            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+        # Case 1: 90-release-exec.conf sorts BEFORE a33-transport-exp.conf ('9' < 'a') -> MUST fail closed
+        rc1, err1, exists1 = f_case1.result()
+        self.assertNotEqual(rc1, 0)
+        self.assertIn("a33-transport-exp.conf", err1)
+        self.assertFalse(exists1)
+
+        # Case 2: Empty ExecStart= or spaced 'ExecStart = ...' in a higher-precedence drop-in MUST fail closed
+        for label, fut in (("empty-clear", f_case2_empty), ("spaced-override", f_case2_spaced)):
+            with self.subTest(case=label):
+                rc2, err2, _ = fut.result()
+                self.assertNotEqual(rc2, 0)
+                self.assertIn("zz-conflict.conf", err2)
+
+        # Case 3: Commented '# ExecStart=' or [Unit] section in a higher drop-in does NOT false-positive
+        rc3, err3, _ = f_case3.result()
+        self.assertEqual(rc3, 0, msg=err3)
 
         # Case 4: Leading-dot DROPIN_FILENAME (.zz-release.conf) is rejected fail-closed
-        with tempfile.TemporaryDirectory() as raw_tmp:
-            sb = self._setup_sandbox(Path(raw_tmp), exec_args_conf="inherit", dropin_filename=".zz-release.conf")
-            proc = subprocess.run(
-                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
-                env=sb["env"],  # type: ignore[arg-type]
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("invalid DROPIN_FILENAME", proc.stderr)
+        rc4, err4, _ = f_case4.result()
+        self.assertNotEqual(rc4, 0)
+        self.assertIn("invalid DROPIN_FILENAME", err4)
 
         # Case 5: Systemd metacharacters (backslash / $) in inherited active ExecStart are rejected
-        with tempfile.TemporaryDirectory() as raw_tmp:
-            sb = self._setup_sandbox(Path(raw_tmp), exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
-            bad_conf = sb["dropin_dir"] / "a33-transport-exp.conf"  # type: ignore[operator]
-            bad_conf.write_text(
-                "[Service]\nExecStart=\nExecStart=/bin/dokitool serve -listen 127.0.0.1:19963 $BAD \\\n",
-                encoding="utf-8",
-            )
-            proc = subprocess.run(
-                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
-                env=sb["env"],  # type: ignore[arg-type]
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("disallowed characters", proc.stderr)
+        rc5, err5, _ = f_case5.result()
+        self.assertNotEqual(rc5, 0)
+        self.assertIn("disallowed characters", err5)
 
     def test_deploy_refuses_explicit_exec_args_drift(self) -> None:
         with tempfile.TemporaryDirectory() as raw_tmp:
@@ -531,179 +547,233 @@ exit 22
             self.assertFalse((sb["releases_root"] / NEW_SHA).exists())  # type: ignore[operator]
 
     def test_rollback_auto_recovers_on_start_and_smoke_failure_preserving_target_dir(self) -> None:
+        def _run_case1() -> dict[str, object]:
+            with tempfile.TemporaryDirectory() as raw_tmp:
+                tmp = Path(raw_tmp)
+                sb = self._setup_sandbox(tmp, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+                deploy = subprocess.run(
+                    ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                    env=sb["env"],  # type: ignore[arg-type]
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                new_fe = (sb["releases_root"] / NEW_SHA / "frontend" / "dist").resolve()  # type: ignore[operator]
+                pre_dropin = (sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8")  # type: ignore[operator]
+                start_log = tmp / "state" / "systemctl-starts.log"
+                sb["env"]["MOCK_SYSTEMCTL_FAIL_START_SUBSTR"] = OLD_SHA  # type: ignore[index]
+                sb["env"]["MOCK_SYSTEMCTL_START_LOG"] = str(start_log)  # type: ignore[index]
+                rb = subprocess.run(
+                    ["bash", str(ROLLBACK_SCRIPT), "--release=build-1111111"],
+                    env=sb["env"],  # type: ignore[arg-type]
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return {
+                    "deploy_rc": deploy.returncode,
+                    "deploy_stderr": deploy.stderr,
+                    "pre_dropin": pre_dropin,
+                    "post_dropin": (sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8"),  # type: ignore[operator]
+                    "rb_rc": rb.returncode,
+                    "rb_stderr": rb.stderr,
+                    "fe_matches": sb["frontend_symlink"].resolve() == new_fe,  # type: ignore[union-attr]
+                    "old_bin_exists": (sb["releases_root"] / OLD_SHA / "bin" / "dokitool").is_file(),  # type: ignore[operator]
+                    "starts": start_log.read_text(encoding="utf-8").splitlines() if start_log.exists() else [],
+                }
+
+        def _run_case2() -> dict[str, object]:
+            with tempfile.TemporaryDirectory() as raw_tmp:
+                tmp = Path(raw_tmp)
+                sb = self._setup_sandbox(tmp, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+                deploy = subprocess.run(
+                    ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                    env=sb["env"],  # type: ignore[arg-type]
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                new_fe = (sb["releases_root"] / NEW_SHA / "frontend" / "dist").resolve()  # type: ignore[operator]
+                pre_dropin = (sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8")  # type: ignore[operator]
+                sb["env"]["MOCK_FAIL_SMOKE"] = "1"  # type: ignore[index]
+                rb = subprocess.run(
+                    ["bash", str(ROLLBACK_SCRIPT), "--release=build-1111111"],
+                    env=sb["env"],  # type: ignore[arg-type]
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return {
+                    "deploy_rc": deploy.returncode,
+                    "deploy_stderr": deploy.stderr,
+                    "pre_dropin": pre_dropin,
+                    "post_dropin": (sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8"),  # type: ignore[operator]
+                    "rb_rc": rb.returncode,
+                    "rb_stderr": rb.stderr,
+                    "fe_matches": sb["frontend_symlink"].resolve() == new_fe,  # type: ignore[union-attr]
+                    "old_bin_exists": (sb["releases_root"] / OLD_SHA / "bin" / "dokitool").is_file(),  # type: ignore[operator]
+                }
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_run_case1)
+            f2 = pool.submit(_run_case2)
+        c1 = f1.result()
+        c2 = f2.result()
+
         # Case 1: systemctl start fails when switching to OLD_SHA -> restores NEW_SHA drop-in & restarts service
-        with tempfile.TemporaryDirectory() as raw_tmp:
-            tmp = Path(raw_tmp)
-            sb = self._setup_sandbox(tmp, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
-            deploy = subprocess.run(
-                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
-                env=sb["env"],  # type: ignore[arg-type]
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(deploy.returncode, 0, msg=deploy.stderr)
-            new_fe = (sb["releases_root"] / NEW_SHA / "frontend" / "dist").resolve()  # type: ignore[operator]
-            pre_dropin = (sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8")  # type: ignore[operator]
-            self.assertIn(f"/{NEW_SHA}/bin/dokitool", pre_dropin)
-
-            # Configure mock systemctl so `start` fails whenever resolved ExecStart targets OLD_SHA
-            start_log = tmp / "state" / "systemctl-starts.log"
-            sb["env"]["MOCK_SYSTEMCTL_FAIL_START_SUBSTR"] = OLD_SHA  # type: ignore[index]
-            sb["env"]["MOCK_SYSTEMCTL_START_LOG"] = str(start_log)  # type: ignore[index]
-
-            rb = subprocess.run(
-                ["bash", str(ROLLBACK_SCRIPT), "--release=build-1111111"],
-                env=sb["env"],  # type: ignore[arg-type]
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(rb.returncode, 0)
-            self.assertIn("automatic recovery", rb.stderr)
-            self.assertEqual((sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8"), pre_dropin)  # type: ignore[operator]
-            self.assertEqual(sb["frontend_symlink"].resolve(), new_fe)  # type: ignore[union-attr]
-            # Target release dir on disk MUST NOT be deleted by rollback recovery
-            self.assertTrue((sb["releases_root"] / OLD_SHA / "bin" / "dokitool").is_file())  # type: ignore[operator]
-            starts = start_log.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(starts), 2)
-            self.assertIn(OLD_SHA, starts[0])
-            self.assertIn(NEW_SHA, starts[1])
+        self.assertEqual(c1["deploy_rc"], 0, msg=str(c1["deploy_stderr"]))
+        self.assertIn(f"/{NEW_SHA}/bin/dokitool", str(c1["pre_dropin"]))
+        self.assertNotEqual(c1["rb_rc"], 0)
+        self.assertIn("automatic recovery", str(c1["rb_stderr"]))
+        self.assertEqual(c1["post_dropin"], c1["pre_dropin"])
+        self.assertTrue(c1["fe_matches"])
+        self.assertTrue(c1["old_bin_exists"])
+        starts = c1["starts"]
+        assert isinstance(starts, list)
+        self.assertEqual(len(starts), 2)
+        self.assertIn(OLD_SHA, starts[0])
+        self.assertIn(NEW_SHA, starts[1])
 
         # Case 2: Post-switch smoke check fails -> restores pre-rollback drop-in & frontend symlink
-        with tempfile.TemporaryDirectory() as raw_tmp:
-            tmp = Path(raw_tmp)
-            sb = self._setup_sandbox(tmp, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
-            deploy = subprocess.run(
-                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
-                env=sb["env"],  # type: ignore[arg-type]
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(deploy.returncode, 0, msg=deploy.stderr)
-            new_fe = (sb["releases_root"] / NEW_SHA / "frontend" / "dist").resolve()  # type: ignore[operator]
-            pre_dropin = (sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8")  # type: ignore[operator]
-
-            # Break public /api/platforms smoke check during rollback
-            sb["env"]["MOCK_FAIL_SMOKE"] = "1"  # type: ignore[index]
-
-            rb = subprocess.run(
-                ["bash", str(ROLLBACK_SCRIPT), "--release=build-1111111"],
-                env=sb["env"],  # type: ignore[arg-type]
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(rb.returncode, 0)
-            self.assertIn("post-rollback smoke checks failed", rb.stderr)
-            self.assertEqual((sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8"), pre_dropin)  # type: ignore[operator]
-            self.assertEqual(sb["frontend_symlink"].resolve(), new_fe)  # type: ignore[union-attr]
-            self.assertTrue((sb["releases_root"] / OLD_SHA / "bin" / "dokitool").is_file())  # type: ignore[operator]
+        self.assertEqual(c2["deploy_rc"], 0, msg=str(c2["deploy_stderr"]))
+        self.assertNotEqual(c2["rb_rc"], 0)
+        self.assertIn("post-rollback smoke checks failed", str(c2["rb_stderr"]))
+        self.assertEqual(c2["post_dropin"], c2["pre_dropin"])
+        self.assertTrue(c2["fe_matches"])
+        self.assertTrue(c2["old_bin_exists"])
 
     def test_rollback_pre_switch_integrity_checks_frontend_manifest_symlink_and_legacy_dropin(self) -> None:
-        # Case 1: Corrupted frontend dist file listed in release-manifest.json fails closed before switch
-        with tempfile.TemporaryDirectory() as raw_tmp:
-            tmp = Path(raw_tmp)
-            sb = self._setup_sandbox(tmp, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
-            deploy = subprocess.run(
-                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
-                env=sb["env"],  # type: ignore[arg-type]
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(deploy.returncode, 0, msg=deploy.stderr)
-            pre_dropin = (sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8")  # type: ignore[operator]
-            new_fe = (sb["releases_root"] / NEW_SHA / "frontend" / "dist").resolve()  # type: ignore[operator]
+        def _run_case1_and_2() -> dict[str, object]:
+            with tempfile.TemporaryDirectory() as raw_tmp:
+                tmp = Path(raw_tmp)
+                sb = self._setup_sandbox(tmp, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+                deploy = subprocess.run(
+                    ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                    env=sb["env"],  # type: ignore[arg-type]
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                pre_dropin = (sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8")  # type: ignore[operator]
+                new_fe = (sb["releases_root"] / NEW_SHA / "frontend" / "dist").resolve()  # type: ignore[operator]
 
-            # Add frontend_dist_files to OLD_SHA manifest, then tamper with index.html
-            old_dir = sb["releases_root"] / OLD_SHA  # type: ignore[operator]
-            old_mf = old_dir / "release-manifest.json"
-            mf_doc = json.loads(old_mf.read_text(encoding="utf-8"))
-            mf_doc["frontend_dist_files"] = {
-                "index.html": _sha256_bytes((old_dir / "frontend" / "dist" / "index.html").read_bytes()),
-                "assets/old-chunk.js": _sha256_bytes((old_dir / "frontend" / "dist" / "assets" / "old-chunk.js").read_bytes()),
-            }
-            old_mf.write_text(json.dumps(mf_doc), encoding="utf-8")
-            (old_dir / "frontend" / "dist" / "index.html").write_text("<script>TAMPERED</script>", encoding="utf-8")
+                old_dir = sb["releases_root"] / OLD_SHA  # type: ignore[operator]
+                old_mf = old_dir / "release-manifest.json"
+                mf_doc = json.loads(old_mf.read_text(encoding="utf-8"))
+                mf_doc["frontend_dist_files"] = {
+                    "index.html": _sha256_bytes((old_dir / "frontend" / "dist" / "index.html").read_bytes()),
+                    "assets/old-chunk.js": _sha256_bytes((old_dir / "frontend" / "dist" / "assets" / "old-chunk.js").read_bytes()),
+                }
+                old_mf.write_text(json.dumps(mf_doc), encoding="utf-8")
+                (old_dir / "frontend" / "dist" / "index.html").write_text("<script>TAMPERED</script>", encoding="utf-8")
 
-            rb_tamper = subprocess.run(
-                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
-                env=sb["env"],  # type: ignore[arg-type]
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(rb_tamper.returncode, 0)
-            self.assertIn("frontend dist SHA-256 mismatch", rb_tamper.stderr)
-            self.assertEqual((sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8"), pre_dropin)  # type: ignore[operator]
-            self.assertEqual(sb["frontend_symlink"].resolve(), new_fe)  # type: ignore[union-attr]
+                rb_tamper = subprocess.run(
+                    ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                    env=sb["env"],  # type: ignore[arg-type]
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                tamper_dropin = (sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8")  # type: ignore[operator]
+                tamper_fe_matches = sb["frontend_symlink"].resolve() == new_fe  # type: ignore[union-attr]
 
-            # Case 2: Symlinked release-manifest.json fails closed before switch
-            decoy_mf = tmp / "decoy-manifest.json"
-            decoy_mf.write_text(old_mf.read_text(encoding="utf-8"), encoding="utf-8")
-            old_mf.unlink()
-            old_mf.symlink_to(decoy_mf)
-            rb_sym = subprocess.run(
-                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
-                env=sb["env"],  # type: ignore[arg-type]
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(rb_sym.returncode, 0)
-            self.assertIn("must not be a symlink", rb_sym.stderr)
+                decoy_mf = tmp / "decoy-manifest.json"
+                decoy_mf.write_text(old_mf.read_text(encoding="utf-8"), encoding="utf-8")
+                old_mf.unlink()
+                old_mf.symlink_to(decoy_mf)
+                rb_sym = subprocess.run(
+                    ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                    env=sb["env"],  # type: ignore[arg-type]
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return {
+                    "deploy_rc": deploy.returncode,
+                    "deploy_stderr": deploy.stderr,
+                    "pre_dropin": pre_dropin,
+                    "tamper_dropin": tamper_dropin,
+                    "tamper_fe_matches": tamper_fe_matches,
+                    "rb_tamper_rc": rb_tamper.returncode,
+                    "rb_tamper_stderr": rb_tamper.stderr,
+                    "rb_sym_rc": rb_sym.returncode,
+                    "rb_sym_stderr": rb_sym.stderr,
+                }
+
+        def _run_case3() -> dict[str, object]:
+            with tempfile.TemporaryDirectory() as raw_tmp:
+                tmp = Path(raw_tmp)
+                sb = self._setup_sandbox(tmp, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+                deploy = subprocess.run(
+                    ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                    env=sb["env"],  # type: ignore[arg-type]
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                old_dir = sb["releases_root"] / OLD_SHA  # type: ignore[operator]
+                old_bin = old_dir / "bin" / "dokitool"
+                (old_dir / "release-manifest.json").unlink()
+                dropin_a33 = sb["dropin_dir"] / "a33-transport-exp.conf"  # type: ignore[operator]
+                dropin_a33.write_text(
+                    f"[Service]\n# ExecStart={old_bin} {ACTIVE_FLAGS}\n",
+                    encoding="utf-8",
+                )
+                rb_commented = subprocess.run(
+                    ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                    env=sb["env"],  # type: ignore[arg-type]
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                dropin_a33.write_text(
+                    f"[Service]\nExecStart=\nExecStart={old_bin} {ACTIVE_FLAGS}\n"
+                    "ExecReload=\nExecReload=/bin/kill -HUP $MAINPID\n",
+                    encoding="utf-8",
+                )
+                _write_exec(tmp / "mockbin" / "touch", "#!/usr/bin/env bash\nexit 1\n")
+                rb_legacy = subprocess.run(
+                    ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                    env=sb["env"],  # type: ignore[arg-type]
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return {
+                    "deploy_rc": deploy.returncode,
+                    "deploy_stderr": deploy.stderr,
+                    "rb_commented_rc": rb_commented.returncode,
+                    "rb_commented_stderr": rb_commented.stderr,
+                    "rb_legacy_rc": rb_legacy.returncode,
+                    "rb_legacy_stdout": rb_legacy.stdout,
+                    "rb_legacy_stderr": rb_legacy.stderr,
+                }
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f12 = pool.submit(_run_case1_and_2)
+            f3 = pool.submit(_run_case3)
+        c12 = f12.result()
+        c3 = f3.result()
+
+        # Case 1 & 2: Corrupted frontend dist file and symlinked manifest fail closed before switch
+        self.assertEqual(c12["deploy_rc"], 0, msg=str(c12["deploy_stderr"]))
+        self.assertNotEqual(c12["rb_tamper_rc"], 0)
+        self.assertIn("frontend dist SHA-256 mismatch", str(c12["rb_tamper_stderr"]))
+        self.assertEqual(c12["tamper_dropin"], c12["pre_dropin"])
+        self.assertTrue(c12["tamper_fe_matches"])
+        self.assertNotEqual(c12["rb_sym_rc"], 0)
+        self.assertIn("must not be a symlink", str(c12["rb_sym_stderr"]))
 
         # Case 3: Legacy pre-manifest release rejects commented '# ExecStart=' and accepts real '[Service] ExecStart='
-        with tempfile.TemporaryDirectory() as raw_tmp:
-            tmp = Path(raw_tmp)
-            sb = self._setup_sandbox(tmp, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
-            deploy = subprocess.run(
-                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
-                env=sb["env"],  # type: ignore[arg-type]
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(deploy.returncode, 0, msg=deploy.stderr)
-
-            old_dir = sb["releases_root"] / OLD_SHA  # type: ignore[operator]
-            old_bin = old_dir / "bin" / "dokitool"
-            (old_dir / "release-manifest.json").unlink()
-            # Comment out the reference in a33-transport-exp.conf -> MUST fail closed
-            dropin_a33 = sb["dropin_dir"] / "a33-transport-exp.conf"  # type: ignore[operator]
-            dropin_a33.write_text(
-                f"[Service]\n# ExecStart={old_bin} {ACTIVE_FLAGS}\n",
-                encoding="utf-8",
-            )
-            rb_commented = subprocess.run(
-                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
-                env=sb["env"],  # type: ignore[arg-type]
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(rb_commented.returncode, 0)
-            self.assertIn("active [Service] ExecStart=", rb_commented.stderr)
-
-            # Restore real uncommented [Service] ExecStart= reference -> legacy rollback succeeds
-            dropin_a33.write_text(
-                f"[Service]\nExecStart=\nExecStart={old_bin} {ACTIVE_FLAGS}\n"
-                "ExecReload=\nExecReload=/bin/kill -HUP $MAINPID\n",
-                encoding="utf-8",
-            )
-            # Even if non-critical mtime `touch` fails after smoke checks, rollback completes cleanly with warning
-            _write_exec(tmp / "mockbin" / "touch", "#!/usr/bin/env bash\nexit 1\n")
-            rb_legacy = subprocess.run(
-                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
-                env=sb["env"],  # type: ignore[arg-type]
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(rb_legacy.returncode, 0, msg=f"stdout:\n{rb_legacy.stdout}\nstderr:\n{rb_legacy.stderr}")
-            self.assertIn("Warning: failed to refresh mtime", rb_legacy.stdout)
+        self.assertEqual(c3["deploy_rc"], 0, msg=str(c3["deploy_stderr"]))
+        self.assertNotEqual(c3["rb_commented_rc"], 0)
+        self.assertIn("active [Service] ExecStart=", str(c3["rb_commented_stderr"]))
+        self.assertEqual(
+            c3["rb_legacy_rc"],
+            0,
+            msg=f"stdout:\n{c3['rb_legacy_stdout']}\nstderr:\n{c3['rb_legacy_stderr']}",
+        )
+        self.assertIn("Warning: failed to refresh mtime", str(c3["rb_legacy_stdout"]))
 
     def test_rollback_recovery_handles_empty_pre_symlink_and_reset_failed(self) -> None:
         with tempfile.TemporaryDirectory() as raw_tmp:
