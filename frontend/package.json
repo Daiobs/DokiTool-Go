@@ -12,6 +12,7 @@
     "test": "node scripts/generate-platform-catalog.mjs --check && node scripts/check-architecture-boundaries.mjs && node scripts/run-unit-tests.mjs",
     "assets:brand": "node scripts/generate-brand-assets.mjs",
     "check:load-budget": "node scripts/check-load-budget.mjs",
+    "bench:load-perf": "node scripts/measure-load-perf.mjs",
     "test:ssg": "node --import ./tests/helpers/register-ts.mjs --test tests/prerender.test.mjs",
     "test:media-integration": "node scripts/test-media-integration.mjs",
     "preview": "vite preview"

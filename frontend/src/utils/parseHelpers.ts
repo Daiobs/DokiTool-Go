@@ -274,7 +274,7 @@ export async function runYouTubeHelperParse(ctx: {
   let extState: Awaited<ReturnType<typeof pingInstalledExtension>> | null =
     null;
   try {
-    extState = await pingExt();
+    extState = await pingExt({ cacheTtlMs: 3000 });
   } catch {
     extState = null;
   }
@@ -535,7 +535,7 @@ export async function runTikTokHelperParse(ctx: {
   let extState: Awaited<ReturnType<typeof pingInstalledExtension>> | null =
     null;
   try {
-    extState = await pingExt();
+    extState = await pingExt({ cacheTtlMs: 3000 });
   } catch {
     extState = null;
   }

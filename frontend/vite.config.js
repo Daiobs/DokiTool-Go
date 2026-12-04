@@ -37,6 +37,10 @@ export default defineConfig(({ mode, isSsrBuild }) => {
       devApiTarget,
     )
   return {
+  define: {
+    // All SFCs use <script setup> / Composition API; dropping Options API saves ~1.7 KB gz in Vue runtime.
+    __VUE_OPTIONS_API__: false,
+  },
   plugins: [vue(), monitorRouteRewritePlugin()],
   build: {
     manifest: true,
