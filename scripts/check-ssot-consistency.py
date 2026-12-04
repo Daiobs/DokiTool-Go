@@ -781,26 +781,33 @@ RETIRED_ACTIVE_DOC_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+NON_MCP_DOKITOOL_IDENTIFIERS = frozenset({"dokitool_agent"})
+
+
 def check_docs_fact_and_capability_parity(root: Path) -> Tuple[Dict[str, int], List[str]]:
-    """Verify public docs align with OpenAPI routes, Agent CLI/MCP tools, core platforms, watch state marker & retired-fact bans."""
+    """Fail-closed verification that public docs align with OpenAPI routes, Agent CLI/MCP tools, core platforms, watch state marker & retired-fact bans."""
     violations: List[str] = []
     facts_checked = 0
 
-    # A. OpenAPI paths <-> docs/API.md coverage
+    # A. OpenAPI paths <-> docs/API.md coverage (fail-closed on missing files or empty paths)
     oa_path = root / "docs/openapi.json"
     api_doc_path = root / "docs/API.md"
-    if oa_path.is_file() and api_doc_path.is_file():
-        oa_data, oa_err = _read_json(oa_path)
-        api_text = _read_text(api_doc_path)
-        if oa_err or not isinstance(oa_data, dict):
-            violations.append(f"[docs-facts] {oa_err or 'invalid docs/openapi.json'}")
-        elif api_text is None:
-            violations.append("[docs-facts] unable to read docs/API.md")
+    oa_data, oa_err = _read_json(oa_path)
+    if oa_err or not isinstance(oa_data, dict):
+        violations.append(f"[docs-facts] {oa_err or 'invalid docs/openapi.json'}")
+    else:
+        raw_paths = oa_data.get("paths")
+        if not isinstance(raw_paths, dict) or not raw_paths:
+            violations.append("[docs-facts] docs/openapi.json extracted 0 OpenAPI paths")
         else:
-            for route in sorted((oa_data.get("paths") or {}).keys()):
-                facts_checked += 1
-                if route not in api_text:
-                    violations.append(f"[docs-facts] docs/API.md missing OpenAPI path {route!r}")
+            api_text = _read_text(api_doc_path)
+            if api_text is None:
+                violations.append("[docs-facts] missing or unreadable required doc docs/API.md")
+            else:
+                for route in sorted(raw_paths.keys()):
+                    facts_checked += 1
+                    if route not in api_text:
+                        violations.append(f"[docs-facts] docs/API.md missing OpenAPI path {route!r}")
 
     # B. Agent CLI subcommands & MCP tools <-> tools/dokitool-agent/{README,SKILL}.md & frontend/public/llms.txt
     cli_py = root / "tools/dokitool-agent/cli.py"
@@ -809,18 +816,27 @@ def check_docs_fact_and_capability_parity(root: Path) -> Tuple[Dict[str, int], L
     agent_skill = root / "tools/dokitool-agent/SKILL.md"
     llms_path = root / "frontend/public/llms.txt"
 
-    if cli_py.is_file():
-        cli_src = _read_text(cli_py) or ""
+    cli_src = _read_text(cli_py)
+    if cli_src is None:
+        violations.append("[docs-facts] missing or unreadable required source tools/dokitool-agent/cli.py")
+    else:
         cli_cmds = sorted(set(re.findall(r'add_parser\(\s*["\']([a-z0-9-]+)["\']', cli_src)))
-        if cli_cmds:
-            if agent_readme.is_file():
-                readme_txt = _read_text(agent_readme) or ""
+        if not cli_cmds:
+            violations.append("[docs-facts] tools/dokitool-agent/cli.py extracted 0 CLI subcommands")
+        else:
+            readme_txt = _read_text(agent_readme)
+            if readme_txt is None:
+                violations.append("[docs-facts] missing or unreadable required doc tools/dokitool-agent/README.md")
+            else:
                 for cmd in cli_cmds:
                     facts_checked += 1
                     if not re.search(rf"(?<![A-Za-z0-9_-]){re.escape(cmd)}(?![A-Za-z0-9_-])", readme_txt):
                         violations.append(f"[docs-facts] tools/dokitool-agent/README.md missing CLI subcommand {cmd!r}")
-            if llms_path.is_file():
-                llms_txt = _read_text(llms_path) or ""
+
+            llms_txt = _read_text(llms_path)
+            if llms_txt is None:
+                violations.append("[docs-facts] missing or unreadable required doc frontend/public/llms.txt")
+            else:
                 for cmd in cli_cmds:
                     if cmd == "mcp":
                         continue
@@ -828,67 +844,99 @@ def check_docs_fact_and_capability_parity(root: Path) -> Tuple[Dict[str, int], L
                     if not re.search(rf"(?<![A-Za-z0-9_-]){re.escape(cmd)}(?![A-Za-z0-9_-])", llms_txt):
                         violations.append(f"[docs-facts] frontend/public/llms.txt missing Agent CLI subcommand {cmd!r}")
 
-    if mcp_py.is_file():
-        mcp_src = _read_text(mcp_py) or ""
+    mcp_src = _read_text(mcp_py)
+    if mcp_src is None:
+        violations.append("[docs-facts] missing or unreadable required source tools/dokitool-agent/mcp_server.py")
+    else:
         mcp_tools = sorted(set(re.findall(r'"name"\s*:\s*"(dokitool_[a-z0-9_]+)"', mcp_src)))
-        if mcp_tools:
+        if not mcp_tools:
+            violations.append("[docs-facts] tools/dokitool-agent/mcp_server.py extracted 0 MCP tools")
+        else:
+            mcp_tool_set = set(mcp_tools)
             for doc_rel, doc_path in (
                 ("tools/dokitool-agent/README.md", agent_readme),
                 ("tools/dokitool-agent/SKILL.md", agent_skill),
             ):
-                if doc_path.is_file():
-                    doc_txt = _read_text(doc_path) or ""
-                    for tool in mcp_tools:
-                        facts_checked += 1
-                        if tool not in doc_txt:
-                            violations.append(f"[docs-facts] {doc_rel} missing MCP tool {tool!r}")
+                doc_txt = _read_text(doc_path)
+                if doc_txt is None:
+                    violations.append(f"[docs-facts] missing or unreadable required doc {doc_rel}")
+                    continue
+                for tool in mcp_tools:
+                    facts_checked += 1
+                    if tool not in doc_txt:
+                        violations.append(f"[docs-facts] {doc_rel} missing MCP tool {tool!r}")
+                # Bidirectional guard: reject phantom/renamed `dokitool_*` tool identifiers in Agent docs.
+                for mentioned in sorted(set(re.findall(r"\b(dokitool_[a-z0-9_]+)\b", doc_txt))):
+                    if mentioned in NON_MCP_DOKITOOL_IDENTIFIERS:
+                        continue
+                    facts_checked += 1
+                    if mentioned not in mcp_tool_set:
+                        violations.append(f"[docs-facts] {doc_rel} references unknown MCP tool {mentioned!r}")
 
     # C. Core platforms catalog <-> README.md, frontend/public/llms.txt, docs/PLATFORM-ARCHITECTURE.md
     catalog, cat_err = _read_json(root / "backend/config/platforms.json")
-    if not cat_err and isinstance(catalog, list) and catalog:
+    if cat_err or not isinstance(catalog, list) or not catalog:
+        violations.append(f"[docs-facts] {cat_err or 'backend/config/platforms.json must be a non-empty JSON array'}")
+    else:
         platforms: List[Tuple[str, str]] = []
         for entry in catalog:
             if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"].strip():
                 pid = entry["id"].strip().lower()
                 pname = str(entry.get("name") or pid).strip()
                 platforms.append((pid, pname))
-        for doc_rel in ("README.md", "frontend/public/llms.txt", "docs/PLATFORM-ARCHITECTURE.md"):
-            doc_path = root / doc_rel
-            if not doc_path.is_file():
-                continue
-            doc_txt = _read_text(doc_path) or ""
-            doc_lower = doc_txt.lower()
-            for pid, pname in platforms:
-                facts_checked += 1
-                id_hit = bool(re.search(rf"(?<![a-z0-9]){re.escape(pid)}(?![a-z0-9])", doc_lower))
-                name_hit = pname in doc_txt
-                if not id_hit and not name_hit:
-                    violations.append(f"[docs-facts] {doc_rel} missing core platform {pid!r} ({pname})")
+        if not platforms:
+            violations.append("[docs-facts] backend/config/platforms.json extracted 0 valid core platforms")
+        else:
+            for doc_rel in ("README.md", "frontend/public/llms.txt", "docs/PLATFORM-ARCHITECTURE.md"):
+                doc_txt = _read_text(root / doc_rel)
+                if doc_txt is None:
+                    violations.append(f"[docs-facts] missing or unreadable required doc {doc_rel}")
+                    continue
+                doc_lower = doc_txt.lower()
+                for pid, pname in platforms:
+                    facts_checked += 1
+                    id_hit = bool(re.search(rf"(?<![a-z0-9]){re.escape(pid)}(?![a-z0-9])", doc_lower))
+                    name_hit = pname in doc_txt
+                    if not id_hit and not name_hit:
+                        violations.append(f"[docs-facts] {doc_rel} missing core platform {pid!r} ({pname})")
 
     # D. Upstream watch state marker parity (v3:)
     watch_py = root / "scripts/check-upstream-updates.py"
-    if watch_py.is_file():
-        watch_src = _read_text(watch_py) or ""
-        m_prefix = re.search(r'STATE_PREFIX\s*=\s*["\']([^"\']+)["\']', watch_src)
-        if m_prefix:
-            active_marker = m_prefix.group(1)
-            for doc_rel in ("docs/UPSTREAM-WATCH.md", "docs/UPSTREAM-CANARY.md"):
-                doc_path = root / doc_rel
-                if not doc_path.is_file():
+    watch_src = _read_text(watch_py)
+    if watch_src is None:
+        violations.append("[docs-facts] missing or unreadable required source scripts/check-upstream-updates.py")
+    else:
+        m_prefix = re.search(r'^\s*MARKER\s*=\s*["\']([^"\']+)["\']', watch_src, re.MULTILINE)
+        if not m_prefix or not m_prefix.group(1).strip():
+            violations.append("[docs-facts] scripts/check-upstream-updates.py missing MARKER definition")
+        else:
+            active_marker = m_prefix.group(1).strip()
+            normalized_marker = active_marker.removeprefix("<!--").strip()
+            for doc_rel, expected_token in (
+                ("docs/UPSTREAM-WATCH.md", active_marker),
+                ("docs/UPSTREAM-CANARY.md", normalized_marker),
+            ):
+                doc_txt = _read_text(root / doc_rel)
+                if doc_txt is None:
+                    violations.append(f"[docs-facts] missing or unreadable required doc {doc_rel}")
                     continue
-                doc_txt = _read_text(doc_path) or ""
                 facts_checked += 1
-                if active_marker not in doc_txt:
-                    violations.append(f"[docs-facts] {doc_rel} missing active watch state marker {active_marker!r}")
+                if expected_token not in doc_txt:
+                    violations.append(f"[docs-facts] {doc_rel} missing active watch state marker {expected_token!r}")
 
     # E. Active-docs retired-fact fail-closed ban list
     active_targets: List[Path] = []
     for rel in (Path("README.md"), Path("frontend/public/llms.txt")):
         candidate = root / rel
-        if candidate.is_file():
+        if not candidate.is_file():
+            violations.append(f"[docs-facts] missing required active doc {rel.as_posix()}")
+        else:
             active_targets.append(candidate)
-    for folder in (root / "docs", root / "tools/dokitool-agent", root / "scripts/prod-smoke"):
-        if folder.is_dir():
+    for folder_rel in (Path("docs"), Path("tools/dokitool-agent"), Path("scripts/prod-smoke")):
+        folder = root / folder_rel
+        if not folder.is_dir():
+            violations.append(f"[docs-facts] missing required active doc directory {folder_rel.as_posix()}")
+        else:
             active_targets.extend(sorted(p for p in folder.rglob("*.md") if p.is_file()))
 
     active_docs_scanned = 0
@@ -904,6 +952,9 @@ def check_docs_fact_and_capability_parity(root: Path) -> Tuple[Dict[str, int], L
         for label, pattern in RETIRED_ACTIVE_DOC_PATTERNS:
             if pattern.search(text):
                 violations.append(f"[docs-facts] {rel_str} matched retired-fact pattern '{label}'")
+
+    if active_docs_scanned == 0:
+        violations.append("[docs-facts] active-doc retired-fact ban scanned 0 files")
 
     return {
         "docs_facts_checked": facts_checked,

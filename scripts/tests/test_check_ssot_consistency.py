@@ -90,6 +90,12 @@ def _create_valid_repo(repo: Path) -> None:
     _write(repo / "docs/API.md", "# API\n- `GET /api/platforms`\n- `GET /api/monitor/patrol`\n")
     _write(repo / "docs/PLATFORM-ARCHITECTURE.md", "# Architecture\nPlatforms: douyin, pinterest, x\n")
     _write(repo / "docs/HISTORY.md", "# History\nHistorical archive mentioning backend/lib/gateway.php and mux_download.\n")
+    _write(
+        repo / "scripts/check-upstream-updates.py",
+        (ROOT / "scripts/check-upstream-updates.py").read_text(encoding="utf-8"),
+    )
+    _write(repo / "docs/UPSTREAM-WATCH.md", "# Upstream Watch\nMarker: `<!-- dokitool-upstream-watch-state:v3:`\n")
+    _write(repo / "docs/UPSTREAM-CANARY.md", "# Upstream Canary\nIsolated from `dokitool-upstream-watch-state:v3:`\n")
     _write(repo / "scripts/prod-smoke/README.md", "# Prod Smoke\nSafe doc.\n")
     _write(
         repo / "NOTICE",
@@ -586,6 +592,54 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
                 lambda s: s + "\n通过正式发布 Issue 部署。\n",
                 "[docs-facts]",
             ),
+            (
+                "openapi-empty-paths-fail-closed",
+                "docs/openapi.json",
+                lambda _s: json.dumps({"openapi": "3.1.0", "paths": {}}),
+                "[docs-facts]",
+            ),
+            (
+                "cli-parser-extraction-empty-fail-closed",
+                "tools/dokitool-agent/cli.py",
+                lambda _s: "def build_parser():\n    return None\n",
+                "[docs-facts]",
+            ),
+            (
+                "cli-subcommand-renamed-fail-closed",
+                "tools/dokitool-agent/cli.py",
+                lambda s: s.replace('"bundle"', '"package"'),
+                "[docs-facts]",
+            ),
+            (
+                "mcp-extraction-empty-fail-closed",
+                "tools/dokitool-agent/mcp_server.py",
+                lambda _s: 'from security import AGENT_VERSION\nINFO = {"version": AGENT_VERSION}\nTOOLS = []\n',
+                "[docs-facts]",
+            ),
+            (
+                "mcp-phantom-tool-in-skill-doc-fail-closed",
+                "tools/dokitool-agent/SKILL.md",
+                lambda s: s + "\nDeprecated tool: `dokitool_removed_tool`\n",
+                "[docs-facts]",
+            ),
+            (
+                "platforms-json-empty-fail-closed",
+                "backend/config/platforms.json",
+                lambda _s: "[]\n",
+                "[docs-facts]",
+            ),
+            (
+                "watch-marker-missing-fail-closed",
+                "scripts/check-upstream-updates.py",
+                lambda _s: "# refactored without MARKER\n",
+                "[docs-facts]",
+            ),
+            (
+                "watch-doc-stale-marker-fail-closed",
+                "docs/UPSTREAM-WATCH.md",
+                lambda s: s.replace(":v3:", ":v2:"),
+                "[docs-facts]",
+            ),
         ]
         for label, rel, mutate, expected_tag in mutations:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
@@ -598,6 +652,31 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
                 self.assertTrue(
                     any(expected_tag in v for v in report["violations"]),
                     msg=f"{label}: expected {expected_tag} in {report['violations']}",
+                )
+
+    def test_check10_fail_closed_on_missing_required_sources_or_docs(self) -> None:
+        required_files = [
+            "docs/openapi.json",
+            "docs/API.md",
+            "tools/dokitool-agent/cli.py",
+            "tools/dokitool-agent/mcp_server.py",
+            "tools/dokitool-agent/README.md",
+            "tools/dokitool-agent/SKILL.md",
+            "backend/config/platforms.json",
+            "docs/PLATFORM-ARCHITECTURE.md",
+            "scripts/check-upstream-updates.py",
+            "docs/UPSTREAM-WATCH.md",
+            "docs/UPSTREAM-CANARY.md",
+        ]
+        for rel in required_files:
+            with self.subTest(missing=rel), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                _create_valid_repo(repo)
+                (repo / rel).unlink()
+                _, violations = SSOT.check_docs_fact_and_capability_parity(repo)
+                self.assertTrue(
+                    any("[docs-facts]" in v for v in violations),
+                    msg=f"deleting {rel} must fail Check #10 closed, got {violations}",
                 )
 
     def test_narrative_docs_without_literal_versions_still_pass(self) -> None:
