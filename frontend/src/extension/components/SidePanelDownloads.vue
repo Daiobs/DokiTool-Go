@@ -13,13 +13,15 @@ import {
 } from "../i18n";
 import {
   copyTextToClipboard,
+  openSafeHttpTab,
+} from "../sidePanelHost";
+import {
   formatByteProgress,
   formatPlatformDisplayName,
   formatRemainingEta,
   formatTaskPercent,
   formatTransferSpeed,
-  openSafeHttpTab,
-} from "../uiTargetHelpers";
+} from "../targetContext";
 
 const props = withDefaults(
   defineProps<{

@@ -34,6 +34,7 @@ let opfsStreamTransferMod;
 let dashMuxDownloadMod;
 let dashMuxEngineMod;
 let extensionDownloadMod;
+let sidePanelHostMod;
 let uiTargetHelpersMod;
 let targetSpecBuilderMod;
 let specRefresherMod;
@@ -51,6 +52,7 @@ before(async () => {
     dashMuxDownloadMod,
     dashMuxEngineMod,
     extensionDownloadMod,
+    sidePanelHostMod,
     uiTargetHelpersMod,
     targetSpecBuilderMod,
     specRefresherMod,
@@ -143,43 +145,43 @@ test("SidePanel Theme: storage defaults, persistence, migration fallback, zero-f
   globalThis.document = { documentElement: fakeRoot };
 
   try {
-    assert.equal(uiTargetHelpersMod.getNextExtensionTheme("system"), "light");
-    assert.equal(uiTargetHelpersMod.getNextExtensionTheme("light"), "dark");
-    assert.equal(uiTargetHelpersMod.getNextExtensionTheme("dark"), "system");
+    assert.equal(sidePanelHostMod.getNextExtensionTheme("system"), "light");
+    assert.equal(sidePanelHostMod.getNextExtensionTheme("light"), "dark");
+    assert.equal(sidePanelHostMod.getNextExtensionTheme("dark"), "system");
 
-    uiTargetHelpersMod.applyExtensionTheme("light");
+    sidePanelHostMod.applyExtensionTheme("light");
     assert.equal(fakeRoot.dataset.theme, "light");
     assert.equal(
-      fakeStorage.get(uiTargetHelpersMod.EXTENSION_THEME_CACHE_KEY),
+      fakeStorage.get(sidePanelHostMod.EXTENSION_THEME_CACHE_KEY),
       "light",
     );
 
-    uiTargetHelpersMod.applyExtensionTheme("dark");
+    sidePanelHostMod.applyExtensionTheme("dark");
     assert.equal(fakeRoot.dataset.theme, "dark");
     assert.equal(
-      fakeStorage.get(uiTargetHelpersMod.EXTENSION_THEME_CACHE_KEY),
+      fakeStorage.get(sidePanelHostMod.EXTENSION_THEME_CACHE_KEY),
       "dark",
     );
 
     // Preview with persistCache:false does NOT overwrite localStorage cache
-    uiTargetHelpersMod.applyExtensionTheme("light", { persistCache: false });
+    sidePanelHostMod.applyExtensionTheme("light", { persistCache: false });
     assert.equal(fakeRoot.dataset.theme, "light");
     assert.equal(
-      fakeStorage.get(uiTargetHelpersMod.EXTENSION_THEME_CACHE_KEY),
+      fakeStorage.get(sidePanelHostMod.EXTENSION_THEME_CACHE_KEY),
       "dark",
     );
 
     // applyCachedExtensionTheme restores cached "dark" synchronously on boot
     delete fakeRoot.dataset.theme;
-    const restored = uiTargetHelpersMod.applyCachedExtensionTheme();
+    const restored = sidePanelHostMod.applyCachedExtensionTheme();
     assert.equal(restored, "dark");
     assert.equal(fakeRoot.dataset.theme, "dark");
 
     // "system" deletes data-theme attribute so live prefers-color-scheme takes over
-    uiTargetHelpersMod.applyExtensionTheme("system");
+    sidePanelHostMod.applyExtensionTheme("system");
     assert.equal("theme" in fakeRoot.dataset, false);
     assert.equal(
-      fakeStorage.get(uiTargetHelpersMod.EXTENSION_THEME_CACHE_KEY),
+      fakeStorage.get(sidePanelHostMod.EXTENSION_THEME_CACHE_KEY),
       "system",
     );
 
@@ -277,7 +279,7 @@ test("SidePanel Theme: storage defaults, persistence, migration fallback, zero-f
       },
     };
 
-    uiTargetHelpersMod.applyExtensionTheme("dark");
+    sidePanelHostMod.applyExtensionTheme("dark");
     const settingsView = mountSfcTree(
       SidePanelSettings,
       {
@@ -311,7 +313,7 @@ test("SidePanel Theme: storage defaults, persistence, migration fallback, zero-f
       await settingsView.fire(lightChoice, "onClick");
       assert.equal(fakeRoot.dataset.theme, "light");
       assert.equal(
-        fakeStorage.get(uiTargetHelpersMod.EXTENSION_THEME_CACHE_KEY),
+        fakeStorage.get(sidePanelHostMod.EXTENSION_THEME_CACHE_KEY),
         "dark",
       );
 
@@ -349,7 +351,7 @@ test("SidePanel Theme: storage defaults, persistence, migration fallback, zero-f
       assert.equal(savedEvents[0]?.theme, "light");
       assert.equal(fakeRoot.dataset.theme, "light");
       assert.equal(
-        fakeStorage.get(uiTargetHelpersMod.EXTENSION_THEME_CACHE_KEY),
+        fakeStorage.get(sidePanelHostMod.EXTENSION_THEME_CACHE_KEY),
         "light",
       );
     } finally {
@@ -1209,7 +1211,7 @@ test("[PR-C Round 2] uiTargetHelpers.openMonitorDashboardTab: opens Web ${apiOri
   try {
     // 1) Outside Chrome extension runtime -> false
     delete globalThis.chrome;
-    assert.equal(await uiTargetHelpersMod.openMonitorDashboardTab(), false);
+    assert.equal(await sidePanelHostMod.openMonitorDashboardTab(), false);
 
     // 2) Invalid apiBaseUrl inputs -> false with zero chrome.tabs calls
     const invalidCalls = [];
@@ -1238,7 +1240,7 @@ test("[PR-C Round 2] uiTargetHelpers.openMonitorDashboardTab: opens Web ${apiOri
       "https://portal.intranet",
     ]) {
       assert.equal(
-        await uiTargetHelpersMod.openMonitorDashboardTab(badBase),
+        await sidePanelHostMod.openMonitorDashboardTab(badBase),
         false,
         `expected invalid apiBaseUrl to return false: ${badBase}`,
       );
@@ -1268,7 +1270,7 @@ test("[PR-C Round 2] uiTargetHelpers.openMonitorDashboardTab: opens Web ${apiOri
       },
     };
 
-    assert.equal(await uiTargetHelpersMod.openMonitorDashboardTab(), true);
+    assert.equal(await sidePanelHostMod.openMonitorDashboardTab(), true);
     assert.deepEqual(calls.query[0], {
       url: [
         "https://snap.dokitool.com/monitor",
@@ -1283,7 +1285,7 @@ test("[PR-C Round 2] uiTargetHelpers.openMonitorDashboardTab: opens Web ${apiOri
 
     // Empty string also defaults to https://snap.dokitool.com/monitor
     calls.create.length = 0;
-    assert.equal(await uiTargetHelpersMod.openMonitorDashboardTab(""), true);
+    assert.equal(await sidePanelHostMod.openMonitorDashboardTab(""), true);
     assert.deepEqual(calls.create, [
       { url: "https://snap.dokitool.com/monitor", active: true },
     ]);
@@ -1296,7 +1298,7 @@ test("[PR-C Round 2] uiTargetHelpers.openMonitorDashboardTab: opens Web ${apiOri
       { id: 42, windowId: 7, url: "https://snap.dokitool.com/monitor" },
     ];
     assert.equal(
-      await uiTargetHelpersMod.openMonitorDashboardTab("https://snap.dokitool.com/"),
+      await sidePanelHostMod.openMonitorDashboardTab("https://snap.dokitool.com/"),
       true,
     );
     assert.deepEqual(calls.update, [{ id: 42, props: { active: true } }]);
@@ -1310,7 +1312,7 @@ test("[PR-C Round 2] uiTargetHelpers.openMonitorDashboardTab: opens Web ${apiOri
     existingTabs = [
       { id: 55, windowId: 9, url: "https://snap.dokitool.com/monitor.html" },
     ];
-    assert.equal(await uiTargetHelpersMod.openMonitorDashboardTab(), true);
+    assert.equal(await sidePanelHostMod.openMonitorDashboardTab(), true);
     assert.deepEqual(calls.update, [{ id: 55, props: { active: true } }]);
     assert.deepEqual(calls.windowUpdate, [{ wid: 9, props: { focused: true } }]);
     assert.equal(calls.create.length, 0);
@@ -1320,7 +1322,7 @@ test("[PR-C Round 2] uiTargetHelpers.openMonitorDashboardTab: opens Web ${apiOri
     calls.update.length = 0;
     existingTabs = [];
     assert.equal(
-      await uiTargetHelpersMod.openMonitorDashboardTab("http://127.0.0.1:18080/"),
+      await sidePanelHostMod.openMonitorDashboardTab("http://127.0.0.1:18080/"),
       true,
     );
     assert.deepEqual(calls.create, [
@@ -1344,7 +1346,7 @@ test("[PR-C Round 2] uiTargetHelpers.openMonitorDashboardTab: opens Web ${apiOri
       ];
     };
     assert.equal(
-      await uiTargetHelpersMod.openMonitorDashboardTab("http://127.0.0.1:18080"),
+      await sidePanelHostMod.openMonitorDashboardTab("http://127.0.0.1:18080"),
       true,
     );
     assert.deepEqual(calls.update, [{ id: 89, props: { active: true } }]);
@@ -1842,7 +1844,7 @@ test("PR 1 UX: single-P Bilibili stays single-video with clean media.title filen
   );
   const dash1080Opt = singleOpts.find((o) => o.isDashMux);
   assert.ok(dash1080Opt);
-  const singleEnqueue = uiTargetHelpersMod.buildSingleDownloadEnqueueItem({
+  const singleEnqueue = targetSpecBuilderMod.buildSingleDownloadEnqueueItem({
     media: singlePBiliMedia,
     item: singlePBiliMedia.items[0],
     option: dash1080Opt,
@@ -2415,19 +2417,22 @@ test("[PR3] Background Controller throttles badge/tooltip progress updates when 
   }
 });
 
-test("Issue #48 [P0-2] Spec B.2: createFetchGmXhrAdapter streams ReadableStream onprogress (150ms) and createSmoothedSpeedEstimator prevents sawtooth zero flicker", async () => {
-  // 1. Streaming ReadableStream arraybuffer adapter emits incremental onprogress at 150ms cadence & exact bytes
+test("Issue #48 [P0-2] Spec B.2: native YouTube Offscreen fetch streams ReadableStream progress and createSmoothedSpeedEstimator prevents sawtooth zero flicker", async () => {
+  // 1. Native guarded fetch + createYouTubeOffscreenRuntime emits incremental progress & enforces whitelist/header guards
+  assert.equal("createFetchGmXhrAdapter" in youtubeBridgeMod, false, "retired GM_xmlhttpRequest adapter must be removed");
   let fakeNow = 1_000;
   const partA = new Uint8Array([1, 2, 3, 4]);
   const partB = new Uint8Array([5, 6, 7, 8]);
   const partC = new Uint8Array([9, 10, 11, 12]);
-  const mockStreamFetch = async () => {
+  const observedInits = [];
+  const mockStreamFetch = async (url, init) => {
+    observedInits.push({ url, init });
     const stream = new ReadableStream({
       start(ctrl) {
         ctrl.enqueue(partA);
-        fakeNow += 50; // within 150ms window
+        fakeNow += 50; // within 150ms throttle window
         ctrl.enqueue(partB);
-        fakeNow += 160; // crosses 150ms cadence
+        fakeNow += 160; // crosses 150ms throttle cadence
         ctrl.enqueue(partC);
         ctrl.close();
       },
@@ -2438,31 +2443,43 @@ test("Issue #48 [P0-2] Spec B.2: createFetchGmXhrAdapter streams ReadableStream 
     });
   };
 
-  const gmXhr = youtubeBridgeMod.createFetchGmXhrAdapter({
+  const { createYouTubeOffscreenRuntime } = await import("../src/utils/youtubeHelperCore.js");
+  const guardedFetch = youtubeBridgeMod.createGuardedYouTubeFetch({
     fetchImpl: mockStreamFetch,
-    progressIntervalMs: 150,
-    now: () => fakeNow,
   });
-
-  const progressTicks = [];
-  const loadResult = await new Promise((resolve, reject) => {
-    gmXhr({
-      method: "GET",
-      url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=137&range=0-11",
-      responseType: "arraybuffer",
-      onprogress(ev) {
-        progressTicks.push(ev);
-      },
-      onload: resolve,
-      onerror: reject,
-    });
-  });
-
-  assert.equal(loadResult.status, 206);
-  assert.deepEqual(
-    Array.from(new Uint8Array(loadResult.response)),
-    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+  // Guarded fetch rejects non-whitelisted hosts pre-request
+  await assert.rejects(
+    guardedFetch("https://evil.example.com/steal", { headers: { Cookie: "a=1" } }),
+    /白名单/,
   );
+
+  const savedBuffers = [];
+  const progressTicks = [];
+  const runtime = createYouTubeOffscreenRuntime({
+    fetchFn: guardedFetch,
+    opfsStorage: null,
+    now: () => fakeNow,
+    muxConfig: { chunkSize: 12, progressThrottleMs: 150 },
+    saveBuffer(buf) {
+      savedBuffers.push(new Uint8Array(buf));
+    },
+  });
+
+  await runtime.downloadDirect({
+    url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=137&clen=12",
+    filename: "stream-progress.mp4",
+    size: 12,
+    onProgress(detail) {
+      progressTicks.push(detail);
+    },
+  });
+  runtime.dispose();
+
+  assert.equal(observedInits.length, 1);
+  assert.equal(observedInits[0].init?.credentials, "omit");
+  assert.equal(observedInits[0].init?.referrerPolicy, "no-referrer");
+  assert.equal(savedBuffers.length, 1);
+  assert.deepEqual(Array.from(savedBuffers[0]), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
   assert.ok(progressTicks.length >= 2, `expected streaming onprogress ticks, got ${progressTicks.length}`);
   assert.equal(progressTicks[0].loaded, 4);
   assert.equal(progressTicks.at(-1).loaded, 12);
@@ -2779,7 +2796,7 @@ test("PR-B1 [G4 + Q5A]: Tier-2 refresh_url fallback in targetSpecBuilder/extensi
     tier2Media.items[0],
     "https://snap.dokitool.com",
   );
-  const singleEnqueue = uiTargetHelpersMod.buildSingleDownloadEnqueueItem({
+  const singleEnqueue = targetSpecBuilderMod.buildSingleDownloadEnqueueItem({
     media: tier2Media,
     item: tier2Media.items[0],
     option: options[0],

@@ -1,14 +1,12 @@
-// Stateless validation, URL/ID parsing, semver comparison, and sanitization
-// helpers shared by the DokiTool YouTube userscript, extension, and Web UI.
+// Stateless validation, URL/ID parsing, and sanitization helpers shared by
+// the DokiTool Chrome MV3 extension and Web UI.
 
-export const MIN_YOUTUBE_HELPER_VERSION = "0.1.0";
 export const MAX_HELPER_TITLE_CHARS = 200;
 
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const TVHTML5_VERSION_RE = /^(?:7\.[0-9]{8}\.[0-9]{2}\.[0-9]{2}|5\.[0-9]{8})$/;
 const GOOGLEVIDEO_HOST_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.googlevideo\.com$/;
 const YTIMG_HOST_RE = /^(?:i|img|[a-z0-9-]+)\.ytimg\.com$/;
-const SEMVER_RE = /^([0-9]+)\.([0-9]+)\.([0-9]+)$/;
 const VISITOR_DATA_TOKEN_RE = /Cg[A-Za-z0-9_-]{8,1024}(?:%3D|=)*/;
 const VISITOR_DATA_EXACT_RE = /^Cg[A-Za-z0-9_-]{8,1024}(?:%3D|=)*$/;
 
@@ -127,28 +125,6 @@ export function isValidYouTubeThumbnailUrl(rawUrl) {
   if (parsed.port && parsed.port !== "443") return false;
   const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
   return YTIMG_HOST_RE.test(host) || host === "img.youtube.com";
-}
-
-export function compareSemver(a, b) {
-  if (typeof a !== "string" || typeof b !== "string") return NaN;
-  const ma = SEMVER_RE.exec(a.trim());
-  const mb = SEMVER_RE.exec(b.trim());
-  if (!ma || !mb) return NaN;
-  for (let i = 1; i <= 3; i++) {
-    const na = Number(ma[i]);
-    const nb = Number(mb[i]);
-    if (na > nb) return 1;
-    if (na < nb) return -1;
-  }
-  return 0;
-}
-
-export function isHelperVersionSupported(
-  version,
-  minVersion = MIN_YOUTUBE_HELPER_VERSION,
-) {
-  const cmp = compareSemver(version, minVersion);
-  return !Number.isNaN(cmp) && cmp >= 0;
 }
 
 export function isValidVisitorDataToken(token) {

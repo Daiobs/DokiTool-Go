@@ -299,7 +299,16 @@ export function selectDefaultQualityCandidate<TOption extends ResultQualityOptio
       .sort((a, b) => compareVideoQualityCandidatesDesc(a, b, defaultVariantId));
     if (within1080.length > 0) return within1080[0];
     if (defaultOption && !defaultOption.isAudioOnly) return defaultOption;
-    return pool.filter((o) => o.shortEdge > 1088).sort((a, b) => a.shortEdge - b.shortEdge)[0] ?? pool[0];
+    const above1080 = pool
+      .filter((o) => o.shortEdge > 1088)
+      .sort((a, b) => {
+        if (a.effectiveHasAudio !== b.effectiveHasAudio) {
+          return a.effectiveHasAudio ? -1 : 1;
+        }
+        if (a.shortEdge !== b.shortEdge) return a.shortEdge - b.shortEdge;
+        return compareVideoQualityCandidatesDesc(a, b, defaultVariantId);
+      });
+    return above1080[0] ?? pool[0];
   }
   return [...pool].sort((a, b) => compareVideoQualityCandidatesDesc(a, b, defaultVariantId))[0] ?? defaultOption ?? downloadable[0];
 }

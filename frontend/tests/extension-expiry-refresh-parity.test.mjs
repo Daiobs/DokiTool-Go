@@ -10,8 +10,7 @@ import {
   makeTestOpfsSink,
 } from "./helpers/extensionDownloadFlowHarness.mjs";
 import {
-  createUserscriptController,
-  sendHelperRequest,
+  createYouTubeOffscreenRuntime,
 } from "../src/utils/youtubeHelperCore.js";
 import { createDownloadCoordinator } from "../src/extension/bg/downloadCoordinator.ts";
 import { createMultiPartQueue } from "../src/extension/bg/multiPartQueue.ts";
@@ -169,33 +168,24 @@ test("extensionDownload emits MEDIA_URL_EXPIRED + httpStatus and fast-fails on 4
   }
 });
 
-test("youtubeHelperCore fast-fails 403/410 with MEDIA_URL_EXPIRED and preserves httpStatus over IPC", async () => {
+test("youtubeHelperCore fast-fails 403/410 with MEDIA_URL_EXPIRED and preserves httpStatus directly", async () => {
   // 1. ensureSize HTTP 403 (youtube_direct without clen)
   let probeCalls = 0;
-  const target1 = new EventTarget();
-  const unmount1 = createUserscriptController({
-    eventTarget: target1,
+  const runtime1 = createYouTubeOffscreenRuntime({
+    opfsStorage: null,
     muxConfig: { chunkSize: 4096, maxRetries: 3, retryBaseDelayMs: 5 },
-    gmXmlhttpRequest(details) {
+    fetchFn: async () => {
       probeCalls += 1;
-      details.onload({
-        status: 403,
-        responseHeaders: "",
-        response: new ArrayBuffer(0),
-      });
+      return makeResp(403, "");
     },
-  }).mount();
+  });
 
   try {
     await assert.rejects(
-      sendHelperRequest(
-        "download",
-        {
-          url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=18&expire=9999999999",
-          filename: "expired_direct.mp4",
-        },
-        { eventTarget: target1, timeoutMs: 5000 },
-      ),
+      runtime1.downloadDirect({
+        url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=18&expire=9999999999",
+        filename: "expired_direct.mp4",
+      }),
       (err) => {
         assert.equal(err.code, "MEDIA_URL_EXPIRED");
         assert.equal(err.httpStatus, 403);
@@ -204,36 +194,27 @@ test("youtubeHelperCore fast-fails 403/410 with MEDIA_URL_EXPIRED and preserves 
     );
     assert.equal(probeCalls, 1);
   } finally {
-    unmount1();
+    runtime1.dispose();
   }
 
   // 2. downloadSingleChunk HTTP 410 (known clen -> skips 0-0 probe, hits chunk 0 -> fast-fails without retries)
   let chunkCalls = 0;
-  const target2 = new EventTarget();
-  const unmount2 = createUserscriptController({
-    eventTarget: target2,
+  const runtime2 = createYouTubeOffscreenRuntime({
+    opfsStorage: null,
     muxConfig: { chunkSize: 4096, maxRetries: 3, retryBaseDelayMs: 5 },
-    gmXmlhttpRequest(details) {
+    fetchFn: async () => {
       chunkCalls += 1;
-      details.onload({
-        status: 410,
-        responseHeaders: "",
-        response: new ArrayBuffer(0),
-      });
+      return makeResp(410, "");
     },
-  }).mount();
+  });
 
   try {
     await assert.rejects(
-      sendHelperRequest(
-        "download",
-        {
-          url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=18&clen=4096&expire=9999999999",
-          filename: "expired_chunk.mp4",
-          sizeBytes: 4096,
-        },
-        { eventTarget: target2, timeoutMs: 5000 },
-      ),
+      runtime2.downloadDirect({
+        url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=18&clen=4096&expire=9999999999",
+        filename: "expired_chunk.mp4",
+        size: 4096,
+      }),
       (err) => {
         assert.equal(err.code, "MEDIA_URL_EXPIRED");
         assert.equal(err.httpStatus, 410);
@@ -242,7 +223,7 @@ test("youtubeHelperCore fast-fails 403/410 with MEDIA_URL_EXPIRED and preserves 
     );
     assert.equal(chunkCalls, 1, "chunk 410 must fast-fail without burning maxRetries");
   } finally {
-    unmount2();
+    runtime2.dispose();
   }
 });
 

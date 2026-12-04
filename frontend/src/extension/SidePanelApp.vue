@@ -43,16 +43,18 @@ import {
   applyExtensionLocale,
   applyExtensionTheme,
   createSidePanelBroadcastBridge,
-  extractParseUrlFromRefreshUrl,
   getNextExtensionTheme,
-  mergeEnqueuedTasks,
-  mergeMediaAttachmentsById,
   openMonitorDashboardTab,
   openSafeHttpTab,
   readCachedExtensionLocale,
   readCachedExtensionTheme,
   resolveExtensionLocaleFromPreference,
   sendSidePanelRequest,
+} from "./sidePanelHost";
+import { extractParseUrlFromRefreshUrl } from "./targetContext";
+import {
+  mergeEnqueuedTasks,
+  mergeMediaAttachmentsById,
 } from "./uiTargetHelpers";
 import {
   isSaveFilePickerSupported,

@@ -1811,3 +1811,425 @@ test("Theme switching CSS invariants: opaque html root, variable-driven root scr
   const tutorialVue = fs.readFileSync(path.join(frontendRoot, "src/components/TutorialSection.vue"), "utf8");
   assert.match(tutorialVue, /md:min-h-\[3\.75rem\]/);
 });
+
+test("PR 2 Architecture Health: zero-cycle src/extension DFS gate, host-purity on uiTargetHelpers/targetContext, and cross-module drift fixes", async () => {
+  const withTempFrontend = (files, fn) => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dokitool-cycle-gate-"));
+    try {
+      const writeRel = (rel, content) => {
+        const abs = path.join(tmpRoot, rel);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, content, "utf8");
+      };
+      writeRel("src/style.css", "@media (forced-colors: active) { .btn { border: 1px solid ButtonText; } }\n");
+      writeRel("src/assets/design-system.css", "@media (forced-colors: active) { .ux-btn-primary { border: 1px solid ButtonText; } }\n");
+      for (const [rel, content] of Object.entries(files)) {
+        writeRel(rel, content);
+      }
+      fn(tmpRoot);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  };
+
+  // 1) Circular import inside src/extension/** fails [extension-import-cycle]
+  withTempFrontend(
+    {
+      "src/extension/alpha.ts": "import { b } from \"./beta\";\nexport const a = () => b;\n",
+      "src/extension/beta.ts": "import { a } from \"./alpha\";\nexport const b = () => a;\n",
+    },
+    (tmpRoot) => {
+      const res = runArchitectureBoundaryCheck({ frontendRoot: tmpRoot });
+      assert.equal(res.passed, false);
+      assert.ok(
+        res.violations.some((v) => v.includes("[extension-import-cycle]") && v.includes("extension/alpha -> extension/beta -> extension/alpha")),
+        `expected extension cycle violation, got: ${res.violations.join("\n")}`,
+      );
+    },
+  );
+
+  // 2) Host-purity & direction checks on uiTargetHelpers / targetContext / bg / planning
+  withTempFrontend(
+    {
+      "src/extension/uiTargetHelpers.ts":
+        "import { openSafeHttpTab } from \"./sidePanelHost\";\nexport { buildSpecFromOption } from \"./targetSpecBuilder\";\nexport const leak = () => [openSafeHttpTab, window.location, chrome.tabs];\n",
+      "src/extension/targetContext.ts":
+        "import { x } from \"../components/result/resultI18n\";\nexport const bad = () => [x, document.body];\n",
+      "src/extension/bg/badHostImport.ts":
+        "import { openSafeHttpTab } from \"../sidePanelHost\";\nexport const f = openSafeHttpTab;\n",
+      "src/extension/planning/badHelperImport.ts":
+        "import { buildSidePanelQualityOptions } from \"../uiTargetHelpers\";\nexport const f = buildSidePanelQualityOptions;\n",
+    },
+    (tmpRoot) => {
+      const res = runArchitectureBoundaryCheck({ frontendRoot: tmpRoot });
+      assert.equal(res.passed, false);
+      assert.ok(res.violations.some((v) => v.includes("[extension-helper-import-direction]") && v.includes("sidePanelHost")));
+      assert.ok(res.violations.some((v) => v.includes("[extension-helper-import-direction]") && v.includes("targetSpecBuilder")));
+      assert.ok(res.violations.some((v) => v.includes("[extension-helper-host-side-effect]") && v.includes("window-global")));
+      assert.ok(res.violations.some((v) => v.includes("[extension-helper-host-side-effect]") && v.includes("chrome-api")));
+      assert.ok(res.violations.some((v) => v.includes("[extension-helper-import-direction]") && v.includes("targetContext.ts")));
+      assert.ok(res.violations.some((v) => v.includes("[import-direction]") && v.includes("badHostImport.ts")));
+      assert.ok(res.violations.some((v) => v.includes("[import-direction]") && v.includes("badHelperImport.ts")));
+    },
+  );
+
+  // 3) Drift 1: Adaptive HLS delivery.selection.{video_representation_id, audio_representation_id} preserved across targetSpecBuilder, enqueuePlanBuilder, and specRefresher
+  const [targetSpecBuilder, enqueuePlanBuilder, variantSelection, sidePanelResultModel, specRefresherMod] =
+    await Promise.all([
+      vite.ssrLoadModule("/src/extension/targetSpecBuilder.ts"),
+      vite.ssrLoadModule("/src/extension/planning/enqueuePlanBuilder.ts"),
+      vite.ssrLoadModule("/src/extension/planning/variantSelection.ts"),
+      vite.ssrLoadModule("/src/extension/sidePanelResultModel.ts"),
+      vite.ssrLoadModule("/src/extension/bg/specRefresher.ts"),
+    ]);
+
+  const adaptiveHlsMedia = {
+    platform: "pinterest",
+    content_id: "pin-sel-1",
+    title: "Adaptive Selection Parity",
+    source_url: "https://www.pinterest.com/pin/123456/",
+    default_item_id: "item-1",
+    items: [
+      {
+        id: "item-1",
+        index: 1,
+        type: "video",
+        state: "ready",
+        default: { variant_id: "hls-720" },
+        variants: [
+          {
+            id: "hls-720",
+            state: "ready",
+            label: "720p HLS",
+            metadata: {
+              extension: "mp4",
+              mime_type: "video/mp4",
+              height: 720,
+              bitrate_bps: 1_800_000,
+              has_audio: true,
+            },
+            delivery: {
+              kind: "hls",
+              scope: "adaptive",
+              selection: {
+                video_representation_id: "vid-720-avc",
+                audio_representation_id: "aud-aac-en",
+              },
+              sources: [
+                {
+                  id: "s1",
+                  url: "https://v1.pinimg.com/videos/iht/hls/demo/master.m3u8",
+                  availability: "available",
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  const spOpts = uiTargetHelpers.buildSidePanelQualityOptions(
+    adaptiveHlsMedia,
+    adaptiveHlsMedia.items[0],
+    PROD_API_ORIGIN,
+  );
+  const builtSingle = targetSpecBuilder.buildSingleDownloadEnqueueItem({
+    media: adaptiveHlsMedia,
+    item: adaptiveHlsMedia.items[0],
+    option: spOpts[0],
+    settings: { apiBaseUrl: PROD_API_ORIGIN, subfolderPrefix: "" },
+  });
+  assert.equal(builtSingle.spec.kind, "hls");
+  assert.equal(builtSingle.spec.hlsOptions?.videoRepresentationId, "vid-720-avc");
+  assert.equal(builtSingle.spec.hlsOptions?.audioRepresentationId, "aud-aac-en");
+
+  const planned = enqueuePlanBuilder.buildEnqueueItemsForMedia(adaptiveHlsMedia, {
+    apiOrigin: PROD_API_ORIGIN,
+  });
+  assert.equal(planned.length, 1);
+  assert.equal(planned[0].spec.hlsOptions?.videoRepresentationId, "vid-720-avc");
+  assert.equal(planned[0].spec.hlsOptions?.audioRepresentationId, "aud-aac-en");
+
+  const refresher = specRefresherMod.createSpecRefresher({
+    parseSupportedUrlInternal: async () => ({
+      ...adaptiveHlsMedia,
+      items: [
+        {
+          ...adaptiveHlsMedia.items[0],
+          variants: [
+            {
+              ...adaptiveHlsMedia.items[0].variants[0],
+              delivery: {
+                ...adaptiveHlsMedia.items[0].variants[0].delivery,
+                selection: {
+                  video_representation_id: "vid-720-avc-v2",
+                  audio_representation_id: "aud-aac-en-v2",
+                },
+              },
+            },
+          ],
+        },
+      ],
+    }),
+    resolveLazyItemInternal: async () => {
+      throw new Error("unexpected resolve");
+    },
+    nowFn: () => Date.now(),
+  });
+  const refreshedHls = await refresher.refreshSpecFromContext(builtSingle.spec, {
+    apiBaseUrl: PROD_API_ORIGIN,
+    bearerToken: "",
+    qualityPreference: "best",
+    batchSaveMode: "subfolder",
+    subfolderPrefix: "",
+    autoFollowTab: true,
+    useSaveFilePicker: false,
+    theme: "system",
+    locale: "zh-CN",
+  });
+  assert.equal(refreshedHls.hlsOptions?.videoRepresentationId, "vid-720-avc-v2");
+  assert.equal(refreshedHls.hlsOptions?.audioRepresentationId, "aud-aac-en-v2");
+
+  // 3b) Refresh MUST clear stale videoRepresentationId/audioRepresentationId when the
+  // refreshed variant omits selection (or drops audio_representation_id), and strip
+  // hlsOptions.mode="adaptive" if the refreshed variant downgrades to scope="single".
+  const refresherWithoutSel = specRefresherMod.createSpecRefresher({
+    parseSupportedUrlInternal: async () => ({
+      ...adaptiveHlsMedia,
+      items: [
+        {
+          ...adaptiveHlsMedia.items[0],
+          variants: [
+            {
+              ...adaptiveHlsMedia.items[0].variants[0],
+              metadata: {
+                ...adaptiveHlsMedia.items[0].variants[0].metadata,
+                height: 1080,
+                bitrate_bps: 3_200_000,
+              },
+              delivery: {
+                kind: "hls",
+                scope: "adaptive",
+                sources: [
+                  { id: "s1", url: "https://video.twimg.com/ext_tw_video/1/pu/pl/fresh.m3u8" },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    }),
+    resolveLazyItemInternal: async () => {
+      throw new Error("unexpected resolve");
+    },
+    nowFn: () => Date.now(),
+  });
+  const refreshedCleared = await refresherWithoutSel.refreshSpecFromContext(builtSingle.spec, {
+    apiBaseUrl: PROD_API_ORIGIN,
+    bearerToken: "",
+    qualityPreference: "best",
+    batchSaveMode: "subfolder",
+    subfolderPrefix: "",
+    autoFollowTab: true,
+    useSaveFilePicker: false,
+    theme: "system",
+    locale: "zh-CN",
+  });
+  assert.equal(refreshedCleared.hlsOptions?.mode, "adaptive");
+  assert.equal(refreshedCleared.hlsOptions?.videoRepresentationId, undefined);
+  assert.equal(refreshedCleared.hlsOptions?.audioRepresentationId, undefined);
+  assert.equal(refreshedCleared.hlsOptions?.preferredHeight, 1080);
+  assert.equal(refreshedCleared.hlsOptions?.preferredBitrate, 3_200_000);
+
+  const refresherSingleScope = specRefresherMod.createSpecRefresher({
+    parseSupportedUrlInternal: async () => ({
+      ...adaptiveHlsMedia,
+      items: [
+        {
+          ...adaptiveHlsMedia.items[0],
+          variants: [
+            {
+              ...adaptiveHlsMedia.items[0].variants[0],
+              delivery: {
+                kind: "hls",
+                scope: "single",
+                sources: [
+                  { id: "s1", url: "https://video.twimg.com/ext_tw_video/1/pu/pl/single.m3u8" },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    }),
+    resolveLazyItemInternal: async () => {
+      throw new Error("unexpected resolve");
+    },
+    nowFn: () => Date.now(),
+  });
+  const refreshedSingle = await refresherSingleScope.refreshSpecFromContext(builtSingle.spec, {
+    apiBaseUrl: PROD_API_ORIGIN,
+    bearerToken: "",
+    qualityPreference: "best",
+    batchSaveMode: "subfolder",
+    subfolderPrefix: "",
+    autoFollowTab: true,
+    useSaveFilePicker: false,
+    theme: "system",
+    locale: "zh-CN",
+  });
+  assert.equal(refreshedSingle.kind, "hls");
+  assert.equal(refreshedSingle.hlsOptions, undefined);
+
+  // 3c) Explicit contract verification of best-effort representation preference semantics
+  // in selectAdaptiveHlsTracks:
+  // - Exact demuxer track.id match wins when present (e.g. "2")
+  // - Upstream extractor IDs (e.g. X's "hls-1080" / "hls-audio-128000-Audio") that do not
+  //   equal Mediabunny's sequential numeric track.id ("1", "2") deterministically fall back
+  //   to preferredHeight/preferredBitrate + audio disposition/bitrate instead of breaking X HLS.
+  const hlsMuxMod = await import("../src/extension/hlsMuxDownload.ts");
+  const mockAudioLow = {
+    id: 10,
+    getCodec: async () => "aac",
+    getBitrate: async () => 64_000,
+    getDisposition: async () => ({ default: false }),
+  };
+  const mockAudioMain = {
+    id: 11,
+    getCodec: async () => "aac",
+    getBitrate: async () => 128_000,
+    getDisposition: async () => ({ default: true }),
+  };
+  const mockVideo720 = {
+    id: 1,
+    getCodec: async () => "avc",
+    getDisplayWidth: async () => 1280,
+    getDisplayHeight: async () => 720,
+    getBitrate: async () => 1_500_000,
+    getPairableAudioTracks: async () => [mockAudioLow, mockAudioMain],
+  };
+  const mockVideo1080 = {
+    id: 2,
+    getCodec: async () => "avc",
+    getDisplayWidth: async () => 1920,
+    getDisplayHeight: async () => 1080,
+    getBitrate: async () => 3_500_000,
+    getPairableAudioTracks: async () => [mockAudioLow, mockAudioMain],
+  };
+  const exactTrackMatch = await hlsMuxMod.selectAdaptiveHlsTracks({
+    videoTracks: [mockVideo720, mockVideo1080],
+    audioTracks: [mockAudioLow, mockAudioMain],
+    supportedVideoCodecs: new Set(["avc"]),
+    supportedAudioCodecs: new Set(["aac"]),
+    hlsOptions: {
+      mode: "adaptive",
+      videoRepresentationId: "1",
+      audioRepresentationId: "10",
+      preferredHeight: 1080,
+    },
+  });
+  assert.equal(exactTrackMatch.videoTrack?.id, 1);
+  assert.equal(exactTrackMatch.audioTrack?.id, 10);
+
+  const upstreamHintFallback = await hlsMuxMod.selectAdaptiveHlsTracks({
+    videoTracks: [mockVideo720, mockVideo1080],
+    audioTracks: [mockAudioLow, mockAudioMain],
+    supportedVideoCodecs: new Set(["avc"]),
+    supportedAudioCodecs: new Set(["aac"]),
+    hlsOptions: {
+      mode: "adaptive",
+      videoRepresentationId: "hls-720-upstream",
+      audioRepresentationId: "hls-audio-128000-Audio",
+      preferredHeight: 720,
+      preferredBitrate: 1_500_000,
+    },
+  });
+  assert.equal(
+    upstreamHintFallback.videoTrack?.id,
+    1,
+    "Unmatched upstream extractor representation ID must deterministically fall back to preferredHeight/preferredBitrate (720p)",
+  );
+  assert.equal(
+    upstreamHintFallback.audioTrack?.id,
+    11,
+    "Unmatched upstream audio representation ID must deterministically fall back to default/highest-bitrate pairable audio",
+  );
+
+  // 4) Drift 2: mux-audio- scoping honors isAttachmentScopedToItem in both uiTargetHelpers & planning/variantSelection
+  assert.equal(
+    uiTargetHelpers.isAttachmentApplicableToItem({ id: "mux-audio-p1" }, { id: "item-p1" }),
+    true,
+  );
+  assert.equal(
+    uiTargetHelpers.isAttachmentApplicableToItem({ id: "mux-audio-p2" }, { id: "item-p1" }),
+    false,
+  );
+  const splitAudioItem = {
+    id: "item-p1",
+    index: 1,
+    type: "video",
+    state: "ready",
+    variants: [],
+  };
+  const scopedAudioPlan = variantSelection.selectVariantByPreference(
+    splitAudioItem,
+    [
+      {
+        id: "mux-audio-p2",
+        role: "background_audio",
+        resource: {
+          id: "a-p2",
+          role: "audio",
+          metadata: { extension: "m4a", mime_type: "audio/mp4", bitrate_bps: 320_000, has_audio: true },
+          delivery: { kind: "file", sources: [{ id: "s2", url: "https://upos-sz-mirrorcos.bilivideo.com/p2.m4a" }] },
+        },
+      },
+      {
+        id: "mux-audio-p1",
+        role: "background_audio",
+        resource: {
+          id: "a-p1",
+          role: "audio",
+          metadata: { extension: "m4a", mime_type: "audio/mp4", bitrate_bps: 128_000, has_audio: true },
+          delivery: { kind: "file", sources: [{ id: "s1", url: "https://upos-sz-mirrorcos.bilivideo.com/p1.m4a" }] },
+        },
+      },
+    ],
+    "audio",
+    PROD_API_ORIGIN,
+  );
+  assert.equal(scopedAudioPlan?.attachmentId, "mux-audio-p1");
+
+  // 5) Drift 3: sidePanelResultModel.selectDefaultQualityCandidate prioritizes effectiveHasAudio on >1080p fallback
+  const makeAbove1080Opt = (id, shortEdge, effectiveHasAudio) => ({
+    key: id,
+    kind: "variant",
+    variant: { id, state: "ready", metadata: { height: shortEdge, has_audio: effectiveHasAudio }, delivery: { kind: "file", sources: [] } },
+    shortEdge,
+    height: shortEdge,
+    fps: 30,
+    bitrateBps: 5_000_000,
+    sizeBytes: 10_000_000,
+    resolvedExt: "mp4",
+    isAudioOnly: false,
+    effectiveHasAudio,
+    downloadable: true,
+    deliveryMode: "opfs",
+    directUrl: `https://cdn.example.com/${id}.mp4`,
+    copyUrl: `https://cdn.example.com/${id}.mp4`,
+    routes: [`https://cdn.example.com/${id}.mp4`],
+  });
+  const silent1440 = makeAbove1080Opt("v-1440-silent", 1440, false);
+  const audible2160 = makeAbove1080Opt("v-2160-audible", 2160, true);
+  const pickedModel = sidePanelResultModel.selectDefaultQualityCandidate(
+    [silent1440, audible2160],
+    null,
+    "1080p",
+  );
+  assert.equal(
+    pickedModel?.key,
+    "v-2160-audible",
+    "1080p preference with only >1080p options must prefer audible stream over silent lower-height stream",
+  );
+});

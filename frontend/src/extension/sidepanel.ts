@@ -4,7 +4,7 @@ import "./sidepanel.css";
 import {
   applyCachedExtensionLocale,
   applyCachedExtensionTheme,
-} from "./uiTargetHelpers";
+} from "./sidePanelHost";
 
 function mountSidePanel() {
   applyCachedExtensionTheme();

@@ -2278,7 +2278,7 @@ test("P1-4 & P2-5: Mixed image + video posts (1img+1vid, 2img+1vid, 2vid+1img, L
     }));
 
     // 1) UI checklist subfolder builder
-    const subItems = uiTargetHelpersMod.buildChecklistSubfolderEnqueueItems({
+    const subItems = targetSpecBuilderMod.buildChecklistSubfolderEnqueueItems({
       media: tc.media,
       entries,
       totalCount: tc.media.items.length,
@@ -2292,7 +2292,7 @@ test("P1-4 & P2-5: Mixed image + video posts (1img+1vid, 2img+1vid, 2vid+1img, L
     );
 
     // 2) UI checklist ZIP builder
-    const zipBuilt = uiTargetHelpersMod.buildChecklistZipEnqueueItem({
+    const zipBuilt = targetSpecBuilderMod.buildChecklistZipEnqueueItem({
       media: tc.media,
       entries,
       totalCount: tc.media.items.length,
@@ -2508,7 +2508,7 @@ test("P1-4 & P2-5: Mixed image + video posts (1img+1vid, 2img+1vid, 2vid+1img, L
     ordinalIndex: idx + 1,
   }));
   assert.equal(
-    uiTargetHelpersMod.buildChecklistSubfolderEnqueueItems({
+    targetSpecBuilderMod.buildChecklistSubfolderEnqueueItems({
       media: livePlusVideoMedia,
       entries: lpEntries,
       totalCount: 2,
@@ -2518,7 +2518,7 @@ test("P1-4 & P2-5: Mixed image + video posts (1img+1vid, 2img+1vid, 2vid+1img, L
     3,
   );
   assert.equal(
-    uiTargetHelpersMod.buildChecklistSubfolderEnqueueItems({
+    targetSpecBuilderMod.buildChecklistSubfolderEnqueueItems({
       media: livePlusVideoMedia,
       entries: lpEntries,
       totalCount: 2,
@@ -2528,7 +2528,7 @@ test("P1-4 & P2-5: Mixed image + video posts (1img+1vid, 2img+1vid, 2vid+1img, L
     2,
   );
   assert.equal(
-    uiTargetHelpersMod.buildChecklistSubfolderEnqueueItems({
+    targetSpecBuilderMod.buildChecklistSubfolderEnqueueItems({
       media: livePlusVideoMedia,
       entries: lpEntries,
       totalCount: 2,

@@ -52,8 +52,10 @@ import type {
   QualityPreference,
 } from "../protocol";
 import { buildWorkFingerprint } from "../storage";
-import { extractParseUrlFromRefreshUrl } from "../targetSpecBuilder";
-import { buildExtensionTargetContext } from "../uiTargetHelpers";
+import {
+  buildExtensionTargetContext,
+  extractParseUrlFromRefreshUrl,
+} from "../targetContext";
 import {
   buildEffectiveExtraOrigins,
   isStandaloneAudioVariant,
@@ -720,6 +722,16 @@ export function buildEnqueueItemsForMedia(
         (meta?.bitrate_bps ?? meta?.video_bitrate_bps ?? 0) > 0
           ? (meta?.bitrate_bps ?? meta?.video_bitrate_bps)
           : undefined;
+      const videoRepresentationId =
+        typeof plan.variant.delivery.selection?.video_representation_id === "string" &&
+        plan.variant.delivery.selection.video_representation_id.trim()
+          ? plan.variant.delivery.selection.video_representation_id.trim()
+          : undefined;
+      const audioRepresentationId =
+        typeof plan.variant.delivery.selection?.audio_representation_id === "string" &&
+        plan.variant.delivery.selection.audio_representation_id.trim()
+          ? plan.variant.delivery.selection.audio_representation_id.trim()
+          : undefined;
       leaves.push({
         title: itemDisplayTitle,
         entryStem: isMultiItemCollection ? distinctEpisodeTitle : itemDisplayTitle,
@@ -737,6 +749,8 @@ export function buildEnqueueItemsForMedia(
                 qualityPreference,
                 ...(preferredHeight ? { preferredHeight } : {}),
                 ...(preferredBitrate ? { preferredBitrate } : {}),
+                ...(videoRepresentationId ? { videoRepresentationId } : {}),
+                ...(audioRepresentationId ? { audioRepresentationId } : {}),
               },
             }
           : {}),

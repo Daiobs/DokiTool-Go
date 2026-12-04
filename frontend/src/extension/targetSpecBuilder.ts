@@ -45,11 +45,14 @@ import type {
 import {
   buildExtensionTargetContext,
   buildExtraAllowedOrigins,
+  extractParseUrlFromRefreshUrl,
+  resolveSafeApiOrigin,
+} from "./targetContext";
+import {
   buildSidePanelQualityOptions,
   hasWhitelistedRoute,
   isStandaloneAudioMetadata,
   resolveItemBaseName,
-  resolveSafeApiOrigin,
   resolveVariantExtension,
   resolveWorkBaseTitle,
   selectPreferredQualityOption,
@@ -59,27 +62,7 @@ import {
 
 export const MAX_EXTENSION_ZIP_BYTES = 500 * 1024 * 1024;
 
-/**
- * Extracts the target HTTP(S) share URL from a same-origin `/api/parse?...`
- * `refresh_url` emitted by the backend for Tier-2 items that omit `resolve_url`.
- */
-export function extractParseUrlFromRefreshUrl(
-  rawRefreshUrl?: string | null,
-): string {
-  if (typeof rawRefreshUrl !== "string") return "";
-  const trimmed = rawRefreshUrl.trim();
-  if (!trimmed.startsWith("/api/parse?") || /[\\\s#]/.test(trimmed)) {
-    return "";
-  }
-  try {
-    const params = new URLSearchParams(trimmed.slice("/api/parse?".length));
-    const innerUrl = (params.get("url") || "").trim();
-    if (!/^https?:\/\//i.test(innerUrl)) return "";
-    return innerUrl;
-  } catch {
-    return "";
-  }
-}
+export { extractParseUrlFromRefreshUrl };
 
 function normalizeRefreshUrlPath(rawRefreshUrl?: string | null): string | undefined {
   if (typeof rawRefreshUrl !== "string") return undefined;
@@ -327,6 +310,16 @@ export function buildSpecFromOption(params: {
       (meta?.bitrate_bps ?? meta?.video_bitrate_bps ?? 0) > 0
         ? (meta?.bitrate_bps ?? meta?.video_bitrate_bps)
         : undefined;
+    const videoRepresentationId =
+      typeof delivery.selection?.video_representation_id === "string" &&
+      delivery.selection.video_representation_id.trim()
+        ? delivery.selection.video_representation_id.trim()
+        : undefined;
+    const audioRepresentationId =
+      typeof delivery.selection?.audio_representation_id === "string" &&
+      delivery.selection.audio_representation_id.trim()
+        ? delivery.selection.audio_representation_id.trim()
+        : undefined;
     return {
       kind: "hls",
       apiOrigin,
@@ -341,6 +334,8 @@ export function buildSpecFromOption(params: {
               ...(option.isAudioOnly ? { qualityPreference: "audio" as const } : {}),
               ...(preferredHeight ? { preferredHeight } : {}),
               ...(preferredBitrate ? { preferredBitrate } : {}),
+              ...(videoRepresentationId ? { videoRepresentationId } : {}),
+              ...(audioRepresentationId ? { audioRepresentationId } : {}),
             },
           }
         : {}),

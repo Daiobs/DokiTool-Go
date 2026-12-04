@@ -27,6 +27,7 @@ import {
   buildCanonicalVariantDescriptor,
   compareCanonicalVariantDesc,
   inferDirectVideoExtension,
+  isAttachmentScopedToItem,
   resolveWhitelistedExtensionSplitMuxSpec,
   toOffscreenDashMuxSpec,
   videoCodecCompatibilityRank,
@@ -40,7 +41,7 @@ import {
   validateApiBaseUrl,
 } from "../hostWhitelist";
 import type { OffscreenDashMuxSpec, QualityPreference } from "../protocol";
-import { buildExtensionTargetContext } from "../uiTargetHelpers";
+import { buildExtensionTargetContext } from "../targetContext";
 
 export type LivePhotoSaveMode = "both" | "video" | "motion" | "image";
 
@@ -389,12 +390,8 @@ export function selectVariantByPreference(
     };
 
     for (const att of attachments ?? []) {
-      const attId = typeof att?.id === "string" ? att.id.trim() : "";
-      // Part-scoped Bilibili DASH audio attachments must strictly match this episode's item.id
-      if (
-        attId.startsWith("bilibili-audio-") &&
-        attId !== `bilibili-audio-${item.id}`
-      ) {
+      // Part-scoped DASH/split-mux audio attachments must strictly match this episode's item.id
+      if (!isAttachmentScopedToItem(att, item.id)) {
         continue;
       }
       appendAttachmentAudioPlan(att);

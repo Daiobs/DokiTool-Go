@@ -239,7 +239,7 @@ test("Bilibili DASH ranking & enqueue builders: best/1080p prefer H.264 > HEVC >
     item: it,
     ordinalIndex: idx + 1,
   }));
-  const subItems = uiTargetHelpersMod.buildChecklistSubfolderEnqueueItems({
+  const subItems = targetSpecBuilderMod.buildChecklistSubfolderEnqueueItems({
     media: multiPMedia,
     entries: checklistEntries,
     totalCount: 2,
@@ -250,7 +250,7 @@ test("Bilibili DASH ranking & enqueue builders: best/1080p prefer H.264 > HEVC >
   assert.equal(subItems[0].spec.kind, "dash_mux");
   assert.equal(subItems[1].spec.kind, "dash_mux");
 
-  const zipDecision = uiTargetHelpersMod.buildChecklistZipEnqueueItem({
+  const zipDecision = targetSpecBuilderMod.buildChecklistZipEnqueueItem({
     media: multiPMedia,
     entries: checklistEntries,
     totalCount: 2,
@@ -2463,7 +2463,7 @@ test("[M2 Part B] Expired signed URL auto re-parse refresh: pre-start expires_at
       );
       const dashOpt = opts.find((o) => o.variant.id === "dash-80-avc");
       assert.ok(dashOpt && dashOpt.isDashMux);
-      const enqItem = uiTargetHelpersMod.buildSingleDownloadEnqueueItem({
+      const enqItem = targetSpecBuilderMod.buildSingleDownloadEnqueueItem({
         media: initialMedia,
         item: initialMedia.items[0],
         option: dashOpt,

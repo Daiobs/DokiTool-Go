@@ -7,6 +7,7 @@ import * as labels from '../src/utils/mediaSources.ts';
 import * as coreMediaBarrel from '../src/core/media/index.ts';
 import * as variantDefaultUpgradeMod from '../src/core/media/variantDefaultUpgrade.ts';
 import * as uiTargetHelpers from '../src/extension/uiTargetHelpers.ts';
+import * as targetSpecBuilder from '../src/extension/targetSpecBuilder.ts';
 import * as parseHelpers from '../src/utils/parseHelpers.ts';
 import { loadSfc, loadSfcModule } from './helpers/loadSfc.mjs';
 
@@ -816,7 +817,7 @@ test('buildExtensionTargetContext accepts built-in whitelisted media hosts and r
   assert.equal(goodOpts[0].directUrl, WEIBO_DIRECT);
   assert.deepEqual(goodOpts[0].routes, [WEIBO_DIRECT, customApi + WEIBO_RELAY_PATH]);
 
-  const goodEnq = uiTargetHelpers.buildSingleDownloadEnqueueItem({
+  const goodEnq = targetSpecBuilder.buildSingleDownloadEnqueueItem({
     media: goodEnv.data,
     item: goodEnv.data.items[0],
     option: goodOpts[0],
@@ -1046,7 +1047,8 @@ test('SidePanelResult video preview prefers Weibo direct_url and falls back to r
 });
 
 test('PR-A R2 M1: SidePanel copy direct link preserves signed relay URL for anonymous Weibo while keeping extension preview/download on direct_url', async () => {
-  const { buildSidePanelQualityOptions, buildSingleDownloadEnqueueItem } = uiTargetHelpers;
+  const { buildSidePanelQualityOptions } = uiTargetHelpers;
+  const { buildSingleDownloadEnqueueItem } = targetSpecBuilder;
   const { createRenderer, h, markRaw, nextTick, reactive } = await import('vue');
 
   // 1) Anonymous relay Weibo: preview/download stay direct_url first, copyUrl & fallbackUrl use signed relay URL

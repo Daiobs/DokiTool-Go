@@ -1,4 +1,4 @@
-// Shared YouTube media core reused by the DokiTool Chrome MV3 extension
+// Shared YouTube media core for the DokiTool Chrome MV3 extension
 // (Offscreen TVHTML5 player, chunked googlevideo downloads, Mediabunny OPFS muxing)
 // and Web URL/mux-pair helpers.
 
@@ -10,9 +10,7 @@ import {
   patchAv1ConfigInMp4Buffer,
 } from "./av1Mp4Patch.js";
 import {
-  MIN_YOUTUBE_HELPER_VERSION,
   extractVisitorDataFromSwResponse,
-  isHelperVersionSupported,
   isValidGooglevideoPlaybackUrl,
   isValidSignatureTimestamp,
   isValidTVHTML5Client,
@@ -20,7 +18,10 @@ import {
   isValidYouTubeVideoId,
   sanitizeHelperFilename,
 } from "./youtube/helperValidation.js";
-import { buildTVHTML5PlayerPayload, sanitizePlayerApiResponse } from "./youtube/playerPayload.js";
+import {
+  buildTVHTML5PlayerPayload,
+  sanitizePlayerApiResponse,
+} from "./youtube/playerPayload.js";
 import { extractUrlClen } from "./youtube/muxSelector.js";
 
 export * from "./youtube/helperValidation.js";
@@ -32,21 +33,8 @@ export {
 export * from "./youtube/muxSelector.js";
 
 export const YOUTUBE_OPFS_TEMP_PREFIX = "dokitool-yt-tmp-";
-export const YOUTUBE_FILE_PICKER_ID = "dokitool-youtube";
-export const DEFAULT_OPFS_CLEANUP_DELAY_MS = 120 * 1000;
-export const MAX_OPFS_CLEANUP_DELAY_MS = 30 * 60 * 1000;
-export const OPFS_CLEANUP_BYTES_PER_SECOND = 5 * 1024 * 1024;
 export const OPFS_STALE_TEMP_MAX_AGE_MS = 60 * 60 * 1000;
 export const OPFS_QUOTA_HEADROOM_FACTOR = 1.2;
-
-export function computeOpfsCleanupDelayMs(byteLength) {
-  const bytes = Math.max(0, Number(byteLength) || 0);
-  const estimatedMs = Math.ceil(bytes / OPFS_CLEANUP_BYTES_PER_SECOND) * 1000;
-  return Math.min(
-    MAX_OPFS_CLEANUP_DELAY_MS,
-    Math.max(DEFAULT_OPFS_CLEANUP_DELAY_MS, estimatedMs),
-  );
-}
 
 export const DEFAULT_MUX_CHUNK_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_MUX_AUDIO_CHUNK_BYTES = 1 * 1024 * 1024;
@@ -59,43 +47,24 @@ export const DEFAULT_MUX_AUDIO_CONCURRENCY = 2;
 export const DEFAULT_MUX_MAX_RETRIES = 3;
 export const MAX_IN_MEMORY_MUX_BYTES = 1024 * 1024 * 1024;
 
-export const YOUTUBE_HELPER_REQUEST_EVENT = "dokitool:youtube-helper:request";
-export const YOUTUBE_HELPER_RESPONSE_EVENT = "dokitool:youtube-helper:response";
-export const YOUTUBE_HELPER_PROGRESS_EVENT = "dokitool:youtube-helper:progress";
-
 export const YOUTUBE_SW_DATA_URL = "https://www.youtube.com/sw.js_data";
 export const YOUTUBE_PLAYER_API_URL =
   "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 export const VISITOR_DATA_TTL_MS = 30 * 60 * 1000;
-
-function parseDetail(rawDetail) {
-  if (typeof rawDetail !== "string" || !rawDetail) return null;
-  try {
-    const parsed = JSON.parse(rawDetail);
-    return parsed && typeof parsed === "object" ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function dispatchBridgeEvent(eventTarget, eventName, payloadObj) {
-  if (!eventTarget || typeof eventTarget.dispatchEvent !== "function") return;
-  const jsonText = JSON.stringify(payloadObj);
-  const EventCtor =
-    (typeof window !== "undefined" && window.CustomEvent) ||
-    globalThis.CustomEvent;
-  if (typeof EventCtor === "function") {
-    eventTarget.dispatchEvent(new EventCtor(eventName, { detail: jsonText }));
-  }
-}
+export const YOUTUBE_TVHTML5_USER_AGENT =
+  "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1";
 
 let opfsTempCounter = 0;
+let runtimeReqCounter = 0;
+
+function nextRuntimeRequestId(prefix = "yt-op") {
+  runtimeReqCounter += 1;
+  return `${prefix}-${Date.now()}-${runtimeReqCounter}`;
+}
 
 export async function cleanupLeftoverYouTubeOpfsTempFiles(options) {
   const opts = options || {};
-  const nav =
-    (opts.pageWindow && opts.pageWindow.navigator) ||
-    (typeof navigator !== "undefined" ? navigator : null);
+  const nav = typeof navigator !== "undefined" ? navigator : null;
   const storage =
     opts.storage !== undefined ? opts.storage : nav && nav.storage;
   if (!storage || typeof storage.getDirectory !== "function") {
@@ -192,17 +161,12 @@ export async function cleanupLeftoverYouTubeOpfsTempFiles(options) {
   return removed;
 }
 
-export function createUserscriptController(options = {}) {
+export function createYouTubeOffscreenRuntime(options = {}) {
   const {
-    gmXmlhttpRequest,
-    gmDownload,
-    eventTarget = typeof window !== "undefined" ? window : globalThis,
-    pageWindow = (typeof document !== "undefined" && document?.defaultView) ||
-      (typeof window !== "undefined" ? window : globalThis),
-    opfsStorage = null,
-    webLocks = null,
+    fetchFn,
+    opfsStorage,
+    webLocks,
     now = () => Date.now(),
-    version = MIN_YOUTUBE_HELPER_VERSION,
     mediabunny = null,
     muxConfig = {},
     saveBuffer = null,
@@ -210,9 +174,18 @@ export function createUserscriptController(options = {}) {
   } = options;
 
   let memoryVisitorCache = null;
-  const activeDownloads = new Map();
+  let disposed = false;
+  const activeCancelStates = new Set();
   const activeOpfsTempNames = new Set();
   let muxRnCounter = 0;
+
+  function resolveFetch() {
+    const fn = fetchFn ?? globalThis.fetch;
+    if (typeof fn !== "function") {
+      throw makeCodedError("FETCH_UNAVAILABLE", "当前环境不支持 fetch");
+    }
+    return fn;
+  }
 
   function makeCodedError(code, message, httpStatus) {
     const err = new Error(message);
@@ -228,6 +201,11 @@ export function createUserscriptController(options = {}) {
     err.name = "AbortError";
     err.code = "USER_CANCELLED";
     return err;
+  }
+
+  function positiveSafeInt(val) {
+    const n = typeof val === "string" ? Number(val.trim()) : Number(val);
+    return Number.isSafeInteger(n) && n > 0 ? n : 0;
   }
 
   function wrapLocalWritableStream(rawWritable) {
@@ -390,28 +368,23 @@ export function createUserscriptController(options = {}) {
   }
 
   function resolveOpfsStorage() {
-    return (
-      opfsStorage ||
-      pageWindow?.navigator?.storage ||
-      (typeof navigator !== "undefined" ? navigator.storage : null)
-    );
+    if (opfsStorage !== undefined && opfsStorage !== null) {
+      return opfsStorage;
+    }
+    if (opfsStorage === null) {
+      return null;
+    }
+    return typeof navigator !== "undefined" ? navigator.storage : null;
   }
 
   function resolveWebLocks() {
-    return (
-      webLocks ||
-      pageWindow?.navigator?.locks ||
-      (typeof navigator !== "undefined" ? navigator.locks : null)
-    );
-  }
-
-  function scheduleCleanupTimer(fn, delayMs) {
-    const timer =
-      typeof pageWindow?.setTimeout === "function"
-        ? pageWindow.setTimeout(fn, delayMs)
-        : setTimeout(fn, delayMs);
-    timer?.unref?.();
-    return timer;
+    if (webLocks !== undefined && webLocks !== null) {
+      return webLocks;
+    }
+    if (webLocks === null) {
+      return null;
+    }
+    return typeof navigator !== "undefined" ? navigator.locks : null;
   }
 
   async function acquireOpfsTempLock(locks, lockName) {
@@ -455,68 +428,26 @@ export function createUserscriptController(options = {}) {
     }
   }
 
-  async function openPickerSaveTarget({
-    cleanFilename,
-    mimeType,
-    fileDescription,
-    acceptExt,
-    cancelState,
-  }) {
-    if (typeof pageWindow?.showSaveFilePicker !== "function") {
-      return null;
-    }
-    try {
-      const fileHandle = await pageWindow.showSaveFilePicker({
-        id: YOUTUBE_FILE_PICKER_ID,
-        suggestedName: cleanFilename,
-        types: [
-          {
-            description: fileDescription,
-            accept: { [mimeType]: [acceptExt] },
-          },
-        ],
-      });
-      if (cancelState.aborted) throw makeUserCancelledError();
-      const rawWritable = await fileHandle.createWritable();
-      const wrapped = wrapLocalWritableStream(rawWritable);
-      if (!wrapped.stream) return null;
-      let finalized = false;
-      return {
-        mode: "stream_picker",
-        writable: wrapped.stream,
-        setBeforeClose: wrapped.setBeforeClose,
-        tempName: null,
-        async verifyResolvedSize() {
-          return true;
-        },
-        async finalizeAndSave() {
-          finalized = true;
-        },
-        async abortAndCleanup(reason) {
-          if (finalized) return;
-          await wrapped.forceAbort(reason);
-        },
-      };
-    } catch (pickerErr) {
-      if (
-        cancelState.aborted ||
-        pickerErr?.name === "AbortError" ||
-        pickerErr?.code === "USER_CANCELLED"
-      ) {
-        throw makeUserCancelledError();
-      }
-      return null;
-    }
+  function createMemoryFallbackTarget() {
+    return {
+      mode: "memory_buffer",
+      writable: null,
+      tempName: null,
+      async verifyResolvedSize() {
+        return true;
+      },
+      async finalizeAndSave() {},
+      async abortAndCleanup() {},
+    };
   }
 
   async function openStreamingSaveTarget({
     cleanFilename,
     mimeType,
-    fileDescription,
-    acceptExt,
     estimatedBytes,
     taskId,
     cancelState,
+    saveOpfsFileFn,
   }) {
     const storage = resolveOpfsStorage();
     if (
@@ -576,12 +507,9 @@ export function createUserscriptController(options = {}) {
 
           let cleaned = false;
           let streamClosedCleanly = false;
-          const cleanupImmediate = async (reason) => {
+          const removeTemp = async () => {
             if (cleaned) return;
             cleaned = true;
-            if (!streamClosedCleanly) {
-              await wrapped.forceAbort(reason);
-            }
             try {
               await opfsRoot.removeEntry(tempName);
             } catch {
@@ -589,6 +517,13 @@ export function createUserscriptController(options = {}) {
             }
             activeOpfsTempNames.delete(tempName);
             releaseWebLock();
+          };
+          const cleanupImmediate = async (reason) => {
+            if (cleaned) return;
+            if (!streamClosedCleanly) {
+              await wrapped.forceAbort(reason);
+            }
+            await removeTemp();
           };
 
           if (cancelState.aborted) {
@@ -628,92 +563,17 @@ export function createUserscriptController(options = {}) {
                 await cleanupImmediate();
                 throw makeCodedError("MUX_EMPTY_OUTPUT", "输出文件为空");
               }
-              const delayMs =
-                Number.isFinite(muxConfig.opfsCleanupDelayMs) &&
-                muxConfig.opfsCleanupDelayMs >= 0
-                  ? muxConfig.opfsCleanupDelayMs
-                  : computeOpfsCleanupDelayMs(file.size);
-
-              if (typeof saveOpfsFile === "function") {
-                await saveOpfsFile(file, cleanFilename, mimeType, tempName);
-                const removeTemp = async () => {
-                  if (cleaned) return;
-                  cleaned = true;
-                  try {
-                    await opfsRoot.removeEntry(tempName);
-                  } catch {
-                    // Ignore
-                  }
-                  activeOpfsTempNames.delete(tempName);
-                  releaseWebLock();
-                };
-                if (delayMs === 0) {
-                  await removeTemp();
-                } else {
-                  scheduleCleanupTimer(() => {
-                    void removeTemp();
-                  }, delayMs);
-                }
-                return;
-              }
-
-              const doc =
-                pageWindow?.document ||
-                (typeof document !== "undefined" ? document : null);
-              const URLObj = pageWindow?.URL || globalThis.URL;
-              if (
-                !doc ||
-                typeof doc.createElement !== "function" ||
-                typeof URLObj?.createObjectURL !== "function"
-              ) {
+              if (typeof saveOpfsFileFn !== "function") {
                 await cleanupImmediate();
                 throw makeCodedError(
                   "SAVE_UNAVAILABLE",
-                  "当前环境无法触发 OPFS 文件下载",
+                  "当前 Offscreen 环境未提供 OPFS 保存回调",
                 );
               }
-              const blobUrl = URLObj.createObjectURL(file);
               try {
-                const anchor = doc.createElement("a");
-                anchor.href = blobUrl;
-                anchor.download = cleanFilename;
-                anchor.rel = "noopener";
-                anchor.style.display = "none";
-                (doc.body || doc.documentElement)?.appendChild?.(anchor);
-                anchor.click();
-                anchor.remove?.();
-              } catch (clickErr) {
-                try {
-                  URLObj.revokeObjectURL?.(blobUrl);
-                } catch {
-                  // Ignore
-                }
-                await cleanupImmediate();
-                throw clickErr;
-              }
-
-              const delayedCleanup = async () => {
-                if (cleaned) return;
-                cleaned = true;
-                try {
-                  URLObj.revokeObjectURL?.(blobUrl);
-                } catch {
-                  // Ignore
-                }
-                try {
-                  await opfsRoot.removeEntry(tempName);
-                } catch {
-                  // Ignore
-                }
-                activeOpfsTempNames.delete(tempName);
-                releaseWebLock();
-              };
-              if (delayMs === 0) {
-                await delayedCleanup();
-              } else {
-                scheduleCleanupTimer(() => {
-                  void delayedCleanup();
-                }, delayMs);
+                await saveOpfsFileFn(file, cleanFilename, mimeType, tempName);
+              } finally {
+                await removeTemp();
               }
             },
             abortAndCleanup: cleanupImmediate,
@@ -733,37 +593,12 @@ export function createUserscriptController(options = {}) {
           ) {
             throw makeUserCancelledError();
           }
-          // Non-abort OPFS initialization error -> fall through to showSaveFilePicker
+          // Non-abort OPFS initialization error -> fall back to memory buffer
         }
       }
     }
 
-    const pickerTarget = await openPickerSaveTarget({
-      cleanFilename,
-      mimeType,
-      fileDescription,
-      acceptExt,
-      cancelState,
-    });
-    if (pickerTarget) {
-      return pickerTarget;
-    }
-
-    return {
-      mode: "memory_buffer",
-      writable: null,
-      tempName: null,
-      async verifyResolvedSize() {
-        return true;
-      },
-      async finalizeAndSave() {},
-      async abortAndCleanup() {},
-    };
-  }
-
-  function positiveSafeInt(val) {
-    const n = typeof val === "string" ? Number(val.trim()) : Number(val);
-    return Number.isSafeInteger(n) && n > 0 ? n : 0;
+    return createMemoryFallbackTarget();
   }
 
   function readCachedVisitorData() {
@@ -788,35 +623,80 @@ export function createUserscriptController(options = {}) {
     };
   }
 
-  function gmRequest(reqConfig) {
-    return new Promise((resolve, reject) => {
-      if (typeof gmXmlhttpRequest !== "function") {
-        reject(new Error("GM_xmlhttpRequest 不可用"));
-        return;
-      }
-      gmXmlhttpRequest({
-        ...reqConfig,
-        anonymous: true,
-        onload(response) {
-          resolve(response);
-        },
-        onerror() {
-          reject(new Error("请求 YouTube 接口网络失败"));
-        },
-        ontimeout() {
-          reject(new Error("请求 YouTube 接口超时"));
-        },
+  async function fetchYouTubeText({
+    url,
+    method = "GET",
+    headers,
+    body,
+    timeoutMs = 15000,
+    signal,
+  }) {
+    if (signal?.aborted) {
+      throw makeUserCancelledError();
+    }
+    const fetchImpl = resolveFetch();
+    const controller = new AbortController();
+    let timedOut = false;
+    let timer = null;
+
+    const onExternalAbort = () => {
+      controller.abort(makeUserCancelledError());
+    };
+    if (signal) {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort(new Error("YOUTUBE_FETCH_TIMEOUT"));
+      }, timeoutMs);
+      timer?.unref?.();
+    }
+
+    try {
+      const resp = await fetchImpl(url, {
+        method,
+        headers,
+        ...(body !== undefined ? { body } : {}),
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
+        signal: controller.signal,
       });
-    });
+      const responseText = await resp.text();
+      return {
+        status: resp.status,
+        statusText: resp.statusText || "",
+        finalUrl:
+          typeof resp.url === "string" && resp.url.trim()
+            ? resp.url.trim()
+            : url,
+        responseText,
+      };
+    } catch (err) {
+      if (signal?.aborted) {
+        throw makeUserCancelledError();
+      }
+      if (timedOut) {
+        throw new Error("请求 YouTube 接口超时");
+      }
+      if (err instanceof Error && err.message) {
+        throw err;
+      }
+      throw new Error("请求 YouTube 接口网络失败");
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onExternalAbort);
+    }
   }
 
-  async function getVisitorData() {
+  async function getVisitorData(reqOptions = {}) {
     const cached = readCachedVisitorData();
     if (cached) return cached;
-    const resp = await gmRequest({
+    const resp = await fetchYouTubeText({
       method: "GET",
       url: YOUTUBE_SW_DATA_URL,
-      timeout: 10000,
+      timeoutMs: Math.min(10000, positiveSafeInt(reqOptions?.timeoutMs) || 10000),
+      signal: reqOptions?.signal,
       headers: {
         Accept: "*/*",
         "Accept-Language": "en-US,en;q=0.9",
@@ -830,14 +710,15 @@ export function createUserscriptController(options = {}) {
     return token;
   }
 
-  async function fetchYouTubeOembed(videoId) {
+  async function fetchYouTubeOembed(videoId, reqOptions = {}) {
     if (!isValidYouTubeVideoId(videoId)) return null;
     try {
       const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId.trim()}`)}&format=json`;
-      const oembedResp = await gmRequest({
+      const oembedResp = await fetchYouTubeText({
         method: "GET",
         url: oembedUrl,
-        timeout: 8000,
+        timeoutMs: Math.min(8000, positiveSafeInt(reqOptions?.timeoutMs) || 8000),
+        signal: reqOptions?.signal,
         headers: {
           Accept: "application/json",
           "Accept-Language": "en-US,en;q=0.9",
@@ -872,18 +753,25 @@ export function createUserscriptController(options = {}) {
     }
   }
 
-  async function handlePrefetchAction(payload) {
+  async function requestPrefetch(payload, reqOptions = {}) {
     if (!payload || typeof payload !== "object") {
       throw new Error("预取请求参数无效");
     }
-    const videoId = typeof payload.video_id === "string" ? payload.video_id.trim() : "";
+    const videoId =
+      typeof payload.video_id === "string" ? payload.video_id.trim() : "";
     if (!isValidYouTubeVideoId(videoId)) {
       throw new Error("非法的 video_id");
     }
+    if (reqOptions?.signal?.aborted) {
+      throw makeUserCancelledError();
+    }
     const [visitorSettled, oembedSettled] = await Promise.allSettled([
-      getVisitorData(),
-      fetchYouTubeOembed(videoId),
+      getVisitorData(reqOptions),
+      fetchYouTubeOembed(videoId, reqOptions),
     ]);
+    if (reqOptions?.signal?.aborted) {
+      throw makeUserCancelledError();
+    }
     return {
       visitorData:
         visitorSettled.status === "fulfilled" &&
@@ -895,7 +783,7 @@ export function createUserscriptController(options = {}) {
     };
   }
 
-  async function handlePlayerAction(payload) {
+  async function requestPlayer(payload, reqOptions = {}) {
     if (!payload || typeof payload !== "object") {
       throw new Error("播放器请求参数无效");
     }
@@ -920,8 +808,11 @@ export function createUserscriptController(options = {}) {
       : "";
     if (!visitorData) {
       try {
-        visitorData = await getVisitorData();
-      } catch {
+        visitorData = await getVisitorData(reqOptions);
+      } catch (err) {
+        if (reqOptions?.signal?.aborted || err?.code === "USER_CANCELLED") {
+          throw makeUserCancelledError();
+        }
         visitorData = "";
       }
     }
@@ -936,8 +827,7 @@ export function createUserscriptController(options = {}) {
     const headers = {
       "Content-Type": "application/json",
       "Accept-Language": "en-US,en;q=0.9",
-      "User-Agent":
-        "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1",
+      "User-Agent": YOUTUBE_TVHTML5_USER_AGENT,
       "X-YouTube-Client-Name": "7",
       "X-YouTube-Client-Version": client.version,
       Origin: "https://www.youtube.com",
@@ -947,12 +837,13 @@ export function createUserscriptController(options = {}) {
       headers["X-Goog-Visitor-Id"] = visitorData;
     }
 
-    const resp = await gmRequest({
+    const resp = await fetchYouTubeText({
       method: "POST",
       url: YOUTUBE_PLAYER_API_URL,
-      timeout: 15000,
+      timeoutMs: positiveSafeInt(reqOptions?.timeoutMs) || 15000,
+      signal: reqOptions?.signal,
       headers,
-      data: JSON.stringify(requestBody),
+      body: JSON.stringify(requestBody),
     });
 
     if (!resp || resp.status < 200 || resp.status >= 300) {
@@ -974,7 +865,7 @@ export function createUserscriptController(options = {}) {
     ) {
       try {
         const oembed =
-          prefetchedOembed || (await fetchYouTubeOembed(video_id));
+          prefetchedOembed || (await fetchYouTubeOembed(video_id, reqOptions));
         if (oembed && typeof oembed === "object") {
           const vd =
             parsed.videoDetails && typeof parsed.videoDetails === "object"
@@ -1004,306 +895,6 @@ export function createUserscriptController(options = {}) {
       }
     }
     return sanitizePlayerApiResponse(parsed);
-  }
-
-  function runLegacyGmDownload(requestId, rawUrl, cleanFilename) {
-    return new Promise((resolve, reject) => {
-      if (typeof gmDownload !== "function") {
-        reject(new Error("GM_download 不可用"));
-        return;
-      }
-      const lowerName = cleanFilename.toLowerCase();
-      const useNativeMode =
-        lowerName.endsWith(".m4a") || lowerName.endsWith(".webm");
-      const handle = gmDownload({
-        url: rawUrl.trim(),
-        name: cleanFilename,
-        saveAs: false,
-        anonymous: true,
-        ...(useNativeMode ? { mode: "native" } : {}),
-        onprogress(progress) {
-          const loaded = Number(progress?.loaded ?? progress?.done ?? 0);
-          const total = Number(progress?.total ?? progress?.totalSize ?? 0);
-          const percent =
-            total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0;
-          dispatchBridgeEvent(eventTarget, YOUTUBE_HELPER_PROGRESS_EVENT, {
-            requestId,
-            loaded: Number.isFinite(loaded) && loaded > 0 ? loaded : 0,
-            total: Number.isFinite(total) && total > 0 ? total : 0,
-            percent,
-            mode: "gm_download",
-          });
-        },
-        onload() {
-          activeDownloads.delete(requestId);
-          resolve({ filename: cleanFilename, mode: "gm_download" });
-        },
-        onerror(err) {
-          activeDownloads.delete(requestId);
-          const detail =
-            err && typeof err.error === "string" ? ` (${err.error})` : "";
-          reject(new Error(`GM_download 保存失败${detail}`));
-        },
-        ontimeout() {
-          activeDownloads.delete(requestId);
-          reject(new Error("GM_download 保存超时"));
-        },
-      });
-      if (handle && typeof handle.abort === "function") {
-        activeDownloads.set(requestId, handle);
-      }
-    });
-  }
-
-  async function handleDownloadAction(requestId, payload) {
-    if (!payload || typeof payload !== "object") {
-      throw new Error("下载请求参数无效");
-    }
-    const { url, filename } = payload;
-    if (!isValidGooglevideoPlaybackUrl(url)) {
-      throw new Error(
-        "拒绝下载：仅允许 https://*.googlevideo.com/videoplayback 地址",
-      );
-    }
-    const cleanName = sanitizeHelperFilename(filename);
-    if (!cleanName.ok) {
-      throw new Error(`拒绝下载：${cleanName.error}`);
-    }
-
-    if (typeof gmXmlhttpRequest !== "function") {
-      return runLegacyGmDownload(requestId, url, cleanName.filename);
-    }
-
-    const lowerName = cleanName.filename.toLowerCase();
-    const acceptExt = lowerName.endsWith(".m4a")
-      ? ".m4a"
-      : lowerName.endsWith(".webm")
-        ? ".webm"
-        : ".mp4";
-    const mimeType =
-      acceptExt === ".m4a"
-        ? "audio/mp4"
-        : acceptExt === ".webm"
-          ? "video/webm"
-          : "video/mp4";
-    const fileDescription =
-      acceptExt === ".m4a"
-        ? "M4A Audio"
-        : acceptExt === ".webm"
-          ? "WebM Media"
-          : "MP4 Video";
-
-    const chunkSize =
-      acceptExt === ".m4a"
-        ? positiveSafeInt(muxConfig.audioChunkSize) ||
-          (positiveSafeInt(muxConfig.chunkSize)
-            ? Math.min(positiveSafeInt(muxConfig.chunkSize), DEFAULT_MUX_AUDIO_CHUNK_BYTES)
-            : DEFAULT_MUX_AUDIO_CHUNK_BYTES)
-        : positiveSafeInt(muxConfig.chunkSize) || DEFAULT_MUX_CHUNK_BYTES;
-    const initialChunkSize =
-      positiveSafeInt(muxConfig.initialChunkSize) || DEFAULT_MUX_INITIAL_CHUNK_BYTES;
-    const progressThrottleMs =
-      Number.isFinite(muxConfig.progressThrottleMs) && muxConfig.progressThrottleMs >= 0
-        ? muxConfig.progressThrottleMs
-        : DEFAULT_MUX_PROGRESS_THROTTLE_MS;
-    const concurrency =
-      acceptExt === ".m4a"
-        ? positiveSafeInt(muxConfig.audioConcurrency) ||
-          DEFAULT_MUX_AUDIO_CONCURRENCY
-        : positiveSafeInt(muxConfig.videoConcurrency) ||
-          DEFAULT_MUX_VIDEO_CONCURRENCY;
-    const maxRetries =
-      Number.isInteger(muxConfig.maxRetries) && muxConfig.maxRetries >= 0
-        ? muxConfig.maxRetries
-        : DEFAULT_MUX_MAX_RETRIES;
-    const retryBaseDelayMs =
-      Number.isFinite(muxConfig.retryBaseDelayMs) &&
-      muxConfig.retryBaseDelayMs >= 0
-        ? muxConfig.retryBaseDelayMs
-        : 500;
-    const chunkTimeoutMs = positiveSafeInt(muxConfig.chunkTimeoutMs) || 60000;
-    const maxBufferBytes =
-      positiveSafeInt(muxConfig.maxBufferBytes) || MAX_IN_MEMORY_MUX_BYTES;
-
-    const cancelState = {
-      aborted: false,
-      handles: new Set(),
-      abortListeners: new Set(),
-    };
-    let saveTarget = null;
-    let stream = null;
-    let streamWriter = null;
-
-    activeDownloads.set(requestId, {
-      abort() {
-        abortCancelState(cancelState);
-      },
-    });
-
-    try {
-      const estSize = positiveSafeInt(payload.size) || extractUrlClen(url);
-      saveTarget = await openStreamingSaveTarget({
-        cleanFilename: cleanName.filename,
-        mimeType,
-        fileDescription,
-        acceptExt,
-        estimatedBytes: estSize,
-        taskId: payload.taskId || requestId,
-        cancelState,
-      });
-
-      let lastReportedLoaded = 0;
-      let lastEmitAt = 0;
-      let currentStatusText = "";
-      let currentPhase = "downloading";
-      const emitProgress = (force = false) => {
-        if (!stream || cancelState.aborted) return;
-        const nowMs = now();
-        if (!force && progressThrottleMs > 0 && nowMs - lastEmitAt < progressThrottleMs) {
-          return;
-        }
-        const knownSize = stream.getKnownSize();
-        const total = knownSize || estSize;
-        const totalIsExact = knownSize > 0;
-        const rawLoaded = stream.getLoadedBytes();
-        const boundedLoaded = total > 0 ? Math.min(total, rawLoaded) : rawLoaded;
-        const loaded = Math.max(lastReportedLoaded, boundedLoaded);
-        lastReportedLoaded = loaded;
-        lastEmitAt = nowMs;
-        const percent =
-          total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0;
-        dispatchBridgeEvent(eventTarget, YOUTUBE_HELPER_PROGRESS_EVENT, {
-          requestId,
-          loaded,
-          total,
-          totalIsExact,
-          percent,
-          phase: currentPhase,
-          mode: saveTarget?.mode,
-          ...(currentStatusText ? { statusText: currentStatusText } : {}),
-        });
-      };
-      const handleStatusNote = (note) => {
-        const nextNote = typeof note === "string" ? note : "";
-        if (nextNote === currentStatusText) return;
-        currentStatusText = nextNote;
-        emitProgress(true);
-      };
-
-      stream = createChunkedGooglevideoSource(
-        url,
-        estSize,
-        {
-          chunkSize,
-          initialChunkSize,
-          concurrency,
-          maxRetries,
-          maxCachedChunks: Math.max(2, concurrency + 1),
-          retryBaseDelayMs,
-          chunkTimeoutMs,
-          CustomSourceCtor: null,
-        },
-        cancelState,
-        emitProgress,
-        handleStatusNote,
-      );
-
-      const totalBytes = await stream.ensureSize();
-      if (
-        saveTarget.mode === "opfs" &&
-        !(await saveTarget.verifyResolvedSize(totalBytes))
-      ) {
-        saveTarget =
-          (await openPickerSaveTarget({
-            cleanFilename: cleanName.filename,
-            mimeType,
-            fileDescription,
-            acceptExt,
-            cancelState,
-          })) || {
-            mode: "memory_buffer",
-            writable: null,
-            tempName: null,
-            async verifyResolvedSize() {
-              return true;
-            },
-            async finalizeAndSave() {},
-            async abortAndCleanup() {},
-          };
-      }
-
-      if (!saveTarget.writable && totalBytes >= maxBufferBytes) {
-        stream.clear();
-        activeDownloads.delete(requestId);
-        if (typeof gmDownload === "function") {
-          return runLegacyGmDownload(requestId, url, cleanName.filename);
-        }
-        throw makeCodedError(
-          "MUX_TOO_LARGE_FOR_MEMORY",
-          "当前环境不支持流式落盘，且文件不小于 1 GB",
-        );
-      }
-
-      const totalChunks = stream.getTotalChunks();
-      stream.schedulePrefetchFrom(0);
-
-      if (saveTarget.writable) {
-        streamWriter = saveTarget.writable.getWriter();
-        for (let idx = 0; idx < totalChunks; idx++) {
-          if (cancelState.aborted) throw makeUserCancelledError();
-          const chunk = await stream.getChunk(idx);
-          stream.schedulePrefetchFrom(idx + 1);
-          await streamWriter.write(chunk);
-          stream.evictChunk(idx);
-        }
-        await streamWriter.close();
-        try {
-          streamWriter.releaseLock?.();
-        } catch {
-          // Ignore
-        }
-        streamWriter = null;
-        currentPhase = "saving";
-        emitProgress(true);
-        await saveTarget.finalizeAndSave();
-        return { filename: cleanName.filename, mode: saveTarget.mode };
-      }
-
-      const out = new Uint8Array(totalBytes);
-      let offset = 0;
-      for (let idx = 0; idx < totalChunks; idx++) {
-        if (cancelState.aborted) throw makeUserCancelledError();
-        const chunk = await stream.getChunk(idx);
-        stream.schedulePrefetchFrom(idx + 1);
-        out.set(chunk, offset);
-        offset += chunk.byteLength;
-        stream.evictChunk(idx);
-      }
-      currentPhase = "saving";
-      emitProgress(true);
-      await defaultSaveBufferToPage(out.buffer, cleanName.filename, mimeType);
-      return { filename: cleanName.filename, mode: "memory_buffer" };
-    } catch (err) {
-      if (streamWriter) {
-        try {
-          await streamWriter.abort?.(err);
-        } catch {
-          // Ignore
-        }
-        try {
-          streamWriter.releaseLock?.();
-        } catch {
-          // Ignore
-        }
-        streamWriter = null;
-      }
-      await saveTarget?.abortAndCleanup?.(err);
-      throw err;
-    } finally {
-      abortCancelState(cancelState);
-      activeDownloads.delete(requestId);
-      stream?.clear();
-    }
   }
 
   function abortCancelState(cancelState) {
@@ -1346,79 +937,139 @@ export function createUserscriptController(options = {}) {
     });
   }
 
-  function gmRequestRangeBuffer(reqUrl, timeoutMs, cancelState, onChunkProgress) {
-    return new Promise((resolve, reject) => {
-      if (cancelState.aborted) {
-        reject(makeUserCancelledError());
-        return;
-      }
-      if (typeof gmXmlhttpRequest !== "function") {
-        reject(makeCodedError("GM_XHR_UNAVAILABLE", "GM_xmlhttpRequest 不可用"));
-        return;
-      }
-      if (!isValidGooglevideoPlaybackUrl(reqUrl)) {
-        reject(
-          makeCodedError(
-            "INVALID_MEDIA_URL",
-            "拒绝请求：仅允许 https://*.googlevideo.com/videoplayback 地址",
-          ),
-        );
-        return;
-      }
-      let finished = false;
-      let handle = null;
-      const onCancel = () => {
-        if (finished) return;
-        finished = true;
-        try {
-          handle?.abort?.();
-        } catch {
-          // Ignore abort errors
-        }
-        reject(makeUserCancelledError());
-      };
-      cancelState.abortListeners.add(onCancel);
-      const finish = (fn) => {
-        if (finished) return;
-        finished = true;
-        cancelState.abortListeners.delete(onCancel);
-        if (handle) cancelState.handles.delete(handle);
-        fn();
-      };
-      handle = gmXmlhttpRequest({
+  async function fetchYouTubeRangeBuffer(
+    reqUrl,
+    timeoutMs,
+    cancelState,
+    onChunkProgress,
+  ) {
+    if (cancelState.aborted) {
+      throw makeUserCancelledError();
+    }
+    if (!isValidGooglevideoPlaybackUrl(reqUrl)) {
+      throw makeCodedError(
+        "INVALID_MEDIA_URL",
+        "拒绝请求：仅允许 https://*.googlevideo.com/videoplayback 地址",
+      );
+    }
+    const fetchImpl = resolveFetch();
+    const controller = new AbortController();
+    let timedOut = false;
+    let timer = null;
+
+    const handle = {
+      abort() {
+        controller.abort();
+      },
+    };
+    const onCancel = () => {
+      controller.abort();
+    };
+    cancelState.handles.add(handle);
+    cancelState.abortListeners.add(onCancel);
+
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort(new Error("YOUTUBE_CHUNK_TIMEOUT"));
+      }, timeoutMs);
+      timer?.unref?.();
+    }
+
+    try {
+      const resp = await fetchImpl(reqUrl, {
         method: "GET",
-        url: reqUrl,
-        responseType: "arraybuffer",
-        anonymous: true,
-        timeout: timeoutMs,
-        ...(typeof onChunkProgress === "function"
-          ? {
-              onprogress(ev) {
-                if (finished || cancelState.aborted) return;
-                const chunkLoaded = Number(ev?.loaded);
-                if (Number.isFinite(chunkLoaded) && chunkLoaded >= 0) {
-                  onChunkProgress(chunkLoaded);
-                }
-              },
-            }
-          : {}),
-        onload(response) {
-          finish(() => resolve(response));
-        },
-        onerror() {
-          finish(() => reject(new Error("读取媒体分块网络失败")));
-        },
-        ontimeout() {
-          finish(() => reject(new Error("读取媒体分块超时")));
-        },
-        onabort() {
-          finish(() => reject(makeUserCancelledError()));
-        },
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
+        signal: controller.signal,
       });
-      if (handle && !finished) {
-        cancelState.handles.add(handle);
+
+      const finalUrl =
+        typeof resp.url === "string" && resp.url.trim()
+          ? resp.url.trim()
+          : reqUrl;
+      const contentRange = resp.headers?.get?.("content-range") || "";
+
+      if (resp.status !== 200 && resp.status !== 206) {
+        void resp.body?.cancel?.().catch(() => {});
+        return {
+          status: resp.status,
+          finalUrl,
+          contentRange,
+          buffer: new Uint8Array(0),
+        };
       }
-    });
+
+      let bytes;
+      if (
+        typeof onChunkProgress === "function" &&
+        resp.body &&
+        typeof resp.body.getReader === "function"
+      ) {
+        const reader = resp.body.getReader();
+        const chunks = [];
+        let loaded = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (cancelState.aborted) {
+              void reader.cancel().catch(() => {});
+              throw makeUserCancelledError();
+            }
+            if (value && value.byteLength > 0) {
+              chunks.push(value);
+              loaded += value.byteLength;
+              try {
+                onChunkProgress(loaded);
+              } catch {
+                // Ignore progress callback errors
+              }
+            }
+          }
+        } finally {
+          try {
+            reader.releaseLock();
+          } catch {
+            // Ignore
+          }
+        }
+        bytes = new Uint8Array(loaded);
+        let offset = 0;
+        for (const part of chunks) {
+          bytes.set(part, offset);
+          offset += part.byteLength;
+        }
+      } else {
+        const ab = await resp.arrayBuffer();
+        bytes = new Uint8Array(ab);
+      }
+
+      if (cancelState.aborted) {
+        throw makeUserCancelledError();
+      }
+      return {
+        status: resp.status,
+        finalUrl,
+        contentRange,
+        buffer: bytes,
+      };
+    } catch (err) {
+      if (cancelState.aborted || err?.code === "USER_CANCELLED") {
+        throw makeUserCancelledError();
+      }
+      if (timedOut) {
+        throw new Error("读取媒体分块超时");
+      }
+      if (err && typeof err.code === "string" && err.code) {
+        throw err;
+      }
+      throw err instanceof Error ? err : new Error("读取媒体分块网络失败");
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      cancelState.handles.delete(handle);
+      cancelState.abortListeners.delete(onCancel);
+    }
   }
 
   function extractMetSeconds(rawUrl) {
@@ -1554,9 +1205,7 @@ export function createUserscriptController(options = {}) {
       while (cache.size > maxCachedChunks) {
         let oldestKey = null;
         let oldestTick = Infinity;
-        // Pass 1: Strictly evict already-consumed chunks strictly behind the active
-        // read cursor first so unconsumed mdat / lookahead chunks are never evicted
-        // ahead of older consumed chunks.
+        // Pass 1: Strictly evict already-consumed chunks behind the active cursor
         if (protectedStartChunk > 0) {
           for (const [k, v] of cache.entries()) {
             if (k === chunkIdx || k >= protectedStartChunk) continue;
@@ -1566,7 +1215,7 @@ export function createUserscriptController(options = {}) {
             }
           }
         }
-        // Pass 2: Evict oldest chunk outside the protected [start..end] window.
+        // Pass 2: Evict oldest chunk outside the protected [start..end] window
         if (oldestKey === null) {
           for (const [k, v] of cache.entries()) {
             if (k === chunkIdx || isProtectedChunk(k)) continue;
@@ -1576,7 +1225,7 @@ export function createUserscriptController(options = {}) {
             }
           }
         }
-        // Pass 3: Absolute last resort if the protected window itself exceeds maxCachedChunks.
+        // Pass 3: Last resort if protected window itself exceeds maxCachedChunks
         if (oldestKey === null) {
           for (const [k, v] of cache.entries()) {
             if (k === chunkIdx) continue;
@@ -1601,7 +1250,7 @@ export function createUserscriptController(options = {}) {
       const u = new URL(activeBaseUrl);
       u.searchParams.set("range", "0-0");
       u.searchParams.set("rn", String(++muxRnCounter));
-      const resp = await gmRequestRangeBuffer(
+      const resp = await fetchYouTubeRangeBuffer(
         u.toString(),
         Math.min(20000, chunkTimeoutMs),
         cancelState,
@@ -1616,7 +1265,7 @@ export function createUserscriptController(options = {}) {
       }
       const clenParam = extractUrlClen(resp?.finalUrl || activeBaseUrl);
       const headerMatch = /bytes\s+0-0\/(\d+)/i.exec(
-        String(resp?.responseHeaders || ""),
+        String(resp?.contentRange || ""),
       );
       const parsed = headerMatch ? Number(headerMatch[1]) : clenParam;
       if (!Number.isSafeInteger(parsed) || parsed <= 0) {
@@ -1656,7 +1305,7 @@ export function createUserscriptController(options = {}) {
             u.searchParams.set("rn", String(++muxRnCounter));
             let resp;
             try {
-              resp = await gmRequestRangeBuffer(
+              resp = await fetchYouTubeRangeBuffer(
                 u.toString(),
                 chunkTimeoutMs,
                 cancelState,
@@ -1671,7 +1320,8 @@ export function createUserscriptController(options = {}) {
               if (
                 cancelState.aborted ||
                 err?.code === "USER_CANCELLED" ||
-                err?.code === "INVALID_MEDIA_URL"
+                err?.code === "INVALID_MEDIA_URL" ||
+                err?.code === "DISALLOWED_REDIRECT"
               ) {
                 throw err;
               }
@@ -1699,19 +1349,7 @@ export function createUserscriptController(options = {}) {
               if (attempt === maxRetries) throw lastErr;
               continue;
             }
-            const rawBuf = resp?.response;
-            const u8 =
-              rawBuf instanceof Uint8Array
-                ? rawBuf
-                : rawBuf instanceof ArrayBuffer
-                  ? new Uint8Array(rawBuf)
-                  : ArrayBuffer.isView(rawBuf)
-                    ? new Uint8Array(
-                        rawBuf.buffer,
-                        rawBuf.byteOffset,
-                        rawBuf.byteLength,
-                      )
-                    : null;
+            const u8 = resp.buffer instanceof Uint8Array ? resp.buffer : null;
             const gotLen = u8 ? u8.byteLength : 0;
             if (gotLen !== expectedLen) {
               inFlightLoaded.delete(chunkIdx);
@@ -1820,9 +1458,6 @@ export function createUserscriptController(options = {}) {
                 len <= LOOKAHEAD_PROBE_MAX_BYTES;
 
               if (isForwardHeaderProbe) {
-                // Mediabunny is peeking ahead at an upcoming moof/sidx box while
-                // still consuming the current fragment's mdat chunks: keep the
-                // active mdat window protected instead of jumping past it!
                 const anchorStart =
                   protectedStartChunk >= 0
                     ? Math.min(protectedStartChunk, sequentialCursorChunk)
@@ -1915,53 +1550,294 @@ export function createUserscriptController(options = {}) {
     };
   }
 
-  function defaultSaveBufferToPage(arrayBuffer, filename, mimeType) {
-    if (typeof saveBuffer === "function") {
-      return saveBuffer(arrayBuffer, filename, mimeType);
-    }
-    const doc =
-      pageWindow?.document ||
-      (typeof document !== "undefined" ? document : null);
-    const BlobCtor = pageWindow?.Blob || globalThis.Blob;
-    const URLObj = pageWindow?.URL || globalThis.URL;
-    if (
-      !doc ||
-      typeof doc.createElement !== "function" ||
-      typeof BlobCtor !== "function" ||
-      typeof URLObj?.createObjectURL !== "function"
-    ) {
+  function invokeSaveBuffer(saveBufferFn, arrayBuffer, filename, mimeType) {
+    if (typeof saveBufferFn !== "function") {
       throw makeCodedError(
         "SAVE_UNAVAILABLE",
-        "当前环境无法触发内存合流文件下载",
+        "当前 Offscreen 环境未提供内存文件保存回调",
       );
     }
-    const blob = new BlobCtor([arrayBuffer], { type: mimeType });
-    const blobUrl = URLObj.createObjectURL(blob);
-    try {
-      const anchor = doc.createElement("a");
-      anchor.href = blobUrl;
-      anchor.download = filename;
-      anchor.rel = "noopener";
-      anchor.style.display = "none";
-      (doc.body || doc.documentElement)?.appendChild?.(anchor);
-      anchor.click();
-      anchor.remove?.();
-    } finally {
-      setTimeout(() => {
-        try {
-          URLObj.revokeObjectURL(blobUrl);
-        } catch {
-          // Ignore revoke errors
+    return saveBufferFn(arrayBuffer, filename, mimeType);
+  }
+
+  function createLinkedCancelState(signal) {
+    const cancelState = {
+      aborted: Boolean(disposed || signal?.aborted),
+      handles: new Set(),
+      abortListeners: new Set(),
+    };
+    activeCancelStates.add(cancelState);
+    const onExternalAbort = () => {
+      abortCancelState(cancelState);
+    };
+    if (signal) {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    return {
+      cancelState,
+      detach() {
+        if (signal) {
+          signal.removeEventListener("abort", onExternalAbort);
         }
-      }, 30000);
+        activeCancelStates.delete(cancelState);
+      },
+    };
+  }
+
+  async function downloadDirect(payload) {
+    if (!payload || typeof payload !== "object") {
+      throw new Error("下载请求参数无效");
+    }
+    const { url, filename, signal, onProgress } = payload;
+    if (!isValidGooglevideoPlaybackUrl(url)) {
+      throw makeCodedError(
+        "INVALID_MEDIA_URL",
+        "拒绝下载：仅允许 https://*.googlevideo.com/videoplayback 地址",
+      );
+    }
+    const cleanName = sanitizeHelperFilename(filename);
+    if (!cleanName.ok) {
+      throw makeCodedError("INVALID_FILENAME", `拒绝下载：${cleanName.error}`);
+    }
+    resolveFetch();
+
+    const effectiveSaveOpfsFile =
+      typeof payload.saveOpfsFile === "function"
+        ? payload.saveOpfsFile
+        : saveOpfsFile;
+    const effectiveSaveBuffer =
+      typeof payload.saveBuffer === "function"
+        ? payload.saveBuffer
+        : saveBuffer;
+
+    const lowerName = cleanName.filename.toLowerCase();
+    const acceptExt = lowerName.endsWith(".m4a")
+      ? ".m4a"
+      : lowerName.endsWith(".webm")
+        ? ".webm"
+        : ".mp4";
+    const mimeType =
+      acceptExt === ".m4a"
+        ? "audio/mp4"
+        : acceptExt === ".webm"
+          ? "video/webm"
+          : "video/mp4";
+
+    const chunkSize =
+      acceptExt === ".m4a"
+        ? positiveSafeInt(muxConfig.audioChunkSize) ||
+          (positiveSafeInt(muxConfig.chunkSize)
+            ? Math.min(
+                positiveSafeInt(muxConfig.chunkSize),
+                DEFAULT_MUX_AUDIO_CHUNK_BYTES,
+              )
+            : DEFAULT_MUX_AUDIO_CHUNK_BYTES)
+        : positiveSafeInt(muxConfig.chunkSize) || DEFAULT_MUX_CHUNK_BYTES;
+    const initialChunkSize =
+      positiveSafeInt(muxConfig.initialChunkSize) ||
+      DEFAULT_MUX_INITIAL_CHUNK_BYTES;
+    const progressThrottleMs =
+      Number.isFinite(muxConfig.progressThrottleMs) &&
+      muxConfig.progressThrottleMs >= 0
+        ? muxConfig.progressThrottleMs
+        : DEFAULT_MUX_PROGRESS_THROTTLE_MS;
+    const concurrency =
+      acceptExt === ".m4a"
+        ? positiveSafeInt(muxConfig.audioConcurrency) ||
+          DEFAULT_MUX_AUDIO_CONCURRENCY
+        : positiveSafeInt(muxConfig.videoConcurrency) ||
+          DEFAULT_MUX_VIDEO_CONCURRENCY;
+    const maxRetries =
+      Number.isInteger(muxConfig.maxRetries) && muxConfig.maxRetries >= 0
+        ? muxConfig.maxRetries
+        : DEFAULT_MUX_MAX_RETRIES;
+    const retryBaseDelayMs =
+      Number.isFinite(muxConfig.retryBaseDelayMs) &&
+      muxConfig.retryBaseDelayMs >= 0
+        ? muxConfig.retryBaseDelayMs
+        : 500;
+    const chunkTimeoutMs = positiveSafeInt(muxConfig.chunkTimeoutMs) || 60000;
+    const maxBufferBytes =
+      positiveSafeInt(muxConfig.maxBufferBytes) || MAX_IN_MEMORY_MUX_BYTES;
+
+    const requestId = nextRuntimeRequestId("yt-dl");
+    const { cancelState, detach } = createLinkedCancelState(signal);
+    let saveTarget = null;
+    let stream = null;
+    let streamWriter = null;
+
+    try {
+      if (cancelState.aborted) throw makeUserCancelledError();
+      const estSize = positiveSafeInt(payload.size) || extractUrlClen(url);
+      saveTarget = await openStreamingSaveTarget({
+        cleanFilename: cleanName.filename,
+        mimeType,
+        estimatedBytes: estSize,
+        taskId: payload.taskId || requestId,
+        cancelState,
+        saveOpfsFileFn: effectiveSaveOpfsFile,
+      });
+
+      let lastReportedLoaded = 0;
+      let lastEmitAt = 0;
+      let currentStatusText = "";
+      let currentPhase = "downloading";
+      const emitProgress = (force = false) => {
+        if (!stream || cancelState.aborted || typeof onProgress !== "function") {
+          return;
+        }
+        const nowMs = now();
+        if (
+          !force &&
+          progressThrottleMs > 0 &&
+          nowMs - lastEmitAt < progressThrottleMs
+        ) {
+          return;
+        }
+        const knownSize = stream.getKnownSize();
+        const total = knownSize || estSize;
+        const totalIsExact = knownSize > 0;
+        const rawLoaded = stream.getLoadedBytes();
+        const boundedLoaded = total > 0 ? Math.min(total, rawLoaded) : rawLoaded;
+        const loaded = Math.max(lastReportedLoaded, boundedLoaded);
+        lastReportedLoaded = loaded;
+        lastEmitAt = nowMs;
+        const percent =
+          total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0;
+        try {
+          onProgress({
+            requestId,
+            loaded,
+            total,
+            totalIsExact,
+            percent,
+            phase: currentPhase,
+            mode: saveTarget?.mode,
+            ...(currentStatusText ? { statusText: currentStatusText } : {}),
+          });
+        } catch {
+          // Ignore caller progress callback errors
+        }
+      };
+      const handleStatusNote = (note) => {
+        const nextNote = typeof note === "string" ? note : "";
+        if (nextNote === currentStatusText) return;
+        currentStatusText = nextNote;
+        emitProgress(true);
+      };
+
+      stream = createChunkedGooglevideoSource(
+        url,
+        estSize,
+        {
+          chunkSize,
+          initialChunkSize,
+          concurrency,
+          maxRetries,
+          maxCachedChunks: Math.max(2, concurrency + 1),
+          retryBaseDelayMs,
+          chunkTimeoutMs,
+          CustomSourceCtor: null,
+        },
+        cancelState,
+        emitProgress,
+        handleStatusNote,
+      );
+
+      const totalBytes = await stream.ensureSize();
+      if (
+        saveTarget.mode === "opfs" &&
+        !(await saveTarget.verifyResolvedSize(totalBytes))
+      ) {
+        saveTarget = createMemoryFallbackTarget();
+      }
+
+      if (!saveTarget.writable && totalBytes >= maxBufferBytes) {
+        throw makeCodedError(
+          "MUX_TOO_LARGE_FOR_MEMORY",
+          "当前环境 OPFS 空间不足以流式落盘，且文件不小于 1 GB",
+        );
+      }
+
+      const totalChunks = stream.getTotalChunks();
+      stream.schedulePrefetchFrom(0);
+
+      if (saveTarget.writable) {
+        streamWriter = saveTarget.writable.getWriter();
+        for (let idx = 0; idx < totalChunks; idx++) {
+          if (cancelState.aborted) throw makeUserCancelledError();
+          const chunk = await stream.getChunk(idx);
+          stream.schedulePrefetchFrom(idx + 1);
+          await streamWriter.write(chunk);
+          stream.evictChunk(idx);
+        }
+        await streamWriter.close();
+        try {
+          streamWriter.releaseLock?.();
+        } catch {
+          // Ignore
+        }
+        streamWriter = null;
+        currentPhase = "saving";
+        emitProgress(true);
+        await saveTarget.finalizeAndSave();
+        return { filename: cleanName.filename, mode: saveTarget.mode };
+      }
+
+      const out = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (let idx = 0; idx < totalChunks; idx++) {
+        if (cancelState.aborted) throw makeUserCancelledError();
+        const chunk = await stream.getChunk(idx);
+        stream.schedulePrefetchFrom(idx + 1);
+        out.set(chunk, offset);
+        offset += chunk.byteLength;
+        stream.evictChunk(idx);
+      }
+      currentPhase = "saving";
+      emitProgress(true);
+      await invokeSaveBuffer(
+        effectiveSaveBuffer,
+        out.buffer,
+        cleanName.filename,
+        mimeType,
+      );
+      return { filename: cleanName.filename, mode: "memory_buffer" };
+    } catch (err) {
+      if (streamWriter) {
+        try {
+          await streamWriter.abort?.(err);
+        } catch {
+          // Ignore
+        }
+        try {
+          streamWriter.releaseLock?.();
+        } catch {
+          // Ignore
+        }
+        streamWriter = null;
+      }
+      await saveTarget?.abortAndCleanup?.(err);
+      throw err;
+    } finally {
+      abortCancelState(cancelState);
+      detach();
+      stream?.clear();
     }
   }
 
-  async function handleMuxDownloadAction(requestId, payload) {
+  async function downloadMux(payload) {
     if (!payload || typeof payload !== "object") {
       throw makeCodedError("INVALID_MUX_PARAMS", "合流请求参数无效");
     }
-    const { videoUrl, audioUrl, filename, outputContainer } = payload;
+    const {
+      videoUrl,
+      audioUrl,
+      filename,
+      outputContainer,
+      signal,
+      onProgress,
+    } = payload;
     if (
       !isValidGooglevideoPlaybackUrl(videoUrl) ||
       !isValidGooglevideoPlaybackUrl(audioUrl)
@@ -1991,20 +1867,30 @@ export function createUserscriptController(options = {}) {
     if (!mediabunny || typeof mediabunny.Input !== "function") {
       throw makeCodedError("MEDIABUNNY_UNAVAILABLE", "合流组件尚未加载");
     }
-    if (typeof gmXmlhttpRequest !== "function") {
-      throw makeCodedError("GM_XHR_UNAVAILABLE", "GM_xmlhttpRequest 不可用");
-    }
+    resolveFetch();
 
-    const chunkSize = positiveSafeInt(muxConfig.chunkSize) || DEFAULT_MUX_CHUNK_BYTES;
+    const effectiveSaveOpfsFile =
+      typeof payload.saveOpfsFile === "function"
+        ? payload.saveOpfsFile
+        : saveOpfsFile;
+    const effectiveSaveBuffer =
+      typeof payload.saveBuffer === "function"
+        ? payload.saveBuffer
+        : saveBuffer;
+
+    const chunkSize =
+      positiveSafeInt(muxConfig.chunkSize) || DEFAULT_MUX_CHUNK_BYTES;
     const audioChunkSize =
       positiveSafeInt(muxConfig.audioChunkSize) ||
       (positiveSafeInt(muxConfig.chunkSize)
         ? Math.min(chunkSize, DEFAULT_MUX_AUDIO_CHUNK_BYTES)
         : DEFAULT_MUX_AUDIO_CHUNK_BYTES);
     const initialChunkSize =
-      positiveSafeInt(muxConfig.initialChunkSize) || DEFAULT_MUX_INITIAL_CHUNK_BYTES;
+      positiveSafeInt(muxConfig.initialChunkSize) ||
+      DEFAULT_MUX_INITIAL_CHUNK_BYTES;
     const progressThrottleMs =
-      Number.isFinite(muxConfig.progressThrottleMs) && muxConfig.progressThrottleMs >= 0
+      Number.isFinite(muxConfig.progressThrottleMs) &&
+      muxConfig.progressThrottleMs >= 0
         ? muxConfig.progressThrottleMs
         : DEFAULT_MUX_PROGRESS_THROTTLE_MS;
     const videoConcurrency =
@@ -2027,22 +1913,10 @@ export function createUserscriptController(options = {}) {
     const maxBufferBytes =
       positiveSafeInt(muxConfig.maxBufferBytes) || MAX_IN_MEMORY_MUX_BYTES;
 
-    const cancelState = {
-      aborted: false,
-      handles: new Set(),
-      abortListeners: new Set(),
-      writable: null,
-    };
-    activeDownloads.set(requestId, {
-      abort() {
-        abortCancelState(cancelState);
-      },
-    });
+    const requestId = nextRuntimeRequestId("yt-mux");
+    const { cancelState, detach } = createLinkedCancelState(signal);
 
     const mimeType = outputContainer === "webm" ? "video/webm" : "video/mp4";
-    const fileDescription =
-      outputContainer === "webm" ? "WebM Video" : "MP4 Video";
-    const acceptExt = `.${outputContainer}`;
     const estVideo =
       positiveSafeInt(payload.videoSize) || extractUrlClen(videoUrl);
     const estAudio =
@@ -2055,20 +1929,20 @@ export function createUserscriptController(options = {}) {
     let aInput = null;
 
     try {
+      if (cancelState.aborted) throw makeUserCancelledError();
       saveTarget = await openStreamingSaveTarget({
         cleanFilename: cleanName.filename,
         mimeType,
-        fileDescription,
-        acceptExt,
         estimatedBytes: estVideo + estAudio,
         taskId: payload.taskId || requestId,
         cancelState,
+        saveOpfsFileFn: effectiveSaveOpfsFile,
       });
 
       if (!saveTarget.writable && estVideo + estAudio >= maxBufferBytes) {
         throw makeCodedError(
           "MUX_TOO_LARGE_FOR_MEMORY",
-          "当前环境不支持流式落盘（OPFS / showSaveFilePicker），且预计文件不小于 1 GB",
+          "当前环境 OPFS 空间不足以流式落盘，且预计文件不小于 1 GB",
         );
       }
 
@@ -2077,9 +1951,20 @@ export function createUserscriptController(options = {}) {
       let currentStatusText = "";
       let currentPhase = "downloading";
       const emitProgress = (force = false) => {
-        if (!vStream || !aStream || cancelState.aborted) return;
+        if (
+          !vStream ||
+          !aStream ||
+          cancelState.aborted ||
+          typeof onProgress !== "function"
+        ) {
+          return;
+        }
         const nowMs = now();
-        if (!force && progressThrottleMs > 0 && nowMs - lastEmitAt < progressThrottleMs) {
+        if (
+          !force &&
+          progressThrottleMs > 0 &&
+          nowMs - lastEmitAt < progressThrottleMs
+        ) {
           return;
         }
         const vKnown = vStream.getKnownSize();
@@ -2093,16 +1978,20 @@ export function createUserscriptController(options = {}) {
         lastEmitAt = nowMs;
         const percent =
           total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0;
-        dispatchBridgeEvent(eventTarget, YOUTUBE_HELPER_PROGRESS_EVENT, {
-          requestId,
-          loaded,
-          total,
-          totalIsExact,
-          percent,
-          phase: currentPhase,
-          mode: saveTarget?.mode,
-          ...(currentStatusText ? { statusText: currentStatusText } : {}),
-        });
+        try {
+          onProgress({
+            requestId,
+            loaded,
+            total,
+            totalIsExact,
+            percent,
+            phase: currentPhase,
+            mode: saveTarget?.mode,
+            ...(currentStatusText ? { statusText: currentStatusText } : {}),
+          });
+        } catch {
+          // Ignore caller progress callback errors
+        }
       };
       const handleStatusNote = (note) => {
         const nextNote = typeof note === "string" ? note : "";
@@ -2169,23 +2058,7 @@ export function createUserscriptController(options = {}) {
         saveTarget.mode === "opfs" &&
         !(await saveTarget.verifyResolvedSize(resolvedVSize + resolvedASize))
       ) {
-        saveTarget =
-          (await openPickerSaveTarget({
-            cleanFilename: cleanName.filename,
-            mimeType,
-            fileDescription,
-            acceptExt,
-            cancelState,
-          })) || {
-            mode: "memory_buffer",
-            writable: null,
-            tempName: null,
-            async verifyResolvedSize() {
-              return true;
-            },
-            async finalizeAndSave() {},
-            async abortAndCleanup() {},
-          };
+        saveTarget = createMemoryFallbackTarget();
       }
       if (
         !saveTarget.writable &&
@@ -2193,7 +2066,7 @@ export function createUserscriptController(options = {}) {
       ) {
         throw makeCodedError(
           "MUX_TOO_LARGE_FOR_MEMORY",
-          "当前环境不支持流式落盘（OPFS / showSaveFilePicker），且文件不小于 1 GB",
+          "当前环境 OPFS 空间不足以流式落盘，且文件不小于 1 GB",
         );
       }
 
@@ -2367,7 +2240,12 @@ export function createUserscriptController(options = {}) {
             "内存合流输出不小于 1 GB，已中止",
           );
         }
-        await defaultSaveBufferToPage(outBuf, cleanName.filename, mimeType);
+        await invokeSaveBuffer(
+          effectiveSaveBuffer,
+          outBuf,
+          cleanName.filename,
+          mimeType,
+        );
       }
 
       return {
@@ -2379,7 +2257,7 @@ export function createUserscriptController(options = {}) {
       throw err;
     } finally {
       abortCancelState(cancelState);
-      activeDownloads.delete(requestId);
+      detach();
       vStream?.clear();
       aStream?.clear();
       try {
@@ -2395,328 +2273,31 @@ export function createUserscriptController(options = {}) {
     }
   }
 
-  async function handleRequestObject(message) {
-    if (!message || typeof message !== "object") {
-      return null;
-    }
-    const { requestId, action, payload } = message;
-    if (typeof requestId !== "string" || !requestId.trim()) {
-      return null;
-    }
-    try {
-      switch (action) {
-        case "ping":
-          return {
-            requestId,
-            ok: true,
-            data: {
-              version,
-              name: "DokiTool YouTube Helper",
-            },
-          };
-        case "prefetch": {
-          const data = await handlePrefetchAction(payload);
-          return { requestId, ok: true, data };
-        }
-        case "player": {
-          const data = await handlePlayerAction(payload);
-          return { requestId, ok: true, data };
-        }
-        case "download": {
-          const data = await handleDownloadAction(requestId, payload);
-          return { requestId, ok: true, data };
-        }
-        case "mux_download": {
-          const data = await handleMuxDownloadAction(requestId, payload);
-          return { requestId, ok: true, data };
-        }
-        case "cancel_download": {
-          const targetId = payload?.targetRequestId;
-          if (typeof targetId === "string" && activeDownloads.has(targetId)) {
-            const handle = activeDownloads.get(targetId);
-            activeDownloads.delete(targetId);
-            try {
-              handle.abort();
-            } catch {
-              // Ignore abort errors
-            }
-          }
-          return { requestId, ok: true, data: { cancelled: true } };
-        }
-        default:
-          return {
-            requestId,
-            ok: false,
-            error: {
-              code: "UNSUPPORTED_ACTION",
-              message: "不支持的助手操作",
-            },
-          };
-      }
-    } catch (error) {
-      return {
-        requestId,
-        ok: false,
-        error: {
-          code:
-            error && typeof error.code === "string" && error.code
-              ? error.code
-              : "HELPER_REJECTED",
-          message: error instanceof Error ? error.message : "助手执行失败",
-          ...(typeof error?.httpStatus === "number" &&
-          Number.isFinite(error.httpStatus)
-            ? { httpStatus: error.httpStatus }
-            : {}),
-        },
-      };
-    }
-  }
-
-  function onRequestEvent(event) {
-    const message = parseDetail(event?.detail);
-    if (!message) return;
-    void handleRequestObject(message).then((response) => {
-      if (response) {
-        dispatchBridgeEvent(
-          eventTarget,
-          YOUTUBE_HELPER_RESPONSE_EVENT,
-          response,
-        );
-      }
-    });
-  }
-
-  function mount() {
-    void cleanupLeftoverYouTubeOpfsTempFiles({
+  function cleanupStaleOpfsTempFiles() {
+    return cleanupLeftoverYouTubeOpfsTempFiles({
       storage: resolveOpfsStorage(),
       locks: resolveWebLocks(),
       now,
       activeNames: activeOpfsTempNames,
-      pageWindow,
-    }).catch(() => {});
-    if (eventTarget && typeof eventTarget.addEventListener === "function") {
-      eventTarget.addEventListener(
-        YOUTUBE_HELPER_REQUEST_EVENT,
-        onRequestEvent,
-      );
+    });
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    for (const cs of Array.from(activeCancelStates)) {
+      abortCancelState(cs);
     }
-    return () => {
-      if (
-        eventTarget &&
-        typeof eventTarget.removeEventListener === "function"
-      ) {
-        eventTarget.removeEventListener(
-          YOUTUBE_HELPER_REQUEST_EVENT,
-          onRequestEvent,
-        );
-      }
-    };
+    activeCancelStates.clear();
   }
 
   return {
-    mount,
-    handleRequestObject,
     getVisitorData,
+    requestPrefetch,
+    requestPlayer,
+    downloadDirect,
+    downloadMux,
+    cleanupStaleOpfsTempFiles,
+    dispose,
   };
-}
-
-let reqCounter = 0;
-function nextRequestId(prefix = "yt-req") {
-  reqCounter += 1;
-  return `${prefix}-${Date.now()}-${reqCounter}`;
-}
-
-export function sendHelperRequest(action, payload = {}, options = {}) {
-  const {
-    eventTarget = typeof window !== "undefined" ? window : globalThis,
-    timeoutMs = 15000,
-    signal,
-    onProgress,
-  } = options;
-
-  const requestId = nextRequestId(action);
-  return new Promise((resolve, reject) => {
-    if (
-      !eventTarget ||
-      typeof eventTarget.addEventListener !== "function" ||
-      typeof eventTarget.dispatchEvent !== "function"
-    ) {
-      reject(new Error("当前环境不支持助手通信"));
-      return;
-    }
-    if (signal && signal.aborted) {
-      reject(new DOMException("Aborted", "AbortError"));
-      return;
-    }
-
-    let settled = false;
-    let timer = null;
-
-    const cleanup = () => {
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      eventTarget.removeEventListener(
-        YOUTUBE_HELPER_RESPONSE_EVENT,
-        onResponse,
-      );
-      if (typeof onProgress === "function") {
-        eventTarget.removeEventListener(
-          YOUTUBE_HELPER_PROGRESS_EVENT,
-          onProgressEvent,
-        );
-      }
-      if (signal) signal.removeEventListener("abort", onAbort);
-    };
-
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      if (action === "download" || action === "mux_download") {
-        dispatchBridgeEvent(eventTarget, YOUTUBE_HELPER_REQUEST_EVENT, {
-          requestId: nextRequestId("cancel"),
-          action: "cancel_download",
-          payload: { targetRequestId: requestId },
-        });
-      }
-      reject(new DOMException("Aborted", "AbortError"));
-    };
-
-    const onProgressEvent = (event) => {
-      const detail = parseDetail(event && event.detail);
-      if (!detail || detail.requestId !== requestId) return;
-      onProgress(detail);
-    };
-
-    const onResponse = (event) => {
-      const detail = parseDetail(event && event.detail);
-      if (!detail || detail.requestId !== requestId || settled) return;
-      settled = true;
-      cleanup();
-      if (detail.ok) {
-        resolve(detail.data);
-      } else {
-        const errInfo = detail.error || {};
-        const code = errInfo.code;
-        const err = new Error(
-          errInfo.message ||
-            (code === "USER_CANCELLED" ? "Aborted" : "助手请求失败"),
-        );
-        if (code === "USER_CANCELLED") {
-          err.name = "AbortError";
-        }
-        if (code) {
-          err.code = code;
-        }
-        if (
-          typeof errInfo.httpStatus === "number" &&
-          Number.isFinite(errInfo.httpStatus)
-        ) {
-          err.httpStatus = errInfo.httpStatus;
-        }
-        reject(err);
-      }
-    };
-
-    eventTarget.addEventListener(YOUTUBE_HELPER_RESPONSE_EVENT, onResponse);
-    if (typeof onProgress === "function") {
-      eventTarget.addEventListener(
-        YOUTUBE_HELPER_PROGRESS_EVENT,
-        onProgressEvent,
-      );
-    }
-    if (signal) signal.addEventListener("abort", onAbort, { once: true });
-
-    if (timeoutMs > 0) {
-      timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new Error("助手响应超时"));
-      }, timeoutMs);
-    }
-
-    dispatchBridgeEvent(eventTarget, YOUTUBE_HELPER_REQUEST_EVENT, {
-      requestId,
-      action,
-      payload,
-    });
-  });
-}
-
-export async function pingYouTubeHelper(options = {}) {
-  const { timeoutMs = 600, eventTarget } = options;
-  const missing = { installed: false, version: null, supported: false };
-  try {
-    const data = await sendHelperRequest(
-      "ping",
-      {},
-      { timeoutMs, eventTarget },
-    );
-    const version =
-      data && typeof data.version === "string" ? data.version.trim() : "";
-    if (!version) return missing;
-    return {
-      installed: true,
-      version,
-      supported: isHelperVersionSupported(version, MIN_YOUTUBE_HELPER_VERSION),
-    };
-  } catch {
-    return missing;
-  }
-}
-
-export async function requestYouTubePrefetchViaHelper(payload, options = {}) {
-  return sendHelperRequest("prefetch", payload, {
-    timeoutMs: 8000,
-    ...options,
-  });
-}
-
-export async function requestYouTubePlayerViaHelper(payload, options = {}) {
-  return sendHelperRequest("player", payload, {
-    timeoutMs: 20000,
-    ...options,
-  });
-}
-
-export async function downloadViaYouTubeHelper(payload, options = {}) {
-  return sendHelperRequest(
-    "download",
-    {
-      url: payload.url,
-      filename: payload.filename,
-      size: payload.size,
-      taskId: payload.taskId,
-    },
-    {
-      timeoutMs: 0,
-      onProgress: payload.onProgress,
-      signal: payload.signal,
-      eventTarget: options.eventTarget,
-    },
-  );
-}
-
-export async function muxDownloadViaYouTubeHelper(payload, options = {}) {
-  return sendHelperRequest(
-    "mux_download",
-    {
-      videoUrl: payload.videoUrl,
-      audioUrl: payload.audioUrl,
-      videoSize: payload.videoSize,
-      audioSize: payload.audioSize,
-      filename: payload.filename,
-      outputContainer: payload.outputContainer,
-      taskId: payload.taskId,
-    },
-    {
-      timeoutMs: 0,
-      onProgress: payload.onProgress,
-      signal: payload.signal,
-      eventTarget: options.eventTarget,
-    },
-  );
 }

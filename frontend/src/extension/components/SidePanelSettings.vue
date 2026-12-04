@@ -29,7 +29,7 @@ import {
   requestLoopbackOriginPermissionOnGesture,
   resolveExtensionLocaleFromPreference,
   sendSidePanelRequest,
-} from "../uiTargetHelpers";
+} from "../sidePanelHost";
 
 const props = withDefaults(
   defineProps<{
