@@ -10,7 +10,7 @@
 
 - **主支持范围**：**抖音（`douyin`）**、**X（`x`）** 以及快手、哔哩哔哩、小红书、今日头条、皮皮虾、皮皮搞笑、最右图片、Pinterest、Instagram、Facebook、Tumblr 等返回公开 CDN 直链的平台（TikTok 在出口未被 WAF 拦截或配置可控元数据代理时亦可用，见下方出口边界说明）。
 - **不在主批量范围内的平台**：
-  1. **YouTube（`youtube`）**：标准产品方案统一使用 **Chrome MV3 原生扩展（`v0.1.5`）**（纯 Web 端未安装扩展时展示 `HELPER_REQUIRED` 引导安装）；默认未启用服务端提取器时调用 `/api/parse` 返回 `503 SERVICE_NOT_CONFIGURED`，且 `*.googlevideo.com` 流地址通常绑定请求出口 IP，**切勿将 YouTube 链接混入 `/api/parse` 批处理列表**。
+  1. **YouTube（`youtube`）**：标准产品方案统一使用 **Chrome MV3 原生扩展（`v0.1.6`）**（纯 Web 端未安装扩展时展示 `HELPER_REQUIRED` 引导安装）；默认未启用服务端提取器时调用 `/api/parse` 返回 `503 SERVICE_NOT_CONFIGURED`，且 `*.googlevideo.com` 流地址通常绑定请求出口 IP，**切勿将 YouTube 链接混入 `/api/parse` 批处理列表**。
   2. **TikTok（`tiktok`）出口边界**：保留服务端原生 `GET /api/parse` 解析能力，但云机房直连易触发 `SlardarWAF`（`403 UPSTREAM_BLOCKED`），且视频直链标注 `browser_fetch: "blocked"`（直连拉取须附带 `Referer: https://www.tiktok.com/`、零 `Cookie`）；桌面交互优先走 Chrome MV3 官方扩展协同解析与 DNR `1009` 直下。
   3. **微博（`weibo`）**：不在主批量范围内（仅支持视频能力 `["video"]`，纯图片微博帖返回 `404 CONTENT_UNAVAILABLE` 或受上游访客风控返回 `403 UPSTREAM_BLOCKED`）。自 `v4.6.0` 起历史 `/api/media/weibo` 中转路由已退役，无论匿名还是携带有效 Bearer 密钥解析公开微博视频均直接返回 `*.weibocdn.com`（`browser_fetch: "blocked"`）与 `*.sinaimg.cn` 原始直链；客户端直连下载此类域名时**必须设置请求头 `Referer: https://weibo.com/`（不带 `Cookie`，严禁带 `Authorization`）**——实测无 `Referer` 时返回 HTTP `403`，附带 `Referer: https://weibo.com/`（无 `Cookie`）时返回 HTTP `206`。
 
