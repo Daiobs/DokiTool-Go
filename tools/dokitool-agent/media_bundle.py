@@ -42,6 +42,7 @@ if __package__:
         is_audio_only_variant,
     )
     from .downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media
+    from .file_lock import acquire_path_lock
     from .hls_downloader import sanitized_subprocess_env
     from .security import (
         MAX_MEDIA_BYTES,
@@ -68,6 +69,7 @@ else:
         is_audio_only_variant,
     )
     from downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media
+    from file_lock import acquire_path_lock
     from hls_downloader import sanitized_subprocess_env
     from security import (
         MAX_MEDIA_BYTES,
@@ -1254,30 +1256,36 @@ def build_multimodal_bundle(
                 retryable=False,
             )
 
-        # Atomic commit of staged directory into raw_bundle_dir (with backup-and-restore on --overwrite)
-        if raw_bundle_dir.is_symlink():
-            raise SecurityError("Refusing to write into symlinked bundle directory")
-        backup_dir: Path | None = None
-        if raw_bundle_dir.exists():
-            if not overwrite:
-                raise DownloadError(f"Bundle directory already exists (pass --overwrite to replace): {raw_bundle_dir.name}")
-            backup_dir = resolved_root / f".{stem}_old_{os.getpid()}_{time.monotonic_ns()}"
-            os.rename(raw_bundle_dir, backup_dir)
-        try:
-            os.rename(stage_dir, raw_bundle_dir)
-            committed = True
-        except Exception:
-            if backup_dir is not None and backup_dir.exists() and not raw_bundle_dir.exists():
-                try:
-                    os.rename(backup_dir, raw_bundle_dir)
-                except OSError:
-                    pass
-            raise
-        if backup_dir is not None and backup_dir.exists():
-            if backup_dir.is_dir() and not backup_dir.is_symlink():
-                shutil.rmtree(backup_dir, ignore_errors=True)
-            else:
-                backup_dir.unlink(missing_ok=True)
+        # Atomic commit of staged directory into raw_bundle_dir (with POSIX cross-process
+        # lock and unique backup-and-restore on --overwrite so concurrent writers never race).
+        with acquire_path_lock(resolved_root, f"bundle:{raw_bundle_dir.name}"):
+            if raw_bundle_dir.is_symlink():
+                raise SecurityError("Refusing to write into symlinked bundle directory")
+            backup_dir: Path | None = None
+            if raw_bundle_dir.exists():
+                if not overwrite:
+                    raise DownloadError(f"Bundle directory already exists (pass --overwrite to replace): {raw_bundle_dir.name}")
+                backup_dir = resolve_jailed_path(
+                    resolved_root,
+                    f".{stem}_old_{os.getpid()}_{secrets.token_hex(4)}_{time.monotonic_ns()}",
+                    allow_subdirs=False,
+                )
+                os.rename(raw_bundle_dir, backup_dir)
+            try:
+                os.rename(stage_dir, raw_bundle_dir)
+                committed = True
+            except Exception:
+                if backup_dir is not None and backup_dir.exists() and not raw_bundle_dir.exists():
+                    try:
+                        os.rename(backup_dir, raw_bundle_dir)
+                    except OSError:
+                        pass
+                raise
+            if backup_dir is not None and backup_dir.exists():
+                if backup_dir.is_dir() and not backup_dir.is_symlink():
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+                else:
+                    backup_dir.unlink(missing_ok=True)
     finally:
         if not committed and stage_dir.exists():
             shutil.rmtree(stage_dir, ignore_errors=True)

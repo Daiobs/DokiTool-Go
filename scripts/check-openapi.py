@@ -98,6 +98,7 @@ ALLOWED_AGENT_STDLIB = ALLOWED_EXAMPLE_STDLIB | {
     "collections",
     "copy",
     "errno",
+    "fcntl",
     "hmac",
     "html",
     "math",

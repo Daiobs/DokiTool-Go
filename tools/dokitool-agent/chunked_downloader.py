@@ -32,6 +32,7 @@ import time
 from typing import Any, Mapping
 
 if __package__:
+    from .file_lock import acquire_path_lock
     from .http_transport import (
         SafeHTTPFetcher,
         _lower_headers,
@@ -48,6 +49,7 @@ if __package__:
         sanitize_filename_stem,
     )
 else:
+    from file_lock import acquire_path_lock
     from http_transport import (
         SafeHTTPFetcher,
         _lower_headers,
@@ -214,6 +216,11 @@ def build_resume_paths(output_dir: Path, stem: str, resume_key: str) -> tuple[Pa
     part_path = resolve_jailed_path(output_dir, f".{safe_stem}.{digest}.part", allow_subdirs=False)
     rec_path = resolve_jailed_path(output_dir, f".{safe_stem}.{digest}.record.json", allow_subdirs=False)
     return part_path, rec_path
+
+
+def resume_lock_key(part_path: Path) -> str:
+    """Return the canonical lock key guarding a deterministic .part/.record.json pair."""
+    return f"resume-part:{part_path.name}"
 
 
 def _hash_completed_ranges(
@@ -387,6 +394,44 @@ def download_url_chunked_or_stream(
         if (resume and record_path is not None)
         else None
     )
+    if safe_rec is not None:
+        with acquire_path_lock(output_dir, resume_lock_key(safe_part)):
+            return _download_url_chunked_or_stream_locked(
+                fetcher, url, safe_part, safe_rec, output_dir,
+                connections=connections, max_bytes=max_bytes,
+                min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                resume=resume, keep_completed_record=keep_completed_record,
+                known_size_bytes=known_size_bytes, headers=headers,
+                timeout=timeout, deadline=deadline,
+            )
+    return _download_url_chunked_or_stream_locked(
+        fetcher, url, safe_part, safe_rec, output_dir,
+        connections=connections, max_bytes=max_bytes,
+        min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+        resume=resume, keep_completed_record=keep_completed_record,
+        known_size_bytes=known_size_bytes, headers=headers,
+        timeout=timeout, deadline=deadline,
+    )
+
+
+def _download_url_chunked_or_stream_locked(
+    fetcher: SafeHTTPFetcher,
+    url: str,
+    safe_part: Path,
+    safe_rec: Path | None,
+    output_dir: Path,
+    *,
+    connections: int = DEFAULT_CONNECTIONS,
+    max_bytes: int = MAX_MEDIA_BYTES,
+    min_chunked_bytes: int = DEFAULT_MIN_CHUNKED_BYTES,
+    min_split_bytes: int = DEFAULT_MIN_SPLIT_BYTES,
+    resume: bool = False,
+    keep_completed_record: bool = False,
+    known_size_bytes: int | None = None,
+    headers: Mapping[str, str] | None = None,
+    timeout: float | None = None,
+    deadline: float | None = None,
+) -> tuple[int, dict[str, str], str, dict[str, Any]]:
     clamped_conns = max(1, min(MAX_CONNECTIONS, int(connections)))
     req_timeout = fetcher.timeout if timeout is None else timeout
 
