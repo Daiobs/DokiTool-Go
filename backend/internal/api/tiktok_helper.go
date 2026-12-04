@@ -101,5 +101,6 @@ func (h *Handler) serveTikTokHelper(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	payload, status := h.tiktokFinalizer.Finalize(ctx, body, debug == "1")
+	h.stats.RecordTikTokFinalize(status == http.StatusOK)
 	send(w, status, payload)
 }

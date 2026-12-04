@@ -182,11 +182,16 @@ type Helper struct {
 	refreshFailureBackoffs []time.Duration
 	challengeCache         *challengeLRU
 
-	disabled         atomic.Bool
-	refreshAttempts  atomic.Uint64
-	refreshSuccesses atomic.Uint64
-	refreshFailures  atomic.Uint64
-	cooldownSkips    atomic.Uint64
+	disabled             atomic.Bool
+	refreshAttempts      atomic.Uint64
+	refreshSuccesses     atomic.Uint64
+	refreshFailures      atomic.Uint64
+	cooldownSkips        atomic.Uint64
+	finalizeRequests     atomic.Uint64
+	finalizeOK           atomic.Uint64
+	finalizeErrors       atomic.Uint64
+	finalizeLatencyNsSum atomic.Uint64
+	finalizeLatencyNsMax atomic.Uint64
 
 	mu                  sync.Mutex
 	upstreamAllowed     func() bool
@@ -353,19 +358,47 @@ func (h *Helper) HelperStatsSnapshot() HelperStatsSnapshot {
 	inCooldown := h.isInCooldownLocked(now)
 	h.mu.Unlock()
 	return HelperStatsSnapshot{
-		Enabled:             true,
-		DisabledByConfig:    h.disabled.Load(),
-		ActivePlayerCached:  activeCached,
-		ActiveVariant:       activeVariant,
-		RefreshAttempts:     h.refreshAttempts.Load(),
-		RefreshSuccesses:    h.refreshSuccesses.Load(),
-		RefreshFailures:     h.refreshFailures.Load(),
-		CooldownSkips:       h.cooldownSkips.Load(),
-		ConsecutiveFailures: consecFail,
-		InCooldown:          inCooldown,
-		ChallengeLRUEntries: lruEntries,
-		ChallengeLRUHits:    lruHits,
-		ChallengeLRUMisses:  lruMisses,
+		Enabled:              true,
+		DisabledByConfig:     h.disabled.Load(),
+		ActivePlayerCached:   activeCached,
+		ActiveVariant:        activeVariant,
+		RefreshAttempts:      h.refreshAttempts.Load(),
+		RefreshSuccesses:     h.refreshSuccesses.Load(),
+		RefreshFailures:      h.refreshFailures.Load(),
+		CooldownSkips:        h.cooldownSkips.Load(),
+		ConsecutiveFailures:  consecFail,
+		InCooldown:           inCooldown,
+		ChallengeLRUEntries:  lruEntries,
+		ChallengeLRUHits:     lruHits,
+		ChallengeLRUMisses:   lruMisses,
+		FinalizeRequests:     h.finalizeRequests.Load(),
+		FinalizeOK:           h.finalizeOK.Load(),
+		FinalizeErrors:       h.finalizeErrors.Load(),
+		FinalizeLatencySumMS: h.finalizeLatencyNsSum.Load() / 1_000_000,
+		FinalizeLatencyMaxMS: h.finalizeLatencyNsMax.Load() / 1_000_000,
+	}
+}
+
+func (h *Helper) recordFinalize(ok bool, elapsed time.Duration) {
+	if h == nil {
+		return
+	}
+	h.finalizeRequests.Add(1)
+	if ok {
+		h.finalizeOK.Add(1)
+	} else {
+		h.finalizeErrors.Add(1)
+	}
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	ns := uint64(elapsed.Nanoseconds())
+	h.finalizeLatencyNsSum.Add(ns)
+	for {
+		cur := h.finalizeLatencyNsMax.Load()
+		if ns <= cur || h.finalizeLatencyNsMax.CompareAndSwap(cur, ns) {
+			break
+		}
 	}
 }
 

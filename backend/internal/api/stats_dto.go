@@ -9,19 +9,24 @@ import (
 // YouTubeHelperStatsSnapshot is the stable HTTP /api/stats DTO for YouTube helper
 // refresh/cooldown/LRU telemetry, decoupled from internal/platform/youtube.
 type YouTubeHelperStatsSnapshot struct {
-	Enabled             bool   `json:"enabled"`
-	DisabledByConfig    bool   `json:"disabled_by_config"`
-	ActivePlayerCached  bool   `json:"active_player_cached"`
-	ActiveVariant       string `json:"active_variant"`
-	RefreshAttempts     uint64 `json:"refresh_attempts"`
-	RefreshSuccesses    uint64 `json:"refresh_successes"`
-	RefreshFailures     uint64 `json:"refresh_failures"`
-	CooldownSkips       uint64 `json:"cooldown_skips"`
-	ConsecutiveFailures int    `json:"consecutive_failures"`
-	InCooldown          bool   `json:"in_cooldown"`
-	ChallengeLRUEntries int    `json:"challenge_lru_entries"`
-	ChallengeLRUHits    uint64 `json:"challenge_lru_hits"`
-	ChallengeLRUMisses  uint64 `json:"challenge_lru_misses"`
+	Enabled              bool   `json:"enabled"`
+	DisabledByConfig     bool   `json:"disabled_by_config"`
+	ActivePlayerCached   bool   `json:"active_player_cached"`
+	ActiveVariant        string `json:"active_variant"`
+	RefreshAttempts      uint64 `json:"refresh_attempts"`
+	RefreshSuccesses     uint64 `json:"refresh_successes"`
+	RefreshFailures      uint64 `json:"refresh_failures"`
+	CooldownSkips        uint64 `json:"cooldown_skips"`
+	ConsecutiveFailures  int    `json:"consecutive_failures"`
+	InCooldown           bool   `json:"in_cooldown"`
+	ChallengeLRUEntries  int    `json:"challenge_lru_entries"`
+	ChallengeLRUHits     uint64 `json:"challenge_lru_hits"`
+	ChallengeLRUMisses   uint64 `json:"challenge_lru_misses"`
+	FinalizeRequests     uint64 `json:"finalize_requests"`
+	FinalizeOK           uint64 `json:"finalize_ok"`
+	FinalizeErrors       uint64 `json:"finalize_errors"`
+	FinalizeLatencySumMS uint64 `json:"finalize_latency_sum_ms"`
+	FinalizeLatencyMaxMS uint64 `json:"finalize_latency_max_ms"`
 }
 
 // YouTubeHelperStatsSource provides a point-in-time redacted YouTube helper telemetry snapshot.
@@ -127,18 +132,21 @@ type ShanghaiStageLatency struct {
 
 // ShanghaiChannelStats is the stable HTTP /api/stats DTO for one Shanghai exit channel slice.
 type ShanghaiChannelStats struct {
-	Hits             uint64                  `json:"hits"`
-	Fallbacks        uint64                  `json:"fallbacks"`
-	Canceled         uint64                  `json:"canceled"`
-	QueueWaits       uint64                  `json:"queue_waits"`
-	QueueGranted     uint64                  `json:"queue_granted"`
-	QueueTimeouts    uint64                  `json:"queue_timeouts"`
-	QueueWaitMSTotal uint64                  `json:"queue_wait_ms_total"`
-	QueueWaitMSMax   uint64                  `json:"queue_wait_ms_max"`
-	FallbackReasons  ShanghaiFallbackReasons `json:"fallback_reasons"`
-	StageLatencyMS   ShanghaiStageLatency    `json:"stage_latency_ms"`
-	DNSCacheHits     uint64                  `json:"dns_cache_hits"`
-	DNSCacheMisses   uint64                  `json:"dns_cache_misses"`
+	Hits                 uint64                  `json:"hits"`
+	Fallbacks            uint64                  `json:"fallbacks"`
+	Canceled             uint64                  `json:"canceled"`
+	QueueWaits           uint64                  `json:"queue_waits"`
+	QueueGranted         uint64                  `json:"queue_granted"`
+	QueueTimeouts        uint64                  `json:"queue_timeouts"`
+	QueueWaitMSTotal     uint64                  `json:"queue_wait_ms_total"`
+	QueueWaitMSMax       uint64                  `json:"queue_wait_ms_max"`
+	FallbackReasons      ShanghaiFallbackReasons `json:"fallback_reasons"`
+	StageLatencyMS       ShanghaiStageLatency    `json:"stage_latency_ms"`
+	DNSCacheHits         uint64                  `json:"dns_cache_hits"`
+	DNSCacheMisses       uint64                  `json:"dns_cache_misses"`
+	DNSHostTimeouts      uint64                  `json:"dns_host_timeouts"`
+	DNSHostErrors        uint64                  `json:"dns_host_errors"`
+	DNSNonPublicRejected uint64                  `json:"dns_non_public_rejected"`
 }
 
 // ShanghaiChannelBreakdown separates Shanghai metrics between anonymous and owner callers.
@@ -167,19 +175,24 @@ type ShanghaiStatsSnapshot struct {
 
 func toAPIYouTubeHelperStats(in apitelemetry.YouTubeHelperStats) YouTubeHelperStatsSnapshot {
 	return YouTubeHelperStatsSnapshot{
-		Enabled:             in.Enabled,
-		DisabledByConfig:    in.DisabledByConfig,
-		ActivePlayerCached:  in.ActivePlayerCached,
-		ActiveVariant:       in.ActiveVariant,
-		RefreshAttempts:     in.RefreshAttempts,
-		RefreshSuccesses:    in.RefreshSuccesses,
-		RefreshFailures:     in.RefreshFailures,
-		CooldownSkips:       in.CooldownSkips,
-		ConsecutiveFailures: in.ConsecutiveFailures,
-		InCooldown:          in.InCooldown,
-		ChallengeLRUEntries: in.ChallengeLRUEntries,
-		ChallengeLRUHits:    in.ChallengeLRUHits,
-		ChallengeLRUMisses:  in.ChallengeLRUMisses,
+		Enabled:              in.Enabled,
+		DisabledByConfig:     in.DisabledByConfig,
+		ActivePlayerCached:   in.ActivePlayerCached,
+		ActiveVariant:        in.ActiveVariant,
+		RefreshAttempts:      in.RefreshAttempts,
+		RefreshSuccesses:     in.RefreshSuccesses,
+		RefreshFailures:      in.RefreshFailures,
+		CooldownSkips:        in.CooldownSkips,
+		ConsecutiveFailures:  in.ConsecutiveFailures,
+		InCooldown:           in.InCooldown,
+		ChallengeLRUEntries:  in.ChallengeLRUEntries,
+		ChallengeLRUHits:     in.ChallengeLRUHits,
+		ChallengeLRUMisses:   in.ChallengeLRUMisses,
+		FinalizeRequests:     in.FinalizeRequests,
+		FinalizeOK:           in.FinalizeOK,
+		FinalizeErrors:       in.FinalizeErrors,
+		FinalizeLatencySumMS: in.FinalizeLatencySumMS,
+		FinalizeLatencyMaxMS: in.FinalizeLatencyMaxMS,
 	}
 }
 
@@ -281,8 +294,11 @@ func toAPIShanghaiChannelStats(in shresolver.ChannelStatsSnapshot) ShanghaiChann
 			DNSLookup:  toAPIShanghaiStageTiming(in.StageLatencyMS.DNSLookup),
 			Total:      toAPIShanghaiStageTiming(in.StageLatencyMS.Total),
 		},
-		DNSCacheHits:   in.DNSCacheHits,
-		DNSCacheMisses: in.DNSCacheMisses,
+		DNSCacheHits:         in.DNSCacheHits,
+		DNSCacheMisses:       in.DNSCacheMisses,
+		DNSHostTimeouts:      in.DNSHostTimeouts,
+		DNSHostErrors:        in.DNSHostErrors,
+		DNSNonPublicRejected: in.DNSNonPublicRejected,
 	}
 }
 

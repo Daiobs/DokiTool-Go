@@ -526,8 +526,11 @@ def check_openapi_structure(
         and (sh_ch_props.get("fallback_reasons") or {}).get("$ref") == "#/components/schemas/ShanghaiFallbackReasons"
         and (sh_ch_props.get("stage_latency_ms") or {}).get("$ref") == "#/components/schemas/ShanghaiStageLatency"
         and (sh_ch_props.get("dns_cache_hits") or {}).get("type") == "integer"
-        and (sh_ch_props.get("dns_cache_misses") or {}).get("type") == "integer",
-        "ShanghaiChannelStats must declare fallback_reasons, stage_latency_ms, dns_cache_hits, and dns_cache_misses properties",
+        and (sh_ch_props.get("dns_cache_misses") or {}).get("type") == "integer"
+        and (sh_ch_props.get("dns_host_timeouts") or {}).get("type") == "integer"
+        and (sh_ch_props.get("dns_host_errors") or {}).get("type") == "integer"
+        and (sh_ch_props.get("dns_non_public_rejected") or {}).get("type") == "integer",
+        "ShanghaiChannelStats must declare fallback_reasons, stage_latency_ms, and DNS cache/breakdown integer properties",
     )
     require(
         comp_schemas["APIKeyRole"]["enum"] == EXPECTED_API_KEY_ROLES,
@@ -613,11 +616,18 @@ def check_openapi_structure(
 
     daily_bucket = comp_schemas.get("DailyStatsBucket") or {}
     daily_bucket_props = daily_bucket.get("properties") or {}
+    expected_daily_optional = (
+        "synthetic_probe_total",
+        "youtube_finalize_ok",
+        "youtube_finalize_failed",
+        "tiktok_finalize_ok",
+        "tiktok_finalize_failed",
+    )
     require(
         daily_bucket.get("additionalProperties") is False
         and daily_bucket.get("required") == EXPECTED_DAILY_BUCKET_REQUIRED
-        and list(daily_bucket_props.keys()) == EXPECTED_DAILY_BUCKET_REQUIRED,
-        "DailyStatsBucket must require the exact 8 fields with additionalProperties=false",
+        and set(daily_bucket_props.keys()) == set(EXPECTED_DAILY_BUCKET_REQUIRED) | set(expected_daily_optional),
+        "DailyStatsBucket must require the exact 8 base fields plus optional finalize/probe counters with additionalProperties=false",
     )
     require(
         daily_bucket_props["date"].get("type") == "string"
@@ -628,7 +638,7 @@ def check_openapi_structure(
         == {"$ref": "#/components/schemas/DailyPlatformStats"},
         "DailyStatsBucket date/latency_ms/by_platform schema mismatch",
     )
-    for int_field in ("total", "ok", "failed", "cache_hits", "shanghai_hits"):
+    for int_field in ("total", "ok", "failed", "cache_hits", "shanghai_hits") + expected_daily_optional:
         require(
             daily_bucket_props[int_field].get("type") == "integer"
             and daily_bucket_props[int_field].get("minimum") == 0,
@@ -1051,6 +1061,9 @@ def check_with_jsonschema(spec: dict, require_installed: bool = True) -> dict:
         },
         "dns_cache_hits": 0,
         "dns_cache_misses": 0,
+        "dns_host_timeouts": 0,
+        "dns_host_errors": 0,
+        "dns_non_public_rejected": 0,
     }
     sample_api_key = {
         "id": "agent-bot",
@@ -1096,6 +1109,11 @@ def check_with_jsonschema(spec: dict, require_installed: bool = True) -> dict:
         "failed": 0,
         "cache_hits": 1,
         "shanghai_hits": 1,
+        "synthetic_probe_total": 1,
+        "youtube_finalize_ok": 2,
+        "youtube_finalize_failed": 0,
+        "tiktok_finalize_ok": 1,
+        "tiktok_finalize_failed": 0,
         "latency_ms": {"p50_ms": 100, "p95_ms": 250, "max_ms": 250},
         "by_platform": {
             "douyin": {
@@ -1128,6 +1146,12 @@ def check_with_jsonschema(spec: dict, require_installed: bool = True) -> dict:
         "requests": {
             "total": 2,
             "by_channel": {"anonymous": 0, "owner": 2},
+            "by_traffic_source": {"organic": 1, "patrol": 1, "smoke": 0},
+            "endpoint_signals": {
+                "parse_requests": 1,
+                "resolve_requests": 1,
+                "bilibili_explicit_part_requests": 1,
+            },
             "by_platform_code_channel": [
                 {"platform": "douyin", "code": "OK", "channel": "owner", "count": 1},
                 {"platform": "vimeo:embed", "code": "OK", "channel": "owner", "count": 1},
@@ -1293,6 +1317,44 @@ def check_with_jsonschema(spec: dict, require_installed: bool = True) -> dict:
         "code": "OK",
         "data": {**base_stats_data, "daily": [{**sample_daily_bucket, "date": "2026/11/15"}]},
     }))), "Invalid date format in DailyStatsBucket must be rejected")
+    require(bool(list(stats_val.iter_errors({
+        "schema_version": "1.0",
+        "code": "OK",
+        "data": {
+            **base_stats_data,
+            "requests": {
+                **base_stats_data["requests"],
+                "by_traffic_source": {"organic": 1, "patrol": 0, "smoke": 0, "extra": 1},
+            },
+        },
+    }))), "Unknown property in RequestTrafficSourceBreakdown must be rejected")
+    require(bool(list(stats_val.iter_errors({
+        "schema_version": "1.0",
+        "code": "OK",
+        "data": {
+            **base_stats_data,
+            "youtube_helper": {
+                "enabled": True,
+                "disabled_by_config": False,
+                "active_player_cached": True,
+                "active_variant": "tv",
+                "refresh_attempts": 1,
+                "refresh_successes": 1,
+                "refresh_failures": 0,
+                "cooldown_skips": 0,
+                "consecutive_failures": 0,
+                "in_cooldown": False,
+                "challenge_lru_entries": 2,
+                "challenge_lru_hits": 5,
+                "challenge_lru_misses": 2,
+                "finalize_requests": 3,
+                "finalize_ok": 2,
+                "finalize_errors": 1,
+                "finalize_latency_sum_ms": -1,
+                "finalize_latency_max_ms": 100,
+            },
+        },
+    }))), "Negative finalize_latency_sum_ms in YouTubeHelperStatsSnapshot must be rejected")
     require(bool(list(stats_val.iter_errors({
         "schema_version": "1.0",
         "code": "OK",

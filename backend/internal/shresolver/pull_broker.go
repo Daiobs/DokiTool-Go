@@ -433,7 +433,7 @@ func (b *PullBroker) ResolveOriginal(parent context.Context, videoID string) (ro
 		var dnsMeta dnsCheckTelemetry
 		rows, reason, dnsMeta, err = b.validateResponseWithTelemetry(valCtx, videoID, data)
 		b.stats.recordStageDuration(parent, platDouyinIdx, stageValidate, time.Since(valStart))
-		b.stats.recordDNSCacheStats(parent, platDouyinIdx, dnsMeta.cacheHits, dnsMeta.cacheMisses, dnsMeta.lookupDur)
+		b.stats.recordDNSCacheStats(parent, platDouyinIdx, dnsMeta)
 		return rows, err
 	}
 }
@@ -487,7 +487,7 @@ func (b *PullBroker) ResolveWork(parent context.Context, awemeID string) (work *
 		var dnsMeta dnsCheckTelemetry
 		work, reason, dnsMeta, err = b.validateWorkResponseWithTelemetry(valCtx, awemeID, data)
 		b.stats.recordStageDuration(parent, platDouyinIdx, stageValidate, time.Since(valStart))
-		b.stats.recordDNSCacheStats(parent, platDouyinIdx, dnsMeta.cacheHits, dnsMeta.cacheMisses, dnsMeta.lookupDur)
+		b.stats.recordDNSCacheStats(parent, platDouyinIdx, dnsMeta)
 		return work, err
 	}
 }
@@ -561,7 +561,7 @@ func (b *PullBroker) ResolveBilibiliPending(parent context.Context, bvid string,
 		var dnsMeta dnsCheckTelemetry
 		play, reason, dnsMeta, err = b.validateBilibiliResponseWithTelemetry(valCtx, bvid, cid, data)
 		b.stats.recordStageDuration(parent, platBilibiliIdx, stageValidate, time.Since(valStart))
-		b.stats.recordDNSCacheStats(parent, platBilibiliIdx, dnsMeta.cacheHits, dnsMeta.cacheMisses, dnsMeta.lookupDur)
+		b.stats.recordDNSCacheStats(parent, platBilibiliIdx, dnsMeta)
 		if err != nil {
 			return nil, nil, err
 		}

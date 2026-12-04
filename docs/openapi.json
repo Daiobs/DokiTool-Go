@@ -2328,6 +2328,58 @@
           }
         }
       },
+      "RequestTrafficSourceBreakdown": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "organic",
+          "patrol",
+          "smoke"
+        ],
+        "properties": {
+          "organic": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Parse/resolve requests from standard visitors and API clients (non-probe User-Agent)."
+          },
+          "patrol": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Automated capability patrol probes classified by DokiTool-Patrol User-Agent (observability only; grants no admission bypass)."
+          },
+          "smoke": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Automated prod-smoke or Stage 2 browser smoke probes classified by User-Agent (observability only; grants no admission bypass)."
+          }
+        }
+      },
+      "RequestEndpointSignals": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "parse_requests",
+          "resolve_requests",
+          "bilibili_explicit_part_requests"
+        ],
+        "properties": {
+          "parse_requests": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cumulative requests routed to /api/parse."
+          },
+          "resolve_requests": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cumulative requests routed to /api/resolve."
+          },
+          "bilibili_explicit_part_requests": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cumulative Bilibili parse/resolve requests whose input URL carried an explicit positive ?p=N part parameter."
+          }
+        }
+      },
       "RequestStatsSnapshot": {
         "type": "object",
         "additionalProperties": false,
@@ -2344,6 +2396,12 @@
           },
           "by_channel": {
             "$ref": "#/components/schemas/RequestChannelBreakdown"
+          },
+          "by_traffic_source": {
+            "$ref": "#/components/schemas/RequestTrafficSourceBreakdown"
+          },
+          "endpoint_signals": {
+            "$ref": "#/components/schemas/RequestEndpointSignals"
           },
           "by_platform_code_channel": {
             "type": "array",
@@ -2919,6 +2977,21 @@
             "type": "integer",
             "minimum": 0,
             "description": "Validator public-host DNS checks requiring live resolver lookup."
+          },
+          "dns_host_timeouts": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cumulative per-host Tokyo DNS lookups that exceeded their host deadline (including non-fatal backup mirror timeouts)."
+          },
+          "dns_host_errors": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cumulative per-host Tokyo DNS lookups failing with non-timeout resolution errors or empty answers."
+          },
+          "dns_non_public_rejected": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cumulative per-host Tokyo DNS lookups rejected by anti-SSRF non-public IP validation."
           }
         }
       },
@@ -3367,6 +3440,31 @@
             "type": "integer",
             "minimum": 0,
             "description": "Successful Shanghai domestic resolutions recorded on this date."
+          },
+          "synthetic_probe_total": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Automated patrol/smoke parse/resolve probes recorded on this date (persisted across restarts)."
+          },
+          "youtube_finalize_ok": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Successful POST /api/youtube/finalize requests recorded on this date (persisted across restarts)."
+          },
+          "youtube_finalize_failed": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Failed POST /api/youtube/finalize requests recorded on this date (persisted across restarts)."
+          },
+          "tiktok_finalize_ok": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Successful POST /api/tiktok/finalize requests recorded on this date (persisted across restarts)."
+          },
+          "tiktok_finalize_failed": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Failed POST /api/tiktok/finalize requests recorded on this date (persisted across restarts)."
           },
           "latency_ms": {
             "$ref": "#/components/schemas/DailyLatencySummary"
@@ -3911,6 +4009,31 @@
           "challenge_lru_misses": {
             "type": "integer",
             "minimum": 0
+          },
+          "finalize_requests": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cumulative POST /api/youtube/finalize calls processed since startup."
+          },
+          "finalize_ok": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cumulative HTTP 200 OK POST /api/youtube/finalize responses since startup."
+          },
+          "finalize_errors": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cumulative non-200 POST /api/youtube/finalize responses since startup."
+          },
+          "finalize_latency_sum_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cumulative POST /api/youtube/finalize execution time in milliseconds."
+          },
+          "finalize_latency_max_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Maximum single-request POST /api/youtube/finalize execution time in milliseconds."
           }
         }
       },

@@ -126,18 +126,21 @@ type StageLatencySnapshot struct {
 // wait metrics, low-cardinality fallback reasons, and per-stage latency telemetry
 // for one channel or platform slice (or the sum across channels).
 type ChannelStatsSnapshot struct {
-	Hits             uint64                  `json:"hits"`
-	Fallbacks        uint64                  `json:"fallbacks"`
-	Canceled         uint64                  `json:"canceled"`
-	QueueWaits       uint64                  `json:"queue_waits"`
-	QueueGranted     uint64                  `json:"queue_granted"`
-	QueueTimeouts    uint64                  `json:"queue_timeouts"`
-	QueueWaitMSTotal uint64                  `json:"queue_wait_ms_total"`
-	QueueWaitMSMax   uint64                  `json:"queue_wait_ms_max"`
-	FallbackReasons  FallbackReasonsSnapshot `json:"fallback_reasons"`
-	StageLatencyMS   StageLatencySnapshot    `json:"stage_latency_ms"`
-	DNSCacheHits     uint64                  `json:"dns_cache_hits"`
-	DNSCacheMisses   uint64                  `json:"dns_cache_misses"`
+	Hits                 uint64                  `json:"hits"`
+	Fallbacks            uint64                  `json:"fallbacks"`
+	Canceled             uint64                  `json:"canceled"`
+	QueueWaits           uint64                  `json:"queue_waits"`
+	QueueGranted         uint64                  `json:"queue_granted"`
+	QueueTimeouts        uint64                  `json:"queue_timeouts"`
+	QueueWaitMSTotal     uint64                  `json:"queue_wait_ms_total"`
+	QueueWaitMSMax       uint64                  `json:"queue_wait_ms_max"`
+	FallbackReasons      FallbackReasonsSnapshot `json:"fallback_reasons"`
+	StageLatencyMS       StageLatencySnapshot    `json:"stage_latency_ms"`
+	DNSCacheHits         uint64                  `json:"dns_cache_hits"`
+	DNSCacheMisses       uint64                  `json:"dns_cache_misses"`
+	DNSHostTimeouts      uint64                  `json:"dns_host_timeouts"`
+	DNSHostErrors        uint64                  `json:"dns_host_errors"`
+	DNSNonPublicRejected uint64                  `json:"dns_non_public_rejected"`
 }
 
 // ChannelBreakdown separates Shanghai resolution metrics between anonymous visitors and owner callers.
@@ -261,21 +264,24 @@ func mergeFallbackReasons(a, b FallbackReasonsSnapshot) FallbackReasonsSnapshot 
 }
 
 type channelCounters struct {
-	hits            atomic.Uint64
-	fallbacks       atomic.Uint64
-	canceled        atomic.Uint64
-	queueWaits      atomic.Uint64
-	queueGranted    atomic.Uint64
-	queueTimeouts   atomic.Uint64
-	queueWaitNsSum  atomic.Uint64
-	queueWaitNsMax  atomic.Uint64
-	fallbackReasons fallbackReasonCounters
-	remoteWait      stageTimingCounters
-	validate        stageTimingCounters
-	dnsLookup       stageTimingCounters
-	totalResolve    stageTimingCounters
-	dnsCacheHits    atomic.Uint64
-	dnsCacheMisses  atomic.Uint64
+	hits                 atomic.Uint64
+	fallbacks            atomic.Uint64
+	canceled             atomic.Uint64
+	queueWaits           atomic.Uint64
+	queueGranted         atomic.Uint64
+	queueTimeouts        atomic.Uint64
+	queueWaitNsSum       atomic.Uint64
+	queueWaitNsMax       atomic.Uint64
+	fallbackReasons      fallbackReasonCounters
+	remoteWait           stageTimingCounters
+	validate             stageTimingCounters
+	dnsLookup            stageTimingCounters
+	totalResolve         stageTimingCounters
+	dnsCacheHits         atomic.Uint64
+	dnsCacheMisses       atomic.Uint64
+	dnsHostTimeouts      atomic.Uint64
+	dnsHostErrors        atomic.Uint64
+	dnsNonPublicRejected atomic.Uint64
 }
 
 func (c *channelCounters) snapshot() ChannelStatsSnapshot {
@@ -295,8 +301,11 @@ func (c *channelCounters) snapshot() ChannelStatsSnapshot {
 			DNSLookup:  c.dnsLookup.snapshot(),
 			Total:      c.totalResolve.snapshot(),
 		},
-		DNSCacheHits:   c.dnsCacheHits.Load(),
-		DNSCacheMisses: c.dnsCacheMisses.Load(),
+		DNSCacheHits:         c.dnsCacheHits.Load(),
+		DNSCacheMisses:       c.dnsCacheMisses.Load(),
+		DNSHostTimeouts:      c.dnsHostTimeouts.Load(),
+		DNSHostErrors:        c.dnsHostErrors.Load(),
+		DNSNonPublicRejected: c.dnsNonPublicRejected.Load(),
 	}
 }
 
@@ -350,17 +359,29 @@ func (s *shanghaiCounters) recordStageDuration(parent context.Context, platIdx i
 	observeCounterStage(&s.platforms[platIdx], stage, d)
 }
 
-func (s *shanghaiCounters) recordDNSCacheStats(parent context.Context, platIdx int, hits, misses uint64, lookupDur time.Duration) {
+func (s *shanghaiCounters) recordDNSCacheStats(parent context.Context, platIdx int, meta dnsCheckTelemetry) {
 	chIdx := channelIndex(ChannelFromContext(parent))
-	if hits > 0 {
-		s.channels[chIdx].dnsCacheHits.Add(hits)
-		s.platforms[platIdx].dnsCacheHits.Add(hits)
+	if meta.cacheHits > 0 {
+		s.channels[chIdx].dnsCacheHits.Add(meta.cacheHits)
+		s.platforms[platIdx].dnsCacheHits.Add(meta.cacheHits)
 	}
-	if misses > 0 {
-		s.channels[chIdx].dnsCacheMisses.Add(misses)
-		s.platforms[platIdx].dnsCacheMisses.Add(misses)
-		observeCounterStage(&s.channels[chIdx], stageDNSLookup, lookupDur)
-		observeCounterStage(&s.platforms[platIdx], stageDNSLookup, lookupDur)
+	if meta.cacheMisses > 0 {
+		s.channels[chIdx].dnsCacheMisses.Add(meta.cacheMisses)
+		s.platforms[platIdx].dnsCacheMisses.Add(meta.cacheMisses)
+		observeCounterStage(&s.channels[chIdx], stageDNSLookup, meta.lookupDur)
+		observeCounterStage(&s.platforms[platIdx], stageDNSLookup, meta.lookupDur)
+	}
+	if n := uint64(len(meta.timedOutHosts)); n > 0 {
+		s.channels[chIdx].dnsHostTimeouts.Add(n)
+		s.platforms[platIdx].dnsHostTimeouts.Add(n)
+	}
+	if meta.hostErrors > 0 {
+		s.channels[chIdx].dnsHostErrors.Add(meta.hostErrors)
+		s.platforms[platIdx].dnsHostErrors.Add(meta.hostErrors)
+	}
+	if meta.nonPublicRejects > 0 {
+		s.channels[chIdx].dnsNonPublicRejected.Add(meta.nonPublicRejects)
+		s.platforms[platIdx].dnsNonPublicRejected.Add(meta.nonPublicRejects)
 	}
 }
 
@@ -426,8 +447,11 @@ func (s *shanghaiCounters) snapshot(mode string, waitingWorkers, queuedTasks, pe
 				DNSLookup:  mergeStageTiming(anon.StageLatencyMS.DNSLookup, owner.StageLatencyMS.DNSLookup),
 				Total:      mergeStageTiming(anon.StageLatencyMS.Total, owner.StageLatencyMS.Total),
 			},
-			DNSCacheHits:   anon.DNSCacheHits + owner.DNSCacheHits,
-			DNSCacheMisses: anon.DNSCacheMisses + owner.DNSCacheMisses,
+			DNSCacheHits:         anon.DNSCacheHits + owner.DNSCacheHits,
+			DNSCacheMisses:       anon.DNSCacheMisses + owner.DNSCacheMisses,
+			DNSHostTimeouts:      anon.DNSHostTimeouts + owner.DNSHostTimeouts,
+			DNSHostErrors:        anon.DNSHostErrors + owner.DNSHostErrors,
+			DNSNonPublicRejected: anon.DNSNonPublicRejected + owner.DNSNonPublicRejected,
 		},
 	}
 }

@@ -14,19 +14,24 @@ import (
 
 func TestStatsDTOJSONWireEquivalenceWithSubsystemSnapshots(t *testing.T) {
 	ytIn := apitelemetry.YouTubeHelperStats{
-		Enabled:             true,
-		DisabledByConfig:    false,
-		ActivePlayerCached:  true,
-		ActiveVariant:       "tv",
-		RefreshAttempts:     7,
-		RefreshSuccesses:    6,
-		RefreshFailures:     1,
-		CooldownSkips:       2,
-		ConsecutiveFailures: 1,
-		InCooldown:          false,
-		ChallengeLRUEntries: 42,
-		ChallengeLRUHits:    100,
-		ChallengeLRUMisses:  15,
+		Enabled:              true,
+		DisabledByConfig:     false,
+		ActivePlayerCached:   true,
+		ActiveVariant:        "tv",
+		RefreshAttempts:      7,
+		RefreshSuccesses:     6,
+		RefreshFailures:      1,
+		CooldownSkips:        2,
+		ConsecutiveFailures:  1,
+		InCooldown:           false,
+		ChallengeLRUEntries:  42,
+		ChallengeLRUHits:     100,
+		ChallengeLRUMisses:   15,
+		FinalizeRequests:     24,
+		FinalizeOK:           21,
+		FinalizeErrors:       3,
+		FinalizeLatencySumMS: 4200,
+		FinalizeLatencyMaxMS: 650,
 	}
 	assertJSONEqual(t, "YouTubeHelperStats", ytIn, toAPIYouTubeHelperStats(ytIn))
 
@@ -77,7 +82,10 @@ func TestStatsDTOJSONWireEquivalenceWithSubsystemSnapshots(t *testing.T) {
 		WaitingWorkers: 1,
 		QueuedTasks:    2,
 		PendingTasks:   3,
-		Total:          shresolver.ChannelStatsSnapshot{Hits: 9, Fallbacks: 1, Canceled: 0, QueueWaits: 4, QueueGranted: 3, QueueTimeouts: 1, QueueWaitMSTotal: 550, QueueWaitMSMax: 300},
+		Total: shresolver.ChannelStatsSnapshot{
+			Hits: 9, Fallbacks: 1, Canceled: 0, QueueWaits: 4, QueueGranted: 3, QueueTimeouts: 1, QueueWaitMSTotal: 550, QueueWaitMSMax: 300,
+			DNSCacheHits: 14, DNSCacheMisses: 6, DNSHostTimeouts: 2, DNSHostErrors: 1, DNSNonPublicRejected: 1,
+		},
 		ByChannel: shresolver.ChannelBreakdown{
 			Anonymous: shresolver.ChannelStatsSnapshot{Hits: 6, Fallbacks: 1},
 			Owner:     shresolver.ChannelStatsSnapshot{Hits: 3},

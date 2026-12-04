@@ -2,6 +2,10 @@ package api
 
 import (
 	"context"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +22,13 @@ const (
 	ChannelAnonymous = "anonymous"
 	// ChannelOwner identifies requests authenticated via DOKITOOL_OWNER_TOKEN.
 	ChannelOwner = "owner"
+
+	// TrafficSourceOrganic classifies normal visitor / API client traffic (default).
+	TrafficSourceOrganic = "organic"
+	// TrafficSourcePatrol classifies automated capability patrol probes (User-Agent: DokiTool-Patrol/...).
+	TrafficSourcePatrol = "patrol"
+	// TrafficSourceSmoke classifies automated prod-smoke / browser-smoke probes.
+	TrafficSourceSmoke = "smoke"
 
 	// PlatformUnknown is the bounded fallback platform label for missing, malformed, or unsupported URLs.
 	PlatformUnknown = "unknown"
@@ -49,6 +60,11 @@ const (
 	chAnonIdx  = 0
 	chOwnerIdx = 1
 	numCh      = 2
+
+	srcOrganicIdx = 0
+	srcPatrolIdx  = 1
+	srcSmokeIdx   = 2
+	numTrafficSrc = 3
 
 	numCorePlatforms   = 16
 	platformUnknownIdx = 16
@@ -295,10 +311,14 @@ type Stats struct {
 	startedAt time.Time
 	clock     func() time.Time
 
-	outcomes [numPlatforms][numOutcomeCodes][numCh]atomic.Uint64
-	cacheCh  [numCh]cacheAtomicCounters
-	latency  [numCh]apiAtomicHistogram
-	hasShSrc atomic.Bool
+	outcomes                     [numPlatforms][numOutcomeCodes][numCh]atomic.Uint64
+	trafficSources               [numTrafficSrc]atomic.Uint64
+	parseRequests                atomic.Uint64
+	resolveRequests              atomic.Uint64
+	bilibiliExplicitPartRequests atomic.Uint64
+	cacheCh                      [numCh]cacheAtomicCounters
+	latency                      [numCh]apiAtomicHistogram
+	hasShSrc                     atomic.Bool
 
 	saveMu sync.Mutex
 
@@ -512,9 +532,91 @@ func (s *Stats) SetRuntimeConfig(cfg RuntimeConfigSnapshot) {
 	s.mu.Unlock()
 }
 
+type parseRequestMeta struct {
+	trafficSource        string
+	isResolve            bool
+	bilibiliExplicitPart bool
+}
+
+// ClassifyTrafficSource maps a request User-Agent into the closed three-value
+// observability vocabulary ("organic", "patrol", "smoke"). It is strictly for
+// read-only metrics and never affects admission, caching, or rate limits.
+func ClassifyTrafficSource(userAgent string) string {
+	ua := strings.TrimSpace(userAgent)
+	switch {
+	case strings.HasPrefix(ua, "DokiTool-Patrol/"):
+		return TrafficSourcePatrol
+	case strings.HasPrefix(ua, "DokiTool-ProdSmoke/"), strings.HasPrefix(ua, "DokiTool-Stage2BrowserSmoke/"):
+		return TrafficSourceSmoke
+	default:
+		return TrafficSourceOrganic
+	}
+}
+
+func trafficSourceIdx(source string) int {
+	switch source {
+	case TrafficSourcePatrol:
+		return srcPatrolIdx
+	case TrafficSourceSmoke:
+		return srcSmokeIdx
+	default:
+		return srcOrganicIdx
+	}
+}
+
+func hasBilibiliExplicitPart(rawURL string) bool {
+	if !strings.Contains(rawURL, "?") {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.RawQuery == "" {
+		return false
+	}
+	rawP := strings.TrimSpace(u.Query().Get("p"))
+	if rawP == "" {
+		return false
+	}
+	n, err := strconv.Atoi(rawP)
+	return err == nil && n >= 1
+}
+
+func parseRequestMetaForRequest(r *http.Request, platform string) parseRequestMeta {
+	if r == nil {
+		return parseRequestMeta{trafficSource: TrafficSourceOrganic}
+	}
+	meta := parseRequestMeta{
+		trafficSource: ClassifyTrafficSource(r.UserAgent()),
+		isResolve:     r.URL != nil && r.URL.EscapedPath() == "/api/resolve",
+	}
+	if platform == "bilibili" && r.URL != nil && r.URL.RawQuery != "" {
+		if input, scalar := queryValue(r.URL.RawQuery, "url"); scalar && input != "" {
+			meta.bilibiliExplicitPart = hasBilibiliExplicitPart(InputURL(input))
+		}
+	}
+	return meta
+}
+
+func (s *Stats) recordRequestMeta(meta parseRequestMeta) bool {
+	srcIdx := trafficSourceIdx(meta.trafficSource)
+	s.trafficSources[srcIdx].Add(1)
+	if meta.isResolve {
+		s.resolveRequests.Add(1)
+	} else {
+		s.parseRequests.Add(1)
+	}
+	if meta.bilibiliExplicitPart {
+		s.bilibiliExplicitPartRequests.Add(1)
+	}
+	return srcIdx != srcOrganicIdx
+}
+
 // RecordParse records one completed /api/parse or /api/resolve outcome and its latency
 // using strictly closed platform, code, and channel indices.
 func (s *Stats) RecordParse(platform, code, channel string, elapsed time.Duration) {
+	s.recordParseWithMeta(platform, code, channel, parseRequestMeta{trafficSource: TrafficSourceOrganic}, elapsed)
+}
+
+func (s *Stats) recordParseWithMeta(platform, code, channel string, meta parseRequestMeta, elapsed time.Duration) {
 	if s == nil {
 		return
 	}
@@ -522,12 +624,13 @@ func (s *Stats) RecordParse(platform, code, channel string, elapsed time.Duratio
 	cIdx := outcomeCodeIndex(code)
 	ch := channelIdx(channel)
 	s.outcomes[pIdx][cIdx][ch].Add(1)
+	isSynthetic := s.recordRequestMeta(meta)
 	s.latency[ch].observe(elapsed)
 
 	now := s.now()
 	shHits, shGen, hasSh := s.readShanghaiTotalHits()
 	s.mu.Lock()
-	s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, elapsed)
+	s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, isSynthetic, elapsed)
 	s.applyShanghaiHitsDeltaLocked(now, shHits, shGen, hasSh)
 	s.mu.Unlock()
 }
@@ -535,12 +638,17 @@ func (s *Stats) RecordParse(platform, code, channel string, elapsed time.Duratio
 // recordCachedParse records a fresh cache hit and its parse outcome under a single
 // Stats.mu critical section without polling Shanghai counters (cache hits never hit Shanghai).
 func (s *Stats) recordCachedParse(routePlatform, dynamicPlatform, code, channel string, elapsed time.Duration) {
+	s.recordCachedParseWithMeta(routePlatform, dynamicPlatform, code, channel, parseRequestMeta{trafficSource: TrafficSourceOrganic}, elapsed)
+}
+
+func (s *Stats) recordCachedParseWithMeta(routePlatform, dynamicPlatform, code, channel string, meta parseRequestMeta, elapsed time.Duration) {
 	if s == nil {
 		return
 	}
 	cIdx := outcomeCodeIndex(code)
 	ch := channelIdx(channel)
 	s.cacheCh[ch].hits.Add(1)
+	isSynthetic := s.recordRequestMeta(meta)
 	s.latency[ch].observe(elapsed)
 
 	now := s.now()
@@ -551,7 +659,7 @@ func (s *Stats) recordCachedParse(routePlatform, dynamicPlatform, code, channel 
 				s.mu.Lock()
 				s.getDailyBucketLocked(now).cacheHits++
 				s.getHourlyBucketLocked(now).cacheHits++
-				s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, elapsed)
+				s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, isSynthetic, elapsed)
 				s.mu.Unlock()
 				return
 			}
@@ -559,7 +667,7 @@ func (s *Stats) recordCachedParse(routePlatform, dynamicPlatform, code, channel 
 			s.getDailyBucketLocked(now).cacheHits++
 			s.getHourlyBucketLocked(now).cacheHits++
 			recordedPlat := s.recordDynamicOutcomeLocked(dynamicPlatform, cIdx, ch)
-			s.recordWindowOutcomeLocked(now, recordedPlat, cIdx, elapsed)
+			s.recordWindowOutcomeLocked(now, recordedPlat, cIdx, isSynthetic, elapsed)
 			s.mu.Unlock()
 			return
 		}
@@ -570,7 +678,7 @@ func (s *Stats) recordCachedParse(routePlatform, dynamicPlatform, code, channel 
 	s.mu.Lock()
 	s.getDailyBucketLocked(now).cacheHits++
 	s.getHourlyBucketLocked(now).cacheHits++
-	s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, elapsed)
+	s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, isSynthetic, elapsed)
 	s.mu.Unlock()
 }
 
@@ -605,11 +713,16 @@ func (s *Stats) recordDynamicOutcomeLocked(platform string, cIdx, ch int) string
 // RecordDynamicParse records one completed parse outcome supporting both core platforms and
 // bounded dynamic platform keys (up to MaxDynamicPlatforms distinct keys; excess keys spill to ytdlp_other).
 func (s *Stats) RecordDynamicParse(platform, code, channel string, elapsed time.Duration) {
+	s.recordDynamicParseWithMeta(platform, code, channel, parseRequestMeta{trafficSource: TrafficSourceOrganic}, elapsed)
+}
+
+func (s *Stats) recordDynamicParseWithMeta(platform, code, channel string, meta parseRequestMeta, elapsed time.Duration) {
 	if s == nil {
 		return
 	}
 	cIdx := outcomeCodeIndex(code)
 	ch := channelIdx(channel)
+	isSynthetic := s.recordRequestMeta(meta)
 	s.latency[ch].observe(elapsed)
 
 	now := s.now()
@@ -618,7 +731,7 @@ func (s *Stats) RecordDynamicParse(platform, code, channel string, elapsed time.
 	if pIdx := corePlatformIndex(platform); pIdx >= 0 {
 		s.outcomes[pIdx][cIdx][ch].Add(1)
 		s.mu.Lock()
-		s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, elapsed)
+		s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, isSynthetic, elapsed)
 		s.applyShanghaiHitsDeltaLocked(now, shHits, shGen, hasSh)
 		s.mu.Unlock()
 		return
@@ -626,7 +739,7 @@ func (s *Stats) RecordDynamicParse(platform, code, channel string, elapsed time.
 	if !IsValidDynamicPlatformKey(platform) {
 		s.outcomes[platformUnknownIdx][cIdx][ch].Add(1)
 		s.mu.Lock()
-		s.recordWindowOutcomeLocked(now, PlatformUnknown, cIdx, elapsed)
+		s.recordWindowOutcomeLocked(now, PlatformUnknown, cIdx, isSynthetic, elapsed)
 		s.applyShanghaiHitsDeltaLocked(now, shHits, shGen, hasSh)
 		s.mu.Unlock()
 		return
@@ -634,8 +747,42 @@ func (s *Stats) RecordDynamicParse(platform, code, channel string, elapsed time.
 
 	s.mu.Lock()
 	recordedPlat := s.recordDynamicOutcomeLocked(platform, cIdx, ch)
-	s.recordWindowOutcomeLocked(now, recordedPlat, cIdx, elapsed)
+	s.recordWindowOutcomeLocked(now, recordedPlat, cIdx, isSynthetic, elapsed)
 	s.applyShanghaiHitsDeltaLocked(now, shHits, shGen, hasSh)
+	s.mu.Unlock()
+}
+
+// RecordYouTubeFinalize increments the current Asia/Shanghai daily persisted counter
+// for POST /api/youtube/finalize outcomes so finalize usage survives restarts.
+func (s *Stats) RecordYouTubeFinalize(ok bool) {
+	if s == nil {
+		return
+	}
+	now := s.now()
+	s.mu.Lock()
+	db := s.getDailyBucketLocked(now)
+	if ok {
+		db.youtubeFinalizeOK++
+	} else {
+		db.youtubeFinalizeFailed++
+	}
+	s.mu.Unlock()
+}
+
+// RecordTikTokFinalize increments the current Asia/Shanghai daily persisted counter
+// for POST /api/tiktok/finalize outcomes so finalize usage survives restarts.
+func (s *Stats) RecordTikTokFinalize(ok bool) {
+	if s == nil {
+		return
+	}
+	now := s.now()
+	s.mu.Lock()
+	db := s.getDailyBucketLocked(now)
+	if ok {
+		db.tiktokFinalizeOK++
+	} else {
+		db.tiktokFinalizeFailed++
+	}
 	s.mu.Unlock()
 }
 

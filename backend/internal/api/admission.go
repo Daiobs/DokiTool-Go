@@ -312,7 +312,8 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !client.IsValid() {
 		if kind == parser {
 			p, isGeneric := a.classifyParseRoute(path, r.URL.RawQuery)
-			a.stats.RecordParse(admissionStatsPlatform(p, isGeneric), "SERVICE_NOT_CONFIGURED", ChannelAnonymous, time.Since(wallStart))
+			plat := admissionStatsPlatform(p, isGeneric)
+			a.stats.recordParseWithMeta(plat, "SERVICE_NOT_CONFIGURED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
 		}
 		rejectAdmission(w, r, kind, http.StatusServiceUnavailable, 30)
 		return
@@ -363,14 +364,16 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if retry > 0 {
 				if kind == parser {
 					p, isGeneric := a.classifyParseRoute(path, r.URL.RawQuery)
-					a.stats.RecordParse(admissionStatsPlatform(p, isGeneric), "RATE_LIMITED", ChannelAnonymous, time.Since(wallStart))
+					plat := admissionStatsPlatform(p, isGeneric)
+					a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
 				}
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 				return
 			}
 			if kind == parser {
 				p, isGeneric := a.classifyParseRoute(path, r.URL.RawQuery)
-				a.stats.RecordParse(admissionStatsPlatform(p, isGeneric), OutcomeUnauthorized, ChannelAnonymous, time.Since(wallStart))
+				plat := admissionStatsPlatform(p, isGeneric)
+				a.stats.recordParseWithMeta(plat, OutcomeUnauthorized, ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
 			}
 			rejectUnauthorized(w, r, kind)
 			return
@@ -396,7 +399,8 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if catRetry > 0 {
-				a.stats.RecordParse(admissionStatsPlatform(probe.platform, probe.platform == PlatformGeneric), "RATE_LIMITED", ChannelAnonymous, time.Since(wallStart))
+				plat := admissionStatsPlatform(probe.platform, probe.platform == PlatformGeneric)
+				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, catRetry)
 				return
 			}
@@ -419,7 +423,8 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			if catRetry > 0 {
 				p, isGeneric := a.classifyParseRoute(path, r.URL.RawQuery)
-				a.stats.RecordParse(admissionStatsPlatform(p, isGeneric), "RATE_LIMITED", ChannelAnonymous, time.Since(wallStart))
+				plat := admissionStatsPlatform(p, isGeneric)
+				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, catRetry)
 				return
 			}
@@ -446,7 +451,8 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if retry > 0 {
 		if kind == parser {
 			p, isGeneric := a.classifyParseRoute(path, r.URL.RawQuery)
-			a.stats.RecordParse(admissionStatsPlatform(p, isGeneric), "RATE_LIMITED", ChannelAnonymous, time.Since(wallStart))
+			plat := admissionStatsPlatform(p, isGeneric)
+			a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
 		}
 		rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 		return
@@ -498,14 +504,15 @@ func (a *admission) serveAuthenticated(
 		}
 		if parsedPlatform != "" && !key.AllowsPlatform(parsedPlatform) {
 			statsPlat := admissionStatsPlatform(parsedPlatform, isGeneric)
+			reqMeta := parseRequestMetaForRequest(r, statsPlat)
 			if retry := key.pool.chargeFastRead(a.now()); retry > 0 {
 				key.recordRateLimited()
-				a.stats.RecordParse(statsPlat, "RATE_LIMITED", ChannelOwner, time.Since(wallStart))
+				a.stats.recordParseWithMeta(statsPlat, "RATE_LIMITED", ChannelOwner, reqMeta, time.Since(wallStart))
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 				return
 			}
 			key.recordUnauthorized()
-			a.stats.RecordParse(statsPlat, OutcomeUnauthorized, ChannelOwner, time.Since(wallStart))
+			a.stats.recordParseWithMeta(statsPlat, OutcomeUnauthorized, ChannelOwner, reqMeta, time.Since(wallStart))
 			rejectUnauthorizedWithMessage(w, r, kind, "当前凭据无权访问该平台")
 			return
 		}
@@ -527,7 +534,8 @@ func (a *admission) serveAuthenticated(
 		if hasCachedProbe {
 			if retry := key.pool.chargeFastRead(a.now()); retry > 0 {
 				key.recordRateLimited()
-				a.stats.RecordParse(admissionStatsPlatform(parsedPlatform, isGeneric), "RATE_LIMITED", ChannelOwner, time.Since(wallStart))
+				plat := admissionStatsPlatform(parsedPlatform, isGeneric)
+				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelOwner, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 				return
 			}
@@ -537,7 +545,8 @@ func (a *admission) serveAuthenticated(
 		} else if a.hasCustomFreshCachedParse(path, r.URL.RawQuery) {
 			if retry := key.pool.chargeFastRead(a.now()); retry > 0 {
 				key.recordRateLimited()
-				a.stats.RecordParse(admissionStatsPlatform(parsedPlatform, isGeneric), "RATE_LIMITED", ChannelOwner, time.Since(wallStart))
+				plat := admissionStatsPlatform(parsedPlatform, isGeneric)
+				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelOwner, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 				return
 			}
@@ -561,7 +570,8 @@ func (a *admission) serveAuthenticated(
 	if retry > 0 {
 		key.recordRateLimited()
 		if kind == parser {
-			a.stats.RecordParse(admissionStatsPlatform(parsedPlatform, isGeneric), "RATE_LIMITED", ChannelOwner, time.Since(wallStart))
+			plat := admissionStatsPlatform(parsedPlatform, isGeneric)
+			a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelOwner, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
 		}
 		rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 		return

@@ -61,8 +61,35 @@ func TestLoopbackClientRejectsExternalAddresses(t *testing.T) {
 	}
 }
 
+func TestParseConfigProdCalibratedDefaultsAndOverrides(t *testing.T) {
+	cfg, err := parseConfig([]string{"-profile", "prod-calibrated", "-rps", "20", "-duration", "1s"})
+	if err != nil {
+		t.Fatalf("parseConfig prod-calibrated: %v", err)
+	}
+	if cfg.fastLatency != 600*time.Millisecond || cfg.slowLatency != 3500*time.Millisecond || cfg.shanghaiLatency != 1700*time.Millisecond {
+		t.Fatalf("prod-calibrated defaults = (fast=%s, slow=%s, sh=%s), want (600ms, 3.5s, 1.7s)",
+			cfg.fastLatency, cfg.slowLatency, cfg.shanghaiLatency)
+	}
+
+	override, err := parseConfig([]string{
+		"-profile", "prod-calibrated",
+		"-fast-latency", "50ms",
+		"-slow-latency", "100ms",
+		"-shanghai-latency", "250ms",
+		"-rps", "20",
+		"-duration", "1s",
+	})
+	if err != nil {
+		t.Fatalf("parseConfig prod-calibrated overrides: %v", err)
+	}
+	if override.fastLatency != 50*time.Millisecond || override.slowLatency != 100*time.Millisecond || override.shanghaiLatency != 250*time.Millisecond {
+		t.Fatalf("prod-calibrated overrides = (fast=%s, slow=%s, sh=%s), want (50ms, 100ms, 250ms)",
+			override.fastLatency, override.slowLatency, override.shanghaiLatency)
+	}
+}
+
 func TestLoadtestProfilesSmokeLoopbackOnly(t *testing.T) {
-	for _, profile := range []string{"baseline", "current", "pre-pr5", "post-pr5"} {
+	for _, profile := range []string{"baseline", "current", "prod-calibrated", "pre-pr5", "post-pr5"} {
 		var out bytes.Buffer
 		err := run([]string{
 			"-profile", profile,
@@ -90,8 +117,8 @@ func TestLoadtestProfilesSmokeLoopbackOnly(t *testing.T) {
 		if r.Overall.OtherErr != 0 {
 			t.Fatalf("expected zero non-429 errors for %s, got %d", profile, r.Overall.OtherErr)
 		}
-		if profile == "current" && (r.ShanghaiHits == 0 || r.ShanghaiBilibiliHits == 0) {
-			t.Fatalf("expected Shanghai PullBroker total and Bilibili hits > 0 in current smoke run, got total=%d bilibili=%d", r.ShanghaiHits, r.ShanghaiBilibiliHits)
+		if (profile == "current" || profile == "prod-calibrated") && (r.ShanghaiHits == 0 || r.ShanghaiBilibiliHits == 0) {
+			t.Fatalf("expected Shanghai PullBroker total and Bilibili hits > 0 in %s smoke run, got total=%d bilibili=%d", profile, r.ShanghaiHits, r.ShanghaiBilibiliHits)
 		}
 		if profile == "post-pr5" {
 			if r.OwnerAgent.OK == 0 || r.Anonymous.OK == 0 {

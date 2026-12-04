@@ -108,7 +108,7 @@ func parseConfig(args []string) (config, error) {
 	fs := flag.NewFlagSet("loadtest", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 
-	profile := fs.String("profile", "current", "preset profile: current (post-PR4), baseline (pre-PR4), pre-102, pre-pr5, or post-pr5")
+	profile := fs.String("profile", "current", "preset profile: current (post-PR4), prod-calibrated, baseline (pre-PR4), pre-102, pre-pr5, or post-pr5")
 	rpsRaw := fs.String("rps", "5,25,60,120", "comma-separated target req/s tiers")
 	duration := fs.Duration("duration", 120*time.Second, "duration per RPS tier")
 	fastLatency := fs.Duration("fast-latency", 500*time.Millisecond, "simulated pure-Go upstream parse latency")
@@ -131,15 +131,33 @@ func parseConfig(args []string) (config, error) {
 	if fs.NArg() != 0 {
 		return config{}, errors.New("unexpected positional arguments")
 	}
+	explicitFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		explicitFlags[f.Name] = true
+	})
 	switch *profile {
-	case "current", "baseline", "pre-102", "pre-pr5", "post-pr5":
+	case "current", "prod-calibrated", "baseline", "pre-102", "pre-pr5", "post-pr5":
 	default:
-		return config{}, errors.New("profile must be current, baseline, pre-102, pre-pr5, or post-pr5")
+		return config{}, errors.New("profile must be current, prod-calibrated, baseline, pre-102, pre-pr5, or post-pr5")
+	}
+	effFastLatency := *fastLatency
+	effSlowLatency := *slowLatency
+	effShanghaiLatency := *shanghaiLatency
+	if *profile == "prod-calibrated" {
+		if !explicitFlags["fast-latency"] {
+			effFastLatency = 600 * time.Millisecond
+		}
+		if !explicitFlags["slow-latency"] {
+			effSlowLatency = 3500 * time.Millisecond
+		}
+		if !explicitFlags["shanghai-latency"] {
+			effShanghaiLatency = 1700 * time.Millisecond
+		}
 	}
 	if *duration <= 0 || *duration > 30*time.Minute {
 		return config{}, errors.New("duration must be between 1ms and 30m")
 	}
-	if *fastLatency < 0 || *fastLatency > 30*time.Second || *slowLatency < 0 || *slowLatency > 30*time.Second || *shanghaiLatency < 0 || *shanghaiLatency > 30*time.Second {
+	if effFastLatency < 0 || effFastLatency > 30*time.Second || effSlowLatency < 0 || effSlowLatency > 30*time.Second || effShanghaiLatency < 0 || effShanghaiLatency > 30*time.Second {
 		return config{}, errors.New("simulated latencies must be between 0s and 30s")
 	}
 	if math.IsNaN(*hotRatio) || *hotRatio < 0 || *hotRatio > 1 {
@@ -198,9 +216,9 @@ func parseConfig(args []string) (config, error) {
 		profile:          *profile,
 		rpsList:          tiers,
 		duration:         *duration,
-		fastLatency:      *fastLatency,
-		slowLatency:      *slowLatency,
-		shanghaiLatency:  *shanghaiLatency,
+		fastLatency:      effFastLatency,
+		slowLatency:      effSlowLatency,
+		shanghaiLatency:  effShanghaiLatency,
 		hotRatio:         *hotRatio,
 		hotURLs:          *hotURLs,
 		clients:          *clients,
@@ -505,6 +523,24 @@ func buildPR5RequestSpec(slot int, workNum uint64) requestSpec {
 	}
 }
 
+func buildProdCalibratedRequestSpec(slot int, workNum uint64) requestSpec {
+	// Production-calibrated 20-slot mix exercising decoupled compartments:
+	//   9 slots (45%): Fast pure-Go platforms (bilibili parse+resolve, kuaishou, xiaohongshu, toutiao)
+	//   6 slots (30%): Douyin + Shanghai PullBroker channel
+	//   3 slots (15%): Social slow yt-dlp compartment (x, instagram)
+	//   2 slots (10%): YouTube slow yt-dlp compartment (decoupled from social)
+	switch slot % 20 {
+	case 14, 17:
+		return requestSpec{
+			route:  "/api/parse",
+			rawURL: fmt.Sprintf("https://www.youtube.com/watch?v=dQw4%07d", workNum%10_000_000),
+			isSlow: true,
+		}
+	default:
+		return buildRequestSpec(slot, workNum)
+	}
+}
+
 type loopbackWeiboExecutor struct {
 	fetchUpstream func(ctx context.Context, path string) error
 	body          []byte
@@ -753,6 +789,15 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 		}
 		waitOnYTDLP = true
 		limits.SlowParse.GlobalConcurrency = ytdlpConc
+	case "prod-calibrated":
+		if ytdlpConc == 0 {
+			ytdlpConc = limits.SlowParse.GlobalConcurrency
+		}
+		if shWorkers == 0 {
+			shWorkers = 6
+		}
+		waitOnYTDLP = true
+		limits.SlowParse.GlobalConcurrency = ytdlpConc
 	}
 	if cfg.ownerConcurrency > 0 {
 		limits.OwnerConcurrency = cfg.ownerConcurrency
@@ -786,6 +831,10 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 
 	adapterClient := newLoopbackClient(256, 30*time.Second)
 	ytdlpSem := make(chan struct{}, ytdlpConc)
+	youtubeSem := ytdlpSem
+	if cfg.profile == "prod-calibrated" {
+		youtubeSem = make(chan struct{}, limits.YouTubeSlowParse.GlobalConcurrency)
+	}
 
 	fetchFakeUpstream := func(ctx context.Context, path string) error {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstreamBase+path, nil)
@@ -873,24 +922,24 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 		return env, nil
 	})
 
-	slowAdapter := func(platform string) api.Adapter {
+	slowAdapter := func(platform string, sem chan struct{}) api.Adapter {
 		return api.AdapterFunc(func(ctx context.Context, source string, now int64) (unified.Object, error) {
 			if waitOnYTDLP {
 				select {
-				case ytdlpSem <- struct{}{}:
+				case sem <- struct{}{}:
 				case <-ctx.Done():
 					return unified.ContractError("UPSTREAM_TIMEOUT", "解析等待超时", true), nil
 				}
 			} else {
 				select {
-				case ytdlpSem <- struct{}{}:
+				case sem <- struct{}{}:
 				default:
 					errPayload := unified.ContractError("RATE_LIMITED", "当前解析请求较多，请稍后再试", true)
 					unified.Map(errPayload["error"])["retry_after_seconds"] = 1
 					return errPayload, nil
 				}
 			}
-			defer func() { <-ytdlpSem }()
+			defer func() { <-sem }()
 
 			if err := fetchFakeUpstream(ctx, "/upstream/slow?platform="+platform); err != nil {
 				return unified.ContractError("UPSTREAM_TIMEOUT", "解析执行超时", true), nil
@@ -915,11 +964,11 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 		"pipigx":      fastAdapter("pipigx"),
 		"zuiyou":      fastAdapter("zuiyou"),
 		"xiaohongshu": fastAdapter("xiaohongshu"),
-		"x":           slowAdapter("x"),
-		"youtube":     slowAdapter("youtube"),
-		"instagram":   slowAdapter("instagram"),
-		"facebook":    slowAdapter("facebook"),
-		"tumblr":      slowAdapter("tumblr"),
+		"x":           slowAdapter("x", ytdlpSem),
+		"youtube":     slowAdapter("youtube", youtubeSem),
+		"instagram":   slowAdapter("instagram", ytdlpSem),
+		"facebook":    slowAdapter("facebook", ytdlpSem),
+		"tumblr":      slowAdapter("tumblr", ytdlpSem),
 	}
 
 	publicMedia := func(ctx context.Context, platform string, payload unified.Object, now int64) (unified.Object, error) {
@@ -1112,6 +1161,8 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 		var spec requestSpec
 		if isPR5Mix {
 			spec = buildPR5RequestSpec(slot, workNum)
+		} else if cfg.profile == "prod-calibrated" {
+			spec = buildProdCalibratedRequestSpec(slot, workNum)
 		} else {
 			spec = buildRequestSpec(slot, workNum)
 		}
