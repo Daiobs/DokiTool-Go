@@ -68,6 +68,18 @@ def _thread_depths() -> dict[tuple[str, str], int]:
     return depths
 
 
+def _decrement_thread_lock_refcount(table_key: tuple[str, str], rlock: threading.RLock) -> None:
+    with _TABLE_GUARD:
+        entry = _LOCK_TABLE.get(table_key)
+        if entry is not None:
+            cur_lock, refcount = entry
+            if cur_lock is rlock:
+                if refcount <= 1:
+                    del _LOCK_TABLE[table_key]
+                else:
+                    _LOCK_TABLE[table_key] = (cur_lock, refcount - 1)
+
+
 def _acquire_thread_lock(table_key: tuple[str, str]) -> threading.RLock:
     with _TABLE_GUARD:
         entry = _LOCK_TABLE.get(table_key)
@@ -77,7 +89,11 @@ def _acquire_thread_lock(table_key: tuple[str, str]) -> threading.RLock:
         else:
             rlock, refcount = entry
             _LOCK_TABLE[table_key] = (rlock, refcount + 1)
-    rlock.acquire()
+    try:
+        rlock.acquire()
+    except BaseException:
+        _decrement_thread_lock_refcount(table_key, rlock)
+        raise
     return rlock
 
 
@@ -85,15 +101,7 @@ def _release_thread_lock(table_key: tuple[str, str], rlock: threading.RLock) -> 
     try:
         rlock.release()
     finally:
-        with _TABLE_GUARD:
-            entry = _LOCK_TABLE.get(table_key)
-            if entry is not None:
-                cur_lock, refcount = entry
-                if cur_lock is rlock:
-                    if refcount <= 1:
-                        del _LOCK_TABLE[table_key]
-                    else:
-                        _LOCK_TABLE[table_key] = (cur_lock, refcount - 1)
+        _decrement_thread_lock_refcount(table_key, rlock)
 
 
 def _open_and_flock_verified(lock_path: Path) -> tuple[int, os.stat_result]:

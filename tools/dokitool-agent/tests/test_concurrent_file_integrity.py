@@ -464,6 +464,20 @@ with acquire_path_lock(out_dir, "sigkill-recovery-key"):
             self.assertEqual((out_dir / "recovered.txt").read_text(encoding="utf-8"), "ok")
             self.assertFalse(lock_file.exists(), "orphaned .lock file should be unlinked after recovery")
 
+    def test_keyboard_interrupt_during_thread_lock_acquire_rolls_back_refcount(self) -> None:
+        import file_lock
+
+        class _InterruptingLock:
+            def acquire(self) -> None:
+                raise KeyboardInterrupt("simulated interrupt while blocked")
+
+        key = ("/tmp/test-refcount", ".dokitool.interrupt.lock")
+        self.assertNotIn(key, file_lock._LOCK_TABLE)
+        with mock.patch.object(file_lock.threading, "RLock", return_value=_InterruptingLock()):
+            with self.assertRaises(KeyboardInterrupt):
+                file_lock._acquire_thread_lock(key)
+        self.assertNotIn(key, file_lock._LOCK_TABLE)
+
 
 if __name__ == "__main__":
     unittest.main()
