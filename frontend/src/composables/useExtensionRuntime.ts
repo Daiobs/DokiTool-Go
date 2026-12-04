@@ -144,22 +144,25 @@ export function useExtensionRuntime(
 
     probeInFlight = (async () => {
       try {
-        let state: ExtensionBridgeState;
         if (options.pingImpl) {
-          state = await options.pingImpl();
-        } else {
-          const bridge = await import("../services/extensionBridge");
-          if (!disposed && !unsubscribeBridgeState) {
-            unsubscribeBridgeState = bridge.subscribeExtensionBridgeState(
-              (observed) => {
-                if (!disposed && !probeInFlight) applyState(observed);
-              },
-            );
-          }
-          state = await bridge.pingInstalledExtension();
+          const state = await options.pingImpl();
+          if (disposed) return extensionState.value;
+          return applyState(state);
         }
+        const bridge = await import("../services/extensionBridge");
+        if (!disposed && !unsubscribeBridgeState) {
+          unsubscribeBridgeState = bridge.subscribeExtensionBridgeState(
+            (observed) => {
+              if (!disposed) applyState(observed);
+            },
+          );
+        }
+        await bridge.pingInstalledExtension();
         if (disposed) return extensionState.value;
-        return applyState(state);
+        // Reconcile against the sequence-ordered authoritative bridge snapshot
+        // so an out-of-order earlier ping can never overwrite a newer disconnect,
+        // reconnect, or extension upgrade notification.
+        return applyState(bridge.getLatestExtensionBridgeState());
       } catch {
         if (disposed) return extensionState.value;
         return applyState(createEmptyExtensionRuntimeState());

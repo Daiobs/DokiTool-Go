@@ -130,7 +130,13 @@ export interface OffscreenHlsOptions {
   preferredHeight?: number;
   /** Optional explicit target bitrate hint from the chosen SidePanel variant metadata. */
   preferredBitrate?: number;
-  /** Optional explicit representation IDs for deterministic re-selection on refresh. */
+  /**
+   * Optional best-effort representation ID hints from upstream Unified v1
+   * `delivery.selection`. Because RFC 8216 `#EXT-X-STREAM-INF` has no standard
+   * track ID attribute and Mediabunny assigns sequential numeric track IDs,
+   * unmatched IDs gracefully fall back to `preferredHeight`/`preferredBitrate`
+   * and audio disposition/bitrate selection rather than failing closed.
+   */
   videoRepresentationId?: string;
   audioRepresentationId?: string;
 }
@@ -639,15 +645,21 @@ export type WebExtEnqueuePayload =
       mimeType?: string;
     };
 
-// Compile-time bidirectional exhaustiveness lock:
-// `WebExtEnqueuePayload["kind"]` and `BridgedWebEnqueueKind` MUST stay identical.
-type AssertExactEqual<A, B> =
+// Compile-time bidirectional exhaustiveness locks:
+// - `WebExtEnqueuePayload["kind"]` and `BridgedWebEnqueueKind` MUST stay identical.
+// - `WebBridgeCapability` and `KnownExtensionCapability` MUST stay identical.
+// NOTE: `IsExactEqual` yields `false` (never `never`, which satisfies every constraint)
+// and `AssertTrue<T extends true>` triggers a real TS2344 compile failure on mismatch.
+type IsExactEqual<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
     ? true
-    : never;
-export type _WebBridgeKindExhaustivenessCheck = AssertExactEqual<
-  WebExtEnqueuePayload["kind"],
-  BridgedWebEnqueueKind
+    : false;
+type AssertTrue<T extends true> = T;
+export type _WebBridgeKindExhaustivenessCheck = AssertTrue<
+  IsExactEqual<WebExtEnqueuePayload["kind"], BridgedWebEnqueueKind>
+>;
+export type _WebBridgeCapabilityExhaustivenessCheck = AssertTrue<
+  IsExactEqual<WebBridgeCapability, KnownExtensionCapability>
 >;
 
 export type WebToExtensionRequest =

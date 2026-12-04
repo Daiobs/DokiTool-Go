@@ -318,11 +318,475 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
     downloadFile,
   } = deps;
 
+  const POLL_RETRY_BACKOFF_MS = [300, 450, 600, 800] as const;
+  const DEFINITIVE_MISSING_POLL_CODES = new Set<string>([
+    "TASK_NOT_FOUND",
+    "FORBIDDEN_ORIGIN",
+  ]);
+
+  interface UnconfirmedExtTaskRecord {
+    extTaskId: string;
+    filename: string;
+    payload: WebExtEnqueuePayload;
+    startedAt: number;
+    snapshot?: ItemSnapshot;
+    autoRefreshUsed?: boolean;
+    enqueueOptions?: BridgeEnqueueItemOptions;
+  }
+
+  const unconfirmedExtTasks = new Map<number, UnconfirmedExtTaskRecord>();
+  const reconcilingTaskIds = new Set<number>();
+  let bridgeReconnectSubscribed = false;
+
   async function pingExtensionForDownload(
     bridge: typeof import("../../services/extensionBridge"),
   ): Promise<ExtensionBridgeState> {
     return bridge.pingInstalledExtension({
       cacheTtlMs: bridge.EXTENSION_BRIDGE_PING_CACHE_TTL_MS,
+    });
+  }
+
+  function applyCompletedExtensionStatus(
+    id: number,
+    activeExtTaskId: string,
+    fallbackFilename: string,
+    startedAt: number,
+    st: {
+      filename?: string;
+      canOpenFolder?: boolean;
+      filenameWarning?: string;
+      loadedBytes?: number;
+      totalBytes?: number;
+    },
+  ): void {
+    const elapsed = Math.max(0.001, (Date.now() - startedAt) / 1000);
+    const displayName = st.filename || fallbackFilename;
+    const finalBytes = st.loadedBytes || st.totalBytes || 0;
+    videoStore.updateDownload(id, {
+      filename: displayName,
+      extTaskId: activeExtTaskId,
+      extPhase: "completed",
+      extErrorCode: undefined,
+      canOpenFolder: st.canOpenFolder === true,
+      status: "completed",
+      statusText: t("status_ext_completed"),
+      statusMessage: createLocalizedMessage("status_ext_completed"),
+      ...(st.filenameWarning ? { filenameWarning: st.filenameWarning } : {}),
+      percent: 100,
+      loaded: finalBytes,
+      total: st.totalBytes || st.loadedBytes || 0,
+      totalIsExact: true,
+      transferred: finalBytes,
+      speed: 0,
+      elapsed,
+      averageSpeed: finalBytes > 0 ? finalBytes / elapsed : 0,
+      abortController: null,
+    });
+    showToast(t("toast_ext_saved", { filename: displayName }));
+  }
+
+  function applyRunningExtensionStatus(
+    id: number,
+    activeExtTaskId: string,
+    fallbackFilename: string,
+    payload: WebExtEnqueuePayload,
+    startedAt: number,
+    st: {
+      filename?: string;
+      phase: WebExtTaskPhase;
+      statusText?: string;
+      progress?: number;
+      loadedBytes?: number;
+      totalBytes?: number;
+      totalIsExact?: boolean;
+      speedBytesPerSec?: number;
+    },
+  ): void {
+    const elapsed = Math.max(0.001, (Date.now() - startedAt) / 1000);
+    const displayName = st.filename || fallbackFilename;
+    const effectiveTotal = st.totalBytes || payload.sizeBytes || 0;
+    // Fail closed when talking to older extensions (e.g. v0.1.2) that omit
+    // `totalIsExact` in WEB_EXT_GET_TASK_STATUS so Web ETA never treats an
+    // unverified metadata total as confirmed exact.
+    const effectiveTotalIsExact =
+      typeof st.totalIsExact === "boolean" ? st.totalIsExact : false;
+    videoStore.updateDownload(id, {
+      filename: displayName,
+      extTaskId: activeExtTaskId,
+      extErrorCode: undefined,
+      error: null,
+      errorMessage: null,
+      status: st.phase === "queued" ? "queued" : "downloading",
+      extPhase: st.phase,
+      statusText:
+        st.statusText || extensionPhaseStatusText(st.phase, getLocale()),
+      statusMessage: st.statusText
+        ? null
+        : createLocalizedMessage(extensionPhaseMessageKey(st.phase)),
+      percent: Math.max(0, Math.min(99, Math.round(st.progress || 0))),
+      loaded: st.loadedBytes || 0,
+      total: effectiveTotal,
+      totalIsExact: effectiveTotalIsExact,
+      transferred: st.loadedBytes || 0,
+      speed: st.speedBytesPerSec || 0,
+      elapsed,
+      averageSpeed: (st.loadedBytes || 0) > 0 ? (st.loadedBytes || 0) / elapsed : 0,
+    });
+  }
+
+  function startExtensionStatusPolling(params: {
+    bridge: typeof import("../../services/extensionBridge");
+    id: number;
+    controller: AbortController;
+    activeExtTaskId: string;
+    activeCancelListener: () => void;
+    filename: string;
+    payload: WebExtEnqueuePayload;
+    startedAt: number;
+    snapshot?: ItemSnapshot;
+    autoRefreshUsed?: boolean;
+    enqueueOptions?: BridgeEnqueueItemOptions;
+  }): void {
+    const {
+      bridge,
+      id,
+      controller,
+      activeExtTaskId,
+      activeCancelListener,
+      filename,
+      payload,
+      startedAt,
+      snapshot,
+      autoRefreshUsed,
+      enqueueOptions,
+    } = params;
+
+    void (async () => {
+      let consecutiveErrors = 0;
+      let pollAttempt = 0;
+      try {
+        while (!controller.signal.aborted && ownsTask(id, controller)) {
+          const delayMs =
+            consecutiveErrors > 0
+              ? POLL_RETRY_BACKOFF_MS[
+                  Math.min(consecutiveErrors - 1, POLL_RETRY_BACKOFF_MS.length - 1)
+                ]
+              : pollAttempt === 0
+                ? 40
+                : 300;
+          await abortableDelay(delayMs, controller.signal);
+          pollAttempt++;
+          if (!ownsTask(id, controller)) return;
+
+          const statusResp =
+            await bridge.getExtensionTaskStatus(activeExtTaskId);
+          if (!ownsTask(id, controller)) return;
+          checkAbort(controller.signal);
+
+          if (!statusResp.ok) {
+            const definitiveMissing =
+              typeof statusResp.code === "string" &&
+              DEFINITIVE_MISSING_POLL_CODES.has(statusResp.code);
+            consecutiveErrors++;
+            if (definitiveMissing || consecutiveErrors >= 5) {
+              if (definitiveMissing) {
+                unconfirmedExtTasks.delete(id);
+              } else {
+                // Keep track of the unconfirmed extension task so reconnect or
+                // retry can reattach/adopt its result instead of creating duplicates.
+                unconfirmedExtTasks.set(id, {
+                  extTaskId: activeExtTaskId,
+                  filename,
+                  payload,
+                  startedAt,
+                  snapshot,
+                  autoRefreshUsed,
+                  enqueueOptions,
+                });
+              }
+              const rawPollErr = statusResp.error || "";
+              const errMsg = rawPollErr
+                ? localizeDownloadError(
+                    rawPollErr,
+                    undefined,
+                    getLocale(),
+                    statusResp.code,
+                  )
+                : t("err_ext_comm_lost");
+              videoStore.updateDownload(id, {
+                extTaskId: definitiveMissing ? undefined : activeExtTaskId,
+                status: "failed",
+                statusText: t("status_ext_failed"),
+                statusMessage: createLocalizedMessage("status_ext_failed"),
+                extPhase: "failed",
+                extErrorCode: statusResp.code,
+                error: errMsg,
+                errorMessage: rawPollErr
+                  ? null
+                  : createLocalizedMessage("err_ext_comm_lost"),
+                speed: 0,
+                abortController: null,
+              });
+              showToast(errMsg, "error", 5000);
+              return;
+            }
+            continue;
+          }
+
+          consecutiveErrors = 0;
+          unconfirmedExtTasks.delete(id);
+          const st = statusResp.data;
+          const elapsed = Math.max(0.001, (Date.now() - startedAt) / 1000);
+          const displayName = st.filename || filename;
+
+          if (st.status === "completed") {
+            applyCompletedExtensionStatus(
+              id,
+              activeExtTaskId,
+              filename,
+              startedAt,
+              st,
+            );
+            return;
+          }
+
+          if (st.status === "failed") {
+            if (
+              st.errorCode === "MEDIA_URL_EXPIRED" &&
+              snapshot &&
+              refreshable(snapshot) &&
+              !autoRefreshUsed
+            ) {
+              videoStore.updateDownload(id, {
+                filename: displayName,
+                status: "preparing",
+                statusText: t("status_expired_auto_refresh"),
+                statusMessage: createLocalizedMessage(
+                  "status_expired_auto_refresh",
+                ),
+                extPhase: "queued",
+                extErrorCode: st.errorCode,
+                error: null,
+                errorMessage: null,
+                speed: 0,
+                elapsed,
+                refreshAvailable: true,
+              });
+              void enqueueItem(snapshot, id, true, {
+                ...(enqueueOptions || {}),
+                autoRefreshUsed: true,
+              });
+              return;
+            }
+            const rawExtErr = st.error || "";
+            const errMsg = rawExtErr
+              ? localizeDownloadError(
+                  rawExtErr,
+                  undefined,
+                  getLocale(),
+                  st.errorCode,
+                )
+              : t("err_ext_download_failed");
+            videoStore.updateDownload(id, {
+              filename: displayName,
+              canOpenFolder: false,
+              status: "failed",
+              statusText: t("status_ext_failed"),
+              statusMessage: createLocalizedMessage("status_ext_failed"),
+              extPhase: "failed",
+              extErrorCode: st.errorCode,
+              error: errMsg,
+              errorMessage: rawExtErr
+                ? null
+                : createLocalizedMessage("err_ext_download_failed"),
+              speed: 0,
+              elapsed,
+              abortController: null,
+              refreshAvailable: snapshot
+                ? refreshable(snapshot)
+                : Boolean(taskFor(id)?.refreshAvailable),
+            });
+            showToast(errMsg, "error", 5000);
+            return;
+          }
+
+          if (st.status === "cancelled") {
+            videoStore.updateDownload(id, {
+              filename: displayName,
+              canOpenFolder: false,
+              status: "cancelled",
+              statusText: t("status_cancelled"),
+              statusMessage: createLocalizedMessage("status_cancelled"),
+              extPhase: "cancelled",
+              error: null,
+              errorMessage: null,
+              speed: 0,
+              elapsed,
+              abortController: null,
+            });
+            return;
+          }
+
+          applyRunningExtensionStatus(
+            id,
+            activeExtTaskId,
+            filename,
+            payload,
+            startedAt,
+            st,
+          );
+        }
+      } catch (error) {
+        finalizeBridgeTaskError(id, controller, error);
+      } finally {
+        controller.signal.removeEventListener("abort", activeCancelListener);
+      }
+    })();
+  }
+
+  async function reconcileUnconfirmedExtTasks(
+    bridge: typeof import("../../services/extensionBridge"),
+  ): Promise<void> {
+    for (const [id, rec] of [...unconfirmedExtTasks.entries()]) {
+      if (reconcilingTaskIds.has(id)) continue;
+      const current = taskFor(id);
+      if (!current || current.extTaskId !== rec.extTaskId) {
+        unconfirmedExtTasks.delete(id);
+        continue;
+      }
+      if (current.status !== "failed" || current.abortController !== null) {
+        continue;
+      }
+      reconcilingTaskIds.add(id);
+      try {
+        const statusResp = await bridge.getExtensionTaskStatus(rec.extTaskId);
+        const latest = taskFor(id);
+        if (
+          !latest ||
+          latest.status !== "failed" ||
+          latest.extTaskId !== rec.extTaskId ||
+          latest.abortController !== null
+        ) {
+          continue;
+        }
+        if (!statusResp.ok) {
+          if (
+            typeof statusResp.code === "string" &&
+            DEFINITIVE_MISSING_POLL_CODES.has(statusResp.code)
+          ) {
+            unconfirmedExtTasks.delete(id);
+          }
+          continue;
+        }
+        unconfirmedExtTasks.delete(id);
+        const st = statusResp.data;
+        const elapsed = Math.max(0.001, (Date.now() - rec.startedAt) / 1000);
+        const displayName = st.filename || rec.filename;
+        if (st.status === "completed") {
+          applyCompletedExtensionStatus(
+            id,
+            rec.extTaskId,
+            rec.filename,
+            rec.startedAt,
+            st,
+          );
+          continue;
+        }
+        if (st.status === "cancelled") {
+          videoStore.updateDownload(id, {
+            filename: displayName,
+            canOpenFolder: false,
+            status: "cancelled",
+            statusText: t("status_cancelled"),
+            statusMessage: createLocalizedMessage("status_cancelled"),
+            extPhase: "cancelled",
+            error: null,
+            errorMessage: null,
+            speed: 0,
+            elapsed,
+            abortController: null,
+          });
+          continue;
+        }
+        if (st.status === "failed") {
+          const rawExtErr = st.error || "";
+          const errMsg = rawExtErr
+            ? localizeDownloadError(
+                rawExtErr,
+                undefined,
+                getLocale(),
+                st.errorCode,
+              )
+            : t("err_ext_download_failed");
+          videoStore.updateDownload(id, {
+            filename: displayName,
+            canOpenFolder: false,
+            status: "failed",
+            statusText: t("status_ext_failed"),
+            statusMessage: createLocalizedMessage("status_ext_failed"),
+            extPhase: "failed",
+            extErrorCode: st.errorCode,
+            error: errMsg,
+            errorMessage: rawExtErr
+              ? null
+              : createLocalizedMessage("err_ext_download_failed"),
+            speed: 0,
+            elapsed,
+            abortController: null,
+          });
+          continue;
+        }
+        // Task is still actively running in the extension: reattach polling and
+        // restore cancel control so the task is neither orphaned nor duplicated.
+        const controller = new AbortController();
+        const activeCancelListener = () => {
+          unconfirmedExtTasks.delete(id);
+          void bridge.cancelExtensionTask(rec.extTaskId).catch(() => {});
+        };
+        controller.signal.addEventListener("abort", activeCancelListener, {
+          once: true,
+        });
+        videoStore.updateDownload(id, {
+          abortController: controller,
+        });
+        applyRunningExtensionStatus(
+          id,
+          rec.extTaskId,
+          rec.filename,
+          rec.payload,
+          rec.startedAt,
+          st,
+        );
+        startExtensionStatusPolling({
+          bridge,
+          id,
+          controller,
+          activeExtTaskId: rec.extTaskId,
+          activeCancelListener,
+          filename: rec.filename,
+          payload: rec.payload,
+          startedAt: rec.startedAt,
+          snapshot: rec.snapshot,
+          autoRefreshUsed: rec.autoRefreshUsed,
+          enqueueOptions: rec.enqueueOptions,
+        });
+      } catch {
+        // Leave unconfirmed record for subsequent reconnect or explicit retry.
+      } finally {
+        reconcilingTaskIds.delete(id);
+      }
+    }
+  }
+
+  function ensureBridgeReconnectSubscription(
+    bridge: typeof import("../../services/extensionBridge"),
+  ): void {
+    if (bridgeReconnectSubscribed) return;
+    bridgeReconnectSubscribed = true;
+    bridge.subscribeExtensionBridgeState((state) => {
+      if (state.connected && unconfirmedExtTasks.size > 0) {
+        void reconcileUnconfirmedExtTasks(bridge);
+      }
     });
   }
 
@@ -407,6 +871,8 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
       return Promise.resolve(false);
     }
 
+    const prevUnconfirmed =
+      retryId !== undefined ? unconfirmedExtTasks.get(retryId) : undefined;
     const id =
       retryId ??
       videoStore.addDownload({
@@ -430,7 +896,7 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
       savePath: "extension",
       savePathKey,
       savePathLabel,
-      extTaskId: undefined,
+      extTaskId: prevUnconfirmed?.extTaskId,
       extPhase: "queued",
       extErrorCode: undefined,
       canOpenFolder: false,
@@ -480,8 +946,18 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
       let cancelListener: (() => void) | null = null;
       try {
         const bridge = await loadExtensionBridge();
+        ensureBridgeReconnectSubscription(bridge);
         checkAbort(controller.signal);
         if (!ownsTask(id, controller)) return false;
+
+        const cancelPrevUnconfirmedOnFallback = () => {
+          if (prevUnconfirmed) {
+            unconfirmedExtTasks.delete(id);
+            void bridge
+              .cancelExtensionTask(prevUnconfirmed.extTaskId)
+              .catch(() => {});
+          }
+        };
 
         if (params.verifyRequiredCapability) {
           const requiredCap = WEB_ENQUEUE_KIND_TO_CAPABILITY[payload.kind];
@@ -490,6 +966,7 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
           if (!ownsTask(id, controller)) return false;
           if (!extState.connected) {
             if (params.onBridgeUnavailable) {
+              cancelPrevUnconfirmedOnFallback();
               return await params.onBridgeUnavailable();
             }
             const toastKey =
@@ -521,10 +998,124 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
             )
           ) {
             if (params.onBridgeUnavailable) {
+              cancelPrevUnconfirmedOnFallback();
               return await params.onBridgeUnavailable();
             }
             markExtensionUpgradeRequired(id, "UNSUPPORTED_CAPABILITY");
             return false;
+          }
+        }
+
+        // Before enqueuing a retry for a task whose previous status polling lost
+        // contact, probe or cancel the prior extension task to prevent orphaned
+        // background downloads and duplicate files.
+        if (prevUnconfirmed) {
+          if (params.autoRefreshUsed) {
+            unconfirmedExtTasks.delete(id);
+            await bridge
+              .cancelExtensionTask(prevUnconfirmed.extTaskId)
+              .catch(() => {});
+            checkAbort(controller.signal);
+            if (!ownsTask(id, controller)) return false;
+          } else {
+            const prevStatus = await bridge.getExtensionTaskStatus(
+              prevUnconfirmed.extTaskId,
+            );
+            checkAbort(controller.signal);
+            if (!ownsTask(id, controller)) return false;
+            if (prevStatus.ok) {
+              const st = prevStatus.data;
+              unconfirmedExtTasks.delete(id);
+              if (st.status === "completed") {
+                applyCompletedExtensionStatus(
+                  id,
+                  prevUnconfirmed.extTaskId,
+                  filename,
+                  prevUnconfirmed.startedAt,
+                  st,
+                );
+                return true;
+              }
+              if (st.status !== "failed" && st.status !== "cancelled") {
+                extTaskId = prevUnconfirmed.extTaskId;
+                cancelListener = () => {
+                  if (extTaskId) {
+                    unconfirmedExtTasks.delete(id);
+                    void bridge.cancelExtensionTask(extTaskId).catch(() => {});
+                  }
+                };
+                controller.signal.addEventListener("abort", cancelListener, {
+                  once: true,
+                });
+                applyRunningExtensionStatus(
+                  id,
+                  extTaskId,
+                  filename,
+                  payload,
+                  prevUnconfirmed.startedAt,
+                  st,
+                );
+                const activeExtTaskId = extTaskId;
+                const activeCancelListener = cancelListener;
+                cancelListener = null;
+                startExtensionStatusPolling({
+                  bridge,
+                  id,
+                  controller,
+                  activeExtTaskId,
+                  activeCancelListener,
+                  filename,
+                  payload,
+                  startedAt: prevUnconfirmed.startedAt,
+                  snapshot,
+                  autoRefreshUsed: params.autoRefreshUsed,
+                  enqueueOptions: params.enqueueOptions,
+                });
+                return true;
+              }
+            } else if (
+              typeof prevStatus.code === "string" &&
+              DEFINITIVE_MISSING_POLL_CODES.has(prevStatus.code)
+            ) {
+              unconfirmedExtTasks.delete(id);
+            } else {
+              // Extension still unreachable while probing prior task: do NOT blind-enqueue
+              // a duplicate task; preserve unconfirmed record or cleanly fall back.
+              if (
+                params.onBridgeUnavailable &&
+                (params.fallbackOnAllEnqueueErrors ||
+                  (prevStatus.code &&
+                    EXTENSION_DIRECT_FALLBACK_CODES.has(prevStatus.code)))
+              ) {
+                cancelPrevUnconfirmedOnFallback();
+                return await params.onBridgeUnavailable();
+              }
+              const rawErr = prevStatus.error || "";
+              const errMsg = rawErr
+                ? localizeDownloadError(
+                    rawErr,
+                    undefined,
+                    getLocale(),
+                    prevStatus.code,
+                  )
+                : t("err_ext_comm_lost");
+              videoStore.updateDownload(id, {
+                extTaskId: prevUnconfirmed.extTaskId,
+                status: "failed",
+                statusText: t("status_ext_failed"),
+                statusMessage: createLocalizedMessage("status_ext_failed"),
+                extPhase: "failed",
+                extErrorCode: prevStatus.code,
+                error: errMsg,
+                errorMessage: rawErr
+                  ? null
+                  : createLocalizedMessage("err_ext_comm_lost"),
+                speed: 0,
+                abortController: null,
+              });
+              showToast(errMsg, "error", 5000);
+              return false;
+            }
           }
         }
 
@@ -573,6 +1164,7 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
         }
 
         extTaskId = enq.data.taskId;
+        unconfirmedExtTasks.delete(id);
         if (controller.signal.aborted || !ownsTask(id, controller)) {
           void bridge.cancelExtensionTask(extTaskId).catch(() => {});
           checkAbort(controller.signal);
@@ -580,6 +1172,7 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
         }
         cancelListener = () => {
           if (extTaskId) {
+            unconfirmedExtTasks.delete(id);
             void bridge.cancelExtensionTask(extTaskId).catch(() => {});
           }
         };
@@ -604,204 +1197,19 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
         const activeExtTaskId = extTaskId;
         const activeCancelListener = cancelListener;
         cancelListener = null;
-        void (async () => {
-          let consecutiveErrors = 0;
-          let pollAttempt = 0;
-          try {
-            while (!controller.signal.aborted && ownsTask(id, controller)) {
-              await abortableDelay(
-                pollAttempt === 0 ? 40 : 300,
-                controller.signal,
-              );
-              pollAttempt++;
-              if (!ownsTask(id, controller)) return;
-
-              const statusResp =
-                await bridge.getExtensionTaskStatus(activeExtTaskId);
-              if (!ownsTask(id, controller)) return;
-              checkAbort(controller.signal);
-
-              if (!statusResp.ok) {
-                consecutiveErrors++;
-                if (consecutiveErrors >= 5) {
-                  const rawPollErr = statusResp.error || "";
-                  const errMsg = rawPollErr
-                    ? localizeDownloadError(
-                        rawPollErr,
-                        undefined,
-                        getLocale(),
-                        statusResp.code,
-                      )
-                    : t("err_ext_comm_lost");
-                  videoStore.updateDownload(id, {
-                    status: "failed",
-                    statusText: t("status_ext_failed"),
-                    statusMessage: createLocalizedMessage("status_ext_failed"),
-                    extPhase: "failed",
-                    extErrorCode: statusResp.code,
-                    error: errMsg,
-                    errorMessage: rawPollErr
-                      ? null
-                      : createLocalizedMessage("err_ext_comm_lost"),
-                    speed: 0,
-                    abortController: null,
-                  });
-                  showToast(errMsg, "error", 5000);
-                  return;
-                }
-                continue;
-              }
-
-              consecutiveErrors = 0;
-              const st = statusResp.data;
-              const elapsed = Math.max(0.001, (Date.now() - startedAt) / 1000);
-              const displayName = st.filename || filename;
-
-              if (st.status === "completed") {
-                videoStore.updateDownload(id, {
-                  filename: displayName,
-                  extTaskId: activeExtTaskId,
-                  extPhase: "completed",
-                  extErrorCode: undefined,
-                  canOpenFolder: st.canOpenFolder === true,
-                  status: "completed",
-                  statusText: t("status_ext_completed"),
-                  statusMessage: createLocalizedMessage("status_ext_completed"),
-                  ...(st.filenameWarning
-                    ? { filenameWarning: st.filenameWarning }
-                    : {}),
-                  percent: 100,
-                  loaded: st.loadedBytes || st.totalBytes,
-                  total: st.totalBytes || st.loadedBytes,
-                  totalIsExact: true,
-                  transferred: st.loadedBytes || st.totalBytes,
-                  speed: 0,
-                  elapsed,
-                  averageSpeed:
-                    (st.loadedBytes || st.totalBytes) > 0
-                      ? (st.loadedBytes || st.totalBytes) / elapsed
-                      : 0,
-                  abortController: null,
-                });
-                showToast(t("toast_ext_saved", { filename: displayName }));
-                return;
-              }
-
-              if (st.status === "failed") {
-                if (
-                  st.errorCode === "MEDIA_URL_EXPIRED" &&
-                  snapshot &&
-                  refreshable(snapshot) &&
-                  !params.autoRefreshUsed
-                ) {
-                  videoStore.updateDownload(id, {
-                    filename: displayName,
-                    status: "preparing",
-                    statusText: t("status_expired_auto_refresh"),
-                    statusMessage: createLocalizedMessage(
-                      "status_expired_auto_refresh",
-                    ),
-                    extPhase: "queued",
-                    extErrorCode: st.errorCode,
-                    error: null,
-                    errorMessage: null,
-                    speed: 0,
-                    elapsed,
-                    refreshAvailable: true,
-                  });
-                  void enqueueItem(snapshot, id, true, {
-                    ...(params.enqueueOptions || {}),
-                    autoRefreshUsed: true,
-                  });
-                  return;
-                }
-                const rawExtErr = st.error || "";
-                const errMsg = rawExtErr
-                  ? localizeDownloadError(
-                      rawExtErr,
-                      undefined,
-                      getLocale(),
-                      st.errorCode,
-                    )
-                  : t("err_ext_download_failed");
-                videoStore.updateDownload(id, {
-                  filename: displayName,
-                  canOpenFolder: false,
-                  status: "failed",
-                  statusText: t("status_ext_failed"),
-                  statusMessage: createLocalizedMessage("status_ext_failed"),
-                  extPhase: "failed",
-                  extErrorCode: st.errorCode,
-                  error: errMsg,
-                  errorMessage: rawExtErr
-                    ? null
-                    : createLocalizedMessage("err_ext_download_failed"),
-                  speed: 0,
-                  elapsed,
-                  abortController: null,
-                  refreshAvailable: snapshot
-                    ? refreshable(snapshot)
-                    : Boolean(taskFor(id)?.refreshAvailable),
-                });
-                showToast(errMsg, "error", 5000);
-                return;
-              }
-
-              if (st.status === "cancelled") {
-                videoStore.updateDownload(id, {
-                  filename: displayName,
-                  canOpenFolder: false,
-                  status: "cancelled",
-                  statusText: t("status_cancelled"),
-                  statusMessage: createLocalizedMessage("status_cancelled"),
-                  extPhase: "cancelled",
-                  error: null,
-                  errorMessage: null,
-                  speed: 0,
-                  elapsed,
-                  abortController: null,
-                });
-                return;
-              }
-
-              const effectiveTotal = st.totalBytes || payload.sizeBytes || 0;
-              // Fail closed when talking to older extensions (e.g. v0.1.2) that omit
-              // `totalIsExact` in WEB_EXT_GET_TASK_STATUS so Web ETA never treats an
-              // unverified metadata total as confirmed exact.
-              const effectiveTotalIsExact =
-                typeof st.totalIsExact === "boolean" ? st.totalIsExact : false;
-              videoStore.updateDownload(id, {
-                filename: displayName,
-                status: st.phase === "queued" ? "queued" : "downloading",
-                extPhase: st.phase,
-                statusText:
-                  st.statusText ||
-                  extensionPhaseStatusText(st.phase, getLocale()),
-                statusMessage: st.statusText
-                  ? null
-                  : createLocalizedMessage(extensionPhaseMessageKey(st.phase)),
-                percent: Math.max(0, Math.min(99, Math.round(st.progress || 0))),
-                loaded: st.loadedBytes || 0,
-                total: effectiveTotal,
-                totalIsExact: effectiveTotalIsExact,
-                transferred: st.loadedBytes || 0,
-                speed: st.speedBytesPerSec || 0,
-                elapsed,
-                averageSpeed:
-                  st.loadedBytes > 0 ? st.loadedBytes / elapsed : 0,
-              });
-            }
-          } catch (error) {
-            finalizeBridgeTaskError(id, controller, error);
-          } finally {
-            if (activeCancelListener) {
-              controller.signal.removeEventListener(
-                "abort",
-                activeCancelListener,
-              );
-            }
-          }
-        })();
+        startExtensionStatusPolling({
+          bridge,
+          id,
+          controller,
+          activeExtTaskId,
+          activeCancelListener,
+          filename,
+          payload,
+          startedAt,
+          snapshot,
+          autoRefreshUsed: params.autoRefreshUsed,
+          enqueueOptions: params.enqueueOptions,
+        });
         return true;
       } catch (error) {
         finalizeBridgeTaskError(id, controller, error);

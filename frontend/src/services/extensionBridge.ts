@@ -44,6 +44,16 @@ interface CachedPingEntry {
 
 let cachedPing: CachedPingEntry | null = null;
 let lastNotifiedStateKey = "";
+let nextBridgeRpcSeq = 0;
+let latestAuthoritativeSeq = 0;
+let cacheInvalidationEpoch = 0;
+let latestBridgeState: ExtensionBridgeState = {
+  connected: false,
+  version: "",
+  extensionId: "",
+  capabilities: [],
+  useSaveFilePicker: false,
+};
 const bridgeStateListeners = new Set<(state: ExtensionBridgeState) => void>();
 
 function serializeBridgeStateKey(state: ExtensionBridgeState): string {
@@ -79,6 +89,29 @@ function notifyBridgeState(state: ExtensionBridgeState): void {
   }
 }
 
+function commitAuthoritativeBridgeState(
+  rpcSeq: number,
+  nextState: ExtensionBridgeState,
+): ExtensionBridgeState {
+  if (rpcSeq < latestAuthoritativeSeq) {
+    return cloneBridgeState(latestBridgeState);
+  }
+  latestAuthoritativeSeq = rpcSeq;
+  latestBridgeState = cloneBridgeState(nextState);
+  syncWebSaveFilePickerPreference(
+    latestBridgeState.connected && latestBridgeState.useSaveFilePicker,
+  );
+  if (!latestBridgeState.connected) {
+    cachedPing = null;
+  }
+  notifyBridgeState(latestBridgeState);
+  return cloneBridgeState(latestBridgeState);
+}
+
+export function getLatestExtensionBridgeState(): ExtensionBridgeState {
+  return cloneBridgeState(latestBridgeState);
+}
+
 export function subscribeExtensionBridgeState(
   listener: (state: ExtensionBridgeState) => void,
 ): () => void {
@@ -89,6 +122,7 @@ export function subscribeExtensionBridgeState(
 }
 
 export function invalidateExtensionPingCache(): void {
+  cacheInvalidationEpoch += 1;
   cachedPing = null;
 }
 
@@ -129,6 +163,119 @@ function getChromeExternalRuntime(): ChromeExternalRuntimeLike | null {
   return runtime;
 }
 
+async function sendExternalExtensionMessageWithSeq<
+  T extends WebToExtensionRequest["type"],
+>(
+  request: Extract<WebToExtensionRequest, { type: T }>,
+  options?: {
+    timeoutMs?: number;
+    extensionId?: string;
+  },
+): Promise<{
+  response: ExtensionRpcResponse<WebToExtensionResponseMap[T]>;
+  rpcSeq: number;
+}> {
+  const rpcSeq = ++nextBridgeRpcSeq;
+  const runtime = getChromeExternalRuntime();
+  if (!runtime?.sendMessage) {
+    commitAuthoritativeBridgeState(rpcSeq, DISCONNECTED_EXTENSION_STATE);
+    return {
+      response: errRpc("未检测到 Chrome 扩展运行环境", {
+        code: "NO_CHROME_RUNTIME",
+      }),
+      rpcSeq,
+    };
+  }
+
+  const extensionId = options?.extensionId || DOKITOOL_EXTENSION_ID;
+  const timeoutMs = Math.max(
+    50,
+    options?.timeoutMs ?? EXTENSION_BRIDGE_RPC_TIMEOUT_MS,
+  );
+
+  const response = await new Promise<
+    ExtensionRpcResponse<WebToExtensionResponseMap[T]>
+  >((resolve) => {
+    let settled = false;
+    const finish = (
+      resp: ExtensionRpcResponse<WebToExtensionResponseMap[T]>,
+    ) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (!resp.ok && resp.code && PING_INVALIDATING_CODES.has(resp.code)) {
+        commitAuthoritativeBridgeState(rpcSeq, DISCONNECTED_EXTENSION_STATE);
+      }
+      resolve(resp);
+    };
+
+    const timer = setTimeout(() => {
+      finish(errRpc("连接 Chrome 扩展超时", { code: "BRIDGE_TIMEOUT" }));
+    }, timeoutMs);
+
+    const normalizeRawResponse = (raw: unknown) => {
+      if (
+        raw &&
+        typeof raw === "object" &&
+        typeof (raw as { ok?: unknown }).ok === "boolean"
+      ) {
+        finish(raw as ExtensionRpcResponse<WebToExtensionResponseMap[T]>);
+        return;
+      }
+      finish(
+        errRpc("Chrome 扩展未返回有效响应", { code: "EMPTY_RESPONSE" }),
+      );
+    };
+
+    try {
+      const maybePromise = runtime.sendMessage!(
+        extensionId,
+        request,
+        (rawResp) => {
+          const lastErr = runtime.lastError;
+          if (lastErr) {
+            finish(
+              errRpc(lastErr.message || "无法连接到 Chrome 扩展", {
+                code: "EXTENSION_UNAVAILABLE",
+              }),
+            );
+            return;
+          }
+          normalizeRawResponse(rawResp);
+        },
+      );
+      if (
+        maybePromise &&
+        typeof (maybePromise as Promise<unknown>).then === "function"
+      ) {
+        (maybePromise as Promise<unknown>).then(
+          (val) => normalizeRawResponse(val),
+          (err) =>
+            finish(
+              errRpc(
+                err instanceof Error && err.message
+                  ? err.message
+                  : "与 Chrome 扩展通信失败",
+                { code: "EXTENSION_UNAVAILABLE" },
+              ),
+            ),
+        );
+      }
+    } catch (err) {
+      finish(
+        errRpc(
+          err instanceof Error && err.message
+            ? err.message
+            : "调用 Chrome 扩展失败",
+          { code: "BRIDGE_ERROR" },
+        ),
+      );
+    }
+  });
+
+  return { response, rpcSeq };
+}
+
 export async function sendExternalExtensionMessage<
   T extends WebToExtensionRequest["type"],
 >(
@@ -138,98 +285,11 @@ export async function sendExternalExtensionMessage<
     extensionId?: string;
   },
 ): Promise<ExtensionRpcResponse<WebToExtensionResponseMap[T]>> {
-  const runtime = getChromeExternalRuntime();
-  if (!runtime?.sendMessage) {
-    return errRpc("未检测到 Chrome 扩展运行环境", { code: "NO_CHROME_RUNTIME" });
-  }
-
-  const extensionId = options?.extensionId || DOKITOOL_EXTENSION_ID;
-  const timeoutMs = Math.max(
-    50,
-    options?.timeoutMs ?? EXTENSION_BRIDGE_RPC_TIMEOUT_MS,
+  const { response } = await sendExternalExtensionMessageWithSeq(
+    request,
+    options,
   );
-
-  return new Promise<ExtensionRpcResponse<WebToExtensionResponseMap[T]>>(
-    (resolve) => {
-      let settled = false;
-      const finish = (
-        response: ExtensionRpcResponse<WebToExtensionResponseMap[T]>,
-      ) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (!response.ok && response.code && PING_INVALIDATING_CODES.has(response.code)) {
-          cachedPing = null;
-          syncWebSaveFilePickerPreference(false);
-          notifyBridgeState(DISCONNECTED_EXTENSION_STATE);
-        }
-        resolve(response);
-      };
-
-      const timer = setTimeout(() => {
-        finish(errRpc("连接 Chrome 扩展超时", { code: "BRIDGE_TIMEOUT" }));
-      }, timeoutMs);
-
-      const normalizeRawResponse = (raw: unknown) => {
-        if (
-          raw &&
-          typeof raw === "object" &&
-          typeof (raw as { ok?: unknown }).ok === "boolean"
-        ) {
-          finish(raw as ExtensionRpcResponse<WebToExtensionResponseMap[T]>);
-          return;
-        }
-        finish(
-          errRpc("Chrome 扩展未返回有效响应", { code: "EMPTY_RESPONSE" }),
-        );
-      };
-
-      try {
-        const maybePromise = runtime.sendMessage!(
-          extensionId,
-          request,
-          (response) => {
-            const lastErr = runtime.lastError;
-            if (lastErr) {
-              finish(
-                errRpc(lastErr.message || "无法连接到 Chrome 扩展", {
-                  code: "EXTENSION_UNAVAILABLE",
-                }),
-              );
-              return;
-            }
-            normalizeRawResponse(response);
-          },
-        );
-        if (
-          maybePromise &&
-          typeof (maybePromise as Promise<unknown>).then === "function"
-        ) {
-          (maybePromise as Promise<unknown>).then(
-            (val) => normalizeRawResponse(val),
-            (err) =>
-              finish(
-                errRpc(
-                  err instanceof Error && err.message
-                    ? err.message
-                    : "与 Chrome 扩展通信失败",
-                  { code: "EXTENSION_UNAVAILABLE" },
-                ),
-              ),
-          );
-        }
-      } catch (err) {
-        finish(
-          errRpc(
-            err instanceof Error && err.message
-              ? err.message
-              : "调用 Chrome 扩展失败",
-            { code: "BRIDGE_ERROR" },
-          ),
-        );
-      }
-    },
-  );
+  return response;
 }
 
 export async function pingInstalledExtension(options?: {
@@ -254,13 +314,11 @@ export async function pingInstalledExtension(options?: {
     cachedPing.extensionId === targetExtensionId &&
     now - cachedPing.cachedAt < cacheTtlMs
   ) {
-    return {
-      ...cachedPing.state,
-      capabilities: [...cachedPing.state.capabilities],
-    };
+    return cloneBridgeState(cachedPing.state);
   }
 
-  const resp = await sendExternalExtensionMessage(
+  const invalidationAtStart = cacheInvalidationEpoch;
+  const { response: resp, rpcSeq } = await sendExternalExtensionMessageWithSeq(
     { type: "WEB_EXT_PING" },
     {
       timeoutMs: options?.timeoutMs ?? EXTENSION_BRIDGE_PING_TIMEOUT_MS,
@@ -268,12 +326,14 @@ export async function pingInstalledExtension(options?: {
     },
   );
 
+  // Drop stale out-of-order ping responses if a newer ping or concurrent RPC
+  // invalidation has already committed authoritative bridge state.
+  if (rpcSeq < latestAuthoritativeSeq) {
+    return cloneBridgeState(latestBridgeState);
+  }
+
   if (!resp.ok) {
-    cachedPing = null;
-    syncWebSaveFilePickerPreference(false);
-    const disconnected = cloneBridgeState(DISCONNECTED_EXTENSION_STATE);
-    notifyBridgeState(disconnected);
-    return disconnected;
+    return commitAuthoritativeBridgeState(rpcSeq, DISCONNECTED_EXTENSION_STATE);
   }
 
   const data = resp.data as WebExtPingData | undefined;
@@ -283,7 +343,6 @@ export async function pingInstalledExtension(options?: {
       )
     : [];
   const useSaveFilePicker = data?.useSaveFilePicker === true;
-  syncWebSaveFilePickerPreference(useSaveFilePicker);
 
   const state: ExtensionBridgeState = {
     connected: true,
@@ -295,17 +354,16 @@ export async function pingInstalledExtension(options?: {
     capabilities,
     useSaveFilePicker,
   };
-  if (runtime) {
+  if (runtime && cacheInvalidationEpoch === invalidationAtStart) {
     cachedPing = {
       runtime,
       sendMessage: runtime.sendMessage,
       extensionId: targetExtensionId,
-      state: { ...state, capabilities: [...capabilities] },
+      state: cloneBridgeState(state),
       cachedAt: Date.now(),
     };
   }
-  notifyBridgeState(state);
-  return state;
+  return commitAuthoritativeBridgeState(rpcSeq, state);
 }
 
 export async function parseYouTubeViaExtension(

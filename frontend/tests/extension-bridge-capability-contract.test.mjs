@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { ref } from "vue";
 import {
   BRIDGED_WEB_ENQUEUE_KINDS,
@@ -23,6 +28,7 @@ import {
 import { createWebExternalBridge } from "../src/extension/bg/webExternalBridge.ts";
 import { PROD_API_ORIGIN } from "../src/extension/hostWhitelist.ts";
 import {
+  getLatestExtensionBridgeState,
   invalidateExtensionPingCache,
   pingInstalledExtension,
   sendExternalExtensionMessage,
@@ -138,6 +144,16 @@ function makeMinimalVideoStore(resultData) {
     updateDownload(id, patch) {
       const idx = downloads.findIndex((d) => d.id === id);
       if (idx >= 0) downloads[idx] = { ...downloads[idx], ...patch };
+    },
+    cancelDownload(id) {
+      const idx = downloads.findIndex((d) => d.id === id);
+      if (idx < 0) return;
+      downloads[idx].abortController?.abort?.();
+      downloads[idx] = {
+        ...downloads[idx],
+        status: "cancelled",
+        abortController: null,
+      };
     },
     removeDownload(id) {
       const idx = downloads.findIndex((d) => d.id === id);
@@ -638,6 +654,12 @@ test("Backward compatibility with v0.1.5 extension (lacking hls_download) vs v0.
     assert.equal(enq.payload.hls.preferredHeight, 1920);
     assert.equal(enq.payload.hls.videoRepresentationId, "v_1080");
     assert.equal(enq.payload.hls.audioRepresentationId, "a_main");
+    // Drain the decoupled 40ms completion poll before teardown so no timer leaks into later tests
+    const drainStart = Date.now();
+    while (videoStore.downloads[1]?.status !== "completed" && Date.now() - drainStart < 1500) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(videoStore.downloads[1]?.status, "completed");
   } finally {
     invalidateExtensionPingCache();
     globalThis.chrome = prevChrome;
@@ -727,5 +749,708 @@ test("extractPayloadCandidateRoutes covers all 5 bridged kinds and HLS/DRM EN lo
     const extErrEn = localizeExtensionError("", "en", code);
     assert.ok(webErrEn && !/[\u4e00-\u9fff]/.test(webErrEn), `Web EN error code ${code} leaked CJK: ${webErrEn}`);
     assert.ok(extErrEn && !/[\u4e00-\u9fff]/.test(extErrEn), `Ext EN error code ${code} missing: ${extErrEn}`);
+  }
+});
+
+test("Compile-time exhaustiveness locks truly fail tsc on missing/extra bridge kinds, matrix entries, and handler maps", () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const frontendRoot = path.resolve(testDir, "..");
+  const tscBin = path.join(frontendRoot, "node_modules", ".bin", "tsc");
+  assert.ok(fs.existsSync(tscBin), `tsc binary missing at ${tscBin}`);
+
+  const protocolPath = path.join(frontendRoot, "src", "extension", "protocol.ts");
+  const contractPath = path.join(frontendRoot, "src", "core", "extensionBridgeContract.ts");
+  const protocolSrc = fs.readFileSync(protocolPath, "utf8");
+
+  // Confirm protocol.ts uses `AssertTrue<IsExactEqual<...>>` (never silently resolving to `never`).
+  assert.match(protocolSrc, /type\s+IsExactEqual<A,\s*B>/);
+  assert.match(protocolSrc, /type\s+AssertTrue<T\s+extends\s+true>\s*=\s*T;/);
+  assert.match(
+    protocolSrc,
+    /export\s+type\s+_WebBridgeKindExhaustivenessCheck\s*=\s*AssertTrue<\s*IsExactEqual<WebExtEnqueuePayload\["kind"\],\s*BridgedWebEnqueueKind>\s*>;/,
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dokitool-bridge-tsc-neg-"));
+  const runTscSnippet = (filename, content) => {
+    const filePath = path.join(tmpDir, filename);
+    fs.writeFileSync(filePath, content, "utf8");
+    const res = spawnSync(
+      tscBin,
+      [
+        "--noEmit",
+        "--strict",
+        "--skipLibCheck",
+        "--target",
+        "ES2022",
+        "--module",
+        "ESNext",
+        "--moduleResolution",
+        "bundler",
+        filePath,
+      ],
+      { cwd: frontendRoot, encoding: "utf8" },
+    );
+    return {
+      status: res.status,
+      output: `${res.stdout || ""}\n${res.stderr || ""}`.trim(),
+    };
+  };
+
+  const relProtocol = path.relative(tmpDir, protocolPath).replace(/\\/g, "/").replace(/\.ts$/, "");
+  const relContract = path.relative(tmpDir, contractPath).replace(/\\/g, "/").replace(/\.ts$/, "");
+
+  try {
+    // 1) Positive baseline: real exported types satisfy exact equality lock
+    const positive = runTscSnippet(
+      "positive.ts",
+      `import type { WebExtEnqueuePayload, WebBridgeCapability } from "${relProtocol}";
+import type { BridgedWebEnqueueKind, KnownExtensionCapability } from "${relContract}";
+type IsExactEqual<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+type AssertTrue<T extends true> = T;
+export type _OkKinds = AssertTrue<IsExactEqual<WebExtEnqueuePayload["kind"], BridgedWebEnqueueKind>>;
+export type _OkCaps = AssertTrue<IsExactEqual<WebBridgeCapability, KnownExtensionCapability>>;
+`,
+    );
+    assert.equal(positive.status, 0, `positive baseline must compile cleanly:\n${positive.output}`);
+
+    // 2) Negative: missing bridged kind in payload union MUST fail with TS2344
+    const missingKind = runTscSnippet(
+      "missing_kind.ts",
+      `import type { WebExtEnqueuePayload } from "${relProtocol}";
+import type { BridgedWebEnqueueKind } from "${relContract}";
+type IsExactEqual<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+type AssertTrue<T extends true> = T;
+type BrokenPayloadKind = Exclude<WebExtEnqueuePayload["kind"], "hls_download">;
+export type _MustFail = AssertTrue<IsExactEqual<BrokenPayloadKind, BridgedWebEnqueueKind>>;
+`,
+    );
+    assert.notEqual(missingKind.status, 0, "missing bridged kind must fail tsc");
+    assert.match(missingKind.output, /TS2344/);
+
+    // 3) Negative: extra unregistered kind in payload union MUST fail with TS2344
+    const extraKind = runTscSnippet(
+      "extra_kind.ts",
+      `import type { WebExtEnqueuePayload } from "${relProtocol}";
+import type { BridgedWebEnqueueKind } from "${relContract}";
+type IsExactEqual<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+type AssertTrue<T extends true> = T;
+type BrokenPayloadKind = WebExtEnqueuePayload["kind"] | "unregistered_ghost";
+export type _MustFail = AssertTrue<IsExactEqual<BrokenPayloadKind, BridgedWebEnqueueKind>>;
+`,
+    );
+    assert.notEqual(extraKind.status, 0, "extra unregistered kind must fail tsc");
+    assert.match(extraKind.output, /TS2344/);
+
+    // 4) Negative: OFFSCREEN_KIND_BRIDGE_MATRIX omitting a new OffscreenDownloadKind MUST fail tsc
+    const missingMatrix = runTscSnippet(
+      "missing_matrix.ts",
+      `import { OFFSCREEN_KIND_BRIDGE_MATRIX, type OffscreenBridgePolicy, type OffscreenDownloadKind } from "${relContract}";
+type ExtendedKind = OffscreenDownloadKind | "future_engine";
+export const brokenMatrix = {
+  ...OFFSCREEN_KIND_BRIDGE_MATRIX,
+} satisfies Readonly<Record<ExtendedKind, OffscreenBridgePolicy>>;
+`,
+    );
+    assert.notEqual(missingMatrix.status, 0, "matrix missing new OffscreenDownloadKind must fail tsc");
+    assert.match(missingMatrix.output, /TS1360|TS2741/);
+
+    // 5) Negative: handler map omitting a BridgedWebEnqueueKind MUST fail tsc
+    const missingHandler = runTscSnippet(
+      "missing_handler.ts",
+      `import type { BridgedWebEnqueueKind } from "${relContract}";
+type HandlerMap = Readonly<Record<BridgedWebEnqueueKind, () => void>>;
+export const brokenHandlers: HandlerMap = {
+  dash_mux: () => {},
+  youtube_mux: () => {},
+  youtube_direct: () => {},
+  direct_download: () => {},
+};
+`,
+    );
+    assert.notEqual(missingHandler.status, 0, "handler map missing hls_download must fail tsc");
+    assert.match(missingHandler.output, /TS2741/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Handshake causal ordering prevents stale in-flight pings from resurrecting capabilities across disconnect, upgrade, and slow RPC races", async () => {
+  const prevChrome = globalThis.chrome;
+  const pendingCalls = [];
+  try {
+    invalidateExtensionPingCache();
+    globalThis.chrome = {
+      runtime: {
+        sendMessage(_extId, msg, cb) {
+          pendingCalls.push({ msg, cb });
+        },
+      },
+    };
+
+    const rt = useExtensionRuntime();
+    try {
+      // Case A: probe#1 in flight -> concurrent RPC fails (disconnect) -> probe#1 resolves late with old connected state.
+      // useExtensionRuntime MUST immediately observe the disconnect during probeInFlight and NEVER resurrect old capabilities!
+      const probe1Promise = rt.probeExtension();
+      const waitStart = Date.now();
+      while (pendingCalls.length < 1 && Date.now() - waitStart < 1000) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.equal(pendingCalls.length, 1);
+      assert.equal(pendingCalls[0].msg.type, "WEB_EXT_PING");
+
+      const rpcPromise = sendExternalExtensionMessage({
+        type: "WEB_EXT_GET_TASK_STATUS",
+        taskId: "t-race",
+      });
+      assert.equal(pendingCalls.length, 2);
+      assert.equal(pendingCalls[1].msg.type, "WEB_EXT_GET_TASK_STATUS");
+
+      // Concurrent newer RPC fails with EXTENSION_UNAVAILABLE while probe#1 is still in flight
+      globalThis.chrome.runtime.lastError = { message: "Receiving end does not exist." };
+      pendingCalls[1].cb(undefined);
+      delete globalThis.chrome.runtime.lastError;
+      const rpcRes = await rpcPromise;
+      assert.equal(rpcRes.ok, false);
+      assert.equal(rt.extensionState.value.connected, false);
+      assert.deepEqual(rt.extensionState.value.capabilities, []);
+
+      // Now stale probe#1 returns an earlier connected snapshot -> MUST be ignored!
+      pendingCalls[0].cb({
+        ok: true,
+        data: {
+          version: "0.1.5",
+          extensionId: DOKITOOL_EXTENSION_ID,
+          capabilities: ["dash_mux", "direct_download"],
+        },
+      });
+      const probe1Result = await probe1Promise;
+      assert.equal(probe1Result.connected, false);
+      assert.deepEqual(probe1Result.capabilities, []);
+      assert.equal(rt.extensionState.value.connected, false);
+      assert.equal(getLatestExtensionBridgeState().connected, false);
+
+      // Case B: Out-of-order upgrade race: ping#A (v0.1.5 old) sent before ping#B (v0.1.6 upgraded),
+      // ping#B completes first -> ping#A completes second -> v0.1.6 capabilities MUST remain active!
+      pendingCalls.length = 0;
+      const pingOldPromise = pingInstalledExtension({ force: true });
+      const pingUpgradedPromise = pingInstalledExtension({ force: true });
+      assert.equal(pendingCalls.length, 2);
+
+      pendingCalls[1].cb({
+        ok: true,
+        data: {
+          version: "0.1.6",
+          extensionId: DOKITOOL_EXTENSION_ID,
+          capabilities: [...KNOWN_EXTENSION_CAPABILITIES],
+        },
+      });
+      await pingUpgradedPromise;
+      assert.equal(rt.extensionState.value.connected, true);
+      assert.equal(rt.extensionState.value.version, "0.1.6");
+      assert.equal(rt.extensionState.value.capabilities.includes("hls_download"), true);
+
+      // Stale ping#A arrives late with v0.1.5 without hls_download -> MUST NOT downgrade!
+      pendingCalls[0].cb({
+        ok: true,
+        data: {
+          version: "0.1.5",
+          extensionId: DOKITOOL_EXTENSION_ID,
+          capabilities: ["dash_mux", "direct_download"],
+        },
+      });
+      const staleRes = await pingOldPromise;
+      assert.equal(staleRes.version, "0.1.6");
+      assert.equal(staleRes.capabilities.includes("hls_download"), true);
+      assert.equal(rt.extensionState.value.version, "0.1.6");
+      assert.equal(rt.extensionState.value.capabilities.includes("hls_download"), true);
+
+      // Case C: Earlier slow ping fails AFTER a newer reconnect ping succeeded -> MUST NOT disconnect!
+      pendingCalls.length = 0;
+      const slowFailPing = pingInstalledExtension({ force: true });
+      const fastReconnectPing = pingInstalledExtension({ force: true });
+      pendingCalls[1].cb({
+        ok: true,
+        data: {
+          version: "0.1.6",
+          extensionId: DOKITOOL_EXTENSION_ID,
+          capabilities: [...KNOWN_EXTENSION_CAPABILITIES],
+        },
+      });
+      await fastReconnectPing;
+      globalThis.chrome.runtime.lastError = { message: "Stale timeout" };
+      pendingCalls[0].cb(undefined);
+      delete globalThis.chrome.runtime.lastError;
+      const slowFailRes = await slowFailPing;
+      assert.equal(slowFailRes.connected, true);
+      assert.equal(rt.extensionState.value.connected, true);
+
+      // Case D: Earlier business RPC times out AFTER a newer reconnect ping succeeded -> MUST NOT disconnect!
+      pendingCalls.length = 0;
+      const staleRpc = sendExternalExtensionMessage({
+        type: "WEB_EXT_GET_TASK_STATUS",
+        taskId: "t-old",
+      });
+      const freshPing = pingInstalledExtension({ force: true });
+      pendingCalls[1].cb({
+        ok: true,
+        data: {
+          version: "0.1.6",
+          extensionId: DOKITOOL_EXTENSION_ID,
+          capabilities: [...KNOWN_EXTENSION_CAPABILITIES],
+        },
+      });
+      await freshPing;
+      globalThis.chrome.runtime.lastError = { message: "Old RPC failed" };
+      pendingCalls[0].cb(undefined);
+      delete globalThis.chrome.runtime.lastError;
+      await staleRpc;
+      assert.equal(rt.extensionState.value.connected, true);
+      assert.equal(getLatestExtensionBridgeState().connected, true);
+    } finally {
+      rt.dispose();
+    }
+  } finally {
+    invalidateExtensionPingCache();
+    globalThis.chrome = prevChrome;
+  }
+});
+
+test("Status polling loss prevents orphaned/duplicate extension tasks across retry, reconnect, cancel, completed-adopt, refresh-retry, and TASK_NOT_FOUND", async () => {
+  const prevChrome = globalThis.chrome;
+  const prevFetch = globalThis.fetch;
+  const waitUntil = async (pred, timeoutMs = 5000) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (pred()) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error("Timed out waiting for condition");
+  };
+
+  const sampleMedia = {
+    schema_version: "1.0",
+    platform: "pinterest",
+    content_id: "pin-999",
+    title: "Poll Recovery Test",
+    source_url: "https://www.pinterest.com/pin/999/",
+    refresh_url: "/api/parse?url=https%3A%2F%2Fwww.pinterest.com%2Fpin%2F999%2F",
+    default_item_id: "item-1",
+    items: [
+      {
+        id: "item-1",
+        state: "ready",
+        type: "video",
+        default: { variant_id: "v-hls" },
+        variants: [
+          {
+            id: "v-hls",
+            state: "ready",
+            label: "720P",
+            metadata: { height: 720, has_audio: true, evidence: "upstream" },
+            delivery: {
+              kind: "hls",
+              scope: "adaptive",
+              sources: [
+                { id: "s1", url: "https://v1.pinimg.com/videos/iht/hls/recovery.m3u8" },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  const setupDownloadHarness = () => {
+    const videoStore = makeMinimalVideoStore(sampleMedia);
+    const extRef = ref({
+      connected: true,
+      version: "0.1.6",
+      extensionId: DOKITOOL_EXTENSION_ID,
+      capabilities: [...KNOWN_EXTENSION_CAPABILITIES],
+      useSaveFilePicker: false,
+    });
+    const selection = useVideoSelection({ videoStore, extensionState: extRef });
+    selection.syncResult();
+    selection.choose({ variant_id: "v-hls" }, "item-1");
+    const dl = useMediaDownload({
+      videoStore,
+      selection,
+      showToast: () => {},
+      locale: ref("en"),
+      resolveItem: async () => sampleMedia.items[0],
+    });
+    return { videoStore, dl };
+  };
+
+  try {
+    // Subcase 1: 5 consecutive poll failures while extension task keeps running -> user clicks Retry ->
+    // MUST reattach to existing extTaskId (0 duplicate WEB_EXT_ENQUEUE_MEDIA), then complete!
+    {
+      invalidateExtensionPingCache();
+      let enqueueCount = 0;
+      let statusCallCount = 0;
+      let mode = "fail_polls";
+
+      globalThis.chrome = {
+        runtime: {
+          sendMessage(_extId, msg, cb) {
+            if (msg.type === "WEB_EXT_PING") {
+              cb({
+                ok: true,
+                data: {
+                  version: "0.1.6",
+                  extensionId: DOKITOOL_EXTENSION_ID,
+                  capabilities: [...KNOWN_EXTENSION_CAPABILITIES],
+                },
+              });
+              return;
+            }
+            if (msg.type === "WEB_EXT_ENQUEUE_MEDIA") {
+              enqueueCount += 1;
+              cb({ ok: true, data: { taskId: `ext-task-${enqueueCount}`, status: "queued" } });
+              return;
+            }
+            if (msg.type === "WEB_EXT_GET_TASK_STATUS") {
+              statusCallCount += 1;
+              if (mode === "fail_polls") {
+                cb({ ok: false, error: "Temporary SW timeout", code: "BRIDGE_TIMEOUT" });
+                return;
+              }
+              if (mode === "still_running") {
+                mode = "completed";
+                cb({
+                  ok: true,
+                  data: {
+                    taskId: msg.taskId,
+                    status: "downloading",
+                    phase: "downloading",
+                    progress: 65,
+                    loadedBytes: 650_000,
+                    totalBytes: 1_000_000,
+                    totalIsExact: true,
+                    speedBytesPerSec: 120_000,
+                    filename: "DokiTool/recovery.mp4",
+                  },
+                });
+                return;
+              }
+              cb({
+                ok: true,
+                data: {
+                  taskId: msg.taskId,
+                  status: "completed",
+                  phase: "completed",
+                  progress: 100,
+                  loadedBytes: 1_000_000,
+                  totalBytes: 1_000_000,
+                  totalIsExact: true,
+                  speedBytesPerSec: 0,
+                  filename: "DokiTool/recovery.mp4",
+                  canOpenFolder: true,
+                },
+              });
+              return;
+            }
+            cb({ ok: false, error: "unexpected" });
+          },
+        },
+      };
+
+      const { videoStore, dl } = setupDownloadHarness();
+      await dl.downloadMainVideo();
+      assert.equal(enqueueCount, 1);
+      await waitUntil(() => videoStore.downloads[0]?.status === "failed");
+      assert.equal(statusCallCount, 5);
+      assert.equal(videoStore.downloads[0].extTaskId, "ext-task-1");
+
+      // Extension recovers; task is still running -> user clicks Retry -> MUST reattach, NOT re-enqueue!
+      mode = "still_running";
+      await dl.handleRetryDownload(videoStore.downloads[0].id);
+      assert.equal(enqueueCount, 1, "Retry must reattach to running extTaskId instead of creating duplicate task");
+      await waitUntil(() => videoStore.downloads[0]?.status === "completed");
+      assert.equal(videoStore.downloads[0].extTaskId, "ext-task-1");
+      assert.equal(videoStore.downloads[0].canOpenFolder, true);
+    }
+
+    // Subcase 2: Poll fails 5x -> extension reconnects (ping succeeds) while task still running ->
+    // runner auto-restores downloading state AND user Cancel correctly sends WEB_EXT_CANCEL_TASK to original taskId!
+    {
+      invalidateExtensionPingCache();
+      let enqueueCount = 0;
+      const cancelledTaskIds = [];
+      let mode = "fail_polls";
+
+      globalThis.chrome = {
+        runtime: {
+          sendMessage(_extId, msg, cb) {
+            if (msg.type === "WEB_EXT_PING") {
+              cb({
+                ok: true,
+                data: {
+                  version: "0.1.6",
+                  extensionId: DOKITOOL_EXTENSION_ID,
+                  capabilities: [...KNOWN_EXTENSION_CAPABILITIES],
+                },
+              });
+              return;
+            }
+            if (msg.type === "WEB_EXT_ENQUEUE_MEDIA") {
+              enqueueCount += 1;
+              cb({ ok: true, data: { taskId: `ext-reconn-${enqueueCount}`, status: "queued" } });
+              return;
+            }
+            if (msg.type === "WEB_EXT_GET_TASK_STATUS") {
+              if (mode === "fail_polls") {
+                cb({ ok: false, error: "Temporary disconnect", code: "EXTENSION_UNAVAILABLE" });
+                return;
+              }
+              cb({
+                ok: true,
+                data: {
+                  taskId: msg.taskId,
+                  status: "downloading",
+                  phase: "downloading",
+                  progress: 50,
+                  loadedBytes: 500_000,
+                  totalBytes: 1_000_000,
+                  totalIsExact: true,
+                  speedBytesPerSec: 100_000,
+                  filename: "DokiTool/recovery.mp4",
+                },
+              });
+              return;
+            }
+            if (msg.type === "WEB_EXT_CANCEL_TASK") {
+              cancelledTaskIds.push(msg.taskId);
+              cb({ ok: true, data: { taskId: msg.taskId, cancelled: true } });
+              return;
+            }
+            cb({ ok: false, error: "unexpected" });
+          },
+        },
+      };
+
+      const { videoStore, dl } = setupDownloadHarness();
+      await dl.downloadMainVideo();
+      await waitUntil(() => videoStore.downloads[0]?.status === "failed");
+      assert.equal(videoStore.downloads[0].extTaskId, "ext-reconn-1");
+
+      // Extension reconnects (ping transitions disconnected -> connected) -> runner auto-reconciles & reattaches!
+      mode = "running";
+      await pingInstalledExtension({ force: true });
+      await waitUntil(() => videoStore.downloads[0]?.status === "downloading");
+      assert.equal(enqueueCount, 1);
+
+      // Now user clicks Cancel -> MUST cancel original ext-reconn-1!
+      await dl.handleCancelDownload(videoStore.downloads[0].id);
+      assert.deepEqual(cancelledTaskIds, ["ext-reconn-1"]);
+      assert.equal(videoStore.downloads[0].status, "cancelled");
+    }
+
+    // Subcase 3: Poll fails 5x while task finishes in background -> Retry directly adopts completed state (0 duplicate enqueue)
+    {
+      invalidateExtensionPingCache();
+      let enqueueCount = 0;
+      let mode = "fail_polls";
+
+      globalThis.chrome = {
+        runtime: {
+          sendMessage(_extId, msg, cb) {
+            if (msg.type === "WEB_EXT_PING") {
+              cb({
+                ok: true,
+                data: {
+                  version: "0.1.6",
+                  extensionId: DOKITOOL_EXTENSION_ID,
+                  capabilities: [...KNOWN_EXTENSION_CAPABILITIES],
+                },
+              });
+              return;
+            }
+            if (msg.type === "WEB_EXT_ENQUEUE_MEDIA") {
+              enqueueCount += 1;
+              cb({ ok: true, data: { taskId: `ext-done-${enqueueCount}`, status: "queued" } });
+              return;
+            }
+            if (msg.type === "WEB_EXT_GET_TASK_STATUS") {
+              if (mode === "fail_polls") {
+                cb({ ok: false, error: "Temporary timeout", code: "BRIDGE_TIMEOUT" });
+                return;
+              }
+              cb({
+                ok: true,
+                data: {
+                  taskId: msg.taskId,
+                  status: "completed",
+                  phase: "completed",
+                  progress: 100,
+                  loadedBytes: 888_888,
+                  totalBytes: 888_888,
+                  totalIsExact: true,
+                  speedBytesPerSec: 0,
+                  filename: "DokiTool/done-in-bg.mp4",
+                  canOpenFolder: true,
+                },
+              });
+              return;
+            }
+            cb({ ok: false, error: "unexpected" });
+          },
+        },
+      };
+
+      const { videoStore, dl } = setupDownloadHarness();
+      await dl.downloadMainVideo();
+      await waitUntil(() => videoStore.downloads[0]?.status === "failed");
+      mode = "completed";
+      await dl.handleRetryDownload(videoStore.downloads[0].id);
+      assert.equal(enqueueCount, 1, "Retry must adopt already-completed background task without re-enqueuing");
+      assert.equal(videoStore.downloads[0].status, "completed");
+      assert.equal(videoStore.downloads[0].canOpenFolder, true);
+      assert.equal(videoStore.downloads[0].filename, "DokiTool/done-in-bg.mp4");
+    }
+
+    // Subcase 4: Refresh-retry (forceRefresh=true) after poll loss cancels old orphaned task BEFORE enqueuing refreshed task
+    {
+      invalidateExtensionPingCache();
+      let enqueueCount = 0;
+      const events = [];
+      let mode = "fail_polls";
+
+      globalThis.fetch = async () =>
+        new Response(JSON.stringify({ schema_version: "1.0", code: "OK", data: sampleMedia }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+
+      globalThis.chrome = {
+        runtime: {
+          sendMessage(_extId, msg, cb) {
+            if (msg.type === "WEB_EXT_PING") {
+              cb({
+                ok: true,
+                data: {
+                  version: "0.1.6",
+                  extensionId: DOKITOOL_EXTENSION_ID,
+                  capabilities: [...KNOWN_EXTENSION_CAPABILITIES],
+                },
+              });
+              return;
+            }
+            if (msg.type === "WEB_EXT_ENQUEUE_MEDIA") {
+              enqueueCount += 1;
+              events.push(`enqueue:${enqueueCount}`);
+              cb({ ok: true, data: { taskId: `ext-ref-${enqueueCount}`, status: "queued" } });
+              return;
+            }
+            if (msg.type === "WEB_EXT_CANCEL_TASK") {
+              events.push(`cancel:${msg.taskId}`);
+              cb({ ok: true, data: { taskId: msg.taskId, cancelled: true } });
+              return;
+            }
+            if (msg.type === "WEB_EXT_GET_TASK_STATUS") {
+              if (mode === "fail_polls") {
+                cb({ ok: false, error: "Temporary timeout", code: "BRIDGE_TIMEOUT" });
+                return;
+              }
+              cb({
+                ok: true,
+                data: {
+                  taskId: msg.taskId,
+                  status: "completed",
+                  phase: "completed",
+                  progress: 100,
+                  loadedBytes: 42_000,
+                  totalBytes: 42_000,
+                  totalIsExact: true,
+                  speedBytesPerSec: 0,
+                  filename: "DokiTool/refreshed.mp4",
+                  canOpenFolder: true,
+                },
+              });
+              return;
+            }
+            cb({ ok: false, error: "unexpected" });
+          },
+        },
+      };
+
+      const { videoStore, dl } = setupDownloadHarness();
+      await dl.downloadMainVideo();
+      await waitUntil(() => videoStore.downloads[0]?.status === "failed");
+      mode = "completed";
+      await dl.handleRetryDownload(videoStore.downloads[0].id, true);
+      await waitUntil(() => videoStore.downloads[0]?.status === "completed");
+      assert.deepEqual(events, ["enqueue:1", "cancel:ext-ref-1", "enqueue:2"]);
+    }
+
+    // Subcase 5: TASK_NOT_FOUND fails fast on first poll (no wasted 5 retries) and subsequent Retry enqueues fresh task
+    {
+      invalidateExtensionPingCache();
+      let enqueueCount = 0;
+      let statusCalls = 0;
+
+      globalThis.chrome = {
+        runtime: {
+          sendMessage(_extId, msg, cb) {
+            if (msg.type === "WEB_EXT_PING") {
+              cb({
+                ok: true,
+                data: {
+                  version: "0.1.6",
+                  extensionId: DOKITOOL_EXTENSION_ID,
+                  capabilities: [...KNOWN_EXTENSION_CAPABILITIES],
+                },
+              });
+              return;
+            }
+            if (msg.type === "WEB_EXT_ENQUEUE_MEDIA") {
+              enqueueCount += 1;
+              cb({ ok: true, data: { taskId: `ext-tnf-${enqueueCount}`, status: "queued" } });
+              return;
+            }
+            if (msg.type === "WEB_EXT_GET_TASK_STATUS") {
+              statusCalls += 1;
+              if (msg.taskId === "ext-tnf-1") {
+                cb({ ok: false, error: "Task missing after SW reload", code: "TASK_NOT_FOUND" });
+                return;
+              }
+              cb({
+                ok: true,
+                data: {
+                  taskId: msg.taskId,
+                  status: "completed",
+                  phase: "completed",
+                  progress: 100,
+                  loadedBytes: 123_456,
+                  totalBytes: 123_456,
+                  totalIsExact: true,
+                  speedBytesPerSec: 0,
+                  filename: "DokiTool/recovery.mp4",
+                  canOpenFolder: true,
+                },
+              });
+              return;
+            }
+            cb({ ok: false, error: "unexpected" });
+          },
+        },
+      };
+
+      const { videoStore, dl } = setupDownloadHarness();
+      await dl.downloadMainVideo();
+      await waitUntil(() => videoStore.downloads[0]?.status === "failed", 1500);
+      assert.equal(statusCalls, 1, "TASK_NOT_FOUND must fail fast without 5 retry polls");
+      assert.equal(videoStore.downloads[0].extTaskId, undefined);
+
+      await dl.handleRetryDownload(videoStore.downloads[0].id);
+      assert.equal(enqueueCount, 2, "Retry after definitive TASK_NOT_FOUND must enqueue a new task");
+      await waitUntil(() => videoStore.downloads[0]?.status === "completed", 1500);
+    }
+  } finally {
+    invalidateExtensionPingCache();
+    globalThis.chrome = prevChrome;
+    globalThis.fetch = prevFetch;
   }
 });
