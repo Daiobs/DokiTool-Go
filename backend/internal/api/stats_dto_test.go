@@ -32,6 +32,28 @@ func TestStatsDTOJSONWireEquivalenceWithSubsystemSnapshots(t *testing.T) {
 		FinalizeErrors:       3,
 		FinalizeLatencySumMS: 4200,
 		FinalizeLatencyMaxMS: 650,
+		EJSPool: apitelemetry.EJSPoolStats{
+			Mode:              "pool",
+			MaxWorkers:        4,
+			ActiveWorkers:     1,
+			IdleWorkers:       2,
+			SpawningWorkers:   0,
+			PoolWarmHits:      18,
+			PoolCompiles:      2,
+			ColdSpawns:        2,
+			StaleEOFRetries:   1,
+			OneshotSolves:     0,
+			SolveLatencySumMS: 320,
+			SolveLatencyMaxMS: 45,
+			RecyclesByReason: apitelemetry.EJSPoolRecycleReasons{
+				MaxRequests:    1,
+				Unhealthy:      0,
+				StaleEOF:       1,
+				BurstIdleEvict: 2,
+				RolloverEvict:  1,
+				TimeoutKill:    0,
+			},
+		},
 	}
 	assertJSONEqual(t, "YouTubeHelperStats", ytIn, toAPIYouTubeHelperStats(ytIn))
 

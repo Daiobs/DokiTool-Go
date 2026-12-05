@@ -205,7 +205,7 @@ func TestAdmissionClientTrust(t *testing.T) {
 		change(req)
 		req.Header.Set("X-Forwarded-For", "198.51.100.2")
 		w := call(entry, req)
-		if w.Code != 503 || w.Header().Get("Retry-After") != "30" || !strings.Contains(w.Body.String(), "SERVICE_NOT_CONFIGURED") {
+		if w.Code != 503 || w.Header().Get("Retry-After") != "" || !strings.Contains(w.Body.String(), "SERVICE_NOT_CONFIGURED") {
 			t.Fatal(w.Code, w.Body.String())
 		}
 	}
@@ -1065,8 +1065,8 @@ func TestFreshCachedParseAndResolveRouteToCatalogPool(t *testing.T) {
 	for _, rel := range slowHolds {
 		rel()
 	}
-	if xCalls.Load() != 2 {
-		t.Fatalf("expected 2 total upstream X calls, got %d", xCalls.Load())
+	if xCalls.Load() != 1 {
+		t.Fatalf("expected 1 total upstream X call (resolve reuses fresh /api/parse cache), got %d", xCalls.Load())
 	}
 
 	// 3. Pre-cache validation guards: invalid or uncached query variants against the

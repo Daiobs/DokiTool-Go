@@ -122,7 +122,7 @@ URL 清单 (urls.txt)
 
 | 阶段与返回信号 | 重试上限 | 退避方式与动作 |
 | --- | --- | --- |
-| API 返回 **HTTP `401`**（`code: "INVALID_INPUT"`） | **`0` 次（整批急停）** | 通知所有工作协程立即停止后续请求并以非零状态码退出，防止连续失败耗尽单 IP 突发配额（`Burst=4`）触发 `429`。 |
+| API 返回 **HTTP `401`**（`code: "UNAUTHORIZED"`） | **`0` 次（整批急停）** | 通知所有工作协程立即停止后续请求并以非零状态码退出，防止连续失败耗尽单 IP 突发配额（`Burst=4`）触发 `429`。 |
 | API 返回 **HTTP `429`**（`code: "RATE_LIMITED"`） | 单条最多 `3` 次 | 读取 `error.retry_after_seconds`（缺失时读 `Retry-After` 头，保底 `1s`），叠加 `50ms–250ms` 随机抖动后等待重试。 |
 | API 返回 **HTTP `502` / `504`** 且 `error.retryable == true` | 单条最多 `2` 次 | 指数退避（如 `2s`、`4s` + 抖动），耗尽仍失败则写入 `manifest.jsonl` 留待后续补跑。 |
 | API 返回 `400` / `403` / `404` / `409` / `410` / `503` 或 `retryable == false` | **`0` 次** | 永久性业务结果（如 `INVALID_INPUT`、`UNSUPPORTED_PLATFORM`、`NO_MEDIA`、`CONTENT_UNAVAILABLE`、`UPSTREAM_BLOCKED`），立即记账跳过。 |
@@ -133,7 +133,7 @@ URL 清单 (urls.txt)
 ## 7. 不要做的事（反模式清单）
 
 1. **不要对不可重试的业务错误码循环重试**：收到 `INVALID_INPUT`、`UNSUPPORTED_PLATFORM`、`NO_MEDIA`、`CONTENT_UNAVAILABLE`、`UPSTREAM_BLOCKED` 时，上游状态不会在几秒内改变，反复重打只会浪费并发槽位并触发上游风控。
-2. **不要忽略 HTTP `401` 继续跑完整批清单**：错误、畸形、超长（`> 1024 B`）的 `Authorization` 头或服务端未开启 `DOKITOOL_OWNER_TOKEN` 均返回 HTTP `401`（JSON `code: "INVALID_INPUT"`），且每次失败都扣减匿名单 IP 限流桶（`Burst=4`，`0.2/s`）。必须在首个 `401` 时立即中止全批任务。
+2. **不要忽略 HTTP `401` 继续跑完整批清单**：错误、畸形、超长（`> 1024 B`）的 `Authorization` 头或服务端未开启 `DOKITOOL_OWNER_TOKEN` 均返回 HTTP `401`（JSON `code: "UNAUTHORIZED"`），且每次失败都扣减匿名单 IP 限流桶（`Burst=4`，`0.2/s`）。必须在首个 `401` 时立即中止全批任务。
 3. **不要对单条异常 URL 死磕重打**：无论是 API `5xx` 还是 CDN 下载中断，都必须设置严格的退避与单条最大尝试次数（1–3 次），失败后记入清单交由人工复核。
 4. **不要预先解析大批量链接囤积数小时后再下载**：CDN 签名直链普遍具有分钟级至小时级 TTL（`expires_at`），囤积结果会导致后续下载大面积 `403`。
 5. **不要将令牌放入 URL 查询参数，也不要向任何第三方媒体 CDN 发送 `Authorization` 头或 `Cookie`**：`DOKITOOL_OWNER_TOKEN` 仅通过 `Authorization: Bearer` 请求头直接发往你信任的 DokiTool API 源站（放在 `?token=...` 等查询参数里的令牌会被 `/api/parse` 等接口直接忽略，请求按匿名访客限流处理且不会报错提醒，同时还会暴露在日志和终端历史里）；请求平台 CDN 时使用无 Cookie 的干净 HTTP 客户端，杜绝凭据泄露。

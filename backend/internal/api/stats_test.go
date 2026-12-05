@@ -107,7 +107,7 @@ func TestStatsBoundedPlatformCodeChannelMatrix(t *testing.T) {
 	hostilePlatform := "attacker_plat_" + randomPrintableToken(t, 12)
 	hostileURL := "https://evil.example.org/watch?v=" + randomPrintableToken(t, 16)
 
-	if len(KnownPlatforms()) != numPlatforms || len(KnownOutcomeCodes()) != 13 {
+	if len(KnownPlatforms()) != numPlatforms || len(KnownOutcomeCodes()) != 16 {
 		t.Fatalf("unexpected closed vocabulary sizes: platforms=%d codes=%d", len(KnownPlatforms()), len(KnownOutcomeCodes()))
 	}
 	if NormalizePlatform(hostilePlatform) != PlatformUnknown {
@@ -306,7 +306,8 @@ func TestStatsBoundedPlatformCodeChannelMatrix(t *testing.T) {
 		{"douyin", "UNSUPPORTED_PLATFORM", "anonymous", 1},
 		{"douyin", "SERVICE_NOT_CONFIGURED", "anonymous", 1},
 		{"bilibili", "NO_MEDIA", "anonymous", 1},
-		{"bilibili", "INVALID_INPUT", "anonymous", 2}, // 405 + 409
+		{"bilibili", "METHOD_NOT_ALLOWED", "anonymous", 1},      // 405
+		{"bilibili", "SCHEMA_VERSION_MISMATCH", "anonymous", 1}, // 409
 		{"toutiao", "UPSTREAM_BLOCKED", "anonymous", 1},
 		{"kuaishou", "UPSTREAM_TIMEOUT", "anonymous", 1},
 		{"pipixia", "UPSTREAM_INVALID_RESPONSE", "anonymous", 1},
@@ -965,8 +966,8 @@ func TestStatsEndpointAuthMatrixAndNonBlockingUnderSaturatedOwnerPool(t *testing
 		}
 		assertSecurityHeaders(t, rec)
 		dec, err := unified.Decode(rec.Body.Bytes())
-		if err != nil || unified.Str(dec["code"]) != "INVALID_INPUT" {
-			t.Fatalf("attempt %d (%s): expected unified-v1 INVALID_INPUT body, got %s", i+1, tc.name, rec.Body.String())
+		if err != nil || unified.Str(dec["code"]) != "UNAUTHORIZED" {
+			t.Fatalf("attempt %d (%s): expected unified-v1 UNAUTHORIZED body, got %s", i+1, tc.name, rec.Body.String())
 		}
 	}
 	// 5th bad attempt from 203.0.113.10 hits per-IP rate limit (429).
@@ -1615,8 +1616,8 @@ func TestStatsRuntimeConfigNormalizationAndNoSecretLeak(t *testing.T) {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		t.Fatal(err)
 	}
-	if len(m) != 11 {
-		t.Fatalf("expected exactly 11 fields in runtime JSON, got %d: %s", len(m), string(raw))
+	if len(m) != 12 {
+		t.Fatalf("expected exactly 12 fields in runtime JSON, got %d: %s", len(m), string(raw))
 	}
 	for _, forbidden := range []string{"url", "endpoint", "token", "secret", "path", "file"} {
 		for k := range m {

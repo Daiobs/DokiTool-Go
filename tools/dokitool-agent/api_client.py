@@ -70,16 +70,6 @@ MAX_TRIAGE_WORKERS_ANONYMOUS = 3
 MAX_TRIAGE_WORKERS_AUTH = 8
 MAX_TRIAGE_WORKERS = MAX_TRIAGE_WORKERS_ANONYMOUS
 DEFAULT_AUTH_CIRCUIT_COOLDOWN_S = 30.0
-_SCOPED_401_RE = re.compile(
-    r"(无权访问该平台|无权访问统计接口|无权访问巡检接口|platform\s+(?:not\s+allowed|scope|whitelist)|unauthorized\s+platform)",
-    re.IGNORECASE,
-)
-
-
-def _is_scoped_401(code: str, message: str) -> bool:
-    """Distinguish per-platform/endpoint authorization 401s from invalid/revoked token 401s."""
-    del code
-    return bool(_SCOPED_401_RE.search(message or ""))
 
 
 def max_triage_workers_for_client(client: Any) -> int:
@@ -116,7 +106,7 @@ def classify_error_category(
     """Classify Unified-v1 / HTTP failures into the shared 8-category taxonomy."""
     norm_code = str(code or "").strip().upper()
     msg = str(message or "")
-    if norm_code == "UNAUTHORIZED" or status == 401:
+    if norm_code in ("UNAUTHORIZED", "FORBIDDEN") or status == 401:
         return "auth_error"
     if norm_code == "RATE_LIMITED" or status == 429:
         return "rate_limited"
@@ -124,6 +114,21 @@ def classify_error_category(
         return "upstream_blocked"
     if norm_code in ("UPSTREAM_TIMEOUT", "BRIDGE_TIMEOUT", "NETWORK_ERROR", "IPC_ERROR") or status in (504, 0):
         return "timeout_or_network"
+    if (
+        norm_code in (
+            "INVALID_INPUT",
+            "PLATFORM_MISMATCH",
+            "UNSUPPORTED_PLATFORM",
+            "NOT_FOUND",
+            "METHOD_NOT_ALLOWED",
+            "SCHEMA_VERSION_MISMATCH",
+            "ENDPOINT_GONE",
+            "PAYLOAD_TOO_LARGE",
+            "UNSUPPORTED_MEDIA_TYPE",
+        )
+        or status in (400, 405, 409, 410, 413, 415)
+    ):
+        return "invalid_input"
     if norm_code in ("CONTENT_UNAVAILABLE", "NO_MEDIA") or status == 404:
         return "content_unavailable"
     if (
@@ -131,8 +136,6 @@ def classify_error_category(
         or status in (503, 502)
     ):
         return "service_unavailable"
-    if norm_code in ("INVALID_INPUT", "PLATFORM_MISMATCH", "UNSUPPORTED_PLATFORM") or status == 400:
-        return "invalid_input"
     if _TIMEOUT_OR_NET_RE.search(msg):
         return "timeout_or_network"
     return "unknown"
@@ -493,12 +496,20 @@ class DokiToolClient:
                     exc.body, exc.status, extra_secrets=secrets_tuple
                 )
                 if exc.status == 401:
-                    if not _is_scoped_401(code, message):
-                        self._trip_auth_circuit(code, message)
+                    self._trip_auth_circuit(code, message)
                     raise DokiToolAuthError(
                         401,
                         code,
                         f"{message} (verify DOKITOOL_API_TOKEN / DOKITOOL_OWNER_TOKEN)",
+                        retryable=False,
+                        extra_secrets=secrets_tuple,
+                    ) from exc
+                if exc.status == 403 and code == "FORBIDDEN":
+                    # Valid credential lacking role/platform scope: never trip global auth circuit.
+                    raise DokiToolAPIError(
+                        403,
+                        code,
+                        message,
                         retryable=False,
                         extra_secrets=secrets_tuple,
                     ) from exc

@@ -173,6 +173,31 @@ export interface YTDLPPoolsSnapshot {
   youtube_ejs: YTDLPCompartmentPoolSnapshot;
 }
 
+export interface EJSPoolRecycleReasonsSnapshot {
+  max_requests: number;
+  unhealthy: number;
+  stale_eof: number;
+  burst_idle_evict: number;
+  rollover_evict: number;
+  timeout_kill: number;
+}
+
+export interface EJSPoolStatsSnapshot {
+  mode: string;
+  max_workers: number;
+  active_workers: number;
+  idle_workers: number;
+  spawning_workers: number;
+  pool_warm_hits: number;
+  pool_compiles: number;
+  cold_spawns: number;
+  stale_eof_retries: number;
+  oneshot_solves: number;
+  solve_latency_sum_ms: number;
+  solve_latency_max_ms: number;
+  recycles_by_reason: EJSPoolRecycleReasonsSnapshot;
+}
+
 export interface YouTubeHelperStatsSnapshot {
   enabled: boolean;
   disabled_by_config: boolean;
@@ -192,6 +217,7 @@ export interface YouTubeHelperStatsSnapshot {
   finalize_errors?: number;
   finalize_latency_sum_ms?: number;
   finalize_latency_max_ms?: number;
+  ejs_pool?: EJSPoolStatsSnapshot;
 }
 
 export interface TikTokRiskStatsSnapshot {
@@ -311,6 +337,7 @@ export interface RuntimeConfigSnapshot {
   shanghai_bilibili: boolean;
   bilibili_dash: boolean;
   youtube_helper: boolean;
+  ejs_mode?: string;
   xhs_transport: string;
   ytdlp_enabled: boolean;
   ytdlp_generic_enabled: boolean;
@@ -329,8 +356,15 @@ export interface DailyPlatformStats {
   total: number;
   ok: number;
   failed: number;
+  cache_hits?: number;
   by_code: Record<string, number>;
+  p50_ms?: number;
   p95_ms: number;
+  max_ms?: number;
+  cold_ok?: number;
+  cold_p50_ms?: number;
+  cold_p95_ms?: number;
+  cold_max_ms?: number;
 }
 
 export interface DailyStatsBucket {
@@ -375,6 +409,7 @@ export interface StatsSnapshot {
   runtime_policy?: RuntimePolicySummary;
   shanghai: ShanghaiStatsSnapshot;
   parse_latency_ms: LatencyStatsSnapshot;
+  parse_latency_cold_ms?: LatencyStatsSnapshot;
   runtime: RuntimeConfigSnapshot;
   daily: DailyStatsBucket[];
   hourly: HourlyStatsBucket[];
