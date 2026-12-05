@@ -115,6 +115,7 @@ type nodeHealthKey struct {
 type nodeHealthState struct {
 	streak        int
 	cooldownUntil time.Time
+	lastFailure   time.Time
 }
 
 type pullTask struct {
@@ -411,6 +412,185 @@ func (b *PullBroker) pruneNodeDispatchLocked() {
 	}
 }
 
+func (b *PullBroker) maxNodeHistoryEntries() int {
+	return max(b.MaxCapacity()*4, 32)
+}
+
+func (b *PullBroker) activeNodeSetLocked() map[string]struct{} {
+	active := make(map[string]struct{}, len(b.waiting)+len(b.pending))
+	for _, w := range b.waiting {
+		if w.ctx.Err() == nil {
+			active[w.nodeID] = struct{}{}
+		}
+	}
+	for _, t := range b.pending {
+		active[t.nodeID] = struct{}{}
+	}
+	return active
+}
+
+func (b *PullBroker) recordNodeClaimLocked(nodeID, taskType string, now time.Time) {
+	if b.nodeLastClaim == nil {
+		b.nodeLastClaim = make(map[nodeHealthKey]time.Time)
+	}
+	key := nodeHealthKey{nodeID: nodeID, taskType: normalizeHealthTaskType(taskType)}
+	b.nodeLastClaim[key] = now
+	limit := b.maxNodeHistoryEntries()
+	if len(b.nodeLastClaim) <= limit {
+		return
+	}
+	cutoff := now.Add(-(PullWait + PullStaleClaimGrace))
+	for k, seenAt := range b.nodeLastClaim {
+		if k != key && seenAt.Before(cutoff) {
+			delete(b.nodeLastClaim, k)
+		}
+	}
+	if len(b.nodeLastClaim) <= limit {
+		return
+	}
+	active := b.activeNodeSetLocked()
+	type claimEntry struct {
+		key    nodeHealthKey
+		seenAt time.Time
+		active bool
+	}
+	entries := make([]claimEntry, 0, len(b.nodeLastClaim))
+	for k, seenAt := range b.nodeLastClaim {
+		if k == key {
+			continue
+		}
+		_, isActive := active[k.nodeID]
+		entries = append(entries, claimEntry{key: k, seenAt: seenAt, active: isActive})
+	}
+	// Evict inactive oldest entries first, keeping connected/pending nodes intact.
+	slices.SortFunc(entries, func(a, b claimEntry) int {
+		if a.active != b.active {
+			if !a.active {
+				return -1
+			}
+			return 1
+		}
+		if a.seenAt.Before(b.seenAt) {
+			return -1
+		}
+		if a.seenAt.After(b.seenAt) {
+			return 1
+		}
+		return 0
+	})
+	target := max(1, (limit*3)/4)
+	for _, e := range entries {
+		if len(b.nodeLastClaim) <= target {
+			break
+		}
+		delete(b.nodeLastClaim, e.key)
+	}
+}
+
+func (b *PullBroker) pruneNodeHealthLocked(keep nodeHealthKey, now time.Time) {
+	limit := b.maxNodeHistoryEntries()
+	if len(b.nodeHealth) <= limit {
+		return
+	}
+	for k, v := range b.nodeHealth {
+		if k != keep && !v.cooldownUntil.After(now) {
+			delete(b.nodeHealth, k)
+		}
+	}
+	if len(b.nodeHealth) <= limit {
+		return
+	}
+	active := b.activeNodeSetLocked()
+	type healthEntry struct {
+		key    nodeHealthKey
+		state  nodeHealthState
+		active bool
+	}
+	entries := make([]healthEntry, 0, len(b.nodeHealth))
+	for k, st := range b.nodeHealth {
+		if k == keep {
+			continue
+		}
+		_, isActive := active[k.nodeID]
+		entries = append(entries, healthEntry{key: k, state: st, active: isActive})
+	}
+	slices.SortFunc(entries, func(a, b healthEntry) int {
+		if a.active != b.active {
+			if !a.active {
+				return -1
+			}
+			return 1
+		}
+		if a.state.cooldownUntil.Before(b.state.cooldownUntil) {
+			return -1
+		}
+		if a.state.cooldownUntil.After(b.state.cooldownUntil) {
+			return 1
+		}
+		if a.state.lastFailure.Before(b.state.lastFailure) {
+			return -1
+		}
+		if a.state.lastFailure.After(b.state.lastFailure) {
+			return 1
+		}
+		return 0
+	})
+	target := max(1, (limit*3)/4)
+	for _, e := range entries {
+		if len(b.nodeHealth) <= target {
+			break
+		}
+		delete(b.nodeHealth, e.key)
+	}
+}
+
+// isValidEmptyV1OriginalResponse reports whether payload is a schema-valid v1
+// Response for videoID that legitimately found zero >1080p original candidates
+// (e.g., an ordinary <=1080p Douyin video resolved by a healthy legacy v1 worker).
+func isValidEmptyV1OriginalResponse(videoID string, payload []byte) bool {
+	if len(payload) == 0 || len(payload) > maxV1ResponseBytes || bytes.Equal(bytes.TrimSpace(payload), []byte("null")) {
+		return false
+	}
+	d := json.NewDecoder(bytes.NewReader(payload))
+	d.UseNumber()
+	d.DisallowUnknownFields()
+	var res Response
+	if d.Decode(&res) != nil || d.Decode(&struct{}{}) != io.EOF {
+		return false
+	}
+	return res.VideoID == videoID && len(res.Candidates) == 0
+}
+
+// shouldRecordNodeValidationFailure classifies post-receipt validation failures
+// between worker-node defects vs Tokyo-side DNS / benign upstream outcomes:
+//   - Penalized (node fault): empty/null receipt, non-public/SSRF IP rejection,
+//     or pre-DNS schema/URL/expiry/metadata/codec rejection (excluding valid v1
+//     empty-candidate responses for normal <=1080p videos).
+//   - Not penalized (non-node fault): caller cancellation, Tokyo-side DNS
+//     timeouts, or Tokyo DNS lookup errors (NXDOMAIN/SERVFAIL) on syntactically
+//     valid public hosts with zero non-public IP rejections.
+func shouldRecordNodeValidationFailure(parent context.Context, isV1Original bool, videoID string, data []byte, reason fallbackReason, dnsMeta dnsCheckTelemetry, err error) bool {
+	if err == nil || (parent != nil && parent.Err() != nil) {
+		return false
+	}
+	if len(data) == 0 || bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return true
+	}
+	if reason == fallbackReasonDNSTimeout || dnsMeta.timedOut || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if dnsMeta.nonPublicRejects > 0 {
+		return true
+	}
+	if dnsMeta.hostErrors > 0 {
+		return false
+	}
+	if isV1Original && isValidEmptyV1OriginalResponse(videoID, data) {
+		return false
+	}
+	return reason == fallbackReasonValidationFailed
+}
+
 func (b *PullBroker) nodeCooldownUntilLocked(nodeID, taskType string, now time.Time) (time.Time, bool) {
 	if b.nodeHealth == nil {
 		return time.Time{}, false
@@ -441,22 +621,17 @@ func (b *PullBroker) recordNodeFailure(nodeID, taskType string) {
 	if b.nodeHealth == nil {
 		b.nodeHealth = make(map[nodeHealthKey]nodeHealthState)
 	}
+	now := b.currentTime()
 	st := b.nodeHealth[key]
 	st.streak++
+	st.lastFailure = now
 	if st.streak >= nodeCooldownThreshold {
 		shift := min(st.streak-nodeCooldownThreshold, 4)
 		backoff := min(nodeCooldownBase<<shift, nodeCooldownMax)
-		st.cooldownUntil = b.currentTime().Add(backoff)
+		st.cooldownUntil = now.Add(backoff)
 	}
 	b.nodeHealth[key] = st
-	if len(b.nodeHealth) > b.MaxCapacity()*4 {
-		now := b.currentTime()
-		for k, v := range b.nodeHealth {
-			if k != key && !v.cooldownUntil.After(now) {
-				delete(b.nodeHealth, k)
-			}
-		}
-	}
+	b.pruneNodeHealthLocked(key, now)
 	b.mu.Unlock()
 }
 
@@ -464,7 +639,11 @@ func (b *PullBroker) hasHealthySiblingLocked(excludeNodeID, taskType string, now
 	normTask := normalizeHealthTaskType(taskType)
 	cutoff := now.Add(-(PullWait + PullStaleClaimGrace))
 	for k, seenAt := range b.nodeLastClaim {
-		if k.taskType != normTask || k.nodeID == excludeNodeID || seenAt.Before(cutoff) {
+		if seenAt.Before(cutoff) {
+			delete(b.nodeLastClaim, k)
+			continue
+		}
+		if k.taskType != normTask || k.nodeID == excludeNodeID {
 			continue
 		}
 		if _, cooling := b.nodeCooldownUntilLocked(k.nodeID, normTask, now); !cooling {
@@ -486,6 +665,7 @@ func (b *PullBroker) hasHealthySiblingLocked(excludeNodeID, taskType string, now
 }
 
 // selectMatchingWaiterLocked picks the best waiting worker for a task:
+//  0. strictly respects per-node in-flight pending lease cap (candInflight < maxClaimsPerNode),
 //  1. healthy (not in per-(node,task) cooldown) strictly ahead of in-cooldown nodes
 //     (if all matching waiters are in cooldown, fails open preferring earliest expiry),
 //  2. fewest active in-flight leases on its node (balances upstream exit load),
@@ -493,6 +673,10 @@ func (b *PullBroker) hasHealthySiblingLocked(excludeNodeID, taskType string, now
 //  4. earliest waiting index (preserves strict FIFO within a single node).
 func (b *PullBroker) selectMatchingWaiterLocked(protocol int, taskType string) int {
 	bestIdx := -1
+	perNodeLimit := b.maxClaimsPerNode
+	if perNodeLimit <= 0 {
+		perNodeLimit = b.MaxCapacity()
+	}
 	var inflightByNode map[string]int
 	now := b.currentTime()
 	bestCooling := false
@@ -504,21 +688,26 @@ func (b *PullBroker) selectMatchingWaiterLocked(protocol int, taskType string) i
 		if !waiterMatchesTask(w.protocol, w.douyin, w.bilibili, protocol, taskType) {
 			continue
 		}
-		candUntil, candCooling := b.nodeCooldownUntilLocked(w.nodeID, taskType, now)
-		if bestIdx < 0 {
-			// Compute active per-node counts lazily only once a match exists.
+		if inflightByNode == nil {
+			// Compute active per-node counts lazily only once a capability match exists.
 			inflightByNode = make(map[string]int, len(b.pending))
 			for _, t := range b.pending {
 				inflightByNode[t.nodeID]++
 			}
+		}
+		candInflight := inflightByNode[w.nodeID]
+		if candInflight >= perNodeLimit {
+			continue
+		}
+		candUntil, candCooling := b.nodeCooldownUntilLocked(w.nodeID, taskType, now)
+		if bestIdx < 0 {
 			bestIdx = i
 			bestCooling = candCooling
 			bestCooldownUntil = candUntil
-			bestInflight = inflightByNode[w.nodeID]
+			bestInflight = candInflight
 			bestLastSeq = b.nodeLastDispatch[w.nodeID]
 			continue
 		}
-		candInflight := inflightByNode[w.nodeID]
 		candLastSeq := b.nodeLastDispatch[w.nodeID]
 
 		better := false
@@ -541,6 +730,43 @@ func (b *PullBroker) selectMatchingWaiterLocked(protocol int, taskType string) i
 		}
 	}
 	return bestIdx
+}
+
+func (b *PullBroker) drainQueueToWaitingLocked() {
+	if len(b.queue) == 0 || len(b.waiting) == 0 || len(b.pending) >= b.MaxCapacity() {
+		return
+	}
+	b.waiting = slices.DeleteFunc(b.waiting, func(w *pullWaiter) bool { return w.ctx.Err() != nil })
+	now := b.currentTime()
+	for i := 0; i < len(b.queue) && len(b.pending) < b.MaxCapacity() && len(b.waiting) > 0; {
+		e := b.queue[i]
+		if e.done {
+			b.queue = slices.Delete(b.queue, i, i+1)
+			continue
+		}
+		if err := e.ctx.Err(); err != nil {
+			e.done = true
+			b.queue = slices.Delete(b.queue, i, i+1)
+			e.ready <- pullQueueOutcome{err: err}
+			continue
+		}
+		idx := b.selectMatchingWaiterLocked(e.protocol, e.taskType)
+		if idx < 0 {
+			i++
+			continue
+		}
+		w := b.waiting[idx]
+		if _, cooling := b.nodeCooldownUntilLocked(w.nodeID, e.taskType, now); cooling && b.hasHealthySiblingLocked(w.nodeID, e.taskType, now) {
+			i++
+			continue
+		}
+		b.waiting = slices.Delete(b.waiting, idx, idx+1)
+		e.done = true
+		b.queue = slices.Delete(b.queue, i, i+1)
+		t := b.newPullTaskLocked(e.ctx, e.protocol, e.taskType, e.videoID, e.awemeID, e.bvid, e.cid, w.nodeID)
+		w.job <- pullDispatch{job: t.job, deadlineMS: t.deadlineMS}
+		e.ready <- pullQueueOutcome{task: t}
+	}
 }
 
 func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, videoID, awemeID, bvid string, cid int64) (*pullTask, fallbackReason, error) {
@@ -706,6 +932,7 @@ func (b *PullBroker) ResolveOriginal(parent context.Context, videoID string) (ro
 	defer func() {
 		b.mu.Lock()
 		delete(b.pending, task.job.TaskID)
+		b.drainQueueToWaitingLocked()
 		b.mu.Unlock()
 	}()
 	remoteStart := time.Now()
@@ -733,7 +960,7 @@ func (b *PullBroker) ResolveOriginal(parent context.Context, videoID string) (ro
 		b.stats.recordDNSCacheStats(parent, platDouyinIdx, dnsMeta)
 		if err == nil {
 			b.recordNodeSuccess(task.nodeID, TaskDouyin)
-		} else if len(data) == 0 || bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		} else if shouldRecordNodeValidationFailure(parent, true, videoID, data, reason, dnsMeta, err) {
 			b.recordNodeFailure(task.nodeID, TaskDouyin)
 		}
 		return rows, err
@@ -768,6 +995,7 @@ func (b *PullBroker) ResolveWork(parent context.Context, awemeID string) (work *
 	defer func() {
 		b.mu.Lock()
 		delete(b.pending, task.job.TaskID)
+		b.drainQueueToWaitingLocked()
 		b.mu.Unlock()
 	}()
 	remoteStart := time.Now()
@@ -795,7 +1023,7 @@ func (b *PullBroker) ResolveWork(parent context.Context, awemeID string) (work *
 		b.stats.recordDNSCacheStats(parent, platDouyinIdx, dnsMeta)
 		if err == nil {
 			b.recordNodeSuccess(task.nodeID, TaskDouyin)
-		} else if len(data) == 0 || bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		} else if shouldRecordNodeValidationFailure(parent, false, "", data, reason, dnsMeta, err) {
 			b.recordNodeFailure(task.nodeID, TaskDouyin)
 		}
 		return work, err
@@ -850,6 +1078,7 @@ func (b *PullBroker) ResolveBilibiliPending(parent context.Context, bvid string,
 	defer func() {
 		b.mu.Lock()
 		delete(b.pending, task.job.TaskID)
+		b.drainQueueToWaitingLocked()
 		b.mu.Unlock()
 	}()
 	remoteStart := time.Now()
@@ -876,7 +1105,7 @@ func (b *PullBroker) ResolveBilibiliPending(parent context.Context, bvid string,
 		b.stats.recordStageDuration(parent, platBilibiliIdx, stageValidate, time.Since(valStart))
 		b.stats.recordDNSCacheStats(parent, platBilibiliIdx, dnsMeta)
 		if err != nil {
-			if len(data) == 0 || bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+			if shouldRecordNodeValidationFailure(parent, false, "", data, reason, dnsMeta, err) {
 				b.recordNodeFailure(task.nodeID, TaskBilibili)
 			}
 			return nil, nil, err
@@ -1020,6 +1249,10 @@ func (b *PullBroker) claim(w http.ResponseWriter, r *http.Request) {
 	if b.activeClaims == nil {
 		b.activeClaims = make(map[string]int)
 	}
+	// Bound concurrent /claim long-poll connections per node independently of
+	// pending leases (preserving TestPullCapacityIsIndependentForWaitingAndClaimedJobs),
+	// while in-flight pending leases per node are enforced on every dispatch path
+	// (both selectMatchingWaiterLocked and queue drain below).
 	if b.activeClaims[nodeID] >= perNodeLimit {
 		b.mu.Unlock()
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -1038,17 +1271,11 @@ func (b *PullBroker) claim(w http.ResponseWriter, r *http.Request) {
 	now := b.currentTime()
 	if douyinCap {
 		b.lastClaimAt = now
-		if b.nodeLastClaim == nil {
-			b.nodeLastClaim = make(map[nodeHealthKey]time.Time)
-		}
-		b.nodeLastClaim[nodeHealthKey{nodeID: nodeID, taskType: TaskDouyin}] = now
+		b.recordNodeClaimLocked(nodeID, TaskDouyin, now)
 	}
 	if bilibiliCap {
 		b.lastBilibiliClaimAt = now
-		if b.nodeLastClaim == nil {
-			b.nodeLastClaim = make(map[nodeHealthKey]time.Time)
-		}
-		b.nodeLastClaim[nodeHealthKey{nodeID: nodeID, taskType: TaskBilibili}] = now
+		b.recordNodeClaimLocked(nodeID, TaskBilibili, now)
 	}
 	for i := 0; i < len(b.queue); {
 		e := b.queue[i]
@@ -1064,7 +1291,13 @@ func (b *PullBroker) claim(w http.ResponseWriter, r *http.Request) {
 		}
 		i++
 	}
-	if len(b.pending) < b.MaxCapacity() {
+	nodePending := 0
+	for _, t := range b.pending {
+		if t.nodeID == nodeID {
+			nodePending++
+		}
+	}
+	if nodePending < perNodeLimit && len(b.pending) < b.MaxCapacity() {
 		for i, e := range b.queue {
 			if !waiterMatchesTask(proto, douyinCap, bilibiliCap, e.protocol, e.taskType) {
 				continue
@@ -1220,6 +1453,7 @@ func (b *PullBroker) finish(job PullJob, payload json.RawMessage) bool {
 	if job.TaskType == TaskBilibili {
 		b.lastBilibiliClaimAt = b.currentTime()
 	}
+	b.drainQueueToWaitingLocked()
 	task.result <- payload
 	return true
 }
