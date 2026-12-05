@@ -168,9 +168,11 @@ func TestYouTubeHelperRoutesEnabledAndParseAdmission(t *testing.T) {
 	// Body limit 512 KiB check at HTTP boundary
 	overLimit := bytes.Repeat([]byte("a"), maxYouTubeFinalizeBodyBytes+1)
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/youtube/finalize?schema_version=1.0", bytes.NewReader(overLimit)))
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("oversized finalize body status = %d, want 400", rec.Code)
+	reqOverLimit := httptest.NewRequest(http.MethodPost, "/api/youtube/finalize?schema_version=1.0", bytes.NewReader(overLimit))
+	reqOverLimit.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(rec, reqOverLimit)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized finalize body status = %d, want 413", rec.Code)
 	}
 
 	// YouTubeEJS admission pool enforcement (completely decoupled from SlowParse and YouTubeSlowParse):
@@ -214,6 +216,7 @@ func TestYouTubeHelperRoutesEnabledAndParseAdmission(t *testing.T) {
 
 	req2 := httptest.NewRequest(http.MethodPost, "/api/youtube/finalize?schema_version=1.0", strings.NewReader(`{}`))
 	req2.RemoteAddr = "203.0.113.10:12345"
+	req2.Header.Set("Content-Type", "application/json")
 	rec2 := httptest.NewRecorder()
 	entry.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusTooManyRequests {
@@ -234,6 +237,7 @@ func TestYouTubeHelperRoutesEnabledAndParseAdmission(t *testing.T) {
 
 	req4 := httptest.NewRequest(http.MethodPost, "/api/youtube/finalize?schema_version=1.0", strings.NewReader(`{}`))
 	req4.RemoteAddr = "203.0.113.11:12345"
+	req4.Header.Set("Content-Type", "application/json")
 	rec4 := httptest.NewRecorder()
 	entry.ServeHTTP(rec4, req4)
 	if rec4.Code != http.StatusOK {
@@ -242,6 +246,7 @@ func TestYouTubeHelperRoutesEnabledAndParseAdmission(t *testing.T) {
 
 	req5 := httptest.NewRequest(http.MethodPost, "/api/youtube/finalize?schema_version=1.0", strings.NewReader(`{}`))
 	req5.RemoteAddr = "203.0.113.11:12345"
+	req5.Header.Set("Content-Type", "application/json")
 	rec5 := httptest.NewRecorder()
 	entry.ServeHTTP(rec5, req5)
 	if rec5.Code != http.StatusTooManyRequests {
@@ -308,15 +313,16 @@ func TestYouTubeFinalizeBodyReadDeadlineOversizedCloseAndSlowSlotRelease(t *test
 	}
 	h.SetYouTubeHelper(stub)
 
-	// (b-unit) HTTP/1.1 >512 KiB request sets r.Close = true and Connection: close with 400 INVALID_INPUT.
+	// (b-unit) HTTP/1.1 >512 KiB request sets r.Close = true and Connection: close with 413 PAYLOAD_TOO_LARGE.
 	overReq := httptest.NewRequest(http.MethodPost, "/api/youtube/finalize?schema_version=1.0", bytes.NewReader(bytes.Repeat([]byte("x"), maxYouTubeFinalizeBodyBytes+1)))
+	overReq.Header.Set("Content-Type", "application/json")
 	overRec := httptest.NewRecorder()
 	h.ServeHTTP(overRec, overReq)
-	if overRec.Code != http.StatusBadRequest || !overReq.Close || overRec.Header().Get("Connection") != "close" {
+	if overRec.Code != http.StatusRequestEntityTooLarge || !overReq.Close || overRec.Header().Get("Connection") != "close" {
 		t.Fatalf("HTTP/1.1 oversized finalize: code=%d r.Close=%v Connection=%q", overRec.Code, overReq.Close, overRec.Header().Get("Connection"))
 	}
 	overEnv, decErr := unified.Decode(overRec.Body.Bytes())
-	if decErr != nil || unified.ValidateEnvelopeAt(overEnv, now.Unix()) != nil || unified.Str(overEnv["code"]) != "INVALID_INPUT" {
+	if decErr != nil || unified.ValidateEnvelopeAt(overEnv, now.Unix()) != nil || unified.Str(overEnv["code"]) != "PAYLOAD_TOO_LARGE" {
 		t.Fatalf("unexpected oversized error envelope: err=%v body=%s", decErr, overRec.Body.String())
 	}
 
@@ -432,12 +438,12 @@ func TestYouTubeFinalizeBodyReadDeadlineOversizedCloseAndSlowSlotRelease(t *test
 	if overElapsed := time.Since(overStart); overElapsed >= 500*time.Millisecond {
 		t.Fatalf("oversized TCP finalize stalled draining body (%v), want immediate close", overElapsed)
 	}
-	if respOver.StatusCode != http.StatusBadRequest || !respOver.Close {
+	if respOver.StatusCode != http.StatusRequestEntityTooLarge || !respOver.Close {
 		t.Fatalf("oversized TCP finalize status=%d Close=%v", respOver.StatusCode, respOver.Close)
 	}
 	overTCPEnv, err := unified.Decode(overTCPBody)
-	if err != nil || unified.ValidateEnvelopeAt(overTCPEnv, now.Unix()) != nil || unified.Str(overTCPEnv["code"]) != "INVALID_INPUT" {
-		t.Fatalf("invalid oversized TCP 400 envelope: err=%v body=%s", err, string(overTCPBody))
+	if err != nil || unified.ValidateEnvelopeAt(overTCPEnv, now.Unix()) != nil || unified.Str(overTCPEnv["code"]) != "PAYLOAD_TOO_LARGE" {
+		t.Fatalf("invalid oversized TCP 413 envelope: err=%v body=%s", err, string(overTCPBody))
 	}
 	select {
 	case <-finished:

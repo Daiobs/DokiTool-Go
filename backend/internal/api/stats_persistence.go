@@ -32,12 +32,16 @@ const (
 )
 
 type persistedDailyPlatform struct {
-	Total       uint64            `json:"total"`
-	OK          uint64            `json:"ok"`
-	Failed      uint64            `json:"failed"`
-	ByCode      map[string]uint64 `json:"by_code"`
-	LatencyBins [11]uint64        `json:"latency_bins"`
-	MaxMS       uint64            `json:"max_ms"`
+	Total           uint64            `json:"total"`
+	OK              uint64            `json:"ok"`
+	Failed          uint64            `json:"failed"`
+	CacheHits       uint64            `json:"cache_hits,omitempty"`
+	ByCode          map[string]uint64 `json:"by_code"`
+	LatencyBins     [11]uint64        `json:"latency_bins"`
+	MaxMS           uint64            `json:"max_ms"`
+	ColdOK          uint64            `json:"cold_ok,omitempty"`
+	ColdLatencyBins [11]uint64        `json:"cold_latency_bins,omitempty"`
+	ColdMaxMS       uint64            `json:"cold_max_ms,omitempty"`
 }
 
 type persistedDailyBucket struct {
@@ -259,11 +263,17 @@ func (s *Stats) LoadSnapshot(path string, logf func(string, ...any)) error {
 			for c := 0; c < numOutcomeCodes; c++ {
 				rec.byCode[c] += codeCounts[c]
 			}
+			rec.cacheHits += pStats.CacheHits
 			for b := 0; b < len(rec.latencyBins); b++ {
 				rec.latencyBins[b] += pStats.LatencyBins[b]
+				rec.coldLatencyBins[b] += pStats.ColdLatencyBins[b]
 			}
 			if pStats.MaxMS > rec.maxMS {
 				rec.maxMS = pStats.MaxMS
+			}
+			rec.coldOK += pStats.ColdOK
+			if pStats.ColdMaxMS > rec.coldMaxMS {
+				rec.coldMaxMS = pStats.ColdMaxMS
 			}
 			platOKSum += codeCounts[outcomeOKIdx]
 			platFailedSum += codeSum - codeCounts[outcomeOKIdx]
@@ -387,12 +397,16 @@ func (s *Stats) SaveSnapshot(path string) error {
 			}
 			pOK := rec.byCode[outcomeOKIdx]
 			byPlat[plat] = persistedDailyPlatform{
-				Total:       pTotal,
-				OK:          pOK,
-				Failed:      pTotal - pOK,
-				ByCode:      byCode,
-				LatencyBins: rec.latencyBins,
-				MaxMS:       rec.maxMS,
+				Total:           pTotal,
+				OK:              pOK,
+				Failed:          pTotal - pOK,
+				CacheHits:       rec.cacheHits,
+				ByCode:          byCode,
+				LatencyBins:     rec.latencyBins,
+				MaxMS:           rec.maxMS,
+				ColdOK:          rec.coldOK,
+				ColdLatencyBins: rec.coldLatencyBins,
+				ColdMaxMS:       rec.coldMaxMS,
 			}
 		}
 		dailyOut = append(dailyOut, persistedDailyBucket{

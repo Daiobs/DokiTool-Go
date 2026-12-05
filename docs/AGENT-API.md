@@ -73,36 +73,36 @@ curl --fail-with-body --silent --show-error --get 'https://snap.example.com/api/
 > 服务端**绝不会静默降级为匿名请求**，而是执行以下两步固定动作：
 > 1. **计入匿名单 IP 限流预算**：每次失败尝试都会向该来源客户端 IP（IPv6 按 `/64` 前缀聚合）的匿名解析单 IP 令牌桶扣减 1 个令牌（默认 **`Burst=4`**，恢复速率 **`0.2/s`**，即每 5 秒恢复 1 个令牌；不消耗全局匿名配额或并发槽位）。
 > 2. **返回 `401` 或升级为 `429`**：
->    - 在单 IP 突发配额耗尽前（前 4 次失败），返回 **HTTP `401 Unauthorized`**，响应头含 `Cache-Control: no-store` 与 `X-Content-Type-Options: nosniff`，JSON 载荷遵循统一契约错误格式，**业务错误码固定为 `code: "INVALID_INPUT"`（`error.code: "INVALID_INPUT"`，`error.retryable: false`）**：
+>    - 在单 IP 突发配额耗尽前（前 4 次失败），返回 **HTTP `401 Unauthorized`**，响应头含 `WWW-Authenticate: Bearer realm="dokitool"`、`Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 与 `X-Request-Id`，JSON 载荷遵循统一契约错误格式，**业务错误码固定为 `code: "UNAUTHORIZED"`（`error.code: "UNAUTHORIZED"`，`error.retryable: false`）**：
 >      ```json
 >      {
 >        "schema_version": "1.0",
->        "code": "INVALID_INPUT",
+>        "code": "UNAUTHORIZED",
 >        "error": {
->          "code": "INVALID_INPUT",
+>          "code": "UNAUTHORIZED",
 >          "message": "认证凭据无效",
 >          "retryable": false
 >        }
 >      }
 >      ```
 >    - 同一 IP 连续第 5 次及之后的无效鉴权请求会被单 IP 令牌桶直接拦截，转为返回 **HTTP `429 Too Many Requests`**（`code: "RATE_LIMITED"`，附带 `Retry-After: 5` 响应头及 `error.retry_after_seconds: 5`）。
-> - **已认证密钥的角色或平台白名单越权（同样返回 HTTP `401`）**：若令牌本身合法且已启用，但（a）使用 `agent` 或 `friend` 角色密钥访问仅限 `owner` 的 `GET /api/stats`，或（b）密钥配置了 `platforms` 白名单却请求未授权平台的 `/api/parse`、`/api/resolve` 或 YouTube 助手接口，服务端会校验该密钥自身的快读速率桶（高频洪泛时返回 `429`）、累加该密钥的 `unauthorized` 计数并返回 HTTP `401`（`code: "INVALID_INPUT"`，`error.retryable: false`），不扣减匿名单 IP 令牌桶。
+> - **已认证密钥的角色或平台白名单越权（返回 HTTP `403 FORBIDDEN`）**：若令牌本身合法且已启用，但（a）使用 `agent` 或 `friend` 角色密钥访问仅限 `owner` 的 `GET /api/stats` 或 `GET /api/monitor/patrol`，或（b）密钥配置了 `platforms` 白名单却请求未授权平台的 `/api/parse`、`/api/resolve` 或助手接口，服务端会校验该密钥自身的快读速率桶（高频洪泛时返回 `429`）、累加该密钥的 `unauthorized` 计数并返回 HTTP `403`（`code: "FORBIDDEN"`，`error.retryable: false`），不扣减匿名单 IP 令牌桶。
 
-**Agent 实现铁律**：判断错误类型时**必须优先检查 HTTP 状态码是否为 `401`**，不能只看 JSON 里的 `code == "INVALID_INPUT"`。收到 HTTP `401` 代表令牌配置错误或服务端未开启个人通道，Agent 必须**立即终止整个批处理任务并告警**，切勿将其当作单条分享链接格式错误跳过并继续请求后续 URL。
+**Agent 实现铁律**：区分 **HTTP `401 UNAUTHORIZED`**（凭据无效/停用/未配置 -> 立即终止整个批处理任务并告警，严禁重试）与 **HTTP `403 FORBIDDEN`**（凭据有效但角色或平台白名单越权 -> 标记该平台越权而不熔断全局凭据）以及 **HTTP `403 UPSTREAM_BLOCKED`**（上游风控拦截）。
 
 ---
 
 ## 3. 接口参考
 
-所有接口响应均设置 `Content-Type: application/json; charset=utf-8`、`Cache-Control: no-store` 与 `X-Content-Type-Options: nosniff`。在 `/api/parse`、`/api/resolve` 与 `/api/platforms` 中，未定义的额外查询参数（包括误放在 `?token=...` 中的令牌）会被直接忽略且不会报错；只有 `GET /api/stats`（通过请求头鉴权后）会拒绝除可选 `schema_version` 外的多余查询参数或末尾裸 `?` 并返回 HTTP `400 INVALID_INPUT`。
+所有接口响应均设置 `Content-Type: application/json; charset=utf-8`、`Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 与 `X-Request-Id`（若请求携带合法 `[A-Za-z0-9._-]{1,64}` 则透传，否则服务端自动生成；仅存在于响应头，不写入缓存）。在 `/api/parse`、`/api/resolve` 与 `/api/platforms` 中，未定义的额外查询参数（包括误放在 `?token=...` 中的令牌）会被直接忽略且不会报错；只有 `GET /api/stats`（通过请求头鉴权后）会拒绝除可选 `schema_version` 外的多余查询参数或末尾裸 `?` 并返回 HTTP `400 INVALID_INPUT`。
 
 ### 3.1 `GET /api/parse` — 解析分享链接或分享口令文本
 
-- **认证**：可选 `Authorization: Bearer <token>`（支持 `owner`、`agent`、`friend` 三种角色；携带时先校验可选 `platforms` 白名单〔第二级通用兜底需非空白名单包含 `"ytdlp_generic"`，否则返回 HTTP `401`〕，命中进程内新鲜缓存时直接走零槽位缓存快路径，未命中缓存时进入该密钥独立的并发池与等待队列〔第二级通用兜底计入 `slow_concurrency` 慢解析子并发上限〕；不带时命中新鲜缓存走匿名 `Catalog` 池，未命中按两级路由分别进入匿名快解析池、核心慢解析池或独立隔离的 `PARSE_GENERIC` 长尾慢解析池）。
+- **认证**：可选 `Authorization: Bearer <token>`（支持 `owner`、`agent`、`friend` 三种角色；携带时先校验可选 `platforms` 白名单〔第二级通用兜底需非空白名单包含 `"ytdlp_generic"`，否则返回 HTTP `403 FORBIDDEN`〕，命中进程内新鲜缓存时直接走零槽位缓存快路径，未命中缓存时进入该密钥独立的并发池与等待队列〔第二级通用兜底计入 `slow_concurrency` 慢解析子并发上限〕；不带时命中新鲜缓存走匿名 `Catalog` 池，未命中按两级路由分别进入匿名快解析池、核心慢解析池或独立隔离的 `PARSE_GENERIC` 长尾慢解析池）。
 - **查询参数**：
   | 参数名 | 必填 | 约束与说明 |
   | --- | --- | --- |
-  | `schema_version` | **是** | 固定为 `"1.0"`。缺失、数组形式（如 `schema_version[]=`）或值不等于 `"1.0"` 时返回 HTTP `409`（`code: "INVALID_INPUT"`；携带有效 Bearer 凭据时返回明确提示文案 `"请传入必需查询参数 schema_version=1.0（详见 docs/AGENT-API.md）"`，匿名访客保持浏览器刷新提示不变）。 |
+  | `schema_version` | **是** | 固定为 `"1.0"`。缺失、数组形式（如 `schema_version[]=`）或值不等于 `"1.0"` 时返回 HTTP `409`（`code: "SCHEMA_VERSION_MISMATCH"`；携带有效 Bearer 凭据时返回明确提示文案 `"请传入必需查询参数 schema_version=1.0（详见 docs/AGENT-API.md）"`，匿名访客保持浏览器刷新提示不变）。 |
   | `url` | **是** | 作品分享链接或包含单个 `http(s)` 链接的分享口令文本（整体长度 `<= 8192` 字节；海外 `yt-dlp` 平台与第二级通用兜底提取出的 URL 长度 `<= 2048` 字节，且第二级通用兜底额外拒绝 `#fragment`、内网/本机主机名、本站域名及空路径+空查询）。服务端自动提取首个 `http(s)` URL 并剥离尾随标点。 |
   | `platform` | 否 | 指定平台 ID（见 `/api/platforms`）或 `"all"`。省略或传 `"all"` 时执行两级路由：优先按域名命中核心目录；若服务端启用 `DOKITOOL_YTDLP_GENERIC_ENABLED`，未命中核心目录的合法公网链接自动进入第二级通用具名提取器兜底并返回规范化动态 `data.platform`（缓存 TTL 上限 `60s`）。显式指定具体平台 ID 时绝不触发第二级通用兜底，与链接实际平台不一致则返回 HTTP `400`。 |
   | `debug` | 否 | 传 `"1"` 时启用完整规范化诊断视图（保留被默认产品视图折叠的同规格备选 `mux` 等候选）；省略或传其他值均按常规产品视图处理。常规批量下载无需传 `debug=1`。 |
@@ -264,10 +264,10 @@ curl --fail-with-body --silent --show-error --get 'https://snap.example.com/api/
 
 提供当前 `dokitool` 进程自启动以来的请求计数、缓存命中与过期兜底命中（`stale_hits`）、`fast` / `slow` / `generic_slow` / `owner` 四池排队与拒绝计数、按密钥维度的 `api_keys` 池状态与累计计数、`ytdlp` 与 `ytdlp_generic` 并发槽位等待直方图、分舱水位 `ytdlp_pools`（`youtube` / `social` / `generic` / `youtube_ejs`）、16 个核心平台熔断状态列表（`circuit_breakers`）、脱敏热配置生效策略摘要（`runtime_policy`）、抖音与哔哩哔哩上海通道工作状态、端到端解析耗时直方图、只读脱敏运行开关（`runtime`）以及按 `Asia/Shanghai`（UTC+8）统计的近 30 天日桶（`daily`）与近 24 小时时桶（`hourly`）。仅统计聚合计数器、运行开关、策略数值与密钥标识，不含任何 URL、IP、宿主机路径、明文令牌或摘要内容。
 
-- **认证**：**严格要求 `owner` 角色 Bearer 凭据**（`DOKITOOL_OWNER_TOKEN` 隐式 `owner` 密钥或 `DOKITOOL_API_KEYS_FILE` 中的 `role: "owner"` 密钥）。缺失、错误、已停用（`enabled: false`）、格式畸形、超长（`> 1024` 字节）、重复 `Authorization` 头或未配置任何启用密钥时，均扣减匿名单 IP 配额并返回 HTTP `401`（`code: "INVALID_INPUT"`，连续失败第 5 次起返回 HTTP `429`）；携带合法 `agent` 或 `friend` 角色密钥访问时同样返回 HTTP `401`（`code: "INVALID_INPUT"`，`retryable: false`，计入该密钥 `unauthorized` 计数，不扣减匿名单 IP 配额）。**通过 `owner` 鉴权的 `/api/stats` 请求不占用并发槽位，也不计入 `requests` 解析统计**。
+- **认证**：**严格要求 `owner` 角色 Bearer 凭据**（`DOKITOOL_OWNER_TOKEN` 隐式 `owner` 密钥或 `DOKITOOL_API_KEYS_FILE` 中的 `role: "owner"` 密钥）。缺失、错误、已停用（`enabled: false`）、格式畸形、超长（`> 1024` 字节）、重复 `Authorization` 头或未配置任何启用密钥时，均扣减匿名单 IP 配额并返回 HTTP `401`（`code: "UNAUTHORIZED"`，附带 `WWW-Authenticate: Bearer realm="dokitool"`，连续失败第 5 次起返回 HTTP `429`）；携带合法 `agent` 或 `friend` 角色密钥访问时返回 HTTP `403`（`code: "FORBIDDEN"`，`retryable: false`，计入该密钥 `unauthorized` 计数，不扣减匿名单 IP 配额）。**通过 `owner` 鉴权的 `/api/stats` 请求不占用并发槽位，也不计入 `requests` 解析统计**。
 - **HTTP 方法与查询参数**：
-  - 仅允许 `GET`（通过鉴权的非 `GET` 请求返回 HTTP `405 INVALID_INPUT` 及 `Allow: GET` 头）。
-  - 查询参数 `schema_version` **可选**：不带查询串（`GET /api/stats`）或携带 `?schema_version=1.0` 均返回同一结构；若标量 `schema_version` 传入非 `"1.0"` 的其他值（包括空值）则返回 HTTP `409 INVALID_INPUT`；携带任何其他查询键（包括 `?token=...`、`schema_version[]=`）、空 `&` 段或末尾裸 `?`（`/api/stats?`）均返回 HTTP `400 INVALID_INPUT`。
+  - 仅允许 `GET`（通过鉴权的非 `GET` 请求返回 HTTP `405 METHOD_NOT_ALLOWED` 及 `Allow: GET` 头）。
+  - 查询参数 `schema_version` **可选**：不带查询串（`GET /api/stats`）或携带 `?schema_version=1.0` 均返回同一结构；若标量 `schema_version` 传入非 `"1.0"` 的其他值（包括空值）则返回 HTTP `409 SCHEMA_VERSION_MISMATCH`；携带任何其他查询键（包括 `?token=...`、`schema_version[]=`）、空 `&` 段或末尾裸 `?`（`/api/stats?`）均返回 HTTP `400 INVALID_INPUT`。
 - **成功响应（HTTP `200 OK`）示例**：
   ```json
   {
@@ -736,6 +736,7 @@ curl --fail-with-body --silent --show-error --get 'https://snap.example.com/api/
         "shanghai_bilibili": true,
         "bilibili_dash": false,
         "youtube_helper": true,
+        "ejs_mode": "pool",
         "xhs_transport": "chrome131",
         "ytdlp_enabled": true,
         "ytdlp_generic_enabled": false,
@@ -791,7 +792,7 @@ curl --fail-with-body --silent --show-error --get 'https://snap.example.com/api/
   }
   ```
 - **核心统计字段说明**：
-  - `requests.by_platform_code_channel[*]`：仅输出 `count > 0` 的非零组合，按 `(platform, code, channel)` 稳定排序。`platform` 遵循受控规范化模式 `^[a-z0-9][a-z0-9_:-]{0,31}$`（最长 32 字节），覆盖 16 个核心平台 ID、`"unknown"`、上限 64 个动态长尾提取器标识及溢出桶 `"ytdlp_other"`；`code` 为 `"OK"`、11 个公开契约错误码及内部鉴权拒绝码 `"UNAUTHORIZED"`（共 13 个闭合枚举）；`channel` 为 `"anonymous"` 或 `"owner"`（所有通过鉴权的 Bearer 密钥均汇总至 `"owner"` 渠道）。
+  - `requests.by_platform_code_channel[*]`：仅输出 `count > 0` 的非零组合，按 `(platform, code, channel)` 稳定排序。`platform` 遵循受控规范化模式 `^[a-z0-9][a-z0-9_:-]{0,31}$`（最长 32 字节），覆盖 16 个核心平台 ID、`"unknown"`、上限 64 个动态长尾提取器标识及溢出桶 `"ytdlp_other"`；`code` 为 `"OK"` 与 15 个闭合统计结果码（含 `UNAUTHORIZED`、`FORBIDDEN`、`METHOD_NOT_ALLOWED`、`SCHEMA_VERSION_MISMATCH`，共 16 个闭合枚举）；`channel` 为 `"anonymous"` 或 `"owner"`（所有通过鉴权的 Bearer 密钥均汇总至 `"owner"` 渠道）。
   - `admission.{fast,slow,generic_slow,owner}`：`active` 为当前正在执行的请求数，`queued` 为当前在 FIFO 队列等待的请求数，`waited` / `granted` / `timeout` / `full` / `canceled` 为累计入队、获槽、等待超时（`429`）、队列满拒绝（`429`）与客户端中途断开计数（其中 `generic_slow` 独立反映第二级通用具名提取器兜底的 `PARSE_GENERIC` 准入池水位，`owner` 汇总 `owner` 角色池快照并保持向后兼容）。
   - `cache.{total,by_channel.*}.stale_hits`：通过 `stale-if-error` 在熔断打开或上游可重试报错时返回未越界媒体签名过期缓存（`X-DokiTool-Cache: stale`）的累计命中次数。
   - `ytdlp` 与 `ytdlp_generic`：两者采用相同的 `YTDLPStatsSnapshot` 结构，分别反映核心海外提取器共享并发槽位与第二级通用具名提取器独立隔离并发槽位；未启用第二级通用兜底时，`ytdlp_generic.enabled` 为 `false` 且其余字段为 `0`。
@@ -800,8 +801,9 @@ curl --fail-with-body --silent --show-error --get 'https://snap.example.com/api/
   - `runtime_policy`：只读脱敏返回当前生效的运行时热配置策略摘要（`config_file_active`、`reload_count`、`last_reloaded_at`、各分舱并发数、快池单平台上限、熔断开关与手动止血列表 `disabled_platforms`、缓存 TTL 秒数；绝不泄露任何本地文件路径或密钥）。
   - `api_keys[*]`：按配置顺序返回每把已注册 API 密钥（最多 `64` 项，未配置时为空数组 `[]`；已停用密钥仍以 `enabled: false` 保留在列表中，绝不返回令牌或 SHA-256 摘要）的实时并发与累计指标，包含固定 22 个字段：`id`、`role`（`"owner"` / `"agent"` / `"friend"`）、`enabled`、`active`、`slow_active`、`queued`、`concurrency_limit`、`slow_concurrency_limit`、`queue_limit`、`requests_total`、`ok`、`errors`、`cache_hits`（零槽位缓存快路径命中次数）、`rate_limited`、`unauthorized`（角色或平台白名单拦截次数）、`waited`、`granted`、`timeout`、`full`、`canceled`、`wait_ms_total`、`wait_ms_max`。`SIGHUP` 热重载时，相同 `id` 的密钥自动延续累计计数。
   - `shanghai`：`mode` 为 `"off"` / `"direct"` / `"pull"`；`pull` 模式下 `waiting_workers` 反映当前空闲待命的上海 `shanghai-resolver` 工作协程数，`connected_nodes` 反映当前在 `waiting ∪ pending` 集合中瞬时观测到的去重活跃 `node_id` 数量（整数低基数指标，不暴露节点名称或 IP；未配置 `-node-id` 的多台旧版节点折叠计入 `"default"` 记为 `1`，已认领但节点失联的在途租约在其超时清理前仍会计入；该指标不是基于心跳的集群成员注册表），`hits` 与 `fallbacks` 反映上海国内线路命中与回退本地解析次数，`by_platform.{douyin,bilibili}` 按平台分别统计抖音与哔哩哔哩的上海通道命中、排队与回退次数（哔哩哔哩上海通道受主后端独立开关 `DOKITOOL_SHANGHAI_BILIBILI` 控制，默认关闭时 `by_platform.bilibili` 各项保持为 `0`）。
-  - `runtime`：只读脱敏返回 11 项运行开关（`version`、`shanghai_mode`、`shanghai_bilibili`、`bilibili_dash`、`youtube_helper`、`xhs_transport`、`ytdlp_enabled`、`ytdlp_generic_enabled`、`tbvideo_pipigx`、`tbvideo_zuiyou`、`stats_persistence_enabled`），绝不泄露任何宿主机路径、IP、URL 或凭据。
-  - `daily` 与 `hourly`：分别按 `Asia/Shanghai`（UTC+8）自然日与整点升序返回滚动统计桶（线上响应固定包含近 30 天日桶与近 24 小时时桶，上方示例为便于阅读仅展示单日/单小时条目）；`daily[*]` 含 `date`（`YYYY-MM-DD`）、`total`、`ok`、`failed`、`cache_hits`、`shanghai_hits`、`latency_ms`（`p50_ms` / `p95_ms` / `max_ms`）及非空平台字典 `by_platform`（各平台含 `total`、`ok`、`failed`、`by_code`、`p95_ms`），`hourly[*]` 含 `hour_start`（RFC 3339 `+08:00`）、`total`、`ok`、`failed`、`cache_hits`。配置 `DOKITOOL_STATS_SNAPSHOT_PATH` 后，日桶与时桶会按原子落盘策略跨重启保留（见 [CONFIGURATION.md](CONFIGURATION.md)）。
+  - `runtime`：只读脱敏返回 12 项运行开关（`version`、`shanghai_mode`、`shanghai_bilibili`、`bilibili_dash`、`youtube_helper`、`ejs_mode`、`xhs_transport`、`ytdlp_enabled`、`ytdlp_generic_enabled`、`tbvideo_pipigx`、`tbvideo_zuiyou`、`stats_persistence_enabled`），绝不泄露任何宿主机路径、IP、URL 或凭据。
+  - `parse_latency_cold_ms`：仅统计真实回源（未命中解析缓存）的端到端延迟直方图，避免热缓存命中拉低冷解析 P50/P95 延迟观感。
+  - `daily` 与 `hourly`：分别按 `Asia/Shanghai`（UTC+8）自然日与整点升序返回滚动统计桶（线上响应固定包含近 30 天日桶与近 24 小时时桶，上方示例为便于阅读仅展示单日/单小时条目）；`daily[*]` 含 `date`（`YYYY-MM-DD`）、`total`、`ok`、`failed`、`cache_hits`、`shanghai_hits`、`latency_ms`（`p50_ms` / `p95_ms` / `max_ms`）及非空平台字典 `by_platform`（各平台含 `total`、`ok`、`failed`、`by_code`、`p95_ms` 以及可选冷/热细分字段 `cache_hits`、`p50_ms`、`max_ms`、`cold_ok`、`cold_p50_ms`、`cold_p95_ms`、`cold_max_ms`），`hourly[*]` 含 `hour_start`（RFC 3339 `+08:00`）、`total`、`ok`、`failed`、`cache_hits`。配置 `DOKITOOL_STATS_SNAPSHOT_PATH` 后，日桶与时桶会按原子落盘策略跨重启保留（见 [CONFIGURATION.md](CONFIGURATION.md)）。
   - 直方图（`HistogramSnapshot`）：`buckets` 键集合固定为 `<=10`、`<=50`、`<=100`、`<=250`、`<=500`、`<=1000`、`<=2500`、`<=5000`、`<=10000`、`<=30000`、`+Inf`（单位毫秒，采用 Prometheus 风格的**累积上界桶**，单调不减且 `buckets["+Inf"] == count`）。
 
 ---
@@ -876,8 +878,10 @@ Agent **必须结合 HTTP 状态码与 `error.code` 执行确定性分支处理*
 
 | HTTP 状态码 | `code` / `error.code` | `retryable` | 触发原因 | Agent 标准处置动作 |
 | --- | --- | --- | --- | --- |
-| **`401`** | `INVALID_INPUT` | `false` | `Authorization` 令牌错误、命中已停用密钥（`enabled: false`）、格式非法、超长（`> 1024 B`）、重复发送、服务端未启用任何密钥（上述情形还会扣减匿名单 IP 突发配额），或合法 `agent` / `friend` 密钥调用 `/api/stats`、或密钥请求超出其 `platforms` 平台白名单 | **立即中止任务或核查密钥权限范围**：若为无效凭据或 `/api/stats` 角色不符，检查环境变量与目标服务端配置，**严禁对同一无效凭据循环重试**；若为 `platforms` 白名单限制，仅向允许平台发送请求。 |
-| `400` / `405` / `409` / `410` | `INVALID_INPUT` | `false` | 缺少/非法 `url` 或 `item_id`、`/api/stats` 携带未知查询参数、`platform` 与链接不匹配、抖音合集 `mix_id`、小红书缺失 `xsec_token`、X `t.co` 短链未指向有效推文页、Facebook `fb.watch` 短链、`schema_version` 不匹配（`409`）、方法错误（`405`）、旧路径退役（`410`） | **不重试**；将该条输入标记为永久输入错误（`failed_permanent`）并继续处理下一条 URL。 |
+| **`401`** | `UNAUTHORIZED` | `false` | `Authorization` 令牌错误、命中已停用密钥（`enabled: false`）、格式非法、超长（`> 1024 B`）、重复发送或服务端未启用任何密钥（附带 `WWW-Authenticate: Bearer realm="dokitool"`，扣减匿名单 IP 突发配额） | **立即中止整个任务并告警**：检查环境变量与目标服务端配置，**严禁对同一无效凭据循环重试**。 |
+| **`403`** | `FORBIDDEN` | `false` | 合法 `agent` / `friend` 密钥调用仅限 `owner` 的 `/api/stats` / `/api/monitor/patrol`，密钥请求超出 `platforms` 白名单，或跨站请求触发防 CSRF 拦截（不扣减匿名单 IP 配额） | **不重试且不熔断全局凭据**：核查密钥角色与 `platforms` 白名单配置，仅向允许平台发送请求。 |
+| `400` | `INVALID_INPUT` | `false` | 缺少/非法 `url` 或 `item_id`、`/api/stats` 携带未知查询参数、`platform` 与链接不匹配、抖音合集 `mix_id`、小红书缺失 `xsec_token`、X `t.co` 短链未指向有效推文页、Facebook `fb.watch` 短链 | **不重试**；将该条输入标记为永久输入错误（`failed_permanent`）并继续处理下一条 URL。 |
+| `404` / `405` / `409` / `410` / `413` / `415` | `NOT_FOUND` / `METHOD_NOT_ALLOWED` / `SCHEMA_VERSION_MISMATCH` / `ENDPOINT_GONE` / `PAYLOAD_TOO_LARGE` / `UNSUPPORTED_MEDIA_TYPE` | `false` | 未知路由（`404 NOT_FOUND`）、HTTP 方法错误（`405 METHOD_NOT_ALLOWED`）、`schema_version` 缺失/不匹配（`409 SCHEMA_VERSION_MISMATCH`）、旧路径退役（`410 ENDPOINT_GONE`）、请求体超 512 KiB（`413 PAYLOAD_TOO_LARGE`）、非 JSON `Content-Type`（`415 UNSUPPORTED_MEDIA_TYPE`） | **不重试**；修正客户端请求路径、方法、契约版本或请求头。 |
 | `400` | `UNSUPPORTED_PLATFORM` | `false` | 链接域名不在支持目录（如未接入网站），或目标平台在当前实例未启用 | **不重试**；标记为不支持平台并跳过。 |
 | `404` | `NO_MEDIA` | `false` | 帖子公开存在但不含受支持媒体（如 X 纯文本推文、仅含不受支持流格式的作品） | **不重试**；标记为无媒体作品并跳过。 |
 | `404` | `CONTENT_UNAVAILABLE` | `false` | 作品已删除、不存在，或请求的 `item_id` 不存在（服务端会负缓存 `10s`） | **不重试**；标记为作品不可用并跳过。 |
@@ -959,9 +963,9 @@ python3 tools/dokitool-agent/dokitool_agent.py verify-auth \
 | 探测项 | 请求路径 | `agent` 角色预期结果 |
 | --- | --- | --- |
 | `catalog_access` | `GET /api/platforms?schema_version=1.0` | `HTTP 200 OK`（`PASS`） |
-| `stats_role_isolation` | `GET /api/stats?schema_version=1.0` | `HTTP 401 INVALID_INPUT`（`retryable: false`，确认非 `owner` 隔离） |
-| `patrol_role_isolation` | `GET /api/monitor/patrol?schema_version=1.0` | `HTTP 401 INVALID_INPUT`（`PASS`；若旧版后端返回 `404` 默认标为 `UNVERIFIED` 而非 `PASS`，传 `--require-patrol` 时严格判 `FAIL`） |
+| `stats_role_isolation` | `GET /api/stats?schema_version=1.0` | `HTTP 403 FORBIDDEN`（`retryable: false`，确认非 `owner` 隔离） |
+| `patrol_role_isolation` | `GET /api/monitor/patrol?schema_version=1.0` | `HTTP 403 FORBIDDEN`（`PASS`；若旧版后端返回 `404` 默认标为 `UNVERIFIED` 而非 `PASS`，传 `--require-patrol` 时严格判 `FAIL`） |
 | `authorized_parse` | `GET /api/parse`（白名单内平台） | `HTTP 200 OK`（未传 `--authorized-url` 时显式标为 `SKIP` 且 `verified: false`） |
-| `forbidden_platform_scope` | `GET /api/parse`（白名单外平台） | `HTTP 401 INVALID_INPUT`（`retryable: false`；未传 `--forbidden-url` 时显式标为 `SKIP` 且 `verified: false`） |
+| `forbidden_platform_scope` | `GET /api/parse`（白名单外平台） | `HTTP 403 FORBIDDEN`（`retryable: false`；未传 `--forbidden-url` 时显式标为 `SKIP` 且 `verified: false`） |
 
 无 `FAIL` 项时退出码为 `0`（全部 5 项均实测通过时 `verified: true`）；若误用 `owner` 密钥、白名单配置漂移或在 `--require-patrol` 下巡检路由返回 `404`，工具将返回退出码 `1` 并明确标出不匹配的探测项。

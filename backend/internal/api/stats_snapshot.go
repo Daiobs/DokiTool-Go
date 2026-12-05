@@ -51,12 +51,18 @@ func normalizeXHSTransport(raw string) string {
 	}
 }
 
-func normalizeRuntimeConfig(cfg RuntimeConfigSnapshot, shSnap shresolver.StatsSnapshot, hasShSrc bool) RuntimeConfigSnapshot {
+func normalizeRuntimeConfig(cfg RuntimeConfigSnapshot, shSnap shresolver.StatsSnapshot, hasShSrc bool, ytHelperSnap YouTubeHelperStatsSnapshot) RuntimeConfigSnapshot {
 	cfg.Version = sanitizeVersionString(cfg.Version)
 	cfg.ShanghaiMode = normalizeShanghaiMode(cfg.ShanghaiMode)
 	if cfg.ShanghaiMode == "off" && hasShSrc {
 		if inferred := normalizeShanghaiMode(shSnap.Mode); inferred != "off" {
 			cfg.ShanghaiMode = inferred
+		}
+	}
+	cfg.EJSMode = normalizeEJSMode(cfg.EJSMode)
+	if cfg.EJSMode == "off" && ytHelperSnap.Enabled {
+		if inferred := normalizeEJSMode(ytHelperSnap.EJSPool.Mode); inferred != "off" {
+			cfg.EJSMode = inferred
 		}
 	}
 	cfg.XHSTransport = normalizeXHSTransport(cfg.XHSTransport)
@@ -118,12 +124,13 @@ func (s *Stats) Snapshot() StatsSnapshot {
 				ByPlatformCodeChannel: make([]PlatformOutcomeCount, 0),
 			},
 			APIKeys:               make([]APIKeyStatsSnapshot, 0),
+			YouTubeHelper:         YouTubeHelperStatsSnapshot{EJSPool: EJSPoolStatsSnapshot{Mode: "off"}},
 			TikTok:                TikTokRiskStatsSnapshot{TransportMode: "standard"},
 			CircuitBreakers:       (*circuitBreakerManager)(nil).Snapshot(nowRaw),
 			GenericCircuitBreaker: (*circuitBreakerManager)(nil).GenericSnapshot(nowRaw),
 			RuntimePolicy:         defaultRuntimePolicySummary(),
 			Shanghai:              toAPIShanghaiStats(shOff),
-			Runtime:               normalizeRuntimeConfig(RuntimeConfigSnapshot{}, shOff, false),
+			Runtime:               normalizeRuntimeConfig(RuntimeConfigSnapshot{}, shOff, false, YouTubeHelperStatsSnapshot{EJSPool: EJSPoolStatsSnapshot{Mode: "off"}}),
 			Daily:                 emptyDailyBuckets(nowRaw),
 			Hourly:                emptyHourlyBuckets(nowRaw),
 		}
@@ -189,6 +196,7 @@ func (s *Stats) Snapshot() StatsSnapshot {
 	ytdlpYoutubeSrc := s.ytdlpYoutubeSrc
 	ytdlpSocialSrc := s.ytdlpSocialSrc
 	ytdlpGenericCompSrc := s.ytdlpGenericCompSrc
+	ytdlpEJSSrc := s.ytdlpEJSSrc
 	ytHelperSrc := s.ytHelperSrc
 	tiktokRiskSrc := s.tiktokRiskSrc
 	shSrc := s.shSrc
@@ -218,7 +226,7 @@ func (s *Stats) Snapshot() StatsSnapshot {
 		ytdlpGenericSnap = ytdlpGenericSrc.StatsSnapshot()
 	}
 
-	var ytHelperSnap YouTubeHelperStatsSnapshot
+	ytHelperSnap := YouTubeHelperStatsSnapshot{EJSPool: EJSPoolStatsSnapshot{Mode: "off"}}
 	if ytHelperSrc != nil {
 		ytHelperSnap = toAPIYouTubeHelperStats(ytHelperSrc.HelperStatsSnapshot())
 	}
@@ -324,7 +332,7 @@ func (s *Stats) Snapshot() StatsSnapshot {
 		hourly[i] = s.hourly[hourlySlotIndex(hID)].snapshotForHour(hID)
 	}
 
-	runtimeCfg := normalizeRuntimeConfig(s.runtimeCfg, shSnap, shSrc != nil)
+	runtimeCfg := normalizeRuntimeConfig(s.runtimeCfg, shSnap, shSrc != nil, ytHelperSnap)
 	runtimePolicy := cloneRuntimePolicySummary(s.runtimePolicy)
 	s.mu.Unlock()
 
@@ -339,12 +347,16 @@ func (s *Stats) Snapshot() StatsSnapshot {
 		YouTube:    buildYTDLPCompartmentSnapshot(admYT, admSrc != nil, ytdlpYoutubeSrc, ytFallbackEnabled),
 		Social:     buildYTDLPCompartmentSnapshot(admSocial, admSrc != nil, ytdlpSocialSrc, socialFallbackEnabled),
 		Generic:    buildYTDLPCompartmentSnapshot(admGeneric, admSrc != nil, genericSrcForComp, genericFallbackEnabled),
-		YouTubeEJS: buildYTDLPCompartmentSnapshot(admEJS, admSrc != nil, nil, runtimeCfg.YouTubeHelper),
+		YouTubeEJS: buildYTDLPCompartmentSnapshot(admEJS, admSrc != nil, ytdlpEJSSrc, runtimeCfg.YouTubeHelper || ytHelperSnap.Enabled),
 	}
 
 	latAnon := s.latency[chAnonIdx].snapshot()
 	latOwner := s.latency[chOwnerIdx].snapshot()
 	latTotal := mergeHistograms(latAnon, latOwner)
+
+	coldAnon := s.coldLatency[chAnonIdx].snapshot()
+	coldOwner := s.coldLatency[chOwnerIdx].snapshot()
+	coldTotal := mergeHistograms(coldAnon, coldOwner)
 
 	return StatsSnapshot{
 		StartedAt:     s.startedAt.Format(time.RFC3339),
@@ -381,6 +393,10 @@ func (s *Stats) Snapshot() StatsSnapshot {
 		ParseLatencyMS: LatencyStatsSnapshot{
 			Total:     latTotal,
 			ByChannel: LatencyChannelBreakdown{Anonymous: latAnon, Owner: latOwner},
+		},
+		ParseLatencyColdMS: LatencyStatsSnapshot{
+			Total:     coldTotal,
+			ByChannel: LatencyChannelBreakdown{Anonymous: coldAnon, Owner: coldOwner},
 		},
 		Runtime: runtimeCfg,
 		Daily:   daily,

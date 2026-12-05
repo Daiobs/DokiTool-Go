@@ -209,11 +209,11 @@ func finalizePublicEnvelope(ctx context.Context, payload unified.Object, now int
 		return unified.ContractError("UPSTREAM_TIMEOUT", "TikTok 解析超时，请稍后重试", true), http.StatusGatewayTimeout
 	}
 	if err := unified.ValidateEnvelopeAt(payload, now); err != nil {
-		return unified.ContractError("INTERNAL_ERROR", "解析接口合同校验失败", false), http.StatusBadGateway
+		return unified.ContractError("INTERNAL_ERROR", "解析接口合同校验失败", false), http.StatusInternalServerError
 	}
 	payload = unified.PublicView(payload, debug, now)
 	if err := unified.ValidateEnvelopeAt(payload, now); err != nil {
-		return unified.ContractError("INTERNAL_ERROR", "解析接口合同校验失败", false), http.StatusBadGateway
+		return unified.ContractError("INTERNAL_ERROR", "解析接口合同校验失败", false), http.StatusInternalServerError
 	}
 	return payload, http.StatusOK
 }

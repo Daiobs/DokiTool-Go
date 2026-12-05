@@ -4,8 +4,12 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log"
+	"mime"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -352,8 +356,9 @@ func (h *Handler) HasFreshCachedParse(path, rawQuery string) bool {
 }
 
 type cachedParseProbe struct {
-	key      cacheKey
-	platform string
+	key           cacheKey
+	platform      string
+	resolveItemID string
 }
 
 func (h *Handler) peekFreshCachedParse(path, rawQuery string) (cachedParseProbe, bool) {
@@ -362,10 +367,23 @@ func (h *Handler) peekFreshCachedParse(path, rawQuery string) (cachedParseProbe,
 	if !ok {
 		return cachedParseProbe{}, false
 	}
-	if !h.cache.fresh(ck, h.now()) {
-		return cachedParseProbe{}, false
+	now := h.now()
+	if h.cache.fresh(ck, now) {
+		return cachedParseProbe{key: ck, platform: platform}, true
 	}
-	return cachedParseProbe{key: ck, platform: platform}, true
+	if ck.route == "/api/resolve" && platform != "bilibili" && ck.itemID != "" {
+		parseKey := cacheKey{
+			route:    "/api/parse",
+			platform: ck.platform,
+			url:      ck.url,
+			itemID:   "",
+			debug:    ck.debug,
+		}
+		if res, fresh := h.cache.getFresh(parseKey, now); fresh && res.status == http.StatusOK && res.code == "OK" {
+			return cachedParseProbe{key: parseKey, platform: platform, resolveItemID: ck.itemID}, true
+		}
+	}
+	return cachedParseProbe{}, false
 }
 
 // tryServeFreshCachedParse serves a GET /api/parse or /api/resolve directly
@@ -378,15 +396,11 @@ func (h *Handler) tryServeFreshCachedParse(w http.ResponseWriter, r *http.Reques
 	if r.Method != http.MethodGet {
 		return false
 	}
-	snap := h.currentPolicySnapshot()
-	ck, platform, ok := h.deriveCacheableParseKeyWithPolicy(r.URL.EscapedPath(), r.URL.RawQuery, snap)
+	probe, ok := h.peekFreshCachedParse(r.URL.EscapedPath(), r.URL.RawQuery)
 	if !ok {
 		return false
 	}
-	return h.tryServeFreshCachedParseProbe(w, r, key, wallStart, cachedParseProbe{
-		key:      ck,
-		platform: platform,
-	})
+	return h.tryServeFreshCachedParseProbe(w, r, key, wallStart, probe)
 }
 
 func (h *Handler) tryServeFreshCachedParseProbe(w http.ResponseWriter, r *http.Request, key *apiKeyEntry, wallStart time.Time, probe cachedParseProbe) bool {
@@ -400,8 +414,8 @@ func (h *Handler) tryServeFreshCachedParseProbe(w http.ResponseWriter, r *http.R
 	reqMeta := parseRequestMetaForRequest(r, probe.platform)
 	if key != nil && !key.AllowsPlatform(probe.platform) {
 		key.recordUnauthorized()
-		h.recordParseTelemetry(probe.platform, "", OutcomeUnauthorized, ChannelOwner, reqMeta, time.Since(wallStart))
-		rejectUnauthorizedWithMessage(w, r, parser, "当前凭据无权访问该平台")
+		h.recordParseTelemetry(probe.platform, "", OutcomeForbidden, ChannelOwner, reqMeta, time.Since(wallStart))
+		rejectForbiddenWithMessage(w, r, parser, "当前凭据无权访问该平台")
 		return true
 	}
 	// Re-read the current policy snapshot after any queue wait so SIGHUP hot-reloads
@@ -418,6 +432,19 @@ func (h *Handler) tryServeFreshCachedParseProbe(w http.ResponseWriter, r *http.R
 	}
 	if probe.platform == "youtube" && snap.Cache.YouTubeParseTTL <= 0 {
 		return false
+	}
+	if probe.resolveItemID != "" {
+		res, ok := h.projectResolveFromParseCacheEntry(probe.key, probe.resolveItemID)
+		if !ok {
+			return false
+		}
+		h.stats.recordCachedParseWithMeta(probe.platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
+		if key != nil {
+			key.recordCachedParseStatus(res.status)
+		}
+		w.Header().Set("X-DokiTool-Cache", "hit")
+		writeResponse(w, res)
+		return true
 	}
 	res, fresh := h.cache.getFresh(probe.key, h.now())
 	if !fresh {
@@ -539,10 +566,22 @@ func Status(payload unified.Object) int {
 		return 200
 	case "INVALID_INPUT", "UNSUPPORTED_PLATFORM":
 		return 400
-	case "NO_MEDIA", "CONTENT_UNAVAILABLE":
-		return 404
-	case "UPSTREAM_BLOCKED":
+	case "UNAUTHORIZED":
+		return 401
+	case "FORBIDDEN", "UPSTREAM_BLOCKED":
 		return 403
+	case "NOT_FOUND", "NO_MEDIA", "CONTENT_UNAVAILABLE":
+		return 404
+	case "METHOD_NOT_ALLOWED":
+		return 405
+	case "SCHEMA_VERSION_MISMATCH":
+		return 409
+	case "ENDPOINT_GONE":
+		return 410
+	case "PAYLOAD_TOO_LARGE":
+		return 413
+	case "UNSUPPORTED_MEDIA_TYPE":
+		return 415
 	case "RATE_LIMITED":
 		return 429
 	case "UPSTREAM_TIMEOUT":
@@ -556,7 +595,47 @@ func Status(payload unified.Object) int {
 	}
 }
 
-var internalEncodeErrorBody = []byte(`{"schema_version":"1.0","code":"INTERNAL_ERROR","error":{"code":"INTERNAL_ERROR","message":"响应编码失败"}}`)
+var internalEncodeErrorBody = []byte(`{"schema_version":"1.0","code":"INTERNAL_ERROR","error":{"code":"INTERNAL_ERROR","message":"响应编码失败","retryable":false}}`)
+
+var validRequestIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{8,64}$`)
+
+func ensureRequestID(w http.ResponseWriter, r *http.Request) string {
+	if existing := w.Header().Get("X-Request-Id"); existing != "" {
+		return existing
+	}
+	var reqID string
+	if r != nil {
+		if incoming := strings.TrimSpace(r.Header.Get("X-Request-Id")); validRequestIDPattern.MatchString(incoming) {
+			reqID = incoming
+		}
+	}
+	if reqID == "" {
+		var buf [8]byte
+		if _, err := rand.Read(buf[:]); err == nil {
+			reqID = hex.EncodeToString(buf[:])
+		} else {
+			reqID = strconv.FormatInt(time.Now().UnixNano(), 16)
+		}
+	}
+	w.Header().Set("X-Request-Id", reqID)
+	return reqID
+}
+
+func isJSONContentType(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(trimmed)
+	return err == nil && strings.EqualFold(mediaType, "application/json")
+}
+
+func isCrossSiteFetch(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site")
+}
 
 func encodeResponse(status int, payload unified.Object) (cachedResponse, bool) {
 	body, err := unified.Encode(payload)
@@ -606,13 +685,33 @@ func send(w http.ResponseWriter, status int, payload unified.Object) {
 	writeResponse(w, res)
 }
 
+func contractErrorWithCode(code, message string, retryable bool) unified.Object {
+	out := unified.ContractError(code, message, retryable)
+	unified.Map(out["error"])["retryable"] = retryable
+	return out
+}
+
 func contractErrorForStatus(status int, message string) unified.Object {
 	code := "UPSTREAM_INVALID_RESPONSE"
 	switch status {
-	case 400, 401, 404, 405, 409, 410:
+	case 400:
 		code = "INVALID_INPUT"
+	case 401:
+		code = "UNAUTHORIZED"
 	case 403:
 		code = "UPSTREAM_BLOCKED"
+	case 404:
+		code = "NOT_FOUND"
+	case 405:
+		code = "METHOD_NOT_ALLOWED"
+	case 409:
+		code = "SCHEMA_VERSION_MISMATCH"
+	case 410:
+		code = "ENDPOINT_GONE"
+	case 413:
+		code = "PAYLOAD_TOO_LARGE"
+	case 415:
+		code = "UNSUPPORTED_MEDIA_TYPE"
 	case 429:
 		code = "RATE_LIMITED"
 	case 500:
@@ -622,21 +721,53 @@ func contractErrorForStatus(status int, message string) unified.Object {
 	case 504:
 		code = "UPSTREAM_TIMEOUT"
 	}
-	out := unified.ContractError(code, message, status == 429 || status == 502 || status == 504)
-	if status == http.StatusUnauthorized {
+	retryable := code == "RATE_LIMITED" || code == "UPSTREAM_TIMEOUT" || code == "UPSTREAM_UNAVAILABLE"
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		out := unified.ContractError(code, message, false)
 		unified.Map(out["error"])["retryable"] = false
+		return out
 	}
-	return out
+	return unified.ContractError(code, message, retryable)
 }
 
 func sendError(w http.ResponseWriter, status int, message string) {
+	if status == http.StatusUnauthorized && w.Header().Get("WWW-Authenticate") == "" {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="dokitool"`)
+	}
 	send(w, status, contractErrorForStatus(status, message))
 }
 
+func sendForbidden(w http.ResponseWriter, message string) {
+	send(w, http.StatusForbidden, contractErrorWithCode(OutcomeForbidden, message, false))
+}
+
+var healthzOKBody = []byte(`{"status":"ok"}`)
+
+func serveHealthz(w http.ResponseWriter, r *http.Request) {
+	ensureRequestID(w, r)
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		sendError(w, http.StatusMethodNotAllowed, "仅支持 GET 或 HEAD 请求")
+		return
+	}
+	w.Header().Del("Access-Control-Allow-Origin")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(healthzOKBody)
+	}
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	ensureRequestID(w, r)
 	path := r.URL.EscapedPath()
 	kind := classify(path)
 	switch kind {
+	case healthRoute:
+		serveHealthz(w, r)
+		return
 	case statsRoute:
 		h.serveStats(w, r)
 		return
@@ -670,7 +801,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		if isParse {
 			p := h.ParsePlatform(r.URL.RawQuery)
-			h.stats.recordParseWithMeta(p, "INVALID_INPUT", channel, parseRequestMetaForRequest(r, p), time.Since(wallStart))
+			h.stats.recordParseWithMeta(p, "METHOD_NOT_ALLOWED", channel, parseRequestMetaForRequest(r, p), time.Since(wallStart))
 		}
 		w.Header().Set("Allow", "GET")
 		sendError(w, 405, "仅支持 GET 请求")
@@ -680,7 +811,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !scalar || version != unified.SchemaVersion {
 		if isParse {
 			p := h.ParsePlatform(r.URL.RawQuery)
-			h.stats.recordParseWithMeta(p, "INVALID_INPUT", channel, parseRequestMetaForRequest(r, p), time.Since(wallStart))
+			h.stats.recordParseWithMeta(p, "SCHEMA_VERSION_MISMATCH", channel, parseRequestMetaForRequest(r, p), time.Since(wallStart))
 		}
 		sendError(w, 409, schemaVersionConflictMessage(r.Context()))
 		return
@@ -736,8 +867,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if authKey, viaAdm := authKeyFromContext(r.Context()); authKey != nil && !viaAdm {
 			authKey.recordUnauthorized()
 		}
-		h.recordParseTelemetry(platform, "", OutcomeUnauthorized, channel, reqMeta, time.Since(wallStart))
-		sendError(w, http.StatusUnauthorized, "当前凭据无权访问该平台")
+		h.recordParseTelemetry(platform, "", OutcomeForbidden, channel, reqMeta, time.Since(wallStart))
+		sendForbidden(w, "当前凭据无权访问该平台")
 		return
 	}
 	itemID, scalarID := queryValue(r.URL.RawQuery, "item_id")
@@ -789,14 +920,96 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeResponse(w, res)
 		return
 	}
+	normURL := normalizeCacheURL(platform, parseSource)
+	if path == "/api/resolve" && platform != "bilibili" && h.tryServeNonBilibiliResolveFromParseCache(w, r, platform, normURL, resolveItemID, debugView, channel, reqMeta, wallStart) {
+		return
+	}
 	key := cacheKey{
 		route:    path,
 		platform: platform,
-		url:      normalizeCacheURL(platform, parseSource),
+		url:      normURL,
 		itemID:   resolveItemID,
 		debug:    debugView,
 	}
 	h.serveCachedParse(w, r, key, path, platform, parseSource, resolveItemID, debugView, channel, reqMeta, wallStart)
+}
+
+// projectResolveFromParseCacheEntry projects a fresh cached /api/parse OK response
+// into a validated /api/resolve response for the requested item_id without invoking upstream.
+func (h *Handler) projectResolveFromParseCacheEntry(parseKey cacheKey, itemID string) (cachedResponse, bool) {
+	if h == nil || h.cache == nil || h.cache.cfg.Disabled {
+		return cachedResponse{}, false
+	}
+	cachedParse, ok := h.cache.getFresh(parseKey, h.now())
+	if !ok || cachedParse.status != http.StatusOK || cachedParse.code != "OK" {
+		return cachedResponse{}, false
+	}
+	dec := json.NewDecoder(strings.NewReader(string(cachedParse.body)))
+	dec.UseNumber()
+	var payload unified.Object
+	if err := dec.Decode(&payload); err != nil {
+		return cachedResponse{}, false
+	}
+	data := unified.Map(payload["data"])
+	if data == nil {
+		return cachedResponse{}, false
+	}
+	found := false
+	for _, value := range unified.Slice(data["items"]) {
+		item := unified.Map(value)
+		if unified.Str(item["id"]) == itemID && (item["state"] == nil || item["state"] == "ready") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		notFound := unified.ContractError("CONTENT_UNAVAILABLE", "请求的媒体条目暂时不可用", false)
+		res, _ := encodeResponse(http.StatusNotFound, notFound)
+		return res, true
+	}
+	data["default_item_id"] = itemID
+	if err := unified.ValidateEnvelopeAt(payload, h.now().Unix()); err != nil {
+		return cachedResponse{}, false
+	}
+	res, ok := encodeResponse(http.StatusOK, payload)
+	if !ok {
+		return cachedResponse{}, false
+	}
+	res.platform = cachedParse.platform
+	res.multiItem = cachedParse.multiItem
+	return res, true
+}
+
+// tryServeNonBilibiliResolveFromParseCache prevents anonymous /api/resolve requests for
+// non-deferred platforms (e.g. douyin/xhs/kuaishou) from bypassing the warm /api/parse cache
+// to re-trigger upstream fetches or Shanghai leases.
+func (h *Handler) tryServeNonBilibiliResolveFromParseCache(
+	w http.ResponseWriter,
+	r *http.Request,
+	platform, normURL, itemID string,
+	debug bool,
+	channel string,
+	reqMeta parseRequestMeta,
+	wallStart time.Time,
+) bool {
+	parseKey := cacheKey{
+		route:    "/api/parse",
+		platform: platform,
+		url:      normURL,
+		itemID:   "",
+		debug:    debug,
+	}
+	res, ok := h.projectResolveFromParseCacheEntry(parseKey, itemID)
+	if !ok {
+		return false
+	}
+	if authKey, _ := authKeyFromContext(r.Context()); authKey != nil {
+		authKey.counters.cacheHits.Add(1)
+	}
+	h.stats.recordCachedParseWithMeta(platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
+	w.Header().Set("X-DokiTool-Cache", "hit")
+	writeResponse(w, res)
+	return true
 }
 
 func (h *Handler) serveCachedParse(

@@ -48,7 +48,14 @@ const CODE_SHORT_LABELS_ZH: Readonly<Record<string, string>> = {
   NETWORK_ERROR: "网络连接异常",
   CONTENT_UNAVAILABLE: "内容不可访问/已删除",
   NO_MEDIA: "未检测到可下载媒体",
-  UNAUTHORIZED: "凭据无效或权限不足",
+  UNAUTHORIZED: "凭据无效或已过期",
+  FORBIDDEN: "当前凭据权限不足或平台未授权",
+  NOT_FOUND: "请求的接口路径不存在",
+  METHOD_NOT_ALLOWED: "不支持的 HTTP 请求方法",
+  SCHEMA_VERSION_MISMATCH: "接口契约版本不匹配，请刷新页面",
+  ENDPOINT_GONE: "旧版接口已下线，请刷新页面",
+  PAYLOAD_TOO_LARGE: "请求体体积超出上限",
+  UNSUPPORTED_MEDIA_TYPE: "请求 Content-Type 不受支持",
   SERVICE_NOT_CONFIGURED: "服务端该能力未启用",
   UPSTREAM_UNAVAILABLE: "上游服务暂不可用",
   UPSTREAM_INVALID_RESPONSE: "上游返回异常结构",
@@ -67,7 +74,14 @@ const CODE_SHORT_LABELS_EN: Readonly<Record<string, string>> = {
   NETWORK_ERROR: "Network error",
   CONTENT_UNAVAILABLE: "Content unavailable or private",
   NO_MEDIA: "No downloadable media found",
-  UNAUTHORIZED: "Invalid credentials or scope",
+  UNAUTHORIZED: "Invalid or expired credentials",
+  FORBIDDEN: "Insufficient role or platform scope",
+  NOT_FOUND: "API endpoint not found",
+  METHOD_NOT_ALLOWED: "HTTP method not allowed",
+  SCHEMA_VERSION_MISMATCH: "API schema version mismatch",
+  ENDPOINT_GONE: "Deprecated API endpoint retired",
+  PAYLOAD_TOO_LARGE: "Request payload too large",
+  UNSUPPORTED_MEDIA_TYPE: "Unsupported Content-Type",
   SERVICE_NOT_CONFIGURED: "Server capability disabled",
   UPSTREAM_UNAVAILABLE: "Upstream temporarily unavailable",
   UPSTREAM_INVALID_RESPONSE: "Unexpected upstream response",
@@ -102,7 +116,7 @@ export function classifyErrorCategory(params: {
   const status = typeof params.status === "number" ? params.status : undefined;
   const msg = String(params.message || "");
 
-  if (code === "UNAUTHORIZED" || status === 401) {
+  if (code === "UNAUTHORIZED" || code === "FORBIDDEN" || status === 401) {
     return "auth_error";
   }
   if (code === "RATE_LIMITED" || status === 429) {
@@ -121,6 +135,25 @@ export function classifyErrorCategory(params: {
   ) {
     return "timeout_or_network";
   }
+  if (
+    code === "INVALID_INPUT" ||
+    code === "PLATFORM_MISMATCH" ||
+    code === "UNSUPPORTED_PLATFORM" ||
+    code === "NOT_FOUND" ||
+    code === "METHOD_NOT_ALLOWED" ||
+    code === "SCHEMA_VERSION_MISMATCH" ||
+    code === "ENDPOINT_GONE" ||
+    code === "PAYLOAD_TOO_LARGE" ||
+    code === "UNSUPPORTED_MEDIA_TYPE" ||
+    status === 400 ||
+    status === 405 ||
+    status === 409 ||
+    status === 410 ||
+    status === 413 ||
+    status === 415
+  ) {
+    return "invalid_input";
+  }
   if (code === "CONTENT_UNAVAILABLE" || code === "NO_MEDIA" || status === 404) {
     return "content_unavailable";
   }
@@ -132,14 +165,6 @@ export function classifyErrorCategory(params: {
     status === 502
   ) {
     return "service_unavailable";
-  }
-  if (
-    code === "INVALID_INPUT" ||
-    code === "PLATFORM_MISMATCH" ||
-    code === "UNSUPPORTED_PLATFORM" ||
-    status === 400
-  ) {
-    return "invalid_input";
   }
   if (
     /超时|timeout|timed out|网络|network|fetch failed|failed to fetch|load failed/i.test(

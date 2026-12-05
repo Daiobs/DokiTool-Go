@@ -17,8 +17,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	apitelemetry "github.com/Brilliant666/DokiTool-Go/backend/internal/telemetry"
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/ytengine"
 )
 
@@ -68,16 +70,74 @@ type SandboxConfig struct {
 // EJSSandbox executes yt-dlp/ejs inside a zero-permission Deno subprocess or
 // bounded persistent zero-permission worker pool (for Solve).
 type EJSSandbox struct {
-	denoPath   string
-	denoSHA256 string
-	denoAsset  string
-	libSHA256  string
-	coreSHA256 string
-	bundleJS   string
-	slotPool   *ytengine.DynamicSlotPool
-	timeout    time.Duration
-	mode       string
-	workerPool *ejsWorkerPool
+	denoPath          string
+	denoSHA256        string
+	denoAsset         string
+	libSHA256         string
+	coreSHA256        string
+	bundleJS          string
+	slotPool          *ytengine.DynamicSlotPool
+	timeout           time.Duration
+	mode              string
+	workerPool        *ejsWorkerPool
+	oneshotSolves     atomic.Uint64
+	solveLatencyNsSum atomic.Uint64
+	solveLatencyNsMax atomic.Uint64
+}
+
+// StatsSnapshot returns ytengine slot pool statistics for the EJS sandbox so
+// GET /api/stats ytdlp_pools.youtube_ejs observes both anonymous and owner load.
+func (s *EJSSandbox) StatsSnapshot() ytengine.SlotStatsSnapshot {
+	if s == nil || s.slotPool == nil {
+		return ytengine.SlotStatsSnapshot{}
+	}
+	return ytengine.SlotStatsSnapshot{
+		Enabled:          true,
+		Active:           s.slotPool.Active(),
+		Waiting:          s.slotPool.Waiting(),
+		ConcurrencyLimit: s.slotPool.Limit(),
+	}
+}
+
+// PoolStatsSnapshot returns redacted persistent-worker/oneshot EJS solver metrics.
+func (s *EJSSandbox) PoolStatsSnapshot() apitelemetry.EJSPoolStats {
+	if s == nil {
+		return apitelemetry.EJSPoolStats{Mode: "off"}
+	}
+	var out apitelemetry.EJSPoolStats
+	if s.workerPool != nil {
+		out = s.workerPool.stats()
+	} else {
+		mode := s.mode
+		if mode == "" {
+			mode = EJSModeOneshot
+		}
+		out = apitelemetry.EJSPoolStats{
+			Mode:       mode,
+			MaxWorkers: s.slotPool.Limit(),
+		}
+	}
+	out.OneshotSolves = s.oneshotSolves.Load()
+	out.SolveLatencySumMS = s.solveLatencyNsSum.Load() / 1_000_000
+	out.SolveLatencyMaxMS = s.solveLatencyNsMax.Load() / 1_000_000
+	return out
+}
+
+func (s *EJSSandbox) recordSolveLatency(elapsed time.Duration) {
+	if s == nil {
+		return
+	}
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	ns := uint64(elapsed.Nanoseconds())
+	s.solveLatencyNsSum.Add(ns)
+	for {
+		cur := s.solveLatencyNsMax.Load()
+		if ns <= cur || s.solveLatencyNsMax.CompareAndSwap(cur, ns) {
+			break
+		}
+	}
 }
 
 // NewEJSSandboxFromEnv constructs and verifies an EJSSandbox from environment variables:
@@ -603,6 +663,7 @@ func (s *EJSSandbox) SolveWithKey(ctx context.Context, solverKey, preprocessedPl
 		return nSolved, sigSolved, nil
 	}
 
+	solveStart := time.Now()
 	var (
 		out *ejsOutputPayload
 		err error
@@ -610,12 +671,14 @@ func (s *EJSSandbox) SolveWithKey(ctx context.Context, solverKey, preprocessedPl
 	if s.workerPool != nil {
 		out, err = s.solvePooled(ctx, solverKey, preprocessedPlayerJS, reqs)
 	} else {
+		s.oneshotSolves.Add(1)
 		out, err = s.runJSC(ctx, ejsInputPayload{
 			Type:               "preprocessed",
 			PreprocessedPlayer: preprocessedPlayerJS,
 			Requests:           reqs,
 		})
 	}
+	s.recordSolveLatency(time.Since(solveStart))
 	if err != nil {
 		return nil, nil, err
 	}

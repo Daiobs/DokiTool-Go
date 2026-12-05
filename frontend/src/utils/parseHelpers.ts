@@ -598,7 +598,7 @@ export async function runTikTokHelperParse(ctx: {
       }
       const isFinalizeMissingOnOlderServer =
         resp.status === 404 &&
-        resp.code === "INVALID_INPUT" &&
+        (resp.code === "NOT_FOUND" || resp.code === "INVALID_INPUT") &&
         /接口不存在/.test(resp.error || "");
       const isUnsupportedActionFallback =
         Boolean(resp.code) && EXTENSION_PARSE_FALLBACK_ERROR_CODES.has(resp.code!);

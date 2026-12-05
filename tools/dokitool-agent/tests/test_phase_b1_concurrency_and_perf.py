@@ -66,10 +66,10 @@ class PhaseB1AgentConcurrencyAndPerfTests(unittest.TestCase):
                 with lock:
                     calls["scoped_401"] += 1
                 body = json.dumps({
-                    "code": "INVALID_INPUT",
-                    "error": {"code": "INVALID_INPUT", "message": "当前凭据无权访问该平台", "retryable": False},
+                    "code": "FORBIDDEN",
+                    "error": {"code": "FORBIDDEN", "message": "当前凭据无权访问该平台", "retryable": False},
                 }).encode("utf-8")
-                raise security.HTTPStatusError(401, url, {}, body)
+                raise security.HTTPStatusError(403, url, {}, body)
             if "bad-token" in url:
                 with lock:
                     calls["global_401"] += 1
@@ -79,8 +79,8 @@ class PhaseB1AgentConcurrencyAndPerfTests(unittest.TestCase):
                 }).encode("utf-8")
                 raise security.HTTPStatusError(401, url, {}, body)
             if "/api/stats" in url:
-                body = json.dumps({"code": "UNAUTHORIZED", "error": {"code": "UNAUTHORIZED", "message": "当前凭据无权访问统计接口"}}).encode("utf-8")
-                raise security.HTTPStatusError(401, url, {}, body)
+                body = json.dumps({"code": "FORBIDDEN", "error": {"code": "FORBIDDEN", "message": "当前凭据无权访问统计接口", "retryable": False}}).encode("utf-8")
+                raise security.HTTPStatusError(403, url, {}, body)
             with lock:
                 calls["ok"] += 1
             return security.FetchResponse(
@@ -96,9 +96,12 @@ class PhaseB1AgentConcurrencyAndPerfTests(unittest.TestCase):
             fetcher=_StubFetcher(handler),  # type: ignore[arg-type]
         )
 
-        # 1. Per-platform scope 401 raises DokiToolAuthError but does NOT trip global circuit
-        with self.assertRaises(api_client.DokiToolAuthError):
+        # 1. Per-platform scope 403 FORBIDDEN raises DokiToolAPIError(auth_error) without tripping global 401 circuit
+        with self.assertRaises(api_client.DokiToolAPIError) as ctx_forb:
             client.parse("https://example.com/scoped-denied")
+        self.assertEqual(ctx_forb.exception.status, 403)
+        self.assertEqual(ctx_forb.exception.code, "FORBIDDEN")
+        self.assertEqual(ctx_forb.exception.guidance["category"], "auth_error")
         self.assertEqual(calls["scoped_401"], 1)
         ok_res = client.parse("https://example.com/allowed")
         self.assertEqual(ok_res["code"], "OK")
@@ -125,7 +128,8 @@ class PhaseB1AgentConcurrencyAndPerfTests(unittest.TestCase):
 
         # 3. probe_endpoint() bypasses circuit breaker (verify-auth contract preserved)
         probe_res = client.probe_endpoint("/api/stats")
-        self.assertEqual(probe_res["http_status"], 401)
+        self.assertEqual(probe_res["http_status"], 403)
+        self.assertEqual(probe_res["code"], "FORBIDDEN")
 
         # 4. reset_auth_circuit() restores normal operation
         client.reset_auth_circuit()
