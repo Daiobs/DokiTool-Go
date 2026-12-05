@@ -14,6 +14,7 @@ import {
 import { LATEST_EXTENSION_VERSION } from "../src/core/extensionRelease.ts";
 import { probeAndOrderSources } from "../src/downloads/routeProbe.ts";
 import { createApiClient } from "../src/extension/bg/apiClient.ts";
+import { createYouTubeDownloadController } from "../src/composables/download/youtubeMux.ts";
 import { loadSfc } from "./helpers/loadSfc.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -165,9 +166,19 @@ test("ExtensionDownloadModal renders versioned download filename, up-to-date ban
     extensionConnected: true,
     extensionVersion: "0.0.9",
   });
+  const expectedZip = `dokitool-chrome-extension-v${LATEST_EXTENSION_VERSION}.zip`;
   assert.ok(
-    upgradeHtml.includes(`download="dokitool-chrome-extension-v${LATEST_EXTENSION_VERSION}.zip"`),
+    upgradeHtml.includes(`download="${expectedZip}"`),
     "expected versioned ZIP download filename attribute",
+  );
+  assert.ok(
+    upgradeHtml.includes(`>${expectedZip}<`),
+    "expected Step 1 inline <code> filename to match versioned ZIP download name",
+  );
+  assert.equal(
+    upgradeHtml.includes(">dokitool-chrome-extension.zip<"),
+    false,
+    "Step 1 inline <code> must not hardcode unversioned dokitool-chrome-extension.zip",
   );
   assert.ok(upgradeHtml.includes("data-extension-overwrite-tip"));
   assert.ok(upgradeHtml.includes("(1)"));
@@ -318,4 +329,172 @@ test("build-extension.mjs embeds bilingual INSTALL-UPGRADE.txt guidance", () => 
   );
   assert.match(buildScript, /INSTALL-UPGRADE\.txt/);
   assert.match(buildScript, /chrome:\/\/extensions/);
+});
+
+test("youtubeMux separate-track fallback enables independent refresh for both variant and attachment audio sub-tasks", async () => {
+  const videoUrl = "https://rr1---sn-test.googlevideo.com/videoplayback?id=vid1&mime=video%2Fmp4";
+  const audioUrl = "https://rr1---sn-test.googlevideo.com/videoplayback?id=aud1&mime=audio%2Fmp4";
+
+  const runCase = async ({ useAttachment }) => {
+    const downloads = [];
+    let nextId = 1;
+    const videoStore = {
+      resultData: {
+        attachments: useAttachment
+          ? [
+              {
+                id: "att-yt-audio-1",
+                role: "background_audio",
+                title: "Original Audio",
+                resource: {
+                  id: "res-aud-1",
+                  role: "audio",
+                  metadata: {
+                    has_audio: true,
+                    mime_type: "audio/mp4",
+                    extension: "m4a",
+                    audio_bitrate_bps: 128_000,
+                  },
+                  delivery: {
+                    kind: "file",
+                    sources: [{ id: "src-att-aud", url: audioUrl, browser_fetch: "allowed" }],
+                  },
+                },
+              },
+            ]
+          : [],
+      },
+      addDownload(entry) {
+        const id = nextId++;
+        downloads.push({ id, ...entry });
+        return id;
+      },
+      updateDownload(id, patch) {
+        const rec = downloads.find((d) => d.id === id);
+        if (rec) Object.assign(rec, patch);
+      },
+    };
+    const sourceContexts = new Map();
+    const videoRetries = new Map();
+    const enqueueCalls = [];
+    const videoVariant = {
+      id: "yt-video-137",
+      state: "ready",
+      label: "1080p",
+      metadata: {
+        width: 1920,
+        height: 1080,
+        has_audio: false,
+        video_codec: "avc1.640028",
+        mime_type: "video/mp4",
+        extension: "mp4",
+      },
+      delivery: {
+        kind: "file",
+        sources: [{ id: "src-vid", url: videoUrl, browser_fetch: "allowed" }],
+      },
+    };
+    const audioVariant = {
+      id: "yt-audio-140",
+      state: "ready",
+      label: "M4A Audio",
+      metadata: {
+        has_audio: true,
+        mime_type: "audio/mp4",
+        extension: "m4a",
+        audio_bitrate_bps: 128_000,
+      },
+      delivery: {
+        kind: "file",
+        sources: [{ id: "src-aud", url: audioUrl, browser_fetch: "allowed" }],
+      },
+    };
+    const item = {
+      id: "yt-item-1",
+      type: "video",
+      title: "Demo Video",
+      state: "ready",
+      variants: useAttachment ? [videoVariant] : [videoVariant, audioVariant],
+      default: { variant_id: videoVariant.id, source_id: "src-vid" },
+    };
+    const snapshot = {
+      item,
+      choice: { variant_id: videoVariant.id, source_id: "src-vid" },
+      pinned: true,
+      selectionKey: JSON.stringify({ variant_id: videoVariant.id, source_id: "src-vid" }),
+      title: "Demo Video",
+      platform: "youtube",
+      refreshUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      hasClientHelper: true,
+      version: 1,
+    };
+
+    const controller = createYouTubeDownloadController({
+      videoStore,
+      showToast: () => {},
+      getLocale: () => "zh-CN",
+      apiContext: { apiOrigin: "https://snap.dokitool.com" },
+      currentYouTubeHelper: () => ({ status: "ready" }),
+      sourceContexts,
+      videoRetries,
+      refreshable: (snap) =>
+        Boolean(
+          snap.refreshUrl &&
+            snap.choice?.variant_id &&
+            snap.choice?.source_id &&
+            snap.item.variants.some((v) => v.id === snap.choice.variant_id),
+        ),
+      snapshotTarget: () => ({
+        kind: "file",
+        variant: videoVariant,
+        source: videoVariant.delivery.sources[0],
+        url: videoUrl,
+        routes: [videoUrl],
+      }),
+      fileSelectionKey: () => "sel-vid",
+      selectionInFlight: () => false,
+      selectionBusyNotice: () => {},
+      downloadFile: async () => {},
+    });
+
+    const ok = await controller.tryHandleYouTubeSplitEnqueue({
+      snapshot,
+      refresh: false,
+      separateOnly: true,
+      enqueueItem: async (snap, retryId, refresh, opts) => {
+        enqueueCalls.push({ snap, retryId, refresh, opts });
+        return true;
+      },
+    });
+    assert.equal(ok, true);
+    assert.equal(downloads.length, 2);
+    const [videoTask, audioTask] = downloads;
+    assert.equal(videoTask.refreshAvailable, true);
+    assert.equal(audioTask.refreshAvailable, true);
+    const audioCtx = sourceContexts.get(audioTask.id);
+    assert.ok(audioCtx?.snapshot, "audio sourceContext must carry refresh snapshot");
+    if (useAttachment) {
+      assert.equal(audioCtx.snapshot.isAttachment, true);
+      assert.equal(audioCtx.snapshot.attachmentId, "att-yt-audio-1");
+      assert.equal(audioCtx.snapshot.item.type, "audio");
+      assert.equal(audioCtx.snapshot.choice.variant_id, "resource");
+      assert.equal(audioCtx.snapshot.choice.source_id, "src-att-aud");
+    } else {
+      assert.equal(audioCtx.snapshot.item.type, "video");
+      assert.equal(audioCtx.snapshot.choice.variant_id, "yt-audio-140");
+      assert.equal(audioCtx.snapshot.choice.source_id, "src-aud");
+    }
+
+    // Triggering refresh retry on the audio sub-task re-enqueues ONLY the audio sub-task with refresh=true.
+    const audioRetry = videoRetries.get(audioTask.id);
+    assert.equal(typeof audioRetry, "function");
+    await audioRetry(true);
+    assert.equal(enqueueCalls.length, 1);
+    assert.equal(enqueueCalls[0].retryId, audioTask.id);
+    assert.equal(enqueueCalls[0].refresh, true);
+    assert.equal(enqueueCalls[0].snap, audioCtx.snapshot);
+  };
+
+  await runCase({ useAttachment: false });
+  await runCase({ useAttachment: true });
 });

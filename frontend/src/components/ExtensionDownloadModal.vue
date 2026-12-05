@@ -351,7 +351,7 @@ onUnmounted(() => {
                       {{ copy.step1Title }}
                     </p>
                     <p class="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                      {{ copy.step1Prefix }}<code class="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[11px] text-slate-800 dark:bg-slate-700 dark:text-slate-100">dokitool-chrome-extension.zip</code>{{ copy.step1Suffix }}
+                      {{ copy.step1Prefix }}<code class="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[11px] text-slate-800 dark:bg-slate-700 dark:text-slate-100">{{ zipDownloadFilename }}</code>{{ copy.step1Suffix }}
                     </p>
                     <p
                       v-if="isUpgradeMode"
