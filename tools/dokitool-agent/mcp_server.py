@@ -7,12 +7,14 @@ Stdout emits strictly newline-delimited JSON-RPC 2.0 responses; diagnostics go t
 """
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import math
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
 from typing import Any, Callable, TextIO
 
 if __package__:
@@ -25,7 +27,9 @@ if __package__:
         MAX_DIGEST_ITEM_LIMIT,
         MAX_TRIAGE_URLS_MCP,
         MAX_TRIAGE_WORKERS,
+        MAX_TRIAGE_WORKERS_AUTH,
         build_media_digest,
+        max_triage_workers_for_client,
         summarize_parse_result,
         summarize_platforms,
         triage_media_urls,
@@ -74,7 +78,9 @@ else:
         MAX_DIGEST_ITEM_LIMIT,
         MAX_TRIAGE_URLS_MCP,
         MAX_TRIAGE_WORKERS,
+        MAX_TRIAGE_WORKERS_AUTH,
         build_media_digest,
+        max_triage_workers_for_client,
         summarize_parse_result,
         summarize_platforms,
         triage_media_urls,
@@ -229,7 +235,7 @@ _READ_ONLY_TOOLS: tuple[dict[str, Any], ...] = (
                     "description": f"List of 1..{MAX_TRIAGE_URLS_MCP} share URLs or share-text snippets.",
                 },
                 "platform": {"type": "string", "description": "Optional explicit platform ID applied to all URLs."},
-                "max_workers": {"type": "integer", "minimum": 1, "maximum": MAX_TRIAGE_WORKERS, "default": 2, "description": f"Bounded concurrency (1..{MAX_TRIAGE_WORKERS}, default: 2)."},
+                "max_workers": {"type": "integer", "minimum": 1, "maximum": MAX_TRIAGE_WORKERS_AUTH, "default": 2, "description": f"Bounded concurrency (1..{MAX_TRIAGE_WORKERS} anonymous hosted, up to {MAX_TRIAGE_WORKERS_AUTH} with DOKITOOL_API_TOKEN / self-hosted, default: 2)."},
             },
             "required": ["urls"],
             "additionalProperties": False,
@@ -459,6 +465,10 @@ def _opt_float(arguments: dict[str, Any], key: str, default: float, *, minimum: 
     return fval
 
 
+DEFAULT_MCP_MAX_CONCURRENCY = 4
+HARD_MAX_MCP_CONCURRENCY = 8
+
+
 class DokiToolMCPServer:
     """Stdio MCP server exposing read-only DokiTool tools by default, with explicit opt-in write."""
 
@@ -470,10 +480,13 @@ class DokiToolMCPServer:
         output_dir: Path | None = None,
         allow_ffmpeg: bool = False,
         allow_anonymous_hosted: bool = False,
+        max_concurrency: int = DEFAULT_MCP_MAX_CONCURRENCY,
         fetcher: SafeHTTPFetcher | None = None,
         which_fn: Callable[[str], str | None] = shutil.which,
         subprocess_runner: Callable[..., Any] = subprocess.run,
     ) -> None:
+        if type(max_concurrency) is not int or not (1 <= max_concurrency <= HARD_MAX_MCP_CONCURRENCY):
+            raise ValueError(f"max_concurrency must be an integer between 1 and {HARD_MAX_MCP_CONCURRENCY}")
         if allow_write and output_dir is None:
             raise SecurityError("--allow-write requires --output-dir")
         if output_dir is not None and not allow_write:
@@ -496,10 +509,12 @@ class DokiToolMCPServer:
         self.output_dir = validate_output_dir(output_dir, create=True) if self.allow_write and output_dir else None
         self.allow_ffmpeg = bool(allow_ffmpeg and self.allow_write)
         self.allow_anonymous_hosted = bool(allow_anonymous_hosted)
+        self.max_concurrency = max_concurrency
         self.negotiated_protocol_version = MCP_PROTOCOL_VERSION
         self.fetcher = fetcher or client.fetcher
         self._which_fn = which_fn
         self._subprocess_runner = subprocess_runner
+        self._stdout_lock = threading.Lock()
 
     def _extra_secrets(self) -> tuple[str, ...]:
         fn = getattr(self.client, "_extra_secrets", None)
@@ -687,11 +702,12 @@ class DokiToolMCPServer:
             urls = arguments.get("urls")
             if not isinstance(urls, list):
                 return _tool_error("Argument 'urls' must be an array of strings", code="INVALID_INPUT")
+            allowed_workers = max_triage_workers_for_client(self.client)
             res = triage_media_urls(
                 self.client,
                 urls,
                 platform=_opt_str(arguments, "platform"),
-                max_workers=_opt_int(arguments, "max_workers", 2, minimum=1, maximum=MAX_TRIAGE_WORKERS),
+                max_workers=_opt_int(arguments, "max_workers", 2, minimum=1, maximum=allowed_workers),
                 max_urls=MAX_TRIAGE_URLS_MCP,
                 extra_secrets=self._extra_secrets(),
             )
@@ -962,27 +978,110 @@ class DokiToolMCPServer:
 
         mode = "read-write" if self.allow_write else "read-only"
         err_stream.write(
-            f"[dokitool-agent] MCP stdio server ready (mode={mode}, ffmpeg={self.allow_ffmpeg}, api={self.client.api_base})\n"
+            f"[dokitool-agent] MCP stdio server ready (mode={mode}, ffmpeg={self.allow_ffmpeg}, "
+            f"max_concurrency={self.max_concurrency}, api={self.client.api_base})\n"
         )
         err_stream.flush()
 
-        while True:
-            chunk = in_stream.readline(MAX_MCP_LINE_BYTES + 1)
-            if not chunk:
-                break
-            if len(chunk) > MAX_MCP_LINE_BYTES and not chunk.endswith("\n"):
-                while True:
-                    discard = in_stream.readline(MAX_MCP_LINE_BYTES)
-                    if not discard or discard.endswith("\n"):
-                        break
-                response: dict[str, Any] | None = _jsonrpc_error(
-                    None, -32600, f"Request exceeds maximum line size ({MAX_MCP_LINE_BYTES} bytes)"
-                )
-            else:
-                response = self.handle_message(chunk)
-            if response is not None:
-                out_stream.write(json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n")
+        def _emit_response(resp: dict[str, Any] | None) -> None:
+            if resp is None:
+                return
+            frame = json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n"
+            with self._stdout_lock:
+                out_stream.write(frame)
                 out_stream.flush()
+
+        if self.max_concurrency <= 1:
+            while True:
+                chunk = in_stream.readline(MAX_MCP_LINE_BYTES + 1)
+                if not chunk:
+                    break
+                if len(chunk) > MAX_MCP_LINE_BYTES and not chunk.endswith("\n"):
+                    while True:
+                        discard = in_stream.readline(MAX_MCP_LINE_BYTES)
+                        if not discard or discard.endswith("\n"):
+                            break
+                    response: dict[str, Any] | None = _jsonrpc_error(
+                        None, -32600, f"Request exceeds maximum line size ({MAX_MCP_LINE_BYTES} bytes)"
+                    )
+                else:
+                    response = self.handle_message(chunk)
+                _emit_response(response)
+            return 0
+
+        # Bounded concurrent execution with backpressure semaphore, stdout frame lock,
+        # synchronous initialize barrier, and graceful EOF drain before returning.
+        inflight_sem = threading.Semaphore(self.max_concurrency * 2)
+        pending_lock = threading.Lock()
+        pending_futures: set[Future[None]] = set()
+
+        def _drain_pending() -> None:
+            with pending_lock:
+                snapshot = list(pending_futures)
+            for f in snapshot:
+                try:
+                    f.result()
+                except Exception:
+                    pass
+
+        with ThreadPoolExecutor(max_workers=self.max_concurrency) as pool:
+            def _dispatch_request(payload: dict[str, Any]) -> None:
+                try:
+                    resp = self.handle_request(payload)
+                    _emit_response(resp)
+                finally:
+                    inflight_sem.release()
+
+            while True:
+                chunk = in_stream.readline(MAX_MCP_LINE_BYTES + 1)
+                if not chunk:
+                    break
+                if len(chunk) > MAX_MCP_LINE_BYTES and not chunk.endswith("\n"):
+                    while True:
+                        discard = in_stream.readline(MAX_MCP_LINE_BYTES)
+                        if not discard or discard.endswith("\n"):
+                            break
+                    _emit_response(
+                        _jsonrpc_error(
+                            None, -32600, f"Request exceeds maximum line size ({MAX_MCP_LINE_BYTES} bytes)"
+                        )
+                    )
+                    continue
+                if len(chunk.encode("utf-8", errors="ignore")) > MAX_MCP_LINE_BYTES:
+                    _emit_response(
+                        _jsonrpc_error(
+                            None, -32600, f"Request exceeds maximum line size ({MAX_MCP_LINE_BYTES} bytes)"
+                        )
+                    )
+                    continue
+                text = chunk.strip()
+                if not text:
+                    continue
+                try:
+                    payload = json.loads(text)
+                except ValueError:
+                    _emit_response(_jsonrpc_error(None, -32700, "Parse error"))
+                    continue
+                if not isinstance(payload, dict):
+                    _emit_response(_jsonrpc_error(None, -32600, "Invalid Request"))
+                    continue
+                method = payload.get("method")
+                if method == "initialize":
+                    _drain_pending()
+                    _emit_response(self.handle_request(payload))
+                    continue
+                if method == "tools/call" and "id" in payload:
+                    inflight_sem.acquire()
+                    fut = pool.submit(_dispatch_request, payload)
+                    with pending_lock:
+                        pending_futures.add(fut)
+                    def _cleanup_fut(done_fut: Future[None]) -> None:
+                        with pending_lock:
+                            pending_futures.discard(done_fut)
+                    fut.add_done_callback(_cleanup_fut)
+                else:
+                    _emit_response(self.handle_request(payload))
+            _drain_pending()
         return 0
 
 
