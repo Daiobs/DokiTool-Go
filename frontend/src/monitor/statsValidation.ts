@@ -454,7 +454,9 @@ export function isValidStatsSnapshot(raw: unknown): raw is StatsSnapshot {
     !isRecord(raw.shanghai) ||
     typeof raw.shanghai.enabled !== "boolean" ||
     typeof raw.shanghai.mode !== "string" ||
-    !isFiniteNum(raw.shanghai.waiting_workers)
+    !isFiniteNum(raw.shanghai.waiting_workers) ||
+    (raw.shanghai.connected_nodes !== undefined &&
+      !isNonNegFiniteNum(raw.shanghai.connected_nodes))
   ) {
     return false;
   }

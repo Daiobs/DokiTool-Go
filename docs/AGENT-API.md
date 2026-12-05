@@ -598,6 +598,7 @@ curl --fail-with-body --silent --show-error --get 'https://snap.example.com/api/
         "enabled": true,
         "mode": "pull",
         "waiting_workers": 3,
+        "connected_nodes": 1,
         "queued_tasks": 0,
         "pending_tasks": 0,
         "total": {
@@ -798,7 +799,7 @@ curl --fail-with-body --silent --show-error --get 'https://snap.example.com/api/
   - `circuit_breakers[*]`：按固定顺序返回 16 个核心平台的熔断器只读状态（`state`: `"closed"` / `"open"` / `"half_open"`、`consecutive_failures`、`window_failures`、`window_total`、`open_until`、`disabled_by_config`）。
   - `runtime_policy`：只读脱敏返回当前生效的运行时热配置策略摘要（`config_file_active`、`reload_count`、`last_reloaded_at`、各分舱并发数、快池单平台上限、熔断开关与手动止血列表 `disabled_platforms`、缓存 TTL 秒数；绝不泄露任何本地文件路径或密钥）。
   - `api_keys[*]`：按配置顺序返回每把已注册 API 密钥（最多 `64` 项，未配置时为空数组 `[]`；已停用密钥仍以 `enabled: false` 保留在列表中，绝不返回令牌或 SHA-256 摘要）的实时并发与累计指标，包含固定 22 个字段：`id`、`role`（`"owner"` / `"agent"` / `"friend"`）、`enabled`、`active`、`slow_active`、`queued`、`concurrency_limit`、`slow_concurrency_limit`、`queue_limit`、`requests_total`、`ok`、`errors`、`cache_hits`（零槽位缓存快路径命中次数）、`rate_limited`、`unauthorized`（角色或平台白名单拦截次数）、`waited`、`granted`、`timeout`、`full`、`canceled`、`wait_ms_total`、`wait_ms_max`。`SIGHUP` 热重载时，相同 `id` 的密钥自动延续累计计数。
-  - `shanghai`：`mode` 为 `"off"` / `"direct"` / `"pull"`；`pull` 模式下 `waiting_workers` 反映当前空闲待命的上海 `shanghai-resolver` 工作协程数，`hits` 与 `fallbacks` 反映上海国内线路命中与回退本地解析次数，`by_platform.{douyin,bilibili}` 按平台分别统计抖音与哔哩哔哩的上海通道命中、排队与回退次数（哔哩哔哩上海通道受主后端独立开关 `DOKITOOL_SHANGHAI_BILIBILI` 控制，默认关闭时 `by_platform.bilibili` 各项保持为 `0`）。
+  - `shanghai`：`mode` 为 `"off"` / `"direct"` / `"pull"`；`pull` 模式下 `waiting_workers` 反映当前空闲待命的上海 `shanghai-resolver` 工作协程数，`connected_nodes` 反映当前在 `waiting ∪ pending` 集合中瞬时观测到的去重活跃 `node_id` 数量（整数低基数指标，不暴露节点名称或 IP；未配置 `-node-id` 的多台旧版节点折叠计入 `"default"` 记为 `1`，已认领但节点失联的在途租约在其超时清理前仍会计入；该指标不是基于心跳的集群成员注册表），`hits` 与 `fallbacks` 反映上海国内线路命中与回退本地解析次数，`by_platform.{douyin,bilibili}` 按平台分别统计抖音与哔哩哔哩的上海通道命中、排队与回退次数（哔哩哔哩上海通道受主后端独立开关 `DOKITOOL_SHANGHAI_BILIBILI` 控制，默认关闭时 `by_platform.bilibili` 各项保持为 `0`）。
   - `runtime`：只读脱敏返回 11 项运行开关（`version`、`shanghai_mode`、`shanghai_bilibili`、`bilibili_dash`、`youtube_helper`、`xhs_transport`、`ytdlp_enabled`、`ytdlp_generic_enabled`、`tbvideo_pipigx`、`tbvideo_zuiyou`、`stats_persistence_enabled`），绝不泄露任何宿主机路径、IP、URL 或凭据。
   - `daily` 与 `hourly`：分别按 `Asia/Shanghai`（UTC+8）自然日与整点升序返回滚动统计桶（线上响应固定包含近 30 天日桶与近 24 小时时桶，上方示例为便于阅读仅展示单日/单小时条目）；`daily[*]` 含 `date`（`YYYY-MM-DD`）、`total`、`ok`、`failed`、`cache_hits`、`shanghai_hits`、`latency_ms`（`p50_ms` / `p95_ms` / `max_ms`）及非空平台字典 `by_platform`（各平台含 `total`、`ok`、`failed`、`by_code`、`p95_ms`），`hourly[*]` 含 `hour_start`（RFC 3339 `+08:00`）、`total`、`ok`、`failed`、`cache_hits`。配置 `DOKITOOL_STATS_SNAPSHOT_PATH` 后，日桶与时桶会按原子落盘策略跨重启保留（见 [CONFIGURATION.md](CONFIGURATION.md)）。
   - 直方图（`HistogramSnapshot`）：`buckets` 键集合固定为 `<=10`、`<=50`、`<=100`、`<=250`、`<=500`、`<=1000`、`<=2500`、`<=5000`、`<=10000`、`<=30000`、`+Inf`（单位毫秒，采用 Prometheus 风格的**累积上界桶**，单调不减且 `buckets["+Inf"] == count`）。

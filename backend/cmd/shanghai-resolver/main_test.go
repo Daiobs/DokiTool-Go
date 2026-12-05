@@ -494,3 +494,49 @@ func TestBilibiliDASHSwitchValidationAndStartupWiring(t *testing.T) {
 		})
 	}
 }
+
+func TestNodeIDAndRegionFlagsValidationAndStartupLog(t *testing.T) {
+	t.Setenv("DOKITOOL_SHANGHAI_PULL_TOKEN", randomTestToken(t))
+
+	// Must be rejected without -pull-origin.
+	for _, args := range [][]string{
+		{"-node-id=sh-1"},
+		{"-region=cn-shanghai"},
+		{"-node-id=sh-1", "-region=cn-shanghai"},
+	} {
+		if err := run(args); err == nil || !strings.Contains(err.Error(), "requires -pull-origin") && !strings.Contains(err.Error(), "require -pull-origin") {
+			t.Fatalf("run(%v) = %v, want require -pull-origin error", args, err)
+		}
+	}
+
+	// Invalid slugs must be rejected cleanly.
+	for _, bad := range []string{"../evil", "bad space", "-leading-dash"} {
+		if err := run([]string{"-pull-origin=https://japan.example.org", "-node-id=" + bad}); err == nil || !strings.Contains(err.Error(), "node-id") {
+			t.Fatalf("invalid -node-id=%q error = %v", bad, err)
+		}
+		if err := run([]string{"-pull-origin=https://japan.example.org", "-region=" + bad}); err == nil || !strings.Contains(err.Error(), "region") {
+			t.Fatalf("invalid -region=%q error = %v", bad, err)
+		}
+	}
+
+	// Valid -node-id and -region log cleanly in pull mode without leaking token.
+	pullToken := randomTestToken(t)
+	t.Setenv("DOKITOOL_SHANGHAI_PULL_TOKEN", pullToken)
+	var logs bytes.Buffer
+	prevLogOut := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prevLogOut) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := runWithContext(ctx, []string{"-pull-origin=https://japan.example.org", "-workers=4", "-node-id=sh-2", "-region=cn-shanghai"}, io.Discard); err != nil {
+		t.Fatalf("pull mode with -node-id/-region failed: %v", err)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "node_id=sh-2") || !strings.Contains(out, "region=cn-shanghai") {
+		t.Fatalf("startup log missing node_id/region: %q", out)
+	}
+	if strings.Contains(out, pullToken) {
+		t.Fatalf("startup log leaked pull token: %q", out)
+	}
+}

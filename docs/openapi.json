@@ -3064,6 +3064,11 @@
             "minimum": 0,
             "description": "Idle shanghai-resolver pull workers currently long-polling for work."
           },
+          "connected_nodes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Instantaneous count of distinct active shanghai-resolver node_id values across waiting and pending leases in pull mode (not a heartbeat registry; legacy workers without -node-id fold into 'default', and orphaned in-flight leases remain counted until timeout)."
+          },
           "queued_tasks": {
             "type": "integer",
             "minimum": 0,

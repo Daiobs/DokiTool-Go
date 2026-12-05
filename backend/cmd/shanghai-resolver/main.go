@@ -50,6 +50,8 @@ func runWithContext(parentCtx context.Context, args []string, stdout io.Writer) 
 	key := flags.String("tls-key", "", "PEM private key for native HTTPS")
 	origin := flags.String("pull-origin", "", "Japan HTTPS origin for outbound Shanghai task leases")
 	workers := flags.Int("workers", shresolver.DefaultPullWorkers, "concurrent pull worker loops (1-8)")
+	nodeID := flags.String("node-id", "", "optional low-cardinality pull node identifier (e.g. sh-1; requires -pull-origin)")
+	region := flags.String("region", "", "optional low-cardinality pull region label (e.g. cn-shanghai; requires -pull-origin)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -64,13 +66,17 @@ func runWithContext(parentCtx context.Context, args []string, stdout io.Writer) 
 		return err
 	}
 	p := probe.New(fetch.New(), douyin.AllowedMediaURL).WithTimeout(shresolver.ProbeTimeout)
-	var pull, serverOpt, workersOpt bool
+	var pull, serverOpt, workersOpt, nodeIDOpt, regionOpt bool
 	flags.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "pull-origin":
 			pull = true
 		case "workers":
 			workersOpt = true
+		case "node-id":
+			nodeIDOpt = true
+		case "region":
+			regionOpt = true
 		case "listen", "tls-cert", "tls-key":
 			serverOpt = true
 		}
@@ -89,10 +95,17 @@ func runWithContext(parentCtx context.Context, args []string, stdout io.Writer) 
 		if _, err = w.WithWorkers(*workers); err != nil {
 			return err
 		}
+		if _, err = w.WithNodeIdentity(*nodeID, *region); err != nil {
+			return err
+		}
 		w.WithBilibiliDASH(biliDASH)
 		ctx, stop := signal.NotifyContext(parentCtx, os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		log.Printf("shanghai-resolver: starting pull mode (version=%s, origin=%s, workers=%d, bilibili_dash=%t)", version, *origin, *workers, biliDASH)
+		logNodeID := *nodeID
+		if logNodeID == "" {
+			logNodeID = shresolver.DefaultPullNodeID
+		}
+		log.Printf("shanghai-resolver: starting pull mode (version=%s, origin=%s, workers=%d, node_id=%s, region=%s, bilibili_dash=%t)", version, *origin, *workers, logNodeID, *region, biliDASH)
 		if err = w.Run(ctx); errors.Is(err, context.Canceled) && ctx.Err() != nil {
 			return nil
 		}
@@ -100,6 +113,9 @@ func runWithContext(parentCtx context.Context, args []string, stdout io.Writer) 
 	}
 	if workersOpt {
 		return errors.New("workers option requires -pull-origin")
+	}
+	if nodeIDOpt || regionOpt {
+		return errors.New("node-id and region options require -pull-origin")
 	}
 	if (*cert == "") != (*key == "") {
 		return errors.New("tls-cert and tls-key must be set together")
