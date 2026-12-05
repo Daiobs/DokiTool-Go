@@ -16,6 +16,8 @@ let opfsStreamTransferMod;
 let extensionDownloadMod;
 let dashMuxEngineMod;
 let youtubeMuxDownloadMod;
+let batchZipDownloadMod;
+let segmentsDownloadMod;
 
 test.before(async () => {
   vite = await createServer({
@@ -42,6 +44,12 @@ test.before(async () => {
   dashMuxEngineMod = await vite.ssrLoadModule("/src/extension/dashMuxEngine.ts");
   youtubeMuxDownloadMod = await vite.ssrLoadModule(
     "/src/extension/youtubeMuxDownload.ts",
+  );
+  batchZipDownloadMod = await vite.ssrLoadModule(
+    "/src/extension/transport/batchZipDownload.ts",
+  );
+  segmentsDownloadMod = await vite.ssrLoadModule(
+    "/src/extension/transport/segmentsDownload.ts",
   );
 });
 
@@ -927,4 +935,329 @@ test("B6 runBoundedRangeWorkerPool: MEDIA_URL_EXPIRED takes strict precedence ov
       }),
     (err) => err?.code === "MEDIA_URL_EXPIRED" && err?.httpStatus === 403,
   );
+});
+
+function createTrackedWebLocks() {
+  const heldLocks = new Set();
+  return {
+    heldLocks,
+    async request(name, cb) {
+      heldLocks.add(name);
+      try {
+        return await cb({ name });
+      } finally {
+        heldLocks.delete(name);
+      }
+    },
+  };
+}
+
+function withTimeout(promise, ms, label) {
+  let timer = null;
+  const timeout = new Promise((_res, rej) => {
+    timer = setTimeout(() => {
+      rej(new Error(`DEADLOCK_TIMEOUT (${ms}ms): ${label}`));
+    }, ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
+test("B6 R3 L1: executeBatchZip & executeSegmentsList never deadlock on abort across consumerWaiters, windowWaiters (16 MiB full), and direct_barrier, leaking 0 OPFS files and 0 WebLocks", async () => {
+  const runBatchZipAbortScenario = async (scenario) => {
+    const opfs = createInstrumentedMockOpfs();
+    const webLocks = createTrackedWebLocks();
+    const opener = opfsSinkMod.createOpfsSinkOpener({
+      opfsStorage: opfs.storage,
+      webLocks,
+      nowFn: () => 1_700_000_001_000,
+    });
+    const abortCtrl = new AbortController();
+    const reportProgress = () => {};
+
+    let releaseHead = null;
+    let headDone = false;
+    let nonHeadReadyCount = 0;
+
+    const entries =
+      scenario === "direct_barrier_abort"
+        ? [
+            {
+              entryName: "001.jpg",
+              routes: ["https://sns-img-bd.xhscdn.com/r3/e0.jpg"],
+              sizeBytes: 1024,
+            },
+            {
+              entryName: "002.mp4",
+              routes: ["https://sns-img-bd.xhscdn.com/r3/e1-big.mp4"],
+              sizeBytes: 10 * 1024 * 1024, // >= 8 MiB direct_barrier -> parks Producer #2 on windowWaiters!
+            },
+          ]
+        : scenario === "window_full_abort"
+          ? [
+              {
+                entryName: "001.bin",
+                routes: ["https://sns-img-bd.xhscdn.com/r3/e0.bin"],
+                sizeBytes: 1024,
+              },
+              ...Array.from({ length: 5 }, (_, i) => ({
+                entryName: `${String(i + 2).padStart(3, "0")}.bin`,
+                routes: [`https://sns-img-bd.xhscdn.com/r3/e${i + 1}.bin`],
+                sizeBytes: 3 * 1024 * 1024, // 5 x 3 MiB fills > 4 MiB test window -> parks producers on windowWaiters!
+              })),
+            ]
+          : [
+              // consumer_parked_abort: Entry 0 finishes immediately; Consumer writes Entry 0
+              // and parks on consumerWaiters waiting for Entry 1 while Entry 1 is gated/window-paused
+              {
+                entryName: "001.jpg",
+                routes: ["https://sns-img-bd.xhscdn.com/r3/e0.jpg"],
+                sizeBytes: 1024,
+              },
+              {
+                entryName: "002.jpg",
+                routes: ["https://sns-img-bd.xhscdn.com/r3/e1.jpg"],
+                sizeBytes: 1024,
+              },
+            ];
+
+    const fetchFn = async (rawUrl, init) => {
+      const url = String(rawUrl);
+      if (scenario === "consumer_parked_abort") {
+        if (url.endsWith("/e0.jpg")) {
+          return new Response(new Uint8Array(1024).fill(1), {
+            status: 200,
+            headers: { "Content-Length": "1024" },
+          });
+        }
+        // Hold e1 until aborted so Consumer finishes e0, calls wakeAll(windowWaiters), and parks on consumerWaiters!
+        await new Promise((_res, rej) => {
+          const onAb = () => {
+            const e = new Error("Aborted");
+            e.name = "AbortError";
+            rej(e);
+          };
+          if (init?.signal?.aborted) return onAb();
+          init?.signal?.addEventListener("abort", onAb, { once: true });
+        });
+      }
+
+      if (url.endsWith("/e0.jpg") || url.endsWith("/e0.bin")) {
+        // Hold head entry 0 until sibling producer parks on windowWaiters, then trigger exact race!
+        await new Promise((resolve, reject) => {
+          const onAb = () => {
+            const e = new Error("Aborted");
+            e.name = "AbortError";
+            reject(e);
+          };
+          if (init?.signal?.aborted) return onAb();
+          init?.signal?.addEventListener("abort", onAb, { once: true });
+          releaseHead = () => {
+            init?.signal?.removeEventListener("abort", onAb);
+            headDone = true;
+            resolve();
+          };
+        });
+        return new Response(new Uint8Array(1024).fill(2), {
+          status: 200,
+          headers: { "Content-Length": "1024" },
+        });
+      }
+
+      // Non-head entries in window_full_abort: stream 2 MiB chunks quickly to fill windowWaiters
+      nonHeadReadyCount += 1;
+      const body = new Uint8Array(2 * 1024 * 1024).fill(7);
+      return new Response(makeChunkedStream(body, 512 * 1024), {
+        status: 200,
+        headers: { "Content-Length": String(body.byteLength) },
+      });
+    };
+
+    const runPromise = batchZipDownloadMod.executeBatchZip({
+      taskId: `r3-zip-${scenario}`,
+      spec: {
+        kind: "batch_zip",
+        apiOrigin: "https://snap.dokitool.com",
+        routes: [],
+        filename: "abort-test.zip",
+        mimeType: "application/zip",
+        zipEntries: entries,
+      },
+      signal: abortCtrl.signal,
+      fetchFn,
+      openOpfsSink: opener.openOpfsSink,
+      reportProgress,
+      handoffSinkAndWaitRelease: async () => {
+        throw new Error("should not reach handoff on abort");
+      },
+      concurrency: 4,
+      maxWindowBytes: 4 * 1024 * 1024, // 4 MiB window so window_full_abort saturates deterministically
+    });
+
+    // Wait until target waiters are genuinely parked, then fire the exact abort race!
+    await new Promise((r) => setTimeout(r, 25));
+    if (scenario === "direct_barrier_abort") {
+      // Exact Producer-deadlock interleaving: release Head (Producer #1 finishes, wakes consumerWaiters),
+      // then abort IMMEDIATELY in the same microtask before Consumer resumes while Producer #2 is on windowWaiters!
+      assert.ok(releaseHead, "expected head entry 0 to be held");
+      releaseHead();
+      queueMicrotask(() => abortCtrl.abort());
+    } else if (scenario === "window_full_abort") {
+      assert.ok(nonHeadReadyCount >= 2, "expected non-head producers to saturate window");
+      abortCtrl.abort();
+    } else {
+      abortCtrl.abort();
+    }
+
+    await withTimeout(
+      assert.rejects(
+        () => runPromise,
+        (err) => err?.code === "USER_CANCELLED" && err?.cancelled === true,
+      ),
+      800,
+      `executeBatchZip/${scenario}`,
+    );
+    assert.equal(opfs.files.size, 0, `[batchZip/${scenario}] OPFS temp file leaked!`);
+    assert.equal(opener.activeOpfsNames.size, 0, `[batchZip/${scenario}] activeOpfsNames leaked!`);
+    assert.equal(webLocks.heldLocks.size, 0, `[batchZip/${scenario}] WebLock leaked!`);
+    if (scenario === "direct_barrier_abort") {
+      assert.equal(headDone, true);
+    }
+  };
+
+  const runSegmentsAbortScenario = async (scenario) => {
+    const opfs = createInstrumentedMockOpfs();
+    const webLocks = createTrackedWebLocks();
+    const opener = opfsSinkMod.createOpfsSinkOpener({
+      opfsStorage: opfs.storage,
+      webLocks,
+      nowFn: () => 1_700_000_002_000,
+    });
+    const abortCtrl = new AbortController();
+    const reportProgress = () => {};
+
+    let releaseHead = null;
+    let nonHeadReadyCount = 0;
+
+    const segments =
+      scenario === "direct_barrier_abort"
+        ? [
+            { url: "https://v.douyinvod.com/r3/seg0.ts" },
+            {
+              url: "https://v.douyinvod.com/r3/seg1-big.ts",
+              length: 10 * 1024 * 1024, // >= 8 MiB direct_barrier -> parks Producer #2 on windowWaiters!
+            },
+          ]
+        : scenario === "window_full_abort"
+          ? [
+              { url: "https://v.douyinvod.com/r3/seg0.ts" },
+              ...Array.from({ length: 5 }, (_, i) => ({
+                url: `https://v.douyinvod.com/r3/seg${i + 1}.ts`,
+              })),
+            ]
+          : [
+              { url: "https://v.douyinvod.com/r3/seg0.ts" },
+              { url: "https://v.douyinvod.com/r3/seg1.ts" },
+            ];
+
+    const fetchFn = async (rawUrl, init) => {
+      const url = String(rawUrl);
+      if (scenario === "consumer_parked_abort") {
+        if (url.endsWith("/seg0.ts")) {
+          return new Response(new Uint8Array(1024).fill(3), {
+            status: 200,
+            headers: { "Content-Length": "1024" },
+          });
+        }
+        await new Promise((_res, rej) => {
+          const onAb = () => {
+            const e = new Error("Aborted");
+            e.name = "AbortError";
+            rej(e);
+          };
+          if (init?.signal?.aborted) return onAb();
+          init?.signal?.addEventListener("abort", onAb, { once: true });
+        });
+      }
+
+      if (url.endsWith("/seg0.ts")) {
+        await new Promise((resolve, reject) => {
+          const onAb = () => {
+            const e = new Error("Aborted");
+            e.name = "AbortError";
+            reject(e);
+          };
+          if (init?.signal?.aborted) return onAb();
+          init?.signal?.addEventListener("abort", onAb, { once: true });
+          releaseHead = () => {
+            init?.signal?.removeEventListener("abort", onAb);
+            resolve();
+          };
+        });
+        return new Response(new Uint8Array(1024).fill(4), {
+          status: 200,
+          headers: { "Content-Length": "1024" },
+        });
+      }
+
+      nonHeadReadyCount += 1;
+      const body = new Uint8Array(2 * 1024 * 1024).fill(9);
+      return new Response(makeChunkedStream(body, 512 * 1024), {
+        status: 200,
+        headers: { "Content-Length": String(body.byteLength) },
+      });
+    };
+
+    const runPromise = segmentsDownloadMod.executeSegmentsList({
+      taskId: `r3-seg-${scenario}`,
+      spec: {
+        kind: "segments",
+        apiOrigin: "https://snap.dokitool.com",
+        routes: [],
+        filename: "abort-test.ts",
+        mimeType: "video/mp2t",
+        segments,
+      },
+      segments,
+      signal: abortCtrl.signal,
+      fetchFn,
+      openOpfsSink: opener.openOpfsSink,
+      reportProgress,
+      handoffSinkAndWaitRelease: async () => {
+        throw new Error("should not reach handoff on abort");
+      },
+      concurrency: 4,
+      maxWindowBytes: 4 * 1024 * 1024,
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    if (scenario === "direct_barrier_abort") {
+      assert.ok(releaseHead, "expected head seg0 to be held");
+      releaseHead();
+      queueMicrotask(() => abortCtrl.abort());
+    } else if (scenario === "window_full_abort") {
+      assert.ok(nonHeadReadyCount >= 2, "expected non-head segment producers to saturate window");
+      abortCtrl.abort();
+    } else {
+      abortCtrl.abort();
+    }
+
+    await withTimeout(
+      assert.rejects(
+        () => runPromise,
+        (err) => err?.code === "USER_CANCELLED" && err?.cancelled === true,
+      ),
+      800,
+      `executeSegmentsList/${scenario}`,
+    );
+    assert.equal(opfs.files.size, 0, `[segments/${scenario}] OPFS temp file leaked!`);
+    assert.equal(opener.activeOpfsNames.size, 0, `[segments/${scenario}] activeOpfsNames leaked!`);
+    assert.equal(webLocks.heldLocks.size, 0, `[segments/${scenario}] WebLock leaked!`);
+  };
+
+  for (const s of ["direct_barrier_abort", "window_full_abort", "consumer_parked_abort"]) {
+    await runBatchZipAbortScenario(s);
+    await runSegmentsAbortScenario(s);
+  }
 });

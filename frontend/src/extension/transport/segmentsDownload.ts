@@ -561,16 +561,6 @@ export async function executeSegmentsList(
       }
     } else {
       const poolAbort = new AbortController();
-      const onParentAbort = () => {
-        if (!poolAbort.signal.aborted) {
-          poolAbort.abort(signal.reason);
-        }
-      };
-      if (signal.aborted) {
-        poolAbort.abort(signal.reason);
-      } else {
-        signal.addEventListener("abort", onParentAbort, { once: true });
-      }
 
       type SlotState =
         | { kind: "buffered"; data: Uint8Array; byteLength: number }
@@ -589,6 +579,46 @@ export async function executeSegmentsList(
       const wakeAll = (list: Array<() => void>) => {
         for (const fn of list.splice(0)) fn();
       };
+
+      const wakeAllWaiters = () => {
+        wakeAll(windowWaiters);
+        wakeAll(consumerWaiters);
+      };
+
+      const isStopped = () =>
+        signal.aborted || poolAbort.signal.aborted || fatalError !== null;
+
+      const waitOnQueue = (queue: Array<() => void>): Promise<void> => {
+        if (isStopped()) return Promise.resolve();
+        return new Promise<void>((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener("abort", done);
+            poolAbort.signal.removeEventListener("abort", done);
+            resolve();
+          };
+          queue.push(done);
+          signal.addEventListener("abort", done, { once: true });
+          poolAbort.signal.addEventListener("abort", done, { once: true });
+          if (isStopped()) {
+            done();
+          }
+        });
+      };
+
+      const onParentAbort = () => {
+        if (!poolAbort.signal.aborted) {
+          poolAbort.abort(signal.reason);
+        }
+        wakeAllWaiters();
+      };
+      if (signal.aborted) {
+        poolAbort.abort(signal.reason);
+      } else {
+        signal.addEventListener("abort", onParentAbort, { once: true });
+      }
 
       const recordFatal = (err: unknown, index: number) => {
         const isExpired =
@@ -617,199 +647,192 @@ export async function executeSegmentsList(
         if (!poolAbort.signal.aborted) {
           poolAbort.abort();
         }
-        wakeAll(windowWaiters);
-        wakeAll(consumerWaiters);
+        wakeAllWaiters();
       };
 
       const waitForWindow = async (slotIndex: number): Promise<void> => {
         while (
-          !poolAbort.signal.aborted &&
-          fatalError === null &&
+          !isStopped() &&
           slotIndex !== nextWriteIdx &&
           bufferedWindowBytes + liveInFlightBytes >= maxWindowBytes
         ) {
-          await new Promise<void>((resolve) => {
-            windowWaiters.push(resolve);
-          });
+          await waitOnQueue(windowWaiters);
         }
       };
 
       const runProducer = async (): Promise<void> => {
-        for (;;) {
-          if (poolAbort.signal.aborted || fatalError !== null) return;
-          const myIdx = nextFetchIdx;
-          if (myIdx >= segments.length) return;
-          nextFetchIdx += 1;
+        try {
+          for (;;) {
+            if (isStopped()) return;
+            const myIdx = nextFetchIdx;
+            if (myIdx >= segments.length) return;
+            nextFetchIdx += 1;
 
-          const seg = segments[myIdx];
-          if (
-            typeof seg.length === "number" &&
-            seg.length >= SEGMENTS_DIRECT_STREAM_THRESHOLD_BYTES
-          ) {
-            readySlots.set(myIdx, { kind: "direct_barrier" });
-            wakeAll(consumerWaiters);
-            // Wait until consumer completes this direct-stream barrier before
-            // continuing so we don't starve or race memory ahead of large segments.
-            while (
-              !poolAbort.signal.aborted &&
-              fatalError === null &&
-              nextWriteIdx <= myIdx
-            ) {
-              await new Promise<void>((resolve) => {
-                windowWaiters.push(resolve);
-              });
-            }
-            continue;
-          }
-
-          await waitForWindow(myIdx);
-          if (poolAbort.signal.aborted || fatalError !== null) return;
-
-          const segParts: Uint8Array[] = [];
-          let segInFlight = 0;
-
-          try {
-            const segBytes = await streamSingleSegment({
-              seg,
-              spec,
-              signal: poolAbort.signal,
-              fetchFn,
-              stallTimeoutMs,
-              directStreamThresholdBytes: SEGMENTS_DIRECT_STREAM_THRESHOLD_BYTES,
-              maxBytes: MAX_SINGLE_SEGMENT_BYTES,
-              maxBytesError: "单个分片大小超过 512 MiB 安全上限",
-              onBufferedChunk: async (chunkBytes) => {
-                segInFlight += chunkBytes;
-                liveInFlightBytes += chunkBytes;
-                if (
-                  committedOffset + bufferedWindowBytes + liveInFlightBytes >
-                  MAX_SEGMENTS_TOTAL_BYTES
-                ) {
-                  throw new ExtensionDownloadError(
-                    "分片下载总大小超过 8 GiB 安全上限",
-                    { code: "SEGMENTS_SIZE_LIMIT" },
-                  );
-                }
-                const liveLoaded =
-                  committedOffset + bufferedWindowBytes + liveInFlightBytes;
-                emitProgress(
-                  liveLoaded,
-                  Math.max(nextWriteIdx, 0),
-                  `正在下载分片 ${Math.min(segments.length, nextWriteIdx + 1)}/${segments.length}...`,
-                );
-                await waitForWindow(myIdx);
-              },
-              onAttemptReset: (discarded) => {
-                const sub = Math.min(segInFlight, discarded);
-                segInFlight -= sub;
-                liveInFlightBytes = Math.max(0, liveInFlightBytes - sub);
-                wakeAll(windowWaiters);
-              },
-              write: async (chunk) => {
-                segParts.push(chunk);
-              },
-            });
-
-            liveInFlightBytes = Math.max(0, liveInFlightBytes - segInFlight);
-            segInFlight = 0;
-            const merged = mergeByteParts(segParts, segBytes);
-            bufferedWindowBytes += merged.byteLength;
-            readySlots.set(myIdx, {
-              kind: "buffered",
-              data: merged,
-              byteLength: merged.byteLength,
-            });
-            wakeAll(consumerWaiters);
-          } catch (err) {
-            if (segInFlight > 0) {
-              liveInFlightBytes = Math.max(0, liveInFlightBytes - segInFlight);
-              segInFlight = 0;
-            }
+            const seg = segments[myIdx];
             if (
-              err instanceof ExtensionDownloadError &&
-              err.code === SEGMENT_DIRECT_STREAM_CODE
+              typeof seg.length === "number" &&
+              seg.length >= SEGMENTS_DIRECT_STREAM_THRESHOLD_BYTES
             ) {
               readySlots.set(myIdx, { kind: "direct_barrier" });
               wakeAll(consumerWaiters);
-              while (
-                !poolAbort.signal.aborted &&
-                fatalError === null &&
-                nextWriteIdx <= myIdx
-              ) {
-                await new Promise<void>((resolve) => {
-                  windowWaiters.push(resolve);
-                });
+              // Wait until consumer completes this direct-stream barrier before
+              // continuing so we don't starve or race memory ahead of large segments.
+              while (!isStopped() && nextWriteIdx <= myIdx) {
+                await waitOnQueue(windowWaiters);
               }
               continue;
             }
-            recordFatal(err, myIdx);
-            return;
+
+            await waitForWindow(myIdx);
+            if (isStopped()) return;
+
+            const segParts: Uint8Array[] = [];
+            let segInFlight = 0;
+
+            try {
+              const segBytes = await streamSingleSegment({
+                seg,
+                spec,
+                signal: poolAbort.signal,
+                fetchFn,
+                stallTimeoutMs,
+                directStreamThresholdBytes: SEGMENTS_DIRECT_STREAM_THRESHOLD_BYTES,
+                maxBytes: MAX_SINGLE_SEGMENT_BYTES,
+                maxBytesError: "单个分片大小超过 512 MiB 安全上限",
+                onBufferedChunk: async (chunkBytes) => {
+                  segInFlight += chunkBytes;
+                  liveInFlightBytes += chunkBytes;
+                  if (
+                    committedOffset + bufferedWindowBytes + liveInFlightBytes >
+                    MAX_SEGMENTS_TOTAL_BYTES
+                  ) {
+                    throw new ExtensionDownloadError(
+                      "分片下载总大小超过 8 GiB 安全上限",
+                      { code: "SEGMENTS_SIZE_LIMIT" },
+                    );
+                  }
+                  const liveLoaded =
+                    committedOffset + bufferedWindowBytes + liveInFlightBytes;
+                  emitProgress(
+                    liveLoaded,
+                    Math.max(nextWriteIdx, 0),
+                    `正在下载分片 ${Math.min(segments.length, nextWriteIdx + 1)}/${segments.length}...`,
+                  );
+                  await waitForWindow(myIdx);
+                },
+                onAttemptReset: (discarded) => {
+                  const sub = Math.min(segInFlight, discarded);
+                  segInFlight -= sub;
+                  liveInFlightBytes = Math.max(0, liveInFlightBytes - sub);
+                  wakeAll(windowWaiters);
+                },
+                write: async (chunk) => {
+                  segParts.push(chunk);
+                },
+              });
+
+              liveInFlightBytes = Math.max(0, liveInFlightBytes - segInFlight);
+              segInFlight = 0;
+              const merged = mergeByteParts(segParts, segBytes);
+              bufferedWindowBytes += merged.byteLength;
+              readySlots.set(myIdx, {
+                kind: "buffered",
+                data: merged,
+                byteLength: merged.byteLength,
+              });
+              wakeAll(consumerWaiters);
+            } catch (err) {
+              if (segInFlight > 0) {
+                liveInFlightBytes = Math.max(0, liveInFlightBytes - segInFlight);
+                segInFlight = 0;
+                wakeAll(windowWaiters);
+              }
+              if (
+                err instanceof ExtensionDownloadError &&
+                err.code === SEGMENT_DIRECT_STREAM_CODE
+              ) {
+                readySlots.set(myIdx, { kind: "direct_barrier" });
+                wakeAll(consumerWaiters);
+                while (!isStopped() && nextWriteIdx <= myIdx) {
+                  await waitOnQueue(windowWaiters);
+                }
+                continue;
+              }
+              recordFatal(err, myIdx);
+              return;
+            }
+          }
+        } finally {
+          if (isStopped()) {
+            wakeAllWaiters();
           }
         }
       };
 
       const runConsumer = async (): Promise<void> => {
-        while (nextWriteIdx < segments.length) {
-          if (fatalError !== null || signal.aborted) return;
-          const slot = readySlots.get(nextWriteIdx);
-          if (!slot) {
-            await new Promise<void>((resolve) => {
-              consumerWaiters.push(resolve);
-            });
-            continue;
-          }
-          const idx = nextWriteIdx;
-          readySlots.delete(idx);
+        try {
+          while (nextWriteIdx < segments.length) {
+            if (isStopped()) return;
+            const slot = readySlots.get(nextWriteIdx);
+            if (!slot) {
+              await waitOnQueue(consumerWaiters);
+              continue;
+            }
+            const idx = nextWriteIdx;
+            readySlots.delete(idx);
 
-          if (slot.kind === "direct_barrier") {
+            if (slot.kind === "direct_barrier") {
+              try {
+                await streamDirectSegmentAtHead(idx);
+              } catch (err) {
+                recordFatal(err, idx);
+                return;
+              }
+              nextWriteIdx += 1;
+              wakeAll(windowWaiters);
+              continue;
+            }
+
+            if (committedOffset + slot.byteLength > MAX_SEGMENTS_TOTAL_BYTES) {
+              bufferedWindowBytes = Math.max(
+                0,
+                bufferedWindowBytes - slot.byteLength,
+              );
+              recordFatal(
+                new ExtensionDownloadError("分片下载总大小超过 8 GiB 安全上限", {
+                  code: "SEGMENTS_SIZE_LIMIT",
+                }),
+                idx,
+              );
+              return;
+            }
+
             try {
-              await streamDirectSegmentAtHead(idx);
+              await coalescer.append(slot.data);
             } catch (err) {
+              bufferedWindowBytes = Math.max(
+                0,
+                bufferedWindowBytes - slot.byteLength,
+              );
               recordFatal(err, idx);
               return;
             }
+            committedOffset += slot.byteLength;
+            bufferedWindowBytes = Math.max(
+              0,
+              bufferedWindowBytes - slot.byteLength,
+            );
             nextWriteIdx += 1;
             wakeAll(windowWaiters);
-            continue;
-          }
-
-          if (committedOffset + slot.byteLength > MAX_SEGMENTS_TOTAL_BYTES) {
-            bufferedWindowBytes = Math.max(
-              0,
-              bufferedWindowBytes - slot.byteLength,
-            );
-            recordFatal(
-              new ExtensionDownloadError("分片下载总大小超过 8 GiB 安全上限", {
-                code: "SEGMENTS_SIZE_LIMIT",
-              }),
+            emitProgress(
+              committedOffset,
               idx,
+              `已合并分片 ${idx + 1}/${segments.length}...`,
+              idx === segments.length - 1,
             );
-            return;
           }
-
-          try {
-            await coalescer.append(slot.data);
-          } catch (err) {
-            bufferedWindowBytes = Math.max(
-              0,
-              bufferedWindowBytes - slot.byteLength,
-            );
-            recordFatal(err, idx);
-            return;
-          }
-          committedOffset += slot.byteLength;
-          bufferedWindowBytes = Math.max(
-            0,
-            bufferedWindowBytes - slot.byteLength,
-          );
-          nextWriteIdx += 1;
-          wakeAll(windowWaiters);
-          emitProgress(
-            committedOffset,
-            idx,
-            `已合并分片 ${idx + 1}/${segments.length}...`,
-            idx === segments.length - 1,
-          );
+        } finally {
+          wakeAllWaiters();
         }
       };
 

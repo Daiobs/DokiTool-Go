@@ -386,16 +386,6 @@ export async function executeBatchZip(
       }
     } else {
       const poolAbort = new AbortController();
-      const onParentAbort = () => {
-        if (!poolAbort.signal.aborted) {
-          poolAbort.abort(signal.reason);
-        }
-      };
-      if (signal.aborted) {
-        poolAbort.abort(signal.reason);
-      } else {
-        signal.addEventListener("abort", onParentAbort, { once: true });
-      }
 
       type EntrySlot =
         | { kind: "buffered"; data: Uint8Array; byteLength: number }
@@ -414,6 +404,46 @@ export async function executeBatchZip(
       const wakeAll = (list: Array<() => void>) => {
         for (const fn of list.splice(0)) fn();
       };
+
+      const wakeAllWaiters = () => {
+        wakeAll(windowWaiters);
+        wakeAll(consumerWaiters);
+      };
+
+      const isStopped = () =>
+        signal.aborted || poolAbort.signal.aborted || fatalError !== null;
+
+      const waitOnQueue = (queue: Array<() => void>): Promise<void> => {
+        if (isStopped()) return Promise.resolve();
+        return new Promise<void>((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener("abort", done);
+            poolAbort.signal.removeEventListener("abort", done);
+            resolve();
+          };
+          queue.push(done);
+          signal.addEventListener("abort", done, { once: true });
+          poolAbort.signal.addEventListener("abort", done, { once: true });
+          if (isStopped()) {
+            done();
+          }
+        });
+      };
+
+      const onParentAbort = () => {
+        if (!poolAbort.signal.aborted) {
+          poolAbort.abort(signal.reason);
+        }
+        wakeAllWaiters();
+      };
+      if (signal.aborted) {
+        poolAbort.abort(signal.reason);
+      } else {
+        signal.addEventListener("abort", onParentAbort, { once: true });
+      }
 
       const recordFatal = (err: unknown, index: number) => {
         const isExpired =
@@ -441,269 +471,261 @@ export async function executeBatchZip(
         if (!poolAbort.signal.aborted) {
           poolAbort.abort();
         }
-        wakeAll(windowWaiters);
-        wakeAll(consumerWaiters);
+        wakeAllWaiters();
       };
 
       const waitForWindow = async (entryIndex: number): Promise<void> => {
         while (
-          !poolAbort.signal.aborted &&
-          fatalError === null &&
+          !isStopped() &&
           entryIndex !== nextWriteIdx &&
           bufferedWindowBytes + liveInFlightBytes >= maxWindowBytes
         ) {
-          await new Promise<void>((resolve) => {
-            windowWaiters.push(resolve);
-          });
+          await waitOnQueue(windowWaiters);
         }
       };
 
       const runProducer = async (): Promise<void> => {
-        for (;;) {
-          if (poolAbort.signal.aborted || fatalError !== null) return;
-          const myIdx = nextFetchIdx;
-          if (myIdx >= entries.length) return;
-          nextFetchIdx += 1;
+        try {
+          for (;;) {
+            if (isStopped()) return;
+            const myIdx = nextFetchIdx;
+            if (myIdx >= entries.length) return;
+            nextFetchIdx += 1;
 
-          const entry = entries[myIdx];
-          if (isDirectStreamEntry(entry)) {
-            readySlots.set(myIdx, { kind: "direct_barrier" });
-            wakeAll(consumerWaiters);
-            while (
-              !poolAbort.signal.aborted &&
-              fatalError === null &&
-              nextWriteIdx <= myIdx
-            ) {
-              await new Promise<void>((resolve) => {
-                windowWaiters.push(resolve);
-              });
+            const entry = entries[myIdx];
+            if (isDirectStreamEntry(entry)) {
+              readySlots.set(myIdx, { kind: "direct_barrier" });
+              wakeAll(consumerWaiters);
+              while (!isStopped() && nextWriteIdx <= myIdx) {
+                await waitOnQueue(windowWaiters);
+              }
+              continue;
             }
-            continue;
-          }
 
-          await waitForWindow(myIdx);
-          if (poolAbort.signal.aborted || fatalError !== null) return;
+            await waitForWindow(myIdx);
+            if (isStopped()) return;
 
-          const routes = entry.routes.map((r) => r.trim()).filter(Boolean);
-          if (routes.length === 0) {
-            recordFatal(
-              new ExtensionDownloadError(`打包条目 #${myIdx + 1} 缺少下载线路`),
-              myIdx,
-            );
-            return;
-          }
-
-          let entryFetched = false;
-          let entryData: Uint8Array | null = null;
-          let lastRouteErr: unknown;
-
-          for (const route of routes) {
-            if (poolAbort.signal.aborted || fatalError !== null) return;
-            let entryInFlight = 0;
-            const parts: Uint8Array[] = [];
-            try {
-              const resp = await whitelistedFetch(
-                fetchFn,
-                route,
-                spec,
-                { method: "GET" },
-                poolAbort.signal,
-                fetchOpts,
+            const routes = entry.routes.map((r) => r.trim()).filter(Boolean);
+            if (routes.length === 0) {
+              recordFatal(
+                new ExtensionDownloadError(`打包条目 #${myIdx + 1} 缺少下载线路`),
+                myIdx,
               );
-              const entryDeclaredLen = validateEntryResponse(resp, myIdx);
-              if (
-                entryDeclaredLen > 0 &&
-                totalBytes +
-                  bufferedWindowBytes +
-                  liveInFlightBytes +
-                  entryDeclaredLen >
-                  MAX_BATCH_ZIP_BYTES
-              ) {
-                void resp.body?.cancel?.().catch(() => {});
-                throw new ExtensionDownloadError(ARCHIVE_LIMIT_ERROR);
-              }
-              if (
-                entryDeclaredLen >= BATCH_ZIP_DIRECT_STREAM_THRESHOLD_BYTES &&
-                zipWriter.supportsRollback
-              ) {
-                // Hand off oversized unknown-upfront entry to direct head streaming
-                void resp.body?.cancel?.().catch(() => {});
-                readySlots.set(myIdx, { kind: "direct_barrier" });
-                wakeAll(consumerWaiters);
-                while (
-                  !poolAbort.signal.aborted &&
-                  fatalError === null &&
-                  nextWriteIdx <= myIdx
-                ) {
-                  await new Promise<void>((resolve) => {
-                    windowWaiters.push(resolve);
-                  });
-                }
-                entryFetched = true;
-                entryData = null;
-                break;
-              }
+              return;
+            }
 
-              const len = await streamResponseBodyToWriter({
-                response: resp,
-                write: async (chunk) => {
-                  const copy = chunk.slice();
-                  parts.push(copy);
-                  entryInFlight += copy.byteLength;
-                  liveInFlightBytes += copy.byteLength;
-                  const curLoaded =
-                    totalBytes + bufferedWindowBytes + liveInFlightBytes;
-                  if (curLoaded > MAX_BATCH_ZIP_BYTES) {
-                    throw new ExtensionDownloadError(ARCHIVE_LIMIT_ERROR);
-                  }
-                  reportProgress({
-                    status: "downloading",
-                    statusText: `正在流式写入打包文件 ${Math.min(entries.length, nextWriteIdx + 1)}/${entries.length}...`,
-                    loaded: curLoaded,
-                    total: resolveZipDisplayTotal(curLoaded),
-                    totalIsExact: false,
-                    percent: computeZipEntryPercent(
-                      nextWriteIdx,
-                      entryInFlight,
-                      entryDeclaredLen,
-                      curLoaded,
-                    ),
-                  });
-                  await waitForWindow(myIdx);
-                },
-                signal: poolAbort.signal,
-                stallTimeoutMs,
-                maxBytes: MAX_BATCH_ZIP_BYTES,
-                maxBytesError: ARCHIVE_LIMIT_ERROR,
-              });
+            let entryFetched = false;
+            let entryData: Uint8Array | null = null;
+            let lastRouteErr: unknown;
 
-              liveInFlightBytes = Math.max(0, liveInFlightBytes - entryInFlight);
-              entryInFlight = 0;
-              entryData = mergeByteParts(parts, len);
-              entryFetched = true;
-              break;
-            } catch (err) {
-              if (entryInFlight > 0) {
-                liveInFlightBytes = Math.max(
-                  0,
-                  liveInFlightBytes - entryInFlight,
+            for (const route of routes) {
+              if (isStopped()) return;
+              let entryInFlight = 0;
+              const parts: Uint8Array[] = [];
+              try {
+                const resp = await whitelistedFetch(
+                  fetchFn,
+                  route,
+                  spec,
+                  { method: "GET" },
+                  poolAbort.signal,
+                  fetchOpts,
                 );
+                const entryDeclaredLen = validateEntryResponse(resp, myIdx);
+                if (
+                  entryDeclaredLen > 0 &&
+                  totalBytes +
+                    bufferedWindowBytes +
+                    liveInFlightBytes +
+                    entryDeclaredLen >
+                    MAX_BATCH_ZIP_BYTES
+                ) {
+                  void resp.body?.cancel?.().catch(() => {});
+                  throw new ExtensionDownloadError(ARCHIVE_LIMIT_ERROR);
+                }
+                if (
+                  entryDeclaredLen >= BATCH_ZIP_DIRECT_STREAM_THRESHOLD_BYTES &&
+                  zipWriter.supportsRollback
+                ) {
+                  // Hand off oversized unknown-upfront entry to direct head streaming
+                  void resp.body?.cancel?.().catch(() => {});
+                  readySlots.set(myIdx, { kind: "direct_barrier" });
+                  wakeAll(consumerWaiters);
+                  while (!isStopped() && nextWriteIdx <= myIdx) {
+                    await waitOnQueue(windowWaiters);
+                  }
+                  entryFetched = true;
+                  entryData = null;
+                  break;
+                }
+
+                const len = await streamResponseBodyToWriter({
+                  response: resp,
+                  write: async (chunk) => {
+                    const copy = chunk.slice();
+                    parts.push(copy);
+                    entryInFlight += copy.byteLength;
+                    liveInFlightBytes += copy.byteLength;
+                    const curLoaded =
+                      totalBytes + bufferedWindowBytes + liveInFlightBytes;
+                    if (curLoaded > MAX_BATCH_ZIP_BYTES) {
+                      throw new ExtensionDownloadError(ARCHIVE_LIMIT_ERROR);
+                    }
+                    reportProgress({
+                      status: "downloading",
+                      statusText: `正在流式写入打包文件 ${Math.min(entries.length, nextWriteIdx + 1)}/${entries.length}...`,
+                      loaded: curLoaded,
+                      total: resolveZipDisplayTotal(curLoaded),
+                      totalIsExact: false,
+                      percent: computeZipEntryPercent(
+                        nextWriteIdx,
+                        entryInFlight,
+                        entryDeclaredLen,
+                        curLoaded,
+                      ),
+                    });
+                    await waitForWindow(myIdx);
+                  },
+                  signal: poolAbort.signal,
+                  stallTimeoutMs,
+                  maxBytes: MAX_BATCH_ZIP_BYTES,
+                  maxBytesError: ARCHIVE_LIMIT_ERROR,
+                });
+
+                liveInFlightBytes = Math.max(0, liveInFlightBytes - entryInFlight);
                 entryInFlight = 0;
-                wakeAll(windowWaiters);
+                entryData = mergeByteParts(parts, len);
+                entryFetched = true;
+                break;
+              } catch (err) {
+                if (entryInFlight > 0) {
+                  liveInFlightBytes = Math.max(
+                    0,
+                    liveInFlightBytes - entryInFlight,
+                  );
+                  entryInFlight = 0;
+                  wakeAll(windowWaiters);
+                }
+                if (isAbortLikeError(err, poolAbort.signal)) {
+                  recordFatal(err, myIdx);
+                  return;
+                }
+                if (
+                  err instanceof Error &&
+                  err.message === ARCHIVE_LIMIT_ERROR
+                ) {
+                  recordFatal(err, myIdx);
+                  return;
+                }
+                lastRouteErr = err;
               }
-              if (isAbortLikeError(err, poolAbort.signal)) {
-                recordFatal(err, myIdx);
-                return;
-              }
-              if (
-                err instanceof Error &&
-                err.message === ARCHIVE_LIMIT_ERROR
-              ) {
-                recordFatal(err, myIdx);
-                return;
-              }
-              lastRouteErr = err;
+            }
+
+            if (!entryFetched) {
+              recordFatal(
+                lastRouteErr instanceof Error
+                  ? lastRouteErr
+                  : new ExtensionDownloadError(`打包条目 #${myIdx + 1} 下载失败`),
+                myIdx,
+              );
+              return;
+            }
+
+            if (entryData !== null) {
+              bufferedWindowBytes += entryData.byteLength;
+              readySlots.set(myIdx, {
+                kind: "buffered",
+                data: entryData,
+                byteLength: entryData.byteLength,
+              });
+              wakeAll(consumerWaiters);
             }
           }
-
-          if (!entryFetched) {
-            recordFatal(
-              lastRouteErr instanceof Error
-                ? lastRouteErr
-                : new ExtensionDownloadError(`打包条目 #${myIdx + 1} 下载失败`),
-              myIdx,
-            );
-            return;
-          }
-
-          if (entryData !== null) {
-            bufferedWindowBytes += entryData.byteLength;
-            readySlots.set(myIdx, {
-              kind: "buffered",
-              data: entryData,
-              byteLength: entryData.byteLength,
-            });
-            wakeAll(consumerWaiters);
+        } finally {
+          if (isStopped()) {
+            wakeAllWaiters();
           }
         }
       };
 
       const runConsumer = async (): Promise<void> => {
-        while (nextWriteIdx < entries.length) {
-          if (fatalError !== null || signal.aborted) return;
-          const slot = readySlots.get(nextWriteIdx);
-          if (!slot) {
-            await new Promise<void>((resolve) => {
-              consumerWaiters.push(resolve);
-            });
-            continue;
-          }
-          const idx = nextWriteIdx;
-          readySlots.delete(idx);
+        try {
+          while (nextWriteIdx < entries.length) {
+            if (isStopped()) return;
+            const slot = readySlots.get(nextWriteIdx);
+            if (!slot) {
+              await waitOnQueue(consumerWaiters);
+              continue;
+            }
+            const idx = nextWriteIdx;
+            readySlots.delete(idx);
 
-          if (slot.kind === "direct_barrier") {
+            if (slot.kind === "direct_barrier") {
+              try {
+                await streamDirectEntryAtHead(idx);
+              } catch (err) {
+                recordFatal(err, idx);
+                return;
+              }
+              nextWriteIdx += 1;
+              wakeAll(windowWaiters);
+              continue;
+            }
+
+            if (totalBytes + slot.byteLength > MAX_BATCH_ZIP_BYTES) {
+              bufferedWindowBytes = Math.max(
+                0,
+                bufferedWindowBytes - slot.byteLength,
+              );
+              recordFatal(new ExtensionDownloadError(ARCHIVE_LIMIT_ERROR), idx);
+              return;
+            }
+
+            const safeEntryPath = sanitizeZipEntryPath(entries[idx].entryName, idx);
             try {
-              await streamDirectEntryAtHead(idx);
+              await zipWriter.beginEntry(safeEntryPath);
+              await zipWriter.writeChunk(slot.data);
+              await zipWriter.finishEntry();
             } catch (err) {
+              try {
+                await zipWriter.rollbackEntry();
+              } catch {
+                // Ignore rollback failure when sink itself failed
+              }
+              bufferedWindowBytes = Math.max(
+                0,
+                bufferedWindowBytes - slot.byteLength,
+              );
               recordFatal(err, idx);
               return;
             }
+
+            totalBytes += slot.byteLength;
+            bufferedWindowBytes = Math.max(
+              0,
+              bufferedWindowBytes - slot.byteLength,
+            );
             nextWriteIdx += 1;
             wakeAll(windowWaiters);
-            continue;
-          }
 
-          if (totalBytes + slot.byteLength > MAX_BATCH_ZIP_BYTES) {
-            bufferedWindowBytes = Math.max(
-              0,
-              bufferedWindowBytes - slot.byteLength,
+            const donePct =
+              allSizesKnown && upfrontBytes > 0
+                ? Math.min(97, Math.floor((totalBytes / upfrontBytes) * 97))
+                : Math.min(97, Math.round(((idx + 1) / entries.length) * 97));
+            reportProgress(
+              {
+                status: "downloading",
+                statusText: `正在收集打包文件 ${idx + 1}/${entries.length}...`,
+                loaded: totalBytes,
+                total: resolveZipDisplayTotal(totalBytes),
+                totalIsExact: false,
+                percent: donePct,
+              },
+              true,
             );
-            recordFatal(new ExtensionDownloadError(ARCHIVE_LIMIT_ERROR), idx);
-            return;
           }
-
-          const safeEntryPath = sanitizeZipEntryPath(entries[idx].entryName, idx);
-          try {
-            await zipWriter.beginEntry(safeEntryPath);
-            await zipWriter.writeChunk(slot.data);
-            await zipWriter.finishEntry();
-          } catch (err) {
-            try {
-              await zipWriter.rollbackEntry();
-            } catch {
-              // Ignore rollback failure when sink itself failed
-            }
-            bufferedWindowBytes = Math.max(
-              0,
-              bufferedWindowBytes - slot.byteLength,
-            );
-            recordFatal(err, idx);
-            return;
-          }
-
-          totalBytes += slot.byteLength;
-          bufferedWindowBytes = Math.max(
-            0,
-            bufferedWindowBytes - slot.byteLength,
-          );
-          nextWriteIdx += 1;
-          wakeAll(windowWaiters);
-
-          const donePct =
-            allSizesKnown && upfrontBytes > 0
-              ? Math.min(97, Math.floor((totalBytes / upfrontBytes) * 97))
-              : Math.min(97, Math.round(((idx + 1) / entries.length) * 97));
-          reportProgress(
-            {
-              status: "downloading",
-              statusText: `正在收集打包文件 ${idx + 1}/${entries.length}...`,
-              loaded: totalBytes,
-              total: resolveZipDisplayTotal(totalBytes),
-              totalIsExact: false,
-              percent: donePct,
-            },
-            true,
-          );
+        } finally {
+          wakeAllWaiters();
         }
       };
 
