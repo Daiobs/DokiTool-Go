@@ -128,11 +128,12 @@ type Client struct {
 	proxyProvider  ProxyProvider
 	proxyTransport proxyRoundTripFunc
 
-	dial            func(context.Context, string, string) (net.Conn, error)
-	tlsRootCAs      *x509.CertPool
-	tlsSessionCache tls.ClientSessionCache
-	maxPoolEntries  int
-	dns             *netguard.PublicDNSCache
+	dial                  func(context.Context, string, string) (net.Conn, error)
+	tlsRootCAs            *x509.CertPool
+	tlsSessionCache       tls.ClientSessionCache
+	maxPoolEntries        int
+	responseHeaderTimeout time.Duration
+	dns                   *netguard.PublicDNSCache
 
 	poolMu  sync.Mutex
 	pool    map[transportKey]*list.Element
@@ -189,6 +190,26 @@ func NewWithResolver(r Resolver) *Client {
 	}
 	c.transport = c.pooledRoundTrip
 	return c
+}
+
+// WithResponseHeaderTimeout overrides the pooled transport's response header
+// timeout (default 20s) for long-poll control clients whose Policy.Timeout
+// exceeds 20s. Non-positive values keep the 20s default.
+func (c *Client) WithResponseHeaderTimeout(d time.Duration) *Client {
+	if c == nil {
+		return nil
+	}
+	c.poolMu.Lock()
+	c.responseHeaderTimeout = d
+	c.poolMu.Unlock()
+	return c
+}
+
+func (c *Client) responseHeaderLimit() time.Duration {
+	if c != nil && c.responseHeaderTimeout > 0 {
+		return c.responseHeaderTimeout
+	}
+	return 20 * time.Second
 }
 
 // WithDNSCache enables or disables the client's isolated bounded short-lived
@@ -729,7 +750,7 @@ func (c *Client) newPooledTransport(lowerHost, port string, verifiedIP netip.Add
 		MaxIdleConnsPerHost:    16,
 		IdleConnTimeout:        pooledIdleConnTimeout,
 		TLSHandshakeTimeout:    10 * time.Second,
-		ResponseHeaderTimeout:  20 * time.Second,
+		ResponseHeaderTimeout:  c.responseHeaderLimit(),
 		MaxResponseHeaderBytes: maxHeaderBytes,
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,

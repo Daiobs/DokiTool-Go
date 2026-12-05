@@ -37,3 +37,8 @@ ReadWritePaths=/var/lib/dokitool
 # Go runtime, Deno V8 JIT (yt-dlp/ejs), and Python C extensions (e.g. curl_cffi
 # / libffi) require writable+executable memory mappings for JIT/trampolines.
 MemoryDenyWriteExecute=no
+
+# Optional resource tuning for a 6C13G Tokyo primary host (uncomment as needed):
+# Environment=GOMEMLIMIT=8GiB
+# MemoryHigh=10G
+# MemoryMax=11500M

@@ -122,6 +122,27 @@ Caddy 站点配置（通用示例见 `ops/examples/snap.caddy`）需满足以下
 
 ---
 
+## 多节点扩容、资源规格与海外监控 VPS 分流
+
+针对从 `< 1 万次/日` 演进至 `10 万–100 万+ 次/日` 的容量爬坡，下表给出进程内缓存与拉取并发参数的**扩容配置参考模型**（注：`10 万次/日` 与 `100 万+ 次/日` 档位属于基于参数上限与硬件余量的**未来扩容模型**，并非单次压测承诺；真实放量时仍须结合业务峰值系数、实际缓存命中率、16 平台真实流量配比与上游出口安全预算逐阶段实测校准；严禁通过多节点 IP 轮换绕过平台限流或反机器人门控，始终坚持零服务端媒体中转与零 Cookie）：
+
+| 规模档位（参考模型） | 东京主节点（6C13G 参考） | 大陆出站拉取节点（2C2G 参考） | 缓存与内存配置参考 |
+| --- | --- | --- | --- |
+| `< 1 万次/日`（现阶段） | 单节点，`DOKITOOL_SHANGHAI_PULL_MAX_WORKERS=16` | 1 台（如 `sh-1`，`-workers 4..6`） | 默认缓存（`4096` 条 / `64 MiB`，B 站 view `256` 条），`GOMEMLIMIT=8GiB`（东京）/ `1200MiB`（大陆） |
+| `10 万次/日`（扩容模型） | 单节点，开启热配置 `runtime.json` 舱壁 | 2–3 台异地域（须显式配置唯一 `-node-id`，如 `sh-1` / `gz-1` / `bj-1`，每台 `-workers 6`），东京设 `DOKITOOL_SHANGHAI_PULL_MAX_WORKERS=32` | `DOKITOOL_PARSE_CACHE_MAX_ENTRIES=16384`、`DOKITOOL_PARSE_CACHE_MAX_BYTES=268435456`（256 MiB）、`DOKITOOL_BILIBILI_VIEW_CACHE_MAX_ENTRIES=1024` |
+| `100 万+ 次/日`（扩容模型） | 2 台海外主节点（前置健康检查 + 一致性哈希 / 边缘路由） | 4–6 台大陆轻量节点（须显式配置唯一 `-node-id`），东京设 `DOKITOOL_SHANGHAI_PULL_MAX_WORKERS=48..64` | `DOKITOOL_PARSE_CACHE_MAX_ENTRIES=32768..65536`、`DOKITOOL_PARSE_CACHE_MAX_BYTES=536870912`（512 MiB）、`DOKITOOL_BILIBILI_VIEW_CACHE_MAX_ENTRIES=2048..4096` |
+
+- **多大陆节点弹性、单节点容量隔离与旧节点兼容边界**：
+  - `PullBroker` 按 `(node_id, task_type)` 维度维护有界节点历史表与被动连续失败冷却（连续 3 次节点侧超时、空/`null` 回执、非公网/SSRF IP 或畸形/非法候选回执触发 `5s -> 10s -> 20s -> 30s` 指数冷却，抖动隔离不串台；东京侧 DNS 超时/临时查询错误、v1 正常 `<=1080p` 无原画空候选及 B 站跨区画质档位不匹配均不误计为节点故障；若全部节点均在冷却则自动 fail-open 防死锁）。
+  - 单节点公平配额 `MaxClaimsPerNode`（默认 `min(MaxCapacity, 16)`）在两个独立维度分别约束每个 `node_id`：单节点在途 `/claim` 长轮询并发 `<= MaxClaimsPerNode`，且单节点已认领未回执的在途 `pending` 租约数 `<= MaxClaimsPerNode`（直派与队列消费均强制校验，单节点即使持续不回传 `/result` 也无法占满全局 `pending` 槽位，同时完整保留 `waiting` / `pending` 独立容量契约与单节点 `8+8` 滚动重启余量）。
+  - **旧版未配置 `-node-id` 兼容边界**：省略 `X-DokiTool-Shanghai-Node-ID` 的旧版 `shanghai-resolver` 统一归入 `"default"` 标识并共享同一单节点配额上限（默认 `16`，兼容单节点 `8+8` 滚动重启或 1 台旧节点 + 多台带 `-node-id` 新节点混跑）；部署 `>= 2` 台大陆节点或开启 `> 16` 全局槽位时，必须为每台节点配置唯一 `-node-id`（例如 `sh-1`、`gz-1`），避免多机共享 `"default"` 相互挤占配额与冷却状态。
+  - `/internal/shanghai/claim` 随响应下发相对预算头 `X-DokiTool-Shanghai-Remaining-MS`，避免跨机房 NTP 时钟漂移误杀 3 秒 B 站租约；`shanghai-resolver` 启用 `WorkTimeout + 2s`（11 秒）有界停机排空（systemd 示例见 `ops/examples/shanghai-resolver.service.example` 与 `ops/examples/shanghai-resolver.env.example`）。
+- **闲置海外 VPS 合规复用边界（Role A 监控分流）**：
+  - 仓库私有化后，可将每日两次的 `upstream-canary`（Deno/EJS + 线上只读冒烟）与 `upstream-watch` 迁移至 1 台独立海外监控 VPS（示例见 `ops/examples/dokitool-upstream-monitor.service.example` 与 `.timer.example`），通过 `--local-state` 本地原子防抖状态文件与 `--trusted-actor`（或 `DOKITOOL_UPSTREAM_TRUSTED_ACTOR`）实现零 GitHub Actions 定时分钟消耗，同时保留全链路 fail-closed 脱敏门禁。
+  - 其余海外 VPS 可按需保留作独立 Staging/灾备热备或只读静态边缘，不用于轮换绕过上游风控。
+
+---
+
 ## 本地 HTTP 验证
 
 本地开发或验证不访问公网生产配置，全部绑定本机回环地址运行：
