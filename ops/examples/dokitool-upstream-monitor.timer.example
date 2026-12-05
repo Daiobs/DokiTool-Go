@@ -1,0 +1,17 @@
+# /etc/systemd/system/dokitool-upstream-monitor.timer
+# Owner: root:root, mode: 0644.
+#
+# Runs twice daily (02:20 and 14:20 UTC) with up to 10 minutes randomized jitter
+# from an isolated overseas monitoring VPS (Role A), saving ~100% of scheduled
+# GitHub Actions canary runner minutes.
+
+[Unit]
+Description=DokiTool External Upstream Canary Timer (2x daily)
+
+[Timer]
+OnCalendar=*-*-* 02,14:20:00 UTC
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -27,6 +27,7 @@ import urllib.request
 TARGET = 'Daiobs/DokiTool-Go'
 OWNER = 'Daiobs'
 BOT = 'github-actions[bot]'
+TRUSTED_ACTOR_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?\Z', re.ASCII)
 WORKFLOW_FILE = 'upstream-canary.yml'
 TITLE = 'DokiTool-Go 上游 Canary 巡检告警'
 SCHEMA_VERSION = 1
@@ -654,20 +655,85 @@ class GitHub:
         return result
 
 
-def is_bot(item: Any) -> bool:
+def resolve_trusted_actor(raw: Optional[str]) -> str:
+    """Validate optional --trusted-actor / DOKITOOL_UPSTREAM_TRUSTED_ACTOR (default github-actions[bot])."""
+    candidate = BOT if raw is None or not raw.strip() else raw.strip()
+    if not TRUSTED_ACTOR_RE.fullmatch(candidate):
+        raise CanaryError('Invalid trusted actor login')
+    return candidate
+
+
+def is_bot(item: Any, *, trusted_actor: str = BOT) -> bool:
     author = item.get('user') if isinstance(item, dict) else None
-    return isinstance(author, dict) and author.get('login') == BOT and author.get('type') == 'Bot'
+    if not isinstance(author, dict) or author.get('login') != trusted_actor:
+        return False
+    if trusted_actor == BOT:
+        return author.get('type') == 'Bot'
+    return author.get('type') in (None, 'User', 'Bot')
 
 
-def find_managed_issue(api: Any) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-    """Locate the single managed canary alert Issue strictly authored by github-actions[bot]."""
-    query = urllib.parse.urlencode({'state': 'all', 'creator': BOT, 'per_page': 100})
+def load_local_state(path: Path) -> Optional[Dict[str, Any]]:
+    """Read optional local debounce state JSON written by an external monitoring VPS."""
+    if not path.exists():
+        return None
+    raw = path.read_bytes()
+    if len(raw) > 65536:
+        raise CanaryError('Local canary state file exceeds 64 KiB')
+    try:
+        data = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CanaryError('Invalid JSON in local canary state file') from exc
+    if not isinstance(data, dict) or data.get('schema') != SCHEMA_VERSION:
+        raise CanaryError('Unsupported local canary state schema')
+    status = data.get('status')
+    if status not in ('ok', 'failing'):
+        raise CanaryError('Invalid status in local canary state file')
+    streak = data.get('consecutive_failures')
+    if type(streak) is not int or streak < 0 or streak > 10000:
+        raise CanaryError('Invalid consecutive_failures in local canary state file')
+    return {
+        'schema': SCHEMA_VERSION,
+        'status': status,
+        'consecutive_failures': streak,
+        'observed_at': str(data.get('observed_at') or ''),
+        'fingerprint': str(data.get('fingerprint') or ''),
+    }
+
+
+def save_local_state(path: Path, state: Dict[str, Any]) -> None:
+    """Atomically write local debounce state JSON via same-directory temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rendered = json.dumps(state, ensure_ascii=False, sort_keys=True, indent=2) + '\n'
+    tmp_path = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    try:
+        with open(tmp_path, 'w', encoding='utf-8', newline='\n') as handle:
+            handle.write(rendered)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def find_managed_issue(
+    api: Any,
+    *,
+    trusted_actor: str = BOT,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Locate the single managed canary alert Issue authored by trusted_actor (default github-actions[bot])."""
+    actor = resolve_trusted_actor(trusted_actor)
+    query = urllib.parse.urlencode({'state': 'all', 'creator': actor, 'per_page': 100})
     matches = [
         issue
         for issue in api.items('/repos/' + TARGET + '/issues?' + query)
         if isinstance(issue, dict)
         and 'pull_request' not in issue
-        and is_bot(issue)
+        and is_bot(issue, trusted_actor=actor)
         and MARKER in (issue.get('body') or '')
     ]
     if len(matches) > 1:
@@ -683,7 +749,7 @@ def find_managed_issue(api: Any) -> Tuple[Optional[Dict[str, Any]], Optional[Dic
             raise CanaryError('Invalid Issue comment metadata')
     state: Optional[Dict[str, Any]] = None
     for comment in sorted(comments, key=lambda c: c['id'], reverse=True):
-        if not is_bot(comment):
+        if not is_bot(comment, trusted_actor=actor):
             continue
         body = comment.get('body') or ''
         if MARKER not in body:
@@ -858,21 +924,32 @@ def evaluate_and_apply(
     now: Optional[dt.datetime] = None,
     run_url: Optional[str] = None,
     current_run_id: Optional[str] = None,
+    trusted_actor: str = BOT,
+    local_state_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     if type(debounce_threshold) is not int or debounce_threshold < 1:
         raise CanaryError('debounce_threshold must be >= 1')
+    actor = resolve_trusted_actor(trusted_actor)
 
     observed_at = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc).isoformat()
     overall_ok = bool(deno['ok'] and smoke['ok'])
     severity = derive_canary_severity(deno, smoke)
     fingerprint = compute_failure_fingerprint(deno, smoke)
 
-    issue, prev_state = (find_managed_issue(api) if api is not None else (None, None))
+    issue, prev_state = (find_managed_issue(api, trusted_actor=actor) if api is not None else (None, None))
     issue_open = issue is not None and issue.get('state') == 'open'
     issue_closed = issue is not None and issue.get('state') == 'closed'
 
+    local_prev = load_local_state(local_state_path) if local_state_path is not None else None
     if overall_ok:
         consecutive_failures = 0
+    elif local_state_path is not None:
+        prev_local_streak = (
+            local_prev['consecutive_failures']
+            if local_prev is not None and local_prev.get('status') == 'failing'
+            else 0
+        )
+        consecutive_failures = min(10000, prev_local_streak + 1)
     elif previous_conclusions is not None:
         consecutive_failures = 1 + count_prior_failure_streak_from_conclusions(previous_conclusions)
     elif api is not None:
@@ -923,6 +1000,17 @@ def evaluate_and_apply(
     def finalize_result(action: str) -> Dict[str, Any]:
         result['action'] = action
         result['workflow_should_fail'] = compute_workflow_should_fail(severity, action)
+        if local_state_path is not None and not dry_run:
+            save_local_state(
+                local_state_path,
+                {
+                    'schema': SCHEMA_VERSION,
+                    'status': 'ok' if overall_ok else 'failing',
+                    'consecutive_failures': consecutive_failures,
+                    'observed_at': observed_at,
+                    'fingerprint': '' if overall_ok else fingerprint,
+                },
+            )
         return result
 
     if overall_ok:
@@ -1053,6 +1141,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action='store_true',
         help='Evaluate reports and compute planned action without writing any GitHub Issue or comment',
     )
+    parser.add_argument(
+        '--trusted-actor',
+        default=None,
+        help='Optional GitHub actor login allowed to author/update the managed canary Issue (defaults to DOKITOOL_UPSTREAM_TRUSTED_ACTOR or github-actions[bot])',
+    )
+    parser.add_argument(
+        '--local-state',
+        type=Path,
+        default=None,
+        help='Optional local JSON file path for atomic debounce streak persistence (for external monitoring VPS runs without GitHub Actions API queries)',
+    )
     parser.add_argument('--summary-out', type=Path, default=None, help='Optional path for sanitized Markdown summary')
     return parser
 
@@ -1061,6 +1160,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     run_url, current_run_id = environment(dict(os.environ))
+    trusted_actor = resolve_trusted_actor(
+        args.trusted_actor if args.trusted_actor is not None else os.environ.get('DOKITOOL_UPSTREAM_TRUSTED_ACTOR')
+    )
     deno = load_deno_report(args.deno_report, exit_code=args.deno_exit_code)
     smoke = load_smoke_report(args.smoke_report, exit_code=args.smoke_exit_code)
 
@@ -1084,6 +1186,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         previous_conclusions=prev_conclusions,
         run_url=run_url,
         current_run_id=current_run_id,
+        trusted_actor=trusted_actor,
+        local_state_path=args.local_state,
     )
 
     output_obj = {k: v for k, v in result.items() if k != 'summary_markdown'}

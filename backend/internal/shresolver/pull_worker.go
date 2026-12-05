@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -48,6 +49,7 @@ type PullWorker struct {
 	baseBackoff        time.Duration
 	maxBackoff         time.Duration
 	fastEmptyThreshold time.Duration
+	shutdownDrain      time.Duration
 }
 
 func NewPullWorker(origin, token string, control fetch.Executor, p originalProbe) (*PullWorker, error) {
@@ -132,6 +134,21 @@ func (w *PullWorker) WithNodeIdentity(nodeID, region string) (*PullWorker, error
 	return w, nil
 }
 
+// WithShutdownDrain configures a bounded grace window for already-claimed
+// in-flight tasks to finish and POST /result after Run's context is cancelled
+// (e.g. SIGTERM rolling restart), while idle /claim loops exit immediately.
+// Zero (default) cancels active tasks immediately with ctx.
+func (w *PullWorker) WithShutdownDrain(d time.Duration) *PullWorker {
+	if w == nil {
+		return nil
+	}
+	if d < 0 {
+		d = 0
+	}
+	w.shutdownDrain = d
+	return w
+}
+
 // WithWorkers configures the number of concurrent pull lease loops within
 // [MinPullWorkers, MaxPullWorkers].
 func (w *PullWorker) WithWorkers(n int) (*PullWorker, error) {
@@ -186,6 +203,21 @@ func validLeaseID(s string) bool {
 	return err == nil
 }
 
+func parseRemainingHeaderMS(h http.Header) (time.Duration, bool) {
+	if h == nil {
+		return 0, false
+	}
+	raw := strings.TrimSpace(h.Get(RemainingMSHeader))
+	if raw == "" {
+		return 0, false
+	}
+	ms, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || ms <= 0 || ms > 60000 {
+		return 0, false
+	}
+	return time.Duration(ms) * time.Millisecond, true
+}
+
 // runOnce never retries a claimed task or replays its result on another lease.
 // The boolean result reports whether ClaimPath delivered a valid lease; post-claim
 // task timeouts or result callback errors still return claimed=true so the caller
@@ -228,17 +260,43 @@ func (w *PullWorker) runOnce(ctx context.Context) (bool, error) {
 	default:
 		return false, errUnavailable
 	}
-	deadline := time.UnixMilli(job.DeadlineMS)
-	remaining := time.Until(deadline)
+	var remaining time.Duration
+	if headerRem, ok := parseRemainingHeaderMS(res.Header); ok {
+		remaining = headerRem
+	} else {
+		deadline := time.UnixMilli(job.DeadlineMS)
+		remaining = time.Until(deadline)
+	}
 	if remaining <= 0 {
 		return true, errUnavailable
+	}
+	execParent := ctx
+	if w.shutdownDrain > 0 {
+		var cancelExec context.CancelFunc
+		execParent, cancelExec = context.WithCancel(context.WithoutCancel(ctx))
+		defer cancelExec()
+		var drainMu sync.Mutex
+		var drainTimer *time.Timer
+		stopWatch := context.AfterFunc(ctx, func() {
+			drainMu.Lock()
+			drainTimer = time.AfterFunc(w.shutdownDrain, cancelExec)
+			drainMu.Unlock()
+		})
+		defer func() {
+			stopWatch()
+			drainMu.Lock()
+			if drainTimer != nil {
+				drainTimer.Stop()
+			}
+			drainMu.Unlock()
+		}()
 	}
 	msg := PullResult{PullJob: job, Result: json.RawMessage("null")}
 	var leaseBudget time.Duration
 	switch job.Protocol {
 	case 0:
 		leaseBudget = min(remaining, clientTimeout)
-		lease, cancel := context.WithTimeout(ctx, leaseBudget)
+		lease, cancel := context.WithTimeout(execParent, leaseBudget)
 		defer cancel()
 		out, probeErr := probeOriginal(lease, w.probe, job.VideoID)
 		if err := lease.Err(); err != nil {
@@ -265,7 +323,7 @@ func (w *PullWorker) runOnce(ctx context.Context) (bool, error) {
 	case ProtocolV2:
 		if job.TaskType == TaskBilibili {
 			leaseBudget = min(remaining, BilibiliTimeout)
-			lease, cancel := context.WithTimeout(ctx, leaseBudget)
+			lease, cancel := context.WithTimeout(execParent, leaseBudget)
 			defer cancel()
 			out, playErr := resolveBilibili(lease, w.bilibili, job.BVID, job.CID, w.bilibiliDASH)
 			if err := lease.Err(); err != nil {
@@ -291,7 +349,7 @@ func (w *PullWorker) runOnce(ctx context.Context) (bool, error) {
 			return true, nil
 		}
 		leaseBudget = min(remaining, WorkTimeout)
-		lease, cancel := context.WithTimeout(ctx, leaseBudget)
+		lease, cancel := context.WithTimeout(execParent, leaseBudget)
 		defer cancel()
 		out, workErr := resolveWork(lease, w.detail, w.probe, job.AwemeID)
 		if err := lease.Err(); err != nil {
