@@ -466,7 +466,7 @@ func canonicalizeParseInput(platform, source string) string {
 	}
 	escapedPath := u.EscapedPath()
 	if platform == "instagram" && (scheme == "http" || scheme == "https") && port == "" {
-		if s, h, p, _, ok := normalizeInstagramCacheURL(source); ok {
+		if s, h, p, _, _, ok := normalizeInstagramCacheURL(source); ok {
 			scheme, host, escapedPath = s, h, p
 		}
 	}
@@ -514,8 +514,9 @@ func normalizeCacheURL(platform, source string) string {
 	isStandardHTTP := (scheme == "http" || scheme == "https") && port == ""
 
 	dropQuery := false
+	canonicalQuery := ""
 	if isStandardHTTP {
-		scheme, host, escapedPath, dropQuery = normalizePlatformCacheURL(platform, source, scheme, host, escapedPath)
+		scheme, host, escapedPath, canonicalQuery, dropQuery = normalizePlatformCacheURL(platform, source, scheme, host, escapedPath)
 	}
 
 	if strings.Contains(host, ":") {
@@ -534,7 +535,12 @@ func normalizeCacheURL(platform, source string) string {
 		b.WriteString(port)
 	}
 	b.WriteString(escapedPath)
-	if !dropQuery && (forceQuery || u.RawQuery != "") {
+	if dropQuery {
+		if canonicalQuery != "" {
+			b.WriteByte('?')
+			b.WriteString(canonicalQuery)
+		}
+	} else if forceQuery || u.RawQuery != "" {
 		b.WriteByte('?')
 		b.WriteString(u.RawQuery)
 	}

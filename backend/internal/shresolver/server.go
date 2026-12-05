@@ -20,10 +20,15 @@ import (
 )
 
 const (
-	Path           = "/v1/douyin/original"
-	ProtocolV2     = 2
-	ProtocolHeader = "X-DokiTool-Shanghai-Protocol"
-	TasksHeader    = "X-DokiTool-Shanghai-Tasks"
+	Path             = "/v1/douyin/original"
+	ProtocolV2       = 2
+	ProtocolHeader   = "X-DokiTool-Shanghai-Protocol"
+	TasksHeader      = "X-DokiTool-Shanghai-Tasks"
+	NodeIDHeader     = "X-DokiTool-Shanghai-Node-ID"
+	NodeRegionHeader = "X-DokiTool-Shanghai-Node-Region"
+	// DefaultPullNodeID groups workers that omit X-DokiTool-Shanghai-Node-ID
+	// (including older shanghai-resolver binaries) for backward-compatible dispatch.
+	DefaultPullNodeID = "default"
 
 	TaskDouyin   = "douyin"
 	TaskBilibili = "bilibili"

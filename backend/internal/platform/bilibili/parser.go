@@ -213,18 +213,21 @@ func (p *Parser) parseLegacyWithShanghai(parent context.Context, source string) 
 	}
 	var view object
 	if p.viewCache != nil {
-		if cached, ok := p.viewCache.get(bvid, p.nowTime()); ok {
-			view = cached
+		var viewErr error
+		view, viewErr = p.viewCache.getOrFetch(ctx, bvid, p.nowTime, func(fetchCtx context.Context) object {
+			return p.apiRequest(fetchCtx, viewRequest(bvid, remaining(fetchCtx, 20*time.Second)))
+		})
+		if viewErr != nil {
+			if err := parent.Err(); err != nil {
+				return nil, nil, err
+			}
+			view = decodeResponse(nil, 0, 28)
 		}
-	}
-	if view == nil {
+	} else {
 		view = p.apiRequest(ctx, viewRequest(bvid, remaining(ctx, 20*time.Second)))
-		if err := parent.Err(); err != nil {
-			return nil, nil, err
-		}
-		if p.viewCache != nil && strictInteger(view["code"], 0) && phpArray(view["data"]) {
-			p.viewCache.put(bvid, view, p.nowTime())
-		}
+	}
+	if err := parent.Err(); err != nil {
+		return nil, nil, err
 	}
 	if !strictInteger(view["code"], 0) || !phpArray(view["data"]) {
 		return failure(view, "视频信息"), nil, nil

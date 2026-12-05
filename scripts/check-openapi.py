@@ -1218,6 +1218,30 @@ def check_with_jsonschema(spec: dict, require_installed: bool = True) -> dict:
             "runtime_policy": {**sample_runtime_policy, "config_path": "/etc/dokitool/runtime.json"},
         },
     }))), "Unknown property in RuntimePolicySummary must be rejected")
+    require(not list(stats_val.iter_errors({
+        "schema_version": "1.0",
+        "code": "OK",
+        "data": {
+            **base_stats_data,
+            "shanghai": {**base_stats_data["shanghai"], "connected_nodes": 2},
+        },
+    })), "Valid /api/stats payload with shanghai.connected_nodes rejected")
+    require(bool(list(stats_val.iter_errors({
+        "schema_version": "1.0",
+        "code": "OK",
+        "data": {
+            **base_stats_data,
+            "shanghai": {**base_stats_data["shanghai"], "connected_nodes": -1},
+        },
+    }))), "Negative shanghai.connected_nodes must be rejected")
+    require(bool(list(stats_val.iter_errors({
+        "schema_version": "1.0",
+        "code": "OK",
+        "data": {
+            **base_stats_data,
+            "shanghai": {**base_stats_data["shanghai"], "connected_nodes": "sh-1"},
+        },
+    }))), "Non-integer shanghai.connected_nodes must be rejected")
     require(bool(list(stats_val.iter_errors({
         "schema_version": "1.0",
         "code": "OK",

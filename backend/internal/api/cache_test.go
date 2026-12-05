@@ -370,6 +370,50 @@ func TestNormalizeCacheURLAliasesAndDistinctQueries(t *testing.T) {
 			},
 			want: "https://www.tumblr.com/blog/123",
 		},
+		{
+			platform: "bilibili",
+			inputs: []string{
+				"https://www.bilibili.com/video/BV1xx411c7mD/",
+				"https://www.bilibili.com/video/BV1xx411c7mD",
+				"https://m.bilibili.com/video/BV1xx411c7mD?spm_id_from=333.337&vd_source=abc&t=12",
+				"http://bilibili.com:80/video/BV1xx411c7mD/?p=1&share_source=copy_web",
+				"https://www.bilibili.com/video/BV1xx411c7mD/?p=2&p=1&spm_id_from=1#reply",
+			},
+			want: "https://www.bilibili.com/video/BV1xx411c7mD",
+		},
+		{
+			platform: "bilibili",
+			inputs: []string{
+				"https://www.bilibili.com/video/BV1xx411c7mD/?p=2",
+				"https://m.bilibili.com/video/BV1xx411c7mD?p=2&vd_source=xyz",
+				"https://www.bilibili.com/video/BV1xx411c7mD/?p=1&p=2&t=5",
+			},
+			want: "https://www.bilibili.com/video/BV1xx411c7mD?p=2",
+		},
+		{
+			platform: "douyin",
+			inputs: []string{
+				"https://www.douyin.com/video/7400000000000000001",
+				"https://www.douyin.com/video/7400000000000000001/?previous_page=app_code_link&extra_params=foo",
+				"https://www.douyin.com/note/7400000000000000001?enter_from=recommend",
+				"https://m.iesdouyin.com/share/video/7400000000000000001/?region=CN&mid=123",
+				"https://www.douyin.com/discover?modal_id=7400000000000000001&track=1",
+				"https://www.douyin.com/collection/999?modal_id=7400000000000000001",
+				"https://www.douyin.com/video/7400000000000000001?modal_id=7400000000000000001&mix_id=123",
+			},
+			want: "https://www.douyin.com/video/7400000000000000001",
+		},
+		{
+			platform: "youtube",
+			inputs: []string{
+				"https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+				"https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=track123&t=42",
+				"https://m.youtube.com/watch?v=dQw4w9WgXcQ&feature=share",
+				"https://youtu.be/dQw4w9WgXcQ?si=abc",
+				"https://www.youtube.com/shorts/dQw4w9WgXcQ?feature=share",
+			},
+			want: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+		},
 	}
 	for _, grp := range equivalentGroups {
 		for _, in := range grp.inputs {
@@ -406,6 +450,52 @@ func TestNormalizeCacheURLAliasesAndDistinctQueries(t *testing.T) {
 	if normalizeCacheURL("xiaohongshu", "https://www.xiaohongshu.com/explore/1?xsec_token=a") ==
 		normalizeCacheURL("xiaohongshu", "https://www.xiaohongshu.com/explore/1?xsec_token=b") {
 		t.Fatal("XHS xsec_token collided")
+	}
+	if normalizeCacheURL("bilibili", "https://www.bilibili.com/video/BV1xx411c7mD/?p=1") ==
+		normalizeCacheURL("bilibili", "https://www.bilibili.com/video/BV1xx411c7mD/?p=2") {
+		t.Fatal("Bilibili ?p=1 and ?p=2 collided")
+	}
+	if normalizeCacheURL("bilibili", "https://www.bilibili.com/video/BV1xx411c7mD/?p[]=1") ==
+		normalizeCacheURL("bilibili", "https://www.bilibili.com/video/BV1xx411c7mD/") {
+		t.Fatal("Bilibili invalid array ?p[]=1 collided with valid P1")
+	}
+	if normalizeCacheURL("bilibili", "https://b23.tv/abc123") ==
+		normalizeCacheURL("bilibili", "https://b23.tv/abc123?p=2") {
+		t.Fatal("Bilibili b23.tv shortlink query parameters collided")
+	}
+	if normalizeCacheURL("bilibili", "https://www.bilibili.com./video/BV1xx411c7mD/") ==
+		normalizeCacheURL("bilibili", "https://www.bilibili.com/video/BV1xx411c7mD/") {
+		t.Fatal("Bilibili trailing-dot host collided with valid canonical cache key")
+	}
+	if normalizeCacheURL("bilibili", "https://www.bilibili.com/video/BV1xx411c7mD/?tag=中文") ==
+		normalizeCacheURL("bilibili", "https://www.bilibili.com/video/BV1xx411c7mD/") {
+		t.Fatal("Bilibili non-ASCII query collided with valid canonical cache key")
+	}
+	if normalizeCacheURL("douyin", "https://www.douyin.com/video/7400000000000000001") ==
+		normalizeCacheURL("douyin", "https://www.douyin.com/video/7400000000000000001?mix_id=7400000000000000002") ||
+		normalizeCacheURL("douyin", "https://www.douyin.com/video/7400000000000000001") ==
+			normalizeCacheURL("douyin", "https://www.douyin.com/video/7400000000000000001?modal_id=0&mix_id=123") ||
+		normalizeCacheURL("douyin", "https://www.douyin.com/video/7400000000000000001") ==
+			normalizeCacheURL("douyin", "https://www.douyin.com/collection/7400000000000000001") ||
+		normalizeCacheURL("douyin", "https://www.douyin.com/video/7400000000000000001") ==
+			normalizeCacheURL("douyin", "https://www.douyin.com/collection/999?modal_id=not-numeric") {
+		t.Fatal("Douyin collection mix_id / invalid modal_id collided with single video key")
+	}
+	if normalizeCacheURL("douyin", "https://www.douyin.com./video/7400000000000000001") ==
+		normalizeCacheURL("douyin", "https://www.douyin.com/video/7400000000000000001") {
+		t.Fatal("Douyin trailing-dot host collided with valid canonical cache key")
+	}
+	if normalizeCacheURL("douyin", `https://www.douyin.com/video/7400000000000000001?x=">&vid=7400000000000000002`) ==
+		normalizeCacheURL("douyin", "https://www.douyin.com/video/7400000000000000002") {
+		t.Fatal("Douyin quote-truncated query collided with wrong video key")
+	}
+	if normalizeCacheURL("douyin", "https://v.douyin.com/iR123456/") ==
+		normalizeCacheURL("douyin", "https://v.douyin.com/iR654321/") {
+		t.Fatal("Douyin shortlinks collided")
+	}
+	overlongYT := "https://www.youtube.com/watch?v=dQw4w9WgXcQ&pad=" + strings.Repeat("a", 2048)
+	if normalizeCacheURL("youtube", overlongYT) == normalizeCacheURL("youtube", "https://www.youtube.com/watch?v=dQw4w9WgXcQ") {
+		t.Fatal("overlong YouTube URL collided with canonical YouTube cache key")
 	}
 }
 

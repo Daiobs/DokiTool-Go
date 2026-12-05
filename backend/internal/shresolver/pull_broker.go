@@ -27,9 +27,42 @@ const (
 	PullWait             = 15 * time.Second
 	PullStaleClaimGrace  = 5 * time.Second
 	DefaultPullQueueWait = 300 * time.Millisecond
-	pullCapacity         = MaxPullWorkers * 2
+	MaxPullQueueWait     = 1500 * time.Millisecond
+	MinPullCapacity      = 1
+	DefaultPullCapacity  = MaxPullWorkers * 2
+	MaxPullCapacity      = 64
+	pullCapacity         = DefaultPullCapacity
 	pullQueueCapacity    = MaxPullWorkers * 4
 )
+
+// NormalizeNodeSlug validates an optional pull node identifier or region label
+// (ASCII alphanumeric start, up to 64 chars of [A-Za-z0-9._-]). Invalid or empty
+// inputs return "" so untrusted headers never create arbitrary high-cardinality keys.
+func NormalizeNodeSlug(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) == 0 || len(s) > 64 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 && !isAlphaNum {
+			return ""
+		}
+		if !isAlphaNum && c != '.' && c != '_' && c != '-' {
+			return ""
+		}
+	}
+	return s
+}
+
+// PullBrokerConfig configures multi-node PullBroker capacity and queue soaking.
+// Zero values preserve existing single-node defaults (capacity=16, queueWait=300ms).
+type PullBrokerConfig struct {
+	MaxCapacity  int
+	QueueWait    time.Duration
+	QueueWaitSet bool
+}
 
 // PullJob is a single-use lease. DeadlineMS is absolute; another poll cannot
 // extend it. There is no replay or redelivery on worker disconnect.
@@ -57,11 +90,14 @@ type pullWaiter struct {
 	ctx      context.Context
 	protocol int
 	bilibili bool
+	nodeID   string
+	region   string
 	job      chan PullJob
 }
 
 type pullTask struct {
 	job        PullJob
+	nodeID     string
 	deadlineMS int64
 	ctx        context.Context
 	result     chan json.RawMessage
@@ -116,6 +152,7 @@ type PullBroker struct {
 	responseValidator
 	auth                    bearerAuth
 	bilibiliEnabled         atomic.Bool
+	maxCapacity             int
 	queueWait               time.Duration
 	queueCap                int
 	pullWait                time.Duration
@@ -125,6 +162,8 @@ type PullBroker struct {
 	mu                      sync.Mutex
 	lastClaimAt             time.Time
 	lastBilibiliClaimAt     time.Time
+	dispatchSeq             uint64
+	nodeLastDispatch        map[string]uint64
 	waiting                 []*pullWaiter
 	queue                   []*pullQueueEntry
 	pending                 map[string]*pullTask
@@ -132,19 +171,63 @@ type PullBroker struct {
 }
 
 func NewPullBroker(token string) (*PullBroker, error) {
+	return NewPullBrokerWithConfig(token, PullBrokerConfig{})
+}
+
+// NewPullBrokerWithConfig constructs a PullBroker with validated multi-node
+// worker capacity (1..64, default 16) and bounded queue wait (0..1500ms, default 300ms).
+func NewPullBrokerWithConfig(token string, cfg PullBrokerConfig) (*PullBroker, error) {
 	auth, err := newBearerAuth(token)
 	if err != nil {
 		return nil, errUnavailable
 	}
+	maxCap := cfg.MaxCapacity
+	if maxCap == 0 {
+		maxCap = DefaultPullCapacity
+	}
+	if maxCap < MinPullCapacity || maxCap > MaxPullCapacity {
+		return nil, errors.New("invalid Shanghai pull broker max capacity")
+	}
+	queueWait := DefaultPullQueueWait
+	if cfg.QueueWaitSet {
+		if cfg.QueueWait < 0 || cfg.QueueWait > MaxPullQueueWait {
+			return nil, errors.New("invalid Shanghai pull broker queue wait")
+		}
+		queueWait = cfg.QueueWait
+	} else if cfg.QueueWait != 0 {
+		if cfg.QueueWait < 0 || cfg.QueueWait > MaxPullQueueWait {
+			return nil, errors.New("invalid Shanghai pull broker queue wait")
+		}
+		queueWait = cfg.QueueWait
+	}
+	qCap := max(pullQueueCapacity, maxCap*2)
 	return &PullBroker{
 		responseValidator: newResponseValidator(),
 		auth:              auth,
-		queueWait:         DefaultPullQueueWait,
-		queueCap:          pullQueueCapacity,
-		claimSlots:        make(chan struct{}, pullCapacity),
-		resultSlots:       make(chan struct{}, pullCapacity),
+		maxCapacity:       maxCap,
+		queueWait:         queueWait,
+		queueCap:          qCap,
+		claimSlots:        make(chan struct{}, maxCap),
+		resultSlots:       make(chan struct{}, maxCap),
+		nodeLastDispatch:  make(map[string]uint64),
 		pending:           make(map[string]*pullTask),
 	}, nil
+}
+
+// MaxCapacity returns the broker's configured concurrent claim/pending worker ceiling.
+func (b *PullBroker) MaxCapacity() int {
+	if b == nil || b.maxCapacity <= 0 {
+		return DefaultPullCapacity
+	}
+	return b.maxCapacity
+}
+
+// QueueWait returns the broker's configured bounded queue wait duration.
+func (b *PullBroker) QueueWait() time.Duration {
+	if b == nil {
+		return 0
+	}
+	return b.queueWait
 }
 
 // WithLookupNetIP overrides host DNS validation for isolated tests and loopback harnesses.
@@ -224,7 +307,7 @@ func (b *PullBroker) hasRecentBilibiliClaimLocked() bool {
 	return b.currentTime().Sub(b.lastBilibiliClaimAt) <= PullWait+PullStaleClaimGrace
 }
 
-func (b *PullBroker) newPullTaskLocked(ctx context.Context, protocol int, taskType, videoID, awemeID, bvid string, cid int64) *pullTask {
+func (b *PullBroker) newPullTaskLocked(ctx context.Context, protocol int, taskType, videoID, awemeID, bvid string, cid int64, nodeID string) *pullTask {
 	var ids [32]byte
 	rand.Read(ids[:])
 	deadline, _ := ctx.Deadline()
@@ -246,9 +329,73 @@ func (b *PullBroker) newPullTaskLocked(ctx context.Context, protocol int, taskTy
 	default:
 		job.VideoID = videoID
 	}
-	t := &pullTask{job: job, deadlineMS: deadlineMS, ctx: ctx, result: make(chan json.RawMessage, 1)}
+	if nodeID == "" {
+		nodeID = DefaultPullNodeID
+	}
+	b.dispatchSeq++
+	if b.nodeLastDispatch == nil {
+		b.nodeLastDispatch = make(map[string]uint64)
+	}
+	b.nodeLastDispatch[nodeID] = b.dispatchSeq
+	if len(b.nodeLastDispatch) > b.MaxCapacity()*2 {
+		b.pruneNodeDispatchLocked()
+	}
+	t := &pullTask{job: job, nodeID: nodeID, deadlineMS: deadlineMS, ctx: ctx, result: make(chan json.RawMessage, 1)}
 	b.pending[job.TaskID] = t
 	return t
+}
+
+func (b *PullBroker) pruneNodeDispatchLocked() {
+	active := make(map[string]struct{}, len(b.waiting)+len(b.pending))
+	for _, w := range b.waiting {
+		if w.ctx.Err() == nil {
+			active[w.nodeID] = struct{}{}
+		}
+	}
+	for _, t := range b.pending {
+		active[t.nodeID] = struct{}{}
+	}
+	for nodeID := range b.nodeLastDispatch {
+		if _, ok := active[nodeID]; !ok {
+			delete(b.nodeLastDispatch, nodeID)
+		}
+	}
+}
+
+// selectMatchingWaiterLocked picks the best waiting worker for a task:
+// 1) fewest active in-flight leases on its node (balances upstream exit load),
+// 2) least recently dispatched node (round-robin tie-breaker across nodes),
+// 3) earliest waiting index (preserves strict FIFO within a single node).
+func (b *PullBroker) selectMatchingWaiterLocked(protocol int, taskType string) int {
+	bestIdx := -1
+	var inflightByNode map[string]int
+	bestInflight := 0
+	bestLastSeq := uint64(0)
+
+	for i, w := range b.waiting {
+		if !waiterMatchesTask(w.protocol, w.bilibili, protocol, taskType) {
+			continue
+		}
+		if bestIdx < 0 {
+			// Compute active per-node counts lazily only once a match exists.
+			inflightByNode = make(map[string]int, len(b.pending))
+			for _, t := range b.pending {
+				inflightByNode[t.nodeID]++
+			}
+			bestIdx = i
+			bestInflight = inflightByNode[w.nodeID]
+			bestLastSeq = b.nodeLastDispatch[w.nodeID]
+			continue
+		}
+		candInflight := inflightByNode[w.nodeID]
+		candLastSeq := b.nodeLastDispatch[w.nodeID]
+		if candInflight < bestInflight || (candInflight == bestInflight && candLastSeq < bestLastSeq) {
+			bestIdx = i
+			bestInflight = candInflight
+			bestLastSeq = candLastSeq
+		}
+	}
+	return bestIdx
 }
 
 func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, videoID, awemeID, bvid string, cid int64) (*pullTask, fallbackReason, error) {
@@ -264,13 +411,11 @@ func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, vi
 	b.waiting = slices.DeleteFunc(b.waiting, func(w *pullWaiter) bool { return w.ctx.Err() != nil })
 	b.queue = slices.DeleteFunc(b.queue, func(e *pullQueueEntry) bool { return e.done })
 
-	if len(b.pending) < pullCapacity {
-		for i, w := range b.waiting {
-			if !waiterMatchesTask(w.protocol, w.bilibili, protocol, taskType) {
-				continue
-			}
-			b.waiting = slices.Delete(b.waiting, i, i+1)
-			t := b.newPullTaskLocked(ctx, protocol, taskType, videoID, awemeID, bvid, cid)
+	if len(b.pending) < b.MaxCapacity() {
+		if idx := b.selectMatchingWaiterLocked(protocol, taskType); idx >= 0 {
+			w := b.waiting[idx]
+			b.waiting = slices.Delete(b.waiting, idx, idx+1)
+			t := b.newPullTaskLocked(ctx, protocol, taskType, videoID, awemeID, bvid, cid, w.nodeID)
 			w.job <- t.job
 			b.mu.Unlock()
 			return t, fallbackReasonNone, nil
@@ -594,10 +739,12 @@ func (b *PullBroker) ShanghaiStatsSnapshot() StatsSnapshot {
 		return StatsSnapshot{Mode: "off"}
 	}
 	b.mu.Lock()
+	activeNodes := make(map[string]struct{})
 	waitingWorkers := 0
 	for _, w := range b.waiting {
 		if w.ctx.Err() == nil {
 			waitingWorkers++
+			activeNodes[w.nodeID] = struct{}{}
 		}
 	}
 	queuedTasks := 0
@@ -607,8 +754,14 @@ func (b *PullBroker) ShanghaiStatsSnapshot() StatsSnapshot {
 		}
 	}
 	pendingTasks := len(b.pending)
+	for _, t := range b.pending {
+		activeNodes[t.nodeID] = struct{}{}
+	}
+	connectedNodes := len(activeNodes)
 	b.mu.Unlock()
-	return b.stats.snapshot("pull", waitingWorkers, queuedTasks, pendingTasks)
+	snap := b.stats.snapshot("pull", waitingWorkers, queuedTasks, pendingTasks)
+	snap.ConnectedNodes = connectedNodes
+	return snap
 }
 
 // PlatformStatsSnapshot returns per-platform (Douyin vs Bilibili) resolution counters.
@@ -673,6 +826,11 @@ func (b *PullBroker) claim(w http.ResponseWriter, r *http.Request) {
 		proto = ProtocolV2
 	}
 	bilibiliCap := b.BilibiliEnabled() && proto >= ProtocolV2 && supportsTask(r.Header.Get(TasksHeader), TaskBilibili)
+	nodeID := NormalizeNodeSlug(r.Header.Get(NodeIDHeader))
+	if nodeID == "" {
+		nodeID = DefaultPullNodeID
+	}
+	region := NormalizeNodeSlug(r.Header.Get(NodeRegionHeader))
 
 	b.mu.Lock()
 	if ctx.Err() != nil {
@@ -700,14 +858,14 @@ func (b *PullBroker) claim(w http.ResponseWriter, r *http.Request) {
 		}
 		i++
 	}
-	if len(b.pending) < pullCapacity {
+	if len(b.pending) < b.MaxCapacity() {
 		for i, e := range b.queue {
 			if !waiterMatchesTask(proto, bilibiliCap, e.protocol, e.taskType) {
 				continue
 			}
 			e.done = true
 			b.queue = slices.Delete(b.queue, i, i+1)
-			t := b.newPullTaskLocked(e.ctx, e.protocol, e.taskType, e.videoID, e.awemeID, e.bvid, e.cid)
+			t := b.newPullTaskLocked(e.ctx, e.protocol, e.taskType, e.videoID, e.awemeID, e.bvid, e.cid, nodeID)
 			e.ready <- pullQueueOutcome{task: t}
 			b.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
@@ -717,9 +875,9 @@ func (b *PullBroker) claim(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	waiter := &pullWaiter{ctx: ctx, protocol: proto, bilibili: bilibiliCap, job: make(chan PullJob, 1)}
+	waiter := &pullWaiter{ctx: ctx, protocol: proto, bilibili: bilibiliCap, nodeID: nodeID, region: region, job: make(chan PullJob, 1)}
 	b.waiting = append(b.waiting, waiter)
-	if proto < ProtocolV2 && len(b.pending) < pullCapacity {
+	if proto < ProtocolV2 && len(b.pending) < b.MaxCapacity() {
 		for i, e := range b.queue {
 			if e.taskType == "" && e.protocol == ProtocolV2 {
 				e.done = true

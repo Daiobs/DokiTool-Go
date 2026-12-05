@@ -41,6 +41,8 @@
 | --- | --- | --- |
 | `-pull-origin` | 出站拉取模式下连接主后端领取国内解析任务（抖音 / B 站）与回传结果的 HTTPS 源站地址（与入站监听类参数互斥） | 否 |
 | `-workers` | 出站拉取模式下并发运行的国内解析任务认领工作协程数量（仅在指定 `-pull-origin` 时生效） | 否 |
+| `-node-id` | 可选，出站拉取模式下声明的节点低基数 ASCII 标识（如 `sh-1`、`sh-2`，须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`；仅在指定 `-pull-origin` 时生效，供多节点负载均衡与 `/api/stats` 的 `connected_nodes` 统计使用；留空时保持向后兼容默认归入 `default`） | 否 |
+| `-region` | 可选，出站拉取模式下声明的地域低基数 ASCII 标签（如 `cn-shanghai`，须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`；仅在指定 `-pull-origin` 时生效） | 否 |
 | `-listen` | 历史入站直连模式下的本地监听地址与端口 | 否 |
 | `-tls-cert` | 历史入站直连 HTTPS 模式下的服务端证书链文件路径 | 否 |
 | `-tls-key` | 历史入站直连 HTTPS 模式下的服务端私钥文件路径 | 是 |
@@ -72,6 +74,8 @@
 | --- | --- | --- |
 | `DOKITOOL_SHANGHAI_MODE` | 控制主后端上海解析通道的工作模式（禁用、历史直连模式或出站拉取模式） | 否 |
 | `DOKITOOL_SHANGHAI_ENDPOINT` | 历史上海直连模式下主后端请求的远端解析端点地址（拉取模式下必须留空） | 否 |
+| `DOKITOOL_SHANGHAI_PULL_MAX_WORKERS` | 可选，出站拉取模式下主后端允许同时在线的国内解析工作协程总容量上限（支持 `1..64`，默认 `16`，由抖音与 B 站共享；多节点扩容时应配置为 `>= Σ(各节点 -workers)` 以免 `/claim` 触发 `429` 或僵尸租约挤占配额，单出口节点上游并发仍由各自 `-workers`（`1..8`）封顶，单平台并发仍受主后端 `fast_pool.per_platform_max_concurrency` 默认 `24` 约束；支持与旧版无 `-node-id` 节点混布，但单次租约不提供在途断连重派）。**仅主服务启动期读取（不支持 `SIGHUP` 热重载），变更后须重启 `dokitool` 主服务生效**（`shanghai-resolver` 不消费此变量） | 否 |
+| `DOKITOOL_SHANGHAI_PULL_QUEUE_WAIT` | 可选，出站拉取模式下所有国内工作协程短暂满载时的有界等待窗口（Go duration 格式如 `300ms`、`0s`、`600ms`，范围 `0s..1500ms`，默认 `300ms`；设为 `0s` 时仅走即时派发、满载立即回退）。**仅主服务启动期读取（不支持 `SIGHUP` 热重载），变更后须重启 `dokitool` 主服务生效**（`shanghai-resolver` 不消费此变量） | 否 |
 | `DOKITOOL_SHANGHAI_BILIBILI` | 控制主后端在启用上海解析通道时是否开启哔哩哔哩国内线路并行解析与合并 | 否 |
 | `DOKITOOL_BILIBILI_DASH` | 控制 `dokitool` 主后端与 `shanghai-resolver` 上海节点是否开启哔哩哔哩免登录 DASH（1080P 视频轨与独立 M4A 音频轨）并行解析与合并；默认关闭（`false`），关闭时两端均严格仅发送原有单次 `durl` 请求，传入非布尔值时进程在监听前即报错退出 | 否 |
 | `DOKITOOL_PARSE_CACHE` | 控制主后端是否启用 `/api/parse` 与 `/api/resolve` 进程内短时结果缓存及同键并发请求合并 | 否 |
