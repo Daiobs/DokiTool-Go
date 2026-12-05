@@ -219,24 +219,26 @@ func TestEJSPoolRotationAndBurstIdleReap(t *testing.T) {
 	defer sb.Close()
 
 	// Tighten rotation and burst idle TTL for fast deterministic verification.
-	sb.workerPool.maxCompiles = 2
-	sb.workerPool.maxRequests = 4
+	sb.workerPool.maxRequests = 3
 	sb.workerPool.burstIdleTTL = 80 * time.Millisecond
 
-	// 1. Trigger maxCompiles=2 rotation with 2 distinct solver keys -> worker retired cleanly on 2nd compile.
-	for i := 1; i <= 2; i++ {
-		code := fmt.Sprintf(`_result.n = (x) => "v%d_" + x;`, i)
-		got, _, err := sb.SolveWithKey(context.Background(), fmt.Sprintf("rot-key-%d", i), code, []string{"k"}, nil)
-		if err != nil || got["k"] != fmt.Sprintf("v%d_k", i) {
-			t.Fatalf("compile %d failed: err=%v got=%v", i, err, got)
+	// 1. Trigger maxRequests=3 rotation on the same pinned solver key -> worker retired cleanly on 3rd request.
+	code := `_result.n = (x) => "v1_" + x;`
+	for i := 1; i <= 3; i++ {
+		got, _, err := sb.SolveWithKey(context.Background(), "rot-key-1", code, []string{"k"}, nil)
+		if err != nil || got["k"] != "v1_k" {
+			t.Fatalf("request %d failed: err=%v got=%v", i, err, got)
 		}
-	}
-	if idle := sb.workerPool.idleCount(); idle != 0 {
-		t.Fatalf("expected worker to be retired after hitting maxCompiles=2, got idle=%d", idle)
+		wantIdle := 1
+		if i == 3 {
+			wantIdle = 0
+		}
+		if idle := sb.workerPool.idleCount(); idle != wantIdle {
+			t.Fatalf("after request %d: idle=%d, want %d", i, idle, wantIdle)
+		}
 	}
 
 	// 2. Burst 3 concurrent solves -> spawns extra workers -> burst workers above warmIdle=1 auto-reap after burstIdleTTL.
-	sb.workerPool.maxCompiles = 20
 	sb.workerPool.maxRequests = 500
 	slowSolver := `_result.n = (x) => { const end = Date.now() + 35; while (Date.now() < end) {} return "b_" + x; };`
 	var wg sync.WaitGroup
@@ -264,6 +266,25 @@ func TestEJSPoolRotationAndBurstIdleReap(t *testing.T) {
 	}
 	if idle := sb.workerPool.idleCount(); idle != 1 {
 		t.Fatalf("expected burst workers to auto-reap down to warmIdle=1, got idle=%d", idle)
+	}
+
+	// 3. Lowering concurrency limit trims excess idle workers immediately (SIGHUP alignment).
+	sb.workerPool.burstIdleTTL = time.Minute
+	for i := 1; i <= 3; i++ {
+		k := fmt.Sprintf("trim-key-%d", i)
+		c := fmt.Sprintf(`_result.n = (x) => "t%d_" + x;`, i)
+		if _, _, err := sb.SolveWithKey(context.Background(), k, c, []string{"x"}, nil); err != nil {
+			t.Fatalf("trim prep %d: %v", i, err)
+		}
+	}
+	if idle := sb.workerPool.idleCount(); idle < 2 {
+		t.Fatalf("expected >=2 distinct pinned idle workers before resize, got %d", idle)
+	}
+	if err := sb.SetConcurrencyLimit(1); err != nil {
+		t.Fatalf("SetConcurrencyLimit(1): %v", err)
+	}
+	if idle := sb.workerPool.idleCount(); idle != 1 {
+		t.Fatalf("expected SetConcurrencyLimit(1) to trim idle workers immediately to 1, got %d", idle)
 	}
 }
 
@@ -300,6 +321,92 @@ func TestEJSSandboxModeEnvValidation(t *testing.T) {
 	if _, err := NewEJSSandboxFromEnv(mkEnv("invalid-mode")); err == nil || !strings.Contains(err.Error(), "DOKITOOL_EJS_MODE") {
 		t.Fatalf("expected invalid DOKITOOL_EJS_MODE error, got %v", err)
 	}
+}
+
+func TestEJSPoolIsolationCloseAndErrorDrain(t *testing.T) {
+	denoBin := resolveTestDenoBinary(t)
+	ejsDir := filepath.Join("testdata", "ejs")
+
+	t.Run("cross_player_globalThis_contamination", func(t *testing.T) {
+		sb, err := NewEJSSandbox(SandboxConfig{DenoBinary: denoBin, EJSDir: ejsDir, Mode: EJSModePool})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sb.Close()
+
+		v1 := `globalThis._yt_player = { tag: "v1" }; _result.n = (x) => globalThis._yt_player.tag + "_" + x;`
+		v2 := `globalThis._yt_player = { tag: "v2" }; _result.n = (x) => globalThis._yt_player.tag + "_" + x;`
+
+		got1, _, err := sb.SolveWithKey(context.Background(), "player-v1", v1, []string{"abc"}, nil)
+		if err != nil || got1["abc"] != "v1_abc" {
+			t.Fatalf("v1 initial: got=%v err=%v", got1, err)
+		}
+		got2, _, err := sb.SolveWithKey(context.Background(), "player-v2", v2, []string{"abc"}, nil)
+		if err != nil || got2["abc"] != "v2_abc" {
+			t.Fatalf("v2: got=%v err=%v", got2, err)
+		}
+		got1Again, _, err := sb.SolveWithKey(context.Background(), "player-v1", v1, []string{"abc"}, nil)
+		if err != nil || got1Again["abc"] != "v1_abc" {
+			t.Fatalf("v1 after v2 contaminated! got=%q want=%q (err=%v)", got1Again["abc"], "v1_abc", err)
+		}
+	})
+
+	t.Run("proto_challenge_key_parity", func(t *testing.T) {
+		sb, err := NewEJSSandbox(SandboxConfig{DenoBinary: denoBin, EJSDir: ejsDir, Mode: EJSModePool})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sb.Close()
+
+		code := `_result.n = (x) => "solved_" + x;`
+		got, _, err := sb.SolveWithKey(context.Background(), "proto-test", code, []string{"__proto__"}, nil)
+		if err != nil || got["__proto__"] != "solved___proto__" {
+			t.Fatalf("__proto__ challenge failed: got=%v err=%v", got, err)
+		}
+	})
+
+	t.Run("close_terminates_active_worker_promptly", func(t *testing.T) {
+		sb, err := NewEJSSandbox(SandboxConfig{DenoBinary: denoBin, EJSDir: ejsDir, Timeout: 5 * time.Second, Mode: EJSModePool})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sb.Close()
+
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := sb.SolveWithKey(context.Background(), "hang-close", `_result.n = (x) => { while (true) {} };`, []string{"a"}, nil)
+			done <- err
+		}()
+		time.Sleep(150 * time.Millisecond)
+		closeStart := time.Now()
+		_ = sb.Close()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("expected error from canceled active worker")
+			}
+			if d := time.Since(closeStart); d > 1500*time.Millisecond {
+				t.Fatalf("Close() did not abort active worker promptly: took %v", d)
+			}
+		case <-time.After(1500 * time.Millisecond):
+			t.Fatal("Close() returned without killing active worker (still hung after 1.5s)")
+		}
+	})
+
+	t.Run("compile_error_stdout_wait_race", func(t *testing.T) {
+		sb, err := NewEJSSandbox(SandboxConfig{DenoBinary: denoBin, EJSDir: ejsDir, Mode: EJSModePool})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sb.Close()
+
+		for i := 0; i < 20; i++ {
+			_, _, err := sb.SolveWithKey(context.Background(), fmt.Sprintf("bad-%d", i), `throw new Error("boom_compile_err");`, []string{"a"}, nil)
+			if err == nil || !strings.Contains(err.Error(), "boom_compile_err") {
+				t.Fatalf("iter %d: lost compile error frame (StdoutPipe+Wait race): err=%v", i, err)
+			}
+		}
+	})
 }
 
 func BenchmarkEJSSolveOneshotVsPool(b *testing.B) {

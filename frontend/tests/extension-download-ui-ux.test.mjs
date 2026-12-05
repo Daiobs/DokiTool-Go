@@ -3110,3 +3110,261 @@ test("YouTube extension parse waterfall: non-blocking oEmbed + Background visito
   }
 });
 
+test("YouTube extension parse waterfall edge cases: no oEmbed negative-cache, cold-context warm-visitor skips prefetch, LOGIN_REQUIRED clears visitorData, dispose aborts oEmbed", async () => {
+  const opfs = createMockOpfs();
+  const urlApi = createTrackedUrlApi();
+
+  let swDataCalls = 0;
+  let contextCalls = 0;
+  let oembedCalls = 0;
+  let failNextOembedCount = 2;
+  let holdOembed = false;
+  let returnLoginRequired = false;
+  let rejectStalePlayer = false;
+  let lastPlayerVisitorHeader = "";
+  let heldOembedSignal = null;
+
+  const mockFetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.url;
+
+    if (url.startsWith("https://snap.dokitool.com/api/youtube/context")) {
+      contextCalls++;
+      return new Response(
+        JSON.stringify({
+          schema_version: "1.0",
+          code: "OK",
+          data: {
+            player_id: contextCalls === 1 ? "stale001" : "fresh002",
+            signature_timestamp: 20788,
+            client: { name: "TVHTML5", version: "5.20260707" },
+            expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (url === "https://www.youtube.com/sw.js_data") {
+      swDataCalls++;
+      const token =
+        swDataCalls === 1
+          ? "CgtnVmlzaXRvckRhdGEx%3D"
+          : "CgtnVmlzaXRvckRhdGEy%3D";
+      return new Response(
+        `)]}'\n[[null,null,[null,null,null,null,null,null,"${token}"]]]`,
+        { status: 200 },
+      );
+    }
+
+    if (url.startsWith("https://www.youtube.com/oembed")) {
+      oembedCalls++;
+      if (holdOembed) {
+        heldOembedSignal = init?.signal || null;
+        return await new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              const e = new Error("aborted");
+              e.name = "AbortError";
+              reject(e);
+            },
+            { once: true },
+          );
+        });
+      }
+      if (failNextOembedCount > 0) {
+        failNextOembedCount--;
+        return new Response("upstream error", { status: 500 });
+      }
+      return new Response(
+        JSON.stringify({
+          title: "Recovered oEmbed Title",
+          author_name: "Recovered Author",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (url.startsWith("https://www.youtube.com/youtubei/v1/player")) {
+      const hdrs = init?.headers || {};
+      lastPlayerVisitorHeader =
+        hdrs["X-Goog-Visitor-Id"] || hdrs["x-goog-visitor-id"] || "";
+      if (returnLoginRequired) {
+        return new Response(
+          JSON.stringify({
+            playabilityStatus: { status: "LOGIN_REQUIRED", reason: "Sign in" },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          playabilityStatus: { status: "OK" },
+          ...(holdOembed
+            ? {
+                videoDetails: {
+                  title: "Title Present While Oembed Held",
+                  author: "Channel",
+                  lengthSeconds: "120",
+                },
+              }
+            : {}),
+          streamingData: {
+            formats: [
+              {
+                itag: 18,
+                url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=18",
+                mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+                width: 640,
+                height: 360,
+              },
+            ],
+            adaptiveFormats: [],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (url.startsWith("https://snap.dokitool.com/api/youtube/finalize")) {
+      const parsedBody = JSON.parse(String(init?.body || "{}"));
+      if (rejectStalePlayer && parsedBody.player_id === "stale001") {
+        rejectStalePlayer = false;
+        return new Response(
+          JSON.stringify({
+            schema_version: "1.0",
+            code: "INVALID_INPUT",
+            error: {
+              code: "INVALID_INPUT",
+              message: "player_id 已过期或无效，请重新获取上下文",
+            },
+          }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          schema_version: "1.0",
+          code: "OK",
+          data: {
+            platform: "youtube",
+            content_id: parsedBody.video_id || "dQw4w9WgXcQ",
+            source_url: `https://www.youtube.com/watch?v=${parsedBody.video_id || "dQw4w9WgXcQ"}`,
+            title: parsedBody.title || "Untitled",
+            items: [
+              {
+                id: "yt-1",
+                type: "video",
+                variants: [
+                  {
+                    id: "360p",
+                    label: "360p",
+                    metadata: { width: 640, height: 360, extension: "mp4", has_audio: true },
+                    delivery: {
+                      kind: "file",
+                      sources: [{ id: "s1", url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=18" }],
+                    },
+                  },
+                ],
+                default: { variant_id: "360p", source_id: "s1", url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=18" },
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  };
+
+  let offscreenCtrl = null;
+  const env = createMockMv3Environment({
+    async spawnOffscreenHook() {
+      if (!offscreenCtrl) {
+        offscreenCtrl = offscreenMod.createOffscreenController({
+          chrome: env.chrome,
+          fetchImpl: mockFetch,
+          opfsStorage: opfs.storage,
+          webLocks: opfs.locks,
+          urlApi,
+        });
+      }
+    },
+  });
+  const bg = backgroundMod.createBackgroundController({
+    chrome: env.chrome,
+    storage: storage.createExtensionStorage(),
+    fetchImpl: mockFetch,
+  });
+  await bg.init();
+
+  try {
+    // 1) Transient oEmbed 500 during cold prefetch AND player fallback must NOT be negative-cached for 60s.
+    const r1 = await env.chrome.runtime.sendMessage({
+      type: "PARSE_URL",
+      url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.data.media.title, "Untitled");
+    assert.equal(oembedCalls, 2, "failed prefetch oEmbed was not negative-cached during player fallback");
+    assert.equal(swDataCalls, 1);
+
+    // Retry same video immediately while Offscreen is still alive: oEmbed must retry and recover!
+    const r2 = await env.chrome.runtime.sendMessage({
+      type: "PARSE_URL",
+      url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    });
+    assert.equal(r2.ok, true);
+    assert.equal(r2.data.media.title, "Recovered oEmbed Title");
+    assert.equal(oembedCalls, 3, "failed oEmbed must not be negative-cached across parses");
+    assert.equal(swDataCalls, 1);
+
+    // 2) Cold context retry (isPlayerIdInvalidError) while visitorData is warm after Offscreen idle close:
+    //    must fetch fresh context ONLY and skip OFFSCREEN_YOUTUBE_PREFETCH (0 new sw.js_data)!
+    offscreenCtrl.dispose();
+    offscreenCtrl = null;
+    await env.chrome.offscreen.closeDocument();
+    rejectStalePlayer = true;
+    const rStale = await env.chrome.runtime.sendMessage({
+      type: "PARSE_URL",
+      url: "https://www.youtube.com/watch?v=9bZkp7q19f0",
+    });
+    assert.equal(rStale.ok, true);
+    assert.equal(contextCalls, 2, "stale player_id triggered fresh context fetch");
+    assert.equal(swDataCalls, 1, "cold context + warm visitorData must NOT re-fetch sw.js_data");
+
+    // 3) LOGIN_REQUIRED must clear Background cachedVisitorData so next parse fetches a fresh token!
+    returnLoginRequired = true;
+    const rLogin = await env.chrome.runtime.sendMessage({
+      type: "PARSE_URL",
+      url: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+    });
+    assert.equal(rLogin.ok, false);
+    assert.equal(swDataCalls, 1);
+
+    returnLoginRequired = false;
+    holdOembed = true;
+    offscreenCtrl.dispose();
+    offscreenCtrl = null;
+    await env.chrome.offscreen.closeDocument();
+    const rAfterLogin = await env.chrome.runtime.sendMessage({
+      type: "PARSE_URL",
+      url: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+    });
+    assert.equal(rAfterLogin.ok, true);
+    assert.equal(swDataCalls, 2, "LOGIN_REQUIRED must invalidate cached visitorData");
+    assert.equal(lastPlayerVisitorHeader, "CgtnVmlzaXRvckRhdGEy%3D");
+
+    // 4) Disposing Offscreen must abort any still-in-flight non-blocking oEmbed request.
+    assert.ok(heldOembedSignal, "expected non-blocking oEmbed to pass an AbortSignal");
+    assert.equal(heldOembedSignal.aborted, false);
+    offscreenCtrl.dispose();
+    offscreenCtrl = null;
+    assert.equal(heldOembedSignal.aborted, true, "dispose() must abort in-flight oEmbed fetch");
+  } finally {
+    offscreenCtrl?.dispose();
+    bg.dispose();
+  }
+});
+

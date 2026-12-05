@@ -222,7 +222,7 @@ func NewEJSSandbox(cfg SandboxConfig) (*EJSSandbox, error) {
 		mode:       mode,
 	}
 	if mode == EJSModePool {
-		sb.workerPool = newEJSWorkerPool(resolvedDeno)
+		sb.workerPool = newEJSWorkerPool(resolvedDeno, maxConc)
 	}
 	return sb, nil
 }
@@ -262,7 +262,13 @@ func (s *EJSSandbox) SetConcurrencyLimit(limit int) error {
 	if limit < 1 || limit > maxAllowedEJSConcurrency {
 		return fmt.Errorf("ejs concurrency limit %d must be between 1 and %d", limit, maxAllowedEJSConcurrency)
 	}
-	return s.slotPool.SetLimit(limit)
+	if err := s.slotPool.SetLimit(limit); err != nil {
+		return err
+	}
+	if s.workerPool != nil {
+		s.workerPool.setMaxIdle(limit)
+	}
+	return nil
 }
 
 // DenoSHA256 returns the verified SHA-256 hex digest of the Deno binary.

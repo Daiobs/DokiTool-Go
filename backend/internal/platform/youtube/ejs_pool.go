@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -28,10 +29,13 @@ const (
 
 	defaultEJSPoolWarmIdle     = 1
 	defaultEJSPoolBurstIdleTTL = 2 * time.Minute
-	defaultEJSPoolMaxCompiles  = 20
-	defaultEJSPoolMaxRequests  = 500
-	defaultEJSPoolCacheN       = 2
-	maxEJSPoolFrameBytes       = maxEJSStdoutBytes
+	// Each persistent worker compiles at most one preprocessed player into its
+	// V8 isolate so globalThis/_yt_player state can never leak across player
+	// versions or variants.
+	defaultEJSPoolMaxCompiles = 1
+	defaultEJSPoolMaxRequests = 500
+	defaultEJSPoolCacheN      = 1
+	maxEJSPoolFrameBytes      = maxEJSStdoutBytes
 )
 
 // ejsWorkerBootstrapTemplate runs inside zero-permission `deno run` via a tiny
@@ -69,11 +73,13 @@ function _getSolver(key, code) {
   }
   const res = { n: null, sig: null };
   Function("_result", code)(res);
-  if (_cache.size >= _cacheMax) {
-    const oldest = _cache.keys().next().value;
-    _cache.delete(oldest);
+  if (_cacheMax > 0) {
+    if (_cache.size >= _cacheMax) {
+      const oldest = _cache.keys().next().value;
+      _cache.delete(oldest);
+    }
+    _cache.set(key, res);
   }
-  _cache.set(key, res);
   return { solver: res, compiled: true };
 }
 const _reader = Deno.stdin.readable.getReader();
@@ -100,10 +106,7 @@ const _handleLine = (line) => {
         return { type: "error", error: "Failed to extract " + req.type + " function" };
       }
       try {
-        const data = {};
-        for (const ch of req.challenges) {
-          data[ch] = fn(ch);
-        }
+        const data = Object.fromEntries(req.challenges.map((ch) => [ch, fn(ch)]));
         return { type: "result", data };
       } catch (e) {
         return { type: "error", error: e instanceof Error ? (e.message + "\n" + e.stack) : String(e) };
@@ -168,9 +171,9 @@ func (b *syncLimitedBuffer) String() string {
 
 type ejsPoolWorker struct {
 	cmd       *exec.Cmd
-	stdin     io.WriteCloser
+	stdin     *os.File
 	stdout    *bufio.Reader
-	stdoutRaw io.ReadCloser
+	stdoutRaw *os.File
 	stderr    *syncLimitedBuffer
 	prefix    string
 	nextReqID uint64
@@ -180,7 +183,6 @@ type ejsPoolWorker struct {
 	cacheN    int
 	lastUsed  time.Time
 	closeOnce sync.Once
-	waitDone  chan struct{}
 }
 
 func (w *ejsPoolWorker) hasKey(key string) bool {
@@ -188,6 +190,9 @@ func (w *ejsPoolWorker) hasKey(key string) bool {
 }
 
 func (w *ejsPoolWorker) rememberKey(key string) {
+	if w.cacheN <= 0 {
+		return
+	}
 	if idx := slices.Index(w.knownKeys, key); idx >= 0 {
 		w.knownKeys = append(w.knownKeys[:idx], w.knownKeys[idx+1:]...)
 		w.knownKeys = append(w.knownKeys, key)
@@ -204,16 +209,23 @@ func (w *ejsPoolWorker) destroy() {
 		return
 	}
 	w.closeOnce.Do(func() {
+		// Kill the process group BEFORE reaping with cmd.Wait() so the child PID
+		// cannot have been reused by the OS when SIGKILL is sent to -pid.
+		killWorkerProcessGroup(w.cmd)
 		if w.stdin != nil {
 			_ = w.stdin.Close()
 		}
 		if w.stdoutRaw != nil {
 			_ = w.stdoutRaw.Close()
 		}
-		killWorkerProcessGroup(w.cmd)
-		if w.waitDone != nil {
+		if w.cmd != nil && w.cmd.Process != nil {
+			waitDone := make(chan struct{})
+			go func() {
+				_ = w.cmd.Wait()
+				close(waitDone)
+			}()
 			select {
-			case <-w.waitDone:
+			case <-waitDone:
 			case <-time.After(2 * time.Second):
 			}
 		}
@@ -334,26 +346,77 @@ func readBoundedLine(r *bufio.Reader, maxBytes int64) ([]byte, error) {
 type ejsWorkerPool struct {
 	denoPath     string
 	warmIdle     int
+	maxIdle      int
 	burstIdleTTL time.Duration
 	maxCompiles  int
 	maxRequests  int
 	cacheN       int
 
-	mu          sync.Mutex
-	closed      bool
-	idle        []*ejsPoolWorker
-	reaperTimer *time.Timer
+	mu             sync.Mutex
+	closed         bool
+	idle           []*ejsPoolWorker
+	active         map[*ejsPoolWorker]struct{}
+	reaperTimer    *time.Timer
+	reaperDeadline time.Time
 }
 
-func newEJSWorkerPool(denoPath string) *ejsWorkerPool {
+func newEJSWorkerPool(denoPath string, maxIdle int) *ejsWorkerPool {
+	if maxIdle < defaultEJSPoolWarmIdle {
+		maxIdle = defaultEJSPoolWarmIdle
+	}
 	return &ejsWorkerPool{
 		denoPath:     denoPath,
 		warmIdle:     defaultEJSPoolWarmIdle,
+		maxIdle:      maxIdle,
 		burstIdleTTL: defaultEJSPoolBurstIdleTTL,
 		maxCompiles:  defaultEJSPoolMaxCompiles,
 		maxRequests:  defaultEJSPoolMaxRequests,
 		cacheN:       defaultEJSPoolCacheN,
+		active:       make(map[*ejsPoolWorker]struct{}),
 	}
+}
+
+func (p *ejsWorkerPool) effectiveMaxIdleLocked() int {
+	limit := p.maxIdle
+	if limit < p.warmIdle {
+		limit = p.warmIdle
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	return limit
+}
+
+func (p *ejsWorkerPool) setMaxIdle(limit int) {
+	if p == nil {
+		return
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	now := time.Now()
+	var evicted []*ejsPoolWorker
+	p.mu.Lock()
+	p.maxIdle = limit
+	if !p.closed {
+		evicted = p.trimExcessIdleLocked()
+		p.scheduleBurstReaperLocked(now)
+	}
+	p.mu.Unlock()
+	for _, w := range evicted {
+		w.destroy()
+	}
+}
+
+func (p *ejsWorkerPool) trimExcessIdleLocked() []*ejsPoolWorker {
+	limit := p.effectiveMaxIdleLocked()
+	if len(p.idle) <= limit {
+		return nil
+	}
+	excess := len(p.idle) - limit
+	evicted := append([]*ejsPoolWorker(nil), p.idle[:excess]...)
+	p.idle = append(p.idle[:0], p.idle[excess:]...)
+	return evicted
 }
 
 func (p *ejsWorkerPool) spawnWorker() (*ejsPoolWorker, error) {
@@ -366,45 +429,47 @@ func (p *ejsWorkerPool) spawnWorker() (*ejsPoolWorker, error) {
 	src = strings.ReplaceAll(src, "__CACHE_N__", fmt.Sprintf("%d", p.cacheN))
 	dataURL := "data:text/javascript;base64," + base64.StdEncoding.EncodeToString([]byte(src))
 
+	// Use explicit os.Pipe pairs owned by ejsPoolWorker instead of cmd.StdoutPipe
+	// so cmd.Wait() never closes the read end before buffered frames are drained.
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("ejs worker stdin pipe: %w", err)
+	}
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		return nil, fmt.Errorf("ejs worker stdout pipe: %w", err)
+	}
+
 	args := append(denoZeroPermissionRunArgs(), dataURL)
 	cmd := exec.Command(p.denoPath, args...)
 	cmd.Env = denoSandboxEnv()
 	configureWorkerProcAttr(cmd)
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, fmt.Errorf("ejs worker stdin pipe: %w", err)
-	}
-	stdoutRaw, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		return nil, fmt.Errorf("ejs worker stdout pipe: %w", err)
-	}
+	cmd.Stdin = stdinR
+	cmd.Stdout = stdoutW
 	stderr := &syncLimitedBuffer{buf: limitedBuffer{max: maxEJSStderrBytes}}
 	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
-		_ = stdoutRaw.Close()
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
 		return nil, fmt.Errorf("start ejs pool worker: %w", err)
 	}
-
-	waitDone := make(chan struct{})
-	go func() {
-		_ = cmd.Wait()
-		close(waitDone)
-	}()
+	_ = stdinR.Close()
+	_ = stdoutW.Close()
 
 	return &ejsPoolWorker{
 		cmd:       cmd,
-		stdin:     stdin,
-		stdout:    bufio.NewReaderSize(stdoutRaw, 64<<10),
-		stdoutRaw: stdoutRaw,
+		stdin:     stdinW,
+		stdout:    bufio.NewReaderSize(stdoutR, 64<<10),
+		stdoutRaw: stdoutR,
 		stderr:    stderr,
 		prefix:    "DOKI:" + nonce + ":",
 		cacheN:    p.cacheN,
 		lastUsed:  time.Now(),
-		waitDone:  waitDone,
 	}, nil
 }
 
@@ -419,18 +484,32 @@ func (p *ejsWorkerPool) checkout(key string) (worker *ejsPoolWorker, fromIdle bo
 	}
 	expired = p.evictExpiredBurstLocked(now)
 	if len(p.idle) > 0 {
-		// Prefer a warm worker that already compiled this player key; else take MRU.
-		pickIdx := len(p.idle) - 1
+		// Prefer a warm worker that already compiled this exact player key; only
+		// fall back to an idle worker with remaining compile budget so a worker
+		// pinned to another player (maxCompiles=1) never suffers globalThis pollution.
+		pickIdx := -1
 		for i := len(p.idle) - 1; i >= 0; i-- {
 			if p.idle[i].hasKey(key) {
 				pickIdx = i
 				break
 			}
+			if pickIdx < 0 && p.idle[i].compiles < p.maxCompiles {
+				pickIdx = i
+			}
 		}
-		worker = p.idle[pickIdx]
-		p.idle = append(p.idle[:pickIdx], p.idle[pickIdx+1:]...)
-		fromIdle = true
+		if pickIdx >= 0 {
+			worker = p.idle[pickIdx]
+			p.idle = append(p.idle[:pickIdx], p.idle[pickIdx+1:]...)
+			p.active[worker] = struct{}{}
+			fromIdle = true
+		} else if len(p.idle) >= p.effectiveMaxIdleLocked() {
+			// Reclaim the oldest mismatched idle worker before spawning a fresh one
+			// so rapid key churn never grows idle processes past maxIdle.
+			expired = append(expired, p.idle[0])
+			p.idle = append(p.idle[:0], p.idle[1:]...)
+		}
 	}
+	p.scheduleBurstReaperLocked(now)
 	p.mu.Unlock()
 
 	for _, w := range expired {
@@ -443,15 +522,29 @@ func (p *ejsWorkerPool) checkout(key string) (worker *ejsPoolWorker, fromIdle bo
 	if err != nil {
 		return nil, false, err
 	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		w.destroy()
+		return nil, false, errors.New("ejs worker pool is closed")
+	}
+	p.active[w] = struct{}{}
+	p.mu.Unlock()
 	return w, false, nil
+}
+
+func (p *ejsWorkerPool) discard(w *ejsPoolWorker) {
+	if w == nil {
+		return
+	}
+	p.mu.Lock()
+	delete(p.active, w)
+	p.mu.Unlock()
+	w.destroy()
 }
 
 func (p *ejsWorkerPool) checkin(w *ejsPoolWorker, healthy bool) {
 	if w == nil {
-		return
-	}
-	if !healthy || w.compiles >= p.maxCompiles || w.requests >= p.maxRequests {
-		w.destroy()
 		return
 	}
 	now := time.Now()
@@ -459,14 +552,18 @@ func (p *ejsWorkerPool) checkin(w *ejsPoolWorker, healthy bool) {
 
 	var toDestroy []*ejsPoolWorker
 	p.mu.Lock()
-	if p.closed {
+	delete(p.active, w)
+	if p.closed || !healthy || w.compiles > p.maxCompiles || w.requests >= p.maxRequests {
 		p.mu.Unlock()
 		w.destroy()
 		return
 	}
 	p.idle = append(p.idle, w)
 	toDestroy = p.evictExpiredBurstLocked(now)
-	p.scheduleBurstReaperLocked()
+	if trimmed := p.trimExcessIdleLocked(); len(trimmed) > 0 {
+		toDestroy = append(toDestroy, trimmed...)
+	}
+	p.scheduleBurstReaperLocked(now)
 	p.mu.Unlock()
 
 	for _, dead := range toDestroy {
@@ -494,30 +591,50 @@ func (p *ejsWorkerPool) evictExpiredBurstLocked(now time.Time) []*ejsPoolWorker 
 	return expired
 }
 
-func (p *ejsWorkerPool) scheduleBurstReaperLocked() {
+func (p *ejsWorkerPool) scheduleBurstReaperLocked(now time.Time) {
 	if p.closed || len(p.idle) <= p.warmIdle || p.burstIdleTTL <= 0 {
 		if p.reaperTimer != nil {
 			p.reaperTimer.Stop()
 			p.reaperTimer = nil
+			p.reaperDeadline = time.Time{}
 		}
 		return
 	}
-	if p.reaperTimer != nil {
+	// Schedule for the exact expiry of the oldest burst worker (p.idle[0]) so
+	// burst workers never linger up to 2x burstIdleTTL after partial churn.
+	wantDeadline := p.idle[0].lastUsed.Add(p.burstIdleTTL)
+	if p.reaperTimer != nil && !p.reaperDeadline.After(wantDeadline) {
 		return
 	}
-	p.reaperTimer = time.AfterFunc(p.burstIdleTTL, func() {
+	if p.reaperTimer != nil {
+		p.reaperTimer.Stop()
+	}
+	delay := wantDeadline.Sub(now)
+	if delay < time.Millisecond {
+		delay = time.Millisecond
+	}
+	p.reaperDeadline = wantDeadline
+	p.reaperTimer = time.AfterFunc(delay, func() {
 		var expired []*ejsPoolWorker
+		fireNow := time.Now()
 		p.mu.Lock()
 		p.reaperTimer = nil
+		p.reaperDeadline = time.Time{}
 		if !p.closed {
-			expired = p.evictExpiredBurstLocked(time.Now())
-			p.scheduleBurstReaperLocked()
+			expired = p.evictExpiredBurstLocked(fireNow)
+			p.scheduleBurstReaperLocked(fireNow)
 		}
 		p.mu.Unlock()
 		for _, w := range expired {
 			w.destroy()
 		}
 	})
+}
+
+func (p *ejsWorkerPool) isClosed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closed
 }
 
 func (p *ejsWorkerPool) solve(ctx context.Context, key, preprocessedPlayerJS string, reqs []ejsRequestItem) (*ejsOutputPayload, error) {
@@ -528,10 +645,10 @@ func (p *ejsWorkerPool) solve(ctx context.Context, key, preprocessedPlayerJS str
 		}
 		resp, err := w.exchange(ctx, key, preprocessedPlayerJS, reqs)
 		if err != nil {
-			w.destroy()
+			p.discard(w)
 			// Retry at most once ONLY when an idle worker died silently before
-			// responding and caller context is still alive.
-			if attempt == 0 && fromIdle && ctx.Err() == nil && errors.Is(err, errWorkerStaleEOF) {
+			// responding and caller context + pool are still alive.
+			if attempt == 0 && fromIdle && ctx.Err() == nil && !p.isClosed() && errors.Is(err, errWorkerStaleEOF) {
 				continue
 			}
 			return nil, err
@@ -576,12 +693,18 @@ func (p *ejsWorkerPool) close() {
 	if p.reaperTimer != nil {
 		p.reaperTimer.Stop()
 		p.reaperTimer = nil
+		p.reaperDeadline = time.Time{}
 	}
-	idle := p.idle
+	toDestroy := make([]*ejsPoolWorker, 0, len(p.idle)+len(p.active))
+	toDestroy = append(toDestroy, p.idle...)
 	p.idle = nil
+	for w := range p.active {
+		toDestroy = append(toDestroy, w)
+		delete(p.active, w)
+	}
 	p.mu.Unlock()
 
-	for _, w := range idle {
+	for _, w := range toDestroy {
 		w.destroy()
 	}
 }

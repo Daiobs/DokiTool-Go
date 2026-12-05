@@ -599,19 +599,18 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
       const usedCachedContext = cachedContext !== null;
       const cachedVisitor = readCachedYouTubeVisitorData();
 
-      // Spec B.1 Tier-1: when context or visitorData is cold, overlap
-      // `GET /api/youtube/context` with Offscreen `OFFSCREEN_YOUTUBE_PREFETCH`.
-      // When BOTH context and visitorData are warm in Background memory (surviving
-      // 60s Offscreen idle closures), skip OFFSCREEN_YOUTUBE_PREFETCH completely
-      // and dispatch straight to OFFSCREEN_YOUTUBE_PLAYER.
+      // Spec B.1 Tier-1: only run OFFSCREEN_YOUTUBE_PREFETCH when visitorData is
+      // cold in Background memory. When visitorData is warm (surviving 60s
+      // Offscreen idle closures), skip OFFSCREEN_YOUTUBE_PREFETCH even if context
+      // needs a fresh fetch, avoiding an unnecessary sw.js_data round-trip.
       let contextData: YouTubeHelperContextResponse;
       let prefetchData: {
         visitorData?: string;
         oembed?: { title?: string; author?: string; thumbnail?: string } | null;
       } | null = null;
       try {
-        if (cachedContext && cachedVisitor) {
-          contextData = cachedContext;
+        if (cachedVisitor) {
+          contextData = cachedContext ?? (await fetchFreshContext());
           prefetchData = { visitorData: cachedVisitor };
         } else {
           const [ctxRes, prefetchRes] = await Promise.all([
@@ -628,8 +627,6 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
           prefetchData = prefetchRes;
           if (prefetchRes?.visitorData) {
             writeCachedYouTubeVisitorData(prefetchRes.visitorData);
-          } else if (cachedVisitor) {
-            prefetchData = { ...(prefetchRes || {}), visitorData: cachedVisitor };
           }
         }
       } catch (err) {
@@ -660,6 +657,9 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
 
       const playStatus = playerResult?.playabilityStatus?.status || "ERROR";
       if (playStatus === "LOGIN_REQUIRED") {
+        // Invalidate cached visitorData so the next attempt refreshes sw.js_data
+        // instead of pinning a flagged visitor token for 30 minutes.
+        cachedYouTubeVisitorData = null;
         const err = new Error(
           "当前网络出口被 YouTube 要求验证，请更换节点后重试",
         ) as Error & { code?: string; retryable?: boolean };
