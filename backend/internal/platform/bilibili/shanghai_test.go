@@ -862,3 +862,120 @@ func TestShanghaiAwaitBudgetCoversWireAndValidationHeadroom(t *testing.T) {
 		t.Fatal("await timeout did not cancel child resolver context")
 	}
 }
+
+type delayedShanghaiResolver struct {
+	delay time.Duration
+	play  *ShanghaiPlay
+	err   error
+}
+
+func (r *delayedShanghaiResolver) ResolveBilibili(ctx context.Context, _ string, _ int64) (*ShanghaiPlay, error) {
+	select {
+	case <-time.After(r.delay):
+		return r.play, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestShanghaiAwaitBudgetAnchoredAndBidirectionalTradeoff(t *testing.T) {
+	validPlay := &ShanghaiPlay{
+		BVID:        "BV1234567890",
+		CID:         101,
+		DURLQuality: 80,
+		DURLPieces:  []ShanghaiDURLPiece{{URLs: []string{"https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/1/2/101/101-1-80.mp4?deadline=1900000000"}}},
+	}
+
+	// 1. Anchoring check: awaitBudget is anchored to startShanghaiCall, NOT reset
+	//    after Tokyo playurl/DASH completes. If Tokyo spent 70ms before calling await
+	//    on a 120ms budget, await must wait only the remaining ~50ms (total ~120ms).
+	t.Run("await_anchored_to_start_time_not_stacked_after_tokyo", func(t *testing.T) {
+		res := &blockingShanghaiResolver{
+			started:  make(chan struct{}),
+			canceled: make(chan error, 1),
+		}
+		call := startShanghaiCall(context.Background(), res, "BV1234567890", 101)
+		call.awaitBudget = 120 * time.Millisecond
+		<-res.started
+
+		// Simulate Tokyo playurl + DASH taking 70ms in parallel.
+		time.Sleep(70 * time.Millisecond)
+
+		awaitStart := time.Now()
+		play, finish := call.await(context.Background())
+		awaitDur := time.Since(awaitStart)
+		totalDur := time.Since(call.startedAt)
+		if play != nil || finish != nil {
+			t.Fatalf("expected nil on timeout, got play=%+v", play)
+		}
+		if awaitDur > 95*time.Millisecond {
+			t.Fatalf("await stacked full budget after Tokyo instead of anchoring to startedAt: awaitDur=%v totalDur=%v", awaitDur, totalDur)
+		}
+		if totalDur < 105*time.Millisecond || totalDur > 220*time.Millisecond {
+			t.Fatalf("unexpected total anchored duration=%v (want ~120ms)", totalDur)
+		}
+	})
+
+	// 2. Already-completed receipt must still be returned even when Tokyo took longer
+	//    than awaitBudget before invoking await().
+	t.Run("already_finished_receipt_not_discarded_when_remaining_nonpositive", func(t *testing.T) {
+		res := &delayedShanghaiResolver{delay: 10 * time.Millisecond, play: validPlay}
+		call := startShanghaiCall(context.Background(), res, "BV1234567890", 101)
+		call.awaitBudget = 40 * time.Millisecond
+		time.Sleep(70 * time.Millisecond) // exceeds awaitBudget while receipt is already ready
+
+		play, _ := call.await(context.Background())
+		if play == nil || play.BVID != validPlay.BVID {
+			t.Fatalf("expected already-finished Shanghai receipt to be returned, got %+v", play)
+		}
+	})
+
+	// 3. Bidirectional tradeoff (scaled analog of 3.2s old vs 4.5s new):
+	//    - Late VALID receipt (arriving at 105ms): preserved under 150ms budget vs
+	//      dropped under 75ms budget (retaining domestic CDN & avoiding 15s TTL collapse).
+	//    - Late INVALID receipt (failing validation at 115ms): old 75ms budget aborts
+	//      earlier; aligned 150ms budget pays the extra ~40ms wait before falling back.
+	t.Run("bidirectional_late_valid_gain_vs_late_invalid_wait_cost", func(t *testing.T) {
+		const (
+			oldBudget = 75 * time.Millisecond
+			newBudget = 150 * time.Millisecond
+		)
+
+		// 3a. Late VALID receipt at 105ms.
+		oldValid := startShanghaiCall(context.Background(), &delayedShanghaiResolver{delay: 105 * time.Millisecond, play: validPlay}, "BV1234567890", 101)
+		oldValid.awaitBudget = oldBudget
+		oldPlay, _ := oldValid.await(context.Background())
+		if oldPlay != nil {
+			t.Fatalf("expected old shorter budget (%v) to cut off 105ms valid receipt", oldBudget)
+		}
+
+		newValid := startShanghaiCall(context.Background(), &delayedShanghaiResolver{delay: 105 * time.Millisecond, play: validPlay}, "BV1234567890", 101)
+		newValid.awaitBudget = newBudget
+		newPlay, _ := newValid.await(context.Background())
+		if newPlay == nil || newPlay.DURLQuality != 80 {
+			t.Fatalf("expected aligned budget (%v) to preserve 105ms valid receipt, got %+v", newBudget, newPlay)
+		}
+
+		// 3b. Late INVALID receipt failing at 115ms.
+		tOldStart := time.Now()
+		oldInv := startShanghaiCall(context.Background(), &delayedShanghaiResolver{delay: 115 * time.Millisecond, err: errors.New("dns validation failed")}, "BV1234567890", 101)
+		oldInv.awaitBudget = oldBudget
+		oldInvPlay, _ := oldInv.await(context.Background())
+		oldInvDur := time.Since(tOldStart)
+
+		tNewStart := time.Now()
+		newInv := startShanghaiCall(context.Background(), &delayedShanghaiResolver{delay: 115 * time.Millisecond, err: errors.New("dns validation failed")}, "BV1234567890", 101)
+		newInv.awaitBudget = newBudget
+		newInvPlay, _ := newInv.await(context.Background())
+		newInvDur := time.Since(tNewStart)
+
+		if oldInvPlay != nil || newInvPlay != nil {
+			t.Fatalf("expected both invalid-receipt paths to fall back (nil play)")
+		}
+		if newInvDur <= oldInvDur {
+			t.Fatalf("expected aligned budget to incur measurable extra wait on late invalid receipt: old=%v new=%v", oldInvDur, newInvDur)
+		}
+		t.Logf("R5-02 bidirectional measured (scaled): late-valid preserved (old=nil -> new=hit); late-invalid wait cost old=%v -> new=%v (+%v)",
+			oldInvDur.Round(time.Millisecond), newInvDur.Round(time.Millisecond), (newInvDur - oldInvDur).Round(time.Millisecond))
+	})
+}

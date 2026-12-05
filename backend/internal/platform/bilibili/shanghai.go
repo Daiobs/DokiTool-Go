@@ -114,6 +114,7 @@ func shanghaiResolverEnabled(resolver ShanghaiResolver) bool {
 
 type shanghaiCall struct {
 	done        chan struct{}
+	startedAt   time.Time
 	awaitBudget time.Duration
 	mu          sync.Mutex
 	play        *ShanghaiPlay
@@ -130,7 +131,10 @@ func startShanghaiCall(parent context.Context, resolver ShanghaiResolver, bvid s
 	if parent == nil {
 		parent = context.Background()
 	}
-	call := &shanghaiCall{done: make(chan struct{})}
+	call := &shanghaiCall{
+		done:      make(chan struct{}),
+		startedAt: time.Now(),
+	}
 	go func() {
 		defer close(call.done)
 		ctx, cancel := context.WithCancel(parent)
@@ -212,20 +216,40 @@ func (c *shanghaiCall) await(parent context.Context) (*ShanghaiPlay, func(bool))
 	if c == nil {
 		return nil, nil
 	}
+	if parent != nil && parent.Err() != nil {
+		c.abort()
+		return nil, nil
+	}
 	budget := c.awaitBudget
 	if budget <= 0 {
 		budget = ShanghaiAwaitBudget
 	}
-	timer := time.NewTimer(budget)
-	defer timer.Stop()
-	select {
-	case <-c.done:
-	case <-timer.C:
-		c.abort()
-		return nil, nil
-	case <-parent.Done():
-		c.abort()
-		return nil, nil
+	// Anchor the safety ceiling to startShanghaiCall rather than to when Tokyo
+	// playurl/DASH completes, so await never stacks another 4.5s on top of Tokyo.
+	remaining := budget
+	if !c.startedAt.IsZero() {
+		remaining = budget - time.Since(c.startedAt)
+	}
+	if remaining <= 0 {
+		// Still accept a Shanghai receipt that already finished while Tokyo was running.
+		select {
+		case <-c.done:
+		default:
+			c.abort()
+			return nil, nil
+		}
+	} else {
+		timer := time.NewTimer(remaining)
+		defer timer.Stop()
+		select {
+		case <-c.done:
+		case <-timer.C:
+			c.abort()
+			return nil, nil
+		case <-parent.Done():
+			c.abort()
+			return nil, nil
+		}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
