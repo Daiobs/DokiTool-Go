@@ -2963,8 +2963,10 @@ class ProdSmokeUnitTests(unittest.TestCase):
             self.assertEqual(by_id_warn["platform:youtube"]["code"], "UPSTREAM_BLOCKED")
             self.assertEqual(by_id_warn["platform:youtube"]["retry_count"], 0)
             self.assertEqual(yt_parse_calls["n"], 1)
-            self.assertIn("youtube_context", by_id_warn["platform:youtube"]["note"])
-            self.assertIn("PASS", by_id_warn["platform:youtube"]["note"])
+            warn_note = by_id_warn["platform:youtube"]["note"]
+            self.assertIn("non-extension Web & Agent degraded", warn_note)
+            self.assertIn("youtube_context=PASS", warn_note)
+            self.assertIn("context only; full extension finalize unverified", warn_note)
 
             # 2. Strict 403 UPSTREAM_BLOCKED + slow youtube_context (WARN, not PASS) -> MUST FAIL
             def slow_context(_rec: dict):

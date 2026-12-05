@@ -1634,9 +1634,10 @@ class SmokeRunner:
                                 retry_count=attempt - 1,
                                 media_hostnames=[],
                                 note=(
-                                    "standalone /api/parse hit server-side egress restriction "
-                                    "(403 UPSTREAM_BLOCKED); extension cooperative helper "
-                                    f"verified via {helper_check} (PASS: {helper_res.note}){suffix}"
+                                    "standalone /api/parse blocked (403 UPSTREAM_BLOCKED; "
+                                    "non-extension Web & Agent degraded); "
+                                    f"{helper_check}=PASS (context only; full extension finalize unverified)"
+                                    f"{suffix}"
                                 ),
                             )
                         return CheckResult(
