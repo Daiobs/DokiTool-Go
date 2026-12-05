@@ -134,7 +134,9 @@ const ExtensionDownloadModal = defineAsyncComponent({
                 "a",
                 {
                   href: "/helper/dokitool-chrome-extension.zip",
-                  download: "dokitool-chrome-extension.zip",
+                  download: latestExtensionVersion.value
+                    ? `dokitool-chrome-extension-v${latestExtensionVersion.value}.zip`
+                    : "dokitool-chrome-extension.zip",
                   class:
                     "rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-700",
                 },

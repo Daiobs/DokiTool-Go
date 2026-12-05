@@ -39,10 +39,17 @@ const copy = computed(() => {
     .trim()
     .replace(/^v/i, "");
   const extVerText = rawExtVer ? `v${rawExtVer}` : isEn ? "unknown" : "未知";
-  const targetExtVer = String(
+  const minExtVer = String(
     props.youtubeHelper?.min_version ||
       props.latestExtensionVersion ||
       LATEST_EXTENSION_VERSION,
+  )
+    .trim()
+    .replace(/^v/i, "");
+  const latestExtVer = String(
+    props.latestExtensionVersion ||
+      LATEST_EXTENSION_VERSION ||
+      minExtVer,
   )
     .trim()
     .replace(/^v/i, "");
@@ -63,13 +70,13 @@ const copy = computed(() => {
         props.mode === "extension_mux"
           ? "Unlock Lossless HD Mux with DokiTool Extension"
           : isOutdatedExtension.value
-            ? `Upgrade DokiTool Extension to v${targetExtVer}+`
+            ? `Upgrade DokiTool Extension to v${latestExtVer}`
             : "Install DokiTool Chrome Extension",
       description: isOutdatedExtension.value
-        ? `Connected DokiTool extension (${extVerText}) is outdated. Upgrade to v${targetExtVer}+ to parse and download YouTube 4K60 & Bilibili 1080P losslessly.`
+        ? `Connected DokiTool extension (${extVerText}) is outdated. Upgrade to v${minExtVer}+ (latest v${latestExtVer}) to parse and download YouTube 4K60 & Bilibili 1080P losslessly.`
         : "Zero-cookie local parsing and background lossless 4K60 / 1080P muxing directly in Chrome or Edge via the official DokiTool MV3 extension.",
       primaryCta: isOutdatedExtension.value
-        ? `Upgrade DokiTool Extension to v${targetExtVer} (YouTube 4K60 & Bilibili 1080P)`
+        ? `Upgrade DokiTool Extension to v${latestExtVer} (YouTube 4K60 & Bilibili 1080P)`
         : "Install DokiTool Extension (YouTube 4K60 & Bilibili 1080P)",
     };
   }
@@ -88,13 +95,13 @@ const copy = computed(() => {
       props.mode === "extension_mux"
         ? "安装 DokiTool 扩展解锁高清无损合流"
         : isOutdatedExtension.value
-          ? `升级 DokiTool 扩展至 v${targetExtVer}+`
+          ? `升级 DokiTool 扩展至最新版 v${latestExtVer}`
           : "安装 DokiTool Chrome 官方扩展",
     description: isOutdatedExtension.value
-      ? `检测到已连接的扩展版本（${extVerText}）较低，升级至 v${targetExtVer}+ 即可本地解析下载 YouTube 4K60 与 B 站 1080P 高清视频。`
+      ? `检测到已连接的扩展版本（${extVerText}）较低，升级至 v${minExtVer}+（最新 v${latestExtVer}）即可本地解析下载 YouTube 4K60 与 B 站 1080P 高清视频。`
       : "安装官方 Chrome MV3 扩展即可实现零 Cookie 本地解析，并支持后台无损合流 YouTube 4K60 与 B 站 1080P 高清视频。",
     primaryCta: isOutdatedExtension.value
-      ? `升级 DokiTool 扩展至 v${targetExtVer}（解锁 YouTube 4K60）`
+      ? `升级 DokiTool 扩展至 v${latestExtVer}（解锁 YouTube 4K60）`
       : "安装 DokiTool 扩展（解锁 YouTube 4K60 & B 站 1080P）",
   };
 });

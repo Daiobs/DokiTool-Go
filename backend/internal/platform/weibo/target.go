@@ -17,6 +17,7 @@ type Target struct {
 var (
 	tvPath      = regexp.MustCompile("^/tv/(?:show|v)/([^/]+)/?$")
 	tvQueryPath = regexp.MustCompile("^/tv/(?:show|v)/?$")
+	h5ShowPath  = regexp.MustCompile("^/show/([^/]+)/?$")
 	statusPath  = regexp.MustCompile("^/[0-9]+/([A-Za-z0-9]{1,32})/?$")
 	mobilePath  = regexp.MustCompile("^/(?:status|detail)/([A-Za-z0-9]{1,32})/?$")
 	fidSyntax   = regexp.MustCompile("^[0-9]{1,8}:(?:[0-9]{16,24}|[a-fA-F0-9]{32})$")
@@ -75,11 +76,13 @@ func ParseTarget(input any) *Target {
 	path := u.Path // PHP rawurldecode(parse_url(..., PHP_URL_PATH))
 	fid := ""
 	switch host {
-	case "video.weibo.com":
+	case "video.weibo.com", "h5.video.weibo.com":
 		if strings.TrimRight(path, "/") == "/show" {
 			if value, scalar := queryFID(u.RawQuery); scalar {
 				fid = value
 			}
+		} else if match := h5ShowPath.FindStringSubmatch(path); match != nil {
+			fid = match[1]
 		}
 	case "weibo.com", "www.weibo.com":
 		if match := tvPath.FindStringSubmatch(path); match != nil {
@@ -90,8 +93,10 @@ func ParseTarget(input any) *Target {
 			}
 		} else if match := statusPath.FindStringSubmatch(path); match != nil {
 			return &Target{Kind: "status", ID: match[1]}
+		} else if match := mobilePath.FindStringSubmatch(path); match != nil && strings.HasPrefix(path, "/detail/") {
+			return &Target{Kind: "status", ID: match[1]}
 		}
-	case "m.weibo.cn":
+	case "m.weibo.cn", "weibo.cn":
 		if match := mobilePath.FindStringSubmatch(path); match != nil {
 			return &Target{Kind: "status", ID: match[1]}
 		}

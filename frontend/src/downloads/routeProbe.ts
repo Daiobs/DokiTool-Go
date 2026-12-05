@@ -1,5 +1,8 @@
 import type { Source } from "../types/media";
 import { isTbvideoVideoItem } from "../core/media";
+import { mediaUrl } from "./file";
+import { inspectNativeResponse } from "./native";
+import type { SourceProbe } from "./types";
 import {
   sourceAvailable,
   sourceRoutes,
@@ -59,6 +62,8 @@ export interface RouteProbeObservation {
   timedOut: boolean;
   earlySettled?: boolean;
   contentRangeExposed?: boolean;
+  /** Present only when the CDN ignored Range and returned a verified complete 200 GET response. */
+  completeProbe?: SourceProbe;
   bytesRead: number;
   elapsedMs: number;
   bytesPerSecond: number;
@@ -406,6 +411,15 @@ async function probeSingleSource(
         ? contentRange === null ||
           /^bytes\s+0-\d+\/(?:\d+|\*)$/i.test(contentRange)
         : response.status === 200;
+    const completeProbe: SourceProbe | undefined =
+      response.status === 200 &&
+      response.type !== "opaque" &&
+      !response.headers.has("content-range")
+        ? {
+            url: mediaUrl(url),
+            attachment: inspectNativeResponse(response, url),
+          }
+        : undefined;
     const contentType = response.headers.get("content-type") || "";
     if (
       response.type === "opaque" ||
@@ -473,6 +487,7 @@ async function probeSingleSource(
       complete: true,
       timedOut: false,
       contentRangeExposed,
+      ...(completeProbe ? { completeProbe } : {}),
       bytesRead,
       elapsedMs,
       bytesPerSecond: (bytesRead * 1000) / elapsedMs,

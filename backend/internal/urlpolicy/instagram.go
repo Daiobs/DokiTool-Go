@@ -96,7 +96,7 @@ func ExtractInstagramPostTarget(raw string) (string, string, bool) {
 		case len(segments) >= 2 && isInstagramPostKind(segments[0]):
 			kind = normalizeInstagramKind(segments[0])
 			shortcode = segments[1]
-		case len(segments) >= 3 && isInstagramPostKind(segments[1]):
+		case len(segments) >= 3 && !strings.EqualFold(segments[0], "share") && isInstagramPostKind(segments[1]):
 			kind = normalizeInstagramKind(segments[1])
 			shortcode = segments[2]
 		default:

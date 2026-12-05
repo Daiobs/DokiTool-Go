@@ -72,6 +72,19 @@ def _start_mock_server(*, return_304_on: set[str] | None = None, expose_etag: bo
                 self.wfile.write(body)
                 return
 
+            if base_path == "/helper/dokitool-chrome-extension.zip":
+                body = b"PK\x03\x04dummy-extension-zip-bytes"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Cache-Control", "no-cache")
+                if expose_etag:
+                    self.send_header("ETag", '"fixed-mtime-zip-etag"')
+                    self.send_header("Last-Modified", check_download_headers.FIXED_BUILD_MTIME_HTTP)
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
             if base_path == "/downloads/bridge.html":
                 body = b'<!doctype html><html><body><div id="dokitool-download-bridge"></div></body></html>'
                 self.send_response(200)
@@ -111,26 +124,52 @@ def _start_mock_server(*, return_304_on: set[str] | None = None, expose_etag: bo
 
 
 class CheckDownloadHeadersTest(unittest.TestCase):
-    def test_compliant_server_passes_all_18_checks_including_conditional_200(self) -> None:
+    def test_compliant_server_passes_all_20_checks_including_conditional_200(self) -> None:
         server, base_url = _start_mock_server()
         try:
             report = check_download_headers.run_checks(base_url, timeout=5, proxies={})
             self.assertTrue(report["passed"], json.dumps(report, indent=2))
-            self.assertEqual(len(report["checks"]), 18)
+            self.assertEqual(len(report["checks"]), 20)
             cond_home = [c for c in report["checks"] if c["path"] == "/" and c.get("conditions")]
             cond_ext = [
                 c
                 for c in report["checks"]
                 if c["path"] == "/helper/extension-version.json" and c.get("conditions")
             ]
+            cond_zip = [
+                c
+                for c in report["checks"]
+                if c["path"] == "/helper/dokitool-chrome-extension.zip" and c.get("conditions")
+            ]
             self.assertEqual(len(cond_home), 2)
             self.assertEqual(len(cond_ext), 2)
-            for item in cond_home + cond_ext:
+            self.assertEqual(len(cond_zip), 1)
+            for item in cond_home + cond_ext + cond_zip:
                 self.assertEqual(item["status"], 200)
                 self.assertEqual(
                     item["conditions"]["If-Modified-Since"],
                     "Thu, 01 Jan 2026 00:00:00 GMT",
                 )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_fixed_mtime_304_on_extension_zip_fails_closed(self) -> None:
+        server, base_url = _start_mock_server(
+            return_304_on={"/helper/dokitool-chrome-extension.zip"}, expose_etag=True
+        )
+        try:
+            report = check_download_headers.run_checks(base_url, timeout=5, proxies={})
+            self.assertFalse(report["passed"])
+            failed_zip = [
+                c
+                for c in report["checks"]
+                if c["path"] == "/helper/dokitool-chrome-extension.zip"
+                and c.get("conditions")
+                and not c["passed"]
+            ]
+            self.assertEqual(len(failed_zip), 1)
+            self.assertEqual(failed_zip[0]["status"], 304)
         finally:
             server.shutdown()
             server.server_close()

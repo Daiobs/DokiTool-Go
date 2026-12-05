@@ -403,7 +403,7 @@ func probeOriginal(ctx context.Context, p originalProbe, videoID string) (Respon
 		prefix := unified.Str(obs["prefix_sha256"])
 		width, widthOK := unified.PHPInt(meta["width"])
 		height, heightOK := unified.PHPInt(meta["height"])
-		if !widthOK || !heightOK || min(width, height) < 2160 || max(width, height) < 3840 || meta["has_audio"] != true || len(prefix) != 64 || seen[raw] {
+		if !widthOK || !heightOK || !isHighResOriginalDimensions(width, height) || meta["has_audio"] != true || len(prefix) != 64 || seen[raw] {
 			continue
 		}
 		u, err := url.Parse(raw)

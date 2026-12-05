@@ -38,7 +38,10 @@ func AllowedURL(raw string) bool {
 		return false
 	}
 	host := strings.ToLower(u.Hostname())
-	if host != "toutiao.com" && !strings.HasSuffix(host, ".toutiao.com") {
+	if host != "toutiao.com" &&
+		!strings.HasSuffix(host, ".toutiao.com") &&
+		host != "toutiaoimg.com" &&
+		!strings.HasSuffix(host, ".toutiaoimg.com") {
 		return false
 	}
 	return u.Scheme == "https" && (u.Port() == "" || u.Port() == "443") || u.Scheme == "http" && (u.Port() == "" || u.Port() == "80")

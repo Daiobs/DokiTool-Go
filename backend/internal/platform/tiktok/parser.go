@@ -217,6 +217,15 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 		resp.StatusCode == http.StatusSeeOther ||
 		resp.StatusCode == http.StatusTemporaryRedirect ||
 		resp.StatusCode == http.StatusPermanentRedirect {
+		locLower := strings.ToLower(strings.TrimSpace(resp.Header.Get("Location")))
+		if strings.Contains(locLower, "/login") ||
+			strings.Contains(locLower, "verify") ||
+			strings.Contains(locLower, "captcha") ||
+			strings.Contains(locLower, "challenge") ||
+			strings.Contains(locLower, "not-available") {
+			p.wafBlocked.Add(1)
+			return unified.ContractError("UPSTREAM_BLOCKED", "TikTok 当前触发登录或区域访问验证，请稍后重试", true), nil
+		}
 		p.contentNotFound.Add(1)
 		return unified.ContractError("CONTENT_UNAVAILABLE", "该 TikTok 作品不可见或已被删除", false), nil
 	}

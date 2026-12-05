@@ -324,6 +324,9 @@ func PreparePublic(ctx context.Context, platform string, payload unified.Object,
 	data := unified.Map(result["data"])
 	for _, rawItem := range unified.Slice(data["items"]) {
 		item := unified.Map(rawItem)
+		if def := unified.Map(item["default"]); def != nil {
+			markDeliveryBrowserFetch(unified.Map(def["delivery"]))
+		}
 		for _, rawVariant := range unified.Slice(item["variants"]) {
 			markDeliveryBrowserFetch(unified.Map(unified.Map(rawVariant)["delivery"]))
 		}
@@ -352,7 +355,15 @@ func markDeliveryBrowserFetch(delivery unified.Object) {
 			if source["browser_fetch"] != nil && source["browser_fetch"] != "unknown" {
 				continue
 			}
-			if AllowedBrowserFetchURL(unified.Str(source["url"])) {
+			rawURL := unified.Str(source["url"])
+			if strings.HasPrefix(rawURL, "http://tx2.a.yximgs.com/") {
+				upgraded := "https://" + strings.TrimPrefix(rawURL, "http://")
+				if AllowedBrowserFetchURL(upgraded) {
+					source["url"] = upgraded
+					rawURL = upgraded
+				}
+			}
+			if AllowedBrowserFetchURL(rawURL) {
 				source["browser_fetch"] = "allowed"
 			}
 		}

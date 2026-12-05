@@ -41,12 +41,14 @@ func videoMetadata(item object) *ordered {
 			}
 		}
 	}
-	codec := strings.ToLower(stringValue(pick(item["codec"], item["codec_type"], "")))
-	switch codec {
-	case "h264", "avc", "avc1", "h.264":
+	codec := strings.ToLower(strings.TrimSpace(stringValue(pick(item["codec"], item["codec_type"], ""))))
+	switch {
+	case codec == "h264" || codec == "avc" || codec == "avc1" || codec == "h.264" || strings.HasPrefix(codec, "avc1."):
 		metadata.set("codec", "h264")
-	case "hevc", "h265", "h.265":
+	case codec == "hevc" || codec == "h265" || codec == "h.265" || codec == "hvc1" || codec == "hev1" || codec == "bytevc1" || strings.HasPrefix(codec, "hvc1.") || strings.HasPrefix(codec, "hev1."):
 		metadata.set("codec", "hevc")
+	case codec == "av1" || codec == "av01" || strings.HasPrefix(codec, "av01."):
+		metadata.set("codec", "av1")
 	default:
 		if value, ok := unified.Text(item["is_h265"]); ok && (value == "0" || value == "1") {
 			codec = "h264"
