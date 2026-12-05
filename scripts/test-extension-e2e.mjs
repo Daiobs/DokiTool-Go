@@ -1196,10 +1196,12 @@ export async function runExtensionE2E({
               `youtube_mux loadedBytes regressed during ${st.phase}: ${st.loadedBytes} < ${lastLoaded}`,
             );
           }
-          if (st.speedBytesPerSec > 0) {
-            sawPositiveSpeed = true;
-          } else if (sawPositiveSpeed && st.loadedBytes > 0) {
-            zeroSpeedDropsAfterStart += 1;
+          if (st.phase === "downloading") {
+            if (st.speedBytesPerSec > 0) {
+              sawPositiveSpeed = true;
+            } else if (sawPositiveSpeed && st.loadedBytes > 0) {
+              zeroSpeedDropsAfterStart += 1;
+            }
           }
           if (!closedSidePanelMidFlight && st.loadedBytes > 0) {
             closedSidePanelMidFlight = true;

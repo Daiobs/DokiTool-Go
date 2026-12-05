@@ -3331,11 +3331,12 @@ test("v4.5.2 CR-06 & CR-07: HLS resolves relative URIs against redirected final 
           headers: { "Content-Type": "video/mp4" },
         });
       }
-      // Attempt 2 streams 8 MiB in 64 KiB chunks; verify OPFS writes happen DURING reading!
+      // Attempt 2 streams 8 MiB in 64 KiB chunks; verify incremental coalesced
+      // OPFS writes happen DURING reading (before EOF), not buffered until stream end!
       let offset = 0;
       const okStream = new ReadableStream({
         pull(controller) {
-          if (offset === chunkLen * 4) {
+          if (offset === bigSegBytes.byteLength - chunkLen) {
             writesObservedBeforeStreamEnd = writeEvents.length;
           }
           if (offset >= bigSegBytes.byteLength) {
@@ -3427,8 +3428,8 @@ test("v4.5.2 CR-06 & CR-07: HLS resolves relative URIs against redirected final 
     "failed mid-segment write must truncate OPFS back to committedOffset before retry",
   );
   assert.ok(
-    writesObservedBeforeStreamEnd >= 4,
-    `expected incremental OPFS writes during 8 MiB stream read, observed ${writesObservedBeforeStreamEnd}`,
+    writesObservedBeforeStreamEnd >= 3 && writesObservedBeforeStreamEnd <= 16,
+    `expected incremental 2 MiB coalesced OPFS writes during 8 MiB stream read, observed ${writesObservedBeforeStreamEnd}`,
   );
   assert.equal(handedOff.length, 1);
   assert.equal(handedOff[0].byteLength, seg1Bytes.byteLength + bigSegLen);
