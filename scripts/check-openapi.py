@@ -1783,6 +1783,12 @@ def check_caddy_whitelist() -> int:
         "handle /api/media/weibo" not in caddy and "/api/media/weibo" not in caddy,
         "ops/examples/snap.caddy must not expose removed /api/media/weibo relay route",
     )
+    require(
+        "/healthz*" not in caddy and "/healthz/*" not in caddy,
+        "ops/examples/snap.caddy must proxy exact /healthz only (never /healthz* or /healthz/*)",
+    )
+    idx_access = caddy.find("import /etc/caddy/snap-access.caddy")
+    idx_healthz = caddy.find("handle /healthz {")
     idx_api = caddy.find("handle @api {")
     idx_catchall = caddy.find("handle /api/* {")
     idx_source = caddy.find("handle @source {")
@@ -1792,8 +1798,16 @@ def check_caddy_whitelist() -> int:
     idx_static_handle = caddy.find("\n    handle {", idx_monitor)
     idx_real_404 = caddy.find("respond 404", idx_static_handle) if idx_static_handle > 0 else -1
     require(
-        0 < idx_api < idx_catchall < idx_source < idx_llms < idx_share < idx_monitor < idx_static_handle < idx_real_404,
-        "ops/examples/snap.caddy handle blocks must order @api -> /api/* 404 -> @source -> /llms.txt -> share -> @monitor -> static real-404",
+        0 < idx_access < idx_healthz < idx_api < idx_catchall < idx_source < idx_llms < idx_share < idx_monitor < idx_static_handle < idx_real_404,
+        "ops/examples/snap.caddy handle blocks must order snap-access -> /healthz -> @api -> /api/* 404 -> @source -> /llms.txt -> share -> @monitor -> static real-404",
+    )
+    healthz_block = caddy[idx_healthz:idx_api]
+    require(
+        'header >Cache-Control "no-store"' in healthz_block
+        and "reverse_proxy 127.0.0.1:9080" in healthz_block
+        and "X-DokiTool-Edge-Key" not in healthz_block
+        and "SNAP_INGRESS_KEY" not in healthz_block,
+        "ops/examples/snap.caddy handle /healthz must proxy 127.0.0.1:9080 with deferred no-store and without forwarding X-DokiTool-Edge-Key",
     )
     static_block = caddy[idx_static_handle:]
     require(

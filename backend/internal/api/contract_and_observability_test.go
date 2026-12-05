@@ -81,6 +81,30 @@ func TestHealthzAndRequestIDCorrelationIsolation(t *testing.T) {
 		t.Fatalf("POST /healthz envelope = %s", recPost.Body.String())
 	}
 
+	// Negative /healthz path & security header checks:
+	// - Subpaths and encoded slashes must never match /healthz -> 404 NOT_FOUND.
+	// - Spoofed Origin never produces CORS allow header; bogus edge key does not break liveness.
+	for _, badPath := range []string{"/healthz/extra", "/healthz%2fextra", "/healthz2"} {
+		badReq := httptest.NewRequest(http.MethodGet, badPath, nil)
+		badRec := httptest.NewRecorder()
+		entry.ServeHTTP(badRec, badReq)
+		if badRec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s = %d, want 404", badPath, badRec.Code)
+		}
+		if env, err := unified.Decode(badRec.Body.Bytes()); err != nil || unified.Str(env["code"]) != "NOT_FOUND" {
+			t.Fatalf("GET %s envelope = %s", badPath, badRec.Body.String())
+		}
+	}
+	reqCross := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	reqCross.Header.Set("Origin", "https://evil.example")
+	reqCross.Header.Set(edgeHeader, "wrong-edge-key")
+	recCross := httptest.NewRecorder()
+	entry.ServeHTTP(recCross, reqCross)
+	if recCross.Code != http.StatusOK || recCross.Header().Get("Access-Control-Allow-Origin") != "" ||
+		recCross.Header().Get("Cache-Control") != "no-store" || recCross.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("GET /healthz cross-origin/header check = %d headers=%v", recCross.Code, recCross.Header())
+	}
+
 	// 2. Invalid X-Request-Id is never echoed; cached parse responses keep distinct per-request IDs.
 	target := "/api/parse?schema_version=1.0&url=" + url.QueryEscape("https://www.douyin.com/video/7400000000000000001")
 	r1 := edgeRequest(target, "203.0.113.10")

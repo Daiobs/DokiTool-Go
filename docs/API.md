@@ -8,7 +8,7 @@
 
 | 方法与路径 | 参数与用途 |
 | --- | --- |
-| `GET /healthz` / `HEAD /healthz` | 轻量健康探针（供本机 `127.0.0.1` systemd / 负载均衡探测，无需 `X-DokiTool-Edge-Key` 或鉴权），返回 HTTP `200` `{"status":"ok"}`。 |
+| `GET /healthz` / `HEAD /healthz` | 轻量存活探针（支持直连本机 `http://127.0.0.1:9080/healthz` 进行 systemd/本机探活，无需 `X-DokiTool-Edge-Key` 或鉴权；经 Caddy 对外暴露时在 `ops/examples/snap.caddy` 通过精确路径 `handle /healthz` 转发并遵循前置 `snap-access.caddy` 访问策略、不透传边缘密钥、拒绝 `/healthz/*` 子路径），返回 HTTP `200` `{"status":"ok"}`（其他方法返回 `405 METHOD_NOT_ALLOWED`）。 |
 | `GET /api/parse` | `schema_version=1.0`（必填）；`url` 为分享 URL 或包含 URL 的分享文本（必填）；可选 `platform` 为目录中的平台 ID（`all` 或省略时按两级路由自动识别：优先命中核心平台目录；当服务端开启 `DOKITOOL_YTDLP_GENERIC_ENABLED` 时，未命中核心目录的合法公网链接会路由至第二级通用具名提取器兜底）；可选 `debug=1` 返回规范化全量版本。 |
 | `GET /api/resolve` | `schema_version=1.0`（必填）；使用后端给出的 `resolve_url`，携带原分享 `url`、`platform` 与不透明的 `item_id`（必填，长度 `<= 256`）解析指定分集；同样支持 `debug=1`。非 `bilibili` 平台优先复用新鲜 `/api/parse` 缓存并与 `/api/parse` 共享匿名配额。 |
 | `GET /api/platforms` | `schema_version=1.0`（必填）；返回当前已启用平台的公开目录。 |

@@ -367,7 +367,7 @@
         "name": "schema_version",
         "in": "query",
         "required": true,
-        "description": "Contract version (`1.0`). Missing, array-valued (`schema_version[]=`), or mismatched values return HTTP 409 (`INVALID_INPUT`).",
+        "description": "Contract version (`1.0`). Missing, array-valued (`schema_version[]=`), or mismatched values return HTTP 409 (`SCHEMA_VERSION_MISMATCH`).",
         "schema": {
           "type": "string",
           "const": "1.0"
@@ -377,7 +377,7 @@
         "name": "schema_version",
         "in": "query",
         "required": false,
-        "description": "Optional contract version (`1.0`). Omitting returns v1.0; any other value returns HTTP 409 (`INVALID_INPUT`).",
+        "description": "Optional contract version (`1.0`). Omitting returns v1.0; any other value returns HTTP 409 (`SCHEMA_VERSION_MISMATCH`).",
         "schema": {
           "type": "string",
           "const": "1.0"
