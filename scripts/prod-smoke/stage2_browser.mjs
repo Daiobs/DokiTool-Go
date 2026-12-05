@@ -2618,7 +2618,7 @@ async function runHttpChecks({ client, target, manifestData, skipHttpChecks }) {
       }
       try {
         const obj = JSON.parse(statsRes.body.toString("utf8"));
-        if (obj?.code !== "INVALID_INPUT") {
+        if (obj?.code !== "UNAUTHORIZED") {
           fails.push(`unexpected code=${sanitizeText(obj?.code)}`);
         }
       } catch {

@@ -118,7 +118,7 @@ def _start_mock_server(*, return_304_on: set[str] | None = None, expose_etag: bo
             self.wfile.write(b"not found")
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     return server, f"http://127.0.0.1:{server.server_address[1]}"
 
@@ -240,6 +240,23 @@ class CheckDownloadHeadersTest(unittest.TestCase):
         self.assertGreater(idx_next, idx_api)
         api_block = caddy[idx_api:idx_next]
         self.assertIn('header >Cache-Control "no-store"', api_block)
+
+    def test_snap_caddy_proxies_exact_healthz_after_access_policy_without_edge_key(self) -> None:
+        caddy = CADDY_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("/healthz*", caddy)
+        self.assertNotIn("/healthz/*", caddy)
+        self.assertIn("not path /api/* /internal/* /healthz", caddy)
+        idx_access = caddy.find("import /etc/caddy/snap-access.caddy")
+        idx_healthz = caddy.find("handle /healthz {")
+        idx_api = caddy.find("handle @api {")
+        self.assertGreater(idx_access, 0)
+        self.assertGreater(idx_healthz, idx_access)
+        self.assertGreater(idx_api, idx_healthz)
+        healthz_block = caddy[idx_healthz:idx_api]
+        self.assertIn('header >Cache-Control "no-store"', healthz_block)
+        self.assertIn("reverse_proxy 127.0.0.1:9080", healthz_block)
+        self.assertNotIn("X-DokiTool-Edge-Key", healthz_block)
+        self.assertNotIn("SNAP_INGRESS_KEY", healthz_block)
 
 
 if __name__ == "__main__":

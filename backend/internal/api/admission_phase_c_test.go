@@ -1478,6 +1478,14 @@ func TestPhaseCCrossPoolConcurrencyBulkheadNoTOCTOUOvercommit(t *testing.T) {
 				return makeSyntheticEnvelope("pinterest", src, now, "", "item-1"), nil
 			}),
 			"bilibili": AdapterFunc(func(ctx context.Context, src string, now int64) (unified.Object, error) {
+				if strings.Contains(src, "BV1holder") {
+					holderMu.Lock()
+					ready, rel := holderReady, holderRelease
+					holderMu.Unlock()
+					ready <- struct{}{}
+					<-rel
+					return makeSyntheticEnvelope("bilibili", src, now, "", "item-1"), nil
+				}
 				cur := curBili.Add(1)
 				for {
 					prev := maxBili.Load()
@@ -1498,13 +1506,15 @@ func TestPhaseCCrossPoolConcurrencyBulkheadNoTOCTOUOvercommit(t *testing.T) {
 		cfg := DefaultAdmissionConfig()
 		cfg.FastPerPlatformMaxConcurrency = capLimit
 		cfg.DisableFastPerPlatformRate = true
+		cfg.Parse.GlobalConcurrency = 2
+		cfg.Parse.ClientConcurrency = 2
+		cfg.Resolve.GlobalConcurrency = 1
+		cfg.Resolve.ClientConcurrency = 1
 		for _, pc := range []*PoolConfig{&cfg.Parse, &cfg.Resolve} {
-			pc.GlobalConcurrency = 2
 			pc.GlobalRPS = 10000
 			pc.GlobalBurst = 10000
 			pc.ClientRPS = 1000
 			pc.ClientBurst = 1000
-			pc.ClientConcurrency = 2
 			pc.QueueSize = 16
 			pc.QueueWait = 2 * time.Second
 		}
@@ -1516,27 +1526,31 @@ func TestPhaseCCrossPoolConcurrencyBulkheadNoTOCTOUOvercommit(t *testing.T) {
 
 		for round := 0; round < 15; round++ {
 			holderMu.Lock()
-			holderReady = make(chan struct{}, 4)
+			holderReady = make(chan struct{}, 3)
 			holderRelease = make(chan struct{})
 			ready, rel := holderReady, holderRelease
 			holderMu.Unlock()
 
 			var wg sync.WaitGroup
-			// Fill both global pools (2/2 parse + 2/2 resolve) with non-bilibili holders.
+			// Fill publicPool (2/2: 2 xiaohongshu) and resolvePool (1/1: 1 bilibili holder).
+			// With capLimit=2, bilibili active is 1 < 2 so 3+3 bilibili waiters queue cleanly in
+			// both pools; releasing all 3 holders simultaneously opens 3 pool slots across both pools
+			// while fastBudget must still cap concurrent bilibili execution at <= 2.
 			for i := 0; i < 2; i++ {
-				wg.Add(2)
+				wg.Add(1)
 				go func(idx int) {
 					defer wg.Done()
 					u := fmt.Sprintf("https://www.xiaohongshu.com/explore/66a1b2c3d4e5f6a7b8c9%02d%02d", round, idx)
 					_ = call(entry, edgeRequest("/api/parse?schema_version=1.0&url="+url.QueryEscape(u), fmt.Sprintf("198.51.10.%d", idx+1)))
 				}(i)
-				go func(idx int) {
-					defer wg.Done()
-					u := fmt.Sprintf("https://www.pinterest.com/pin/189000000000000%02d%02d/", round, idx)
-					_ = call(entry, edgeRequest("/api/resolve?schema_version=1.0&item_id=item-1&url="+url.QueryEscape(u), fmt.Sprintf("198.51.11.%d", idx+1)))
-				}(i)
 			}
-			for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				u := fmt.Sprintf("https://www.bilibili.com/video/BV1holder%02d00", round)
+				_ = call(entry, edgeRequest("/api/resolve?schema_version=1.0&item_id=item-1&url="+url.QueryEscape(u), "198.51.11.1"))
+			}()
+			for i := 0; i < 3; i++ {
 				<-ready
 			}
 

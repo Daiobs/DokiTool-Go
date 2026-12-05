@@ -140,7 +140,9 @@ func TestParseCacheExcludesRequesterBoundContent(t *testing.T) {
 			t.Fatalf("youtube context status=%d", wCtx.Code)
 		}
 		wFin := httptest.NewRecorder()
-		h.ServeHTTP(wFin, httptest.NewRequest(http.MethodPost, "/api/youtube/finalize?schema_version=1.0", strings.NewReader(`{}`)))
+		reqFin := httptest.NewRequest(http.MethodPost, "/api/youtube/finalize?schema_version=1.0", strings.NewReader(`{}`))
+		reqFin.Header.Set("Content-Type", "application/json")
+		h.ServeHTTP(wFin, reqFin)
 		if wFin.Code != http.StatusOK {
 			t.Fatalf("youtube finalize status=%d", wFin.Code)
 		}

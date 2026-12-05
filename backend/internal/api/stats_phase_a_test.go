@@ -190,10 +190,12 @@ func TestFinalizePrecheckRejectionsDoNotIncrementFinalizeCounters(t *testing.T) 
 		if rec409.Code != http.StatusConflict {
 			t.Fatalf("missing schema_version %s status = %d, want 409", base, rec409.Code)
 		}
-		rec400 := httptest.NewRecorder()
-		h.ServeHTTP(rec400, httptest.NewRequest(http.MethodPost, base+"?schema_version=1.0", bytes.NewReader(oversized)))
-		if rec400.Code != http.StatusBadRequest {
-			t.Fatalf("oversized body %s status = %d, want 400", base, rec400.Code)
+		rec413 := httptest.NewRecorder()
+		req413 := httptest.NewRequest(http.MethodPost, base+"?schema_version=1.0", bytes.NewReader(oversized))
+		req413.Header.Set("Content-Type", "application/json")
+		h.ServeHTTP(rec413, req413)
+		if rec413.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized body %s status = %d, want 413", base, rec413.Code)
 		}
 	}
 
@@ -215,6 +217,7 @@ func TestDailyFinalizeAndSyntheticProbePersistence(t *testing.T) {
 	// Record YouTube finalize (1 OK + 1 error) and TikTok finalize (1 OK + 1 error) with ZERO /api/parse requests!
 	h.SetYouTubeHelper(stubHelperFinalizer{status: http.StatusOK})
 	reqYT1 := httptest.NewRequest(http.MethodPost, "/api/youtube/finalize?schema_version=1.0", bytes.NewReader([]byte(`{}`)))
+	reqYT1.Header.Set("Content-Type", "application/json")
 	recYT1 := httptest.NewRecorder()
 	h.ServeHTTP(recYT1, reqYT1)
 	if recYT1.Code != http.StatusOK {
@@ -222,6 +225,7 @@ func TestDailyFinalizeAndSyntheticProbePersistence(t *testing.T) {
 	}
 	h.SetYouTubeHelper(stubHelperFinalizer{status: http.StatusBadRequest})
 	reqYT2 := httptest.NewRequest(http.MethodPost, "/api/youtube/finalize?schema_version=1.0", bytes.NewReader([]byte(`{}`)))
+	reqYT2.Header.Set("Content-Type", "application/json")
 	recYT2 := httptest.NewRecorder()
 	h.ServeHTTP(recYT2, reqYT2)
 	if recYT2.Code != http.StatusBadRequest {
@@ -230,6 +234,7 @@ func TestDailyFinalizeAndSyntheticProbePersistence(t *testing.T) {
 
 	h.SetTikTokFinalizer(stubHelperFinalizer{status: http.StatusOK})
 	reqTT1 := httptest.NewRequest(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", bytes.NewReader([]byte(`{}`)))
+	reqTT1.Header.Set("Content-Type", "application/json")
 	recTT1 := httptest.NewRecorder()
 	h.ServeHTTP(recTT1, reqTT1)
 	if recTT1.Code != http.StatusOK {
@@ -237,6 +242,7 @@ func TestDailyFinalizeAndSyntheticProbePersistence(t *testing.T) {
 	}
 	h.SetTikTokFinalizer(stubHelperFinalizer{status: http.StatusBadRequest})
 	reqTT2 := httptest.NewRequest(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", bytes.NewReader([]byte(`{}`)))
+	reqTT2.Header.Set("Content-Type", "application/json")
 	recTT2 := httptest.NewRecorder()
 	h.ServeHTTP(recTT2, reqTT2)
 	if recTT2.Code != http.StatusBadRequest {

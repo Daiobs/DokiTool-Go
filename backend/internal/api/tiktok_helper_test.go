@@ -107,18 +107,21 @@ func TestTikTokFinalizeAutoWiredAndGovernance(t *testing.T) {
 		t.Fatalf("missing schema_version = %d, want 409", recVer.Code)
 	}
 
-	// 2. Oversized body (> 512 KiB) fails closed with 400 and Connection: close on HTTP/1.1.
+	// 2. Oversized body (> 512 KiB) fails closed with 413 PAYLOAD_TOO_LARGE and Connection: close on HTTP/1.1.
 	oversized := bytes.Repeat([]byte("a"), maxTikTokFinalizeBodyBytes+16)
 	reqOver := httptest.NewRequest(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", bytes.NewReader(oversized))
+	reqOver.Header.Set("Content-Type", "application/json")
 	recOver := httptest.NewRecorder()
 	h.ServeHTTP(recOver, reqOver)
-	if recOver.Code != http.StatusBadRequest || recOver.Header().Get("Connection") != "close" {
-		t.Fatalf("oversized status=%d Connection=%q, want 400 close", recOver.Code, recOver.Header().Get("Connection"))
+	if recOver.Code != http.StatusRequestEntityTooLarge || recOver.Header().Get("Connection") != "close" {
+		t.Fatalf("oversized status=%d Connection=%q, want 413 close", recOver.Code, recOver.Header().Get("Connection"))
 	}
 
 	// 3. Valid POST /api/tiktok/finalize succeeds with 0 outbound calls and does NOT poison parseCache.
 	recOK := httptest.NewRecorder()
-	h.ServeHTTP(recOK, httptest.NewRequest(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", bytes.NewReader(validBody)))
+	reqOK := httptest.NewRequest(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", bytes.NewReader(validBody))
+	reqOK.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(recOK, reqOK)
 	if recOK.Code != http.StatusOK {
 		t.Fatalf("POST /api/tiktok/finalize = %d, body=%s", recOK.Code, recOK.Body.String())
 	}
@@ -152,7 +155,9 @@ func TestTikTokFinalizeAutoWiredAndGovernance(t *testing.T) {
 		t.Fatal("ApplyRuntimeConfig(disabled tiktok) failed")
 	}
 	recKill := httptest.NewRecorder()
-	h.ServeHTTP(recKill, httptest.NewRequest(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", bytes.NewReader(validBody)))
+	reqKill := httptest.NewRequest(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", bytes.NewReader(validBody))
+	reqKill.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(recKill, reqKill)
 	if recKill.Code != http.StatusServiceUnavailable || recKill.Header().Get("Retry-After") == "" {
 		t.Fatalf("kill-switch status=%d Retry-After=%q, want 503 with Retry-After", recKill.Code, recKill.Header().Get("Retry-After"))
 	}
@@ -166,7 +171,9 @@ func TestTikTokFinalizeAutoWiredAndGovernance(t *testing.T) {
 	}
 	h.SetTikTokFinalizer(nil)
 	recNil := httptest.NewRecorder()
-	h.ServeHTTP(recNil, httptest.NewRequest(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", bytes.NewReader(validBody)))
+	reqNil := httptest.NewRequest(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", bytes.NewReader(validBody))
+	reqNil.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(recNil, reqNil)
 	if recNil.Code != http.StatusNotFound {
 		t.Fatalf("unset TikTokFinalizer status=%d, want 404", recNil.Code)
 	}
@@ -224,23 +231,25 @@ func TestTikTokFinalizeAdmissionAuthAndRateLimit(t *testing.T) {
 		t.Fatalf("WithAdmissionWithRegistry: %v", err)
 	}
 
-	// 1. Key restricted to douyin gets 401 unified-v1 error on /api/tiktok/finalize.
+	// 1. Key restricted to douyin gets 403 FORBIDDEN unified-v1 error on /api/tiktok/finalize.
 	reqDenied := httptest.NewRequest(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", strings.NewReader(`{}`))
 	reqDenied.RemoteAddr = "203.0.113.10:12345"
+	reqDenied.Header.Set("Content-Type", "application/json")
 	reqDenied.Header.Set("Authorization", "Bearer "+douyinOnlyToken)
 	recDenied := httptest.NewRecorder()
 	adm.ServeHTTP(recDenied, reqDenied)
-	if recDenied.Code != http.StatusUnauthorized {
-		t.Fatalf("douyin-only key status=%d, want 401 (body=%s)", recDenied.Code, recDenied.Body.String())
+	if recDenied.Code != http.StatusForbidden {
+		t.Fatalf("douyin-only key status=%d, want 403 (body=%s)", recDenied.Code, recDenied.Body.String())
 	}
 	var deniedEnv map[string]any
-	if err := json.Unmarshal(recDenied.Body.Bytes(), &deniedEnv); err != nil || deniedEnv["code"] != "INVALID_INPUT" {
-		t.Fatalf("401 must return unified-v1 INVALID_INPUT envelope, got %s", recDenied.Body.String())
+	if err := json.Unmarshal(recDenied.Body.Bytes(), &deniedEnv); err != nil || deniedEnv["code"] != "FORBIDDEN" {
+		t.Fatalf("403 must return unified-v1 FORBIDDEN envelope, got %s", recDenied.Body.String())
 	}
 
 	// 2. Key allowing tiktok succeeds with 200.
 	reqAllowed := httptest.NewRequest(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", strings.NewReader(`{}`))
 	reqAllowed.RemoteAddr = "203.0.113.10:12346"
+	reqAllowed.Header.Set("Content-Type", "application/json")
 	reqAllowed.Header.Set("Authorization", "Bearer "+tiktokAllowedToken)
 	recAllowed := httptest.NewRecorder()
 	adm.ServeHTTP(recAllowed, reqAllowed)
@@ -251,6 +260,7 @@ func TestTikTokFinalizeAdmissionAuthAndRateLimit(t *testing.T) {
 	// 3. Anonymous burst 1 succeeds; 2nd immediate request hits 429 unified-v1 envelope.
 	reqAnon1 := httptest.NewRequest(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", strings.NewReader(`{}`))
 	reqAnon1.RemoteAddr = "203.0.113.20:10001"
+	reqAnon1.Header.Set("Content-Type", "application/json")
 	recAnon1 := httptest.NewRecorder()
 	adm.ServeHTTP(recAnon1, reqAnon1)
 	if recAnon1.Code != http.StatusOK {
@@ -259,6 +269,7 @@ func TestTikTokFinalizeAdmissionAuthAndRateLimit(t *testing.T) {
 
 	reqAnon2 := httptest.NewRequest(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", strings.NewReader(`{}`))
 	reqAnon2.RemoteAddr = "203.0.113.20:10002"
+	reqAnon2.Header.Set("Content-Type", "application/json")
 	recAnon2 := httptest.NewRecorder()
 	adm.ServeHTTP(recAnon2, reqAnon2)
 	if recAnon2.Code != http.StatusTooManyRequests || recAnon2.Header().Get("Retry-After") == "" {

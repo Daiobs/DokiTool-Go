@@ -1191,7 +1191,21 @@ def check_online_vuln(
     npm_bin: str = "npm",
     npm_registry: Optional[str] = DEFAULT_NPM_REGISTRY,
     govulncheck_bin: str = "govulncheck",
+    ecosystems: str = "all",
 ) -> OnlineVulnResult:
+    if ecosystems not in ("all", "npm", "go"):
+        return OnlineVulnResult(
+            passed=False,
+            npm_findings_total=0,
+            go_findings_total=0,
+            unexempted_findings=(),
+            exempted_findings=(),
+            violations=(
+                f"[online-vuln-invalid-ecosystems] unsupported ecosystems selector {ecosystems!r} (expected 'all', 'npm', or 'go')",
+            ),
+            notices=(),
+        )
+
     effective_runner = default_command_runner if runner is None else runner
     effective_today = utc_today() if today is None else today
     effective_exceptions = (
@@ -1216,57 +1230,59 @@ def check_online_vuln(
     npm_count = 0
     go_count = 0
 
-    frontend_dir = repo_root / "frontend"
-    if not (frontend_dir / "package-lock.json").is_file():
-        violations.append(
-            f"[npm-audit-missing-lockfile] required file not found: {frontend_dir / 'package-lock.json'}"
-        )
-    else:
-        npm_cmd = [
-            npm_bin,
-            "--prefix",
-            str(frontend_dir),
-            "audit",
-            "--omit=dev",
-            "--audit-level=high",
-            "--json",
-        ]
-        if npm_registry:
-            npm_cmd.append(f"--registry={npm_registry}")
-        try:
-            npm_res = effective_runner(npm_cmd, repo_root)
-        except OSError as exc:
-            violations.append(f"[npm-audit-exec-error] failed to run {npm_bin!r}: {exc}")
-        else:
-            npm_findings, npm_errs = parse_npm_audit_output(npm_res)
-            violations.extend(npm_errs)
-            npm_count = len(npm_findings)
-            all_findings.extend(npm_findings)
-
-    backend_dir = repo_root / "backend"
-    if not (backend_dir / "go.mod").is_file():
-        violations.append(
-            f"[govulncheck-missing-gomod] required file not found: {backend_dir / 'go.mod'}"
-        )
-    else:
-        go_cmd = [govulncheck_bin, "-json", "./..."]
-        try:
-            go_res = effective_runner(go_cmd, backend_dir)
-        except OSError as exc:
+    if ecosystems in ("all", "npm"):
+        frontend_dir = repo_root / "frontend"
+        if not (frontend_dir / "package-lock.json").is_file():
             violations.append(
-                f"[govulncheck-exec-error] failed to run {govulncheck_bin!r} "
-                f"(install pinned golang.org/x/vuln/cmd/govulncheck): {exc}"
+                f"[npm-audit-missing-lockfile] required file not found: {frontend_dir / 'package-lock.json'}"
             )
         else:
-            local_mod = _read_local_go_module_path(repo_root)
-            go_findings, go_errs, go_notices = parse_govulncheck_output(
-                go_res,
-                local_module_path=local_mod,
+            npm_cmd = [
+                npm_bin,
+                "--prefix",
+                str(frontend_dir),
+                "audit",
+                "--omit=dev",
+                "--audit-level=high",
+                "--json",
+            ]
+            if npm_registry:
+                npm_cmd.append(f"--registry={npm_registry}")
+            try:
+                npm_res = effective_runner(npm_cmd, repo_root)
+            except OSError as exc:
+                violations.append(f"[npm-audit-exec-error] failed to run {npm_bin!r}: {exc}")
+            else:
+                npm_findings, npm_errs = parse_npm_audit_output(npm_res)
+                violations.extend(npm_errs)
+                npm_count = len(npm_findings)
+                all_findings.extend(npm_findings)
+
+    if ecosystems in ("all", "go"):
+        backend_dir = repo_root / "backend"
+        if not (backend_dir / "go.mod").is_file():
+            violations.append(
+                f"[govulncheck-missing-gomod] required file not found: {backend_dir / 'go.mod'}"
             )
-            violations.extend(go_errs)
-            notices.extend(go_notices)
-            go_count = len(go_findings)
-            all_findings.extend(go_findings)
+        else:
+            go_cmd = [govulncheck_bin, "-json", "./..."]
+            try:
+                go_res = effective_runner(go_cmd, backend_dir)
+            except OSError as exc:
+                violations.append(
+                    f"[govulncheck-exec-error] failed to run {govulncheck_bin!r} "
+                    f"(install pinned golang.org/x/vuln/cmd/govulncheck): {exc}"
+                )
+            else:
+                local_mod = _read_local_go_module_path(repo_root)
+                go_findings, go_errs, go_notices = parse_govulncheck_output(
+                    go_res,
+                    local_module_path=local_mod,
+                )
+                violations.extend(go_errs)
+                notices.extend(go_notices)
+                go_count = len(go_findings)
+                all_findings.extend(go_findings)
 
     unexempted: List[VulnFinding] = []
     exempted: List[ExemptedFinding] = []
@@ -1352,6 +1368,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="govulncheck",
         help="Path or executable name for govulncheck (default: govulncheck).",
     )
+    parser.add_argument(
+        "--ecosystems",
+        choices=("all", "npm", "go"),
+        default="all",
+        help="Ecosystems to scan in --online-vuln mode (default: all).",
+    )
     return parser
 
 
@@ -1408,6 +1430,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             today=effective_today,
             npm_registry=args.npm_registry,
             govulncheck_bin=args.govulncheck_bin,
+            ecosystems=args.ecosystems,
         )
         for note in online_res.notices:
             print(f"AUDIT: {note}")

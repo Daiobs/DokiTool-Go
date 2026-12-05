@@ -123,7 +123,7 @@ function parseRetryAfterHeader(
   response: Response,
   payload?: unknown,
 ): number | undefined {
-  if (response.status !== 429) return undefined;
+  if (response.status !== 429 && response.status !== 503) return undefined;
   const bodyRetry = (
     payload as { error?: { retry_after_seconds?: unknown } } | null
   )?.error?.retry_after_seconds;
@@ -803,7 +803,7 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
   const isTikTokFinalizeRouteNotFound = (err: unknown): boolean =>
     err instanceof HttpStatusError &&
     err.status === 404 &&
-    err.code === "INVALID_INPUT" &&
+    (err.code === "NOT_FOUND" || err.code === "INVALID_INPUT") &&
     /接口不存在/.test(err.message);
 
   const throwIfAborted = (signal?: AbortSignal): void => {

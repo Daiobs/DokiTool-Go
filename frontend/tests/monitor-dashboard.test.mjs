@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import * as vue from "vue";
 import * as statsTypes from "../src/monitor/statsTypes.ts";
 import * as monitorStorage from "../src/monitor/monitorStorage.ts";
+import * as monitorViewModel from "../src/monitor/monitorViewModel.ts";
 import { loadSfc } from "./helpers/loadSfc.mjs";
 
 const { createRenderer, h, markRaw, nextTick, ref } = vue;
@@ -811,7 +812,15 @@ test("statsTypes: validation guard supports both new (generic_slow/ytdlp_generic
   // Excluded non-upstream codes contract
   assert.deepEqual(
     [...statsTypes.EXCLUDED_NON_UPSTREAM_CODES].sort(),
-    ["INVALID_INPUT", "RATE_LIMITED", "UNAUTHORIZED", "UNSUPPORTED_PLATFORM"],
+    [
+      "FORBIDDEN",
+      "INVALID_INPUT",
+      "METHOD_NOT_ALLOWED",
+      "RATE_LIMITED",
+      "SCHEMA_VERSION_MISMATCH",
+      "UNAUTHORIZED",
+      "UNSUPPORTED_PLATFORM",
+    ],
   );
 
   // computeEffectiveSuccessRate unit tests (Record & Map)
@@ -3075,4 +3084,101 @@ test("MonitorApp.vue: /api/monitor/patrol 401/500/404 failures never lock /api/s
   } finally {
     mounted.unmount();
   }
+});
+
+test("PR 2 observability: busy Shanghai pull worker is NOT offline, 403 maps to unauthorized, and ejs_pool/cold latency validate", async () => {
+  // 1. Pull mode with waiting_workers=0 but pending_tasks>0 or connected_nodes>0 must stay online (never false offline!)
+  const busyStats = createRichStatsSnapshot({
+    shanghai: {
+      ...createRichStatsSnapshot().shanghai,
+      mode: "pull",
+      waiting_workers: 0,
+      connected_nodes: 2,
+      pending_tasks: 3,
+      queued_tasks: 0,
+    },
+  });
+  const busyHealth = monitorViewModel.summarizeShanghaiNodeHealth(busyStats);
+  assert.equal(busyHealth.status, "online");
+  assert.equal(busyHealth.connectedNodes, 2);
+  assert.match(busyHealth.summaryText, /2 节点在线/);
+
+  const trueOfflineStats = createRichStatsSnapshot({
+    shanghai: {
+      ...createRichStatsSnapshot().shanghai,
+      mode: "pull",
+      waiting_workers: 0,
+      connected_nodes: 0,
+      pending_tasks: 0,
+      queued_tasks: 0,
+    },
+  });
+  assert.equal(monitorViewModel.summarizeShanghaiNodeHealth(trueOfflineStats).status, "offline");
+
+  // 2. 403 FORBIDDEN on /api/stats and /api/monitor/patrol returns kind='unauthorized'
+  const mock403Fetch = async () =>
+    new Response(
+      JSON.stringify({
+        schema_version: "1.0",
+        code: "FORBIDDEN",
+        error: { code: "FORBIDDEN", message: "当前凭据无权访问统计接口", retryable: false },
+      }),
+      { status: 403, headers: { "Content-Type": "application/json" } },
+    );
+  const st403 = await monitorStorage.fetchSameOriginOwnerStats(VALID_OWNER_TOKEN, mock403Fetch);
+  assert.equal(st403.ok, false);
+  assert.equal(st403.kind, "unauthorized");
+  assert.equal(st403.status, 403);
+  const pt403 = await monitorStorage.fetchSameOriginOwnerPatrol(VALID_OWNER_TOKEN, mock403Fetch);
+  assert.equal(pt403.ok, false);
+  assert.equal(pt403.kind, "unauthorized");
+  assert.equal(pt403.status, 403);
+
+  // 3. New ejs_pool, ejs_mode, and parse_latency_cold_ms pass statsValidation
+  const withEjs = createRichStatsSnapshot({
+    runtime: { ...createRichStatsSnapshot().runtime, ejs_mode: "pool" },
+    parse_latency_cold_ms: createRichStatsSnapshot().parse_latency_ms,
+    youtube_helper: {
+      enabled: true,
+      disabled_by_config: false,
+      active_player_cached: true,
+      active_variant: "tv",
+      refresh_attempts: 2,
+      refresh_successes: 2,
+      refresh_failures: 0,
+      cooldown_skips: 0,
+      consecutive_failures: 0,
+      in_cooldown: false,
+      challenge_lru_entries: 12,
+      challenge_lru_hits: 30,
+      challenge_lru_misses: 4,
+      ejs_pool: {
+        mode: "pool",
+        max_workers: 4,
+        active_workers: 1,
+        idle_workers: 2,
+        spawning_workers: 0,
+        pool_warm_hits: 10,
+        pool_compiles: 2,
+        cold_spawns: 3,
+        stale_eof_retries: 0,
+        oneshot_solves: 0,
+        solve_latency_sum_ms: 480,
+        solve_latency_max_ms: 120,
+        recycles_by_reason: {
+          max_requests: 1,
+          unhealthy: 0,
+          stale_eof: 0,
+          burst_idle_evict: 0,
+          rollover_evict: 0,
+          timeout_kill: 0,
+        },
+      },
+    },
+  });
+  assert.equal(statsTypes.isValidStatsSnapshot(withEjs), true);
+  assert.equal(
+    statsTypes.isValidStatsSnapshot({ ...withEjs, parse_latency_cold_ms: "bad" }),
+    false,
+  );
 });

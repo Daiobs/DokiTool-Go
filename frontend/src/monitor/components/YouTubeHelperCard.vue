@@ -110,6 +110,41 @@ const finalizeAvgMsLabel = computed(() => {
   return `${Math.round(finalizeLatencySumMs.value / finalizeRequests.value)} ms`;
 });
 
+const ejsPool = computed(() => props.helper.ejs_pool);
+const ejsModeLabel = computed(() => ejsPool.value?.mode || "off");
+const ejsMaxWorkers = computed(() => safeCount(ejsPool.value?.max_workers));
+const ejsActiveWorkers = computed(() => safeCount(ejsPool.value?.active_workers));
+const ejsIdleWorkers = computed(() => safeCount(ejsPool.value?.idle_workers));
+const ejsSpawningWorkers = computed(() => safeCount(ejsPool.value?.spawning_workers));
+const ejsWarmHits = computed(() => safeCount(ejsPool.value?.pool_warm_hits));
+const ejsCompiles = computed(() => safeCount(ejsPool.value?.pool_compiles));
+const ejsColdSpawns = computed(() => safeCount(ejsPool.value?.cold_spawns));
+const ejsStaleEOFRetries = computed(() => safeCount(ejsPool.value?.stale_eof_retries));
+const ejsOneshotSolves = computed(() => safeCount(ejsPool.value?.oneshot_solves));
+const ejsTotalSolves = computed(
+  () => ejsWarmHits.value + ejsCompiles.value + ejsOneshotSolves.value,
+);
+const ejsWarmHitRateLabel = computed(() =>
+  formatPercent(ejsWarmHits.value, ejsWarmHits.value + ejsCompiles.value, 1),
+);
+const ejsSolveAvgMsLabel = computed(() => {
+  if (ejsTotalSolves.value <= 0) return "0 ms";
+  return `${Math.round(safeCount(ejsPool.value?.solve_latency_sum_ms) / ejsTotalSolves.value)} ms`;
+});
+const ejsSolveMaxMs = computed(() => safeCount(ejsPool.value?.solve_latency_max_ms));
+const ejsRecyclesTotal = computed(() => {
+  const r = ejsPool.value?.recycles_by_reason;
+  if (!r) return 0;
+  return (
+    safeCount(r.max_requests) +
+    safeCount(r.unhealthy) +
+    safeCount(r.stale_eof) +
+    safeCount(r.burst_idle_evict) +
+    safeCount(r.rollover_evict) +
+    safeCount(r.timeout_kill)
+  );
+});
+
 const refreshSuccessRateLabel = computed(() =>
   formatPercent(refreshSuccesses.value, refreshAttempts.value, 1),
 );
@@ -492,6 +527,55 @@ const statusFlagRows = computed<HelperStatusRow[]>(() => {
             <span class="mon-yth-stat__label">最大耗时</span>
             <span class="mon-yth-stat__value">{{ finalizeLatencyMaxMs }} ms</span>
             <span class="mon-yth-stat__sub">finalize_latency_max_ms</span>
+          </div>
+        </div>
+      </div>
+
+      <div
+        v-if="ejsPool"
+        class="mon-yth-panel"
+        data-yt-helper-field="ejs_pool"
+        data-testid="yt-helper-ejs-pool-panel"
+      >
+        <div class="mon-yth-panel__head">
+          <h3 class="mon-yth-panel__title">EJS Worker 池运行态</h3>
+          <span class="sp-badge sp-badge--muted">
+            模式 {{ ejsModeLabel }} · 热命中 {{ ejsWarmHitRateLabel }}
+          </span>
+        </div>
+        <div class="mon-yth-metrics-grid">
+          <div class="mon-yth-stat" data-yt-helper-field="ejs_workers">
+            <span class="mon-yth-stat__label">Worker 水位</span>
+            <span class="mon-yth-stat__value">
+              {{ ejsActiveWorkers }} / {{ ejsIdleWorkers }} / {{ ejsMaxWorkers }}
+            </span>
+            <span class="mon-yth-stat__sub">
+              活跃 / 空闲 / 上限（启动中 {{ ejsSpawningWorkers }}）
+            </span>
+          </div>
+
+          <div class="mon-yth-stat" data-yt-helper-field="ejs_pool_warm_hits">
+            <span class="mon-yth-stat__label">热池命中 / 编译</span>
+            <span class="mon-yth-stat__value mon-text-ok">
+              {{ ejsWarmHits }} / {{ ejsCompiles }}
+            </span>
+            <span class="mon-yth-stat__sub">
+              冷启动 {{ ejsColdSpawns }} · 一次性 {{ ejsOneshotSolves }}
+            </span>
+          </div>
+
+          <div class="mon-yth-stat" data-yt-helper-field="ejs_solve_latency">
+            <span class="mon-yth-stat__label">EJS 求解耗时</span>
+            <span class="mon-yth-stat__value">{{ ejsSolveAvgMsLabel }}</span>
+            <span class="mon-yth-stat__sub">最大 {{ ejsSolveMaxMs }} ms</span>
+          </div>
+
+          <div class="mon-yth-stat" data-yt-helper-field="ejs_recycles">
+            <span class="mon-yth-stat__label">回收 / Stale EOF</span>
+            <span class="mon-yth-stat__value">
+              {{ ejsRecyclesTotal }} / {{ ejsStaleEOFRetries }}
+            </span>
+            <span class="mon-yth-stat__sub">recycles / stale_eof_retries</span>
           </div>
         </div>
       </div>

@@ -122,8 +122,8 @@ func TestParseResolveKeepWholeWorkAndOpaqueIdentity(t *testing.T) {
 			t.Fatal("resolve did not select requested item")
 		}
 	}
-	if calls != 3 {
-		t.Fatal("unexpected parse count")
+	if calls != 1 {
+		t.Fatalf("expected 1 upstream call (non-bilibili /api/resolve reuses warm /api/parse cache), got %d", calls)
 	}
 }
 
@@ -172,7 +172,7 @@ func TestRemovedWeiboRelayRouteReturns404(t *testing.T) {
 		t.Fatalf("removed /api/media/weibo status=%d, want 404 (body=%s)", w.Code, w.Body.String())
 	}
 	payload, err := unified.Decode(w.Body.Bytes())
-	if err != nil || payload["code"] != "INVALID_INPUT" {
+	if err != nil || payload["code"] != "NOT_FOUND" {
 		t.Fatalf("unexpected 404 payload: %s", w.Body.String())
 	}
 }
@@ -467,23 +467,23 @@ func TestHandlerDefenseInDepthPlatformScopeAndStatsOwnerOnly(t *testing.T) {
 	friendKey := reg.byID["direct-friend"]
 	ctx := withAuthenticatedKey(context.Background(), friendKey, false)
 
-	// 1. Direct Handler.ServeHTTP(/api/stats) with non-owner role rejects with 401 and explicit retryable:false.
+	// 1. Direct Handler.ServeHTTP(/api/stats) with non-owner role rejects with 403 FORBIDDEN and explicit retryable:false.
 	wStats := httptest.NewRecorder()
 	h.ServeHTTP(wStats, httptest.NewRequest(http.MethodGet, "/api/stats", nil).WithContext(ctx))
-	if wStats.Code != http.StatusUnauthorized || !strings.Contains(wStats.Body.String(), "当前凭据无权访问统计接口") || !strings.Contains(wStats.Body.String(), `"retryable":false`) {
+	if wStats.Code != http.StatusForbidden || !strings.Contains(wStats.Body.String(), `"FORBIDDEN"`) || !strings.Contains(wStats.Body.String(), "当前凭据无权访问统计接口") || !strings.Contains(wStats.Body.String(), `"retryable":false`) {
 		t.Fatalf("direct /api/stats with friend role got %d %s", wStats.Code, wStats.Body.String())
 	}
 
-	// 2. Direct Handler.ServeHTTP(/api/parse) rejects disallowed bilibili with 401 and explicit retryable:false, and allows douyin with 200.
+	// 2. Direct Handler.ServeHTTP(/api/parse) rejects disallowed bilibili with 403 FORBIDDEN and explicit retryable:false, and allows douyin with 200.
 	wDisallowed := httptest.NewRecorder()
 	h.ServeHTTP(wDisallowed, httptest.NewRequest(http.MethodGet, "/api/parse?schema_version=1.0&url="+url.QueryEscape("https://www.bilibili.com/video/BV1xx411c7mD"), nil).WithContext(ctx))
-	if wDisallowed.Code != http.StatusUnauthorized || !strings.Contains(wDisallowed.Body.String(), "当前凭据无权访问该平台") || !strings.Contains(wDisallowed.Body.String(), `"retryable":false`) {
+	if wDisallowed.Code != http.StatusForbidden || !strings.Contains(wDisallowed.Body.String(), `"FORBIDDEN"`) || !strings.Contains(wDisallowed.Body.String(), "当前凭据无权访问该平台") || !strings.Contains(wDisallowed.Body.String(), `"retryable":false`) {
 		t.Fatalf("direct /api/parse disallowed bilibili got %d %s", wDisallowed.Code, wDisallowed.Body.String())
 	}
 
 	wYT := httptest.NewRecorder()
 	h.ServeHTTP(wYT, httptest.NewRequest(http.MethodGet, "/api/youtube/context?schema_version=1.0", nil).WithContext(ctx))
-	if wYT.Code != http.StatusUnauthorized || !strings.Contains(wYT.Body.String(), "当前凭据无权访问该平台") || !strings.Contains(wYT.Body.String(), `"retryable":false`) {
+	if wYT.Code != http.StatusForbidden || !strings.Contains(wYT.Body.String(), `"FORBIDDEN"`) || !strings.Contains(wYT.Body.String(), "当前凭据无权访问该平台") || !strings.Contains(wYT.Body.String(), `"retryable":false`) {
 		t.Fatalf("direct /api/youtube/context disallowed got %d %s", wYT.Code, wYT.Body.String())
 	}
 

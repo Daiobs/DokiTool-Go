@@ -1136,8 +1136,8 @@ self.addEventListener("message", (event) => {
       res.end(
         JSON.stringify({
           schema_version: "1.0",
-          code: "INVALID_INPUT",
-          error: { code: "INVALID_INPUT", message: "未授权" },
+          code: "UNAUTHORIZED",
+          error: { code: "UNAUTHORIZED", message: "未授权", retryable: false },
         }),
       );
       return;

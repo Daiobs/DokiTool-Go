@@ -39,7 +39,7 @@ snap.example.com {
     # /helper/*, /downloads/*, /monitor, SEO files), while preserving immutable caching for /assets/*.
     @non_hashed_static {
         not path_regexp ^/assets/[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8}\.(js|css|png|webp|svg|ico|woff2|ttf)(?:\.(?:br|gz))?$
-        not path /api/* /internal/*
+        not path /api/* /internal/* /healthz
     }
     request_header @non_hashed_static -If-None-Match
     request_header @non_hashed_static -If-Modified-Since
@@ -49,6 +49,12 @@ snap.example.com {
     header @no_store_static -ETag
     header @no_store_static -Last-Modified
 
+    # Exact-path lightweight liveness probe (subject to snap-access.caddy above;
+    # does not forward X-DokiTool-Edge-Key and rejects subpaths via static 404).
+    handle /healthz {
+        header >Cache-Control "no-store"
+        reverse_proxy 127.0.0.1:9080
+    }
     handle @api {
         # Defer Cache-Control so reverse_proxy never duplicates Go's no-store header
         # alongside any outer ingress/access snippet header across proxied API
@@ -70,7 +76,7 @@ snap.example.com {
     handle /api/* {
         header Content-Type "application/json; charset=utf-8"
         header Cache-Control "no-store"
-        respond `{"schema_version":"1.0","code":"INVALID_INPUT","error":{"code":"INVALID_INPUT","message":"接口不存在"}}` 404
+        respond `{"schema_version":"1.0","code":"NOT_FOUND","error":{"code":"NOT_FOUND","message":"接口不存在"}}` 404
     }
     handle @source {
         respond 404
