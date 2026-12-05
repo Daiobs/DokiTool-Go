@@ -89,6 +89,7 @@ type roundTrip func(*http.Request, []netip.Addr, Policy) (*http.Response, error)
 const (
 	maxPooledTransports        = 64
 	maxProxyPooledTransports   = 16
+	maxProxyConnsPerHost       = 16
 	maxPolicyHeaderBytes       = 64 << 10
 	defaultDNSCacheTTL         = netguard.DefaultDNSCacheTTL
 	maxDNSCacheEntries         = netguard.DefaultDNSCacheMaxEntries

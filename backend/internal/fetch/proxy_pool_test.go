@@ -550,3 +550,147 @@ func TestProxyURLDigestNeverLeaksPlaintext(t *testing.T) {
 		}
 	}
 }
+
+// TestProxyPoolConcurrentHTTP2CancelDoesNotDisruptSibling empirically verifies
+// C-R3 for both standardProxyRoundTrip and browserProxyRoundTrip: when two
+// concurrent HTTP/2 requests multiplex over the same pooled proxy client and
+// tunnel, canceling Request 1 cancels only its own stream (returning
+// context.Canceled and prompting server stream cancel) without tearing down the
+// pooled entry or disrupting sibling Request 2.
+func TestProxyPoolConcurrentHTTP2CancelDoesNotDisruptSibling(t *testing.T) {
+	for _, mode := range []struct {
+		name    string
+		browser bool
+	}{
+		{"standard_proxy_h2", false},
+		{"browser_proxy_h2_chrome150", true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			slowEntered := make(chan struct{})
+			slowServerCanceled := make(chan struct{})
+			siblingEntered := make(chan struct{})
+			releaseSibling := make(chan struct{})
+			var h2Seen atomic.Int32
+
+			target, roots, targetAccepts := newProxyBenchTargetServer(t, []string{"www.tiktok.com"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.ProtoMajor == 2 {
+					h2Seen.Add(1)
+				}
+				switch r.URL.Path {
+				case "/warm":
+					_, _ = io.WriteString(w, "warm")
+				case "/slow":
+					close(slowEntered)
+					<-r.Context().Done()
+					close(slowServerCanceled)
+				case "/sibling":
+					close(siblingEntered)
+					<-releaseSibling
+					_, _ = io.WriteString(w, "sibling-ok")
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			proxyAddr, connects := newLocalConnectProxy(t, target.Listener.Addr().String())
+			prov, err := NewEnvPlatformProxyProvider("http://user:pass@" + proxyAddr)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var client *Client
+			if mode.browser {
+				client = NewTikTokPagesWithProfile(ProfileChrome150).WithProxyProvider(prov)
+			} else {
+				client = New().WithProxyProvider(prov)
+			}
+			client.tlsRootCAs = roots
+			defer client.CloseIdleConnections()
+
+			policy := Policy{
+				Platform:        "tiktok",
+				Purpose:         "tiktok-page",
+				AllowedURL:      AllowHosts("www.tiktok.com"),
+				Timeout:         5 * time.Second,
+				MaxBytes:        64 << 10,
+				FollowRedirects: false,
+			}
+
+			// Warm up 1 HTTP/2 CONNECT tunnel before concurrent multiplexing.
+			if resp, err := client.Do(context.Background(), Request{
+				Method: http.MethodGet,
+				URL:    "https://www.tiktok.com/warm",
+				Policy: policy,
+			}); err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("warm request failed: status=%d err=%v", resp.StatusCode, err)
+			}
+			if connects.Load() != 1 || targetAccepts.Load() != 1 {
+				t.Fatalf("expected 1 warm CONNECT & 1 TLS accept, got connects=%d accepts=%d", connects.Load(), targetAccepts.Load())
+			}
+
+			// Launch Request 1 (/slow) and Request 2 (/sibling) concurrently over the SAME pooled H2 tunnel.
+			ctx1, cancel1 := context.WithCancel(context.Background())
+			err1Ch := make(chan error, 1)
+			go func() {
+				_, err := client.Do(ctx1, Request{
+					Method: http.MethodGet,
+					URL:    "https://www.tiktok.com/slow",
+					Policy: policy,
+				})
+				err1Ch <- err
+			}()
+			<-slowEntered
+
+			type res2 struct {
+				resp Response
+				err  error
+			}
+			res2Ch := make(chan res2, 1)
+			go func() {
+				resp, err := client.Do(context.Background(), Request{
+					Method: http.MethodGet,
+					URL:    "https://www.tiktok.com/sibling",
+					Policy: policy,
+				})
+				res2Ch <- res2{resp: resp, err: err}
+			}()
+			<-siblingEntered
+
+			// Cancel Request 1 while Request 2 is active on the same pooled client.
+			cancel1()
+			if err1 := <-err1Ch; !errors.Is(err1, context.Canceled) {
+				t.Fatalf("canceled Request 1 returned %v, want context.Canceled", err1)
+			}
+
+			// Verify server observes Request 1 HTTP/2 RST_STREAM promptly (zero wedged goroutine/stream).
+			select {
+			case <-slowServerCanceled:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for canceled HTTP/2 stream to terminate on server")
+			}
+
+			// Release sibling Request 2 -> MUST succeed over the SAME shared HTTP/2 tunnel.
+			close(releaseSibling)
+			r2 := <-res2Ch
+			if r2.err != nil || r2.resp.StatusCode != http.StatusOK || string(r2.resp.Body) != "sibling-ok" {
+				t.Fatalf("sibling Request 2 disrupted by Request 1 cancel: status=%d body=%q err=%v",
+					r2.resp.StatusCode, string(r2.resp.Body), r2.err)
+			}
+			if connects.Load() != 1 || targetAccepts.Load() != 1 {
+				t.Fatalf("expected shared HTTP/2 tunnel without reconnect, got connects=%d accepts=%d",
+					connects.Load(), targetAccepts.Load())
+			}
+			if h2Seen.Load() < 3 {
+				t.Fatalf("expected all 3 requests over HTTP/2, got h2Seen=%d", h2Seen.Load())
+			}
+			if mode.browser {
+				if st := client.BrowserProxyPoolStats(); st.Entries != 1 {
+					t.Fatalf("expected pooled browser proxy entry retained while sibling active, got entries=%d", st.Entries)
+				}
+			} else {
+				if st := client.StandardProxyPoolStats(); st.Entries != 1 {
+					t.Fatalf("expected pooled standard proxy entry retained, got entries=%d", st.Entries)
+				}
+			}
+		})
+	}
+}

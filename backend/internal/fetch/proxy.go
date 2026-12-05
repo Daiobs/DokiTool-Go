@@ -322,6 +322,7 @@ func (c *Client) pooledProxyTransport(proxyURL *url.URL, maxHeaderBytes int64, s
 		ForceAttemptHTTP2:      true,
 		MaxIdleConns:           4,
 		MaxIdleConnsPerHost:    4,
+		MaxConnsPerHost:        maxProxyConnsPerHost,
 		IdleConnTimeout:        proxyPooledIdleConnTimeout,
 		TLSHandshakeTimeout:    10 * time.Second,
 		ResponseHeaderTimeout:  45 * time.Second,

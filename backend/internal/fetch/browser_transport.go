@@ -1158,6 +1158,7 @@ func (c *Client) pooledBrowserProxyEntry(
 			IdleConnTimeout:        &idleTimeout,
 			MaxIdleConns:           4,
 			MaxIdleConnsPerHost:    4,
+			MaxConnsPerHost:        maxProxyConnsPerHost,
 			MaxResponseHeaderBytes: maxHeaderBytes,
 			ResponseHeaderTimeout:  45 * time.Second,
 		}),
