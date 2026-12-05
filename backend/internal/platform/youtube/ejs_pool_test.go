@@ -538,6 +538,228 @@ func TestEJSPoolIsolationCloseAndErrorDrain(t *testing.T) {
 	})
 }
 
+func TestEJSPoolStatefulScriptSemanticBoundaryVsOneshot(t *testing.T) {
+	denoBin := resolveTestDenoBinary(t)
+	ejsDir := filepath.Join("testdata", "ejs")
+
+	oneshotSB, err := NewEJSSandbox(SandboxConfig{
+		DenoBinary: denoBin,
+		EJSDir:     ejsDir,
+		Mode:       EJSModeOneshot,
+	})
+	if err != nil {
+		t.Fatalf("oneshot NewEJSSandbox: %v", err)
+	}
+	defer oneshotSB.Close()
+
+	poolSB, err := NewEJSSandbox(SandboxConfig{
+		DenoBinary:     denoBin,
+		EJSDir:         ejsDir,
+		MaxConcurrency: 2,
+		Mode:           EJSModePool,
+	})
+	if err != nil {
+		t.Fatalf("pool NewEJSSandbox: %v", err)
+	}
+	defer poolSB.Close()
+	poolSB.workerPool.maxRequests = 3
+
+	// Explicit stateful preprocessed solver: mutates both module closure and
+	// globalThis on every invocation without throwing. This directly characterizes
+	// the semantic boundary between pool reuse and fresh-isolate oneshot execution.
+	statefulPlayerA := `
+let _closureCalls = 0;
+globalThis.__dokiStatefulCalls = (globalThis.__dokiStatefulCalls || 0);
+_result.n = (ch) => {
+  _closureCalls += 1;
+  globalThis.__dokiStatefulCalls += 1;
+  return ch + ":A:c=" + _closureCalls + ":g=" + globalThis.__dokiStatefulCalls;
+};
+`
+	statefulPlayerB := `
+let _closureCalls = 0;
+globalThis.__dokiStatefulCalls = (globalThis.__dokiStatefulCalls || 0);
+_result.n = (ch) => {
+  _closureCalls += 1;
+  globalThis.__dokiStatefulCalls += 1;
+  return ch + ":B:c=" + _closureCalls + ":g=" + globalThis.__dokiStatefulCalls;
+};
+`
+
+	// 1. Oneshot resets V8 isolate every call (always c=1, g=1).
+	for i := 0; i < 3; i++ {
+		got, _, err := oneshotSB.SolveWithKey(context.Background(), "stateful-a", statefulPlayerA, []string{"k"}, nil)
+		if err != nil {
+			t.Fatalf("oneshot call %d: %v", i, err)
+		}
+		if got["k"] != "k:A:c=1:g=1" {
+			t.Fatalf("oneshot call %d = %q, want k:A:c=1:g=1", i, got["k"])
+		}
+	}
+
+	// 2. Pool reuses the same compiled closure/globalThis for the same player key
+	// until maxRequests (3) triggers automatic rotation to a fresh isolate.
+	wantPoolSeq := []string{"k:A:c=1:g=1", "k:A:c=2:g=2", "k:A:c=3:g=3", "k:A:c=1:g=1"}
+	for i, want := range wantPoolSeq {
+		got, _, err := poolSB.SolveWithKey(context.Background(), "stateful-a", statefulPlayerA, []string{"k"}, nil)
+		if err != nil {
+			t.Fatalf("pool call %d: %v", i, err)
+		}
+		if got["k"] != want {
+			t.Fatalf("pool call %d = %q, want %q", i, got["k"], want)
+		}
+	}
+
+	// 3. Different player key MUST get a distinct isolate (maxCompiles=1) so
+	// globalThis.__dokiStatefulCalls never leaks across player versions.
+	gotB, _, err := poolSB.SolveWithKey(context.Background(), "stateful-b", statefulPlayerB, []string{"k"}, nil)
+	if err != nil {
+		t.Fatalf("pool player B: %v", err)
+	}
+	if gotB["k"] != "k:B:c=1:g=1" {
+		t.Fatalf("cross-version globalThis leaked into player B: got %q, want k:B:c=1:g=1", gotB["k"])
+	}
+}
+
+func TestEJSPoolEmptyChallengeResultRetiresWorker(t *testing.T) {
+	denoBin := resolveTestDenoBinary(t)
+	ejsDir := filepath.Join("testdata", "ejs")
+
+	poolSB, err := NewEJSSandbox(SandboxConfig{
+		DenoBinary:     denoBin,
+		EJSDir:         ejsDir,
+		MaxConcurrency: 2,
+		Mode:           EJSModePool,
+	})
+	if err != nil {
+		t.Fatalf("pool NewEJSSandbox: %v", err)
+	}
+	defer poolSB.Close()
+
+	// Returns empty string without throwing; pool must treat empty challenge
+	// output as unhealthy and immediately retire the worker fail-closed.
+	emptySolver := `_result.n = (ch) => (ch === "bad" ? "   " : "ok_" + ch);`
+	if _, _, err := poolSB.SolveWithKey(context.Background(), "empty-key", emptySolver, []string{"bad"}, nil); err == nil {
+		t.Fatalf("expected error on empty challenge result")
+	}
+	if got := poolSB.workerPool.idleCount(); got != 0 {
+		t.Fatalf("expected degraded worker returning empty challenge output to be retired, got idleCount=%d", got)
+	}
+
+	// Next valid call spawns a fresh worker and succeeds.
+	got, _, err := poolSB.SolveWithKey(context.Background(), "empty-key", emptySolver, []string{"good"}, nil)
+	if err != nil {
+		t.Fatalf("valid solve after empty-result retirement failed: %v", err)
+	}
+	if got["good"] != "ok_good" {
+		t.Fatalf("got %q, want ok_good", got["good"])
+	}
+}
+
+func TestEJSPoolFiveLifecycleScenariosMatrix(t *testing.T) {
+	denoBin := resolveTestDenoBinary(t)
+	ejsDir := filepath.Join("testdata", "ejs")
+
+	poolSB, err := NewEJSSandbox(SandboxConfig{
+		DenoBinary:     denoBin,
+		EJSDir:         ejsDir,
+		MaxConcurrency: 2,
+		Timeout:        5 * time.Second,
+		Mode:           EJSModePool,
+	})
+	if err != nil {
+		t.Fatalf("pool NewEJSSandbox: %v", err)
+	}
+	defer poolSB.Close()
+	poolSB.workerPool.burstIdleTTL = 100 * time.Millisecond
+
+	playerV1 := `_result.n = (ch) => "v1_" + ch;`
+	playerV2 := `_result.n = (ch) => "v2_" + ch;`
+	flakyActive := `_result.n = (ch) => { if (ch === "boom") throw new Error("boom"); return "ok_" + ch; };`
+
+	// Scenario 1: First request after startup (lazy cold spawn; 0 idle before call).
+	if got := poolSB.workerPool.idleCount(); got != 0 {
+		t.Fatalf("expected 0 idle workers before first request, got %d", got)
+	}
+	res1, _, err := poolSB.SolveWithKey(context.Background(), "p-v1", playerV1, []string{"a"}, nil)
+	if err != nil || res1["a"] != "v1_a" {
+		t.Fatalf("scenario 1 cold start failed: res=%v err=%v", res1, err)
+	}
+	poolSB.workerPool.mu.Lock()
+	if len(poolSB.workerPool.idle) != 1 {
+		poolSB.workerPool.mu.Unlock()
+		t.Fatalf("scenario 1 expected 1 warm idle worker")
+	}
+	pidV1 := poolSB.workerPool.idle[0].cmd.Process.Pid
+	poolSB.workerPool.mu.Unlock()
+
+	// Scenario 2: Warm repeat request reuses the exact same PID and compiled closure.
+	res2, _, err := poolSB.SolveWithKey(context.Background(), "p-v1", playerV1, []string{"b"}, nil)
+	if err != nil || res2["b"] != "v1_b" {
+		t.Fatalf("scenario 2 warm repeat failed: res=%v err=%v", res2, err)
+	}
+	poolSB.workerPool.mu.Lock()
+	if len(poolSB.workerPool.idle) != 1 || poolSB.workerPool.idle[0].cmd.Process.Pid != pidV1 {
+		poolSB.workerPool.mu.Unlock()
+		t.Fatalf("scenario 2 expected same worker PID %d to be reused", pidV1)
+	}
+	poolSB.workerPool.mu.Unlock()
+
+	// Scenario 3: Player version switch spawns a distinct isolate for p-v2.
+	res3, _, err := poolSB.SolveWithKey(context.Background(), "p-v2", playerV2, []string{"c"}, nil)
+	if err != nil || res3["c"] != "v2_c" {
+		t.Fatalf("scenario 3 version switch failed: res=%v err=%v", res3, err)
+	}
+	if got := poolSB.workerPool.idleCount(); got != 2 {
+		t.Fatalf("scenario 3 expected 2 idle workers (v1 + v2) during transition, got %d", got)
+	}
+
+	// Scenario 5 (tested while 2 workers exist): Long idle reaps burst worker and keeps warmIdle=1 (p-v2).
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if poolSB.workerPool.idleCount() == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := poolSB.workerPool.idleCount(); got != 1 {
+		t.Fatalf("scenario 5 expected burst idle reap down to warmIdle=1, got %d", got)
+	}
+	poolSB.workerPool.mu.Lock()
+	retainedHasV2 := len(poolSB.workerPool.idle) == 1 && poolSB.workerPool.idle[0].hasKey("p-v2")
+	pidV2 := poolSB.workerPool.idle[0].cmd.Process.Pid
+	poolSB.workerPool.mu.Unlock()
+	if !retainedHasV2 {
+		t.Fatalf("scenario 5 expected MRU worker (p-v2) to be retained after burst reap")
+	}
+
+	// Scenario 4a: Idle worker unexpected crash -> automatic transparent 1x rebuild on next solve.
+	if proc, err := os.FindProcess(pidV2); err == nil {
+		_ = proc.Kill()
+	}
+	time.Sleep(60 * time.Millisecond)
+	res4a, _, err := poolSB.SolveWithKey(context.Background(), "p-v2", playerV2, []string{"d"}, nil)
+	if err != nil || res4a["d"] != "v2_d" {
+		t.Fatalf("scenario 4a idle crash recovery failed: res=%v err=%v", res4a, err)
+	}
+	poolSB.workerPool.mu.Lock()
+	rebuiltPID := poolSB.workerPool.idle[0].cmd.Process.Pid
+	poolSB.workerPool.mu.Unlock()
+	if rebuiltPID == pidV2 {
+		t.Fatalf("scenario 4a expected rebuilt worker with fresh PID != %d", pidV2)
+	}
+
+	// Scenario 4b: Active JS error retires worker fail-closed (returns error without
+	// silent retry), and subsequent valid request rebuilds cleanly.
+	if _, _, err := poolSB.SolveWithKey(context.Background(), "p-flaky", flakyActive, []string{"boom"}, nil); err == nil {
+		t.Fatalf("scenario 4b expected active JS throw to return error")
+	}
+	res4b, _, err := poolSB.SolveWithKey(context.Background(), "p-flaky", flakyActive, []string{"ok"}, nil)
+	if err != nil || res4b["ok"] != "ok_ok" {
+		t.Fatalf("scenario 4b recovery after active error failed: res=%v err=%v", res4b, err)
+	}
+}
+
 func BenchmarkEJSSolveOneshotVsPool(b *testing.B) {
 	denoBin := strings.TrimSpace(os.Getenv("DOKITOOL_DENO_BINARY"))
 	if denoBin == "" {

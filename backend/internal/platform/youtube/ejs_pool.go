@@ -23,6 +23,18 @@ const (
 	// EJSModePool runs Solve() through a bounded pool of zero-permission
 	// persistent Deno workers with exclusive per-request checkout, while keeping
 	// low-frequency PreprocessPlayer / PreprocessAndProbePlayer strictly in oneshot.
+	//
+	// Execution-model boundary vs EJSModeOneshot:
+	//   - Each worker compiles at most one player key (maxCompiles=1, cacheN=1),
+	//     eliminating cross-version / cross-variant globalThis contamination.
+	//   - Within the same player key, a worker reuses its compiled closure and V8
+	//     globalThis across up to maxRequests (500) solves rather than creating a
+	//     fresh V8 isolate per call. This relies on same-player n/sig transforms
+	//     being pure deterministic functions (the same invariant assumed by
+	//     ChallengeLRU and browser player reuse). Any JS exception, empty/missing
+	//     challenge output, protocol violation, or timeout immediately retires the
+	//     worker fail-closed; operators can switch back to full per-call isolate
+	//     isolation without code changes via DOKITOOL_EJS_MODE=oneshot.
 	EJSModePool = "pool"
 	// EJSModeOneshot forces every Solve() call to spawn an ephemeral Deno process.
 	EJSModeOneshot = "oneshot"
@@ -676,13 +688,21 @@ func (p *ejsWorkerPool) solve(ctx context.Context, key, preprocessedPlayerJS str
 			}
 			return nil, err
 		}
-		// Any per-item JS error inside responses also retires the worker fail-closed
-		// so a poisoned/partially mutated player state is never reused.
-		healthy := true
-		for _, r := range resp.Responses {
+		// Any response count mismatch, per-item JS error, or empty/missing
+		// challenge output retires the worker fail-closed so a poisoned or
+		// silently degraded player state is never returned to the idle pool.
+		healthy := len(resp.Responses) == len(reqs)
+		for i := 0; healthy && i < len(reqs); i++ {
+			r := resp.Responses[i]
 			if r.Type != "result" {
 				healthy = false
 				break
+			}
+			for _, ch := range reqs[i].Challenges {
+				if strings.TrimSpace(r.Data[ch]) == "" {
+					healthy = false
+					break
+				}
 			}
 		}
 		p.checkin(w, healthy)
