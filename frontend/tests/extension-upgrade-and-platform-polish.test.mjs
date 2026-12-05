@@ -6,6 +6,11 @@ import { fileURLToPath } from "node:url";
 import { createSSRApp, h } from "vue";
 import { renderToString } from "@vue/server-renderer";
 import { shouldAutoUpgradeDefaultVariant } from "../src/core/media/variantDefaultUpgrade.ts";
+import {
+  buildCanonicalVariantDescriptor,
+  resolveVariantResolution,
+  sortVariantsCanonical,
+} from "../src/core/media/variantSort.ts";
 import { LATEST_EXTENSION_VERSION } from "../src/core/extensionRelease.ts";
 import { probeAndOrderSources } from "../src/downloads/routeProbe.ts";
 import { createApiClient } from "../src/extension/bg/apiClient.ts";
@@ -35,20 +40,75 @@ const makeProgressiveVariant = (id, width, height, codec, bitrateBps, fps = 30) 
   downloadable: true,
 });
 
-test("shouldAutoUpgradeDefaultVariant upgrades same-tier codec (H.264 > HEVC > AV1) and higher bitrate while preserving untagged defaults", () => {
-  const hevc4k = makeProgressiveVariant("v-hevc", 3840, 2160, "hevc", 12_000_000);
-  const h2644k = makeProgressiveVariant("v-h264", 3840, 2160, "h264", 10_000_000);
-  const av14k = makeProgressiveVariant("v-av1", 3840, 2160, "av1", 15_000_000);
-  const h2644kHighBitrate = makeProgressiveVariant("v-h264-hi", 3840, 2160, "h264", 18_000_000);
+test("shouldAutoUpgradeDefaultVariant guards extreme aspect ratios, rotated/missing metadata, codec vs unequal bitrate, and downloadability", () => {
+  const hevc4k12m = makeProgressiveVariant("v-hevc-12m", 3840, 2160, "hevc", 12_000_000);
+  const h2644k12m = makeProgressiveVariant("v-h264-12m", 3840, 2160, "h264", 12_000_000);
+  const h2644k18m = makeProgressiveVariant("v-h264-18m", 3840, 2160, "h264", 18_000_000);
+  const h2644kLow2m = makeProgressiveVariant("v-h264-2m", 3840, 2160, "h264", 2_000_000);
+  const av14k15m = makeProgressiveVariant("v-av1-15m", 3840, 2160, "av1", 15_000_000);
+  const hevc4k15m = makeProgressiveVariant("v-hevc-15m", 3840, 2160, "hevc", 15_000_000);
   const untagged4k = makeProgressiveVariant("v-untagged", 3840, 2160, "", 0);
 
-  assert.equal(shouldAutoUpgradeDefaultVariant(hevc4k, h2644k), true);
-  assert.equal(shouldAutoUpgradeDefaultVariant(h2644k, hevc4k), false);
-  assert.equal(shouldAutoUpgradeDefaultVariant(av14k, hevc4k), true);
-  assert.equal(shouldAutoUpgradeDefaultVariant(h2644k, h2644kHighBitrate), true);
-  assert.equal(shouldAutoUpgradeDefaultVariant(h2644kHighBitrate, h2644k), false);
+  // Equal or higher bitrate more-compatible codec upgrades safely; never auto-downgrades compatibility or high-bitrate master.
+  assert.equal(shouldAutoUpgradeDefaultVariant(hevc4k12m, h2644k12m), true);
+  assert.equal(shouldAutoUpgradeDefaultVariant(hevc4k12m, h2644k18m), true);
+  assert.equal(shouldAutoUpgradeDefaultVariant(hevc4k12m, h2644kLow2m), false);
+  assert.equal(shouldAutoUpgradeDefaultVariant(av14k15m, hevc4k12m), false);
+  assert.equal(shouldAutoUpgradeDefaultVariant(av14k15m, hevc4k15m), true);
+  assert.equal(shouldAutoUpgradeDefaultVariant(h2644k12m, hevc4k12m), false);
+  assert.equal(shouldAutoUpgradeDefaultVariant(h2644k12m, av14k15m), false);
+  assert.equal(shouldAutoUpgradeDefaultVariant(h2644k12m, h2644k18m), true);
+  assert.equal(shouldAutoUpgradeDefaultVariant(h2644k18m, h2644k12m), false);
   // Untagged default must not be spuriously overridden when bitrate/codec are absent
-  assert.equal(shouldAutoUpgradeDefaultVariant(untagged4k, h2644k), false);
+  assert.equal(shouldAutoUpgradeDefaultVariant(untagged4k, h2644k18m), false);
+
+  // Unknown bitrate on both: still upgrades HEVC -> H.264 when file size does not shrink.
+  const hevcNoBr = makeProgressiveVariant("v-hevc-nobr", 1920, 1080, "hevc", 0);
+  const h264NoBr = makeProgressiveVariant("v-h264-nobr", 1920, 1080, "h264", 0);
+  assert.equal(shouldAutoUpgradeDefaultVariant(hevcNoBr, h264NoBr), true);
+  hevcNoBr.variant.delivery.sources[0].size_bytes = 50_000_000;
+  h264NoBr.variant.delivery.sources[0].size_bytes = 12_000_000;
+  assert.equal(shouldAutoUpgradeDefaultVariant(hevcNoBr, h264NoBr), false);
+
+  // Extreme aspect-ratio strips (2560x480 / 3840x480 / 480x2560) must never outrank 1080p!
+  const fhd = makeProgressiveVariant("v-1080p", 1920, 1080, "h264", 6_000_000);
+  const banner2560 = makeProgressiveVariant("v-2560x480", 2560, 480, "h264", 2_000_000);
+  const bannerRotated = makeProgressiveVariant("v-480x2560", 480, 2560, "h264", 2_000_000);
+  const strip3840 = makeProgressiveVariant("v-3840x720", 3840, 720, "h264", 3_000_000);
+  assert.ok(resolveVariantResolution(banner2560.variant).resolutionTier < 1080);
+  assert.ok(resolveVariantResolution(bannerRotated.variant).resolutionTier < 1080);
+  assert.ok(resolveVariantResolution(strip3840.variant).resolutionTier <= 1080);
+  assert.equal(shouldAutoUpgradeDefaultVariant(fhd, banner2560), false);
+  assert.equal(shouldAutoUpgradeDefaultVariant(fhd, bannerRotated), false);
+  const sortedExtreme = sortVariantsCanonical([banner2560, fhd], (o, i) =>
+    buildCanonicalVariantDescriptor({ variant: o.variant, downloadable: o.downloadable, originalIndex: i }),
+  );
+  assert.equal(sortedExtreme[0].variant.id, "v-1080p");
+
+  // Genuine rotated 2K (1440x2560) and ultrawide 4K (3840x1600) still classify as 2K / 4K and outrank 1080p.
+  const portrait2k = makeProgressiveVariant("v-2k-portrait", 1440, 2560, "hevc", 8_000_000);
+  const ultrawide4k = makeProgressiveVariant("v-4k-ultrawide", 3840, 1600, "hevc", 14_000_000);
+  assert.equal(resolveVariantResolution(portrait2k.variant).resolutionTier, 1440);
+  assert.equal(resolveVariantResolution(ultrawide4k.variant).resolutionTier, 2160);
+  assert.equal(shouldAutoUpgradeDefaultVariant(fhd, portrait2k), true);
+  assert.equal(shouldAutoUpgradeDefaultVariant(fhd, ultrawide4k), true);
+
+  // Within same 4K tier, narrower letterboxed 3840x1600 H.264 must not replace full 3840x2160 HEVC.
+  const ultrawide4kH264 = makeProgressiveVariant("v-4k-uw-h264", 3840, 1600, "h264", 18_000_000);
+  assert.equal(shouldAutoUpgradeDefaultVariant(hevc4k12m, ultrawide4kH264), false);
+
+  // Silent or lower-pixel original_endpoint and undownloadable variants must never auto-replace audible default.
+  const silentOrig = makeProgressiveVariant("v-orig-silent", 3840, 2160, "h264", 20_000_000);
+  silentOrig.variant.provenance = "original_endpoint";
+  silentOrig.variant.metadata.has_audio = false;
+  assert.equal(shouldAutoUpgradeDefaultVariant(fhd, silentOrig), false);
+
+  const lowerOrig = makeProgressiveVariant("v-orig-720p", 1280, 720, "h264", 10_000_000);
+  lowerOrig.variant.provenance = "original_endpoint";
+  assert.equal(shouldAutoUpgradeDefaultVariant(fhd, lowerOrig), false);
+
+  const undownloadable4k = { ...h2644k18m, downloadable: false };
+  assert.equal(shouldAutoUpgradeDefaultVariant(fhd, undownloadable4k), false);
 });
 
 test("routeProbe captures completeProbe only on HTTP 200 complete responses (never on HTTP 206 partial responses)", async () => {

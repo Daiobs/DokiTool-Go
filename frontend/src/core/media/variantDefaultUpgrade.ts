@@ -116,13 +116,6 @@ export function shouldAutoUpgradeDefaultVariant(
       return true;
     }
   }
-  if (
-    bestOption.variant.provenance === "original_endpoint" &&
-    defaultOption.variant.provenance !== "original_endpoint"
-  ) {
-    return true;
-  }
-
   const bestMeta =
     bestOption.variant.state !== "deferred"
       ? bestOption.variant.metadata
@@ -138,6 +131,22 @@ export function shouldAutoUpgradeDefaultVariant(
 
   const defaultRes = resolveVariantResolution(defaultOption.variant);
   const bestRes = resolveVariantResolution(bestOption.variant);
+
+  if (
+    bestOption.variant.provenance === "original_endpoint" &&
+    defaultOption.variant.provenance !== "original_endpoint"
+  ) {
+    if (
+      bestRes.pixelArea > 0 &&
+      defaultRes.pixelArea > 0 &&
+      (bestRes.resolutionTier < defaultRes.resolutionTier ||
+        bestRes.pixelArea < defaultRes.pixelArea)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
   if (defaultRes.resolutionTier <= 0) {
     return false;
   }
@@ -153,11 +162,13 @@ export function shouldAutoUpgradeDefaultVariant(
   if (bestRes.fps < defaultRes.fps) {
     return false;
   }
-  const bestCodecRank = videoCodecCompatibilityRank(bestMeta?.video_codec);
-  const defaultCodecRank = videoCodecCompatibilityRank(defaultMeta?.video_codec);
-  if (bestCodecRank > 0 && defaultCodecRank > 0) {
-    if (bestCodecRank > defaultCodecRank) return true;
-    if (bestCodecRank < defaultCodecRank) return false;
+  if (bestRes.shortEdge > 0 && defaultRes.shortEdge > 0) {
+    if (bestRes.shortEdge < defaultRes.shortEdge) return false;
+    if (bestRes.shortEdge > defaultRes.shortEdge) return true;
+  }
+  if (bestRes.pixelArea > 0 && defaultRes.pixelArea > 0) {
+    if (bestRes.pixelArea < defaultRes.pixelArea) return false;
+    if (bestRes.pixelArea > defaultRes.pixelArea) return true;
   }
   const bestBitrate = Number(
     bestMeta?.video_bitrate_bps ?? bestMeta?.bitrate_bps ?? 0,
@@ -165,11 +176,31 @@ export function shouldAutoUpgradeDefaultVariant(
   const defaultBitrate = Number(
     defaultMeta?.video_bitrate_bps ?? defaultMeta?.bitrate_bps ?? 0,
   );
-  return (
+  const bothBitratesKnown =
     Number.isFinite(bestBitrate) &&
     Number.isFinite(defaultBitrate) &&
     bestBitrate > 0 &&
-    defaultBitrate > 0 &&
-    bestBitrate > defaultBitrate
-  );
+    defaultBitrate > 0;
+  const variantSizeBytes = (v: Variant): number => {
+    if (v.state === "deferred" || v.delivery.kind !== "file") return 0;
+    const raw = Number(v.delivery.sources[0]?.size_bytes ?? 0);
+    return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  };
+  const bestSize = variantSizeBytes(bestOption.variant);
+  const defaultSize = variantSizeBytes(defaultOption.variant);
+  const bestCodecRank = videoCodecCompatibilityRank(bestMeta?.video_codec);
+  const defaultCodecRank = videoCodecCompatibilityRank(defaultMeta?.video_codec);
+  if (bestCodecRank > 0 && defaultCodecRank > 0) {
+    if (bestCodecRank > defaultCodecRank) {
+      // Never trade a substantially higher-bitrate HEVC/AV1 master for a
+      // lower-bitrate compatibility stream (e.g. HEVC 8Mbps -> H.264 1.5Mbps).
+      if (bothBitratesKnown && bestBitrate < defaultBitrate) return false;
+      if (!bothBitratesKnown && bestSize > 0 && defaultSize > 0 && bestSize < defaultSize) {
+        return false;
+      }
+      return true;
+    }
+    if (bestCodecRank < defaultCodecRank) return false;
+  }
+  return bothBitratesKnown && bestBitrate > defaultBitrate;
 }

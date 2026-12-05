@@ -119,6 +119,22 @@ func (p *Probe) Originals(parent context.Context, rawURL string) ([]unified.Obje
 	return results, parent.Err()
 }
 
+// IsHighResOriginalDimensions reports whether (w, h) represents a genuine >1080p
+// high-resolution video (standard/rotated 2K & 4K, 1:1 1440p/4K, 21:9/2.40:1/32:9
+// ultrawide with >=1080p short edge), while rejecting sub-1080p extreme aspect
+// ratios (e.g. 2560x480 or 3840x720) and missing/oversized dimensions.
+func IsHighResOriginalDimensions(w, h int64) bool {
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	shortEdge := min(w, h)
+	longEdge := max(w, h)
+	if longEdge > 16384 {
+		return false
+	}
+	return shortEdge >= 1440 || (longEdge >= 2560 && shortEdge >= 1080)
+}
+
 func confirmedSub4KOriginal(value unified.Object, rawURL string) bool {
 	if value == nil || unified.Str(value["url"]) == "" || unified.Str(value["url"]) == rawURL {
 		return false
@@ -132,12 +148,13 @@ func confirmedSub4KOriginal(value unified.Object, rawURL string) bool {
 	}
 	w, wOK := unified.PHPInt(meta["width"])
 	h, hOK := unified.PHPInt(meta["height"])
-	if !wOK || !hOK || w <= 0 || h <= 0 {
+	if !wOK || !hOK || w <= 0 || h <= 0 || max(w, h) > 16384 {
 		return false
 	}
-	// Strictly <=1080p originals short-circuit after attempt 1; >1080p originals
-	// (2K 2560x1440, ultrawide 4K 3840x1600, 1:1 4K 2160x2160, standard 4K) keep probing.
-	return min(w, h) < 1440 && max(w, h) < 2560
+	// Strictly <=1080p originals (including sub-1080p extreme aspect-ratio strips
+	// such as 2560x480) short-circuit after attempt 1; genuine >1080p originals
+	// keep the 2-dispatch budget.
+	return !IsHighResOriginalDimensions(w, h)
 }
 
 func (r *reader) inspect(rawURL string, parent context.Context) (unified.Object, error) {

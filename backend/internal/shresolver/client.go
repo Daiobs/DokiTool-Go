@@ -1703,6 +1703,10 @@ func (c *Client) request(ctx context.Context, body []byte, headers http.Header, 
 	return out, resp.StatusCode, nil
 }
 
+func isHighResOriginalDimensions(w, h int64) bool {
+	return probe.IsHighResOriginalDimensions(w, h)
+}
+
 func validProbeMetadata(m unified.Object) bool {
 	// Accept exactly the eight measured facts. Prevent response-supplied
 	// private identity or default/availability fields reaching the formatter.
@@ -1726,7 +1730,8 @@ func validProbeMetadata(m unified.Object) bool {
 		return v
 	}
 	w, h, size, rate, duration := number("width"), number("height"), number("size"), number("bit_rate"), number("duration")
-	return (min(w, h) >= 1440 || max(w, h) >= 2560) && min(w, h) > 0 && max(w, h) <= 16384 && w == math.Trunc(w) && h == math.Trunc(h) &&
+	return w > 0 && h > 0 && max(w, h) <= 16384 && w == math.Trunc(w) && h == math.Trunc(h) &&
+		probe.IsHighResOriginalDimensions(int64(w), int64(h)) &&
 		size > 0 && size <= 1<<32 && size == math.Trunc(size) && rate > 0 && rate == math.Trunc(rate) && duration >= 0.01 && duration <= 86400 &&
 		rate*duration <= 8*size+rate*0.0005+duration // MP4 duration and bitrate are rounded.
 }
