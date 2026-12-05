@@ -110,6 +110,7 @@
 | `DOKITOOL_EJS_DIR` | 指定存放受摘要校验的 YouTube 签名解算脚本文件的目录路径 | 否 |
 | `DOKITOOL_EJS_CONCURRENCY` | 指定 Deno 签名解算沙箱允许的最大并发子进程数 | 否 |
 | `DOKITOOL_EJS_TIMEOUT` | 指定单次 Deno 签名解算子进程执行的超时时长 | 否 |
+| `DOKITOOL_EJS_MODE` | 控制 YouTube 签名解算（`Solve`）执行模式：`pool`（默认，有界常驻零权限 Deno 工作池，单请求独占借出、常驻 1 个热 Worker、突发空闲自动回收、按编译次数与请求数自动轮换、超时 `SIGKILL` 进程组隔离；播放器 AST 预处理始终保持独立 `oneshot`）或 `oneshot`（每次解算启动一次性临时 Deno 子进程，可用于即时零代码回退） | 否 |
 | `PATH` | 系统可执行文件搜索路径，用于定位提取器或启动自检所需的运行时（注入子进程前会自动剥离相对路径与全局可写目录） | 否 |
 | `SYSTEMROOT` | Windows 环境下向净化后的提取器子进程透传的系统根目录路径 | 否 |
 

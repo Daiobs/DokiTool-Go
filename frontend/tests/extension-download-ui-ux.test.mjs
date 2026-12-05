@@ -2905,3 +2905,208 @@ test("PR-B1 [G4 + Q5A]: Tier-2 refresh_url fallback in targetSpecBuilder/extensi
   }
 });
 
+test("YouTube extension parse waterfall: non-blocking oEmbed + Background visitorData survives Offscreen idle close", async () => {
+  const opfs = createMockOpfs();
+  const urlApi = createTrackedUrlApi();
+
+  let swDataCalls = 0;
+  let oembedCalls = 0;
+  let playerCalls = 0;
+  let lastPlayerVisitorHeader = "";
+  let releaseOembed = null;
+  let omitTitleInPlayer = false;
+
+  const mockFetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.url;
+
+    if (url.startsWith("https://snap.dokitool.com/api/youtube/context")) {
+      return new Response(
+        JSON.stringify({
+          schema_version: "1.0",
+          code: "OK",
+          data: {
+            player_id: "05692067",
+            signature_timestamp: 20788,
+            client: { name: "TVHTML5", version: "5.20260707" },
+            expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (url === "https://www.youtube.com/sw.js_data") {
+      swDataCalls++;
+      return new Response(
+        `)]}'\n[[null,null,[null,null,null,null,null,null,"CgtnVmlzaXRvckRhdGE%3D"]]]`,
+        { status: 200 },
+      );
+    }
+
+    if (url.startsWith("https://www.youtube.com/oembed")) {
+      oembedCalls++;
+      // Hold oEmbed behind an explicit gate on first parse to prove it never blocks player!
+      if (oembedCalls === 1) {
+        await new Promise((resolve) => {
+          releaseOembed = resolve;
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          title: "Fallback oEmbed Title",
+          author_name: "Fallback Author",
+          thumbnail_url: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (url.startsWith("https://www.youtube.com/youtubei/v1/player")) {
+      playerCalls++;
+      const hdrs = init?.headers || {};
+      lastPlayerVisitorHeader =
+        hdrs["X-Goog-Visitor-Id"] || hdrs["x-goog-visitor-id"] || "";
+      return new Response(
+        JSON.stringify({
+          playabilityStatus: { status: "OK" },
+          ...(omitTitleInPlayer
+            ? {}
+            : {
+                videoDetails: {
+                  title: "Direct TVHTML5 Title",
+                  author: "Direct Channel",
+                  lengthSeconds: "212",
+                },
+              }),
+          streamingData: {
+            formats: [
+              {
+                itag: 18,
+                url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=18",
+                mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+                width: 640,
+                height: 360,
+              },
+            ],
+            adaptiveFormats: [],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (url.startsWith("https://snap.dokitool.com/api/youtube/finalize")) {
+      const parsedBody = JSON.parse(String(init?.body || "{}"));
+      return new Response(
+        JSON.stringify({
+          schema_version: "1.0",
+          code: "OK",
+          data: {
+            platform: "youtube",
+            content_id: parsedBody.video_id || "dQw4w9WgXcQ",
+            source_url: `https://www.youtube.com/watch?v=${parsedBody.video_id || "dQw4w9WgXcQ"}`,
+            title: parsedBody.title || "Untitled",
+            items: [
+              {
+                id: "yt-1",
+                type: "video",
+                variants: [
+                  {
+                    id: "360p",
+                    label: "360p",
+                    metadata: { width: 640, height: 360, extension: "mp4", has_audio: true },
+                    delivery: {
+                      kind: "file",
+                      sources: [{ id: "s1", url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=18" }],
+                    },
+                  },
+                ],
+                default: { variant_id: "360p", source_id: "s1", url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=18" },
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  };
+
+  let offscreenCtrl = null;
+  let offscreenSpawns = 0;
+  const env = createMockMv3Environment({
+    async spawnOffscreenHook() {
+      if (!offscreenCtrl) {
+        offscreenSpawns++;
+        offscreenCtrl = offscreenMod.createOffscreenController({
+          chrome: env.chrome,
+          fetchImpl: mockFetch,
+          opfsStorage: opfs.storage,
+          webLocks: opfs.locks,
+          urlApi,
+        });
+      }
+    },
+  });
+  const bg = backgroundMod.createBackgroundController({
+    chrome: env.chrome,
+    storage: storage.createExtensionStorage(),
+    fetchImpl: mockFetch,
+  });
+  await bg.init();
+
+  try {
+    // 1) Cold parse: oEmbed is deliberately stalled behind releaseOembed, yet
+    //    PARSE_URL finishes immediately using TVHTML5's direct videoDetails.title!
+    const r1 = await env.chrome.runtime.sendMessage({
+      type: "PARSE_URL",
+      url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.data.media.title, "Direct TVHTML5 Title");
+    assert.equal(swDataCalls, 1);
+    assert.equal(oembedCalls, 1, "cold prefetch kicked off oEmbed in background");
+    assert.equal(playerCalls, 1);
+    assert.equal(lastPlayerVisitorHeader, "CgtnVmlzaXRvckRhdGE%3D");
+
+    // Release the held oEmbed promise cleanly before disposing offscreen.
+    releaseOembed?.();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // 2) Simulate 60s Offscreen idle closure wiping Offscreen memoryVisitorCache.
+    offscreenCtrl.dispose();
+    offscreenCtrl = null;
+    await env.chrome.offscreen.closeDocument();
+
+    // Second parse on a DIFFERENT video while Background context + visitorData are warm:
+    // MUST skip OFFSCREEN_YOUTUBE_PREFETCH (0 new sw.js_data, 0 new oembed!) and
+    // pass Background-cached visitorData straight to the newly spawned Offscreen player.
+    const r2 = await env.chrome.runtime.sendMessage({
+      type: "PARSE_URL",
+      url: "https://www.youtube.com/watch?v=9bZkp7q19f0",
+    });
+    assert.equal(r2.ok, true);
+    assert.equal(r2.data.media.title, "Direct TVHTML5 Title");
+    assert.equal(offscreenSpawns, 2, "offscreen was recreated after idle close");
+    assert.equal(swDataCalls, 1, "Background visitorData cache must prevent sw.js_data refetch");
+    assert.equal(oembedCalls, 1, "warm parse with TVHTML5 title must not call oEmbed");
+    assert.equal(lastPlayerVisitorHeader, "CgtnVmlzaXRvckRhdGE%3D");
+
+    // 3) When TVHTML5 omits videoDetails.title, requestPlayer still cleanly falls back to oEmbed.
+    omitTitleInPlayer = true;
+    const r3 = await env.chrome.runtime.sendMessage({
+      type: "PARSE_URL",
+      url: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+    });
+    assert.equal(r3.ok, true);
+    assert.equal(r3.data.media.title, "Fallback oEmbed Title");
+    assert.equal(oembedCalls, 2, "missing TVHTML5 title must trigger oEmbed fallback");
+    assert.equal(swDataCalls, 1, "still zero extra sw.js_data calls");
+  } finally {
+    releaseOembed?.();
+    offscreenCtrl?.dispose();
+    bg.dispose();
+  }
+});
+

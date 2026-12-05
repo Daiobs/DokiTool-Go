@@ -177,6 +177,9 @@ export function createYouTubeOffscreenRuntime(options = {}) {
   let disposed = false;
   const activeCancelStates = new Set();
   const activeOpfsTempNames = new Set();
+  const OEMBED_PREFETCH_TTL_MS = 60 * 1000;
+  const MAX_PENDING_OEMBED_ENTRIES = 8;
+  const pendingOembedMap = new Map();
   let muxRnCounter = 0;
 
   function resolveFetch() {
@@ -753,6 +756,84 @@ export function createYouTubeOffscreenRuntime(options = {}) {
     }
   }
 
+  function prunePendingOembed() {
+    const current = now();
+    for (const [k, entry] of pendingOembedMap.entries()) {
+      if (current >= entry.expiresAt) {
+        pendingOembedMap.delete(k);
+      }
+    }
+    while (pendingOembedMap.size > MAX_PENDING_OEMBED_ENTRIES) {
+      const oldestKey = pendingOembedMap.keys().next().value;
+      if (oldestKey === undefined) break;
+      pendingOembedMap.delete(oldestKey);
+    }
+  }
+
+  function startNonBlockingOembed(videoId, reqOptions = {}) {
+    if (!isValidYouTubeVideoId(videoId)) return null;
+    prunePendingOembed();
+    const key = videoId.trim();
+    const existing = pendingOembedMap.get(key);
+    if (existing && now() < existing.expiresAt) {
+      return existing;
+    }
+    const entry = {
+      settled: false,
+      value: null,
+      expiresAt: now() + OEMBED_PREFETCH_TTL_MS,
+      promise: null,
+    };
+    entry.promise = fetchYouTubeOembed(key, {
+      timeoutMs: reqOptions?.timeoutMs,
+    })
+      .then((val) => {
+        entry.settled = true;
+        entry.value = val;
+        return val;
+      })
+      .catch(() => {
+        entry.settled = true;
+        entry.value = null;
+        return null;
+      });
+    pendingOembedMap.set(key, entry);
+    return entry;
+  }
+
+  async function resolvePendingOrFetchOembed(videoId, reqOptions = {}) {
+    if (!isValidYouTubeVideoId(videoId)) return null;
+    prunePendingOembed();
+    const key = videoId.trim();
+    const existing = pendingOembedMap.get(key);
+    if (existing && now() < existing.expiresAt) {
+      if (existing.settled) {
+        return existing.value;
+      }
+      if (reqOptions?.signal) {
+        if (reqOptions.signal.aborted) {
+          throw makeUserCancelledError();
+        }
+        return await new Promise((resolve, reject) => {
+          const onAbort = () => reject(makeUserCancelledError());
+          reqOptions.signal.addEventListener("abort", onAbort, { once: true });
+          existing.promise.then(
+            (val) => {
+              reqOptions.signal.removeEventListener("abort", onAbort);
+              resolve(val);
+            },
+            () => {
+              reqOptions.signal.removeEventListener("abort", onAbort);
+              resolve(null);
+            },
+          );
+        });
+      }
+      return await existing.promise;
+    }
+    return await fetchYouTubeOembed(key, reqOptions);
+  }
+
   async function requestPrefetch(payload, reqOptions = {}) {
     if (!payload || typeof payload !== "object") {
       throw new Error("预取请求参数无效");
@@ -765,21 +846,26 @@ export function createYouTubeOffscreenRuntime(options = {}) {
     if (reqOptions?.signal?.aborted) {
       throw makeUserCancelledError();
     }
-    const [visitorSettled, oembedSettled] = await Promise.allSettled([
-      getVisitorData(reqOptions),
-      fetchYouTubeOembed(videoId, reqOptions),
-    ]);
+    // Kick off oEmbed concurrently as a non-blocking fallback prefetch so a slow
+    // oEmbed response never delays POST /youtubei/v1/player when TVHTML5 already
+    // supplies full videoDetails.title; requestPlayer reuses the in-flight promise
+    // only if TVHTML5 omits title.
+    const oembedEntry = startNonBlockingOembed(videoId, reqOptions);
+    let visitorData = "";
+    try {
+      const token = await getVisitorData(reqOptions);
+      if (typeof token === "string") {
+        visitorData = token;
+      }
+    } catch {
+      visitorData = "";
+    }
     if (reqOptions?.signal?.aborted) {
       throw makeUserCancelledError();
     }
     return {
-      visitorData:
-        visitorSettled.status === "fulfilled" &&
-        typeof visitorSettled.value === "string"
-          ? visitorSettled.value
-          : "",
-      oembed:
-        oembedSettled.status === "fulfilled" ? oembedSettled.value : null,
+      visitorData,
+      oembed: oembedEntry?.settled ? oembedEntry.value : null,
     };
   }
 
@@ -806,7 +892,9 @@ export function createYouTubeOffscreenRuntime(options = {}) {
     let visitorData = isValidVisitorDataToken(payload.visitor_data)
       ? payload.visitor_data.trim()
       : "";
-    if (!visitorData) {
+    if (visitorData) {
+      writeCachedVisitorData(visitorData);
+    } else {
       try {
         visitorData = await getVisitorData(reqOptions);
       } catch (err) {
@@ -865,7 +953,8 @@ export function createYouTubeOffscreenRuntime(options = {}) {
     ) {
       try {
         const oembed =
-          prefetchedOembed || (await fetchYouTubeOembed(video_id, reqOptions));
+          prefetchedOembed ||
+          (await resolvePendingOrFetchOembed(video_id, reqOptions));
         if (oembed && typeof oembed === "object") {
           const vd =
             parsed.videoDetails && typeof parsed.videoDetails === "object"
@@ -2289,6 +2378,7 @@ export function createYouTubeOffscreenRuntime(options = {}) {
       abortCancelState(cs);
     }
     activeCancelStates.clear();
+    pendingOembedMap.clear();
   }
 
   return {

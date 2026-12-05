@@ -62,9 +62,11 @@ type SandboxConfig struct {
 	MaxConcurrency     int
 	Timeout            time.Duration
 	DisableMutualFloor bool
+	Mode               string
 }
 
-// EJSSandbox executes yt-dlp/ejs inside a zero-permission Deno subprocess.
+// EJSSandbox executes yt-dlp/ejs inside a zero-permission Deno subprocess or
+// bounded persistent zero-permission worker pool (for Solve).
 type EJSSandbox struct {
 	denoPath   string
 	denoSHA256 string
@@ -74,6 +76,8 @@ type EJSSandbox struct {
 	bundleJS   string
 	slotPool   *ytengine.DynamicSlotPool
 	timeout    time.Duration
+	mode       string
+	workerPool *ejsWorkerPool
 }
 
 // NewEJSSandboxFromEnv constructs and verifies an EJSSandbox from environment variables:
@@ -81,6 +85,7 @@ type EJSSandbox struct {
 //   - DOKITOOL_EJS_DIR (required)
 //   - DOKITOOL_EJS_CONCURRENCY (optional, default 4)
 //   - DOKITOOL_EJS_TIMEOUT (optional, default 5s)
+//   - DOKITOOL_EJS_MODE (optional, "pool" or "oneshot", default "pool")
 func NewEJSSandboxFromEnv(getenv func(string) string) (*EJSSandbox, error) {
 	if getenv == nil {
 		getenv = os.Getenv
@@ -101,6 +106,15 @@ func NewEJSSandboxFromEnv(getenv func(string) string) (*EJSSandbox, error) {
 		}
 		timeout = d
 	}
+	mode := EJSModePool
+	if raw := strings.ToLower(strings.TrimSpace(getenv("DOKITOOL_EJS_MODE"))); raw != "" {
+		switch raw {
+		case EJSModePool, EJSModeOneshot:
+			mode = raw
+		default:
+			return nil, fmt.Errorf("DOKITOOL_EJS_MODE must be %q or %q", EJSModePool, EJSModeOneshot)
+		}
+	}
 	mutualFloor, err := ytengine.ParseMutualFloorEnv(getenv)
 	if err != nil {
 		return nil, err
@@ -111,6 +125,7 @@ func NewEJSSandboxFromEnv(getenv func(string) string) (*EJSSandbox, error) {
 		MaxConcurrency:     concurrency,
 		Timeout:            timeout,
 		DisableMutualFloor: !mutualFloor,
+		Mode:               mode,
 	})
 }
 
@@ -182,12 +197,20 @@ func NewEJSSandbox(cfg SandboxConfig) (*EJSSandbox, error) {
 		timeout = DefaultEJSTimeout
 	}
 
+	mode := strings.ToLower(strings.TrimSpace(cfg.Mode))
+	if mode == "" {
+		mode = EJSModePool
+	}
+	if mode != EJSModePool && mode != EJSModeOneshot {
+		return nil, fmt.Errorf("invalid ejs sandbox mode %q", cfg.Mode)
+	}
+
 	pool := ytengine.NewDynamicSlotPool(maxConc)
 	if cfg.DisableMutualFloor {
 		pool.SetMutualFloorEnabled(false)
 	}
 	bundle := libCode + "\nObject.assign(globalThis, lib);\n" + coreCode + "\n"
-	return &EJSSandbox{
+	sb := &EJSSandbox{
 		denoPath:   resolvedDeno,
 		denoSHA256: denoSum,
 		denoAsset:  denoAsset,
@@ -196,7 +219,30 @@ func NewEJSSandbox(cfg SandboxConfig) (*EJSSandbox, error) {
 		bundleJS:   bundle,
 		slotPool:   pool,
 		timeout:    timeout,
-	}, nil
+		mode:       mode,
+	}
+	if mode == EJSModePool {
+		sb.workerPool = newEJSWorkerPool(resolvedDeno)
+	}
+	return sb, nil
+}
+
+// Mode returns the configured Solve execution mode ("pool" or "oneshot").
+func (s *EJSSandbox) Mode() string {
+	if s == nil || s.mode == "" {
+		return EJSModeOneshot
+	}
+	return s.mode
+}
+
+// Close terminates any warm/idle persistent Deno pool workers. Safe to call
+// multiple times and on nil receivers.
+func (s *EJSSandbox) Close() error {
+	if s == nil || s.workerPool == nil {
+		return nil
+	}
+	s.workerPool.close()
+	return nil
 }
 
 // ConcurrencyLimit returns the sandbox's active concurrency limit.
@@ -306,6 +352,40 @@ func loadVerifiedEJSAsset(dir string, names []string, expectedSHA256 string) (st
 	return string(raw), sumHex, nil
 }
 
+func denoZeroPermissionRunArgs() []string {
+	return []string{
+		"run",
+		"--ext=js",
+		"--no-code-cache",
+		"--no-prompt",
+		"--no-remote",
+		"--no-lock",
+		"--node-modules-dir=none",
+		"--no-config",
+		"--no-npm",
+		"--cached-only",
+		"--deny-net",
+		"--deny-read",
+		"--deny-write",
+		"--deny-env",
+		"--deny-run",
+		"--deny-ffi",
+		"--deny-sys",
+		"--deny-import",
+		"--v8-flags=--max-old-space-size=256",
+	}
+}
+
+func denoSandboxEnv() []string {
+	return []string{
+		"NO_COLOR=1",
+		"DENO_NO_UPDATE_CHECK=1",
+		"DENO_NO_PROMPT=1",
+		"HOME=/nonexistent",
+		"LC_ALL=C.UTF-8",
+	}
+}
+
 // RunRawScript executes a JavaScript snippet inside the zero-permission Deno
 // sandbox with stdin input, bounded stdout/stderr, global concurrency semaphore,
 // --v8-flags=--max-old-space-size=256, and strict per-invocation timeout.
@@ -332,37 +412,10 @@ func (s *EJSSandbox) RunRawScript(parent context.Context, script string) ([]byte
 	runCtx, runCancel := context.WithTimeout(parent, s.timeout)
 	defer runCancel()
 
-	args := []string{
-		"run",
-		"--ext=js",
-		"--no-code-cache",
-		"--no-prompt",
-		"--no-remote",
-		"--no-lock",
-		"--node-modules-dir=none",
-		"--no-config",
-		"--no-npm",
-		"--cached-only",
-		"--deny-net",
-		"--deny-read",
-		"--deny-write",
-		"--deny-env",
-		"--deny-run",
-		"--deny-ffi",
-		"--deny-sys",
-		"--deny-import",
-		"--v8-flags=--max-old-space-size=256",
-		"-",
-	}
+	args := append(denoZeroPermissionRunArgs(), "-")
 
 	cmd := exec.CommandContext(runCtx, s.denoPath, args...)
-	cmd.Env = []string{
-		"NO_COLOR=1",
-		"DENO_NO_UPDATE_CHECK=1",
-		"DENO_NO_PROMPT=1",
-		"HOME=/nonexistent",
-		"LC_ALL=C.UTF-8",
-	}
+	cmd.Env = denoSandboxEnv()
 	cmd.Stdin = strings.NewReader(script)
 	cmd.WaitDelay = 500 * time.Millisecond
 
@@ -518,6 +571,16 @@ func (s *EJSSandbox) PreprocessAndProbePlayer(ctx context.Context, rawPlayerJS s
 
 // Solve evaluates n and sig challenges against a cached preprocessed_player.
 func (s *EJSSandbox) Solve(ctx context.Context, preprocessedPlayerJS string, nChallenges, sigChallenges []string) (map[string]string, map[string]string, error) {
+	return s.SolveWithKey(ctx, "", preprocessedPlayerJS, nChallenges, sigChallenges)
+}
+
+// SolveWithKey evaluates n and sig challenges against a cached preprocessed_player
+// using solverKey to identify the compiled solver inside the persistent zero-permission
+// worker pool without re-hashing or re-transmitting the multi-megabyte script on warm hits.
+func (s *EJSSandbox) SolveWithKey(ctx context.Context, solverKey, preprocessedPlayerJS string, nChallenges, sigChallenges []string) (map[string]string, map[string]string, error) {
+	if s == nil || s.denoPath == "" {
+		return nil, nil, errors.New("ejs sandbox is not configured")
+	}
 	if strings.TrimSpace(preprocessedPlayerJS) == "" {
 		return nil, nil, errors.New("empty preprocessed player js")
 	}
@@ -534,11 +597,19 @@ func (s *EJSSandbox) Solve(ctx context.Context, preprocessedPlayerJS string, nCh
 		return nSolved, sigSolved, nil
 	}
 
-	out, err := s.runJSC(ctx, ejsInputPayload{
-		Type:               "preprocessed",
-		PreprocessedPlayer: preprocessedPlayerJS,
-		Requests:           reqs,
-	})
+	var (
+		out *ejsOutputPayload
+		err error
+	)
+	if s.workerPool != nil {
+		out, err = s.solvePooled(ctx, solverKey, preprocessedPlayerJS, reqs)
+	} else {
+		out, err = s.runJSC(ctx, ejsInputPayload{
+			Type:               "preprocessed",
+			PreprocessedPlayer: preprocessedPlayerJS,
+			Requests:           reqs,
+		})
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -563,4 +634,32 @@ func (s *EJSSandbox) Solve(ctx context.Context, preprocessedPlayerJS string, nCh
 		}
 	}
 	return nSolved, sigSolved, nil
+}
+
+func (s *EJSSandbox) solvePooled(parent context.Context, solverKey, preprocessedPlayerJS string, reqs []ejsRequestItem) (*ejsOutputPayload, error) {
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
+	waitCtx, waitCancel := context.WithTimeout(parent, s.timeout)
+	release, slotErr := s.slotPool.Acquire(waitCtx)
+	waitErr := waitCtx.Err()
+	waitCancel()
+	if slotErr != nil {
+		if waitErr != nil {
+			return nil, fmt.Errorf("ejs concurrency limit reached: %w", waitErr)
+		}
+		return nil, fmt.Errorf("ejs concurrency limit reached: %w", slotErr)
+	}
+	defer release()
+
+	key := strings.TrimSpace(solverKey)
+	if key == "" {
+		sum := sha256.Sum256([]byte(preprocessedPlayerJS))
+		key = hex.EncodeToString(sum[:16])
+	}
+
+	runCtx, runCancel := context.WithTimeout(parent, s.timeout)
+	defer runCancel()
+
+	return s.workerPool.solve(runCtx, key, preprocessedPlayerJS, reqs)
 }

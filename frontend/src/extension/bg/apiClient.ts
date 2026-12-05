@@ -17,6 +17,7 @@ import {
   validateMediaEnvelope,
   withEnvelopeWarnings,
 } from "../../utils/mediaContract";
+import { isValidVisitorDataToken } from "../../utils/youtube/helperValidation";
 import type { YouTubeHelperContextResponse } from "../../utils/youtubeHelperCore";
 import type { ExtensionDnrRule } from "../dnrRules";
 import { validateApiBaseUrl } from "../hostWhitelist";
@@ -249,10 +250,35 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
   } = deps;
 
   const CONTEXT_CACHE_SAFETY_MARGIN_MS = 5 * 60_000;
+  const VISITOR_DATA_CACHE_TTL_MS = 30 * 60_000;
   const youtubeContextCache = new Map<
     string,
     { data: YouTubeHelperContextResponse; usableUntilMs: number }
   >();
+  let cachedYouTubeVisitorData: { value: string; expiresAtMs: number } | null =
+    null;
+
+  const readCachedYouTubeVisitorData = (): string => {
+    if (
+      cachedYouTubeVisitorData &&
+      nowFn() < cachedYouTubeVisitorData.expiresAtMs &&
+      isValidVisitorDataToken(cachedYouTubeVisitorData.value)
+    ) {
+      return cachedYouTubeVisitorData.value;
+    }
+    cachedYouTubeVisitorData = null;
+    return "";
+  };
+
+  const writeCachedYouTubeVisitorData = (raw: unknown): void => {
+    if (typeof raw !== "string") return;
+    const trimmed = raw.trim();
+    if (!isValidVisitorDataToken(trimmed)) return;
+    cachedYouTubeVisitorData = {
+      value: trimmed,
+      expiresAtMs: nowFn() + VISITOR_DATA_CACHE_TTL_MS,
+    };
+  };
 
   const readCachedYouTubeContext = (
     originKey: string,
@@ -571,27 +597,41 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
         ? readCachedYouTubeContext(apiOrigin)
         : null;
       const usedCachedContext = cachedContext !== null;
+      const cachedVisitor = readCachedYouTubeVisitorData();
 
-      // Spec B.1 Tier-1: 3-way parallel prefetch (`GET /api/youtube/context` +
-      // Offscreen `sw.js_data` visitorData + `www.youtube.com/oembed`).
+      // Spec B.1 Tier-1: when context or visitorData is cold, overlap
+      // `GET /api/youtube/context` with Offscreen `OFFSCREEN_YOUTUBE_PREFETCH`.
+      // When BOTH context and visitorData are warm in Background memory (surviving
+      // 60s Offscreen idle closures), skip OFFSCREEN_YOUTUBE_PREFETCH completely
+      // and dispatch straight to OFFSCREEN_YOUTUBE_PLAYER.
       let contextData: YouTubeHelperContextResponse;
       let prefetchData: {
         visitorData?: string;
         oembed?: { title?: string; author?: string; thumbnail?: string } | null;
       } | null = null;
       try {
-        const [ctxRes, prefetchRes] = await Promise.all([
-          cachedContext ? Promise.resolve(cachedContext) : fetchFreshContext(),
-          sendToOffscreen({
-            type: "OFFSCREEN_YOUTUBE_PREFETCH",
-            payload: { video_id: videoId },
-            timeoutMs: 8_000,
-          })
-            .then((res) => res?.prefetch ?? null)
-            .catch(() => null),
-        ]);
-        contextData = ctxRes;
-        prefetchData = prefetchRes;
+        if (cachedContext && cachedVisitor) {
+          contextData = cachedContext;
+          prefetchData = { visitorData: cachedVisitor };
+        } else {
+          const [ctxRes, prefetchRes] = await Promise.all([
+            cachedContext ? Promise.resolve(cachedContext) : fetchFreshContext(),
+            sendToOffscreen({
+              type: "OFFSCREEN_YOUTUBE_PREFETCH",
+              payload: { video_id: videoId },
+              timeoutMs: 8_000,
+            })
+              .then((res) => res?.prefetch ?? null)
+              .catch(() => null),
+          ]);
+          contextData = ctxRes;
+          prefetchData = prefetchRes;
+          if (prefetchRes?.visitorData) {
+            writeCachedYouTubeVisitorData(prefetchRes.visitorData);
+          } else if (cachedVisitor) {
+            prefetchData = { ...(prefetchRes || {}), visitorData: cachedVisitor };
+          }
+        }
       } catch (err) {
         if (
           err instanceof HttpStatusError &&

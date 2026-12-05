@@ -358,7 +358,11 @@ func (h *Helper) solveFinalizeChallenges(
 		return nSolved, sigSolved, nil, nil, nil
 	}
 
-	freshN, freshSig, err := h.sandbox.Solve(ctx, player.PreprocessedPlayerJS, missingN, missingSig)
+	solverKey := ""
+	if player != nil && player.PreprocessedDigest != "" {
+		solverKey = player.PlayerID + ":" + player.Variant + ":" + player.PreprocessedDigest
+	}
+	freshN, freshSig, err := h.sandbox.SolveWithKey(ctx, solverKey, player.PreprocessedPlayerJS, missingN, missingSig)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}

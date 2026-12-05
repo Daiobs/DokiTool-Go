@@ -51,6 +51,7 @@ func newTestSandbox(t *testing.T) *EJSSandbox {
 	if err != nil {
 		t.Fatalf("NewEJSSandbox failed: %v", err)
 	}
+	t.Cleanup(func() { _ = sb.Close() })
 	return sb
 }
 
