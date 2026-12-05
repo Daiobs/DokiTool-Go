@@ -778,6 +778,72 @@ class PlatformPatrolTests(unittest.TestCase):
             srv.server_close()
             t.join(timeout=2)
 
+    def test_optional_with_helper_warn_preserves_degradation_and_last_ok_at(self) -> None:
+        """Importing a YouTube optional_with_helper 403 WARN into patrol must preserve
+        status=WARN, 403/UPSTREAM_BLOCKED, prior last_ok_at, and untruncated degradation +
+        'finalize unverified' scope inside patrol's 220-byte note budget."""
+        prior_ok = "2026-12-01T00:00:00Z"
+        existing = {
+            "youtube": {
+                "id": "youtube",
+                "tier": "tier_a",
+                "status": "PASS",
+                "http_status": 200,
+                "code": "OK",
+                "latency_ms": 950,
+                "last_verified_at": prior_ok,
+                "last_ok_at": prior_ok,
+                "consecutive_failures": 0,
+                "source": "patrol",
+                "note": "items=1",
+            }
+        }
+        warn_note = (
+            "standalone /api/parse blocked (403 UPSTREAM_BLOCKED; "
+            "non-extension Web & Agent degraded); "
+            "youtube_context=PASS (context only; full extension finalize unverified): "
+            "Sign in to confirm you're not a bot"
+        )
+        obs = [
+            {
+                "id": "youtube",
+                "tier": "tier_a",
+                "status": "WARN",
+                "http_status": 403,
+                "code": "UPSTREAM_BLOCKED",
+                "latency_ms": 420,
+                "observed_at": "2026-12-05T08:00:00Z",
+                "source": "smoke",
+                "note": warn_note,
+            }
+        ]
+        snap = patrol.merge_patrol_snapshot(
+            existing,
+            obs,
+            generated_at_utc="2026-12-05T08:00:00Z",
+            target_host="snap.example.com",
+            source="smoke",
+            platform_order=["youtube"],
+        )
+        self.assertEqual(snap["summary"]["warn"], 1)
+        self.assertEqual(snap["summary"]["pass"], 0)
+        row = snap["platforms"][0]
+        self.assertEqual(row["status"], "WARN")
+        self.assertEqual(row["http_status"], 403)
+        self.assertEqual(row["code"], "UPSTREAM_BLOCKED")
+        self.assertEqual(row["last_ok_at"], prior_ok)
+        self.assertEqual(row["consecutive_failures"], 0)
+        self.assertLessEqual(len(row["note"].encode("utf-8")), patrol.MAX_NOTE_UTF8_BYTES)
+        self.assertIn("non-extension Web & Agent degraded", row["note"])
+        self.assertIn("youtube_context=PASS (context only; full extension finalize unverified)", row["note"])
+
+        md = patrol.render_patrol_markdown(snap)
+        self.assertIn("**WARN**", md)
+        self.assertIn("`403`", md)
+        self.assertIn("`UPSTREAM_BLOCKED`", md)
+        self.assertIn("non-extension Web & Agent degraded", md)
+        self.assertIn("full extension finalize unverified", md)
+
 
 if __name__ == "__main__":
     unittest.main()
