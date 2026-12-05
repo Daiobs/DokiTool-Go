@@ -452,10 +452,8 @@ func TestMid8DNSCacheSecurityBoundariesAndRaces(t *testing.T) {
 			err1Ch <- e
 		}()
 		<-f1Started
-		c.dnsInflight.mu.Lock()
-		f1 := c.dnsInflight.flights["race-host.bilivideo.com"]
-		c.dnsInflight.mu.Unlock()
-		if f1 == nil {
+		f1Done := c.dnsCache.inflightDone("race-host.bilivideo.com")
+		if f1Done == nil {
 			t.Fatal("expected active flight 1")
 		}
 		cancel1()
@@ -469,9 +467,9 @@ func TestMid8DNSCacheSecurityBoundariesAndRaces(t *testing.T) {
 			t.Fatalf("flight 2 failed: err=%v res=%+v meta=%+v", err, res2, meta2)
 		}
 
-		// Release stale Flight 1 and wait deterministically on f1.done (closed inside sf.mu after completion).
+		// Release stale Flight 1 and wait deterministically on f1Done.
 		close(f1Release)
-		<-f1.done
+		<-f1Done
 
 		res3, meta3, err := c.checkPublicHostsWithTelemetry(context.Background(), []string{"race-host.bilivideo.com"})
 		if err != nil || !res3["race-host.bilivideo.com"] || meta3.cacheHits != 1 || meta3.cacheMisses != 0 {
@@ -539,10 +537,8 @@ func TestMid8DNSCacheSecurityBoundariesAndRaces(t *testing.T) {
 			err1Ch <- e
 		}()
 		<-f1Started
-		c.dnsInflight.mu.Lock()
-		f1 := c.dnsInflight.flights["rebind-order.bilivideo.com"]
-		c.dnsInflight.mu.Unlock()
-		if f1 == nil {
+		f1Done := c.dnsCache.inflightDone("rebind-order.bilivideo.com")
+		if f1Done == nil {
 			t.Fatal("expected active flight 1")
 		}
 		cancel1()
@@ -556,9 +552,9 @@ func TestMid8DNSCacheSecurityBoundariesAndRaces(t *testing.T) {
 			t.Fatalf("flight 2 failed: err=%v res=%+v meta=%+v", err, res2, meta2)
 		}
 
-		// Release superseded Flight 1 returning non-public IP; wait deterministically on f1.done.
+		// Release superseded Flight 1 returning non-public IP; wait deterministically on f1Done.
 		close(f1Release)
-		<-f1.done
+		<-f1Done
 
 		// Detached Flight 1 must NOT clobber Flight 2's newer authoritative cache entry.
 		res3, meta3, err := c.checkPublicHostsWithTelemetry(context.Background(), []string{"rebind-order.bilivideo.com"})
@@ -669,10 +665,8 @@ func TestMid8DNSCacheSecurityBoundariesAndRaces(t *testing.T) {
 			_, _, _ = c.checkPublicHostsWithTelemetry(context.Background(), []string{"ttl-switch.douyinvod.com"})
 		}()
 		<-started
-		c.dnsInflight.mu.Lock()
-		inflight := c.dnsInflight.flights["ttl-switch.douyinvod.com"]
-		c.dnsInflight.mu.Unlock()
-		if inflight == nil {
+		inflightDone := c.dnsCache.inflightDone("ttl-switch.douyinvod.com")
+		if inflightDone == nil {
 			t.Fatal("expected inflight lookup before TTL switch")
 		}
 		// Switch TTL mid-flight -> clears pre-existing entries AND detaches/cancels active flights.
@@ -681,7 +675,7 @@ func TestMid8DNSCacheSecurityBoundariesAndRaces(t *testing.T) {
 			t.Fatal("WithDNSCacheTTL did not clear pre-existing cached entry")
 		}
 		close(release)
-		<-inflight.done
+		<-inflightDone
 		<-done
 
 		if _, ok := c.dnsCache.get("ttl-switch.douyinvod.com", base); ok {

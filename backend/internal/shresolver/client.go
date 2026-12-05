@@ -2,7 +2,6 @@ package shresolver
 
 import (
 	"bytes"
-	"container/list"
 	"context"
 	"crypto/tls"
 	"encoding/hex"
@@ -20,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/fetch"
+	"github.com/Brilliant666/DokiTool-Go/backend/internal/netguard"
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/platform/bilibili"
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/platform/douyin"
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/probe"
@@ -71,18 +71,10 @@ type Client struct {
 	stats           shanghaiCounters
 }
 
-type validatorDNSCacheEntry struct {
-	host      string
-	ips       []netip.Addr
-	expiresAt time.Time
-}
-
+// publicHostDNSCache wraps an isolated per-validator *netguard.PublicDNSCache
+// (strictly separate from fetch.Client and ytengine outbound gate DNS caches).
 type publicHostDNSCache struct {
-	mu         sync.Mutex
-	ttl        time.Duration
-	maxEntries int
-	entries    map[string]*list.Element
-	lru        *list.List
+	cache *netguard.PublicDNSCache
 }
 
 func newPublicHostDNSCache(ttl time.Duration, maxEntries int) *publicHostDNSCache {
@@ -90,142 +82,80 @@ func newPublicHostDNSCache(ttl time.Duration, maxEntries int) *publicHostDNSCach
 		maxEntries = maxValidatorDNSCacheEntries
 	}
 	return &publicHostDNSCache{
-		ttl:        ttl,
-		maxEntries: maxEntries,
-		entries:    make(map[string]*list.Element),
-		lru:        list.New(),
+		cache: netguard.NewPublicDNSCache(ttl, maxEntries),
 	}
 }
 
 func normalizeDNSHost(raw string) string {
-	return strings.ToLower(strings.TrimRight(strings.TrimSpace(raw), "."))
+	return netguard.NormalizeHost(raw)
 }
 
 func (c *publicHostDNSCache) get(host string, now time.Time) ([]netip.Addr, bool) {
-	if c == nil {
+	if c == nil || c.cache == nil {
 		return nil, false
 	}
-	key := normalizeDNSHost(host)
-	if key == "" {
-		return nil, false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.ttl <= 0 || c.entries == nil {
-		return nil, false
-	}
-	elem, ok := c.entries[key]
-	if !ok {
-		return nil, false
-	}
-	entry := elem.Value.(*validatorDNSCacheEntry)
-	if !now.Before(entry.expiresAt) {
-		c.lru.Remove(elem)
-		delete(c.entries, key)
-		return nil, false
-	}
-	c.lru.MoveToFront(elem)
-	return append([]netip.Addr(nil), entry.ips...), true
+	return c.cache.Get(host, now)
 }
 
 func (c *publicHostDNSCache) put(host string, ips []netip.Addr, now time.Time) {
-	if c == nil || !allPublicIPs(ips) {
+	if c == nil || c.cache == nil {
 		return
 	}
-	key := normalizeDNSHost(host)
-	if key == "" {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.ttl <= 0 {
-		return
-	}
-	if c.entries == nil {
-		c.entries = make(map[string]*list.Element)
-		c.lru = list.New()
-	}
-	if old, ok := c.entries[key]; ok {
-		c.lru.Remove(old)
-		delete(c.entries, key)
-	}
-	limit := c.maxEntries
-	if limit <= 0 {
-		limit = maxValidatorDNSCacheEntries
-	}
-	for c.lru.Len() >= limit {
-		oldest := c.lru.Back()
-		if oldest == nil {
-			break
-		}
-		c.lru.Remove(oldest)
-		delete(c.entries, oldest.Value.(*validatorDNSCacheEntry).host)
-	}
-	elem := c.lru.PushFront(&validatorDNSCacheEntry{
-		host:      key,
-		ips:       append([]netip.Addr(nil), ips...),
-		expiresAt: now.Add(c.ttl),
-	})
-	c.entries[key] = elem
+	c.cache.Put(host, ips, now)
 }
 
 func (c *publicHostDNSCache) evict(host string) {
-	if c == nil {
+	if c == nil || c.cache == nil {
 		return
 	}
-	key := normalizeDNSHost(host)
-	if key == "" {
-		return
-	}
-	c.mu.Lock()
-	if c.entries != nil {
-		if elem, ok := c.entries[key]; ok {
-			c.lru.Remove(elem)
-			delete(c.entries, key)
-		}
-	}
-	c.mu.Unlock()
+	c.cache.Invalidate(host)
 }
 
 func (c *publicHostDNSCache) clear() {
-	if c == nil {
+	if c == nil || c.cache == nil {
 		return
 	}
-	c.mu.Lock()
-	c.entries = make(map[string]*list.Element)
-	c.lru = list.New()
-	c.mu.Unlock()
+	c.cache.Clear()
 }
 
 func (c *publicHostDNSCache) setTTL(ttl time.Duration) {
-	if c == nil {
+	if c == nil || c.cache == nil {
 		return
 	}
-	c.mu.Lock()
-	if ttl <= 0 {
-		c.ttl = 0
-	} else {
-		c.ttl = ttl
+	c.cache.SetTTL(ttl)
+}
+
+func (c *publicHostDNSCache) setClock(now func() time.Time) {
+	if c == nil || c.cache == nil || now == nil {
+		return
 	}
-	// Clear existing entries so lowering or disabling TTL takes effect immediately.
-	c.entries = make(map[string]*list.Element)
-	c.lru = list.New()
-	c.mu.Unlock()
+	c.cache.SetClock(now)
+}
+
+func (c *publicHostDNSCache) cancelInflightAndClear() {
+	if c == nil || c.cache == nil {
+		return
+	}
+	c.cache.CancelInflightAndClear()
+}
+
+func (c *publicHostDNSCache) len() int {
+	if c == nil || c.cache == nil {
+		return 0
+	}
+	return c.cache.Len()
+}
+
+func (c *publicHostDNSCache) inflightDone(host string) <-chan struct{} {
+	if c == nil || c.cache == nil {
+		return nil
+	}
+	return c.cache.InflightDone(host)
 }
 
 // Both delivery modes validate untrusted wire observations before they reach the formatter.
-type dnsFlight struct {
-	done     chan struct{}
-	cancel   context.CancelFunc
-	waiters  int
-	ips      []netip.Addr
-	err      error
-	timedOut bool
-}
-
 type dnsSingleflight struct {
-	mu      sync.Mutex
-	flights map[string]*dnsFlight
+	mu sync.Mutex
 }
 
 type responseValidator struct {
@@ -245,7 +175,7 @@ func newResponseValidator() responseValidator {
 		lookup:      net.DefaultResolver.LookupNetIP,
 		now:         time.Now,
 		dnsCache:    newPublicHostDNSCache(defaultValidatorDNSCacheTTL, maxValidatorDNSCacheEntries),
-		dnsInflight: &dnsSingleflight{flights: make(map[string]*dnsFlight)},
+		dnsInflight: &dnsSingleflight{},
 	}
 }
 
@@ -351,10 +281,16 @@ func (c *responseValidator) setClock(now func() time.Time) {
 	if c.dnsInflight != nil {
 		c.dnsInflight.mu.Lock()
 		c.now = now
+		if c.dnsCache != nil {
+			c.dnsCache.setClock(now)
+		}
 		c.dnsInflight.mu.Unlock()
 		return
 	}
 	c.now = now
+	if c.dnsCache != nil {
+		c.dnsCache.setClock(now)
+	}
 }
 
 func (c *responseValidator) getLookup() func(context.Context, string, string) ([]netip.Addr, error) {
@@ -382,21 +318,15 @@ func (c *responseValidator) setLookup(fn func(context.Context, string, string) (
 	if sf := c.dnsInflight; sf != nil {
 		sf.mu.Lock()
 		c.lookup = fn
-		for host, f := range sf.flights {
-			delete(sf.flights, host)
-			if f != nil && f.cancel != nil {
-				f.cancel()
-			}
-		}
 		if c.dnsCache != nil {
-			c.dnsCache.clear()
+			c.dnsCache.cancelInflightAndClear()
 		}
 		sf.mu.Unlock()
 		return
 	}
 	c.lookup = fn
 	if c.dnsCache != nil {
-		c.dnsCache.clear()
+		c.dnsCache.cancelInflightAndClear()
 	}
 }
 
@@ -406,14 +336,9 @@ func (c *responseValidator) setDNSCacheTTL(ttl time.Duration) {
 	}
 	if sf := c.dnsInflight; sf != nil {
 		sf.mu.Lock()
-		for host, f := range sf.flights {
-			delete(sf.flights, host)
-			if f != nil && f.cancel != nil {
-				f.cancel()
-			}
-		}
 		if c.dnsCache == nil {
 			c.dnsCache = newPublicHostDNSCache(ttl, maxValidatorDNSCacheEntries)
+			c.dnsCache.setClock(c.now)
 		} else {
 			c.dnsCache.setTTL(ttl)
 		}
@@ -422,6 +347,7 @@ func (c *responseValidator) setDNSCacheTTL(ttl time.Duration) {
 	}
 	if c.dnsCache == nil {
 		c.dnsCache = newPublicHostDNSCache(ttl, maxValidatorDNSCacheEntries)
+		c.dnsCache.setClock(c.now)
 		return
 	}
 	c.dnsCache.setTTL(ttl)
@@ -1222,15 +1148,7 @@ func validWireCodecs(s string) bool {
 }
 
 func allPublicIPs(ips []netip.Addr) bool {
-	if len(ips) == 0 {
-		return false
-	}
-	for _, ip := range ips {
-		if !fetch.PublicIP(ip) {
-			return false
-		}
-	}
-	return true
+	return netguard.AllPublicIPs(ips)
 }
 
 func (c *responseValidator) checkPublicHost(ctx context.Context, host string) (bool, error) {
@@ -1252,159 +1170,15 @@ func (c *responseValidator) lookupHostShared(
 	host string,
 	hostLimit time.Duration,
 ) ([]netip.Addr, error, bool) {
-	if err := ctx.Err(); err != nil {
-		return nil, err, errors.Is(err, context.DeadlineExceeded)
-	}
-	host = normalizeDNSHost(host)
-	if host == "" {
-		return nil, errUnavailable, false
-	}
 	if hostLimit <= 0 {
 		hostLimit = c.perHostLookupLimit()
 	}
-	sf := c.dnsInflight
-	if sf == nil {
-		lookupStartedAt := c.currentTime()
-		hostCtx, cancel := context.WithTimeout(ctx, hostLimit)
-		ips, err := lookupFn(hostCtx, "ip", host)
-		hostErr := hostCtx.Err()
-		hostTimedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(hostErr, context.DeadlineExceeded)
-		cancel()
-		if err != nil || len(ips) == 0 {
-			if c.dnsCache != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
-				c.dnsCache.evict(host)
-			}
-			return nil, err, hostTimedOut
-		}
-		if !allPublicIPs(ips) {
-			if c.dnsCache != nil {
-				c.dnsCache.evict(host)
-			}
-			return append([]netip.Addr(nil), ips...), nil, hostTimedOut
-		}
-		if hostErr != nil {
-			// Per-host timeout/cancel expired while lookupFn returned stale public IPs;
-			// fail closed and never cache.
-			return nil, hostErr, hostTimedOut
-		}
-		if c.dnsCache != nil && ctx.Err() == nil {
-			c.dnsCache.put(host, ips, lookupStartedAt)
-		}
-		return append([]netip.Addr(nil), ips...), nil, false
-	}
-
-	sf.mu.Lock()
-	if err := ctx.Err(); err != nil {
-		sf.mu.Unlock()
-		return nil, err, errors.Is(err, context.DeadlineExceeded)
-	}
-	lookupStartedAt := c.currentTimeLocked()
+	flightBudget := max(hostLimit, c.perHostLookupLimit())
+	var cache *netguard.PublicDNSCache
 	if c.dnsCache != nil {
-		if cachedIPs, ok := c.dnsCache.get(host, lookupStartedAt); ok {
-			if allPublicIPs(cachedIPs) {
-				sf.mu.Unlock()
-				return cachedIPs, nil, false
-			}
-			c.dnsCache.evict(host)
-		}
+		cache = c.dnsCache.cache
 	}
-	if sf.flights == nil {
-		sf.flights = make(map[string]*dnsFlight)
-	}
-	f, existing := sf.flights[host]
-	if existing {
-		f.waiters++
-		sf.mu.Unlock()
-	} else {
-		flightBudget := max(hostLimit, c.perHostLookupLimit())
-		flightCtx, flightCancel := context.WithTimeout(context.Background(), flightBudget)
-		f = &dnsFlight{
-			done:    make(chan struct{}),
-			cancel:  flightCancel,
-			waiters: 1,
-		}
-		sf.flights[host] = f
-		sf.mu.Unlock()
-
-		go func() {
-			defer flightCancel()
-			var (
-				ips       []netip.Addr
-				err       error
-				completed bool
-			)
-			defer func() {
-				sf.mu.Lock()
-				stillActive := sf.flights[host] == f
-				if stillActive {
-					delete(sf.flights, host)
-				}
-				flightErr := flightCtx.Err()
-				timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(flightErr, context.DeadlineExceeded)
-				if !completed {
-					err = errUnavailable
-					if stillActive && c.dnsCache != nil {
-						c.dnsCache.evict(host)
-					}
-				} else if err != nil || len(ips) == 0 {
-					if stillActive && c.dnsCache != nil && !errors.Is(err, context.Canceled) {
-						c.dnsCache.evict(host)
-					}
-				} else if !allPublicIPs(ips) {
-					// Fail-closed: never cache non-public/mixed IPs; evict any prior cached entry
-					// only if this flight is still authoritative (never let a superseded flight
-					// clobber a newer flight's valid cache, matching fetch.Client & ytengine/gate).
-					if stillActive && c.dnsCache != nil {
-						c.dnsCache.evict(host)
-					}
-				} else if flightErr != nil {
-					// Flight timed out or was canceled while lookupFn returned stale public IPs;
-					// never write stale results into the cache.
-					ips = nil
-					err = flightErr
-					timedOut = timedOut || errors.Is(flightErr, context.DeadlineExceeded)
-				} else if stillActive && c.dnsCache != nil {
-					c.dnsCache.put(host, ips, lookupStartedAt)
-				}
-				f.ips = append([]netip.Addr(nil), ips...)
-				f.err = err
-				f.timedOut = timedOut
-				close(f.done)
-				sf.mu.Unlock()
-			}()
-			ips, err = lookupFn(flightCtx, "ip", host)
-			completed = true
-		}()
-	}
-
-	// Enforce this caller's per-host deadline independently so a tighter backup-mirror
-	// caller drops cleanly on timeout without aborting a concurrent primary caller, while
-	// still canceling the flight immediately if no waiters remain.
-	waitTimer := time.NewTimer(hostLimit)
-	defer waitTimer.Stop()
-
-	select {
-	case <-f.done:
-		return append([]netip.Addr(nil), f.ips...), f.err, f.timedOut
-	case <-waitTimer.C:
-		sf.mu.Lock()
-		f.waiters--
-		if f.waiters <= 0 && sf.flights[host] == f {
-			delete(sf.flights, host)
-			f.cancel()
-		}
-		sf.mu.Unlock()
-		return nil, context.DeadlineExceeded, true
-	case <-ctx.Done():
-		sf.mu.Lock()
-		f.waiters--
-		if f.waiters <= 0 && sf.flights[host] == f {
-			delete(sf.flights, host)
-			f.cancel()
-		}
-		sf.mu.Unlock()
-		return nil, ctx.Err(), errors.Is(ctx.Err(), context.DeadlineExceeded)
-	}
+	return cache.LookupWithTimeout(ctx, host, lookupFn, hostLimit, flightBudget, c.dnsInflight != nil)
 }
 
 func (c *responseValidator) checkPublicHostsWithTelemetry(ctx context.Context, hosts []string) (map[string]bool, dnsCheckTelemetry, error) {
@@ -1506,7 +1280,9 @@ func (c *responseValidator) checkPublicHostsWithHostLimitsAndTelemetry(ctx conte
 			if err != nil || len(ips) == 0 {
 				mu.Lock()
 				result[h] = false
-				if hostTimedOut {
+				if errors.Is(err, netguard.ErrNonPublicIP) {
+					meta.nonPublicRejects++
+				} else if hostTimedOut {
 					timedOutHosts[h] = true
 				} else {
 					meta.hostErrors++

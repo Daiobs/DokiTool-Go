@@ -140,7 +140,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	tiktokExecutor, tiktokProxyConfigured, err := newTikTokExecutor(*tiktokTransport, os.Getenv("DOKITOOL_TIKTOK_PROXY_URL"))
+	tiktokExecutor, tiktokProxyConfigured, err := newTikTokExecutorWithEnv(*tiktokTransport, os.Getenv("DOKITOOL_TIKTOK_PROXY_URL"), os.Getenv)
 	if err != nil {
 		return err
 	}
@@ -596,11 +596,19 @@ func newXHSExecutor(mode string) (fetch.Executor, error) {
 }
 
 func newTikTokExecutor(mode, rawProxyURL string) (fetch.Executor, bool, error) {
+	return newTikTokExecutorWithEnv(mode, rawProxyURL, nil)
+}
+
+func newTikTokExecutorWithEnv(mode, rawProxyURL string, getenv func(string) string) (fetch.Executor, bool, error) {
 	profile, err := fetch.ParseBrowserProfile(mode)
 	if err != nil {
 		return nil, false, fmt.Errorf("tiktok-page-transport must be standard, chrome131, chrome146, or chrome150")
 	}
-	client := fetch.NewTikTokPagesWithProfile(profile)
+	proxyPoolEnabled, err := fetch.ParseProxyPoolEnv(getenv)
+	if err != nil {
+		return nil, false, err
+	}
+	client := fetch.NewTikTokPagesWithProfile(profile).WithProxyKeepAlive(proxyPoolEnabled)
 	provider, err := fetch.NewEnvPlatformProxyProvider(rawProxyURL)
 	if err != nil {
 		return nil, false, err

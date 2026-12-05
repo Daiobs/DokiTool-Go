@@ -58,6 +58,7 @@
 | `SNAP_INGRESS_KEY` | 前置反向代理转发客户端真实地址时用于认证边缘请求头的共享密钥 | 是 |
 | `DOKITOOL_TIKTOK_PROXY_URL` | 可选，TikTok 元数据水合页与短链跳转专用轮换出口代理地址（支持 `http://` / `https://` / `socks5://`；仅作用于 `tiktok-page` 与 `tiktok-shortlink`，永不承载 `tiktok-play-302` 或任何媒体流；代理凭据与主机名在错误日志中强制脱敏） | 是 |
 | `DOKITOOL_TIKTOK_DIRECT_RPM` | 可选，TikTok 直连模式（未配置代理时）单出口令牌桶速率护栏（默认 `6` 次/分，设为 `0` 关闭） | 否 |
+| `DOKITOOL_PROXY_POOL` | 可选，控制受控代理出站路径（`standardProxyRoundTrip` / `browserProxyRoundTrip`）是否启用有界 Keep-Alive 连接复用池（默认 `on`，按代理摘要 + 主机端口复用隧道，`IdleConnTimeout=90s`、`MaxIdleConnsPerHost=4`、`MaxConnsPerHost=16`，长连接隧道在空闲超时窗口内会保持会话级出口 IP 粘滞；若使用仅在新建连接时切换出口 IP 的轮换网关，设为 `off` / `false` / `0` 可回退至逐请求短连接并强制每次重建 TCP/CONNECT/TLS）。**仅主服务启动期读取（不支持 `SIGHUP` 热重载），变更后须重启 `dokitool` 主服务生效**（`shanghai-resolver` 不消费此变量） | 否 |
 | `DOKITOOL_SHANGHAI_PULL_TOKEN` | 上海拉取模式下任务认领与结果回传内部路由专用的独立 Bearer 鉴权令牌（不得与其他密钥相同） | 是 |
 | `DOKITOOL_SHANGHAI_TOKEN` | 历史上海入站直连模式下的请求 Bearer 鉴权令牌 | 是 |
 | `DOKITOOL_OWNER_TOKEN` | 个人 `owner` 通道及只读统计接口（`/api/stats`）的私有 Bearer 鉴权令牌（非空时生成隐式 `id: "owner"`、`role: "owner"` 密钥，可与 `DOKITOOL_API_KEYS_FILE` 并存；须为独立凭据且不得与其他密钥或摘要冲突） | 是 |

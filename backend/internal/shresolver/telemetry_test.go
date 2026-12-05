@@ -352,14 +352,7 @@ func TestValidatorDNSSingleflightAndCancellationIsolation(t *testing.T) {
 		t.Helper()
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
-			c.dnsInflight.mu.Lock()
-			f := c.dnsInflight.flights[host]
-			got := 0
-			if f != nil {
-				got = f.waiters
-			}
-			c.dnsInflight.mu.Unlock()
-			if got == want {
+			if c.dnsCache.cache.InflightWaiters(host) == want {
 				return
 			}
 			time.Sleep(2 * time.Millisecond)
@@ -552,9 +545,7 @@ func TestValidatorDNSSingleflightAndCancellationIsolation(t *testing.T) {
 	if _, _, err := c.checkPublicHostsWithTelemetry(context.Background(), hosts520); err != nil {
 		t.Fatalf("520-host LRU population failed: %v", err)
 	}
-	c.dnsCache.mu.Lock()
-	cachedLen := len(c.dnsCache.entries)
-	c.dnsCache.mu.Unlock()
+	cachedLen := c.dnsCache.len()
 	if cachedLen != maxValidatorDNSCacheEntries {
 		t.Fatalf("LRU cache size = %d, want %d", cachedLen, maxValidatorDNSCacheEntries)
 	}
