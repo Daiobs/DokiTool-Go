@@ -3,6 +3,7 @@ package shresolver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -547,4 +548,172 @@ func TestPullBrokerMultiNodeBurstThroughputComparison(t *testing.T) {
 	if hits2 != 12 {
 		t.Fatalf("2 nodes x 6 workers hits = %d, want 12 (zero fallback under 12-way burst)", hits2)
 	}
+}
+
+// TestPullBrokerInFlightNodeDisconnectTimeoutFallbackAndSiblingRecovery characterizes
+// C2-Lite's single-use lease boundary when a node disconnects AFTER claiming a task
+// and BEFORE posting /result:
+//  1. The claimed in-flight task is NOT seamlessly migrated/re-dispatched; it waits
+//     until its caller/wire deadline, cleans up pending, and records worker_timeout
+//     fallback (allowing Tokyo to fall back transparently).
+//  2. While that orphaned lease is waiting to expire, subsequent tasks immediately
+//     route to healthy sibling nodes with zero stall.
+//  3. connected_nodes reflects distinct active node_ids across (waiting ∪ pending):
+//     it stays at 2 while the disconnected node's lease is still pending, then drops
+//     to 1 once that lease expires; and multiple legacy nodes without -node-id fold
+//     into the single "default" bucket (connected_nodes == 1).
+func TestPullBrokerInFlightNodeDisconnectTimeoutFallbackAndSiblingRecovery(t *testing.T) {
+	b := newTestMultiNodeBroker(t, PullBrokerConfig{MaxCapacity: 16}).WithBilibili(true)
+	b.pullWait = 2 * time.Second
+	b.bilibiliTimeout = 220 * time.Millisecond
+
+	const (
+		testBVID = "BV1uv411q7Mv"
+		testCID  = int64(2026)
+	)
+	expUnix := wireNow + 7200
+	goodBiliPayload, err := json.Marshal(map[string]any{
+		"bvid":         testBVID,
+		"cid":          testCID,
+		"durl_quality": 80,
+		"durl_pieces": []map[string]any{
+			{"urls": []string{fmt.Sprintf("https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/12/34/2026/2026-1-80.mp4?deadline=%d", expUnix)}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	biliHeaders := func(nodeID string) map[string]string {
+		return map[string]string{
+			ProtocolHeader: "2",
+			TasksHeader:    "douyin,bilibili",
+			NodeIDHeader:   nodeID,
+		}
+	}
+
+	nodeACtx, cancelNodeA := context.WithCancel(t.Context())
+	defer cancelNodeA()
+	nodeBCtx, cancelNodeB := context.WithCancel(t.Context())
+	defer cancelNodeB()
+
+	// Node A: single worker that claims Bilibili job #1 and then vanishes without posting /result.
+	nodeAClaimed := make(chan PullJob, 1)
+	go func() {
+		rec := pullTestRequestWithHeaders(b, nodeACtx, ClaimPath, wireToken, nil, biliHeaders("sh-a"))
+		if rec.Code == http.StatusOK {
+			var j PullJob
+			if json.Unmarshal(rec.Body.Bytes(), &j) == nil {
+				nodeAClaimed <- j
+			}
+		}
+		// Simulate crash/disconnect: never posts ResultPath and never re-claims.
+	}()
+	waitForPullCount(t, b, 1)
+
+	// Dispatch task #1 with healthy parent context so the broker's own wire budget
+	// (b.bilibiliTimeout=220ms) expires rather than caller cancellation.
+	task1ErrCh := make(chan error, 1)
+	go func() {
+		_, err := b.ResolveBilibili(t.Context(), testBVID, testCID)
+		task1ErrCh <- err
+	}()
+	select {
+	case <-nodeAClaimed:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for sh-a to claim task #1")
+	}
+	cancelNodeA() // Node A is now completely disconnected with task #1 still in pending.
+
+	// Start healthy sibling Node B while Node A's orphaned task #1 is still in flight.
+	var nodeBServed atomic.Int32
+	var nodeBWG sync.WaitGroup
+	nodeBWG.Add(1)
+	go func() {
+		defer nodeBWG.Done()
+		for nodeBCtx.Err() == nil {
+			rec := pullTestRequestWithHeaders(b, nodeBCtx, ClaimPath, wireToken, nil, biliHeaders("sh-b"))
+			if rec.Code != http.StatusOK {
+				continue
+			}
+			var j PullJob
+			if json.Unmarshal(rec.Body.Bytes(), &j) != nil {
+				continue
+			}
+			nodeBServed.Add(1)
+			body, _ := json.Marshal(PullResult{PullJob: j, Result: goodBiliPayload})
+			_ = pullTestRequestWithHeaders(b, t.Context(), ResultPath, wireToken, body, nil)
+		}
+	}()
+	waitForPullCount(t, b, 1)
+
+	// While task #1 is still pending on vanished sh-a and sh-b is waiting,
+	// connected_nodes counts distinct active node IDs in (waiting ∪ pending) == 2.
+	snapDuring := b.ShanghaiStatsSnapshot()
+	if snapDuring.PendingTasks != 1 || snapDuring.WaitingWorkers != 1 || snapDuring.ConnectedNodes != 2 {
+		t.Fatalf("during orphaned lease: pending=%d waiting=%d connected_nodes=%d, want 1/1/2",
+			snapDuring.PendingTasks, snapDuring.WaitingWorkers, snapDuring.ConnectedNodes)
+	}
+
+	// Subsequent tasks #2 and #3 MUST immediately route to healthy sh-b and finish
+	// well before task #1's 220ms wire lease deadline expires.
+	siblingStart := time.Now()
+	for i := 0; i < 2; i++ {
+		play, err := b.ResolveBilibili(t.Context(), testBVID, testCID)
+		if err != nil || play == nil || len(play.DURLPieces) != 1 {
+			t.Fatalf("sibling task #%d failed while sh-a lease was orphaned: err=%v play=%+v", i+2, err, play)
+		}
+	}
+	if elapsed := time.Since(siblingStart); elapsed >= 180*time.Millisecond {
+		t.Fatalf("sibling tasks stalled waiting on vanished sh-a lease: elapsed=%v", elapsed)
+	}
+	if got := nodeBServed.Load(); got != 2 {
+		t.Fatalf("expected healthy sh-b to serve 2 subsequent tasks, got %d", got)
+	}
+
+	// Wait for task #1 to expire at the broker's wire deadline (no mid-flight redelivery).
+	select {
+	case err := <-task1ErrCh:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected orphaned task #1 to return DeadlineExceeded, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("orphaned task #1 did not expire cleanly")
+	}
+
+	// After task #1 expires, pending clears, worker_timeout fallback is recorded,
+	// and connected_nodes drops from 2 -> 1 (only healthy sh-b remains).
+	snapAfter := b.ShanghaiStatsSnapshot()
+	if snapAfter.PendingTasks != 0 || snapAfter.ConnectedNodes != 1 {
+		t.Fatalf("after lease expiry: pending=%d connected_nodes=%d, want 0/1",
+			snapAfter.PendingTasks, snapAfter.ConnectedNodes)
+	}
+	if snapAfter.Total.Hits != 2 || snapAfter.Total.Fallbacks != 1 || snapAfter.Total.FallbackReasons.WorkerTimeout != 1 {
+		t.Fatalf("unexpected outcome counters after disconnect: hits=%d fallbacks=%d worker_timeout=%d (want 2/1/1)",
+			snapAfter.Total.Hits, snapAfter.Total.Fallbacks, snapAfter.Total.FallbackReasons.WorkerTimeout)
+	}
+
+	cancelNodeB()
+	nodeBWG.Wait()
+
+	// Verify legacy folding semantics: 2 distinct workers omitting X-DokiTool-Shanghai-Node-ID
+	// report waiting_workers=2 but connected_nodes=1 (collapsed into DefaultPullNodeID="default").
+	legacyCtx, cancelLegacy := context.WithCancel(t.Context())
+	defer cancelLegacy()
+	var legacyWG sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		legacyWG.Add(1)
+		go func() {
+			defer legacyWG.Done()
+			_ = pullTestRequestWithHeaders(b, legacyCtx, ClaimPath, wireToken, nil, nil)
+		}()
+	}
+	waitForPullCount(t, b, 2)
+	legacySnap := b.ShanghaiStatsSnapshot()
+	if legacySnap.WaitingWorkers != 2 || legacySnap.ConnectedNodes != 1 {
+		t.Fatalf("legacy headerless workers: waiting=%d connected_nodes=%d, want 2/1",
+			legacySnap.WaitingWorkers, legacySnap.ConnectedNodes)
+	}
+	cancelLegacy()
+	legacyWG.Wait()
 }
