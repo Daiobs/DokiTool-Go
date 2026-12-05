@@ -148,6 +148,7 @@ EXPECTED_RUNTIME_CONFIG_REQUIRED = [
     "shanghai_bilibili",
     "bilibili_dash",
     "youtube_helper",
+    "ejs_mode",
     "xhs_transport",
     "ytdlp_enabled",
     "ytdlp_generic_enabled",
@@ -157,6 +158,15 @@ EXPECTED_RUNTIME_CONFIG_REQUIRED = [
 ]
 EXPECTED_DAILY_LATENCY_REQUIRED = ["p50_ms", "p95_ms", "max_ms"]
 EXPECTED_DAILY_PLATFORM_REQUIRED = ["total", "ok", "failed", "by_code", "p95_ms"]
+EXPECTED_DAILY_PLATFORM_OPTIONAL = (
+    "cache_hits",
+    "p50_ms",
+    "max_ms",
+    "cold_ok",
+    "cold_p50_ms",
+    "cold_p95_ms",
+    "cold_max_ms",
+)
 EXPECTED_DAILY_BUCKET_REQUIRED = [
     "date",
     "total",
@@ -400,9 +410,14 @@ def check_openapi_structure(
         for p in resolved_params:
             require(p.get("in") == "query", f"Parameter {p['name']} on {path_name} must have in='query'")
 
-        # Status codes & 401/429 contract check
+        # Status codes & 401/403/429 contract check
         responses = op.get("responses") or {}
-        expected_codes = common_statuses | (parse_extra_statuses if path_name in {"/api/parse", "/api/resolve"} else set())
+        if path_name in {"/api/parse", "/api/resolve"}:
+            expected_codes = common_statuses | parse_extra_statuses
+        elif path_name in {"/api/stats", "/api/monitor/patrol"}:
+            expected_codes = common_statuses | {"403"}
+        else:
+            expected_codes = common_statuses
         require(
             set(responses.keys()) == expected_codes,
             f"Status codes mismatch on {path_name}: got {sorted(responses.keys())}, expected {sorted(expected_codes)}",
@@ -411,19 +426,32 @@ def check_openapi_structure(
             responses["401"].get("$ref") == "#/components/responses/UnauthorizedFailure",
             f"{path_name} 401 must reference UnauthorizedFailure",
         )
+        if path_name in {"/api/stats", "/api/monitor/patrol"}:
+            require(
+                responses["403"].get("$ref") == "#/components/responses/ForbiddenFailure",
+                f"{path_name} 403 must reference ForbiddenFailure",
+            )
         require(
             responses["429"].get("$ref") == "#/components/responses/RateLimitedFailure",
             f"{path_name} 429 must reference RateLimitedFailure",
         )
 
-    # Verify 429 Retry-After header & 401 INVALID_INPUT wire contract
+    # Verify 429 Retry-After header, 401 UNAUTHORIZED + WWW-Authenticate, and 403 FORBIDDEN contracts
     rate_resp = spec["components"]["responses"]["RateLimitedFailure"]
     require("Retry-After" in (rate_resp.get("headers") or {}), "RateLimitedFailure must declare Retry-After header")
+    unauth_resp = spec["components"]["responses"]["UnauthorizedFailure"]
+    require("WWW-Authenticate" in (unauth_resp.get("headers") or {}), "UnauthorizedFailure must declare WWW-Authenticate header")
     unauth_schema = spec["components"]["schemas"]["UnauthorizedError"]
     require(
-        unauth_schema["properties"]["code"].get("const") == "INVALID_INPUT"
+        unauth_schema["properties"]["code"].get("const") == "UNAUTHORIZED"
         and unauth_schema["properties"]["retryable"].get("const") is False,
-        "401 UnauthorizedError must fix code='INVALID_INPUT' and retryable=false",
+        "401 UnauthorizedError must fix code='UNAUTHORIZED' and retryable=false",
+    )
+    forb_schema = spec["components"]["schemas"]["ForbiddenError"]
+    require(
+        forb_schema["properties"]["code"].get("const") == "FORBIDDEN"
+        and forb_schema["properties"]["retryable"].get("const") is False,
+        "403 ForbiddenError must fix code='FORBIDDEN' and retryable=false",
     )
 
     # Parity check with docs/schema/unified-v1/unified-v1.schema.json
@@ -479,10 +507,29 @@ def check_openapi_structure(
             f"StatsPlatform pattern must accept platform id {pid!r}",
         )
     wire_error_codes = set(comp_schemas["APIError"]["properties"]["code"]["enum"])
+    expected_stats_outcomes = {
+        "OK",
+        "INVALID_INPUT",
+        "UNSUPPORTED_PLATFORM",
+        "NO_MEDIA",
+        "CONTENT_UNAVAILABLE",
+        "UPSTREAM_INVALID_RESPONSE",
+        "UPSTREAM_UNAVAILABLE",
+        "UPSTREAM_TIMEOUT",
+        "UPSTREAM_BLOCKED",
+        "RATE_LIMITED",
+        "SERVICE_NOT_CONFIGURED",
+        "INTERNAL_ERROR",
+        "UNAUTHORIZED",
+        "FORBIDDEN",
+        "METHOD_NOT_ALLOWED",
+        "SCHEMA_VERSION_MISMATCH",
+    }
     require(
-        set(comp_schemas["StatsOutcomeCode"]["enum"]) == (wire_error_codes | {"OK", "UNAUTHORIZED"})
-        and len(comp_schemas["StatsOutcomeCode"]["enum"]) == 13,
-        "StatsOutcomeCode enum must equal {'OK', 'UNAUTHORIZED'} union all 11 APIError wire codes",
+        set(comp_schemas["StatsOutcomeCode"]["enum"]) == expected_stats_outcomes
+        and len(comp_schemas["StatsOutcomeCode"]["enum"]) == 16
+        and (expected_stats_outcomes - {"OK"}) <= wire_error_codes,
+        "StatsOutcomeCode enum must equal the 16 closed-set outcomes and be a subset of APIError wire codes union OK",
     )
     require(comp_schemas["StatsChannel"]["enum"] == ["anonymous", "owner"], "StatsChannel enum mismatch")
     require(
@@ -566,16 +613,17 @@ def check_openapi_structure(
         runtime_snap.get("additionalProperties") is False
         and runtime_snap.get("required") == EXPECTED_RUNTIME_CONFIG_REQUIRED
         and list(runtime_props.keys()) == EXPECTED_RUNTIME_CONFIG_REQUIRED,
-        "RuntimeConfigSnapshot must require the exact 11 fields with additionalProperties=false",
+        "RuntimeConfigSnapshot must require the exact 12 fields with additionalProperties=false",
     )
     require(
         runtime_props["version"].get("type") == "string"
         and runtime_props["shanghai_mode"].get("enum") == ["off", "direct", "pull"]
+        and runtime_props["ejs_mode"].get("enum") == ["off", "oneshot", "pool"]
         and runtime_props["xhs_transport"].get("enum") == ["standard", "chrome131", "chrome146", "chrome150"],
-        "RuntimeConfigSnapshot version/shanghai_mode/xhs_transport schema mismatch",
+        "RuntimeConfigSnapshot version/shanghai_mode/ejs_mode/xhs_transport schema mismatch",
     )
     for bool_field in EXPECTED_RUNTIME_CONFIG_REQUIRED:
-        if bool_field not in {"version", "shanghai_mode", "xhs_transport"}:
+        if bool_field not in {"version", "shanghai_mode", "ejs_mode", "xhs_transport"}:
             require(
                 runtime_props[bool_field].get("type") == "boolean",
                 f"RuntimeConfigSnapshot.{bool_field} must be boolean",
@@ -601,10 +649,10 @@ def check_openapi_structure(
     require(
         daily_plat.get("additionalProperties") is False
         and daily_plat.get("required") == EXPECTED_DAILY_PLATFORM_REQUIRED
-        and list(daily_plat_props.keys()) == EXPECTED_DAILY_PLATFORM_REQUIRED,
-        "DailyPlatformStats must require total, ok, failed, by_code, p95_ms with additionalProperties=false",
+        and set(daily_plat_props.keys()) == set(EXPECTED_DAILY_PLATFORM_REQUIRED) | set(EXPECTED_DAILY_PLATFORM_OPTIONAL),
+        "DailyPlatformStats must require total, ok, failed, by_code, p95_ms plus optional cache/cold latency fields with additionalProperties=false",
     )
-    for int_field in ("total", "ok", "failed", "p95_ms"):
+    for int_field in ("total", "ok", "failed", "p95_ms") + EXPECTED_DAILY_PLATFORM_OPTIONAL:
         require(
             daily_plat_props[int_field].get("type") == "integer"
             and daily_plat_props[int_field].get("minimum") == 0,
@@ -958,13 +1006,13 @@ def check_with_jsonschema(spec: dict, require_installed: bool = True) -> dict:
     # Synthetic positive & negative checks for 401, 429, /api/platforms, and /api/stats
     require(not list(unauth_val.iter_errors({
         "schema_version": "1.0",
-        "code": "INVALID_INPUT",
-        "error": {"code": "INVALID_INPUT", "message": "认证凭据无效", "retryable": False},
+        "code": "UNAUTHORIZED",
+        "error": {"code": "UNAUTHORIZED", "message": "认证凭据无效", "retryable": False},
     })), "Valid 401 payload rejected")
     require(bool(list(unauth_val.iter_errors({
         "schema_version": "1.0",
-        "code": "INVALID_INPUT",
-        "error": {"code": "INVALID_INPUT", "message": "认证凭据无效", "retryable": True},
+        "code": "UNAUTHORIZED",
+        "error": {"code": "UNAUTHORIZED", "message": "认证凭据无效", "retryable": True},
     }))), "Invalid retryable=true 401 payload must be rejected")
 
     require(not list(ratelimit_val.iter_errors({
@@ -1097,6 +1145,7 @@ def check_with_jsonschema(spec: dict, require_installed: bool = True) -> dict:
         "shanghai_bilibili": True,
         "bilibili_dash": False,
         "youtube_helper": True,
+        "ejs_mode": "pool",
         "xhs_transport": "chrome131",
         "ytdlp_enabled": True,
         "ytdlp_generic_enabled": False,
@@ -1548,7 +1597,7 @@ def validate_doc_json_blocks(
             errs = list(stats_val.iter_errors(obj))
         elif code == "RATE_LIMITED":
             errs = list(ratelimit_val.iter_errors(obj))
-        elif code == "INVALID_INPUT" and (obj.get("error") or {}).get("retryable") is False:
+        elif code == "UNAUTHORIZED" and (obj.get("error") or {}).get("retryable") is False:
             errs = list(unauth_val.iter_errors(obj))
         else:
             errs = list(failure_val.iter_errors(obj))
@@ -1757,8 +1806,8 @@ def check_caddy_whitelist() -> int:
 
     catchall_block = caddy[idx_catchall:idx_source]
     expected_404_json = (
-        '{"schema_version":"1.0","code":"INVALID_INPUT",'
-        '"error":{"code":"INVALID_INPUT","message":"接口不存在"}}'
+        '{"schema_version":"1.0","code":"NOT_FOUND",'
+        '"error":{"code":"NOT_FOUND","message":"接口不存在"}}'
     )
     require(
         'header Content-Type "application/json; charset=utf-8"' in catchall_block
@@ -2192,7 +2241,7 @@ def check_batch_downloader_behavior() -> dict:
             self.wfile.write(body)
 
     retry_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Retry503Handler)
-    retry_thread = threading.Thread(target=retry_srv.serve_forever, daemon=True)
+    retry_thread = threading.Thread(target=retry_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     retry_thread.start()
     try:
         rclient = mod.AgentClient(f"http://127.0.0.1:{retry_srv.server_port}", "t" * 64, threading.Event())
@@ -2242,8 +2291,8 @@ def check_batch_downloader_behavior() -> dict:
                 if self.headers.get("Authorization") != f"Bearer {test_token}":
                     body = json.dumps({
                         "schema_version": "1.0",
-                        "code": "INVALID_INPUT",
-                        "error": {"code": "INVALID_INPUT", "message": "unauthorized", "retryable": False},
+                        "code": "UNAUTHORIZED",
+                        "error": {"code": "UNAUTHORIZED", "message": "unauthorized", "retryable": False},
                     }).encode("utf-8")
                     self.send_response(401)
                     self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -2352,7 +2401,7 @@ def check_batch_downloader_behavior() -> dict:
             self.end_headers()
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockHandler)
-    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     server_thread.start()
     prev_token = os.environ.get("DOKITOOL_OWNER_TOKEN")
     os.environ["DOKITOOL_OWNER_TOKEN"] = test_token
@@ -2514,7 +2563,7 @@ def check_batch_downloader_behavior() -> dict:
                     self.end_headers()
 
             cr01_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CR01Handler)
-            cr01_thread = threading.Thread(target=cr01_srv.serve_forever, daemon=True)
+            cr01_thread = threading.Thread(target=cr01_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             cr01_thread.start()
             try:
                 cr01_origin = f"http://127.0.0.1:{cr01_srv.server_port}"

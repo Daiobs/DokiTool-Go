@@ -6,27 +6,57 @@ import (
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/ytengine"
 )
 
+// EJSPoolRecycleReasonsSnapshot is the stable HTTP /api/stats DTO for EJS worker
+// retirement counts across a closed set of reasons.
+type EJSPoolRecycleReasonsSnapshot struct {
+	MaxRequests    uint64 `json:"max_requests"`
+	Unhealthy      uint64 `json:"unhealthy"`
+	StaleEOF       uint64 `json:"stale_eof"`
+	BurstIdleEvict uint64 `json:"burst_idle_evict"`
+	RolloverEvict  uint64 `json:"rollover_evict"`
+	TimeoutKill    uint64 `json:"timeout_kill"`
+}
+
+// EJSPoolStatsSnapshot is the stable HTTP /api/stats DTO for persistent Deno EJS
+// worker pool occupancy, warm-hit vs compile counts, and solve timings.
+type EJSPoolStatsSnapshot struct {
+	Mode              string                        `json:"mode"`
+	MaxWorkers        int                           `json:"max_workers"`
+	ActiveWorkers     int                           `json:"active_workers"`
+	IdleWorkers       int                           `json:"idle_workers"`
+	SpawningWorkers   int                           `json:"spawning_workers"`
+	PoolWarmHits      uint64                        `json:"pool_warm_hits"`
+	PoolCompiles      uint64                        `json:"pool_compiles"`
+	ColdSpawns        uint64                        `json:"cold_spawns"`
+	StaleEOFRetries   uint64                        `json:"stale_eof_retries"`
+	OneshotSolves     uint64                        `json:"oneshot_solves"`
+	SolveLatencySumMS uint64                        `json:"solve_latency_sum_ms"`
+	SolveLatencyMaxMS uint64                        `json:"solve_latency_max_ms"`
+	RecyclesByReason  EJSPoolRecycleReasonsSnapshot `json:"recycles_by_reason"`
+}
+
 // YouTubeHelperStatsSnapshot is the stable HTTP /api/stats DTO for YouTube helper
 // refresh/cooldown/LRU telemetry, decoupled from internal/platform/youtube.
 type YouTubeHelperStatsSnapshot struct {
-	Enabled              bool   `json:"enabled"`
-	DisabledByConfig     bool   `json:"disabled_by_config"`
-	ActivePlayerCached   bool   `json:"active_player_cached"`
-	ActiveVariant        string `json:"active_variant"`
-	RefreshAttempts      uint64 `json:"refresh_attempts"`
-	RefreshSuccesses     uint64 `json:"refresh_successes"`
-	RefreshFailures      uint64 `json:"refresh_failures"`
-	CooldownSkips        uint64 `json:"cooldown_skips"`
-	ConsecutiveFailures  int    `json:"consecutive_failures"`
-	InCooldown           bool   `json:"in_cooldown"`
-	ChallengeLRUEntries  int    `json:"challenge_lru_entries"`
-	ChallengeLRUHits     uint64 `json:"challenge_lru_hits"`
-	ChallengeLRUMisses   uint64 `json:"challenge_lru_misses"`
-	FinalizeRequests     uint64 `json:"finalize_requests"`
-	FinalizeOK           uint64 `json:"finalize_ok"`
-	FinalizeErrors       uint64 `json:"finalize_errors"`
-	FinalizeLatencySumMS uint64 `json:"finalize_latency_sum_ms"`
-	FinalizeLatencyMaxMS uint64 `json:"finalize_latency_max_ms"`
+	Enabled              bool                 `json:"enabled"`
+	DisabledByConfig     bool                 `json:"disabled_by_config"`
+	ActivePlayerCached   bool                 `json:"active_player_cached"`
+	ActiveVariant        string               `json:"active_variant"`
+	RefreshAttempts      uint64               `json:"refresh_attempts"`
+	RefreshSuccesses     uint64               `json:"refresh_successes"`
+	RefreshFailures      uint64               `json:"refresh_failures"`
+	CooldownSkips        uint64               `json:"cooldown_skips"`
+	ConsecutiveFailures  int                  `json:"consecutive_failures"`
+	InCooldown           bool                 `json:"in_cooldown"`
+	ChallengeLRUEntries  int                  `json:"challenge_lru_entries"`
+	ChallengeLRUHits     uint64               `json:"challenge_lru_hits"`
+	ChallengeLRUMisses   uint64               `json:"challenge_lru_misses"`
+	FinalizeRequests     uint64               `json:"finalize_requests"`
+	FinalizeOK           uint64               `json:"finalize_ok"`
+	FinalizeErrors       uint64               `json:"finalize_errors"`
+	FinalizeLatencySumMS uint64               `json:"finalize_latency_sum_ms"`
+	FinalizeLatencyMaxMS uint64               `json:"finalize_latency_max_ms"`
+	EJSPool              EJSPoolStatsSnapshot `json:"ejs_pool"`
 }
 
 // YouTubeHelperStatsSource provides a point-in-time redacted YouTube helper telemetry snapshot.
@@ -174,6 +204,15 @@ type ShanghaiStatsSnapshot struct {
 	ByPlatform     ShanghaiPlatformBreakdown `json:"by_platform"`
 }
 
+func normalizeEJSMode(raw string) string {
+	switch raw {
+	case "pool", "oneshot":
+		return raw
+	default:
+		return "off"
+	}
+}
+
 func toAPIYouTubeHelperStats(in apitelemetry.YouTubeHelperStats) YouTubeHelperStatsSnapshot {
 	return YouTubeHelperStatsSnapshot{
 		Enabled:              in.Enabled,
@@ -194,6 +233,28 @@ func toAPIYouTubeHelperStats(in apitelemetry.YouTubeHelperStats) YouTubeHelperSt
 		FinalizeErrors:       in.FinalizeErrors,
 		FinalizeLatencySumMS: in.FinalizeLatencySumMS,
 		FinalizeLatencyMaxMS: in.FinalizeLatencyMaxMS,
+		EJSPool: EJSPoolStatsSnapshot{
+			Mode:              normalizeEJSMode(in.EJSPool.Mode),
+			MaxWorkers:        in.EJSPool.MaxWorkers,
+			ActiveWorkers:     in.EJSPool.ActiveWorkers,
+			IdleWorkers:       in.EJSPool.IdleWorkers,
+			SpawningWorkers:   in.EJSPool.SpawningWorkers,
+			PoolWarmHits:      in.EJSPool.PoolWarmHits,
+			PoolCompiles:      in.EJSPool.PoolCompiles,
+			ColdSpawns:        in.EJSPool.ColdSpawns,
+			StaleEOFRetries:   in.EJSPool.StaleEOFRetries,
+			OneshotSolves:     in.EJSPool.OneshotSolves,
+			SolveLatencySumMS: in.EJSPool.SolveLatencySumMS,
+			SolveLatencyMaxMS: in.EJSPool.SolveLatencyMaxMS,
+			RecyclesByReason: EJSPoolRecycleReasonsSnapshot{
+				MaxRequests:    in.EJSPool.RecyclesByReason.MaxRequests,
+				Unhealthy:      in.EJSPool.RecyclesByReason.Unhealthy,
+				StaleEOF:       in.EJSPool.RecyclesByReason.StaleEOF,
+				BurstIdleEvict: in.EJSPool.RecyclesByReason.BurstIdleEvict,
+				RolloverEvict:  in.EJSPool.RecyclesByReason.RolloverEvict,
+				TimeoutKill:    in.EJSPool.RecyclesByReason.TimeoutKill,
+			},
+		},
 	}
 }
 

@@ -70,7 +70,7 @@ snap.example.com {
     handle /api/* {
         header Content-Type "application/json; charset=utf-8"
         header Cache-Control "no-store"
-        respond `{"schema_version":"1.0","code":"INVALID_INPUT","error":{"code":"INVALID_INPUT","message":"接口不存在"}}` 404
+        respond `{"schema_version":"1.0","code":"NOT_FOUND","error":{"code":"NOT_FOUND","message":"接口不存在"}}` 404
     }
     handle @source {
         respond 404

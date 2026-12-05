@@ -1697,9 +1697,9 @@ func TestServeAPIKeysFileStartupValidationAndSIGHUPHotReload(t *testing.T) {
 			t.Fatalf("pre-reload agentV1 /api/parse got code=%d err=%v, want 400", code, reqErr)
 		}
 	}
-	// Agent role cannot read /api/stats (401 -> unauthorized=1, requests_total=3).
-	if code, _, reqErr := doSubReq("/api/stats", agentV1); reqErr != nil || code != http.StatusUnauthorized {
-		t.Fatalf("agentV1 /api/stats got code=%d err=%v, want 401", code, reqErr)
+	// Agent role cannot read /api/stats (403 FORBIDDEN -> unauthorized=1, requests_total=3).
+	if code, _, reqErr := doSubReq("/api/stats", agentV1); reqErr != nil || code != http.StatusForbidden {
+		t.Fatalf("agentV1 /api/stats got code=%d err=%v, want 403", code, reqErr)
 	}
 
 	// Write V2 manifest (rotate agent-bot to agentV2 with concurrency=6, add friend-new) and send SIGHUP!

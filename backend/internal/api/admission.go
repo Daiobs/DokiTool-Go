@@ -31,12 +31,15 @@ const (
 	tiktokHelper
 	statsRoute
 	patrolRoute
+	healthRoute
 	routeCount
 )
 
 // Match the same exact escaped paths for admission and dispatch.
 func classify(path string) route {
 	switch path {
+	case "/healthz":
+		return healthRoute
 	case "/api/parse", "/api/resolve":
 		return parser
 	case "/api/youtube/context", "/api/youtube/finalize":
@@ -301,9 +304,14 @@ func (w *parseStatusWriter) Unwrap() http.ResponseWriter {
 }
 
 func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	ensureRequestID(w, r)
 	wallStart := time.Now()
 	path := r.URL.EscapedPath()
 	kind := classify(path)
+	if kind == healthRoute {
+		serveHealthz(w, r)
+		return
+	}
 	client := a.client(r)
 	// These headers authenticate only this hop and never belong to an upstream.
 	r.Header.Del(edgeHeader)
@@ -364,7 +372,7 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if kind == patrolRoute {
 				msg = "当前凭据无权访问巡检接口"
 			}
-			rejectUnauthorizedWithMessage(w, r, kind, msg)
+			rejectForbiddenWithMessage(w, r, kind, msg)
 			return
 		}
 		r = r.WithContext(withAuthenticatedKey(r.Context(), key, true))
@@ -575,7 +583,7 @@ func (a *admission) serveAuthenticated(
 			return
 		}
 		key.recordUnauthorized()
-		rejectUnauthorizedWithMessage(w, r, kind, "当前凭据无权访问该平台")
+		rejectForbiddenWithMessage(w, r, kind, "当前凭据无权访问该平台")
 		return
 	}
 	var parsedPlatform string
@@ -604,8 +612,8 @@ func (a *admission) serveAuthenticated(
 				return
 			}
 			key.recordUnauthorized()
-			a.stats.recordParseWithMeta(statsPlat, OutcomeUnauthorized, ChannelOwner, reqMeta, time.Since(wallStart))
-			rejectUnauthorizedWithMessage(w, r, kind, "当前凭据无权访问该平台")
+			a.stats.recordParseWithMeta(statsPlat, OutcomeForbidden, ChannelOwner, reqMeta, time.Since(wallStart))
+			rejectForbiddenWithMessage(w, r, kind, "当前凭据无权访问该平台")
 			return
 		}
 	}
@@ -695,7 +703,7 @@ func (a *admission) selectUncachedParsePool(path, rawQuery string) (*pool, strin
 	if traitsForPlatform(p).slowEngine {
 		return a.slow, ""
 	}
-	if path == "/api/resolve" {
+	if path == "/api/resolve" && p == "bilibili" {
 		return a.resolve, p
 	}
 	return a.public, p
@@ -1494,6 +1502,7 @@ func rejectUnauthorized(w http.ResponseWriter, r *http.Request, kind route) {
 }
 
 func rejectUnauthorizedWithMessage(w http.ResponseWriter, r *http.Request, kind route, message string) {
+	w.Header().Set("WWW-Authenticate", `Bearer realm="dokitool"`)
 	payload := unified.Object{"code": http.StatusUnauthorized, "msg": message, "data": nil}
 	if kind == parser || kind == catalogRoute || kind == youtubeHelper || kind == tiktokHelper || kind == statsRoute || kind == patrolRoute {
 		payload = contractErrorForStatus(http.StatusUnauthorized, message)
@@ -1508,17 +1517,34 @@ func rejectUnauthorizedWithMessage(w http.ResponseWriter, r *http.Request, kind 
 	send(w, http.StatusUnauthorized, payload)
 }
 
+func rejectForbiddenWithMessage(w http.ResponseWriter, r *http.Request, kind route, message string) {
+	payload := unified.Object{"code": http.StatusForbidden, "msg": message, "data": nil}
+	if kind == parser || kind == catalogRoute || kind == youtubeHelper || kind == tiktokHelper || kind == statsRoute || kind == patrolRoute {
+		payload = contractErrorWithCode(OutcomeForbidden, message, false)
+	}
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	send(w, http.StatusForbidden, payload)
+}
+
 func rejectAdmission(w http.ResponseWriter, r *http.Request, kind route, status, retry int) {
 	label := "解析"
 	code, message := "RATE_LIMITED", label+"请求过于频繁，请稍后重试"
 	if status == http.StatusServiceUnavailable {
 		code, message = "SERVICE_NOT_CONFIGURED", label+"服务暂时不可用，请稍后重试"
 	}
-	w.Header().Set("Retry-After", strconv.Itoa(retry))
+	if status == http.StatusTooManyRequests && retry > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(retry))
+	}
 	payload := unified.Object{"code": status, "msg": message, "data": nil}
 	if kind == parser || kind == catalogRoute || kind == youtubeHelper || kind == tiktokHelper || kind == statsRoute || kind == patrolRoute {
-		payload = unified.ContractError(code, message, status == 429)
-		if status == 429 {
+		payload = contractErrorWithCode(code, message, status == http.StatusTooManyRequests)
+		if status == http.StatusTooManyRequests {
 			unified.Map(payload["error"])["retry_after_seconds"] = retry
 		}
 	}

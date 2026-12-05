@@ -67,6 +67,9 @@ var routePolicies = [routeCount]routePolicy{
 	patrolRoute: {
 		nonPlatformReason: "owner-only read-only platform patrol snapshot endpoint",
 	},
+	healthRoute: {
+		nonPlatformReason: "lightweight liveness probe performing zero upstream calls",
+	},
 }
 
 func policyForRoute(kind route) routePolicy {
@@ -93,8 +96,8 @@ func (h *Handler) enforcePlatformPolicy(w http.ResponseWriter, r *http.Request, 
 		if authKey, viaAdm := authKeyFromContext(r.Context()); authKey != nil && !viaAdm {
 			authKey.recordUnauthorized()
 		}
-		sendError(w, http.StatusUnauthorized, "当前凭据无权访问该平台")
-		return false, OutcomeUnauthorized
+		sendForbidden(w, "当前凭据无权访问该平台")
+		return false, OutcomeForbidden
 	}
 
 	if pol.enforceKillSwitch && h != nil && h.cb.IsDisabled(platform) {

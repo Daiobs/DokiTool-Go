@@ -15,6 +15,7 @@ import (
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/fetch"
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/telemetry"
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/unified"
+	"github.com/Brilliant666/DokiTool-Go/backend/internal/ytengine"
 )
 
 const (
@@ -28,6 +29,18 @@ const (
 
 	// MaxFinalizeFormatEntries caps combined formats[] + adaptiveFormats[] entries at 256.
 	MaxFinalizeFormatEntries = 256
+
+	// MaxFinalizeDistinctNChallenges caps distinct n challenges per finalize request.
+	MaxFinalizeDistinctNChallenges = 64
+
+	// MaxFinalizeDistinctSChallenges caps distinct signatureCipher s challenges per finalize request.
+	MaxFinalizeDistinctSChallenges = 64
+
+	// MaxFinalizeTotalDistinctChallenges caps combined distinct (n + s) challenges per
+	// finalize request so a single anonymous burst cannot flush the 4096-entry global
+	// challengeLRU or amplify Deno solver CPU while leaving ample headroom above real
+	// multi-codec YouTube responses (~30-50 distinct challenges).
+	MaxFinalizeTotalDistinctChallenges = 96
 
 	// MaxFinalizeTitleRunes caps sanitized finalize title/author strings at 200 runes.
 	MaxFinalizeTitleRunes = 200
@@ -384,6 +397,12 @@ func (h *Helper) HelperStatsSnapshot() HelperStatsSnapshot {
 	consecFail := h.consecutiveFailures
 	inCooldown := h.isInCooldownLocked(now)
 	h.mu.Unlock()
+	var poolStats telemetry.EJSPoolStats
+	if h.sandbox != nil {
+		poolStats = h.sandbox.PoolStatsSnapshot()
+	} else {
+		poolStats = telemetry.EJSPoolStats{Mode: "off"}
+	}
 	return HelperStatsSnapshot{
 		Enabled:              true,
 		DisabledByConfig:     h.disabled.Load(),
@@ -403,7 +422,17 @@ func (h *Helper) HelperStatsSnapshot() HelperStatsSnapshot {
 		FinalizeErrors:       h.finalizeErrors.Load(),
 		FinalizeLatencySumMS: h.finalizeLatencyNsSum.Load() / 1_000_000,
 		FinalizeLatencyMaxMS: h.finalizeLatencyNsMax.Load() / 1_000_000,
+		EJSPool:              poolStats,
 	}
+}
+
+// EJSSlotStatsSnapshot delegates to the underlying EJSSandbox dynamic slot pool
+// so api.Stats can reflect both anonymous and authenticated EJS slot contention.
+func (h *Helper) EJSSlotStatsSnapshot() ytengine.SlotStatsSnapshot {
+	if h == nil || h.sandbox == nil {
+		return ytengine.SlotStatsSnapshot{}
+	}
+	return h.sandbox.StatsSnapshot()
 }
 
 func (h *Helper) recordFinalize(ok bool, elapsed time.Duration) {
@@ -435,7 +464,9 @@ func (h *Helper) Context(ctx context.Context) (unified.Object, int) {
 		return unified.ContractError("SERVICE_NOT_CONFIGURED", "YouTube 助手服务尚未配置", false), http.StatusServiceUnavailable
 	}
 	if h.disabled.Load() {
-		return unified.ContractError("UPSTREAM_UNAVAILABLE", "YouTube上游服务暂时响应异常，已触发快速保护，请稍后重试", true), http.StatusServiceUnavailable
+		payload := unified.ContractError("UPSTREAM_UNAVAILABLE", "YouTube上游服务暂时响应异常，已触发快速保护，请稍后重试", true)
+		unified.Map(payload["error"])["retry_after_seconds"] = 30
+		return payload, http.StatusServiceUnavailable
 	}
 	entry, err := h.ensureActivePlayer(ctx)
 	if err != nil {

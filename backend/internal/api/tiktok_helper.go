@@ -59,6 +59,14 @@ func (h *Handler) serveTikTokHelper(w http.ResponseWriter, r *http.Request) {
 		sendError(w, 409, schemaVersionConflictMessage(r.Context()))
 		return
 	}
+	if isCrossSiteFetch(r) {
+		sendForbidden(w, "禁止跨站调用该接口")
+		return
+	}
+	if !isJSONContentType(r.Header.Get("Content-Type")) {
+		sendError(w, http.StatusUnsupportedMediaType, "仅支持 application/json 请求体")
+		return
+	}
 	if r.Body == nil {
 		if r.ProtoMajor == 1 {
 			r.Close = true
@@ -78,7 +86,7 @@ func (h *Handler) serveTikTokHelper(w http.ResponseWriter, r *http.Request) {
 		}
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			sendError(w, 400, "请求体超出 512 KiB 限制")
+			sendError(w, http.StatusRequestEntityTooLarge, "请求体超出 512 KiB 限制")
 		} else {
 			sendError(w, 400, "读取请求体失败")
 		}

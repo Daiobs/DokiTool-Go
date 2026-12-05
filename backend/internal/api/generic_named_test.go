@@ -353,9 +353,9 @@ func TestGenericAPIKeyPlatformScopeEnforcement(t *testing.T) {
 
 	target := "https://vimeo.com/246810"
 
-	// 1. Restricted friend key without "ytdlp_generic" rejected with 401 BEFORE invoking adapter.
+	// 1. Restricted friend key without "ytdlp_generic" rejected with 403 FORBIDDEN BEFORE invoking adapter.
 	w := doReq("198.51.100.10", friendDeniedTok, target)
-	if w.Code != http.StatusUnauthorized || genericCalls.Load() != 0 {
+	if w.Code != http.StatusForbidden || genericCalls.Load() != 0 {
 		t.Fatalf("friend-core-only cold generic status=%d calls=%d body=%s", w.Code, genericCalls.Load(), w.Body.String())
 	}
 
@@ -365,10 +365,10 @@ func TestGenericAPIKeyPlatformScopeEnforcement(t *testing.T) {
 		t.Fatalf("owner generic status=%d calls=%d body=%s", w.Code, genericCalls.Load(), w.Body.String())
 	}
 
-	// 3. Restricted friend key STILL rejected with 401 even when entry is warm in cache!
+	// 3. Restricted friend key STILL rejected with 403 FORBIDDEN even when entry is warm in cache!
 	w = doReq("198.51.100.10", friendDeniedTok, target)
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("friend-core-only warm cache generic status=%d, want 401: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("friend-core-only warm cache generic status=%d, want 403: %s", w.Code, w.Body.String())
 	}
 
 	// 4. Restricted friend key WITH "ytdlp_generic", unrestricted agent key, and anonymous caller ALL succeed via cache!
@@ -392,7 +392,7 @@ func TestGenericAPIKeyPlatformScopeEnforcement(t *testing.T) {
 	if deniedSnap.Unauthorized != 2 {
 		t.Fatalf("friend-core-only unauthorized=%d, want 2", deniedSnap.Unauthorized)
 	}
-	var vimeoOwnerOK, vimeoAnonOK, unknownUnauth uint64
+	var vimeoOwnerOK, vimeoAnonOK, unknownForbidden uint64
 	for _, cell := range snap.Requests.ByPlatformCodeChannel {
 		if cell.Platform == PlatformGeneric {
 			t.Fatalf("internal sentinel %q leaked into stats: %+v", PlatformGeneric, cell)
@@ -403,14 +403,14 @@ func TestGenericAPIKeyPlatformScopeEnforcement(t *testing.T) {
 		if cell.Platform == "vimeo" && cell.Code == "OK" && cell.Channel == ChannelAnonymous {
 			vimeoAnonOK = cell.Count
 		}
-		if cell.Platform == PlatformUnknown && cell.Code == OutcomeUnauthorized {
-			unknownUnauth += cell.Count
+		if cell.Platform == PlatformUnknown && cell.Code == OutcomeForbidden {
+			unknownForbidden += cell.Count
 		}
 	}
-	// owner miss + friend-with-generic cache hit + agent-all cache hit = 3 owner OK; 1 anon OK.
-	if vimeoOwnerOK != 3 || vimeoAnonOK != 1 || unknownUnauth != 2 {
-		t.Fatalf("unexpected stats counts: vimeoOwnerOK=%d vimeoAnonOK=%d unknownUnauth=%d cells=%+v",
-			vimeoOwnerOK, vimeoAnonOK, unknownUnauth, snap.Requests.ByPlatformCodeChannel)
+	// owner miss + friend-with-generic cache hit + agent-all cache hit = 3 owner OK; 1 anon OK; 2 scoped 403 FORBIDDEN.
+	if vimeoOwnerOK != 3 || vimeoAnonOK != 1 || unknownForbidden != 2 {
+		t.Fatalf("unexpected stats counts: vimeoOwnerOK=%d vimeoAnonOK=%d unknownForbidden=%d cells=%+v",
+			vimeoOwnerOK, vimeoAnonOK, unknownForbidden, snap.Requests.ByPlatformCodeChannel)
 	}
 }
 

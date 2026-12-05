@@ -50,9 +50,13 @@ func hourlySlotIndex(hourID int64) int {
 }
 
 type dailyPlatformRecord struct {
-	byCode      [numOutcomeCodes]uint64
-	latencyBins [11]uint64
-	maxMS       uint64
+	byCode          [numOutcomeCodes]uint64
+	cacheHits       uint64
+	latencyBins     [11]uint64
+	maxMS           uint64
+	coldOK          uint64
+	coldLatencyBins [11]uint64
+	coldMaxMS       uint64
 }
 
 func (r *dailyPlatformRecord) snapshot() (DailyPlatformStats, bool) {
@@ -72,11 +76,18 @@ func (r *dailyPlatformRecord) snapshot() (DailyPlatformStats, bool) {
 	}
 	okCount := r.byCode[outcomeOKIdx]
 	return DailyPlatformStats{
-		Total:  total,
-		OK:     okCount,
-		Failed: total - okCount,
-		ByCode: byCode,
-		P95MS:  computeLatencyQuantileMS(r.latencyBins, r.maxMS, 95),
+		Total:     total,
+		OK:        okCount,
+		Failed:    total - okCount,
+		CacheHits: r.cacheHits,
+		ByCode:    byCode,
+		P50MS:     computeLatencyQuantileMS(r.latencyBins, r.maxMS, 50),
+		P95MS:     computeLatencyQuantileMS(r.latencyBins, r.maxMS, 95),
+		MaxMS:     r.maxMS,
+		ColdOK:    r.coldOK,
+		ColdP50MS: computeLatencyQuantileMS(r.coldLatencyBins, r.coldMaxMS, 50),
+		ColdP95MS: computeLatencyQuantileMS(r.coldLatencyBins, r.coldMaxMS, 95),
+		ColdMaxMS: r.coldMaxMS,
 	}, true
 }
 
@@ -221,7 +232,7 @@ func (s *Stats) getHourlyBucketLocked(now time.Time) *hourlyBucket {
 	return b
 }
 
-func (s *Stats) recordWindowOutcomeLocked(now time.Time, platform string, cIdx int, isSynthetic bool, elapsed time.Duration) {
+func (s *Stats) recordWindowOutcomeLocked(now time.Time, platform string, cIdx int, isSynthetic bool, isCacheHit bool, elapsed time.Duration) {
 	db := s.getDailyBucketLocked(now)
 	db.total++
 	if cIdx == outcomeOKIdx {
@@ -235,7 +246,14 @@ func (s *Stats) recordWindowOutcomeLocked(now time.Time, platform string, cIdx i
 	observeLatencyBins(&db.latencyBins, &db.maxMS, elapsed)
 	prec := db.getOrCreatePlatform(platform)
 	prec.byCode[cIdx]++
+	if isCacheHit {
+		prec.cacheHits++
+	}
 	observeLatencyBins(&prec.latencyBins, &prec.maxMS, elapsed)
+	if !isCacheHit && cIdx == outcomeOKIdx {
+		prec.coldOK++
+		observeLatencyBins(&prec.coldLatencyBins, &prec.coldMaxMS, elapsed)
+	}
 
 	hb := s.getHourlyBucketLocked(now)
 	hb.total++

@@ -384,12 +384,15 @@ export async function fetchSameOriginOwnerStats(
       };
     }
 
-    if (resp.status === 401) {
+    if (resp.status === 401 || resp.status === 403) {
       return {
         ok: false,
         kind: "unauthorized",
-        status: 401,
-        message: MONITOR_UNAUTHORIZED_MESSAGE,
+        status: resp.status,
+        message:
+          resp.status === 403
+            ? "当前凭据角色无权访问监控接口（需要 owner 角色令牌）"
+            : MONITOR_UNAUTHORIZED_MESSAGE,
       };
     }
 
@@ -476,12 +479,15 @@ export async function fetchSameOriginOwnerPatrol(
       };
     }
 
-    if (resp.status === 401) {
+    if (resp.status === 401 || resp.status === 403) {
       return {
         ok: false,
         kind: "unauthorized",
-        status: 401,
-        message: MONITOR_PATROL_UNAUTHORIZED_MESSAGE,
+        status: resp.status,
+        message:
+          resp.status === 403
+            ? "当前凭据角色无权访问巡检快照接口（需要 owner 角色令牌）"
+            : MONITOR_PATROL_UNAUTHORIZED_MESSAGE,
       };
     }
 

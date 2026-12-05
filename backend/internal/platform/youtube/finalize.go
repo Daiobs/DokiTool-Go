@@ -267,7 +267,9 @@ func (h *Helper) Finalize(ctx context.Context, body []byte, debug bool) (resp un
 		return unified.ContractError("SERVICE_NOT_CONFIGURED", "YouTube 助手服务尚未配置", false), http.StatusServiceUnavailable
 	}
 	if h.disabled.Load() {
-		return unified.ContractError("UPSTREAM_UNAVAILABLE", "YouTube上游服务暂时响应异常，已触发快速保护，请稍后重试", true), http.StatusServiceUnavailable
+		payload := unified.ContractError("UPSTREAM_UNAVAILABLE", "YouTube上游服务暂时响应异常，已触发快速保护，请稍后重试", true)
+		unified.Map(payload["error"])["retry_after_seconds"] = 30
+		return payload, http.StatusServiceUnavailable
 	}
 	decoded, errPayload, errStatus := decodeFinalizeRequest(body)
 	if errPayload != nil {
@@ -295,6 +297,11 @@ func (h *Helper) Finalize(ctx context.Context, body []byte, debug bool) (resp un
 
 	entries := filterMultiAudioStreamEntries(validatedEntries)
 	nChallenges, sigChallenges := collectFinalizeChallenges(entries)
+	if len(nChallenges) > MaxFinalizeDistinctNChallenges ||
+		len(sigChallenges) > MaxFinalizeDistinctSChallenges ||
+		len(nChallenges)+len(sigChallenges) > MaxFinalizeTotalDistinctChallenges {
+		return unified.ContractError("INVALID_INPUT", "媒体签名挑战数量超出限制", false), http.StatusBadRequest
+	}
 	nSolved, sigSolved, freshN, freshSig, err := h.solveFinalizeChallenges(ctx, cachedPlayer, nChallenges, sigChallenges)
 	if err != nil {
 		return unified.ContractError("UPSTREAM_INVALID_RESPONSE", "YouTube 媒体签名挑战解密失败", false), http.StatusBadGateway
@@ -647,21 +654,38 @@ func buildFinalizeEnvelopeWithStrict(ctx context.Context, info *ytengine.Info, o
 	}
 	if strict || unified.Str(payload["code"]) != "OK" {
 		if err := unified.ValidateEnvelopeAt(payload, nowUnix); err != nil {
-			return unified.ContractError("INTERNAL_ERROR", "解析接口合同校验失败", false), http.StatusBadGateway
+			return unified.ContractError("INTERNAL_ERROR", "解析接口合同校验失败", false), http.StatusInternalServerError
 		}
 	} else if err := unified.ValidateOKEnvelopeHeader(payload); err != nil {
-		return unified.ContractError("INTERNAL_ERROR", "解析接口合同校验失败", false), http.StatusBadGateway
+		return unified.ContractError("INTERNAL_ERROR", "解析接口合同校验失败", false), http.StatusInternalServerError
 	}
 	if ctx != nil && ctx.Err() != nil {
 		return unified.ContractError("UPSTREAM_TIMEOUT", "YouTube 解析超时，请稍后重试", true), http.StatusGatewayTimeout
 	}
 	status := http.StatusOK
-	if unified.Str(payload["code"]) != "OK" {
-		status = http.StatusNotFound
+	if code := unified.Str(payload["code"]); code != "OK" {
+		switch code {
+		case "INVALID_INPUT", "UNSUPPORTED_PLATFORM":
+			status = http.StatusBadRequest
+		case "UPSTREAM_BLOCKED":
+			status = http.StatusForbidden
+		case "NO_MEDIA", "CONTENT_UNAVAILABLE":
+			status = http.StatusNotFound
+		case "RATE_LIMITED":
+			status = http.StatusTooManyRequests
+		case "SERVICE_NOT_CONFIGURED":
+			status = http.StatusServiceUnavailable
+		case "UPSTREAM_TIMEOUT":
+			status = http.StatusGatewayTimeout
+		case "INTERNAL_ERROR":
+			status = http.StatusInternalServerError
+		default:
+			status = http.StatusBadGateway
+		}
 	}
 	payload = unified.PublicView(payload, debug, nowUnix)
 	if err := unified.ValidateEnvelopeAt(payload, nowUnix); err != nil {
-		return unified.ContractError("INTERNAL_ERROR", "解析接口合同校验失败", false), http.StatusBadGateway
+		return unified.ContractError("INTERNAL_ERROR", "解析接口合同校验失败", false), http.StatusInternalServerError
 	}
 	return payload, status
 }

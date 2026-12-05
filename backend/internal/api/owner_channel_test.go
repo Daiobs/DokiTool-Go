@@ -872,8 +872,8 @@ func TestInvalidOversizedDuplicateAndDisabledAuthThrottlesPerIPWithoutGlobalStar
 			if err := unified.ValidateEnvelope(decoded); err != nil {
 				t.Fatalf("401 response failed unified-v1 contract validation: %v", err)
 			}
-			if decoded["code"] != "INVALID_INPUT" || unified.Map(decoded["error"])["retryable"] == true {
-				t.Fatalf("unexpected 401 unified error payload: %v", decoded)
+			if decoded["code"] != "UNAUTHORIZED" || unified.Map(decoded["error"])["retryable"] != false || !strings.HasPrefix(w.Header().Get("WWW-Authenticate"), "Bearer") {
+				t.Fatalf("unexpected 401 unified error payload: %v (WWW-Authenticate=%q)", decoded, w.Header().Get("WWW-Authenticate"))
 			}
 		})
 	}

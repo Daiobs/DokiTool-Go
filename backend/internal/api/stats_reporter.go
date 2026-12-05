@@ -114,6 +114,7 @@ func (r *SummaryReporter) FormatLine() string {
 
 	latAnon := snap.ParseLatencyMS.ByChannel.Anonymous
 	latOwn := snap.ParseLatencyMS.ByChannel.Owner
+	coldTotal := snap.ParseLatencyColdMS.Total
 
 	line := fmt.Sprintf(
 		"dokitool: stats_summary uptime_s=%d window_s=%d "+
@@ -123,10 +124,12 @@ func (r *SummaryReporter) FormatLine() string {
 			"adm_slow_active=%d adm_slow_queued=%d adm_slow_waits=%d adm_slow_timeout=%d adm_slow_full=%d adm_slow_wait_ms=%d "+
 			"adm_owner_active=%d adm_owner_queued=%d adm_owner_waits=%d adm_owner_timeout=%d adm_owner_full=%d adm_owner_wait_ms=%d "+
 			"ytdlp_active=%d ytdlp_waiting=%d ytdlp_anon_waits=%d ytdlp_anon_wait_ms=%d ytdlp_anon_max_ms=%d ytdlp_owner_waits=%d ytdlp_owner_wait_ms=%d ytdlp_owner_max_ms=%d "+
-			"sh_hits=%d win_sh_hits=%d sh_fallbacks=%d sh_douyin_hits=%d sh_douyin_fallbacks=%d sh_bilibili_hits=%d sh_bilibili_fallbacks=%d sh_queue_waits=%d sh_queue_wait_ms=%d "+
+			"ejs_mode=%s ejs_warm_hits=%d ejs_compiles=%d ejs_cold_spawns=%d "+
+			"sh_nodes=%d sh_hits=%d win_sh_hits=%d sh_fallbacks=%d sh_douyin_hits=%d sh_douyin_fallbacks=%d sh_bilibili_hits=%d sh_bilibili_fallbacks=%d sh_queue_waits=%d sh_queue_wait_ms=%d "+
 			"tiktok_waf=%d tiktok_302_fail=%d "+
 			"lat_anon_count=%d lat_anon_p50_le_ms=%s lat_anon_p95_le_ms=%s lat_anon_max_ms=%d "+
 			"lat_owner_count=%d lat_owner_p50_le_ms=%s lat_owner_p95_le_ms=%s lat_owner_max_ms=%d "+
+			"lat_cold_count=%d lat_cold_p50_le_ms=%s lat_cold_p95_le_ms=%s lat_cold_max_ms=%d "+
 			"outcomes=%s",
 		snap.UptimeSeconds, windowSec,
 		snap.Requests.Total, snap.Requests.ByChannel.Anonymous, snap.Requests.ByChannel.Owner, winAnon, winOwn,
@@ -137,13 +140,15 @@ func (r *SummaryReporter) FormatLine() string {
 		snap.YTDLP.Active, snap.YTDLP.Waiting,
 		snap.YTDLP.ByChannel.Anonymous.WaitCount, snap.YTDLP.ByChannel.Anonymous.WaitMSTotal, snap.YTDLP.ByChannel.Anonymous.WaitMSMax,
 		snap.YTDLP.ByChannel.Owner.WaitCount, snap.YTDLP.ByChannel.Owner.WaitMSTotal, snap.YTDLP.ByChannel.Owner.WaitMSMax,
-		snap.Shanghai.Total.Hits, winSH, snap.Shanghai.Total.Fallbacks,
+		snap.YouTubeHelper.EJSPool.Mode, snap.YouTubeHelper.EJSPool.PoolWarmHits, snap.YouTubeHelper.EJSPool.PoolCompiles, snap.YouTubeHelper.EJSPool.ColdSpawns,
+		snap.Shanghai.ConnectedNodes, snap.Shanghai.Total.Hits, winSH, snap.Shanghai.Total.Fallbacks,
 		snap.Shanghai.ByPlatform.Douyin.Hits, snap.Shanghai.ByPlatform.Douyin.Fallbacks,
 		snap.Shanghai.ByPlatform.Bilibili.Hits, snap.Shanghai.ByPlatform.Bilibili.Fallbacks,
 		snap.Shanghai.Total.QueueWaits, snap.Shanghai.Total.QueueWaitMSTotal,
 		snap.TikTok.WAFBlocked, snap.TikTok.Play302Failed,
 		latAnon.Count, histogramQuantileUpperBound(latAnon, 50), histogramQuantileUpperBound(latAnon, 95), latAnon.MaxMS,
 		latOwn.Count, histogramQuantileUpperBound(latOwn, 50), histogramQuantileUpperBound(latOwn, 95), latOwn.MaxMS,
+		coldTotal.Count, histogramQuantileUpperBound(coldTotal, 50), histogramQuantileUpperBound(coldTotal, 95), coldTotal.MaxMS,
 		outcomesField,
 	)
 	return strings.NewReplacer("\r", " ", "\n", " ").Replace(line)
@@ -193,7 +198,7 @@ func (h *Handler) serveStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if AuthRoleFromContext(r.Context()) != RoleOwner {
-		rejectUnauthorizedWithMessage(w, r, statsRoute, "当前凭据无权访问统计接口")
+		rejectForbiddenWithMessage(w, r, statsRoute, "当前凭据无权访问统计接口")
 		return
 	}
 	if r.Method != http.MethodGet {
@@ -215,7 +220,7 @@ func (h *Handler) serveStats(w http.ResponseWriter, r *http.Request) {
 		}
 		version, scalar := queryValue(rawQuery, "schema_version")
 		if !scalar || version != unified.SchemaVersion {
-			sendError(w, http.StatusConflict, "接口版本已更新，请等待当前下载结束后刷新页面")
+			sendError(w, http.StatusConflict, schemaVersionConflictMessage(r.Context()))
 			return
 		}
 	} else if r.URL.ForceQuery {

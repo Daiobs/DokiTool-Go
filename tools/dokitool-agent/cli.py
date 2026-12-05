@@ -314,7 +314,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_auth.add_argument("--expect-role", choices=("agent", "friend", "owner"), default="agent", help="Expected Bearer key role (default: agent)")
     p_auth.add_argument("--authorized-url", help="Optional public share URL expected to succeed (HTTP 200 OK) under key platform scope")
     p_auth.add_argument("--authorized-platform", help="Optional explicit platform ID for --authorized-url")
-    p_auth.add_argument("--forbidden-url", help="Optional public share URL outside key platforms whitelist (expected HTTP 401 INVALID_INPUT)")
+    p_auth.add_argument("--forbidden-url", help="Optional public share URL outside key platforms whitelist (expected HTTP 403 FORBIDDEN)")
     p_auth.add_argument("--forbidden-platform", help="Optional explicit platform ID for --forbidden-url")
     p_auth.add_argument(
         "--require-patrol",
@@ -907,11 +907,11 @@ def run_verify_auth(
         stats_expected = "HTTP 200 OK"
     else:
         stats_ok = (
-            stats_res["http_status"] == 401
-            and stats_res["code"] == "INVALID_INPUT"
+            stats_res["http_status"] == 403
+            and stats_res["code"] == "FORBIDDEN"
             and stats_res["retryable"] is False
         )
-        stats_expected = "HTTP 401 INVALID_INPUT (non-owner isolation)"
+        stats_expected = "HTTP 403 FORBIDDEN (non-owner isolation)"
     checks.append({
         "name": "stats_role_isolation",
         "expected": stats_expected,
@@ -929,14 +929,14 @@ def run_verify_auth(
         )
     else:
         patrol_verified = (
-            patrol_res["http_status"] == 401
-            and patrol_res["code"] == "INVALID_INPUT"
+            patrol_res["http_status"] == 403
+            and patrol_res["code"] == "FORBIDDEN"
             and patrol_res["retryable"] is False
         )
         patrol_expected = (
-            "HTTP 401 INVALID_INPUT"
+            "HTTP 403 FORBIDDEN"
             if require_patrol
-            else "HTTP 401 INVALID_INPUT (404 reported as UNVERIFIED on pre-patrol backend)"
+            else "HTTP 403 FORBIDDEN (404 reported as UNVERIFIED on pre-patrol backend)"
         )
     patrol_note = ""
     if patrol_verified:
@@ -999,13 +999,13 @@ def run_verify_auth(
             params["platform"] = forbidden_platform.strip()
         forb_res = client.probe_endpoint(f"/api/parse?{urllib.parse.urlencode(params)}")
         forb_ok = (
-            forb_res["http_status"] == 401
-            and forb_res["code"] == "INVALID_INPUT"
+            forb_res["http_status"] == 403
+            and forb_res["code"] == "FORBIDDEN"
             and forb_res["retryable"] is False
         )
         checks.append({
             "name": "forbidden_platform_scope",
-            "expected": "HTTP 401 INVALID_INPUT (platform allowlist enforced)",
+            "expected": "HTTP 403 FORBIDDEN (platform allowlist enforced)",
             "status": "PASS" if forb_ok else "FAIL",
             "passed": forb_ok,
             **forb_res,
@@ -1013,7 +1013,7 @@ def run_verify_auth(
     else:
         checks.append({
             "name": "forbidden_platform_scope",
-            "expected": "HTTP 401 INVALID_INPUT (platform allowlist enforced)",
+            "expected": "HTTP 403 FORBIDDEN (platform allowlist enforced)",
             "status": "SKIP",
             "passed": True,
             "http_status": None,

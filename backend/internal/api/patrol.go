@@ -351,7 +351,7 @@ func (h *Handler) servePatrol(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if AuthRoleFromContext(r.Context()) != RoleOwner {
-		rejectUnauthorizedWithMessage(w, r, patrolRoute, "当前凭据无权访问巡检接口")
+		rejectForbiddenWithMessage(w, r, patrolRoute, "当前凭据无权访问巡检接口")
 		return
 	}
 	if r.Method != http.MethodGet {
@@ -373,7 +373,7 @@ func (h *Handler) servePatrol(w http.ResponseWriter, r *http.Request) {
 		}
 		version, scalar := queryValue(rawQuery, "schema_version")
 		if !scalar || version != unified.SchemaVersion {
-			sendError(w, http.StatusConflict, "接口版本已更新，请等待当前下载结束后刷新页面")
+			sendError(w, http.StatusConflict, schemaVersionConflictMessage(r.Context()))
 			return
 		}
 	} else if r.URL.ForceQuery {

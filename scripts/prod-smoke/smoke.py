@@ -126,6 +126,12 @@ _NON_STALE_PARSER_ERROR_CODES = frozenset(
         "RATE_LIMITED",
         "INTERNAL_ERROR",
         "INVALID_INPUT",
+        "UNAUTHORIZED",
+        "FORBIDDEN",
+        "METHOD_NOT_ALLOWED",
+        "ENDPOINT_GONE",
+        "PAYLOAD_TOO_LARGE",
+        "UNSUPPORTED_MEDIA_TYPE",
         "UNSUPPORTED_URL",
         "SCHEMA_VERSION_MISMATCH",
     }
@@ -2467,7 +2473,7 @@ class SmokeRunner:
                     check_id=stats_id,
                     resp=stats_resp,
                     expected_status=401,
-                    expected_code="INVALID_INPUT",
+                    expected_code="UNAUTHORIZED",
                     pass_note="GET /api/stats without Authorization rejected with 401 application/json",
                 )
             )
@@ -2498,7 +2504,7 @@ class SmokeRunner:
                     check_id=unlisted_id,
                     resp=unlisted_resp,
                     expected_status=404,
-                    expected_code="INVALID_INPUT",
+                    expected_code="NOT_FOUND",
                     pass_note="unlisted /api/<random> rejected with 404 application/json",
                 )
             )
