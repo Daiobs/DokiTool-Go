@@ -21,20 +21,32 @@ Group=dokitool-monitor
 UMask=0027
 StateDirectory=dokitool-monitor
 StateDirectoryMode=0750
-# Optional env file containing GITHUB_TOKEN (fine-grained Issues read/write PAT)
-# and DOKITOOL_UPSTREAM_TRUSTED_ACTOR=<pat-owner-login>.
+# Optional env file containing:
+#   DOKITOOL_DENO_BINARY=/opt/dokitool-monitor/bin/deno  (pinned Deno matching backend/internal/platform/youtube/ejs_sandbox.go)
+#   GITHUB_TOKEN=<fine-grained Issues read/write PAT>
+#   DOKITOOL_UPSTREAM_TRUSTED_ACTOR=<pat-owner-login>
 EnvironmentFile=/etc/dokitool/upstream-monitor.env
+Environment=GOCACHE=/var/lib/dokitool-monitor/gocache
+Environment=GOMODCACHE=/var/lib/dokitool-monitor/gomodcache
 WorkingDirectory=/opt/dokitool-monitor
 ExecStart=/bin/sh -eu -c '\
   DENO_REPORT=/var/lib/dokitool-monitor/deno-report.json; \
   SMOKE_REPORT=/var/lib/dokitool-monitor/smoke-report.json; \
+  rm -f "$DENO_REPORT" "$SMOKE_REPORT"; \
   DENO_EXIT=0; \
-  /opt/dokitool-monitor/bin/deno-ejs-probe --out "$DENO_REPORT" || DENO_EXIT=$?; \
+  (cd /opt/dokitool-monitor/backend && \
+    DOKITOOL_CANARY_JSON_OUT="$DENO_REPORT" \
+    go test -mod=readonly -tags canary -count=1 -v \
+      -run "^TestCanaryLiveYouTubePlayerVariants$" \
+      ./internal/platform/youtube) || DENO_EXIT=$?; \
   SMOKE_EXIT=0; \
   /usr/bin/python3 -B /opt/dokitool-monitor/scripts/prod-smoke/smoke.py \
     --base-url https://snap.example.com \
-    --groups platforms,youtube_context,api_boundary \
-    --out "$SMOKE_REPORT" || SMOKE_EXIT=$?; \
+    --only platforms,youtube_context,api_boundary \
+    --youtube-context-warn-ms 1500 \
+    --youtube-context-fail-ms 5000 \
+    --format json \
+    --json-out "$SMOKE_REPORT" || SMOKE_EXIT=$?; \
   /usr/bin/python3 -B /opt/dokitool-monitor/scripts/check-upstream-canary.py \
     --deno-report "$DENO_REPORT" \
     --smoke-report "$SMOKE_REPORT" \

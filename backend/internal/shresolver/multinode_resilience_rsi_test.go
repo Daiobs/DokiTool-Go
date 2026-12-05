@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -777,4 +778,268 @@ func TestPullBrokerValidationFailureAttribution(t *testing.T) {
 			t.Fatalf("healthy v1 1080p empty candidates must not penalize node: streak=%d", st.streak)
 		}
 	})
+}
+
+func TestPullBrokerAcquireTaskCooldownIsolationWhenHealthySiblingBusy(t *testing.T) {
+	t.Parallel()
+
+	t.Run("defers_cooling_waiter_when_healthy_sibling_is_busy_in_pending", func(t *testing.T) {
+		t.Parallel()
+		b, err := NewPullBrokerWithConfig(wireToken, PullBrokerConfig{MaxCapacity: 8})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.pullWait = 2 * time.Second
+		b.queueWait = 500 * time.Millisecond
+		b.WithLookupNetIP(func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+		})
+
+		// Put sh-bad into Douyin cooldown (3 consecutive failures).
+		for range nodeCooldownThreshold {
+			b.recordNodeFailure("sh-bad", TaskDouyin)
+		}
+
+		// 1. Healthy sibling sh-good claims job #1 and stays busy in b.pending (b.waiting becomes empty).
+		goodClaim1 := make(chan PullJob, 1)
+		go func() {
+			rec := pullTestRequestWithHeaders(b, t.Context(), ClaimPath, wireToken, nil, map[string]string{
+				ProtocolHeader: "2",
+				TasksHeader:    TaskDouyin,
+				NodeIDHeader:   "sh-good",
+			})
+			var job PullJob
+			_ = json.Unmarshal(rec.Body.Bytes(), &job)
+			goodClaim1 <- job
+		}()
+		waitForPullCount(t, b, 1)
+
+		goodTask1Done := make(chan error, 1)
+		go func() {
+			_, rErr := b.ResolveWork(t.Context(), "7673404708262453501")
+			goodTask1Done <- rErr
+		}()
+		job1 := <-goodClaim1
+
+		// 2. While sh-good is busy in b.pending, fast-failing sh-bad sits idle in b.waiting.
+		badCtx, badCancel := context.WithCancel(t.Context())
+		defer badCancel()
+		badRecCh := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			badRecCh <- pullTestRequestWithHeaders(b, badCtx, ClaimPath, wireToken, nil, map[string]string{
+				ProtocolHeader: "2",
+				TasksHeader:    TaskDouyin,
+				NodeIDHeader:   "sh-bad",
+			})
+		}()
+		waitForPullCount(t, b, 1)
+
+		// 3. New ResolveWork #2 arrives: acquireTask MUST NOT direct-dispatch to cooling sh-bad;
+		//    it enters b.queue so sh-good receives it after finishing job #1 and re-claiming.
+		task2Done := make(chan error, 1)
+		go func() {
+			_, rErr := b.ResolveWork(t.Context(), "7673404708262453502")
+			task2Done <- rErr
+		}()
+
+		// Wait until task #2 is queued in b.queue while sh-bad stays untouched in b.waiting.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			b.mu.Lock()
+			qLen := len(b.queue)
+			wLen := len(b.waiting)
+			b.mu.Unlock()
+			if qLen == 1 && wLen == 1 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		b.mu.Lock()
+		if len(b.queue) != 1 || len(b.waiting) != 1 || b.waiting[0].nodeID != "sh-bad" {
+			b.mu.Unlock()
+			t.Fatalf("expected task #2 queued while sh-bad deferred: queue=%d waiting=%d", len(b.queue), len(b.waiting))
+		}
+		b.mu.Unlock()
+
+		// Complete job #1 on sh-good, then sh-good immediately re-claims and pops queued task #2!
+		work1, _ := json.Marshal(WorkResponse{Protocol: ProtocolV2, AwemeID: "7673404708262453501", Candidates: []Candidate{}})
+		body1, _ := json.Marshal(PullResult{PullJob: job1, Result: work1})
+		if ack := pullTestRequestWithHeaders(b, t.Context(), ResultPath, wireToken, body1, nil); ack.Code != http.StatusNoContent {
+			t.Fatalf("job1 /result = %d, want 204", ack.Code)
+		}
+		if rErr := <-goodTask1Done; rErr != nil {
+			t.Fatalf("job1 ResolveWork failed: %v", rErr)
+		}
+
+		goodClaim2 := pullTestRequestWithHeaders(b, t.Context(), ClaimPath, wireToken, nil, map[string]string{
+			ProtocolHeader: "2",
+			TasksHeader:    TaskDouyin,
+			NodeIDHeader:   "sh-good",
+		})
+		if goodClaim2.Code != http.StatusOK {
+			t.Fatalf("sh-good 2nd /claim = %d, want 200 (popping queued task #2)", goodClaim2.Code)
+		}
+		var job2 PullJob
+		_ = json.Unmarshal(goodClaim2.Body.Bytes(), &job2)
+		if job2.AwemeID != "7673404708262453502" {
+			t.Fatalf("sh-good received aweme=%q, want 7673404708262453502", job2.AwemeID)
+		}
+		work2, _ := json.Marshal(WorkResponse{Protocol: ProtocolV2, AwemeID: "7673404708262453502", Candidates: []Candidate{}})
+		body2, _ := json.Marshal(PullResult{PullJob: job2, Result: work2})
+		if ack := pullTestRequestWithHeaders(b, t.Context(), ResultPath, wireToken, body2, nil); ack.Code != http.StatusNoContent {
+			t.Fatalf("job2 /result = %d, want 204", ack.Code)
+		}
+		if rErr := <-task2Done; rErr != nil {
+			t.Fatalf("task2 ResolveWork failed: %v", rErr)
+		}
+
+		badCancel()
+		if rec := <-badRecCh; rec.Code != http.StatusNoContent {
+			t.Fatalf("cooling sh-bad should have stayed idle until cancel (204), got %d", rec.Code)
+		}
+	})
+
+	t.Run("fails_open_when_all_nodes_are_in_cooldown", func(t *testing.T) {
+		t.Parallel()
+		b, err := NewPullBrokerWithConfig(wireToken, PullBrokerConfig{MaxCapacity: 8})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.pullWait = 2 * time.Second
+		b.queueWait = 500 * time.Millisecond
+
+		// Both sh-a and sh-b are in cooldown (sh-b has shorter remaining cooldown -> fail-open selects sh-b).
+		for range nodeCooldownThreshold + 1 {
+			b.recordNodeFailure("sh-a", TaskDouyin)
+		}
+		for range nodeCooldownThreshold {
+			b.recordNodeFailure("sh-b", TaskDouyin)
+		}
+		b.mu.Lock()
+		b.recordNodeClaimLocked("sh-a", TaskDouyin, b.currentTime())
+		b.mu.Unlock()
+
+		bClaim := make(chan PullJob, 1)
+		go func() {
+			rec := pullTestRequestWithHeaders(b, t.Context(), ClaimPath, wireToken, nil, map[string]string{
+				ProtocolHeader: "2",
+				TasksHeader:    TaskDouyin,
+				NodeIDHeader:   "sh-b",
+			})
+			var job PullJob
+			_ = json.Unmarshal(rec.Body.Bytes(), &job)
+			bClaim <- job
+		}()
+		waitForPullCount(t, b, 1)
+
+		done := make(chan error, 1)
+		go func() {
+			_, rErr := b.ResolveWork(t.Context(), "7673404708262453509")
+			done <- rErr
+		}()
+		select {
+		case job := <-bClaim:
+			if job.AwemeID != "7673404708262453509" {
+				t.Fatalf("unexpected fail-open job: %+v", job)
+			}
+			work, _ := json.Marshal(WorkResponse{Protocol: ProtocolV2, AwemeID: "7673404708262453509", Candidates: []Candidate{}})
+			body, _ := json.Marshal(PullResult{PullJob: job, Result: work})
+			_ = pullTestRequestWithHeaders(b, t.Context(), ResultPath, wireToken, body, nil)
+		case <-time.After(2 * time.Second):
+			t.Fatal("all-cooldown fail-open did not dispatch immediately")
+		}
+		if rErr := <-done; rErr != nil {
+			t.Fatalf("fail-open ResolveWork failed: %v", rErr)
+		}
+	})
+}
+
+func TestPullBrokerAcquireTaskCanceledRaceWakesQueuedPeer(t *testing.T) {
+	t.Parallel()
+	b, err := NewPullBrokerWithConfig(wireToken, PullBrokerConfig{MaxCapacity: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.pullWait = 2 * time.Second
+	b.queueWait = 2 * time.Second
+
+	// Mark a recent claim so acquireTask enters the bounded queue.
+	b.mu.Lock()
+	b.lastClaimAt = b.currentTime()
+	// Pre-occupy the single pending slot with a dummy task that we will hand to entry1.
+	t1 := b.newPullTaskLocked(t.Context(), ProtocolV2, "", "", "7673404708262453601", "", 0, "sh-1")
+	b.mu.Unlock()
+
+	// Enqueue a second waiting entry (entry2) while b.waiting is empty so acquireTask enqueues entry1.
+	w2Job := make(chan pullDispatch, 1)
+	e2Ready := make(chan pullQueueOutcome, 1)
+	b.mu.Lock()
+	b.queue = append(b.queue, &pullQueueEntry{
+		ctx:      t.Context(),
+		protocol: ProtocolV2,
+		awemeID:  "7673404708262453602",
+		ready:    e2Ready,
+	})
+	b.mu.Unlock()
+
+	// Start acquireTask for a caller whose ctx is canceled right after entry1 receives t1.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	acqDone := make(chan error, 1)
+	go func() {
+		_, _, aErr := b.acquireTask(canceledCtx, ProtocolV2, "", "", "7673404708262453601", "", 0)
+		acqDone <- aErr
+	}()
+
+	// Wait until acquireTask has appended its entry (now queue has 2 items: e2 + entry1),
+	// then register waiting worker w2 (blocked only because len(b.pending) == MaxCapacity).
+	deadline := time.Now().Add(2 * time.Second)
+	var entry1 *pullQueueEntry
+	for time.Now().Before(deadline) {
+		b.mu.Lock()
+		if len(b.queue) == 2 {
+			entry1 = b.queue[1]
+			entry1.done = true
+			b.queue = slices.Delete(b.queue, 1, 2)
+			b.waiting = append(b.waiting, &pullWaiter{
+				ctx:      t.Context(),
+				protocol: ProtocolV2,
+				douyin:   true,
+				nodeID:   "sh-1",
+				job:      w2Job,
+			})
+			b.mu.Unlock()
+			break
+		}
+		b.mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if entry1 == nil {
+		t.Fatal("acquireTask did not enqueue entry1")
+	}
+
+	// Trigger the race: cancel canceledCtx AND deliver t1 to entry1.ready simultaneously.
+	cancel()
+	entry1.ready <- pullQueueOutcome{task: t1}
+
+	if aErr := <-acqDone; !errors.Is(aErr, context.Canceled) {
+		t.Fatalf("acquireTask canceled race err = %v, want context.Canceled", aErr)
+	}
+
+	// Releasing t1 from b.pending inside acquireTask MUST immediately wake e2 & dispatch to w2!
+	select {
+	case out := <-e2Ready:
+		if out.task == nil || out.task.job.AwemeID != "7673404708262453602" {
+			t.Fatalf("unexpected e2 wakeup outcome: %+v", out)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("releasing abandoned pending slot in acquireTask did not wake queued peer")
+	}
+	select {
+	case disp := <-w2Job:
+		if disp.job.AwemeID != "7673404708262453602" {
+			t.Fatalf("unexpected w2 dispatch: %+v", disp.job)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("waiting worker w2 did not receive dispatched job after acquireTask slot release")
+	}
 }

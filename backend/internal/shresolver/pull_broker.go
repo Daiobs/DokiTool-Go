@@ -661,6 +661,14 @@ func (b *PullBroker) hasHealthySiblingLocked(excludeNodeID, taskType string, now
 			return true
 		}
 	}
+	for _, t := range b.pending {
+		if t.nodeID == excludeNodeID || normalizeHealthTaskType(t.job.TaskType) != normTask {
+			continue
+		}
+		if _, cooling := b.nodeCooldownUntilLocked(t.nodeID, normTask, now); !cooling {
+			return true
+		}
+	}
 	return false
 }
 
@@ -783,15 +791,22 @@ func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, vi
 	b.queue = slices.DeleteFunc(b.queue, func(e *pullQueueEntry) bool { return e.done })
 
 	if len(b.pending) < b.MaxCapacity() {
-		if idx := b.selectMatchingWaiterLocked(protocol, taskType); idx >= 0 {
+		now := b.currentTime()
+		idx := b.selectMatchingWaiterLocked(protocol, taskType)
+		if idx >= 0 {
 			w := b.waiting[idx]
-			b.waiting = slices.Delete(b.waiting, idx, idx+1)
-			t := b.newPullTaskLocked(ctx, protocol, taskType, videoID, awemeID, bvid, cid, w.nodeID)
-			w.job <- pullDispatch{job: t.job, deadlineMS: t.deadlineMS}
-			b.mu.Unlock()
-			return t, fallbackReasonNone, nil
-		}
-		if taskType == "" && protocol == ProtocolV2 && len(b.waiting) > 0 {
+			_, cooling := b.nodeCooldownUntilLocked(w.nodeID, taskType, now)
+			if !cooling || !b.hasHealthySiblingLocked(w.nodeID, taskType, now) {
+				b.waiting = slices.Delete(b.waiting, idx, idx+1)
+				t := b.newPullTaskLocked(ctx, protocol, taskType, videoID, awemeID, bvid, cid, w.nodeID)
+				w.job <- pullDispatch{job: t.job, deadlineMS: t.deadlineMS}
+				b.mu.Unlock()
+				return t, fallbackReasonNone, nil
+			}
+			// Selected waiter is in cooldown while an active healthy sibling exists
+			// (e.g. busy in b.pending): defer into the bounded wait queue instead of
+			// bypassing cooldown isolation via direct dispatch.
+		} else if taskType == "" && protocol == ProtocolV2 && len(b.waiting) > 0 {
 			// Only legacy v1 Douyin workers are waiting; preserve their claim so
 			// ResolveOriginal can dispatch a v1 video_id lease after detail completes.
 			for _, w := range b.waiting {
@@ -844,6 +859,7 @@ func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, vi
 			if out.task != nil {
 				b.mu.Lock()
 				delete(b.pending, out.task.job.TaskID)
+				b.drainQueueToWaitingLocked()
 				b.mu.Unlock()
 			}
 			b.stats.recordQueueWait(chIdx, platIdx, waitDur, queueOutcomeCanceled)
@@ -870,6 +886,7 @@ func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, vi
 		if out.task != nil {
 			b.mu.Lock()
 			delete(b.pending, out.task.job.TaskID)
+			b.drainQueueToWaitingLocked()
 			b.mu.Unlock()
 		}
 		b.stats.recordQueueWait(chIdx, platIdx, waitDur, queueOutcomeCanceled)
@@ -890,6 +907,7 @@ func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, vi
 			if out.task != nil {
 				b.mu.Lock()
 				delete(b.pending, out.task.job.TaskID)
+				b.drainQueueToWaitingLocked()
 				b.mu.Unlock()
 			}
 			b.stats.recordQueueWait(chIdx, platIdx, waitDur, queueOutcomeCanceled)
