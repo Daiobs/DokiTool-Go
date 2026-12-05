@@ -398,6 +398,8 @@ func TestNormalizeCacheURLAliasesAndDistinctQueries(t *testing.T) {
 				"https://www.douyin.com/note/7400000000000000001?enter_from=recommend",
 				"https://m.iesdouyin.com/share/video/7400000000000000001/?region=CN&mid=123",
 				"https://www.douyin.com/discover?modal_id=7400000000000000001&track=1",
+				"https://www.douyin.com/collection/999?modal_id=7400000000000000001",
+				"https://www.douyin.com/video/7400000000000000001?modal_id=7400000000000000001&mix_id=123",
 			},
 			want: "https://www.douyin.com/video/7400000000000000001",
 		},
@@ -470,8 +472,14 @@ func TestNormalizeCacheURLAliasesAndDistinctQueries(t *testing.T) {
 		t.Fatal("Bilibili non-ASCII query collided with valid canonical cache key")
 	}
 	if normalizeCacheURL("douyin", "https://www.douyin.com/video/7400000000000000001") ==
-		normalizeCacheURL("douyin", "https://www.douyin.com/video/7400000000000000001?mix_id=7400000000000000002") {
-		t.Fatal("Douyin collection mix_id collided with single video key")
+		normalizeCacheURL("douyin", "https://www.douyin.com/video/7400000000000000001?mix_id=7400000000000000002") ||
+		normalizeCacheURL("douyin", "https://www.douyin.com/video/7400000000000000001") ==
+			normalizeCacheURL("douyin", "https://www.douyin.com/video/7400000000000000001?modal_id=0&mix_id=123") ||
+		normalizeCacheURL("douyin", "https://www.douyin.com/video/7400000000000000001") ==
+			normalizeCacheURL("douyin", "https://www.douyin.com/collection/7400000000000000001") ||
+		normalizeCacheURL("douyin", "https://www.douyin.com/video/7400000000000000001") ==
+			normalizeCacheURL("douyin", "https://www.douyin.com/collection/999?modal_id=not-numeric") {
+		t.Fatal("Douyin collection mix_id / invalid modal_id collided with single video key")
 	}
 	if normalizeCacheURL("douyin", "https://www.douyin.com./video/7400000000000000001") ==
 		normalizeCacheURL("douyin", "https://www.douyin.com/video/7400000000000000001") {

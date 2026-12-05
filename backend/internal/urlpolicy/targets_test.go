@@ -59,6 +59,8 @@ func TestExtractDouyinAwemeTarget(t *testing.T) {
 		"https://www.iesdouyin.com/share/slides/" + id + ".html?u_code=xyz",
 		"https://www.douyin.com/discover?modal_id=" + id + "&track=1",
 		"https://www.douyin.com/user/self?modal_id=" + id + "&mix_id=9999999999999999999",
+		"https://www.douyin.com/collection/999?modal_id=" + id,
+		"https://www.douyin.com/video/" + id + "?modal_id=" + id + "&mix_id=123",
 		"http://douyin.com:80/video/" + id + "#frag",
 	}
 	for _, in := range validCases {
@@ -76,9 +78,12 @@ func TestExtractDouyinAwemeTarget(t *testing.T) {
 		"https://www.douyin.com/mix/detail/" + id,
 		"https://www.iesdouyin.com/share/mix/detail/" + id,
 		"https://www.douyin.com/video/" + id + "?mix_id=7400000000000000002",
+		"https://www.douyin.com/video/" + id + "?modal_id=0&mix_id=123",
+		"https://www.douyin.com/collection/999?modal_id=not-numeric",
 		"https://www.douyin.com/discover?modal_id=not-numeric",
 		"https://www.douyin.com:8443/video/" + id,
 		"https://evil-douyin.com/video/" + id,
+		"https://.douyin.com/video/" + id,
 		"https://www.douyin.com./video/" + id,
 		"https://www.douyin.com/video/" + id + `?x=">&vid=7400000000000000002`,
 		"https://www.douyin.com/video/" + id + `?x='&modal_id=7400000000000000002`,

@@ -147,9 +147,13 @@ func phpTruthy(s string) bool {
 // vid/id/modal_id/v/s/pid or final path segment) to
 // "https://www.douyin.com/video/<awemeID>", stripping pure tracking queries.
 //
-// Shortlinks (v.douyin.com), collection/mix URLs (mix_id, /collection/,
-// /mix/detail/, /share/mix/detail/), non-numeric IDs, and non-standard ports
-// return ok=false so their distinct parser semantics remain untouched.
+// Precedence strictly mirrors douyin.isCollectionMixURL + douyin.extractAwemeID:
+// scalar truthy video query selectors (vid/id/modal_id/v/s/pid) take precedence
+// over collection/mix paths and mix_id (e.g. a video modal opened inside a
+// collection page such as /collection/<mix>?modal_id=<awemeID> or
+// ?modal_id=<awemeID>&mix_id=<mix>). Pure collection/mix URLs without a video
+// query selector, shortlinks (v.douyin.com), non-numeric IDs, and non-standard
+// ports return ok=false so their distinct parser semantics remain untouched.
 func ExtractDouyinAwemeTarget(raw string) (awemeID, canonicalURL string, ok bool) {
 	// Reject quotes/angle brackets where douyin.extractShareURL truncates input,
 	// so cache key extraction can never disagree with the parser's aweme_id.
@@ -169,9 +173,10 @@ func ExtractDouyinAwemeTarget(raw string) (awemeID, canonicalURL string, ok bool
 			return "", "", false
 		}
 	}
-	// Match fetch.AllowHosts exact/suffix hostname matching (do not strip trailing dot).
+	// Match fetch.AllowHosts exact/suffix hostname matching (do not strip trailing dot)
+	// while rejecting malformed empty leading-label hosts such as ".douyin.com".
 	host := strings.ToLower(u.Hostname())
-	if host == "v.douyin.com" {
+	if host == "v.douyin.com" || strings.HasPrefix(host, ".") {
 		return "", "", false
 	}
 	isDouyin := host == "douyin.com" || strings.HasSuffix(host, ".douyin.com") ||
@@ -181,6 +186,8 @@ func ExtractDouyinAwemeTarget(raw string) (awemeID, canonicalURL string, ok bool
 	}
 
 	entries := phpQueryEntries(u.RawQuery)
+	// Mirrors douyin.isCollectionMixURL: any scalar truthy video selector
+	// overrides collection/mix markers and determines the target aweme_id.
 	for _, key := range []string{"vid", "id", "modal_id", "v", "s", "pid"} {
 		if entry := entries[key]; entry.scalar && phpTruthy(entry.value) {
 			if douyinAwemeIDPattern.MatchString(entry.value) {

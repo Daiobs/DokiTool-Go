@@ -1339,26 +1339,43 @@ func (c *responseValidator) checkPublicHostsWithHostLimitsAndTelemetry(ctx conte
 		}
 	}
 
+	finishCanceled := func() (map[string]bool, dnsCheckTelemetry, error) {
+		stopWatcher()
+		wg.Wait()
+		watcherWG.Wait()
+		meta.lookupDur = time.Since(lookupStart)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || len(timedOutHosts) > 0 {
+			meta.timedOut = true
+			meta.timedOutHosts = timedOutHosts
+		}
+		return nil, meta, ctx.Err()
+	}
+
 	for idx, host := range misses {
 		isBackup := idx >= len(primaryMisses)
 		hostCtx := ctx
 		if isBackup {
 			hostCtx = backupCtx
 		}
+		// Check cancellation explicitly before select so Go's pseudo-random case
+		// selection cannot acquire sem and spawn goroutines after ctx or the
+		// post-primary backup grace window has already expired.
+		if ctx.Err() != nil {
+			return finishCanceled()
+		}
+		if isBackup && hostCtx.Err() != nil {
+			mu.Lock()
+			result[host] = false
+			timedOutHosts[host] = true
+			mu.Unlock()
+			continue
+		}
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
-			stopWatcher()
-			wg.Wait()
-			watcherWG.Wait()
-			meta.lookupDur = time.Since(lookupStart)
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) || len(timedOutHosts) > 0 {
-				meta.timedOut = true
-				meta.timedOutHosts = timedOutHosts
-			}
-			return nil, meta, ctx.Err()
+			return finishCanceled()
 		case <-hostCtx.Done():
-			// Post-primary grace already expired before this backup host even started.
+			// Post-primary grace expired while waiting for a semaphore slot.
 			// Fail closed and count it as a timed-out backup host while outer ctx stays alive.
 			if ctx.Err() == nil {
 				mu.Lock()
@@ -1367,15 +1384,7 @@ func (c *responseValidator) checkPublicHostsWithHostLimitsAndTelemetry(ctx conte
 				mu.Unlock()
 				continue
 			}
-			stopWatcher()
-			wg.Wait()
-			watcherWG.Wait()
-			meta.lookupDur = time.Since(lookupStart)
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) || len(timedOutHosts) > 0 {
-				meta.timedOut = true
-				meta.timedOutHosts = timedOutHosts
-			}
-			return nil, meta, ctx.Err()
+			return finishCanceled()
 		}
 		wg.Add(1)
 		go func(h string, backup bool, hCtx context.Context) {
@@ -1384,6 +1393,22 @@ func (c *responseValidator) checkPublicHostsWithHostLimitsAndTelemetry(ctx conte
 				defer markPrimaryFinished()
 			}
 			defer func() { <-sem }()
+
+			if ctx.Err() != nil {
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					mu.Lock()
+					timedOutHosts[h] = true
+					mu.Unlock()
+				}
+				return
+			}
+			if backup && hCtx.Err() != nil {
+				mu.Lock()
+				result[h] = false
+				timedOutHosts[h] = true
+				mu.Unlock()
+				return
+			}
 
 			limit := defaultHostLimit
 			if custom := hostLimits[h]; custom > 0 {

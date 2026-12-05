@@ -1093,4 +1093,63 @@ func TestPostPrimaryBackupGraceCutoffAndBilibiliBudgetAlignment(t *testing.T) {
 			t.Fatalf("unexpected result/meta: res=%+v meta=%+v", res, meta)
 		}
 	})
+
+	// 5. Once post-primary grace expires while sem is saturated, subsequent queued
+	//    backup hosts MUST fail closed deterministically without spawning lookups,
+	//    even after wave-1 backups release sem slots.
+	t.Run("expired_grace_skips_remaining_backups_deterministically", func(t *testing.T) {
+		for iter := 0; iter < 5; iter++ {
+			c, err := NewClient(testEndpoint, wireToken, fetch.New())
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.WithClock(func() time.Time { return baseTime })
+			c.hostLookupLimit = 1000 * time.Millisecond
+			c.backupHostLookupLimit = 600 * time.Millisecond
+			c.backupPostPrimaryGrace = 25 * time.Millisecond
+			c.postReceiptBudgetLimit = 1500 * time.Millisecond
+
+			var wave2Started atomic.Int32
+			c.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+				if strings.HasPrefix(host, "v26-wave2-") {
+					wave2Started.Add(1)
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			})
+			c.dnsCache.put("v26-cachedprimary.douyinvod.com", []netip.Addr{netip.MustParseAddr("1.1.1.1")}, baseTime)
+
+			hosts := []string{"v26-cachedprimary.douyinvod.com"}
+			limits := map[string]time.Duration{
+				"v26-cachedprimary.douyinvod.com": 1000 * time.Millisecond,
+			}
+			for i := 0; i < maxValidatorDNSConcurrency; i++ {
+				h := fmt.Sprintf("v26-wave1-%02d.douyinvod.com", i)
+				hosts = append(hosts, h)
+				limits[h] = 600 * time.Millisecond
+			}
+			for i := 0; i < 10; i++ {
+				h := fmt.Sprintf("v26-wave2-%02d.douyinvod.com", i)
+				hosts = append(hosts, h)
+				limits[h] = 600 * time.Millisecond
+			}
+
+			res, meta, err := c.checkPublicHostsWithHostLimitsAndTelemetry(context.Background(), hosts, limits, 1000*time.Millisecond)
+			if err != nil {
+				t.Fatalf("iter=%d unexpected error: %v", iter, err)
+			}
+			if !res["v26-cachedprimary.douyinvod.com"] {
+				t.Fatalf("iter=%d cached primary missing from result", iter)
+			}
+			if got := wave2Started.Load(); got != 0 {
+				t.Fatalf("iter=%d expected 0 wave-2 backup lookups after post-primary grace expiry, got %d", iter, got)
+			}
+			for i := 0; i < 10; i++ {
+				h := fmt.Sprintf("v26-wave2-%02d.douyinvod.com", i)
+				if res[h] || !meta.timedOutHosts[h] {
+					t.Fatalf("iter=%d wave-2 backup %s did not fail closed in timedOutHosts: res=%v timedOut=%v", iter, h, res[h], meta.timedOutHosts[h])
+				}
+			}
+		}
+	})
 }
