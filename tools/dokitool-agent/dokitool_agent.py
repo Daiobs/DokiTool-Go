@@ -24,7 +24,12 @@ if __package__:
         triage_media_urls,
     )
     from .cli import main as cli_main
-    from .mcp_server import DokiToolMCPServer, MCP_PROTOCOL_VERSION, SUPPORTED_MCP_PROTOCOL_VERSIONS
+    from .mcp_server import (
+        DEFAULT_MCP_MAX_CONCURRENCY,
+        DokiToolMCPServer,
+        MCP_PROTOCOL_VERSION,
+        SUPPORTED_MCP_PROTOCOL_VERSIONS,
+    )
     from .security import AGENT_VERSION, DEFAULT_API_BASE, MAX_SUBTITLE_BYTES, SafeHTTPFetcher
     from .subtitles import extract_subtitles_from_data
 else:
@@ -40,7 +45,12 @@ else:
         triage_media_urls,
     )
     from cli import main as cli_main
-    from mcp_server import DokiToolMCPServer, MCP_PROTOCOL_VERSION, SUPPORTED_MCP_PROTOCOL_VERSIONS
+    from mcp_server import (
+        DEFAULT_MCP_MAX_CONCURRENCY,
+        DokiToolMCPServer,
+        MCP_PROTOCOL_VERSION,
+        SUPPORTED_MCP_PROTOCOL_VERSIONS,
+    )
     from security import AGENT_VERSION, DEFAULT_API_BASE, MAX_SUBTITLE_BYTES, SafeHTTPFetcher
     from subtitles import extract_subtitles_from_data
 
@@ -86,6 +96,7 @@ def create_mcp_server(
     output_dir: str | Path | None = None,
     allow_ffmpeg: bool = False,
     allow_anonymous_hosted: bool = False,
+    max_concurrency: int = DEFAULT_MCP_MAX_CONCURRENCY,
 ) -> DokiToolMCPServer:
     """Create a read-only-by-default stdio MCP server (writes/ffmpeg require explicit opt-in)."""
     client = create_client(api_base=api_base, timeout=timeout, no_proxy=no_proxy)
@@ -96,6 +107,7 @@ def create_mcp_server(
         output_dir=resolved_out,
         allow_ffmpeg=allow_ffmpeg,
         allow_anonymous_hosted=allow_anonymous_hosted,
+        max_concurrency=max_concurrency,
     )
 
 

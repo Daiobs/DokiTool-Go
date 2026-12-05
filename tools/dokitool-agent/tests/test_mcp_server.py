@@ -499,12 +499,13 @@ class MCPServerTests(unittest.TestCase):
             rc = srv.serve_forever(stdin=io.StringIO(stdin_lines), stdout=out_buf, stderr=io.StringIO())
         self.assertEqual(rc, 0)
         resps = [json.loads(ln) for ln in out_buf.getvalue().splitlines() if ln.strip()]
-        self.assertEqual([r["id"] for r in resps], [101, 102, 103])
-        self.assertTrue(resps[0]["result"]["isError"])
-        self.assertEqual(resps[0]["result"]["structuredContent"]["error"]["code"], "INVALID_RESPONSE")
-        self.assertTrue(resps[1]["result"]["isError"])
-        self.assertEqual(resps[1]["result"]["structuredContent"]["error"]["code"], "INVALID_RESPONSE")
-        self.assertEqual(resps[2]["result"], {})
+        by_id = {r["id"]: r for r in resps}
+        self.assertEqual(set(by_id.keys()), {101, 102, 103})
+        self.assertTrue(by_id[101]["result"]["isError"])
+        self.assertEqual(by_id[101]["result"]["structuredContent"]["error"]["code"], "INVALID_RESPONSE")
+        self.assertTrue(by_id[102]["result"]["isError"])
+        self.assertEqual(by_id[102]["result"]["structuredContent"]["error"]["code"], "INVALID_RESPONSE")
+        self.assertEqual(by_id[103]["result"], {})
 
         # 4. Unexpected non-RuntimeError inside a tool is caught as INTERNAL_ERROR rather than killing MCP
         with mock.patch.object(self.client, "list_platforms", side_effect=TypeError("unexpected type drift")):
