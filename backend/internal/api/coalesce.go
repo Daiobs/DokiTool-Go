@@ -3,68 +3,31 @@ package api
 import (
 	"math"
 	"net/http"
+	"net/netip"
 	"sync"
 	"time"
 )
 
 const defaultBorrowQuietWindow = 2 * time.Second
 
-// fastPlatformBudget enforces a unified per-platform bulkhead and fair rate
-// budget shared across both /api/parse (and /api/tiktok/finalize) and
-// /api/resolve fast-pool paths.
+// fastPlatformBudget enforces a unified per-platform concurrency bulkhead
+// shared across both /api/parse (and /api/tiktok/finalize) and /api/resolve
+// fast-pool paths.
 //
 // Lock ordering: pool.mu -> fastPlatformBudget.mu (strictly leaf lock).
 // fastPlatformBudget never calls back into any *pool while holding b.mu.
 type fastPlatformBudget struct {
-	mu                sync.Mutex
-	maxConcurrency    int
-	active            map[string]int
-	rateEnabled       bool
-	explicitRate      bool
-	explicitBurst     bool
-	perPlatformRate   float64
-	perPlatformBurst  float64
-	borrowQuietWindow time.Duration
-	congested         bool
-	buckets           map[string]bucket
-	lastSeen          map[string]time.Time
-	peers             []*pool
+	mu             sync.Mutex
+	maxConcurrency int
+	active         map[string]int
+	peers          []*pool
 }
 
-func newFastPlatformBudget(maxConcurrency int, rateEnabled, explicitRate, explicitBurst bool, perPlatRate, perPlatBurst float64) *fastPlatformBudget {
-	b := &fastPlatformBudget{
-		maxConcurrency:    maxConcurrency,
-		active:            make(map[string]int),
-		rateEnabled:       rateEnabled && perPlatRate > 0 && perPlatBurst >= 1,
-		explicitRate:      explicitRate,
-		explicitBurst:     explicitBurst,
-		perPlatformRate:   perPlatRate,
-		perPlatformBurst:  perPlatBurst,
-		borrowQuietWindow: defaultBorrowQuietWindow,
-		lastSeen:          make(map[string]time.Time),
+func newFastPlatformBudget(maxConcurrency int) *fastPlatformBudget {
+	return &fastPlatformBudget{
+		maxConcurrency: maxConcurrency,
+		active:         make(map[string]int),
 	}
-	if b.rateEnabled {
-		b.buckets = make(map[string]bucket)
-	}
-	return b
-}
-
-func effectiveFastPerPlatformRate(cfg AdmissionConfig) (enabled bool, rate, burst float64) {
-	if cfg.DisableFastPerPlatformRate {
-		return false, 0, 0
-	}
-	rate = cfg.FastPerPlatformRPS
-	if rate <= 0 {
-		rate = cfg.Parse.GlobalRPS * DefaultFastPerPlatformRateFraction
-	}
-	burst = cfg.FastPerPlatformBurst
-	if burst <= 0 {
-		burst = math.Max(1, cfg.Parse.GlobalBurst*DefaultFastPerPlatformRateFraction)
-	}
-	if rate <= 0 || burst < 1 {
-		return false, 0, 0
-	}
-	return true, rate, burst
 }
 
 func (b *fastPlatformBudget) registerPeer(p *pool) {
@@ -109,13 +72,20 @@ func (b *fastPlatformBudget) isAtConcurrencyLimit(platform string) bool {
 	return atLimit
 }
 
-func (b *fastPlatformBudget) acquireConcurrency(platform string) {
+// tryAcquireConcurrency atomically verifies the shared per-platform bulkhead
+// ceiling and increments active[platform] under b.mu so concurrent /api/parse
+// and /api/resolve admissions or waiter wakeups can never overcommit the cap.
+func (b *fastPlatformBudget) tryAcquireConcurrency(platform string) bool {
 	if b == nil || platform == "" {
-		return
+		return true
 	}
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.maxConcurrency > 0 && b.active[platform] >= b.maxConcurrency {
+		return false
+	}
 	b.active[platform]++
-	b.mu.Unlock()
+	return true
 }
 
 func (b *fastPlatformBudget) releaseConcurrency(platform string) (peers []*pool) {
@@ -135,29 +105,82 @@ func (b *fastPlatformBudget) releaseConcurrency(platform string) (peers []*pool)
 	return peers
 }
 
-func (b *fastPlatformBudget) recordSeenLocked(platform string, now time.Time) {
-	if platform == "" {
-		return
+// poolFairRate tracks per-platform fair rate budgets, solo idle borrowing, and
+// congestion-triggered proportional convergence for a single fast pool.
+//
+// Each fast pool (publicPool and resolvePool) owns an independent poolFairRate
+// guarded by that pool's p.mu, matching its own independent global token bucket
+// (GlobalRPS / GlobalBurst) so idle traffic on one pool never resets hysteresis
+// state or truncates platform buckets on the other.
+type poolFairRate struct {
+	explicitRate      bool
+	explicitBurst     bool
+	perPlatformRate   float64
+	perPlatformBurst  float64
+	borrowQuietWindow time.Duration
+	congested         bool
+	buckets           map[string]bucket
+	lastSeen          map[string]time.Time
+}
+
+type fairRateCommit struct {
+	platform string
+	tokens   float64
+	at       time.Time
+	valid    bool
+}
+
+func newPoolFairRate(poolCfg PoolConfig, cfg AdmissionConfig) *poolFairRate {
+	if cfg.DisableFastPerPlatformRate {
+		return nil
 	}
-	if b.lastSeen == nil {
-		b.lastSeen = make(map[string]time.Time)
+	explicitRate := cfg.FastPerPlatformRPS > 0
+	rate := cfg.FastPerPlatformRPS
+	if !explicitRate {
+		rate = poolCfg.GlobalRPS * DefaultFastPerPlatformRateFraction
 	}
-	if prev, ok := b.lastSeen[platform]; !ok || now.After(prev) {
-		b.lastSeen[platform] = now
+	explicitBurst := cfg.FastPerPlatformBurst > 0
+	burst := cfg.FastPerPlatformBurst
+	if !explicitBurst {
+		burst = math.Max(1, poolCfg.GlobalBurst*DefaultFastPerPlatformRateFraction)
+	}
+	if rate <= 0 || burst < 1 {
+		return nil
+	}
+	return &poolFairRate{
+		explicitRate:      explicitRate,
+		explicitBurst:     explicitBurst,
+		perPlatformRate:   rate,
+		perPlatformBurst:  burst,
+		borrowQuietWindow: defaultBorrowQuietWindow,
+		buckets:           make(map[string]bucket),
+		lastSeen:          make(map[string]time.Time),
 	}
 }
 
-func (b *fastPlatformBudget) activePlatformCountLocked(now time.Time) int {
-	win := b.borrowQuietWindow
+func (r *poolFairRate) recordSeenLocked(platform string, now time.Time) {
+	if r == nil || platform == "" {
+		return
+	}
+	if r.lastSeen == nil {
+		r.lastSeen = make(map[string]time.Time)
+	}
+	if prev, ok := r.lastSeen[platform]; !ok || now.After(prev) {
+		r.lastSeen[platform] = now
+	}
+}
+
+func (r *poolFairRate) activePlatformCountLocked(now time.Time) int {
+	win := r.borrowQuietWindow
 	if win <= 0 {
 		win = defaultBorrowQuietWindow
 	}
 	count := 0
-	for plat, seenAt := range b.lastSeen {
+	for plat, seenAt := range r.lastSeen {
 		if now.Sub(seenAt) <= win {
 			count++
 		} else {
-			delete(b.lastSeen, plat)
+			delete(r.lastSeen, plat)
 		}
 	}
 	if count < 1 {
@@ -166,75 +189,193 @@ func (b *fastPlatformBudget) activePlatformCountLocked(now time.Time) int {
 	return count
 }
 
-// observePlatform marks platform as active on the shared fast budget even when
-// a request is rejected by global rate pressure so any flooding platform
-// immediately yields idle borrowing and congestion fair-share tracks it.
-func (b *fastPlatformBudget) observePlatform(platform string, now time.Time) {
-	if b == nil || platform == "" {
+// observeLocked marks platform as active on this pool even when a request is
+// rejected by global rate pressure so any flooding platform immediately yields
+// idle borrowing and congestion fair-share tracks it.
+func (r *poolFairRate) observeLocked(platform string, now time.Time) {
+	if r == nil || platform == "" {
 		return
 	}
-	b.mu.Lock()
-	b.recordSeenLocked(platform, now)
-	b.mu.Unlock()
+	r.recordSeenLocked(platform, now)
 }
 
-// checkAndConsumeRate enforces per-platform fair rate limits while permitting
-// headroom-guarded idle borrowing when solo. When >= 2 platforms are active and
-// the shared global token bucket dips below 50% capacity (e.g. 3+ platforms
-// simultaneously demanding > GlobalRPS), auto-derived per-platform rates tighten
-// proportionally to GlobalRPS / activePlatforms so lockstep arrival order cannot
-// starve any competing platform.
-func (b *fastPlatformBudget) checkAndConsumeRate(platform string, now time.Time, globalAvail, globalBurst, globalRate float64) (retrySeconds int, allowed bool) {
-	if b == nil || platform == "" {
-		return 0, true
+// prepareConsumeLocked evaluates per-platform fair rate limits and solo idle
+// borrowing under the owning pool's p.mu without mutating the platform token
+// bucket yet, allowing callers to atomically claim shared concurrency slots
+// before committing token deductions.
+//
+// When >= 2 platforms are active and this pool's global token bucket dips below
+// 50% capacity (hysteresis exit at >= 75%), auto-derived per-platform rates
+// tighten proportionally to globalRate / activeCount so lockstep arrival order
+// cannot starve any competing platform.
+func (r *poolFairRate) prepareConsumeLocked(
+	platform string,
+	now time.Time,
+	globalAvail, globalBurst, globalRate float64,
+) (commit fairRateCommit, retrySeconds int, allowed bool) {
+	if r == nil || platform == "" || r.perPlatformRate <= 0 {
+		return fairRateCommit{}, 0, true
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.recordSeenLocked(platform, now)
-	if !b.rateEnabled || b.perPlatformRate <= 0 {
-		return 0, true
-	}
-	activeCount := b.activePlatformCountLocked(now)
+	r.recordSeenLocked(platform, now)
+	activeCount := r.activePlatformCountLocked(now)
 	if activeCount <= 1 || (globalBurst > 0 && globalAvail >= globalBurst*0.75) {
-		b.congested = false
+		r.congested = false
 	} else if globalBurst > 0 && globalAvail < globalBurst*0.50 {
-		b.congested = true
+		r.congested = true
 	}
-	effRate := b.perPlatformRate
-	effBurst := b.perPlatformBurst
-	if activeCount >= 2 && b.congested {
-		if !b.explicitRate && globalRate > 0 {
+	effRate := r.perPlatformRate
+	effBurst := r.perPlatformBurst
+	if activeCount >= 2 && r.congested {
+		if !r.explicitRate && globalRate > 0 {
 			if fair := globalRate / float64(activeCount); fair > 0 && fair < effRate {
 				effRate = fair
 			}
 		}
-		if !b.explicitBurst {
+		if !r.explicitBurst {
 			if fairBurst := math.Max(1.0, globalBurst/float64(activeCount)); fairBurst < effBurst {
 				effBurst = fairBurst
 			}
 		}
 	}
-	pb := b.buckets[platform]
+	pb := r.buckets[platform]
 	if !pb.at.IsZero() && now.Before(pb.at) {
 		now = pb.at
 	}
 	avail := pb.available(now, effBurst, effRate)
 	if avail >= 1 {
-		b.buckets[platform] = bucket{tokens: avail - 1, at: now}
-		return 0, true
+		return fairRateCommit{platform: platform, tokens: avail - 1, at: now, valid: true}, 0, true
 	}
 	// Idle borrowing: allow a solo platform to borrow unused global budget only
-	// when no other platform has been active within borrowQuietWindow AND global
-	// retains a reserved safety cushion for sudden innocent arrivals.
+	// when no other platform has been active within borrowQuietWindow AND this
+	// pool's global bucket retains a reserved safety cushion.
 	borrowReserve := math.Max(1.0, globalBurst*0.20)
 	if globalBurst <= 1 {
 		borrowReserve = globalBurst
 	}
 	if activeCount == 1 && globalAvail-1 >= borrowReserve {
-		b.buckets[platform] = bucket{tokens: avail, at: now}
-		return 0, true
+		return fairRateCommit{platform: platform, tokens: avail, at: now, valid: true}, 0, true
 	}
-	return boundedRetrySeconds(1-avail, effRate), false
+	return fairRateCommit{}, boundedRetrySeconds(1-avail, effRate), false
+}
+
+func (r *poolFairRate) commitConsumeLocked(c fairRateCommit) {
+	if r == nil || !c.valid {
+		return
+	}
+	r.buckets[c.platform] = bucket{tokens: c.tokens, at: c.at}
+}
+
+type coalesceClientKey struct {
+	target *pool
+	ip     netip.Addr
+}
+
+// coalescePool bounds global concurrency and rate for multi-IP singleflight
+// waiters while tracking active waiters per (targetPool, clientIP).
+//
+// Per-IP long-term rate budgets and per-IP concurrency caps remain governed
+// solely by each request's target parse pool (Parse, Resolve, or Slow) so
+// coalescing never downgrades roomier endpoints such as /api/resolve, never
+// silently overrides tuned DOKITOOL_*_CLIENT_* limits, and never double-charges
+// fallback paths.
+//
+// Lock ordering: coalescePool.mu is strictly a leaf lock.
+type coalescePool struct {
+	mu          sync.Mutex
+	globalBurst float64
+	globalRate  float64
+	globalSlots int
+	active      int
+	global      bucket
+	clients     map[coalesceClientKey]int
+}
+
+func newCoalescePool(cfg CoalescePoolConfig) *coalescePool {
+	return &coalescePool{
+		globalBurst: cfg.GlobalBurst,
+		globalRate:  cfg.GlobalRPS,
+		globalSlots: cfg.GlobalConcurrency,
+		clients:     make(map[coalesceClientKey]int),
+	}
+}
+
+func (p *coalescePool) clientActiveFor(target *pool, ip netip.Addr) int {
+	if p == nil || target == nil {
+		return 0
+	}
+	p.mu.Lock()
+	active := p.clients[coalesceClientKey{target: target, ip: ip}]
+	p.mu.Unlock()
+	return active
+}
+
+func (p *coalescePool) acquire(target *pool, ip netip.Addr, now time.Time, maxClientSlots int) (release func(), retrySeconds int) {
+	if p == nil {
+		return nil, 1
+	}
+	key := coalesceClientKey{target: target, ip: ip}
+	p.mu.Lock()
+	if now.Before(p.global.at) {
+		now = p.global.at
+	}
+	if maxClientSlots > 0 && p.clients[key] >= maxClientSlots {
+		p.mu.Unlock()
+		return nil, 1
+	}
+	global := p.global.available(now, p.globalBurst, p.globalRate)
+	if global < 1 {
+		p.mu.Unlock()
+		return nil, boundedRetrySeconds(1-global, p.globalRate)
+	}
+	if p.active >= p.globalSlots {
+		p.mu.Unlock()
+		return nil, 1
+	}
+	p.global = bucket{tokens: global - 1, at: now}
+	p.active++
+	p.clients[key]++
+	p.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			p.active--
+			if cur := p.clients[key]; cur > 1 {
+				p.clients[key] = cur - 1
+			} else {
+				delete(p.clients, key)
+			}
+			p.mu.Unlock()
+		})
+	}, 0
+}
+
+func (p *coalescePool) refundGlobal(now time.Time) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if now.Before(p.global.at) {
+		now = p.global.at
+	}
+	avail := p.global.available(now, p.globalBurst, p.globalRate)
+	p.global = bucket{tokens: min(p.globalBurst, avail+1), at: now}
+}
+
+func (p *coalescePool) statsSnapshot() AdmissionPoolSnapshot {
+	if p == nil {
+		return AdmissionPoolSnapshot{}
+	}
+	p.mu.Lock()
+	active := p.active
+	concLimit := p.globalSlots
+	p.mu.Unlock()
+	return AdmissionPoolSnapshot{
+		Active:           active,
+		ConcurrencyLimit: concLimit,
+	}
 }
 
 // inflightParseProbe carries a validated snapshot of an active singleflight call

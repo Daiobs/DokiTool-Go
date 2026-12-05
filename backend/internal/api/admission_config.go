@@ -117,10 +117,20 @@ type PoolConfig struct {
 	QueueSize         int
 }
 
+// CoalescePoolConfig bounds the global capacity of the singleflight coalescing
+// waiting pool. Per-IP concurrency and rate budgets are always governed by the
+// request's target parse pool (Parse, Resolve, or Slow) so coalescing never
+// downgrades or doubles a visitor's per-IP allowance.
+type CoalescePoolConfig struct {
+	GlobalBurst       float64
+	GlobalRPS         float64
+	GlobalConcurrency int
+}
+
 type AdmissionConfig struct {
 	Parse                         PoolConfig
 	Resolve                       PoolConfig
-	Coalesce                      PoolConfig
+	Coalesce                      CoalescePoolConfig
 	YouTubeSlowParse              PoolConfig
 	SlowParse                     PoolConfig
 	GenericSlowParse              PoolConfig
@@ -129,8 +139,8 @@ type AdmissionConfig struct {
 	Relay                         PoolConfig
 	Reports                       PoolConfig
 	FastPerPlatformMaxConcurrency int
-	FastPerPlatformRPS            float64 // 0 derives DefaultFastPerPlatformRateFraction * Parse.GlobalRPS
-	FastPerPlatformBurst          float64 // 0 derives max(1, DefaultFastPerPlatformRateFraction * Parse.GlobalBurst)
+	FastPerPlatformRPS            float64 // 0 derives DefaultFastPerPlatformRateFraction * pool GlobalRPS
+	FastPerPlatformBurst          float64 // 0 derives max(1, DefaultFastPerPlatformRateFraction * pool GlobalBurst)
 	DisableFastPerPlatformRate    bool
 	CoalesceMaxWaitersPerKey      int
 	DisableCoalescePool           bool
@@ -169,13 +179,11 @@ func DefaultAdmissionConfig() AdmissionConfig {
 		},
 		// Coalesce isolates multi-IP waiters joining an already in-flight
 		// singleflight parse from both uncached upstream parse slots and the
-		// catalog/metadata pool while keeping single-IP abuse caps intact.
-		Coalesce: PoolConfig{
-			ClientBurst:       4,
-			ClientRPS:         12.0 / 60,
+		// catalog/metadata pool. Single-IP concurrency and rate budgets remain
+		// governed solely by each request's target parse pool.
+		Coalesce: CoalescePoolConfig{
 			GlobalBurst:       256,
 			GlobalRPS:         200,
-			ClientConcurrency: 1,
 			GlobalConcurrency: 128,
 		},
 		YouTubeSlowParse: PoolConfig{
@@ -261,7 +269,6 @@ func (c AdmissionConfig) Validate() error {
 	}{
 		{"PARSE", c.Parse, 4096, MaxFastParseQueueWait, MaxFastParseQueueSize},
 		{"RESOLVE", c.Resolve, 4096, MaxFastParseQueueWait, MaxFastParseQueueSize},
-		{"COALESCE", c.Coalesce, 4096, 0, 0},
 		{"PARSE_YOUTUBE", c.YouTubeSlowParse, ytengine.MaxConcurrency, MaxSlowParseQueueWait, MaxSlowParseQueueSize},
 		{"PARSE_SLOW", c.SlowParse, ytengine.MaxConcurrency, MaxSlowParseQueueWait, MaxSlowParseQueueSize},
 		{"PARSE_GENERIC", c.GenericSlowParse, ytengine.MaxConcurrency, MaxSlowParseQueueWait, MaxSlowParseQueueSize},
@@ -314,6 +321,15 @@ func (c AdmissionConfig) Validate() error {
 	}
 	if c.FastPerPlatformBurst > 0 && c.FastPerPlatformBurst < 1 {
 		return fmt.Errorf("DOKITOOL_PARSE_PER_PLATFORM_BURST must be 0 or at least 1")
+	}
+	if math.IsNaN(c.Coalesce.GlobalBurst) || math.IsInf(c.Coalesce.GlobalBurst, 0) || c.Coalesce.GlobalBurst < 1 || c.Coalesce.GlobalBurst > 100000 {
+		return fmt.Errorf("DOKITOOL_COALESCE_GLOBAL_BURST is outside the supported positive range")
+	}
+	if math.IsNaN(c.Coalesce.GlobalRPS) || math.IsInf(c.Coalesce.GlobalRPS, 0) || c.Coalesce.GlobalRPS < 0.001 || c.Coalesce.GlobalRPS > 100000 {
+		return fmt.Errorf("DOKITOOL_COALESCE_GLOBAL_RPS is outside the supported positive range")
+	}
+	if c.Coalesce.GlobalConcurrency < 1 || c.Coalesce.GlobalConcurrency > 4096 {
+		return fmt.Errorf("DOKITOOL_COALESCE_GLOBAL_CONCURRENCY must be an integer between 1 and 4096")
 	}
 	if c.CoalesceMaxWaitersPerKey < MinCoalesceMaxWaitersPerKey || c.CoalesceMaxWaitersPerKey > MaxCoalesceMaxWaitersPerKey {
 		return fmt.Errorf("DOKITOOL_COALESCE_MAX_WAITERS_PER_KEY must be between %d and %d", MinCoalesceMaxWaitersPerKey, MaxCoalesceMaxWaitersPerKey)
@@ -371,7 +387,6 @@ func LoadAdmissionConfig(getenv func(string) string) (AdmissionConfig, error) {
 	}{
 		{"PARSE", &c.Parse},
 		{"RESOLVE", &c.Resolve},
-		{"COALESCE", &c.Coalesce},
 		{"PARSE_YOUTUBE", &c.YouTubeSlowParse},
 		{"PARSE_SLOW", &c.SlowParse},
 		{"PARSE_GENERIC", &c.GenericSlowParse},
@@ -477,6 +492,27 @@ func LoadAdmissionConfig(getenv func(string) string) (AdmissionConfig, error) {
 		default:
 			return AdmissionConfig{}, fmt.Errorf("DOKITOOL_FAST_FAIR_RATE must be on or off")
 		}
+	}
+	if raw := strings.TrimSpace(getenv("DOKITOOL_COALESCE_GLOBAL_BURST")); raw != "" {
+		value, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return AdmissionConfig{}, fmt.Errorf("DOKITOOL_COALESCE_GLOBAL_BURST must be a finite positive number")
+		}
+		c.Coalesce.GlobalBurst = value
+	}
+	if raw := strings.TrimSpace(getenv("DOKITOOL_COALESCE_GLOBAL_RPS")); raw != "" {
+		value, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return AdmissionConfig{}, fmt.Errorf("DOKITOOL_COALESCE_GLOBAL_RPS must be a finite positive number")
+		}
+		c.Coalesce.GlobalRPS = value
+	}
+	if raw := strings.TrimSpace(getenv("DOKITOOL_COALESCE_GLOBAL_CONCURRENCY")); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil {
+			return AdmissionConfig{}, fmt.Errorf("DOKITOOL_COALESCE_GLOBAL_CONCURRENCY must be a positive integer")
+		}
+		c.Coalesce.GlobalConcurrency = value
 	}
 	if raw := strings.TrimSpace(getenv("DOKITOOL_COALESCE_MAX_WAITERS_PER_KEY")); raw != "" {
 		value, err := strconv.Atoi(raw)
