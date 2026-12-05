@@ -159,6 +159,7 @@ export function createYouTubeDownloadController(deps: {
   currentYouTubeHelper: () => YouTubeHelperState | undefined;
   sourceContexts: Map<number, SourceContext>;
   videoRetries: Map<number, (refresh?: boolean) => Promise<boolean>>;
+  refreshable?: (snapshot: ItemSnapshot) => boolean;
   snapshotTarget: (snapshot: ItemSnapshot, item: MediaItem) => DownloadTarget;
   fileSelectionKey: (snapshot: ItemSnapshot) => string | undefined;
   selectionInFlight: (key: string | undefined, exceptId?: number) => boolean;
@@ -196,6 +197,7 @@ export function createYouTubeDownloadController(deps: {
     currentYouTubeHelper,
     sourceContexts,
     videoRetries,
+    refreshable,
     snapshotTarget,
     fileSelectionKey,
     selectionInFlight,
@@ -217,6 +219,12 @@ export function createYouTubeDownloadController(deps: {
     fallbackReason: string | null;
     fallbackMessage?: LocalizedMessage | null;
     startedAt: number;
+    enqueueItem?: (
+      snapshot: ItemSnapshot,
+      retryId?: number,
+      refresh?: boolean,
+      options?: { separateOnly?: boolean },
+    ) => Promise<boolean>;
   }): Promise<boolean> {
     const {
       snapshot,
@@ -227,6 +235,7 @@ export function createYouTubeDownloadController(deps: {
       fallbackReason,
       fallbackMessage,
       startedAt,
+      enqueueItem,
     } = params;
     const videoExt = resolveYouTubeVideoExt(
       videoTarget.variant,
@@ -264,6 +273,7 @@ export function createYouTubeDownloadController(deps: {
         statusText: t("status_yt_preparing_video"),
         statusMessage: createLocalizedMessage("status_yt_preparing_video"),
       });
+    const canRefresh = Boolean(enqueueItem && refreshable?.(snapshot));
     const videoController = new AbortController();
     videoStore.updateDownload(videoTaskId, {
       filename: videoFilename,
@@ -273,7 +283,7 @@ export function createYouTubeDownloadController(deps: {
       abortController: videoController,
       error: null,
       errorMessage: null,
-      refreshAvailable: false,
+      refreshAvailable: canRefresh,
     });
     sourceContexts.set(videoTaskId, {
       routes: videoTarget.routes,
@@ -285,8 +295,12 @@ export function createYouTubeDownloadController(deps: {
         videoTarget.variant.delivery.kind === "file"
           ? videoTarget.variant.delivery.sources
           : [],
+      snapshot,
     });
-    videoRetries.set(videoTaskId, async () => {
+    videoRetries.set(videoTaskId, async (forceRefresh = false) => {
+      if (forceRefresh && enqueueItem) {
+        return enqueueItem(snapshot, videoTaskId, true, { separateOnly: true });
+      }
       await downloadFile(
         videoTarget.url,
         videoFilename,
@@ -425,6 +439,7 @@ export function createYouTubeDownloadController(deps: {
         fallbackReason: null,
         fallbackMessage: null,
         startedAt: Date.now(),
+        enqueueItem: params.enqueueItem,
       });
     }
     if (!pair.ok) {
@@ -446,6 +461,7 @@ export function createYouTubeDownloadController(deps: {
         fallbackReason,
         fallbackMessage,
         startedAt: Date.now(),
+        enqueueItem: params.enqueueItem,
       });
     }
 

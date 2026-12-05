@@ -52,6 +52,9 @@ const effectiveLocale = computed<EffectiveExtensionLocale>(() =>
 const isEn = computed(() => effectiveLocale.value === "en");
 
 const updateInfo = ref<ExtensionUpdateInfo | null>(null);
+const updateGuideOpen = ref(false);
+const copiedExtensionsUrl = ref(false);
+let copiedUrlTimer: ReturnType<typeof setTimeout> | null = null;
 let versionCheckController: AbortController | null = null;
 let lastCheckedAt = 0;
 let lastCheckedOrigin = "";
@@ -64,9 +67,39 @@ function resolveInstalledVersion(): string {
   return String(g.chrome?.runtime?.getManifest?.()?.version || "").trim();
 }
 
+const installedVersionDisplay = computed(() => {
+  const v = resolveInstalledVersion().replace(/^v/i, "");
+  return v ? `v${v}` : "";
+});
+
 function handleOpenUpdateDownload() {
   if (!updateInfo.value?.downloadUrl) return;
   openSafeHttpTab(updateInfo.value.downloadUrl);
+  updateGuideOpen.value = true;
+}
+
+async function handleCopyExtensionsUrl() {
+  let ok = false;
+  try {
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === "function"
+    ) {
+      await navigator.clipboard.writeText("chrome://extensions");
+      ok = true;
+    }
+  } catch {
+    ok = false;
+  }
+  if (ok) {
+    copiedExtensionsUrl.value = true;
+    if (copiedUrlTimer) clearTimeout(copiedUrlTimer);
+    copiedUrlTimer = setTimeout(() => {
+      copiedExtensionsUrl.value = false;
+      copiedUrlTimer = null;
+    }, 2000);
+  }
 }
 
 function runVersionCheck(force = false) {
@@ -143,6 +176,10 @@ onMounted(() => {
 onUnmounted(() => {
   if (typeof document !== "undefined") {
     document.removeEventListener?.("visibilitychange", handleVisibilityChange);
+  }
+  if (copiedUrlTimer) {
+    clearTimeout(copiedUrlTimer);
+    copiedUrlTimer = null;
   }
   versionCheckController?.abort();
   versionCheckController = null;
@@ -350,25 +387,78 @@ const authStatus = computed<{
     </div>
 
     <div v-if="updateInfo" class="sp-header__update">
-      <button
-        type="button"
-        class="sp-update-pill"
-        data-testid="sidepanel-update-pill"
-        :title="
-          isEn
-            ? `Download DokiTool extension v${updateInfo.latestVersion} (extract over existing folder and reload in chrome://extensions)`
-            : `点击下载 DokiTool 扩展 v${updateInfo.latestVersion}（解压覆盖原目录并在 chrome://extensions 刷新即可保留历史与设置）`
-        "
-        @click="handleOpenUpdateDownload"
-      >
-        <span class="sp-update-pill__left">
-          <span class="sp-update-pill__dot" aria-hidden="true" />
-          <span class="sp-update-pill__text">
-            {{ isEn ? `Update v${updateInfo.latestVersion}` : `新版本 v${updateInfo.latestVersion}` }}
+      <div class="sp-update-row">
+        <button
+          type="button"
+          class="sp-update-pill"
+          data-testid="sidepanel-update-pill"
+          :title="
+            isEn
+              ? `Download DokiTool extension v${updateInfo.latestVersion} (extract over existing folder and reload in chrome://extensions)`
+              : `点击下载 DokiTool 扩展 v${updateInfo.latestVersion}（解压覆盖原目录并在 chrome://extensions 刷新即可保留历史与设置）`
+          "
+          @click="handleOpenUpdateDownload"
+        >
+          <span class="sp-update-pill__left">
+            <span class="sp-update-pill__dot" aria-hidden="true" />
+            <span class="sp-update-pill__text">
+              {{ isEn ? `Update v${updateInfo.latestVersion}` : `新版本 v${updateInfo.latestVersion}` }}
+            </span>
           </span>
-        </span>
-        <span class="sp-update-pill__action">{{ isEn ? "Download ↗" : "下载更新 ↗" }}</span>
-      </button>
+          <span class="sp-update-pill__action">{{ isEn ? "Download ↗" : "下载更新 ↗" }}</span>
+        </button>
+        <button
+          type="button"
+          class="sp-update-help-btn"
+          data-testid="sidepanel-update-guide-toggle"
+          :aria-expanded="updateGuideOpen"
+          :title="isEn ? 'How to overwrite-upgrade cleanly' : '查看 2 步覆盖升级说明'"
+          @click="updateGuideOpen = !updateGuideOpen"
+        >
+          {{ updateGuideOpen ? "✕" : "?" }}
+        </button>
+      </div>
+
+      <div
+        v-if="updateGuideOpen"
+        class="sp-update-guide"
+        data-testid="sidepanel-update-guide"
+      >
+        <p class="sp-update-guide__step">
+          <template v-if="isEn">
+            <strong>1.</strong> Extract ZIP over your existing folder
+            <span v-if="installedVersionDisplay">({{ installedVersionDisplay }} → v{{ updateInfo.latestVersion }})</span>
+            — avoid creating a "(1)" copy (check <em>Details → Source</em> if unsure).
+          </template>
+          <template v-else>
+            <strong>1.</strong> 解压覆盖原扩展目录
+            <span v-if="installedVersionDisplay">（{{ installedVersionDisplay }} → v{{ updateInfo.latestVersion }}）</span>
+            ，避免生成 (1) 重复文件夹（忘了路径可在扩展「详情 → 来源」查看）。
+          </template>
+        </p>
+        <div class="sp-update-guide__row">
+          <span class="sp-update-guide__step">
+            <template v-if="isEn">
+              <strong>2.</strong> Open <code>chrome://extensions</code> &amp; click Reload.
+            </template>
+            <template v-else>
+              <strong>2.</strong> 打开 <code>chrome://extensions</code> 点击刷新即可生效。
+            </template>
+          </span>
+          <button
+            type="button"
+            class="sp-update-guide__copy"
+            data-testid="sidepanel-copy-extensions-url"
+            @click="handleCopyExtensionsUrl"
+          >
+            {{
+              copiedExtensionsUrl
+                ? isEn ? "Copied" : "已复制"
+                : isEn ? "Copy URL" : "复制地址"
+            }}
+          </button>
+        </div>
+      </div>
     </div>
 
     <div class="sp-header__bar">
@@ -700,11 +790,21 @@ const authStatus = computed<{
 
 .sp-header__update {
   display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.sp-update-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
   min-width: 0;
 }
 
 .sp-update-pill {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   justify-content: space-between;
@@ -720,6 +820,68 @@ const authStatus = computed<{
   line-height: 1.3;
   cursor: pointer;
   transition: filter 150ms ease, border-color 150ms ease;
+}
+
+.sp-update-help-btn {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--sp-radius-pill);
+  border: 1px solid var(--sp-warning-border);
+  background: var(--sp-warning-soft);
+  color: var(--sp-warning-text);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.sp-update-guide {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: var(--sp-radius-sm);
+  border: 1px solid var(--sp-warning-border);
+  background: var(--sp-bg-surface);
+  color: var(--sp-text-secondary);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+.sp-update-guide__step {
+  margin: 0;
+}
+
+.sp-update-guide__step code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  padding: 0 3px;
+  border-radius: 3px;
+  background: var(--sp-subtle-bg);
+}
+
+.sp-update-guide__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.sp-update-guide__copy {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--sp-border-strong);
+  background: var(--sp-subtle-bg);
+  color: var(--sp-text-primary);
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
 }
 
 .sp-update-pill:hover {

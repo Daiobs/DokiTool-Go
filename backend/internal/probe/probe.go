@@ -135,7 +135,9 @@ func confirmedSub4KOriginal(value unified.Object, rawURL string) bool {
 	if !wOK || !hOK || w <= 0 || h <= 0 {
 		return false
 	}
-	return min(w, h) < 2160 || max(w, h) < 3840
+	// Strictly <=1080p originals short-circuit after attempt 1; >1080p originals
+	// (2K 2560x1440, ultrawide 4K 3840x1600, 1:1 4K 2160x2160, standard 4K) keep probing.
+	return min(w, h) < 1440 && max(w, h) < 2560
 }
 
 func (r *reader) inspect(rawURL string, parent context.Context) (unified.Object, error) {

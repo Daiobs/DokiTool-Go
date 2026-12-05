@@ -136,7 +136,12 @@ func (p *Parser) Parse(ctx context.Context, input string, now int64) (unified.Ob
 		return legacyError(400, "链接格式错误，无法提取作品 ID"), nil
 	}
 	if !awemeID.MatchString(id) {
-		return legacyError(400, "请输入作品 aweme_id，而不是合集 mix_id"), nil
+		lowerID := strings.ToLower(id)
+		lowerURL := strings.ToLower(resolved)
+		if strings.Contains(lowerID, "mix") || strings.Contains(lowerURL, "mix") || strings.Contains(lowerURL, "/collection/") {
+			return legacyError(400, "请输入作品 aweme_id，而不是合集 mix_id"), nil
+		}
+		return legacyError(400, "链接格式错误，无法提取有效作品 ID"), nil
 	}
 	var shState shanghaiState
 	var shCh chan shanghaiOutcome

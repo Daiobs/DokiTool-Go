@@ -45,6 +45,7 @@ var builtinSites = []SiteSpec{
 		MediaHostSuffix:              []string{".fbcdn.net"},
 		Extractors:                   []string{"facebook", "facebook:reel"},
 		MaxEntries:                   4,
+		EnableDASHMux:                true,
 		AllowCodecLessProgressiveMP4: true,
 	}),
 	mustSiteFromCatalog("tumblr", SiteSpec{

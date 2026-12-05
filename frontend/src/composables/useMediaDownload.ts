@@ -279,6 +279,7 @@ export function useMediaDownload({
     currentYouTubeHelper,
     sourceContexts,
     videoRetries,
+    refreshable,
     snapshotTarget,
     fileSelectionKey,
     selectionInFlight,
@@ -871,7 +872,14 @@ export function useMediaDownload({
             enqueueOptions: options,
           });
           videoStore.updateDownload(id, { url: target.url });
-          void downloadFile(target.url, filename, id, controller, startedAt);
+          void downloadFile(
+            target.url,
+            filename,
+            id,
+            controller,
+            startedAt,
+            probedObservation?.completeProbe,
+          );
         } else {
           if (delivery.kind !== "hls" && delivery.kind !== "segments")
             throw new Error(t("err_variant_unsupported"));

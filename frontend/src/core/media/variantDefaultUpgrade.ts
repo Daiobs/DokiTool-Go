@@ -1,5 +1,8 @@
 import type { Variant } from "../../types/media";
-import { resolveVariantResolution } from "./variantSort";
+import {
+  resolveVariantResolution,
+  videoCodecCompatibilityRank,
+} from "./variantSort";
 
 /**
  * Pure default-variant selection & automatic quality upgrade rules shared
@@ -138,9 +141,35 @@ export function shouldAutoUpgradeDefaultVariant(
   if (defaultRes.resolutionTier <= 0) {
     return false;
   }
+  if (bestRes.resolutionTier > defaultRes.resolutionTier) {
+    return true;
+  }
+  if (bestRes.resolutionTier < defaultRes.resolutionTier) {
+    return false;
+  }
+  if (bestRes.fps > defaultRes.fps) {
+    return true;
+  }
+  if (bestRes.fps < defaultRes.fps) {
+    return false;
+  }
+  const bestCodecRank = videoCodecCompatibilityRank(bestMeta?.video_codec);
+  const defaultCodecRank = videoCodecCompatibilityRank(defaultMeta?.video_codec);
+  if (bestCodecRank > 0 && defaultCodecRank > 0) {
+    if (bestCodecRank > defaultCodecRank) return true;
+    if (bestCodecRank < defaultCodecRank) return false;
+  }
+  const bestBitrate = Number(
+    bestMeta?.video_bitrate_bps ?? bestMeta?.bitrate_bps ?? 0,
+  );
+  const defaultBitrate = Number(
+    defaultMeta?.video_bitrate_bps ?? defaultMeta?.bitrate_bps ?? 0,
+  );
   return (
-    bestRes.resolutionTier > defaultRes.resolutionTier ||
-    (bestRes.resolutionTier === defaultRes.resolutionTier &&
-      bestRes.fps > defaultRes.fps)
+    Number.isFinite(bestBitrate) &&
+    Number.isFinite(defaultBitrate) &&
+    bestBitrate > 0 &&
+    defaultBitrate > 0 &&
+    bestBitrate > defaultBitrate
   );
 }

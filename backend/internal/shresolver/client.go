@@ -1726,7 +1726,7 @@ func validProbeMetadata(m unified.Object) bool {
 		return v
 	}
 	w, h, size, rate, duration := number("width"), number("height"), number("size"), number("bit_rate"), number("duration")
-	return min(w, h) >= 2160 && max(w, h) >= 3840 && max(w, h) <= 16384 && w == math.Trunc(w) && h == math.Trunc(h) &&
+	return (min(w, h) >= 1440 || max(w, h) >= 2560) && min(w, h) > 0 && max(w, h) <= 16384 && w == math.Trunc(w) && h == math.Trunc(h) &&
 		size > 0 && size <= 1<<32 && size == math.Trunc(size) && rate > 0 && rate == math.Trunc(rate) && duration >= 0.01 && duration <= 86400 &&
 		rate*duration <= 8*size+rate*0.0005+duration // MP4 duration and bitrate are rounded.
 }

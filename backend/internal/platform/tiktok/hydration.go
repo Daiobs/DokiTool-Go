@@ -200,14 +200,20 @@ func extractHydrationScriptJSON(body []byte) ([]byte, bool) {
 }
 
 // isSlardarWAF detects TikTok's Slardar/ByteDance WAF challenge pages.
+// Inspects up to maxWAFBodyInspectSize bytes from the head even on larger
+// challenge shells so bloated WAF interstitials are not misclassified as 502.
 func isSlardarWAF(statusCode int, body []byte) bool {
 	if statusCode == 403 || statusCode == 429 {
 		return true
 	}
-	if len(body) == 0 || len(body) >= maxWAFBodyInspectSize {
+	if len(body) == 0 {
 		return false
 	}
-	lower := bytes.ToLower(body)
+	inspect := body
+	if len(inspect) > maxWAFBodyInspectSize {
+		inspect = inspect[:maxWAFBodyInspectSize]
+	}
+	lower := bytes.ToLower(inspect)
 	for _, marker := range slardarWAFMarkers {
 		if bytes.Contains(lower, marker) {
 			return true

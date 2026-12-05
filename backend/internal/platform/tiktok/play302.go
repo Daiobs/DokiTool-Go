@@ -146,6 +146,11 @@ func findPlayRedirectURL(urls []string) string {
 			return strings.TrimSpace(raw)
 		}
 	}
+	for _, raw := range urls {
+		if AllowedMediaURL(raw) {
+			return strings.TrimSpace(raw)
+		}
+	}
 	return ""
 }
 
@@ -237,7 +242,7 @@ func selectVideoTierCandidates(v *tiktokVideo) []videoTierCandidate {
 			gearName: strings.TrimSpace(info.GearName),
 		})
 	}
-	if len(all) == 0 && isPlayRedirectSourceURL(v.PlayAddr) {
+	if len(all) == 0 && (isPlayRedirectSourceURL(v.PlayAddr) || AllowedMediaURL(v.PlayAddr)) {
 		all = append(all, videoTierCandidate{
 			playURL: strings.TrimSpace(v.PlayAddr),
 			width:   int64(v.Width),
@@ -405,6 +410,9 @@ func (p *Parser) resolvePlay302Tiers(ctx context.Context, candidates []videoTier
 }
 
 func (p *Parser) resolveSinglePlay302(ctx context.Context, playURL string) (string, bool) {
+	if AllowedMediaURL(playURL) {
+		return strings.TrimSpace(playURL), true
+	}
 	if !isPlayRedirectSourceURL(playURL) {
 		return "", false
 	}

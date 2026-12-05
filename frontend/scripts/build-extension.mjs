@@ -933,11 +933,41 @@ export async function buildExtension({
     );
   }
 
-  // 5. Emit manifest.json
+  // 5. Emit manifest.json and bilingual offline install/upgrade guide
   const manifest = await createExtensionManifest({ devLoopback });
   await fsp.writeFile(
     path.join(resolvedOutDir, "manifest.json"),
     JSON.stringify(manifest, null, 2) + "\n",
+    "utf8",
+  );
+  const installGuide = [
+    `DokiTool Chrome MV3 Extension v${manifest.version} (ID: ${DOKITOOL_EXTENSION_ID})`,
+    "================================================================",
+    "",
+    "[中文] 首次安装（3 步）：",
+    "1. 解压本 ZIP 包到一个固定目录（不要解压后立即删除该目录）。",
+    "2. 在 Chrome / Edge 地址栏打开 chrome://extensions 并开启右上角「开发者模式」。",
+    "3. 将本文件夹直接拖入 chrome://extensions 页面（或点「加载已解压的扩展程序」选中本目录）。",
+    "",
+    "[中文] 覆盖升级（2 步，保留任务历史与设置）：",
+    "1. 将新版 ZIP 的全部文件解压并覆盖原扩展目录（注意：避免自动生成 (1) 重复文件夹；",
+    "   忘了原目录可在 chrome://extensions 点击 DokiTool 卡片「详情」→ 查看「来源」）。",
+    "2. 在 chrome://extensions 点击 DokiTool 卡片上的「刷新」按钮即可立即生效。",
+    "",
+    "[EN] Fresh Install (3 Steps):",
+    "1. Extract this ZIP into a permanent folder (keep the folder on disk).",
+    '2. Open chrome://extensions in Chrome/Edge and enable "Developer mode" (top-right).',
+    '3. Drag this folder onto chrome://extensions (or click "Load unpacked" and pick it).',
+    "",
+    "[EN] Overwrite Upgrade (2 Steps, keeps task history & settings):",
+    '1. Extract the newer ZIP overwriting the existing folder (avoid duplicate "(1)" folders;',
+    '   to locate the original path, click "Details" -> "Source" on the DokiTool card).',
+    "2. Click the Reload icon on the DokiTool card in chrome://extensions.",
+    "",
+  ].join("\n");
+  await fsp.writeFile(
+    path.join(resolvedOutDir, "INSTALL-UPGRADE.txt"),
+    installGuide,
     "utf8",
   );
 
