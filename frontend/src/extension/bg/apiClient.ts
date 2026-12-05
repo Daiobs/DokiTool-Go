@@ -270,13 +270,23 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
     return "";
   };
 
-  const writeCachedYouTubeVisitorData = (raw: unknown): void => {
+  const writeCachedYouTubeVisitorData = (
+    raw: unknown,
+    expiresAtMs?: unknown,
+  ): void => {
     if (typeof raw !== "string") return;
     const trimmed = raw.trim();
     if (!isValidVisitorDataToken(trimmed)) return;
+    const now = nowFn();
+    const maxAllowed = now + VISITOR_DATA_CACHE_TTL_MS;
+    const resolvedExpiresAt =
+      typeof expiresAtMs === "number" && Number.isFinite(expiresAtMs)
+        ? Math.min(expiresAtMs, maxAllowed)
+        : maxAllowed;
+    if (resolvedExpiresAt <= now) return;
     cachedYouTubeVisitorData = {
       value: trimmed,
-      expiresAtMs: nowFn() + VISITOR_DATA_CACHE_TTL_MS,
+      expiresAtMs: resolvedExpiresAt,
     };
   };
 
@@ -606,6 +616,7 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
       let contextData: YouTubeHelperContextResponse;
       let prefetchData: {
         visitorData?: string;
+        visitorDataExpiresAt?: number;
         oembed?: { title?: string; author?: string; thumbnail?: string } | null;
       } | null = null;
       try {
@@ -626,7 +637,10 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
           contextData = ctxRes;
           prefetchData = prefetchRes;
           if (prefetchRes?.visitorData) {
-            writeCachedYouTubeVisitorData(prefetchRes.visitorData);
+            writeCachedYouTubeVisitorData(
+              prefetchRes.visitorData,
+              prefetchRes.visitorDataExpiresAt,
+            );
           }
         }
       } catch (err) {

@@ -604,7 +604,7 @@ export function createYouTubeOffscreenRuntime(options = {}) {
     return createMemoryFallbackTarget();
   }
 
-  function readCachedVisitorData() {
+  function readCachedVisitorEntry() {
     const current = now();
     if (
       memoryVisitorCache &&
@@ -612,10 +612,17 @@ export function createYouTubeOffscreenRuntime(options = {}) {
       current < memoryVisitorCache.expiresAt &&
       isValidVisitorDataToken(memoryVisitorCache.value)
     ) {
-      return memoryVisitorCache.value.trim();
+      return {
+        value: memoryVisitorCache.value.trim(),
+        expiresAt: memoryVisitorCache.expiresAt,
+      };
     }
     memoryVisitorCache = null;
-    return "";
+    return null;
+  }
+
+  function readCachedVisitorData() {
+    return readCachedVisitorEntry()?.value || "";
   }
 
   function writeCachedVisitorData(value) {
@@ -785,11 +792,11 @@ export function createYouTubeOffscreenRuntime(options = {}) {
   }
 
   function startNonBlockingOembed(videoId, reqOptions = {}) {
-    if (!isValidYouTubeVideoId(videoId)) return null;
+    if (!isValidYouTubeVideoId(videoId)) return { entry: null, created: false };
     const key = videoId.trim();
     const existing = pendingOembedMap.get(key);
     if (existing && now() < existing.expiresAt) {
-      return existing;
+      return { entry: existing, created: false };
     }
     if (existing) {
       if (!existing.settled) {
@@ -831,7 +838,7 @@ export function createYouTubeOffscreenRuntime(options = {}) {
         return null;
       });
     pendingOembedMap.set(key, entry);
-    return entry;
+    return { entry, created: true };
   }
 
   async function resolvePendingOrFetchOembed(videoId, reqOptions = {}) {
@@ -882,8 +889,24 @@ export function createYouTubeOffscreenRuntime(options = {}) {
     // Kick off oEmbed concurrently as a non-blocking fallback prefetch so a slow
     // oEmbed response never delays POST /youtubei/v1/player when TVHTML5 already
     // supplies full videoDetails.title; requestPlayer reuses the in-flight promise
-    // only if TVHTML5 omits title.
-    const oembedEntry = startNonBlockingOembed(videoId, reqOptions);
+    // only if TVHTML5 omits title. If this prefetch itself is aborted while
+    // waiting on getVisitorData, cancel any oEmbed fetch we just started.
+    const { entry: oembedEntry, created: createdOembed } =
+      startNonBlockingOembed(videoId, reqOptions);
+    const cancelOwnedOembed = () => {
+      if (createdOembed && oembedEntry && !oembedEntry.settled) {
+        try {
+          oembedEntry.abortController?.abort(makeUserCancelledError());
+        } catch {}
+        if (pendingOembedMap.get(videoId) === oembedEntry) {
+          pendingOembedMap.delete(videoId);
+        }
+      }
+    };
+    const signal = reqOptions?.signal;
+    if (signal) {
+      signal.addEventListener("abort", cancelOwnedOembed, { once: true });
+    }
     let visitorData = "";
     try {
       const token = await getVisitorData(reqOptions);
@@ -892,12 +915,25 @@ export function createYouTubeOffscreenRuntime(options = {}) {
       }
     } catch {
       visitorData = "";
+    } finally {
+      if (signal) {
+        signal.removeEventListener("abort", cancelOwnedOembed);
+      }
     }
-    if (reqOptions?.signal?.aborted) {
+    if (signal?.aborted) {
+      cancelOwnedOembed();
       throw makeUserCancelledError();
     }
+    const cachedEntry = visitorData ? readCachedVisitorEntry() : null;
+    const visitorDataExpiresAt =
+      cachedEntry && cachedEntry.value === visitorData
+        ? cachedEntry.expiresAt
+        : undefined;
     return {
       visitorData,
+      ...(typeof visitorDataExpiresAt === "number"
+        ? { visitorDataExpiresAt }
+        : {}),
       oembed: oembedEntry?.settled ? oembedEntry.value : null,
     };
   }
@@ -922,12 +958,15 @@ export function createYouTubeOffscreenRuntime(options = {}) {
         ? payload.oembed
         : null;
 
+    // Never write a caller-supplied payload.visitor_data back into Offscreen's
+    // memoryVisitorCache with a fresh 30-minute TTL: doing so would let an
+    // almost-expired Background token re-seed Offscreen and bounce back into
+    // Background across the 30-minute boundary ("ping-pong TTL extension").
+    // Only fresh sw.js_data fetches inside getVisitorData() populate memoryVisitorCache.
     let visitorData = isValidVisitorDataToken(payload.visitor_data)
       ? payload.visitor_data.trim()
       : "";
-    if (visitorData) {
-      writeCachedVisitorData(visitorData);
-    } else {
+    if (!visitorData) {
       try {
         visitorData = await getVisitorData(reqOptions);
       } catch (err) {

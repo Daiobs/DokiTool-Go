@@ -45,6 +45,7 @@ export interface YouTubeHelperPrefetchPayload {
 
 export interface YouTubeHelperPrefetchResult {
   visitorData: string;
+  visitorDataExpiresAt?: number;
   oembed: YouTubeHelperPrefetchOembed | null;
 }
 
