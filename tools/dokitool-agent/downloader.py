@@ -1089,6 +1089,7 @@ def _download_variant_files(
                     v_rec: Path | None = None
                     a_rec: Path | None = None
                     mux_succeeded = False
+                    force_unlink_parts = False
                     mux_nonce = secrets.token_hex(4)
                     split_v_key = f"{resume_key_prefix}:splitmux:video" if (resume and resume_key_prefix) else None
                     split_a_key = f"{resume_key_prefix}:splitmux:audio" if (resume and resume_key_prefix) else None
@@ -1129,8 +1130,36 @@ def _download_variant_files(
                                         byte_budget=byte_budget,
                                         _resume_lock_held=bool(split_a_key),
                                     )
-                                    v_part, _, _, v_exp, v_rec, _ = v_fut.result()
-                                    a_part, _, _, a_exp, a_rec, _ = a_fut.result()
+                                    v_exc: BaseException | None = None
+                                    a_exc: BaseException | None = None
+                                    v_exp = False
+                                    a_exp = False
+                                    try:
+                                        v_part, _, _, v_exp, v_rec, _ = v_fut.result()
+                                    except BaseException as exc:
+                                        v_exc = exc
+                                    try:
+                                        a_part, _, _, a_exp, a_rec, _ = a_fut.result()
+                                    except BaseException as exc:
+                                        a_exc = exc
+                                    if v_exc is not None or a_exc is not None:
+                                        if isinstance(v_exc, (BudgetYieldError, SizeLimitExceededError)) or isinstance(
+                                            a_exc, (BudgetYieldError, SizeLimitExceededError)
+                                        ):
+                                            force_unlink_parts = True
+                                        if isinstance(v_exc, DokiToolAuthError):
+                                            raise v_exc
+                                        if isinstance(a_exc, DokiToolAuthError):
+                                            raise a_exc
+                                        if isinstance(v_exc, SizeLimitExceededError):
+                                            raise v_exc
+                                        if isinstance(a_exc, SizeLimitExceededError):
+                                            raise a_exc
+                                        if v_exc is not None and not isinstance(v_exc, BudgetYieldError):
+                                            raise v_exc
+                                        if a_exc is not None and not isinstance(a_exc, BudgetYieldError):
+                                            raise a_exc
+                                        raise (v_exc if v_exc is not None else a_exc)  # type: ignore[misc]
                             else:
                                 v_part, _, _, v_exp, v_rec, _ = _download_routes_to_staged_part(
                                     client, urls, root, f"{stem}_video_tmp_{mux_nonce}", meta,
@@ -1200,11 +1229,15 @@ def _download_variant_files(
                                 "audio_included": True,
                             }
                             return [entry], False, warnings
+                        except (BudgetYieldError, SizeLimitExceededError):
+                            force_unlink_parts = True
+                            raise
                         finally:
-                            if mux_succeeded or not (resume and (v_rec is not None or bool(resume_key_prefix))):
+                            must_unlink = mux_succeeded or force_unlink_parts or (byte_budget is not None)
+                            if must_unlink or not (resume and (v_rec is not None or bool(resume_key_prefix))):
                                 _unlink_if_regular(v_part)
                                 _unlink_if_regular(v_rec)
-                            if mux_succeeded or not (resume and (a_rec is not None or bool(resume_key_prefix))):
+                            if must_unlink or not (resume and (a_rec is not None or bool(resume_key_prefix))):
                                 _unlink_if_regular(a_part)
                                 _unlink_if_regular(a_rec)
             warnings.append(
@@ -1292,6 +1325,7 @@ def _download_variant_files(
                 pair_lock_keys.append(resume_lock_key(det_part))
         with acquire_path_locks(root, pair_lock_keys):
             deferred_returned = False
+            force_unlink_pair = False
             try:
                 if connections > 1 and len(pair_resources) >= 2:
                     pair_workers = min(len(pair_resources), 4)
@@ -1384,10 +1418,15 @@ def _download_variant_files(
                             _unlink_if_same_file(path, file_id)
                     raise
                 return saved, False, warnings
+            except (BudgetYieldError, SizeLimitExceededError):
+                force_unlink_pair = True
+                raise
             finally:
-                if not deferred_returned and not resume:
-                    for _role, part_path, _final_path, _nbytes, _rec_path in staged:
+                if not deferred_returned and (force_unlink_pair or byte_budget is not None or not resume):
+                    for _role, part_path, _final_path, _nbytes, rec_path in staged:
                         _unlink_if_regular(part_path)
+                        if force_unlink_pair or byte_budget is not None:
+                            _unlink_if_regular(rec_path)
     if kind == "mux":
         if not allow_ffmpeg:
             raise DownloadError(
@@ -1415,6 +1454,7 @@ def _download_variant_files(
         v_rec_mux: Path | None = None
         a_rec_mux: Path | None = None
         mux_done = False
+        force_unlink_mux = False
         mux_nonce = secrets.token_hex(4)
         mux_v_key = f"{resume_key_prefix}:mux:video" if (resume and resume_key_prefix) else None
         mux_a_key = f"{resume_key_prefix}:mux:audio" if (resume and resume_key_prefix) else None
@@ -1455,8 +1495,36 @@ def _download_variant_files(
                             byte_budget=byte_budget,
                             _resume_lock_held=bool(mux_a_key),
                         )
-                        v_part_mux, _, _, v_exp, v_rec_mux, _ = v_fut.result()
-                        a_part_mux, _, _, a_exp, a_rec_mux, _ = a_fut.result()
+                        v_exc_mux: BaseException | None = None
+                        a_exc_mux: BaseException | None = None
+                        v_exp = False
+                        a_exp = False
+                        try:
+                            v_part_mux, _, _, v_exp, v_rec_mux, _ = v_fut.result()
+                        except BaseException as exc:
+                            v_exc_mux = exc
+                        try:
+                            a_part_mux, _, _, a_exp, a_rec_mux, _ = a_fut.result()
+                        except BaseException as exc:
+                            a_exc_mux = exc
+                        if v_exc_mux is not None or a_exc_mux is not None:
+                            if isinstance(v_exc_mux, (BudgetYieldError, SizeLimitExceededError)) or isinstance(
+                                a_exc_mux, (BudgetYieldError, SizeLimitExceededError)
+                            ):
+                                force_unlink_mux = True
+                            if isinstance(v_exc_mux, DokiToolAuthError):
+                                raise v_exc_mux
+                            if isinstance(a_exc_mux, DokiToolAuthError):
+                                raise a_exc_mux
+                            if isinstance(v_exc_mux, SizeLimitExceededError):
+                                raise v_exc_mux
+                            if isinstance(a_exc_mux, SizeLimitExceededError):
+                                raise a_exc_mux
+                            if v_exc_mux is not None and not isinstance(v_exc_mux, BudgetYieldError):
+                                raise v_exc_mux
+                            if a_exc_mux is not None and not isinstance(a_exc_mux, BudgetYieldError):
+                                raise a_exc_mux
+                            raise (v_exc_mux if v_exc_mux is not None else a_exc_mux)  # type: ignore[misc]
                 else:
                     v_part_mux, _, _, v_exp, v_rec_mux, _ = _download_routes_to_staged_part(
                         client, v_urls, root, f"{stem}_video_tmp_{mux_nonce}", v_res.get("metadata"),
@@ -1517,11 +1585,15 @@ def _download_variant_files(
                     }], False, warnings
                 assert isinstance(mux_res, int)
                 return [{"role": "muxed", "file": final_path.name, "bytes": mux_res}], False, warnings
+            except (BudgetYieldError, SizeLimitExceededError):
+                force_unlink_mux = True
+                raise
             finally:
-                if mux_done or not (resume and (v_rec_mux is not None or bool(resume_key_prefix))):
+                must_unlink_mux = mux_done or force_unlink_mux or (byte_budget is not None)
+                if must_unlink_mux or not (resume and (v_rec_mux is not None or bool(resume_key_prefix))):
                     _unlink_if_regular(v_part_mux)
                     _unlink_if_regular(v_rec_mux)
-                if mux_done or not (resume and (a_rec_mux is not None or bool(resume_key_prefix))):
+                if must_unlink_mux or not (resume and (a_rec_mux is not None or bool(resume_key_prefix))):
                     _unlink_if_regular(a_part_mux)
                     _unlink_if_regular(a_rec_mux)
     if kind == "hls":
@@ -2105,11 +2177,12 @@ def download_media(
                     except BudgetYieldError:
                         _cleanup_staged_entries(staged_entries)
                         staged_entries = []
-                        gen = shared_budget.generation
-                        lease.release_all()
+                        if auth_abort.is_set():
+                            lease.release_all()
+                            return idx, _budget_error_row(idx, cur_id), [], 0, []
+                        lease.release_all_and_wait()
                         if auth_abort.is_set():
                             return idx, _budget_error_row(idx, cur_id), [], 0, []
-                        shared_budget.wait_for_progress(idx, gen)
                         continue
                     except SizeLimitExceededError:
                         _cleanup_staged_entries(staged_entries)

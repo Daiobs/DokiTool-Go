@@ -932,6 +932,514 @@ class PhaseB1AgentConcurrencyAndPerfTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_r3_budget_yield_waits_for_higher_priority_settlement_without_spin(self) -> None:
+        """PR #149 L1 #1 regression: cooperative BudgetYieldError must NOT trigger 0ms self-wakeup
+        HTTP/disk busy-spin or cross-yield ping-pong while a slow higher-priority item is transferring."""
+        # 1) Direct SharedByteBudget synchronization invariant (no self-release wakeup, no cross-yield ping-pong)
+        budget = security.SharedByteBudget(256 * 1024)
+        l1 = budget.open_lease(1)
+        l2 = budget.open_lease(2)
+        l3 = budget.open_lease(3)
+        l1.reserve(160 * 1024)
+        l2.reserve(48 * 1024)
+        l3.reserve(48 * 1024)
+
+        woke_times: dict[int, float] = {}
+        start_t = time.monotonic()
+
+        def _yield_worker(pid: int, lease: Any) -> None:
+            lease.release_all_and_wait()
+            woke_times[pid] = time.monotonic() - start_t
+
+        t2 = threading.Thread(target=_yield_worker, args=(2, l2))
+        t3 = threading.Thread(target=_yield_worker, args=(3, l3))
+        t2.start()
+        t3.start()
+        time.sleep(0.08)
+        # While priority-1 lease is still open, neither yielded lower-priority lease may spuriously wake!
+        self.assertEqual(woke_times, {}, f"Yielded leases woke prematurely before priority-1 settled: {woke_times}")
+        # Priority-1 can now reserve remaining budget and commit
+        l1.reserve(96 * 1024)
+        l1.prepare_commit(256 * 1024)
+        l1.mark_committed(256 * 1024)
+        t2.join(timeout=1.0)
+        t3.join(timeout=1.0)
+        self.assertIn(2, woke_times)
+        self.assertIn(3, woke_times)
+        self.assertGreaterEqual(woke_times[2], 0.07)
+        self.assertGreaterEqual(woke_times[3], 0.07)
+        l2.close()
+        l3.close()
+
+        # 2) End-to-end download_media HTTP spin regression: 3 concurrent items on a 256 KiB cap.
+        # Item 1 (256 KiB) streams slowly (~200 ms); Items 2 & 3 stream fast and must yield ONCE,
+        # sleep until Item 1 commits, then observe remaining_committed()==0 with ZERO retry HTTP requests!
+        item_size = 256 * 1024
+        budget_cap = 256 * 1024
+        chunk_size = 64 * 1024
+        payloads = {f"i{i}": bytes([0x20 + i]) * item_size for i in range(1, 4)}
+        req_counts: dict[str, int] = {"i1": 0, "i2": 0, "i3": 0}
+        req_lock = threading.Lock()
+        item1_started = threading.Event()
+
+        class _SpinHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                iid = self.path.rsplit("/", 1)[-1].replace(".mp4", "")
+                with req_lock:
+                    req_counts[iid] = req_counts.get(iid, 0) + 1
+                    hit_no = req_counts[iid]
+                if iid != "i1" and hit_no == 1:
+                    # Ensure priority-1 has already received & reserved its first 64 KiB block
+                    # so i2/i3 deterministically race against an active slow priority-1 lease and yield!
+                    item1_started.wait(timeout=2.0)
+                    time.sleep(0.03)
+                body = payloads[iid]
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                delay = 0.05 if iid == "i1" else 0.001
+                for off in range(0, len(body), chunk_size):
+                    piece = body[off : off + chunk_size]
+                    try:
+                        self.wfile.write(f"{len(piece):x}\r\n".encode("ascii"))
+                        self.wfile.write(piece)
+                        self.wfile.write(b"\r\n")
+                        self.wfile.flush()
+                        if iid == "i1" and off == 0:
+                            item1_started.set()
+                        time.sleep(delay)
+                    except OSError:
+                        return
+                try:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except OSError:
+                    return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _SpinHandler)
+        port = srv.server_address[1]
+        st = threading.Thread(target=srv.serve_forever, daemon=True)
+        st.start()
+        try:
+            class _FakeSpinClient:
+                def __init__(self, fetcher: http_transport.SafeHTTPFetcher) -> None:
+                    self.fetcher = fetcher
+                    self.no_proxy = True
+
+                def parse(self, url: str, **kw: Any) -> dict[str, Any]:
+                    return {
+                        "ok": True,
+                        "data": {
+                            "schema_version": "1",
+                            "platform": "demo",
+                            "content_id": "r3spin",
+                            "source_url": "https://example.com/r3spin",
+                            "items": [
+                                {
+                                    "id": f"i{i}",
+                                    "type": "video",
+                                    "state": "ready",
+                                    "variants": [{
+                                        "id": f"v{i}",
+                                        "state": "ready",
+                                        "metadata": {"extension": "mp4", "has_audio": True},
+                                        "delivery": {
+                                            "kind": "file",
+                                            "sources": [{"id": "s1", "url": f"http://127.0.0.1:{port}/i{i}.mp4", "access": "direct"}],
+                                        },
+                                    }],
+                                }
+                                for i in range(1, 4)
+                            ],
+                            "attachments": [],
+                        },
+                    }
+
+            import urllib.parse
+            fetcher = http_transport.SafeHTTPFetcher(
+                timeout=5.0, no_proxy=True,
+                url_validator=lambda u, **kw: urllib.parse.urlsplit(u),
+                resolver=lambda h, p: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))],
+                allowed_media_ports=frozenset({80, 443, port}),
+            )
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    out_dir = Path(td)
+                    peak_disk = 0
+                    stop_mon = threading.Event()
+
+                    def _mon() -> None:
+                        nonlocal peak_disk
+                        while not stop_mon.is_set():
+                            cur = 0
+                            for p in list(out_dir.iterdir()):
+                                try:
+                                    cur += p.stat().st_size
+                                except OSError:
+                                    pass
+                            if cur > peak_disk:
+                                peak_disk = cur
+                            time.sleep(0.002)
+
+                    mt = threading.Thread(target=_mon, daemon=True)
+                    mt.start()
+                    try:
+                        res = downloader.download_media(
+                            _FakeSpinClient(fetcher),  # type: ignore[arg-type]
+                            "https://example.com/r3spin",
+                            out_dir,
+                            allow_write=True,
+                            all_items=True,
+                            overwrite=True,
+                            max_media_bytes=budget_cap,
+                            item_concurrency=3,
+                            connections=1,
+                        )
+                    finally:
+                        stop_mon.set()
+                        mt.join(timeout=2.0)
+
+                    self.assertEqual(res["status"], "partial")
+                    self.assertEqual(res["ok_count"], 1)
+                    self.assertEqual(res["error_count"], 2)
+                    self.assertEqual((out_dir / "demo_r3spin_001_i1.mp4").read_bytes(), payloads["i1"])
+                    self.assertLessEqual(peak_disk, budget_cap, f"Peak disk {peak_disk} exceeded cap {budget_cap}")
+                    # Critical anti-spin assertion: lower-priority items must NOT spin HTTP while item 1 transfers!
+                    self.assertEqual(req_counts["i1"], 1)
+                    self.assertLessEqual(
+                        req_counts["i2"],
+                        1,
+                        f"Item 2 spun upstream HTTP {req_counts['i2']} times while Item 1 was transferring!",
+                    )
+                    self.assertLessEqual(
+                        req_counts["i3"],
+                        1,
+                        f"Item 3 spun upstream HTTP {req_counts['i3']} times while Item 1 was transferring!",
+                    )
+                    self.assertEqual([p.name for p in out_dir.iterdir() if p.name.startswith(".")], [])
+            finally:
+                fetcher.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_r3_parallel_splitmux_and_mux_video_failure_cleans_audio_part_and_conserves_budget(self) -> None:
+        """PR #149 L1 #2 regression: when connections > 1 downloads splitmux or mux in parallel
+        and video Future raises after audio Future has written its temp file, the audio temp file
+        MUST be unlinked immediately (zero orphan .part files) and B-R1 live disk budget MUST hold."""
+        audio_payload = b"A" * (64 * 1024)
+        slow_item1_payload = b"V" * (128 * 1024)
+        video_budget_payload = b"X" * (128 * 1024)
+        hits = {"audio_fail": 0, "audio_budget": 0}
+        hits_lock = threading.Lock()
+        audio_written_evt = threading.Event()
+
+        class _MuxLeakHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                path = self.path.split("?", 1)[0]
+                if path == "/fail/audio.m4a":
+                    with hits_lock:
+                        hits["audio_fail"] += 1
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/mp4")
+                    self.send_header("Content-Length", str(len(audio_payload)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(audio_payload)
+                    self.wfile.flush()
+                    audio_written_evt.set()
+                    return
+                if path == "/fail/video.mp4":
+                    # Wait until audio track is already written on disk before failing video!
+                    audio_written_evt.wait(timeout=1.5)
+                    time.sleep(0.03)
+                    self.send_response(500)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+                if path == "/budget/item1.mp4":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    for off in range(0, len(slow_item1_payload), 32 * 1024):
+                        piece = slow_item1_payload[off : off + 32 * 1024]
+                        try:
+                            self.wfile.write(f"{len(piece):x}\r\n".encode("ascii"))
+                            self.wfile.write(piece)
+                            self.wfile.write(b"\r\n")
+                            self.wfile.flush()
+                            time.sleep(0.02)
+                        except OSError:
+                            return
+                    try:
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    return
+                if path == "/budget/audio.m4a":
+                    with hits_lock:
+                        hits["audio_budget"] += 1
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/mp4")
+                    self.send_header("Content-Length", str(len(audio_payload)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(audio_payload)
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    return
+                if path == "/budget/video.mp4":
+                    time.sleep(0.025)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    for off in range(0, len(video_budget_payload), 32 * 1024):
+                        piece = video_budget_payload[off : off + 32 * 1024]
+                        try:
+                            self.wfile.write(f"{len(piece):x}\r\n".encode("ascii"))
+                            self.wfile.write(piece)
+                            self.wfile.write(b"\r\n")
+                            self.wfile.flush()
+                            time.sleep(0.005)
+                        except OSError:
+                            return
+                    try:
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _MuxLeakHandler)
+        port = srv.server_address[1]
+        st = threading.Thread(target=srv.serve_forever, daemon=True)
+        st.start()
+        try:
+            def _make_splitmux_item(iid: str, v_path: str, a_path: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+                item = {
+                    "id": iid,
+                    "type": "video",
+                    "state": "ready",
+                    "variants": [{
+                        "id": f"{iid}_v",
+                        "state": "ready",
+                        "metadata": {"extension": "mp4", "has_audio": False, "audio_track": "video_only"},
+                        "delivery": {
+                            "kind": "file",
+                            "sources": [{"id": "sv", "url": f"http://127.0.0.1:{port}{v_path}", "access": "direct"}],
+                        },
+                    }],
+                }
+                att = [{
+                    "id": f"{iid}_aud",
+                    "role": "audio",
+                    "resource": {
+                        "id": f"{iid}_aud_res",
+                        "role": "audio",
+                        "metadata": {"extension": "m4a"},
+                        "delivery": {
+                            "kind": "file",
+                            "sources": [{"id": "sa", "url": f"http://127.0.0.1:{port}{a_path}", "access": "direct"}],
+                        },
+                    },
+                }]
+                return item, att
+
+            def _make_mux_item(iid: str, v_path: str, a_path: str) -> dict[str, Any]:
+                return {
+                    "id": iid,
+                    "type": "video",
+                    "state": "ready",
+                    "variants": [{
+                        "id": f"{iid}_m",
+                        "state": "ready",
+                        "metadata": {"extension": "mp4", "has_audio": True},
+                        "delivery": {
+                            "kind": "mux",
+                            "output": {"container": "mp4", "extension": "mp4"},
+                            "resources": [
+                                {
+                                    "role": "video",
+                                    "metadata": {"extension": "mp4"},
+                                    "delivery": {
+                                        "kind": "file",
+                                        "sources": [{"id": "sv", "url": f"http://127.0.0.1:{port}{v_path}", "access": "direct"}],
+                                    },
+                                },
+                                {
+                                    "role": "audio",
+                                    "metadata": {"extension": "m4a"},
+                                    "delivery": {
+                                        "kind": "file",
+                                        "sources": [{"id": "sa", "url": f"http://127.0.0.1:{port}{a_path}", "access": "direct"}],
+                                    },
+                                },
+                            ],
+                        },
+                    }],
+                }
+
+            class _StaticClient:
+                def __init__(self, fetcher: http_transport.SafeHTTPFetcher, data: dict[str, Any]) -> None:
+                    self.fetcher = fetcher
+                    self.no_proxy = True
+                    self._data = data
+
+                def parse(self, url: str, **kw: Any) -> dict[str, Any]:
+                    return {"ok": True, "data": self._data}
+
+            import urllib.parse
+            fetcher = http_transport.SafeHTTPFetcher(
+                timeout=5.0, no_proxy=True,
+                url_validator=lambda u, **kw: urllib.parse.urlsplit(u),
+                resolver=lambda h, p: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))],
+                allowed_media_ports=frozenset({80, 443, port}),
+            )
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+
+                    # Case A: Single-item parallel splitmux & mux (connections=4) where video HTTP 500s AFTER audio finishes
+                    for mode in ("splitmux", "mux"):
+                        audio_written_evt.clear()
+                        out_a = root / f"single_{mode}"
+                        out_a.mkdir()
+                        if mode == "splitmux":
+                            item, atts = _make_splitmux_item("sm1", "/fail/video.mp4", "/fail/audio.m4a")
+                            data = {
+                                "schema_version": "1", "platform": "demo", "content_id": f"leak_{mode}",
+                                "source_url": "https://example.com/leak", "items": [item], "attachments": atts,
+                            }
+                        else:
+                            data = {
+                                "schema_version": "1", "platform": "demo", "content_id": f"leak_{mode}",
+                                "source_url": "https://example.com/leak",
+                                "items": [_make_mux_item("mx1", "/fail/video.mp4", "/fail/audio.m4a")],
+                                "attachments": [],
+                            }
+                        with self.assertRaises(downloader.DownloadError):
+                            downloader.download_media(
+                                _StaticClient(fetcher, data),  # type: ignore[arg-type]
+                                "https://example.com/leak",
+                                out_a,
+                                allow_write=True,
+                                allow_ffmpeg=True,
+                                connections=4,
+                                resume=False,
+                            )
+                        self.assertTrue(audio_written_evt.is_set(), f"[{mode}] audio track should have completed before video failed")
+                        leftovers = [p.name for p in out_a.iterdir()]
+                        self.assertEqual(
+                            leftovers,
+                            [],
+                            f"[{mode}] orphan audio/video temp files leaked when v_fut raised: {leftovers}",
+                        )
+
+                    # Case B: Multi-item concurrent SharedByteBudget (item 1 slow 128 KiB + item 2 parallel mux/splitmux
+                    # exceeding 192 KiB cap) -> zero orphan audio temp files AND live disk occupancy <= 192 KiB!
+                    budget_cap = 192 * 1024
+                    for mode in ("splitmux", "mux"):
+                        out_b = root / f"multi_{mode}"
+                        out_b.mkdir()
+                        item1 = {
+                            "id": "i1", "type": "video", "state": "ready",
+                            "variants": [{
+                                "id": "v1", "state": "ready",
+                                "metadata": {"extension": "mp4", "has_audio": True},
+                                "delivery": {
+                                    "kind": "file",
+                                    "sources": [{"id": "s1", "url": f"http://127.0.0.1:{port}/budget/item1.mp4", "access": "direct"}],
+                                },
+                            }],
+                        }
+                        if mode == "splitmux":
+                            item2, atts2 = _make_splitmux_item("i2", "/budget/video.mp4", "/budget/audio.m4a")
+                        else:
+                            item2, atts2 = _make_mux_item("i2", "/budget/video.mp4", "/budget/audio.m4a"), []
+                        data_b = {
+                            "schema_version": "1", "platform": "demo", "content_id": f"bcap_{mode}",
+                            "source_url": "https://example.com/bcap",
+                            "items": [item1, item2],
+                            "attachments": atts2,
+                        }
+                        peak_disk = 0
+                        stop_mon = threading.Event()
+
+                        def _mon_b(target_dir: Path = out_b) -> None:
+                            nonlocal peak_disk
+                            while not stop_mon.is_set():
+                                cur = 0
+                                for p in list(target_dir.iterdir()):
+                                    try:
+                                        cur += p.stat().st_size
+                                    except OSError:
+                                        pass
+                                if cur > peak_disk:
+                                    peak_disk = cur
+                                time.sleep(0.002)
+
+                        mt = threading.Thread(target=_mon_b, daemon=True)
+                        mt.start()
+                        try:
+                            res_b = downloader.download_media(
+                                _StaticClient(fetcher, data_b),  # type: ignore[arg-type]
+                                "https://example.com/bcap",
+                                out_b,
+                                allow_write=True,
+                                allow_ffmpeg=True,
+                                all_items=True,
+                                overwrite=True,
+                                max_media_bytes=budget_cap,
+                                item_concurrency=2,
+                                connections=4,
+                                resume=False,
+                            )
+                        finally:
+                            stop_mon.set()
+                            mt.join(timeout=2.0)
+
+                        self.assertEqual(res_b["status"], "partial", f"[{mode}] expected partial result: {res_b}")
+                        self.assertEqual(res_b["ok_count"], 1)
+                        self.assertEqual(res_b["error_count"], 1)
+                        self.assertEqual(res_b["item_results"][1]["error"]["code"], "MEDIA_SIZE_LIMIT_EXCEEDED")
+                        self.assertLessEqual(
+                            peak_disk,
+                            budget_cap,
+                            f"[{mode}] live disk {peak_disk} exceeded SharedByteBudget cap {budget_cap}",
+                        )
+                        all_files = sorted(p.name for p in out_b.iterdir())
+                        self.assertEqual(
+                            all_files,
+                            [f"demo_bcap_{mode}_001_i1.mp4"],
+                            f"[{mode}] orphan audio/video temp files remained after budget rejection: {all_files}",
+                        )
+            finally:
+                fetcher.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

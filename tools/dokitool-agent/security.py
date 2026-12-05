@@ -78,6 +78,9 @@ class _ItemBudgetLease:
     def release_all(self) -> None:
         self._parent._release_all_for_lease(self)
 
+    def release_all_and_wait(self) -> int:
+        return self._parent._release_all_and_wait(self)
+
     def check_preempted(self) -> None:
         self._parent._check_preempted(self)
 
@@ -109,6 +112,7 @@ class SharedByteBudget:
         self._leases: dict[int, _ItemBudgetLease] = {}
         self._aborted = False
         self._generation = 0
+        self._settlement_generation = 0
 
     @property
     def committed_bytes(self) -> int:
@@ -128,6 +132,7 @@ class SharedByteBudget:
         with self._cond:
             self._aborted = True
             self._generation += 1
+            self._settlement_generation += 1
             for lease in self._leases.values():
                 lease.yield_requested = True
             self._cond.notify_all()
@@ -139,23 +144,65 @@ class SharedByteBudget:
             return lease
 
     def wait_for_progress(self, priority: int, after_generation: int) -> int:
-        """Wait briefly after a cooperative yield until a higher-priority item settles."""
+        """Wait after a cooperative yield until a higher-priority item settles."""
         with self._cond:
             while (
                 not self._aborted
-                and self._generation == after_generation
+                and self._settlement_generation == after_generation
                 and any(
                     other.priority < priority and not other.closed
                     for other in self._leases.values()
                 )
             ):
                 self._cond.wait(timeout=0.05)
-            return self._generation
+            return self._settlement_generation
+
+    def _release_all_and_wait(self, lease: _ItemBudgetLease) -> int:
+        """Atomically release all temp reservations for `lease` and wait until a
+        competing higher-priority or currently-committing lease settles.
+
+        Releasing and snapshotting active blockers under one Condition acquisition
+        eliminates both:
+        1. Self-release generation bumps that would otherwise cause 0ms busy-spins;
+        2. Cross-yield ping-pong wakeups between multiple lower-priority workers
+           while a slow higher-priority item is still transferring.
+        """
+        with self._cond:
+            changed = lease.reserved > 0 or lease.yield_requested or lease.committing
+            lease.reserved = 0
+            lease.yield_requested = False
+            lease.committing = False
+            if changed:
+                self._generation += 1
+                self._cond.notify_all()
+            if self._aborted:
+                return self._settlement_generation
+            blockers = {
+                p
+                for p, other in self._leases.items()
+                if other is not lease
+                and not other.closed
+                and (p < lease.priority or other.committing)
+            }
+            while (
+                not self._aborted
+                and blockers
+                and all(
+                    (
+                        p in self._leases
+                        and not self._leases[p].closed
+                        and (p < lease.priority or self._leases[p].committing)
+                    )
+                    for p in blockers
+                )
+            ):
+                self._cond.wait(timeout=0.05)
+            return self._settlement_generation
 
     @property
     def generation(self) -> int:
         with self._cond:
-            return self._generation
+            return self._settlement_generation
 
     def _check_preempted(self, lease: _ItemBudgetLease) -> None:
         with self._cond:
@@ -268,6 +315,7 @@ class SharedByteBudget:
             self._leases.pop(lease.priority, None)
             self._committed += need
             self._generation += 1
+            self._settlement_generation += 1
             self._cond.notify_all()
 
     def _close_lease(self, lease: _ItemBudgetLease) -> None:
@@ -278,6 +326,7 @@ class SharedByteBudget:
             lease.closed = True
             self._leases.pop(lease.priority, None)
             self._generation += 1
+            self._settlement_generation += 1
             self._cond.notify_all()
 
 
