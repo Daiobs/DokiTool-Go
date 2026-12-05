@@ -10,6 +10,8 @@ on:
     paths:
       - backend/go.mod
       - backend/go.sum
+      - .github/workflows/ci.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,7 +22,7 @@ concurrency:
 
 jobs:
   warm-go-race-cache:
-    if: github.event_name == 'push' && github.repository == 'Daiobs/DokiTool-Go'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.repository == 'Daiobs/DokiTool-Go'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
