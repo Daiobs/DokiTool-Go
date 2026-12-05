@@ -70,6 +70,7 @@ EXPECTED_CADDY_API_WHITELIST = [
 ALLOWED_EXAMPLE_STDLIB = {
     "__future__",
     "argparse",
+    "collections",
     "concurrent",
     "concurrent.futures",
     "dataclasses",
@@ -95,7 +96,6 @@ ALLOWED_EXAMPLE_STDLIB = {
     "urllib.request",
 }
 ALLOWED_AGENT_STDLIB = ALLOWED_EXAMPLE_STDLIB | {
-    "collections",
     "copy",
     "errno",
     "fcntl",
@@ -105,6 +105,7 @@ ALLOWED_AGENT_STDLIB = ALLOWED_EXAMPLE_STDLIB | {
     "secrets",
     "stat",
     "subprocess",
+    "wave",
     "xml",
     "xml.etree",
     "xml.etree.ElementTree",

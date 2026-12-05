@@ -26,6 +26,7 @@ if __package__:
         DokiToolClient,
         MAX_TRIAGE_URLS_CLI,
         MAX_TRIAGE_WORKERS,
+        MAX_TRIAGE_WORKERS_AUTH,
         SCHEMA_VERSION,
         build_media_digest,
         summarize_parse_result,
@@ -33,9 +34,16 @@ if __package__:
         triage_media_urls,
     )
     from .chunked_downloader import DEFAULT_CONNECTIONS, MAX_CONNECTIONS
-    from .downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media, write_subtitle_files
+    from .downloader import (
+        DEFAULT_MULTI_ITEM_CONCURRENCY,
+        DownloadError,
+        MAX_MULTI_ITEM_CONCURRENCY,
+        MAX_MULTI_ITEM_DOWNLOAD,
+        download_media,
+        write_subtitle_files,
+    )
     from .hls_downloader import VALID_HLS_ENGINES
-    from .mcp_server import DokiToolMCPServer
+    from .mcp_server import DEFAULT_MCP_MAX_CONCURRENCY, DokiToolMCPServer, HARD_MAX_MCP_CONCURRENCY
     from .media_bundle import (
         DEFAULT_MAX_ASR_WAV_BYTES,
         DEFAULT_MAX_BUNDLE_BYTES,
@@ -73,6 +81,7 @@ else:
         DokiToolClient,
         MAX_TRIAGE_URLS_CLI,
         MAX_TRIAGE_WORKERS,
+        MAX_TRIAGE_WORKERS_AUTH,
         SCHEMA_VERSION,
         build_media_digest,
         summarize_parse_result,
@@ -80,9 +89,16 @@ else:
         triage_media_urls,
     )
     from chunked_downloader import DEFAULT_CONNECTIONS, MAX_CONNECTIONS
-    from downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media, write_subtitle_files
+    from downloader import (
+        DEFAULT_MULTI_ITEM_CONCURRENCY,
+        DownloadError,
+        MAX_MULTI_ITEM_CONCURRENCY,
+        MAX_MULTI_ITEM_DOWNLOAD,
+        download_media,
+        write_subtitle_files,
+    )
     from hls_downloader import VALID_HLS_ENGINES
-    from mcp_server import DokiToolMCPServer
+    from mcp_server import DEFAULT_MCP_MAX_CONCURRENCY, DokiToolMCPServer, HARD_MAX_MCP_CONCURRENCY
     from media_bundle import (
         DEFAULT_MAX_ASR_WAV_BYTES,
         DEFAULT_MAX_BUNDLE_BYTES,
@@ -185,7 +201,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_shared_args(p_triage)
     p_triage.add_argument("urls", nargs="+", help=f"1..{MAX_TRIAGE_URLS_CLI} share URLs or share-text strings")
     p_triage.add_argument("--platform", help="Optional explicit platform ID applied to all URLs")
-    p_triage.add_argument("--workers", type=int, default=2, help=f"Bounded concurrency (1..{MAX_TRIAGE_WORKERS}, default: 2)")
+    p_triage.add_argument(
+        "--workers",
+        type=int,
+        default=2,
+        help=f"Bounded concurrency (1..{MAX_TRIAGE_WORKERS} anonymous hosted, up to {MAX_TRIAGE_WORKERS_AUTH} with DOKITOOL_API_TOKEN / self-hosted, default: 2)",
+    )
 
     p_sub = sub.add_parser("subtitles", help="Discover and extract public subtitle tracks", allow_abbrev=False)
     _add_shared_args(p_sub)
@@ -220,6 +241,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--overwrite", action="store_true", help="Allow replacing existing files in --output-dir (default: no-clobber)")
     p_dl.add_argument("--allow-ffmpeg", action="store_true", help="Explicit opt-in to run local ffmpeg for mux or HLS remux variants")
     p_dl.add_argument("--connections", type=int, default=DEFAULT_CONNECTIONS, help=f"Concurrent Range connections for >=4 MiB files or HLS segments (1..{MAX_CONNECTIONS}, default: {DEFAULT_CONNECTIONS})")
+    p_dl.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=DEFAULT_MULTI_ITEM_CONCURRENCY,
+        help=f"Max concurrent items for --all-items / --item-ids (1..{MAX_MULTI_ITEM_CONCURRENCY}, default: {DEFAULT_MULTI_ITEM_CONCURRENCY}; pass 1 for serial)",
+    )
     p_dl.add_argument("--resume", action="store_true", help="Opt-in resumable downloads via jailed .record.json sidecar inside --output-dir")
     p_dl.add_argument("--hls-engine", choices=VALID_HLS_ENGINES, default="builtin", help="HLS VOD download engine (builtin pure-stdlib or local-only ffmpeg remux)")
     p_dl.add_argument("--with-subtitles", action="store_true", help="Also fetch and save matching subtitles")
@@ -306,6 +333,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument("--allow-write", action="store_true", help="Explicit opt-in to expose dokitool_download_media and dokitool_build_bundle")
     p_mcp.add_argument("--output-dir", type=Path, help="Jailed output root for opt-in writes (requires --allow-write)")
     p_mcp.add_argument("--allow-ffmpeg", action="store_true", help="Explicit opt-in to allow local ffmpeg/ffprobe muxing, keyframes, and ASR WAV in MCP write tools")
+    p_mcp.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=DEFAULT_MCP_MAX_CONCURRENCY,
+        help=f"Max concurrent MCP tool calls (1..{HARD_MAX_MCP_CONCURRENCY}, default: {DEFAULT_MCP_MAX_CONCURRENCY}; pass 1 for strict serial rollback)",
+    )
     p_mcp.add_argument(
         "--allow-anonymous",
         action="store_true",
@@ -724,6 +757,10 @@ def _cmd_download(client: DokiToolClient, args: argparse.Namespace) -> int:
     if args.connections < 1 or args.connections > MAX_CONNECTIONS:
         sys.stderr.write(f"error: --connections must be between 1 and {MAX_CONNECTIONS}\n")
         return 2
+    item_conc = int(getattr(args, "max_concurrency", DEFAULT_MULTI_ITEM_CONCURRENCY))
+    if item_conc < 1 or item_conc > MAX_MULTI_ITEM_CONCURRENCY:
+        sys.stderr.write(f"error: --max-concurrency must be between 1 and {MAX_MULTI_ITEM_CONCURRENCY}\n")
+        return 2
     result = download_media(
         client,
         args.url,
@@ -745,6 +782,7 @@ def _cmd_download(client: DokiToolClient, args: argparse.Namespace) -> int:
         connections=int(args.connections),
         resume=bool(getattr(args, "resume", False)),
         hls_engine=str(getattr(args, "hls_engine", "builtin")),
+        item_concurrency=item_conc,
     )
     _emit_output(result, args.format, _render_download_text)
     if result.get("status") == "partial":
@@ -1103,12 +1141,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "--allow-anonymous explicitly (subject to server-side anonymous rate limits).\n"
                 )
                 return 2
+            mcp_conc = int(getattr(args, "max_concurrency", DEFAULT_MCP_MAX_CONCURRENCY))
+            if mcp_conc < 1 or mcp_conc > HARD_MAX_MCP_CONCURRENCY:
+                sys.stderr.write(f"error: --max-concurrency must be between 1 and {HARD_MAX_MCP_CONCURRENCY}\n")
+                return 2
             server = DokiToolMCPServer(
                 client,
                 allow_write=args.allow_write,
                 output_dir=args.output_dir,
                 allow_ffmpeg=args.allow_ffmpeg,
                 allow_anonymous_hosted=bool(args.allow_anonymous),
+                max_concurrency=mcp_conc,
             )
             return server.serve_forever()
         return 2
