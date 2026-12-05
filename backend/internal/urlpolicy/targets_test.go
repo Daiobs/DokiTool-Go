@@ -38,6 +38,9 @@ func TestExtractBilibiliVideoTarget(t *testing.T) {
 		"https://www.bilibili.com:8443/video/BV1xx411c7mD/",
 		"https://evil.bilibili.com/video/BV1xx411c7mD/",
 		"https://user@www.bilibili.com/video/BV1xx411c7mD/",
+		"https://www.bilibili.com./video/BV1xx411c7mD/",
+		"https://www.bilibili.com/video/BV1xx411c7mD/?tag=中文",
+		" https://www.bilibili.com/video/BV1xx411c7mD/ ",
 	}
 	for _, in := range invalidCases {
 		if bvid, got, ok := ExtractBilibiliVideoTarget(in); ok {
@@ -76,6 +79,11 @@ func TestExtractDouyinAwemeTarget(t *testing.T) {
 		"https://www.douyin.com/discover?modal_id=not-numeric",
 		"https://www.douyin.com:8443/video/" + id,
 		"https://evil-douyin.com/video/" + id,
+		"https://www.douyin.com./video/" + id,
+		"https://www.douyin.com/video/" + id + `?x=">&vid=7400000000000000002`,
+		"https://www.douyin.com/video/" + id + `?x='&modal_id=7400000000000000002`,
+		"https://www.douyin.com/video/" + id + `?x=<&vid=7400000000000000002`,
+		" https://www.douyin.com/video/" + id + " ",
 	}
 	for _, in := range invalidCases {
 		if gotID, gotURL, ok := ExtractDouyinAwemeTarget(in); ok {

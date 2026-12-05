@@ -22,11 +22,16 @@ var (
 // ?p=0, ?p=abc), and non-standard ports return ok=false so error behavior and
 // shortlink redirects are never altered or collapsed.
 func ExtractBilibiliVideoTarget(raw string) (bvid, canonicalURL string, ok bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || len(trimmed) > 8192 || strings.Contains(trimmed, "\\") || HasUnsafeChars(trimmed) {
+	if raw == "" || len(raw) > 8192 || HasUnsafeChars(raw) {
 		return "", "", false
 	}
-	u, err := url.Parse(trimmed)
+	base, _, _ := strings.Cut(raw, "#")
+	for i := 0; i < len(base); i++ {
+		if base[i] <= 0x20 || base[i] >= 0x7f {
+			return "", "", false
+		}
+	}
+	u, err := url.Parse(raw)
 	if err != nil || u == nil || u.Opaque != "" || u.User != nil || strings.HasSuffix(u.Host, ":") {
 		return "", "", false
 	}
@@ -39,7 +44,8 @@ func ExtractBilibiliVideoTarget(raw string) (bvid, canonicalURL string, ok bool)
 			return "", "", false
 		}
 	}
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	// Match fetch.AllowHosts exact hostname matching (do not strip trailing dot).
+	host := strings.ToLower(u.Hostname())
 	switch host {
 	case "bilibili.com", "www.bilibili.com", "m.bilibili.com":
 	default:
@@ -145,11 +151,12 @@ func phpTruthy(s string) bool {
 // /mix/detail/, /share/mix/detail/), non-numeric IDs, and non-standard ports
 // return ok=false so their distinct parser semantics remain untouched.
 func ExtractDouyinAwemeTarget(raw string) (awemeID, canonicalURL string, ok bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || len(trimmed) > 8192 || strings.Contains(trimmed, "\\") || HasUnsafeChars(trimmed) {
+	// Reject quotes/angle brackets where douyin.extractShareURL truncates input,
+	// so cache key extraction can never disagree with the parser's aweme_id.
+	if raw == "" || len(raw) > 8192 || HasUnsafeChars(raw) || strings.ContainsAny(raw, "'\"<>") {
 		return "", "", false
 	}
-	u, err := url.Parse(trimmed)
+	u, err := url.Parse(raw)
 	if err != nil || u == nil || u.Opaque != "" || u.User != nil || strings.HasSuffix(u.Host, ":") {
 		return "", "", false
 	}
@@ -162,7 +169,8 @@ func ExtractDouyinAwemeTarget(raw string) (awemeID, canonicalURL string, ok bool
 			return "", "", false
 		}
 	}
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	// Match fetch.AllowHosts exact/suffix hostname matching (do not strip trailing dot).
+	host := strings.ToLower(u.Hostname())
 	if host == "v.douyin.com" {
 		return "", "", false
 	}

@@ -461,9 +461,25 @@ func TestNormalizeCacheURLAliasesAndDistinctQueries(t *testing.T) {
 		normalizeCacheURL("bilibili", "https://b23.tv/abc123?p=2") {
 		t.Fatal("Bilibili b23.tv shortlink query parameters collided")
 	}
+	if normalizeCacheURL("bilibili", "https://www.bilibili.com./video/BV1xx411c7mD/") ==
+		normalizeCacheURL("bilibili", "https://www.bilibili.com/video/BV1xx411c7mD/") {
+		t.Fatal("Bilibili trailing-dot host collided with valid canonical cache key")
+	}
+	if normalizeCacheURL("bilibili", "https://www.bilibili.com/video/BV1xx411c7mD/?tag=中文") ==
+		normalizeCacheURL("bilibili", "https://www.bilibili.com/video/BV1xx411c7mD/") {
+		t.Fatal("Bilibili non-ASCII query collided with valid canonical cache key")
+	}
 	if normalizeCacheURL("douyin", "https://www.douyin.com/video/7400000000000000001") ==
 		normalizeCacheURL("douyin", "https://www.douyin.com/video/7400000000000000001?mix_id=7400000000000000002") {
 		t.Fatal("Douyin collection mix_id collided with single video key")
+	}
+	if normalizeCacheURL("douyin", "https://www.douyin.com./video/7400000000000000001") ==
+		normalizeCacheURL("douyin", "https://www.douyin.com/video/7400000000000000001") {
+		t.Fatal("Douyin trailing-dot host collided with valid canonical cache key")
+	}
+	if normalizeCacheURL("douyin", `https://www.douyin.com/video/7400000000000000001?x=">&vid=7400000000000000002`) ==
+		normalizeCacheURL("douyin", "https://www.douyin.com/video/7400000000000000002") {
+		t.Fatal("Douyin quote-truncated query collided with wrong video key")
 	}
 	if normalizeCacheURL("douyin", "https://v.douyin.com/iR123456/") ==
 		normalizeCacheURL("douyin", "https://v.douyin.com/iR654321/") {
