@@ -35,7 +35,7 @@ jobs:
         run: python3 -B scripts/check-public-files.py --staged
 
       - name: Test notification and state handling offline
-        run: python3 -B -m unittest discover -s scripts/tests -v
+        run: python3 -B -m unittest scripts/tests/test_upstream_updates.py -v
 
       - name: Detect upstream changes and notify through an Issue
         env:

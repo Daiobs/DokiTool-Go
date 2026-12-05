@@ -130,7 +130,7 @@ class L3BenchmarkCorpusAndSanitizationTests(unittest.TestCase):
                 return
 
         srv = http.server.HTTPServer(("127.0.0.1", 0), _TestHandler)
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             base = f"http://127.0.0.1:{srv.server_port}"
