@@ -232,7 +232,7 @@ func (s *Stats) getHourlyBucketLocked(now time.Time) *hourlyBucket {
 	return b
 }
 
-func (s *Stats) recordWindowOutcomeLocked(now time.Time, platform string, cIdx int, isSynthetic bool, isCacheHit bool, elapsed time.Duration) {
+func (s *Stats) recordWindowOutcomeLocked(now time.Time, platform string, cIdx int, isSynthetic bool, isCacheHit bool, recordCold bool, elapsed time.Duration) {
 	db := s.getDailyBucketLocked(now)
 	db.total++
 	if cIdx == outcomeOKIdx {
@@ -250,7 +250,7 @@ func (s *Stats) recordWindowOutcomeLocked(now time.Time, platform string, cIdx i
 		prec.cacheHits++
 	}
 	observeLatencyBins(&prec.latencyBins, &prec.maxMS, elapsed)
-	if !isCacheHit && cIdx == outcomeOKIdx {
+	if recordCold && cIdx == outcomeOKIdx {
 		prec.coldOK++
 		observeLatencyBins(&prec.coldLatencyBins, &prec.coldMaxMS, elapsed)
 	}

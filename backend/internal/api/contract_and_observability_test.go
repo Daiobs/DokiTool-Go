@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -129,6 +130,107 @@ func TestHealthzAndRequestIDCorrelationIsolation(t *testing.T) {
 	}
 	if strings.Contains(w2.Body.String(), "client-trace-2") || strings.Contains(w2.Body.String(), id1) {
 		t.Fatal("X-Request-Id must stay header-only and never pollute JSON body")
+	}
+
+	// 3. Short valid X-Request-Id (1..7 chars) and 64-char max match OpenAPI {1,64}; 65-char is regenerated.
+	for _, validShort := range []string{"a", "req-1", strings.Repeat("z", 64)} {
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		req.Header.Set("X-Request-Id", validShort)
+		rec := httptest.NewRecorder()
+		entry.ServeHTTP(rec, req)
+		if got := rec.Header().Get("X-Request-Id"); got != validShort {
+			t.Fatalf("valid X-Request-Id %q echoed as %q, want exact match", validShort, got)
+		}
+	}
+	tooLong := strings.Repeat("z", 65)
+	reqLong := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	reqLong.Header.Set("X-Request-Id", tooLong)
+	recLong := httptest.NewRecorder()
+	entry.ServeHTTP(recLong, reqLong)
+	if got := recLong.Header().Get("X-Request-Id"); got == "" || got == tooLong || len(got) > 64 {
+		t.Fatalf("oversized 65-char X-Request-Id not replaced cleanly: %q", got)
+	}
+}
+
+func TestStaleIfErrorHitsDoNotPolluteColdLatencyOrColdOK(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1793448000, 0)
+	var nowMu sync.Mutex
+	clock := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+
+	c, err := catalog.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failUpstream atomic.Bool
+	h, err := New(c, map[string]Adapter{
+		"douyin": AdapterFunc(func(_ context.Context, src string, now int64) (unified.Object, error) {
+			if failUpstream.Load() {
+				return unified.ContractError("UPSTREAM_UNAVAILABLE", "上游暂时不可用", true), nil
+			}
+			return makeSyntheticEnvelope("douyin", src, now, "", "item-stale-1"), nil
+		}),
+	}, clock, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Configure fast circuit breaker opening (1 failure opens CB for 30s) + 600s stale-if-error window.
+	rt := DefaultRuntimeConfig()
+	rt.CircuitBreaker.ConsecutiveFailures = 1
+	rt.CircuitBreaker.WindowSize = 1
+	rt.CircuitBreaker.OpenDuration = 30 * time.Second
+	rt.Cache.StaleIfErrorTTL = 600 * time.Second
+	if !ApplyRuntimeConfig(nil, h, rt, true, false) {
+		t.Fatal("ApplyRuntimeConfig failed")
+	}
+
+	target := "/api/parse?schema_version=1.0&url=" + url.QueryEscape("https://www.douyin.com/video/7400000000000000099")
+	// 1. Cold OK parse seeds cache (cold_ok = 1, parse_latency_cold_ms count = 1).
+	wCold := call(h, httptest.NewRequest(http.MethodGet, target, nil))
+	if wCold.Code != http.StatusOK || wCold.Header().Get("X-DokiTool-Cache") != "" {
+		t.Fatalf("cold parse = %d cache=%q", wCold.Code, wCold.Header().Get("X-DokiTool-Cache"))
+	}
+
+	// 2. Expire fresh cache TTL (> 300s), flip upstream to fail -> singleflight fails & serves stale AND opens CB.
+	advance(310 * time.Second)
+	failUpstream.Store(true)
+	wStale1 := call(h, httptest.NewRequest(http.MethodGet, target, nil))
+	if wStale1.Code != http.StatusOK || wStale1.Header().Get("X-DokiTool-Cache") != "stale" {
+		t.Fatalf("singleflight stale fallback = %d cache=%q", wStale1.Code, wStale1.Header().Get("X-DokiTool-Cache"))
+	}
+
+	// 3. Subsequent request hits open circuit breaker fast stale-if-error path (0 upstream calls, <1ms).
+	wStale2 := call(h, httptest.NewRequest(http.MethodGet, target, nil))
+	if wStale2.Code != http.StatusOK || wStale2.Header().Get("X-DokiTool-Cache") != "stale" {
+		t.Fatalf("circuit-breaker stale fallback = %d cache=%q", wStale2.Code, wStale2.Header().Get("X-DokiTool-Cache"))
+	}
+
+	snap := h.Stats().Snapshot()
+	if snap.Cache.Total.StaleHits != 2 {
+		t.Fatalf("cache.stale_hits = %d, want 2", snap.Cache.Total.StaleHits)
+	}
+	if snap.Cache.Total.Hits != 0 {
+		t.Fatalf("stale fallbacks must not inflate fresh cache.hits: got %d", snap.Cache.Total.Hits)
+	}
+	if snap.ParseLatencyMS.Total.Count != 3 {
+		t.Fatalf("overall parse_latency_ms.total.count = %d, want 3 (1 cold + 2 stale)", snap.ParseLatencyMS.Total.Count)
+	}
+	if snap.ParseLatencyColdMS.Total.Count != 1 {
+		t.Fatalf("parse_latency_cold_ms.total.count = %d, want 1 (stale hits must not dilute cold latency)", snap.ParseLatencyColdMS.Total.Count)
+	}
+	today := snap.Daily[len(snap.Daily)-1]
+	dy := today.ByPlatform["douyin"]
+	if dy.OK != 3 || dy.ColdOK != 1 || dy.CacheHits != 0 {
+		t.Fatalf("daily douyin stats = %+v, want OK=3 ColdOK=1 CacheHits=0", dy)
 	}
 }
 

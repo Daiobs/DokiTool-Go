@@ -597,7 +597,7 @@ func Status(payload unified.Object) int {
 
 var internalEncodeErrorBody = []byte(`{"schema_version":"1.0","code":"INTERNAL_ERROR","error":{"code":"INTERNAL_ERROR","message":"响应编码失败","retryable":false}}`)
 
-var validRequestIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{8,64}$`)
+var validRequestIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
 func ensureRequestID(w http.ResponseWriter, r *http.Request) string {
 	if existing := w.Header().Get("X-Request-Id"); existing != "" {
@@ -1057,9 +1057,8 @@ func (h *Handler) serveCachedParse(
 			if !curSnap.IsPlatformDisabled(platform) {
 				if staleRes, ok := h.cache.getStaleLocked(key, now, curSnap.Cache.StaleIfErrorTTL); ok {
 					h.cache.mu.Unlock()
-					h.stats.recordCacheStaleHit(channel)
 					reqMeta.bilibiliMultiPart = platform == "bilibili" && staleRes.multiItem
-					h.recordParseTelemetry(platform, staleRes.platform, staleRes.code, channel, reqMeta, time.Since(wallStart))
+					h.stats.recordStaleParseWithMeta(platform, staleRes.platform, staleRes.code, channel, reqMeta, time.Since(wallStart))
 					w.Header().Set("X-DokiTool-Cache", "stale")
 					writeResponse(w, staleRes)
 					return
@@ -1090,12 +1089,13 @@ func (h *Handler) serveCachedParse(
 
 	select {
 	case <-call.done:
-		if call.servedStale {
-			h.stats.recordCacheStaleHit(channel)
-			w.Header().Set("X-DokiTool-Cache", "stale")
-		}
 		reqMeta.bilibiliMultiPart = platform == "bilibili" && call.res.multiItem
-		h.recordParseTelemetry(platform, call.res.platform, call.res.code, channel, reqMeta, time.Since(wallStart))
+		if call.servedStale {
+			h.stats.recordStaleParseWithMeta(platform, call.res.platform, call.res.code, channel, reqMeta, time.Since(wallStart))
+			w.Header().Set("X-DokiTool-Cache", "stale")
+		} else {
+			h.recordParseTelemetry(platform, call.res.platform, call.res.code, channel, reqMeta, time.Since(wallStart))
+		}
 		writeResponse(w, call.res)
 	case <-r.Context().Done():
 		h.cache.onWaiterCanceled(key, call)

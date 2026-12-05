@@ -455,12 +455,13 @@ func (h *Handler) tryServeCoalescedParse(
 			h.stats.recordSingleflightShared(ChannelAnonymous)
 			select {
 			case <-cur.done:
-				if cur.servedStale {
-					h.stats.recordCacheStaleHit(ChannelAnonymous)
-					w.Header().Set("X-DokiTool-Cache", "stale")
-				}
 				reqMeta.bilibiliMultiPart = probe.platform == "bilibili" && cur.res.multiItem
-				h.recordParseTelemetry(probe.platform, cur.res.platform, cur.res.code, ChannelAnonymous, reqMeta, time.Since(wallStart))
+				if cur.servedStale {
+					h.stats.recordStaleParseWithMeta(probe.platform, cur.res.platform, cur.res.code, ChannelAnonymous, reqMeta, time.Since(wallStart))
+					w.Header().Set("X-DokiTool-Cache", "stale")
+				} else {
+					h.recordParseTelemetry(probe.platform, cur.res.platform, cur.res.code, ChannelAnonymous, reqMeta, time.Since(wallStart))
+				}
 				writeResponse(w, cur.res)
 			case <-r.Context().Done():
 				h.cache.onWaiterCanceled(probe.key, cur)
