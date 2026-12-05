@@ -120,13 +120,21 @@ type DailyLatencySummary struct {
 	MaxMS uint64 `json:"max_ms"`
 }
 
-// DailyPlatformStats reports per-platform daily aggregate counts, outcome code breakdown, and P95 latency.
+// DailyPlatformStats reports per-platform daily aggregate counts, outcome code breakdown,
+// cache hit count, and both overall and cold-only OK latency summaries.
 type DailyPlatformStats struct {
-	Total  uint64            `json:"total"`
-	OK     uint64            `json:"ok"`
-	Failed uint64            `json:"failed"`
-	ByCode map[string]uint64 `json:"by_code"`
-	P95MS  uint64            `json:"p95_ms"`
+	Total     uint64            `json:"total"`
+	OK        uint64            `json:"ok"`
+	Failed    uint64            `json:"failed"`
+	CacheHits uint64            `json:"cache_hits"`
+	ByCode    map[string]uint64 `json:"by_code"`
+	P50MS     uint64            `json:"p50_ms"`
+	P95MS     uint64            `json:"p95_ms"`
+	MaxMS     uint64            `json:"max_ms"`
+	ColdOK    uint64            `json:"cold_ok"`
+	ColdP50MS uint64            `json:"cold_p50_ms"`
+	ColdP95MS uint64            `json:"cold_p95_ms"`
+	ColdMaxMS uint64            `json:"cold_max_ms"`
 }
 
 // DailyStatsBucket reports one Asia/Shanghai (UTC+8) natural day aggregate bucket.
@@ -163,6 +171,7 @@ type RuntimeConfigSnapshot struct {
 	ShanghaiBilibili        bool   `json:"shanghai_bilibili"`
 	BilibiliDASH            bool   `json:"bilibili_dash"`
 	YouTubeHelper           bool   `json:"youtube_helper"`
+	EJSMode                 string `json:"ejs_mode"`
 	XHSTransport            string `json:"xhs_transport"`
 	YTDLPEnabled            bool   `json:"ytdlp_enabled"`
 	YTDLPGenericEnabled     bool   `json:"ytdlp_generic_enabled"`
@@ -284,6 +293,7 @@ type StatsSnapshot struct {
 	RuntimePolicy         RuntimePolicySummary             `json:"runtime_policy"`
 	Shanghai              ShanghaiStatsSnapshot            `json:"shanghai"`
 	ParseLatencyMS        LatencyStatsSnapshot             `json:"parse_latency_ms"`
+	ParseLatencyColdMS    LatencyStatsSnapshot             `json:"parse_latency_cold_ms"`
 	Runtime               RuntimeConfigSnapshot            `json:"runtime"`
 	Daily                 []DailyStatsBucket               `json:"daily"`
 	Hourly                []HourlyStatsBucket              `json:"hourly"`

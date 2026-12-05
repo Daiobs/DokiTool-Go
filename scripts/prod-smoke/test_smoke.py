@@ -278,9 +278,9 @@ class FakeDokiServer:
                         raw_body = json.dumps(
                             {
                                 "schema_version": "1.0",
-                                "code": "INVALID_INPUT",
+                                "code": "UNAUTHORIZED",
                                 "error": {
-                                    "code": "INVALID_INPUT",
+                                    "code": "UNAUTHORIZED",
                                     "message": "认证凭据无效",
                                 },
                             },
@@ -304,9 +304,9 @@ class FakeDokiServer:
                         raw_body = json.dumps(
                             {
                                 "schema_version": "1.0",
-                                "code": "INVALID_INPUT",
+                                "code": "NOT_FOUND",
                                 "error": {
-                                    "code": "INVALID_INPUT",
+                                    "code": "NOT_FOUND",
                                     "message": "接口不存在",
                                 },
                             },
@@ -2423,10 +2423,10 @@ class ProdSmokeUnitTests(unittest.TestCase):
         with FakeDokiServer(clock) as srv:
             cases = [
                 ("douyin", 400, "INVALID_INPUT", "FAIL", None),
-                ("kuaishou", 401, "INVALID_INPUT", "FAIL", None),
+                ("kuaishou", 401, "UNAUTHORIZED", "FAIL", None),
                 ("bilibili", 404, "CONTENT_UNAVAILABLE", "SAMPLE_STALE", None),
                 ("xiaohongshu", 404, "NO_MEDIA", "FAIL", None),
-                ("toutiao", 405, "INVALID_INPUT", "FAIL", None),
+                ("toutiao", 405, "METHOD_NOT_ALLOWED", "FAIL", None),
                 ("weibo", 409, "SCHEMA_VERSION_MISMATCH", "FAIL", None),
                 ("pipixia", 410, "CONTENT_UNAVAILABLE", "SAMPLE_STALE", None),
                 ("pinterest", 503, "SERVICE_NOT_CONFIGURED", "FAIL", False),

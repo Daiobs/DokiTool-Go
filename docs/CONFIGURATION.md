@@ -276,11 +276,11 @@
   - `id`（必填）：匹配正则 `^[a-z0-9][a-z0-9_-]{0,31}$`，注册表内唯一；该标识会出现在 `/api/stats` 的 `data.api_keys[*].id` 中（绝不暴露令牌或摘要）。
   - `role`（必填）：闭合枚举 `"owner"` | `"agent"` | `"friend"`：
     - `"owner"`：允许访问只读运行统计 `GET /api/stats` 以及允许范围内的全部解析、目录与助手接口；
-    - `"agent"` / `"friend"`：允许访问允许平台范围内的 `/api/parse`、`/api/resolve`、`/api/platforms` 及 YouTube 助手接口；访问 `GET /api/stats` 会被直接拒绝并返回 HTTP `401`（`code: "INVALID_INPUT"`，`retryable: false`，计入该密钥自身的 `unauthorized` 计数，不扣减匿名单 IP 桶）。
+    - `"agent"` / `"friend"`：允许访问允许平台范围内的 `/api/parse`、`/api/resolve`、`/api/platforms` 及 YouTube 助手接口；访问 `GET /api/stats` 会被直接拒绝并返回 HTTP `403`（`code: "FORBIDDEN"`，`retryable: false`，计入该密钥自身的 `unauthorized` 计数，不扣减匿名单 IP 桶）。
     - 微博自 `v4.6.0` 起对所有匿名与鉴权角色统一输出原始 CDN 直链（`browser_fetch: "blocked"`）并接入进程内解析缓存，不再签发服务端中转票据。
   - `enabled`（可选布尔值，省略时默认 `true`）：设为 `false` 时立即停用该密钥的鉴权能力（携带已停用密钥的请求按无效凭据返回 HTTP `401` 并扣减匿名单 IP 突发桶），但该密钥条目仍以 `enabled: false` 展示在 `/api/stats` 的 `data.api_keys` 中。
   - `slow_concurrency`（可选整数）：慢解析子并发上限（覆盖依赖外部提取器的海外慢解析平台、第二级通用具名提取器兜底以及未命中缓存的 YouTube 助手接口），必须满足 `0 <= slow_concurrency <= concurrency`（`0` 表示不单独设子上限，共享 `concurrency`）。队列唤醒采用非队头阻塞（non-HOL-blocking）机制：当慢解析子并发满载而总并发仍有空余时，排在后面的国内纯 Go 快解析请求可直接越过等待中的慢解析请求立即获槽执行。
-  - `platforms`（可选字符串数组）：按密钥限制允许访问的平台白名单。省略或空数组表示允许全部已启用平台（含已开启的第二级通用具名提取器兜底）；非空时每个元素须属于 16 个内置平台 ID（`douyin`、`bilibili`、`weibo`、`toutiao`、`kuaishou`、`pipixia`、`pipigx`、`zuiyou`、`xiaohongshu`、`pinterest`、`tiktok`、`x`、`youtube`、`instagram`、`facebook`、`tumblr`）或内部通用兜底作用域标识 `"ytdlp_generic"`，禁止重复或未知平台名。未包含 `"ytdlp_generic"` 的非空白名单密钥会拒绝第二级通用兜底请求；请求未授权平台或作用域时（无论缓存命中与否）一律返回 HTTP `401`（`code: "INVALID_INPUT"`，`retryable: false`）。`"ytdlp_generic"` 仅用于内部路由与鉴权范围，绝不会出现在 `/api/platforms` 或响应的 `data.platform` 中。
+  - `platforms`（可选字符串数组）：按密钥限制允许访问的平台白名单。省略或空数组表示允许全部已启用平台（含已开启的第二级通用具名提取器兜底）；非空时每个元素须属于 16 个内置平台 ID（`douyin`、`bilibili`、`weibo`、`toutiao`、`kuaishou`、`pipixia`、`pipigx`、`zuiyou`、`xiaohongshu`、`pinterest`、`tiktok`、`x`、`youtube`、`instagram`、`facebook`、`tumblr`）或内部通用兜底作用域标识 `"ytdlp_generic"`，禁止重复或未知平台名。未包含 `"ytdlp_generic"` 的非空白名单密钥会拒绝第二级通用兜底请求；请求未授权平台或作用域时（无论缓存命中与否）一律返回 HTTP `403`（`code: "FORBIDDEN"`，`retryable: false`）。`"ytdlp_generic"` 仅用于内部路由与鉴权范围，绝不会出现在 `/api/platforms` 或响应的 `data.platform` 中。
 
 ### 3. 角色默认值与参数合法范围
 

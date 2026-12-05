@@ -376,15 +376,18 @@ func TestMultiKeyRolesDisabledPlatformScopeWeiboDirectAndStatsSchema(t *testing.
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("status=%d, want 401; body=%s", rec.Code, rec.Body.String())
 		}
+		if rec.Header().Get("WWW-Authenticate") == "" {
+			t.Fatalf("401 response missing WWW-Authenticate header")
+		}
 		var doc map[string]any
 		if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
 			t.Fatalf("unmarshal 401 body failed: %v; body=%s", err, rec.Body.String())
 		}
-		if doc["schema_version"] != "1.0" || doc["code"] != "INVALID_INPUT" {
+		if doc["schema_version"] != "1.0" || doc["code"] != "UNAUTHORIZED" {
 			t.Fatalf("unexpected 401 envelope: %v", doc)
 		}
 		errObj, ok := doc["error"].(map[string]any)
-		if !ok || errObj["code"] != "INVALID_INPUT" {
+		if !ok || errObj["code"] != "UNAUTHORIZED" {
 			t.Fatalf("unexpected 401 error object: %v", doc)
 		}
 		retryableVal, hasRetryable := errObj["retryable"]
@@ -397,8 +400,34 @@ func TestMultiKeyRolesDisabledPlatformScopeWeiboDirectAndStatsSchema(t *testing.
 		}
 	}
 
+	assert403ForbiddenContract := func(t *testing.T, rec *httptest.ResponseRecorder, wantSubstr string) {
+		t.Helper()
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status=%d, want 403; body=%s", rec.Code, rec.Body.String())
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+			t.Fatalf("unmarshal 403 body failed: %v; body=%s", err, rec.Body.String())
+		}
+		if doc["schema_version"] != "1.0" || doc["code"] != "FORBIDDEN" {
+			t.Fatalf("unexpected 403 envelope: %v", doc)
+		}
+		errObj, ok := doc["error"].(map[string]any)
+		if !ok || errObj["code"] != "FORBIDDEN" {
+			t.Fatalf("unexpected 403 error object: %v", doc)
+		}
+		retryableVal, hasRetryable := errObj["retryable"]
+		if !hasRetryable || retryableVal != false {
+			t.Fatalf("403 error object must explicitly carry \"retryable\": false, got %v (body=%s)", errObj, rec.Body.String())
+		}
+		msg, _ := errObj["message"].(string)
+		if !strings.Contains(msg, wantSubstr) {
+			t.Fatalf("403 message = %q, want substring %q", msg, wantSubstr)
+		}
+	}
+
 	// 1. /api/stats role enforcement: both implicit "owner" and file "ops-owner" succeed (200);
-	//    "agent-bot" and "friend-scoped" get 401 ("当前凭据无权访问统计接口") without charging anonymous IP!
+	//    "agent-bot" and "friend-scoped" get 403 FORBIDDEN ("当前凭据无权访问统计接口") without charging anonymous IP!
 	if rec := sendReq(http.MethodGet, "/api/stats", "198.51.100.10", ownerTok); rec.Code != http.StatusOK {
 		t.Fatalf("implicit owner /api/stats got %d", rec.Code)
 	}
@@ -408,7 +437,7 @@ func TestMultiKeyRolesDisabledPlatformScopeWeiboDirectAndStatsSchema(t *testing.
 	for _, nonOwnerTok := range []string{agentTok, friendScopedTok} {
 		for i := 0; i < 6; i++ {
 			rec := sendReq(http.MethodGet, "/api/stats", "198.51.100.10", nonOwnerTok)
-			assert401Contract(t, rec, "当前凭据无权访问统计接口")
+			assert403ForbiddenContract(t, rec, "当前凭据无权访问统计接口")
 		}
 	}
 	// Anonymous caller from the SAME IP 198.51.100.10 still has its full 4-token parse burst!
@@ -434,12 +463,12 @@ func TestMultiKeyRolesDisabledPlatformScopeWeiboDirectAndStatsSchema(t *testing.
 	if !h.HasFreshCachedParse("/api/parse", "schema_version=1.0&url="+url.QueryEscape("https://www.kuaishou.com/short-video/3xngkmw8vacriqu")) {
 		t.Fatal("expected kuaishou entry to be fresh in parseCache")
 	}
-	// friend-scoped (only ["douyin", "weibo"]) MUST get 401 even though kuaishou is warm in parseCache!
+	// friend-scoped (only ["douyin", "weibo"]) MUST get 403 FORBIDDEN even though kuaishou is warm in parseCache!
 	recScopedKS := sendReq(http.MethodGet, ksTarget, "198.51.100.31", friendScopedTok)
-	assert401Contract(t, recScopedKS, "当前凭据无权访问该平台")
-	// friend-scoped also gets 401 on uncached youtube and /api/youtube/context!
-	assert401Contract(t, sendReq(http.MethodGet, "/api/parse?schema_version=1.0&url="+url.QueryEscape("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), "198.51.100.31", friendScopedTok), "当前凭据无权访问该平台")
-	assert401Contract(t, sendReq(http.MethodGet, "/api/youtube/context?schema_version=1.0", "198.51.100.31", friendScopedTok), "当前凭据无权访问该平台")
+	assert403ForbiddenContract(t, recScopedKS, "当前凭据无权访问该平台")
+	// friend-scoped also gets 403 FORBIDDEN on uncached youtube and /api/youtube/context!
+	assert403ForbiddenContract(t, sendReq(http.MethodGet, "/api/parse?schema_version=1.0&url="+url.QueryEscape("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), "198.51.100.31", friendScopedTok), "当前凭据无权访问该平台")
+	assert403ForbiddenContract(t, sendReq(http.MethodGet, "/api/youtube/context?schema_version=1.0", "198.51.100.31", friendScopedTok), "当前凭据无权访问该平台")
 	// Allowed platforms (douyin + weibo) succeed for friend-scoped!
 	if rec := sendReq(http.MethodGet, "/api/parse?schema_version=1.0&url="+url.QueryEscape("https://www.douyin.com/video/7100000000000000001"), "198.51.100.31", friendScopedTok); rec.Code != http.StatusOK {
 		t.Fatalf("friend-scoped allowed douyin got %d", rec.Code)

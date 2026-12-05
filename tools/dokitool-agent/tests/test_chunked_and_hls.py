@@ -558,7 +558,7 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
                 is_owner = auth == f"Bearer {owner_tok}"
                 is_agent = auth == f"Bearer {agent_tok}"
                 if not (is_owner or is_agent):
-                    self._json(401, {"schema_version": "1.0", "code": "INVALID_INPUT", "error": {"code": "INVALID_INPUT", "message": "bad token", "retryable": False}})
+                    self._json(401, {"schema_version": "1.0", "code": "UNAUTHORIZED", "error": {"code": "UNAUTHORIZED", "message": "bad token", "retryable": False}})
                     return
                 if self.path.startswith("/api/platforms"):
                     self._json(200, {"schema_version": "1.0", "code": "OK", "data": {"platforms": []}})
@@ -567,15 +567,15 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
                     if is_owner:
                         self._json(200, {"schema_version": "1.0", "code": "OK", "data": {}})
                     else:
-                        self._json(401, {"schema_version": "1.0", "code": "INVALID_INPUT", "error": {"code": "INVALID_INPUT", "message": "owner only", "retryable": False}})
+                        self._json(403, {"schema_version": "1.0", "code": "FORBIDDEN", "error": {"code": "FORBIDDEN", "message": "owner only", "retryable": False}})
                     return
                 if self.path.startswith("/api/parse"):
                     if "bilibili.com" in self.path and is_agent:
-                        self._json(401, {"schema_version": "1.0", "code": "INVALID_INPUT", "error": {"code": "INVALID_INPUT", "message": "platform denied", "retryable": False}})
+                        self._json(403, {"schema_version": "1.0", "code": "FORBIDDEN", "error": {"code": "FORBIDDEN", "message": "platform denied", "retryable": False}})
                     else:
                         self._json(200, {"schema_version": "1.0", "code": "OK", "data": {"platform": "douyin"}})
                     return
-                self._json(404, {"schema_version": "1.0", "code": "INVALID_INPUT"})
+                self._json(404, {"schema_version": "1.0", "code": "NOT_FOUND"})
 
         srv = _ThreadingHTTPServer(("127.0.0.1", 0), AuthHandler)
         port = srv.server_address[1]
@@ -1152,18 +1152,18 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
 
             def do_GET(self) -> None:
                 if self.headers.get("Authorization") != f"Bearer {agent_tok}":
-                    self._json(401, {"schema_version": "1.0", "code": "INVALID_INPUT", "error": {"code": "INVALID_INPUT", "retryable": False}})
+                    self._json(401, {"schema_version": "1.0", "code": "UNAUTHORIZED", "error": {"code": "UNAUTHORIZED", "retryable": False}})
                     return
                 if self.path.startswith("/api/platforms"):
                     self._json(200, {"schema_version": "1.0", "code": "OK", "data": {"platforms": []}})
                     return
                 if self.path.startswith("/api/stats"):
-                    self._json(401, {"schema_version": "1.0", "code": "INVALID_INPUT", "error": {"code": "INVALID_INPUT", "retryable": False}})
+                    self._json(403, {"schema_version": "1.0", "code": "FORBIDDEN", "error": {"code": "FORBIDDEN", "retryable": False}})
                     return
                 if self.path.startswith("/api/monitor/patrol"):
-                    self._json(404, {"schema_version": "1.0", "code": "INVALID_INPUT", "error": {"code": "INVALID_INPUT", "retryable": False}})
+                    self._json(404, {"schema_version": "1.0", "code": "NOT_FOUND", "error": {"code": "NOT_FOUND", "retryable": False}})
                     return
-                self._json(404, {"schema_version": "1.0", "code": "INVALID_INPUT"})
+                self._json(404, {"schema_version": "1.0", "code": "NOT_FOUND"})
 
         srv = _ThreadingHTTPServer(("127.0.0.1", 0), PrePatrolHandler)
         port = srv.server_address[1]

@@ -41,6 +41,14 @@ const isUpgradeMode = computed(
     ),
 );
 
+const isUpToDate = computed(
+  () => Boolean(props.extensionConnected) && !isUpgradeMode.value,
+);
+
+const zipDownloadFilename = computed(
+  () => `dokitool-chrome-extension-v${effectiveLatestVersion.value}.zip`,
+);
+
 const copy = computed(() => {
   const upgrade = isUpgradeMode.value;
   const latestVer = effectiveLatestVersion.value;
@@ -88,6 +96,9 @@ const copy = computed(() => {
       updateLabel: "Updates:",
       updateNote:
         "Extract the newer ZIP over the original folder and click the refresh icon on the extension card in chrome://extensions — your saved preferences and settings stay intact. If you previously installed an early random-ID test build, remove the old card in chrome://extensions once before dragging the new folder; future updates only require overwriting and refreshing.",
+      upToDateNotice: `Connected extension v${currentVersion || latestVer} is already up to date — no reinstall needed.`,
+      overwriteTip:
+        'Tip: Avoid extracting into a duplicate "(1)" folder. Forgot the original folder? Click "Details" on the DokiTool card in chrome://extensions and check "Source".',
       privacyLabel: "Privacy:",
       privacyNote:
         "Zero cookies, zero page script injection, and zero <all_urls> wildcard: auto-sync only matches the 16 core platforms; non-whitelisted long-tail direct links are handed off directly to Chrome's native downloader (the extension does not proxy requests, read response bodies, or attach cookies); Referer DNR rules (1003–1004, 1006–1009, plus header-stripping/parse rules 1001–1002, 1005 & 1010–1011) are strictly scoped to extension-initiated requests without affecting other sites.",
@@ -129,6 +140,9 @@ const copy = computed(() => {
     updateLabel: "后续更新：",
     updateNote:
       "解压覆盖原文件夹，在 chrome://extensions 点击扩展卡片刷新按钮即可（已保存偏好与设置不会丢失）。如之前安装过早期随机 ID 测试版，请先在 chrome://extensions 移除旧卡片再拖入一次；此后均可直接覆盖刷新升级。",
+    upToDateNotice: `当前已连接的扩展 v${currentVersion || latestVer} 已是最新版本，无需重复安装。`,
+    overwriteTip:
+      "防踩坑：解压时请直接覆盖原目录，避免生成 (1) 重复文件夹；忘了原路径可在 chrome://extensions 点击 DokiTool 卡片的「详情」→ 查看「来源」。",
     privacyLabel: "隐私边界：",
     privacyNote:
       "零 Cookie、零网页脚本注入、零 <all_urls> 通配权限：自动跟随仅匹配 16 核心平台；非白名单长尾渐进直链直接移交浏览器原生下载器（扩展不代理请求、不读取响应体、不附加 Cookie）；防盗链 DNR 规则（1003–1004、1006–1009，及去头/解析隔离规则 1001–1002、1005、1010–1011）仅作用于扩展自身发起的请求，不影响其他站点与正常浏览。",
@@ -269,10 +283,30 @@ onUnmounted(() => {
               {{ copy.subtitle }}
             </p>
 
+            <div
+              v-if="isUpToDate"
+              data-extension-up-to-date
+              class="mt-3 flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/80 px-3.5 py-2 text-xs font-medium text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
+            >
+              <svg
+                class="h-4 w-4 shrink-0"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <polyline points="20 6 9 17 4 12" />
+              </svg>
+              <span>{{ copy.upToDateNotice }}</span>
+            </div>
+
             <div class="mt-4 rounded-xl border border-indigo-200/70 bg-indigo-50/60 p-3.5 dark:border-indigo-500/25 dark:bg-indigo-950/30">
               <a
                 href="/helper/dokitool-chrome-extension.zip"
-                download="dokitool-chrome-extension.zip"
+                :download="zipDownloadFilename"
                 data-extension-zip-link
                 class="btn-primary-gradient flex w-full items-center justify-center gap-2.5 text-center text-sm sm:text-base shadow-md shadow-indigo-500/20"
               >
@@ -317,7 +351,14 @@ onUnmounted(() => {
                       {{ copy.step1Title }}
                     </p>
                     <p class="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                      {{ copy.step1Prefix }}<code class="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[11px] text-slate-800 dark:bg-slate-700 dark:text-slate-100">dokitool-chrome-extension.zip</code>{{ copy.step1Suffix }}
+                      {{ copy.step1Prefix }}<code class="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[11px] text-slate-800 dark:bg-slate-700 dark:text-slate-100">{{ zipDownloadFilename }}</code>{{ copy.step1Suffix }}
+                    </p>
+                    <p
+                      v-if="isUpgradeMode"
+                      data-extension-overwrite-tip
+                      class="mt-1.5 rounded-lg border border-amber-200/80 bg-amber-50/70 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-900 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-200"
+                    >
+                      {{ copy.overwriteTip }}
                     </p>
                   </div>
                 </li>

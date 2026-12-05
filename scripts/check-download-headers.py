@@ -64,7 +64,7 @@ def framing_csp(headers):
 
 
 def check(opener, base, path, expected_status, frame_policy, timeout, *,
-          expected_cache=None, conditions=None, expected_sha256=None):
+          expected_cache=None, conditions=None, expected_sha256=None, max_bytes=1024 * 1024):
     expected_statuses = (expected_status,) if isinstance(expected_status, int) else expected_status
     result = {"path": path, "expected_status": expected_status,
               "expected_x_frame_options": frame_policy, "failures": []}
@@ -81,7 +81,7 @@ def check(opener, base, path, expected_status, frame_policy, timeout, *,
         except urllib.error.HTTPError as error:
             response = error
         with response:
-            body = response.read(1024 * 1024 + 1)
+            body = response.read(max_bytes + 1)
             headers = response.headers
             status = response.status
             final_url = response.geturl()
@@ -101,11 +101,16 @@ def check(opener, base, path, expected_status, frame_policy, timeout, *,
             result["failures"].append("Expected exactly one Cache-Control: " + expected_cache)
         if expected_sha256 and result["sha256"] != expected_sha256:
             result["failures"].append("Conditional request did not return the same complete document")
-        if len(body) > 1024 * 1024:
-            result["failures"].append("Response exceeds the 1 MiB inspection limit")
+        if len(body) > max_bytes:
+            result["failures"].append(f"Response exceeds the {max_bytes // (1024 * 1024)} MiB inspection limit")
         if path.startswith("/downloads/bridge.html?") or path == "/downloads/bridge.html":
             if headers.get_content_type() != "text/html" or b'id="dokitool-download-bridge"' not in body:
                 result["failures"].append("Missing real HTML bridge document")
+        if path == "/helper/dokitool-chrome-extension.zip":
+            if headers.get_content_type() not in ("application/zip", "application/x-zip-compressed"):
+                result["failures"].append("Expected application/zip Content-Type for dokitool-chrome-extension.zip")
+            if not body.startswith(b"PK\x03\x04"):
+                result["failures"].append("Missing PKZIP magic header for dokitool-chrome-extension.zip")
         if path == "/helper/extension-version.json":
             if headers.get_content_type() != "application/json":
                 result["failures"].append("Expected application/json Content-Type for extension-version.json")
@@ -129,36 +134,47 @@ def check(opener, base, path, expected_status, frame_policy, timeout, *,
 
 def run_checks(base_url, *, timeout=20, previous_etag=None, previous_last_modified=None, proxies=None):
     paths = [
-        ("/", 200, "DENY", "no-store"),
-        ("/helper/extension-version.json", 200, "DENY", "no-store"),
-        ("/downloads/bridge.html", 200, "SAMEORIGIN", "no-store"),
-        ("/downloads/bridge.html?frame-policy-check=1", 200, "SAMEORIGIN", "no-store"),
-        ("/downloads/worker.js", 200, "DENY", "no-cache"),
-        ("/downloads/task-store.js", 200, "DENY", "no-cache"),
-        ("/downloads/decoded-length.js", 200, "DENY", "no-cache"),
-        ("/downloads/media-format.js", 200, "DENY", "no-cache"),
-        ("/downloads/tbvideo.js", 200, "DENY", "no-cache"),
-        ("/downloads/bridge-check-missing.html", 404, "DENY", None),
+        ("/", 200, "DENY", "no-store", 1024 * 1024),
+        ("/helper/extension-version.json", 200, "DENY", "no-store", 1024 * 1024),
+        ("/downloads/bridge.html", 200, "SAMEORIGIN", "no-store", 1024 * 1024),
+        ("/downloads/bridge.html?frame-policy-check=1", 200, "SAMEORIGIN", "no-store", 1024 * 1024),
+        ("/downloads/worker.js", 200, "DENY", "no-cache", 1024 * 1024),
+        ("/downloads/task-store.js", 200, "DENY", "no-cache", 1024 * 1024),
+        ("/downloads/decoded-length.js", 200, "DENY", "no-cache", 1024 * 1024),
+        ("/downloads/media-format.js", 200, "DENY", "no-cache", 1024 * 1024),
+        ("/downloads/tbvideo.js", 200, "DENY", "no-cache", 1024 * 1024),
+        ("/helper/dokitool-chrome-extension.zip", 200, "DENY", "no-cache", 4 * 1024 * 1024),
+        ("/downloads/bridge-check-missing.html", 404, "DENY", None, 1024 * 1024),
         # Caddy may reject a child path beneath a regular file as malformed.
-        ("/downloads/bridge.html/missing", (400, 404), "DENY", None),
+        ("/downloads/bridge.html/missing", (400, 404), "DENY", None, 1024 * 1024),
     ]
     proxy_map = _env_proxies_without_credentials() if proxies is None else proxies
     opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxy_map), NoRedirect())
-    checks = [check(opener, base_url, path, status, policy, timeout, expected_cache=cache)
-              for path, status, policy, cache in paths]
-    home, ext_ver, bridge = checks[0], checks[1], checks[2]
+    checks = [check(opener, base_url, path, status, policy, timeout, expected_cache=cache, max_bytes=limit)
+              for path, status, policy, cache, limit in paths]
+    home, ext_ver, bridge, ext_zip = checks[0], checks[1], checks[2], checks[9]
     # Conditional requests against fixed deterministic tar mtime (2026-01-01) and current ETag
-    # MUST return full 200 responses (never 304 Not Modified) for / and /helper/extension-version.json.
-    for entry_path, baseline in (("/", home), ("/helper/extension-version.json", ext_ver)):
+    # MUST return full 200 responses (never 304 Not Modified) for /, /helper/extension-version.json,
+    # and /helper/dokitool-chrome-extension.zip.
+    for entry_path, baseline, entry_cache, entry_limit in (
+        ("/", home, "no-store", 1024 * 1024),
+        ("/helper/extension-version.json", ext_ver, "no-store", 1024 * 1024),
+        ("/helper/dokitool-chrome-extension.zip", ext_zip, "no-cache", 4 * 1024 * 1024),
+    ):
         entry_etag = baseline.get("etag") or "*"
-        for conditions in (
-            {"If-Modified-Since": FIXED_BUILD_MTIME_HTTP},
-            {"If-None-Match": entry_etag, "If-Modified-Since": FIXED_BUILD_MTIME_HTTP},
-        ):
+        cond_list = (
+            [{"If-Modified-Since": FIXED_BUILD_MTIME_HTTP}]
+            if entry_path.endswith(".zip")
+            else [
+                {"If-Modified-Since": FIXED_BUILD_MTIME_HTTP},
+                {"If-None-Match": entry_etag, "If-Modified-Since": FIXED_BUILD_MTIME_HTTP},
+            ]
+        )
+        for conditions in cond_list:
             checks.append(check(
                 opener, base_url, entry_path, 200, "DENY", timeout,
-                expected_cache="no-store", conditions=conditions,
-                expected_sha256=baseline.get("sha256"),
+                expected_cache=entry_cache, conditions=conditions,
+                expected_sha256=baseline.get("sha256"), max_bytes=entry_limit,
             ))
     # The fallback validators also match an existing document on an unfixed server.
     etag = previous_etag or bridge.get("etag") or "*"

@@ -123,7 +123,7 @@ function parseRetryAfterHeader(
   response: Response,
   payload?: unknown,
 ): number | undefined {
-  if (response.status !== 429) return undefined;
+  if (response.status !== 429 && response.status !== 503) return undefined;
   const bodyRetry = (
     payload as { error?: { retry_after_seconds?: unknown } } | null
   )?.error?.retry_after_seconds;
@@ -671,6 +671,34 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
 
       const playStatus = playerResult?.playabilityStatus?.status || "ERROR";
       if (playStatus === "LOGIN_REQUIRED") {
+        const rawReason = String(
+          playerResult?.playabilityStatus?.reason || "",
+        ).trim();
+        const reasonLower = rawReason.toLowerCase();
+        const isAgeRestricted =
+          /confirm your age|age[\s-]*restricted|inappropriate for some users/i.test(
+            reasonLower,
+          );
+        const isMembersOnly =
+          /members[\s-]*only|join this channel|channel(?:'s)? members/i.test(
+            reasonLower,
+          );
+        const isPrivate =
+          /private video|this video is private/i.test(reasonLower);
+        if (isAgeRestricted || isMembersOnly || isPrivate) {
+          const reasonLabel = isAgeRestricted
+            ? "该 YouTube 视频受年龄限制，需登录账号验证；DokiTool 坚持零 Cookie 边界，暂不支持解析受限视频"
+            : isMembersOnly
+              ? "该 YouTube 视频仅限频道会员观看；DokiTool 坚持零 Cookie 边界，暂不支持解析会员专属视频"
+              : "该 YouTube 视频为私密视频，无法公开访问";
+          const err = new Error(reasonLabel) as Error & {
+            code?: string;
+            retryable?: boolean;
+          };
+          err.code = "LOGIN_REQUIRED";
+          err.retryable = false;
+          throw err;
+        }
         // Invalidate cached visitorData so the next attempt refreshes sw.js_data
         // instead of pinning a flagged visitor token for 30 minutes.
         cachedYouTubeVisitorData = null;
@@ -775,7 +803,7 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
   const isTikTokFinalizeRouteNotFound = (err: unknown): boolean =>
     err instanceof HttpStatusError &&
     err.status === 404 &&
-    err.code === "INVALID_INPUT" &&
+    (err.code === "NOT_FOUND" || err.code === "INVALID_INPUT") &&
     /接口不存在/.test(err.message);
 
   const throwIfAborted = (signal?: AbortSignal): void => {

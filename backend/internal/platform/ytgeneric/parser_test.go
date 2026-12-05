@@ -256,10 +256,11 @@ func TestBuiltinSitesSpecsAndAllowlists(t *testing.T) {
 				"https://www.facebook.com/reel/1195289147628387",
 				"https://facebook.com/watch/?v=647537299265662",
 				"https://m.facebook.com/watch/?v=647537299265662",
+				"https://web.facebook.com/watch/?v=647537299265662",
 			},
 			invalid: []string{
 				"https://fb.watch/abc123/",
-				"https://web.facebook.com/watch/?v=647537299265662",
+				"https://developers.facebook.com/watch/?v=647537299265662",
 				"https://sub.fb.watch/abc123/",
 				"https://www.fb.watch/abc123/",
 				"https://evilfb.watch/abc123/",
@@ -487,12 +488,28 @@ func TestP0FixturesFacebookTumblr(t *testing.T) {
 			t.Fatalf("expected facebook default to select sample_hd.mp4, got %+v", def)
 		}
 		variants := unified.Slice(item["variants"])
-		if len(variants) != 2 {
-			t.Fatalf("expected exactly 2 progressive MP4 variants (HD, SD), got %d: %+v", len(variants), variants)
+		if len(variants) != 4 {
+			t.Fatalf("expected 4 Facebook variants (HD/SD progressive + DASH video + DASH audio), got %d: %+v", len(variants), variants)
 		}
-		v0, v1 := unified.Map(variants[0]), unified.Map(variants[1])
-		if unified.Str(v0["label"]) != "HD" || unified.Str(v1["label"]) != "SD" {
-			t.Fatalf("expected labels [HD, SD], got [%s, %s]", unified.Str(v0["label"]), unified.Str(v1["label"]))
+		labels := make([]string, 0, len(variants))
+		hasMuxAudio := false
+		hasDashVideo := false
+		for _, rawV := range variants {
+			v := unified.Map(rawV)
+			labels = append(labels, unified.Str(v["label"]))
+			meta := unified.Map(v["metadata"])
+			if strings.HasPrefix(unified.Str(meta["mime_type"]), "audio/") && meta["has_audio"] == true {
+				hasMuxAudio = true
+			}
+			if meta["has_audio"] == false && unified.Str(v["label"]) != "" {
+				hasDashVideo = true
+			}
+		}
+		if !hasDashVideo || !hasMuxAudio {
+			t.Fatalf("expected Facebook EnableDASHMux to expose both DASH video and audio track, labels=%v variants=%+v", labels, variants)
+		}
+		if labels[0] != "HD" && labels[1] != "HD" {
+			t.Fatalf("expected progressive HD variant among top variants, got labels=%v", labels)
 		}
 	})
 
@@ -582,7 +599,7 @@ func TestBareMobileDomainNormalizationAndShortLinks(t *testing.T) {
 		"https://user:pass@fb.watch/abc123",
 		"https://fb.watch:8080/abc123",
 		"https://fb.watch:8443/abc123",
-		"https://web.facebook.com/watch/?v=1",
+		"https://touch.facebook.com/watch/?v=1",
 		"https://developers.facebook.com/docs/video",
 		"https://www.dailymotion.com/video/xbvrf7u",
 		"https://dai.ly/xbvrf7u",
@@ -1272,7 +1289,7 @@ func TestBuiltinSitesCatalogExtraParity(t *testing.T) {
 	if len(fbSpec.CatalogDomains) != 0 {
 		t.Fatalf("facebook must NOT register suffix CatalogDomains (got %v); exact hosts only", fbSpec.CatalogDomains)
 	}
-	wantExact := []string{"www.facebook.com", "facebook.com", "m.facebook.com", "fb.watch"}
+	wantExact := []string{"www.facebook.com", "facebook.com", "m.facebook.com", "web.facebook.com", "fb.watch"}
 	if !reflect.DeepEqual(fbSpec.CatalogExactDomains, wantExact) {
 		t.Fatalf("facebook CatalogExactDomains = %v, want %v", fbSpec.CatalogExactDomains, wantExact)
 	}
@@ -1282,7 +1299,7 @@ func TestBuiltinSitesCatalogExtraParity(t *testing.T) {
 		"https://business.facebook.com/watch/?v=1",
 		"https://graph.facebook.com/v18.0/video",
 		"https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.com",
-		"https://web.facebook.com/watch/?v=647537299265662",
+		"https://touch.facebook.com/watch/?v=647537299265662",
 		"https://sub.fb.watch/abc123/",
 	} {
 		if got := c.PlatformForURL(rejected); got != "" {

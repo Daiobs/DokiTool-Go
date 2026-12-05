@@ -16,7 +16,10 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	apitelemetry "github.com/Brilliant666/DokiTool-Go/backend/internal/telemetry"
 )
 
 const (
@@ -374,6 +377,17 @@ type ejsWorkerPool struct {
 	reaperTimer    *time.Timer
 	reaperDeadline time.Time
 	reaperGen      uint64
+
+	poolWarmHits       atomic.Uint64
+	poolCompiles       atomic.Uint64
+	coldSpawns         atomic.Uint64
+	staleEOFRetries    atomic.Uint64
+	recycleMaxRequests atomic.Uint64
+	recycleUnhealthy   atomic.Uint64
+	recycleStaleEOF    atomic.Uint64
+	recycleBurstIdle   atomic.Uint64
+	recycleRollover    atomic.Uint64
+	recycleTimeoutKill atomic.Uint64
 }
 
 func newEJSWorkerPool(denoPath string, maxIdle int) *ejsWorkerPool {
@@ -532,6 +546,7 @@ func (p *ejsWorkerPool) checkout(key string) (worker *ejsPoolWorker, fromIdle bo
 		for len(p.idle) > 0 && len(p.idle)+len(p.active)+p.spawning >= limit {
 			expired = append(expired, p.idle[0])
 			p.idle = append(p.idle[:0], p.idle[1:]...)
+			p.recycleRollover.Add(1)
 		}
 		p.spawning++
 	}
@@ -560,6 +575,7 @@ func (p *ejsWorkerPool) checkout(key string) (worker *ejsPoolWorker, fromIdle bo
 	}
 	p.active[w] = struct{}{}
 	p.mu.Unlock()
+	p.coldSpawns.Add(1)
 	return w, false, nil
 }
 
@@ -584,6 +600,15 @@ func (p *ejsWorkerPool) checkin(w *ejsPoolWorker, healthy bool) {
 	p.mu.Lock()
 	delete(p.active, w)
 	if p.closed || !healthy || w.compiles > p.maxCompiles || w.requests >= p.maxRequests {
+		if !p.closed {
+			if !healthy {
+				p.recycleUnhealthy.Add(1)
+			} else if w.requests >= p.maxRequests {
+				p.recycleMaxRequests.Add(1)
+			} else if w.compiles > p.maxCompiles {
+				p.recycleRollover.Add(1)
+			}
+		}
 		p.mu.Unlock()
 		w.destroy()
 		return
@@ -613,6 +638,7 @@ func (p *ejsWorkerPool) evictExpiredBurstLocked(now time.Time) []*ejsPoolWorker 
 		remainingAfter := len(p.idle) - i
 		if remainingAfter > p.warmIdle && now.Sub(w.lastUsed) >= p.burstIdleTTL {
 			expired = append(expired, w)
+			p.recycleBurstIdle.Add(1)
 			continue
 		}
 		kept = append(kept, w)
@@ -681,12 +707,25 @@ func (p *ejsWorkerPool) solve(ctx context.Context, key, preprocessedPlayerJS str
 		resp, err := w.exchange(ctx, key, preprocessedPlayerJS, reqs)
 		if err != nil {
 			p.discard(w)
+			if ctx.Err() != nil {
+				p.recycleTimeoutKill.Add(1)
+			} else if errors.Is(err, errWorkerStaleEOF) {
+				p.recycleStaleEOF.Add(1)
+			} else {
+				p.recycleUnhealthy.Add(1)
+			}
 			// Retry at most once ONLY when an idle worker died silently before
 			// responding and caller context + pool are still alive.
 			if attempt == 0 && fromIdle && ctx.Err() == nil && !p.isClosed() && errors.Is(err, errWorkerStaleEOF) {
+				p.staleEOFRetries.Add(1)
 				continue
 			}
 			return nil, err
+		}
+		if resp.Compiled {
+			p.poolCompiles.Add(1)
+		} else {
+			p.poolWarmHits.Add(1)
 		}
 		// Any response count mismatch, per-item JS error, or empty/missing
 		// challenge output retires the worker fail-closed so a poisoned or
@@ -721,6 +760,37 @@ func (p *ejsWorkerPool) idleCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.idle)
+}
+
+func (p *ejsWorkerPool) stats() apitelemetry.EJSPoolStats {
+	if p == nil {
+		return apitelemetry.EJSPoolStats{Mode: EJSModeOneshot}
+	}
+	p.mu.Lock()
+	maxWorkers := p.effectiveMaxIdleLocked()
+	activeWorkers := len(p.active)
+	idleWorkers := len(p.idle)
+	spawningWorkers := p.spawning
+	p.mu.Unlock()
+	return apitelemetry.EJSPoolStats{
+		Mode:            EJSModePool,
+		MaxWorkers:      maxWorkers,
+		ActiveWorkers:   activeWorkers,
+		IdleWorkers:     idleWorkers,
+		SpawningWorkers: spawningWorkers,
+		PoolWarmHits:    p.poolWarmHits.Load(),
+		PoolCompiles:    p.poolCompiles.Load(),
+		ColdSpawns:      p.coldSpawns.Load(),
+		StaleEOFRetries: p.staleEOFRetries.Load(),
+		RecyclesByReason: apitelemetry.EJSPoolRecycleReasons{
+			MaxRequests:    p.recycleMaxRequests.Load(),
+			Unhealthy:      p.recycleUnhealthy.Load(),
+			StaleEOF:       p.recycleStaleEOF.Load(),
+			BurstIdleEvict: p.recycleBurstIdle.Load(),
+			RolloverEvict:  p.recycleRollover.Load(),
+			TimeoutKill:    p.recycleTimeoutKill.Load(),
+		},
+	}
 }
 
 func (p *ejsWorkerPool) close() {

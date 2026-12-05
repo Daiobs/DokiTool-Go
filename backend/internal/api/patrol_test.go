@@ -56,12 +56,12 @@ func TestMonitorPatrolAuthAndContract(t *testing.T) {
 	if rec := sendReq(http.MethodGet, "/api/monitor/patrol?schema_version=1.0", ""); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unauth GET /api/monitor/patrol = %d, want 401", rec.Code)
 	}
-	// 2. Agent & Friend roles -> 401
-	if rec := sendReq(http.MethodGet, "/api/monitor/patrol?schema_version=1.0", agentTok); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("agent GET /api/monitor/patrol = %d, want 401", rec.Code)
+	// 2. Agent & Friend roles -> 403 FORBIDDEN (authenticated but insufficient privilege)
+	if rec := sendReq(http.MethodGet, "/api/monitor/patrol?schema_version=1.0", agentTok); rec.Code != http.StatusForbidden {
+		t.Fatalf("agent GET /api/monitor/patrol = %d, want 403", rec.Code)
 	}
-	if rec := sendReq(http.MethodGet, "/api/monitor/patrol?schema_version=1.0", friendTok); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("friend GET /api/monitor/patrol = %d, want 401", rec.Code)
+	if rec := sendReq(http.MethodGet, "/api/monitor/patrol?schema_version=1.0", friendTok); rec.Code != http.StatusForbidden {
+		t.Fatalf("friend GET /api/monitor/patrol = %d, want 403", rec.Code)
 	}
 	// 2b. Repeated unauthenticated attempts on a separate IP hit 429 RATE_LIMITED with Retry-After
 	got429 := false

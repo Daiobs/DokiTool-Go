@@ -227,15 +227,15 @@ function parseLabelResolutionFallback(
       const shortEdge = Math.min(w, h);
       const longEdge = Math.max(w, h);
       const resolutionTier =
-        shortEdge >= 4320 || longEdge >= 7680
+        shortEdge >= 4320 || (longEdge >= 7680 && shortEdge >= 2160)
           ? 4320
-          : shortEdge >= 2160 || longEdge >= 3840
+          : shortEdge >= 2160 || (longEdge >= 3840 && shortEdge >= 1080)
             ? 2160
-            : shortEdge >= 1440 || longEdge >= 2560
+            : shortEdge >= 1440 || (longEdge >= 2560 && shortEdge >= 1080)
               ? 1440
-              : shortEdge >= 1080 || longEdge >= 1920
+              : shortEdge >= 1080 || (longEdge >= 1920 && shortEdge >= 720)
                 ? 1080
-                : shortEdge >= 720 || longEdge >= 1280
+                : shortEdge >= 720 || (longEdge >= 1280 && shortEdge >= 480)
                   ? 720
                   : shortEdge;
       return {
@@ -303,16 +303,28 @@ export function resolveVariantResolution(
   let resolutionTier = shortEdge;
   let tierLabel: string;
   let fpsRank = fps || 30;
-  if (shortEdge >= 4320 || longEdge >= 7680 || /\b8k\b/i.test(rawLabel)) {
+  if (
+    shortEdge >= 4320 ||
+    (longEdge >= 7680 && shortEdge >= 2160) ||
+    (shortEdge >= 2160 && /\b8k\b/i.test(rawLabel))
+  ) {
     resolutionTier = 4320;
     tierLabel = "8K";
-  } else if (shortEdge >= 2160 || longEdge >= 3840 || /\b4k\b/i.test(rawLabel)) {
+  } else if (
+    shortEdge >= 2160 ||
+    (longEdge >= 3840 && shortEdge >= 1080) ||
+    (shortEdge >= 1080 && /\b4k\b/i.test(rawLabel))
+  ) {
     resolutionTier = 2160;
     tierLabel = "4K";
-  } else if (shortEdge >= 1440 || longEdge >= 2560 || /\b2k\b/i.test(rawLabel)) {
+  } else if (
+    shortEdge >= 1440 ||
+    (longEdge >= 2560 && shortEdge >= 1080) ||
+    (shortEdge >= 1080 && /\b2k\b/i.test(rawLabel))
+  ) {
     resolutionTier = 1440;
     tierLabel = "2K";
-  } else if (shortEdge >= 1080 || longEdge >= 1920) {
+  } else if (shortEdge >= 1080 || (longEdge >= 1920 && shortEdge >= 720)) {
     resolutionTier = 1080;
     if (fps >= 50 || /\b1080p60\b/i.test(rawLabel)) {
       fpsRank = 60;
@@ -323,7 +335,7 @@ export function resolveVariantResolution(
     } else {
       tierLabel = "1080p";
     }
-  } else if (shortEdge >= 720 || longEdge >= 1280) {
+  } else if (shortEdge >= 720 || (longEdge >= 1280 && shortEdge >= 480)) {
     resolutionTier = 720;
     if (fps >= 50 || /\b720p60\b/i.test(rawLabel)) {
       fpsRank = 60;

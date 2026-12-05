@@ -4,23 +4,56 @@ on:
   pull_request:
     branches:
       - main
+  push:
+    branches:
+      - main
+    paths:
+      - backend/go.mod
+      - backend/go.sum
+      - .github/workflows/ci.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  changes:
-    if: github.repository == 'Daiobs/DokiTool-Go'
+  warm-go-race-cache:
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.repository == 'Daiobs/DokiTool-Go'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      run_go: ${{ steps.classify.outputs.run_go }}
-      run_frontend: ${{ steps.classify.outputs.run_frontend }}
-      run_l2_e2e: ${{ steps.classify.outputs.run_l2_e2e }}
+    timeout-minutes: 10
+    steps:
+      - name: Check out main for Go race cache warm-up
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up the pinned Go toolchain
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: backend/go.mod
+          cache: true
+          cache-dependency-path: |
+            backend/go.mod
+            backend/go.sum
+
+      - name: Restore or prime Go race build cache on main
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-race-build-${{ runner.os }}-go-${{ hashFiles('backend/go.mod', 'backend/go.sum') }}-base
+
+      - name: Precompile Go stdlib and module dependencies with -race
+        working-directory: backend
+        run: go test -mod=readonly -race -c -o /dev/null ./internal/ytengine
+
+  ci-summary:
+    if: github.event_name == 'pull_request' && github.repository == 'Daiobs/DokiTool-Go'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - name: Check out trusted base commit for path classification
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -36,43 +69,95 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
+          set -euo pipefail
           if ! git rev-parse --verify --quiet "${PR_HEAD_SHA}^{commit}" >/dev/null \
             || ! git merge-base "$PR_BASE_SHA" "$PR_HEAD_SHA" >/dev/null 2>&1; then
             git fetch --no-tags origin "$PR_HEAD_SHA" \
               || git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head" \
               || true
           fi
+          out_tmp="$RUNNER_TEMP/classify.out"
+          rm -f "$out_tmp"
           python3 -B scripts/classify-ci-changes.py \
             --base="$PR_BASE_SHA" \
             --head="$PR_HEAD_SHA" \
-            --github-output="$GITHUB_OUTPUT"
+            --github-output="$out_tmp"
+          cat "$out_tmp" >> "$GITHUB_OUTPUT"
+          run_go="$(awk -F= '$1=="run_go"{print $2}' "$out_tmp")"
+          run_frontend="$(awk -F= '$1=="run_frontend"{print $2}' "$out_tmp")"
+          run_l2_e2e="$(awk -F= '$1=="run_l2_e2e"{print $2}' "$out_tmp")"
+          for flag_name in run_go run_frontend run_l2_e2e; do
+            val="$(awk -F= -v k="$flag_name" '$1==k{print $2}' "$out_tmp")"
+            if [ "$val" != "true" ] && [ "$val" != "false" ]; then
+              echo "::error::invalid classifier output ${flag_name}='${val}' (expected 'true' or 'false')"
+              exit 1
+            fi
+          done
+          if [ "$run_l2_e2e" = "true" ] && [ "$run_frontend" != "true" ]; then
+            echo "::error::invalid classifier outputs: run_l2_e2e=true requires run_frontend=true"
+            exit 1
+          fi
+          echo "CI path plan: run_go=${run_go}, run_frontend=${run_frontend}, run_l2_e2e=${run_l2_e2e}"
 
-  repo-contracts:
-    if: github.repository == 'Daiobs/DokiTool-Go'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
       - name: Check out the proposed commit
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+          clean: true
           persist-credentials: false
 
-      - name: Install Python validation dependencies
-        run: |
-          python3 -m venv "$RUNNER_TEMP/dokitool-validation"
-          "$RUNNER_TEMP/dokitool-validation/bin/python" -m pip install -r scripts/requirements-validation.txt
-
-      - name: Set up Node for offline script unit tests
+      - name: Set up Node
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
+          cache: ${{ (steps.classify.outputs.run_go == 'true' || steps.classify.outputs.run_frontend == 'true') && 'npm' || '' }}
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Set up the pinned Go toolchain
+        if: steps.classify.outputs.run_go == 'true' || steps.classify.outputs.run_frontend == 'true'
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: backend/go.mod
+          cache: true
+          cache-dependency-path: |
+            backend/go.mod
+            backend/go.sum
+
+      - name: Restore Go race build cache
+        if: steps.classify.outputs.run_go == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-race-build-${{ runner.os }}-go-${{ hashFiles('backend/go.mod', 'backend/go.sum') }}-${{ hashFiles('backend/**/*.go') }}
+          restore-keys: |
+            go-race-build-${{ runner.os }}-go-${{ hashFiles('backend/go.mod', 'backend/go.sum') }}-
+
+      - name: Cache Python validation wheels
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pip
+          key: pip-validation-${{ runner.os }}-${{ steps.classify.outputs.run_go == 'true' && 'full' || 'jsonschema' }}-${{ hashFiles('scripts/requirements-validation.txt') }}
+          restore-keys: |
+            pip-validation-${{ runner.os }}-${{ steps.classify.outputs.run_go == 'true' && 'full' || 'jsonschema' }}-
+
+      - name: Install Python validation dependencies
+        env:
+          RUN_GO: ${{ steps.classify.outputs.run_go }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/dokitool-validation"
+          if [ "$RUN_GO" = "true" ]; then
+            "$RUNNER_TEMP/dokitool-validation/bin/python" -m pip install -r scripts/requirements-validation.txt
+          else
+            "$RUNNER_TEMP/dokitool-validation/bin/python" -m pip install "jsonschema>=4.17.3,<5"
+          fi
 
       - name: Verify reviewed source inventory
         run: python3 -B scripts/check-public-files.py --staged
 
       - name: Verify Python scripts, smoke tests, OpenAPI contract, and locked pins
         run: |
+          set -euo pipefail
           python3 -B -X utf8 scripts/prod-smoke/test_smoke.py
           python3 -B -X utf8 scripts/prod-smoke/test_patrol.py
           DOKITOOL_STAGE2_SKIP_BROWSER=1 node --test scripts/prod-smoke/test_stage2_browser.mjs
@@ -85,36 +170,14 @@ jobs:
       - name: Verify offline supply-chain integrity (lockfiles, pinned actions, exceptions)
         run: python3 -B scripts/check-supply-chain.py --offline
 
-  offline-contract:
-    needs: changes
-    if: github.repository == 'Daiobs/DokiTool-Go' && needs.changes.outputs.run_go == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Check out the proposed commit
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
-
-      - name: Set up the pinned Go toolchain
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        with:
-          go-version-file: backend/go.mod
-          cache: true
-          cache-dependency-path: |
-            backend/go.mod
-            backend/go.sum
-
-      - name: Set up Node for cross-layer Go-to-frontend consumer checks
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
+      - name: Install locked frontend dependencies
+        if: steps.classify.outputs.run_go == 'true' || steps.classify.outputs.run_frontend == 'true'
+        run: npm ci --prefix frontend --ignore-scripts --registry=https://registry.npmjs.org --replace-registry-host=always
 
       - name: Verify Go source formatting
+        if: steps.classify.outputs.run_go == 'true'
         run: |
+          set -euo pipefail
           unformatted="$(gofmt -l backend/internal backend/cmd)"
           if [ -n "$unformatted" ]; then
             printf '%s\n' "$unformatted"
@@ -124,20 +187,48 @@ jobs:
             exit 1
           fi
 
-      - name: Install validation dependencies
+      - name: Independently reproduce and verify Go module lock (zero-cache xhs-dependency-review)
+        id: xhs_lock
+        if: steps.classify.outputs.run_go == 'true'
         run: |
-          python3 -m venv "$RUNNER_TEMP/dokitool-validation"
-          "$RUNNER_TEMP/dokitool-validation/bin/python" -m pip install -r scripts/requirements-validation.txt
-          npm ci --prefix frontend --ignore-scripts --registry=https://registry.npmjs.org --replace-registry-host=always
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/xhs-review" "$RUNNER_TEMP/xhs-module" "$RUNNER_TEMP/xhs-gomodcache" "$RUNNER_TEMP/xhs-gocache"
+          mkdir -p "$RUNNER_TEMP/xhs-review" "$RUNNER_TEMP/xhs-module" "$RUNNER_TEMP/xhs-gomodcache" "$RUNNER_TEMP/xhs-gocache"
+          cp -a backend/. "$RUNNER_TEMP/xhs-module/"
+          (
+            cd "$RUNNER_TEMP/xhs-module"
+            export GOMODCACHE="$RUNNER_TEMP/xhs-gomodcache"
+            export GOCACHE="$RUNNER_TEMP/xhs-gocache"
+            go mod tidy
+            cp go.mod go.sum "$RUNNER_TEMP/xhs-review/"
+            go list -m -json all > "$RUNNER_TEMP/xhs-review/modules.json"
+            go mod verify
+            cmp "$GITHUB_WORKSPACE/backend/go.mod" go.mod
+            cmp "$GITHUB_WORKSPACE/backend/go.sum" go.sum
+          )
+          chmod -R u+w "$RUNNER_TEMP/xhs-gomodcache" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/xhs-module" "$RUNNER_TEMP/xhs-gomodcache" "$RUNNER_TEMP/xhs-gocache"
+
+      - name: Upload xhs module lock evidence
+        if: ${{ !cancelled() && steps.classify.outputs.run_go == 'true' && (steps.xhs_lock.outcome == 'success' || steps.xhs_lock.outcome == 'failure') }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: xhs-module-lock-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/xhs-review
+          retention-days: 7
+          if-no-files-found: error
 
       - name: Verify locked Go dependencies and generated TS stats contract
+        if: steps.classify.outputs.run_go == 'true'
         working-directory: backend
         run: |
+          set -euo pipefail
           go mod verify
           go list -mod=readonly -m all
           go run ./cmd/genstatstypes -check -out ../frontend/src/monitor/statsTypes.generated.ts
 
       - name: Run Go vet and single-pass everyday race test suite (exporting all contracts)
+        if: steps.classify.outputs.run_go == 'true'
         working-directory: backend
         env:
           DOKITOOL_DENO_BINARY: ${{ runner.temp }}/dokitool-validation/bin/deno
@@ -147,18 +238,37 @@ jobs:
           DOKITOOL_PULL_EXAMPLES: ${{ runner.temp }}/shanghai-pull.json
           DOKITOOL_XHS_PUBLIC_INTEGRATION_OUTPUT: ${{ runner.temp }}/xhs-live-delivery.json
         run: |
+          set -euo pipefail
           go vet ./...
-          # Schedule the slowest package (internal/shresolver, ~53s) first so all
-          # remaining packages execute in parallel behind it without dropping any package.
+          # Schedule the heaviest packages first so remaining packages pack cleanly
+          # behind them across runner vCPUs without dropping any package.
           mapfile -t all_pkgs < <(go list -mod=readonly ./...)
+          priority_suffixes=(
+            "/internal/api"
+            "/internal/shresolver"
+            "/internal/platform/youtube"
+            "/cmd/dokitool"
+            "/internal/fetch"
+            "/internal/ytengine"
+            "/internal/platform/douyin"
+          )
           ordered_pkgs=()
-          for pkg in "${all_pkgs[@]}"; do
-            if [[ "$pkg" == */internal/shresolver ]]; then
-              ordered_pkgs+=("$pkg")
-            fi
+          for suffix in "${priority_suffixes[@]}"; do
+            for pkg in "${all_pkgs[@]}"; do
+              if [[ "$pkg" == *"$suffix" ]]; then
+                ordered_pkgs+=("$pkg")
+              fi
+            done
           done
           for pkg in "${all_pkgs[@]}"; do
-            if [[ "$pkg" != */internal/shresolver ]]; then
+            matched=0
+            for suffix in "${priority_suffixes[@]}"; do
+              if [[ "$pkg" == *"$suffix" ]]; then
+                matched=1
+                break
+              fi
+            done
+            if [ "$matched" -eq 0 ]; then
               ordered_pkgs+=("$pkg")
             fi
           done
@@ -166,6 +276,7 @@ jobs:
           go test -mod=readonly -race -count=1 "${ordered_pkgs[@]}"
 
       - name: Validate exported Go contracts against unified schema and frontend consumers
+        if: steps.classify.outputs.run_go == 'true'
         env:
           DOKITOOL_GO_YTDLP_OUTPUT: ${{ runner.temp }}/actual-go-ytdlp.json
           DOKITOOL_PIPIXIA_REPRESENTATION_OUTPUT: ${{ runner.temp }}/pipixia-representation.json
@@ -173,6 +284,7 @@ jobs:
           DOKITOOL_PULL_EXAMPLES: ${{ runner.temp }}/shanghai-pull.json
           DOKITOOL_XHS_PUBLIC_INTEGRATION_OUTPUT: ${{ runner.temp }}/xhs-live-delivery.json
         run: |
+          set -euo pipefail
           for exported in \
             "$DOKITOOL_GO_YTDLP_OUTPUT" \
             "$DOKITOOL_PIPIXIA_REPRESENTATION_OUTPUT" \
@@ -191,51 +303,22 @@ jobs:
           (cd frontend && node --import ./tests/helpers/register-ts.mjs --test tests/golden-fixtures-l1.test.mjs && node --import ./tests/helpers/register-ts.mjs --test --test-name-pattern='Go public XHS live pairs' tests/ui-download-contract.test.mjs)
 
       - name: Build Go executables (dokitool and shanghai-resolver)
+        if: steps.classify.outputs.run_go == 'true'
         working-directory: backend
         run: |
+          set -euo pipefail
           go build -mod=readonly -o "$RUNNER_TEMP/shanghai-resolver" ./cmd/shanghai-resolver
           go build -mod=readonly -o "$RUNNER_TEMP/dokitool-go" ./cmd/dokitool
 
-  frontend-and-browser:
-    needs: changes
-    if: github.repository == 'Daiobs/DokiTool-Go' && needs.changes.outputs.run_frontend == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Check out the proposed commit
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
-
-      - name: Set up Node for the frontend build and tests
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-
-      - name: Install locked frontend dependencies
-        run: npm ci --prefix frontend --ignore-scripts --registry=https://registry.npmjs.org --replace-registry-host=always
-
-      - name: Set up the pinned Go toolchain for cross-layer consumer exports
-        if: needs.changes.outputs.run_go != 'true'
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        with:
-          go-version-file: backend/go.mod
-          cache: true
-          cache-dependency-path: |
-            backend/go.mod
-            backend/go.sum
-
-      - name: Verify Go-to-frontend cross-layer consumers (when offline-contract is skipped)
-        if: needs.changes.outputs.run_go != 'true'
+      - name: Verify Go-to-frontend cross-layer consumers (when Go suite is skipped)
+        if: steps.classify.outputs.run_frontend == 'true' && steps.classify.outputs.run_go != 'true'
         env:
           DOKITOOL_PIPIXIA_REPRESENTATION_OUTPUT: ${{ runner.temp }}/pipixia-representation.json
           DOKITOOL_SHANGHAI_EXAMPLES: ${{ runner.temp }}/shanghai-originals.json
           DOKITOOL_PULL_EXAMPLES: ${{ runner.temp }}/shanghai-pull.json
           DOKITOOL_XHS_PUBLIC_INTEGRATION_OUTPUT: ${{ runner.temp }}/xhs-live-delivery.json
         run: |
+          set -euo pipefail
           (
             cd backend
             go test -mod=readonly -count=1 \
@@ -258,29 +341,34 @@ jobs:
           (cd frontend && node --import ./tests/helpers/register-ts.mjs --test tests/golden-fixtures-l1.test.mjs && node --import ./tests/helpers/register-ts.mjs --test --test-name-pattern='Go public XHS live pairs' tests/ui-download-contract.test.mjs)
 
       - name: Typecheck and test the frontend and download lifecycle
+        if: steps.classify.outputs.run_frontend == 'true'
         working-directory: frontend
         run: |
+          set -euo pipefail
           npm run typecheck
           npm test
 
       - name: Build frontend production bundle and enforce load budget
+        if: steps.classify.outputs.run_frontend == 'true'
         working-directory: frontend
-        run: |
-          VITE_API_BASE_URL='' npm run build
-          npm run check:load-budget
+        run: VITE_API_BASE_URL='' npm run build:bundle
 
       - name: Start the isolated browser delivery fixtures
+        if: steps.classify.outputs.run_frontend == 'true'
         run: |
           node scripts/test-download-browser.mjs serve "$RUNNER_TEMP/download-check" >"$RUNNER_TEMP/download-fixture.log" 2>&1 &
           echo "DOWNLOAD_FIXTURE_PID=$!" >> "$GITHUB_ENV"
 
       - name: Start Chrome with an isolated profile
+        if: steps.classify.outputs.run_frontend == 'true'
         run: |
           google-chrome --headless=new --remote-debugging-port=0 --user-data-dir="$RUNNER_TEMP/download-profile" about:blank >"$RUNNER_TEMP/download-chrome.log" 2>&1 &
           echo "DOWNLOAD_CHROME_PID=$!" >> "$GITHUB_ENV"
 
       - name: Verify cross-origin streaming and browser-saved filenames
+        if: steps.classify.outputs.run_frontend == 'true'
         run: |
+          set -euo pipefail
           for attempt in {1..30}; do
             if test -s "$RUNNER_TEMP/download-check/servers.json" && test -s "$RUNNER_TEMP/download-profile/DevToolsActivePort"; then break; fi
             sleep 1
@@ -288,194 +376,54 @@ jobs:
           node scripts/test-download-browser.mjs check "$RUNNER_TEMP/download-check" "$RUNNER_TEMP/download-profile"
 
       - name: Stop the browser fixtures
-        if: always()
+        if: always() && steps.classify.outputs.run_frontend == 'true'
         run: |
           for pid in "${DOWNLOAD_CHROME_PID:-}" "${DOWNLOAD_FIXTURE_PID:-}"; do
             if test -n "$pid"; then kill "$pid" 2>/dev/null || true; fi
           done
 
       - name: Verify Stage-2 browser smoke tool (offline unit + loopback headless Chrome)
+        if: steps.classify.outputs.run_frontend == 'true'
         env:
           DOKITOOL_STAGE2_REQUIRE_BROWSER: '1'
         run: node --test scripts/prod-smoke/test_stage2_browser.mjs
 
       - name: Run L2 real-extension 6-prototype, SW deadlock, and filename-conflict E2E suite
-        if: needs.changes.outputs.run_l2_e2e == 'true'
+        if: steps.classify.outputs.run_l2_e2e == 'true'
         run: node scripts/test-download-browser.mjs check-extension-e2e "$RUNNER_TEMP/l2-extension-e2e"
 
-  xhs-dependency-review:
-    needs: changes
-    if: github.repository == 'Daiobs/DokiTool-Go' && needs.changes.outputs.run_go == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - name: Cache pinned govulncheck (v1.10.0)
+        id: govulncheck_cache
+        if: steps.classify.outputs.run_go == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
-        with:
-          go-version-file: backend/go.mod
-          cache: false
-      - name: Independently reproduce and verify the module lock
-        run: |
-          mkdir -p "$RUNNER_TEMP/xhs-review" "$RUNNER_TEMP/xhs-module"
-          cp -a backend/. "$RUNNER_TEMP/xhs-module/"
-          cd "$RUNNER_TEMP/xhs-module"
-          go mod tidy
-          cp go.mod go.sum "$RUNNER_TEMP/xhs-review/"
-          go list -m -json all > "$RUNNER_TEMP/xhs-review/modules.json"
-          go mod verify
-          cmp "$GITHUB_WORKSPACE/backend/go.mod" go.mod
-          cmp "$GITHUB_WORKSPACE/backend/go.sum" go.sum
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: always()
-        with:
-          name: xhs-module-lock-${{ github.event.pull_request.head.sha }}
-          path: ${{ runner.temp }}/xhs-review
-          retention-days: 7
-          if-no-files-found: error
+          path: ~/.cache/dokitool-vuln-bin
+          key: govulncheck-${{ runner.os }}-v1.10.0-${{ hashFiles('backend/go.mod') }}
 
-  supply-chain-vuln:
-    needs: changes
-    if: github.repository == 'Daiobs/DokiTool-Go' && (needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_frontend == 'true')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Check out the proposed commit
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
-
-      - name: Set up the pinned Go toolchain
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        with:
-          go-version-file: backend/go.mod
-          cache: true
-          cache-dependency-path: |
-            backend/go.mod
-            backend/go.sum
-
-      - name: Set up Node for npm audit
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '24'
-
-      - name: Install pinned govulncheck (v1.10.0)
-        run: |
-          mkdir -p "$RUNNER_TEMP/vuln-bin"
-          GOBIN="$RUNNER_TEMP/vuln-bin" go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
-          "$RUNNER_TEMP/vuln-bin/govulncheck" -version
-
-      - name: Run fail-closed online vulnerability scan (npm audit + govulncheck)
-        run: |
-          python3 -B scripts/check-supply-chain.py --online-vuln \
-            --govulncheck-bin "$RUNNER_TEMP/vuln-bin/govulncheck"
-
-  ci-summary:
-    needs:
-      - changes
-      - repo-contracts
-      - offline-contract
-      - frontend-and-browser
-      - xhs-dependency-review
-      - supply-chain-vuln
-    if: always() && github.repository == 'Daiobs/DokiTool-Go'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Enforce path-gated CI job results
-        env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          REPO_CONTRACTS_RESULT: ${{ needs.repo-contracts.result }}
-          OFFLINE_CONTRACT_RESULT: ${{ needs.offline-contract.result }}
-          FRONTEND_AND_BROWSER_RESULT: ${{ needs.frontend-and-browser.result }}
-          XHS_DEPENDENCY_REVIEW_RESULT: ${{ needs.xhs-dependency-review.result }}
-          SUPPLY_CHAIN_VULN_RESULT: ${{ needs.supply-chain-vuln.result }}
-          RUN_GO: ${{ needs.changes.outputs.run_go }}
-          RUN_FRONTEND: ${{ needs.changes.outputs.run_frontend }}
-          RUN_L2_E2E: ${{ needs.changes.outputs.run_l2_e2e }}
+      - name: Install pinned govulncheck (v1.10.0) on cache miss
+        if: steps.classify.outputs.run_go == 'true'
         run: |
           set -euo pipefail
-          failed=0
-
-          changes_result="${CHANGES_RESULT:-}"
-          repo_contracts_result="${REPO_CONTRACTS_RESULT:-}"
-          offline_contract_result="${OFFLINE_CONTRACT_RESULT:-}"
-          frontend_and_browser_result="${FRONTEND_AND_BROWSER_RESULT:-}"
-          xhs_dependency_review_result="${XHS_DEPENDENCY_REVIEW_RESULT:-}"
-          supply_chain_vuln_result="${SUPPLY_CHAIN_VULN_RESULT:-}"
-          run_go="${RUN_GO:-}"
-          run_frontend="${RUN_FRONTEND:-}"
-          run_l2_e2e="${RUN_L2_E2E:-}"
-
-          echo "CI summary:"
-          echo "  changes=${changes_result}"
-          echo "  repo-contracts=${repo_contracts_result}"
-          echo "  offline-contract=${offline_contract_result} (run_go=${run_go})"
-          echo "  xhs-dependency-review=${xhs_dependency_review_result} (run_go=${run_go})"
-          echo "  frontend-and-browser=${frontend_and_browser_result} (run_frontend=${run_frontend}, run_l2_e2e=${run_l2_e2e})"
-          echo "  supply-chain-vuln=${supply_chain_vuln_result} (run_go=${run_go}, run_frontend=${run_frontend})"
-
-          assert_eq() {
-            local label="$1"
-            local actual="$2"
-            local expected="$3"
-            if [ "$actual" != "$expected" ]; then
-              echo "::error::${label}: expected '${expected}', got '${actual}'"
-              failed=1
-            fi
-          }
-
-          assert_eq "changes" "$changes_result" "success"
-          assert_eq "repo-contracts" "$repo_contracts_result" "success"
-
-          case "$run_go" in
-            true)
-              assert_eq "offline-contract (run_go=true)" "$offline_contract_result" "success"
-              assert_eq "xhs-dependency-review (run_go=true)" "$xhs_dependency_review_result" "success"
-              ;;
-            false)
-              assert_eq "offline-contract (run_go=false)" "$offline_contract_result" "skipped"
-              assert_eq "xhs-dependency-review (run_go=false)" "$xhs_dependency_review_result" "skipped"
-              ;;
-            *)
-              echo "::error::unexpected or missing changes.outputs.run_go='${run_go}' (expected 'true' or 'false')"
-              failed=1
-              ;;
-          esac
-
-          case "$run_frontend" in
-            true)
-              assert_eq "frontend-and-browser (run_frontend=true)" "$frontend_and_browser_result" "success"
-              ;;
-            false)
-              assert_eq "frontend-and-browser (run_frontend=false)" "$frontend_and_browser_result" "skipped"
-              ;;
-            *)
-              echo "::error::unexpected or missing changes.outputs.run_frontend='${run_frontend}' (expected 'true' or 'false')"
-              failed=1
-              ;;
-          esac
-
-          if [ "$run_go" = "true" ] || [ "$run_frontend" = "true" ]; then
-            assert_eq "supply-chain-vuln (run_go=${run_go}, run_frontend=${run_frontend})" "$supply_chain_vuln_result" "success"
-          elif [ "$run_go" = "false" ] && [ "$run_frontend" = "false" ]; then
-            assert_eq "supply-chain-vuln (run_go=false, run_frontend=false)" "$supply_chain_vuln_result" "skipped"
+          mkdir -p "$HOME/.cache/dokitool-vuln-bin"
+          if [ ! -x "$HOME/.cache/dokitool-vuln-bin/govulncheck" ]; then
+            GOBIN="$HOME/.cache/dokitool-vuln-bin" go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
           fi
+          "$HOME/.cache/dokitool-vuln-bin/govulncheck" -version
 
-          case "$run_l2_e2e" in
-            true|false)
-              if [ "$run_l2_e2e" = "true" ] && [ "$run_frontend" != "true" ]; then
-                echo "::error::invalid classifier outputs: run_l2_e2e=true requires run_frontend=true (got run_frontend='${run_frontend}')"
-                failed=1
-              fi
-              ;;
-            *)
-              echo "::error::unexpected or missing changes.outputs.run_l2_e2e='${run_l2_e2e}' (expected 'true' or 'false')"
-              failed=1
-              ;;
-          esac
-
-          exit "$failed"
+      - name: Run fail-closed online vulnerability scan (npm audit / govulncheck)
+        if: steps.classify.outputs.run_go == 'true' || steps.classify.outputs.run_frontend == 'true'
+        env:
+          RUN_GO: ${{ steps.classify.outputs.run_go }}
+          RUN_FRONTEND: ${{ steps.classify.outputs.run_frontend }}
+        run: |
+          set -euo pipefail
+          if [ "$RUN_GO" = "true" ] && [ "$RUN_FRONTEND" = "true" ]; then
+            ecosystems="all"
+          elif [ "$RUN_GO" = "true" ]; then
+            ecosystems="go"
+          else
+            ecosystems="npm"
+          fi
+          python3 -B scripts/check-supply-chain.py --online-vuln \
+            --ecosystems "$ecosystems" \
+            --govulncheck-bin "$HOME/.cache/dokitool-vuln-bin/govulncheck"

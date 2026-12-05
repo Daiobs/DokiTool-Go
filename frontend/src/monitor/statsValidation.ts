@@ -79,6 +79,36 @@ function isValidYtdlpPools(raw: unknown): raw is YTDLPPoolsSnapshot {
   );
 }
 
+function isValidEJSPoolStats(raw: unknown): boolean {
+  if (!isRecord(raw)) return false;
+  const recycles = raw.recycles_by_reason;
+  if (
+    !isRecord(recycles) ||
+    !isNonNegFiniteNum(recycles.max_requests) ||
+    !isNonNegFiniteNum(recycles.unhealthy) ||
+    !isNonNegFiniteNum(recycles.stale_eof) ||
+    !isNonNegFiniteNum(recycles.burst_idle_evict) ||
+    !isNonNegFiniteNum(recycles.rollover_evict) ||
+    !isNonNegFiniteNum(recycles.timeout_kill)
+  ) {
+    return false;
+  }
+  return (
+    typeof raw.mode === "string" &&
+    isNonNegFiniteNum(raw.max_workers) &&
+    isNonNegFiniteNum(raw.active_workers) &&
+    isNonNegFiniteNum(raw.idle_workers) &&
+    isNonNegFiniteNum(raw.spawning_workers) &&
+    isNonNegFiniteNum(raw.pool_warm_hits) &&
+    isNonNegFiniteNum(raw.pool_compiles) &&
+    isNonNegFiniteNum(raw.cold_spawns) &&
+    isNonNegFiniteNum(raw.stale_eof_retries) &&
+    isNonNegFiniteNum(raw.oneshot_solves) &&
+    isNonNegFiniteNum(raw.solve_latency_sum_ms) &&
+    isNonNegFiniteNum(raw.solve_latency_max_ms)
+  );
+}
+
 export function isValidYouTubeHelperStats(
   raw: unknown,
 ): raw is YouTubeHelperStatsSnapshot {
@@ -105,7 +135,8 @@ export function isValidYouTubeHelperStats(
     (raw.finalize_latency_sum_ms === undefined ||
       isNonNegFiniteNum(raw.finalize_latency_sum_ms)) &&
     (raw.finalize_latency_max_ms === undefined ||
-      isNonNegFiniteNum(raw.finalize_latency_max_ms))
+      isNonNegFiniteNum(raw.finalize_latency_max_ms)) &&
+    (raw.ejs_pool === undefined || isValidEJSPoolStats(raw.ejs_pool))
   );
 }
 
@@ -263,6 +294,7 @@ function isValidRuntimeConfig(raw: unknown): raw is RuntimeConfigSnapshot {
     typeof raw.shanghai_bilibili === "boolean" &&
     typeof raw.bilibili_dash === "boolean" &&
     typeof raw.youtube_helper === "boolean" &&
+    (raw.ejs_mode === undefined || typeof raw.ejs_mode === "string") &&
     typeof raw.xhs_transport === "string" &&
     typeof raw.ytdlp_enabled === "boolean" &&
     typeof raw.ytdlp_generic_enabled === "boolean" &&
@@ -478,6 +510,13 @@ export function isValidStatsSnapshot(raw: unknown): raw is StatsSnapshot {
   if (
     !isRecord(raw.parse_latency_ms) ||
     !isRecord(raw.parse_latency_ms.total)
+  ) {
+    return false;
+  }
+  if (
+    raw.parse_latency_cold_ms !== undefined &&
+    (!isRecord(raw.parse_latency_cold_ms) ||
+      !isRecord(raw.parse_latency_cold_ms.total))
   ) {
     return false;
   }

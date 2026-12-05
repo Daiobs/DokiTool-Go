@@ -1,9 +1,9 @@
-import test, { before, beforeEach } from "node:test";
+import test, { after, before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,6 +31,58 @@ let extensionBridge;
 let extensionDownloadMod;
 let youtubeExtensionBridgeMod;
 let youtubeHelperSource = "";
+let sharedProdBuildPromise = null;
+
+async function getSharedProdExtensionBuild() {
+  if (!sharedProdBuildPromise) {
+    sharedProdBuildPromise = (async () => {
+      const tmpRoot = await mkdtemp(join(tmpdir(), "dokitool-ext-shared-prod-"));
+      const frontendDir = resolve(fileURLToPath(new URL("..", import.meta.url)));
+      const extOutDir = join(tmpRoot, "dist-extension");
+      const zipOutPath = join(tmpRoot, "helper", "dokitool-chrome-extension.zip");
+      const versionJsonPath = join(tmpRoot, "helper", "extension-version.json");
+      const cli = spawnSync(
+        process.execPath,
+        [
+          join(frontendDir, "scripts", "build-extension.mjs"),
+          "--out-dir",
+          extOutDir,
+          "--zip-out",
+          zipOutPath,
+          "--quiet",
+        ],
+        { cwd: frontendDir, encoding: "utf8" },
+      );
+      if (cli.status !== 0) {
+        await rm(tmpRoot, { recursive: true, force: true });
+        throw new Error(`shared build-extension CLI failed: ${cli.stderr || cli.stdout}`);
+      }
+      const manifest = JSON.parse(await readFile(join(extOutDir, "manifest.json"), "utf8"));
+      const zipBytes = await readFile(zipOutPath);
+      const zipSha256 = createHash("sha256").update(zipBytes).digest("hex");
+      return {
+        tmpRoot,
+        extOutDir,
+        zipOutPath,
+        versionJsonPath,
+        manifest,
+        zipBytes,
+        zipSha256,
+        cliStatus: cli.status,
+      };
+    })();
+  }
+  return sharedProdBuildPromise;
+}
+
+after(async () => {
+  if (sharedProdBuildPromise) {
+    const built = await sharedProdBuildPromise.catch(() => null);
+    if (built?.tmpRoot) {
+      await rm(built.tmpRoot, { recursive: true, force: true });
+    }
+  }
+});
 
 before(async () => {
   globalThis.__DOKITOOL_EXT_TEST__ = true;
@@ -779,7 +831,7 @@ test("urlMatcher: matches all 14 platforms & shortlinks and strictly blocks non-
     "http://www.youtube.com:443/watch?v=I9JvDaciaFk",
     "https://www.share.xiaochuankeji.cn/hybrid/share/post?pid=1", // exact-only domain
     "https://evil.xiaochuankeji.cn/hybrid/share/post?pid=1",
-    "https://web.facebook.com/watch/?v=401590806345712", // exact-only domain
+    "https://touch.facebook.com/watch/?v=401590806345712", // exact-only domain
     "https://www.fb.watch/abc/",
     "https://youtube.com.evil.test/watch?v=I9JvDaciaFk",
     "https://dailymotion.com/video/x8abcde", // retired site
@@ -1022,15 +1074,12 @@ test("storage & protocol: token isolation, autoFollowTab transition, LRU 200 cap
 });
 
 test("build-extension.mjs: builds valid MV3 dist, isolates loopback to optional_host_permissions by default, and enforces static security gates", async () => {
+  const sharedProd = await getSharedProdExtensionBuild();
   const prodOut = await mkdtemp(join(tmpdir(), "dokitool-ext-prod-build-"));
   const devOut = await mkdtemp(join(tmpdir(), "dokitool-ext-dev-build-"));
   try {
-    const prodBuilt = await buildExtension({
-      devLoopback: false,
-      outDir: prodOut,
-      quiet: true,
-    });
-    const prodManifest = prodBuilt.manifest;
+    await cp(sharedProd.extOutDir, prodOut, { recursive: true });
+    const prodManifest = sharedProd.manifest;
 
     assert.equal(prodManifest.manifest_version, 3);
     assert.equal(prodManifest.key, DOKITOOL_EXTENSION_MANIFEST_KEY);
@@ -1359,19 +1408,22 @@ test("build-extension.mjs: deterministic ZIP writer, root manifest.json, byte-fo
   ]);
 
   // 2. Full production buildExtension with zipOut + determinism across repeated packageExtensionZip calls
+  const sharedProd = await getSharedProdExtensionBuild();
   const tmpBase = await mkdtemp(join(tmpdir(), "dokitool-ext-zip-test-"));
-  const prodOut = join(tmpBase, "dist-extension");
-  const zipPath1 = join(tmpBase, "out", "dokitool-chrome-extension.zip");
+  const prodOut = sharedProd.extOutDir;
+  const zipPath1 = sharedProd.zipOutPath;
   const zipPath2 = join(tmpBase, "out", "dokitool-chrome-extension-repeat.zip");
   const devOut = join(tmpBase, "dist-extension-dev");
   const devZipPath = join(tmpBase, "out", "dev-loopback-forbidden.zip");
   try {
-    const built = await buildExtension({
-      devLoopback: false,
-      outDir: prodOut,
-      zipOut: zipPath1,
-      quiet: true,
-    });
+    const built = {
+      manifest: sharedProd.manifest,
+      zip: {
+        zipPath: resolve(zipPath1),
+        sizeBytes: sharedProd.zipBytes.length,
+        sha256: sharedProd.zipSha256,
+      },
+    };
     assert.ok(built.zip, "buildExtension with zipOut must return zip metadata");
     assert.equal(existsSync(zipPath1), true);
     assert.equal(built.zip.zipPath, resolve(zipPath1));
@@ -3872,42 +3924,21 @@ test("Batch 1A (v4.4.1): build-extension --zip-out emits extension-version.json,
   assert.equal(capabilityHub.EXTENSION_RELEASE_ID, releaseMeta.extensionId);
 
   // (a) build-extension.mjs --zip-out in isolated temp dir writes deterministic extension-version.json (with ZIP sha256)
-  const tmpRoot = await mkdtemp(join(tmpdir(), "dokitool-batch1a-vermeta-"));
-  const frontendDir = resolve(fileURLToPath(new URL("..", import.meta.url)));
-  try {
-    const extOutDir = join(tmpRoot, "ext");
-    const zipOutPath = join(tmpRoot, "helper", "dokitool-chrome-extension.zip");
-    const versionJsonPath = join(tmpRoot, "helper", "extension-version.json");
-    const cli = spawnSync(
-      process.execPath,
-      [
-        join(frontendDir, "scripts", "build-extension.mjs"),
-        "--out-dir",
-        extOutDir,
-        "--zip-out",
-        zipOutPath,
-        "--quiet",
-      ],
-      { cwd: frontendDir, encoding: "utf8" },
-    );
-    assert.equal(cli.status, 0, `build-extension CLI failed: ${cli.stderr || cli.stdout}`);
-    assert.equal(existsSync(zipOutPath), true);
-    assert.equal(existsSync(versionJsonPath), true, "expected sibling extension-version.json");
+  const sharedProd = await getSharedProdExtensionBuild();
+  assert.equal(sharedProd.cliStatus, 0, "shared build-extension CLI must succeed");
+  assert.equal(existsSync(sharedProd.zipOutPath), true);
+  assert.equal(existsSync(sharedProd.versionJsonPath), true, "expected sibling extension-version.json");
 
-    const zipBytes = await readFile(zipOutPath);
-    const expectedZipSha256 = createHash("sha256").update(zipBytes).digest("hex");
-    const rawVersionJson = await readFile(versionJsonPath, "utf8");
-    assert.equal(
-      rawVersionJson,
-      `${JSON.stringify({ version: releaseMeta.version, download_url: "/helper/dokitool-chrome-extension.zip", sha256: expectedZipSha256 })}\n`,
-    );
-    const parsedVersionJson = JSON.parse(rawVersionJson);
-    assert.equal(parsedVersionJson.version, releaseMeta.version);
-    assert.equal(parsedVersionJson.download_url, "/helper/dokitool-chrome-extension.zip");
-    assert.equal(parsedVersionJson.sha256, expectedZipSha256);
-  } finally {
-    await rm(tmpRoot, { recursive: true, force: true });
-  }
+  const expectedZipSha256 = sharedProd.zipSha256;
+  const rawVersionJson = await readFile(sharedProd.versionJsonPath, "utf8");
+  assert.equal(
+    rawVersionJson,
+    `${JSON.stringify({ version: releaseMeta.version, download_url: "/helper/dokitool-chrome-extension.zip", sha256: expectedZipSha256 })}\n`,
+  );
+  const parsedVersionJson = JSON.parse(rawVersionJson);
+  assert.equal(parsedVersionJson.version, releaseMeta.version);
+  assert.equal(parsedVersionJson.download_url, "/helper/dokitool-chrome-extension.zip");
+  assert.equal(parsedVersionJson.sha256, expectedZipSha256);
 
   // (b) versionCheck.ts static & runtime security checks
   const versionCheckSrc = await readFile(

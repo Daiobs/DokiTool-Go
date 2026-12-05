@@ -135,7 +135,14 @@ const KNOWN_API_CODE_FALLBACK_EN: Readonly<Record<string, string>> = {
   UPSTREAM_TIMEOUT: "Upstream request timed out — please retry shortly.",
   UPSTREAM_UNAVAILABLE: "Upstream service is temporarily unavailable — please retry shortly.",
   UPSTREAM_INVALID_RESPONSE: "Upstream returned an unexpected response.",
-  UNAUTHORIZED: "Authentication credentials are invalid or lack permission.",
+  UNAUTHORIZED: "Authentication credentials are invalid or expired.",
+  FORBIDDEN: "Current credential lacks permission or platform access.",
+  NOT_FOUND: "API endpoint not found.",
+  METHOD_NOT_ALLOWED: "HTTP method is not allowed for this endpoint.",
+  SCHEMA_VERSION_MISMATCH: "API schema version mismatch — please refresh the page.",
+  ENDPOINT_GONE: "This deprecated API endpoint has been retired — please refresh.",
+  PAYLOAD_TOO_LARGE: "Request body exceeds the maximum allowed size.",
+  UNSUPPORTED_MEDIA_TYPE: "Unsupported Content-Type (expected application/json).",
   INTERNAL_ERROR: "Internal service error — please retry shortly.",
 };
 

@@ -99,7 +99,7 @@ func (p *Parser) nowTime() time.Time {
 
 var partNumber = regexp.MustCompile(`^[1-9][0-9]{0,5}$`)
 var videoID = regexp.MustCompile(`^BV[a-zA-Z0-9]{10}$`)
-var videoPath = regexp.MustCompile(`/video/(BV[a-zA-Z0-9]{10})(?:/|$)`)
+var videoPath = regexp.MustCompile(`/(?:s/)?video/(BV[a-zA-Z0-9]{10})(?:/|$)`)
 var videoMeta = regexp.MustCompile(`(?i)<meta\s+[^>]*itemprop="url"\s+[^>]*content="https://www\.bilibili\.com/video/(BV[a-zA-Z0-9]{10})/?"[^>]*>`)
 
 func (p *Parser) Parse(ctx context.Context, input string, now int64) (unified.Object, error) {
@@ -178,7 +178,19 @@ func (p *Parser) parseLegacyWithShanghai(parent context.Context, source string) 
 		rawURL = redirectTarget(rawURL, response.URL)
 		u, err = url.Parse(rawURL)
 	}
-	if err != nil || u == nil || !allowedVideoURL(rawURL) || !strings.HasPrefix(u.EscapedPath(), "/video/") {
+	if err != nil || u == nil || !allowedVideoURL(rawURL) {
+		return legacyFailure(-1, "好像不是视频链接"), nil, nil
+	}
+	bvid := ""
+	escapedPath := u.EscapedPath()
+	isVideoPath := strings.HasPrefix(escapedPath, "/video/") || strings.HasPrefix(escapedPath, "/s/video/")
+	if !isVideoPath && (strings.HasPrefix(escapedPath, "/list/") || strings.HasPrefix(escapedPath, "/festival/")) {
+		if qBvid := strings.TrimSpace(u.Query().Get("bvid")); videoID.MatchString(qBvid) {
+			bvid = qBvid
+			isVideoPath = true
+		}
+	}
+	if !isVideoPath {
 		return legacyFailure(-1, "好像不是视频链接"), nil, nil
 	}
 	part, present, scalar := queryPart(u.RawQuery)
@@ -189,9 +201,10 @@ func (p *Parser) parseLegacyWithShanghai(parent context.Context, source string) 
 	if present {
 		requested, _ = strconv.ParseInt(part, 10, 64)
 	}
-	bvid := ""
-	if match := videoPath.FindStringSubmatch(u.EscapedPath()); match != nil {
-		bvid = match[1]
+	if bvid == "" {
+		if match := videoPath.FindStringSubmatch(escapedPath); match != nil {
+			bvid = match[1]
+		}
 	}
 	if bvid == "" {
 		timeout := remaining(ctx, 10*time.Second)

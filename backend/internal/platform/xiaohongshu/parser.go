@@ -18,7 +18,7 @@ import (
 
 const desktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-var notePath = regexp.MustCompile(`/(?:discovery/item|explore|item|note)/([a-zA-Z0-9]+)(?:/|$)`)
+var notePath = regexp.MustCompile(`/(?:discovery/item|explore|item|note|user/profile/[a-zA-Z0-9]+)/([a-zA-Z0-9]+)(?:/|$)`)
 var authority = regexp.MustCompile(`(?i)^https?://[^/?#]+`)
 
 // defaultCDNHedgeDelay stays above typical healthy Tokyo->CN single-CDN probe

@@ -49,9 +49,11 @@ const (
 	// HourlyStatsWindowHours is the fixed number of Asia/Shanghai clock hours retained in hourly stats.
 	HourlyStatsWindowHours = 24
 
-	// OutcomeUnauthorized records HTTP 401 bearer authentication rejections in telemetry
-	// while keeping the public unified-v1 HTTP wire code as INVALID_INPUT.
+	// OutcomeUnauthorized records HTTP 401 bearer authentication rejections in telemetry.
 	OutcomeUnauthorized = "UNAUTHORIZED"
+
+	// OutcomeForbidden records HTTP 403 authorization/scope rejections in telemetry.
+	OutcomeForbidden = "FORBIDDEN"
 
 	maxSummaryLogOutcomes = 16
 )
@@ -72,7 +74,7 @@ const (
 
 	outcomeOKIdx          = 0
 	outcomeInternalErrIdx = 11
-	numOutcomeCodes       = 13
+	numOutcomeCodes       = 16
 
 	shanghaiOffsetSeconds int64 = 8 * 3600
 )
@@ -111,6 +113,9 @@ var knownOutcomeCodes = [numOutcomeCodes]string{
 	"SERVICE_NOT_CONFIGURED",
 	"INTERNAL_ERROR",
 	OutcomeUnauthorized,
+	OutcomeForbidden,
+	"METHOD_NOT_ALLOWED",
+	"SCHEMA_VERSION_MISMATCH",
 }
 
 // KnownPlatforms returns a copy of the closed 17-element platform vocabulary (16 core platforms + "unknown").
@@ -120,7 +125,7 @@ func KnownPlatforms() []string {
 	return out
 }
 
-// KnownOutcomeCodes returns a copy of the closed 13-element outcome code vocabulary.
+// KnownOutcomeCodes returns a copy of the closed outcome code vocabulary.
 func KnownOutcomeCodes() []string {
 	out := make([]string, len(knownOutcomeCodes))
 	copy(out, knownOutcomeCodes[:])
@@ -232,12 +237,18 @@ func outcomeCodeIndex(raw string) int {
 		return 11
 	case OutcomeUnauthorized:
 		return 12
+	case OutcomeForbidden:
+		return 13
+	case "METHOD_NOT_ALLOWED":
+		return 14
+	case "SCHEMA_VERSION_MISMATCH":
+		return 15
 	default:
 		return 11 // INTERNAL_ERROR
 	}
 }
 
-// NormalizeOutcomeCode maps any outcome code string onto the closed 13-element set.
+// NormalizeOutcomeCode maps any outcome code string onto the closed outcome code vocabulary.
 func NormalizeOutcomeCode(raw string) string {
 	return knownOutcomeCodes[outcomeCodeIndex(raw)]
 }
@@ -319,6 +330,7 @@ type Stats struct {
 	bilibiliMultiPartParses      atomic.Uint64
 	cacheCh                      [numCh]cacheAtomicCounters
 	latency                      [numCh]apiAtomicHistogram
+	coldLatency                  [numCh]apiAtomicHistogram
 	hasShSrc                     atomic.Bool
 
 	saveMu sync.Mutex
@@ -333,6 +345,7 @@ type Stats struct {
 	ytdlpYoutubeSrc        YTDLPStatsSource
 	ytdlpSocialSrc         YTDLPStatsSource
 	ytdlpGenericCompSrc    YTDLPStatsSource
+	ytdlpEJSSrc            YTDLPStatsSource
 	ytHelperSrc            YouTubeHelperStatsSource
 	tiktokRiskSrc          TikTokRiskStatsSource
 	shSrc                  shresolver.StatsProvider
@@ -495,6 +508,17 @@ func (s *Stats) SetYouTubeHelperSource(src YouTubeHelperStatsSource) {
 	s.mu.Unlock()
 }
 
+// SetYouTubeEJSSlotSource binds the EJSSandbox dynamic slot pool source so
+// ytdlp_pools.youtube_ejs observes both anonymous and owner EJS occupancy.
+func (s *Stats) SetYouTubeEJSSlotSource(src YTDLPStatsSource) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.ytdlpEJSSrc = src
+	s.mu.Unlock()
+}
+
 // SetTikTokRiskSource binds the TikTok risk stats source so GET /api/stats and
 // periodic summary logs expose redacted WAF/302 counters and transport state.
 func (s *Stats) SetTikTokRiskSource(src TikTokRiskStatsSource) {
@@ -632,12 +656,55 @@ func (s *Stats) recordParseWithMeta(platform, code, channel string, meta parseRe
 	s.outcomes[pIdx][cIdx][ch].Add(1)
 	isSynthetic := s.recordRequestMeta(meta)
 	s.latency[ch].observe(elapsed)
+	if cIdx == outcomeOKIdx {
+		s.coldLatency[ch].observe(elapsed)
+	}
 
 	now := s.now()
 	shHits, shGen, hasSh := s.readShanghaiTotalHits()
 	s.mu.Lock()
-	s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, isSynthetic, elapsed)
+	s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, isSynthetic, false, true, elapsed)
 	s.applyShanghaiHitsDeltaLocked(now, shHits, shGen, hasSh)
+	s.mu.Unlock()
+}
+
+// recordStaleParseWithMeta records a degraded stale-if-error response (circuit-breaker
+// open or upstream-failure fallback). It counts toward overall outcomes, overall latency,
+// and cache.stale_hits, but deliberately excludes stale fallbacks from fresh cache_hits
+// and from cold-parse latency / daily cold_ok so degraded responses never dilute true
+// cold upstream parse timing.
+func (s *Stats) recordStaleParseWithMeta(routePlatform, dynamicPlatform, code, channel string, meta parseRequestMeta, elapsed time.Duration) {
+	if s == nil {
+		return
+	}
+	cIdx := outcomeCodeIndex(code)
+	ch := channelIdx(channel)
+	s.cacheCh[ch].staleHits.Add(1)
+	isSynthetic := s.recordRequestMeta(meta)
+	s.latency[ch].observe(elapsed)
+
+	now := s.now()
+	if routePlatform == PlatformGeneric {
+		if dynamicPlatform != "" && IsValidDynamicPlatformKey(dynamicPlatform) {
+			if pIdx := corePlatformIndex(dynamicPlatform); pIdx >= 0 {
+				s.outcomes[pIdx][cIdx][ch].Add(1)
+				s.mu.Lock()
+				s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, isSynthetic, false, false, elapsed)
+				s.mu.Unlock()
+				return
+			}
+			s.mu.Lock()
+			recordedPlat := s.recordDynamicOutcomeLocked(dynamicPlatform, cIdx, ch)
+			s.recordWindowOutcomeLocked(now, recordedPlat, cIdx, isSynthetic, false, false, elapsed)
+			s.mu.Unlock()
+			return
+		}
+		routePlatform = PlatformUnknown
+	}
+	pIdx := platformIndex(routePlatform)
+	s.outcomes[pIdx][cIdx][ch].Add(1)
+	s.mu.Lock()
+	s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, isSynthetic, false, false, elapsed)
 	s.mu.Unlock()
 }
 
@@ -665,7 +732,7 @@ func (s *Stats) recordCachedParseWithMeta(routePlatform, dynamicPlatform, code, 
 				s.mu.Lock()
 				s.getDailyBucketLocked(now).cacheHits++
 				s.getHourlyBucketLocked(now).cacheHits++
-				s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, isSynthetic, elapsed)
+				s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, isSynthetic, true, false, elapsed)
 				s.mu.Unlock()
 				return
 			}
@@ -673,7 +740,7 @@ func (s *Stats) recordCachedParseWithMeta(routePlatform, dynamicPlatform, code, 
 			s.getDailyBucketLocked(now).cacheHits++
 			s.getHourlyBucketLocked(now).cacheHits++
 			recordedPlat := s.recordDynamicOutcomeLocked(dynamicPlatform, cIdx, ch)
-			s.recordWindowOutcomeLocked(now, recordedPlat, cIdx, isSynthetic, elapsed)
+			s.recordWindowOutcomeLocked(now, recordedPlat, cIdx, isSynthetic, true, false, elapsed)
 			s.mu.Unlock()
 			return
 		}
@@ -684,7 +751,7 @@ func (s *Stats) recordCachedParseWithMeta(routePlatform, dynamicPlatform, code, 
 	s.mu.Lock()
 	s.getDailyBucketLocked(now).cacheHits++
 	s.getHourlyBucketLocked(now).cacheHits++
-	s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, isSynthetic, elapsed)
+	s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, isSynthetic, true, false, elapsed)
 	s.mu.Unlock()
 }
 
@@ -730,6 +797,9 @@ func (s *Stats) recordDynamicParseWithMeta(platform, code, channel string, meta 
 	ch := channelIdx(channel)
 	isSynthetic := s.recordRequestMeta(meta)
 	s.latency[ch].observe(elapsed)
+	if cIdx == outcomeOKIdx {
+		s.coldLatency[ch].observe(elapsed)
+	}
 
 	now := s.now()
 	shHits, shGen, hasSh := s.readShanghaiTotalHits()
@@ -737,7 +807,7 @@ func (s *Stats) recordDynamicParseWithMeta(platform, code, channel string, meta 
 	if pIdx := corePlatformIndex(platform); pIdx >= 0 {
 		s.outcomes[pIdx][cIdx][ch].Add(1)
 		s.mu.Lock()
-		s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, isSynthetic, elapsed)
+		s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, isSynthetic, false, true, elapsed)
 		s.applyShanghaiHitsDeltaLocked(now, shHits, shGen, hasSh)
 		s.mu.Unlock()
 		return
@@ -745,7 +815,7 @@ func (s *Stats) recordDynamicParseWithMeta(platform, code, channel string, meta 
 	if !IsValidDynamicPlatformKey(platform) {
 		s.outcomes[platformUnknownIdx][cIdx][ch].Add(1)
 		s.mu.Lock()
-		s.recordWindowOutcomeLocked(now, PlatformUnknown, cIdx, isSynthetic, elapsed)
+		s.recordWindowOutcomeLocked(now, PlatformUnknown, cIdx, isSynthetic, false, true, elapsed)
 		s.applyShanghaiHitsDeltaLocked(now, shHits, shGen, hasSh)
 		s.mu.Unlock()
 		return
@@ -753,7 +823,7 @@ func (s *Stats) recordDynamicParseWithMeta(platform, code, channel string, meta 
 
 	s.mu.Lock()
 	recordedPlat := s.recordDynamicOutcomeLocked(platform, cIdx, ch)
-	s.recordWindowOutcomeLocked(now, recordedPlat, cIdx, isSynthetic, elapsed)
+	s.recordWindowOutcomeLocked(now, recordedPlat, cIdx, isSynthetic, false, true, elapsed)
 	s.applyShanghaiHitsDeltaLocked(now, shHits, shGen, hasSh)
 	s.mu.Unlock()
 }

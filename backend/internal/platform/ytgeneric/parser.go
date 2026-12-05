@@ -285,7 +285,7 @@ func (p *Parser) normalizeInputURL(raw string) (string, bool) {
 			return u.String(), true
 		}
 	case "facebook":
-		if host == "facebook.com" || host == "m.facebook.com" {
+		if host == "facebook.com" || host == "m.facebook.com" || host == "web.facebook.com" {
 			u.Scheme = "https"
 			u.Host = "www.facebook.com"
 			return u.String(), true

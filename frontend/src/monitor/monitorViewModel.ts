@@ -55,7 +55,7 @@ export interface ShanghaiPlatformBreakdown {
 
 export interface ShanghaiNodeHealthSummary {
   mode: string; modeLabel: string; status: ShanghaiNodeStatus;
-  waitingWorkers: number; queuedTasks: number; pendingTasks: number; queueTimeouts: number;
+  waitingWorkers: number; connectedNodes: number; queuedTasks: number; pendingTasks: number; queueTimeouts: number;
   hasHistoricalQueueTimeouts: boolean;
   totalHits: number; totalFallbacks: number; hitRateText: string; fallbackRatePct: number | null;
   breakdown: ShanghaiPlatformBreakdown; summaryText: string;
@@ -185,6 +185,7 @@ export function summarizeShanghaiNodeHealth(stats: StatsSnapshot | null): Shangh
   const modeLabel = mode === "pull" ? "Pull 拉取模式" : mode === "direct" ? "Direct 直连模式" : "未启用 (off)";
   const sh = stats?.shanghai;
   const waitingWorkers = safeNonNegInt(sh?.waiting_workers);
+  const connectedNodes = safeNonNegInt(sh?.connected_nodes);
   const queuedTasks = safeNonNegInt(sh?.queued_tasks);
   const pendingTasks = safeNonNegInt(sh?.pending_tasks);
   const queueTimeouts = safeNonNegInt(sh?.total?.queue_timeouts);
@@ -207,29 +208,35 @@ export function summarizeShanghaiNodeHealth(stats: StatsSnapshot | null): Shangh
   if (stats && mode !== "off") {
     const activeQueueCongestion = queuedTasks > 0 && queueTimeouts > 0;
     const highCumulativeFallback = fallbackRatePct !== null && fallbackRatePct >= 50;
-    if (mode === "pull" && waitingWorkers <= 0) {
+    const hasConnectedOrActiveWorker = waitingWorkers > 0 || pendingTasks > 0 || connectedNodes > 0;
+    const workerSummary =
+      waitingWorkers > 0
+        ? `${waitingWorkers} 空闲 worker`
+        : `在途 ${pendingTasks} 任务`;
+    const nodeSummary = connectedNodes > 0 ? `${connectedNodes} 节点在线 / ${workerSummary}` : workerSummary;
+    if (mode === "pull" && !hasConnectedOrActiveWorker) {
       status = "offline";
       summaryText = `上海出口无在线节点（当前排队 ${queuedTasks}，启动以来回退 ${totalFallbacks}）`;
     } else if (activeQueueCongestion) {
       status = "degraded";
-      summaryText = `上海出口排队拥塞（${waitingWorkers} 节点在线，当前排队 ${queuedTasks}，启动以来超时 ${queueTimeouts}）`;
+      summaryText = `上海出口排队拥塞（${nodeSummary}，当前排队 ${queuedTasks}，启动以来超时 ${queueTimeouts}）`;
     } else if (highCumulativeFallback) {
       status = "degraded";
-      summaryText = `上海出口启动以来回退率偏高（${waitingWorkers} 节点在线，当前排队 ${queuedTasks}，启动以来回退率 ${fallbackRatePct}%，超时 ${queueTimeouts}）`;
+      summaryText = `上海出口启动以来回退率偏高（${nodeSummary}，当前排队 ${queuedTasks}，启动以来回退率 ${fallbackRatePct}%，超时 ${queueTimeouts}）`;
     } else if (queueTimeouts > 0) {
       status = "online";
       hasHistoricalQueueTimeouts = true;
-      summaryText = `上海出口在线（${waitingWorkers} 节点在线，启动以来命中率 ${hitRateText}；曾有 ${queueTimeouts} 次队列超时，当前无排队）`;
+      summaryText = `上海出口在线（${nodeSummary}，启动以来命中率 ${hitRateText}；曾有 ${queueTimeouts} 次队列超时，当前无排队）`;
     } else if (totalAttempts === 0) {
       status = "online";
-      summaryText = `上海出口在线待命（${waitingWorkers} 节点在线，本次启动尚无流量）`;
+      summaryText = `上海出口在线待命（${nodeSummary}，本次启动尚无流量）`;
     } else {
       status = "online";
-      summaryText = `上海出口正常（${waitingWorkers} 节点在线，启动以来命中率 ${hitRateText}）`;
+      summaryText = `上海出口正常（${nodeSummary}，启动以来命中率 ${hitRateText}）`;
     }
   }
   return {
-    mode, modeLabel, status, waitingWorkers, queuedTasks, pendingTasks,
+    mode, modeLabel, status, waitingWorkers, connectedNodes, queuedTasks, pendingTasks,
     queueTimeouts, hasHistoricalQueueTimeouts, totalHits, totalFallbacks,
     hitRateText, fallbackRatePct, breakdown, summaryText,
   };
