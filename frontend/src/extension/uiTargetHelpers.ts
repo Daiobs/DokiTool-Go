@@ -1,12 +1,12 @@
 import {
   formatBitrate,
+  formatYouTubeMuxOptionSize,
   parsePositiveSafeBytes,
   resolveVariantDimensions,
   resolveYouTubeAudioFormatLabel,
   resolveYouTubeDownloadTier,
   stripSilentOnlyNotice,
-} from "../components/result/resultI18n";
-import { formatYouTubeMuxOptionSize } from "../components/result/resultPresentation";
+} from "../core/media/resultFormatters";
 import { confirmedFormatMime, extensionsFor } from "../downloads/file";
 import { isSafeDownloadExtension } from "./filenameSanitizer";
 import type {

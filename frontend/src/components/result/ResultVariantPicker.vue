@@ -2,7 +2,7 @@
 import { computed, ref } from "vue";
 import AppIcon from "../AppIcon.vue";
 import { formatAudioLanguageBadge } from "../../core/media";
-import { localizeDownloadError } from "../../utils/downloadI18n";
+import { localizeVariantTargetReason } from "../../core/media/resultFormatters";
 import {
   formatCodecLabel,
   variantSpecifications,
@@ -68,9 +68,8 @@ const visibleOtherOptions = computed(() =>
 );
 
 const localizedOtherReason = (option) =>
-  localizeDownloadError(
+  localizeVariantTargetReason(
     option?.downloadTarget?.message,
-    undefined,
     props.locale,
   );
 

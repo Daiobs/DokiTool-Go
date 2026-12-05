@@ -304,125 +304,13 @@ export const formatDate = (timestamp: unknown): string => {
   return `${y}-${m}-${d} ${time}`;
 };
 
-const SILENT_ONLY_PART_RE =
-  /^(?:仅视频(?:无声)?|无声视频|无音频|无声|video[\s-]*only(?:\s*,?\s*no\s+audio|\s+silent)?|silent(?:\s+video)?(?:\s+only)?|without\s+audio|no\s+audio|no\s+sound|muted)$/i;
-
-export const stripSilentOnlyNotice = (label: unknown): string => {
-  if (typeof label !== "string" || !label) return "";
-  const cleanedParens = label.replace(
-    /\s*([（(])([^()（）]*)([)）])/g,
-    (_match, open, inner, close) => {
-      const parts = String(inner)
-        .split(/\s*[·•,，]\s*/)
-        .map((p) => p.trim())
-        .filter((p) => p && !SILENT_ONLY_PART_RE.test(p));
-      if (!parts.length) return "";
-      return open === "（" && close === "）"
-        ? `（${parts.join(" · ")}）`
-        : ` (${parts.join(" · ")})`;
-    },
-  );
-  return cleanedParens
-    .replace(
-      /\s*[·•]\s*(?:仅视频(?:无声)?|无声视频|无音频|无声|video[\s-]*only(?:\s*,?\s*no\s+audio|\s+silent)?|silent(?:\s+video)?(?:\s+only)?|without\s+audio|no\s+audio|no\s+sound|muted)\s*$/i,
-      "",
-    )
-    .trim();
-};
-
-export const parsePositiveSafeBytes = (raw: unknown): number => {
-  const n =
-    typeof raw === "number" || (typeof raw === "string" && raw.trim())
-      ? Number(raw)
-      : NaN;
-  return Number.isSafeInteger(n) && n > 0 ? n : 0;
-};
-
-export const resolveVariantDimensions = (variant: any) => {
-  const meta = variant?.state === "deferred" ? undefined : variant?.metadata;
-  const w = Number(meta?.width) || 0;
-  const h = Number(meta?.height) || 0;
-  const shortEdge = w > 0 && h > 0 ? Math.min(w, h) : h || w;
-  const longEdge = Math.max(w, h);
-  return { w, h, shortEdge, longEdge };
-};
-
-export const resolveYouTubeHighResTier = (variant: any): string => {
-  const { shortEdge, longEdge } = resolveVariantDimensions(variant);
-  if (shortEdge >= 4320 || longEdge >= 7680) return "8K";
-  if (shortEdge >= 2160 || longEdge >= 3840) return "4K";
-  if (shortEdge >= 1440 || longEdge >= 2560) return "2K";
-  return "";
-};
-
-export const resolveYouTubeDownloadTier = (variant: any): string => {
-  if (!variant) return "";
-  const rawLabel = typeof variant.label === "string" ? variant.label.trim() : "";
-  const { shortEdge, longEdge } = resolveVariantDimensions(variant);
-  if (/\b8k\b/i.test(rawLabel) || shortEdge >= 4320 || longEdge >= 7680) {
-    return "8K";
-  }
-  if (/\b4k\b/i.test(rawLabel) || shortEdge >= 2160 || longEdge >= 3840) {
-    return "4K";
-  }
-  if (/\b2k\b/i.test(rawLabel) || shortEdge >= 1440 || longEdge >= 2560) {
-    return "2K";
-  }
-  if (shortEdge === 1080 || longEdge === 1920) return "1080p";
-  if (shortEdge === 720 || longEdge === 1280) return "720p";
-  if (shortEdge === 480 || longEdge === 854) return "480p";
-  if (shortEdge === 360 || longEdge === 640) return "360p";
-  if (shortEdge === 240 || longEdge === 426) return "240p";
-  if (shortEdge === 144 || longEdge === 256) return "144p";
-  const pMatch = /\b(\d{3,4})p(?:\d{2,3})?\b/i.exec(rawLabel);
-  if (pMatch) {
-    const hVal = Number(pMatch[1]);
-    if (hVal >= 4320) return "8K";
-    if (hVal >= 2160) return "4K";
-    if (hVal >= 1440) return "2K";
-    if (hVal > 0) return `${hVal}p`;
-  }
-  if (shortEdge > 0) return `${shortEdge}p`;
-  return "";
-};
-
-export const resolveYouTubeAudioFormatLabel = (variant: any): string => {
-  const meta = variant?.state === "deferred" ? undefined : variant?.metadata;
-  const ext = String(meta?.extension || meta?.container || "")
-    .trim()
-    .toLowerCase();
-  const rawLabel = String(variant?.label || "");
-  if (ext === "m4a" || ext === "mp4" || /\bm4a\b/i.test(rawLabel)) {
-    return "M4A";
-  }
-  if (ext === "webm" || /\bwebm\b/i.test(rawLabel)) {
-    return "WEBM";
-  }
-  return "";
-};
-
-export const qualityBitrates = (
-  metadata: Record<string, any> = {},
-  locale?: string,
-) =>
-  [
-    { key: "bitrate_bps", label: locale === "en" ? "Total" : "总码率" },
-    {
-      key: "video_bitrate_bps",
-      label: locale === "en" ? "Video" : "视频码率",
-    },
-    {
-      key: "audio_bitrate_bps",
-      label: locale === "en" ? "Audio" : "音频码率",
-    },
-  ]
-    .filter((rate) => metadata[rate.key] > 0)
-    .map((rate) => ({ ...rate, value: metadata[rate.key] }));
-
-export const formatBitrate = (val: unknown): string => {
-  const n = Number(val || 0);
-  if (n <= 0) return "";
-  if (n >= 1000000) return (n / 1000000).toFixed(1) + " Mbps";
-  if (n >= 1000) return (n / 1000).toFixed(0) + " Kbps";
-  return n + " bps";
-};
+export {
+  formatBitrate,
+  parsePositiveSafeBytes,
+  qualityBitrates,
+  resolveVariantDimensions,
+  resolveYouTubeAudioFormatLabel,
+  resolveYouTubeDownloadTier,
+  resolveYouTubeHighResTier,
+  stripSilentOnlyNotice,
+} from "../../core/media/resultFormatters";

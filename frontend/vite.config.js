@@ -54,6 +54,31 @@ export default defineConfig(({ mode, isSsrBuild }) => {
               main: resolve(__dirname, 'index.html'),
               monitor: resolve(__dirname, 'monitor.html'),
             },
+            output: {
+              manualChunks(id) {
+                const normalized = id.replace(/\\/g, '/')
+                if (normalized.endsWith('/src/utils/youtube/helperValidation.js')) {
+                  return 'helperValidation'
+                }
+                if (
+                  normalized.endsWith('/src/utils/mediaContract.ts') ||
+                  normalized.endsWith('/src/utils/mediaSources.ts') ||
+                  normalized.endsWith('/src/utils/youtube/muxSelector.js') ||
+                  normalized.endsWith('/src/core/media/layoutAndFilename.ts') ||
+                  normalized.endsWith('/src/core/media/muxSpec.ts') ||
+                  normalized.endsWith('/src/core/media/variantSort.ts') ||
+                  normalized.endsWith('/src/core/media/variantDefaultUpgrade.ts') ||
+                  normalized.endsWith('/src/core/media/variantGrouping.ts') ||
+                  normalized.endsWith('/src/core/media/resultFormatters.ts') ||
+                  normalized.endsWith('/src/core/media/extensionRoutes.ts') ||
+                  normalized.endsWith('/src/core/media/webZipCapability.ts') ||
+                  normalized.endsWith('/src/core/media/transferEta.ts')
+                ) {
+                  return 'media-kernel'
+                }
+                return undefined
+              },
+            },
           },
         }),
   },

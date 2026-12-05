@@ -49,7 +49,6 @@ import {
   advancePreviewVideoRouteOnError,
   buildAllCheckedIdSet,
   buildMediaWorkWatchKey,
-  buildPreferredOptionKeyMap,
   buildSelectedChecklistEntries,
   deriveSidePanelCollections,
   filterDeferredResolvableEntries,
@@ -180,25 +179,24 @@ const checklistPool = computed<MediaItem[]>(() =>
   ),
 );
 
-const qualityOptionsByItemId = computed<Map<string, SidePanelQualityOption[]>>(() => {
-  const map = new Map<string, SidePanelQualityOption[]>();
-  const origin = apiOrigin.value;
-  const loc = effectiveLocale.value;
-  for (const item of props.media.items) {
-    map.set(
-      item.id,
-      buildSidePanelQualityOptions(props.media, item, origin, { locale: loc }),
-    );
-  }
-  return map;
+// Lazy per-item memoized quality-option cache keyed by (media, apiOrigin, locale).
+// Avoids O(N) synchronous planning across 100+ items on mount/media/locale change.
+const qualityOptionsCache = computed<Map<string, SidePanelQualityOption[]>>(() => {
+  void props.media;
+  void apiOrigin.value;
+  void effectiveLocale.value;
+  return new Map<string, SidePanelQualityOption[]>();
 });
 
 function buildQualityOptionsFor(item: MediaItem): SidePanelQualityOption[] {
-  const cached = qualityOptionsByItemId.value.get(item.id);
+  const cache = qualityOptionsCache.value;
+  const cached = cache.get(item.id);
   if (cached) return cached;
-  return buildSidePanelQualityOptions(props.media, item, apiOrigin.value, {
+  const built = buildSidePanelQualityOptions(props.media, item, apiOrigin.value, {
     locale: effectiveLocale.value,
   });
+  cache.set(item.id, built);
+  return built;
 }
 
 function selectPreferredFor(
@@ -232,11 +230,10 @@ function initSelectionForMedia() {
   activeCollectionIdx.value = initial.activeCollectionIdx;
   activeItemId.value = initial.activeItemId;
 
-  selectedOptionKeyByItem.value = buildPreferredOptionKeyMap({
-    items: props.media.items,
-    resolveOptions: buildQualityOptionsFor,
-    selectPreferred: (opts, item) => selectPreferredFor(opts, item),
-  });
+  // Lazy selection: keep explicit overrides empty on media init so only the
+  // active item computes quality options synchronously; batch downloads resolve
+  // per-item preferences on demand.
+  selectedOptionKeyByItem.value = {};
   resetChecklistToAllChecked();
 }
 
@@ -248,13 +245,10 @@ watch(
 
 watch(
   () => props.settings.qualityPreference,
-  (newPref) => {
-    selectedOptionKeyByItem.value = buildPreferredOptionKeyMap({
-      items: props.media.items,
-      resolveOptions: buildQualityOptionsFor,
-      selectPreferred: (opts, item) => selectPreferredFor(opts, item, newPref),
-      baseMap: selectedOptionKeyByItem.value,
-    });
+  () => {
+    // Clear manual per-item overrides in O(1); active item & batch builders
+    // lazily resolve against the updated global preference.
+    selectedOptionKeyByItem.value = {};
   },
 );
 
@@ -649,6 +643,9 @@ onUnmounted(() => {
 });
 
 const zipPreviewDecision = computed(() => {
+  if (layoutKind.value === "single") {
+    return { ok: true as const, reason: "" };
+  }
   const selected = selectedChecklistEntries.value;
   if (!selected.length) return { ok: true as const, reason: "" };
   const hasDeferredSelected = selected.some((e) => e.item.state === "deferred");

@@ -28,7 +28,6 @@ import {
 import {
   evaluateWebZipBatchCapability,
   filterWhitelistedExtensionRoutes,
-  formatMediaWarnings,
   formatWebZipBlockedMessage,
   inspectDirectFileExtensionTraits,
   isAudioOnlyVariant,
@@ -42,6 +41,7 @@ import {
   resolveWhitelistedExtensionSplitMuxSpec,
   shouldAutoUpgradeDefaultVariant,
 } from "../core/media";
+import { formatMediaWarnings } from "../core/media/resultFormatters";
 import {
   formatCodecLabel,
   variantLabel,

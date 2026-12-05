@@ -1,4 +1,8 @@
 import type { Variant } from "../types/media";
+import {
+  buildVideoVariantGroupKey,
+  resolveVariantHdrTag,
+} from "../core/media/variantGrouping";
 
 export function formatCodecLabel(rawCodec: unknown): string {
   if (typeof rawCodec !== "string") return "";
@@ -168,28 +172,21 @@ export function groupVariantsForDisplay(variants: Variant[]): Variant[][] {
         : GROUP_60FPS_RE.test(rawLabel)
           ? 60
           : 0;
-    const fpsBucket = fps >= 50 ? 60 : 30;
     const tierSubRank = GROUP_HIGH_BITRATE_PLUS_RE.test(rawLabel) ? 1 : 0;
-    const hasAudioBucket =
+    const hasAudio =
       !isDeferred && variant.delivery.kind === "mux"
         ? variant.delivery.resources.some((r) => r.role === "audio")
-          ? 1
-          : 0
-        : meta?.has_audio === false
-          ? 0
-          : 1;
-    const rawHdr = meta?.hdr_type ?? resMeta?.hdr_type;
-    const hdrTag = rawHdr && rawHdr !== "sdr" ? rawHdr : "";
+        : meta?.has_audio !== false;
+    const hdrTag = resolveVariantHdrTag(variant);
     const key =
       resBucket > 0
-        ? JSON.stringify([
-            "video",
-            resBucket,
-            fpsBucket,
+        ? buildVideoVariantGroupKey({
+            resolutionBucket: resBucket,
+            fps,
             tierSubRank,
-            hasAudioBucket,
+            hasAudio,
             hdrTag,
-          ])
+          })
         : JSON.stringify(["variant", variant.id]);
     const group = groups.get(key);
     if (group) group.push(variant);

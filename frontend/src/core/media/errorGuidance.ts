@@ -328,68 +328,8 @@ export function resolveErrorGuidance(input: ErrorGuidanceInput): ErrorGuidance {
   }
 }
 
-export interface FormattedMediaWarning {
-  code: string;
-  title: string;
-  message: string;
-  severity: "warning" | "info";
-  itemId?: string;
-}
-
-export function formatMediaWarning(
-  warning: { code?: string; message?: string; item_id?: string },
-  locale = "zh-CN",
-): FormattedMediaWarning | null {
-  const code = String(warning?.code || "").trim();
-  const rawMessage = String(warning?.message || "")
-    .replace(/[\x00-\x1f\x7f]+/g, " ")
-    .trim();
-  if (!code || !rawMessage) return null;
-  const isEn = locale === "en";
-  const upperCode = code.toUpperCase();
-  const itemId =
-    typeof warning.item_id === "string" && warning.item_id.trim()
-      ? warning.item_id.trim()
-      : undefined;
-
-  if (upperCode === "DRM_MAYBE_PROTECTED") {
-    return {
-      code,
-      title: isEn ? "Possible DRM Protection" : "可能受 DRM 加密保护",
-      message: isEn
-        ? "Some media streams may be DRM-protected and might not play properly after download. DokiTool does not bypass DRM."
-        : rawMessage,
-      severity: "warning",
-      ...(itemId ? { itemId } : {}),
-    };
-  }
-  if (upperCode === "PARTIAL_RESULT") {
-    return {
-      code,
-      title: isEn ? "Partial Result" : "部分条目受限",
-      message: rawMessage,
-      severity: "info",
-      ...(itemId ? { itemId } : {}),
-    };
-  }
-  return {
-    code,
-    title: isEn ? "Parse Notice" : "解析提示",
-    message: rawMessage,
-    severity: "warning",
-    ...(itemId ? { itemId } : {}),
-  };
-}
-
-export function formatMediaWarnings(
-  warnings: readonly { code?: string; message?: string; item_id?: string }[] | null | undefined,
-  locale = "zh-CN",
-): FormattedMediaWarning[] {
-  if (!Array.isArray(warnings) || !warnings.length) return [];
-  const out: FormattedMediaWarning[] = [];
-  for (const w of warnings) {
-    const formatted = formatMediaWarning(w, locale);
-    if (formatted) out.push(formatted);
-  }
-  return out;
-}
+export {
+  type FormattedMediaWarning,
+  formatMediaWarning,
+  formatMediaWarnings,
+} from "./resultFormatters";

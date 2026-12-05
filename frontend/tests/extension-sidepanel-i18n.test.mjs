@@ -860,12 +860,8 @@ test("SidePanelApp rapid header locale toggles coalesce safely without flicker, 
   }
 });
 
-test("SidePanel i18n architectural guard: i18n.ts is host-pure and zero new permissions added to extension manifest template", async () => {
+test("SidePanel i18n architectural guard: i18n.ts is host-pure and only imports pure sharedErrorI18n SSOT", async () => {
   const ts = (await import("typescript")).default;
-  const i18nSrc = readFileSync(
-    join(FRONTEND_DIR, "src/extension/i18n.ts"),
-    "utf8",
-  );
   const forbiddenIds = new Set([
     "chrome",
     "window",
@@ -874,25 +870,42 @@ test("SidePanel i18n architectural guard: i18n.ts is host-pure and zero new perm
     "sessionStorage",
     "navigator",
   ]);
-  const scanner = ts.createScanner(
-    ts.ScriptTarget.Latest,
-    true,
-    ts.LanguageVariant.Standard,
-    i18nSrc,
-  );
-  let token = scanner.scan();
-  while (token !== ts.SyntaxKind.EndOfFileToken) {
-    if (token === ts.SyntaxKind.ImportKeyword) {
-      assert.fail("extension/i18n.ts must have zero external module imports");
+  const allowedI18nImports = new Set(["../core/media/sharedErrorI18n"]);
+
+  function scanHostPurity(relPath, allowedSpecifiers) {
+    const src = readFileSync(join(FRONTEND_DIR, relPath), "utf8");
+    const sf = ts.createSourceFile(relPath, src, ts.ScriptTarget.Latest, true);
+    for (const stmt of sf.statements) {
+      if (ts.isImportDeclaration(stmt)) {
+        const spec = ts.isStringLiteral(stmt.moduleSpecifier)
+          ? stmt.moduleSpecifier.text
+          : "";
+        assert.ok(
+          allowedSpecifiers.has(spec),
+          `${relPath} has disallowed module import "${spec}"`,
+        );
+      }
     }
-    if (token === ts.SyntaxKind.Identifier) {
-      const name = scanner.getTokenText();
-      assert.equal(
-        forbiddenIds.has(name),
-        false,
-        `extension/i18n.ts must not reference host global "${name}"`,
-      );
+    const scanner = ts.createScanner(
+      ts.ScriptTarget.Latest,
+      true,
+      ts.LanguageVariant.Standard,
+      src,
+    );
+    let token = scanner.scan();
+    while (token !== ts.SyntaxKind.EndOfFileToken) {
+      if (token === ts.SyntaxKind.Identifier) {
+        const name = scanner.getTokenText();
+        assert.equal(
+          forbiddenIds.has(name),
+          false,
+          `${relPath} must not reference host global "${name}"`,
+        );
+      }
+      token = scanner.scan();
     }
-    token = scanner.scan();
   }
+
+  scanHostPurity("src/extension/i18n.ts", allowedI18nImports);
+  scanHostPurity("src/core/media/sharedErrorI18n.ts", new Set());
 });

@@ -12,6 +12,10 @@ import {
   isPlaceholderPartTitle, nonAlbumGroupsOf, resolveVariantResolution, sortVariantsCanonical,
 } from "../core/media";
 import { formatCodecLabel } from "../utils/mediaSources";
+import {
+  buildVideoVariantGroupKey,
+  resolveVariantHdrTag,
+} from "../core/media/variantGrouping";
 import { buildSafeDownloadPath } from "./filenameSanitizer";
 import {
   localizeExtensionError,
@@ -396,14 +400,14 @@ export function groupSidePanelQualityOptions<TOption extends ResultQualityOption
       !opt.isAudioOnly &&
       resBucket > 0;
     const groupKey = canCollapse
-      ? JSON.stringify([
-          "video",
-          resBucket,
-          desc.fps >= 50 ? 60 : 30,
-          desc.tierSubRank,
-          desc.effectiveHasAudio ? 1 : 0,
-          desc.isOriginalProvenance ? 1 : 0,
-        ])
+      ? buildVideoVariantGroupKey({
+          resolutionBucket: resBucket,
+          fps: desc.fps,
+          tierSubRank: desc.tierSubRank,
+          hasAudio: desc.effectiveHasAudio,
+          hdrTag: resolveVariantHdrTag(opt.variant),
+          isOriginalProvenance: desc.isOriginalProvenance,
+        })
       : JSON.stringify(["singleton", opt.key]);
     const bucket = grouped.get(groupKey);
     if (bucket) {
