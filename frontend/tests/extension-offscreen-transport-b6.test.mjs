@@ -939,9 +939,18 @@ test("B6 runBoundedRangeWorkerPool: MEDIA_URL_EXPIRED takes strict precedence ov
 
 function createTrackedWebLocks() {
   const heldLocks = new Set();
+  let locksAcquired = 0;
   return {
     heldLocks,
-    async request(name, cb) {
+    get locksAcquired() {
+      return locksAcquired;
+    },
+    async request(name, optionsOrCb, maybeCb) {
+      const cb = typeof optionsOrCb === "function" ? optionsOrCb : maybeCb;
+      if (typeof cb !== "function") {
+        throw new TypeError("WebLocks mock requires a callback function");
+      }
+      locksAcquired += 1;
       heldLocks.add(name);
       try {
         return await cb({ name });
@@ -1120,6 +1129,7 @@ test("B6 R3 L1: executeBatchZip & executeSegmentsList never deadlock on abort ac
     );
     assert.equal(opfs.files.size, 0, `[batchZip/${scenario}] OPFS temp file leaked!`);
     assert.equal(opener.activeOpfsNames.size, 0, `[batchZip/${scenario}] activeOpfsNames leaked!`);
+    assert.ok(webLocks.locksAcquired > 0, `[batchZip/${scenario}] expected WebLock to be acquired!`);
     assert.equal(webLocks.heldLocks.size, 0, `[batchZip/${scenario}] WebLock leaked!`);
     if (scenario === "direct_barrier_abort") {
       assert.equal(headDone, true);
@@ -1148,6 +1158,7 @@ test("B6 R3 L1: executeBatchZip & executeSegmentsList never deadlock on abort ac
               url: "https://v.douyinvod.com/r3/seg1-big.ts",
               length: 10 * 1024 * 1024, // >= 8 MiB direct_barrier -> parks Producer #2 on windowWaiters!
             },
+            { url: "https://v.douyinvod.com/r3/seg2.ts" }, // >= 3 segments ensures concurrent pipeline (segments.length > 2)
           ]
         : scenario === "window_full_abort"
           ? [
@@ -1157,8 +1168,10 @@ test("B6 R3 L1: executeBatchZip & executeSegmentsList never deadlock on abort ac
               })),
             ]
           : [
+              // >= 3 segments ensures concurrent pipeline so Consumer writes seg0 and parks on consumerWaiters for seg1
               { url: "https://v.douyinvod.com/r3/seg0.ts" },
               { url: "https://v.douyinvod.com/r3/seg1.ts" },
+              { url: "https://v.douyinvod.com/r3/seg2.ts" },
             ];
 
     const fetchFn = async (rawUrl, init) => {
@@ -1253,6 +1266,7 @@ test("B6 R3 L1: executeBatchZip & executeSegmentsList never deadlock on abort ac
     );
     assert.equal(opfs.files.size, 0, `[segments/${scenario}] OPFS temp file leaked!`);
     assert.equal(opener.activeOpfsNames.size, 0, `[segments/${scenario}] activeOpfsNames leaked!`);
+    assert.ok(webLocks.locksAcquired > 0, `[segments/${scenario}] expected WebLock to be acquired!`);
     assert.equal(webLocks.heldLocks.size, 0, `[segments/${scenario}] WebLock leaked!`);
   };
 
