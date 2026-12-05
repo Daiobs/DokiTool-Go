@@ -42,6 +42,18 @@ const (
 	defaultValidatorHostLookupLimit       = 1500 * time.Millisecond
 	bilibiliValidatorHostLookupLimit      = 1000 * time.Millisecond
 	defaultValidatorBackupHostLookupLimit = 450 * time.Millisecond
+	// defaultValidatorBackupPostPrimaryGrace bounds how long surplus backup-only
+	// mirrors may continue stalling the response once all primary hosts have
+	// finished AND every source group with pending backups has already achieved
+	// at least dual-host public-IP redundancy (min(2, distinct hosts in group)).
+	// Groups that still have only a single verified host (e.g. primary OK at 15ms
+	// + sole backup at 250ms, or a failed primary recovering via backup) retain
+	// their full defaultValidatorBackupHostLookupLimit (450ms) window so valid
+	// failover mirrors are never dropped prematurely. Unfinished surplus backups
+	// still fail closed (dropped from the response), but are tracked separately
+	// from true per-host DNS timeouts so /api/stats dns_host_timeouts stays a
+	// pure signal of real DNS timeout failures.
+	defaultValidatorBackupPostPrimaryGrace = 180 * time.Millisecond
 	// validatorPostReceiptBudget strictly exceeds defaultValidatorHostLookupLimit
 	// so a single slow Douyin mirror times out cleanly under its per-host limit
 	// without aborting fast mirrors or 4K candidates on a late receipt, while
@@ -56,7 +68,7 @@ const (
 	ResolveOriginalTotalBudget = clientTimeout + validatorPostReceiptBudget
 	ResolveWorkTotalBudget     = WorkTimeout + validatorPostReceiptBudget
 	ResolveBilibiliTotalBudget = BilibiliTimeout + bilibiliValidatorPostReceiptBudget
-	maxValidatorDNSConcurrency = 8
+	maxValidatorDNSConcurrency = 12
 )
 
 var errUnavailable = errors.New("Shanghai original address unavailable")
@@ -166,6 +178,7 @@ type responseValidator struct {
 	hostLookupLimit                time.Duration
 	bilibiliHostLookupLimit        time.Duration
 	backupHostLookupLimit          time.Duration
+	backupPostPrimaryGrace         time.Duration
 	postReceiptBudgetLimit         time.Duration
 	bilibiliPostReceiptBudgetLimit time.Duration
 }
@@ -205,6 +218,13 @@ func (c *responseValidator) backupPerHostLookupLimit(primaryLimit time.Duration)
 		return primaryLimit
 	}
 	return limit
+}
+
+func (c *responseValidator) backupPostPrimaryGraceLimit() time.Duration {
+	if c != nil && c.backupPostPrimaryGrace > 0 {
+		return c.backupPostPrimaryGrace
+	}
+	return defaultValidatorBackupPostPrimaryGrace
 }
 
 func (c *responseValidator) postReceiptBudget() time.Duration {
@@ -632,13 +652,14 @@ func (c *Client) PlatformStatsSnapshot() PlatformBreakdown {
 }
 
 type dnsCheckTelemetry struct {
-	cacheHits        uint64
-	cacheMisses      uint64
-	lookupDur        time.Duration
-	timedOut         bool
-	timedOutHosts    map[string]bool
-	hostErrors       uint64
-	nonPublicRejects uint64
+	cacheHits         uint64
+	cacheMisses       uint64
+	lookupDur         time.Duration
+	timedOut          bool
+	timedOutHosts     map[string]bool
+	graceTrimmedHosts map[string]bool
+	hostErrors        uint64
+	nonPublicRejects  uint64
 }
 
 func (c *responseValidator) validateResponse(ctx context.Context, videoID string, payload []byte) ([]unified.Object, error) {
@@ -827,13 +848,24 @@ func (c *responseValidator) validateWorkResponseWithTelemetry(ctx context.Contex
 		}
 	}
 
-	// Phase 2: Bounded concurrent DNS check with primary-vs-backup per-host timeout isolation
-	// and strict 30s public-IP cache (secondary-only backup mirrors drop fast without stalling).
+	// Phase 2: Bounded concurrent DNS check with primary-vs-backup per-host timeout isolation,
+	// per-rendition dual-host redundancy protection, and strict 30s public-IP cache.
 	var dnsOK map[string]bool
 	var dnsMeta dnsCheckTelemetry
 	if len(hosts) > 0 {
+		var redundancyGroups [][]string
+		for _, grp := range prepRenditions {
+			if len(grp.urls) == 0 {
+				continue
+			}
+			gh := make([]string, 0, len(grp.urls))
+			for _, item := range grp.urls {
+				gh = append(gh, item.host)
+			}
+			redundancyGroups = append(redundancyGroups, gh)
+		}
 		var err error
-		dnsOK, dnsMeta, err = c.checkPublicHostsWithHostLimitsAndTelemetry(ctx, hosts, hostLimits, primaryLimit)
+		dnsOK, dnsMeta, err = c.checkPublicHostsWithPlanAndTelemetry(ctx, hosts, hostLimits, primaryLimit, redundancyGroups)
 		if err != nil {
 			reason := fallbackReasonValidationFailed
 			if dnsMeta.timedOut || errors.Is(err, context.DeadlineExceeded) {
@@ -1033,21 +1065,37 @@ func (c *responseValidator) validateBilibiliResponseWithTelemetry(ctx context.Co
 			hostLimits[h] = backupLimit
 		}
 	}
+	var redundancyGroups [][]string
 	if durlSyntacticallyOK {
 		for _, piece := range prepDURL {
+			gh := make([]string, 0, len(piece))
 			for idx, u := range piece {
 				addHost(u.host, idx == 0)
+				gh = append(gh, u.host)
+			}
+			if len(gh) > 0 {
+				redundancyGroups = append(redundancyGroups, gh)
 			}
 		}
 	}
 	for _, tr := range prepVideo {
+		gh := make([]string, 0, len(tr.urls))
 		for idx, u := range tr.urls {
 			addHost(u.host, idx == 0)
+			gh = append(gh, u.host)
+		}
+		if len(gh) > 0 {
+			redundancyGroups = append(redundancyGroups, gh)
 		}
 	}
 	for _, tr := range prepAudio {
+		gh := make([]string, 0, len(tr.urls))
 		for idx, u := range tr.urls {
 			addHost(u.host, idx == 0)
+			gh = append(gh, u.host)
+		}
+		if len(gh) > 0 {
+			redundancyGroups = append(redundancyGroups, gh)
 		}
 	}
 	if len(hosts) == 0 {
@@ -1055,8 +1103,8 @@ func (c *responseValidator) validateBilibiliResponseWithTelemetry(ctx context.Co
 	}
 
 	// Phase 2: Bounded concurrent DNS check with Bilibili primary-vs-backup per-host timeout
-	// isolation and strict 30s public-IP cache.
-	dnsOK, dnsMeta, err := c.checkPublicHostsWithHostLimitsAndTelemetry(ctx, hosts, hostLimits, primaryLimit)
+	// isolation, per-piece/per-track dual-host redundancy protection, and strict 30s public-IP cache.
+	dnsOK, dnsMeta, err := c.checkPublicHostsWithPlanAndTelemetry(ctx, hosts, hostLimits, primaryLimit, redundancyGroups)
 	if err != nil {
 		reason := fallbackReasonValidationFailed
 		if dnsMeta.timedOut || errors.Is(err, context.DeadlineExceeded) {
@@ -1190,6 +1238,22 @@ func (c *responseValidator) checkPublicHostsWithLimitAndTelemetry(ctx context.Co
 }
 
 func (c *responseValidator) checkPublicHostsWithHostLimitsAndTelemetry(ctx context.Context, hosts []string, hostLimits map[string]time.Duration, defaultHostLimit time.Duration) (map[string]bool, dnsCheckTelemetry, error) {
+	return c.checkPublicHostsWithPlanAndTelemetry(ctx, hosts, hostLimits, defaultHostLimit, nil)
+}
+
+type dnsRedundancyGroup struct {
+	target         int
+	verified       int
+	pendingBackups int
+}
+
+func (c *responseValidator) checkPublicHostsWithPlanAndTelemetry(
+	ctx context.Context,
+	hosts []string,
+	hostLimits map[string]time.Duration,
+	defaultHostLimit time.Duration,
+	redundancyGroups [][]string,
+) (map[string]bool, dnsCheckTelemetry, error) {
 	var meta dnsCheckTelemetry
 	if err := ctx.Err(); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -1213,21 +1277,38 @@ func (c *responseValidator) checkPublicHostsWithHostLimitsAndTelemetry(ctx conte
 	}
 
 	now := c.currentTime()
-	var misses []string
+	var primaryMisses []string
+	var backupMisses []string
+	backupMissSet := make(map[string]bool)
+	totalSucceeded := 0
+	isBackupHost := func(host string) bool {
+		if hostLimits == nil || defaultHostLimit <= 0 {
+			return false
+		}
+		custom := hostLimits[host]
+		return custom > 0 && custom < defaultHostLimit
+	}
 	for _, host := range unique {
 		if c.dnsCache != nil {
 			if cachedIPs, ok := c.dnsCache.get(host, now); ok {
 				if allPublicIPs(cachedIPs) {
 					result[host] = true
 					meta.cacheHits++
+					totalSucceeded++
 					continue
 				}
 				c.dnsCache.evict(host)
 			}
 		}
-		misses = append(misses, host)
+		if isBackupHost(host) {
+			backupMisses = append(backupMisses, host)
+			backupMissSet[host] = true
+		} else {
+			primaryMisses = append(primaryMisses, host)
+		}
 	}
-	if len(misses) == 0 {
+	totalMisses := len(primaryMisses) + len(backupMisses)
+	if totalMisses == 0 {
 		if err := ctx.Err(); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				meta.timedOut = true
@@ -1236,45 +1317,240 @@ func (c *responseValidator) checkPublicHostsWithHostLimitsAndTelemetry(ctx conte
 		}
 		return result, meta, nil
 	}
-	meta.cacheMisses = uint64(len(misses))
+	meta.cacheMisses = uint64(totalMisses)
+
+	// Build per-group dual-host redundancy trackers. When callers do not supply
+	// explicit source groups, treat the entire unique host batch as one group.
+	rawGroups := redundancyGroups
+	if len(rawGroups) == 0 {
+		rawGroups = [][]string{unique}
+	}
+	groups := make([]dnsRedundancyGroup, 0, len(rawGroups))
+	hostToGroups := make(map[string][]int, len(unique))
+	for _, rawGroup := range rawGroups {
+		gSeen := make(map[string]bool, len(rawGroup))
+		var gHosts []string
+		for _, raw := range rawGroup {
+			key := normalizeDNSHost(raw)
+			if key == "" || !seen[key] || gSeen[key] {
+				continue
+			}
+			gSeen[key] = true
+			gHosts = append(gHosts, key)
+		}
+		if len(gHosts) == 0 {
+			continue
+		}
+		target := len(gHosts)
+		if target > 2 {
+			target = 2
+		}
+		g := dnsRedundancyGroup{target: target}
+		gIdx := len(groups)
+		for _, h := range gHosts {
+			if result[h] {
+				g.verified++
+			}
+			if backupMissSet[h] {
+				g.pendingBackups++
+			}
+			hostToGroups[h] = append(hostToGroups[h], gIdx)
+		}
+		groups = append(groups, g)
+	}
+
+	// Schedule primary hosts before backup-only mirrors so slow backup lookups
+	// can never starve primary slots, and bound surplus backup tail wait with a
+	// short grace window ONLY once all primary hosts have finished and every
+	// group with pending backups already has >= min(2, groupHosts) verified hosts.
+	misses := make([]string, 0, totalMisses)
+	misses = append(misses, primaryMisses...)
+	misses = append(misses, backupMisses...)
 
 	lookupFn := c.getLookup()
+	grace := c.backupPostPrimaryGraceLimit()
 
 	lookupStart := time.Now()
 	sem := make(chan struct{}, maxValidatorDNSConcurrency)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
+	primaryRemaining := len(primaryMisses)
+	finishedMiss := make(map[string]bool, totalMisses)
 	timedOutHosts := make(map[string]bool)
+	graceTrimmedHosts := make(map[string]bool)
 
-	for _, host := range misses {
+	var graceReadyOnce sync.Once
+	graceReady := make(chan struct{})
+	maybeTriggerGraceLocked := func() {
+		if primaryRemaining > 0 || totalSucceeded <= 0 {
+			return
+		}
+		hasPendingBackup := false
+		for _, g := range groups {
+			if g.pendingBackups > 0 {
+				hasPendingBackup = true
+				if g.verified < g.target {
+					return
+				}
+			}
+		}
+		if hasPendingBackup {
+			graceReadyOnce.Do(func() { close(graceReady) })
+		}
+	}
+	recordHostOutcomeLocked := func(host string, backup bool, ok bool) {
+		if finishedMiss[host] {
+			return
+		}
+		finishedMiss[host] = true
+		if !backup {
+			primaryRemaining--
+		} else {
+			for _, gIdx := range hostToGroups[host] {
+				if groups[gIdx].pendingBackups > 0 {
+					groups[gIdx].pendingBackups--
+				}
+			}
+		}
+		if ok {
+			totalSucceeded++
+			for _, gIdx := range hostToGroups[host] {
+				groups[gIdx].verified++
+			}
+		}
+		maybeTriggerGraceLocked()
+	}
+
+	// If cache hits already satisfy primary + dual-host redundancy across all
+	// groups with pending backups, graceReady closes immediately.
+	maybeTriggerGraceLocked()
+
+	backupCtx, cancelBackups := context.WithCancel(ctx)
+	defer cancelBackups()
+
+	var watcherWG sync.WaitGroup
+	watcherCtx, stopWatcher := context.WithCancel(ctx)
+	defer stopWatcher()
+
+	if len(backupMisses) > 0 && grace > 0 {
+		watcherWG.Add(1)
+		go func() {
+			defer watcherWG.Done()
+			select {
+			case <-graceReady:
+				timer := time.NewTimer(grace)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+					cancelBackups()
+				case <-watcherCtx.Done():
+				}
+			case <-watcherCtx.Done():
+			}
+		}()
+	}
+
+	finishCanceled := func() (map[string]bool, dnsCheckTelemetry, error) {
+		stopWatcher()
+		wg.Wait()
+		watcherWG.Wait()
+		meta.lookupDur = time.Since(lookupStart)
+		if len(graceTrimmedHosts) > 0 {
+			meta.graceTrimmedHosts = graceTrimmedHosts
+		}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || len(timedOutHosts) > 0 {
+			meta.timedOut = true
+			meta.timedOutHosts = timedOutHosts
+		}
+		return nil, meta, ctx.Err()
+	}
+
+	for idx, host := range misses {
+		isBackup := idx >= len(primaryMisses)
+		hostCtx := ctx
+		if isBackup {
+			hostCtx = backupCtx
+		}
+		// Check cancellation explicitly before select so Go's pseudo-random case
+		// selection cannot acquire sem and spawn goroutines after ctx or the
+		// post-redundancy backup grace window has already expired.
+		if ctx.Err() != nil {
+			return finishCanceled()
+		}
+		if isBackup && hostCtx.Err() != nil {
+			mu.Lock()
+			result[host] = false
+			graceTrimmedHosts[host] = true
+			recordHostOutcomeLocked(host, true, false)
+			mu.Unlock()
+			continue
+		}
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
-			wg.Wait()
-			meta.lookupDur = time.Since(lookupStart)
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) || len(timedOutHosts) > 0 {
-				meta.timedOut = true
-				meta.timedOutHosts = timedOutHosts
+			return finishCanceled()
+		case <-hostCtx.Done():
+			// Post-redundancy grace expired while waiting for a semaphore slot.
+			// Fail closed (drop the unverified surplus mirror) without polluting
+			// true per-host DNS timeout counters while outer ctx stays alive.
+			if ctx.Err() == nil {
+				mu.Lock()
+				result[host] = false
+				graceTrimmedHosts[host] = true
+				recordHostOutcomeLocked(host, true, false)
+				mu.Unlock()
+				continue
 			}
-			return nil, meta, ctx.Err()
+			return finishCanceled()
 		}
 		wg.Add(1)
-		go func(h string) {
+		go func(h string, backup bool, hCtx context.Context) {
 			defer wg.Done()
 			defer func() { <-sem }()
+
+			if ctx.Err() != nil {
+				mu.Lock()
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					timedOutHosts[h] = true
+				}
+				recordHostOutcomeLocked(h, backup, false)
+				mu.Unlock()
+				return
+			}
+			if backup && hCtx.Err() != nil {
+				mu.Lock()
+				result[h] = false
+				graceTrimmedHosts[h] = true
+				recordHostOutcomeLocked(h, true, false)
+				mu.Unlock()
+				return
+			}
 
 			limit := defaultHostLimit
 			if custom := hostLimits[h]; custom > 0 {
 				limit = custom
 			}
-			ips, err, hostTimedOut := c.lookupHostShared(ctx, lookupFn, h, limit)
+			ips, err, hostTimedOut := c.lookupHostShared(hCtx, lookupFn, h, limit)
 
 			if ctx.Err() != nil {
+				mu.Lock()
 				if hostTimedOut || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					mu.Lock()
 					timedOutHosts[h] = true
-					mu.Unlock()
 				}
+				recordHostOutcomeLocked(h, backup, false)
+				mu.Unlock()
+				return
+			}
+			if backup && hCtx.Err() != nil {
+				mu.Lock()
+				result[h] = false
+				if hostTimedOut {
+					timedOutHosts[h] = true
+				} else {
+					graceTrimmedHosts[h] = true
+				}
+				recordHostOutcomeLocked(h, true, false)
+				mu.Unlock()
 				return
 			}
 			if err != nil || len(ips) == 0 {
@@ -1287,6 +1563,7 @@ func (c *responseValidator) checkPublicHostsWithHostLimitsAndTelemetry(ctx conte
 				} else {
 					meta.hostErrors++
 				}
+				recordHostOutcomeLocked(h, backup, false)
 				mu.Unlock()
 				return
 			}
@@ -1294,16 +1571,23 @@ func (c *responseValidator) checkPublicHostsWithHostLimitsAndTelemetry(ctx conte
 				mu.Lock()
 				result[h] = false
 				meta.nonPublicRejects++
+				recordHostOutcomeLocked(h, backup, false)
 				mu.Unlock()
 				return
 			}
 			mu.Lock()
 			result[h] = true
+			recordHostOutcomeLocked(h, backup, true)
 			mu.Unlock()
-		}(host)
+		}(host, isBackup, hostCtx)
 	}
 	wg.Wait()
+	stopWatcher()
+	watcherWG.Wait()
 	meta.lookupDur = time.Since(lookupStart)
+	if len(graceTrimmedHosts) > 0 {
+		meta.graceTrimmedHosts = graceTrimmedHosts
+	}
 	if len(timedOutHosts) > 0 {
 		meta.timedOut = true
 		meta.timedOutHosts = timedOutHosts

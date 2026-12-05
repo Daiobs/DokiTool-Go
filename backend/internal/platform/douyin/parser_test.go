@@ -337,6 +337,9 @@ func TestCollectionMixIDReturns400InvalidInputWithoutDetailFetch(t *testing.T) {
 		"https://www.douyin.com/mix/detail/7380000000000000001",
 		"https://m.douyin.com/share/mix/detail/7380000000000000001",
 		"https://www.douyin.com/discover?mix_id=7380000000000000001",
+		"https://www.douyin.com/video/7400000000000000001?mix_id=123",
+		"https://www.douyin.com/video/7400000000000000001?modal_id=0&mix_id=123",
+		"https://www.douyin.com/collection/999?modal_id=not-numeric",
 		"https://www.douyin.com/video/mix_12345",
 	} {
 		payload, err := parser.Parse(context.Background(), raw, 1793361600)
@@ -348,6 +351,34 @@ func TestCollectionMixIDReturns400InvalidInputWithoutDetailFetch(t *testing.T) {
 		}
 		if msg := unified.Str(unified.Map(payload["error"])["message"]); !strings.Contains(msg, "mix_id") {
 			t.Fatalf("Parse(%q) message = %q, want mix_id hint", raw, msg)
+		}
+	}
+}
+
+func TestCollectionMixURLWithQuerySelectorParityWithURLPolicy(t *testing.T) {
+	const id = "7400000000000000001"
+	for _, raw := range []string{
+		"https://www.douyin.com/collection/999?modal_id=" + id,
+		"https://www.douyin.com/video/" + id + "?modal_id=" + id + "&mix_id=123",
+		"https://www.douyin.com/user/self?modal_id=" + id + "&mix_id=9999999999999999999",
+	} {
+		var seenURL string
+		parser := New(executorFunc(func(ctx context.Context, request fetch.Request) (fetch.Response, error) {
+			seenURL = request.URL
+			return fetch.Response{
+				StatusCode: 200,
+				Body:       []byte(`{"status_code":0,"aweme_detail":{"aweme_id":"` + id + `","desc":"modal-video","video":{"play_addr":{"url_list":["https://v26-web.douyinvod.com/test/video.mp4"]}}}}`),
+			}, nil
+		}), nil)
+		payload, err := parser.Parse(context.Background(), raw, 1793361600)
+		if err != nil {
+			t.Fatalf("Parse(%q) Go err: %v", raw, err)
+		}
+		if got := unified.Str(payload["code"]); got != "OK" {
+			t.Fatalf("Parse(%q) code = %q, want OK (payload=%+v)", raw, got, payload)
+		}
+		if !strings.Contains(seenURL, "aweme_id="+id) {
+			t.Fatalf("Parse(%q) detail URL = %q, want aweme_id=%s", raw, seenURL, id)
 		}
 	}
 }
