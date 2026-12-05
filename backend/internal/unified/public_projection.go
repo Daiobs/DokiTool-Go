@@ -32,11 +32,12 @@ func projectPublicSources(data Object) {
 }
 
 func projectPublicDelivery(delivery Object) {
-	for _, sources := range DeliverySources(delivery) {
+	ForEachDeliverySources(delivery, func(sources Array) bool {
 		for _, value := range sources {
 			projectPublicSource(Map(value))
 		}
-	}
+		return true
+	})
 }
 
 func projectPublicSource(source Object) {

@@ -39,24 +39,25 @@ type attributedAdapter interface {
 type PublicMedia func(context.Context, string, unified.Object, int64) (unified.Object, error)
 
 type Handler struct {
-	catalog              *catalog.Catalog
-	adapters             map[string]Adapter
-	genericAdapter       Adapter
-	now                  func() time.Time
-	publicMedia          PublicMedia
-	publicMediaPlatforms map[string]bool
-	youtubeHelper        YouTubeHelper
-	tiktokFinalizer      TikTokFinalizer
-	finalizeReadTimeout  time.Duration
-	cache                *parseCache
-	cb                   *circuitBreakerManager
-	reloadMu             sync.Mutex
-	policy               atomic.Pointer[RuntimePolicySnapshot]
-	observersMu          sync.RWMutex
-	observers            []RuntimeConfigObserver
-	stats                *Stats
-	patrolPath           atomic.Pointer[string]
-	panicLogf            func(string, ...any)
+	catalog                  *catalog.Catalog
+	adapters                 map[string]Adapter
+	genericAdapter           Adapter
+	now                      func() time.Time
+	publicMedia              PublicMedia
+	publicMediaPlatforms     map[string]bool
+	youtubeHelper            YouTubeHelper
+	tiktokFinalizer          TikTokFinalizer
+	finalizeReadTimeout      time.Duration
+	cache                    *parseCache
+	cb                       *circuitBreakerManager
+	reloadMu                 sync.Mutex
+	policy                   atomic.Pointer[RuntimePolicySnapshot]
+	observersMu              sync.RWMutex
+	observers                []RuntimeConfigObserver
+	stats                    *Stats
+	patrolPath               atomic.Pointer[string]
+	strictContractValidation atomic.Bool
+	panicLogf                func(string, ...any)
 }
 
 func New(c *catalog.Catalog, adapters map[string]Adapter, now func() time.Time, media PublicMedia) (*Handler, error) {
@@ -170,6 +171,54 @@ func (h *Handler) notifyRuntimeConfigObservers(cfg RuntimeConfig) {
 	for _, obs := range list {
 		obs.OnRuntimeConfig(cfg)
 	}
+}
+
+// EnvStrictContractValidation toggles strict multi-pass contract validation
+// (validating after adapter.Parse, after publicMedia, and after PublicView).
+// When unset or false, executeParse validates error envelopes immediately and
+// runs an O(1) top-level header check before PublicView plus a single
+// authoritative ValidateEnvelopeAt at the HTTP exit boundary.
+const EnvStrictContractValidation = "DOKITOOL_STRICT_CONTRACT_VALIDATION"
+
+// LoadStrictContractValidation parses DOKITOOL_STRICT_CONTRACT_VALIDATION.
+// Empty/unset defaults to false (single-pass exit validation).
+func LoadStrictContractValidation(getenv func(string) string) (bool, error) {
+	if getenv == nil {
+		return false, nil
+	}
+	raw := strings.TrimSpace(getenv(EnvStrictContractValidation))
+	if raw == "" {
+		return false, nil
+	}
+	switch strings.ToLower(raw) {
+	case "on":
+		return true, nil
+	case "off":
+		return false, nil
+	}
+	enabled, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("%s must be a boolean (true/false/1/0/on/off)", EnvStrictContractValidation)
+	}
+	return enabled, nil
+}
+
+// SetStrictContractValidation enables or disables multi-pass intermediate
+// contract validation in executeParse (exit validation is always enforced).
+func (h *Handler) SetStrictContractValidation(strict bool) {
+	if h == nil {
+		return
+	}
+	h.strictContractValidation.Store(strict)
+}
+
+// StrictContractValidation reports whether multi-pass intermediate contract
+// validation is enabled.
+func (h *Handler) StrictContractValidation() bool {
+	if h == nil {
+		return false
+	}
+	return h.strictContractValidation.Load()
 }
 
 // SetGenericAdapter registers the optional Tier-2 named-extractor yt-dlp fallback
@@ -1017,10 +1066,15 @@ func (h *Handler) executeParse(
 	if err != nil {
 		return errorResult(502, "上游返回不完整或不符合媒体合同的数据", attributedPlatform)
 	}
-	if err := unified.ValidateEnvelopeAt(payload, now); err != nil {
+	strict := h.strictContractValidation.Load()
+	status := Status(payload)
+	if strict || status != 200 {
+		if err := unified.ValidateEnvelopeAt(payload, now); err != nil {
+			return errorResult(502, "解析接口合同校验失败", attributedPlatform)
+		}
+	} else if err := unified.ValidateOKEnvelopeHeader(payload); err != nil {
 		return errorResult(502, "解析接口合同校验失败", attributedPlatform)
 	}
-	status := Status(payload)
 	if status != 200 {
 		res, ok := encodeResponse(status, payload)
 		if platform == PlatformGeneric {
@@ -1056,11 +1110,16 @@ func (h *Handler) executeParse(
 			if err != nil {
 				return errorResult(503, "媒体服务尚未配置，请联系站点维护者", actualPlatform)
 			}
-			if err := unified.ValidateEnvelopeAt(payload, now); err != nil {
+			pmStatus := Status(payload)
+			if strict || pmStatus != 200 {
+				if err := unified.ValidateEnvelopeAt(payload, now); err != nil {
+					return errorResult(502, "解析接口合同校验失败", actualPlatform)
+				}
+			} else if err := unified.ValidateOKEnvelopeHeader(payload); err != nil {
 				return errorResult(502, "解析接口合同校验失败", actualPlatform)
 			}
-			if status := Status(payload); status != 200 {
-				res, ok := encodeResponse(status, payload)
+			if pmStatus != 200 {
+				res, ok := encodeResponse(pmStatus, payload)
 				if platform == PlatformGeneric {
 					res.platform = actualPlatform
 				}

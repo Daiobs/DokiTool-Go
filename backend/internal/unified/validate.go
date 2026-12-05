@@ -3,21 +3,70 @@ package unified
 import (
 	"fmt"
 	"net/url"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
 )
 
-var leftoverEscape = regexp.MustCompile(`(?i)%[0-9a-f]{2}`)
+func isASCIIHex(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+// hasPercentHexEscape matches `(?i)%[0-9a-f]{2}` without regexp overhead.
+func hasPercentHexEscape(s string) bool {
+	for i := 0; i+2 < len(s); i++ {
+		if s[i] == '%' && isASCIIHex(s[i+1]) && isASCIIHex(s[i+2]) {
+			return true
+		}
+	}
+	return false
+}
 
 func unsafeURLByte(text string) bool {
-	for _, c := range text {
+	for i := 0; i < len(text); i++ {
+		c := text[i]
 		if c <= 0x20 || c == 0x7f || c == '\\' {
 			return true
 		}
 	}
 	return false
+}
+
+// ValidateOKEnvelopeHeader performs a zero-allocation O(1) check of top-level
+// Success envelope fields (schema_version, code, data, optional request_id and
+// warnings, and no unexpected keys) before PublicView constructs the emitted
+// envelope. It pairs with a single authoritative exit ValidateEnvelopeAt call
+// on the emitted payload in non-strict single-pass mode.
+func ValidateOKEnvelopeHeader(payload Object) error {
+	if payload == nil {
+		return fmt.Errorf("missing payload")
+	}
+	if version, ok := payload["schema_version"].(string); !ok || version != SchemaVersion {
+		return fmt.Errorf("invalid schema_version")
+	}
+	if code, ok := payload["code"].(string); !ok || code != "OK" {
+		return fmt.Errorf("invalid code")
+	}
+	if Map(payload["data"]) == nil {
+		return fmt.Errorf("missing data object")
+	}
+	for key, value := range payload {
+		switch key {
+		case "schema_version", "code", "data":
+			// Verified above.
+		case "request_id":
+			if s, ok := value.(string); !ok || len(s) == 0 {
+				return fmt.Errorf("invalid request_id")
+			}
+		case "warnings":
+			if len(Slice(value)) == 0 {
+				return fmt.Errorf("invalid warnings")
+			}
+		default:
+			return fmt.Errorf("unexpected top-level field %q", key)
+		}
+	}
+	return nil
 }
 
 func ValidateSource(source Object, generatedAt *int64) error {
@@ -31,17 +80,22 @@ func ValidateSource(source Object, generatedAt *int64) error {
 			path = path[:end]
 		}
 		path = rawPercentDecode(path)
-		if !strings.HasPrefix(raw, "/api/") || unsafeURLByte(path) || leftoverEscape.MatchString(path) {
+		if !strings.HasPrefix(raw, "/api/") || unsafeURLByte(path) || hasPercentHexEscape(path) {
 			return fmt.Errorf("unsafe relay URL")
 		}
-		for _, component := range strings.Split(path, "/") {
+		rest := path
+		for {
+			component, next, hasMore := strings.Cut(rest, "/")
 			if component == "." || component == ".." {
 				return fmt.Errorf("unsafe relay URL path")
 			}
+			if !hasMore {
+				break
+			}
+			rest = next
 		}
 	} else {
-		parsed, ok := splitRawURL(raw)
-		if !ok || parsed.userInfo || MediaURL(raw) != raw {
+		if raw == "" || MediaURL(raw) != raw {
 			return fmt.Errorf("absolute direct URL required")
 		}
 	}
@@ -205,7 +259,8 @@ func ValidateDelivery(delivery Object, generatedAt *int64, leaf bool) error {
 	if leaf && (kind == "mux" || kind == "pair") {
 		return fmt.Errorf("nested composition is unsupported")
 	}
-	for _, sources := range DeliverySources(delivery) {
+	var sourceErr error
+	ForEachDeliverySources(delivery, func(sources Array) bool {
 		var seen map[string]bool
 		if len(sources) > 1 {
 			seen = make(map[string]bool, len(sources))
@@ -213,19 +268,26 @@ func ValidateDelivery(delivery Object, generatedAt *int64, leaf bool) error {
 		for _, value := range sources {
 			source := Map(value)
 			if err := ValidateSource(source, generatedAt); err != nil {
-				return err
+				sourceErr = err
+				return false
 			}
 			if len(sources) != 1 && !nonNullField(source, "id") {
-				return fmt.Errorf("multiple sources require IDs")
+				sourceErr = fmt.Errorf("multiple sources require IDs")
+				return false
 			}
 			if seen != nil && nonNullField(source, "id") {
 				id := Str(source["id"])
 				if seen[id] {
-					return fmt.Errorf("duplicate source ID")
+					sourceErr = fmt.Errorf("duplicate source ID")
+					return false
 				}
 				seen[id] = true
 			}
 		}
+		return true
+	})
+	if sourceErr != nil {
+		return sourceErr
 	}
 	if kind == "segments" {
 		chunks := make(Array, 0)
@@ -324,8 +386,9 @@ func ValidateEnvelopeAt(payload Object, fallbackNow int64) error {
 		now = generated.Unix()
 		generatedAt = &now
 	}
-	ids := map[string]bool{}
-	for _, value := range Slice(data["items"]) {
+	rawItems := Slice(data["items"])
+	ids := make(map[string]bool, len(rawItems))
+	for _, value := range rawItems {
 		item := Map(value)
 		id := Str(item["id"])
 		if ids[id] {
@@ -338,7 +401,7 @@ func ValidateEnvelopeAt(payload Object, fallbackNow int64) error {
 			}
 		}
 		variants := Slice(item["variants"])
-		variantIDs := map[string]bool{}
+		variantIDs := make(map[string]bool, len(variants))
 		for _, value := range variants {
 			variant := Map(value)
 			variantID := Str(variant["id"])
@@ -421,7 +484,7 @@ func ValidateEnvelopeAt(payload Object, fallbackNow int64) error {
 			if item["default_unavailable_reason"] != nil {
 				return fmt.Errorf("invalid null-default reason")
 			}
-			higher := Array{}
+			var higher Array
 			if selectedGeom.known {
 				for _, value := range variants {
 					variant := Map(value)
@@ -433,8 +496,11 @@ func ValidateEnvelopeAt(payload Object, fallbackNow int64) error {
 					}
 				}
 			}
-			if !Equal(normalizeHigher(higher), normalizeHigher(Slice(item["higher_quality_variants"]))) {
-				return fmt.Errorf("higher-quality projection mismatch")
+			declaredHigher := Slice(item["higher_quality_variants"])
+			if len(higher) > 0 || len(declaredHigher) > 0 {
+				if len(higher) != len(declaredHigher) || !Equal(normalizeHigher(higher), normalizeHigher(declaredHigher)) {
+					return fmt.Errorf("higher-quality projection mismatch")
+				}
 			}
 		} else {
 			defaultProj, expectedReason, expectedHigher := computeDefaultSelection(platform, item, now)
@@ -444,8 +510,11 @@ func ValidateEnvelopeAt(payload Object, fallbackNow int64) error {
 			if !Equal(expectedReason, item["default_unavailable_reason"]) {
 				return fmt.Errorf("invalid null-default reason")
 			}
-			if !Equal(normalizeHigher(expectedHigher), normalizeHigher(Slice(item["higher_quality_variants"]))) {
-				return fmt.Errorf("higher-quality projection mismatch")
+			declaredHigher := Slice(item["higher_quality_variants"])
+			if len(expectedHigher) > 0 || len(declaredHigher) > 0 {
+				if len(expectedHigher) != len(declaredHigher) || !Equal(normalizeHigher(expectedHigher), normalizeHigher(declaredHigher)) {
+					return fmt.Errorf("higher-quality projection mismatch")
+				}
 			}
 		}
 	}
@@ -455,24 +524,27 @@ func ValidateEnvelopeAt(payload Object, fallbackNow int64) error {
 	if nonNullField(data, "default_item_id") && !ids[Str(data["default_item_id"])] {
 		return fmt.Errorf("unknown default item")
 	}
-	groupIDs := map[string]bool{}
-	for _, value := range Slice(data["groups"]) {
-		group := Map(value)
-		id := Str(group["id"])
-		if groupIDs[id] {
-			return fmt.Errorf("duplicate group")
-		}
-		groupIDs[id] = true
-		members := map[string]bool{}
-		for _, value := range Slice(group["item_ids"]) {
-			member := Str(value)
-			if members[member] {
-				return fmt.Errorf("duplicate group member")
+	if rawGroups := Slice(data["groups"]); len(rawGroups) > 0 {
+		groupIDs := make(map[string]bool, len(rawGroups))
+		for _, value := range rawGroups {
+			group := Map(value)
+			id := Str(group["id"])
+			if groupIDs[id] {
+				return fmt.Errorf("duplicate group")
 			}
-			if !ids[member] {
-				return fmt.Errorf("unknown group item")
+			groupIDs[id] = true
+			rawMembers := Slice(group["item_ids"])
+			members := make(map[string]bool, len(rawMembers))
+			for _, value := range rawMembers {
+				member := Str(value)
+				if members[member] {
+					return fmt.Errorf("duplicate group member")
+				}
+				if !ids[member] {
+					return fmt.Errorf("unknown group item")
+				}
+				members[member] = true
 			}
-			members[member] = true
 		}
 	}
 	for _, value := range Slice(payload["warnings"]) {
@@ -481,40 +553,45 @@ func ValidateEnvelopeAt(payload Object, fallbackNow int64) error {
 			return fmt.Errorf("unknown warning item")
 		}
 	}
-	for _, source := range []Object{Map(data["cover"]), Map(Map(data["author"])["avatar"])} {
-		if source != nil {
-			if err := ValidateSource(source, generatedAt); err != nil {
-				return err
-			}
+	if cover := Map(data["cover"]); cover != nil {
+		if err := ValidateSource(cover, generatedAt); err != nil {
+			return err
 		}
 	}
-	attachmentIDs := map[string]bool{}
-	for _, value := range Slice(data["attachments"]) {
-		attachment := Map(value)
-		id := Str(attachment["id"])
-		if attachmentIDs[id] {
-			return fmt.Errorf("duplicate attachment")
-		}
-		attachmentIDs[id] = true
-		if rawTrackKind, exists := attachment["track_kind"]; exists {
-			if Str(attachment["role"]) != "subtitle" {
-				return fmt.Errorf("track_kind is only allowed on subtitle attachments")
-			}
-			trackKind, ok := rawTrackKind.(string)
-			if !ok || (trackKind != "manual" && trackKind != "auto") {
-				return fmt.Errorf("invalid attachment track_kind")
-			}
-		}
-		resource := Map(attachment["resource"])
-		if err := ValidateMetadata(Map(resource["metadata"]), Str(resource["role"])); err != nil {
+	if avatar := Map(Map(data["author"])["avatar"]); avatar != nil {
+		if err := ValidateSource(avatar, generatedAt); err != nil {
 			return err
 		}
-		if err := ValidateDelivery(Map(resource["delivery"]), generatedAt, true); err != nil {
-			return err
-		}
-		if cover := Map(attachment["cover"]); cover != nil {
-			if err := ValidateSource(cover, generatedAt); err != nil {
+	}
+	if rawAttachments := Slice(data["attachments"]); len(rawAttachments) > 0 {
+		attachmentIDs := make(map[string]bool, len(rawAttachments))
+		for _, value := range rawAttachments {
+			attachment := Map(value)
+			id := Str(attachment["id"])
+			if attachmentIDs[id] {
+				return fmt.Errorf("duplicate attachment")
+			}
+			attachmentIDs[id] = true
+			if rawTrackKind, exists := attachment["track_kind"]; exists {
+				if Str(attachment["role"]) != "subtitle" {
+					return fmt.Errorf("track_kind is only allowed on subtitle attachments")
+				}
+				trackKind, ok := rawTrackKind.(string)
+				if !ok || (trackKind != "manual" && trackKind != "auto") {
+					return fmt.Errorf("invalid attachment track_kind")
+				}
+			}
+			resource := Map(attachment["resource"])
+			if err := ValidateMetadata(Map(resource["metadata"]), Str(resource["role"])); err != nil {
 				return err
+			}
+			if err := ValidateDelivery(Map(resource["delivery"]), generatedAt, true); err != nil {
+				return err
+			}
+			if cover := Map(attachment["cover"]); cover != nil {
+				if err := ValidateSource(cover, generatedAt); err != nil {
+					return err
+				}
 			}
 		}
 	}
