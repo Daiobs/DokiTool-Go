@@ -184,7 +184,7 @@ for _ in range(rounds):
         _Handler.payload = payload
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             with tempfile.TemporaryDirectory() as raw_tmp:
