@@ -3334,7 +3334,8 @@ test("YouTube extension parse waterfall edge cases: no oEmbed negative-cache, co
     assert.equal(contextCalls, 2, "stale player_id triggered fresh context fetch");
     assert.equal(swDataCalls, 1, "cold context + warm visitorData must NOT re-fetch sw.js_data");
 
-    // 3) LOGIN_REQUIRED must clear Background cachedVisitorData so next parse fetches a fresh token!
+    // 3) LOGIN_REQUIRED must clear BOTH Background AND Offscreen visitorData caches so an
+    //    immediate retry while Offscreen is still alive genuinely fetches a fresh sw.js_data token!
     returnLoginRequired = true;
     const rLogin = await env.chrome.runtime.sendMessage({
       type: "PARSE_URL",
@@ -3345,15 +3346,17 @@ test("YouTube extension parse waterfall edge cases: no oEmbed negative-cache, co
 
     returnLoginRequired = false;
     holdOembed = true;
-    offscreenCtrl.dispose();
-    offscreenCtrl = null;
-    await env.chrome.offscreen.closeDocument();
+    // Deliberately keep Offscreen alive (no dispose) to verify memoryVisitorCache was cleared.
     const rAfterLogin = await env.chrome.runtime.sendMessage({
       type: "PARSE_URL",
       url: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
     });
     assert.equal(rAfterLogin.ok, true);
-    assert.equal(swDataCalls, 2, "LOGIN_REQUIRED must invalidate cached visitorData");
+    assert.equal(
+      swDataCalls,
+      2,
+      "LOGIN_REQUIRED must invalidate both Background and Offscreen visitorData caches",
+    );
     assert.equal(lastPlayerVisitorHeader, "CgtnVmlzaXRvckRhdGEy%3D");
 
     // 4) Disposing Offscreen must abort any still-in-flight non-blocking oEmbed request.

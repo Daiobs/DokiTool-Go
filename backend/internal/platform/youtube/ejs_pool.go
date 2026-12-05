@@ -224,9 +224,11 @@ func (w *ejsPoolWorker) destroy() {
 				_ = w.cmd.Wait()
 				close(waitDone)
 			}()
+			waitTimer := time.NewTimer(2 * time.Second)
+			defer waitTimer.Stop()
 			select {
 			case <-waitDone:
-			case <-time.After(2 * time.Second):
+			case <-waitTimer.C:
 			}
 		}
 	})
@@ -356,8 +358,10 @@ type ejsWorkerPool struct {
 	closed         bool
 	idle           []*ejsPoolWorker
 	active         map[*ejsPoolWorker]struct{}
+	spawning       int
 	reaperTimer    *time.Timer
 	reaperDeadline time.Time
+	reaperGen      uint64
 }
 
 func newEJSWorkerPool(denoPath string, maxIdle int) *ejsWorkerPool {
@@ -410,10 +414,14 @@ func (p *ejsWorkerPool) setMaxIdle(limit int) {
 
 func (p *ejsWorkerPool) trimExcessIdleLocked() []*ejsPoolWorker {
 	limit := p.effectiveMaxIdleLocked()
-	if len(p.idle) <= limit {
+	allowedIdle := limit - len(p.active) - p.spawning
+	if allowedIdle < 0 {
+		allowedIdle = 0
+	}
+	if len(p.idle) <= allowedIdle {
 		return nil
 	}
-	excess := len(p.idle) - limit
+	excess := len(p.idle) - allowedIdle
 	evicted := append([]*ejsPoolWorker(nil), p.idle[:excess]...)
 	p.idle = append(p.idle[:0], p.idle[excess:]...)
 	return evicted
@@ -502,12 +510,18 @@ func (p *ejsWorkerPool) checkout(key string) (worker *ejsPoolWorker, fromIdle bo
 			p.idle = append(p.idle[:pickIdx], p.idle[pickIdx+1:]...)
 			p.active[worker] = struct{}{}
 			fromIdle = true
-		} else if len(p.idle) >= p.effectiveMaxIdleLocked() {
-			// Reclaim the oldest mismatched idle worker before spawning a fresh one
-			// so rapid key churn never grows idle processes past maxIdle.
+		}
+	}
+	if worker == nil {
+		// Reserve a spawning slot and reclaim enough mismatched idle workers so
+		// total live + spawning workers never exceeds effectiveMaxIdleLocked()
+		// during player version rollovers or key churn.
+		limit := p.effectiveMaxIdleLocked()
+		for len(p.idle) > 0 && len(p.idle)+len(p.active)+p.spawning >= limit {
 			expired = append(expired, p.idle[0])
 			p.idle = append(p.idle[:0], p.idle[1:]...)
 		}
+		p.spawning++
 	}
 	p.scheduleBurstReaperLocked(now)
 	p.mu.Unlock()
@@ -520,9 +534,13 @@ func (p *ejsWorkerPool) checkout(key string) (worker *ejsPoolWorker, fromIdle bo
 	}
 	w, err := p.spawnWorker()
 	if err != nil {
+		p.mu.Lock()
+		p.spawning--
+		p.mu.Unlock()
 		return nil, false, err
 	}
 	p.mu.Lock()
+	p.spawning--
 	if p.closed {
 		p.mu.Unlock()
 		w.destroy()
@@ -597,6 +615,7 @@ func (p *ejsWorkerPool) scheduleBurstReaperLocked(now time.Time) {
 			p.reaperTimer.Stop()
 			p.reaperTimer = nil
 			p.reaperDeadline = time.Time{}
+			p.reaperGen++
 		}
 		return
 	}
@@ -613,17 +632,21 @@ func (p *ejsWorkerPool) scheduleBurstReaperLocked(now time.Time) {
 	if delay < time.Millisecond {
 		delay = time.Millisecond
 	}
+	p.reaperGen++
+	gen := p.reaperGen
 	p.reaperDeadline = wantDeadline
 	p.reaperTimer = time.AfterFunc(delay, func() {
 		var expired []*ejsPoolWorker
 		fireNow := time.Now()
 		p.mu.Lock()
+		if p.closed || p.reaperGen != gen {
+			p.mu.Unlock()
+			return
+		}
 		p.reaperTimer = nil
 		p.reaperDeadline = time.Time{}
-		if !p.closed {
-			expired = p.evictExpiredBurstLocked(fireNow)
-			p.scheduleBurstReaperLocked(fireNow)
-		}
+		expired = p.evictExpiredBurstLocked(fireNow)
+		p.scheduleBurstReaperLocked(fireNow)
 		p.mu.Unlock()
 		for _, w := range expired {
 			w.destroy()
@@ -694,6 +717,7 @@ func (p *ejsWorkerPool) close() {
 		p.reaperTimer.Stop()
 		p.reaperTimer = nil
 		p.reaperDeadline = time.Time{}
+		p.reaperGen++
 	}
 	toDestroy := make([]*ejsPoolWorker, 0, len(p.idle)+len(p.active))
 	toDestroy = append(toDestroy, p.idle...)

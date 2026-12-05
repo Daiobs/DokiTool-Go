@@ -407,6 +407,135 @@ func TestEJSPoolIsolationCloseAndErrorDrain(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("player_rollover_never_exceeds_max_concurrency", func(t *testing.T) {
+		sb, err := NewEJSSandbox(SandboxConfig{
+			DenoBinary:     denoBin,
+			EJSDir:         ejsDir,
+			MaxConcurrency: 4,
+			Mode:           EJSModePool,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sb.Close()
+
+		// Warm 3 idle workers pinned to player-v1 (fewer than maxIdle=4).
+		slowV1 := `_result.n = (x) => { const end = Date.now() + 60; while (Date.now() < end) {} return "v1_" + x; };`
+		var wg sync.WaitGroup
+		for i := 0; i < 3; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				_, _, err := sb.SolveWithKey(context.Background(), "rollover-v1", slowV1, []string{fmt.Sprintf("a%d", idx)}, nil)
+				if err != nil {
+					t.Errorf("v1 req %d failed: %v", idx, err)
+				}
+			}(i)
+		}
+		wg.Wait()
+		if idle := sb.workerPool.idleCount(); idle < 2 {
+			t.Fatalf("expected >=2 warm v1 idle workers before rollover, got %d", idle)
+		}
+
+		// Concurrent 4-way rollover to player-v2 must reclaim mismatched v1 idle workers
+		// before spawning so idle+active+spawning never exceeds MaxConcurrency (4).
+		slowV2 := `_result.n = (x) => { const end = Date.now() + 120; while (Date.now() < end) {} return "v2_" + x; };`
+		var peakLive atomic.Int32
+		stopSample := make(chan struct{})
+		sampleDone := make(chan struct{})
+		go func() {
+			defer close(sampleDone)
+			ticker := time.NewTicker(2 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopSample:
+					return
+				case <-ticker.C:
+					sb.workerPool.mu.Lock()
+					live := int32(len(sb.workerPool.idle) + len(sb.workerPool.active) + sb.workerPool.spawning)
+					sb.workerPool.mu.Unlock()
+					for {
+						cur := peakLive.Load()
+						if live <= cur || peakLive.CompareAndSwap(cur, live) {
+							break
+						}
+					}
+				}
+			}
+		}()
+
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				in := fmt.Sprintf("b%d", idx)
+				got, _, err := sb.SolveWithKey(context.Background(), "rollover-v2", slowV2, []string{in}, nil)
+				if err != nil || got[in] != "v2_"+in {
+					t.Errorf("v2 req %d failed: got=%v err=%v", idx, got, err)
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(stopSample)
+		<-sampleDone
+
+		if peak := peakLive.Load(); peak > 4 {
+			t.Fatalf("player rollover exceeded MaxConcurrency=4: peak idle+active+spawning=%d", peak)
+		}
+	})
+
+	t.Run("stale_reaper_timer_does_not_clobber_active_timer", func(t *testing.T) {
+		p := newEJSWorkerPool(denoBin, 4)
+		defer p.close()
+		p.burstIdleTTL = 15 * time.Millisecond
+
+		now := time.Now()
+		// Arm timer #1 for 15ms while holding p.mu long enough for timer #1 to fire
+		// and block on p.mu.Lock(), then supersede it with timer #2 at a later deadline.
+		p.mu.Lock()
+		p.idle = []*ejsPoolWorker{
+			{lastUsed: now},
+			{lastUsed: now},
+		}
+		p.scheduleBurstReaperLocked(now)
+		gen1 := p.reaperGen
+		time.Sleep(35 * time.Millisecond) // timer #1 fires and blocks waiting for p.mu
+
+		// Replace idle slice with fresher workers and force a brand new timer #2.
+		fresh := time.Now()
+		p.idle = []*ejsPoolWorker{
+			{lastUsed: fresh.Add(5 * time.Second)},
+			{lastUsed: fresh.Add(5 * time.Second)},
+		}
+		p.reaperTimer.Stop()
+		p.reaperTimer = nil
+		p.reaperDeadline = time.Time{}
+		p.scheduleBurstReaperLocked(fresh)
+		timer2 := p.reaperTimer
+		deadline2 := p.reaperDeadline
+		gen2 := p.reaperGen
+		p.mu.Unlock()
+
+		// Give the stale timer #1 callback time to acquire p.mu and run.
+		time.Sleep(30 * time.Millisecond)
+
+		p.mu.Lock()
+		gotTimer := p.reaperTimer
+		gotDeadline := p.reaperDeadline
+		gotGen := p.reaperGen
+		p.idle = nil // dummy nil-cmd workers, clear before close()
+		p.mu.Unlock()
+
+		if gen2 <= gen1 {
+			t.Fatalf("expected reaperGen to advance: gen1=%d gen2=%d", gen1, gen2)
+		}
+		if gotTimer != timer2 || !gotDeadline.Equal(deadline2) || gotGen != gen2 {
+			t.Fatalf("stale reaper callback clobbered active timer: gotTimerMatch=%v gotGen=%d wantGen=%d",
+				gotTimer == timer2, gotGen, gen2)
+		}
+	})
 }
 
 func BenchmarkEJSSolveOneshotVsPool(b *testing.B) {

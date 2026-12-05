@@ -979,6 +979,16 @@ export function createYouTubeOffscreenRuntime(options = {}) {
     if (
       parsed &&
       typeof parsed === "object" &&
+      parsed.playabilityStatus?.status === "LOGIN_REQUIRED"
+    ) {
+      // Invalidate Offscreen's 30-minute memoryVisitorCache as well so an
+      // immediate retry while Offscreen is still alive genuinely refreshes
+      // sw.js_data instead of re-pinning the flagged visitor token.
+      memoryVisitorCache = null;
+    }
+    if (
+      parsed &&
+      typeof parsed === "object" &&
       parsed.playabilityStatus?.status === "OK" &&
       (!parsed.videoDetails ||
         typeof parsed.videoDetails.title !== "string" ||
