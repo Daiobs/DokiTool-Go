@@ -177,6 +177,9 @@ export function createYouTubeOffscreenRuntime(options = {}) {
   let disposed = false;
   const activeCancelStates = new Set();
   const activeOpfsTempNames = new Set();
+  const OEMBED_PREFETCH_TTL_MS = 60 * 1000;
+  const MAX_PENDING_OEMBED_ENTRIES = 8;
+  const pendingOembedMap = new Map();
   let muxRnCounter = 0;
 
   function resolveFetch() {
@@ -601,7 +604,7 @@ export function createYouTubeOffscreenRuntime(options = {}) {
     return createMemoryFallbackTarget();
   }
 
-  function readCachedVisitorData() {
+  function readCachedVisitorEntry() {
     const current = now();
     if (
       memoryVisitorCache &&
@@ -609,10 +612,17 @@ export function createYouTubeOffscreenRuntime(options = {}) {
       current < memoryVisitorCache.expiresAt &&
       isValidVisitorDataToken(memoryVisitorCache.value)
     ) {
-      return memoryVisitorCache.value.trim();
+      return {
+        value: memoryVisitorCache.value.trim(),
+        expiresAt: memoryVisitorCache.expiresAt,
+      };
     }
     memoryVisitorCache = null;
-    return "";
+    return null;
+  }
+
+  function readCachedVisitorData() {
+    return readCachedVisitorEntry()?.value || "";
   }
 
   function writeCachedVisitorData(value) {
@@ -753,6 +763,117 @@ export function createYouTubeOffscreenRuntime(options = {}) {
     }
   }
 
+  function prunePendingOembed(reserveSlot = false) {
+    const current = now();
+    for (const [k, entry] of pendingOembedMap.entries()) {
+      if (current >= entry.expiresAt) {
+        if (!entry.settled) {
+          try {
+            entry.abortController?.abort();
+          } catch {}
+        }
+        pendingOembedMap.delete(k);
+      }
+    }
+    const maxSize = reserveSlot
+      ? Math.max(0, MAX_PENDING_OEMBED_ENTRIES - 1)
+      : MAX_PENDING_OEMBED_ENTRIES;
+    while (pendingOembedMap.size > maxSize) {
+      const oldestKey = pendingOembedMap.keys().next().value;
+      if (oldestKey === undefined) break;
+      const evicted = pendingOembedMap.get(oldestKey);
+      if (evicted && !evicted.settled) {
+        try {
+          evicted.abortController?.abort();
+        } catch {}
+      }
+      pendingOembedMap.delete(oldestKey);
+    }
+  }
+
+  function startNonBlockingOembed(videoId, reqOptions = {}) {
+    if (!isValidYouTubeVideoId(videoId)) return { entry: null, created: false };
+    const key = videoId.trim();
+    const existing = pendingOembedMap.get(key);
+    if (existing && now() < existing.expiresAt) {
+      return { entry: existing, created: false };
+    }
+    if (existing) {
+      if (!existing.settled) {
+        try {
+          existing.abortController?.abort();
+        } catch {}
+      }
+      pendingOembedMap.delete(key);
+    }
+    prunePendingOembed(true);
+    const abortController =
+      typeof AbortController === "function" ? new AbortController() : null;
+    const entry = {
+      settled: false,
+      value: null,
+      expiresAt: now() + OEMBED_PREFETCH_TTL_MS,
+      abortController,
+      promise: null,
+    };
+    entry.promise = fetchYouTubeOembed(key, {
+      timeoutMs: reqOptions?.timeoutMs,
+      ...(abortController ? { signal: abortController.signal } : {}),
+    })
+      .then((val) => {
+        entry.settled = true;
+        entry.value = val;
+        // Never negative-cache transient oEmbed failures across retries.
+        if (!val && pendingOembedMap.get(key) === entry) {
+          pendingOembedMap.delete(key);
+        }
+        return val;
+      })
+      .catch(() => {
+        entry.settled = true;
+        entry.value = null;
+        if (pendingOembedMap.get(key) === entry) {
+          pendingOembedMap.delete(key);
+        }
+        return null;
+      });
+    pendingOembedMap.set(key, entry);
+    return { entry, created: true };
+  }
+
+  async function resolvePendingOrFetchOembed(videoId, reqOptions = {}) {
+    if (!isValidYouTubeVideoId(videoId)) return null;
+    prunePendingOembed();
+    const key = videoId.trim();
+    const existing = pendingOembedMap.get(key);
+    if (existing && now() < existing.expiresAt) {
+      if (existing.settled) {
+        return existing.value;
+      }
+      if (reqOptions?.signal) {
+        if (reqOptions.signal.aborted) {
+          throw makeUserCancelledError();
+        }
+        return await new Promise((resolve, reject) => {
+          const onAbort = () => reject(makeUserCancelledError());
+          reqOptions.signal.addEventListener("abort", onAbort, { once: true });
+          existing.promise.then(
+            (val) => {
+              reqOptions.signal.removeEventListener("abort", onAbort);
+              resolve(val);
+            },
+            () => {
+              reqOptions.signal.removeEventListener("abort", onAbort);
+              resolve(null);
+            },
+          );
+        });
+      }
+      return await existing.promise;
+    }
+    return await fetchYouTubeOembed(key, reqOptions);
+  }
+
   async function requestPrefetch(payload, reqOptions = {}) {
     if (!payload || typeof payload !== "object") {
       throw new Error("预取请求参数无效");
@@ -765,21 +886,55 @@ export function createYouTubeOffscreenRuntime(options = {}) {
     if (reqOptions?.signal?.aborted) {
       throw makeUserCancelledError();
     }
-    const [visitorSettled, oembedSettled] = await Promise.allSettled([
-      getVisitorData(reqOptions),
-      fetchYouTubeOembed(videoId, reqOptions),
-    ]);
-    if (reqOptions?.signal?.aborted) {
+    // Kick off oEmbed concurrently as a non-blocking fallback prefetch so a slow
+    // oEmbed response never delays POST /youtubei/v1/player when TVHTML5 already
+    // supplies full videoDetails.title; requestPlayer reuses the in-flight promise
+    // only if TVHTML5 omits title. If this prefetch itself is aborted while
+    // waiting on getVisitorData, cancel any oEmbed fetch we just started.
+    const { entry: oembedEntry, created: createdOembed } =
+      startNonBlockingOembed(videoId, reqOptions);
+    const cancelOwnedOembed = () => {
+      if (createdOembed && oembedEntry && !oembedEntry.settled) {
+        try {
+          oembedEntry.abortController?.abort(makeUserCancelledError());
+        } catch {}
+        if (pendingOembedMap.get(videoId) === oembedEntry) {
+          pendingOembedMap.delete(videoId);
+        }
+      }
+    };
+    const signal = reqOptions?.signal;
+    if (signal) {
+      signal.addEventListener("abort", cancelOwnedOembed, { once: true });
+    }
+    let visitorData = "";
+    try {
+      const token = await getVisitorData(reqOptions);
+      if (typeof token === "string") {
+        visitorData = token;
+      }
+    } catch {
+      visitorData = "";
+    } finally {
+      if (signal) {
+        signal.removeEventListener("abort", cancelOwnedOembed);
+      }
+    }
+    if (signal?.aborted) {
+      cancelOwnedOembed();
       throw makeUserCancelledError();
     }
+    const cachedEntry = visitorData ? readCachedVisitorEntry() : null;
+    const visitorDataExpiresAt =
+      cachedEntry && cachedEntry.value === visitorData
+        ? cachedEntry.expiresAt
+        : undefined;
     return {
-      visitorData:
-        visitorSettled.status === "fulfilled" &&
-        typeof visitorSettled.value === "string"
-          ? visitorSettled.value
-          : "",
-      oembed:
-        oembedSettled.status === "fulfilled" ? oembedSettled.value : null,
+      visitorData,
+      ...(typeof visitorDataExpiresAt === "number"
+        ? { visitorDataExpiresAt }
+        : {}),
+      oembed: oembedEntry?.settled ? oembedEntry.value : null,
     };
   }
 
@@ -803,6 +958,11 @@ export function createYouTubeOffscreenRuntime(options = {}) {
         ? payload.oembed
         : null;
 
+    // Never write a caller-supplied payload.visitor_data back into Offscreen's
+    // memoryVisitorCache with a fresh 30-minute TTL: doing so would let an
+    // almost-expired Background token re-seed Offscreen and bounce back into
+    // Background across the 30-minute boundary ("ping-pong TTL extension").
+    // Only fresh sw.js_data fetches inside getVisitorData() populate memoryVisitorCache.
     let visitorData = isValidVisitorDataToken(payload.visitor_data)
       ? payload.visitor_data.trim()
       : "";
@@ -858,6 +1018,16 @@ export function createYouTubeOffscreenRuntime(options = {}) {
     if (
       parsed &&
       typeof parsed === "object" &&
+      parsed.playabilityStatus?.status === "LOGIN_REQUIRED"
+    ) {
+      // Invalidate Offscreen's 30-minute memoryVisitorCache as well so an
+      // immediate retry while Offscreen is still alive genuinely refreshes
+      // sw.js_data instead of re-pinning the flagged visitor token.
+      memoryVisitorCache = null;
+    }
+    if (
+      parsed &&
+      typeof parsed === "object" &&
       parsed.playabilityStatus?.status === "OK" &&
       (!parsed.videoDetails ||
         typeof parsed.videoDetails.title !== "string" ||
@@ -865,7 +1035,8 @@ export function createYouTubeOffscreenRuntime(options = {}) {
     ) {
       try {
         const oembed =
-          prefetchedOembed || (await fetchYouTubeOembed(video_id, reqOptions));
+          prefetchedOembed ||
+          (await resolvePendingOrFetchOembed(video_id, reqOptions));
         if (oembed && typeof oembed === "object") {
           const vd =
             parsed.videoDetails && typeof parsed.videoDetails === "object"
@@ -2289,6 +2460,14 @@ export function createYouTubeOffscreenRuntime(options = {}) {
       abortCancelState(cs);
     }
     activeCancelStates.clear();
+    for (const entry of pendingOembedMap.values()) {
+      if (!entry.settled) {
+        try {
+          entry.abortController?.abort();
+        } catch {}
+      }
+    }
+    pendingOembedMap.clear();
   }
 
   return {

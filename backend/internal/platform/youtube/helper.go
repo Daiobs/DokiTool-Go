@@ -249,6 +249,14 @@ func (h *Helper) Sandbox() *EJSSandbox {
 	return h.sandbox
 }
 
+// Close stops any persistent zero-permission EJS worker processes owned by h.
+func (h *Helper) Close() error {
+	if h == nil || h.sandbox == nil {
+		return nil
+	}
+	return h.sandbox.Close()
+}
+
 // SetStrictContractValidation toggles strict pre-PublicView validation in
 // Finalize (post-PublicView exit validation is always enforced).
 func (h *Helper) SetStrictContractValidation(strict bool) {

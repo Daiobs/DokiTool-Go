@@ -17,6 +17,7 @@ import {
   validateMediaEnvelope,
   withEnvelopeWarnings,
 } from "../../utils/mediaContract";
+import { isValidVisitorDataToken } from "../../utils/youtube/helperValidation";
 import type { YouTubeHelperContextResponse } from "../../utils/youtubeHelperCore";
 import type { ExtensionDnrRule } from "../dnrRules";
 import { validateApiBaseUrl } from "../hostWhitelist";
@@ -249,10 +250,45 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
   } = deps;
 
   const CONTEXT_CACHE_SAFETY_MARGIN_MS = 5 * 60_000;
+  const VISITOR_DATA_CACHE_TTL_MS = 30 * 60_000;
   const youtubeContextCache = new Map<
     string,
     { data: YouTubeHelperContextResponse; usableUntilMs: number }
   >();
+  let cachedYouTubeVisitorData: { value: string; expiresAtMs: number } | null =
+    null;
+
+  const readCachedYouTubeVisitorData = (): string => {
+    if (
+      cachedYouTubeVisitorData &&
+      nowFn() < cachedYouTubeVisitorData.expiresAtMs &&
+      isValidVisitorDataToken(cachedYouTubeVisitorData.value)
+    ) {
+      return cachedYouTubeVisitorData.value;
+    }
+    cachedYouTubeVisitorData = null;
+    return "";
+  };
+
+  const writeCachedYouTubeVisitorData = (
+    raw: unknown,
+    expiresAtMs?: unknown,
+  ): void => {
+    if (typeof raw !== "string") return;
+    const trimmed = raw.trim();
+    if (!isValidVisitorDataToken(trimmed)) return;
+    const now = nowFn();
+    const maxAllowed = now + VISITOR_DATA_CACHE_TTL_MS;
+    const resolvedExpiresAt =
+      typeof expiresAtMs === "number" && Number.isFinite(expiresAtMs)
+        ? Math.min(expiresAtMs, maxAllowed)
+        : maxAllowed;
+    if (resolvedExpiresAt <= now) return;
+    cachedYouTubeVisitorData = {
+      value: trimmed,
+      expiresAtMs: resolvedExpiresAt,
+    };
+  };
 
   const readCachedYouTubeContext = (
     originKey: string,
@@ -571,27 +607,42 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
         ? readCachedYouTubeContext(apiOrigin)
         : null;
       const usedCachedContext = cachedContext !== null;
+      const cachedVisitor = readCachedYouTubeVisitorData();
 
-      // Spec B.1 Tier-1: 3-way parallel prefetch (`GET /api/youtube/context` +
-      // Offscreen `sw.js_data` visitorData + `www.youtube.com/oembed`).
+      // Spec B.1 Tier-1: only run OFFSCREEN_YOUTUBE_PREFETCH when visitorData is
+      // cold in Background memory. When visitorData is warm (surviving 60s
+      // Offscreen idle closures), skip OFFSCREEN_YOUTUBE_PREFETCH even if context
+      // needs a fresh fetch, avoiding an unnecessary sw.js_data round-trip.
       let contextData: YouTubeHelperContextResponse;
       let prefetchData: {
         visitorData?: string;
+        visitorDataExpiresAt?: number;
         oembed?: { title?: string; author?: string; thumbnail?: string } | null;
       } | null = null;
       try {
-        const [ctxRes, prefetchRes] = await Promise.all([
-          cachedContext ? Promise.resolve(cachedContext) : fetchFreshContext(),
-          sendToOffscreen({
-            type: "OFFSCREEN_YOUTUBE_PREFETCH",
-            payload: { video_id: videoId },
-            timeoutMs: 8_000,
-          })
-            .then((res) => res?.prefetch ?? null)
-            .catch(() => null),
-        ]);
-        contextData = ctxRes;
-        prefetchData = prefetchRes;
+        if (cachedVisitor) {
+          contextData = cachedContext ?? (await fetchFreshContext());
+          prefetchData = { visitorData: cachedVisitor };
+        } else {
+          const [ctxRes, prefetchRes] = await Promise.all([
+            cachedContext ? Promise.resolve(cachedContext) : fetchFreshContext(),
+            sendToOffscreen({
+              type: "OFFSCREEN_YOUTUBE_PREFETCH",
+              payload: { video_id: videoId },
+              timeoutMs: 8_000,
+            })
+              .then((res) => res?.prefetch ?? null)
+              .catch(() => null),
+          ]);
+          contextData = ctxRes;
+          prefetchData = prefetchRes;
+          if (prefetchRes?.visitorData) {
+            writeCachedYouTubeVisitorData(
+              prefetchRes.visitorData,
+              prefetchRes.visitorDataExpiresAt,
+            );
+          }
+        }
       } catch (err) {
         if (
           err instanceof HttpStatusError &&
@@ -620,6 +671,9 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
 
       const playStatus = playerResult?.playabilityStatus?.status || "ERROR";
       if (playStatus === "LOGIN_REQUIRED") {
+        // Invalidate cached visitorData so the next attempt refreshes sw.js_data
+        // instead of pinning a flagged visitor token for 30 minutes.
+        cachedYouTubeVisitorData = null;
         const err = new Error(
           "当前网络出口被 YouTube 要求验证，请更换节点后重试",
         ) as Error & { code?: string; retryable?: boolean };

@@ -308,6 +308,7 @@ func run(args []string) error {
 	stopStatsSnap := handler.Stats().StartPeriodicSnapshot(ctx, statsSnapshotPath, api.DefaultStatsSnapshotInterval, log.Printf)
 	defer stopStatsSnap()
 	if ytHelper != nil {
+		defer func() { _ = ytHelper.Close() }()
 		ytHelper.SetStrictContractValidation(strictContractValidation)
 		stopYouTubeRefresh := ytHelper.StartBackgroundRefresh(ctx)
 		defer stopYouTubeRefresh()
