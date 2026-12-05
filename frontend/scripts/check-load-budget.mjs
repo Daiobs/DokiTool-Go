@@ -83,7 +83,20 @@ export async function analyzeDistLoadBudget(
 
   const resultKey = "src/components/ResultSection.vue";
   const particlesKey = "src/components/ParticlesCanvas.vue";
-  const zipKey = Object.keys(manifest).find((key) => manifest[key].name === "jszip.min");
+  const jszipKey = Object.keys(manifest).find(
+    (key) =>
+      key.toLowerCase().includes("jszip") ||
+      String(manifest[key]?.name ?? "").toLowerCase().includes("jszip") ||
+      String(manifest[key]?.file ?? "").toLowerCase().includes("jszip"),
+  );
+  const streamingZipKey =
+    manifest["src/core/zip/streamingStoreZip.ts"]
+      ? "src/core/zip/streamingStoreZip.ts"
+      : Object.keys(manifest).find((key) => manifest[key].name === "streamingStoreZip");
+  const webZipSinkKey =
+    manifest["src/core/zip/webOpfsZipSink.ts"]
+      ? "src/core/zip/webOpfsZipSink.ts"
+      : Object.keys(manifest).find((key) => manifest[key].name === "webOpfsZipSink");
   const youtubeHelperKey = "src/utils/youtubeHelperCore.js";
   const youtubeHelperChunkKey = manifest[youtubeHelperKey]
     ? youtubeHelperKey
@@ -101,7 +114,19 @@ export async function analyzeDistLoadBudget(
 
   assert.ok(manifest[resultKey]?.isDynamicEntry, "Result UI must remain an independent async chunk");
   assert.ok(manifest[particlesKey]?.isDynamicEntry, "ParticlesCanvas must remain an independent async chunk");
-  assert.ok(zipKey && manifest[zipKey].isDynamicEntry, "ZIP must remain an independent async chunk");
+  assert.equal(
+    jszipKey,
+    undefined,
+    "JSZip must stay out of Web SPA dist entirely (replaced by shared core/zip/streamingStoreZip)",
+  );
+  assert.ok(
+    streamingZipKey && manifest[streamingZipKey]?.isDynamicEntry,
+    "StreamingStoreZip must remain an independent async chunk",
+  );
+  assert.ok(
+    webZipSinkKey && manifest[webZipSinkKey]?.isDynamicEntry,
+    "WebOpfsZipSink must remain an independent async chunk",
+  );
   assert.equal(
     youtubeHelperChunkKey,
     undefined,
@@ -121,8 +146,11 @@ export async function analyzeDistLoadBudget(
     "Extension download modal must remain an independent async chunk",
   );
   assert.ok(
-    !keys.has(resultKey) && !keys.has(particlesKey) && !keys.has(zipKey),
-    "Result UI, ParticlesCanvas, and ZIP must not be in the initial static import graph",
+    !keys.has(resultKey) &&
+      !keys.has(particlesKey) &&
+      !keys.has(streamingZipKey) &&
+      !keys.has(webZipSinkKey),
+    "Result UI, ParticlesCanvas, and StreamingStoreZip must not be in the initial static import graph",
   );
   assert.ok(
     !keys.has(youtubeHelperKey) &&

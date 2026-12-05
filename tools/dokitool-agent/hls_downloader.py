@@ -41,6 +41,7 @@ if __package__:
     from .chunked_downloader import parse_content_range
     from .http_transport import SafeHTTPFetcher, _lower_headers
     from .security import (
+        BudgetYieldError,
         HTTPStatusError,
         MAX_MEDIA_BYTES,
         STREAM_CHUNK_BYTES,
@@ -54,6 +55,7 @@ else:
     from chunked_downloader import parse_content_range
     from http_transport import SafeHTTPFetcher, _lower_headers
     from security import (
+        BudgetYieldError,
         HTTPStatusError,
         MAX_MEDIA_BYTES,
         STREAM_CHUNK_BYTES,
@@ -99,12 +101,15 @@ class ParsedMediaPlaylist:
 class _SharedByteBudget:
     """Thread-safe cumulative byte cap with immediate cooperative cancellation."""
 
-    def __init__(self, max_bytes: int) -> None:
+    def __init__(self, max_bytes: int, *, parent_budget: Any | None = None) -> None:
         self.max_bytes = max(0, int(max_bytes))
         self.used = 0
+        self._parent_budget = parent_budget
+        self._parent_reserved = 0
         self._lock = threading.Lock()
         self.cancel_event = threading.Event()
         self.exceeded = False
+        self.yielded = False
 
     def mark_exceeded(self) -> None:
         with self._lock:
@@ -112,15 +117,27 @@ class _SharedByteBudget:
             self.cancel_event.set()
 
     def check_canceled(self) -> None:
+        if self._parent_budget is not None:
+            try:
+                self._parent_budget.check_preempted()
+            except BudgetYieldError:
+                with self._lock:
+                    self.yielded = True
+                    self.cancel_event.set()
+                raise
         if not self.cancel_event.is_set():
             return
         with self._lock:
+            if self.yielded:
+                raise BudgetYieldError("Yielding HLS budget to higher-priority item")
             if self.exceeded:
                 raise SizeLimitExceededError(f"HLS stream exceeded {self.max_bytes} byte limit")
         raise HLSDownloadError("HLS download canceled")
 
     def reserve(self, n: int) -> None:
         with self._lock:
+            if self.yielded:
+                raise BudgetYieldError("Yielding HLS budget to higher-priority item")
             if self.exceeded:
                 raise SizeLimitExceededError(f"HLS stream exceeded {self.max_bytes} byte limit")
             if self.cancel_event.is_set():
@@ -130,10 +147,39 @@ class _SharedByteBudget:
                 self.cancel_event.set()
                 raise SizeLimitExceededError(f"HLS stream exceeded {self.max_bytes} byte limit")
             self.used += n
+        if self._parent_budget is not None and n > 0:
+            try:
+                self._parent_budget.reserve(n)
+            except SizeLimitExceededError:
+                with self._lock:
+                    self.used = max(0, self.used - n)
+                    self.exceeded = True
+                    self.cancel_event.set()
+                raise
+            except BudgetYieldError:
+                with self._lock:
+                    self.used = max(0, self.used - n)
+                    self.yielded = True
+                    self.cancel_event.set()
+                raise
+            with self._lock:
+                self._parent_reserved += n
+
+    def release_parent(self) -> None:
+        if self._parent_budget is None:
+            return
+        with self._lock:
+            to_release = self._parent_reserved
+            self._parent_reserved = 0
+        if to_release > 0:
+            self._parent_budget.release(to_release)
 
     def remaining(self) -> int:
         with self._lock:
-            return max(0, self.max_bytes - self.used)
+            local_rem = max(0, self.max_bytes - self.used)
+        if self._parent_budget is not None:
+            return min(local_rem, self._parent_budget._parent.remaining_committed())
+        return local_rem
 
 
 def sanitized_subprocess_env(*, strip_proxy: bool = False) -> dict[str, str]:
@@ -592,6 +638,7 @@ def download_hls_to_staged_part(
     target_container: str | None = None,
     max_bytes: int = MAX_MEDIA_BYTES,
     subprocess_runner: Callable[..., Any] = subprocess.run,
+    byte_budget: Any | None = None,
 ) -> tuple[Path, int, str, bool]:
     """Download a VOD HLS variant to a jailed staged .part file.
 
@@ -612,6 +659,7 @@ def download_hls_to_staged_part(
             output_dir, f".{safe_stem}.{os.getpid()}.{secrets.token_hex(4)}.hls.part", allow_subdirs=False
         )
         remux_out: Path | None = None
+        budget: _SharedByteBudget | None = None
         try:
             playlist = _resolve_vod_playlist(fetcher, manifest_url)
             if playlist.has_discontinuity:
@@ -624,7 +672,7 @@ def download_hls_to_staged_part(
                 all_segs.append(playlist.init_segment)
             all_segs.extend(playlist.segments)
 
-            budget = _SharedByteBudget(max_bytes)
+            budget = _SharedByteBudget(max_bytes, parent_budget=byte_budget)
             flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
             total_written = 0
             head_sample = b""
@@ -695,17 +743,21 @@ def download_hls_to_staged_part(
                 return remux_out, final_size, target_ext, False
 
             return part_path, total_written, detected_ext, False
-        except (SecurityError, SizeLimitExceededError):
+        except (SecurityError, SizeLimitExceededError, BudgetYieldError):
             if part_path.exists() and not part_path.is_symlink():
                 part_path.unlink()
             if remux_out is not None and remux_out.exists() and not remux_out.is_symlink():
                 remux_out.unlink()
+            if budget is not None:
+                budget.release_parent()
             raise
         except HLSDownloadExpiredError as exc:
             if part_path.exists() and not part_path.is_symlink():
                 part_path.unlink()
             if remux_out is not None and remux_out.exists() and not remux_out.is_symlink():
                 remux_out.unlink()
+            if budget is not None:
+                budget.release_parent()
             saw_expired = True
             last_err = exc
         except Exception as exc:
@@ -713,6 +765,8 @@ def download_hls_to_staged_part(
                 part_path.unlink()
             if remux_out is not None and remux_out.exists() and not remux_out.is_symlink():
                 remux_out.unlink()
+            if budget is not None:
+                budget.release_parent()
             last_err = exc
 
     if saw_expired:

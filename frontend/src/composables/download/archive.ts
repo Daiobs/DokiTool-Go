@@ -38,10 +38,84 @@ import {
   freeze,
   MAX_ARCHIVE_BYTES,
   triggerBrowserDownload,
-  type ArchiveBuilder,
   type ArchiveEntry,
   type ItemSnapshot,
+  type SegmentArchiveModule,
 } from "./helpers";
+import type { StreamingStoreZipWriter } from "../../core/zip/streamingStoreZip";
+import type { WebZipSink } from "../../core/zip/webOpfsZipSink";
+
+const WEB_ZIP_CONCURRENCY = 6;
+const WEB_ZIP_MAX_WINDOW_BYTES = 16 * 1024 * 1024; // 16 MiB bounded in-flight window
+const WEB_ZIP_STREAM_CHUNK_BYTES = 256 * 1024;
+
+type StreamingArchiveBuilder = (
+  signal: AbortSignal,
+  progress: (done: number, total: number) => void,
+  setStatus: (
+    statusText: string,
+    status?: "preparing" | "downloading",
+    statusMessage?: ReturnType<typeof createLocalizedMessage>,
+  ) => void,
+  segmentMod: SegmentArchiveModule,
+  zipWriter: StreamingStoreZipWriter,
+  monitor: { receive: (count: number) => void; finish: () => void },
+) => Promise<{ entryCount: number; totalBytes: number }>;
+
+async function writeArchiveEntryToZip(
+  zipWriter: StreamingStoreZipWriter,
+  entry: ArchiveEntry,
+  signal: AbortSignal,
+  onBytes?: (count: number) => void,
+): Promise<number> {
+  checkAbort(signal);
+  await zipWriter.beginEntry(entry.filename);
+  let written = 0;
+  try {
+    if (entry.data instanceof Uint8Array) {
+      const buf = entry.data;
+      for (let offset = 0; offset < buf.byteLength; offset += WEB_ZIP_STREAM_CHUNK_BYTES) {
+        checkAbort(signal);
+        const end = Math.min(buf.byteLength, offset + WEB_ZIP_STREAM_CHUNK_BYTES);
+        const slice = buf.subarray(offset, end);
+        await zipWriter.writeChunk(slice);
+        written += slice.byteLength;
+        onBytes?.(slice.byteLength);
+      }
+    } else if (typeof entry.data.stream === "function") {
+      const reader = entry.data.stream().getReader();
+      try {
+        for (;;) {
+          checkAbort(signal);
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            await zipWriter.writeChunk(value);
+            written += value.byteLength;
+            onBytes?.(value.byteLength);
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      const buf = new Uint8Array(await entry.data.arrayBuffer());
+      for (let offset = 0; offset < buf.byteLength; offset += WEB_ZIP_STREAM_CHUNK_BYTES) {
+        checkAbort(signal);
+        const end = Math.min(buf.byteLength, offset + WEB_ZIP_STREAM_CHUNK_BYTES);
+        const slice = buf.subarray(offset, end);
+        await zipWriter.writeChunk(slice);
+        written += slice.byteLength;
+        onBytes?.(slice.byteLength);
+      }
+    }
+    await zipWriter.finishEntry();
+    return written;
+  } catch (err) {
+    await zipWriter.rollbackEntry().catch(() => {});
+    throw err;
+  }
+}
 
 export function archiveFilenameFor(
   resultData: UnifiedMedia | null,
@@ -113,8 +187,9 @@ export function createArchiveController(deps: {
 
   async function runArchive(
     filename: string,
-    build: ArchiveBuilder,
+    build: StreamingArchiveBuilder,
     retryId?: number,
+    knownEstimatedBytes = 0,
   ): Promise<void> {
     const id =
       retryId ??
@@ -125,7 +200,9 @@ export function createArchiveController(deps: {
         statusMessage: createLocalizedMessage("status_preparing_generic"),
       });
     const controller = new AbortController();
-    archiveRetries.set(id, () => runArchive(filename, build, id));
+    archiveRetries.set(id, () =>
+      runArchive(filename, build, id, knownEstimatedBytes),
+    );
     videoStore.updateDownload(id, {
       abortController: controller,
       status: "preparing",
@@ -140,8 +217,10 @@ export function createArchiveController(deps: {
       speed: 0,
       averageSpeed: 0,
     });
-    const monitor = monitorTransfer(id, controller, Date.now(), false);
+    const monitor = monitorTransfer(id, controller, Date.now(), true);
     let release: (() => void) | undefined;
+    let sink: WebZipSink | null = null;
+    let completed = false;
     try {
       videoStore.updateDownload(id, {
         status: "queued",
@@ -155,24 +234,32 @@ export function createArchiveController(deps: {
         statusText: t("status_archive_preparing"),
         statusMessage: createLocalizedMessage("status_archive_preparing"),
       });
-      const [{ default: JSZip }, segmentMod] = await abortable(
-        Promise.all([import("jszip"), import("../../utils/segmentDownload")]),
+      const [zipMod, sinkMod, segmentMod] = await abortable(
+        Promise.all([
+          import("../../core/zip/streamingStoreZip"),
+          import("../../core/zip/webOpfsZipSink"),
+          import("../../utils/segmentDownload"),
+        ]),
         controller.signal,
       );
       checkAbort(controller.signal);
       if (!ownsTask(id, controller)) return;
+      sink = await sinkMod.openWebZipSink({ knownEstimatedBytes });
+      checkAbort(controller.signal);
+      if (!ownsTask(id, controller)) return;
+      const zipWriter = zipMod.createStreamingStoreZipWriter(sink);
       videoStore.updateDownload(id, {
         status: "downloading",
         statusText: t("status_archive_packing"),
         statusMessage: createLocalizedMessage("status_archive_packing"),
       });
-      const entries = await build(
+      const built = await build(
         controller.signal,
         (done, total) => {
           checkAbort(controller.signal);
           if (!ownsTask(id, controller)) return;
           videoStore.updateDownload(id, {
-            percent: Math.round((done / total) * 85),
+            percent: Math.min(95, Math.round((done / total) * 95)),
             statusText: t("status_archive_progress", { done, total }),
             statusMessage: createLocalizedMessage("status_archive_progress", {
               done,
@@ -190,44 +277,32 @@ export function createArchiveController(deps: {
           }
         },
         segmentMod,
+        zipWriter,
+        monitor,
       );
       checkAbort(controller.signal);
       if (!ownsTask(id, controller)) return;
-      if (!entries.length) throw new Error(t("err_archive_empty"));
-      const zip = new JSZip();
-      const entryCount = entries.length;
-      while (entries.length) {
-        const entry = entries.shift()!;
-        checkAbort(controller.signal);
-        const data =
-          entry.data instanceof Blob
-            ? await entry.data.arrayBuffer()
-            : entry.data;
-        checkAbort(controller.signal);
-        if (!ownsTask(id, controller)) return;
-        zip.file(entry.filename, data);
-      }
-      const blob = await zip.generateAsync(
-        { type: "blob", compression: "STORE" },
-        (metadata) => {
-          checkAbort(controller.signal);
-          if (!ownsTask(id, controller)) return;
-          videoStore.updateDownload(id, {
-            percent: 85 + Math.round(metadata.percent * 0.14),
-            statusText: t("status_archive_generating"),
-            statusMessage: createLocalizedMessage("status_archive_generating"),
-          });
-        },
-      );
+      if (!built.entryCount) throw new Error(t("err_archive_empty"));
+      videoStore.updateDownload(id, {
+        percent: 97,
+        statusText: t("status_archive_generating"),
+        statusMessage: createLocalizedMessage("status_archive_generating"),
+      });
+      const { entryCount } = await zipWriter.finalize();
+      checkAbort(controller.signal);
+      if (!ownsTask(id, controller)) return;
+      const blob = await sink.closeAndGetBlob();
       checkAbort(controller.signal);
       if (!ownsTask(id, controller)) return;
       const blobUrl = URL.createObjectURL(blob);
       triggerBrowserDownload(blobUrl, filename);
+      completed = true;
       (
         setTimeout(() => URL.revokeObjectURL(blobUrl), 45_000) as {
           unref?: () => void;
         }
       )?.unref?.();
+      sink.scheduleCleanupAfterDownload(45_000);
       monitor.finish();
       videoStore.updateDownload(id, {
         status: "completed",
@@ -239,6 +314,9 @@ export function createArchiveController(deps: {
       archiveRetries.delete(id);
       showToast(t("toast_archive_done", { count: entryCount }));
     } catch (error) {
+      if (sink && !completed) {
+        await sink.cleanup().catch(() => {});
+      }
       if (
         videoStore.downloads.find((task) => task.id === id)?.abortController !==
         controller
@@ -274,6 +352,9 @@ export function createArchiveController(deps: {
       });
       showToast(t("toast_archive_failed", { reason: localizedReason }), "error");
     } finally {
+      if (sink && !completed) {
+        await sink.cleanup().catch(() => {});
+      }
       release?.();
       monitor.finish();
     }
@@ -286,6 +367,7 @@ export function createArchiveController(deps: {
   ): Promise<void> {
     if (!snapshots.length) return;
     if (snapshots.some((s) => isTbvideoVideoItem(s.item))) return;
+    let knownEstimatedBytes = 0;
     if (retryId === undefined) {
       const precheck = evaluateWebZipBatchCapability({
         entries: snapshots.map((s) => ({
@@ -298,6 +380,7 @@ export function createArchiveController(deps: {
         apiContext,
         maxArchiveBytes: MAX_ARCHIVE_BYTES,
       });
+      knownEstimatedBytes = precheck.knownBytes;
       if (!precheck.eligible && precheck.reason !== "size_limit_exceeded") {
         const msg = formatWebZipBlockedMessage(
           precheck.reason,
@@ -311,27 +394,30 @@ export function createArchiveController(deps: {
     const taskSnapshots = [...snapshots];
     await runArchive(
       filename,
-      async (signal, progress, setStatus, segmentMod) => {
+      async (signal, progress, setStatus, segmentMod, zipWriter, monitor) => {
         segmentMod.assertArchiveKnownSizeLimit(
           taskSnapshots.map((s) => snapshotTarget(s, s.item)),
           apiContext,
           MAX_ARCHIVE_BYTES,
         );
-        const entries: ArchiveEntry[] = [];
+
         let archiveBytes = 0;
-        for (let index = 0; index < taskSnapshots.length; index++) {
+        let writtenEntryCount = 0;
+        let completedItems = 0;
+        const totalItems = taskSnapshots.length;
+
+        const baseFor = (index: number) =>
+          `${String(index + 1).padStart(3, "0")}_${filenameFor(taskSnapshots[index], "bin").replace(/\.bin$/, "")}`;
+
+        const resolveAndValidateItem = async (index: number) => {
           const snapshot = taskSnapshots[index];
           const preTarget = snapshotTarget(snapshot, snapshot.item);
           if (preTarget.kind === "needs_resolve") {
             const msg = createLocalizedMessage("status_archive_resolving_item", {
               index: index + 1,
-              total: taskSnapshots.length,
+              total: totalItems,
             });
-            setStatus(
-              t(msg.key, msg.params),
-              "preparing",
-              msg,
-            );
+            setStatus(t(msg.key, msg.params), "preparing", msg);
           }
           const { item, target } = await resolvedTarget(
             snapshot,
@@ -341,7 +427,7 @@ export function createArchiveController(deps: {
               const msg = createLocalizedMessage("status_rate_limit_wait_item", {
                 sec,
                 index: index + 1,
-                total: taskSnapshots.length,
+                total: totalItems,
               });
               setStatus(t(msg.key, msg.params), "preparing", msg);
             },
@@ -358,36 +444,401 @@ export function createArchiveController(deps: {
             }
             throw new Error(t("err_archive_unsupported"));
           }
-          if (archiveBytes + targetCheck.knownBytes > MAX_ARCHIVE_BYTES) {
-            throw new Error(t("err_archive_limit"));
-          }
-          const fetchMsg = createLocalizedMessage(
-            "status_archive_fetching_item",
-            {
-              done: index,
-              total: taskSnapshots.length,
-              index: index + 1,
-            },
-          );
-          setStatus(t(fetchMsg.key, fetchMsg.params), "downloading", fetchMsg);
-          const base = `${String(index + 1).padStart(3, "0")}_${filenameFor(snapshot, "bin").replace(/\.bin$/, "")}`;
-          const collected = await segmentMod.collectArchiveTargetEntries({
-            itemId: snapshot.item.id,
+          return {
+            item,
             target,
-            base,
-            apiContext,
-            signal,
-            maxArchiveBytes: MAX_ARCHIVE_BYTES,
-            currentBytes: archiveBytes,
-          });
-          archiveBytes = collected.totalBytes;
-          entries.push(...collected.entries);
+            knownBytes: targetCheck.knownBytes,
+          };
+        };
+
+        // Process contiguous runs of already-ready items via a bounded 6-way
+        // streaming producer-consumer pipeline (<= 16 MiB window) while treating
+        // deferred `needs_resolve` items as ordered barriers so resolve status
+        // and fail-fast semantics remain 100% deterministic.
+        let cursor = 0;
+        while (cursor < totalItems) {
           checkAbort(signal);
-          progress(index + 1, taskSnapshots.length);
+          const pre = snapshotTarget(
+            taskSnapshots[cursor],
+            taskSnapshots[cursor].item,
+          );
+          if (pre.kind === "needs_resolve") {
+            const prepared = await resolveAndValidateItem(cursor);
+            if (archiveBytes + prepared.knownBytes > MAX_ARCHIVE_BYTES) {
+              throw new Error(t("err_archive_limit"));
+            }
+            const fetchMsg = createLocalizedMessage(
+              "status_archive_fetching_item",
+              { done: completedItems, total: totalItems, index: cursor + 1 },
+            );
+            setStatus(t(fetchMsg.key, fetchMsg.params), "downloading", fetchMsg);
+            const base = baseFor(cursor);
+            if (
+              prepared.target.kind === "file" &&
+              zipWriter.supportsRollback &&
+              prepared.knownBytes >=
+                segmentMod.WEB_ZIP_DIRECT_STREAM_THRESHOLD_BYTES
+            ) {
+              const streamed = await segmentMod.streamArchiveFileToZipWriter({
+                target: prepared.target,
+                base,
+                apiContext,
+                signal,
+                maxArchiveBytes: MAX_ARCHIVE_BYTES,
+                currentBytes: archiveBytes,
+                zipWriter,
+                onBytesWritten: (n) => monitor.receive(n),
+              });
+              archiveBytes = streamed.totalBytes;
+              writtenEntryCount += streamed.entryCount;
+            } else {
+              const collected = await segmentMod.collectArchiveTargetEntries({
+                itemId: taskSnapshots[cursor].item.id,
+                target: prepared.target,
+                base,
+                apiContext,
+                signal,
+                maxArchiveBytes: MAX_ARCHIVE_BYTES,
+                currentBytes: archiveBytes,
+              });
+              for (const entry of collected.entries) {
+                const n = await writeArchiveEntryToZip(
+                  zipWriter,
+                  entry,
+                  signal,
+                  (delta) => monitor.receive(delta),
+                );
+                archiveBytes += n;
+                if (archiveBytes > MAX_ARCHIVE_BYTES) {
+                  throw new Error(segmentMod.ARCHIVE_LIMIT_ERROR);
+                }
+                writtenEntryCount += 1;
+              }
+            }
+            completedItems += 1;
+            progress(completedItems, totalItems);
+            cursor += 1;
+            continue;
+          }
+
+          // Collect contiguous run of non-deferred items [runStart, runEnd)
+          const runStart = cursor;
+          let runEnd = cursor;
+          while (
+            runEnd < totalItems &&
+            snapshotTarget(taskSnapshots[runEnd], taskSnapshots[runEnd].item)
+              .kind !== "needs_resolve"
+          ) {
+            runEnd += 1;
+          }
+
+          // Prepare & validate each ready item in the contiguous run up front
+          const runPrepared: Array<{
+            index: number;
+            item: MediaItem;
+            target: Extract<DownloadTarget, { variant: unknown }>;
+            knownBytes: number;
+            directStream: boolean;
+          }> = [];
+          let runKnownSum = archiveBytes;
+          for (let idx = runStart; idx < runEnd; idx++) {
+            const prepared = await resolveAndValidateItem(idx);
+            runKnownSum += prepared.knownBytes;
+            if (runKnownSum > MAX_ARCHIVE_BYTES) {
+              throw new Error(t("err_archive_limit"));
+            }
+            const directStream =
+              prepared.target.kind === "file" &&
+              zipWriter.supportsRollback &&
+              prepared.knownBytes >=
+                segmentMod.WEB_ZIP_DIRECT_STREAM_THRESHOLD_BYTES;
+            runPrepared.push({
+              index: idx,
+              item: prepared.item,
+              target: prepared.target,
+              knownBytes: prepared.knownBytes,
+              directStream,
+            });
+          }
+
+          // Bounded producer-consumer streaming for [0 .. runPrepared.length - 1]
+          const batchAbort = new AbortController();
+          const onOuterAbort = () => batchAbort.abort(signal.reason);
+          signal.addEventListener("abort", onOuterAbort, { once: true });
+
+          const readySlots = new Map<
+            number,
+            { entries: ArchiveEntry[]; bytes: number }
+          >();
+          let nextProduce = 0;
+          let nextConsume = 0;
+          let inFlightCount = 0;
+          let bufferedWindowBytes = 0;
+          let liveInFlightBytes = 0;
+          let producerError: unknown = null;
+          const activeProducers = new Set<Promise<void>>();
+          const windowWaiters = new Set<() => void>();
+          let wakeResolve: (() => void) | null = null;
+          const notify = () => {
+            if (wakeResolve) {
+              const fn = wakeResolve;
+              wakeResolve = null;
+              fn();
+            }
+            if (windowWaiters.size > 0) {
+              const snapshot = [...windowWaiters];
+              windowWaiters.clear();
+              for (const fn of snapshot) fn();
+            }
+          };
+          const waitForWindowOrAbort = () =>
+            new Promise<void>((resolve) => {
+              const done = () => {
+                windowWaiters.delete(done);
+                batchAbort.signal.removeEventListener("abort", done);
+                resolve();
+              };
+              windowWaiters.add(done);
+              batchAbort.signal.addEventListener("abort", done, { once: true });
+            });
+          const waitForEvent = () =>
+            new Promise<void>((resolve) => {
+              wakeResolve = resolve;
+            });
+
+          const startEligibleProducers = () => {
+            while (
+              !producerError &&
+              !batchAbort.signal.aborted &&
+              nextProduce < runPrepared.length &&
+              inFlightCount < WEB_ZIP_CONCURRENCY
+            ) {
+              const slotItem = runPrepared[nextProduce];
+              // Direct-stream large files (> 8 MiB) are consumed directly at consumer head.
+              if (slotItem.directStream) {
+                break;
+              }
+              // Always allow the consumer head item to start so no single item can deadlock the window.
+              const isHead = nextProduce === nextConsume;
+              if (
+                !isHead &&
+                bufferedWindowBytes + liveInFlightBytes >=
+                  WEB_ZIP_MAX_WINDOW_BYTES
+              ) {
+                break;
+              }
+              const pos = nextProduce++;
+              inFlightCount += 1;
+              const p = (async () => {
+                let itemLiveDelta = 0;
+                try {
+                  const base = baseFor(slotItem.index);
+                  const collected = await segmentMod.collectArchiveTargetEntries({
+                    itemId: slotItem.item.id,
+                    target: slotItem.target,
+                    base,
+                    apiContext,
+                    signal: batchAbort.signal,
+                    maxArchiveBytes: MAX_ARCHIVE_BYTES,
+                    currentBytes: archiveBytes + bufferedWindowBytes,
+                    onDeltaBytes: async (delta) => {
+                      if (delta < 0) {
+                        const release = Math.min(itemLiveDelta, -delta);
+                        itemLiveDelta -= release;
+                        liveInFlightBytes = Math.max(
+                          0,
+                          liveInFlightBytes - release,
+                        );
+                        notify();
+                        return;
+                      }
+                      itemLiveDelta += delta;
+                      liveInFlightBytes += delta;
+                      if (
+                        delta > 0 &&
+                        archiveBytes + bufferedWindowBytes + liveInFlightBytes >
+                          MAX_ARCHIVE_BYTES
+                      ) {
+                        const capErr = new Error(segmentMod.ARCHIVE_LIMIT_ERROR);
+                        if (!producerError) {
+                          producerError = capErr;
+                          batchAbort.abort(capErr);
+                        }
+                        notify();
+                        throw capErr;
+                      }
+                      // True ReadableStream backpressure: non-head producers pause once live+buffered
+                      // window reaches 16 MiB so unknown-size streams (both `file` and `hls`/`segments`)
+                      // cannot amplify browser RAM.
+                      while (
+                        delta > 0 &&
+                        pos !== nextConsume &&
+                        !batchAbort.signal.aborted &&
+                        !producerError &&
+                        bufferedWindowBytes + liveInFlightBytes >=
+                          WEB_ZIP_MAX_WINDOW_BYTES
+                      ) {
+                        await waitForWindowOrAbort();
+                      }
+                      if (batchAbort.signal.aborted) {
+                        throw batchAbort.signal.reason ?? new DOMException("Aborted", "AbortError");
+                      }
+                    },
+                  });
+                  let slotBytes = 0;
+                  for (const e of collected.entries) {
+                    slotBytes +=
+                      e.data instanceof Blob
+                        ? e.data.size
+                        : e.data.byteLength;
+                  }
+                  if (!batchAbort.signal.aborted && !producerError) {
+                    liveInFlightBytes = Math.max(
+                      0,
+                      liveInFlightBytes - itemLiveDelta,
+                    );
+                    itemLiveDelta = 0;
+                    bufferedWindowBytes += slotBytes;
+                    readySlots.set(pos, {
+                      entries: collected.entries,
+                      bytes: slotBytes,
+                    });
+                  }
+                } catch (err) {
+                  if (!producerError) {
+                    producerError = err;
+                    batchAbort.abort(err);
+                  }
+                } finally {
+                  if (itemLiveDelta > 0) {
+                    liveInFlightBytes = Math.max(
+                      0,
+                      liveInFlightBytes - itemLiveDelta,
+                    );
+                  }
+                  inFlightCount -= 1;
+                  notify();
+                }
+              })();
+              activeProducers.add(p);
+              void p.finally(() => activeProducers.delete(p));
+            }
+          };
+
+          try {
+            const firstMsg = createLocalizedMessage(
+              "status_archive_fetching_item",
+              { done: completedItems, total: totalItems, index: runStart + 1 },
+            );
+            setStatus(t(firstMsg.key, firstMsg.params), "downloading", firstMsg);
+
+            while (nextConsume < runPrepared.length) {
+              checkAbort(signal);
+              if (producerError) throw producerError;
+
+              const currentSpec = runPrepared[nextConsume];
+              if (currentSpec.directStream && nextProduce === nextConsume) {
+                // Direct-stream > 8 MiB file straight to OPFS without buffering in RAM
+                nextProduce += 1;
+                const fetchMsg = createLocalizedMessage(
+                  "status_archive_fetching_item",
+                  {
+                    done: completedItems,
+                    total: totalItems,
+                    index: currentSpec.index + 1,
+                  },
+                );
+                setStatus(
+                  t(fetchMsg.key, fetchMsg.params),
+                  "downloading",
+                  fetchMsg,
+                );
+                const streamed = await segmentMod.streamArchiveFileToZipWriter({
+                  target: currentSpec.target as Extract<
+                    DownloadTarget,
+                    { kind: "file"; variant: unknown }
+                  >,
+                  base: baseFor(currentSpec.index),
+                  apiContext,
+                  signal: batchAbort.signal,
+                  maxArchiveBytes: MAX_ARCHIVE_BYTES,
+                  currentBytes: archiveBytes,
+                  zipWriter,
+                  onBytesWritten: (n) => monitor.receive(n),
+                });
+                archiveBytes = streamed.totalBytes;
+                writtenEntryCount += streamed.entryCount;
+                completedItems += 1;
+                nextConsume += 1;
+                progress(completedItems, totalItems);
+                startEligibleProducers();
+                continue;
+              }
+
+              startEligibleProducers();
+
+              const ready = readySlots.get(nextConsume);
+              if (!ready) {
+                if (producerError) throw producerError;
+                await waitForEvent();
+                continue;
+              }
+              readySlots.delete(nextConsume);
+
+              try {
+                if (archiveBytes + ready.bytes > MAX_ARCHIVE_BYTES) {
+                  throw new Error(segmentMod.ARCHIVE_LIMIT_ERROR);
+                }
+                for (let ei = 0; ei < ready.entries.length; ei++) {
+                  const entry = ready.entries[ei];
+                  const written = await writeArchiveEntryToZip(
+                    zipWriter,
+                    entry,
+                    signal,
+                    (delta) => monitor.receive(delta),
+                  );
+                  // Drop reference immediately so GC can reclaim Blob/buffer during streaming.
+                  (ready.entries as Array<ArchiveEntry | null>)[ei] = null;
+                  archiveBytes += written;
+                  if (archiveBytes > MAX_ARCHIVE_BYTES) {
+                    throw new Error(segmentMod.ARCHIVE_LIMIT_ERROR);
+                  }
+                  writtenEntryCount += 1;
+                }
+              } finally {
+                bufferedWindowBytes = Math.max(
+                  0,
+                  bufferedWindowBytes - ready.bytes,
+                );
+                notify();
+              }
+
+              completedItems += 1;
+              nextConsume += 1;
+              notify();
+              progress(completedItems, totalItems);
+              startEligibleProducers();
+            }
+          } catch (err) {
+            batchAbort.abort(err);
+            readySlots.clear();
+            await Promise.allSettled([...activeProducers]);
+            throw err;
+          } finally {
+            signal.removeEventListener("abort", onOuterAbort);
+            if (activeProducers.size > 0) {
+              batchAbort.abort();
+              await Promise.allSettled([...activeProducers]);
+            }
+          }
+
+          cursor = runEnd;
         }
-        return entries;
+
+        return { entryCount: writtenEntryCount, totalBytes: archiveBytes };
       },
       retryId,
+      knownEstimatedBytes,
     );
   }
 

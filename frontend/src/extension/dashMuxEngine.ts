@@ -7,6 +7,10 @@ import {
   patchAv1ConfigInMp4Buffer,
 } from "../utils/av1Mp4Patch";
 import type { OffscreenDashMuxSpec } from "./protocol";
+import {
+  wrapRawWritableForStreamTarget,
+  type WrappedWritableStream,
+} from "./transport/opfsSink";
 
 export interface DashMuxWritableChunk {
   type: "write";
@@ -92,6 +96,16 @@ export interface RunDashMuxToOpfsParams {
     tag?: string,
   ) => Promise<DashMuxOpfsSink>;
   /**
+   * Optional dedicated opener returning a raw OPFS writable for `mediabunny`
+   * `StreamTarget` output (explicitly decoupling raw writable ownership from
+   * `openOpfsSink`). Falls back to `openOpfsSink` when omitted.
+   */
+  openRawOpfsWritable?: (
+    taskId: string,
+    mimeType?: string,
+    tag?: string,
+  ) => Promise<DashMuxOpfsSink>;
+  /**
    * Optional mid-flight callback invoked ONCE as soon as both tracks confirm
    * exact byte totals (e.g. from initial HTTP `206 Content-Range` / `200 Content-Length`),
    * allowing early OPFS quota validation before downloading hundreds of megabytes.
@@ -141,158 +155,6 @@ function assertNotAborted(signal: AbortSignal): void {
   if (signal.aborted) {
     throw makeUserCancelledError();
   }
-}
-
-interface WrappedWritableStream {
-  stream: WritableStream<unknown>;
-  forceAbort(reason?: unknown): Promise<void>;
-}
-
-interface WrappedWritableBeforeCloseContext {
-  maxWrittenEnd: number;
-  writePatch(chunk: DashMuxWritableChunk): Promise<void>;
-}
-
-/**
- * Wraps an OPFS `FileSystemWritableFileStream` (or mock writable object supporting
- * `{ type: "write", data, position }`) into a standard `WritableStream` instance
- * required by `mediabunny`'s `StreamTarget`, while keeping an unlocked `forceAbort`
- * escape hatch for deterministic cleanup on cancellation or failure and an optional
- * `beforeClose` hook for in-place trailing `moov` patching before `close()`.
- */
-function wrapWritableForStreamTarget(
-  rawWritable: DashMuxWritableLike,
-  options?: {
-    beforeClose?: (ctx: WrappedWritableBeforeCloseContext) => Promise<void>;
-  },
-): WrappedWritableStream {
-  const hasWrite = typeof rawWritable.write === "function";
-  const hasGetWriter = typeof rawWritable.getWriter === "function";
-  const beforeClose = options?.beforeClose;
-  let underlyingWriter: WritableStreamDefaultWriter<unknown> | null = null;
-  let maxWrittenEnd = 0;
-  let seqCursor = 0;
-
-  const recordWriteSpan = (chunk: unknown): void => {
-    if (chunk instanceof Uint8Array) {
-      seqCursor += chunk.byteLength;
-      if (seqCursor > maxWrittenEnd) maxWrittenEnd = seqCursor;
-      return;
-    }
-    if (chunk && typeof chunk === "object") {
-      const c = chunk as {
-        data?: unknown;
-        position?: unknown;
-      };
-      const dataLen =
-        c.data instanceof Uint8Array
-          ? c.data.byteLength
-          : c.data instanceof ArrayBuffer
-            ? c.data.byteLength
-            : ArrayBuffer.isView(c.data)
-              ? c.data.byteLength
-              : 0;
-      if (dataLen > 0) {
-        const startPos =
-          typeof c.position === "number" &&
-          Number.isFinite(c.position) &&
-          c.position >= 0
-            ? c.position
-            : seqCursor;
-        seqCursor = startPos + dataLen;
-        if (seqCursor > maxWrittenEnd) maxWrittenEnd = seqCursor;
-      }
-    }
-  };
-
-  const writeRaw = async (chunk: unknown): Promise<void> => {
-    if (underlyingWriter) {
-      await underlyingWriter.write(chunk);
-    } else {
-      await rawWritable.write(chunk as Uint8Array | DashMuxWritableChunk);
-    }
-    recordWriteSpan(chunk);
-  };
-
-  const stream = new WritableStream<unknown>({
-    start() {
-      if (hasGetWriter && !hasWrite) {
-        underlyingWriter = rawWritable.getWriter!();
-      }
-    },
-    async write(chunk) {
-      await writeRaw(chunk);
-    },
-    async close() {
-      if (beforeClose) {
-        await beforeClose({
-          maxWrittenEnd,
-          writePatch: (patchChunk) => writeRaw(patchChunk),
-        });
-      }
-      if (underlyingWriter) {
-        await underlyingWriter.close();
-        try {
-          underlyingWriter.releaseLock();
-        } catch {
-          // Ignore
-        }
-        underlyingWriter = null;
-      } else if (typeof rawWritable.close === "function") {
-        await rawWritable.close();
-      }
-    },
-    async abort(reason) {
-      if (underlyingWriter) {
-        await underlyingWriter.abort(reason);
-        try {
-          underlyingWriter.releaseLock();
-        } catch {
-          // Ignore
-        }
-        underlyingWriter = null;
-      } else if (typeof rawWritable.abort === "function") {
-        await rawWritable.abort(reason);
-      }
-    },
-  });
-
-  return {
-    stream,
-    async forceAbort(reason?: unknown) {
-      try {
-        await stream.abort(reason);
-      } catch {
-        // Stream may still be locked by StreamTarget's internal writer
-      }
-      if (underlyingWriter) {
-        try {
-          await underlyingWriter.abort(reason);
-        } catch {
-          // Ignore
-        }
-        try {
-          underlyingWriter.releaseLock();
-        } catch {
-          // Ignore
-        }
-        underlyingWriter = null;
-      }
-      if (typeof rawWritable.abort === "function") {
-        try {
-          await rawWritable.abort(reason);
-        } catch {
-          // Ignore
-        }
-      } else if (typeof rawWritable.close === "function") {
-        try {
-          await rawWritable.close();
-        } catch {
-          // Ignore
-        }
-      }
-    },
-  };
 }
 
 interface MediabunnyLike {
@@ -361,6 +223,7 @@ export async function runDashMuxToOpfs(
     spec,
     fetchTrackToOpfs,
     openOpfsSink,
+    openRawOpfsWritable,
     signal,
     onProgress,
     mediabunnyMod,
@@ -733,7 +596,7 @@ export async function runDashMuxToOpfs(
     }
 
     const outputMime = outputContainer === "webm" ? "video/webm" : "video/mp4";
-    outputSink = await openOpfsSink(taskId, outputMime);
+    outputSink = await (openRawOpfsWritable ?? openOpfsSink)(taskId, outputMime);
     assertNotAborted(signal);
 
     const useStreamTarget = Boolean(
@@ -756,7 +619,7 @@ export async function runDashMuxToOpfs(
     let bufferTarget: { buffer: ArrayBuffer | null } | null = null;
     let target: unknown;
     if (useStreamTarget && outputSink.rawWritable && mb.StreamTarget) {
-      wrappedWritable = wrapWritableForStreamTarget(outputSink.rawWritable, {
+      wrappedWritable = wrapRawWritableForStreamTarget(outputSink.rawWritable, {
         beforeClose: isAv1Mp4
           ? async ({ maxWrittenEnd, writePatch }) => {
               if (
@@ -851,6 +714,7 @@ export async function runDashMuxToOpfs(
     let vFirst = true;
     let aFirst = true;
     let muxedBytes = 0;
+    let lastReportedMuxPct = highWaterPercent;
 
     while (!vNext.done || !aNext.done) {
       assertNotAborted(signal);
@@ -892,15 +756,18 @@ export async function runDashMuxToOpfs(
         highWaterPercent,
         Math.min(97, 82 + Math.floor(ratio * 15)),
       );
-      highWaterPercent = muxPct;
-      onProgress?.({
-        status: "muxing",
-        statusText: DASH_STATUS_MUXING,
-        percent: muxPct,
-        loaded: totalInputBytes,
-        total: totalInputBytes,
-        totalIsExact: true,
-      });
+      if (muxPct > lastReportedMuxPct) {
+        highWaterPercent = muxPct;
+        lastReportedMuxPct = muxPct;
+        onProgress?.({
+          status: "muxing",
+          statusText: DASH_STATUS_MUXING,
+          percent: muxPct,
+          loaded: totalInputBytes,
+          total: totalInputBytes,
+          totalIsExact: true,
+        });
+      }
     }
 
     assertNotAborted(signal);

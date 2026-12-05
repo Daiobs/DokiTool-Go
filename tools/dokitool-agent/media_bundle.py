@@ -18,6 +18,7 @@ Honesty & security invariants:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -30,6 +31,7 @@ import subprocess
 import sys
 import time
 from typing import Any, Callable
+import wave
 
 if __package__:
     from .api_client import (
@@ -462,12 +464,75 @@ def extract_stratified_scene_keyframes(
     # Pass 2: Fast input-seek (-ss before -i) decode into a private 0700 staging
     # directory, then atomically os.replace() into keyframes_dir so ffmpeg -y
     # can never follow a pre-planted symlink at a predictable kf_*.jpg filename.
+    # When multiple timestamps are selected, fuse them into a single multi-input/
+    # multi-output ffmpeg invocation to eliminate K-1 process spawns, with per-frame
+    # fallback if any timestamp was missed or the fused command failed.
     frames: list[dict[str, Any]] = []
     total_bytes = 0
     budget_truncated = False
     stage_dir = _make_private_stage_dir(resolved_kf_dir, ".kf_stage_")
     try:
-        for ts in chosen_pts:
+        stage_paths = [stage_dir / f"frame_{idx + 1:03d}.jpg" for idx in range(len(chosen_pts))]
+        if len(chosen_pts) > 1:
+            fused_cmd: list[str] = [ffmpeg_bin, "-hide_banner", "-nostdin", "-y"]
+            for ts in chosen_pts:
+                fused_cmd.extend(["-ss", f"{ts:.3f}", "-i", str(video_path)])
+            for idx, sp in enumerate(stage_paths):
+                fused_cmd.extend(
+                    [
+                        "-map", f"{idx}:v:0",
+                        "-frames:v", "1",
+                        "-vf", f"scale='min({max_width},iw):-2'",
+                        "-q:v", "5",
+                        str(sp),
+                    ]
+                )
+            try:
+                p2_fused = subprocess_runner(
+                    fused_cmd,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=min(timeout_s, max(10.0, 2.0 * len(chosen_pts))),
+                    check=False,
+                )
+                if getattr(p2_fused, "returncode", 1) != 0:
+                    for sp in stage_paths:
+                        if sp.exists() and not sp.is_symlink() and sp.stat().st_size <= 0:
+                            sp.unlink(missing_ok=True)
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        for idx, ts in enumerate(chosen_pts):
+            stage_path = stage_paths[idx]
+            if not (stage_path.is_file() and not stage_path.is_symlink() and stage_path.stat().st_size > 0):
+                stage_path.unlink(missing_ok=True)
+                try:
+                    p2 = subprocess_runner(
+                        [
+                            ffmpeg_bin,
+                            "-hide_banner",
+                            "-nostdin",
+                            "-y",
+                            "-ss", f"{ts:.3f}",
+                            "-i", str(video_path),
+                            "-frames:v", "1",
+                            "-vf", f"scale='min({max_width},iw):-2'",
+                            "-q:v", "5",
+                            str(stage_path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        timeout=min(10.0, timeout_s),
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    stage_path.unlink(missing_ok=True)
+                    continue
+                if getattr(p2, "returncode", 1) != 0 or not stage_path.is_file() or stage_path.is_symlink():
+                    stage_path.unlink(missing_ok=True)
+                    continue
             frame_idx = len(frames) + 1
             ts_ms = int(round(ts * 1000))
             dest_name = f"kf_{frame_idx:03d}_{ts_ms}ms.jpg"
@@ -476,33 +541,6 @@ def extract_stratified_scene_keyframes(
                 raise SecurityError(f"Refusing to overwrite symlinked keyframe file: {dest_name}")
             if dest_path.parent.resolve() != resolved_kf_dir:
                 raise SecurityError("Keyframe path escaped jailed keyframes directory")
-            stage_path = stage_dir / f"frame_{frame_idx:03d}.jpg"
-            try:
-                p2 = subprocess_runner(
-                    [
-                        ffmpeg_bin,
-                        "-hide_banner",
-                        "-nostdin",
-                        "-y",
-                        "-ss", f"{ts:.3f}",
-                        "-i", str(video_path),
-                        "-frames:v", "1",
-                        "-vf", f"scale='min({max_width},iw):-2'",
-                        "-q:v", "5",
-                        str(stage_path),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                    timeout=min(10.0, timeout_s),
-                    check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
-                stage_path.unlink(missing_ok=True)
-                continue
-            if getattr(p2, "returncode", 1) != 0 or not stage_path.is_file() or stage_path.is_symlink():
-                stage_path.unlink(missing_ok=True)
-                continue
             size = stage_path.stat().st_size
             if size <= 0 or (total_bytes + size) > max_total_bytes:
                 stage_path.unlink(missing_ok=True)
@@ -572,6 +610,40 @@ def _compute_dir_bytes(root: Path) -> int:
             except OSError:
                 continue
     return total
+
+
+def _probe_wav_descriptor_stdlib(wav_path: Path) -> dict[str, Any] | None:
+    """Zero-subprocess stdlib `wave` probe for valid PCM WAV headers; returns None on non-WAV/stub bytes."""
+    if wav_path.is_symlink() or not wav_path.is_file():
+        return None
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            nchannels = int(wf.getnchannels())
+            sampwidth = int(wf.getsampwidth())
+            framerate = int(wf.getframerate())
+            nframes = int(wf.getnframes())
+        if nchannels <= 0 or sampwidth <= 0 or framerate <= 0 or nframes < 0:
+            return None
+        size_bytes = wav_path.stat().st_size
+        duration_ms = int(round((nframes / float(framerate)) * 1000.0))
+        bit_rate = framerate * nchannels * sampwidth * 8
+        codec = f"pcm_s{sampwidth * 8}le" if sampwidth > 1 else "pcm_u8"
+        out: dict[str, Any] = {
+            "status": "probed",
+            "format_name": "wav",
+            "size_bytes": size_bytes,
+            "bit_rate": bit_rate,
+            "audio": {
+                "codec": codec,
+                "sample_rate": framerate,
+                "channels": nchannels,
+            },
+        }
+        if duration_ms > 0:
+            out["duration_ms"] = duration_ms
+        return out
+    except (wave.Error, EOFError, OSError, ValueError):
+        return None
 
 
 def export_asr_ready_audio(
@@ -668,12 +740,14 @@ def export_asr_ready_audio(
         os.replace(stage_wav, dest_wav)
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
-    desc = probe_media_descriptor(
-        dest_wav,
-        allow_ffmpeg=True,
-        ffprobe_bin=ffprobe_bin,
-        subprocess_runner=subprocess_runner,
-    )
+    desc = _probe_wav_descriptor_stdlib(dest_wav)
+    if desc is None:
+        desc = probe_media_descriptor(
+            dest_wav,
+            allow_ffmpeg=True,
+            ffprobe_bin=ffprobe_bin,
+            subprocess_runner=subprocess_runner,
+        )
     return {
         "status": "ready_for_downstream_asr_not_executed",
         "asr_executed": False,
@@ -991,31 +1065,34 @@ def build_multimodal_bundle(
             dur_ms = keyframe_desc.get("duration_ms") or item_meta.get("duration_ms")
             dur_sec = (float(dur_ms) / 1000.0) if dur_ms else None
 
-            if keyframe_source is None:
-                kf_info: dict[str, Any] = {
-                    "status": "skipped_non_video",
-                    "reason": f"item type is '{item_meta.get('type')}'",
-                    "frames": [],
-                }
-            elif not extract_keyframes:
-                kf_info = {"status": "skipped_disabled", "reason": "keyframes disabled by flag", "frames": []}
-            else:
-                rem_for_kf = max(0, max_bundle_bytes - _compute_dir_bytes(stage_dir))
-                eff_kf_budget = min(max_total_keyframe_bytes, rem_for_kf)
-                if eff_kf_budget <= 0:
-                    kf_info = {
-                        "status": "skipped_exceeds_max_bytes",
-                        "reason": f"remaining bundle budget ({rem_for_kf} bytes) exhausted before keyframes",
-                        "frames": [],
-                    }
-                else:
-                    kf_dir = (
-                        stage_dir / "keyframes" / f"item_{item_index:02d}"
-                        if item_index is not None
-                        else stage_dir / "keyframes"
-                    )
-                    kf_rel_prefix = f"keyframes/item_{item_index:02d}" if item_index is not None else "keyframes"
-                    kf_info = extract_stratified_scene_keyframes(
+            can_run_kf = keyframe_source is not None and extract_keyframes
+            can_run_asr = prepare_asr_audio and (is_video or is_live_photo_motion or item_meta.get("type") == "audio")
+            rem_total_before_deriv = max(0, max_bundle_bytes - _compute_dir_bytes(stage_dir))
+            eff_kf_budget = min(max_total_keyframe_bytes, rem_total_before_deriv) if can_run_kf else 0
+            eff_wav_cap_parallel = min(max_asr_wav_bytes, rem_total_before_deriv) if can_run_asr else 0
+            overlap_kf_and_asr = (
+                allow_ffmpeg
+                and can_run_kf
+                and can_run_asr
+                and eff_kf_budget > 0
+                and eff_wav_cap_parallel > 44
+                and rem_total_before_deriv >= (eff_kf_budget + eff_wav_cap_parallel)
+            )
+
+            if overlap_kf_and_asr:
+                assert keyframe_source is not None
+                kf_dir = (
+                    stage_dir / "keyframes" / f"item_{item_index:02d}"
+                    if item_index is not None
+                    else stage_dir / "keyframes"
+                )
+                kf_rel_prefix = f"keyframes/item_{item_index:02d}" if item_index is not None else "keyframes"
+                wav_name = f"audio_asr_16k_item_{item_index:02d}.wav" if item_index is not None else "audio_asr_16k.wav"
+                asr_dest = resolve_jailed_path(stage_dir, wav_name, allow_subdirs=False)
+                asr_source = saved_audio or (saved_motion if is_live_photo_motion else saved_media)
+                with ThreadPoolExecutor(max_workers=2) as deriv_pool:
+                    kf_fut = deriv_pool.submit(
+                        extract_stratified_scene_keyframes,
                         keyframe_source,
                         kf_dir,
                         allow_ffmpeg=allow_ffmpeg,
@@ -1029,31 +1106,87 @@ def build_multimodal_bundle(
                         relative_prefix=kf_rel_prefix,
                         subprocess_runner=subprocess_runner,
                     )
-
-            if not prepare_asr_audio:
-                asr_info: dict[str, Any] = {"status": "skipped_disabled", "asr_executed": False}
-            elif not is_video and not is_live_photo_motion and item_meta.get("type") != "audio":
-                asr_info = {"status": "skipped_no_audio", "asr_executed": False}
-            else:
-                wav_name = f"audio_asr_16k_item_{item_index:02d}.wav" if item_index is not None else "audio_asr_16k.wav"
-                asr_dest = resolve_jailed_path(stage_dir, wav_name, allow_subdirs=False)
-                asr_source = saved_audio or (saved_motion if is_live_photo_motion else saved_media)
-                rem_for_wav = max(0, max_bundle_bytes - _compute_dir_bytes(stage_dir))
-                eff_wav_cap = min(max_asr_wav_bytes, rem_for_wav)
-                asr_info = export_asr_ready_audio(
-                    asr_source,
-                    asr_dest,
-                    allow_ffmpeg=allow_ffmpeg,
-                    ffmpeg_bin=tools["ffmpeg_path"],
-                    ffprobe_bin=tools["ffprobe_path"],
-                    duration_sec=dur_sec,
-                    max_wav_bytes=eff_wav_cap,
-                    subprocess_runner=subprocess_runner,
-                )
+                    asr_fut = deriv_pool.submit(
+                        export_asr_ready_audio,
+                        asr_source,
+                        asr_dest,
+                        allow_ffmpeg=allow_ffmpeg,
+                        ffmpeg_bin=tools["ffmpeg_path"],
+                        ffprobe_bin=tools["ffprobe_path"],
+                        duration_sec=dur_sec,
+                        max_wav_bytes=eff_wav_cap_parallel,
+                        subprocess_runner=subprocess_runner,
+                    )
+                    kf_info = kf_fut.result()
+                    asr_info = asr_fut.result()
                 if asr_info.get("status") == "skipped_exceeds_max_bytes" and asr_info.get("reason"):
                     warn_msg = f"ASR WAV skipped: {asr_info['reason']}"
                     if warn_msg not in bundle_warnings:
                         bundle_warnings.append(warn_msg)
+            else:
+                if keyframe_source is None:
+                    kf_info = {
+                        "status": "skipped_non_video",
+                        "reason": f"item type is '{item_meta.get('type')}'",
+                        "frames": [],
+                    }
+                elif not extract_keyframes:
+                    kf_info = {"status": "skipped_disabled", "reason": "keyframes disabled by flag", "frames": []}
+                else:
+                    rem_for_kf = max(0, max_bundle_bytes - _compute_dir_bytes(stage_dir))
+                    eff_kf_budget = min(max_total_keyframe_bytes, rem_for_kf)
+                    if eff_kf_budget <= 0:
+                        kf_info = {
+                            "status": "skipped_exceeds_max_bytes",
+                            "reason": f"remaining bundle budget ({rem_for_kf} bytes) exhausted before keyframes",
+                            "frames": [],
+                        }
+                    else:
+                        kf_dir = (
+                            stage_dir / "keyframes" / f"item_{item_index:02d}"
+                            if item_index is not None
+                            else stage_dir / "keyframes"
+                        )
+                        kf_rel_prefix = f"keyframes/item_{item_index:02d}" if item_index is not None else "keyframes"
+                        kf_info = extract_stratified_scene_keyframes(
+                            keyframe_source,
+                            kf_dir,
+                            allow_ffmpeg=allow_ffmpeg,
+                            ffmpeg_bin=tools["ffmpeg_path"],
+                            duration_sec=dur_sec,
+                            scene_threshold=scene_threshold,
+                            max_frames=max_keyframes,
+                            min_gap_sec=min_gap_sec,
+                            max_total_bytes=eff_kf_budget,
+                            cues=parsed_cues or None,
+                            relative_prefix=kf_rel_prefix,
+                            subprocess_runner=subprocess_runner,
+                        )
+
+                if not prepare_asr_audio:
+                    asr_info = {"status": "skipped_disabled", "asr_executed": False}
+                elif not is_video and not is_live_photo_motion and item_meta.get("type") != "audio":
+                    asr_info = {"status": "skipped_no_audio", "asr_executed": False}
+                else:
+                    wav_name = f"audio_asr_16k_item_{item_index:02d}.wav" if item_index is not None else "audio_asr_16k.wav"
+                    asr_dest = resolve_jailed_path(stage_dir, wav_name, allow_subdirs=False)
+                    asr_source = saved_audio or (saved_motion if is_live_photo_motion else saved_media)
+                    rem_for_wav = max(0, max_bundle_bytes - _compute_dir_bytes(stage_dir))
+                    eff_wav_cap = min(max_asr_wav_bytes, rem_for_wav)
+                    asr_info = export_asr_ready_audio(
+                        asr_source,
+                        asr_dest,
+                        allow_ffmpeg=allow_ffmpeg,
+                        ffmpeg_bin=tools["ffmpeg_path"],
+                        ffprobe_bin=tools["ffprobe_path"],
+                        duration_sec=dur_sec,
+                        max_wav_bytes=eff_wav_cap,
+                        subprocess_runner=subprocess_runner,
+                    )
+                    if asr_info.get("status") == "skipped_exceeds_max_bytes" and asr_info.get("reason"):
+                        warn_msg = f"ASR WAV skipped: {asr_info['reason']}"
+                        if warn_msg not in bundle_warnings:
+                            bundle_warnings.append(warn_msg)
 
             media_obj: dict[str, Any] = {
                 "item_id": item_meta.get("id"),
