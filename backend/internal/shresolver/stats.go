@@ -160,6 +160,7 @@ type StatsSnapshot struct {
 	Enabled        bool                 `json:"enabled"`
 	Mode           string               `json:"mode"`
 	WaitingWorkers int                  `json:"waiting_workers"`
+	ConnectedNodes int                  `json:"connected_nodes"`
 	QueuedTasks    int                  `json:"queued_tasks"`
 	PendingTasks   int                  `json:"pending_tasks"`
 	Total          ChannelStatsSnapshot `json:"total"`

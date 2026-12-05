@@ -166,6 +166,7 @@ type ShanghaiStatsSnapshot struct {
 	Enabled        bool                      `json:"enabled"`
 	Mode           string                    `json:"mode"`
 	WaitingWorkers int                       `json:"waiting_workers"`
+	ConnectedNodes int                       `json:"connected_nodes"`
 	QueuedTasks    int                       `json:"queued_tasks"`
 	PendingTasks   int                       `json:"pending_tasks"`
 	Total          ShanghaiChannelStats      `json:"total"`
@@ -307,6 +308,7 @@ func toAPIShanghaiStats(in shresolver.StatsSnapshot) ShanghaiStatsSnapshot {
 		Enabled:        in.Enabled,
 		Mode:           in.Mode,
 		WaitingWorkers: in.WaitingWorkers,
+		ConnectedNodes: in.ConnectedNodes,
 		QueuedTasks:    in.QueuedTasks,
 		PendingTasks:   in.PendingTasks,
 		Total:          toAPIShanghaiChannelStats(in.Total),
