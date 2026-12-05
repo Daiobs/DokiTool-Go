@@ -2204,6 +2204,16 @@ test("PR A2: validation guards (isValidStatsSnapshot, isValidYouTubeHelperStats,
     ),
     false,
   );
+  // shanghai.connected_nodes: valid non-neg int accepted; negative or string rejected; undefined accepted for rolling upgrades
+  const withNodes = createRichStatsSnapshot();
+  withNodes.shanghai = { ...withNodes.shanghai, connected_nodes: 2 };
+  assert.equal(statsTypes.isValidStatsSnapshot(withNodes), true);
+  const badNegNodes = createRichStatsSnapshot();
+  badNegNodes.shanghai = { ...badNegNodes.shanghai, connected_nodes: -1 };
+  assert.equal(statsTypes.isValidStatsSnapshot(badNegNodes), false);
+  const badStrNodes = createRichStatsSnapshot();
+  badStrNodes.shanghai = { ...badStrNodes.shanghai, connected_nodes: "sh-1" };
+  assert.equal(statsTypes.isValidStatsSnapshot(badStrNodes), false);
 
   // formatYouTubeHelperBadge across all precedence states
   assert.equal(statsTypes.YOUTUBE_HELPER_CHALLENGE_LRU_CAPACITY, 4096);

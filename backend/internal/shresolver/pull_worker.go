@@ -38,6 +38,8 @@ type PullWorker struct {
 	origin             string
 	token              string
 	workers            int
+	nodeID             string
+	nodeRegion         string
 	control            fetch.Executor
 	detail             fetch.Executor
 	bilibili           fetch.Executor
@@ -104,6 +106,32 @@ func (w *PullWorker) BilibiliDASHEnabled() bool {
 	return w != nil && w.bilibiliDASH
 }
 
+// WithNodeIdentity sets optional low-cardinality ASCII node identity and region
+// labels sent on ClaimPath for multi-node load balancing and visibility. Empty
+// values omit the corresponding headers for full backward compatibility.
+func (w *PullWorker) WithNodeIdentity(nodeID, region string) (*PullWorker, error) {
+	if w == nil {
+		return nil, errors.New("invalid Shanghai pull worker")
+	}
+	cleanNode := ""
+	if nodeID != "" {
+		cleanNode = NormalizeNodeSlug(nodeID)
+		if cleanNode == "" || cleanNode != nodeID {
+			return nil, errors.New("node-id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+		}
+	}
+	cleanRegion := ""
+	if region != "" {
+		cleanRegion = NormalizeNodeSlug(region)
+		if cleanRegion == "" || cleanRegion != region {
+			return nil, errors.New("region must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+		}
+	}
+	w.nodeID = cleanNode
+	w.nodeRegion = cleanRegion
+	return w, nil
+}
+
 // WithWorkers configures the number of concurrent pull lease loops within
 // [MinPullWorkers, MaxPullWorkers].
 func (w *PullWorker) WithWorkers(n int) (*PullWorker, error) {
@@ -133,6 +161,12 @@ func (w *PullWorker) post(ctx context.Context, path string, body []byte, timeout
 		}
 		if tasks := w.supportedTasksHeader(); tasks != "" {
 			h.Set(TasksHeader, tasks)
+		}
+		if w.nodeID != "" {
+			h.Set(NodeIDHeader, w.nodeID)
+		}
+		if w.nodeRegion != "" {
+			h.Set(NodeRegionHeader, w.nodeRegion)
 		}
 	}
 	resp, err := w.control.Do(ctx, fetch.Request{URL: target, Method: http.MethodPost, Body: body, Header: h,

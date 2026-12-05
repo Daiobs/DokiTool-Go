@@ -287,6 +287,7 @@ export interface ShanghaiStatsSnapshot {
   enabled: boolean;
   mode: string;
   waiting_workers: number;
+  connected_nodes?: number;
   queued_tasks: number;
   pending_tasks: number;
   total: ShanghaiChannelStats;

@@ -392,6 +392,26 @@ func newShanghaiParsers(executor fetch.Executor, japan *probe.Probe, shanghai do
 	return douyinParser, bilibiliParser.WithDASH(bilibiliDASH).WithViewCache(bilibili.DefaultViewCacheTTL, bilibili.DefaultViewCacheMaxEntries)
 }
 
+func parseShanghaiPullConfig(getenv func(string) string) (shresolver.PullBrokerConfig, error) {
+	var cfg shresolver.PullBrokerConfig
+	if raw := strings.TrimSpace(getenv("DOKITOOL_SHANGHAI_PULL_MAX_WORKERS")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < shresolver.MinPullCapacity || v > shresolver.MaxPullCapacity {
+			return shresolver.PullBrokerConfig{}, fmt.Errorf("DOKITOOL_SHANGHAI_PULL_MAX_WORKERS must be an integer between %d and %d", shresolver.MinPullCapacity, shresolver.MaxPullCapacity)
+		}
+		cfg.MaxCapacity = v
+	}
+	if raw := strings.TrimSpace(getenv("DOKITOOL_SHANGHAI_PULL_QUEUE_WAIT")); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < 0 || d > shresolver.MaxPullQueueWait {
+			return shresolver.PullBrokerConfig{}, fmt.Errorf("DOKITOOL_SHANGHAI_PULL_QUEUE_WAIT must be a duration between 0s and %s", shresolver.MaxPullQueueWait)
+		}
+		cfg.QueueWait = d
+		cfg.QueueWaitSet = true
+	}
+	return cfg, nil
+}
+
 // An existing #27 endpoint remains opt-in for direct mode. Pull never invokes that endpoint.
 // Bilibili resolution via Shanghai defaults to disabled unless DOKITOOL_SHANGHAI_BILIBILI is true.
 func configureShanghai(executor fetch.Executor, getenv func(string) string) (douyin.OriginalResolver, http.Handler, error) {
@@ -436,7 +456,11 @@ func configureShanghai(executor fetch.Executor, getenv func(string) string) (dou
 				return nil, nil, errors.New("pull mode requires a dedicated control credential")
 			}
 		}
-		broker, err := shresolver.NewPullBroker(token)
+		pullCfg, err := parseShanghaiPullConfig(getenv)
+		if err != nil {
+			return nil, nil, err
+		}
+		broker, err := shresolver.NewPullBrokerWithConfig(token, pullCfg)
 		if err != nil {
 			return nil, nil, err
 		}

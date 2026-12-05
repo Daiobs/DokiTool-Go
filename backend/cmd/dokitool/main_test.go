@@ -2892,3 +2892,99 @@ func TestSetRuntimeCompartmentLimitsSyncsEJSSandbox(t *testing.T) {
 		t.Fatalf("unexpected ops: %v", ops)
 	}
 }
+
+func TestConfigureShanghaiPullMultiNodeEnvConfig(t *testing.T) {
+	token := strings.Repeat("p", 32)
+
+	// Defaults when env vars unset.
+	res, _, err := configureShanghai(nil, func(k string) string {
+		switch k {
+		case "DOKITOOL_SHANGHAI_MODE":
+			return "pull"
+		case "DOKITOOL_SHANGHAI_PULL_TOKEN":
+			return token
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("default pull configureShanghai failed: %v", err)
+	}
+	broker, ok := res.(*shresolver.PullBroker)
+	if !ok {
+		t.Fatalf("expected *shresolver.PullBroker, got %T", res)
+	}
+	if broker.MaxCapacity() != shresolver.DefaultPullCapacity || broker.QueueWait() != shresolver.DefaultPullQueueWait {
+		t.Fatalf("default pull broker cap=%d wait=%v, want %d/%v", broker.MaxCapacity(), broker.QueueWait(), shresolver.DefaultPullCapacity, shresolver.DefaultPullQueueWait)
+	}
+
+	// Explicit multi-node capacity (32) + queue wait (600ms) and explicit 0s queue wait.
+	for _, tc := range []struct {
+		maxW     string
+		wait     string
+		wantCap  int
+		wantWait time.Duration
+	}{
+		{"32", "600ms", 32, 600 * time.Millisecond},
+		{"64", "0s", 64, 0},
+		{"1", "1500ms", 1, 1500 * time.Millisecond},
+	} {
+		res, _, err := configureShanghai(nil, func(k string) string {
+			switch k {
+			case "DOKITOOL_SHANGHAI_MODE":
+				return "pull"
+			case "DOKITOOL_SHANGHAI_PULL_TOKEN":
+				return token
+			case "DOKITOOL_SHANGHAI_PULL_MAX_WORKERS":
+				return tc.maxW
+			case "DOKITOOL_SHANGHAI_PULL_QUEUE_WAIT":
+				return tc.wait
+			default:
+				return ""
+			}
+		})
+		if err != nil {
+			t.Fatalf("configureShanghai(%+v) failed: %v", tc, err)
+		}
+		b := res.(*shresolver.PullBroker)
+		if b.MaxCapacity() != tc.wantCap || b.QueueWait() != tc.wantWait {
+			t.Fatalf("configureShanghai(%+v) got cap=%d wait=%v, want %d/%v", tc, b.MaxCapacity(), b.QueueWait(), tc.wantCap, tc.wantWait)
+		}
+	}
+
+	// Invalid values must be rejected without echoing raw values.
+	for _, badCap := range []string{"0", "-1", "65", "not-a-num"} {
+		_, _, err := configureShanghai(nil, func(k string) string {
+			switch k {
+			case "DOKITOOL_SHANGHAI_MODE":
+				return "pull"
+			case "DOKITOOL_SHANGHAI_PULL_TOKEN":
+				return token
+			case "DOKITOOL_SHANGHAI_PULL_MAX_WORKERS":
+				return badCap
+			default:
+				return ""
+			}
+		})
+		if err == nil || !strings.Contains(err.Error(), "DOKITOOL_SHANGHAI_PULL_MAX_WORKERS") || strings.Contains(err.Error(), badCap) {
+			t.Fatalf("invalid max workers %q error = %v", badCap, err)
+		}
+	}
+	for _, badWait := range []string{"-1ms", "1501ms", "2s", "bad-dur"} {
+		_, _, err := configureShanghai(nil, func(k string) string {
+			switch k {
+			case "DOKITOOL_SHANGHAI_MODE":
+				return "pull"
+			case "DOKITOOL_SHANGHAI_PULL_TOKEN":
+				return token
+			case "DOKITOOL_SHANGHAI_PULL_QUEUE_WAIT":
+				return badWait
+			default:
+				return ""
+			}
+		})
+		if err == nil || !strings.Contains(err.Error(), "DOKITOOL_SHANGHAI_PULL_QUEUE_WAIT") || strings.Contains(err.Error(), badWait) {
+			t.Fatalf("invalid queue wait %q error = %v", badWait, err)
+		}
+	}
+}
