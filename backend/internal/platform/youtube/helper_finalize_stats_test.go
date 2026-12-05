@@ -93,3 +93,64 @@ func TestHelperFinalizeStatsSnapshotTracksCountsAndLatency(t *testing.T) {
 			snap2.FinalizeLatencySumMS, snap2.FinalizeLatencyMaxMS)
 	}
 }
+
+func TestHelperFinalizeSinglePassAndStrictParity(t *testing.T) {
+	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	const playerID = "a1b2c3d4"
+	validBody, err := json.Marshal(map[string]any{
+		"video_id":         "dQw4w9WgXcQ",
+		"player_id":        playerID,
+		"title":            "Parity Test Video",
+		"author":           "Test Channel",
+		"duration_seconds": 42,
+		"formats": []map[string]any{
+			{
+				"itag":     18,
+				"url":      "https://rr1---sn-test.googlevideo.com/videoplayback?expire=1799999999&id=o-ABCDEF0123456789abcdefghijklmnopqrstuvwxyz01&itag=18&mime=video%2Fmp4",
+				"mimeType": `video/mp4; codecs="avc1.42001E, mp4a.40.2"`,
+				"width":    640,
+				"height":   360,
+				"bitrate":  500000,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal valid body: %v", err)
+	}
+
+	run := func(strict bool) (int, []byte) {
+		h, err := NewHelper(noopFetchExecutor{}, &EJSSandbox{}, func() time.Time { return now })
+		if err != nil {
+			t.Fatalf("NewHelper: %v", err)
+		}
+		h.SetStrictContractValidation(strict)
+		if h.StrictContractValidation() != strict {
+			t.Fatalf("StrictContractValidation() = %v, want %v", h.StrictContractValidation(), strict)
+		}
+		h.mu.Lock()
+		h.activeID = playerID
+		h.cache[playerID] = &playerCacheEntry{
+			PlayerID:           playerID,
+			Variant:            "tv",
+			SignatureTimestamp: 20400,
+			PreprocessedDigest: "digest-1",
+			ExpiresAt:          now.Add(2 * time.Hour),
+		}
+		h.mu.Unlock()
+		payload, status := h.Finalize(context.Background(), validBody, false)
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		return status, raw
+	}
+
+	strictStatus, strictRaw := run(true)
+	singleStatus, singleRaw := run(false)
+	if strictStatus != http.StatusOK || singleStatus != strictStatus {
+		t.Fatalf("status mismatch: strict=%d single=%d", strictStatus, singleStatus)
+	}
+	if string(strictRaw) != string(singleRaw) {
+		t.Fatalf("payload mismatch between strict and single-pass finalize")
+	}
+}

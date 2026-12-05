@@ -21,48 +21,70 @@ func SourceUsable(source Object, now int64) bool {
 	return true
 }
 
+// ForEachDeliverySources invokes visit for each ordered alternative-source
+// group in delivery without allocating intermediate slices. Returning false from
+// visit stops traversal early and returns false.
+func ForEachDeliverySources(delivery Object, visit func(Array) bool) bool {
+	if delivery == nil || visit == nil {
+		return true
+	}
+	switch Str(delivery["kind"]) {
+	case "file", "hls", "dash":
+		return visit(Slice(delivery["sources"]))
+	case "segments":
+		if init := Map(delivery["init"]); init != nil {
+			if !visit(Slice(init["sources"])) {
+				return false
+			}
+		}
+		for _, value := range Slice(delivery["pieces"]) {
+			if !visit(Slice(Map(value)["sources"])) {
+				return false
+			}
+		}
+		return true
+	case "mux", "pair":
+		for _, value := range Slice(delivery["resources"]) {
+			if !ForEachDeliverySources(Map(Map(value)["delivery"]), visit) {
+				return false
+			}
+		}
+		return true
+	default:
+		return true
+	}
+}
+
 // DeliverySources returns one ordered alternative-source group per dependency.
 func DeliverySources(delivery Object) []Array {
 	groups := make([]Array, 0)
-	switch Str(delivery["kind"]) {
-	case "file", "hls", "dash":
-		groups = append(groups, Slice(delivery["sources"]))
-	case "segments":
-		if init := Map(delivery["init"]); init != nil {
-			groups = append(groups, Slice(init["sources"]))
-		}
-		for _, value := range Slice(delivery["pieces"]) {
-			groups = append(groups, Slice(Map(value)["sources"]))
-		}
-	case "mux", "pair":
-		for _, value := range Slice(delivery["resources"]) {
-			groups = append(groups, DeliverySources(Map(Map(value)["delivery"]))...)
-		}
-	}
+	ForEachDeliverySources(delivery, func(sources Array) bool {
+		groups = append(groups, sources)
+		return true
+	})
 	return groups
 }
 
 func DeliveryUsable(delivery Object, now int64) bool {
-	groups := DeliverySources(delivery)
-	if len(groups) == 0 {
-		return false
-	}
-	for _, sources := range groups {
-		usable := false
+	sawGroup := false
+	allUsable := ForEachDeliverySources(delivery, func(sources Array) bool {
+		sawGroup = true
 		for _, value := range sources {
 			if SourceUsable(Map(value), now) {
-				usable = true
-				break
+				return true
 			}
 		}
-		if !usable {
-			return false
-		}
-	}
-	return true
+		return false
+	})
+	return sawGroup && allUsable
 }
 
+var emptyCapabilities = []string{}
+
 func DeliveryRequires(delivery Object) []string {
+	if Str(delivery["kind"]) == "file" {
+		return emptyCapabilities
+	}
 	required := map[string]bool{}
 	var visit func(Object)
 	visit = func(d Object) {

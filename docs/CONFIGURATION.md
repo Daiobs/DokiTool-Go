@@ -58,6 +58,7 @@
 | `SNAP_INGRESS_KEY` | 前置反向代理转发客户端真实地址时用于认证边缘请求头的共享密钥 | 是 |
 | `DOKITOOL_TIKTOK_PROXY_URL` | 可选，TikTok 元数据水合页与短链跳转专用轮换出口代理地址（支持 `http://` / `https://` / `socks5://`；仅作用于 `tiktok-page` 与 `tiktok-shortlink`，永不承载 `tiktok-play-302` 或任何媒体流；代理凭据与主机名在错误日志中强制脱敏） | 是 |
 | `DOKITOOL_TIKTOK_DIRECT_RPM` | 可选，TikTok 直连模式（未配置代理时）单出口令牌桶速率护栏（默认 `6` 次/分，设为 `0` 关闭） | 否 |
+| `DOKITOOL_PROXY_POOL` | 可选，控制受控代理出站路径（`standardProxyRoundTrip` / `browserProxyRoundTrip`）是否启用有界 Keep-Alive 连接复用池（默认 `on`，按代理摘要 + 主机端口复用隧道，`IdleConnTimeout=90s`、`MaxIdleConnsPerHost=4`、`MaxConnsPerHost=16`，长连接隧道在空闲超时窗口内会保持会话级出口 IP 粘滞；若使用仅在新建连接时切换出口 IP 的轮换网关，设为 `off` / `false` / `0` 可回退至逐请求短连接并强制每次重建 TCP/CONNECT/TLS）。**仅主服务启动期读取（不支持 `SIGHUP` 热重载），变更后须重启 `dokitool` 主服务生效**（`shanghai-resolver` 不消费此变量） | 否 |
 | `DOKITOOL_SHANGHAI_PULL_TOKEN` | 上海拉取模式下任务认领与结果回传内部路由专用的独立 Bearer 鉴权令牌（不得与其他密钥相同） | 是 |
 | `DOKITOOL_SHANGHAI_TOKEN` | 历史上海入站直连模式下的请求 Bearer 鉴权令牌 | 是 |
 | `DOKITOOL_OWNER_TOKEN` | 个人 `owner` 通道及只读统计接口（`/api/stats`）的私有 Bearer 鉴权令牌（非空时生成隐式 `id: "owner"`、`role: "owner"` 密钥，可与 `DOKITOOL_API_KEYS_FILE` 并存；须为独立凭据且不得与其他密钥或摘要冲突） | 是 |
@@ -85,6 +86,7 @@
 | `DOKITOOL_YTDLP_SITES` | 按逗号分隔指定启用的长尾海外平台标识集合（含未知标识或空项时拒绝启动；已退役标识静默忽略） | 否 |
 | `DOKITOOL_YTDLP_GENERIC_ENABLED` | 控制是否开启两级路由的第二级通用具名提取器兜底（仅响应 `GET /api/parse` 且 `platform=all` 或省略的非目录公网链接，严格禁用 `generic` 盲抓提取器；默认关闭 `false`，传入非布尔值或并发参数越界时拒绝启动；启用后启动阶段严格校验官方 `yt-dlp` 版本与 SHA-256 摘要，若预检失败则记录告警并自动禁用 `yt-dlp` 平台路由、不阻塞纯 Go 国内平台启动，且 `/api/stats` 如实反映 `ytdlp_enabled: false` 与 `ytdlp_generic_enabled: false`） | 否 |
 | `DOKITOOL_YOUTUBE_HELPER` | 控制是否启用 YouTube 浏览器助手上下文与签名结算接口（启用时在启动阶段校验运行时与脚本文件摘要） | 否 |
+| `DOKITOOL_STRICT_CONTRACT_VALIDATION` | 可选，控制解析出口是否启用严格多轮合同校验（默认 `false`，成功响应在 `PublicView` 前执行 O(1) 顶层信封头校验，允许 `PublicView` 规范化重算派生投影字段 `default` / `default_unavailable_reason` / `higher_quality_variants` / `generated_at`，并在 HTTP 出口无条件执行唯一权威 `ValidateEnvelopeAt` 全量校验，错误信封保持立即全量校验；设为 `true` / `1` / `on` 可恢复旧版 3 次中间全量校验以在 `PublicView` 之前拦截适配器派生投影漂移）。**仅主服务启动期读取（不支持 `SIGHUP` 热重载），变更后须重启 `dokitool` 主服务生效**（`shanghai-resolver` 不消费此变量） | 否 |
 
 > **`DOKITOOL_BILIBILI_DASH` 灰度启用与回滚说明**：
 > - **默认安全态（`false` 或未设置）**：`dokitool` 与 `shanghai-resolver` 均严格只发原有的单次 `html5 durl` 请求（零额外 `fnval=4048&try_look=1` 上游请求）；即使上海节点已先开启 `DOKITOOL_BILIBILI_DASH=true`，只要主后端仍为 `false`，主后端会自动忽略上海回传的 DASH 轨道、仅保留原有 `durl` 线路。

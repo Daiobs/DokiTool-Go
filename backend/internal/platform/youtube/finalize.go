@@ -326,7 +326,7 @@ func (h *Helper) Finalize(ctx context.Context, body []byte, debug bool) (resp un
 		EnableHLS:       false,
 	}
 	subtitleAttachments := extractFinalizeSubtitles(decoded.captions, decoded.videoID, time.Unix(nowTime.Unix(), 0).UTC())
-	return buildFinalizeEnvelope(ctx, info, opts, subtitleAttachments, nowTime.Unix(), debug)
+	return buildFinalizeEnvelopeWithStrict(ctx, info, opts, subtitleAttachments, nowTime.Unix(), debug, h.strictContractValidation.Load())
 }
 
 func (h *Helper) solveFinalizeChallenges(
@@ -605,6 +605,10 @@ func applySolvedChallengesToFormats(entries []parsedStreamEntry, nSolved, sigSol
 }
 
 func buildFinalizeEnvelope(ctx context.Context, info *ytengine.Info, opts ytengine.AdaptOptions, subtitleAttachments unified.Array, nowUnix int64, debug bool) (unified.Object, int) {
+	return buildFinalizeEnvelopeWithStrict(ctx, info, opts, subtitleAttachments, nowUnix, debug, false)
+}
+
+func buildFinalizeEnvelopeWithStrict(ctx context.Context, info *ytengine.Info, opts ytengine.AdaptOptions, subtitleAttachments unified.Array, nowUnix int64, debug, strict bool) (unified.Object, int) {
 	if ctx != nil && ctx.Err() != nil {
 		return unified.ContractError("UPSTREAM_TIMEOUT", "YouTube 解析超时，请稍后重试", true), http.StatusGatewayTimeout
 	}
@@ -637,7 +641,11 @@ func buildFinalizeEnvelope(ctx context.Context, info *ytengine.Info, opts ytengi
 			}
 		}
 	}
-	if err := unified.ValidateEnvelopeAt(payload, nowUnix); err != nil {
+	if strict || unified.Str(payload["code"]) != "OK" {
+		if err := unified.ValidateEnvelopeAt(payload, nowUnix); err != nil {
+			return unified.ContractError("INTERNAL_ERROR", "解析接口合同校验失败", false), http.StatusBadGateway
+		}
+	} else if err := unified.ValidateOKEnvelopeHeader(payload); err != nil {
 		return unified.ContractError("INTERNAL_ERROR", "解析接口合同校验失败", false), http.StatusBadGateway
 	}
 	if ctx != nil && ctx.Err() != nil {
