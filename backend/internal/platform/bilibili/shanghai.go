@@ -29,6 +29,15 @@ const (
 	// playurl fetch, and cross-border control-plane RTT).
 	ShanghaiTotalBudget = 3000 * time.Millisecond
 
+	// ShanghaiValidationBudget mirrors shresolver's post-receipt Tokyo DNS validation
+	// window (1.3s) so shanghaiCall.await never aborts a valid late Shanghai receipt
+	// mid-validation (preventing unnecessary overseas fallback and 15s cache-TTL collapse).
+	ShanghaiValidationBudget = 1300 * time.Millisecond
+
+	// ShanghaiAwaitBudget is the outer safety ceiling for shanghaiCall.await, strictly
+	// exceeding shresolver.ResolveBilibiliTotalBudget (3.0s wire + 1.3s validation = 4.3s).
+	ShanghaiAwaitBudget = ShanghaiTotalBudget + ShanghaiValidationBudget + 200*time.Millisecond
+
 	// defaultShanghaiDASHGraceTimeout bounds how long Shanghai waits for the parallel
 	// domestic DASH playurl response once domestic html5 durl has returned valid pieces.
 	// Fits cleanly inside ShanghaiPlayTimeout (2.5s).
@@ -104,13 +113,14 @@ func shanghaiResolverEnabled(resolver ShanghaiResolver) bool {
 }
 
 type shanghaiCall struct {
-	done   chan struct{}
-	mu     sync.Mutex
-	play   *ShanghaiPlay
-	cancel context.CancelFunc
-	finish func(bool)
-	err    error
-	closed bool
+	done        chan struct{}
+	awaitBudget time.Duration
+	mu          sync.Mutex
+	play        *ShanghaiPlay
+	cancel      context.CancelFunc
+	finish      func(bool)
+	err         error
+	closed      bool
 }
 
 func startShanghaiCall(parent context.Context, resolver ShanghaiResolver, bvid string, cid int64) *shanghaiCall {
@@ -202,7 +212,11 @@ func (c *shanghaiCall) await(parent context.Context) (*ShanghaiPlay, func(bool))
 	if c == nil {
 		return nil, nil
 	}
-	timer := time.NewTimer(ShanghaiTotalBudget + 200*time.Millisecond)
+	budget := c.awaitBudget
+	if budget <= 0 {
+		budget = ShanghaiAwaitBudget
+	}
+	timer := time.NewTimer(budget)
 	defer timer.Stop()
 	select {
 	case <-c.done:

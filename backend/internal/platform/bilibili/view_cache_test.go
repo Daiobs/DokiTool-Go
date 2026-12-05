@@ -393,3 +393,127 @@ func BenchmarkBilibiliLegacyWireVsInMemory(b *testing.B) {
 		}
 	})
 }
+
+func TestViewCacheSingleflightCoalescingAndCancellationIsolation(t *testing.T) {
+	if DefaultViewCacheTTL != 300*time.Second {
+		t.Fatalf("DefaultViewCacheTTL = %v, want 300s", DefaultViewCacheTTL)
+	}
+	const (
+		bvid = "BV1sf0000001"
+		now  = int64(1790000000)
+		exp  = now + 3600
+	)
+
+	var (
+		viewCalls   atomic.Int32
+		playCalls   atomic.Int32
+		startedOnce sync.Once
+		started     = make(chan struct{})
+		release     = make(chan struct{})
+	)
+	exec := viewCacheExecFunc(func(ctx context.Context, req fetch.Request) (fetch.Response, error) {
+		if strings.Contains(req.URL, "/x/web-interface/view?") {
+			viewCalls.Add(1)
+			startedOnce.Do(func() { close(started) })
+			select {
+			case <-release:
+				return fetch.Response{StatusCode: 200, Body: makeMultiPartViewResponse(bvid, 6)}, nil
+			case <-ctx.Done():
+				return fetch.Response{}, ctx.Err()
+			}
+		}
+		if strings.Contains(req.URL, "/x/player/playurl?") {
+			playCalls.Add(1)
+			for cid := int64(1001); cid <= 1006; cid++ {
+				if strings.Contains(req.URL, fmt.Sprintf("cid=%d", cid)) {
+					return fetch.Response{StatusCode: 200, Body: makePlayResponseForCID(cid, exp)}, nil
+				}
+			}
+		}
+		return fetch.Response{StatusCode: 404}, nil
+	})
+
+	p := New(exec).WithViewCache(DefaultViewCacheTTL, DefaultViewCacheMaxEntries)
+
+	// Launch 1 leader (which cancels mid-flight) + 5 concurrent multi-P waiters.
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderErrCh := make(chan error, 1)
+	go func() {
+		_, err := p.Parse(leaderCtx, fmt.Sprintf("https://www.bilibili.com/video/%s/?p=1", bvid), now)
+		leaderErrCh <- err
+	}()
+	<-started
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 5)
+	for part := 2; part <= 6; part++ {
+		wg.Add(1)
+		go func(pt int) {
+			defer wg.Done()
+			env, err := p.Parse(context.Background(), fmt.Sprintf("https://www.bilibili.com/video/%s/?p=%d", bvid, pt), now)
+			if err != nil {
+				errs <- fmt.Errorf("p=%d err: %w", pt, err)
+				return
+			}
+			if unified.Str(env["code"]) != "OK" {
+				errs <- fmt.Errorf("p=%d non-OK: %+v", pt, env)
+				return
+			}
+			wantDefault := fmt.Sprintf("%s-p%d", bvid, pt)
+			if got := unified.Str(unified.Map(env["data"])["default_item_id"]); got != wantDefault {
+				errs <- fmt.Errorf("p=%d default_item_id=%q, want %q", pt, got, wantDefault)
+			}
+		}(part)
+	}
+	// Give joiners time to attach to the singleflight group before canceling leader.
+	time.Sleep(25 * time.Millisecond)
+	cancelLeader()
+	if err := <-leaderErrCh; err == nil {
+		t.Fatal("expected canceled leader to receive context error")
+	}
+
+	close(release)
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
+	if viewCalls.Load() != 1 {
+		t.Fatalf("expected 6 concurrent multi-P calls to coalesce into 1 /view call, got %d", viewCalls.Load())
+	}
+	if playCalls.Load() != 5 {
+		t.Fatalf("expected 5 /playurl calls for 5 non-canceled parts, got %d", playCalls.Load())
+	}
+
+	// Verify abandoning ALL waiters cancels the underlying detached flight cleanly.
+	var (
+		cancelObserved = make(chan struct{}, 1)
+		cancelStarted  = make(chan struct{})
+	)
+	pCancel := New(viewCacheExecFunc(func(ctx context.Context, req fetch.Request) (fetch.Response, error) {
+		if strings.Contains(req.URL, "/x/web-interface/view?") {
+			close(cancelStarted)
+			<-ctx.Done()
+			cancelObserved <- struct{}{}
+			return fetch.Response{}, ctx.Err()
+		}
+		return fetch.Response{StatusCode: 404}, nil
+	})).WithViewCache(DefaultViewCacheTTL, DefaultViewCacheMaxEntries)
+
+	onlyCtx, cancelOnly := context.WithCancel(context.Background())
+	doneOnly := make(chan error, 1)
+	go func() {
+		_, err := pCancel.Parse(onlyCtx, "https://www.bilibili.com/video/BV1cancl0001/", now)
+		doneOnly <- err
+	}()
+	<-cancelStarted
+	cancelOnly()
+	if err := <-doneOnly; err == nil {
+		t.Fatal("expected canceled sole waiter to fail")
+	}
+	select {
+	case <-cancelObserved:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("abandoning all singleflight waiters did not cancel detached /view fetch")
+	}
+}

@@ -128,10 +128,11 @@ type Client struct {
 	proxyProvider  ProxyProvider
 	proxyTransport proxyRoundTripFunc
 
-	dial           func(context.Context, string, string) (net.Conn, error)
-	tlsRootCAs     *x509.CertPool
-	maxPoolEntries int
-	dns            *netguard.PublicDNSCache
+	dial            func(context.Context, string, string) (net.Conn, error)
+	tlsRootCAs      *x509.CertPool
+	tlsSessionCache tls.ClientSessionCache
+	maxPoolEntries  int
+	dns             *netguard.PublicDNSCache
 
 	poolMu  sync.Mutex
 	pool    map[transportKey]*list.Element
@@ -175,6 +176,7 @@ func NewWithResolver(r Resolver) *Client {
 	}
 	c := &Client{
 		resolver:            r,
+		tlsSessionCache:     tls.NewLRUClientSessionCache(maxPooledTransports),
 		dns:                 netguard.NewPublicDNSCache(0, maxDNSCacheEntries),
 		pool:                make(map[transportKey]*list.Element),
 		poolLRU:             list.New(),
@@ -554,7 +556,7 @@ func perIPDialTimeout(ctx context.Context, ipCount int) time.Duration {
 // header inspection remains completely isolated per request.
 func (c *Client) pooledRoundTrip(req *http.Request, ips []netip.Addr, policy Policy) (*http.Response, error) {
 	if policy.StrictMediaHeaders {
-		return roundTripWithDialAndRoots(req, ips, policy, c.dialer(), c.tlsRootCAs)
+		return roundTripWithDialRootsAndSessionCache(req, ips, policy, c.dialer(), c.tlsRootCAs, c.tlsSessionCache)
 	}
 	if req == nil || req.URL == nil || len(ips) == 0 || (req.URL.Scheme != "https" && req.URL.Scheme != "http") {
 		return nil, ErrPolicy
@@ -761,6 +763,10 @@ func roundTripWithDial(req *http.Request, ips []netip.Addr, policy Policy, dial 
 }
 
 func roundTripWithDialAndRoots(req *http.Request, ips []netip.Addr, policy Policy, dial func(context.Context, string, string) (net.Conn, error), roots *x509.CertPool) (*http.Response, error) {
+	return roundTripWithDialRootsAndSessionCache(req, ips, policy, dial, roots, nil)
+}
+
+func roundTripWithDialRootsAndSessionCache(req *http.Request, ips []netip.Addr, policy Policy, dial func(context.Context, string, string) (net.Conn, error), roots *x509.CertPool, sessionCache tls.ClientSessionCache) (*http.Response, error) {
 	host, port := req.URL.Hostname(), req.URL.Port()
 	if port == "" {
 		if req.URL.Scheme == "https" {
@@ -828,7 +834,13 @@ func roundTripWithDialAndRoots(req *http.Request, ips []netip.Addr, policy Polic
 			if err != nil {
 				return nil, err
 			}
-			secure := tls.Client(conn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}, RootCAs: roots})
+			secure := tls.Client(conn, &tls.Config{
+				ServerName:         host,
+				MinVersion:         tls.VersionTLS12,
+				NextProtos:         []string{"http/1.1"},
+				RootCAs:            roots,
+				ClientSessionCache: sessionCache,
+			})
 			handshake, cancel := context.WithTimeout(req.Context(), 5*time.Second)
 			defer cancel()
 			if err := secure.HandshakeContext(handshake); err != nil {

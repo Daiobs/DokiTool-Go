@@ -42,6 +42,11 @@ const (
 	defaultValidatorHostLookupLimit       = 1500 * time.Millisecond
 	bilibiliValidatorHostLookupLimit      = 1000 * time.Millisecond
 	defaultValidatorBackupHostLookupLimit = 450 * time.Millisecond
+	// defaultValidatorBackupPostPrimaryGrace bounds how long backup-only mirrors
+	// may continue stalling the response once all primary hosts in the batch have
+	// finished with at least one verified public primary host. Unfinished backup
+	// hosts still fail closed (dropped and counted as DNS timeouts).
+	defaultValidatorBackupPostPrimaryGrace = 180 * time.Millisecond
 	// validatorPostReceiptBudget strictly exceeds defaultValidatorHostLookupLimit
 	// so a single slow Douyin mirror times out cleanly under its per-host limit
 	// without aborting fast mirrors or 4K candidates on a late receipt, while
@@ -56,7 +61,7 @@ const (
 	ResolveOriginalTotalBudget = clientTimeout + validatorPostReceiptBudget
 	ResolveWorkTotalBudget     = WorkTimeout + validatorPostReceiptBudget
 	ResolveBilibiliTotalBudget = BilibiliTimeout + bilibiliValidatorPostReceiptBudget
-	maxValidatorDNSConcurrency = 8
+	maxValidatorDNSConcurrency = 12
 )
 
 var errUnavailable = errors.New("Shanghai original address unavailable")
@@ -166,6 +171,7 @@ type responseValidator struct {
 	hostLookupLimit                time.Duration
 	bilibiliHostLookupLimit        time.Duration
 	backupHostLookupLimit          time.Duration
+	backupPostPrimaryGrace         time.Duration
 	postReceiptBudgetLimit         time.Duration
 	bilibiliPostReceiptBudgetLimit time.Duration
 }
@@ -205,6 +211,13 @@ func (c *responseValidator) backupPerHostLookupLimit(primaryLimit time.Duration)
 		return primaryLimit
 	}
 	return limit
+}
+
+func (c *responseValidator) backupPostPrimaryGraceLimit() time.Duration {
+	if c != nil && c.backupPostPrimaryGrace > 0 {
+		return c.backupPostPrimaryGrace
+	}
+	return defaultValidatorBackupPostPrimaryGrace
 }
 
 func (c *responseValidator) postReceiptBudget() time.Duration {
@@ -1213,21 +1226,38 @@ func (c *responseValidator) checkPublicHostsWithHostLimitsAndTelemetry(ctx conte
 	}
 
 	now := c.currentTime()
-	var misses []string
+	var primaryMisses []string
+	var backupMisses []string
+	var primaryCacheHits int
+	isBackupHost := func(host string) bool {
+		if hostLimits == nil || defaultHostLimit <= 0 {
+			return false
+		}
+		custom := hostLimits[host]
+		return custom > 0 && custom < defaultHostLimit
+	}
 	for _, host := range unique {
 		if c.dnsCache != nil {
 			if cachedIPs, ok := c.dnsCache.get(host, now); ok {
 				if allPublicIPs(cachedIPs) {
 					result[host] = true
 					meta.cacheHits++
+					if !isBackupHost(host) {
+						primaryCacheHits++
+					}
 					continue
 				}
 				c.dnsCache.evict(host)
 			}
 		}
-		misses = append(misses, host)
+		if isBackupHost(host) {
+			backupMisses = append(backupMisses, host)
+		} else {
+			primaryMisses = append(primaryMisses, host)
+		}
 	}
-	if len(misses) == 0 {
+	totalMisses := len(primaryMisses) + len(backupMisses)
+	if totalMisses == 0 {
 		if err := ctx.Err(); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				meta.timedOut = true
@@ -1236,21 +1266,110 @@ func (c *responseValidator) checkPublicHostsWithHostLimitsAndTelemetry(ctx conte
 		}
 		return result, meta, nil
 	}
-	meta.cacheMisses = uint64(len(misses))
+	meta.cacheMisses = uint64(totalMisses)
+
+	// Schedule primary hosts before backup-only mirrors so slow backup lookups
+	// can never starve primary slots, and bound backup tail wait with a short
+	// post-primary grace window once at least one primary host is verified public.
+	misses := make([]string, 0, totalMisses)
+	misses = append(misses, primaryMisses...)
+	misses = append(misses, backupMisses...)
 
 	lookupFn := c.getLookup()
+	grace := c.backupPostPrimaryGraceLimit()
 
 	lookupStart := time.Now()
 	sem := make(chan struct{}, maxValidatorDNSConcurrency)
 	var wg sync.WaitGroup
+	var primaryRemaining atomic.Int32
+	primaryRemaining.Store(int32(len(primaryMisses)))
+	var primaryDoneOnce sync.Once
+	primaryDone := make(chan struct{})
+	markPrimaryFinished := func() {
+		if primaryRemaining.Add(-1) <= 0 {
+			primaryDoneOnce.Do(func() { close(primaryDone) })
+		}
+	}
+	var primarySucceeded atomic.Int32
+	if primaryCacheHits > 0 {
+		primarySucceeded.Store(int32(primaryCacheHits))
+	}
 	var mu sync.Mutex
 	timedOutHosts := make(map[string]bool)
 
-	for _, host := range misses {
+	backupCtx, cancelBackups := context.WithCancel(ctx)
+	defer cancelBackups()
+
+	var watcherWG sync.WaitGroup
+	watcherCtx, stopWatcher := context.WithCancel(ctx)
+	defer stopWatcher()
+
+	if len(backupMisses) > 0 && grace > 0 {
+		if len(primaryMisses) == 0 && primaryCacheHits > 0 {
+			watcherWG.Add(1)
+			go func() {
+				defer watcherWG.Done()
+				timer := time.NewTimer(grace)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+					cancelBackups()
+				case <-watcherCtx.Done():
+				}
+			}()
+		} else if len(primaryMisses) > 0 {
+			watcherWG.Add(1)
+			go func() {
+				defer watcherWG.Done()
+				select {
+				case <-primaryDone:
+					if primarySucceeded.Load() <= 0 {
+						return
+					}
+					timer := time.NewTimer(grace)
+					defer timer.Stop()
+					select {
+					case <-timer.C:
+						cancelBackups()
+					case <-watcherCtx.Done():
+					}
+				case <-watcherCtx.Done():
+				}
+			}()
+		}
+	}
+
+	for idx, host := range misses {
+		isBackup := idx >= len(primaryMisses)
+		hostCtx := ctx
+		if isBackup {
+			hostCtx = backupCtx
+		}
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
+			stopWatcher()
 			wg.Wait()
+			watcherWG.Wait()
+			meta.lookupDur = time.Since(lookupStart)
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) || len(timedOutHosts) > 0 {
+				meta.timedOut = true
+				meta.timedOutHosts = timedOutHosts
+			}
+			return nil, meta, ctx.Err()
+		case <-hostCtx.Done():
+			// Post-primary grace already expired before this backup host even started.
+			// Fail closed and count it as a timed-out backup host while outer ctx stays alive.
+			if ctx.Err() == nil {
+				mu.Lock()
+				result[host] = false
+				timedOutHosts[host] = true
+				mu.Unlock()
+				continue
+			}
+			stopWatcher()
+			wg.Wait()
+			watcherWG.Wait()
 			meta.lookupDur = time.Since(lookupStart)
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) || len(timedOutHosts) > 0 {
 				meta.timedOut = true
@@ -1259,15 +1378,18 @@ func (c *responseValidator) checkPublicHostsWithHostLimitsAndTelemetry(ctx conte
 			return nil, meta, ctx.Err()
 		}
 		wg.Add(1)
-		go func(h string) {
+		go func(h string, backup bool, hCtx context.Context) {
 			defer wg.Done()
+			if !backup && len(primaryMisses) > 0 {
+				defer markPrimaryFinished()
+			}
 			defer func() { <-sem }()
 
 			limit := defaultHostLimit
 			if custom := hostLimits[h]; custom > 0 {
 				limit = custom
 			}
-			ips, err, hostTimedOut := c.lookupHostShared(ctx, lookupFn, h, limit)
+			ips, err, hostTimedOut := c.lookupHostShared(hCtx, lookupFn, h, limit)
 
 			if ctx.Err() != nil {
 				if hostTimedOut || errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -1275,6 +1397,13 @@ func (c *responseValidator) checkPublicHostsWithHostLimitsAndTelemetry(ctx conte
 					timedOutHosts[h] = true
 					mu.Unlock()
 				}
+				return
+			}
+			if backup && hCtx.Err() != nil {
+				mu.Lock()
+				result[h] = false
+				timedOutHosts[h] = true
+				mu.Unlock()
 				return
 			}
 			if err != nil || len(ips) == 0 {
@@ -1297,12 +1426,17 @@ func (c *responseValidator) checkPublicHostsWithHostLimitsAndTelemetry(ctx conte
 				mu.Unlock()
 				return
 			}
+			if !backup {
+				primarySucceeded.Add(1)
+			}
 			mu.Lock()
 			result[h] = true
 			mu.Unlock()
-		}(host)
+		}(host, isBackup, hostCtx)
 	}
 	wg.Wait()
+	stopWatcher()
+	watcherWG.Wait()
 	meta.lookupDur = time.Since(lookupStart)
 	if len(timedOutHosts) > 0 {
 		meta.timedOut = true

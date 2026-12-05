@@ -826,3 +826,39 @@ func TestShanghaiPlayRequestHeadersAndZeroCookie(t *testing.T) {
 		t.Fatalf("Japan playRequest headers unexpectedly modified: %+v", jpReq.Header)
 	}
 }
+
+func TestShanghaiAwaitBudgetCoversWireAndValidationHeadroom(t *testing.T) {
+	if ShanghaiAwaitBudget < ShanghaiTotalBudget+ShanghaiValidationBudget {
+		t.Fatalf("ShanghaiAwaitBudget (%v) must cover wire (%v) + validation (%v)",
+			ShanghaiAwaitBudget, ShanghaiTotalBudget, ShanghaiValidationBudget)
+	}
+	if ShanghaiAwaitBudget < 4300*time.Millisecond {
+		t.Fatalf("ShanghaiAwaitBudget (%v) must exceed shresolver ResolveBilibiliTotalBudget (4.3s)", ShanghaiAwaitBudget)
+	}
+
+	// Verify scaled awaitBudget honors timeout cleanly and aborts child context on overrun.
+	res := &blockingShanghaiResolver{
+		started:  make(chan struct{}),
+		canceled: make(chan error, 1),
+	}
+	call := startShanghaiCall(context.Background(), res, "BV1234567890", 101)
+	call.awaitBudget = 40 * time.Millisecond
+	<-res.started
+	start := time.Now()
+	play, finish := call.await(context.Background())
+	elapsed := time.Since(start)
+	if play != nil || finish != nil {
+		t.Fatalf("expected nil play/finish on await timeout, got play=%+v finishNonNil=%t", play, finish != nil)
+	}
+	if elapsed < 30*time.Millisecond || elapsed > 250*time.Millisecond {
+		t.Fatalf("unexpected await timeout elapsed=%v", elapsed)
+	}
+	select {
+	case err := <-res.canceled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected child ctx canceled on await timeout, got %v", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("await timeout did not cancel child resolver context")
+	}
+}

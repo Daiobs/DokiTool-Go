@@ -37,10 +37,12 @@ type platformTrait struct {
 	// canonicalHTTPSHosts maps lowercase HTTP/HTTPS host aliases to their
 	// canonical HTTPS host when building parseCache keys.
 	canonicalHTTPSHosts map[string]string
-	// normalizeCacheURL optionally canonicalizes equivalent post/reel path shapes
-	// (e.g. Instagram shortlinks, Pinterest regional Pin links); when dropQuery is
-	// true, tracking query parameters are dropped on canonical match.
-	normalizeCacheURL func(source string) (scheme, host, escapedPath string, dropQuery, handled bool)
+	// normalizeCacheURL optionally canonicalizes equivalent post/reel/video path
+	// shapes (e.g. Instagram shortlinks, Pinterest regional Pin links, Bilibili
+	// BV links, Douyin direct aweme links, YouTube watch/Shorts/youtu.be links);
+	// when dropQuery is true, original query parameters are replaced with
+	// canonicalQuery (empty string strips all tracking query parameters).
+	normalizeCacheURL func(source string) (scheme, host, escapedPath, canonicalQuery string, dropQuery, handled bool)
 }
 
 // PlatformGeneric is the internal Tier-2 routing and API-key scope sentinel
@@ -49,39 +51,68 @@ type platformTrait struct {
 // data.platform in unified-v1 responses.
 const PlatformGeneric = "ytdlp_generic"
 
-func normalizeInstagramCacheURL(source string) (string, string, string, bool, bool) {
+func normalizeInstagramCacheURL(source string) (string, string, string, string, bool, bool) {
 	if _, canonical, ok := urlpolicy.ExtractInstagramPostTarget(source); ok {
 		if cu, parseErr := url.Parse(canonical); parseErr == nil {
-			return "https", "www.instagram.com", cu.EscapedPath(), false, true
+			return "https", "www.instagram.com", cu.EscapedPath(), "", false, true
 		}
 	}
-	return "", "", "", false, false
+	return "", "", "", "", false, false
 }
 
-func normalizePinterestCacheURL(source string) (string, string, string, bool, bool) {
+func normalizePinterestCacheURL(source string) (string, string, string, string, bool, bool) {
 	if pinID, canonical, isShortLink, ok := urlpolicy.ExtractPinterestPinTarget(source); ok && !isShortLink && pinID != "" {
 		if cu, parseErr := url.Parse(canonical); parseErr == nil {
-			return "https", "www.pinterest.com", cu.EscapedPath(), true, true
+			return "https", "www.pinterest.com", cu.EscapedPath(), "", true, true
 		}
 	}
-	return "", "", "", false, false
+	return "", "", "", "", false, false
 }
 
-func normalizeTikTokCacheURL(source string) (string, string, string, bool, bool) {
+func normalizeTikTokCacheURL(source string) (string, string, string, string, bool, bool) {
 	if itemID, canonical, isShortLink, ok := urlpolicy.ExtractTikTokItemTarget(source); ok && !isShortLink && itemID != "" {
 		if cu, parseErr := url.Parse(canonical); parseErr == nil {
-			return "https", "www.tiktok.com", cu.EscapedPath(), true, true
+			return "https", "www.tiktok.com", cu.EscapedPath(), "", true, true
 		}
 	}
-	return "", "", "", false, false
+	return "", "", "", "", false, false
+}
+
+func normalizeBilibiliCacheURL(source string) (string, string, string, string, bool, bool) {
+	if _, canonical, ok := urlpolicy.ExtractBilibiliVideoTarget(source); ok {
+		if cu, parseErr := url.Parse(canonical); parseErr == nil {
+			return "https", "www.bilibili.com", cu.EscapedPath(), cu.RawQuery, true, true
+		}
+	}
+	return "", "", "", "", false, false
+}
+
+func normalizeDouyinCacheURL(source string) (string, string, string, string, bool, bool) {
+	if _, canonical, ok := urlpolicy.ExtractDouyinAwemeTarget(source); ok {
+		if cu, parseErr := url.Parse(canonical); parseErr == nil {
+			return "https", "www.douyin.com", cu.EscapedPath(), "", true, true
+		}
+	}
+	return "", "", "", "", false, false
+}
+
+func normalizeYouTubeCacheURL(source string) (string, string, string, string, bool, bool) {
+	if _, canonical, ok := urlpolicy.ExtractYouTubeVideoTarget(source); ok {
+		if cu, parseErr := url.Parse(canonical); parseErr == nil {
+			return "https", "www.youtube.com", cu.EscapedPath(), cu.RawQuery, true, true
+		}
+	}
+	return "", "", "", "", false, false
 }
 
 var platformTraits = map[string]platformTrait{
 	"douyin": {
 		shanghaiFallbackShortTTL: true,
+		normalizeCacheURL:        normalizeDouyinCacheURL,
 	},
 	"bilibili": {
 		shanghaiFallbackShortTTL: true,
+		normalizeCacheURL:        normalizeBilibiliCacheURL,
 	},
 	"pinterest": {
 		normalizeCacheURL: normalizePinterestCacheURL,
@@ -113,6 +144,7 @@ var platformTraits = map[string]platformTrait{
 			"youtube.com":     "www.youtube.com",
 			"m.youtube.com":   "www.youtube.com",
 		},
+		normalizeCacheURL: normalizeYouTubeCacheURL,
 	},
 	"instagram": {
 		slowEngine:      true,
@@ -150,15 +182,15 @@ func traitsForPlatform(platform string) platformTrait {
 	return platformTraits[platform]
 }
 
-func normalizePlatformCacheURL(platform, source, scheme, host, escapedPath string) (string, string, string, bool) {
+func normalizePlatformCacheURL(platform, source, scheme, host, escapedPath string) (string, string, string, string, bool) {
 	traits := traitsForPlatform(platform)
 	if traits.normalizeCacheURL != nil {
-		if s, h, p, dropQuery, ok := traits.normalizeCacheURL(source); ok {
-			return s, h, p, dropQuery
+		if s, h, p, q, dropQuery, ok := traits.normalizeCacheURL(source); ok {
+			return s, h, p, q, dropQuery
 		}
 	}
 	if canonicalHost, ok := traits.canonicalHTTPSHosts[host]; ok {
-		return "https", canonicalHost, escapedPath, false
+		return "https", canonicalHost, escapedPath, "", false
 	}
-	return scheme, host, escapedPath, false
+	return scheme, host, escapedPath, "", false
 }

@@ -934,3 +934,163 @@ func TestBackupMirrorShortDNSTimeoutAndPrimaryIsolation(t *testing.T) {
 		}
 	})
 }
+
+func TestPostPrimaryBackupGraceCutoffAndBilibiliBudgetAlignment(t *testing.T) {
+	// 1. Cross-package budget invariant: bilibili.ShanghaiAwaitBudget must strictly
+	//    exceed ResolveBilibiliTotalBudget so late receipts are never killed mid-DNS.
+	if bilibili.ShanghaiAwaitBudget <= ResolveBilibiliTotalBudget {
+		t.Fatalf("bilibili.ShanghaiAwaitBudget (%v) must exceed ResolveBilibiliTotalBudget (%v)",
+			bilibili.ShanghaiAwaitBudget, ResolveBilibiliTotalBudget)
+	}
+
+	baseTime := time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC)
+	expUnix := baseTime.Add(2 * time.Hour).Unix()
+
+	// 2. Fast primary (15ms) + healthy backup (40ms) + hanging backup:
+	//    with backupLimit=450ms and grace=100ms, finishes near ~115ms (<< 450ms),
+	//    retains primary & healthy backup, drops hanging backup fail-closed, and records DNSHostTimeouts=1.
+	t.Run("fast_primary_cuts_off_hanging_backup_after_grace_while_keeping_healthy_backup", func(t *testing.T) {
+		c, err := NewClient(testEndpoint, wireToken, fetch.New())
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.WithClock(func() time.Time { return baseTime })
+		c.hostLookupLimit = 1000 * time.Millisecond
+		c.backupHostLookupLimit = 450 * time.Millisecond
+		c.backupPostPrimaryGrace = 100 * time.Millisecond
+		c.postReceiptBudgetLimit = 1500 * time.Millisecond
+		c.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+			switch host {
+			case "v26-primary.douyinvod.com":
+				select {
+				case <-time.After(15 * time.Millisecond):
+					return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			case "v26-goodbackup.douyinvod.com":
+				select {
+				case <-time.After(40 * time.Millisecond):
+					return []netip.Addr{netip.MustParseAddr("1.1.1.2")}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			case "v26-hangbackup.douyinvod.com":
+				<-ctx.Done()
+				return nil, ctx.Err()
+			default:
+				return []netip.Addr{netip.MustParseAddr("1.1.1.3")}, nil
+			}
+		})
+
+		objKey := "/video/tos/cn/tos-cn-v-0015c001-alinc2/oGraceTest"
+		primaryURL := "https://v26-primary.douyinvod.com/" + strings.Repeat("1", 32) + "/6a000001" + objKey + "/?a=6383&mime_type=video_mp4"
+		goodBackupURL := "https://v26-goodbackup.douyinvod.com/" + strings.Repeat("2", 32) + "/6a000001" + objKey + "/?a=6383&mime_type=video_mp4"
+		hangBackupURL := "https://v26-hangbackup.douyinvod.com/" + strings.Repeat("3", 32) + "/6a000001" + objKey + "/?a=6383&mime_type=video_mp4"
+
+		payload, _ := json.Marshal(WorkResponse{
+			Protocol: ProtocolV2,
+			AwemeID:  interopAwemeID,
+			Renditions: map[string][]string{
+				objKey: {primaryURL, goodBackupURL, hangBackupURL},
+			},
+			Candidates: []Candidate{},
+		})
+
+		start := time.Now()
+		work, reason, meta, err := c.validateWorkResponseWithTelemetry(context.Background(), interopAwemeID, payload)
+		elapsed := time.Since(start)
+		if err != nil || reason != fallbackReasonNone || work == nil {
+			t.Fatalf("validateWorkResponse failed: err=%v reason=%v work=%+v", err, reason, work)
+		}
+		if elapsed > 300*time.Millisecond {
+			t.Fatalf("post-primary grace did not cut off hanging backup promptly: elapsed=%v (want ~115ms << 450ms)", elapsed)
+		}
+		kept := work.Renditions[objKey]
+		if len(kept) != 2 || kept[0].(map[string]any)["url"] != primaryURL || kept[1].(map[string]any)["url"] != goodBackupURL {
+			t.Fatalf("expected primary + healthy backup kept (hanging backup dropped), got %+v", kept)
+		}
+		if !meta.timedOutHosts["v26-hangbackup.douyinvod.com"] {
+			t.Fatalf("expected hanging backup recorded in timedOutHosts, got %+v", meta.timedOutHosts)
+		}
+	})
+
+	// 3. When primary fails (NXDOMAIN), backup mirror must NOT be cut off early by grace
+	//    and still gets its full backupLimit so the response can recover via backup!
+	t.Run("failed_primary_preserves_full_backup_limit_for_recovery", func(t *testing.T) {
+		c, err := NewClient(testEndpoint, wireToken, fetch.New())
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.WithBilibili(true)
+		c.WithClock(func() time.Time { return baseTime })
+		c.bilibiliHostLookupLimit = 800 * time.Millisecond
+		c.backupHostLookupLimit = 300 * time.Millisecond
+		c.backupPostPrimaryGrace = 40 * time.Millisecond
+		c.bilibiliPostReceiptBudgetLimit = 1000 * time.Millisecond
+		c.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+			if host == "upos-sz-badprimary.bilivideo.com" {
+				return nil, errors.New("nxdomain")
+			}
+			select {
+			case <-time.After(110 * time.Millisecond):
+				return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+
+		const bvid = "BV1uv411q7Mv"
+		const cid int64 = 1001
+		badPrimary := fmt.Sprintf("https://upos-sz-badprimary.bilivideo.com/upgcxcode/12/34/1001/1001-1-80.mp4?deadline=%d", expUnix)
+		recoverBackup := fmt.Sprintf("https://upos-sz-recoverbackup.bilivideo.com/upgcxcode/12/34/1001/1001-1-80.mp4?deadline=%d", expUnix)
+		payload, _ := json.Marshal(bilibili.ShanghaiPlay{
+			BVID:        bvid,
+			CID:         cid,
+			DURLQuality: 80,
+			DURLPieces:  []bilibili.ShanghaiDURLPiece{{URLs: []string{badPrimary, recoverBackup}}},
+		})
+
+		play, _, _, err := c.validateBilibiliResponseWithTelemetry(context.Background(), bvid, cid, payload)
+		if err != nil || play == nil || len(play.DURLPieces) != 1 || len(play.DURLPieces[0].URLs) != 1 || play.DURLPieces[0].URLs[0] != recoverBackup {
+			t.Fatalf("backup recovery failed when primary errored: err=%v play=%+v", err, play)
+		}
+	})
+
+	// 4. Warm primary DNS cache hit + hanging backup mirror drops at grace (~80ms), not backupLimit (450ms).
+	t.Run("cached_primary_cuts_off_hanging_backup_at_grace", func(t *testing.T) {
+		c, err := NewClient(testEndpoint, wireToken, fetch.New())
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.WithClock(func() time.Time { return baseTime })
+		c.hostLookupLimit = 1000 * time.Millisecond
+		c.backupHostLookupLimit = 450 * time.Millisecond
+		c.backupPostPrimaryGrace = 80 * time.Millisecond
+		c.postReceiptBudgetLimit = 1500 * time.Millisecond
+		c.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		// Populate after WithLookupNetIP (which intentionally clears dnsCache).
+		c.dnsCache.put("v26-cachedprimary.douyinvod.com", []netip.Addr{netip.MustParseAddr("1.1.1.1")}, baseTime)
+
+		limits := map[string]time.Duration{
+			"v26-cachedprimary.douyinvod.com": 1000 * time.Millisecond,
+			"v26-hangbackup.douyinvod.com":    450 * time.Millisecond,
+		}
+		start := time.Now()
+		res, meta, err := c.checkPublicHostsWithHostLimitsAndTelemetry(context.Background(),
+			[]string{"v26-cachedprimary.douyinvod.com", "v26-hangbackup.douyinvod.com"}, limits, 1000*time.Millisecond)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if elapsed > 250*time.Millisecond {
+			t.Fatalf("cached primary did not bound hanging backup at grace (~80ms): elapsed=%v", elapsed)
+		}
+		if !res["v26-cachedprimary.douyinvod.com"] || res["v26-hangbackup.douyinvod.com"] || !meta.timedOutHosts["v26-hangbackup.douyinvod.com"] {
+			t.Fatalf("unexpected result/meta: res=%+v meta=%+v", res, meta)
+		}
+	})
+}
