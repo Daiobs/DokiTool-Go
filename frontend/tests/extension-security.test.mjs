@@ -831,7 +831,7 @@ test("urlMatcher: matches all 14 platforms & shortlinks and strictly blocks non-
     "http://www.youtube.com:443/watch?v=I9JvDaciaFk",
     "https://www.share.xiaochuankeji.cn/hybrid/share/post?pid=1", // exact-only domain
     "https://evil.xiaochuankeji.cn/hybrid/share/post?pid=1",
-    "https://web.facebook.com/watch/?v=401590806345712", // exact-only domain
+    "https://touch.facebook.com/watch/?v=401590806345712", // exact-only domain
     "https://www.fb.watch/abc/",
     "https://youtube.com.evil.test/watch?v=I9JvDaciaFk",
     "https://dailymotion.com/video/x8abcde", // retired site

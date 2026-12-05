@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { LATEST_EXTENSION_VERSION } from "../../core/extensionRelease";
 import {
   buildSafeDownloadPath,
   sanitizeSubfolderPrefix,
@@ -71,6 +72,18 @@ const displayLocale = computed<EffectiveExtensionLocale>(() =>
     : normalizeEffectiveExtensionLocale(props.locale),
 );
 const isEn = computed(() => displayLocale.value === "en");
+
+const installedExtensionVersion = computed(() => {
+  const g = globalThis as unknown as {
+    chrome?: { runtime?: { getManifest?: () => { version?: string } } };
+  };
+  const raw = String(
+    g.chrome?.runtime?.getManifest?.()?.version || LATEST_EXTENSION_VERSION || "",
+  )
+    .trim()
+    .replace(/^v/i, "");
+  return raw ? `v${raw}` : "";
+});
 
 const showToken = ref<boolean>(false);
 const testingConnection = ref<boolean>(false);
@@ -174,7 +187,7 @@ function formatConnectionBanner(res: ConnectionCheckResult): {
   text: string;
 } {
   if (res.ok) {
-    const count = res.platformCount ?? 14;
+    const count = res.platformCount ?? 16;
     if (isEn.value) {
       const modeLabel =
         res.authMode === "authenticated" ? "Bearer auth" : "Anonymous";
@@ -391,7 +404,16 @@ onUnmounted(() => {
       <div class="sp-drawer-panel">
         <div class="sp-drawer-hd">
           <div class="sp-drawer-hd__left">
-            <span class="sp-drawer-hd__title">{{ isEn ? "Settings & Auth" : "设置与专属鉴权" }}</span>
+            <span class="sp-drawer-hd__title">
+              {{ isEn ? "Settings & Auth" : "设置与专属鉴权" }}
+              <span
+                v-if="installedExtensionVersion"
+                class="sp-drawer-hd__ver"
+                data-testid="settings-extension-version"
+              >
+                {{ installedExtensionVersion }}
+              </span>
+            </span>
             <span class="sp-drawer-hd__sub">
               {{ isEn ? "Stored locally in extension storage only" : "仅存于本机扩展隔离存储" }}
             </span>
@@ -809,7 +831,20 @@ onUnmounted(() => {
   gap: 2px;
 }
 
+.sp-drawer-hd__ver {
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--sp-border);
+  background: var(--sp-subtle-bg);
+  color: var(--sp-text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
 .sp-drawer-hd__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 13.5px;
   font-weight: 700;
   color: var(--sp-text-primary);

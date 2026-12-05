@@ -173,6 +173,20 @@ const emit = defineEmits([
         ><button
           v-if="
             isYouTubeHelperInstallRequired &&
+            !ytHelperModalDismissed &&
+            !isResolving
+          "
+          type="button"
+          data-yt-helper-install-cta
+          class="rs-btn rs-btn--primary"
+          @click="emit('open-extension')"
+        >
+          <AppIcon class="fas fa-download" /><span>{{
+            t(locale, "reopenUpgradeNotice")
+          }}</span></button
+        ><button
+          v-if="
+            isYouTubeHelperInstallRequired &&
             ytHelperModalDismissed &&
             !isResolving
           "

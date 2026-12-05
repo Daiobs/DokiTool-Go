@@ -59,15 +59,21 @@ export function findBestYouTubeAudioCandidate(
   attachments: Attachment[],
   apiContext: { apiOrigin: string },
   preferredAudioVariant?: ReadyVariant,
-): { variant: ReadyVariant; url: string; ext: "m4a" | "webm" } | null {
-  const candidates: ReadyVariant[] = [];
+): {
+  variant: ReadyVariant;
+  url: string;
+  ext: "m4a" | "webm";
+  sourceId?: string;
+  attachmentId?: string;
+} | null {
+  const candidates: Array<{ variant: ReadyVariant; attachmentId?: string }> = [];
   if (preferredAudioVariant) {
-    candidates.push(preferredAudioVariant);
+    candidates.push({ variant: preferredAudioVariant });
   }
   if (readyItem(item)) {
     for (const v of item.variants) {
       if (readyVariant(v) && v.delivery.kind === "file") {
-        candidates.push(v);
+        candidates.push({ variant: v });
       }
     }
   }
@@ -77,11 +83,14 @@ export function findBestYouTubeAudioCandidate(
       att.resource.delivery.kind === "file"
     ) {
       candidates.push({
-        id: att.id || `att-${att.resource.id || "audio"}`,
-        state: "ready",
-        label: att.title || "原声轨",
-        metadata: att.resource.metadata,
-        delivery: att.resource.delivery,
+        attachmentId: att.id || undefined,
+        variant: {
+          id: att.id || `att-${att.resource.id || "audio"}`,
+          state: "ready",
+          label: att.title || "原声轨",
+          metadata: att.resource.metadata,
+          delivery: att.resource.delivery,
+        },
       });
     }
   }
@@ -90,13 +99,16 @@ export function findBestYouTubeAudioCandidate(
     variant: ReadyVariant;
     url: string;
     ext: "m4a" | "webm";
+    sourceId?: string;
+    attachmentId?: string;
     isPreferred: boolean;
     roleRank: number;
     isM4a: boolean;
     bitrate: number;
     index: number;
   }> = [];
-  for (const cand of candidates) {
+  for (const entry of candidates) {
+    const cand = entry.variant;
     if (seen.has(cand.id) || cand.delivery.kind !== "file") continue;
     seen.add(cand.id);
     const meta = cand.metadata || {};
@@ -128,6 +140,8 @@ export function findBestYouTubeAudioCandidate(
       variant: cand,
       url: sourceUrl(src, apiContext),
       ext,
+      sourceId: src.id || undefined,
+      attachmentId: entry.attachmentId,
       isPreferred: Boolean(preferredAudioVariant && cand.id === preferredAudioVariant.id),
       roleRank: audioTrackRoleRank(cand),
       isM4a: ext === "m4a",
@@ -148,6 +162,8 @@ export function findBestYouTubeAudioCandidate(
     variant: best.variant,
     url: best.url,
     ext: best.ext,
+    ...(best.sourceId ? { sourceId: best.sourceId } : {}),
+    ...(best.attachmentId ? { attachmentId: best.attachmentId } : {}),
   };
 }
 
@@ -159,6 +175,7 @@ export function createYouTubeDownloadController(deps: {
   currentYouTubeHelper: () => YouTubeHelperState | undefined;
   sourceContexts: Map<number, SourceContext>;
   videoRetries: Map<number, (refresh?: boolean) => Promise<boolean>>;
+  refreshable?: (snapshot: ItemSnapshot) => boolean;
   snapshotTarget: (snapshot: ItemSnapshot, item: MediaItem) => DownloadTarget;
   fileSelectionKey: (snapshot: ItemSnapshot) => string | undefined;
   selectionInFlight: (key: string | undefined, exceptId?: number) => boolean;
@@ -196,6 +213,7 @@ export function createYouTubeDownloadController(deps: {
     currentYouTubeHelper,
     sourceContexts,
     videoRetries,
+    refreshable,
     snapshotTarget,
     fileSelectionKey,
     selectionInFlight,
@@ -217,6 +235,12 @@ export function createYouTubeDownloadController(deps: {
     fallbackReason: string | null;
     fallbackMessage?: LocalizedMessage | null;
     startedAt: number;
+    enqueueItem?: (
+      snapshot: ItemSnapshot,
+      retryId?: number,
+      refresh?: boolean,
+      options?: { separateOnly?: boolean },
+    ) => Promise<boolean>;
   }): Promise<boolean> {
     const {
       snapshot,
@@ -227,6 +251,7 @@ export function createYouTubeDownloadController(deps: {
       fallbackReason,
       fallbackMessage,
       startedAt,
+      enqueueItem,
     } = params;
     const videoExt = resolveYouTubeVideoExt(
       videoTarget.variant,
@@ -264,6 +289,7 @@ export function createYouTubeDownloadController(deps: {
         statusText: t("status_yt_preparing_video"),
         statusMessage: createLocalizedMessage("status_yt_preparing_video"),
       });
+    const canRefresh = Boolean(enqueueItem && refreshable?.(snapshot));
     const videoController = new AbortController();
     videoStore.updateDownload(videoTaskId, {
       filename: videoFilename,
@@ -273,7 +299,7 @@ export function createYouTubeDownloadController(deps: {
       abortController: videoController,
       error: null,
       errorMessage: null,
-      refreshAvailable: false,
+      refreshAvailable: canRefresh,
     });
     sourceContexts.set(videoTaskId, {
       routes: videoTarget.routes,
@@ -285,8 +311,12 @@ export function createYouTubeDownloadController(deps: {
         videoTarget.variant.delivery.kind === "file"
           ? videoTarget.variant.delivery.sources
           : [],
+      snapshot,
     });
-    videoRetries.set(videoTaskId, async () => {
+    videoRetries.set(videoTaskId, async (forceRefresh = false) => {
+      if (forceRefresh && enqueueItem) {
+        return enqueueItem(snapshot, videoTaskId, true, { separateOnly: true });
+      }
       await downloadFile(
         videoTarget.url,
         videoFilename,
@@ -309,14 +339,60 @@ export function createYouTubeDownloadController(deps: {
       return true;
     }
 
-    const audioSnapshot = freeze({
+    const audioFilenameSnapshot = freeze({
       ...snapshot,
       item: { ...item, type: "audio" } as MediaItem,
     });
     const audioFilename = filenameFor(
-      audioSnapshot,
+      audioFilenameSnapshot,
       audioCand.ext,
       audioCand.variant,
+    );
+    const audioRefreshSnapshot = audioCand.attachmentId
+      ? freeze({
+          ...snapshot,
+          isAttachment: true,
+          attachmentId: audioCand.attachmentId,
+          item: {
+            id: item.id,
+            type: "audio",
+            title: audioCand.variant.label || item.title,
+            variants: [
+              {
+                id: "resource",
+                state: "ready",
+                metadata: audioCand.variant.metadata,
+                delivery: audioCand.variant.delivery,
+              },
+            ],
+            default: null,
+            default_unavailable_reason: "processing_required",
+          } as MediaItem,
+          choice: {
+            variant_id: "resource",
+            ...(audioCand.sourceId ? { source_id: audioCand.sourceId } : {}),
+          },
+          pinned: Boolean(audioCand.sourceId),
+          selectionKey: JSON.stringify({
+            variant_id: "resource",
+            ...(audioCand.sourceId ? { source_id: audioCand.sourceId } : {}),
+          }),
+        })
+      : freeze({
+          ...snapshot,
+          item,
+          choice: {
+            variant_id: audioCand.variant.id,
+            ...(audioCand.sourceId ? { source_id: audioCand.sourceId } : {}),
+          },
+          pinned: Boolean(audioCand.sourceId),
+          selectionKey: JSON.stringify({
+            variant_id: audioCand.variant.id,
+            ...(audioCand.sourceId ? { source_id: audioCand.sourceId } : {}),
+          }),
+        });
+    const audioCanRefresh = Boolean(
+      enqueueItem && refreshable?.(audioRefreshSnapshot),
     );
     const audioController = new AbortController();
     const audioTaskId = videoStore.addDownload({
@@ -327,19 +403,24 @@ export function createYouTubeDownloadController(deps: {
       statusText: t("status_yt_preparing_audio"),
       statusMessage: createLocalizedMessage("status_yt_preparing_audio"),
       abortController: audioController,
+      refreshAvailable: audioCanRefresh,
     });
     sourceContexts.set(audioTaskId, {
       routes: [audioCand.url],
       selectedUrl: audioCand.url,
       resultVersion: snapshot.version,
       itemId: item.id,
-      variantId: audioCand.variant.id,
+      variantId: audioCand.attachmentId ? "resource" : audioCand.variant.id,
       sources:
         audioCand.variant.delivery.kind === "file"
           ? audioCand.variant.delivery.sources
           : [],
+      snapshot: audioRefreshSnapshot,
     });
-    videoRetries.set(audioTaskId, async () => {
+    videoRetries.set(audioTaskId, async (forceRefresh = false) => {
+      if (forceRefresh && enqueueItem && audioCanRefresh) {
+        return enqueueItem(audioRefreshSnapshot, audioTaskId, true);
+      }
       await downloadFile(
         audioCand.url,
         audioFilename,
@@ -425,6 +506,7 @@ export function createYouTubeDownloadController(deps: {
         fallbackReason: null,
         fallbackMessage: null,
         startedAt: Date.now(),
+        enqueueItem: params.enqueueItem,
       });
     }
     if (!pair.ok) {
@@ -446,6 +528,7 @@ export function createYouTubeDownloadController(deps: {
         fallbackReason,
         fallbackMessage,
         startedAt: Date.now(),
+        enqueueItem: params.enqueueItem,
       });
     }
 

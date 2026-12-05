@@ -87,6 +87,7 @@ test("single-source backend/config/platforms.json matches generated platform-cat
     "www.facebook.com",
     "facebook.com",
     "m.facebook.com",
+    "web.facebook.com",
     "fb.watch",
   ]);
   assert.deepEqual(fbExtra.display_domains, ["facebook.com", "fb.watch"]);
@@ -236,6 +237,7 @@ test("urlMatcher.ts intentional shortlink/subdomain rules and Facebook exact-hos
     "https://www.facebook.com/watch/?v=647537299265662",
     "https://facebook.com/watch/?v=647537299265662",
     "https://m.facebook.com/watch/?v=647537299265662",
+    "https://web.facebook.com/watch/?v=647537299265662",
     "https://fb.watch/vtkorrRM0p/",
   ]) {
     const matched = urlMatcher.matchSupportedPlatformUrl(okFb);
@@ -246,7 +248,7 @@ test("urlMatcher.ts intentional shortlink/subdomain rules and Facebook exact-hos
     "https://developers.facebook.com/docs/video",
     "https://business.facebook.com/watch/?v=647537299265662",
     "https://graph.facebook.com/v18.0/video",
-    "https://web.facebook.com/watch/?v=647537299265662",
+    "https://touch.facebook.com/watch/?v=647537299265662",
     "https://l.facebook.com/l.php?u=https%3A%2F%2Fexample.com",
     "https://www.fb.watch/vtkorrRM0p/",
     "https://sub.fb.watch/vtkorrRM0p/",

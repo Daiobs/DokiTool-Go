@@ -123,6 +123,7 @@ export const PLATFORM_DOMAIN_SPECS: readonly PlatformDomainSpec[] = [
       "www.facebook.com",
       "facebook.com",
       "m.facebook.com",
+      "web.facebook.com",
       "fb.watch",
     ],
   },
