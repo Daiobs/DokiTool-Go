@@ -154,11 +154,7 @@ func TestSizeProbeCandidateEfficiencyAndGateDNSCache(t *testing.T) {
 	// Wait briefly until waiter B joins inflight
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
-		gateCache.mu.Lock()
-		c := gateCache.inflight["sf-leader-cancel.example"]
-		joined := c != nil && c.waiters >= 2
-		gateCache.mu.Unlock()
-		if joined {
+		if gateCache.cache.InflightWaiters("sf-leader-cancel.example") >= 2 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -223,10 +219,8 @@ func TestGateDNSCacheCanceledStaleLookupDoesNotClobberFreshCache(t *testing.T) {
 				errA <- err
 			}()
 			<-aEntered
-			gateCache.mu.Lock()
-			callA := gateCache.inflight[tc.target]
-			gateCache.mu.Unlock()
-			if callA == nil {
+			callADone := gateCache.cache.InflightDone(tc.target)
+			if callADone == nil {
 				t.Fatal("expected active inflight call for caller A")
 			}
 			cancelA()
@@ -243,7 +237,7 @@ func TestGateDNSCacheCanceledStaleLookupDoesNotClobberFreshCache(t *testing.T) {
 			// Release slow A and deterministically wait for A's defer to close callA.done.
 			close(releaseA)
 			<-aDone
-			<-callA.done
+			<-callADone
 
 			ipsC, err := gateCache.lookupPublicIPs(context.Background(), tc.target, res)
 			if err != nil || len(ipsC) != 1 || ipsC[0] != freshPublic {

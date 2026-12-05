@@ -837,9 +837,9 @@ func TestCloseIdleConnectionsAndConcurrentPoolEviction(t *testing.T) {
 
 func TestShortLivedPublicDNSCacheHitExpiryAndSafetyInvariants(t *testing.T) {
 	// Default New() enables the 30s public DNS cache.
-	if def := New(); def.dnsCacheTTL != defaultDNSCacheTTL || def.maxDNSEntries != maxDNSCacheEntries {
+	if def := New(); def.dns.TTL() != defaultDNSCacheTTL || def.dns.MaxEntries() != maxDNSCacheEntries {
 		t.Fatalf("New() DNS cache defaults = (ttl=%v, max=%d), want (%v, %d)",
-			def.dnsCacheTTL, def.maxDNSEntries, defaultDNSCacheTTL, maxDNSCacheEntries)
+			def.dns.TTL(), def.dns.MaxEntries(), defaultDNSCacheTTL, maxDNSCacheEntries)
 	}
 
 	var (
@@ -872,12 +872,12 @@ func TestShortLivedPublicDNSCacheHitExpiryAndSafetyInvariants(t *testing.T) {
 			return []netip.Addr{ip}, nil
 		}
 	})).WithDNSCache(30 * time.Second)
-	c.now = func() time.Time {
+	c.dns.SetClock(func() time.Time {
 		mu.Lock()
 		defer mu.Unlock()
 		return nowTime
-	}
-	c.maxDNSEntries = 2
+	})
+	c.dns.SetMaxEntries(2)
 	c.transport = func(_ *http.Request, ips []netip.Addr, _ Policy) (*http.Response, error) {
 		return reply(http.StatusOK, nil, ips[0].String()), nil
 	}
@@ -929,14 +929,11 @@ func TestShortLivedPublicDNSCacheHitExpiryAndSafetyInvariants(t *testing.T) {
 		}
 	}
 
-	// 4. Re-check PublicIP on cached entry before dialing (defense-in-depth).
-	c.dnsMu.Lock()
-	if elem, ok := c.dnsCache["api.example.test"]; ok {
-		elem.Value.(*dnsCacheEntry).ips = []netip.Addr{netip.MustParseAddr("127.0.0.1")}
-	}
-	c.dnsMu.Unlock()
-	if _, err := c.Do(context.Background(), Request{URL: "https://api.example.test/recheck", Policy: policy}); !errors.Is(err, ErrPolicy) {
-		t.Fatalf("expected ErrPolicy on tampered cached non-public IP, got %v", err)
+	// 4. Reject non-public IPs fail-closed (defense-in-depth even when Put is attempted directly).
+	c.dns.Invalidate("api.example.test")
+	c.dns.Put("api.example.test", []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nowTime)
+	if c.dns.Has("api.example.test") {
+		t.Fatal("PublicDNSCache.Put must never accept non-public IPs")
 	}
 
 	// 5. Bounded LRU eviction (maxDNSEntries = 2): inserting 3 distinct hosts evicts oldest.
@@ -949,10 +946,8 @@ func TestShortLivedPublicDNSCacheHitExpiryAndSafetyInvariants(t *testing.T) {
 			t.Fatalf("host %s failed: %v", h, err)
 		}
 	}
-	c.dnsMu.Lock()
-	cacheLen := len(c.dnsCache)
-	_, hasHost1 := c.dnsCache["host1.example.test"]
-	c.dnsMu.Unlock()
+	cacheLen := c.dns.Len()
+	hasHost1 := c.dns.Has("host1.example.test")
 	if cacheLen != 2 || hasHost1 {
 		t.Fatalf("expected DNS cache bounded to 2 with host1 evicted, got len=%d hasHost1=%v", cacheLen, hasHost1)
 	}
