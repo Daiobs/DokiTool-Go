@@ -546,7 +546,7 @@ class PhaseB1AgentConcurrencyAndPerfTests(unittest.TestCase):
                 self.wfile.write(payload)
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             base = f"http://127.0.0.1:{srv.server_port}"
@@ -742,7 +742,7 @@ class PhaseB1AgentConcurrencyAndPerfTests(unittest.TestCase):
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _BR1Handler)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             class _FakeBR1Client:
@@ -1028,7 +1028,7 @@ class PhaseB1AgentConcurrencyAndPerfTests(unittest.TestCase):
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _SpinHandler)
         port = srv.server_address[1]
-        st = threading.Thread(target=srv.serve_forever, daemon=True)
+        st = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         st.start()
         try:
             class _FakeSpinClient:
@@ -1237,7 +1237,7 @@ class PhaseB1AgentConcurrencyAndPerfTests(unittest.TestCase):
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _MuxLeakHandler)
         port = srv.server_address[1]
-        st = threading.Thread(target=srv.serve_forever, daemon=True)
+        st = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         st.start()
         try:
             def _make_splitmux_item(iid: str, v_path: str, a_path: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:

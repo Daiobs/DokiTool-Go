@@ -46,10 +46,21 @@ jobs:
           cache-dependency-path: |
             backend/go.mod
             backend/go.sum
+      - name: Restore Go race build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-race-build-${{ runner.os }}-go-${{ hashFiles('backend/go.mod', 'backend/go.sum') }}-${{ hashFiles('backend/**/*.go') }}
+          restore-keys: |
+            go-race-build-${{ runner.os }}-go-${{ hashFiles('backend/go.mod', 'backend/go.sum') }}-
       - name: Install network fixture tools on the disposable runner
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends nftables iproute2 util-linux
+          if command -v nft >/dev/null 2>&1 && command -v ip >/dev/null 2>&1 && command -v unshare >/dev/null 2>&1 && command -v setpriv >/dev/null 2>&1; then
+            echo "Network fixture tools already preinstalled on runner"
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends nftables iproute2 util-linux
+          fi
       - name: Stage the pinned extractor for controlled proxy handshakes
         run: |
           mkdir -p "$RUNNER_TEMP/gateway-bin"

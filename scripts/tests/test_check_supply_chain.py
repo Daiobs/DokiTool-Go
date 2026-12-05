@@ -733,6 +733,47 @@ class CheckSupplyChainOnlineVulnTests(unittest.TestCase):
             self.assertIn("GHSA-1111-2222-3333", out)
             self.assertIn("Supply-chain online-vuln check PASSED", out)
 
+    def test_online_vuln_ecosystems_selector_isolates_scanners_and_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _create_valid_fixture_repo(repo, exceptions=[])
+
+            invoked: list[str] = []
+
+            def tracking_runner(cmd: list[str], cwd: Path) -> csc.CommandResult:
+                invoked.append(cmd[0])
+                if cmd[0] == "npm":
+                    return csc.CommandResult(returncode=0, stdout='{"vulnerabilities":{}}', stderr="")
+                return csc.CommandResult(returncode=0, stdout=_sample_govulncheck_stream(osv_id=None), stderr="")
+
+            res_go = csc.check_online_vuln(
+                repo_root=repo,
+                today=datetime.date(2026, 11, 26),
+                runner=tracking_runner,
+                ecosystems="go",
+            )
+            self.assertTrue(res_go.passed, msg=res_go.violations)
+            self.assertEqual(invoked, ["govulncheck"])
+
+            invoked.clear()
+            res_npm = csc.check_online_vuln(
+                repo_root=repo,
+                today=datetime.date(2026, 11, 26),
+                runner=tracking_runner,
+                ecosystems="npm",
+            )
+            self.assertTrue(res_npm.passed, msg=res_npm.violations)
+            self.assertEqual(invoked, ["npm"])
+
+            res_bad = csc.check_online_vuln(
+                repo_root=repo,
+                today=datetime.date(2026, 11, 26),
+                runner=tracking_runner,
+                ecosystems="python",
+            )
+            self.assertFalse(res_bad.passed)
+            self.assertTrue(any("online-vuln-invalid-ecosystems" in v for v in res_bad.violations))
+
     def test_npm_moderate_only_vuln_passes_when_audit_level_high(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
