@@ -8,11 +8,13 @@ import (
 	"net/netip"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Brilliant666/DokiTool-Go/backend/internal/catalog"
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/unified"
 )
 
@@ -31,7 +33,7 @@ func TestPhaseCFastPoolSteadyStateFairness8sBeforeVsAfter(t *testing.T) {
 		cfg.DisableFastPerPlatformRate = disableFairRate
 
 		rateEnabled, perPlatRate, perPlatBurst := effectiveFastPerPlatformRate(cfg)
-		budget := newFastPlatformBudget(cfg.FastPerPlatformMaxConcurrency, rateEnabled, perPlatRate, perPlatBurst)
+		budget := newFastPlatformBudget(cfg.FastPerPlatformMaxConcurrency, rateEnabled, false, false, perPlatRate, perPlatBurst)
 		p := newConfiguredPoolWithBudget(cfg.Parse, cfg.MaxClients, budget)
 		budget.registerPeer(p)
 
@@ -360,7 +362,7 @@ func TestPhaseCFastPoolIdleBorrowingAndSuddenInnocentArrival(t *testing.T) {
 	cfg.Parse.QueueWait = 0
 
 	rateEnabled, perPlatRate, perPlatBurst := effectiveFastPerPlatformRate(cfg)
-	budget := newFastPlatformBudget(cfg.FastPerPlatformMaxConcurrency, rateEnabled, perPlatRate, perPlatBurst)
+	budget := newFastPlatformBudget(cfg.FastPerPlatformMaxConcurrency, rateEnabled, false, false, perPlatRate, perPlatBurst)
 	p := newConfiguredPoolWithBudget(cfg.Parse, cfg.MaxClients, budget)
 	budget.registerPeer(p)
 
@@ -843,6 +845,346 @@ func TestPhaseCCoalescePoolMultiIPHotspotSingleIPAntiAbuseAndGenerationSafety(t 
 			}); err == nil {
 				t.Fatalf("expected invalid %s=%q to be rejected", tc.k, tc.v)
 			}
+		}
+	})
+}
+
+func TestPhaseC3Platform25RPSLockstepContentionFairness(t *testing.T) {
+	runLockstep := func(platforms []string, perPlatformExplicitRPS float64) (window2to8, steady4to8 map[string]int) {
+		cfg := DefaultAdmissionConfig()
+		cfg.Parse.GlobalRPS = 50
+		cfg.Parse.GlobalBurst = 50
+		cfg.Parse.GlobalConcurrency = 64
+		cfg.Parse.ClientBurst = 1000
+		cfg.Parse.ClientRPS = 1000
+		cfg.Parse.ClientConcurrency = 64
+		cfg.Parse.QueueSize = 0
+		cfg.Parse.QueueWait = 0
+		cfg.FastPerPlatformRPS = perPlatformExplicitRPS
+		cfg.FastPerPlatformBurst = 0
+		if perPlatformExplicitRPS > 0 {
+			cfg.FastPerPlatformBurst = 25
+		}
+		rateEnabled, perRate, perBurst := effectiveFastPerPlatformRate(cfg)
+		fb := newFastPlatformBudget(
+			cfg.FastPerPlatformMaxConcurrency,
+			rateEnabled,
+			cfg.FastPerPlatformRPS > 0,
+			cfg.FastPerPlatformBurst > 0,
+			perRate,
+			perBurst,
+		)
+		p := newConfiguredPoolWithBudget(cfg.Parse, cfg.MaxClients, fb)
+		fb.registerPeer(p)
+
+		base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+		window2to8 = make(map[string]int, len(platforms))
+		steady4to8 = make(map[string]int, len(platforms))
+		// 8 seconds at 25 RPS per platform = 200 ticks @ 40ms intervals:
+		// [2s, 8s) = 150 ticks (includes tail of burst drain), [4s, 8s) = 100 ticks (pure post-burst steady state).
+		for tick := 0; tick < 200; tick++ {
+			now := base.Add(time.Duration(tick) * 40 * time.Millisecond)
+			for idx, plat := range platforms {
+				ip := netip.AddrFrom4([4]byte{198, 51, byte(idx + 1), byte((tick % 200) + 1)})
+				rel, retry, _ := p.acquireContextForPlatform(context.Background(), ip, now, plat)
+				if retry == 0 && rel != nil {
+					rel()
+					if tick >= 50 {
+						window2to8[plat]++
+					}
+					if tick >= 100 {
+						steady4to8[plat]++
+					}
+				}
+			}
+		}
+		return window2to8, steady4to8
+	}
+
+	// 1. Control: explicit static 25 RPS cap (0.5 * GlobalRPS) under 3x25=75 > 50 lockstep starves 3rd platform to 0%.
+	staticW, staticS := runLockstep([]string{"douyin", "xiaohongshu", "pinterest"}, 25)
+	t.Logf("C-R2 static 25 RPS cap (3x25 lockstep): [2s,8s)/150=%+v [4s,8s)/100=%+v", staticW, staticS)
+	if staticW["pinterest"] != 0 || staticS["pinterest"] != 0 {
+		t.Fatalf("expected static 25 RPS control to expose 3rd-platform lockstep starvation, got w=%+v s=%+v", staticW, staticS)
+	}
+
+	// 2. Default auto mode (FastPerPlatformRPS=0): congestion-aware proportional share eliminates starvation
+	// and converges to exact ~1/3 symmetric share (16.67 RPS = 66..67 / 100) in steady state.
+	auto3W, auto3S := runLockstep([]string{"douyin", "xiaohongshu", "pinterest"}, 0)
+	t.Logf("C-R2 auto proportional cap (3x25 lockstep): [2s,8s)/150=%+v [4s,8s)/100=%+v", auto3W, auto3S)
+	for _, plat := range []string{"douyin", "xiaohongshu", "pinterest"} {
+		if auto3W[plat] < 80 {
+			t.Fatalf("3-platform lockstep [2s,8s) starved %s: got %d/150 (all=%+v)", plat, auto3W[plat], auto3W)
+		}
+		if auto3S[plat] < 64 || auto3S[plat] > 70 {
+			t.Fatalf("3-platform lockstep steady [4s,8s) out of range for %s: got %d/100 (all=%+v)", plat, auto3S[plat], auto3S)
+		}
+	}
+
+	// 3. 4-platform lockstep (4x25=100 > 50): each receives exact ~1/4 share (12.5 RPS = 50 / 100) in steady state.
+	auto4W, auto4S := runLockstep([]string{"douyin", "xiaohongshu", "pinterest", "bilibili"}, 0)
+	t.Logf("C-R2 auto proportional cap (4x25 lockstep): [2s,8s)/150=%+v [4s,8s)/100=%+v", auto4W, auto4S)
+	for _, plat := range []string{"douyin", "xiaohongshu", "pinterest", "bilibili"} {
+		if auto4S[plat] < 48 || auto4S[plat] > 52 {
+			t.Fatalf("4-platform lockstep steady [4s,8s) out of range for %s: got %d/100 (all=%+v)", plat, auto4S[plat], auto4S)
+		}
+	}
+
+	// 4. Uncongested workload (1 busy 20 RPS + 4 quiet 0.5 RPS = 22 < 50): busy platform gets 100%, zero false throttling.
+	cfg := DefaultAdmissionConfig()
+	cfg.Parse.GlobalRPS = 50
+	cfg.Parse.GlobalBurst = 50
+	cfg.Parse.ClientBurst = 1000
+	cfg.Parse.ClientRPS = 1000
+	cfg.Parse.ClientConcurrency = 64
+	rateEnabled, perRate, perBurst := effectiveFastPerPlatformRate(cfg)
+	fb := newFastPlatformBudget(cfg.FastPerPlatformMaxConcurrency, rateEnabled, false, false, perRate, perBurst)
+	p := newConfiguredPoolWithBudget(cfg.Parse, cfg.MaxClients, fb)
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	busyOK := 0
+	for tick := 0; tick < 120; tick++ { // 6s @ 20 RPS = 120 reqs
+		now := base.Add(time.Duration(tick) * 50 * time.Millisecond)
+		if tick%40 == 0 {
+			for qIdx, qp := range []string{"xiaohongshu", "pinterest", "bilibili", "kuaishou"} {
+				rel, retry, _ := p.acquireContextForPlatform(context.Background(), netip.AddrFrom4([4]byte{198, 51, 20, byte(qIdx + 1)}), now, qp)
+				if retry == 0 && rel != nil {
+					rel()
+				}
+			}
+		}
+		rel, retry, _ := p.acquireContextForPlatform(context.Background(), netip.AddrFrom4([4]byte{198, 51, 21, byte((tick % 200) + 1)}), now, "douyin")
+		if retry == 0 && rel != nil {
+			rel()
+			busyOK++
+		}
+	}
+	if busyOK != 120 {
+		t.Fatalf("uncongested busy platform was falsely throttled by quiet platforms: %d/120", busyOK)
+	}
+}
+
+func TestPhaseCSameIPAlternatingParseAndCoalesceRespectsInflightAndRateBudget(t *testing.T) {
+	cat, err := catalog.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTime := time.Date(2026, 12, 4, 13, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	curTime := baseTime
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+
+	var (
+		hotMu      sync.Mutex
+		hotEntered chan struct{}
+		hotRelease chan struct{}
+	)
+	resetHot := func() {
+		hotMu.Lock()
+		hotEntered = make(chan struct{})
+		hotRelease = make(chan struct{})
+		hotMu.Unlock()
+	}
+
+	h, err := NewWithCacheConfig(cat, map[string]Adapter{
+		"douyin": AdapterFunc(func(ctx context.Context, src string, now int64) (unified.Object, error) {
+			if strings.Contains(src, "74000000000000099") {
+				hotMu.Lock()
+				ent, rel := hotEntered, hotRelease
+				hotMu.Unlock()
+				select {
+				case <-ent:
+				default:
+					close(ent)
+				}
+				select {
+				case <-rel:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return makeSyntheticEnvelope("douyin", src, now, "", "item-1"), nil
+		}),
+	}, nowFn, nil, DefaultCacheConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultAdmissionConfig()
+	cfg.Parse.ClientConcurrency = 1
+	cfg.Parse.ClientBurst = 4
+	cfg.Parse.ClientRPS = 12.0 / 60 // 0.2 RPS (2 tokens per 10s)
+	cfg.Parse.QueueSize = 0
+	cfg.Parse.QueueWait = 0
+	// Deliberately open Coalesce client bucket wide to prove targetPool.chargeClient
+	// enforces the unified single-IP long-term rate limit across both paths.
+	cfg.Coalesce.ClientBurst = 100
+	cfg.Coalesce.ClientRPS = 100
+	cfg.Coalesce.ClientConcurrency = 1
+
+	entry, err := WithAdmissionConfig(h, nil, "direct", "", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adm := entry.(*admission)
+	adm.now = nowFn
+
+	const (
+		leaderIP = "198.51.100.10:12345"
+		clientIP = "198.51.100.99:54321"
+	)
+
+	// Subtest A: reverse in-flight order (coalesce FIRST -> normal uncached /api/parse SECOND)
+	// MUST reject the 2nd concurrent request with 429 so 1 IP never exceeds ClientConcurrency=1.
+	t.Run("reverse_inflight_coalesce_then_normal_parse_rejected", func(t *testing.T) {
+		resetHot()
+		hotURL := "https://www.douyin.com/video/7400000000000009901"
+		hotReqPath := "/api/parse?schema_version=1.0&url=" + url.QueryEscape(hotURL)
+		otherReqPath := "/api/parse?schema_version=1.0&url=" + url.QueryEscape("https://www.douyin.com/video/7400000000000001101")
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := httptest.NewRequest(http.MethodGet, hotReqPath, nil)
+			r.RemoteAddr = leaderIP
+			entry.ServeHTTP(httptest.NewRecorder(), r)
+		}()
+		hotMu.Lock()
+		ent, rel := hotEntered, hotRelease
+		hotMu.Unlock()
+		<-ent
+
+		coalRec := httptest.NewRecorder()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := httptest.NewRequest(http.MethodGet, hotReqPath, nil)
+			r.RemoteAddr = clientIP
+			entry.ServeHTTP(coalRec, r)
+		}()
+
+		// Wait until clientIP is genuinely active in coalesce pool.
+		deadline := time.Now().Add(2 * time.Second)
+		clientAddr := netip.MustParseAddr("198.51.100.99")
+		for adm.coalesce.clientActive(clientAddr) < 1 {
+			if time.Now().After(deadline) {
+				close(rel)
+				wg.Wait()
+				t.Fatal("timed out waiting for clientIP to enter coalesce pool")
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+
+		// Now send normal uncached /api/parse from the SAME IP while still waiting in coalesce.
+		normalRec := httptest.NewRecorder()
+		normalReq := httptest.NewRequest(http.MethodGet, otherReqPath, nil)
+		normalReq.RemoteAddr = clientIP
+		entry.ServeHTTP(normalRec, normalReq)
+
+		close(rel)
+		wg.Wait()
+
+		if coalRec.Code != http.StatusOK {
+			t.Fatalf("coalesced request expected 200, got %d (%s)", coalRec.Code, coalRec.Body.String())
+		}
+		if normalRec.Code != http.StatusTooManyRequests {
+			t.Fatalf("normal parse while same IP active in coalesce expected 429, got %d (%s)", normalRec.Code, normalRec.Body.String())
+		}
+	})
+
+	// Subtest B: alternating sequential normal /api/parse and coalesce requests from the SAME IP
+	// strictly share Parse.ClientBurst (4) and Parse.ClientRPS (0.2 RPS) with zero 2x amplification.
+	t.Run("alternating_normal_and_coalesce_share_single_ip_rate_budget", func(t *testing.T) {
+		altIP := "198.51.100.77:40000"
+		runCoalescedOnce := func(idx int) int {
+			resetHot()
+			hotURL := fmt.Sprintf("https://www.douyin.com/video/740000000000000995%02d", idx)
+			hotReqPath := "/api/parse?schema_version=1.0&url=" + url.QueryEscape(hotURL)
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				r := httptest.NewRequest(http.MethodGet, hotReqPath, nil)
+				r.RemoteAddr = fmt.Sprintf("198.51.101.%d:12345", idx+1)
+				entry.ServeHTTP(httptest.NewRecorder(), r)
+			}()
+			hotMu.Lock()
+			ent, rel := hotEntered, hotRelease
+			hotMu.Unlock()
+			<-ent
+
+			rec := httptest.NewRecorder()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				r := httptest.NewRequest(http.MethodGet, hotReqPath, nil)
+				r.RemoteAddr = altIP
+				entry.ServeHTTP(rec, r)
+			}()
+			// Give waiter a moment to join or get 429, then release leader.
+			time.Sleep(10 * time.Millisecond)
+			close(rel)
+			wg.Wait()
+			return rec.Code
+		}
+		runNormalOnce := func(idx int) int {
+			rec := httptest.NewRecorder()
+			u := fmt.Sprintf("https://www.douyin.com/video/74000000000000022%02d", idx)
+			r := httptest.NewRequest(http.MethodGet, "/api/parse?schema_version=1.0&url="+url.QueryEscape(u), nil)
+			r.RemoteAddr = altIP
+			entry.ServeHTTP(rec, r)
+			return rec.Code
+		}
+
+		// At t=0: alternate normal & coalesce 10 times -> strictly 4 OK / 6 429 (Parse.ClientBurst = 4).
+		okBurst, rlBurst := 0, 0
+		for i := 0; i < 10; i++ {
+			var code int
+			if i%2 == 0 {
+				code = runNormalOnce(i)
+			} else {
+				code = runCoalescedOnce(i)
+			}
+			switch code {
+			case http.StatusOK:
+				okBurst++
+			case http.StatusTooManyRequests:
+				rlBurst++
+			default:
+				t.Fatalf("burst iter %d unexpected status %d", i, code)
+			}
+		}
+		if okBurst != 4 || rlBurst != 6 {
+			t.Fatalf("alternating burst at t=0: got %d OK / %d 429, want 4 OK / 6 429", okBurst, rlBurst)
+		}
+
+		// Advance +10s (+2.0 tokens at 0.2 RPS): alternate 6 more times -> strictly 2 OK / 4 429.
+		clockMu.Lock()
+		curTime = curTime.Add(10 * time.Second)
+		clockMu.Unlock()
+		okRefill, rlRefill := 0, 0
+		for i := 10; i < 16; i++ {
+			var code int
+			if i%2 == 0 {
+				code = runCoalescedOnce(i)
+			} else {
+				code = runNormalOnce(i)
+			}
+			switch code {
+			case http.StatusOK:
+				okRefill++
+			case http.StatusTooManyRequests:
+				rlRefill++
+			default:
+				t.Fatalf("refill iter %d unexpected status %d", i, code)
+			}
+		}
+		if okRefill != 2 || rlRefill != 4 {
+			t.Fatalf("alternating +10s sustained rate: got %d OK / %d 429, want 2 OK / 4 429", okRefill, rlRefill)
 		}
 	})
 }

@@ -20,23 +20,28 @@ type fastPlatformBudget struct {
 	maxConcurrency    int
 	active            map[string]int
 	rateEnabled       bool
+	explicitRate      bool
+	explicitBurst     bool
 	perPlatformRate   float64
 	perPlatformBurst  float64
 	borrowQuietWindow time.Duration
+	congested         bool
 	buckets           map[string]bucket
-	recentPlat        [2]string
-	recentAt          [2]time.Time
+	lastSeen          map[string]time.Time
 	peers             []*pool
 }
 
-func newFastPlatformBudget(maxConcurrency int, rateEnabled bool, perPlatRate, perPlatBurst float64) *fastPlatformBudget {
+func newFastPlatformBudget(maxConcurrency int, rateEnabled, explicitRate, explicitBurst bool, perPlatRate, perPlatBurst float64) *fastPlatformBudget {
 	b := &fastPlatformBudget{
 		maxConcurrency:    maxConcurrency,
 		active:            make(map[string]int),
 		rateEnabled:       rateEnabled && perPlatRate > 0 && perPlatBurst >= 1,
+		explicitRate:      explicitRate,
+		explicitBurst:     explicitBurst,
 		perPlatformRate:   perPlatRate,
 		perPlatformBurst:  perPlatBurst,
 		borrowQuietWindow: defaultBorrowQuietWindow,
+		lastSeen:          make(map[string]time.Time),
 	}
 	if b.rateEnabled {
 		b.buckets = make(map[string]bucket)
@@ -134,50 +139,36 @@ func (b *fastPlatformBudget) recordSeenLocked(platform string, now time.Time) {
 	if platform == "" {
 		return
 	}
-	if b.recentPlat[0] == platform {
-		if now.After(b.recentAt[0]) {
-			b.recentAt[0] = now
-		}
-		return
+	if b.lastSeen == nil {
+		b.lastSeen = make(map[string]time.Time)
 	}
-	if b.recentPlat[1] == platform {
-		if now.After(b.recentAt[1]) {
-			b.recentAt[1] = now
-		}
-		if !b.recentAt[1].Before(b.recentAt[0]) {
-			b.recentPlat[0], b.recentPlat[1] = b.recentPlat[1], b.recentPlat[0]
-			b.recentAt[0], b.recentAt[1] = b.recentAt[1], b.recentAt[0]
-		}
-		return
-	}
-	if b.recentPlat[0] == "" || !now.Before(b.recentAt[0]) {
-		b.recentPlat[1], b.recentAt[1] = b.recentPlat[0], b.recentAt[0]
-		b.recentPlat[0], b.recentAt[0] = platform, now
-	} else if b.recentPlat[1] == "" || !now.Before(b.recentAt[1]) {
-		b.recentPlat[1], b.recentAt[1] = platform, now
+	if prev, ok := b.lastSeen[platform]; !ok || now.After(prev) {
+		b.lastSeen[platform] = now
 	}
 }
 
-func (b *fastPlatformBudget) otherPlatformActiveRecentlyLocked(platform string, now time.Time) bool {
+func (b *fastPlatformBudget) activePlatformCountLocked(now time.Time) int {
 	win := b.borrowQuietWindow
 	if win <= 0 {
 		win = defaultBorrowQuietWindow
 	}
-	otherAt := b.recentAt[0]
-	otherPlat := b.recentPlat[0]
-	if otherPlat == platform {
-		otherPlat = b.recentPlat[1]
-		otherAt = b.recentAt[1]
+	count := 0
+	for plat, seenAt := range b.lastSeen {
+		if now.Sub(seenAt) <= win {
+			count++
+		} else {
+			delete(b.lastSeen, plat)
+		}
 	}
-	if otherPlat == "" || otherAt.IsZero() {
-		return false
+	if count < 1 {
+		return 1
 	}
-	return now.Sub(otherAt) <= win
+	return count
 }
 
 // observePlatform marks platform as active on the shared fast budget even when
 // a request is rejected by global rate pressure so any flooding platform
-// immediately yields idle borrowing.
+// immediately yields idle borrowing and congestion fair-share tracks it.
 func (b *fastPlatformBudget) observePlatform(platform string, now time.Time) {
 	if b == nil || platform == "" {
 		return
@@ -188,8 +179,12 @@ func (b *fastPlatformBudget) observePlatform(platform string, now time.Time) {
 }
 
 // checkAndConsumeRate enforces per-platform fair rate limits while permitting
-// headroom-guarded idle borrowing when no other platform is competing.
-func (b *fastPlatformBudget) checkAndConsumeRate(platform string, now time.Time, globalAvail, globalBurst float64) (retrySeconds int, allowed bool) {
+// headroom-guarded idle borrowing when solo. When >= 2 platforms are active and
+// the shared global token bucket dips below 50% capacity (e.g. 3+ platforms
+// simultaneously demanding > GlobalRPS), auto-derived per-platform rates tighten
+// proportionally to GlobalRPS / activePlatforms so lockstep arrival order cannot
+// starve any competing platform.
+func (b *fastPlatformBudget) checkAndConsumeRate(platform string, now time.Time, globalAvail, globalBurst, globalRate float64) (retrySeconds int, allowed bool) {
 	if b == nil || platform == "" {
 		return 0, true
 	}
@@ -199,11 +194,31 @@ func (b *fastPlatformBudget) checkAndConsumeRate(platform string, now time.Time,
 	if !b.rateEnabled || b.perPlatformRate <= 0 {
 		return 0, true
 	}
+	activeCount := b.activePlatformCountLocked(now)
+	if activeCount <= 1 || (globalBurst > 0 && globalAvail >= globalBurst*0.75) {
+		b.congested = false
+	} else if globalBurst > 0 && globalAvail < globalBurst*0.50 {
+		b.congested = true
+	}
+	effRate := b.perPlatformRate
+	effBurst := b.perPlatformBurst
+	if activeCount >= 2 && b.congested {
+		if !b.explicitRate && globalRate > 0 {
+			if fair := globalRate / float64(activeCount); fair > 0 && fair < effRate {
+				effRate = fair
+			}
+		}
+		if !b.explicitBurst {
+			if fairBurst := math.Max(1.0, globalBurst/float64(activeCount)); fairBurst < effBurst {
+				effBurst = fairBurst
+			}
+		}
+	}
 	pb := b.buckets[platform]
 	if !pb.at.IsZero() && now.Before(pb.at) {
 		now = pb.at
 	}
-	avail := pb.available(now, b.perPlatformBurst, b.perPlatformRate)
+	avail := pb.available(now, effBurst, effRate)
 	if avail >= 1 {
 		b.buckets[platform] = bucket{tokens: avail - 1, at: now}
 		return 0, true
@@ -215,11 +230,11 @@ func (b *fastPlatformBudget) checkAndConsumeRate(platform string, now time.Time,
 	if globalBurst <= 1 {
 		borrowReserve = globalBurst
 	}
-	if !b.otherPlatformActiveRecentlyLocked(platform, now) && globalAvail-1 >= borrowReserve {
+	if activeCount == 1 && globalAvail-1 >= borrowReserve {
 		b.buckets[platform] = bucket{tokens: avail, at: now}
 		return 0, true
 	}
-	return boundedRetrySeconds(1-avail, b.perPlatformRate), false
+	return boundedRetrySeconds(1-avail, effRate), false
 }
 
 // inflightParseProbe carries a validated snapshot of an active singleflight call
