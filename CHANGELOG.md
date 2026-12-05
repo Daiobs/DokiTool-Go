@@ -4,6 +4,26 @@ All notable user-facing and operational changes to **DokiTool** are documented i
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) starting from the unified `v0.1.0` formal release baseline. Pre-`0.1.0` migration and engineering history is archived in [docs/HISTORY.md](docs/HISTORY.md).
 
+## [0.1.9] - 2026-12-05
+
+Unified `0.1.9` user-perceived latency, API contract & observability hardening, Douyin/YouTube/16-platform UX polish, CI consolidation, and multi-node PullBroker resilience release across the Go backend (Tokyo `dokitool` + Shanghai `shanghai-resolver`, **`shanghai_node_upgrade: required`**), Web SPA (`dokitool-web`, initial JS **`76.2 KB` gzip / `66.7 KB` Brotli**, parse-phase async JS **`72.6 KB` gzip / `62.3 KB` Brotli**), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
+
+### Highlights
+- **Real-User Parse Tail Latency, Deno EJS Pool & Extension Waterfall (`#159`, `#160`, `#162`)**:
+  - Reduced Douyin, Bilibili, and cross-node parse tail latency with redundancy-aware backup DNS pruning (separating pruned backup cancellations from true `dns_host_timeouts` telemetry), aligned `ShanghaiAwaitBudget`, strict media header probe TLS session reuse, and higher parse-cache reuse (`#159`).
+  - Introduced the zero-permission persistent Deno EJS worker pool (`B1-Lite`) and de-serialized the Chrome MV3 extension YouTube parse waterfall to cut cold/warm YouTube wait times (`#160`).
+  - Refined `scripts/prod-smoke/smoke.py` so `optional_with_helper` HTTP `403 UPSTREAM_BLOCKED` downgrades cleanly to `WARN` when the companion helper probe succeeds (`#162`).
+- **Unified-v1 Machine Error Contract, Anti-Abuse Guards & Cold-Latency Observability (`#164`)**:
+  - Closed machine-readable HTTP error contracts (`401 UNAUTHORIZED` + `WWW-Authenticate`, `403 FORBIDDEN`, `404 NOT_FOUND`, `405 METHOD_NOT_ALLOWED`, `409 SCHEMA_VERSION_MISMATCH`, `410 ENDPOINT_GONE`, `413 PAYLOAD_TOO_LARGE`, `415 UNSUPPORTED_MEDIA_TYPE`, plus `502`/`500`/`503` retryable semantics and header-only `X-Request-Id` validation).
+  - Added unauthenticated exact-path `GET /healthz` (with matching `ops/examples/snap.caddy` exact route and `/api/*` JSON `404 NOT_FOUND` static gate), `/api/resolve` cache reuse for non-Bilibili platforms, finalize CSRF and challenge caps, `ejs_pool` / `parse_latency_cold_ms` / daily cold-cache telemetry (excluding `stale-if-error` fallbacks from cold metrics), and `/monitor` Shanghai busy-state fixes.
+- **Douyin 4K/2K Pure-Web UX, Offline MV3 Upgrade Flow & 16-Platform Polish (`#165`)**:
+  - Improved Douyin 4K/2K pure-Web default quality selection and unified backend high-res original dimension thresholds (`probe.IsHighResOriginalDimensions`), added HTTP `200` `routeProbe` stream reuse, and wired YouTube separate-track audio auto-refresh on expired CDN URLs.
+  - Added offline manual-load Chrome MV3 extension upgrade UX (versioned ZIP download filename, embedded `INSTALL-UPGRADE.txt`, duplicate-folder `(1)` pitfall notice, and SidePanel header/settings upgrade prompts) plus 20-check `check-download-headers.py` coverage and cross-platform parsing polish across 16 platforms.
+- **Multi-Node PullBroker Resilience, Graceful Drain & Overseas VPS Monitor Offload (`#161`, `#166`)**:
+  - Evolved `shresolver.PullBroker` for multi-node scaling (`#161`, `#166`) with independent per-node `activeClaims` and `pendingByNode` fairness caps, bounded `nodeLastClaim`/`nodeHealth` state, selective validation-failure cooldown with healthy-sibling protection on both direct-dispatch and queued paths, `X-DokiTool-Shanghai-Remaining-MS` clock-drift header, `PullWorker` graceful shutdown draining, `fetch.WithResponseHeaderTimeout`, configurable cache sizing env vars, and Role A overseas VPS upstream-monitor offload (`--trusted-actor`, `--local-state`, redacted systemd examples).
+- **CI Workflow Consolidation & Speedups (`#163`)**:
+  - Consolidated PR checks into a single `CI/ci-summary` job with SHA-pinned `actions/cache`, `main`-only `warm-go-race-cache` priming, faster `Gateway isolation`, narrowed `upstream-watch`, and faster Python/extension test harnesses.
+
 ## [0.1.8] - 2026-12-05
 
 Unified `0.1.8` Phase B (client large-download throughput, streaming ZIP, adaptive HLS prefetcher, and Web/Extension/Agent architecture debt reduction) + Phase C (server-side lightweight fairness, bounded coalescing, zero-alloc contract egress validation, shared anti-SSRF `netguard`, and controlled proxy connection pooling) release across the Go backend (Tokyo `dokitool` + Shanghai `shanghai-resolver`), Web SPA (`dokitool-web`, initial JS **`76.2 KB` gzip / `66.7 KB` Brotli**, parse-phase async JS **`72.3 KB` gzip / `62.1 KB` Brotli**), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).

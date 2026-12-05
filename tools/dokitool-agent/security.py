@@ -14,7 +14,7 @@ import threading
 from typing import Any, Callable, Mapping, Sequence
 import urllib.parse
 
-AGENT_VERSION = "0.1.8"
+AGENT_VERSION = "0.1.9"
 DEFAULT_API_BASE = "https://snap.dokitool.com"
 HOSTED_PUBLIC_API_HOSTS = frozenset({"snap.dokitool.com", "www.snap.dokitool.com"})
 DEFAULT_USER_AGENT = f"Mozilla/5.0 (compatible; DokiToolAgent/{AGENT_VERSION})"
