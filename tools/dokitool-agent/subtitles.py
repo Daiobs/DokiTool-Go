@@ -4,11 +4,13 @@ Uses Unified-v1 Attachment.track_kind ("manual" | "auto") and Python 3.9+ stdlib
 """
 from __future__ import annotations
 
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import html
 import json
 import math
 import re
+import threading
 import time
 from typing import Any, Sequence
 import urllib.parse
@@ -51,6 +53,8 @@ MAX_CUES = 50_000
 MAX_URLS_PER_TRACK = 4
 DEFAULT_MAX_TRACKS = 8
 HARD_MAX_TRACKS = 16
+DEFAULT_SUBTITLE_MAX_WORKERS = 4
+HARD_MAX_SUBTITLE_WORKERS = 8
 DEFAULT_MAX_TOTAL_SUBTITLE_BYTES = 10 * 1024 * 1024
 DEFAULT_SUBTITLE_TOTAL_TIMEOUT_S = 60.0
 _VTT_TIME_RE = re.compile(
@@ -660,21 +664,104 @@ def render_subtitles(
     return rendered, len(filtered_cues)
 
 
+class _SubtitleUrlCache:
+    """Thread-safe URL byte cache with singleflight deduplication across concurrent track workers."""
+
+    def __init__(self, backing: dict[str, bytes] | None = None) -> None:
+        self._lock = threading.Lock()
+        self._data: dict[str, bytes] = backing if backing is not None else {}
+        self._inflight: dict[str, tuple[threading.Event, list[Any]]] = {}
+
+    def get_or_fetch(
+        self,
+        url: str,
+        *,
+        max_bytes: int,
+        fetch_fn: Any,
+        deadline: float | None = None,
+    ) -> tuple[bytes, bool]:
+        """Return (body_bytes, from_cache). Enforces max_bytes on cached hits too."""
+        is_leader = False
+        slot: tuple[threading.Event, list[Any]]
+        with self._lock:
+            if url in self._data:
+                body = self._data[url]
+                if len(body) > max_bytes:
+                    raise SizeLimitExceededError(f"Cached subtitle exceeded {max_bytes} byte budget")
+                return body, True
+            existing = self._inflight.get(url)
+            if existing is not None:
+                slot = existing
+            else:
+                slot = (threading.Event(), [None, None])  # [body, error]
+                self._inflight[url] = slot
+                is_leader = True
+        if not is_leader:
+            wait_s = max(0.0, deadline - time.monotonic()) if deadline is not None else None
+            if not slot[0].wait(timeout=wait_s):
+                raise TimeoutError("Subtitle extraction exceeded total time budget")
+            if slot[1][1] is not None:
+                raise slot[1][1]
+            body = slot[1][0]
+            if len(body) > max_bytes:
+                raise SizeLimitExceededError(f"Cached subtitle exceeded {max_bytes} byte budget")
+            return body, True
+        try:
+            body = fetch_fn()
+            slot[1][0] = body
+            with self._lock:
+                self._data[url] = body
+                if self._inflight.get(url) is slot:
+                    del self._inflight[url]
+            slot[0].set()
+            return body, False
+        except BaseException as exc:
+            slot[1][1] = exc
+            with self._lock:
+                if self._inflight.get(url) is slot:
+                    del self._inflight[url]
+            slot[0].set()
+            raise
+
+
+class _SharedSubtitleByteBudget:
+    """Thread-safe cumulative byte cap across concurrent subtitle track extractions."""
+
+    def __init__(self, max_total_bytes: int) -> None:
+        self._lock = threading.Lock()
+        self._max_total_bytes = max(0, int(max_total_bytes))
+        self._used = 0
+
+    def remaining(self) -> int:
+        with self._lock:
+            return max(0, self._max_total_bytes - self._used)
+
+    def consume(self, nbytes: int) -> None:
+        with self._lock:
+            if (self._used + nbytes) > self._max_total_bytes:
+                raise SizeLimitExceededError(
+                    f"Total subtitle extraction exceeded {self._max_total_bytes} byte cap"
+                )
+            self._used += nbytes
+
+
 def fetch_and_extract_track(
     track: SubtitleTrack,
     fetcher: SafeHTTPFetcher,
     *,
     output_format: str = "text",
     max_bytes: int = MAX_SUBTITLE_BYTES,
-    url_cache: dict[str, bytes] | None = None,
+    url_cache: dict[str, bytes] | _SubtitleUrlCache | None = None,
     deadline: float | None = None,
     start_sec: float | None = None,
     end_sec: float | None = None,
     anchor_interval_sec: int = DEFAULT_ANCHOR_INTERVAL_SEC,
     offset_chars: int = 0,
     max_chars: int | None = None,
+    abort_event: threading.Event | None = None,
+    shared_budget: _SharedSubtitleByteBudget | None = None,
 ) -> ExtractedSubtitle:
-    """Directly fetch a subtitle track with anti-SSRF, zero-Cookie, 5 MiB hard cap, and optional slicing."""
+    """Directly fetch a subtitle track with anti-SSRF, zero-Cookie, 5 MiB hard cap, fast 5xx fallback, and optional slicing."""
     out_fmt, start_ms, end_ms, interval, eff_offset, eff_max_chars = _validate_slice_options(
         output_format=output_format,
         start_sec=start_sec,
@@ -687,110 +774,154 @@ def fetch_and_extract_track(
     saw_expired = False
     expired_status: int | None = None
     saw_transient_5xx = False
+    saw_rate_limited = False
     last_http_status: int | None = None
-    for url in track.urls[:MAX_URLS_PER_TRACK]:
-        max_attempts = 2
-        for attempt in range(max_attempts):
-            remaining_timeout: float | None = None
-            if deadline is not None:
-                remaining_timeout = deadline - time.monotonic()
-                if remaining_timeout <= 0:
-                    raise SubtitleDownloadError(
-                        "Subtitle extraction exceeded total time budget",
-                        code="SUBTITLE_TIMEOUT",
-                        category="timeout",
-                        retryable=True,
-                    )
-            try:
-                if url_cache is not None and url in url_cache:
-                    body = url_cache[url]
-                    if len(body) > max_bytes:
-                        raise SizeLimitExceededError(f"Cached subtitle exceeded {max_bytes} byte budget")
-                else:
-                    fetch_kwargs: dict[str, Any] = {
-                        "max_bytes": max_bytes,
-                        "allow_loopback": False,
-                        "allow_redirects": True,
-                        "media_mode": True,
-                        "timeout": remaining_timeout,
-                    }
-                    if deadline is not None:
-                        fetch_kwargs["deadline"] = deadline
-                    resp = fetcher.fetch_bytes(url, **fetch_kwargs)
-                    body = resp.body
-                    if url_cache is not None:
-                        url_cache[url] = body
-                decoded = body.decode("utf-8", errors="replace")
-                normalized_raw = decoded.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-                all_cues = parse_cues(normalized_raw, track.source_format)
-                filtered_cues = _filter_cues_by_window(all_cues, start_ms=start_ms, end_ms=end_ms)
-                rendered = _render_cues_to_format(
-                    normalized_raw, all_cues, filtered_cues, out_fmt, anchor_interval_sec=interval
+
+    candidate_urls = list(track.urls[:MAX_URLS_PER_TRACK])
+    retry_5xx_urls: list[str] = []
+
+    def _try_url(url: str) -> ExtractedSubtitle | None:
+        nonlocal last_err, saw_expired, expired_status, saw_transient_5xx, saw_rate_limited, last_http_status
+        if abort_event is not None and abort_event.is_set():
+            return None
+        remaining_timeout: float | None = None
+        if deadline is not None:
+            remaining_timeout = deadline - time.monotonic()
+            if remaining_timeout <= 0:
+                raise SubtitleDownloadError(
+                    "Subtitle extraction exceeded total time budget",
+                    code="SUBTITLE_TIMEOUT",
+                    category="timeout",
+                    retryable=True,
                 )
-                if len(rendered.encode("utf-8")) > max_bytes:
-                    raise SizeLimitExceededError(f"Rendered subtitle output exceeded {max_bytes} byte limit")
-                chunk, total_chars, truncated, next_offset = _paginate_text(
-                    rendered, offset_chars=eff_offset, max_chars=eff_max_chars
+        eff_max_bytes = max_bytes
+        if shared_budget is not None:
+            rem_cap = shared_budget.remaining()
+            if rem_cap <= 0:
+                raise SizeLimitExceededError(
+                    f"Total subtitle extraction exceeded {shared_budget._max_total_bytes} byte cap"
                 )
-                duration_ms = max((c.end_ms for c in all_cues), default=0) if all_cues else None
-                first_ms = filtered_cues[0].start_ms if filtered_cues else None
-                last_ms = filtered_cues[-1].end_ms if filtered_cues else None
-                return ExtractedSubtitle(
-                    track=track,
-                    output_format=out_fmt,
-                    content=chunk,
-                    cue_count=len(filtered_cues),
-                    bytes_fetched=len(body),
-                    total_cue_count=len(all_cues),
-                    duration_ms=duration_ms,
-                    first_cue_ms=first_ms,
-                    last_cue_ms=last_ms,
-                    total_chars=total_chars,
-                    offset_chars=eff_offset,
-                    truncated=truncated,
-                    next_offset_chars=next_offset,
+            eff_max_bytes = min(eff_max_bytes, rem_cap)
+        try:
+            def _do_fetch() -> bytes:
+                fetch_kwargs: dict[str, Any] = {
+                    "max_bytes": eff_max_bytes,
+                    "allow_loopback": False,
+                    "allow_redirects": True,
+                    "media_mode": True,
+                    "timeout": remaining_timeout,
+                }
+                if deadline is not None:
+                    fetch_kwargs["deadline"] = deadline
+                return fetcher.fetch_bytes(url, **fetch_kwargs).body
+
+            if isinstance(url_cache, _SubtitleUrlCache):
+                body, _from_cache = url_cache.get_or_fetch(
+                    url, max_bytes=eff_max_bytes, fetch_fn=_do_fetch, deadline=deadline
                 )
-            except (SecurityError, SizeLimitExceededError, ValueError):
-                raise
-            except TimeoutError as exc:
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise SubtitleDownloadError(
-                        "Subtitle extraction exceeded total time budget",
-                        code="SUBTITLE_TIMEOUT",
-                        category="timeout",
-                        retryable=True,
-                    ) from exc
-                last_err = exc
-                break
-            except HTTPStatusError as exc:
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise SubtitleDownloadError(
-                        "Subtitle extraction exceeded total time budget",
-                        code="SUBTITLE_TIMEOUT",
-                        category="timeout",
-                        retryable=True,
-                    ) from exc
-                last_err = exc
-                last_http_status = exc.status
-                if exc.status in (403, 410):
-                    saw_expired = True
-                    expired_status = exc.status
-                    break
-                if 500 <= exc.status < 600:
-                    saw_transient_5xx = True
-                    if attempt + 1 < max_attempts and (deadline is None or (deadline - time.monotonic()) > 0.25):
-                        continue
-                break
-            except OSError as exc:
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise SubtitleDownloadError(
-                        "Subtitle extraction exceeded total time budget",
-                        code="SUBTITLE_TIMEOUT",
-                        category="timeout",
-                        retryable=True,
-                    ) from exc
-                last_err = exc
-                break
+            elif url_cache is not None and url in url_cache:
+                body = url_cache[url]
+                if len(body) > eff_max_bytes:
+                    raise SizeLimitExceededError(f"Cached subtitle exceeded {eff_max_bytes} byte budget")
+            else:
+                body = _do_fetch()
+                if url_cache is not None:
+                    url_cache[url] = body
+
+            if shared_budget is not None:
+                shared_budget.consume(len(body))
+
+            decoded = body.decode("utf-8", errors="replace")
+            normalized_raw = decoded.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+            all_cues = parse_cues(normalized_raw, track.source_format)
+            filtered_cues = _filter_cues_by_window(all_cues, start_ms=start_ms, end_ms=end_ms)
+            rendered = _render_cues_to_format(
+                normalized_raw, all_cues, filtered_cues, out_fmt, anchor_interval_sec=interval
+            )
+            if len(rendered.encode("utf-8")) > eff_max_bytes:
+                raise SizeLimitExceededError(f"Rendered subtitle output exceeded {eff_max_bytes} byte limit")
+            chunk, total_chars, truncated, next_offset = _paginate_text(
+                rendered, offset_chars=eff_offset, max_chars=eff_max_chars
+            )
+            duration_ms = max((c.end_ms for c in all_cues), default=0) if all_cues else None
+            first_ms = filtered_cues[0].start_ms if filtered_cues else None
+            last_ms = filtered_cues[-1].end_ms if filtered_cues else None
+            return ExtractedSubtitle(
+                track=track,
+                output_format=out_fmt,
+                content=chunk,
+                cue_count=len(filtered_cues),
+                bytes_fetched=len(body),
+                total_cue_count=len(all_cues),
+                duration_ms=duration_ms,
+                first_cue_ms=first_ms,
+                last_cue_ms=last_ms,
+                total_chars=total_chars,
+                offset_chars=eff_offset,
+                truncated=truncated,
+                next_offset_chars=next_offset,
+            )
+        except (SecurityError, SizeLimitExceededError, ValueError):
+            raise
+        except TimeoutError as exc:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise SubtitleDownloadError(
+                    "Subtitle extraction exceeded total time budget",
+                    code="SUBTITLE_TIMEOUT",
+                    category="timeout",
+                    retryable=True,
+                ) from exc
+            last_err = exc
+            return None
+        except HTTPStatusError as exc:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise SubtitleDownloadError(
+                    "Subtitle extraction exceeded total time budget",
+                    code="SUBTITLE_TIMEOUT",
+                    category="timeout",
+                    retryable=True,
+                ) from exc
+            last_err = exc
+            last_http_status = exc.status
+            if exc.status in (403, 410):
+                saw_expired = True
+                expired_status = exc.status
+            elif exc.status == 429:
+                saw_rate_limited = True
+            elif 500 <= exc.status < 600:
+                saw_transient_5xx = True
+                if url not in retry_5xx_urls:
+                    retry_5xx_urls.append(url)
+            return None
+        except OSError as exc:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise SubtitleDownloadError(
+                    "Subtitle extraction exceeded total time budget",
+                    code="SUBTITLE_TIMEOUT",
+                    category="timeout",
+                    retryable=True,
+                ) from exc
+            last_err = exc
+            return None
+
+    # Pass 1: try each candidate URL once (fast failover to healthy mirror on 5xx instead of blocking on immediate retry).
+    for url in candidate_urls:
+        extracted = _try_url(url)
+        if extracted is not None:
+            return extracted
+        if abort_event is not None and abort_event.is_set():
+            break
+
+    # Pass 2: if no fallback URL succeeded, retry transient 5xx URLs at most once while budget allows.
+    for url in list(retry_5xx_urls):
+        if abort_event is not None and abort_event.is_set():
+            break
+        if deadline is not None and (deadline - time.monotonic()) <= 0.25:
+            break
+        extracted = _try_url(url)
+        if extracted is not None:
+            return extracted
+
     if saw_expired:
         raise SubtitleDownloadError(
             f"Subtitle track {track.id} link expired (HTTP {expired_status})",
@@ -801,7 +932,7 @@ def fetch_and_extract_track(
             expired=True,
             next_steps=["Re-parse the source URL to obtain fresh signed subtitle links and retry."],
         )
-    if last_http_status == 429 or saw_transient_5xx:
+    if saw_rate_limited or last_http_status == 429 or saw_transient_5xx:
         raise SubtitleDownloadError(
             f"Failed to fetch subtitle track {track.id}: {redact_sensitive(str(last_err))}",
             code="UPSTREAM_TEMPORARY_ERROR",
@@ -924,6 +1055,7 @@ def extract_subtitles_from_data(
     offset_chars: int = 0,
     max_chars: int | None = None,
     redact_track_urls: bool = False,
+    max_workers: int = DEFAULT_SUBTITLE_MAX_WORKERS,
     _preselected_tracks: Sequence[SubtitleTrack] | None = None,
 ) -> dict[str, Any]:
     """High-level subtitle discovery + optional bounded/windowed client-side extraction."""
@@ -967,30 +1099,86 @@ def extract_subtitles_from_data(
             retryable=True,
         )
     deadline = time.monotonic() + budget_s
-    url_cache: dict[str, bytes] = {}
-    extracted: list[dict[str, Any]] = []
-    cumulative_bytes = 0
-    for track in selected:
-        remaining_bytes = max_total_bytes - cumulative_bytes
-        if remaining_bytes <= 0:
-            raise SizeLimitExceededError(f"Total subtitle extraction exceeded {max_total_bytes} byte cap")
-        track_budget = min(max_bytes, remaining_bytes)
+    eff_workers = max(1, min(int(max_workers), HARD_MAX_SUBTITLE_WORKERS, len(selected)))
+    shared_cache = _SubtitleUrlCache()
+    shared_budget = _SharedSubtitleByteBudget(max_total_bytes)
+
+    if eff_workers <= 1:
+        extracted: list[dict[str, Any]] = []
+        for track in selected:
+            rem_bytes = shared_budget.remaining()
+            if rem_bytes <= 0:
+                raise SizeLimitExceededError(f"Total subtitle extraction exceeded {max_total_bytes} byte cap")
+            item = fetch_and_extract_track(
+                track,
+                fetcher,
+                output_format=output_format,
+                max_bytes=min(max_bytes, rem_bytes),
+                url_cache=shared_cache,
+                deadline=deadline,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                anchor_interval_sec=anchor_interval_sec,
+                offset_chars=offset_chars,
+                max_chars=max_chars,
+                shared_budget=shared_budget,
+            )
+            extracted.append(item.to_dict())
+        result["tracks"] = extracted
+        return result
+
+    abort_event = threading.Event()
+    extracted_by_idx: dict[int, dict[str, Any]] = {}
+    first_error: BaseException | None = None
+    expired_error: SubtitleDownloadError | None = None
+
+    def _run_track(idx: int, track: SubtitleTrack) -> tuple[int, dict[str, Any]]:
         item = fetch_and_extract_track(
             track,
             fetcher,
             output_format=output_format,
-            max_bytes=track_budget,
-            url_cache=url_cache,
+            max_bytes=max_bytes,
+            url_cache=shared_cache,
             deadline=deadline,
             start_sec=start_sec,
             end_sec=end_sec,
             anchor_interval_sec=anchor_interval_sec,
             offset_chars=offset_chars,
             max_chars=max_chars,
+            abort_event=abort_event,
+            shared_budget=shared_budget,
         )
-        cumulative_bytes += item.bytes_fetched
-        extracted.append(item.to_dict())
-    result["tracks"] = extracted
+        return idx, item.to_dict()
+
+    with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+        futures = [pool.submit(_run_track, idx, track) for idx, track in enumerate(selected)]
+        cancelled: set[Any] = set()
+        for fut in as_completed(futures):
+            if fut in cancelled and fut.cancelled():
+                continue
+            try:
+                idx, item_dict = fut.result()
+                extracted_by_idx[idx] = item_dict
+            except CancelledError:
+                if abort_event.is_set() and fut in cancelled:
+                    continue
+                raise
+            except BaseException as exc:
+                if isinstance(exc, SubtitleDownloadError) and exc.expired:
+                    if expired_error is None:
+                        expired_error = exc
+                if first_error is None:
+                    first_error = exc
+                abort_event.set()
+                for pending in futures:
+                    if pending not in cancelled and pending.cancel():
+                        cancelled.add(pending)
+
+    if expired_error is not None:
+        raise expired_error
+    if first_error is not None:
+        raise first_error
+    result["tracks"] = [extracted_by_idx[i] for i in range(len(selected))]
     return result
 
 
@@ -1016,6 +1204,7 @@ def extract_subtitles_with_refresh(
     offset_chars: int = 0,
     max_chars: int | None = None,
     redact_track_urls: bool = False,
+    max_workers: int = DEFAULT_SUBTITLE_MAX_WORKERS,
 ) -> dict[str, Any]:
     """Extract subtitles with at most one identity-verified client.refresh() on HTTP 403/410 expiry."""
     active_fetcher = fetcher if fetcher is not None else client.fetcher
@@ -1035,6 +1224,7 @@ def extract_subtitles_with_refresh(
         "offset_chars": offset_chars,
         "max_chars": max_chars,
         "redact_track_urls": redact_track_urls,
+        "max_workers": max_workers,
     }
     try:
         return extract_subtitles_from_data(data, active_fetcher, **extract_kwargs)

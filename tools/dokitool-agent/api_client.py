@@ -27,6 +27,7 @@ if __package__:
         MAX_URL_LENGTH,
         SafeHTTPFetcher,
         SecurityError,
+        is_hosted_public_api_base,
         load_api_token,
         load_api_token_with_source,
         redact_sensitive,
@@ -42,6 +43,7 @@ else:
         MAX_URL_LENGTH,
         SafeHTTPFetcher,
         SecurityError,
+        is_hosted_public_api_base,
         load_api_token,
         load_api_token_with_source,
         redact_sensitive,
@@ -64,7 +66,45 @@ DEFAULT_DIGEST_DESC_CHARS = 2000
 MAX_DIGEST_DESC_CHARS = 16000
 MAX_TRIAGE_URLS_CLI = 20
 MAX_TRIAGE_URLS_MCP = 10
-MAX_TRIAGE_WORKERS = 3
+MAX_TRIAGE_WORKERS_ANONYMOUS = 3
+MAX_TRIAGE_WORKERS_AUTH = 8
+MAX_TRIAGE_WORKERS = MAX_TRIAGE_WORKERS_ANONYMOUS
+DEFAULT_AUTH_CIRCUIT_COOLDOWN_S = 30.0
+_SCOPED_401_RE = re.compile(
+    r"(无权访问该平台|无权访问统计接口|无权访问巡检接口|platform\s+(?:not\s+allowed|scope|whitelist)|unauthorized\s+platform)",
+    re.IGNORECASE,
+)
+
+
+def _is_scoped_401(code: str, message: str) -> bool:
+    """Distinguish per-platform/endpoint authorization 401s from invalid/revoked token 401s."""
+    del code
+    return bool(_SCOPED_401_RE.search(message or ""))
+
+
+def max_triage_workers_for_client(client: Any) -> int:
+    """Return bounded batch triage concurrency ceiling based on auth tier and target origin.
+
+    Anonymous callers against the shared public hosted origin stay capped at 3 to protect
+    the anonymous human pool; Bearer-authenticated or self-hosted/loopback callers scale to 8.
+    """
+    api_base = str(getattr(client, "api_base", "") or "")
+    has_token = bool(getattr(client, "has_token", False))
+    if is_hosted_public_api_base(api_base) and not has_token:
+        return MAX_TRIAGE_WORKERS_ANONYMOUS
+    return MAX_TRIAGE_WORKERS_AUTH
+
+
+class _InflightParse:
+    """Singleflight slot coalescing concurrent identical /api/parse requests."""
+
+    __slots__ = ("done", "generation", "payload", "error")
+
+    def __init__(self, generation: int) -> None:
+        self.done = threading.Event()
+        self.generation = generation
+        self.payload: dict[str, Any] | None = None
+        self.error: BaseException | None = None
 
 
 def classify_error_category(
@@ -315,6 +355,7 @@ class DokiToolClient:
         fetcher: SafeHTTPFetcher | None = None,
         parse_cache_ttl: float = 0.0,
         parse_cache_max_entries: int = 32,
+        auth_circuit_cooldown: float = DEFAULT_AUTH_CIRCUIT_COOLDOWN_S,
     ) -> None:
         self.api_base = validate_api_base(api_base)
         if token is not None:
@@ -336,6 +377,67 @@ class DokiToolClient:
         self._parse_cache_max = max(1, int(parse_cache_max_entries))
         self._parse_cache_lock = threading.Lock()
         self._parse_cache: OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+        self._parse_cache_gen = 0
+        self._parse_inflight: dict[tuple[str, str], _InflightParse] = {}
+        self._auth_circuit_cooldown = max(0.0, float(auth_circuit_cooldown))
+        self._auth_lock = threading.Lock()
+        self._auth_tripped_until = 0.0
+        self._auth_tripped_code = "UNAUTHORIZED"
+        self._auth_tripped_message = ""
+        self._rate_lock = threading.Lock()
+        self._rate_limit_until = 0.0
+        self._rate_limit_epoch = 0
+
+    def reset_auth_circuit(self) -> None:
+        """Reset the instance-level 401 circuit breaker (e.g. after token rotation or tests)."""
+        with self._auth_lock:
+            self._auth_tripped_until = 0.0
+            self._auth_tripped_message = ""
+
+    def _check_auth_circuit(self) -> None:
+        if self._auth_circuit_cooldown <= 0.0:
+            return
+        with self._auth_lock:
+            if self._auth_tripped_until > 0.0 and time.monotonic() < self._auth_tripped_until:
+                code = self._auth_tripped_code
+                msg = self._auth_tripped_message
+            else:
+                return
+        raise DokiToolAuthError(
+            401,
+            code,
+            f"{msg} (client auth circuit open; verify DOKITOOL_API_TOKEN / DOKITOOL_OWNER_TOKEN)",
+            retryable=False,
+            extra_secrets=self._extra_secrets(),
+        )
+
+    def _trip_auth_circuit(self, code: str, message: str) -> None:
+        if self._auth_circuit_cooldown <= 0.0:
+            return
+        with self._auth_lock:
+            self._auth_tripped_code = code
+            self._auth_tripped_message = message
+            self._auth_tripped_until = time.monotonic() + self._auth_circuit_cooldown
+
+    def _pace_shared_rate_limit(self, seen_epoch: int) -> int:
+        """Wait once per shared 429 cooldown epoch set by sibling concurrent callers."""
+        with self._rate_lock:
+            epoch = self._rate_limit_epoch
+            until = self._rate_limit_until
+        if epoch <= seen_epoch or until <= 0.0:
+            return seen_epoch
+        remaining = until - time.monotonic()
+        if remaining > 0.0:
+            self._sleep(remaining)
+        return epoch
+
+    def _record_shared_rate_limit(self, wait_seconds: float) -> int:
+        until = time.monotonic() + max(0.0, float(wait_seconds))
+        with self._rate_lock:
+            if until > self._rate_limit_until:
+                self._rate_limit_until = until
+                self._rate_limit_epoch += 1
+            return self._rate_limit_epoch
 
     def _extra_secrets(self) -> tuple[str, ...]:
         return (self._token,) if self._token else ()
@@ -347,6 +449,7 @@ class DokiToolClient:
 
     def invalidate_parse_cache(self, url: str | None = None) -> None:
         with self._parse_cache_lock:
+            self._parse_cache_gen += 1
             if url is None:
                 self._parse_cache.clear()
                 return
@@ -369,8 +472,11 @@ class DokiToolClient:
         url = f"{self.api_base}{rel}"
         rate_attempts = 0
         transient_attempts = 0
+        seen_rate_epoch = 0
 
         while True:
+            self._check_auth_circuit()
+            seen_rate_epoch = self._pace_shared_rate_limit(seen_rate_epoch)
             try:
                 resp = self.fetcher.fetch_bytes(
                     url,
@@ -387,6 +493,8 @@ class DokiToolClient:
                     exc.body, exc.status, extra_secrets=secrets_tuple
                 )
                 if exc.status == 401:
+                    if not _is_scoped_401(code, message):
+                        self._trip_auth_circuit(code, message)
                     raise DokiToolAuthError(
                         401,
                         code,
@@ -397,9 +505,9 @@ class DokiToolClient:
                 if exc.status == 429:
                     rate_attempts += 1
                     if rate_attempts <= self.max_retries:
-                        self._sleep(
-                            _compute_backoff(rate_attempts, retry_after=retry_after, headers=exc.headers)
-                        )
+                        wait_s = _compute_backoff(rate_attempts, retry_after=retry_after, headers=exc.headers)
+                        seen_rate_epoch = self._record_shared_rate_limit(wait_s)
+                        self._sleep(wait_s)
                         continue
                     raise DokiToolAPIError(
                         429, code, f"{message} (rate limit retries exhausted)",
@@ -490,28 +598,63 @@ class DokiToolClient:
         if debug:
             params["debug"] = "1"
         use_cache = self._parse_cache_ttl > 0.0 and not debug and not bypass_cache
+        use_singleflight = not debug and not bypass_cache
         cache_key = (cleaned, norm_platform)
-        if use_cache:
+        flight: _InflightParse | None = None
+        is_leader = True
+        start_gen = 0
+        if use_singleflight:
             now = time.monotonic()
             with self._parse_cache_lock:
-                entry = self._parse_cache.get(cache_key)
-                if entry is not None:
-                    exp, cached_payload = entry
-                    if now < exp:
-                        self._parse_cache.move_to_end(cache_key)
-                        return copy.deepcopy(cached_payload)
-                    del self._parse_cache[cache_key]
+                if use_cache:
+                    entry = self._parse_cache.get(cache_key)
+                    if entry is not None:
+                        exp, cached_payload = entry
+                        if now < exp:
+                            self._parse_cache.move_to_end(cache_key)
+                            return copy.deepcopy(cached_payload)
+                        del self._parse_cache[cache_key]
+                existing = self._parse_inflight.get(cache_key)
+                if existing is not None and existing.generation == self._parse_cache_gen:
+                    flight = existing
+                    is_leader = False
+                else:
+                    start_gen = self._parse_cache_gen
+                    flight = _InflightParse(start_gen)
+                    self._parse_inflight[cache_key] = flight
+                    is_leader = True
+            if not is_leader and flight is not None:
+                flight.done.wait()
+                if flight.error is not None:
+                    raise flight.error
+                assert flight.payload is not None
+                return copy.deepcopy(flight.payload)
         qs = urllib.parse.urlencode(params)
-        payload = self.api_get(f"/api/parse?{qs}")
-        if use_cache:
+        try:
+            payload = self.api_get(f"/api/parse?{qs}")
+        except BaseException as exc:
+            if flight is not None:
+                flight.error = exc
+                with self._parse_cache_lock:
+                    if self._parse_inflight.get(cache_key) is flight:
+                        del self._parse_inflight[cache_key]
+                flight.done.set()
+            raise
+        if flight is not None:
+            flight.payload = payload
             with self._parse_cache_lock:
-                self._parse_cache[cache_key] = (
-                    time.monotonic() + self._parse_cache_ttl,
-                    copy.deepcopy(payload),
-                )
-                self._parse_cache.move_to_end(cache_key)
-                while len(self._parse_cache) > self._parse_cache_max:
-                    self._parse_cache.popitem(last=False)
+                if use_cache and self._parse_cache_gen == start_gen:
+                    self._parse_cache[cache_key] = (
+                        time.monotonic() + self._parse_cache_ttl,
+                        copy.deepcopy(payload),
+                    )
+                    self._parse_cache.move_to_end(cache_key)
+                    while len(self._parse_cache) > self._parse_cache_max:
+                        self._parse_cache.popitem(last=False)
+                if self._parse_inflight.get(cache_key) is flight:
+                    del self._parse_inflight[cache_key]
+            flight.done.set()
+            return copy.deepcopy(payload)
         return payload
 
     def resolve(self, resolve_url: str) -> dict[str, Any]:
@@ -1988,8 +2131,14 @@ def triage_media_urls(
     """
     if not isinstance(urls, Sequence) or isinstance(urls, (str, bytes, bytearray)):
         raise ValueError("urls must be a non-empty list of URL or share-text strings")
-    if type(max_workers) is not int or not (1 <= max_workers <= MAX_TRIAGE_WORKERS):
-        raise ValueError(f"max_workers must be an integer between 1 and {MAX_TRIAGE_WORKERS}")
+    allowed_max_workers = max_triage_workers_for_client(client)
+    if type(max_workers) is not int or not (1 <= max_workers <= allowed_max_workers):
+        if allowed_max_workers < MAX_TRIAGE_WORKERS_AUTH:
+            raise ValueError(
+                f"max_workers must be an integer between 1 and {allowed_max_workers} "
+                f"(anonymous hosted cap; set DOKITOOL_API_TOKEN to unlock up to {MAX_TRIAGE_WORKERS_AUTH})"
+            )
+        raise ValueError(f"max_workers must be an integer between 1 and {allowed_max_workers}")
     if type(max_urls) is not int or max_urls < 1:
         raise ValueError("max_urls must be a positive integer")
 

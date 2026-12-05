@@ -10,10 +10,17 @@
  * - 支持 HLS BYTERANGE 清单（fMP4：EXT-X-MAP 初始化段 + 分片字节区间），
  *   按区间用 Range 头精确抓取，避免把分片文件的头部字节混进合并结果；
  * - 支持 AbortSignal 取消；
- * - 提供按分片打包为 ZIP 的能力（配合 JSZip）。
+ * - 提供按分片或流式直写打包为 ZIP 的能力（配合共享 `core/zip/streamingStoreZip`）。
  */
 
-import { fetchMediaBlob, fetchMediaBlobWithMeta, probeMediaLength, linkAbortSignals } from "../downloads/buffered";
+import {
+  fetchMediaBlob,
+  fetchMediaBlobWithMeta,
+  probeMediaLength,
+  linkAbortSignals,
+  streamMediaToSink,
+} from "../downloads/buffered";
+import type { StreamingStoreZipWriter } from "../core/zip/streamingStoreZip";
 import {
   availableSources,
   resourceSource,
@@ -28,6 +35,7 @@ import type { Resource, Source } from "../types/media";
 
 export { declaredSegments };
 export const ARCHIVE_LIMIT_ERROR = "打包总大小超过 500 MB 上限，请分批或单文件下载";
+export const WEB_ZIP_DIRECT_STREAM_THRESHOLD_BYTES = 8 * 1024 * 1024; // 8 MiB
 
 /** 带可选字节区间的分片描述（HLS BYTERANGE / 普通整文件分片通用） */
 export interface HlsSegment {
@@ -52,7 +60,7 @@ export interface SegmentProgress {
 export interface MergeOptions {
   signal?: AbortSignal;
   filename: string;
-  onProgress?: (progress: SegmentProgress) => void;
+  onProgress?: (progress: SegmentProgress) => void | Promise<void>;
 }
 
 function triggerDownload(blob: Blob, filename: string): void {
@@ -97,39 +105,67 @@ function isAbortFailure(error: unknown, signal?: AbortSignal): boolean {
 async function fetchSegmentBlob(
   urlOrRoutes: string | string[],
   signal: AbortSignal | undefined,
-  onChunk?: (loaded: number, total: number) => void,
+  onChunk?: (loaded: number, total: number) => void | Promise<void>,
   range?: { start: number; length: number },
   retries = 2,
   maxBytes?: number,
   maxBytesError?: string,
+  onDeltaBytes?: (delta: number) => void | Promise<void>,
 ): Promise<Blob> {
   const routes = Array.isArray(urlOrRoutes)
     ? [...new Set(urlOrRoutes.filter(Boolean))]
     : [urlOrRoutes];
   if (!routes.length) throw new Error("分片下载失败");
+  const isFatal = (error: unknown): boolean =>
+    isAbortFailure(error, signal) ||
+    Boolean(
+      maxBytesError &&
+        error instanceof Error &&
+        error.message === maxBytesError,
+    ) ||
+    error instanceof RangeError;
+  const runAttempt = async (candidateUrl: string): Promise<Blob> => {
+    let attemptReported = 0;
+    try {
+      return await fetchMediaBlob(candidateUrl, {
+        signal,
+        onChunk:
+          onChunk || onDeltaBytes
+            ? async (loaded, total) => {
+                if (onDeltaBytes) {
+                  const delta = loaded - attemptReported;
+                  if (delta > 0) {
+                    attemptReported = loaded;
+                    await onDeltaBytes(delta);
+                  }
+                }
+                if (onChunk) {
+                  await onChunk(loaded, total);
+                }
+              }
+            : undefined,
+        range,
+        maxBytes,
+        maxBytesError,
+      });
+    } catch (error) {
+      if (attemptReported > 0 && onDeltaBytes) {
+        const rollback = attemptReported;
+        attemptReported = 0;
+        await Promise.resolve(onDeltaBytes(-rollback)).catch(() => {});
+      }
+      throw error;
+    }
+  };
   let lastError: unknown;
   if (routes.length > 1) {
     for (const candidateUrl of routes) {
       throwIfAborted(signal);
       try {
-        return await fetchMediaBlob(candidateUrl, {
-          signal,
-          onChunk,
-          range,
-          maxBytes,
-          maxBytesError,
-        });
+        return await runAttempt(candidateUrl);
       } catch (error) {
-        if (isAbortFailure(error, signal)) {
+        if (isFatal(error)) {
           if (signal?.aborted) throw abortReason(signal);
-          throw error;
-        }
-        if (
-          (maxBytesError &&
-            error instanceof Error &&
-            error.message === maxBytesError) ||
-          error instanceof RangeError
-        ) {
           throw error;
         }
         lastError = error;
@@ -139,14 +175,17 @@ async function fetchSegmentBlob(
   }
   const url = routes[0];
   for (let attempt = 0; attempt <= retries; attempt++) {
-    if (signal?.aborted) throw signal.reason;
-    try { return await fetchMediaBlob(url, { signal, onChunk, range, maxBytes, maxBytesError }); }
-    catch (error) {
-      if (signal?.aborted) throw signal.reason;
-      if (maxBytesError && error instanceof Error && error.message === maxBytesError) throw error;
+    if (signal?.aborted) throw abortReason(signal);
+    try {
+      return await runAttempt(url);
+    } catch (error) {
+      if (isFatal(error)) {
+        if (signal?.aborted) throw abortReason(signal);
+        throw error;
+      }
       lastError = error;
       if (attempt < retries) await new Promise<void>((resolve, reject) => {
-        const abort = () => { clearTimeout(timer); reject(signal?.reason); };
+        const abort = () => { clearTimeout(timer); reject(signal ? abortReason(signal) : new DOMException("Aborted", "AbortError")); };
         const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, 400 * (attempt + 1));
         signal?.addEventListener("abort", abort, { once: true });
         if (signal?.aborted) abort();
@@ -268,20 +307,22 @@ async function measureSegments(segments: HlsSegment[], signal?: AbortSignal): Pr
 }
 
 /** Join byte-concatenable segments as ordered Blob parts, not a second full array.
- * ZIP may still materialize an entry for JSZip; this is not zero-memory streaming.
+ * Awaits async `onProgress` / `onDeltaBytes` hooks so streaming ZIP producers
+ * maintain true ReadableStream backpressure across concurrent HLS/segment items.
  */
 export async function mergeSegments(
   segments: (HlsSegment | string)[],
   options?: {
     signal?: AbortSignal;
-    onProgress?: (progress: SegmentProgress) => void;
+    onProgress?: (progress: SegmentProgress) => void | Promise<void>;
+    onDeltaBytes?: (delta: number) => void | Promise<void>;
     maxBytes?: number;
     maxBytesError?: string;
   },
 ): Promise<Blob> {
   const usable = normalizeSegments(segments);
   if (!usable.length || usable.length > 2000) throw new Error("分片数量无效");
-  const { signal, onProgress, maxBytes = Number.MAX_SAFE_INTEGER, maxBytesError } = options || {};
+  const { signal, onProgress, onDeltaBytes, maxBytes = Number.MAX_SAFE_INTEGER, maxBytesError } = options || {};
   const lengths = await measureSegments(usable, signal);
   let totalBytes = lengths.every(size => size > 0) ? lengths.reduce((a, b) => a + b, 0) : 0;
   if (!Number.isSafeInteger(totalBytes)) totalBytes = 0;
@@ -292,21 +333,55 @@ export async function mergeSegments(
     const segment = usable[i];
     const remaining = maxBytes - totalLoaded;
     if (remaining <= 0) throw new Error(maxBytesError || "资源超过允许的读取范围");
-    const part = await fetchSegmentBlob(segment.routes?.length ? [segment.url, ...segment.routes] : segment.url, signal, loaded => onProgress?.({
-      loaded: totalLoaded + loaded, total: totalBytes,
-      percent: totalBytes ? Math.min(99, Math.floor((totalLoaded + loaded) / totalBytes * 100)) : Math.floor(i / usable.length * 100),
-      segment: i + 1, segmentCount: usable.length,
-    }), segment.start !== undefined && segment.length !== undefined ? { start: segment.start, length: segment.length } : undefined, 2, remaining, maxBytesError);
+    const part = await fetchSegmentBlob(
+      segment.routes?.length ? [segment.url, ...segment.routes] : segment.url,
+      signal,
+      onProgress
+        ? async (loaded) => {
+            await onProgress({
+              loaded: totalLoaded + loaded,
+              total: totalBytes,
+              percent: totalBytes
+                ? Math.min(99, Math.floor(((totalLoaded + loaded) / totalBytes) * 100))
+                : Math.floor((i / usable.length) * 100),
+              segment: i + 1,
+              segmentCount: usable.length,
+            });
+          }
+        : undefined,
+      segment.start !== undefined && segment.length !== undefined
+        ? { start: segment.start, length: segment.length }
+        : undefined,
+      2,
+      remaining,
+      maxBytesError,
+      onDeltaBytes,
+    );
     parts.push(part);
     totalLoaded += part.size;
     // HEAD is advisory, not proof of a later GET's byte length.
     if (totalBytes && part.size !== lengths[i]) totalBytes = 0;
-    onProgress?.({ loaded: totalLoaded, total: totalBytes,
-      percent: Math.min(99, Math.floor((i + 1) / usable.length * 100)), segment: i + 1, segmentCount: usable.length });
+    if (onProgress) {
+      await onProgress({
+        loaded: totalLoaded,
+        total: totalBytes,
+        percent: Math.min(99, Math.floor(((i + 1) / usable.length) * 100)),
+        segment: i + 1,
+        segmentCount: usable.length,
+      });
+    }
   }
-  if (signal?.aborted) throw signal.reason;
+  if (signal?.aborted) throw abortReason(signal);
   const result = new Blob(parts);
-  onProgress?.({ loaded: totalLoaded, total: totalLoaded, percent: 100, segment: usable.length, segmentCount: usable.length });
+  if (onProgress) {
+    await onProgress({
+      loaded: totalLoaded,
+      total: totalLoaded,
+      percent: 100,
+      segment: usable.length,
+      segmentCount: usable.length,
+    });
+  }
   return result;
 }
 
@@ -401,6 +476,7 @@ async function fetchArchiveFileWithFallback(
   candidates: ArchiveRouteCandidate[],
   signal: AbortSignal,
   maxBytes: number,
+  onDeltaBytes?: (delta: number) => void | Promise<void>,
 ): Promise<Blob> {
   throwIfAborted(signal);
   if (maxBytes <= 0) throw new Error(ARCHIVE_LIMIT_ERROR);
@@ -411,14 +487,27 @@ async function fetchArchiveFileWithFallback(
     if ((candidate.expectedSize || 0) > maxBytes) {
       throw new Error(ARCHIVE_LIMIT_ERROR);
     }
+    let attemptReported = 0;
     try {
       return await fetchMediaBlob(candidate.url, {
         signal,
         expectedSize: candidate.expectedSize,
         maxBytes,
         maxBytesError: ARCHIVE_LIMIT_ERROR,
+        onChunk: onDeltaBytes
+          ? async (loaded) => {
+              const delta = loaded - attemptReported;
+              if (delta > 0) {
+                attemptReported = loaded;
+                await onDeltaBytes(delta);
+              }
+            }
+          : undefined,
       });
     } catch (error) {
+      if (attemptReported > 0 && onDeltaBytes) {
+        await Promise.resolve(onDeltaBytes(-attemptReported)).catch(() => {});
+      }
       if (isAbortFailure(error, signal)) {
         if (signal.aborted) throw abortReason(signal);
         throw error;
@@ -443,6 +532,7 @@ async function archiveResourceEntry(
   apiContext: TargetContext,
   signal: AbortSignal,
   maxBytes: number,
+  onDeltaBytes?: (delta: number) => void | Promise<void>,
 ): Promise<ArchiveEntryItem> {
   const delivery = resource.delivery;
   if (delivery.kind === "file") {
@@ -452,6 +542,7 @@ async function archiveResourceEntry(
       candidates,
       signal,
       maxBytes,
+      onDeltaBytes,
     );
     return {
       filename: `${name}.${mediaExtension(resource.metadata, delivery, data.type)}`,
@@ -467,6 +558,7 @@ async function archiveResourceEntry(
         signal,
         maxBytes,
         maxBytesError: ARCHIVE_LIMIT_ERROR,
+        onDeltaBytes,
       }),
     };
   }
@@ -498,6 +590,124 @@ export function assertArchiveKnownSizeLimit(
   }
 }
 
+/**
+ * Stream a single `file` archive target directly from `fetch` response chunks into
+ * a `StreamingStoreZipWriter` with rollback support on mid-stream route failure.
+ * Used for large files (> 8 MiB) so full-file Blobs are never buffered in RAM.
+ */
+export async function streamArchiveFileToZipWriter(params: {
+  target: Extract<DownloadTarget, { kind: "file"; variant: unknown }>;
+  base: string;
+  apiContext: TargetContext;
+  signal: AbortSignal;
+  maxArchiveBytes: number;
+  currentBytes: number;
+  zipWriter: StreamingStoreZipWriter;
+  onBytesWritten?: (deltaBytes: number) => void;
+}): Promise<{ totalBytes: number; entryCount: number }> {
+  const {
+    target,
+    base,
+    apiContext,
+    signal,
+    maxArchiveBytes,
+    zipWriter,
+    onBytesWritten,
+  } = params;
+  throwIfAborted(signal);
+  const remaining = maxArchiveBytes - params.currentBytes;
+  if (remaining <= 0) {
+    throw new Error(ARCHIVE_LIMIT_ERROR);
+  }
+  const delivery = target.variant.delivery;
+  const available =
+    delivery.kind === "file"
+      ? availableSources(delivery.sources, apiContext.now)
+      : availableSources([target.source], apiContext.now);
+  const primary = sourceAvailable(target.source, apiContext.now)
+    ? target.source
+    : undefined;
+  const orderedSources = primary
+    ? [
+        primary,
+        ...available.filter(
+          (candidate) =>
+            candidate !== primary &&
+            (primary.id === undefined || candidate.id !== primary.id),
+        ),
+      ]
+    : available;
+  const candidates = buildArchiveRouteCandidates(orderedSources, apiContext);
+  if (!candidates.length) {
+    throw new Error("资源没有可用来源，请重新解析");
+  }
+
+  let lastError: unknown;
+  for (const candidate of candidates) {
+    throwIfAborted(signal);
+    if ((candidate.expectedSize || 0) > remaining) {
+      throw new Error(ARCHIVE_LIMIT_ERROR);
+    }
+    let entryOpened = false;
+    let prevLoaded = 0;
+    try {
+      const streamed = await streamMediaToSink(candidate.url, {
+        signal,
+        expectedSize: candidate.expectedSize,
+        maxBytes: remaining,
+        maxBytesError: ARCHIVE_LIMIT_ERROR,
+        onStart: async ({ contentType }) => {
+          const ext = mediaExtension(
+            target.variant.metadata,
+            delivery.kind === "file" ? delivery : undefined,
+            contentType,
+          );
+          await zipWriter.beginEntry(`${base}.${ext}`);
+          entryOpened = true;
+        },
+        writeChunk: async (chunk) => {
+          await zipWriter.writeChunk(chunk);
+        },
+        onChunk: (loaded) => {
+          const delta = loaded - prevLoaded;
+          if (delta > 0) {
+            prevLoaded = loaded;
+            onBytesWritten?.(delta);
+          }
+        },
+      });
+      await zipWriter.finishEntry();
+      const totalBytes = params.currentBytes + streamed.bytes;
+      if (totalBytes > maxArchiveBytes) {
+        throw new Error(ARCHIVE_LIMIT_ERROR);
+      }
+      return { totalBytes, entryCount: 1 };
+    } catch (error) {
+      if (entryOpened) {
+        await zipWriter.rollbackEntry().catch(() => {});
+      }
+      if (isAbortFailure(error, signal)) {
+        if (signal.aborted) throw abortReason(signal);
+        throw error;
+      }
+      if (
+        (error instanceof Error && error.message === ARCHIVE_LIMIT_ERROR) ||
+        error instanceof RangeError
+      ) {
+        throw error;
+      }
+      if (!zipWriter.supportsRollback && entryOpened) {
+        // Without rollback support, partial entry bytes cannot be truncated; fail closed.
+        throw error;
+      }
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("没有可用的下载线路");
+}
+
 export async function collectArchiveTargetEntries(params: {
   itemId: string;
   target: Extract<DownloadTarget, { variant: unknown }>;
@@ -506,8 +716,9 @@ export async function collectArchiveTargetEntries(params: {
   signal: AbortSignal;
   maxArchiveBytes: number;
   currentBytes: number;
+  onDeltaBytes?: (delta: number) => void | Promise<void>;
 }): Promise<{ entries: ArchiveEntryItem[]; totalBytes: number }> {
-  const { itemId, target, base, apiContext, signal, maxArchiveBytes } = params;
+  const { itemId, target, base, apiContext, signal, maxArchiveBytes, onDeltaBytes } = params;
   throwIfAborted(signal);
   let archiveBytes = params.currentBytes;
   const entries: ArchiveEntryItem[] = [];
@@ -544,6 +755,7 @@ export async function collectArchiveTargetEntries(params: {
       candidates,
       signal,
       remaining,
+      onDeltaBytes,
     );
     push({
       filename: `${base}.${mediaExtension(target.variant.metadata, delivery.kind === "file" ? delivery : undefined, data.type)}`,
@@ -553,7 +765,16 @@ export async function collectArchiveTargetEntries(params: {
     for (const resource of delivery.resources) {
       const remaining = maxArchiveBytes - archiveBytes;
       if (remaining <= 0) throw new Error(ARCHIVE_LIMIT_ERROR);
-      push(await archiveResourceEntry(resource, `${base}_${resource.role}`, apiContext, signal, remaining));
+      push(
+        await archiveResourceEntry(
+          resource,
+          `${base}_${resource.role}`,
+          apiContext,
+          signal,
+          remaining,
+          onDeltaBytes,
+        ),
+      );
     }
   } else if (delivery.kind !== "mux") {
     const remaining = maxArchiveBytes - archiveBytes;
@@ -565,6 +786,7 @@ export async function collectArchiveTargetEntries(params: {
         apiContext,
         signal,
         remaining,
+        onDeltaBytes,
       ),
     );
   } else {

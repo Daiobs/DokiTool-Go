@@ -1,4 +1,9 @@
 import * as defaultMediabunny from "mediabunny";
+import {
+  createHlsSegmentPrefetcher,
+  type HlsPrefetchConfig,
+  type HlsPrefetcherStats,
+} from "./hlsPrefetcher";
 import { isWhitelistedMediaUrl } from "./hostWhitelist";
 import {
   ExtensionDownloadError,
@@ -86,6 +91,8 @@ export interface ExecuteAdaptiveHlsMuxParams {
   maxRequests?: number;
   maxTotalBytes?: number;
   maxDurationSeconds?: number;
+  prefetchConfig?: HlsPrefetchConfig;
+  onPrefetcherStats?: (stats: HlsPrefetcherStats) => void;
   onEnterTask?: () => void;
   onExitTask?: () => void;
 }
@@ -880,14 +887,13 @@ function readStreamWithByteCap(
       while (true) {
         throwIfAborted(signal);
         let timer: ReturnType<typeof setTimeout> | null = null;
-        let timedOut = false;
-        const timeoutErr = new ExtensionDownloadError("HLS 清单读取超时，请重试", {
-          code: "HLS_TIMEOUT",
-        });
+        let timeoutErr: ExtensionDownloadError | null = null;
         const readPromise = reader.read();
         const timeoutPromise = new Promise<never>((_res, rej) => {
           timer = setTimeout(() => {
-            timedOut = true;
+            timeoutErr = new ExtensionDownloadError("HLS 清单读取超时，请重试", {
+              code: "HLS_TIMEOUT",
+            });
             void readPromise.catch(() => {});
             rej(timeoutErr);
             void reader.cancel(timeoutErr).catch(() => {});
@@ -899,7 +905,7 @@ function readStreamWithByteCap(
         } finally {
           if (timer !== null) clearTimeout(timer);
         }
-        if (timedOut) {
+        if (timeoutErr) {
           throw timeoutErr;
         }
         if (chunk.done) break;
@@ -1042,9 +1048,20 @@ export async function executeAdaptiveHlsMux(
     maxRequests = MAX_HLS_HTTP_REQUESTS,
     maxTotalBytes = MAX_HLS_TOTAL_BYTES,
     maxDurationSeconds = MAX_HLS_VOD_DURATION_SECONDS,
+    prefetchConfig,
+    onPrefetcherStats,
     onEnterTask,
     onExitTask,
   } = params;
+
+  const hlsDisablePrefetchFlag = Boolean(
+    (spec.hlsOptions as { disablePrefetch?: boolean } | undefined)
+      ?.disablePrefetch,
+  );
+  const effectivePrefetchConfig: HlsPrefetchConfig = {
+    ...prefetchConfig,
+    ...(hlsDisablePrefetchFlag ? { enabled: false } : {}),
+  };
 
   const manifestRoutes = spec.routes.map((r) => r.trim()).filter(Boolean);
   if (manifestRoutes.length === 0) {
@@ -1110,6 +1127,36 @@ export async function executeAdaptiveHlsMux(
         throw err;
       };
 
+      const prefetcher = createHlsSegmentPrefetcher({
+        fetchFn,
+        taskSignal: internalAbort.signal,
+        allowedOrigins,
+        stallTimeoutMs,
+        config: effectivePrefetchConfig,
+        tryConsumeRequestBudget: () => {
+          if (requestCount + 1 > maxRequests) {
+            return false;
+          }
+          requestCount += 1;
+          return true;
+        },
+        tryAddFetchedBytes: (deltaBytes: number) => {
+          if (totalBytesFetched + deltaBytes > maxTotalBytes) {
+            return false;
+          }
+          totalBytesFetched += deltaBytes;
+          return true;
+        },
+        onFatalError: (err) => {
+          if (!fatalError) {
+            fatalError = err;
+          }
+          if (!internalAbort.signal.aborted) {
+            internalAbort.abort(err);
+          }
+        },
+      });
+
       const guardedFetch: typeof fetch = async (inputArg, initArg) => {
         throwIfAborted(signal);
         if (fatalError) throw fatalError;
@@ -1166,6 +1213,18 @@ export async function executeAdaptiveHlsMux(
         }
         const sentRange = parseSingleByteRangeRequest(headers.get("range"));
 
+        if (!playlistUrl && !isKeyRequest) {
+          const prefetchedResp = await prefetcher.tryServeOrScheduleForeground(
+            rawUrl,
+            sentRange,
+            internalAbort.signal,
+          );
+          if (fatalError) throw fatalError;
+          if (prefetchedResp) {
+            return prefetchedResp;
+          }
+        }
+
         let resp: Response | null = null;
         let activeReqController: AbortController | null = null;
         let releaseRequestLinks: () => void = () => {};
@@ -1194,10 +1253,26 @@ export async function executeAdaptiveHlsMux(
             if (extSignal.aborted) linkExt();
             else extSignal.addEventListener("abort", linkExt, { once: true });
           }
+          let releaseSemaphoreSlot: (() => void) | null = null;
           const detachLinks = () => {
             internalAbort.signal.removeEventListener("abort", linkAbort);
             extSignal?.removeEventListener("abort", linkExt);
+            if (releaseSemaphoreSlot) {
+              const rel = releaseSemaphoreSlot;
+              releaseSemaphoreSlot = null;
+              rel();
+            }
           };
+          try {
+            releaseSemaphoreSlot = await prefetcher.acquireSlot(
+              "high",
+              reqController.signal,
+            );
+          } catch (slotErr) {
+            detachLinks();
+            if (fatalError) throw fatalError;
+            throw slotErr;
+          }
           let timedOut = false;
           const timer = setTimeout(() => {
             timedOut = true;
@@ -1431,6 +1506,9 @@ export async function executeAdaptiveHlsMux(
           for (const kUrl of inspection.keyUrls) {
             knownKeyUrls.add(kUrl);
           }
+          if (!inspection.isMaster) {
+            prefetcher.registerMediaPlaylist(finalUrl, text);
+          }
           const cloned = new Response(playlistBytes, {
             status: resp.status,
             statusText: resp.statusText,
@@ -1474,18 +1552,17 @@ export async function executeAdaptiveHlsMux(
           const countedStream = new ReadableStream<Uint8Array>({
             async pull(controller) {
               let timer: ReturnType<typeof setTimeout> | null = null;
-              let timedOut = false;
+              let timeoutErr: ExtensionDownloadError | null = null;
               try {
                 throwIfAborted(internalAbort.signal);
                 throwIfAborted(reqCtrl.signal);
-                const timeoutErr = new ExtensionDownloadError(
-                  "HLS 媒体分片读取超时，请重试",
-                  { code: "HLS_TIMEOUT" },
-                );
                 const readPromise = reader.read();
                 const timeoutPromise = new Promise<never>((_res, rej) => {
                   timer = setTimeout(() => {
-                    timedOut = true;
+                    timeoutErr = new ExtensionDownloadError(
+                      "HLS 媒体分片读取超时，请重试",
+                      { code: "HLS_TIMEOUT" },
+                    );
                     fatalError = fatalError ?? timeoutErr;
                     if (!internalAbort.signal.aborted) {
                       internalAbort.abort(timeoutErr);
@@ -1502,7 +1579,7 @@ export async function executeAdaptiveHlsMux(
                 } finally {
                   if (timer !== null) clearTimeout(timer);
                 }
-                if (timedOut) {
+                if (timeoutErr) {
                   throw timeoutErr;
                 }
                 const { done, value } = readRes;
@@ -1574,7 +1651,7 @@ export async function executeAdaptiveHlsMux(
               } catch (err) {
                 releaseOnce();
                 void reader.cancel().catch(() => {});
-                if (timedOut && err instanceof ExtensionDownloadError) {
+                if (timeoutErr && err instanceof ExtensionDownloadError) {
                   fatalError = fatalError ?? err;
                   if (!internalAbort.signal.aborted) {
                     internalAbort.abort(err);
@@ -1772,6 +1849,7 @@ export async function executeAdaptiveHlsMux(
         };
 
         signal.addEventListener("abort", onCancelConversion, { once: true });
+        prefetcher.activate();
         await conversion.execute();
         if (fatalError) throw fatalError;
         throwIfAborted(signal);
@@ -1843,6 +1921,8 @@ export async function executeAdaptiveHlsMux(
         }
         lastErr = effectiveErr;
       } finally {
+        onPrefetcherStats?.(prefetcher.getStats());
+        prefetcher.dispose();
         signal.removeEventListener("abort", forwardAbort);
         signal.removeEventListener("abort", onCancelConversion);
         try {

@@ -21,6 +21,11 @@ import {
   type OpfsStorageLike,
 } from "./opfsStreamTransfer";
 import type { OffscreenDownloadSpec } from "./protocol";
+import { runBoundedRangeWorkerPool } from "./transport/rangeWorkerPool";
+import {
+  DEFAULT_OPFS_WRITE_COALESCE_BYTES,
+  createContiguousWriteCoalescer,
+} from "./transport/writeCoalescer";
 import type { YouTubeExtensionBridge } from "./youtubeExtensionBridge";
 
 /**
@@ -35,7 +40,7 @@ export const DEFAULT_YOUTUBE_OPFS_AUDIO_CHUNK_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_YOUTUBE_OPFS_VIDEO_CONCURRENCY = 4;
 export const DEFAULT_YOUTUBE_OPFS_AUDIO_CONCURRENCY = 2;
 export const MAX_YOUTUBE_TOTAL_TRACK_CONCURRENCY = 6;
-export const YOUTUBE_OPFS_WRITE_COALESCE_BYTES = 256 * 1024;
+export const YOUTUBE_OPFS_WRITE_COALESCE_BYTES = DEFAULT_OPFS_WRITE_COALESCE_BYTES;
 export const DEFAULT_YOUTUBE_OPFS_MAX_CHUNK_RETRIES = 3;
 export const DEFAULT_YOUTUBE_OPFS_RETRY_BASE_DELAY_MS = 500;
 export const DEFAULT_YOUTUBE_OPFS_CHUNK_TIMEOUT_MS = 60_000;
@@ -306,23 +311,17 @@ export interface FetchYouTubeTrackToOpfsParams {
     mimeType?: string,
     tag?: string,
   ) => Promise<OpfsSinkLike>;
+  openRawOpfsWritable?: (
+    taskId: string,
+    mimeType?: string,
+    tag?: string,
+  ) => Promise<DashMuxOpfsSink>;
   chunkSizeBytes: number;
   concurrency: number;
   maxRetries?: number;
   retryBaseDelayMs?: number;
   chunkTimeoutMs?: number;
   nowFn?: () => number;
-}
-
-function mergeByteParts(parts: Uint8Array[], totalLen: number): Uint8Array {
-  if (parts.length === 1) return parts[0];
-  const merged = new Uint8Array(totalLen);
-  let off = 0;
-  for (const p of parts) {
-    merged.set(p, off);
-    off += p.byteLength;
-  }
-  return merged;
 }
 
 /**
@@ -332,7 +331,7 @@ function mergeByteParts(parts: Uint8Array[], totalLen: number): Uint8Array {
  * - Sticky 302 `adoptFinalUrl`,
  * - `4.5s` `met` media-node readiness gate,
  * - Bounded concurrent chunk workers (4 video / 2 audio <= 6 Chrome per-origin limit),
- * - Streaming direct-to-OPFS `writeAt` with 256 KiB write coalescing (zero 8 MiB RAM double-copy),
+ * - Streaming direct-to-OPFS `writeAt` with 2 MiB write coalescing (zero 8 MiB RAM double-copy),
  * - Mid-chunk cursor resumption on transient errors and `MEDIA_URL_EXPIRED` tagging on 403/410.
  */
 export async function fetchYouTubeTrackToOpfs(
@@ -549,30 +548,22 @@ export async function fetchYouTubeTrackToOpfs(
       assertStrictGooglevideoUrl(reqUrl, spec, false);
 
       const remainingLen = chunk.end - committedCursor + 1;
-      const pendingParts: Uint8Array[] = [];
-      let pendingBytes = 0;
-
-      const flushPending = async (): Promise<void> => {
-        if (pendingBytes <= 0) return;
-        const batch = mergeByteParts(pendingParts, pendingBytes);
-        const writePos = committedCursor;
-        pendingParts.length = 0;
-        pendingBytes = 0;
-        try {
-          if (sinkHasWriteAt) {
-            await sink.writeAt!(writePos, batch);
-          } else {
-            await sink.write(batch);
-          }
-        } catch (writeErr) {
+      const chunkCoalescer = createContiguousWriteCoalescer({
+        thresholdBytes: YOUTUBE_OPFS_WRITE_COALESCE_BYTES,
+        startOffset: committedCursor,
+        ...(sinkHasWriteAt
+          ? { writeAt: (pos, batch) => sink.writeAt!(pos, batch) }
+          : { write: (batch) => sink.write(batch) }),
+        onCommitted: (flushed) => {
+          committedCursor += flushed;
+          committedTrackBytes += flushed;
+          inFlightUnflushed.set(chunk.index, 0);
+          emitTrackProgress();
+        },
+        onWriteError: () => {
           sinkWriteFailed = true;
-          throw writeErr;
-        }
-        committedCursor += batch.byteLength;
-        committedTrackBytes += batch.byteLength;
-        inFlightUnflushed.set(chunk.index, 0);
-        emitTrackProgress();
-      };
+        },
+      });
 
       try {
         const resp = await whitelistedFetch(
@@ -648,17 +639,13 @@ export async function fetchYouTubeTrackToOpfs(
           },
           write: async (buf) => {
             throwIfAborted(poolSignal);
-            pendingParts.push(buf);
-            pendingBytes += buf.byteLength;
-            inFlightUnflushed.set(chunk.index, pendingBytes);
+            await chunkCoalescer.append(buf);
+            inFlightUnflushed.set(chunk.index, chunkCoalescer.pendingBytes);
             emitTrackProgress();
-            if (pendingBytes >= YOUTUBE_OPFS_WRITE_COALESCE_BYTES) {
-              await flushPending();
-            }
           },
         });
 
-        await flushPending();
+        await chunkCoalescer.flush();
         inFlightUnflushed.delete(chunk.index);
 
         if (committedCursor !== chunk.end + 1) {
@@ -671,6 +658,7 @@ export async function fetchYouTubeTrackToOpfs(
         }
         return;
       } catch (err) {
+        chunkCoalescer.discard();
         inFlightUnflushed.delete(chunk.index);
         if (
           isAbortLikeError(err, poolSignal) ||
@@ -697,63 +685,15 @@ export async function fetchYouTubeTrackToOpfs(
     );
   };
 
-  const poolAbort = new AbortController();
-  const onParentAbort = () => {
-    if (!poolAbort.signal.aborted) {
-      poolAbort.abort(signal.reason);
-    }
-  };
-  if (signal.aborted) {
-    poolAbort.abort(signal.reason);
-  } else {
-    signal.addEventListener("abort", onParentAbort, { once: true });
-  }
-
-  let nextIdx = 0;
-  let fatalError: unknown = null;
-
-  const runWorker = async (): Promise<void> => {
-    for (;;) {
-      if (poolAbort.signal.aborted || signal.aborted || fatalError !== null) {
-        return;
-      }
-      const myIdx = nextIdx;
-      if (myIdx >= chunks.length) {
-        return;
-      }
-      nextIdx += 1;
-      try {
-        await downloadChunk(chunks[myIdx], poolAbort.signal);
-      } catch (err) {
-        if (
-          fatalError === null ||
-          (err instanceof ExtensionDownloadError &&
-            err.code === "MEDIA_URL_EXPIRED") ||
-          (!signal.aborted && isAbortLikeError(fatalError, poolAbort.signal))
-        ) {
-          fatalError = err;
-        }
-        if (!poolAbort.signal.aborted) {
-          poolAbort.abort();
-        }
-        return;
-      }
-    }
-  };
-
   try {
-    const workerCount = Math.min(effectiveConcurrency, chunks.length);
-    const workers: Array<Promise<void>> = [];
-    for (let w = 0; w < workerCount; w++) {
-      workers.push(runWorker());
-    }
-    await Promise.allSettled(workers);
-    signal.removeEventListener("abort", onParentAbort);
+    await runBoundedRangeWorkerPool({
+      items: chunks,
+      concurrency: effectiveConcurrency,
+      signal,
+      throwIfAborted,
+      worker: (chunk, _idx, poolSignal) => downloadChunk(chunk, poolSignal),
+    });
 
-    throwIfAborted(signal);
-    if (fatalError !== null) {
-      throw fatalError;
-    }
     if (committedTrackBytes !== totalSize) {
       throw new ExtensionDownloadError(
         `${trackLabel}下载字节数不完整（${committedTrackBytes} / ${totalSize}）`,
@@ -769,7 +709,6 @@ export async function fetchYouTubeTrackToOpfs(
       byteLength: committedTrackBytes,
     };
   } catch (err) {
-    signal.removeEventListener("abort", onParentAbort);
     await sink.cleanup(err);
     throw err;
   }
@@ -786,6 +725,11 @@ export interface ExecuteYouTubeMuxParams {
     mimeType?: string,
     tag?: string,
   ) => Promise<OpfsSinkLike>;
+  openRawOpfsWritable?: (
+    taskId: string,
+    mimeType?: string,
+    tag?: string,
+  ) => Promise<DashMuxOpfsSink>;
   reportProgress: YouTubeMuxProgressReporter;
   handoffSinkAndWaitRelease: (params: {
     taskId: string;
@@ -829,6 +773,7 @@ export async function executeYouTubeMux(
     fetchFn,
     opfsStorage,
     openOpfsSink,
+    openRawOpfsWritable,
     reportProgress,
     handoffSinkAndWaitRelease,
     youtubeBridge,
@@ -1024,6 +969,7 @@ export async function executeYouTubeMux(
           mimeType?: string,
           tag?: string,
         ) => Promise<DashMuxOpfsSink>,
+        ...(openRawOpfsWritable ? { openRawOpfsWritable } : {}),
         onTracksTotalResolved: async ({
           totalInputBytes,
           alreadyLoadedBytes,

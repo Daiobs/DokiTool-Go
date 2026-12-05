@@ -1,8 +1,13 @@
 import { isWhitelistedMediaUrl } from "./hostWhitelist";
 import { buildEffectiveExtraOrigins } from "./planning/variantSelection";
 import type { OffscreenDownloadSpec } from "./protocol";
+import { runBoundedRangeWorkerPool } from "./transport/rangeWorkerPool";
+import {
+  DEFAULT_OPFS_WRITE_COALESCE_BYTES,
+  createContiguousWriteCoalescer,
+} from "./transport/writeCoalescer";
 
-export { buildEffectiveExtraOrigins };
+export { buildEffectiveExtraOrigins, DEFAULT_OPFS_WRITE_COALESCE_BYTES };
 
 export const OPFS_QUOTA_EXCEEDED_MESSAGE =
   "浏览器临时存储空间不足（无损合流约需 2 倍文件体积的可用空间），请清理磁盘空间后重试";
@@ -765,6 +770,8 @@ export interface StreamResumableRouteToOpfsParams {
   minParallelRangeBytes?: number;
   maxChunkRetries?: number;
   stallTimeoutMs?: number;
+  /** Caller-side OPFS contiguous write coalescing threshold (default: 2 MiB). */
+  writeCoalesceBytes?: number;
   /**
    * Delay (ms) before hedging an initial multi-CDN Range probe against a direct
    * backup mirror when the primary route has not returned headers yet. Set to `0`
@@ -847,6 +854,7 @@ export async function streamResumableRouteToOpfs(
     minParallelRangeBytes,
     maxChunkRetries,
     stallTimeoutMs,
+    writeCoalesceBytes,
     probeHedgeDelayMs,
     slowRouteExploreThresholdBps,
     now,
@@ -886,6 +894,10 @@ export async function streamResumableRouteToOpfs(
   const effectiveMaxChunkRetries = normalizeNonNegativeInt(
     maxChunkRetries,
     DEFAULT_MAX_CHUNK_RETRIES,
+  );
+  const effectiveCoalesceBytes = normalizePositiveInt(
+    writeCoalesceBytes,
+    DEFAULT_OPFS_WRITE_COALESCE_BYTES,
   );
   const effectiveApiOrigin = apiOrigin ?? spec.apiOrigin;
   const knownSmall =
@@ -956,10 +968,21 @@ export async function streamResumableRouteToOpfs(
           let sinkWriteFailed = false;
           let resumedCount = 0;
 
+          const streamCoalescer = createContiguousWriteCoalescer({
+            thresholdBytes: effectiveCoalesceBytes,
+            write: (chunk) => sink!.write(chunk),
+            onCommitted: (flushed) => {
+              sinkWrittenBytes += flushed;
+            },
+            onWriteError: () => {
+              sinkWriteFailed = true;
+            },
+          });
+
           try {
             const bytesRead = await streamResponseBodyToWriter({
               response: resp,
-              write: (chunk) => sink!.write(chunk),
+              write: (chunk) => streamCoalescer.append(chunk),
               signal,
               stallTimeoutMs,
               onFirstBytesVerified: () => {
@@ -979,11 +1002,18 @@ export async function streamResumableRouteToOpfs(
                     },
                   }
                 : {}),
-              onBytes: (_chunkLen, loaded) => {
-                sinkWrittenBytes = loaded;
-                onProgress?.({ loaded, total, totalIsExact, resumed: false });
+              onBytes: () => {
+                const liveLoaded =
+                  sinkWrittenBytes + streamCoalescer.pendingBytes;
+                onProgress?.({
+                  loaded: liveLoaded,
+                  total,
+                  totalIsExact,
+                  resumed: false,
+                });
               },
             });
+            await streamCoalescer.flush();
 
             return {
               sink,
@@ -996,34 +1026,50 @@ export async function streamResumableRouteToOpfs(
               chunkCount: 1,
             };
           } catch (initialErr) {
-            const canResumeInPlace =
+            const eligibleBeforeFlush =
               allowRangeResume &&
               maxResumeAttempts > 0 &&
               !isAbortLikeError(initialErr, signal) &&
               !sinkWriteFailed &&
               firstBytesVerified &&
-              sinkWrittenBytes > 0 &&
               declaredLen > sinkWrittenBytes &&
               !(
                 initialErr instanceof ExtensionDownloadError &&
                 initialErr.code === "STREAM_OVERFLOW"
               );
 
+            if (eligibleBeforeFlush && streamCoalescer.pendingBytes > 0) {
+              try {
+                await streamCoalescer.flush();
+              } catch (flushErr) {
+                streamCoalescer.discard();
+                throw flushErr;
+              }
+            } else {
+              streamCoalescer.discard();
+            }
+
+            const canResumeInPlace =
+              eligibleBeforeFlush &&
+              !sinkWriteFailed &&
+              sinkWrittenBytes > 0 &&
+              declaredLen > sinkWrittenBytes;
+
             if (!canResumeInPlace) {
               throw initialErr;
             }
 
             // Keep the existing OPFS sink with its `sinkWrittenBytes` intact and try
-            // bounded Range resume attempts (current route first, then alternates).
+            // bounded Range resume attempts (winning route first, then alternates).
             const resumeRoutes = [
-              cleanRoutes[idx],
-              ...cleanRoutes.slice(idx + 1),
-              ...cleanRoutes.slice(0, idx),
+              cleanRoutes[effectiveRouteIdx],
+              ...cleanRoutes.slice(effectiveRouteIdx + 1),
+              ...cleanRoutes.slice(0, effectiveRouteIdx),
             ];
             let resumeRouteCursor = 0;
             let lastResumeErr: unknown = initialErr;
             let shouldFallbackToFresh = false;
-            let activeRoute = route;
+            let activeRoute = effectiveRoute;
 
             for (
               let attempt = 0;
@@ -1104,7 +1150,6 @@ export async function streamResumableRouteToOpfs(
                   break;
                 }
 
-                const baseOffset = sinkWrittenBytes;
                 const switchedResumeRoute = Boolean(
                   activeRoute && resumeRoute !== activeRoute,
                 );
@@ -1114,20 +1159,21 @@ export async function streamResumableRouteToOpfs(
 
                 await streamResponseBodyToWriter({
                   response: resumeResp,
-                  write: (chunk) => sink!.write(chunk),
+                  write: (chunk) => streamCoalescer.append(chunk),
                   signal,
                   stallTimeoutMs,
                   expectedBytes: expectedSegmentLen,
                   onSinkWriteError: () => {
                     sinkWriteFailed = true;
                   },
-                  onBytes: (_chunkLen, segWritten) => {
-                    sinkWrittenBytes = baseOffset + segWritten;
+                  onBytes: () => {
+                    const liveLoaded =
+                      sinkWrittenBytes + streamCoalescer.pendingBytes;
                     const emitSwitch =
                       switchedResumeRoute && !routeSwitchNotified;
                     if (emitSwitch) routeSwitchNotified = true;
                     onProgress?.({
-                      loaded: sinkWrittenBytes,
+                      loaded: liveLoaded,
                       total: declaredLen,
                       totalIsExact: true,
                       resumed: true,
@@ -1135,6 +1181,7 @@ export async function streamResumableRouteToOpfs(
                     });
                   },
                 });
+                await streamCoalescer.flush();
 
                 if (sinkWrittenBytes === declaredLen) {
                   return {
@@ -1153,6 +1200,24 @@ export async function streamResumableRouteToOpfs(
                   break;
                 }
               } catch (resumeErr) {
+                const canFlushResumed =
+                  !isAbortLikeError(resumeErr, signal) &&
+                  !sinkWriteFailed &&
+                  !(
+                    resumeErr instanceof ExtensionDownloadError &&
+                    resumeErr.code === "STREAM_OVERFLOW"
+                  );
+                if (canFlushResumed && streamCoalescer.pendingBytes > 0) {
+                  try {
+                    await streamCoalescer.flush();
+                  } catch (flushErr) {
+                    streamCoalescer.discard();
+                    throw flushErr;
+                  }
+                } else {
+                  streamCoalescer.discard();
+                }
+
                 if (isAbortLikeError(resumeErr, signal) || sinkWriteFailed) {
                   throw resumeErr;
                 }
@@ -1557,14 +1622,23 @@ export async function streamResumableRouteToOpfs(
         let sinkWriteFailed = false;
         let firstBytesVerified = !isJsonLabeled;
         let activeRoute = winningRoute;
+        const inFlightPendingByChunk = new Map<number, number>();
 
         const emitMonotonicProgress = (
           resumed: boolean,
           routeSwitched = false,
         ) => {
           if (resumed) anyResumed = true;
-          if (totalBytesWritten > lastReportedLoaded) {
-            lastReportedLoaded = totalBytesWritten;
+          let unflushed = 0;
+          for (const v of inFlightPendingByChunk.values()) {
+            unflushed += v;
+          }
+          const liveLoaded = Math.min(
+            expectedTotal,
+            totalBytesWritten + unflushed,
+          );
+          if (liveLoaded > lastReportedLoaded) {
+            lastReportedLoaded = liveLoaded;
             onProgress?.({
               loaded: lastReportedLoaded,
               total: expectedTotal,
@@ -1579,19 +1653,29 @@ export async function streamResumableRouteToOpfs(
         // BEFORE spawning any sibling Range workers!
         let chunk0Cursor = 0;
         let chunk0DroppedMidStream = false;
+        const chunk0Coalescer = createContiguousWriteCoalescer({
+          thresholdBytes: effectiveCoalesceBytes,
+          startOffset: 0,
+          ...(sinkHasWriteAt
+            ? { writeAt: (pos, buf) => sink!.writeAt!(pos, buf) }
+            : { write: (buf) => sink!.write(buf) }),
+          onCommitted: (flushed) => {
+            chunk0Cursor += flushed;
+            totalBytesWritten += flushed;
+            inFlightPendingByChunk.set(0, 0);
+            emitMonotonicProgress(false);
+          },
+          onWriteError: () => {
+            sinkWriteFailed = true;
+          },
+        });
         try {
           await streamResponseBodyToWriter({
             response: probeResp,
             write: async (chunk) => {
               throwIfAborted(signal);
-              const writePos = chunk0Cursor;
-              if (sinkHasWriteAt) {
-                await sink!.writeAt!(writePos, chunk);
-              } else {
-                await sink!.write(chunk);
-              }
-              chunk0Cursor += chunk.byteLength;
-              totalBytesWritten += chunk.byteLength;
+              await chunk0Coalescer.append(chunk);
+              inFlightPendingByChunk.set(0, chunk0Coalescer.pendingBytes);
               emitMonotonicProgress(false);
             },
             signal,
@@ -1615,18 +1699,36 @@ export async function streamResumableRouteToOpfs(
                 }
               : {}),
           });
+          await chunk0Coalescer.flush();
+          inFlightPendingByChunk.delete(0);
         } catch (chunk0Err) {
-          const canResumeChunk0 =
+          const canFlushChunk0 =
             !isAbortLikeError(chunk0Err, signal) &&
             !sinkWriteFailed &&
             firstBytesVerified &&
-            chunk0Cursor > 0 &&
-            chunk0Cursor <= chunk0End &&
             effectiveMaxChunkRetries > 0 &&
             !(
               chunk0Err instanceof ExtensionDownloadError &&
               chunk0Err.code === "STREAM_OVERFLOW"
             );
+          if (canFlushChunk0 && chunk0Coalescer.pendingBytes > 0) {
+            try {
+              await chunk0Coalescer.flush();
+            } catch (flushErr) {
+              chunk0Coalescer.discard();
+              inFlightPendingByChunk.delete(0);
+              throw flushErr;
+            }
+          } else {
+            chunk0Coalescer.discard();
+          }
+          inFlightPendingByChunk.delete(0);
+
+          const canResumeChunk0 =
+            canFlushChunk0 &&
+            !sinkWriteFailed &&
+            chunk0Cursor > 0 &&
+            chunk0Cursor <= chunk0End;
           if (!canResumeChunk0) {
             throw chunk0Err;
           }
@@ -1908,34 +2010,76 @@ export async function streamResumableRouteToOpfs(
               );
               let chunkRouteSwitchNotified = false;
               activeRoute = chunkRoute;
-              let segCursor = cursor;
               const expectedAfterSeg = chunkParsedRange.end + 1;
+              const emitChunkProgress = () => {
+                const emitSwitch =
+                  switchedChunkRoute && !chunkRouteSwitchNotified;
+                if (emitSwitch) chunkRouteSwitchNotified = true;
+                emitMonotonicProgress(retriesUsed > 0, emitSwitch);
+              };
 
-              await streamResponseBodyToWriter({
-                response: chunkResp,
-                write: async (buf) => {
-                  throwIfAborted(poolSignal);
-                  const writePos = segCursor;
-                  if (useWriteAt) {
-                    await sink!.writeAt!(writePos, buf);
-                  } else {
-                    await sink!.write(buf);
-                  }
-                  segCursor += buf.byteLength;
-                  cursor = segCursor;
-                  totalBytesWritten += buf.byteLength;
-                  const emitSwitch =
-                    switchedChunkRoute && !chunkRouteSwitchNotified;
-                  if (emitSwitch) chunkRouteSwitchNotified = true;
-                  emitMonotonicProgress(retriesUsed > 0, emitSwitch);
+              const chunkCoalescer = createContiguousWriteCoalescer({
+                thresholdBytes: effectiveCoalesceBytes,
+                startOffset: cursor,
+                ...(useWriteAt
+                  ? { writeAt: (pos, buf) => sink!.writeAt!(pos, buf) }
+                  : { write: (buf) => sink!.write(buf) }),
+                onCommitted: (flushed) => {
+                  cursor += flushed;
+                  totalBytesWritten += flushed;
+                  inFlightPendingByChunk.set(chunk.start, 0);
+                  emitChunkProgress();
                 },
-                signal: poolSignal,
-                stallTimeoutMs,
-                expectedBytes: expectedSegLen,
-                onSinkWriteError: () => {
+                onWriteError: () => {
                   sinkWriteFailed = true;
                 },
               });
+
+              try {
+                await streamResponseBodyToWriter({
+                  response: chunkResp,
+                  write: async (buf) => {
+                    throwIfAborted(poolSignal);
+                    await chunkCoalescer.append(buf);
+                    inFlightPendingByChunk.set(
+                      chunk.start,
+                      chunkCoalescer.pendingBytes,
+                    );
+                    emitChunkProgress();
+                  },
+                  signal: poolSignal,
+                  stallTimeoutMs,
+                  expectedBytes: expectedSegLen,
+                  onSinkWriteError: () => {
+                    sinkWriteFailed = true;
+                  },
+                });
+                await chunkCoalescer.flush();
+              } catch (streamErr) {
+                const canFlushPartial =
+                  !isAbortLikeError(streamErr, poolSignal) &&
+                  !isAbortLikeError(streamErr, signal) &&
+                  !sinkWriteFailed &&
+                  !(
+                    streamErr instanceof ExtensionDownloadError &&
+                    (streamErr.code === "MEDIA_URL_EXPIRED" ||
+                      streamErr.code === "STREAM_OVERFLOW")
+                  );
+                if (canFlushPartial && chunkCoalescer.pendingBytes > 0) {
+                  try {
+                    await chunkCoalescer.flush();
+                  } catch (flushErr) {
+                    chunkCoalescer.discard();
+                    inFlightPendingByChunk.delete(chunk.start);
+                    throw flushErr;
+                  }
+                } else {
+                  chunkCoalescer.discard();
+                }
+                inFlightPendingByChunk.delete(chunk.start);
+                throw streamErr;
+              }
+              inFlightPendingByChunk.delete(chunk.start);
 
               if (cursor !== expectedAfterSeg) {
                 throw new ExtensionDownloadError(
@@ -2087,83 +2231,14 @@ export async function streamResumableRouteToOpfs(
           probeEffectiveConcurrency,
           remainingChunks.length,
         );
-        const poolAbort = new AbortController();
-        const onParentAbort = () => {
-          if (!poolAbort.signal.aborted) {
-            poolAbort.abort();
-          }
-        };
-        if (signal.aborted) {
-          poolAbort.abort();
-        } else {
-          signal.addEventListener("abort", onParentAbort, { once: true });
-        }
-
-        let nextChunkIdx = 0;
-        let fatalError: unknown = null;
-
-        const recordFatalError = (err: unknown): void => {
-          const isExpired =
-            err instanceof ExtensionDownloadError &&
-            err.code === "MEDIA_URL_EXPIRED";
-          const isSecondaryAbort =
-            !signal.aborted && isAbortLikeError(err, poolAbort.signal);
-          const currentFatal: unknown = fatalError;
-          const currentIsExpired =
-            currentFatal instanceof ExtensionDownloadError &&
-            currentFatal.code === "MEDIA_URL_EXPIRED";
-          if (
-            currentFatal === null ||
-            (isExpired && !currentIsExpired) ||
-            (!isSecondaryAbort &&
-              isAbortLikeError(currentFatal, poolAbort.signal))
-          ) {
-            fatalError = err;
-          }
-        };
-
-        const runWorker = async (): Promise<void> => {
-          for (;;) {
-            if (
-              poolAbort.signal.aborted ||
-              signal.aborted ||
-              fatalError !== null
-            ) {
-              return;
-            }
-            const myIdx = nextChunkIdx;
-            if (myIdx >= remainingChunks.length) {
-              return;
-            }
-            nextChunkIdx += 1;
-            const chunk = remainingChunks[myIdx];
-            try {
-              await downloadChunkRange(chunk, 0, poolAbort.signal, true);
-            } catch (err) {
-              recordFatalError(err);
-              if (!poolAbort.signal.aborted) {
-                poolAbort.abort();
-              }
-              return;
-            }
-          }
-        };
-
-        const workers: Array<Promise<void>> = [];
-        for (let w = 0; w < workerCount; w++) {
-          workers.push(runWorker());
-        }
-
-        try {
-          await Promise.allSettled(workers);
-        } finally {
-          signal.removeEventListener("abort", onParentAbort);
-        }
-
-        throwIfAborted(signal);
-        if (fatalError !== null) {
-          throw fatalError;
-        }
+        await runBoundedRangeWorkerPool({
+          items: remainingChunks,
+          concurrency: workerCount,
+          signal,
+          throwIfAborted,
+          worker: (chunk, _idx, poolSignal) =>
+            downloadChunkRange(chunk, 0, poolSignal, true),
+        });
         if (totalBytesWritten !== expectedTotal) {
           throw new ExtensionDownloadError(
             `${errorLabel}分块下载总字节数不完整（${totalBytesWritten} / ${expectedTotal}）`,
