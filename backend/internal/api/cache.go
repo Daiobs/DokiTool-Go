@@ -142,6 +142,7 @@ type inflightCall struct {
 	done        chan struct{}
 	cancel      context.CancelFunc
 	waiters     int
+	policyGen   uint64
 	abandoned   bool
 	servedStale bool
 	res         cachedResponse

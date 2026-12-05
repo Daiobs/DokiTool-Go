@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Brilliant666/DokiTool-Go/backend/internal/ytengine"
 )
 
 // PinnedDenoVersion and PinnedEJSVersion lock the Deno runtime and yt-dlp/ejs
@@ -52,13 +54,14 @@ var OfficialDenoSHA256Sums = map[string]string{
 
 // SandboxConfig configures the zero-permission Deno + yt-dlp/ejs runner.
 type SandboxConfig struct {
-	DenoBinary        string
-	EJSDir            string
-	AllowedDenoHashes map[string]string
-	ExpectedLibHash   string
-	ExpectedCoreHash  string
-	MaxConcurrency    int
-	Timeout           time.Duration
+	DenoBinary         string
+	EJSDir             string
+	AllowedDenoHashes  map[string]string
+	ExpectedLibHash    string
+	ExpectedCoreHash   string
+	MaxConcurrency     int
+	Timeout            time.Duration
+	DisableMutualFloor bool
 }
 
 // EJSSandbox executes yt-dlp/ejs inside a zero-permission Deno subprocess.
@@ -69,7 +72,7 @@ type EJSSandbox struct {
 	libSHA256  string
 	coreSHA256 string
 	bundleJS   string
-	sem        chan struct{}
+	slotPool   *ytengine.DynamicSlotPool
 	timeout    time.Duration
 }
 
@@ -98,11 +101,16 @@ func NewEJSSandboxFromEnv(getenv func(string) string) (*EJSSandbox, error) {
 		}
 		timeout = d
 	}
+	mutualFloor, err := ytengine.ParseMutualFloorEnv(getenv)
+	if err != nil {
+		return nil, err
+	}
 	return NewEJSSandbox(SandboxConfig{
-		DenoBinary:     strings.TrimSpace(getenv("DOKITOOL_DENO_BINARY")),
-		EJSDir:         strings.TrimSpace(getenv("DOKITOOL_EJS_DIR")),
-		MaxConcurrency: concurrency,
-		Timeout:        timeout,
+		DenoBinary:         strings.TrimSpace(getenv("DOKITOOL_DENO_BINARY")),
+		EJSDir:             strings.TrimSpace(getenv("DOKITOOL_EJS_DIR")),
+		MaxConcurrency:     concurrency,
+		Timeout:            timeout,
+		DisableMutualFloor: !mutualFloor,
 	})
 }
 
@@ -174,6 +182,10 @@ func NewEJSSandbox(cfg SandboxConfig) (*EJSSandbox, error) {
 		timeout = DefaultEJSTimeout
 	}
 
+	pool := ytengine.NewDynamicSlotPool(maxConc)
+	if cfg.DisableMutualFloor {
+		pool.SetMutualFloorEnabled(false)
+	}
 	bundle := libCode + "\nObject.assign(globalThis, lib);\n" + coreCode + "\n"
 	return &EJSSandbox{
 		denoPath:   resolvedDeno,
@@ -182,9 +194,29 @@ func NewEJSSandbox(cfg SandboxConfig) (*EJSSandbox, error) {
 		libSHA256:  libSum,
 		coreSHA256: coreSum,
 		bundleJS:   bundle,
-		sem:        make(chan struct{}, maxConc),
+		slotPool:   pool,
 		timeout:    timeout,
 	}, nil
+}
+
+// ConcurrencyLimit returns the sandbox's active concurrency limit.
+func (s *EJSSandbox) ConcurrencyLimit() int {
+	if s == nil || s.slotPool == nil {
+		return 0
+	}
+	return s.slotPool.Limit()
+}
+
+// SetConcurrencyLimit resizes the sandbox slot pool in-place (1..16) so outer
+// admission and inner Deno EJS concurrency stay aligned across SIGHUP reloads.
+func (s *EJSSandbox) SetConcurrencyLimit(limit int) error {
+	if s == nil || s.slotPool == nil {
+		return errors.New("ejs sandbox is not configured")
+	}
+	if limit < 1 || limit > maxAllowedEJSConcurrency {
+		return fmt.Errorf("ejs concurrency limit %d must be between 1 and %d", limit, maxAllowedEJSConcurrency)
+	}
+	return s.slotPool.SetLimit(limit)
 }
 
 // DenoSHA256 returns the verified SHA-256 hex digest of the Deno binary.
@@ -286,14 +318,16 @@ func (s *EJSSandbox) RunRawScript(parent context.Context, script string) ([]byte
 	}
 
 	waitCtx, waitCancel := context.WithTimeout(parent, s.timeout)
-	defer waitCancel()
-
-	select {
-	case s.sem <- struct{}{}:
-		defer func() { <-s.sem }()
-	case <-waitCtx.Done():
-		return nil, fmt.Errorf("ejs concurrency limit reached: %w", waitCtx.Err())
+	release, slotErr := s.slotPool.Acquire(waitCtx)
+	waitErr := waitCtx.Err()
+	waitCancel()
+	if slotErr != nil {
+		if waitErr != nil {
+			return nil, fmt.Errorf("ejs concurrency limit reached: %w", waitErr)
+		}
+		return nil, fmt.Errorf("ejs concurrency limit reached: %w", slotErr)
 	}
+	defer release()
 
 	runCtx, runCancel := context.WithTimeout(parent, s.timeout)
 	defer runCancel()

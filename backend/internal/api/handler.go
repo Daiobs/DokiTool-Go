@@ -811,9 +811,10 @@ func (h *Handler) serveCachedParse(
 		}
 		execCtx, execCancel := context.WithTimeout(context.WithoutCancel(r.Context()), parseTimeout)
 		call = &inflightCall{
-			done:    make(chan struct{}),
-			cancel:  execCancel,
-			waiters: 1,
+			done:      make(chan struct{}),
+			cancel:    execCancel,
+			waiters:   1,
+			policyGen: h.currentPolicySnapshot().Generation,
 		}
 		h.cache.inflight[key] = call
 		h.cache.mu.Unlock()

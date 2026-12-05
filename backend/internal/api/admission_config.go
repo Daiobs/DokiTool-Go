@@ -30,13 +30,19 @@ const (
 	DefaultSocialSlowConcurrency  = 4
 	DefaultGenericSlowConcurrency = 2
 
-	DefaultYouTubeEJSConcurrency = 6
+	DefaultYouTubeEJSConcurrency = 4
+	MaxYouTubeEJSConcurrency     = 16
 	DefaultYouTubeEJSQueueSize   = 64
 	DefaultYouTubeEJSQueueWait   = 10 * time.Second
 
 	DefaultFastPerPlatformMaxConcurrency = 24
 	MinFastPerPlatformMaxConcurrency     = 2
 	MaxFastPerPlatformMaxConcurrency     = 256
+	DefaultFastPerPlatformRateFraction   = 0.5
+
+	DefaultCoalesceMaxWaitersPerKey = 64
+	MinCoalesceMaxWaitersPerKey     = 1
+	MaxCoalesceMaxWaitersPerKey     = 256
 
 	MinOwnerTokenBytes      = bearer.MinTokenBytes
 	MaxOwnerTokenBytes      = bearer.MaxTokenBytes
@@ -114,6 +120,7 @@ type PoolConfig struct {
 type AdmissionConfig struct {
 	Parse                         PoolConfig
 	Resolve                       PoolConfig
+	Coalesce                      PoolConfig
 	YouTubeSlowParse              PoolConfig
 	SlowParse                     PoolConfig
 	GenericSlowParse              PoolConfig
@@ -122,6 +129,11 @@ type AdmissionConfig struct {
 	Relay                         PoolConfig
 	Reports                       PoolConfig
 	FastPerPlatformMaxConcurrency int
+	FastPerPlatformRPS            float64 // 0 derives DefaultFastPerPlatformRateFraction * Parse.GlobalRPS
+	FastPerPlatformBurst          float64 // 0 derives max(1, DefaultFastPerPlatformRateFraction * Parse.GlobalBurst)
+	DisableFastPerPlatformRate    bool
+	CoalesceMaxWaitersPerKey      int
+	DisableCoalescePool           bool
 	MaxClients                    int
 	OwnerConcurrency              int
 	OwnerQueueWait                time.Duration
@@ -154,6 +166,17 @@ func DefaultAdmissionConfig() AdmissionConfig {
 			GlobalConcurrency: 32,
 			QueueWait:         DefaultFastParseQueueWait,
 			QueueSize:         DefaultFastParseQueueSize,
+		},
+		// Coalesce isolates multi-IP waiters joining an already in-flight
+		// singleflight parse from both uncached upstream parse slots and the
+		// catalog/metadata pool while keeping single-IP abuse caps intact.
+		Coalesce: PoolConfig{
+			ClientBurst:       4,
+			ClientRPS:         12.0 / 60,
+			GlobalBurst:       256,
+			GlobalRPS:         200,
+			ClientConcurrency: 1,
+			GlobalConcurrency: 128,
 		},
 		YouTubeSlowParse: PoolConfig{
 			ClientBurst:       4,
@@ -220,6 +243,7 @@ func DefaultAdmissionConfig() AdmissionConfig {
 			GlobalConcurrency: 16,
 		},
 		FastPerPlatformMaxConcurrency: DefaultFastPerPlatformMaxConcurrency,
+		CoalesceMaxWaitersPerKey:      DefaultCoalesceMaxWaitersPerKey,
 		MaxClients:                    4096,
 		OwnerConcurrency:              DefaultOwnerConcurrency,
 		OwnerQueueWait:                DefaultOwnerQueueWait,
@@ -237,6 +261,7 @@ func (c AdmissionConfig) Validate() error {
 	}{
 		{"PARSE", c.Parse, 4096, MaxFastParseQueueWait, MaxFastParseQueueSize},
 		{"RESOLVE", c.Resolve, 4096, MaxFastParseQueueWait, MaxFastParseQueueSize},
+		{"COALESCE", c.Coalesce, 4096, 0, 0},
 		{"PARSE_YOUTUBE", c.YouTubeSlowParse, ytengine.MaxConcurrency, MaxSlowParseQueueWait, MaxSlowParseQueueSize},
 		{"PARSE_SLOW", c.SlowParse, ytengine.MaxConcurrency, MaxSlowParseQueueWait, MaxSlowParseQueueSize},
 		{"PARSE_GENERIC", c.GenericSlowParse, ytengine.MaxConcurrency, MaxSlowParseQueueWait, MaxSlowParseQueueSize},
@@ -281,6 +306,18 @@ func (c AdmissionConfig) Validate() error {
 	if c.FastPerPlatformMaxConcurrency < MinFastPerPlatformMaxConcurrency || c.FastPerPlatformMaxConcurrency > MaxFastPerPlatformMaxConcurrency {
 		return fmt.Errorf("DOKITOOL_PARSE_PER_PLATFORM_MAX_CONCURRENCY must be between %d and %d", MinFastPerPlatformMaxConcurrency, MaxFastPerPlatformMaxConcurrency)
 	}
+	if math.IsNaN(c.FastPerPlatformRPS) || math.IsInf(c.FastPerPlatformRPS, 0) || c.FastPerPlatformRPS < 0 || c.FastPerPlatformRPS > 100000 {
+		return fmt.Errorf("DOKITOOL_PARSE_PER_PLATFORM_RPS must be 0 or a finite positive number <= 100000")
+	}
+	if math.IsNaN(c.FastPerPlatformBurst) || math.IsInf(c.FastPerPlatformBurst, 0) || c.FastPerPlatformBurst < 0 || c.FastPerPlatformBurst > 100000 {
+		return fmt.Errorf("DOKITOOL_PARSE_PER_PLATFORM_BURST must be 0 or a finite positive number <= 100000")
+	}
+	if c.FastPerPlatformBurst > 0 && c.FastPerPlatformBurst < 1 {
+		return fmt.Errorf("DOKITOOL_PARSE_PER_PLATFORM_BURST must be 0 or at least 1")
+	}
+	if c.CoalesceMaxWaitersPerKey < MinCoalesceMaxWaitersPerKey || c.CoalesceMaxWaitersPerKey > MaxCoalesceMaxWaitersPerKey {
+		return fmt.Errorf("DOKITOOL_COALESCE_MAX_WAITERS_PER_KEY must be between %d and %d", MinCoalesceMaxWaitersPerKey, MaxCoalesceMaxWaitersPerKey)
+	}
 	if c.MaxClients < 1 || c.MaxClients > 65536 {
 		return fmt.Errorf("DOKITOOL_ADMISSION_MAX_CLIENTS must be between 1 and 65536")
 	}
@@ -318,12 +355,23 @@ func LoadAdmissionConfig(getenv func(string) string) (AdmissionConfig, error) {
 		}
 		c.GenericSlowParse.GlobalConcurrency = value
 	}
+	if raw := strings.TrimSpace(getenv("DOKITOOL_EJS_CONCURRENCY")); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 1 || value > MaxYouTubeEJSConcurrency {
+			return AdmissionConfig{}, fmt.Errorf("DOKITOOL_EJS_CONCURRENCY must be an integer between 1 and %d", MaxYouTubeEJSConcurrency)
+		}
+		c.YouTubeEJS.GlobalConcurrency = value
+		if c.YouTubeEJS.ClientConcurrency > value {
+			c.YouTubeEJS.ClientConcurrency = value
+		}
+	}
 	for _, entry := range []struct {
 		name string
 		p    *PoolConfig
 	}{
 		{"PARSE", &c.Parse},
 		{"RESOLVE", &c.Resolve},
+		{"COALESCE", &c.Coalesce},
 		{"PARSE_YOUTUBE", &c.YouTubeSlowParse},
 		{"PARSE_SLOW", &c.SlowParse},
 		{"PARSE_GENERIC", &c.GenericSlowParse},
@@ -397,6 +445,54 @@ func LoadAdmissionConfig(getenv func(string) string) (AdmissionConfig, error) {
 				return AdmissionConfig{}, fmt.Errorf("%s must be an integer between 0 and %d", sizeKey, entry.maxQueueSize)
 			}
 			entry.p.QueueSize = size
+		}
+	}
+	if raw := strings.TrimSpace(getenv("DOKITOOL_PARSE_PER_PLATFORM_MAX_CONCURRENCY")); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil {
+			return AdmissionConfig{}, fmt.Errorf("DOKITOOL_PARSE_PER_PLATFORM_MAX_CONCURRENCY must be an integer between %d and %d", MinFastPerPlatformMaxConcurrency, MaxFastPerPlatformMaxConcurrency)
+		}
+		c.FastPerPlatformMaxConcurrency = value
+	}
+	if raw := strings.TrimSpace(getenv("DOKITOOL_PARSE_PER_PLATFORM_RPS")); raw != "" {
+		value, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return AdmissionConfig{}, fmt.Errorf("DOKITOOL_PARSE_PER_PLATFORM_RPS must be 0 or a finite positive number")
+		}
+		c.FastPerPlatformRPS = value
+	}
+	if raw := strings.TrimSpace(getenv("DOKITOOL_PARSE_PER_PLATFORM_BURST")); raw != "" {
+		value, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return AdmissionConfig{}, fmt.Errorf("DOKITOOL_PARSE_PER_PLATFORM_BURST must be 0 or a finite positive number")
+		}
+		c.FastPerPlatformBurst = value
+	}
+	if raw := strings.ToLower(strings.TrimSpace(getenv("DOKITOOL_FAST_FAIR_RATE"))); raw != "" {
+		switch raw {
+		case "on", "true", "1":
+			c.DisableFastPerPlatformRate = false
+		case "off", "false", "0":
+			c.DisableFastPerPlatformRate = true
+		default:
+			return AdmissionConfig{}, fmt.Errorf("DOKITOOL_FAST_FAIR_RATE must be on or off")
+		}
+	}
+	if raw := strings.TrimSpace(getenv("DOKITOOL_COALESCE_MAX_WAITERS_PER_KEY")); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil {
+			return AdmissionConfig{}, fmt.Errorf("DOKITOOL_COALESCE_MAX_WAITERS_PER_KEY must be an integer between %d and %d", MinCoalesceMaxWaitersPerKey, MaxCoalesceMaxWaitersPerKey)
+		}
+		c.CoalesceMaxWaitersPerKey = value
+	}
+	if raw := strings.ToLower(strings.TrimSpace(getenv("DOKITOOL_COALESCE_POOL"))); raw != "" {
+		switch raw {
+		case "on", "true", "1":
+			c.DisableCoalescePool = false
+		case "off", "false", "0":
+			c.DisableCoalescePool = true
+		default:
+			return AdmissionConfig{}, fmt.Errorf("DOKITOOL_COALESCE_POOL must be on or off")
 		}
 	}
 	if raw := strings.TrimSpace(getenv("DOKITOOL_ADMISSION_MAX_CLIENTS")); raw != "" {

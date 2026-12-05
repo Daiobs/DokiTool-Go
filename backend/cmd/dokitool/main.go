@@ -243,6 +243,21 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	if ytHelper != nil && ytHelper.Sandbox() != nil {
+		ytCfg.ejsSandbox = ytHelper.Sandbox()
+		targetEJS := limits.YouTubeEJS.GlobalConcurrency
+		if runtimeFromFile {
+			targetEJS = runtimeCfg.YTDLP.YouTubeEJSConcurrency
+		}
+		if targetEJS > api.MaxYouTubeEJSConcurrency {
+			targetEJS = api.MaxYouTubeEJSConcurrency
+		}
+		if targetEJS >= 1 && (runtimeFromFile || strings.TrimSpace(os.Getenv("DOKITOOL_EJS_CONCURRENCY")) == "") {
+			if err := ytHelper.Sandbox().SetConcurrencyLimit(targetEJS); err != nil {
+				return err
+			}
+		}
+	}
 	statsSnapshotPath := strings.TrimSpace(os.Getenv(api.EnvStatsSnapshotPath))
 	patrolSnapshotPath := strings.TrimSpace(os.Getenv(api.EnvPatrolSnapshotPath))
 	if patrolSnapshotPath != "" {
@@ -488,7 +503,7 @@ func reloadRuntimeConfigOnce(
 	var hook api.RuntimeConfigCommitHook
 	if ytCfg != nil {
 		hook = func(cfg api.RuntimeConfig) error {
-			return ytCfg.SetCompartmentLimits(cfg.YTDLP.YouTubeSlots, cfg.YTDLP.SocialSlots, cfg.YTDLP.GenericSlots)
+			return ytCfg.SetRuntimeCompartmentLimits(cfg.YTDLP)
 		}
 	}
 	if err := api.ApplyRuntimeConfigWithHook(entry, handler, next, fromFile, true, hook); err != nil {
@@ -645,6 +660,7 @@ type ytdlpConfigResult struct {
 	youtubeEngine    *ytengine.Engine
 	socialEngine     *ytengine.Engine
 	genericEngine    *ytengine.Engine
+	ejsSandbox       compartmentLimiter
 	genericAdapter   api.Adapter
 	testBuildTargets func(ytSlots, socialSlots, genericSlots int) []compartmentLimitTarget
 }
@@ -697,6 +713,14 @@ func applyCompartmentLimitTargets(targets []compartmentLimitTarget) error {
 }
 
 func (r *ytdlpConfigResult) SetCompartmentLimits(ytSlots, socialSlots, genericSlots int) error {
+	return r.setCompartmentLimitsWithEJS(ytSlots, socialSlots, genericSlots, 0)
+}
+
+func (r *ytdlpConfigResult) SetRuntimeCompartmentLimits(cfg api.RuntimeYTDLPConfig) error {
+	return r.setCompartmentLimitsWithEJS(cfg.YouTubeSlots, cfg.SocialSlots, cfg.GenericSlots, cfg.YouTubeEJSConcurrency)
+}
+
+func (r *ytdlpConfigResult) setCompartmentLimitsWithEJS(ytSlots, socialSlots, genericSlots, ejsSlots int) error {
 	if r == nil {
 		return nil
 	}
@@ -712,6 +736,9 @@ func (r *ytdlpConfigResult) SetCompartmentLimits(ytSlots, socialSlots, genericSl
 	}
 	if r.genericEngine != nil {
 		targets = append(targets, compartmentLimitTarget{name: "generic", limiter: r.genericEngine, prev: r.genericEngine.ConcurrencyLimit(), next: genericSlots})
+	}
+	if r.ejsSandbox != nil && ejsSlots >= 1 {
+		targets = append(targets, compartmentLimitTarget{name: "youtube_ejs", limiter: r.ejsSandbox, prev: r.ejsSandbox.ConcurrencyLimit(), next: ejsSlots})
 	}
 	return applyCompartmentLimitTargets(targets)
 }
