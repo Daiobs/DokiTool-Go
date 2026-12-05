@@ -898,6 +898,22 @@ func TestPreparePublicMediaWeiboUnifiedDirectBlocked(t *testing.T) {
 	if _, _, err := newTikTokExecutor("standard", "ftp://bad-proxy.example:21"); err == nil {
 		t.Fatal("invalid DOKITOOL_TIKTOK_PROXY_URL should fail")
 	}
+	if execOff, configured, err := newTikTokExecutorWithEnv("chrome150", "http://user:pass@gw.proxy.example:8080", func(k string) string {
+		if k == fetch.EnvProxyPool {
+			return "off"
+		}
+		return ""
+	}); err != nil || !configured || execOff.(*fetch.Client).ProxyKeepAliveEnabled() {
+		t.Fatalf("DOKITOOL_PROXY_POOL=off failed: configured=%v err=%v", configured, err)
+	}
+	if _, _, err := newTikTokExecutorWithEnv("standard", "", func(k string) string {
+		if k == fetch.EnvProxyPool {
+			return "bogus"
+		}
+		return ""
+	}); err == nil {
+		t.Fatal("invalid DOKITOOL_PROXY_POOL should fail")
+	}
 }
 
 func TestServeStatsWiringYTDLPAndShanghai(t *testing.T) {

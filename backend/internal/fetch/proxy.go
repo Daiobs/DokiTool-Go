@@ -1,18 +1,50 @@
 package fetch
 
 import (
+	"container/list"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Brilliant666/DokiTool-Go/backend/internal/netguard"
 )
+
+// EnvProxyPool toggles Keep-Alive connection pooling on controlled outbound
+// proxy paths (standardProxyRoundTrip and browserProxyRoundTrip). Empty/unset
+// defaults to enabled (true); "off" / "false" / "0" reverts immediately to
+// per-request short connections (DisableKeepAlives: true).
+const EnvProxyPool = "DOKITOOL_PROXY_POOL"
+
+// ParseProxyPoolEnv parses DOKITOOL_PROXY_POOL. Empty/unset returns (true, nil).
+func ParseProxyPoolEnv(getenv func(string) string) (bool, error) {
+	if getenv == nil {
+		return true, nil
+	}
+	raw := strings.TrimSpace(getenv(EnvProxyPool))
+	if raw == "" {
+		return true, nil
+	}
+	switch strings.ToLower(raw) {
+	case "on":
+		return true, nil
+	case "off":
+		return false, nil
+	}
+	enabled, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("%s must be a boolean (on/off/true/false/1/0)", EnvProxyPool)
+	}
+	return enabled, nil
+}
 
 // ProxyProvider returns an outbound proxy URL for a scoped platform metadata
 // request; returning (nil, nil) routes directly without a proxy.
@@ -113,6 +145,52 @@ func (c *Client) WithProxyProvider(provider ProxyProvider) *Client {
 	return c
 }
 
+// WithProxyKeepAlive enables (default) or disables Keep-Alive connection
+// pooling on controlled proxy paths. Setting enabled=false reverts immediately
+// to per-request short connections (DisableKeepAlives: true).
+func (c *Client) WithProxyKeepAlive(enabled bool) *Client {
+	if c == nil {
+		return nil
+	}
+	c.proxyKeepAliveDisabled.Store(!enabled)
+	if !enabled {
+		c.CloseIdleConnections()
+	}
+	return c
+}
+
+// ProxyKeepAliveEnabled reports whether controlled proxy connection pooling is active.
+func (c *Client) ProxyKeepAliveEnabled() bool {
+	if c == nil {
+		return false
+	}
+	return !c.proxyKeepAliveDisabled.Load()
+}
+
+// ProxyPoolStats reports bounded connection-pool reuse metrics for controlled proxy paths.
+type ProxyPoolStats struct {
+	Hits      uint64
+	Misses    uint64
+	Evictions uint64
+	Entries   int
+}
+
+// StandardProxyPoolStats returns reuse telemetry for standardProxyRoundTrip's LRU pool.
+func (c *Client) StandardProxyPoolStats() ProxyPoolStats {
+	if c == nil {
+		return ProxyPoolStats{}
+	}
+	c.proxyPoolMu.Lock()
+	entries := len(c.proxyPool)
+	c.proxyPoolMu.Unlock()
+	return ProxyPoolStats{
+		Hits:      c.proxyPoolHits.Load(),
+		Misses:    c.proxyPoolMisses.Load(),
+		Evictions: c.proxyPoolEvictions.Load(),
+		Entries:   entries,
+	}
+}
+
 func platformFromPolicy(p Policy) string {
 	if plat := strings.ToLower(strings.TrimSpace(p.Platform)); plat != "" {
 		return plat
@@ -141,33 +219,10 @@ func (c *Client) resolveProxy(ctx context.Context, p Policy) (*url.URL, error) {
 	return proxyURL, nil
 }
 
-var blockedProxyTargetSuffixes = []string{
-	".localhost",
-	".local",
-	".internal",
-	".lan",
-	".home",
-	".arpa",
-	".localdomain",
-	".corp",
-}
-
 // isAllowedProxyTargetHost enforces the non-IP public-FQDN SSRF boundary when
 // DNS resolution is delegated to an external proxy gateway.
 func isAllowedProxyTargetHost(host string) bool {
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	if h == "" || h == "localhost" || !strings.Contains(h, ".") {
-		return false
-	}
-	if _, err := netip.ParseAddr(h); err == nil {
-		return false
-	}
-	for _, suffix := range blockedProxyTargetSuffixes {
-		if strings.HasSuffix(h, suffix) {
-			return false
-		}
-	}
-	return true
+	return netguard.IsAllowedProxyTargetHost(host)
 }
 
 var embeddedUserinfoPattern = regexp.MustCompile(`(?i)\b(?:https?|socks5h?)://[^\s/@]+@[^\s/]+`)
@@ -229,6 +284,94 @@ func sanitizeProxyError(err error, proxyURL *url.URL) error {
 	return errors.New("outbound proxy request failed: " + msg)
 }
 
+func proxyURLDigest(proxyURL *url.URL) [32]byte {
+	return sha256.Sum256([]byte(proxyURL.String()))
+}
+
+func (c *Client) pooledProxyTransport(proxyURL *url.URL, maxHeaderBytes int64, scheme, lowerHost, port string) *http.Transport {
+	key := proxyTransportKey{
+		proxyDigest:    proxyURLDigest(proxyURL),
+		maxHeaderBytes: maxHeaderBytes,
+		scheme:         scheme,
+		host:           lowerHost,
+		port:           port,
+	}
+	c.proxyPoolMu.Lock()
+	if c.proxyPool == nil {
+		c.proxyPool = make(map[proxyTransportKey]*list.Element)
+		c.proxyPoolLRU = list.New()
+	}
+	if elem, ok := c.proxyPool[key]; ok {
+		tr := elem.Value.(*pooledProxyTransportEntry).transport
+		c.proxyPoolLRU.MoveToFront(elem)
+		c.proxyPoolMu.Unlock()
+		c.proxyPoolHits.Add(1)
+		return tr
+	}
+	c.proxyPoolMu.Unlock()
+
+	proxyCopy := *proxyURL
+	if proxyURL.User != nil {
+		u := *proxyURL.User
+		proxyCopy.User = &u
+	}
+	tr := &http.Transport{
+		Proxy:                  http.ProxyURL(&proxyCopy),
+		DisableCompression:     true,
+		DisableKeepAlives:      false,
+		ForceAttemptHTTP2:      true,
+		MaxIdleConns:           4,
+		MaxIdleConnsPerHost:    4,
+		IdleConnTimeout:        proxyPooledIdleConnTimeout,
+		TLSHandshakeTimeout:    10 * time.Second,
+		ResponseHeaderTimeout:  45 * time.Second,
+		MaxResponseHeaderBytes: maxHeaderBytes,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    c.tlsRootCAs,
+		},
+		DialContext: c.dialer(),
+	}
+
+	var evicted []*http.Transport
+	c.proxyPoolMu.Lock()
+	if elem, ok := c.proxyPool[key]; ok {
+		existing := elem.Value.(*pooledProxyTransportEntry).transport
+		c.proxyPoolLRU.MoveToFront(elem)
+		c.proxyPoolMu.Unlock()
+		c.proxyPoolHits.Add(1)
+		return existing
+	}
+	limit := c.maxProxyPoolEntries
+	if limit <= 0 {
+		limit = maxProxyPooledTransports
+	}
+	for c.proxyPoolLRU.Len() >= limit {
+		oldest := c.proxyPoolLRU.Back()
+		if oldest == nil {
+			break
+		}
+		c.proxyPoolLRU.Remove(oldest)
+		oldEntry := oldest.Value.(*pooledProxyTransportEntry)
+		delete(c.proxyPool, oldEntry.key)
+		evicted = append(evicted, oldEntry.transport)
+	}
+	elem := c.proxyPoolLRU.PushFront(&pooledProxyTransportEntry{key: key, transport: tr})
+	c.proxyPool[key] = elem
+	c.proxyPoolMu.Unlock()
+
+	c.proxyPoolMisses.Add(1)
+	if len(evicted) > 0 {
+		c.proxyPoolEvictions.Add(uint64(len(evicted)))
+		go func(old []*http.Transport) {
+			for _, o := range old {
+				o.CloseIdleConnections()
+			}
+		}(evicted)
+	}
+	return tr
+}
+
 func (c *Client) standardProxyRoundTrip(req *http.Request, proxyURL *url.URL, policy Policy) (*http.Response, error) {
 	if req == nil || req.URL == nil || proxyURL == nil ||
 		policy.FollowRedirects || policy.StrictMediaHeaders || policy.PartialMediaOnly ||
@@ -236,30 +379,52 @@ func (c *Client) standardProxyRoundTrip(req *http.Request, proxyURL *url.URL, po
 		policy.MaxHeaderBytes <= 0 || policy.MaxHeaderBytes > maxPolicyHeaderBytes {
 		return nil, ErrPolicy
 	}
-	tr := &http.Transport{
-		Proxy:                  http.ProxyURL(proxyURL),
-		DisableCompression:     true,
-		DisableKeepAlives:      true,
-		ForceAttemptHTTP2:      true,
-		TLSHandshakeTimeout:    10 * time.Second,
-		ResponseHeaderTimeout:  policy.Timeout,
-		MaxResponseHeaderBytes: policy.MaxHeaderBytes,
-		TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			RootCAs:    c.tlsRootCAs,
-		},
-		DialContext: c.dialer(),
+	if !c.ProxyKeepAliveEnabled() {
+		tr := &http.Transport{
+			Proxy:                  http.ProxyURL(proxyURL),
+			DisableCompression:     true,
+			DisableKeepAlives:      true,
+			ForceAttemptHTTP2:      true,
+			TLSHandshakeTimeout:    10 * time.Second,
+			ResponseHeaderTimeout:  policy.Timeout,
+			MaxResponseHeaderBytes: policy.MaxHeaderBytes,
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				RootCAs:    c.tlsRootCAs,
+			},
+			DialContext: c.dialer(),
+		}
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			tr.CloseIdleConnections()
+			return nil, sanitizeProxyError(err, proxyURL)
+		}
+		if resp == nil || resp.Body == nil {
+			tr.CloseIdleConnections()
+			return nil, errors.New("missing upstream proxy response")
+		}
+		resp.Body = &proxyResponseBody{ReadCloser: resp.Body, cleanup: tr.CloseIdleConnections}
+		return resp, nil
 	}
+
+	scheme := strings.ToLower(req.URL.Scheme)
+	lowerHost := strings.ToLower(req.URL.Hostname())
+	port := req.URL.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	tr := c.pooledProxyTransport(proxyURL, policy.MaxHeaderBytes, scheme, lowerHost, port)
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
-		tr.CloseIdleConnections()
 		return nil, sanitizeProxyError(err, proxyURL)
 	}
 	if resp == nil || resp.Body == nil {
-		tr.CloseIdleConnections()
 		return nil, errors.New("missing upstream proxy response")
 	}
-	resp.Body = &proxyResponseBody{ReadCloser: resp.Body, cleanup: tr.CloseIdleConnections}
 	return resp, nil
 }
 

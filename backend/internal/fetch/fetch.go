@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Brilliant666/DokiTool-Go/backend/internal/netguard"
 	"github.com/andybalholm/brotli"
 	tlsclient "github.com/bogdanfinn/tls-client"
 )
@@ -86,11 +87,13 @@ type Resolver interface {
 type roundTrip func(*http.Request, []netip.Addr, Policy) (*http.Response, error)
 
 const (
-	maxPooledTransports   = 64
-	maxPolicyHeaderBytes  = 64 << 10
-	defaultDNSCacheTTL    = 30 * time.Second
-	maxDNSCacheEntries    = 512
-	pooledIdleConnTimeout = 120 * time.Second
+	maxPooledTransports        = 64
+	maxProxyPooledTransports   = 16
+	maxPolicyHeaderBytes       = 64 << 10
+	defaultDNSCacheTTL         = netguard.DefaultDNSCacheTTL
+	maxDNSCacheEntries         = netguard.DefaultDNSCacheMaxEntries
+	pooledIdleConnTimeout      = 120 * time.Second
+	proxyPooledIdleConnTimeout = 90 * time.Second
 )
 
 type transportKey struct {
@@ -105,18 +108,17 @@ type pooledTransportEntry struct {
 	transport *http.Transport
 }
 
-type dnsCacheEntry struct {
-	host      string
-	ips       []netip.Addr
-	expiresAt time.Time
+type proxyTransportKey struct {
+	proxyDigest    [32]byte
+	maxHeaderBytes int64
+	scheme         string
+	host           string
+	port           string
 }
 
-type dnsInflightCall struct {
-	done    chan struct{}
-	cancel  context.CancelFunc
-	waiters int
-	ips     []netip.Addr
-	err     error
+type pooledProxyTransportEntry struct {
+	key       proxyTransportKey
+	transport *http.Transport
 }
 
 type Client struct {
@@ -128,18 +130,20 @@ type Client struct {
 	dial           func(context.Context, string, string) (net.Conn, error)
 	tlsRootCAs     *x509.CertPool
 	maxPoolEntries int
-	now            func() time.Time
-	dnsCacheTTL    time.Duration
-	maxDNSEntries  int
+	dns            *netguard.PublicDNSCache
 
 	poolMu  sync.Mutex
 	pool    map[transportKey]*list.Element
 	poolLRU *list.List
 
-	dnsMu       sync.Mutex
-	dnsCache    map[string]*list.Element
-	dnsLRU      *list.List
-	dnsInflight map[string]*dnsInflightCall
+	proxyKeepAliveDisabled atomic.Bool
+	proxyPoolMu            sync.Mutex
+	proxyPool              map[proxyTransportKey]*list.Element
+	proxyPoolLRU           *list.List
+	maxProxyPoolEntries    int
+	proxyPoolHits          atomic.Uint64
+	proxyPoolMisses        atomic.Uint64
+	proxyPoolEvictions     atomic.Uint64
 
 	browserPoolMu         sync.Mutex
 	browserPool           map[browserPoolKey]*list.Element
@@ -148,6 +152,14 @@ type Client struct {
 	browserPoolHits       atomic.Uint64
 	browserPoolMisses     atomic.Uint64
 	browserPoolEvictions  atomic.Uint64
+
+	browserProxyPoolMu         sync.Mutex
+	browserProxyPool           map[browserProxyPoolKey]*list.Element
+	browserProxyPoolLRU        *list.List
+	maxBrowserProxyPoolEntries int
+	browserProxyPoolHits       atomic.Uint64
+	browserProxyPoolMisses     atomic.Uint64
+	browserProxyPoolEvictions  atomic.Uint64
 }
 
 func New() *Client {
@@ -161,224 +173,62 @@ func NewWithResolver(r Resolver) *Client {
 		r = net.DefaultResolver
 	}
 	c := &Client{
-		resolver:       r,
-		now:            time.Now,
-		maxDNSEntries:  maxDNSCacheEntries,
-		pool:           make(map[transportKey]*list.Element),
-		poolLRU:        list.New(),
-		dnsCache:       make(map[string]*list.Element),
-		dnsLRU:         list.New(),
-		browserPool:    make(map[browserPoolKey]*list.Element),
-		browserPoolLRU: list.New(),
+		resolver:            r,
+		dns:                 netguard.NewPublicDNSCache(0, maxDNSCacheEntries),
+		pool:                make(map[transportKey]*list.Element),
+		poolLRU:             list.New(),
+		proxyPool:           make(map[proxyTransportKey]*list.Element),
+		proxyPoolLRU:        list.New(),
+		browserPool:         make(map[browserPoolKey]*list.Element),
+		browserPoolLRU:      list.New(),
+		browserProxyPool:    make(map[browserProxyPoolKey]*list.Element),
+		browserProxyPoolLRU: list.New(),
 	}
 	c.transport = c.pooledRoundTrip
 	return c
 }
 
-// WithDNSCache enables or disables the bounded short-lived public-IP DNS cache.
-// Only validated all-public lookups are cached; errors, empty results, and any
-// private/reserved IP results are never cached, and every cached IP is still
-// re-checked with PublicIP before dialing.
+// WithDNSCache enables or disables the client's isolated bounded short-lived
+// public-IP DNS cache. Only validated all-public lookups are cached; errors,
+// empty results, and any private/reserved IP results are never cached, and
+// every cached IP is still re-checked with PublicIP before dialing.
 func (c *Client) WithDNSCache(ttl time.Duration) *Client {
 	if c == nil {
 		return nil
 	}
-	c.dnsMu.Lock()
-	if ttl <= 0 {
-		c.dnsCacheTTL = 0
-		c.dnsCache = make(map[string]*list.Element)
-		c.dnsLRU = list.New()
-	} else {
-		c.dnsCacheTTL = ttl
-		if c.maxDNSEntries <= 0 {
-			c.maxDNSEntries = maxDNSCacheEntries
-		}
-		if c.dnsCache == nil {
-			c.dnsCache = make(map[string]*list.Element)
-			c.dnsLRU = list.New()
-		}
+	if c.dns == nil {
+		c.dns = netguard.NewPublicDNSCache(ttl, maxDNSCacheEntries)
+		return c
 	}
-	c.dnsMu.Unlock()
+	c.dns.SetTTL(ttl)
 	return c
 }
 
-func (c *Client) currentTime() time.Time {
-	if c != nil && c.now != nil {
-		return c.now()
-	}
-	return time.Now()
-}
-
 func (c *Client) lookupPublicIPs(ctx context.Context, host string) ([]netip.Addr, error) {
-	key := strings.ToLower(strings.TrimSuffix(host, "."))
-	c.dnsMu.Lock()
-	ttl := c.dnsCacheTTL
-	if ttl > 0 {
-		if c.dnsCache != nil {
-			if elem, ok := c.dnsCache[key]; ok {
-				entry := elem.Value.(*dnsCacheEntry)
-				if c.currentTime().Before(entry.expiresAt) {
-					c.dnsLRU.MoveToFront(elem)
-					cached := append([]netip.Addr(nil), entry.ips...)
-					c.dnsMu.Unlock()
-					if len(cached) == 0 {
-						return nil, ErrPolicy
-					}
-					for _, ip := range cached {
-						if !PublicIP(ip) {
-							return nil, ErrPolicy
-						}
-					}
-					return cached, nil
-				}
-				c.dnsLRU.Remove(elem)
-				delete(c.dnsCache, key)
-			}
-		}
-		if c.dnsInflight == nil {
-			c.dnsInflight = make(map[string]*dnsInflightCall)
-		}
-		if call, ok := c.dnsInflight[key]; ok {
-			call.waiters++
-			c.dnsMu.Unlock()
-			return c.awaitDNSInflight(ctx, key, call)
-		}
-		lookupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		call := &dnsInflightCall{
-			done:    make(chan struct{}),
-			cancel:  cancel,
-			waiters: 1,
-		}
-		c.dnsInflight[key] = call
-		c.dnsMu.Unlock()
-
-		go func() {
-			defer cancel()
-			var ips []netip.Addr
-			var err error
-			completed := false
-			defer func() {
-				c.dnsMu.Lock()
-				stillActive := c.dnsInflight[key] == call
-				if stillActive {
-					delete(c.dnsInflight, key)
-				}
-				if !completed {
-					err = ErrPolicy
-					if stillActive {
-						c.evictDNSCacheLocked(key)
-					}
-				} else if err != nil {
-					if stillActive && !errors.Is(err, context.Canceled) {
-						c.evictDNSCacheLocked(key)
-					}
-				} else if lookupCtx.Err() != nil {
-					err = lookupCtx.Err()
-				} else if stillActive && c.dnsCacheTTL > 0 {
-					c.putDNSCacheLocked(key, ips)
-				}
-				call.ips = ips
-				call.err = err
-				close(call.done)
-				c.dnsMu.Unlock()
-			}()
-			ips, err = c.resolvePublicIPsUncached(lookupCtx, host)
-			completed = true
-		}()
-		return c.awaitDNSInflight(ctx, key, call)
+	if c.dns == nil {
+		ips, err := netguard.NewPublicDNSCache(0, maxDNSCacheEntries).LookupPublicIPs(ctx, host, c.resolver.LookupNetIP)
+		return mapNetguardLookupResult(ips, err)
 	}
-	c.dnsMu.Unlock()
-
-	return c.resolvePublicIPsUncached(ctx, host)
+	ips, err := c.dns.LookupPublicIPs(ctx, host, c.resolver.LookupNetIP)
+	return mapNetguardLookupResult(ips, err)
 }
 
-func (c *Client) awaitDNSInflight(ctx context.Context, key string, call *dnsInflightCall) ([]netip.Addr, error) {
-	select {
-	case <-call.done:
-		if call.err != nil {
-			return nil, call.err
-		}
-		out := append([]netip.Addr(nil), call.ips...)
-		if len(out) == 0 {
+func mapNetguardLookupResult(ips []netip.Addr, err error) ([]netip.Addr, error) {
+	if err != nil {
+		if errors.Is(err, netguard.ErrNonPublicIP) || errors.Is(err, netguard.ErrNoPublicIPs) || errors.Is(err, netguard.ErrLookupAborted) {
 			return nil, ErrPolicy
 		}
-		for _, ip := range out {
-			if !PublicIP(ip) {
-				return nil, ErrPolicy
-			}
-		}
-		return out, nil
-	case <-ctx.Done():
-		c.dnsMu.Lock()
-		call.waiters--
-		if call.waiters <= 0 {
-			if c.dnsInflight[key] == call {
-				delete(c.dnsInflight, key)
-			}
-			if call.cancel != nil {
-				call.cancel()
-			}
-		}
-		c.dnsMu.Unlock()
-		return nil, ctx.Err()
-	}
-}
-
-func (c *Client) evictDNSCacheLocked(key string) {
-	if elem, ok := c.dnsCache[key]; ok {
-		c.dnsLRU.Remove(elem)
-		delete(c.dnsCache, key)
-	}
-}
-
-func (c *Client) putDNSCacheLocked(key string, ips []netip.Addr) {
-	if c.dnsCache == nil {
-		c.dnsCache = make(map[string]*list.Element)
-		c.dnsLRU = list.New()
-	}
-	if old, ok := c.dnsCache[key]; ok {
-		c.dnsLRU.Remove(old)
-		delete(c.dnsCache, key)
-	}
-	limit := c.maxDNSEntries
-	if limit <= 0 {
-		limit = maxDNSCacheEntries
-	}
-	for c.dnsLRU.Len() >= limit {
-		oldest := c.dnsLRU.Back()
-		if oldest == nil {
-			break
-		}
-		c.dnsLRU.Remove(oldest)
-		delete(c.dnsCache, oldest.Value.(*dnsCacheEntry).host)
-	}
-	stored := append([]netip.Addr(nil), ips...)
-	elem := c.dnsLRU.PushFront(&dnsCacheEntry{
-		host:      key,
-		ips:       stored,
-		expiresAt: c.currentTime().Add(c.dnsCacheTTL),
-	})
-	c.dnsCache[key] = elem
-}
-
-func (c *Client) resolvePublicIPsUncached(ctx context.Context, host string) ([]netip.Addr, error) {
-	ips, err := c.resolver.LookupNetIP(ctx, "ip", host)
-	if err != nil {
 		return nil, err
 	}
-	if len(ips) == 0 {
+	if !netguard.AllPublicIPs(ips) {
 		return nil, ErrPolicy
-	}
-	for _, ip := range ips {
-		if !PublicIP(ip) {
-			return nil, ErrPolicy
-		}
 	}
 	return ips, nil
 }
 
 // CloseIdleConnections closes all idle Keep-Alive connections in the client's
-// bounded standard and browser transport pools. Active in-flight requests are unaffected.
+// bounded standard, proxy, and browser transport pools. Active in-flight
+// requests are unaffected.
 func (c *Client) CloseIdleConnections() {
 	if c == nil {
 		return
@@ -392,6 +242,17 @@ func (c *Client) CloseIdleConnections() {
 	for _, tr := range transports {
 		tr.CloseIdleConnections()
 	}
+
+	c.proxyPoolMu.Lock()
+	proxyTransports := make([]*http.Transport, 0, len(c.proxyPool))
+	for _, elem := range c.proxyPool {
+		proxyTransports = append(proxyTransports, elem.Value.(*pooledProxyTransportEntry).transport)
+	}
+	c.proxyPoolMu.Unlock()
+	for _, tr := range proxyTransports {
+		tr.CloseIdleConnections()
+	}
+
 	c.browserPoolMu.Lock()
 	browserClients := make([]tlsclient.HttpClient, 0, len(c.browserPool))
 	for _, elem := range c.browserPool {
@@ -399,6 +260,16 @@ func (c *Client) CloseIdleConnections() {
 	}
 	c.browserPoolMu.Unlock()
 	for _, bc := range browserClients {
+		bc.CloseIdleConnections()
+	}
+
+	c.browserProxyPoolMu.Lock()
+	browserProxyClients := make([]tlsclient.HttpClient, 0, len(c.browserProxyPool))
+	for _, elem := range c.browserProxyPool {
+		browserProxyClients = append(browserProxyClients, elem.Value.(*pooledBrowserProxyEntry).client)
+	}
+	c.browserProxyPoolMu.Unlock()
+	for _, bc := range browserProxyClients {
 		bc.CloseIdleConnections()
 	}
 }
@@ -445,41 +316,10 @@ func checkedURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-// PublicIP uses the same reserved-network boundary as the PHP media service.
-// IPv4-mapped IPv6 is rejected, rather than silently reinterpreted.
+// PublicIP delegates to netguard.PublicIP (the canonical anti-SSRF reserved
+// network boundary). IPv4-mapped IPv6 and zoned IPv6 addresses are rejected.
 func PublicIP(ip netip.Addr) bool {
-	if !ip.IsValid() || ip.Zone() != "" || ip.Is4In6() {
-		return false
-	}
-	if ip.Is4() {
-		for _, prefix := range blocked4 {
-			if prefix.Contains(ip) {
-				return false
-			}
-		}
-		return true
-	}
-	if !global6.Contains(ip) {
-		return false
-	}
-	for _, prefix := range blocked6 {
-		if prefix.Contains(ip) {
-			return false
-		}
-	}
-	return true
-}
-
-var global6 = netip.MustParsePrefix("2000::/3")
-var blocked4 = prefixes("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "192.88.99.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3")
-var blocked6 = prefixes("2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20")
-
-func prefixes(values ...string) []netip.Prefix {
-	out := make([]netip.Prefix, 0, len(values))
-	for _, value := range values {
-		out = append(out, netip.MustParsePrefix(value))
-	}
-	return out
+	return netguard.PublicIP(ip)
 }
 
 func (c *Client) Do(parent context.Context, in Request) (Response, error) {
@@ -679,18 +519,7 @@ func orderIPv4First(ips []netip.Addr) []netip.Addr {
 	if len(ips) == 0 {
 		return nil
 	}
-	ordered := make([]netip.Addr, 0, len(ips))
-	for _, ip := range ips {
-		if ip.Is4() {
-			ordered = append(ordered, ip)
-		}
-	}
-	for _, ip := range ips {
-		if !ip.Is4() {
-			ordered = append(ordered, ip)
-		}
-	}
-	return ordered
+	return netguard.OrderIPv4First(ips)
 }
 
 func perIPDialTimeout(ctx context.Context, ipCount int) time.Duration {

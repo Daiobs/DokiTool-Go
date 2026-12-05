@@ -190,7 +190,7 @@ func TestFetchRedirectKeepAliveAndDNSSingleflightPerf(t *testing.T) {
 			}
 			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
 		}))
-		c.dnsCacheTTL = 10 * time.Second
+		c.WithDNSCache(10 * time.Second)
 		defer c.CloseIdleConnections()
 
 		ctxA, cancelA := context.WithCancel(context.Background())
@@ -265,7 +265,7 @@ func TestFetchRedirectKeepAliveAndDNSSingleflightPerf(t *testing.T) {
 					}
 					return []netip.Addr{freshPublic}, nil
 				}))
-				c.dnsCacheTTL = 30 * time.Second
+				c.WithDNSCache(30 * time.Second)
 				defer c.CloseIdleConnections()
 
 				ctxA, cancelA := context.WithCancel(context.Background())
@@ -275,10 +275,8 @@ func TestFetchRedirectKeepAliveAndDNSSingleflightPerf(t *testing.T) {
 					errA <- err
 				}()
 				<-aEntered
-				c.dnsMu.Lock()
-				callA := c.dnsInflight[tc.target]
-				c.dnsMu.Unlock()
-				if callA == nil {
+				callADone := c.dns.InflightDone(tc.target)
+				if callADone == nil {
 					t.Fatal("expected active inflight call for caller A")
 				}
 				cancelA()
@@ -295,7 +293,7 @@ func TestFetchRedirectKeepAliveAndDNSSingleflightPerf(t *testing.T) {
 				// Release slow lookup A and deterministically wait for A's defer to finish.
 				close(releaseA)
 				<-aFinished
-				<-callA.done
+				<-callADone
 
 				// Caller C MUST hit cache with freshPublic (total resolver calls still == 2).
 				ipsC, err := c.lookupPublicIPs(context.Background(), tc.target)

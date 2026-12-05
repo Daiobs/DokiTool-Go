@@ -34,9 +34,10 @@ const (
 )
 
 const (
-	maxBrowserPooledClients  = 32
-	browserPooledIdleTimeout = 90 * time.Second
-	chromeAcceptEncoding     = "gzip, deflate, br"
+	maxBrowserPooledClients      = 32
+	maxBrowserProxyPooledClients = 16
+	browserPooledIdleTimeout     = 90 * time.Second
+	chromeAcceptEncoding         = "gzip, deflate, br"
 )
 
 // HeaderPresentation selects browser navigation vs XHR/Fetch Sec-Fetch headers.
@@ -175,6 +176,19 @@ type browserPoolKey struct {
 	host           string
 	port           string
 	ip             string
+}
+
+type browserProxyPoolKey struct {
+	profile        BrowserProfile
+	maxHeaderBytes int64
+	proxyDigest    [32]byte
+	host           string
+	port           string
+}
+
+type pooledBrowserProxyEntry struct {
+	key browserProxyPoolKey
+	pooledBrowserEntry
 }
 
 type pooledBrowserEntry struct {
@@ -1064,8 +1078,229 @@ func browserRoundTripWithDial(
 	return adaptBrowserResponse(req, resp, cleanup)
 }
 
+// BrowserProxyPoolStats returns bounded connection-pool reuse metrics for
+// pooled browser-profiled proxy clients (browserProxyRoundTrip).
+func (c *Client) BrowserProxyPoolStats() ProxyPoolStats {
+	if c == nil {
+		return ProxyPoolStats{}
+	}
+	c.browserProxyPoolMu.Lock()
+	entries := len(c.browserProxyPool)
+	c.browserProxyPoolMu.Unlock()
+	return ProxyPoolStats{
+		Hits:      c.browserProxyPoolHits.Load(),
+		Misses:    c.browserProxyPoolMisses.Load(),
+		Evictions: c.browserProxyPoolEvictions.Load(),
+		Entries:   entries,
+	}
+}
+
+func (c *Client) evictBrowserProxyEntry(target *pooledBrowserProxyEntry, closeIdle bool) {
+	if c == nil || target == nil {
+		return
+	}
+	c.browserProxyPoolMu.Lock()
+	var evicted tlsclient.HttpClient
+	if elem, ok := c.browserProxyPool[target.key]; ok && elem.Value.(*pooledBrowserProxyEntry) == target {
+		c.browserProxyPoolLRU.Remove(elem)
+		delete(c.browserProxyPool, target.key)
+		evicted = target.client
+	}
+	c.browserProxyPoolMu.Unlock()
+	if closeIdle && evicted != nil {
+		go evicted.CloseIdleConnections()
+	}
+}
+
+func (c *Client) pooledBrowserProxyEntry(
+	spec BrowserIdentitySpec,
+	maxHeaderBytes int64,
+	proxyURL *url.URL,
+	lowerHost, port string,
+) (*pooledBrowserProxyEntry, error) {
+	key := browserProxyPoolKey{
+		profile:        spec.Profile,
+		maxHeaderBytes: maxHeaderBytes,
+		proxyDigest:    proxyURLDigest(proxyURL),
+		host:           lowerHost,
+		port:           port,
+	}
+	c.browserProxyPoolMu.Lock()
+	if c.browserProxyPool == nil {
+		c.browserProxyPool = make(map[browserProxyPoolKey]*list.Element)
+		c.browserProxyPoolLRU = list.New()
+	}
+	if elem, ok := c.browserProxyPool[key]; ok {
+		entry := elem.Value.(*pooledBrowserProxyEntry)
+		c.browserProxyPoolLRU.MoveToFront(elem)
+		c.browserProxyPoolMu.Unlock()
+		c.browserProxyPoolHits.Add(1)
+		return entry, nil
+	}
+	c.browserProxyPoolMu.Unlock()
+
+	idleTimeout := browserPooledIdleTimeout
+	cl, err := tlsclient.NewHttpClient(
+		tlsclient.NewNoopLogger(),
+		tlsclient.WithClientProfile(boundedClientProfile(spec.baseTLSProfile, maxHeaderBytes)),
+		tlsclient.WithRandomTLSExtensionOrder(),
+		tlsclient.WithNotFollowRedirects(),
+		tlsclient.WithDisableHttp3(),
+		tlsclient.WithProxyUrl(proxyURL.String()),
+		tlsclient.WithConnectHeaders(browserhttp.Header{
+			"User-Agent": {spec.UserAgent},
+		}),
+		tlsclient.WithTimeoutMilliseconds(0),
+		tlsclient.WithTransportOptions(&tlsclient.TransportOptions{
+			RootCAs:                c.tlsRootCAs,
+			DisableCompression:     true,
+			DisableKeepAlives:      false,
+			IdleConnTimeout:        &idleTimeout,
+			MaxIdleConns:           4,
+			MaxIdleConnsPerHost:    4,
+			MaxResponseHeaderBytes: maxHeaderBytes,
+			ResponseHeaderTimeout:  45 * time.Second,
+		}),
+	)
+	if err != nil {
+		return nil, sanitizeProxyError(err, proxyURL)
+	}
+	entry := &pooledBrowserProxyEntry{
+		key:                key,
+		pooledBrowserEntry: pooledBrowserEntry{client: cl},
+	}
+
+	var evicted []tlsclient.HttpClient
+	c.browserProxyPoolMu.Lock()
+	if elem, ok := c.browserProxyPool[key]; ok {
+		existing := elem.Value.(*pooledBrowserProxyEntry)
+		c.browserProxyPoolLRU.MoveToFront(elem)
+		c.browserProxyPoolMu.Unlock()
+		go cl.Close()
+		c.browserProxyPoolHits.Add(1)
+		return existing, nil
+	}
+	limit := c.maxBrowserProxyPoolEntries
+	if limit <= 0 {
+		limit = maxBrowserProxyPooledClients
+	}
+	for c.browserProxyPoolLRU.Len() >= limit {
+		oldest := c.browserProxyPoolLRU.Back()
+		if oldest == nil {
+			break
+		}
+		c.browserProxyPoolLRU.Remove(oldest)
+		oldEntry := oldest.Value.(*pooledBrowserProxyEntry)
+		delete(c.browserProxyPool, oldEntry.key)
+		evicted = append(evicted, oldEntry.client)
+	}
+	elem := c.browserProxyPoolLRU.PushFront(entry)
+	c.browserProxyPool[key] = elem
+	c.browserProxyPoolMu.Unlock()
+
+	c.browserProxyPoolMisses.Add(1)
+	if len(evicted) > 0 {
+		c.browserProxyPoolEvictions.Add(uint64(len(evicted)))
+		go func(clients []tlsclient.HttpClient) {
+			for _, old := range clients {
+				old.CloseIdleConnections()
+			}
+		}(evicted)
+	}
+	return entry, nil
+}
+
 func (c *Client) browserProxyRoundTrip(req *http.Request, proxyURL *url.URL, policy Policy, rule PurposeTransportRule) (*http.Response, error) {
-	return browserProxyRoundTripWithRoots(req, proxyURL, policy, rule, c.tlsRootCAs)
+	if !c.ProxyKeepAliveEnabled() {
+		return browserProxyRoundTripWithRoots(req, proxyURL, policy, rule, c.tlsRootCAs)
+	}
+	spec, ok := LookupBrowserIdentity(rule.Profile)
+	if !ok || proxyURL == nil || !rule.AllowProxy ||
+		!validatePurposeRuleRequest(req, policy, rule, false) ||
+		!isAllowedProxyTargetHost(req.URL.Hostname()) {
+		return nil, ErrPolicy
+	}
+	deadline, exists := req.Context().Deadline()
+	if !exists || req.Context().Err() != nil {
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
+		return nil, ErrPolicy
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return nil, context.DeadlineExceeded
+	}
+	lowerHost := strings.ToLower(req.URL.Hostname())
+	port := req.URL.Port()
+	if port == "" {
+		port = "443"
+	}
+	if lowerHost == "" || port != "443" {
+		return nil, ErrPolicy
+	}
+	if lowerAuthority := strings.ToLower(req.URL.Host); req.URL.Host != lowerAuthority || req.Host != strings.ToLower(req.Host) {
+		cloned := req.Clone(req.Context())
+		cloned.URL.Host = lowerAuthority
+		cloned.Host = strings.ToLower(req.Host)
+		req = cloned
+	}
+	browserReq, err := buildBrowserRequest(req, spec, rule)
+	if err != nil {
+		return nil, err
+	}
+	entry, err := c.pooledBrowserProxyEntry(spec, policy.MaxHeaderBytes, proxyURL, lowerHost, port)
+	if err != nil {
+		return nil, err
+	}
+	waiterID, registered := entry.registerWaiter(remaining)
+	if !registered {
+		c.evictBrowserProxyEntry(entry, true)
+		entry, err = c.pooledBrowserProxyEntry(spec, policy.MaxHeaderBytes, proxyURL, lowerHost, port)
+		if err != nil {
+			return nil, err
+		}
+		waiterID, registered = entry.registerWaiter(remaining)
+		if !registered {
+			return nil, context.Canceled
+		}
+	}
+
+	resCh := make(chan browserDoResult, 1)
+	go func(cl tlsclient.HttpClient, br *browserhttp.Request) {
+		resp, doErr := cl.Do(br)
+		resCh <- browserDoResult{resp: resp, err: doErr}
+	}(entry.client, browserReq)
+
+	var resp *browserhttp.Response
+	var releaseBody func()
+	select {
+	case res := <-resCh:
+		resp, err = res.resp, res.err
+		hasBody := err == nil && resp != nil && resp.Body != nil
+		entry.completeWaiter(waiterID, hasBody)
+		if hasBody {
+			releaseBody = sync.OnceFunc(entry.releaseBody)
+		} else if err != nil && resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+	case <-req.Context().Done():
+		if entry.cancelWaiter(waiterID) {
+			c.evictBrowserProxyEntry(entry, false)
+			go entry.client.Close()
+		}
+		go func() {
+			if late := <-resCh; late.resp != nil && late.resp.Body != nil {
+				_ = late.resp.Body.Close()
+			}
+		}()
+		return nil, req.Context().Err()
+	}
+
+	if err != nil {
+		return nil, sanitizeBrowserError(req, err, proxyURL)
+	}
+	return adaptBrowserResponse(req, resp, releaseBody)
 }
 
 func browserProxyRoundTripWithRoots(
