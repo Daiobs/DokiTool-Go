@@ -271,6 +271,96 @@ func TestSinglePassAndStrictContractValidationParity(t *testing.T) {
 	}
 }
 
+// TestSinglePassVsStrictProjectionNormalizationBoundary explicitly documents and
+// verifies the intentional C-R1 contract boundary between default single-pass
+// egress validation and strict 3-pass validation:
+//   - When an adapter emits valid media sources inside a top-level-valid OK
+//     envelope but with stale/corrupted derived projection fields (default,
+//     default_unavailable_reason, higher_quality_variants, generated_at),
+//     strict mode rejects at Pass 1 (HTTP 502) whereas default single-pass lets
+//     PublicView recompute canonical projections and validates the final HTTP
+//     egress payload unconditionally via ValidateEnvelopeAt (HTTP 200, 100%
+//     schema-valid on the wire).
+//   - Genuine wire-level contract violations (invalid source URLs, broken
+//     metadata, unknown top-level keys) remain rejected identically in both modes.
+func TestSinglePassVsStrictProjectionNormalizationBoundary(t *testing.T) {
+	cat, err := catalog.Load()
+	if err != nil {
+		t.Fatalf("catalog.Load: %v", err)
+	}
+	now := time.Unix(1793448000, 0).UTC()
+	const sampleURL = "https://www.douyin.com/video/7400000000000000001"
+
+	makeCorruptedProjectionEnvelope := func(src string, nowUnix int64) unified.Object {
+		env := makeValidMultiItemEnvelope("douyin", src, nowUnix, 1)
+		data := unified.Map(env["data"])
+		// Corrupt derived fields that PublicView recomputes deterministically,
+		// while keeping all underlying media sources 100% valid.
+		data["generated_at"] = "not-a-timestamp"
+		item := unified.Map(unified.Slice(data["items"])[0])
+		item["default"] = nil
+		item["default_unavailable_reason"] = "BOGUS_REASON"
+		item["higher_quality_variants"] = unified.Array{
+			unified.Object{"variant_id": "nonexistent-variant", "requires": unified.Array{"browser_fetch"}},
+		}
+		return env
+	}
+
+	run := func(strict bool) (int, unified.Object) {
+		cfg := DefaultCacheConfig()
+		cfg.Disabled = true
+		h, err := NewWithCacheConfig(cat, map[string]Adapter{
+			"douyin": AdapterFunc(func(_ context.Context, src string, nowUnix int64) (unified.Object, error) {
+				return makeCorruptedProjectionEnvelope(src, nowUnix), nil
+			}),
+		}, func() time.Time { return now }, func(_ context.Context, _ string, payload unified.Object, _ int64) (unified.Object, error) {
+			return payload, nil
+		}, cfg)
+		if err != nil {
+			t.Fatalf("NewWithCacheConfig: %v", err)
+		}
+		h.SetStrictContractValidation(strict)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/parse?schema_version=1.0&platform=douyin&url="+sampleURL, nil)
+		h.ServeHTTP(rec, req)
+		env, err := unified.Decode(rec.Body.Bytes())
+		if err != nil {
+			t.Fatalf("strict=%v decode response: %v", strict, err)
+		}
+		if err := unified.ValidateEnvelopeAt(env, now.Unix()); err != nil {
+			t.Fatalf("strict=%v emitted envelope failed wire validation: %v", strict, err)
+		}
+		return rec.Code, env
+	}
+
+	// 1. Strict 3-pass catches pre-PublicView derived projection drift (502).
+	strictStatus, strictEnv := run(true)
+	if strictStatus != http.StatusBadGateway || unified.Str(strictEnv["code"]) != "UPSTREAM_INVALID_RESPONSE" {
+		t.Fatalf("strict mode got (%d, %s), want (502, UPSTREAM_INVALID_RESPONSE)", strictStatus, unified.Str(strictEnv["code"]))
+	}
+
+	// 2. Default single-pass normalizes derived projections via PublicView and emits
+	// a strictly valid 200 OK wire envelope with canonical default & generated_at.
+	singleStatus, singleEnv := run(false)
+	if singleStatus != http.StatusOK || unified.Str(singleEnv["code"]) != "OK" {
+		t.Fatalf("single-pass mode got (%d, %s), want (200, OK)", singleStatus, unified.Str(singleEnv["code"]))
+	}
+	data := unified.Map(singleEnv["data"])
+	if gotGen := unified.Str(data["generated_at"]); gotGen != now.Format(time.RFC3339) {
+		t.Fatalf("normalized generated_at = %q, want %q", gotGen, now.Format(time.RFC3339))
+	}
+	item := unified.Map(unified.Slice(data["items"])[0])
+	if def := unified.Map(item["default"]); def == nil || unified.Str(def["variant_id"]) != "v-001" {
+		t.Fatalf("expected PublicView to restore canonical default variant v-001, got %v", item["default"])
+	}
+	if item["default_unavailable_reason"] != nil {
+		t.Fatalf("expected bogus default_unavailable_reason to be cleared, got %v", item["default_unavailable_reason"])
+	}
+	if hq := unified.Slice(item["higher_quality_variants"]); len(hq) != 0 {
+		t.Fatalf("expected bogus higher_quality_variants to be cleared, got %v", hq)
+	}
+}
+
 func BenchmarkHandlerExecuteParse100Items(b *testing.B) {
 	cat, err := catalog.Load()
 	if err != nil {
