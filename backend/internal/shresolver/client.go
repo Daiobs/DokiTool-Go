@@ -50,7 +50,9 @@ const (
 	// + sole backup at 250ms, or a failed primary recovering via backup) retain
 	// their full defaultValidatorBackupHostLookupLimit (450ms) window so valid
 	// failover mirrors are never dropped prematurely. Unfinished surplus backups
-	// still fail closed (dropped and counted as DNS timeouts).
+	// still fail closed (dropped from the response), but are tracked separately
+	// from true per-host DNS timeouts so /api/stats dns_host_timeouts stays a
+	// pure signal of real DNS timeout failures.
 	defaultValidatorBackupPostPrimaryGrace = 180 * time.Millisecond
 	// validatorPostReceiptBudget strictly exceeds defaultValidatorHostLookupLimit
 	// so a single slow Douyin mirror times out cleanly under its per-host limit
@@ -650,13 +652,14 @@ func (c *Client) PlatformStatsSnapshot() PlatformBreakdown {
 }
 
 type dnsCheckTelemetry struct {
-	cacheHits        uint64
-	cacheMisses      uint64
-	lookupDur        time.Duration
-	timedOut         bool
-	timedOutHosts    map[string]bool
-	hostErrors       uint64
-	nonPublicRejects uint64
+	cacheHits         uint64
+	cacheMisses       uint64
+	lookupDur         time.Duration
+	timedOut          bool
+	timedOutHosts     map[string]bool
+	graceTrimmedHosts map[string]bool
+	hostErrors        uint64
+	nonPublicRejects  uint64
 }
 
 func (c *responseValidator) validateResponse(ctx context.Context, videoID string, payload []byte) ([]unified.Object, error) {
@@ -1374,6 +1377,7 @@ func (c *responseValidator) checkPublicHostsWithPlanAndTelemetry(
 	primaryRemaining := len(primaryMisses)
 	finishedMiss := make(map[string]bool, totalMisses)
 	timedOutHosts := make(map[string]bool)
+	graceTrimmedHosts := make(map[string]bool)
 
 	var graceReadyOnce sync.Once
 	graceReady := make(chan struct{})
@@ -1451,6 +1455,9 @@ func (c *responseValidator) checkPublicHostsWithPlanAndTelemetry(
 		wg.Wait()
 		watcherWG.Wait()
 		meta.lookupDur = time.Since(lookupStart)
+		if len(graceTrimmedHosts) > 0 {
+			meta.graceTrimmedHosts = graceTrimmedHosts
+		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) || len(timedOutHosts) > 0 {
 			meta.timedOut = true
 			meta.timedOutHosts = timedOutHosts
@@ -1473,7 +1480,7 @@ func (c *responseValidator) checkPublicHostsWithPlanAndTelemetry(
 		if isBackup && hostCtx.Err() != nil {
 			mu.Lock()
 			result[host] = false
-			timedOutHosts[host] = true
+			graceTrimmedHosts[host] = true
 			recordHostOutcomeLocked(host, true, false)
 			mu.Unlock()
 			continue
@@ -1484,11 +1491,12 @@ func (c *responseValidator) checkPublicHostsWithPlanAndTelemetry(
 			return finishCanceled()
 		case <-hostCtx.Done():
 			// Post-redundancy grace expired while waiting for a semaphore slot.
-			// Fail closed and count it as a timed-out backup host while outer ctx stays alive.
+			// Fail closed (drop the unverified surplus mirror) without polluting
+			// true per-host DNS timeout counters while outer ctx stays alive.
 			if ctx.Err() == nil {
 				mu.Lock()
 				result[host] = false
-				timedOutHosts[host] = true
+				graceTrimmedHosts[host] = true
 				recordHostOutcomeLocked(host, true, false)
 				mu.Unlock()
 				continue
@@ -1512,7 +1520,7 @@ func (c *responseValidator) checkPublicHostsWithPlanAndTelemetry(
 			if backup && hCtx.Err() != nil {
 				mu.Lock()
 				result[h] = false
-				timedOutHosts[h] = true
+				graceTrimmedHosts[h] = true
 				recordHostOutcomeLocked(h, true, false)
 				mu.Unlock()
 				return
@@ -1536,7 +1544,11 @@ func (c *responseValidator) checkPublicHostsWithPlanAndTelemetry(
 			if backup && hCtx.Err() != nil {
 				mu.Lock()
 				result[h] = false
-				timedOutHosts[h] = true
+				if hostTimedOut {
+					timedOutHosts[h] = true
+				} else {
+					graceTrimmedHosts[h] = true
+				}
 				recordHostOutcomeLocked(h, true, false)
 				mu.Unlock()
 				return
@@ -1573,6 +1585,9 @@ func (c *responseValidator) checkPublicHostsWithPlanAndTelemetry(
 	stopWatcher()
 	watcherWG.Wait()
 	meta.lookupDur = time.Since(lookupStart)
+	if len(graceTrimmedHosts) > 0 {
+		meta.graceTrimmedHosts = graceTrimmedHosts
+	}
 	if len(timedOutHosts) > 0 {
 		meta.timedOut = true
 		meta.timedOutHosts = timedOutHosts

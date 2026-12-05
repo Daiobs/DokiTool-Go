@@ -1010,8 +1010,15 @@ func TestPostPrimaryBackupGraceCutoffAndBilibiliBudgetAlignment(t *testing.T) {
 		if len(kept) != 2 || kept[0].(map[string]any)["url"] != primaryURL || kept[1].(map[string]any)["url"] != goodBackupURL {
 			t.Fatalf("expected primary + healthy backup kept (hanging backup dropped), got %+v", kept)
 		}
-		if !meta.timedOutHosts["v26-hangbackup.douyinvod.com"] {
-			t.Fatalf("expected hanging backup recorded in timedOutHosts, got %+v", meta.timedOutHosts)
+		if !meta.graceTrimmedHosts["v26-hangbackup.douyinvod.com"] {
+			t.Fatalf("expected surplus hanging backup recorded in graceTrimmedHosts, got %+v", meta.graceTrimmedHosts)
+		}
+		if meta.timedOut || meta.timedOutHosts["v26-hangbackup.douyinvod.com"] {
+			t.Fatalf("proactive redundancy grace trim must NOT pollute timedOutHosts: timedOut=%v timedOutHosts=%+v", meta.timedOut, meta.timedOutHosts)
+		}
+		c.stats.recordDNSCacheStats(context.Background(), platDouyinIdx, meta)
+		if snap := c.ShanghaiStatsSnapshot(); snap.Total.DNSHostTimeouts != 0 {
+			t.Fatalf("proactive redundancy grace trim polluted /api/stats dns_host_timeouts: got %d, want 0", snap.Total.DNSHostTimeouts)
 		}
 	})
 
@@ -1092,7 +1099,7 @@ func TestPostPrimaryBackupGraceCutoffAndBilibiliBudgetAlignment(t *testing.T) {
 		if elapsed > 250*time.Millisecond {
 			t.Fatalf("cached dual-host redundancy did not bound hanging surplus backup at grace (~80ms): elapsed=%v", elapsed)
 		}
-		if !res["v26-cachedprimary.douyinvod.com"] || !res["v26-cachedbackup.douyinvod.com"] || res["v26-hangbackup.douyinvod.com"] || !meta.timedOutHosts["v26-hangbackup.douyinvod.com"] {
+		if !res["v26-cachedprimary.douyinvod.com"] || !res["v26-cachedbackup.douyinvod.com"] || res["v26-hangbackup.douyinvod.com"] || !meta.graceTrimmedHosts["v26-hangbackup.douyinvod.com"] || meta.timedOutHosts["v26-hangbackup.douyinvod.com"] {
 			t.Fatalf("unexpected result/meta: res=%+v meta=%+v", res, meta)
 		}
 	})
@@ -1151,10 +1158,56 @@ func TestPostPrimaryBackupGraceCutoffAndBilibiliBudgetAlignment(t *testing.T) {
 			}
 			for i := 0; i < 10; i++ {
 				h := fmt.Sprintf("v26-wave2-%02d.douyinvod.com", i)
-				if res[h] || !meta.timedOutHosts[h] {
-					t.Fatalf("iter=%d wave-2 backup %s did not fail closed in timedOutHosts: res=%v timedOut=%v", iter, h, res[h], meta.timedOutHosts[h])
+				if res[h] || !meta.graceTrimmedHosts[h] || meta.timedOutHosts[h] {
+					t.Fatalf("iter=%d wave-2 backup %s did not fail closed in graceTrimmedHosts without polluting timedOutHosts: res=%v graceTrimmed=%v timedOut=%v", iter, h, res[h], meta.graceTrimmedHosts[h], meta.timedOutHosts[h])
 				}
 			}
+		}
+	})
+
+	// 6. Contrast check: a genuine per-host backup timeout (sole hanging backup
+	//    hitting full backupLimit without grace trim) MUST still increment dns_host_timeouts.
+	t.Run("genuine_sole_backup_timeout_still_increments_dns_host_timeouts", func(t *testing.T) {
+		c, err := NewClient(testEndpoint, wireToken, fetch.New())
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.WithClock(func() time.Time { return baseTime })
+		c.hostLookupLimit = 800 * time.Millisecond
+		c.backupHostLookupLimit = 120 * time.Millisecond
+		c.backupPostPrimaryGrace = 40 * time.Millisecond
+		c.postReceiptBudgetLimit = 1000 * time.Millisecond
+		c.WithLookupNetIP(func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+			if host == "v26-primary.douyinvod.com" {
+				return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+
+		objKey := "/video/tos/cn/tos-cn-v-0015c001-alinc2/oTrueTimeout"
+		primaryURL := "https://v26-primary.douyinvod.com/" + strings.Repeat("1", 32) + "/6a000001" + objKey + "/?a=6383&mime_type=video_mp4"
+		deadBackupURL := "https://v26-deadbackup.douyinvod.com/" + strings.Repeat("2", 32) + "/6a000001" + objKey + "/?a=6383&mime_type=video_mp4"
+		payload, _ := json.Marshal(WorkResponse{
+			Protocol:   ProtocolV2,
+			AwemeID:    interopAwemeID,
+			Renditions: map[string][]string{objKey: {primaryURL, deadBackupURL}},
+			Candidates: []Candidate{},
+		})
+
+		work, reason, meta, err := c.validateWorkResponseWithTelemetry(context.Background(), interopAwemeID, payload)
+		if err != nil || reason != fallbackReasonNone || work == nil {
+			t.Fatalf("validateWorkResponse failed: err=%v reason=%v", err, reason)
+		}
+		if len(work.Renditions[objKey]) != 1 || !meta.timedOut || !meta.timedOutHosts["v26-deadbackup.douyinvod.com"] {
+			t.Fatalf("expected genuine per-host backup timeout recorded in timedOutHosts: renditions=%+v meta=%+v", work.Renditions[objKey], meta)
+		}
+		if meta.graceTrimmedHosts["v26-deadbackup.douyinvod.com"] {
+			t.Fatalf("genuine timeout must not be classified as graceTrimmedHosts: %+v", meta.graceTrimmedHosts)
+		}
+		c.stats.recordDNSCacheStats(context.Background(), platDouyinIdx, meta)
+		if snap := c.ShanghaiStatsSnapshot(); snap.Total.DNSHostTimeouts != 1 {
+			t.Fatalf("expected genuine per-host timeout to increment dns_host_timeouts to 1, got %d", snap.Total.DNSHostTimeouts)
 		}
 	})
 }

@@ -216,9 +216,13 @@ func (c *shanghaiCall) await(parent context.Context) (*ShanghaiPlay, func(bool))
 	if c == nil {
 		return nil, nil
 	}
-	if parent != nil && parent.Err() != nil {
-		c.abort()
-		return nil, nil
+	var parentDone <-chan struct{}
+	if parent != nil {
+		if parent.Err() != nil {
+			c.abort()
+			return nil, nil
+		}
+		parentDone = parent.Done()
 	}
 	budget := c.awaitBudget
 	if budget <= 0 {
@@ -246,7 +250,7 @@ func (c *shanghaiCall) await(parent context.Context) (*ShanghaiPlay, func(bool))
 		case <-timer.C:
 			c.abort()
 			return nil, nil
-		case <-parent.Done():
+		case <-parentDone:
 			c.abort()
 			return nil, nil
 		}

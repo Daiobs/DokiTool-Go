@@ -834,6 +834,9 @@ func roundTripWithDialRootsAndSessionCache(req *http.Request, ips []netip.Addr, 
 			if err != nil {
 				return nil, err
 			}
+			// Reuse bounded TLS 1.2 / TLS 1.3 session tickets (TLS 1.3 post-handshake
+			// NewSessionTicket messages are consumed when newMediaHeaderConn reads the
+			// response) while keeping DisableKeepAlives: true for per-request header isolation.
 			secure := tls.Client(conn, &tls.Config{
 				ServerName:         host,
 				MinVersion:         tls.VersionTLS12,

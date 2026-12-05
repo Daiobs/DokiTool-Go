@@ -978,4 +978,27 @@ func TestShanghaiAwaitBudgetAnchoredAndBidirectionalTradeoff(t *testing.T) {
 		t.Logf("R5-02 bidirectional measured (scaled): late-valid preserved (old=nil -> new=hit); late-invalid wait cost old=%v -> new=%v (+%v)",
 			oldInvDur.Round(time.Millisecond), newInvDur.Round(time.Millisecond), (newInvDur - oldInvDur).Round(time.Millisecond))
 	})
+
+	// 4. Consistency with startShanghaiCall: passing nil parent to await(nil)
+	//    while remaining > 0 must not panic on parent.Done(), both on completion
+	//    and on awaitBudget timeout.
+	t.Run("nil_parent_safe_on_success_and_timeout", func(t *testing.T) {
+		okCall := startShanghaiCall(nil, &delayedShanghaiResolver{delay: 15 * time.Millisecond, play: validPlay}, "BV1234567890", 101)
+		okCall.awaitBudget = 200 * time.Millisecond
+		play, _ := okCall.await(nil)
+		if play == nil || play.BVID != validPlay.BVID {
+			t.Fatalf("await(nil) did not return valid play: got %+v", play)
+		}
+
+		blk := &blockingShanghaiResolver{
+			started:  make(chan struct{}),
+			canceled: make(chan error, 1),
+		}
+		timeoutCall := startShanghaiCall(nil, blk, "BV1234567890", 101)
+		timeoutCall.awaitBudget = 40 * time.Millisecond
+		<-blk.started
+		if gotPlay, gotFinish := timeoutCall.await(nil); gotPlay != nil || gotFinish != nil {
+			t.Fatalf("await(nil) timeout expected nil play/finish, got %+v", gotPlay)
+		}
+	})
 }
