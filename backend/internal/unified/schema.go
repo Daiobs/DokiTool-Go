@@ -153,12 +153,13 @@ type compiledNode struct {
 	uniqueItems bool
 	items       *compiledNode
 
-	hasMinLen  bool
-	minLen     int
-	hasMaxLen  bool
-	maxLen     int
-	pattern    *regexp.Regexp
-	formatCode uint8
+	hasMinLen    bool
+	minLen       int
+	hasMaxLen    bool
+	maxLen       int
+	pattern      *regexp.Regexp
+	patternMatch func(string) bool
+	formatCode   uint8
 
 	hasNumBounds bool
 	minBound     compiledNumBound
@@ -288,7 +289,9 @@ func populateCompiledNode(dst *compiledNode, node Object, defs map[string]*compi
 			dst.maxLen = int(maximum)
 		}
 		if pattern := Str(node["pattern"]); pattern != "" {
-			if re, err := compileSchemaPattern(pattern); err == nil {
+			if fast := compiledPatternMatcher(pattern); fast != nil {
+				dst.patternMatch = fast
+			} else if re, err := compileSchemaPattern(pattern); err == nil {
 				dst.pattern = re
 			}
 		}
@@ -520,7 +523,11 @@ func (n *compiledNode) validFast(value any) bool {
 				return false
 			}
 		}
-		if n.pattern != nil && !n.pattern.MatchString(text) {
+		if n.patternMatch != nil {
+			if !n.patternMatch(text) {
+				return false
+			}
+		} else if n.pattern != nil && !n.pattern.MatchString(text) {
 			return false
 		}
 		switch n.formatCode {
@@ -668,16 +675,207 @@ func schemaInteger(value any) bool {
 }
 
 var integerSpelling = regexp.MustCompile(`^-?(?:0|[1-9][0-9]*)$`)
-var timestampSpelling = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})$`)
+
+// isRE2Space reports whether b matches Go RE2 `\s` (`[\t\n\f\r ]`).
+func isRE2Space(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\f' || b == '\r'
+}
+
+// isValidTimestampSpelling matches
+// `^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})$`
+// without regexp overhead.
+func isValidTimestampSpelling(raw string) bool {
+	n := len(raw)
+	if n < 20 {
+		return false
+	}
+	if !isASCIIDigit(raw[0]) || !isASCIIDigit(raw[1]) || !isASCIIDigit(raw[2]) || !isASCIIDigit(raw[3]) ||
+		raw[4] != '-' ||
+		!isASCIIDigit(raw[5]) || !isASCIIDigit(raw[6]) ||
+		raw[7] != '-' ||
+		!isASCIIDigit(raw[8]) || !isASCIIDigit(raw[9]) ||
+		raw[10] != 'T' ||
+		!isASCIIDigit(raw[11]) || !isASCIIDigit(raw[12]) ||
+		raw[13] != ':' ||
+		!isASCIIDigit(raw[14]) || !isASCIIDigit(raw[15]) ||
+		raw[16] != ':' ||
+		!isASCIIDigit(raw[17]) || !isASCIIDigit(raw[18]) {
+		return false
+	}
+	i := 19
+	if i < n && raw[i] == '.' {
+		i++
+		fracStart := i
+		for i < n && isASCIIDigit(raw[i]) {
+			i++
+		}
+		if i == fracStart {
+			return false
+		}
+	}
+	if i == n-1 && raw[i] == 'Z' {
+		return true
+	}
+	if i+6 == n && (raw[i] == '+' || raw[i] == '-') &&
+		isASCIIDigit(raw[i+1]) && isASCIIDigit(raw[i+2]) &&
+		raw[i+3] == ':' &&
+		isASCIIDigit(raw[i+4]) && isASCIIDigit(raw[i+5]) {
+		return true
+	}
+	return false
+}
+
+func matchHTTPOrHTTPSURLPattern(s string) bool {
+	n := len(s)
+	var pos int
+	if n >= 8 &&
+		(s[0] == 'h' || s[0] == 'H') &&
+		(s[1] == 't' || s[1] == 'T') &&
+		(s[2] == 't' || s[2] == 'T') &&
+		(s[3] == 'p' || s[3] == 'P') {
+		if (s[4] == 's' || s[4] == 'S') && s[5] == ':' && s[6] == '/' && s[7] == '/' {
+			pos = 8
+		} else if s[4] == ':' && s[5] == '/' && s[6] == '/' {
+			pos = 7
+		} else {
+			return false
+		}
+	} else {
+		return false
+	}
+	if pos >= n {
+		return false
+	}
+	first := s[pos]
+	if isRE2Space(first) || first == '/' || first == '?' || first == '#' {
+		return false
+	}
+	for i := pos + 1; i < n; i++ {
+		if isRE2Space(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchAPIPathPattern(s string) bool {
+	if !strings.HasPrefix(s, "/api/") {
+		return false
+	}
+	for i := 5; i < len(s); i++ {
+		if isRE2Space(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchLowerAlnumPattern(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isMIMEPartByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '+' || b == '-'
+}
+
+func matchMIMEPattern(s string) bool {
+	slash := strings.IndexByte(s, '/')
+	if slash <= 0 || slash >= len(s)-1 {
+		return false
+	}
+	for i := 0; i < slash; i++ {
+		if !isMIMEPartByte(s[i]) {
+			return false
+		}
+	}
+	for i := slash + 1; i < len(s); i++ {
+		if !isMIMEPartByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchPlatformIDPattern(s string) bool {
+	if len(s) == 0 || s[0] < 'a' || s[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		b := s[i]
+		if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func matchDirectHTTPSURLPattern(s string) bool {
+	if !strings.HasPrefix(s, "https://") {
+		return false
+	}
+	i := 8
+	n := len(s)
+	hostStart := i
+	for i < n && s[i] != '/' {
+		b := s[i]
+		if isRE2Space(b) || b == '?' || b == '#' {
+			return false
+		}
+		i++
+	}
+	if i == hostStart || i >= n || s[i] != '/' {
+		return false
+	}
+	for i++; i < n; i++ {
+		b := s[i]
+		if isRE2Space(b) || b == '#' {
+			return false
+		}
+	}
+	return true
+}
+
+// compiledPatternMatcher returns a zero-allocation ASCII matcher for the exact
+// closed set of regex patterns defined in unified-v1.schema.json, falling back
+// to compiled regexp.Regexp for any other pattern.
+func compiledPatternMatcher(pattern string) func(string) bool {
+	switch pattern {
+	case `^(?i:https?)://[^\s/?#]+(?:[^\s]*)$`:
+		return matchHTTPOrHTTPSURLPattern
+	case `^/api/[^\s]*$`:
+		return matchAPIPathPattern
+	case `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$`:
+		return isValidTimestampSpelling
+	case `^[a-z0-9]+$`:
+		return matchLowerAlnumPattern
+	case `^[a-z0-9.+-]+/[a-z0-9.+-]+$`:
+		return matchMIMEPattern
+	case `^[a-z][a-z0-9_]*$`:
+		return matchPlatformIDPattern
+	case `^https://[^\s/?#]+/[^\s#]*$`:
+		return matchDirectHTTPSURLPattern
+	default:
+		return nil
+	}
+}
 
 func parseContractTime(raw string) (time.Time, bool) {
-	if !timestampSpelling.MatchString(raw) || strings.HasPrefix(raw, "0000-") {
+	if !isValidTimestampSpelling(raw) || strings.HasPrefix(raw, "0000-") {
 		return time.Time{}, false
 	}
-	if !strings.HasSuffix(raw, "Z") {
+	if raw[len(raw)-1] != 'Z' {
 		offset := raw[len(raw)-6:]
-		hours, _ := strconv.Atoi(offset[1:3])
-		minutes, _ := strconv.Atoi(offset[4:6])
+		hours := int(offset[1]-'0')*10 + int(offset[2]-'0')
+		minutes := int(offset[4]-'0')*10 + int(offset[5]-'0')
 		if hours > 23 || minutes > 59 {
 			return time.Time{}, false
 		}

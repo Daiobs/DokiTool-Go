@@ -182,16 +182,17 @@ type Helper struct {
 	refreshFailureBackoffs []time.Duration
 	challengeCache         *challengeLRU
 
-	disabled             atomic.Bool
-	refreshAttempts      atomic.Uint64
-	refreshSuccesses     atomic.Uint64
-	refreshFailures      atomic.Uint64
-	cooldownSkips        atomic.Uint64
-	finalizeRequests     atomic.Uint64
-	finalizeOK           atomic.Uint64
-	finalizeErrors       atomic.Uint64
-	finalizeLatencyNsSum atomic.Uint64
-	finalizeLatencyNsMax atomic.Uint64
+	disabled                 atomic.Bool
+	strictContractValidation atomic.Bool
+	refreshAttempts          atomic.Uint64
+	refreshSuccesses         atomic.Uint64
+	refreshFailures          atomic.Uint64
+	cooldownSkips            atomic.Uint64
+	finalizeRequests         atomic.Uint64
+	finalizeOK               atomic.Uint64
+	finalizeErrors           atomic.Uint64
+	finalizeLatencyNsSum     atomic.Uint64
+	finalizeLatencyNsMax     atomic.Uint64
 
 	mu                  sync.Mutex
 	upstreamAllowed     func() bool
@@ -246,6 +247,24 @@ func (h *Helper) Sandbox() *EJSSandbox {
 		return nil
 	}
 	return h.sandbox
+}
+
+// SetStrictContractValidation toggles strict pre-PublicView validation in
+// Finalize (post-PublicView exit validation is always enforced).
+func (h *Helper) SetStrictContractValidation(strict bool) {
+	if h == nil {
+		return
+	}
+	h.strictContractValidation.Store(strict)
+}
+
+// StrictContractValidation reports whether strict intermediate validation is
+// enabled on this Helper.
+func (h *Helper) StrictContractValidation() bool {
+	if h == nil {
+		return false
+	}
+	return h.strictContractValidation.Load()
 }
 
 // SetCacheTTL overrides the player cache TTL (used in tests).

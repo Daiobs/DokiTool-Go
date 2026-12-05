@@ -215,6 +215,11 @@ func run(args []string) error {
 		return err
 	}
 	handler.SetPublicMediaPlatforms("douyin", "bilibili", "xiaohongshu", "kuaishou", "pipixia", "zuiyou", "weibo")
+	strictContractValidation, err := api.LoadStrictContractValidation(os.Getenv)
+	if err != nil {
+		return err
+	}
+	handler.SetStrictContractValidation(strictContractValidation)
 	handler.Stats().SetTikTokRiskSource(tiktokParser)
 	if ytCfg.genericAdapter != nil {
 		handler.SetGenericAdapter(ytCfg.genericAdapter)
@@ -288,6 +293,7 @@ func run(args []string) error {
 	stopStatsSnap := handler.Stats().StartPeriodicSnapshot(ctx, statsSnapshotPath, api.DefaultStatsSnapshotInterval, log.Printf)
 	defer stopStatsSnap()
 	if ytHelper != nil {
+		ytHelper.SetStrictContractValidation(strictContractValidation)
 		stopYouTubeRefresh := ytHelper.StartBackgroundRefresh(ctx)
 		defer stopYouTubeRefresh()
 	}

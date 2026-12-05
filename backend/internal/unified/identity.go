@@ -55,14 +55,63 @@ func Text(value any) (string, bool) {
 
 type rawURLParts struct {
 	scheme, host, path string
-	port               *int
-	query, fragment    *string
+	hasPort            bool
+	port               int
+	hasQuery           bool
+	query              string
+	hasFragment        bool
+	fragment           string
 	userInfo           bool
 }
 
-var rawURLPattern = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*)([^?#]*)(?:\?([^#]*))?(?:#(.*))?$`)
-var domainLabelPattern = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
 var douyinSignedPath = regexp.MustCompile(`^/[a-f0-9]{32}/[a-f0-9]{8}(/video/tos/cn/tos-cn-[a-z0-9-]+/[A-Za-z0-9_-]+(?:/media-video-(?:hvc1|avc1))?/?)$`)
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func isASCIIAlnum(b byte) bool {
+	return isASCIIAlpha(b) || isASCIIDigit(b)
+}
+
+func isSchemeChar(b byte) bool {
+	return isASCIIAlnum(b) || b == '+' || b == '.' || b == '-'
+}
+
+// isValidDomainHost validates dot-separated DNS labels matching
+// `^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$` per label with zero
+// heap allocations (no regexp backtracking or strings.Split slice).
+func isValidDomainHost(host string) bool {
+	n := len(host)
+	if n == 0 || n > 253 {
+		return false
+	}
+	start := 0
+	for i := 0; i <= n; i++ {
+		if i < n && host[i] != '.' {
+			continue
+		}
+		labelLen := i - start
+		if labelLen < 1 || labelLen > 63 {
+			return false
+		}
+		if !isASCIIAlnum(host[start]) || !isASCIIAlnum(host[i-1]) {
+			return false
+		}
+		for j := start + 1; j < i-1; j++ {
+			b := host[j]
+			if !isASCIIAlnum(b) && b != '-' {
+				return false
+			}
+		}
+		start = i + 1
+	}
+	return true
+}
 
 // DouyinStoragePath identifies a signed CDN storage object across host/credential
 // changes. Only the observed video object shape is understood; unfamiliar
@@ -72,7 +121,7 @@ func DouyinStoragePath(raw string) string {
 		return ""
 	}
 	p, ok := splitRawURL(raw)
-	if !ok || p.scheme != "https" || p.userInfo || p.fragment != nil || p.port != nil && *p.port != 443 {
+	if !ok || p.scheme != "https" || p.userInfo || p.hasFragment || (p.hasPort && p.port != 443) {
 		return ""
 	}
 	host := strings.ToLower(p.host)
@@ -88,27 +137,54 @@ func DouyinStoragePath(raw string) string {
 
 // Parse only URL components, retaining raw query/path bytes. net/url.Path is
 // decoded and would wrongly equate e.g. /aweme%2fv1/play with /aweme/v1/play.
+// Matches `^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*)([^?#]*)(?:\?([^#]*))?(?:#(.*))?$`
+// using zero-allocation ASCII scanning.
 func splitRawURL(raw string) (rawURLParts, bool) {
-	match := rawURLPattern.FindStringSubmatchIndex(raw)
-	if match == nil {
+	n := len(raw)
+	if n < 4 || !isASCIIAlpha(raw[0]) {
 		return rawURLParts{}, false
 	}
-	part := func(i int) string {
-		if match[2*i] < 0 {
-			return ""
+	schemeEnd := 1
+	for schemeEnd < n && isSchemeChar(raw[schemeEnd]) {
+		schemeEnd++
+	}
+	if schemeEnd+3 > n || raw[schemeEnd] != ':' || raw[schemeEnd+1] != '/' || raw[schemeEnd+2] != '/' {
+		return rawURLParts{}, false
+	}
+	p := rawURLParts{scheme: raw[:schemeEnd]}
+	pos := schemeEnd + 3
+
+	authStart := pos
+	for pos < n && raw[pos] != '/' && raw[pos] != '?' && raw[pos] != '#' {
+		pos++
+	}
+	authority := raw[authStart:pos]
+
+	pathStart := pos
+	for pos < n && raw[pos] != '?' && raw[pos] != '#' {
+		pos++
+	}
+	p.path = raw[pathStart:pos]
+
+	if pos < n && raw[pos] == '?' {
+		pos++
+		qStart := pos
+		for pos < n && raw[pos] != '#' {
+			pos++
 		}
-		return raw[match[2*i]:match[2*i+1]]
+		p.hasQuery = true
+		p.query = raw[qStart:pos]
 	}
-	p := rawURLParts{scheme: part(1), path: part(3)}
-	if match[8] >= 0 {
-		query := part(4)
-		p.query = &query
+	if pos < n && raw[pos] == '#' {
+		frag := raw[pos+1:]
+		// Preserve exact Go RE2 `(?:#(.*))?` semantics where `.` does not match '\n'.
+		if strings.IndexByte(frag, '\n') >= 0 {
+			return rawURLParts{}, false
+		}
+		p.hasFragment = true
+		p.fragment = frag
 	}
-	if match[10] >= 0 {
-		fragment := part(5)
-		p.fragment = &fragment
-	}
-	authority := part(2)
+
 	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
 		p.userInfo = true
 		authority = authority[at+1:]
@@ -121,14 +197,14 @@ func splitRawURL(raw string) (rawURLParts, bool) {
 		}
 		host = authority[:end+1]
 		if rest := authority[end+1:]; rest != "" {
-			if !strings.HasPrefix(rest, ":") {
+			if rest[0] != ':' {
 				return rawURLParts{}, false
 			}
 			port = rest[1:]
 		}
 	} else if colon := strings.LastIndexByte(authority, ':'); colon >= 0 {
 		host, port = authority[:colon], authority[colon+1:]
-		if strings.ContainsRune(host, ':') {
+		if strings.IndexByte(host, ':') >= 0 {
 			return rawURLParts{}, false
 		}
 	}
@@ -136,16 +212,19 @@ func splitRawURL(raw string) (rawURLParts, bool) {
 		return rawURLParts{}, false
 	}
 	if port != "" {
-		for _, c := range port {
+		portNum := 0
+		for i := 0; i < len(port); i++ {
+			c := port[i]
 			if c < '0' || c > '9' {
 				return rawURLParts{}, false
 			}
+			portNum = portNum*10 + int(c-'0')
+			if portNum > 65535 {
+				return rawURLParts{}, false
+			}
 		}
-		n, err := strconv.Atoi(port)
-		if err != nil || n > 65535 {
-			return rawURLParts{}, false
-		}
-		p.port = &n
+		p.hasPort = true
+		p.port = portNum
 	}
 	p.host = host
 	return p, true
@@ -177,13 +256,8 @@ func MediaURL(value any) string {
 		}
 	} else {
 		host := strings.TrimSuffix(p.host, ".")
-		if len(host) > 253 {
+		if !isValidDomainHost(host) {
 			return ""
-		}
-		for _, label := range strings.Split(host, ".") {
-			if !domainLabelPattern.MatchString(label) {
-				return ""
-			}
 		}
 	}
 	return raw
@@ -204,15 +278,21 @@ func rawPercentDecode(value string) string {
 	return out.String()
 }
 
-func queryHasNonEmptyParam(query *string, wanted string) bool {
-	if query == nil || *query == "" {
+func queryHasNonEmptyParam(hasQuery bool, query, wanted string) bool {
+	if !hasQuery || query == "" {
 		return false
 	}
-	for _, entry := range strings.Split(*query, "&") {
+	rest := query
+	for {
+		entry, next, hasMore := strings.Cut(rest, "&")
 		key, val, ok := strings.Cut(entry, "=")
 		if ok && rawPercentDecode(key) == wanted && strings.TrimSpace(val) != "" {
 			return true
 		}
+		if !hasMore {
+			break
+		}
+		rest = next
 	}
 	return false
 }
@@ -228,14 +308,14 @@ func SourceIdentity(raw string) string {
 	if p.scheme == "https" && !p.userInfo && hasString([]string{"v3-web.douyinvod.com", "v26-web.douyinvod.com", "v26-luna.douyinvod.com", "v11-weba.douyinvod.com"}, host) {
 		if path := douyinSignedPath.FindStringSubmatch(p.path); path != nil {
 			var port, query, fragment any
-			if p.port != nil {
-				port = *p.port
+			if p.hasPort {
+				port = p.port
 			}
-			if p.query != nil {
-				query = *p.query
+			if p.hasQuery {
+				query = p.query
 			}
-			if p.fragment != nil {
-				fragment = *p.fragment
+			if p.hasFragment {
+				fragment = p.fragment
 			}
 			return phpJSON(Array{"douyin-cdn", host, port, path[1], query, fragment}, false, true)
 		}
@@ -247,29 +327,35 @@ func SourceIdentity(raw string) string {
 		credentials = []string{"Expires", "ssig", "KID"}
 	} else if host == "bilivideo.com" || strings.HasSuffix(host, ".bilivideo.com") {
 		credentials = []string{"deadline", "upsig"}
-	} else if (host == "googlevideo.com" || strings.HasSuffix(host, ".googlevideo.com")) && strings.TrimRight(p.path, "/") == "/videoplayback" && queryHasNonEmptyParam(p.query, "itag") {
+	} else if (host == "googlevideo.com" || strings.HasSuffix(host, ".googlevideo.com")) && strings.TrimRight(p.path, "/") == "/videoplayback" && queryHasNonEmptyParam(p.hasQuery, p.query, "itag") {
 		credentials = []string{"expire", "sig", "lsig", "signature", "s", "ei", "ip", "ipbits", "mt", "n", "pot", "initcwndbps", "cps", "met", "mh", "mm", "mn", "ms", "mv", "mvi", "pl", "rms", "bui", "spc", "vprv", "sparams", "lsparams", "title"}
 	} else if (strings.HasSuffix(host, ".cdninstagram.com") || strings.HasSuffix(host, ".fbcdn.net")) && strings.Trim(p.path, "/") != "" {
 		credentials = []string{"oe", "oh", "_nc_sid", "_nc_ohc", "_nc_gid", "_nc_zt", "_nc_ht", "_nc_cat", "ccb", "efg", "edm"}
 	} else if (host == "video.twimg.com" || host == "pbs.twimg.com") && strings.Trim(p.path, "/") != "" {
 		credentials = []string{"expires", "signature", "token"}
 	}
-	if len(credentials) == 0 || p.query == nil {
+	if len(credentials) == 0 || !p.hasQuery {
 		return raw
 	}
 	query := make([]string, 0)
-	for _, entry := range strings.Split(*p.query, "&") {
-		key := strings.SplitN(entry, "=", 2)[0]
+	rest := p.query
+	for {
+		entry, next, hasMore := strings.Cut(rest, "&")
+		key, _, _ := strings.Cut(entry, "=")
 		if !hasString(credentials, rawPercentDecode(key)) {
 			query = append(query, entry)
 		}
+		if !hasMore {
+			break
+		}
+		rest = next
 	}
-	base := strings.SplitN(raw, "?", 2)[0]
+	base, _, _ := strings.Cut(raw, "?")
 	if len(query) > 0 {
 		base += "?" + strings.Join(query, "&")
 	}
-	if p.fragment != nil {
-		base += "#" + *p.fragment
+	if p.hasFragment {
+		base += "#" + p.fragment
 	}
 	return base
 }
