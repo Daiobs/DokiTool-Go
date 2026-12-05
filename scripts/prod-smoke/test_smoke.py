@@ -2252,8 +2252,16 @@ class ProdSmokeUnitTests(unittest.TestCase):
             self.assertEqual(by_id_c["platform:youtube"]["status"], "FAIL")
 
             # Case D: TikTok 502 UPSTREAM_INVALID_RESPONSE (parser breakage) and YouTube 403 UPSTREAM_BLOCKED
-            #         MUST FAIL, while TikTok 404 CONTENT_UNAVAILABLE classifies as SAMPLE_STALE.
+            #         with unhealthy helper MUST FAIL, while TikTok 404 CONTENT_UNAVAILABLE classifies as SAMPLE_STALE.
             srv.custom_parse_raw_handler = None
+            srv.custom_youtube_context_handler = lambda _rec: (
+                503,
+                {
+                    "schema_version": "1.0",
+                    "code": "UPSTREAM_UNAVAILABLE",
+                    "error": {"code": "UPSTREAM_UNAVAILABLE", "message": "youtube helper unavailable"},
+                },
+            )
             srv.custom_parse_handler = lambda url, _rec: (
                 (
                     502,
@@ -2287,6 +2295,7 @@ class ProdSmokeUnitTests(unittest.TestCase):
             self.assertEqual(by_id_d["platform:tiktok"]["code"], "UPSTREAM_INVALID_RESPONSE")
             self.assertEqual(by_id_d["platform:youtube"]["status"], "FAIL")
             self.assertEqual(by_id_d["platform:youtube"]["code"], "UPSTREAM_BLOCKED")
+            srv.custom_youtube_context_handler = None
 
             srv.custom_parse_handler = lambda url, _rec: (
                 (
@@ -2918,6 +2927,146 @@ class ProdSmokeUnitTests(unittest.TestCase):
             self.assertEqual(by_id["tier_b:vimeo"]["retry_count"], 0)
             self.assertEqual(calls["vimeo"], 1)
             self.assertEqual(by_id["tier_b:soundcloud"]["status"], "FAIL")
+
+    def test_youtube_optional_with_helper_403_upstream_blocked_policy(self) -> None:
+        clock = FakeClock()
+        with FakeDokiServer(clock) as srv:
+            yt_parse_calls = {"n": 0}
+
+            def yt_blocked_parse(sample_url: str, _rec: dict):
+                plat = srv.detect_platform(sample_url)
+                if plat == "youtube":
+                    yt_parse_calls["n"] += 1
+                    return 403, {
+                        "schema_version": "1.0",
+                        "code": "UPSTREAM_BLOCKED",
+                        "error": {
+                            "code": "UPSTREAM_BLOCKED",
+                            "message": "YouTube 机房出口触发人机验证",
+                            "retryable": True,
+                        },
+                    }
+                return 200, make_envelope(plat)
+
+            srv.custom_parse_handler = yt_blocked_parse
+
+            # 1. Strict 403 UPSTREAM_BLOCKED + healthy youtube_context (PASS) -> WARN on attempt #1, exit 0
+            rc_warn, out_warn, err_warn = self._run_cli(
+                ["--base-url", srv.base_url, "--only", "all_platforms", "--platforms", "youtube", "--format", "json"],
+                clock,
+            )
+            self.assertEqual(rc_warn, 0, msg=err_warn or out_warn)
+            rep_warn = json.loads(out_warn)
+            by_id_warn = {c["id"]: c for c in rep_warn["checks"]}
+            self.assertEqual(by_id_warn["platform:youtube"]["status"], "WARN")
+            self.assertEqual(by_id_warn["platform:youtube"]["http_status"], 403)
+            self.assertEqual(by_id_warn["platform:youtube"]["code"], "UPSTREAM_BLOCKED")
+            self.assertEqual(by_id_warn["platform:youtube"]["retry_count"], 0)
+            self.assertEqual(yt_parse_calls["n"], 1)
+            self.assertIn("youtube_context", by_id_warn["platform:youtube"]["note"])
+            self.assertIn("PASS", by_id_warn["platform:youtube"]["note"])
+
+            # 2. Strict 403 UPSTREAM_BLOCKED + slow youtube_context (WARN, not PASS) -> MUST FAIL
+            def slow_context(_rec: dict):
+                clock.sleep(2.5)
+                return 200, {
+                    "schema_version": "1.0",
+                    "code": "OK",
+                    "data": {
+                        "player_id": "abc12345",
+                        "variant": "tv",
+                        "fetched_at": "2026-12-04T00:00:00Z",
+                        "expires_at": "2026-12-04T06:00:00Z",
+                    },
+                }
+
+            srv.custom_youtube_context_handler = slow_context
+            rc_helper_warn, out_helper_warn, _ = self._run_cli(
+                [
+                    "--base-url",
+                    srv.base_url,
+                    "--only",
+                    "all_platforms",
+                    "--platforms",
+                    "youtube",
+                    "--youtube-context-warn-ms",
+                    "1000",
+                    "--youtube-context-fail-ms",
+                    "5000",
+                    "--format",
+                    "json",
+                ],
+                clock,
+            )
+            self.assertEqual(rc_helper_warn, 1)
+            by_id_hw = {c["id"]: c for c in json.loads(out_helper_warn)["checks"]}
+            self.assertEqual(by_id_hw["platform:youtube"]["status"], "FAIL")
+            self.assertEqual(by_id_hw["platform:youtube"]["code"], "UPSTREAM_BLOCKED")
+            self.assertIn("not PASS", by_id_hw["platform:youtube"]["note"])
+
+            # 3. Strict 403 UPSTREAM_BLOCKED + failing youtube_context (404 FAIL) -> MUST FAIL
+            srv.custom_youtube_context_handler = lambda _rec: (
+                404,
+                {
+                    "schema_version": "1.0",
+                    "code": "INVALID_INPUT",
+                    "error": {"code": "INVALID_INPUT", "message": "not found"},
+                },
+            )
+            rc_helper_fail, out_helper_fail, _ = self._run_cli(
+                ["--base-url", srv.base_url, "--only", "all_platforms", "--platforms", "youtube", "--format", "json"],
+                clock,
+            )
+            self.assertEqual(rc_helper_fail, 1)
+            by_id_hf = {c["id"]: c for c in json.loads(out_helper_fail)["checks"]}
+            self.assertEqual(by_id_hf["platform:youtube"]["status"], "FAIL")
+            self.assertEqual(by_id_hf["platform:youtube"]["code"], "UPSTREAM_BLOCKED")
+
+            # Reset healthy helper for contract-mismatch negative cases
+            srv.custom_youtube_context_handler = None
+
+            # 4. Non-JSON HTML 403 on YouTube MUST FAIL even when youtube_context is PASS
+            srv.custom_parse_handler = None
+            srv.custom_parse_raw_handler = lambda url, _rec: (
+                (403, "text/html; charset=utf-8", b"<html><body>403 Forbidden</body></html>")
+                if srv.detect_platform(url) == "youtube"
+                else (
+                    200,
+                    "application/json; charset=utf-8",
+                    json.dumps(make_envelope(srv.detect_platform(url)), separators=(",", ":")).encode("utf-8"),
+                )
+            )
+            rc_html, out_html, _ = self._run_cli(
+                ["--base-url", srv.base_url, "--only", "all_platforms", "--platforms", "youtube", "--format", "json"],
+                clock,
+            )
+            self.assertEqual(rc_html, 1)
+            by_id_html = {c["id"]: c for c in json.loads(out_html)["checks"]}
+            self.assertEqual(by_id_html["platform:youtube"]["status"], "FAIL")
+
+            # 5. JSON 403 with wrong error code (e.g. INVALID_INPUT) or 502 UPSTREAM_INVALID_RESPONSE MUST FAIL
+            srv.custom_parse_raw_handler = None
+            for bad_status, bad_code in ((403, "INVALID_INPUT"), (502, "UPSTREAM_INVALID_RESPONSE")):
+                with self.subTest(bad_status=bad_status, bad_code=bad_code):
+                    srv.custom_parse_handler = lambda url, _rec, s=bad_status, c=bad_code: (
+                        (
+                            s,
+                            {
+                                "schema_version": "1.0",
+                                "code": c,
+                                "error": {"code": c, "message": "unexpected failure"},
+                            },
+                        )
+                        if srv.detect_platform(url) == "youtube"
+                        else (200, make_envelope(srv.detect_platform(url)))
+                    )
+                    rc_bad, out_bad, _ = self._run_cli(
+                        ["--base-url", srv.base_url, "--only", "all_platforms", "--platforms", "youtube", "--format", "json"],
+                        clock,
+                    )
+                    self.assertEqual(rc_bad, 1)
+                    by_id_bad = {c["id"]: c for c in json.loads(out_bad)["checks"]}
+                    self.assertEqual(by_id_bad["platform:youtube"]["status"], "FAIL")
 
 
 if __name__ == "__main__":

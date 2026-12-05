@@ -1614,6 +1614,46 @@ class SmokeRunner:
                                 f"cooperative helper {helper_check} failed ({helper_res.code}: {helper_res.note})"
                             ),
                         )
+                    matched_blocked, blocked_reason = _matches_parse_error_contract(
+                        resp,
+                        expected_status=403,
+                        expected_code="UPSTREAM_BLOCKED",
+                    )
+                    if matched_blocked:
+                        assert helper_check is not None
+                        helper_res = self._verify_helper_check(helper_check)
+                        suffix = f": {blocked_reason}" if blocked_reason else ""
+                        if helper_res.status == "PASS":
+                            return CheckResult(
+                                id=check_id,
+                                group=group,
+                                status="WARN",
+                                http_status=403,
+                                code="UPSTREAM_BLOCKED",
+                                elapsed_ms=total_elapsed_ms,
+                                retry_count=attempt - 1,
+                                media_hostnames=[],
+                                note=(
+                                    "standalone /api/parse hit server-side egress restriction "
+                                    "(403 UPSTREAM_BLOCKED); extension cooperative helper "
+                                    f"verified via {helper_check} (PASS: {helper_res.note}){suffix}"
+                                ),
+                            )
+                        return CheckResult(
+                            id=check_id,
+                            group=group,
+                            status="FAIL",
+                            http_status=403,
+                            code="UPSTREAM_BLOCKED",
+                            elapsed_ms=total_elapsed_ms,
+                            retry_count=attempt - 1,
+                            media_hostnames=[],
+                            note=(
+                                "standalone /api/parse returned 403 UPSTREAM_BLOCKED and "
+                                f"cooperative helper {helper_check} is not PASS "
+                                f"({helper_res.status}/{helper_res.code}: {helper_res.note}){suffix}"
+                            ),
+                        )
                 if server_parse_mode == "egress_restricted":
                     matched_blocked, blocked_reason = _matches_parse_error_contract(
                         resp,
