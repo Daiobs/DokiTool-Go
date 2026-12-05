@@ -161,7 +161,10 @@
 | `DOKITOOL_PARSE_SLOW_QUEUE_WAIT` | 社交慢解析池在全局并发满载时允许请求进入 FIFO 队列等待的最长时长（默认 `20s`） | 否 |
 | `DOKITOOL_PARSE_SLOW_QUEUE_SIZE` | 社交慢解析池 FIFO 等待队列的最大容量上限（默认 `32`） | 否 |
 | `DOKITOOL_PARSE_YOUTUBE_*` | YouTube 独立慢解析池（覆盖未命中缓存的 YouTube 服务端 `/api/parse` 与 `/api/resolve`，默认并发 `4`、队列 `32`、等待 `20s`；未显式设置并发时跟随 `DOKITOOL_YTDLP_CONCURRENCY`；支持与 `DOKITOOL_PARSE_SLOW_*` 相同的 8 个后缀） | 否 |
-| `DOKITOOL_YOUTUBE_EJS_*` | YouTube 浏览器助手独立准入池（覆盖未命中缓存的 `/api/youtube/context` 与 `POST /api/youtube/finalize`，与 `yt-dlp` 慢池彻底解耦；默认并发 `6`、`GlobalRPS=20`、`GlobalBurst=60`、`ClientConcurrency=2`、队列 `64`、等待 `10s`；支持与 `DOKITOOL_PARSE_SLOW_*` 相同的 8 个后缀） | 否 |
+| `DOKITOOL_YOUTUBE_EJS_*` | YouTube 浏览器助手独立准入池（覆盖未命中缓存的 `/api/youtube/context` 与 `POST /api/youtube/finalize`，与 `yt-dlp` 慢池彻底解耦；默认并发 `4` 与内层 `DOKITOOL_EJS_CONCURRENCY` 1:1 对齐、`GlobalRPS=20`、`GlobalBurst=60`、`ClientConcurrency=2`、队列 `64`、等待 `10s`；支持与 `DOKITOOL_PARSE_SLOW_*` 相同的 8 个后缀） | 否 |
+| `DOKITOOL_PARSE_PER_PLATFORM_RPS` / `DOKITOOL_PARSE_PER_PLATFORM_BURST` / `DOKITOOL_FAST_FAIR_RATE` | 快池（`/api/parse` 与 `/api/resolve` 各自独立追踪其全局桶与拥塞滞回）每平台公平速率上限（默认 `0` 按各自池的 `0.5 * GlobalRPS` / `0.5 * GlobalBurst` 自动派生，单平台独享时可借用本池空闲全局令牌并保留保护带，多平台触发本池全局拥塞时按本池活跃平台数自动按比例收敛）；`DOKITOOL_FAST_FAIR_RATE=off` 可回退至旧版共享全局桶。**仅主服务启动期读取（不支持 `SIGHUP` 热重载），变更后须重启 `dokitool` 主服务生效**（`shanghai-resolver` 不消费此变量） | 否 |
+| `DOKITOOL_COALESCE_GLOBAL_*` / `DOKITOOL_COALESCE_MAX_WAITERS_PER_KEY` / `DOKITOOL_COALESCE_POOL` | 独立有界请求合并等待池（与目录池和上游解析槽物理隔离，绑定 `RuntimePolicySnapshot.Generation`，单 IP 并发与长期速率配额完全由目标解析池统一权威管控；默认全局并发 `128`、`GlobalRPS=200`、`GlobalBurst=256`、单键最大合并等待者 `64`）；`DOKITOOL_COALESCE_POOL=off` 可关闭。**仅主服务启动期读取（不支持 `SIGHUP` 热重载），变更后须重启 `dokitool` 主服务生效** | 否 |
+| `DOKITOOL_SLOW_MUTUAL_FLOOR` | 慢池（`yt-dlp` 三舱与 YouTube EJS 沙箱）认证与匿名双向 1 槽互保底线开关（默认 `on`，闲时 100% 满载复用，竞争时互相防饿死；`off` 回退纯 FIFO）。**仅主服务启动期读取（不支持 `SIGHUP` 热重载），变更后须重启 `dokitool` 主服务生效** | 否 |
 | `DOKITOOL_PARSE_GENERIC_CLIENT_BURST` | 独立通用长尾慢解析池（覆盖未命中缓存的第二级通用具名提取器 `/api/parse` 请求，与快解析池及核心慢解析池完全隔离）单客户端令牌桶突发容量 | 否 |
 | `DOKITOOL_PARSE_GENERIC_CLIENT_RPS` | 独立通用长尾慢解析池单客户端每秒补充的请求令牌速率 | 否 |
 | `DOKITOOL_PARSE_GENERIC_CLIENT_CONCURRENCY` | 独立通用长尾慢解析池单客户端允许同时在途的最大请求数 | 否 |
@@ -313,8 +316,8 @@
 | `ytdlp.generic_slots` | `2` | `1..12` | 第二级通用具名提取器慢解析舱并发上限 |
 | `ytdlp.*_queue_size` | `32` / `32` / `16` / `64` | `0..1024` | 各慢舱与 `youtube_ejs` 的 FIFO 等待队列上限 |
 | `ytdlp.*_queue_wait` | `20s` / `20s` / `15s` / `10s` | `0s..30s` | 各慢舱与 `youtube_ejs` 的最大排队等待时长 |
-| `ytdlp.youtube_ejs_concurrency` | `6` | `1..16` | YouTube 助手接口（未命中 `/api/youtube/context` 与 `POST /api/youtube/finalize`）独立池并发上限 |
-| `fast_pool.per_platform_max_concurrency` | `24` | `2..256` | 快解析池内单个核心平台允许同时占用的最大并发槽位（超限时仅限流该平台返回 `429`，保护其余 10 个快平台） |
+| `ytdlp.youtube_ejs_concurrency` | `4` | `1..16` | YouTube 助手接口（未命中 `/api/youtube/context` 与 `POST /api/youtube/finalize`）独立池并发上限（与内层 EJS 沙箱并发槽同步热更新） |
+| `fast_pool.per_platform_max_concurrency` | `24` | `2..256` | 快解析池与 `/api/resolve` 联合共享的单个核心平台最大并发槽位（超限时仅限流该平台返回 `429`，保护其余快平台） |
 | `circuit_breaker.enabled` | `true` | `true` / `false` | 是否启用自动平台级熔断（仅统计 `UPSTREAM_TIMEOUT` / `UPSTREAM_UNAVAILABLE` / `UPSTREAM_INVALID_RESPONSE` / `INTERNAL_ERROR`，绝不误判用户输入错误或内容状态） |
 | `circuit_breaker.consecutive_failures` | `5` | `1..100` | 触发熔断打开的连续真实上游失败阈值 |
 | `circuit_breaker.window_size` | `10` | `1..200` | 滑动窗口最小样本数与容量 |

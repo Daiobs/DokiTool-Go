@@ -196,22 +196,32 @@ func WithAdmissionWithRegistry(next, pullControl http.Handler, mode, edgeKey str
 	if ownerKey, ok := registry.byID["owner"]; ok && ownerKey != nil && ownerKey.pool != nil {
 		ownerFallback = ownerKey.pool
 	}
+	fastBudget := newFastPlatformBudget(config.FastPerPlatformMaxConcurrency)
+	publicPool := newConfiguredPoolWithBudget(config.Parse, config.MaxClients, fastBudget, newPoolFairRate(config.Parse, config))
+	resolvePool := newConfiguredPoolWithBudget(config.Resolve, config.MaxClients, fastBudget, newPoolFairRate(config.Resolve, config))
+	fastBudget.registerPeer(publicPool)
+	fastBudget.registerPeer(resolvePool)
+
 	adm := &admission{
-		next:        next,
-		pullControl: pullControl,
-		edgeKey:     edgeKey,
-		now:         time.Now,
-		stats:       st,
-		public:      newConfiguredPoolWithPerPlatform(config.Parse, config.MaxClients, config.FastPerPlatformMaxConcurrency),
-		resolve:     newConfiguredPool(config.Resolve, config.MaxClients),
-		youtubeSlow: newConfiguredPool(config.YouTubeSlowParse, config.MaxClients),
-		slow:        newConfiguredPool(config.SlowParse, config.MaxClients),
-		genericSlow: newConfiguredPool(config.GenericSlowParse, config.MaxClients),
-		youtubeEJS:  newConfiguredPool(config.YouTubeEJS, config.MaxClients),
-		catalog:     newConfiguredPool(config.Catalog, config.MaxClients),
-		reports:     newConfiguredPool(config.Reports, config.MaxClients),
-		relay:       newConfiguredPool(config.Relay, config.MaxClients),
-		owner:       ownerFallback,
+		next:               next,
+		pullControl:        pullControl,
+		edgeKey:            edgeKey,
+		now:                time.Now,
+		stats:              st,
+		public:             publicPool,
+		resolve:            resolvePool,
+		coalesce:           newCoalescePool(config.Coalesce),
+		fastBudget:         fastBudget,
+		coalesceMaxWaiters: config.CoalesceMaxWaitersPerKey,
+		disableCoalesce:    config.DisableCoalescePool,
+		youtubeSlow:        newConfiguredPool(config.YouTubeSlowParse, config.MaxClients),
+		slow:               newConfiguredPool(config.SlowParse, config.MaxClients),
+		genericSlow:        newConfiguredPool(config.GenericSlowParse, config.MaxClients),
+		youtubeEJS:         newConfiguredPool(config.YouTubeEJS, config.MaxClients),
+		catalog:            newConfiguredPool(config.Catalog, config.MaxClients),
+		reports:            newConfiguredPool(config.Reports, config.MaxClients),
+		relay:              newConfiguredPool(config.Relay, config.MaxClients),
+		owner:              ownerFallback,
 	}
 	adm.keys.Store(registry)
 	st.setAdmissionSource(adm)
@@ -237,6 +247,10 @@ type admission struct {
 	now                                                                                  func() time.Time
 	stats                                                                                *Stats
 	public, resolve, youtubeSlow, slow, genericSlow, youtubeEJS, catalog, relay, reports *pool
+	coalesce                                                                             *coalescePool
+	fastBudget                                                                           *fastPlatformBudget
+	coalesceMaxWaiters                                                                   int
+	disableCoalesce                                                                      bool
 	owner                                                                                *keyPool
 	reloadMu                                                                             sync.Mutex
 	runtimeReloadMu                                                                      sync.Mutex
@@ -439,7 +453,76 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Independent bounded singleflight coalescing waiting pool: distinct IPs joining
+	// an already in-flight parse bypass upstream parse slots and do not compete with
+	// /api/platforms catalog traffic, while deferring per-IP concurrency and rate
+	// budgets solely to targetPool and binding strictly to RuntimePolicySnapshot.Generation.
+	if !a.disableCoalesce && a.coalesce != nil && kind == parser && r.Method == http.MethodGet {
+		if probe, hasInflight := a.peekInflightParse(path, r.URL.RawQuery, a.coalesceMaxWaiters); hasInflight {
+			if r.Context().Err() != nil {
+				return
+			}
+			targetPool, _ := a.selectUncachedParsePool(path, r.URL.RawQuery)
+			targetClientSlots := targetPool.currentClientSlots()
+			if targetClientSlots > 0 && targetPool.clientActive(client)+a.coalesce.clientActiveFor(targetPool, client) >= targetClientSlots {
+				plat := admissionStatsPlatform(probe.platform, probe.platform == PlatformGeneric)
+				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+				rejectAdmission(w, r, kind, http.StatusTooManyRequests, 1)
+				return
+			}
+			// Charge the visitor's unified per-IP long-term rate budget against
+			// targetPool BEFORE touching coalesce's global bucket so an abusive
+			// single IP cannot drain global coalesce tokens via 429 rejections.
+			now := a.now()
+			if targetRetry := targetPool.chargeClient(client, now); targetRetry > 0 {
+				plat := admissionStatsPlatform(probe.platform, probe.platform == PlatformGeneric)
+				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+				rejectAdmission(w, r, kind, http.StatusTooManyRequests, targetRetry)
+				return
+			}
+			coalRelease, coalRetry := a.coalesce.acquire(targetPool, client, now, targetClientSlots)
+			if coalRetry > 0 {
+				targetPool.refundClient(client, a.now())
+				plat := admissionStatsPlatform(probe.platform, probe.platform == PlatformGeneric)
+				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+				rejectAdmission(w, r, kind, http.StatusTooManyRequests, coalRetry)
+				return
+			}
+			if targetClientSlots > 0 && targetPool.clientActive(client)+a.coalesce.clientActiveFor(targetPool, client) > targetClientSlots {
+				coalRelease()
+				a.coalesce.refundGlobal(a.now())
+				targetPool.refundClient(client, a.now())
+				plat := admissionStatsPlatform(probe.platform, probe.platform == PlatformGeneric)
+				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+				rejectAdmission(w, r, kind, http.StatusTooManyRequests, 1)
+				return
+			}
+			served := a.tryServeCoalescedParse(w, r, wallStart, probe, a.coalesceMaxWaiters)
+			coalRelease()
+			if served {
+				return
+			}
+			// Leader finished uncacheably, was abandoned, hit maxWaitersPerKey,
+			// or policy generation advanced before join: refund both the
+			// coalesce global token and the targetPool per-IP token before
+			// falling through to normal targetPool acquisition.
+			a.coalesce.refundGlobal(a.now())
+			targetPool.refundClient(client, a.now())
+		}
+	}
+
 	budget, fastPlatform := a.selectPool(r, kind, path)
+	var budgetClientSlots int
+	if !a.disableCoalesce && a.coalesce != nil && kind == parser {
+		budgetClientSlots = budget.currentClientSlots()
+		if budgetClientSlots > 0 && budget.clientActive(client)+a.coalesce.clientActiveFor(budget, client) >= budgetClientSlots {
+			p, isGeneric := a.classifyParseRoute(path, r.URL.RawQuery)
+			plat := admissionStatsPlatform(p, isGeneric)
+			a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+			rejectAdmission(w, r, kind, http.StatusTooManyRequests, 1)
+			return
+		}
+	}
 	qWait := budget.currentQueueWait()
 	if qWait > 0 {
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(qWait + serverWriteWindow))
@@ -455,6 +538,15 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
 		}
 		rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
+		return
+	}
+	if budgetClientSlots > 0 && budget.clientActive(client)+a.coalesce.clientActiveFor(budget, client) > budgetClientSlots {
+		release()
+		budget.refundClient(client, a.now())
+		p, isGeneric := a.classifyParseRoute(path, r.URL.RawQuery)
+		plat := admissionStatsPlatform(p, isGeneric)
+		a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+		rejectAdmission(w, r, kind, http.StatusTooManyRequests, 1)
 		return
 	}
 	defer release()
@@ -604,7 +696,7 @@ func (a *admission) selectUncachedParsePool(path, rawQuery string) (*pool, strin
 		return a.slow, ""
 	}
 	if path == "/api/resolve" {
-		return a.resolve, ""
+		return a.resolve, p
 	}
 	return a.public, p
 }
@@ -664,6 +756,34 @@ func (a *admission) tryServeFreshCachedParse(w http.ResponseWriter, r *http.Requ
 		tryServeFreshCachedParse(http.ResponseWriter, *http.Request, *apiKeyEntry, time.Time) bool
 	})
 	return ok && fastServer.tryServeFreshCachedParse(w, r, key, wallStart)
+}
+
+func (a *admission) peekInflightParse(path, rawQuery string, maxWaitersPerKey int) (inflightParseProbe, bool) {
+	peeker, ok := a.next.(interface {
+		peekInflightParse(string, string, int) (inflightParseProbe, bool)
+	})
+	if !ok {
+		return inflightParseProbe{}, false
+	}
+	return peeker.peekInflightParse(path, rawQuery, maxWaitersPerKey)
+}
+
+func (a *admission) tryServeCoalescedParse(w http.ResponseWriter, r *http.Request, wallStart time.Time, probe inflightParseProbe, maxWaitersPerKey int) bool {
+	joiner, ok := a.next.(interface {
+		tryServeCoalescedParse(http.ResponseWriter, *http.Request, time.Time, inflightParseProbe, int) bool
+	})
+	return ok && joiner.tryServeCoalescedParse(w, r, wallStart, probe, maxWaitersPerKey)
+}
+
+func (a *admission) updateFastPerPlatformLimit(limit int) {
+	if a == nil {
+		return
+	}
+	if a.fastBudget != nil {
+		a.fastBudget.updateConcurrencyLimit(limit)
+		return
+	}
+	a.public.updatePerPlatformLimit(limit)
 }
 
 func (a *admission) hasCachedYouTubeContext() bool {
@@ -820,6 +940,8 @@ type pool struct {
 	queueSize                                        int
 	perPlatformLimit                                 int
 	platformActive                                   map[string]int
+	platformBudget                                   *fastPlatformBudget
+	fairRate                                         *poolFairRate
 	global                                           bucket
 	clients                                          map[netip.Addr]*clientState
 	idle                                             list.List
@@ -836,9 +958,20 @@ func newConfiguredPool(c PoolConfig, maxClients int) *pool {
 }
 
 func newConfiguredPoolWithPerPlatform(c PoolConfig, maxClients, perPlatformLimit int) *pool {
+	b := newFastPlatformBudget(perPlatformLimit)
+	p := newConfiguredPoolWithBudget(c, maxClients, b, nil)
+	b.registerPeer(p)
+	return p
+}
+
+func newConfiguredPoolWithBudget(c PoolConfig, maxClients int, budget *fastPlatformBudget, fairRate *poolFairRate) *pool {
 	p := newConfiguredPool(c, maxClients)
-	p.perPlatformLimit = perPlatformLimit
-	p.platformActive = make(map[string]int)
+	if budget != nil {
+		p.perPlatformLimit = budget.currentConcurrencyLimit()
+		p.platformActive = make(map[string]int)
+		p.platformBudget = budget
+	}
+	p.fairRate = fairRate
 	return p
 }
 
@@ -870,10 +1003,45 @@ func (p *pool) currentPerPlatformLimit() int {
 	if p == nil {
 		return 0
 	}
+	if p.platformBudget != nil {
+		return p.platformBudget.currentConcurrencyLimit()
+	}
 	p.mu.Lock()
 	limit := p.perPlatformLimit
 	p.mu.Unlock()
 	return limit
+}
+
+func (p *pool) currentClientSlots() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	slots := p.clientSlots
+	p.mu.Unlock()
+	return slots
+}
+
+func (p *pool) clientActive(ip netip.Addr) int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	var active int
+	if c := p.clients[ip]; c != nil {
+		active = c.active
+	}
+	p.mu.Unlock()
+	return active
+}
+
+func (p *pool) wakeWaiters() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.wakeEligibleWaitersLocked()
+	p.mu.Unlock()
 }
 
 // updateLimits modifies concurrency and queue bounds in-place under p.mu so all
@@ -911,6 +1079,10 @@ func (p *pool) updatePerPlatformLimit(limit int) {
 	if p == nil {
 		return
 	}
+	if p.platformBudget != nil {
+		p.platformBudget.updateConcurrencyLimit(limit)
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if limit >= 0 {
@@ -922,10 +1094,42 @@ func (p *pool) updatePerPlatformLimit(limit int) {
 	p.wakeEligibleWaitersLocked()
 }
 
+func (p *pool) platformAtConcurrencyLimitLocked(platform string) bool {
+	if platform == "" {
+		return false
+	}
+	if p.platformBudget != nil {
+		return p.platformBudget.isAtConcurrencyLimit(platform)
+	}
+	return p.perPlatformLimit > 0 && p.platformActive[platform] >= p.perPlatformLimit
+}
+
+func (p *pool) tryAcquirePlatformLocked(platform string) bool {
+	if platform == "" {
+		return true
+	}
+	if p.platformBudget != nil {
+		if !p.platformBudget.tryAcquireConcurrency(platform) {
+			return false
+		}
+		if p.platformActive != nil {
+			p.platformActive[platform]++
+		}
+		return true
+	}
+	if p.perPlatformLimit > 0 && p.platformActive[platform] >= p.perPlatformLimit {
+		return false
+	}
+	if p.platformActive != nil {
+		p.platformActive[platform]++
+	}
+	return true
+}
+
 func (p *pool) hasEligibleWaiterLocked(platform string) bool {
 	for e := p.waiters.Front(); e != nil; e = e.Next() {
 		w := e.Value.(*poolWaiter)
-		if w.platform != "" && p.perPlatformLimit > 0 && p.platformActive[w.platform] >= p.perPlatformLimit {
+		if p.platformAtConcurrencyLimitLocked(w.platform) {
 			continue
 		}
 		if w.platform == platform {
@@ -939,16 +1143,13 @@ func (p *pool) wakeEligibleWaitersLocked() {
 	for e := p.waiters.Front(); e != nil && p.active < p.globalSlots; {
 		next := e.Next()
 		w := e.Value.(*poolWaiter)
-		if w.platform != "" && p.perPlatformLimit > 0 && p.platformActive[w.platform] >= p.perPlatformLimit {
+		if !p.tryAcquirePlatformLocked(w.platform) {
 			e = next
 			continue
 		}
 		p.waiters.Remove(e)
 		w.elem = nil
 		p.active++
-		if w.platform != "" && p.platformActive != nil {
-			p.platformActive[w.platform]++
-		}
 		w.granted <- struct{}{}
 		e = next
 	}
@@ -974,16 +1175,27 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 		now = p.global.at
 	}
 	c := p.clients[ip]
-	if c == nil && len(p.clients) >= p.maxClients && p.idle.Front() == nil {
-		p.mu.Unlock()
-		return nil, 60, false
+	if c == nil && len(p.clients) >= p.maxClients {
+		needEvict := len(p.clients) - p.maxClients + 1
+		if p.idle.Len() < needEvict {
+			p.mu.Unlock()
+			return nil, 60, false
+		}
 	}
+	plat := ""
+	if (p.platformActive != nil || p.platformBudget != nil || p.fairRate != nil) && platform != "" {
+		plat = platform
+	}
+
 	local := p.clientBurst
 	if c != nil {
 		local = c.available(now, p.clientBurst, p.clientRate)
 	}
 	global := p.global.available(now, p.globalBurst, p.globalRate)
 	if local < 1 || global < 1 {
+		if local >= 1 && plat != "" && p.fairRate != nil {
+			p.fairRate.observeLocked(plat, now)
+		}
 		if c != nil && c.idleElem != nil {
 			p.idle.MoveToBack(c.idleElem)
 		}
@@ -995,11 +1207,7 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 		return nil, 1, false
 	}
 
-	plat := ""
-	if p.platformActive != nil && platform != "" {
-		plat = platform
-	}
-	if plat != "" && p.perPlatformLimit > 0 && p.platformActive[plat] >= p.perPlatformLimit {
+	if p.platformAtConcurrencyLimitLocked(plat) {
 		if c != nil && c.idleElem != nil {
 			p.idle.MoveToBack(c.idleElem)
 		}
@@ -1018,13 +1226,40 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 		return nil, 1, false
 	}
 
+	var rateCommit fairRateCommit
+	if plat != "" && p.fairRate != nil {
+		var platRetry int
+		var ok bool
+		rateCommit, platRetry, ok = p.fairRate.prepareConsumeLocked(plat, now, global, p.globalBurst, p.globalRate)
+		if !ok {
+			if c != nil && c.idleElem != nil {
+				p.idle.MoveToBack(c.idleElem)
+			}
+			p.mu.Unlock()
+			return nil, platRetry, false
+		}
+	}
+
+	// Atomically claim the cross-pool shared platform bulkhead slot BEFORE
+	// committing any rate token deductions or client table mutations so two
+	// pools (publicPool and resolvePool) can never race past maxConcurrency.
+	if immediate {
+		if !p.tryAcquirePlatformLocked(plat) {
+			if c != nil && c.idleElem != nil {
+				p.idle.MoveToBack(c.idleElem)
+			}
+			p.mu.Unlock()
+			return nil, 1, false
+		}
+	}
+
+	if plat != "" && p.fairRate != nil {
+		p.fairRate.commitConsumeLocked(rateCommit)
+	}
+
 	if c == nil {
 		for len(p.clients) >= p.maxClients {
 			front := p.idle.Front()
-			if front == nil {
-				p.mu.Unlock()
-				return nil, 60, false
-			}
 			victim := p.idle.Remove(front).(*clientState)
 			victim.idleElem = nil
 			delete(p.clients, victim.ip)
@@ -1042,9 +1277,6 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 
 	if immediate {
 		p.active++
-		if plat != "" {
-			p.platformActive[plat]++
-		}
 		p.mu.Unlock()
 		return p.makeRelease(c, plat), 0, false
 	}
@@ -1126,8 +1358,8 @@ func (p *pool) makeRelease(c *clientState, platform string) func() {
 }
 
 func (p *pool) releaseSlot(c *clientState, platform string) {
+	var peers []*pool
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	c.active--
 	if c.active == 0 && p.clients[c.ip] == c {
 		c.idleElem = p.idle.PushBack(c)
@@ -1139,8 +1371,17 @@ func (p *pool) releaseSlot(c *clientState, platform string) {
 			delete(p.platformActive, platform)
 		}
 	}
+	if platform != "" && p.platformBudget != nil {
+		peers = p.platformBudget.releaseConcurrency(platform)
+	}
 	p.active--
 	p.wakeEligibleWaitersLocked()
+	p.mu.Unlock()
+	for _, peer := range peers {
+		if peer != nil && peer != p {
+			peer.wakeWaiters()
+		}
+	}
 }
 
 // chargeClient deducts one token from the visitor's per-IP abuse budget without
@@ -1187,6 +1428,26 @@ func (p *pool) chargeClient(ip netip.Addr, now time.Time) (retrySeconds int) {
 	}
 	c.bucket = bucket{tokens: local - 1, at: now}
 	return 0
+}
+
+// refundClient restores one previously deducted per-IP rate token (capped at
+// clientBurst) when a coalesce join falls through to the target parse pool or
+// races on a cross-pool concurrency guard.
+func (p *pool) refundClient(ip netip.Addr, now time.Time) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c := p.clients[ip]
+	if c == nil {
+		return
+	}
+	if now.Before(c.bucket.at) {
+		now = c.bucket.at
+	}
+	local := c.available(now, p.clientBurst, p.clientRate)
+	c.bucket = bucket{tokens: min(p.clientBurst, local+1), at: now}
 }
 
 func (p *pool) statsSnapshot() AdmissionPoolSnapshot {

@@ -2875,3 +2875,20 @@ func TestConfigureShanghaiDirectModeRejectsTokenCollision(t *testing.T) {
 		t.Fatalf("expected direct mode token collision error, got: %v", err)
 	}
 }
+
+func TestSetRuntimeCompartmentLimitsSyncsEJSSandbox(t *testing.T) {
+	var ops []string
+	ejs := &fakeCompartmentLimiter{name: "youtube_ejs", limit: 4, ops: &ops}
+	ytCfg := ytdlpConfigResult{ejsSandbox: ejs}
+	cfg := api.DefaultRuntimeConfig().YTDLP
+	cfg.YouTubeEJSConcurrency = 7
+	if err := ytCfg.SetRuntimeCompartmentLimits(cfg); err != nil {
+		t.Fatalf("SetRuntimeCompartmentLimits failed: %v", err)
+	}
+	if ejs.limit != 7 {
+		t.Fatalf("expected ejsSandbox synced to 7, got %d", ejs.limit)
+	}
+	if strings.Join(ops, ",") != "youtube_ejs:4->7" {
+		t.Fatalf("unexpected ops: %v", ops)
+	}
+}

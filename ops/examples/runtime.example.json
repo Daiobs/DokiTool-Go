@@ -10,7 +10,7 @@
     "generic_slots": 2,
     "generic_queue_size": 16,
     "generic_queue_wait": "15s",
-    "youtube_ejs_concurrency": 6,
+    "youtube_ejs_concurrency": 4,
     "youtube_ejs_queue_size": 64,
     "youtube_ejs_queue_wait": "10s"
   },

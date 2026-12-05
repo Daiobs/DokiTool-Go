@@ -72,6 +72,7 @@ type Config struct {
 	EnvPath             string
 	GatePorts           []int
 	Extractors          []string
+	DisableMutualFloor  bool
 }
 
 // Engine executes a SHA-256 verified yt-dlp binary in isolated metadata-only mode.
@@ -88,6 +89,7 @@ type Engine struct {
 	resolver            Resolver
 	testHooks           *gateTestHooks
 	slotPool            *DynamicSlotPool
+	disableMutualFloor  bool
 	sem                 chan struct{}
 	timeout             time.Duration
 	socketTimeoutSec    int
@@ -523,6 +525,9 @@ func New(cfg Config) (*Engine, error) {
 		sem = cfg.SharedSemaphore
 	} else {
 		slotPool = NewDynamicSlotPool(concurrency)
+		if cfg.DisableMutualFloor {
+			slotPool.SetMutualFloorEnabled(false)
+		}
 	}
 	gatePorts, err := newGatePortPool(cfg.GatePorts)
 	if err != nil {
@@ -582,6 +587,7 @@ func New(cfg Config) (*Engine, error) {
 		allowedOutboundHost: cfg.AllowedOutboundHost,
 		resolver:            cfg.Resolver,
 		slotPool:            slotPool,
+		disableMutualFloor:  cfg.DisableMutualFloor,
 		sem:                 sem,
 		timeout:             timeout,
 		socketTimeoutSec:    socketTimeout,
@@ -635,7 +641,11 @@ func (e *Engine) WithCompartment(limit int) *Engine {
 	if e == nil {
 		return NewDisabled("yt-dlp engine is nil")
 	}
-	return e.WithSlotPool(NewDynamicSlotPool(limit))
+	pool := NewDynamicSlotPool(limit)
+	if e.disableMutualFloor {
+		pool.SetMutualFloorEnabled(false)
+	}
+	return e.WithSlotPool(pool)
 }
 
 // WithGenericConcurrency returns a shallow copy of the Engine configured for
@@ -653,7 +663,11 @@ func (e *Engine) WithGenericConcurrency(limit int) *Engine {
 	if limit > MaxConcurrency {
 		limit = MaxConcurrency
 	}
-	return e.WithSlotPool(NewDynamicSlotPool(limit))
+	pool := NewDynamicSlotPool(limit)
+	if e.disableMutualFloor {
+		pool.SetMutualFloorEnabled(false)
+	}
+	return e.WithSlotPool(pool)
 }
 
 // SetConcurrencyLimit resizes this engine's DynamicSlotPool in-place without
@@ -754,17 +768,22 @@ func NewFromEnv(getenv func(string) string, allowedURL func(string) bool) (*Engi
 	if err != nil {
 		return NewDisabled(err.Error()), err
 	}
+	mutualFloor, err := ParseMutualFloorEnv(getenv)
+	if err != nil {
+		return NewDisabled(err.Error()), err
+	}
 	return New(Config{
-		GatePorts:      gatePorts,
-		BinaryPath:     getenv("DOKITOOL_YTDLP_BINARY"),
-		PythonPath:     getenv("DOKITOOL_YTDLP_PYTHON"),
-		AllowedHashes:  OfficialSHA256Sums,
-		AllowedURL:     allowedURL,
-		Resolver:       net.DefaultResolver,
-		MaxConcurrency: concurrency,
-		Timeout:        timeout,
-		ProxyURL:       getenv("DOKITOOL_YTDLP_PROXY"),
-		EnvPath:        getenv("PATH"),
+		GatePorts:          gatePorts,
+		BinaryPath:         getenv("DOKITOOL_YTDLP_BINARY"),
+		PythonPath:         getenv("DOKITOOL_YTDLP_PYTHON"),
+		AllowedHashes:      OfficialSHA256Sums,
+		AllowedURL:         allowedURL,
+		Resolver:           net.DefaultResolver,
+		MaxConcurrency:     concurrency,
+		Timeout:            timeout,
+		ProxyURL:           getenv("DOKITOOL_YTDLP_PROXY"),
+		EnvPath:            getenv("PATH"),
+		DisableMutualFloor: !mutualFloor,
 	})
 }
 

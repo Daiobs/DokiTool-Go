@@ -39,18 +39,25 @@ const (
 )
 
 type slotWaiter struct {
+	chIdx   int
 	granted chan struct{}
 	done    bool
 }
 
-// DynamicSlotPool is a dynamically resizable FIFO semaphore for yt-dlp subprocess
-// compartments. Increasing the limit wakes queued waiters immediately in FIFO order;
-// decreasing the limit lets in-flight leases drain naturally without killing tasks.
+// DynamicSlotPool is a dynamically resizable semaphore for slow subprocess
+// compartments (yt-dlp and YouTube EJS). When limit >= 2 and mutual floor is
+// enabled (the default), it guarantees at least 1 active slot floor for each
+// contending channel (anonymous vs owner/authenticated) while staying 100%
+// work-conserving when only one channel is active. Increasing the limit wakes
+// eligible queued waiters immediately; decreasing lets active leases drain.
 type DynamicSlotPool struct {
-	mu      sync.Mutex
-	limit   int
-	active  int
-	waiters []*slotWaiter
+	mu                 sync.Mutex
+	limit              int
+	active             int
+	activeByCh         [numCh]int
+	waitingByCh        [numCh]int
+	disableMutualFloor bool
+	waiters            []*slotWaiter
 }
 
 // NewDynamicSlotPool constructs a DynamicSlotPool clamped to 1..MaxConcurrency,
@@ -63,6 +70,67 @@ func NewDynamicSlotPool(limit int) *DynamicSlotPool {
 		limit = MaxConcurrency
 	}
 	return &DynamicSlotPool{limit: limit}
+}
+
+// SetMutualFloorEnabled toggles bidirectional anonymous/owner 1-slot floor
+// protection in-place. Disabling reverts to pure global FIFO ordering.
+func (p *DynamicSlotPool) SetMutualFloorEnabled(enabled bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.disableMutualFloor = !enabled
+	p.wakeWaitersLocked()
+	p.mu.Unlock()
+}
+
+// MutualFloorEnabled reports whether channel mutual-floor protection is enabled.
+func (p *DynamicSlotPool) MutualFloorEnabled() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	enabled := !p.disableMutualFloor
+	p.mu.Unlock()
+	return enabled
+}
+
+// ActiveByChannel returns the current active lease counts for (anonymous, owner).
+func (p *DynamicSlotPool) ActiveByChannel() (anon, owner int) {
+	if p == nil {
+		return 0, 0
+	}
+	p.mu.Lock()
+	anon = p.activeByCh[chAnonIdx]
+	owner = p.activeByCh[chOwnerIdx]
+	p.mu.Unlock()
+	return anon, owner
+}
+
+// Acquire obtains one slot for the channel annotated on ctx (defaulting to
+// ChannelAnonymous), honoring mutual-floor fairness under contention.
+func (p *DynamicSlotPool) Acquire(ctx context.Context) (func(), *Error) {
+	if p == nil {
+		return func() {}, nil
+	}
+	return p.acquire(ctx, nil, channelIndex(ChannelFromContext(ctx)))
+}
+
+// ParseMutualFloorEnv parses the optional DOKITOOL_SLOW_MUTUAL_FLOOR rollback switch.
+// Unset, "on", or "true" enables mutual-floor protection; "off" or "false" disables it.
+func ParseMutualFloorEnv(getenv func(string) string) (bool, error) {
+	if getenv == nil {
+		return true, nil
+	}
+	raw := strings.ToLower(strings.TrimSpace(getenv("DOKITOOL_SLOW_MUTUAL_FLOOR")))
+	switch raw {
+	case "", "on", "true", "1":
+		return true, nil
+	case "off", "false", "0":
+		return false, nil
+	default:
+		return false, errors.New("DOKITOOL_SLOW_MUTUAL_FLOOR must be on or off")
+	}
 }
 
 // Limit returns the current concurrency cap of the pool.
@@ -126,50 +194,90 @@ func (p *DynamicSlotPool) SetLimit(limit int) error {
 	return nil
 }
 
+func (p *DynamicSlotPool) floorLocked() int {
+	if p.disableMutualFloor || p.limit < 2 {
+		return 0
+	}
+	return 1
+}
+
+func (p *DynamicSlotPool) removeWaiterAtLocked(i int) *slotWaiter {
+	w := p.waiters[i]
+	copy(p.waiters[i:], p.waiters[i+1:])
+	p.waiters[len(p.waiters)-1] = nil
+	p.waiters = p.waiters[:len(p.waiters)-1]
+	if len(p.waiters) == 0 {
+		p.waiters = nil
+	}
+	if p.waitingByCh[w.chIdx] > 0 {
+		p.waitingByCh[w.chIdx]--
+	}
+	return w
+}
+
+func (p *DynamicSlotPool) popNextWaiterLocked() *slotWaiter {
+	if len(p.waiters) == 0 {
+		return nil
+	}
+	floor := p.floorLocked()
+	if floor > 0 {
+		anonStarved := p.activeByCh[chAnonIdx] < floor && p.waitingByCh[chAnonIdx] > 0
+		ownerStarved := p.activeByCh[chOwnerIdx] < floor && p.waitingByCh[chOwnerIdx] > 0
+		if anonStarved != ownerStarved {
+			wantCh := chAnonIdx
+			if ownerStarved {
+				wantCh = chOwnerIdx
+			}
+			for i, w := range p.waiters {
+				if !w.done && w.chIdx == wantCh {
+					return p.removeWaiterAtLocked(i)
+				}
+			}
+		}
+	}
+	return p.removeWaiterAtLocked(0)
+}
+
 func (p *DynamicSlotPool) wakeWaitersLocked() {
 	for p.active < p.limit && len(p.waiters) > 0 {
-		w := p.waiters[0]
-		p.waiters[0] = nil
-		p.waiters = p.waiters[1:]
-		if w.done {
+		w := p.popNextWaiterLocked()
+		if w == nil || w.done {
 			continue
 		}
 		w.done = true
 		p.active++
+		p.activeByCh[w.chIdx]++
 		close(w.granted)
-	}
-	if len(p.waiters) == 0 {
-		p.waiters = nil
 	}
 }
 
 func (p *DynamicSlotPool) removeWaiterLocked(target *slotWaiter) {
 	for i, w := range p.waiters {
 		if w == target {
-			copy(p.waiters[i:], p.waiters[i+1:])
-			p.waiters[len(p.waiters)-1] = nil
-			p.waiters = p.waiters[:len(p.waiters)-1]
-			if len(p.waiters) == 0 {
-				p.waiters = nil
-			}
+			p.removeWaiterAtLocked(i)
 			return
 		}
 	}
 }
 
-func (p *DynamicSlotPool) release() {
+func (p *DynamicSlotPool) release(chIdx int) {
 	p.mu.Lock()
 	if p.active > 0 {
 		p.active--
+	}
+	if chIdx >= 0 && chIdx < numCh && p.activeByCh[chIdx] > 0 {
+		p.activeByCh[chIdx]--
 	}
 	p.wakeWaitersLocked()
 	p.mu.Unlock()
 }
 
-func (p *DynamicSlotPool) makeRelease() func() {
+func (p *DynamicSlotPool) makeRelease(chIdx int) func() {
 	var once sync.Once
 	return func() {
-		once.Do(p.release)
+		once.Do(func() {
+			p.release(chIdx)
+		})
 	}
 }
 
@@ -177,23 +285,28 @@ func (p *DynamicSlotPool) acquire(ctx context.Context, stats *slotStats, chIdx i
 	if err := ctx.Err(); err != nil {
 		return nil, classifyContextErr(err)
 	}
+	if chIdx < 0 || chIdx >= numCh {
+		chIdx = chAnonIdx
+	}
 
 	p.mu.Lock()
 	if len(p.waiters) == 0 && p.active < p.limit {
 		p.active++
+		p.activeByCh[chIdx]++
 		p.mu.Unlock()
 		if err := ctx.Err(); err != nil {
-			p.release()
+			p.release(chIdx)
 			return nil, classifyContextErr(err)
 		}
 		if stats != nil {
 			stats.recordUncontendedAcquire(chIdx)
 		}
-		return p.makeRelease(), nil
+		return p.makeRelease(chIdx), nil
 	}
 
-	waiter := &slotWaiter{granted: make(chan struct{})}
+	waiter := &slotWaiter{chIdx: chIdx, granted: make(chan struct{})}
 	p.waiters = append(p.waiters, waiter)
+	p.waitingByCh[chIdx]++
 	waitStart := time.Now()
 	if stats != nil {
 		stats.incWaiting(chIdx)
@@ -207,7 +320,7 @@ func (p *DynamicSlotPool) acquire(ctx context.Context, stats *slotStats, chIdx i
 			stats.decWaiting(chIdx)
 		}
 		if err := ctx.Err(); err != nil {
-			p.release()
+			p.release(chIdx)
 			if stats != nil {
 				stats.recordContendedWait(chIdx, waitDur, true)
 			}
@@ -216,7 +329,7 @@ func (p *DynamicSlotPool) acquire(ctx context.Context, stats *slotStats, chIdx i
 		if stats != nil {
 			stats.recordContendedWait(chIdx, waitDur, false)
 		}
-		return p.makeRelease(), nil
+		return p.makeRelease(chIdx), nil
 	case <-ctx.Done():
 		waitDur := time.Since(waitStart)
 		p.mu.Lock()
@@ -227,7 +340,7 @@ func (p *DynamicSlotPool) acquire(ctx context.Context, stats *slotStats, chIdx i
 		}
 		p.mu.Unlock()
 		if wasGranted {
-			p.release()
+			p.release(chIdx)
 		}
 		if stats != nil {
 			stats.decWaiting(chIdx)
