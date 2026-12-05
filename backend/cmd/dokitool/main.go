@@ -164,7 +164,12 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	biliViewCacheMaxEntries, err := bilibili.ParseViewCacheMaxEntries(os.Getenv)
+	if err != nil {
+		return err
+	}
 	douyinParser, bilibiliParser := newShanghaiParsers(executor, japan, shanghai, bilibiliDASH)
+	bilibiliParser.WithViewCache(bilibili.DefaultViewCacheTTL, biliViewCacheMaxEntries)
 	pipigxSave, err := enableTBVideo("DOKITOOL_TBVIDEO_REWRITE_PIPIGX")
 	if err != nil {
 		return err

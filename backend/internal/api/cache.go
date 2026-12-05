@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,10 +22,12 @@ const (
 
 	defaultCacheMaxEntries = 4096
 	minCacheMaxEntries     = 1
+	minEnvCacheMaxEntries  = 256
 	maxCacheMaxEntries     = 65536
 
 	defaultCacheMaxBytes int64 = 64 << 20  // 64 MiB
 	minCacheMaxBytes     int64 = 1024      // 1 KiB
+	minEnvCacheMaxBytes  int64 = 4 << 20   // 4 MiB
 	maxCacheMaxBytes     int64 = 512 << 20 // 512 MiB
 
 	defaultCacheTTL              = 300 * time.Second
@@ -56,16 +59,33 @@ func DefaultCacheConfig() CacheConfig {
 	}
 }
 
-// LoadCacheConfig reads DOKITOOL_PARSE_CACHE before server startup.
-// Unset or "on" returns DefaultCacheConfig(); "off" disables both parseCache
-// and singleflight coalescing; any other value fails startup.
+// LoadCacheConfig reads DOKITOOL_PARSE_CACHE and optional sizing overrides
+// (DOKITOOL_PARSE_CACHE_MAX_ENTRIES in [256, 65536] and
+// DOKITOOL_PARSE_CACHE_MAX_BYTES in [4MiB, 512MiB]) before server startup.
+// Unset or "on" returns DefaultCacheConfig() with any validated overrides;
+// "off" disables both parseCache and singleflight coalescing; invalid values fail startup.
 func LoadCacheConfig(getenv func(string) string) (CacheConfig, error) {
 	if getenv == nil {
 		return CacheConfig{}, fmt.Errorf("missing cache configuration reader")
 	}
+	cfg := DefaultCacheConfig()
+	if raw := strings.TrimSpace(getenv("DOKITOOL_PARSE_CACHE_MAX_ENTRIES")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < minEnvCacheMaxEntries || n > maxCacheMaxEntries {
+			return CacheConfig{}, fmt.Errorf("DOKITOOL_PARSE_CACHE_MAX_ENTRIES must be an integer between %d and %d", minEnvCacheMaxEntries, maxCacheMaxEntries)
+		}
+		cfg.MaxEntries = n
+	}
+	if raw := strings.TrimSpace(getenv("DOKITOOL_PARSE_CACHE_MAX_BYTES")); raw != "" {
+		b, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || b < minEnvCacheMaxBytes || b > maxCacheMaxBytes {
+			return CacheConfig{}, fmt.Errorf("DOKITOOL_PARSE_CACHE_MAX_BYTES must be an integer between %d and %d", minEnvCacheMaxBytes, maxCacheMaxBytes)
+		}
+		cfg.MaxBytes = b
+	}
 	switch getenv("DOKITOOL_PARSE_CACHE") {
 	case "", "on":
-		return DefaultCacheConfig(), nil
+		return cfg, nil
 	case "off":
 		return CacheConfig{Disabled: true}, nil
 	default:

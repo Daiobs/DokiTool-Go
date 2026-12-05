@@ -88,7 +88,8 @@ func runWithContext(parentCtx context.Context, args []string, stdout io.Writer) 
 		if serverOpt {
 			return errors.New("pull mode does not accept listener or TLS server options")
 		}
-		w, err := shresolver.NewPullWorkerWithDetail(*origin, os.Getenv("DOKITOOL_SHANGHAI_PULL_TOKEN"), fetch.New(), fetch.New(), p)
+		controlClient := fetch.New().WithResponseHeaderTimeout(shresolver.PullWait + 15*time.Second)
+		w, err := shresolver.NewPullWorkerWithDetail(*origin, os.Getenv("DOKITOOL_SHANGHAI_PULL_TOKEN"), controlClient, fetch.New(), p)
 		if err != nil {
 			return err
 		}
@@ -99,6 +100,7 @@ func runWithContext(parentCtx context.Context, args []string, stdout io.Writer) 
 			return err
 		}
 		w.WithBilibiliDASH(biliDASH)
+		w.WithShutdownDrain(shresolver.WorkTimeout + 2*time.Second)
 		ctx, stop := signal.NotifyContext(parentCtx, os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		logNodeID := *nodeID

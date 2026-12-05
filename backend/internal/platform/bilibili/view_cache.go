@@ -3,6 +3,9 @@ package bilibili
 import (
 	"container/list"
 	"context"
+	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,8 +20,27 @@ const (
 	DefaultViewCacheTTL = 300 * time.Second
 	// DefaultViewCacheMaxEntries caps memory occupancy of the bounded view LRU cache.
 	DefaultViewCacheMaxEntries = 256
+	MinViewCacheMaxEntries     = 64
+	MaxViewCacheMaxEntries     = 4096
 	viewFlightSafetyTimeout    = 25 * time.Second
 )
+
+// ParseViewCacheMaxEntries reads optional DOKITOOL_BILIBILI_VIEW_CACHE_MAX_ENTRIES
+// (integer in [64, 4096], default 256).
+func ParseViewCacheMaxEntries(getenv func(string) string) (int, error) {
+	if getenv == nil {
+		return DefaultViewCacheMaxEntries, nil
+	}
+	raw := strings.TrimSpace(getenv("DOKITOOL_BILIBILI_VIEW_CACHE_MAX_ENTRIES"))
+	if raw == "" {
+		return DefaultViewCacheMaxEntries, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < MinViewCacheMaxEntries || n > MaxViewCacheMaxEntries {
+		return 0, fmt.Errorf("DOKITOOL_BILIBILI_VIEW_CACHE_MAX_ENTRIES must be an integer between %d and %d", MinViewCacheMaxEntries, MaxViewCacheMaxEntries)
+	}
+	return n, nil
+}
 
 type viewCacheEntry struct {
 	bvid      string

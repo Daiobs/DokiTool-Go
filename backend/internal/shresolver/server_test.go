@@ -72,6 +72,7 @@ func TestAuthorizedVIDOnlyAndUniqueConfirmedAddresses(t *testing.T) {
 }
 
 func TestResolveWorkStalledOriginalProbeReturnsRenditionsWithinBudget(t *testing.T) {
+	t.Parallel()
 	shDetailExec := resolveExecutor(func(_ context.Context, req fetch.Request) (fetch.Response, error) {
 		if req.Policy.Purpose != "douyin-detail" {
 			return fetch.Response{}, errors.New("unexpected purpose")

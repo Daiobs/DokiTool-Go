@@ -24,6 +24,7 @@ OWNER = 'Daiobs'
 LEGACY_V2_UPSTREAMS = ('yt-dlp/yt-dlp', 'denoland/deno')
 UPSTREAMS = ('yt-dlp/yt-dlp', 'denoland/deno', 'yt-dlp/ejs')
 BOT = 'github-actions[bot]'
+TRUSTED_ACTOR_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?\Z', re.ASCII)
 TITLE = 'DokiTool-Go 上游运行时版本检查'
 SCHEMA_VERSION = 3
 LEGACY_V2_SCHEMA_VERSION = 2
@@ -737,16 +738,28 @@ def collect_snapshot(api, repo, local_drift=()):
     })
 
 
-def is_bot(item):
+def resolve_trusted_actor(raw=None):
+    candidate = BOT if raw is None or not str(raw).strip() else str(raw).strip()
+    if not TRUSTED_ACTOR_RE.fullmatch(candidate):
+        raise WatchError('Invalid trusted actor login')
+    return candidate
+
+
+def is_bot(item, *, trusted_actor=BOT):
     author = item.get('user') if isinstance(item, dict) else None
-    return isinstance(author, dict) and author.get('login') == BOT and author.get('type') == 'Bot'
+    if not isinstance(author, dict) or author.get('login') != trusted_actor:
+        return False
+    if trusted_actor == BOT:
+        return author.get('type') == 'Bot'
+    return author.get('type') in (None, 'User', 'Bot')
 
 
-def find_issue(api):
-    query = urllib.parse.urlencode({'state': 'all', 'creator': BOT, 'per_page': 100})
+def find_issue(api, *, trusted_actor=BOT):
+    actor = resolve_trusted_actor(trusted_actor)
+    query = urllib.parse.urlencode({'state': 'all', 'creator': actor, 'per_page': 100})
     matches = [
         issue for issue in api.items('/repos/' + TARGET + '/issues?' + query)
-        if isinstance(issue, dict) and 'pull_request' not in issue and issue.get('title') == TITLE and is_bot(issue)
+        if isinstance(issue, dict) and 'pull_request' not in issue and issue.get('title') == TITLE and is_bot(issue, trusted_actor=actor)
     ]
     if len(matches) > 1:
         raise WatchError('More than one managed upstream tracking Issue exists')
@@ -761,7 +774,7 @@ def find_issue(api):
         if not isinstance(comment, dict) or type(comment.get('id')) is not int or comment['id'] <= 0:
             raise WatchError('Invalid Issue comment metadata')
     for comment in sorted(comments, key=lambda c: c['id']):
-        if is_bot(comment) and _has_state_marker(comment.get('body')):
+        if is_bot(comment, trusted_actor=actor) and _has_state_marker(comment.get('body')):
             state = extract_state(comment['body'])
     return issue, state
 
@@ -940,10 +953,11 @@ def make_body(table, change_sections, current, run_url, initial=False):
     return body
 
 
-def run_check(api, pinned, *, dry_run=False, verify_notification=False, now=None, run_url=None, local_drift=None):
+def run_check(api, pinned, *, dry_run=False, verify_notification=False, now=None, run_url=None, local_drift=None, trusted_actor=BOT):
     pinned = validate_pinned_versions(pinned)
     drift_by_repo = normalize_local_drift(local_drift)
-    issue, previous = find_issue(api)
+    actor = resolve_trusted_actor(trusted_actor)
+    issue, previous = find_issue(api, trusted_actor=actor)
     observed_at = (now or dt.datetime.now(dt.timezone.utc)).isoformat()
     current = normalize_state({
         'schema': SCHEMA_VERSION,
@@ -1022,6 +1036,11 @@ def main(argv=None):
         action='store_true',
         help='Verify all 6 local runtime lock files and vendored EJS assets offline without network or GITHUB_TOKEN',
     )
+    parser.add_argument(
+        '--trusted-actor',
+        default=None,
+        help='Optional GitHub actor login allowed to author/update the managed tracking Issue (defaults to DOKITOOL_UPSTREAM_TRUSTED_ACTOR or github-actions[bot])',
+    )
     parser.add_argument('--root', type=Path, default=ROOT, help='Repository root directory (defaults to checkout root)')
     args = parser.parse_args(argv)
     root = Path(args.root)
@@ -1036,6 +1055,9 @@ def main(argv=None):
         }, ensure_ascii=False, indent=2))
         return
     run_url = environment(os.environ)
+    trusted_actor = resolve_trusted_actor(
+        args.trusted_actor if args.trusted_actor is not None else os.environ.get('DOKITOOL_UPSTREAM_TRUSTED_ACTOR')
+    )
     pinned = load_pinned_versions(root)
     local_drift = collect_local_pin_drift(root, pinned)
     result = run_check(
@@ -1045,6 +1067,7 @@ def main(argv=None):
         verify_notification=args.verify_notification,
         run_url=run_url,
         local_drift=local_drift,
+        trusted_actor=trusted_actor,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     summary_file = os.environ.get('GITHUB_STEP_SUMMARY')

@@ -1,0 +1,49 @@
+# /etc/systemd/system/shanghai-resolver.service
+# Owner: root:root, mode: 0644. Contains NO secrets or tokens.
+#
+# Redacted systemd unit for a mainland outbound-pull worker node (e.g. 2C2G
+# Shanghai/Guangzhou/Beijing lightweight VPS). Requires zero inbound ports:
+# the worker initiates outbound HTTPS long-polls to the Tokyo origin only.
+#
+# Multi-node scaling: assign a distinct low-cardinality -node-id per VPS
+# (e.g. sh-1, gz-1) and set DOKITOOL_SHANGHAI_PULL_MAX_WORKERS on Tokyo to
+# at least sum(-workers across all mainland nodes) + rolling-restart headroom.
+
+[Unit]
+Description=DokiTool Mainland Outbound-Pull Resolver
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
+
+[Service]
+Type=simple
+User=dokitool
+Group=dokitool
+EnvironmentFile=/etc/dokitool/shanghai-resolver.env
+ExecStart=/srv/dokitool/current/bin/shanghai-resolver \
+  -pull-origin https://snap.example.com \
+  -workers ${SHANGHAI_WORKERS} \
+  -node-id ${SHANGHAI_NODE_ID} \
+  -region ${SHANGHAI_REGION}
+Restart=always
+RestartSec=2s
+# Matches PullWorker graceful drain window (WorkTimeout + 2s = 11s) with margin
+# so rolling restarts finish in-flight Douyin/Bilibili leases with zero drops.
+TimeoutStopSec=15s
+
+# Soft/hard memory bounds sized for a 2C2G mainland VPS alongside GOMEMLIMIT.
+MemoryHigh=1536M
+MemoryMax=1800M
+
+# Least-privilege filesystem & privilege hardening.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
