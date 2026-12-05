@@ -4,6 +4,33 @@ All notable user-facing and operational changes to **DokiTool** are documented i
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) starting from the unified `v0.1.0` formal release baseline. Pre-`0.1.0` migration and engineering history is archived in [docs/HISTORY.md](docs/HISTORY.md).
 
+## [0.1.8] - 2026-12-05
+
+Unified `0.1.8` Phase B (client large-download throughput, streaming ZIP, adaptive HLS prefetcher, and Web/Extension/Agent architecture debt reduction) + Phase C (server-side lightweight fairness, bounded coalescing, zero-alloc contract egress validation, shared anti-SSRF `netguard`, and controlled proxy connection pooling) release across the Go backend (Tokyo `dokitool` + Shanghai `shanghai-resolver`), Web SPA (`dokitool-web`, initial JS **`76.2 KB` gzip / `66.7 KB` Brotli**, parse-phase async JS **`72.3 KB` gzip / `62.1 KB` Brotli**), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
+
+### Highlights
+- **Agent CLI/MCP Concurrency Safety Foundation, FFmpeg Fusion & Parallel Speedups (`#149`)**:
+  - Added fail-closed concurrency primitives (`tools/dokitool-agent/file_lock.py` transactional staging/commit boundaries with cumulative byte-budget pre-reservation, atomic commit/rollback, and no-clobber preservation under `--overwrite`).
+  - Added bounded parallel multi-item downloads, FFmpeg muxing pipeline fusion, and parallelized batch operations while preserving strict per-hop public-IP pinning and zero-cookie defaults.
+- **Unified Streaming Producer-Consumer ZIP & OPFS Direct-Write Across Web & Extension (`#150`)**:
+  - Replaced legacy `jszip` dependency with shared zero-dependency streaming ZIP (`frontend/src/core/zip/`) supporting 16 MiB end-to-end backpressure across both direct and segmented/HLS archive pipelines, File System Access API streaming writes, and OPFS fallback with automatic cleanup.
+- **Extension Offscreen 2 MiB OPFS Coalescing, Modular Transport & 6-Way TS-HLS/ZIP (`#151`, `#157`)**:
+  - Added caller-side 2 MiB OPFS write coalescing to cut per-chunk sync handle overhead, split offscreen transport into modular single-responsibility units, and enabled bounded 6-way TS-HLS / ZIP transfer concurrency with deterministic abort regression coverage (`#157`).
+- **Extension Adaptive HLS Single-Gated Bounded Prefetcher (`#152`)**:
+  - Added a single-gated bounded HLS prefetcher inside the offscreen engine with strict in-flight/byte caps, deterministic cancellation, and zero new extension permissions.
+- **Web Parse-Chunk Consolidation, Lazy SidePanel Planning & Shared View SSOT (`#153`)**:
+  - Consolidated fragmented parse-phase async chunks (`parsePhaseAsyncJsBytes` reduced to `72.3 KB` gzip / `62.1 KB` Brotli), deferred SidePanel download planning lazily, unified shared view-layer SSOT, and decomposed download orchestration cleanly under the zero-cycle architecture boundary gate.
+- **Server-Side B2-Lite Fairness, Bounded Coalescing & Slow-Pool Alignment (`#154`)**:
+  - Added per-pool `poolFairRate` fair-share limits (independent for `Parse` and `Resolve`, auto-derived from each pool's `0.5 * GlobalRPS/Burst`, headroom-guarded solo idle borrowing, and `<50%`/`>=75%` hysteresis proportional convergence under 3+ platform lockstep contention).
+  - Unified `/api/parse` and `/api/resolve` under an atomic `fastPlatformBudget` per-platform concurrency bulkhead (`tryAcquireConcurrency`, zero cross-pool TOCTOU overcommit).
+  - Introduced an independent bounded `coalescePool` (`GlobalConcurrency=128`, `CoalesceMaxWaitersPerKey=64`, `RuntimePolicySnapshot.Generation`-bound zero-TOCTOU join) that defers single-IP concurrency and rate budgeting solely to each request's `targetPool` with symmetrical token refunding on fallback.
+  - Aligned `YouTubeEJS` outer/inner concurrency (`6 -> 4` + `EJSSandbox` `DynamicSlotPool` + `SIGHUP` sync) and added bidirectional 1-slot Owner/Anonymous mutual floor in `ytengine.DynamicSlotPool`.
+- **Zero-Alloc Unified Contract Scanners & Single-Pass Egress Validation (`#155`)**:
+  - Replaced hot-path schema regex/allocation checks in `backend/internal/unified` with zero-alloc ASCII scanners (`ValidateStructure100Items`: `0 B/op`, `0 allocs/op`) and `ForEachDeliverySources`, plus single-pass HTTP egress validation (`-46%` uncached fast-parse HTTP CPU) while keeping unconditional full egress & error-envelope validation and startup toggle `DOKITOOL_STRICT_CONTRACT_VALIDATION`.
+- **Shared Anti-SSRF `netguard` Convergence & Controlled Proxy Connection Pooling (`#156`)**:
+  - Converged duplicated anti-SSRF CIDR and bounded LRU+singleflight DNS cache logic from `fetch`, `ytengine/gate`, and `shresolver` into pure-stdlib `backend/internal/netguard` with strict per-trust-domain `*netguard.PublicDNSCache` isolation (zero global singleton).
+  - Added bounded Keep-Alive connection pools for TikTok controlled proxy paths (`standardProxyRoundTrip` and `browserProxyRoundTrip`, SHA-256 proxy URL digest keys with zero plaintext credentials, `MaxConnsPerHost: 16`, `MaxIdleConnsPerHost: 4`, `IdleConnTimeout: 90s`, HTTP/2 sibling-cancel isolation, and `DOKITOOL_PROXY_POOL=off` startup rollback switch).
+
 ## [0.1.7] - 2026-12-04
 
 Unified `0.1.7` Phase A performance, concurrency integrity, live latency surgery, and zero-sensitivity observability release across the Go backend (Tokyo `dokitool` + Shanghai `shanghai-resolver`, **`shanghai_node_upgrade: required`**), Web SPA (`dokitool-web`, initial JS **`76.2 KB` gzip / `66.6 KB` Brotli**), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
