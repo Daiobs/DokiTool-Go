@@ -1,0 +1,22 @@
+{
+  "extName": {
+    "message": "DokiTool Media Downloader",
+    "description": "Extension display name shown in Chrome extensions list and toolbar."
+  },
+  "extShortName": {
+    "message": "DokiTool",
+    "description": "Short display name (<= 12 characters)."
+  },
+  "extDescription": {
+    "message": "Zero-cookie side panel downloader for 16 platforms: lossless YouTube 4K60, Bilibili DASH & adaptive HLS muxing.",
+    "description": "Extension summary shown in Chrome extensions list (<= 132 characters)."
+  },
+  "actionDefaultTitle": {
+    "message": "Open DokiTool Side Panel",
+    "description": "Default toolbar button tooltip when idle."
+  },
+  "commandOpenSidepanelDesc": {
+    "message": "Open DokiTool Side Panel and parse current tab",
+    "description": "Keyboard shortcut description shown in chrome://extensions/shortcuts."
+  }
+}

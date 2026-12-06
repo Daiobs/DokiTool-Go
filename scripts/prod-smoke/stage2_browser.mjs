@@ -1369,6 +1369,93 @@ export function validateExtensionArchive(zipBuffer, options = {}) {
     throw new Stage2Error("invalid extension_pages CSP in manifest.json");
   }
 
+  const securitySlice = {
+    key: extManifest.key,
+    version: extManifest.version,
+    permissions: extManifest.permissions,
+    optional_permissions: extManifest.optional_permissions,
+    host_permissions: extManifest.host_permissions,
+    optional_host_permissions: extManifest.optional_host_permissions,
+    externally_connectable: extManifest.externally_connectable,
+    content_security_policy: extManifest.content_security_policy,
+    background: extManifest.background,
+    side_panel: extManifest.side_panel,
+  };
+  if (/__MSG_/i.test(JSON.stringify(securitySlice))) {
+    throw new Stage2Error(
+      "__MSG_ placeholders are forbidden inside security-sensitive manifest fields",
+    );
+  }
+
+  const displayFields = [
+    ["name", extManifest.name],
+    ["short_name", extManifest.short_name],
+    ["description", extManifest.description],
+    ["action.default_title", extManifest.action?.default_title],
+  ];
+  if (extManifest.commands && typeof extManifest.commands === "object") {
+    for (const [cmdId, cmdSpec] of Object.entries(extManifest.commands)) {
+      if (cmdSpec && typeof cmdSpec === "object" && cmdSpec.description !== undefined) {
+        displayFields.push([`commands.${cmdId}.description`, cmdSpec.description]);
+      }
+    }
+  }
+  const msgKeys = new Set();
+  for (const [fieldName, rawVal] of displayFields) {
+    if (typeof rawVal !== "string" || !rawVal.includes("__MSG_")) continue;
+    const m = rawVal.match(/^__MSG_([A-Za-z0-9_@]+)__$/);
+    if (!m) {
+      throw new Stage2Error(`malformed __MSG_ placeholder in manifest.${fieldName}`);
+    }
+    msgKeys.add(m[1]);
+  }
+
+  const localeEntries = entryNames.filter((n) => n.startsWith("_locales/"));
+  const localePathRe =
+    /^_locales\/([A-Za-z]{2,3}(?:_[A-Za-z0-9]{2,8})?)\/messages\.json$/;
+  for (const rel of localeEntries) {
+    if (!localePathRe.test(rel)) {
+      throw new Stage2Error(`forbidden file under _locales/ in extension zip: ${sanitizeText(rel)}`);
+    }
+  }
+
+  if (extManifest.default_locale !== undefined || msgKeys.size > 0 || localeEntries.length > 0) {
+    const defaultLocale =
+      typeof extManifest.default_locale === "string"
+        ? extManifest.default_locale.trim()
+        : "";
+    if (!/^[A-Za-z]{2,3}(?:_[A-Za-z0-9]{2,8})?$/.test(defaultLocale)) {
+      throw new Stage2Error(
+        `invalid or missing manifest.default_locale: ${sanitizeText(defaultLocale)}`,
+      );
+    }
+    const defaultCatalogRel = `_locales/${defaultLocale}/messages.json`;
+    if (!entries.has(defaultCatalogRel)) {
+      throw new Stage2Error(
+        `extension zip missing default locale catalog: ${defaultCatalogRel}`,
+      );
+    }
+    for (const rel of localeEntries) {
+      let catalog;
+      try {
+        catalog = JSON.parse(entries.get(rel).toString("utf8"));
+      } catch {
+        throw new Stage2Error(`extension locale catalog is not valid JSON: ${sanitizeText(rel)}`);
+      }
+      if (!catalog || typeof catalog !== "object" || Array.isArray(catalog)) {
+        throw new Stage2Error(`extension locale catalog must be a JSON object: ${sanitizeText(rel)}`);
+      }
+      for (const reqKey of msgKeys) {
+        const entry = catalog[reqKey];
+        if (!entry || typeof entry !== "object" || typeof entry.message !== "string" || !entry.message.trim()) {
+          throw new Stage2Error(
+            `extension locale catalog ${sanitizeText(rel)} missing non-empty message for ${reqKey}`,
+          );
+        }
+      }
+    }
+  }
+
   return {
     sha256: actualSha256,
     sizeBytes: actualSize,

@@ -1,5 +1,10 @@
 import type { UnifiedMedia } from "../../types/media";
 import { readyItem, readyVariant } from "../../utils/mediaContract";
+import {
+  getExtensionContextMenuTitles,
+  getExtensionPlaceholderTitles,
+  type EffectiveExtensionLocale,
+} from "../i18n";
 import { buildEnqueueItemsForMedia } from "../planning/enqueuePlanBuilder";
 import {
   COMMAND_OPEN_SIDEPANEL,
@@ -94,6 +99,7 @@ export interface TabSyncPrivacyFirewallDeps {
     terminalOutcome?: "completed" | "failed" | "clear",
     options?: { progressOnly?: boolean },
   ) => void;
+  getEffectiveLocale?: () => EffectiveExtensionLocale;
   scheduleOffscreenIdleCloseIfIdle: () => void;
   resolveExtraAllowedMediaOrigins: (
     settings: ExtensionSettings,
@@ -186,6 +192,7 @@ export function createTabSyncPrivacyFirewall(
     broadcastTasksUpdated,
     onTaskHistoryChange,
     updateBadge,
+    getEffectiveLocale = () => "zh-CN",
     scheduleOffscreenIdleCloseIfIdle,
     resolveExtraAllowedMediaOrigins,
     parseSupportedUrlInternal,
@@ -611,10 +618,15 @@ export function createTabSyncPrivacyFirewall(
       const matched = matchedList[i];
       const taskId = nextId("task");
       const ts = nowFn();
+      const placeholderTitles = getExtensionPlaceholderTitles(getEffectiveLocale());
       const placeholder: ExtensionDownloadTask = {
         taskId,
         groupBatchId,
-        title: `${matched.platformLabel} · ${matched.url}`,
+        title: placeholderTitles.batchItem(
+          matched.platform,
+          matched.platformLabel,
+          matched.url,
+        ),
         filename: matched.url,
         platform: matched.platform,
         status: "queued",
@@ -695,28 +707,36 @@ export function createTabSyncPrivacyFirewall(
   // 3. Dual Context Menus & `Alt+Shift+D` (Strict Line-1 Synchronous Gesture!)
   // ==========================================================================
 
-  const registerContextMenus = async (): Promise<void> => {
-    if (!chromeApi.contextMenus) return;
-    try {
-      await chromeApi.contextMenus.removeAll();
-    } catch {
-      // Ignore
-    }
-    chromeApi.contextMenus.create({
-      id: CONTEXT_MENU_INSPECT_ID,
-      title: "用 DokiTool 解析此链接",
-      contexts: ["link", "page", "video", "image"],
-    });
-    chromeApi.contextMenus.create({
-      id: CONTEXT_MENU_QUICK_DOWNLOAD_ID,
-      title: "用 DokiTool 极速下载（最高画质 / 全部图集）",
-      contexts: ["link", "page", "video", "image"],
-    });
-    chromeApi.contextMenus.create({
-      id: CONTEXT_MENU_PARSE_SELECTION_ID,
-      title: "用 DokiTool 解析选中链接",
-      contexts: ["selection"],
-    });
+  let contextMenuSyncChain: Promise<void> = Promise.resolve();
+
+  const registerContextMenus = (): Promise<void> => {
+    const run = async (): Promise<void> => {
+      if (!chromeApi.contextMenus || isDisposed()) return;
+      const titles = getExtensionContextMenuTitles(getEffectiveLocale());
+      try {
+        await chromeApi.contextMenus.removeAll();
+      } catch {
+        // Ignore
+      }
+      if (isDisposed()) return;
+      chromeApi.contextMenus.create({
+        id: CONTEXT_MENU_INSPECT_ID,
+        title: titles.inspect,
+        contexts: ["link", "page", "video", "image"],
+      });
+      chromeApi.contextMenus.create({
+        id: CONTEXT_MENU_QUICK_DOWNLOAD_ID,
+        title: titles.quickDownload,
+        contexts: ["link", "page", "video", "image"],
+      });
+      chromeApi.contextMenus.create({
+        id: CONTEXT_MENU_PARSE_SELECTION_ID,
+        title: titles.parseSelection,
+        contexts: ["selection"],
+      });
+    };
+    contextMenuSyncChain = contextMenuSyncChain.then(run, run);
+    return contextMenuSyncChain;
   };
 
   const emitInspectIntent = async (rawUrl: string): Promise<void> => {
@@ -736,13 +756,14 @@ export function createTabSyncPrivacyFirewall(
   };
 
   const runSilentQuickDownload = async (rawCandidateUrl: string): Promise<void> => {
+    const placeholderTitles = getExtensionPlaceholderTitles(getEffectiveLocale());
     const matched = matchActiveParseUrl(rawCandidateUrl);
     if (!matched) {
       const taskId = nextId("task");
       const ts = nowFn();
       insertOrUpdateTask({
         taskId,
-        title: "不支持的链接",
+        title: placeholderTitles.unsupportedLink,
         filename: "unsupported",
         platform: "unknown",
         status: "failed",
@@ -765,7 +786,10 @@ export function createTabSyncPrivacyFirewall(
     const ts = nowFn();
     insertOrUpdateTask({
       taskId: placeholderId,
-      title: `${matched.platformLabel} 极速下载`,
+      title: placeholderTitles.quickDownload(
+        matched.platform,
+        matched.platformLabel,
+      ),
       filename: matched.url,
       platform: matched.platform,
       status: "parsing",

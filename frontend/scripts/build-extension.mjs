@@ -13,7 +13,15 @@ import vue from "@vitejs/plugin-vue";
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const frontendRoot = path.resolve(scriptDir, "..");
 const extensionSrcDir = path.join(frontendRoot, "src", "extension");
+const extensionLocalesSrcDir = path.join(extensionSrcDir, "_locales");
 const defaultOutDir = path.join(frontendRoot, "dist-extension");
+
+export const EXTENSION_DEFAULT_LOCALE = "en";
+export const EXTENSION_REQUIRED_LOCALES = Object.freeze([
+  "en",
+  "zh_CN",
+  "zh_TW",
+]);
 const faviconSourcePath = path.join(
   frontendRoot,
   "brand-originals",
@@ -154,14 +162,15 @@ export async function createExtensionManifest({ devLoopback = false } = {}) {
   return {
     manifest_version: 3,
     key: DOKITOOL_EXTENSION_MANIFEST_KEY,
-    name: "DokiTool 素材下载助手",
+    default_locale: EXTENSION_DEFAULT_LOCALE,
+    name: "__MSG_extName__",
+    short_name: "__MSG_extShortName__",
     version: releaseMetaVersion,
-    description:
-      "DokiTool 多平台无水印短视频、图集、实况照片、YouTube 4K60/B 站 DASH 与自适应 HLS 无损封装侧边栏扩展（零 Cookie、显式白名单、后台保活）",
+    description: "__MSG_extDescription__",
     permissions: [...EXPECTED_PERMISSIONS],
     icons: iconMap,
     action: {
-      default_title: "打开 DokiTool 侧边栏",
+      default_title: "__MSG_actionDefaultTitle__",
       default_icon: iconMap,
     },
     side_panel: {
@@ -177,7 +186,7 @@ export async function createExtensionManifest({ devLoopback = false } = {}) {
           default: "Alt+Shift+D",
           mac: "Alt+Shift+D",
         },
-        description: "打开 DokiTool 侧边栏并解析当前标签页",
+        description: "__MSG_commandOpenSidepanelDesc__",
       },
     },
     host_permissions,
@@ -191,6 +200,24 @@ export async function createExtensionManifest({ devLoopback = false } = {}) {
       extension_pages: "script-src 'self'; object-src 'self';",
     },
   };
+}
+
+async function copyExtensionLocales(outDir) {
+  for (const locale of EXTENSION_REQUIRED_LOCALES) {
+    const srcFile = path.join(extensionLocalesSrcDir, locale, "messages.json");
+    if (!fs.existsSync(srcFile)) {
+      throw new Error(`Missing source extension locale catalog: _locales/${locale}/messages.json`);
+    }
+    const raw = await fsp.readFile(srcFile, "utf8");
+    const parsed = JSON.parse(raw);
+    const destDir = path.join(outDir, "_locales", locale);
+    await fsp.mkdir(destDir, { recursive: true });
+    await fsp.writeFile(
+      path.join(destDir, "messages.json"),
+      JSON.stringify(parsed, null, 2) + "\n",
+      "utf8",
+    );
+  }
 }
 
 async function generateExtensionIcons(outDir) {
@@ -399,6 +426,176 @@ export function createDeterministicZipBuffer(entries) {
   return Buffer.concat([...localParts, ...centralParts, eocd]);
 }
 
+const MANIFEST_MSG_EXACT_RE = /^__MSG_([A-Za-z0-9_@]+)__$/;
+const MANIFEST_MSG_GLOBAL_RE = /__MSG_([A-Za-z0-9_@]+)__/g;
+const LOCALE_FILE_PATH_RE =
+  /^_locales\/([A-Za-z]{2,3}(?:_[A-Za-z0-9]{2,8})?)\/messages\.json$/;
+const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
+
+function extractManifestDisplayStrings(manifest) {
+  const fields = [
+    ["name", manifest.name],
+    ["short_name", manifest.short_name],
+    ["description", manifest.description],
+    ["action.default_title", manifest.action?.default_title],
+  ];
+  if (manifest.commands && typeof manifest.commands === "object") {
+    for (const [cmdId, cmdSpec] of Object.entries(manifest.commands)) {
+      if (cmdSpec && typeof cmdSpec === "object") {
+        fields.push([`commands.${cmdId}.description`, cmdSpec.description]);
+      }
+    }
+  }
+  return fields;
+}
+
+function collectManifestMessageKeys(manifest) {
+  const keys = new Set();
+  for (const [fieldPath, value] of extractManifestDisplayStrings(manifest)) {
+    if (typeof value !== "string" || !value.trim()) {
+      throw new Error(`manifest.${fieldPath} must be a non-empty string`);
+    }
+    if (value.includes("__MSG_")) {
+      const exact = value.match(MANIFEST_MSG_EXACT_RE);
+      if (!exact) {
+        throw new Error(
+          `Malformed __MSG_ placeholder in manifest.${fieldPath}: ${value}`,
+        );
+      }
+      keys.add(exact[1]);
+    }
+  }
+  return keys;
+}
+
+function assertNoMsgPlaceholdersInSecurityFields(manifest) {
+  const securitySlice = {
+    key: manifest.key,
+    version: manifest.version,
+    permissions: manifest.permissions,
+    optional_permissions: manifest.optional_permissions,
+    host_permissions: manifest.host_permissions,
+    optional_host_permissions: manifest.optional_host_permissions,
+    externally_connectable: manifest.externally_connectable,
+    content_security_policy: manifest.content_security_policy,
+    background: manifest.background,
+    side_panel: manifest.side_panel,
+  };
+  if (/__MSG_/i.test(JSON.stringify(securitySlice))) {
+    throw new Error(
+      "__MSG_ placeholders are strictly forbidden inside security-sensitive manifest fields",
+    );
+  }
+}
+
+async function validateExtensionLocalesBundle(
+  manifest,
+  relPosixFiles,
+  readTextByRelPath,
+) {
+  const referencedKeys = collectManifestMessageKeys(manifest);
+  const localeFiles = relPosixFiles.filter((rel) => rel.startsWith("_locales/"));
+
+  for (const rel of localeFiles) {
+    if (!LOCALE_FILE_PATH_RE.test(rel)) {
+      throw new Error(
+        `Forbidden or malformed file inside _locales/ bundle: ${rel}`,
+      );
+    }
+  }
+
+  for (const reqLocale of EXTENSION_REQUIRED_LOCALES) {
+    const reqPath = `_locales/${reqLocale}/messages.json`;
+    if (!localeFiles.includes(reqPath)) {
+      throw new Error(`Missing required extension locale catalog: ${reqPath}`);
+    }
+  }
+
+  const keySetsByLocale = new Map();
+  for (const rel of localeFiles) {
+    const match = rel.match(LOCALE_FILE_PATH_RE);
+    const localeCode = match[1];
+    const rawText = await readTextByRelPath(rel);
+    if (typeof rawText !== "string" || !rawText.trim()) {
+      throw new Error(`Empty extension locale catalog: ${rel}`);
+    }
+    let catalog;
+    try {
+      catalog = JSON.parse(rawText);
+    } catch (err) {
+      throw new Error(`Invalid JSON in ${rel}: ${err.message}`);
+    }
+    if (!catalog || typeof catalog !== "object" || Array.isArray(catalog)) {
+      throw new Error(`Locale catalog ${rel} must be a JSON object`);
+    }
+
+    const keys = new Set();
+    for (const [msgKey, entry] of Object.entries(catalog)) {
+      if (!/^[A-Za-z0-9_@]+$/.test(msgKey)) {
+        throw new Error(`Invalid message key ${msgKey} in ${rel}`);
+      }
+      if (
+        !entry ||
+        typeof entry !== "object" ||
+        typeof entry.message !== "string" ||
+        !entry.message.trim()
+      ) {
+        throw new Error(
+          `Message ${msgKey} in ${rel} must define a non-empty string .message`,
+        );
+      }
+      if (MANIFEST_MSG_GLOBAL_RE.test(entry.message)) {
+        MANIFEST_MSG_GLOBAL_RE.lastIndex = 0;
+        throw new Error(
+          `Nested __MSG_ placeholder is forbidden in ${rel}:${msgKey}`,
+        );
+      }
+      MANIFEST_MSG_GLOBAL_RE.lastIndex = 0;
+      if (localeCode === "en" && CJK_CHAR_RE.test(entry.message)) {
+        throw new Error(
+          `CJK character leaked into English locale catalog ${rel}:${msgKey}`,
+        );
+      }
+      if (msgKey === "extDescription" && Array.from(entry.message).length > 132) {
+        throw new Error(
+          `extDescription in ${rel} exceeds Chrome 132-character limit`,
+        );
+      }
+      if (msgKey === "extShortName" && Array.from(entry.message).length > 12) {
+        throw new Error(
+          `extShortName in ${rel} exceeds Chrome 12-character limit`,
+        );
+      }
+      keys.add(msgKey);
+    }
+
+    for (const reqKey of referencedKeys) {
+      if (!keys.has(reqKey)) {
+        throw new Error(
+          `Manifest placeholder __MSG_${reqKey}__ missing from ${rel}`,
+        );
+      }
+    }
+    keySetsByLocale.set(localeCode, keys);
+  }
+
+  const defaultKeys = keySetsByLocale.get(manifest.default_locale);
+  if (!defaultKeys) {
+    throw new Error(
+      `manifest.default_locale (${manifest.default_locale}) has no bundled messages.json`,
+    );
+  }
+  for (const [localeCode, keys] of keySetsByLocale.entries()) {
+    const missing = [...defaultKeys].filter((k) => !keys.has(k));
+    const extra = [...keys].filter((k) => !defaultKeys.has(k));
+    if (missing.length > 0 || extra.length > 0) {
+      throw new Error(
+        `Locale catalog key parity mismatch in _locales/${localeCode}/messages.json (missing=${missing.join(",")}; extra=${extra.join(",")})`,
+      );
+    }
+  }
+}
+
 function validateExtensionManifest(manifest, { devLoopback = false } = {}) {
   if (!manifest || typeof manifest !== "object") {
     throw new Error("manifest.json must be a JSON object");
@@ -408,6 +605,16 @@ function validateExtensionManifest(manifest, { devLoopback = false } = {}) {
     throw new Error(
       `Expected manifest_version === 3, got ${manifest.manifest_version}`,
     );
+  }
+
+  assertNoMsgPlaceholdersInSecurityFields(manifest);
+  const referencedMsgKeys = collectManifestMessageKeys(manifest);
+  if (referencedMsgKeys.size > 0) {
+    if (manifest.default_locale !== EXTENSION_DEFAULT_LOCALE) {
+      throw new Error(
+        `manifest.default_locale must be ${JSON.stringify(EXTENSION_DEFAULT_LOCALE)} when __MSG_ placeholders are used (got ${JSON.stringify(manifest.default_locale)})`,
+      );
+    }
   }
 
   if (!manifest.name || typeof manifest.name !== "string") {
@@ -567,6 +774,9 @@ export async function verifyExtensionDist(
     "background.js",
     "sidepanel.html",
     "offscreen.html",
+    ...EXTENSION_REQUIRED_LOCALES.map(
+      (loc) => `_locales/${loc}/messages.json`,
+    ),
     ...ICON_SIZES.map((s) => `icons/icon-${s}.png`),
   ];
   for (const rel of requiredFiles) {
@@ -631,6 +841,11 @@ export async function verifyExtensionDist(
   //   assets/offscreen-*.js).
   const relPosixFiles = allFiles.map((abs) =>
     path.relative(outDir, abs).split(path.sep).join("/"),
+  );
+  await validateExtensionLocalesBundle(
+    manifest,
+    relPosixFiles,
+    (rel) => fsp.readFile(path.join(outDir, rel), "utf8"),
   );
   if (relPosixFiles.includes("monitor.html")) {
     throw new Error(
@@ -783,6 +998,9 @@ export async function verifyExtensionZip(zipPath, expectedOutDir) {
     "background.js",
     "sidepanel.html",
     "offscreen.html",
+    ...EXTENSION_REQUIRED_LOCALES.map(
+      (loc) => `_locales/${loc}/messages.json`,
+    ),
     ...ICON_SIZES.map((s) => `icons/icon-${s}.png`),
   ];
   for (const rel of requiredFiles) {
@@ -795,6 +1013,12 @@ export async function verifyExtensionZip(zipPath, expectedOutDir) {
       throw new Error(`Empty required artifact in extension ZIP: ${rel}`);
     }
   }
+
+  await validateExtensionLocalesBundle(
+    manifest,
+    [...zipFiles.keys()],
+    (rel) => zipFiles.get(rel).async("string"),
+  );
 
   if (zipFiles.has("monitor.html")) {
     throw new Error(
@@ -923,7 +1147,7 @@ export async function buildExtension({
   // 3. Generate MV3 extension PNG icons (16/32/48/128) from brand original
   await generateExtensionIcons(resolvedOutDir);
 
-  // 4. Copy Mediabunny MPL-2.0 license notice into extension bundle
+  // 4. Copy Mediabunny MPL-2.0 license notice and MV3 _locales catalogs into extension bundle
   if (fs.existsSync(mediabunnyLicensePath)) {
     const destLicenseDir = path.join(resolvedOutDir, "licenses");
     await fsp.mkdir(destLicenseDir, { recursive: true });
@@ -932,6 +1156,7 @@ export async function buildExtension({
       path.join(destLicenseDir, "mediabunny-MPL-2.0.txt"),
     );
   }
+  await copyExtensionLocales(resolvedOutDir);
 
   // 5. Emit manifest.json and bilingual offline install/upgrade guide
   const manifest = await createExtensionManifest({ devLoopback });

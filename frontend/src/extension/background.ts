@@ -1,4 +1,8 @@
 import {
+  resolveEffectiveExtensionLocale,
+  type EffectiveExtensionLocale,
+} from "./i18n";
+import {
   OFFSCREEN_IDLE_CLOSE_MS,
   OFFSCREEN_PORT_NAME,
   SIDEPANEL_PORT_NAME,
@@ -251,6 +255,21 @@ export function createBackgroundController(
     });
   };
 
+  const readBrowserUiLanguage = (): string | undefined => {
+    try {
+      const lang = chromeApi.i18n?.getUILanguage?.();
+      return typeof lang === "string" && lang.trim() ? lang.trim() : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  let effectiveLocale: EffectiveExtensionLocale = resolveEffectiveExtensionLocale(
+    "auto",
+    readBrowserUiLanguage(),
+  );
+  const getEffectiveLocale = (): EffectiveExtensionLocale => effectiveLocale;
+
   const badgeController = createActionBadgeController({
     chromeApi,
     nowFn,
@@ -260,6 +279,7 @@ export function createBackgroundController(
     hasOpenSidePanel: () => sidePanelPorts.size > 0,
     getOrderedTasks,
     countActiveTasks,
+    getEffectiveLocale,
   });
 
   // ==========================================================================
@@ -346,6 +366,7 @@ export function createBackgroundController(
     broadcastTasksUpdated,
     onTaskHistoryChange,
     updateBadge: badgeController.updateBadge,
+    getEffectiveLocale,
     scheduleOffscreenIdleCloseIfIdle:
       downloadCoordinator.scheduleOffscreenIdleCloseIfIdle,
     resolveExtraAllowedMediaOrigins: dnrManager.resolveExtraAllowedMediaOrigins,
@@ -425,7 +446,17 @@ export function createBackgroundController(
 
       case "UPDATE_SETTINGS": {
         const settings = await storage.updateSettings(req.patch);
+        const nextLocale = resolveEffectiveExtensionLocale(
+          settings.locale,
+          readBrowserUiLanguage(),
+        );
+        const localeChanged = nextLocale !== effectiveLocale;
+        effectiveLocale = nextLocale;
         await dnrManager.syncDynamicDnrRules();
+        if (localeChanged) {
+          await tabSyncFirewall.registerContextMenus().catch(() => {});
+          badgeController.refreshLocale();
+        }
         const snapshot = await getSnapshot();
         broadcastToSidePanels({ type: "STATE_SNAPSHOT", snapshot });
         return okRpc({ settings });
@@ -835,6 +866,11 @@ export function createBackgroundController(
     } catch {
       // Ignore if sidePanel unavailable in unit test stub
     }
+    const settings = await storage.getSettings().catch(() => null);
+    effectiveLocale = resolveEffectiveExtensionLocale(
+      settings?.locale ?? "auto",
+      readBrowserUiLanguage(),
+    );
     await Promise.all([
       dnrManager.syncDynamicDnrRules(undefined, { force: true }).catch(() => []),
       tabSyncFirewall.registerContextMenus().catch(() => {}),

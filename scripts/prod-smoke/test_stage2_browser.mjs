@@ -605,6 +605,78 @@ describe("Chrome auto-discovery, ZIP validation, and --sync-local-extension safe
       /monitor bundle/,
     );
 
+    // _locales & __MSG_*__ fail-closed validation when default_locale or placeholders are present.
+    const validLocaleZip = buildValidExtensionZip(
+      {
+        default_locale: "en",
+        name: "__MSG_extName__",
+        description: "__MSG_extDescription__",
+        action: { default_title: "__MSG_actionDefaultTitle__" },
+      },
+      [
+        {
+          name: "_locales/en/messages.json",
+          data: JSON.stringify({
+            extName: { message: "DokiTool Media Downloader" },
+            extDescription: { message: "Zero-cookie media downloader" },
+            actionDefaultTitle: { message: "Open DokiTool Side Panel" },
+          }),
+        },
+        {
+          name: "_locales/zh_CN/messages.json",
+          data: JSON.stringify({
+            extName: { message: "DokiTool 素材下载助手" },
+            extDescription: { message: "零 Cookie 媒体下载助手" },
+            actionDefaultTitle: { message: "打开 DokiTool 侧边栏" },
+          }),
+        },
+      ],
+    );
+    const validLocaleRes = validateExtensionArchive(validLocaleZip, { target: prodTarget });
+    assert.equal(validLocaleRes.fileCount, 10);
+
+    assert.throws(
+      () =>
+        validateExtensionArchive(
+          buildValidExtensionZip(
+            { default_locale: "en", name: "__MSG_extName__" },
+            [{ name: "_locales/en/evil.js", data: "alert(1)" }],
+          ),
+          { target: prodTarget },
+        ),
+      /forbidden file under _locales\//,
+    );
+    assert.throws(
+      () =>
+        validateExtensionArchive(
+          buildValidExtensionZip(
+            { default_locale: "en", name: "__MSG_extName__" },
+            [{ name: "_locales/en/messages.json", data: JSON.stringify({}) }],
+          ),
+          { target: prodTarget },
+        ),
+      /missing non-empty message for extName/,
+    );
+    assert.throws(
+      () =>
+        validateExtensionArchive(
+          buildValidExtensionZip(
+            {
+              default_locale: "en",
+              externally_connectable: { matches: ["__MSG_extName__"] },
+            },
+            [
+              {
+                name: "_locales/en/messages.json",
+                data: JSON.stringify({ extName: { message: "DokiTool" } }),
+              },
+            ],
+          ),
+          { target: prodTarget },
+        ),
+      /forbidden inside security-sensitive manifest fields|externally_connectable/,
+    );
+
     // NV-10: Rejects case-colliding ZIP entries, trailing dots/spaces, colons, corrupt CRC, zip-slip, truncated CD.
     const caseCollideZip = buildTestZip([
       { name: "manifest.json", data: "{}" },

@@ -326,6 +326,7 @@ function createMockMv3Environment({
   autoCompleteDownloads = false,
   rejectDownloadWith = null,
   spawnOffscreenHook = null,
+  uiLanguage = undefined,
 } = {}) {
   const messageListeners = new Set();
   const connectListeners = new Set();
@@ -589,6 +590,15 @@ function createMockMv3Environment({
         addListener() {},
       },
     },
+    ...(typeof uiLanguage === "string"
+      ? {
+          i18n: {
+            getUILanguage() {
+              return uiLanguage;
+            },
+          },
+        }
+      : {}),
   };
 
   return {
