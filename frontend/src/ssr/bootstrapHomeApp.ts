@@ -10,6 +10,7 @@ export interface BootstrapHomeAppDeps {
     platformId: CorePlatformId,
   ) => Promise<PlatformLandingEntry>
   loadPlatformLandingSection: () => Promise<{ default: Component }>
+  loadExtensionGuide?: () => Promise<{ default: Component }>
   mountApp: (state: HomeInitialState, root: HTMLElement) => unknown
 }
 
@@ -24,6 +25,28 @@ export async function bootstrapHomeApp(
   deps: BootstrapHomeAppDeps,
 ): Promise<BootstrapHomeAppResult> {
   const initialState = (deps.getClientInitialState ?? getClientInitialState)(root)
+
+  if (initialState.routeKind === 'extension' && deps.loadExtensionGuide) {
+    try {
+      const guideMod = await deps.loadExtensionGuide()
+      const hydratedState: HomeInitialState = {
+        ...initialState,
+        extensionGuideComponent: guideMod.default,
+        extensionGuideLoadFailed: false,
+      }
+      deps.mountApp(hydratedState, root)
+      return { mounted: true, degraded: false, state: hydratedState }
+    } catch {
+      const fallbackState: HomeInitialState = {
+        ...initialState,
+        prerendered: false,
+        extensionGuideComponent: null,
+        extensionGuideLoadFailed: true,
+      }
+      deps.mountApp(fallbackState, root)
+      return { mounted: true, degraded: true, state: fallbackState }
+    }
+  }
 
   if (!initialState.platformId) {
     deps.mountApp(initialState, root)

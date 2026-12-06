@@ -16,6 +16,10 @@ export function buildSitemapXml(platformIds) {
       zh: `${SITE_ORIGIN}/`,
       en: `${SITE_ORIGIN}/en/`,
     },
+    {
+      zh: `${SITE_ORIGIN}/extension/`,
+      en: `${SITE_ORIGIN}/en/extension/`,
+    },
     ...platformIds.map((id) => ({
       zh: `${SITE_ORIGIN}/${id}/`,
       en: `${SITE_ORIGIN}/en/${id}/`,
@@ -65,12 +69,12 @@ function main() {
       );
       process.exit(1);
     }
-    console.log(`sitemap.xml check PASSED (${(ids.length + 1) * 2} URLs)`);
+    console.log(`sitemap.xml check PASSED (${(ids.length + 2) * 2} URLs)`);
     return;
   }
 
   fs.writeFileSync(sitemapPath, expected, "utf8");
-  console.log(`Generated ${sitemapPath} (${(ids.length + 1) * 2} URLs)`);
+  console.log(`Generated ${sitemapPath} (${(ids.length + 2) * 2} URLs)`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

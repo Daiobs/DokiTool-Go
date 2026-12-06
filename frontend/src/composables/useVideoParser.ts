@@ -1,6 +1,7 @@
 import { computed, ref, shallowRef, watch, type Ref } from "vue";
 import { detectClientAssistedParseKind } from "../core/platformDomains";
 import { apiConfig } from "../services/apiConfig";
+import { extractShareUrl } from "../utils/urlExtractor";
 import type {
   parseTikTokViaExtension as parseTikTokViaExtensionFn,
   parseYouTubeViaExtension as parseYouTubeViaExtensionFn,
@@ -502,17 +503,7 @@ export function useVideoParser(options: {
 
   async function parseVideo() {
     if (active) return;
-    const extracted = (
-      inputUrl.value
-        .match(
-          /https?:\/\/[^\s<>"'\p{Script=Han}\u2014\u2018-\u201D\u2026\u203B\u3000-\u303F\uFE10-\uFE1F\uFE30-\uFE6F\uFF00-\uFFEF]+/iu,
-        )?.[0]
-        .replace(/[.,;!?]+$/, "") || inputUrl.value
-    ).trim();
-    const hashIdx = extracted.indexOf("#");
-    const url = (hashIdx >= 0 ? extracted.slice(0, hashIdx) : extracted)
-      .replace(/[.,;!?]+$/, "")
-      .trim();
+    const url = extractShareUrl(inputUrl.value);
     try {
       const parsed = new URL(url);
       if (!["http:", "https:"].includes(parsed.protocol) || !parsed.hostname)

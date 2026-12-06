@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { build } from 'vite';
@@ -20,7 +20,28 @@ const landingChunks = {
   'zh-CN': findSingleAsset('platformLandingContent.zh-'),
   en: findSingleAsset('platformLandingContent.en-'),
   section: findSingleAsset('PlatformLandingSection-'),
+  extensionGuide: findSingleAsset('ExtensionGuidePage-'),
 };
+
+let extensionSha256 = '';
+let extensionZipBytes = 0;
+try {
+  const extVerRaw = await readFile(path.join(distDir, 'helper', 'extension-version.json'), 'utf8');
+  const extVer = JSON.parse(extVerRaw);
+  if (typeof extVer?.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(extVer.sha256.trim())) {
+    extensionSha256 = extVer.sha256.trim().toLowerCase();
+  }
+} catch {
+  // Optional if extension build ran separately; runtime fetch fills SHA-256.
+}
+try {
+  const zipStat = await stat(path.join(distDir, 'helper', 'dokitool-chrome-extension.zip'));
+  if (Number.isFinite(zipStat.size) && zipStat.size > 0) {
+    extensionZipBytes = zipStat.size;
+  }
+} catch {
+  // Optional
+}
 
 function escapeHtmlAttr(value) {
   return String(value)
@@ -41,7 +62,7 @@ function serializeJsonLd(obj) {
   return JSON.stringify(obj).replace(/</g, '\\u003c');
 }
 
-function buildRenderedDocument(baseTemplate, { locale, platformId, markup, head }) {
+function buildRenderedDocument(baseTemplate, { locale, routeKind, platformId, markup, head }) {
   // Runs before the stylesheet, touching only <html> (outside Vue's subtree).
   // Byte-identical across every SSG page so ops/examples/snap.caddy's pinned CSP hash matches all routes.
   const themeBootstrap = `<script id="dokitool-theme-bootstrap">(()=>{let t;try{t=localStorage.getItem('theme')}catch{}const d=t==='dark'||(t!=='light'&&!!window.matchMedia?.('(prefers-color-scheme: dark)').matches);document.documentElement.classList.toggle('dark',d);document.documentElement.style.colorScheme=d?'dark':'light'})()</script>`;
@@ -60,12 +81,20 @@ function buildRenderedDocument(baseTemplate, { locale, platformId, markup, head 
     'id="app"',
     'data-prerendered="true"',
     `data-locale="${escapeHtmlAttr(locale)}"`,
+    ...(routeKind === 'extension' ? ['data-route-kind="extension"'] : []),
+    ...(platformId ? [`data-platform-id="${escapeHtmlAttr(platformId)}"`] : []),
+    `data-landing-chunk-zh="${escapeHtmlAttr(landingChunks['zh-CN'])}"`,
+    `data-landing-chunk-en="${escapeHtmlAttr(landingChunks.en)}"`,
+    `data-landing-section-chunk="${escapeHtmlAttr(landingChunks.section)}"`,
+    `data-extension-guide-chunk="${escapeHtmlAttr(landingChunks.extensionGuide)}"`,
     ...(platformId
-      ? [
-          `data-platform-id="${escapeHtmlAttr(platformId)}"`,
-          `data-landing-chunk="${escapeHtmlAttr(landingChunks[locale] || landingChunks['zh-CN'])}"`,
-          `data-landing-section-chunk="${escapeHtmlAttr(landingChunks.section)}"`,
-        ]
+      ? [`data-landing-chunk="${escapeHtmlAttr(landingChunks[locale] || landingChunks['zh-CN'])}"`]
+      : []),
+    ...(routeKind === 'extension' && extensionSha256
+      ? [`data-extension-sha256="${escapeHtmlAttr(extensionSha256)}"`]
+      : []),
+    ...(routeKind === 'extension' && extensionZipBytes > 0
+      ? [`data-extension-zip-bytes="${escapeHtmlAttr(extensionZipBytes)}"`]
       : []),
   ].join(' ');
 
@@ -147,20 +176,29 @@ const { getAllSsgRoutes, renderPage } = await import(
   pathToFileURL(path.join(root, '.ssg/entry-server.mjs')).href,
 );
 const routes = getAllSsgRoutes();
-assert.equal(routes.length, 34, `Expected 34 SSG routes (2 home + 16x2 platforms), got ${routes.length}`);
+assert.equal(routes.length, 36, `Expected 36 SSG routes (2 home + 2 extension + 16x2 platforms), got ${routes.length}`);
 
 let homeBytes = 0;
 for (const route of routes) {
   const { markup, head } = await renderPage({
     locale: route.locale,
+    routeKind: route.kind,
     platformId: route.platformId,
+    ...(route.kind === 'extension'
+      ? { extensionSha256, extensionZipBytes }
+      : {}),
   });
-  assert.ok(markup.includes('data-initial-url'), `Prerendered ${route.path} must expose the editable URL input`);
-  const expectedReadyText = route.locale === 'en' ? 'Preparing' : '正在准备';
-  assert.ok(
-    markup.includes(expectedReadyText),
-    `Prerendered ${route.path} must honestly indicate it is not interactive yet`,
-  );
+  if (route.kind === 'extension') {
+    assert.ok(markup.includes('data-extension-guide-page="true"'), `Prerendered ${route.path} must render ExtensionGuidePage`);
+    assert.ok(markup.includes('data-extension-guide-zip-link'), `Prerendered ${route.path} must expose ZIP download CTA`);
+  } else {
+    assert.ok(markup.includes('data-initial-url'), `Prerendered ${route.path} must expose the editable URL input`);
+    const expectedReadyText = route.locale === 'en' ? 'Preparing' : '正在准备';
+    assert.ok(
+      markup.includes(expectedReadyText),
+      `Prerendered ${route.path} must honestly indicate it is not interactive yet`,
+    );
+  }
   assert.doesNotMatch(
     markup,
     /<!--teleport (?:start|end|anchor)/,
@@ -169,6 +207,7 @@ for (const route of routes) {
 
   const html = buildRenderedDocument(template, {
     locale: route.locale,
+    routeKind: route.kind,
     platformId: route.platformId,
     markup,
     head,

@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import {
+  EXTENSION_RELEASE_ID,
   LATEST_EXTENSION_VERSION,
   isExtensionVersionOutdated,
 } from "../core/extensionRelease";
+import { buildExtensionRoutePath } from "../seo/routes";
 
 const props = withDefaults(
   defineProps<{
@@ -11,22 +13,54 @@ const props = withDefaults(
     extensionConnected?: boolean;
     extensionVersion?: string;
     latestExtensionVersion?: string;
+    latestExtensionSha256?: string;
+    isMobile?: boolean;
   }>(),
   {
     locale: "zh-CN",
     extensionConnected: false,
     extensionVersion: "",
     latestExtensionVersion: "",
+    latestExtensionSha256: "",
+    isMobile: false,
   },
 );
 
 const emit = defineEmits<{
   (e: "close"): void;
+  (
+    e: "navigate-route",
+    payload: {
+      locale: "zh-CN" | "en";
+      platformId: null;
+      routeKind: "extension";
+    },
+  ): void;
 }>();
 
 const CHROME_EXTENSIONS_URL = "chrome://extensions";
 const copied = ref(false);
+const copiedSha = ref(false);
+const copiedDesktopLink = ref(false);
 let copiedTimer: ReturnType<typeof setTimeout> | undefined;
+let copiedShaTimer: ReturnType<typeof setTimeout> | undefined;
+let copiedDesktopTimer: ReturnType<typeof setTimeout> | undefined;
+
+const extensionGuideHref = computed(() =>
+  buildExtensionRoutePath(props.locale === "en" ? "en" : "zh-CN"),
+);
+
+const normalizedSha256 = computed(() =>
+  /^[a-f0-9]{64}$/i.test((props.latestExtensionSha256 || "").trim())
+    ? props.latestExtensionSha256.trim().toLowerCase()
+    : "",
+);
+
+const shortSha256 = computed(() =>
+  normalizedSha256.value
+    ? `${normalizedSha256.value.slice(0, 12)}…${normalizedSha256.value.slice(-8)}`
+    : "",
+);
 
 const effectiveLatestVersion = computed(
   () => (props.latestExtensionVersion || "").trim() || LATEST_EXTENSION_VERSION,
@@ -149,7 +183,7 @@ const copy = computed(() => {
   };
 });
 
-const copyExtensionsUrl = async () => {
+const copyTextValue = async (text: string): Promise<boolean> => {
   let ok = false;
   try {
     if (
@@ -157,7 +191,7 @@ const copyExtensionsUrl = async () => {
       navigator.clipboard &&
       typeof navigator.clipboard.writeText === "function"
     ) {
-      await navigator.clipboard.writeText(CHROME_EXTENSIONS_URL);
+      await navigator.clipboard.writeText(text);
       ok = true;
     }
   } catch {
@@ -166,7 +200,7 @@ const copyExtensionsUrl = async () => {
 
   if (!ok && typeof document !== "undefined") {
     const textarea = document.createElement("textarea");
-    textarea.value = CHROME_EXTENSIONS_URL;
+    textarea.value = text;
     textarea.setAttribute("readonly", "");
     textarea.style.position = "fixed";
     textarea.style.opacity = "0";
@@ -181,8 +215,11 @@ const copyExtensionsUrl = async () => {
       document.body.removeChild(textarea);
     }
   }
+  return ok;
+};
 
-  if (ok) {
+const copyExtensionsUrl = async () => {
+  if (await copyTextValue(CHROME_EXTENSIONS_URL)) {
     copied.value = true;
     if (copiedTimer) clearTimeout(copiedTimer);
     copiedTimer = setTimeout(() => {
@@ -190,6 +227,53 @@ const copyExtensionsUrl = async () => {
       copiedTimer = undefined;
     }, 2000);
   }
+};
+
+const copySha256 = async () => {
+  if (!normalizedSha256.value) return;
+  if (await copyTextValue(normalizedSha256.value)) {
+    copiedSha.value = true;
+    if (copiedShaTimer) clearTimeout(copiedShaTimer);
+    copiedShaTimer = setTimeout(() => {
+      copiedSha.value = false;
+      copiedShaTimer = undefined;
+    }, 2000);
+  }
+};
+
+const copyDesktopGuideLink = async () => {
+  const origin =
+    typeof window !== "undefined" && window.location?.origin
+      ? window.location.origin
+      : "https://snap.dokitool.com";
+  if (await copyTextValue(`${origin}${extensionGuideHref.value}`)) {
+    copiedDesktopLink.value = true;
+    if (copiedDesktopTimer) clearTimeout(copiedDesktopTimer);
+    copiedDesktopTimer = setTimeout(() => {
+      copiedDesktopLink.value = false;
+      copiedDesktopTimer = undefined;
+    }, 2000);
+  }
+};
+
+const onOpenGuidePage = (event: MouseEvent) => {
+  if (
+    event.defaultPrevented ||
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  ) {
+    return;
+  }
+  event.preventDefault();
+  emit("close");
+  emit("navigate-route", {
+    locale: props.locale === "en" ? "en" : "zh-CN",
+    platformId: null,
+    routeKind: "extension",
+  });
 };
 
 const handleKeydown = (e: KeyboardEvent) => {
@@ -205,6 +289,8 @@ onMounted(() => {
 onUnmounted(() => {
   window.removeEventListener("keydown", handleKeydown);
   if (copiedTimer) clearTimeout(copiedTimer);
+  if (copiedShaTimer) clearTimeout(copiedShaTimer);
+  if (copiedDesktopTimer) clearTimeout(copiedDesktopTimer);
 });
 </script>
 
@@ -303,6 +389,36 @@ onUnmounted(() => {
               <span>{{ copy.upToDateNotice }}</span>
             </div>
 
+            <div
+              v-if="isMobile"
+              data-extension-modal-mobile-notice
+              class="mt-3 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs leading-relaxed text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200"
+            >
+              <p>
+                {{
+                  locale === "en"
+                    ? "Desktop Chrome 116+ / Edge is required to install unpacked MV3 extensions. Pure-web platforms (Douyin 4K, Xiaohongshu, Kuaishou) work directly on your phone."
+                    : "Chrome MV3 离线扩展仅支持桌面端 Chrome 116+ / Edge；手机端可直接免扩展使用抖音 4K、小红书、快手等纯网页通道。"
+                }}
+              </p>
+              <button
+                type="button"
+                data-copy-desktop-guide-link
+                @click="copyDesktopGuideLink"
+                class="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 dark:border-amber-500/40 dark:bg-slate-800 dark:text-amber-200"
+              >
+                {{
+                  copiedDesktopLink
+                    ? locale === "en"
+                      ? "Copied link for desktop"
+                      : "已复制电脑端安装页链接"
+                    : locale === "en"
+                      ? "Copy install link for desktop"
+                      : "复制扩展页链接到电脑打开"
+                }}
+              </button>
+            </div>
+
             <div class="mt-4 rounded-xl border border-indigo-200/70 bg-indigo-50/60 p-3.5 dark:border-indigo-500/25 dark:bg-indigo-950/30">
               <a
                 href="/helper/dokitool-chrome-extension.zip"
@@ -329,6 +445,32 @@ onUnmounted(() => {
               <p class="mt-2.5 text-center text-xs leading-relaxed text-slate-600 dark:text-slate-400">
                 {{ copy.ctaHint }}
               </p>
+              <div class="mt-2.5 flex flex-wrap items-center justify-center gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+                <span class="font-mono">ID: {{ EXTENSION_RELEASE_ID.slice(0, 12) }}…</span>
+                <button
+                  v-if="shortSha256"
+                  type="button"
+                  data-modal-copy-sha256
+                  @click="copySha256"
+                  class="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
+                  :title="normalizedSha256"
+                >
+                  <span>SHA-256: {{ shortSha256 }}</span>
+                  <span class="text-indigo-600 dark:text-indigo-400">{{ copiedSha ? (locale === "en" ? "Copied" : "已复制") : (locale === "en" ? "Copy" : "复制") }}</span>
+                </button>
+                <a
+                  :href="extensionGuideHref"
+                  data-extension-modal-guide-link
+                  @click="onOpenGuidePage"
+                  class="font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                >
+                  {{
+                    locale === "en"
+                      ? "Full SHA-256, Permissions & Install Guide →"
+                      : "完整校验、权限公示与防踩坑教程 →"
+                  }}
+                </a>
+              </div>
             </div>
 
             <div class="mt-4">

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import AppIcon from "./AppIcon.vue";
-import { buildRoutePath } from "../seo/routes";
+import { buildExtensionRoutePath, buildRoutePath } from "../seo/routes";
 import type {
   CorePlatformId,
   PlatformLandingEntry,
@@ -11,11 +11,19 @@ import { supportedPlatforms, platformEnName } from "../utils/platforms";
 const props = defineProps<{
   content: PlatformLandingEntry;
   locale: "zh-CN" | "en";
+  isMobile?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: "open-extension"): void;
-  (e: "navigate-route", payload: { locale: "zh-CN" | "en"; platformId: CorePlatformId | null }): void;
+  (
+    e: "navigate-route",
+    payload: {
+      locale: "zh-CN" | "en";
+      platformId: CorePlatformId | null;
+      routeKind?: "home" | "platform" | "extension";
+    },
+  ): void;
 }>();
 
 const openFaqIndex = ref<number | null>(0);
@@ -28,6 +36,7 @@ watch(
 
 const isEn = computed(() => props.locale === "en");
 const homePath = computed(() => buildRoutePath(props.locale, null));
+const extensionGuidePath = computed(() => buildExtensionRoutePath(props.locale));
 
 const platformNameById = computed(() => {
   const map: Record<string, string> = {};
@@ -58,6 +67,7 @@ const deliveryToneClass = computed(() => {
 const onRouteLinkClick = (
   event: MouseEvent,
   platformId: CorePlatformId | null,
+  routeKind: "home" | "platform" | "extension" = platformId ? "platform" : "home",
 ) => {
   if (
     event.defaultPrevented ||
@@ -70,7 +80,7 @@ const onRouteLinkClick = (
     return;
   }
   event.preventDefault();
-  emit("navigate-route", { locale: props.locale, platformId });
+  emit("navigate-route", { locale: props.locale, platformId, routeKind });
 };
 </script>
 
@@ -153,15 +163,36 @@ const onRouteLinkClick = (
           </strong>
           {{ content.honestLimits }}
         </p>
-        <button
+        <div
           v-if="content.deliveryMode !== 'pure-web'"
-          type="button"
-          data-platform-extension-cta
-          @click="emit('open-extension')"
-          class="shrink-0 inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-medium bg-indigo-600 bg-gradient-to-r from-indigo-500 to-purple-500 text-white hover:opacity-95 transition-opacity"
+          class="shrink-0 flex flex-wrap items-center gap-2"
         >
-          {{ isEn ? "Install Chrome MV3 Extension" : "安装 Chrome MV3 官方扩展" }}
-        </button>
+          <button
+            v-if="!isMobile"
+            type="button"
+            data-platform-extension-cta
+            @click="emit('open-extension')"
+            class="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-medium bg-indigo-600 bg-gradient-to-r from-indigo-500 to-purple-500 text-white hover:opacity-95 transition-opacity"
+          >
+            {{ isEn ? "Install Chrome MV3 Extension" : "安装 Chrome MV3 官方扩展" }}
+          </button>
+          <a
+            :href="extensionGuidePath"
+            data-platform-extension-guide-link
+            @click="onRouteLinkClick($event, null, 'extension')"
+            class="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-medium border border-indigo-300 dark:border-indigo-500/40 bg-white dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 hover:border-indigo-500 transition-colors"
+          >
+            {{
+              isMobile
+                ? isEn
+                  ? "Desktop Extension Guide →"
+                  : "查看桌面端扩展教程 →"
+                : isEn
+                  ? "Install & SHA-256 Guide →"
+                  : "安装与安全校验教程 →"
+            }}
+          </a>
+        </div>
       </div>
     </div>
 

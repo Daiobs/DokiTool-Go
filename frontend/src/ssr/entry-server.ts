@@ -3,6 +3,7 @@ import { renderToString } from 'vue/server-renderer'
 import type { AppLocale } from '../types/api'
 import { createHomeApp } from './createHomeApp'
 import {
+  buildExtensionHeadMeta,
   buildHomeHeadMeta,
   buildPlatformHeadMeta,
   getAllSsgRoutes,
@@ -15,10 +16,37 @@ export { getAllSsgRoutes }
 
 export async function renderPage(options: {
   locale?: AppLocale
+  routeKind?: 'home' | 'platform' | 'extension'
   platformId?: CorePlatformId | null
+  extensionSha256?: string | null
+  extensionZipBytes?: number | null
 } = {}): Promise<{ markup: string; head: PageHeadMeta }> {
   const locale: AppLocale = options.locale === 'en' ? 'en' : 'zh-CN'
   const platformId = options.platformId ?? null
+  const routeKind = options.routeKind ?? (platformId ? 'platform' : 'home')
+
+  if (routeKind === 'extension') {
+    const guideMod = await import('../components/ExtensionGuidePage.vue')
+    const markup = await renderToString(
+      createHomeApp({
+        prerendered: true,
+        locale,
+        isDark: false,
+        inputUrl: '',
+        routeKind: 'extension',
+        platformId: null,
+        platformLanding: null,
+        platformLandingComponent: null,
+        extensionGuideComponent: guideMod.default,
+        extensionSha256: options.extensionSha256 ?? null,
+        extensionZipBytes: options.extensionZipBytes ?? null,
+      }),
+    )
+    return {
+      markup,
+      head: buildExtensionHeadMeta(locale),
+    }
+  }
 
   if (platformId) {
     const [platformLanding, sectionMod] = await Promise.all([

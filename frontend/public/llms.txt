@@ -6,6 +6,7 @@
 
 - **Chinese Home (`zh-CN`)**: https://snap.dokitool.com/
 - **English Home (`en`)**: https://snap.dokitool.com/en/
+- **Chrome MV3 Extension Install, SHA-256 & Permission Audit**: https://snap.dokitool.com/extension/ (`zh-CN`) | https://snap.dokitool.com/en/extension/ (`en`) — verifiable ZIP SHA-256 checksum, pinned official Extension ID (`ihamkldlkdibleacagiejklpfofapkpo`), 7 minimal declared permissions vs zero cookies / zero `content_scripts`, and desktop install & 2-step overwrite upgrade instructions.
 - **Domestic Flagship — Douyin 4K Pure Web Out-of-the-Box**: https://snap.dokitool.com/douyin/ (`zh-CN`) | https://snap.dokitool.com/en/douyin/ (`en`) — watermark-free 4K original videos, HD photo albums, Live Photos, and audio directly in the browser with zero extension installation and zero cookies.
 - **Global Flagship — YouTube 4K60 Lossless Muxing & Bilingual Subtitles**: https://snap.dokitool.com/youtube/ (`zh-CN`) | https://snap.dokitool.com/en/youtube/ (`en`) — official zero-cookie Chrome side panel extension (no userscript) with two-stage OPFS + Mediabunny lossless MP4/WebM muxing and pure-client VTT/SRT single & bilingual subtitle export.
 

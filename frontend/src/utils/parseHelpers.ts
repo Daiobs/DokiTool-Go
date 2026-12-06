@@ -1,4 +1,5 @@
 import { supportedPlatforms } from "./platforms";
+import { isMobileBrowser as detectMobileBrowser } from "../ssr/initialState";
 import { withTbvideoItems } from "../services/tbvideo";
 import {
   PLATFORM_DOMAIN_SPEC_IDS,
@@ -65,13 +66,7 @@ export function detectUrlPlatform(rawUrl: string): string | null {
 }
 
 export function isMobileBrowser(): boolean {
-  if (typeof navigator === "undefined") return false;
-  if ((navigator as any).userAgentData?.mobile === true) return true;
-  const ua = navigator.userAgent || "";
-  return (
-    /Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(ua) ||
-    (/Macintosh/i.test(ua) && Number(navigator.maxTouchPoints) > 1)
-  );
+  return detectMobileBrowser();
 }
 
 function isGooglevideoUrl(rawUrl: string): boolean {

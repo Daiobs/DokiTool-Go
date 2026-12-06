@@ -80,7 +80,7 @@ test('structured data declares the application without invented reviews or searc
   assert.ok(!app.description.includes('Dailymotion'));
 });
 
-test('crawler files expose all 34 multilingual canonical routes with hreflang and keep APIs/monitor out of the crawl plan', async () => {
+test('crawler files expose all 36 multilingual canonical routes with hreflang and keep APIs/monitor out of the crawl plan', async () => {
   const robots = await readFile(new URL('../public/robots.txt', import.meta.url), 'utf8');
   assert.match(robots, /^User-agent: \*$/m);
   assert.match(robots, /^Allow: \/$/m);
@@ -93,9 +93,11 @@ test('crawler files expose all 34 multilingual canonical routes with hreflang an
   const expectedSitemap = buildSitemapXml(corePlatforms.map(p => p.id));
   assert.equal(sitemap, expectedSitemap, 'sitemap.xml must stay byte-identical to backend/config/platforms.json SSOT');
   const locs = [...sitemap.matchAll(/<loc>(.*?)<\/loc>/g)].map(match => match[1]);
-  assert.equal(locs.length, (corePlatforms.length + 1) * 2);
+  assert.equal(locs.length, (corePlatforms.length + 2) * 2);
   assert.ok(locs.includes(homepage));
   assert.ok(locs.includes('https://snap.dokitool.com/en/'));
+  assert.ok(locs.includes('https://snap.dokitool.com/extension/'));
+  assert.ok(locs.includes('https://snap.dokitool.com/en/extension/'));
   for (const p of corePlatforms) {
     assert.ok(locs.includes(`https://snap.dokitool.com/${p.id}/`), `missing ZH sitemap URL for ${p.id}`);
     assert.ok(locs.includes(`https://snap.dokitool.com/en/${p.id}/`), `missing EN sitemap URL for ${p.id}`);

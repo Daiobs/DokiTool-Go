@@ -142,6 +142,26 @@ const syncCachedGalleryImageDimensions = () => {
 
 const activeImageIndex = ref(0);
 const imageModalOpen = ref(false);
+let modalTouchStartX = 0;
+let modalTouchStartY = 0;
+
+const onModalTouchStart = (event) => {
+  const touch = event?.touches?.[0];
+  if (!touch) return;
+  modalTouchStartX = touch.clientX;
+  modalTouchStartY = touch.clientY;
+};
+
+const onModalTouchEnd = (event) => {
+  if (props.imageItems.length <= 1) return;
+  const touch = event?.changedTouches?.[0];
+  if (!touch) return;
+  const dx = touch.clientX - modalTouchStartX;
+  const dy = touch.clientY - modalTouchStartY;
+  if (Math.abs(dx) < 42 || Math.abs(dx) < Math.abs(dy) * 1.2) return;
+  if (dx < 0) nextImage();
+  else prevImage();
+};
 
 const setModalOpen = (next) => {
   if (imageModalOpen.value !== next) {
@@ -230,39 +250,58 @@ onUnmounted(() => {
         'rs-gallery--4': imageItems.length > 6,
       }"
     >
-      <button
+      <div
         v-for="({ item, url, safeUrl, declaredDims, singleStyle }, idx) in galleryItems"
         :key="item.id"
-        @click="openImageModal(idx)"
         class="rs-gallery-item"
         :style="singleStyle"
         :data-gallery-single="imageItems.length === 1 ? 'true' : undefined"
-        :aria-label="`${t(locale, 'preview')} ${idx + 1}`"
       >
-        <img
-          v-if="safeUrl"
-          :src="safeUrl"
-          :data-gallery-item-id="item.id"
-          :width="declaredDims?.width || undefined"
-          :height="declaredDims?.height || undefined"
-          class="rs-gallery-img"
-          :alt="`${t(locale, 'imagesTitle')} ${idx + 1}`"
-          referrerpolicy="no-referrer"
-          loading="lazy"
-          decoding="async"
-          @load="onGalleryImageLoad($event, item.id)"
-          @error="emit('mark-image-broken', url)"
-        />
-        <div class="rs-gallery-mask">
-          <AppIcon class="fas fa-search-plus"></AppIcon>
-        </div>
-      </button>
+        <button
+          type="button"
+          @click="openImageModal(idx)"
+          class="rs-gallery-preview-btn"
+          :aria-label="`${t(locale, 'preview')} ${idx + 1}`"
+        >
+          <img
+            v-if="safeUrl"
+            :src="safeUrl"
+            :data-gallery-item-id="item.id"
+            :width="declaredDims?.width || undefined"
+            :height="declaredDims?.height || undefined"
+            class="rs-gallery-img"
+            :alt="`${t(locale, 'imagesTitle')} ${idx + 1}`"
+            referrerpolicy="no-referrer"
+            loading="lazy"
+            decoding="async"
+            @load="onGalleryImageLoad($event, item.id)"
+            @error="emit('mark-image-broken', url)"
+          />
+          <div class="rs-gallery-mask">
+            <AppIcon class="fas fa-search-plus"></AppIcon>
+          </div>
+        </button>
+        <button
+          type="button"
+          data-gallery-item-download
+          class="rs-gallery-save-btn"
+          :aria-label="`${t(locale, 'downloadSingleImage')} ${idx + 1}`"
+          @click.stop="emit('download-image', item)"
+        >
+          <AppIcon class="fas fa-download"></AppIcon>
+          <span>{{ t(locale, "downloadSingleImage") }}</span>
+        </button>
+      </div>
     </div>
 
     <div class="rs-card-actions">
       <button @click="emit('download-images')" class="rs-btn rs-btn--primary">
         <AppIcon class="fas fa-download"></AppIcon>
-        <span>{{ t(locale, "allImages") }} ({{ imageItems.length }})</span>
+        <span>{{
+          imageItems.length > 1
+            ? `${t(locale, "allImagesZip")} (${imageItems.length})`
+            : `${t(locale, "allImages")} (${imageItems.length})`
+        }}</span>
       </button>
     </div>
     <p
@@ -290,6 +329,8 @@ onUnmounted(() => {
         v-if="imageModalOpen && imageItems[activeImageIndex]"
         class="rs-modal"
         @click.self="closeImageModal"
+        @touchstart.passive="onModalTouchStart"
+        @touchend.passive="onModalTouchEnd"
         role="dialog"
         aria-modal="true"
         :aria-label="t(locale, 'preview')"
@@ -468,9 +509,47 @@ onUnmounted(() => {
   transform: translateY(-2px);
   box-shadow: var(--sh-xl);
 }
-.rs-gallery-item:focus-visible {
+.rs-gallery-item:focus-within {
   outline: 2px solid var(--c-accent);
   outline-offset: 2px;
+}
+.rs-gallery-preview-btn {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: none;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.rs-gallery-save-btn {
+  position: absolute;
+  right: 0.4rem;
+  bottom: 0.4rem;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.3rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(15, 23, 42, 0.78);
+  color: #ffffff;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--t-fast), background var(--t-fast);
+}
+.rs-gallery-item:hover .rs-gallery-save-btn,
+.rs-gallery-save-btn:focus-visible {
+  opacity: 1;
+}
+@media (hover: none), (max-width: 768px) {
+  .rs-gallery-save-btn {
+    opacity: 0.94;
+  }
 }
 .rs-gallery-img {
   width: 100%;
@@ -646,7 +725,7 @@ onUnmounted(() => {
   .rs-modal {
     flex-direction: column;
     gap: 1rem;
-    padding: 4rem 3.25rem 3.25rem;
+    padding: max(3.5rem, calc(env(safe-area-inset-top, 0px) + 2.75rem)) 0.75rem max(2.25rem, calc(env(safe-area-inset-bottom, 0px) + 1.5rem));
     box-sizing: border-box;
   }
   .rs-modal-body {

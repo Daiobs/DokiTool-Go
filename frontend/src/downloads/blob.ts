@@ -3,8 +3,10 @@ import { mediaCredentials, mediaUrl, networkWait, throwIfAborted } from "./file"
 import { attachmentFormat } from "../../public/downloads/media-format.js";
 import { openSource } from "./native";
 import { resolveDecodedLength } from "../../public/downloads/decoded-length.js";
+import { isMobileBrowser } from "../ssr/initialState";
 
 const IDLE_TIMEOUT_MS = 30000;
+const MOBILE_BLOB_MAX_BYTES = 150 * 1024 * 1024;
 let queue: Promise<void> = Promise.resolve();
 
 /** One page-side Blob at a time; a cancelled waiter must never retain the queue. */
@@ -61,6 +63,10 @@ export async function downloadBlob(request: DownloadRequest, signal: AbortSignal
         throwIfAborted(signal);
         if (response.status !== 200 || response.type === "opaque" || response.headers.has("content-range") || !response.body) throw new Error(`资源不是完整文件响应（HTTP ${response.status}）`);
         const { total, totalIsExact } = resolveDecodedLength(response, request.sourceSizes?.[url]);
+        const isMobile = isMobileBrowser();
+        if (isMobile && total > MOBILE_BLOB_MAX_BYTES) {
+          throw new RangeError("文件体积超过移动端内存安全上限（150 MB），请点击「打开源链接」由系统浏览器直接保存");
+        }
         const { filename, mime: type } = attachmentFormat(request.filename, response.headers.get("content-type"), request.formatMime);
         reader = response.body.getReader();
         let loaded = 0, sampleBytes = 0, sampleTime = Date.now();
@@ -85,6 +91,9 @@ export async function downloadBlob(request: DownloadRequest, signal: AbortSignal
           }
           loaded += value.byteLength;
           lastReceivedAt = Date.now();
+          if (isMobile && loaded > MOBILE_BLOB_MAX_BYTES) {
+            throw new RangeError("文件体积超过移动端内存安全上限（150 MB），请点击「打开源链接」由系统浏览器直接保存");
+          }
           if (total && loaded > total) throw new Error("下载内容超过声明大小，文件不完整或响应异常");
           // Fetch owns a distinct byte chunk; avoid an extra whole-file copy before Blob construction.
           chunks.push(value as BlobPart);

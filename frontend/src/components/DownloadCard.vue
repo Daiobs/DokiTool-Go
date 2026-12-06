@@ -425,10 +425,10 @@ onBeforeUnmount(stopCollapseTimer)
             </div>
             <div v-if="item.status === 'manual'" class="text-xs text-slate-500 mt-2">
               <template v-if="isEn">
-                {{ isImageManualTask(item) ? 'Click "Open source link", then right-click in the new tab and choose "Save image as…" (or long-press on mobile).' : 'Click "Open source link", then right-click in the new tab and choose "Save video as…" (or long-press on mobile).' }}
+                {{ isImageManualTask(item) ? 'Click "Open source link", then right-click in the new tab and choose "Save image as…" (or long-press on mobile).' : 'Click "Open source link", then right-click in the new tab and choose "Save video as…" (on mobile, use your browser menu; on iOS Safari save via the Files app to Photos).' }}
               </template>
               <template v-else>
-                {{ isImageManualTask(item) ? '请点击「打开源链接」，在新标签页右键选择「图片另存为」（手机端长按保存图片）。' : '请点击「打开源链接」，在新标签页右键选择「视频另存为」（手机端长按保存）。' }}
+                {{ isImageManualTask(item) ? '请点击「打开源链接」，在新标签页右键选择「图片另存为」（手机端长按保存图片）。' : '请点击「打开源链接」，在新标签页右键选择「视频另存为」（手机端使用浏览器菜单下载；iOS Safari 请在「文件」App 中存入相册）。' }}
               </template>
             </div>
             <div v-if="isDebug() && item.timing" class="mt-2 text-xs">

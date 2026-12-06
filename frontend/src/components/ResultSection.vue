@@ -7,6 +7,7 @@ import ResultGalleryCard from "./result/ResultGalleryCard.vue";
 import ResultLivePhotoCard from "./result/ResultLivePhotoCard.vue";
 import ResultDetailsSidebar from "./result/ResultDetailsSidebar.vue";
 import CapabilityUpgradeNotice from "./result/CapabilityUpgradeNotice.vue";
+import { isMobileBrowser } from "../ssr/initialState";
 import {
   LATEST_EXTENSION_VERSION,
   OFFSCREEN_KIND_BRIDGE_MATRIX,
@@ -183,7 +184,10 @@ const isClientMounted = ref(false);
 const ytHelperModalDismissed = ref(false);
 const imageModalOpen = ref(false);
 const ytHelperModalOpen = computed(
-  () => isYouTubeHelperInstallRequired.value && !ytHelperModalDismissed.value,
+  () =>
+    !isMobileBrowser() &&
+    isYouTubeHelperInstallRequired.value &&
+    !ytHelperModalDismissed.value,
 );
 
 const fallbackRuntime = props.extensionState ? null : useExtensionRuntime();
@@ -2163,6 +2167,13 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
   .rs-header {
     border-radius: var(--r-md);
     padding: 0.5rem 0.75rem;
+  }
+  .rs-copy-toast {
+    top: max(4.75rem, calc(env(safe-area-inset-top, 0px) + 4.25rem));
+    bottom: auto;
+    left: 1rem;
+    right: 1rem;
+    min-width: 0;
   }
 }
 

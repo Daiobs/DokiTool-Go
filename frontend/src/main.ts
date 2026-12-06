@@ -10,5 +10,6 @@ if (!root) throw new Error('Missing application root')
 void bootstrapHomeApp(root, {
   loadPlatformLanding,
   loadPlatformLandingSection: () => import('./components/PlatformLandingSection.vue'),
+  loadExtensionGuide: () => import('./components/ExtensionGuidePage.vue'),
   mountApp: (state, target) => createHomeApp(state).mount(target),
 })
