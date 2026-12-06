@@ -962,6 +962,19 @@ def check_docs_fact_and_capability_parity(root: Path) -> Tuple[Dict[str, int], L
     }, violations
 
 
+def _load_release_verifier(root: Path):
+    verifier_path = root / "scripts/verify-release-signature.py"
+    if not verifier_path.is_file():
+        verifier_path = Path(__file__).resolve().with_name("verify-release-signature.py")
+    spec = importlib.util.spec_from_file_location("dokitool_ssot_release_verifier", verifier_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load {verifier_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def check_release_signing_ssot(root: Path) -> Tuple[Dict[str, Any], List[str]]:
     """Verify OpenSSH Ed25519 allowed_signers trust anchor hygiene and release-build.yml signing guards."""
     violations: List[str] = []
@@ -969,49 +982,21 @@ def check_release_signing_ssot(root: Path) -> Tuple[Dict[str, Any], List[str]]:
     signers_path = root / signers_rel
     active_keys = 0
 
-    if not signers_path.is_file():
+    if signers_path.is_symlink():
+        violations.append(f"[release-signing] trust anchor {signers_rel.as_posix()} must not be a symlink")
+    elif not signers_path.is_file():
         violations.append(f"[release-signing] missing trust anchor file {signers_rel.as_posix()}")
     else:
-        raw_text = _read_text(signers_path)
-        if raw_text is None:
-            violations.append(f"[release-signing] unable to read {signers_rel.as_posix()}")
-        else:
-            if re.search(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----", raw_text):
-                violations.append(f"[release-signing] private key material detected in {signers_rel.as_posix()}")
-            for lineno, raw_line in enumerate(raw_text.splitlines(), start=1):
-                line = raw_line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                tokens = line.split()
-                if len(tokens) < 4:
-                    violations.append(f"[release-signing] {signers_rel.as_posix()}:{lineno}: malformed allowed_signers line")
-                    continue
-                key_idx = None
-                for idx in range(1, len(tokens)):
-                    if tokens[idx].startswith(("ssh-", "sk-ssh-", "ecdsa-")):
-                        key_idx = idx
-                        break
-                if key_idx is None or key_idx + 1 >= len(tokens):
-                    violations.append(f"[release-signing] {signers_rel.as_posix()}:{lineno}: missing SSH public key")
-                    continue
-                if tokens[key_idx] != "ssh-ed25519":
-                    violations.append(
-                        f"[release-signing] {signers_rel.as_posix()}:{lineno}: only ssh-ed25519 keys are allowed (got {tokens[key_idx]!r})"
-                    )
-                    continue
-                options_str = " ".join(tokens[1:key_idx])
-                ns_match = re.search(r'(?:^|[,\s])namespaces="([^"]+)"', options_str)
-                if not ns_match or "dokitool-release" not in [x.strip() for x in ns_match.group(1).split(",") if x.strip()]:
-                    violations.append(
-                        f"[release-signing] {signers_rel.as_posix()}:{lineno}: entry must pin namespaces=\"dokitool-release\""
-                    )
-                    continue
-                if not re.fullmatch(r"[A-Za-z0-9+/=]{40,256}", tokens[key_idx + 1]):
-                    violations.append(
-                        f"[release-signing] {signers_rel.as_posix()}:{lineno}: malformed ssh-ed25519 key body"
-                    )
-                    continue
-                active_keys += 1
+        try:
+            verifier = _load_release_verifier(root)
+            parsed_entries = verifier.parse_allowed_signers(
+                signers_path,
+                expected_namespace="dokitool-release",
+                strict_file_trust=False,
+            )
+            active_keys = len(parsed_entries)
+        except Exception as exc:  # noqa: BLE001 — fail closed on VerificationError, OSError, UnicodeError
+            violations.append(f"[release-signing] {exc}")
 
     wf_rel = Path(".github/workflows/release-build.yml")
     wf_text = _read_text(root / wf_rel)

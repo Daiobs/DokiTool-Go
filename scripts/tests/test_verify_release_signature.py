@@ -9,8 +9,10 @@ unsafe allowed_signers file trust.
 """
 from __future__ import annotations
 
+from contextlib import redirect_stdout
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -347,6 +349,40 @@ class VerifyReleaseSignatureTests(unittest.TestCase):
             no_ns.write_text(f"release@dokitool.com {pub1}\n", encoding="utf-8")
             with self.assertRaises(VERIFIER.VerificationError):
                 VERIFIER.parse_allowed_signers(no_ns)
+
+            # Invalid principal patterns (OpenSSH pattern-list wildcards, negation, comma lists, overlong) rejected
+            for bad_principal in (
+                "*",
+                "*@dokitool.com",
+                "release@dokitool.com,other@dokitool.com",
+                "!release@dokitool.com",
+                "release?@dokitool.com",
+                "release@dokitool.com;id",
+                "a" * 129,
+            ):
+                bad_p_file = tmp / "bad_principal_signers"
+                bad_p_file.write_text(
+                    f'release@dokitool.com namespaces="dokitool-release" {pub2}\n'
+                    f'{bad_principal} namespaces="dokitool-release" {pub1}\n',
+                    encoding="utf-8",
+                )
+                with self.assertRaises(VERIFIER.VerificationError, msg=f"must reject principal {bad_principal!r}"):
+                    VERIFIER.parse_allowed_signers(bad_p_file)
+
+            # Non-UTF-8 binary allowed_signers returns clean CLI JSON error (no unhandled traceback)
+            bad_utf8 = tmp / "bad_utf8_signers"
+            bad_utf8.write_bytes(b"\xff\xfe\x00\x80")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = VERIFIER.main([
+                    "--mode", "openssh",
+                    "--manifest", str(manifest_path),
+                    "--allowed-signers", str(bad_utf8),
+                    "--json",
+                ])
+            self.assertNotEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertFalse(payload["passed"])
 
 
 if __name__ == "__main__":

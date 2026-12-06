@@ -1124,6 +1124,54 @@ exec /bin/ln "$@"
             )
             self.assertIn("Verifying installed release-manifest.json.sig offline", rb_rotated_ok.stdout)
 
+            # 6. OpenSSH wildcard / multi-principal bypass regression:
+            #    Switch active release back to OLD_SHA first so rollback.sh --release v0.1.0 actually executes signature checks.
+            rb_reset = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rb_reset.returncode, 0, msg=f"reset to OLD_SHA failed: {rb_reset.stderr}")
+            #    Line 1 has valid principal with pub2 (does NOT match key1 sig),
+            #    Line 2 has wildcard/comma principal with pub1 (WOULD match key1 sig in ssh-keygen).
+            #    Both deploy.sh and rollback.sh MUST fail closed on invalid principal before invoking ssh-keygen!
+            for bad_principal in ("*", "*@dokitool.com", "release@dokitool.com,other@dokitool.com"):
+                allowed_signers.write_text(
+                    f'release@dokitool.com namespaces="dokitool-release" {pub2}\n'
+                    f'{bad_principal} namespaces="dokitool-release" {pub1}\n',
+                    encoding="utf-8",
+                )
+                allowed_signers.chmod(0o644)
+                dep_bypass = subprocess.run(
+                    ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                    env=sb["env"],  # type: ignore[arg-type]
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(
+                    dep_bypass.returncode,
+                    0,
+                    f"deploy.sh must fail closed on wildcard/multi principal {bad_principal!r}",
+                )
+                self.assertIn("invalid principal", dep_bypass.stderr)
+
+                rb_bypass = subprocess.run(
+                    ["bash", str(ROLLBACK_SCRIPT), "--release", "v0.1.0"],
+                    env=sb["env"],  # type: ignore[arg-type]
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(
+                    rb_bypass.returncode,
+                    0,
+                    f"rollback.sh must fail closed on wildcard/multi principal {bad_principal!r}",
+                )
+                self.assertIn("invalid principal", rb_bypass.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
