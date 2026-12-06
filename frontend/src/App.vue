@@ -30,13 +30,17 @@ import { refreshPlatformCatalog } from "./utils/platforms";
 import {
   homeInitialStateKey,
   isInAppBrowser,
+  isMobileBrowser,
   readBrowserPreferences,
   readStoredLocalePreference,
   persistPreference,
 } from "./ssr/initialState";
 import {
   applyClientHeadMeta,
+  buildExtensionHeadMeta,
+  buildExtensionRoutePath,
   buildHomeHeadMeta,
+  buildPlatformFallbackHeadMeta,
   buildPlatformHeadMeta,
   buildRoutePath,
   isCorePlatformId,
@@ -53,13 +57,19 @@ const initialState = inject(homeInitialStateKey, {
   locale: "zh-CN",
   isDark: false,
   inputUrl: "",
+  routeKind: "home",
   platformId: null,
   platformLanding: null,
   platformLandingComponent: null,
   platformLandingLoadFailed: false,
+  extensionGuideComponent: null,
+  extensionGuideLoadFailed: false,
+  extensionSha256: null,
+  extensionZipBytes: null,
 });
 const isReady = ref(!initialState.prerendered);
 const showInAppBanner = ref(false);
+const isMobile = ref(false);
 
 // Decorative ambient background canvas: defer out of the initial JS bundle and SSR HTML.
 const ParticlesCanvas = defineAsyncComponent(
@@ -189,6 +199,9 @@ const DownloadCard = defineAsyncComponent({
 const AsyncPlatformLandingSection = defineAsyncComponent(
   () => import("./components/PlatformLandingSection.vue"),
 );
+const AsyncExtensionGuidePage = defineAsyncComponent(
+  () => import("./components/ExtensionGuidePage.vue"),
+);
 const preloadedPlatformLandingComponent = shallowRef(
   initialState.platformLandingComponent
     ? markRaw(initialState.platformLandingComponent)
@@ -197,23 +210,85 @@ const preloadedPlatformLandingComponent = shallowRef(
 const activePlatformLandingComponent = computed(
   () => preloadedPlatformLandingComponent.value || AsyncPlatformLandingSection,
 );
+const preloadedExtensionGuideComponent = shallowRef(
+  initialState.extensionGuideComponent
+    ? markRaw(initialState.extensionGuideComponent)
+    : null,
+);
+const activeExtensionGuideComponent = computed(
+  () => preloadedExtensionGuideComponent.value || AsyncExtensionGuidePage,
+);
 const activePlatformId = ref(
   isCorePlatformId(initialState.platformId) ? initialState.platformId : null,
+);
+const activeRouteKind = ref(
+  initialState.routeKind === "extension"
+    ? "extension"
+    : activePlatformId.value
+      ? "platform"
+      : "home",
 );
 const platformLanding = shallowRef(initialState.platformLanding ?? null);
 const platformLandingLoadFailed = ref(
   Boolean(initialState.platformLandingLoadFailed),
 );
+const extensionGuideLoadFailed = ref(
+  Boolean(initialState.extensionGuideLoadFailed),
+);
 const platformLandingRetrying = ref(false);
 let platformLandingRetryCount = 0;
+let platformLandingSectionBareFailed = Boolean(
+  initialState.platformLandingLoadFailed,
+);
+let extensionGuideBareFailed = Boolean(initialState.extensionGuideLoadFailed);
 let routeNavSeq = 0;
 
-const importPlatformLandingSection = (retryAttempt = 0) => {
-  const sectionChunk = initialState.platformLandingSectionChunk;
-  if (retryAttempt > 0 && isSafeLocalAssetChunkUrl(sectionChunk)) {
-    return import(/* @vite-ignore */ `${sectionChunk}?retry=${retryAttempt}`);
+const getFallbackCatalogChunk = (targetLocale) => {
+  const perLocale = initialState.platformLandingChunks?.[targetLocale];
+  if (isSafeLocalAssetChunkUrl(perLocale)) return perLocale;
+  if (
+    targetLocale === initialState.locale &&
+    isSafeLocalAssetChunkUrl(initialState.platformLandingChunk)
+  ) {
+    return initialState.platformLandingChunk;
   }
-  return import("./components/PlatformLandingSection.vue");
+  return null;
+};
+
+const importPlatformLandingSection = async (retryAttempt = 0) => {
+  const sectionChunk = initialState.platformLandingSectionChunk;
+  const shouldBypass =
+    (retryAttempt > 0 || platformLandingSectionBareFailed) &&
+    isSafeLocalAssetChunkUrl(sectionChunk);
+  if (shouldBypass) {
+    const attempt =
+      retryAttempt > 0 ? retryAttempt : ++platformLandingRetryCount;
+    return import(/* @vite-ignore */ `${sectionChunk}?retry=${attempt}`);
+  }
+  try {
+    return await import("./components/PlatformLandingSection.vue");
+  } catch (error) {
+    platformLandingSectionBareFailed = true;
+    throw error;
+  }
+};
+
+const importExtensionGuidePage = async (retryAttempt = 0) => {
+  const guideChunk = initialState.extensionGuideChunk;
+  const shouldBypass =
+    (retryAttempt > 0 || extensionGuideBareFailed) &&
+    isSafeLocalAssetChunkUrl(guideChunk);
+  if (shouldBypass) {
+    const attempt =
+      retryAttempt > 0 ? retryAttempt : ++platformLandingRetryCount;
+    return import(/* @vite-ignore */ `${guideChunk}?retry=${attempt}`);
+  }
+  try {
+    return await import("./components/ExtensionGuidePage.vue");
+  } catch (error) {
+    extensionGuideBareFailed = true;
+    throw error;
+  }
 };
 
 const videoStore = useVideoStore();
@@ -428,16 +503,24 @@ watch(
   { flush: "sync" },
 );
 
+const handleCopyFeedback = (ok) => {
+  if (ok) {
+    showToast(locale.value === "en" ? "Copied to clipboard" : "已复制到剪贴板");
+  } else {
+    showToast(locale.value === "en" ? "Copy failed" : "复制失败", "error");
+  }
+};
+
 const copyUrl = async (url) => {
   if (!url) {
-    showToast(locale.value === "en" ? "Copy failed" : "复制失败", "error");
+    handleCopyFeedback(false);
     return;
   }
   try {
     await navigator.clipboard.writeText(String(url));
-    showToast(locale.value === "en" ? "Copied to clipboard" : "已复制到剪贴板");
+    handleCopyFeedback(true);
   } catch (e) {
-    showToast(locale.value === "en" ? "Copy failed" : "复制失败", "error");
+    handleCopyFeedback(false);
   }
 };
 
@@ -463,6 +546,7 @@ const promptSelectQuality = () => {
 
 const resultAnchorRef = ref(null);
 const extRuntime = useExtensionRuntime({
+  initialSha256: initialState.extensionSha256 || "",
   onStateChange: (state) => {
     void import("./downloads/saveFilePicker")
       .then(({ syncWebSaveFilePickerPreference }) =>
@@ -475,15 +559,35 @@ const extRuntime = useExtensionRuntime({
 });
 const extensionState = extRuntime.extensionState;
 const latestExtensionVersion = extRuntime.latestExtensionVersion;
+const latestExtensionSha256 =
+  extRuntime.latestExtensionSha256 ?? ref(initialState.extensionSha256 || "");
+const extensionZipBytes = ref(initialState.extensionZipBytes ?? null);
 const extensionConnected = computed(() => extensionState.value.connected);
 const extensionVersion = computed(() => extensionState.value.version);
 
 const openExtensionModal = () => {
   showExtensionModal.value = true;
-  void extRuntime.probeExtension();
+  if (!isMobile.value) {
+    void extRuntime.probeExtension();
+  }
   void extRuntime.refreshLatestExtensionVersion({
     cooldownMs: MODAL_VERSION_CHECK_COOLDOWN_MS,
   });
+};
+
+const recheckExtensionFromGuide = () => {
+  if (!isMobile.value) {
+    void extRuntime.probeExtension();
+  }
+  void extRuntime.refreshLatestExtensionVersion({ force: true });
+};
+
+const copyCurrentPageUrl = () => {
+  const url =
+    typeof window !== "undefined" && window.location?.href
+      ? window.location.href
+      : "";
+  if (url) void copyUrl(url);
 };
 
 let preloadNoticeShown = false;
@@ -591,23 +695,59 @@ const navigateToRoute = async (
   nextPlatformId,
   options = {},
 ) => {
-  const { historyMode = "push", scrollTop = false } = options;
+  const { historyMode = "push", scrollTop = false, routeKind } = options;
   const safeLocale = normalizeAppLocale(nextLocale);
-  const safePlatformId = isCorePlatformId(nextPlatformId)
-    ? nextPlatformId
-    : null;
+  const safeRouteKind =
+    routeKind === "extension"
+      ? "extension"
+      : isCorePlatformId(nextPlatformId)
+        ? "platform"
+        : "home";
+  const safePlatformId =
+    safeRouteKind === "platform" && isCorePlatformId(nextPlatformId)
+      ? nextPlatformId
+      : null;
   const seq = ++routeNavSeq;
 
   let loadedLanding = null;
   let loadedSection = preloadedPlatformLandingComponent.value;
   let landingFailed = false;
-  if (safePlatformId) {
+  let loadedGuide = preloadedExtensionGuideComponent.value;
+  let guideFailed = false;
+
+  if (safeRouteKind === "extension") {
+    if (!loadedGuide) {
+      try {
+        const guideMod = await importExtensionGuidePage(0);
+        if (seq !== routeNavSeq) return;
+        if (guideMod?.default) {
+          loadedGuide = markRaw(guideMod.default);
+          preloadedExtensionGuideComponent.value = loadedGuide;
+        }
+      } catch {
+        if (seq !== routeNavSeq) return;
+        const isOnline =
+          typeof navigator === "undefined" || navigator.onLine !== false;
+        const hasActiveSession = Boolean(
+          videoStore.resultData || isDownloading.value || inputUrl.value.trim(),
+        );
+        if (isOnline && !hasActiveSession && typeof window !== "undefined") {
+          window.location.assign(buildExtensionRoutePath(safeLocale));
+          return;
+        }
+        guideFailed = true;
+      }
+    }
+  } else if (safePlatformId) {
     try {
+      const fallbackCatalogChunk = getFallbackCatalogChunk(safeLocale);
       const [entry, sectionMod] = await Promise.all([
-        loadPlatformLanding(safeLocale, safePlatformId),
+        loadPlatformLanding(safeLocale, safePlatformId, {
+          fallbackChunkUrl: fallbackCatalogChunk,
+        }),
         loadedSection
           ? Promise.resolve(null)
-          : import("./components/PlatformLandingSection.vue"),
+          : importPlatformLandingSection(0),
       ]);
       if (seq !== routeNavSeq) return;
       loadedLanding = entry;
@@ -634,24 +774,34 @@ const navigateToRoute = async (
     }
   }
 
-  const prevPlatformId = activePlatformId.value;
+  const prevRouteKey = `${activeRouteKind.value}:${activePlatformId.value || ""}`;
+  const nextRouteKey = `${safeRouteKind}:${safePlatformId || ""}`;
   locale.value = safeLocale;
+  activeRouteKind.value = safeRouteKind;
   activePlatformId.value = safePlatformId;
   platformLanding.value = loadedLanding;
   platformLandingLoadFailed.value = landingFailed;
+  extensionGuideLoadFailed.value = guideFailed;
 
-  const targetPath = buildRoutePath(safeLocale, safePlatformId);
+  const targetPath =
+    safeRouteKind === "extension"
+      ? buildExtensionRoutePath(safeLocale)
+      : buildRoutePath(safeLocale, safePlatformId);
   if (
     historyMode !== "none" &&
     typeof window !== "undefined" &&
     window.history
   ) {
     const preserveSearch =
-      safePlatformId === prevPlatformId ? (window.location?.search || "") : "";
+      nextRouteKey === prevRouteKey ? (window.location?.search || "") : "";
     const targetUrl = `${targetPath}${preserveSearch}`;
     const currentUrl = `${window.location?.pathname || "/"}${window.location?.search || ""}`;
     if (currentUrl !== targetUrl) {
-      const state = { locale: safeLocale, platformId: safePlatformId };
+      const state = {
+        locale: safeLocale,
+        platformId: safePlatformId,
+        routeKind: safeRouteKind,
+      };
       if (historyMode === "replace") {
         window.history.replaceState(state, "", targetUrl);
       } else {
@@ -660,11 +810,20 @@ const navigateToRoute = async (
     }
   }
 
-  applyClientHeadMeta(
-    loadedLanding
-      ? buildPlatformHeadMeta(loadedLanding)
-      : buildHomeHeadMeta(safeLocale),
-  );
+  if (safeRouteKind === "extension") {
+    applyClientHeadMeta(buildExtensionHeadMeta(safeLocale));
+    void extRuntime.refreshLatestExtensionVersion({
+      cooldownMs: MODAL_VERSION_CHECK_COOLDOWN_MS,
+    });
+  } else if (safePlatformId) {
+    applyClientHeadMeta(
+      loadedLanding
+        ? buildPlatformHeadMeta(loadedLanding)
+        : buildPlatformFallbackHeadMeta(safeLocale, safePlatformId),
+    );
+  } else {
+    applyClientHeadMeta(buildHomeHeadMeta(safeLocale));
+  }
 
   if (scrollTop && typeof window !== "undefined") {
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -676,28 +835,53 @@ const setLocale = (lang) => {
   persistPreference("lang", safeLocale);
   void navigateToRoute(safeLocale, activePlatformId.value, {
     historyMode: "push",
+    routeKind: activeRouteKind.value,
   });
 };
 
-const handleNavigateRoute = ({ locale: targetLocale, platformId }) => {
+const handleNavigateRoute = ({
+  locale: targetLocale,
+  platformId,
+  routeKind,
+}) => {
   const safeLocale = normalizeAppLocale(targetLocale ?? locale.value);
   persistPreference("lang", safeLocale);
   void navigateToRoute(safeLocale, platformId ?? null, {
     historyMode: "push",
     scrollTop: true,
+    routeKind,
   });
 };
 
 const retryPlatformLanding = async () => {
-  const targetPlatformId = activePlatformId.value;
-  if (!targetPlatformId || platformLandingRetrying.value) return;
+  if (platformLandingRetrying.value) return;
   const targetLocale = normalizeAppLocale(locale.value);
+  if (activeRouteKind.value === "extension") {
+    const seq = ++routeNavSeq;
+    const attempt = ++platformLandingRetryCount;
+    platformLandingRetrying.value = true;
+    try {
+      const guideMod = await importExtensionGuidePage(attempt);
+      if (seq !== routeNavSeq) return;
+      if (guideMod?.default) {
+        preloadedExtensionGuideComponent.value = markRaw(guideMod.default);
+      }
+      extensionGuideLoadFailed.value = false;
+      applyClientHeadMeta(buildExtensionHeadMeta(targetLocale));
+    } catch {
+      if (seq !== routeNavSeq) return;
+      extensionGuideLoadFailed.value = true;
+    } finally {
+      platformLandingRetrying.value = false;
+    }
+    return;
+  }
+
+  const targetPlatformId = activePlatformId.value;
+  if (!targetPlatformId) return;
   const seq = ++routeNavSeq;
   const attempt = ++platformLandingRetryCount;
-  const fallbackCatalogChunk =
-    targetLocale === initialState.locale
-      ? initialState.platformLandingChunk
-      : null;
+  const fallbackCatalogChunk = getFallbackCatalogChunk(targetLocale);
   platformLandingRetrying.value = true;
   try {
     const [entry, sectionMod] = await Promise.all([
@@ -731,7 +915,10 @@ const reloadCurrentPage = () => {
 };
 
 const onNetworkOnline = () => {
-  if (platformLandingLoadFailed.value && activePlatformId.value) {
+  if (
+    (platformLandingLoadFailed.value && activePlatformId.value) ||
+    (extensionGuideLoadFailed.value && activeRouteKind.value === "extension")
+  ) {
     void retryPlatformLanding();
   }
 };
@@ -741,6 +928,7 @@ const onPopState = () => {
   const parsed = parseAppRoute(window.location.pathname);
   void navigateToRoute(parsed.locale, parsed.platformId, {
     historyMode: "none",
+    routeKind: parsed.kind,
   });
 };
 
@@ -749,6 +937,14 @@ const onVisibilityOrFocus = () => {
     typeof document !== "undefined" &&
     document.visibilityState === "hidden"
   ) {
+    return;
+  }
+  if (isMobile.value) {
+    if (activeRouteKind.value === "extension") {
+      void extRuntime.refreshLatestExtensionVersion({
+        cooldownMs: VISIBILITY_VERSION_CHECK_COOLDOWN_MS,
+      });
+    }
     return;
   }
   void extRuntime.probeExtension();
@@ -794,6 +990,7 @@ onMounted(() => {
   applyDocumentTheme(isDark.value);
   document.documentElement.lang = locale.value;
   if (
+    activeRouteKind.value === "home" &&
     !activePlatformId.value &&
     locale.value === "zh-CN" &&
     !inputUrl.value &&
@@ -806,14 +1003,19 @@ onMounted(() => {
     void navigateToRoute("en", null, { historyMode: "replace" });
   }
   showInAppBanner.value = isInAppBrowser();
+  isMobile.value = isMobileBrowser();
   isReady.value = true;
   document.addEventListener("visibilitychange", onVisibilityOrFocus);
   window.addEventListener("focus", onVisibilityOrFocus);
   window.addEventListener("popstate", onPopState);
   window.addEventListener("online", onNetworkOnline);
   window.addEventListener("vite:preloadError", onVitePreloadError);
-  void extRuntime.probeExtension();
-  extRuntime.scheduleIdleVersionCheck();
+  if (!isMobile.value) {
+    void extRuntime.probeExtension();
+    extRuntime.scheduleIdleVersionCheck();
+  } else if (activeRouteKind.value === "extension") {
+    extRuntime.scheduleIdleVersionCheck();
+  }
 });
 
 onUnmounted(() => {
@@ -841,7 +1043,10 @@ onUnmounted(() => {
       :extension-connected="extensionConnected"
       :extension-version="extensionVersion"
       :latest-extension-version="latestExtensionVersion"
+      :latest-extension-sha256="latestExtensionSha256"
+      :is-mobile="isMobile"
       @close="showExtensionModal = false"
+      @navigate-route="handleNavigateRoute"
     />
     <DownloadCard
       v-if="videoStore.downloads.length > 0"
@@ -860,23 +1065,35 @@ onUnmounted(() => {
       @clear-completed="handleClearCompleted"
     />
 
-    <p
+    <div
       v-if="showInAppBanner"
       data-in-app-browser-banner
       role="status"
-      class="relative z-40 border-b border-amber-200 bg-amber-50/95 px-4 py-2 text-center text-xs sm:text-sm text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/90 dark:text-amber-100"
+      class="relative z-40 flex flex-wrap items-center justify-center gap-2 border-b border-amber-200 bg-amber-50/95 px-4 py-2 text-center text-xs sm:text-sm text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/90 dark:text-amber-100"
     >
-      {{
-        locale === "en"
-          ? "In-app browser detected. Saving files may be restricted — please open in your system browser."
-          : "检测到应用内置浏览器，保存文件可能受限，请在系统浏览器中打开。"
-      }}
-    </p>
+      <span>
+        {{
+          locale === "en"
+            ? "In-app browser detected. Saving files may be restricted — please open in your system browser."
+            : "检测到应用内置浏览器，保存文件可能受限，请在系统浏览器中打开。"
+        }}
+      </span>
+      <button
+        type="button"
+        data-in-app-copy-url
+        @click="copyCurrentPageUrl"
+        class="rounded-md border border-amber-400/70 bg-white/90 px-2.5 py-0.5 text-xs font-medium text-amber-900 dark:border-amber-600 dark:bg-amber-900/50 dark:text-amber-100"
+      >
+        {{ locale === "en" ? "Copy URL" : "复制网址" }}
+      </button>
+    </div>
 
     <HeaderNav
       :is-dark="isDark"
       :locale="locale"
       :active-platform-id="activePlatformId"
+      :active-route-kind="activeRouteKind"
+      :is-mobile="isMobile"
       :extension-connected="extensionConnected"
       :extension-version="extensionVersion"
       :latest-extension-version="latestExtensionVersion"
@@ -887,9 +1104,77 @@ onUnmounted(() => {
     />
 
     <main class="max-w-7xl mx-auto px-4 pb-8 pt-0 relative z-10">
+      <template v-if="activeRouteKind === 'extension'">
+        <component
+          :is="activeExtensionGuideComponent"
+          v-if="!extensionGuideLoadFailed"
+          :locale="locale"
+          :extension-connected="extensionConnected"
+          :extension-version="extensionVersion"
+          :latest-extension-version="latestExtensionVersion"
+          :latest-extension-sha256="latestExtensionSha256"
+          :extension-zip-bytes="extensionZipBytes"
+          :is-mobile="isMobile"
+          @navigate-route="handleNavigateRoute"
+          @recheck-extension="recheckExtensionFromGuide"
+          @copy-feedback="handleCopyFeedback"
+        />
+        <section
+          v-else
+          data-extension-guide-fallback="true"
+          role="status"
+          class="mx-auto my-8 max-w-4xl rounded-2xl border border-amber-200/80 bg-amber-50/70 px-5 py-4 text-sm text-amber-900 shadow-sm dark:border-amber-700/50 dark:bg-amber-950/30 dark:text-amber-100"
+        >
+          <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <p class="leading-relaxed">
+              {{
+                locale === "en"
+                  ? "Extension guide assets could not be loaded right now. You can retry or download the official ZIP package directly."
+                  : "扩展教程页面资源暂时未能加载，可重试加载或直接下载官方扩展包。"
+              }}
+            </p>
+            <div class="flex shrink-0 flex-wrap items-center gap-2">
+              <a
+                href="/helper/dokitool-chrome-extension.zip"
+                :download="latestExtensionVersion ? `dokitool-chrome-extension-v${latestExtensionVersion}.zip` : 'dokitool-chrome-extension.zip'"
+                class="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white"
+              >
+                {{ locale === "en" ? "Download (.zip)" : "直接下载 (.zip)" }}
+              </a>
+              <button
+                type="button"
+                data-extension-guide-retry="true"
+                :disabled="platformLandingRetrying"
+                class="rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-amber-700 disabled:opacity-60"
+                @click="retryPlatformLanding"
+              >
+                {{
+                  platformLandingRetrying
+                    ? locale === "en"
+                      ? "Retrying..."
+                      : "重试中..."
+                    : locale === "en"
+                      ? "Retry"
+                      : "重试加载"
+                }}
+              </button>
+              <button
+                type="button"
+                class="rounded-lg border border-amber-300 px-3.5 py-1.5 text-xs font-medium text-amber-900 transition hover:bg-amber-100/70 dark:border-amber-600 dark:text-amber-100 dark:hover:bg-amber-900/40"
+                @click="reloadCurrentPage"
+              >
+                {{ locale === "en" ? "Reload page" : "刷新页面" }}
+              </button>
+            </div>
+          </div>
+        </section>
+      </template>
+
+      <template v-else>
       <HeroSection
         v-model:input-url="inputUrl"
         :is-ready="isReady"
+        :is-mobile="isMobile"
         :is-loading="parseButton.isLoading.value"
         :is-error="!!parseError || parseButton.state.value === 'error'"
         :parse-error="parseError"
@@ -907,6 +1192,7 @@ onUnmounted(() => {
         @select-platform="selectPlatform"
         @switch-all-retry="switchToAllAndRetry"
         @open-extension="openExtensionModal"
+        @show-toast="(msg, type) => showToast(msg, type)"
       />
 
       <div
@@ -962,6 +1248,7 @@ onUnmounted(() => {
         v-if="activePlatformId && platformLanding"
         :content="platformLanding"
         :locale="locale"
+        :is-mobile="isMobile"
         @open-extension="openExtensionModal"
         @navigate-route="handleNavigateRoute"
       />
@@ -1014,11 +1301,13 @@ onUnmounted(() => {
       />
       <TutorialSection v-if="!activePlatformId || !platformLanding" :locale="locale" />
       <FaqSection v-if="!activePlatformId || !platformLanding" :locale="locale" />
+      </template>
     </main>
 
     <FooterSection
       :locale="locale"
       :active-platform-id="activePlatformId"
+      :active-route-kind="activeRouteKind"
       @open-extension="openExtensionModal"
       @navigate-route="handleNavigateRoute"
     />

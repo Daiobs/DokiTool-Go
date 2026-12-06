@@ -68,7 +68,8 @@ export function openSource(url: string, filename: string, newTab = true): void {
 export function handoffNative(url: string, _filename: string): void {
   const frame = document.createElement("iframe");
   frame.hidden = true;
-  frame.title = "文件下载";
+  frame.setAttribute?.("aria-hidden", "true");
+  frame.title = "Download frame";
   frame.setAttribute("sandbox", "allow-downloads");
   frame.referrerPolicy = "no-referrer";
   frame.src = mediaUrl(url);

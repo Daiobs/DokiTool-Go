@@ -29,7 +29,7 @@ const getToastClass = (type) => {
 </script>
 
 <template>
-  <div class="fixed top-20 right-4 left-4 sm:left-auto z-[100] space-y-2 pointer-events-none">
+  <div class="toast-stack fixed top-20 right-4 left-4 sm:left-auto z-[100] space-y-2 pointer-events-none">
     <TransitionGroup name="toast">
       <div
         v-for="toast in videoStore.toasts"
@@ -57,6 +57,12 @@ const getToastClass = (type) => {
 </template>
 
 <style scoped>
+@supports (top: env(safe-area-inset-top)) {
+  .toast-stack {
+    top: max(5rem, calc(env(safe-area-inset-top) + 4.5rem));
+  }
+}
+
 .toast-enter-active {
   animation: slideIn 0.3s ease-out;
 }

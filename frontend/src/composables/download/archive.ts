@@ -1221,7 +1221,12 @@ export function createPublicDownloadActions(deps: {
           (["live", "covers"].includes(mode) && item.type === "live_photo"),
       ) || [];
     if (mode === "covers") {
-      for (const item of items) downloadLiveCover(item);
+      for (let i = 0; i < items.length; i++) {
+        await downloadLiveCover(items[i]);
+        if (i + 1 < items.length) {
+          await new Promise((resolve) => setTimeout(resolve, 180));
+        }
+      }
       return;
     }
     const snapshots = items.map((item) =>

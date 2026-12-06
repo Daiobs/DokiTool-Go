@@ -92,7 +92,7 @@ export function triggerSubtitleBlobDownload(
     } catch {
       // Ignore revoke errors
     }
-  }, env?.revokeDelayMs ?? 1000);
+  }, env?.revokeDelayMs ?? 45_000);
   return true;
 }
 

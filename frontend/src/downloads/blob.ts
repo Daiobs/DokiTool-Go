@@ -3,9 +3,78 @@ import { mediaCredentials, mediaUrl, networkWait, throwIfAborted } from "./file"
 import { attachmentFormat } from "../../public/downloads/media-format.js";
 import { openSource } from "./native";
 import { resolveDecodedLength } from "../../public/downloads/decoded-length.js";
+import { isMobileBrowser } from "../ssr/initialState";
 
 const IDLE_TIMEOUT_MS = 30000;
+export const MOBILE_BLOB_MAX_BYTES = 150 * 1024 * 1024;
+export const MOBILE_BLOB_TOTAL_BUDGET_BYTES = 180 * 1024 * 1024;
+export const BLOB_URL_REVOKE_DELAY_MS = 45_000;
+
+interface RetainedBlobRecord {
+  url: string;
+  bytes: number;
+  expiresAt: number;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+const retainedBlobs = new Set<RetainedBlobRecord>();
+let retainedBlobBytes = 0;
+let pagehideBound = false;
 let queue: Promise<void> = Promise.resolve();
+
+function revokeRetainedBlob(record: RetainedBlobRecord): void {
+  if (!retainedBlobs.delete(record)) return;
+  clearTimeout(record.timer);
+  retainedBlobBytes = Math.max(0, retainedBlobBytes - record.bytes);
+  try { URL.revokeObjectURL(record.url); } catch { /* ignore */ }
+}
+
+export function revokeAllRetainedBlobs(): void {
+  for (const record of [...retainedBlobs]) {
+    revokeRetainedBlob(record);
+  }
+}
+
+function ensurePagehideCleanupBound(): void {
+  if (pagehideBound || typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+  pagehideBound = true;
+  // Release retained Blob URLs on unload/bfcache exit, never on visibilitychange
+  // because iOS Safari download sheets and Files handoff can background the tab
+  // while the browser is still reading the Blob URL.
+  window.addEventListener("pagehide", revokeAllRetainedBlobs);
+}
+
+function trackRetainedBlobUrl(url: string, bytes: number): void {
+  ensurePagehideCleanupBound();
+  const safeBytes = Math.max(0, Number.isFinite(bytes) ? bytes : 0);
+  const record: RetainedBlobRecord = {
+    url,
+    bytes: safeBytes,
+    expiresAt: Date.now() + BLOB_URL_REVOKE_DELAY_MS,
+    timer: setTimeout(() => revokeRetainedBlob(record), BLOB_URL_REVOKE_DELAY_MS),
+  };
+  (record.timer as { unref?: () => void })?.unref?.();
+  retainedBlobs.add(record);
+  retainedBlobBytes += safeBytes;
+}
+
+function estimateMobileBudgetWaitSeconds(overflowBytes: number): number {
+  const ordered = [...retainedBlobs].sort((a, b) => a.expiresAt - b.expiresAt);
+  let freed = 0;
+  const now = Date.now();
+  for (const entry of ordered) {
+    freed += entry.bytes;
+    if (freed >= overflowBytes) {
+      return Math.max(1, Math.ceil((entry.expiresAt - now) / 1000));
+    }
+  }
+  return Math.ceil(BLOB_URL_REVOKE_DELAY_MS / 1000);
+}
+
+/** Exposes currently retained unrevoked Blob URL bytes (used for diagnostics/tests). */
+export function getRetainedBlobBytes(): number {
+  return retainedBlobBytes;
+}
 
 /** One page-side Blob at a time; a cancelled waiter must never retain the queue. */
 async function acquire(signal: AbortSignal): Promise<() => void> {
@@ -61,6 +130,15 @@ export async function downloadBlob(request: DownloadRequest, signal: AbortSignal
         throwIfAborted(signal);
         if (response.status !== 200 || response.type === "opaque" || response.headers.has("content-range") || !response.body) throw new Error(`资源不是完整文件响应（HTTP ${response.status}）`);
         const { total, totalIsExact } = resolveDecodedLength(response, request.sourceSizes?.[url]);
+        const isMobile = isMobileBrowser();
+        if (isMobile && total > MOBILE_BLOB_MAX_BYTES) {
+          throw new RangeError("文件体积超过移动端内存安全上限（150 MB），请点击「打开源链接」由系统浏览器直接保存");
+        }
+        if (isMobile && (retainedBlobBytes >= MOBILE_BLOB_TOTAL_BUDGET_BYTES || (total > 0 && retainedBlobBytes + total > MOBILE_BLOB_TOTAL_BUDGET_BYTES))) {
+          const overflow = Math.max(1, retainedBlobBytes + total - MOBILE_BLOB_TOTAL_BUDGET_BYTES);
+          const waitSec = estimateMobileBudgetWaitSeconds(overflow);
+          throw new RangeError(`移动端浏览器仍有刚保存的大文件尚未释放内存（总预算 180 MB），请等待约 ${waitSec} 秒后再试，或点击「打开源链接」直接保存`);
+        }
         const { filename, mime: type } = attachmentFormat(request.filename, response.headers.get("content-type"), request.formatMime);
         reader = response.body.getReader();
         let loaded = 0, sampleBytes = 0, sampleTime = Date.now();
@@ -85,6 +163,13 @@ export async function downloadBlob(request: DownloadRequest, signal: AbortSignal
           }
           loaded += value.byteLength;
           lastReceivedAt = Date.now();
+          if (isMobile && loaded > MOBILE_BLOB_MAX_BYTES) {
+            throw new RangeError("文件体积超过移动端内存安全上限（150 MB），请点击「打开源链接」由系统浏览器直接保存");
+          }
+          if (isMobile && retainedBlobBytes + loaded > MOBILE_BLOB_TOTAL_BUDGET_BYTES) {
+            const waitSec = estimateMobileBudgetWaitSeconds(retainedBlobBytes + loaded - MOBILE_BLOB_TOTAL_BUDGET_BYTES);
+            throw new RangeError(`移动端浏览器累计待释放内存超过安全上限（180 MB），请等待约 ${waitSec} 秒后再试，或点击「打开源链接」直接保存`);
+          }
           if (total && loaded > total) throw new Error("下载内容超过声明大小，文件不完整或响应异常");
           // Fetch owns a distinct byte chunk; avoid an extra whole-file copy before Blob construction.
           chunks.push(value as BlobPart);
@@ -95,8 +180,13 @@ export async function downloadBlob(request: DownloadRequest, signal: AbortSignal
         materializing = true;
         const objectUrl = URL.createObjectURL(new Blob(chunks, { type: type || "application/octet-stream" }));
         chunks.length = 0;
-        try { openSource(objectUrl, filename, false); }
-        finally { (setTimeout(() => URL.revokeObjectURL(objectUrl), 45_000) as { unref?: () => void })?.unref?.(); }
+        try {
+          openSource(objectUrl, filename, false);
+        } catch (handoffError) {
+          try { URL.revokeObjectURL(objectUrl); } catch { /* ignore */ }
+          throw handoffError;
+        }
+        trackRetainedBlobUrl(objectUrl, loaded);
         publish({ status: "completed", loaded, total: total || loaded, totalIsExact: true, speed: 0 });
         return snapshot;
       } catch (error) {

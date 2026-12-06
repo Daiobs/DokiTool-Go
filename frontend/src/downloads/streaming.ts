@@ -102,7 +102,7 @@ function deliver(task: TaskRecord, url: string): void {
   const expected = `/downloads/file/${task.key.id}/${task.key.token}`;
   if (url !== expected) throw new Error("下载服务返回了无效交付地址");
   const frame = document.createElement("iframe");
-  frame.hidden = true; frame.title = "下载文件"; frame.referrerPolicy = "no-referrer"; frame.src = url;
+  frame.hidden = true; frame.setAttribute?.("aria-hidden", "true"); frame.title = "Download stream"; frame.referrerPolicy = "no-referrer"; frame.src = url;
   task.frame = frame;
   document.body.appendChild(frame);
 }

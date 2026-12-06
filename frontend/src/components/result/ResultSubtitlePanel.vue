@@ -318,4 +318,7 @@ const downloadConfigured = controller.downloadConfigured;
 .rs-sub-mini-btn:hover:not(:disabled) { border-color: var(--c-accent); color: var(--c-accent); }
 .rs-sub-mini-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .rs-sub-footnote { margin: 0; font-size: 0.65rem; line-height: 1.45; color: var(--c-fg-3); }
+@media (max-width: 640px) {
+  .rs-sub-select { font-size: 1rem; padding: 0.45rem 0.6rem; }
+}
 </style>

@@ -2,6 +2,7 @@ import { ref, type Ref } from "vue";
 import {
   EXTENSION_VERSION_PATH,
   LATEST_EXTENSION_VERSION,
+  compareSemver,
   parseExtensionVersionPayload,
   resolveEffectiveLatestExtensionVersion,
   type KnownExtensionCapability,
@@ -48,12 +49,14 @@ export interface UseExtensionRuntimeOptions {
   fetchImpl?: typeof fetch;
   pingImpl?: () => Promise<ExtensionBridgeState>;
   now?: () => number;
+  initialSha256?: string;
   onStateChange?: (state: WebExtensionRuntimeState) => void;
 }
 
 export interface UseExtensionRuntimeReturn {
   extensionState: Ref<WebExtensionRuntimeState>;
   latestExtensionVersion: Ref<string>;
+  latestExtensionSha256: Ref<string>;
   probeExtension: () => Promise<WebExtensionRuntimeState>;
   refreshLatestExtensionVersion: (opts?: {
     force?: boolean;
@@ -81,6 +84,12 @@ export function useExtensionRuntime(
     createEmptyExtensionRuntimeState(),
   );
   const latestExtensionVersion = ref<string>(LATEST_EXTENSION_VERSION);
+  const latestExtensionSha256 = ref<string>(
+    typeof options.initialSha256 === "string" &&
+      /^[a-f0-9]{64}$/i.test(options.initialSha256.trim())
+      ? options.initialSha256.trim().toLowerCase()
+      : "",
+  );
 
   let disposed = false;
   let probeInFlight: Promise<WebExtensionRuntimeState> | null = null;
@@ -231,10 +240,17 @@ export function useExtensionRuntime(
           currentOrigin,
         );
         if (!disposed && parsed) {
-          latestExtensionVersion.value = resolveEffectiveLatestExtensionVersion(
+          const nextVersion = resolveEffectiveLatestExtensionVersion(
             latestExtensionVersion.value,
             parsed.version,
           );
+          latestExtensionVersion.value = nextVersion;
+          if (
+            parsed.sha256 &&
+            compareSemver(parsed.version, nextVersion) >= 0
+          ) {
+            latestExtensionSha256.value = parsed.sha256;
+          }
         }
       } catch {
         // Silent fail-safe: retain compile-time LATEST_EXTENSION_VERSION
@@ -298,6 +314,7 @@ export function useExtensionRuntime(
   return {
     extensionState,
     latestExtensionVersion,
+    latestExtensionSha256,
     probeExtension,
     refreshLatestExtensionVersion,
     scheduleIdleVersionCheck,

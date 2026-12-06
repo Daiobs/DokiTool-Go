@@ -81,9 +81,15 @@ const emit = defineEmits([
           t(locale, "videoSource")
         }}</span>
       </div>
-      <span v-if="activeVariant" class="rs-quality-tag">{{
+      <button
+        v-if="activeVariant"
+        type="button"
+        class="rs-quality-tag rs-quality-tag--btn"
+        :title="t(locale, 'selectQuality')"
+        @click="emit('open-quality-picker')"
+      >{{
         playerQualityTagText
-      }}</span>
+      }}</button>
     </div>
     <div class="rs-video-stage">
       <audio
@@ -238,7 +244,8 @@ const emit = defineEmits([
       >
         <AppIcon class="fas fa-layer-group" /><span>{{
           selectedCount
-            ? t(locale, "downloadSelected") + "（" + selectedCount + "）"
+            ? t(locale, "downloadSelected") +
+              (locale === "en" ? ` (${selectedCount})` : `（${selectedCount}）`)
             : t(locale, "downloadAllVideos")
         }}</span>
       </button>
@@ -299,7 +306,12 @@ const emit = defineEmits([
     <div class="rs-card-hd">
       <div class="rs-card-hd-left">
         <AppIcon class="fas fa-list rs-card-icon" /><span
-          >{{ t(locale, "episodes") }}（{{ visibleVideos.length }}）</span
+          >{{ t(locale, "episodes")
+          }}{{
+            locale === "en"
+              ? ` (${visibleVideos.length})`
+              : `（${visibleVideos.length}）`
+          }}</span
         >
       </div>
     </div>
@@ -431,6 +443,16 @@ const emit = defineEmits([
   color: var(--c-accent);
   font-weight: 600;
 }
+.rs-quality-tag--btn {
+  border: 1px solid rgba(108, 92, 231, 0.18);
+  cursor: pointer;
+  font-family: inherit;
+  transition: background var(--t-fast), border-color var(--t-fast);
+}
+.rs-quality-tag--btn:hover {
+  background: rgba(108, 92, 231, 0.15);
+  border-color: var(--c-accent);
+}
 
 .rs-video-stage {
   background: #0a0a14;
@@ -480,7 +502,8 @@ const emit = defineEmits([
 }
 @media (max-width: 640px) {
   .rs-video {
-    max-height: 260px;
+    max-height: min(62vh, 460px);
+    max-height: min(62dvh, 460px);
   }
 }
 @media (min-width: 641px) and (max-width: 1039px) {
@@ -629,12 +652,14 @@ const emit = defineEmits([
     padding: 0.65rem 0.875rem;
   }
   .rs-video {
-    max-height: 220px;
+    max-height: min(62vh, 460px);
+    max-height: min(62dvh, 460px);
   }
 }
 @media (min-width: 481px) and (max-width: 767px) {
   .rs-video {
-    max-height: 320px;
+    max-height: min(62vh, 460px);
+    max-height: min(62dvh, 460px);
   }
 }
 </style>

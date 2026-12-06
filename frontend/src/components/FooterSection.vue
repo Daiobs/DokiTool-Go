@@ -2,17 +2,21 @@
 import { computed } from 'vue'
 import BrandWordmark from './BrandWordmark.vue'
 import AppIcon from './AppIcon.vue'
-import { buildRoutePath } from '../seo/routes'
+import { buildExtensionRoutePath, buildRoutePath } from '../seo/routes'
 
 const props = defineProps({
   locale: String,
-  activePlatformId: { type: String, default: null }
+  activePlatformId: { type: String, default: null },
+  activeRouteKind: { type: String, default: 'home' }
 })
 
 const emit = defineEmits(['open-extension', 'navigate-route'])
 
 const homeHref = computed(() =>
   buildRoutePath(props.locale === 'en' ? 'en' : 'zh-CN', null)
+)
+const extensionGuideHref = computed(() =>
+  buildExtensionRoutePath(props.locale === 'en' ? 'en' : 'zh-CN')
 )
 
 const onHomeClick = (event) => {
@@ -27,15 +31,35 @@ const onHomeClick = (event) => {
     return
   }
   event.preventDefault()
-  if (props.activePlatformId) {
+  if (props.activePlatformId || props.activeRouteKind === 'extension') {
     emit('navigate-route', {
       locale: props.locale === 'en' ? 'en' : 'zh-CN',
-      platformId: null
+      platformId: null,
+      routeKind: 'home'
     })
   }
   if (typeof window !== 'undefined') {
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
+}
+
+const onExtensionGuideClick = (event) => {
+  if (
+    event.defaultPrevented ||
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  ) {
+    return
+  }
+  event.preventDefault()
+  emit('navigate-route', {
+    locale: props.locale === 'en' ? 'en' : 'zh-CN',
+    platformId: null,
+    routeKind: 'extension'
+  })
 }
 
 const content = {
@@ -135,6 +159,16 @@ const getContent = (locale) => content[locale] || content['zh-CN']
               >
                 {{ getContent(locale).extension }}
               </button>
+            </li>
+            <li>
+              <a
+                :href="extensionGuideHref"
+                data-extension-guide-link="footer"
+                @click="onExtensionGuideClick($event)"
+                class="footer-link"
+              >
+                {{ locale === 'en' ? 'Extension Install & Audit' : '扩展安装与安全公示' }}
+              </a>
             </li>
             <li>
               <a href="#ours" class="footer-link">
@@ -322,7 +356,24 @@ const getContent = (locale) => content[locale] || content['zh-CN']
   }
 
   .footer-grid {
-    display: none;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1.5rem 1rem;
+    margin-bottom: 1.25rem;
+  }
+
+  .footer-brand,
+  .footer-links:last-child {
+    grid-column: 1 / -1;
+  }
+
+  .footer-brand p {
+    margin-bottom: 0;
+  }
+
+  .footer-heading {
+    margin-bottom: 0.65rem;
+    font-size: 0.875rem;
   }
 
   .footer-bottom {

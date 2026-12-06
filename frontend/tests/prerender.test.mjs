@@ -11,7 +11,10 @@ before(async () => {
 });
 
 test('built homepage contains the actual content, local visuals and honest controls before JavaScript', async () => {
-  assert.match(html, /<div id="app" data-prerendered="true" data-locale="zh-CN"><div/);
+  assert.match(
+    html,
+    /<div id="app" data-prerendered="true" data-locale="zh-CN" data-landing-chunk-zh="\/assets\/platformLandingContent\.zh-[^"]+\.js" data-landing-chunk-en="\/assets\/platformLandingContent\.en-[^"]+\.js" data-landing-section-chunk="\/assets\/PlatformLandingSection-[^"]+\.js" data-extension-guide-chunk="\/assets\/ExtensionGuidePage-[^"]+\.js"><div/,
+  );
   for (const content of ['轻松解析', '短视频', '支持的平台', '解析教程', 'DokiTool']) assert.ok(html.includes(content));
   assert.match(html, /<input[^>]*data-initial-url[^>]*>/);
   const input = html.match(/<input[^>]*data-initial-url[^>]*>/)[0];
@@ -196,20 +199,22 @@ test('Post-#37 precompressed static assets: dist/assets/*.js.br and .gz sidecars
   }
 });
 
-test('multi-page SSG emits all 34 static HTML pages with unique metadata, bidirectional hreflang, single H1, identical CSP bootstrap hash, and zero CJK on EN pages', async () => {
+test('multi-page SSG emits all 36 static HTML pages with unique metadata, bidirectional hreflang, single H1, identical CSP bootstrap hash, and zero CJK on EN pages', async () => {
   const corePlatforms = JSON.parse(await readFile(new URL('../../backend/config/platforms.json', import.meta.url), 'utf8'));
   const homeBootstrap = html.match(/<script id="dokitool-theme-bootstrap">([\s\S]*?)<\/script>/)?.[1];
   assert.ok(homeBootstrap, 'home page must contain theme bootstrap');
 
   const routeSpecs = [
-    { rel: 'index.html', locale: 'zh-CN', platformId: null, canonical: 'https://snap.dokitool.com/', zhUrl: 'https://snap.dokitool.com/', enUrl: 'https://snap.dokitool.com/en/' },
-    { rel: 'en/index.html', locale: 'en', platformId: null, canonical: 'https://snap.dokitool.com/en/', zhUrl: 'https://snap.dokitool.com/', enUrl: 'https://snap.dokitool.com/en/' },
+    { rel: 'index.html', kind: 'home', locale: 'zh-CN', platformId: null, canonical: 'https://snap.dokitool.com/', zhUrl: 'https://snap.dokitool.com/', enUrl: 'https://snap.dokitool.com/en/' },
+    { rel: 'en/index.html', kind: 'home', locale: 'en', platformId: null, canonical: 'https://snap.dokitool.com/en/', zhUrl: 'https://snap.dokitool.com/', enUrl: 'https://snap.dokitool.com/en/' },
+    { rel: 'extension/index.html', kind: 'extension', locale: 'zh-CN', platformId: null, canonical: 'https://snap.dokitool.com/extension/', zhUrl: 'https://snap.dokitool.com/extension/', enUrl: 'https://snap.dokitool.com/en/extension/' },
+    { rel: 'en/extension/index.html', kind: 'extension', locale: 'en', platformId: null, canonical: 'https://snap.dokitool.com/en/extension/', zhUrl: 'https://snap.dokitool.com/extension/', enUrl: 'https://snap.dokitool.com/en/extension/' },
     ...corePlatforms.flatMap((p) => [
-      { rel: `${p.id}/index.html`, locale: 'zh-CN', platformId: p.id, canonical: `https://snap.dokitool.com/${p.id}/`, zhUrl: `https://snap.dokitool.com/${p.id}/`, enUrl: `https://snap.dokitool.com/en/${p.id}/` },
-      { rel: `en/${p.id}/index.html`, locale: 'en', platformId: p.id, canonical: `https://snap.dokitool.com/en/${p.id}/`, zhUrl: `https://snap.dokitool.com/${p.id}/`, enUrl: `https://snap.dokitool.com/en/${p.id}/` },
+      { rel: `${p.id}/index.html`, kind: 'platform', locale: 'zh-CN', platformId: p.id, canonical: `https://snap.dokitool.com/${p.id}/`, zhUrl: `https://snap.dokitool.com/${p.id}/`, enUrl: `https://snap.dokitool.com/en/${p.id}/` },
+      { rel: `en/${p.id}/index.html`, kind: 'platform', locale: 'en', platformId: p.id, canonical: `https://snap.dokitool.com/en/${p.id}/`, zhUrl: `https://snap.dokitool.com/${p.id}/`, enUrl: `https://snap.dokitool.com/en/${p.id}/` },
     ]),
   ];
-  assert.equal(routeSpecs.length, 34);
+  assert.equal(routeSpecs.length, 36);
 
   const seenTitles = new Set();
   for (const spec of routeSpecs) {
@@ -250,6 +255,14 @@ test('multi-page SSG emits all 34 static HTML pages with unique metadata, bidire
       for (const forbidden of ['aggregateRating', 'review', 'potentialAction']) {
         assert.equal(node[forbidden], undefined, `${spec.rel} JSON-LD must not invent ${forbidden}`);
       }
+    }
+
+    if (spec.kind === 'extension') {
+      assert.ok(pageHtml.includes('data-route-kind="extension"'), `${spec.rel} missing data-route-kind="extension"`);
+      assert.ok(pageHtml.includes('data-extension-guide-page="true"'), `${spec.rel} missing ExtensionGuidePage SSR markup`);
+      assert.ok(pageHtml.includes('data-extension-sha256'), `${spec.rel} missing SSR SHA-256 verification fingerprint`);
+      const types = new Set(ld['@graph'].map(n => n['@type']));
+      assert.ok(types.has('SoftwareApplication') && types.has('FAQPage') && types.has('BreadcrumbList'), `${spec.rel} JSON-LD must declare SoftwareApplication, FAQPage, and BreadcrumbList`);
     }
 
     if (spec.platformId) {

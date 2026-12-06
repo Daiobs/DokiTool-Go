@@ -39,7 +39,8 @@ export function connectBridge(): Promise<ServiceWorker> {
   owner = undefined;
   const next = document.createElement("iframe");
   next.hidden = true;
-  next.title = "下载连接";
+  next.setAttribute?.("aria-hidden", "true");
+  next.title = "Download bridge";
   next.referrerPolicy = "no-referrer";
   next.src = BRIDGE_URL;
   frame = next;

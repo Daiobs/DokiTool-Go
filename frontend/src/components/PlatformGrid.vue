@@ -207,9 +207,9 @@ const duplicatedPlatforms = computed(() => [
     </div>
 
     <div
-      class="theme-colors flex justify-center mt-8 gap-6 text-xs text-slate-400 dark:text-slate-500"
+      class="platform-marquee-hints theme-colors flex justify-center mt-8 gap-6 text-xs text-slate-400 dark:text-slate-500"
     >
-      <span class="flex items-center gap-1">
+      <span class="platform-hint-hover flex items-center gap-1">
         <AppIcon class="fas fa-mouse-pointer text-indigo-400"></AppIcon>
         {{ locale === "zh-CN" ? "悬停暂停" : "Hover to pause" }}
       </span>
@@ -444,7 +444,17 @@ const duplicatedPlatforms = computed(() => [
   }
 }
 
+@media (hover: none) {
+  .platform-hint-hover {
+    display: none;
+  }
+}
+
 @media (max-width: 640px) {
+  .marquee-container {
+    --edge-mask: linear-gradient(to right, rgba(0, 0, 0, 0.05), #000 24px, #000 calc(100% - 24px), rgba(0, 0, 0, 0.05));
+  }
+
   .platform-card {
     width: 140px;
     padding: 1.25rem 0.75rem;

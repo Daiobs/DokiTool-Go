@@ -9,6 +9,8 @@ const props = defineProps({
   isDark: Boolean,
   locale: String,
   activePlatformId: { type: String, default: null },
+  activeRouteKind: { type: String, default: 'home' },
+  isMobile: { type: Boolean, default: false },
   extensionConnected: { type: Boolean, default: false },
   extensionVersion: { type: String, default: '' },
   latestExtensionVersion: { type: String, default: '' },
@@ -100,10 +102,11 @@ const handleHomeClick = (event) => {
   }
   event?.preventDefault?.()
   closeMobileMenu()
-  if (props.activePlatformId) {
+  if (props.activePlatformId || props.activeRouteKind === 'extension') {
     emit('navigate-route', {
       locale: props.locale === 'en' ? 'en' : 'zh-CN',
       platformId: null,
+      routeKind: 'home',
     })
   }
   if (typeof window !== 'undefined') {
@@ -119,12 +122,19 @@ const handleNavClick = (event, link) => {
   closeMobileMenu()
   if (link.href && link.href.startsWith('#')) {
     event?.preventDefault?.()
+    if (props.activeRouteKind === 'extension' && link.href !== '#faq' && link.href !== '#ours') {
+      emit('navigate-route', {
+        locale: props.locale === 'en' ? 'en' : 'zh-CN',
+        platformId: null,
+        routeKind: 'home',
+      })
+    }
     setTimeout(() => {
       const element = document.querySelector(link.href)
       if (element) {
         element.scrollIntoView({ behavior: 'smooth', block: 'start' })
       }
-    }, 100)
+    }, 120)
   }
 }
 
@@ -179,7 +189,7 @@ const handleKeydown = (e) => {
             v-for="link in navLinks"
             :key="link.labelKey"
             :href="link.href"
-            @click="link.isHome ? handleHomeClick($event) : undefined"
+            @click="handleNavClick($event, link)"
             class="nav-link-stable theme-colors px-3 xl:px-4 py-2 text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800/50 ux-focus"
             :data-reserve-zh="getLabel('zh-CN', link.labelKey.split('.')[1])"
             :data-reserve-en="getLabel('en', link.labelKey.split('.')[1])"
@@ -243,7 +253,7 @@ const handleKeydown = (e) => {
           <button
             type="button"
             @click="emit('toggle-theme')"
-            class="theme-colors w-9 h-9 inline-flex items-center justify-center shrink-0 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-indigo-600 dark:hover:text-indigo-400 ux-focus"
+            class="header-icon-btn theme-colors w-9 h-9 inline-flex items-center justify-center shrink-0 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-indigo-600 dark:hover:text-indigo-400 ux-focus"
             :aria-label="isDark ? 'Switch to light mode' : 'Switch to dark mode'"
           >
             <AppIcon :class="['fas text-base', isDark ? 'fa-sun' : 'fa-moon']"></AppIcon>
@@ -252,7 +262,7 @@ const handleKeydown = (e) => {
           <button
             type="button"
             @click="toggleMobileMenu"
-            class="theme-colors md:hidden w-9 h-9 inline-flex items-center justify-center shrink-0 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 ux-focus"
+            class="header-icon-btn theme-colors md:hidden w-9 h-9 inline-flex items-center justify-center shrink-0 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 ux-focus"
             :aria-expanded="isMobileMenuOpen"
             aria-controls="mobile-menu"
             :aria-label="getLabel(locale, isMobileMenuOpen ? 'close' : 'menu')"
@@ -309,6 +319,12 @@ const handleKeydown = (e) => {
             </svg>
             <span>{{ getLabel(locale, 'extFull') }}</span>
             <span
+              v-if="isMobile && !isExtensionOutdated"
+              class="ml-auto inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+            >
+              {{ locale === 'en' ? 'Desktop' : '桌面端' }}
+            </span>
+            <span
               v-if="isExtensionOutdated"
               data-testid="mobile-ext-outdated-badge"
               class="ml-auto inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-amber-50 text-amber-800 border border-amber-300 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-400/35"
@@ -361,5 +377,16 @@ const handleKeydown = (e) => {
   -webkit-appearance: none;
   -moz-appearance: none;
   background-image: none;
+}
+
+@media (max-width: 639.98px) {
+  .header-locale-select {
+    font-size: 1rem;
+    min-height: 2.5rem;
+  }
+  .header-icon-btn {
+    min-width: 2.5rem;
+    min-height: 2.5rem;
+  }
 }
 </style>

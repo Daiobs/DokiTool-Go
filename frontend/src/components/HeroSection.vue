@@ -1,6 +1,6 @@
 <script setup>
 import AppIcon from './AppIcon.vue'
-import { computed, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   getLoadedErrorGuidance,
   getLoadedParseErrorI18n,
@@ -8,10 +8,12 @@ import {
   parseErrorModulesVersion,
 } from '../utils/parseErrorLoader'
 import { platformTabs } from '../utils/platforms'
+import { extractShareUrl } from '../utils/urlExtractor'
 
 const props = defineProps({
   inputUrl: String,
   isReady: { type: Boolean, default: true },
+  isMobile: { type: Boolean, default: false },
   isLoading: Boolean,
   isError: Boolean,
   parseError: String,
@@ -26,7 +28,60 @@ const props = defineProps({
   landingContent: { type: Object, default: null },
 })
 
-const emit = defineEmits(['update:inputUrl', 'parse', 'cancel', 'select-platform', 'switch-all-retry', 'open-extension'])
+const emit = defineEmits(['update:inputUrl', 'parse', 'cancel', 'select-platform', 'switch-all-retry', 'open-extension', 'show-toast'])
+
+const urlInputRef = ref(null)
+
+const handlePasteEvent = (event) => {
+  const pasted = event?.clipboardData?.getData?.('text')
+  if (!pasted) return
+  const cleaned = extractShareUrl(pasted)
+  if (cleaned && cleaned !== pasted.trim() && /^https?:\/\//i.test(cleaned)) {
+    event.preventDefault()
+    emit('update:inputUrl', cleaned)
+  }
+}
+
+const handleQuickPaste = async () => {
+  if (!props.isReady || props.isLoading) return
+  try {
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.readText === 'function'
+    ) {
+      const text = await navigator.clipboard.readText()
+      const cleaned = extractShareUrl(text)
+      if (cleaned) {
+        emit('update:inputUrl', cleaned)
+        urlInputRef.value?.focus?.()
+        return
+      }
+      emit(
+        'show-toast',
+        props.locale === 'en' ? 'Clipboard is empty' : '剪贴板为空，请先复制分享链接',
+        'info',
+      )
+      return
+    }
+  } catch {
+    // Clipboard read permission denied or unsupported in this browser.
+  }
+  urlInputRef.value?.focus?.()
+  emit(
+    'show-toast',
+    props.locale === 'en'
+      ? 'Tap and hold the input box to paste your link'
+      : '请长按输入框并选择「粘贴」',
+    'info',
+  )
+}
+
+const handleClearInput = () => {
+  if (props.isLoading) return
+  emit('update:inputUrl', '')
+  urlInputRef.value?.focus?.()
+}
 
 const content = {
   'zh-CN': {
@@ -41,6 +96,11 @@ const content = {
     inputLabel: '视频链接',
     placeholder: '粘贴分享链接或含链接的文本…',
     button: '开始解析',
+    mobileButton: '解析',
+    mobileCancel: '取消',
+    mobileRetry: '重试',
+    paste: '粘贴',
+    clear: '清空输入',
     cancel: '取消解析',
     error: '解析失败',
     errorTitle: '解析没有完成',
@@ -48,6 +108,7 @@ const content = {
     switchAllRetry: '切回「所有平台」并重新解析',
     installExtension: '安装 Chrome 官方扩展',
     upgradeExtension: '升级 Chrome 官方扩展',
+    mobileExtensionGuide: '查看桌面端 Chrome 扩展指南',
     features: [
       { icon: 'fa-check-circle', color: 'text-emerald-500', label: '无水印' },
       { icon: 'fa-bolt', color: 'text-amber-500', label: '高速解析' },
@@ -66,6 +127,11 @@ const content = {
     inputLabel: 'Video URL',
     placeholder: 'Paste a share link or text containing a link…',
     button: 'Start Parsing',
+    mobileButton: 'Parse',
+    mobileCancel: 'Stop',
+    mobileRetry: 'Retry',
+    paste: 'Paste',
+    clear: 'Clear input',
     cancel: 'Cancel',
     error: 'Failed',
     errorTitle: 'Parsing did not finish',
@@ -73,6 +139,7 @@ const content = {
     switchAllRetry: 'Switch to "All" & Retry',
     installExtension: 'Install Chrome Extension',
     upgradeExtension: 'Upgrade Chrome Extension',
+    mobileExtensionGuide: 'Desktop Chrome Extension Guide',
     features: [
       { icon: 'fa-check-circle', color: 'text-emerald-500', label: 'No Watermark' },
       { icon: 'fa-bolt', color: 'text-amber-500', label: 'Fast Parse' },
@@ -140,12 +207,12 @@ const selectPlatform = (tab) => {
     <div class="hero-glow absolute inset-0 -z-10" aria-hidden="true"></div>
 
     <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 relative">
-      <div class="theme-colors inline-flex items-center justify-center gap-2 min-w-[14rem] px-4 py-1.5 rounded-full bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800/50 text-indigo-600 dark:text-indigo-400 text-xs sm:text-sm font-medium mb-6 sm:mb-8">
+      <div class="hero-badge theme-colors inline-flex items-center justify-center gap-2 min-w-[14rem] px-4 py-1.5 rounded-full bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800/50 text-indigo-600 dark:text-indigo-400 text-xs sm:text-sm font-medium mb-4 sm:mb-8">
         <AppIcon class="fas fa-wand-magic-sparkles"></AppIcon>
         <span>{{ landingContent?.heroBadge || getContent(locale).badge }}</span>
       </div>
 
-      <h1 class="text-3xl sm:text-4xl md:text-5xl lg:text-6xl font-bold mb-6 sm:mb-8 tracking-tight">
+      <h1 class="hero-title text-3xl sm:text-4xl md:text-5xl lg:text-6xl font-bold mb-4 sm:mb-8 tracking-tight">
         <template v-if="landingContent?.heroH1">
           <span class="ux-gradient-text">{{ landingContent.heroH1 }}</span>
         </template>
@@ -156,11 +223,11 @@ const selectPlatform = (tab) => {
         </template>
       </h1>
 
-      <p class="theme-colors text-base sm:text-lg text-slate-600 dark:text-slate-400 max-w-2xl mx-auto mb-8 sm:mb-10 leading-relaxed sm:min-h-[3.5rem] sm:flex sm:items-center sm:justify-center">
+      <p class="hero-desc theme-colors text-base sm:text-lg text-slate-600 dark:text-slate-400 max-w-2xl mx-auto mb-5 sm:mb-10 leading-relaxed sm:min-h-[3.5rem] sm:flex sm:items-center sm:justify-center">
         {{ landingContent?.heroDesc || getContent(locale).desc }}
       </p>
 
-      <div class="flex flex-wrap justify-center gap-4 sm:gap-6 mb-10 sm:mb-12">
+      <div class="hero-features flex flex-wrap justify-center gap-4 sm:gap-6 mb-5 sm:mb-12">
         <div
           v-for="(feature, index) in getContent(locale).features"
           :key="index"
@@ -172,7 +239,7 @@ const selectPlatform = (tab) => {
       </div>
 
       <div class="max-w-xl sm:max-w-2xl mx-auto">
-        <div class="flex flex-wrap justify-center gap-2 mb-4">
+        <div class="hero-platform-tabs flex flex-wrap justify-center gap-2 mb-4">
           <button
             v-for="tab in primaryPlatformTabs"
             :key="tab.key"
@@ -183,7 +250,7 @@ const selectPlatform = (tab) => {
             :aria-disabled="tab.disabled ? 'true' : undefined"
             :aria-pressed="currentPlatform === tab.key"
             :class="[
-              'theme-colors px-3 py-1.5 rounded-lg font-medium text-xs flex items-center gap-1.5',
+              'hero-platform-tab theme-colors px-3 py-1.5 rounded-lg font-medium text-xs flex items-center gap-1.5',
               tab.disabled
                 ? 'bg-slate-100 dark:bg-slate-800/60 text-slate-400 dark:text-slate-500 border border-slate-200 dark:border-slate-700/60 opacity-60 cursor-not-allowed'
                 : currentPlatform === tab.key
@@ -200,23 +267,50 @@ const selectPlatform = (tab) => {
           <div class="absolute -inset-0.5 bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500 rounded-2xl blur opacity-20 group-hover:opacity-40 transition-opacity duration-300 -z-10"></div>
           <div class="theme-colors relative flex items-center bg-white dark:bg-slate-800 rounded-2xl border border-slate-200/80 dark:border-slate-700/80 shadow-xl shadow-slate-200/50 dark:shadow-slate-950/50 overflow-hidden focus-within:border-indigo-500 dark:focus-within:border-indigo-400 focus-within:ring-4 focus-within:ring-indigo-500/10">
             <input
+              ref="urlInputRef"
               data-initial-url
               data-allow-mismatch="attribute"
               :value="inputUrl"
               @input="emit('update:inputUrl', $event.target.value)"
+              @paste="handlePasteEvent"
               @keyup.enter="isReady && emit('parse')"
               type="text"
+              inputmode="url"
+              enterkeyhint="go"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="off"
+              spellcheck="false"
               :placeholder="landingContent?.inputPlaceholder || getContent(locale).placeholder"
               :aria-label="getContent(locale).inputLabel"
-              class="theme-colors flex-1 px-4 sm:px-6 py-4 sm:py-5 bg-transparent text-slate-800 dark:text-slate-100 text-sm sm:text-base placeholder:text-slate-400 dark:placeholder:text-slate-500 outline-none"
+              class="hero-url-input theme-colors flex-1 min-w-0 px-4 sm:px-6 py-4 sm:py-5 bg-transparent text-slate-800 dark:text-slate-100 text-base placeholder:text-slate-400 dark:placeholder:text-slate-500 outline-none"
               :disabled="isLoading"
             />
+            <button
+              v-if="isReady && inputUrl && !isLoading"
+              type="button"
+              data-testid="hero-clear-btn"
+              @click="handleClearInput"
+              :aria-label="getContent(locale).clear"
+              class="hero-inline-action shrink-0 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+            >
+              <AppIcon class="fas fa-times text-xs"></AppIcon>
+            </button>
+            <button
+              v-else-if="isReady && !inputUrl && !isLoading"
+              type="button"
+              data-testid="hero-paste-btn"
+              @click="handleQuickPaste"
+              class="hero-paste-btn shrink-0"
+            >
+              {{ getContent(locale).paste }}
+            </button>
             <button
               @click="isLoading ? emit('cancel') : emit('parse')"
               :disabled="!isReady"
               :data-cancel-parse="isLoading ? 'true' : undefined"
               :aria-label="!isReady ? (locale === 'en' ? 'Preparing…' : '正在准备…') : isLoading ? getContent(locale).cancel : getContent(locale).button"
-              class="m-1 sm:m-1.5 px-5 sm:px-7 py-2.5 sm:py-3 rounded-xl font-semibold flex items-center justify-center gap-2 whitespace-nowrap sm:min-w-[11rem] enterprise-btn"
+              class="m-1 sm:m-1.5 px-4 sm:px-7 py-2.5 sm:py-3 rounded-xl font-semibold flex items-center justify-center gap-2 whitespace-nowrap sm:min-w-[11rem] enterprise-btn"
               :class="!isReady
                 ? 'bg-slate-400 dark:bg-slate-500 cursor-not-allowed opacity-60'
                 : isLoading
@@ -235,9 +329,9 @@ const selectPlatform = (tab) => {
               ><span>{{ !isReady ? (locale === 'en' ? 'Preparing…' : '正在准备…') : isLoading ? getContent(locale).cancel : isError ? getContent(locale).error : getContent(locale).button }}</span></span>
               <span
                 class="parse-btn-label parse-btn-label--mobile text-sm"
-                data-reserve="..."
-                data-reserve-alt=">"
-              ><span>{{ !isReady ? '...' : isLoading ? '×' : isError ? '!' : '>' }}</span></span>
+                :data-reserve="getContent(locale).mobileButton"
+                :data-reserve-alt="getContent(locale).mobileRetry"
+              ><span>{{ !isReady ? (locale === 'en' ? 'Wait' : '准备') : isLoading ? getContent(locale).mobileCancel : isError ? getContent(locale).mobileRetry : getContent(locale).mobileButton }}</span></span>
             </button>
           </div>
         </div>
@@ -288,7 +382,7 @@ const selectPlatform = (tab) => {
                 @click="emit('open-extension')"
               >
                 <AppIcon class="fas fa-download text-xs"></AppIcon>
-                <span>{{ extensionAction === 'upgrade' ? getContent(locale).upgradeExtension : getContent(locale).installExtension }}</span>
+                <span>{{ isMobile ? getContent(locale).mobileExtensionGuide : extensionAction === 'upgrade' ? getContent(locale).upgradeExtension : getContent(locale).installExtension }}</span>
               </button>
             </div>
           </div>
@@ -574,10 +668,78 @@ const selectPlatform = (tab) => {
   transform: translateY(-6px);
 }
 
+.hero-inline-action {
+  width: 2.25rem;
+  height: 2.25rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.hero-paste-btn {
+  padding: 0.35rem 0.65rem;
+  margin-right: 0.25rem;
+  border-radius: 0.55rem;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #475569;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  font-family: inherit;
+}
+
+.dark .hero-paste-btn {
+  border-color: #475569;
+  background: #0f172a;
+  color: #cbd5e1;
+}
+
+@media (max-width: 639.98px) {
+  .hero-section {
+    padding: 0.625rem 0 0.75rem;
+  }
+
+  .hero-desc {
+    font-size: 0.875rem;
+    line-height: 1.5;
+  }
+
+  .hero-platform-tabs {
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding-bottom: 0.25rem;
+  }
+
+  .hero-platform-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .hero-platform-tab {
+    flex-shrink: 0;
+    white-space: nowrap;
+    min-height: 2.25rem;
+  }
+
+  .hero-url-input {
+    font-size: 1rem;
+    padding: 0.875rem 0.5rem 0.875rem 0.875rem;
+  }
+}
+
 @media (max-width: 480px) {
   .enterprise-btn {
     padding-left: 0.875rem;
     padding-right: 0.875rem;
+    min-height: 2.75rem;
   }
 
   .parse-error-panel {

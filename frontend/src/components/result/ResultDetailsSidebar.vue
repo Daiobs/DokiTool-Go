@@ -1040,7 +1040,8 @@ onUnmounted(() => {
   font-weight: 600;
   color: var(--c-fg);
   line-height: 1.35;
-  word-break: break-all;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
 .rs-stat-grid {

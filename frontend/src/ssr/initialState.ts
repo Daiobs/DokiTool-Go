@@ -8,12 +8,19 @@ export interface HomeInitialState {
   locale: AppLocale
   isDark: boolean
   inputUrl: string
+  routeKind?: 'home' | 'platform' | 'extension'
   platformId?: CorePlatformId | null
   platformLanding?: PlatformLandingEntry | null
   platformLandingComponent?: Component | null
   platformLandingLoadFailed?: boolean
   platformLandingChunk?: string | null
+  platformLandingChunks?: Partial<Record<AppLocale, string>>
   platformLandingSectionChunk?: string | null
+  extensionGuideChunk?: string | null
+  extensionGuideComponent?: Component | null
+  extensionGuideLoadFailed?: boolean
+  extensionSha256?: string | null
+  extensionZipBytes?: number | null
 }
 
 export const homeInitialStateKey = 'dokitool-home-initial-state'
@@ -44,12 +51,27 @@ export function persistPreference(key: 'lang' | 'theme', value: string): void {
 }
 
 const IN_APP_BROWSER_RE =
-  /\bMicroMessenger\b|\bQQ\/|(?:^|[\s/])aweme(?:[/_.\s]|$)|\bBytedanceWebview\b|\bWeibo\b|__weibo__/i
+  /\bMicroMessenger\b|\bQQ\/|(?:^|[\s/])aweme(?:[/_.\s]|$)|\bBytedanceWebview\b|\bWeibo\b|__weibo__|\bxhsdiscover\b|\bKwai\b|\bKsWebView\b|\bBiliApp\b|\bAlipayClient\b|\bDingTalk\b|\bbaiduboxapp\b|\bInstagram\b|\bFBAN\b|\bFBAV\b|\bTikTok\b|\bmusical_ly\b/i
 
 export function isInAppBrowser(
   ua = typeof navigator === 'undefined' ? '' : navigator.userAgent,
 ): boolean {
   return Boolean(ua) && IN_APP_BROWSER_RE.test(ua)
+}
+
+export function isMobileBrowser(
+  ua = typeof navigator === 'undefined' ? '' : navigator.userAgent,
+  maxTouchPoints = typeof navigator === 'undefined' ? 0 : Number(navigator.maxTouchPoints || 0),
+  uaDataMobile = typeof navigator === 'undefined'
+    ? false
+    : (navigator as unknown as { userAgentData?: { mobile?: boolean } }).userAgentData?.mobile === true,
+): boolean {
+  if (uaDataMobile) return true
+  if (!ua) return false
+  return (
+    /Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(ua) ||
+    (/Macintosh/i.test(ua) && maxTouchPoints > 1)
+  )
 }
 
 export function getClientInitialState(root: HTMLElement): HomeInitialState {
@@ -60,6 +82,7 @@ export function getClientInitialState(root: HTMLElement): HomeInitialState {
   if (prerendered) {
     const datasetLocale = root.dataset.locale
     const datasetPlatform = root.dataset.platformId
+    const datasetRouteKind = root.dataset.routeKind
     const route = typeof window !== 'undefined' && window.location?.pathname ? parseAppRoute(window.location.pathname) : null
     const locale: AppLocale = datasetLocale === 'en' || datasetLocale === 'zh-CN'
       ? datasetLocale
@@ -67,16 +90,36 @@ export function getClientInitialState(root: HTMLElement): HomeInitialState {
     const platformId = isCorePlatformId(datasetPlatform)
       ? datasetPlatform
       : (route?.platformId ?? null)
+    const routeKind: 'home' | 'platform' | 'extension' | undefined =
+      datasetRouteKind === 'extension' || route?.kind === 'extension'
+        ? 'extension'
+        : undefined
     const landingChunk = root.dataset.landingChunk || null
+    const landingChunkZh = root.dataset.landingChunkZh || null
+    const landingChunkEn = root.dataset.landingChunkEn || null
+    const platformLandingChunks: Partial<Record<AppLocale, string>> = {}
+    if (landingChunkZh) platformLandingChunks['zh-CN'] = landingChunkZh
+    if (landingChunkEn) platformLandingChunks.en = landingChunkEn
+    const hasLandingChunks = Object.keys(platformLandingChunks).length > 0
     const landingSectionChunk = root.dataset.landingSectionChunk || null
+    const extensionGuideChunk = root.dataset.extensionGuideChunk || null
+    const extensionSha256 = root.dataset.extensionSha256 || null
+    const rawZipBytes = Number(root.dataset.extensionZipBytes)
+    const extensionZipBytes =
+      Number.isFinite(rawZipBytes) && rawZipBytes > 0 ? rawZipBytes : null
     return {
       prerendered: true,
       locale,
       isDark: false,
       inputUrl,
+      ...(routeKind ? { routeKind } : {}),
       ...(platformId ? { platformId } : {}),
       ...(landingChunk ? { platformLandingChunk: landingChunk } : {}),
+      ...(hasLandingChunks ? { platformLandingChunks } : {}),
       ...(landingSectionChunk ? { platformLandingSectionChunk: landingSectionChunk } : {}),
+      ...(extensionGuideChunk ? { extensionGuideChunk } : {}),
+      ...(extensionSha256 ? { extensionSha256 } : {}),
+      ...(extensionZipBytes ? { extensionZipBytes } : {}),
     }
   }
   const route = typeof window !== 'undefined' && window.location?.pathname ? parseAppRoute(window.location.pathname) : null
@@ -86,6 +129,7 @@ export function getClientInitialState(root: HTMLElement): HomeInitialState {
     locale: route ? route.locale : prefs.locale,
     isDark: prefs.isDark,
     inputUrl,
+    ...(route?.kind === 'extension' ? { routeKind: 'extension' as const } : {}),
     ...(route?.platformId ? { platformId: route.platformId } : {}),
   }
 }

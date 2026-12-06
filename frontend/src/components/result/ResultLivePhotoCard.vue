@@ -37,6 +37,32 @@ const urlOf = (source) => (source ? sourceUrl(source, context) : "");
 const activeLiveIndex = ref(0);
 const liveViewMode = ref("video");
 const totalLivePhotos = computed(() => props.liveItems.length);
+let liveTouchStartX = 0;
+let liveTouchStartY = 0;
+
+const onLiveTouchStart = (event) => {
+  const touch = event?.touches?.[0];
+  if (!touch) return;
+  liveTouchStartX = touch.clientX;
+  liveTouchStartY = touch.clientY;
+};
+
+const onLiveTouchEnd = (event) => {
+  if (totalLivePhotos.value <= 1) return;
+  const touch = event?.changedTouches?.[0];
+  if (!touch) return;
+  const dx = touch.clientX - liveTouchStartX;
+  const dy = touch.clientY - liveTouchStartY;
+  if (Math.abs(dx) < 42 || Math.abs(dx) < Math.abs(dy) * 1.2) return;
+  if (dx < 0) {
+    activeLiveIndex.value = (activeLiveIndex.value + 1) % totalLivePhotos.value;
+  } else {
+    activeLiveIndex.value =
+      activeLiveIndex.value === 0
+        ? totalLivePhotos.value - 1
+        : activeLiveIndex.value - 1;
+  }
+};
 
 const liveVariant = (item) => {
   if (!readyItem(item)) return null;
@@ -92,7 +118,7 @@ watch(
             :class="{ 'rs-live-toggle-btn--on': liveViewMode === 'video' }"
           >
             <AppIcon class="fas fa-video"></AppIcon>
-            {{ t(locale, "overlayVideo") }}
+            {{ t(locale, "previewVideo") }}
           </button>
           <button
             @click="liveViewMode = 'cover'"
@@ -100,12 +126,16 @@ watch(
             :class="{ 'rs-live-toggle-btn--on': liveViewMode === 'cover' }"
           >
             <AppIcon class="fas fa-image"></AppIcon>
-            {{ t(locale, "overlayCover") }}
+            {{ t(locale, "previewCover") }}
           </button>
         </div>
       </div>
 
-      <div class="rs-live-carousel-body">
+      <div
+        class="rs-live-carousel-body"
+        @touchstart.passive="onLiveTouchStart"
+        @touchend.passive="onLiveTouchEnd"
+      >
         <button
           @click="
             activeLiveIndex =
@@ -521,6 +551,17 @@ watch(
   }
 }
 @media (max-width: 480px) {
+  .rs-live-carousel-body {
+    aspect-ratio: auto;
+    min-height: 240px;
+    max-height: min(62vh, 460px);
+    max-height: min(62dvh, 460px);
+  }
+  .rs-live-carousel-video,
+  .rs-live-carousel-image {
+    max-height: min(62vh, 460px);
+    max-height: min(62dvh, 460px);
+  }
   .rs-card {
     border-radius: var(--r-lg);
   }

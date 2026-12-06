@@ -438,12 +438,12 @@ const MESSAGE_TEMPLATES: Record<DownloadMessageKey, { zh: string; en: string }> 
     en: 'Pop-up blocked — allow pop-ups and click "Open source link" again.',
   },
   toast_manual_toutiao_opened: {
-    zh: "因头条 CDN 限制跨域直下，已切换为打开源链接，请在新标签页右键选择「视频另存为」（手机端长按保存）",
-    en: 'Direct download is restricted by this CDN. The source video opened in a new tab — right-click and choose "Save video as…" (long-press on mobile).',
+    zh: "因头条 CDN 限制跨域直下，已切换为打开源链接，请在新标签页右键选择「视频另存为」（手机端使用浏览器菜单保存，iOS Safari 可在「文件」App 存入相册）",
+    en: 'Direct download is restricted by this CDN. The source video opened in a new tab — right-click and choose "Save video as…" (on mobile use your browser menu; on iOS Safari save via the Files app to Photos).',
   },
   toast_manual_toutiao_click: {
-    zh: "因头条 CDN 限制跨域直下，已切换为打开源链接；请点击下载卡片中的「打开源链接」，在新标签页右键选择「视频另存为」（手机端长按保存）",
-    en: 'Direct download is restricted by this CDN. Click "Open source link" in the download card, then right-click and choose "Save video as…" (long-press on mobile).',
+    zh: "因头条 CDN 限制跨域直下，已切换为打开源链接；请点击下载卡片中的「打开源链接」，在新标签页右键选择「视频另存为」（手机端使用浏览器菜单保存，iOS Safari 可在「文件」App 存入相册）",
+    en: 'Direct download is restricted by this CDN. Click "Open source link" in the download card, then right-click and choose "Save video as…" (on mobile use your browser menu; on iOS Safari save via the Files app to Photos).',
   },
   toast_manual_cors_image_opened: {
     zh: "该图源受浏览器跨域（CORS）限制，已在新标签页打开原图，请右键选择「图片另存为」（手机端长按保存图片），或安装 Chrome 扩展一键下载",
@@ -454,12 +454,12 @@ const MESSAGE_TEMPLATES: Record<DownloadMessageKey, { zh: string; en: string }> 
     en: 'This image host restricts browser CORS downloads. Click "Open source link" in the download card and choose "Save image as…" (long-press on mobile), or install the Chrome extension for one-click saving.',
   },
   toast_manual_cors_video_click: {
-    zh: "该源站受浏览器跨域（CORS）或附件下载头限制，请点击下载卡片中的「打开源链接」并在新标签页右键选择「视频另存为」（手机端长按保存），或安装 Chrome 扩展一键下载",
-    en: 'This host restricts browser CORS or attachment downloads. Click "Open source link" in the download card and choose "Save video as…" (long-press on mobile), or install the Chrome extension for one-click saving.',
+    zh: "该源站受浏览器跨域（CORS）或附件下载头限制，请点击下载卡片中的「打开源链接」并在新标签页右键选择「视频另存为」（手机端使用浏览器菜单保存，iOS Safari 可在「文件」App 存入相册），或安装 Chrome 扩展一键下载",
+    en: 'This host restricts browser CORS or attachment downloads. Click "Open source link" in the download card and choose "Save video as…" (on mobile use your browser menu; on iOS Safari save via the Files app to Photos), or install the Chrome extension for one-click saving.',
   },
   toast_manual_video_opened: {
-    zh: "已在新标签页打开源视频，请右键选择「视频另存为」（手机端长按保存）",
-    en: 'Source video opened in a new tab — right-click and choose "Save video as…" (long-press on mobile).',
+    zh: "已在新标签页打开源视频，请右键选择「视频另存为」（手机端使用浏览器菜单保存，iOS Safari 可在「文件」App 存入相册）",
+    en: 'Source video opened in a new tab — right-click and choose "Save video as…" (on mobile use your browser menu; on iOS Safari save via the Files app to Photos).',
   },
   toast_manual_image_opened: {
     zh: "已在新标签页打开原图，请右键选择「图片另存为」（手机端长按保存图片）",

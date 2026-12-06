@@ -10,6 +10,12 @@ type PlatformLandingCatalog = Readonly<
 
 let zhCatalogPromise: Promise<PlatformLandingCatalog> | null = null;
 let enCatalogPromise: Promise<PlatformLandingCatalog> | null = null;
+// Track bare dynamic-import failures per locale so subsequent navigation / retry /
+// locale switches bypass Chromium's ESM Module Map negative cache via `?retry=<n>`
+// whenever a validated same-origin `/assets/*.js` chunk URL is available.
+let zhBareImportFailed = false;
+let enBareImportFailed = false;
+let autoRetryCounter = 0;
 
 const SAFE_LOCAL_ASSET_CHUNK_RE = /^\/assets\/[A-Za-z0-9_.-]+\.js$/;
 
@@ -30,35 +36,47 @@ export async function loadPlatformLandingCatalog(
 ): Promise<PlatformLandingCatalog> {
   const retryAttempt = options?.retryAttempt ?? 0;
   const fallbackUrl = options?.fallbackChunkUrl ?? null;
-  const useCacheBustedRetry =
-    retryAttempt > 0 && isSafeLocalAssetChunkUrl(fallbackUrl);
+  const barePreviouslyFailed =
+    locale === "en" ? enBareImportFailed : zhBareImportFailed;
+  const shouldBypassNegativeCache =
+    (retryAttempt > 0 || barePreviouslyFailed) &&
+    isSafeLocalAssetChunkUrl(fallbackUrl);
+  const effectiveAttempt = shouldBypassNegativeCache
+    ? Math.max(retryAttempt, ++autoRetryCounter)
+    : 0;
 
   if (locale === "en") {
-    if (useCacheBustedRetry) {
+    if (shouldBypassNegativeCache) {
       enCatalogPromise = null;
     }
     enCatalogPromise ??= (
-      useCacheBustedRetry
-        ? import(/* @vite-ignore */ `${fallbackUrl}?retry=${retryAttempt}`)
+      shouldBypassNegativeCache
+        ? import(/* @vite-ignore */ `${fallbackUrl}?retry=${effectiveAttempt}`)
         : import("./platformLandingContent.en")
     )
       .then((mod) => mod.PLATFORM_LANDING_EN)
       .catch((error) => {
+        if (!shouldBypassNegativeCache) {
+          enBareImportFailed = true;
+        }
         enCatalogPromise = null;
         throw error;
       });
     return enCatalogPromise;
   }
-  if (useCacheBustedRetry) {
+  if (shouldBypassNegativeCache) {
     zhCatalogPromise = null;
   }
   zhCatalogPromise ??= (
-    useCacheBustedRetry
-      ? import(/* @vite-ignore */ `${fallbackUrl}?retry=${retryAttempt}`)
+    shouldBypassNegativeCache
+      ? import(/* @vite-ignore */ `${fallbackUrl}?retry=${effectiveAttempt}`)
       : import("./platformLandingContent.zh")
   )
     .then((mod) => mod.PLATFORM_LANDING_ZH)
     .catch((error) => {
+      if (!shouldBypassNegativeCache) {
+        zhBareImportFailed = true;
+      }
       zhCatalogPromise = null;
       throw error;
     });
@@ -68,6 +86,9 @@ export async function loadPlatformLandingCatalog(
 export function resetPlatformLandingCache(): void {
   zhCatalogPromise = null;
   enCatalogPromise = null;
+  zhBareImportFailed = false;
+  enBareImportFailed = false;
+  autoRetryCounter = 0;
 }
 
 export async function loadPlatformLanding(
