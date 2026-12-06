@@ -3468,6 +3468,8 @@ test('#91 PR1 item 5: App.vue renders top open-in-system-browser banner only for
   const storeMod = await vite.ssrLoadModule('/src/stores/video.ts');
   const ytMod = await vite.ssrLoadModule('/src/utils/youtubeHelperCore.js');
   const stateMod = await vite.ssrLoadModule('/src/ssr/initialState.ts');
+  const routesMod = await vite.ssrLoadModule('/src/seo/routes.ts');
+  const landingLoaderMod = await vite.ssrLoadModule('/src/seo/platformLandingLoader.ts');
   const appSource = await readFile(new URL('../src/App.vue', import.meta.url), 'utf8');
   const { descriptor } = parse(appSource);
   const script = compileScript(descriptor, {
@@ -3503,6 +3505,8 @@ test('#91 PR1 item 5: App.vue renders top open-in-system-browser banner only for
     if (id === './utils/platforms') return platforms;
     if (id === './utils/youtubeHelperCore') return ytMod;
     if (id === './ssr/initialState') return stateMod;
+    if (id === './seo/routes') return routesMod;
+    if (id === './seo/platformLandingLoader') return landingLoaderMod;
     return req(id);
   }, mod, mod.exports);
   const App = mod.exports.default;
@@ -3603,6 +3607,8 @@ test('App.vue lazy-loads youtubeHelperCore, useMediaDownload, and DownloadCard w
   const { createPinia, setActivePinia } = await import('pinia');
   const storeMod = await vite.ssrLoadModule('/src/stores/video.ts');
   const stateMod = await vite.ssrLoadModule('/src/ssr/initialState.ts');
+  const routesMod = await vite.ssrLoadModule('/src/seo/routes.ts');
+  const landingLoaderMod = await vite.ssrLoadModule('/src/seo/platformLandingLoader.ts');
   const appSource = await readFile(new URL('../src/App.vue', import.meta.url), 'utf8');
   const { descriptor } = parse(appSource);
   const script = compileScript(descriptor, {
@@ -3675,6 +3681,8 @@ test('App.vue lazy-loads youtubeHelperCore, useMediaDownload, and DownloadCard w
         };
       }
       if (id === './ssr/initialState') return stateMod;
+      if (id === './seo/routes') return routesMod;
+      if (id === './seo/platformLandingLoader') return landingLoaderMod;
       return req(id);
     }, mod, mod.exports);
     return mod.exports.default;

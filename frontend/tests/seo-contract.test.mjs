@@ -3,6 +3,15 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
+import { buildSitemapXml } from '../scripts/generate-sitemap.mjs';
+import { PLATFORM_LANDING_ZH } from '../src/seo/platformLandingContent.zh.ts';
+import { PLATFORM_LANDING_EN } from '../src/seo/platformLandingContent.en.ts';
+import {
+  buildCanonicalUrl,
+  buildHreflangAlternates,
+  buildRoutePath,
+  parseAppRoute,
+} from '../src/seo/routes.ts';
 
 const homepage = 'https://snap.dokitool.com/';
 const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
@@ -12,6 +21,14 @@ const metadata = new Map(meta.map(([, name, content]) => [name, content]));
 
 test('canonical and social metadata identify the same real homepage and image', async () => {
   assert.deepEqual([...html.matchAll(/<link\s+rel="canonical"\s+href="([^"]+)"/g)].map(match => match[1]), [homepage]);
+  assert.deepEqual(
+    [...html.matchAll(/<link\s+rel="alternate"\s+hreflang="([^"]+)"\s+href="([^"]+)"/g)].map(m => [m[1], m[2]]),
+    [
+      ['zh-CN', 'https://snap.dokitool.com/'],
+      ['en', 'https://snap.dokitool.com/en/'],
+      ['x-default', 'https://snap.dokitool.com/en/'],
+    ],
+  );
   for (const name of ['og:type', 'og:locale', 'og:site_name', 'og:title', 'og:description', 'og:url', 'og:image', 'og:image:alt', 'twitter:card', 'twitter:title', 'twitter:description', 'twitter:image', 'twitter:image:alt']) {
     assert.equal(meta.filter(match => match[1] === name).length, 1, `${name} must appear once`);
     assert.ok(metadata.get(name)?.trim(), `${name} must not be empty`);
@@ -63,17 +80,104 @@ test('structured data declares the application without invented reviews or searc
   assert.ok(!app.description.includes('Dailymotion'));
 });
 
-test('crawler files expose only the homepage and keep APIs out of the crawl plan', async () => {
+test('crawler files expose all 34 multilingual canonical routes with hreflang and keep APIs/monitor out of the crawl plan', async () => {
   const robots = await readFile(new URL('../public/robots.txt', import.meta.url), 'utf8');
   assert.match(robots, /^User-agent: \*$/m);
   assert.match(robots, /^Allow: \/$/m);
   assert.match(robots, /^Disallow: \/api\/$/m);
+  assert.match(robots, /^Disallow: \/monitor$/m);
   assert.match(robots, /^Sitemap: https:\/\/snap\.dokitool\.com\/sitemap\.xml$/m);
   assert.doesNotMatch(robots, /^Disallow:\s*\/$/m);
   const sitemap = await readFile(new URL('../public/sitemap.xml', import.meta.url), 'utf8');
-  assert.match(sitemap, /<urlset xmlns="http:\/\/www\.sitemaps\.org\/schemas\/sitemap\/0\.9">/);
-  assert.deepEqual([...sitemap.matchAll(/<loc>(.*?)<\/loc>/g)].map(match => match[1]), [homepage]);
+  assert.match(sitemap, /<urlset xmlns="http:\/\/www\.sitemaps\.org\/schemas\/sitemap\/0\.9" xmlns:xhtml="http:\/\/www\.w3\.org\/1999\/xhtml">/);
+  const expectedSitemap = buildSitemapXml(corePlatforms.map(p => p.id));
+  assert.equal(sitemap, expectedSitemap, 'sitemap.xml must stay byte-identical to backend/config/platforms.json SSOT');
+  const locs = [...sitemap.matchAll(/<loc>(.*?)<\/loc>/g)].map(match => match[1]);
+  assert.equal(locs.length, (corePlatforms.length + 1) * 2);
+  assert.ok(locs.includes(homepage));
+  assert.ok(locs.includes('https://snap.dokitool.com/en/'));
+  for (const p of corePlatforms) {
+    assert.ok(locs.includes(`https://snap.dokitool.com/${p.id}/`), `missing ZH sitemap URL for ${p.id}`);
+    assert.ok(locs.includes(`https://snap.dokitool.com/en/${p.id}/`), `missing EN sitemap URL for ${p.id}`);
+  }
   assert.doesNotMatch(sitemap, /<lastmod>|<changefreq>|<priority>/);
+});
+
+test('16-platform ZH/EN landing content is factual, non-doorway, zero-2K, zero-CJK in EN, and routes round-trip cleanly', () => {
+  const CJK_RE = /[\u4e00-\u9fff]/;
+  const BANNED_2K_RE = /\b2k\b/i;
+  const BANNED_TERMS_RE = /Tampermonkey|GM_xmlhttpRequest|Dailymotion|双语字幕提取/i;
+
+  assert.equal(BANNED_2K_RE.test(html), false, 'index.html SEO metadata must not mix 2K into marketing copy');
+
+  const zhTitles = new Set();
+  const zhDescs = new Set();
+  const zhH1s = new Set();
+  const enTitles = new Set();
+  const enDescs = new Set();
+  const enH1s = new Set();
+
+  for (const p of corePlatforms) {
+    const zh = PLATFORM_LANDING_ZH[p.id];
+    const en = PLATFORM_LANDING_EN[p.id];
+    assert.ok(zh, `Missing ZH landing content for ${p.id}`);
+    assert.ok(en, `Missing EN landing content for ${p.id}`);
+
+    assert.equal(zh.id, p.id);
+    assert.equal(en.id, p.id);
+    assert.equal(zh.locale, 'zh-CN');
+    assert.equal(en.locale, 'en');
+    assert.ok(zh.highlights.length >= 3 && en.highlights.length >= 3);
+    assert.ok(zh.steps.length >= 3 && en.steps.length >= 3);
+    assert.ok(zh.faqs.length >= 4 && en.faqs.length >= 4);
+
+    // Anti-doorway uniqueness invariants
+    assert.equal(zhTitles.has(zh.title), false, `Duplicate ZH title on ${p.id}`);
+    assert.equal(zhDescs.has(zh.metaDescription), false, `Duplicate ZH metaDescription on ${p.id}`);
+    assert.equal(zhH1s.has(zh.heroH1), false, `Duplicate ZH heroH1 on ${p.id}`);
+    assert.equal(enTitles.has(en.title), false, `Duplicate EN title on ${p.id}`);
+    assert.equal(enDescs.has(en.metaDescription), false, `Duplicate EN metaDescription on ${p.id}`);
+    assert.equal(enH1s.has(en.heroH1), false, `Duplicate EN heroH1 on ${p.id}`);
+    zhTitles.add(zh.title);
+    zhDescs.add(zh.metaDescription);
+    zhH1s.add(zh.heroH1);
+    enTitles.add(en.title);
+    enDescs.add(en.metaDescription);
+    enH1s.add(en.heroH1);
+
+    const zhSerialized = JSON.stringify(zh);
+    const enSerialized = JSON.stringify(en);
+    assert.equal(BANNED_2K_RE.test(zhSerialized), false, `ZH landing content for ${p.id} must not mention 2K`);
+    assert.equal(BANNED_2K_RE.test(enSerialized), false, `EN landing content for ${p.id} must not mention 2K`);
+    assert.equal(BANNED_TERMS_RE.test(zhSerialized), false, `ZH landing content for ${p.id} hit retired term`);
+    assert.equal(BANNED_TERMS_RE.test(enSerialized), false, `EN landing content for ${p.id} hit retired term`);
+    assert.equal(CJK_RE.test(enSerialized), false, `EN landing content for ${p.id} leaked CJK`);
+  }
+
+  // Flagship pillar checks
+  assert.ok(PLATFORM_LANDING_ZH.douyin.heroH1.includes('4K'));
+  assert.equal(PLATFORM_LANDING_ZH.douyin.deliveryMode, 'pure-web');
+  assert.ok(PLATFORM_LANDING_EN.douyin.heroH1.includes('4K'));
+  assert.equal(PLATFORM_LANDING_EN.douyin.deliveryMode, 'pure-web');
+  assert.ok(PLATFORM_LANDING_ZH.youtube.heroH1.includes('4K60'));
+  assert.equal(PLATFORM_LANDING_ZH.youtube.deliveryMode, 'extension-required');
+  assert.ok(PLATFORM_LANDING_EN.youtube.heroH1.includes('4K60'));
+  assert.equal(PLATFORM_LANDING_EN.youtube.deliveryMode, 'extension-required');
+
+  // Route parsing & canonical hreflang symmetry
+  assert.deepEqual(parseAppRoute('/'), { kind: 'home', locale: 'zh-CN', platformId: null, path: '/' });
+  assert.deepEqual(parseAppRoute('/en/'), { kind: 'home', locale: 'en', platformId: null, path: '/en/' });
+  assert.deepEqual(parseAppRoute('/en'), { kind: 'home', locale: 'en', platformId: null, path: '/en/' });
+  assert.deepEqual(parseAppRoute('/douyin/'), { kind: 'platform', locale: 'zh-CN', platformId: 'douyin', path: '/douyin/' });
+  assert.deepEqual(parseAppRoute('/en/youtube/'), { kind: 'platform', locale: 'en', platformId: 'youtube', path: '/en/youtube/' });
+  assert.equal(buildRoutePath('zh-CN', 'douyin'), '/douyin/');
+  assert.equal(buildRoutePath('en', 'youtube'), '/en/youtube/');
+  assert.equal(buildCanonicalUrl('en', 'youtube'), 'https://snap.dokitool.com/en/youtube/');
+  assert.deepEqual(buildHreflangAlternates('douyin'), [
+    { hreflang: 'zh-CN', href: 'https://snap.dokitool.com/douyin/' },
+    { hreflang: 'en', href: 'https://snap.dokitool.com/en/douyin/' },
+    { hreflang: 'x-default', href: 'https://snap.dokitool.com/en/douyin/' },
+  ]);
 });
 
 test('Caddy routes crawler, llms.txt, and share files directly before the final static fallback without SPA soft-404 try_files', async () => {
@@ -148,7 +252,7 @@ test('public/llms.txt Chrome extension version matches extensionReleaseMeta.json
   );
   const extLine = llms
     .split('\n')
-    .find((line) => /chrome\s+mv3\s+extension/i.test(line));
+    .find((line) => /^-\s+chrome\s+mv3\s+extension\b/i.test(line));
   assert.ok(extLine, 'public/llms.txt must contain the Chrome MV3 Extension line');
   assert.ok(
     extLine.includes(`\`${expectedVersionTag}\``),

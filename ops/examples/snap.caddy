@@ -45,7 +45,7 @@ snap.example.com {
     request_header @non_hashed_static -If-Modified-Since
     # Strip file_server-generated ETag/Last-Modified on no-store HTML entrypoints & version metadata
     # (single-line `-` header deletion in Caddy v2 is automatically deferred after file_server).
-    @no_store_static path / /index.html /helper/extension-version.json /monitor /monitor.html /downloads/bridge.html
+    @no_store_static path / /index.html /helper/extension-version.json /monitor /monitor.html /downloads/bridge.html /*/ /*/index.html
     header @no_store_static -ETag
     header @no_store_static -Last-Modified
 
@@ -129,7 +129,7 @@ snap.example.com {
             # Non-versioned files default to no-cache; entry HTML & extension-version.json are
             # strictly no-store so fixed-mtime builds never trigger stale 304 responses.
             header Cache-Control "no-cache"
-            @no_store_entry path / /index.html /helper/extension-version.json
+            @no_store_entry path / /index.html /helper/extension-version.json /*/ /*/index.html
             header @no_store_entry Cache-Control "no-store"
             @versioned {
                 path_regexp hashed ^/assets/[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8}\.(js|css|png|webp|svg|ico|woff2|ttf)(?:\.(?:br|gz))?$

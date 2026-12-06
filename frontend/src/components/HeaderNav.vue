@@ -3,16 +3,18 @@ import AppIcon from './AppIcon.vue'
 import { computed, ref, onMounted, onUnmounted } from 'vue'
 import BrandWordmark from './BrandWordmark.vue'
 import { LATEST_EXTENSION_VERSION, isExtensionVersionOutdated } from '../core/extensionRelease'
+import { buildRoutePath } from '../seo/routes'
 
 const props = defineProps({
   isDark: Boolean,
   locale: String,
+  activePlatformId: { type: String, default: null },
   extensionConnected: { type: Boolean, default: false },
   extensionVersion: { type: String, default: '' },
   latestExtensionVersion: { type: String, default: '' },
 })
 
-const emit = defineEmits(['toggle-theme', 'set-locale', 'open-extension'])
+const emit = defineEmits(['toggle-theme', 'set-locale', 'open-extension', 'navigate-route'])
 
 const effectiveLatestVersion = computed(
   () => (props.latestExtensionVersion || '').trim() || LATEST_EXTENSION_VERSION,
@@ -57,13 +59,17 @@ onUnmounted(() => {
   window.removeEventListener('scroll', updateScrollProgress)
 })
 
-const navLinks = [
-  { href: '/', labelKey: 'nav.home' },
-  { href: '#Supported_Platforms', labelKey: 'nav.platforms' },
-  { href: '#course', labelKey: 'nav.course' },
-  { href: '#faq', labelKey: 'nav.faq' },
-  { href: '#ours', labelKey: 'nav.about' }
-]
+const homeHref = computed(() =>
+  buildRoutePath(props.locale === 'en' ? 'en' : 'zh-CN', null),
+)
+
+const navLinks = computed(() => [
+  { href: homeHref.value, isHome: true, labelKey: 'nav.home' },
+  { href: '#Supported_Platforms', isHome: false, labelKey: 'nav.platforms' },
+  { href: '#course', isHome: false, labelKey: 'nav.course' },
+  { href: '#faq', isHome: false, labelKey: 'nav.faq' },
+  { href: '#ours', isHome: false, labelKey: 'nav.about' }
+])
 
 const labels = {
   'zh-CN': { brand: '短视频解析', subtitle: '无水印 · 免费', home: '首页', course: '解析教程', platforms: '支持平台', faq: '常见问题', about: '关于我们', extShort: 'Chrome 扩展', extConnectedShort: '扩展已连接', extFull: 'Chrome 扩展下载', menu: '菜单', close: '关闭' },
@@ -80,13 +86,41 @@ const closeMobileMenu = () => {
   isMobileMenuOpen.value = false
 }
 
-const handleNavClick = (href) => {
+const handleHomeClick = (event) => {
+  if (
+    event &&
+    (event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey)
+  ) {
+    return
+  }
+  event?.preventDefault?.()
   closeMobileMenu()
-  if (href === '/') {
+  if (props.activePlatformId) {
+    emit('navigate-route', {
+      locale: props.locale === 'en' ? 'en' : 'zh-CN',
+      platformId: null,
+    })
+  }
+  if (typeof window !== 'undefined') {
     window.scrollTo({ top: 0, behavior: 'smooth' })
-  } else if (href && href.startsWith('#')) {
+  }
+}
+
+const handleNavClick = (event, link) => {
+  if (link.isHome) {
+    handleHomeClick(event)
+    return
+  }
+  closeMobileMenu()
+  if (link.href && link.href.startsWith('#')) {
+    event?.preventDefault?.()
     setTimeout(() => {
-      const element = document.querySelector(href)
+      const element = document.querySelector(link.href)
       if (element) {
         element.scrollIntoView({ behavior: 'smooth', block: 'start' })
       }
@@ -122,7 +156,8 @@ const handleKeydown = (e) => {
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
       <div class="flex items-center justify-between lg:grid lg:grid-cols-[1fr_auto_1fr] h-16">
         <a
-          href="/"
+          :href="homeHref"
+          @click="handleHomeClick($event)"
           class="flex items-center gap-3 group ux-focus lg:justify-self-start shrink-0"
           :aria-label="locale === 'en' ? 'DokiTool Video Parser' : 'DokiTool 短视频解析'"
         >
@@ -130,9 +165,9 @@ const handleKeydown = (e) => {
             <BrandWordmark />
           </div>
           <div class="hidden sm:block sm:min-w-[7.5rem] whitespace-nowrap">
-            <h1 class="theme-colors font-bold text-lg text-slate-800 dark:text-white tracking-tight">
+            <p class="theme-colors font-bold text-lg text-slate-800 dark:text-white tracking-tight">
               {{ getLabel(locale, 'brand') }}
-            </h1>
+            </p>
             <p class="theme-colors text-xs text-slate-500 dark:text-slate-400">
               {{ getLabel(locale, 'subtitle') }}
             </p>
@@ -142,8 +177,9 @@ const handleKeydown = (e) => {
         <nav class="hidden md:flex items-center gap-1 lg:justify-self-center" role="navigation" aria-label="Main navigation">
           <a
             v-for="link in navLinks"
-            :key="link.href"
+            :key="link.labelKey"
             :href="link.href"
+            @click="link.isHome ? handleHomeClick($event) : undefined"
             class="nav-link-stable theme-colors px-3 xl:px-4 py-2 text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800/50 ux-focus"
             :data-reserve-zh="getLabel('zh-CN', link.labelKey.split('.')[1])"
             :data-reserve-en="getLabel('en', link.labelKey.split('.')[1])"
@@ -244,9 +280,9 @@ const handleKeydown = (e) => {
         <nav class="px-4 py-3 space-y-1" role="navigation" aria-label="Mobile navigation">
           <a
             v-for="link in navLinks"
-            :key="link.href"
+            :key="link.labelKey"
             :href="link.href"
-            @click.prevent="handleNavClick(link.href)"
+            @click="handleNavClick($event, link)"
             class="theme-colors block px-4 py-3 text-sm font-medium text-slate-700 dark:text-slate-200 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 ux-focus"
           >
             {{ getLabel(locale, link.labelKey.split('.')[1]) }}

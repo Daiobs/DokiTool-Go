@@ -1,11 +1,42 @@
 <script setup>
+import { computed } from 'vue'
 import BrandWordmark from './BrandWordmark.vue'
 import AppIcon from './AppIcon.vue'
-defineProps({
-  locale: String
+import { buildRoutePath } from '../seo/routes'
+
+const props = defineProps({
+  locale: String,
+  activePlatformId: { type: String, default: null }
 })
 
-const emit = defineEmits(['open-extension'])
+const emit = defineEmits(['open-extension', 'navigate-route'])
+
+const homeHref = computed(() =>
+  buildRoutePath(props.locale === 'en' ? 'en' : 'zh-CN', null)
+)
+
+const onHomeClick = (event) => {
+  if (
+    event.defaultPrevented ||
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  ) {
+    return
+  }
+  event.preventDefault()
+  if (props.activePlatformId) {
+    emit('navigate-route', {
+      locale: props.locale === 'en' ? 'en' : 'zh-CN',
+      platformId: null
+    })
+  }
+  if (typeof window !== 'undefined') {
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+}
 
 const content = {
   'zh-CN': {
@@ -89,7 +120,7 @@ const showProjectPromotions = false
           </h5>
           <ul class="space-y-3">
             <li>
-              <a href="/" class="footer-link">
+              <a :href="homeHref" @click="onHomeClick($event)" class="footer-link">
                 {{ getContent(locale).home }}
               </a>
             </li>

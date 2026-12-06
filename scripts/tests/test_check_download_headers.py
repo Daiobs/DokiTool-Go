@@ -224,9 +224,10 @@ class CheckDownloadHeadersTest(unittest.TestCase):
         self.assertIn("request_header @non_hashed_static -If-None-Match", caddy)
         self.assertIn("request_header @non_hashed_static -If-Modified-Since", caddy)
         self.assertIn("@no_store_static path / /index.html /helper/extension-version.json", caddy)
+        self.assertIn("/*/ /*/index.html", caddy)
         self.assertIn("header @no_store_static -ETag", caddy)
         self.assertIn("header @no_store_static -Last-Modified", caddy)
-        self.assertIn("@no_store_entry path / /index.html /helper/extension-version.json", caddy)
+        self.assertIn("@no_store_entry path / /index.html /helper/extension-version.json /*/ /*/index.html", caddy)
         self.assertIn('header @no_store_entry Cache-Control "no-store"', caddy)
         self.assertIn('header @versioned Cache-Control "public, max-age=31536000, immutable"', caddy)
 

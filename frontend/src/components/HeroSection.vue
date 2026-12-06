@@ -22,7 +22,8 @@ const props = defineProps({
   platformMismatch: { type: Boolean, default: false },
   extensionAction: { type: String, default: '' },
   locale: String,
-  currentPlatform: String
+  currentPlatform: String,
+  landingContent: { type: Object, default: null },
 })
 
 const emit = defineEmits(['update:inputUrl', 'parse', 'cancel', 'select-platform', 'switch-all-retry', 'open-extension'])
@@ -33,7 +34,7 @@ const content = {
     title1: '轻松解析',
     title2: '任何',
     title3: '短视频',
-    desc: '支持抖音、快手、B 站、小红书等平台，一键提取无水印视频与图集，简单免费。',
+    desc: '抖音 4K 无水印原画纯网页开箱即用，YouTube 4K60 官方扩展无损合流与双语字幕，零 Cookie 覆盖 16 大平台。',
     feature1: '无水印',
     feature2: '高速解析',
     feature3: '完全免费',
@@ -58,7 +59,7 @@ const content = {
     title1: 'Parse ',
     title2: 'Any',
     title3: ' Short Video',
-    desc: 'Support Douyin, Kuaishou, Bilibili, Xiaohongshu and more. Extract videos & albums without watermark, simple and free.',
+    desc: 'Douyin 4K watermark-free in pure web, YouTube 4K60 lossless mux & bilingual subtitles via Chrome MV3 extension — zero cookies across 16 platforms.',
     feature1: 'No Watermark',
     feature2: 'Fast Parse',
     feature3: 'Free',
@@ -141,17 +142,22 @@ const selectPlatform = (tab) => {
     <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 relative">
       <div class="theme-colors inline-flex items-center justify-center gap-2 min-w-[14rem] px-4 py-1.5 rounded-full bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800/50 text-indigo-600 dark:text-indigo-400 text-xs sm:text-sm font-medium mb-6 sm:mb-8">
         <AppIcon class="fas fa-wand-magic-sparkles"></AppIcon>
-        <span>{{ getContent(locale).badge }}</span>
+        <span>{{ landingContent?.heroBadge || getContent(locale).badge }}</span>
       </div>
 
-      <h2 class="text-3xl sm:text-4xl md:text-5xl lg:text-6xl font-bold mb-6 sm:mb-8 tracking-tight">
-        <span class="ux-gradient-text">{{ getContent(locale).title1 }}</span>
-        <span class="theme-colors text-slate-700 dark:text-slate-200">{{ getContent(locale).title2 }}</span>
-        <span class="ux-gradient-text">{{ getContent(locale).title3 }}</span>
-      </h2>
+      <h1 class="text-3xl sm:text-4xl md:text-5xl lg:text-6xl font-bold mb-6 sm:mb-8 tracking-tight">
+        <template v-if="landingContent?.heroH1">
+          <span class="ux-gradient-text">{{ landingContent.heroH1 }}</span>
+        </template>
+        <template v-else>
+          <span class="ux-gradient-text">{{ getContent(locale).title1 }}</span>
+          <span class="theme-colors text-slate-700 dark:text-slate-200">{{ getContent(locale).title2 }}</span>
+          <span class="ux-gradient-text">{{ getContent(locale).title3 }}</span>
+        </template>
+      </h1>
 
       <p class="theme-colors text-base sm:text-lg text-slate-600 dark:text-slate-400 max-w-2xl mx-auto mb-8 sm:mb-10 leading-relaxed sm:min-h-[3.5rem] sm:flex sm:items-center sm:justify-center">
-        {{ getContent(locale).desc }}
+        {{ landingContent?.heroDesc || getContent(locale).desc }}
       </p>
 
       <div class="flex flex-wrap justify-center gap-4 sm:gap-6 mb-10 sm:mb-12">
@@ -200,7 +206,7 @@ const selectPlatform = (tab) => {
               @input="emit('update:inputUrl', $event.target.value)"
               @keyup.enter="isReady && emit('parse')"
               type="text"
-              :placeholder="getContent(locale).placeholder"
+              :placeholder="landingContent?.inputPlaceholder || getContent(locale).placeholder"
               :aria-label="getContent(locale).inputLabel"
               class="theme-colors flex-1 px-4 sm:px-6 py-4 sm:py-5 bg-transparent text-slate-800 dark:text-slate-100 text-sm sm:text-base placeholder:text-slate-400 dark:placeholder:text-slate-500 outline-none"
               :disabled="isLoading"
