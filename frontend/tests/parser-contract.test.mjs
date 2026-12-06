@@ -21,6 +21,7 @@ before(async()=>{
   ytHelperCore=await vite.ssrLoadModule('/src/utils/youtubeHelperCore.js');
   platforms=await vite.ssrLoadModule('/src/utils/platforms.ts');
   iconPaths=await vite.ssrLoadModule('/src/utils/iconPaths.ts');
+  await vite.ssrLoadModule('/src/utils/extendedIconPaths.ts');
   await vite.ssrLoadModule('/src/services/tbvideo.ts');
   await vite.ssrLoadModule('/src/services/secureApiClient.ts');
   globalThis.window={setTimeout,clearTimeout};

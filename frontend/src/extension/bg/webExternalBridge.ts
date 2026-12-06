@@ -1197,9 +1197,30 @@ export function createWebExternalBridge(
             : typeof (err as { code?: unknown })?.code === "string"
               ? (err as { code: string }).code
               : undefined;
+        const retryable =
+          typeof (err as { retryable?: unknown })?.retryable === "boolean"
+            ? (err as { retryable: boolean }).retryable
+            : undefined;
+        const rawRetryAfter =
+          err instanceof HttpStatusError
+            ? err.retry_after_seconds
+            : typeof (err as { retryAfterSeconds?: unknown })
+                  ?.retryAfterSeconds === "number"
+              ? (err as { retryAfterSeconds: number }).retryAfterSeconds
+              : typeof (err as { retry_after_seconds?: unknown })
+                    ?.retry_after_seconds === "number"
+                ? (err as { retry_after_seconds: number }).retry_after_seconds
+                : undefined;
         const message =
           err instanceof Error && err.message ? err.message : "外部桥接处理失败";
-        sendResponse(errRpc(message, { code, status }));
+        sendResponse(
+          errRpc(message, {
+            code,
+            status,
+            retryable,
+            retryAfterSeconds: rawRetryAfter,
+          }),
+        );
       });
     return true;
   };

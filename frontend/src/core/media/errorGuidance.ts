@@ -225,6 +225,7 @@ export function resolveErrorGuidance(input: ErrorGuidanceInput): ErrorGuidance {
       };
 
     case "upstream_blocked": {
+      const rawMsg = String(input.message || "");
       if (input.extensionAction === "install" || input.extensionAction === "upgrade") {
         return {
           category,
@@ -233,6 +234,64 @@ export function resolveErrorGuidance(input: ErrorGuidanceInput): ErrorGuidance {
             ? "Server-side parsing was blocked by the platform. Install/upgrade the official Chrome MV3 extension to parse locally via your browser network, or open the original post."
             : "当前服务器出口受平台风控拦截；建议安装或升级官方 Chrome 扩展改走本地网络解析，或直接打开原作品。",
           retryRecommended: false,
+          openOriginalRecommended: true,
+          checkAuthRecommended: false,
+        };
+      }
+      if (/fb\.watch/i.test(rawMsg)) {
+        return {
+          category,
+          title: isEn ? "Short Link Needs Browser Expansion" : "短链需在浏览器展开",
+          hint: isEn
+            ? "Open this fb.watch link in your browser first, copy the expanded facebook.com video URL from the address bar, and paste it here."
+            : "请先在浏览器中打开该 fb.watch 短链，复制地址栏展开后的完整 facebook.com 视频链接再粘贴解析。",
+          retryRecommended: Boolean(input.retryable),
+          openOriginalRecommended: true,
+          checkAuthRecommended: false,
+        };
+      }
+      if (/\bDRM\b|数字版权保护/i.test(rawMsg)) {
+        return {
+          category,
+          title: isEn ? "DRM-Protected Content" : "内容受 DRM 加密保护",
+          hint: isEn
+            ? "DokiTool strictly does not bypass DRM protection. Please watch this post directly on the original platform."
+            : "DokiTool 严格不绕过 DRM 版权加密保护，请直接打开原平台观看。",
+          retryRecommended: Boolean(input.retryable),
+          openOriginalRecommended: true,
+          checkAuthRecommended: false,
+        };
+      }
+      if (/地区访问限制|geo[- ]?restricted|unavailable in your region/i.test(rawMsg)) {
+        return {
+          category,
+          title: isEn ? "Region-Restricted Content" : "内容存在地区限制",
+          hint: isEn
+            ? "This post is restricted to specific regions and cannot be accessed from the current server exit. Open the original link to check availability."
+            : "该内容仅限特定地区访问，当前服务出口节点无法读取；建议直接打开原作品查看。",
+          retryRecommended: Boolean(input.retryable),
+          openOriginalRecommended: true,
+          checkAuthRecommended: false,
+        };
+      }
+      const isHardPolicyRestriction =
+        input.retryable === false &&
+        (code === "LOGIN_REQUIRED" ||
+          /年龄限制|age[- ]?restricted|会员|members[- ]?only|私密|private|敏感内容|marked sensitive|需要登录，暂不支持|无凭据解析|requires sign-in|login-only/i.test(
+            rawMsg,
+          ));
+      const isPolicyMessage =
+        /年龄限制|age[- ]?restricted|会员|members[- ]?only|私密视频|private video|敏感内容|marked sensitive|需要登录，暂不支持|login-only/i.test(
+          rawMsg,
+        );
+      if (isHardPolicyRestriction || isPolicyMessage) {
+        return {
+          category,
+          title: isEn ? "Account or Age Restriction" : "内容需登录或受权限限制",
+          hint: isEn
+            ? "DokiTool stays strictly zero-cookie and does not access private, age-gated, member-only, or login-only posts. Open the original link directly to view it."
+            : "DokiTool 坚持零 Cookie 匿名边界，不支持解析私密、年龄限制、会员专属或仅登录可见的内容，请直接打开原作品查看。",
+          retryRecommended: Boolean(input.retryable),
           openOriginalRecommended: true,
           checkAuthRecommended: false,
         };
@@ -250,11 +309,15 @@ export function resolveErrorGuidance(input: ErrorGuidanceInput): ErrorGuidance {
         hint:
           client === "extension"
             ? isEn
-              ? "The platform blocked this anonymous request (risk control or login wall). Try switching network/node, retrying later, or opening the original post directly."
-              : "上游平台拦截了当前无 Cookie 请求（风控或登录墙）；可尝试更换网络节点、稍后重试，或直接打开原作品查看。"
-            : isEn
-              ? "The platform restricted this anonymous server request. Try the Chrome MV3 extension (if supported), retry later, or open the original post."
-              : "上游平台限制了当前无 Cookie 解析请求；可尝试使用官方 Chrome 扩展、稍后重试，或直接打开原作品。",
+              ? "The platform blocked this anonymous request (risk control or verification wall). Try switching network/node, retrying later, or opening the original post directly."
+              : "上游平台拦截了当前无 Cookie 请求（风控或人机验证）；可尝试更换网络节点、稍后重试，或直接打开原作品查看。"
+            : input.retryable === false
+              ? isEn
+                ? "The platform restricted anonymous server access for this link. Check public visibility by opening the original post, or retry later."
+                : "上游平台限制了当前无 Cookie 解析请求；建议先打开原作品确认公开可见性，或稍后再试。"
+              : isEn
+                ? "The platform restricted this anonymous server request. Try retrying shortly, use the Chrome MV3 extension if supported for this platform, or open the original post."
+                : "上游平台限制了当前无 Cookie 解析请求；可稍后重试、在支持的平台使用官方 Chrome 扩展，或直接打开原作品。",
         retryRecommended: Boolean(input.retryable),
         openOriginalRecommended: true,
         checkAuthRecommended: false,
@@ -273,24 +336,34 @@ export function resolveErrorGuidance(input: ErrorGuidanceInput): ErrorGuidance {
         checkAuthRecommended: false,
       };
 
-    case "content_unavailable":
+    case "content_unavailable": {
+      const rawMsg = String(input.message || "");
+      const isLiveUnsupported = /直播|livestream|live stream/i.test(rawMsg);
       return {
         category,
-        title:
-          code === "NO_MEDIA"
+        title: isLiveUnsupported
+          ? isEn
+            ? "Livestreams Not Supported"
+            : "暂不支持直播流解析"
+          : code === "NO_MEDIA"
             ? isEn
               ? "No Downloadable Media Found"
               : "未检测到可下载媒体"
             : isEn
               ? "Post Unavailable or Private"
               : "作品不可访问或无可用媒体",
-        hint: isEn
-          ? "The post may be deleted, private, login-only, or text-only. Open the original link to verify public visibility."
-          : "该链接可能已删除、设为私密/仅登录可见或不含音视频/图片媒体；建议先打开原作品确认公开可见性，重复重试通常无法恢复。",
+        hint: isLiveUnsupported
+          ? isEn
+            ? "Live, upcoming, and ended livestream pages cannot be downloaded. Wait until a published VOD replay is available, or open the original link."
+            : "暂不支持直播中、尚未开播或刚下播的直播页；请等待生成正式回放视频后再试，或直接打开原作品。"
+          : isEn
+            ? "The post may be deleted, private, login-only, or text-only. Open the original link to verify public visibility."
+            : "该链接可能已删除、设为私密/仅登录可见或不含音视频/图片媒体；建议先打开原作品确认公开可见性，重复重试通常无法恢复。",
         retryRecommended: false,
         openOriginalRecommended: true,
         checkAuthRecommended: false,
       };
+    }
 
     case "service_unavailable":
       return {
@@ -352,9 +425,3 @@ export function resolveErrorGuidance(input: ErrorGuidanceInput): ErrorGuidance {
       };
   }
 }
-
-export {
-  type FormattedMediaWarning,
-  formatMediaWarning,
-  formatMediaWarnings,
-} from "./resultFormatters";

@@ -3469,6 +3469,7 @@ test('#91 PR1 item 5: App.vue renders top open-in-system-browser banner only for
   const ytMod = await vite.ssrLoadModule('/src/utils/youtubeHelperCore.js');
   const stateMod = await vite.ssrLoadModule('/src/ssr/initialState.ts');
   const routesMod = await vite.ssrLoadModule('/src/seo/routes.ts');
+  const headMetaMod = await vite.ssrLoadModule('/src/seo/headMeta.ts');
   const landingLoaderMod = await vite.ssrLoadModule('/src/seo/platformLandingLoader.ts');
   const appSource = await readFile(new URL('../src/App.vue', import.meta.url), 'utf8');
   const { descriptor } = parse(appSource);
@@ -3506,6 +3507,7 @@ test('#91 PR1 item 5: App.vue renders top open-in-system-browser banner only for
     if (id === './utils/youtubeHelperCore') return ytMod;
     if (id === './ssr/initialState') return stateMod;
     if (id === './seo/routes') return routesMod;
+    if (id === './seo/headMeta') return headMetaMod;
     if (id === './seo/platformLandingLoader') return landingLoaderMod;
     return req(id);
   }, mod, mod.exports);
@@ -3608,6 +3610,7 @@ test('App.vue lazy-loads youtubeHelperCore, useMediaDownload, and DownloadCard w
   const storeMod = await vite.ssrLoadModule('/src/stores/video.ts');
   const stateMod = await vite.ssrLoadModule('/src/ssr/initialState.ts');
   const routesMod = await vite.ssrLoadModule('/src/seo/routes.ts');
+  const headMetaMod = await vite.ssrLoadModule('/src/seo/headMeta.ts');
   const landingLoaderMod = await vite.ssrLoadModule('/src/seo/platformLandingLoader.ts');
   const appSource = await readFile(new URL('../src/App.vue', import.meta.url), 'utf8');
   const { descriptor } = parse(appSource);
@@ -3682,6 +3685,7 @@ test('App.vue lazy-loads youtubeHelperCore, useMediaDownload, and DownloadCard w
       }
       if (id === './ssr/initialState') return stateMod;
       if (id === './seo/routes') return routesMod;
+      if (id === './seo/headMeta') return headMetaMod;
       if (id === './seo/platformLandingLoader') return landingLoaderMod;
       return req(id);
     }, mod, mod.exports);

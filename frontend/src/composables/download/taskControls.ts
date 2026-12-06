@@ -361,7 +361,20 @@ export function createTaskControls(deps: {
     id: number,
     refresh = false,
   ): Promise<void> {
-    await runRetryAttempt(id, refresh);
+    let effectiveRefresh = refresh;
+    if (!effectiveRefresh) {
+      const current = taskFor(id);
+      if (
+        current &&
+        current.refreshAvailable &&
+        videoRetries.has(id) &&
+        current.extErrorCode === "MEDIA_URL_EXPIRED" &&
+        (current.status === "failed" || current.status === "interrupted")
+      ) {
+        effectiveRefresh = true;
+      }
+    }
+    await runRetryAttempt(id, effectiveRefresh);
   }
 
   async function handleRetryFailedDownloads(ids?: number[]): Promise<void> {

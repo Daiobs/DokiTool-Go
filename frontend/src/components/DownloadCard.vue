@@ -223,6 +223,11 @@ const copyTiming = async () => {
   } catch { copyHint.value = isEn.value ? 'Select text above to copy' : '可选中上方文本复制' }
 }
 
+const isAttentionRequired = (item) =>
+  !item.recoveryExpired && ['failed', 'interrupted', 'manual'].includes(item.status)
+const shouldAutoExpandDetails = (item) => isActive(item) || isAttentionRequired(item)
+const hasAttentionRequired = computed(() => props.downloads.some(isAttentionRequired))
+
 // The panel owns presentation only. Folding never changes a transfer or its history.
 const preferenceKey = 'dokitool.download-panel'
 const expanded = ref(props.downloads.some((item) => isActive(item) || item.status === 'manual'))
@@ -243,8 +248,8 @@ onMounted(() => {
     if (saved) expanded.value = saved === 'expanded'
   } catch { /* Private browsing must not disable the panel. */ }
 })
-watch(() => props.downloads.filter(item => isActive(item) || item.status === 'manual').map(item => item.id), (ids, previous) => {
-  if (!manuallyCollapsed.value && ids.some(id => !previous.includes(id))) expanded.value = true
+watch(() => props.downloads.filter(item => isActive(item) || isAttentionRequired(item)).map(item => `${item.id}:${item.status}`), (keys, previous) => {
+  if (!manuallyCollapsed.value && keys.some(key => !previous.includes(key))) expanded.value = true
 })
 watch(() => props.downloads.length, (count) => {
   // Removing the last focused/hovered row need not dispatch leave events.
@@ -254,9 +259,9 @@ watch(() => props.downloads.length, (count) => {
     expanded.value = false
   }
 })
-watch([expanded, activeCount, hovered, focused], () => {
+watch([expanded, activeCount, hasAttentionRequired, hovered, focused], () => {
   stopCollapseTimer()
-  if (expanded.value && !activeCount.value && !hovered.value && !focused.value) {
+  if (expanded.value && !activeCount.value && !hasAttentionRequired.value && !hovered.value && !focused.value) {
     collapseTimer = setTimeout(() => { expanded.value = false }, 5000)
   }
 })
@@ -406,7 +411,7 @@ onBeforeUnmount(stopCollapseTimer)
             </div>
           </div>
 
-          <details :open="isActive(item)" class="download-details">
+          <details :open="shouldAutoExpandDetails(item)" class="download-details">
             <summary :hidden="isActive(item)" class="mt-1 text-xs text-slate-500 dark:text-slate-400 cursor-pointer">{{ isEn ? 'View details' : '查看详情' }}</summary>
             <div v-if="item.status === 'completed'" class="text-xs text-slate-500 mt-2">
               {{

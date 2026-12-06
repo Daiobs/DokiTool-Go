@@ -19,6 +19,7 @@ const props = defineProps({
   parseError: String,
   parseErrorCode: { type: String, default: '' },
   parseErrorStatus: { type: Number, default: undefined },
+  parseErrorRetryable: { type: Boolean, default: undefined },
   parseErrorRetryAfter: { type: Number, default: undefined },
   parseStatusText: { type: String, default: '' },
   platformMismatch: { type: Boolean, default: false },
@@ -102,9 +103,11 @@ const content = {
     paste: '粘贴',
     clear: '清空输入',
     cancel: '取消解析',
-    error: '解析失败',
+    error: '重新解析',
     errorTitle: '解析没有完成',
     errorHint: '请检查作品是否公开可访问，或切换平台后再试一次。',
+    retryAction: '重试解析',
+    openOriginal: '打开原链接',
     switchAllRetry: '切回「所有平台」并重新解析',
     installExtension: '安装 Chrome 官方扩展',
     upgradeExtension: '升级 Chrome 官方扩展',
@@ -133,9 +136,11 @@ const content = {
     paste: 'Paste',
     clear: 'Clear input',
     cancel: 'Cancel',
-    error: 'Failed',
+    error: 'Retry',
     errorTitle: 'Parsing did not finish',
     errorHint: 'Check that the post is public, or switch platform and try again.',
+    retryAction: 'Retry parse',
+    openOriginal: 'Open original link',
     switchAllRetry: 'Switch to "All" & Retry',
     installExtension: 'Install Chrome Extension',
     upgradeExtension: 'Upgrade Chrome Extension',
@@ -179,12 +184,27 @@ const errorGuidance = computed(() => {
     code: props.parseErrorCode,
     status: props.parseErrorStatus,
     message: props.parseError,
+    retryable: props.parseErrorRetryable,
     retryAfterSeconds: props.parseErrorRetryAfter,
     locale: props.locale || 'zh-CN',
     client: 'web',
     extensionAction: props.extensionAction || '',
     platformMismatch: props.platformMismatch,
   })
+})
+
+const safeOriginalErrorUrl = computed(() => {
+  const candidate = extractShareUrl(props.inputUrl || '')
+  if (!candidate) return ''
+  try {
+    const parsed = new URL(candidate)
+    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname) {
+      return parsed.href
+    }
+  } catch {
+    // Ignore invalid input URLs
+  }
+  return ''
 })
 
 const primaryPlatformTabs = computed(() => platformTabs(props.locale || 'zh-CN'))
@@ -362,28 +382,61 @@ const selectPlatform = (tab) => {
               <p class="parse-error-title">{{ errorGuidance?.title || getContent(locale).errorTitle }}</p>
               <p class="parse-error-message">{{ displayParseError }}</p>
               <p class="theme-colors parse-error-hint">{{ errorGuidance?.hint || getContent(locale).errorHint }}</p>
-              <button
-                v-if="platformMismatch"
-                type="button"
-                data-testid="switch-all-retry-btn"
-                :disabled="!isReady || isLoading"
-                class="theme-colors parse-error-action"
-                @click="emit('switch-all-retry')"
+              <div
+                v-if="
+                  platformMismatch ||
+                  extensionAction === 'install' ||
+                  extensionAction === 'upgrade' ||
+                  (errorGuidance?.retryRecommended && safeOriginalErrorUrl) ||
+                  (errorGuidance?.openOriginalRecommended && safeOriginalErrorUrl)
+                "
+                class="parse-error-actions"
               >
-                <AppIcon class="fas fa-redo text-xs"></AppIcon>
-                <span>{{ getContent(locale).switchAllRetry }}</span>
-              </button>
-              <button
-                v-else-if="extensionAction === 'install' || extensionAction === 'upgrade'"
-                type="button"
-                data-testid="parse-error-extension-btn"
-                :disabled="!isReady || isLoading"
-                class="theme-colors parse-error-action"
-                @click="emit('open-extension')"
-              >
-                <AppIcon class="fas fa-download text-xs"></AppIcon>
-                <span>{{ isMobile ? getContent(locale).mobileExtensionGuide : extensionAction === 'upgrade' ? getContent(locale).upgradeExtension : getContent(locale).installExtension }}</span>
-              </button>
+                <button
+                  v-if="platformMismatch"
+                  type="button"
+                  data-testid="switch-all-retry-btn"
+                  :disabled="!isReady || isLoading"
+                  class="theme-colors parse-error-action"
+                  @click="emit('switch-all-retry')"
+                >
+                  <AppIcon class="fas fa-redo text-xs"></AppIcon>
+                  <span>{{ getContent(locale).switchAllRetry }}</span>
+                </button>
+                <button
+                  v-else-if="extensionAction === 'install' || extensionAction === 'upgrade'"
+                  type="button"
+                  data-testid="parse-error-extension-btn"
+                  :disabled="!isReady || isLoading"
+                  class="theme-colors parse-error-action"
+                  @click="emit('open-extension')"
+                >
+                  <AppIcon class="fas fa-download text-xs"></AppIcon>
+                  <span>{{ isMobile ? getContent(locale).mobileExtensionGuide : extensionAction === 'upgrade' ? getContent(locale).upgradeExtension : getContent(locale).installExtension }}</span>
+                </button>
+                <button
+                  v-else-if="errorGuidance?.retryRecommended && safeOriginalErrorUrl"
+                  type="button"
+                  data-testid="parse-error-retry-btn"
+                  :disabled="!isReady || isLoading"
+                  class="theme-colors parse-error-action"
+                  @click="emit('parse')"
+                >
+                  <AppIcon class="fas fa-redo text-xs"></AppIcon>
+                  <span>{{ getContent(locale).retryAction }}</span>
+                </button>
+                <a
+                  v-if="errorGuidance?.openOriginalRecommended && safeOriginalErrorUrl"
+                  data-testid="parse-error-open-original-link"
+                  :href="safeOriginalErrorUrl"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="theme-colors parse-error-action parse-error-action--secondary"
+                >
+                  <AppIcon class="fas fa-external-link-alt text-xs"></AppIcon>
+                  <span>{{ getContent(locale).openOriginal }}</span>
+                </a>
+              </div>
             </div>
           </div>
         </Transition>
@@ -623,11 +676,18 @@ const selectPlatform = (tab) => {
   color: rgba(254, 205, 211, 0.72);
 }
 
+.parse-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.625rem;
+}
+
 .parse-error-action {
   display: inline-flex;
   align-items: center;
   gap: 0.375rem;
-  margin-top: 0.625rem;
   padding: 0.375rem 0.75rem;
   border-radius: 0.625rem;
   border: 1px solid rgba(225, 29, 72, 0.35);
@@ -635,7 +695,28 @@ const selectPlatform = (tab) => {
   color: #ffffff;
   font-size: 0.75rem;
   font-weight: 600;
+  text-decoration: none;
   cursor: pointer;
+}
+
+.parse-error-action--secondary {
+  border-color: rgba(225, 29, 72, 0.28);
+  background-color: rgba(255, 255, 255, 0.85);
+  color: #9f1239;
+}
+
+.parse-error-action--secondary:hover {
+  background-color: #ffffff;
+}
+
+.dark .parse-error-action--secondary {
+  border-color: rgba(251, 113, 133, 0.35);
+  background-color: rgba(136, 19, 55, 0.35);
+  color: #fecdd3;
+}
+
+.dark .parse-error-action--secondary:hover {
+  background-color: rgba(136, 19, 55, 0.55);
 }
 
 .parse-error-action:hover:not(:disabled) {

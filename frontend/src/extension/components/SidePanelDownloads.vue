@@ -469,7 +469,8 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
         <!-- Meta & Speed & Actions Row -->
         <div class="sp-task__row2">
           <div
-            class="sp-task__meta sp-truncate-1"
+            class="sp-task__meta"
+            :class="task.status === 'failed' ? 'sp-task__meta--failed' : 'sp-truncate-1'"
             :title="formatTaskMetaTooltip(task)"
           >
             <template v-if="task.status === 'failed'">
@@ -557,9 +558,20 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
               v-if="isRetryableTask(task)"
               type="button"
               class="sp-btn sp-btn--secondary sp-btn--xs"
+              :title="
+                task.lastErrorCode === 'MEDIA_URL_EXPIRED'
+                  ? isEn
+                    ? 'Automatically refreshes the expired signed URL and retries'
+                    : '自动刷新过期直链并重新下载'
+                  : undefined
+              "
               @click="emit('retry-task', task.taskId)"
             >
-              {{ isEn ? "Retry" : "重试" }}
+              {{
+                task.lastErrorCode === "MEDIA_URL_EXPIRED"
+                  ? isEn ? "Refresh & Retry" : "刷新并重试"
+                  : isEn ? "Retry" : "重试"
+              }}
             </button>
 
             <!-- Graceful Fallback Actions for unwhitelisted CDN or failed direct transfer -->
@@ -953,6 +965,15 @@ async function handleCopyFallback(task: ExtensionDownloadTask) {
   min-width: 110px;
   font-size: 10.5px;
   color: var(--sp-text-muted);
+}
+
+.sp-task__meta--failed {
+  flex: 1 1 100%;
+  min-width: 0;
+  line-height: 1.4;
+  white-space: normal;
+  overflow: visible;
+  word-break: break-word;
 }
 
 .sp-task__err-text {

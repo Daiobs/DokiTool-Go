@@ -3,7 +3,8 @@ const content: Record<string, Record<string, string>> = {
     resultTitle: "解析结果",
     sourceHint: "当前使用源链接直连播放与下载",
     relaySourceHint: "当前通过本站媒体服务播放与下载",
-    playbackFailed: "该视频源无法在本站直接播放，可尝试其他画质或打开原作品。",
+    playbackFailed:
+      "该视频源无法在本站直接播放，但通常仍可直接下载；也可尝试其他画质或打开原作品。",
     openOriginal: "打开原作品",
     downloadSingle: "下载视频",
     downloadSilentVideo: "下载无声视频",
@@ -121,7 +122,7 @@ const content: Record<string, Record<string, string>> = {
     sourceHint: "Using direct source link",
     relaySourceHint: "Playback and downloads use this site’s media service",
     playbackFailed:
-      "This source cannot play directly here. Try another quality or open the original post.",
+      "This source cannot play directly here, but downloading below usually still works. You can also try another quality or open the original post.",
     openOriginal: "Open original post",
     downloadSingle: "Download Video",
     downloadSilentVideo: "Download Silent Video",

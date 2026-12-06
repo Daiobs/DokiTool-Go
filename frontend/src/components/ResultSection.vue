@@ -42,7 +42,10 @@ import {
   resolveWhitelistedExtensionSplitMuxSpec,
   shouldAutoUpgradeDefaultVariant,
 } from "../core/media";
-import { formatMediaWarnings } from "../core/media/resultFormatters";
+import {
+  formatMediaWarnings,
+  localizeVariantTargetReason,
+} from "../core/media/resultFormatters";
 import {
   formatCodecLabel,
   variantLabel,
@@ -870,9 +873,14 @@ const unavailableQualityReason = computed(() => {
   )
     return "";
   const decision = getDownloadTarget(currentItem.value, null, context);
-  return props.locale === "en"
-    ? "No complete downloadable file is currently available."
-    : `暂无可直接下载的完整文件。${"message" in decision ? decision.message : ""}`;
+  const rawReason = "message" in decision ? decision.message : "";
+  if (props.locale === "en") {
+    const localized = localizeVariantTargetReason(rawReason, "en");
+    const safeReason =
+      localized && !/[\u4e00-\u9fff]/.test(localized) ? ` ${localized}` : "";
+    return `No complete downloadable file is currently available.${safeReason}`;
+  }
+  return `暂无可直接下载的完整文件。${rawReason}`;
 });
 const qualityGroups = computed(() =>
   groupVariantsForDisplay(
@@ -961,7 +969,11 @@ const targetMessage = computed(() => {
     );
   }
   if (target.value && "message" in target.value && target.value.message) {
-    if (props.locale === "en" && hasCjk(target.value.message)) {
+    if (props.locale === "en") {
+      const localized = localizeVariantTargetReason(target.value.message, "en");
+      if (localized && !hasCjk(localized)) {
+        return localized;
+      }
       return "This version requires processing before download and cannot play directly here";
     }
     return target.value.message;
@@ -1485,16 +1497,24 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
       <div class="rs-yt-helper-alert-title">
         <AppIcon class="fas fa-exclamation-triangle" />
         <span>{{
-          locale === "en"
-            ? "YouTube requested verification for your current network exit. Switch nodes and retry."
-            : "当前网络出口被 YouTube 要求验证，请更换节点后重试"
+          youtubeHelper?.retryable === false
+            ? locale === "en"
+              ? "This YouTube video requires sign-in (age-restricted, members-only, or private)."
+              : "该 YouTube 视频受账号或权限限制，零 Cookie 模式暂不支持解析"
+            : locale === "en"
+              ? "YouTube requested verification for your current network exit. Switch nodes and retry."
+              : "当前网络出口被 YouTube 要求验证，请更换节点后重试"
         }}</span>
       </div>
       <p class="rs-yt-helper-alert-desc">
         {{
-          locale === "en"
-            ? "This site and helper use cookie-free anonymous requests and never ask for YouTube sign-in or cookies. Switch to an unblocked network exit and parse again."
-            : "本站与 Chrome 扩展均采用无 Cookie 匿名请求，不提供也不要求登录 YouTube 账号或导入 Cookie。请切换至未被风控的网络出口节点后重新点击解析。"
+          youtubeHelper?.retryable === false
+            ? locale === "en"
+              ? "DokiTool stays strictly zero-cookie and never asks for YouTube sign-in or cookies. Open the original link on YouTube to view this video."
+              : "本站与 Chrome 扩展均坚持零 Cookie 匿名边界，不支持解析受年龄、会员或私密权限限制的视频，请直接打开原视频观看。"
+            : locale === "en"
+              ? "This site and helper use cookie-free anonymous requests and never ask for YouTube sign-in or cookies. Switch to an unblocked network exit and parse again."
+              : "本站与 Chrome 扩展均采用无 Cookie 匿名请求，不提供也不要求登录 YouTube 账号或导入 Cookie。请切换至未被风控的网络出口节点后重新点击解析。"
         }}
       </p>
     </div>
