@@ -111,6 +111,9 @@ export async function analyzeDistLoadBudget(
     : Object.keys(manifest).find((key) => manifest[key].name === "useMediaDownload");
   const downloadCardKey = "src/components/DownloadCard.vue";
   const extensionModalKey = "src/components/ExtensionDownloadModal.vue";
+  const platformLandingSectionKey = "src/components/PlatformLandingSection.vue";
+  const platformLandingZhKey = "src/seo/platformLandingContent.zh.ts";
+  const platformLandingEnKey = "src/seo/platformLandingContent.en.ts";
 
   assert.ok(manifest[resultKey]?.isDynamicEntry, "Result UI must remain an independent async chunk");
   assert.ok(manifest[particlesKey]?.isDynamicEntry, "ParticlesCanvas must remain an independent async chunk");
@@ -146,6 +149,15 @@ export async function analyzeDistLoadBudget(
     "Extension download modal must remain an independent async chunk",
   );
   assert.ok(
+    manifest[platformLandingSectionKey]?.isDynamicEntry,
+    "PlatformLandingSection must remain an independent async chunk",
+  );
+  assert.ok(
+    manifest[platformLandingZhKey]?.isDynamicEntry &&
+      manifest[platformLandingEnKey]?.isDynamicEntry,
+    "Platform landing ZH/EN SEO copy catalogs must remain independent async chunks",
+  );
+  assert.ok(
     !keys.has(resultKey) &&
       !keys.has(particlesKey) &&
       !keys.has(streamingZipKey) &&
@@ -169,6 +181,8 @@ export async function analyzeDistLoadBudget(
     "parseErrorI18n",
     "extendedIconPaths",
     "executionPlanner",
+    "PlatformLandingSection",
+    "platformLandingContent",
   ];
   for (const token of forbiddenInitialChunkTokens) {
     assert.ok(

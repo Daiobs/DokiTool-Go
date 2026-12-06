@@ -31,14 +31,32 @@ import {
   homeInitialStateKey,
   isInAppBrowser,
   readBrowserPreferences,
+  readStoredLocalePreference,
   persistPreference,
 } from "./ssr/initialState";
+import {
+  applyClientHeadMeta,
+  buildHomeHeadMeta,
+  buildPlatformHeadMeta,
+  buildRoutePath,
+  isCorePlatformId,
+  normalizeAppLocale,
+  parseAppRoute,
+} from "./seo/routes";
+import {
+  isSafeLocalAssetChunkUrl,
+  loadPlatformLanding,
+} from "./seo/platformLandingLoader";
 
 const initialState = inject(homeInitialStateKey, {
   prerendered: false,
   locale: "zh-CN",
   isDark: false,
   inputUrl: "",
+  platformId: null,
+  platformLanding: null,
+  platformLandingComponent: null,
+  platformLandingLoadFailed: false,
 });
 const isReady = ref(!initialState.prerendered);
 const showInAppBanner = ref(false);
@@ -168,6 +186,35 @@ const DownloadCard = defineAsyncComponent({
     setup: () => () => null,
   },
 });
+const AsyncPlatformLandingSection = defineAsyncComponent(
+  () => import("./components/PlatformLandingSection.vue"),
+);
+const preloadedPlatformLandingComponent = shallowRef(
+  initialState.platformLandingComponent
+    ? markRaw(initialState.platformLandingComponent)
+    : null,
+);
+const activePlatformLandingComponent = computed(
+  () => preloadedPlatformLandingComponent.value || AsyncPlatformLandingSection,
+);
+const activePlatformId = ref(
+  isCorePlatformId(initialState.platformId) ? initialState.platformId : null,
+);
+const platformLanding = shallowRef(initialState.platformLanding ?? null);
+const platformLandingLoadFailed = ref(
+  Boolean(initialState.platformLandingLoadFailed),
+);
+const platformLandingRetrying = ref(false);
+let platformLandingRetryCount = 0;
+let routeNavSeq = 0;
+
+const importPlatformLandingSection = (retryAttempt = 0) => {
+  const sectionChunk = initialState.platformLandingSectionChunk;
+  if (retryAttempt > 0 && isSafeLocalAssetChunkUrl(sectionChunk)) {
+    return import(/* @vite-ignore */ `${sectionChunk}?retry=${retryAttempt}`);
+  }
+  return import("./components/PlatformLandingSection.vue");
+};
 
 const videoStore = useVideoStore();
 const hasShownToast = ref(false);
@@ -539,10 +586,162 @@ const toggleTheme = () => {
   applyDocumentTheme(isDark.value);
 };
 
+const navigateToRoute = async (
+  nextLocale,
+  nextPlatformId,
+  options = {},
+) => {
+  const { historyMode = "push", scrollTop = false } = options;
+  const safeLocale = normalizeAppLocale(nextLocale);
+  const safePlatformId = isCorePlatformId(nextPlatformId)
+    ? nextPlatformId
+    : null;
+  const seq = ++routeNavSeq;
+
+  let loadedLanding = null;
+  let loadedSection = preloadedPlatformLandingComponent.value;
+  let landingFailed = false;
+  if (safePlatformId) {
+    try {
+      const [entry, sectionMod] = await Promise.all([
+        loadPlatformLanding(safeLocale, safePlatformId),
+        loadedSection
+          ? Promise.resolve(null)
+          : import("./components/PlatformLandingSection.vue"),
+      ]);
+      if (seq !== routeNavSeq) return;
+      loadedLanding = entry;
+      if (sectionMod?.default) {
+        loadedSection = markRaw(sectionMod.default);
+        preloadedPlatformLandingComponent.value = loadedSection;
+      }
+    } catch {
+      if (seq !== routeNavSeq) return;
+      const isOnline =
+        typeof navigator === "undefined" || navigator.onLine !== false;
+      const hasActiveSession = Boolean(
+        videoStore.resultData || isDownloading.value || inputUrl.value.trim(),
+      );
+      if (isOnline && !hasActiveSession && typeof window !== "undefined") {
+        // Idle online navigation hitting stale chunk hashes after a deploy:
+        // fall back to full navigation so the browser fetches fresh HTML.
+        window.location.assign(buildRoutePath(safeLocale, safePlatformId));
+        return;
+      }
+      // Offline or active parse/download session: degrade in-place without
+      // losing user input, parsed results, or downloads.
+      landingFailed = true;
+    }
+  }
+
+  const prevPlatformId = activePlatformId.value;
+  locale.value = safeLocale;
+  activePlatformId.value = safePlatformId;
+  platformLanding.value = loadedLanding;
+  platformLandingLoadFailed.value = landingFailed;
+
+  const targetPath = buildRoutePath(safeLocale, safePlatformId);
+  if (
+    historyMode !== "none" &&
+    typeof window !== "undefined" &&
+    window.history
+  ) {
+    const preserveSearch =
+      safePlatformId === prevPlatformId ? (window.location?.search || "") : "";
+    const targetUrl = `${targetPath}${preserveSearch}`;
+    const currentUrl = `${window.location?.pathname || "/"}${window.location?.search || ""}`;
+    if (currentUrl !== targetUrl) {
+      const state = { locale: safeLocale, platformId: safePlatformId };
+      if (historyMode === "replace") {
+        window.history.replaceState(state, "", targetUrl);
+      } else {
+        window.history.pushState(state, "", targetUrl);
+      }
+    }
+  }
+
+  applyClientHeadMeta(
+    loadedLanding
+      ? buildPlatformHeadMeta(loadedLanding)
+      : buildHomeHeadMeta(safeLocale),
+  );
+
+  if (scrollTop && typeof window !== "undefined") {
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+};
+
 const setLocale = (lang) => {
-  locale.value = lang;
-  persistPreference("lang", lang);
-  document.documentElement.lang = lang;
+  const safeLocale = normalizeAppLocale(lang);
+  persistPreference("lang", safeLocale);
+  void navigateToRoute(safeLocale, activePlatformId.value, {
+    historyMode: "push",
+  });
+};
+
+const handleNavigateRoute = ({ locale: targetLocale, platformId }) => {
+  const safeLocale = normalizeAppLocale(targetLocale ?? locale.value);
+  persistPreference("lang", safeLocale);
+  void navigateToRoute(safeLocale, platformId ?? null, {
+    historyMode: "push",
+    scrollTop: true,
+  });
+};
+
+const retryPlatformLanding = async () => {
+  const targetPlatformId = activePlatformId.value;
+  if (!targetPlatformId || platformLandingRetrying.value) return;
+  const targetLocale = normalizeAppLocale(locale.value);
+  const seq = ++routeNavSeq;
+  const attempt = ++platformLandingRetryCount;
+  const fallbackCatalogChunk =
+    targetLocale === initialState.locale
+      ? initialState.platformLandingChunk
+      : null;
+  platformLandingRetrying.value = true;
+  try {
+    const [entry, sectionMod] = await Promise.all([
+      loadPlatformLanding(targetLocale, targetPlatformId, {
+        retryAttempt: attempt,
+        fallbackChunkUrl: fallbackCatalogChunk,
+      }),
+      preloadedPlatformLandingComponent.value
+        ? Promise.resolve(null)
+        : importPlatformLandingSection(attempt),
+    ]);
+    if (seq !== routeNavSeq) return;
+    if (sectionMod?.default) {
+      preloadedPlatformLandingComponent.value = markRaw(sectionMod.default);
+    }
+    platformLanding.value = entry;
+    platformLandingLoadFailed.value = false;
+    applyClientHeadMeta(buildPlatformHeadMeta(entry));
+  } catch {
+    if (seq !== routeNavSeq) return;
+    platformLandingLoadFailed.value = true;
+  } finally {
+    platformLandingRetrying.value = false;
+  }
+};
+
+const reloadCurrentPage = () => {
+  if (typeof window !== "undefined") {
+    window.location.reload();
+  }
+};
+
+const onNetworkOnline = () => {
+  if (platformLandingLoadFailed.value && activePlatformId.value) {
+    void retryPlatformLanding();
+  }
+};
+
+const onPopState = () => {
+  if (typeof window === "undefined") return;
+  const parsed = parseAppRoute(window.location.pathname);
+  void navigateToRoute(parsed.locale, parsed.platformId, {
+    historyMode: "none",
+  });
 };
 
 const onVisibilityOrFocus = () => {
@@ -586,18 +785,32 @@ onMounted(() => {
       .then((ctrl) => ctrl.restoreDownloads())
       .catch(() => {});
   }
-  // Static HTML and the first client render use the same language and controls.
-  // Restore preferences only after hydration; the head bootstrap already applied
-  // the background theme before CSS, without mutating the hydrated subtree.
+  // Static HTML and the first client render use the same URL-derived language.
+  // Restore theme preference after hydration; never overwrite an explicit URL's
+  // locale from navigator.language (only honor a returning user's explicitly
+  // stored 'en' preference when landing on bare '/' without reload/flash).
   const preferences = readBrowserPreferences();
   isDark.value = preferences.isDark;
-  locale.value = preferences.locale;
   applyDocumentTheme(isDark.value);
   document.documentElement.lang = locale.value;
+  if (
+    !activePlatformId.value &&
+    locale.value === "zh-CN" &&
+    !inputUrl.value &&
+    typeof window !== "undefined" &&
+    window.location?.pathname === "/" &&
+    !window.location?.search &&
+    !window.location?.hash &&
+    readStoredLocalePreference() === "en"
+  ) {
+    void navigateToRoute("en", null, { historyMode: "replace" });
+  }
   showInAppBanner.value = isInAppBrowser();
   isReady.value = true;
   document.addEventListener("visibilitychange", onVisibilityOrFocus);
   window.addEventListener("focus", onVisibilityOrFocus);
+  window.addEventListener("popstate", onPopState);
+  window.addEventListener("online", onNetworkOnline);
   window.addEventListener("vite:preloadError", onVitePreloadError);
   void extRuntime.probeExtension();
   extRuntime.scheduleIdleVersionCheck();
@@ -608,6 +821,8 @@ onUnmounted(() => {
   document.documentElement?.classList?.remove?.("theme-switching");
   document.removeEventListener("visibilitychange", onVisibilityOrFocus);
   window.removeEventListener("focus", onVisibilityOrFocus);
+  window.removeEventListener("popstate", onPopState);
+  window.removeEventListener("online", onNetworkOnline);
   window.removeEventListener("vite:preloadError", onVitePreloadError);
   extRuntime.dispose();
 });
@@ -661,12 +876,14 @@ onUnmounted(() => {
     <HeaderNav
       :is-dark="isDark"
       :locale="locale"
+      :active-platform-id="activePlatformId"
       :extension-connected="extensionConnected"
       :extension-version="extensionVersion"
       :latest-extension-version="latestExtensionVersion"
       @toggle-theme="toggleTheme"
       @set-locale="setLocale"
       @open-extension="openExtensionModal"
+      @navigate-route="handleNavigateRoute"
     />
 
     <main class="max-w-7xl mx-auto px-4 pb-8 pt-0 relative z-10">
@@ -684,6 +901,7 @@ onUnmounted(() => {
         :extension-action="extensionErrorAction"
         :locale="locale"
         :current-platform="currentPlatform"
+        :landing-content="platformLanding"
         @parse="parseVideo"
         @cancel="cancelParse"
         @select-platform="selectPlatform"
@@ -739,14 +957,70 @@ onUnmounted(() => {
         />
       </div>
 
-      <PlatformGrid :locale="locale" />
-      <TutorialSection :locale="locale" />
-      <FaqSection :locale="locale" />
+      <component
+        :is="activePlatformLandingComponent"
+        v-if="activePlatformId && platformLanding"
+        :content="platformLanding"
+        :locale="locale"
+        @open-extension="openExtensionModal"
+        @navigate-route="handleNavigateRoute"
+      />
+      <section
+        v-else-if="activePlatformId && platformLandingLoadFailed"
+        data-platform-landing-fallback="true"
+        role="status"
+        class="mx-auto my-6 max-w-4xl rounded-2xl border border-amber-200/80 bg-amber-50/70 px-5 py-4 text-sm text-amber-900 shadow-sm dark:border-amber-700/50 dark:bg-amber-950/30 dark:text-amber-100"
+      >
+        <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <p class="leading-relaxed">
+            {{
+              locale === "en"
+                ? "Platform guide assets could not be loaded right now. Core video parsing and downloads remain ready."
+                : "平台专题说明暂时未能加载，核心解析与下载功能可正常使用。"
+            }}
+          </p>
+          <div class="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              data-platform-landing-retry="true"
+              :disabled="platformLandingRetrying"
+              class="rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-amber-700 disabled:opacity-60"
+              @click="retryPlatformLanding"
+            >
+              {{
+                platformLandingRetrying
+                  ? locale === "en"
+                    ? "Retrying..."
+                    : "重试中..."
+                  : locale === "en"
+                    ? "Retry"
+                    : "重试加载"
+              }}
+            </button>
+            <button
+              type="button"
+              data-platform-landing-reload="true"
+              class="rounded-lg border border-amber-300 px-3.5 py-1.5 text-xs font-medium text-amber-900 transition hover:bg-amber-100/70 dark:border-amber-600 dark:text-amber-100 dark:hover:bg-amber-900/40"
+              @click="reloadCurrentPage"
+            >
+              {{ locale === "en" ? "Reload page" : "刷新页面" }}
+            </button>
+          </div>
+        </div>
+      </section>
+      <PlatformGrid
+        :locale="locale"
+        @navigate-route="handleNavigateRoute"
+      />
+      <TutorialSection v-if="!activePlatformId || !platformLanding" :locale="locale" />
+      <FaqSection v-if="!activePlatformId || !platformLanding" :locale="locale" />
     </main>
 
     <FooterSection
       :locale="locale"
+      :active-platform-id="activePlatformId"
       @open-extension="openExtensionModal"
+      @navigate-route="handleNavigateRoute"
     />
   </div>
 </template>

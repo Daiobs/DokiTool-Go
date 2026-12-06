@@ -11,7 +11,7 @@ before(async () => {
 });
 
 test('built homepage contains the actual content, local visuals and honest controls before JavaScript', async () => {
-  assert.match(html, /<div id="app" data-prerendered="true"><div/);
+  assert.match(html, /<div id="app" data-prerendered="true" data-locale="zh-CN"><div/);
   for (const content of ['轻松解析', '短视频', '支持的平台', '解析教程', 'DokiTool']) assert.ok(html.includes(content));
   assert.match(html, /<input[^>]*data-initial-url[^>]*>/);
   const input = html.match(/<input[^>]*data-initial-url[^>]*>/)[0];
@@ -68,6 +68,18 @@ test('hydration starts with the emitted language while preserving pre-hydration 
   assert.deepEqual(initial, { prerendered: true, locale: 'zh-CN', isDark: false, inputUrl: typed });
   assert.equal(root.querySelector().value, typed, 'capture must not reset the live input');
   assert.equal(state.getClientInitialState({ ...root, querySelector: () => null }).inputUrl, '');
+
+  const enPlatformRoot = {
+    dataset: { prerendered: 'true', locale: 'en', platformId: 'youtube' },
+    querySelector: () => ({ value: '', getAttribute: () => '' }),
+  };
+  assert.deepEqual(state.getClientInitialState(enPlatformRoot), {
+    prerendered: true,
+    locale: 'en',
+    isDark: false,
+    inputUrl: '',
+    platformId: 'youtube',
+  });
 });
 
 test('the real server-rendered homepage has no body teleports to hydrate', async () => {
@@ -181,5 +193,83 @@ test('Post-#37 precompressed static assets: dist/assets/*.js.br and .gz sidecars
       sidecarInfo.size > 0 && sidecarInfo.size < rawInfo.size,
       `${sidecar} (${sidecarInfo.size} B) must be strictly smaller than ${rawName} (${rawInfo.size} B)`,
     );
+  }
+});
+
+test('multi-page SSG emits all 34 static HTML pages with unique metadata, bidirectional hreflang, single H1, identical CSP bootstrap hash, and zero CJK on EN pages', async () => {
+  const corePlatforms = JSON.parse(await readFile(new URL('../../backend/config/platforms.json', import.meta.url), 'utf8'));
+  const homeBootstrap = html.match(/<script id="dokitool-theme-bootstrap">([\s\S]*?)<\/script>/)?.[1];
+  assert.ok(homeBootstrap, 'home page must contain theme bootstrap');
+
+  const routeSpecs = [
+    { rel: 'index.html', locale: 'zh-CN', platformId: null, canonical: 'https://snap.dokitool.com/', zhUrl: 'https://snap.dokitool.com/', enUrl: 'https://snap.dokitool.com/en/' },
+    { rel: 'en/index.html', locale: 'en', platformId: null, canonical: 'https://snap.dokitool.com/en/', zhUrl: 'https://snap.dokitool.com/', enUrl: 'https://snap.dokitool.com/en/' },
+    ...corePlatforms.flatMap((p) => [
+      { rel: `${p.id}/index.html`, locale: 'zh-CN', platformId: p.id, canonical: `https://snap.dokitool.com/${p.id}/`, zhUrl: `https://snap.dokitool.com/${p.id}/`, enUrl: `https://snap.dokitool.com/en/${p.id}/` },
+      { rel: `en/${p.id}/index.html`, locale: 'en', platformId: p.id, canonical: `https://snap.dokitool.com/en/${p.id}/`, zhUrl: `https://snap.dokitool.com/${p.id}/`, enUrl: `https://snap.dokitool.com/en/${p.id}/` },
+    ]),
+  ];
+  assert.equal(routeSpecs.length, 34);
+
+  const seenTitles = new Set();
+  for (const spec of routeSpecs) {
+    const pageHtml = await readFile(new URL(`../dist/${spec.rel}`, import.meta.url), 'utf8');
+    assert.match(pageHtml, new RegExp(`<html lang="${spec.locale}"`), `${spec.rel} html lang mismatch`);
+    const title = pageHtml.match(/<title>(.*?)<\/title>/s)?.[1] ?? '';
+    assert.ok(title.length > 5, `${spec.rel} missing title`);
+    assert.equal(seenTitles.has(title), false, `Duplicate <title> across SSG pages: ${title}`);
+    seenTitles.add(title);
+
+    const h1Count = [...pageHtml.matchAll(/<h1\b[^>]*>/gi)].length;
+    assert.equal(h1Count, 1, `${spec.rel} must have exactly one semantic <h1>, got ${h1Count}`);
+
+    assert.deepEqual(
+      [...pageHtml.matchAll(/<link\s+rel="canonical"\s+href="([^"]+)"/g)].map(m => m[1]),
+      [spec.canonical],
+      `${spec.rel} canonical mismatch`,
+    );
+    assert.deepEqual(
+      [...pageHtml.matchAll(/<link\s+rel="alternate"\s+hreflang="([^"]+)"\s+href="([^"]+)"/g)].map(m => [m[1], m[2]]),
+      [
+        ['zh-CN', spec.zhUrl],
+        ['en', spec.enUrl],
+        ['x-default', spec.enUrl],
+      ],
+      `${spec.rel} hreflang mismatch`,
+    );
+
+    const pageBootstrap = pageHtml.match(/<script id="dokitool-theme-bootstrap">([\s\S]*?)<\/script>/)?.[1];
+    assert.equal(pageBootstrap, homeBootstrap, `${spec.rel} theme bootstrap must stay byte-identical for Caddy CSP hash`);
+    assert.doesNotMatch(pageHtml, /<!--teleport (?:start|end|anchor)/, `${spec.rel} leaked teleport anchor`);
+
+    const ldBlocks = [...pageHtml.matchAll(/<script\s+type="application\/ld\+json">([\s\S]*?)<\/script>/g)];
+    assert.equal(ldBlocks.length, 1, `${spec.rel} must emit exactly one JSON-LD script`);
+    const ld = JSON.parse(ldBlocks[0][1]);
+    assert.equal(ld['@context'], 'https://schema.org');
+    for (const node of ld['@graph']) {
+      for (const forbidden of ['aggregateRating', 'review', 'potentialAction']) {
+        assert.equal(node[forbidden], undefined, `${spec.rel} JSON-LD must not invent ${forbidden}`);
+      }
+    }
+
+    if (spec.platformId) {
+      assert.ok(pageHtml.includes(`data-platform-id="${spec.platformId}"`), `${spec.rel} missing data-platform-id`);
+      assert.ok(pageHtml.includes(`data-platform-landing="${spec.platformId}"`), `${spec.rel} missing PlatformLandingSection SSR markup`);
+      const types = new Set(ld['@graph'].map(n => n['@type']));
+      assert.ok(types.has('FAQPage') && types.has('BreadcrumbList'), `${spec.rel} JSON-LD must declare FAQPage and BreadcrumbList`);
+    }
+
+    if (spec.locale === 'en') {
+      const enAuditHtml = pageHtml
+        .replace(/<!--[\s\S]*?-->/g, '')
+        .replace(/\sdata-reserve-zh="[^"]*"/g, '')
+        .replace(/<option[^>]*value="zh-CN"[^>]*>中文<\/option>/g, '');
+      assert.equal(
+        /[\u4e00-\u9fff]/.test(enAuditHtml),
+        false,
+        `English SSG page ${spec.rel} leaked CJK characters: ${JSON.stringify(enAuditHtml.match(/[\u4e00-\u9fff]+/g))}`,
+      );
+    }
+    assert.equal(/\b2k\b/i.test(pageHtml), false, `SSG page ${spec.rel} must not contain 2K marketing copy`);
   }
 });

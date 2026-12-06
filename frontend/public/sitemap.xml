@@ -1,6 +1,207 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">
   <url>
     <loc>https://snap.dokitool.com/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/en/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/douyin/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/douyin/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/douyin/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/douyin/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/en/douyin/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/douyin/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/douyin/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/douyin/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/kuaishou/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/kuaishou/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/kuaishou/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/kuaishou/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/en/kuaishou/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/kuaishou/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/kuaishou/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/kuaishou/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/bilibili/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/bilibili/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/bilibili/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/bilibili/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/en/bilibili/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/bilibili/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/bilibili/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/bilibili/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/xiaohongshu/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/xiaohongshu/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/xiaohongshu/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/xiaohongshu/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/en/xiaohongshu/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/xiaohongshu/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/xiaohongshu/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/xiaohongshu/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/toutiao/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/toutiao/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/toutiao/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/toutiao/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/en/toutiao/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/toutiao/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/toutiao/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/toutiao/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/weibo/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/weibo/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/weibo/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/weibo/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/en/weibo/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/weibo/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/weibo/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/weibo/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/pipixia/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/pipixia/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/pipixia/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/pipixia/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/en/pipixia/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/pipixia/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/pipixia/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/pipixia/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/pipigx/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/pipigx/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/pipigx/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/pipigx/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/en/pipigx/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/pipigx/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/pipigx/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/pipigx/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/zuiyou/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/zuiyou/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/zuiyou/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/zuiyou/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/en/zuiyou/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/zuiyou/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/zuiyou/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/zuiyou/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/pinterest/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/pinterest/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/pinterest/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/pinterest/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/en/pinterest/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/pinterest/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/pinterest/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/pinterest/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/tiktok/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/tiktok/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/tiktok/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/tiktok/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/en/tiktok/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/tiktok/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/tiktok/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/tiktok/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/x/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/x/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/x/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/x/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/en/x/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/x/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/x/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/x/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/youtube/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/youtube/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/youtube/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/youtube/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/en/youtube/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/youtube/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/youtube/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/youtube/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/instagram/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/instagram/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/instagram/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/instagram/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/en/instagram/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/instagram/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/instagram/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/instagram/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/facebook/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/facebook/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/facebook/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/facebook/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/en/facebook/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/facebook/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/facebook/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/facebook/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/tumblr/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/tumblr/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/tumblr/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/tumblr/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/en/tumblr/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/tumblr/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/tumblr/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/tumblr/" />
   </url>
 </urlset>

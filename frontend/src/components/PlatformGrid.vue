@@ -18,12 +18,13 @@ import facebookArtwork from "../assets/platforms/facebook.svg";
 import tumblrArtwork from "../assets/platforms/tumblr.svg";
 import instagramArtwork from "../assets/platforms/instagram.svg";
 import { supportedPlatforms, platformEnName } from "../utils/platforms";
+import { buildRoutePath, isCorePlatformId } from "../seo/routes";
 
-defineProps({
+const props = defineProps({
   locale: String,
 });
 
-defineEmits(["platform-click"]);
+const emit = defineEmits(["platform-click", "navigate-route"]);
 
 const isPaused = ref(false);
 const failedArtwork = ref({});
@@ -85,16 +86,42 @@ const platformArtwork = {
   },
 };
 const allPlatforms = computed(() =>
-  supportedPlatforms.value.map((platform) => ({
-    ...platform,
-    key: platform.id,
-    url: platform.site_url,
-    english: platformEnName(platform.id, platform.name),
-    desc: `解析${platform.name}媒体`,
-    color: "#8854d0",
-    ...platformArtwork[platform.icon],
-  })),
+  supportedPlatforms.value.map((platform) => {
+    const hasLandingPage = isCorePlatformId(platform.id);
+    const safeLocale = props.locale === "en" ? "en" : "zh-CN";
+    return {
+      ...platform,
+      key: platform.id,
+      hasLandingPage,
+      href: hasLandingPage
+        ? buildRoutePath(safeLocale, platform.id)
+        : platform.site_url,
+      url: platform.site_url,
+      english: platformEnName(platform.id, platform.name),
+      desc: `解析${platform.name}媒体`,
+      color: "#8854d0",
+      ...platformArtwork[platform.icon],
+    };
+  }),
 );
+const onPlatformCardClick = (event, platform) => {
+  if (!platform.hasLandingPage) return;
+  if (
+    event.defaultPrevented ||
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  ) {
+    return;
+  }
+  event.preventDefault();
+  emit("navigate-route", {
+    locale: props.locale === "en" ? "en" : "zh-CN",
+    platformId: platform.id,
+  });
+};
 const getPlatformDisplayName = (locale, platform) =>
   locale === "en" ? platform.english : platform.name;
 const getDesc = (locale, idx) =>
@@ -132,9 +159,10 @@ const duplicatedPlatforms = computed(() => [
           <a
             v-for="(platform, idx) in duplicatedPlatforms"
             :key="`platform-${idx}`"
-            :href="platform.url"
-            target="_blank"
-            rel="noopener noreferrer"
+            :href="platform.href"
+            :target="platform.hasLandingPage ? undefined : '_blank'"
+            :rel="platform.hasLandingPage ? undefined : 'noopener noreferrer'"
+            @click="onPlatformCardClick($event, platform)"
             class="platform-card"
             :aria-hidden="idx >= allPlatforms.length ? true : undefined"
             :tabindex="idx >= allPlatforms.length ? -1 : undefined"

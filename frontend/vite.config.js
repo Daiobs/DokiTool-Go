@@ -5,6 +5,9 @@ import vue from '@vitejs/plugin-vue'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
+const SSG_DEV_ROUTE_RE =
+  /^\/(?:en(?:\/(?:douyin|kuaishou|bilibili|xiaohongshu|toutiao|weibo|pipixia|pipigx|zuiyou|pinterest|tiktok|x|youtube|instagram|facebook|tumblr))?|(?:douyin|kuaishou|bilibili|xiaohongshu|toutiao|weibo|pipixia|pipigx|zuiyou|pinterest|tiktok|x|youtube|instagram|facebook|tumblr))\/?$/
+
 function rewriteMonitorRoute(req, _res, next) {
   if (typeof req.url === 'string') {
     const qIndex = req.url.indexOf('?')
@@ -17,11 +20,24 @@ function rewriteMonitorRoute(req, _res, next) {
   next()
 }
 
+function rewriteDevSsgRoute(req, _res, next) {
+  if (typeof req.url === 'string') {
+    const qIndex = req.url.indexOf('?')
+    const pathname = qIndex >= 0 ? req.url.slice(0, qIndex) : req.url
+    if (SSG_DEV_ROUTE_RE.test(pathname)) {
+      const search = qIndex >= 0 ? req.url.slice(qIndex) : ''
+      req.url = `/index.html${search}`
+    }
+  }
+  next()
+}
+
 function monitorRouteRewritePlugin() {
   return {
     name: 'dokitool-monitor-route-rewrite',
     configureServer(server) {
       server.middlewares.use(rewriteMonitorRoute)
+      server.middlewares.use(rewriteDevSsgRoute)
     },
     configurePreviewServer(server) {
       server.middlewares.use(rewriteMonitorRoute)

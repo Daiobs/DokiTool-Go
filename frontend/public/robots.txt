@@ -1,5 +1,6 @@
 User-agent: *
 Allow: /
 Disallow: /api/
+Disallow: /monitor
 
 Sitemap: https://snap.dokitool.com/sitemap.xml
