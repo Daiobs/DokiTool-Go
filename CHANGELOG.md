@@ -4,6 +4,23 @@ All notable user-facing and operational changes to **DokiTool** are documented i
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) starting from the unified `v0.1.0` formal release baseline. Pre-`0.1.0` migration and engineering history is archived in [docs/HISTORY.md](docs/HISTORY.md).
 
+## [0.1.11] - 2026-12-06
+
+Unified `0.1.11` public-scale anti-abuse & fault-isolation hardening, extension trust-funnel & mobile pure-web UX polish, SSG P3 closure, and release trust-anchor parity release across the Go backend (`dokitool` + `shanghai-resolver` PullBroker isolation), Web SPA (`dokitool-web`, 36 pre-rendered static pages, initial JS **`86.2 KB` gzip / `74.0 KB` Brotli**, initial CSS **`14.4 KB` gzip**), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, 17-file bundle, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
+
+### Highlights
+- **Release Trust-Anchor Principal Parity & SSOT Deduplication (`#173`)**:
+  - Enforced strict `allowed_signers` principal format validation (`[A-Za-z0-9._@+-]{1,128}`, rejecting wildcards, comma-separated multi-principals, and `!` negation) with `(OSError, UnicodeError)` handling across `ops/release/deploy.sh`, `ops/release/rollback.sh`, and `scripts/verify-release-signature.py`.
+  - Deduplicated `scripts/check-ssot-consistency.py` `allowed_signers` parsing onto `scripts/verify-release-signature.py` while retaining explicit symlink checks.
+- **Public-Scale Anti-Abuse, Fault Isolation & Edge Contract Alignment (`#172`)**:
+  - Hardened anonymous admission & fairness: per-IP rate-budget charging on full singleflight coalescing overflow (`inflightPeekFull`), `SlowParse` multi-platform fair rate & per-platform queue cap with max-min active-platform wakeup, bounded negative cache capacity (`negEntries`), and pre-admission bounded finalize body gating (`bodyGate`) so slow POSTs never hold execution slots.
+  - Added YouTube per-challenge singleflight with detached ref-counted `challengeFlightBatch` contexts so leader disconnects never abort surviving followers while all-caller cancellation cleans up immediately, plus offline steady-state & 100 ms live process-tree RSS capacity profiling (`backend/cmd/loadtest`).
+  - Aligned `ops/examples/snap.caddy` edge `handle @api` timeouts (`response_header_timeout 180s` covering slow-pool & Owner VIP queue+execution budgets) and added `handle_errors` Unified-v1 `413 PAYLOAD_TOO_LARGE` JSON formatting with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`, guarded by `backend/internal/api/snap_caddy_contract_test.go`.
+- **Extension Conversion Funnel, Mobile Pure-Web Polish, SSG P3 Closure & Private-Repo Decoupling (`#174`)**:
+  - Added dedicated bilingual `/extension/` and `/en/extension/` SSG pages (expanding static pre-rendering to 36 pages with synchronized `sitemap.xml` and `llms.txt`), backed by SSOT `frontend/src/core/extensionPermissions.ts` (1:1 verified against `build-extension.mjs` `EXPECTED_PERMISSIONS` and shipped `manifest.json`), single-write clipboard helper (`frontend/src/utils/clipboard.ts`), and private-repo-safe HTTPS SHA-256 verification boundaries (with dynamic public-tree guardrails in `scripts/tests/test_private_repo_readiness.py`).
+  - Polished mobile pure-web UX: share-text URL extraction (`frontend/src/utils/urlExtractor.ts`), expanded in-app WebView detection, cumulative `180 MiB` mobile Blob memory budget with `45s` iOS Safari handoff safety window and `pagehide` reclamation (`frontend/src/downloads/blob.ts`), and responsive gallery/video controls.
+  - Closed remaining SSG P3 items: unified chunk manifest mapping across all 36 pre-rendered pages, negative-cache bypass on chunk retries, and degraded platform fallback head metadata.
+
 ## [0.1.10] - 2026-12-06
 
 Unified `0.1.10` multilingual 34-page SSG & SEO/GEO, Chrome MV3 extension shell i18n, and OpenSSH Ed25519 + SLSA v1 dual-track release signing & private-repo readiness release across the Web SPA (`dokitool-web`, 34 pre-rendered static pages, initial JS **`79.8 KB` gzip / `69.1 KB` Brotli**), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, 17-file bundle with `_locales/{en,zh_CN,zh_TW}`, zero permission-surface changes, zero Go backend production changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
