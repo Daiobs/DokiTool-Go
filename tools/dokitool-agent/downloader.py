@@ -38,7 +38,7 @@ if __package__:
         download_url_chunked_or_stream,
         resume_lock_key,
     )
-    from .file_lock import acquire_path_lock, acquire_path_locks
+    from .file_lock import FileLockTimeoutError, acquire_path_lock, acquire_path_locks
     from .hls_downloader import (
         HLSDownloadError,
         MAX_HLS_CONCURRENCY,
@@ -70,7 +70,7 @@ else:
         download_url_chunked_or_stream,
         resume_lock_key,
     )
-    from file_lock import acquire_path_lock, acquire_path_locks
+    from file_lock import FileLockTimeoutError, acquire_path_lock, acquire_path_locks
     from hls_downloader import (
         HLSDownloadError,
         MAX_HLS_CONCURRENCY,
@@ -814,7 +814,7 @@ def _download_routes_to_staged_part(
                     output_dir, f"{stem}.{_infer_ext(meta, hdrs, final_url, part_path)}", allow_subdirs=False
                 )
             return part_path, final_path, written, False, record_path, transfer_stats
-        except (SecurityError, DownloadError, BudgetYieldError):
+        except (SecurityError, DownloadError, BudgetYieldError, FileLockTimeoutError):
             if not (resume and record_path is not None):
                 _unlink_if_regular(part_path)
             raise
@@ -1806,6 +1806,14 @@ def _structured_item_error(exc: Exception, *, extra_secrets: Sequence[str] = ())
             err_dict["next_step"] = raw_steps[0]
             err_dict["next_steps"] = raw_steps
         return err_dict
+    if isinstance(exc, FileLockTimeoutError):
+        return {
+            "code": exc.code,
+            "category": exc.category,
+            "message": redact_sensitive(str(exc), extra_secrets=extra_secrets),
+            "retryable": exc.retryable,
+            "next_step": redact_sensitive(exc.next_step, extra_secrets=extra_secrets),
+        }
     if isinstance(exc, SecurityError):
         return {
             "code": "SECURITY_ERROR",

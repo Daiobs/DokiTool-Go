@@ -32,7 +32,16 @@ if str(AGENT_DIR) not in sys.path:
     sys.path.insert(0, str(AGENT_DIR))
 
 import file_lock  # noqa: E402
-from file_lock import _LOCK_TABLE, _lock_filename_for_key, acquire_path_lock, acquire_path_locks  # noqa: E402
+from file_lock import (  # noqa: E402
+    DEFAULT_FILE_LOCK_TIMEOUT_SECONDS,
+    ENV_FILE_LOCK_TIMEOUT,
+    FileLockTimeoutError,
+    _LOCK_TABLE,
+    _lock_filename_for_key,
+    acquire_path_lock,
+    acquire_path_locks,
+    resolve_lock_timeout,
+)
 from security import SecurityError  # noqa: E402
 
 
@@ -97,8 +106,8 @@ def _spawn_agent_workers(script: str, args_list: list[list[str]]) -> list[subpro
     return results
 
 
-@unittest.skipIf(file_lock.fcntl is None, "POSIX fcntl cross-process locking requires a POSIX OS")
 class ConcurrentFileIntegrityTests(unittest.TestCase):
+    @unittest.skipIf(file_lock.fcntl is None, "POSIX fcntl cross-process locking requires a POSIX OS")
     def test_cross_process_lock_mutual_exclusion_cleanup_and_symlink_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as raw_tmp:
             out_dir = Path(raw_tmp) / "out"
@@ -173,6 +182,7 @@ for _ in range(rounds):
             self.assertEqual(list(out_dir.iterdir()), [])
             self.assertEqual(len(_LOCK_TABLE), 0)
 
+    @unittest.skipIf(file_lock.fcntl is None, "POSIX fcntl cross-process locking requires a POSIX OS")
     def test_c2_multiprocess_concurrent_resume_downloads_preserve_integrity(self) -> None:
         # 128 KiB deterministic MP4-prefixed payload
         payload = (b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41" + bytes(range(256)) * 512)[: 128 * 1024]
@@ -261,6 +271,7 @@ else:
             srv.shutdown()
             srv.server_close()
 
+    @unittest.skipIf(file_lock.fcntl is None, "POSIX fcntl cross-process locking requires a POSIX OS")
     def test_c3_multiprocess_media_bundle_overwrite_atomic_swap(self) -> None:
         with tempfile.TemporaryDirectory() as raw_tmp:
             out_dir = Path(raw_tmp) / "bundles"
@@ -351,6 +362,7 @@ print("OK")
                 manifest["media"]["sha256"],
             )
 
+    @unittest.skipIf(file_lock.fcntl is None, "POSIX fcntl cross-process locking requires a POSIX OS")
     def test_c3_multiprocess_write_subtitle_files_no_toctou_overwrite(self) -> None:
         with tempfile.TemporaryDirectory() as raw_tmp:
             out_dir = Path(raw_tmp) / "subs"
@@ -468,7 +480,7 @@ with acquire_path_lock(out_dir, "sigkill-recovery-key"):
         import file_lock
 
         class _InterruptingLock:
-            def acquire(self) -> None:
+            def acquire(self, *args: object, **kwargs: object) -> bool:
                 raise KeyboardInterrupt("simulated interrupt while blocked")
 
         key = ("/tmp/test-refcount", ".dokitool.interrupt.lock")
@@ -477,6 +489,179 @@ with acquire_path_lock(out_dir, "sigkill-recovery-key"):
             with self.assertRaises(KeyboardInterrupt):
                 file_lock._acquire_thread_lock(key)
         self.assertNotIn(key, file_lock._LOCK_TABLE)
+
+    def test_resolve_lock_timeout_env_override_and_validation(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(ENV_FILE_LOCK_TIMEOUT, None)
+            self.assertEqual(resolve_lock_timeout(), DEFAULT_FILE_LOCK_TIMEOUT_SECONDS)
+            self.assertEqual(resolve_lock_timeout(2.5), 2.5)
+        with mock.patch.dict(os.environ, {ENV_FILE_LOCK_TIMEOUT: "12.5"}, clear=False):
+            self.assertEqual(resolve_lock_timeout(), 12.5)
+        for bad_env in ("0", "-5", "nan", "inf", "-inf", "not-a-number", "9999"):
+            with mock.patch.dict(os.environ, {ENV_FILE_LOCK_TIMEOUT: bad_env}, clear=False):
+                with self.assertRaises(ValueError, msg=f"expected ValueError for {bad_env!r}"):
+                    resolve_lock_timeout()
+        for bad_arg in (0, -1, float("nan"), float("inf"), True, False, 3601.0):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad_arg!r}"):
+                resolve_lock_timeout(bad_arg)  # type: ignore[arg-type]
+
+    def test_in_process_thread_lock_timeout_rolls_back_refcount(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            out_dir = Path(raw_tmp) / "out"
+            out_dir.mkdir()
+            entered = threading.Event()
+            release = threading.Event()
+            holder_errors: list[BaseException] = []
+
+            def _holder() -> None:
+                try:
+                    with acquire_path_lock(out_dir, "thread-contention-key", timeout=2.0):
+                        entered.set()
+                        release.wait(timeout=5.0)
+                except BaseException as exc:  # pragma: no cover
+                    holder_errors.append(exc)
+
+            t = threading.Thread(target=_holder)
+            t.start()
+            try:
+                self.assertTrue(entered.wait(timeout=5.0))
+                with self.assertRaises(FileLockTimeoutError) as ctx:
+                    with acquire_path_lock(out_dir, "thread-contention-key", timeout=0.08):
+                        pass
+                exc = ctx.exception
+                self.assertEqual(exc.code, "FILE_LOCK_TIMEOUT")
+                self.assertEqual(exc.category, "local_lock_timeout")
+                self.assertTrue(exc.retryable)
+                self.assertEqual(exc.scope, "thread")
+                self.assertNotIn(str(out_dir), str(exc))
+            finally:
+                release.set()
+                t.join(timeout=5.0)
+
+            self.assertEqual(holder_errors, [])
+            self.assertEqual(len(_LOCK_TABLE), 0)
+            self.assertEqual(list(out_dir.iterdir()), [])
+
+    @unittest.skipIf(file_lock.fcntl is None, "POSIX fcntl cross-process locking requires a POSIX OS")
+    def test_cross_process_lock_timeout_preserves_holder_and_multi_lock_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            out_dir = Path(raw_tmp) / "out"
+            out_dir.mkdir()
+            holder_code = """
+import sys, time
+from pathlib import Path
+from file_lock import acquire_path_lock
+
+out_dir = Path(sys.argv[1])
+with acquire_path_lock(out_dir, "lock-b", timeout=5.0) as lock_path:
+    print(lock_path.name, flush=True)
+    time.sleep(30)
+"""
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(AGENT_DIR)
+            proc = subprocess.Popen(
+                [sys.executable, "-c", holder_code, str(out_dir)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            try:
+                assert proc.stdout is not None
+                lock_b_name = proc.stdout.readline().strip()
+                lock_b_path = out_dir / lock_b_name
+                self.assertTrue(lock_b_path.exists())
+
+                # Single-lock acquire must time out cleanly without unlinking holder's lock file.
+                with self.assertRaises(FileLockTimeoutError) as ctx:
+                    with acquire_path_lock(out_dir, "lock-b", timeout=0.08):
+                        pass
+                self.assertEqual(ctx.exception.code, "FILE_LOCK_TIMEOUT")
+                self.assertEqual(ctx.exception.category, "local_lock_timeout")
+                self.assertTrue(ctx.exception.retryable)
+                self.assertEqual(ctx.exception.scope, "process")
+                self.assertNotIn(str(out_dir), str(ctx.exception))
+                self.assertTrue(lock_b_path.exists(), "timed-out waiter must not unlink holder's lock file")
+                self.assertEqual(len(_LOCK_TABLE), 0)
+
+                # Multi-lock acquire (lock-a then lock-b) must roll back lock-a on lock-b timeout.
+                with self.assertRaises(FileLockTimeoutError):
+                    with acquire_path_locks(out_dir, ["lock-b", "lock-a"], timeout=0.08):
+                        pass
+                self.assertEqual([p.name for p in out_dir.iterdir()], [lock_b_name])
+                self.assertEqual(len(_LOCK_TABLE), 0)
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
+            # Once holder exits, next acquire succeeds immediately and leaves zero stray lock files.
+            with acquire_path_lock(out_dir, "lock-b", timeout=1.0):
+                pass
+            self.assertEqual(list(out_dir.iterdir()), [])
+            self.assertEqual(len(_LOCK_TABLE), 0)
+
+    def test_downloader_and_mcp_preserve_structured_file_lock_timeout(self) -> None:
+        import downloader
+        from api_client import DokiToolClient
+        from mcp_server import DokiToolMCPServer
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            out_dir = Path(raw_tmp) / "out"
+            out_dir.mkdir()
+            lock_err = FileLockTimeoutError(".dokitool.deadbeef.lock", timeout_seconds=1.5, scope="process")
+
+            # 1) _download_routes_to_staged_part must re-raise FileLockTimeoutError directly,
+            #    never swallowing it into a CDN DownloadError("timeout_or_network").
+            fake_client = mock.MagicMock(spec=DokiToolClient)
+            fake_client.fetcher = mock.MagicMock()
+            with mock.patch.object(downloader, "download_url_chunked_or_stream", side_effect=lock_err):
+                with self.assertRaises(FileLockTimeoutError):
+                    downloader._download_routes_to_staged_part(
+                        fake_client,
+                        ["https://cdn.example.com/v.mp4"],
+                        out_dir,
+                        "clip",
+                        {"extension": "mp4"},
+                        explicit_filename=None,
+                        max_bytes=1024 * 1024,
+                    )
+
+            # 2) _structured_item_error must emit FILE_LOCK_TIMEOUT / local_lock_timeout / retryable=True.
+            item_err = downloader._structured_item_error(lock_err)
+            self.assertEqual(item_err["code"], "FILE_LOCK_TIMEOUT")
+            self.assertEqual(item_err["category"], "local_lock_timeout")
+            self.assertTrue(item_err["retryable"])
+            self.assertIn("DOKITOOL_AGENT_LOCK_TIMEOUT", item_err["next_step"])
+
+            # 3) MCP server must surface FILE_LOCK_TIMEOUT instead of generic OSError TOOL_ERROR.
+            srv = DokiToolMCPServer(fake_client, allow_write=True, output_dir=out_dir)
+            with mock.patch.object(srv, "_call_tool", side_effect=lock_err):
+                resp = srv.handle_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 77,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "dokitool_download_media",
+                            "arguments": {"url": "https://example.com/video/1"},
+                        },
+                    }
+                )
+            self.assertTrue(resp["result"]["isError"])
+            payload = json.loads(resp["result"]["content"][0]["text"])
+            err_obj = payload["error"]
+            self.assertEqual(err_obj["code"], "FILE_LOCK_TIMEOUT")
+            self.assertEqual(err_obj["category"], "local_lock_timeout")
+            self.assertTrue(err_obj["retryable"])
+            self.assertTrue(err_obj.get("next_steps"))
 
 
 if __name__ == "__main__":

@@ -35,6 +35,7 @@ if __package__:
         triage_media_urls,
     )
     from .downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media
+    from .file_lock import FileLockTimeoutError
     from .media_bundle import (
         DEFAULT_MAX_ASR_WAV_BYTES,
         DEFAULT_MAX_BUNDLE_BYTES,
@@ -86,6 +87,7 @@ else:
         triage_media_urls,
     )
     from downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media
+    from file_lock import FileLockTimeoutError
     from media_bundle import (
         DEFAULT_MAX_ASR_WAV_BYTES,
         DEFAULT_MAX_BUNDLE_BYTES,
@@ -940,6 +942,15 @@ class DokiToolMCPServer:
                     category=exc.category,
                     retryable=exc.retryable,
                     next_steps=(exc.next_steps or None),
+                    extra_secrets=secrets_tuple,
+                )
+            except FileLockTimeoutError as exc:
+                result = _tool_error(
+                    str(exc),
+                    code=exc.code,
+                    category=exc.category,
+                    retryable=exc.retryable,
+                    next_steps=[exc.next_step],
                     extra_secrets=secrets_tuple,
                 )
             except (OSError, RuntimeError) as exc:

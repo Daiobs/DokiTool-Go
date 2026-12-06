@@ -130,7 +130,7 @@ ss -tln | awk -v port=":<LISTEN_PORT>$" '$4 ~ port {print $1, $4}'
 
 #### A2–A3. 产物校验、Caddy 白名单核对、追加哈希静态资源与原子切换
 ```bash
-# 1) 对照 SLSA 验签通过的 release-manifest.json 校验不可变目录二进制与前端产物 SHA-256，并核对 version / catalog
+# 1) 对照 OpenSSH Ed25519 / SLSA v1 验签通过的 release-manifest.json 校验不可变目录二进制与前端产物 SHA-256，并核对 version / catalog
 sha256sum "<RELEASES_ROOT>/<TARGET_SHA>/bin/dokitool"
 "<RELEASES_ROOT>/<TARGET_SHA>/bin/dokitool" version
 "<RELEASES_ROOT>/<TARGET_SHA>/bin/dokitool" catalog >/dev/null
