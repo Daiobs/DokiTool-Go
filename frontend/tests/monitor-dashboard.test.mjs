@@ -3182,3 +3182,129 @@ test("PR 2 observability: busy Shanghai pull worker is NOT offline, 403 maps to 
     false,
   );
 });
+
+test("v0.1.12 C-2 & E-1: cross-node version mismatch alert, traffic stratification, failure attribution, admission rejections, and channel filter", () => {
+  const base = createRichStatsSnapshot();
+  const v0112 = createRichStatsSnapshot({
+    runtime: { ...base.runtime, version: "2116e38829acb9c6551a17c985e016f627771980" },
+    requests: {
+      ...base.requests,
+      by_role: { anonymous: 180, owner: 12, agent: 6, friend: 2 },
+      by_traffic_source: { organic: 190, patrol: 8, smoke: 2 },
+      by_traffic_source_outcome: {
+        organic: { total: 190, ok: 175, failed: 15, rate_limited: 5 },
+        patrol: { total: 8, ok: 7, failed: 1, rate_limited: 0 },
+        smoke: { total: 2, ok: 2, failed: 0, rate_limited: 0 },
+      },
+      failure_attribution: {
+        admission_429: 4,
+        upstream_429: 1,
+        circuit_open: 2,
+        platform_disabled: 0,
+        client_4xx: 3,
+        upstream_failure: 6,
+      },
+    },
+    admission: {
+      ...base.admission,
+      resolve: {
+        active: 1, queued: 0, concurrency_limit: 8, queue_limit: 16,
+        waited: 2, granted: 2, timeout: 0, full: 0, canceled: 0, wait_ms_total: 40, wait_ms_max: 25,
+      },
+      coalesce: {
+        active: 3, queued: 0, concurrency_limit: 32, queue_limit: 0,
+        waited: 0, granted: 0, timeout: 0, full: 0, canceled: 0, wait_ms_total: 0, wait_ms_max: 0,
+      },
+      rejections: {
+        client_rate_limit: 3,
+        client_concurrency: 1,
+        global_rate_limit: 0,
+        platform_rate_limit: 0,
+        platform_concurrency: 0,
+        queue_full: 0,
+        queue_timeout: 0,
+        client_table_full: 0,
+        coalesce_global_limit: 0,
+        coalesce_waiters_full: 2,
+        finalize_body_gate: 0,
+        auth_key_limit: 1,
+        auth_failure_throttle: 0,
+      },
+    },
+    shanghai: {
+      ...base.shanghai,
+      connected_nodes: 2,
+      waiting_workers: 5,
+      worker_versions: [
+        { version: "2116e38829acb9c6551a17c985e016f627771980", connected_nodes: 1, waiting_workers: 3, pending_tasks: 0 },
+        { version: "aaaaaaa111111111111111111111111111111111", connected_nodes: 1, waiting_workers: 2, pending_tasks: 1 },
+      ],
+    },
+  });
+
+  // 1. Validation accepts v0.1.12 fields and rejects malformed optional fields
+  assert.equal(statsTypes.isValidStatsSnapshot(v0112), true);
+  assert.equal(
+    statsTypes.isValidStatsSnapshot({
+      ...v0112,
+      shanghai: { ...v0112.shanghai, worker_versions: [{ version: "", connected_nodes: 1, waiting_workers: 1, pending_tasks: 0 }] },
+    }),
+    false,
+  );
+  assert.equal(
+    statsTypes.isValidStatsSnapshot({
+      ...v0112,
+      requests: { ...v0112.requests, by_role: { anonymous: -1, owner: 0, agent: 0, friend: 0 } },
+    }),
+    false,
+  );
+
+  // 2. Cross-node version alignment and SHANGHAI_VERSION_MISMATCH alert
+  const shSummary = monitorViewModel.summarizeShanghaiNodeHealth(v0112);
+  assert.equal(shSummary.hasVersionMismatch, true);
+  assert.equal(shSummary.workerVersions.length, 2);
+  assert.equal(shSummary.workerVersions[0].alignment, "match");
+  assert.equal(shSummary.workerVersions[1].alignment, "mismatch");
+
+  const health = monitorViewModel.evaluateMonitorHealthAndAlerts(v0112);
+  const mismatchAlert = health.alerts.find((a) => a.code === "SHANGHAI_VERSION_MISMATCH");
+  assert.ok(mismatchAlert, "expected SHANGHAI_VERSION_MISMATCH alert");
+  assert.equal(mismatchAlert.severity, "warn");
+  assert.match(mismatchAlert.detail, /aaaaaaa/);
+
+  // 3. Shanghai telemetry scopes include by_channel (anonymous / owner) and DNS error counters
+  const anonSh = monitorViewModel.buildShanghaiTelemetryViewModel(
+    v0112.shanghai,
+    "anonymous",
+    v0112.runtime.version,
+  );
+  assert.equal(anonSh.scope, "anonymous");
+  assert.equal(anonSh.hasVersionMismatch, true);
+  assert.equal(typeof anonSh.dnsHostTimeouts, "number");
+  assert.equal(typeof anonSh.dnsHostErrors, "number");
+  assert.equal(typeof anonSh.dnsNonPublicRejected, "number");
+
+  // 4. Traffic stratification, failure attribution & admission 429 rejections view model
+  const strat = monitorViewModel.buildTrafficStratificationViewModel(v0112);
+  assert.equal(strat.hasStratification, true);
+  assert.equal(strat.sources[0].key, "organic");
+  assert.equal(strat.sources[0].total, 190);
+  assert.equal(strat.sources[0].ok, 175);
+  assert.equal(strat.sources[0].rateLimited, 5);
+  assert.equal(strat.totalAttributedFailures, 16);
+  assert.equal(strat.totalAdmissionRejections, 7);
+  assert.equal(strat.admissionRejections[0].key, "client_rate_limit");
+  assert.equal(strat.admissionRejections[0].count, 3);
+
+  // 5. Concurrency pools include resolve & coalesce when provided
+  const poolIds = monitorViewModel.buildConcurrencyPoolRows(v0112).map((p) => p.id);
+  assert.ok(poolIds.includes("resolve"));
+  assert.ok(poolIds.includes("coalesce"));
+
+  // 6. Platform Health since_start channel filter separates anonymous vs owner
+  const anonRows = statsTypes.aggregatePlatformHealth(v0112, "since_start", "anonymous");
+  const ownerRows = statsTypes.aggregatePlatformHealth(v0112, "since_start", "owner");
+  const allRows = statsTypes.aggregatePlatformHealth(v0112, "since_start", "all");
+  const sum = (rows) => rows.reduce((acc, r) => acc + r.total, 0);
+  assert.equal(sum(anonRows) + sum(ownerRows), sum(allRows));
+});

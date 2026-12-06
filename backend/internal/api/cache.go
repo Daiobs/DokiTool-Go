@@ -160,13 +160,14 @@ type cacheEntry struct {
 }
 
 type inflightCall struct {
-	done        chan struct{}
-	cancel      context.CancelFunc
-	waiters     int
-	policyGen   uint64
-	abandoned   bool
-	servedStale bool
-	res         cachedResponse
+	done             chan struct{}
+	cancel           context.CancelFunc
+	waiters          int
+	policyGen        uint64
+	abandoned        bool
+	servedStale      bool
+	disabledByConfig bool
+	res              cachedResponse
 }
 
 type parseCache struct {

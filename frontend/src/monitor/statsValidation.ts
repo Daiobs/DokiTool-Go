@@ -5,17 +5,23 @@
 
 import type {
   AdmissionPoolSnapshot,
+  AdmissionRejectionsSnapshot,
   CircuitBreakerPlatformSnapshot,
   DailyStatsBucket,
   HourlyStatsBucket,
+  RequestFailureAttribution,
+  RequestRoleBreakdown,
+  RequestTrafficSourceOutcomeBreakdown,
   RuntimeConfigSnapshot,
   RuntimePolicySummary,
   ShanghaiChannelStats,
   ShanghaiFallbackReasons,
   ShanghaiStageLatency,
   ShanghaiStageTiming,
+  ShanghaiWorkerVersionSnapshot,
   StatsSnapshot,
   TikTokRiskStatsSnapshot,
+  TrafficSourceOutcomeCounts,
   YouTubeHelperStatsSnapshot,
   YTDLPCompartmentPoolSnapshot,
   YTDLPPoolsSnapshot,
@@ -41,6 +47,87 @@ function isValidAdmissionPool(raw: unknown): raw is AdmissionPoolSnapshot {
     isFiniteNum(raw.queued) &&
     isFiniteNum(raw.concurrency_limit) &&
     isFiniteNum(raw.queue_limit)
+  );
+}
+
+function isValidAdmissionRejections(
+  raw: unknown,
+): raw is AdmissionRejectionsSnapshot {
+  if (!isRecord(raw)) return false;
+  return (
+    isNonNegFiniteNum(raw.client_rate_limit) &&
+    isNonNegFiniteNum(raw.client_concurrency) &&
+    isNonNegFiniteNum(raw.global_rate_limit) &&
+    isNonNegFiniteNum(raw.platform_rate_limit) &&
+    isNonNegFiniteNum(raw.platform_concurrency) &&
+    isNonNegFiniteNum(raw.queue_full) &&
+    isNonNegFiniteNum(raw.queue_timeout) &&
+    isNonNegFiniteNum(raw.client_table_full) &&
+    isNonNegFiniteNum(raw.coalesce_global_limit) &&
+    isNonNegFiniteNum(raw.coalesce_waiters_full) &&
+    isNonNegFiniteNum(raw.finalize_body_gate) &&
+    isNonNegFiniteNum(raw.auth_key_limit) &&
+    isNonNegFiniteNum(raw.auth_failure_throttle)
+  );
+}
+
+function isValidRequestRoleBreakdown(raw: unknown): raw is RequestRoleBreakdown {
+  if (!isRecord(raw)) return false;
+  return (
+    isNonNegFiniteNum(raw.anonymous) &&
+    isNonNegFiniteNum(raw.owner) &&
+    isNonNegFiniteNum(raw.agent) &&
+    isNonNegFiniteNum(raw.friend)
+  );
+}
+
+function isValidTrafficSourceOutcomeCounts(
+  raw: unknown,
+): raw is TrafficSourceOutcomeCounts {
+  if (!isRecord(raw)) return false;
+  return (
+    isNonNegFiniteNum(raw.total) &&
+    isNonNegFiniteNum(raw.ok) &&
+    isNonNegFiniteNum(raw.failed) &&
+    isNonNegFiniteNum(raw.rate_limited)
+  );
+}
+
+function isValidTrafficSourceOutcomeBreakdown(
+  raw: unknown,
+): raw is RequestTrafficSourceOutcomeBreakdown {
+  if (!isRecord(raw)) return false;
+  return (
+    isValidTrafficSourceOutcomeCounts(raw.organic) &&
+    isValidTrafficSourceOutcomeCounts(raw.patrol) &&
+    isValidTrafficSourceOutcomeCounts(raw.smoke)
+  );
+}
+
+function isValidFailureAttribution(
+  raw: unknown,
+): raw is RequestFailureAttribution {
+  if (!isRecord(raw)) return false;
+  return (
+    isNonNegFiniteNum(raw.admission_429) &&
+    isNonNegFiniteNum(raw.upstream_429) &&
+    isNonNegFiniteNum(raw.circuit_open) &&
+    isNonNegFiniteNum(raw.platform_disabled) &&
+    isNonNegFiniteNum(raw.client_4xx) &&
+    isNonNegFiniteNum(raw.upstream_failure)
+  );
+}
+
+function isValidShanghaiWorkerVersion(
+  raw: unknown,
+): raw is ShanghaiWorkerVersionSnapshot {
+  if (!isRecord(raw)) return false;
+  return (
+    typeof raw.version === "string" &&
+    raw.version.length > 0 &&
+    isNonNegFiniteNum(raw.connected_nodes) &&
+    isNonNegFiniteNum(raw.waiting_workers) &&
+    isNonNegFiniteNum(raw.pending_tasks)
   );
 }
 
@@ -252,7 +339,10 @@ export function isValidCircuitBreakerPlatform(
     isNonNegFiniteNum(raw.window_failures) &&
     isNonNegFiniteNum(raw.window_total) &&
     typeof raw.open_until === "string" &&
-    typeof raw.disabled_by_config === "boolean"
+    typeof raw.disabled_by_config === "boolean" &&
+    (raw.open_trips === undefined || isNonNegFiniteNum(raw.open_trips)) &&
+    (raw.fast_fail_rejects === undefined ||
+      isNonNegFiniteNum(raw.fast_fail_rejects))
   );
 }
 
@@ -319,6 +409,10 @@ function isValidDailyBucket(raw: unknown): raw is DailyStatsBucket {
   if (
     (raw.synthetic_probe_total !== undefined &&
       !isNonNegFiniteNum(raw.synthetic_probe_total)) ||
+    (raw.synthetic_probe_ok !== undefined &&
+      !isNonNegFiniteNum(raw.synthetic_probe_ok)) ||
+    (raw.synthetic_probe_failed !== undefined &&
+      !isNonNegFiniteNum(raw.synthetic_probe_failed)) ||
     (raw.youtube_finalize_ok !== undefined &&
       !isNonNegFiniteNum(raw.youtube_finalize_ok)) ||
     (raw.youtube_finalize_failed !== undefined &&
@@ -372,11 +466,32 @@ export function isValidStatsSnapshot(raw: unknown): raw is StatsSnapshot {
   }
 
   if (
+    raw.requests.by_role !== undefined &&
+    !isValidRequestRoleBreakdown(raw.requests.by_role)
+  ) {
+    return false;
+  }
+
+  if (
     raw.requests.by_traffic_source !== undefined &&
     (!isRecord(raw.requests.by_traffic_source) ||
       !isNonNegFiniteNum(raw.requests.by_traffic_source.organic) ||
       !isNonNegFiniteNum(raw.requests.by_traffic_source.patrol) ||
       !isNonNegFiniteNum(raw.requests.by_traffic_source.smoke))
+  ) {
+    return false;
+  }
+
+  if (
+    raw.requests.by_traffic_source_outcome !== undefined &&
+    !isValidTrafficSourceOutcomeBreakdown(raw.requests.by_traffic_source_outcome)
+  ) {
+    return false;
+  }
+
+  if (
+    raw.requests.failure_attribution !== undefined &&
+    !isValidFailureAttribution(raw.requests.failure_attribution)
   ) {
     return false;
   }
@@ -424,8 +539,29 @@ export function isValidStatsSnapshot(raw: unknown): raw is StatsSnapshot {
   }
 
   if (
+    raw.admission.resolve !== undefined &&
+    !isValidAdmissionPool(raw.admission.resolve)
+  ) {
+    return false;
+  }
+
+  if (
+    raw.admission.coalesce !== undefined &&
+    !isValidAdmissionPool(raw.admission.coalesce)
+  ) {
+    return false;
+  }
+
+  if (
     raw.admission.generic_slow !== undefined &&
     !isValidAdmissionPool(raw.admission.generic_slow)
+  ) {
+    return false;
+  }
+
+  if (
+    raw.admission.rejections !== undefined &&
+    !isValidAdmissionRejections(raw.admission.rejections)
   ) {
     return false;
   }
@@ -488,7 +624,10 @@ export function isValidStatsSnapshot(raw: unknown): raw is StatsSnapshot {
     typeof raw.shanghai.mode !== "string" ||
     !isFiniteNum(raw.shanghai.waiting_workers) ||
     (raw.shanghai.connected_nodes !== undefined &&
-      !isNonNegFiniteNum(raw.shanghai.connected_nodes))
+      !isNonNegFiniteNum(raw.shanghai.connected_nodes)) ||
+    (raw.shanghai.worker_versions !== undefined &&
+      (!Array.isArray(raw.shanghai.worker_versions) ||
+        !raw.shanghai.worker_versions.every(isValidShanghaiWorkerVersion)))
   ) {
     return false;
   }

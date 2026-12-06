@@ -270,6 +270,8 @@ export type PlatformHealthRange =
   | "30d"
   | "since_start";
 
+export type PlatformChannelFilter = "all" | "anonymous" | "owner";
+
 export type ErrorCodeSeverity = "danger" | "warning" | "muted";
 
 export interface PlatformErrorBadge {
@@ -290,12 +292,14 @@ export interface PlatformHealthRow {
   total: number;
   ok: number;
   failed: number;
+  cacheHits: number | null;
   successRate: number | null;
   excludedCount: number;
   effectiveTotal: number;
   effectiveSuccessRate: number | null;
   topErrors: PlatformErrorBadge[];
   p95Ms: number | null;
+  coldP95Ms: number | null;
 }
 
 export interface TodayVsYesterdaySummary {
@@ -308,6 +312,12 @@ export interface TodayVsYesterdaySummary {
   excludedCount: number;
   effectiveTotal: number;
   effectiveSuccessRate: number | null;
+  syntheticProbeTotal: number;
+  syntheticProbeOk: number;
+  syntheticProbeFailed: number;
+  organicTotal: number;
+  organicOk: number;
+  organicFailed: number;
   cacheHits: number;
   shanghaiHits: number;
   p50Ms: number;
@@ -429,6 +439,13 @@ export function computeTodayVsYesterday(
       ? Number((successRate - yesterdaySuccessRate).toFixed(1))
       : null;
 
+  const syntheticProbeTotal = Math.max(0, today?.synthetic_probe_total ?? 0);
+  const syntheticProbeOk = Math.max(0, today?.synthetic_probe_ok ?? 0);
+  const syntheticProbeFailed = Math.max(0, today?.synthetic_probe_failed ?? 0);
+  const organicTotal = Math.max(0, total - syntheticProbeTotal);
+  const organicOk = Math.max(0, ok - syntheticProbeOk);
+  const organicFailed = Math.max(0, failed - syntheticProbeFailed);
+
   return {
     date: today?.date ?? "",
     yesterdayDate: yesterday?.date ?? null,
@@ -439,6 +456,12 @@ export function computeTodayVsYesterday(
     excludedCount: effective.excludedCount,
     effectiveTotal: effective.effectiveTotal,
     effectiveSuccessRate: effective.effectiveSuccessRate,
+    syntheticProbeTotal,
+    syntheticProbeOk,
+    syntheticProbeFailed,
+    organicTotal,
+    organicOk,
+    organicFailed,
     cacheHits: today?.cache_hits ?? 0,
     shanghaiHits: today?.shanghai_hits ?? 0,
     p50Ms: today?.latency_ms?.p50_ms ?? 0,
@@ -454,6 +477,7 @@ export function computeTodayVsYesterday(
 export function aggregatePlatformHealth(
   stats: StatsSnapshot,
   range: PlatformHealthRange,
+  channelFilter: PlatformChannelFilter = "all",
 ): PlatformHealthRow[] {
   const acc = new Map<
     string,
@@ -461,9 +485,13 @@ export function aggregatePlatformHealth(
       total: number;
       ok: number;
       failed: number;
+      cacheHits: number;
+      hasCacheHits: boolean;
       byCode: Map<string, number>;
       maxP95Ms: number;
       hasP95: boolean;
+      maxColdP95Ms: number;
+      hasColdP95: boolean;
     }
   >();
 
@@ -475,9 +503,13 @@ export function aggregatePlatformHealth(
         total: 0,
         ok: 0,
         failed: 0,
+        cacheHits: 0,
+        hasCacheHits: false,
         byCode: new Map<string, number>(),
         maxP95Ms: 0,
         hasP95: false,
+        maxColdP95Ms: 0,
+        hasColdP95: false,
       };
       acc.set(key, entry);
     }
@@ -488,6 +520,7 @@ export function aggregatePlatformHealth(
     const cells = stats.requests?.by_platform_code_channel ?? [];
     for (const cell of cells) {
       if (!cell || !Number.isFinite(cell.count) || cell.count <= 0) continue;
+      if (channelFilter !== "all" && cell.channel !== channelFilter) continue;
       const entry = ensureEntry(cell.platform);
       entry.total += cell.count;
       const code = (cell.code || "INTERNAL_ERROR").trim().toUpperCase();
@@ -522,10 +555,24 @@ export function aggregatePlatformHealth(
         entry.total += pStats.total;
         entry.ok += pStats.ok || 0;
         entry.failed += pStats.failed || 0;
+        if (typeof pStats.cache_hits === "number" && Number.isFinite(pStats.cache_hits)) {
+          entry.hasCacheHits = true;
+          entry.cacheHits += Math.max(0, pStats.cache_hits);
+        }
         if (Number.isFinite(pStats.p95_ms)) {
           entry.hasP95 = true;
           if (pStats.p95_ms > entry.maxP95Ms) {
             entry.maxP95Ms = pStats.p95_ms;
+          }
+        }
+        if (
+          typeof pStats.cold_p95_ms === "number" &&
+          Number.isFinite(pStats.cold_p95_ms) &&
+          (pStats.cold_ok ?? 0) > 0
+        ) {
+          entry.hasColdP95 = true;
+          if (pStats.cold_p95_ms > entry.maxColdP95Ms) {
+            entry.maxColdP95Ms = pStats.cold_p95_ms;
           }
         }
         if (pStats.by_code && typeof pStats.by_code === "object") {
@@ -564,12 +611,14 @@ export function aggregatePlatformHealth(
       total: entry.total,
       ok: entry.ok,
       failed: entry.failed,
+      cacheHits: entry.hasCacheHits ? entry.cacheHits : null,
       successRate: safeRatePct(entry.ok, entry.total),
       excludedCount: effective.excludedCount,
       effectiveTotal: effective.effectiveTotal,
       effectiveSuccessRate: effective.effectiveSuccessRate,
       topErrors,
       p95Ms: entry.hasP95 ? entry.maxP95Ms : null,
+      coldP95Ms: entry.hasColdP95 ? entry.maxColdP95Ms : null,
     });
   }
 

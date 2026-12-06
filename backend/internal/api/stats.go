@@ -63,6 +63,12 @@ const (
 	chOwnerIdx = 1
 	numCh      = 2
 
+	roleAnonIdx   = 0
+	roleOwnerIdx  = 1
+	roleAgentIdx  = 2
+	roleFriendIdx = 3
+	numRoles      = 4
+
 	srcOrganicIdx = 0
 	srcPatrolIdx  = 1
 	srcSmokeIdx   = 2
@@ -73,11 +79,73 @@ const (
 	numPlatforms       = 17
 
 	outcomeOKIdx          = 0
+	outcomeRateLimitedIdx = 9
 	outcomeInternalErrIdx = 11
 	numOutcomeCodes       = 16
 
 	shanghaiOffsetSeconds int64 = 8 * 3600
 )
+
+type failureAttributionKind uint8
+
+const (
+	failureAttrAuto failureAttributionKind = iota
+	failureAttrAdmission429
+	failureAttrCircuitOpen
+	failureAttrPlatformDisabled
+)
+
+type trafficSourceOutcomeAtomics struct {
+	total       atomic.Uint64
+	ok          atomic.Uint64
+	failed      atomic.Uint64
+	rateLimited atomic.Uint64
+}
+
+func (a *trafficSourceOutcomeAtomics) snapshot() TrafficSourceOutcomeCounts {
+	return TrafficSourceOutcomeCounts{
+		Total:       a.total.Load(),
+		OK:          a.ok.Load(),
+		Failed:      a.failed.Load(),
+		RateLimited: a.rateLimited.Load(),
+	}
+}
+
+type failureAttributionAtomics struct {
+	admission429     atomic.Uint64
+	upstream429      atomic.Uint64
+	circuitOpen      atomic.Uint64
+	platformDisabled atomic.Uint64
+	client4xx        atomic.Uint64
+	upstreamFailure  atomic.Uint64
+}
+
+func (a *failureAttributionAtomics) snapshot() RequestFailureAttribution {
+	return RequestFailureAttribution{
+		Admission429:     a.admission429.Load(),
+		Upstream429:      a.upstream429.Load(),
+		CircuitOpen:      a.circuitOpen.Load(),
+		PlatformDisabled: a.platformDisabled.Load(),
+		Client4xx:        a.client4xx.Load(),
+		UpstreamFailure:  a.upstreamFailure.Load(),
+	}
+}
+
+func roleIdx(role, channel string) int {
+	switch role {
+	case RoleOwner:
+		return roleOwnerIdx
+	case RoleAgent:
+		return roleAgentIdx
+	case RoleFriend:
+		return roleFriendIdx
+	default:
+		if channel == ChannelOwner {
+			return roleOwnerIdx
+		}
+		return roleAnonIdx
+	}
+}
 
 var knownPlatforms = [numPlatforms]string{
 	"douyin",
@@ -323,7 +391,10 @@ type Stats struct {
 	clock     func() time.Time
 
 	outcomes                     [numPlatforms][numOutcomeCodes][numCh]atomic.Uint64
+	roles                        [numRoles]atomic.Uint64
 	trafficSources               [numTrafficSrc]atomic.Uint64
+	trafficSourceOutcomes        [numTrafficSrc]trafficSourceOutcomeAtomics
+	failureAttr                  failureAttributionAtomics
 	parseRequests                atomic.Uint64
 	resolveRequests              atomic.Uint64
 	bilibiliExplicitPartRequests atomic.Uint64
@@ -559,6 +630,8 @@ func (s *Stats) SetRuntimeConfig(cfg RuntimeConfigSnapshot) {
 
 type parseRequestMeta struct {
 	trafficSource        string
+	role                 string
+	failureAttr          failureAttributionKind
 	isResolve            bool
 	bilibiliExplicitPart bool
 	bilibiliMultiPart    bool
@@ -613,6 +686,7 @@ func parseRequestMetaForRequest(r *http.Request, platform string) parseRequestMe
 	}
 	meta := parseRequestMeta{
 		trafficSource: ClassifyTrafficSource(r.UserAgent()),
+		role:          AuthRoleFromContext(r.Context()),
 		isResolve:     r.URL != nil && r.URL.EscapedPath() == "/api/resolve",
 	}
 	if platform == "bilibili" && r.URL != nil && r.URL.RawQuery != "" {
@@ -623,9 +697,45 @@ func parseRequestMetaForRequest(r *http.Request, platform string) parseRequestMe
 	return meta
 }
 
-func (s *Stats) recordRequestMeta(meta parseRequestMeta) bool {
+func (s *Stats) recordFailureAttribution(cIdx int, kind failureAttributionKind) {
+	if cIdx == outcomeOKIdx {
+		return
+	}
+	switch kind {
+	case failureAttrAdmission429:
+		s.failureAttr.admission429.Add(1)
+		return
+	case failureAttrPlatformDisabled:
+		s.failureAttr.platformDisabled.Add(1)
+		return
+	case failureAttrCircuitOpen:
+		s.failureAttr.circuitOpen.Add(1)
+		return
+	}
+	switch knownOutcomeCodes[cIdx] {
+	case "RATE_LIMITED":
+		s.failureAttr.upstream429.Add(1)
+	case "INVALID_INPUT", "UNSUPPORTED_PLATFORM", OutcomeUnauthorized, OutcomeForbidden, "METHOD_NOT_ALLOWED", "SCHEMA_VERSION_MISMATCH":
+		s.failureAttr.client4xx.Add(1)
+	default:
+		s.failureAttr.upstreamFailure.Add(1)
+	}
+}
+
+func (s *Stats) recordRequestMeta(meta parseRequestMeta, channel string, cIdx int) bool {
+	s.roles[roleIdx(meta.role, channel)].Add(1)
 	srcIdx := trafficSourceIdx(meta.trafficSource)
 	s.trafficSources[srcIdx].Add(1)
+	s.trafficSourceOutcomes[srcIdx].total.Add(1)
+	if cIdx == outcomeOKIdx {
+		s.trafficSourceOutcomes[srcIdx].ok.Add(1)
+	} else {
+		s.trafficSourceOutcomes[srcIdx].failed.Add(1)
+		if cIdx == outcomeRateLimitedIdx {
+			s.trafficSourceOutcomes[srcIdx].rateLimited.Add(1)
+		}
+		s.recordFailureAttribution(cIdx, meta.failureAttr)
+	}
 	if meta.isResolve {
 		s.resolveRequests.Add(1)
 	} else {
@@ -654,7 +764,7 @@ func (s *Stats) recordParseWithMeta(platform, code, channel string, meta parseRe
 	cIdx := outcomeCodeIndex(code)
 	ch := channelIdx(channel)
 	s.outcomes[pIdx][cIdx][ch].Add(1)
-	isSynthetic := s.recordRequestMeta(meta)
+	isSynthetic := s.recordRequestMeta(meta, channel, cIdx)
 	s.latency[ch].observe(elapsed)
 	if cIdx == outcomeOKIdx {
 		s.coldLatency[ch].observe(elapsed)
@@ -680,7 +790,7 @@ func (s *Stats) recordStaleParseWithMeta(routePlatform, dynamicPlatform, code, c
 	cIdx := outcomeCodeIndex(code)
 	ch := channelIdx(channel)
 	s.cacheCh[ch].staleHits.Add(1)
-	isSynthetic := s.recordRequestMeta(meta)
+	isSynthetic := s.recordRequestMeta(meta, channel, cIdx)
 	s.latency[ch].observe(elapsed)
 
 	now := s.now()
@@ -721,7 +831,7 @@ func (s *Stats) recordCachedParseWithMeta(routePlatform, dynamicPlatform, code, 
 	cIdx := outcomeCodeIndex(code)
 	ch := channelIdx(channel)
 	s.cacheCh[ch].hits.Add(1)
-	isSynthetic := s.recordRequestMeta(meta)
+	isSynthetic := s.recordRequestMeta(meta, channel, cIdx)
 	s.latency[ch].observe(elapsed)
 
 	now := s.now()
@@ -795,7 +905,7 @@ func (s *Stats) recordDynamicParseWithMeta(platform, code, channel string, meta 
 	}
 	cIdx := outcomeCodeIndex(code)
 	ch := channelIdx(channel)
-	isSynthetic := s.recordRequestMeta(meta)
+	isSynthetic := s.recordRequestMeta(meta, channel, cIdx)
 	s.latency[ch].observe(elapsed)
 	if cIdx == outcomeOKIdx {
 		s.coldLatency[ch].observe(elapsed)

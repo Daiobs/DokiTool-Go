@@ -668,6 +668,8 @@ def check_openapi_structure(
     daily_bucket_props = daily_bucket.get("properties") or {}
     expected_daily_optional = (
         "synthetic_probe_total",
+        "synthetic_probe_ok",
+        "synthetic_probe_failed",
         "youtube_finalize_ok",
         "youtube_finalize_failed",
         "tiktok_finalize_ok",
@@ -766,11 +768,12 @@ def check_openapi_structure(
     )
     cb_snap = comp_schemas.get("CircuitBreakerPlatformSnapshot") or {}
     cb_props = cb_snap.get("properties") or {}
+    expected_cb_optional = ("open_trips", "fast_fail_rejects")
     require(
         cb_snap.get("additionalProperties") is False
         and cb_snap.get("required") == EXPECTED_CIRCUIT_BREAKER_REQUIRED
-        and list(cb_props.keys()) == EXPECTED_CIRCUIT_BREAKER_REQUIRED,
-        "CircuitBreakerPlatformSnapshot must require exact 7 fields with additionalProperties=false",
+        and set(cb_props.keys()) == set(EXPECTED_CIRCUIT_BREAKER_REQUIRED) | set(expected_cb_optional),
+        "CircuitBreakerPlatformSnapshot must require exact 7 fields plus optional cumulative counters with additionalProperties=false",
     )
     require(
         set(cb_props["platform"].get("enum") or []) == set(platform_ids)
@@ -779,7 +782,7 @@ def check_openapi_structure(
         and cb_props["disabled_by_config"].get("type") == "boolean",
         "CircuitBreakerPlatformSnapshot platform/state/disabled_by_config schema mismatch",
     )
-    for int_field in ("consecutive_failures", "window_failures", "window_total"):
+    for int_field in ("consecutive_failures", "window_failures", "window_total") + expected_cb_optional:
         require(
             cb_props[int_field].get("type") == "integer"
             and cb_props[int_field].get("minimum") == 0,
@@ -791,8 +794,8 @@ def check_openapi_structure(
     require(
         gcb_snap.get("additionalProperties") is False
         and gcb_snap.get("required") == EXPECTED_CIRCUIT_BREAKER_REQUIRED
-        and list(gcb_props.keys()) == EXPECTED_CIRCUIT_BREAKER_REQUIRED,
-        "GenericCircuitBreakerSnapshot must require exact 7 fields with additionalProperties=false",
+        and set(gcb_props.keys()) == set(EXPECTED_CIRCUIT_BREAKER_REQUIRED) | set(expected_cb_optional),
+        "GenericCircuitBreakerSnapshot must require exact 7 fields plus optional cumulative counters with additionalProperties=false",
     )
     require(
         gcb_props["platform"].get("enum") == ["ytdlp_generic"]
@@ -800,7 +803,7 @@ def check_openapi_structure(
         and gcb_props["disabled_by_config"].get("type") == "boolean",
         "GenericCircuitBreakerSnapshot platform/state/disabled_by_config schema mismatch",
     )
-    for int_field in ("consecutive_failures", "window_failures", "window_total"):
+    for int_field in ("consecutive_failures", "window_failures", "window_total") + expected_cb_optional:
         require(
             gcb_props[int_field].get("type") == "integer"
             and gcb_props[int_field].get("minimum") == 0,
@@ -826,17 +829,41 @@ def check_openapi_structure(
 
     adm_snap = comp_schemas.get("AdmissionStatsSnapshot") or {}
     adm_props = adm_snap.get("properties") or {}
+    expected_adm_required = ["fast", "slow", "generic_slow", "owner"]
+    expected_adm_optional = ("resolve", "coalesce", "rejections")
     require(
         adm_snap.get("additionalProperties") is False
-        and adm_snap.get("required") == ["fast", "slow", "generic_slow", "owner"]
-        and list(adm_props.keys()) == ["fast", "slow", "generic_slow", "owner"],
-        "AdmissionStatsSnapshot must require fast, slow, generic_slow, owner with additionalProperties=false",
+        and adm_snap.get("required") == expected_adm_required
+        and set(adm_props.keys()) == set(expected_adm_required) | set(expected_adm_optional),
+        "AdmissionStatsSnapshot must require fast, slow, generic_slow, owner plus optional resolve/coalesce/rejections with additionalProperties=false",
     )
-    for pool_key in ("fast", "slow", "generic_slow", "owner"):
+    for pool_key in ("fast", "resolve", "coalesce", "slow", "generic_slow", "owner"):
         require(
             adm_props[pool_key].get("$ref") == "#/components/schemas/AdmissionPoolSnapshot",
             f"AdmissionStatsSnapshot.{pool_key} must reference AdmissionPoolSnapshot",
         )
+    require(
+        adm_props["rejections"].get("$ref") == "#/components/schemas/AdmissionRejectionsSnapshot",
+        "AdmissionStatsSnapshot.rejections must reference AdmissionRejectionsSnapshot",
+    )
+
+    sh_props = (comp_schemas.get("ShanghaiStatsSnapshot") or {}).get("properties") or {}
+    wv_prop = sh_props.get("worker_versions") or {}
+    require(
+        wv_prop.get("type") == "array"
+        and (wv_prop.get("items") or {}).get("$ref") == "#/components/schemas/ShanghaiWorkerVersionSnapshot",
+        "ShanghaiStatsSnapshot.worker_versions must be array of ShanghaiWorkerVersionSnapshot",
+    )
+
+    req_props = (comp_schemas.get("RequestStatsSnapshot") or {}).get("properties") or {}
+    require(
+        req_props.get("by_role", {}).get("$ref") == "#/components/schemas/RequestRoleBreakdown"
+        and req_props.get("by_traffic_source_outcome", {}).get("$ref")
+        == "#/components/schemas/RequestTrafficSourceOutcomeBreakdown"
+        and req_props.get("failure_attribution", {}).get("$ref")
+        == "#/components/schemas/RequestFailureAttribution",
+        "RequestStatsSnapshot optional by_role/by_traffic_source_outcome/failure_attribution refs mismatch",
+    )
 
     require(
         comp_schemas["StatsSnapshot"]["required"] == [

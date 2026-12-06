@@ -426,6 +426,7 @@ func (h *Handler) tryServeFreshCachedParseProbe(w http.ResponseWriter, r *http.R
 	snap := h.currentPolicySnapshot()
 	if snap.IsPlatformDisabled(probe.platform) {
 		res := circuitBreakerOpenResponse(probe.platform, disabledPlatformRetryAfterSeconds)
+		reqMeta.failureAttr = failureAttrPlatformDisabled
 		h.recordParseTelemetry(probe.platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
 		if key != nil {
 			key.recordCachedParseStatus(res.status)
@@ -965,6 +966,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	policySnap := h.currentPolicySnapshot()
 	if policySnap.IsPlatformDisabled(platform) {
 		res := circuitBreakerOpenResponse(platform, disabledPlatformRetryAfterSeconds)
+		reqMeta.failureAttr = failureAttrPlatformDisabled
 		h.recordParseTelemetry(platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
 		writeResponse(w, res)
 		return
@@ -975,6 +977,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		allowed, retryAfterSec, halfOpenGen := h.cb.Allow(platform, h.now())
 		if !allowed {
 			res := circuitBreakerOpenResponse(platform, retryAfterSec)
+			if h.cb.IsDisabled(platform) {
+				reqMeta.failureAttr = failureAttrPlatformDisabled
+			} else {
+				reqMeta.failureAttr = failureAttrCircuitOpen
+			}
 			h.recordParseTelemetry(platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
 			writeResponse(w, res)
 			return
@@ -1139,6 +1146,11 @@ func (h *Handler) serveCachedParse(
 			}
 			h.cache.mu.Unlock()
 			res := circuitBreakerOpenResponse(platform, retryAfterSec)
+			if curSnap.IsPlatformDisabled(platform) {
+				reqMeta.failureAttr = failureAttrPlatformDisabled
+			} else {
+				reqMeta.failureAttr = failureAttrCircuitOpen
+			}
 			h.recordParseTelemetry(platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
 			writeResponse(w, res)
 			return
@@ -1167,6 +1179,9 @@ func (h *Handler) serveCachedParse(
 			h.stats.recordStaleParseWithMeta(platform, call.res.platform, call.res.code, channel, reqMeta, time.Since(wallStart))
 			w.Header().Set("X-DokiTool-Cache", "stale")
 		} else {
+			if call.disabledByConfig {
+				reqMeta.failureAttr = failureAttrPlatformDisabled
+			}
 			h.recordParseTelemetry(platform, call.res.platform, call.res.code, channel, reqMeta, time.Since(wallStart))
 		}
 		writeResponse(w, call.res)
@@ -1256,9 +1271,11 @@ func (h *Handler) runSingleflight(
 		// synchronize with ApplyRuntimeConfig's policy.Store -> purgePlatforms edge.
 		commitSnap := h.currentPolicySnapshot()
 		servedStale := false
+		disabledByConfig := false
 		if !abandoned && ctx.Err() == nil {
 			if commitSnap.IsPlatformDisabled(platform) {
 				res = circuitBreakerOpenResponse(platform, disabledPlatformRetryAfterSeconds)
+				disabledByConfig = true
 			} else if isStaleFallbackTrigger(res) {
 				if staleRes, ok := h.cache.getStaleLocked(key, finishNow, commitSnap.Cache.StaleIfErrorTTL); ok {
 					res = staleRes
@@ -1274,6 +1291,7 @@ func (h *Handler) runSingleflight(
 		}
 		call.res = res
 		call.servedStale = servedStale
+		call.disabledByConfig = disabledByConfig
 		close(call.done)
 		h.cache.mu.Unlock()
 		cancel()

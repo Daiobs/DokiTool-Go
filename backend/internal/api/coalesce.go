@@ -332,8 +332,13 @@ func (p *coalescePool) clientActiveFor(target *pool, ip netip.Addr) int {
 }
 
 func (p *coalescePool) acquire(target *pool, ip netip.Addr, now time.Time, maxClientSlots int) (release func(), retrySeconds int) {
+	release, retrySeconds, _ = p.acquireDetailed(target, ip, now, maxClientSlots)
+	return release, retrySeconds
+}
+
+func (p *coalescePool) acquireDetailed(target *pool, ip netip.Addr, now time.Time, maxClientSlots int) (release func(), retrySeconds int, reason admRejectReason) {
 	if p == nil {
-		return nil, 1
+		return nil, 1, admRejectCoalesceGlobalLimit
 	}
 	key := coalesceClientKey{target: target, ip: ip}
 	p.mu.Lock()
@@ -342,16 +347,16 @@ func (p *coalescePool) acquire(target *pool, ip netip.Addr, now time.Time, maxCl
 	}
 	if maxClientSlots > 0 && p.clients[key] >= maxClientSlots {
 		p.mu.Unlock()
-		return nil, 1
+		return nil, 1, admRejectClientConcurrency
 	}
 	global := p.global.available(now, p.globalBurst, p.globalRate)
 	if global < 1 {
 		p.mu.Unlock()
-		return nil, boundedRetrySeconds(1-global, p.globalRate)
+		return nil, boundedRetrySeconds(1-global, p.globalRate), admRejectCoalesceGlobalLimit
 	}
 	if p.active >= p.globalSlots {
 		p.mu.Unlock()
-		return nil, 1
+		return nil, 1, admRejectCoalesceGlobalLimit
 	}
 	p.global = bucket{tokens: global - 1, at: now}
 	p.active++
@@ -370,7 +375,7 @@ func (p *coalescePool) acquire(target *pool, ip netip.Addr, now time.Time, maxCl
 			}
 			p.mu.Unlock()
 		})
-	}, 0
+	}, 0, admRejectNone
 }
 
 func (p *coalescePool) refundGlobal(now time.Time) {
@@ -526,6 +531,9 @@ func (h *Handler) tryServeCoalescedParseResult(
 					h.stats.recordStaleParseWithMeta(probe.platform, cur.res.platform, cur.res.code, ChannelAnonymous, reqMeta, time.Since(wallStart))
 					w.Header().Set("X-DokiTool-Cache", "stale")
 				} else {
+					if cur.disabledByConfig {
+						reqMeta.failureAttr = failureAttrPlatformDisabled
+					}
 					h.recordParseTelemetry(probe.platform, cur.res.platform, cur.res.code, ChannelAnonymous, reqMeta, time.Since(wallStart))
 				}
 				writeResponse(w, cur.res)

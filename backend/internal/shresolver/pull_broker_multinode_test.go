@@ -717,3 +717,129 @@ func TestPullBrokerInFlightNodeDisconnectTimeoutFallbackAndSiblingRecovery(t *te
 	cancelLegacy()
 	legacyWG.Wait()
 }
+
+func TestPullBrokerWorkerVersionVisibilitySanitizationAndPrivacy(t *testing.T) {
+	b := newTestMultiNodeBroker(t, PullBrokerConfig{MaxCapacity: 32})
+	b.pullWait = 2 * time.Second
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var wg sync.WaitGroup
+	// 2 workers on node sh-a with version sha-v1, 1 worker on sh-b with version sha-v2,
+	// 1 legacy worker (omits version), 1 malformed version header -> both fold to "unknown".
+	claims := []map[string]string{
+		{NodeIDHeader: "sh-secret-a", VersionHeader: "2116e38829acb9c6551a17c985e016f627771980"},
+		{NodeIDHeader: "sh-secret-a", VersionHeader: "2116e38829acb9c6551a17c985e016f627771980"},
+		{NodeIDHeader: "sh-secret-b", VersionHeader: "aaaaaaa111111111111111111111111111111111"},
+		{NodeIDHeader: "sh-legacy"},
+		{NodeIDHeader: "sh-malformed", VersionHeader: "bad space;rm -rf /"},
+	}
+	for _, h := range claims {
+		h := h
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = pullTestRequestWithHeaders(b, ctx, ClaimPath, wireToken, nil, h)
+		}()
+	}
+	waitForPullCount(t, b, len(claims))
+
+	snap := b.ShanghaiStatsSnapshot()
+	if snap.ConnectedNodes != 4 || snap.WaitingWorkers != 5 {
+		t.Fatalf("got connected=%d waiting=%d, want 4/5", snap.ConnectedNodes, snap.WaitingWorkers)
+	}
+	if len(snap.WorkerVersions) != 3 {
+		t.Fatalf("WorkerVersions len = %d, want 3: %+v", len(snap.WorkerVersions), snap.WorkerVersions)
+	}
+	// Highest connected_nodes first ("unknown" has 2 distinct nodes: sh-legacy + sh-malformed).
+	if snap.WorkerVersions[0].Version != UnknownWorkerVersion ||
+		snap.WorkerVersions[0].ConnectedNodes != 2 ||
+		snap.WorkerVersions[0].WaitingWorkers != 2 {
+		t.Fatalf("unexpected top version bucket: %+v", snap.WorkerVersions[0])
+	}
+	// Next highest waiting_workers is sha-v1 (1 node, 2 workers), then sha-v2 (1 node, 1 worker).
+	if snap.WorkerVersions[1].Version != "2116e38829acb9c6551a17c985e016f627771980" ||
+		snap.WorkerVersions[1].ConnectedNodes != 1 ||
+		snap.WorkerVersions[1].WaitingWorkers != 2 {
+		t.Fatalf("unexpected second version bucket: %+v", snap.WorkerVersions[1])
+	}
+	if snap.WorkerVersions[2].Version != "aaaaaaa111111111111111111111111111111111" ||
+		snap.WorkerVersions[2].ConnectedNodes != 1 ||
+		snap.WorkerVersions[2].WaitingWorkers != 1 {
+		t.Fatalf("unexpected third version bucket: %+v", snap.WorkerVersions[2])
+	}
+
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	for _, forbidden := range []string{"sh-secret-a", "sh-secret-b", "sh-legacy", "sh-malformed", "rm -rf"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("serialized snapshot leaked %q: %s", forbidden, string(raw))
+		}
+	}
+	cancel()
+	wg.Wait()
+
+	// Verify > maxReportedWorkerVersions (18 distinct versions) caps cleanly at 16 + "other" without duplicates.
+	capCtx, capCancel := context.WithCancel(t.Context())
+	defer capCancel()
+	var capWG sync.WaitGroup
+	for i := 0; i < 18; i++ {
+		i := i
+		capWG.Add(1)
+		go func() {
+			defer capWG.Done()
+			_ = pullTestRequestWithHeaders(b, capCtx, ClaimPath, wireToken, nil, map[string]string{
+				NodeIDHeader:  fmt.Sprintf("node-%02d", i),
+				VersionHeader: fmt.Sprintf("v0.1.%02d", i),
+			})
+		}()
+	}
+	waitForPullCount(t, b, 18)
+	capSnap := b.ShanghaiStatsSnapshot()
+	if len(capSnap.WorkerVersions) != maxReportedWorkerVersions+1 {
+		t.Fatalf("capped WorkerVersions len = %d, want %d", len(capSnap.WorkerVersions), maxReportedWorkerVersions+1)
+	}
+	last := capSnap.WorkerVersions[len(capSnap.WorkerVersions)-1]
+	if last.Version != workerVersionOther || last.ConnectedNodes != 2 || last.WaitingWorkers != 2 {
+		t.Fatalf("unexpected overflow bucket: %+v", last)
+	}
+	capCancel()
+	capWG.Wait()
+
+	// Verify PullWorker.WithVersion sends sanitized X-DokiTool-Shanghai-Version on /claim and omits invalid values.
+	var seenVersions []string
+	capExec := versionCaptureExec(func(_ context.Context, req fetch.Request) (fetch.Response, error) {
+		seenVersions = append(seenVersions, req.Header.Get(VersionHeader))
+		return fetch.Response{StatusCode: http.StatusNoContent}, nil
+	})
+	w, err := NewPullWorker("https://snap.example.com", wireToken, capExec, noopOriginalProbe{})
+	if err != nil {
+		t.Fatalf("NewPullWorker: %v", err)
+	}
+	w.WithVersion("2116e38829acb9c6551a17c985e016f627771980")
+	if _, err := w.runOnce(t.Context()); err != nil {
+		t.Fatalf("runOnce valid version: %v", err)
+	}
+	w.WithVersion("bad space")
+	if _, err := w.runOnce(t.Context()); err != nil {
+		t.Fatalf("runOnce invalid version: %v", err)
+	}
+	if len(seenVersions) != 2 || seenVersions[0] != "2116e38829acb9c6551a17c985e016f627771980" || seenVersions[1] != "" {
+		t.Fatalf("unexpected claimed VersionHeader values: %#v", seenVersions)
+	}
+}
+
+type versionCaptureExec func(context.Context, fetch.Request) (fetch.Response, error)
+
+func (f versionCaptureExec) Do(ctx context.Context, req fetch.Request) (fetch.Response, error) {
+	return f(ctx, req)
+}
+
+type noopOriginalProbe struct{}
+
+func (noopOriginalProbe) Originals(context.Context, string) ([]unified.Object, error) {
+	return nil, nil
+}

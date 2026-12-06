@@ -2501,6 +2501,130 @@
           }
         }
       },
+      "RequestRoleBreakdown": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "anonymous",
+          "owner",
+          "agent",
+          "friend"
+        ],
+        "properties": {
+          "anonymous": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Parse/resolve requests without API key authentication."
+          },
+          "owner": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Parse/resolve requests authenticated with an owner role API key."
+          },
+          "agent": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Parse/resolve requests authenticated with an agent role API key."
+          },
+          "friend": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Parse/resolve requests authenticated with a friend role API key."
+          }
+        }
+      },
+      "TrafficSourceOutcomeCounts": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "total",
+          "ok",
+          "failed",
+          "rate_limited"
+        ],
+        "properties": {
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ok": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "failed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "rate_limited": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "RequestTrafficSourceOutcomeBreakdown": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "organic",
+          "patrol",
+          "smoke"
+        ],
+        "properties": {
+          "organic": {
+            "$ref": "#/components/schemas/TrafficSourceOutcomeCounts"
+          },
+          "patrol": {
+            "$ref": "#/components/schemas/TrafficSourceOutcomeCounts"
+          },
+          "smoke": {
+            "$ref": "#/components/schemas/TrafficSourceOutcomeCounts"
+          }
+        }
+      },
+      "RequestFailureAttribution": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "admission_429",
+          "upstream_429",
+          "circuit_open",
+          "platform_disabled",
+          "client_4xx",
+          "upstream_failure"
+        ],
+        "properties": {
+          "admission_429": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Parse/resolve HTTP 429 rejections issued by local admission control."
+          },
+          "upstream_429": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Parse/resolve RATE_LIMITED outcomes returned by upstream platforms."
+          },
+          "circuit_open": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Parse/resolve fast-fail rejections issued by an open or saturated half-open circuit breaker."
+          },
+          "platform_disabled": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Parse/resolve fast-fail rejections for platforms manually disabled via runtime config."
+          },
+          "client_4xx": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Non-OK caller input, auth, method, or schema version errors."
+          },
+          "upstream_failure": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Remaining non-OK upstream, content, configuration, or internal failures."
+          }
+        }
+      },
       "RequestStatsSnapshot": {
         "type": "object",
         "additionalProperties": false,
@@ -2518,8 +2642,17 @@
           "by_channel": {
             "$ref": "#/components/schemas/RequestChannelBreakdown"
           },
+          "by_role": {
+            "$ref": "#/components/schemas/RequestRoleBreakdown"
+          },
           "by_traffic_source": {
             "$ref": "#/components/schemas/RequestTrafficSourceBreakdown"
+          },
+          "by_traffic_source_outcome": {
+            "$ref": "#/components/schemas/RequestTrafficSourceOutcomeBreakdown"
+          },
+          "failure_attribution": {
+            "$ref": "#/components/schemas/RequestFailureAttribution"
           },
           "endpoint_signals": {
             "$ref": "#/components/schemas/RequestEndpointSignals"
@@ -2705,6 +2838,79 @@
           }
         }
       },
+      "AdmissionRejectionsSnapshot": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "client_rate_limit",
+          "client_concurrency",
+          "global_rate_limit",
+          "platform_rate_limit",
+          "platform_concurrency",
+          "queue_full",
+          "queue_timeout",
+          "client_table_full",
+          "coalesce_global_limit",
+          "coalesce_waiters_full",
+          "finalize_body_gate",
+          "auth_key_limit",
+          "auth_failure_throttle"
+        ],
+        "properties": {
+          "client_rate_limit": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "client_concurrency": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "global_rate_limit": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "platform_rate_limit": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "platform_concurrency": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "queue_full": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "queue_timeout": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "client_table_full": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "coalesce_global_limit": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "coalesce_waiters_full": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "finalize_body_gate": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "auth_key_limit": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "auth_failure_throttle": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
       "AdmissionStatsSnapshot": {
         "type": "object",
         "additionalProperties": false,
@@ -2718,6 +2924,12 @@
           "fast": {
             "$ref": "#/components/schemas/AdmissionPoolSnapshot"
           },
+          "resolve": {
+            "$ref": "#/components/schemas/AdmissionPoolSnapshot"
+          },
+          "coalesce": {
+            "$ref": "#/components/schemas/AdmissionPoolSnapshot"
+          },
           "slow": {
             "$ref": "#/components/schemas/AdmissionPoolSnapshot"
           },
@@ -2726,6 +2938,9 @@
           },
           "owner": {
             "$ref": "#/components/schemas/AdmissionPoolSnapshot"
+          },
+          "rejections": {
+            "$ref": "#/components/schemas/AdmissionRejectionsSnapshot"
           }
         }
       },
@@ -3148,6 +3363,38 @@
           }
         }
       },
+      "ShanghaiWorkerVersionSnapshot": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "version",
+          "connected_nodes",
+          "waiting_workers",
+          "pending_tasks"
+        ],
+        "properties": {
+          "version": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+            "description": "Sanitized build version/SHA reported by online shanghai-resolver workers ('unknown' for legacy workers omitting the header; 'other' overflow bucket beyond 16 versions)."
+          },
+          "connected_nodes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Distinct active node_id count running this version across waiting and pending leases (zero node IDs exposed)."
+          },
+          "waiting_workers": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pending_tasks": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
       "ShanghaiStatsSnapshot": {
         "type": "object",
         "additionalProperties": false,
@@ -3192,6 +3439,14 @@
             "type": "integer",
             "minimum": 0,
             "description": "Claimed Douyin or Bilibili tasks currently in flight on Shanghai workers."
+          },
+          "worker_versions": {
+            "type": "array",
+            "maxItems": 17,
+            "items": {
+              "$ref": "#/components/schemas/ShanghaiWorkerVersionSnapshot"
+            },
+            "description": "Live shanghai-resolver pull workers grouped strictly by non-sensitive build version/SHA (omitted when zero workers are active; never exposes node IDs)."
           },
           "total": {
             "$ref": "#/components/schemas/ShanghaiChannelStats"
@@ -3617,6 +3872,16 @@
             "minimum": 0,
             "description": "Heuristic count of parse/resolve requests with patrol/smoke User-Agent prefixes recorded on this date (observability only; persisted across restarts)."
           },
+          "synthetic_probe_ok": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Heuristic count of successful (code='OK') patrol/smoke probe requests recorded on this date (persisted across restarts)."
+          },
+          "synthetic_probe_failed": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Heuristic count of failed (non-'OK') patrol/smoke probe requests recorded on this date (persisted across restarts)."
+          },
           "youtube_finalize_ok": {
             "type": "integer",
             "minimum": 0,
@@ -3932,6 +4197,16 @@
           "disabled_by_config": {
             "type": "boolean",
             "description": "Whether this platform is manually forced open via runtime config circuit_breaker.disabled_platforms."
+          },
+          "open_trips": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cumulative transitions into automatic circuit open state since process start."
+          },
+          "fast_fail_rejects": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cumulative requests rejected by this circuit breaker (open, saturated half-open, or config-disabled) since process start."
           }
         }
       },
@@ -3989,6 +4264,16 @@
           "disabled_by_config": {
             "type": "boolean",
             "description": "Whether Tier-2 ytdlp_generic is manually forced open via runtime config circuit_breaker.disabled_platforms."
+          },
+          "open_trips": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cumulative transitions into automatic circuit open state since process start."
+          },
+          "fast_fail_rejects": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cumulative requests rejected by this circuit breaker since process start."
           }
         }
       },

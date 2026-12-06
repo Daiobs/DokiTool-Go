@@ -10,8 +10,41 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Brilliant666/DokiTool-Go/backend/internal/shresolver"
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/unified"
 )
+
+func formatShanghaiVersionsField(versions []ShanghaiWorkerVersionSnapshot) string {
+	if len(versions) == 0 {
+		return "none"
+	}
+	limit := min(len(versions), 4)
+	var b strings.Builder
+	for i := 0; i < limit; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		v := shresolver.NormalizeNodeSlug(versions[i].Version)
+		if v == "" {
+			v = shresolver.UnknownWorkerVersion
+		}
+		if len(v) >= 12 && isHexLowerOrUpper(v) {
+			v = v[:7]
+		}
+		fmt.Fprintf(&b, "%s:%d", v, versions[i].ConnectedNodes)
+	}
+	return b.String()
+}
+
+func isHexLowerOrUpper(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return len(s) > 0
+}
 
 // SummaryReporter formats strictly redacted single-line aggregate telemetry log entries,
 // tracking deltas since the previous tick alongside cumulative process totals.
@@ -125,7 +158,7 @@ func (r *SummaryReporter) FormatLine() string {
 			"adm_owner_active=%d adm_owner_queued=%d adm_owner_waits=%d adm_owner_timeout=%d adm_owner_full=%d adm_owner_wait_ms=%d "+
 			"ytdlp_active=%d ytdlp_waiting=%d ytdlp_anon_waits=%d ytdlp_anon_wait_ms=%d ytdlp_anon_max_ms=%d ytdlp_owner_waits=%d ytdlp_owner_wait_ms=%d ytdlp_owner_max_ms=%d "+
 			"ejs_mode=%s ejs_warm_hits=%d ejs_compiles=%d ejs_cold_spawns=%d "+
-			"sh_nodes=%d sh_hits=%d win_sh_hits=%d sh_fallbacks=%d sh_douyin_hits=%d sh_douyin_fallbacks=%d sh_bilibili_hits=%d sh_bilibili_fallbacks=%d sh_queue_waits=%d sh_queue_wait_ms=%d "+
+			"sh_nodes=%d sh_versions=%s sh_hits=%d win_sh_hits=%d sh_fallbacks=%d sh_douyin_hits=%d sh_douyin_fallbacks=%d sh_bilibili_hits=%d sh_bilibili_fallbacks=%d sh_queue_waits=%d sh_queue_wait_ms=%d "+
 			"tiktok_waf=%d tiktok_302_fail=%d "+
 			"lat_anon_count=%d lat_anon_p50_le_ms=%s lat_anon_p95_le_ms=%s lat_anon_max_ms=%d "+
 			"lat_owner_count=%d lat_owner_p50_le_ms=%s lat_owner_p95_le_ms=%s lat_owner_max_ms=%d "+
@@ -141,7 +174,7 @@ func (r *SummaryReporter) FormatLine() string {
 		snap.YTDLP.ByChannel.Anonymous.WaitCount, snap.YTDLP.ByChannel.Anonymous.WaitMSTotal, snap.YTDLP.ByChannel.Anonymous.WaitMSMax,
 		snap.YTDLP.ByChannel.Owner.WaitCount, snap.YTDLP.ByChannel.Owner.WaitMSTotal, snap.YTDLP.ByChannel.Owner.WaitMSMax,
 		snap.YouTubeHelper.EJSPool.Mode, snap.YouTubeHelper.EJSPool.PoolWarmHits, snap.YouTubeHelper.EJSPool.PoolCompiles, snap.YouTubeHelper.EJSPool.ColdSpawns,
-		snap.Shanghai.ConnectedNodes, snap.Shanghai.Total.Hits, winSH, snap.Shanghai.Total.Fallbacks,
+		snap.Shanghai.ConnectedNodes, formatShanghaiVersionsField(snap.Shanghai.WorkerVersions), snap.Shanghai.Total.Hits, winSH, snap.Shanghai.Total.Fallbacks,
 		snap.Shanghai.ByPlatform.Douyin.Hits, snap.Shanghai.ByPlatform.Douyin.Fallbacks,
 		snap.Shanghai.ByPlatform.Bilibili.Hits, snap.Shanghai.ByPlatform.Bilibili.Fallbacks,
 		snap.Shanghai.Total.QueueWaits, snap.Shanghai.Total.QueueWaitMSTotal,

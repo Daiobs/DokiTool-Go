@@ -278,6 +278,7 @@ type admission struct {
 	coalesceMaxWaiters                                                                                   int
 	disableCoalesce                                                                                      bool
 	owner                                                                                                *keyPool
+	rejections                                                                                           admRejectCounters
 	reloadMu                                                                                             sync.Mutex
 	runtimeReloadMu                                                                                      sync.Mutex
 	keys                                                                                                 atomic.Pointer[APIKeyRegistry]
@@ -443,6 +444,7 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if kind == statsRoute || kind == patrolRoute {
 		if len(authValues) == 0 {
 			if retry := a.public.chargeClient(client, a.now()); retry > 0 {
+				a.rejections.record(admRejectAuthFailureThrottle)
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 				return
 			}
@@ -452,6 +454,7 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		key, ok := reg.authenticate(authValues)
 		if !ok {
 			if retry := a.public.chargeClient(client, a.now()); retry > 0 {
+				a.rejections.record(admRejectAuthFailureThrottle)
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 				return
 			}
@@ -461,6 +464,7 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if key.role != RoleOwner {
 			if retry := key.pool.chargeFastRead(a.now()); retry > 0 {
 				key.recordRateLimited()
+				a.rejections.record(admRejectAuthKeyLimit)
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 				return
 			}
@@ -481,10 +485,11 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			retry := a.public.chargeClient(client, a.now())
 			if retry > 0 {
+				a.rejections.record(admRejectAuthFailureThrottle)
 				if kind == parser {
 					p, isGeneric := a.classifyParseRoute(path, r.URL.RawQuery)
 					plat := admissionStatsPlatform(p, isGeneric)
-					a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+					a.recordAdmission429Parse(r, plat, ChannelAnonymous, wallStart)
 				}
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 				return
@@ -513,13 +518,14 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if catWait > 0 {
 				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(catWait + serverWriteWindow))
 			}
-			catRelease, catRetry, catCanceled := a.catalog.acquireContextForPlatform(r.Context(), client, a.now(), "")
+			catRelease, catRetry, catCanceled, catReason := a.catalog.acquireContextForPlatformDetailed(r.Context(), client, a.now(), "")
 			if catCanceled {
 				return
 			}
 			if catRetry > 0 {
+				a.rejections.record(catReason)
 				plat := admissionStatsPlatform(probe.platform, probe.platform == PlatformGeneric)
-				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+				a.recordAdmission429Parse(r, plat, ChannelAnonymous, wallStart)
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, catRetry)
 				return
 			}
@@ -536,14 +542,15 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if catWait > 0 {
 				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(catWait + serverWriteWindow))
 			}
-			catRelease, catRetry, catCanceled := a.catalog.acquireContextForPlatform(r.Context(), client, a.now(), "")
+			catRelease, catRetry, catCanceled, catReason := a.catalog.acquireContextForPlatformDetailed(r.Context(), client, a.now(), "")
 			if catCanceled {
 				return
 			}
 			if catRetry > 0 {
+				a.rejections.record(catReason)
 				p, isGeneric := a.classifyParseRoute(path, r.URL.RawQuery)
 				plat := admissionStatsPlatform(p, isGeneric)
-				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+				a.recordAdmission429Parse(r, plat, ChannelAnonymous, wallStart)
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, catRetry)
 				return
 			}
@@ -568,9 +575,10 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodGet && p != "" {
 				ratePool, _ = a.selectUncachedParsePool(path, r.URL.RawQuery)
 			}
-			if retry := ratePool.chargeClient(client, a.now()); retry > 0 {
+			if retry, reason := ratePool.chargeClientDetailed(client, a.now()); retry > 0 {
+				a.rejections.record(reason)
 				plat := admissionStatsPlatform(p, isGeneric)
-				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+				a.recordAdmission429Parse(r, plat, ChannelAnonymous, wallStart)
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 				return
 			}
@@ -601,19 +609,22 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			isCrossSiteFetch(r) ||
 			!isJSONContentType(r.Header.Get("Content-Type"))
 		if headerInvalid {
-			if retry := targetPool.chargeClient(client, a.now()); retry > 0 {
+			if retry, reason := targetPool.chargeClientDetailed(client, a.now()); retry > 0 {
+				a.rejections.record(reason)
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 				return
 			}
 			a.next.ServeHTTP(w, r)
 			return
 		}
-		if retry := targetPool.peekClientRetry(client, a.now()); retry > 0 {
+		if retry, reason := targetPool.peekClientRetryDetailed(client, a.now()); retry > 0 {
+			a.rejections.record(reason)
 			rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 			return
 		}
 		releaseBody, ok := a.bodyGate.tryAcquire(client)
 		if !ok {
+			a.rejections.record(admRejectFinalizeBodyGate)
 			rejectAdmission(w, r, kind, http.StatusTooManyRequests, 1)
 			return
 		}
@@ -642,8 +653,9 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// singleflight waiter slots.
 			targetPool, _ := a.selectUncachedParsePool(path, r.URL.RawQuery)
 			retry := max(1, targetPool.chargeClient(client, a.now()))
+			a.rejections.record(admRejectCoalesceWaitersFull)
 			plat := admissionStatsPlatform(probe.platform, probe.platform == PlatformGeneric)
-			a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+			a.recordAdmission429Parse(r, plat, ChannelAnonymous, wallStart)
 			rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 			return
 		}
@@ -654,8 +666,9 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			targetPool, _ := a.selectUncachedParsePool(path, r.URL.RawQuery)
 			targetClientSlots := targetPool.currentClientSlots()
 			if targetClientSlots > 0 && targetPool.clientActive(client)+a.coalesce.clientActiveFor(targetPool, client) >= targetClientSlots {
+				a.rejections.record(admRejectClientConcurrency)
 				plat := admissionStatsPlatform(probe.platform, probe.platform == PlatformGeneric)
-				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+				a.recordAdmission429Parse(r, plat, ChannelAnonymous, wallStart)
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, 1)
 				return
 			}
@@ -663,17 +676,19 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// targetPool BEFORE touching coalesce's global bucket so an abusive
 			// single IP cannot drain global coalesce tokens via 429 rejections.
 			now := a.now()
-			if targetRetry := targetPool.chargeClient(client, now); targetRetry > 0 {
+			if targetRetry, targetReason := targetPool.chargeClientDetailed(client, now); targetRetry > 0 {
+				a.rejections.record(targetReason)
 				plat := admissionStatsPlatform(probe.platform, probe.platform == PlatformGeneric)
-				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+				a.recordAdmission429Parse(r, plat, ChannelAnonymous, wallStart)
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, targetRetry)
 				return
 			}
-			coalRelease, coalRetry := a.coalesce.acquire(targetPool, client, now, targetClientSlots)
+			coalRelease, coalRetry, coalReason := a.coalesce.acquireDetailed(targetPool, client, now, targetClientSlots)
 			if coalRetry > 0 {
 				targetPool.refundClient(client, a.now())
+				a.rejections.record(coalReason)
 				plat := admissionStatsPlatform(probe.platform, probe.platform == PlatformGeneric)
-				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+				a.recordAdmission429Parse(r, plat, ChannelAnonymous, wallStart)
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, coalRetry)
 				return
 			}
@@ -681,8 +696,9 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				coalRelease()
 				a.coalesce.refundGlobal(a.now())
 				targetPool.refundClient(client, a.now())
+				a.rejections.record(admRejectClientConcurrency)
 				plat := admissionStatsPlatform(probe.platform, probe.platform == PlatformGeneric)
-				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+				a.recordAdmission429Parse(r, plat, ChannelAnonymous, wallStart)
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, 1)
 				return
 			}
@@ -693,8 +709,9 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			a.coalesce.refundGlobal(a.now())
 			if joinRes == coalesceJoinOverflow {
+				a.rejections.record(admRejectCoalesceWaitersFull)
 				plat := admissionStatsPlatform(probe.platform, probe.platform == PlatformGeneric)
-				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+				a.recordAdmission429Parse(r, plat, ChannelAnonymous, wallStart)
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, 1)
 				return
 			}
@@ -707,9 +724,10 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !a.disableCoalesce && a.coalesce != nil && kind == parser {
 		budgetClientSlots = budget.currentClientSlots()
 		if budgetClientSlots > 0 && budget.clientActive(client)+a.coalesce.clientActiveFor(budget, client) >= budgetClientSlots {
+			a.rejections.record(admRejectClientConcurrency)
 			p, isGeneric := a.classifyParseRoute(path, r.URL.RawQuery)
 			plat := admissionStatsPlatform(p, isGeneric)
-			a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+			a.recordAdmission429Parse(r, plat, ChannelAnonymous, wallStart)
 			rejectAdmission(w, r, kind, http.StatusTooManyRequests, 1)
 			return
 		}
@@ -718,15 +736,16 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if qWait > 0 {
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(qWait + serverWriteWindow))
 	}
-	release, retry, canceled := budget.acquireContextForPlatform(r.Context(), client, a.now(), fastPlatform)
+	release, retry, canceled, rejectReason := budget.acquireContextForPlatformDetailed(r.Context(), client, a.now(), fastPlatform)
 	if canceled {
 		return
 	}
 	if retry > 0 {
+		a.rejections.record(rejectReason)
 		if kind == parser {
 			p, isGeneric := a.classifyParseRoute(path, r.URL.RawQuery)
 			plat := admissionStatsPlatform(p, isGeneric)
-			a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+			a.recordAdmission429Parse(r, plat, ChannelAnonymous, wallStart)
 		}
 		rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 		return
@@ -734,9 +753,10 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if budgetClientSlots > 0 && budget.clientActive(client)+a.coalesce.clientActiveFor(budget, client) > budgetClientSlots {
 		release()
 		budget.refundClient(client, a.now())
+		a.rejections.record(admRejectClientConcurrency)
 		p, isGeneric := a.classifyParseRoute(path, r.URL.RawQuery)
 		plat := admissionStatsPlatform(p, isGeneric)
-		a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+		a.recordAdmission429Parse(r, plat, ChannelAnonymous, wallStart)
 		rejectAdmission(w, r, kind, http.StatusTooManyRequests, 1)
 		return
 	}
@@ -748,6 +768,15 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(withParseWallStart(r.Context(), wallStart))
 	}
 	a.next.ServeHTTP(w, r)
+}
+
+func (a *admission) recordAdmission429Parse(r *http.Request, plat, channel string, wallStart time.Time) {
+	if a == nil || a.stats == nil {
+		return
+	}
+	meta := parseRequestMetaForRequest(r, plat)
+	meta.failureAttr = failureAttrAdmission429
+	a.stats.recordParseWithMeta(plat, "RATE_LIMITED", channel, meta, time.Since(wallStart))
 }
 
 func (a *admission) serveAuthenticated(
@@ -762,6 +791,7 @@ func (a *admission) serveAuthenticated(
 	if pol := policyForRoute(kind); pol.enforcePlatformAuth && pol.staticPlatform != "" && !key.AllowsPlatform(pol.staticPlatform) {
 		if retry := key.pool.chargeFastRead(a.now()); retry > 0 {
 			key.recordRateLimited()
+			a.rejections.record(admRejectAuthKeyLimit)
 			rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 			return
 		}
@@ -790,6 +820,8 @@ func (a *admission) serveAuthenticated(
 			reqMeta := parseRequestMetaForRequest(r, statsPlat)
 			if retry := key.pool.chargeFastRead(a.now()); retry > 0 {
 				key.recordRateLimited()
+				a.rejections.record(admRejectAuthKeyLimit)
+				reqMeta.failureAttr = failureAttrAdmission429
 				a.stats.recordParseWithMeta(statsPlat, "RATE_LIMITED", ChannelOwner, reqMeta, time.Since(wallStart))
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 				return
@@ -805,6 +837,7 @@ func (a *admission) serveAuthenticated(
 	if kind == catalogRoute || (kind == youtubeHelper && r.Method == http.MethodGet && path == "/api/youtube/context" && a.hasCachedYouTubeContext()) {
 		if retry := key.pool.chargeFastRead(a.now()); retry > 0 {
 			key.recordRateLimited()
+			a.rejections.record(admRejectAuthKeyLimit)
 			rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 			return
 		}
@@ -817,8 +850,9 @@ func (a *admission) serveAuthenticated(
 		if hasCachedProbe {
 			if retry := key.pool.chargeFastRead(a.now()); retry > 0 {
 				key.recordRateLimited()
+				a.rejections.record(admRejectAuthKeyLimit)
 				plat := admissionStatsPlatform(parsedPlatform, isGeneric)
-				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelOwner, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+				a.recordAdmission429Parse(r, plat, ChannelOwner, wallStart)
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 				return
 			}
@@ -828,8 +862,9 @@ func (a *admission) serveAuthenticated(
 		} else if a.hasCustomFreshCachedParse(path, r.URL.RawQuery) {
 			if retry := key.pool.chargeFastRead(a.now()); retry > 0 {
 				key.recordRateLimited()
+				a.rejections.record(admRejectAuthKeyLimit)
 				plat := admissionStatsPlatform(parsedPlatform, isGeneric)
-				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelOwner, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+				a.recordAdmission429Parse(r, plat, ChannelOwner, wallStart)
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 				return
 			}
@@ -852,9 +887,10 @@ func (a *admission) serveAuthenticated(
 	}
 	if retry > 0 {
 		key.recordRateLimited()
+		a.rejections.record(admRejectAuthKeyLimit)
 		if kind == parser {
 			plat := admissionStatsPlatform(parsedPlatform, isGeneric)
-			a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelOwner, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+			a.recordAdmission429Parse(r, plat, ChannelOwner, wallStart)
 		}
 		rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 		return
@@ -1128,6 +1164,96 @@ const (
 	admQueueTimeout
 	admQueueCanceled
 )
+
+type admRejectReason uint8
+
+const (
+	admRejectNone admRejectReason = iota
+	admRejectClientRateLimit
+	admRejectClientConcurrency
+	admRejectGlobalRateLimit
+	admRejectPlatformRateLimit
+	admRejectPlatformConcurrency
+	admRejectQueueFull
+	admRejectQueueTimeout
+	admRejectClientTableFull
+	admRejectCoalesceGlobalLimit
+	admRejectCoalesceWaitersFull
+	admRejectFinalizeBodyGate
+	admRejectAuthKeyLimit
+	admRejectAuthFailureThrottle
+)
+
+type admRejectCounters struct {
+	clientRateLimit     atomic.Uint64
+	clientConcurrency   atomic.Uint64
+	globalRateLimit     atomic.Uint64
+	platformRateLimit   atomic.Uint64
+	platformConcurrency atomic.Uint64
+	queueFull           atomic.Uint64
+	queueTimeout        atomic.Uint64
+	clientTableFull     atomic.Uint64
+	coalesceGlobalLimit atomic.Uint64
+	coalesceWaitersFull atomic.Uint64
+	finalizeBodyGate    atomic.Uint64
+	authKeyLimit        atomic.Uint64
+	authFailureThrottle atomic.Uint64
+}
+
+func (c *admRejectCounters) record(reason admRejectReason) {
+	if c == nil {
+		return
+	}
+	switch reason {
+	case admRejectClientRateLimit:
+		c.clientRateLimit.Add(1)
+	case admRejectClientConcurrency:
+		c.clientConcurrency.Add(1)
+	case admRejectGlobalRateLimit:
+		c.globalRateLimit.Add(1)
+	case admRejectPlatformRateLimit:
+		c.platformRateLimit.Add(1)
+	case admRejectPlatformConcurrency:
+		c.platformConcurrency.Add(1)
+	case admRejectQueueFull:
+		c.queueFull.Add(1)
+	case admRejectQueueTimeout:
+		c.queueTimeout.Add(1)
+	case admRejectClientTableFull:
+		c.clientTableFull.Add(1)
+	case admRejectCoalesceGlobalLimit:
+		c.coalesceGlobalLimit.Add(1)
+	case admRejectCoalesceWaitersFull:
+		c.coalesceWaitersFull.Add(1)
+	case admRejectFinalizeBodyGate:
+		c.finalizeBodyGate.Add(1)
+	case admRejectAuthKeyLimit:
+		c.authKeyLimit.Add(1)
+	case admRejectAuthFailureThrottle:
+		c.authFailureThrottle.Add(1)
+	}
+}
+
+func (c *admRejectCounters) snapshot() AdmissionRejectionsSnapshot {
+	if c == nil {
+		return AdmissionRejectionsSnapshot{}
+	}
+	return AdmissionRejectionsSnapshot{
+		ClientRateLimit:     c.clientRateLimit.Load(),
+		ClientConcurrency:   c.clientConcurrency.Load(),
+		GlobalRateLimit:     c.globalRateLimit.Load(),
+		PlatformRateLimit:   c.platformRateLimit.Load(),
+		PlatformConcurrency: c.platformConcurrency.Load(),
+		QueueFull:           c.queueFull.Load(),
+		QueueTimeout:        c.queueTimeout.Load(),
+		ClientTableFull:     c.clientTableFull.Load(),
+		CoalesceGlobalLimit: c.coalesceGlobalLimit.Load(),
+		CoalesceWaitersFull: c.coalesceWaitersFull.Load(),
+		FinalizeBodyGate:    c.finalizeBodyGate.Load(),
+		AuthKeyLimit:        c.authKeyLimit.Load(),
+		AuthFailureThrottle: c.authFailureThrottle.Load(),
+	}
+}
 
 type poolQueueCounters struct {
 	granted   atomic.Uint64
@@ -1468,8 +1594,13 @@ func (p *pool) acquireContext(ctx context.Context, ip netip.Addr, now time.Time)
 }
 
 func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now time.Time, platform string) (release func(), retrySeconds int, canceled bool) {
+	release, retrySeconds, canceled, _ = p.acquireContextForPlatformDetailed(ctx, ip, now, platform)
+	return release, retrySeconds, canceled
+}
+
+func (p *pool) acquireContextForPlatformDetailed(ctx context.Context, ip netip.Addr, now time.Time, platform string) (release func(), retrySeconds int, canceled bool, reason admRejectReason) {
 	if ctx.Err() != nil {
-		return nil, 0, true
+		return nil, 0, true, admRejectNone
 	}
 	p.mu.Lock()
 	// Concurrent arrivals can obtain the lock in a different order than
@@ -1482,7 +1613,7 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 		needEvict := len(p.clients) - p.maxClients + 1
 		if p.idle.Len() < needEvict {
 			p.mu.Unlock()
-			return nil, 60, false
+			return nil, 60, false, admRejectClientTableFull
 		}
 	}
 	plat := ""
@@ -1502,12 +1633,16 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 		if c != nil && c.idleElem != nil {
 			p.idle.MoveToBack(c.idleElem)
 		}
+		rejReason := admRejectGlobalRateLimit
+		if local < 1 {
+			rejReason = admRejectClientRateLimit
+		}
 		p.mu.Unlock()
-		return nil, int(math.Ceil(max(1, (1-local)/p.clientRate, (1-global)/p.globalRate))), false
+		return nil, int(math.Ceil(max(1, (1-local)/p.clientRate, (1-global)/p.globalRate))), false, rejReason
 	}
 	if c != nil && c.active >= p.clientSlots {
 		p.mu.Unlock()
-		return nil, 1, false
+		return nil, 1, false, admRejectClientConcurrency
 	}
 
 	atPlatformLimit := p.platformAtConcurrencyLimitLocked(plat)
@@ -1516,7 +1651,7 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 			p.idle.MoveToBack(c.idleElem)
 		}
 		p.mu.Unlock()
-		return nil, 1, false
+		return nil, 1, false, admRejectPlatformConcurrency
 	}
 
 	immediate := !atPlatformLimit && p.active < p.globalSlots && !p.hasEligibleWaiterLocked(plat)
@@ -1528,7 +1663,7 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 		}
 		p.queueStats.full.Add(1)
 		p.mu.Unlock()
-		return nil, 1, false
+		return nil, 1, false, admRejectQueueFull
 	}
 
 	var rateCommit fairRateCommit
@@ -1541,7 +1676,7 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 				p.idle.MoveToBack(c.idleElem)
 			}
 			p.mu.Unlock()
-			return nil, platRetry, false
+			return nil, platRetry, false, admRejectPlatformRateLimit
 		}
 	}
 
@@ -1554,7 +1689,7 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 				p.idle.MoveToBack(c.idleElem)
 			}
 			p.mu.Unlock()
-			return nil, 1, false
+			return nil, 1, false, admRejectPlatformConcurrency
 		}
 	}
 
@@ -1583,7 +1718,7 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 	if immediate {
 		p.active++
 		p.mu.Unlock()
-		return p.makeRelease(c, plat), 0, false
+		return p.makeRelease(c, plat), 0, false, admRejectNone
 	}
 
 	w := &poolWaiter{platform: plat, granted: make(chan struct{}, 1)}
@@ -1604,10 +1739,10 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 		if ctx.Err() != nil {
 			p.releaseSlot(c, plat)
 			p.queueStats.recordWait(elapsed, admQueueCanceled)
-			return nil, 0, true
+			return nil, 0, true, admRejectNone
 		}
 		p.queueStats.recordWait(elapsed, admQueueGranted)
-		return p.makeRelease(c, plat), 0, false
+		return p.makeRelease(c, plat), 0, false, admRejectNone
 
 	case <-ctx.Done():
 		elapsed := time.Since(waitStart)
@@ -1622,13 +1757,13 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 			}
 			p.mu.Unlock()
 			p.queueStats.recordWait(elapsed, admQueueCanceled)
-			return nil, 0, true
+			return nil, 0, true, admRejectNone
 		}
 		p.mu.Unlock()
 		<-w.granted
 		p.releaseSlot(c, plat)
 		p.queueStats.recordWait(time.Since(waitStart), admQueueCanceled)
-		return nil, 0, true
+		return nil, 0, true, admRejectNone
 
 	case <-timer.C:
 		elapsed := time.Since(waitStart)
@@ -1643,7 +1778,7 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 			}
 			p.mu.Unlock()
 			p.queueStats.recordWait(elapsed, admQueueTimeout)
-			return nil, 1, false
+			return nil, 1, false, admRejectQueueTimeout
 		}
 		p.mu.Unlock()
 		<-w.granted
@@ -1651,10 +1786,10 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 		if ctx.Err() != nil {
 			p.releaseSlot(c, plat)
 			p.queueStats.recordWait(elapsed, admQueueCanceled)
-			return nil, 0, true
+			return nil, 0, true, admRejectNone
 		}
 		p.queueStats.recordWait(elapsed, admQueueGranted)
-		return p.makeRelease(c, plat), 0, false
+		return p.makeRelease(c, plat), 0, false, admRejectNone
 	}
 }
 
@@ -1698,6 +1833,11 @@ func (p *pool) releaseSlot(c *clientState, platform string) {
 // concurrent slots without deducting tokens, letting pre-admission gates
 // fast-reject throttled clients before allocating body-read leases.
 func (p *pool) peekClientRetry(ip netip.Addr, now time.Time) int {
+	retry, _ := p.peekClientRetryDetailed(ip, now)
+	return retry
+}
+
+func (p *pool) peekClientRetryDetailed(ip netip.Addr, now time.Time) (int, admRejectReason) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if now.Before(p.global.at) {
@@ -1706,26 +1846,31 @@ func (p *pool) peekClientRetry(ip netip.Addr, now time.Time) int {
 	c := p.clients[ip]
 	if c == nil {
 		if len(p.clients) >= p.maxClients && p.idle.Front() == nil {
-			return 60
+			return 60, admRejectClientTableFull
 		}
-		return 0
+		return 0, admRejectNone
 	}
 	if now.Before(c.bucket.at) {
 		now = c.bucket.at
 	}
 	if local := c.available(now, p.clientBurst, p.clientRate); local < 1 {
-		return int(math.Ceil(max(1, (1-local)/p.clientRate)))
+		return int(math.Ceil(max(1, (1-local)/p.clientRate))), admRejectClientRateLimit
 	}
 	if c.active >= p.clientSlots {
-		return 1
+		return 1, admRejectClientConcurrency
 	}
-	return 0
+	return 0, admRejectNone
 }
 
 // chargeClient deducts one token from the visitor's per-IP abuse budget without
 // consuming global service tokens or concurrency leases. Failed authentication
 // attempts therefore throttle the caller IP without starving other visitors.
 func (p *pool) chargeClient(ip netip.Addr, now time.Time) (retrySeconds int) {
+	retry, _ := p.chargeClientDetailed(ip, now)
+	return retry
+}
+
+func (p *pool) chargeClientDetailed(ip netip.Addr, now time.Time) (retrySeconds int, reason admRejectReason) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if now.Before(p.global.at) {
@@ -1736,7 +1881,7 @@ func (p *pool) chargeClient(ip netip.Addr, now time.Time) (retrySeconds int) {
 		now = c.bucket.at
 	}
 	if c == nil && len(p.clients) >= p.maxClients && p.idle.Front() == nil {
-		return 60
+		return 60, admRejectClientTableFull
 	}
 	local := p.clientBurst
 	if c != nil {
@@ -1746,13 +1891,13 @@ func (p *pool) chargeClient(ip netip.Addr, now time.Time) (retrySeconds int) {
 		if c != nil && c.idleElem != nil {
 			p.idle.MoveToBack(c.idleElem)
 		}
-		return int(math.Ceil(max(1, (1-local)/p.clientRate)))
+		return int(math.Ceil(max(1, (1-local)/p.clientRate))), admRejectClientRateLimit
 	}
 	if c == nil {
 		for len(p.clients) >= p.maxClients {
 			front := p.idle.Front()
 			if front == nil {
-				return 60
+				return 60, admRejectClientTableFull
 			}
 			victim := p.idle.Remove(front).(*clientState)
 			victim.idleElem = nil
@@ -1765,7 +1910,7 @@ func (p *pool) chargeClient(ip netip.Addr, now time.Time) (retrySeconds int) {
 		p.idle.MoveToBack(c.idleElem)
 	}
 	c.bucket = bucket{tokens: local - 1, at: now}
-	return 0
+	return 0, admRejectNone
 }
 
 // refundClient restores one previously deducted per-IP rate token (capped at
@@ -1807,9 +1952,12 @@ func (a *admission) statsSnapshot() AdmissionStatsSnapshot {
 	}
 	return AdmissionStatsSnapshot{
 		Fast:        a.public.statsSnapshot(),
+		Resolve:     a.resolve.statsSnapshot(),
+		Coalesce:    a.coalesce.statsSnapshot(),
 		Slow:        a.slow.statsSnapshot(),
 		GenericSlow: a.genericSlow.statsSnapshot(),
 		Owner:       a.keys.Load().ownerStatsSnapshot(a.owner),
+		Rejections:  a.rejections.snapshot(),
 	}
 }
 

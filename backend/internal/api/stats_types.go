@@ -21,6 +21,43 @@ type RequestChannelBreakdown struct {
 	Owner     uint64 `json:"owner"`
 }
 
+// RequestRoleBreakdown separates parse/resolve request counts across the closed
+// four-role authentication vocabulary (anonymous, owner, agent, friend).
+type RequestRoleBreakdown struct {
+	Anonymous uint64 `json:"anonymous"`
+	Owner     uint64 `json:"owner"`
+	Agent     uint64 `json:"agent"`
+	Friend    uint64 `json:"friend"`
+}
+
+// TrafficSourceOutcomeCounts reports aggregate parse/resolve outcome counts for
+// one traffic source slice (organic, patrol, or smoke).
+type TrafficSourceOutcomeCounts struct {
+	Total       uint64 `json:"total"`
+	OK          uint64 `json:"ok"`
+	Failed      uint64 `json:"failed"`
+	RateLimited uint64 `json:"rate_limited"`
+}
+
+// RequestTrafficSourceOutcomeBreakdown stratifies parse/resolve outcomes between
+// organic external/interactive traffic and synthetic patrol/smoke probes.
+type RequestTrafficSourceOutcomeBreakdown struct {
+	Organic TrafficSourceOutcomeCounts `json:"organic"`
+	Patrol  TrafficSourceOutcomeCounts `json:"patrol"`
+	Smoke   TrafficSourceOutcomeCounts `json:"smoke"`
+}
+
+// RequestFailureAttribution partitions non-OK parse/resolve outcomes into six
+// mutually exclusive actionable causes (zero PII).
+type RequestFailureAttribution struct {
+	Admission429     uint64 `json:"admission_429"`
+	Upstream429      uint64 `json:"upstream_429"`
+	CircuitOpen      uint64 `json:"circuit_open"`
+	PlatformDisabled uint64 `json:"platform_disabled"`
+	Client4xx        uint64 `json:"client_4xx"`
+	UpstreamFailure  uint64 `json:"upstream_failure"`
+}
+
 // RequestTrafficSourceBreakdown separates parse/resolve requests into organic
 // traffic vs automated DokiTool patrol/smoke probes inferred heuristically from
 // the unauthenticated User-Agent header (observability only; not a trusted
@@ -45,11 +82,14 @@ type RequestEndpointSignals struct {
 // barrier, sums across Total, ByTrafficSource, and EndpointSignals may differ transiently
 // by in-flight requests under active load and converge to exact equality at quiescence.
 type RequestStatsSnapshot struct {
-	Total                 uint64                        `json:"total"`
-	ByChannel             RequestChannelBreakdown       `json:"by_channel"`
-	ByTrafficSource       RequestTrafficSourceBreakdown `json:"by_traffic_source"`
-	EndpointSignals       RequestEndpointSignals        `json:"endpoint_signals"`
-	ByPlatformCodeChannel []PlatformOutcomeCount        `json:"by_platform_code_channel"`
+	Total                  uint64                               `json:"total"`
+	ByChannel              RequestChannelBreakdown              `json:"by_channel"`
+	ByRole                 RequestRoleBreakdown                 `json:"by_role"`
+	ByTrafficSource        RequestTrafficSourceBreakdown        `json:"by_traffic_source"`
+	ByTrafficSourceOutcome RequestTrafficSourceOutcomeBreakdown `json:"by_traffic_source_outcome"`
+	FailureAttribution     RequestFailureAttribution            `json:"failure_attribution"`
+	EndpointSignals        RequestEndpointSignals               `json:"endpoint_signals"`
+	ByPlatformCodeChannel  []PlatformOutcomeCount               `json:"by_platform_code_channel"`
 }
 
 // CacheChannelCounts reports parseCache and singleflight outcomes for one channel (or total).
@@ -93,12 +133,33 @@ type AdmissionPoolSnapshot struct {
 	WaitMSMax        uint64 `json:"wait_ms_max"`
 }
 
-// AdmissionStatsSnapshot summarizes the four queued admission pools (fast, slow, generic_slow, owner).
+// AdmissionRejectionsSnapshot breaks down cumulative HTTP 429 admission
+// rejections across a closed 13-reason vocabulary (zero IPs or URLs).
+type AdmissionRejectionsSnapshot struct {
+	ClientRateLimit     uint64 `json:"client_rate_limit"`
+	ClientConcurrency   uint64 `json:"client_concurrency"`
+	GlobalRateLimit     uint64 `json:"global_rate_limit"`
+	PlatformRateLimit   uint64 `json:"platform_rate_limit"`
+	PlatformConcurrency uint64 `json:"platform_concurrency"`
+	QueueFull           uint64 `json:"queue_full"`
+	QueueTimeout        uint64 `json:"queue_timeout"`
+	ClientTableFull     uint64 `json:"client_table_full"`
+	CoalesceGlobalLimit uint64 `json:"coalesce_global_limit"`
+	CoalesceWaitersFull uint64 `json:"coalesce_waiters_full"`
+	FinalizeBodyGate    uint64 `json:"finalize_body_gate"`
+	AuthKeyLimit        uint64 `json:"auth_key_limit"`
+	AuthFailureThrottle uint64 `json:"auth_failure_throttle"`
+}
+
+// AdmissionStatsSnapshot summarizes queued admission pools and cumulative 429 reasons.
 type AdmissionStatsSnapshot struct {
-	Fast        AdmissionPoolSnapshot `json:"fast"`
-	Slow        AdmissionPoolSnapshot `json:"slow"`
-	GenericSlow AdmissionPoolSnapshot `json:"generic_slow"`
-	Owner       AdmissionPoolSnapshot `json:"owner"`
+	Fast        AdmissionPoolSnapshot       `json:"fast"`
+	Resolve     AdmissionPoolSnapshot       `json:"resolve"`
+	Coalesce    AdmissionPoolSnapshot       `json:"coalesce"`
+	Slow        AdmissionPoolSnapshot       `json:"slow"`
+	GenericSlow AdmissionPoolSnapshot       `json:"generic_slow"`
+	Owner       AdmissionPoolSnapshot       `json:"owner"`
+	Rejections  AdmissionRejectionsSnapshot `json:"rejections"`
 }
 
 // LatencyChannelBreakdown separates parse/resolve latency distributions by channel.
@@ -146,6 +207,8 @@ type DailyStatsBucket struct {
 	CacheHits             uint64                        `json:"cache_hits"`
 	ShanghaiHits          uint64                        `json:"shanghai_hits"`
 	SyntheticProbeTotal   uint64                        `json:"synthetic_probe_total"`
+	SyntheticProbeOK      uint64                        `json:"synthetic_probe_ok"`
+	SyntheticProbeFailed  uint64                        `json:"synthetic_probe_failed"`
 	YouTubeFinalizeOK     uint64                        `json:"youtube_finalize_ok"`
 	YouTubeFinalizeFailed uint64                        `json:"youtube_finalize_failed"`
 	TikTokFinalizeOK      uint64                        `json:"tiktok_finalize_ok"`
@@ -219,6 +282,8 @@ type CircuitBreakerPlatformSnapshot struct {
 	WindowTotal         int    `json:"window_total"`
 	OpenUntil           string `json:"open_until"`
 	DisabledByConfig    bool   `json:"disabled_by_config"`
+	OpenTrips           uint64 `json:"open_trips"`
+	FastFailRejects     uint64 `json:"fast_fail_rejects"`
 }
 
 // RuntimePolicySummary exposes the strictly redacted active runtime hot-config policy

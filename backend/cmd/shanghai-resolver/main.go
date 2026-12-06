@@ -99,6 +99,7 @@ func runWithContext(parentCtx context.Context, args []string, stdout io.Writer) 
 		if _, err = w.WithNodeIdentity(*nodeID, *region); err != nil {
 			return err
 		}
+		w.WithVersion(version)
 		w.WithBilibiliDASH(biliDASH)
 		w.WithShutdownDrain(shresolver.WorkTimeout + 2*time.Second)
 		ctx, stop := signal.NotifyContext(parentCtx, os.Interrupt, syscall.SIGTERM)

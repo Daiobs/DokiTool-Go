@@ -26,10 +26,13 @@ const (
 	TasksHeader       = "X-DokiTool-Shanghai-Tasks"
 	NodeIDHeader      = "X-DokiTool-Shanghai-Node-ID"
 	NodeRegionHeader  = "X-DokiTool-Shanghai-Node-Region"
+	VersionHeader     = "X-DokiTool-Shanghai-Version"
 	RemainingMSHeader = "X-DokiTool-Shanghai-Remaining-MS"
 	// DefaultPullNodeID groups workers that omit X-DokiTool-Shanghai-Node-ID
 	// (including older shanghai-resolver binaries) for backward-compatible dispatch.
 	DefaultPullNodeID = "default"
+	// UnknownWorkerVersion labels workers that omit or send an invalid X-DokiTool-Shanghai-Version.
+	UnknownWorkerVersion = "unknown"
 
 	TaskDouyin   = "douyin"
 	TaskBilibili = "bilibili"

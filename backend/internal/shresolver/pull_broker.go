@@ -2,6 +2,7 @@ package shresolver
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -35,9 +36,11 @@ const (
 	pullCapacity         = DefaultPullCapacity
 	pullQueueCapacity    = MaxPullWorkers * 4
 
-	nodeCooldownThreshold = 3
-	nodeCooldownBase      = 5 * time.Second
-	nodeCooldownMax       = 30 * time.Second
+	nodeCooldownThreshold     = 3
+	nodeCooldownBase          = 5 * time.Second
+	nodeCooldownMax           = 30 * time.Second
+	maxReportedWorkerVersions = 16
+	workerVersionOther        = "other"
 )
 
 // NormalizeNodeSlug validates an optional pull node identifier or region label
@@ -104,6 +107,7 @@ type pullWaiter struct {
 	bilibili bool
 	nodeID   string
 	region   string
+	version  string
 	job      chan pullDispatch
 }
 
@@ -121,6 +125,7 @@ type nodeHealthState struct {
 type pullTask struct {
 	job        PullJob
 	nodeID     string
+	version    string
 	deadlineMS int64
 	ctx        context.Context
 	result     chan json.RawMessage
@@ -358,6 +363,10 @@ func (b *PullBroker) hasRecentBilibiliClaimLocked() bool {
 }
 
 func (b *PullBroker) newPullTaskLocked(ctx context.Context, protocol int, taskType, videoID, awemeID, bvid string, cid int64, nodeID string) *pullTask {
+	return b.newPullTaskWithVersionLocked(ctx, protocol, taskType, videoID, awemeID, bvid, cid, nodeID, UnknownWorkerVersion)
+}
+
+func (b *PullBroker) newPullTaskWithVersionLocked(ctx context.Context, protocol int, taskType, videoID, awemeID, bvid string, cid int64, nodeID, version string) *pullTask {
 	var ids [32]byte
 	rand.Read(ids[:])
 	deadline, _ := ctx.Deadline()
@@ -390,7 +399,10 @@ func (b *PullBroker) newPullTaskLocked(ctx context.Context, protocol int, taskTy
 	if len(b.nodeLastDispatch) > b.MaxCapacity()*2 {
 		b.pruneNodeDispatchLocked()
 	}
-	t := &pullTask{job: job, nodeID: nodeID, deadlineMS: deadlineMS, ctx: ctx, result: make(chan json.RawMessage, 1)}
+	if version == "" {
+		version = UnknownWorkerVersion
+	}
+	t := &pullTask{job: job, nodeID: nodeID, version: version, deadlineMS: deadlineMS, ctx: ctx, result: make(chan json.RawMessage, 1)}
 	b.pending[job.TaskID] = t
 	return t
 }
@@ -771,7 +783,7 @@ func (b *PullBroker) drainQueueToWaitingLocked() {
 		b.waiting = slices.Delete(b.waiting, idx, idx+1)
 		e.done = true
 		b.queue = slices.Delete(b.queue, i, i+1)
-		t := b.newPullTaskLocked(e.ctx, e.protocol, e.taskType, e.videoID, e.awemeID, e.bvid, e.cid, w.nodeID)
+		t := b.newPullTaskWithVersionLocked(e.ctx, e.protocol, e.taskType, e.videoID, e.awemeID, e.bvid, e.cid, w.nodeID, w.version)
 		w.job <- pullDispatch{job: t.job, deadlineMS: t.deadlineMS}
 		e.ready <- pullQueueOutcome{task: t}
 	}
@@ -798,7 +810,7 @@ func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, vi
 			_, cooling := b.nodeCooldownUntilLocked(w.nodeID, taskType, now)
 			if !cooling || !b.hasHealthySiblingLocked(w.nodeID, taskType, now) {
 				b.waiting = slices.Delete(b.waiting, idx, idx+1)
-				t := b.newPullTaskLocked(ctx, protocol, taskType, videoID, awemeID, bvid, cid, w.nodeID)
+				t := b.newPullTaskWithVersionLocked(ctx, protocol, taskType, videoID, awemeID, bvid, cid, w.nodeID, w.version)
 				w.job <- pullDispatch{job: t.job, deadlineMS: t.deadlineMS}
 				b.mu.Unlock()
 				return t, fallbackReasonNone, nil
@@ -1166,13 +1178,34 @@ func (b *PullBroker) ShanghaiStatsSnapshot() StatsSnapshot {
 	if b == nil {
 		return StatsSnapshot{Mode: "off"}
 	}
+	type versionAcc struct {
+		nodes   map[string]struct{}
+		waiting int
+		pending int
+	}
 	b.mu.Lock()
 	activeNodes := make(map[string]struct{})
+	byVersion := make(map[string]*versionAcc)
+	getVerAcc := func(raw string) *versionAcc {
+		v := raw
+		if v == "" {
+			v = UnknownWorkerVersion
+		}
+		acc := byVersion[v]
+		if acc == nil {
+			acc = &versionAcc{nodes: make(map[string]struct{})}
+			byVersion[v] = acc
+		}
+		return acc
+	}
 	waitingWorkers := 0
 	for _, w := range b.waiting {
 		if w.ctx.Err() == nil {
 			waitingWorkers++
 			activeNodes[w.nodeID] = struct{}{}
+			acc := getVerAcc(w.version)
+			acc.nodes[w.nodeID] = struct{}{}
+			acc.waiting++
 		}
 	}
 	queuedTasks := 0
@@ -1184,11 +1217,73 @@ func (b *PullBroker) ShanghaiStatsSnapshot() StatsSnapshot {
 	pendingTasks := len(b.pending)
 	for _, t := range b.pending {
 		activeNodes[t.nodeID] = struct{}{}
+		acc := getVerAcc(t.version)
+		acc.nodes[t.nodeID] = struct{}{}
+		acc.pending++
 	}
 	connectedNodes := len(activeNodes)
 	b.mu.Unlock()
+
+	var workerVersions []WorkerVersionSnapshot
+	if len(byVersion) > 0 {
+		type rankedVer struct {
+			version string
+			acc     *versionAcc
+		}
+		ranked := make([]rankedVer, 0, len(byVersion))
+		for v, acc := range byVersion {
+			ranked = append(ranked, rankedVer{version: v, acc: acc})
+		}
+		slices.SortFunc(ranked, func(a, b rankedVer) int {
+			if c := cmp.Compare(len(b.acc.nodes), len(a.acc.nodes)); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(b.acc.waiting+b.acc.pending, a.acc.waiting+a.acc.pending); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.version, b.version)
+		})
+		if len(ranked) > maxReportedWorkerVersions {
+			overflow := &versionAcc{nodes: make(map[string]struct{})}
+			kept := make([]rankedVer, 0, maxReportedWorkerVersions+1)
+			var existingOther *versionAcc
+			for idx, item := range ranked {
+				if idx < maxReportedWorkerVersions {
+					if item.version == workerVersionOther {
+						existingOther = item.acc
+					}
+					kept = append(kept, item)
+					continue
+				}
+				target := overflow
+				if existingOther != nil {
+					target = existingOther
+				}
+				for nodeID := range item.acc.nodes {
+					target.nodes[nodeID] = struct{}{}
+				}
+				target.waiting += item.acc.waiting
+				target.pending += item.acc.pending
+			}
+			if existingOther == nil && (len(overflow.nodes) > 0 || overflow.waiting > 0 || overflow.pending > 0) {
+				kept = append(kept, rankedVer{version: workerVersionOther, acc: overflow})
+			}
+			ranked = kept
+		}
+		workerVersions = make([]WorkerVersionSnapshot, 0, len(ranked))
+		for _, item := range ranked {
+			workerVersions = append(workerVersions, WorkerVersionSnapshot{
+				Version:        item.version,
+				ConnectedNodes: len(item.acc.nodes),
+				WaitingWorkers: item.acc.waiting,
+				PendingTasks:   item.acc.pending,
+			})
+		}
+	}
+
 	snap := b.stats.snapshot("pull", waitingWorkers, queuedTasks, pendingTasks)
 	snap.ConnectedNodes = connectedNodes
+	snap.WorkerVersions = workerVersions
 	return snap
 }
 
@@ -1261,6 +1356,10 @@ func (b *PullBroker) claim(w http.ResponseWriter, r *http.Request) {
 		nodeID = DefaultPullNodeID
 	}
 	region := NormalizeNodeSlug(r.Header.Get(NodeRegionHeader))
+	workerVer := NormalizeNodeSlug(r.Header.Get(VersionHeader))
+	if workerVer == "" {
+		workerVer = UnknownWorkerVersion
+	}
 
 	b.mu.Lock()
 	if ctx.Err() != nil {
@@ -1336,7 +1435,7 @@ func (b *PullBroker) claim(w http.ResponseWriter, r *http.Request) {
 			}
 			e.done = true
 			b.queue = slices.Delete(b.queue, i, i+1)
-			t := b.newPullTaskLocked(e.ctx, e.protocol, e.taskType, e.videoID, e.awemeID, e.bvid, e.cid, nodeID)
+			t := b.newPullTaskWithVersionLocked(e.ctx, e.protocol, e.taskType, e.videoID, e.awemeID, e.bvid, e.cid, nodeID, workerVer)
 			e.ready <- pullQueueOutcome{task: t}
 			remMS := max(int64(1), t.deadlineMS-now.UnixMilli())
 			b.mu.Unlock()
@@ -1348,7 +1447,7 @@ func (b *PullBroker) claim(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	waiter := &pullWaiter{ctx: ctx, protocol: proto, douyin: douyinCap, bilibili: bilibiliCap, nodeID: nodeID, region: region, job: make(chan pullDispatch, 1)}
+	waiter := &pullWaiter{ctx: ctx, protocol: proto, douyin: douyinCap, bilibili: bilibiliCap, nodeID: nodeID, region: region, version: workerVer, job: make(chan pullDispatch, 1)}
 	b.waiting = append(b.waiting, waiter)
 	if douyinCap && proto < ProtocolV2 && len(b.pending) < b.MaxCapacity() {
 		for i, e := range b.queue {
