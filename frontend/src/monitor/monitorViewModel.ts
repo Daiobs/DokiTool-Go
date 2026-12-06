@@ -6,9 +6,11 @@ import {
   aggregatePlatformHealth, buildDailyChartPoints, buildHourlyChartPoints,
   computeTodayVsYesterday, formatMonitorVersionBadge, formatPercent,
   formatUptimeDuration, resolveYtdlpQueuedCount,
-  type AdmissionPoolSnapshot, type DailyChartGeometry, type DailyChartPoint,
+  type AdmissionPoolSnapshot, type AdmissionRejectionsSnapshot,
+  type DailyChartGeometry, type DailyChartPoint,
   type DailyStatsBucket, type HourlyChartGeometry, type HourlyChartPoint,
-  type MonitorVersionBadge, type PlatformHealthRange, type PlatformHealthRow,
+  type MonitorVersionBadge, type PlatformChannelFilter, type PlatformHealthRange,
+  type PlatformHealthRow, type RequestFailureAttribution,
   type ShanghaiChannelStats, type ShanghaiFallbackReasons, type ShanghaiStageLatency,
   type ShanghaiStatsSnapshot, type StatsSnapshot, type TikTokRiskStatsSnapshot,
   type TodayVsYesterdaySummary, type YTDLPCompartmentPoolSnapshot, type YTDLPStatsSnapshot,
@@ -53,12 +55,64 @@ export interface ShanghaiPlatformBreakdown {
   douyinHits: number; douyinFallbacks: number; bilibiliHits: number; bilibiliFallbacks: number;
 }
 
+export interface ShanghaiWorkerVersionRow {
+  version: string;
+  displayVersion: string;
+  connectedNodes: number;
+  waitingWorkers: number;
+  pendingTasks: number;
+  alignment: "match" | "mismatch" | "unknown";
+}
+
 export interface ShanghaiNodeHealthSummary {
   mode: string; modeLabel: string; status: ShanghaiNodeStatus;
   waitingWorkers: number; connectedNodes: number; queuedTasks: number; pendingTasks: number; queueTimeouts: number;
   hasHistoricalQueueTimeouts: boolean;
   totalHits: number; totalFallbacks: number; hitRateText: string; fallbackRatePct: number | null;
-  breakdown: ShanghaiPlatformBreakdown; summaryText: string;
+  breakdown: ShanghaiPlatformBreakdown;
+  workerVersions: ShanghaiWorkerVersionRow[];
+  hasVersionMismatch: boolean;
+  summaryText: string;
+}
+
+export interface TrafficSourceOutcomeRow {
+  key: "organic" | "patrol" | "smoke";
+  label: string;
+  total: number;
+  ok: number;
+  failed: number;
+  rateLimited: number;
+  successRateText: string;
+  rateLimitedPctText: string;
+}
+
+export interface RoleTrafficRow {
+  key: "anonymous" | "owner" | "agent" | "friend";
+  label: string;
+  count: number;
+}
+
+export interface FailureAttributionRow {
+  key: keyof RequestFailureAttribution;
+  label: string;
+  count: number;
+  tone: "danger" | "warn" | "muted";
+}
+
+export interface AdmissionRejectionRow {
+  key: keyof AdmissionRejectionsSnapshot;
+  label: string;
+  count: number;
+}
+
+export interface TrafficStratificationViewModel {
+  hasStratification: boolean;
+  sources: TrafficSourceOutcomeRow[];
+  roles: RoleTrafficRow[];
+  failureAttribution: FailureAttributionRow[];
+  totalAttributedFailures: number;
+  admissionRejections: AdmissionRejectionRow[];
+  totalAdmissionRejections: number;
 }
 
 export interface MonitorKpiViewModel {
@@ -103,6 +157,12 @@ export const HEALTH_RANGE_OPTIONS: ReadonlyArray<{ key: PlatformHealthRange; lab
   { key: "7d", label: "近 7 天" },
   { key: "30d", label: "近 30 天" },
   { key: "since_start", label: "启动以来" },
+];
+
+export const PLATFORM_CHANNEL_OPTIONS: ReadonlyArray<{ key: PlatformChannelFilter; label: string }> = [
+  { key: "all", label: "全部通道" },
+  { key: "anonymous", label: "匿名访客" },
+  { key: "owner", label: "已鉴权 Key" },
 ];
 
 const ZERO_ADMISSION_POOL: AdmissionPoolSnapshot = {
@@ -180,6 +240,40 @@ export function classifyPoolQueueSeverity(params: {
   };
 }
 
+function buildShanghaiWorkerVersionRows(
+  shanghai: ShanghaiStatsSnapshot | null | undefined,
+  primaryVersionRaw: string | null | undefined,
+): { rows: ShanghaiWorkerVersionRow[]; hasMismatch: boolean } {
+  const list = Array.isArray(shanghai?.worker_versions) ? shanghai.worker_versions : [];
+  if (list.length === 0) return { rows: [], hasMismatch: false };
+  const primary = typeof primaryVersionRaw === "string" ? primaryVersionRaw.trim() : "";
+  const primaryKnown =
+    primary.length > 0 && primary !== "unknown" && primary !== "development";
+  let hasMismatch = false;
+  const rows: ShanghaiWorkerVersionRow[] = list.map((item) => {
+    const version = (item.version || "unknown").trim() || "unknown";
+    const badge = formatMonitorVersionBadge(version);
+    let alignment: "match" | "mismatch" | "unknown" = "unknown";
+    if (primaryKnown) {
+      if (version === primary) {
+        alignment = "match";
+      } else {
+        alignment = "mismatch";
+        hasMismatch = true;
+      }
+    }
+    return {
+      version,
+      displayVersion: badge.display,
+      connectedNodes: safeNonNegInt(item.connected_nodes),
+      waitingWorkers: safeNonNegInt(item.waiting_workers),
+      pendingTasks: safeNonNegInt(item.pending_tasks),
+      alignment,
+    };
+  });
+  return { rows, hasMismatch };
+}
+
 export function summarizeShanghaiNodeHealth(stats: StatsSnapshot | null): ShanghaiNodeHealthSummary {
   const mode = stats?.shanghai?.mode || stats?.runtime?.shanghai_mode || "off";
   const modeLabel = mode === "pull" ? "Pull 拉取模式" : mode === "direct" ? "Direct 直连模式" : "未启用 (off)";
@@ -201,6 +295,8 @@ export function summarizeShanghaiNodeHealth(stats: StatsSnapshot | null): Shangh
     bilibiliHits: safeNonNegInt(byPlat?.bilibili?.hits),
     bilibiliFallbacks: safeNonNegInt(byPlat?.bilibili?.fallbacks),
   };
+  const { rows: workerVersions, hasMismatch: hasVersionMismatch } =
+    buildShanghaiWorkerVersionRows(sh, stats?.runtime?.version);
 
   let status: ShanghaiNodeStatus = "off";
   let summaryText = "上海出口未启用";
@@ -238,7 +334,7 @@ export function summarizeShanghaiNodeHealth(stats: StatsSnapshot | null): Shangh
   return {
     mode, modeLabel, status, waitingWorkers, connectedNodes, queuedTasks, pendingTasks,
     queueTimeouts, hasHistoricalQueueTimeouts, totalHits, totalFallbacks,
-    hitRateText, fallbackRatePct, breakdown, summaryText,
+    hitRateText, fallbackRatePct, breakdown, workerVersions, hasVersionMismatch, summaryText,
   };
 }
 
@@ -336,7 +432,7 @@ export function buildConcurrencyPoolRows(stats: StatsSnapshot | null): PoolWater
       queued, queueLimit,
       ratioPct: sev.ratioPct, tone: sev.overallTone, liveTone: sev.liveTone,
       hasHistoricalPressure: sev.historicalPressure,
-      footSummary: `排队放行 · 本次启动累计等待 ${p.waited ?? 0} · 放行 ${p.granted ?? 0} · 超时 ${p.timeout ?? 0} · 满载 ${p.full ?? 0}`,
+      footSummary: `排队放行 · 本次启动累计等待 ${p.waited ?? 0} · 放行 ${p.granted ?? 0} · 超时 ${p.timeout ?? 0} · 满载 ${p.full ?? 0} · 取消 ${p.canceled ?? 0} · 最大等待 ${p.wait_ms_max ?? 0} ms`,
     };
   };
   const makeYtdlp = (id: string, label: string, slot?: YTDLPStatsSnapshot): PoolWatermarkRow => {
@@ -357,14 +453,23 @@ export function buildConcurrencyPoolRows(stats: StatsSnapshot | null): PoolWater
       footSummary: `共享总网关槽位 · 本次启动累计获取 ${s.total?.acquired_count ?? 0} · 等待 ${s.total?.wait_count ?? 0} · 最大等待 ${s.total?.wait_ms_max ?? 0} ms`,
     };
   };
-  return [
+  const rows: PoolWatermarkRow[] = [
     makeAdmission("fast", "快速池 (fast)", stats.admission?.fast),
+  ];
+  if (stats.admission?.resolve) {
+    rows.push(makeAdmission("resolve", "分集解析池 (resolve)", stats.admission.resolve));
+  }
+  if (stats.admission?.coalesce) {
+    rows.push(makeAdmission("coalesce", "热点合流池 (coalesce)", stats.admission.coalesce));
+  }
+  rows.push(
     makeAdmission("slow", "慢速池 (slow)", stats.admission?.slow),
     makeAdmission("generic_slow", "通用长尾慢池 (generic_slow)", stats.admission?.generic_slow),
     makeAdmission("owner", "Owner 专属池 (owner)", stats.admission?.owner),
     makeYtdlp("ytdlp", "yt-dlp 并发槽位 (ytdlp)", stats.ytdlp),
     makeYtdlp("ytdlp_generic", "yt-dlp 通用长尾槽位 (ytdlp_generic)", stats.ytdlp_generic),
-  ];
+  );
+  return rows;
 }
 
 export function buildYtdlpCompartmentPoolRows(stats: StatsSnapshot | null): CompartmentPoolRow[] {
@@ -440,8 +545,12 @@ export function sortPlatformHealthRows(rows: readonly PlatformHealthRow[], sortK
 }
 
 export const buildSortedPlatformHealthRows = (
-  stats: StatsSnapshot | null, range: PlatformHealthRange, sortKey: PlatformSortKey, sortDir: SortDirection,
-): PlatformHealthRow[] => (stats ? sortPlatformHealthRows(aggregatePlatformHealth(stats, range), sortKey, sortDir) : []);
+  stats: StatsSnapshot | null,
+  range: PlatformHealthRange,
+  sortKey: PlatformSortKey,
+  sortDir: SortDirection,
+  channelFilter: PlatformChannelFilter = "all",
+): PlatformHealthRow[] => (stats ? sortPlatformHealthRows(aggregatePlatformHealth(stats, range, channelFilter), sortKey, sortDir) : []);
 
 export const computeNextPlatformSort = (
   currentKey: PlatformSortKey, currentDir: SortDirection, clickedKey: PlatformSortKey,
@@ -528,6 +637,8 @@ export function evaluateMonitorHealthAndAlerts(
 
   const admissionById: Record<string, AdmissionPoolSnapshot | undefined> = {
     fast: stats.admission?.fast,
+    resolve: stats.admission?.resolve,
+    coalesce: stats.admission?.coalesce,
     slow: stats.admission?.slow,
     generic_slow: stats.admission?.generic_slow,
     owner: stats.admission?.owner,
@@ -725,6 +836,20 @@ export function evaluateMonitorHealthAndAlerts(
       `上海出口曾发生队列超时（${shLiveLabel}）`,
       shanghai.summaryText,
       "当前节点已恢复正常无排队；如需回溯历史原因，请查看下方上海出口细分遥测的回退原因分布。",
+    );
+  }
+  if (shanghai.mode === "pull" && shanghai.hasVersionMismatch) {
+    const primaryVer = formatMonitorVersionBadge(stats.runtime?.version).display;
+    const mismatched = shanghai.workerVersions
+      .filter((v) => v.alignment === "mismatch")
+      .map((v) => `${v.displayVersion} (${v.connectedNodes} 节点)`)
+      .join("、");
+    push(
+      "SHANGHAI_VERSION_MISMATCH",
+      "warn",
+      "上海节点与主节点构建版本不一致",
+      `主节点 ${primaryVer}；在线上海节点含 ${mismatched}`,
+      "如本次发布涉及上海拉取协议或解析改动，请同步更新上海节点 shanghai-resolver 正式发行二进制；若为预期免升级批次可忽略。",
     );
   }
 
@@ -944,7 +1069,7 @@ export function buildTikTokRiskViewModel(
   };
 }
 
-export type ShanghaiTelemetryScope = "total" | "douyin" | "bilibili";
+export type ShanghaiTelemetryScope = "total" | "douyin" | "bilibili" | "anonymous" | "owner";
 
 export const SHANGHAI_TELEMETRY_SCOPES: ReadonlyArray<{
   key: ShanghaiTelemetryScope;
@@ -953,6 +1078,8 @@ export const SHANGHAI_TELEMETRY_SCOPES: ReadonlyArray<{
   { key: "total", label: "汇总" },
   { key: "douyin", label: "抖音" },
   { key: "bilibili", label: "B 站" },
+  { key: "anonymous", label: "匿名" },
+  { key: "owner", label: "鉴权" },
 ];
 
 export interface ShanghaiFallbackReasonRow {
@@ -984,6 +1111,11 @@ export interface ShanghaiTelemetryViewModel {
   dnsTotalLookups: number;
   dnsHitRateText: string;
   dnsHitRatioPct: number | null;
+  dnsHostTimeouts: number;
+  dnsHostErrors: number;
+  dnsNonPublicRejected: number;
+  workerVersions: ShanghaiWorkerVersionRow[];
+  hasVersionMismatch: boolean;
 }
 
 const SHANGHAI_REASON_META: ReadonlyArray<{
@@ -1012,13 +1144,18 @@ const SHANGHAI_STAGE_META: ReadonlyArray<{
 export function buildShanghaiTelemetryViewModel(
   shanghai: ShanghaiStatsSnapshot | null | undefined,
   scope: ShanghaiTelemetryScope = "total",
+  primaryVersion?: string | null,
 ): ShanghaiTelemetryViewModel {
   const bucket: ShanghaiChannelStats | undefined =
     scope === "douyin"
       ? shanghai?.by_platform?.douyin
       : scope === "bilibili"
         ? shanghai?.by_platform?.bilibili
-        : shanghai?.total;
+        : scope === "anonymous"
+          ? shanghai?.by_channel?.anonymous
+          : scope === "owner"
+            ? shanghai?.by_channel?.owner
+            : shanghai?.total;
 
   const reasons = bucket?.fallback_reasons;
   const stages = bucket?.stage_latency_ms;
@@ -1064,6 +1201,8 @@ export function buildShanghaiTelemetryViewModel(
     dnsTotalLookups > 0
       ? Math.max(0, Math.min(100, Math.round((dnsCacheHits / dnsTotalLookups) * 100)))
       : null;
+  const { rows: workerVersions, hasMismatch: hasVersionMismatch } =
+    buildShanghaiWorkerVersionRows(shanghai, primaryVersion);
 
   return {
     scope,
@@ -1078,5 +1217,118 @@ export function buildShanghaiTelemetryViewModel(
     dnsTotalLookups,
     dnsHitRateText,
     dnsHitRatioPct,
+    dnsHostTimeouts: safeNonNegInt(bucket?.dns_host_timeouts),
+    dnsHostErrors: safeNonNegInt(bucket?.dns_host_errors),
+    dnsNonPublicRejected: safeNonNegInt(bucket?.dns_non_public_rejected),
+    workerVersions,
+    hasVersionMismatch,
+  };
+}
+
+const FAILURE_ATTRIBUTION_META: ReadonlyArray<{
+  key: keyof RequestFailureAttribution;
+  label: string;
+  tone: "danger" | "warn" | "muted";
+}> = [
+  { key: "upstream_failure", label: "真实上游/内容失败", tone: "danger" },
+  { key: "upstream_429", label: "上游限流 (429)", tone: "danger" },
+  { key: "circuit_open", label: "熔断器快失败", tone: "warn" },
+  { key: "platform_disabled", label: "运维禁用平台", tone: "warn" },
+  { key: "admission_429", label: "准入限流 (429)", tone: "warn" },
+  { key: "client_4xx", label: "调用方 4xx", tone: "muted" },
+];
+
+const ADMISSION_REJECTION_META: ReadonlyArray<{
+  key: keyof AdmissionRejectionsSnapshot;
+  label: string;
+}> = [
+  { key: "client_rate_limit", label: "单 IP 令牌桶" },
+  { key: "client_concurrency", label: "单 IP 并发上限" },
+  { key: "global_rate_limit", label: "全局令牌桶" },
+  { key: "platform_rate_limit", label: "单平台公平限速" },
+  { key: "platform_concurrency", label: "单平台并发舱壁" },
+  { key: "queue_full", label: "排队队列已满" },
+  { key: "queue_timeout", label: "排队等待超时" },
+  { key: "coalesce_waiters_full", label: "热点单飞候等满额" },
+  { key: "coalesce_global_limit", label: "单飞池全局上限" },
+  { key: "finalize_body_gate", label: "Finalize 读体闸门" },
+  { key: "auth_key_limit", label: "API Key 配额/并发" },
+  { key: "auth_failure_throttle", label: "鉴权失败退避" },
+  { key: "client_table_full", label: "IP 活跃表满额" },
+];
+
+export function buildTrafficStratificationViewModel(
+  stats: StatsSnapshot | null,
+): TrafficStratificationViewModel {
+  const req = stats?.requests;
+  const byOutcome = req?.by_traffic_source_outcome;
+  const bySrc = req?.by_traffic_source;
+  const byRole = req?.by_role;
+  const failAttr = req?.failure_attribution;
+  const rej = stats?.admission?.rejections;
+
+  const hasStratification = Boolean(byOutcome || bySrc || byRole || failAttr || rej);
+
+  const makeSource = (
+    key: "organic" | "patrol" | "smoke",
+    label: string,
+  ): TrafficSourceOutcomeRow => {
+    const o = byOutcome?.[key];
+    const total = o ? safeNonNegInt(o.total) : safeNonNegInt(bySrc?.[key]);
+    const ok = safeNonNegInt(o?.ok);
+    const failed = safeNonNegInt(o?.failed);
+    const rateLimited = safeNonNegInt(o?.rate_limited);
+    return {
+      key,
+      label,
+      total,
+      ok,
+      failed,
+      rateLimited,
+      successRateText: o ? formatPercent(ok, total, 1) : "—",
+      rateLimitedPctText: o ? formatPercent(rateLimited, total, 1) : "—",
+    };
+  };
+
+  const sources: TrafficSourceOutcomeRow[] = [
+    makeSource("organic", "真实交互 / 外部 (organic)"),
+    makeSource("patrol", "自动巡检 (patrol)"),
+    makeSource("smoke", "冒烟验证 (smoke)"),
+  ];
+
+  const roles: RoleTrafficRow[] = [
+    { key: "anonymous", label: "匿名访客", count: safeNonNegInt(byRole?.anonymous ?? req?.by_channel?.anonymous) },
+    { key: "owner", label: "Owner", count: safeNonNegInt(byRole?.owner) },
+    { key: "agent", label: "Agent", count: safeNonNegInt(byRole?.agent) },
+    { key: "friend", label: "Friend", count: safeNonNegInt(byRole?.friend) },
+  ];
+
+  const failureAttribution: FailureAttributionRow[] = FAILURE_ATTRIBUTION_META.map(
+    ({ key, label, tone }) => ({
+      key,
+      label,
+      count: safeNonNegInt(failAttr?.[key]),
+      tone,
+    }),
+  );
+  const totalAttributedFailures = failureAttribution.reduce((sum, item) => sum + item.count, 0);
+
+  const admissionRejections: AdmissionRejectionRow[] = ADMISSION_REJECTION_META.map(
+    ({ key, label }) => ({
+      key,
+      label,
+      count: safeNonNegInt(rej?.[key]),
+    }),
+  ).sort((a, b) => b.count - a.count);
+  const totalAdmissionRejections = admissionRejections.reduce((sum, item) => sum + item.count, 0);
+
+  return {
+    hasStratification,
+    sources,
+    roles,
+    failureAttribution,
+    totalAttributedFailures,
+    admissionRejections,
+    totalAdmissionRejections,
   };
 }

@@ -191,17 +191,27 @@ type ShanghaiPlatformBreakdown struct {
 	Bilibili ShanghaiChannelStats `json:"bilibili"`
 }
 
+// ShanghaiWorkerVersionSnapshot is the stable HTTP /api/stats DTO for live
+// Shanghai pull workers grouped strictly by sanitized build version/SHA.
+type ShanghaiWorkerVersionSnapshot struct {
+	Version        string `json:"version"`
+	ConnectedNodes int    `json:"connected_nodes"`
+	WaitingWorkers int    `json:"waiting_workers"`
+	PendingTasks   int    `json:"pending_tasks"`
+}
+
 // ShanghaiStatsSnapshot is the stable HTTP /api/stats DTO for Shanghai exit telemetry.
 type ShanghaiStatsSnapshot struct {
-	Enabled        bool                      `json:"enabled"`
-	Mode           string                    `json:"mode"`
-	WaitingWorkers int                       `json:"waiting_workers"`
-	ConnectedNodes int                       `json:"connected_nodes"`
-	QueuedTasks    int                       `json:"queued_tasks"`
-	PendingTasks   int                       `json:"pending_tasks"`
-	Total          ShanghaiChannelStats      `json:"total"`
-	ByChannel      ShanghaiChannelBreakdown  `json:"by_channel"`
-	ByPlatform     ShanghaiPlatformBreakdown `json:"by_platform"`
+	Enabled        bool                            `json:"enabled"`
+	Mode           string                          `json:"mode"`
+	WaitingWorkers int                             `json:"waiting_workers"`
+	ConnectedNodes int                             `json:"connected_nodes"`
+	QueuedTasks    int                             `json:"queued_tasks"`
+	PendingTasks   int                             `json:"pending_tasks"`
+	WorkerVersions []ShanghaiWorkerVersionSnapshot `json:"worker_versions,omitempty"`
+	Total          ShanghaiChannelStats            `json:"total"`
+	ByChannel      ShanghaiChannelBreakdown        `json:"by_channel"`
+	ByPlatform     ShanghaiPlatformBreakdown       `json:"by_platform"`
 }
 
 func normalizeEJSMode(raw string) string {
@@ -365,6 +375,18 @@ func toAPIShanghaiChannelStats(in shresolver.ChannelStatsSnapshot) ShanghaiChann
 }
 
 func toAPIShanghaiStats(in shresolver.StatsSnapshot) ShanghaiStatsSnapshot {
+	var versions []ShanghaiWorkerVersionSnapshot
+	if len(in.WorkerVersions) > 0 {
+		versions = make([]ShanghaiWorkerVersionSnapshot, len(in.WorkerVersions))
+		for i, v := range in.WorkerVersions {
+			versions[i] = ShanghaiWorkerVersionSnapshot{
+				Version:        v.Version,
+				ConnectedNodes: v.ConnectedNodes,
+				WaitingWorkers: v.WaitingWorkers,
+				PendingTasks:   v.PendingTasks,
+			}
+		}
+	}
 	return ShanghaiStatsSnapshot{
 		Enabled:        in.Enabled,
 		Mode:           in.Mode,
@@ -372,6 +394,7 @@ func toAPIShanghaiStats(in shresolver.StatsSnapshot) ShanghaiStatsSnapshot {
 		ConnectedNodes: in.ConnectedNodes,
 		QueuedTasks:    in.QueuedTasks,
 		PendingTasks:   in.PendingTasks,
+		WorkerVersions: versions,
 		Total:          toAPIShanghaiChannelStats(in.Total),
 		ByChannel: ShanghaiChannelBreakdown{
 			Anonymous: toAPIShanghaiChannelStats(in.ByChannel.Anonymous),

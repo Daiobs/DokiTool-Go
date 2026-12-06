@@ -101,8 +101,12 @@ func TestStatsDTOJSONWireEquivalenceWithSubsystemSnapshots(t *testing.T) {
 		Enabled:        true,
 		Mode:           "pull",
 		WaitingWorkers: 1,
+		ConnectedNodes: 1,
 		QueuedTasks:    2,
 		PendingTasks:   3,
+		WorkerVersions: []shresolver.WorkerVersionSnapshot{
+			{Version: "2116e38829acb9c6551a17c985e016f627771980", ConnectedNodes: 1, WaitingWorkers: 1, PendingTasks: 3},
+		},
 		Total: shresolver.ChannelStatsSnapshot{
 			Hits: 9, Fallbacks: 1, Canceled: 0, QueueWaits: 4, QueueGranted: 3, QueueTimeouts: 1, QueueWaitMSTotal: 550, QueueWaitMSMax: 300,
 			DNSCacheHits: 14, DNSCacheMisses: 6, DNSHostTimeouts: 2, DNSHostErrors: 1, DNSNonPublicRejected: 1,

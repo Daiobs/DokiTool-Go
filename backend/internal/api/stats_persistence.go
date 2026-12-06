@@ -52,6 +52,8 @@ type persistedDailyBucket struct {
 	CacheHits             uint64                            `json:"cache_hits"`
 	ShanghaiHits          uint64                            `json:"shanghai_hits"`
 	SyntheticProbeTotal   uint64                            `json:"synthetic_probe_total,omitempty"`
+	SyntheticProbeOK      uint64                            `json:"synthetic_probe_ok,omitempty"`
+	SyntheticProbeFailed  uint64                            `json:"synthetic_probe_failed,omitempty"`
 	YouTubeFinalizeOK     uint64                            `json:"youtube_finalize_ok,omitempty"`
 	YouTubeFinalizeFailed uint64                            `json:"youtube_finalize_failed,omitempty"`
 	TikTokFinalizeOK      uint64                            `json:"tiktok_finalize_ok,omitempty"`
@@ -295,6 +297,8 @@ func (s *Stats) LoadSnapshot(path string, logf func(string, ...any)) error {
 		slot.cacheHits += d.CacheHits
 		slot.shanghaiHits += d.ShanghaiHits
 		slot.syntheticProbeTotal += d.SyntheticProbeTotal
+		slot.syntheticProbeOK += d.SyntheticProbeOK
+		slot.syntheticProbeFailed += d.SyntheticProbeFailed
 		slot.youtubeFinalizeOK += d.YouTubeFinalizeOK
 		slot.youtubeFinalizeFailed += d.YouTubeFinalizeFailed
 		slot.tiktokFinalizeOK += d.TikTokFinalizeOK
@@ -417,6 +421,8 @@ func (s *Stats) SaveSnapshot(path string) error {
 			CacheHits:             b.cacheHits,
 			ShanghaiHits:          b.shanghaiHits,
 			SyntheticProbeTotal:   b.syntheticProbeTotal,
+			SyntheticProbeOK:      b.syntheticProbeOK,
+			SyntheticProbeFailed:  b.syntheticProbeFailed,
 			YouTubeFinalizeOK:     b.youtubeFinalizeOK,
 			YouTubeFinalizeFailed: b.youtubeFinalizeFailed,
 			TikTokFinalizeOK:      b.tiktokFinalizeOK,

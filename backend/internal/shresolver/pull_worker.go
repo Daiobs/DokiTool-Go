@@ -41,6 +41,7 @@ type PullWorker struct {
 	workers            int
 	nodeID             string
 	nodeRegion         string
+	version            string
 	control            fetch.Executor
 	detail             fetch.Executor
 	bilibili           fetch.Executor
@@ -134,6 +135,17 @@ func (w *PullWorker) WithNodeIdentity(nodeID, region string) (*PullWorker, error
 	return w, nil
 }
 
+// WithVersion sets the non-sensitive build version/SHA reported via
+// X-DokiTool-Shanghai-Version on ClaimPath for read-only cross-node visibility.
+// Empty or invalid values omit the header for full backward compatibility.
+func (w *PullWorker) WithVersion(version string) *PullWorker {
+	if w == nil {
+		return nil
+	}
+	w.version = NormalizeNodeSlug(version)
+	return w
+}
+
 // WithShutdownDrain configures a bounded grace window for already-claimed
 // in-flight tasks to finish and POST /result after Run's context is cancelled
 // (e.g. SIGTERM rolling restart), while idle /claim loops exit immediately.
@@ -184,6 +196,9 @@ func (w *PullWorker) post(ctx context.Context, path string, body []byte, timeout
 		}
 		if w.nodeRegion != "" {
 			h.Set(NodeRegionHeader, w.nodeRegion)
+		}
+		if w.version != "" {
+			h.Set(VersionHeader, w.version)
 		}
 	}
 	resp, err := w.control.Do(ctx, fetch.Request{URL: target, Method: http.MethodPost, Body: body, Header: h,

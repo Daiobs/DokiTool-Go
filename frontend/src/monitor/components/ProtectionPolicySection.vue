@@ -24,6 +24,8 @@ interface CircuitBreakerRow {
   consecutiveFailures: number;
   windowFailures: number;
   windowTotal: number;
+  openTrips: number;
+  fastFailRejects: number;
   openUntilLabel: string;
 }
 
@@ -47,6 +49,8 @@ function toCircuitBreakerRow(
     consecutiveFailures: Math.max(0, item.consecutive_failures || 0),
     windowFailures: Math.max(0, item.window_failures || 0),
     windowTotal: Math.max(0, item.window_total || 0),
+    openTrips: Math.max(0, item.open_trips || 0),
+    fastFailRejects: Math.max(0, item.fast_fail_rejects || 0),
     openUntilLabel: formatShanghaiTimestamp(item.open_until),
   };
 }
@@ -241,6 +245,9 @@ const runtimePolicyRows = computed<RuntimePolicyRow[]>(() => {
           <div class="mon-cb-item__meta">
             <span>连续失败 {{ cb.consecutiveFailures }}</span>
             <span>窗口 {{ cb.windowFailures }}/{{ cb.windowTotal }}</span>
+            <span v-if="cb.openTrips > 0 || cb.fastFailRejects > 0">
+              累计熔断 {{ cb.openTrips }} · 拦截 {{ cb.fastFailRejects }}
+            </span>
             <span v-if="cb.openUntilLabel">恢复 {{ cb.openUntilLabel }}</span>
           </div>
         </div>
@@ -282,6 +289,15 @@ const runtimePolicyRows = computed<RuntimePolicyRow[]>(() => {
               窗口 {{ genericBreakerRow.windowFailures }}/{{
                 genericBreakerRow.windowTotal
               }}
+            </span>
+            <span
+              v-if="
+                genericBreakerRow.openTrips > 0 ||
+                genericBreakerRow.fastFailRejects > 0
+              "
+            >
+              累计熔断 {{ genericBreakerRow.openTrips }} · 拦截
+              {{ genericBreakerRow.fastFailRejects }}
             </span>
             <span v-if="genericBreakerRow.openUntilLabel">
               恢复 {{ genericBreakerRow.openUntilLabel }}

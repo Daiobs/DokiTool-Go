@@ -9,10 +9,39 @@ export interface RequestChannelBreakdown {
   owner: number;
 }
 
+export interface RequestRoleBreakdown {
+  anonymous: number;
+  owner: number;
+  agent: number;
+  friend: number;
+}
+
 export interface RequestTrafficSourceBreakdown {
   organic: number;
   patrol: number;
   smoke: number;
+}
+
+export interface TrafficSourceOutcomeCounts {
+  total: number;
+  ok: number;
+  failed: number;
+  rate_limited: number;
+}
+
+export interface RequestTrafficSourceOutcomeBreakdown {
+  organic: TrafficSourceOutcomeCounts;
+  patrol: TrafficSourceOutcomeCounts;
+  smoke: TrafficSourceOutcomeCounts;
+}
+
+export interface RequestFailureAttribution {
+  admission_429: number;
+  upstream_429: number;
+  circuit_open: number;
+  platform_disabled: number;
+  client_4xx: number;
+  upstream_failure: number;
 }
 
 export interface RequestEndpointSignals {
@@ -32,7 +61,10 @@ export interface PlatformOutcomeCount {
 export interface RequestStatsSnapshot {
   total: number;
   by_channel: RequestChannelBreakdown;
+  by_role?: RequestRoleBreakdown;
   by_traffic_source?: RequestTrafficSourceBreakdown;
+  by_traffic_source_outcome?: RequestTrafficSourceOutcomeBreakdown;
+  failure_attribution?: RequestFailureAttribution;
   endpoint_signals?: RequestEndpointSignals;
   by_platform_code_channel: PlatformOutcomeCount[];
 }
@@ -74,11 +106,30 @@ export interface AdmissionPoolSnapshot {
   wait_ms_max: number;
 }
 
+export interface AdmissionRejectionsSnapshot {
+  client_rate_limit: number;
+  client_concurrency: number;
+  global_rate_limit: number;
+  platform_rate_limit: number;
+  platform_concurrency: number;
+  queue_full: number;
+  queue_timeout: number;
+  client_table_full: number;
+  coalesce_global_limit: number;
+  coalesce_waiters_full: number;
+  finalize_body_gate: number;
+  auth_key_limit: number;
+  auth_failure_throttle: number;
+}
+
 export interface AdmissionStatsSnapshot {
   fast: AdmissionPoolSnapshot;
+  resolve?: AdmissionPoolSnapshot;
+  coalesce?: AdmissionPoolSnapshot;
   slow: AdmissionPoolSnapshot;
   generic_slow?: AdmissionPoolSnapshot;
   owner: AdmissionPoolSnapshot;
+  rejections?: AdmissionRejectionsSnapshot;
 }
 
 export interface APIKeyStatsSnapshot {
@@ -240,6 +291,8 @@ export interface CircuitBreakerPlatformSnapshot {
   window_total: number;
   open_until: string;
   disabled_by_config: boolean;
+  open_trips?: number;
+  fast_fail_rejects?: number;
 }
 
 export interface RuntimePolicySummary {
@@ -256,6 +309,13 @@ export interface RuntimePolicySummary {
   youtube_parse_ttl_seconds: number;
   stale_if_error_ttl_seconds: number;
   upstream_blocked_neg_ttl_seconds: number;
+}
+
+export interface ShanghaiWorkerVersionSnapshot {
+  version: string;
+  connected_nodes: number;
+  waiting_workers: number;
+  pending_tasks: number;
 }
 
 export interface ShanghaiFallbackReasons {
@@ -316,6 +376,7 @@ export interface ShanghaiStatsSnapshot {
   connected_nodes?: number;
   queued_tasks: number;
   pending_tasks: number;
+  worker_versions?: ShanghaiWorkerVersionSnapshot[];
   total: ShanghaiChannelStats;
   by_channel: ShanghaiChannelBreakdown;
   by_platform: ShanghaiPlatformBreakdown;
@@ -375,6 +436,8 @@ export interface DailyStatsBucket {
   cache_hits: number;
   shanghai_hits: number;
   synthetic_probe_total?: number;
+  synthetic_probe_ok?: number;
+  synthetic_probe_failed?: number;
   youtube_finalize_ok?: number;
   youtube_finalize_failed?: number;
   tiktok_finalize_ok?: number;

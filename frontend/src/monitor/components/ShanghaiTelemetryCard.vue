@@ -9,11 +9,16 @@ import {
 
 const props = defineProps<{
   shanghai: ShanghaiStatsSnapshot;
+  primaryVersion?: string;
 }>();
 
 const activeScope = ref<ShanghaiTelemetryScope>("total");
 const vm = computed(() =>
-  buildShanghaiTelemetryViewModel(props.shanghai, activeScope.value),
+  buildShanghaiTelemetryViewModel(
+    props.shanghai,
+    activeScope.value,
+    props.primaryVersion,
+  ),
 );
 
 function barToneClass(ratioPct: number | null): string {
@@ -57,6 +62,37 @@ function barToneClass(ratioPct: number | null): string {
         >
           {{ opt.label }}
         </button>
+      </div>
+    </div>
+
+    <div
+      v-if="vm.workerVersions.length > 0"
+      class="mon-sh-versions-strip"
+      data-testid="shanghai-worker-versions"
+    >
+      <span class="mon-sh-versions-strip__label">在线节点版本分布</span>
+      <div class="mon-sh-versions-strip__list">
+        <span
+          v-for="ver in vm.workerVersions"
+          :key="ver.version"
+          class="mon-sh-version-chip mon-mono"
+          :class="
+            ver.alignment === 'mismatch'
+              ? 'mon-sh-version-chip--warn'
+              : ver.alignment === 'match'
+                ? 'mon-sh-version-chip--ok'
+                : ''
+          "
+          :title="`构建版本 ${ver.version} · ${ver.connectedNodes} 节点 · 空闲 ${ver.waitingWorkers} · 在途 ${ver.pendingTasks}`"
+          :data-shanghai-version="ver.version"
+          :data-version-alignment="ver.alignment"
+        >
+          <strong>{{ ver.displayVersion }}</strong>
+          <span>{{ ver.connectedNodes }} 节点</span>
+          <span class="mon-text-muted">空闲 {{ ver.waitingWorkers }} / 在途 {{ ver.pendingTasks }}</span>
+          <span v-if="ver.alignment === 'mismatch'" class="mon-sh-version-chip__tag">版本不一致</span>
+          <span v-else-if="ver.alignment === 'match'" class="mon-sh-version-chip__tag">已对齐</span>
+        </span>
       </div>
     </div>
 
@@ -157,6 +193,17 @@ function barToneClass(ratioPct: number | null): string {
                 rx="4"
               />
             </svg>
+            <div class="mon-kpi__meta mon-sh-dns-extra" data-testid="shanghai-dns-errors">
+              <span :class="vm.dnsHostTimeouts > 0 ? 'mon-text-warn' : ''">
+                DNS 超时 {{ vm.dnsHostTimeouts }}
+              </span>
+              <span :class="vm.dnsHostErrors > 0 ? 'mon-text-warn' : ''">
+                DNS 错误 {{ vm.dnsHostErrors }}
+              </span>
+              <span :class="vm.dnsNonPublicRejected > 0 ? 'mon-text-danger' : ''">
+                非公网拦截 {{ vm.dnsNonPublicRejected }}
+              </span>
+            </div>
           </div>
         </div>
       </div>

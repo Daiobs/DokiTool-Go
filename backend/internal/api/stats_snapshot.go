@@ -365,11 +365,23 @@ func (s *Stats) Snapshot() StatsSnapshot {
 		Requests: RequestStatsSnapshot{
 			Total:     anonReq + ownerReq,
 			ByChannel: RequestChannelBreakdown{Anonymous: anonReq, Owner: ownerReq},
+			ByRole: RequestRoleBreakdown{
+				Anonymous: s.roles[roleAnonIdx].Load(),
+				Owner:     s.roles[roleOwnerIdx].Load(),
+				Agent:     s.roles[roleAgentIdx].Load(),
+				Friend:    s.roles[roleFriendIdx].Load(),
+			},
 			ByTrafficSource: RequestTrafficSourceBreakdown{
 				Organic: s.trafficSources[srcOrganicIdx].Load(),
 				Patrol:  s.trafficSources[srcPatrolIdx].Load(),
 				Smoke:   s.trafficSources[srcSmokeIdx].Load(),
 			},
+			ByTrafficSourceOutcome: RequestTrafficSourceOutcomeBreakdown{
+				Organic: s.trafficSourceOutcomes[srcOrganicIdx].snapshot(),
+				Patrol:  s.trafficSourceOutcomes[srcPatrolIdx].snapshot(),
+				Smoke:   s.trafficSourceOutcomes[srcSmokeIdx].snapshot(),
+			},
+			FailureAttribution: s.failureAttr.snapshot(),
 			EndpointSignals: RequestEndpointSignals{
 				ParseRequests:                s.parseRequests.Load(),
 				ResolveRequests:              s.resolveRequests.Load(),

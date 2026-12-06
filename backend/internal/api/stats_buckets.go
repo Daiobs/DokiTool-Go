@@ -100,6 +100,8 @@ type dailyBucket struct {
 	cacheHits             uint64
 	shanghaiHits          uint64
 	syntheticProbeTotal   uint64
+	syntheticProbeOK      uint64
+	syntheticProbeFailed  uint64
 	youtubeFinalizeOK     uint64
 	youtubeFinalizeFailed uint64
 	tiktokFinalizeOK      uint64
@@ -142,6 +144,8 @@ func (b *dailyBucket) snapshotForDay(dayID int64) DailyStatsBucket {
 	out.CacheHits = b.cacheHits
 	out.ShanghaiHits = b.shanghaiHits
 	out.SyntheticProbeTotal = b.syntheticProbeTotal
+	out.SyntheticProbeOK = b.syntheticProbeOK
+	out.SyntheticProbeFailed = b.syntheticProbeFailed
 	out.YouTubeFinalizeOK = b.youtubeFinalizeOK
 	out.YouTubeFinalizeFailed = b.youtubeFinalizeFailed
 	out.TikTokFinalizeOK = b.tiktokFinalizeOK
@@ -242,6 +246,11 @@ func (s *Stats) recordWindowOutcomeLocked(now time.Time, platform string, cIdx i
 	}
 	if isSynthetic {
 		db.syntheticProbeTotal++
+		if cIdx == outcomeOKIdx {
+			db.syntheticProbeOK++
+		} else {
+			db.syntheticProbeFailed++
+		}
 	}
 	observeLatencyBins(&db.latencyBins, &db.maxMS, elapsed)
 	prec := db.getOrCreatePlatform(platform)

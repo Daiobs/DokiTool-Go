@@ -21,6 +21,7 @@ import {
 import {
   formatBytesCompact,
   formatPercent,
+  type PlatformChannelFilter,
   type PlatformHealthRange,
   type StatsSnapshot,
 } from "./statsTypes";
@@ -31,6 +32,7 @@ import {
   buildMonitorKpiViewModel,
   buildRuntimeSwitchRows,
   buildSortedPlatformHealthRows,
+  buildTrafficStratificationViewModel,
   buildYtdlpCompartmentPoolRows,
   computeNextPlatformSort,
   describeMonitorErrorCode,
@@ -38,6 +40,7 @@ import {
   formatRateValue,
   getPlatformSortIndicator,
   HEALTH_RANGE_OPTIONS,
+  PLATFORM_CHANNEL_OPTIONS,
   rateToneClass,
   roleBadgeClass,
   type PlatformSortKey,
@@ -100,6 +103,7 @@ const hoveredHourlyIndex = ref<number | null>(null);
 
 // Platform Health table state
 const healthRange = ref<PlatformHealthRange>("today");
+const healthChannelFilter = ref<PlatformChannelFilter>("all");
 const sortKey = ref<PlatformSortKey>("total");
 const sortDir = ref<"asc" | "desc">("desc");
 
@@ -134,7 +138,16 @@ const hourlyChartVm = computed(() =>
 const hourlyChart = computed(() => hourlyChartVm.value.chart);
 const activeHourlyPoint = computed(() => hourlyChartVm.value.activePoint);
 const platformHealthRows = computed(() =>
-  buildSortedPlatformHealthRows(stats.value, healthRange.value, sortKey.value, sortDir.value),
+  buildSortedPlatformHealthRows(
+    stats.value,
+    healthRange.value,
+    sortKey.value,
+    sortDir.value,
+    healthRange.value === "since_start" ? healthChannelFilter.value : "all",
+  ),
+);
+const trafficStratification = computed(() =>
+  buildTrafficStratificationViewModel(stats.value),
 );
 const healthSummary = computed(() =>
   evaluateMonitorHealthAndAlerts(stats.value, patrol.value),
@@ -962,18 +975,32 @@ onUnmounted(() => {
                 <span
                   class="mon-status-dot mon-status-dot--inline"
                   :class="
-                    stats.shanghai.waiting_workers > 0
+                    kpiVm.shanghaiHealth.status === 'online'
                       ? 'mon-status-dot--ok'
                       : ''
                   "
                 />
-                {{ stats.shanghai.waiting_workers }} 节点
+                {{
+                  kpiVm.shanghaiHealth.connectedNodes > 0
+                    ? kpiVm.shanghaiHealth.connectedNodes
+                    : stats.shanghai.waiting_workers
+                }} 节点
               </span>
               <span
                 class="sp-badge sp-badge--accent"
                 title="按本次启动以来的上海出口命中与回退计算"
               >
                 本次启动命中率 {{ kpiVm.shanghaiHitRateText }}
+              </span>
+            </div>
+            <div class="mon-kpi__meta">
+              <span>空闲 worker {{ stats.shanghai.waiting_workers }} · 在途 {{ stats.shanghai.pending_tasks }}</span>
+              <span
+                v-if="kpiVm.shanghaiHealth.workerVersions.length > 0"
+                class="mon-mono"
+                data-testid="kpi-shanghai-version-summary"
+              >
+                版本 {{ kpiVm.shanghaiHealth.workerVersions[0].displayVersion }}<template v-if="kpiVm.shanghaiHealth.workerVersions.length > 1"> +{{ kpiVm.shanghaiHealth.workerVersions.length - 1 }}</template>
               </span>
             </div>
             <div class="mon-kpi__meta">
@@ -1029,6 +1056,128 @@ onUnmounted(() => {
               <span>持久化 {{ stats.runtime.stats_persistence_enabled ? "已开启" : "纯内存" }}</span>
             </div>
           </article>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- Section 1.5: 流量分层、失败归因与准入限流诊断（零 PII）               -->
+        <!-- ================================================================ -->
+        <section
+          v-if="trafficStratification.hasStratification"
+          class="mon-card"
+          aria-label="流量分层与失败归因"
+          data-testid="section-traffic-attribution"
+        >
+          <div class="mon-card__header">
+            <div class="mon-card__title-group">
+              <h2 class="mon-card__title">流量分层、失败归因与准入限流诊断（零 PII）</h2>
+              <span class="mon-card__subtitle">
+                分离真实外部交互（organic）与自动化巡检/冒烟（patrol/smoke），区分准入限流、上游 429、熔断保护与真实上游故障
+              </span>
+            </div>
+            <div
+              v-if="todaySummary.syntheticProbeTotal > 0"
+              class="sp-badge sp-badge--muted"
+              data-testid="today-organic-vs-synthetic"
+            >
+              今日自然流量 {{ todaySummary.organicTotal }}（成功 {{ todaySummary.organicOk }}）· 探针 {{ todaySummary.syntheticProbeTotal }}
+            </div>
+          </div>
+
+          <div class="mon-strat-grid">
+            <!-- Panel A: Traffic Source Stratification & Role Split -->
+            <div class="mon-yth-panel" data-testid="traffic-source-panel">
+              <div class="mon-yth-panel__head">
+                <h3 class="mon-yth-panel__title">流量来源分层 &amp; 鉴权角色（本次启动）</h3>
+              </div>
+              <div class="mon-strat-rows">
+                <div
+                  v-for="src in trafficStratification.sources"
+                  :key="src.key"
+                  class="mon-strat-row"
+                  :data-traffic-source="src.key"
+                >
+                  <span class="mon-strat-row__name">{{ src.label }}</span>
+                  <span class="mon-mono">
+                    总计 <strong>{{ src.total }}</strong> · 成功 {{ src.ok }} · 失败 {{ src.failed }} · 429 {{ src.rateLimited }}
+                  </span>
+                  <span class="sp-badge sp-badge--muted mon-mono">
+                    成功率 {{ src.successRateText }}
+                  </span>
+                </div>
+              </div>
+              <div class="mon-role-chips" data-testid="traffic-role-chips">
+                <span
+                  v-for="role in trafficStratification.roles"
+                  :key="role.key"
+                  class="mon-shanghai-chip mon-mono"
+                  :data-traffic-role="role.key"
+                >
+                  <strong>{{ role.label }}</strong> {{ role.count }}
+                </span>
+              </div>
+            </div>
+
+            <!-- Panel B: 6-Way Failure Attribution & Admission 429 Breakdown -->
+            <div class="mon-yth-panel" data-testid="failure-attribution-panel">
+              <div class="mon-yth-panel__head">
+                <h3 class="mon-yth-panel__title">失败归因（6 类互斥） &amp; 准入 429 原因</h3>
+                <span class="sp-badge sp-badge--muted mon-mono">
+                  归因失败 {{ trafficStratification.totalAttributedFailures }} · 准入 429 {{ trafficStratification.totalAdmissionRejections }}
+                </span>
+              </div>
+              <div class="mon-yth-metrics-grid">
+                <div
+                  v-for="item in trafficStratification.failureAttribution"
+                  :key="item.key"
+                  class="mon-yth-stat"
+                  :class="
+                    item.count > 0
+                      ? item.tone === 'danger'
+                        ? 'mon-yth-stat--danger'
+                        : item.tone === 'warn'
+                          ? 'mon-yth-stat--warn'
+                          : ''
+                      : ''
+                  "
+                  :data-failure-attr="item.key"
+                >
+                  <span class="mon-yth-stat__label">{{ item.label }}</span>
+                  <span
+                    class="mon-yth-stat__value"
+                    :class="
+                      item.count > 0
+                        ? item.tone === 'danger'
+                          ? 'mon-text-danger'
+                          : item.tone === 'warn'
+                            ? 'mon-text-warn'
+                            : ''
+                        : ''
+                    "
+                  >
+                    {{ item.count }}
+                  </span>
+                  <span class="mon-yth-stat__sub">{{ item.key }}</span>
+                </div>
+              </div>
+              <div class="mon-adm-rej-wrap" data-testid="admission-rejections-panel">
+                <span class="mon-adm-rej-label">准入 429 细分原因</span>
+                <div
+                  v-if="trafficStratification.totalAdmissionRejections > 0"
+                  class="mon-adm-rej-chips"
+                >
+                  <span
+                    v-for="rej in trafficStratification.admissionRejections.filter((r) => r.count > 0)"
+                    :key="rej.key"
+                    class="mon-err-tag mon-err-tag--warning mon-mono"
+                    :data-adm-reject-reason="rej.key"
+                  >
+                    {{ rej.label }} ×{{ rej.count }}
+                  </span>
+                </div>
+                <span v-else class="mon-text-muted mon-adm-rej-empty">本次启动暂无限流拒绝</span>
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- ================================================================ -->
@@ -1263,6 +1412,7 @@ onUnmounted(() => {
         <ShanghaiTelemetryCard
           v-if="showShanghaiTelemetryCard"
           :shanghai="stats.shanghai"
+          :primary-version="stats.runtime.version"
         />
 
         <!-- ================================================================ -->
@@ -1630,20 +1780,43 @@ onUnmounted(() => {
               </span>
             </div>
 
-            <div class="mon-seg" role="tablist" aria-label="平台健康度时间窗口">
-              <button
-                v-for="opt in HEALTH_RANGE_OPTIONS"
-                :key="opt.key"
-                type="button"
-                role="tab"
-                :aria-selected="healthRange === opt.key"
-                class="mon-seg__btn"
-                :class="{ 'mon-seg__btn--active': healthRange === opt.key }"
-                :data-testid="`health-range-${opt.key}`"
-                @click="healthRange = opt.key"
+            <div class="mon-health-controls">
+              <div
+                v-if="healthRange === 'since_start'"
+                class="mon-seg"
+                role="tablist"
+                aria-label="通道筛选"
+                data-testid="health-channel-filter"
               >
-                {{ opt.label }}
-              </button>
+                <button
+                  v-for="ch in PLATFORM_CHANNEL_OPTIONS"
+                  :key="ch.key"
+                  type="button"
+                  role="tab"
+                  :aria-selected="healthChannelFilter === ch.key"
+                  class="mon-seg__btn"
+                  :class="{ 'mon-seg__btn--active': healthChannelFilter === ch.key }"
+                  :data-testid="`health-channel-${ch.key}`"
+                  @click="healthChannelFilter = ch.key"
+                >
+                  {{ ch.label }}
+                </button>
+              </div>
+              <div class="mon-seg" role="tablist" aria-label="平台健康度时间窗口">
+                <button
+                  v-for="opt in HEALTH_RANGE_OPTIONS"
+                  :key="opt.key"
+                  type="button"
+                  role="tab"
+                  :aria-selected="healthRange === opt.key"
+                  class="mon-seg__btn"
+                  :class="{ 'mon-seg__btn--active': healthRange === opt.key }"
+                  :data-testid="`health-range-${opt.key}`"
+                  @click="healthRange = opt.key"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
             </div>
           </div>
 
@@ -1766,7 +1939,15 @@ onUnmounted(() => {
                       </div>
                     </div>
                   </td>
-                  <td class="is-right mon-mono">{{ row.total }}</td>
+                  <td class="is-right mon-mono">
+                    <div>{{ row.total }}</div>
+                    <div
+                      v-if="row.cacheHits !== null && row.cacheHits > 0"
+                      class="mon-patrol-sub"
+                    >
+                      缓存 {{ row.cacheHits }}
+                    </div>
+                  </td>
                   <td class="is-right mon-mono mon-text-ok">{{ row.ok }}</td>
                   <td
                     class="is-right mon-mono"
@@ -1871,7 +2052,14 @@ onUnmounted(() => {
                     <span v-else class="mon-text-muted">—</span>
                   </td>
                   <td class="is-right mon-mono">
-                    {{ row.p95Ms !== null ? `${row.p95Ms} ms` : "—" }}
+                    <div>{{ row.p95Ms !== null ? `${row.p95Ms} ms` : "—" }}</div>
+                    <div
+                      v-if="row.coldP95Ms !== null"
+                      class="mon-patrol-sub"
+                      data-testid="platform-cold-p95"
+                    >
+                      冷 {{ row.coldP95Ms }} ms
+                    </div>
                   </td>
                 </tr>
               </tbody>
@@ -1918,8 +2106,8 @@ onUnmounted(() => {
                   <th class="is-right">错误</th>
                   <th class="is-right">缓存命中</th>
                   <th class="is-right">限流 (429)</th>
-                  <th class="is-right">越权 (401)</th>
-                  <th class="is-right">并发水位</th>
+                  <th class="is-right">越权 (401/403)</th>
+                  <th class="is-right">并发与排队</th>
                 </tr>
               </thead>
               <tbody>
@@ -1987,10 +2175,18 @@ onUnmounted(() => {
                     {{ keyRow.unauthorized }}
                   </td>
                   <td class="is-right mon-mono">
-                    {{ keyRow.active }} / {{ keyRow.concurrency_limit }}
-                    <span v-if="keyRow.queued > 0" class="mon-text-muted">
-                      (排队 {{ keyRow.queued }})
-                    </span>
+                    <div>
+                      {{ keyRow.active }} / {{ keyRow.concurrency_limit }}
+                      <span v-if="keyRow.queued > 0" class="mon-text-muted">
+                        (排队 {{ keyRow.queued }})
+                      </span>
+                    </div>
+                    <div
+                      v-if="keyRow.waited > 0 || keyRow.wait_ms_max > 0"
+                      class="mon-patrol-sub"
+                    >
+                      等 {{ keyRow.waited }} · 最大 {{ keyRow.wait_ms_max }}ms
+                    </div>
                   </td>
                 </tr>
               </tbody>

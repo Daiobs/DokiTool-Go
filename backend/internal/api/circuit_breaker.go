@@ -86,6 +86,8 @@ type platformCircuitState struct {
 	openUntil           time.Time
 	halfOpenInFlight    int
 	halfOpenGen         uint64
+	openTrips           uint64
+	fastFailRejects     uint64
 }
 
 func newPlatformCircuitState(windowSize int) *platformCircuitState {
@@ -292,6 +294,9 @@ func (m *circuitBreakerManager) Allow(platform string, now time.Time) (allowed b
 	defer m.mu.Unlock()
 
 	if _, disabled := m.disabled[platform]; disabled {
+		if st := m.states[platform]; st != nil {
+			st.fastFailRejects++
+		}
 		return false, disabledPlatformRetryAfterSeconds, 0
 	}
 	if !m.cfg.Enabled {
@@ -307,6 +312,7 @@ func (m *circuitBreakerManager) Allow(platform string, now time.Time) (allowed b
 		return true, 0, 0
 	case CircuitStateOpen:
 		if now.Before(st.openUntil) {
+			st.fastFailRejects++
 			rem := int(math.Ceil(st.openUntil.Sub(now).Seconds()))
 			if rem < 1 {
 				rem = 1
@@ -323,6 +329,7 @@ func (m *circuitBreakerManager) Allow(platform string, now time.Time) (allowed b
 			st.halfOpenInFlight++
 			return true, 0, st.halfOpenGen
 		}
+		st.fastFailRejects++
 		return false, 1, 0
 	default:
 		st.state = CircuitStateClosed
@@ -394,6 +401,7 @@ func (m *circuitBreakerManager) FinishOutcome(platform, code string, retryable b
 	if st.state == CircuitStateHalfOpen {
 		st.state = CircuitStateOpen
 		st.openUntil = now.Add(m.cfg.OpenDuration)
+		st.openTrips++
 		st.halfOpenInFlight = 0
 		st.halfOpenGen++
 		return
@@ -405,6 +413,7 @@ func (m *circuitBreakerManager) FinishOutcome(platform, code string, retryable b
 		if consecTripped || rateTripped {
 			st.state = CircuitStateOpen
 			st.openUntil = now.Add(m.cfg.OpenDuration)
+			st.openTrips++
 		}
 	}
 }
@@ -422,6 +431,8 @@ func (m *circuitBreakerManager) snapshotPlatformLocked(plat string, now time.Tim
 		snap.ConsecutiveFailures = st.consecutiveFailures
 		snap.WindowFailures = st.windowFailures
 		snap.WindowTotal = st.windowCount
+		snap.OpenTrips = st.openTrips
+		snap.FastFailRejects = st.fastFailRejects
 	}
 	if disabled {
 		snap.State = CircuitStateOpen

@@ -155,17 +155,27 @@ type PlatformBreakdown struct {
 	Bilibili ChannelStatsSnapshot `json:"bilibili"`
 }
 
+// WorkerVersionSnapshot reports live Shanghai pull worker occupancy grouped
+// strictly by sanitized build version/SHA without exposing per-node identifiers.
+type WorkerVersionSnapshot struct {
+	Version        string `json:"version"`
+	ConnectedNodes int    `json:"connected_nodes"`
+	WaitingWorkers int    `json:"waiting_workers"`
+	PendingTasks   int    `json:"pending_tasks"`
+}
+
 // StatsSnapshot reports live gauges and cumulative counters for the Shanghai domestic exit channel.
 type StatsSnapshot struct {
-	Enabled        bool                 `json:"enabled"`
-	Mode           string               `json:"mode"`
-	WaitingWorkers int                  `json:"waiting_workers"`
-	ConnectedNodes int                  `json:"connected_nodes"`
-	QueuedTasks    int                  `json:"queued_tasks"`
-	PendingTasks   int                  `json:"pending_tasks"`
-	Total          ChannelStatsSnapshot `json:"total"`
-	ByChannel      ChannelBreakdown     `json:"by_channel"`
-	ByPlatform     PlatformBreakdown    `json:"by_platform"`
+	Enabled        bool                    `json:"enabled"`
+	Mode           string                  `json:"mode"`
+	WaitingWorkers int                     `json:"waiting_workers"`
+	ConnectedNodes int                     `json:"connected_nodes"`
+	QueuedTasks    int                     `json:"queued_tasks"`
+	PendingTasks   int                     `json:"pending_tasks"`
+	WorkerVersions []WorkerVersionSnapshot `json:"worker_versions,omitempty"`
+	Total          ChannelStatsSnapshot    `json:"total"`
+	ByChannel      ChannelBreakdown        `json:"by_channel"`
+	ByPlatform     PlatformBreakdown       `json:"by_platform"`
 }
 
 // StatsProvider is implemented by Shanghai resolvers (*PullBroker and *Client)
