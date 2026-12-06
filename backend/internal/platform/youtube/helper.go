@@ -217,6 +217,23 @@ type Helper struct {
 	nextRetryAfter      time.Time
 	bgCtx               context.Context
 	bgWG                sync.WaitGroup
+
+	challengeFlightsMu sync.Mutex
+	challengeFlights   map[challengeFlightKey]*challengeFlight
+}
+
+type challengeFlightKey struct {
+	playerID string
+	variant  string
+	digest   string
+	kind     string
+	input    string
+}
+
+type challengeFlight struct {
+	done chan struct{}
+	val  string
+	err  error
 }
 
 // NewHelper creates a YouTube Helper backed by the given fetch.Executor and verified EJSSandbox.
@@ -242,6 +259,7 @@ func NewHelper(executor fetch.Executor, sandbox *EJSSandbox, now func() time.Tim
 		refreshFailureBackoffs: append([]time.Duration(nil), defaultRefreshFailureBackoffs...),
 		challengeCache:         newChallengeLRUWithConfig(MaxChallengeCacheEntries, MaxChallengeCacheBytes, DefaultChallengeCacheTTL, now),
 		cache:                  make(map[string]*playerCacheEntry),
+		challengeFlights:       make(map[challengeFlightKey]*challengeFlight),
 	}, nil
 }
 

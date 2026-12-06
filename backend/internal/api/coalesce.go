@@ -387,20 +387,50 @@ type inflightParseProbe struct {
 	generation uint64
 }
 
+type inflightPeekState int
+
+const (
+	inflightPeekNone inflightPeekState = iota
+	inflightPeekJoinable
+	inflightPeekFull
+)
+
+type coalesceJoinResult int
+
+const (
+	coalesceJoinFallback coalesceJoinResult = iota
+	coalesceJoinServed
+	coalesceJoinOverflow
+)
+
 func (h *Handler) peekInflightParse(path, rawQuery string, maxWaitersPerKey int) (inflightParseProbe, bool) {
+	probe, state := h.peekInflightParseState(path, rawQuery, maxWaitersPerKey)
+	return probe, state == inflightPeekJoinable
+}
+
+func (h *Handler) peekInflightParseState(path, rawQuery string, maxWaitersPerKey int) (inflightParseProbe, inflightPeekState) {
 	if h == nil || h.cache == nil || h.cache.cfg.Disabled || maxWaitersPerKey < 1 {
-		return inflightParseProbe{}, false
+		return inflightParseProbe{}, inflightPeekNone
 	}
 	snap := h.currentPolicySnapshot()
 	ck, platform, ok := h.deriveCacheableParseKeyWithPolicy(path, rawQuery, snap)
 	if !ok {
-		return inflightParseProbe{}, false
+		return inflightParseProbe{}, inflightPeekNone
 	}
 	h.cache.mu.RLock()
 	call, exists := h.cache.inflight[ck]
-	if !exists || call == nil || call.abandoned || call.policyGen != snap.Generation || call.waiters >= 1+maxWaitersPerKey {
+	if !exists || call == nil || call.abandoned || call.policyGen != snap.Generation {
 		h.cache.mu.RUnlock()
-		return inflightParseProbe{}, false
+		return inflightParseProbe{}, inflightPeekNone
+	}
+	if call.waiters >= 1+maxWaitersPerKey {
+		h.cache.mu.RUnlock()
+		return inflightParseProbe{
+			key:        ck,
+			platform:   platform,
+			call:       call,
+			generation: snap.Generation,
+		}, inflightPeekFull
 	}
 	h.cache.mu.RUnlock()
 	return inflightParseProbe{
@@ -408,7 +438,7 @@ func (h *Handler) peekInflightParse(path, rawQuery string, maxWaitersPerKey int)
 		platform:   platform,
 		call:       call,
 		generation: snap.Generation,
-	}, true
+	}, inflightPeekJoinable
 }
 
 // tryServeCoalescedParse attaches an anonymous GET /api/parse or /api/resolve
@@ -425,15 +455,25 @@ func (h *Handler) tryServeCoalescedParse(
 	probe inflightParseProbe,
 	maxWaitersPerKey int,
 ) bool {
+	return h.tryServeCoalescedParseResult(w, r, wallStart, probe, maxWaitersPerKey) == coalesceJoinServed
+}
+
+func (h *Handler) tryServeCoalescedParseResult(
+	w http.ResponseWriter,
+	r *http.Request,
+	wallStart time.Time,
+	probe inflightParseProbe,
+	maxWaitersPerKey int,
+) coalesceJoinResult {
 	if h == nil || h.cache == nil || h.cache.cfg.Disabled || r.Method != http.MethodGet || probe.call == nil {
-		return false
+		return coalesceJoinFallback
 	}
 	snap := h.currentPolicySnapshot()
 	if snap.Generation != probe.generation || snap.IsPlatformDisabled(probe.platform) {
-		return false
+		return coalesceJoinFallback
 	}
 	if probe.platform == "youtube" && snap.Cache.YouTubeParseTTL <= 0 {
-		return false
+		return coalesceJoinFallback
 	}
 
 	reqMeta := parseRequestMetaForRequest(r, probe.platform)
@@ -441,15 +481,19 @@ func (h *Handler) tryServeCoalescedParse(
 	h.cache.mu.Lock()
 	if r.Context().Err() != nil {
 		h.cache.mu.Unlock()
-		return true
+		return coalesceJoinServed
 	}
 	if curSnap := h.currentPolicySnapshot(); curSnap.Generation != probe.generation || curSnap.IsPlatformDisabled(probe.platform) ||
 		(probe.platform == "youtube" && curSnap.Cache.YouTubeParseTTL <= 0) {
 		h.cache.mu.Unlock()
-		return false
+		return coalesceJoinFallback
 	}
 	if cur, ok := h.cache.inflight[probe.key]; ok && cur == probe.call {
-		if !cur.abandoned && cur.policyGen == snap.Generation && cur.waiters < 1+maxWaitersPerKey {
+		if !cur.abandoned && cur.policyGen == snap.Generation {
+			if cur.waiters >= 1+maxWaitersPerKey {
+				h.cache.mu.Unlock()
+				return coalesceJoinOverflow
+			}
 			cur.waiters++
 			h.cache.mu.Unlock()
 			h.stats.recordSingleflightShared(ChannelAnonymous)
@@ -466,10 +510,10 @@ func (h *Handler) tryServeCoalescedParse(
 			case <-r.Context().Done():
 				h.cache.onWaiterCanceled(probe.key, cur)
 			}
-			return true
+			return coalesceJoinServed
 		}
 		h.cache.mu.Unlock()
-		return false
+		return coalesceJoinFallback
 	}
 	// Leader finished between admission peek and handler lock: if it populated a
 	// fresh cache entry under the same policy generation, serve the warm hit
@@ -480,8 +524,8 @@ func (h *Handler) tryServeCoalescedParse(
 		h.stats.recordCachedParseWithMeta(probe.platform, res.platform, res.code, ChannelAnonymous, reqMeta, time.Since(wallStart))
 		w.Header().Set("X-DokiTool-Cache", "hit")
 		writeResponse(w, res)
-		return true
+		return coalesceJoinServed
 	}
 	h.cache.mu.Unlock()
-	return false
+	return coalesceJoinFallback
 }

@@ -41,6 +41,7 @@ import (
 
 type config struct {
 	profile          string
+	scenario         string
 	rpsList          []float64
 	duration         time.Duration
 	fastLatency      time.Duration
@@ -86,6 +87,7 @@ type tierResult struct {
 	WeiboAnonRelay         int64        `json:"weibo_anon_relay_ok"`
 	PeakHeapAllocMiB       float64      `json:"peak_heap_alloc_mib"`
 	PeakSysMiB             float64      `json:"peak_sys_mib"`
+	PeakTreeRSSMiB         float64      `json:"peak_tree_rss_mib,omitempty"`
 	PeakGoroutines         int          `json:"peak_goroutines"`
 	EndGoroutines          int          `json:"end_goroutines"`
 	FastUpstreams          int64        `json:"fast_upstream_calls"`
@@ -95,6 +97,17 @@ type tierResult struct {
 	ShanghaiDouyinHits     int64        `json:"shanghai_douyin_hits"`
 	ShanghaiBilibiliHits   int64        `json:"shanghai_bilibili_hits"`
 	ShanghaiBilibiliMisses int64        `json:"shanghai_bilibili_fallback_misses"`
+	CacheHits              uint64       `json:"cache_hits,omitempty"`
+	CacheStaleHits         uint64       `json:"cache_stale_hits,omitempty"`
+	CacheMisses            uint64       `json:"cache_misses,omitempty"`
+	SingleflightShared     uint64       `json:"singleflight_shared,omitempty"`
+	CacheEntries           int          `json:"cache_entries,omitempty"`
+	CacheBytes             int64        `json:"cache_bytes,omitempty"`
+	OpenCircuitBreakers    []string     `json:"open_circuit_breakers,omitempty"`
+	EJSPoolWarmHits        uint64       `json:"ejs_pool_warm_hits,omitempty"`
+	EJSPoolCompiles        uint64       `json:"ejs_pool_compiles,omitempty"`
+	EJSPoolColdSpawns      uint64       `json:"ejs_pool_cold_spawns,omitempty"`
+	ScenarioNotes          string       `json:"scenario_notes,omitempty"`
 }
 
 func main() {
@@ -109,6 +122,7 @@ func parseConfig(args []string) (config, error) {
 	fs.SetOutput(io.Discard)
 
 	profile := fs.String("profile", "current", "preset profile: current (post-PR4), prod-calibrated, baseline (pre-PR4), pre-102, pre-pr5, or post-pr5")
+	scenario := fs.String("scenario", "mixed", "offline scenario: mixed, hot-stampede, fault-isolation, cache-penetration, or finalize-ejs")
 	rpsRaw := fs.String("rps", "5,25,60,120", "comma-separated target req/s tiers")
 	duration := fs.Duration("duration", 120*time.Second, "duration per RPS tier")
 	fastLatency := fs.Duration("fast-latency", 500*time.Millisecond, "simulated pure-Go upstream parse latency")
@@ -139,6 +153,11 @@ func parseConfig(args []string) (config, error) {
 	case "current", "prod-calibrated", "baseline", "pre-102", "pre-pr5", "post-pr5":
 	default:
 		return config{}, errors.New("profile must be current, prod-calibrated, baseline, pre-102, pre-pr5, or post-pr5")
+	}
+	switch *scenario {
+	case "mixed", "hot-stampede", "fault-isolation", "cache-penetration", "finalize-ejs":
+	default:
+		return config{}, errors.New("scenario must be mixed, hot-stampede, fault-isolation, cache-penetration, or finalize-ejs")
 	}
 	effFastLatency := *fastLatency
 	effSlowLatency := *slowLatency
@@ -214,6 +233,7 @@ func parseConfig(args []string) (config, error) {
 
 	return config{
 		profile:          *profile,
+		scenario:         *scenario,
 		rpsList:          tiers,
 		duration:         *duration,
 		fastLatency:      effFastLatency,
@@ -236,6 +256,10 @@ func run(args []string, out io.Writer) error {
 	cfg, err := parseConfig(args)
 	if err != nil {
 		return err
+	}
+
+	if cfg.scenario != "mixed" {
+		return runScenario(cfg, out)
 	}
 
 	results := make([]tierResult, 0, len(cfg.rpsList))
@@ -1261,6 +1285,14 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 		return s
 	}
 
+	statsSnap := handler.Stats().Snapshot()
+	var openCBs []string
+	for _, cb := range statsSnap.CircuitBreakers {
+		if cb.State == api.CircuitStateOpen {
+			openCBs = append(openCBs, cb.Platform)
+		}
+	}
+
 	return tierResult{
 		Profile:                cfg.profile,
 		TargetRPS:              targetRPS,
@@ -1275,6 +1307,7 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 		WeiboAnonRelay:         weiboAnonRelay.Load(),
 		PeakHeapAllocMiB:       float64(atomic.LoadUint64(&peakHeap)) / (1024 * 1024),
 		PeakSysMiB:             float64(atomic.LoadUint64(&peakSys)) / (1024 * 1024),
+		PeakTreeRSSMiB:         sampleProcessTreeRSSMiB(),
 		PeakGoroutines:         int(peakGoroutines.Load()),
 		EndGoroutines:          endGoroutines,
 		FastUpstreams:          fastUpstreamCalls.Load(),
@@ -1284,6 +1317,16 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 		ShanghaiDouyinHits:     shanghaiDouyinHits.Load(),
 		ShanghaiBilibiliHits:   shanghaiBilibiliHits.Load(),
 		ShanghaiBilibiliMisses: shanghaiBilibiliMisses.Load(),
+		CacheHits:              statsSnap.Cache.Total.Hits,
+		CacheStaleHits:         statsSnap.Cache.Total.StaleHits,
+		CacheMisses:            statsSnap.Cache.Total.Misses,
+		SingleflightShared:     statsSnap.Cache.Total.SingleflightShared,
+		CacheEntries:           statsSnap.Cache.Entries,
+		CacheBytes:             statsSnap.Cache.Bytes,
+		OpenCircuitBreakers:    openCBs,
+		EJSPoolWarmHits:        statsSnap.YouTubeHelper.EJSPool.PoolWarmHits,
+		EJSPoolCompiles:        statsSnap.YouTubeHelper.EJSPool.PoolCompiles,
+		EJSPoolColdSpawns:      statsSnap.YouTubeHelper.EJSPool.ColdSpawns,
 	}, nil
 }
 

@@ -205,6 +205,22 @@ func WithAdmissionWithRegistry(next, pullControl http.Handler, mode, edgeKey str
 	fastBudget.registerPeer(publicPool)
 	fastBudget.registerPeer(resolvePool)
 
+	slowPool := newConfiguredPool(config.SlowParse, config.MaxClients)
+	slowPool.queueOnPlatformLimit = true
+	slowPool.updatePerPlatformLimit(slowPerPlatformLimit(config.SlowParse.GlobalConcurrency))
+
+	// Pure-CPU POST /api/tiktok/finalize gets its own concurrency/global bucket
+	// derived from Parse's per-IP rate limits so it neither contends with
+	// outbound TikTok /api/parse I/O bulkheads nor burns global Parse tokens.
+	tiktokFinalizeCfg := PoolConfig{
+		ClientBurst:       config.Parse.ClientBurst,
+		ClientRPS:         config.Parse.ClientRPS,
+		ClientConcurrency: max(1, config.Parse.ClientConcurrency),
+		GlobalBurst:       max(config.Parse.GlobalBurst, 100),
+		GlobalRPS:         max(config.Parse.GlobalRPS, 60),
+		GlobalConcurrency: max(config.Parse.ClientConcurrency, 32),
+	}
+
 	adm := &admission{
 		next:               next,
 		pullControl:        pullControl,
@@ -213,12 +229,14 @@ func WithAdmissionWithRegistry(next, pullControl http.Handler, mode, edgeKey str
 		stats:              st,
 		public:             publicPool,
 		resolve:            resolvePool,
+		tiktokFinalize:     newConfiguredPool(tiktokFinalizeCfg, config.MaxClients),
+		bodyGate:           newFinalizeBodyGate(32, 2),
 		coalesce:           newCoalescePool(config.Coalesce),
 		fastBudget:         fastBudget,
 		coalesceMaxWaiters: config.CoalesceMaxWaitersPerKey,
 		disableCoalesce:    config.DisableCoalescePool,
 		youtubeSlow:        newConfiguredPool(config.YouTubeSlowParse, config.MaxClients),
-		slow:               newConfiguredPool(config.SlowParse, config.MaxClients),
+		slow:               slowPool,
 		genericSlow:        newConfiguredPool(config.GenericSlowParse, config.MaxClients),
 		youtubeEJS:         newConfiguredPool(config.YouTubeEJS, config.MaxClients),
 		catalog:            newConfiguredPool(config.Catalog, config.MaxClients),
@@ -245,19 +263,80 @@ func ReloadAPIKeys(handler http.Handler, next *APIKeyRegistry) bool {
 }
 
 type admission struct {
-	next, pullControl                                                                    http.Handler
-	edgeKey                                                                              string
-	now                                                                                  func() time.Time
-	stats                                                                                *Stats
-	public, resolve, youtubeSlow, slow, genericSlow, youtubeEJS, catalog, relay, reports *pool
-	coalesce                                                                             *coalescePool
-	fastBudget                                                                           *fastPlatformBudget
-	coalesceMaxWaiters                                                                   int
-	disableCoalesce                                                                      bool
-	owner                                                                                *keyPool
-	reloadMu                                                                             sync.Mutex
-	runtimeReloadMu                                                                      sync.Mutex
-	keys                                                                                 atomic.Pointer[APIKeyRegistry]
+	next, pullControl                                                                                    http.Handler
+	edgeKey                                                                                              string
+	now                                                                                                  func() time.Time
+	stats                                                                                                *Stats
+	public, resolve, tiktokFinalize, youtubeSlow, slow, genericSlow, youtubeEJS, catalog, relay, reports *pool
+	bodyGate                                                                                             *finalizeBodyGate
+	coalesce                                                                                             *coalescePool
+	fastBudget                                                                                           *fastPlatformBudget
+	coalesceMaxWaiters                                                                                   int
+	disableCoalesce                                                                                      bool
+	owner                                                                                                *keyPool
+	reloadMu                                                                                             sync.Mutex
+	runtimeReloadMu                                                                                      sync.Mutex
+	keys                                                                                                 atomic.Pointer[APIKeyRegistry]
+}
+
+// slowPerPlatformLimit caps any single social slow platform (x, instagram,
+// facebook, tumblr) to at most GlobalConcurrency-1 slots whenever >=3 slots
+// exist (e.g., 3 of 4 in production), guaranteeing healthy slow platforms
+// always retain >=1 slot even if one slow platform hangs or backs off.
+func slowPerPlatformLimit(globalConcurrency int) int {
+	if globalConcurrency >= 3 {
+		return globalConcurrency - 1
+	}
+	return 0
+}
+
+// finalizeBodyGate bounds concurrent pre-admission POST body reads for
+// /api/youtube/finalize and /api/tiktok/finalize so slow drip-feeding clients
+// never hold precious execution slots (e.g., 4-slot YouTubeEJS Deno pool)
+// while still bounding total in-flight body-reading goroutines.
+type finalizeBodyGate struct {
+	mu           sync.Mutex
+	globalLimit  int
+	perIPLimit   int
+	activeGlobal int
+	activeByIP   map[netip.Addr]int
+}
+
+func newFinalizeBodyGate(globalLimit, perIPLimit int) *finalizeBodyGate {
+	return &finalizeBodyGate{
+		globalLimit: globalLimit,
+		perIPLimit:  perIPLimit,
+		activeByIP:  make(map[netip.Addr]int),
+	}
+}
+
+func (g *finalizeBodyGate) tryAcquire(ip netip.Addr) (func(), bool) {
+	if g == nil {
+		return func() {}, true
+	}
+	g.mu.Lock()
+	if g.activeGlobal >= g.globalLimit || g.activeByIP[ip] >= g.perIPLimit {
+		g.mu.Unlock()
+		return nil, false
+	}
+	g.activeGlobal++
+	g.activeByIP[ip]++
+	g.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.mu.Lock()
+			if g.activeGlobal > 0 {
+				g.activeGlobal--
+			}
+			if cur := g.activeByIP[ip]; cur > 1 {
+				g.activeByIP[ip] = cur - 1
+			} else {
+				delete(g.activeByIP, ip)
+			}
+			g.mu.Unlock()
+		})
+	}, true
 }
 
 func (a *admission) reloadAPIKeys(next *APIKeyRegistry) {
@@ -461,12 +540,90 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Fast-reject invalid, disabled, or open-circuit /api/parse and /api/resolve
+	// requests after fresh-cache lookup using ONLY per-IP rate limits so garbage
+	// traffic or one tripped/disabled platform never drains shared global buckets
+	// or upstream concurrency slots.
+	if kind == parser {
+		if fastReject, p, isGeneric := a.isFastRejectParse(path, r.Method, r.URL.RawQuery); fastReject {
+			ratePool := a.public
+			if r.Method == http.MethodGet && p != "" {
+				ratePool, _ = a.selectUncachedParsePool(path, r.URL.RawQuery)
+			}
+			if retry := ratePool.chargeClient(client, a.now()); retry > 0 {
+				plat := admissionStatsPlatform(p, isGeneric)
+				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
+				return
+			}
+			r = r.WithContext(withParseWallStart(r.Context(), wallStart))
+			a.next.ServeHTTP(w, r)
+			return
+		}
+	}
+
+	// Pre-admission validation and bounded body pre-read for POST finalize
+	// endpoints (/api/youtube/finalize, /api/tiktok/finalize) so slow trickling
+	// POSTs and invalid headers NEVER hold YouTubeEJS or execution slots.
+	if (kind == youtubeHelper && path == "/api/youtube/finalize") || (kind == tiktokHelper && path == "/api/tiktok/finalize") {
+		targetPool := a.youtubeEJS
+		maxBytes := int64(maxYouTubeFinalizeBodyBytes)
+		endpointReady := a.hasYouTubeHelper()
+		disabled := a.isPlatformDisabled("youtube")
+		if kind == tiktokHelper {
+			targetPool = a.tiktokFinalize
+			maxBytes = int64(maxTikTokFinalizeBodyBytes)
+			endpointReady = a.hasTikTokFinalizer()
+			disabled = a.isPlatformDisabled("tiktok")
+		}
+		version, scalarVer := queryValue(r.URL.RawQuery, "schema_version")
+		headerInvalid := !endpointReady || disabled ||
+			r.Method != http.MethodPost ||
+			!scalarVer || version != unified.SchemaVersion ||
+			isCrossSiteFetch(r) ||
+			!isJSONContentType(r.Header.Get("Content-Type"))
+		if headerInvalid {
+			if retry := targetPool.chargeClient(client, a.now()); retry > 0 {
+				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
+				return
+			}
+			a.next.ServeHTTP(w, r)
+			return
+		}
+		if retry := targetPool.peekClientRetry(client, a.now()); retry > 0 {
+			rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
+			return
+		}
+		releaseBody, ok := a.bodyGate.tryAcquire(client)
+		if !ok {
+			rejectAdmission(w, r, kind, http.StatusTooManyRequests, 1)
+			return
+		}
+		body, readOK := readBoundedFinalizeBody(w, r, maxBytes, a.finalizeReadTimeout())
+		releaseBody()
+		if !readOK {
+			_ = targetPool.chargeClient(client, a.now())
+			return
+		}
+		r = r.WithContext(withPreReadFinalizeBody(r.Context(), body))
+	}
+
 	// Independent bounded singleflight coalescing waiting pool: distinct IPs joining
 	// an already in-flight parse bypass upstream parse slots and do not compete with
 	// /api/platforms catalog traffic, while deferring per-IP concurrency and rate
 	// budgets solely to targetPool and binding strictly to RuntimePolicySnapshot.Generation.
 	if !a.disableCoalesce && a.coalesce != nil && kind == parser && r.Method == http.MethodGet {
-		if probe, hasInflight := a.peekInflightParse(path, r.URL.RawQuery, a.coalesceMaxWaiters); hasInflight {
+		probe, inflightState := a.peekInflightParseState(path, r.URL.RawQuery, a.coalesceMaxWaiters)
+		if inflightState == inflightPeekFull {
+			if r.Context().Err() != nil {
+				return
+			}
+			plat := admissionStatsPlatform(probe.platform, probe.platform == PlatformGeneric)
+			a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+			rejectAdmission(w, r, kind, http.StatusTooManyRequests, 1)
+			return
+		}
+		if inflightState == inflightPeekJoinable {
 			if r.Context().Err() != nil {
 				return
 			}
@@ -505,17 +662,19 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, 1)
 				return
 			}
-			served := a.tryServeCoalescedParse(w, r, wallStart, probe, a.coalesceMaxWaiters)
+			joinRes := a.tryServeCoalescedParseResult(w, r, wallStart, probe, a.coalesceMaxWaiters)
 			coalRelease()
-			if served {
+			if joinRes == coalesceJoinServed {
 				return
 			}
-			// Leader finished uncacheably, was abandoned, hit maxWaitersPerKey,
-			// or policy generation advanced before join: refund both the
-			// coalesce global token and the targetPool per-IP token before
-			// falling through to normal targetPool acquisition.
 			a.coalesce.refundGlobal(a.now())
 			targetPool.refundClient(client, a.now())
+			if joinRes == coalesceJoinOverflow {
+				plat := admissionStatsPlatform(probe.platform, probe.platform == PlatformGeneric)
+				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
+				rejectAdmission(w, r, kind, http.StatusTooManyRequests, 1)
+				return
+			}
 		}
 	}
 
@@ -701,7 +860,7 @@ func (a *admission) selectUncachedParsePool(path, rawQuery string) (*pool, strin
 		return a.youtubeSlow, ""
 	}
 	if traitsForPlatform(p).slowEngine {
-		return a.slow, ""
+		return a.slow, p
 	}
 	if path == "/api/resolve" && p == "bilibili" {
 		return a.resolve, p
@@ -721,7 +880,7 @@ func (a *admission) selectPool(r *http.Request, kind route, path string) (*pool,
 		}
 		return a.youtubeEJS, ""
 	case tiktokHelper:
-		return a.public, "tiktok"
+		return a.tiktokFinalize, ""
 	case parser:
 		if r.Method != http.MethodGet {
 			return a.public, ""
@@ -764,6 +923,65 @@ func (a *admission) tryServeFreshCachedParse(w http.ResponseWriter, r *http.Requ
 		tryServeFreshCachedParse(http.ResponseWriter, *http.Request, *apiKeyEntry, time.Time) bool
 	})
 	return ok && fastServer.tryServeFreshCachedParse(w, r, key, wallStart)
+}
+
+func (a *admission) peekInflightParseState(path, rawQuery string, maxWaitersPerKey int) (inflightParseProbe, inflightPeekState) {
+	if peeker, ok := a.next.(interface {
+		peekInflightParseState(string, string, int) (inflightParseProbe, inflightPeekState)
+	}); ok {
+		return peeker.peekInflightParseState(path, rawQuery, maxWaitersPerKey)
+	}
+	probe, joinable := a.peekInflightParse(path, rawQuery, maxWaitersPerKey)
+	if joinable {
+		return probe, inflightPeekJoinable
+	}
+	return inflightParseProbe{}, inflightPeekNone
+}
+
+func (a *admission) tryServeCoalescedParseResult(w http.ResponseWriter, r *http.Request, wallStart time.Time, probe inflightParseProbe, maxWaitersPerKey int) coalesceJoinResult {
+	if joiner, ok := a.next.(interface {
+		tryServeCoalescedParseResult(http.ResponseWriter, *http.Request, time.Time, inflightParseProbe, int) coalesceJoinResult
+	}); ok {
+		return joiner.tryServeCoalescedParseResult(w, r, wallStart, probe, maxWaitersPerKey)
+	}
+	if a.tryServeCoalescedParse(w, r, wallStart, probe, maxWaitersPerKey) {
+		return coalesceJoinServed
+	}
+	return coalesceJoinFallback
+}
+
+func (a *admission) isFastRejectParse(path, method, rawQuery string) (bool, string, bool) {
+	checker, ok := a.next.(interface {
+		IsFastRejectParse(string, string, string) (bool, string, bool)
+	})
+	if !ok {
+		return false, "", false
+	}
+	return checker.IsFastRejectParse(path, method, rawQuery)
+}
+
+func (a *admission) isPlatformDisabled(platform string) bool {
+	checker, ok := a.next.(interface{ IsPlatformDisabled(string) bool })
+	return ok && checker.IsPlatformDisabled(platform)
+}
+
+func (a *admission) hasYouTubeHelper() bool {
+	checker, ok := a.next.(interface{ HasYouTubeHelper() bool })
+	return !ok || checker.HasYouTubeHelper()
+}
+
+func (a *admission) hasTikTokFinalizer() bool {
+	checker, ok := a.next.(interface{ HasTikTokFinalizer() bool })
+	return !ok || checker.HasTikTokFinalizer()
+}
+
+func (a *admission) finalizeReadTimeout() time.Duration {
+	if getter, ok := a.next.(interface{ FinalizeReadTimeout() time.Duration }); ok {
+		if d := getter.FinalizeReadTimeout(); d > 0 {
+			return d
+		}
+	}
+	return defaultYouTubeFinalizeReadTimeout
 }
 
 func (a *admission) peekInflightParse(path, rawQuery string, maxWaitersPerKey int) (inflightParseProbe, bool) {
@@ -947,6 +1165,7 @@ type pool struct {
 	queueWait                                        time.Duration
 	queueSize                                        int
 	perPlatformLimit                                 int
+	queueOnPlatformLimit                             bool
 	platformActive                                   map[string]int
 	platformBudget                                   *fastPlatformBudget
 	fairRate                                         *poolFairRate
@@ -1215,7 +1434,8 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 		return nil, 1, false
 	}
 
-	if p.platformAtConcurrencyLimitLocked(plat) {
+	atPlatformLimit := p.platformAtConcurrencyLimitLocked(plat)
+	if atPlatformLimit && !p.queueOnPlatformLimit {
 		if c != nil && c.idleElem != nil {
 			p.idle.MoveToBack(c.idleElem)
 		}
@@ -1223,7 +1443,7 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 		return nil, 1, false
 	}
 
-	immediate := p.active < p.globalSlots && !p.hasEligibleWaiterLocked(plat)
+	immediate := !atPlatformLimit && p.active < p.globalSlots && !p.hasEligibleWaiterLocked(plat)
 	canQueue := p.queueWait > 0 && p.queueSize > 0 && p.waiters.Len() < p.queueSize
 	if !immediate && !canQueue {
 		if c != nil && c.idleElem != nil {
@@ -1390,6 +1610,34 @@ func (p *pool) releaseSlot(c *clientState, platform string) {
 			peer.wakeWaiters()
 		}
 	}
+}
+
+// peekClientRetry checks whether ip is already out of per-IP tokens or
+// concurrent slots without deducting tokens, letting pre-admission gates
+// fast-reject throttled clients before allocating body-read leases.
+func (p *pool) peekClientRetry(ip netip.Addr, now time.Time) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if now.Before(p.global.at) {
+		now = p.global.at
+	}
+	c := p.clients[ip]
+	if c == nil {
+		if len(p.clients) >= p.maxClients && p.idle.Front() == nil {
+			return 60
+		}
+		return 0
+	}
+	if now.Before(c.bucket.at) {
+		now = c.bucket.at
+	}
+	if local := c.available(now, p.clientBurst, p.clientRate); local < 1 {
+		return int(math.Ceil(max(1, (1-local)/p.clientRate)))
+	}
+	if c.active >= p.clientSlots {
+		return 1
+	}
+	return 0
 }
 
 // chargeClient deducts one token from the visitor's per-IP abuse budget without

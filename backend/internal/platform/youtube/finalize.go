@@ -19,15 +19,15 @@ import (
 )
 
 type finalizeRequest struct {
-	VideoID         string                `json:"video_id"`
-	PlayerID        string                `json:"player_id"`
-	Title           json.RawMessage       `json:"title"`
-	Author          json.RawMessage       `json:"author"`
-	DurationSeconds json.RawMessage       `json:"duration_seconds"`
-	Thumbnail       json.RawMessage       `json:"thumbnail"`
-	Formats         []finalizeFormatInput `json:"formats"`
-	AdaptiveFormats []finalizeFormatInput `json:"adaptiveFormats"`
-	Captions        json.RawMessage       `json:"captions"`
+	VideoID         string            `json:"video_id"`
+	PlayerID        string            `json:"player_id"`
+	Title           json.RawMessage   `json:"title"`
+	Author          json.RawMessage   `json:"author"`
+	DurationSeconds json.RawMessage   `json:"duration_seconds"`
+	Thumbnail       json.RawMessage   `json:"thumbnail"`
+	Formats         []json.RawMessage `json:"formats"`
+	AdaptiveFormats []json.RawMessage `json:"adaptiveFormats"`
+	Captions        json.RawMessage   `json:"captions"`
 }
 
 func parseOptionalJSONString(raw json.RawMessage) (string, bool) {
@@ -241,15 +241,15 @@ type parsedStreamEntry struct {
 }
 
 type decodedFinalizeRequest struct {
-	videoID         string
-	playerID        string
-	title           string
-	author          string
-	duration        *float64
-	thumbnail       string
-	formats         []finalizeFormatInput
-	adaptiveFormats []finalizeFormatInput
-	captions        json.RawMessage
+	videoID            string
+	playerID           string
+	title              string
+	author             string
+	duration           *float64
+	thumbnail          string
+	rawFormats         []json.RawMessage
+	rawAdaptiveFormats []json.RawMessage
+	captions           json.RawMessage
 }
 
 // Finalize implements POST /api/youtube/finalize?schema_version=1.0.
@@ -282,13 +282,14 @@ func (h *Helper) Finalize(ctx context.Context, body []byte, debug bool) (resp un
 		return unified.ContractError("INVALID_INPUT", "player_id 不在缓存中或已过期，请重新获取上下文", false), http.StatusBadRequest
 	}
 
-	totalEntries := len(decoded.formats) + len(decoded.adaptiveFormats)
+	totalEntries := len(decoded.rawFormats) + len(decoded.rawAdaptiveFormats)
 	if totalEntries == 0 || totalEntries > MaxFinalizeFormatEntries {
 		return unified.ContractError("INVALID_INPUT", "媒体流条目数量超出限制", false), http.StatusBadRequest
 	}
-	allInputs := make([]finalizeFormatInput, 0, totalEntries)
-	allInputs = append(allInputs, decoded.formats...)
-	allInputs = append(allInputs, decoded.adaptiveFormats...)
+	allInputs, errPayload, errStatus := decodeFinalizeFormatEntries(decoded.rawFormats, decoded.rawAdaptiveFormats)
+	if errPayload != nil {
+		return errPayload, errStatus
+	}
 
 	validatedEntries, errPayload, errStatus := validateFinalizeStreamEntries(allInputs, decoded.videoID)
 	if errPayload != nil {
@@ -365,19 +366,119 @@ func (h *Helper) solveFinalizeChallenges(
 		return nSolved, sigSolved, nil, nil, nil
 	}
 
-	solverKey := ""
-	if player != nil && player.PreprocessedDigest != "" {
-		solverKey = player.PlayerID + ":" + player.Variant + ":" + player.PreprocessedDigest
+	// Per-challenge singleflight: coalesce concurrent uncached solves for the
+	// same (player, variant, digest, kind, challenge) onto one Deno invocation.
+	type pendingWait struct {
+		kind   string
+		input  string
+		flight *challengeFlight
 	}
-	freshN, freshSig, err := h.sandbox.SolveWithKey(ctx, solverKey, player.PreprocessedPlayerJS, missingN, missingSig)
-	if err != nil {
-		return nil, nil, nil, nil, err
+	var (
+		ownN       []string
+		ownSig     []string
+		ownFlights = make(map[challengeFlightKey]*challengeFlight)
+		waits      []pendingWait
+	)
+	h.challengeFlightsMu.Lock()
+	if h.challengeFlights == nil {
+		h.challengeFlights = make(map[challengeFlightKey]*challengeFlight)
 	}
-	for k, v := range freshN {
-		nSolved[k] = v
+	registerOrJoin := func(kind string, inputs []string, ownOut *[]string) {
+		for _, ch := range inputs {
+			fk := challengeFlightKey{
+				playerID: player.PlayerID,
+				variant:  player.Variant,
+				digest:   player.PreprocessedDigest,
+				kind:     kind,
+				input:    ch,
+			}
+			if existing, exists := h.challengeFlights[fk]; exists {
+				waits = append(waits, pendingWait{kind: kind, input: ch, flight: existing})
+				continue
+			}
+			// Re-check LRU under flight lock in case a leader just committed & removed its flight.
+			if val, ok := h.challengeCache.Get(player.PlayerID, player.Variant, player.PreprocessedDigest, kind, ch); ok {
+				if kind == "n" {
+					nSolved[ch] = val
+				} else {
+					sigSolved[ch] = val
+				}
+				continue
+			}
+			fl := &challengeFlight{done: make(chan struct{})}
+			h.challengeFlights[fk] = fl
+			ownFlights[fk] = fl
+			*ownOut = append(*ownOut, ch)
+		}
 	}
-	for k, v := range freshSig {
-		sigSolved[k] = v
+	registerOrJoin("n", missingN, &ownN)
+	registerOrJoin("sig", missingSig, &ownSig)
+	h.challengeFlightsMu.Unlock()
+
+	var (
+		freshN   map[string]string
+		freshSig map[string]string
+		solveErr error
+	)
+	if len(ownN) > 0 || len(ownSig) > 0 {
+		func() {
+			defer func() {
+				if p := recover(); p != nil {
+					solveErr = fmt.Errorf("ejs solver panic: %v", p)
+				}
+				h.challengeFlightsMu.Lock()
+				for fk, fl := range ownFlights {
+					delete(h.challengeFlights, fk)
+					if solveErr != nil {
+						fl.err = solveErr
+					} else if fk.kind == "n" {
+						if val, ok := freshN[fk.input]; ok && val != "" {
+							fl.val = val
+						} else {
+							fl.err = errors.New("missing solved n challenge")
+						}
+					} else {
+						if val, ok := freshSig[fk.input]; ok && val != "" {
+							fl.val = val
+						} else {
+							fl.err = errors.New("missing solved sig challenge")
+						}
+					}
+					close(fl.done)
+				}
+				h.challengeFlightsMu.Unlock()
+			}()
+			solverKey := ""
+			if player != nil && player.PreprocessedDigest != "" {
+				solverKey = player.PlayerID + ":" + player.Variant + ":" + player.PreprocessedDigest
+			}
+			freshN, freshSig, solveErr = h.sandbox.SolveWithKey(ctx, solverKey, player.PreprocessedPlayerJS, ownN, ownSig)
+		}()
+		if solveErr != nil {
+			return nil, nil, nil, nil, solveErr
+		}
+		for k, v := range freshN {
+			nSolved[k] = v
+		}
+		for k, v := range freshSig {
+			sigSolved[k] = v
+		}
+	}
+
+	for _, w := range waits {
+		select {
+		case <-w.flight.done:
+			if w.flight.err != nil {
+				return nil, nil, nil, nil, w.flight.err
+			}
+			if w.kind == "n" {
+				nSolved[w.input] = w.flight.val
+			} else {
+				sigSolved[w.input] = w.flight.val
+			}
+		case <-ctx.Done():
+			return nil, nil, nil, nil, ctx.Err()
+		}
 	}
 	return nSolved, sigSolved, freshN, freshSig, nil
 }
@@ -438,16 +539,42 @@ func decodeFinalizeRequest(body []byte) (*decodedFinalizeRequest, unified.Object
 	}
 
 	return &decodedFinalizeRequest{
-		videoID:         videoID,
-		playerID:        req.PlayerID,
-		title:           resolvedTitle,
-		author:          resolvedAuthor,
-		duration:        resolvedDuration,
-		thumbnail:       resolvedThumbnail,
-		formats:         req.Formats,
-		adaptiveFormats: req.AdaptiveFormats,
-		captions:        req.Captions,
+		videoID:            videoID,
+		playerID:           req.PlayerID,
+		title:              resolvedTitle,
+		author:             resolvedAuthor,
+		duration:           resolvedDuration,
+		thumbnail:          resolvedThumbnail,
+		rawFormats:         req.Formats,
+		rawAdaptiveFormats: req.AdaptiveFormats,
+		captions:           req.Captions,
 	}, nil, 0
+}
+
+func decodeFinalizeFormatEntries(rawFormats, rawAdaptive []json.RawMessage) ([]finalizeFormatInput, unified.Object, int) {
+	out := make([]finalizeFormatInput, 0, len(rawFormats)+len(rawAdaptive))
+	for _, list := range [][]json.RawMessage{rawFormats, rawAdaptive} {
+		for _, raw := range list {
+			var entry finalizeFormatInput
+			if err := json.Unmarshal(raw, &entry); err != nil {
+				return nil, unified.ContractError("INVALID_INPUT", "请求体格式无效或包含未允许的字段", false), http.StatusBadRequest
+			}
+			out = append(out, entry)
+		}
+	}
+	return out, nil, 0
+}
+
+func isPrintableASCIIChallenge(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] <= 0x20 || raw[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func resolveFinalizeStreamURL(item finalizeFormatInput) (streamURL, sigChallenge, sigParam string, errPayload unified.Object) {
@@ -477,8 +604,8 @@ func resolveFinalizeStreamURL(item finalizeFormatInput) (streamURL, sigChallenge
 		sigParam = spVals[0]
 	}
 	sig := strings.TrimSpace(sigs[0])
-	if len(sig) > MaxChallengeSigBytes {
-		return "", "", "", unified.ContractError("INVALID_INPUT", "signatureCipher 参数 s 长度超出限制", false)
+	if len(sig) > MaxChallengeSigBytes || !isPrintableASCIIChallenge(sig) {
+		return "", "", "", unified.ContractError("INVALID_INPUT", "signatureCipher 参数 s 格式或长度超出限制", false)
 	}
 	return strings.TrimSpace(urls[0]), sig, sigParam, nil
 }
@@ -535,8 +662,8 @@ func validateFinalizeStreamEntries(allInputs []finalizeFormatInput, videoID stri
 				return nil, unified.ContractError("INVALID_INPUT", "媒体链接参数 n 无效", false), http.StatusBadRequest
 			}
 			nVal = strings.TrimSpace(nVals[0])
-			if len(nVal) > MaxChallengeNBytes {
-				return nil, unified.ContractError("INVALID_INPUT", "媒体链接参数 n 长度超出限制", false), http.StatusBadRequest
+			if len(nVal) > MaxChallengeNBytes || !isPrintableASCIIChallenge(nVal) {
+				return nil, unified.ContractError("INVALID_INPUT", "媒体链接参数 n 格式或长度超出限制", false), http.StatusBadRequest
 			}
 		}
 

@@ -58,6 +58,11 @@ snap.example.com {
         reverse_proxy 127.0.0.1:9080
     }
     handle @api {
+        # Bound incoming API request bodies (matching Go's 512 KiB finalize limit)
+        # and cap loopback upstream dial/header waits before proxying to Go.
+        request_body {
+            max_size 512KiB
+        }
         # Defer Cache-Control so reverse_proxy never duplicates Go's no-store header
         # alongside any outer ingress/access snippet header across proxied API
         # responses (200/4xx/5xx).
@@ -65,6 +70,10 @@ snap.example.com {
         reverse_proxy 127.0.0.1:9080 {
             header_up X-DokiTool-Client-IP {remote_host}
             header_up X-DokiTool-Edge-Key {env.SNAP_INGRESS_KEY}
+            transport http {
+                dial_timeout 5s
+                response_header_timeout 65s
+            }
         }
     }
     # Outbound-pull Shanghai control plane: exact paths before @source blocks /internal/*.

@@ -290,14 +290,28 @@ type shanghaiFallbackKey struct{}
 
 type shanghaiFallbackTracker struct {
 	degraded atomic.Bool
+	overload atomic.Bool
 }
 
 // WithShanghaiFallbackTracker attaches a per-request atomic flag to ctx so
 // Shanghai-enabled platform parsers can report when a parse fell back to
 // overseas routes without altering any response envelope.
 func WithShanghaiFallbackTracker(ctx context.Context) (context.Context, func() bool) {
+	ctx, check := WithShanghaiFallbackModeTracker(ctx)
+	return ctx, func() bool {
+		fellBack, _ := check()
+		return fellBack
+	}
+}
+
+// WithShanghaiFallbackModeTracker attaches a per-request tracker that distinguishes
+// offline/error Shanghai fallback from transient queue-saturation (overload) fallback
+// so parseCache can avoid 15s metastable collapse loops while Shanghai workers are healthy.
+func WithShanghaiFallbackModeTracker(ctx context.Context) (context.Context, func() (fellBack bool, overload bool)) {
 	tracker := &shanghaiFallbackTracker{}
-	return context.WithValue(ctx, shanghaiFallbackKey{}, tracker), tracker.degraded.Load
+	return context.WithValue(ctx, shanghaiFallbackKey{}, tracker), func() (bool, bool) {
+		return tracker.degraded.Load(), tracker.overload.Load()
+	}
 }
 
 // MarkShanghaiFallback records that the current parse fell back from an enabled
@@ -308,6 +322,18 @@ func MarkShanghaiFallback(ctx context.Context) {
 	}
 	if tracker, ok := ctx.Value(shanghaiFallbackKey{}).(*shanghaiFallbackTracker); ok && tracker != nil {
 		tracker.degraded.Store(true)
+	}
+}
+
+// MarkShanghaiOverloadFallback records that the current parse fell back strictly
+// because healthy Shanghai pull workers were saturated (queue full or queue timeout).
+func MarkShanghaiOverloadFallback(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if tracker, ok := ctx.Value(shanghaiFallbackKey{}).(*shanghaiFallbackTracker); ok && tracker != nil {
+		tracker.degraded.Store(true)
+		tracker.overload.Store(true)
 	}
 }
 

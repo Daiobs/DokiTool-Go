@@ -509,12 +509,17 @@ func TestStaleFallbackCoversUpstreamInvalidResponseAndInternalErrorM6AndCeilingL
 		}
 	}
 
-	// Verify Low-8: non-retryable RATE_LIMITED or NO_MEDIA does NOT trigger stale fallback.
+	// Verify Low-8: non-retryable RATE_LIMITED or non-retryable UPSTREAM_BLOCKED
+	// (content restriction / DRM / login-only) MUST NOT trigger stale fallback,
+	// whereas retryable UPSTREAM_BLOCKED (temporary egress WAF) DOES preserve stale OK.
 	if isStaleFallbackTrigger(cachedResponse{code: "RATE_LIMITED", retryable: false}) {
 		t.Fatal("non-retryable RATE_LIMITED must not trigger stale fallback")
 	}
-	if isStaleFallbackTrigger(cachedResponse{code: "UPSTREAM_BLOCKED", retryable: true}) {
-		t.Fatal("UPSTREAM_BLOCKED must not trigger stale fallback")
+	if isStaleFallbackTrigger(cachedResponse{code: "UPSTREAM_BLOCKED", retryable: false}) {
+		t.Fatal("non-retryable UPSTREAM_BLOCKED must not trigger stale fallback")
+	}
+	if !isStaleFallbackTrigger(cachedResponse{code: "UPSTREAM_BLOCKED", retryable: true}) {
+		t.Fatal("retryable UPSTREAM_BLOCKED (egress WAF) must trigger stale fallback")
 	}
 	if !isStaleFallbackTrigger(cachedResponse{code: "UPSTREAM_INVALID_RESPONSE", retryable: false}) ||
 		!isStaleFallbackTrigger(cachedResponse{code: "INTERNAL_ERROR", retryable: false}) {

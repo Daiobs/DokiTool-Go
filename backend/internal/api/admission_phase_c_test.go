@@ -1618,6 +1618,14 @@ func (d *deterministicCoalesceFallbackHandler) peekInflightParse(path, rawQuery 
 	return probe, ok
 }
 
+func (d *deterministicCoalesceFallbackHandler) peekInflightParseState(path, rawQuery string, maxWaitersPerKey int) (inflightParseProbe, inflightPeekState) {
+	probe, state := d.Handler.peekInflightParseState(path, rawQuery, maxWaitersPerKey)
+	if state == inflightPeekJoinable && d.onPeek != nil {
+		d.onPeek()
+	}
+	return probe, state
+}
+
 func TestPhaseCCoalesceDefaultConfigResolveBudgetAndFallbackConservation(t *testing.T) {
 	t.Run("default_config_resolve_hotspot_preserves_2_concurrency_12_burst_and_0_5_rps", func(t *testing.T) {
 		cat, err := catalog.Load()

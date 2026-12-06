@@ -28,7 +28,7 @@ func TestAdmissionConfigDefaultsAndOverrides(t *testing.T) {
 		defaults.SlowParse.QueueWait != 20*time.Second || defaults.SlowParse.QueueSize != 32 ||
 		defaults.GenericSlowParse.GlobalConcurrency != 2 || defaults.GenericSlowParse.QueueWait != 15*time.Second || defaults.GenericSlowParse.QueueSize != 16 ||
 		defaults.YouTubeEJS.GlobalConcurrency != 4 || defaults.YouTubeEJS.GlobalRPS != 20 || defaults.YouTubeEJS.GlobalBurst != 60 ||
-		defaults.YouTubeEJS.ClientConcurrency != 2 || defaults.YouTubeEJS.ClientBurst != 8 || defaults.YouTubeEJS.ClientRPS != 24.0/60 ||
+		defaults.YouTubeEJS.ClientConcurrency != 1 || defaults.YouTubeEJS.ClientBurst != 4 || defaults.YouTubeEJS.ClientRPS != 12.0/60 ||
 		defaults.YouTubeEJS.QueueWait != 10*time.Second || defaults.YouTubeEJS.QueueSize != 64 ||
 		defaults.Coalesce.GlobalConcurrency != 128 || defaults.Coalesce.GlobalRPS != 200 || defaults.Coalesce.GlobalBurst != 256 ||
 		defaults.CoalesceMaxWaitersPerKey != 64 ||

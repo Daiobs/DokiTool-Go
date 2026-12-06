@@ -306,8 +306,10 @@ func TestNormalizeCacheURLAliasesAndDistinctQueries(t *testing.T) {
 				"https://m.twitter.com/user/status/123",
 				"https://mobile.x.com/user/status/123",
 				"https://m.x.com/user/status/123",
+				"https://x.com/other_handle/status/123?s=20&t=abc123",
+				"https://x.com/i/web/status/123?s=46",
 			},
-			want: "https://x.com/user/status/123",
+			want: "https://x.com/i/status/123",
 		},
 		{
 			platform: "x",

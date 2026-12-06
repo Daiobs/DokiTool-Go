@@ -133,3 +133,23 @@ func TestLoadtestProfilesSmokeLoopbackOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadtestAdversarialScenariosLoopbackOnly(t *testing.T) {
+	if _, err := parseConfig([]string{"-scenario", "invalid-scenario"}); err == nil {
+		t.Fatal("expected invalid -scenario to fail validation")
+	}
+	for _, sc := range []string{"hot-stampede", "fault-isolation", "cache-penetration"} {
+		var out bytes.Buffer
+		err := run([]string{"-scenario", sc, "-rps", "30", "-duration", "300ms", "-slow-latency", "80ms", "-json"}, &out)
+		if err != nil {
+			t.Fatalf("scenario %s failed: %v", sc, err)
+		}
+		var results []tierResult
+		if err := json.Unmarshal(out.Bytes(), &results); err != nil || len(results) != 1 {
+			t.Fatalf("scenario %s json decode failed: err=%v len=%d", sc, err, len(results))
+		}
+		if results[0].Overall.Requests == 0 {
+			t.Fatalf("scenario %s recorded 0 requests", sc)
+		}
+	}
+}

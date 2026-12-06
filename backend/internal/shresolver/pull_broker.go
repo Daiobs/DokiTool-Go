@@ -945,6 +945,9 @@ func (b *PullBroker) ResolveOriginal(parent context.Context, videoID string) (ro
 	task, acqReason, err := b.acquireTask(ctx, 0, "", videoID, "", "", 0)
 	if err != nil {
 		reason = acqReason
+		if acqReason == fallbackReasonQueueTimeout {
+			unified.MarkShanghaiOverloadFallback(parent)
+		}
 		return nil, err
 	}
 	defer func() {
@@ -1008,6 +1011,9 @@ func (b *PullBroker) ResolveWork(parent context.Context, awemeID string) (work *
 	task, acqReason, err := b.acquireTask(ctx, ProtocolV2, "", "", awemeID, "", 0)
 	if err != nil {
 		reason = acqReason
+		if acqReason == fallbackReasonQueueTimeout {
+			unified.MarkShanghaiOverloadFallback(parent)
+		}
 		return nil, err
 	}
 	defer func() {
@@ -1091,6 +1097,9 @@ func (b *PullBroker) ResolveBilibiliPending(parent context.Context, bvid string,
 	task, acqReason, err := b.acquireTask(ctx, ProtocolV2, TaskBilibili, "", "", bvid, cid)
 	if err != nil {
 		reason = acqReason
+		if acqReason == fallbackReasonQueueTimeout {
+			unified.MarkShanghaiOverloadFallback(parent)
+		}
 		return nil, nil, err
 	}
 	defer func() {
