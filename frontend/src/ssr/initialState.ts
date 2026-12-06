@@ -11,6 +11,9 @@ export interface HomeInitialState {
   platformId?: CorePlatformId | null
   platformLanding?: PlatformLandingEntry | null
   platformLandingComponent?: Component | null
+  platformLandingLoadFailed?: boolean
+  platformLandingChunk?: string | null
+  platformLandingSectionChunk?: string | null
 }
 
 export const homeInitialStateKey = 'dokitool-home-initial-state'
@@ -64,12 +67,16 @@ export function getClientInitialState(root: HTMLElement): HomeInitialState {
     const platformId = isCorePlatformId(datasetPlatform)
       ? datasetPlatform
       : (route?.platformId ?? null)
+    const landingChunk = root.dataset.landingChunk || null
+    const landingSectionChunk = root.dataset.landingSectionChunk || null
     return {
       prerendered: true,
       locale,
       isDark: false,
       inputUrl,
       ...(platformId ? { platformId } : {}),
+      ...(landingChunk ? { platformLandingChunk: landingChunk } : {}),
+      ...(landingSectionChunk ? { platformLandingSectionChunk: landingSectionChunk } : {}),
     }
   }
   const route = typeof window !== 'undefined' && window.location?.pathname ? parseAppRoute(window.location.pathname) : null

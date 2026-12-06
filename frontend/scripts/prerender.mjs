@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { build } from 'vite';
@@ -9,6 +9,18 @@ const distDir = path.join(root, 'dist');
 const templatePath = path.join(distDir, 'index.html');
 const template = await readFile(templatePath, 'utf8');
 assert.ok(template.includes('<div id="app"></div>'), 'Expected the clean client build before prerendering');
+
+const assetEntries = await readdir(path.join(distDir, 'assets'));
+function findSingleAsset(prefix) {
+  const matches = assetEntries.filter((name) => name.startsWith(prefix) && name.endsWith('.js'));
+  assert.equal(matches.length, 1, `Expected 1 built JS chunk for ${prefix}, found ${JSON.stringify(matches)}`);
+  return `/assets/${matches[0]}`;
+}
+const landingChunks = {
+  'zh-CN': findSingleAsset('platformLandingContent.zh-'),
+  en: findSingleAsset('platformLandingContent.en-'),
+  section: findSingleAsset('PlatformLandingSection-'),
+};
 
 function escapeHtmlAttr(value) {
   return String(value)
@@ -48,7 +60,13 @@ function buildRenderedDocument(baseTemplate, { locale, platformId, markup, head 
     'id="app"',
     'data-prerendered="true"',
     `data-locale="${escapeHtmlAttr(locale)}"`,
-    ...(platformId ? [`data-platform-id="${escapeHtmlAttr(platformId)}"`] : []),
+    ...(platformId
+      ? [
+          `data-platform-id="${escapeHtmlAttr(platformId)}"`,
+          `data-landing-chunk="${escapeHtmlAttr(landingChunks[locale] || landingChunks['zh-CN'])}"`,
+          `data-landing-section-chunk="${escapeHtmlAttr(landingChunks.section)}"`,
+        ]
+      : []),
   ].join(' ');
 
   let html = baseTemplate;

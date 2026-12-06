@@ -43,7 +43,10 @@ import {
   normalizeAppLocale,
   parseAppRoute,
 } from "./seo/routes";
-import { loadPlatformLanding } from "./seo/platformLandingLoader";
+import {
+  isSafeLocalAssetChunkUrl,
+  loadPlatformLanding,
+} from "./seo/platformLandingLoader";
 
 const initialState = inject(homeInitialStateKey, {
   prerendered: false,
@@ -53,6 +56,7 @@ const initialState = inject(homeInitialStateKey, {
   platformId: null,
   platformLanding: null,
   platformLandingComponent: null,
+  platformLandingLoadFailed: false,
 });
 const isReady = ref(!initialState.prerendered);
 const showInAppBanner = ref(false);
@@ -197,7 +201,20 @@ const activePlatformId = ref(
   isCorePlatformId(initialState.platformId) ? initialState.platformId : null,
 );
 const platformLanding = shallowRef(initialState.platformLanding ?? null);
+const platformLandingLoadFailed = ref(
+  Boolean(initialState.platformLandingLoadFailed),
+);
+const platformLandingRetrying = ref(false);
+let platformLandingRetryCount = 0;
 let routeNavSeq = 0;
+
+const importPlatformLandingSection = (retryAttempt = 0) => {
+  const sectionChunk = initialState.platformLandingSectionChunk;
+  if (retryAttempt > 0 && isSafeLocalAssetChunkUrl(sectionChunk)) {
+    return import(/* @vite-ignore */ `${sectionChunk}?retry=${retryAttempt}`);
+  }
+  return import("./components/PlatformLandingSection.vue");
+};
 
 const videoStore = useVideoStore();
 const hasShownToast = ref(false);
@@ -583,6 +600,7 @@ const navigateToRoute = async (
 
   let loadedLanding = null;
   let loadedSection = preloadedPlatformLandingComponent.value;
+  let landingFailed = false;
   if (safePlatformId) {
     try {
       const [entry, sectionMod] = await Promise.all([
@@ -599,11 +617,20 @@ const navigateToRoute = async (
       }
     } catch {
       if (seq !== routeNavSeq) return;
-      // Fallback gracefully to full navigation if async chunk load fails after a deploy
-      if (typeof window !== "undefined") {
+      const isOnline =
+        typeof navigator === "undefined" || navigator.onLine !== false;
+      const hasActiveSession = Boolean(
+        videoStore.resultData || isDownloading.value || inputUrl.value.trim(),
+      );
+      if (isOnline && !hasActiveSession && typeof window !== "undefined") {
+        // Idle online navigation hitting stale chunk hashes after a deploy:
+        // fall back to full navigation so the browser fetches fresh HTML.
         window.location.assign(buildRoutePath(safeLocale, safePlatformId));
+        return;
       }
-      return;
+      // Offline or active parse/download session: degrade in-place without
+      // losing user input, parsed results, or downloads.
+      landingFailed = true;
     }
   }
 
@@ -611,6 +638,7 @@ const navigateToRoute = async (
   locale.value = safeLocale;
   activePlatformId.value = safePlatformId;
   platformLanding.value = loadedLanding;
+  platformLandingLoadFailed.value = landingFailed;
 
   const targetPath = buildRoutePath(safeLocale, safePlatformId);
   if (
@@ -658,6 +686,54 @@ const handleNavigateRoute = ({ locale: targetLocale, platformId }) => {
     historyMode: "push",
     scrollTop: true,
   });
+};
+
+const retryPlatformLanding = async () => {
+  const targetPlatformId = activePlatformId.value;
+  if (!targetPlatformId || platformLandingRetrying.value) return;
+  const targetLocale = normalizeAppLocale(locale.value);
+  const seq = ++routeNavSeq;
+  const attempt = ++platformLandingRetryCount;
+  const fallbackCatalogChunk =
+    targetLocale === initialState.locale
+      ? initialState.platformLandingChunk
+      : null;
+  platformLandingRetrying.value = true;
+  try {
+    const [entry, sectionMod] = await Promise.all([
+      loadPlatformLanding(targetLocale, targetPlatformId, {
+        retryAttempt: attempt,
+        fallbackChunkUrl: fallbackCatalogChunk,
+      }),
+      preloadedPlatformLandingComponent.value
+        ? Promise.resolve(null)
+        : importPlatformLandingSection(attempt),
+    ]);
+    if (seq !== routeNavSeq) return;
+    if (sectionMod?.default) {
+      preloadedPlatformLandingComponent.value = markRaw(sectionMod.default);
+    }
+    platformLanding.value = entry;
+    platformLandingLoadFailed.value = false;
+    applyClientHeadMeta(buildPlatformHeadMeta(entry));
+  } catch {
+    if (seq !== routeNavSeq) return;
+    platformLandingLoadFailed.value = true;
+  } finally {
+    platformLandingRetrying.value = false;
+  }
+};
+
+const reloadCurrentPage = () => {
+  if (typeof window !== "undefined") {
+    window.location.reload();
+  }
+};
+
+const onNetworkOnline = () => {
+  if (platformLandingLoadFailed.value && activePlatformId.value) {
+    void retryPlatformLanding();
+  }
 };
 
 const onPopState = () => {
@@ -734,6 +810,7 @@ onMounted(() => {
   document.addEventListener("visibilitychange", onVisibilityOrFocus);
   window.addEventListener("focus", onVisibilityOrFocus);
   window.addEventListener("popstate", onPopState);
+  window.addEventListener("online", onNetworkOnline);
   window.addEventListener("vite:preloadError", onVitePreloadError);
   void extRuntime.probeExtension();
   extRuntime.scheduleIdleVersionCheck();
@@ -745,6 +822,7 @@ onUnmounted(() => {
   document.removeEventListener("visibilitychange", onVisibilityOrFocus);
   window.removeEventListener("focus", onVisibilityOrFocus);
   window.removeEventListener("popstate", onPopState);
+  window.removeEventListener("online", onNetworkOnline);
   window.removeEventListener("vite:preloadError", onVitePreloadError);
   extRuntime.dispose();
 });
@@ -887,6 +965,49 @@ onUnmounted(() => {
         @open-extension="openExtensionModal"
         @navigate-route="handleNavigateRoute"
       />
+      <section
+        v-else-if="activePlatformId && platformLandingLoadFailed"
+        data-platform-landing-fallback="true"
+        role="status"
+        class="mx-auto my-6 max-w-4xl rounded-2xl border border-amber-200/80 bg-amber-50/70 px-5 py-4 text-sm text-amber-900 shadow-sm dark:border-amber-700/50 dark:bg-amber-950/30 dark:text-amber-100"
+      >
+        <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <p class="leading-relaxed">
+            {{
+              locale === "en"
+                ? "Platform guide assets could not be loaded right now. Core video parsing and downloads remain ready."
+                : "平台专题说明暂时未能加载，核心解析与下载功能可正常使用。"
+            }}
+          </p>
+          <div class="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              data-platform-landing-retry="true"
+              :disabled="platformLandingRetrying"
+              class="rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-amber-700 disabled:opacity-60"
+              @click="retryPlatformLanding"
+            >
+              {{
+                platformLandingRetrying
+                  ? locale === "en"
+                    ? "Retrying..."
+                    : "重试中..."
+                  : locale === "en"
+                    ? "Retry"
+                    : "重试加载"
+              }}
+            </button>
+            <button
+              type="button"
+              data-platform-landing-reload="true"
+              class="rounded-lg border border-amber-300 px-3.5 py-1.5 text-xs font-medium text-amber-900 transition hover:bg-amber-100/70 dark:border-amber-600 dark:text-amber-100 dark:hover:bg-amber-900/40"
+              @click="reloadCurrentPage"
+            >
+              {{ locale === "en" ? "Reload page" : "刷新页面" }}
+            </button>
+          </div>
+        </div>
+      </section>
       <PlatformGrid
         :locale="locale"
         @navigate-route="handleNavigateRoute"
