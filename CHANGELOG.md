@@ -4,6 +4,23 @@ All notable user-facing and operational changes to **DokiTool** are documented i
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) starting from the unified `v0.1.0` formal release baseline. Pre-`0.1.0` migration and engineering history is archived in [docs/HISTORY.md](docs/HISTORY.md).
 
+## [0.1.10] - 2026-12-06
+
+Unified `0.1.10` multilingual 34-page SSG & SEO/GEO, Chrome MV3 extension shell i18n, and OpenSSH Ed25519 + SLSA v1 dual-track release signing & private-repo readiness release across the Web SPA (`dokitool-web`, 34 pre-rendered static pages, initial JS **`79.8 KB` gzip / `69.1 KB` Brotli**), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, 17-file bundle with `_locales/{en,zh_CN,zh_TW}`, zero permission-surface changes, zero Go backend production changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
+
+### Highlights
+- **Chrome MV3 Extension Shell-Layer Bilingual i18n (`#168`)**:
+  - Added Chrome native `_locales/{en,zh_CN,zh_TW}/messages.json` with `default_locale: "en"`, dynamic ZH/EN context menus, action tooltips, and SidePanel HTML title/input placeholders via `frontend/src/extension/i18n.ts`.
+  - Extended `frontend/scripts/build-extension.mjs` (17-file ZIP bundle) with fail-closed `_locales` key/manifest placeholder verification and `assertNoMsgPlaceholdersInSecurityFields` to guarantee zero security-field relaxation, alongside Stage 2 browser i18n checks.
+- **Multilingual Independent URLs, 34-Page SSG & 16-Platform SEO/GEO (`#169`)**:
+  - Established independent Chinese (`/`) and English (`/en/`) URLs with bidirectional `hreflang` (`zh-CN` / `en` / `x-default`), 34 static pre-rendered pages (ZH/EN homepages + 16×2 differentiated non-doorway platform landing pages with lazy-loaded localized chunks), synchronized `sitemap.xml` / `robots.txt` / `llms.txt`, per-page canonical/OpenGraph/Twitter/JSON-LD metadata, and zero-reload SPA locale & route switching.
+  - Added resilient platform landing async chunk failure recovery (`frontend/src/ssr/bootstrapHomeApp.ts`, `?retry=<n>` allowlisted cache-busting for Chrome's ESM Module Map, inline `[Retry]` / `[Reload page]` banner, and `online` auto-recovery) without regressing initial load budgets.
+  - Updated `ops/examples/snap.caddy` (`@no_store_static` and `@no_store_entry`) to cover both 1-segment (`/*/ /*/index.html`) and 2-segment (`/en/*/ /en/*/index.html`) SSG HTML routes with `no-store`, stripped `ETag`/`Last-Modified`, and true `404` for unknown paths.
+- **OpenSSH Ed25519 Release Signing & GitHub Free Private-Repo Readiness (`#170`)**:
+  - Enrolled the first production Ed25519 release signing public key in `ops/release/allowed_signers` (`namespaces="dokitool-release"`, public key only) and enabled dual-track OpenSSH Ed25519 + SLSA v1 signing & fail-closed self-verification in `.github/workflows/release-build.yml` (automatically skipping Enterprise-only SLSA attestations when private or via `DOKITOOL_SKIP_SLSA_ATTESTATION=true`).
+  - Added pure-stdlib `scripts/verify-release-signature.py` (`auto` / `openssh` / `slsa` / `both` modes, strict `allowed_signers` permission/symlink checks, and manifest-first SHA-256/`size_bytes` verification) integrated into both `ops/release/deploy.sh` and `ops/release/rollback.sh` (offline rollback signature verification with `--require-signature` opt-in while preserving emergency rollback to legacy unsigned releases such as `v0.1.9`).
+  - Decoupled public-facing GitHub repository links, added SSOT Check #11 (`check_release_signing_ssot`), and added `DOKITOOL_DISABLE_ACTIONS_SCHEDULE` plus `ops/examples/dokitool-upstream-watch.{service,timer}.example` for Role A VPS scheduled-monitor offload.
+
 ## [0.1.9] - 2026-12-05
 
 Unified `0.1.9` user-perceived latency, API contract & observability hardening, Douyin/YouTube/16-platform UX polish, CI consolidation, and multi-node PullBroker resilience release across the Go backend (Tokyo `dokitool` + Shanghai `shanghai-resolver`, **`shanghai_node_upgrade: required`**), Web SPA (`dokitool-web`, initial JS **`76.2 KB` gzip / `66.7 KB` Brotli**, parse-phase async JS **`72.6 KB` gzip / `62.3 KB` Brotli**), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
