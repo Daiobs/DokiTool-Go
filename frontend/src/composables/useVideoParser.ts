@@ -26,6 +26,7 @@ export class HttpStatusError extends Error {
   retry_after_seconds?: number;
   rateLimitRetried?: boolean;
   code?: string;
+  retryable?: boolean;
   rawMessage?: string;
   localizedMessage?: ParseLocalizedMessage;
   constructor(
@@ -36,6 +37,7 @@ export class HttpStatusError extends Error {
     meta?: {
       rawMessage?: string;
       localizedMessage?: ParseLocalizedMessage;
+      retryable?: boolean;
     },
   ) {
     super(message);
@@ -44,6 +46,9 @@ export class HttpStatusError extends Error {
       this.retry_after_seconds = Math.ceil(retryAfterSeconds!);
     }
     this.code = code;
+    if (typeof meta?.retryable === "boolean") {
+      this.retryable = meta.retryable;
+    }
     if (meta && "rawMessage" in meta) {
       this.rawMessage = meta.rawMessage;
     }
@@ -165,6 +170,10 @@ export async function fetchJSON(
         typeof (payload as any)?.error?.message === "string"
           ? (payload as any).error.message
           : "";
+      const errorRetryable =
+        typeof (payload as any)?.error?.retryable === "boolean"
+          ? (payload as any).error.retryable
+          : undefined;
       const localizedMsg =
         (i18n
           ? i18n.localizeApiErrorMessage(rawServerMsg, {
@@ -187,12 +196,13 @@ export async function fetchJSON(
         retryAfter,
         errorCode,
         rawServerMsg || errorCode
-          ? { rawMessage: rawServerMsg }
+          ? { rawMessage: rawServerMsg, retryable: errorRetryable }
           : {
               localizedMessage: {
                 key: "err_parse_http_failed",
                 params: { status: response.status },
               },
+              retryable: errorRetryable,
             },
       );
     }
@@ -287,6 +297,7 @@ export function useVideoParser(options: {
     parseErrorSource = ref<ParseErrorSource>({ kind: "none" }),
     parseErrorCode = shallowRef(""),
     parseErrorStatus = shallowRef<number | undefined>(undefined),
+    parseErrorRetryable = shallowRef<boolean | undefined>(undefined),
     parseErrorRetryAfter = shallowRef<number | undefined>(undefined),
     parseStatusText = shallowRef(""),
     currentPlatform = shallowRef("all"),
@@ -380,6 +391,7 @@ export function useVideoParser(options: {
     parseError.value = "";
     parseErrorCode.value = "";
     parseErrorStatus.value = undefined;
+    parseErrorRetryable.value = undefined;
     parseErrorRetryAfter.value = undefined;
     parseStatusText.value = "";
     platformMismatchDetected.value = false;
@@ -528,6 +540,7 @@ export function useVideoParser(options: {
     parseErrorSource.value = { kind: "none" };
     parseErrorCode.value = "";
     parseErrorStatus.value = undefined;
+    parseErrorRetryable.value = undefined;
     parseErrorRetryAfter.value = undefined;
     parseStatusText.value = "";
     platformMismatchDetected.value = false;
@@ -584,6 +597,7 @@ export function useVideoParser(options: {
         | (Error & {
             code?: string;
             status?: number;
+            retryable?: boolean;
             retry_after_seconds?: number;
             rawMessage?: string;
             localizedMessage?: ParseLocalizedMessage;
@@ -612,6 +626,8 @@ export function useVideoParser(options: {
           : "";
       parseErrorStatus.value =
         typeof errRec?.status === "number" ? errRec.status : undefined;
+      parseErrorRetryable.value =
+        typeof errRec?.retryable === "boolean" ? errRec.retryable : undefined;
       parseErrorRetryAfter.value =
         typeof errRec?.retry_after_seconds === "number"
           ? errRec.retry_after_seconds
@@ -900,6 +916,7 @@ export function useVideoParser(options: {
     parseError,
     parseErrorCode,
     parseErrorStatus,
+    parseErrorRetryable,
     parseErrorRetryAfter,
     parseStatusText,
     currentPlatform,

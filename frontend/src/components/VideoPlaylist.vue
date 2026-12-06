@@ -497,4 +497,122 @@ const playlistCards = computed(() =>
 .dark .vlib-card-cover-fb {
   color: var(--color-text-dark-muted);
 }
+
+/* Scoped playlist controls (kept out of initial landing CSS bundle) */
+.ux-scrollbar-hide {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.ux-scrollbar-hide::-webkit-scrollbar {
+  display: none;
+}
+.ux-truncate-2 {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.ux-checkbox {
+  width: 1.125rem;
+  height: 1.125rem;
+  padding: 0;
+  color: var(--color-primary);
+  background-color: var(--color-bg-primary);
+  border: 1.5px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-sm);
+  transition: all var(--transition-fast);
+  cursor: pointer;
+  outline: none;
+  appearance: none;
+  -webkit-appearance: none;
+}
+.ux-checkbox:checked {
+  background-color: var(--color-primary);
+  border-color: var(--color-primary);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 16 16'%3E%3Cpath stroke='white' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='m4 8 3 3 5-6'/%3E%3C/svg%3E");
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: 0.875rem;
+}
+.ux-checkbox:hover {
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.1);
+}
+.ux-checkbox:focus {
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.2);
+}
+.ux-checkbox:disabled {
+  background-color: var(--color-bg-tertiary);
+  border-color: var(--color-border);
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+.dark .ux-checkbox {
+  background-color: var(--color-bg-dark-secondary);
+  border-color: var(--color-border-dark);
+}
+.dark .ux-checkbox:checked {
+  background-color: var(--color-primary);
+  border-color: var(--color-primary);
+}
+.ux-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.5rem 1rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+  line-height: 1.25rem;
+  color: var(--color-text-primary);
+  background-color: var(--color-bg-primary);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  transition: all var(--transition-fast);
+  outline: none;
+}
+.ux-btn:hover {
+  background-color: var(--color-bg-secondary);
+  border-color: var(--color-primary-light);
+  box-shadow: var(--shadow-md);
+}
+.ux-btn:active {
+  transform: translateY(1px);
+  box-shadow: var(--shadow-sm);
+}
+.ux-btn:focus {
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.15);
+}
+.ux-btn:disabled {
+  background-color: var(--color-bg-tertiary);
+  color: var(--color-text-muted);
+  border-color: var(--color-border);
+  cursor: not-allowed;
+  opacity: 0.6;
+  box-shadow: none;
+}
+.dark .ux-btn {
+  color: var(--color-text-dark-primary);
+  background-color: var(--color-bg-dark-secondary);
+  border-color: var(--color-border-dark);
+}
+.dark .ux-btn:hover {
+  background-color: var(--color-bg-dark-tertiary);
+  border-color: var(--color-primary-light);
+}
+.dark .ux-btn:disabled {
+  background-color: var(--color-bg-dark-tertiary);
+  color: var(--color-text-dark-muted);
+  border-color: var(--color-border-dark);
+}
+.ux-btn-sm {
+  padding: 0.375rem 0.75rem;
+  font-size: 0.75rem;
+  line-height: 1rem;
+  border-radius: var(--radius-md);
+}
 </style>

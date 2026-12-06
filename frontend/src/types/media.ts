@@ -193,6 +193,7 @@ export interface YouTubeHelperState {
   version?: string | null;
   min_version?: string;
   message?: string;
+  retryable?: boolean;
 }
 export interface MediaWarning {
   code: string;

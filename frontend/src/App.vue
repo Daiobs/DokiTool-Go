@@ -36,17 +36,18 @@ import {
   persistPreference,
 } from "./ssr/initialState";
 import {
-  applyClientHeadMeta,
-  buildExtensionHeadMeta,
   buildExtensionRoutePath,
-  buildHomeHeadMeta,
-  buildPlatformFallbackHeadMeta,
-  buildPlatformHeadMeta,
   buildRoutePath,
   isCorePlatformId,
   normalizeAppLocale,
   parseAppRoute,
 } from "./seo/routes";
+let seoHeadMetaModule;
+const loadSeoHeadMeta = () =>
+  (seoHeadMetaModule ??= import("./seo/headMeta").catch((error) => {
+    seoHeadMetaModule = undefined;
+    throw error;
+  }));
 import {
   isSafeLocalAssetChunkUrl,
   loadPlatformLanding,
@@ -189,11 +190,46 @@ const ExtensionDownloadModal = defineAsyncComponent({
   },
 });
 const showExtensionModal = ref(false);
-const loadDownloadCard = () => import("./components/DownloadCard.vue");
+let downloadCardModule;
+const loadDownloadCard = () =>
+  (downloadCardModule ??= import("./components/DownloadCard.vue").catch(
+    (error) => {
+      downloadCardModule = undefined;
+      throw error;
+    },
+  ));
 const DownloadCard = defineAsyncComponent({
   loader: loadDownloadCard,
   errorComponent: {
-    setup: () => () => null,
+    setup: () => () =>
+      h(
+        "div",
+        {
+          role: "alert",
+          "data-download-card-fallback": "true",
+          class:
+            "fixed bottom-4 right-4 z-50 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900 shadow-xl dark:border-amber-700/70 dark:bg-amber-950 dark:text-amber-100",
+        },
+        [
+          h(
+            "p",
+            { class: "leading-relaxed" },
+            locale.value === "en"
+              ? "Download panel assets updated. Reload the page or check your browser downloads list."
+              : "下载面板资源已更新，请刷新页面或直接查看浏览器下载列表。",
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              class:
+                "mt-2 rounded-lg bg-amber-600 px-3 py-1 text-xs font-medium text-white hover:bg-amber-700",
+              onClick: reloadCurrentPage,
+            },
+            locale.value === "en" ? "Reload page" : "刷新页面",
+          ),
+        ],
+      ),
   },
 });
 const AsyncPlatformLandingSection = defineAsyncComponent(
@@ -313,6 +349,7 @@ const {
   parseError,
   parseErrorCode,
   parseErrorStatus,
+  parseErrorRetryable,
   parseErrorRetryAfter,
   parseStatusText,
   currentPlatform,
@@ -810,19 +847,38 @@ const navigateToRoute = async (
     }
   }
 
+  const updateHeadForRoute = (routeSeq, kind, targetLocale, platformId, landing) => {
+    void loadSeoHeadMeta()
+      .then((headMod) => {
+        if (routeSeq !== routeNavSeq) return;
+        if (kind === "extension") {
+          headMod.applyClientHeadMeta(headMod.buildExtensionHeadMeta(targetLocale));
+        } else if (platformId) {
+          headMod.applyClientHeadMeta(
+            landing
+              ? headMod.buildPlatformHeadMeta(landing)
+              : headMod.buildPlatformFallbackHeadMeta(targetLocale, platformId),
+          );
+        } else {
+          headMod.applyClientHeadMeta(headMod.buildHomeHeadMeta(targetLocale));
+        }
+      })
+      .catch(() => {
+        if (routeSeq === routeNavSeq && typeof document !== "undefined") {
+          document.documentElement.lang = targetLocale;
+        }
+      });
+  };
+
   if (safeRouteKind === "extension") {
-    applyClientHeadMeta(buildExtensionHeadMeta(safeLocale));
+    updateHeadForRoute(seq, "extension", safeLocale, null, null);
     void extRuntime.refreshLatestExtensionVersion({
       cooldownMs: MODAL_VERSION_CHECK_COOLDOWN_MS,
     });
   } else if (safePlatformId) {
-    applyClientHeadMeta(
-      loadedLanding
-        ? buildPlatformHeadMeta(loadedLanding)
-        : buildPlatformFallbackHeadMeta(safeLocale, safePlatformId),
-    );
+    updateHeadForRoute(seq, "platform", safeLocale, safePlatformId, loadedLanding);
   } else {
-    applyClientHeadMeta(buildHomeHeadMeta(safeLocale));
+    updateHeadForRoute(seq, "home", safeLocale, null, null);
   }
 
   if (scrollTop && typeof window !== "undefined") {
@@ -867,7 +923,15 @@ const retryPlatformLanding = async () => {
         preloadedExtensionGuideComponent.value = markRaw(guideMod.default);
       }
       extensionGuideLoadFailed.value = false;
-      applyClientHeadMeta(buildExtensionHeadMeta(targetLocale));
+      void loadSeoHeadMeta()
+        .then((headMod) => {
+          if (seq === routeNavSeq) {
+            headMod.applyClientHeadMeta(
+              headMod.buildExtensionHeadMeta(targetLocale),
+            );
+          }
+        })
+        .catch(() => {});
     } catch {
       if (seq !== routeNavSeq) return;
       extensionGuideLoadFailed.value = true;
@@ -899,7 +963,13 @@ const retryPlatformLanding = async () => {
     }
     platformLanding.value = entry;
     platformLandingLoadFailed.value = false;
-    applyClientHeadMeta(buildPlatformHeadMeta(entry));
+    void loadSeoHeadMeta()
+      .then((headMod) => {
+        if (seq === routeNavSeq) {
+          headMod.applyClientHeadMeta(headMod.buildPlatformHeadMeta(entry));
+        }
+      })
+      .catch(() => {});
   } catch {
     if (seq !== routeNavSeq) return;
     platformLandingLoadFailed.value = true;
@@ -1180,6 +1250,7 @@ onUnmounted(() => {
         :parse-error="parseError"
         :parse-error-code="parseErrorCode"
         :parse-error-status="parseErrorStatus"
+        :parse-error-retryable="parseErrorRetryable"
         :parse-error-retry-after="parseErrorRetryAfter"
         :parse-status-text="parseStatusText"
         :platform-mismatch="platformMismatchDetected"

@@ -327,6 +327,29 @@ export async function runYouTubeHelperParse(ctx: {
     }
 
     if (!resp.ok && resp.code === "LOGIN_REQUIRED") {
+      if (resp.retryable === false) {
+        const restrictedErr = new Error(
+          resp.error ||
+            (ctx.locale === "en"
+              ? "This YouTube video requires sign-in (age-restricted, members-only, or private) and cannot be accessed in zero-cookie mode."
+              : "该 YouTube 视频受账号或权限限制，DokiTool 坚持零 Cookie 边界暂不支持解析"),
+        ) as Error & {
+          code?: string;
+          status?: number;
+          retryable?: boolean;
+          retry_after_seconds?: number;
+        };
+        restrictedErr.code = "LOGIN_REQUIRED";
+        if (typeof resp.status === "number") restrictedErr.status = resp.status;
+        restrictedErr.retryable = false;
+        if (
+          typeof resp.retryAfterSeconds === "number" &&
+          resp.retryAfterSeconds > 0
+        ) {
+          restrictedErr.retry_after_seconds = resp.retryAfterSeconds;
+        }
+        throw restrictedErr;
+      }
       const loginMsg =
         resp.error ||
         (ctx.locale === "en"
@@ -339,6 +362,7 @@ export async function runYouTubeHelperParse(ctx: {
         ...(extState?.version ? { extensionVersion: extState.version } : {}),
         min_version: MIN_EXTENSION_YOUTUBE_VERSION,
         message: loginMsg,
+        retryable: true,
       };
       ctx.setResult(buildFallbackYouTubeMedia(videoId, helperState, ctx.locale));
       ctx.setError(helperState.message!, 5000);
@@ -347,10 +371,25 @@ export async function runYouTubeHelperParse(ctx: {
 
     if (!resp.ok) {
       const isEnResp = ctx.locale === "en";
-      const makeExtErr = (msg: string, code?: string, status?: number) => {
-        const e = new Error(msg) as Error & { code?: string; status?: number };
+      const makeExtErr = (
+        msg: string,
+        code?: string,
+        status?: number,
+        retryable?: boolean,
+        retryAfterSeconds?: number,
+      ) => {
+        const e = new Error(msg) as Error & {
+          code?: string;
+          status?: number;
+          retryable?: boolean;
+          retry_after_seconds?: number;
+        };
         if (code) e.code = code;
         if (typeof status === "number") e.status = status;
+        if (typeof retryable === "boolean") e.retryable = retryable;
+        if (typeof retryAfterSeconds === "number" && retryAfterSeconds > 0) {
+          e.retry_after_seconds = retryAfterSeconds;
+        }
         return e;
       };
       if (resp.code === "BRIDGE_TIMEOUT") {
@@ -380,6 +419,8 @@ export async function runYouTubeHelperParse(ctx: {
               : "通过扩展解析 YouTube 失败"),
           resp.code,
           resp.status,
+          resp.retryable,
+          resp.retryAfterSeconds,
         );
       }
       // Extension became unavailable or unsupported after ping -> show install/reconnect fallback with ZERO /api/parse calls.
@@ -567,10 +608,25 @@ export async function runTikTokHelperParse(ctx: {
     }
 
     if (!resp.ok) {
-      const makeExtErr = (msg: string, code?: string, status?: number) => {
-        const e = new Error(msg) as Error & { code?: string; status?: number };
+      const makeExtErr = (
+        msg: string,
+        code?: string,
+        status?: number,
+        retryable?: boolean,
+        retryAfterSeconds?: number,
+      ) => {
+        const e = new Error(msg) as Error & {
+          code?: string;
+          status?: number;
+          retryable?: boolean;
+          retry_after_seconds?: number;
+        };
         if (code) e.code = code;
         if (typeof status === "number") e.status = status;
+        if (typeof retryable === "boolean") e.retryable = retryable;
+        if (typeof retryAfterSeconds === "number" && retryAfterSeconds > 0) {
+          e.retry_after_seconds = retryAfterSeconds;
+        }
         return e;
       };
       if (resp.code === "BRIDGE_TIMEOUT") {
@@ -608,6 +664,8 @@ export async function runTikTokHelperParse(ctx: {
               : "通过扩展解析 TikTok 失败"),
           resp.code,
           resp.status,
+          resp.retryable,
+          resp.retryAfterSeconds,
         );
       }
       finalizeMissingOnOlderServer = isFinalizeMissingOnOlderServer;

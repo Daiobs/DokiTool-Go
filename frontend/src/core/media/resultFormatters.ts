@@ -303,18 +303,26 @@ export function formatMediaWarning(
     };
   }
   if (upperCode === "PARTIAL_RESULT") {
+    const localizedMessage =
+      isEn && CJK_RE.test(rawMessage)
+        ? "Some items in this post were restricted or unavailable; downloadable items are shown below."
+        : rawMessage;
     return {
       code,
       title: isEn ? "Partial Result" : "部分条目受限",
-      message: rawMessage,
+      message: localizedMessage,
       severity: "info",
       ...(itemId ? { itemId } : {}),
     };
   }
+  const localizedGeneric =
+    isEn && CJK_RE.test(rawMessage)
+      ? localizeVariantTargetReason(rawMessage, locale)
+      : rawMessage;
   return {
     code,
     title: isEn ? "Parse Notice" : "解析提示",
-    message: rawMessage,
+    message: localizedGeneric,
     severity: "warning",
     ...(itemId ? { itemId } : {}),
   };

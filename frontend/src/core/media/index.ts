@@ -1,5 +1,10 @@
 export * from "./cdnTransportHints";
 export * from "./errorGuidance";
+export {
+  type FormattedMediaWarning,
+  formatMediaWarning,
+  formatMediaWarnings,
+} from "./resultFormatters";
 export * from "./extensionRoutes";
 export * from "./muxSpec";
 export * from "./variantDefaultUpgrade";

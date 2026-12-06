@@ -4,13 +4,15 @@ import { readFile } from "node:fs/promises";
 import { extractShareUrl } from "../src/utils/urlExtractor.ts";
 import {
   buildExtensionCanonicalUrl,
-  buildExtensionHeadMeta,
   buildExtensionHreflangAlternates,
   buildExtensionRoutePath,
-  buildPlatformFallbackHeadMeta,
   getAllSsgRoutes,
   parseAppRoute,
 } from "../src/seo/routes.ts";
+import {
+  buildExtensionHeadMeta,
+  buildPlatformFallbackHeadMeta,
+} from "../src/seo/headMeta.ts";
 import {
   getClientInitialState,
   isInAppBrowser,
@@ -288,15 +290,16 @@ test("B-1: ExtensionGuidePage declared permissions stay in exact 1:1 SSOT parity
 });
 
 test("B-2 & R20-07: public extension guide, SEO routes, and llms.txt stay honest and private-repo safe", async () => {
-  const [guideSrc, modalSrc, routesSrc, llmsSrc, footerSrc, indexHtml] = await Promise.all([
+  const [guideSrc, modalSrc, routesSrc, headMetaSrc, llmsSrc, footerSrc, indexHtml] = await Promise.all([
     readFile(new URL("../src/components/ExtensionGuidePage.vue", import.meta.url), "utf8"),
     readFile(new URL("../src/components/ExtensionDownloadModal.vue", import.meta.url), "utf8"),
     readFile(new URL("../src/seo/routes.ts", import.meta.url), "utf8"),
+    readFile(new URL("../src/seo/headMeta.ts", import.meta.url), "utf8"),
     readFile(new URL("../public/llms.txt", import.meta.url), "utf8"),
     readFile(new URL("../src/components/FooterSection.vue", import.meta.url), "utf8"),
     readFile(new URL("../index.html", import.meta.url), "utf8"),
   ]);
-  const combined = `${guideSrc}\n${modalSrc}\n${routesSrc}\n${llmsSrc}\n${footerSrc}\n${indexHtml}`;
+  const combined = `${guideSrc}\n${modalSrc}\n${routesSrc}\n${headMetaSrc}\n${llmsSrc}\n${footerSrc}\n${indexHtml}`;
 
   // R20-07 honesty boundary: never overclaim ZIP signing or standalone publisher auth from fixed ID.
   assert.equal(/\bsigned\s+zip\b/i.test(combined), false, "must NOT claim the ZIP itself is signed");

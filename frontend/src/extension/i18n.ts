@@ -567,6 +567,15 @@ export function localizeExtensionError(
   if ((m = raw.match(/^(.+?)分块下载缺少可用线路$/))) {
     return `${translateErrorLabelPrefix(m[1])} has no available routes for chunked download.`;
   }
+  if ((m = raw.match(/^YouTube 返回不可播放状态（([^）]+)）$/))) {
+    return `YouTube reported this video as unplayable (${m[1]}).`;
+  }
+  if ((m = raw.match(/^所选第\s*(\d+)\s*个视频不存在或不可用$/))) {
+    return `Selected video #${m[1]} does not exist or is unavailable.`;
+  }
+  if ((m = raw.match(/^所选第\s*(\d+)\s*张图片不存在或不可用$/))) {
+    return `Selected image #${m[1]} does not exist or is unavailable.`;
+  }
   if (/上游服务暂时响应异常，已触发快速保护/.test(raw)) {
     return "Upstream service is temporarily degraded (fast-fail protection active) — please retry shortly.";
   }

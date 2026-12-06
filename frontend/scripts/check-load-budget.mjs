@@ -186,6 +186,7 @@ export async function analyzeDistLoadBudget(
     "parseErrorI18n",
     "extendedIconPaths",
     "executionPlanner",
+    "headMeta",
     "PlatformLandingSection",
     "ExtensionGuidePage",
     "platformLandingContent",

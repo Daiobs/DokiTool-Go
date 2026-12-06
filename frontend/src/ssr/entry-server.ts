@@ -2,13 +2,13 @@
 import { renderToString } from 'vue/server-renderer'
 import type { AppLocale } from '../types/api'
 import { createHomeApp } from './createHomeApp'
+import { getAllSsgRoutes } from '../seo/routes'
 import {
   buildExtensionHeadMeta,
   buildHomeHeadMeta,
   buildPlatformHeadMeta,
-  getAllSsgRoutes,
   type PageHeadMeta,
-} from '../seo/routes'
+} from '../seo/headMeta'
 import { loadPlatformLanding } from '../seo/platformLandingLoader'
 import type { CorePlatformId } from '../seo/platformLandingTypes'
 

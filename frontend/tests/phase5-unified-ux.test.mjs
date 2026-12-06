@@ -6,9 +6,9 @@ import { loadSfc, loadSfcModule } from "./helpers/loadSfc.mjs";
 import {
   classifyErrorCategory,
   describeUnifiedErrorCode,
-  formatMediaWarnings,
   resolveErrorGuidance,
 } from "../src/core/media/errorGuidance.ts";
+import { formatMediaWarnings } from "../src/core/media/resultFormatters.ts";
 import {
   audioTrackRoleRank,
   classifyAudioTrackRole,

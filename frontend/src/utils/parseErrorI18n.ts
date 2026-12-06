@@ -225,6 +225,15 @@ export function localizeApiErrorMessage(
   if ((m = raw.match(/^([A-Za-z][A-Za-z0-9._-]{0,24})\s*响应(?:解析失败|格式异常)/))) {
     return `Unexpected response from ${m[1]} — please retry shortly.`;
   }
+  if ((m = raw.match(/^YouTube 返回不可播放状态（([^）]+)）$/))) {
+    return `YouTube reported this video as unplayable (${m[1]}).`;
+  }
+  if ((m = raw.match(/^所选第\s*(\d+)\s*个视频不存在或不可用$/))) {
+    return `Selected video #${m[1]} does not exist or is unavailable.`;
+  }
+  if ((m = raw.match(/^所选第\s*(\d+)\s*张图片不存在或不可用$/))) {
+    return `Selected image #${m[1]} does not exist or is unavailable.`;
+  }
 
   // Preserve unknown upstream diagnostic messages verbatim rather than masking real detail.
   return raw;
