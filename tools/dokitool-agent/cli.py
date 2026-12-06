@@ -42,6 +42,7 @@ if __package__:
         download_media,
         write_subtitle_files,
     )
+    from .file_lock import FileLockTimeoutError
     from .hls_downloader import VALID_HLS_ENGINES
     from .mcp_server import DEFAULT_MCP_MAX_CONCURRENCY, DokiToolMCPServer, HARD_MAX_MCP_CONCURRENCY
     from .media_bundle import (
@@ -97,6 +98,7 @@ else:
         download_media,
         write_subtitle_files,
     )
+    from file_lock import FileLockTimeoutError
     from hls_downloader import VALID_HLS_ENGINES
     from mcp_server import DEFAULT_MCP_MAX_CONCURRENCY, DokiToolMCPServer, HARD_MAX_MCP_CONCURRENCY
     from media_bundle import (
@@ -1178,6 +1180,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except SubtitleDownloadError as exc:
         sys.stderr.write(f"error: {redact_sensitive(str(exc))}\n")
         _write_cli_hints(exc.next_steps)
+        return 1
+    except FileLockTimeoutError as exc:
+        sys.stderr.write(f"error: {redact_sensitive(str(exc))}\n")
+        _write_cli_hints(exc.next_step)
         return 1
     except (ValueError, OSError, RuntimeError) as exc:
         sys.stderr.write(f"error: {redact_sensitive(str(exc))}\n")

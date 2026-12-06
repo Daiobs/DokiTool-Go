@@ -46,7 +46,7 @@ GitHub Actions 的 **Watch upstream updates**（[`.github/workflows/upstream-wat
 
 - **零二进制执行与原子化自检**：脚本绝不执行任何下载或本地二进制文件；写入前先在临时镜像目录对全部 6 处锁定文件执行 `verify_local_pin_consistency` 闭环自检，任一锚点未命中、摘要异常或写入失败均会 fail-closed 报错并保持/回滚工作区原文件不变。
 - **区分 Deno 归档哈希与内部可执行文件哈希**：`OfficialDenoSHA256Sums`、`release-build.yml` 与 `upstream-canary.yml` 锁定的是 `.zip` 解压后内部单一 `deno` 可执行文件本体的 SHA-256（而非外层 `.zip` 归档本身的 SHA-256）。`--deno-zip` 与 `--fetch-official` 均通过标准库 `zipfile` 在内存中校验成员路径（防 Zip Slip、符号链接、多成员与解压体积越界）并流式计算内部 `deno` 二进制摘要，不落盘解压可执行文件。
-- **治理边界**：脚本仅在维护者本地显式调用时修改工作区文件（`--dry-run` 不写盘），**绝不会自动 `git commit`、`git push`、创建 PR 或触发生产部署**；所有运行时版本升级仍必须经过人工代码审查、PR 门禁验证与经 SLSA v1 签名的正式 Release 受控部署流程（详见 [DEPLOYMENT.md](DEPLOYMENT.md)）。
+- **治理边界**：脚本仅在维护者本地显式调用时修改工作区文件（`--dry-run` 不写盘），**绝不会自动 `git commit`、`git push`、创建 PR 或触发生产部署**；所有运行时版本升级仍必须经过人工代码审查、PR 门禁验证与经 OpenSSH Ed25519 / SLSA v1 签名的正式 Release 受控部署流程（详见 [DEPLOYMENT.md](DEPLOYMENT.md)）。
 
 常用命令示例：
 

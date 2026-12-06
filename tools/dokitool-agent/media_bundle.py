@@ -44,7 +44,7 @@ if __package__:
         is_audio_only_variant,
     )
     from .downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media
-    from .file_lock import acquire_path_lock
+    from .file_lock import FileLockTimeoutError, acquire_path_lock
     from .hls_downloader import sanitized_subprocess_env
     from .security import (
         MAX_MEDIA_BYTES,
@@ -71,7 +71,7 @@ else:
         is_audio_only_variant,
     )
     from downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media
-    from file_lock import acquire_path_lock
+    from file_lock import FileLockTimeoutError, acquire_path_lock
     from hls_downloader import sanitized_subprocess_env
     from security import (
         MAX_MEDIA_BYTES,
@@ -1515,6 +1515,10 @@ def main(argv: list[str] | None = None) -> int:
     except DokiToolAuthError as exc:
         print(f"error: {redact_sensitive(str(exc))}", file=sys.stderr)
         return 3
+    except FileLockTimeoutError as exc:
+        print(f"error: {redact_sensitive(str(exc))}", file=sys.stderr)
+        print(f"hint: {redact_sensitive(exc.next_step)}", file=sys.stderr)
+        return 1
     except (SecurityError, DownloadError, DokiToolAPIError, ValueError) as exc:
         print(f"error: {redact_sensitive(str(exc))}", file=sys.stderr)
         return 1

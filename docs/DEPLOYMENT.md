@@ -50,6 +50,38 @@
    - `frontend_static` / `extension_zip` / `caddy_config` / `patrol_scripts` / `patrol_systemd_units` / `runtime_pins`；
    - `stage2_browser_profile`：`skip` / `lite` / `full`（与 [RELEASE-RECEIPT.md](RELEASE-RECEIPT.md) §3.3 严格对齐）。
 
+### 2.5 OpenSSH Ed25519 发布签名密钥生命周期 SOP（生成、备份、轮换与应急吊销）
+
+本节规范 [`ops/release/allowed_signers`](../ops/release/allowed_signers) 与 GitHub Actions Secret `DOKITOOL_RELEASE_SIGNING_KEY` 对应的发布签名密钥全生命周期操作。**红线：严禁复用个人日常 SSH 登录密钥，严禁将私钥提交至 Git 仓库、贴入工单/日志或长期留存明文副本于本机工作区。**
+
+1. **离线生成与最小权限入库**：
+   - 在隔离或离线维护终端的临时目录中生成专用无口令 Ed25519 密钥对（GitHub Actions 非交互签名需要无口令私钥）：
+     ```bash
+     umask 077
+     TMP_KEY_DIR="$(mktemp -d)"
+     ssh-keygen -t ed25519 -N "" -C "release@dokitool.com" -f "${TMP_KEY_DIR}/dokitool_release_ed25519"
+     ```
+   - 构造绑定固定命名空间的公开公钥行，仅将该公钥行提交至 [`ops/release/allowed_signers`](../ops/release/allowed_signers)：
+     ```text
+     release@dokitool.com namespaces="dokitool-release" ssh-ed25519 <PUBKEY_BASE64>
+     ```
+   - 将私钥全文写入仓库 Secret `DOKITOOL_RELEASE_SIGNING_KEY`（仓库为私有仓或设置 `vars.DOKITOOL_REQUIRE_OPENSSH_SIGNING=true` 时，缺任一配置即 fail-closed 阻断发布）。
+2. **加密离线备份与本地明文销毁**：
+   - 仅将私钥存入受强口令保护的密码管理器或加密离线介质（例如独立对称加密归档），严禁以明文形式存放在云盘、即时通讯工具或仓库同级目录；
+   - 确认 Secret 写入成功且离线加密备份可解密复核后，立即彻底删除本机临时目录（`rm -rf "${TMP_KEY_DIR}"`）并清理剪贴板，确保本地磁盘零明文私钥残留。
+3. **零停机双钥平滑轮换窗口（建议每 12 个月或维护交接时执行）**：
+   - 必须严格按 **「先增新公钥 → 同步宿主机 → 再切签名私钥 → 待旧版滚出保留窗口后再删旧公钥」** 顺序执行：
+     1. 按第 1–2 步离线生成新密钥对（Key B）并完成加密备份；
+     2. 通过经审查的 PR 将 **Key B 公钥行追加**至 `ops/release/allowed_signers`（**保持 Key A 公钥行并存**），合入 `main`；
+     3. 将更新后的 `allowed_signers` 同步至目标宿主机 `/etc/dokitool/allowed_signers`（保持普通文件 `0644 root:root`、非符号链接）；
+     4. 将 GitHub Secret `DOKITOOL_RELEASE_SIGNING_KEY` 切换为 Key B 私钥，立即销毁本地明文；
+     5. 显式触发 `release-build.yml` 签发新一版 Release，并以 `scripts/verify-release-signature.py --mode openssh`（公开仓过渡期可用 `--mode both`）验证 Key B 签发与验签闭环；
+     6. **旧公钥退场与 `valid-before` 离线回滚说明**：在 Key A 签发的历史版本仍位于宿主机不可变保留窗口（默认 `KEEP_RELEASES=5`）期间，保留 Key A 公钥可保证 `ops/release/rollback.sh` 离线复验历史 `.sig` 不中断。常规轮换过渡期**不建议**为 Key A 过早写入短窗口 `valid-before` 截断时间戳——`ssh-keygen -Y verify` 默认按当前系统时钟校验 `valid-before`，过期时间戳会导致紧急离线回滚合法旧版时被拦截。待 Key A 签发的全部旧版本自然滚出保留窗口后，再通过 PR 移除 Key A 公钥行并同步宿主机 `/etc/dokitool/allowed_signers`。
+4. **私钥疑似或确认泄露应急吊销（立即失效，不等保留窗口）**：
+   - **立即切断签发与验签信任**：第一时间删除或轮换 GitHub Secret `DOKITOOL_RELEASE_SIGNING_KEY` 为新生成的 Key B 私钥；**立即**从仓库 `ops/release/allowed_signers` 及全部生产宿主机 `/etc/dokitool/allowed_signers` 中删除泄露的 Key A 公钥行（`deploy.sh` 与 `rollback.sh` 将立刻拒绝由 Key A 签发的任何 `.sig`）；
+   - **审计签发轨迹与现网一致性**：核对 `.github/workflows/release-build.yml` 运行历史、GitHub Releases 资产清单与线上运行 `running_sha`，排查是否存在未授权签发或异常产物；
+   - **以新密钥重签基线并清理旧目录**：合入仅保留 Key B 的 `allowed_signers` PR，立即通过 `workflow_dispatch` 签发经 Key B 签名的新正式版完成生产切换，随后清理宿主机上由已吊销 Key A 签发的历史不可变释放目录。
+
 ### 3. 生产配置继承与 systemd Drop-in 优先级守卫（防静默覆盖与丢参）
 
 生产主机运行期参数（例如 `-xhs-page-transport chrome131`、已验证保留的 Ghost `-shared-browser-profile chrome131`、`-client-identity caddy`、`-x-tombstone-fallback=fxtwitter` 与 `ExecReload=/bin/kill -HUP $MAINPID`）和环境隔离片段（如 `a21-ytdlp-binary.conf`、`a32-patrol-snapshot.conf`、密钥引用 drop-in）必须在发版升级时**零丢失继承**：
@@ -66,7 +98,7 @@
 
 1. **只读预检**：记录当前 `MainPID`、`/proc/$PID/exe` SHA-256、`systemctl show -p ExecStart,ExecReload,DropInPaths`、环境变量键名清单（严禁输出值）、`snap.caddy` 摘要与前端软链目标。
 2. **产物校验与不可变目录落盘**：
-   - 验证 `release-manifest.json` 及全部待部署产物通过 SLSA v1 验签与 SHA-256/体积核对；
+   - 验证 `release-manifest.json` 及全部待部署产物通过 OpenSSH Ed25519 离线验签和/或 SLSA v1 验签与 SHA-256/体积核对；
    - 对 `frontend-dist.tar.gz` 解包前审查全部归档成员（拒绝绝对路径、`..`、符号链接/硬链接/设备文件），解包后逐文件校验 `frontend_dist_files` 100% 匹配；
    - 执行 `<binary> version`（等于 `manifest.source_sha`）与 `<binary> catalog` 离线自检；
    - 落盘至独立不可变目录 `<releases_root>/<target_sha>/`，规范化目录（`0755`）、静态文件（`0644`）与可执行文件（`0755`）权限，绝不覆写活跃目录。
@@ -181,5 +213,5 @@ curl --get 'http://127.0.0.1:19186/api/platforms' --data-urlencode 'schema_versi
 
 ## 历史
 
-- **早期公开部署 Issue 与服务器直编阶段（Issue #99 及之前）**：早期发布流程曾在公开仓库创建 `Release: deploy build-*` Issue 并记录主机回执；自 `v0.1.0` 发布治理起，公开 Issue 回归 Bug/Feature/上游监控本位，生产部署统一以 SLSA v1 签名 GitHub Release（`release-manifest.json`）为唯一事实源，运维回执归档至私有台账。
+- **早期公开部署 Issue 与服务器直编阶段（Issue #99 及之前）**：早期发布流程曾在公开仓库创建 `Release: deploy build-*` Issue 并记录主机回执；自 `v0.1.0` 发布治理起，公开 Issue 回归 Bug/Feature/上游监控本位，生产部署统一以经加密签名（OpenSSH Ed25519 与/或 SLSA v1）的 GitHub Release（`release-manifest.json`）为唯一事实源，运维回执归档至私有台账。
 - **PHP-FPM 多池部署与本地 PHP Mock 验证**：Go 全量接管前的三池 PHP-FPM（公开解析池、内部叶子池、媒体池）配置说明及 `php -S` 本地网关验证记录已归档至 [HISTORY.md](HISTORY.md)。

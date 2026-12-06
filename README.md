@@ -18,7 +18,7 @@
   <img src="https://img.shields.io/badge/Vue-3_%2B_Vite-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white" alt="Vue 3 + Vite" />
   <img src="https://img.shields.io/badge/Platforms-16_Core_%2B_1000%2B_Long--Tail-ec4899?style=flat-square" alt="Platforms" />
   <img src="https://img.shields.io/badge/Privacy-Zero--Cookie-16a34a?style=flat-square" alt="Zero-Cookie" />
-  <img src="https://img.shields.io/badge/Supply_Chain-SLSA_v1_%2B_SHA--256-f59e0b?style=flat-square" alt="SLSA v1" />
+  <img src="https://img.shields.io/badge/Supply_Chain-OpenSSH_Ed25519_%2B_SLSA_v1-f59e0b?style=flat-square" alt="OpenSSH Ed25519 and SLSA v1" />
   <img src="https://img.shields.io/badge/Tests-L1--L4_Regression-6366f1?style=flat-square" alt="L1-L4 Tests" />
 </p>
 
@@ -146,7 +146,7 @@ make test              # 全量回归：Go -race 单测 + 前端单测 + Python 
 make setup-validation  # 创建本地 .venv 并安装 jsonschema（供 make check 完整契约校验使用）
 make check             # 安全与契约总检：公开仓凭据守门 + SSOT + 供应链离线 + OpenAPI/Schema（默认强校验 jsonschema）+ typecheck + go vet
 make golden-tasks      # 运行跨端真实 Chrome MV3 黄金任务验收门禁（verify-golden-tasks.mjs --profile strict-all）
-make build             # 本地构建：注入 Commit SHA 的 Go 双二进制 + 前端静态资源 + Chrome MV3 扩展 ZIP + 双层首屏体积预算校验（正式 Linux + SLSA 发布件由 release-build.yml 产出）
+make build             # 本地构建：注入 Commit SHA 的 Go 双二进制 + 前端静态资源 + Chrome MV3 扩展 ZIP + 双层首屏体积预算校验（正式 Linux + OpenSSH Ed25519 / SLSA v1 签名发布件由 release-build.yml 产出）
 ```
 
 ---
