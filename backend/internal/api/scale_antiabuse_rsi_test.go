@@ -666,3 +666,331 @@ func TestTikTokFinalizePoolIsolatedFromPublicParsePool(t *testing.T) {
 		t.Fatalf("unexpected douyin body: %s", dyRec.Body.String())
 	}
 }
+
+// TestCoalesceOverflowChargesPerIPRateBudgetWithoutConsumingGlobalOrUpstreamSlots
+// verifies R20-03: an abusive IP repeatedly hammering an inflightPeekFull hot URL
+// depletes its targetPool per-IP rate bucket (escalating Retry-After and blocking
+// immediate pivot to cold URLs) without touching global tokens, upstream slots,
+// or healthy sibling IPs.
+func TestCoalesceOverflowChargesPerIPRateBudgetWithoutConsumingGlobalOrUpstreamSlots(t *testing.T) {
+	now := time.Date(2026, 12, 6, 7, 10, 0, 0, time.UTC)
+	c := loadCacheTestCatalog(t)
+	leaderEntered := make(chan struct{})
+	releaseLeader := make(chan struct{})
+	h, err := New(c, map[string]Adapter{
+		"youtube": AdapterFunc(func(_ context.Context, src string, ts int64) (unified.Object, error) {
+			if strings.Contains(src, "HOTOVER0001") {
+				close(leaderEntered)
+				<-releaseLeader
+			}
+			return makeSyntheticEnvelope("youtube", src, ts, now.Add(500*time.Second).Format(time.RFC3339)), nil
+		}),
+	}, func() time.Time { return now }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultAdmissionConfig()
+	cfg.YouTubeSlowParse.GlobalConcurrency = 2
+	cfg.YouTubeSlowParse.GlobalBurst = 2 // 1 for leader + 1 left for healthy sibling!
+	cfg.YouTubeSlowParse.GlobalRPS = 0.001
+	cfg.YouTubeSlowParse.ClientBurst = 2
+	cfg.YouTubeSlowParse.ClientRPS = 12.0 / 60 // 0.2 RPS -> 5s Retry-After once burst exhausted
+	cfg.YouTubeSlowParse.QueueSize = 0
+	cfg.YouTubeSlowParse.QueueWait = 0
+	cfg.CoalesceMaxWaitersPerKey = 1
+	entry, err := WithAdmissionConfig(h, nil, "direct", "", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adm := entry.(*admission)
+	adm.now = func() time.Time { return now }
+
+	hotPath := "/api/parse?schema_version=1.0&url=" + url.QueryEscape("https://www.youtube.com/watch?v=HOTOVER0001")
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		req := httptest.NewRequest(http.MethodGet, hotPath, nil)
+		req.RemoteAddr = "198.51.110.1:12345"
+		entry.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	<-leaderEntered
+	go func() {
+		defer wg.Done()
+		req := httptest.NewRequest(http.MethodGet, hotPath, nil)
+		req.RemoteAddr = "198.51.110.2:12345"
+		entry.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for adm.coalesce.statsSnapshot().Active < 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := adm.coalesce.statsSnapshot().Active; got != 1 {
+		close(releaseLeader)
+		wg.Wait()
+		t.Fatalf("expected 1 active coalesce waiter, got %d", got)
+	}
+
+	// Single abusive IP hammers the full hot URL 4 times (> ClientBurst=2).
+	const abusiveAddr = "198.51.110.66:12345"
+	for i := 0; i < 4; i++ {
+		req := httptest.NewRequest(http.MethodGet, hotPath, nil)
+		req.RemoteAddr = abusiveAddr
+		rec := httptest.NewRecorder()
+		entry.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTooManyRequests {
+			close(releaseLeader)
+			wg.Wait()
+			t.Fatalf("abusive overflow req #%d status=%d, want 429", i, rec.Code)
+		}
+		if i >= 2 && rec.Header().Get("Retry-After") != "5" {
+			close(releaseLeader)
+			wg.Wait()
+			t.Fatalf("abusive overflow req #%d Retry-After=%q, want 5 after exhausting ClientBurst=2", i, rec.Header().Get("Retry-After"))
+		}
+	}
+
+	// Abusive IP immediately pivoting to a cold YouTube URL MUST be rejected 429
+	// because its per-IP budget was depleted during inflightPeekFull hammering.
+	pivotReq := httptest.NewRequest(http.MethodGet, "/api/parse?schema_version=1.0&url="+url.QueryEscape("https://www.youtube.com/watch?v=COLDPIVOT01"), nil)
+	pivotReq.RemoteAddr = abusiveAddr
+	pivotRec := httptest.NewRecorder()
+	entry.ServeHTTP(pivotRec, pivotReq)
+	if pivotRec.Code != http.StatusTooManyRequests {
+		close(releaseLeader)
+		wg.Wait()
+		t.Fatalf("abusive IP bypassed per-IP budget on cold pivot: status=%d, want 429", pivotRec.Code)
+	}
+
+	// Meanwhile, YouTubeSlowParse GlobalBurst had 1 token left and slot #2 is free:
+	// an innocent sibling IP MUST succeed immediately (zero global drain, zero slot theft).
+	if snap := adm.youtubeSlow.statsSnapshot(); snap.Active != 1 {
+		close(releaseLeader)
+		wg.Wait()
+		t.Fatalf("overflow hammering stole upstream slot: active=%d, want 1", snap.Active)
+	}
+	healthyReq := httptest.NewRequest(http.MethodGet, "/api/parse?schema_version=1.0&url="+url.QueryEscape("https://www.youtube.com/watch?v=HEALTHY0002"), nil)
+	healthyReq.RemoteAddr = "198.51.110.99:12345"
+	healthyRec := httptest.NewRecorder()
+	entry.ServeHTTP(healthyRec, healthyReq)
+	if healthyRec.Code != http.StatusOK {
+		close(releaseLeader)
+		wg.Wait()
+		t.Fatalf("healthy sibling starved by abusive overflow hammering: status=%d body=%s", healthyRec.Code, healthyRec.Body.String())
+	}
+
+	close(releaseLeader)
+	wg.Wait()
+}
+
+// TestSlowParseMultiPlatformFairnessRateQueueAndThreeWayContention verifies R20-04:
+//  1. Shared-rate fairness: one fast-returning slow platform cannot drain SlowParse
+//     GlobalRPS/GlobalBurst and starve a sibling platform.
+//  2. Per-platform queue cap: one slow flooding platform cannot fill 100% of
+//     SlowParse's queue and reject a sibling platform's concurrent burst.
+//  3. 3-way sustained contention: when X and Facebook hold all 4 active slots plus
+//     queued waiters, an arriving Instagram waiter wakes on the VERY FIRST freed
+//     slot via min-active wakeup instead of starving behind X/Facebook's queue.
+func TestSlowParseMultiPlatformFairnessRateQueueAndThreeWayContention(t *testing.T) {
+	t.Run("fast_returning_flood_cannot_drain_shared_global_rate", func(t *testing.T) {
+		now := time.Date(2026, 12, 6, 7, 20, 0, 0, time.UTC)
+		c := loadCacheTestCatalog(t)
+		h, err := New(c, map[string]Adapter{
+			"x": AdapterFunc(func(_ context.Context, src string, ts int64) (unified.Object, error) {
+				return makeSyntheticEnvelope("x", src, ts, now.Add(500*time.Second).Format(time.RFC3339)), nil
+			}),
+			"instagram": AdapterFunc(func(_ context.Context, src string, ts int64) (unified.Object, error) {
+				return makeSyntheticEnvelope("instagram", src, ts, now.Add(500*time.Second).Format(time.RFC3339)), nil
+			}),
+		}, func() time.Time { return now }, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := DefaultAdmissionConfig()
+		cfg.SlowParse.GlobalBurst = 10
+		cfg.SlowParse.GlobalRPS = 4
+		cfg.SlowParse.QueueSize = 0
+		cfg.SlowParse.QueueWait = 0
+		entry, err := WithAdmissionConfig(h, nil, "direct", "", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry.(*admission).now = func() time.Time { return now }
+
+		// First establish both platforms as active, then flood 20 X requests from distinct IPs.
+		igWarm := httptest.NewRequest(http.MethodGet, "/api/parse?schema_version=1.0&url="+url.QueryEscape("https://www.instagram.com/reel/FAIRRATE00/"), nil)
+		igWarm.RemoteAddr = "198.51.111.1:12345"
+		wWarm := httptest.NewRecorder()
+		entry.ServeHTTP(wWarm, igWarm)
+		if wWarm.Code != http.StatusOK {
+			t.Fatalf("initial instagram status=%d, want 200", wWarm.Code)
+		}
+		for i := 0; i < 20; i++ {
+			req := httptest.NewRequest(http.MethodGet, "/api/parse?schema_version=1.0&url="+url.QueryEscape(fmt.Sprintf("https://x.com/flood/status/700000000000000%02d", i)), nil)
+			req.RemoteAddr = fmt.Sprintf("198.51.112.%d:12345", i+1)
+			entry.ServeHTTP(httptest.NewRecorder(), req)
+		}
+
+		// Instagram MUST still get its fair share of burst tokens (at least 3 more immediate 200 OKs)!
+		for i := 1; i <= 3; i++ {
+			req := httptest.NewRequest(http.MethodGet, "/api/parse?schema_version=1.0&url="+url.QueryEscape(fmt.Sprintf("https://www.instagram.com/reel/FAIRRATE0%d/", i)), nil)
+			req.RemoteAddr = fmt.Sprintf("198.51.111.%d:12345", i+1)
+			rec := httptest.NewRecorder()
+			entry.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("instagram #%d starved by X rate flood: status=%d body=%s", i, rec.Code, rec.Body.String())
+			}
+		}
+	})
+
+	t.Run("queue_cap_and_three_way_min_active_wakeup", func(t *testing.T) {
+		now := time.Date(2026, 12, 6, 7, 25, 0, 0, time.UTC)
+		c := loadCacheTestCatalog(t)
+		xGate := make(chan struct{})
+		fbGate := make(chan struct{})
+		igStarted := make(chan struct{}, 2)
+		var xEntered, fbEntered atomic.Int32
+		h, err := New(c, map[string]Adapter{
+			"x": AdapterFunc(func(_ context.Context, src string, ts int64) (unified.Object, error) {
+				xEntered.Add(1)
+				<-xGate
+				return makeSyntheticEnvelope("x", src, ts, now.Add(500*time.Second).Format(time.RFC3339)), nil
+			}),
+			"facebook": AdapterFunc(func(_ context.Context, src string, ts int64) (unified.Object, error) {
+				fbEntered.Add(1)
+				<-fbGate
+				return makeSyntheticEnvelope("facebook", src, ts, now.Add(500*time.Second).Format(time.RFC3339)), nil
+			}),
+			"instagram": AdapterFunc(func(_ context.Context, src string, ts int64) (unified.Object, error) {
+				igStarted <- struct{}{}
+				return makeSyntheticEnvelope("instagram", src, ts, now.Add(500*time.Second).Format(time.RFC3339)), nil
+			}),
+		}, func() time.Time { return now }, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := DefaultAdmissionConfig()
+		cfg.SlowParse.GlobalConcurrency = 4
+		cfg.SlowParse.QueueSize = 12 // per-platform queue cap = 4 -> X(4) + FB(4) leaves 4 spots free!
+		cfg.SlowParse.QueueWait = 2 * time.Second
+		cfg.SlowParse.GlobalBurst = 64
+		cfg.SlowParse.GlobalRPS = 64
+		entry, err := WithAdmissionConfig(h, nil, "direct", "", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		adm := entry.(*admission)
+		adm.now = func() time.Time { return now }
+
+		var wg sync.WaitGroup
+		// 1. Occupy all 4 active SlowParse slots: 2 X + 2 Facebook.
+		for i := 0; i < 2; i++ {
+			wg.Add(2)
+			go func(idx int) {
+				defer wg.Done()
+				req := httptest.NewRequest(http.MethodGet, "/api/parse?schema_version=1.0&url="+url.QueryEscape(fmt.Sprintf("https://x.com/act/status/800000000000000%d", idx)), nil)
+				req.RemoteAddr = fmt.Sprintf("198.51.113.%d:12345", idx+1)
+				entry.ServeHTTP(httptest.NewRecorder(), req)
+			}(i)
+			go func(idx int) {
+				defer wg.Done()
+				req := httptest.NewRequest(http.MethodGet, "/api/parse?schema_version=1.0&url="+url.QueryEscape(fmt.Sprintf("https://www.facebook.com/watch/?v=80000000000000%d", idx)), nil)
+				req.RemoteAddr = fmt.Sprintf("198.51.114.%d:12345", idx+1)
+				entry.ServeHTTP(httptest.NewRecorder(), req)
+			}(i)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for (xEntered.Load() < 2 || fbEntered.Load() < 2) && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if xEntered.Load() != 2 || fbEntered.Load() != 2 {
+			close(xGate)
+			close(fbGate)
+			wg.Wait()
+			t.Fatalf("expected 2 X + 2 FB active, got x=%d fb=%d", xEntered.Load(), fbEntered.Load())
+		}
+
+		// 2. Flood 6 more X + 6 more Facebook requests: each platform MUST be capped at 4 queued waiters
+		//    (total 8 queued out of QueueSize=12), leaving 4 queue spots free for Instagram!
+		var xFlood429, fbFlood429 atomic.Int32
+		for i := 0; i < 6; i++ {
+			wg.Add(2)
+			go func(idx int) {
+				defer wg.Done()
+				req := httptest.NewRequest(http.MethodGet, "/api/parse?schema_version=1.0&url="+url.QueryEscape(fmt.Sprintf("https://x.com/q/status/810000000000000%d", idx)), nil)
+				req.RemoteAddr = fmt.Sprintf("198.51.115.%d:12345", idx+1)
+				rec := httptest.NewRecorder()
+				entry.ServeHTTP(rec, req)
+				if rec.Code == http.StatusTooManyRequests {
+					xFlood429.Add(1)
+				}
+			}(i)
+			go func(idx int) {
+				defer wg.Done()
+				req := httptest.NewRequest(http.MethodGet, "/api/parse?schema_version=1.0&url="+url.QueryEscape(fmt.Sprintf("https://www.facebook.com/watch/?v=81000000000000%d", idx)), nil)
+				req.RemoteAddr = fmt.Sprintf("198.51.116.%d:12345", idx+1)
+				rec := httptest.NewRecorder()
+				entry.ServeHTTP(rec, req)
+				if rec.Code == http.StatusTooManyRequests {
+					fbFlood429.Add(1)
+				}
+			}(i)
+		}
+		deadline = time.Now().Add(2 * time.Second)
+		for (adm.slow.statsSnapshot().Queued < 8 || xFlood429.Load() < 2 || fbFlood429.Load() < 2) && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if q := adm.slow.statsSnapshot().Queued; q != 8 {
+			close(xGate)
+			close(fbGate)
+			wg.Wait()
+			t.Fatalf("expected X(4)+FB(4)=8 queued waiters, got %d (x429=%d fb429=%d)", q, xFlood429.Load(), fbFlood429.Load())
+		}
+
+		// 3. Arriving Instagram waiter MUST enter the reserved queue headroom (not 429 queue full)
+		//    and wake on the VERY FIRST X slot release (before any of the 8 earlier X/FB waiters)!
+		igStatus := make(chan int, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/api/parse?schema_version=1.0&url="+url.QueryEscape("https://www.instagram.com/reel/FAIR3WAY01/"), nil)
+			req.RemoteAddr = "198.51.117.1:12345"
+			rec := httptest.NewRecorder()
+			entry.ServeHTTP(rec, req)
+			igStatus <- rec.Code
+		}()
+		deadline = time.Now().Add(2 * time.Second)
+		for adm.slow.statsSnapshot().Queued < 9 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if q := adm.slow.statsSnapshot().Queued; q != 9 {
+			close(xGate)
+			close(fbGate)
+			wg.Wait()
+			t.Fatalf("expected Instagram to enter queue (queued=9), got %d", q)
+		}
+
+		// Release exactly ONE X slot! Instagram (active=0) MUST wake ahead of X (active=1) & FB (active=2).
+		xGate <- struct{}{}
+		select {
+		case <-igStarted:
+		case <-time.After(1 * time.Second):
+			close(xGate)
+			close(fbGate)
+			wg.Wait()
+			t.Fatal("Instagram waiter starved instead of waking on the first freed SlowParse slot")
+		}
+		if st := <-igStatus; st != http.StatusOK {
+			close(xGate)
+			close(fbGate)
+			wg.Wait()
+			t.Fatalf("Instagram 3-way contention status=%d, want 200", st)
+		}
+
+		close(xGate)
+		close(fbGate)
+		wg.Wait()
+	})
+}

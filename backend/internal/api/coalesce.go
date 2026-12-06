@@ -158,6 +158,28 @@ func newPoolFairRate(poolCfg PoolConfig, cfg AdmissionConfig) *poolFairRate {
 	}
 }
 
+// newSlowPoolFairRate derives proportional per-platform fair rate budgets for
+// the shared social SlowParse pool (GlobalRPS / GlobalBurst) so one fast-returning
+// or flooding slow platform cannot drain the shared global rate bucket and starve
+// healthy sibling platforms, while solo platforms still idle-borrow smoothly.
+func newSlowPoolFairRate(poolCfg PoolConfig, cfg AdmissionConfig) *poolFairRate {
+	if cfg.DisableFastPerPlatformRate {
+		return nil
+	}
+	rate := poolCfg.GlobalRPS * DefaultFastPerPlatformRateFraction
+	burst := math.Max(1, poolCfg.GlobalBurst*DefaultFastPerPlatformRateFraction)
+	if rate <= 0 || burst < 1 {
+		return nil
+	}
+	return &poolFairRate{
+		perPlatformRate:   rate,
+		perPlatformBurst:  burst,
+		borrowQuietWindow: defaultBorrowQuietWindow,
+		buckets:           make(map[string]bucket),
+		lastSeen:          make(map[string]time.Time),
+	}
+}
+
 func (r *poolFairRate) recordSeenLocked(platform string, now time.Time) {
 	if r == nil || platform == "" {
 		return

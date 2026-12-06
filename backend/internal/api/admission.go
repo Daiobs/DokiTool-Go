@@ -206,7 +206,11 @@ func WithAdmissionWithRegistry(next, pullControl http.Handler, mode, edgeKey str
 	fastBudget.registerPeer(resolvePool)
 
 	slowPool := newConfiguredPool(config.SlowParse, config.MaxClients)
+	slowPool.fairRate = newSlowPoolFairRate(config.SlowParse, config)
 	slowPool.queueOnPlatformLimit = true
+	slowPool.platformActive = make(map[string]int)
+	slowPool.platformQueued = make(map[string]int)
+	slowPool.perPlatformQueueLimit = slowPerPlatformQueueLimit(config.SlowParse.QueueSize)
 	slowPool.updatePerPlatformLimit(slowPerPlatformLimit(config.SlowParse.GlobalConcurrency))
 
 	// Pure-CPU POST /api/tiktok/finalize gets its own concurrency/global bucket
@@ -286,6 +290,20 @@ type admission struct {
 func slowPerPlatformLimit(globalConcurrency int) int {
 	if globalConcurrency >= 3 {
 		return globalConcurrency - 1
+	}
+	return 0
+}
+
+// slowPerPlatformQueueLimit caps how many SlowParse queue spots any single
+// social slow platform may hold at once (10 of 32 at default QueueSize=32),
+// guaranteeing sibling platforms retain queue headroom even when 1-2 platforms
+// flood simultaneously.
+func slowPerPlatformQueueLimit(queueSize int) int {
+	if queueSize >= 6 {
+		return queueSize / 3
+	}
+	if queueSize >= 2 {
+		return queueSize / 2
 	}
 	return 0
 }
@@ -618,9 +636,15 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if r.Context().Err() != nil {
 				return
 			}
+			// Deduct only the caller's per-IP rate token against targetPool so an
+			// abusive IP hammering a full hot URL cannot bypass per-IP rate budgets,
+			// while consuming zero global tokens, zero upstream slots, and zero
+			// singleflight waiter slots.
+			targetPool, _ := a.selectUncachedParsePool(path, r.URL.RawQuery)
+			retry := max(1, targetPool.chargeClient(client, a.now()))
 			plat := admissionStatsPlatform(probe.platform, probe.platform == PlatformGeneric)
 			a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
-			rejectAdmission(w, r, kind, http.StatusTooManyRequests, 1)
+			rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 			return
 		}
 		if inflightState == inflightPeekJoinable {
@@ -668,13 +692,13 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			a.coalesce.refundGlobal(a.now())
-			targetPool.refundClient(client, a.now())
 			if joinRes == coalesceJoinOverflow {
 				plat := admissionStatsPlatform(probe.platform, probe.platform == PlatformGeneric)
 				a.stats.recordParseWithMeta(plat, "RATE_LIMITED", ChannelAnonymous, parseRequestMetaForRequest(r, plat), time.Since(wallStart))
 				rejectAdmission(w, r, kind, http.StatusTooManyRequests, 1)
 				return
 			}
+			targetPool.refundClient(client, a.now())
 		}
 	}
 
@@ -1165,8 +1189,10 @@ type pool struct {
 	queueWait                                        time.Duration
 	queueSize                                        int
 	perPlatformLimit                                 int
+	perPlatformQueueLimit                            int
 	queueOnPlatformLimit                             bool
 	platformActive                                   map[string]int
+	platformQueued                                   map[string]int
 	platformBudget                                   *fastPlatformBudget
 	fairRate                                         *poolFairRate
 	global                                           bucket
@@ -1293,6 +1319,9 @@ func (p *pool) updateLimits(globalSlots, queueSize int, queueWait time.Duration)
 	}
 	if queueSize >= 0 {
 		p.queueSize = queueSize
+		if p.queueOnPlatformLimit {
+			p.perPlatformQueueLimit = slowPerPlatformQueueLimit(queueSize)
+		}
 	}
 	if queueWait >= 0 {
 		p.queueWait = queueWait
@@ -1366,7 +1395,53 @@ func (p *pool) hasEligibleWaiterLocked(platform string) bool {
 	return false
 }
 
+func (p *pool) decPlatformQueuedLocked(platform string) {
+	if platform == "" || p.platformQueued == nil {
+		return
+	}
+	if cur := p.platformQueued[platform]; cur > 1 {
+		p.platformQueued[platform] = cur - 1
+	} else {
+		delete(p.platformQueued, platform)
+	}
+}
+
 func (p *pool) wakeEligibleWaitersLocked() {
+	if p.queueOnPlatformLimit && p.platformActive != nil {
+		// Max-min concurrency-fair wakeup: among eligible queued waiters, wake
+		// the earliest waiter whose platform currently holds the fewest active
+		// slots (FIFO tie-break). Prevents 2+ flooding platforms from starving
+		// a healthy sibling sitting behind them in the queue.
+		for p.active < p.globalSlots && p.waiters.Len() > 0 {
+			var bestElem *list.Element
+			var bestWaiter *poolWaiter
+			bestActive := math.MaxInt
+			for e := p.waiters.Front(); e != nil; e = e.Next() {
+				w := e.Value.(*poolWaiter)
+				if p.platformAtConcurrencyLimitLocked(w.platform) {
+					continue
+				}
+				act := p.platformActive[w.platform]
+				if bestElem == nil || act < bestActive {
+					bestElem = e
+					bestWaiter = w
+					bestActive = act
+					if act == 0 {
+						break
+					}
+				}
+			}
+			if bestElem == nil || !p.tryAcquirePlatformLocked(bestWaiter.platform) {
+				break
+			}
+			p.waiters.Remove(bestElem)
+			bestWaiter.elem = nil
+			p.decPlatformQueuedLocked(bestWaiter.platform)
+			p.active++
+			bestWaiter.granted <- struct{}{}
+		}
+		return
+	}
 	for e := p.waiters.Front(); e != nil && p.active < p.globalSlots; {
 		next := e.Next()
 		w := e.Value.(*poolWaiter)
@@ -1376,6 +1451,7 @@ func (p *pool) wakeEligibleWaitersLocked() {
 		}
 		p.waiters.Remove(e)
 		w.elem = nil
+		p.decPlatformQueuedLocked(w.platform)
 		p.active++
 		w.granted <- struct{}{}
 		e = next
@@ -1444,7 +1520,8 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 	}
 
 	immediate := !atPlatformLimit && p.active < p.globalSlots && !p.hasEligibleWaiterLocked(plat)
-	canQueue := p.queueWait > 0 && p.queueSize > 0 && p.waiters.Len() < p.queueSize
+	atPlatformQueueLimit := plat != "" && p.perPlatformQueueLimit > 0 && p.platformQueued != nil && p.platformQueued[plat] >= p.perPlatformQueueLimit
+	canQueue := p.queueWait > 0 && p.queueSize > 0 && p.waiters.Len() < p.queueSize && !atPlatformQueueLimit
 	if !immediate && !canQueue {
 		if c != nil && c.idleElem != nil {
 			p.idle.MoveToBack(c.idleElem)
@@ -1511,6 +1588,9 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 
 	w := &poolWaiter{platform: plat, granted: make(chan struct{}, 1)}
 	w.elem = p.waiters.PushBack(w)
+	if plat != "" && p.platformQueued != nil {
+		p.platformQueued[plat]++
+	}
 	waitDur := p.queueWait
 	p.mu.Unlock()
 
@@ -1535,6 +1615,7 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 		if w.elem != nil {
 			p.waiters.Remove(w.elem)
 			w.elem = nil
+			p.decPlatformQueuedLocked(plat)
 			c.active--
 			if c.active == 0 && p.clients[c.ip] == c {
 				c.idleElem = p.idle.PushBack(c)
@@ -1555,6 +1636,7 @@ func (p *pool) acquireContextForPlatform(ctx context.Context, ip netip.Addr, now
 		if w.elem != nil {
 			p.waiters.Remove(w.elem)
 			w.elem = nil
+			p.decPlatformQueuedLocked(plat)
 			c.active--
 			if c.active == 0 && p.clients[c.ip] == c {
 				c.idleElem = p.idle.PushBack(c)
