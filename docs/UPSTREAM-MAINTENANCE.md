@@ -44,4 +44,8 @@ python3 -B scripts/bump-runtime-pins.py \
   --fetch-official
 ```
 
-该脚本不会自动提交、推送、发起 PR 或触发部署；生成变更后须由维护者人工审查（含按需核对 `ejs_sandbox.go` 中的 `PinnedEJSVersion` 与 solver 资产摘要），经 PR 通过完整 CI 门禁（`.github/workflows/ci.yml` 与 `scripts/check-ssot-consistency.py` 强制执行的 `python3 -B scripts/check-upstream-updates.py --check-local-pins`）合入 `main`，最终通过经 OpenSSH Ed25519 / SLSA v1 签名的正式 Release 受控部署（详见 [DEPLOYMENT.md](DEPLOYMENT.md)）。更多离线参数、PR 门禁与每日巡检职责切分见 [上游运行时版本每日检查](UPSTREAM-WATCH.md)。
+该脚本不会自动提交、推送、发起 PR 或触发部署；生成变更后须由维护者人工审查（含按需核对 `ejs_sandbox.go` 中的 `PinnedEJSVersion` 与 solver 资产摘要），经 PR 通过完整 CI 门禁（`.github/workflows/ci.yml` 与 `scripts/check-ssot-consistency.py` 强制执行的 `python3 -B scripts/check-upstream-updates.py --check-local-pins`）合入 `main`，最终通过经 OpenSSH Ed25519 / SLSA v1 签名的正式 Release 受控部署（详见 [DEPLOYMENT.md](DEPLOYMENT.md)）。
+
+> **宿主机协同升级与离线回滚护栏**：当发布包含 `runtime_pins=true` 变更时，宿主机侧**严禁原地覆盖**旧版 `yt-dlp` / `Deno` / `yt-dlp/ejs` 资产。应按版本独立目录保留上一版与新版运行时，切换前通过 `<new_binary> runtime-pins --verify-env` 离线确认所有资产哈希与新版二进制编译锁完全匹配，并在 `/etc/dokitool/release.conf` 开启 `EXPECTED_PLATFORMS=16` 与 `EXPECT_YOUTUBE_HELPER=1`；如需回滚旧版，先原子切回旧版运行时软链再执行 `ops/release/rollback.sh`（完整步骤见 [DEPLOYMENT.md](DEPLOYMENT.md) §4）。
+
+更多离线参数、PR 门禁与每日巡检职责切分见 [上游运行时版本每日检查](UPSTREAM-WATCH.md)。
