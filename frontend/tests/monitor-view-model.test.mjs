@@ -93,7 +93,7 @@ function makeBaseSnapshot(overrides = {}) {
         latency_ms: { p50_ms: 100, p95_ms: 400, max_ms: 1200 },
         by_platform: {
           bilibili: { total: 60, ok: 56, failed: 4, p95_ms: 320, by_code: { UPSTREAM_TIMEOUT: 4 } },
-          douyin: { total: 40, ok: 34, failed: 6, p95_ms: 410, by_code: { RATE_LIMITED: 6 } },
+          douyin: { total: 40, ok: 34, failed: 6, p95_ms: 410, by_code: { RATE_LIMITED: 6 }, admission_rate_limited: 6 },
         },
       },
       {
@@ -106,7 +106,7 @@ function makeBaseSnapshot(overrides = {}) {
         latency_ms: { p50_ms: 95, p95_ms: 360, max_ms: 980 },
         by_platform: {
           bilibili: { total: 90, ok: 87, failed: 3, p95_ms: 280, by_code: { UPSTREAM_TIMEOUT: 3 } },
-          douyin: { total: 60, ok: 54, failed: 6, p95_ms: 350, by_code: { RATE_LIMITED: 5, UPSTREAM_BLOCKED: 1 } },
+          douyin: { total: 60, ok: 54, failed: 6, p95_ms: 350, by_code: { RATE_LIMITED: 5, UPSTREAM_BLOCKED: 1 }, admission_rate_limited: 5 },
         },
       },
     ],
@@ -432,7 +432,7 @@ test("trend chart normalization, KPI derivations, runtime switches & platform so
         latency_ms: { p50_ms: 88, p95_ms: 310, max_ms: 900 },
         by_platform: {
           bilibili: { total: 60, ok: 58, failed: 2, p95_ms: 210, by_code: { UPSTREAM_TIMEOUT: 2 } },
-          douyin: { total: 40, ok: 34, failed: 6, p95_ms: 410, by_code: { RATE_LIMITED: 6 } },
+          douyin: { total: 40, ok: 34, failed: 6, p95_ms: 410, by_code: { RATE_LIMITED: 6 }, admission_rate_limited: 6 },
         },
       },
     ],

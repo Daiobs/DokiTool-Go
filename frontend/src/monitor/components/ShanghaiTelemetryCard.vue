@@ -83,7 +83,11 @@ function barToneClass(ratioPct: number | null): string {
                 ? 'mon-sh-version-chip--ok'
                 : 'mon-sh-version-chip--info'
           "
-          :title="`构建版本 ${ver.version} · ${ver.connectedNodes} 节点 · 空闲 ${ver.waitingWorkers} · 在途 ${ver.pendingTasks}`"
+          :title="
+            ver.alignment === 'independent'
+              ? `构建版本 ${ver.version}（所有上海节点一致，与东京独立发版不同步，属正常状态不告警） · ${ver.connectedNodes} 节点 · 空闲 ${ver.waitingWorkers} · 在途 ${ver.pendingTasks}`
+              : `构建版本 ${ver.version} · ${ver.connectedNodes} 节点 · 空闲 ${ver.waitingWorkers} · 在途 ${ver.pendingTasks}`
+          "
           :data-shanghai-version="ver.version"
           :data-version-alignment="ver.alignment"
         >
@@ -94,8 +98,8 @@ function barToneClass(ratioPct: number | null): string {
           <span class="mon-text-muted">空闲 {{ ver.waitingWorkers }} / 在途 {{ ver.pendingTasks }}</span>
           <span v-if="ver.alignment === 'split'" class="mon-sh-version-chip__tag">多版本分裂</span>
           <span v-else-if="ver.alignment === 'unknown'" class="mon-sh-version-chip__tag">未知版本</span>
-          <span v-else-if="ver.alignment === 'match'" class="mon-sh-version-chip__tag">已对齐</span>
-          <span v-else class="mon-sh-version-chip__tag">独立版本</span>
+          <span v-else-if="ver.alignment === 'match'" class="mon-sh-version-chip__tag">与东京对齐</span>
+          <span v-else class="mon-sh-version-chip__tag">与东京独立</span>
         </span>
       </div>
     </div>

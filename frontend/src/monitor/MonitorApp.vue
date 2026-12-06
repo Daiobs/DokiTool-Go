@@ -1093,7 +1093,7 @@ onUnmounted(() => {
             <div class="mon-card__title-group">
               <h2 class="mon-card__title">流量分层、失败归因与准入限流诊断（零 PII）</h2>
               <span class="mon-card__subtitle">
-                分离真实外部交互（organic）与自动化巡检/冒烟（patrol/smoke），区分准入限流、上游 429、熔断保护与真实上游故障
+                基于未认证 User-Agent 启发式分层（仅供观测参考，不作为 SLA/告警可信凭据），区分准入限流、上游 429、熔断保护与真实上游故障
               </span>
             </div>
             <div
@@ -1101,7 +1101,12 @@ onUnmounted(() => {
               class="sp-badge sp-badge--muted"
               data-testid="today-organic-vs-synthetic"
             >
-              今日自然流量 {{ todaySummary.organicTotal }}（成功 {{ todaySummary.organicOk }}）· 探针 {{ todaySummary.syntheticProbeTotal }}
+              <template v-if="todaySummary.syntheticBreakdownComplete && todaySummary.organicOk !== null">
+                去 UA 探针估算 {{ todaySummary.organicTotal }}（成功 {{ todaySummary.organicOk }}，{{ formatRateValue(todaySummary.organicHeuristicRate) }}）· 探针 UA {{ todaySummary.syntheticProbeTotal }}
+              </template>
+              <template v-else>
+                探针 UA {{ todaySummary.syntheticProbeTotal }}（历史快照缺成败拆分，自然成功率未知）
+              </template>
             </div>
           </div>
 
@@ -2036,10 +2041,10 @@ onUnmounted(() => {
                         {{ formatRateValue(row.effectiveSuccessRate) }}
                       </span>
                       <span
-                        v-if="row.excludedCount + row.syntheticTotal > 0"
+                        v-if="row.excludedCount > 0"
                         class="mon-effective-sub"
                       >
-                        (-{{ row.excludedCount + row.syntheticTotal }})
+                        (-{{ row.excludedCount }})
                       </span>
                     </div>
                   </td>

@@ -15,6 +15,7 @@ import (
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/catalog"
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/platform/ytgeneric"
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/shresolver"
+	apitelemetry "github.com/Brilliant666/DokiTool-Go/backend/internal/telemetry"
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/unified"
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/ytengine"
 )
@@ -393,5 +394,93 @@ func TestPerPlatformSyntheticLedgerIntegrityAndVimeoKey(t *testing.T) {
 	reloadedDouyin := reloadedToday.ByPlatform["douyin"]
 	if reloadedDouyin.Total != 2 || reloadedDouyin.SyntheticTotal != 1 || reloadedDouyin.SyntheticOK != 1 || reloadedDouyin.SyntheticByCode["OK"] != 1 {
 		t.Fatalf("reloaded douyin synthetic stats mismatch: %+v", reloadedDouyin)
+	}
+	if reloadedVimeo.EgressRestricted != 1 {
+		t.Fatalf("reloaded vimeo egress_restricted = %d, want 1", reloadedVimeo.EgressRestricted)
+	}
+}
+
+type dynamicTikTokRiskStub struct {
+	proxy bool
+}
+
+func (d *dynamicTikTokRiskStub) TikTokRiskStatsSnapshot() apitelemetry.TikTokRiskStats {
+	return apitelemetry.TikTokRiskStats{
+		ProxyConfigured: d.proxy,
+		TransportMode:   "chrome150",
+	}
+}
+
+func TestRateLimitAndPointInTimeTikTokEgressAttributionPersistence(t *testing.T) {
+	now := time.Date(2026, 12, 6, 6, 0, 0, 0, time.UTC)
+	st := NewStats(func() time.Time { return now })
+	tkRisk := &dynamicTikTokRiskStub{proxy: false}
+	st.SetTikTokRiskSource(tkRisk)
+
+	// J-R1: Mix 5 OK + 3 upstream 429 + 2 local admission 429 on instagram (both daily & since_start)
+	for i := 0; i < 5; i++ {
+		st.recordParseWithMeta("instagram", "OK", ChannelAnonymous, parseRequestMeta{trafficSource: TrafficSourceOrganic}, 30*time.Millisecond)
+	}
+	for i := 0; i < 3; i++ {
+		st.recordParseWithMeta("instagram", "RATE_LIMITED", ChannelAnonymous, parseRequestMeta{trafficSource: TrafficSourceOrganic}, 80*time.Millisecond)
+	}
+	for i := 0; i < 2; i++ {
+		st.recordParseWithMeta("instagram", "RATE_LIMITED", ChannelAnonymous, parseRequestMeta{
+			trafficSource: TrafficSourceOrganic,
+			failureAttr:   failureAttrAdmission429,
+		}, 2*time.Millisecond)
+	}
+
+	// J-R4: Same day TikTok UPSTREAM_BLOCKED before and after enabling proxy
+	for i := 0; i < 3; i++ {
+		st.recordParseWithMeta("tiktok", "UPSTREAM_BLOCKED", ChannelAnonymous, parseRequestMeta{trafficSource: TrafficSourceOrganic}, 50*time.Millisecond)
+	}
+	tkRisk.proxy = true
+	for i := 0; i < 2; i++ {
+		st.recordParseWithMeta("tiktok", "UPSTREAM_BLOCKED", ChannelAnonymous, parseRequestMeta{trafficSource: TrafficSourceOrganic}, 60*time.Millisecond)
+	}
+
+	snap := st.Snapshot()
+	if snap.Requests.FailureAttribution.Admission429 != 2 || snap.Requests.FailureAttribution.Upstream429 != 3 {
+		t.Fatalf("unexpected failure_attribution: %+v", snap.Requests.FailureAttribution)
+	}
+	foundIGAdm := uint64(0)
+	for _, cell := range snap.Requests.Admission429ByPlatform {
+		if cell.Platform == "instagram" && cell.Channel == ChannelAnonymous {
+			foundIGAdm = cell.Count
+		}
+	}
+	if foundIGAdm != 2 {
+		t.Fatalf("expected admission_429_by_platform[instagram,anonymous]=2, got %+v", snap.Requests.Admission429ByPlatform)
+	}
+
+	today := snap.Daily[len(snap.Daily)-1]
+	ig := today.ByPlatform["instagram"]
+	if ig.ByCode["RATE_LIMITED"] != 5 || ig.AdmissionRateLimited != 2 || ig.UpstreamRateLimited != 3 {
+		t.Fatalf("unexpected instagram 429 attribution: %+v", ig)
+	}
+	tk := today.ByPlatform["tiktok"]
+	if tk.ByCode["UPSTREAM_BLOCKED"] != 5 || tk.EgressRestricted != 3 || tk.EgressProxiedBlocked != 2 {
+		t.Fatalf("unexpected tiktok point-in-time egress attribution: %+v", tk)
+	}
+
+	// Persistence round-trip preserves exact attribution even if proxy switch later flips back to false
+	snapPath := filepath.Join(t.TempDir(), "stats-jr1-jr4.json")
+	if err := st.SaveSnapshot(snapPath); err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+	reloaded := NewStats(func() time.Time { return now })
+	reloaded.SetTikTokRiskSource(&dynamicTikTokRiskStub{proxy: false})
+	if err := reloaded.LoadSnapshot(snapPath, nil); err != nil {
+		t.Fatalf("LoadSnapshot: %v", err)
+	}
+	reToday := reloaded.Snapshot().Daily[len(snap.Daily)-1]
+	reIG := reToday.ByPlatform["instagram"]
+	if reIG.AdmissionRateLimited != 2 || reIG.UpstreamRateLimited != 3 {
+		t.Fatalf("reloaded instagram 429 attribution mismatch: %+v", reIG)
+	}
+	reTK := reToday.ByPlatform["tiktok"]
+	if reTK.EgressRestricted != 3 || reTK.EgressProxiedBlocked != 2 {
+		t.Fatalf("reloaded tiktok point-in-time egress attribution mismatch: %+v", reTK)
 	}
 }

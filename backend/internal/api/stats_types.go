@@ -15,6 +15,13 @@ type PlatformOutcomeCount struct {
 	Count    uint64 `json:"count"`
 }
 
+// PlatformChannelCount reports one non-zero cell in a bounded platform × channel counter.
+type PlatformChannelCount struct {
+	Platform string `json:"platform"`
+	Channel  string `json:"channel"`
+	Count    uint64 `json:"count"`
+}
+
 // RequestChannelBreakdown separates total parse/resolve request counts by channel.
 type RequestChannelBreakdown struct {
 	Anonymous uint64 `json:"anonymous"`
@@ -90,6 +97,7 @@ type RequestStatsSnapshot struct {
 	FailureAttribution     RequestFailureAttribution            `json:"failure_attribution"`
 	EndpointSignals        RequestEndpointSignals               `json:"endpoint_signals"`
 	ByPlatformCodeChannel  []PlatformOutcomeCount               `json:"by_platform_code_channel"`
+	Admission429ByPlatform []PlatformChannelCount               `json:"admission_429_by_platform,omitempty"`
 }
 
 // CacheChannelCounts reports parseCache and singleflight outcomes for one channel (or total).
@@ -182,25 +190,30 @@ type DailyLatencySummary struct {
 }
 
 // DailyPlatformStats reports per-platform daily aggregate counts, outcome code breakdown,
-// cache hit count, optional synthetic probe (patrol/smoke) sub-counts (strictly subset of
-// the full raw ledger), and both overall and cold-only OK latency summaries.
+// cache hit count, optional synthetic probe (unauthenticated UA heuristic) sub-counts,
+// point-in-time rate-limit and egress attribution counters (strictly subsets of by_code),
+// and both overall and cold-only OK latency summaries.
 type DailyPlatformStats struct {
-	Total           uint64            `json:"total"`
-	OK              uint64            `json:"ok"`
-	Failed          uint64            `json:"failed"`
-	CacheHits       uint64            `json:"cache_hits"`
-	ByCode          map[string]uint64 `json:"by_code"`
-	SyntheticTotal  uint64            `json:"synthetic_total,omitempty"`
-	SyntheticOK     uint64            `json:"synthetic_ok,omitempty"`
-	SyntheticFailed uint64            `json:"synthetic_failed,omitempty"`
-	SyntheticByCode map[string]uint64 `json:"synthetic_by_code,omitempty"`
-	P50MS           uint64            `json:"p50_ms"`
-	P95MS           uint64            `json:"p95_ms"`
-	MaxMS           uint64            `json:"max_ms"`
-	ColdOK          uint64            `json:"cold_ok"`
-	ColdP50MS       uint64            `json:"cold_p50_ms"`
-	ColdP95MS       uint64            `json:"cold_p95_ms"`
-	ColdMaxMS       uint64            `json:"cold_max_ms"`
+	Total                uint64            `json:"total"`
+	OK                   uint64            `json:"ok"`
+	Failed               uint64            `json:"failed"`
+	CacheHits            uint64            `json:"cache_hits"`
+	ByCode               map[string]uint64 `json:"by_code"`
+	AdmissionRateLimited uint64            `json:"admission_rate_limited,omitempty"`
+	UpstreamRateLimited  uint64            `json:"upstream_rate_limited,omitempty"`
+	EgressRestricted     uint64            `json:"egress_restricted,omitempty"`
+	EgressProxiedBlocked uint64            `json:"egress_proxied_blocked,omitempty"`
+	SyntheticTotal       uint64            `json:"synthetic_total,omitempty"`
+	SyntheticOK          uint64            `json:"synthetic_ok,omitempty"`
+	SyntheticFailed      uint64            `json:"synthetic_failed,omitempty"`
+	SyntheticByCode      map[string]uint64 `json:"synthetic_by_code,omitempty"`
+	P50MS                uint64            `json:"p50_ms"`
+	P95MS                uint64            `json:"p95_ms"`
+	MaxMS                uint64            `json:"max_ms"`
+	ColdOK               uint64            `json:"cold_ok"`
+	ColdP50MS            uint64            `json:"cold_p50_ms"`
+	ColdP95MS            uint64            `json:"cold_p95_ms"`
+	ColdMaxMS            uint64            `json:"cold_max_ms"`
 }
 
 // DailyStatsBucket reports one Asia/Shanghai (UTC+8) natural day aggregate bucket.

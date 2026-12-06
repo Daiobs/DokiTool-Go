@@ -75,6 +75,7 @@ export interface ShanghaiNodeHealthSummary {
   breakdown: ShanghaiPlatformBreakdown;
   workerVersions: ShanghaiWorkerVersionRow[];
   hasVersionDrift: boolean;
+  hasPrimaryVersionDelta: boolean;
   versionDriftKind: ShanghaiVersionDriftKind;
   hasVersionMismatch: boolean;
   summaryText: string;
@@ -257,11 +258,17 @@ function buildShanghaiWorkerVersionRows(
 ): {
   rows: ShanghaiWorkerVersionRow[];
   hasVersionDrift: boolean;
+  hasPrimaryVersionDelta: boolean;
   versionDriftKind: ShanghaiVersionDriftKind;
 } {
   const list = Array.isArray(shanghai?.worker_versions) ? shanghai.worker_versions : [];
   if (list.length === 0) {
-    return { rows: [], hasVersionDrift: false, versionDriftKind: "none" };
+    return {
+      rows: [],
+      hasVersionDrift: false,
+      hasPrimaryVersionDelta: false,
+      versionDriftKind: "none",
+    };
   }
   const primary = typeof primaryVersionRaw === "string" ? primaryVersionRaw.trim() : "";
   const primaryKnown =
@@ -303,9 +310,14 @@ function buildShanghaiWorkerVersionRows(
     : hasUnknown
       ? "unknown"
       : "none";
+  const hasPrimaryVersionDelta =
+    versionDriftKind === "none" &&
+    primaryKnown &&
+    rows.some((r) => r.alignment === "independent");
   return {
     rows,
     hasVersionDrift: versionDriftKind !== "none",
+    hasPrimaryVersionDelta,
     versionDriftKind,
   };
 }
@@ -334,6 +346,7 @@ export function summarizeShanghaiNodeHealth(stats: StatsSnapshot | null): Shangh
   const {
     rows: workerVersions,
     hasVersionDrift,
+    hasPrimaryVersionDelta,
     versionDriftKind,
   } = buildShanghaiWorkerVersionRows(sh, stats?.runtime?.version);
 
@@ -374,7 +387,7 @@ export function summarizeShanghaiNodeHealth(stats: StatsSnapshot | null): Shangh
     mode, modeLabel, status, waitingWorkers, connectedNodes, queuedTasks, pendingTasks,
     queueTimeouts, hasHistoricalQueueTimeouts, totalHits, totalFallbacks,
     hitRateText, fallbackRatePct, breakdown, workerVersions,
-    hasVersionDrift, versionDriftKind, hasVersionMismatch: hasVersionDrift,
+    hasVersionDrift, hasPrimaryVersionDelta, versionDriftKind, hasVersionMismatch: hasVersionDrift,
     summaryText,
   };
 }
@@ -384,10 +397,10 @@ export function formatExclusionBreakdownParts(
 ): string[] {
   if (!breakdown) return [];
   const parts: string[] = [];
-  if (breakdown.syntheticProbe > 0) parts.push(`探针 ${breakdown.syntheticProbe}`);
   if (breakdown.egressRestricted > 0) parts.push(`出口受限 ${breakdown.egressRestricted}`);
   if (breakdown.contentUnavailable > 0) parts.push(`作品不可用 ${breakdown.contentUnavailable}`);
-  if (breakdown.nonUpstream > 0) parts.push(`限流/无效 ${breakdown.nonUpstream}`);
+  if (breakdown.admissionRateLimited > 0) parts.push(`准入 429 ${breakdown.admissionRateLimited}`);
+  if (breakdown.client4xx > 0) parts.push(`调用方 4xx ${breakdown.client4xx}`);
   return parts;
 }
 
@@ -395,20 +408,38 @@ export function formatExclusionBreakdownTooltip(
   breakdown: EffectiveExclusionBreakdown | null | undefined,
 ): string {
   if (!breakdown) return "无剔除项";
-  const parts: string[] = [];
-  if (breakdown.syntheticProbe > 0) {
-    parts.push(`巡检/冒烟探针 ${breakdown.syntheticProbe} 次（已从用户态 SLA 隔离，全量账本仍完整保留）`);
-  }
+  const excluded: string[] = [];
   if (breakdown.egressRestricted > 0) {
-    parts.push(`已知出口受限 UPSTREAM_BLOCKED ${breakdown.egressRestricted} 次（未配代理的 TikTok / Vimeo）`);
+    excluded.push(`发生时已知出口受限 UPSTREAM_BLOCKED ${breakdown.egressRestricted} 次（无代理 TikTok / Vimeo）`);
   }
   if (breakdown.contentUnavailable > 0) {
-    parts.push(`作品不可用 CONTENT_UNAVAILABLE ${breakdown.contentUnavailable} 次`);
+    excluded.push(`作品不可用 CONTENT_UNAVAILABLE ${breakdown.contentUnavailable} 次`);
   }
-  if (breakdown.nonUpstream > 0) {
-    parts.push(`限流/无效输入/鉴权 4xx ${breakdown.nonUpstream} 次`);
+  if (breakdown.admissionRateLimited > 0) {
+    excluded.push(`本地准入限流 429 ${breakdown.admissionRateLimited} 次`);
   }
-  return parts.length > 0 ? `SLA 剔除明细：${parts.join("；")}` : "无剔除项";
+  if (breakdown.client4xx > 0) {
+    excluded.push(`调用方无效输入/鉴权 4xx ${breakdown.client4xx} 次`);
+  }
+
+  const notes: string[] = [];
+  if (breakdown.upstreamRateLimited > 0) {
+    notes.push(`上游 429 ${breakdown.upstreamRateLimited} 次保留为真实失败`);
+  }
+  if (breakdown.unattributedRateLimited > 0) {
+    notes.push(`历史未区分来源 429 ${breakdown.unattributedRateLimited} 次保守未剔除`);
+  }
+  if (breakdown.unattributedTikTokBlocked > 0) {
+    notes.push(`历史未记录发生时代理状态的 TikTok 拦截 ${breakdown.unattributedTikTokBlocked} 次保守未回溯剔除`);
+  }
+  if (breakdown.syntheticProbe > 0) {
+    notes.push(`未认证探针 UA ${breakdown.syntheticProbe} 次仅作分层参考，已计入权威主 SLA 与全量账本`);
+  }
+
+  const sections: string[] = [];
+  if (excluded.length > 0) sections.push(`SLA 已剔除：${excluded.join("；")}`);
+  if (notes.length > 0) sections.push(`口径说明：${notes.join("；")}`);
+  return sections.length > 0 ? sections.join(" | ") : "无剔除项";
 }
 
 export function buildMonitorKpiViewModel(
@@ -951,11 +982,16 @@ export function evaluateMonitorHealthAndAlerts(
     const versionsSummary = shanghai.workerVersions
       .map((v) => `${v.displayVersion} (${v.connectedNodes} 节点)`)
       .join("、");
+    const unknownNodes = shanghai.workerVersions
+      .filter((v) => v.alignment === "unknown")
+      .reduce((acc, v) => acc + v.connectedNodes, 0);
+    const unknownSuffix =
+      unknownNodes > 0 ? `（其中 ${unknownNodes} 个节点未上报版本 unknown）` : "";
     push(
       "SHANGHAI_VERSION_SPLIT",
       "warn",
       "上海出口多节点版本分裂",
-      `当前在线上海节点并存多个构建版本：${versionsSummary}`,
+      `当前在线上海节点并存多个构建版本：${versionsSummary}${unknownSuffix}`,
       "将所有上海节点 shanghai-resolver 同步升级至同一正式发行版本，避免多节点行为不一致。",
     );
   } else if (shanghai.mode === "pull" && shanghai.versionDriftKind === "unknown") {
@@ -1274,6 +1310,7 @@ export interface ShanghaiTelemetryViewModel {
   dnsNonPublicRejected: number;
   workerVersions: ShanghaiWorkerVersionRow[];
   hasVersionDrift: boolean;
+  hasPrimaryVersionDelta: boolean;
   versionDriftKind: ShanghaiVersionDriftKind;
   hasVersionMismatch: boolean;
 }
@@ -1364,6 +1401,7 @@ export function buildShanghaiTelemetryViewModel(
   const {
     rows: workerVersions,
     hasVersionDrift,
+    hasPrimaryVersionDelta,
     versionDriftKind,
   } = buildShanghaiWorkerVersionRows(shanghai, primaryVersion);
 
@@ -1400,6 +1438,7 @@ export function buildShanghaiTelemetryViewModel(
     dnsNonPublicRejected: safeNonNegInt(bucket?.dns_non_public_rejected),
     workerVersions,
     hasVersionDrift,
+    hasPrimaryVersionDelta,
     versionDriftKind,
     hasVersionMismatch: hasVersionDrift,
   };

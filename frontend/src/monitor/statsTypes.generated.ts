@@ -58,6 +58,12 @@ export interface PlatformOutcomeCount {
   count: number;
 }
 
+export interface PlatformChannelCount {
+  platform: string;
+  channel: string;
+  count: number;
+}
+
 export interface RequestStatsSnapshot {
   total: number;
   by_channel: RequestChannelBreakdown;
@@ -67,6 +73,7 @@ export interface RequestStatsSnapshot {
   failure_attribution?: RequestFailureAttribution;
   endpoint_signals?: RequestEndpointSignals;
   by_platform_code_channel: PlatformOutcomeCount[];
+  admission_429_by_platform?: PlatformChannelCount[];
 }
 
 export interface CacheChannelCounts {
@@ -419,6 +426,10 @@ export interface DailyPlatformStats {
   failed: number;
   cache_hits?: number;
   by_code: Record<string, number>;
+  admission_rate_limited?: number;
+  upstream_rate_limited?: number;
+  egress_restricted?: number;
+  egress_proxied_blocked?: number;
   synthetic_total?: number;
   synthetic_ok?: number;
   synthetic_failed?: number;

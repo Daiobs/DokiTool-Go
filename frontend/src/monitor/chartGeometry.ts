@@ -156,7 +156,6 @@ export function buildDailyChartPoints(
 ): DailyChartGeometry {
   const width = options?.width ?? 640;
   const height = options?.height ?? 240;
-  const tiktokProxyConfigured = Boolean(options?.tiktokProxyConfigured);
   const plotLeft = 44;
   const plotRight = width - 44;
   const plotTop = 18;
@@ -205,7 +204,7 @@ export function buildDailyChartPoints(
     const failedY = roundCoord(okY - failedHeight);
     const totalY = roundCoord(plotBottom - totalHeight);
 
-    const sla = computeDailyBucketSla(b, tiktokProxyConfigured);
+    const sla = computeDailyBucketSla(b);
     const successRate = sla.successRate;
     const effectiveSuccessRate = sla.effectiveSuccessRate;
     const rateY =

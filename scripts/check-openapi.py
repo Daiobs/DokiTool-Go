@@ -160,6 +160,10 @@ EXPECTED_DAILY_LATENCY_REQUIRED = ["p50_ms", "p95_ms", "max_ms"]
 EXPECTED_DAILY_PLATFORM_REQUIRED = ["total", "ok", "failed", "by_code", "p95_ms"]
 EXPECTED_DAILY_PLATFORM_OPTIONAL = (
     "cache_hits",
+    "admission_rate_limited",
+    "upstream_rate_limited",
+    "egress_restricted",
+    "egress_proxied_blocked",
     "synthetic_total",
     "synthetic_ok",
     "synthetic_failed",

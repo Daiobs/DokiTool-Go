@@ -17,6 +17,7 @@ import {
   computeDailyBucketSla,
   computeEffectiveSuccessRate,
   type EffectiveExclusionBreakdown,
+  type SyntheticBreakdownStatus,
 } from "./slaMetrics";
 
 export * from "./statsTypes.generated";
@@ -296,8 +297,11 @@ export interface PlatformHealthRow {
   cacheHits: number | null;
   successRate: number | null;
   syntheticTotal: number;
-  syntheticOk: number;
-  syntheticFailed: number;
+  syntheticOk: number | null;
+  syntheticFailed: number | null;
+  syntheticBreakdownComplete: boolean;
+  syntheticStatus: SyntheticBreakdownStatus;
+  organicHeuristicRate: number | null;
   excludedCount: number;
   effectiveOk: number;
   effectiveTotal: number;
@@ -321,11 +325,14 @@ export interface TodayVsYesterdaySummary {
   effectiveSuccessRate: number | null;
   exclusionBreakdown: EffectiveExclusionBreakdown;
   syntheticProbeTotal: number;
-  syntheticProbeOk: number;
-  syntheticProbeFailed: number;
+  syntheticProbeOk: number | null;
+  syntheticProbeFailed: number | null;
+  syntheticBreakdownComplete: boolean;
+  syntheticStatus: SyntheticBreakdownStatus;
   organicTotal: number;
-  organicOk: number;
-  organicFailed: number;
+  organicOk: number | null;
+  organicFailed: number | null;
+  organicHeuristicRate: number | null;
   cacheHits: number;
   shanghaiHits: number;
   p50Ms: number;
@@ -375,12 +382,11 @@ export function computeTodayVsYesterday(
   const daily = Array.isArray(stats.daily) ? stats.daily : [];
   const today = daily.length > 0 ? daily[daily.length - 1] : undefined;
   const yesterday = daily.length > 1 ? daily[daily.length - 2] : undefined;
-  const tiktokProxyConfigured = Boolean(stats.tiktok?.proxy_configured);
 
-  const todaySla = computeDailyBucketSla(today, tiktokProxyConfigured);
-  const yesterdaySla = yesterday
-    ? computeDailyBucketSla(yesterday, tiktokProxyConfigured)
-    : null;
+  // Point-in-time historical SLA: never pass current `stats.tiktok.proxy_configured`
+  // into historical daily buckets (J-R4).
+  const todaySla = computeDailyBucketSla(today);
+  const yesterdaySla = yesterday ? computeDailyBucketSla(yesterday) : null;
 
   const deltaTotal = todaySla.total - (yesterdaySla?.total ?? 0);
   const deltaRatePct =
@@ -413,9 +419,12 @@ export function computeTodayVsYesterday(
     syntheticProbeTotal: todaySla.syntheticProbeTotal,
     syntheticProbeOk: todaySla.syntheticProbeOk,
     syntheticProbeFailed: todaySla.syntheticProbeFailed,
+    syntheticBreakdownComplete: todaySla.syntheticBreakdownComplete,
+    syntheticStatus: todaySla.syntheticStatus,
     organicTotal: todaySla.organicTotal,
     organicOk: todaySla.organicOk,
     organicFailed: todaySla.organicFailed,
+    organicHeuristicRate: todaySla.organicHeuristicRate,
     cacheHits: today?.cache_hits ?? 0,
     shanghaiHits: today?.shanghai_hits ?? 0,
     p50Ms: today?.latency_ms?.p50_ms ?? 0,
@@ -436,6 +445,15 @@ export function aggregatePlatformHealth(
   channelFilter: PlatformChannelFilter = "all",
 ): PlatformHealthRow[] {
   const tiktokProxyConfigured = Boolean(stats.tiktok?.proxy_configured);
+  const isSinceStart = range === "since_start";
+  const hasSinceStartAdm429Cells = Array.isArray(
+    stats.requests?.admission_429_by_platform,
+  );
+  const sinceStartRateLimitComplete =
+    hasSinceStartAdm429Cells ||
+    (stats.requests?.failure_attribution !== undefined &&
+      (stats.requests.failure_attribution.admission_429 ?? 0) === 0);
+
   const acc = new Map<
     string,
     {
@@ -445,9 +463,14 @@ export function aggregatePlatformHealth(
       cacheHits: number;
       hasCacheHits: boolean;
       byCode: Map<string, number>;
+      admissionRateLimited: number;
+      upstreamRateLimited: number;
+      egressRestricted: number;
+      egressProxiedBlocked: number;
       syntheticTotal: number;
       syntheticOk: number;
       syntheticFailed: number;
+      syntheticIncomplete: boolean;
       syntheticByCode: Map<string, number>;
       maxP95Ms: number;
       hasP95: boolean;
@@ -467,9 +490,14 @@ export function aggregatePlatformHealth(
         cacheHits: 0,
         hasCacheHits: false,
         byCode: new Map<string, number>(),
+        admissionRateLimited: 0,
+        upstreamRateLimited: 0,
+        egressRestricted: 0,
+        egressProxiedBlocked: 0,
         syntheticTotal: 0,
         syntheticOk: 0,
         syntheticFailed: 0,
+        syntheticIncomplete: false,
         syntheticByCode: new Map<string, number>(),
         maxP95Ms: 0,
         hasP95: false,
@@ -481,7 +509,7 @@ export function aggregatePlatformHealth(
     return entry;
   };
 
-  if (range === "since_start") {
+  if (isSinceStart) {
     const cells = stats.requests?.by_platform_code_channel ?? [];
     for (const cell of cells) {
       if (!cell || !Number.isFinite(cell.count) || cell.count <= 0) continue;
@@ -494,6 +522,16 @@ export function aggregatePlatformHealth(
       } else {
         entry.failed += cell.count;
         entry.byCode.set(code, (entry.byCode.get(code) ?? 0) + cell.count);
+      }
+    }
+    const adm429Cells = stats.requests?.admission_429_by_platform ?? [];
+    for (const cell of adm429Cells) {
+      if (!cell || !Number.isFinite(cell.count) || cell.count <= 0) continue;
+      if (channelFilter !== "all" && cell.channel !== channelFilter) continue;
+      const key = cell.platform.trim().toLowerCase() || "unknown";
+      const entry = acc.get(key);
+      if (entry) {
+        entry.admissionRateLimited += Math.floor(cell.count);
       }
     }
   } else {
@@ -524,13 +562,29 @@ export function aggregatePlatformHealth(
           entry.hasCacheHits = true;
           entry.cacheHits += Math.max(0, pStats.cache_hits);
         }
+        if (typeof pStats.admission_rate_limited === "number" && Number.isFinite(pStats.admission_rate_limited)) {
+          entry.admissionRateLimited += Math.max(0, Math.floor(pStats.admission_rate_limited));
+        }
+        if (typeof pStats.upstream_rate_limited === "number" && Number.isFinite(pStats.upstream_rate_limited)) {
+          entry.upstreamRateLimited += Math.max(0, Math.floor(pStats.upstream_rate_limited));
+        }
+        if (typeof pStats.egress_restricted === "number" && Number.isFinite(pStats.egress_restricted)) {
+          entry.egressRestricted += Math.max(0, Math.floor(pStats.egress_restricted));
+        }
+        if (typeof pStats.egress_proxied_blocked === "number" && Number.isFinite(pStats.egress_proxied_blocked)) {
+          entry.egressProxiedBlocked += Math.max(0, Math.floor(pStats.egress_proxied_blocked));
+        }
         if (typeof pStats.synthetic_total === "number" && Number.isFinite(pStats.synthetic_total) && pStats.synthetic_total > 0) {
-          const synT = Math.min(pStats.total, Math.max(0, pStats.synthetic_total));
-          const synO = Math.min(pStats.ok || 0, synT, Math.max(0, pStats.synthetic_ok || 0));
-          const synF = Math.max(0, synT - synO);
+          const synT = Math.min(pStats.total, Math.max(0, Math.floor(pStats.synthetic_total)));
+          const rawSynO = Math.max(0, Math.floor(pStats.synthetic_ok || 0));
+          const rawSynF = Math.max(0, Math.floor(pStats.synthetic_failed || 0));
           entry.syntheticTotal += synT;
-          entry.syntheticOk += synO;
-          entry.syntheticFailed += synF;
+          if (rawSynO + rawSynF === synT) {
+            entry.syntheticOk += rawSynO;
+            entry.syntheticFailed += rawSynF;
+          } else {
+            entry.syntheticIncomplete = true;
+          }
         }
         if (pStats.synthetic_by_code && typeof pStats.synthetic_by_code === "object") {
           for (const [rawCode, count] of Object.entries(pStats.synthetic_by_code)) {
@@ -588,10 +642,17 @@ export function aggregatePlatformHealth(
       entry.byCode,
       {
         platform,
+        allowCurrentProxyInference: isSinceStart,
         tiktokProxyConfigured,
+        admissionRateLimited: entry.admissionRateLimited,
+        upstreamRateLimited: entry.upstreamRateLimited,
+        rateLimitAttributionComplete: isSinceStart && sinceStartRateLimitComplete,
+        egressRestricted: entry.egressRestricted,
+        egressProxiedBlocked: entry.egressProxiedBlocked,
         syntheticTotal: entry.syntheticTotal,
-        syntheticOk: entry.syntheticOk,
-        syntheticByCode: entry.syntheticByCode,
+        syntheticOk: entry.syntheticIncomplete ? undefined : entry.syntheticOk,
+        syntheticFailed: entry.syntheticIncomplete ? undefined : entry.syntheticFailed,
+        syntheticByCode: entry.syntheticIncomplete ? undefined : entry.syntheticByCode,
       },
     );
 
@@ -604,8 +665,11 @@ export function aggregatePlatformHealth(
       cacheHits: entry.hasCacheHits ? entry.cacheHits : null,
       successRate: safeRatePct(entry.ok, entry.total),
       syntheticTotal: entry.syntheticTotal,
-      syntheticOk: entry.syntheticOk,
-      syntheticFailed: entry.syntheticFailed,
+      syntheticOk: effective.syntheticBreakdownComplete ? entry.syntheticOk : null,
+      syntheticFailed: effective.syntheticBreakdownComplete ? entry.syntheticFailed : null,
+      syntheticBreakdownComplete: effective.syntheticBreakdownComplete,
+      syntheticStatus: effective.syntheticStatus,
+      organicHeuristicRate: effective.organicHeuristicRate,
       excludedCount: effective.excludedCount,
       effectiveOk: effective.effectiveOk,
       effectiveTotal: effective.effectiveTotal,
