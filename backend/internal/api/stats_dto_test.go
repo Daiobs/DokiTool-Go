@@ -2,7 +2,6 @@ package api
 
 import (
 	"encoding/json"
-	"net/url"
 	"testing"
 
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/platform/instagram"
@@ -159,12 +158,8 @@ func TestInstagramCacheKeyParityWithURLPolicy(t *testing.T) {
 		}
 		if okA {
 			got := normalizeCacheURL("instagram", raw)
-			wantCacheKey := canonA
-			if parsed, err := url.Parse(raw); err == nil && parsed.RawQuery != "" {
-				wantCacheKey += "?" + parsed.RawQuery
-			}
-			if got != wantCacheKey {
-				t.Fatalf("normalizeCacheURL(%q) = %q, want %q", raw, got, wantCacheKey)
+			if got != canonA {
+				t.Fatalf("normalizeCacheURL(%q) = %q, want %q", raw, got, canonA)
 			}
 		}
 	}

@@ -214,6 +214,9 @@ func (h *Handler) SetStrictContractValidation(strict bool) {
 		return
 	}
 	h.strictContractValidation.Store(strict)
+	if setter, ok := h.tiktokFinalizer.(interface{ SetStrictContractValidation(bool) }); ok {
+		setter.SetStrictContractValidation(strict)
+	}
 }
 
 // StrictContractValidation reports whether multi-pass intermediate contract
@@ -489,6 +492,76 @@ func (h *Handler) ClassifyParseRoute(path, rawQuery string) (platform string, is
 
 // ParsePlatform reports the registered catalog platform matched by a scalar url
 // query parameter, or "" when the URL is missing, malformed, or unsupported.
+// IsPlatformDisabled reports whether platform is currently disabled by runtime policy.
+func (h *Handler) IsPlatformDisabled(platform string) bool {
+	if h == nil || platform == "" {
+		return false
+	}
+	return h.currentPolicySnapshot().IsPlatformDisabled(platform)
+}
+
+// IsFastRejectParse reports whether an anonymous /api/parse or /api/resolve
+// request will terminate immediately in-memory without touching any upstream
+// network or subprocess (invalid method/schema/url/platform, unconfigured
+// adapter, disabled platform, or currently open circuit breaker).
+// Admission uses this to enforce per-IP throttling without burning shared
+// global pool tokens or upstream concurrency slots.
+func (h *Handler) IsFastRejectParse(path, method, rawQuery string) (fastReject bool, platform string, isGeneric bool) {
+	if h == nil {
+		return false, "", false
+	}
+	if method != http.MethodGet {
+		p := h.ParsePlatform(rawQuery)
+		return true, p, false
+	}
+	version, scalar := queryValue(rawQuery, "schema_version")
+	if !scalar || version != unified.SchemaVersion {
+		p := h.ParsePlatform(rawQuery)
+		return true, p, false
+	}
+	input, scalar := queryValue(rawQuery, "url")
+	source := InputURL(input)
+	platform = h.catalog.PlatformForURL(source)
+	requested, requestedScalar := queryValue(rawQuery, "platform")
+	if !queryPresent(rawQuery, "platform") {
+		requested, requestedScalar = "all", true
+	}
+	if !scalar || source == "" || !requestedScalar || !h.catalog.ValidInputURL(source) {
+		return true, platform, false
+	}
+	if platform == "" {
+		if h.genericAdapter != nil && path == "/api/parse" && requested == "all" {
+			if !ytgeneric.AllowedGenericInputURL(source) {
+				return true, PlatformUnknown, false
+			}
+			platform = PlatformGeneric
+			isGeneric = true
+		} else {
+			return true, "", false
+		}
+	} else {
+		if requested != "all" && (!h.catalog.Has(requested) || requested != platform) {
+			return true, platform, false
+		}
+	}
+	if path == "/api/resolve" {
+		itemID, scalarID := queryValue(rawQuery, "item_id")
+		if !scalarID || itemID == "" || len(itemID) > 256 {
+			return true, platform, isGeneric
+		}
+	}
+	if h.adapterForPlatform(platform) == nil {
+		return true, platform, isGeneric
+	}
+	if h.currentPolicySnapshot().IsPlatformDisabled(platform) {
+		return true, platform, isGeneric
+	}
+	if h.cb != nil && h.cb.IsOpen(platform, h.now()) {
+		return true, platform, isGeneric
+	}
+	return false, platform, isGeneric
+}
+
 func (h *Handler) ParsePlatform(rawQuery string) string {
 	if h == nil || h.catalog == nil {
 		return ""
@@ -658,7 +731,7 @@ func encodeResponse(status int, payload unified.Object) (cachedResponse, bool) {
 }
 
 func isStaleFallbackTrigger(res cachedResponse) bool {
-	return isCircuitBreakerFailure(res.code) || (res.retryable && res.code == "RATE_LIMITED")
+	return isCircuitBreakerOutcomeFailure(res.code, res.retryable)
 }
 
 func schemaVersionConflictMessage(ctx context.Context) string {
@@ -914,7 +987,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Err() != nil || callerScopedFailure() {
 			cbCode = ""
 		}
-		h.cb.Finish(platform, cbCode, halfOpenGen, h.now())
+		h.cb.FinishOutcome(platform, cbCode, res.retryable, halfOpenGen, h.now())
 		reqMeta.bilibiliMultiPart = platform == "bilibili" && res.multiItem
 		h.recordParseTelemetry(platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
 		writeResponse(w, res)
@@ -1176,7 +1249,7 @@ func (h *Handler) runSingleflight(
 		if abandoned || callerScoped {
 			cbCode = ""
 		}
-		h.cb.Finish(platform, cbCode, halfOpenGen, finishNow)
+		h.cb.FinishOutcome(platform, cbCode, res.retryable, halfOpenGen, finishNow)
 
 		// Load one lock-free policy snapshot under h.cache.mu so disabled-platform
 		// checks and stale-if-error TTL come from the exact same generation and
@@ -1186,13 +1259,15 @@ func (h *Handler) runSingleflight(
 		if !abandoned && ctx.Err() == nil {
 			if commitSnap.IsPlatformDisabled(platform) {
 				res = circuitBreakerOpenResponse(platform, disabledPlatformRetryAfterSeconds)
-			} else if cacheable {
-				h.cache.putWithStaleLocked(key, res, freshUntil, hardExpiresAt, res.code == "OK")
 			} else if isStaleFallbackTrigger(res) {
 				if staleRes, ok := h.cache.getStaleLocked(key, finishNow, commitSnap.Cache.StaleIfErrorTTL); ok {
 					res = staleRes
 					servedStale = true
+				} else if cacheable {
+					h.cache.putWithStaleAtLocked(key, res, freshUntil, hardExpiresAt, res.code == "OK", finishNow)
 				}
+			} else if cacheable {
+				h.cache.putWithStaleAtLocked(key, res, freshUntil, hardExpiresAt, res.code == "OK", finishNow)
 			} else if res.code == "NO_MEDIA" || res.code == "INVALID_INPUT" || res.code == "UNSUPPORTED_PLATFORM" {
 				h.cache.deleteIfNotFreshLocked(key, finishNow)
 			}
@@ -1208,13 +1283,14 @@ func (h *Handler) runSingleflight(
 		payload unified.Object
 		encOK   bool
 	)
-	parseCtx, shanghaiFallback := unified.WithShanghaiFallbackTracker(ctx)
+	parseCtx, shanghaiFallbackMode := unified.WithShanghaiFallbackModeTracker(ctx)
 	parseCtx, isCallerScoped := unified.WithCallerScopedFailureTracker(parseCtx)
 	res, payload, encOK = h.executeParse(parseCtx, path, platform, source, itemID, debug, h.now())
 	callerScoped = isCallerScoped()
 	finishNow = h.now()
 	if encOK && payload != nil {
-		freshUntil, hardExpiresAt, cacheable = computeCacheDeadlines(platform, payload, finishNow, shanghaiFallback(), h.currentPolicySnapshot().Cache)
+		shFellBack, shOverload := shanghaiFallbackMode()
+		freshUntil, hardExpiresAt, cacheable = computeCacheDeadlinesWithFallback(platform, payload, finishNow, shFellBack, shOverload, h.currentPolicySnapshot().Cache)
 	}
 	completed = true
 }

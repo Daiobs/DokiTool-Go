@@ -41,7 +41,9 @@ import (
 
 type config struct {
 	profile          string
+	scenario         string
 	rpsList          []float64
+	warmup           time.Duration
 	duration         time.Duration
 	fastLatency      time.Duration
 	slowLatency      time.Duration
@@ -59,24 +61,31 @@ type config struct {
 }
 
 type classSummary struct {
-	Requests  int64   `json:"requests"`
-	OK        int64   `json:"ok"`
-	RateLimit int64   `json:"rate_limited_429"`
-	OtherErr  int64   `json:"other_errors"`
-	OKPct     float64 `json:"ok_pct"`
-	R429Pct   float64 `json:"rate_limited_429_pct"`
-	OtherPct  float64 `json:"other_err_pct"`
-	P50MS     float64 `json:"p50_ms"`
-	P95MS     float64 `json:"p95_ms"`
-	OKP50MS   float64 `json:"ok_p50_ms"`
-	OKP95MS   float64 `json:"ok_p95_ms"`
+	Requests          int64   `json:"requests"`
+	OK                int64   `json:"ok"`
+	RateLimit         int64   `json:"rate_limited_429"`
+	OtherErr          int64   `json:"other_errors"`
+	OKPct             float64 `json:"ok_pct"`
+	R429Pct           float64 `json:"rate_limited_429_pct"`
+	OtherPct          float64 `json:"other_err_pct"`
+	P50MS             float64 `json:"p50_ms"`
+	P95MS             float64 `json:"p95_ms"`
+	OKP50MS           float64 `json:"ok_p50_ms"`
+	OKP95MS           float64 `json:"ok_p95_ms"`
+	FirstHalfOKP95MS  float64 `json:"first_half_ok_p95_ms,omitempty"`
+	SecondHalfOKP95MS float64 `json:"second_half_ok_p95_ms,omitempty"`
 }
 
 type tierResult struct {
 	Profile                string       `json:"profile"`
 	TargetRPS              float64      `json:"target_rps"`
 	AchievedRPS            float64      `json:"achieved_rps"`
+	EffectiveThroughputRPS float64      `json:"effective_throughput_rps,omitempty"`
+	SendDurationSec        float64      `json:"send_duration_sec,omitempty"`
+	DrainSec               float64      `json:"drain_sec,omitempty"`
 	DurationSec            float64      `json:"duration_sec"`
+	SteadyState            bool         `json:"steady_state"`
+	SteadyStateNotes       string       `json:"steady_state_notes,omitempty"`
 	Overall                classSummary `json:"overall"`
 	Fast                   classSummary `json:"fast_and_shanghai"`
 	Slow                   classSummary `json:"slow_ytdlp"`
@@ -86,15 +95,33 @@ type tierResult struct {
 	WeiboAnonRelay         int64        `json:"weibo_anon_relay_ok"`
 	PeakHeapAllocMiB       float64      `json:"peak_heap_alloc_mib"`
 	PeakSysMiB             float64      `json:"peak_sys_mib"`
+	PeakTreeRSSMiB         float64      `json:"peak_tree_rss_mib,omitempty"`
+	EndTreeRSSMiB          float64      `json:"end_tree_rss_mib,omitempty"`
+	RSSSamples             int          `json:"rss_samples,omitempty"`
 	PeakGoroutines         int          `json:"peak_goroutines"`
 	EndGoroutines          int          `json:"end_goroutines"`
+	PeakFastQueued         int          `json:"peak_fast_queued,omitempty"`
+	PeakSlowQueued         int          `json:"peak_slow_queued,omitempty"`
+	PeakYouTubeSlowQueued  int          `json:"peak_youtube_slow_queued,omitempty"`
 	FastUpstreams          int64        `json:"fast_upstream_calls"`
 	SlowUpstreams          int64        `json:"slow_upstream_calls"`
 	ShanghaiHits           int64        `json:"shanghai_resolved_hits"`
 	ShanghaiMisses         int64        `json:"shanghai_fallback_misses"`
+	ShanghaiFallbackPct    float64      `json:"shanghai_fallback_pct,omitempty"`
 	ShanghaiDouyinHits     int64        `json:"shanghai_douyin_hits"`
 	ShanghaiBilibiliHits   int64        `json:"shanghai_bilibili_hits"`
 	ShanghaiBilibiliMisses int64        `json:"shanghai_bilibili_fallback_misses"`
+	CacheHits              uint64       `json:"cache_hits,omitempty"`
+	CacheStaleHits         uint64       `json:"cache_stale_hits,omitempty"`
+	CacheMisses            uint64       `json:"cache_misses,omitempty"`
+	SingleflightShared     uint64       `json:"singleflight_shared,omitempty"`
+	CacheEntries           int          `json:"cache_entries,omitempty"`
+	CacheBytes             int64        `json:"cache_bytes,omitempty"`
+	OpenCircuitBreakers    []string     `json:"open_circuit_breakers,omitempty"`
+	EJSPoolWarmHits        uint64       `json:"ejs_pool_warm_hits,omitempty"`
+	EJSPoolCompiles        uint64       `json:"ejs_pool_compiles,omitempty"`
+	EJSPoolColdSpawns      uint64       `json:"ejs_pool_cold_spawns,omitempty"`
+	ScenarioNotes          string       `json:"scenario_notes,omitempty"`
 }
 
 func main() {
@@ -109,7 +136,9 @@ func parseConfig(args []string) (config, error) {
 	fs.SetOutput(io.Discard)
 
 	profile := fs.String("profile", "current", "preset profile: current (post-PR4), prod-calibrated, baseline (pre-PR4), pre-102, pre-pr5, or post-pr5")
+	scenario := fs.String("scenario", "mixed", "offline scenario: mixed, hot-stampede, fault-isolation, cache-penetration, finalize-ejs, or shared-nat")
 	rpsRaw := fs.String("rps", "5,25,60,120", "comma-separated target req/s tiers")
+	warmup := fs.Duration("warmup", 0, "optional warmup duration per RPS tier discarded from measured window")
 	duration := fs.Duration("duration", 120*time.Second, "duration per RPS tier")
 	fastLatency := fs.Duration("fast-latency", 500*time.Millisecond, "simulated pure-Go upstream parse latency")
 	slowLatency := fs.Duration("slow-latency", 3000*time.Millisecond, "simulated yt-dlp extraction latency")
@@ -140,6 +169,11 @@ func parseConfig(args []string) (config, error) {
 	default:
 		return config{}, errors.New("profile must be current, prod-calibrated, baseline, pre-102, pre-pr5, or post-pr5")
 	}
+	switch *scenario {
+	case "mixed", "hot-stampede", "fault-isolation", "cache-penetration", "finalize-ejs", "shared-nat":
+	default:
+		return config{}, errors.New("scenario must be mixed, hot-stampede, fault-isolation, cache-penetration, finalize-ejs, or shared-nat")
+	}
 	effFastLatency := *fastLatency
 	effSlowLatency := *slowLatency
 	effShanghaiLatency := *shanghaiLatency
@@ -153,6 +187,9 @@ func parseConfig(args []string) (config, error) {
 		if !explicitFlags["shanghai-latency"] {
 			effShanghaiLatency = 1700 * time.Millisecond
 		}
+	}
+	if *warmup < 0 || *warmup > 10*time.Minute {
+		return config{}, errors.New("warmup must be between 0s and 10m")
 	}
 	if *duration <= 0 || *duration > 30*time.Minute {
 		return config{}, errors.New("duration must be between 1ms and 30m")
@@ -214,7 +251,9 @@ func parseConfig(args []string) (config, error) {
 
 	return config{
 		profile:          *profile,
+		scenario:         *scenario,
 		rpsList:          tiers,
+		warmup:           *warmup,
 		duration:         *duration,
 		fastLatency:      effFastLatency,
 		slowLatency:      effSlowLatency,
@@ -236,6 +275,10 @@ func run(args []string, out io.Writer) error {
 	cfg, err := parseConfig(args)
 	if err != nil {
 		return err
+	}
+
+	if cfg.scenario != "mixed" {
+		return runScenario(cfg, out)
 	}
 
 	results := make([]tierResult, 0, len(cfg.rpsList))
@@ -1037,10 +1080,14 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 	}
 	time.Sleep(40 * time.Millisecond)
 
-	// 5. Runtime memory & goroutine sampler.
+	// 5. Runtime memory, goroutine, admission queue depth & OS process-tree RSS samplers.
 	var peakHeap uint64
 	var peakSys uint64
 	var peakGoroutines atomic.Int64
+	var peakFastQueued atomic.Int64
+	var peakSlowQueued atomic.Int64
+	var peakYouTubeSlowQueued atomic.Int64
+	rssSampler := startProcessTreeRSSSampler(100 * time.Millisecond)
 	sampleStop := make(chan struct{})
 	var sampleWG sync.WaitGroup
 	sampleWG.Add(1)
@@ -1048,6 +1095,14 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 		defer sampleWG.Done()
 		ticker := time.NewTicker(50 * time.Millisecond)
 		defer ticker.Stop()
+		updateMax := func(dst *atomic.Int64, val int64) {
+			for {
+				cur := dst.Load()
+				if val <= cur || dst.CompareAndSwap(cur, val) {
+					break
+				}
+			}
+		}
 		for {
 			var ms runtime.MemStats
 			runtime.ReadMemStats(&ms)
@@ -1063,13 +1118,11 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 					break
 				}
 			}
-			g := int64(runtime.NumGoroutine())
-			for {
-				cur := peakGoroutines.Load()
-				if g <= cur || peakGoroutines.CompareAndSwap(cur, g) {
-					break
-				}
-			}
+			updateMax(&peakGoroutines, int64(runtime.NumGoroutine()))
+			qSnap := handler.Stats().Snapshot()
+			updateMax(&peakFastQueued, int64(qSnap.Admission.Fast.Queued))
+			updateMax(&peakSlowQueued, int64(qSnap.Admission.Slow.Queued))
+			updateMax(&peakYouTubeSlowQueued, int64(qSnap.YTDLPPools.YouTube.Queued))
 			select {
 			case <-sampleStop:
 				return
@@ -1079,9 +1132,9 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 	}()
 
 	// 6. Open-loop Poisson/paced load generator.
-	clientTimeout := 20 * time.Second
+	clientTimeout := max(30*time.Second, limits.SlowParse.QueueWait+cfg.slowLatency+10*time.Second)
 	if enableOwnerChannel {
-		clientTimeout = limits.OwnerQueueWait + 55*time.Second
+		clientTimeout = max(clientTimeout, limits.OwnerQueueWait+55*time.Second)
 	}
 	loadClient := newLoopbackClient(1024, clientTimeout)
 	bearerValue := ""
@@ -1090,10 +1143,11 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 	}
 
 	type obs struct {
-		status  int
-		latMS   float64
-		isSlow  bool
-		isOwner bool
+		status     int
+		latMS      float64
+		isSlow     bool
+		isOwner    bool
+		secondHalf bool
 	}
 	expectedTotal := int(math.Ceil(targetRPS*cfg.duration.Seconds())) + 64
 	var obsMu sync.Mutex
@@ -1102,9 +1156,12 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 	rng := mrand.New(mrand.NewSource(10204))
 	zipf := mrand.NewZipf(rng, 1.15, 1.0, uint64(cfg.hotURLs-1))
 
+	var warmupWG sync.WaitGroup
 	var reqWG sync.WaitGroup
-	startTime := time.Now()
-	endTime := startTime.Add(cfg.duration)
+	runStart := time.Now()
+	measureStart := runStart.Add(cfg.warmup)
+	measureMid := measureStart.Add(cfg.duration / 2)
+	endTime := measureStart.Add(cfg.duration)
 	interval := time.Duration(float64(time.Second) / targetRPS)
 	if interval < time.Microsecond {
 		interval = time.Microsecond
@@ -1116,7 +1173,7 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 	var ownerAcc float64
 	var coldCounter uint64 = 100_000
 	const ownerAgentIP = "198.18.255.250"
-	nextSend := startTime
+	nextSend := runStart
 	for {
 		now := time.Now()
 		if !now.Before(endTime) {
@@ -1124,13 +1181,16 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 		}
 		if wait := nextSend.Sub(now); wait > 0 {
 			time.Sleep(wait)
-			if !time.Now().Before(endTime) {
+			now = time.Now()
+			if !now.Before(endTime) {
 				break
 			}
 		}
 		nextSend = nextSend.Add(interval)
 
 		seq++
+		inWarmup := cfg.warmup > 0 && now.Before(measureStart)
+		inSecondHalf := !inWarmup && !now.Before(measureMid)
 		isOwnerReq := false
 		if cfg.ownerRatio > 0 {
 			ownerAcc += cfg.ownerRatio
@@ -1167,9 +1227,17 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 			spec = buildRequestSpec(slot, workNum)
 		}
 
-		reqWG.Add(1)
-		go func(sp requestSpec, ip string, ownerCall bool) {
-			defer reqWG.Done()
+		if inWarmup {
+			warmupWG.Add(1)
+		} else {
+			reqWG.Add(1)
+		}
+		go func(sp requestSpec, ip string, ownerCall, warmupCall, secondHalf bool) {
+			if warmupCall {
+				defer warmupWG.Done()
+			} else {
+				defer reqWG.Done()
+			}
 			t0 := time.Now()
 			target := apiBase + sp.route + "?schema_version=1.0&url=" + url.QueryEscape(sp.rawURL)
 			if sp.itemID != "" {
@@ -1190,7 +1258,7 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 			status := 0
 			if err == nil && resp != nil {
 				status = resp.StatusCode
-				if sp.isWeibo && status == http.StatusOK {
+				if sp.isWeibo && status == http.StatusOK && !warmupCall {
 					b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 					bodyStr := string(b)
 					if strings.Contains(bodyStr, "/api/media/weibo?ticket=") {
@@ -1203,19 +1271,36 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 				}
 				resp.Body.Close()
 			}
+			if warmupCall {
+				return
+			}
 			lat := float64(time.Since(t0).Microseconds()) / 1000.0
 			obsMu.Lock()
-			records = append(records, obs{status: status, latMS: lat, isSlow: sp.isSlow, isOwner: ownerCall})
+			records = append(records, obs{status: status, latMS: lat, isSlow: sp.isSlow, isOwner: ownerCall, secondHalf: secondHalf})
 			obsMu.Unlock()
-		}(spec, clientIP, isOwnerReq)
+		}(spec, clientIP, isOwnerReq, inWarmup, inSecondHalf)
 	}
 
-	sendElapsed := time.Since(startTime).Seconds()
+	sendEndTime := time.Now()
+	sendElapsed := sendEndTime.Sub(measureStart).Seconds()
+	if sendElapsed <= 0 {
+		sendElapsed = cfg.duration.Seconds()
+	}
 	reqWG.Wait()
-	elapsed := time.Since(startTime).Seconds()
+	drainEndTime := time.Now()
+	drainElapsed := drainEndTime.Sub(sendEndTime).Seconds()
+	if drainElapsed < 0 {
+		drainElapsed = 0
+	}
+	elapsed := drainEndTime.Sub(measureStart).Seconds()
+	if elapsed <= 0 {
+		elapsed = sendElapsed
+	}
+	warmupWG.Wait()
 
 	close(sampleStop)
 	sampleWG.Wait()
+	peakTreeRSS, _, rssSamples := rssSampler.stop()
 
 	cancelWorkers()
 	shClient.CloseIdleConnections()
@@ -1224,11 +1309,14 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 	workerWG.Wait()
 	time.Sleep(20 * time.Millisecond)
 	endGoroutines := runtime.NumGoroutine()
+	endTreeRSS := sampleProcessTreeRSSMiB()
 
 	summarize := func(filter func(obs) bool) classSummary {
 		var s classSummary
 		lats := make([]float64, 0, len(records))
 		okLats := make([]float64, 0, len(records))
+		firstHalfOK := make([]float64, 0, len(records)/2+1)
+		secondHalfOK := make([]float64, 0, len(records)/2+1)
 		for _, r := range records {
 			if !filter(r) {
 				continue
@@ -1239,6 +1327,11 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 			case http.StatusOK:
 				s.OK++
 				okLats = append(okLats, r.latMS)
+				if r.secondHalf {
+					secondHalfOK = append(secondHalfOK, r.latMS)
+				} else {
+					firstHalfOK = append(firstHalfOK, r.latMS)
+				}
 			case http.StatusTooManyRequests:
 				s.RateLimit++
 			default:
@@ -1258,33 +1351,115 @@ func runTier(cfg config, targetRPS float64) (tierResult, error) {
 			s.OKP50MS = percentileSorted(okLats, 0.50)
 			s.OKP95MS = percentileSorted(okLats, 0.95)
 		}
+		if len(firstHalfOK) > 0 {
+			slices.Sort(firstHalfOK)
+			s.FirstHalfOKP95MS = percentileSorted(firstHalfOK, 0.95)
+		}
+		if len(secondHalfOK) > 0 {
+			slices.Sort(secondHalfOK)
+			s.SecondHalfOKP95MS = percentileSorted(secondHalfOK, 0.95)
+		}
 		return s
 	}
+
+	statsSnap := handler.Stats().Snapshot()
+	var openCBs []string
+	for _, cb := range statsSnap.CircuitBreakers {
+		if cb.State == api.CircuitStateOpen {
+			openCBs = append(openCBs, cb.Platform)
+		}
+	}
+
+	overall := summarize(func(obs) bool { return true })
+	fastSummary := summarize(func(o obs) bool { return !o.isSlow })
+	slowSummary := summarize(func(o obs) bool { return o.isSlow })
+	shHits := shanghaiHits.Load()
+	shMisses := shanghaiMisses.Load()
+	var shFallbackPct float64
+	if shTotal := shHits + shMisses; shTotal > 0 {
+		shFallbackPct = float64(shMisses) * 100 / float64(shTotal)
+	}
+	maxSimLatSec := max(cfg.slowLatency, max(cfg.fastLatency, cfg.shanghaiLatency)).Seconds()
+	steady, steadyNotes := assessSteadyState(overall, fastSummary, slowSummary, sendElapsed, drainElapsed, maxSimLatSec, shFallbackPct)
 
 	return tierResult{
 		Profile:                cfg.profile,
 		TargetRPS:              targetRPS,
 		AchievedRPS:            float64(len(records)) / sendElapsed,
+		EffectiveThroughputRPS: float64(overall.OK) / elapsed,
+		SendDurationSec:        sendElapsed,
+		DrainSec:               drainElapsed,
 		DurationSec:            elapsed,
-		Overall:                summarize(func(obs) bool { return true }),
-		Fast:                   summarize(func(o obs) bool { return !o.isSlow }),
-		Slow:                   summarize(func(o obs) bool { return o.isSlow }),
+		SteadyState:            steady,
+		SteadyStateNotes:       steadyNotes,
+		Overall:                overall,
+		Fast:                   fastSummary,
+		Slow:                   slowSummary,
 		OwnerAgent:             summarize(func(o obs) bool { return o.isOwner }),
 		Anonymous:              summarize(func(o obs) bool { return !o.isOwner }),
 		WeiboOwnerDirect:       weiboOwnerDirect.Load(),
 		WeiboAnonRelay:         weiboAnonRelay.Load(),
 		PeakHeapAllocMiB:       float64(atomic.LoadUint64(&peakHeap)) / (1024 * 1024),
 		PeakSysMiB:             float64(atomic.LoadUint64(&peakSys)) / (1024 * 1024),
+		PeakTreeRSSMiB:         peakTreeRSS,
+		EndTreeRSSMiB:          endTreeRSS,
+		RSSSamples:             rssSamples,
 		PeakGoroutines:         int(peakGoroutines.Load()),
 		EndGoroutines:          endGoroutines,
+		PeakFastQueued:         int(peakFastQueued.Load()),
+		PeakSlowQueued:         int(peakSlowQueued.Load()),
+		PeakYouTubeSlowQueued:  int(peakYouTubeSlowQueued.Load()),
 		FastUpstreams:          fastUpstreamCalls.Load(),
 		SlowUpstreams:          slowUpstreamCalls.Load(),
-		ShanghaiHits:           shanghaiHits.Load(),
-		ShanghaiMisses:         shanghaiMisses.Load(),
+		ShanghaiHits:           shHits,
+		ShanghaiMisses:         shMisses,
+		ShanghaiFallbackPct:    shFallbackPct,
 		ShanghaiDouyinHits:     shanghaiDouyinHits.Load(),
 		ShanghaiBilibiliHits:   shanghaiBilibiliHits.Load(),
 		ShanghaiBilibiliMisses: shanghaiBilibiliMisses.Load(),
+		CacheHits:              statsSnap.Cache.Total.Hits,
+		CacheStaleHits:         statsSnap.Cache.Total.StaleHits,
+		CacheMisses:            statsSnap.Cache.Total.Misses,
+		SingleflightShared:     statsSnap.Cache.Total.SingleflightShared,
+		CacheEntries:           statsSnap.Cache.Entries,
+		CacheBytes:             statsSnap.Cache.Bytes,
+		OpenCircuitBreakers:    openCBs,
+		EJSPoolWarmHits:        statsSnap.YouTubeHelper.EJSPool.PoolWarmHits,
+		EJSPoolCompiles:        statsSnap.YouTubeHelper.EJSPool.PoolCompiles,
+		EJSPoolColdSpawns:      statsSnap.YouTubeHelper.EJSPool.ColdSpawns,
 	}, nil
+}
+
+// assessSteadyState distinguishes true sustainable fixed-load steady state from
+// short-window burst+drain artifacts where queues accumulate faster than drain.
+func assessSteadyState(overall, fast, slow classSummary, sendSec, drainSec, maxSimLatSec, shFallbackPct float64) (bool, string) {
+	var reasons []string
+	if sendSec < 15.0 {
+		reasons = append(reasons, fmt.Sprintf("short_window=%.1fs<15s", sendSec))
+	}
+	if overall.OtherErr > 0 {
+		reasons = append(reasons, fmt.Sprintf("other_err=%d", overall.OtherErr))
+	}
+	if overall.R429Pct > 1.0 {
+		reasons = append(reasons, fmt.Sprintf("rate_limited=%.1f%%", overall.R429Pct))
+	}
+	drainLimit := maxSimLatSec*1.5 + 1.0
+	if drainSec > drainLimit {
+		reasons = append(reasons, fmt.Sprintf("drain_backlog=%.1fs>%.1fs", drainSec, drainLimit))
+	}
+	if slow.OK >= 8 && slow.FirstHalfOKP95MS > 0 && slow.SecondHalfOKP95MS > slow.FirstHalfOKP95MS*1.5+500 {
+		reasons = append(reasons, fmt.Sprintf("slow_p95_drift=%.0f->%.0fms", slow.FirstHalfOKP95MS, slow.SecondHalfOKP95MS))
+	}
+	if fast.OK >= 12 && fast.FirstHalfOKP95MS > 0 && fast.SecondHalfOKP95MS > fast.FirstHalfOKP95MS*1.5+200 {
+		reasons = append(reasons, fmt.Sprintf("fast_p95_drift=%.0f->%.0fms", fast.FirstHalfOKP95MS, fast.SecondHalfOKP95MS))
+	}
+	if shFallbackPct > 2.0 {
+		reasons = append(reasons, fmt.Sprintf("shanghai_fallback=%.1f%%", shFallbackPct))
+	}
+	if len(reasons) == 0 {
+		return true, "steady"
+	}
+	return false, strings.Join(reasons, "; ")
 }
 
 func percentileSorted(sorted []float64, p float64) float64 {
@@ -1327,23 +1502,25 @@ func printMarkdownReport(out io.Writer, cfg config, results []tierResult) {
 		}
 		return
 	}
-	fmt.Fprintln(out, "| Target RPS | Send RPS | Total Reqs | 200 OK % | 429 % | Other Err % | All p50 / p95 (ms) | 200-OK p50 / p95 (ms) | Fast 200 % (OK p95) | Slow 200 % (OK p95) | Peak Heap / Sys (MiB) | Peak / End Goroutines |")
-	fmt.Fprintln(out, "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+	fmt.Fprintln(out, "| Target RPS | Send / Goodput RPS | Send / Drain (s) | Steady? | 200 OK % | 429 % | Fast 200 % (OK p95) | Slow 200 % (1H→2H p95) | SH Fallback % | Peak Heap / Tree RSS (MiB) | Peak Q (F/S/YT) |")
+	fmt.Fprintln(out, "| ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
 	for _, r := range results {
-		fmt.Fprintf(out, "| %.0f | %.1f | %d | %.2f%% | %.2f%% | %.2f%% | %.1f / %.1f | %.1f / %.1f | %.2f%% (%.1fms) | %.2f%% (%.1fms) | %.2f / %.2f | %d / %d |\n",
+		steadyLabel := "NO"
+		if r.SteadyState {
+			steadyLabel = "YES"
+		}
+		fmt.Fprintf(out, "| %.0f | %.1f / %.1f | %.1f / %.1f | %s | %.2f%% | %.2f%% | %.2f%% (%.0fms) | %.2f%% (%.0f→%.0fms) | %.1f%% | %.1f / %.1f | %d/%d/%d |\n",
 			r.TargetRPS,
-			r.AchievedRPS,
-			r.Overall.Requests,
+			r.AchievedRPS, r.EffectiveThroughputRPS,
+			r.SendDurationSec, r.DrainSec,
+			steadyLabel,
 			r.Overall.OKPct,
 			r.Overall.R429Pct,
-			r.Overall.OtherPct,
-			r.Overall.P50MS, r.Overall.P95MS,
-			r.Overall.OKP50MS, r.Overall.OKP95MS,
 			r.Fast.OKPct, r.Fast.OKP95MS,
-			r.Slow.OKPct, r.Slow.OKP95MS,
-			r.PeakHeapAllocMiB, r.PeakSysMiB,
-			r.PeakGoroutines,
-			r.EndGoroutines,
+			r.Slow.OKPct, r.Slow.FirstHalfOKP95MS, r.Slow.SecondHalfOKP95MS,
+			r.ShanghaiFallbackPct,
+			r.PeakHeapAllocMiB, r.PeakTreeRSSMiB,
+			r.PeakFastQueued, r.PeakSlowQueued, r.PeakYouTubeSlowQueued,
 		)
 	}
 }

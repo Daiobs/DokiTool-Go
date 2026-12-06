@@ -30,17 +30,18 @@ const (
 	minEnvCacheMaxBytes  int64 = 4 << 20   // 4 MiB
 	maxCacheMaxBytes     int64 = 512 << 20 // 512 MiB
 
-	defaultCacheTTL              = 300 * time.Second
-	maxCacheTTL                  = 600 * time.Second
-	genericCacheTTL              = 60 * time.Second
-	defaultYouTubeParseCacheTTL  = 120 * time.Second
-	defaultStaleIfErrorTTL       = 600 * time.Second
-	defaultUpstreamBlockedNegTTL = 5 * time.Second
-	shanghaiFallbackCacheTTL     = 15 * time.Second
-	minCacheTTL                  = 10 * time.Second
-	expirySafetyMargin           = 60 * time.Second
-	staleExpiryHardMargin        = 15 * time.Second
-	contentUnavailableCacheTTL   = 10 * time.Second
+	defaultCacheTTL                  = 300 * time.Second
+	maxCacheTTL                      = 600 * time.Second
+	genericCacheTTL                  = 60 * time.Second
+	defaultYouTubeParseCacheTTL      = 120 * time.Second
+	defaultStaleIfErrorTTL           = 600 * time.Second
+	defaultUpstreamBlockedNegTTL     = 5 * time.Second
+	shanghaiFallbackCacheTTL         = 15 * time.Second
+	shanghaiOverloadFallbackCacheTTL = 60 * time.Second
+	minCacheTTL                      = 10 * time.Second
+	expirySafetyMargin               = 60 * time.Second
+	staleExpiryHardMargin            = 15 * time.Second
+	contentUnavailableCacheTTL       = 10 * time.Second
 )
 
 // CacheConfig bounds the in-process /api/parse and /api/resolve response cache.
@@ -176,6 +177,7 @@ type parseCache struct {
 	entries    map[cacheKey]*list.Element
 	inflight   map[cacheKey]*inflightCall
 	totalBytes int64
+	negEntries int
 }
 
 func newParseCache(cfg CacheConfig) (*parseCache, error) {
@@ -344,6 +346,37 @@ func (c *parseCache) putLocked(key cacheKey, res cachedResponse, freshUntil time
 }
 
 func (c *parseCache) putWithStaleLocked(key cacheKey, res cachedResponse, freshUntil, hardExpiresAt time.Time, isOK bool) {
+	c.putWithStaleAtLocked(key, res, freshUntil, hardExpiresAt, isOK, time.Time{})
+}
+
+func (c *parseCache) evictOldestNegativeLocked() bool {
+	if c.negEntries <= 0 {
+		return false
+	}
+	for elem := c.lru.Back(); elem != nil; elem = elem.Prev() {
+		if !elem.Value.(*cacheEntry).isOK {
+			c.removeElementLocked(elem)
+			return true
+		}
+	}
+	return false
+}
+
+func (c *parseCache) evictExpiredLocked(now time.Time) bool {
+	if now.IsZero() {
+		return false
+	}
+	for elem := c.lru.Back(); elem != nil; elem = elem.Prev() {
+		entry := elem.Value.(*cacheEntry)
+		if !now.Before(entry.hardExpiresAt) {
+			c.removeElementLocked(elem)
+			return true
+		}
+	}
+	return false
+}
+
+func (c *parseCache) putWithStaleAtLocked(key cacheKey, res cachedResponse, freshUntil, hardExpiresAt time.Time, isOK bool, now time.Time) {
 	if c == nil || c.cfg.Disabled {
 		return
 	}
@@ -357,7 +390,26 @@ func (c *parseCache) putWithStaleLocked(key cacheKey, res cachedResponse, freshU
 	if size > c.cfg.MaxBytes {
 		return
 	}
+	// Cap negative entries at 25% of MaxEntries (at least 1) so 404/WAF scans
+	// cannot flood out hot OK entries.
+	if !isOK {
+		maxNeg := c.cfg.MaxEntries / 4
+		if maxNeg < 1 {
+			maxNeg = 1
+		}
+		for c.negEntries >= maxNeg {
+			if !c.evictOldestNegativeLocked() {
+				break
+			}
+		}
+	}
 	for c.lru.Len() >= c.cfg.MaxEntries || c.totalBytes+size > c.cfg.MaxBytes {
+		if c.evictExpiredLocked(now) {
+			continue
+		}
+		if c.evictOldestNegativeLocked() {
+			continue
+		}
 		back := c.lru.Back()
 		if back == nil {
 			return
@@ -369,6 +421,12 @@ func (c *parseCache) putWithStaleLocked(key cacheKey, res cachedResponse, freshU
 			if back == nil {
 				return
 			}
+			backEntry = back.Value.(*cacheEntry)
+		}
+		// Never allow a short-lived negative cache entry to evict an active fresh
+		// OK entry when the cache is already filled with valid positive hits.
+		if !isOK && backEntry.isOK && !now.IsZero() && now.Before(backEntry.freshUntil) {
+			return
 		}
 		c.removeElementLocked(back)
 	}
@@ -386,12 +444,18 @@ func (c *parseCache) putWithStaleLocked(key cacheKey, res cachedResponse, freshU
 	elem := c.lru.PushFront(entry)
 	c.entries[key] = elem
 	c.totalBytes += size
+	if !isOK {
+		c.negEntries++
+	}
 }
 
 func (c *parseCache) removeElementLocked(elem *list.Element) {
 	entry := c.lru.Remove(elem).(*cacheEntry)
 	delete(c.entries, entry.key)
 	c.totalBytes -= entry.size
+	if !entry.isOK && c.negEntries > 0 {
+		c.negEntries--
+	}
 }
 
 // purgePlatforms evicts all cached entries (both fresh and stale) belonging to
@@ -608,6 +672,17 @@ func computeCacheDeadlines(
 	shanghaiFallback bool,
 	policy RuntimeCachePolicy,
 ) (freshUntil, hardExpiresAt time.Time, ok bool) {
+	return computeCacheDeadlinesWithFallback(platform, payload, now, shanghaiFallback, false, policy)
+}
+
+func computeCacheDeadlinesWithFallback(
+	platform string,
+	payload unified.Object,
+	now time.Time,
+	shanghaiFallback bool,
+	shanghaiOverload bool,
+	policy RuntimeCachePolicy,
+) (freshUntil, hardExpiresAt time.Time, ok bool) {
 	switch unified.Str(payload["code"]) {
 	case "CONTENT_UNAVAILABLE":
 		until := now.Add(contentUnavailableCacheTTL)
@@ -651,8 +726,17 @@ func computeCacheDeadlines(
 	if platform == "youtube" && policy.YouTubeParseTTL > 0 && freshTTL > policy.YouTubeParseTTL {
 		freshTTL = policy.YouTubeParseTTL
 	}
-	if shanghaiFallback && traits.shanghaiFallbackShortTTL && freshTTL > shanghaiFallbackCacheTTL {
-		freshTTL = shanghaiFallbackCacheTTL
+	if shanghaiFallback && traits.shanghaiFallbackShortTTL {
+		capTTL := shanghaiFallbackCacheTTL
+		if shanghaiOverload {
+			// Healthy Shanghai workers under transient queue saturation use a
+			// 60s degraded TTL instead of 15s to prevent metastable 40x
+			// thundering-herd re-expiry loops while still healing within 1m.
+			capTTL = shanghaiOverloadFallbackCacheTTL
+		}
+		if freshTTL > capTTL {
+			freshTTL = capTTL
+		}
 	}
 
 	freshUntil = now.Add(freshTTL)

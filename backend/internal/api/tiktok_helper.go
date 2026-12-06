@@ -2,8 +2,6 @@ package api
 
 import (
 	"context"
-	"errors"
-	"io"
 	"net/http"
 	"time"
 
@@ -23,6 +21,9 @@ func (h *Handler) SetTikTokFinalizer(finalizer TikTokFinalizer) {
 		return
 	}
 	h.tiktokFinalizer = finalizer
+	if setter, ok := finalizer.(interface{ SetStrictContractValidation(bool) }); ok {
+		setter.SetStrictContractValidation(h.strictContractValidation.Load())
+	}
 }
 
 const (
@@ -67,44 +68,14 @@ func (h *Handler) serveTikTokHelper(w http.ResponseWriter, r *http.Request) {
 		sendError(w, http.StatusUnsupportedMediaType, "仅支持 application/json 请求体")
 		return
 	}
-	if r.Body == nil {
-		if r.ProtoMajor == 1 {
-			r.Close = true
-			w.Header().Set("Connection", "close")
+	body, preRead := preReadFinalizeBodyFromContext(r.Context())
+	if !preRead {
+		var ok bool
+		body, ok = readBoundedFinalizeBody(w, r, maxTikTokFinalizeBodyBytes, h.tiktokFinalizeReadTimeout())
+		if !ok {
+			return
 		}
-		sendError(w, 400, "请求体不能为空")
-		return
 	}
-	controller := http.NewResponseController(w)
-	_ = controller.SetReadDeadline(time.Now().Add(h.tiktokFinalizeReadTimeout()))
-	limitedBody := http.MaxBytesReader(w, r.Body, maxTikTokFinalizeBodyBytes)
-	body, err := io.ReadAll(limitedBody)
-	if err != nil {
-		if r.ProtoMajor == 1 {
-			r.Close = true
-			w.Header().Set("Connection", "close")
-		}
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			sendError(w, http.StatusRequestEntityTooLarge, "请求体超出 512 KiB 限制")
-		} else {
-			sendError(w, 400, "读取请求体失败")
-		}
-		if r.ProtoMajor == 1 {
-			_ = controller.SetReadDeadline(time.Now())
-		}
-		_ = limitedBody.Close()
-		return
-	}
-	if err := limitedBody.Close(); err != nil {
-		if r.ProtoMajor == 1 {
-			r.Close = true
-			w.Header().Set("Connection", "close")
-		}
-		sendError(w, 400, "读取请求体失败")
-		return
-	}
-	_ = controller.SetReadDeadline(time.Time{})
 	debug, _ := queryValue(r.URL.RawQuery, "debug")
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()

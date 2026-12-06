@@ -727,6 +727,7 @@ func ApplyRuntimeConfigWithHook(
 	if adm != nil {
 		adm.youtubeSlow.updateLimits(norm.YTDLP.YouTubeSlots, norm.YTDLP.YouTubeQueueSize, norm.YTDLP.YouTubeQueueWait)
 		adm.slow.updateLimits(norm.YTDLP.SocialSlots, norm.YTDLP.SocialQueueSize, norm.YTDLP.SocialQueueWait)
+		adm.slow.updatePerPlatformLimit(slowPerPlatformLimit(norm.YTDLP.SocialSlots))
 		adm.genericSlow.updateLimits(norm.YTDLP.GenericSlots, norm.YTDLP.GenericQueueSize, norm.YTDLP.GenericQueueWait)
 		adm.youtubeEJS.updateLimits(norm.YTDLP.YouTubeEJSConcurrency, norm.YTDLP.YouTubeEJSQueueSize, norm.YTDLP.YouTubeEJSQueueWait)
 		adm.updateFastPerPlatformLimit(norm.FastPool.PerPlatformMaxConcurrency)

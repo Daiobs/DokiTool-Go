@@ -55,7 +55,8 @@ func (p *Parser) Finalize(ctx context.Context, body []byte, debug bool) (unified
 		return unified.ContractError("UPSTREAM_TIMEOUT", "TikTok 解析超时，请稍后重试", true), http.StatusGatewayTimeout
 	}
 	now := p.now().Unix()
-	payload, status := FinalizePayload(ctx, body, now, debug)
+	strict := p != nil && p.strictContractValidation.Load()
+	payload, status := finalizePayloadWithStrict(ctx, body, now, debug, strict)
 	if p != nil {
 		if status == http.StatusOK && unified.Str(payload["code"]) == "OK" {
 			p.finalizeOK.Add(1)
@@ -69,6 +70,10 @@ func (p *Parser) Finalize(ctx context.Context, body []byte, debug bool) (unified
 // FinalizePayload validates and formats an untrusted TikTok client-assisted
 // payload at a deterministic timestamp without making any network requests.
 func FinalizePayload(ctx context.Context, body []byte, now int64, debug bool) (unified.Object, int) {
+	return finalizePayloadWithStrict(ctx, body, now, debug, false)
+}
+
+func finalizePayloadWithStrict(ctx context.Context, body []byte, now int64, debug, strict bool) (unified.Object, int) {
 	if ctx != nil && ctx.Err() != nil {
 		return unified.ContractError("UPSTREAM_TIMEOUT", "TikTok 解析超时，请稍后重试", true), http.StatusGatewayTimeout
 	}
@@ -151,7 +156,7 @@ func FinalizePayload(ctx context.Context, body []byte, now int64, debug bool) (u
 		if !ok {
 			return unified.ContractError("NO_MEDIA", "该 TikTok 图文未提供可用的公开图片资源", false), http.StatusNotFound
 		}
-		return finalizePublicEnvelope(ctx, payload, now, debug)
+		return finalizePublicEnvelopeWithStrict(ctx, payload, now, debug, strict)
 	}
 
 	// Video Mode: bind every submitted play_url strictly to selected candidates.
@@ -198,18 +203,24 @@ func FinalizePayload(ctx context.Context, body []byte, now int64, debug bool) (u
 		if !ok {
 			return unified.ContractError("NO_MEDIA", "该 TikTok 作品未找到可下载的媒体资源", false), http.StatusNotFound
 		}
-		return finalizePublicEnvelope(ctx, payload, now, debug)
+		return finalizePublicEnvelopeWithStrict(ctx, payload, now, debug, strict)
 	}
 
 	return unified.ContractError("NO_MEDIA", "该 TikTok 作品未找到可下载的媒体资源", false), http.StatusNotFound
 }
 
 func finalizePublicEnvelope(ctx context.Context, payload unified.Object, now int64, debug bool) (unified.Object, int) {
+	return finalizePublicEnvelopeWithStrict(ctx, payload, now, debug, false)
+}
+
+func finalizePublicEnvelopeWithStrict(ctx context.Context, payload unified.Object, now int64, debug, strict bool) (unified.Object, int) {
 	if ctx != nil && ctx.Err() != nil {
 		return unified.ContractError("UPSTREAM_TIMEOUT", "TikTok 解析超时，请稍后重试", true), http.StatusGatewayTimeout
 	}
-	if err := unified.ValidateEnvelopeAt(payload, now); err != nil {
-		return unified.ContractError("INTERNAL_ERROR", "解析接口合同校验失败", false), http.StatusInternalServerError
+	if strict {
+		if err := unified.ValidateEnvelopeAt(payload, now); err != nil {
+			return unified.ContractError("INTERNAL_ERROR", "解析接口合同校验失败", false), http.StatusInternalServerError
+		}
 	}
 	payload = unified.PublicView(payload, debug, now)
 	if err := unified.ValidateEnvelopeAt(payload, now); err != nil {

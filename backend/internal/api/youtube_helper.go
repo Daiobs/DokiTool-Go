@@ -79,11 +79,85 @@ const (
 	defaultYouTubeFinalizeReadTimeout = 5 * time.Second
 )
 
+type preReadFinalizeBodyKey struct{}
+
+func withPreReadFinalizeBody(ctx context.Context, body []byte) context.Context {
+	return context.WithValue(ctx, preReadFinalizeBodyKey{}, body)
+}
+
+func preReadFinalizeBodyFromContext(ctx context.Context) ([]byte, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	body, ok := ctx.Value(preReadFinalizeBodyKey{}).([]byte)
+	return body, ok
+}
+
+// readBoundedFinalizeBody reads up to maxBytes within timeout, closing the
+// HTTP/1.1 connection and writing the canonical 400/413 envelope on failure.
+func readBoundedFinalizeBody(w http.ResponseWriter, r *http.Request, maxBytes int64, timeout time.Duration) ([]byte, bool) {
+	if r.Body == nil {
+		if r.ProtoMajor == 1 {
+			r.Close = true
+			w.Header().Set("Connection", "close")
+		}
+		sendError(w, 400, "请求体不能为空")
+		return nil, false
+	}
+	controller := http.NewResponseController(w)
+	_ = controller.SetReadDeadline(time.Now().Add(timeout))
+	limitedBody := http.MaxBytesReader(w, r.Body, maxBytes)
+	body, err := io.ReadAll(limitedBody)
+	if err != nil {
+		if r.ProtoMajor == 1 {
+			r.Close = true
+			w.Header().Set("Connection", "close")
+		}
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			sendError(w, http.StatusRequestEntityTooLarge, "请求体超出 512 KiB 限制")
+		} else {
+			sendError(w, 400, "读取请求体失败")
+		}
+		if r.ProtoMajor == 1 {
+			_ = controller.SetReadDeadline(time.Now())
+		}
+		_ = limitedBody.Close()
+		return nil, false
+	}
+	if err := limitedBody.Close(); err != nil {
+		if r.ProtoMajor == 1 {
+			r.Close = true
+			w.Header().Set("Connection", "close")
+		}
+		sendError(w, 400, "读取请求体失败")
+		return nil, false
+	}
+	_ = controller.SetReadDeadline(time.Time{})
+	return body, true
+}
+
 func (h *Handler) youtubeFinalizeReadTimeout() time.Duration {
 	if h != nil && h.finalizeReadTimeout > 0 {
 		return h.finalizeReadTimeout
 	}
 	return defaultYouTubeFinalizeReadTimeout
+}
+
+// FinalizeReadTimeout exposes the configured bounded read deadline for
+// pre-admission finalize body buffering so slow POSTs never hold execution slots.
+func (h *Handler) FinalizeReadTimeout() time.Duration {
+	return h.youtubeFinalizeReadTimeout()
+}
+
+// HasYouTubeHelper reports whether /api/youtube/* endpoints are registered.
+func (h *Handler) HasYouTubeHelper() bool {
+	return h != nil && h.youtubeHelper != nil
+}
+
+// HasTikTokFinalizer reports whether /api/tiktok/finalize is registered.
+func (h *Handler) HasTikTokFinalizer() bool {
+	return h != nil && h.tiktokFinalizer != nil
 }
 
 func (h *Handler) serveYouTubeHelper(w http.ResponseWriter, r *http.Request) {
@@ -129,44 +203,14 @@ func (h *Handler) serveYouTubeHelper(w http.ResponseWriter, r *http.Request) {
 			sendError(w, http.StatusUnsupportedMediaType, "仅支持 application/json 请求体")
 			return
 		}
-		if r.Body == nil {
-			if r.ProtoMajor == 1 {
-				r.Close = true
-				w.Header().Set("Connection", "close")
+		body, preRead := preReadFinalizeBodyFromContext(r.Context())
+		if !preRead {
+			var ok bool
+			body, ok = readBoundedFinalizeBody(w, r, maxYouTubeFinalizeBodyBytes, h.youtubeFinalizeReadTimeout())
+			if !ok {
+				return
 			}
-			sendError(w, 400, "请求体不能为空")
-			return
 		}
-		controller := http.NewResponseController(w)
-		_ = controller.SetReadDeadline(time.Now().Add(h.youtubeFinalizeReadTimeout()))
-		limitedBody := http.MaxBytesReader(w, r.Body, maxYouTubeFinalizeBodyBytes)
-		body, err := io.ReadAll(limitedBody)
-		if err != nil {
-			if r.ProtoMajor == 1 {
-				r.Close = true
-				w.Header().Set("Connection", "close")
-			}
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
-				sendError(w, http.StatusRequestEntityTooLarge, "请求体超出 512 KiB 限制")
-			} else {
-				sendError(w, 400, "读取请求体失败")
-			}
-			if r.ProtoMajor == 1 {
-				_ = controller.SetReadDeadline(time.Now())
-			}
-			_ = limitedBody.Close()
-			return
-		}
-		if err := limitedBody.Close(); err != nil {
-			if r.ProtoMajor == 1 {
-				r.Close = true
-				w.Header().Set("Connection", "close")
-			}
-			sendError(w, 400, "读取请求体失败")
-			return
-		}
-		_ = controller.SetReadDeadline(time.Time{})
 		debug, _ := queryValue(r.URL.RawQuery, "debug")
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()

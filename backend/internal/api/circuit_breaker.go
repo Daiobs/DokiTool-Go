@@ -47,11 +47,9 @@ func platformDisplayName(platform string) string {
 	return platform
 }
 
-// isCircuitBreakerFailure reports whether code represents a genuine upstream or
-// system failure eligible to trip the platform circuit breaker.
-// User input errors and content-level states (INVALID_INPUT, UNSUPPORTED_PLATFORM,
-// NO_MEDIA, CONTENT_UNAVAILABLE, UPSTREAM_BLOCKED, UNAUTHORIZED, RATE_LIMITED)
-// are strictly excluded to prevent false positives.
+// isCircuitBreakerFailure reports whether code alone represents a genuine
+// upstream or system failure eligible to trip the platform circuit breaker.
+// Content-level states and non-retryable outcomes remain neutral.
 func isCircuitBreakerFailure(code string) bool {
 	switch code {
 	case "UPSTREAM_TIMEOUT", "UPSTREAM_UNAVAILABLE", "UPSTREAM_INVALID_RESPONSE", "INTERNAL_ERROR":
@@ -59,6 +57,17 @@ func isCircuitBreakerFailure(code string) bool {
 	default:
 		return false
 	}
+}
+
+// isCircuitBreakerOutcomeFailure extends isCircuitBreakerFailure to include
+// retryable upstream egress blocks (HTTP 429 RATE_LIMITED and retryable IP/WAF
+// UPSTREAM_BLOCKED), while keeping non-retryable content blocks (DRM, login,
+// private, region-restricted) and caller-scoped throttles strictly neutral.
+func isCircuitBreakerOutcomeFailure(code string, retryable bool) bool {
+	if isCircuitBreakerFailure(code) {
+		return true
+	}
+	return retryable && (code == "RATE_LIMITED" || code == "UPSTREAM_BLOCKED")
 }
 
 type circuitSample struct {
@@ -321,8 +330,16 @@ func (m *circuitBreakerManager) Allow(platform string, now time.Time) (allowed b
 	}
 }
 
-// Finish records the outcome of a live upstream execution and releases any half-open probe slot.
+// Finish records the outcome of a live upstream execution (non-retryable
+// default for neutral codes) and releases any half-open probe slot.
 func (m *circuitBreakerManager) Finish(platform, code string, halfOpenGen uint64, now time.Time) {
+	m.FinishOutcome(platform, code, false, halfOpenGen, now)
+}
+
+// FinishOutcome records the outcome of a live upstream execution including its
+// retryable flag so retryable upstream 429 / WAF blocks isolate the affected
+// platform without false-tripping on non-retryable content restrictions.
+func (m *circuitBreakerManager) FinishOutcome(platform, code string, retryable bool, halfOpenGen uint64, now time.Time) {
 	if m == nil {
 		return
 	}
@@ -363,10 +380,10 @@ func (m *circuitBreakerManager) Finish(platform, code string, halfOpenGen uint64
 		return
 	}
 
-	if !isCircuitBreakerFailure(code) {
-		// Neutral user/content outcomes (NO_MEDIA, CONTENT_UNAVAILABLE, UPSTREAM_BLOCKED,
-		// INVALID_INPUT, UNAUTHORIZED, RATE_LIMITED, canceled) never trip the breaker
-		// and never break recovery streaks.
+	if !isCircuitBreakerOutcomeFailure(code, retryable) {
+		// Neutral user/content outcomes (NO_MEDIA, CONTENT_UNAVAILABLE, non-retryable
+		// UPSTREAM_BLOCKED, INVALID_INPUT, UNAUTHORIZED, canceled) never trip the
+		// breaker and never break recovery streaks.
 		return
 	}
 

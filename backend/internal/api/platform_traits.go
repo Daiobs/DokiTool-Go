@@ -54,7 +54,43 @@ const PlatformGeneric = "ytdlp_generic"
 func normalizeInstagramCacheURL(source string) (string, string, string, string, bool, bool) {
 	if _, canonical, ok := urlpolicy.ExtractInstagramPostTarget(source); ok {
 		if cu, parseErr := url.Parse(canonical); parseErr == nil {
-			return "https", "www.instagram.com", cu.EscapedPath(), "", false, true
+			return "https", "www.instagram.com", cu.EscapedPath(), "", true, true
+		}
+	}
+	return "", "", "", "", false, false
+}
+
+func normalizeXCacheURL(source string) (string, string, string, string, bool, bool) {
+	if _, canonical, ok := urlpolicy.ExtractXStatusTarget(source); ok {
+		if cu, parseErr := url.Parse(canonical); parseErr == nil {
+			return "https", "x.com", cu.EscapedPath(), "", true, true
+		}
+	}
+	return "", "", "", "", false, false
+}
+
+func normalizeWeiboCacheURL(source string) (string, string, string, string, bool, bool) {
+	if canonical, ok := urlpolicy.ExtractWeiboCacheTarget(source); ok {
+		if cu, parseErr := url.Parse(canonical); parseErr == nil {
+			return "https", cu.Hostname(), cu.EscapedPath(), cu.RawQuery, true, true
+		}
+	}
+	return "", "", "", "", false, false
+}
+
+func normalizeKuaishouCacheURL(source string) (string, string, string, string, bool, bool) {
+	if _, canonical, ok := urlpolicy.ExtractKuaishouPhotoTarget(source); ok {
+		if cu, parseErr := url.Parse(canonical); parseErr == nil {
+			return "https", "c.kuaishou.com", cu.EscapedPath(), "", true, true
+		}
+	}
+	return "", "", "", "", false, false
+}
+
+func normalizeToutiaoCacheURL(source string) (string, string, string, string, bool, bool) {
+	if _, canonical, ok := urlpolicy.ExtractToutiaoVideoTarget(source); ok {
+		if cu, parseErr := url.Parse(canonical); parseErr == nil {
+			return "https", "www.toutiao.com", cu.EscapedPath(), "", true, true
 		}
 	}
 	return "", "", "", "", false, false
@@ -120,6 +156,15 @@ var platformTraits = map[string]platformTrait{
 	"tiktok": {
 		normalizeCacheURL: normalizeTikTokCacheURL,
 	},
+	"weibo": {
+		normalizeCacheURL: normalizeWeiboCacheURL,
+	},
+	"kuaishou": {
+		normalizeCacheURL: normalizeKuaishouCacheURL,
+	},
+	"toutiao": {
+		normalizeCacheURL: normalizeToutiaoCacheURL,
+	},
 	"x": {
 		slowEngine:      true,
 		strictInput2048: true,
@@ -134,6 +179,7 @@ var platformTraits = map[string]platformTrait{
 			"m.twitter.com":      "x.com",
 			"t.co":               "t.co",
 		},
+		normalizeCacheURL: normalizeXCacheURL,
 	},
 	"youtube": {
 		slowEngine:        true,

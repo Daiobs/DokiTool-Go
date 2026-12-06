@@ -48,13 +48,14 @@ type Parser struct {
 	proxyConfigured bool
 	transportMode   string
 
-	hydrationOK     atomic.Uint64
-	wafBlocked      atomic.Uint64
-	contentNotFound atomic.Uint64
-	play302OK       atomic.Uint64
-	play302Failed   atomic.Uint64
-	finalizeOK      atomic.Uint64
-	finalizeFailed  atomic.Uint64
+	hydrationOK              atomic.Uint64
+	wafBlocked               atomic.Uint64
+	contentNotFound          atomic.Uint64
+	play302OK                atomic.Uint64
+	play302Failed            atomic.Uint64
+	finalizeOK               atomic.Uint64
+	finalizeFailed           atomic.Uint64
+	strictContractValidation atomic.Bool
 }
 
 // New constructs a TikTok parser with bounded shortlink caching (2048 entries, 1h TTL)
@@ -105,6 +106,23 @@ func (p *Parser) WithProxyConfigured(configured bool) *Parser {
 	}
 	p.proxyConfigured = configured
 	return p
+}
+
+// SetStrictContractValidation toggles redundant pre-PublicView validation in
+// Finalize; post-PublicView egress validation remains unconditional.
+func (p *Parser) SetStrictContractValidation(strict bool) {
+	if p == nil {
+		return
+	}
+	p.strictContractValidation.Store(strict)
+}
+
+// StrictContractValidation reports whether redundant pre-PublicView validation is enabled.
+func (p *Parser) StrictContractValidation() bool {
+	if p == nil {
+		return false
+	}
+	return p.strictContractValidation.Load()
 }
 
 // WithTransportMode records the configured hydration transport mode
@@ -179,6 +197,9 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 
 	if !p.proxyConfigured && p.limiter != nil {
 		if !p.limiter.Allow(p.now()) {
+			// Local direct-mode self-throttle protects upstream egress rate and
+			// must not trip the shared platform circuit breaker.
+			unified.MarkCallerScopedFailure(ctx)
 			return unified.ContractError("RATE_LIMITED", "TikTok 直连解析频率受限，请稍后重试", true), nil
 		}
 	}

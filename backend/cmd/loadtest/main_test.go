@@ -12,6 +12,8 @@ import (
 func TestParseConfigBoundsValidation(t *testing.T) {
 	badCases := [][]string{
 		{"-profile", "unknown"},
+		{"-warmup", "-1s"},
+		{"-warmup", "11m"},
 		{"-duration", "0s"},
 		{"-duration", "31m"},
 		{"-fast-latency", "-1ms"},
@@ -117,6 +119,12 @@ func TestLoadtestProfilesSmokeLoopbackOnly(t *testing.T) {
 		if r.Overall.OtherErr != 0 {
 			t.Fatalf("expected zero non-429 errors for %s, got %d", profile, r.Overall.OtherErr)
 		}
+		if r.SendDurationSec <= 0 || r.EffectiveThroughputRPS <= 0 {
+			t.Fatalf("expected positive SendDurationSec & EffectiveThroughputRPS for %s, got send=%.3f eff=%.2f", profile, r.SendDurationSec, r.EffectiveThroughputRPS)
+		}
+		if r.RSSSamples < 2 || r.PeakTreeRSSMiB <= 0 {
+			t.Fatalf("expected continuous process-tree RSS sampling (>=2 samples) for %s, got samples=%d peak=%.2f", profile, r.RSSSamples, r.PeakTreeRSSMiB)
+		}
 		if (profile == "current" || profile == "prod-calibrated") && (r.ShanghaiHits == 0 || r.ShanghaiBilibiliHits == 0) {
 			t.Fatalf("expected Shanghai PullBroker total and Bilibili hits > 0 in %s smoke run, got total=%d bilibili=%d", profile, r.ShanghaiHits, r.ShanghaiBilibiliHits)
 		}
@@ -131,5 +139,51 @@ func TestLoadtestProfilesSmokeLoopbackOnly(t *testing.T) {
 		if profile == "pre-pr5" && r.WeiboAnonRelay != 0 {
 			t.Fatalf("expected zero legacy Weibo relay URLs in pre-pr5, got %d", r.WeiboAnonRelay)
 		}
+	}
+}
+
+func TestLoadtestAdversarialScenariosLoopbackOnly(t *testing.T) {
+	if _, err := parseConfig([]string{"-scenario", "invalid-scenario"}); err == nil {
+		t.Fatal("expected invalid -scenario to fail validation")
+	}
+	for _, sc := range []string{"hot-stampede", "fault-isolation", "cache-penetration", "shared-nat"} {
+		var out bytes.Buffer
+		err := run([]string{"-scenario", sc, "-rps", "30", "-duration", "300ms", "-fast-latency", "10ms", "-slow-latency", "80ms", "-json"}, &out)
+		if err != nil {
+			t.Fatalf("scenario %s failed: %v", sc, err)
+		}
+		var results []tierResult
+		if err := json.Unmarshal(out.Bytes(), &results); err != nil || len(results) == 0 {
+			t.Fatalf("scenario %s json decode failed: err=%v len=%d", sc, err, len(results))
+		}
+		if results[0].Overall.Requests == 0 {
+			t.Fatalf("scenario %s recorded 0 requests", sc)
+		}
+		if results[0].RSSSamples < 2 || results[0].PeakTreeRSSMiB <= 0 {
+			t.Fatalf("scenario %s missing continuous process-tree RSS samples: samples=%d peak=%.2f", sc, results[0].RSSSamples, results[0].PeakTreeRSSMiB)
+		}
+	}
+}
+
+func TestAssessSteadyStateCriteria(t *testing.T) {
+	okFast := classSummary{OK: 50, FirstHalfOKP95MS: 600, SecondHalfOKP95MS: 620}
+	okSlow := classSummary{OK: 20, FirstHalfOKP95MS: 3500, SecondHalfOKP95MS: 3600}
+	okOverall := classSummary{Requests: 70, OK: 70}
+
+	if steady, notes := assessSteadyState(okOverall, okFast, okSlow, 30, 3.2, 3.5, 0.5); !steady {
+		t.Fatalf("expected steady=true, got false (%s)", notes)
+	}
+	if steady, _ := assessSteadyState(okOverall, okFast, okSlow, 6, 3.2, 3.5, 0.0); steady {
+		t.Fatal("expected 6s short burst window to be rejected as non-steady-state")
+	}
+	if steady, _ := assessSteadyState(okOverall, okFast, okSlow, 30, 12.5, 3.5, 0.0); steady {
+		t.Fatal("expected 12.5s drain backlog to be rejected as non-steady-state")
+	}
+	driftingSlow := classSummary{OK: 20, FirstHalfOKP95MS: 4000, SecondHalfOKP95MS: 11000}
+	if steady, _ := assessSteadyState(okOverall, okFast, driftingSlow, 30, 3.5, 3.5, 0.0); steady {
+		t.Fatal("expected drifting slow p95 (4s -> 11s) to be rejected as non-steady-state")
+	}
+	if steady, _ := assessSteadyState(okOverall, okFast, okSlow, 30, 3.2, 3.5, 18.0); steady {
+		t.Fatal("expected 18% Shanghai fallback to be rejected as non-steady-state")
 	}
 }
