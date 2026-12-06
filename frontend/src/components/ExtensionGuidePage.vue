@@ -7,6 +7,8 @@ import {
   LATEST_EXTENSION_VERSION,
   isExtensionVersionOutdated,
 } from "../core/extensionRelease";
+import { EXTENSION_DECLARED_PERMISSIONS } from "../core/extensionPermissions";
+import { copyTextToClipboard } from "../utils/clipboard";
 import { buildRoutePath } from "../seo/routes";
 import type { CorePlatformId } from "../seo/platformLandingTypes";
 
@@ -41,7 +43,7 @@ const emit = defineEmits<{
     },
   ): void;
   (e: "recheck-extension"): void;
-  (e: "copy-text", text: string): void;
+  (e: "copy-feedback", ok: boolean): void;
 }>();
 
 const CHROME_EXTENSIONS_URL = "chrome://extensions";
@@ -124,25 +126,10 @@ const verifyCommandWin = computed(
 );
 
 const declaredPermissions = computed(() =>
-  isEn.value
-    ? [
-        { name: "sidePanel", purpose: "Renders the native Chrome side panel UI next to your current tab." },
-        { name: "downloads", purpose: "Saves direct or locally muxed MP4/WebM/M4A files to your Downloads folder." },
-        { name: "downloads.open", purpose: "Powers the 'Show in folder' button for files downloaded by DokiTool." },
-        { name: "offscreen", purpose: "Runs OPFS + Mediabunny lossless muxing/HLS remuxing reliably in the background." },
-        { name: "declarativeNetRequestWithHostAccess", purpose: "Applies strict Referer/Origin headers exclusively to extension-initiated media downloads (never to normal browsing)." },
-        { name: "storage", purpose: "Stores your local preferences and sanitized task history inside browser storage." },
-        { name: "contextMenus", purpose: "Adds the optional right-click 'Parse link with DokiTool' menu entry." },
-      ]
-    : [
-        { name: "sidePanel", purpose: "提供原生 Chrome 侧边栏界面，与当前浏览标签页并行工作。" },
-        { name: "downloads", purpose: "将直连或本地无损合流后的 MP4/WebM/M4A 写入浏览器默认下载目录。" },
-        { name: "downloads.open", purpose: "用于点击已下载任务的「打开文件夹」定位本地文件。" },
-        { name: "offscreen", purpose: "在后台独立上下文中执行 OPFS + Mediabunny 无损合流与 HLS 封装，关闭侧边栏不断流。" },
-        { name: "declarativeNetRequestWithHostAccess", purpose: "仅对扩展自身发起的防盗链媒体下载请求附加来源头，绝不影响日常网页浏览。" },
-        { name: "storage", purpose: "本地保存扩展语言、设置偏好与脱敏任务历史（不上传云端）。" },
-        { name: "contextMenus", purpose: "提供右键选中链接/文本「使用 DokiTool 解析」快捷入口。" },
-      ],
+  EXTENSION_DECLARED_PERMISSIONS.map((entry) => ({
+    name: entry.name,
+    purpose: isEn.value ? entry.purposeEn : entry.purposeZh,
+  })),
 );
 
 const forbiddenGuarantees = computed(() =>
@@ -208,7 +195,7 @@ const faqs = computed(() =>
     ? [
         {
           q: "Why does DokiTool use Developer Mode instead of the Chrome Web Store?",
-          a: "Distributing an unpacked offline ZIP with a fixed extension ID lets us ship rapid upstream parser fixes without multi-day review delays while keeping browser handshake and local settings stable across upgrades. The ZIP archive itself is not independently signed: checking the SHA-256 on this page verifies download integrity, and independent publisher verification is available via the OpenSSH-signed release-manifest.json (.sig) and SLSA v1 provenance on GitHub Releases.",
+          a: "Distributing an unpacked offline ZIP with a fixed extension ID lets us ship rapid upstream parser fixes without multi-day review delays while keeping browser handshake and local settings stable across upgrades. The ZIP archive itself is not independently signed: compare your local file against the SHA-256 checksum published over HTTPS on this page (/helper/extension-version.json) to verify download integrity, and inspect manifest.json directly after extracting.",
         },
         {
           q: "Does the extension read my browser cookies or inject scripts into web pages?",
@@ -226,7 +213,7 @@ const faqs = computed(() =>
     : [
         {
           q: "为什么采用离线包开发者模式安装，而不是先上 Chrome 应用商店？",
-          a: "多平台接口更新频繁，离线解压包配合 manifest 固定扩展 ID 可在不等待数日审核的情况下及时发布修复，并保持网页握手与升级后的本地设置连续。ZIP 本身并非独立签名归档：核对本页 SHA-256 用于确认下载完整性；如需独立核验发行方真实性，可在 GitHub Releases 核验 OpenSSH 签名的 release-manifest.json（.sig）及 SLSA v1 证明所覆盖的同一 SHA-256。",
+          a: "多平台接口更新频繁，离线解压包配合 manifest 固定扩展 ID 可在不等待数日审核的情况下及时发布修复，并保持网页握手与升级后的本地设置连续。ZIP 本身并非独立签名归档：请将本机文件与官方 HTTPS 站点（/helper/extension-version.json）公布的 SHA-256 比对以核验下载完整性，并可在解压后直接查阅 manifest.json 核对权限。",
         },
         {
           q: "开启开发者模式加载扩展安全吗？会读取 Cookie 或注入脚本吗？",
@@ -244,37 +231,11 @@ const faqs = computed(() =>
 );
 
 const copyWithFeedback = async (key: string, text: string) => {
-  if (!text) return;
-  let ok = false;
-  try {
-    if (
-      typeof navigator !== "undefined" &&
-      navigator.clipboard &&
-      typeof navigator.clipboard.writeText === "function"
-    ) {
-      await navigator.clipboard.writeText(text);
-      ok = true;
-    }
-  } catch {
-    ok = false;
+  if (!text) {
+    emit("copy-feedback", false);
+    return;
   }
-  if (!ok && typeof document !== "undefined") {
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.setAttribute("readonly", "");
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
-    ta.style.pointerEvents = "none";
-    document.body.appendChild(ta);
-    ta.select();
-    try {
-      ok = document.execCommand("copy");
-    } catch {
-      ok = false;
-    } finally {
-      document.body.removeChild(ta);
-    }
-  }
+  const ok = await copyTextToClipboard(text);
   if (ok) {
     copiedKey.value = key;
     if (copiedTimer) clearTimeout(copiedTimer);
@@ -283,7 +244,7 @@ const copyWithFeedback = async (key: string, text: string) => {
       copiedTimer = undefined;
     }, 2000);
   }
-  emit("copy-text", text);
+  emit("copy-feedback", ok);
 };
 
 const copyPageLinkForDesktop = () => {
@@ -554,23 +515,10 @@ onUnmounted(() => {
 
         <p class="eg-integrity-note" data-extension-trust-note>
           <template v-if="isEn">
-            Verification boundary: the fixed ID comes from <code>manifest.json</code> <code>"key"</code> to keep web handshake and upgrade history stable (not standalone publisher auth). Matching the SHA-256 shown on this page verifies download integrity; for independent publisher authenticity, cross-check the same SHA-256 against the OpenSSH-signed <code>release-manifest.json</code> (<code>.sig</code>) or SLSA v1 provenance on
-            <a
-              href="https://github.com/Daiobs/DokiTool-Go/releases"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="eg-inline-link"
-            >GitHub Releases</a>.
+            Verification boundary: the fixed ID comes from <code>manifest.json</code> <code>"key"</code> to keep web handshake and overwrite-upgrade settings continuous (not standalone publisher authentication). Matching the ZIP SHA-256 published over HTTPS on <code>snap.dokitool.com</code> (<code>/helper/extension-version.json</code>) verifies download integrity in transit; because this is an unpacked MV3 archive, you can also inspect <code>manifest.json</code> directly after extracting.
           </template>
           <template v-else>
-            校验边界说明：固定扩展 ID 由 <code>manifest.json</code> 中的 <code>"key"</code> 字段派生，用于保持网页握手与覆盖升级时的本地设置连续，本身不单独构成发行方身份证明。核对本页展示的 ZIP SHA-256 可校验下载完整性；如需独立验证发行方真实性，请前往
-            <a
-              href="https://github.com/Daiobs/DokiTool-Go/releases"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="eg-inline-link"
-            >GitHub Releases</a>
-            比对 OpenSSH 签名的 <code>release-manifest.json</code>（<code>.sig</code>）或 SLSA v1 证明中的同一 SHA-256。
+            校验边界说明：固定扩展 ID 由 <code>manifest.json</code> 中的 <code>"key"</code> 字段派生，仅用于保持网页握手与覆盖升级时的本地设置连续，本身不单独构成发行方身份证明。将本机下载的 ZIP 与官方 HTTPS 站点（<code>/helper/extension-version.json</code>）公布的 SHA-256 比对可校验传输完整性；解压后也可直接查阅其中的 <code>manifest.json</code> 核对实际权限清单。
           </template>
         </p>
       </div>
@@ -1338,12 +1286,6 @@ onUnmounted(() => {
 .eg-integrity-note code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.72rem;
-}
-.eg-inline-link {
-  color: var(--eg-accent);
-  font-weight: 600;
-  text-decoration: underline;
-  text-underline-offset: 2px;
 }
 @media (max-width: 767px) {
   .eg-hero,

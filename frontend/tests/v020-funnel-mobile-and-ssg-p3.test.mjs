@@ -19,6 +19,13 @@ import {
 import { bootstrapHomeApp } from "../src/ssr/bootstrapHomeApp.ts";
 import { useExtensionRuntime } from "../src/composables/useExtensionRuntime.ts";
 import { triggerSubtitleBlobDownload } from "../src/core/media/subtitleController.ts";
+import { EXTENSION_DECLARED_PERMISSIONS } from "../src/core/extensionPermissions.ts";
+import { copyTextToClipboard } from "../src/utils/clipboard.ts";
+import {
+  EXPECTED_PERMISSIONS,
+  FORBIDDEN_PERMISSIONS,
+  createExtensionManifest,
+} from "../scripts/build-extension.mjs";
 
 test("extractShareUrl cleans emojis, zero-width chars, scheme-less short links, trailing punctuation, and multi-URL snippets", () => {
   // Adjacent Emoji & CJK
@@ -243,18 +250,204 @@ test("ExtensionGuidePage and platformLandingLoader enforce P3 #1 negative-cache 
   assert.match(loaderSrc, /shouldBypassNegativeCache/);
 });
 
-test("R20-07: extension guide, SEO routes, and llms.txt accurately distinguish download integrity from signed release-manifest provenance", async () => {
-  const [guideSrc, routesSrc, llmsSrc] = await Promise.all([
+test("B-1: ExtensionGuidePage declared permissions stay in exact 1:1 SSOT parity with build-extension.mjs and manifest.json", async () => {
+  const manifest = await createExtensionManifest({ devLoopback: false });
+  const displayedNames = EXTENSION_DECLARED_PERMISSIONS.map((entry) => entry.name);
+
+  assert.deepEqual(
+    displayedNames,
+    [...EXPECTED_PERMISSIONS],
+    "Displayed extension permissions must exactly match EXPECTED_PERMISSIONS in build-extension.mjs",
+  );
+  assert.deepEqual(
+    [...displayedNames].sort(),
+    [...manifest.permissions].sort(),
+    "Displayed extension permissions must exactly match shipped manifest.json permissions",
+  );
+  assert.equal(displayedNames.includes("tabs"), true, "Real tabs permission must be disclosed");
+  assert.equal(displayedNames.includes("downloads.open"), false, "Nonexistent downloads.open must not be listed");
+  for (const forbidden of FORBIDDEN_PERMISSIONS) {
+    assert.equal(displayedNames.includes(forbidden), false, `Forbidden permission ${forbidden} must not appear`);
+  }
+  for (const entry of EXTENSION_DECLARED_PERMISSIONS) {
+    assert.ok(entry.purposeZh.trim().length > 0, `${entry.name} requires Chinese purpose`);
+    assert.ok(entry.purposeEn.trim().length > 0, `${entry.name} requires English purpose`);
+    assert.equal(
+      /[\u4e00-\u9fff]/.test(entry.purposeEn),
+      false,
+      `${entry.name} English purpose must not leak CJK`,
+    );
+  }
+
+  const guideSrc = await readFile(
+    new URL("../src/components/ExtensionGuidePage.vue", import.meta.url),
+    "utf8",
+  );
+  assert.match(guideSrc, /EXTENSION_DECLARED_PERMISSIONS/);
+  assert.equal(guideSrc.includes("downloads.open"), false);
+});
+
+test("B-2 & R20-07: public extension guide, SEO routes, and llms.txt stay honest and private-repo safe", async () => {
+  const [guideSrc, modalSrc, routesSrc, llmsSrc, footerSrc, indexHtml] = await Promise.all([
     readFile(new URL("../src/components/ExtensionGuidePage.vue", import.meta.url), "utf8"),
+    readFile(new URL("../src/components/ExtensionDownloadModal.vue", import.meta.url), "utf8"),
     readFile(new URL("../src/seo/routes.ts", import.meta.url), "utf8"),
     readFile(new URL("../public/llms.txt", import.meta.url), "utf8"),
+    readFile(new URL("../src/components/FooterSection.vue", import.meta.url), "utf8"),
+    readFile(new URL("../index.html", import.meta.url), "utf8"),
   ]);
-  const combined = `${guideSrc}\n${routesSrc}\n${llmsSrc}`;
+  const combined = `${guideSrc}\n${modalSrc}\n${routesSrc}\n${llmsSrc}\n${footerSrc}\n${indexHtml}`;
+
+  // R20-07 honesty boundary: never overclaim ZIP signing or standalone publisher auth from fixed ID.
   assert.equal(/\bsigned\s+zip\b/i.test(combined), false, "must NOT claim the ZIP itself is signed");
   assert.equal(/公钥锁定/.test(combined), false, "must NOT imply manifest key alone authenticates publisher");
-  assert.match(guideSrc, /release-manifest\.json/);
-  assert.match(guideSrc, /SLSA v1/);
   assert.match(guideSrc, /data-extension-trust-note/);
-  assert.match(routesSrc, /release-manifest\.json/);
-  assert.match(llmsSrc, /release-manifest\.json/);
+  assert.match(guideSrc, /\/helper\/extension-version\.json/);
+
+  // B-2 private-repo compatibility: zero dead GitHub repo links or private-incompatible public verification promises.
+  assert.equal(
+    combined.includes("github.com/Daiobs/DokiTool-Go"),
+    false,
+    "public frontend surfaces must not embed Daiobs/DokiTool-Go links that 404 when repo turns private",
+  );
+  assert.equal(
+    /GitHub Releases?/i.test(combined),
+    false,
+    "public frontend surfaces must not direct visitors to GitHub Releases",
+  );
+  assert.equal(
+    /SLSA\s+v1/i.test(combined),
+    false,
+    "public frontend surfaces must not promise SLSA v1 public verification unavailable on GitHub Free Private",
+  );
+  assert.equal(
+    /release-manifest\.json/i.test(combined),
+    false,
+    "public frontend surfaces must not direct external visitors to private release-manifest.json verification",
+  );
+});
+
+test("B-3: copyTextToClipboard performs a single logical write with clean fallback and ExtensionGuidePage emits feedback-only events", async () => {
+  // 1. Primary Clipboard API succeeds -> called exactly once, no textarea fallback touched.
+  let writeCalls = 0;
+  let lastWritten = "";
+  let createElCalls = 0;
+  const okPrimary = await copyTextToClipboard("chrome://extensions", {
+    navigator: {
+      clipboard: {
+        writeText: async (text) => {
+          writeCalls += 1;
+          lastWritten = text;
+        },
+      },
+    },
+    document: {
+      createElement: () => {
+        createElCalls += 1;
+        throw new Error("fallback should not be invoked when primary clipboard succeeds");
+      },
+    },
+  });
+  assert.equal(okPrimary, true);
+  assert.equal(writeCalls, 1);
+  assert.equal(lastWritten, "chrome://extensions");
+  assert.equal(createElCalls, 0);
+
+  // 2. Primary Clipboard API rejects (e.g. iOS Safari / non-secure context), textarea fallback succeeds -> still 1 writeText attempt and returns true.
+  let fallbackWriteCalls = 0;
+  let appended = false;
+  let removed = false;
+  let selected = false;
+  let rangeArgs = null;
+  let execCmd = "";
+  const okFallback = await copyTextToClipboard("abc123", {
+    navigator: {
+      clipboard: {
+        writeText: async () => {
+          fallbackWriteCalls += 1;
+          throw new Error("NotAllowedError");
+        },
+      },
+    },
+    document: {
+      createElement: () => ({
+        value: "",
+        style: {},
+        setAttribute() {},
+        select() {
+          selected = true;
+        },
+        setSelectionRange(start, end) {
+          rangeArgs = [start, end];
+        },
+      }),
+      body: {
+        appendChild() {
+          appended = true;
+        },
+        removeChild() {
+          removed = true;
+        },
+      },
+      execCommand(cmd) {
+        execCmd = cmd;
+        return true;
+      },
+    },
+  });
+  assert.equal(okFallback, true);
+  assert.equal(fallbackWriteCalls, 1);
+  assert.equal(appended, true);
+  assert.equal(removed, true);
+  assert.equal(selected, true);
+  assert.deepEqual(rangeArgs, [0, 6]);
+  assert.equal(execCmd, "copy");
+
+  // 3. Both primary and fallback fail -> returns false cleanly and still removes textarea.
+  let removedOnFail = false;
+  const failRes = await copyTextToClipboard("abc123", {
+    navigator: {
+      clipboard: {
+        writeText: async () => {
+          throw new Error("denied");
+        },
+      },
+    },
+    document: {
+      createElement: () => ({
+        value: "",
+        style: {},
+        setAttribute() {},
+        select() {},
+      }),
+      body: {
+        appendChild() {},
+        removeChild() {
+          removedOnFail = true;
+        },
+      },
+      execCommand: () => false,
+    },
+  });
+  assert.equal(failRes, false);
+  assert.equal(removedOnFail, true);
+  assert.equal(await copyTextToClipboard("", {}), false);
+
+  // 4. Component wiring contract: ExtensionGuidePage emits feedback-only boolean and App.vue never double-writes clipboard.
+  const [guideSrc, appSrc] = await Promise.all([
+    readFile(new URL("../src/components/ExtensionGuidePage.vue", import.meta.url), "utf8"),
+    readFile(new URL("../src/App.vue", import.meta.url), "utf8"),
+  ]);
+  assert.match(guideSrc, /copyTextToClipboard\(/);
+  assert.match(guideSrc, /emit\("copy-feedback",\s*ok\)/);
+  assert.equal(guideSrc.includes('"copy-text"'), false, "ExtensionGuidePage must not emit copy-text to avoid parent re-writes");
+  assert.match(appSrc, /@copy-feedback="handleCopyFeedback"/);
+  assert.equal(appSrc.includes('@copy-text="copyUrl"'), false, "App.vue must not wire ExtensionGuidePage copy events to copyUrl");
+  const handlerMatch = appSrc.match(/const handleCopyFeedback = \(ok\) => \{[\s\S]*?\n\};/);
+  assert.ok(handlerMatch, "App.vue must define handleCopyFeedback");
+  assert.equal(
+    /navigator\.clipboard|writeText|copyTextToClipboard|execCommand/.test(handlerMatch[0]),
+    false,
+    "handleCopyFeedback must only display toast feedback and never perform a second clipboard write",
+  );
 });

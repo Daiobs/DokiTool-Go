@@ -523,13 +523,13 @@ export function buildExtensionHeadMeta(locale: AppLocale): PageHeadMeta {
     const title =
       "DokiTool Chrome MV3 Extension | Install, SHA-256 & Permission Audit";
     const description =
-      "Install the official zero-cookie DokiTool Chrome MV3 side panel extension (fixed ID ihamkldlkdibleacagiejklpfofapkpo) for YouTube 4K60 lossless muxing, Bilibili 1080P DASH, adaptive HLS MP4 remux, and referer-protected direct downloads — with download-integrity SHA-256 checksums, GitHub Release signed-manifest verification, and full permission transparency.";
+      "Install the official zero-cookie DokiTool Chrome MV3 side panel extension (fixed ID ihamkldlkdibleacagiejklpfofapkpo) for YouTube 4K60 lossless muxing, Bilibili 1080P DASH, adaptive HLS MP4 remux, and referer-protected direct downloads — with HTTPS-published ZIP SHA-256 download-integrity checksums and full manifest permission transparency.";
     const ogDescription =
-      "Official zero-cookie DokiTool Chrome MV3 extension with ZIP SHA-256 integrity checksums (covered by OpenSSH-signed release-manifest.json on GitHub Releases), 7 minimal permissions, zero content scripts, and desktop install & upgrade guide.";
+      "Official zero-cookie DokiTool Chrome MV3 extension with HTTPS-published ZIP SHA-256 integrity checksums (/helper/extension-version.json), 7 minimal manifest permissions, zero content scripts, and desktop install & upgrade guide.";
     const faqs = [
       {
         q: "Why does DokiTool use Developer Mode instead of the Chrome Web Store?",
-        a: "Distributing an unpacked offline ZIP with a fixed extension ID lets us ship rapid upstream parser fixes without multi-day review delays while keeping browser handshake and local settings stable across upgrades. The ZIP archive itself is not independently signed: checking the SHA-256 on this page verifies download integrity, and independent publisher verification is available via the OpenSSH-signed release-manifest.json (.sig) and SLSA v1 provenance on GitHub Releases.",
+        a: "Distributing an unpacked offline ZIP with a fixed extension ID lets us ship rapid upstream parser fixes without multi-day review delays while keeping browser handshake and local settings stable across upgrades. The ZIP archive itself is not independently signed: compare your local file against the SHA-256 checksum published over HTTPS on this page (/helper/extension-version.json) to verify download integrity, and inspect manifest.json directly after extracting.",
       },
       {
         q: "Does the extension read my browser cookies or inject scripts into web pages?",
@@ -612,13 +612,13 @@ export function buildExtensionHeadMeta(locale: AppLocale): PageHeadMeta {
 
   const title = "DokiTool Chrome MV3 官方扩展 | 安装教程、SHA-256 校验与权限公示";
   const description =
-    "下载安装 DokiTool 零 Cookie 官方 Chrome MV3 侧边栏扩展（固定 ID ihamkldlkdibleacagiejklpfofapkpo）：解锁 YouTube 4K60 无损合流、B站 1080P DASH、HLS 无损封装与防盗链直下，公开下载完整性 SHA-256 校验值（GitHub Releases 签名清单独立可核验）、7 项最小权限公示与图文排障指南。";
+    "下载安装 DokiTool 零 Cookie 官方 Chrome MV3 侧边栏扩展（固定 ID ihamkldlkdibleacagiejklpfofapkpo）：解锁 YouTube 4K60 无损合流、B站 1080P DASH、HLS 无损封装与防盗链直下，提供官方 HTTPS 公布的 ZIP SHA-256 下载完整性校验值、7 项最小权限公示与图文排障指南。";
   const ogDescription =
-    "DokiTool 官方 Chrome MV3 扩展：提供下载完整性 SHA-256 校验值（对应 GitHub Releases OpenSSH 签名清单）、零 Cookie 与零网页脚本注入权限公示、macOS/Windows 3 步安装与 2 步无损升级指南。";
+    "DokiTool 官方 Chrome MV3 扩展：提供官方 HTTPS 公布的 ZIP SHA-256 下载完整性校验值（/helper/extension-version.json）、7 项最小权限与零 Cookie / 零网页脚本注入公示、macOS/Windows 3 步安装与 2 步无损升级指南。";
   const faqs = [
     {
       q: "为什么采用离线包开发者模式安装，而不是先上 Chrome 应用商店？",
-      a: "多平台接口更新频繁，离线解压包配合 manifest 固定扩展 ID 可在不等待数日审核的情况下及时发布修复，并保持网页握手与升级后的本地设置连续。ZIP 本身并非独立签名归档：核对本页 SHA-256 用于确认下载完整性；如需独立核验发行方真实性，可在 GitHub Releases 核验 OpenSSH 签名的 release-manifest.json（.sig）及 SLSA v1 证明所覆盖的同一 SHA-256。",
+      a: "多平台接口更新频繁，离线解压包配合 manifest 固定扩展 ID 可在不等待数日审核的情况下及时发布修复，并保持网页握手与升级后的本地设置连续。ZIP 本身并非独立签名归档：请将本机文件与官方 HTTPS 站点（/helper/extension-version.json）公布的 SHA-256 比对以核验下载完整性，并可在解压后直接查阅 manifest.json 核对权限。",
     },
     {
       q: "开启开发者模式加载扩展安全吗？会读取 Cookie 或注入脚本吗？",

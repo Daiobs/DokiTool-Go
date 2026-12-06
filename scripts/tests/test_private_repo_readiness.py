@@ -19,21 +19,58 @@ def _extract_optional_keys(shell_script_path: Path) -> set[str]:
     return parsed
 
 
+PUBLIC_WEB_TEXT_SUFFIXES = {".vue", ".ts", ".js", ".mjs", ".html", ".txt", ".xml", ".json", ".css"}
+
+
+def _iter_public_web_files() -> list[Path]:
+    files: list[Path] = []
+    index_html = REPO_ROOT / "frontend/index.html"
+    if index_html.is_file():
+        files.append(index_html)
+    for base in (REPO_ROOT / "frontend/public", REPO_ROOT / "frontend/src"):
+        if not base.is_dir():
+            continue
+        for p in sorted(base.rglob("*")):
+            if not p.is_file():
+                continue
+            if p.suffix.lower() not in PUBLIC_WEB_TEXT_SUFFIXES:
+                continue
+            files.append(p)
+    return files
+
+
 class PrivateRepoReadinessTests(unittest.TestCase):
     def test_public_facing_surfaces_contain_no_github_repo_links(self) -> None:
-        targets = (
-            "frontend/src/components/FooterSection.vue",
-            "tools/dokitool-agent/pyproject.toml",
-            "docs/openapi.json",
-            "frontend/public/llms.txt",
-        )
-        for rel in targets:
-            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        targets = list(_iter_public_web_files()) + [
+            REPO_ROOT / "tools/dokitool-agent/pyproject.toml",
+            REPO_ROOT / "docs/openapi.json",
+        ]
+        self.assertGreater(len(targets), 10, "expected dynamic scan to cover public frontend tree")
+        for path in targets:
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            text = path.read_text(encoding="utf-8")
             self.assertNotIn(
                 "github.com/Daiobs/DokiTool-Go",
                 text,
                 f"Public-facing file {rel} must not hardcode a GitHub repo URL that breaks when repo turns private",
             )
+
+    def test_public_web_surfaces_omit_private_incompatible_release_promises(self) -> None:
+        forbidden_patterns = (
+            (re.compile(r"GitHub\s+Releases?", re.IGNORECASE), "GitHub Releases public verification link/promise"),
+            (re.compile(r"SLSA\s+v1", re.IGNORECASE), "SLSA v1 public verification promise (skipped on GitHub Free Private)"),
+            (re.compile(r"release-manifest\.json", re.IGNORECASE), "private release-manifest.json verification promise"),
+        )
+        for path in _iter_public_web_files():
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            if rel.startswith("frontend/public/licenses/"):
+                continue
+            text = path.read_text(encoding="utf-8")
+            for pattern, desc in forbidden_patterns:
+                self.assertIsNone(
+                    pattern.search(text),
+                    f"Public web file {rel} must not contain {desc}",
+                )
 
     def test_release_workflow_supports_private_repo_openssh_and_blocks_unsigned_publish(self) -> None:
         wf = (REPO_ROOT / ".github/workflows/release-build.yml").read_text(encoding="utf-8")

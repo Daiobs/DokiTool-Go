@@ -503,16 +503,24 @@ watch(
   { flush: "sync" },
 );
 
+const handleCopyFeedback = (ok) => {
+  if (ok) {
+    showToast(locale.value === "en" ? "Copied to clipboard" : "已复制到剪贴板");
+  } else {
+    showToast(locale.value === "en" ? "Copy failed" : "复制失败", "error");
+  }
+};
+
 const copyUrl = async (url) => {
   if (!url) {
-    showToast(locale.value === "en" ? "Copy failed" : "复制失败", "error");
+    handleCopyFeedback(false);
     return;
   }
   try {
     await navigator.clipboard.writeText(String(url));
-    showToast(locale.value === "en" ? "Copied to clipboard" : "已复制到剪贴板");
+    handleCopyFeedback(true);
   } catch (e) {
-    showToast(locale.value === "en" ? "Copy failed" : "复制失败", "error");
+    handleCopyFeedback(false);
   }
 };
 
@@ -1109,7 +1117,7 @@ onUnmounted(() => {
           :is-mobile="isMobile"
           @navigate-route="handleNavigateRoute"
           @recheck-extension="recheckExtensionFromGuide"
-          @copy-text="copyUrl"
+          @copy-feedback="handleCopyFeedback"
         />
         <section
           v-else
