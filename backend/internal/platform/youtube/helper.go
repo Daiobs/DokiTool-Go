@@ -230,10 +230,18 @@ type challengeFlightKey struct {
 	input    string
 }
 
+type challengeFlightBatch struct {
+	keys          []challengeFlightKey
+	cancel        context.CancelFunc
+	activeCallers int
+	done          bool
+}
+
 type challengeFlight struct {
-	done chan struct{}
-	val  string
-	err  error
+	batch *challengeFlightBatch
+	done  chan struct{}
+	val   string
+	err   error
 }
 
 // NewHelper creates a YouTube Helper backed by the given fetch.Executor and verified EJSSandbox.

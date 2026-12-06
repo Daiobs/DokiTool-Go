@@ -305,6 +305,9 @@ func (h *Helper) Finalize(ctx context.Context, body []byte, debug bool) (resp un
 	}
 	nSolved, sigSolved, freshN, freshSig, err := h.solveFinalizeChallenges(ctx, cachedPlayer, nChallenges, sigChallenges)
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return unified.ContractError("UPSTREAM_TIMEOUT", "YouTube 解析超时，请稍后重试", true), http.StatusGatewayTimeout
+		}
 		return unified.ContractError("UPSTREAM_INVALID_RESPONSE", "YouTube 媒体签名挑战解密失败", false), http.StatusBadGateway
 	}
 
@@ -365,9 +368,18 @@ func (h *Helper) solveFinalizeChallenges(
 	if len(missingN) == 0 && len(missingSig) == 0 {
 		return nSolved, sigSolved, nil, nil, nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, nil, err
+	}
 
 	// Per-challenge singleflight: coalesce concurrent uncached solves for the
 	// same (player, variant, digest, kind, challenge) onto one Deno invocation.
+	// Each shared solve batch runs under a detached, ref-counted context bounded
+	// by maxEJSTimeout so a leader disconnect never aborts surviving followers,
+	// while canceling the batch immediately once all active callers leave.
 	type pendingWait struct {
 		kind   string
 		input  string
@@ -377,7 +389,10 @@ func (h *Helper) solveFinalizeChallenges(
 		ownN       []string
 		ownSig     []string
 		ownFlights = make(map[challengeFlightKey]*challengeFlight)
+		ownWaits   []pendingWait
 		waits      []pendingWait
+		ownBatch   *challengeFlightBatch
+		batchCtx   context.Context
 	)
 	h.challengeFlightsMu.Lock()
 	if h.challengeFlights == nil {
@@ -393,6 +408,7 @@ func (h *Helper) solveFinalizeChallenges(
 				input:    ch,
 			}
 			if existing, exists := h.challengeFlights[fk]; exists {
+				existing.batch.activeCallers++
 				waits = append(waits, pendingWait{kind: kind, input: ch, flight: existing})
 				continue
 			}
@@ -405,9 +421,19 @@ func (h *Helper) solveFinalizeChallenges(
 				}
 				continue
 			}
-			fl := &challengeFlight{done: make(chan struct{})}
+			if ownBatch == nil {
+				var batchCancel context.CancelFunc
+				batchCtx, batchCancel = context.WithTimeout(context.WithoutCancel(ctx), maxEJSTimeout)
+				ownBatch = &challengeFlightBatch{
+					cancel:        batchCancel,
+					activeCallers: 1,
+				}
+			}
+			fl := &challengeFlight{batch: ownBatch, done: make(chan struct{})}
 			h.challengeFlights[fk] = fl
+			ownBatch.keys = append(ownBatch.keys, fk)
 			ownFlights[fk] = fl
+			ownWaits = append(ownWaits, pendingWait{kind: kind, input: ch, flight: fl})
 			*ownOut = append(*ownOut, ch)
 		}
 	}
@@ -415,30 +441,68 @@ func (h *Helper) solveFinalizeChallenges(
 	registerOrJoin("sig", missingSig, &ownSig)
 	h.challengeFlightsMu.Unlock()
 
-	var (
-		freshN   map[string]string
-		freshSig map[string]string
-		solveErr error
-	)
-	if len(ownN) > 0 || len(ownSig) > 0 {
-		func() {
+	releaseBatchCaller := func(b *challengeFlightBatch) {
+		if b == nil {
+			return
+		}
+		h.challengeFlightsMu.Lock()
+		if b.activeCallers > 0 {
+			b.activeCallers--
+		}
+		var cancelFn context.CancelFunc
+		if !b.done && b.activeCallers == 0 {
+			b.done = true
+			for _, fk := range b.keys {
+				if cur, ok := h.challengeFlights[fk]; ok && cur.batch == b {
+					delete(h.challengeFlights, fk)
+				}
+			}
+			cancelFn = b.cancel
+		}
+		h.challengeFlightsMu.Unlock()
+		if cancelFn != nil {
+			cancelFn()
+		}
+	}
+	defer func() {
+		releaseBatchCaller(ownBatch)
+		for _, w := range waits {
+			releaseBatchCaller(w.flight.batch)
+		}
+	}()
+
+	if ownBatch != nil {
+		solverKey := ""
+		if player != nil && player.PreprocessedDigest != "" {
+			solverKey = player.PlayerID + ":" + player.Variant + ":" + player.PreprocessedDigest
+		}
+		preprocessedJS := player.PreprocessedPlayerJS
+		go func(batch *challengeFlightBatch, runCtx context.Context, flights map[challengeFlightKey]*challengeFlight, nIn, sIn []string) {
+			var (
+				resN     map[string]string
+				resSig   map[string]string
+				solveErr error
+			)
 			defer func() {
 				if p := recover(); p != nil {
 					solveErr = fmt.Errorf("ejs solver panic: %v", p)
 				}
 				h.challengeFlightsMu.Lock()
-				for fk, fl := range ownFlights {
-					delete(h.challengeFlights, fk)
+				batch.done = true
+				for fk, fl := range flights {
+					if cur, ok := h.challengeFlights[fk]; ok && cur.batch == batch {
+						delete(h.challengeFlights, fk)
+					}
 					if solveErr != nil {
 						fl.err = solveErr
 					} else if fk.kind == "n" {
-						if val, ok := freshN[fk.input]; ok && val != "" {
+						if val, ok := resN[fk.input]; ok && val != "" {
 							fl.val = val
 						} else {
 							fl.err = errors.New("missing solved n challenge")
 						}
 					} else {
-						if val, ok := freshSig[fk.input]; ok && val != "" {
+						if val, ok := resSig[fk.input]; ok && val != "" {
 							fl.val = val
 						} else {
 							fl.err = errors.New("missing solved sig challenge")
@@ -447,38 +511,45 @@ func (h *Helper) solveFinalizeChallenges(
 					close(fl.done)
 				}
 				h.challengeFlightsMu.Unlock()
+				batch.cancel()
 			}()
-			solverKey := ""
-			if player != nil && player.PreprocessedDigest != "" {
-				solverKey = player.PlayerID + ":" + player.Variant + ":" + player.PreprocessedDigest
-			}
-			freshN, freshSig, solveErr = h.sandbox.SolveWithKey(ctx, solverKey, player.PreprocessedPlayerJS, ownN, ownSig)
-		}()
-		if solveErr != nil {
-			return nil, nil, nil, nil, solveErr
-		}
-		for k, v := range freshN {
-			nSolved[k] = v
-		}
-		for k, v := range freshSig {
-			sigSolved[k] = v
-		}
+			resN, resSig, solveErr = h.sandbox.SolveWithKey(runCtx, solverKey, preprocessedJS, nIn, sIn)
+		}(ownBatch, batchCtx, ownFlights, ownN, ownSig)
 	}
 
-	for _, w := range waits {
-		select {
-		case <-w.flight.done:
-			if w.flight.err != nil {
-				return nil, nil, nil, nil, w.flight.err
+	var freshN map[string]string
+	var freshSig map[string]string
+	waitList := func(list []pendingWait) error {
+		for _, w := range list {
+			select {
+			case <-w.flight.done:
+				if w.flight.err != nil {
+					return w.flight.err
+				}
+				if w.kind == "n" {
+					nSolved[w.input] = w.flight.val
+					if freshN == nil {
+						freshN = make(map[string]string)
+					}
+					freshN[w.input] = w.flight.val
+				} else {
+					sigSolved[w.input] = w.flight.val
+					if freshSig == nil {
+						freshSig = make(map[string]string)
+					}
+					freshSig[w.input] = w.flight.val
+				}
+			case <-ctx.Done():
+				return ctx.Err()
 			}
-			if w.kind == "n" {
-				nSolved[w.input] = w.flight.val
-			} else {
-				sigSolved[w.input] = w.flight.val
-			}
-		case <-ctx.Done():
-			return nil, nil, nil, nil, ctx.Err()
 		}
+		return nil
+	}
+	if err := waitList(ownWaits); err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if err := waitList(waits); err != nil {
+		return nil, nil, nil, nil, err
 	}
 	return nSolved, sigSolved, freshN, freshSig, nil
 }

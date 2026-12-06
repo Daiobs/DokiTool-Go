@@ -58,8 +58,11 @@ snap.example.com {
         reverse_proxy 127.0.0.1:9080
     }
     handle @api {
-        # Bound incoming API request bodies (matching Go's 512 KiB finalize limit)
-        # and cap loopback upstream dial/header waits before proxying to Go.
+        # Bound incoming API request bodies (matching Go's 512 KiB finalize limit;
+        # edge 413 rejections are formatted as Unified-v1 JSON with no-store in
+        # handle_errors below) and cap loopback upstream dial/header waits above
+        # Go's MaxOwnerQueueWait (120s) + serverWriteWindow (50s) = 170s budget
+        # so queued slow-pool and Owner VIP requests are never cut short with 502.
         request_body {
             max_size 512KiB
         }
@@ -72,7 +75,7 @@ snap.example.com {
             header_up X-DokiTool-Edge-Key {env.SNAP_INGRESS_KEY}
             transport http {
                 dial_timeout 5s
-                response_header_timeout 65s
+                response_header_timeout 180s
             }
         }
     }
@@ -165,5 +168,23 @@ snap.example.com {
             }
         }
     }
+    }
+    handle_errors {
+        @api_too_large {
+            expression {http.error.status_code} == 413
+            path /api/*
+        }
+        handle @api_too_large {
+            header Content-Type "application/json; charset=utf-8"
+            header Cache-Control "no-store"
+            header X-Content-Type-Options "nosniff"
+            respond `{"schema_version":"1.0","code":"PAYLOAD_TOO_LARGE","error":{"code":"PAYLOAD_TOO_LARGE","message":"请求体超出 512 KiB 限制"}}` 413
+        }
+        @api_error path /api/*
+        handle @api_error {
+            header Cache-Control "no-store"
+            header X-Content-Type-Options "nosniff"
+            respond "" {http.error.status_code}
+        }
     }
 }
