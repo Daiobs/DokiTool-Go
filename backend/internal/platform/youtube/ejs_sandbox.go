@@ -28,10 +28,10 @@ import (
 // solver assets corresponding to the pinned production yt-dlp release.
 const (
 	PinnedDenoVersion = "2.9.8"
-	PinnedEJSVersion  = "0.8.0"
+	PinnedEJSVersion  = "0.9.0"
 
-	OfficialEJSLibSHA256  = "c55987fe697e5b9ee18830163f7af85327e9bb5c3e674b969d38c8d205eaa577"
-	OfficialEJSCoreSHA256 = "18da6ce0758b416e7ae645084f4f8801f9f9d59d6c477c05eaa0ff94ebd8cc00"
+	OfficialEJSLibSHA256  = "e6fe4b2737342acc9d89fa5f92d396327f70e4eb440502559dd10698db4eeb92"
+	OfficialEJSCoreSHA256 = "0d53402acfb7633a0cef0f7721a4c6afcaf535e69b9929b3735cd91d86b4d304"
 
 	DefaultEJSConcurrency    = 4
 	maxAllowedEJSConcurrency = 16
@@ -269,7 +269,23 @@ func NewEJSSandbox(cfg SandboxConfig) (*EJSSandbox, error) {
 	if cfg.DisableMutualFloor {
 		pool.SetMutualFloorEnabled(false)
 	}
-	bundle := libCode + "\nObject.assign(globalThis, lib);\n" + coreCode + "\n"
+	// yt-dlp/ejs >= 0.9.0 bundles via esbuild, exposing lib.lib (meriyah/astring)
+	// consumed through require(...) and exporting jsc.default; retain globalThis
+	// fallback so synthetic test doubles using legacy globals keep working.
+	const ejsBundleGlue = "\n" +
+		"function require(name) {\n" +
+		"  const bag = (typeof lib === \"object\" && lib !== null) ? (lib.lib ?? lib) : null;\n" +
+		"  const result = bag && bag[name];\n" +
+		"  if (!result) { throw new Error(\"Missing library: \" + name); }\n" +
+		"  return result;\n" +
+		"}\n" +
+		"if (typeof lib === \"object\" && lib !== null) {\n" +
+		"  Object.assign(globalThis, lib.lib ?? lib);\n" +
+		"}\n" +
+		"if (typeof structuredClone !== \"function\") {\n" +
+		"  globalThis.structuredClone = (x) => JSON.parse(JSON.stringify(x));\n" +
+		"}\n"
+	bundle := libCode + ejsBundleGlue + coreCode + "\n"
 	sb := &EJSSandbox{
 		denoPath:   resolvedDeno,
 		denoSHA256: denoSum,
@@ -563,7 +579,7 @@ func (s *EJSSandbox) runJSC(ctx context.Context, input ejsInputPayload) (*ejsOut
 	script.WriteString(s.bundleJS)
 	script.WriteString("const _in = ")
 	script.Write(inputJSON)
-	script.WriteString(";\nconst _out = jsc(_in);\nconsole.log(JSON.stringify(_out));\n")
+	script.WriteString(";\nconst _jscFn = typeof jsc === \"function\" ? jsc : (jsc && jsc.default);\nconst _out = _jscFn(_in);\nconsole.log(JSON.stringify(_out));\n")
 
 	rawOut, err := s.RunRawScript(ctx, script.String())
 	if err != nil {

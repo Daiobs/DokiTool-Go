@@ -26,7 +26,7 @@ import (
 )
 
 // PinnedVersion is the locked yt-dlp release approved for this build.
-const PinnedVersion = "2026.11.23"
+const PinnedVersion = "2026.12.06"
 
 const (
 	defaultStaleTempMaxAge     = 2 * time.Hour
@@ -46,12 +46,12 @@ var staleTempCleanupOnce sync.Once
 // OfficialSHA256Sums contains the official SHA2-256SUMS for PinnedVersion
 // (https://github.com/yt-dlp/yt-dlp/releases/download/<PinnedVersion>/SHA2-256SUMS).
 var OfficialSHA256Sums = map[string]string{
-	"e8665ed64d6b9172773e812f891fb707a0cb1ee8d9ef4fc1acb00cabee4c5256": "yt-dlp",
-	"249ddb058234276bc449b9cd9492aad9f133bda5923c61a9e39983ae114ef17d": "yt-dlp_linux",
-	"fb847a2e4a9ddc8cf5fcfb4bb7f42ba8969ecf72068def0278074f9d300bd13c": "yt-dlp_linux_aarch64",
-	"57654854886d0398a798895aadf5173e2749fbb5e249b9f3728022ab376e11fb": "yt-dlp_macos",
-	"622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c": "yt-dlp.exe",
-	"9bb324203d02970b70dab6c9f6a48bd5ff185db7859d562cdacd1dc655ccb72a": "yt-dlp_arm64.exe",
+	"72dc239eb5d7706361f166198753981d5353ef2d44672d0a5034a57ce595b26d": "yt-dlp",
+	"babeaad74de6d6457ea026b3934fff8de57e0d65a353d93895957af07c427046": "yt-dlp_linux",
+	"08f4e51c5b8ed97db1a9ee4b0a30d4865472223f8ebb8684dc343f726e2cac31": "yt-dlp_linux_aarch64",
+	"4cc85940e10e5d7f8705d1461dba87fda6d9f703fc3ea3de978349c4492c1417": "yt-dlp_macos",
+	"ac8abef21e2c2a6a341cff7969b05497aad40390b22beb5ab1bd1cdcf8792df5": "yt-dlp.exe",
+	"c573b573e0a12d6889ab9c39a96377026cfb31b50503499f9793cca69c0f6c82": "yt-dlp_arm64.exe",
 }
 
 // Config configures a verified yt-dlp metadata extraction engine.
