@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SLSA-Verified Production Release Rollback Script
+# Verified Production Release Rollback Script (Offline-Capable)
 # Usage:
 #   ops/release/rollback.sh <40-char-commit-sha>
 #   ops/release/rollback.sh --release <tag>
@@ -196,6 +196,10 @@ optional_keys = {
     "BINARY_NAME",
     "EXPECTED_PLATFORMS",
     "MIN_PLATFORMS",
+    "VERIFY_MODE",
+    "ALLOWED_SIGNERS_FILE",
+    "SIGNER_IDENTITY",
+    "SIGNING_NAMESPACE",
 }
 allowed_keys = required_keys | optional_keys
 
@@ -235,6 +239,27 @@ for int_key in ("EXPECTED_PLATFORMS", "MIN_PLATFORMS"):
         if not re.fullmatch(r"[1-9][0-9]*", found[int_key]):
             print(f"Error: {int_key} must be a positive integer in {conf_path}", file=sys.stderr)
             sys.exit(1)
+
+if "VERIFY_MODE" in found and found["VERIFY_MODE"]:
+    if found["VERIFY_MODE"] not in ("auto", "openssh", "slsa", "both"):
+        print(f"Error: invalid VERIFY_MODE '{found['VERIFY_MODE']}' in {conf_path} (allowed: auto, openssh, slsa, both)", file=sys.stderr)
+        sys.exit(1)
+
+if "ALLOWED_SIGNERS_FILE" in found and found["ALLOWED_SIGNERS_FILE"]:
+    asf = found["ALLOWED_SIGNERS_FILE"]
+    if not re.fullmatch(r"/[A-Za-z0-9._/@+-]+", asf) or ".." in asf.split("/"):
+        print(f"Error: invalid ALLOWED_SIGNERS_FILE '{asf}' in {conf_path}", file=sys.stderr)
+        sys.exit(1)
+
+if "SIGNER_IDENTITY" in found and found["SIGNER_IDENTITY"]:
+    if not re.fullmatch(r"[A-Za-z0-9._@+-]{1,128}", found["SIGNER_IDENTITY"]):
+        print(f"Error: invalid SIGNER_IDENTITY '{found['SIGNER_IDENTITY']}' in {conf_path}", file=sys.stderr)
+        sys.exit(1)
+
+if "SIGNING_NAMESPACE" in found and found["SIGNING_NAMESPACE"]:
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", found["SIGNING_NAMESPACE"]):
+        print(f"Error: invalid SIGNING_NAMESPACE '{found['SIGNING_NAMESPACE']}' in {conf_path}", file=sys.stderr)
+        sys.exit(1)
 PY
 
 RELEASES_ROOT=""

@@ -1,0 +1,40 @@
+# /etc/systemd/system/dokitool-upstream-watch.service
+# Owner: root:root, mode: 0644. Contains NO secrets or tokens.
+#
+# Role A: Offloads scheduled upstream-watch (yt-dlp / deno / yt-dlp-ejs release
+# pin tracking) onto an isolated overseas monitoring VPS so GitHub Actions
+# scheduled runs can be turned off once the repository goes private.
+#
+# Shares `/etc/dokitool/upstream-monitor.env` (root:dokitool-monitor 0640) with
+# `dokitool-upstream-monitor.service` (Fine-grained PAT scoped to Issues: R/W +
+# DOKITOOL_UPSTREAM_TRUSTED_ACTOR).
+
+[Unit]
+Description=DokiTool External Upstream Release Watch (Role A)
+After=network-online.target time-sync.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=dokitool-monitor
+Group=dokitool-monitor
+UMask=0027
+StateDirectory=dokitool-monitor
+StateDirectoryMode=0750
+# Env file containing:
+#   GITHUB_TOKEN=<fine-grained Issues read/write PAT>
+#   DOKITOOL_UPSTREAM_TRUSTED_ACTOR=<pat-owner-login>
+EnvironmentFile=/etc/dokitool/upstream-monitor.env
+WorkingDirectory=/opt/dokitool-monitor
+ExecStart=/usr/bin/python3 -B /opt/dokitool-monitor/scripts/check-upstream-updates.py
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/dokitool-monitor
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes

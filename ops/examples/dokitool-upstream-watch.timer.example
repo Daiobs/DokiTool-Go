@@ -1,0 +1,16 @@
+# /etc/systemd/system/dokitool-upstream-watch.timer
+# Owner: root:root, mode: 0644.
+#
+# Runs once daily (01:20 UTC, offset from upstream-monitor canary timer) with
+# up to 10 minutes jitter from an isolated overseas monitoring VPS (Role A).
+
+[Unit]
+Description=DokiTool External Upstream Release Watch Timer (daily)
+
+[Timer]
+OnCalendar=*-*-* 01:20:00 UTC
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

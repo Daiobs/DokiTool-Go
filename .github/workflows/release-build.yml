@@ -333,7 +333,113 @@ jobs:
           manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
           PY
 
+      - name: Sign release-manifest.json with OpenSSH Ed25519
+        id: openssh_sign
+        env:
+          SIGNING_KEY: ${{ secrets.DOKITOOL_RELEASE_SIGNING_KEY }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+          REQUIRE_OPENSSH: ${{ vars.DOKITOOL_REQUIRE_OPENSSH_SIGNING }}
+          SIGNER_IDENTITY: ${{ vars.DOKITOOL_RELEASE_SIGNER_IDENTITY || 'release@dokitool.com' }}
+          SIGNING_NAMESPACE: dokitool-release
+          OUT_DIR: ${{ runner.temp }}/release-out
+        run: |
+          set -euo pipefail
+          KEY_FILE="$RUNNER_TEMP/release-signing.key"
+          trap 'rm -f "$KEY_FILE"' EXIT
+
+          ACTIVE_KEYS="$(
+            SIGNING_NAMESPACE_ENV="$SIGNING_NAMESPACE" python3 -B - <<'PY'
+          import importlib.util
+          import os
+          from pathlib import Path
+          import sys
+
+          spec = importlib.util.spec_from_file_location("verify_release_signature", "scripts/verify-release-signature.py")
+          assert spec is not None and spec.loader is not None
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          try:
+              keys = mod.parse_allowed_signers(
+                  Path("ops/release/allowed_signers"),
+                  expected_namespace=os.environ["SIGNING_NAMESPACE_ENV"],
+                  strict_file_trust=False,
+              )
+          except Exception as exc:
+              print(f"Error: invalid ops/release/allowed_signers: {exc}", file=sys.stderr)
+              sys.exit(1)
+          print(len(keys))
+          PY
+          )"
+
+          HAS_KEY=0
+          if [ -n "$SIGNING_KEY" ]; then
+            HAS_KEY=1
+          fi
+
+          if [ "$REPO_PRIVATE" = "true" ] || [ "$REQUIRE_OPENSSH" = "true" ]; then
+            if [ "$HAS_KEY" -ne 1 ] || [ "$ACTIVE_KEYS" -lt 1 ]; then
+              echo "Error: OpenSSH Ed25519 release signing is required (private repo or DOKITOOL_REQUIRE_OPENSSH_SIGNING=true), but secrets.DOKITOOL_RELEASE_SIGNING_KEY (present=${HAS_KEY}) or active keys in ops/release/allowed_signers (count=${ACTIVE_KEYS}) is missing." >&2
+              exit 1
+            fi
+          fi
+
+          if [ "$HAS_KEY" -eq 1 ] && [ "$ACTIVE_KEYS" -lt 1 ]; then
+            echo "Error: secrets.DOKITOOL_RELEASE_SIGNING_KEY is configured, but ops/release/allowed_signers has 0 active ssh-ed25519 keys; refusing to publish an unverifiable signature." >&2
+            exit 1
+          fi
+
+          if [ "$HAS_KEY" -eq 0 ] && [ "$ACTIVE_KEYS" -ge 1 ]; then
+            echo "Error: ops/release/allowed_signers has ${ACTIVE_KEYS} active key(s), but secrets.DOKITOOL_RELEASE_SIGNING_KEY is not configured; refusing to silently omit release-manifest.json.sig." >&2
+            exit 1
+          fi
+
+          if [ "$HAS_KEY" -eq 0 ]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "signer_identity=${SIGNER_IDENTITY}" >> "$GITHUB_OUTPUT"
+            echo "signing_namespace=${SIGNING_NAMESPACE}" >> "$GITHUB_OUTPUT"
+            echo "Note: OpenSSH release signing not yet enrolled (public pre-enrollment phase); relying on SLSA v1 provenance attestation."
+            exit 0
+          fi
+
+          umask 077
+          KEY_FILE_ENV="$KEY_FILE" python3 -B - <<'PY'
+          import os
+          from pathlib import Path
+
+          raw = os.environ["SIGNING_KEY"].replace("\r\n", "\n")
+          if not raw.endswith("\n"):
+              raw += "\n"
+          key_path = Path(os.environ["KEY_FILE_ENV"])
+          fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, "wb") as f:
+              f.write(raw.encode("utf-8"))
+          PY
+          chmod 0600 "$KEY_FILE"
+
+          rm -f "$OUT_DIR/release-manifest.json.sig"
+          ssh-keygen -Y sign -f "$KEY_FILE" -n "$SIGNING_NAMESPACE" "$OUT_DIR/release-manifest.json" </dev/null
+          rm -f "$KEY_FILE"
+          chmod 0644 "$OUT_DIR/release-manifest.json.sig"
+
+          python3 -B scripts/verify-release-signature.py \
+            --mode openssh \
+            --manifest "$OUT_DIR/release-manifest.json" \
+            --sig "$OUT_DIR/release-manifest.json.sig" \
+            --allowed-signers ops/release/allowed_signers \
+            --principal "$SIGNER_IDENTITY" \
+            --namespace "$SIGNING_NAMESPACE" \
+            --artifacts-dir "$OUT_DIR" \
+            --require-artifacts dokitool,shanghai-resolver,frontend-dist.tar.gz,dokitool-chrome-extension.zip
+
+          {
+            echo "signed=true"
+            echo "signer_identity=${SIGNER_IDENTITY}"
+            echo "signing_namespace=${SIGNING_NAMESPACE}"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Generate build provenance attestations for release artifacts
+        id: slsa_attest
+        if: github.event.repository.private != true && vars.DOKITOOL_SKIP_SLSA_ATTESTATION != 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
@@ -352,8 +458,16 @@ jobs:
           RELEASE_TAG: ${{ steps.target.outputs.release_tag }}
           RELEASE_CHANNEL: ${{ steps.target.outputs.release_channel }}
           PRODUCT_VERSION: ${{ steps.target.outputs.product_version }}
+          OPENSSH_SIGNED: ${{ steps.openssh_sign.outputs.signed }}
+          SIGNER_IDENTITY: ${{ steps.openssh_sign.outputs.signer_identity || 'release@dokitool.com' }}
+          SIGNING_NAMESPACE: ${{ steps.openssh_sign.outputs.signing_namespace || 'dokitool-release' }}
+          SLSA_ATTESTED: ${{ steps.slsa_attest.outcome == 'success' && 'true' || 'false' }}
         run: |
           set -euo pipefail
+          if [ "$OPENSSH_SIGNED" != "true" ] && [ "$SLSA_ATTESTED" != "true" ]; then
+            echo "Error: refusing to publish release with neither OpenSSH Ed25519 signature nor SLSA v1 attestation" >&2
+            exit 1
+          fi
           OUT_DIR="$RUNNER_TEMP/release-out"
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
           export OUT_DIR NOTES_FILE
@@ -373,6 +487,10 @@ jobs:
           product_ver = os.environ["PRODUCT_VERSION"]
           target_sha = os.environ["TARGET_SHA"]
           tree_sha = os.environ["TREE_SHA"]
+          openssh_signed = os.environ.get("OPENSSH_SIGNED") == "true"
+          signer_identity = os.environ.get("SIGNER_IDENTITY") or "release@dokitool.com"
+          signing_namespace = os.environ.get("SIGNING_NAMESPACE") or "dokitool-release"
+          slsa_attested = os.environ.get("SLSA_ATTESTED") == "true"
 
           manifest_file = out_dir / "release-manifest.json"
           manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
@@ -418,18 +536,38 @@ jobs:
               info = manifest["artifacts"][name]
               lines.append(f"| `{name}` | `{info['size_bytes']}` | `{info['sha256']}` |")
           lines.append(f"| `release-manifest.json` | `{manifest_size}` | `{manifest_sha}` |")
+          if openssh_signed:
+              sig_file = out_dir / "release-manifest.json.sig"
+              sig_sha = hashlib.sha256(sig_file.read_bytes()).hexdigest()
+              lines.append(f"| `release-manifest.json.sig` | `{sig_file.stat().st_size}` | `{sig_sha}` |")
           lines.append("")
-          lines.append("### SLSA v1 Provenance Verification")
-          lines.append("")
-          lines.append("```bash")
-          lines.append(f"gh release download {release_tag} --repo {repo}")
-          lines.append("for f in release-manifest.json dokitool shanghai-resolver frontend-dist.tar.gz dokitool-chrome-extension.zip; do")
-          lines.append(f"  gh attestation verify \"$f\" --repo {repo} \\")
-          lines.append(f"    --signer-workflow {repo}/.github/workflows/release-build.yml \\")
-          lines.append("    --source-ref refs/heads/main")
-          lines.append("done")
-          lines.append("```")
-          lines.append("")
+          if openssh_signed:
+              lines.append("### OpenSSH Ed25519 Manifest-First Verification (Offline & Private-Repo Compatible)")
+              lines.append("")
+              lines.append("```bash")
+              lines.append(f"gh release download {release_tag} --repo {repo}")
+              lines.append("python3 -B scripts/verify-release-signature.py \\")
+              lines.append("  --mode openssh \\")
+              lines.append("  --manifest release-manifest.json \\")
+              lines.append("  --sig release-manifest.json.sig \\")
+              lines.append("  --allowed-signers ops/release/allowed_signers \\")
+              lines.append(f"  --principal {signer_identity} \\")
+              lines.append(f"  --namespace {signing_namespace} \\")
+              lines.append("  --artifacts-dir .")
+              lines.append("```")
+              lines.append("")
+          if slsa_attested:
+              lines.append("### SLSA v1 Provenance Verification")
+              lines.append("")
+              lines.append("```bash")
+              lines.append(f"gh release download {release_tag} --repo {repo}")
+              lines.append("for f in release-manifest.json dokitool shanghai-resolver frontend-dist.tar.gz dokitool-chrome-extension.zip; do")
+              lines.append(f"  gh attestation verify \"$f\" --repo {repo} \\")
+              lines.append(f"    --signer-workflow {repo}/.github/workflows/release-build.yml \\")
+              lines.append("    --source-ref refs/heads/main")
+              lines.append("done")
+              lines.append("```")
+              lines.append("")
 
           notes_path.write_text("\n".join(lines), encoding="utf-8")
           PY
@@ -453,12 +591,19 @@ jobs:
             EXTRA_ARGS+=(--prerelease)
           fi
 
+          ASSETS=(
+            "$OUT_DIR/dokitool"
+            "$OUT_DIR/shanghai-resolver"
+            "$OUT_DIR/frontend-dist.tar.gz"
+            "$OUT_DIR/dokitool-chrome-extension.zip"
+            "$OUT_DIR/release-manifest.json"
+          )
+          if [ "$OPENSSH_SIGNED" = "true" ]; then
+            ASSETS+=("$OUT_DIR/release-manifest.json.sig")
+          fi
+
           gh release create "$RELEASE_TAG" \
-            "$OUT_DIR/dokitool" \
-            "$OUT_DIR/shanghai-resolver" \
-            "$OUT_DIR/frontend-dist.tar.gz" \
-            "$OUT_DIR/dokitool-chrome-extension.zip" \
-            "$OUT_DIR/release-manifest.json" \
+            "${ASSETS[@]}" \
             "${EXTRA_ARGS[@]}" \
             --target "$TARGET_SHA" \
             --title "$TITLE" \

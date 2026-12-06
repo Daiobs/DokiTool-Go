@@ -1,6 +1,6 @@
 # 发布检查与回执模板（`RELEASE-RECEIPT`）
 
-本文档固定生产发布（及预演验证）的**服务端核对清单**、**自动化生产冒烟脚本调用方式**、**Mac 无头浏览器复测清单**与**最小脱敏回执模板**。生产发布统一基于 SLSA v1 签名的 GitHub Release（`--release <tag>` + `release-manifest.json`）执行，详细回执归档至**私有运维台账 / 本地持久化运维目录**，不再在公开代码仓开启部署 Issue 或张贴主机运行状态。
+本文档固定生产发布（及预演验证）的**服务端核对清单**、**自动化生产冒烟脚本调用方式**、**Mac 无头浏览器复测清单**与**最小脱敏回执模板**。生产发布统一基于经 OpenSSH Ed25519 和/或 SLSA v1 签名的 GitHub Release（`--release <tag>` + `release-manifest.json`）执行，详细回执归档至**私有运维台账 / 本地持久化运维目录**，不再在公开代码仓开启部署 Issue 或张贴主机运行状态。
 
 > [!IMPORTANT]
 > **脱敏与张贴原则（私有台账亦默认遵守 Fail-Closed 脱敏）**
@@ -18,7 +18,7 @@
 - **目标 Release 标签 (`release_tag`)**: `v0.1.0`（或候选 `v0.1.0-rc.1` / `build-<short-sha>`）
 - **目标 Commit SHA**: `<40-char-commit-sha>`
 - **目标 Tree SHA**: `<40-char-tree-sha>`
-- **可信清单 (`release-manifest.json`)**: SLSA v1 `5/5 PASS`（`--source-ref refs/heads/main`，SHA-256: `<manifest-sha256>`）
+- **可信清单 (`release-manifest.json`)**: `OpenSSH Ed25519` / `SLSA v1` 验签通过（`mode=<openssh|slsa|both>`，SHA-256: `<manifest-sha256>`）
 - **执行时间窗口 (UTC)**: `YYYY-MM-DDTHH:MM:SSZ` ~ `YYYY-MM-DDTHH:MM:SSZ`
 - **变更面判定 (`scripts/release-change-surface.py`)**: `日本主站 A: [是/否] | 上海节点 B: [required/advisory(SKIP)/skip] | 前端静态产物: [是/否] | Caddy: [是/否] | Patrol 脚本: [是/否] | Mac 浏览器复测 D: [skip/lite/full]`
 
@@ -28,7 +28,7 @@
 | 步骤 | 检查内容（参见 `docs/RELEASE-RECEIPT.md` §2.1） | 结论 | 关键核对摘要（无敏感信息） |
 | --- | --- | --- | --- |
 | A1 | 切换前现场保存（旧 PID、旧二进制/drop-in/`snap.caddy` SHA-256、活跃 `ExecStart`/`ExecReload` 参数、环境变量名、前端软链） | `PASS` | 旧 `exe` SHA-256: `<prev-exe-sha256>`；`snap.caddy` SHA-256: `<caddy-sha256>`；已核对活跃运行参数与 drop-in 优先级 |
-| A2 | SLSA v1 验签、产物与 `release-manifest.json` 校验、`version`/`catalog` 自检、追加上一版 `/assets/*` 哈希 chunk 与 Caddy `@api` 白名单核对 | `PASS` | SLSA v1 与 `release-manifest.json` 校验通过；旧 `/assets/*` 已不覆盖并入；`@api` 白名单已核对 |
+| A2 | 加密验签（OpenSSH Ed25519 / SLSA v1）、产物与 `release-manifest.json` SHA-256 闭环校验、`version`/`catalog` 自检、追加上一版 `/assets/*` 哈希 chunk 与 Caddy `@api` 白名单核对 | `PASS` | `release-manifest.json` 签名与全部产物 SHA-256 校验通过；旧 `/assets/*` 已不覆盖并入；`@api` 白名单已核对 |
 | A3 | Drop-in 覆盖优先级守卫（无更高字典序 `ExecStart=` 冲突）、保留既有参数与 `ExecReload`、排空停机/端口释放、原子切换并启动 | `PASS` | 无 shadowing 冲突；活跃参数与 `SIGHUP` 完整继承；旧进程退出且端口释放后启动新实例 |
 | A4 | 切换后 `/proc/$PID/exe`、`systemctl show -p ExecStart` 继承核对、保留旧 `/assets/*` (`200`) / 缺失 chunk (`404`)、journal 预检及 `/api/stats` (`401`) / `/api/statsx` (`404`) 核对 | `PASS` | 新 `exe` SHA-256: `<new-exe-sha256>`；继承参数与 `SIGHUP` 重载通过；预检 0 错误；旧 chunk `200`、缺失 chunk `404`；`/api/stats`->`401`、`/api/statsx`->`404` |
 | A5 | 安全头校验 `check-download-headers.py` 与自动化生产冒烟 `scripts/prod-smoke/smoke.py`（见 §1.4） | `PASS` | `headers=18/18 PASS`；`smoke: PASS=<n>, WARN=<w>, FAIL=0, SKIP=<k>` |
@@ -38,7 +38,7 @@
 | 步骤 | 检查内容（参见 `docs/RELEASE-RECEIPT.md` §2.2） | 结论 | 关键核对摘要（无敏感信息） |
 | --- | --- | --- | --- |
 | B1 | 切换前现场保存（状态、启动参数、旧 `exe`/drop-in SHA-256、内存基线） | `PASS` / `SKIP` | 旧 `exe` SHA-256: `<prev-sh-sha256>`；`pull` 模式运行正常 |
-| B2 | `shanghai-resolver` 产物 SLSA 验签、SHA-256 校验与落盘 | `PASS` / `SKIP` | 匹配 `release-manifest.json` |
+| B2 | `shanghai-resolver` 产物基于已验签 `release-manifest.json` 的 SHA-256 / 字节数校验与落盘 | `PASS` / `SKIP` | 匹配 `release-manifest.json` |
 | B3 | 切换重启、`/proc/$PID/exe` SHA-256 与 `pull` 通道就绪核对 | `PASS` / `SKIP` | 新 `exe` SHA-256: `<new-sh-sha256>`；长轮询已连接 |
 | B4 | 停启回退与恢复抽查（按变更要求执行或 `SKIP`） | `PASS` / `SKIP` | 停机回退无 `500`，恢复后返回 `*.douyinvod.com` |
 | B5 | 切换 5 分钟后内存观察（`VmRSS` 与 `free -m`） | `PASS` / `SKIP` | `VmRSS=<n> MiB`，`free -m available=<n> MiB` |

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# SLSA-Verified Production Release Deployment Script
+# Verified Production Release Deployment Script (OpenSSH Ed25519 / SLSA v1)
 # Usage:
-#   ops/release/deploy.sh --release <tag> [--sha <40-char-commit-sha>]
+#   ops/release/deploy.sh --release <tag> [--sha <40-char-commit-sha>] [--verify-mode <auto|openssh|slsa|both>]
 #   ops/release/deploy.sh <vX.Y.Z | vX.Y.Z-rc.N | build-<7hex> | 40-char-commit-sha>
 #
 # Security & Operational Invariants:
@@ -14,10 +14,16 @@
 #   after DROPIN_FILE defines ExecStart= (prevents silent shadowing by higher-numbered experimental drop-ins).
 # - Production config inheritance: either strictly enforces EXEC_ARGS == active systemd ExecStart args,
 #   or (when EXEC_ARGS=inherit) validates and inherits the active runtime flags & SIGHUP ExecReload verbatim.
-# - Manifest-first SLSA v1 verification: verifies release-manifest.json via gh attestation verify
-#   (--signer-workflow and --source-ref refs/heads/main) BEFORE trusting source_sha or artifact digests,
-#   verifies all remaining release artifacts via gh attestation verify + SHA-256 + size, and audits all tar
-#   archive members (rejecting symlinks/hardlinks/devices, absolute paths, and '..') BEFORE extraction.
+# - Manifest-first cryptographic verification (OpenSSH Ed25519 offline / SLSA v1 online):
+#   * In `auto` mode: once ALLOWED_SIGNERS_FILE contains >=1 active ssh-ed25519 key pinned to
+#     namespaces="dokitool-release", enforces offline `ssh-keygen -Y verify` on release-manifest.json.sig
+#     (fail-closed, never silently downgrades to SLSA); before key enrollment, verifies SLSA v1 via
+#     `gh attestation verify` (--signer-workflow and --source-ref refs/heads/main).
+#   * Supports explicit --verify-mode=openssh|slsa|both for transition dual-verification and GitHub Free
+#     private repositories where Artifact Attestations are unavailable.
+#   * Verifies release-manifest.json BEFORE trusting source_sha or artifact digests, enforces SHA-256 +
+#     byte-size closure on all deployed artifacts, and audits all tar archive members (rejecting
+#     symlinks/hardlinks/devices, absolute paths, and '..') BEFORE extraction.
 # - Refuses to overwrite the currently active release SHA or any already-existing ${RELEASES_ROOT}/${TARGET_SHA}.
 # - Preserves previous hashed frontend assets (/assets/*) across releases and never unregisters Service Workers.
 # - Verifies post-switch ExecStart (binary path + inherited args), binary version/SHA-256, systemd active state,
@@ -29,7 +35,7 @@ set -euo pipefail
 umask 022
 
 usage() {
-  echo "Usage: $0 [--release <tag>] [--sha <40-char-commit-sha>] | <release-tag | 40-char-commit-sha>" >&2
+  echo "Usage: $0 [--release <tag>] [--sha <40-char-commit-sha>] [--verify-mode <auto|openssh|slsa|both>] | <release-tag | 40-char-commit-sha>" >&2
   exit 2
 }
 
@@ -44,6 +50,7 @@ is_valid_release_tag() {
 
 CLI_RELEASE_TAG=""
 CLI_SHA=""
+CLI_VERIFY_MODE=""
 POSITIONAL=()
 
 while [ "$#" -gt 0 ]; do
@@ -64,6 +71,15 @@ while [ "$#" -gt 0 ]; do
       ;;
     --sha=*)
       CLI_SHA="${1#--sha=}"
+      shift
+      ;;
+    --verify-mode)
+      [ "$#" -ge 2 ] || usage
+      CLI_VERIFY_MODE="$2"
+      shift 2
+      ;;
+    --verify-mode=*)
+      CLI_VERIFY_MODE="${1#--verify-mode=}"
       shift
       ;;
     -h|--help)
@@ -146,6 +162,7 @@ if ! [[ "$SMOKE_POLL_SLEEP" =~ ^(0\.[0-9]*[1-9][0-9]*|[1-4](\.[0-9]+)?|5(\.0+)?)
 fi
 
 GH_BIN="${DOKITOOL_GH_BIN:-gh}"
+SSH_KEYGEN_BIN="${DOKITOOL_SSH_KEYGEN_BIN:-ssh-keygen}"
 SYSTEMCTL_BIN="${DOKITOOL_SYSTEMCTL_BIN:-systemctl}"
 CURL_BIN="${DOKITOOL_CURL_BIN:-curl}"
 PYTHON_BIN="${DOKITOOL_PYTHON_BIN:-python3}"
@@ -240,6 +257,10 @@ optional_keys = {
     "BINARY_NAME",
     "EXPECTED_PLATFORMS",
     "MIN_PLATFORMS",
+    "VERIFY_MODE",
+    "ALLOWED_SIGNERS_FILE",
+    "SIGNER_IDENTITY",
+    "SIGNING_NAMESPACE",
 }
 allowed_keys = required_keys | optional_keys
 
@@ -279,6 +300,27 @@ for int_key in ("EXPECTED_PLATFORMS", "MIN_PLATFORMS"):
         if not re.fullmatch(r"[1-9][0-9]*", found[int_key]):
             print(f"Error: {int_key} must be a positive integer in {conf_path}", file=sys.stderr)
             sys.exit(1)
+
+if "VERIFY_MODE" in found and found["VERIFY_MODE"]:
+    if found["VERIFY_MODE"] not in ("auto", "openssh", "slsa", "both"):
+        print(f"Error: invalid VERIFY_MODE '{found['VERIFY_MODE']}' in {conf_path} (allowed: auto, openssh, slsa, both)", file=sys.stderr)
+        sys.exit(1)
+
+if "ALLOWED_SIGNERS_FILE" in found and found["ALLOWED_SIGNERS_FILE"]:
+    asf = found["ALLOWED_SIGNERS_FILE"]
+    if not re.fullmatch(r"/[A-Za-z0-9._/@+-]+", asf) or ".." in asf.split("/"):
+        print(f"Error: invalid ALLOWED_SIGNERS_FILE '{asf}' in {conf_path}", file=sys.stderr)
+        sys.exit(1)
+
+if "SIGNER_IDENTITY" in found and found["SIGNER_IDENTITY"]:
+    if not re.fullmatch(r"[A-Za-z0-9._@+-]{1,128}", found["SIGNER_IDENTITY"]):
+        print(f"Error: invalid SIGNER_IDENTITY '{found['SIGNER_IDENTITY']}' in {conf_path}", file=sys.stderr)
+        sys.exit(1)
+
+if "SIGNING_NAMESPACE" in found and found["SIGNING_NAMESPACE"]:
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", found["SIGNING_NAMESPACE"]):
+        print(f"Error: invalid SIGNING_NAMESPACE '{found['SIGNING_NAMESPACE']}' in {conf_path}", file=sys.stderr)
+        sys.exit(1)
 PY
 
 RELEASES_ROOT=""
@@ -290,6 +332,10 @@ CONF_DROPIN_FILENAME=""
 CONF_BINARY_NAME=""
 CONF_EXPECTED_PLATFORMS=""
 CONF_MIN_PLATFORMS=""
+CONF_VERIFY_MODE=""
+CONF_ALLOWED_SIGNERS_FILE=""
+CONF_SIGNER_IDENTITY=""
+CONF_SIGNING_NAMESPACE=""
 while IFS= read -r line || [ -n "$line" ]; do
   line="${line#"${line%%[![:space:]]*}"}"
   case "$line" in
@@ -310,8 +356,33 @@ while IFS= read -r line || [ -n "$line" ]; do
     BINARY_NAME) CONF_BINARY_NAME="$val" ;;
     EXPECTED_PLATFORMS) CONF_EXPECTED_PLATFORMS="$val" ;;
     MIN_PLATFORMS) CONF_MIN_PLATFORMS="$val" ;;
+    VERIFY_MODE) CONF_VERIFY_MODE="$val" ;;
+    ALLOWED_SIGNERS_FILE) CONF_ALLOWED_SIGNERS_FILE="$val" ;;
+    SIGNER_IDENTITY) CONF_SIGNER_IDENTITY="$val" ;;
+    SIGNING_NAMESPACE) CONF_SIGNING_NAMESPACE="$val" ;;
   esac
 done < "$RELEASE_CONF"
+
+VERIFY_MODE="${CLI_VERIFY_MODE:-${DOKITOOL_VERIFY_MODE:-${CONF_VERIFY_MODE:-auto}}}"
+case "$VERIFY_MODE" in
+  auto|openssh|slsa|both) ;;
+  *)
+    echo "Error: invalid VERIFY_MODE '${VERIFY_MODE}' (allowed: auto, openssh, slsa, both)" >&2
+    exit 2
+    ;;
+esac
+
+ALLOWED_SIGNERS_FILE="${DOKITOOL_ALLOWED_SIGNERS_FILE:-${CONF_ALLOWED_SIGNERS_FILE:-/etc/dokitool/allowed_signers}}"
+SIGNER_IDENTITY="${DOKITOOL_SIGNER_IDENTITY:-${CONF_SIGNER_IDENTITY:-release@dokitool.com}}"
+SIGNING_NAMESPACE="${DOKITOOL_SIGNING_NAMESPACE:-${CONF_SIGNING_NAMESPACE:-dokitool-release}}"
+if [[ ! "$SIGNER_IDENTITY" =~ ^[A-Za-z0-9._@+-]{1,128}$ ]]; then
+  echo "Error: invalid SIGNER_IDENTITY '${SIGNER_IDENTITY}'" >&2
+  exit 2
+fi
+if [[ ! "$SIGNING_NAMESPACE" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+  echo "Error: invalid SIGNING_NAMESPACE '${SIGNING_NAMESPACE}'" >&2
+  exit 2
+fi
 
 DROPIN_FILENAME="${DOKITOOL_DROPIN_FILENAME:-${CONF_DROPIN_FILENAME:-90-release-exec.conf}}"
 if [[ ! "$DROPIN_FILENAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.conf$ ]]; then
@@ -459,16 +530,143 @@ if [ "$EXEC_ARGS" = "inherit" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Phase 1: Manifest-First Download & Gate 1 SLSA v1 Verification
+# Phase 1: Resolve Verification Trust Anchor, Download & Verify Manifest First
 # ---------------------------------------------------------------------------
-log "Downloading release-manifest.json for release '${RELEASE_TAG}' from ${REPO}..."
+EFFECTIVE_VERIFY_MODE="$(
+  VERIFY_MODE_ENV="$VERIFY_MODE" \
+  ALLOWED_SIGNERS_ENV="$ALLOWED_SIGNERS_FILE" \
+  SIGNER_IDENTITY_ENV="$SIGNER_IDENTITY" \
+  SIGNING_NAMESPACE_ENV="$SIGNING_NAMESPACE" \
+  "$PYTHON_BIN" - <<'PY'
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+mode = os.environ["VERIFY_MODE_ENV"]
+signers_path = Path(os.environ["ALLOWED_SIGNERS_ENV"])
+principal = os.environ["SIGNER_IDENTITY_ENV"]
+namespace = os.environ["SIGNING_NAMESPACE_ENV"]
+
+if mode == "slsa":
+    print("slsa")
+    sys.exit(0)
+
+if signers_path.is_symlink():
+    print(f"Error: allowed_signers path {signers_path} must not be a symlink", file=sys.stderr)
+    sys.exit(1)
+
+active_keys = []
+if signers_path.exists():
+    if not signers_path.is_file():
+        print(f"Error: allowed_signers path {signers_path} must be a regular file", file=sys.stderr)
+        sys.exit(1)
+    st = signers_path.stat()
+    fmode = stat.S_IMODE(st.st_mode)
+    if (fmode & (stat.S_IWGRP | stat.S_IWOTH)) != 0:
+        print(
+            f"Error: allowed_signers file {signers_path} must not be group/world-writable (mode={oct(fmode)})",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if st.st_uid not in (0, os.geteuid()):
+        print(
+            f"Error: allowed_signers file {signers_path} must be owned by root or current user (uid={st.st_uid})",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    raw_text = signers_path.read_text(encoding="utf-8")
+    if re.search(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----", raw_text):
+        print(f"Error: private key material detected inside {signers_path}", file=sys.stderr)
+        sys.exit(1)
+    for lineno, raw_line in enumerate(raw_text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        tokens = line.split()
+        if len(tokens) < 4:
+            print(f"Error: {signers_path}:{lineno}: invalid allowed_signers entry", file=sys.stderr)
+            sys.exit(1)
+        entry_principal = tokens[0]
+        key_idx = None
+        for idx in range(1, len(tokens)):
+            if tokens[idx].startswith(("ssh-", "sk-ssh-", "ecdsa-")):
+                key_idx = idx
+                break
+        if key_idx is None or key_idx + 1 >= len(tokens):
+            print(f"Error: {signers_path}:{lineno}: missing SSH public key", file=sys.stderr)
+            sys.exit(1)
+        if tokens[key_idx] != "ssh-ed25519":
+            print(
+                f"Error: {signers_path}:{lineno}: only ssh-ed25519 keys are permitted (got {tokens[key_idx]!r})",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        options_str = " ".join(tokens[1:key_idx])
+        ns_match = re.search(r'(?:^|[,\s])namespaces="([^"]+)"', options_str)
+        if not ns_match:
+            print(f"Error: {signers_path}:{lineno}: key entry must pin namespaces=\"{namespace}\"", file=sys.stderr)
+            sys.exit(1)
+        pinned = [item.strip() for item in ns_match.group(1).split(",") if item.strip()]
+        if namespace not in pinned:
+            print(
+                f"Error: {signers_path}:{lineno}: pinned namespaces {pinned!r} do not include {namespace!r}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if not re.fullmatch(r"[A-Za-z0-9+/=]{40,256}", tokens[key_idx + 1]):
+            print(f"Error: {signers_path}:{lineno}: malformed Ed25519 public key body", file=sys.stderr)
+            sys.exit(1)
+        active_keys.append(entry_principal)
+
+if mode == "auto":
+    if active_keys:
+        if principal not in active_keys:
+            print(f"Error: signer principal '{principal}' not found in {signers_path}", file=sys.stderr)
+            sys.exit(1)
+        print("openssh")
+    else:
+        print("slsa")
+    sys.exit(0)
+
+# mode in ("openssh", "both")
+if not active_keys:
+    print(
+        f"Error: VERIFY_MODE={mode} requires at least one active ssh-ed25519 key in {signers_path}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+if principal not in active_keys:
+    print(f"Error: signer principal '{principal}' not found in {signers_path}", file=sys.stderr)
+    sys.exit(1)
+print(mode)
+PY
+)"
+
+log "Downloading release-manifest.json for release '${RELEASE_TAG}' from ${REPO} (verify_mode=${EFFECTIVE_VERIFY_MODE})..."
 if [ -n "${DOKITOOL_LOCAL_ARTIFACT_DIR:-}" ]; then
   cp "${DOKITOOL_LOCAL_ARTIFACT_DIR}/release-manifest.json" "${STAGE_DIR}/release-manifest.json"
+  if [ "$EFFECTIVE_VERIFY_MODE" = "openssh" ] || [ "$EFFECTIVE_VERIFY_MODE" = "both" ]; then
+    if [ ! -s "${DOKITOOL_LOCAL_ARTIFACT_DIR}/release-manifest.json.sig" ]; then
+      echo "Error: missing or empty local release signature '${DOKITOOL_LOCAL_ARTIFACT_DIR}/release-manifest.json.sig' required for verify_mode=${EFFECTIVE_VERIFY_MODE}" >&2
+      exit 1
+    fi
+    cp "${DOKITOOL_LOCAL_ARTIFACT_DIR}/release-manifest.json.sig" "${STAGE_DIR}/release-manifest.json.sig"
+  fi
 else
-  "$GH_BIN" release download "$RELEASE_TAG" \
-    --repo "$REPO" \
-    --dir "$STAGE_DIR" \
-    --pattern "release-manifest.json"
+  if [ "$EFFECTIVE_VERIFY_MODE" = "openssh" ] || [ "$EFFECTIVE_VERIFY_MODE" = "both" ]; then
+    "$GH_BIN" release download "$RELEASE_TAG" \
+      --repo "$REPO" \
+      --dir "$STAGE_DIR" \
+      --pattern "release-manifest.json" \
+      --pattern "release-manifest.json.sig"
+  else
+    "$GH_BIN" release download "$RELEASE_TAG" \
+      --repo "$REPO" \
+      --dir "$STAGE_DIR" \
+      --pattern "release-manifest.json"
+  fi
 fi
 
 if [ ! -s "${STAGE_DIR}/release-manifest.json" ]; then
@@ -476,11 +674,27 @@ if [ ! -s "${STAGE_DIR}/release-manifest.json" ]; then
   exit 1
 fi
 
-log "Verifying release-manifest.json SLSA v1 provenance (--signer-workflow ${SIGNER_WORKFLOW} --source-ref ${SOURCE_REF})..."
-"$GH_BIN" attestation verify "${STAGE_DIR}/release-manifest.json" \
-  --repo "$REPO" \
-  --signer-workflow "$SIGNER_WORKFLOW" \
-  --source-ref "$SOURCE_REF" >/dev/null
+if [ "$EFFECTIVE_VERIFY_MODE" = "openssh" ] || [ "$EFFECTIVE_VERIFY_MODE" = "both" ]; then
+  if [ ! -s "${STAGE_DIR}/release-manifest.json.sig" ]; then
+    echo "Error: missing or empty release asset 'release-manifest.json.sig' required for verify_mode=${EFFECTIVE_VERIFY_MODE}" >&2
+    exit 1
+  fi
+  log "Verifying release-manifest.json OpenSSH Ed25519 signature (principal=${SIGNER_IDENTITY}, namespace=${SIGNING_NAMESPACE})..."
+  "$SSH_KEYGEN_BIN" -Y verify \
+    -f "$ALLOWED_SIGNERS_FILE" \
+    -I "$SIGNER_IDENTITY" \
+    -n "$SIGNING_NAMESPACE" \
+    -s "${STAGE_DIR}/release-manifest.json.sig" \
+    < "${STAGE_DIR}/release-manifest.json" >/dev/null
+fi
+
+if [ "$EFFECTIVE_VERIFY_MODE" = "slsa" ] || [ "$EFFECTIVE_VERIFY_MODE" = "both" ]; then
+  log "Verifying release-manifest.json SLSA v1 provenance (--signer-workflow ${SIGNER_WORKFLOW} --source-ref ${SOURCE_REF})..."
+  "$GH_BIN" attestation verify "${STAGE_DIR}/release-manifest.json" \
+    --repo "$REPO" \
+    --signer-workflow "$SIGNER_WORKFLOW" \
+    --source-ref "$SOURCE_REF" >/dev/null
+fi
 
 TARGET_SHA="$(
   STAGE_DIR_ENV="$STAGE_DIR" \
@@ -556,16 +770,20 @@ for asset in dokitool shanghai-resolver frontend-dist.tar.gz; do
 done
 
 # ---------------------------------------------------------------------------
-# Phase 2: Gate 1 — Verify Remaining Artifacts via SLSA v1 Provenance (Before Any Extraction)
+# Phase 2: Gate 1 — Verify Remaining Artifacts (SLSA v1 when enabled; OpenSSH relies on Manifest-first SHA-256 closure)
 # ---------------------------------------------------------------------------
-log "Verifying GitHub build provenance attestations for release artifacts..."
-for asset in dokitool shanghai-resolver frontend-dist.tar.gz; do
-  "$GH_BIN" attestation verify "${STAGE_DIR}/${asset}" \
-    --repo "$REPO" \
-    --signer-workflow "$SIGNER_WORKFLOW" \
-    --source-ref "$SOURCE_REF" >/dev/null
-done
-log "All 4 deployed release artifacts passed gh attestation verify."
+if [ "$EFFECTIVE_VERIFY_MODE" = "slsa" ] || [ "$EFFECTIVE_VERIFY_MODE" = "both" ]; then
+  log "Verifying GitHub build provenance attestations for release artifacts..."
+  for asset in dokitool shanghai-resolver frontend-dist.tar.gz; do
+    "$GH_BIN" attestation verify "${STAGE_DIR}/${asset}" \
+      --repo "$REPO" \
+      --signer-workflow "$SIGNER_WORKFLOW" \
+      --source-ref "$SOURCE_REF" >/dev/null
+  done
+  log "All 4 deployed release artifacts passed gh attestation verify."
+else
+  log "OpenSSH Ed25519 Manifest-first signature verified; enforcing Phase 3 SHA-256 and byte-size closure on all artifacts."
+fi
 
 # ---------------------------------------------------------------------------
 # Phase 3: Gate 2 — Verify Manifest & Artifact SHA-256, Inspect Archive Members, Then Extract
@@ -612,7 +830,10 @@ for name in ("dokitool", "shanghai-resolver", "frontend-dist.tar.gz"):
         print(f"Error: SHA-256 mismatch for {name}: got {actual_sha}, want {expected_sha}", file=sys.stderr)
         sys.exit(1)
     expected_size = info.get("size_bytes")
-    if isinstance(expected_size, int) and fpath.stat().st_size != expected_size:
+    if not isinstance(expected_size, int) or expected_size <= 0:
+        print(f"Error: manifest missing valid positive size_bytes for '{name}'", file=sys.stderr)
+        sys.exit(1)
+    if fpath.stat().st_size != expected_size:
         print(f"Error: size mismatch for {name}: got {fpath.stat().st_size}, want {expected_size}", file=sys.stderr)
         sys.exit(1)
 
@@ -763,6 +984,9 @@ mkdir -p "$BACKEND_BIN_DIR" "${RELEASE_TARGET_DIR}/frontend"
 install -m 0755 "${STAGE_DIR}/dokitool" "$BACKEND_BIN_PATH"
 install -m 0755 "${STAGE_DIR}/shanghai-resolver" "${BACKEND_BIN_DIR}/shanghai-resolver"
 install -m 0644 "${STAGE_DIR}/release-manifest.json" "${RELEASE_TARGET_DIR}/release-manifest.json"
+if [ -f "${STAGE_DIR}/release-manifest.json.sig" ]; then
+  install -m 0644 "${STAGE_DIR}/release-manifest.json.sig" "${RELEASE_TARGET_DIR}/release-manifest.json.sig"
+fi
 printf '%s\n' "$TARGET_SHA" > "${RELEASE_TARGET_DIR}/.method-b-release"
 chmod 0644 "${RELEASE_TARGET_DIR}/.method-b-release"
 

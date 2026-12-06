@@ -1,0 +1,17 @@
+# DokiTool Release Signing Public Keys (OpenSSH allowed_signers format)
+#
+# Purpose:
+#   Pinned public-key trust anchor for offline Ed25519 verification of
+#   `release-manifest.json` (`release-manifest.json.sig`) via `ssh-keygen -Y verify`,
+#   replacing GitHub Enterprise-only Artifact Attestations when the repository
+#   runs as a GitHub Free private repository.
+#
+# Security Rules:
+#   - ONLY public `ssh-ed25519` keys are permitted here. NEVER commit private keys.
+#   - Every active line MUST pin `namespaces="dokitool-release"` to prevent
+#     cross-protocol signature replay.
+#   - Multiple active lines (with optional valid-before/valid-after options) are
+#     supported for seamless key rotation.
+#
+# Enrollment Format (uncomment and replace with your generated Ed25519 public key):
+# release@dokitool.com namespaces="dokitool-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...

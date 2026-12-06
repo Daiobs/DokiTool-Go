@@ -69,7 +69,7 @@ DokiTool 提供面向桌面 Chrome 的原生 Manifest V3 侧边栏扩展（当�
 匿名开箱即用，无需登录或配置 Token（如需接入专属配额，可在安装后通过扩展设置页按需绑定 Bearer Key）：
 
 1. **下载并解压扩展包**：
-   - 从线上站点直接下载：[`https://snap.dokitool.com/helper/dokitool-chrome-extension.zip`](https://snap.dokitool.com/helper/dokitool-chrome-extension.zip)（也可在 DokiTool 首页顶部导航或页脚点击 **「Chrome 扩展」** 弹窗一键下载），或前往本仓库 GitHub Releases 下载同名附件 `dokitool-chrome-extension.zip`；
+   - 从线上站点直接下载：[`https://snap.dokitool.com/helper/dokitool-chrome-extension.zip`](https://snap.dokitool.com/helper/dokitool-chrome-extension.zip)（也可在 DokiTool 首页顶部导航或页脚点击 **「Chrome 扩展」** 弹窗一键下载，并可通过 `/helper/extension-version.json` 核对版本号与 SHA-256）；
    - 解压压缩包（macOS 双击 / Windows 右键「全部解压缩」）。压缩包根目录直接包含 `manifest.json`（无多余嵌套外层目录），解压得到的文件夹即可直接加载。
 2. **打开扩展页并开启开发者模式**：
    - 在 Chrome 地址栏打开 `chrome://extensions/`；

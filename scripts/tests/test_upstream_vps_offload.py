@@ -174,7 +174,10 @@ class UpstreamVpsOffloadTest(unittest.TestCase):
             "ops/examples/shanghai-resolver.env.example",
             "ops/examples/dokitool-upstream-monitor.service.example",
             "ops/examples/dokitool-upstream-monitor.timer.example",
+            "ops/examples/dokitool-upstream-watch.service.example",
+            "ops/examples/dokitool-upstream-watch.timer.example",
             "ops/examples/dokitool-sandbox.conf.example",
+            "ops/examples/release.conf.example",
         ]
         for rel in templates:
             text = (REPO_ROOT / rel).read_text(encoding="utf-8")
@@ -232,6 +235,22 @@ class UpstreamVpsOffloadTest(unittest.TestCase):
         self.assertEqual(str(canary_ns.smoke_report), "/var/lib/dokitool-monitor/smoke-report.json")
         self.assertEqual(str(canary_ns.local_state), "/var/lib/dokitool-monitor/canary-state.json")
         self.assertEqual(str(canary_ns.summary_out), "/var/lib/dokitool-monitor/last-summary.md")
+
+    def test_upstream_watch_service_example_and_actions_schedule_off_switch(self) -> None:
+        svc = (REPO_ROOT / "ops/examples/dokitool-upstream-watch.service.example").read_text(encoding="utf-8")
+        timer = (REPO_ROOT / "ops/examples/dokitool-upstream-watch.timer.example").read_text(encoding="utf-8")
+        self.assertIn("scripts/check-upstream-updates.py", svc)
+        self.assertIn("EnvironmentFile=/etc/dokitool/upstream-monitor.env", svc)
+        self.assertIn("ProtectSystem=strict", svc)
+        self.assertIn("NoNewPrivileges=yes", svc)
+        self.assertIn("OnCalendar=", timer)
+        self.assertIn("Persistent=true", timer)
+
+        for wf_rel in (".github/workflows/upstream-watch.yml", ".github/workflows/upstream-canary.yml"):
+            wf_text = (REPO_ROOT / wf_rel).read_text(encoding="utf-8")
+            self.assertIn("vars.DOKITOOL_DISABLE_ACTIONS_SCHEDULE != 'true'", wf_text, wf_rel)
+            self.assertIn("github.event_name != 'schedule'", wf_text, wf_rel)
+            self.assertIn("workflow_dispatch:", wf_text, wf_rel)
 
 
 if __name__ == "__main__":

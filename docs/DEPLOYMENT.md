@@ -6,11 +6,11 @@
 
 ---
 
-## 一、生产发布标准流程（SLSA v1 正式发行 + 清单驱动）
+## 一、生产发布标准流程（OpenSSH Ed25519 / SLSA v1 签名正式发行 + 清单驱动）
 
 线上严禁任何自动跟随 `main` 分支的轮询或 Webhook，也严禁在正在对外提供服务的目录上原地编译覆盖。正式代码仓不再使用公开 GitHub Issue 充当生产部署单或张贴主机运行时回执；所有生产环境变更一律遵循以下受控闭环：
 
-**PR 合入 `main`（CI 全绿） → 显式签发 SLSA 签名 Release → 自动化变更面判定 → 宿主机只读预检 → 产物 SLSA 验签与不可变落盘 → 保留既有启动参数与 drop-in 优先级原子切换 → 冒烟与阶段二复测 → 私有运维台账归档**。
+**PR 合入 `main`（CI 全绿） → 显式签发经签名 Release → 自动化变更面判定 → 宿主机只读预检 → 产物验签与不可变落盘 → 保留既有启动参数与 drop-in 优先级原子切换 → 冒烟与阶段二复测 → 私有运维台账归档**。
 
 ### 1. 显式签发不可变 GitHub Release（唯一可信构建源）
 
@@ -18,13 +18,26 @@
 2. 当需要对外发版或推送生产候选时，维护者在 `refs/heads/main` 显式触发 `.github/workflows/release-build.yml`：
    - **正式版（`Latest` Release）**：`gh workflow run release-build.yml --ref main -f release_tag=vX.Y.Z`（例如 `v0.1.0`；工作流强校验 `X.Y.Z` 与全仓 SSOT 产品版本完全一致，且目标 Tag/Release 尚不存在）。
    - **按需候选版（Pre-release）**：`gh workflow run release-build.yml --ref main -f release_tag=vX.Y.Z-rc.1`（或 `build-<7hex>`，可选 `-f sha=<40hex>`）。
-3. 工作流严格限定在 `Daiobs/DokiTool-Go` 的 `refs/heads/main` 上运行，以 `CGO_ENABLED=0` + `backend/go.mod` 锁定 Go 工具链与确定性前端打包构建 5 项不可变产物（`dokitool`、`shanghai-resolver`、`frontend-dist.tar.gz`、`dokitool-chrome-extension.zip`、`release-manifest.json`），全部生成 **SLSA v1 Build Provenance 证明**（`--signer-workflow Daiobs/DokiTool-Go/.github/workflows/release-build.yml --source-ref refs/heads/main`）。
+3. 工作流严格限定在 `Daiobs/DokiTool-Go` 的 `refs/heads/main` 上运行，以 `CGO_ENABLED=0` + `backend/go.mod` 锁定 Go 工具链与确定性前端打包构建 5 项不可变产物（`dokitool`、`shanghai-resolver`、`frontend-dist.tar.gz`、`dokitool-chrome-extension.zip`、`release-manifest.json`），并原生兼容**公开仓库过渡期**与 **GitHub Free 私有仓库** 两种验签闭环：
+   - **OpenSSH Ed25519 Manifest-First 离线签名（私有仓必选，公开仓过渡期可并存）**：将专属无口令 Ed25519 私钥存入 GitHub Actions Secret `DOKITOOL_RELEASE_SIGNING_KEY`，并将对应公钥（绑定 `namespaces="dokitool-release"`）提交至 [`ops/release/allowed_signers`](../ops/release/allowed_signers)。工作流使用 `ssh-keygen -Y sign -n dokitool-release` 对 `release-manifest.json` 生成 `release-manifest.json.sig`，并立即调用 [`scripts/verify-release-signature.py`](../scripts/verify-release-signature.py) 完成离线签名 + 全部 4 项产物 SHA-256 / 字节数自检闭环后才发布 Release（仓库私有或设置 `vars.DOKITOOL_REQUIRE_OPENSSH_SIGNING=true` 时缺任一配置即 fail-closed 中止）。
+   - **SLSA v1 Build Provenance（公开仓阶段自动生成，私有仓自动跳过）**：当 `github.event.repository.private != true` 且未设置 `vars.DOKITOOL_SKIP_SLSA_ATTESTATION=true` 时，自动通过 `actions/attest-build-provenance` 为 5 项产物生成 SLSA v1 证明；仓库转为 GitHub Free Private 后自动跳过该步骤（避免 Enterprise-only API 报错），并以 OpenSSH Ed25519 + Manifest SHA-256 闭环承接。工作流硬拦截“既无 OpenSSH 签名又无 SLSA 证明”的任何未验签发布。
 
 ### 2. 跨端唯一事实源与自动化变更面判定
 
-跨端部署（阶段一宿主机部署与阶段二 Mac 无头浏览器复测）统一以 **经 SLSA v1 验签的 `release-manifest.json`** 为唯一事实源，彻底淘汰从自然语言 Markdown 表格人工搬运或正则解析哈希的做法：
+跨端部署（阶段一宿主机部署与阶段二 Mac 无头浏览器复测）统一以 **经加密验签的 `release-manifest.json`**（OpenSSH Ed25519 离线验签和/或 SLSA v1）为唯一事实源，彻底淘汰从自然语言 Markdown 表格人工搬运或正则解析哈希的做法：
 
-1. 拉取并验签 `release-manifest.json` 及目标产物（所有 5 项产物在解包或执行前必须通过 `gh attestation verify` 与 `release-manifest.json` 的 SHA-256 / 字节数双重核验）。
+1. 拉取并验签 `release-manifest.json` 及目标产物：
+   - **OpenSSH Ed25519 离线验签（推荐 / 私有仓标准）**：
+     ```bash
+     python3 -B scripts/verify-release-signature.py \
+       --mode openssh \
+       --manifest <WORK_DIR>/release-manifest.json \
+       --sig <WORK_DIR>/release-manifest.json.sig \
+       --allowed-signers ops/release/allowed_signers \
+       --artifacts-dir <WORK_DIR> \
+       --require-artifacts dokitool,shanghai-resolver,frontend-dist.tar.gz,dokitool-chrome-extension.zip
+     ```
+   - **公开仓 SLSA v1 / 双轨过渡验签**：`--mode slsa` 或 `--mode both`（对应 `gh attestation verify` + OpenSSH Ed25519）；在宿主机部署脚本 `ops/release/deploy.sh` 中，默认 `VERIFY_MODE=auto` 在 `/etc/dokitool/allowed_signers` 录入有效 `ssh-ed25519` 公钥后即**强制锁定 OpenSSH 验签（绝不因 `.sig` 缺失而静默降级至 SLSA）**，支持 `--verify-mode=openssh|both|slsa` 显式指定；私有仓下载凭据仅通过操作端环境变量 `GH_TOKEN` 或离线目录 `DOKITOOL_LOCAL_ARTIFACT_DIR` 传入，**严禁将任何 Token 写入 `/etc/dokitool/release.conf`**。
 2. 使用纯标准库工具 [`scripts/release-change-surface.py`](../scripts/release-change-surface.py) 比较现网运行 `running_sha` 与目标 `manifest.source_sha`（可选附加 `--prev-manifest` 做前端与扩展 ZIP 字节级 0-diff 对账），确定性生成变更面 JSON：
    ```bash
    python3 -B scripts/release-change-surface.py \
@@ -138,7 +151,7 @@ Caddy 站点配置（通用示例见 `ops/examples/snap.caddy`）需满足以下
   - **旧版未配置 `-node-id` 兼容边界**：省略 `X-DokiTool-Shanghai-Node-ID` 的旧版 `shanghai-resolver` 统一归入 `"default"` 标识并共享同一单节点配额上限（默认 `16`，兼容单节点 `8+8` 滚动重启或 1 台旧节点 + 多台带 `-node-id` 新节点混跑）；部署 `>= 2` 台大陆节点或开启 `> 16` 全局槽位时，必须为每台节点配置唯一 `-node-id`（例如 `sh-1`、`gz-1`），避免多机共享 `"default"` 相互挤占配额与冷却状态。
   - `/internal/shanghai/claim` 随响应下发相对预算头 `X-DokiTool-Shanghai-Remaining-MS`，避免跨机房 NTP 时钟漂移误杀 3 秒 B 站租约；`shanghai-resolver` 启用 `WorkTimeout + 2s`（11 秒）有界停机排空（systemd 示例见 `ops/examples/shanghai-resolver.service.example` 与 `ops/examples/shanghai-resolver.env.example`）。
 - **闲置海外 VPS 合规复用边界（Role A 监控分流）**：
-  - 仓库私有化后，可将每日两次的 `upstream-canary`（Deno/EJS + 线上只读冒烟）与 `upstream-watch` 迁移至 1 台独立海外监控 VPS（示例见 `ops/examples/dokitool-upstream-monitor.service.example` 与 `.timer.example`），通过 `--local-state` 本地原子防抖状态文件与 `--trusted-actor`（或 `DOKITOOL_UPSTREAM_TRUSTED_ACTOR`）实现零 GitHub Actions 定时分钟消耗，同时保留全链路 fail-closed 脱敏门禁。
+  - 仓库私有化后，可将每日两次的 `upstream-canary`（Deno/EJS + 线上只读冒烟，模板见 `ops/examples/dokitool-upstream-monitor.{service,timer}.example`）与每日一次的 `upstream-watch`（模板见 `ops/examples/dokitool-upstream-watch.{service,timer}.example`）迁移至 1 台独立海外监控 VPS，通过 `--local-state` 本地原子防抖状态文件与 `--trusted-actor`（或 `DOKITOOL_UPSTREAM_TRUSTED_ACTOR`）接管告警闭环；确认 VPS 稳定运行后，在仓库设置变量 `DOKITOOL_DISABLE_ACTIONS_SCHEDULE=true` 即可一键关闭两个 GitHub Actions 工作流的定时 `schedule` 执行（仍保留 `workflow_dispatch` 手动排障），实现 GitHub Free 私有仓零定时分钟消耗，同时保留全链路 fail-closed 脱敏门禁。
   - 其余海外 VPS 可按需保留作独立 Staging/灾备热备或只读静态边缘，不用于轮换绕过上游风控。
 
 ---

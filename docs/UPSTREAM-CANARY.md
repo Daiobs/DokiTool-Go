@@ -6,7 +6,7 @@ GitHub Actions 的 **Upstream canary probe**（[`.github/workflows/upstream-cana
 
 - **定时计划**：`cron: '30 1,13 * * *'`（每天 UTC `01:30` 与 `13:30`，对应北京时间 `09:30` 与 `21:30`），与每日版本监控 [`.github/workflows/upstream-watch.yml`](../.github/workflows/upstream-watch.yml)（UTC `01:00`）错峰 30 分钟。
 - **手动触发**：可在仓库 Actions 页面通过 `workflow_dispatch` 手动触发；勾选 `dry_run: true` 时仅执行探针与本地评估，**不向 GitHub Issue 写入任何创建、评论或关闭请求**。
-- **运行边界**：仅在 `Daiobs/DokiTool-Go` 的 `refs/heads/main` 上执行；并发组 `dokitool-upstream-canary`（`cancel-in-progress: false`），总超时 `15` 分钟。
+- **运行边界**：仅在 `Daiobs/DokiTool-Go` 的 `refs/heads/main` 上执行；并发组 `dokitool-upstream-canary`（`cancel-in-progress: false`），总超时 `15` 分钟；迁往 Role A 独立海外监控 VPS（`ops/examples/dokitool-upstream-monitor.{service,timer}.example`）后，设置仓库变量 `DOKITOOL_DISABLE_ACTIONS_SCHEDULE=true` 可一键跳过 `schedule` 定时触发同时保留 `workflow_dispatch` 手动排障。
 
 ## 巡检探针组成
 

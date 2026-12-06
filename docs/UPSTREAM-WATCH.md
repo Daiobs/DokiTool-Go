@@ -98,4 +98,4 @@ python3 -B scripts/check-upstream-updates.py --check-local-pins
 python3 -B scripts/check-public-files.py --staged
 ```
 
-暂停此检查可在仓库 Actions 页面禁用 **Watch upstream updates**，不影响线上解析与下载服务运行。
+暂停此检查可在仓库 Actions 页面禁用 **Watch upstream updates**，或在仓库转入私有化并迁往海外 Role A 监控 VPS（参见 `ops/examples/dokitool-upstream-watch.service.example` 与 `.timer.example`）后设置仓库变量 `DOKITOOL_DISABLE_ACTIONS_SCHEDULE=true` 关闭定时触发（保留 `workflow_dispatch` 手动执行），不影响线上解析与下载服务运行。

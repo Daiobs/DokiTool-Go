@@ -856,6 +856,146 @@ exec /bin/ln "$@"
             self.assertIn("frontend-symlink-restore", rb.stderr)
             self.assertIn("manual inspection required", rb.stderr)
 
+    @unittest.skipUnless(shutil.which("ssh-keygen") is not None, "ssh-keygen binary required")
+    def test_deploy_openssh_ed25519_auto_both_tamper_and_rollback_conf_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            sb = self._setup_sandbox(tmp, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+            artifacts_dir = tmp / "artifacts"
+            manifest_path = artifacts_dir / "release-manifest.json"
+
+            # Generate ephemeral Ed25519 release signing keypair & sign release-manifest.json
+            key_path = tmp / "ephemeral_ed25519"
+            subprocess.run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key_path)],
+                check=True,
+                capture_output=True,
+            )
+            pub_tokens = (tmp / "ephemeral_ed25519.pub").read_text(encoding="utf-8").strip().split()
+            allowed_signers = tmp / "allowed_signers"
+            allowed_signers.write_text(
+                f'release@dokitool.com namespaces="dokitool-release" {pub_tokens[0]} {pub_tokens[1]}\n',
+                encoding="utf-8",
+            )
+            allowed_signers.chmod(0o644)
+            subprocess.run(
+                ["ssh-keygen", "-Y", "sign", "-f", str(key_path), "-n", "dokitool-release", str(manifest_path)],
+                stdin=subprocess.DEVNULL,
+                check=True,
+                capture_output=True,
+            )
+
+            # Configure all 4 verification keys inside release.conf (must be accepted by BOTH deploy.sh & rollback.sh)
+            conf_path = Path(sb["env"]["DOKITOOL_RELEASE_CONF"])  # type: ignore[index]
+            conf_path.write_text(
+                conf_path.read_text(encoding="utf-8")
+                + "VERIFY_MODE=auto\n"
+                + f"ALLOWED_SIGNERS_FILE={allowed_signers}\n"
+                + "SIGNER_IDENTITY=release@dokitool.com\n"
+                + "SIGNING_NAMESPACE=dokitool-release\n",
+                encoding="utf-8",
+            )
+            conf_path.chmod(0o644)
+
+            # 1. Tampered .sig must fail closed BEFORE switching or touching releases_root
+            sig_path = artifacts_dir / "release-manifest.json.sig"
+            orig_sig = sig_path.read_text(encoding="utf-8")
+            sig_path.write_text(orig_sig.replace("A", "B", 1), encoding="utf-8")
+            bad = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad.returncode, 0, "tampered OpenSSH signature must fail deploy closed")
+            self.assertFalse((sb["releases_root"] / NEW_SHA).exists())  # type: ignore[operator]
+            sig_path.write_text(orig_sig, encoding="utf-8")
+
+            # 2. World-writable allowed_signers must fail closed
+            allowed_signers.chmod(0o666)
+            bad_perm = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_perm.returncode, 0)
+            self.assertIn("group/world-writable", bad_perm.stderr)
+            allowed_signers.chmod(0o644)
+
+            # 3. Missing .sig in auto mode once allowed_signers has a key MUST fail closed (no silent SLSA downgrade)
+            sig_path.unlink()
+            missing_sig = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(missing_sig.returncode, 0)
+            self.assertFalse((sb["releases_root"] / NEW_SHA).exists())  # type: ignore[operator]
+            sig_path.write_text(orig_sig, encoding="utf-8")
+
+            # 4. Valid OpenSSH signature in auto mode deploys with ZERO gh attestation verify calls
+            sb["gh_log"].write_text("", encoding="utf-8")  # type: ignore[union-attr]
+            ok = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok.returncode, 0, msg=f"stdout:\n{ok.stdout}\nstderr:\n{ok.stderr}")
+            gh_lines = sb["gh_log"].read_text(encoding="utf-8").splitlines()  # type: ignore[union-attr]
+            self.assertEqual(
+                [ln for ln in gh_lines if ln.startswith("attestation verify ")],
+                [],
+                "auto mode with enrolled OpenSSH key must verify offline without gh attestation verify",
+            )
+            self.assertTrue(any("release-manifest.json.sig" in ln for ln in gh_lines))
+            self.assertTrue((sb["releases_root"] / NEW_SHA / "release-manifest.json.sig").is_file())  # type: ignore[operator]
+
+            # 5. rollback.sh must accept the exact same release.conf with OpenSSH optional keys
+            rb = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), "--release", "build-1111111"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rb.returncode, 0, msg=f"stdout:\n{rb.stdout}\nstderr:\n{rb.stderr}")
+
+            # 6. Dual `both` mode runs BOTH OpenSSH verification AND all 4 SLSA attestation verifications
+            shutil.rmtree(sb["releases_root"] / NEW_SHA)  # type: ignore[operator]
+            sb["gh_log"].write_text("", encoding="utf-8")  # type: ignore[union-attr]
+            ok_both = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0", "--verify-mode=both"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok_both.returncode, 0, msg=f"stdout:\n{ok_both.stdout}\nstderr:\n{ok_both.stderr}")
+            both_gh_lines = sb["gh_log"].read_text(encoding="utf-8").splitlines()  # type: ignore[union-attr]
+            self.assertEqual(len([ln for ln in both_gh_lines if ln.startswith("attestation verify ")]), 4)
+            self.assertTrue(any("release-manifest.json.sig" in ln for ln in both_gh_lines))
+
+            # 7. Secrets like GH_TOKEN inside release.conf must be rejected by BOTH deploy.sh and rollback.sh
+            conf_path.write_text(conf_path.read_text(encoding="utf-8") + "GH_TOKEN=forbidden\n", encoding="utf-8")
+            conf_path.chmod(0o644)
+            for script in (DEPLOY_SCRIPT, ROLLBACK_SCRIPT):
+                rej = subprocess.run(
+                    ["bash", str(script), "--release", "v0.1.0"],
+                    env=sb["env"],  # type: ignore[arg-type]
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(rej.returncode, 0)
+                self.assertIn("disallowed key 'GH_TOKEN'", rej.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

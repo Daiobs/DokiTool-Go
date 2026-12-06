@@ -151,7 +151,7 @@ check:
 
 # Local host build: Go binaries (with commit SHA injected into main.version), frontend static bundle,
 # Chrome MV3 extension ZIP, and load budget check.
-# Official Linux release artifacts with SLSA v1 provenance are produced by .github/workflows/release-build.yml.
+# Official Linux release artifacts with OpenSSH Ed25519 / SLSA v1 verification are produced by .github/workflows/release-build.yml.
 build:
 	mkdir -p dist
 	cd backend && go build -trimpath -ldflags "-X main.version=$(VERSION)" -o ../dist/dokitool ./cmd/dokitool && go build -trimpath -ldflags "-X main.version=$(VERSION)" -o ../dist/shanghai-resolver ./cmd/shanghai-resolver

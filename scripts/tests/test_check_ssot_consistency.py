@@ -109,15 +109,23 @@ def _create_valid_repo(repo: Path) -> None:
         repo / "backend/go.mod",
         "module example.com/dokitool/backend\n\ngo 1.27.0\n\ntoolchain go1.27.4\n",
     )
-    # Enrich release-build.yml fixture with required Go/CGO/ref/ancestor guards
+    # Enrich release-build.yml fixture with required Go/CGO/ref/ancestor & OpenSSH signing guards
     rel_wf = repo / ".github/workflows/release-build.yml"
     rel_wf.write_text(
         rel_wf.read_text(encoding="utf-8")
         + "    if: github.repository == 'Daiobs/DokiTool-Go' && github.ref == 'refs/heads/main'\n"
         + "          git merge-base --is-ancestor \"$TARGET_SHA\" refs/remotes/origin/main\n"
         + "          go-version-file: backend/go.mod\n"
-        + "          CGO_ENABLED: '0'\n",
+        + "          CGO_ENABLED: '0'\n"
+        + "          REPO_PRIVATE: ${{ github.event.repository.private }}\n"
+        + "          ssh-keygen -Y sign -f \"$KEY_FILE\" -n dokitool-release release-manifest.json\n"
+        + "          python3 -B scripts/verify-release-signature.py --mode openssh\n",
         encoding="utf-8",
+    )
+    _write(
+        repo / "ops/release/allowed_signers",
+        "# DokiTool Release Signing Public Keys\n"
+        "# release@dokitool.com namespaces=\"dokitool-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...\n",
     )
     _write(
         repo / "tools/dokitool-agent/security.py",
@@ -333,7 +341,7 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
             _create_valid_repo(repo)
             report = SSOT.run_all_checks(repo)
             self.assertTrue(report["passed"], msg=report["violations"])
-            self.assertEqual(report["checks"], 10)
+            self.assertEqual(report["checks"], 11)
             self.assertEqual(report["summary"]["core_platforms"], 3)
             self.assertEqual(report["summary"]["extension_version"], "0.1.0")
             self.assertEqual(report["summary"]["mediabunny_version"], "1.65.2")
@@ -639,6 +647,24 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
                 "docs/UPSTREAM-WATCH.md",
                 lambda s: s.replace(":v3:", ":v2:"),
                 "[docs-facts]",
+            ),
+            (
+                "allowed-signers-private-key-leak-fail-closed",
+                "ops/release/allowed_signers",
+                lambda _s: ("-----BEGIN OPENSSH " + "PRIVATE KEY-----\nabc\n-----END OPENSSH " + "PRIVATE KEY-----\n"),
+                "[release-signing]",
+            ),
+            (
+                "allowed-signers-non-ed25519-key-fail-closed",
+                "ops/release/allowed_signers",
+                lambda _s: 'release@dokitool.com namespaces="dokitool-release" ssh-rsa ' + ("A" * 68) + "\n",
+                "[release-signing]",
+            ),
+            (
+                "allowed-signers-missing-namespace-fail-closed",
+                "ops/release/allowed_signers",
+                lambda _s: "release@dokitool.com ssh-ed25519 " + ("A" * 68) + "\n",
+                "[release-signing]",
             ),
         ]
         for label, rel, mutate, expected_tag in mutations:
