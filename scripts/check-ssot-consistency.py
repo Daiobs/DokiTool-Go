@@ -962,6 +962,75 @@ def check_docs_fact_and_capability_parity(root: Path) -> Tuple[Dict[str, int], L
     }, violations
 
 
+def check_release_signing_ssot(root: Path) -> Tuple[Dict[str, Any], List[str]]:
+    """Verify OpenSSH Ed25519 allowed_signers trust anchor hygiene and release-build.yml signing guards."""
+    violations: List[str] = []
+    signers_rel = Path("ops/release/allowed_signers")
+    signers_path = root / signers_rel
+    active_keys = 0
+
+    if not signers_path.is_file():
+        violations.append(f"[release-signing] missing trust anchor file {signers_rel.as_posix()}")
+    else:
+        raw_text = _read_text(signers_path)
+        if raw_text is None:
+            violations.append(f"[release-signing] unable to read {signers_rel.as_posix()}")
+        else:
+            if re.search(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----", raw_text):
+                violations.append(f"[release-signing] private key material detected in {signers_rel.as_posix()}")
+            for lineno, raw_line in enumerate(raw_text.splitlines(), start=1):
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                tokens = line.split()
+                if len(tokens) < 4:
+                    violations.append(f"[release-signing] {signers_rel.as_posix()}:{lineno}: malformed allowed_signers line")
+                    continue
+                key_idx = None
+                for idx in range(1, len(tokens)):
+                    if tokens[idx].startswith(("ssh-", "sk-ssh-", "ecdsa-")):
+                        key_idx = idx
+                        break
+                if key_idx is None or key_idx + 1 >= len(tokens):
+                    violations.append(f"[release-signing] {signers_rel.as_posix()}:{lineno}: missing SSH public key")
+                    continue
+                if tokens[key_idx] != "ssh-ed25519":
+                    violations.append(
+                        f"[release-signing] {signers_rel.as_posix()}:{lineno}: only ssh-ed25519 keys are allowed (got {tokens[key_idx]!r})"
+                    )
+                    continue
+                options_str = " ".join(tokens[1:key_idx])
+                ns_match = re.search(r'(?:^|[,\s])namespaces="([^"]+)"', options_str)
+                if not ns_match or "dokitool-release" not in [x.strip() for x in ns_match.group(1).split(",") if x.strip()]:
+                    violations.append(
+                        f"[release-signing] {signers_rel.as_posix()}:{lineno}: entry must pin namespaces=\"dokitool-release\""
+                    )
+                    continue
+                if not re.fullmatch(r"[A-Za-z0-9+/=]{40,256}", tokens[key_idx + 1]):
+                    violations.append(
+                        f"[release-signing] {signers_rel.as_posix()}:{lineno}: malformed ssh-ed25519 key body"
+                    )
+                    continue
+                active_keys += 1
+
+    wf_rel = Path(".github/workflows/release-build.yml")
+    wf_text = _read_text(root / wf_rel)
+    if wf_text is None:
+        violations.append(f"[release-signing] unable to read {wf_rel.as_posix()}")
+    else:
+        for required_snippet in (
+            "ssh-keygen -Y sign",
+            "scripts/verify-release-signature.py",
+            "github.event.repository.private",
+        ):
+            if required_snippet not in wf_text:
+                violations.append(
+                    f"[release-signing] {wf_rel.as_posix()} missing required OpenSSH release signing guard {required_snippet!r}"
+                )
+
+    return {"release_signing_active_keys": active_keys}, violations
+
+
 def run_all_checks(root: Path = ROOT) -> Dict[str, Any]:
     root = Path(root)
     summary: Dict[str, Any] = {}
@@ -977,6 +1046,7 @@ def run_all_checks(root: Path = ROOT) -> Dict[str, Any]:
         check_docs_internal_links,
         check_cross_surface_cdn_host_parity,
         check_docs_fact_and_capability_parity,
+        check_release_signing_ssot,
     )
     for fn in check_fns:
         part, errs = fn(root)

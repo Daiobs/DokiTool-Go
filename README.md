@@ -40,7 +40,7 @@
 - **💬 纯客户端 VTT / SRT / 双语字幕导出 & Agent 语义身份刷新**：侧边栏支持单轨 VTT/SRT 转换与双语主副字幕时间轴合并；Agent CLI/MCP 支持多语种轨道筛选、时间窗/分页导出、VTT/SRT/TTML/SRV3/`json3` 转换与 403/410 语义身份守恒自动刷新，以及多模态素材包（`bundle` / `dokitool_build_bundle`）与 ASR 最小音频优先选轨，零服务端字幕代理。
 - **🚀 日本主解析 + 上海国内线路补充**：主后端与上海 `shanghai-resolver` 节点通过出站 `pull` 长轮询（`v2` 协议）协同补充抖音国内 `*.douyinvod.com` 4K 原画及可选 B 站国内线路，前端自动对多条线路并发 Range 测速择优。
 - **📊 `/monitor` 只读运维大盘 + 持续巡检闭环 + `SIGHUP` 热配置**：原生 SVG + CSS 宽屏监控大盘覆盖 **10 大只读观测区块**（含宿主机低频 Patrol 巡检快照 `GET /api/monitor/patrol`、YouTube 助手、TikTok 风控、上海节点遥测与熔断热策略），令牌仅驻留页面内存或单标签页 `sessionStorage`；支持 `SIGHUP` 原地无损热重载多 Key 注册表与分舱/熔断策略。
-- **🛡️ 供应链与契约硬门禁**：`yt-dlp`、`Deno` 与 `yt-dlp/ejs` 全仓 6 处锁定文件 SHA-256 强制对账、GitHub Actions 40 位 SHA 引脚、SLSA v1 构件溯源验签、SSOT 全栈一致性门禁、Web 首屏双层体积预算与 L1–L4 自动化回归。
+- **🛡️ 供应链与契约硬门禁**：`yt-dlp`、`Deno` 与 `yt-dlp/ejs` 全仓 6 处锁定文件 SHA-256 强制对账、GitHub Actions 40 位 SHA 引脚、OpenSSH Ed25519 / SLSA v1 构件验签、SSOT 全栈一致性门禁、Web 首屏双层体积预算与 L1–L4 自动化回归。
 
 ---
 
@@ -211,7 +211,7 @@ make build             # 本地构建：注入 Commit SHA 的 Go 双二进制 + 
 - **零服务端媒体中转**：全站 16 个核心平台全部坚持零服务端媒体流中转；音视频、图片与字幕字节均由用户端或官方扩展零 Cookie 直连上游 CDN 拉取（历史 `/api/media/weibo` 已在 `v4.6.0` 退役）。
 - **Chrome MV3 最小权限隔离**：零 `content_scripts`、零 `<all_urls>`、零 `cookies` 权限；客户端解析域权限（`CLIENT_PARSE_PAGE_HOST_PERMISSIONS`，包含 TikTok 与 YouTube 解析页域名）与媒体下载白名单（`isWhitelistedMediaUrl`）物理隔离；11 条动态 DNR 规则（YouTube Rule `1001–1002`、微博 Rule `1003`、B 站国内 Rule `1004`、通用 CDN 剥离 Rule `1005`、海外 Akamai UPOS 窄匹配 Rule `1006–1008`、TikTok 媒体 Rule `1009` 与解析 XHR Rule `1010–1011`）严格限定 `initiatorDomains: [chrome.runtime.id]`；本机调试回环地址采用宿主级可选回环授权 + 应用层单端口精确源站隔离并在切换源站时自动回收；被动落盘执行严格安全后缀白名单。
 - **Agent 与运维脚本边界**：`tools/dokitool-agent` 默认只读 MCP、下载默认 `overwrite=False`（原子 `os.link` 防静默覆盖）、字幕与多轨解析带深度/字节/墙钟上限；阶段二无头验收工具 `stage2_browser.mjs` 强制 `--headless=new`、`--remote-debugging-pipe` 私有管道与 Fail-Closed 脱敏扫描。
-- **供应链与生产治理**：`yt-dlp`、`Deno` 与 `yt-dlp/ejs` 全仓 6 处锁定文件 SHA-256 强门禁、GitHub Actions 40 位 commit SHA 引脚、npm SRI 禁弱 `sha1-`、`.github/workflows/release-build.yml`（显式 `workflow_dispatch` on `refs/heads/main`）静态 `CGO_ENABLED=0` + SLSA v1 构件溯源；**合入 `main` 不自动上线，一切生产变更基于 SLSA 验签的正式 Release（`release-manifest.json`）受控执行**。
+- **供应链与生产治理**：`yt-dlp`、`Deno` 与 `yt-dlp/ejs` 全仓 6 处锁定文件 SHA-256 强门禁、GitHub Actions 40 位 commit SHA 引脚、npm SRI 禁弱 `sha1-`、`.github/workflows/release-build.yml`（显式 `workflow_dispatch` on `refs/heads/main`）静态 `CGO_ENABLED=0` + OpenSSH Ed25519 离线清单签名 / SLSA v1 构件溯源；**合入 `main` 不自动上线，一切生产变更基于经加密验签的正式 Release（`release-manifest.json`）受控执行**。
 
 ---
 

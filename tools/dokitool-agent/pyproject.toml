@@ -29,8 +29,6 @@ dependencies = []
 
 [project.urls]
 Homepage = "https://snap.dokitool.com"
-Repository = "https://github.com/Daiobs/DokiTool-Go"
-Documentation = "https://github.com/Daiobs/DokiTool-Go/blob/main/tools/dokitool-agent/README.md"
 
 [project.scripts]
 dokitool-agent = "dokitool_agent.cli:main"

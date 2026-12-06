@@ -9,7 +9,15 @@ EXEC_ARGS=serve -listen 127.0.0.1:19963 -xhs-page-transport chrome131 -client-id
 LOCAL_API_URL=http://127.0.0.1:19963
 PUBLIC_SITE_URL=https://snap.dokitool.com
 
-# Optional overrides (allowlisted by deploy.sh and rollback.sh):
+# Optional overrides (allowlisted by deploy.sh and rollback.sh; NEVER put tokens or private keys here):
 # DROPIN_FILENAME=zz-release-exec.conf
 # BINARY_NAME=dokitool
 # EXPECTED_PLATFORMS=16
+# Release signature verification (default auto: enforces OpenSSH Ed25519 once ALLOWED_SIGNERS_FILE
+# contains an active ssh-ed25519 key; otherwise verifies SLSA v1; set openssh|both|slsa to pin explicitly):
+# VERIFY_MODE=auto
+# ALLOWED_SIGNERS_FILE=/etc/dokitool/allowed_signers
+# SIGNER_IDENTITY=release@dokitool.com
+# SIGNING_NAMESPACE=dokitool-release
+# Private repository downloads read GH_TOKEN from the operator's shell environment (or use
+# DOKITOOL_LOCAL_ARTIFACT_DIR for fully offline host deployment) — NEVER write tokens into this file.

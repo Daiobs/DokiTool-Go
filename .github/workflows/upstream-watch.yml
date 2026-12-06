@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   check:
-    if: github.repository == 'Daiobs/DokiTool-Go' && github.ref == 'refs/heads/main'
+    if: github.repository == 'Daiobs/DokiTool-Go' && github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.DOKITOOL_DISABLE_ACTIONS_SCHEDULE != 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

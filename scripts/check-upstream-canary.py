@@ -895,7 +895,7 @@ def render_summary_markdown(
             [
                 '',
                 '排查指引：请先在 Actions 日志核对 `tv` / `main` 变体状态与 `/api/youtube/context` 延迟，'
-                '切勿自动修改线上配置；如需升级 `yt-dlp` / `Deno` / `ejs`，请通过经人工审查的 PR 与正式发布 Issue 处理。',
+                '切勿自动修改线上配置；如需升级 `yt-dlp` / `Deno` / `ejs`，请通过经人工审查的 PR 与经签名的正式 Release 流程处理。',
             ]
         )
 

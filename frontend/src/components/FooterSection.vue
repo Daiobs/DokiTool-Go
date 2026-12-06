@@ -50,8 +50,7 @@ const content = {
     faq: '常见问题',
     extension: 'Chrome 扩展下载',
     about: '关于我们',
-    contact: '项目信息',
-    starUs: '给我们 Star'
+    contact: '项目信息'
   },
   'en': {
     version: 'Maintained by Daiobs',
@@ -64,18 +63,11 @@ const content = {
     faq: 'FAQ',
     extension: 'Chrome Extension',
     about: 'About',
-    contact: 'Project',
-    starUs: 'Star Us'
+    contact: 'Project'
   }
 }
 
 const getContent = (locale) => content[locale] || content['zh-CN']
-
-const repositoryUrl = 'https://github.com/Daiobs/DokiTool-Go'
-const socialLinks = [{ icon: 'fab fa-github', url: repositoryUrl, label: 'DokiTool on GitHub' }]
-
-// Keep the project promotion controls available for a future display option.
-const showProjectPromotions = false
 </script>
 
 <template>
@@ -97,20 +89,6 @@ const showProjectPromotions = false
           <p class="text-sm text-slate-600 dark:text-slate-400 leading-relaxed mb-5">
             {{ getContent(locale).desc }}
           </p>
-
-          <div v-if="showProjectPromotions" class="flex items-center gap-3">
-            <a
-              v-for="social in socialLinks"
-              :key="social.label"
-              :href="social.url"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="social-link"
-              :aria-label="social.label"
-            >
-              <AppIcon :class="['fab', social.icon]"></AppIcon>
-            </a>
-          </div>
         </div>
 
         <div class="footer-links">
@@ -181,18 +159,6 @@ const showProjectPromotions = false
               <a href="https://snap.dokitool.com/" class="footer-link">snap.dokitool.com</a>
             </li>
           </ul>
-
-          <div v-if="showProjectPromotions" class="mt-5 flex items-center gap-2">
-            <a
-              :href="socialLinks[0].url"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="github-btn"
-            >
-              <AppIcon class="fab fa-github"></AppIcon>
-              <span>{{ getContent(locale).starUs }}</span>
-            </a>
-          </div>
         </div>
       </div>
 
@@ -314,54 +280,6 @@ const showProjectPromotions = false
   transform: translateX(4px);
 }
 
-.social-link {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 36px;
-  height: 36px;
-  border-radius: 0.5rem;
-  background: #f1f5f9;
-  color: #64748b;
-  transition: all 0.2s ease;
-  font-size: 1rem;
-}
-
-.dark .social-link {
-  background: #334155;
-  color: #94a3b8;
-}
-
-.social-link:hover {
-  background-color: #4f46e5;
-  background-image: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%);
-  color: white;
-  transform: translateY(-2px);
-  box-shadow: 0 4px 12px rgba(99, 102, 241, 0.3);
-}
-
-.github-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-  padding: 0.5rem 1rem;
-  background-color: #24292e;
-  background-image: linear-gradient(135deg, #24292e 0%, #1b1f23 100%);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  color: white;
-  font-size: 0.8125rem;
-  font-weight: 500;
-  border-radius: 0.5rem;
-  text-decoration: none;
-  transition: all 0.2s ease;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
-}
-
-.github-btn:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
-}
-
 .footer-divider {
   height: 1px;
   background: linear-gradient(90deg, transparent, rgba(99, 102, 241, 0.2), transparent);
@@ -401,11 +319,6 @@ const showProjectPromotions = false
   .footer-link {
     justify-content: center;
     width: 100%;
-  }
-
-  .social-link {
-    width: 40px;
-    height: 40px;
   }
 
   .footer-grid {
