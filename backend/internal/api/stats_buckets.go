@@ -51,6 +51,7 @@ func hourlySlotIndex(hourID int64) int {
 
 type dailyPlatformRecord struct {
 	byCode          [numOutcomeCodes]uint64
+	syntheticByCode [numOutcomeCodes]uint64
 	cacheHits       uint64
 	latencyBins     [11]uint64
 	maxMS           uint64
@@ -65,29 +66,54 @@ func (r *dailyPlatformRecord) snapshot() (DailyPlatformStats, bool) {
 	}
 	var total uint64
 	byCode := make(map[string]uint64, 4)
+	var synTotal uint64
+	var synByCode map[string]uint64
 	for c := 0; c < numOutcomeCodes; c++ {
 		if n := r.byCode[c]; n > 0 {
 			total += n
 			byCode[knownOutcomeCodes[c]] = n
+		}
+		if sn := r.syntheticByCode[c]; sn > 0 {
+			if sn > r.byCode[c] {
+				sn = r.byCode[c]
+			}
+			if sn > 0 {
+				if synByCode == nil {
+					synByCode = make(map[string]uint64, 2)
+				}
+				synTotal += sn
+				synByCode[knownOutcomeCodes[c]] = sn
+			}
 		}
 	}
 	if total == 0 {
 		return DailyPlatformStats{}, false
 	}
 	okCount := r.byCode[outcomeOKIdx]
+	synOK := r.syntheticByCode[outcomeOKIdx]
+	if synOK > okCount {
+		synOK = okCount
+	}
+	if synOK > synTotal {
+		synOK = synTotal
+	}
 	return DailyPlatformStats{
-		Total:     total,
-		OK:        okCount,
-		Failed:    total - okCount,
-		CacheHits: r.cacheHits,
-		ByCode:    byCode,
-		P50MS:     computeLatencyQuantileMS(r.latencyBins, r.maxMS, 50),
-		P95MS:     computeLatencyQuantileMS(r.latencyBins, r.maxMS, 95),
-		MaxMS:     r.maxMS,
-		ColdOK:    r.coldOK,
-		ColdP50MS: computeLatencyQuantileMS(r.coldLatencyBins, r.coldMaxMS, 50),
-		ColdP95MS: computeLatencyQuantileMS(r.coldLatencyBins, r.coldMaxMS, 95),
-		ColdMaxMS: r.coldMaxMS,
+		Total:           total,
+		OK:              okCount,
+		Failed:          total - okCount,
+		CacheHits:       r.cacheHits,
+		ByCode:          byCode,
+		SyntheticTotal:  synTotal,
+		SyntheticOK:     synOK,
+		SyntheticFailed: synTotal - synOK,
+		SyntheticByCode: synByCode,
+		P50MS:           computeLatencyQuantileMS(r.latencyBins, r.maxMS, 50),
+		P95MS:           computeLatencyQuantileMS(r.latencyBins, r.maxMS, 95),
+		MaxMS:           r.maxMS,
+		ColdOK:          r.coldOK,
+		ColdP50MS:       computeLatencyQuantileMS(r.coldLatencyBins, r.coldMaxMS, 50),
+		ColdP95MS:       computeLatencyQuantileMS(r.coldLatencyBins, r.coldMaxMS, 95),
+		ColdMaxMS:       r.coldMaxMS,
 	}, true
 }
 
@@ -255,6 +281,9 @@ func (s *Stats) recordWindowOutcomeLocked(now time.Time, platform string, cIdx i
 	observeLatencyBins(&db.latencyBins, &db.maxMS, elapsed)
 	prec := db.getOrCreatePlatform(platform)
 	prec.byCode[cIdx]++
+	if isSynthetic {
+		prec.syntheticByCode[cIdx]++
+	}
 	if isCacheHit {
 		prec.cacheHits++
 	}

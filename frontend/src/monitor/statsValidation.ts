@@ -432,7 +432,27 @@ function isValidDailyBucket(raw: unknown): raw is DailyStatsBucket {
   ) {
     return false;
   }
-  return isRecord(raw.by_platform);
+  if (!isRecord(raw.by_platform)) return false;
+  for (const platStats of Object.values(raw.by_platform)) {
+    if (!isRecord(platStats)) return false;
+    if (
+      (platStats.synthetic_total !== undefined &&
+        !isNonNegFiniteNum(platStats.synthetic_total)) ||
+      (platStats.synthetic_ok !== undefined &&
+        !isNonNegFiniteNum(platStats.synthetic_ok)) ||
+      (platStats.synthetic_failed !== undefined &&
+        !isNonNegFiniteNum(platStats.synthetic_failed))
+    ) {
+      return false;
+    }
+    if (platStats.synthetic_by_code !== undefined) {
+      if (!isRecord(platStats.synthetic_by_code)) return false;
+      for (const cnt of Object.values(platStats.synthetic_by_code)) {
+        if (!isNonNegFiniteNum(cnt)) return false;
+      }
+    }
+  }
+  return true;
 }
 
 function isValidHourlyBucket(raw: unknown): raw is HourlyStatsBucket {

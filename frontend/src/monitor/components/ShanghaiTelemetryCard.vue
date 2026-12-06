@@ -77,11 +77,11 @@ function barToneClass(ratioPct: number | null): string {
           :key="ver.version"
           class="mon-sh-version-chip mon-mono"
           :class="
-            ver.alignment === 'mismatch'
+            ver.alignment === 'split' || ver.alignment === 'unknown'
               ? 'mon-sh-version-chip--warn'
               : ver.alignment === 'match'
                 ? 'mon-sh-version-chip--ok'
-                : ''
+                : 'mon-sh-version-chip--info'
           "
           :title="`构建版本 ${ver.version} · ${ver.connectedNodes} 节点 · 空闲 ${ver.waitingWorkers} · 在途 ${ver.pendingTasks}`"
           :data-shanghai-version="ver.version"
@@ -90,8 +90,10 @@ function barToneClass(ratioPct: number | null): string {
           <strong>{{ ver.displayVersion }}</strong>
           <span>{{ ver.connectedNodes }} 节点</span>
           <span class="mon-text-muted">空闲 {{ ver.waitingWorkers }} / 在途 {{ ver.pendingTasks }}</span>
-          <span v-if="ver.alignment === 'mismatch'" class="mon-sh-version-chip__tag">版本不一致</span>
+          <span v-if="ver.alignment === 'split'" class="mon-sh-version-chip__tag">多版本分裂</span>
+          <span v-else-if="ver.alignment === 'unknown'" class="mon-sh-version-chip__tag">未知版本</span>
           <span v-else-if="ver.alignment === 'match'" class="mon-sh-version-chip__tag">已对齐</span>
+          <span v-else class="mon-sh-version-chip__tag">独立版本</span>
         </span>
       </div>
     </div>
@@ -109,7 +111,7 @@ function barToneClass(ratioPct: number | null): string {
     </div>
 
     <template v-else>
-      <div class="mon-yth-body-grid">
+      <div class="mon-yth-body-grid mon-yth-body-grid--even">
         <!-- Left Panel: 7 Low-Cardinality Fallback Reasons -->
         <div class="mon-yth-panel" data-testid="shanghai-fallback-reasons-panel">
           <div class="mon-yth-panel__head">
@@ -147,7 +149,7 @@ function barToneClass(ratioPct: number | null): string {
             </span>
           </div>
 
-          <div class="mon-yth-metrics-grid">
+          <div class="mon-yth-metrics-grid mon-yth-metrics-grid--2">
             <div
               v-for="stage in vm.stageLatencies"
               :key="stage.key"

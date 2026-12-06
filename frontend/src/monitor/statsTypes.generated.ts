@@ -419,6 +419,10 @@ export interface DailyPlatformStats {
   failed: number;
   cache_hits?: number;
   by_code: Record<string, number>;
+  synthetic_total?: number;
+  synthetic_ok?: number;
+  synthetic_failed?: number;
+  synthetic_by_code?: Record<string, number>;
   p50_ms?: number;
   p95_ms: number;
   max_ms?: number;

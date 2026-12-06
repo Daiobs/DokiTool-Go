@@ -169,7 +169,7 @@ const runtimePolicyRows = computed<RuntimePolicyRow[]>(() => {
       genericBreakerRow !== null ||
       runtimePolicyRows.length > 0
     "
-    class="mon-split-grid"
+    class="mon-stack-section"
     aria-label="平台熔断状态与运行时热策略摘要"
     data-testid="section-protection-policy"
   >

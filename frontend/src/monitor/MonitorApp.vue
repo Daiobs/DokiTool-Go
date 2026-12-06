@@ -37,6 +37,7 @@ import {
   computeNextPlatformSort,
   describeMonitorErrorCode,
   evaluateMonitorHealthAndAlerts,
+  formatExclusionBreakdownTooltip,
   formatRateValue,
   getPlatformSortIndicator,
   HEALTH_RANGE_OPTIONS,
@@ -863,7 +864,7 @@ onUnmounted(() => {
         </section>
 
         <!-- ================================================================ -->
-        <!-- Section 1: 核心指标卡 (5-Column KPI Grid with Dual Success Rate)   -->
+        <!-- Section 1: 核心指标卡 (5-Column Balanced KPI Grid + SLA Primary)  -->
         <!-- ================================================================ -->
         <section
           class="mon-kpi-grid"
@@ -885,43 +886,62 @@ onUnmounted(() => {
                 {{ kpiVm.todayDeltaTotalText }}
               </span>
             </div>
-            <div class="mon-kpi__meta">
-              <span>成功 {{ todaySummary.ok }} / 失败 {{ todaySummary.failed }}</span>
+            <div class="mon-kpi__substrip">
+              <span>成功 <strong>{{ todaySummary.ok }}</strong> / 失败 {{ todaySummary.failed }}</span>
+              <span v-if="todaySummary.syntheticProbeTotal > 0" class="mon-text-muted">
+                自然 {{ todaySummary.organicTotal }} · 探针 {{ todaySummary.syntheticProbeTotal }}
+              </span>
             </div>
-            <div class="mon-kpi__meta">
-              <span>P50 {{ todaySummary.p50Ms }}ms · P95 {{ todaySummary.p95Ms }}ms</span>
+            <div class="mon-kpi__footer">
+              <div class="mon-kpi__meta">
+                <span>P50 {{ todaySummary.p50Ms }}ms · P95 {{ todaySummary.p95Ms }}ms</span>
+                <span>峰值 {{ todaySummary.maxMs }}ms</span>
+              </div>
             </div>
           </article>
 
-          <!-- KPI 2: Today Dual Success Rate (Full vs Effective) -->
+          <!-- KPI 2: Today SLA Effective Success Rate (Primary) + Raw Audit Rate (Secondary) -->
           <article
-            class="mon-kpi mon-kpi--success"
+            class="mon-kpi"
+            :class="`mon-kpi--${kpiVm.slaKpiTone}`"
             data-testid="kpi-success-rate"
           >
             <div class="mon-kpi__label">
-              <span>今日成功率</span>
-              <span class="sp-badge sp-badge--muted">全量口径</span>
+              <span>今日有效成功率</span>
+              <span class="sp-badge sp-badge--saved">SLA 口径</span>
             </div>
             <div class="mon-kpi__main">
-              <span class="mon-kpi__value">
-                {{ formatPercent(todaySummary.ok, todaySummary.total, 1) }}
+              <span
+                class="mon-kpi__value"
+                data-testid="kpi-effective-success-rate"
+              >
+                {{ kpiVm.effectiveSuccessRateText }}
               </span>
               <span
                 class="mon-delta-pill"
-                :class="`mon-delta-pill--${kpiVm.todayDeltaRateTone}`"
+                :class="`mon-delta-pill--${kpiVm.todayDeltaEffectiveRateTone}`"
               >
-                {{ kpiVm.todayDeltaRateText }}
+                {{ kpiVm.todayDeltaEffectiveRateText }}
               </span>
             </div>
             <div
-              class="mon-kpi__effective"
-              data-testid="kpi-effective-success-rate"
+              class="mon-kpi__substrip"
+              data-testid="kpi-raw-success-rate"
             >
-              有效解析成功率 <strong>{{ kpiVm.effectiveSuccessRateText }}</strong>（已剔除限流/无效输入
-              {{ todaySummary.excludedCount }} 次）
+              <span>全量原始 <strong>{{ kpiVm.rawSuccessRateText }}</strong></span>
+              <span class="mon-mono">{{ todaySummary.ok }}/{{ todaySummary.total }}</span>
             </div>
-            <div class="mon-kpi__meta">
-              <span>全量分母 {{ todaySummary.total }} · 有效分母 {{ todaySummary.effectiveTotal }}</span>
+            <div class="mon-kpi__footer">
+              <div class="mon-kpi__meta">
+                <span>有效分母 {{ todaySummary.effectiveTotal }} · 全量 {{ todaySummary.total }}</span>
+              </div>
+              <div
+                class="mon-kpi__meta"
+                :title="kpiVm.todayExclusionTooltipText"
+                data-testid="kpi-sla-exclusions"
+              >
+                <span>剔除/隔离：{{ kpiVm.todayExclusionSummaryText }}</span>
+              </div>
             </div>
           </article>
 
@@ -950,17 +970,19 @@ onUnmounted(() => {
                 {{ formatBytesCompact(stats.cache.max_bytes) }}
               </span>
             </div>
-            <div class="mon-kpi__meta">
-              <span>条目 {{ stats.cache.entries }} / {{ stats.cache.max_entries }}</span>
+            <div class="mon-kpi__substrip">
+              <span>条目 {{ stats.cache.entries }}/{{ stats.cache.max_entries }}</span>
               <span>今日命中 {{ todaySummary.cacheHits }}</span>
             </div>
-            <div class="mon-kpi__meta">
-              <span>本次启动命中 {{ stats.cache.total.hits }} / 未命中 {{ stats.cache.total.misses }}</span>
-              <span>合流复用 {{ stats.cache.total.singleflight_shared }}</span>
-            </div>
-            <div class="mon-kpi__meta" data-testid="kpi-cache-stale-hits">
-              <span>过期兜底命中 {{ kpiVm.cacheStaleHits }}</span>
-              <span>不可缓存 {{ stats.cache.total.uncacheable }}</span>
+            <div class="mon-kpi__footer">
+              <div class="mon-kpi__meta">
+                <span>本次启动命中 {{ stats.cache.total.hits }} / 未命中 {{ stats.cache.total.misses }}</span>
+                <span>合流 {{ stats.cache.total.singleflight_shared }}</span>
+              </div>
+              <div class="mon-kpi__meta" data-testid="kpi-cache-stale-hits">
+                <span>过期兜底命中 {{ kpiVm.cacheStaleHits }}</span>
+                <span>不可缓存 {{ stats.cache.total.uncacheable }}</span>
+              </div>
             </div>
           </article>
 
@@ -990,22 +1012,8 @@ onUnmounted(() => {
                 class="sp-badge sp-badge--accent"
                 title="按本次启动以来的上海出口命中与回退计算"
               >
-                本次启动命中率 {{ kpiVm.shanghaiHitRateText }}
+                命中率 {{ kpiVm.shanghaiHitRateText }}
               </span>
-            </div>
-            <div class="mon-kpi__meta">
-              <span>空闲 worker {{ stats.shanghai.waiting_workers }} · 在途 {{ stats.shanghai.pending_tasks }}</span>
-              <span
-                v-if="kpiVm.shanghaiHealth.workerVersions.length > 0"
-                class="mon-mono"
-                data-testid="kpi-shanghai-version-summary"
-              >
-                版本 {{ kpiVm.shanghaiHealth.workerVersions[0].displayVersion }}<template v-if="kpiVm.shanghaiHealth.workerVersions.length > 1"> +{{ kpiVm.shanghaiHealth.workerVersions.length - 1 }}</template>
-              </span>
-            </div>
-            <div class="mon-kpi__meta">
-              <span>今日上海命中 {{ todaySummary.shanghaiHits }}</span>
-              <span>本次启动命中 {{ stats.shanghai.total.hits }} / 回退 {{ stats.shanghai.total.fallbacks }}</span>
             </div>
             <div
               class="mon-shanghai-breakdown"
@@ -1018,9 +1026,21 @@ onUnmounted(() => {
                 <strong>B 站</strong> 命中 {{ kpiVm.shanghaiPlatformBreakdown.bilibiliHits }} / 回退 {{ kpiVm.shanghaiPlatformBreakdown.bilibiliFallbacks }}
               </span>
             </div>
-            <div class="mon-kpi__meta">
-              <span>排队任务 {{ stats.shanghai.queued_tasks }} · 执行中 {{ stats.shanghai.pending_tasks }}</span>
-              <span>本次启动超时 {{ stats.shanghai.total.queue_timeouts }}</span>
+            <div class="mon-kpi__footer">
+              <div class="mon-kpi__meta">
+                <span>空闲 {{ stats.shanghai.waiting_workers }} · 排队 {{ stats.shanghai.queued_tasks }} · 在途 {{ stats.shanghai.pending_tasks }}</span>
+                <span
+                  v-if="kpiVm.shanghaiHealth.workerVersions.length > 0"
+                  class="mon-mono"
+                  data-testid="kpi-shanghai-version-summary"
+                >
+                  {{ kpiVm.shanghaiHealth.workerVersions[0].displayVersion }}<template v-if="kpiVm.shanghaiHealth.workerVersions.length > 1"> +{{ kpiVm.shanghaiHealth.workerVersions.length - 1 }}</template>
+                </span>
+              </div>
+              <div class="mon-kpi__meta">
+                <span>今日上海命中 {{ todaySummary.shanghaiHits }}</span>
+                <span>本次启动命中 {{ stats.shanghai.total.hits }} / 回退 {{ stats.shanghai.total.fallbacks }} · 超时 {{ stats.shanghai.total.queue_timeouts }}</span>
+              </div>
             </div>
           </article>
 
@@ -1047,13 +1067,15 @@ onUnmounted(() => {
                 {{ kpiVm.uptimeText }}
               </span>
             </div>
-            <div class="mon-kpi__meta">
-              <span>本次启动请求 {{ stats.requests.total }} 次</span>
+            <div class="mon-kpi__substrip">
+              <span>启动请求 <strong>{{ stats.requests.total }}</strong></span>
               <span>匿名 {{ stats.requests.by_channel.anonymous }} · Owner {{ stats.requests.by_channel.owner }}</span>
             </div>
-            <div class="mon-kpi__meta">
-              <span>本次启动最大耗时 {{ stats.parse_latency_ms.total.max_ms }} ms</span>
-              <span>持久化 {{ stats.runtime.stats_persistence_enabled ? "已开启" : "纯内存" }}</span>
+            <div class="mon-kpi__footer">
+              <div class="mon-kpi__meta">
+                <span>启动最大耗时 {{ stats.parse_latency_ms.total.max_ms }} ms</span>
+                <span>持久化 {{ stats.runtime.stats_persistence_enabled ? "已开启" : "纯内存" }}</span>
+              </div>
             </div>
           </article>
         </section>
@@ -1088,6 +1110,9 @@ onUnmounted(() => {
             <div class="mon-yth-panel" data-testid="traffic-source-panel">
               <div class="mon-yth-panel__head">
                 <h3 class="mon-yth-panel__title">流量来源分层 &amp; 鉴权角色（本次启动）</h3>
+                <span class="sp-badge sp-badge--muted mon-mono">
+                  总计 {{ stats.requests.total }}
+                </span>
               </div>
               <div class="mon-strat-rows">
                 <div
@@ -1105,15 +1130,17 @@ onUnmounted(() => {
                   </span>
                 </div>
               </div>
-              <div class="mon-role-chips" data-testid="traffic-role-chips">
-                <span
+              <div class="mon-role-grid" data-testid="traffic-role-chips">
+                <div
                   v-for="role in trafficStratification.roles"
                   :key="role.key"
-                  class="mon-shanghai-chip mon-mono"
+                  class="mon-yth-stat"
                   :data-traffic-role="role.key"
                 >
-                  <strong>{{ role.label }}</strong> {{ role.count }}
-                </span>
+                  <span class="mon-yth-stat__label">{{ role.label }}</span>
+                  <span class="mon-yth-stat__value">{{ role.count }}</span>
+                  <span class="mon-yth-stat__sub">{{ role.key }}</span>
+                </div>
               </div>
             </div>
 
@@ -1125,7 +1152,7 @@ onUnmounted(() => {
                   归因失败 {{ trafficStratification.totalAttributedFailures }} · 准入 429 {{ trafficStratification.totalAdmissionRejections }}
                 </span>
               </div>
-              <div class="mon-yth-metrics-grid">
+              <div class="mon-yth-metrics-grid mon-yth-metrics-grid--3">
                 <div
                   v-for="item in trafficStratification.failureAttribution"
                   :key="item.key"
@@ -1181,20 +1208,20 @@ onUnmounted(() => {
         </section>
 
         <!-- ================================================================ -->
-        <!-- Section 2: 运行时开关矩阵（只读） & 并发池水位                      -->
+        <!-- Section 2: 运行时开关矩阵（只读） & 并发池实时水位（全宽零空洞）     -->
         <!-- ================================================================ -->
         <section
-          class="mon-split-grid"
+          class="mon-stack-section"
           aria-label="运行时开关矩阵与并发池水位"
           data-testid="section-runtime-pools"
         >
-          <!-- Runtime Switches (all 11 read-only flags) -->
+          <!-- Runtime Switches (all 12 read-only flags in 4x3 full grid) -->
           <article class="mon-card">
             <div class="mon-card__header">
               <div class="mon-card__title-group">
                 <h2 class="mon-card__title">运行时开关矩阵（只读）</h2>
                 <span class="mon-card__subtitle">
-                  脱敏展示服务端 11 项运行态特性开关，不含任何密钥、路径或内网地址
+                  脱敏展示服务端 {{ runtimeSwitches.length }} 项运行态特性开关，不含任何密钥、路径或内网地址
                 </span>
               </div>
               <span class="sp-badge sp-badge--muted">
@@ -1241,13 +1268,13 @@ onUnmounted(() => {
             </div>
           </article>
 
-          <!-- Concurrency Pools Watermark (6 Pools incl. generic_slow & ytdlp_generic) -->
+          <!-- Concurrency Pools Watermark (Full-Width 2-Col Grid: 2x4 + 2x2) -->
           <article class="mon-card">
             <div class="mon-card__header">
               <div class="mon-card__title-group">
                 <h2 class="mon-card__title">并发池实时水位</h2>
                 <span class="mon-card__subtitle">
-                  准入排队放行池（fast / slow / generic_slow / owner）与 yt-dlp /
+                  准入排队放行池（fast / resolve / coalesce / slow / generic_slow / owner）与 yt-dlp /
                   ytdlp_generic 共享总网关槽位实时水位
                 </span>
               </div>
@@ -1256,7 +1283,7 @@ onUnmounted(() => {
               </span>
             </div>
 
-            <div class="mon-pools-list" data-testid="concurrency-pools">
+            <div class="mon-pools-grid" data-testid="concurrency-pools">
               <div
                 v-for="pool in concurrencyPools"
                 :key="pool.id"
@@ -1322,7 +1349,7 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <!-- 4-Compartment yt-dlp & YouTube EJS Pools (Read-Only) -->
+            <!-- 4-Compartment yt-dlp & YouTube EJS Pools (Read-Only, 2x2 grid) -->
             <div
               v-if="ytdlpCompartmentPools.length > 0"
               class="mon-compartment-wrap"
@@ -1332,7 +1359,7 @@ onUnmounted(() => {
                 <h3 class="mon-compartment-title">yt-dlp 分舱 &amp; YouTube EJS 池</h3>
                 <span class="sp-badge sp-badge--accent">4 组独立分舱</span>
               </div>
-              <div class="mon-pools-list">
+              <div class="mon-pools-grid">
                 <div
                   v-for="cpool in ytdlpCompartmentPools"
                   :key="cpool.id"
@@ -1436,9 +1463,9 @@ onUnmounted(() => {
           <article class="mon-card" data-testid="chart-daily-trend">
             <div class="mon-card__header">
               <div class="mon-card__title-group">
-                <h2 class="mon-card__title">日度解析趋势与成功率</h2>
+                <h2 class="mon-card__title">日度解析趋势与有效成功率</h2>
                 <span class="mon-card__subtitle">
-                  按 Asia/Shanghai 自然日统计成功/失败堆叠量与成功率走势
+                  按 Asia/Shanghai 自然日统计全量成功/失败堆叠量与有效成功率（SLA 口径）走势
                 </span>
               </div>
               <div class="mon-chart-toolbar">
@@ -1453,7 +1480,7 @@ onUnmounted(() => {
                   </span>
                   <span class="mon-legend__item">
                     <span class="mon-legend__swatch mon-legend__swatch--rate" />
-                    成功率
+                    有效成功率 (SLA)
                   </span>
                 </div>
                 <div class="mon-seg" role="tablist" aria-label="日趋势时间窗口">
@@ -1628,10 +1655,19 @@ onUnmounted(() => {
                 <span class="mon-text-ok">成功 {{ activeDailyPoint.ok }}</span>
                 <span class="mon-text-danger">失败 {{ activeDailyPoint.failed }}</span>
                 <span>
-                  成功率
+                  有效成功率 (SLA)
+                  <strong>{{
+                    formatRateValue(activeDailyPoint.effectiveSuccessRate)
+                  }}</strong>
+                </span>
+                <span>
+                  全量原始
                   <strong>{{
                     formatPercent(activeDailyPoint.ok, activeDailyPoint.total, 1)
                   }}</strong>
+                </span>
+                <span v-if="activeDailyPoint.syntheticProbeTotal > 0">
+                  探针 {{ activeDailyPoint.syntheticProbeTotal }}
                 </span>
                 <span>缓存 {{ activeDailyPoint.cacheHits }}</span>
                 <span>上海 {{ activeDailyPoint.shanghaiHits }}</span>
@@ -1776,7 +1812,7 @@ onUnmounted(() => {
             <div class="mon-card__title-group">
               <h2 class="mon-card__title">平台解析健康度总览</h2>
               <span class="mon-card__subtitle">
-                覆盖 16 个核心平台及长尾扩展平台，区分全量成功率与剔除限流/无效输入后的有效成功率
+                覆盖 16 个核心平台及长尾扩展平台，优先展示有效成功率（SLA 口径：隔离巡检探针并剔除限流/无效、作品不可用及已知出口受限拦截），保留全量原始账本对照
               </span>
             </div>
 
@@ -1873,12 +1909,14 @@ onUnmounted(() => {
                       type="button"
                       class="mon-sort-btn"
                       :class="{
-                        'mon-sort-btn--active': sortKey === 'successRate',
+                        'mon-sort-btn--active':
+                          sortKey === 'effectiveSuccessRate',
                       }"
-                      @click="handleToggleSort('successRate')"
+                      data-testid="sort-effective-success-rate"
+                      @click="handleToggleSort('effectiveSuccessRate')"
                     >
-                      <span>成功率</span>
-                      <span>{{ sortIndicator("successRate") }}</span>
+                      <span>有效成功率 (SLA)</span>
+                      <span>{{ sortIndicator("effectiveSuccessRate") }}</span>
                     </button>
                   </th>
                   <th>
@@ -1886,14 +1924,12 @@ onUnmounted(() => {
                       type="button"
                       class="mon-sort-btn"
                       :class="{
-                        'mon-sort-btn--active':
-                          sortKey === 'effectiveSuccessRate',
+                        'mon-sort-btn--active': sortKey === 'successRate',
                       }"
-                      data-testid="sort-effective-success-rate"
-                      @click="handleToggleSort('effectiveSuccessRate')"
+                      @click="handleToggleSort('successRate')"
                     >
-                      <span>有效成功率</span>
-                      <span>{{ sortIndicator("effectiveSuccessRate") }}</span>
+                      <span>原始成功率</span>
+                      <span>{{ sortIndicator("successRate") }}</span>
                     </button>
                   </th>
                   <th>主要错误码分布</th>
@@ -1956,42 +1992,10 @@ onUnmounted(() => {
                     {{ row.failed }}
                   </td>
                   <td>
-                    <div class="mon-rate-cell">
-                      <svg
-                        class="mon-rate-bar-svg"
-                        viewBox="0 0 100 8"
-                        preserveAspectRatio="none"
-                        aria-hidden="true"
-                      >
-                        <rect
-                          class="mon-bar-track"
-                          x="0"
-                          y="0"
-                          width="100"
-                          height="8"
-                          rx="4"
-                        />
-                        <rect
-                          class="mon-bar-fill"
-                          :class="`mon-bar-fill--${rateToneClass(row.successRate)}`"
-                          x="0"
-                          y="0"
-                          :width="
-                            row.successRate !== null
-                              ? Math.round(row.successRate)
-                              : 0
-                          "
-                          height="8"
-                          rx="4"
-                        />
-                      </svg>
-                      <span class="mon-mono">
-                        {{ formatPercent(row.ok, row.total, 1) }}
-                      </span>
-                    </div>
-                  </td>
-                  <td>
-                    <div class="mon-effective-cell">
+                    <div
+                      class="mon-effective-cell"
+                      :title="formatExclusionBreakdownTooltip(row.exclusionBreakdown)"
+                    >
                       <svg
                         class="mon-rate-bar-svg"
                         viewBox="0 0 100 8"
@@ -2027,10 +2031,45 @@ onUnmounted(() => {
                         {{ formatRateValue(row.effectiveSuccessRate) }}
                       </span>
                       <span
-                        v-if="row.excludedCount > 0"
+                        v-if="row.excludedCount + row.syntheticTotal > 0"
                         class="mon-effective-sub"
                       >
-                        (-{{ row.excludedCount }})
+                        (-{{ row.excludedCount + row.syntheticTotal }})
+                      </span>
+                    </div>
+                  </td>
+                  <td>
+                    <div class="mon-rate-cell">
+                      <svg
+                        class="mon-rate-bar-svg"
+                        viewBox="0 0 100 8"
+                        preserveAspectRatio="none"
+                        aria-hidden="true"
+                      >
+                        <rect
+                          class="mon-bar-track"
+                          x="0"
+                          y="0"
+                          width="100"
+                          height="8"
+                          rx="4"
+                        />
+                        <rect
+                          class="mon-bar-fill"
+                          :class="`mon-bar-fill--${rateToneClass(row.successRate)}`"
+                          x="0"
+                          y="0"
+                          :width="
+                            row.successRate !== null
+                              ? Math.round(row.successRate)
+                              : 0
+                          "
+                          height="8"
+                          rx="4"
+                        />
+                      </svg>
+                      <span class="mon-mono">
+                        {{ formatPercent(row.ok, row.total, 1) }}
                       </span>
                     </div>
                   </td>

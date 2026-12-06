@@ -1431,16 +1431,22 @@ test("MonitorApp.vue: locked state machine, 401 exact banner, 200 session unlock
     assert.equal(mounted.findByTestId("section-platform-health").length, 1);
     assert.equal(mounted.findByTestId("section-api-keys").length, 1);
 
-    // Dual success rate KPI check (Full 90.0% + Effective 96.4% excluding 8)
+    // Dual success rate KPI check (Primary SLA 96.4% excluding 8 + Secondary Raw 90.0% 108/120)
     const rateCardText = mounted.textOf(mounted.findByTestId("kpi-success-rate")[0]);
-    assert.match(rateCardText, /全量口径/);
-    assert.match(rateCardText, /90\.0%/);
+    assert.match(rateCardText, /SLA 口径/);
+    assert.match(rateCardText, /96\.4%/);
     const effRateText = mounted.textOf(
       mounted.findByTestId("kpi-effective-success-rate")[0],
     );
-    assert.match(effRateText, /有效解析成功率/);
     assert.match(effRateText, /96\.4%/);
-    assert.match(effRateText, /8 次/);
+    const rawRateText = mounted.textOf(
+      mounted.findByTestId("kpi-raw-success-rate")[0],
+    );
+    assert.match(rawRateText, /全量原始/);
+    assert.match(rawRateText, /90\.0%/);
+    assert.match(rawRateText, /108\/120/);
+    const exclText = mounted.textOf(mounted.findByTestId("kpi-sla-exclusions")[0]);
+    assert.match(exclText, /限流\/无效 8/);
 
     // All 6 concurrency pools rendered (including generic_slow & ytdlp_generic)
     const poolIds = mounted
@@ -3259,18 +3265,20 @@ test("v0.1.12 C-2 & E-1: cross-node version mismatch alert, traffic stratificati
     false,
   );
 
-  // 2. Cross-node version alignment and SHANGHAI_VERSION_MISMATCH alert
+  // 2. Cross-node version alignment and SHANGHAI_VERSION_SPLIT alert (2+ distinct versions)
   const shSummary = monitorViewModel.summarizeShanghaiNodeHealth(v0112);
+  assert.equal(shSummary.hasVersionDrift, true);
+  assert.equal(shSummary.versionDriftKind, "split");
   assert.equal(shSummary.hasVersionMismatch, true);
   assert.equal(shSummary.workerVersions.length, 2);
   assert.equal(shSummary.workerVersions[0].alignment, "match");
-  assert.equal(shSummary.workerVersions[1].alignment, "mismatch");
+  assert.equal(shSummary.workerVersions[1].alignment, "split");
 
   const health = monitorViewModel.evaluateMonitorHealthAndAlerts(v0112);
-  const mismatchAlert = health.alerts.find((a) => a.code === "SHANGHAI_VERSION_MISMATCH");
-  assert.ok(mismatchAlert, "expected SHANGHAI_VERSION_MISMATCH alert");
-  assert.equal(mismatchAlert.severity, "warn");
-  assert.match(mismatchAlert.detail, /aaaaaaa/);
+  const splitAlert = health.alerts.find((a) => a.code === "SHANGHAI_VERSION_SPLIT");
+  assert.ok(splitAlert, "expected SHANGHAI_VERSION_SPLIT alert");
+  assert.equal(splitAlert.severity, "warn");
+  assert.match(splitAlert.detail, /aaaaaaa/);
 
   // 3. Shanghai telemetry scopes include by_channel (anonymous / owner) and DNS error counters
   const anonSh = monitorViewModel.buildShanghaiTelemetryViewModel(
@@ -3307,4 +3315,292 @@ test("v0.1.12 C-2 & E-1: cross-node version mismatch alert, traffic stratificati
   const allRows = statsTypes.aggregatePlatformHealth(v0112, "since_start", "all");
   const sum = (rows) => rows.reduce((acc, r) => acc + r.total, 0);
   assert.equal(sum(anonRows) + sum(ownerRows), sum(allRows));
+});
+
+test("v0.1.12 Monitor Convergence (Scheme B): Shanghai skip noise fix, TikTok unproxied noise fix, SLA egress_restricted/CONTENT_UNAVAILABLE/Patrol isolation, and zero auto-fill CSS audit", () => {
+  const rawBase = createRichStatsSnapshot();
+  const idlePool = (limit, qLimit) => ({
+    active: 0, queued: 0, concurrency_limit: limit, queue_limit: qLimit,
+    waited: 0, granted: 10, timeout: 0, full: 0, canceled: 0, wait_ms_total: 0, wait_ms_max: 0,
+  });
+  const idleSlot = (limit) => ({
+    enabled: true, active: 0, waiting: 0, concurrency_limit: limit,
+    total: { acquired_count: 10, wait_count: 0, canceled_count: 0, wait_ms_total: 0, wait_ms_max: 0 },
+  });
+  const base = createRichStatsSnapshot({
+    admission: {
+      fast: idlePool(16, 64),
+      resolve: idlePool(8, 32),
+      coalesce: idlePool(32, 0),
+      slow: idlePool(4, 16),
+      generic_slow: idlePool(2, 8),
+      owner: idlePool(8, 32),
+    },
+    ytdlp: idleSlot(4),
+    ytdlp_generic: idleSlot(2),
+    shanghai: {
+      ...rawBase.shanghai,
+      queued_tasks: 0,
+      pending_tasks: 0,
+      total: { ...rawBase.shanghai.total, hits: 20, fallbacks: 0, queue_timeouts: 0 },
+    },
+  });
+  const makeHealthySnap = (overrides = {}) => ({ ...base, ...overrides });
+
+  // 1. PR #178 P2-1: Single unified Shanghai version differing from Tokyo (normal skipped release) emits ZERO alerts
+  const normalSkipSnap = makeHealthySnap({
+    runtime: { ...base.runtime, version: "2116e38829acb9c6551a17c985e016f627771980" },
+    shanghai: {
+      ...base.shanghai,
+      connected_nodes: 2,
+      waiting_workers: 4,
+      worker_versions: [
+        { version: "f5c291a000000000000000000000000000000000", connected_nodes: 2, waiting_workers: 4, pending_tasks: 0 },
+      ],
+    },
+  });
+  const normalSh = monitorViewModel.summarizeShanghaiNodeHealth(normalSkipSnap);
+  assert.equal(normalSh.hasVersionDrift, false);
+  assert.equal(normalSh.versionDriftKind, "none");
+  assert.equal(normalSh.workerVersions[0].alignment, "independent");
+  const normalHealth = monitorViewModel.evaluateMonitorHealthAndAlerts(normalSkipSnap);
+  assert.equal(normalHealth.level, "healthy");
+  assert.equal(
+    normalHealth.alerts.some((a) => a.code.startsWith("SHANGHAI_VERSION_")),
+    false,
+    "single skipped Shanghai release must NOT trigger version mismatch alarm",
+  );
+
+  // Unknown version worker DOES trigger SHANGHAI_VERSION_UNKNOWN warning
+  const unknownWorkerSnap = makeHealthySnap({
+    runtime: { ...base.runtime, version: "2116e38829acb9c6551a17c985e016f627771980" },
+    shanghai: {
+      ...base.shanghai,
+      connected_nodes: 1,
+      waiting_workers: 2,
+      worker_versions: [
+        { version: "unknown", connected_nodes: 1, waiting_workers: 2, pending_tasks: 0 },
+      ],
+    },
+  });
+  const unknownHealth = monitorViewModel.evaluateMonitorHealthAndAlerts(unknownWorkerSnap);
+  assert.ok(
+    unknownHealth.alerts.some((a) => a.code === "SHANGHAI_VERSION_UNKNOWN" && a.severity === "warn"),
+    "unknown Shanghai worker version must emit SHANGHAI_VERSION_UNKNOWN warn",
+  );
+
+  // 2. M-3: Single unproxied TikTok WAF probe must NOT trigger TIKTOK_WAF_BLOCKED or pollute top health bar
+  const unproxiedTkSnap = makeHealthySnap({
+    tiktok: {
+      proxy_configured: false,
+      transport_mode: "chrome150",
+      hydration_ok: 0,
+      waf_blocked: 1,
+      content_not_found: 0,
+      play_302_ok: 0,
+      play_302_failed: 0,
+      finalize_ok: 0,
+      finalize_failed: 0,
+    },
+  });
+  const unproxiedTkHealth = monitorViewModel.evaluateMonitorHealthAndAlerts(unproxiedTkSnap);
+  assert.equal(unproxiedTkHealth.level, "healthy");
+  assert.equal(unproxiedTkHealth.alerts.some((a) => a.code.startsWith("TIKTOK_")), false);
+
+  // Proxied TikTok: 1 WAF hit -> warn (TIKTOK_RISK_DEGRADED), 3 WAF hits -> danger (TIKTOK_WAF_BLOCKED)
+  const proxied1Waf = monitorViewModel.evaluateMonitorHealthAndAlerts(
+    makeHealthySnap({
+      tiktok: {
+        proxy_configured: true,
+        transport_mode: "chrome150",
+        hydration_ok: 0,
+        waf_blocked: 1,
+        content_not_found: 0,
+        play_302_ok: 0,
+        play_302_failed: 0,
+      },
+    }),
+  );
+  assert.ok(proxied1Waf.alerts.some((a) => a.code === "TIKTOK_RISK_DEGRADED" && a.severity === "warn"));
+  assert.equal(proxied1Waf.alerts.some((a) => a.code === "TIKTOK_WAF_BLOCKED"), false);
+
+  const proxied3Waf = monitorViewModel.evaluateMonitorHealthAndAlerts(
+    makeHealthySnap({
+      tiktok: {
+        proxy_configured: true,
+        transport_mode: "chrome150",
+        hydration_ok: 0,
+        waf_blocked: 3,
+        content_not_found: 0,
+        play_302_ok: 0,
+        play_302_failed: 0,
+      },
+    }),
+  );
+  assert.ok(proxied3Waf.alerts.some((a) => a.code === "TIKTOK_WAF_BLOCKED" && a.severity === "danger"));
+
+  // 3. Mixed organic + patrol day with tiktok/vimeo UPSTREAM_BLOCKED & youtube CONTENT_UNAVAILABLE
+  const mixedDaily = base.daily.map((d, idx) =>
+    idx < base.daily.length - 1
+      ? d
+      : {
+          ...d,
+          total: 29,
+          ok: 25,
+          failed: 4,
+          synthetic_probe_total: 19,
+          synthetic_probe_ok: 17,
+          synthetic_probe_failed: 2,
+          by_platform: {
+            douyin: {
+              total: 25,
+              ok: 25,
+              failed: 0,
+              by_code: { OK: 25 },
+              synthetic_total: 17,
+              synthetic_ok: 17,
+              synthetic_failed: 0,
+              synthetic_by_code: { OK: 17 },
+              p95_ms: 300,
+            },
+            tiktok: {
+              total: 2,
+              ok: 0,
+              failed: 2,
+              by_code: { UPSTREAM_BLOCKED: 2 },
+              synthetic_total: 1,
+              synthetic_ok: 0,
+              synthetic_failed: 1,
+              synthetic_by_code: { UPSTREAM_BLOCKED: 1 },
+              p95_ms: 420,
+            },
+            vimeo: {
+              total: 1,
+              ok: 0,
+              failed: 1,
+              by_code: { UPSTREAM_BLOCKED: 1 },
+              synthetic_total: 1,
+              synthetic_ok: 0,
+              synthetic_failed: 1,
+              synthetic_by_code: { UPSTREAM_BLOCKED: 1 },
+              p95_ms: 510,
+            },
+            youtube: {
+              total: 1,
+              ok: 0,
+              failed: 1,
+              by_code: { CONTENT_UNAVAILABLE: 1 },
+              p95_ms: 280,
+            },
+          },
+        },
+  );
+
+  // 3a. With proxy_configured=false: tiktok UPSTREAM_BLOCKED + youtube CONTENT_UNAVAILABLE excluded, 19 probes isolated -> 100.0% SLA!
+  const mixedUnproxied = makeHealthySnap({
+    daily: mixedDaily,
+    tiktok: {
+      proxy_configured: false,
+      transport_mode: "chrome150",
+      hydration_ok: 0,
+      waf_blocked: 2,
+      content_not_found: 0,
+      play_302_ok: 0,
+      play_302_failed: 0,
+    },
+  });
+  assert.equal(statsTypes.isValidStatsSnapshot(mixedUnproxied), true);
+  const mixedTv = statsTypes.computeTodayVsYesterday(mixedUnproxied);
+  assert.equal(mixedTv.total, 29);
+  assert.equal(mixedTv.ok, 25);
+  assert.equal(mixedTv.syntheticProbeTotal, 19);
+  assert.equal(mixedTv.organicTotal, 10);
+  assert.equal(mixedTv.organicOk, 8);
+  assert.equal(mixedTv.effectiveOk, 8);
+  assert.equal(mixedTv.effectiveTotal, 8);
+  assert.equal(mixedTv.effectiveSuccessRate, 100);
+  assert.deepEqual(mixedTv.exclusionBreakdown, {
+    nonUpstream: 0,
+    contentUnavailable: 1,
+    egressRestricted: 1,
+    syntheticProbe: 19,
+  });
+  const mixedHealth = monitorViewModel.evaluateMonitorHealthAndAlerts(mixedUnproxied);
+  assert.equal(mixedHealth.level, "healthy");
+  assert.equal(mixedHealth.primaryNodeStatus, "online");
+
+  // Daily chart trend line plots SLA 100% (aligned with KPI 2 & top health bar)
+  const mixedChart = monitorViewModel.buildMonitorDailyChartView(mixedUnproxied, 7, null);
+  assert.equal(mixedChart.activePoint?.effectiveSuccessRate, 100);
+  assert.equal(mixedChart.activePoint?.syntheticProbeTotal, 19);
+
+  // 3b. With proxy_configured=true: organic tiktok UPSTREAM_BLOCKED is NOT excluded -> 8/9 = 88.9% SLA!
+  const mixedProxied = makeHealthySnap({
+    daily: mixedDaily,
+    tiktok: {
+      proxy_configured: true,
+      transport_mode: "chrome150",
+      hydration_ok: 10,
+      waf_blocked: 0,
+      content_not_found: 0,
+      play_302_ok: 10,
+      play_302_failed: 0,
+    },
+  });
+  const mixedProxiedTv = statsTypes.computeTodayVsYesterday(mixedProxied);
+  assert.equal(mixedProxiedTv.effectiveOk, 8);
+  assert.equal(mixedProxiedTv.effectiveTotal, 9);
+  assert.equal(Number(mixedProxiedTv.effectiveSuccessRate.toFixed(1)), 88.9);
+  assert.equal(mixedProxiedTv.exclusionBreakdown.egressRestricted, 0);
+
+  // 3c. Core platform (douyin) UPSTREAM_BLOCKED & non-vimeo Tier-2 (ytdlp_unmatched) UPSTREAM_BLOCKED are NEVER excluded
+  assert.equal(statsTypes.isEgressRestrictedPlatform("douyin", false), false);
+  assert.equal(statsTypes.isEgressRestrictedPlatform("ytdlp_unmatched", false), false);
+  assert.equal(statsTypes.isEgressRestrictedPlatform("vimeo", false), true);
+  assert.equal(statsTypes.isEgressRestrictedPlatform("vimeo_album", false), true);
+  assert.equal(statsTypes.isEgressRestrictedPlatform("tiktok", false), true);
+  assert.equal(statsTypes.isEgressRestrictedPlatform("tiktok", true), false);
+
+  // 3d. Patrol-only low-traffic day (0 organic, 19 patrol with 2 blocks): SLA is null (no false alert), raw 17/19 preserved
+  const patrolOnlyDaily = base.daily.map((d, idx) =>
+    idx < base.daily.length - 1
+      ? d
+      : {
+          ...d,
+          total: 19,
+          ok: 17,
+          failed: 2,
+          synthetic_probe_total: 19,
+          synthetic_probe_ok: 17,
+          synthetic_probe_failed: 2,
+          by_platform: {
+            douyin: {
+              total: 17, ok: 17, failed: 0, by_code: { OK: 17 },
+              synthetic_total: 17, synthetic_ok: 17, synthetic_failed: 0, synthetic_by_code: { OK: 17 },
+              p95_ms: 210,
+            },
+            tiktok: {
+              total: 1, ok: 0, failed: 1, by_code: { UPSTREAM_BLOCKED: 1 },
+              synthetic_total: 1, synthetic_ok: 0, synthetic_failed: 1, synthetic_by_code: { UPSTREAM_BLOCKED: 1 },
+              p95_ms: 340,
+            },
+            vimeo: {
+              total: 1, ok: 0, failed: 1, by_code: { UPSTREAM_BLOCKED: 1 },
+              synthetic_total: 1, synthetic_ok: 0, synthetic_failed: 1, synthetic_by_code: { UPSTREAM_BLOCKED: 1 },
+              p95_ms: 480,
+            },
+          },
+        },
+  );
+  const patrolOnlySnap = makeHealthySnap({ daily: patrolOnlyDaily });
+  const patrolOnlyTv = statsTypes.computeTodayVsYesterday(patrolOnlySnap);
+  assert.equal(patrolOnlyTv.total, 19);
+  assert.equal(patrolOnlyTv.ok, 17);
+  assert.equal(patrolOnlyTv.effectiveTotal, 0);
+  assert.equal(patrolOnlyTv.effectiveSuccessRate, null);
+  assert.equal(monitorViewModel.evaluateMonitorHealthAndAlerts(patrolOnlySnap).level, "healthy");
+
+  // 4. CSS layout audit: zero auto-fill rules left in monitor.css (prevents M-2 / M-5 empty phantom tracks)
+  const monitorCss = readFileSync(join(FRONTEND_DIR, "src/monitor/monitor.css"), "utf8");
+  assert.equal(/\bauto-fill\b/.test(monitorCss), false, "monitor.css must not use auto-fill tracks that create wide right-side voids");
 });

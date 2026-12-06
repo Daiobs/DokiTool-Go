@@ -321,8 +321,8 @@ const statusFlagRows = computed<HelperStatusRow[]>(() => {
       </div>
     </div>
 
-    <!-- Core Status & Variant Flags (5 fields) -->
-    <div class="mon-yth-status-grid">
+    <!-- Core Status & Variant Flags (5 fields, full-width 5-col) -->
+    <div class="mon-yth-status-grid mon-yth-status-grid--5">
       <div
         v-for="row in statusFlagRows"
         :key="row.field"
@@ -342,8 +342,8 @@ const statusFlagRows = computed<HelperStatusRow[]>(() => {
       </div>
     </div>
 
-    <!-- Refresh Counters & EJS Challenge LRU Breakdown (8 fields) -->
-    <div class="mon-yth-body-grid">
+    <!-- Refresh Counters & EJS Challenge LRU Breakdown (2x2 symmetric panels) -->
+    <div class="mon-yth-body-grid mon-yth-body-grid--even">
       <div class="mon-yth-panel">
         <div class="mon-yth-panel__head">
           <h3 class="mon-yth-panel__title">Player 刷新与退避计数</h3>
@@ -543,7 +543,7 @@ const statusFlagRows = computed<HelperStatusRow[]>(() => {
             模式 {{ ejsModeLabel }} · 热命中 {{ ejsWarmHitRateLabel }}
           </span>
         </div>
-        <div class="mon-yth-metrics-grid">
+        <div class="mon-yth-metrics-grid mon-yth-metrics-grid--2">
           <div class="mon-yth-stat" data-yt-helper-field="ejs_workers">
             <span class="mon-yth-stat__label">Worker 水位</span>
             <span class="mon-yth-stat__value">

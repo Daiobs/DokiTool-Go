@@ -3781,6 +3781,29 @@
             },
             "description": "Non-zero outcome counts keyed by StatsOutcomeCode for this platform on this day."
           },
+          "synthetic_total": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Optional subset of total attributed to heuristic patrol/smoke probe User-Agent prefixes on this platform/day (strictly <= total; full raw ledger always retained)."
+          },
+          "synthetic_ok": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Optional subset of ok attributed to heuristic patrol/smoke probe User-Agent prefixes on this platform/day."
+          },
+          "synthetic_failed": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Optional subset of failed attributed to heuristic patrol/smoke probe User-Agent prefixes on this platform/day."
+          },
+          "synthetic_by_code": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "Optional subset of by_code attributed to heuristic patrol/smoke probe User-Agent prefixes on this platform/day (for SLA isolation without dropping raw audit counts)."
+          },
           "p95_ms": {
             "type": "integer",
             "minimum": 0,

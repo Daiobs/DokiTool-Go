@@ -182,20 +182,25 @@ type DailyLatencySummary struct {
 }
 
 // DailyPlatformStats reports per-platform daily aggregate counts, outcome code breakdown,
-// cache hit count, and both overall and cold-only OK latency summaries.
+// cache hit count, optional synthetic probe (patrol/smoke) sub-counts (strictly subset of
+// the full raw ledger), and both overall and cold-only OK latency summaries.
 type DailyPlatformStats struct {
-	Total     uint64            `json:"total"`
-	OK        uint64            `json:"ok"`
-	Failed    uint64            `json:"failed"`
-	CacheHits uint64            `json:"cache_hits"`
-	ByCode    map[string]uint64 `json:"by_code"`
-	P50MS     uint64            `json:"p50_ms"`
-	P95MS     uint64            `json:"p95_ms"`
-	MaxMS     uint64            `json:"max_ms"`
-	ColdOK    uint64            `json:"cold_ok"`
-	ColdP50MS uint64            `json:"cold_p50_ms"`
-	ColdP95MS uint64            `json:"cold_p95_ms"`
-	ColdMaxMS uint64            `json:"cold_max_ms"`
+	Total           uint64            `json:"total"`
+	OK              uint64            `json:"ok"`
+	Failed          uint64            `json:"failed"`
+	CacheHits       uint64            `json:"cache_hits"`
+	ByCode          map[string]uint64 `json:"by_code"`
+	SyntheticTotal  uint64            `json:"synthetic_total,omitempty"`
+	SyntheticOK     uint64            `json:"synthetic_ok,omitempty"`
+	SyntheticFailed uint64            `json:"synthetic_failed,omitempty"`
+	SyntheticByCode map[string]uint64 `json:"synthetic_by_code,omitempty"`
+	P50MS           uint64            `json:"p50_ms"`
+	P95MS           uint64            `json:"p95_ms"`
+	MaxMS           uint64            `json:"max_ms"`
+	ColdOK          uint64            `json:"cold_ok"`
+	ColdP50MS       uint64            `json:"cold_p50_ms"`
+	ColdP95MS       uint64            `json:"cold_p95_ms"`
+	ColdMaxMS       uint64            `json:"cold_max_ms"`
 }
 
 // DailyStatsBucket reports one Asia/Shanghai (UTC+8) natural day aggregate bucket.

@@ -64,18 +64,32 @@ function valueToneTextClass(tone: "ok" | "warn" | "danger" | "muted"): string {
     <div v-if="vm.wafBlocked > 0" class="mon-yth-banners">
       <div
         class="mon-yth-banner"
-        :class="vm.statusTone === 'danger' ? 'mon-yth-banner--danger' : 'mon-yth-banner--warn'"
+        :class="
+          vm.isKnownEgressRestricted
+            ? 'mon-yth-banner--info'
+            : vm.statusTone === 'danger'
+              ? 'mon-yth-banner--danger'
+              : 'mon-yth-banner--warn'
+        "
         role="status"
         data-testid="tiktok-waf-banner"
       >
-        <strong>检测到 TikTok 上游 WAF 拦截：</strong>
-        <span>
-          本次启动累计触发 WAF 拦截 {{ vm.wafBlocked }} 次（Hydration 成功 {{ vm.hydrationOk }} 次，成功率 {{ vm.hydrationSuccessRateText }}）。
-        </span>
+        <template v-if="vm.isKnownEgressRestricted">
+          <strong>已知出口受限（未配置 TikTok 专用代理）：</strong>
+          <span>
+            本次启动直连抓取触发 WAF 拦截 {{ vm.wafBlocked }} 次（Hydration 成功 {{ vm.hydrationOk }} 次）；客户端可通过 Chrome 官方扩展 Route C+ 协作完成解析，不计入主站故障告警。
+          </span>
+        </template>
+        <template v-else>
+          <strong>检测到 TikTok 代理出口 WAF 拦截：</strong>
+          <span>
+            本次启动累计触发 WAF 拦截 {{ vm.wafBlocked }} 次（Hydration 成功 {{ vm.hydrationOk }} 次，成功率 {{ vm.hydrationSuccessRateText }}）。
+          </span>
+        </template>
       </div>
     </div>
 
-    <div class="mon-yth-status-grid">
+    <div class="mon-yth-status-grid mon-yth-status-grid--4">
       <div class="mon-yth-item" :class="`mon-yth-item--${vm.proxyConfigured ? 'ok' : 'muted'}`" data-tiktok-field="proxy_configured">
         <div class="mon-yth-item__head">
           <span class="mon-yth-item__label">专用出口代理</span>
@@ -117,13 +131,16 @@ function valueToneTextClass(tone: "ok" | "warn" | "danger" | "muted"): string {
       </div>
     </div>
 
-    <div class="mon-yth-body-grid">
+    <div
+      class="mon-tk-body-grid"
+      :class="vm.hasFinalizeTelemetry ? 'mon-tk-body-grid--3' : 'mon-tk-body-grid--2'"
+    >
       <div class="mon-yth-panel">
         <div class="mon-yth-panel__head">
           <h3 class="mon-yth-panel__title">页面 Hydration 抓取统计</h3>
           <span class="sp-badge sp-badge--muted">成功率 {{ vm.hydrationSuccessRateText }}</span>
         </div>
-        <div class="mon-yth-metrics-grid">
+        <div class="mon-yth-metrics-grid mon-yth-metrics-grid--3">
           <div class="mon-yth-stat" data-tiktok-counter="hydration_ok">
             <span class="mon-yth-stat__label">抓取成功</span>
             <span class="mon-yth-stat__value mon-text-ok">{{ vm.hydrationOk }}</span>
@@ -151,7 +168,7 @@ function valueToneTextClass(tone: "ok" | "warn" | "danger" | "muted"): string {
           <h3 class="mon-yth-panel__title">Play 302 重定向直链统计</h3>
           <span class="sp-badge sp-badge--muted">成功率 {{ vm.play302SuccessRateText }}</span>
         </div>
-        <div class="mon-yth-metrics-grid">
+        <div class="mon-yth-metrics-grid mon-yth-metrics-grid--2">
           <div class="mon-yth-stat" data-tiktok-counter="play_302_ok">
             <span class="mon-yth-stat__label">302 成功</span>
             <span class="mon-yth-stat__value mon-text-ok">{{ vm.play302Ok }}</span>
@@ -168,27 +185,27 @@ function valueToneTextClass(tone: "ok" | "warn" | "danger" | "muted"): string {
           </div>
         </div>
       </div>
-    </div>
 
-    <div v-if="vm.hasFinalizeTelemetry" class="mon-yth-panel" data-testid="tiktok-finalize-panel">
-      <div class="mon-yth-panel__head">
-        <h3 class="mon-yth-panel__title">Route C+ 扩展协作收口（/api/tiktok/finalize）</h3>
-        <span class="sp-badge" :class="headerBadgeToneClass(vm.finalizeRateTone)">成功率 {{ vm.finalizeSuccessRateText }}</span>
-      </div>
-      <div class="mon-yth-metrics-grid">
-        <div class="mon-yth-stat" data-tiktok-counter="finalize_ok">
-          <span class="mon-yth-stat__label">收口成功</span>
-          <span class="mon-yth-stat__value mon-text-ok">{{ vm.finalizeOk }}</span>
-          <span class="mon-yth-stat__sub">finalize_ok</span>
+      <div v-if="vm.hasFinalizeTelemetry" class="mon-yth-panel" data-testid="tiktok-finalize-panel">
+        <div class="mon-yth-panel__head">
+          <h3 class="mon-yth-panel__title">Route C+ 扩展协作收口（/api/tiktok/finalize）</h3>
+          <span class="sp-badge" :class="headerBadgeToneClass(vm.finalizeRateTone)">成功率 {{ vm.finalizeSuccessRateText }}</span>
         </div>
-        <div
-          class="mon-yth-stat"
-          :class="statToneClass(vm.finalizeFailTone)"
-          data-tiktok-counter="finalize_failed"
-        >
-          <span class="mon-yth-stat__label">收口拒绝/失败</span>
-          <span class="mon-yth-stat__value" :class="valueToneTextClass(vm.finalizeFailTone)">{{ vm.finalizeFailed }}</span>
-          <span class="mon-yth-stat__sub">finalize_failed</span>
+        <div class="mon-yth-metrics-grid mon-yth-metrics-grid--2">
+          <div class="mon-yth-stat" data-tiktok-counter="finalize_ok">
+            <span class="mon-yth-stat__label">收口成功</span>
+            <span class="mon-yth-stat__value mon-text-ok">{{ vm.finalizeOk }}</span>
+            <span class="mon-yth-stat__sub">finalize_ok</span>
+          </div>
+          <div
+            class="mon-yth-stat"
+            :class="statToneClass(vm.finalizeFailTone)"
+            data-tiktok-counter="finalize_failed"
+          >
+            <span class="mon-yth-stat__label">收口拒绝/失败</span>
+            <span class="mon-yth-stat__value" :class="valueToneTextClass(vm.finalizeFailTone)">{{ vm.finalizeFailed }}</span>
+            <span class="mon-yth-stat__sub">finalize_failed</span>
+          </div>
         </div>
       </div>
     </div>

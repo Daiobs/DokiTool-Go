@@ -37,6 +37,10 @@ type persistedDailyPlatform struct {
 	Failed          uint64            `json:"failed"`
 	CacheHits       uint64            `json:"cache_hits,omitempty"`
 	ByCode          map[string]uint64 `json:"by_code"`
+	SyntheticTotal  uint64            `json:"synthetic_total,omitempty"`
+	SyntheticOK     uint64            `json:"synthetic_ok,omitempty"`
+	SyntheticFailed uint64            `json:"synthetic_failed,omitempty"`
+	SyntheticByCode map[string]uint64 `json:"synthetic_by_code,omitempty"`
 	LatencyBins     [11]uint64        `json:"latency_bins"`
 	MaxMS           uint64            `json:"max_ms"`
 	ColdOK          uint64            `json:"cold_ok,omitempty"`
@@ -261,9 +265,32 @@ func (s *Stats) LoadSnapshot(path string, logf func(string, ...any)) error {
 				continue
 			}
 
+			var synCodeCounts [numOutcomeCodes]uint64
+			var synCodeSum uint64
+			for rawCode, cnt := range pStats.SyntheticByCode {
+				if cnt == 0 {
+					continue
+				}
+				cIdx := outcomeCodeIndex(rawCode)
+				synCodeCounts[cIdx] += cnt
+				synCodeSum += cnt
+			}
+			if synCodeSum == 0 && (pStats.SyntheticOK > 0 || pStats.SyntheticFailed > 0) {
+				synCodeCounts[outcomeOKIdx] += pStats.SyntheticOK
+				synCodeCounts[outcomeInternalErrIdx] += pStats.SyntheticFailed
+			}
+
 			rec := slot.getOrCreatePlatform(normPlat)
 			for c := 0; c < numOutcomeCodes; c++ {
 				rec.byCode[c] += codeCounts[c]
+				synAdd := synCodeCounts[c]
+				if synAdd > codeCounts[c] {
+					synAdd = codeCounts[c]
+				}
+				rec.syntheticByCode[c] += synAdd
+				if rec.syntheticByCode[c] > rec.byCode[c] {
+					rec.syntheticByCode[c] = rec.byCode[c]
+				}
 			}
 			rec.cacheHits += pStats.CacheHits
 			for b := 0; b < len(rec.latencyBins); b++ {
@@ -390,22 +417,47 @@ func (s *Stats) SaveSnapshot(path string) error {
 			}
 			var pTotal uint64
 			byCode := make(map[string]uint64, 4)
+			var synTotal uint64
+			var synByCode map[string]uint64
 			for c := 0; c < numOutcomeCodes; c++ {
 				if n := rec.byCode[c]; n > 0 {
 					pTotal += n
 					byCode[knownOutcomeCodes[c]] = n
+				}
+				if sn := rec.syntheticByCode[c]; sn > 0 {
+					if sn > rec.byCode[c] {
+						sn = rec.byCode[c]
+					}
+					if sn > 0 {
+						if synByCode == nil {
+							synByCode = make(map[string]uint64, 2)
+						}
+						synTotal += sn
+						synByCode[knownOutcomeCodes[c]] = sn
+					}
 				}
 			}
 			if pTotal == 0 {
 				continue
 			}
 			pOK := rec.byCode[outcomeOKIdx]
+			synOK := rec.syntheticByCode[outcomeOKIdx]
+			if synOK > pOK {
+				synOK = pOK
+			}
+			if synOK > synTotal {
+				synOK = synTotal
+			}
 			byPlat[plat] = persistedDailyPlatform{
 				Total:           pTotal,
 				OK:              pOK,
 				Failed:          pTotal - pOK,
 				CacheHits:       rec.cacheHits,
 				ByCode:          byCode,
+				SyntheticTotal:  synTotal,
+				SyntheticOK:     synOK,
+				SyntheticFailed: synTotal - synOK,
+				SyntheticByCode: synByCode,
 				LatencyBins:     rec.latencyBins,
 				MaxMS:           rec.maxMS,
 				ColdOK:          rec.coldOK,

@@ -537,15 +537,16 @@ test("Phase 5 Track B2 Monitor diagnostics: pool timeouts, Patrol/Helper/TikTok 
     ["tiktok", "dailymotion"],
   );
 
-  // 3. TikTokRiskCard binds dynamic mon-yth-item--danger instead of hardcoded mon-yth-item--ok
+  // 3. TikTokRiskCard binds dynamic mon-yth-item--danger when proxied WAF fails,
+  //    and calm mon-yth-item--muted when unproxied (known egress restriction, M-3)
   const TikTokRiskCard = await loadSfc(
     new URL("../src/monitor/components/TikTokRiskCard.vue", import.meta.url),
     { resolve: (spec) => (spec === "vue" ? vue : undefined) },
   );
-  const tkCard = mountComponent(TikTokRiskCard, {
+  const tkCardProxied = mountComponent(TikTokRiskCard, {
     tiktok: {
-      proxy_configured: false,
-      transport_mode: "standard",
+      proxy_configured: true,
+      transport_mode: "chrome150",
       hydration_ok: 1,
       waf_blocked: 9,
       content_not_found: 0,
@@ -554,13 +555,33 @@ test("Phase 5 Track B2 Monitor diagnostics: pool timeouts, Patrol/Helper/TikTok 
     },
   });
   try {
-    const hydTile = tkCard.findAll((n) => n.props?.["data-tiktok-field"] === "hydration_rate")[0];
-    const playTile = tkCard.findAll((n) => n.props?.["data-tiktok-field"] === "play_302_rate")[0];
+    const hydTile = tkCardProxied.findAll((n) => n.props?.["data-tiktok-field"] === "hydration_rate")[0];
+    const playTile = tkCardProxied.findAll((n) => n.props?.["data-tiktok-field"] === "play_302_rate")[0];
     assert.match(String(hydTile.props.class || ""), /mon-yth-item--danger/);
     assert.doesNotMatch(String(hydTile.props.class || ""), /mon-yth-item--ok/);
     assert.match(String(playTile.props.class || ""), /mon-yth-item--danger/);
   } finally {
-    tkCard.unmount();
+    tkCardProxied.unmount();
+  }
+
+  const tkCardUnproxied = mountComponent(TikTokRiskCard, {
+    tiktok: {
+      proxy_configured: false,
+      transport_mode: "standard",
+      hydration_ok: 0,
+      waf_blocked: 1,
+      content_not_found: 0,
+      play_302_ok: 0,
+      play_302_failed: 0,
+    },
+  });
+  try {
+    const hydTile = tkCardUnproxied.findAll((n) => n.props?.["data-tiktok-field"] === "hydration_rate")[0];
+    const wafBanner = tkCardUnproxied.findByTestId("tiktok-waf-banner")[0];
+    assert.match(String(hydTile.props.class || ""), /mon-yth-item--muted/);
+    assert.match(String(wafBanner.props.class || ""), /mon-yth-banner--info/);
+  } finally {
+    tkCardUnproxied.unmount();
   }
 
   // 4. PlatformPatrolCard renders issues filter tab, last_verified_at & action hints

@@ -1,17 +1,22 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Brilliant666/DokiTool-Go/backend/internal/catalog"
+	"github.com/Brilliant666/DokiTool-Go/backend/internal/platform/ytgeneric"
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/shresolver"
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/unified"
+	"github.com/Brilliant666/DokiTool-Go/backend/internal/ytengine"
 )
 
 func TestStatsRoleTrafficOutcomeAndFailureAttribution(t *testing.T) {
@@ -286,4 +291,107 @@ type staticShanghaiStatsProvider struct {
 
 func (p staticShanghaiStatsProvider) ShanghaiStatsSnapshot() shresolver.StatsSnapshot {
 	return p.snap
+}
+
+type stubVimeoBlockedExtractor struct{}
+
+func (stubVimeoBlockedExtractor) Enabled() bool { return true }
+func (stubVimeoBlockedExtractor) Extract(context.Context, string) (*ytengine.Info, error) {
+	return nil, &ytengine.Error{
+		Code:      ytengine.CodeUpstreamBlocked,
+		Message:   "上游拒绝访问",
+		Retryable: false,
+		Extractor: "Vimeo",
+	}
+}
+
+func TestPerPlatformSyntheticLedgerIntegrityAndVimeoKey(t *testing.T) {
+	now := time.Date(2026, 12, 6, 4, 30, 0, 0, time.UTC)
+	cat, err := catalog.Load()
+	if err != nil {
+		t.Fatalf("catalog.Load: %v", err)
+	}
+	h, err := New(cat, map[string]Adapter{
+		"douyin": AdapterFunc(func(_ context.Context, src string, ts int64) (unified.Object, error) {
+			return makeGenericOKPayload("douyin", src, ts, ""), nil
+		}),
+	}, func() time.Time { return now }, nil)
+	if err != nil {
+		t.Fatalf("New handler: %v", err)
+	}
+	h.Stats().clock = func() time.Time { return now }
+	h.SetGenericAdapter(ytgeneric.NewGenericNamed(stubVimeoBlockedExtractor{}, nil, nil))
+
+	// 1. Organic douyin OK
+	reqOrganic := httptest.NewRequest(http.MethodGet, "/api/parse?schema_version=1.0&url="+url.QueryEscape("https://www.douyin.com/video/7000000000000000001"), nil)
+	reqOrganic.Header.Set("User-Agent", "Mozilla/5.0")
+	recOrganic := httptest.NewRecorder()
+	h.ServeHTTP(recOrganic, reqOrganic)
+	if recOrganic.Code != http.StatusOK {
+		t.Fatalf("organic douyin status = %d, want 200", recOrganic.Code)
+	}
+
+	// 2. Unauthenticated Patrol probe hitting Vimeo UPSTREAM_BLOCKED:
+	// MUST still write to the full raw daily ledger AND record per-platform synthetic sub-counts under exact key "vimeo".
+	reqPatrolVimeo := httptest.NewRequest(http.MethodGet, "/api/parse?schema_version=1.0&url="+url.QueryEscape("https://vimeo.com/76979871"), nil)
+	reqPatrolVimeo.Header.Set("User-Agent", "DokiTool-Patrol/1.0")
+	recVimeo := httptest.NewRecorder()
+	h.ServeHTTP(recVimeo, reqPatrolVimeo)
+	if recVimeo.Code != http.StatusForbidden {
+		t.Fatalf("patrol vimeo status = %d, want 403", recVimeo.Code)
+	}
+
+	// 3. Patrol probe hitting douyin OK (cache hit on same URL is still attributed as synthetic)
+	reqPatrolDouyin := httptest.NewRequest(http.MethodGet, "/api/parse?schema_version=1.0&url="+url.QueryEscape("https://www.douyin.com/video/7000000000000000001"), nil)
+	reqPatrolDouyin.Header.Set("User-Agent", "DokiTool-Patrol/1.0")
+	recPatrolDouyin := httptest.NewRecorder()
+	h.ServeHTTP(recPatrolDouyin, reqPatrolDouyin)
+	if recPatrolDouyin.Code != http.StatusOK {
+		t.Fatalf("patrol douyin status = %d, want 200", recPatrolDouyin.Code)
+	}
+
+	snap := h.Stats().Snapshot()
+	today := snap.Daily[len(snap.Daily)-1]
+	// Full raw ledger MUST contain all 3 requests (never dropped by unauthenticated UA)
+	if today.Total != 3 || today.OK != 2 || today.Failed != 1 {
+		t.Fatalf("raw daily ledger = %+v, want total=3 ok=2 failed=1", today)
+	}
+	if today.SyntheticProbeTotal != 2 || today.SyntheticProbeOK != 1 || today.SyntheticProbeFailed != 1 {
+		t.Fatalf("daily synthetic summary = total:%d ok:%d failed:%d, want 2/1/1", today.SyntheticProbeTotal, today.SyntheticProbeOK, today.SyntheticProbeFailed)
+	}
+
+	vimeoPlat, ok := today.ByPlatform["vimeo"]
+	if !ok {
+		t.Fatalf("expected exact platform key 'vimeo' in daily.by_platform, got keys: %v", today.ByPlatform)
+	}
+	if vimeoPlat.Total != 1 || vimeoPlat.Failed != 1 || vimeoPlat.ByCode["UPSTREAM_BLOCKED"] != 1 {
+		t.Fatalf("unexpected raw vimeo stats: %+v", vimeoPlat)
+	}
+	if vimeoPlat.SyntheticTotal != 1 || vimeoPlat.SyntheticOK != 0 || vimeoPlat.SyntheticFailed != 1 || vimeoPlat.SyntheticByCode["UPSTREAM_BLOCKED"] != 1 {
+		t.Fatalf("unexpected synthetic vimeo stats: %+v", vimeoPlat)
+	}
+
+	douyinPlat := today.ByPlatform["douyin"]
+	if douyinPlat.Total != 2 || douyinPlat.OK != 2 || douyinPlat.SyntheticTotal != 1 || douyinPlat.SyntheticOK != 1 || douyinPlat.SyntheticByCode["OK"] != 1 {
+		t.Fatalf("unexpected douyin stats: %+v", douyinPlat)
+	}
+
+	// Verify persistence round-trip preserves synthetic_total/ok/failed/by_code
+	snapPath := filepath.Join(t.TempDir(), "stats-synthetic-per-platform.json")
+	if err := h.Stats().SaveSnapshot(snapPath); err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+	reloaded := NewStats(func() time.Time { return now })
+	if err := reloaded.LoadSnapshot(snapPath, nil); err != nil {
+		t.Fatalf("LoadSnapshot: %v", err)
+	}
+	reloadedToday := reloaded.Snapshot().Daily[len(reloaded.Snapshot().Daily)-1]
+	reloadedVimeo := reloadedToday.ByPlatform["vimeo"]
+	if reloadedVimeo.Total != 1 || reloadedVimeo.SyntheticTotal != 1 || reloadedVimeo.SyntheticFailed != 1 || reloadedVimeo.SyntheticByCode["UPSTREAM_BLOCKED"] != 1 {
+		t.Fatalf("reloaded vimeo synthetic stats mismatch: %+v", reloadedVimeo)
+	}
+	reloadedDouyin := reloadedToday.ByPlatform["douyin"]
+	if reloadedDouyin.Total != 2 || reloadedDouyin.SyntheticTotal != 1 || reloadedDouyin.SyntheticOK != 1 || reloadedDouyin.SyntheticByCode["OK"] != 1 {
+		t.Fatalf("reloaded douyin synthetic stats mismatch: %+v", reloadedDouyin)
+	}
 }
