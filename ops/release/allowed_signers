@@ -20,3 +20,4 @@
 #
 # Enrollment Format (uncomment and replace with your generated Ed25519 public key):
 # release@dokitool.com namespaces="dokitool-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
+release@dokitool.com namespaces="dokitool-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDazXlAZWQRluRhAl2GV2jKUOq/+i9dEbcONdpGx/84E
