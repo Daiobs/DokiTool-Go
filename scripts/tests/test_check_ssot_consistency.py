@@ -666,6 +666,30 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
                 lambda _s: "release@dokitool.com ssh-ed25519 " + ("A" * 68) + "\n",
                 "[release-signing]",
             ),
+            (
+                "allowed-signers-wildcard-principal-fail-closed",
+                "ops/release/allowed_signers",
+                lambda _s: '* namespaces="dokitool-release" ssh-ed25519 ' + ("A" * 68) + "\n",
+                "[release-signing]",
+            ),
+            (
+                "allowed-signers-domain-wildcard-principal-fail-closed",
+                "ops/release/allowed_signers",
+                lambda _s: '*@dokitool.com namespaces="dokitool-release" ssh-ed25519 ' + ("A" * 68) + "\n",
+                "[release-signing]",
+            ),
+            (
+                "allowed-signers-comma-multi-principal-fail-closed",
+                "ops/release/allowed_signers",
+                lambda _s: 'release@dokitool.com,other@dokitool.com namespaces="dokitool-release" ssh-ed25519 ' + ("A" * 68) + "\n",
+                "[release-signing]",
+            ),
+            (
+                "allowed-signers-overlong-principal-fail-closed",
+                "ops/release/allowed_signers",
+                lambda _s: ("a" * 129) + ' namespaces="dokitool-release" ssh-ed25519 ' + ("A" * 68) + "\n",
+                "[release-signing]",
+            ),
         ]
         for label, rel, mutate, expected_tag in mutations:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
@@ -679,6 +703,19 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
                     any(expected_tag in v for v in report["violations"]),
                     msg=f"{label}: expected {expected_tag} in {report['violations']}",
                 )
+        with self.subTest(case="allowed-signers-symlink-fail-closed"), tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _create_valid_repo(repo)
+            real_target = repo / "ops/release/real_signers"
+            real_target.write_text((repo / "ops/release/allowed_signers").read_text(encoding="utf-8"), encoding="utf-8")
+            (repo / "ops/release/allowed_signers").unlink()
+            (repo / "ops/release/allowed_signers").symlink_to(real_target)
+            report = SSOT.run_all_checks(repo)
+            self.assertFalse(report["passed"], "expected symlinked allowed_signers to fail closed")
+            self.assertTrue(
+                any("[release-signing]" in v and "symlink" in v for v in report["violations"]),
+                msg=f"expected symlink violation in {report['violations']}",
+            )
 
     def test_check10_fail_closed_on_missing_required_sources_or_docs(self) -> None:
         required_files = [

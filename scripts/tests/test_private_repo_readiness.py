@@ -64,9 +64,21 @@ class PrivateRepoReadinessTests(unittest.TestCase):
             self.assertIn(required_verify_key, deploy_keys)
 
     def test_allowed_signers_template_clean_and_safe(self) -> None:
-        signers = (REPO_ROOT / "ops/release/allowed_signers").read_text(encoding="utf-8")
+        signers_path = REPO_ROOT / "ops/release/allowed_signers"
+        self.assertFalse(signers_path.is_symlink(), "ops/release/allowed_signers must not be a symlink")
+        signers = signers_path.read_text(encoding="utf-8")
         self.assertIn('namespaces="dokitool-release"', signers)
         self.assertNotIn("PRIVATE KEY", signers)
+
+    def test_deploy_and_rollback_enforce_principal_regex_parity(self) -> None:
+        expected_snippet = 're.fullmatch(r"[A-Za-z0-9._@+-]{1,128}", entry_principal)'
+        for rel in ("ops/release/deploy.sh", "ops/release/rollback.sh"):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn(
+                expected_snippet,
+                text,
+                f"{rel} must enforce PRINCIPAL_RE parity on every allowed_signers entry",
+            )
 
 
 if __name__ == "__main__":

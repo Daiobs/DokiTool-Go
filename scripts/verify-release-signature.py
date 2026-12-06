@@ -428,7 +428,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"mode={effective_mode}{art_note})"
             )
         return 0
-    except (VerificationError, OSError, json.JSONDecodeError) as exc:
+    except (VerificationError, OSError, UnicodeError, json.JSONDecodeError) as exc:
         if args.json:
             print(json.dumps({"passed": False, "error": str(exc)}, indent=2))
         else:

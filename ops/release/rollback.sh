@@ -590,7 +590,11 @@ if signers_path.exists():
     if st.st_uid not in (0, os.geteuid()):
         print(f"Error: allowed_signers file {signers_path} must be owned by root or current user (uid={st.st_uid})", file=sys.stderr)
         sys.exit(1)
-    raw_text = signers_path.read_text(encoding="utf-8")
+    try:
+        raw_text = signers_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        print(f"Error: unable to read allowed_signers file {signers_path}: {exc}", file=sys.stderr)
+        sys.exit(1)
     if re.search(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----", raw_text):
         print(f"Error: private key material detected inside {signers_path}", file=sys.stderr)
         sys.exit(1)
@@ -603,6 +607,9 @@ if signers_path.exists():
             print(f"Error: {signers_path}:{lineno}: invalid allowed_signers entry", file=sys.stderr)
             sys.exit(1)
         entry_principal = tokens[0]
+        if not re.fullmatch(r"[A-Za-z0-9._@+-]{1,128}", entry_principal):
+            print(f"Error: {signers_path}:{lineno}: invalid principal {entry_principal!r}", file=sys.stderr)
+            sys.exit(1)
         key_idx = None
         for idx in range(1, len(tokens)):
             if tokens[idx].startswith(("ssh-", "sk-ssh-", "ecdsa-")):
