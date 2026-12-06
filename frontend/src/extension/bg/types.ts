@@ -4,6 +4,11 @@ import {
   sanitizeFileExtension,
   sanitizeSubfolderPrefix,
 } from "../filenameSanitizer";
+import {
+  getExtensionActionShellCopy,
+  normalizeEffectiveExtensionLocale,
+  type EffectiveExtensionLocale,
+} from "../i18n";
 import type {
   ExtensionDownloadTask,
   ExtensionStateSnapshot,
@@ -149,11 +154,26 @@ export interface ChromeBackgroundApi {
       },
       callback?: () => void,
     ): void;
+    update?(
+      id: string | number,
+      updateProperties: {
+        title?: string;
+        contexts?: string[];
+      },
+      callback?: () => void,
+    ): Promise<void> | void;
     onClicked: {
       addListener(
         listener: (info: ChromeContextMenuClickInfo, tab?: ChromeTabLike) => void,
       ): void;
     };
+  };
+  i18n?: {
+    getUILanguage?(): string;
+    getMessage?(
+      messageName: string,
+      substitutions?: string | string[],
+    ): string;
   };
   commands?: {
     onCommand: {
@@ -265,6 +285,7 @@ export interface PendingBlobDownloadRecord {
 }
 
 export const DEFAULT_ACTION_TITLE = "打开 DokiTool 侧边栏" as const;
+export const DEFAULT_ACTION_TITLE_EN = "Open DokiTool Side Panel" as const;
 export const DEFAULT_BADGE_PROGRESS_THROTTLE_MS = 1_000 as const;
 
 export const ACTIVE_TASK_STATUSES = new Set<ExtensionDownloadTask["status"]>([
@@ -288,16 +309,6 @@ export interface ActionIndicatorState {
   shouldScheduleClear: boolean;
 }
 
-const ACTION_STAGE_LABELS: Readonly<
-  Partial<Record<ExtensionDownloadTask["status"], string>>
-> = {
-  queued: "排队中",
-  parsing: "解析中",
-  downloading: "下载中",
-  muxing: "合流中",
-  saving: "保存中",
-};
-
 function clampActivePercent(raw: unknown): number {
   if (typeof raw !== "number" || !Number.isFinite(raw)) return 0;
   return Math.max(0, Math.min(99, Math.round(raw)));
@@ -320,9 +331,13 @@ function formatActionSpeed(bytesPerSecond: unknown): string {
   return `${Math.round(bytesPerSecond)} B/s`;
 }
 
-function truncateActionTaskTitle(raw: string | undefined, maxChars = 28): string {
+function truncateActionTaskTitle(
+  raw: string | undefined,
+  maxChars = 28,
+  fallbackTitle = "下载任务",
+): string {
   const cleaned = typeof raw === "string" ? raw.replace(/\s+/g, " ").trim() : "";
-  if (!cleaned) return "下载任务";
+  if (!cleaned) return fallbackTitle;
   const chars = Array.from(cleaned);
   if (chars.length <= maxChars) return cleaned;
   return `${chars.slice(0, Math.max(1, maxChars - 1)).join("")}…`;
@@ -331,7 +346,11 @@ function truncateActionTaskTitle(raw: string | undefined, maxChars = 28): string
 export function computeActionIndicator(
   tasks: ExtensionDownloadTask[],
   terminalOutcome?: "completed" | "failed" | "clear",
+  locale?: EffectiveExtensionLocale,
 ): ActionIndicatorState {
+  const copy = getExtensionActionShellCopy(
+    normalizeEffectiveExtensionLocale(locale),
+  );
   const activeTasks = Array.isArray(tasks)
     ? tasks.filter((t) => ACTIVE_TASK_STATUSES.has(t.status))
     : [];
@@ -346,11 +365,17 @@ export function computeActionIndicator(
     const pct = clampActivePercent(task.percent);
     const hasMeasurablePct = isProgressStage && pct >= 1;
     const badgeText = hasMeasurablePct ? `${pct}%` : "1";
-    const stageLabel = ACTION_STAGE_LABELS[task.status] ?? "下载中";
+    const stageLabel =
+      copy.stageLabels[task.status as keyof typeof copy.stageLabels] ??
+      copy.stageLabels.downloading;
     const pctPart = hasMeasurablePct ? ` ${pct}%` : "";
     const speedText = formatActionSpeed(task.speed);
     const speedPart = speedText ? ` (${speedText})` : "";
-    const shortTitle = truncateActionTaskTitle(task.title || task.filename, 28);
+    const shortTitle = truncateActionTaskTitle(
+      task.title || task.filename,
+      28,
+      copy.fallbackTaskTitle,
+    );
     return {
       badgeText,
       badgeColor: "#6366f1",
@@ -410,12 +435,19 @@ export function computeActionIndicator(
     const topTitle = truncateActionTaskTitle(
       topTask.title || topTask.filename,
       28,
+      copy.fallbackTaskTitle,
     );
 
     return {
       badgeText: aggPct >= 1 ? `${aggPct}%` : String(activeCount),
       badgeColor: "#6366f1",
-      title: `DokiTool · 后台下载中 ${activeCount} 个任务 · 总进度 ${aggPct}%${speedPart}\n当前：${topTitle} (${topPct}%)`,
+      title: copy.formatMultiTitle(
+        activeCount,
+        aggPct,
+        speedPart,
+        topTitle,
+        topPct,
+      ),
       shouldScheduleClear: false,
     };
   }
@@ -424,7 +456,7 @@ export function computeActionIndicator(
     return {
       badgeText: "✓",
       badgeColor: "#10b981",
-      title: "DokiTool · 后台下载已完成（点击打开侧边栏查看）",
+      title: copy.completedTitle,
       shouldScheduleClear: true,
     };
   }
@@ -433,14 +465,14 @@ export function computeActionIndicator(
     return {
       badgeText: "!",
       badgeColor: "#ef4444",
-      title: "DokiTool · 有后台任务失败（点击打开侧边栏查看或重试）",
+      title: copy.failedTitle,
       shouldScheduleClear: false,
     };
   }
 
   return {
     badgeText: "",
-    title: DEFAULT_ACTION_TITLE,
+    title: copy.defaultTitle,
     shouldScheduleClear: false,
   };
 }
@@ -475,6 +507,7 @@ export interface ActionBadgeControllerDeps {
   hasOpenSidePanel: () => boolean;
   getOrderedTasks: () => ExtensionDownloadTask[];
   countActiveTasks: () => number;
+  getEffectiveLocale?: () => EffectiveExtensionLocale;
 }
 
 export interface ActionBadgeController {
@@ -482,6 +515,7 @@ export interface ActionBadgeController {
     terminalOutcome?: "completed" | "failed" | "clear",
     options?: { progressOnly?: boolean },
   ): void;
+  refreshLocale(): void;
   flushIfThrottled(): void;
   dispose(): void;
 }
@@ -498,6 +532,7 @@ export function createActionBadgeController(
     hasOpenSidePanel,
     getOrderedTasks,
     countActiveTasks,
+    getEffectiveLocale = () => "zh-CN",
   } = deps;
 
   let badgeClearTimer: ReturnType<typeof setTimeout> | null = null;
@@ -507,6 +542,7 @@ export function createActionBadgeController(
   let lastActionBadgeText: string | null = null;
   let lastActionBadgeColor: string | null = null;
   let lastActionTitle: string | null = null;
+  let activeTerminalOutcome: "completed" | "failed" | null = null;
 
   const clearBadgeThrottleTimer = (): void => {
     if (badgeThrottleTimer !== null) {
@@ -528,7 +564,19 @@ export function createActionBadgeController(
     ) {
       return false;
     }
-    const indicator = computeActionIndicator(getOrderedTasks(), terminalOutcome);
+    const orderedTasks = getOrderedTasks();
+    const indicator = computeActionIndicator(
+      orderedTasks,
+      terminalOutcome,
+      getEffectiveLocale(),
+    );
+    if (countActiveTasks() > 0) {
+      activeTerminalOutcome = null;
+    } else if (terminalOutcome === "completed" || terminalOutcome === "failed") {
+      activeTerminalOutcome = terminalOutcome;
+    } else if (terminalOutcome === "clear" || indicator.badgeText === "") {
+      activeTerminalOutcome = null;
+    }
 
     if (badgeClearTimer !== null) {
       clearTimeout(badgeClearTimer);
@@ -621,6 +669,18 @@ export function createActionBadgeController(
 
   return {
     updateBadge,
+    refreshLocale() {
+      if (isDisposed() || !chromeApi.action) return;
+      const indicator = computeActionIndicator(
+        getOrderedTasks(),
+        countActiveTasks() === 0 ? (activeTerminalOutcome ?? undefined) : undefined,
+        getEffectiveLocale(),
+      );
+      if (indicator.title !== lastActionTitle) {
+        lastActionTitle = indicator.title;
+        void chromeApi.action.setTitle?.({ title: indicator.title });
+      }
+    },
     flushIfThrottled() {
       if (badgeThrottleTimer !== null) {
         updateBadge();

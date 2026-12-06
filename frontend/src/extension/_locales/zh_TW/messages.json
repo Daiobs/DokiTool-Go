@@ -1,0 +1,22 @@
+{
+  "extName": {
+    "message": "DokiTool 素材下載助手",
+    "description": "Chrome 擴充功能清單與工具列顯示名稱。"
+  },
+  "extShortName": {
+    "message": "DokiTool",
+    "description": "擴充功能短名稱（不超過 12 字元）。"
+  },
+  "extDescription": {
+    "message": "DokiTool 多平台無浮水印短影片、圖集、實況照片、YouTube 4K60/B 站 DASH 與自適應 HLS 無損封裝側邊欄擴充功能（零 Cookie、顯式白名單、背景保活）",
+    "description": "Chrome 擴充功能清單簡介（不超過 132 字元）。"
+  },
+  "actionDefaultTitle": {
+    "message": "開啟 DokiTool 側邊欄",
+    "description": "閒置狀態下的工具列按鈕懸停提示。"
+  },
+  "commandOpenSidepanelDesc": {
+    "message": "開啟 DokiTool 側邊欄並解析目前分頁",
+    "description": "chrome://extensions/shortcuts 中顯示的快捷鍵說明。"
+  }
+}

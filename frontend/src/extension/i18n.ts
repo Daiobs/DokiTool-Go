@@ -101,11 +101,127 @@ export function localizeExtensionPlatformLabel(
   return raw;
 }
 
+export interface ExtensionContextMenuTitles {
+  inspect: string;
+  quickDownload: string;
+  parseSelection: string;
+}
+
+export function getExtensionContextMenuTitles(
+  locale?: string | null,
+): ExtensionContextMenuTitles {
+  if (normalizeEffectiveExtensionLocale(locale) === "en") {
+    return {
+      inspect: "Parse link with DokiTool",
+      quickDownload: "Quick download with DokiTool (Best quality / All media)",
+      parseSelection: "Parse selected link with DokiTool",
+    };
+  }
+  return {
+    inspect: "用 DokiTool 解析此链接",
+    quickDownload: "用 DokiTool 极速下载（最高画质 / 全部图集）",
+    parseSelection: "用 DokiTool 解析选中链接",
+  };
+}
+
+export interface ExtensionActionShellCopy {
+  defaultTitle: string;
+  fallbackTaskTitle: string;
+  stageLabels: Readonly<Record<"queued" | "parsing" | "downloading" | "muxing" | "saving", string>>;
+  completedTitle: string;
+  failedTitle: string;
+  formatMultiTitle(
+    activeCount: number,
+    aggPct: number,
+    speedPart: string,
+    topTitle: string,
+    topPct: number,
+  ): string;
+}
+
+export function getExtensionActionShellCopy(
+  locale?: string | null,
+): ExtensionActionShellCopy {
+  if (normalizeEffectiveExtensionLocale(locale) === "en") {
+    return {
+      defaultTitle: "Open DokiTool Side Panel",
+      fallbackTaskTitle: "Download task",
+      stageLabels: {
+        queued: "Queued",
+        parsing: "Parsing",
+        downloading: "Downloading",
+        muxing: "Muxing",
+        saving: "Saving",
+      },
+      completedTitle: "DokiTool · Downloads completed (click to open Side Panel)",
+      failedTitle: "DokiTool · A background download failed (click to review or retry)",
+      formatMultiTitle(activeCount, aggPct, speedPart, topTitle, topPct) {
+        return `DokiTool · Downloading ${activeCount} tasks · Total ${aggPct}%${speedPart}\nCurrent: ${topTitle} (${topPct}%)`;
+      },
+    };
+  }
+  return {
+    defaultTitle: "打开 DokiTool 侧边栏",
+    fallbackTaskTitle: "下载任务",
+    stageLabels: {
+      queued: "排队中",
+      parsing: "解析中",
+      downloading: "下载中",
+      muxing: "合流中",
+      saving: "保存中",
+    },
+    completedTitle: "DokiTool · 后台下载已完成（点击打开侧边栏查看）",
+    failedTitle: "DokiTool · 有后台任务失败（点击打开侧边栏查看或重试）",
+    formatMultiTitle(activeCount, aggPct, speedPart, topTitle, topPct) {
+      return `DokiTool · 后台下载中 ${activeCount} 个任务 · 总进度 ${aggPct}%${speedPart}\n当前：${topTitle} (${topPct}%)`;
+    },
+  };
+}
+
+export function getExtensionPlaceholderTitles(locale?: string | null) {
+  const isEn = normalizeEffectiveExtensionLocale(locale) === "en";
+  return {
+    unsupportedLink: isEn ? "Unsupported link" : "不支持的链接",
+    defaultDownloadTitle: isEn ? "Download task" : "下载任务",
+    defaultWebBridgeTitle: isEn ? "Media download" : "媒体下载",
+    quickDownload(platformId: string, platformLabelZh: string): string {
+      if (isEn) {
+        const label = localizeExtensionPlatformLabel(
+          platformId || platformLabelZh,
+          "en",
+        );
+        return `${label} quick download`;
+      }
+      return `${platformLabelZh} 极速下载`;
+    },
+    batchItem(platformId: string, platformLabelZh: string, url: string): string {
+      if (isEn) {
+        const label = localizeExtensionPlatformLabel(
+          platformId || platformLabelZh,
+          "en",
+        );
+        return `${label} · ${url}`;
+      }
+      return `${platformLabelZh} · ${url}`;
+    },
+  };
+}
+
 const STATUS_TEXT_TO_EN: Readonly<Record<string, string>> = {
   "排队中": "Queued",
   "排队中...": "Queued…",
   "排队等待下载...": "Queued for download…",
+  "重新排队下载...": "Re-queued for download…",
   "等待批量解析...": "Queued for batch parse…",
+  "排队等待后台解析...": "Queued for episode parse…",
+  "正在后台解析分集地址...": "Resolving episode link…",
+  "解析完成，排队下载...": "Resolved, queued for download…",
+  "分集解析失败": "Episode resolve failed",
+  "刷新链接失败": "Link refresh failed",
+  "正在准备 YouTube 音视频下载...": "Preparing YouTube streams…",
+  "正在准备音视频无损合流...": "Preparing lossless mux…",
+  "正在准备下载...": "Preparing download…",
+  "存储空间不足": "Insufficient storage space",
   "正在解析链接...": "Parsing link…",
   "重新解析中...": "Re-parsing…",
   "后台极速解析中...": "Quick-parsing in background…",
@@ -198,6 +314,8 @@ const PARSE_STAGE_TO_EN: Readonly<Record<string, string>> = {
   "正在获取视频流清单 (2/3)…": "Fetching stream manifest (2/3)…",
   "正在解密高画质签名 (3/3)…": "Decoding high-quality streams (3/3)…",
   "正在通过扩展协同解析 TikTok 页面...": "Co-parsing TikTok page via extension…",
+  "正在获取 TikTok 作品数据 (1/2)…": "Fetching TikTok media metadata (1/2)…",
+  "正在校验并生成下载方案 (2/2)…": "Validating and building download plan (2/2)…",
   "正在无痕解析媒体直链...": "Parsing media links privately…",
 };
 
@@ -246,9 +364,35 @@ const KNOWN_EXTENSION_ERROR_TO_EN: Readonly<Record<string, string>> = {
   "已取消": "Cancelled.",
   "chrome.downloads API 不可用": "chrome.downloads API is unavailable.",
   "调用浏览器下载失败": "Failed to invoke browser download.",
+  "调用浏览器原生下载失败": "Failed to invoke Chrome native download.",
   "启动后台下载失败": "Failed to start background download.",
   "解析链接失败": "Failed to parse link.",
   "解析失败，请稍后重试": "Parse failed — please retry shortly.",
+  "已取消解析": "Parse cancelled.",
+  "未找到可重试的任务记录": "Retryable task record not found.",
+  "重试链接无效": "Retry link is invalid.",
+  "条目解析地址无效": "Episode resolve URL is invalid.",
+  "条目源链接不在受支持的 16 个平台白名单内":
+    "Item source link is outside the 16 supported core platforms.",
+  "请输入有效的公开媒体链接（已本地拦截内网、IP 与浏览器内部地址）":
+    "Please enter a valid public media link (private/IP/browser-internal URLs blocked locally).",
+  "请求后端超时，请稍后重试": "Backend request timed out — please retry shortly.",
+  "未配置凭据": "Credentials are not configured.",
+  "获取监控统计超时，请稍后重试": "Monitoring stats request timed out — please retry shortly.",
+  "监控接口返回数据格式无效": "Monitoring API returned invalid data.",
+  "无法获取监控统计": "Unable to load monitoring stats.",
+  "Offscreen 执行器未响应": "Offscreen worker did not respond.",
+  "Offscreen 请求失败": "Offscreen worker request failed.",
+  "YouTube 视频受年龄限制，零 Cookie 匿名模式无法解析":
+    "This YouTube video is age-restricted and unavailable in zero-cookie mode.",
+  "YouTube 视频仅限频道会员观看，零 Cookie 模式不支持":
+    "This YouTube video is members-only and unsupported in zero-cookie mode.",
+  "YouTube 视频为私密内容，无法访问":
+    "This YouTube video is private and cannot be accessed.",
+  "YouTube 当前节点要求人机验证，请稍后重试或更换节点":
+    "YouTube requested verification on this network — please retry later or switch networks.",
+  "YouTube 当前视频状态不可播放":
+    "This YouTube video is currently unavailable for playback.",
   "未提取到有效的公开媒体链接": "No valid public media link found.",
   "该链接格式无效或属于受保护的本地/内网地址（零外发请求）":
     "Link is invalid or points to a protected local/private address (0 requests sent).",
@@ -363,6 +507,12 @@ export function localizeExtensionError(
   if (!CJK_RE.test(raw)) return raw;
 
   let m: RegExpMatchArray | null;
+  if ((m = raw.match(/^请求失败（HTTP\s*(\d+)）$/))) {
+    return `Request failed (HTTP ${m[1]}).`;
+  }
+  if ((m = raw.match(/^接口返回无效\s*JSON（HTTP\s*(\d+)）$/))) {
+    return `API returned invalid JSON (HTTP ${m[1]}).`;
+  }
   if ((m = raw.match(/^浏览器保存中断（([^）]+)）$/))) {
     return `Browser save interrupted (${m[1]}).`;
   }
