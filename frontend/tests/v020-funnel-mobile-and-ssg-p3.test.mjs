@@ -242,3 +242,19 @@ test("ExtensionGuidePage and platformLandingLoader enforce P3 #1 negative-cache 
   assert.match(loaderSrc, /enBareImportFailed\s*=\s*true/);
   assert.match(loaderSrc, /shouldBypassNegativeCache/);
 });
+
+test("R20-07: extension guide, SEO routes, and llms.txt accurately distinguish download integrity from signed release-manifest provenance", async () => {
+  const [guideSrc, routesSrc, llmsSrc] = await Promise.all([
+    readFile(new URL("../src/components/ExtensionGuidePage.vue", import.meta.url), "utf8"),
+    readFile(new URL("../src/seo/routes.ts", import.meta.url), "utf8"),
+    readFile(new URL("../public/llms.txt", import.meta.url), "utf8"),
+  ]);
+  const combined = `${guideSrc}\n${routesSrc}\n${llmsSrc}`;
+  assert.equal(/\bsigned\s+zip\b/i.test(combined), false, "must NOT claim the ZIP itself is signed");
+  assert.equal(/公钥锁定/.test(combined), false, "must NOT imply manifest key alone authenticates publisher");
+  assert.match(guideSrc, /release-manifest\.json/);
+  assert.match(guideSrc, /SLSA v1/);
+  assert.match(guideSrc, /data-extension-trust-note/);
+  assert.match(routesSrc, /release-manifest\.json/);
+  assert.match(llmsSrc, /release-manifest\.json/);
+});

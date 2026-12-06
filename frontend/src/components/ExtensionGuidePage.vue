@@ -208,7 +208,7 @@ const faqs = computed(() =>
     ? [
         {
           q: "Why does DokiTool use Developer Mode instead of the Chrome Web Store?",
-          a: "Shipping a signed ZIP with a deterministic public-key extension ID lets us release rapid upstream parser fixes without multi-day review delays while keeping every permission and SHA-256 checksum transparent and verifiable.",
+          a: "Distributing an unpacked offline ZIP with a fixed extension ID lets us ship rapid upstream parser fixes without multi-day review delays while keeping browser handshake and local settings stable across upgrades. The ZIP archive itself is not independently signed: checking the SHA-256 on this page verifies download integrity, and independent publisher verification is available via the OpenSSH-signed release-manifest.json (.sig) and SLSA v1 provenance on GitHub Releases.",
         },
         {
           q: "Does the extension read my browser cookies or inject scripts into web pages?",
@@ -226,7 +226,7 @@ const faqs = computed(() =>
     : [
         {
           q: "为什么采用离线包开发者模式安装，而不是先上 Chrome 应用商店？",
-          a: "多平台接口更新频繁，离线 ZIP 配合公钥锁定固定扩展 ID 可在不等待数日审核的情况下及时发布修复，同时公开 SHA-256 校验值与全部 manifest 权限供透明核验。",
+          a: "多平台接口更新频繁，离线解压包配合 manifest 固定扩展 ID 可在不等待数日审核的情况下及时发布修复，并保持网页握手与升级后的本地设置连续。ZIP 本身并非独立签名归档：核对本页 SHA-256 用于确认下载完整性；如需独立核验发行方真实性，可在 GitHub Releases 核验 OpenSSH 签名的 release-manifest.json（.sig）及 SLSA v1 证明所覆盖的同一 SHA-256。",
         },
         {
           q: "开启开发者模式加载扩展安全吗？会读取 Cookie 或注入脚本吗？",
@@ -413,8 +413,8 @@ onUnmounted(() => {
       <p class="eg-lead">
         {{
           isEn
-            ? "Unlock YouTube 4K60 lossless muxing & bilingual subtitles, Bilibili login-free 1080P DASH, adaptive HLS MP4 remuxing (Pinterest / X), and referer-protected direct downloads (TikTok / Weibo) — with zero cookies, zero content scripts, and verifiable SHA-256 integrity."
-            : "解锁 YouTube 4K60 无损合流与双语字幕、B站免登录 1080P DASH、自适应 HLS 无损封装（Pinterest / X）及防盗链零中转直下（TikTok / 微博）——零 Cookie、零网页脚本注入、公开可核验 SHA-256 指纹。"
+            ? "Unlock YouTube 4K60 lossless muxing & bilingual subtitles, Bilibili login-free 1080P DASH, adaptive HLS MP4 remuxing (Pinterest / X), and referer-protected direct downloads (TikTok / Weibo) — with zero cookies, zero content scripts, and published SHA-256 download-integrity checksums."
+            : "解锁 YouTube 4K60 无损合流与双语字幕、B站免登录 1080P DASH、自适应 HLS 无损封装（Pinterest / X）及防盗链零中转直下（TikTok / 微博）——零 Cookie、零网页脚本注入、公开可核对 ZIP SHA-256 完整性校验值与最小权限清单。"
         }}
       </p>
 
@@ -499,7 +499,7 @@ onUnmounted(() => {
       <div class="eg-integrity" data-extension-integrity-box>
         <div class="eg-integrity-row">
           <span class="eg-integrity-label">
-            {{ isEn ? "Pinned Official ID" : "公钥锁定官方 ID" }}
+            {{ isEn ? "Fixed Extension ID" : "固定扩展 ID" }}
           </span>
           <code class="eg-code" data-extension-pinned-id>{{ EXTENSION_RELEASE_ID }}</code>
           <button
@@ -526,7 +526,7 @@ onUnmounted(() => {
 
         <div class="eg-integrity-cmds">
           <span class="eg-integrity-label">
-            {{ isEn ? "Verify locally" : "本机校验命令" }}
+            {{ isEn ? "Verify download integrity" : "本机完整性校验" }}
           </span>
           <div class="eg-cmd-list">
             <button
@@ -551,6 +551,28 @@ onUnmounted(() => {
             </button>
           </div>
         </div>
+
+        <p class="eg-integrity-note" data-extension-trust-note>
+          <template v-if="isEn">
+            Verification boundary: the fixed ID comes from <code>manifest.json</code> <code>"key"</code> to keep web handshake and upgrade history stable (not standalone publisher auth). Matching the SHA-256 shown on this page verifies download integrity; for independent publisher authenticity, cross-check the same SHA-256 against the OpenSSH-signed <code>release-manifest.json</code> (<code>.sig</code>) or SLSA v1 provenance on
+            <a
+              href="https://github.com/Daiobs/DokiTool-Go/releases"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="eg-inline-link"
+            >GitHub Releases</a>.
+          </template>
+          <template v-else>
+            校验边界说明：固定扩展 ID 由 <code>manifest.json</code> 中的 <code>"key"</code> 字段派生，用于保持网页握手与覆盖升级时的本地设置连续，本身不单独构成发行方身份证明。核对本页展示的 ZIP SHA-256 可校验下载完整性；如需独立验证发行方真实性，请前往
+            <a
+              href="https://github.com/Daiobs/DokiTool-Go/releases"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="eg-inline-link"
+            >GitHub Releases</a>
+            比对 OpenSSH 签名的 <code>release-manifest.json</code>（<code>.sig</code>）或 SLSA v1 证明中的同一 SHA-256。
+          </template>
+        </p>
       </div>
     </header>
 
@@ -1304,6 +1326,24 @@ onUnmounted(() => {
   font-size: 0.8125rem;
   line-height: 1.6;
   color: var(--eg-fg-2);
+}
+.eg-integrity-note {
+  margin: 0.25rem 0 0;
+  padding-top: 0.55rem;
+  border-top: 1px dashed var(--eg-border);
+  font-size: 0.75rem;
+  line-height: 1.6;
+  color: var(--eg-fg-2);
+}
+.eg-integrity-note code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.72rem;
+}
+.eg-inline-link {
+  color: var(--eg-accent);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 @media (max-width: 767px) {
   .eg-hero,

@@ -286,3 +286,132 @@ test('#91 PR1 item 4 & 6b: Blob and segment object URLs revoke at 45s (not 4s), 
   t.mock.timers.tick(1);
   assert.equal(revoked.length, 1, 'segment merge revokes at 45s');
 });
+
+test('R20-05: mobile Blob cumulative memory budget (180 MiB) prevents consecutive near-threshold OOM without prematurely revoking iOS Safari 45s save URLs', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const prevWinDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const listeners = new Map();
+  const fakeWindow = {
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    dispatchEvent(type) {
+      for (const fn of listeners.get(type) ?? []) fn();
+    },
+  };
+  Object.defineProperty(globalThis, 'window', { value: fakeWindow, configurable: true, writable: true });
+  Object.defineProperty(globalThis, 'navigator', {
+    value: {
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
+      maxTouchPoints: 5,
+    },
+    configurable: true,
+    writable: true,
+  });
+
+  // Flush any prior desktop test retained entries via simulated pagehide after first mobile bind.
+  const oneMiB = new Uint8Array(1024 * 1024);
+  const streamOfMiB = (mib, includeLength = true) => {
+    let sent = 0;
+    const headers = { 'content-type': 'video/mp4' };
+    if (includeLength) headers['content-length'] = String(mib * oneMiB.length);
+    return new Response(new ReadableStream({
+      pull(controller) { sent++ < mib ? controller.enqueue(oneMiB) : controller.close(); },
+    }), { headers });
+  };
+
+  try {
+    // Flush any previous desktop test entries created under real timers before enabling mock timers.
+    blob.revokeAllRetainedBlobs();
+    revoked.length = 0;
+    clicks.length = 0;
+    assert.equal(blob.getRetainedBlobBytes(), 0, 'retained mobile budget starts clean at 0');
+
+    // 1. Single file > 150 MiB is rejected pre-transfer on mobile.
+    globalThis.fetch = async () => new Response(new ReadableStream({ pull(c) { c.close(); } }), {
+      headers: { 'content-type': 'video/mp4', 'content-length': String(151 * 1024 * 1024) },
+    });
+    await assert.rejects(
+      blob.downloadBlob(request({ id: 'mob-oversize' }), signal(), () => {}),
+      (err) => err instanceof RangeError && /150 MB/.test(err.message),
+    );
+    assert.equal(clicks.length, 0);
+
+    // 2. First 120 MiB download succeeds on mobile and retains its Blob URL for iOS Safari's 45s save window.
+    globalThis.fetch = async () => streamOfMiB(120, true);
+    const first = await blob.downloadBlob(request({ id: 'mob-120-a' }), signal(), () => {});
+    assert.equal(first.status, 'completed');
+    assert.equal(clicks.length, 1);
+    assert.equal(blob.getRetainedBlobBytes(), 120 * 1024 * 1024);
+    assert.equal(revoked.length, 0, 'first 120 MiB Blob URL MUST stay valid for iOS Safari save confirmation');
+
+    // 3. Immediate second 120 MiB download (120 + 120 = 240 > 180 MiB budget) MUST be rejected pre-fetch
+    //    WITHOUT prematurely revoking the first file's Blob URL!
+    let secondBodyRead = false;
+    let secondBodyCancelled = false;
+    globalThis.fetch = async () => new Response(new ReadableStream({
+      pull() { secondBodyRead = true; },
+      cancel() { secondBodyCancelled = true; },
+    }, { highWaterMark: 0 }), { headers: { 'content-type': 'video/mp4', 'content-length': String(120 * 1024 * 1024) } });
+    await assert.rejects(
+      blob.downloadBlob(request({ id: 'mob-120-b' }), signal(), () => {}),
+      (err) => err instanceof RangeError && /180 MB/.test(err.message),
+    );
+    assert.equal(secondBodyRead, false, 'cumulative budget check must reject before reading second body');
+    assert.equal(secondBodyCancelled, true, 'rejected second response body must be cancelled cleanly');
+    assert.equal(revoked.length, 0, 'rejecting second file must NEVER prematurely revoke first Blob URL');
+
+    // 4. Unknown-length stream (no Content-Length) exceeding remaining 60 MiB headroom aborts mid-stream.
+    globalThis.fetch = async () => streamOfMiB(70, false);
+    await assert.rejects(
+      blob.downloadBlob(request({ id: 'mob-chunked-70' }), signal(), () => {}),
+      (err) => err instanceof RangeError && /180 MB/.test(err.message),
+    );
+    assert.equal(blob.getRetainedBlobBytes(), 120 * 1024 * 1024, 'aborted stream must not leak into retained budget');
+
+    // 5. Cancelled transfer retains zero bytes, and a smaller 40 MiB download (120 + 40 = 160 <= 180 MiB) succeeds!
+    globalThis.fetch = async () => streamOfMiB(40, true);
+    const small = await blob.downloadBlob(request({ id: 'mob-40-ok' }), signal(), () => {});
+    assert.equal(small.status, 'completed');
+    assert.equal(blob.getRetainedBlobBytes(), 160 * 1024 * 1024);
+
+    // 6. Backgrounding tab (visibilitychange) does NOT revoke; full 45s timer expiry frees budget cleanly.
+    fakeWindow.dispatchEvent('visibilitychange');
+    assert.equal(revoked.length, 0, 'visibilitychange must NOT prematurely break iOS Safari save sheet');
+    t.mock.timers.tick(45_000);
+    assert.equal(revoked.length, 2, 'both retained Blob URLs revoke cleanly at 45s');
+    assert.equal(blob.getRetainedBlobBytes(), 0);
+
+    // 7. After 45s expiry, another 120 MiB download succeeds; pagehide immediately frees retained Blob URLs.
+    globalThis.fetch = async () => streamOfMiB(120, true);
+    const afterWait = await blob.downloadBlob(request({ id: 'mob-120-after' }), signal(), () => {});
+    assert.equal(afterWait.status, 'completed');
+    assert.equal(blob.getRetainedBlobBytes(), 120 * 1024 * 1024);
+    fakeWindow.dispatchEvent('pagehide');
+    assert.equal(blob.getRetainedBlobBytes(), 0, 'pagehide must immediately revoke retained Blob URLs');
+    assert.equal(revoked.length, 3);
+
+    // 8. If openSource handoff throws, objectUrl is revoked immediately (never leaked for 45s).
+    const origCreateElement = globalThis.document.createElement;
+    globalThis.document.createElement = () => ({
+      setAttribute() {},
+      click() { throw new Error('handoff blocked'); },
+      remove() {},
+    });
+    try {
+      globalThis.fetch = async () => media([1, 2, 3, 4]);
+      await assert.rejects(blob.downloadBlob(request({ id: 'mob-handoff-err' }), signal(), () => {}), /handoff blocked/);
+      assert.equal(revoked.length, 4, 'failed openSource handoff must revoke objectUrl immediately');
+      assert.equal(blob.getRetainedBlobBytes(), 0);
+    } finally {
+      globalThis.document.createElement = origCreateElement;
+    }
+  } finally {
+    if (prevNavDesc) Object.defineProperty(globalThis, 'navigator', prevNavDesc);
+    else delete globalThis.navigator;
+    if (prevWinDesc) Object.defineProperty(globalThis, 'window', prevWinDesc);
+    else delete globalThis.window;
+  }
+});

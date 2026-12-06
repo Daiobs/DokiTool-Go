@@ -446,7 +446,14 @@ onUnmounted(() => {
                 {{ copy.ctaHint }}
               </p>
               <div class="mt-2.5 flex flex-wrap items-center justify-center gap-2 text-[11px] text-slate-600 dark:text-slate-400">
-                <span class="font-mono">ID: {{ EXTENSION_RELEASE_ID.slice(0, 12) }}…</span>
+                <span
+                  class="font-mono"
+                  :title="
+                    locale === 'en'
+                      ? 'Fixed extension ID from manifest key for stable web handshake and upgrades'
+                      : '由 manifest key 派生的固定扩展 ID，用于稳定网页握手与覆盖升级'
+                  "
+                >ID: {{ EXTENSION_RELEASE_ID.slice(0, 12) }}…</span>
                 <button
                   v-if="shortSha256"
                   type="button"
