@@ -40,7 +40,7 @@ function valueToneTextClass(tone: "ok" | "warn" | "danger" | "muted"): string {
       <div class="mon-card__title-group">
         <h2 class="mon-card__title">TikTok 出口与风控遥测（只读）</h2>
         <span class="mon-card__subtitle">
-          被动展示服务端 TikTok 传输模式、Hydration 抓取与 302 直链探测累计计数（不含任何代理地址或凭据）
+          被动展示服务端 TikTok 传输模式、Hydration 抓取、302 直链探测与 Route C+（/api/tiktok/finalize）协作收口累计计数（不含任何代理地址或凭据）
         </span>
       </div>
       <div class="mon-yth-badges">
@@ -188,7 +188,9 @@ function valueToneTextClass(tone: "ok" | "warn" | "danger" | "muted"): string {
 
       <div v-if="vm.hasFinalizeTelemetry" class="mon-yth-panel" data-testid="tiktok-finalize-panel">
         <div class="mon-yth-panel__head">
-          <h3 class="mon-yth-panel__title">Route C+ 扩展协作收口（/api/tiktok/finalize）</h3>
+          <h3 class="mon-yth-panel__title" title="Route C+ 扩展协作收口（/api/tiktok/finalize）">
+            Route C+ 扩展协作收口
+          </h3>
           <span class="sp-badge" :class="headerBadgeToneClass(vm.finalizeRateTone)">成功率 {{ vm.finalizeSuccessRateText }}</span>
         </div>
         <div class="mon-yth-metrics-grid mon-yth-metrics-grid--2">

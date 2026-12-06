@@ -351,7 +351,7 @@ const statusFlagRows = computed<HelperStatusRow[]>(() => {
             成功率 {{ refreshSuccessRateLabel }}
           </span>
         </div>
-        <div class="mon-yth-metrics-grid">
+        <div class="mon-yth-metrics-grid mon-yth-metrics-grid--5-bento">
           <div class="mon-yth-stat" data-yt-helper-field="refresh_attempts">
             <span class="mon-yth-stat__label">刷新尝试</span>
             <span class="mon-yth-stat__value">{{ refreshAttempts }}</span>
@@ -481,7 +481,7 @@ const statusFlagRows = computed<HelperStatusRow[]>(() => {
             成功率 {{ finalizeSuccessRateLabel }}
           </span>
         </div>
-        <div class="mon-yth-metrics-grid">
+        <div class="mon-yth-metrics-grid mon-yth-metrics-grid--5-bento">
           <div class="mon-yth-stat" data-yt-helper-field="finalize_requests">
             <span class="mon-yth-stat__label">Finalize 请求</span>
             <span class="mon-yth-stat__value">{{ finalizeRequests }}</span>

@@ -637,7 +637,8 @@ export function buildMonitorDailyChartView(stats: StatsSnapshot | null, days: 7 
 }
 
 export function buildMonitorHourlyChartView(stats: StatsSnapshot | null, hoveredIndex: number | null): MonitorHourlyChartView {
-  const chart = buildHourlyChartPoints(stats?.hourly ?? []);
+  // Match 1.25fr : 1fr column aspect ratio with daily chart (640 / 1.25 = 512) so both SVGs share identical rendered height
+  const chart = buildHourlyChartPoints(stats?.hourly ?? [], { width: 512, height: 240 });
   return { chart, activePoint: pickActivePoint(chart.points, hoveredIndex) };
 }
 
@@ -1257,6 +1258,10 @@ export interface ShanghaiTelemetryViewModel {
   hits: number;
   fallbacks: number;
   canceled: number;
+  totalDispatched: number;
+  hitRateText: string;
+  hitRatioPct: number | null;
+  fallbackRateText: string;
   fallbackReasons: ShanghaiFallbackReasonRow[];
   stageLatencies: ShanghaiStageLatencyRow[];
   dnsCacheHits: number;
@@ -1362,12 +1367,27 @@ export function buildShanghaiTelemetryViewModel(
     versionDriftKind,
   } = buildShanghaiWorkerVersionRows(shanghai, primaryVersion);
 
+  const hits = safeNonNegInt(bucket?.hits);
+  const fallbacks = safeNonNegInt(bucket?.fallbacks);
+  const canceled = safeNonNegInt(bucket?.canceled);
+  const totalDispatched = hits + fallbacks;
+  const hitRateText = formatPercent(hits, totalDispatched, 1);
+  const hitRatioPct =
+    totalDispatched > 0
+      ? Math.max(0, Math.min(100, Math.round((hits / totalDispatched) * 100)))
+      : null;
+  const fallbackRateText = formatPercent(fallbacks, totalDispatched, 1);
+
   return {
     scope,
     hasDetailedTelemetry,
-    hits: safeNonNegInt(bucket?.hits),
-    fallbacks: safeNonNegInt(bucket?.fallbacks),
-    canceled: safeNonNegInt(bucket?.canceled),
+    hits,
+    fallbacks,
+    canceled,
+    totalDispatched,
+    hitRateText,
+    hitRatioPct,
+    fallbackRateText,
     fallbackReasons,
     stageLatencies,
     dnsCacheHits,

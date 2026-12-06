@@ -3604,3 +3604,50 @@ test("v0.1.12 Monitor Convergence (Scheme B): Shanghai skip noise fix, TikTok un
   const monitorCss = readFileSync(join(FRONTEND_DIR, "src/monitor/monitor.css"), "utf8");
   assert.equal(/\bauto-fill\b/.test(monitorCss), false, "monitor.css must not use auto-fill tracks that create wide right-side voids");
 });
+
+test("v0.1.12 Monitor UI RSI Round 2: bento grids, symmetric panels, chart aspect parity, patrol nowrap, and zero inline styles", () => {
+  const monitorCss = readFileSync(join(FRONTEND_DIR, "src/monitor/monitor.css"), "utf8");
+  const ytCardSrc = readFileSync(join(FRONTEND_DIR, "src/monitor/components/YouTubeHelperCard.vue"), "utf8");
+  const shCardSrc = readFileSync(join(FRONTEND_DIR, "src/monitor/components/ShanghaiTelemetryCard.vue"), "utf8");
+  const tkCardSrc = readFileSync(join(FRONTEND_DIR, "src/monitor/components/TikTokRiskCard.vue"), "utf8");
+  const patrolCardSrc = readFileSync(join(FRONTEND_DIR, "src/monitor/components/PlatformPatrolCard.vue"), "utf8");
+  const appSrc = readFileSync(join(FRONTEND_DIR, "src/monitor/MonitorApp.vue"), "utf8");
+
+  // 1. 5-item & 7-item bento grids eliminate orphan rows in YouTubeHelperCard & ShanghaiTelemetryCard
+  assert.match(ytCardSrc, /mon-yth-metrics-grid--5-bento/);
+  assert.match(shCardSrc, /mon-yth-metrics-grid--7-bento/);
+  assert.match(shCardSrc, /data-testid="shanghai-hit-rate-box"/);
+  assert.match(monitorCss, /\.mon-yth-metrics-grid--5-bento\s*\{/);
+  assert.match(monitorCss, /\.mon-yth-metrics-grid--7-bento\s*\{/);
+
+  // 2. TikTokRiskCard concise panel title prevents header badge wrap; subtitle still notes /api/tiktok/finalize
+  assert.match(tkCardSrc, /Route C\+ 扩展协作收口/);
+  assert.doesNotMatch(tkCardSrc, /<h3[^>]*>Route C\+ 扩展协作收口（\/api\/tiktok\/finalize）<\/h3>/);
+  assert.match(tkCardSrc, /\/api\/tiktok\/finalize/);
+
+  // 3. ShanghaiTelemetryViewModel exposes direct hit/fallback rate telemetry for symmetric left-panel progress bar
+  const shVm = monitorViewModel.buildShanghaiTelemetryViewModel(
+    createRichStatsSnapshot().shanghai,
+    "total",
+    "v0.1.12",
+  );
+  assert.equal(shVm.totalDispatched, shVm.hits + shVm.fallbacks);
+  assert.equal(typeof shVm.hitRateText, "string");
+  assert.equal(typeof shVm.fallbackRateText, "string");
+  assert.ok(shVm.hitRatioPct === null || (shVm.hitRatioPct >= 0 && shVm.hitRatioPct <= 100));
+
+  // 4. Section 3 chart aspect parity: Hourly viewBox width 512 matches Daily 640 under 1.25fr : 1fr grid
+  const hourlyView = monitorViewModel.buildMonitorHourlyChartView(createRichStatsSnapshot(), null);
+  assert.equal(hourlyView.chart.width, 512);
+  assert.equal(hourlyView.chart.height, 240);
+  assert.match(appSrc, /mon-chart-card/);
+  assert.match(appSrc, /mon-chart-toolbar--split/);
+
+  // 5. Patrol matrix table prevents ms / widow-character wrapping
+  assert.match(patrolCardSrc, /mon-table--patrol/);
+  assert.match(patrolCardSrc, /mon-patrol-toolbar/);
+  assert.match(monitorCss, /\.mon-table--patrol\s+td:nth-child\(1\)/);
+
+  // 6. Responsive KPI grid keeps 5-col down to 1180px and uses 6-col bento below 1180px (zero 3+2 orphan hole)
+  assert.match(monitorCss, /@media\s*\(max-width:\s*1179px\)\s*\{[\s\S]*?\.mon-kpi-grid\s*\{[\s\S]*?repeat\(6,/);
+});

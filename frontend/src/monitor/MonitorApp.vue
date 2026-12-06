@@ -1016,7 +1016,7 @@ onUnmounted(() => {
               </span>
             </div>
             <div
-              class="mon-shanghai-breakdown"
+              class="mon-kpi__substrip mon-shanghai-breakdown"
               data-testid="kpi-shanghai-platforms"
             >
               <span class="mon-shanghai-chip">
@@ -1460,7 +1460,7 @@ onUnmounted(() => {
           data-testid="section-charts"
         >
           <!-- Daily Stacked Bar + Success Rate Line Chart -->
-          <article class="mon-card" data-testid="chart-daily-trend">
+          <article class="mon-card mon-chart-card" data-testid="chart-daily-trend">
             <div class="mon-card__header">
               <div class="mon-card__title-group">
                 <h2 class="mon-card__title">日度解析趋势与有效成功率</h2>
@@ -1468,45 +1468,46 @@ onUnmounted(() => {
                   按 Asia/Shanghai 自然日统计全量成功/失败堆叠量与有效成功率（SLA 口径）走势
                 </span>
               </div>
-              <div class="mon-chart-toolbar">
-                <div class="mon-legend">
-                  <span class="mon-legend__item">
-                    <span class="mon-legend__swatch mon-legend__swatch--ok" />
-                    成功
-                  </span>
-                  <span class="mon-legend__item">
-                    <span class="mon-legend__swatch mon-legend__swatch--failed" />
-                    失败
-                  </span>
-                  <span class="mon-legend__item">
-                    <span class="mon-legend__swatch mon-legend__swatch--rate" />
-                    有效成功率 (SLA)
-                  </span>
-                </div>
-                <div class="mon-seg" role="tablist" aria-label="日趋势时间窗口">
-                  <button
-                    type="button"
-                    role="tab"
-                    :aria-selected="dailyChartDays === 7"
-                    class="mon-seg__btn"
-                    :class="{ 'mon-seg__btn--active': dailyChartDays === 7 }"
-                    data-testid="daily-range-7d"
-                    @click="handleDailyRangeChange(7)"
-                  >
-                    近 7 天
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    :aria-selected="dailyChartDays === 30"
-                    class="mon-seg__btn"
-                    :class="{ 'mon-seg__btn--active': dailyChartDays === 30 }"
-                    data-testid="daily-range-30d"
-                    @click="handleDailyRangeChange(30)"
-                  >
-                    近 30 天
-                  </button>
-                </div>
+            </div>
+
+            <div class="mon-chart-toolbar mon-chart-toolbar--split">
+              <div class="mon-legend">
+                <span class="mon-legend__item">
+                  <span class="mon-legend__swatch mon-legend__swatch--ok" />
+                  成功
+                </span>
+                <span class="mon-legend__item">
+                  <span class="mon-legend__swatch mon-legend__swatch--failed" />
+                  失败
+                </span>
+                <span class="mon-legend__item">
+                  <span class="mon-legend__swatch mon-legend__swatch--rate" />
+                  有效成功率 (SLA)
+                </span>
+              </div>
+              <div class="mon-seg" role="tablist" aria-label="日趋势时间窗口">
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="dailyChartDays === 7"
+                  class="mon-seg__btn"
+                  :class="{ 'mon-seg__btn--active': dailyChartDays === 7 }"
+                  data-testid="daily-range-7d"
+                  @click="handleDailyRangeChange(7)"
+                >
+                  近 7 天
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="dailyChartDays === 30"
+                  class="mon-seg__btn"
+                  :class="{ 'mon-seg__btn--active': dailyChartDays === 30 }"
+                  data-testid="daily-range-30d"
+                  @click="handleDailyRangeChange(30)"
+                >
+                  近 30 天
+                </button>
               </div>
             </div>
 
@@ -1677,7 +1678,7 @@ onUnmounted(() => {
           </article>
 
           <!-- Hourly 24h Bar Chart -->
-          <article class="mon-card" data-testid="chart-hourly-trend">
+          <article class="mon-card mon-chart-card" data-testid="chart-hourly-trend">
             <div class="mon-card__header">
               <div class="mon-card__title-group">
                 <h2 class="mon-card__title">近 24 小时请求波动</h2>
@@ -1685,6 +1686,9 @@ onUnmounted(() => {
                   按小时粒度追踪近期流量尖峰与错误爆发时段（+08:00）
                 </span>
               </div>
+            </div>
+
+            <div class="mon-chart-toolbar mon-chart-toolbar--split">
               <div class="mon-legend">
                 <span class="mon-legend__item">
                   <span class="mon-legend__swatch mon-legend__swatch--ok" />
@@ -1695,6 +1699,7 @@ onUnmounted(() => {
                   失败
                 </span>
               </div>
+              <span class="sp-badge sp-badge--muted mon-mono">24h · +08:00</span>
             </div>
 
             <div class="mon-svg-wrap">
