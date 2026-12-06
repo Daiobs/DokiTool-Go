@@ -78,7 +78,10 @@
    - 如 `patrol_scripts=true`，同步只读 `/opt/dokitool/prod-smoke/{patrol.py,smoke.py,samples.json}`（`0644 root:root`）；
    - 通过临时软链 `ln -sfn <new_dist> <frontend_symlink>.tmp && mv -T <frontend_symlink>.tmp <frontend_symlink>` 原子切换静态根目录（不清空站点存储、不注销下载 Service Worker）。
    - **多密钥鉴权与运行时热配置 `SIGHUP` 热重载（可选）**：若启用 `DOKITOOL_API_KEYS_FILE`（`ops/examples/api-keys.example.json`，宿主机 `0600`，通过 `printf '%s' "$TOKEN" | ./dokitool hash-token` 离线生成摘要）或 `DOKITOOL_RUNTIME_CONFIG_FILE`（`ops/examples/runtime.example.json`，完整规范见 [CONFIGURATION.md](CONFIGURATION.md)），执行 `systemctl reload dokitool-go` 即可原地无损热重载；校验失败的配置文件自动保留原内存策略。
-5. **一键回滚**：若切换后任一冒烟门禁失败，立即执行 [`ops/release/rollback.sh`](../ops/release/rollback.sh)（支持 `ops/release/rollback.sh --release <prev_tag>` 或 `<prev_sha>`）或按 [RELEASE-RECEIPT.md](RELEASE-RECEIPT.md) §1.5 还原 drop-in 与静态软链。
+5. **一键回滚与离线回滚信任模型**：若切换后任一冒烟门禁失败，立即执行 [`ops/release/rollback.sh`](../ops/release/rollback.sh)（支持 `ops/release/rollback.sh --release <prev_tag>` 或 `<prev_sha>`，可选 `--require-signature`）或按 [RELEASE-RECEIPT.md](RELEASE-RECEIPT.md) §1.5 还原 drop-in 与静态软链：
+   - 回滚全程保持 **100% 离线可用**（不依赖 GitHub API），默认以宿主机 root 不可变目录内的 `release-manifest.json`、二进制 `version`/SHA-256 与 `frontend_dist_files` 逐文件哈希作为核心校验；
+   - 若目标已安装目录存在 `release-manifest.json.sig` 且 `/etc/dokitool/allowed_signers` 已录入有效公钥，`rollback.sh` 会自动执行离线 `ssh-keygen -Y verify` 复验（阻断被篡改的 `.sig` 或已被吊销/移除的泄露密钥所签版本）；
+   - 对于迁移前的历史未签名/SLSA 旧版（如 `v0.1.9`，磁盘上无 `.sig`），默认允许紧急回滚并打印显式提示（仅在显式传入 `--require-signature` 时拒绝）；常规密钥轮换期间请在 `allowed_signers` 中同时保留旧公钥直至旧版本随 `KEEP_RELEASES=5` 滚动淘汰，仅在密钥泄露吊销时立即删除旧公钥。
 
 ### 5. 冒烟门禁、Monitor 巡检闭环与私有运维回执归档
 

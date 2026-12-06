@@ -996,6 +996,134 @@ exec /bin/ln "$@"
                 self.assertNotEqual(rej.returncode, 0)
                 self.assertIn("disallowed key 'GH_TOKEN'", rej.stderr)
 
+    @unittest.skipUnless(shutil.which("ssh-keygen") is not None, "ssh-keygen binary required")
+    def test_rollback_offline_signature_verification_legacy_rotation_and_revocation(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            sb = self._setup_sandbox(tmp, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+            artifacts_dir = tmp / "artifacts"
+            manifest_path = artifacts_dir / "release-manifest.json"
+
+            # Generate Key 1 (signs v0.1.0 -> NEW_SHA) and Key 2 (future rotation key)
+            key1 = tmp / "key1_ed25519"
+            key2 = tmp / "key2_ed25519"
+            for kp in (key1, key2):
+                subprocess.run(
+                    ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(kp)],
+                    check=True,
+                    capture_output=True,
+                )
+            pub1 = " ".join((tmp / "key1_ed25519.pub").read_text(encoding="utf-8").strip().split()[:2])
+            pub2 = " ".join((tmp / "key2_ed25519.pub").read_text(encoding="utf-8").strip().split()[:2])
+
+            allowed_signers = tmp / "allowed_signers"
+            allowed_signers.write_text(
+                f'release@dokitool.com namespaces="dokitool-release" {pub1}\n'
+                f'release@dokitool.com namespaces="dokitool-release" {pub2}\n',
+                encoding="utf-8",
+            )
+            allowed_signers.chmod(0o644)
+
+            subprocess.run(
+                ["ssh-keygen", "-Y", "sign", "-f", str(key1), "-n", "dokitool-release", str(manifest_path)],
+                stdin=subprocess.DEVNULL,
+                check=True,
+                capture_output=True,
+            )
+
+            conf_path = Path(sb["env"]["DOKITOOL_RELEASE_CONF"])  # type: ignore[index]
+            conf_path.write_text(
+                conf_path.read_text(encoding="utf-8")
+                + "VERIFY_MODE=auto\n"
+                + f"ALLOWED_SIGNERS_FILE={allowed_signers}\n"
+                + "SIGNER_IDENTITY=release@dokitool.com\n"
+                + "SIGNING_NAMESPACE=dokitool-release\n",
+                encoding="utf-8",
+            )
+            conf_path.chmod(0o644)
+
+            # Deploy signed v0.1.0 (NEW_SHA) over legacy unsigned OLD_SHA (v0.1.9-like, no .sig on disk)
+            dep = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(dep.returncode, 0, msg=f"stdout:\n{dep.stdout}\nstderr:\n{dep.stderr}")
+
+            # 1. With --require-signature, rolling back to unsigned legacy OLD_SHA fails closed
+            rb_strict_legacy = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), "--release", "build-1111111", "--require-signature"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(rb_strict_legacy.returncode, 0)
+            self.assertIn("--require-signature", rb_strict_legacy.stderr)
+
+            # 2. Default rollback to unsigned legacy OLD_SHA SUCCEEDS (emergency rollback never blocked)
+            rb_legacy = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), "--release", "build-1111111"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rb_legacy.returncode, 0, msg=f"stdout:\n{rb_legacy.stdout}\nstderr:\n{rb_legacy.stderr}")
+            self.assertIn("legacy unsigned/SLSA-era release", rb_legacy.stdout)
+
+            # 3. Tampered .sig on installed signed NEW_SHA fails closed before switching back
+            installed_sig = sb["releases_root"] / NEW_SHA / "release-manifest.json.sig"  # type: ignore[operator]
+            orig_sig = installed_sig.read_text(encoding="utf-8")
+            installed_sig.write_text(orig_sig.replace("A", "B", 1), encoding="utf-8")
+            rb_tampered = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(rb_tampered.returncode, 0, "rollback must reject tampered .sig on disk")
+            installed_sig.write_text(orig_sig, encoding="utf-8")
+
+            # 4. Revoking Key 1 from allowed_signers (keeping only Key 2) blocks rollback to Key-1-signed release
+            allowed_signers.write_text(
+                f'release@dokitool.com namespaces="dokitool-release" {pub2}\n',
+                encoding="utf-8",
+            )
+            allowed_signers.chmod(0o644)
+            rb_revoked = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(rb_revoked.returncode, 0, "rollback must reject release signed by revoked key")
+
+            # 5. Restoring Key 1 alongside Key 2 (graceful rotation window) allows offline-verified rollback (even with --require-signature)
+            allowed_signers.write_text(
+                f'release@dokitool.com namespaces="dokitool-release" {pub1}\n'
+                f'release@dokitool.com namespaces="dokitool-release" {pub2}\n',
+                encoding="utf-8",
+            )
+            allowed_signers.chmod(0o644)
+            rb_rotated_ok = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), "--release", "v0.1.0", "--require-signature"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                rb_rotated_ok.returncode,
+                0,
+                msg=f"stdout:\n{rb_rotated_ok.stdout}\nstderr:\n{rb_rotated_ok.stderr}",
+            )
+            self.assertIn("Verifying installed release-manifest.json.sig offline", rb_rotated_ok.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

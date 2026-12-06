@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Verified Production Release Rollback Script (Offline-Capable)
 # Usage:
-#   ops/release/rollback.sh <40-char-commit-sha>
-#   ops/release/rollback.sh --release <tag>
+#   ops/release/rollback.sh <40-char-commit-sha> [--require-signature]
+#   ops/release/rollback.sh --release <tag> [--require-signature]
 #
 # Security & Operational Invariants:
 # - Accepts ONLY an exact 40-character hex commit SHA or an explicit release tag already installed on disk.
@@ -11,9 +11,15 @@
 # - Acquires an exclusive flock shared with ops/release/deploy.sh to prevent concurrent release operations.
 # - Fail-closed drop-in precedence guard: refuses to switch if any higher-precedence *.conf defines ExecStart=.
 # - Preserves active runtime flags (via explicit EXEC_ARGS match or EXEC_ARGS=inherit) and SIGHUP ExecReload.
-# - Verifies the installed binary SHA-256 and manifest frontend_dist_files integrity against
-#   release-manifest.json (or strict [Service] ExecStart= drop-in match + binary version for
-#   pre-manifest releases) before switching, while staying 100% offline-capable.
+# - Offline rollback trust model:
+#   * Verifies installed binary SHA-256 and manifest frontend_dist_files integrity against root-owned
+#     release-manifest.json (or strict [Service] ExecStart= drop-in match + binary version for
+#     pre-manifest releases) before switching, while staying 100% offline-capable.
+#   * When release-manifest.json.sig is present alongside enrolled ssh-ed25519 keys in ALLOWED_SIGNERS_FILE,
+#     re-verifies the OpenSSH Ed25519 signature offline (`ssh-keygen -Y verify`) before switching, blocking
+#     corrupted signatures and releases signed by revoked/compromised keys.
+#   * Legacy unsigned/SLSA-era releases (no .sig on disk, e.g. v0.1.9) remain rollbackable by default via
+#     root-owned manifest + SHA-256 trust unless --require-signature is explicitly passed.
 # - Merges current hashed frontend assets (/assets/*) into the target release so open tabs never 404.
 # - Runs full post-switch smoke checks (ExecStart binary+args, binary version/SHA-256, systemd active state,
 #   local listener, public /api/platforms, homepage + referenced assets/*, and preserved hashed chunk)
@@ -23,7 +29,7 @@ set -euo pipefail
 umask 022
 
 usage() {
-  echo "Usage: $0 <40-char-commit-sha> | --release <tag>" >&2
+  echo "Usage: $0 <40-char-commit-sha> [--require-signature] | --release <tag> [--require-signature]" >&2
   exit 2
 }
 
@@ -38,6 +44,7 @@ is_valid_release_tag() {
 
 CLI_RELEASE_TAG=""
 TARGET_SHA=""
+REQUIRE_SIGNATURE=0
 POSITIONAL=()
 
 while [ "$#" -gt 0 ]; do
@@ -49,6 +56,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --release=*)
       CLI_RELEASE_TAG="${1#--release=}"
+      shift
+      ;;
+    --require-signature)
+      REQUIRE_SIGNATURE=1
       shift
       ;;
     -h|--help)
@@ -102,6 +113,7 @@ if ! [[ "$SMOKE_POLL_SLEEP" =~ ^(0\.[0-9]*[1-9][0-9]*|[1-4](\.[0-9]+)?|5(\.0+)?)
   SMOKE_POLL_SLEEP="0.2"
 fi
 
+SSH_KEYGEN_BIN="${DOKITOOL_SSH_KEYGEN_BIN:-ssh-keygen}"
 SYSTEMCTL_BIN="${DOKITOOL_SYSTEMCTL_BIN:-systemctl}"
 CURL_BIN="${DOKITOOL_CURL_BIN:-curl}"
 PYTHON_BIN="${DOKITOOL_PYTHON_BIN:-python3}"
@@ -271,6 +283,9 @@ CONF_DROPIN_FILENAME=""
 CONF_BINARY_NAME=""
 CONF_EXPECTED_PLATFORMS=""
 CONF_MIN_PLATFORMS=""
+CONF_ALLOWED_SIGNERS_FILE=""
+CONF_SIGNER_IDENTITY=""
+CONF_SIGNING_NAMESPACE=""
 while IFS= read -r line || [ -n "$line" ]; do
   line="${line#"${line%%[![:space:]]*}"}"
   case "$line" in
@@ -291,8 +306,23 @@ while IFS= read -r line || [ -n "$line" ]; do
     BINARY_NAME) CONF_BINARY_NAME="$val" ;;
     EXPECTED_PLATFORMS) CONF_EXPECTED_PLATFORMS="$val" ;;
     MIN_PLATFORMS) CONF_MIN_PLATFORMS="$val" ;;
+    ALLOWED_SIGNERS_FILE) CONF_ALLOWED_SIGNERS_FILE="$val" ;;
+    SIGNER_IDENTITY) CONF_SIGNER_IDENTITY="$val" ;;
+    SIGNING_NAMESPACE) CONF_SIGNING_NAMESPACE="$val" ;;
   esac
 done < "$RELEASE_CONF"
+
+ALLOWED_SIGNERS_FILE="${DOKITOOL_ALLOWED_SIGNERS_FILE:-${CONF_ALLOWED_SIGNERS_FILE:-/etc/dokitool/allowed_signers}}"
+SIGNER_IDENTITY="${DOKITOOL_SIGNER_IDENTITY:-${CONF_SIGNER_IDENTITY:-release@dokitool.com}}"
+SIGNING_NAMESPACE="${DOKITOOL_SIGNING_NAMESPACE:-${CONF_SIGNING_NAMESPACE:-dokitool-release}}"
+if [[ ! "$SIGNER_IDENTITY" =~ ^[A-Za-z0-9._@+-]{1,128}$ ]]; then
+  echo "Error: invalid SIGNER_IDENTITY '${SIGNER_IDENTITY}'" >&2
+  exit 2
+fi
+if [[ ! "$SIGNING_NAMESPACE" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+  echo "Error: invalid SIGNING_NAMESPACE '${SIGNING_NAMESPACE}'" >&2
+  exit 2
+fi
 
 DROPIN_FILENAME="${DOKITOOL_DROPIN_FILENAME:-${CONF_DROPIN_FILENAME:-90-release-exec.conf}}"
 if [[ ! "$DROPIN_FILENAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.conf$ ]]; then
@@ -498,11 +528,137 @@ fi
 
 ACTUAL_DOKITOOL_SHA256="$(sha256_file "$BACKEND_BIN_PATH")"
 MANIFEST_FILE="${RELEASE_TARGET_DIR}/release-manifest.json"
+SIG_FILE="${RELEASE_TARGET_DIR}/release-manifest.json.sig"
 if [ -L "$MANIFEST_FILE" ]; then
   echo "Error: release manifest ${MANIFEST_FILE} must not be a symlink" >&2
   exit 1
 fi
+if [ -L "$SIG_FILE" ]; then
+  echo "Error: release signature ${SIG_FILE} must not be a symlink" >&2
+  exit 1
+fi
 if [ -f "$MANIFEST_FILE" ]; then
+  SIG_VERIFY_ACTION="$(
+    SIG_PATH_ENV="$SIG_FILE" \
+    ALLOWED_SIGNERS_ENV="$ALLOWED_SIGNERS_FILE" \
+    SIGNER_IDENTITY_ENV="$SIGNER_IDENTITY" \
+    SIGNING_NAMESPACE_ENV="$SIGNING_NAMESPACE" \
+    REQUIRE_SIG_ENV="$REQUIRE_SIGNATURE" \
+    "$PYTHON_BIN" - <<'PY'
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+sig_path = Path(os.environ["SIG_PATH_ENV"])
+signers_path = Path(os.environ["ALLOWED_SIGNERS_ENV"])
+principal = os.environ["SIGNER_IDENTITY_ENV"]
+namespace = os.environ["SIGNING_NAMESPACE_ENV"]
+require_sig = os.environ["REQUIRE_SIG_ENV"] == "1"
+
+def check_local_trust(path: Path, label: str) -> None:
+    if path.is_symlink() or not path.is_file():
+        print(f"Error: {label} {path} must be a regular non-symlink file", file=sys.stderr)
+        sys.exit(1)
+    st = path.stat()
+    mode = stat.S_IMODE(st.st_mode)
+    euid = os.geteuid()
+    if euid == 0:
+        if st.st_uid != 0 or (mode & 0o022) != 0:
+            print(f"Error: {label} {path} must be root-owned and not group/world-writable (uid={st.st_uid}, mode={oct(mode)})", file=sys.stderr)
+            sys.exit(1)
+    else:
+        if st.st_uid not in (0, euid) or (mode & 0o002) != 0:
+            print(f"Error: {label} {path} has unsafe ownership or world-writable mode (uid={st.st_uid}, mode={oct(mode)})", file=sys.stderr)
+            sys.exit(1)
+
+if signers_path.is_symlink():
+    print(f"Error: allowed_signers path {signers_path} must not be a symlink", file=sys.stderr)
+    sys.exit(1)
+
+active_keys = []
+if signers_path.exists():
+    if not signers_path.is_file():
+        print(f"Error: allowed_signers path {signers_path} must be a regular file", file=sys.stderr)
+        sys.exit(1)
+    st = signers_path.stat()
+    fmode = stat.S_IMODE(st.st_mode)
+    if (fmode & (stat.S_IWGRP | stat.S_IWOTH)) != 0:
+        print(f"Error: allowed_signers file {signers_path} must not be group/world-writable (mode={oct(fmode)})", file=sys.stderr)
+        sys.exit(1)
+    if st.st_uid not in (0, os.geteuid()):
+        print(f"Error: allowed_signers file {signers_path} must be owned by root or current user (uid={st.st_uid})", file=sys.stderr)
+        sys.exit(1)
+    raw_text = signers_path.read_text(encoding="utf-8")
+    if re.search(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----", raw_text):
+        print(f"Error: private key material detected inside {signers_path}", file=sys.stderr)
+        sys.exit(1)
+    for lineno, raw_line in enumerate(raw_text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        tokens = line.split()
+        if len(tokens) < 4:
+            print(f"Error: {signers_path}:{lineno}: invalid allowed_signers entry", file=sys.stderr)
+            sys.exit(1)
+        entry_principal = tokens[0]
+        key_idx = None
+        for idx in range(1, len(tokens)):
+            if tokens[idx].startswith(("ssh-", "sk-ssh-", "ecdsa-")):
+                key_idx = idx
+                break
+        if key_idx is None or key_idx + 1 >= len(tokens):
+            print(f"Error: {signers_path}:{lineno}: missing SSH public key", file=sys.stderr)
+            sys.exit(1)
+        if tokens[key_idx] != "ssh-ed25519":
+            print(f"Error: {signers_path}:{lineno}: only ssh-ed25519 keys are permitted (got {tokens[key_idx]!r})", file=sys.stderr)
+            sys.exit(1)
+        options_str = " ".join(tokens[1:key_idx])
+        ns_match = re.search(r'(?:^|[,\s])namespaces="([^"]+)"', options_str)
+        if not ns_match or namespace not in [x.strip() for x in ns_match.group(1).split(",") if x.strip()]:
+            print(f"Error: {signers_path}:{lineno}: key entry must pin namespaces=\"{namespace}\"", file=sys.stderr)
+            sys.exit(1)
+        if not re.fullmatch(r"[A-Za-z0-9+/=]{40,256}", tokens[key_idx + 1]):
+            print(f"Error: {signers_path}:{lineno}: malformed Ed25519 public key body", file=sys.stderr)
+            sys.exit(1)
+        active_keys.append(entry_principal)
+
+if sig_path.exists():
+    check_local_trust(sig_path, "release signature")
+    if sig_path.stat().st_size == 0:
+        print(f"Error: release signature {sig_path} is empty", file=sys.stderr)
+        sys.exit(1)
+    if active_keys:
+        if principal not in active_keys:
+            print(f"Error: signer principal '{principal}' not found in {signers_path}", file=sys.stderr)
+            sys.exit(1)
+        print("verify")
+    elif require_sig:
+        print(f"Error: --require-signature specified but no active ssh-ed25519 keys enrolled in {signers_path}", file=sys.stderr)
+        sys.exit(1)
+    else:
+        print("skip_no_keys")
+else:
+    if require_sig:
+        print(f"Error: --require-signature specified but installed target is missing {sig_path}", file=sys.stderr)
+        sys.exit(1)
+    print("skip_unsigned_legacy")
+PY
+  )"
+  if [ "$SIG_VERIFY_ACTION" = "verify" ]; then
+    log "Verifying installed release-manifest.json.sig offline via OpenSSH Ed25519 (principal=${SIGNER_IDENTITY}, namespace=${SIGNING_NAMESPACE})..."
+    "$SSH_KEYGEN_BIN" -Y verify \
+      -f "$ALLOWED_SIGNERS_FILE" \
+      -I "$SIGNER_IDENTITY" \
+      -n "$SIGNING_NAMESPACE" \
+      -s "$SIG_FILE" \
+      < "$MANIFEST_FILE" >/dev/null
+  elif [ "$SIG_VERIFY_ACTION" = "skip_unsigned_legacy" ]; then
+    log "Note: installed target ${TARGET_SHA} has no release-manifest.json.sig (legacy unsigned/SLSA-era release); relying on local root-owned manifest and SHA-256 integrity."
+  else
+    log "Note: ${ALLOWED_SIGNERS_FILE} has no enrolled ssh-ed25519 keys; relying on local root-owned manifest and SHA-256 integrity."
+  fi
   EXPECTED_DOKITOOL_SHA256="$(
     MANIFEST_PATH="$MANIFEST_FILE" \
     BIN_PATH_ENV="$BACKEND_BIN_PATH" \
@@ -588,6 +744,9 @@ PY
   fi
 elif [ -f "${RELEASE_TARGET_DIR}/.method-b-release" ]; then
   echo "Error: Method B release ${RELEASE_TARGET_DIR} is missing release-manifest.json" >&2
+  exit 1
+elif [ "$REQUIRE_SIGNATURE" -eq 1 ]; then
+  echo "Error: --require-signature specified but ${RELEASE_TARGET_DIR} has no release-manifest.json or release-manifest.json.sig" >&2
   exit 1
 else
   if ! DROPIN_DIR_ENV="$SYSTEMD_DROPIN_DIR" BIN_PATH_ENV="$BACKEND_BIN_PATH" "$PYTHON_BIN" - <<'PY'; then
