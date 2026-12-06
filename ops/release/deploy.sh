@@ -257,6 +257,7 @@ optional_keys = {
     "BINARY_NAME",
     "EXPECTED_PLATFORMS",
     "MIN_PLATFORMS",
+    "EXPECT_YOUTUBE_HELPER",
     "VERIFY_MODE",
     "ALLOWED_SIGNERS_FILE",
     "SIGNER_IDENTITY",
@@ -301,6 +302,11 @@ for int_key in ("EXPECTED_PLATFORMS", "MIN_PLATFORMS"):
             print(f"Error: {int_key} must be a positive integer in {conf_path}", file=sys.stderr)
             sys.exit(1)
 
+if "EXPECT_YOUTUBE_HELPER" in found and found["EXPECT_YOUTUBE_HELPER"]:
+    if found["EXPECT_YOUTUBE_HELPER"].lower() not in ("0", "1", "false", "true"):
+        print(f"Error: EXPECT_YOUTUBE_HELPER must be 0, 1, false, or true in {conf_path}", file=sys.stderr)
+        sys.exit(1)
+
 if "VERIFY_MODE" in found and found["VERIFY_MODE"]:
     if found["VERIFY_MODE"] not in ("auto", "openssh", "slsa", "both"):
         print(f"Error: invalid VERIFY_MODE '{found['VERIFY_MODE']}' in {conf_path} (allowed: auto, openssh, slsa, both)", file=sys.stderr)
@@ -332,6 +338,7 @@ CONF_DROPIN_FILENAME=""
 CONF_BINARY_NAME=""
 CONF_EXPECTED_PLATFORMS=""
 CONF_MIN_PLATFORMS=""
+CONF_EXPECT_YOUTUBE_HELPER=""
 CONF_VERIFY_MODE=""
 CONF_ALLOWED_SIGNERS_FILE=""
 CONF_SIGNER_IDENTITY=""
@@ -356,6 +363,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     BINARY_NAME) CONF_BINARY_NAME="$val" ;;
     EXPECTED_PLATFORMS) CONF_EXPECTED_PLATFORMS="$val" ;;
     MIN_PLATFORMS) CONF_MIN_PLATFORMS="$val" ;;
+    EXPECT_YOUTUBE_HELPER) CONF_EXPECT_YOUTUBE_HELPER="$val" ;;
     VERIFY_MODE) CONF_VERIFY_MODE="$val" ;;
     ALLOWED_SIGNERS_FILE) CONF_ALLOWED_SIGNERS_FILE="$val" ;;
     SIGNER_IDENTITY) CONF_SIGNER_IDENTITY="$val" ;;
@@ -401,6 +409,15 @@ fi
 # and should configure EXPECTED_PLATFORMS=16 (or DOKITOOL_EXPECTED_PLATFORMS=16) in release.conf.
 MIN_PLATFORMS="${DOKITOOL_MIN_PLATFORMS:-${CONF_MIN_PLATFORMS:-9}}"
 EXPECTED_PLATFORMS="${DOKITOOL_EXPECTED_PLATFORMS:-${CONF_EXPECTED_PLATFORMS:-}}"
+EXPECT_YOUTUBE_HELPER_RAW="${DOKITOOL_EXPECT_YOUTUBE_HELPER:-${CONF_EXPECT_YOUTUBE_HELPER:-0}}"
+case "$EXPECT_YOUTUBE_HELPER_RAW" in
+  1|true|TRUE|True) EXPECT_YOUTUBE_HELPER="1" ;;
+  0|false|FALSE|False|"") EXPECT_YOUTUBE_HELPER="0" ;;
+  *)
+    echo "Error: invalid EXPECT_YOUTUBE_HELPER '${EXPECT_YOUTUBE_HELPER_RAW}' (allowed: 0, 1, false, true)" >&2
+    exit 2
+    ;;
+esac
 
 LOCK_FILE="${DOKITOOL_LOCK_FILE:-${RELEASES_ROOT}/.release.lock}"
 mkdir -p "$(dirname "$LOCK_FILE")"
@@ -1144,6 +1161,36 @@ elif count < min_p:
     sys.exit(1)
 PY
     return 1
+  fi
+
+  if [ "$EXPECT_YOUTUBE_HELPER" = "1" ]; then
+    local yt_helper_resp=""
+    yt_helper_resp="$("$CURL_BIN" -sS --max-time 5 "${PUBLIC_SITE_URL%/}/api/youtube/finalize?schema_version=1.0" 2>/dev/null || true)"
+    if [ -z "$yt_helper_resp" ]; then
+      echo "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/api/youtube/finalize?schema_version=1.0 returned empty response" >&2
+      return 1
+    fi
+    if ! YT_HELPER_RESP_ENV="$yt_helper_resp" "$PYTHON_BIN" - <<'PY'; then
+import json
+import os
+import sys
+
+try:
+    payload = json.loads(os.environ["YT_HELPER_RESP_ENV"])
+except json.JSONDecodeError as exc:
+    print(f"Smoke check failed: /api/youtube/finalize returned non-JSON: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+code = str(payload.get("code") or "")
+if code != "METHOD_NOT_ALLOWED":
+    print(
+        f"Smoke check failed: EXPECT_YOUTUBE_HELPER=1 requires GET /api/youtube/finalize to return code=METHOD_NOT_ALLOWED (got {code!r}; helper disabled or Deno/EJS runtime pin mismatch)",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+      return 1
+    fi
   fi
 
   local homepage_html=""

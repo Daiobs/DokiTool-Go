@@ -97,6 +97,18 @@
 推荐使用 [`ops/release/deploy.sh`](../ops/release/deploy.sh)（支持 `--release <tag>` 如 `ops/release/deploy.sh --release v0.1.0`，兼容 40 位 SHA）或遵循等价受控步骤（无宿主机 `gh` 时可由部署编排端验签后安全传输至目标主机再校验 SHA-256 落盘）：
 
 1. **只读预检**：记录当前 `MainPID`、`/proc/$PID/exe` SHA-256、`systemctl show -p ExecStart,ExecReload,DropInPaths`、环境变量键名清单（严禁输出值）、`snap.caddy` 摘要与前端软链目标。
+   - **当 `release-change-surface.py` 报告 `runtime_pins=true`（`yt-dlp` / `Deno` / `yt-dlp/ejs` 锁定升级）时的原子升级与离线回滚硬前置**：
+     - **严禁原地覆盖当前活跃版本使用的 `yt-dlp` / `Deno` / `yt-dlp/ejs` 文件**（原地覆写会破坏向旧版 `dokitool` 二进制的离线原子回滚，导致回滚后 `yt-dlp` / `YouTube Helper` 静默退化）；
+     - 将新版运行时资产预先准备到独立版本目录（例如 `<runtime_root>/yt-dlp/<version>/`、`<runtime_root>/ejs/<version>/`），保留上一版本目录不动，通过原子软链指向当前激活版本，并先在停服前以新版二进制执行离线预检（零外网请求）：
+       ```bash
+       DOKITOOL_YTDLP_BINARY=<staged_ytdlp> \
+       DOKITOOL_DENO_BINARY=<staged_deno> \
+       DOKITOOL_EJS_DIR=<staged_ejs_dir> \
+       DOKITOOL_YOUTUBE_HELPER=true \
+       <new_release_dir>/bin/dokitool runtime-pins --verify-env
+       ```
+     - 确认返回 `verify_env.ok=true` 后再随切换窗口原子更新运行时软链并重启服务；生产节点推荐在 `/etc/dokitool/release.conf` 中同时启用 `EXPECTED_PLATFORMS=16` 与 `EXPECT_YOUTUBE_HELPER=1`，确保任意平台数跌落（如 `16 -> 11`）或 `/api/youtube/finalize` 静默失活（如仅升级 `yt-dlp` 而遗漏 `yt-dlp/ejs`）都能在切换后立即 fail-closed 并自动回滚；
+     - 回滚涉及 `runtime_pins=true` 的跨版本切换时，**必须先将运行时软链原子切回上一版保留目录**（可用旧版 `<prev_binary> runtime-pins --verify-env` 离线复验匹配），再执行 `ops/release/rollback.sh`。
 2. **产物校验与不可变目录落盘**：
    - 验证 `release-manifest.json` 及全部待部署产物通过 OpenSSH Ed25519 离线验签和/或 SLSA v1 验签与 SHA-256/体积核对；
    - 对 `frontend-dist.tar.gz` 解包前审查全部归档成员（拒绝绝对路径、`..`、符号链接/硬链接/设备文件），解包后逐文件校验 `frontend_dist_files` 100% 匹配；

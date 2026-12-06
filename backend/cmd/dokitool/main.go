@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -90,6 +91,9 @@ func run(args []string) error {
 	if command == "hash-token" {
 		return runHashToken(args, os.Stdin, os.Stdout)
 	}
+	if command == "runtime-pins" {
+		return runRuntimePins(args, os.Getenv, os.Stdout)
+	}
 	if command == "validate" {
 		body, err := io.ReadAll(io.LimitReader(os.Stdin, (8<<20)+1))
 		if err != nil {
@@ -115,7 +119,7 @@ func run(args []string) error {
 		return emit(c.Envelope())
 	}
 	if command != "serve" {
-		return fmt.Errorf("unknown command %q (serve, catalog, validate, hash-token, version)", command)
+		return fmt.Errorf("unknown command %q (serve, catalog, validate, hash-token, runtime-pins, version)", command)
 	}
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen := flags.String("listen", "127.0.0.1:9082", "loopback API listener; use an authenticated edge for public traffic")
@@ -500,6 +504,250 @@ func runHashToken(args []string, stdin io.Reader, stdout io.Writer) error {
 	sum := bearer.Digest(raw)
 	_, err = fmt.Fprintf(stdout, "%x\n", sum)
 	return err
+}
+
+type runtimeYTDLPPins struct {
+	PinnedVersion      string            `json:"pinned_version"`
+	OfficialSHA256Sums map[string]string `json:"official_sha256_sums"`
+}
+
+type runtimeDenoPins struct {
+	PinnedVersion      string            `json:"pinned_version"`
+	OfficialSHA256Sums map[string]string `json:"official_sha256_sums"`
+}
+
+type runtimeEJSPins struct {
+	PinnedVersion string `json:"pinned_version"`
+	LibSHA256     string `json:"lib_sha256"`
+	CoreSHA256    string `json:"core_sha256"`
+}
+
+type runtimeComponentCheck struct {
+	Checked    bool   `json:"checked"`
+	OK         bool   `json:"ok"`
+	Status     string `json:"status"`
+	Asset      string `json:"asset,omitempty"`
+	SHA256     string `json:"sha256,omitempty"`
+	Zipapp     bool   `json:"zipapp,omitempty"`
+	DenoAsset  string `json:"deno_asset,omitempty"`
+	DenoSHA256 string `json:"deno_sha256,omitempty"`
+	LibSHA256  string `json:"lib_sha256,omitempty"`
+	CoreSHA256 string `json:"core_sha256,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+type runtimeEnvVerification struct {
+	OK            bool                  `json:"ok"`
+	YTDLP         runtimeComponentCheck `json:"ytdlp"`
+	YouTubeHelper runtimeComponentCheck `json:"youtube_helper"`
+}
+
+type runtimePinsReport struct {
+	Version   string                  `json:"version"`
+	YTDLP     runtimeYTDLPPins        `json:"ytdlp"`
+	Deno      runtimeDenoPins         `json:"deno"`
+	EJS       runtimeEJSPins          `json:"ejs"`
+	VerifyEnv *runtimeEnvVerification `json:"verify_env,omitempty"`
+}
+
+func clonePinMap(src map[string]string) map[string]string {
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+// runRuntimePins prints the compiled yt-dlp / Deno / yt-dlp/ejs runtime pins as
+// deterministic JSON and, when -verify-env is passed, verifies configured host
+// runtime assets offline against those pins before service cutover or rollback.
+func runRuntimePins(args []string, getenv func(string) string, stdout io.Writer) error {
+	if stdout == nil {
+		return errors.New("missing runtime-pins output stream")
+	}
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	fs := flag.NewFlagSet("runtime-pins", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	verifyEnv := fs.Bool("verify-env", false, "verify configured host yt-dlp / Deno / EJS runtime assets offline against compiled pins")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments")
+	}
+
+	report := runtimePinsReport{
+		Version: version,
+		YTDLP: runtimeYTDLPPins{
+			PinnedVersion:      ytengine.PinnedVersion,
+			OfficialSHA256Sums: clonePinMap(ytengine.OfficialSHA256Sums),
+		},
+		Deno: runtimeDenoPins{
+			PinnedVersion:      youtube.PinnedDenoVersion,
+			OfficialSHA256Sums: clonePinMap(youtube.OfficialDenoSHA256Sums),
+		},
+		EJS: runtimeEJSPins{
+			PinnedVersion: youtube.PinnedEJSVersion,
+			LibSHA256:     youtube.OfficialEJSLibSHA256,
+			CoreSHA256:    youtube.OfficialEJSCoreSHA256,
+		},
+	}
+
+	var verifyErr error
+	if *verifyEnv {
+		verification := verifyRuntimePinsEnv(getenv)
+		report.VerifyEnv = &verification
+		if !verification.OK {
+			var failed []string
+			if verification.YTDLP.Checked && !verification.YTDLP.OK {
+				failed = append(failed, "ytdlp: "+verification.YTDLP.Error)
+			}
+			if verification.YouTubeHelper.Checked && !verification.YouTubeHelper.OK {
+				failed = append(failed, "youtube_helper: "+verification.YouTubeHelper.Error)
+			}
+			verifyErr = fmt.Errorf("runtime pin verification failed (%s)", strings.Join(failed, "; "))
+		}
+	}
+
+	encoded, err := json.Marshal(report)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(stdout, string(encoded)); err != nil {
+		return err
+	}
+	return verifyErr
+}
+
+func verifyRuntimePinsEnv(getenv func(string) string) runtimeEnvVerification {
+	res := runtimeEnvVerification{
+		OK:            true,
+		YTDLP:         runtimeComponentCheck{OK: true, Status: "disabled"},
+		YouTubeHelper: runtimeComponentCheck{OK: true, Status: "disabled"},
+	}
+
+	parseSwitch := func(key string) (bool, error) {
+		raw := strings.TrimSpace(getenv(key))
+		if raw == "" {
+			return false, nil
+		}
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			return false, fmt.Errorf("%s must be a boolean", key)
+		}
+		return v, nil
+	}
+
+	ytdlpNeedCheck := strings.TrimSpace(getenv("DOKITOOL_YTDLP_BINARY")) != ""
+	var ytdlpConfigErr error
+	for _, key := range []string{
+		"DOKITOOL_YTDLP_X_ENABLED",
+		"DOKITOOL_YTDLP_YOUTUBE_ENABLED",
+		"DOKITOOL_YTDLP_INSTAGRAM_ENABLED",
+		"DOKITOOL_YTDLP_GENERIC_ENABLED",
+	} {
+		on, err := parseSwitch(key)
+		if err != nil {
+			ytdlpConfigErr = err
+			break
+		}
+		if on {
+			ytdlpNeedCheck = true
+		}
+	}
+	if ytdlpConfigErr == nil {
+		sites, err := ytgeneric.ParseSitesEnv(getenv("DOKITOOL_YTDLP_SITES"))
+		if err != nil {
+			ytdlpConfigErr = err
+		} else if len(sites) > 0 {
+			ytdlpNeedCheck = true
+		}
+	}
+
+	if ytdlpConfigErr != nil {
+		res.OK = false
+		res.YTDLP = runtimeComponentCheck{
+			Checked: true,
+			OK:      false,
+			Status:  "failed",
+			Error:   ytdlpConfigErr.Error(),
+		}
+	} else if ytdlpNeedCheck {
+		eng, err := ytengine.NewFromEnv(getenv, nil)
+		if err != nil || eng == nil || !eng.Enabled() {
+			errMsg := "yt-dlp engine preflight failed"
+			if err != nil {
+				errMsg = err.Error()
+			}
+			res.OK = false
+			res.YTDLP = runtimeComponentCheck{
+				Checked: true,
+				OK:      false,
+				Status:  "failed",
+				Error:   errMsg,
+			}
+		} else {
+			res.YTDLP = runtimeComponentCheck{
+				Checked: true,
+				OK:      true,
+				Status:  "verified",
+				Asset:   eng.BinaryAsset(),
+				SHA256:  eng.BinarySHA256(),
+				Zipapp:  eng.UsingPythonZipapp(),
+			}
+			_ = eng.Close()
+		}
+	}
+
+	rawHelper := strings.TrimSpace(getenv("DOKITOOL_YOUTUBE_HELPER"))
+	helperNeedCheck := false
+	var helperConfigErr error
+	if rawHelper != "" {
+		enabled, err := strconv.ParseBool(rawHelper)
+		if err != nil {
+			helperConfigErr = fmt.Errorf("DOKITOOL_YOUTUBE_HELPER must be a boolean")
+		} else {
+			helperNeedCheck = enabled
+		}
+	} else if strings.TrimSpace(getenv("DOKITOOL_DENO_BINARY")) != "" || strings.TrimSpace(getenv("DOKITOOL_EJS_DIR")) != "" {
+		helperNeedCheck = true
+	}
+
+	if helperConfigErr != nil {
+		res.OK = false
+		res.YouTubeHelper = runtimeComponentCheck{
+			Checked: true,
+			OK:      false,
+			Status:  "failed",
+			Error:   helperConfigErr.Error(),
+		}
+	} else if helperNeedCheck {
+		sb, err := youtube.NewEJSSandboxFromEnv(getenv)
+		if err != nil {
+			res.OK = false
+			res.YouTubeHelper = runtimeComponentCheck{
+				Checked: true,
+				OK:      false,
+				Status:  "failed",
+				Error:   err.Error(),
+			}
+		} else {
+			res.YouTubeHelper = runtimeComponentCheck{
+				Checked:    true,
+				OK:         true,
+				Status:     "verified",
+				DenoAsset:  sb.DenoAsset(),
+				DenoSHA256: sb.DenoSHA256(),
+				LibSHA256:  sb.LibSHA256(),
+				CoreSHA256: sb.CoreSHA256(),
+			}
+			_ = sb.Close()
+		}
+	}
+
+	return res
 }
 
 func reloadAPIKeysOnce(entry http.Handler, getenv func(string) string, limits api.AdmissionConfig, logf func(string, ...any)) bool {

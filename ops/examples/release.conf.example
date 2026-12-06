@@ -12,7 +12,10 @@ PUBLIC_SITE_URL=https://snap.dokitool.com
 # Optional overrides (allowlisted by deploy.sh and rollback.sh; NEVER put tokens or private keys here):
 # DROPIN_FILENAME=zz-release-exec.conf
 # BINARY_NAME=dokitool
+# Recommended on production nodes with yt-dlp + YouTube Helper enabled so silent runtime pin
+# degradation (e.g. 16 -> 11 platforms or disabled /api/youtube/finalize) fails closed and auto-rolls back:
 # EXPECTED_PLATFORMS=16
+# EXPECT_YOUTUBE_HELPER=1
 # Release signature verification (default auto: enforces OpenSSH Ed25519 once ALLOWED_SIGNERS_FILE
 # contains an active ssh-ed25519 key; otherwise verifies SLSA v1; set openssh|both|slsa to pin explicitly):
 # VERIFY_MODE=auto
