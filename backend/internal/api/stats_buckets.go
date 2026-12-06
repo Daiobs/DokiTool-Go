@@ -1,6 +1,7 @@
 package api
 
 import (
+	"strings"
 	"time"
 
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/shresolver"
@@ -50,13 +51,29 @@ func hourlySlotIndex(hourID int64) int {
 }
 
 type dailyPlatformRecord struct {
-	byCode          [numOutcomeCodes]uint64
-	cacheHits       uint64
-	latencyBins     [11]uint64
-	maxMS           uint64
-	coldOK          uint64
-	coldLatencyBins [11]uint64
-	coldMaxMS       uint64
+	byCode               [numOutcomeCodes]uint64
+	syntheticByCode      [numOutcomeCodes]uint64
+	admissionRateLimited uint64
+	upstreamRateLimited  uint64
+	egressRestricted     uint64
+	egressProxiedBlocked uint64
+	cacheHits            uint64
+	latencyBins          [11]uint64
+	maxMS                uint64
+	coldOK               uint64
+	coldLatencyBins      [11]uint64
+	coldMaxMS            uint64
+}
+
+func clampAttributionPair(a, b, capTotal uint64) (uint64, uint64) {
+	if a > capTotal {
+		a = capTotal
+	}
+	rem := capTotal - a
+	if b > rem {
+		b = rem
+	}
+	return a, b
 }
 
 func (r *dailyPlatformRecord) snapshot() (DailyPlatformStats, bool) {
@@ -65,29 +82,60 @@ func (r *dailyPlatformRecord) snapshot() (DailyPlatformStats, bool) {
 	}
 	var total uint64
 	byCode := make(map[string]uint64, 4)
+	var synTotal uint64
+	var synByCode map[string]uint64
 	for c := 0; c < numOutcomeCodes; c++ {
 		if n := r.byCode[c]; n > 0 {
 			total += n
 			byCode[knownOutcomeCodes[c]] = n
+		}
+		if sn := r.syntheticByCode[c]; sn > 0 {
+			if sn > r.byCode[c] {
+				sn = r.byCode[c]
+			}
+			if sn > 0 {
+				if synByCode == nil {
+					synByCode = make(map[string]uint64, 2)
+				}
+				synTotal += sn
+				synByCode[knownOutcomeCodes[c]] = sn
+			}
 		}
 	}
 	if total == 0 {
 		return DailyPlatformStats{}, false
 	}
 	okCount := r.byCode[outcomeOKIdx]
+	synOK := r.syntheticByCode[outcomeOKIdx]
+	if synOK > okCount {
+		synOK = okCount
+	}
+	if synOK > synTotal {
+		synOK = synTotal
+	}
+	adm429, up429 := clampAttributionPair(r.admissionRateLimited, r.upstreamRateLimited, r.byCode[outcomeRateLimitedIdx])
+	egressRestr, egressProxied := clampAttributionPair(r.egressRestricted, r.egressProxiedBlocked, r.byCode[outcomeUpstreamBlockedIdx])
 	return DailyPlatformStats{
-		Total:     total,
-		OK:        okCount,
-		Failed:    total - okCount,
-		CacheHits: r.cacheHits,
-		ByCode:    byCode,
-		P50MS:     computeLatencyQuantileMS(r.latencyBins, r.maxMS, 50),
-		P95MS:     computeLatencyQuantileMS(r.latencyBins, r.maxMS, 95),
-		MaxMS:     r.maxMS,
-		ColdOK:    r.coldOK,
-		ColdP50MS: computeLatencyQuantileMS(r.coldLatencyBins, r.coldMaxMS, 50),
-		ColdP95MS: computeLatencyQuantileMS(r.coldLatencyBins, r.coldMaxMS, 95),
-		ColdMaxMS: r.coldMaxMS,
+		Total:                total,
+		OK:                   okCount,
+		Failed:               total - okCount,
+		CacheHits:            r.cacheHits,
+		ByCode:               byCode,
+		AdmissionRateLimited: adm429,
+		UpstreamRateLimited:  up429,
+		EgressRestricted:     egressRestr,
+		EgressProxiedBlocked: egressProxied,
+		SyntheticTotal:       synTotal,
+		SyntheticOK:          synOK,
+		SyntheticFailed:      synTotal - synOK,
+		SyntheticByCode:      synByCode,
+		P50MS:                computeLatencyQuantileMS(r.latencyBins, r.maxMS, 50),
+		P95MS:                computeLatencyQuantileMS(r.latencyBins, r.maxMS, 95),
+		MaxMS:                r.maxMS,
+		ColdOK:               r.coldOK,
+		ColdP50MS:            computeLatencyQuantileMS(r.coldLatencyBins, r.coldMaxMS, 50),
+		ColdP95MS:            computeLatencyQuantileMS(r.coldLatencyBins, r.coldMaxMS, 95),
+		ColdMaxMS:            r.coldMaxMS,
 	}, true
 }
 
@@ -236,7 +284,7 @@ func (s *Stats) getHourlyBucketLocked(now time.Time) *hourlyBucket {
 	return b
 }
 
-func (s *Stats) recordWindowOutcomeLocked(now time.Time, platform string, cIdx int, isSynthetic bool, isCacheHit bool, recordCold bool, elapsed time.Duration) {
+func (s *Stats) recordWindowOutcomeLocked(now time.Time, platform string, cIdx int, failureAttr failureAttributionKind, tiktokProxyConfigured bool, isSynthetic bool, isCacheHit bool, recordCold bool, elapsed time.Duration) {
 	db := s.getDailyBucketLocked(now)
 	db.total++
 	if cIdx == outcomeOKIdx {
@@ -255,6 +303,26 @@ func (s *Stats) recordWindowOutcomeLocked(now time.Time, platform string, cIdx i
 	observeLatencyBins(&db.latencyBins, &db.maxMS, elapsed)
 	prec := db.getOrCreatePlatform(platform)
 	prec.byCode[cIdx]++
+	if cIdx == outcomeRateLimitedIdx {
+		if failureAttr == failureAttrAdmission429 {
+			prec.admissionRateLimited++
+		} else {
+			prec.upstreamRateLimited++
+		}
+	} else if cIdx == outcomeUpstreamBlockedIdx {
+		if platform == "tiktok" {
+			if tiktokProxyConfigured {
+				prec.egressProxiedBlocked++
+			} else {
+				prec.egressRestricted++
+			}
+		} else if platform == "vimeo" || strings.HasPrefix(platform, "vimeo_") {
+			prec.egressRestricted++
+		}
+	}
+	if isSynthetic {
+		prec.syntheticByCode[cIdx]++
+	}
 	if isCacheHit {
 		prec.cacheHits++
 	}

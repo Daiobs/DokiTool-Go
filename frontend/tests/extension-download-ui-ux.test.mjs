@@ -1653,6 +1653,7 @@ test("[PR-C Round 2] FETCH_OWNER_STATS RPC & SidePanelApp.vue owner-stats-pill: 
         ok: 0,
         failed: 8,
         by_code: { INVALID_INPUT: 5, RATE_LIMITED: 3 },
+        admission_rate_limited: 3,
         p95_ms: 10,
       },
     };

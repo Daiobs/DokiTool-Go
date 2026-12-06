@@ -7,6 +7,7 @@ import type {
   DailyStatsBucket,
   HourlyStatsBucket,
 } from "./statsTypes.generated";
+import { computeDailyBucketSla } from "./slaMetrics";
 
 export interface ChartYAxisTick {
   value: number;
@@ -27,6 +28,11 @@ export interface DailyChartPoint {
   p95Ms: number;
   maxMs: number;
   successRate: number | null;
+  effectiveSuccessRate: number | null;
+  effectiveOk: number;
+  effectiveTotal: number;
+  excludedCount: number;
+  syntheticProbeTotal: number;
   x: number;
   barWidth: number;
   centerX: number;
@@ -146,7 +152,7 @@ function safeRatePct(ok: number, total: number): number | null {
 export function buildDailyChartPoints(
   daily: readonly DailyStatsBucket[],
   days: 7 | 30,
-  options?: { width?: number; height?: number },
+  options?: { width?: number; height?: number; tiktokProxyConfigured?: boolean },
 ): DailyChartGeometry {
   const width = options?.width ?? 640;
   const height = options?.height ?? 240;
@@ -198,10 +204,12 @@ export function buildDailyChartPoints(
     const failedY = roundCoord(okY - failedHeight);
     const totalY = roundCoord(plotBottom - totalHeight);
 
-    const successRate = safeRatePct(ok, total);
+    const sla = computeDailyBucketSla(b);
+    const successRate = sla.successRate;
+    const effectiveSuccessRate = sla.effectiveSuccessRate;
     const rateY =
-      successRate !== null
-        ? roundCoord(plotBottom - (successRate / 100) * plotHeight)
+      effectiveSuccessRate !== null
+        ? roundCoord(plotBottom - (effectiveSuccessRate / 100) * plotHeight)
         : null;
 
     if (rateY !== null) {
@@ -235,6 +243,11 @@ export function buildDailyChartPoints(
       p95Ms: b.latency_ms?.p95_ms || 0,
       maxMs: b.latency_ms?.max_ms || 0,
       successRate,
+      effectiveSuccessRate,
+      effectiveOk: sla.effectiveOk,
+      effectiveTotal: sla.effectiveTotal,
+      excludedCount: sla.excludedCount,
+      syntheticProbeTotal: sla.syntheticProbeTotal,
       x,
       barWidth,
       centerX,

@@ -357,6 +357,7 @@ function createRichStatsSnapshot(overrides = {}) {
             ok: 34,
             failed: 6,
             by_code: { OK: 34, UPSTREAM_BLOCKED: 2, RATE_LIMITED: 4 },
+            admission_rate_limited: 4,
             p95_ms: 910,
           },
           vimeo: {
@@ -809,29 +810,33 @@ test("statsTypes: validation guard supports both new (generic_slow/ytdlp_generic
   assert.equal(statsTypes.isValidStatsSnapshot({ ...rich, daily: "bad" }), false);
   assert.equal(statsTypes.isValidStatsSnapshot({ ...rich, hourly: [{ bad: true }] }), false);
 
-  // Excluded non-upstream codes contract
+  // Excluded non-upstream codes contract (RATE_LIMITED is NEVER unconditionally excluded: J-R1)
   assert.deepEqual(
     [...statsTypes.EXCLUDED_NON_UPSTREAM_CODES].sort(),
     [
       "FORBIDDEN",
       "INVALID_INPUT",
       "METHOD_NOT_ALLOWED",
-      "RATE_LIMITED",
       "SCHEMA_VERSION_MISMATCH",
       "UNAUTHORIZED",
       "UNSUPPORTED_PLATFORM",
     ],
   );
 
-  // computeEffectiveSuccessRate unit tests (Record & Map)
-  const eff1 = statsTypes.computeEffectiveSuccessRate(90, 100, {
-    OK: 90,
-    RATE_LIMITED: 4,
-    INVALID_INPUT: 2,
-    UNSUPPORTED_PLATFORM: 1,
-    UNAUTHORIZED: 1,
-    UPSTREAM_BLOCKED: 2,
-  });
+  // computeEffectiveSuccessRate unit tests (Record & Map; explicit admissionRateLimited separates local vs upstream 429)
+  const eff1 = statsTypes.computeEffectiveSuccessRate(
+    90,
+    100,
+    {
+      OK: 90,
+      RATE_LIMITED: 4,
+      INVALID_INPUT: 2,
+      UNSUPPORTED_PLATFORM: 1,
+      UNAUTHORIZED: 1,
+      UPSTREAM_BLOCKED: 2,
+    },
+    { admissionRateLimited: 4, upstreamRateLimited: 0 },
+  );
   assert.equal(eff1.excludedCount, 8);
   assert.equal(eff1.effectiveTotal, 92);
   assert.equal(Number(eff1.effectiveSuccessRate.toFixed(2)), 97.83);
@@ -1431,16 +1436,23 @@ test("MonitorApp.vue: locked state machine, 401 exact banner, 200 session unlock
     assert.equal(mounted.findByTestId("section-platform-health").length, 1);
     assert.equal(mounted.findByTestId("section-api-keys").length, 1);
 
-    // Dual success rate KPI check (Full 90.0% + Effective 96.4% excluding 8)
+    // Dual success rate KPI check (Primary SLA 96.4% excluding 8 + Secondary Raw 90.0% 108/120)
     const rateCardText = mounted.textOf(mounted.findByTestId("kpi-success-rate")[0]);
-    assert.match(rateCardText, /全量口径/);
-    assert.match(rateCardText, /90\.0%/);
+    assert.match(rateCardText, /SLA 口径/);
+    assert.match(rateCardText, /96\.4%/);
     const effRateText = mounted.textOf(
       mounted.findByTestId("kpi-effective-success-rate")[0],
     );
-    assert.match(effRateText, /有效解析成功率/);
     assert.match(effRateText, /96\.4%/);
-    assert.match(effRateText, /8 次/);
+    const rawRateText = mounted.textOf(
+      mounted.findByTestId("kpi-raw-success-rate")[0],
+    );
+    assert.match(rawRateText, /全量原始/);
+    assert.match(rawRateText, /90\.0%/);
+    assert.match(rawRateText, /108\/120/);
+    const exclText = mounted.textOf(mounted.findByTestId("kpi-sla-exclusions")[0]);
+    assert.match(exclText, /准入 429 4/);
+    assert.match(exclText, /调用方 4xx 4/);
 
     // All 6 concurrency pools rendered (including generic_slow & ytdlp_generic)
     const poolIds = mounted
@@ -3259,18 +3271,20 @@ test("v0.1.12 C-2 & E-1: cross-node version mismatch alert, traffic stratificati
     false,
   );
 
-  // 2. Cross-node version alignment and SHANGHAI_VERSION_MISMATCH alert
+  // 2. Cross-node version alignment and SHANGHAI_VERSION_SPLIT alert (2+ distinct versions)
   const shSummary = monitorViewModel.summarizeShanghaiNodeHealth(v0112);
+  assert.equal(shSummary.hasVersionDrift, true);
+  assert.equal(shSummary.versionDriftKind, "split");
   assert.equal(shSummary.hasVersionMismatch, true);
   assert.equal(shSummary.workerVersions.length, 2);
   assert.equal(shSummary.workerVersions[0].alignment, "match");
-  assert.equal(shSummary.workerVersions[1].alignment, "mismatch");
+  assert.equal(shSummary.workerVersions[1].alignment, "split");
 
   const health = monitorViewModel.evaluateMonitorHealthAndAlerts(v0112);
-  const mismatchAlert = health.alerts.find((a) => a.code === "SHANGHAI_VERSION_MISMATCH");
-  assert.ok(mismatchAlert, "expected SHANGHAI_VERSION_MISMATCH alert");
-  assert.equal(mismatchAlert.severity, "warn");
-  assert.match(mismatchAlert.detail, /aaaaaaa/);
+  const splitAlert = health.alerts.find((a) => a.code === "SHANGHAI_VERSION_SPLIT");
+  assert.ok(splitAlert, "expected SHANGHAI_VERSION_SPLIT alert");
+  assert.equal(splitAlert.severity, "warn");
+  assert.match(splitAlert.detail, /aaaaaaa/);
 
   // 3. Shanghai telemetry scopes include by_channel (anonymous / owner) and DNS error counters
   const anonSh = monitorViewModel.buildShanghaiTelemetryViewModel(
@@ -3307,4 +3321,646 @@ test("v0.1.12 C-2 & E-1: cross-node version mismatch alert, traffic stratificati
   const allRows = statsTypes.aggregatePlatformHealth(v0112, "since_start", "all");
   const sum = (rows) => rows.reduce((acc, r) => acc + r.total, 0);
   assert.equal(sum(anonRows) + sum(ownerRows), sum(allRows));
+});
+
+test("v0.1.12 Monitor Convergence (Scheme B): Shanghai skip noise fix, TikTok unproxied noise fix, SLA egress_restricted/CONTENT_UNAVAILABLE/Patrol isolation, and zero auto-fill CSS audit", () => {
+  const rawBase = createRichStatsSnapshot();
+  const idlePool = (limit, qLimit) => ({
+    active: 0, queued: 0, concurrency_limit: limit, queue_limit: qLimit,
+    waited: 0, granted: 10, timeout: 0, full: 0, canceled: 0, wait_ms_total: 0, wait_ms_max: 0,
+  });
+  const idleSlot = (limit) => ({
+    enabled: true, active: 0, waiting: 0, concurrency_limit: limit,
+    total: { acquired_count: 10, wait_count: 0, canceled_count: 0, wait_ms_total: 0, wait_ms_max: 0 },
+  });
+  const base = createRichStatsSnapshot({
+    admission: {
+      fast: idlePool(16, 64),
+      resolve: idlePool(8, 32),
+      coalesce: idlePool(32, 0),
+      slow: idlePool(4, 16),
+      generic_slow: idlePool(2, 8),
+      owner: idlePool(8, 32),
+    },
+    ytdlp: idleSlot(4),
+    ytdlp_generic: idleSlot(2),
+    shanghai: {
+      ...rawBase.shanghai,
+      queued_tasks: 0,
+      pending_tasks: 0,
+      total: { ...rawBase.shanghai.total, hits: 20, fallbacks: 0, queue_timeouts: 0 },
+    },
+  });
+  const makeHealthySnap = (overrides = {}) => ({ ...base, ...overrides });
+
+  // 1. PR #178 P2-1: Single unified Shanghai version differing from Tokyo (normal skipped release) emits ZERO alerts
+  const normalSkipSnap = makeHealthySnap({
+    runtime: { ...base.runtime, version: "2116e38829acb9c6551a17c985e016f627771980" },
+    shanghai: {
+      ...base.shanghai,
+      connected_nodes: 2,
+      waiting_workers: 4,
+      worker_versions: [
+        { version: "f5c291a000000000000000000000000000000000", connected_nodes: 2, waiting_workers: 4, pending_tasks: 0 },
+      ],
+    },
+  });
+  const normalSh = monitorViewModel.summarizeShanghaiNodeHealth(normalSkipSnap);
+  assert.equal(normalSh.hasVersionDrift, false);
+  assert.equal(normalSh.versionDriftKind, "none");
+  assert.equal(normalSh.workerVersions[0].alignment, "independent");
+  const normalHealth = monitorViewModel.evaluateMonitorHealthAndAlerts(normalSkipSnap);
+  assert.equal(normalHealth.level, "healthy");
+  assert.equal(
+    normalHealth.alerts.some((a) => a.code.startsWith("SHANGHAI_VERSION_")),
+    false,
+    "single skipped Shanghai release must NOT trigger version mismatch alarm",
+  );
+
+  // Unknown version worker DOES trigger SHANGHAI_VERSION_UNKNOWN warning
+  const unknownWorkerSnap = makeHealthySnap({
+    runtime: { ...base.runtime, version: "2116e38829acb9c6551a17c985e016f627771980" },
+    shanghai: {
+      ...base.shanghai,
+      connected_nodes: 1,
+      waiting_workers: 2,
+      worker_versions: [
+        { version: "unknown", connected_nodes: 1, waiting_workers: 2, pending_tasks: 0 },
+      ],
+    },
+  });
+  const unknownHealth = monitorViewModel.evaluateMonitorHealthAndAlerts(unknownWorkerSnap);
+  assert.ok(
+    unknownHealth.alerts.some((a) => a.code === "SHANGHAI_VERSION_UNKNOWN" && a.severity === "warn"),
+    "unknown Shanghai worker version must emit SHANGHAI_VERSION_UNKNOWN warn",
+  );
+
+  // 2. M-3: Single unproxied TikTok WAF probe must NOT trigger TIKTOK_WAF_BLOCKED or pollute top health bar
+  const unproxiedTkSnap = makeHealthySnap({
+    tiktok: {
+      proxy_configured: false,
+      transport_mode: "chrome150",
+      hydration_ok: 0,
+      waf_blocked: 1,
+      content_not_found: 0,
+      play_302_ok: 0,
+      play_302_failed: 0,
+      finalize_ok: 0,
+      finalize_failed: 0,
+    },
+  });
+  const unproxiedTkHealth = monitorViewModel.evaluateMonitorHealthAndAlerts(unproxiedTkSnap);
+  assert.equal(unproxiedTkHealth.level, "healthy");
+  assert.equal(unproxiedTkHealth.alerts.some((a) => a.code.startsWith("TIKTOK_")), false);
+
+  // Proxied TikTok: 1 WAF hit -> warn (TIKTOK_RISK_DEGRADED), 3 WAF hits -> danger (TIKTOK_WAF_BLOCKED)
+  const proxied1Waf = monitorViewModel.evaluateMonitorHealthAndAlerts(
+    makeHealthySnap({
+      tiktok: {
+        proxy_configured: true,
+        transport_mode: "chrome150",
+        hydration_ok: 0,
+        waf_blocked: 1,
+        content_not_found: 0,
+        play_302_ok: 0,
+        play_302_failed: 0,
+      },
+    }),
+  );
+  assert.ok(proxied1Waf.alerts.some((a) => a.code === "TIKTOK_RISK_DEGRADED" && a.severity === "warn"));
+  assert.equal(proxied1Waf.alerts.some((a) => a.code === "TIKTOK_WAF_BLOCKED"), false);
+
+  const proxied3Waf = monitorViewModel.evaluateMonitorHealthAndAlerts(
+    makeHealthySnap({
+      tiktok: {
+        proxy_configured: true,
+        transport_mode: "chrome150",
+        hydration_ok: 0,
+        waf_blocked: 3,
+        content_not_found: 0,
+        play_302_ok: 0,
+        play_302_failed: 0,
+      },
+    }),
+  );
+  assert.ok(proxied3Waf.alerts.some((a) => a.code === "TIKTOK_WAF_BLOCKED" && a.severity === "danger"));
+
+  // 3. Mixed organic + patrol day with point-in-time tiktok/vimeo egress_restricted & youtube CONTENT_UNAVAILABLE
+  const mixedDailyUnproxied = base.daily.map((d, idx) =>
+    idx < base.daily.length - 1
+      ? d
+      : {
+          ...d,
+          total: 29,
+          ok: 25,
+          failed: 4,
+          synthetic_probe_total: 19,
+          synthetic_probe_ok: 17,
+          synthetic_probe_failed: 2,
+          by_platform: {
+            douyin: {
+              total: 25,
+              ok: 25,
+              failed: 0,
+              by_code: { OK: 25 },
+              synthetic_total: 17,
+              synthetic_ok: 17,
+              synthetic_failed: 0,
+              synthetic_by_code: { OK: 17 },
+              p95_ms: 300,
+            },
+            tiktok: {
+              total: 2,
+              ok: 0,
+              failed: 2,
+              by_code: { UPSTREAM_BLOCKED: 2 },
+              egress_restricted: 2,
+              synthetic_total: 1,
+              synthetic_ok: 0,
+              synthetic_failed: 1,
+              synthetic_by_code: { UPSTREAM_BLOCKED: 1 },
+              p95_ms: 420,
+            },
+            vimeo: {
+              total: 1,
+              ok: 0,
+              failed: 1,
+              by_code: { UPSTREAM_BLOCKED: 1 },
+              egress_restricted: 1,
+              synthetic_total: 1,
+              synthetic_ok: 0,
+              synthetic_failed: 1,
+              synthetic_by_code: { UPSTREAM_BLOCKED: 1 },
+              p95_ms: 510,
+            },
+            youtube: {
+              total: 1,
+              ok: 0,
+              failed: 1,
+              by_code: { CONTENT_UNAVAILABLE: 1 },
+              p95_ms: 280,
+            },
+          },
+        },
+  );
+
+  // 3a. Point-in-time unproxied tiktok (egress_restricted=2) + vimeo (1) + youtube CONTENT_UNAVAILABLE (1) excluded -> 25/25 = 100.0% authoritative SLA!
+  //     Unauthenticated UA probes (19) are kept in authoritative SLA and reported separately in organicTotal/organicOk.
+  const mixedUnproxied = makeHealthySnap({
+    daily: mixedDailyUnproxied,
+    tiktok: {
+      proxy_configured: false,
+      transport_mode: "chrome150",
+      hydration_ok: 0,
+      waf_blocked: 2,
+      content_not_found: 0,
+      play_302_ok: 0,
+      play_302_failed: 0,
+    },
+  });
+  assert.equal(statsTypes.isValidStatsSnapshot(mixedUnproxied), true);
+  const mixedTv = statsTypes.computeTodayVsYesterday(mixedUnproxied);
+  assert.equal(mixedTv.total, 29);
+  assert.equal(mixedTv.ok, 25);
+  assert.equal(mixedTv.syntheticProbeTotal, 19);
+  assert.equal(mixedTv.syntheticBreakdownComplete, true);
+  assert.equal(mixedTv.organicTotal, 10);
+  assert.equal(mixedTv.organicOk, 8);
+  assert.equal(mixedTv.effectiveOk, 25);
+  assert.equal(mixedTv.effectiveTotal, 25);
+  assert.equal(mixedTv.effectiveSuccessRate, 100);
+  assert.deepEqual(mixedTv.exclusionBreakdown, {
+    admissionRateLimited: 0,
+    client4xx: 0,
+    nonUpstream: 0,
+    contentUnavailable: 1,
+    egressRestricted: 3,
+    syntheticProbe: 19,
+    upstreamRateLimited: 0,
+    unattributedRateLimited: 0,
+    unattributedTikTokBlocked: 0,
+  });
+  const mixedHealth = monitorViewModel.evaluateMonitorHealthAndAlerts(mixedUnproxied);
+  assert.equal(mixedHealth.level, "healthy");
+  assert.equal(mixedHealth.primaryNodeStatus, "online");
+
+  // Daily chart trend line plots SLA 100% (aligned with KPI 2 & top health bar)
+  const mixedChart = monitorViewModel.buildMonitorDailyChartView(mixedUnproxied, 7, null);
+  assert.equal(mixedChart.activePoint?.effectiveSuccessRate, 100);
+  assert.equal(mixedChart.activePoint?.syntheticProbeTotal, 19);
+
+  // 3b. Point-in-time proxied TikTok failures (`egress_proxied_blocked: 2`) remain real SLA failures (25/27 = 92.6%),
+  //     and switching current `proxy_configured` NEVER alters historical day-level SLA!
+  const mixedDailyProxied = mixedDailyUnproxied.map((d, idx) =>
+    idx < mixedDailyUnproxied.length - 1
+      ? d
+      : {
+          ...d,
+          by_platform: {
+            ...d.by_platform,
+            tiktok: {
+              ...d.by_platform.tiktok,
+              egress_restricted: 0,
+              egress_proxied_blocked: 2,
+            },
+          },
+        },
+  );
+  const mixedProxied = makeHealthySnap({
+    daily: mixedDailyProxied,
+    tiktok: {
+      proxy_configured: false, // Even if proxy is later disabled, historical proxied failures stay real failures!
+      transport_mode: "chrome150",
+      hydration_ok: 10,
+      waf_blocked: 0,
+      content_not_found: 0,
+      play_302_ok: 10,
+      play_302_failed: 0,
+    },
+  });
+  const mixedProxiedTv = statsTypes.computeTodayVsYesterday(mixedProxied);
+  assert.equal(mixedProxiedTv.effectiveOk, 25);
+  assert.equal(mixedProxiedTv.effectiveTotal, 27);
+  assert.equal(Number(mixedProxiedTv.effectiveSuccessRate.toFixed(1)), 92.6);
+  assert.equal(mixedProxiedTv.exclusionBreakdown.egressRestricted, 1); // Only Vimeo (1), NOT proxied TikTok
+
+  // 3c. Core platform (douyin) UPSTREAM_BLOCKED & non-vimeo Tier-2 (ytdlp_unmatched) UPSTREAM_BLOCKED are NEVER excluded
+  assert.equal(statsTypes.isEgressRestrictedPlatform("douyin", false), false);
+  assert.equal(statsTypes.isEgressRestrictedPlatform("ytdlp_unmatched", false), false);
+  assert.equal(statsTypes.isEgressRestrictedPlatform("vimeo", false), true);
+  assert.equal(statsTypes.isEgressRestrictedPlatform("vimeo_album", false), true);
+  assert.equal(statsTypes.isEgressRestrictedPlatform("tiktok", false), true);
+  assert.equal(statsTypes.isEgressRestrictedPlatform("tiktok", true), false);
+
+  // 3d. Patrol-only low-traffic day (0 organic, 19 patrol with 2 point-in-time egress blocks):
+  //     Authoritative SLA = 17/17 = 100% (healthy, zero false alarm); organicTotal = 0 & organicHeuristicRate = null.
+  const patrolOnlyDaily = base.daily.map((d, idx) =>
+    idx < base.daily.length - 1
+      ? d
+      : {
+          ...d,
+          total: 19,
+          ok: 17,
+          failed: 2,
+          synthetic_probe_total: 19,
+          synthetic_probe_ok: 17,
+          synthetic_probe_failed: 2,
+          by_platform: {
+            douyin: {
+              total: 17, ok: 17, failed: 0, by_code: { OK: 17 },
+              synthetic_total: 17, synthetic_ok: 17, synthetic_failed: 0, synthetic_by_code: { OK: 17 },
+              p95_ms: 210,
+            },
+            tiktok: {
+              total: 1, ok: 0, failed: 1, by_code: { UPSTREAM_BLOCKED: 1 }, egress_restricted: 1,
+              synthetic_total: 1, synthetic_ok: 0, synthetic_failed: 1, synthetic_by_code: { UPSTREAM_BLOCKED: 1 },
+              p95_ms: 340,
+            },
+            vimeo: {
+              total: 1, ok: 0, failed: 1, by_code: { UPSTREAM_BLOCKED: 1 }, egress_restricted: 1,
+              synthetic_total: 1, synthetic_ok: 0, synthetic_failed: 1, synthetic_by_code: { UPSTREAM_BLOCKED: 1 },
+              p95_ms: 480,
+            },
+          },
+        },
+  );
+  const patrolOnlySnap = makeHealthySnap({ daily: patrolOnlyDaily });
+  const patrolOnlyTv = statsTypes.computeTodayVsYesterday(patrolOnlySnap);
+  assert.equal(patrolOnlyTv.total, 19);
+  assert.equal(patrolOnlyTv.ok, 17);
+  assert.equal(patrolOnlyTv.organicTotal, 0);
+  assert.equal(patrolOnlyTv.organicHeuristicRate, null);
+  assert.equal(patrolOnlyTv.effectiveTotal, 17);
+  assert.equal(patrolOnlyTv.effectiveSuccessRate, 100);
+  assert.equal(monitorViewModel.evaluateMonitorHealthAndAlerts(patrolOnlySnap).level, "healthy");
+
+  // 4. CSS layout audit: zero auto-fill rules left in monitor.css (prevents M-2 / M-5 empty phantom tracks)
+  const monitorCss = readFileSync(join(FRONTEND_DIR, "src/monitor/monitor.css"), "utf8");
+  assert.equal(/\bauto-fill\b/.test(monitorCss), false, "monitor.css must not use auto-fill tracks that create wide right-side voids");
+});
+
+test("v0.1.12 Monitor UI RSI Round 2: bento grids, symmetric panels, chart aspect parity, patrol nowrap, and zero inline styles", () => {
+  const monitorCss = readFileSync(join(FRONTEND_DIR, "src/monitor/monitor.css"), "utf8");
+  const ytCardSrc = readFileSync(join(FRONTEND_DIR, "src/monitor/components/YouTubeHelperCard.vue"), "utf8");
+  const shCardSrc = readFileSync(join(FRONTEND_DIR, "src/monitor/components/ShanghaiTelemetryCard.vue"), "utf8");
+  const tkCardSrc = readFileSync(join(FRONTEND_DIR, "src/monitor/components/TikTokRiskCard.vue"), "utf8");
+  const patrolCardSrc = readFileSync(join(FRONTEND_DIR, "src/monitor/components/PlatformPatrolCard.vue"), "utf8");
+  const appSrc = readFileSync(join(FRONTEND_DIR, "src/monitor/MonitorApp.vue"), "utf8");
+
+  // 1. 5-item & 7-item bento grids eliminate orphan rows in YouTubeHelperCard & ShanghaiTelemetryCard
+  assert.match(ytCardSrc, /mon-yth-metrics-grid--5-bento/);
+  assert.match(shCardSrc, /mon-yth-metrics-grid--7-bento/);
+  assert.match(shCardSrc, /data-testid="shanghai-hit-rate-box"/);
+  assert.match(monitorCss, /\.mon-yth-metrics-grid--5-bento\s*\{/);
+  assert.match(monitorCss, /\.mon-yth-metrics-grid--7-bento\s*\{/);
+
+  // 2. TikTokRiskCard concise panel title prevents header badge wrap; subtitle still notes /api/tiktok/finalize
+  assert.match(tkCardSrc, /Route C\+ 扩展协作收口/);
+  assert.doesNotMatch(tkCardSrc, /<h3[^>]*>Route C\+ 扩展协作收口（\/api\/tiktok\/finalize）<\/h3>/);
+  assert.match(tkCardSrc, /\/api\/tiktok\/finalize/);
+
+  // 3. ShanghaiTelemetryViewModel exposes direct hit/fallback rate telemetry for symmetric left-panel progress bar
+  const shVm = monitorViewModel.buildShanghaiTelemetryViewModel(
+    createRichStatsSnapshot().shanghai,
+    "total",
+    "v0.1.12",
+  );
+  assert.equal(shVm.totalDispatched, shVm.hits + shVm.fallbacks);
+  assert.equal(typeof shVm.hitRateText, "string");
+  assert.equal(typeof shVm.fallbackRateText, "string");
+  assert.ok(shVm.hitRatioPct === null || (shVm.hitRatioPct >= 0 && shVm.hitRatioPct <= 100));
+
+  // 4. Section 3 chart aspect parity: Hourly viewBox width 512 matches Daily 640 under 1.25fr : 1fr grid
+  const hourlyView = monitorViewModel.buildMonitorHourlyChartView(createRichStatsSnapshot(), null);
+  assert.equal(hourlyView.chart.width, 512);
+  assert.equal(hourlyView.chart.height, 240);
+  assert.match(appSrc, /mon-chart-card/);
+  assert.match(appSrc, /mon-chart-toolbar--split/);
+
+  // 5. Patrol matrix table prevents ms / widow-character wrapping
+  assert.match(patrolCardSrc, /mon-table--patrol/);
+  assert.match(patrolCardSrc, /mon-patrol-toolbar/);
+  assert.match(monitorCss, /\.mon-table--patrol\s+td:nth-child\(1\)/);
+
+  // 6. Responsive KPI grid keeps 5-col down to 1180px and uses 6-col bento below 1180px (zero 3+2 orphan hole)
+  assert.match(monitorCss, /@media\s*\(max-width:\s*1179px\)\s*\{[\s\S]*?\.mon-kpi-grid\s*\{[\s\S]*?repeat\(6,/);
+});
+
+test("v0.1.12 Joint Review (J-R1..J-R4 & J-R6.3): upstream 429 retention, unauthenticated UA anti-blinding, legacy synthetic honesty, historical TikTok proxy immutability, and Shanghai 4-state versions", () => {
+  const idlePool = (limit, qLimit) => ({
+    active: 0, queued: 0, concurrency_limit: limit, queue_limit: qLimit,
+    waited: 0, granted: 10, timeout: 0, full: 0, canceled: 0, wait_ms_total: 0, wait_ms_max: 0,
+  });
+  const idleSlot = (limit) => ({
+    enabled: true, active: 0, waiting: 0, concurrency_limit: limit,
+    total: { acquired_count: 10, wait_count: 0, canceled_count: 0, wait_ms_total: 0, wait_ms_max: 0 },
+  });
+  const rawBase = createRichStatsSnapshot();
+  const base = createRichStatsSnapshot({
+    admission: {
+      fast: idlePool(16, 64), resolve: idlePool(8, 32), coalesce: idlePool(32, 0),
+      slow: idlePool(4, 16), generic_slow: idlePool(2, 8), owner: idlePool(8, 32),
+    },
+    ytdlp: idleSlot(4),
+    ytdlp_generic: idleSlot(2),
+    shanghai: {
+      ...rawBase.shanghai,
+      queued_tasks: 0,
+      pending_tasks: 0,
+      total: { ...rawBase.shanghai.total, hits: 20, fallbacks: 0, queue_timeouts: 0 },
+    },
+  });
+
+  // --- J-R1: Mixed upstream 429 (3) + local admission 429 (2) + OK (5) ---
+  // Only admission_rate_limited (2) is excluded; upstream_rate_limited (3) remains an SLA failure -> 5/8 = 62.5%!
+  const jr1Snap = {
+    ...base,
+    requests: {
+      ...base.requests,
+      total: 10,
+      by_channel: { anonymous: 10, owner: 0 },
+      failure_attribution: {
+        admission_429: 2,
+        upstream_429: 3,
+        circuit_open: 0,
+        platform_disabled: 0,
+        client_4xx: 0,
+        upstream_failure: 0,
+      },
+      by_platform_code_channel: [
+        { platform: "instagram", code: "OK", channel: "anonymous", count: 5 },
+        { platform: "instagram", code: "RATE_LIMITED", channel: "anonymous", count: 5 },
+      ],
+      admission_429_by_platform: [
+        { platform: "instagram", channel: "anonymous", count: 2 },
+      ],
+    },
+    daily: base.daily.map((d, idx) =>
+      idx < base.daily.length - 1
+        ? d
+        : {
+            ...d,
+            total: 10,
+            ok: 5,
+            failed: 5,
+            by_platform: {
+              instagram: {
+                total: 10,
+                ok: 5,
+                failed: 5,
+                by_code: { OK: 5, RATE_LIMITED: 5 },
+                admission_rate_limited: 2,
+                upstream_rate_limited: 3,
+                p95_ms: 350,
+              },
+            },
+          },
+    ),
+  };
+  assert.equal(statsTypes.isValidStatsSnapshot(jr1Snap), true);
+  const jr1Today = statsTypes.computeTodayVsYesterday(jr1Snap);
+  assert.equal(jr1Today.effectiveOk, 5);
+  assert.equal(jr1Today.effectiveTotal, 8);
+  assert.equal(jr1Today.effectiveSuccessRate, 62.5);
+  assert.equal(jr1Today.exclusionBreakdown.admissionRateLimited, 2);
+  assert.equal(jr1Today.exclusionBreakdown.upstreamRateLimited, 3);
+  assert.equal(jr1Today.exclusionBreakdown.unattributedRateLimited, 0);
+  const jr1Health = monitorViewModel.evaluateMonitorHealthAndAlerts(jr1Snap);
+  assert.equal(jr1Health.level, "critical");
+  assert.ok(jr1Health.alerts.some((a) => a.code === "EFFECTIVE_RATE_CRITICAL"));
+
+  // since_start view also separates local admission_429_by_platform from upstream 429!
+  const jr1SinceStart = statsTypes.aggregatePlatformHealth(jr1Snap, "since_start");
+  const igSince = jr1SinceStart.find((r) => r.platform === "instagram");
+  assert.ok(igSince);
+  assert.equal(igSince.effectiveOk, 5);
+  assert.equal(igSince.effectiveTotal, 8);
+  assert.equal(igSince.effectiveSuccessRate, 62.5);
+  assert.equal(igSince.exclusionBreakdown.admissionRateLimited, 2);
+  assert.equal(igSince.exclusionBreakdown.upstreamRateLimited, 3);
+
+  // Legacy unattributed RATE_LIMITED (no admission/upstream split) is conservatively NOT silently excluded
+  const legacy429Eff = statsTypes.computeEffectiveSuccessRate(5, 10, { OK: 5, RATE_LIMITED: 5 });
+  assert.equal(legacy429Eff.excludedCount, 0);
+  assert.equal(legacy429Eff.effectiveTotal, 10);
+  assert.equal(legacy429Eff.effectiveSuccessRate, 50);
+  assert.equal(legacy429Eff.exclusionBreakdown.unattributedRateLimited, 5);
+
+  // --- J-R2: Unauthenticated spoofed Patrol UA cannot hide failures or blind alerts ---
+  const jr2Snap = {
+    ...base,
+    daily: base.daily.map((d, idx) =>
+      idx < base.daily.length - 1
+        ? d
+        : {
+            ...d,
+            total: 25,
+            ok: 5,
+            failed: 20,
+            synthetic_probe_total: 20,
+            synthetic_probe_ok: 0,
+            synthetic_probe_failed: 20,
+            by_platform: {
+              douyin: {
+                total: 25,
+                ok: 5,
+                failed: 20,
+                by_code: { OK: 5, UPSTREAM_UNAVAILABLE: 20 },
+                synthetic_total: 20,
+                synthetic_ok: 0,
+                synthetic_failed: 20,
+                synthetic_by_code: { UPSTREAM_UNAVAILABLE: 20 },
+                p95_ms: 400,
+              },
+            },
+          },
+    ),
+  };
+  const jr2Today = statsTypes.computeTodayVsYesterday(jr2Snap);
+  assert.equal(jr2Today.total, 25);
+  assert.equal(jr2Today.ok, 5);
+  assert.equal(jr2Today.effectiveOk, 5);
+  assert.equal(jr2Today.effectiveTotal, 25, "spoofed unauthenticated Patrol UA MUST NOT be excluded from authoritative SLA");
+  assert.equal(jr2Today.effectiveSuccessRate, 20);
+  assert.equal(jr2Today.organicTotal, 5);
+  assert.equal(jr2Today.organicOk, 5);
+  assert.equal(jr2Today.organicHeuristicRate, 100);
+  const jr2Health = monitorViewModel.evaluateMonitorHealthAndAlerts(jr2Snap);
+  assert.equal(jr2Health.level, "critical");
+  assert.equal(jr2Health.primaryNodeStatus, "offline");
+  assert.ok(jr2Health.alerts.some((a) => a.code === "EFFECTIVE_RATE_CRITICAL"));
+
+  // --- J-R3: Legacy schema_version=1 snapshot missing synthetic_probe_ok/failed never fabricates 100% ---
+  const jr3Snap = {
+    ...base,
+    daily: base.daily.map((d, idx) =>
+      idx < base.daily.length - 1
+        ? d
+        : {
+            ...d,
+            total: 20,
+            ok: 10,
+            failed: 10,
+            synthetic_probe_total: 10,
+            synthetic_probe_ok: 0,
+            synthetic_probe_failed: 0,
+            by_platform: {
+              douyin: {
+                total: 20,
+                ok: 10,
+                failed: 10,
+                by_code: { OK: 10, UPSTREAM_UNAVAILABLE: 10 },
+                p95_ms: 200,
+              },
+            },
+          },
+    ),
+  };
+  const jr3Today = statsTypes.computeTodayVsYesterday(jr3Snap);
+  assert.equal(jr3Today.syntheticBreakdownComplete, false);
+  assert.equal(jr3Today.syntheticStatus, "incomplete_legacy");
+  assert.equal(jr3Today.syntheticProbeOk, null);
+  assert.equal(jr3Today.syntheticProbeFailed, null);
+  assert.equal(jr3Today.organicOk, null);
+  assert.equal(jr3Today.organicFailed, null);
+  assert.equal(jr3Today.organicHeuristicRate, null, "legacy incomplete snapshot must report unknown organic rate instead of 100%");
+  assert.equal(jr3Today.effectiveOk, 10);
+  assert.equal(jr3Today.effectiveTotal, 20);
+  assert.equal(jr3Today.effectiveSuccessRate, 50);
+
+  // --- J-R4: Toggling current stats.tiktok.proxy_configured NEVER mutates historical day SLA ---
+  const histDaily = base.daily.map((d, idx) => {
+    if (idx === base.daily.length - 2) {
+      return {
+        ...d,
+        total: 10,
+        ok: 5,
+        failed: 5,
+        by_platform: {
+          douyin: { total: 5, ok: 5, failed: 0, by_code: { OK: 5 }, p95_ms: 100 },
+          // Recorded at request time when proxy was OFF: egress_restricted = 5
+          tiktok: { total: 5, ok: 0, failed: 5, by_code: { UPSTREAM_BLOCKED: 5 }, egress_restricted: 5, p95_ms: 300 },
+        },
+      };
+    }
+    if (idx === base.daily.length - 1) {
+      return {
+        ...d,
+        total: 10,
+        ok: 10,
+        failed: 0,
+        by_platform: {
+          douyin: { total: 10, ok: 10, failed: 0, by_code: { OK: 10 }, p95_ms: 100 },
+        },
+      };
+    }
+    return d;
+  });
+  const jr4False = { ...base, daily: histDaily, tiktok: { proxy_configured: false, transport_mode: "chrome150", hydration_ok: 0, waf_blocked: 5, content_not_found: 0, play_302_ok: 0, play_302_failed: 0 } };
+  const jr4True = { ...base, daily: histDaily, tiktok: { proxy_configured: true, transport_mode: "chrome150", hydration_ok: 10, waf_blocked: 0, content_not_found: 0, play_302_ok: 10, play_302_failed: 0 } };
+  const tv4False = statsTypes.computeTodayVsYesterday(jr4False);
+  const tv4True = statsTypes.computeTodayVsYesterday(jr4True);
+  assert.equal(tv4False.yesterdayEffectiveSuccessRate, 100);
+  assert.equal(tv4True.yesterdayEffectiveSuccessRate, 100, "changing current proxy_configured must NOT alter recorded historical yesterday SLA");
+  assert.equal(tv4False.deltaEffectiveRatePct, tv4True.deltaEffectiveRatePct);
+
+  // Legacy daily TikTok bucket without point-in-time egress attribution is ALSO immune to current proxy toggle
+  const legacyHistDaily = histDaily.map((d, idx) =>
+    idx !== histDaily.length - 2
+      ? d
+      : {
+          ...d,
+          by_platform: {
+            ...d.by_platform,
+            tiktok: { total: 5, ok: 0, failed: 5, by_code: { UPSTREAM_BLOCKED: 5 }, p95_ms: 300 },
+          },
+        },
+  );
+  const legFalse = statsTypes.computeTodayVsYesterday({ ...jr4False, daily: legacyHistDaily });
+  const legTrue = statsTypes.computeTodayVsYesterday({ ...jr4True, daily: legacyHistDaily });
+  assert.equal(legFalse.yesterdayEffectiveSuccessRate, 50);
+  assert.equal(legTrue.yesterdayEffectiveSuccessRate, 50, "legacy unattributed TikTok history must not fluctuate when current proxy toggles");
+
+  // --- J-R6.3: Shanghai 4-state version semantics (match / independent-no-alert / unknown / split + mixed split+unknown) ---
+  const splitWithUnknownSnap = {
+    ...base,
+    runtime: { ...base.runtime, version: "2116e38829acb9c6551a17c985e016f627771980" },
+    shanghai: {
+      ...base.shanghai,
+      connected_nodes: 2,
+      waiting_workers: 4,
+      worker_versions: [
+        { version: "2116e38829acb9c6551a17c985e016f627771980", connected_nodes: 1, waiting_workers: 2, pending_tasks: 0 },
+        { version: "unknown", connected_nodes: 1, waiting_workers: 2, pending_tasks: 0 },
+      ],
+    },
+  };
+  const splitSh = monitorViewModel.summarizeShanghaiNodeHealth(splitWithUnknownSnap);
+  assert.equal(splitSh.versionDriftKind, "split");
+  assert.equal(splitSh.hasPrimaryVersionDelta, false);
+  const splitHealth = monitorViewModel.evaluateMonitorHealthAndAlerts(splitWithUnknownSnap);
+  const splitAlert = splitHealth.alerts.find((a) => a.code === "SHANGHAI_VERSION_SPLIT");
+  assert.ok(splitAlert);
+  assert.match(splitAlert.detail, /未知版本|unknown/, "split alert must also disclose unknown nodes when both coexist");
+
+  const indepSnap = {
+    ...base,
+    runtime: { ...base.runtime, version: "2116e38829acb9c6551a17c985e016f627771980" },
+    shanghai: {
+      ...base.shanghai,
+      connected_nodes: 2,
+      waiting_workers: 4,
+      worker_versions: [
+        { version: "f5c291a000000000000000000000000000000000", connected_nodes: 2, waiting_workers: 4, pending_tasks: 0 },
+      ],
+    },
+  };
+  const indepSh = monitorViewModel.summarizeShanghaiNodeHealth(indepSnap);
+  assert.equal(indepSh.hasPrimaryVersionDelta, true);
+  assert.equal(indepSh.hasVersionDrift, false);
+  assert.equal(indepSh.workerVersions[0].alignment, "independent");
+  assert.equal(
+    monitorViewModel.evaluateMonitorHealthAndAlerts(indepSnap).alerts.some((a) => a.code.startsWith("SHANGHAI_VERSION_")),
+    false,
+  );
 });

@@ -93,7 +93,7 @@ function makeBaseSnapshot(overrides = {}) {
         latency_ms: { p50_ms: 100, p95_ms: 400, max_ms: 1200 },
         by_platform: {
           bilibili: { total: 60, ok: 56, failed: 4, p95_ms: 320, by_code: { UPSTREAM_TIMEOUT: 4 } },
-          douyin: { total: 40, ok: 34, failed: 6, p95_ms: 410, by_code: { RATE_LIMITED: 6 } },
+          douyin: { total: 40, ok: 34, failed: 6, p95_ms: 410, by_code: { RATE_LIMITED: 6 }, admission_rate_limited: 6 },
         },
       },
       {
@@ -106,7 +106,7 @@ function makeBaseSnapshot(overrides = {}) {
         latency_ms: { p50_ms: 95, p95_ms: 360, max_ms: 980 },
         by_platform: {
           bilibili: { total: 90, ok: 87, failed: 3, p95_ms: 280, by_code: { UPSTREAM_TIMEOUT: 3 } },
-          douyin: { total: 60, ok: 54, failed: 6, p95_ms: 350, by_code: { RATE_LIMITED: 5, UPSTREAM_BLOCKED: 1 } },
+          douyin: { total: 60, ok: 54, failed: 6, p95_ms: 350, by_code: { RATE_LIMITED: 5, UPSTREAM_BLOCKED: 1 }, admission_rate_limited: 5 },
         },
       },
     ],
@@ -432,7 +432,7 @@ test("trend chart normalization, KPI derivations, runtime switches & platform so
         latency_ms: { p50_ms: 88, p95_ms: 310, max_ms: 900 },
         by_platform: {
           bilibili: { total: 60, ok: 58, failed: 2, p95_ms: 210, by_code: { UPSTREAM_TIMEOUT: 2 } },
-          douyin: { total: 40, ok: 34, failed: 6, p95_ms: 410, by_code: { RATE_LIMITED: 6 } },
+          douyin: { total: 40, ok: 34, failed: 6, p95_ms: 410, by_code: { RATE_LIMITED: 6 }, admission_rate_limited: 6 },
         },
       },
     ],
@@ -468,11 +468,12 @@ test("trend chart normalization, KPI derivations, runtime switches & platform so
   assert.equal(kpi.cacheHitRateText, "75.0%");
   assert.equal(kpi.cacheStaleHits, 7);
 
-  // Runtime switches matrix (11 flags)
+  // Runtime switches matrix (12 flags including ejs_mode for clean 4x3 grid)
   const switches = vm.buildRuntimeSwitchRows(snap);
-  assert.equal(switches.length, 11);
+  assert.equal(switches.length, 12);
   assert.equal(switches[0].copyable, true);
   assert.equal(switches[5].tone, "accent");
+  assert.equal(switches[11].key, "ejs_mode");
 
   // Platform sorting & helpers
   const byEffDesc = vm.buildSortedPlatformHealthRows(snap, "today", "effectiveSuccessRate", "desc");
@@ -544,7 +545,8 @@ test("B1: TikTok risk and Shanghai detailed telemetry view-models & rolling vali
   assert.equal(xhsRow?.valueText, "chrome150");
   assert.equal(xhsRow?.tone, "accent");
 
-  const tkWafBlocked = vm.buildTikTokRiskViewModel({
+  // Unproxied TikTok datacenter WAF is known egress-restricted (calm muted, no false danger alert)
+  const tkUnproxiedWaf = vm.buildTikTokRiskViewModel({
     proxy_configured: false,
     transport_mode: "standard",
     hydration_ok: 1,
@@ -553,15 +555,32 @@ test("B1: TikTok risk and Shanghai detailed telemetry view-models & rolling vali
     play_302_ok: 0,
     play_302_failed: 2,
   });
-  assert.equal(tkWafBlocked.transportMode, "standard");
-  assert.equal(tkWafBlocked.transportLabel, "传输栈：standard");
-  assert.equal(tkWafBlocked.transportTone, "muted");
-  assert.equal(tkWafBlocked.statusTone, "danger");
-  assert.equal(tkWafBlocked.wafTone, "danger");
-  assert.equal(tkWafBlocked.play302FailTone, "danger");
-  assert.equal(tkWafBlocked.hasFinalizeTelemetry, false);
-  assert.equal(tkWafBlocked.finalizeTotal, 0);
-  assert.equal(tkWafBlocked.finalizeSuccessRateText, "—");
+  assert.equal(tkUnproxiedWaf.transportMode, "standard");
+  assert.equal(tkUnproxiedWaf.transportLabel, "传输栈：standard");
+  assert.equal(tkUnproxiedWaf.transportTone, "muted");
+  assert.equal(tkUnproxiedWaf.isKnownEgressRestricted, true);
+  assert.equal(tkUnproxiedWaf.statusTone, "muted");
+  assert.equal(tkUnproxiedWaf.alertSeverity, "none");
+  assert.equal(tkUnproxiedWaf.wafTone, "muted");
+  assert.equal(tkUnproxiedWaf.play302FailTone, "danger");
+  assert.equal(tkUnproxiedWaf.hasFinalizeTelemetry, false);
+  assert.equal(tkUnproxiedWaf.finalizeTotal, 0);
+  assert.equal(tkUnproxiedWaf.finalizeSuccessRateText, "—");
+
+  // Proxied TikTok hitting sustained WAF (>=3 & >=hydration_ok) escalates to danger
+  const tkProxiedWafBlocked = vm.buildTikTokRiskViewModel({
+    proxy_configured: true,
+    transport_mode: "chrome150",
+    hydration_ok: 1,
+    waf_blocked: 5,
+    content_not_found: 0,
+    play_302_ok: 0,
+    play_302_failed: 2,
+  });
+  assert.equal(tkProxiedWafBlocked.isKnownEgressRestricted, false);
+  assert.equal(tkProxiedWafBlocked.statusTone, "danger");
+  assert.equal(tkProxiedWafBlocked.alertSeverity, "danger");
+  assert.equal(tkProxiedWafBlocked.wafTone, "danger");
 
   const tkRouteCOnly = vm.buildTikTokRiskViewModel({
     proxy_configured: false,
