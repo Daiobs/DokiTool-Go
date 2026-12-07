@@ -497,6 +497,27 @@ export function useVideoParser(options: {
     });
   }
 
+  async function requestStandardParseWithRetry(
+    url: string,
+    run: number,
+    controller: AbortController,
+    signal?: AbortSignal,
+  ): Promise<UnifiedMedia> {
+    const activeSignal = signal ?? controller.signal;
+    return withRateLimitRetry(
+      () => requestStandardParse(url, activeSignal),
+      activeSignal,
+      (sec) => {
+        if (run === generation && !controller.signal.aborted) {
+          parseStatusText.value =
+            options.locale.value === "en"
+              ? `Rate limited — retrying automatically in ${sec}s…`
+              : `请求较频繁，${sec} 秒后自动重试…`;
+        }
+      },
+    );
+  }
+
   async function parseTikTokWithHelper(
     url: string,
     run: number,
@@ -511,7 +532,8 @@ export function useVideoParser(options: {
       isCurrent: () => run === generation && !controller.signal.aborted,
       pingExtension,
       parseTikTokViaExtension,
-      requestStandardParse,
+      requestStandardParse: (targetUrl, sig) =>
+        requestStandardParseWithRetry(targetUrl, run, controller, sig),
       onStageChange: (_stage, statusText) => {
         if (run === generation && !controller.signal.aborted) {
           parseStatusText.value = statusText;
@@ -591,17 +613,7 @@ export function useVideoParser(options: {
             status: 400,
             isMismatch: true,
           };
-          if (parseErrorRetryAfter.value && parseErrorRetryAfter.value > 0) {
-        startRetryCooldown(parseErrorRetryAfter.value);
-      } else if (
-        parseErrorStatus.value === 429 ||
-        parseErrorCode.value === "RATE_LIMITED" ||
-        parseErrorCode.value === "UPSTREAM_BLOCKED" ||
-        parseErrorCode.value === "CONTENT_UNAVAILABLE"
-      ) {
-        startRetryCooldown(5);
-      }
-      showToast(parseError.value, "error");
+          showToast(parseError.value, "error");
           return;
         }
       }
@@ -626,18 +638,7 @@ export function useVideoParser(options: {
           options.locale.value === "en"
             ? "Detecting platform & extracting watermark-free media…"
             : "正在识别链接并提取无水印媒体信息…";
-        const data = await withRateLimitRetry(
-          () => requestStandardParse(url, controller.signal),
-          controller.signal,
-          (sec) => {
-            if (run === generation && !controller.signal.aborted) {
-              parseStatusText.value =
-                options.locale.value === "en"
-                  ? `Rate limited — retrying automatically in ${sec}s…`
-                  : `请求较频繁，${sec} 秒后自动重试…`;
-            }
-          },
-        );
+        const data = await requestStandardParseWithRetry(url, run, controller);
         if (run === generation && !controller.signal.aborted)
           videoStore.setResult(data);
       }

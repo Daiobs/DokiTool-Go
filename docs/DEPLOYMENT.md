@@ -115,8 +115,8 @@
        DOKITOOL_YOUTUBE_HELPER=true \
        <new_release_dir>/bin/dokitool runtime-pins --verify-env
        ```
-     - 确认返回 `verify_env.ok=true` 且 `verify_env.status="verified"`（可通过追加 `--require-any` 防止全空环境变量静默跳过校验）后再随切换窗口原子更新运行时软链并重启服务；`deploy.sh` 与 `rollback.sh` 切服前亦会按非敏感白名单（仅限 9 个 `DOKITOOL_YTDLP_*` / `DOKITOOL_YOUTUBE_HELPER` / `DOKITOOL_DENO_BINARY` / `DOKITOOL_EJS_DIR` 键，绝不 `source` 或读取令牌/代理凭据）离线预检目标二进制的 `runtime-pins --verify-env`；
-     - `EXPECT_YOUTUBE_HELPER` 默认为 `auto`（优先以非敏感 drop-in 静态配置为第一信号、切前 `/api/youtube/finalize` 活体探测为第二信号；`/etc/dokitool/release.conf` 中显式配置的 `EXPECT_YOUTUBE_HELPER=1/0` 保持最高优先级）；生产主节点仍建议显式配置 `EXPECTED_PLATFORMS=16` 与 `EXPECT_YOUTUBE_HELPER=1`，确保任意平台数跌落（如 `16 -> 11`）或 `/api/youtube/finalize` 静默失活都能在切换后立即 fail-closed 并自动回滚；
+     - 确认返回 `verify_env.ok=true` 且 `verify_env.status="verified"`（可通过追加 `--require-any` 防止全空环境变量静默跳过校验）后再随切换窗口原子更新运行时软链并重启服务；`deploy.sh` 与 `rollback.sh` 切服前亦会按非敏感白名单（扫描主 unit 文件及 systemd drop-in 中的 9 个 `DOKITOOL_YTDLP_*` / `DOKITOOL_YOUTUBE_HELPER` / `DOKITOOL_DENO_BINARY` / `DOKITOOL_EJS_DIR` 键，绝不 `source` 或读取令牌/代理凭据）离线预检目标二进制的 `runtime-pins --verify-env`；
+     - `EXPECT_YOUTUBE_HELPER` 默认为 `auto`（优先以主 unit 文件及非敏感 drop-in 静态配置为第一信号、切前 `/api/youtube/finalize` 活体探测为第二信号；`/etc/dokitool/release.conf` 中显式配置的 `EXPECT_YOUTUBE_HELPER=1/0/auto` 均受支持且显式 `1/0` 保持最高优先级）；生产主节点仍建议显式配置 `EXPECTED_PLATFORMS=16` 与 `EXPECT_YOUTUBE_HELPER=1`，确保任意平台数跌落（如 `16 -> 11`）或 `/api/youtube/finalize` 静默失活都能在切换后立即 fail-closed 并自动回滚；
      - 回滚涉及 `runtime_pins=true` 的跨版本切换时，**必须先将运行时软链原子切回上一版保留目录**（可用旧版 `<prev_binary> runtime-pins --verify-env` 离线复验匹配），再执行 `ops/release/rollback.sh`。
 2. **产物校验与不可变目录落盘**：
    - 验证 `release-manifest.json` 及全部待部署产物通过 OpenSSH Ed25519 离线验签和/或 SLSA v1 验签与 SHA-256/体积核对；

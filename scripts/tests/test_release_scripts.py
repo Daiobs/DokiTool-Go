@@ -1467,6 +1467,119 @@ exec /bin/ln "$@"
             )
             self.assertEqual(dep_override.returncode, 0, msg=f"stdout:\n{dep_override.stdout}\nstderr:\n{dep_override.stderr}")
 
+        # 4. P1-185-1 & P2-185-1 regressions:
+        #    (a) Explicit `EXPECT_YOUTUBE_HELPER=auto` in release.conf is accepted by BOTH deploy.sh & rollback.sh,
+        #        while invalid values still fail closed.
+        #    (b) Main systemd unit file (<dropin_parent>/<service_name>) is scanned as base layer before drop-in
+        #        overrides with identical 9-key allowlist & zero secret leakage.
+        with tempfile.TemporaryDirectory() as td3:
+            tmp3 = Path(td3)
+            sb3 = self._setup_sandbox(tmp3, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+            conf_path3 = Path(sb3["env"]["DOKITOOL_RELEASE_CONF"])  # type: ignore[index]
+            base_conf3 = conf_path3.read_text(encoding="utf-8")
+            dropin_dir3 = Path(sb3["dropin_dir"])  # type: ignore[arg-type]
+
+            # Write invalid value -> both deploy.sh and rollback.sh reject it cleanly
+            conf_path3.write_text(base_conf3 + "EXPECT_YOUTUBE_HELPER=bogus\n", encoding="utf-8")
+            conf_path3.chmod(0o644)
+            for script_path, args in (
+                (DEPLOY_SCRIPT, ["--release", "v0.1.0"]),
+                (ROLLBACK_SCRIPT, [OLD_SHA]),
+            ):
+                bad = subprocess.run(
+                    ["bash", str(script_path), *args],
+                    env=sb3["env"],  # type: ignore[arg-type]
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertIn("EXPECT_YOUTUBE_HELPER must be auto, 0, 1, false, or true", bad.stderr)
+
+            # Write explicit EXPECT_YOUTUBE_HELPER=auto in release.conf + main unit file base layer
+            conf_path3.write_text(base_conf3 + "EXPECT_YOUTUBE_HELPER=auto\n", encoding="utf-8")
+            conf_path3.chmod(0o644)
+
+            secret_unit = "dokitool-main-unit-secret-token-888"
+            main_unit_file = dropin_dir3.parent / "dokitool-go.service"
+            main_unit_file.write_text(
+                "[Service]\n"
+                f"Environment=DOKITOOL_OWNER_TOKEN={secret_unit} DOKITOOL_YTDLP_X_ENABLED=true DOKITOOL_YOUTUBE_HELPER=true\n",
+                encoding="utf-8",
+            )
+            # Drop-in overrides DOKITOOL_YOUTUBE_HELPER back to false while keeping DOKITOOL_YTDLP_X_ENABLED from main unit
+            (dropin_dir3 / "a10-override.conf").write_text(
+                "[Service]\nEnvironment=DOKITOOL_YOUTUBE_HELPER=false\n",
+                encoding="utf-8",
+            )
+
+            env_dump3 = tmp3 / "state" / "main-unit-preflight-env.log"
+
+            def _make_dump_bin(sha: str) -> bytes:
+                return (
+                    "#!/usr/bin/env bash\n"
+                    f"if [ \"${{1:-}}\" = \"version\" ]; then echo '{sha}'; exit 0; fi\n"
+                    "if [ \"${1:-}\" = \"runtime-pins\" ] && [ \"${2:-}\" = \"--verify-env\" ]; then\n"
+                    f"  env | sort > '{env_dump3}'\n"
+                    "  printf '{\"verify_env\":{\"ok\":true,\"status\":\"verified\",\"checked_count\":1}}\\n'\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "exit 0\n"
+                ).encode("utf-8")
+
+            new_bin3 = _make_dump_bin(NEW_SHA)
+            (tmp3 / "artifacts" / "dokitool").write_bytes(new_bin3)
+            mf3_path = tmp3 / "artifacts" / "release-manifest.json"
+            mf3 = json.loads(mf3_path.read_text(encoding="utf-8"))
+            mf3["artifacts"]["dokitool"]["sha256"] = _sha256_bytes(new_bin3)
+            mf3["artifacts"]["dokitool"]["size_bytes"] = len(new_bin3)
+            mf3_path.write_text(json.dumps(mf3, indent=2), encoding="utf-8")
+
+            old_bin3 = _make_dump_bin(OLD_SHA)
+            old_dir3 = Path(sb3["releases_root"]) / OLD_SHA  # type: ignore[operator]
+            (old_dir3 / "bin" / "dokitool").write_bytes(old_bin3)
+            (old_dir3 / "bin" / "dokitool").chmod(0o755)
+            old_mf3 = json.loads((old_dir3 / "release-manifest.json").read_text(encoding="utf-8"))
+            old_mf3["artifacts"]["dokitool"]["sha256"] = _sha256_bytes(old_bin3)
+            old_mf3["artifacts"]["dokitool"]["size_bytes"] = len(old_bin3)
+            (old_dir3 / "release-manifest.json").write_text(json.dumps(old_mf3, indent=2), encoding="utf-8")
+
+            env_auto3 = dict(sb3["env"])  # type: ignore[arg-type]
+            env_auto3["MOCK_YT_FINALIZE_CODE"] = "SERVICE_NOT_CONFIGURED"
+
+            dep_auto_conf = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=env_auto3,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(dep_auto_conf.returncode, 0, msg=f"stdout:\n{dep_auto_conf.stdout}\nstderr:\n{dep_auto_conf.stderr}")
+            self.assertIn("EXPECT_YOUTUBE_HELPER=auto resolved to 0", dep_auto_conf.stdout)
+            self.assertNotIn(secret_unit, dep_auto_conf.stdout + dep_auto_conf.stderr)
+            dumped = env_dump3.read_text(encoding="utf-8")
+            self.assertIn("DOKITOOL_YTDLP_X_ENABLED=true", dumped)
+            self.assertIn("DOKITOOL_YOUTUBE_HELPER=false", dumped)
+            self.assertNotIn("DOKITOOL_OWNER_TOKEN", dumped)
+            self.assertNotIn(secret_unit, dumped)
+
+            env_dump3.unlink()
+            rb_auto_conf = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                env=env_auto3,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rb_auto_conf.returncode, 0, msg=f"stdout:\n{rb_auto_conf.stdout}\nstderr:\n{rb_auto_conf.stderr}")
+            self.assertIn("EXPECT_YOUTUBE_HELPER=auto resolved to 0", rb_auto_conf.stdout)
+            self.assertNotIn(secret_unit, rb_auto_conf.stdout + rb_auto_conf.stderr)
+            rb_dumped = env_dump3.read_text(encoding="utf-8")
+            self.assertIn("DOKITOOL_YTDLP_X_ENABLED=true", rb_dumped)
+            self.assertIn("DOKITOOL_YOUTUBE_HELPER=false", rb_dumped)
+            self.assertNotIn("DOKITOOL_OWNER_TOKEN", rb_dumped)
+            self.assertNotIn(secret_unit, rb_dumped)
+
 
 if __name__ == "__main__":
     unittest.main()

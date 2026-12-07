@@ -303,8 +303,8 @@ for int_key in ("EXPECTED_PLATFORMS", "MIN_PLATFORMS"):
             sys.exit(1)
 
 if "EXPECT_YOUTUBE_HELPER" in found and found["EXPECT_YOUTUBE_HELPER"]:
-    if found["EXPECT_YOUTUBE_HELPER"].lower() not in ("0", "1", "false", "true"):
-        print(f"Error: EXPECT_YOUTUBE_HELPER must be 0, 1, false, or true in {conf_path}", file=sys.stderr)
+    if found["EXPECT_YOUTUBE_HELPER"].lower() not in ("auto", "0", "1", "false", "true"):
+        print(f"Error: EXPECT_YOUTUBE_HELPER must be auto, 0, 1, false, or true in {conf_path}", file=sys.stderr)
         sys.exit(1)
 
 if "VERIFY_MODE" in found and found["VERIFY_MODE"]:
@@ -946,11 +946,12 @@ log "Manifest, archive member safety, and per-file SHA-256 verification passed (
 # Security boundary: NEVER `source` or read arbitrary Environment/EnvironmentFile
 # entries (which may contain DOKITOOL_OWNER_TOKEN, API keys, or authenticated
 # proxy URLs). Only inspect the 9 explicit non-sensitive runtime-pin keys from
-# static systemd drop-ins and pass ONLY those keys to `dokitool runtime-pins --verify-env`
-# without echoing any values.
+# the main systemd unit (base layer) and static drop-ins, and pass ONLY those
+# keys to `dokitool runtime-pins --verify-env` without echoing any values.
 chmod 0755 "${STAGE_DIR}/dokitool"
 YT_HELPER_SIGNAL1="$(
   DROPIN_DIR_ENV="$SYSTEMD_DROPIN_DIR" \
+  SERVICE_NAME_ENV="$SERVICE_NAME" \
   BIN_PATH_ENV="${STAGE_DIR}/dokitool" \
   "$PYTHON_BIN" - <<'PY'
 import json
@@ -1017,49 +1018,58 @@ def read_env_file_allowlisted(raw_path: str, filtered: dict[str, str]) -> None:
         accept_pair(filtered, k, strip_outer_quotes(v.strip()))
 
 dropin_dir = Path(os.environ["DROPIN_DIR_ENV"])
-inline_filtered: dict[str, str] = {}
-file_filtered: dict[str, str] = {}
+service_name = os.environ.get("SERVICE_NAME_ENV", "").strip()
+unit_files: list[Path] = []
+if service_name and "/" not in service_name and "\\" not in service_name and service_name not in (".", ".."):
+    if dropin_dir.name == f"{service_name}.d":
+        base_unit = dropin_dir.parent / service_name
+        if not base_unit.is_symlink() and base_unit.is_file():
+            unit_files.append(base_unit)
 if dropin_dir.is_dir():
     for conf in sorted(dropin_dir.glob("*.conf"), key=lambda p: p.name.encode("utf-8")):
-        if conf.is_symlink() or not conf.is_file():
+        if not conf.is_symlink() and conf.is_file():
+            unit_files.append(conf)
+
+inline_filtered: dict[str, str] = {}
+file_filtered: dict[str, str] = {}
+for conf in unit_files:
+    try:
+        lines = conf.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        continue
+    in_service = False
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
             continue
-        try:
-            lines = conf.read_text(encoding="utf-8", errors="ignore").splitlines()
-        except OSError:
+        if line.startswith("[") and line.endswith("]"):
+            in_service = line.lower() == "[service]"
             continue
-        in_service = False
-        for raw in lines:
-            line = raw.strip()
-            if not line or line.startswith("#") or line.startswith(";"):
+        if not in_service:
+            continue
+        m_env = re.match(r"^Environment\s*=\s*(.*)$", line)
+        if m_env:
+            rhs = m_env.group(1).strip()
+            if not rhs:
+                inline_filtered.clear()
                 continue
-            if line.startswith("[") and line.endswith("]"):
-                in_service = line.lower() == "[service]"
-                continue
-            if not in_service:
-                continue
-            m_env = re.match(r"^Environment\s*=\s*(.*)$", line)
-            if m_env:
-                rhs = m_env.group(1).strip()
-                if not rhs:
-                    inline_filtered.clear()
+            try:
+                tokens = shlex.split(rhs, comments=False, posix=True)
+            except ValueError:
+                tokens = [rhs]
+            for tok in tokens:
+                if "=" not in tok:
                     continue
-                try:
-                    tokens = shlex.split(rhs, comments=False, posix=True)
-                except ValueError:
-                    tokens = [rhs]
-                for tok in tokens:
-                    if "=" not in tok:
-                        continue
-                    k, v = tok.split("=", 1)
-                    accept_pair(inline_filtered, k.strip(), v)
+                k, v = tok.split("=", 1)
+                accept_pair(inline_filtered, k.strip(), v)
+            continue
+        m_ef = re.match(r"^EnvironmentFile\s*=\s*(.*)$", line)
+        if m_ef:
+            rhs = m_ef.group(1).strip()
+            if not rhs:
+                file_filtered.clear()
                 continue
-            m_ef = re.match(r"^EnvironmentFile\s*=\s*(.*)$", line)
-            if m_ef:
-                rhs = m_ef.group(1).strip()
-                if not rhs:
-                    file_filtered.clear()
-                    continue
-                read_env_file_allowlisted(rhs, file_filtered)
+            read_env_file_allowlisted(rhs, file_filtered)
 
 # Systemd evaluates Environment= before EnvironmentFile= (later files override earlier).
 filtered: dict[str, str] = {**inline_filtered, **file_filtered}

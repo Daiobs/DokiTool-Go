@@ -317,6 +317,83 @@ test("Batch 1B [RSI-07]: homepage standard parse retries 429 with backoff, enfor
     parser.inputUrl.value = "https://www.douyin.com/video/7400000000000000789";
     assert.equal(parser.retryCooldownSeconds.value, 0);
 
+    // P1-185-2 regression: local PLATFORM_MISMATCH never starts a retry cooldown
+    parser.currentPlatform.value = "douyin";
+    parser.inputUrl.value = "https://www.bilibili.com/video/BV1xx411c7mD";
+    await parser.parseVideo();
+    assert.equal(parser.parseErrorCode.value, "PLATFORM_MISMATCH");
+    assert.equal(
+      parser.retryCooldownSeconds.value,
+      0,
+      "PLATFORM_MISMATCH local preflight must NOT start retry cooldown",
+    );
+    parser.currentPlatform.value = "all";
+
+    // P2-185-2 regression: TikTok server fallback (without extension) also auto-retries transient 429
+    let tiktokCalls = 0;
+    const prevChrome = globalThis.chrome;
+    globalThis.chrome = undefined;
+    globalThis.fetch = async () => {
+      tiktokCalls += 1;
+      if (tiktokCalls === 1) {
+        return new Response(
+          JSON.stringify({
+            schema_version: "1.0",
+            code: "RATE_LIMITED",
+            error: {
+              code: "RATE_LIMITED",
+              message: "Rate limited",
+              retryable: true,
+              retry_after_seconds: 1,
+            },
+          }),
+          { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "1" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          schema_version: "1.0",
+          code: "OK",
+          data: {
+            platform: "tiktok",
+            content_id: "7400000000000000999",
+            source_url: "https://www.tiktok.com/@demo/video/7400000000000000999",
+            title: "TikTok recovered after 429",
+            items: [
+              {
+                id: "video-1",
+                type: "video",
+                index: 1,
+                state: "ready",
+                default: { variant_id: "v-1", url: "https://v16-webapp.tiktokcdn.com/video.mp4" },
+                variants: [
+                  {
+                    id: "v-1",
+                    state: "ready",
+                    metadata: { has_audio: true, width: 720, height: 1280 },
+                    delivery: {
+                      kind: "file",
+                      sources: [{ url: "https://v16-webapp.tiktokcdn.com/video.mp4" }],
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+    try {
+      parser.inputUrl.value = "https://www.tiktok.com/@demo/video/7400000000000000999";
+      await parser.parseVideo();
+      assert.equal(tiktokCalls, 2, "TikTok server fallback must auto-retry transient 429 via withRateLimitRetry");
+      assert.equal(videoStore.resultData?.title, "TikTok recovered after 429");
+      assert.equal(parser.retryCooldownSeconds.value, 0);
+    } finally {
+      globalThis.chrome = prevChrome;
+    }
+
     // Mounted HeroSection.vue disables retry & submit buttons and shows countdown text
     const HeroSection = await loadSfc(
       new URL("../src/components/HeroSection.vue", import.meta.url),
