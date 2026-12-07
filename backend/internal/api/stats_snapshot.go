@@ -190,6 +190,7 @@ func (s *Stats) Snapshot() StatsSnapshot {
 	cacheSnap := CacheStatsSnapshot{
 		Total: CacheChannelCounts{
 			Hits:               cacheAnon.Hits + cacheOwner.Hits,
+			NegativeHits:       cacheAnon.NegativeHits + cacheOwner.NegativeHits,
 			StaleHits:          cacheAnon.StaleHits + cacheOwner.StaleHits,
 			Misses:             cacheAnon.Misses + cacheOwner.Misses,
 			SingleflightShared: cacheAnon.SingleflightShared + cacheOwner.SingleflightShared,

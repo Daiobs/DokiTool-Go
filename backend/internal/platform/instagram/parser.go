@@ -206,6 +206,7 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 	shortcode, canonicalURL, ok := ExtractPostTarget(source)
 	if !ok {
 		if requiresLoginInstagramURL(source) {
+			unified.MarkContentBoundaryFailure(ctx)
 			return unified.ContractError("UPSTREAM_BLOCKED", instagramLoginBlockedMessage, false), nil
 		}
 		return unified.ContractError("INVALID_INPUT", "请输入有效的 Instagram 帖子或 Reels 链接", false), nil
@@ -217,6 +218,7 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 	}
 
 	opts := ytengine.AdaptOptions{
+		Context:                      ctx,
 		PlatformID:                   "instagram",
 		ContentID:                    shortcode,
 		SourceURL:                    source,
@@ -261,7 +263,11 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 		}()
 	}
 
-	var ytErr error
+	var (
+		ytErr           error
+		ytAdapted       unified.Object
+		ytAdaptedReason unified.FailureReason
+	)
 	if engineReady {
 		info, err := p.engine.Extract(ctx, canonicalURL)
 		if err != nil {
@@ -283,7 +289,12 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 			ytErr = err
 		} else {
 			ytengine.PopulateMissingMP4Sizes(ctx, info, p.sizeProber, opts)
-			adapted := ytengine.AdaptInfo(info, opts, now)
+			// Isolate Stage 1 AdaptInfo's FailureReason sideband so falling back to
+			// native fetch can never leak a stale reason onto the request context.
+			adaptCtx, adaptReason := unified.WithFailureReasonTracker(ctx)
+			adaptOpts := opts
+			adaptOpts.Context = adaptCtx
+			adapted := ytengine.AdaptInfo(info, adaptOpts, now)
 			if unified.Str(adapted["code"]) == "OK" {
 				if nativeCh != nil {
 					ytItems := unified.Slice(unified.Map(adapted["data"])["items"])
@@ -318,8 +329,11 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 				}
 				return adapted, nil
 			}
+			ytAdapted = adapted
+			ytAdaptedReason = adaptReason()
 			if !fetcherReady {
-				return adapted, nil
+				unified.MarkFailureReason(ctx, ytAdaptedReason)
+				return ytAdapted, nil
 			}
 		}
 	}
@@ -359,18 +373,24 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 	var busyEngineErr *ytengine.Error
 	isLocalBusy := errors.As(ytErr, &busyEngineErr) && busyEngineErr.LocalBusy
 	if !isLocalBusy && (nativeLoginRequired || isInstagramLoginRequiredError(ytErr)) {
+		unified.MarkContentBoundaryFailure(ctx)
 		return unified.ContractError("UPSTREAM_BLOCKED", instagramLoginBlockedMessage, false), nil
 	}
 
 	if ytErr != nil {
 		var engineErr *ytengine.Error
 		if errors.As(ytErr, &engineErr) {
+			unified.MarkFailureReason(ctx, engineErr.FailureReason)
 			resp := unified.ContractError(string(engineErr.Code), engineErr.Message, engineErr.Retryable)
 			if engineErr.Retryable && engineErr.RetryAfter > 0 {
 				unified.Map(resp["error"])["retry_after_seconds"] = engineErr.RetryAfter
 			}
 			return resp, nil
 		}
+	}
+	if ytAdapted != nil && unified.Str(ytAdapted["code"]) == "UPSTREAM_BLOCKED" && ytAdaptedReason == unified.FailureReasonContentBoundary {
+		unified.MarkFailureReason(ctx, ytAdaptedReason)
+		return ytAdapted, nil
 	}
 	return unified.ContractError("UPSTREAM_UNAVAILABLE", "当前平台解析服务暂不可用，请稍后重试", true), nil
 }

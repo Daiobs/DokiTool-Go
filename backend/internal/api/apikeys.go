@@ -504,8 +504,8 @@ func (k *apiKeyEntry) recordCachedParseStatus(status int) {
 		return
 	}
 	k.counters.requestsTotal.Add(1)
-	k.counters.cacheHits.Add(1)
 	if status < 400 {
+		k.counters.cacheHits.Add(1)
 		k.counters.ok.Add(1)
 	} else {
 		k.counters.errors.Add(1)

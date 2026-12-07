@@ -332,6 +332,9 @@ func (p *Parser) parseLegacy(ctx context.Context, input string) (unified.Object,
 	} else if lastStatus == 403 || lastStatus == 429 {
 		code = lastStatus
 	}
+	if code == 403 && !fromShortLink && !hasXsecToken(address) {
+		unified.MarkContentBoundaryFailure(ctx)
+	}
 	return legacyResult(code, "未取得可用笔记内容，请检查分享 token 是否有效；来源可能要求验证或暂时限制访问", nil), nil
 }
 

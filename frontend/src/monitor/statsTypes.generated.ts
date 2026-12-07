@@ -40,6 +40,10 @@ export interface RequestFailureAttribution {
   upstream_429: number;
   circuit_open: number;
   platform_disabled: number;
+  service_unconfigured?: number;
+  content_boundary?: number;
+  negative_cache_hit?: number;
+  security_rejected?: number;
   client_4xx: number;
   upstream_failure: number;
 }
@@ -78,6 +82,7 @@ export interface RequestStatsSnapshot {
 
 export interface CacheChannelCounts {
   hits: number;
+  negative_hits?: number;
   stale_hits?: number;
   misses: number;
   singleflight_shared: number;
@@ -430,6 +435,12 @@ export interface DailyPlatformStats {
   upstream_rate_limited?: number;
   egress_restricted?: number;
   egress_proxied_blocked?: number;
+  content_boundary_blocked?: number;
+  security_rejected_blocked?: number;
+  negative_cache_blocked?: number;
+  negative_cache_unavailable?: number;
+  platform_disabled?: number;
+  content_boundary_unavailable?: number;
   synthetic_total?: number;
   synthetic_ok?: number;
   synthetic_failed?: number;

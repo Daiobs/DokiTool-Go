@@ -363,3 +363,64 @@ func MarkCallerScopedFailure(ctx context.Context) {
 		tracker.callerScoped.Store(true)
 	}
 }
+
+// FailureReason classifies the internal responsibility of a non-OK parse result
+// without changing the closed unified-v1 APIError.code enum.
+type FailureReason uint8
+
+const (
+	// FailureReasonNone falls back to contract-code based classification.
+	FailureReasonNone FailureReason = iota
+	// FailureReasonContentBoundary marks explicit single-item access/content limits
+	// (login wall, private/protected/age-restricted/DRM/geo-restricted/tombstone,
+	// missing xsec_token, Bilibili -101/-403). Neutral for circuit breakers and SLA.
+	FailureReasonContentBoundary
+	// FailureReasonSecurityRejected marks anti-SSRF / private-IP / outbound allowlist
+	// rejections caused by caller-supplied targets. Neutral for circuit breakers and SLA.
+	FailureReasonSecurityRejected
+	// FailureReasonPlatformWAF marks unambiguous platform-wide or egress-wide WAF /
+	// anti-bot / captcha / HTTP 412 blocks eligible to trip circuit breakers and trigger
+	// stale-if-error fallback even when the wire error is non-retryable.
+	FailureReasonPlatformWAF
+)
+
+type failureReasonKey struct{}
+
+type failureReasonTracker struct {
+	reason atomic.Uint32
+}
+
+// WithFailureReasonTracker attaches a per-request atomic reason sideband to ctx so
+// parsers can report content boundaries, security rejections, or unambiguous platform
+// WAF signals without altering frozen wire error payloads.
+func WithFailureReasonTracker(ctx context.Context) (context.Context, func() FailureReason) {
+	tracker := &failureReasonTracker{}
+	return context.WithValue(ctx, failureReasonKey{}, tracker), func() FailureReason {
+		return FailureReason(tracker.reason.Load())
+	}
+}
+
+// MarkFailureReason sets the failure responsibility sideband on ctx.
+func MarkFailureReason(ctx context.Context, reason FailureReason) {
+	if ctx == nil {
+		return
+	}
+	if tracker, ok := ctx.Value(failureReasonKey{}).(*failureReasonTracker); ok && tracker != nil {
+		tracker.reason.Store(uint32(reason))
+	}
+}
+
+// MarkContentBoundaryFailure marks ctx as a single-item content/permission boundary.
+func MarkContentBoundaryFailure(ctx context.Context) {
+	MarkFailureReason(ctx, FailureReasonContentBoundary)
+}
+
+// MarkSecurityRejectedFailure marks ctx as an anti-SSRF / outbound policy rejection.
+func MarkSecurityRejectedFailure(ctx context.Context) {
+	MarkFailureReason(ctx, FailureReasonSecurityRejected)
+}
+
+// MarkPlatformWAFFailure marks ctx as an unambiguous platform-wide WAF / bot challenge.
+func MarkPlatformWAFFailure(ctx context.Context) {
+	MarkFailureReason(ctx, FailureReasonPlatformWAF)
+}

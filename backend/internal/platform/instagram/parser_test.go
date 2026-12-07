@@ -1946,3 +1946,112 @@ func TestParseInstagramLocalBusyFallsBackToAlreadyLaunchedNative(t *testing.T) {
 		}
 	})
 }
+
+func TestParseInstagramStage1SidebandIsolationAndDRMFallback(t *testing.T) {
+	const now int64 = 1762300800
+	drmInfo := &ytengine.Info{
+		ID:    "DRMPost1",
+		Title: "DRM Protected Reel",
+		Formats: []ytengine.Format{
+			{
+				FormatID: "drm-1",
+				URL:      "https://scontent.cdninstagram.com/v/drm-only.mp4",
+				Ext:      "mp4",
+				VCodec:   "avc1.64001f",
+				ACodec:   "mp4a.40.2",
+				HasDRM:   ytengine.DRMConfirmed,
+			},
+		},
+	}
+	noMediaInfo := &ytengine.Info{
+		ID:      "NoMediaPost2",
+		Title:   "Carousel without yt-dlp formats",
+		Formats: nil,
+	}
+	failNativeFetcher := fakeFetcher{
+		fn: func(_ context.Context, req fetch.Request) (fetch.Response, error) {
+			return fetch.Response{
+				StatusCode: http.StatusInternalServerError,
+				URL:        req.URL,
+				Body:       []byte("upstream 500"),
+			}, nil
+		},
+	}
+
+	t.Run("confirmed_drm_adapt_with_native_failure_preserves_drm_and_content_boundary", func(t *testing.T) {
+		p := NewWithFetcher(
+			&stubExtractor{
+				enabled: true,
+				extract: func(context.Context, string) (*ytengine.Info, error) {
+					return drmInfo, nil
+				},
+			},
+			nil,
+			failNativeFetcher,
+		)
+		ctx, reason := unified.WithFailureReasonTracker(context.Background())
+		env, err := p.Parse(ctx, "https://www.instagram.com/reel/DRMPost1/", now)
+		if err != nil {
+			t.Fatalf("Parse error: %v", err)
+		}
+		if got := unified.Str(env["code"]); got != "UPSTREAM_BLOCKED" {
+			t.Fatalf("expected confirmed DRM UPSTREAM_BLOCKED (not dropped to UPSTREAM_UNAVAILABLE), got %q (%+v)", got, env)
+		}
+		if got := reason(); got != unified.FailureReasonContentBoundary {
+			t.Fatalf("expected FailureReasonContentBoundary for DRM response, got %v", got)
+		}
+	})
+
+	t.Run("confirmed_drm_adapt_with_native_success_keeps_parent_sideband_clean", func(t *testing.T) {
+		embedHTML := `<!DOCTYPE html><html><body><img class="EmbeddedMediaImage" src="https://scontent.cdninstagram.com/v/t51.2885-15/drm-fallback-photo.jpg" alt="photo"/></body></html>`
+		p := NewWithFetcher(
+			&stubExtractor{
+				enabled: true,
+				extract: func(context.Context, string) (*ytengine.Info, error) {
+					return drmInfo, nil
+				},
+			},
+			nil,
+			fakeFetcher{
+				fn: func(_ context.Context, req fetch.Request) (fetch.Response, error) {
+					return fetch.Response{StatusCode: http.StatusOK, URL: req.URL, Body: []byte(embedHTML)}, nil
+				},
+			},
+		)
+		ctx, reason := unified.WithFailureReasonTracker(context.Background())
+		env, err := p.Parse(ctx, "https://www.instagram.com/p/DRMPost1/", now)
+		if err != nil {
+			t.Fatalf("Parse error: %v", err)
+		}
+		if got := unified.Str(env["code"]); got != "OK" {
+			t.Fatalf("expected native fallback OK, got %q (%+v)", got, env)
+		}
+		if got := reason(); got != unified.FailureReasonNone {
+			t.Fatalf("Stage 1 DRM sideband leaked onto parent ctx after native success: got %v", got)
+		}
+	})
+
+	t.Run("no_media_adapt_with_native_failure_returns_upstream_unavailable_without_sideband_pollution", func(t *testing.T) {
+		p := NewWithFetcher(
+			&stubExtractor{
+				enabled: true,
+				extract: func(context.Context, string) (*ytengine.Info, error) {
+					return noMediaInfo, nil
+				},
+			},
+			nil,
+			failNativeFetcher,
+		)
+		ctx, reason := unified.WithFailureReasonTracker(context.Background())
+		env, err := p.Parse(ctx, "https://www.instagram.com/reel/NoMediaPost2/", now)
+		if err != nil {
+			t.Fatalf("Parse error: %v", err)
+		}
+		if got := unified.Str(env["code"]); got != "UPSTREAM_UNAVAILABLE" {
+			t.Fatalf("expected UPSTREAM_UNAVAILABLE when native fallback fails on NO_MEDIA, got %q (%+v)", got, env)
+		}
+		if got := reason(); got != unified.FailureReasonNone {
+			t.Fatalf("expected FailureReasonNone on UPSTREAM_UNAVAILABLE fallback, got %v", got)
+		}
+	})
+}

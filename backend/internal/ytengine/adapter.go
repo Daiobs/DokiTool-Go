@@ -2,6 +2,7 @@
 package ytengine
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -21,6 +22,7 @@ const (
 
 // AdaptOptions configures how yt-dlp -J Info is converted into a unified-v1 envelope.
 type AdaptOptions struct {
+	Context                      context.Context
 	PlatformID                   string
 	ContentID                    string
 	SourceURL                    string
@@ -135,6 +137,7 @@ func AdaptInfo(info *Info, opts AdaptOptions, now int64) unified.Object {
 
 	if !hasDeliverableItem {
 		if hasConfirmedDRMFormats(entries) {
+			unified.MarkContentBoundaryFailure(opts.Context)
 			return unified.ContractError("UPSTREAM_BLOCKED", "该内容受 DRM 数字版权保护，无法解析下载", false)
 		}
 		if opts.SingleStreamHLSOnly && hasUnsupportedSingleStreamHLSFormat(entries, info, opts.AllowedMediaURL) {

@@ -51,18 +51,24 @@ func hourlySlotIndex(hourID int64) int {
 }
 
 type dailyPlatformRecord struct {
-	byCode               [numOutcomeCodes]uint64
-	syntheticByCode      [numOutcomeCodes]uint64
-	admissionRateLimited uint64
-	upstreamRateLimited  uint64
-	egressRestricted     uint64
-	egressProxiedBlocked uint64
-	cacheHits            uint64
-	latencyBins          [11]uint64
-	maxMS                uint64
-	coldOK               uint64
-	coldLatencyBins      [11]uint64
-	coldMaxMS            uint64
+	byCode                     [numOutcomeCodes]uint64
+	syntheticByCode            [numOutcomeCodes]uint64
+	admissionRateLimited       uint64
+	upstreamRateLimited        uint64
+	egressRestricted           uint64
+	egressProxiedBlocked       uint64
+	contentBoundaryBlocked     uint64
+	securityRejectedBlocked    uint64
+	negativeCacheBlocked       uint64
+	negativeCacheUnavailable   uint64
+	platformDisabled           uint64
+	contentBoundaryUnavailable uint64
+	cacheHits                  uint64
+	latencyBins                [11]uint64
+	maxMS                      uint64
+	coldOK                     uint64
+	coldLatencyBins            [11]uint64
+	coldMaxMS                  uint64
 }
 
 func clampAttributionPair(a, b, capTotal uint64) (uint64, uint64) {
@@ -74,6 +80,18 @@ func clampAttributionPair(a, b, capTotal uint64) (uint64, uint64) {
 		b = rem
 	}
 	return a, b
+}
+
+func clampAttributionFive(a, b, c, d, e, capTotal uint64) (uint64, uint64, uint64, uint64, uint64) {
+	rem := capTotal
+	clampOne := func(v uint64) uint64 {
+		if v > rem {
+			v = rem
+		}
+		rem -= v
+		return v
+	}
+	return clampOne(a), clampOne(b), clampOne(c), clampOne(d), clampOne(e)
 }
 
 func (r *dailyPlatformRecord) snapshot() (DailyPlatformStats, bool) {
@@ -114,28 +132,50 @@ func (r *dailyPlatformRecord) snapshot() (DailyPlatformStats, bool) {
 		synOK = synTotal
 	}
 	adm429, up429 := clampAttributionPair(r.admissionRateLimited, r.upstreamRateLimited, r.byCode[outcomeRateLimitedIdx])
-	egressRestr, egressProxied := clampAttributionPair(r.egressRestricted, r.egressProxiedBlocked, r.byCode[outcomeUpstreamBlockedIdx])
+	egressRestr, egressProxied, cbBlocked, secBlocked, negBlocked := clampAttributionFive(
+		r.egressRestricted,
+		r.egressProxiedBlocked,
+		r.contentBoundaryBlocked,
+		r.securityRejectedBlocked,
+		r.negativeCacheBlocked,
+		r.byCode[outcomeUpstreamBlockedIdx],
+	)
+	negUnavail := r.negativeCacheUnavailable
+	if negUnavail > r.byCode[outcomeContentUnavailableIdx] {
+		negUnavail = r.byCode[outcomeContentUnavailableIdx]
+	}
+	platDisabled, cbUnavailable := clampAttributionPair(
+		r.platformDisabled,
+		r.contentBoundaryUnavailable,
+		r.byCode[outcomeUpstreamUnavailableIdx],
+	)
 	return DailyPlatformStats{
-		Total:                total,
-		OK:                   okCount,
-		Failed:               total - okCount,
-		CacheHits:            r.cacheHits,
-		ByCode:               byCode,
-		AdmissionRateLimited: adm429,
-		UpstreamRateLimited:  up429,
-		EgressRestricted:     egressRestr,
-		EgressProxiedBlocked: egressProxied,
-		SyntheticTotal:       synTotal,
-		SyntheticOK:          synOK,
-		SyntheticFailed:      synTotal - synOK,
-		SyntheticByCode:      synByCode,
-		P50MS:                computeLatencyQuantileMS(r.latencyBins, r.maxMS, 50),
-		P95MS:                computeLatencyQuantileMS(r.latencyBins, r.maxMS, 95),
-		MaxMS:                r.maxMS,
-		ColdOK:               r.coldOK,
-		ColdP50MS:            computeLatencyQuantileMS(r.coldLatencyBins, r.coldMaxMS, 50),
-		ColdP95MS:            computeLatencyQuantileMS(r.coldLatencyBins, r.coldMaxMS, 95),
-		ColdMaxMS:            r.coldMaxMS,
+		Total:                      total,
+		OK:                         okCount,
+		Failed:                     total - okCount,
+		CacheHits:                  r.cacheHits,
+		ByCode:                     byCode,
+		AdmissionRateLimited:       adm429,
+		UpstreamRateLimited:        up429,
+		EgressRestricted:           egressRestr,
+		EgressProxiedBlocked:       egressProxied,
+		ContentBoundaryBlocked:     cbBlocked,
+		SecurityRejectedBlocked:    secBlocked,
+		NegativeCacheBlocked:       negBlocked,
+		NegativeCacheUnavailable:   negUnavail,
+		PlatformDisabled:           platDisabled,
+		ContentBoundaryUnavailable: cbUnavailable,
+		SyntheticTotal:             synTotal,
+		SyntheticOK:                synOK,
+		SyntheticFailed:            synTotal - synOK,
+		SyntheticByCode:            synByCode,
+		P50MS:                      computeLatencyQuantileMS(r.latencyBins, r.maxMS, 50),
+		P95MS:                      computeLatencyQuantileMS(r.latencyBins, r.maxMS, 95),
+		MaxMS:                      r.maxMS,
+		ColdOK:                     r.coldOK,
+		ColdP50MS:                  computeLatencyQuantileMS(r.coldLatencyBins, r.coldMaxMS, 50),
+		ColdP95MS:                  computeLatencyQuantileMS(r.coldLatencyBins, r.coldMaxMS, 95),
+		ColdMaxMS:                  r.coldMaxMS,
 	}, true
 }
 
@@ -310,14 +350,32 @@ func (s *Stats) recordWindowOutcomeLocked(now time.Time, platform string, cIdx i
 			prec.upstreamRateLimited++
 		}
 	} else if cIdx == outcomeUpstreamBlockedIdx {
-		if platform == "tiktok" {
+		switch {
+		case failureAttr == failureAttrNegativeCacheHit:
+			prec.negativeCacheBlocked++
+		case failureAttr == failureAttrSecurityRejected:
+			prec.securityRejectedBlocked++
+		case failureAttr == failureAttrContentBoundary:
+			prec.contentBoundaryBlocked++
+		case platform == "tiktok":
 			if tiktokProxyConfigured {
 				prec.egressProxiedBlocked++
 			} else {
 				prec.egressRestricted++
 			}
-		} else if platform == "vimeo" || strings.HasPrefix(platform, "vimeo_") {
+		case platform == "vimeo" || strings.HasPrefix(platform, "vimeo_"):
 			prec.egressRestricted++
+		}
+	} else if cIdx == outcomeContentUnavailableIdx {
+		if failureAttr == failureAttrNegativeCacheHit {
+			prec.negativeCacheUnavailable++
+		}
+	} else if cIdx == outcomeUpstreamUnavailableIdx {
+		switch failureAttr {
+		case failureAttrPlatformDisabled:
+			prec.platformDisabled++
+		case failureAttrContentBoundary:
+			prec.contentBoundaryUnavailable++
 		}
 	}
 	if isSynthetic {

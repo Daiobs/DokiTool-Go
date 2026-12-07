@@ -4,13 +4,14 @@ import { describeUnifiedErrorCode } from "../core/media/errorGuidance";
 import type { PatrolPlatformEntry, PatrolSnapshot } from "./patrolTypes";
 import {
   aggregatePlatformHealth, buildDailyChartPoints, buildHourlyChartPoints,
-  computeTodayVsYesterday, formatMonitorVersionBadge, formatPercent,
-  formatUptimeDuration, resolveYtdlpQueuedCount,
+  computeTodayVsYesterday, CORE_PLATFORM_IDS, EXCLUDED_NON_UPSTREAM_CODES,
+  formatMonitorVersionBadge, formatPercent,
+  formatStatsPlatformLabel, formatUptimeDuration, resolveYtdlpQueuedCount,
   type AdmissionPoolSnapshot, type AdmissionRejectionsSnapshot,
   type DailyChartGeometry, type DailyChartPoint,
   type DailyStatsBucket, type EffectiveExclusionBreakdown, type HourlyChartGeometry, type HourlyChartPoint,
   type MonitorVersionBadge, type PlatformChannelFilter, type PlatformHealthRange,
-  type PlatformHealthRow, type RequestFailureAttribution,
+  type PlatformHealthRow, type PlatformTrafficView, type RequestFailureAttribution,
   type ShanghaiChannelStats, type ShanghaiFallbackReasons, type ShanghaiStageLatency,
   type ShanghaiStatsSnapshot, type StatsSnapshot, type TikTokRiskStatsSnapshot,
   type TodayVsYesterdaySummary, type YTDLPCompartmentPoolSnapshot, type YTDLPStatsSnapshot,
@@ -24,7 +25,7 @@ export type ShanghaiNodeStatus = "off" | "online" | "degraded" | "offline";
 export type PrimaryNodeStatus = "unknown" | "online" | "degraded" | "offline";
 export type MonitorOverallHealthLevel = "empty" | "healthy" | "degraded" | "critical";
 export type PlatformSortKey =
-  | "platform" | "total" | "ok" | "failed" | "successRate" | "effectiveSuccessRate" | "p95Ms";
+  | "platform" | "total" | "ok" | "failed" | "successRate" | "effectiveSuccessRate" | "p95Ms" | "coldP95Ms";
 
 export interface RuntimeSwitchRow {
   key: string; label: string; valueText: string;
@@ -132,7 +133,7 @@ export interface MonitorKpiViewModel {
   todayDeltaEffectiveRateText: string; todayDeltaEffectiveRateTone: "up" | "down" | "flat";
   todayExclusionSummaryText: string;
   todayExclusionTooltipText: string;
-  cacheHitRateText: string; cacheStaleHits: number;
+  cacheHitRateText: string; cacheStaleHits: number; cacheNegativeHits: number;
   shanghaiHitRateText: string; shanghaiModeLabel: string;
   shanghaiPlatformBreakdown: ShanghaiPlatformBreakdown; shanghaiHealth: ShanghaiNodeHealthSummary;
   versionInfo: MonitorVersionBadge; uptimeText: string;
@@ -175,6 +176,11 @@ export const PLATFORM_CHANNEL_OPTIONS: ReadonlyArray<{ key: PlatformChannelFilte
   { key: "all", label: "全部通道" },
   { key: "anonymous", label: "匿名访客" },
   { key: "owner", label: "已鉴权 Key" },
+];
+
+export const PLATFORM_TRAFFIC_VIEW_OPTIONS: ReadonlyArray<{ key: PlatformTrafficView; label: string }> = [
+  { key: "all", label: "全部流量" },
+  { key: "organic", label: "仅自然流量" },
 ];
 
 const ZERO_ADMISSION_POOL: AdmissionPoolSnapshot = {
@@ -398,7 +404,13 @@ export function formatExclusionBreakdownParts(
   if (!breakdown) return [];
   const parts: string[] = [];
   if (breakdown.egressRestricted > 0) parts.push(`出口受限 ${breakdown.egressRestricted}`);
-  if (breakdown.contentUnavailable > 0) parts.push(`作品不可用 ${breakdown.contentUnavailable}`);
+  const contentBoundaryTotal =
+    breakdown.contentUnavailable + breakdown.noMedia + breakdown.contentBoundaryBlocked;
+  if (contentBoundaryTotal > 0) parts.push(`内容/权限边界 ${contentBoundaryTotal}`);
+  const policyDisabledTotal = breakdown.serviceUnconfigured + breakdown.platformDisabled;
+  if (policyDisabledTotal > 0) parts.push(`未启用/禁用 ${policyDisabledTotal}`);
+  if (breakdown.negativeCacheBlocked > 0) parts.push(`负缓存去重 ${breakdown.negativeCacheBlocked}`);
+  if (breakdown.securityRejected > 0) parts.push(`安全拦截 ${breakdown.securityRejected}`);
   if (breakdown.admissionRateLimited > 0) parts.push(`准入 429 ${breakdown.admissionRateLimited}`);
   if (breakdown.client4xx > 0) parts.push(`调用方 4xx ${breakdown.client4xx}`);
   return parts;
@@ -414,6 +426,24 @@ export function formatExclusionBreakdownTooltip(
   }
   if (breakdown.contentUnavailable > 0) {
     excluded.push(`作品不可用 CONTENT_UNAVAILABLE ${breakdown.contentUnavailable} 次`);
+  }
+  if (breakdown.noMedia > 0) {
+    excluded.push(`作品无可用媒体 NO_MEDIA ${breakdown.noMedia} 次`);
+  }
+  if (breakdown.contentBoundaryBlocked > 0) {
+    excluded.push(`单帖登录/私密/DRM/地区/token 权限边界 ${breakdown.contentBoundaryBlocked} 次`);
+  }
+  if (breakdown.serviceUnconfigured > 0) {
+    excluded.push(`节点未配置能力 SERVICE_NOT_CONFIGURED ${breakdown.serviceUnconfigured} 次`);
+  }
+  if (breakdown.platformDisabled > 0) {
+    excluded.push(`运维主动禁用平台 ${breakdown.platformDisabled} 次`);
+  }
+  if (breakdown.negativeCacheBlocked > 0) {
+    excluded.push(`负缓存防穿透复用（5s 受限 / 10s 不可用） ${breakdown.negativeCacheBlocked} 次（防重复放大真实失败）`);
+  }
+  if (breakdown.securityRejected > 0) {
+    excluded.push(`反 SSRF / 出站白名单安全拦截 ${breakdown.securityRejected} 次`);
   }
   if (breakdown.admissionRateLimited > 0) {
     excluded.push(`本地准入限流 429 ${breakdown.admissionRateLimited} 次`);
@@ -515,6 +545,7 @@ export function buildMonitorKpiViewModel(
     todayExclusionSummaryText, todayExclusionTooltipText,
     cacheHitRateText: cacheTotal ? formatPercent(cacheTotal.hits, cacheTotal.hits + cacheTotal.misses, 1) : "—",
     cacheStaleHits: safeNonNegInt(cacheTotal?.stale_hits),
+    cacheNegativeHits: safeNonNegInt(cacheTotal?.negative_hits),
     shanghaiHitRateText: shanghaiHealth.hitRateText,
     shanghaiModeLabel: shanghaiHealth.modeLabel,
     shanghaiPlatformBreakdown: shanghaiHealth.breakdown,
@@ -680,6 +711,7 @@ export function sortPlatformHealthRows(rows: readonly PlatformHealthRow[], sortK
     if (sortKey === "successRate") return ((a.successRate ?? -1) - (b.successRate ?? -1)) * dir || b.total - a.total;
     if (sortKey === "effectiveSuccessRate") return ((a.effectiveSuccessRate ?? -1) - (b.effectiveSuccessRate ?? -1)) * dir || b.effectiveTotal - a.effectiveTotal;
     if (sortKey === "p95Ms") return ((a.p95Ms ?? -1) - (b.p95Ms ?? -1)) * dir || b.total - a.total;
+    if (sortKey === "coldP95Ms") return ((a.coldP95Ms ?? -1) - (b.coldP95Ms ?? -1)) * dir || b.total - a.total;
     return ((a[sortKey] as number) - (b[sortKey] as number)) * dir || a.platform.localeCompare(b.platform);
   });
 }
@@ -690,7 +722,15 @@ export const buildSortedPlatformHealthRows = (
   sortKey: PlatformSortKey,
   sortDir: SortDirection,
   channelFilter: PlatformChannelFilter = "all",
-): PlatformHealthRow[] => (stats ? sortPlatformHealthRows(aggregatePlatformHealth(stats, range, channelFilter), sortKey, sortDir) : []);
+  trafficView: PlatformTrafficView = "all",
+): PlatformHealthRow[] =>
+  stats
+    ? sortPlatformHealthRows(
+        aggregatePlatformHealth(stats, range, channelFilter, trafficView),
+        sortKey,
+        sortDir,
+      )
+    : [];
 
 export const computeNextPlatformSort = (
   currentKey: PlatformSortKey, currentDir: SortDirection, clickedKey: PlatformSortKey,
@@ -897,6 +937,93 @@ export function evaluateMonitorHealthAndAlerts(
       `有效成功率 ${effRate.toFixed(1)}%（有效样本 ${today.effectiveTotal}）`,
       "按「有效成功率」升序排列平台健康度表，优先定位失败集中的平台与错误码。",
     );
+  }
+
+  // Layer 2 anti-whitewash soft alert (strictly independent of unauthenticated UA synthetic_*):
+  // Evaluate strictly against origin-reaching requests (excluding client 4xx, admission 429,
+  // unconfigured/disabled, anti-SSRF, and 5s/10s negative-cache replays) so:
+  //   1. Rapid retries hitting 10s CONTENT_UNAVAILABLE negative cache cannot false-alert;
+  //   2. Negative-cache replays or 4xx/429 noise cannot dilute a genuine parser break below 80%.
+  const dailyBuckets = Array.isArray(stats.daily) ? stats.daily : [];
+  const todayBucket = dailyBuckets.length > 0 ? dailyBuckets[dailyBuckets.length - 1] : undefined;
+  if (todayBucket?.by_platform && typeof todayBucket.by_platform === "object") {
+    const sortedCorePlatforms = Object.entries(todayBucket.by_platform)
+      .filter(([plat]) => CORE_PLATFORM_IDS.has(plat.trim().toLowerCase()))
+      .sort(([a], [b]) => a.localeCompare(b));
+    for (const [plat, pStats] of sortedCorePlatforms) {
+      if (!pStats || typeof pStats !== "object") continue;
+      const pTotal = safeNonNegInt(pStats.total);
+      const pOk = safeNonNegInt(pStats.ok);
+      if (pTotal < 5 || pOk > 0) continue;
+      const byCode = pStats.by_code ?? {};
+
+      let client4xx = 0;
+      for (const [rawCode, rawCount] of Object.entries(byCode)) {
+        const count = safeNonNegInt(rawCount);
+        if (count <= 0) continue;
+        if (EXCLUDED_NON_UPSTREAM_CODES.has(rawCode.trim().toUpperCase())) {
+          client4xx += count;
+        }
+      }
+      const serviceUnconfigured = safeNonNegInt(byCode.SERVICE_NOT_CONFIGURED);
+      const rawRateLimited = safeNonNegInt(byCode.RATE_LIMITED);
+      const admission429 = Math.min(rawRateLimited, safeNonNegInt(pStats.admission_rate_limited));
+
+      let remBlocked = safeNonNegInt(byCode.UPSTREAM_BLOCKED);
+      const takeBlocked = (raw: unknown): number => {
+        const n = Math.min(remBlocked, safeNonNegInt(raw));
+        remBlocked -= n;
+        return n;
+      };
+      void takeBlocked(pStats.egress_restricted);
+      void takeBlocked(pStats.egress_proxied_blocked);
+      const cbBlocked = takeBlocked(pStats.content_boundary_blocked);
+      const secBlocked = takeBlocked(pStats.security_rejected_blocked);
+      const negCacheBlocked = takeBlocked(pStats.negative_cache_blocked);
+
+      const rawUnavailable = safeNonNegInt(byCode.UPSTREAM_UNAVAILABLE);
+      const platformDisabled = Math.min(rawUnavailable, safeNonNegInt(pStats.platform_disabled));
+      const cbUnavailable = Math.min(
+        Math.max(0, rawUnavailable - platformDisabled),
+        safeNonNegInt(pStats.content_boundary_unavailable),
+      );
+
+      const rawContentUnavailable = safeNonNegInt(byCode.CONTENT_UNAVAILABLE);
+      const negCacheUnavailable = Math.min(
+        rawContentUnavailable,
+        safeNonNegInt(pStats.negative_cache_unavailable),
+      );
+      const coldContentUnavailable = Math.max(0, rawContentUnavailable - negCacheUnavailable);
+      const coldNoMedia = safeNonNegInt(byCode.NO_MEDIA);
+
+      const nonOriginNoise =
+        client4xx +
+        admission429 +
+        serviceUnconfigured +
+        platformDisabled +
+        secBlocked +
+        negCacheBlocked +
+        negCacheUnavailable;
+      const originSampleTotal = Math.max(0, pTotal - nonOriginNoise);
+      if (originSampleTotal < 5) continue;
+
+      const coldBoundaryCount = Math.min(
+        originSampleTotal,
+        coldNoMedia + coldContentUnavailable + cbBlocked + cbUnavailable,
+      );
+      const ratio = coldBoundaryCount / originSampleTotal;
+      if (ratio >= 0.8) {
+        const label = formatStatsPlatformLabel(plat);
+        const pct = Math.min(100, Math.round(ratio * 100));
+        push(
+          `PLATFORM_CONTENT_BOUNDARY_SPIKE_${plat.toUpperCase()}`,
+          "warn",
+          `${label} 今日连续出现高比例内容边界响应`,
+          `今日 ${originSampleTotal} 次回源解析 0 成功，内容/权限边界（无媒体/不可用/权限受限）占 ${coldBoundaryCount}/${originSampleTotal} (${pct}%)`,
+          "核查该平台解析器字段结构是否发生上游变更导致误判 NO_MEDIA 或权限边界，并对照下方巡检矩阵复核黄金样本。",
+        );
+      }
+    }
   }
 
   const ytHelper = stats.youtube_helper;
@@ -1449,11 +1576,15 @@ const FAILURE_ATTRIBUTION_META: ReadonlyArray<{
   label: string;
   tone: "danger" | "warn" | "muted";
 }> = [
-  { key: "upstream_failure", label: "真实上游/内容失败", tone: "danger" },
+  { key: "upstream_failure", label: "真实上游/解析故障", tone: "danger" },
   { key: "upstream_429", label: "上游限流 (429)", tone: "danger" },
   { key: "circuit_open", label: "熔断器快失败", tone: "warn" },
-  { key: "platform_disabled", label: "运维禁用平台", tone: "warn" },
   { key: "admission_429", label: "准入限流 (429)", tone: "warn" },
+  { key: "platform_disabled", label: "运维禁用平台", tone: "warn" },
+  { key: "service_unconfigured", label: "节点未启用能力", tone: "muted" },
+  { key: "content_boundary", label: "内容/权限边界", tone: "muted" },
+  { key: "negative_cache_hit", label: "负缓存防穿透", tone: "muted" },
+  { key: "security_rejected", label: "反 SSRF 安全拦截", tone: "muted" },
   { key: "client_4xx", label: "调用方 4xx", tone: "muted" },
 ];
 

@@ -858,9 +858,9 @@ test("statsTypes: validation guard supports both new (generic_slow/ytdlp_generic
   assert.equal(tv.ok, 108);
   assert.equal(tv.failed, 12);
   assert.equal(tv.successRate, 90);
-  assert.equal(tv.excludedCount, 8); // 4 + 3 + 1
-  assert.equal(tv.effectiveTotal, 112); // 120 - 8
-  assert.equal(Number(tv.effectiveSuccessRate.toFixed(1)), 96.4);
+  assert.equal(tv.excludedCount, 9); // 4 admission_429 + 4 client_4xx + 1 NO_MEDIA
+  assert.equal(tv.effectiveTotal, 111); // 120 - 9
+  assert.equal(Number(tv.effectiveSuccessRate.toFixed(1)), 97.3);
   assert.equal(tv.deltaTotal, 20);
   assert.equal(tv.deltaRatePct, 2); // 90.0 - 88.0
 
@@ -1436,14 +1436,14 @@ test("MonitorApp.vue: locked state machine, 401 exact banner, 200 session unlock
     assert.equal(mounted.findByTestId("section-platform-health").length, 1);
     assert.equal(mounted.findByTestId("section-api-keys").length, 1);
 
-    // Dual success rate KPI check (Primary SLA 96.4% excluding 8 + Secondary Raw 90.0% 108/120)
+    // Dual success rate KPI check (Primary SLA 97.3% excluding 9 incl. NO_MEDIA + Secondary Raw 90.0% 108/120)
     const rateCardText = mounted.textOf(mounted.findByTestId("kpi-success-rate")[0]);
     assert.match(rateCardText, /SLA 口径/);
-    assert.match(rateCardText, /96\.4%/);
+    assert.match(rateCardText, /97\.3%/);
     const effRateText = mounted.textOf(
       mounted.findByTestId("kpi-effective-success-rate")[0],
     );
-    assert.match(effRateText, /96\.4%/);
+    assert.match(effRateText, /97\.3%/);
     const rawRateText = mounted.textOf(
       mounted.findByTestId("kpi-raw-success-rate")[0],
     );
@@ -3534,6 +3534,12 @@ test("v0.1.12 Monitor Convergence (Scheme B): Shanghai skip noise fix, TikTok un
     client4xx: 0,
     nonUpstream: 0,
     contentUnavailable: 1,
+    noMedia: 0,
+    contentBoundaryBlocked: 0,
+    serviceUnconfigured: 0,
+    platformDisabled: 0,
+    securityRejected: 0,
+    negativeCacheBlocked: 0,
     egressRestricted: 3,
     syntheticProbe: 19,
     upstreamRateLimited: 0,
@@ -3963,4 +3969,620 @@ test("v0.1.12 Joint Review (J-R1..J-R4 & J-R6.3): upstream 429 retention, unauth
     monitorViewModel.evaluateMonitorHealthAndAlerts(indepSnap).alerts.some((a) => a.code.startsWith("SHANGHAI_VERSION_")),
     false,
   );
+});
+
+test("Batch 1A: Decision 1A SLA attribution, 10-way failure panel, anti-whitewash soft alert, Organic table view & Cold P95 sorting", () => {
+  const base = createRichStatsSnapshot();
+
+  // 1. SLA exclusions: NO_MEDIA, SERVICE_NOT_CONFIGURED, content_boundary_blocked,
+  //    content_boundary_unavailable, platform_disabled, security_rejected_blocked, negative_cache_blocked
+  //    all exclude cleanly with zero double-subtraction while preserving real upstream failures.
+  const b1aSnap = {
+    ...base,
+    requests: {
+      ...base.requests,
+      failure_attribution: {
+        admission_429: 2,
+        upstream_429: 1,
+        circuit_open: 1,
+        platform_disabled: 2,
+        service_unconfigured: 3,
+        content_boundary: 5,
+        negative_cache_hit: 4,
+        security_rejected: 2,
+        client_4xx: 1,
+        upstream_failure: 3,
+      },
+    },
+    cache: {
+      ...base.cache,
+      total: { ...base.cache.total, negative_hits: 4 },
+    },
+    daily: [
+      {
+        ...base.daily[base.daily.length - 1],
+        date: "2026-12-07",
+        total: 35,
+        ok: 20,
+        failed: 15,
+        synthetic_probe_total: 6,
+        synthetic_probe_ok: 4,
+        synthetic_probe_failed: 2,
+        by_platform: {
+          douyin: {
+            total: 14,
+            ok: 10,
+            failed: 4,
+            cache_hits: 3,
+            by_code: { OK: 10, NO_MEDIA: 2, UPSTREAM_BLOCKED: 2 },
+            negative_cache_blocked: 1, // 1 real UPSTREAM_BLOCKED + 1 negative cache replay
+            synthetic_total: 2,
+            synthetic_ok: 2,
+            synthetic_failed: 0,
+            synthetic_by_code: { OK: 2 },
+            p50_ms: 80,
+            p95_ms: 210,
+            max_ms: 350,
+            cold_ok: 7,
+            cold_p50_ms: 190,
+            cold_p95_ms: 420,
+            cold_max_ms: 600,
+          },
+          bilibili: {
+            total: 6,
+            ok: 4,
+            failed: 2,
+            cache_hits: 1,
+            by_code: { OK: 4, UPSTREAM_UNAVAILABLE: 2 },
+            content_boundary_unavailable: 2, // Bilibili -101/-403 single-video login/VIP
+            synthetic_total: 1,
+            synthetic_ok: 1,
+            synthetic_failed: 0,
+            synthetic_by_code: { OK: 1 },
+            p50_ms: 120,
+            p95_ms: 300,
+            max_ms: 480,
+            cold_ok: 3,
+            cold_p50_ms: 220,
+            cold_p95_ms: 680,
+            cold_max_ms: 900,
+          },
+          weibo: {
+            total: 5,
+            ok: 3,
+            failed: 2,
+            cache_hits: 0,
+            by_code: { OK: 3, UPSTREAM_BLOCKED: 2 },
+            content_boundary_blocked: 2, // Weibo ok == -100 login wall
+            p50_ms: 90,
+            p95_ms: 180,
+            max_ms: 240,
+            cold_ok: 3,
+            cold_p50_ms: 90,
+            cold_p95_ms: 180,
+            cold_max_ms: 240,
+          },
+          youtube: {
+            total: 5,
+            ok: 2,
+            failed: 3,
+            cache_hits: 0,
+            by_code: { OK: 2, SERVICE_NOT_CONFIGURED: 3 },
+            synthetic_total: 1,
+            synthetic_ok: 1,
+            synthetic_failed: 0,
+            synthetic_by_code: { OK: 1 },
+            p50_ms: 50,
+            p95_ms: 90,
+            max_ms: 110,
+            cold_ok: 2,
+            cold_p50_ms: 50,
+            cold_p95_ms: 90,
+            cold_max_ms: 110,
+          },
+          facebook: {
+            total: 2,
+            ok: 0,
+            failed: 2,
+            cache_hits: 0,
+            by_code: { UPSTREAM_UNAVAILABLE: 2 },
+            platform_disabled: 2,
+            p50_ms: 1,
+            p95_ms: 2,
+            max_ms: 3,
+          },
+          vimeo: {
+            total: 2,
+            ok: 0,
+            failed: 2,
+            cache_hits: 0,
+            by_code: { UPSTREAM_BLOCKED: 2 },
+            egress_restricted: 1,
+            negative_cache_blocked: 1,
+            synthetic_total: 2,
+            synthetic_ok: 0,
+            synthetic_failed: 2,
+            synthetic_by_code: { UPSTREAM_BLOCKED: 2 },
+            p50_ms: 40,
+            p95_ms: 80,
+            max_ms: 100,
+          },
+          dailymotion: {
+            total: 1,
+            ok: 1,
+            failed: 0,
+            cache_hits: 0,
+            by_code: { OK: 1 },
+            p50_ms: 300,
+            p95_ms: 300,
+            max_ms: 300,
+          },
+        },
+      },
+    ],
+  };
+
+  // Add one SSRF security rejection on dailymotion to verify security_rejected_blocked
+  b1aSnap.daily[0].total += 1;
+  b1aSnap.daily[0].failed += 1;
+  b1aSnap.daily[0].by_platform.dailymotion.total = 2;
+  b1aSnap.daily[0].by_platform.dailymotion.failed = 1;
+  b1aSnap.daily[0].by_platform.dailymotion.by_code = { OK: 1, UPSTREAM_BLOCKED: 1 };
+  b1aSnap.daily[0].by_platform.dailymotion.security_rejected_blocked = 1;
+
+  const tv = statsTypes.computeTodayVsYesterday(b1aSnap);
+  // 16 total failures:
+  //   douyin: 2 NO_MEDIA + 1 negative_cache_blocked excluded, 1 REAL UPSTREAM_BLOCKED retained
+  //   bilibili: 2 content_boundary_unavailable excluded
+  //   weibo: 2 content_boundary_blocked excluded
+  //   youtube: 3 SERVICE_NOT_CONFIGURED excluded
+  //   facebook: 2 platform_disabled excluded
+  //   vimeo: 1 egress_restricted + 1 negative_cache_blocked excluded (NO double count!)
+  //   dailymotion: 1 security_rejected_blocked excluded
+  // => 15 excluded, 1 real failure retained => effectiveTotal = 21, effectiveOk = 20 (95.2%)
+  assert.equal(tv.excludedCount, 15);
+  assert.equal(tv.effectiveTotal, 21);
+  assert.equal(tv.effectiveOk, 20);
+  assert.equal(Number(tv.effectiveSuccessRate.toFixed(1)), 95.2);
+  assert.equal(tv.exclusionBreakdown.noMedia, 2);
+  assert.equal(tv.exclusionBreakdown.contentBoundaryBlocked, 4);
+  assert.equal(tv.exclusionBreakdown.serviceUnconfigured, 3);
+  assert.equal(tv.exclusionBreakdown.platformDisabled, 2);
+  assert.equal(tv.exclusionBreakdown.securityRejected, 1);
+  assert.equal(tv.exclusionBreakdown.negativeCacheBlocked, 2);
+  assert.equal(tv.exclusionBreakdown.egressRestricted, 1);
+
+  // 2. 10-way failure attribution view model + KPI negative hits
+  const strat = monitorViewModel.buildTrafficStratificationViewModel(b1aSnap);
+  assert.equal(strat.failureAttribution.length, 10);
+  assert.equal(strat.totalAttributedFailures, 24);
+  const byKey = new Map(strat.failureAttribution.map((item) => [item.key, item]));
+  assert.equal(byKey.get("service_unconfigured")?.count, 3);
+  assert.equal(byKey.get("content_boundary")?.count, 5);
+  assert.equal(byKey.get("negative_cache_hit")?.count, 4);
+  assert.equal(byKey.get("security_rejected")?.count, 2);
+  assert.equal(byKey.get("upstream_failure")?.count, 3);
+  const kpi = monitorViewModel.buildMonitorKpiViewModel(b1aSnap, Date.now(), "session", "light");
+  assert.equal(kpi.cacheNegativeHits, 4);
+
+  // 3. Organic read-only Platform Health Table view hides patrol-only Vimeo & preserves exact real-user stats
+  const allRows = monitorViewModel.buildSortedPlatformHealthRows(b1aSnap, "today", "coldP95Ms", "desc", "all", "all");
+  assert.equal(allRows.some((r) => r.platform === "vimeo"), true);
+  // Cold P95 desc sort puts bilibili (680ms) before douyin (420ms) before weibo (180ms)
+  assert.equal(allRows[0].platform, "bilibili");
+  assert.equal(allRows[1].platform, "douyin");
+  assert.equal(allRows[2].platform, "weibo");
+
+  const organicRows = monitorViewModel.buildSortedPlatformHealthRows(b1aSnap, "today", "total", "desc", "all", "organic");
+  assert.equal(organicRows.some((r) => r.platform === "vimeo"), false, "patrol-only platform must be hidden in organic view");
+  const orgDouyin = organicRows.find((r) => r.platform === "douyin");
+  assert.ok(orgDouyin);
+  assert.equal(orgDouyin.total, 12); // 14 - 2 patrol
+  assert.equal(orgDouyin.ok, 8); // 10 - 2 patrol
+  assert.equal(orgDouyin.failed, 4);
+
+  // Conservative organic attribution: when patrol & organic share RATE_LIMITED,
+  // patrol's count is deducted from excluded admission_rate_limited first so real
+  // organic upstream 429s are never optimistically excluded.
+  const shared429Snap = {
+    ...b1aSnap,
+    daily: [
+      {
+        ...b1aSnap.daily[0],
+        by_platform: {
+          douyin: {
+            total: 3,
+            ok: 1,
+            failed: 2,
+            by_code: { OK: 1, RATE_LIMITED: 2 },
+            admission_rate_limited: 1,
+            upstream_rate_limited: 1,
+            synthetic_total: 1,
+            synthetic_ok: 0,
+            synthetic_failed: 1,
+            synthetic_by_code: { RATE_LIMITED: 1 },
+            p50_ms: 40,
+            p95_ms: 80,
+            max_ms: 100,
+          },
+        },
+      },
+    ],
+  };
+  const shared429Org = statsTypes.aggregatePlatformHealth(shared429Snap, "today", "all", "organic");
+  assert.equal(shared429Org.length, 1);
+  assert.equal(shared429Org[0].excludedCount, 0);
+  assert.equal(shared429Org[0].effectiveSuccessRate, 50);
+
+  // Legacy incomplete synthetic snapshot in organic view must NOT fabricate rates
+  const legacyIncompleteSnap = {
+    ...b1aSnap,
+    daily: [
+      {
+        ...b1aSnap.daily[0],
+        by_platform: {
+          douyin: {
+            total: 10,
+            ok: 8,
+            failed: 2,
+            by_code: { OK: 8, UPSTREAM_TIMEOUT: 2 },
+            synthetic_total: 3, // missing synthetic_ok / synthetic_failed
+            p50_ms: 80,
+            p95_ms: 200,
+            max_ms: 300,
+          },
+        },
+      },
+    ],
+  };
+  const legacyOrgRows = statsTypes.aggregatePlatformHealth(legacyIncompleteSnap, "today", "all", "organic");
+  assert.equal(legacyOrgRows.length, 1);
+  assert.equal(legacyOrgRows[0].organicIncomplete, true);
+  assert.equal(legacyOrgRows[0].successRate, null);
+  assert.equal(legacyOrgRows[0].effectiveSuccessRate, null);
+
+  // 4. Layer 2 Soft Anti-Whitewash Alert: fires on core platform with total>=5, ok===0, contentBoundary>=80%
+  //    and NEVER relies on unauthenticated UA synthetic_* counters.
+  const whitewashSnap = {
+    ...base,
+    daily: [
+      {
+        ...base.daily[base.daily.length - 1],
+        date: "2026-12-07",
+        total: 15,
+        ok: 0,
+        failed: 15,
+        synthetic_probe_total: 15, // even if an attacker spoofs Patrol UA on all requests, alert MUST still fire!
+        synthetic_probe_ok: 0,
+        synthetic_probe_failed: 15,
+        by_platform: {
+          douyin: {
+            total: 6,
+            ok: 0,
+            failed: 6,
+            by_code: { NO_MEDIA: 5, CONTENT_UNAVAILABLE: 1 },
+            synthetic_total: 6,
+            synthetic_ok: 0,
+            synthetic_failed: 6,
+            p50_ms: 40,
+            p95_ms: 80,
+            max_ms: 100,
+          },
+          unknown: {
+            total: 9,
+            ok: 0,
+            failed: 9,
+            by_code: { NO_MEDIA: 9 },
+            p50_ms: 10,
+            p95_ms: 20,
+            max_ms: 30,
+          },
+        },
+      },
+    ],
+  };
+  const wwHealth = monitorViewModel.evaluateMonitorHealthAndAlerts(whitewashSnap);
+  const wwAlert = wwHealth.alerts.find((a) => a.code === "PLATFORM_CONTENT_BOUNDARY_SPIKE_DOUYIN");
+  assert.ok(wwAlert, "anti-whitewash soft alert must trigger on core platform douyin");
+  assert.equal(wwAlert.severity, "warn");
+  assert.equal(
+    wwHealth.alerts.some((a) => a.code === "PLATFORM_CONTENT_BOUNDARY_SPIKE_UNKNOWN"),
+    false,
+    "anti-whitewash alert must not fire on unknown bucket",
+  );
+
+  // Does NOT trigger once douyin has >= 1 successful parse today
+  const healthyDouyinSnap = {
+    ...whitewashSnap,
+    daily: [
+      {
+        ...whitewashSnap.daily[0],
+        ok: 1,
+        failed: 5,
+        total: 6,
+        by_platform: {
+          douyin: {
+            total: 6,
+            ok: 1,
+            failed: 5,
+            by_code: { OK: 1, NO_MEDIA: 5 },
+            p50_ms: 40,
+            p95_ms: 80,
+            max_ms: 100,
+          },
+        },
+      },
+    ],
+  };
+  const healthyCheck = monitorViewModel.evaluateMonitorHealthAndAlerts(healthyDouyinSnap);
+  assert.equal(
+    healthyCheck.alerts.some((a) => a.code === "PLATFORM_CONTENT_BOUNDARY_SPIKE_DOUYIN"),
+    false,
+  );
+
+  // 5. Round 2 (P1-3): Bidirectional Layer 2 anti-whitewash accuracy + 10s CONTENT_UNAVAILABLE negative cache isolation
+  // 5a. False-positive prevention: 1 cold CONTENT_UNAVAILABLE + 4 rapid 10s negative-cache retries
+  //     => originSampleTotal = 1 < 5 => MUST NOT trigger PLATFORM_CONTENT_BOUNDARY_SPIKE_DOUYIN,
+  //     and SLA keeps excludedCount = 5 (zero double-subtraction) with contentUnavailable = 1, negativeCacheBlocked = 4.
+  const rapidRetrySnap = {
+    ...whitewashSnap,
+    daily: [
+      {
+        ...whitewashSnap.daily[0],
+        total: 5,
+        ok: 0,
+        failed: 5,
+        by_platform: {
+          douyin: {
+            total: 5,
+            ok: 0,
+            failed: 5,
+            by_code: { CONTENT_UNAVAILABLE: 5 },
+            negative_cache_unavailable: 4,
+            p50_ms: 8,
+            p95_ms: 120,
+            max_ms: 150,
+          },
+        },
+      },
+    ],
+  };
+  const rapidRetryHealth = monitorViewModel.evaluateMonitorHealthAndAlerts(rapidRetrySnap);
+  assert.equal(
+    rapidRetryHealth.alerts.some((a) => a.code === "PLATFORM_CONTENT_BOUNDARY_SPIKE_DOUYIN"),
+    false,
+    "1 cold CONTENT_UNAVAILABLE + 4 negative-cache retries must NOT false-alert",
+  );
+  const rapidRetrySla = statsTypes.computeTodayVsYesterday(rapidRetrySnap);
+  assert.equal(rapidRetrySla.excludedCount, 5);
+  assert.equal(rapidRetrySla.effectiveTotal, 0);
+  assert.equal(rapidRetrySla.exclusionBreakdown.contentUnavailable, 1);
+  assert.equal(rapidRetrySla.exclusionBreakdown.negativeCacheBlocked, 4);
+
+  // 5b. False-negative (dilution) prevention: 5 cold content_boundary_blocked + 3 5s negative-cache replays
+  //     + 2 INVALID_INPUT + 1 admission_rate_limited (total=11, raw ratio 5/11 = 45%)
+  //     => originSampleTotal = 5, coldBoundaryCount = 5 (100%) => MUST trigger soft alert!
+  const dilutedBreakSnap = {
+    ...whitewashSnap,
+    daily: [
+      {
+        ...whitewashSnap.daily[0],
+        total: 11,
+        ok: 0,
+        failed: 11,
+        by_platform: {
+          douyin: {
+            total: 11,
+            ok: 0,
+            failed: 11,
+            by_code: {
+              UPSTREAM_BLOCKED: 8,
+              INVALID_INPUT: 2,
+              RATE_LIMITED: 1,
+            },
+            content_boundary_blocked: 5,
+            negative_cache_blocked: 3,
+            admission_rate_limited: 1,
+            p50_ms: 35,
+            p95_ms: 90,
+            max_ms: 120,
+          },
+        },
+      },
+    ],
+  };
+  const dilutedBreakHealth = monitorViewModel.evaluateMonitorHealthAndAlerts(dilutedBreakSnap);
+  const dilutedAlert = dilutedBreakHealth.alerts.find(
+    (a) => a.code === "PLATFORM_CONTENT_BOUNDARY_SPIKE_DOUYIN",
+  );
+  assert.ok(
+    dilutedAlert,
+    "genuine content-boundary regression must not be diluted below 80% by negative-cache/4xx/admission-429 noise",
+  );
+  assert.match(dilutedAlert.detail, /5\/5 \(100%\)/);
+
+  // 6. Round 2 (P2-2): Organic row hides mixed probe+organic cacheHits while keeping exact organic-only cacheHits
+  assert.equal(
+    orgDouyin.cacheHits,
+    null,
+    "mixed probe+organic platform must hide ambiguous cacheHits in organic view",
+  );
+  const orgWeibo = organicRows.find((r) => r.platform === "weibo");
+  assert.ok(orgWeibo);
+  assert.equal(
+    orgWeibo.cacheHits,
+    0,
+    "organic-only platform (synthetic_total=0) must preserve exact cacheHits (not null)",
+  );
+});
+
+test("MonitorApp.vue (Round 2 P1-1 & P2-2): mounted organic view keeps single notice inside Section 4, suppresses mixed cacheHits, and labels full-traffic latency headers", async () => {
+  const base = createRichStatsSnapshot();
+  const sampleStats = {
+    ...base,
+    daily: [
+      {
+        ...base.daily[base.daily.length - 1],
+        date: "2026-12-07",
+        total: 27,
+        ok: 27,
+        failed: 0,
+        cache_hits: 20,
+        synthetic_probe_total: 21,
+        synthetic_probe_ok: 21,
+        synthetic_probe_failed: 0,
+        by_platform: {
+          douyin: {
+            total: 19,
+            ok: 19,
+            failed: 0,
+            cache_hits: 18,
+            by_code: { OK: 19 },
+            synthetic_total: 18,
+            synthetic_ok: 18,
+            synthetic_failed: 0,
+            synthetic_by_code: { OK: 18 },
+            p50_ms: 25,
+            p95_ms: 120,
+            max_ms: 200,
+            cold_ok: 1,
+            cold_p50_ms: 180,
+            cold_p95_ms: 180,
+            cold_max_ms: 180,
+          },
+          weibo: {
+            total: 5,
+            ok: 5,
+            failed: 0,
+            cache_hits: 2,
+            by_code: { OK: 5 },
+            p50_ms: 40,
+            p95_ms: 95,
+            max_ms: 110,
+            cold_ok: 3,
+            cold_p50_ms: 70,
+            cold_p95_ms: 95,
+            cold_max_ms: 110,
+          },
+          vimeo: {
+            total: 3,
+            ok: 3,
+            failed: 0,
+            cache_hits: 0,
+            by_code: { OK: 3 },
+            synthetic_total: 3,
+            synthetic_ok: 3,
+            synthetic_failed: 0,
+            synthetic_by_code: { OK: 3 },
+            p50_ms: 60,
+            p95_ms: 140,
+            max_ms: 150,
+            cold_ok: 3,
+            cold_p50_ms: 60,
+            cold_p95_ms: 140,
+            cold_max_ms: 150,
+          },
+        },
+      },
+    ],
+  };
+
+  const prevFetch = globalThis.fetch;
+  globalThis.sessionStorage.clear();
+  globalThis.localStorage.clear();
+  globalThis.sessionStorage.setItem(monitorStorage.OWNER_TOKEN_SESSION_KEY, VALID_OWNER_TOKEN);
+  globalThis.fetch = async (url, init) => {
+    const auth = init?.headers?.Authorization || "";
+    if (String(url).includes("/api/stats") && auth === `Bearer ${VALID_OWNER_TOKEN}`) {
+      return new Response(
+        JSON.stringify({ schema_version: "1.0", code: "OK", data: sampleStats }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ code: "NOT_FOUND" }), { status: 404 });
+  };
+
+  const countTestIdInSubtree = (rootNode, testId) => {
+    let count = 0;
+    const walk = (n) => {
+      if (!n || typeof n !== "object") return;
+      if (n.props && n.props["data-testid"] === testId) count += 1;
+      if (Array.isArray(n.children)) {
+        for (const child of n.children) walk(child);
+      }
+    };
+    walk(rootNode);
+    return count;
+  };
+
+  const mounted = mountSfcTree(MonitorApp);
+  try {
+    await new Promise((r) => setTimeout(r, 20));
+    await mounted.flush();
+
+    // Default "all" traffic view: 0 organic notices, full-traffic rows include vimeo and douyin cache 18
+    assert.equal(mounted.findByTestId("health-organic-notice").length, 0);
+    const secHealthAll = mounted.findByTestId("section-platform-health")[0];
+    assert.ok(secHealthAll);
+    assert.match(mounted.textOf(secHealthAll), /缓存 18/);
+    assert.equal(mounted.textOf(secHealthAll).includes("P95 延迟 (全量)"), false);
+
+    // Switch to "today" range + "organic" traffic view
+    const todayBtn = mounted.findByTestId("health-range-today")[0];
+    assert.ok(todayBtn);
+    await mounted.fire(todayBtn, "onClick");
+    const organicBtn = mounted.findByTestId("health-traffic-organic")[0];
+    assert.ok(organicBtn);
+    await mounted.fire(organicBtn, "onClick");
+
+    // P1-1 invariant: EXACTLY ONE health-organic-notice globally, strictly inside Section 4 and 0 inside Section 5
+    const allNotices = mounted.findByTestId("health-organic-notice");
+    assert.equal(allNotices.length, 1, "page must render exactly one health-organic-notice");
+    const secHealth = mounted.findByTestId("section-platform-health")[0];
+    const secApiKeys = mounted.findByTestId("section-api-keys")[0];
+    assert.ok(secHealth && secApiKeys);
+    assert.equal(
+      countTestIdInSubtree(secHealth, "health-organic-notice"),
+      1,
+      "health-organic-notice must live inside section-platform-health",
+    );
+    assert.equal(
+      countTestIdInSubtree(secApiKeys, "health-organic-notice"),
+      0,
+      "section-api-keys must NOT render health-organic-notice",
+    );
+
+    // P2-2 invariant: latency headers explicitly disclose (全量); douyin (mixed) suppresses "缓存 18";
+    // weibo (organic-only) preserves "缓存 2"; probe-only vimeo row is hidden.
+    const healthText = mounted.textOf(secHealth);
+    assert.equal(healthText.includes("P95 延迟 (全量)"), true);
+    assert.equal(healthText.includes("冷解析 P95 (全量)"), true);
+    const rows = mounted.findByTestId("platform-health-row");
+    const rowByPlat = new Map(rows.map((r) => [r.props["data-platform"], r]));
+    assert.equal(rowByPlat.has("vimeo"), false, "probe-only vimeo must be hidden");
+    assert.equal(rowByPlat.has("douyin"), true);
+    assert.equal(rowByPlat.has("weibo"), true);
+    assert.equal(
+      mounted.textOf(rowByPlat.get("douyin")).includes("缓存 18"),
+      false,
+      "mixed-traffic douyin must not display contradictory '缓存 18' alongside organic total 1",
+    );
+    assert.equal(
+      mounted.textOf(rowByPlat.get("weibo")).includes("缓存 2"),
+      true,
+      "organic-only weibo must retain exact '缓存 2'",
+    );
+
+    // Switch back to "all" traffic view -> notice disappears and headers revert
+    const allBtn = mounted.findByTestId("health-traffic-all")[0];
+    assert.ok(allBtn);
+    await mounted.fire(allBtn, "onClick");
+    assert.equal(mounted.findByTestId("health-organic-notice").length, 0);
+    assert.equal(mounted.textOf(mounted.findByTestId("section-platform-health")[0]).includes("P95 延迟 (全量)"), false);
+  } finally {
+    mounted.unmount();
+    globalThis.fetch = prevFetch;
+    globalThis.sessionStorage.clear();
+    globalThis.localStorage.clear();
+  }
 });

@@ -54,15 +54,19 @@ type RequestTrafficSourceOutcomeBreakdown struct {
 	Smoke   TrafficSourceOutcomeCounts `json:"smoke"`
 }
 
-// RequestFailureAttribution partitions non-OK parse/resolve outcomes into six
+// RequestFailureAttribution partitions non-OK parse/resolve outcomes into ten
 // mutually exclusive actionable causes (zero PII).
 type RequestFailureAttribution struct {
-	Admission429     uint64 `json:"admission_429"`
-	Upstream429      uint64 `json:"upstream_429"`
-	CircuitOpen      uint64 `json:"circuit_open"`
-	PlatformDisabled uint64 `json:"platform_disabled"`
-	Client4xx        uint64 `json:"client_4xx"`
-	UpstreamFailure  uint64 `json:"upstream_failure"`
+	Admission429        uint64 `json:"admission_429"`
+	Upstream429         uint64 `json:"upstream_429"`
+	CircuitOpen         uint64 `json:"circuit_open"`
+	PlatformDisabled    uint64 `json:"platform_disabled"`
+	ServiceUnconfigured uint64 `json:"service_unconfigured"`
+	ContentBoundary     uint64 `json:"content_boundary"`
+	NegativeCacheHit    uint64 `json:"negative_cache_hit"`
+	SecurityRejected    uint64 `json:"security_rejected"`
+	Client4xx           uint64 `json:"client_4xx"`
+	UpstreamFailure     uint64 `json:"upstream_failure"`
 }
 
 // RequestTrafficSourceBreakdown separates parse/resolve requests into organic
@@ -103,6 +107,7 @@ type RequestStatsSnapshot struct {
 // CacheChannelCounts reports parseCache and singleflight outcomes for one channel (or total).
 type CacheChannelCounts struct {
 	Hits               uint64 `json:"hits"`
+	NegativeHits       uint64 `json:"negative_hits,omitempty"`
 	StaleHits          uint64 `json:"stale_hits"`
 	Misses             uint64 `json:"misses"`
 	SingleflightShared uint64 `json:"singleflight_shared"`
@@ -194,26 +199,32 @@ type DailyLatencySummary struct {
 // point-in-time rate-limit and egress attribution counters (strictly subsets of by_code),
 // and both overall and cold-only OK latency summaries.
 type DailyPlatformStats struct {
-	Total                uint64            `json:"total"`
-	OK                   uint64            `json:"ok"`
-	Failed               uint64            `json:"failed"`
-	CacheHits            uint64            `json:"cache_hits"`
-	ByCode               map[string]uint64 `json:"by_code"`
-	AdmissionRateLimited uint64            `json:"admission_rate_limited,omitempty"`
-	UpstreamRateLimited  uint64            `json:"upstream_rate_limited,omitempty"`
-	EgressRestricted     uint64            `json:"egress_restricted,omitempty"`
-	EgressProxiedBlocked uint64            `json:"egress_proxied_blocked,omitempty"`
-	SyntheticTotal       uint64            `json:"synthetic_total,omitempty"`
-	SyntheticOK          uint64            `json:"synthetic_ok,omitempty"`
-	SyntheticFailed      uint64            `json:"synthetic_failed,omitempty"`
-	SyntheticByCode      map[string]uint64 `json:"synthetic_by_code,omitempty"`
-	P50MS                uint64            `json:"p50_ms"`
-	P95MS                uint64            `json:"p95_ms"`
-	MaxMS                uint64            `json:"max_ms"`
-	ColdOK               uint64            `json:"cold_ok"`
-	ColdP50MS            uint64            `json:"cold_p50_ms"`
-	ColdP95MS            uint64            `json:"cold_p95_ms"`
-	ColdMaxMS            uint64            `json:"cold_max_ms"`
+	Total                      uint64            `json:"total"`
+	OK                         uint64            `json:"ok"`
+	Failed                     uint64            `json:"failed"`
+	CacheHits                  uint64            `json:"cache_hits"`
+	ByCode                     map[string]uint64 `json:"by_code"`
+	AdmissionRateLimited       uint64            `json:"admission_rate_limited,omitempty"`
+	UpstreamRateLimited        uint64            `json:"upstream_rate_limited,omitempty"`
+	EgressRestricted           uint64            `json:"egress_restricted,omitempty"`
+	EgressProxiedBlocked       uint64            `json:"egress_proxied_blocked,omitempty"`
+	ContentBoundaryBlocked     uint64            `json:"content_boundary_blocked,omitempty"`
+	SecurityRejectedBlocked    uint64            `json:"security_rejected_blocked,omitempty"`
+	NegativeCacheBlocked       uint64            `json:"negative_cache_blocked,omitempty"`
+	NegativeCacheUnavailable   uint64            `json:"negative_cache_unavailable,omitempty"`
+	PlatformDisabled           uint64            `json:"platform_disabled,omitempty"`
+	ContentBoundaryUnavailable uint64            `json:"content_boundary_unavailable,omitempty"`
+	SyntheticTotal             uint64            `json:"synthetic_total,omitempty"`
+	SyntheticOK                uint64            `json:"synthetic_ok,omitempty"`
+	SyntheticFailed            uint64            `json:"synthetic_failed,omitempty"`
+	SyntheticByCode            map[string]uint64 `json:"synthetic_by_code,omitempty"`
+	P50MS                      uint64            `json:"p50_ms"`
+	P95MS                      uint64            `json:"p95_ms"`
+	MaxMS                      uint64            `json:"max_ms"`
+	ColdOK                     uint64            `json:"cold_ok"`
+	ColdP50MS                  uint64            `json:"cold_p50_ms"`
+	ColdP95MS                  uint64            `json:"cold_p95_ms"`
+	ColdMaxMS                  uint64            `json:"cold_max_ms"`
 }
 
 // DailyStatsBucket reports one Asia/Shanghai (UTC+8) natural day aggregate bucket.

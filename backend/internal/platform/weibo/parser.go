@@ -60,6 +60,16 @@ func parseWithSession(parent, ctx context.Context, session *guestSession, target
 	if err := ctx.Err(); err != nil && (!errors.Is(err, context.DeadlineExceeded) || !unified.Equal(legacy["code"], 200)) {
 		return nil, err
 	}
+	if code, valid := unified.Numeric(legacy["code"]); valid {
+		switch int64(code) {
+		case 403:
+			if unified.Str(legacy["msg"]) == "微博要求登录后查看这条正文，当前无法匿名解析" {
+				unified.MarkContentBoundaryFailure(parent)
+			}
+		case 412:
+			unified.MarkPlatformWAFFailure(parent)
+		}
+	}
 	return adaptLegacy(legacy, input, now), nil
 }
 

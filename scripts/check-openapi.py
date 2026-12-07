@@ -164,6 +164,12 @@ EXPECTED_DAILY_PLATFORM_OPTIONAL = (
     "upstream_rate_limited",
     "egress_restricted",
     "egress_proxied_blocked",
+    "content_boundary_blocked",
+    "security_rejected_blocked",
+    "negative_cache_blocked",
+    "negative_cache_unavailable",
+    "platform_disabled",
+    "content_boundary_unavailable",
     "synthetic_total",
     "synthetic_ok",
     "synthetic_failed",
@@ -189,6 +195,7 @@ EXPECTED_DAILY_BUCKET_REQUIRED = [
 ]
 EXPECTED_HOURLY_BUCKET_REQUIRED = ["hour_start", "total", "ok", "failed", "cache_hits"]
 EXPECTED_CACHE_CHANNEL_COUNTS_REQUIRED = ["hits", "stale_hits", "misses", "singleflight_shared", "uncacheable"]
+EXPECTED_CACHE_CHANNEL_COUNTS_OPTIONAL = ("negative_hits",)
 EXPECTED_YTDLP_COMPARTMENT_REQUIRED = [
     "enabled",
     "active",
@@ -736,10 +743,11 @@ def check_openapi_structure(
     require(
         cache_counts.get("additionalProperties") is False
         and cache_counts.get("required") == EXPECTED_CACHE_CHANNEL_COUNTS_REQUIRED
-        and list(cache_counts_props.keys()) == EXPECTED_CACHE_CHANNEL_COUNTS_REQUIRED,
-        "CacheChannelCounts must require hits, stale_hits, misses, singleflight_shared, uncacheable with additionalProperties=false",
+        and set(cache_counts_props.keys())
+        == set(EXPECTED_CACHE_CHANNEL_COUNTS_REQUIRED) | set(EXPECTED_CACHE_CHANNEL_COUNTS_OPTIONAL),
+        "CacheChannelCounts must require hits, stale_hits, misses, singleflight_shared, uncacheable plus optional negative_hits with additionalProperties=false",
     )
-    for int_field in EXPECTED_CACHE_CHANNEL_COUNTS_REQUIRED:
+    for int_field in tuple(EXPECTED_CACHE_CHANNEL_COUNTS_REQUIRED) + EXPECTED_CACHE_CHANNEL_COUNTS_OPTIONAL:
         require(
             cache_counts_props[int_field].get("type") == "integer"
             and cache_counts_props[int_field].get("minimum") == 0,

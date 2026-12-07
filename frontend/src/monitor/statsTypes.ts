@@ -54,6 +54,10 @@ const CORE_PLATFORM_LABEL_MAP = new Map<string, string>([
   ["tumblr", "Tumblr"],
 ]);
 
+export const CORE_PLATFORM_IDS: ReadonlySet<string> = new Set(
+  CORE_PLATFORM_LABEL_MAP.keys(),
+);
+
 const TIER2_PLATFORM_LABEL_MAP = new Map<string, string>([
   ["ted", "TED"],
   ["tedtalk", "TED"],
@@ -280,6 +284,8 @@ export type PlatformHealthRange =
 
 export type PlatformChannelFilter = "all" | "anonymous" | "owner";
 
+export type PlatformTrafficView = "all" | "organic";
+
 export type ErrorCodeSeverity = "danger" | "warning" | "muted";
 
 export interface PlatformErrorBadge {
@@ -302,6 +308,7 @@ export interface PlatformHealthRow {
   syntheticBreakdownComplete: boolean;
   syntheticStatus: SyntheticBreakdownStatus;
   organicHeuristicRate: number | null;
+  organicIncomplete?: boolean;
   excludedCount: number;
   effectiveOk: number;
   effectiveTotal: number;
@@ -352,7 +359,6 @@ const DANGER_ERROR_CODES = new Set([
   "UPSTREAM_UNAVAILABLE",
   "UPSTREAM_INVALID_RESPONSE",
   "INTERNAL_ERROR",
-  "SERVICE_NOT_CONFIGURED",
 ]);
 
 const WARNING_ERROR_CODES = new Set([
@@ -361,6 +367,7 @@ const WARNING_ERROR_CODES = new Set([
   "FORBIDDEN",
   "CONTENT_UNAVAILABLE",
   "NO_MEDIA",
+  "SERVICE_NOT_CONFIGURED",
 ]);
 
 export function classifyErrorCodeSeverity(code: string): ErrorCodeSeverity {
@@ -443,9 +450,11 @@ export function aggregatePlatformHealth(
   stats: StatsSnapshot,
   range: PlatformHealthRange,
   channelFilter: PlatformChannelFilter = "all",
+  trafficView: PlatformTrafficView = "all",
 ): PlatformHealthRow[] {
   const tiktokProxyConfigured = Boolean(stats.tiktok?.proxy_configured);
   const isSinceStart = range === "since_start";
+  const organicOnly = trafficView === "organic" && !isSinceStart;
   const hasSinceStartAdm429Cells = Array.isArray(
     stats.requests?.admission_429_by_platform,
   );
@@ -467,6 +476,12 @@ export function aggregatePlatformHealth(
       upstreamRateLimited: number;
       egressRestricted: number;
       egressProxiedBlocked: number;
+      contentBoundaryBlocked: number;
+      securityRejectedBlocked: number;
+      negativeCacheBlocked: number;
+      negativeCacheUnavailable: number;
+      platformDisabled: number;
+      contentBoundaryUnavailable: number;
       syntheticTotal: number;
       syntheticOk: number;
       syntheticFailed: number;
@@ -494,6 +509,12 @@ export function aggregatePlatformHealth(
         upstreamRateLimited: 0,
         egressRestricted: 0,
         egressProxiedBlocked: 0,
+        contentBoundaryBlocked: 0,
+        securityRejectedBlocked: 0,
+        negativeCacheBlocked: 0,
+        negativeCacheUnavailable: 0,
+        platformDisabled: 0,
+        contentBoundaryUnavailable: 0,
         syntheticTotal: 0,
         syntheticOk: 0,
         syntheticFailed: 0,
@@ -574,6 +595,24 @@ export function aggregatePlatformHealth(
         if (typeof pStats.egress_proxied_blocked === "number" && Number.isFinite(pStats.egress_proxied_blocked)) {
           entry.egressProxiedBlocked += Math.max(0, Math.floor(pStats.egress_proxied_blocked));
         }
+        if (typeof pStats.content_boundary_blocked === "number" && Number.isFinite(pStats.content_boundary_blocked)) {
+          entry.contentBoundaryBlocked += Math.max(0, Math.floor(pStats.content_boundary_blocked));
+        }
+        if (typeof pStats.security_rejected_blocked === "number" && Number.isFinite(pStats.security_rejected_blocked)) {
+          entry.securityRejectedBlocked += Math.max(0, Math.floor(pStats.security_rejected_blocked));
+        }
+        if (typeof pStats.negative_cache_blocked === "number" && Number.isFinite(pStats.negative_cache_blocked)) {
+          entry.negativeCacheBlocked += Math.max(0, Math.floor(pStats.negative_cache_blocked));
+        }
+        if (typeof pStats.negative_cache_unavailable === "number" && Number.isFinite(pStats.negative_cache_unavailable)) {
+          entry.negativeCacheUnavailable += Math.max(0, Math.floor(pStats.negative_cache_unavailable));
+        }
+        if (typeof pStats.platform_disabled === "number" && Number.isFinite(pStats.platform_disabled)) {
+          entry.platformDisabled += Math.max(0, Math.floor(pStats.platform_disabled));
+        }
+        if (typeof pStats.content_boundary_unavailable === "number" && Number.isFinite(pStats.content_boundary_unavailable)) {
+          entry.contentBoundaryUnavailable += Math.max(0, Math.floor(pStats.content_boundary_unavailable));
+        }
         if (typeof pStats.synthetic_total === "number" && Number.isFinite(pStats.synthetic_total) && pStats.synthetic_total > 0) {
           const synT = Math.min(pStats.total, Math.max(0, Math.floor(pStats.synthetic_total)));
           const rawSynO = Math.max(0, Math.floor(pStats.synthetic_ok || 0));
@@ -627,6 +666,141 @@ export function aggregatePlatformHealth(
   const rows: PlatformHealthRow[] = [];
   for (const [platform, entry] of acc.entries()) {
     if (entry.total <= 0) continue;
+
+    if (organicOnly) {
+      const orgTotal = Math.max(0, entry.total - entry.syntheticTotal);
+      if (orgTotal <= 0) continue;
+      if (entry.syntheticIncomplete) {
+        const incompleteEffective = computeEffectiveSuccessRate(0, 0, null, {
+          platform,
+          syntheticTotal: entry.syntheticTotal,
+        });
+        rows.push({
+          platform,
+          label: formatStatsPlatformLabel(platform),
+          total: orgTotal,
+          ok: 0,
+          failed: 0,
+          cacheHits: entry.syntheticTotal > 0 ? null : (entry.hasCacheHits ? entry.cacheHits : null),
+          successRate: null,
+          syntheticTotal: entry.syntheticTotal,
+          syntheticOk: null,
+          syntheticFailed: null,
+          syntheticBreakdownComplete: false,
+          syntheticStatus: "incomplete_legacy",
+          organicHeuristicRate: null,
+          organicIncomplete: true,
+          excludedCount: 0,
+          effectiveOk: 0,
+          effectiveTotal: 0,
+          effectiveSuccessRate: null,
+          exclusionBreakdown: incompleteEffective.exclusionBreakdown,
+          topErrors: [],
+          p95Ms: entry.hasP95 ? entry.maxP95Ms : null,
+          coldP95Ms: entry.hasColdP95 ? entry.maxColdP95Ms : null,
+        });
+        continue;
+      }
+
+      const orgOk = Math.max(0, entry.ok - entry.syntheticOk);
+      const orgFailed = Math.max(0, entry.failed - entry.syntheticFailed);
+      const orgByCode = new Map<string, number>();
+      for (const [code, count] of entry.byCode.entries()) {
+        const synCnt = entry.syntheticByCode.get(code) ?? 0;
+        const rem = Math.max(0, count - synCnt);
+        if (rem > 0) orgByCode.set(code, rem);
+      }
+      const orgTopErrors: PlatformErrorBadge[] = Array.from(orgByCode.entries())
+        .filter(([, count]) => count > 0)
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .map(([code, count]) => ({
+          code,
+          count,
+          severity: classifyErrorCodeSeverity(code),
+        }));
+
+      const syn429 = entry.syntheticByCode.get("RATE_LIMITED") ?? 0;
+      const synBlocked = entry.syntheticByCode.get("UPSTREAM_BLOCKED") ?? 0;
+      const synUnavailable = entry.syntheticByCode.get("UPSTREAM_UNAVAILABLE") ?? 0;
+      const synContentUnavailable = entry.syntheticByCode.get("CONTENT_UNAVAILABLE") ?? 0;
+      // Conservatively attribute synthetic counts to excluded sub-buckets first so
+      // organic heuristic effective SLA can never over-exclude a real user failure
+      // when both probes and organic users share the same error code.
+      let remSynBlocked = synBlocked;
+      const deductSynBlocked = (n: number): number => {
+        const take = Math.min(n, remSynBlocked);
+        remSynBlocked -= take;
+        return n - take;
+      };
+      const orgEgressRestricted = deductSynBlocked(entry.egressRestricted);
+      const orgContentBoundaryBlocked = deductSynBlocked(entry.contentBoundaryBlocked);
+      const orgSecurityRejectedBlocked = deductSynBlocked(entry.securityRejectedBlocked);
+      const orgNegativeCacheBlocked = deductSynBlocked(entry.negativeCacheBlocked);
+      const orgNegativeCacheUnavailable = Math.max(0, entry.negativeCacheUnavailable - synContentUnavailable);
+
+      let remSynUnavail = synUnavailable;
+      const deductSynUnavail = (n: number): number => {
+        const take = Math.min(n, remSynUnavail);
+        remSynUnavail -= take;
+        return n - take;
+      };
+      const orgPlatformDisabled = deductSynUnavail(entry.platformDisabled);
+      const orgContentBoundaryUnavailable = deductSynUnavail(entry.contentBoundaryUnavailable);
+
+      const orgEffective = computeEffectiveSuccessRate(
+        orgOk,
+        orgTotal,
+        orgByCode,
+        {
+          platform,
+          allowCurrentProxyInference: false,
+          tiktokProxyConfigured,
+          admissionRateLimited: Math.max(0, entry.admissionRateLimited - syn429),
+          upstreamRateLimited: entry.upstreamRateLimited,
+          egressRestricted: orgEgressRestricted,
+          egressProxiedBlocked: entry.egressProxiedBlocked,
+          contentBoundaryBlocked: orgContentBoundaryBlocked,
+          securityRejectedBlocked: orgSecurityRejectedBlocked,
+          negativeCacheBlocked: orgNegativeCacheBlocked,
+          negativeCacheUnavailable: orgNegativeCacheUnavailable,
+          platformDisabled: orgPlatformDisabled,
+          contentBoundaryUnavailable: orgContentBoundaryUnavailable,
+          syntheticTotal: 0,
+        },
+      );
+
+      rows.push({
+        platform,
+        label: formatStatsPlatformLabel(platform),
+        total: orgTotal,
+        ok: orgOk,
+        failed: orgFailed,
+        // Suppress mixed probe+organic cacheHits in organic view so a platform with
+        // e.g. 1 organic request and 18 patrol cache hits never renders contradictory numbers.
+        cacheHits: entry.syntheticTotal > 0 ? null : (entry.hasCacheHits ? entry.cacheHits : null),
+        successRate: safeRatePct(orgOk, orgTotal),
+        syntheticTotal: entry.syntheticTotal,
+        syntheticOk: entry.syntheticOk,
+        syntheticFailed: entry.syntheticFailed,
+        syntheticBreakdownComplete: true,
+        syntheticStatus: entry.syntheticTotal > 0 ? "complete" : "none",
+        organicHeuristicRate: safeRatePct(orgOk, orgTotal),
+        organicIncomplete: false,
+        excludedCount: orgEffective.excludedCount,
+        effectiveOk: orgEffective.effectiveOk,
+        effectiveTotal: orgEffective.effectiveTotal,
+        effectiveSuccessRate: orgEffective.effectiveSuccessRate,
+        exclusionBreakdown: {
+          ...orgEffective.exclusionBreakdown,
+          syntheticProbe: entry.syntheticTotal,
+        },
+        topErrors: orgTopErrors,
+        p95Ms: entry.hasP95 ? entry.maxP95Ms : null,
+        coldP95Ms: entry.hasColdP95 ? entry.maxColdP95Ms : null,
+      });
+      continue;
+    }
+
     const topErrors: PlatformErrorBadge[] = Array.from(entry.byCode.entries())
       .filter(([, count]) => count > 0)
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
@@ -649,6 +823,12 @@ export function aggregatePlatformHealth(
         rateLimitAttributionComplete: isSinceStart && sinceStartRateLimitComplete,
         egressRestricted: entry.egressRestricted,
         egressProxiedBlocked: entry.egressProxiedBlocked,
+        contentBoundaryBlocked: entry.contentBoundaryBlocked,
+        securityRejectedBlocked: entry.securityRejectedBlocked,
+        negativeCacheBlocked: entry.negativeCacheBlocked,
+        negativeCacheUnavailable: entry.negativeCacheUnavailable,
+        platformDisabled: entry.platformDisabled,
+        contentBoundaryUnavailable: entry.contentBoundaryUnavailable,
         syntheticTotal: entry.syntheticTotal,
         syntheticOk: entry.syntheticIncomplete ? undefined : entry.syntheticOk,
         syntheticFailed: entry.syntheticIncomplete ? undefined : entry.syntheticFailed,
@@ -670,6 +850,7 @@ export function aggregatePlatformHealth(
       syntheticBreakdownComplete: effective.syntheticBreakdownComplete,
       syntheticStatus: effective.syntheticStatus,
       organicHeuristicRate: effective.organicHeuristicRate,
+      organicIncomplete: false,
       excludedCount: effective.excludedCount,
       effectiveOk: effective.effectiveOk,
       effectiveTotal: effective.effectiveTotal,

@@ -78,11 +78,13 @@ const (
 	platformUnknownIdx = 16
 	numPlatforms       = 17
 
-	outcomeOKIdx              = 0
-	outcomeUpstreamBlockedIdx = 8
-	outcomeRateLimitedIdx     = 9
-	outcomeInternalErrIdx     = 11
-	numOutcomeCodes           = 16
+	outcomeOKIdx                  = 0
+	outcomeContentUnavailableIdx  = 4
+	outcomeUpstreamUnavailableIdx = 6
+	outcomeUpstreamBlockedIdx     = 8
+	outcomeRateLimitedIdx         = 9
+	outcomeInternalErrIdx         = 11
+	numOutcomeCodes               = 16
 
 	shanghaiOffsetSeconds int64 = 8 * 3600
 )
@@ -94,6 +96,9 @@ const (
 	failureAttrAdmission429
 	failureAttrCircuitOpen
 	failureAttrPlatformDisabled
+	failureAttrNegativeCacheHit
+	failureAttrContentBoundary
+	failureAttrSecurityRejected
 )
 
 type trafficSourceOutcomeAtomics struct {
@@ -113,22 +118,30 @@ func (a *trafficSourceOutcomeAtomics) snapshot() TrafficSourceOutcomeCounts {
 }
 
 type failureAttributionAtomics struct {
-	admission429     atomic.Uint64
-	upstream429      atomic.Uint64
-	circuitOpen      atomic.Uint64
-	platformDisabled atomic.Uint64
-	client4xx        atomic.Uint64
-	upstreamFailure  atomic.Uint64
+	admission429        atomic.Uint64
+	upstream429         atomic.Uint64
+	circuitOpen         atomic.Uint64
+	platformDisabled    atomic.Uint64
+	serviceUnconfigured atomic.Uint64
+	contentBoundary     atomic.Uint64
+	negativeCacheHit    atomic.Uint64
+	securityRejected    atomic.Uint64
+	client4xx           atomic.Uint64
+	upstreamFailure     atomic.Uint64
 }
 
 func (a *failureAttributionAtomics) snapshot() RequestFailureAttribution {
 	return RequestFailureAttribution{
-		Admission429:     a.admission429.Load(),
-		Upstream429:      a.upstream429.Load(),
-		CircuitOpen:      a.circuitOpen.Load(),
-		PlatformDisabled: a.platformDisabled.Load(),
-		Client4xx:        a.client4xx.Load(),
-		UpstreamFailure:  a.upstreamFailure.Load(),
+		Admission429:        a.admission429.Load(),
+		Upstream429:         a.upstream429.Load(),
+		CircuitOpen:         a.circuitOpen.Load(),
+		PlatformDisabled:    a.platformDisabled.Load(),
+		ServiceUnconfigured: a.serviceUnconfigured.Load(),
+		ContentBoundary:     a.contentBoundary.Load(),
+		NegativeCacheHit:    a.negativeCacheHit.Load(),
+		SecurityRejected:    a.securityRejected.Load(),
+		Client4xx:           a.client4xx.Load(),
+		UpstreamFailure:     a.upstreamFailure.Load(),
 	}
 }
 
@@ -365,6 +378,7 @@ func parseWallStartFromContext(ctx context.Context, fallback func() time.Time) t
 
 type cacheAtomicCounters struct {
 	hits               atomic.Uint64
+	negativeHits       atomic.Uint64
 	staleHits          atomic.Uint64
 	misses             atomic.Uint64
 	singleflightShared atomic.Uint64
@@ -374,6 +388,7 @@ type cacheAtomicCounters struct {
 func (c *cacheAtomicCounters) snapshot() CacheChannelCounts {
 	return CacheChannelCounts{
 		Hits:               c.hits.Load(),
+		NegativeHits:       c.negativeHits.Load(),
 		StaleHits:          c.staleHits.Load(),
 		Misses:             c.misses.Load(),
 		SingleflightShared: c.singleflightShared.Load(),
@@ -714,10 +729,23 @@ func (s *Stats) recordFailureAttribution(cIdx int, kind failureAttributionKind) 
 	case failureAttrCircuitOpen:
 		s.failureAttr.circuitOpen.Add(1)
 		return
+	case failureAttrNegativeCacheHit:
+		s.failureAttr.negativeCacheHit.Add(1)
+		return
+	case failureAttrContentBoundary:
+		s.failureAttr.contentBoundary.Add(1)
+		return
+	case failureAttrSecurityRejected:
+		s.failureAttr.securityRejected.Add(1)
+		return
 	}
 	switch knownOutcomeCodes[cIdx] {
 	case "RATE_LIMITED":
 		s.failureAttr.upstream429.Add(1)
+	case "NO_MEDIA", "CONTENT_UNAVAILABLE":
+		s.failureAttr.contentBoundary.Add(1)
+	case "SERVICE_NOT_CONFIGURED":
+		s.failureAttr.serviceUnconfigured.Add(1)
 	case "INVALID_INPUT", "UNSUPPORTED_PLATFORM", OutcomeUnauthorized, OutcomeForbidden, "METHOD_NOT_ALLOWED", "SCHEMA_VERSION_MISMATCH":
 		s.failureAttr.client4xx.Add(1)
 	default:
@@ -877,14 +905,23 @@ func (s *Stats) recordCachedParseWithMeta(routePlatform, dynamicPlatform, code, 
 	}
 	cIdx := outcomeCodeIndex(code)
 	ch := channelIdx(channel)
+	isPositiveHit := cIdx == outcomeOKIdx
+	if isPositiveHit {
+		s.cacheCh[ch].hits.Add(1)
+	} else {
+		// Negative cache replays (5s UPSTREAM_BLOCKED / 10s CONTENT_UNAVAILABLE) protect
+		// upstreams from rapid retries without inflating positive cache_hits or amplifying
+		// real upstream failures in failure_attribution / effective SLA.
+		s.cacheCh[ch].negativeHits.Add(1)
+		meta.failureAttr = failureAttrNegativeCacheHit
+	}
 	isAdmission429 := cIdx == outcomeRateLimitedIdx && meta.failureAttr == failureAttrAdmission429
-	s.cacheCh[ch].hits.Add(1)
 	isSynthetic := s.recordRequestMeta(meta, channel, cIdx)
 	s.latency[ch].observe(elapsed)
 
 	now := s.now()
 	tiktokProxy := false
-	if isTikTokEgressCheckNeeded(cIdx, routePlatform, dynamicPlatform) {
+	if isPositiveHit && isTikTokEgressCheckNeeded(cIdx, routePlatform, dynamicPlatform) {
 		tiktokProxy = s.readTikTokProxyConfigured()
 	}
 	if routePlatform == PlatformGeneric {
@@ -895,17 +932,21 @@ func (s *Stats) recordCachedParseWithMeta(routePlatform, dynamicPlatform, code, 
 					s.admission429ByPlatform[pIdx][ch].Add(1)
 				}
 				s.mu.Lock()
-				s.getDailyBucketLocked(now).cacheHits++
-				s.getHourlyBucketLocked(now).cacheHits++
-				s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, meta.failureAttr, tiktokProxy, isSynthetic, true, false, elapsed)
+				if isPositiveHit {
+					s.getDailyBucketLocked(now).cacheHits++
+					s.getHourlyBucketLocked(now).cacheHits++
+				}
+				s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, meta.failureAttr, tiktokProxy, isSynthetic, isPositiveHit, false, elapsed)
 				s.mu.Unlock()
 				return
 			}
 			s.mu.Lock()
-			s.getDailyBucketLocked(now).cacheHits++
-			s.getHourlyBucketLocked(now).cacheHits++
+			if isPositiveHit {
+				s.getDailyBucketLocked(now).cacheHits++
+				s.getHourlyBucketLocked(now).cacheHits++
+			}
 			recordedPlat := s.recordDynamicOutcomeLocked(dynamicPlatform, cIdx, ch, isAdmission429)
-			s.recordWindowOutcomeLocked(now, recordedPlat, cIdx, meta.failureAttr, tiktokProxy, isSynthetic, true, false, elapsed)
+			s.recordWindowOutcomeLocked(now, recordedPlat, cIdx, meta.failureAttr, tiktokProxy, isSynthetic, isPositiveHit, false, elapsed)
 			s.mu.Unlock()
 			return
 		}
@@ -917,9 +958,11 @@ func (s *Stats) recordCachedParseWithMeta(routePlatform, dynamicPlatform, code, 
 		s.admission429ByPlatform[pIdx][ch].Add(1)
 	}
 	s.mu.Lock()
-	s.getDailyBucketLocked(now).cacheHits++
-	s.getHourlyBucketLocked(now).cacheHits++
-	s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, meta.failureAttr, tiktokProxy, isSynthetic, true, false, elapsed)
+	if isPositiveHit {
+		s.getDailyBucketLocked(now).cacheHits++
+		s.getHourlyBucketLocked(now).cacheHits++
+	}
+	s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, meta.failureAttr, tiktokProxy, isSynthetic, isPositiveHit, false, elapsed)
 	s.mu.Unlock()
 }
 

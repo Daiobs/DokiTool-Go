@@ -182,7 +182,8 @@ func AllowedFxTwitterURL(raw string) bool {
 	return tweetIDPattern.MatchString(id)
 }
 
-func tombstoneBlockedError() unified.Object {
+func tombstoneBlockedError(ctx context.Context) unified.Object {
+	unified.MarkContentBoundaryFailure(ctx)
 	return unified.ContractError("UPSTREAM_BLOCKED", tombstoneBlockedMessage, false)
 }
 
@@ -191,7 +192,7 @@ func (p *Parser) resolveTombstone(ctx context.Context, tweetID, source, selected
 		return nil, ctxErr
 	}
 	if !p.fxtwitterEnabled() || p.fetcher == nil {
-		return tombstoneBlockedError(), nil
+		return tombstoneBlockedError(ctx), nil
 	}
 
 	fx, err := fetchFxTwitterTweet(ctx, p.fetcher, tweetID)
@@ -202,7 +203,7 @@ func (p *Parser) resolveTombstone(ctx context.Context, tweetID, source, selected
 		if errors.Is(err, errFxTwitterNotFound) {
 			return unified.ContractError("CONTENT_UNAVAILABLE", "未找到可用的媒体或该推文已不可访问", false), nil
 		}
-		return tombstoneBlockedError(), nil
+		return tombstoneBlockedError(ctx), nil
 	}
 
 	if selectedKind == "photo" {
@@ -221,7 +222,7 @@ func (p *Parser) resolveTombstone(ctx context.Context, tweetID, source, selected
 		populateMissingMP4Sizes(ctx, info, p.sizeProber)
 		adapted := AdaptInfo(info, tweetID, source, selectedIndex, now)
 		if unified.Str(adapted["code"]) != "OK" {
-			return tombstoneBlockedError(), nil
+			return tombstoneBlockedError(ctx), nil
 		}
 		return adapted, nil
 	}
@@ -231,7 +232,7 @@ func (p *Parser) resolveTombstone(ctx context.Context, tweetID, source, selected
 		populateMissingMP4Sizes(ctx, info, p.sizeProber)
 		adapted := adaptInfoWithPhotos(info, fx.Photos, tweetID, source, selectedIndex, now)
 		if unified.Str(adapted["code"]) != "OK" {
-			return tombstoneBlockedError(), nil
+			return tombstoneBlockedError(ctx), nil
 		}
 		return adapted, nil
 	}

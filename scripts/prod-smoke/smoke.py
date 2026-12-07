@@ -119,6 +119,7 @@ _STALE_ERROR_CODES = frozenset(
 )
 _NON_STALE_PARSER_ERROR_CODES = frozenset(
     {
+        "NO_MEDIA",
         "UPSTREAM_BLOCKED",
         "UPSTREAM_TIMEOUT",
         "UPSTREAM_UNAVAILABLE",
