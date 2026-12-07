@@ -251,7 +251,7 @@ test('hidden details remeasure on language, selected quality, title wrapping and
       resultData: { ...video, source_url: 'https://www.douyin.com/video/456' } };
     await view.flush();
     assert.equal(view.baseline()['--rs-details-column-height'], '562px', 'a new result replaces the previous baseline');
-    assert.ok(!hasClass(view.details(), 'rs-tab-panel--measure'), 'a new result opens its visible details');
+    assert.ok(hasClass(view.details(), 'rs-tab-panel--measure'), 'multi-quality new result opens backup quality tab while keeping details baseline measurement accurate');
   } finally { view.app.unmount(); }
 });
 
@@ -359,7 +359,7 @@ test('no-default item with selectable variants enables 请先选择画质 CTA to
     assert.equal(Boolean(primaryBtn().props.disabled), false);
     assert.equal(primaryBtn().props['data-select-quality-first'], true);
     assert.equal(textOf(primaryBtn()), '请先选择画质');
-    assert.equal(view.elements('rs-backup-item').length, 0, 'starts on details tab');
+    assert.equal(view.elements('rs-backup-item').length, 2, 'no-default multi-variant result opens quality picker directly without auto-selecting');
 
     // 3. Clicking 请先选择画质 opens the quality tab and emits prompt-select-quality WITHOUT starting an unchosen download
     primaryBtn().props.onClick();
@@ -2689,4 +2689,294 @@ test('Post-#68 Batch 1A: ExtensionDownloadModal switches between 2-step overwrit
   assert.match(liveUpgradeHtml, /data-extension-modal-mode="upgrade"/);
   assert.ok(liveUpgradeHtml.includes(`从 v${LATEST_EXT_VER} 升级至 v9.9.9（保留任务历史与设置）`));
   assert.equal(countStepItems(liveUpgradeHtml), 2);
+});
+
+test('UX & a11y polish (Round 1 + Round 2): P1-1..P1-4, P2-1, GEO Header/Footer copy, Daiobs removal & jiuhunwl retention', async () => {
+  const { existsSync, readFileSync, readdirSync } = await import('node:fs');
+  const { resolve, dirname, join } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const { renderToString } = await import('@vue/server-renderer');
+  const { createSSRApp } = await import('vue');
+  const testsDir = dirname(fileURLToPath(import.meta.url));
+  const srcRoot = resolve(testsDir, '../src');
+  const publicRoot = resolve(testsDir, '../public');
+  const repoRoot = resolve(testsDir, '../..');
+
+  assert.equal(existsSync(resolve(srcRoot, 'components/ProgressModal.vue')), false, 'unused ProgressModal.vue must be removed');
+  assert.equal(existsSync(resolve(srcRoot, 'components/ParticlesCanvas.vue')), true, 'original homepage ParticlesCanvas.vue aesthetic preserved');
+
+  const appSrc = readFileSync(resolve(srcRoot, 'App.vue'), 'utf8');
+  assert.match(appSrc, /<PlatformGrid\s+v-if="!activePlatformId \|\| !platformLanding"/, 'SEO platform landing pages must not duplicate PlatformGrid');
+  assert.match(appSrc, /scrollTop:\s*!safeHash/, 'App.vue handleNavigateRoute must suppress scrollTop when navigating to a cross-route hash');
+
+  const gridSrc = readFileSync(resolve(srcRoot, 'components/PlatformGrid.vue'), 'utf8');
+  assert.match(gridSrc, /platform-icon-img--invert/, 'PlatformGrid must adapt dark monochrome icons (TikTok/X/Tumblr)');
+
+  // P1-1: Zero undefined --dt-* custom properties across all frontend/src/**/*.{vue,css}
+  const walkFiles = (dir, out = []) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walkFiles(full, out);
+      else out.push(full);
+    }
+    return out;
+  };
+  const sharedCss = readFileSync(resolve(srcRoot, 'components/result/resultShared.css'), 'utf8');
+  const lightDtBlock = sharedCss.match(/:where\(\.rs,\s*\.rs-modal,\s*\.rs-upgrade-notice\)\s*\{([^}]*)\}/)?.[1] || '';
+  const darkDtBlock = sharedCss.match(/\.dark\s+:where\(\.rs,\s*\.rs-modal,\s*\.rs-upgrade-notice\)\s*\{([^}]*)\}/)?.[1] || '';
+  const lightDefs = new Set([...lightDtBlock.matchAll(/(--dt-[a-z0-9-]+)\s*:/g)].map(m => m[1]));
+  const darkDefs = new Set([...darkDtBlock.matchAll(/(--dt-[a-z0-9-]+)\s*:/g)].map(m => m[1]));
+  const missingLight = [];
+  const missingDark = [];
+  for (const file of walkFiles(srcRoot)) {
+    if (!file.endsWith('.vue') && !file.endsWith('.css')) continue;
+    const text = readFileSync(file, 'utf8');
+    for (const m of text.matchAll(/var\((--dt-[a-z0-9-]+)/g)) {
+      const tok = m[1];
+      if (!lightDefs.has(tok)) missingLight.push(`${file}: ${tok}`);
+      if (!darkDefs.has(tok)) missingDark.push(`${file}: ${tok}`);
+    }
+  }
+  assert.deepEqual(missingLight, [], `Every referenced --dt-* token must be declared in light scope: ${missingLight.join(', ')}`);
+  assert.deepEqual(missingDark, [], `Every referenced --dt-* token must be declared in .dark scope: ${missingDark.join(', ')}`);
+
+  const guideSrc = readFileSync(resolve(srcRoot, 'components/ExtensionGuidePage.vue'), 'utf8');
+  assert.doesNotMatch(guideSrc, /var\(--dt-/, 'ExtensionGuidePage must stay self-contained without --dt-* dependencies');
+  const playlistSrc = readFileSync(resolve(srcRoot, 'components/VideoPlaylist.vue'), 'utf8');
+  assert.match(playlistSrc, /\.vlib-card:focus-visible\s*\{[\s\S]*var\(--dt-focus-ring,\s*rgba\(/, 'VideoPlaylist focus ring must keep concrete fallback');
+
+  // P1-2 & P1-R2-1: resultShared.css keeps base primitives at exact (0,1,0) via :where(<scope>) .rs-*
+  // so they strictly beat unlayered Tailwind Preflight element resets (0,0,1) while yielding to child <style scoped> overrides (0,2,0+)
+  assert.doesNotMatch(
+    sharedCss,
+    /:where\([^)]*\.rs-(?:btn|card|card-hd|card-actions)\b[^)]*\)\s*\{/,
+    'resultShared.css must never wrap .rs-btn/.rs-card* inside :where(...) at (0,0,0), which loses to Tailwind Preflight button resets (0,0,1)',
+  );
+  assert.match(sharedCss, /:where\(\.rs\) \.rs-card-actions\s*\{/, 'resultShared.css .rs-card-actions must sit at (0,1,0) so scoped child mobile padding (0,2,0) wins');
+  assert.match(sharedCss, /:where\(\.rs,\s*\.rs-modal,\s*\.rs-upgrade-notice\) \.rs-btn\s*\{/, 'resultShared.css .rs-btn base must sit at (0,1,0) to beat Tailwind Preflight button (0,0,1) while yielding to CapabilityUpgradeNotice scoped CTA (0,2,0)');
+  assert.match(sharedCss, /:where\(\.rs\) \.rs-btn--ghost:hover:not\(:disabled\)\s*\{/, 'resultShared.css ghost hover must stay below ResultLivePhotoCard scoped hover specificity');
+
+  const resultSrc = readFileSync(resolve(srcRoot, 'components/ResultSection.vue'), 'utf8');
+  assert.doesNotMatch(resultSrc, /rs-copy-toast/, 'ResultSection must retire .rs-copy-toast in favor of ToastContainer');
+  assert.match(resultSrc, /resolveDefaultTab/, 'ResultSection must compute smart default tab');
+  assert.match(resultSrc, /result-new-parse-btn/, 'ResultSection must offer quick re-parse button');
+  assert.match(resultSrc, /:avoid-bottom-right="hasDownloads"/, 'CapabilityUpgradeNotice must dodge active DownloadCard');
+
+  const upgradeNoticeSrc = readFileSync(resolve(srcRoot, 'components/result/CapabilityUpgradeNotice.vue'), 'utf8');
+  assert.match(upgradeNoticeSrc, /rs-upgrade-notice--avoid-br/, 'CapabilityUpgradeNotice must apply dodge layout class');
+
+  const sidebarSrc = readFileSync(resolve(srcRoot, 'components/result/ResultDetailsSidebar.vue'), 'utf8');
+  assert.match(sidebarSrc, /itemType === "live_photo" \|\| itemType === "live"/, 'ResultDetailsSidebar must suppress empty duration on live_photo items');
+  assert.match(sidebarSrc, /@keydown\.enter\.prevent/, 'ResultDetailsSidebar must handle Enter on copyable items');
+  assert.match(sidebarSrc, /@keydown\.space\.prevent/, 'ResultDetailsSidebar must handle Space on copyable items');
+  assert.match(sidebarSrc, /role="button"\s+tabindex="0"/, 'ResultDetailsSidebar copyables must be keyboard focusable');
+
+  // P1-3: ExtensionDownloadModal focus trap includes <summary> and skips hidden descendants of closed <details>
+  const modalSrc = readFileSync(resolve(srcRoot, 'components/ExtensionDownloadModal.vue'), 'utf8');
+  assert.match(modalSrc, /handleKeydown[\s\S]*e\.key === "Tab"/, 'ExtensionDownloadModal must trap Tab focus');
+  assert.match(modalSrc, /querySelectorAll<HTMLElement>\([\s\S]*\bsummary\b/, 'ExtensionDownloadModal focus trap must include <summary>');
+  assert.match(modalSrc, /details:not\(\[open\]\)/, 'ExtensionDownloadModal focus trap must ignore hidden descendants inside closed <details>');
+  assert.match(modalSrc, /<details\b/, 'ExtensionDownloadModal must collapse secondary technical notes into <details> for one-screen desktop fit');
+
+  // P1-4: HeaderNav & FooterSection route-aware anchors keep /extension/ #faq & platform #course/#faq in-page,
+  // and emit fallback homepage URLs only for missing anchors
+  const HeaderNavComp = await loadSfc(
+    new URL('../src/components/HeaderNav.vue', import.meta.url),
+    {
+      modules: {
+        './AppIcon.vue': { default: { render: () => h('i') } },
+        './BrandWordmark.vue': { default: { render: () => h('span', 'DokiTool') } },
+      },
+    },
+  );
+  const FooterSectionComp = await loadSfc(
+    new URL('../src/components/FooterSection.vue', import.meta.url),
+    {
+      modules: {
+        './AppIcon.vue': { default: { render: () => h('i') } },
+        './BrandWordmark.vue': { default: { render: () => h('span', 'DokiTool') } },
+      },
+    },
+  );
+  const extHeaderHtml = await renderToString(createSSRApp({ render: () => h(HeaderNavComp, { locale: 'zh-CN', activeRouteKind: 'extension', activePlatformId: null }) }));
+  assert.match(extHeaderHtml, /href="\/#Supported_Platforms"/, '/extension/ HeaderNav Supported_Platforms must point to homepage');
+  assert.match(extHeaderHtml, /href="\/#course"/, '/extension/ HeaderNav course must point to homepage');
+  assert.match(extHeaderHtml, /href="#faq"/, '/extension/ HeaderNav faq must stay in-page');
+
+  const platHeaderHtml = await renderToString(createSSRApp({ render: () => h(HeaderNavComp, { locale: 'en', activeRouteKind: 'home', activePlatformId: 'youtube' }) }));
+  assert.match(platHeaderHtml, /href="\/en\/#Supported_Platforms"/, 'EN platform HeaderNav Supported_Platforms must point to EN homepage');
+  assert.match(platHeaderHtml, /href="#course"/, 'platform HeaderNav course must stay in-page');
+  assert.match(platHeaderHtml, /href="#faq"/, 'platform HeaderNav faq must stay in-page');
+
+  const extFooterHtml = await renderToString(createSSRApp({ render: () => h(FooterSectionComp, { locale: 'zh-CN', activeRouteKind: 'extension', activePlatformId: null }) }));
+  assert.match(extFooterHtml, /href="\/#Supported_Platforms"/, '/extension/ Footer Supported_Platforms must point to homepage');
+  assert.match(extFooterHtml, /href="\/#course"/, '/extension/ Footer course must point to homepage');
+  assert.match(extFooterHtml, /href="#faq"/, '/extension/ Footer faq must stay in-page');
+
+  const platFooterHtml = await renderToString(createSSRApp({ render: () => h(FooterSectionComp, { locale: 'zh-CN', activeRouteKind: 'home', activePlatformId: 'douyin' }) }));
+  assert.match(platFooterHtml, /href="\/#Supported_Platforms"/, 'platform Footer Supported_Platforms must point to homepage');
+  assert.match(platFooterHtml, /href="#course"/, 'platform Footer course must stay in-page');
+  assert.match(platFooterHtml, /href="#faq"/, 'platform Footer faq must stay in-page');
+
+  // Supplemental 1, 2 & Homepage Copy 1A+3A: L1 jargon-free human copy, L2/L3 layered GEO & copyright boundaries, zero Daiobs, Powered by jiuhunwl preserved
+  assert.match(extHeaderHtml, /多平台媒体解析/, 'ZH HeaderNav brand copy should reflect multi-platform media parser');
+  assert.match(extHeaderHtml, /免费 · 免登录 · 无水印/, 'ZH HeaderNav subtitle should highlight free, login-free, watermark-free value');
+  assert.doesNotMatch(extHeaderHtml, /cookie/i, 'ZH HeaderNav (L1) must not expose Cookie jargon');
+  assert.match(platHeaderHtml, /Media Parser/, 'EN HeaderNav brand copy should reflect multi-platform media parser');
+  assert.match(platHeaderHtml, /Free · No Login/, 'EN HeaderNav subtitle should stay compact and jargon-free');
+  assert.doesNotMatch(platHeaderHtml, /cookie/i, 'EN HeaderNav (L1) must not expose Cookie jargon');
+
+  const heroSrc = readFileSync(new URL('../src/components/HeroSection.vue', import.meta.url), 'utf8');
+  const heroContentBlock = heroSrc.slice(heroSrc.indexOf('const content = {'), heroSrc.indexOf('const getContent'));
+  assert.match(heroContentBlock, /badge:\s*'DokiTool · 多平台解析'/, 'ZH Hero badge should keep concise original phrasing');
+  assert.match(heroContentBlock, /title1:\s*'轻松解析'/, 'ZH Hero H1 must preserve original verb-first slogan rhythm');
+  assert.match(heroContentBlock, /title2:\s*'无水印'/, 'ZH Hero H1 must highlight watermark-free value');
+  assert.match(heroContentBlock, /title3:\s*'视频'/, 'ZH Hero H1 must cover full video scope without narrow short-video limit');
+  assert.match(heroContentBlock, /抖音 4K 无水印原画网页直接下载/, 'ZH Hero subhead must lead with Douyin 4K pure-browser flagship hook');
+  assert.match(heroContentBlock, /title3:\s*'Downloader'/, 'EN Hero H1 must use high-intent Downloader term');
+  assert.doesNotMatch(heroContentBlock, /Free\s+Watermark-Free/i, 'EN Hero H1 must avoid Free Watermark-Free repetition');
+  assert.doesNotMatch(heroContentBlock, /cookie|MV3|DASH|无损合流|纯网页开箱即用|短视频|无限制|[!！]/i, 'Hero L1 copy must stay jargon-free and calm');
+  assert.match(heroSrc, /分享口令/, 'ZH Hero input hint must explain share-text auto extraction');
+  assert.match(heroSrc, /copied share text/, 'EN Hero input hint must explain share-text auto extraction');
+
+  const platformGridSrc = readFileSync(new URL('../src/components/PlatformGrid.vue', import.meta.url), 'utf8');
+  assert.doesNotMatch(platformGridSrc, /短视频|悬停暂停/, 'PlatformGrid must remove legacy short-video copy and hover-pause noise');
+  assert.match(platformGridSrc, /descEn:/, 'PlatformGrid must provide per-platform English descriptions');
+
+  const tutorialSrc = readFileSync(new URL('../src/components/TutorialSection.vue', import.meta.url), 'utf8');
+  assert.doesNotMatch(tutorialSrc, /平台接口/, 'TutorialSection must not leak backend API jargon');
+  assert.match(tutorialSrc, /分享口令/, 'TutorialSection should mention share-text pasting');
+
+  const faqSrc = readFileSync(new URL('../src/components/FaqSection.vue', import.meta.url), 'utf8');
+  assert.match(faqSrc, /faqs:\s*\[\s*\{\s*q:\s*'解析和下载真的免费吗？需要注册或登录吗？'/, 'ZH FAQ must lead with free + login-free trust question');
+  assert.match(faqSrc, /不会收集你的账号信息或浏览器 Cookie/, 'ZH FAQ privacy answer should include single natural Cookie explanation (3A)');
+
+  assert.match(extFooterHtml, /免费 · 免登录 · 浏览器直连/, 'ZH Footer tag should use human-first free + login-free phrasing');
+  assert.match(extFooterHtml, /免费、免登录的多平台媒体解析下载工具/, 'ZH Footer bio should lead with free + login-free value');
+  assert.match(extFooterHtml, /不收集账号与 Cookie/, 'ZH Footer bio should keep concise 3A privacy boundary');
+  assert.match(extFooterHtml, /不存储任何媒体文件，版权归原平台与原作者所有，仅处理公开分享链接/, 'ZH Footer bio must state non-storage, copyright, and public-only boundaries');
+  assert.ok(extFooterHtml.includes('Powered by jiuhunwl'), 'Footer must preserve Powered by jiuhunwl');
+  assert.ok(extFooterHtml.includes('https://github.com/jiuhunwl'), 'Footer must preserve jiuhunwl GitHub link');
+
+  const indexHtmlSrc = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  const headMetaSrc = readFileSync(new URL('../src/seo/headMeta.ts', import.meta.url), 'utf8');
+  const expectedZhTitle = 'DokiTool | 免费无水印视频与图集下载 - 抖音/小红书/B站/YouTube';
+  assert.ok(indexHtmlSrc.includes(`<title>${expectedZhTitle}</title>`), 'index.html <title> must match refined ZH title');
+  assert.ok(indexHtmlSrc.includes(`property="og:title" content="${expectedZhTitle}"`), 'index.html og:title must stay synced');
+  assert.ok(indexHtmlSrc.includes(`name="twitter:title" content="${expectedZhTitle}"`), 'index.html twitter:title must stay synced');
+  assert.ok(headMetaSrc.includes(`"${expectedZhTitle}"`), 'headMeta.ts ZH home title must match index.html');
+  assert.ok(indexHtmlSrc.includes('https://github.com/jiuhunwl/shortvideo-html'), 'index.html must preserve upstream author comment');
+
+  const daiobsHits = [];
+  for (const dir of [srcRoot, publicRoot]) {
+    for (const file of walkFiles(dir)) {
+      if (/\.(png|ico|jpg|jpeg|webp|gif|zip)$/i.test(file)) continue;
+      if (/\bdaiobs\b/i.test(readFileSync(file, 'utf8'))) daiobsHits.push(file);
+    }
+  }
+  assert.deepEqual(daiobsHits, [], `Public frontend src/ and public/ must not contain Daiobs: ${daiobsHits.join(', ')}`);
+
+  // Smart default tab runtime behavior: multi-quality -> backup, single-variant+subtitles -> subtitles, plain single-variant -> info
+  const textOf = node => [node.text || '', ...(node.children || []).map(textOf)].join('');
+  const multiQualityData = {
+    platform: 'douyin',
+    content_id: 'SmartTabMQ1',
+    title: 'Multi Quality Default Tab Check',
+    source_url: 'https://www.douyin.com/video/SmartTabMQ1',
+    default_item_id: 'v1',
+    items: [
+      {
+        id: 'v1',
+        type: 'video',
+        state: 'ready',
+        default: { variant_id: 'v-720', url: 'https://media.test/720.mp4' },
+        variants: [
+          fileVariant('v-1080', 'https://media.test/1080.mp4', { width: 1920, height: 1080 }),
+          fileVariant('v-720', 'https://media.test/720.mp4', { width: 1280, height: 720 }),
+        ],
+      },
+    ],
+  };
+  validateMediaEnvelope({ schema_version: '1.0', code: 'OK', data: multiQualityData });
+  const mountedMQ = await mount(multiQualityData);
+  try {
+    const activeTabs = mountedMQ.elements('rs-tab--on');
+    assert.ok(activeTabs.length >= 1, 'active tab should render');
+    assert.match(textOf(activeTabs[0]), /画质/, 'multi-quality result should default to backup/quality tab');
+  } finally {
+    mountedMQ.app.unmount();
+  }
+
+  const subtitleOnlyData = {
+    platform: 'youtube',
+    content_id: 'SmartTabSub1',
+    title: 'Subtitle Default Tab Check',
+    source_url: 'https://www.youtube.com/watch?v=SmartTabSub1',
+    default_item_id: 'v1',
+    items: [
+      {
+        id: 'v1',
+        type: 'video',
+        state: 'ready',
+        default: { variant_id: 'v-720', url: 'https://media.test/720.mp4' },
+        variants: [
+          fileVariant('v-720', 'https://media.test/720.mp4', { width: 1280, height: 720 }),
+        ],
+      },
+    ],
+    attachments: [
+      {
+        id: 'sub-en',
+        role: 'subtitle',
+        title: 'English',
+        language: 'en',
+        track_kind: 'manual',
+        resource: {
+          id: 'r-sub-en',
+          role: 'subtitle',
+          metadata: { format: 'vtt' },
+          delivery: {
+            kind: 'file',
+            sources: [{ id: 's-sub-en', url: 'https://media.test/en.vtt', access: 'direct' }],
+          },
+        },
+      },
+    ],
+  };
+  validateMediaEnvelope({ schema_version: '1.0', code: 'OK', data: subtitleOnlyData });
+  const mountedSub = await mount(subtitleOnlyData);
+  try {
+    const activeTabs = mountedSub.elements('rs-tab--on');
+    assert.ok(activeTabs.length >= 1, 'active tab should render for subtitle result');
+    assert.match(textOf(activeTabs[0]), /字幕/, 'single-variant result with subtitles should default to subtitles tab');
+  } finally {
+    mountedSub.app.unmount();
+  }
+
+  const liveNoDurData = {
+    platform: 'xiaohongshu',
+    content_id: 'LiveNoDur1',
+    title: 'LivePhoto Empty Duration Check',
+    source_url: 'https://www.xiaohongshu.com/explore/LiveNoDur1',
+    default_item_id: liveItem.id,
+    items: [liveItem],
+  };
+  validateMediaEnvelope({ schema_version: '1.0', code: 'OK', data: liveNoDurData });
+  const mountedLive = await mount(liveNoDurData);
+  try {
+    const keys = mountedLive.elements('rs-info-key').map(textOf);
+    assert.equal(keys.includes('时长'), false, 'live_photo with no duration must hide empty duration row');
+  } finally {
+    mountedLive.app.unmount();
+  }
+
+  // P2-1: Non-vacuous P3 legacy copy closeout (MonitorApp.vue 2 places + docs/openapi.json 1 place)
+  const monitorSrc = readFileSync(resolve(srcRoot, 'monitor/MonitorApp.vue'), 'utf8');
+  assert.doesNotMatch(monitorSrc, /剔除\/隔离：/, 'MonitorApp must not revert to legacy 剔除/隔离： label');
+  assert.match(monitorSrc, /<span>剔除：\{\{\s*kpiVm\.todayExclusionSummaryText\s*\}\}<\/span>/, 'MonitorApp must render updated 剔除： label');
+  assert.doesNotMatch(monitorSrc, /隔离巡检探针并剔除限流\/无效/, 'MonitorApp must not revert to legacy SLA isolation subtitle');
+  assert.match(monitorSrc, /巡检探针仅作分层观测，不改写权威 SLA/, 'MonitorApp must render accurate J-R1/J-R2 SLA wording');
+  const openapiSrc = readFileSync(resolve(repoRoot, 'docs/openapi.json'), 'utf8');
+  assert.doesNotMatch(openapiSrc, /\(for SLA isolation without dropping raw audit counts\)/, 'docs/openapi.json must not revert to legacy synthetic_by_code description');
+  assert.match(openapiSrc, /for heuristic probe layering\/observability without modifying authoritative SLA or dropping raw audit counts/, 'docs/openapi.json must keep accurate synthetic_by_code description');
 });

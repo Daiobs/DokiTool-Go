@@ -11,24 +11,22 @@ const content = {
     badge: '帮助',
     title: '常见问题',
     faqs: [
-      { q: '为什么有些视频无法解析？', a: '部分平台会更新防护策略，可能导致暂时失败，我们会持续维护。受版权限制的内容也可能无法解析。' },
-      { q: '下载的视频仍有水印怎么办？', a: '若仍有水印，可能是平台策略变化导致去水印逻辑需更新，欢迎反馈以便我们尽快处理。' },
+      { q: '解析和下载真的免费吗？需要注册或登录吗？', a: '完全免费，无需注册账号、登录平台或关注任何公众号。解析与下载过程不会收集你的账号信息或浏览器 Cookie，所有视频、图片和字幕均由浏览器直连原平台保存，不经过本站服务器存储或中转。请警惕仿冒本站的付费「高级解析」陷阱。' },
+      { q: '哪些平台网页直接就能下？什么时候推荐安装 Chrome 扩展？', a: '抖音（含 4K 原画）、小红书、快手、Facebook、皮皮虾及各平台原图等公开作品，在手机和电脑浏览器里打开网页就能直接预览保存；如需在电脑端下载 YouTube 4K60 高清视频与双语字幕、B 站 1080P 高清、TikTok 或微博高清视频，推荐安装本站免费的 Chrome 官方扩展解锁完整画质。' },
       { q: '解析国内平台视频时下载很慢怎么办？', a: '如果你开启了全局代理，抖音、B站、小红书、快手、微博等国内平台的视频流量会被绕行至海外节点，下载速度可能下降 5～20 倍。建议在代理工具中切换为「规则分流（国内直连 / 海外走代理）」，即可直连高速下载国内视频。' },
-      { q: '需要登录账号或上传 Cookie 吗？媒体会经过服务器中转吗？', a: '不需要登录，也不读取或上传任何平台 Cookie。DokiTool 服务端仅解析公开链接结构，所有视频、图片与字幕均由你的浏览器或 Chrome 官方扩展直连上游 CDN 下载，零服务端媒体中转。' },
-      { q: '哪些平台直接网页就能下载，哪些推荐安装 Chrome 官方扩展？', a: '抖音、快手、小红书、Pinterest、X、Instagram、皮皮虾等公开作品在纯网页端即可直接预览保存；如需 YouTube 4K60 无损合流与双语字幕、TikTok 零 Cookie 协同解析、B 站/Instagram DASH 合流、Pinterest/X 自适应 HLS 无损 MP4 封装或微博防盗链直下，建议安装本站免费的 Chrome MV3 官方扩展。' },
-      { q: '解析和下载是否收费？', a: '本站服务免费。请警惕声称「高级解析」的收费陷阱。' }
+      { q: '为什么有些视频无法解析？', a: '本站仅处理公开可访问的分享链接，私密作品、仅好友可见、付费会员或受版权/年龄限制的内容无法解析。此外部分平台会不定期调整防护策略，可能导致个别链接暂时失败，我们会持续维护跟进。' },
+      { q: '下载的视频仍有水印怎么办？', a: '若个别作品保存后仍带有水印，可能是原平台近期更新了去水印策略，或作者在上传视频前已将水印压制在画面内；如属平台策略变化，我们会尽快更新适配。' }
     ]
   },
   'en': {
     badge: 'Help',
     title: 'FAQ',
     faqs: [
-      { q: 'Why can\'t some videos be parsed?', a: 'Some platforms update their protection mechanisms, causing temporary failures. We maintain continuously. Copyrighted content may also not be parseable.' },
-      { q: 'What if the downloaded video still has a watermark?', a: 'If a watermark remains, the platform may have changed its strategy. Please report it so we can update the logic.' },
+      { q: 'Is DokiTool really free? Do I need to sign up or log in?', a: 'Yes, it is completely free with no account registration or login required. We never collect your account credentials or browser cookies—videos, images, and subtitles are saved directly by your browser from the original platform without server storage or media relay. Beware of third-party paid "premium parsing" scams.' },
+      { q: 'Which platforms work directly in the browser vs with the Chrome extension?', a: 'Public posts from Douyin (including 4K), Xiaohongshu, Kuaishou, Facebook, Pipixia, and photo albums work right in any mobile or desktop browser. For desktop downloads of YouTube 4K60 videos and bilingual subtitles, Bilibili 1080p HD, TikTok, or protected Weibo, Pinterest, and X streams, install our free official Chrome extension.' },
       { q: 'Why are downloads slow for Chinese platforms when using a proxy/VPN?', a: 'If global proxy mode is enabled, media traffic from domestic platforms (Douyin, Bilibili, Xiaohongshu, Kuaishou, Weibo, etc.) is detoured through overseas nodes, which can slow downloads by 5–20x. Switch your proxy client to rule-based split routing (direct for domestic CDNs, proxy for overseas platforms) for full speed.' },
-      { q: 'Does DokiTool require login/cookies or proxy media through servers?', a: 'No login or site cookies are read or uploaded. The server only parses public share links into structured metadata; all videos, images, and subtitles are fetched directly from upstream CDNs by your browser or the official Chrome extension with zero server media proxying.' },
-      { q: 'Which platforms work directly in the web app vs with the Chrome extension?', a: 'Public posts from Douyin, Kuaishou, Xiaohongshu, Pinterest, X, Instagram, and Pipixia can be previewed and downloaded directly in the web app. Install the free zero-cookie Chrome MV3 extension for YouTube 4K60 lossless muxing and bilingual subtitles, TikTok cooperative parsing, Bilibili/Instagram DASH muxing, Pinterest/X adaptive HLS lossless MP4 remuxing, and referer-protected Weibo downloads.' },
-      { q: 'Is parsing and downloading free?', a: 'Our service is completely free. Beware of paid "premium parsing" scams.' }
+      { q: 'Why can\'t some videos be parsed?', a: 'DokiTool only processes publicly accessible share links—private, followers-only, paywalled, age-restricted, or copyright-restricted content cannot be parsed. Platforms also change protection rules occasionally, which may cause temporary failures while we update.' },
+      { q: 'What if the downloaded video still has a watermark?', a: 'If a watermark remains, either the creator baked it into the uploaded video or the platform recently updated its delivery rules. We maintain parsers continuously to handle platform changes.' }
     ]
   }
 }

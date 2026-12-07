@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import {
   EXTENSION_RELEASE_ID,
   LATEST_EXTENSION_VERSION,
@@ -94,13 +94,13 @@ const copy = computed(() => {
         : `Chrome MV3 Native Side Panel v${latestVer} · Anonymous Ready`,
       title: "DokiTool Chrome Extension",
       subtitle:
-        "Watermark-free downloads across 16 core platforms + 1,000+ long-tail sites, built-in Bilibili 1080P & YouTube 4K60 lossless local muxing without Tampermonkey, adaptive HLS (Pinterest / X) lossless MP4 remuxing, zero-relay direct downloads for referer-protected videos, pure-client VTT/SRT bilingual subtitle export, multi-P background streaming & sanitized task history, automatic Web page handshake, background downloads that keep running when the side panel closes, zero cookies & zero page script injection.",
+        "16 core platforms + 1,000+ long-tail sites: Bilibili 1080P & YouTube 4K60 lossless local muxing without Tampermonkey, plus automatic Web page handshake.",
       closeLabel: "Close dialog",
       ctaLabel: upgrade
         ? `Download Latest Extension v${latestVer} (.zip)`
         : "Download Extension (.zip)",
       ctaHint:
-        "Ready to use anonymously with no login or token (optional personal key in extension settings) · Desktop Chrome 116+ / Edge",
+        "Anonymous ready (optional personal key in settings) · Desktop Chrome 116+ / Edge",
       guideTitle: upgrade
         ? "2-Step Overwrite Upgrade"
         : "3-Step Quick Install",
@@ -108,34 +108,32 @@ const copy = computed(() => {
         ? "Download & Overwrite Existing Folder"
         : "Download & Extract ZIP",
       step1Prefix: upgrade
-        ? "Click the button above to download the latest "
-        : "Click the button above to download ",
+        ? "Download "
+        : "Download ",
       step1Suffix: upgrade
-        ? " and extract it overwriting the existing extension folder."
-        : ', then double-click (macOS) or right-click "Extract All" (Windows) to get the extension folder.',
+        ? " and extract it, overwriting the existing extension folder."
+        : " and extract it to a local folder.",
       step2Title: upgrade
-        ? "Reload in Extensions Page to Apply"
-        : "Open Extensions & Enable Developer Mode",
+        ? "Reload in Extensions Page"
+        : "Enable Developer Mode",
       step2Prefix: "Open ",
       step2Suffix: upgrade
-        ? " and click the Reload button on the DokiTool card to apply immediately without losing task history or settings."
-        : ' in your browser address bar, then toggle on "Developer mode" in the top-right corner.',
+        ? " and click Reload on the DokiTool card (keeps history & settings)."
+        : ' and toggle on "Developer mode" in the top-right corner.',
       copyUrl: "Copy URL",
       copiedUrl: "Copied",
-      step3Title: "Drag & Drop Folder to Load",
-      step3Prefix: "Drag the extracted folder from Step 1 ",
-      step3Strong: "directly onto the chrome://extensions page",
+      step3Title: "Drag Folder to Load",
+      step3Prefix: "Drag the extracted folder ",
+      step3Strong: "onto chrome://extensions",
       step3Suffix:
-        ' (or click "Load unpacked" in the top-left and select it), then pin the extension icon to your toolbar for one-click side panel access.',
-      updateLabel: "Updates:",
+        ' (or click "Load unpacked") and pin DokiTool to the toolbar.',
+      updateSummary: "Privacy, download behavior & legacy upgrade notes",
+      updateLabel: "Privacy & Updates:",
       updateNote:
-        "Extract the newer ZIP over the original folder and click the refresh icon on the extension card in chrome://extensions — your saved preferences and settings stay intact. If you previously installed an early random-ID test build, remove the old card in chrome://extensions once before dragging the new folder; future updates only require overwriting and refreshing.",
+        "Zero cookies, zero page script injection, zero <all_urls>. Direct files hand off to Chrome's native downloader with scoped DNR rules (1006–1009, initiator-locked). If you previously installed an early random-ID test build, remove the old card in chrome://extensions once before dragging the new folder; future updates only require overwriting and refreshing.",
       upToDateNotice: `Connected extension v${currentVersion || latestVer} is already up to date — no reinstall needed.`,
       overwriteTip:
-        'Tip: Avoid extracting into a duplicate "(1)" folder. Forgot the original folder? Click "Details" on the DokiTool card in chrome://extensions and check "Source".',
-      privacyLabel: "Privacy:",
-      privacyNote:
-        "Zero cookies, zero page script injection, and zero <all_urls> wildcard: auto-sync only matches the 16 core platforms; non-whitelisted long-tail direct links are handed off directly to Chrome's native downloader (the extension does not proxy requests, read response bodies, or attach cookies); Referer DNR rules (1003–1004, 1006–1009, plus header-stripping/parse rules 1001–1002, 1005 & 1010–1011) are strictly scoped to extension-initiated requests without affecting other sites.",
+        'Tip: Avoid extracting into a duplicate "(1)" folder. Check "Details" → "Source" in chrome://extensions if unsure.',
     };
   }
   return {
@@ -144,42 +142,40 @@ const copy = computed(() => {
       : `Chrome MV3 侧边栏原生扩展 v${latestVer} · 匿名直用`,
     title: "DokiTool Chrome 扩展",
     subtitle:
-      "支持 16 核心平台 + 1000+ 长尾站点无水印视频、图集与实况照片下载，内置 B 站 1080P & YouTube 4K60 免油猴本地无损合流、自适应 HLS（Pinterest / X）无损封装、防盗链视频零中转直下、纯客户端 VTT/SRT 双语字幕导出、多 P 后台流式队列与脱敏任务历史，支持网页端自动联动与关闭侧边栏后台持续落盘不断流，零 Cookie、零网页脚本注入。",
+      "16 核心平台 + 1000+ 长尾站点：B 站 1080P & YouTube 4K60 免油猴本地无损合流、防盗链直下与网页端自动联动。",
     closeLabel: "关闭弹窗",
     ctaLabel: upgrade
       ? `下载新版 Chrome 扩展包 v${latestVer}（.zip）`
       : "下载 Chrome 扩展包（.zip）",
     ctaHint:
-      "匿名开箱即用，无需登录或配置 Token（可选在扩展设置中绑定专属 Key）· 支持桌面 Chrome 116+ / Edge",
+      "匿名开箱即用，无需登录（可选配置个人 Key）· 支持桌面 Chrome 116+ / Edge",
     guideTitle: upgrade ? "2 步覆盖升级" : "3 步快速安装",
-    step1Title: upgrade ? "下载最新 ZIP 并解压覆盖原扩展文件夹" : "下载并解压 ZIP",
-    step1Prefix: upgrade ? "点击上方按钮下载最新 " : "点击上方按钮下载 ",
+    step1Title: upgrade ? "下载最新 ZIP 并覆盖原目录" : "下载并解压 ZIP",
+    step1Prefix: upgrade ? "下载最新 " : "下载 ",
     step1Suffix: upgrade
       ? " 并解压覆盖原扩展文件夹。"
-      : "，双击（macOS）或右键「全部解压缩」（Windows）得到文件夹。",
+      : " 并解压到本地文件夹。",
     step2Title: upgrade
-      ? "在扩展管理页点击「刷新」立即生效"
+      ? "在扩展管理页点击「刷新」"
       : "打开扩展页并开启开发者模式",
-    step2Prefix: upgrade ? "打开 " : "在浏览器地址栏打开 ",
+    step2Prefix: "打开 ",
     step2Suffix: upgrade
-      ? "，点击 DokiTool 卡片上的「刷新」按钮即可立即生效，任务历史与设置不会丢失。"
+      ? "，点击 DokiTool 卡片「刷新」即可生效（保留历史与设置）。"
       : "，打开右上角「开发者模式」开关。",
     copyUrl: "复制地址",
     copiedUrl: "已复制",
-    step3Title: "直接拖入文件夹完成加载",
-    step3Prefix: "把第 1 步解压出的文件夹",
-    step3Strong: "直接拖进 chrome://extensions 页面",
+    step3Title: "拖入文件夹完成加载",
+    step3Prefix: "把解压出的文件夹",
+    step3Strong: "直接拖进 chrome://extensions",
     step3Suffix:
-      "（或点左上角「加载已解压的扩展程序」选中该文件夹），然后把扩展图标固定到工具栏即可一键打开侧边栏。",
-    updateLabel: "后续更新：",
+      "（或点「加载已解压的扩展程序」），固定图标即可打开侧边栏。",
+    updateSummary: "隐私边界、下载器与旧版升级说明",
+    updateLabel: "隐私与更新：",
     updateNote:
-      "解压覆盖原文件夹，在 chrome://extensions 点击扩展卡片刷新按钮即可（已保存偏好与设置不会丢失）。如之前安装过早期随机 ID 测试版，请先在 chrome://extensions 移除旧卡片再拖入一次；此后均可直接覆盖刷新升级。",
+      "零 Cookie、零网页脚本注入、零 <all_urls>；直链大文件交由浏览器原生下载器承接（DNR 规则 1006–1009 仅限扩展自身发起）。如之前安装过早期随机 ID 测试版，请先在 chrome://extensions 移除旧卡片再拖入一次；此后均可直接覆盖刷新升级。",
     upToDateNotice: `当前已连接的扩展 v${currentVersion || latestVer} 已是最新版本，无需重复安装。`,
     overwriteTip:
-      "防踩坑：解压时请直接覆盖原目录，避免生成 (1) 重复文件夹；忘了原路径可在 chrome://extensions 点击 DokiTool 卡片的「详情」→ 查看「来源」。",
-    privacyLabel: "隐私边界：",
-    privacyNote:
-      "零 Cookie、零网页脚本注入、零 <all_urls> 通配权限：自动跟随仅匹配 16 核心平台；非白名单长尾渐进直链直接移交浏览器原生下载器（扩展不代理请求、不读取响应体、不附加 Cookie）；防盗链 DNR 规则（1003–1004、1006–1009，及去头/解析隔离规则 1001–1002、1005、1010–1011）仅作用于扩展自身发起的请求，不影响其他站点与正常浏览。",
+      "防踩坑：请直接覆盖原目录避免生成 (1) 重复文件夹；忘了路径可在 chrome://extensions 点「详情」→ 查看「来源」。",
   };
 });
 
@@ -276,14 +272,59 @@ const onOpenGuidePage = (event: MouseEvent) => {
   });
 };
 
+const dialogPanelRef = ref<HTMLElement | null>(null);
+const closeBtnRef = ref<HTMLButtonElement | null>(null);
+let previouslyFocusedEl: HTMLElement | null = null;
+
+const getFocusableElements = (): HTMLElement[] => {
+  const panel = dialogPanelRef.value;
+  if (!panel) return [];
+  return Array.from(
+    panel.querySelectorAll<HTMLElement>(
+      'a[href], button:not([disabled]), summary, input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  ).filter((el) => {
+    const closedDetails = el.closest("details:not([open])");
+    if (closedDetails && el.parentElement !== closedDetails) return false;
+    return el.offsetParent !== null || el === document.activeElement;
+  });
+};
+
 const handleKeydown = (e: KeyboardEvent) => {
   if (e.key === "Escape") {
+    e.preventDefault();
     emit("close");
+    return;
+  }
+  if (e.key === "Tab") {
+    const focusables = getFocusableElements();
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement as HTMLElement | null;
+    if (e.shiftKey) {
+      if (!active || active === first || !dialogPanelRef.value?.contains(active)) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (!active || active === last || !dialogPanelRef.value?.contains(active)) {
+      e.preventDefault();
+      first.focus();
+    }
   }
 };
 
 onMounted(() => {
+  if (typeof document !== "undefined" && typeof HTMLElement !== "undefined") {
+    previouslyFocusedEl =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+  }
   window.addEventListener("keydown", handleKeydown);
+  void nextTick(() => {
+    closeBtnRef.value?.focus?.();
+  });
 });
 
 onUnmounted(() => {
@@ -291,6 +332,10 @@ onUnmounted(() => {
   if (copiedTimer) clearTimeout(copiedTimer);
   if (copiedShaTimer) clearTimeout(copiedShaTimer);
   if (copiedDesktopTimer) clearTimeout(copiedDesktopTimer);
+  if (previouslyFocusedEl && previouslyFocusedEl.isConnected) {
+    previouslyFocusedEl.focus?.();
+  }
+  previouslyFocusedEl = null;
 });
 </script>
 
@@ -305,18 +350,19 @@ onUnmounted(() => {
         @click.self="emit('close')"
       >
         <div
+          ref="dialogPanelRef"
           :data-extension-modal-mode="isUpgradeMode ? 'upgrade' : 'install'"
-          class="theme-colors relative w-full max-w-xl max-h-[92vh] overflow-y-auto rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+          class="theme-colors relative w-full max-w-lg max-h-[92vh] overflow-y-auto rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-400/20 dark:bg-[#11192c]"
         >
-          <div class="p-5 sm:p-6">
-            <div class="flex items-start justify-between gap-4">
-              <div class="space-y-1.5">
+          <div class="p-4 sm:p-5">
+            <div class="flex items-start justify-between gap-3">
+              <div class="space-y-1">
                 <span
                   :class="[
-                    'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium',
+                    'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium',
                     isUpgradeMode
-                      ? 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-400/35 dark:bg-amber-500/15 dark:text-amber-300'
-                      : 'border-indigo-200 bg-indigo-50 text-indigo-700 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300',
+                      ? 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-400/35 dark:bg-amber-500/15 dark:text-amber-300'
+                      : 'border-indigo-200 bg-indigo-50 text-indigo-700 dark:border-indigo-400/35 dark:bg-indigo-500/15 dark:text-indigo-300',
                   ]"
                 >
                   <svg
@@ -344,10 +390,11 @@ onUnmounted(() => {
               </div>
 
               <button
+                ref="closeBtnRef"
                 type="button"
                 @click="emit('close')"
                 :aria-label="copy.closeLabel"
-                class="shrink-0 rounded-lg p-2 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800 dark:hover:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                class="shrink-0 rounded-lg p-1.5 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-[#1e2c4a] dark:hover:text-slate-100 ux-focus"
               >
                 <svg
                   class="h-5 w-5"
@@ -365,7 +412,7 @@ onUnmounted(() => {
               </button>
             </div>
 
-            <p class="mt-2.5 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
+            <p class="mt-2 text-xs sm:text-sm leading-relaxed text-slate-600 dark:text-slate-300">
               {{ copy.subtitle }}
             </p>
 
@@ -419,12 +466,12 @@ onUnmounted(() => {
               </button>
             </div>
 
-            <div class="mt-4 rounded-xl border border-indigo-200/70 bg-indigo-50/60 p-3.5 dark:border-indigo-500/25 dark:bg-indigo-950/30">
+            <div class="mt-3 rounded-xl border border-indigo-200/80 bg-indigo-50/50 p-3 dark:border-indigo-400/25 dark:bg-[#17223b]">
               <a
                 href="/helper/dokitool-chrome-extension.zip"
                 :download="zipDownloadFilename"
                 data-extension-zip-link
-                class="btn-primary-gradient flex w-full items-center justify-center gap-2.5 text-center text-sm sm:text-base shadow-md shadow-indigo-500/20"
+                class="btn-primary-gradient flex w-full items-center justify-center gap-2 text-center text-sm"
               >
                 <svg
                   class="h-4 w-4 shrink-0"
@@ -442,10 +489,10 @@ onUnmounted(() => {
                 </svg>
                 <span>{{ copy.ctaLabel }}</span>
               </a>
-              <p class="mt-2.5 text-center text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+              <p class="mt-2 text-center text-xs leading-relaxed text-slate-600 dark:text-slate-300">
                 {{ copy.ctaHint }}
               </p>
-              <div class="mt-2.5 flex flex-wrap items-center justify-center gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+              <div class="mt-2 flex flex-wrap items-center justify-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
                 <span
                   class="font-mono"
                   :title="
@@ -459,88 +506,88 @@ onUnmounted(() => {
                   type="button"
                   data-modal-copy-sha256
                   @click="copySha256"
-                  class="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
+                  class="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:border-slate-400/25 dark:bg-[#11192c] dark:text-slate-200 ux-focus"
                   :title="normalizedSha256"
                 >
                   <span>SHA-256: {{ shortSha256 }}</span>
-                  <span class="text-indigo-600 dark:text-indigo-400">{{ copiedSha ? (locale === "en" ? "Copied" : "已复制") : (locale === "en" ? "Copy" : "复制") }}</span>
+                  <span class="text-indigo-700 dark:text-indigo-300">{{ copiedSha ? (locale === "en" ? "Copied" : "已复制") : (locale === "en" ? "Copy" : "复制") }}</span>
                 </button>
                 <a
                   :href="extensionGuideHref"
                   data-extension-modal-guide-link
                   @click="onOpenGuidePage"
-                  class="font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                  class="font-medium text-indigo-700 hover:underline dark:text-indigo-300 ux-focus rounded"
                 >
                   {{
                     locale === "en"
-                      ? "Full SHA-256, Permissions & Install Guide →"
-                      : "完整校验、权限公示与防踩坑教程 →"
+                      ? "SHA-256, Permissions & Audit Guide →"
+                      : "完整校验、权限公示与教程 →"
                   }}
                 </a>
               </div>
             </div>
 
-            <div class="mt-4">
-              <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            <div class="mt-3.5">
+              <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
                 {{ copy.guideTitle }}
               </h3>
 
-              <ol class="mt-2.5 space-y-2.5">
-                <li class="flex gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/50">
+              <ol class="mt-2 space-y-2">
+                <li class="flex gap-2.5 rounded-xl border border-slate-200/80 bg-slate-50/80 p-2.5 dark:border-slate-400/15 dark:bg-[#17223b]">
                   <span
                     :class="[
-                      'flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white',
-                      isUpgradeMode ? 'bg-amber-600' : 'bg-indigo-500',
+                      'flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white mt-0.5',
+                      isUpgradeMode ? 'bg-amber-700' : 'bg-indigo-600',
                     ]"
                   >
                     1
                   </span>
-                  <div class="min-w-0 flex-1 text-sm">
-                    <p class="font-semibold text-slate-800 dark:text-slate-100">
+                  <div class="min-w-0 flex-1 text-xs">
+                    <p class="font-semibold text-slate-900 dark:text-slate-100 text-sm leading-snug">
                       {{ copy.step1Title }}
                     </p>
-                    <p class="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                      {{ copy.step1Prefix }}<code class="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[11px] text-slate-800 dark:bg-slate-700 dark:text-slate-100">{{ zipDownloadFilename }}</code>{{ copy.step1Suffix }}
+                    <p class="mt-0.5 leading-relaxed text-slate-600 dark:text-slate-300">
+                      {{ copy.step1Prefix }}<code class="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[11px] text-slate-800 dark:bg-[#0d1526] dark:text-slate-100">{{ zipDownloadFilename }}</code>{{ copy.step1Suffix }}
                     </p>
                     <p
                       v-if="isUpgradeMode"
                       data-extension-overwrite-tip
-                      class="mt-1.5 rounded-lg border border-amber-200/80 bg-amber-50/70 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-900 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-200"
+                      class="mt-1.5 rounded-lg border border-amber-200/80 bg-amber-50/80 px-2.5 py-1 text-[11px] leading-relaxed text-amber-900 dark:border-amber-400/30 dark:bg-amber-500/15 dark:text-amber-200"
                     >
                       {{ copy.overwriteTip }}
                     </p>
                   </div>
                 </li>
 
-                <li class="flex gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/50">
+                <li class="flex gap-2.5 rounded-xl border border-slate-200/80 bg-slate-50/80 p-2.5 dark:border-slate-400/15 dark:bg-[#17223b]">
                   <span
                     :class="[
-                      'flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white',
-                      isUpgradeMode ? 'bg-amber-600' : 'bg-indigo-500',
+                      'flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white mt-0.5',
+                      isUpgradeMode ? 'bg-amber-700' : 'bg-indigo-600',
                     ]"
                   >
                     2
                   </span>
-                  <div class="min-w-0 flex-1 text-sm">
-                    <p class="font-semibold text-slate-800 dark:text-slate-100">
+                  <div class="min-w-0 flex-1 text-xs">
+                    <p class="font-semibold text-slate-900 dark:text-slate-100 text-sm leading-snug">
                       {{ copy.step2Title }}
                     </p>
-                    <p class="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                      {{ copy.step2Prefix }}<code class="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[11px] text-slate-800 dark:bg-slate-700 dark:text-slate-100">{{ CHROME_EXTENSIONS_URL }}</code>{{ copy.step2Suffix }}
+                    <p class="mt-0.5 leading-relaxed text-slate-600 dark:text-slate-300">
+                      {{ copy.step2Prefix }}<code class="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[11px] text-slate-800 dark:bg-[#0d1526] dark:text-slate-100">{{ CHROME_EXTENSIONS_URL }}</code>{{ copy.step2Suffix }}
                     </p>
-                    <div class="mt-2 flex flex-wrap items-center gap-2">
-                      <code class="rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
+                    <div class="mt-1.5 flex flex-wrap items-center gap-2">
+                      <code class="rounded-lg border border-slate-200 bg-white px-2 py-0.5 font-mono text-xs text-slate-800 dark:border-slate-400/20 dark:bg-[#0d1526] dark:text-slate-200">
                         {{ CHROME_EXTENSIONS_URL }}
                       </code>
                       <button
                         type="button"
                         data-copy-chrome-extensions-url
                         @click="copyExtensionsUrl"
-                        class="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        class="inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 text-xs font-medium transition-colors ux-focus"
                         :class="
                           copied
-                            ? 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-600/50 dark:bg-emerald-500/15 dark:text-emerald-300'
-                            : 'border-slate-300 bg-white text-slate-700 hover:border-indigo-400 hover:text-indigo-600 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-indigo-400 dark:hover:text-indigo-300'
+                            ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-300'
+                            : 'border-slate-300 bg-white text-slate-700 hover:border-indigo-500 hover:text-indigo-700 dark:border-slate-400/25 dark:bg-[#11192c] dark:text-slate-200 dark:hover:border-indigo-400 dark:hover:text-indigo-300'
                         "
                       >
                         <svg
@@ -578,33 +625,32 @@ onUnmounted(() => {
 
                 <li
                   v-if="!isUpgradeMode"
-                  class="flex gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/50"
+                  class="flex gap-2.5 rounded-xl border border-slate-200/80 bg-slate-50/80 p-2.5 dark:border-slate-400/15 dark:bg-[#17223b]"
                 >
-                  <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-indigo-500 text-xs font-bold text-white">
+                  <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-xs font-bold text-white mt-0.5">
                     3
                   </span>
-                  <div class="min-w-0 flex-1 text-sm">
-                    <p class="font-semibold text-slate-800 dark:text-slate-100">
+                  <div class="min-w-0 flex-1 text-xs">
+                    <p class="font-semibold text-slate-900 dark:text-slate-100 text-sm leading-snug">
                       {{ copy.step3Title }}
                     </p>
-                    <p class="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                      {{ copy.step3Prefix }}<strong class="font-semibold text-slate-800 dark:text-slate-100">{{ copy.step3Strong }}</strong>{{ copy.step3Suffix }}
+                    <p class="mt-0.5 leading-relaxed text-slate-600 dark:text-slate-300">
+                      {{ copy.step3Prefix }}<strong class="font-semibold text-slate-900 dark:text-slate-100">{{ copy.step3Strong }}</strong>{{ copy.step3Suffix }}
                     </p>
                   </div>
                 </li>
               </ol>
             </div>
 
-            <div class="mt-4 space-y-1 border-t border-slate-200 pt-3 text-xs leading-relaxed text-slate-500 dark:border-slate-800 dark:text-slate-400">
-              <p>
-                <span class="font-medium text-slate-700 dark:text-slate-300">{{ copy.updateLabel }}</span>
+            <details class="mt-3 border-t border-slate-200 pt-2.5 text-xs leading-relaxed text-slate-600 dark:border-slate-400/15 dark:text-slate-300">
+              <summary class="cursor-pointer select-none font-medium text-slate-700 hover:text-indigo-700 dark:text-slate-200 dark:hover:text-indigo-300 ux-focus rounded">
+                {{ copy.updateSummary }}
+              </summary>
+              <p class="mt-1.5">
+                <span class="font-semibold text-slate-800 dark:text-slate-100">{{ copy.updateLabel }}</span>
                 {{ copy.updateNote }}
               </p>
-              <p>
-                <span class="font-medium text-slate-700 dark:text-slate-300">{{ copy.privacyLabel }}</span>
-                {{ copy.privacyNote }}
-              </p>
-            </div>
+            </details>
           </div>
         </div>
       </div>

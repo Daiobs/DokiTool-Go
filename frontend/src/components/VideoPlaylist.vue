@@ -273,14 +273,14 @@ const playlistCards = computed(() =>
   white-space: nowrap;
 }
 .vlib-tab:hover {
-  border-color: var(--color-primary-light);
-  color: var(--color-primary);
+  border-color: var(--dt-border-accent, rgba(79, 70, 229, 0.42));
+  color: var(--dt-accent-text, #4338ca);
 }
 .vlib-tab--on {
   background-color: #4f46e5;
-  background-image: linear-gradient(135deg, var(--color-primary, #6366f1), var(--color-secondary, #8b5cf6));
-  border-color: rgba(255, 255, 255, 0.16);
-  color: #fff;
+  background-image: linear-gradient(135deg, #4f46e5, #6d28d9);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
 }
 .vlib-tab:disabled {
   opacity: 0.5;
@@ -312,7 +312,7 @@ const playlistCards = computed(() =>
   color: var(--color-text-secondary);
 }
 .vlib-toolbar-count strong {
-  color: var(--color-primary);
+  color: var(--dt-accent-text, #4338ca);
 }
 .vlib-toolbar-actions {
   display: flex;
@@ -341,26 +341,18 @@ const playlistCards = computed(() =>
   transition: transform var(--transition-fast), box-shadow var(--transition-fast), border-color var(--transition-fast);
 }
 .vlib-card:hover {
-  transform: translateY(-2px);
-  box-shadow: var(--shadow-lg);
-  border-color: var(--color-primary-light);
+  border-color: var(--dt-border-accent, rgba(79, 70, 229, 0.42));
 }
 .vlib-card:focus-visible {
-  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.3);
+  box-shadow: 0 0 0 3px var(--dt-focus-ring, rgba(79, 70, 229, 0.32));
 }
 .vlib-card--current {
-  border-color: transparent;
+  border: 2px solid var(--dt-accent-solid, #4f46e5);
   box-shadow: var(--shadow-glow-primary);
-  /* ux-gradient-border 语义：渐变描边 */
-  background:
-    linear-gradient(var(--color-bg-primary), var(--color-bg-primary)) padding-box,
-    linear-gradient(135deg, var(--color-primary), var(--color-secondary), var(--color-accent)) border-box;
-  border: 2px solid transparent;
 }
 .dark .vlib-card--current {
-  background:
-    linear-gradient(var(--color-bg-dark), var(--color-bg-dark)) padding-box,
-    linear-gradient(135deg, var(--color-primary), var(--color-secondary), var(--color-accent)) border-box;
+  border-color: #818cf8;
+  background: var(--dt-bg-elevated, #17223b);
 }
 .vlib-card--error {
   opacity: 0.55;
@@ -412,6 +404,8 @@ const playlistCards = computed(() =>
   background: var(--color-error);
 }
 .vlib-ep-resolving {
+  position: absolute;
+  top: 0.375rem;
   left: 0.375rem;
   right: auto;
   display: inline-flex;
@@ -422,8 +416,8 @@ const playlistCards = computed(() =>
   padding: 0 0.375rem;
   border-radius: 0.375rem;
   font-size: 0.625rem;
-  color: #fff;
-  background: var(--color-primary, #6366f1);
+  color: #ffffff;
+  background: var(--dt-accent-solid, #4f46e5);
 }
 .vlib-card--resolving {
   border-color: var(--color-primary, #6366f1);
@@ -466,10 +460,10 @@ const playlistCards = computed(() =>
   color: var(--color-text-muted);
 }
 .vlib-quality {
-  font-size: 0.625rem;
+  font-size: 0.65rem;
   font-weight: 600;
-  color: var(--color-primary);
-  background: rgba(99, 102, 241, 0.1);
+  color: var(--dt-accent-text, #4338ca);
+  background: var(--dt-accent-soft, rgba(79, 70, 229, 0.08));
   border-radius: 999px;
   padding: 0.1rem 0.45rem;
 }

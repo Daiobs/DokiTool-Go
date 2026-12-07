@@ -493,16 +493,12 @@ defineExpose({ focusFirstOption });
   transition: all var(--t-fast);
 }
 .rs-backup-item:hover {
-  border-color: rgba(108, 92, 231, 0.25);
-  background: linear-gradient(
-    135deg,
-    rgba(108, 92, 231, 0.03) 0%,
-    rgba(168, 85, 247, 0.03) 100%
-  );
+  border-color: var(--dt-accent-border, rgba(79, 70, 229, 0.3));
+  background: var(--dt-accent-soft, rgba(79, 70, 229, 0.06));
 }
 .rs-backup-item--cur {
   border-color: var(--c-accent);
-  background: rgba(108, 92, 231, 0.06);
+  background: var(--dt-accent-soft, rgba(79, 70, 229, 0.08));
   box-shadow: 0 0 0 1px var(--c-accent);
 }
 .rs-backup-hd {
@@ -567,9 +563,9 @@ defineExpose({ focusFirstOption });
   padding: 0.7rem 0.8rem;
   border-radius: 0.65rem;
   border: 1px dashed var(--c-border);
-  background: var(--c-bg-soft);
+  background: var(--c-bg-soft, var(--c-bg-2));
   text-align: left;
-  opacity: 0.84;
+  opacity: 0.9;
   cursor: default;
 }
 .rs-backup-lock {

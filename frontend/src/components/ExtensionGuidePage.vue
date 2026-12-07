@@ -799,12 +799,14 @@ onUnmounted(() => {
 <style scoped>
 .eg-page {
   --eg-bg: #ffffff;
-  --eg-bg-soft: #f8fafc;
+  --eg-bg-soft: #f1f5f9;
   --eg-fg: #0f172a;
-  --eg-fg-2: #475569;
-  --eg-fg-3: #64748b;
-  --eg-border: #e2e8f0;
-  --eg-accent: #4f46e5;
+  --eg-fg-2: #334155;
+  --eg-fg-3: #526277;
+  --eg-border: rgba(15, 23, 42, 0.1);
+  --eg-accent: #4338ca;
+  --eg-accent-solid: #4f46e5;
+  --eg-shadow-card: 0 1px 3px rgba(15, 23, 42, 0.06);
   max-width: 60rem;
   margin: 0 auto 3.5rem;
   padding: 1.25rem 0 0;
@@ -814,13 +816,15 @@ onUnmounted(() => {
   color: var(--eg-fg);
 }
 .dark .eg-page {
-  --eg-bg: #1e293b;
-  --eg-bg-soft: #0f172a;
-  --eg-fg: #f8fafc;
+  --eg-bg: #11192c;
+  --eg-bg-soft: #17223b;
+  --eg-fg: #f1f5f9;
   --eg-fg-2: #cbd5e1;
   --eg-fg-3: #94a3b8;
-  --eg-border: #334155;
-  --eg-accent: #818cf8;
+  --eg-border: rgba(148, 163, 184, 0.16);
+  --eg-accent: #a5b4fc;
+  --eg-accent-solid: #4f46e5;
+  --eg-shadow-card: none;
 }
 .eg-breadcrumb {
   display: flex;
@@ -851,9 +855,9 @@ onUnmounted(() => {
 .eg-card {
   background: var(--eg-bg);
   border: 1px solid var(--eg-border);
-  border-radius: 1.25rem;
+  border-radius: 1.125rem;
   padding: 1.5rem;
-  box-shadow: 0 4px 18px rgba(15, 23, 42, 0.05);
+  box-shadow: var(--eg-shadow-card);
   display: flex;
   flex-direction: column;
   gap: 1rem;
@@ -889,9 +893,9 @@ onUnmounted(() => {
   color: #6ee7b7;
 }
 .eg-pill--amber {
-  background: rgba(245, 158, 11, 0.14);
-  color: #b45309;
-  border-color: rgba(245, 158, 11, 0.35);
+  background: rgba(217, 119, 6, 0.12);
+  color: #92400e;
+  border-color: rgba(217, 119, 6, 0.32);
 }
 .dark .eg-pill--amber {
   color: #fcd34d;
@@ -982,11 +986,12 @@ onUnmounted(() => {
 }
 .eg-btn--primary {
   background-color: #4f46e5;
-  background-image: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%);
+  background-image: linear-gradient(135deg, #4f46e5 0%, #6d28d9 100%);
   color: #ffffff;
 }
 .eg-btn--primary:hover {
-  opacity: 0.94;
+  background-color: #4338ca;
+  background-image: linear-gradient(135deg, #4338ca 0%, #5b21b6 100%);
 }
 .eg-btn--ghost {
   background: var(--eg-bg-soft);
@@ -1109,7 +1114,7 @@ onUnmounted(() => {
   font-family: inherit;
 }
 .eg-seg-btn--on {
-  background: var(--eg-accent);
+  background: var(--eg-accent-solid);
   color: #ffffff;
 }
 .eg-steps {
@@ -1132,7 +1137,7 @@ onUnmounted(() => {
   width: 1.75rem;
   height: 1.75rem;
   border-radius: 999px;
-  background: var(--eg-accent);
+  background: var(--eg-accent-solid);
   color: #ffffff;
   font-size: 0.8125rem;
   font-weight: 700;

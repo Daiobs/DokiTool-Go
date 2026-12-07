@@ -234,14 +234,6 @@ const formatItemTypeLabel = (rawType, locale) => {
   return rawType;
 };
 
-const showDurationCard = computed(() => {
-  const itemType = String(props.currentItem?.type || "").toLowerCase();
-  if (!itemType || itemType === "image" || itemType === "album") {
-    return false;
-  }
-  return true;
-});
-
 const effectiveDurationSeconds = computed(() => {
   const metaSec =
     (Number(props.metadata?.duration_ms || props.currentItem?.duration_ms || 0) ||
@@ -249,6 +241,17 @@ const effectiveDurationSeconds = computed(() => {
   if (Number.isFinite(metaSec) && metaSec > 0) return metaSec;
   const detected = Number(props.detectedDurationSeconds || 0);
   return Number.isFinite(detected) && detected > 0 ? detected : 0;
+});
+
+const showDurationCard = computed(() => {
+  const itemType = String(props.currentItem?.type || "").toLowerCase();
+  if (!itemType || itemType === "image" || itemType === "album") {
+    return false;
+  }
+  if ((itemType === "live_photo" || itemType === "live") && effectiveDurationSeconds.value <= 0) {
+    return false;
+  }
+  return true;
 });
 
 const infoCards = computed(() => [
@@ -297,6 +300,24 @@ const infoCards = computed(() => [
 ]);
 
 const tabs = computed(() => [
+  ...(props.hasBackup
+    ? [
+        {
+          key: "backup",
+          icon: "fa-layer-group",
+          label: t(props.locale, "tabBackup"),
+        },
+      ]
+    : []),
+  ...(hasSubtitles.value
+    ? [
+        {
+          key: "subtitles",
+          icon: "fa-comment-dots",
+          label: props.locale === "en" ? "Subtitles" : "字幕",
+        },
+      ]
+    : []),
   { key: "info", icon: "fa-info-circle", label: t(props.locale, "tabInfo") },
   ...(stats.value.length
     ? [
@@ -307,29 +328,11 @@ const tabs = computed(() => [
         },
       ]
     : []),
-  ...(props.hasBackup
-    ? [
-        {
-          key: "backup",
-          icon: "fa-layer-group",
-          label: t(props.locale, "tabBackup"),
-        },
-      ]
-    : []),
   ...(allTags.value.length
     ? [{ key: "tags", icon: "fa-tags", label: t(props.locale, "tabTags") }]
     : []),
   ...(hasMusic.value
     ? [{ key: "music", icon: "fa-music", label: t(props.locale, "tabMusic") }]
-    : []),
-  ...(hasSubtitles.value
-    ? [
-        {
-          key: "subtitles",
-          icon: "fa-comment-dots",
-          label: props.locale === "en" ? "Subtitles" : "字幕",
-        },
-      ]
     : []),
 ]);
 
@@ -544,14 +547,22 @@ onUnmounted(() => {
         <div class="rs-author-detail">
           <div
             class="rs-author-name rs-copyable"
+            role="button"
+            tabindex="0"
             @click="emit('copy-text', author.name)"
+            @keydown.enter.prevent="emit('copy-text', author.name)"
+            @keydown.space.prevent="emit('copy-text', author.name)"
           >
             {{ author.name || t(locale, "unknownAuthor") }}
           </div>
           <div
             v-if="author.id"
             class="rs-author-id rs-copyable"
+            role="button"
+            tabindex="0"
             @click="emit('copy-text', author.id)"
+            @keydown.enter.prevent="emit('copy-text', author.id)"
+            @keydown.space.prevent="emit('copy-text', author.id)"
           >
             @{{ author.id }}
           </div>
@@ -599,7 +610,11 @@ onUnmounted(() => {
             v-for="card in infoCards"
             :key="card.label"
             class="rs-info-row rs-copyable"
+            role="button"
+            tabindex="0"
             @click="emit('copy-text', card.value)"
+            @keydown.enter.prevent="emit('copy-text', card.value)"
+            @keydown.space.prevent="emit('copy-text', card.value)"
           >
             <div class="rs-info-icon">
               <AppIcon :class="['fas', card.icon]" />
@@ -658,7 +673,11 @@ onUnmounted(() => {
             v-for="tag in allTags"
             :key="tag"
             class="rs-tag rs-tag--hash rs-copyable-tag"
+            role="button"
+            tabindex="0"
             @click="emit('copy-text', tag)"
+            @keydown.enter.prevent="emit('copy-text', tag)"
+            @keydown.space.prevent="emit('copy-text', tag)"
             ># {{ tag }}</span
           >
         </div>
@@ -818,84 +837,38 @@ onUnmounted(() => {
   }
 }
 
-.rs-card {
+.rs-card--author {
   background: var(--c-bg-elevated);
   border: 1px solid var(--c-border);
-  border-radius: var(--r-xl);
-  box-shadow: var(--sh-md);
-  overflow: hidden;
-  transition: all var(--t-base);
-  position: relative;
-}
-.rs-card::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 2px;
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    rgba(108, 92, 231, 0.4) 20%,
-    rgba(168, 85, 247, 0.3) 50%,
-    rgba(236, 72, 153, 0.3) 80%,
-    transparent 100%
-  );
-  opacity: 0;
-  transition: opacity var(--t-base);
-}
-.rs-card:hover {
-  box-shadow: var(--sh-xl);
-  transform: translateY(-2px);
-}
-.rs-card:hover::before {
-  opacity: 1;
-}
-
-.rs-card--author {
-  background: linear-gradient(
-    135deg,
-    rgba(108, 92, 231, 0.05) 0%,
-    rgba(168, 85, 247, 0.03) 50%,
-    rgba(236, 72, 153, 0.02) 100%
-  );
-  border: 1px solid rgba(108, 92, 231, 0.1);
 }
 .rs-author-inner {
   display: flex;
   align-items: center;
   gap: 0.875rem;
-  padding: 1.125rem 1.25rem;
+  padding: 0.95rem 1.1rem;
 }
 .rs-author-avatar-wrap {
   position: relative;
   flex-shrink: 0;
 }
 .rs-author-avatar {
-  width: 3rem;
-  height: 3rem;
+  width: 2.85rem;
+  height: 2.85rem;
   border-radius: var(--r-md);
   object-fit: cover;
-  box-shadow: 0 0 0 2px var(--c-bg-elevated), 0 0 0 4px rgba(108, 92, 231, 0.15),
-    0 4px 12px rgba(0, 0, 0, 0.08);
-  transition: transform var(--t-fast);
+  border: 1px solid var(--c-border);
 }
 .rs-author-avatar-fb {
-  width: 3rem;
-  height: 3rem;
+  width: 2.85rem;
+  height: 2.85rem;
   border-radius: var(--r-md);
-  background: linear-gradient(135deg, var(--c-bg-3), var(--c-bg-2));
+  background: var(--c-bg-3);
+  border: 1px solid var(--c-border);
   display: flex;
   align-items: center;
   justify-content: center;
   color: var(--c-fg-3);
-  font-size: 1.125rem;
-  box-shadow: 0 0 0 2px var(--c-bg-elevated), 0 0 0 4px rgba(108, 92, 231, 0.1),
-    0 4px 12px rgba(0, 0, 0, 0.06);
-}
-.rs-author-inner:hover .rs-author-avatar {
-  transform: scale(1.05);
+  font-size: 1.05rem;
 }
 .rs-author-detail {
   min-width: 0;
@@ -909,32 +882,39 @@ onUnmounted(() => {
   text-overflow: ellipsis;
 }
 .rs-author-id {
-  font-size: 0.6875rem;
+  font-size: 0.72rem;
   color: var(--c-fg-3);
   margin-top: 0.1rem;
 }
 .rs-author-likes {
   display: flex;
   align-items: center;
-  gap: 0.2rem;
-  font-size: 0.6875rem;
+  gap: 0.25rem;
+  font-size: 0.72rem;
   color: var(--c-accent-3);
   margin-top: 0.15rem;
 }
 .rs-copyable {
   position: relative;
   cursor: pointer;
-  transition: all var(--t-fast);
+  border-radius: 0.35rem;
+  transition: color var(--t-fast), background-color var(--t-fast), border-color var(--t-fast);
 }
 .rs-copyable:hover {
   color: var(--c-accent);
 }
+.rs-copyable:focus-visible,
+.rs-copyable-tag:focus-visible,
+.rs-tab:focus-visible {
+  outline: 2px solid var(--c-accent-solid, #4f46e5);
+  outline-offset: 2px;
+}
 .rs-info-row.rs-copyable {
-  padding-right: 1.5rem;
+  padding-right: 1rem;
 }
 .rs-info-row.rs-copyable:hover {
-  background: rgba(108, 92, 231, 0.04);
-  border-radius: var(--r-sm);
+  background: var(--dt-accent-soft, rgba(79, 70, 229, 0.06));
+  border-color: var(--dt-accent-border, rgba(79, 70, 229, 0.24));
 }
 
 .rs-tabs {
@@ -944,7 +924,7 @@ onUnmounted(() => {
   scrollbar-width: none;
   border-bottom: 1px solid var(--c-border);
   padding: 0 0.5rem;
-  gap: 0;
+  gap: 0.15rem;
 }
 .rs-tabs::-webkit-scrollbar {
   display: none;
@@ -956,18 +936,18 @@ onUnmounted(() => {
   padding: 0.7rem 0.75rem;
   border: none;
   background: none;
-  font-size: 0.75rem;
+  font-size: 0.78rem;
   font-weight: 500;
   color: var(--c-fg-3);
   cursor: pointer;
   white-space: nowrap;
   border-bottom: 2px solid transparent;
   margin-bottom: -1px;
-  transition: all var(--t-fast);
+  transition: color var(--t-fast), border-color var(--t-fast);
   font-family: inherit;
 }
 .rs-tab:hover {
-  color: var(--c-fg-2);
+  color: var(--c-fg);
 }
 .rs-tab--on {
   color: var(--c-accent);
@@ -975,8 +955,7 @@ onUnmounted(() => {
   font-weight: 600;
 }
 .rs-tab-panel {
-  padding: 1rem 1.125rem;
-  animation: rsFadeIn 0.2s ease;
+  padding: 1rem 1.1rem;
 }
 .rs-tab-panel--details {
   flex-shrink: 0;
@@ -986,7 +965,6 @@ onUnmounted(() => {
   inset: 0 0 auto;
   visibility: hidden;
   pointer-events: none;
-  animation: none;
 }
 
 .rs-info-list {
@@ -1001,21 +979,13 @@ onUnmounted(() => {
   background: var(--c-bg-2);
   border-radius: var(--r-md);
   border: 1px solid var(--c-border-2);
-  transition: border-color var(--t-fast), background var(--t-fast);
-}
-.rs-info-row:hover {
-  border-color: rgba(108, 92, 231, 0.2);
-  background: linear-gradient(
-    135deg,
-    rgba(108, 92, 231, 0.02) 0%,
-    rgba(168, 85, 247, 0.02) 100%
-  );
+  transition: border-color var(--t-fast), background-color var(--t-fast);
 }
 .rs-info-icon {
   width: 1.75rem;
   height: 1.75rem;
   border-radius: 0.4rem;
-  background: rgba(108, 92, 231, 0.08);
+  background: var(--dt-accent-soft, rgba(79, 70, 229, 0.08));
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1029,10 +999,9 @@ onUnmounted(() => {
   min-width: 0;
 }
 .rs-info-key {
-  font-size: 0.625rem;
+  font-size: 0.6875rem;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
   color: var(--c-fg-3);
 }
 .rs-info-val {
@@ -1058,12 +1027,6 @@ onUnmounted(() => {
   background: var(--c-bg-2);
   border-radius: var(--r-md);
   border: 1px solid var(--c-border-2);
-  transition: all var(--t-fast);
-}
-.rs-stat-cell:hover {
-  border-color: rgba(108, 92, 231, 0.18);
-  transform: translateY(-1px);
-  box-shadow: var(--sh-sm);
 }
 .rs-stat-icon {
   font-size: 0.95rem;
@@ -1077,12 +1040,12 @@ onUnmounted(() => {
 }
 .rs-stat-note {
   margin-top: 0.6rem;
-  font-size: 0.6875rem;
+  font-size: 0.72rem;
   line-height: 1.5;
   color: var(--c-fg-3);
 }
 .rs-stat-label {
-  font-size: 0.625rem;
+  font-size: 0.6875rem;
   color: var(--c-fg-3);
   font-weight: 500;
 }
@@ -1098,30 +1061,18 @@ onUnmounted(() => {
   gap: 0.25rem;
   padding: 0.35rem 0.75rem;
   border-radius: 999px;
-  font-size: 0.6875rem;
+  font-size: 0.72rem;
   font-weight: 600;
-  transition: all var(--t-fast);
-  position: relative;
-  overflow: hidden;
+  transition: background-color var(--t-fast), border-color var(--t-fast);
 }
 .rs-tag--hash {
-  background: linear-gradient(
-    135deg,
-    rgba(108, 92, 231, 0.08) 0%,
-    rgba(168, 85, 247, 0.06) 100%
-  );
+  background: var(--dt-accent-soft, rgba(79, 70, 229, 0.08));
   color: var(--c-accent);
-  border: 1px solid rgba(108, 92, 231, 0.15);
-  box-shadow: 0 1px 2px rgba(108, 92, 231, 0.08);
+  border: 1px solid var(--dt-accent-border, rgba(79, 70, 229, 0.24));
 }
 .rs-tag--hash:hover {
-  background: linear-gradient(
-    135deg,
-    rgba(108, 92, 231, 0.12) 0%,
-    rgba(168, 85, 247, 0.1) 100%
-  );
-  transform: translateY(-2px);
-  box-shadow: 0 4px 12px rgba(108, 92, 231, 0.15);
+  background: var(--dt-accent-soft-strong, rgba(79, 70, 229, 0.14));
+  border-color: var(--c-accent);
 }
 .rs-copyable-tag {
   position: relative;
@@ -1140,7 +1091,7 @@ onUnmounted(() => {
   color: var(--c-fg);
 }
 .rs-music-artist {
-  font-size: 0.6875rem;
+  font-size: 0.72rem;
   color: var(--c-fg-3);
   margin-top: 0.1rem;
 }
@@ -1156,21 +1107,9 @@ onUnmounted(() => {
   gap: 0.65rem;
   padding: 0.75rem 0.85rem;
   border-radius: var(--r-md);
-  background: linear-gradient(
-    135deg,
-    rgba(108, 92, 231, 0.08) 0%,
-    rgba(168, 85, 247, 0.05) 100%
-  );
-  border: 1px solid rgba(108, 92, 231, 0.22);
+  background: var(--dt-accent-soft, rgba(79, 70, 229, 0.08));
+  border: 1px solid var(--dt-accent-border, rgba(79, 70, 229, 0.24));
   text-align: left;
-}
-.dark .rs-bili-audio-guide {
-  background: linear-gradient(
-    135deg,
-    rgba(129, 140, 248, 0.14) 0%,
-    rgba(168, 85, 247, 0.08) 100%
-  );
-  border-color: rgba(129, 140, 248, 0.32);
 }
 .rs-bili-audio-guide-text {
   margin: 0;
@@ -1184,84 +1123,7 @@ onUnmounted(() => {
   flex-shrink: 0;
 }
 
-.rs-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.5rem;
-  padding: 0.65rem 1.25rem;
-  font-size: 0.7875rem;
-  font-weight: 600;
-  border-radius: var(--r-lg);
-  border: none;
-  cursor: pointer;
-  font-family: inherit;
-  transition: all var(--t-base);
-  white-space: nowrap;
-  line-height: 1.4;
-  position: relative;
-  overflow: hidden;
-}
-.rs-btn::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(135deg, rgba(255, 255, 255, 0.1) 0%, transparent 50%);
-  opacity: 0;
-  transition: opacity var(--t-base);
-}
-.rs-btn:hover::before {
-  opacity: 1;
-}
-.rs-btn:active {
-  transform: scale(0.96);
-}
-.rs-btn--sm {
-  padding: 0.45rem 0.85rem;
-  font-size: 0.7rem;
-  border-radius: 0.55rem;
-  gap: 0.35rem;
-}
-.rs-btn--block {
-  width: 100%;
-}
-.rs-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-  transform: none;
-}
-.rs-btn--primary {
-  background-color: #4f46e5;
-  background-image: linear-gradient(135deg, #6366f1 0%, #8b5cf6 50%, #a855f7 100%);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  color: #fff;
-  box-shadow: 0 4px 16px rgba(108, 92, 231, 0.35), 0 1px 3px rgba(0, 0, 0, 0.1);
-}
-.rs-btn--primary:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 8px 28px rgba(108, 92, 231, 0.45),
-    0 2px 6px rgba(0, 0, 0, 0.12);
-}
-
-@keyframes rsFadeIn {
-  from {
-    opacity: 0;
-    transform: translateY(6px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .rs-tab-panel {
-    animation: none;
-  }
-}
 @media (max-width: 480px) {
-  .rs-card {
-    border-radius: var(--r-lg);
-  }
   .rs-stat-grid {
     grid-template-columns: repeat(3, 1fr);
   }

@@ -3851,7 +3851,7 @@
               "type": "integer",
               "minimum": 0
             },
-            "description": "Optional subset of by_code attributed to heuristic patrol/smoke probe User-Agent prefixes on this platform/day (for SLA isolation without dropping raw audit counts)."
+            "description": "Optional subset of by_code attributed to heuristic patrol/smoke probe User-Agent prefixes on this platform/day (for heuristic probe layering/observability without modifying authoritative SLA or dropping raw audit counts)."
           },
           "p95_ms": {
             "type": "integer",

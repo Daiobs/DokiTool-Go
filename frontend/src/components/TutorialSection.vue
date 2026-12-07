@@ -8,18 +8,18 @@ const content = {
     badge: '三步搞定',
     title: '使用教程',
     steps: [
-      { title: '复制视频链接', body: '在抖音、快手等平台打开作品，通过分享复制链接。', icon: 'fa-copy' },
-      { title: '粘贴并解析', body: '回到本页，将链接粘贴到输入框，可选对应平台接口。', icon: 'fa-paste' },
-      { title: '下载保存', body: '点击「开始解析」，完成后下载无水印视频或图集。', icon: 'fa-download' }
+      { title: '复制分享链接', body: '在抖音、小红书、B站、YouTube 等平台打开公开作品，点击分享并复制链接（整段分享口令也可直接复制）。', icon: 'fa-copy' },
+      { title: '粘贴并开始解析', body: '将链接或口令粘贴到上方输入框，系统自动提取链接并识别平台，点击「开始解析」即可。', icon: 'fa-paste' },
+      { title: '预览并免费保存', body: '解析完成后在线预览并免费下载无水印视频、原图集或字幕；电脑端下 YouTube 4K 或 B 站高清可按需安装免费扩展。', icon: 'fa-download' }
     ]
   },
   'en': {
     badge: '3 Steps',
     title: 'How to Use',
     steps: [
-      { title: 'Copy Video Link', body: 'Open the video in Douyin, Kuaishou, etc. Copy the share link.', icon: 'fa-copy' },
-      { title: 'Paste & Parse', body: 'Come back, paste the link, optionally select a platform.', icon: 'fa-paste' },
-      { title: 'Download', body: 'Click "Start Parsing", then download the watermark-free video or album.', icon: 'fa-download' }
+      { title: 'Copy Share Link', body: 'Open any public post on YouTube, TikTok, Douyin, Xiaohongshu, etc., and copy the share link or full share text.', icon: 'fa-copy' },
+      { title: 'Paste & Parse', body: 'Paste it into the box above—we extract the link and detect the platform automatically—then click "Start Parsing".', icon: 'fa-paste' },
+      { title: 'Preview & Save Free', body: 'Preview and save clean videos, photo albums, or subtitles for free. Install the free Chrome extension on desktop for YouTube 4K60 or Bilibili 1080p.', icon: 'fa-download' }
     ]
   }
 }

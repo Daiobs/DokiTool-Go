@@ -204,11 +204,15 @@ test('all sixteen online catalog platforms are visible in Supported_Platforms wh
   const enFaqHtml = await renderToString(createSSRApp({ render: () => h(FaqSection, { locale: 'en' }) }));
   assert.equal(/[\u4e00-\u9fff]/.test(enFaqHtml), false, `EN FaqSection must contain zero CJK characters, found: ${enFaqHtml.match(/[\u4e00-\u9fff]+/g)}`);
   assert.match(enFaqHtml, /aria-expanded="false"/);
-  assert.ok(enFaqHtml.includes('No login or site cookies'), 'EN FaqSection must include zero-cookie privacy FAQ in SSR');
+  assert.ok(
+    enFaqHtml.includes('no account registration or login required') &&
+      enFaqHtml.includes('never collect your account credentials or browser cookies'),
+    'EN FaqSection must include free/login-free zero-cookie privacy FAQ in SSR',
+  );
 
   const HeaderNav = (await vite.ssrLoadModule('/src/components/HeaderNav.vue')).default;
   const enHeaderHtml = await renderToString(createSSRApp({ render: () => h(HeaderNav, { locale: 'en', isDark: false }) }));
-  assert.match(enHeaderHtml, /aria-label="DokiTool Video Parser"/, 'EN HeaderNav brand link must localize aria-label');
+  assert.match(enHeaderHtml, /aria-label="DokiTool Media Parser"/, 'EN HeaderNav brand link must localize aria-label');
   assert.equal(/aria-label="[^"]*[\u4e00-\u9fff]/.test(enHeaderHtml), false, 'EN HeaderNav must not emit Chinese aria-label');
 
   const { createPinia, setActivePinia } = await import('pinia');
@@ -216,22 +220,7 @@ test('all sixteen online catalog platforms are visible in Supported_Platforms wh
   const pinia = createPinia();
   setActivePinia(pinia);
   const store = useVideoStore(pinia);
-  store.showProgress = true;
-  store.progressText = '';
-  store.progressPercent = 42;
-  store.progressStatus = 'Downloading...';
   store.toasts = [{ id: 1, type: 'info', message: 'Ready' }];
-
-  const ProgressModal = (await vite.ssrLoadModule('/src/components/ProgressModal.vue')).default;
-  const progressCtx = {};
-  const progressApp = createSSRApp({ render: () => h(ProgressModal, { locale: 'en' }) });
-  progressApp.use(pinia);
-  await renderToString(progressApp, progressCtx);
-  const progressHtml = progressCtx.teleports?.body || '';
-  assert.match(progressHtml, /role="dialog"[^>]*aria-modal="true"/);
-  assert.match(progressHtml, /role="progressbar"[^>]*aria-valuenow="42"/);
-  assert.ok(progressHtml.includes('Download Progress') && progressHtml.includes('Cancel Download'));
-  assert.equal(/[\u4e00-\u9fff]/.test(progressHtml), false, 'EN ProgressModal must contain zero CJK characters');
 
   const ToastContainer = (await vite.ssrLoadModule('/src/components/ToastContainer.vue')).default;
   const toastApp = createSSRApp({ render: () => h(ToastContainer, { locale: 'en' }) });

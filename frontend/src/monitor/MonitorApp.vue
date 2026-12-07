@@ -940,7 +940,7 @@ onUnmounted(() => {
                 :title="kpiVm.todayExclusionTooltipText"
                 data-testid="kpi-sla-exclusions"
               >
-                <span>剔除/隔离：{{ kpiVm.todayExclusionSummaryText }}</span>
+                <span>剔除：{{ kpiVm.todayExclusionSummaryText }}</span>
               </div>
             </div>
           </article>
@@ -1822,7 +1822,7 @@ onUnmounted(() => {
             <div class="mon-card__title-group">
               <h2 class="mon-card__title">平台解析健康度总览</h2>
               <span class="mon-card__subtitle">
-                覆盖 16 个核心平台及长尾扩展平台，优先展示有效成功率（SLA 口径：隔离巡检探针并剔除限流/无效、作品不可用及已知出口受限拦截），保留全量原始账本对照
+                覆盖 16 个核心平台及长尾扩展平台，优先展示有效成功率（SLA 口径：剔除本站准入限流/无效、作品不可用及已知出口受限拦截；巡检探针仅作分层观测，不改写权威 SLA），保留全量原始账本对照
               </span>
             </div>
 

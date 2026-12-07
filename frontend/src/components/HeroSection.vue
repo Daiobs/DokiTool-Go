@@ -33,6 +33,16 @@ const emit = defineEmits(['update:inputUrl', 'parse', 'cancel', 'select-platform
 
 const urlInputRef = ref(null)
 
+const focusInput = () => {
+  const el = urlInputRef.value
+  if (!el) return
+  el.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+  el.focus?.()
+  el.select?.()
+}
+
+defineExpose({ focusInput })
+
 const handlePasteEvent = (event) => {
   const pasted = event?.clipboardData?.getData?.('text')
   if (!pasted) return
@@ -88,14 +98,14 @@ const content = {
   'zh-CN': {
     badge: 'DokiTool · 多平台解析',
     title1: '轻松解析',
-    title2: '任何',
-    title3: '短视频',
-    desc: '抖音 4K 无水印原画纯网页开箱即用，YouTube 4K60 官方扩展无损合流与双语字幕，零 Cookie 覆盖 16 大平台。',
-    feature1: '无水印',
-    feature2: '高速解析',
-    feature3: '完全免费',
-    inputLabel: '视频链接',
-    placeholder: '粘贴分享链接或含链接的文本…',
+    title2: '无水印',
+    title3: '视频',
+    desc: '抖音 4K 无水印原画网页直接下载，同时支持小红书、快手、B站、YouTube 等 16 个平台的视频、原图集、实况与字幕——完全免费、免登录、打开即用。',
+    feature1: '完全免费',
+    feature2: '无水印原画',
+    feature3: '免登录直用',
+    inputLabel: '分享链接',
+    placeholder: '粘贴视频或图文链接，或直接粘贴 App 分享口令…',
     button: '开始解析',
     mobileButton: '解析',
     mobileCancel: '取消',
@@ -113,22 +123,22 @@ const content = {
     upgradeExtension: '升级 Chrome 官方扩展',
     mobileExtensionGuide: '查看桌面端 Chrome 扩展指南',
     features: [
-      { icon: 'fa-check-circle', color: 'text-emerald-500', label: '无水印' },
-      { icon: 'fa-bolt', color: 'text-amber-500', label: '高速解析' },
-      { icon: 'fa-gift', color: 'text-indigo-500', label: '完全免费' }
+      { icon: 'fa-gift', color: 'text-indigo-500', label: '完全免费' },
+      { icon: 'fa-check-circle', color: 'text-emerald-500', label: '无水印原画' },
+      { icon: 'fa-bolt', color: 'text-amber-500', label: '免登录直用' }
     ]
   },
   'en': {
     badge: 'DokiTool · Multi-Platform',
-    title1: 'Parse ',
-    title2: 'Any',
-    title3: ' Short Video',
-    desc: 'Douyin 4K watermark-free in pure web, YouTube 4K60 lossless mux & bilingual subtitles via Chrome MV3 extension — zero cookies across 16 platforms.',
-    feature1: 'No Watermark',
-    feature2: 'Fast Parse',
-    feature3: 'Free',
-    inputLabel: 'Video URL',
-    placeholder: 'Paste a share link or text containing a link…',
+    title1: 'Watermark-Free',
+    title2: ' Video & Photo ',
+    title3: 'Downloader',
+    desc: 'Download Douyin 4K watermark-free right in your browser, plus videos, photo albums, Live Photos, and subtitles across 16 platforms including YouTube, TikTok, Instagram, and Xiaohongshu—free, with no login required.',
+    feature1: '100% Free',
+    feature2: 'Watermark-Free',
+    feature3: 'No Login',
+    inputLabel: 'Share URL',
+    placeholder: 'Paste a share link or copied share text…',
     button: 'Start Parsing',
     mobileButton: 'Parse',
     mobileCancel: 'Stop',
@@ -146,9 +156,9 @@ const content = {
     upgradeExtension: 'Upgrade Chrome Extension',
     mobileExtensionGuide: 'Desktop Chrome Extension Guide',
     features: [
-      { icon: 'fa-check-circle', color: 'text-emerald-500', label: 'No Watermark' },
-      { icon: 'fa-bolt', color: 'text-amber-500', label: 'Fast Parse' },
-      { icon: 'fa-gift', color: 'text-indigo-500', label: 'Free' }
+      { icon: 'fa-gift', color: 'text-indigo-500', label: '100% Free' },
+      { icon: 'fa-check-circle', color: 'text-emerald-500', label: 'Watermark-Free' },
+      { icon: 'fa-bolt', color: 'text-amber-500', label: 'No Login' }
     ]
   }
 }
@@ -285,7 +295,7 @@ const selectPlatform = (tab) => {
 
         <div class="relative group">
           <div class="absolute -inset-0.5 bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500 rounded-2xl blur opacity-20 group-hover:opacity-40 transition-opacity duration-300 -z-10"></div>
-          <div class="theme-colors relative flex items-center bg-white dark:bg-slate-800 rounded-2xl border border-slate-200/80 dark:border-slate-700/80 shadow-xl shadow-slate-200/50 dark:shadow-slate-950/50 overflow-hidden focus-within:border-indigo-500 dark:focus-within:border-indigo-400 focus-within:ring-4 focus-within:ring-indigo-500/10">
+          <div class="hero-input-shell theme-colors relative flex items-center bg-white dark:bg-slate-800 rounded-2xl border border-slate-200/80 dark:border-slate-700/80 shadow-xl shadow-slate-200/50 dark:shadow-slate-950/50 overflow-hidden focus-within:border-indigo-500 dark:focus-within:border-indigo-400 focus-within:ring-4 focus-within:ring-indigo-500/10">
             <input
               ref="urlInputRef"
               data-initial-url
@@ -306,53 +316,55 @@ const selectPlatform = (tab) => {
               class="hero-url-input theme-colors flex-1 min-w-0 px-4 sm:px-6 py-4 sm:py-5 bg-transparent text-slate-800 dark:text-slate-100 text-base placeholder:text-slate-400 dark:placeholder:text-slate-500 outline-none"
               :disabled="isLoading"
             />
-            <button
-              v-if="isReady && inputUrl && !isLoading"
-              type="button"
-              data-testid="hero-clear-btn"
-              @click="handleClearInput"
-              :aria-label="getContent(locale).clear"
-              class="hero-inline-action shrink-0 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-            >
-              <AppIcon class="fas fa-times text-xs"></AppIcon>
-            </button>
-            <button
-              v-else-if="isReady && !inputUrl && !isLoading"
-              type="button"
-              data-testid="hero-paste-btn"
-              @click="handleQuickPaste"
-              class="hero-paste-btn shrink-0"
-            >
-              {{ getContent(locale).paste }}
-            </button>
-            <button
-              @click="isLoading ? emit('cancel') : emit('parse')"
-              :disabled="!isReady"
-              :data-cancel-parse="isLoading ? 'true' : undefined"
-              :aria-label="!isReady ? (locale === 'en' ? 'Preparing…' : '正在准备…') : isLoading ? getContent(locale).cancel : getContent(locale).button"
-              class="m-1 sm:m-1.5 px-4 sm:px-7 py-2.5 sm:py-3 rounded-xl font-semibold flex items-center justify-center gap-2 whitespace-nowrap sm:min-w-[11rem] enterprise-btn"
-              :class="!isReady
-                ? 'bg-slate-400 dark:bg-slate-500 cursor-not-allowed opacity-60'
-                : isLoading
-                  ? 'bg-slate-600 hover:bg-slate-700 text-white'
-                  : isError
-                    ? 'bg-rose-600 hover:bg-rose-700 dark:bg-rose-700 dark:hover:bg-rose-800 text-white shadow-lg shadow-rose-500/20 dark:shadow-rose-900/30 border border-rose-500/30 dark:border-rose-600/30 error-state-btn'
-                    : 'bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-700 text-white shadow-lg shadow-indigo-500/25 dark:shadow-indigo-900/40 border border-indigo-500/40 dark:border-indigo-500/30 parse-state-btn'"
-            >
-              <span class="inline-flex items-center justify-center w-4 shrink-0" aria-hidden="true">
-                <AppIcon :class="['fas text-xs sm:text-sm transition-transform duration-300', isLoading ? 'fa-spinner fa-spin' : isError ? 'fa-exclamation-circle' : 'fa-bolt']"></AppIcon>
-              </span>
-              <span
-                class="parse-btn-label parse-btn-label--desktop text-sm"
-                :data-reserve="locale === 'en' ? 'Preparing…' : '正在准备…'"
-                :data-reserve-alt="getContent(locale).button"
-              ><span>{{ !isReady ? (locale === 'en' ? 'Preparing…' : '正在准备…') : isLoading ? getContent(locale).cancel : isError ? getContent(locale).error : getContent(locale).button }}</span></span>
-              <span
-                class="parse-btn-label parse-btn-label--mobile text-sm"
-                :data-reserve="getContent(locale).mobileButton"
-                :data-reserve-alt="getContent(locale).mobileRetry"
-              ><span>{{ !isReady ? (locale === 'en' ? 'Wait' : '准备') : isLoading ? getContent(locale).mobileCancel : isError ? getContent(locale).mobileRetry : getContent(locale).mobileButton }}</span></span>
-            </button>
+            <div class="hero-input-actions flex items-center shrink-0">
+              <button
+                v-if="isReady && inputUrl && !isLoading"
+                type="button"
+                data-testid="hero-clear-btn"
+                @click="handleClearInput"
+                :aria-label="getContent(locale).clear"
+                class="hero-inline-action shrink-0 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              >
+                <AppIcon class="fas fa-times text-xs"></AppIcon>
+              </button>
+              <button
+                v-else-if="isReady && !inputUrl && !isLoading"
+                type="button"
+                data-testid="hero-paste-btn"
+                @click="handleQuickPaste"
+                class="hero-paste-btn shrink-0"
+              >
+                {{ getContent(locale).paste }}
+              </button>
+              <button
+                @click="isLoading ? emit('cancel') : emit('parse')"
+                :disabled="!isReady"
+                :data-cancel-parse="isLoading ? 'true' : undefined"
+                :aria-label="!isReady ? (locale === 'en' ? 'Preparing…' : '正在准备…') : isLoading ? getContent(locale).cancel : getContent(locale).button"
+                class="hero-submit-btn m-1 sm:m-1.5 px-4 sm:px-7 py-2.5 sm:py-3 rounded-xl font-semibold flex items-center justify-center gap-2 whitespace-nowrap sm:min-w-[11rem] enterprise-btn"
+                :class="!isReady
+                  ? 'bg-slate-400 dark:bg-slate-500 cursor-not-allowed opacity-60'
+                  : isLoading
+                    ? 'bg-slate-600 hover:bg-slate-700 text-white'
+                    : isError
+                      ? 'bg-rose-600 hover:bg-rose-700 dark:bg-rose-700 dark:hover:bg-rose-800 text-white shadow-lg shadow-rose-500/20 dark:shadow-rose-900/30 border border-rose-500/30 dark:border-rose-600/30 error-state-btn'
+                      : 'bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-600 dark:hover:bg-indigo-700 text-white shadow-lg shadow-indigo-500/25 dark:shadow-indigo-900/40 border border-indigo-500/40 dark:border-indigo-500/30 parse-state-btn'"
+              >
+                <span class="inline-flex items-center justify-center w-4 shrink-0" aria-hidden="true">
+                  <AppIcon :class="['fas text-xs sm:text-sm transition-transform duration-300', isLoading ? 'fa-spinner fa-spin' : isError ? 'fa-exclamation-circle' : 'fa-bolt']"></AppIcon>
+                </span>
+                <span
+                  class="parse-btn-label parse-btn-label--desktop text-sm"
+                  :data-reserve="locale === 'en' ? 'Preparing…' : '正在准备…'"
+                  :data-reserve-alt="getContent(locale).button"
+                ><span>{{ !isReady ? (locale === 'en' ? 'Preparing…' : '正在准备…') : isLoading ? getContent(locale).cancel : isError ? getContent(locale).error : getContent(locale).button }}</span></span>
+                <span
+                  class="parse-btn-label parse-btn-label--mobile text-sm"
+                  :data-reserve="getContent(locale).mobileButton"
+                  :data-reserve-alt="getContent(locale).mobileRetry"
+                ><span>{{ !isReady ? (locale === 'en' ? 'Wait' : '准备') : isLoading ? getContent(locale).mobileCancel : isError ? getContent(locale).mobileRetry : getContent(locale).mobileButton }}</span></span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -443,7 +455,7 @@ const selectPlatform = (tab) => {
 
         <p class="theme-colors text-xs text-slate-400 dark:text-slate-500 mt-3 px-2">
           <AppIcon class="fas fa-info-circle mr-1"></AppIcon>
-          {{ locale === 'zh-CN' ? '支持抖音、快手、B站、小红书等平台' : 'Support Douyin, Kuaishou, Bilibili, Xiaohongshu & more' }}
+          {{ locale === 'zh-CN' ? '支持直接粘贴整段分享口令自动提取链接 · 覆盖抖音、小红书、B站、YouTube、TikTok 等 16 个平台' : 'Auto-extracts links from copied share text · Supports YouTube, TikTok, Instagram, X, Douyin & 11 more' }}
         </p>
       </div>
     </div>
@@ -817,6 +829,29 @@ const selectPlatform = (tab) => {
 }
 
 @media (max-width: 480px) {
+  .hero-input-shell {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .hero-url-input {
+    width: 100%;
+    padding: 0.875rem 1rem 0.625rem;
+  }
+
+  .hero-input-actions {
+    width: 100%;
+    justify-content: flex-end;
+    gap: 0.375rem;
+    padding: 0.25rem 0.5rem 0.5rem;
+    border-top: 1px solid rgba(148, 163, 184, 0.18);
+  }
+
+  .hero-submit-btn {
+    flex: 1;
+    margin: 0;
+  }
+
   .enterprise-btn {
     padding-left: 0.875rem;
     padding-right: 0.875rem;

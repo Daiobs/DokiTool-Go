@@ -118,9 +118,6 @@ const ResultSection = defineAsyncComponent({
 const ToastContainer = defineAsyncComponent(() =>
   import("./components/ToastContainer.vue"),
 );
-const ProgressModal = defineAsyncComponent(() =>
-  import("./components/ProgressModal.vue"),
-);
 let extensionModalModule;
 const loadExtensionModal = () =>
   (extensionModalModule ??= import("./components/ExtensionDownloadModal.vue").catch(
@@ -343,7 +340,14 @@ const isDownloading = computed(() =>
     ["queued", "preparing", "downloading"].includes(task.status),
   ),
 );
+const hasDownloads = computed(() => videoStore.downloads.length > 0);
 const locale = ref(initialState.locale);
+const handleParserToast = (message, type = "info", duration = 3000) => {
+  // HeroSection renders parse errors inline right under the input box; suppress duplicate floating error toasts.
+  if (type === "error" && activeRouteKind.value !== "extension") return;
+  videoStore.addToast(message, type, duration);
+};
+
 const {
   inputUrl,
   parseError,
@@ -364,8 +368,7 @@ const {
 } = useVideoParser({
   videoStore,
   locale,
-  showToast: (message, type, duration) =>
-    videoStore.addToast(message, type, duration),
+  showToast: handleParserToast,
 });
 inputUrl.value = initialState.inputUrl;
 
@@ -531,7 +534,10 @@ watch(
         void nextTick(() => {
           const el = resultAnchorRef.value;
           if (el && typeof el.scrollIntoView === "function") {
-            el.scrollIntoView({ behavior: "smooth", block: "start" });
+            const rect = el.getBoundingClientRect?.();
+            if (!rect || rect.top > window.innerHeight * 0.62) {
+              el.scrollIntoView({ behavior: "smooth", block: "start" });
+            }
           }
         });
       }
@@ -581,6 +587,10 @@ const promptSelectQuality = () => {
   );
 };
 
+const heroSectionRef = ref(null);
+const focusHeroInput = () => {
+  heroSectionRef.value?.focusInput?.();
+};
 const resultAnchorRef = ref(null);
 const extRuntime = useExtensionRuntime({
   initialSha256: initialState.extensionSha256 || "",
@@ -899,13 +909,23 @@ const handleNavigateRoute = ({
   locale: targetLocale,
   platformId,
   routeKind,
+  hash,
 }) => {
   const safeLocale = normalizeAppLocale(targetLocale ?? locale.value);
   persistPreference("lang", safeLocale);
+  const safeHash = typeof hash === "string" && hash.startsWith("#") ? hash : "";
   void navigateToRoute(safeLocale, platformId ?? null, {
     historyMode: "push",
-    scrollTop: true,
+    scrollTop: !safeHash,
     routeKind,
+  }).then(() => {
+    if (!safeHash || typeof window === "undefined") return;
+    void nextTick(() => {
+      const target = document.querySelector(safeHash);
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    });
   });
 };
 
@@ -1106,7 +1126,6 @@ onUnmounted(() => {
     <ToastContainer v-if="hasShownToast" :locale="locale" />
     <!-- Body teleports are created after hydration; the static page has no
          teleport targets, so Vue must not hydrate them against body content. -->
-    <ProgressModal v-if="isReady && videoStore.showProgress" :locale="locale" />
     <ExtensionDownloadModal
       v-if="isReady && showExtensionModal"
       :locale="locale"
@@ -1242,6 +1261,7 @@ onUnmounted(() => {
 
       <template v-else>
       <HeroSection
+        ref="heroSectionRef"
         v-model:input-url="inputUrl"
         :is-ready="isReady"
         :is-mobile="isMobile"
@@ -1275,6 +1295,7 @@ onUnmounted(() => {
           :result-data="videoStore.resultData"
           :result-version="videoStore.resultVersion"
           :is-downloading="isDownloading"
+          :has-downloads="hasDownloads"
           :locale="locale"
           :selection="selectionRef"
           :format-number="formatNumber"
@@ -1285,6 +1306,8 @@ onUnmounted(() => {
           @refresh-item="resolveSelectedItem"
           @open-extension="openExtensionModal"
           @extension-youtube-ready="handleExtensionYouTubeReady"
+          @copy-feedback="handleCopyFeedback"
+          @focus-input="focusHeroInput"
         @download-main="downloadMainVideo"
         @prompt-select-quality="promptSelectQuality"
         @download-backup="downloadBackupVideo"
@@ -1367,6 +1390,7 @@ onUnmounted(() => {
         </div>
       </section>
       <PlatformGrid
+        v-if="!activePlatformId || !platformLanding"
         :locale="locale"
         @navigate-route="handleNavigateRoute"
       />
