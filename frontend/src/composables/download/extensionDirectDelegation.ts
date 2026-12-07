@@ -587,8 +587,10 @@ export function createExtensionDirectDelegation(
       videoRetries.delete(id);
       fileTaskSelections.delete(id);
       sourceContexts.delete(id);
-      showToast(t("toast_ext_protected_source"), "warning", 6000);
-      onRequireExtension?.();
+      if (!options?.extensionOnly) {
+        showToast(t("toast_ext_protected_source"), "warning", 6000);
+        onRequireExtension?.();
+      }
       return { handled: true, accepted: false };
     };
 

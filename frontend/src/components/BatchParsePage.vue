@@ -553,6 +553,24 @@ function handleRetryItem(id: string): void {
   retryItem(id);
 }
 
+function handleRetryFailedItems(): void {
+  let changed = false;
+  const next = { ...brokenCovers.value };
+  for (const item of items.value) {
+    if (
+      (item.status === "failed" || item.status === "timeout") &&
+      next[item.id]
+    ) {
+      delete next[item.id];
+      changed = true;
+    }
+  }
+  if (changed) {
+    brokenCovers.value = next;
+  }
+  retryFailedItems();
+}
+
 function primaryDownloadButtonLabel(item: BatchQueueItem): string {
   const a = item.analysis;
   if (!a) return isEn.value ? "Download" : "下载";
@@ -841,7 +859,7 @@ function markCoverBroken(id: string): void {
           type="button"
           data-batch-retry-failed-btn
           class="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-sm font-medium border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/35 dark:bg-indigo-500/15 dark:text-indigo-300 transition ux-focus"
-          @click="retryFailedItems"
+          @click="handleRetryFailedItems"
         >
           <AppIcon class="fas fa-redo" aria-hidden="true"></AppIcon>
           <span>

@@ -1159,3 +1159,719 @@ test("Batch external download snapshots isolate from homepage videoStore.resultD
   assert.equal(delegatedPayloads[0].title, "Batch YT Progressive");
   assert.equal(delegatedPayloads[0].platform, "youtube");
 });
+
+test("downloadExternalMedia routes albums cleanly: Web ZIP for CORS & live-photo mixed albums even with extension, extensionOnly handoff for non-CORS albums, and strict extensionOnly isolation", async () => {
+  const { createSnapshotHelpers } = await import("../src/composables/download/helpers.ts");
+  const { createPublicDownloadActions } = await import("../src/composables/download/archive.ts");
+  const { createExtensionDirectDelegation } = await import(
+    "../src/composables/download/extensionDirectDelegation.ts"
+  );
+  const { isWhitelistedMediaUrl } = await import("../src/extension/hostWhitelist.ts");
+
+  const apiContext = { apiOrigin: "https://snap.dokitool.com" };
+
+  const makeImageItem = (id, url, extraSource = {}) => ({
+    id,
+    type: "image",
+    state: "ready",
+    default: { variant_id: `v-${id}`, source_id: `s-${id}`, url },
+    variants: [
+      {
+        id: `v-${id}`,
+        label: "Original",
+        metadata: { extension: "jpg" },
+        delivery: {
+          kind: "file",
+          sources: [{ id: `s-${id}`, url, access: "direct", ...extraSource }],
+        },
+      },
+    ],
+  });
+
+  const makeLivePhotoItem = (id, imgUrl, movUrl) => ({
+    id,
+    type: "live_photo",
+    state: "ready",
+    default: null,
+    variants: [
+      {
+        id: `pair-${id}`,
+        label: "Live Photo",
+        delivery: {
+          kind: "pair",
+          resources: [
+            {
+              id: `r-img-${id}`,
+              role: "image",
+              delivery: { kind: "file", sources: [{ id: `si-${id}`, url: imgUrl, access: "direct" }] },
+            },
+            {
+              id: `r-mov-${id}`,
+              role: "motion",
+              delivery: { kind: "file", sources: [{ id: `sm-${id}`, url: movUrl, access: "direct" }] },
+            },
+          ],
+        },
+      },
+    ],
+  });
+
+  const makeHarness = ({ extConnected }) => {
+    const toasts = [];
+    const archiveCalls = [];
+    const enqueueCalls = [];
+    let requireExtCalls = 0;
+    const videoStore = { resultData: null, resultVersion: 1, downloads: [] };
+    const snapHelpers = createSnapshotHelpers({
+      videoStore,
+      apiContext,
+      resolveItem: async () => {
+        throw new Error("unexpected resolve");
+      },
+      selectionFor: () => null,
+      getLocale: () => "zh-CN",
+    });
+    const actions = createPublicDownloadActions({
+      videoStore,
+      showToast: (msg, type) => toasts.push({ msg, type }),
+      getLocale: () => "zh-CN",
+      selection: { selectionFor: () => null },
+      apiContext,
+      snapshotItem: snapHelpers.snapshotItem,
+      snapshotFromMedia: snapHelpers.snapshotFromMedia,
+      snapshotTarget: snapHelpers.snapshotTarget,
+      isExtensionConnected: async () => extConnected,
+      onRequireExtension: () => {
+        requireExtCalls++;
+      },
+      enqueueItem: async (snap, _retryId, _refresh, opts) => {
+        const target = snapHelpers.snapshotTarget(snap, snap.item);
+        const url = target.kind === "file" ? target.url : "";
+        const whitelisted = Boolean(url && isWhitelistedMediaUrl(url).allowed);
+        enqueueCalls.push({
+          itemId: snap.item.id,
+          itemType: snap.item.type,
+          opts: opts ?? null,
+          whitelisted,
+        });
+        if (opts?.extensionOnly) {
+          return extConnected && snap.item.type !== "live_photo" && whitelisted;
+        }
+        return true;
+      },
+      archiveItems: async (snapshots, filename, _retryId, externalWorkItems) => {
+        archiveCalls.push({
+          count: snapshots.length,
+          ids: snapshots.map((s) => s.item.id),
+          choices: snapshots.map((s) => s.choice ?? null),
+          filename,
+          externalCount: externalWorkItems?.length ?? 0,
+        });
+      },
+    });
+    return { actions, toasts, archiveCalls, enqueueCalls, getRequireExtCalls: () => requireExtCalls };
+  };
+
+  // 1a. CORS-friendly Douyin/XHS pure-image album with extension connected -> single Web streaming ZIP (0 enqueueItem!)
+  {
+    const h = makeHarness({ extConnected: true });
+    const xhsAlbum = {
+      platform: "xiaohongshu",
+      content_id: "xhs-alb-1",
+      title: "XHS Pure Album",
+      default_item_id: "img-1",
+      items: [
+        makeImageItem("img-1", "https://sns-webpic-qc.xhscdn.com/a.jpg"),
+        makeImageItem("img-2", "https://sns-webpic-qc.xhscdn.com/b.jpg"),
+      ],
+    };
+    const ok = await h.actions.downloadExternalMedia(xhsAlbum, {
+      preferExtensionDirect: true,
+    });
+    assert.equal(ok, true);
+    assert.equal(h.archiveCalls.length, 1, "CORS-friendly album must pack as single streaming ZIP even when extension is connected");
+    assert.deepEqual(h.archiveCalls[0].ids, ["img-1", "img-2"]);
+    assert.equal(h.archiveCalls[0].externalCount, 2);
+    assert.equal(h.enqueueCalls.length, 0, "must not scatter CORS album into individual extension/web tasks");
+  }
+
+  // 1b. CORS-friendly mixed image + live_photo album with extension connected -> single Web streaming ZIP with pair variant preserved!
+  {
+    const h = makeHarness({ extConnected: true });
+    const mixedLiveAlbum = {
+      platform: "douyin",
+      content_id: "dy-mixed-1",
+      title: "Douyin Mixed Live Album",
+      default_item_id: "img-1",
+      items: [
+        makeImageItem("img-1", "https://p3-sign.douyinpic.com/pic1.jpg"),
+        makeLivePhotoItem(
+          "lp-2",
+          "https://p3-sign.douyinpic.com/live2.jpg",
+          "https://v26-web.douyinvod.com/live2.mp4",
+        ),
+      ],
+    };
+    const ok = await h.actions.downloadExternalMedia(mixedLiveAlbum, {
+      preferExtensionDirect: true,
+    });
+    assert.equal(ok, true);
+    assert.equal(h.archiveCalls.length, 1, "mixed image + live_photo album must use single streaming ZIP");
+    assert.deepEqual(h.archiveCalls[0].ids, ["img-1", "lp-2"]);
+    assert.deepEqual(h.archiveCalls[0].choices, [
+      { variant_id: "v-img-1", source_id: "s-img-1" },
+      { variant_id: "pair-lp-2" },
+    ]);
+    assert.equal(h.enqueueCalls.length, 0, "must not loop enqueueItem on live_photo items");
+  }
+
+  // 1c. CORS-friendly non-whitelisted generic image album with extension connected -> single Web streaming ZIP (0 looped <a>.click()!)
+  {
+    const h = makeHarness({ extConnected: true });
+    const genericCorsAlbum = {
+      platform: "generic",
+      content_id: "gen-alb-1",
+      title: "Generic CORS Album",
+      default_item_id: "g-1",
+      items: [
+        makeImageItem("g-1", "https://obscure-cdn.example.org/pic1.jpg"),
+        makeImageItem("g-2", "https://obscure-cdn.example.org/pic2.jpg"),
+      ],
+    };
+    const ok = await h.actions.downloadExternalMedia(genericCorsAlbum, {
+      preferExtensionDirect: true,
+    });
+    assert.equal(ok, true);
+    assert.equal(h.archiveCalls.length, 1);
+    assert.equal(h.enqueueCalls.length, 0);
+  }
+
+  // 2a. Non-CORS Pinterest album with extension connected -> 0 archiveItems, extensionOnly: true per image + ext_handoff toast
+  {
+    const h = makeHarness({ extConnected: true });
+    const pinAlbum = {
+      platform: "pinterest",
+      content_id: "pin-alb-1",
+      title: "Pinterest Story Pin",
+      default_item_id: "pin-1",
+      items: [
+        makeImageItem("pin-1", "https://i.pinimg.com/originals/11/11/a.jpg"),
+        makeImageItem("pin-2", "https://i.pinimg.com/originals/22/22/b.jpg"),
+      ],
+    };
+    const ok = await h.actions.downloadExternalMedia(pinAlbum, {
+      preferExtensionDirect: true,
+    });
+    assert.equal(ok, true);
+    assert.equal(h.archiveCalls.length, 0, "non-CORS Pinterest album must skip Web ZIP");
+    assert.deepEqual(
+      h.enqueueCalls.map((c) => ({ id: c.itemId, opts: c.opts })),
+      [
+        { id: "pin-1", opts: { preferExtensionDirect: true, extensionOnly: true } },
+        { id: "pin-2", opts: { preferExtensionDirect: true, extensionOnly: true } },
+      ],
+    );
+    assert.equal(h.toasts.length, 1);
+    assert.equal(h.toasts[0].type, "info");
+    assert.match(h.toasts[0].msg, /扩展逐项下载/);
+  }
+
+  // 2b. Non-CORS mixed album (1 Pinterest whitelisted + 1 non-whitelisted + 1 live_photo) with extension connected:
+  //     skips live_photo, enforces extensionOnly: true so non-whitelisted never escapes to pure-Web <a>.click()!
+  {
+    const h = makeHarness({ extConnected: true });
+    const nonCorsMixed = {
+      platform: "pinterest",
+      content_id: "pin-mix-1",
+      title: "Mixed Non-CORS Album",
+      default_item_id: "pin-1",
+      items: [
+        makeImageItem("pin-1", "https://i.pinimg.com/originals/11/11/a.jpg"),
+        makeImageItem("ext-miss-2", "https://obscure-cdn.example.org/other.jpg"),
+        makeLivePhotoItem(
+          "lp-3",
+          "https://p3-sign.douyinpic.com/live3.jpg",
+          "https://v26-web.douyinvod.com/live3.mp4",
+        ),
+      ],
+    };
+    const ok = await h.actions.downloadExternalMedia(nonCorsMixed, {
+      preferExtensionDirect: true,
+    });
+    assert.equal(ok, true);
+    assert.equal(h.archiveCalls.length, 0);
+    assert.deepEqual(
+      h.enqueueCalls.map((c) => ({ id: c.itemId, opts: c.opts })),
+      [
+        { id: "pin-1", opts: { preferExtensionDirect: true, extensionOnly: true } },
+        { id: "ext-miss-2", opts: { preferExtensionDirect: true, extensionOnly: true } },
+      ],
+      "live_photo must be skipped and non-whitelisted image must carry extensionOnly: true (zero Web fallback)",
+    );
+    assert.equal(h.toasts.length, 1);
+    assert.equal(h.toasts[0].type, "info");
+  }
+
+  // 2c. Non-CORS album where ZERO items are whitelisted for extension (all blocked non-whitelisted) -> returns false + warning toast (no false ext_handoff!)
+  {
+    const h = makeHarness({ extConnected: true });
+    const unwhitelistedBlockedAlbum = {
+      platform: "generic",
+      content_id: "gen-blk-1",
+      title: "Blocked Generic Album",
+      default_item_id: "gb-1",
+      items: [
+        makeImageItem("gb-1", "https://obscure-cdn.example.org/1.jpg", { browser_fetch: "blocked" }),
+        makeImageItem("gb-2", "https://obscure-cdn.example.org/2.jpg", { browser_fetch: "blocked" }),
+      ],
+    };
+    const ok = await h.actions.downloadExternalMedia(unwhitelistedBlockedAlbum, {
+      preferExtensionDirect: true,
+    });
+    assert.equal(ok, false);
+    assert.equal(h.archiveCalls.length, 0);
+    assert.equal(h.toasts.length, 1);
+    assert.equal(h.toasts[0].type, "warning");
+    assert.doesNotMatch(h.toasts[0].msg, /已改为通过扩展逐项下载/);
+  }
+
+  // 2d. Non-CORS Pinterest album with extension disconnected -> 0 archiveItems, 0 enqueueItem, warning toast + onRequireExtension
+  {
+    const h = makeHarness({ extConnected: false });
+    const pinAlbum = {
+      platform: "pinterest",
+      content_id: "pin-alb-2",
+      title: "Pinterest Disconnected",
+      default_item_id: "pin-1",
+      items: [
+        makeImageItem("pin-1", "https://i.pinimg.com/originals/11/11/a.jpg"),
+        makeImageItem("pin-2", "https://i.pinimg.com/originals/22/22/b.jpg"),
+      ],
+    };
+    const ok = await h.actions.downloadExternalMedia(pinAlbum, {
+      preferExtensionDirect: false,
+    });
+    assert.equal(ok, false);
+    assert.equal(h.archiveCalls.length, 0);
+    assert.equal(h.enqueueCalls.length, 0);
+    assert.equal(h.getRequireExtCalls(), 1);
+    assert.equal(h.toasts.length, 1);
+    assert.equal(h.toasts[0].type, "warning");
+  }
+
+  // 3. Bulk "Send All to Extension" (`extensionOnly: true`) on CORS-friendly mixed album:
+  //    MUST bypass Web ZIP, skip live_photo, pass extensionOnly: true for every non-live item, zero Web escape!
+  {
+    const h = makeHarness({ extConnected: true });
+    const corsMixedAlbum = {
+      platform: "douyin",
+      content_id: "dy-bulk-1",
+      title: "Douyin Bulk Album",
+      default_item_id: "dy-1",
+      items: [
+        makeImageItem("dy-1", "https://p3-sign.douyinpic.com/pic1.jpg"),
+        makeImageItem("gen-2", "https://obscure-cdn.example.org/pic2.jpg"),
+        makeLivePhotoItem(
+          "lp-3",
+          "https://p3-sign.douyinpic.com/live3.jpg",
+          "https://v26-web.douyinvod.com/live3.mp4",
+        ),
+      ],
+    };
+    const ok = await h.actions.downloadExternalMedia(corsMixedAlbum, {
+      preferExtensionDirect: true,
+      extensionOnly: true,
+    });
+    assert.equal(ok, true);
+    assert.equal(h.archiveCalls.length, 0, "extensionOnly: true must never trigger Web ZIP");
+    assert.deepEqual(
+      h.enqueueCalls.map((c) => ({ id: c.itemId, opts: c.opts, whitelisted: c.whitelisted })),
+      [
+        { id: "dy-1", opts: { preferExtensionDirect: true, extensionOnly: true }, whitelisted: true },
+        { id: "gen-2", opts: { preferExtensionDirect: true, extensionOnly: true }, whitelisted: false },
+      ],
+    );
+
+    // Pure live_photo album under extensionOnly: true -> 0 archiveCalls, 0 enqueueCalls, returns false
+    const hLive = makeHarness({ extConnected: true });
+    const pureLiveAlbum = {
+      platform: "douyin",
+      content_id: "dy-live-only",
+      title: "Pure Live Album",
+      default_item_id: "lp-1",
+      items: [
+        makeLivePhotoItem("lp-1", "https://p3-sign.douyinpic.com/1.jpg", "https://v26-web.douyinvod.com/1.mp4"),
+        makeLivePhotoItem("lp-2", "https://p3-sign.douyinpic.com/2.jpg", "https://v26-web.douyinvod.com/2.mp4"),
+      ],
+    };
+    const okLive = await hLive.actions.downloadExternalMedia(pureLiveAlbum, {
+      extensionOnly: true,
+    });
+    assert.equal(okLive, false);
+    assert.equal(hLive.archiveCalls.length, 0);
+    assert.equal(hLive.enqueueCalls.length, 0);
+  }
+
+  // 4. extensionDirectDelegation with extensionOnly: true on non-whitelisted browser_fetch=blocked item
+  //    removes placeholder silently with 0 toast / 0 onRequireExtension modal storms.
+  {
+    const downloads = [{ id: 1, status: "preparing" }];
+    const toasts = [];
+    let requireExt = 0;
+    const videoStore = {
+      resultData: null,
+      resultVersion: 1,
+      downloads,
+      removeDownload: (id) => {
+        const idx = downloads.findIndex((d) => d.id === id);
+        if (idx >= 0) downloads.splice(idx, 1);
+      },
+      updateDownload: () => {},
+    };
+    const snapHelpers = createSnapshotHelpers({
+      videoStore,
+      apiContext,
+      resolveItem: async () => {
+        throw new Error("unexpected");
+      },
+      selectionFor: () => null,
+      getLocale: () => "en",
+    });
+    const extDel = createExtensionDirectDelegation({
+      videoStore,
+      apiContext,
+      getLocale: () => "en",
+      t: (k) => k,
+      showToast: (m) => toasts.push(m),
+      onRequireExtension: () => {
+        requireExt++;
+      },
+      ownsTask: () => true,
+      refreshable: () => false,
+      preparedSnapshot: (s) => s,
+      deliveryTasks: new Map(),
+      archiveRetries: new Map(),
+      videoRetries: new Map(),
+      fileTaskSelections: new Map(),
+      sourceContexts: new Map(),
+      enqueueItem: async () => false,
+      loadExtensionBridge: async () => {
+        throw new Error("unexpected");
+      },
+      pingExtensionForDownload: async () => {
+        throw new Error("unexpected");
+      },
+      runExtensionBridgeDownload: async () => false,
+      tryDelegateOptionalExtensionBridge: async () => ({ delegated: false, accepted: false }),
+    });
+    const blockedItem = makeImageItem("blk-1", "https://obscure-cdn.example.org/secret.jpg", {
+      browser_fetch: "blocked",
+    });
+    const blockedMedia = {
+      platform: "generic",
+      content_id: "blk-media",
+      title: "Blocked",
+      default_item_id: "blk-1",
+      items: [blockedItem],
+    };
+    const snap = snapHelpers.snapshotFromMedia(blockedMedia, blockedItem, null, 2001);
+    const target = snapHelpers.snapshotTarget(snap, blockedItem);
+    const out = await extDel.tryDelegateProactiveExtensionDirect({
+      id: 1,
+      controller: new AbortController(),
+      snapshot: snap,
+      item: blockedItem,
+      target,
+      selected: undefined,
+      refresh: false,
+      options: { preferExtensionDirect: true, extensionOnly: true },
+    });
+    assert.deepEqual(out, { handled: true, accepted: false });
+    assert.equal(downloads.length, 0, "placeholder task must be removed");
+    assert.equal(toasts.length, 0, "extensionOnly must not spam per-item blocked toasts");
+    assert.equal(requireExt, 0, "extensionOnly must not spam per-item extension modals");
+  }
+});
+
+test("BatchParsePage handleRetryFailedItems clears brokenCovers symmetrically for failed/timeout items while preserving untouched success items", async () => {
+  const { computed } = await import("vue");
+
+  const itemsRef = ref([
+    {
+      id: "batch-1",
+      index: 1,
+      url: "https://www.douyin.com/video/1111111111111111111",
+      platform: "douyin",
+      platformLabel: "抖音",
+      dedupeKey: "douyin:item:1111111111111111111",
+      isGeneric: false,
+      warnings: [],
+      status: "success",
+      stageText: "",
+      cooldownSeconds: 0,
+      elapsedMs: 100,
+      cacheHit: false,
+      media: { platform: "douyin", content_id: "111", items: [] },
+      analysis: {
+        title: "Success Kept",
+        author: "A",
+        coverUrl: "https://cdn.example.com/cover1.jpg",
+        primaryKind: "video",
+        hasVideo: true,
+        hasImage: false,
+        itemCount: 1,
+        videoCount: 1,
+        imageCount: 0,
+        livePhotoCount: 0,
+        audioCount: 0,
+        subtitleCount: 0,
+        durationSec: 10,
+        qualityLabel: "1080p",
+        deliveryMode: "direct_web",
+        canDirectWebDownload: true,
+        canExtensionDownload: false,
+        requiresExtension: false,
+        primaryItem: null,
+        primarySelection: null,
+        exportResources: [],
+        primaryDirectUrl: "",
+      },
+      errorMessage: "",
+      errorCode: "",
+      extensionAction: "",
+    },
+    {
+      id: "batch-2",
+      index: 2,
+      url: "https://www.douyin.com/video/2222222222222222222",
+      platform: "douyin",
+      platformLabel: "抖音",
+      dedupeKey: "douyin:item:2222222222222222222",
+      isGeneric: false,
+      warnings: [],
+      status: "success",
+      stageText: "",
+      cooldownSeconds: 0,
+      elapsedMs: 100,
+      cacheHit: false,
+      media: { platform: "douyin", content_id: "222", items: [] },
+      analysis: {
+        title: "Will Fail",
+        author: "B",
+        coverUrl: "https://cdn.example.com/cover2.jpg",
+        primaryKind: "video",
+        hasVideo: true,
+        hasImage: false,
+        itemCount: 1,
+        videoCount: 1,
+        imageCount: 0,
+        livePhotoCount: 0,
+        audioCount: 0,
+        subtitleCount: 0,
+        durationSec: 10,
+        qualityLabel: "1080p",
+        deliveryMode: "direct_web",
+        canDirectWebDownload: true,
+        canExtensionDownload: false,
+        requiresExtension: false,
+        primaryItem: null,
+        primarySelection: null,
+        exportResources: [],
+        primaryDirectUrl: "",
+      },
+      errorMessage: "",
+      errorCode: "",
+      extensionAction: "",
+    },
+    {
+      id: "batch-3",
+      index: 3,
+      url: "https://www.douyin.com/video/3333333333333333333",
+      platform: "douyin",
+      platformLabel: "抖音",
+      dedupeKey: "douyin:item:3333333333333333333",
+      isGeneric: false,
+      warnings: [],
+      status: "success",
+      stageText: "",
+      cooldownSeconds: 0,
+      elapsedMs: 100,
+      cacheHit: false,
+      media: { platform: "douyin", content_id: "333", items: [] },
+      analysis: {
+        title: "Will Timeout",
+        author: "C",
+        coverUrl: "https://cdn.example.com/cover3.jpg",
+        primaryKind: "video",
+        hasVideo: true,
+        hasImage: false,
+        itemCount: 1,
+        videoCount: 1,
+        imageCount: 0,
+        livePhotoCount: 0,
+        audioCount: 0,
+        subtitleCount: 0,
+        durationSec: 10,
+        qualityLabel: "1080p",
+        deliveryMode: "direct_web",
+        canDirectWebDownload: true,
+        canExtensionDownload: false,
+        requiresExtension: false,
+        primaryItem: null,
+        primarySelection: null,
+        exportResources: [],
+        primaryDirectUrl: "",
+      },
+      errorMessage: "",
+      errorCode: "",
+      extensionAction: "",
+    },
+  ]);
+
+  let retryFailedCalls = 0;
+  const retriedItemIds = [];
+  const mockUseBatchParser = () => ({
+    rawInput: ref(""),
+    preview: computed(() => ({
+      items: [],
+      overflowItems: [],
+      duplicateCount: 0,
+      healedWrapCount: 0,
+      ignoredLineCount: 0,
+      maxUrls: 8,
+    })),
+    items: itemsRef,
+    filteredItems: computed(() => itemsRef.value),
+    activeFilter: ref("all"),
+    stats: computed(() => computeBatchStats(itemsRef.value)),
+    isRunning: ref(false),
+    wasStopped: ref(false),
+    hasResults: computed(() => itemsRef.value.length > 0),
+    hasSkipped: computed(() => itemsRef.value.some((it) => it.status === "skipped")),
+    failedOrTimeoutCount: computed(
+      () => itemsRef.value.filter((it) => it.status === "failed" || it.status === "timeout").length,
+    ),
+    completedCount: computed(
+      () => itemsRef.value.filter((it) => it.status === "success" || it.status === "failed" || it.status === "timeout").length,
+    ),
+    totalExportableResources: computed(() => 0),
+    buildExportText: () => "",
+    recomputeAnalysisForItems: () => {},
+    startBatch: () => ({ items: [], overflowItems: [] }),
+    stopBatch: () => {},
+    resumeBatch: () => {},
+    retryItem: (id) => {
+      retriedItemIds.push(id);
+    },
+    retryFailedItems: () => {
+      retryFailedCalls++;
+    },
+    clearAll: () => {
+      itemsRef.value = [];
+    },
+  });
+
+  const BatchParsePage = await loadSfc(
+    new URL("../src/components/BatchParsePage.vue", import.meta.url),
+    {
+      modules: {
+        "./AppIcon.vue": { default: { render: () => h("i") } },
+        "../services/apiConfig": { apiConfig: { baseUrl: "" } },
+        "../composables/useBatchParser": { useBatchParser: mockUseBatchParser },
+      },
+    },
+  );
+
+  const renderFn = BatchParsePage.setup(
+    {
+      locale: "zh-CN",
+      isReady: true,
+      isMobile: false,
+      initialBatchInput: "",
+      extensionState: {
+        connected: false,
+        version: "",
+        extensionId: "",
+        capabilities: [],
+        useSaveFilePicker: false,
+      },
+      latestExtensionVersion: "",
+    },
+    { emit: () => {}, slots: {}, attrs: {}, expose: () => {} },
+  );
+
+  const collectVNodes = (node, predicate, out = []) => {
+    if (!node) return out;
+    if (Array.isArray(node)) {
+      for (const child of node) collectVNodes(child, predicate, out);
+      return out;
+    }
+    if (typeof node === "object") {
+      if (predicate(node)) out.push(node);
+      if (node.children) collectVNodes(node.children, predicate, out);
+    }
+    return out;
+  };
+
+  const renderCache = [];
+  const renderTree = () => renderFn({}, renderCache);
+
+  // 1. All 3 items initially render their cover <img>; trigger @error on all 3 to populate brokenCovers
+  const tree1 = renderTree();
+  const imgs1 = collectVNodes(tree1, (n) => n.type === "img");
+  assert.equal(imgs1.length, 3);
+  for (const img of imgs1) {
+    img.props.onError();
+  }
+  assert.equal(
+    collectVNodes(renderTree(), (n) => n.type === "img").length,
+    0,
+    "all 3 covers should be hidden once marked broken",
+  );
+
+  // 2. Mark item #2 failed and item #3 timeout, then click "重试失败项" button
+  itemsRef.value[1].status = "failed";
+  itemsRef.value[1].errorMessage = "Upstream 502";
+  itemsRef.value[2].status = "timeout";
+  itemsRef.value[2].errorMessage = "Timed out";
+
+  const treeFailed = renderTree();
+  const retryFailedBtns = collectVNodes(
+    treeFailed,
+    (n) => n.type === "button" && n.props && "data-batch-retry-failed-btn" in n.props,
+  );
+  assert.equal(retryFailedBtns.length, 1, "Retry Failed button must render");
+  retryFailedBtns[0].props.onClick();
+  assert.equal(retryFailedCalls, 1, "handleRetryFailedItems must invoke retryFailedItems");
+
+  // 3. Simulate retry succeeding for items #2 & #3 -> their covers MUST render again,
+  //    while untouched item #1's broken cover MUST stay hidden!
+  itemsRef.value[1].status = "success";
+  itemsRef.value[2].status = "success";
+  const imgsAfterRetryFailed = collectVNodes(renderTree(), (n) => n.type === "img");
+  assert.deepEqual(
+    imgsAfterRetryFailed.map((n) => n.props.src),
+    ["https://cdn.example.com/cover2.jpg", "https://cdn.example.com/cover3.jpg"],
+    "Retry Failed must clear brokenCovers for failed & timeout items while preserving untouched success item",
+  );
+
+  // 4. Verify symmetry with single-item retry button (handleRetryItem)
+  imgsAfterRetryFailed[0].props.onError(); // mark batch-2 cover broken again
+  assert.deepEqual(
+    collectVNodes(renderTree(), (n) => n.type === "img").map((n) => n.props.src),
+    ["https://cdn.example.com/cover3.jpg"],
+  );
+  itemsRef.value[1].status = "failed";
+  const singleRetryBtns = collectVNodes(
+    renderTree(),
+    (n) => n.type === "button" && n.props && "data-batch-item-retry" in n.props,
+  );
+  assert.equal(singleRetryBtns.length, 1);
+  singleRetryBtns[0].props.onClick();
+  assert.deepEqual(retriedItemIds, ["batch-2"]);
+  itemsRef.value[1].status = "success";
+  assert.deepEqual(
+    collectVNodes(renderTree(), (n) => n.type === "img").map((n) => n.props.src),
+    ["https://cdn.example.com/cover2.jpg", "https://cdn.example.com/cover3.jpg"],
+  );
+});

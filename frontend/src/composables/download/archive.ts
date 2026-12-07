@@ -1048,7 +1048,12 @@ export function createPublicDownloadActions(deps: {
   async function handleWebZipBlockedBatch(
     snapshots: ItemSnapshot[],
     decision: WebZipCapabilityDecision,
-  ): Promise<void> {
+    handoffOptions?: {
+      extensionOnlyHandoff?: boolean;
+      preferExtensionDirect?: boolean;
+      resolvedExtensionConnected?: boolean;
+    },
+  ): Promise<boolean> {
     if (!decision.canOfferExtensionFallback) {
       const msg = formatWebZipBlockedMessage(
         decision.reason,
@@ -1056,12 +1061,44 @@ export function createPublicDownloadActions(deps: {
         "toast",
       );
       if (msg) showToast(msg, "warning", 5000);
-      return;
+      return false;
     }
-    const extConnected = isExtensionConnected
-      ? await isExtensionConnected()
-      : false;
+    const extConnected =
+      typeof handoffOptions?.resolvedExtensionConnected === "boolean"
+        ? handoffOptions.resolvedExtensionConnected
+        : isExtensionConnected
+          ? await isExtensionConnected()
+          : Boolean(handoffOptions?.preferExtensionDirect);
     if (extConnected) {
+      if (handoffOptions?.extensionOnlyHandoff) {
+        let accepted = false;
+        for (const snapshot of snapshots) {
+          if (snapshot.item.type === "live_photo") continue;
+          const ok = await enqueueItem(snapshot, undefined, false, {
+            preferExtensionDirect: true,
+            extensionOnly: true,
+          });
+          if (ok) accepted = true;
+        }
+        if (accepted) {
+          showToast(
+            formatWebZipBlockedMessage(
+              decision.reason,
+              getLocale(),
+              "ext_handoff",
+            ),
+            "info",
+            4000,
+          );
+          return true;
+        }
+        showToast(
+          formatWebZipBlockedMessage(decision.reason, getLocale(), "toast"),
+          "warning",
+          5000,
+        );
+        return false;
+      }
       showToast(
         formatWebZipBlockedMessage(decision.reason, getLocale(), "ext_handoff"),
         "info",
@@ -1070,7 +1107,7 @@ export function createPublicDownloadActions(deps: {
       for (const snapshot of snapshots) {
         await enqueueItem(snapshot);
       }
-      return;
+      return true;
     }
     showToast(
       formatWebZipBlockedMessage(decision.reason, getLocale(), "toast"),
@@ -1078,34 +1115,45 @@ export function createPublicDownloadActions(deps: {
       5000,
     );
     onRequireExtension?.();
+    return false;
   }
 
   async function runZipOrGuard(
     snapshots: ItemSnapshot[],
     zipName: string,
     externalWorkItems?: MediaItem[],
-  ): Promise<void> {
+    handoffOptions?: {
+      extensionOnlyHandoff?: boolean;
+      preferExtensionDirect?: boolean;
+    },
+  ): Promise<boolean> {
     const key = zipBatchKey(snapshots);
     if (activeZipPreflights.has(key)) {
-      return;
+      return false;
     }
     activeZipPreflights.add(key);
     try {
       const decision = zipBatchDecision(snapshots, externalWorkItems);
       if (!decision.eligible) {
+        let resolvedExtensionConnected: boolean | undefined;
         if (decision.reason === "size_limit_exceeded") {
-          const extConnected = isExtensionConnected
+          resolvedExtensionConnected = isExtensionConnected
             ? await isExtensionConnected()
-            : false;
-          if (!extConnected) {
+            : Boolean(handoffOptions?.preferExtensionDirect);
+          if (!resolvedExtensionConnected) {
             await archiveItems(snapshots, zipName, undefined, externalWorkItems);
-            return;
+            return true;
           }
         }
-        await handleWebZipBlockedBatch(snapshots, decision);
-        return;
+        return await handleWebZipBlockedBatch(snapshots, decision, {
+          ...handoffOptions,
+          ...(resolvedExtensionConnected !== undefined
+            ? { resolvedExtensionConnected }
+            : {}),
+        });
       }
       await archiveItems(snapshots, zipName, undefined, externalWorkItems);
+      return true;
     } finally {
       activeZipPreflights.delete(key);
     }
@@ -1304,7 +1352,30 @@ export function createPublicDownloadActions(deps: {
         (it) => it.type === "image" || it.type === "live_photo",
       );
 
-    if (isAlbumWork && !options?.preferExtensionDirect) {
+    const enqueueOpts =
+      options?.preferExtensionDirect || options?.extensionOnly
+        ? {
+            preferExtensionDirect: true,
+            ...(options?.extensionOnly ? { extensionOnly: true } : {}),
+          }
+        : undefined;
+
+    if (isAlbumWork && options?.extensionOnly) {
+      let accepted = false;
+      for (const it of media.items) {
+        if (it.type === "live_photo") continue;
+        const ok = await enqueueItem(
+          snapshotFromMedia(media, it, null, ver),
+          undefined,
+          false,
+          { preferExtensionDirect: true, extensionOnly: true },
+        );
+        if (ok) accepted = true;
+      }
+      return accepted;
+    }
+
+    if (isAlbumWork) {
       const snapshots = media.items.map((it) =>
         snapshotFromMedia(
           media,
@@ -1318,34 +1389,15 @@ export function createPublicDownloadActions(deps: {
           ver,
         ),
       );
-      await runZipOrGuard(
+      return runZipOrGuard(
         snapshots,
         archiveFilenameFor(media, snapshots),
         media.items,
+        {
+          extensionOnlyHandoff: true,
+          preferExtensionDirect: Boolean(options?.preferExtensionDirect),
+        },
       );
-      return true;
-    }
-
-    const enqueueOpts = options?.preferExtensionDirect
-      ? {
-          preferExtensionDirect: true,
-          ...(options.extensionOnly ? { extensionOnly: true } : {}),
-        }
-      : undefined;
-
-    if (isAlbumWork && options?.preferExtensionDirect) {
-      let accepted = false;
-      for (const it of media.items) {
-        if (options.extensionOnly && it.type === "live_photo") continue;
-        const ok = await enqueueItem(
-          snapshotFromMedia(media, it, null, ver),
-          undefined,
-          false,
-          enqueueOpts,
-        );
-        if (ok) accepted = true;
-      }
-      return accepted;
     }
 
     if (options?.extensionOnly && primaryItem.type === "live_photo") {
