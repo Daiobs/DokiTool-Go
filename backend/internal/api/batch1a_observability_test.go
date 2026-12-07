@@ -751,3 +751,192 @@ func TestBatch1A_StatsPersistenceRoundTripClampingAndLegacyV1Compat(t *testing.T
 		t.Fatalf("UPSTREAM_UNAVAILABLE attribution subsets exceeded cap: sum=%d cap=%d (%+v)", unavailSum, cDy.ByCode["UPSTREAM_UNAVAILABLE"], cDy)
 	}
 }
+
+func TestBatch1A_Round2_MultiStageSidebandIsolationAndCodeGatedBreaker(t *testing.T) {
+	// 1. Code-gated circuit breaker & failure attribution invariants:
+	//    ContentBoundary / SecurityRejected must NEVER neutralize unrelated error codes
+	//    like UPSTREAM_TIMEOUT, UPSTREAM_INVALID_RESPONSE, or INTERNAL_ERROR.
+	if !isCircuitBreakerOutcomeFailureWithReason("UPSTREAM_TIMEOUT", true, unified.FailureReasonContentBoundary) {
+		t.Fatalf("UPSTREAM_TIMEOUT must still count as breaker failure even if stale ContentBoundary reason is present")
+	}
+	if !isCircuitBreakerOutcomeFailureWithReason("UPSTREAM_INVALID_RESPONSE", false, unified.FailureReasonContentBoundary) {
+		t.Fatalf("UPSTREAM_INVALID_RESPONSE must still count as breaker failure even if stale ContentBoundary reason is present")
+	}
+	if !isCircuitBreakerOutcomeFailureWithReason("INTERNAL_ERROR", false, unified.FailureReasonContentBoundary) {
+		t.Fatalf("INTERNAL_ERROR must still count as breaker failure even if stale ContentBoundary reason is present")
+	}
+	if !isCircuitBreakerOutcomeFailureWithReason("UPSTREAM_UNAVAILABLE", true, unified.FailureReasonSecurityRejected) {
+		t.Fatalf("SecurityRejected must only neutralize UPSTREAM_BLOCKED, not UPSTREAM_UNAVAILABLE")
+	}
+	if isCircuitBreakerOutcomeFailureWithReason("UPSTREAM_BLOCKED", false, unified.FailureReasonContentBoundary) {
+		t.Fatalf("UPSTREAM_BLOCKED + ContentBoundary must remain neutral")
+	}
+	if isCircuitBreakerOutcomeFailureWithReason("UPSTREAM_UNAVAILABLE", true, unified.FailureReasonContentBoundary) {
+		t.Fatalf("legacy UPSTREAM_UNAVAILABLE + ContentBoundary (e.g. Bilibili -101/-403) must remain neutral")
+	}
+
+	var timeoutMeta parseRequestMeta
+	applyFailureReasonToMeta(&timeoutMeta, "UPSTREAM_TIMEOUT", unified.FailureReasonContentBoundary)
+	if timeoutMeta.failureAttr != failureAttrAuto {
+		t.Fatalf("applyFailureReasonToMeta must not tag UPSTREAM_TIMEOUT as content_boundary, got %v", timeoutMeta.failureAttr)
+	}
+	var secUnavailMeta parseRequestMeta
+	applyFailureReasonToMeta(&secUnavailMeta, "UPSTREAM_UNAVAILABLE", unified.FailureReasonSecurityRejected)
+	if secUnavailMeta.failureAttr != failureAttrAuto {
+		t.Fatalf("applyFailureReasonToMeta must not tag UPSTREAM_UNAVAILABLE as security_rejected, got %v", secUnavailMeta.failureAttr)
+	}
+
+	// 2. End-to-end multi-stage adapter isolation: Stage 1 writes ContentBoundary into a child
+	//    WithFailureReasonTracker, then falls back to Stage 2 returning retryable UPSTREAM_UNAVAILABLE.
+	//    Parent tracker must remain FailureReasonNone so circuit breaker trips and upstream_failure increments.
+	now := time.Date(2026, 12, 7, 6, 10, 0, 0, time.UTC)
+	cat, err := catalog.Load()
+	if err != nil {
+		t.Fatalf("catalog.Load: %v", err)
+	}
+	igRow, ok := catalog.ExtraPlatform("instagram")
+	if !ok {
+		t.Fatalf("ExtraPlatform(instagram) missing")
+	}
+	if err := cat.Register(igRow); err != nil {
+		t.Fatalf("Register instagram: %v", err)
+	}
+	h, err := New(cat, map[string]Adapter{
+		"instagram": AdapterFunc(func(ctx context.Context, _ string, _ int64) (unified.Object, error) {
+			stage1Ctx, _ := unified.WithFailureReasonTracker(ctx)
+			unified.MarkContentBoundaryFailure(stage1Ctx)
+			// Stage 2 fallback fails with genuine UPSTREAM_UNAVAILABLE
+			return unified.ContractError("UPSTREAM_UNAVAILABLE", "当前平台解析服务暂不可用，请稍后重试", true), nil
+		}),
+	}, func() time.Time { return now }, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	h.Stats().clock = func() time.Time { return now }
+	cfg := DefaultRuntimeConfig()
+	cfg.CircuitBreaker.ConsecutiveFailures = 2
+	ApplyRuntimeConfig(nil, h, cfg, false, false)
+
+	for i := 0; i < 2; i++ {
+		u := "https://www.instagram.com/reel/StageIso" + string(rune('1'+i)) + "/"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/parse?schema_version=1.0&url="+url.QueryEscape(u), nil))
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("req %d status=%d, want 502", i, rec.Code)
+		}
+	}
+	if !h.cb.IsOpen("instagram", now) {
+		t.Fatalf("expected Stage 2 UPSTREAM_UNAVAILABLE to trip instagram circuit breaker without Stage 1 sideband pollution")
+	}
+	snap := h.Stats().Snapshot()
+	if snap.Requests.FailureAttribution.UpstreamFailure != 2 || snap.Requests.FailureAttribution.ContentBoundary != 0 {
+		t.Fatalf("unexpected attribution after isolated multi-stage fallback: %+v", snap.Requests.FailureAttribution)
+	}
+	igDay := snap.Daily[len(snap.Daily)-1].ByPlatform["instagram"]
+	if igDay.ContentBoundaryUnavailable != 0 {
+		t.Fatalf("expected content_boundary_unavailable=0, got %+v", igDay)
+	}
+}
+
+func TestBatch1A_Round2_ContentUnavailable10sNegativeCacheDailyBucketAndPersistence(t *testing.T) {
+	now := time.Date(2026, 12, 7, 6, 20, 0, 0, time.UTC)
+	cat, err := catalog.Load()
+	if err != nil {
+		t.Fatalf("catalog.Load: %v", err)
+	}
+	var upstreamCalls atomic.Int32
+	h, err := New(cat, map[string]Adapter{
+		"douyin": AdapterFunc(func(_ context.Context, _ string, _ int64) (unified.Object, error) {
+			upstreamCalls.Add(1)
+			return unified.ContractError("CONTENT_UNAVAILABLE", "作品已删除或不可访问", false), nil
+		}),
+	}, func() time.Time { return now }, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	h.Stats().clock = func() time.Time { return now }
+
+	target := "https://www.douyin.com/video/7400000000000000999"
+	for i := 0; i < 5; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/parse?schema_version=1.0&url="+url.QueryEscape(target), nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("call %d status=%d, want 404", i, rec.Code)
+		}
+		if i > 0 && rec.Header().Get("X-DokiTool-Cache") != "hit" {
+			t.Fatalf("call %d expected 10s negative cache hit, got %q", i, rec.Header().Get("X-DokiTool-Cache"))
+		}
+	}
+	if upstreamCalls.Load() != 1 {
+		t.Fatalf("expected 1 cold upstream call + 4 negative-cache hits, got %d upstream calls", upstreamCalls.Load())
+	}
+
+	snap := h.Stats().Snapshot()
+	if snap.Cache.Total.Hits != 0 || snap.Cache.Total.NegativeHits != 4 {
+		t.Fatalf("unexpected cache counts: %+v", snap.Cache.Total)
+	}
+	if snap.Requests.FailureAttribution.ContentBoundary != 1 || snap.Requests.FailureAttribution.NegativeCacheHit != 4 {
+		t.Fatalf("expected 1 cold content_boundary + 4 negative_cache_hit, got %+v", snap.Requests.FailureAttribution)
+	}
+	dyDay := snap.Daily[len(snap.Daily)-1].ByPlatform["douyin"]
+	if dyDay.ByCode["CONTENT_UNAVAILABLE"] != 5 || dyDay.NegativeCacheUnavailable != 4 {
+		t.Fatalf("expected by_code.CONTENT_UNAVAILABLE=5 and negative_cache_unavailable=4, got %+v", dyDay)
+	}
+
+	// Verify persistence round-trip & strict subset clamping <= by_code.CONTENT_UNAVAILABLE
+	snapPath := filepath.Join(t.TempDir(), "neg-unavail-v1.json")
+	if err := h.Stats().SaveSnapshot(snapPath); err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+	reloaded := NewStats(func() time.Time { return now })
+	if err := reloaded.LoadSnapshot(snapPath, nil); err != nil {
+		t.Fatalf("LoadSnapshot: %v", err)
+	}
+	reDy := reloaded.Snapshot().Daily[len(reloaded.Snapshot().Daily)-1].ByPlatform["douyin"]
+	if reDy.NegativeCacheUnavailable != 4 || reDy.ByCode["CONTENT_UNAVAILABLE"] != 5 {
+		t.Fatalf("reloaded negative_cache_unavailable mismatch: %+v", reDy)
+	}
+
+	tamperedDoc := map[string]any{
+		"schema_version": 1,
+		"timezone":       "Asia/Shanghai",
+		"saved_at":       now.Format(time.RFC3339),
+		"daily": []map[string]any{{
+			"date":          snap.Daily[len(snap.Daily)-1].Date,
+			"total":         2,
+			"ok":            0,
+			"failed":        2,
+			"cache_hits":    0,
+			"shanghai_hits": 0,
+			"latency_bins":  [11]uint64{2},
+			"max_ms":        5,
+			"by_platform": map[string]any{
+				"douyin": map[string]any{
+					"total":                      2,
+					"ok":                         0,
+					"failed":                     2,
+					"by_code":                    map[string]uint64{"CONTENT_UNAVAILABLE": 2},
+					"negative_cache_unavailable": 99,
+					"latency_bins":               [11]uint64{2},
+					"max_ms":                     5,
+				},
+			},
+		}},
+		"hourly":            []any{},
+		"dynamic_platforms": []string{},
+	}
+	rawTampered, _ := json.Marshal(tamperedDoc)
+	tamperedPath := filepath.Join(t.TempDir(), "tampered-neg-unavail.json")
+	if err := os.WriteFile(tamperedPath, rawTampered, 0o600); err != nil {
+		t.Fatalf("write tampered: %v", err)
+	}
+	clamped := NewStats(func() time.Time { return now })
+	if err := clamped.LoadSnapshot(tamperedPath, nil); err != nil {
+		t.Fatalf("LoadSnapshot tampered: %v", err)
+	}
+	cDy := clamped.Snapshot().Daily[len(clamped.Snapshot().Daily)-1].ByPlatform["douyin"]
+	if cDy.NegativeCacheUnavailable != 2 {
+		t.Fatalf("expected negative_cache_unavailable clamped to 2, got %+v", cDy)
+	}
+}

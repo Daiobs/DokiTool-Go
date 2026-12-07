@@ -44,6 +44,7 @@ type persistedDailyPlatform struct {
 	ContentBoundaryBlocked     uint64            `json:"content_boundary_blocked,omitempty"`
 	SecurityRejectedBlocked    uint64            `json:"security_rejected_blocked,omitempty"`
 	NegativeCacheBlocked       uint64            `json:"negative_cache_blocked,omitempty"`
+	NegativeCacheUnavailable   uint64            `json:"negative_cache_unavailable,omitempty"`
 	PlatformDisabled           uint64            `json:"platform_disabled,omitempty"`
 	ContentBoundaryUnavailable uint64            `json:"content_boundary_unavailable,omitempty"`
 	SyntheticTotal             uint64            `json:"synthetic_total,omitempty"`
@@ -323,6 +324,14 @@ func (s *Stats) LoadSnapshot(path string, logf func(string, ...any)) error {
 				rec.negativeCacheBlocked+negBlockedAdd,
 				rec.byCode[outcomeUpstreamBlockedIdx],
 			)
+			negUnavailAdd := pStats.NegativeCacheUnavailable
+			if negUnavailAdd > codeCounts[outcomeContentUnavailableIdx] {
+				negUnavailAdd = codeCounts[outcomeContentUnavailableIdx]
+			}
+			rec.negativeCacheUnavailable += negUnavailAdd
+			if rec.negativeCacheUnavailable > rec.byCode[outcomeContentUnavailableIdx] {
+				rec.negativeCacheUnavailable = rec.byCode[outcomeContentUnavailableIdx]
+			}
 			platDisAdd, cbUnavailAdd := clampAttributionPair(
 				pStats.PlatformDisabled,
 				pStats.ContentBoundaryUnavailable,
@@ -498,6 +507,10 @@ func (s *Stats) SaveSnapshot(path string) error {
 				rec.negativeCacheBlocked,
 				rec.byCode[outcomeUpstreamBlockedIdx],
 			)
+			negUnavail := rec.negativeCacheUnavailable
+			if negUnavail > rec.byCode[outcomeContentUnavailableIdx] {
+				negUnavail = rec.byCode[outcomeContentUnavailableIdx]
+			}
 			platDisabled, cbUnavailable := clampAttributionPair(
 				rec.platformDisabled,
 				rec.contentBoundaryUnavailable,
@@ -516,6 +529,7 @@ func (s *Stats) SaveSnapshot(path string) error {
 				ContentBoundaryBlocked:     cbBlocked,
 				SecurityRejectedBlocked:    secBlocked,
 				NegativeCacheBlocked:       negBlocked,
+				NegativeCacheUnavailable:   negUnavail,
 				PlatformDisabled:           platDisabled,
 				ContentBoundaryUnavailable: cbUnavailable,
 				SyntheticTotal:             synTotal,

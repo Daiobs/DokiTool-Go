@@ -79,6 +79,7 @@ const (
 	numPlatforms       = 17
 
 	outcomeOKIdx                  = 0
+	outcomeContentUnavailableIdx  = 4
 	outcomeUpstreamUnavailableIdx = 6
 	outcomeUpstreamBlockedIdx     = 8
 	outcomeRateLimitedIdx         = 9

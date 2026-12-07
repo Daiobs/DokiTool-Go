@@ -479,6 +479,7 @@ export function aggregatePlatformHealth(
       contentBoundaryBlocked: number;
       securityRejectedBlocked: number;
       negativeCacheBlocked: number;
+      negativeCacheUnavailable: number;
       platformDisabled: number;
       contentBoundaryUnavailable: number;
       syntheticTotal: number;
@@ -511,6 +512,7 @@ export function aggregatePlatformHealth(
         contentBoundaryBlocked: 0,
         securityRejectedBlocked: 0,
         negativeCacheBlocked: 0,
+        negativeCacheUnavailable: 0,
         platformDisabled: 0,
         contentBoundaryUnavailable: 0,
         syntheticTotal: 0,
@@ -602,6 +604,9 @@ export function aggregatePlatformHealth(
         if (typeof pStats.negative_cache_blocked === "number" && Number.isFinite(pStats.negative_cache_blocked)) {
           entry.negativeCacheBlocked += Math.max(0, Math.floor(pStats.negative_cache_blocked));
         }
+        if (typeof pStats.negative_cache_unavailable === "number" && Number.isFinite(pStats.negative_cache_unavailable)) {
+          entry.negativeCacheUnavailable += Math.max(0, Math.floor(pStats.negative_cache_unavailable));
+        }
         if (typeof pStats.platform_disabled === "number" && Number.isFinite(pStats.platform_disabled)) {
           entry.platformDisabled += Math.max(0, Math.floor(pStats.platform_disabled));
         }
@@ -676,7 +681,7 @@ export function aggregatePlatformHealth(
           total: orgTotal,
           ok: 0,
           failed: 0,
-          cacheHits: entry.hasCacheHits ? entry.cacheHits : null,
+          cacheHits: entry.syntheticTotal > 0 ? null : (entry.hasCacheHits ? entry.cacheHits : null),
           successRate: null,
           syntheticTotal: entry.syntheticTotal,
           syntheticOk: null,
@@ -717,6 +722,7 @@ export function aggregatePlatformHealth(
       const syn429 = entry.syntheticByCode.get("RATE_LIMITED") ?? 0;
       const synBlocked = entry.syntheticByCode.get("UPSTREAM_BLOCKED") ?? 0;
       const synUnavailable = entry.syntheticByCode.get("UPSTREAM_UNAVAILABLE") ?? 0;
+      const synContentUnavailable = entry.syntheticByCode.get("CONTENT_UNAVAILABLE") ?? 0;
       // Conservatively attribute synthetic counts to excluded sub-buckets first so
       // organic heuristic effective SLA can never over-exclude a real user failure
       // when both probes and organic users share the same error code.
@@ -730,6 +736,7 @@ export function aggregatePlatformHealth(
       const orgContentBoundaryBlocked = deductSynBlocked(entry.contentBoundaryBlocked);
       const orgSecurityRejectedBlocked = deductSynBlocked(entry.securityRejectedBlocked);
       const orgNegativeCacheBlocked = deductSynBlocked(entry.negativeCacheBlocked);
+      const orgNegativeCacheUnavailable = Math.max(0, entry.negativeCacheUnavailable - synContentUnavailable);
 
       let remSynUnavail = synUnavailable;
       const deductSynUnavail = (n: number): number => {
@@ -755,6 +762,7 @@ export function aggregatePlatformHealth(
           contentBoundaryBlocked: orgContentBoundaryBlocked,
           securityRejectedBlocked: orgSecurityRejectedBlocked,
           negativeCacheBlocked: orgNegativeCacheBlocked,
+          negativeCacheUnavailable: orgNegativeCacheUnavailable,
           platformDisabled: orgPlatformDisabled,
           contentBoundaryUnavailable: orgContentBoundaryUnavailable,
           syntheticTotal: 0,
@@ -767,7 +775,9 @@ export function aggregatePlatformHealth(
         total: orgTotal,
         ok: orgOk,
         failed: orgFailed,
-        cacheHits: entry.hasCacheHits ? entry.cacheHits : null,
+        // Suppress mixed probe+organic cacheHits in organic view so a platform with
+        // e.g. 1 organic request and 18 patrol cache hits never renders contradictory numbers.
+        cacheHits: entry.syntheticTotal > 0 ? null : (entry.hasCacheHits ? entry.cacheHits : null),
         successRate: safeRatePct(orgOk, orgTotal),
         syntheticTotal: entry.syntheticTotal,
         syntheticOk: entry.syntheticOk,
@@ -816,6 +826,7 @@ export function aggregatePlatformHealth(
         contentBoundaryBlocked: entry.contentBoundaryBlocked,
         securityRejectedBlocked: entry.securityRejectedBlocked,
         negativeCacheBlocked: entry.negativeCacheBlocked,
+        negativeCacheUnavailable: entry.negativeCacheUnavailable,
         platformDisabled: entry.platformDisabled,
         contentBoundaryUnavailable: entry.contentBoundaryUnavailable,
         syntheticTotal: entry.syntheticTotal,

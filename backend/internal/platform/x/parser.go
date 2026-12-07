@@ -352,6 +352,8 @@ func (p *Parser) expandTCoURL(ctx context.Context, code string) (string, string,
 	case http.StatusTooManyRequests:
 		return "", "", "", 0, "", unified.ContractError("RATE_LIMITED", "上游访问频率受限，请稍后重试", true), nil
 	case http.StatusUnauthorized, http.StatusForbidden:
+		// t.co redirects blindly without per-tweet auth; raw HTTP 401/403 reflects edge/egress
+		// rejection against our server rather than a single-tweet boundary, so keep FailureReasonNone.
 		return "", "", "", 0, "", unified.ContractError("UPSTREAM_BLOCKED", "该短链受访问限制，无法解析", false), nil
 	case http.StatusGatewayTimeout:
 		return "", "", "", 0, "", unified.ContractError("UPSTREAM_TIMEOUT", "上游短链展开超时，请稍后重试", true), nil

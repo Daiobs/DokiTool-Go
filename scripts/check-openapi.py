@@ -167,6 +167,7 @@ EXPECTED_DAILY_PLATFORM_OPTIONAL = (
     "content_boundary_blocked",
     "security_rejected_blocked",
     "negative_cache_blocked",
+    "negative_cache_unavailable",
     "platform_disabled",
     "content_boundary_unavailable",
     "synthetic_total",

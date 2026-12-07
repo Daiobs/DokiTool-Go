@@ -71,22 +71,31 @@ func isCircuitBreakerOutcomeFailure(code string, retryable bool) bool {
 }
 
 // isCircuitBreakerOutcomeFailureWithReason refines outcome classification with
-// parser-supplied internal failure reasons:
-//   - FailureReasonContentBoundary / FailureReasonSecurityRejected stay strictly
-//     neutral even if a legacy frozen wire contract uses UPSTREAM_UNAVAILABLE
-//     (e.g. Bilibili -101/-403 single-video permission limits).
+// parser-supplied internal failure reasons, gated strictly by valid wire error
+// codes so a stale or unrelated sideband can never neutralize timeouts or 5xx:
+//   - FailureReasonContentBoundary neutralizes UPSTREAM_BLOCKED and legacy-wire
+//     UPSTREAM_UNAVAILABLE (e.g. Bilibili -101/-403 single-video permission limits).
+//   - FailureReasonSecurityRejected neutralizes UPSTREAM_BLOCKED (anti-SSRF).
 //   - FailureReasonPlatformWAF trips the circuit breaker and enables stale-if-error
-//     fallback even when the wire error is non-retryable (e.g. Cloudflare / captcha /
-//     bot detection or HTTP 412 WAF).
+//     fallback on UPSTREAM_BLOCKED / UPSTREAM_UNAVAILABLE / RATE_LIMITED even when
+//     the wire error is non-retryable (e.g. Cloudflare / captcha / HTTP 412 WAF).
 func isCircuitBreakerOutcomeFailureWithReason(code string, retryable bool, reason unified.FailureReason) bool {
 	if code == "" || code == "OK" {
 		return false
 	}
 	switch reason {
-	case unified.FailureReasonContentBoundary, unified.FailureReasonSecurityRejected:
-		return false
+	case unified.FailureReasonContentBoundary:
+		if code == "UPSTREAM_BLOCKED" || code == "UPSTREAM_UNAVAILABLE" {
+			return false
+		}
+	case unified.FailureReasonSecurityRejected:
+		if code == "UPSTREAM_BLOCKED" {
+			return false
+		}
 	case unified.FailureReasonPlatformWAF:
-		return true
+		if code == "UPSTREAM_BLOCKED" || code == "UPSTREAM_UNAVAILABLE" || code == "RATE_LIMITED" {
+			return true
+		}
 	}
 	return isCircuitBreakerOutcomeFailure(code, retryable)
 }

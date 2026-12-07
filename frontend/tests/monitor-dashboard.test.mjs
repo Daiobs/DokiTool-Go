@@ -4319,4 +4319,270 @@ test("Batch 1A: Decision 1A SLA attribution, 10-way failure panel, anti-whitewas
     healthyCheck.alerts.some((a) => a.code === "PLATFORM_CONTENT_BOUNDARY_SPIKE_DOUYIN"),
     false,
   );
+
+  // 5. Round 2 (P1-3): Bidirectional Layer 2 anti-whitewash accuracy + 10s CONTENT_UNAVAILABLE negative cache isolation
+  // 5a. False-positive prevention: 1 cold CONTENT_UNAVAILABLE + 4 rapid 10s negative-cache retries
+  //     => originSampleTotal = 1 < 5 => MUST NOT trigger PLATFORM_CONTENT_BOUNDARY_SPIKE_DOUYIN,
+  //     and SLA keeps excludedCount = 5 (zero double-subtraction) with contentUnavailable = 1, negativeCacheBlocked = 4.
+  const rapidRetrySnap = {
+    ...whitewashSnap,
+    daily: [
+      {
+        ...whitewashSnap.daily[0],
+        total: 5,
+        ok: 0,
+        failed: 5,
+        by_platform: {
+          douyin: {
+            total: 5,
+            ok: 0,
+            failed: 5,
+            by_code: { CONTENT_UNAVAILABLE: 5 },
+            negative_cache_unavailable: 4,
+            p50_ms: 8,
+            p95_ms: 120,
+            max_ms: 150,
+          },
+        },
+      },
+    ],
+  };
+  const rapidRetryHealth = monitorViewModel.evaluateMonitorHealthAndAlerts(rapidRetrySnap);
+  assert.equal(
+    rapidRetryHealth.alerts.some((a) => a.code === "PLATFORM_CONTENT_BOUNDARY_SPIKE_DOUYIN"),
+    false,
+    "1 cold CONTENT_UNAVAILABLE + 4 negative-cache retries must NOT false-alert",
+  );
+  const rapidRetrySla = statsTypes.computeTodayVsYesterday(rapidRetrySnap);
+  assert.equal(rapidRetrySla.excludedCount, 5);
+  assert.equal(rapidRetrySla.effectiveTotal, 0);
+  assert.equal(rapidRetrySla.exclusionBreakdown.contentUnavailable, 1);
+  assert.equal(rapidRetrySla.exclusionBreakdown.negativeCacheBlocked, 4);
+
+  // 5b. False-negative (dilution) prevention: 5 cold content_boundary_blocked + 3 5s negative-cache replays
+  //     + 2 INVALID_INPUT + 1 admission_rate_limited (total=11, raw ratio 5/11 = 45%)
+  //     => originSampleTotal = 5, coldBoundaryCount = 5 (100%) => MUST trigger soft alert!
+  const dilutedBreakSnap = {
+    ...whitewashSnap,
+    daily: [
+      {
+        ...whitewashSnap.daily[0],
+        total: 11,
+        ok: 0,
+        failed: 11,
+        by_platform: {
+          douyin: {
+            total: 11,
+            ok: 0,
+            failed: 11,
+            by_code: {
+              UPSTREAM_BLOCKED: 8,
+              INVALID_INPUT: 2,
+              RATE_LIMITED: 1,
+            },
+            content_boundary_blocked: 5,
+            negative_cache_blocked: 3,
+            admission_rate_limited: 1,
+            p50_ms: 35,
+            p95_ms: 90,
+            max_ms: 120,
+          },
+        },
+      },
+    ],
+  };
+  const dilutedBreakHealth = monitorViewModel.evaluateMonitorHealthAndAlerts(dilutedBreakSnap);
+  const dilutedAlert = dilutedBreakHealth.alerts.find(
+    (a) => a.code === "PLATFORM_CONTENT_BOUNDARY_SPIKE_DOUYIN",
+  );
+  assert.ok(
+    dilutedAlert,
+    "genuine content-boundary regression must not be diluted below 80% by negative-cache/4xx/admission-429 noise",
+  );
+  assert.match(dilutedAlert.detail, /5\/5 \(100%\)/);
+
+  // 6. Round 2 (P2-2): Organic row hides mixed probe+organic cacheHits while keeping exact organic-only cacheHits
+  assert.equal(
+    orgDouyin.cacheHits,
+    null,
+    "mixed probe+organic platform must hide ambiguous cacheHits in organic view",
+  );
+  const orgWeibo = organicRows.find((r) => r.platform === "weibo");
+  assert.ok(orgWeibo);
+  assert.equal(
+    orgWeibo.cacheHits,
+    0,
+    "organic-only platform (synthetic_total=0) must preserve exact cacheHits (not null)",
+  );
+});
+
+test("MonitorApp.vue (Round 2 P1-1 & P2-2): mounted organic view keeps single notice inside Section 4, suppresses mixed cacheHits, and labels full-traffic latency headers", async () => {
+  const base = createRichStatsSnapshot();
+  const sampleStats = {
+    ...base,
+    daily: [
+      {
+        ...base.daily[base.daily.length - 1],
+        date: "2026-12-07",
+        total: 27,
+        ok: 27,
+        failed: 0,
+        cache_hits: 20,
+        synthetic_probe_total: 21,
+        synthetic_probe_ok: 21,
+        synthetic_probe_failed: 0,
+        by_platform: {
+          douyin: {
+            total: 19,
+            ok: 19,
+            failed: 0,
+            cache_hits: 18,
+            by_code: { OK: 19 },
+            synthetic_total: 18,
+            synthetic_ok: 18,
+            synthetic_failed: 0,
+            synthetic_by_code: { OK: 18 },
+            p50_ms: 25,
+            p95_ms: 120,
+            max_ms: 200,
+            cold_ok: 1,
+            cold_p50_ms: 180,
+            cold_p95_ms: 180,
+            cold_max_ms: 180,
+          },
+          weibo: {
+            total: 5,
+            ok: 5,
+            failed: 0,
+            cache_hits: 2,
+            by_code: { OK: 5 },
+            p50_ms: 40,
+            p95_ms: 95,
+            max_ms: 110,
+            cold_ok: 3,
+            cold_p50_ms: 70,
+            cold_p95_ms: 95,
+            cold_max_ms: 110,
+          },
+          vimeo: {
+            total: 3,
+            ok: 3,
+            failed: 0,
+            cache_hits: 0,
+            by_code: { OK: 3 },
+            synthetic_total: 3,
+            synthetic_ok: 3,
+            synthetic_failed: 0,
+            synthetic_by_code: { OK: 3 },
+            p50_ms: 60,
+            p95_ms: 140,
+            max_ms: 150,
+            cold_ok: 3,
+            cold_p50_ms: 60,
+            cold_p95_ms: 140,
+            cold_max_ms: 150,
+          },
+        },
+      },
+    ],
+  };
+
+  const prevFetch = globalThis.fetch;
+  globalThis.sessionStorage.clear();
+  globalThis.localStorage.clear();
+  globalThis.sessionStorage.setItem(monitorStorage.OWNER_TOKEN_SESSION_KEY, VALID_OWNER_TOKEN);
+  globalThis.fetch = async (url, init) => {
+    const auth = init?.headers?.Authorization || "";
+    if (String(url).includes("/api/stats") && auth === `Bearer ${VALID_OWNER_TOKEN}`) {
+      return new Response(
+        JSON.stringify({ schema_version: "1.0", code: "OK", data: sampleStats }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ code: "NOT_FOUND" }), { status: 404 });
+  };
+
+  const countTestIdInSubtree = (rootNode, testId) => {
+    let count = 0;
+    const walk = (n) => {
+      if (!n || typeof n !== "object") return;
+      if (n.props && n.props["data-testid"] === testId) count += 1;
+      if (Array.isArray(n.children)) {
+        for (const child of n.children) walk(child);
+      }
+    };
+    walk(rootNode);
+    return count;
+  };
+
+  const mounted = mountSfcTree(MonitorApp);
+  try {
+    await new Promise((r) => setTimeout(r, 20));
+    await mounted.flush();
+
+    // Default "all" traffic view: 0 organic notices, full-traffic rows include vimeo and douyin cache 18
+    assert.equal(mounted.findByTestId("health-organic-notice").length, 0);
+    const secHealthAll = mounted.findByTestId("section-platform-health")[0];
+    assert.ok(secHealthAll);
+    assert.match(mounted.textOf(secHealthAll), /缓存 18/);
+    assert.equal(mounted.textOf(secHealthAll).includes("P95 延迟 (全量)"), false);
+
+    // Switch to "today" range + "organic" traffic view
+    const todayBtn = mounted.findByTestId("health-range-today")[0];
+    assert.ok(todayBtn);
+    await mounted.fire(todayBtn, "onClick");
+    const organicBtn = mounted.findByTestId("health-traffic-organic")[0];
+    assert.ok(organicBtn);
+    await mounted.fire(organicBtn, "onClick");
+
+    // P1-1 invariant: EXACTLY ONE health-organic-notice globally, strictly inside Section 4 and 0 inside Section 5
+    const allNotices = mounted.findByTestId("health-organic-notice");
+    assert.equal(allNotices.length, 1, "page must render exactly one health-organic-notice");
+    const secHealth = mounted.findByTestId("section-platform-health")[0];
+    const secApiKeys = mounted.findByTestId("section-api-keys")[0];
+    assert.ok(secHealth && secApiKeys);
+    assert.equal(
+      countTestIdInSubtree(secHealth, "health-organic-notice"),
+      1,
+      "health-organic-notice must live inside section-platform-health",
+    );
+    assert.equal(
+      countTestIdInSubtree(secApiKeys, "health-organic-notice"),
+      0,
+      "section-api-keys must NOT render health-organic-notice",
+    );
+
+    // P2-2 invariant: latency headers explicitly disclose (全量); douyin (mixed) suppresses "缓存 18";
+    // weibo (organic-only) preserves "缓存 2"; probe-only vimeo row is hidden.
+    const healthText = mounted.textOf(secHealth);
+    assert.equal(healthText.includes("P95 延迟 (全量)"), true);
+    assert.equal(healthText.includes("冷解析 P95 (全量)"), true);
+    const rows = mounted.findByTestId("platform-health-row");
+    const rowByPlat = new Map(rows.map((r) => [r.props["data-platform"], r]));
+    assert.equal(rowByPlat.has("vimeo"), false, "probe-only vimeo must be hidden");
+    assert.equal(rowByPlat.has("douyin"), true);
+    assert.equal(rowByPlat.has("weibo"), true);
+    assert.equal(
+      mounted.textOf(rowByPlat.get("douyin")).includes("缓存 18"),
+      false,
+      "mixed-traffic douyin must not display contradictory '缓存 18' alongside organic total 1",
+    );
+    assert.equal(
+      mounted.textOf(rowByPlat.get("weibo")).includes("缓存 2"),
+      true,
+      "organic-only weibo must retain exact '缓存 2'",
+    );
+
+    // Switch back to "all" traffic view -> notice disappears and headers revert
+    const allBtn = mounted.findByTestId("health-traffic-all")[0];
+    assert.ok(allBtn);
+    await mounted.fire(allBtn, "onClick");
+    assert.equal(mounted.findByTestId("health-organic-notice").length, 0);
+    assert.equal(mounted.textOf(mounted.findByTestId("section-platform-health")[0]).includes("P95 延迟 (全量)"), false);
+  } finally {
+    mounted.unmount();
+    globalThis.fetch = prevFetch;
+    globalThis.sessionStorage.clear();
+    globalThis.localStorage.clear();
+  }
 });

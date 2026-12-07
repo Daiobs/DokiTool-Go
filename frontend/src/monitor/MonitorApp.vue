@@ -1896,7 +1896,7 @@ onUnmounted(() => {
             class="mon-organic-banner"
             data-testid="health-organic-notice"
           >
-            只读自然流量视图：基于未认证 User-Agent 启发式剔除巡检/冒烟探针，隐藏纯探针平台，仅供真实用户交互观测参考，不改写上方权威 SLA 与系统告警。
+            只读自然流量视图：基于未认证 User-Agent 启发式剔除巡检/冒烟探针，隐藏纯探针平台；含探针平台的缓存命中数已隐去以防口径混算，P95 / 冷解析 P95 仍为窗口全量延迟口径，不改写上方权威 SLA 与系统告警。
           </div>
 
           <div class="mon-table-wrap">
@@ -1976,18 +1976,36 @@ onUnmounted(() => {
                     </button>
                   </th>
                   <th>主要错误码分布</th>
-                  <th class="is-right">
+                  <th
+                    class="is-right"
+                    :title="
+                      healthRange !== 'since_start' && healthTrafficView === 'organic'
+                        ? '自然流量视图下，延迟分位数仍基于所选窗口内该平台全量请求（含探针）'
+                        : undefined
+                    "
+                  >
                     <button
                       type="button"
                       class="mon-sort-btn"
                       :class="{ 'mon-sort-btn--active': sortKey === 'p95Ms' }"
                       @click="handleToggleSort('p95Ms')"
                     >
-                      <span>P95 延迟</span>
+                      <span>{{
+                        healthRange !== "since_start" && healthTrafficView === "organic"
+                          ? "P95 延迟 (全量)"
+                          : "P95 延迟"
+                      }}</span>
                       <span>{{ sortIndicator("p95Ms") }}</span>
                     </button>
                   </th>
-                  <th class="is-right">
+                  <th
+                    class="is-right"
+                    :title="
+                      healthRange !== 'since_start' && healthTrafficView === 'organic'
+                        ? '自然流量视图下，冷解析 P95 仍基于所选窗口内该平台全量冷解析成功请求（含探针）'
+                        : undefined
+                    "
+                  >
                     <button
                       type="button"
                       class="mon-sort-btn"
@@ -1995,7 +2013,11 @@ onUnmounted(() => {
                       data-testid="sort-cold-p95"
                       @click="handleToggleSort('coldP95Ms')"
                     >
-                      <span>冷解析 P95</span>
+                      <span>{{
+                        healthRange !== "since_start" && healthTrafficView === "organic"
+                          ? "冷解析 P95 (全量)"
+                          : "冷解析 P95"
+                      }}</span>
                       <span>{{ sortIndicator("coldP95Ms") }}</span>
                     </button>
                   </th>
@@ -2192,14 +2214,6 @@ onUnmounted(() => {
             <span class="sp-badge sp-badge--muted">
               {{ apiKeyRows.length }} 个已注册 Key
             </span>
-          </div>
-
-          <div
-            v-if="healthRange !== 'since_start' && healthTrafficView === 'organic'"
-            class="mon-organic-banner"
-            data-testid="health-organic-notice"
-          >
-            只读自然流量视图：基于未认证 User-Agent 启发式剔除巡检/冒烟探针，隐藏纯探针平台，仅供真实用户交互观测参考，不改写上方权威 SLA 与系统告警。
           </div>
 
           <div class="mon-table-wrap">

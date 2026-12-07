@@ -518,8 +518,9 @@ func (p *GenericParser) ParseWithPlatform(ctx context.Context, source string, no
 		contentID = hex.EncodeToString(sum[:])[:16]
 	}
 
+	adaptCtx, adaptReason := unified.WithFailureReasonTracker(ctx)
 	opts := ytengine.AdaptOptions{
-		Context:                      ctx,
+		Context:                      adaptCtx,
 		PlatformID:                   platformID,
 		ContentID:                    contentID,
 		SourceURL:                    source,
@@ -545,6 +546,9 @@ func (p *GenericParser) ParseWithPlatform(ctx context.Context, source string, no
 			return nil, platformID, ctxErr
 		}
 		return unified.ContractError("UPSTREAM_TIMEOUT", "解析超时，请稍后重试", true), platformID, nil
+	}
+	if unified.Str(adapted["code"]) != "OK" {
+		unified.MarkFailureReason(ctx, adaptReason())
 	}
 	return adapted, platformID, nil
 }

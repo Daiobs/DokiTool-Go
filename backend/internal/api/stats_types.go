@@ -211,6 +211,7 @@ type DailyPlatformStats struct {
 	ContentBoundaryBlocked     uint64            `json:"content_boundary_blocked,omitempty"`
 	SecurityRejectedBlocked    uint64            `json:"security_rejected_blocked,omitempty"`
 	NegativeCacheBlocked       uint64            `json:"negative_cache_blocked,omitempty"`
+	NegativeCacheUnavailable   uint64            `json:"negative_cache_unavailable,omitempty"`
 	PlatformDisabled           uint64            `json:"platform_disabled,omitempty"`
 	ContentBoundaryUnavailable uint64            `json:"content_boundary_unavailable,omitempty"`
 	SyntheticTotal             uint64            `json:"synthetic_total,omitempty"`

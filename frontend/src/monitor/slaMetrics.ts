@@ -104,6 +104,8 @@ export interface EffectiveSuccessRateOptions {
   securityRejectedBlocked?: number;
   /** Point-in-time recorded 5s negative-cache replay UPSTREAM_BLOCKED count (de-amplification). */
   negativeCacheBlocked?: number;
+  /** Point-in-time recorded 10s negative-cache replay CONTENT_UNAVAILABLE count (de-amplification). */
+  negativeCacheUnavailable?: number;
   /** Point-in-time recorded operator-disabled UPSTREAM_UNAVAILABLE count. */
   platformDisabled?: number;
   /** Point-in-time recorded single-item permission UPSTREAM_UNAVAILABLE count (e.g. Bilibili -101/-403). */
@@ -323,6 +325,17 @@ export function computeEffectiveSuccessRate(
   const totalContentBoundaryBlocked =
     contentBoundaryBlocked + contentBoundaryUnavailable;
 
+  // 2.6 CONTENT_UNAVAILABLE 10s negative-cache replay split (P1-3):
+  //     Separate cold CONTENT_UNAVAILABLE from 10s negative-cache replays so the
+  //     total excluded count remains identical (zero double-subtraction) while the
+  //     breakdown cleanly distinguishes cold deletions from rapid retry replays.
+  const negativeCacheUnavailable = Math.min(
+    contentUnavailable,
+    safeNonNeg(options?.negativeCacheUnavailable),
+  );
+  const coldContentUnavailable = Math.max(0, contentUnavailable - negativeCacheUnavailable);
+  const totalNegativeCacheReplay = negativeCacheBlocked + negativeCacheUnavailable;
+
   // 3. Authoritative SLA exclusions (strictly capped against safeFailed; NEVER excludes unauthenticated UA probes).
   let remainingFailed = safeFailed;
   const capFail = (n: number): number => {
@@ -332,13 +345,13 @@ export function computeEffectiveSuccessRate(
   };
   const cappedAdmission429 = capFail(admissionRateLimited);
   const cappedClient4xx = capFail(client4xx);
-  const cappedContentUnavailable = capFail(contentUnavailable);
+  const cappedContentUnavailable = capFail(coldContentUnavailable);
   const cappedNoMedia = capFail(noMedia);
   const cappedContentBoundaryBlocked = capFail(totalContentBoundaryBlocked);
   const cappedServiceUnconfigured = capFail(serviceUnconfigured);
   const cappedPlatformDisabled = capFail(platformDisabled);
   const cappedSecurityRejected = capFail(securityRejected);
-  const cappedNegativeCacheBlocked = capFail(negativeCacheBlocked);
+  const cappedNegativeCacheBlocked = capFail(totalNegativeCacheReplay);
   const cappedEgressRestricted = capFail(egressRestricted);
 
   const nonUpstream = cappedAdmission429 + cappedClient4xx;
@@ -585,6 +598,7 @@ export function computeDailyBucketSla(
         contentBoundaryBlocked: pStats.content_boundary_blocked,
         securityRejectedBlocked: pStats.security_rejected_blocked,
         negativeCacheBlocked: pStats.negative_cache_blocked,
+        negativeCacheUnavailable: pStats.negative_cache_unavailable,
         platformDisabled: pStats.platform_disabled,
         contentBoundaryUnavailable: pStats.content_boundary_unavailable,
         syntheticTotal: pStats.synthetic_total,

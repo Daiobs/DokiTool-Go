@@ -60,6 +60,7 @@ type dailyPlatformRecord struct {
 	contentBoundaryBlocked     uint64
 	securityRejectedBlocked    uint64
 	negativeCacheBlocked       uint64
+	negativeCacheUnavailable   uint64
 	platformDisabled           uint64
 	contentBoundaryUnavailable uint64
 	cacheHits                  uint64
@@ -139,6 +140,10 @@ func (r *dailyPlatformRecord) snapshot() (DailyPlatformStats, bool) {
 		r.negativeCacheBlocked,
 		r.byCode[outcomeUpstreamBlockedIdx],
 	)
+	negUnavail := r.negativeCacheUnavailable
+	if negUnavail > r.byCode[outcomeContentUnavailableIdx] {
+		negUnavail = r.byCode[outcomeContentUnavailableIdx]
+	}
 	platDisabled, cbUnavailable := clampAttributionPair(
 		r.platformDisabled,
 		r.contentBoundaryUnavailable,
@@ -157,6 +162,7 @@ func (r *dailyPlatformRecord) snapshot() (DailyPlatformStats, bool) {
 		ContentBoundaryBlocked:     cbBlocked,
 		SecurityRejectedBlocked:    secBlocked,
 		NegativeCacheBlocked:       negBlocked,
+		NegativeCacheUnavailable:   negUnavail,
 		PlatformDisabled:           platDisabled,
 		ContentBoundaryUnavailable: cbUnavailable,
 		SyntheticTotal:             synTotal,
@@ -359,6 +365,10 @@ func (s *Stats) recordWindowOutcomeLocked(now time.Time, platform string, cIdx i
 			}
 		case platform == "vimeo" || strings.HasPrefix(platform, "vimeo_"):
 			prec.egressRestricted++
+		}
+	} else if cIdx == outcomeContentUnavailableIdx {
+		if failureAttr == failureAttrNegativeCacheHit {
+			prec.negativeCacheUnavailable++
 		}
 	} else if cIdx == outcomeUpstreamUnavailableIdx {
 		switch failureAttr {

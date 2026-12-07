@@ -944,6 +944,9 @@ func syndicationContractError(err error) unified.Object {
 	case errors.Is(err, errSyndicationRateLimited):
 		return unified.ContractError("RATE_LIMITED", "上游访问频率受限，请稍后重试", true)
 	case errors.Is(err, errSyndicationBlocked):
+		// Raw HTTP 401/403 from cdn.syndication.twimg.com can reflect server IP or token
+		// blocks (single-tweet protected/login gates return HTTP 200 TweetTombstone instead),
+		// so deliberately leave FailureReasonNone to keep genuine egress blocks visible in SLA.
 		return unified.ContractError("UPSTREAM_BLOCKED", "该内容受访问限制，无法无凭据解析", false)
 	case errors.Is(err, errSyndicationTimeout):
 		return unified.ContractError("UPSTREAM_TIMEOUT", "上游连接超时，请稍后重试", true)

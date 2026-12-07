@@ -438,6 +438,7 @@ export interface DailyPlatformStats {
   content_boundary_blocked?: number;
   security_rejected_blocked?: number;
   negative_cache_blocked?: number;
+  negative_cache_unavailable?: number;
   platform_disabled?: number;
   content_boundary_unavailable?: number;
   synthetic_total?: number;

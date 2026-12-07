@@ -744,9 +744,13 @@ func applyFailureReasonToMeta(meta *parseRequestMeta, code string, reason unifie
 	}
 	switch reason {
 	case unified.FailureReasonContentBoundary:
-		meta.failureAttr = failureAttrContentBoundary
+		if code == "UPSTREAM_BLOCKED" || code == "UPSTREAM_UNAVAILABLE" {
+			meta.failureAttr = failureAttrContentBoundary
+		}
 	case unified.FailureReasonSecurityRejected:
-		meta.failureAttr = failureAttrSecurityRejected
+		if code == "UPSTREAM_BLOCKED" {
+			meta.failureAttr = failureAttrSecurityRejected
+		}
 	}
 }
 

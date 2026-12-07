@@ -3870,6 +3870,11 @@
             "minimum": 0,
             "description": "Optional subset of by_code.UPSTREAM_BLOCKED served from the 5s negative cache shield (mutually exclusive with live UPSTREAM_BLOCKED attribution subsets)."
           },
+          "negative_cache_unavailable": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Optional subset of by_code.CONTENT_UNAVAILABLE served from the 10s negative cache shield (isolated so rapid retries cannot amplify cold content-boundary counts)."
+          },
           "platform_disabled": {
             "type": "integer",
             "minimum": 0,

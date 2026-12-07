@@ -4,7 +4,8 @@ import { describeUnifiedErrorCode } from "../core/media/errorGuidance";
 import type { PatrolPlatformEntry, PatrolSnapshot } from "./patrolTypes";
 import {
   aggregatePlatformHealth, buildDailyChartPoints, buildHourlyChartPoints,
-  computeTodayVsYesterday, CORE_PLATFORM_IDS, formatMonitorVersionBadge, formatPercent,
+  computeTodayVsYesterday, CORE_PLATFORM_IDS, EXCLUDED_NON_UPSTREAM_CODES,
+  formatMonitorVersionBadge, formatPercent,
   formatStatsPlatformLabel, formatUptimeDuration, resolveYtdlpQueuedCount,
   type AdmissionPoolSnapshot, type AdmissionRejectionsSnapshot,
   type DailyChartGeometry, type DailyChartPoint,
@@ -439,7 +440,7 @@ export function formatExclusionBreakdownTooltip(
     excluded.push(`运维主动禁用平台 ${breakdown.platformDisabled} 次`);
   }
   if (breakdown.negativeCacheBlocked > 0) {
-    excluded.push(`5s 负缓存防穿透复用 ${breakdown.negativeCacheBlocked} 次（防重复放大真实失败）`);
+    excluded.push(`负缓存防穿透复用（5s 受限 / 10s 不可用） ${breakdown.negativeCacheBlocked} 次（防重复放大真实失败）`);
   }
   if (breakdown.securityRejected > 0) {
     excluded.push(`反 SSRF / 出站白名单安全拦截 ${breakdown.securityRejected} 次`);
@@ -939,9 +940,10 @@ export function evaluateMonitorHealthAndAlerts(
   }
 
   // Layer 2 anti-whitewash soft alert (strictly independent of unauthenticated UA synthetic_*):
-  // If a core platform sees >= 5 requests today with 0 successes and >= 80% neutral content
-  // boundary responses (NO_MEDIA / CONTENT_UNAVAILABLE / permission boundary), surface a warn
-  // alert so parser extraction regressions cannot hide behind SLA exclusions.
+  // Evaluate strictly against origin-reaching requests (excluding client 4xx, admission 429,
+  // unconfigured/disabled, anti-SSRF, and 5s/10s negative-cache replays) so:
+  //   1. Rapid retries hitting 10s CONTENT_UNAVAILABLE negative cache cannot false-alert;
+  //   2. Negative-cache replays or 4xx/429 noise cannot dilute a genuine parser break below 80%.
   const dailyBuckets = Array.isArray(stats.daily) ? stats.daily : [];
   const todayBucket = dailyBuckets.length > 0 ? dailyBuckets[dailyBuckets.length - 1] : undefined;
   if (todayBucket?.by_platform && typeof todayBucket.by_platform === "object") {
@@ -954,12 +956,62 @@ export function evaluateMonitorHealthAndAlerts(
       const pOk = safeNonNegInt(pStats.ok);
       if (pTotal < 5 || pOk > 0) continue;
       const byCode = pStats.by_code ?? {};
-      const boundaryCount =
-        safeNonNegInt(byCode.NO_MEDIA) +
-        safeNonNegInt(byCode.CONTENT_UNAVAILABLE) +
-        safeNonNegInt(pStats.content_boundary_blocked) +
-        safeNonNegInt(pStats.content_boundary_unavailable);
-      const ratio = boundaryCount / pTotal;
+
+      let client4xx = 0;
+      for (const [rawCode, rawCount] of Object.entries(byCode)) {
+        const count = safeNonNegInt(rawCount);
+        if (count <= 0) continue;
+        if (EXCLUDED_NON_UPSTREAM_CODES.has(rawCode.trim().toUpperCase())) {
+          client4xx += count;
+        }
+      }
+      const serviceUnconfigured = safeNonNegInt(byCode.SERVICE_NOT_CONFIGURED);
+      const rawRateLimited = safeNonNegInt(byCode.RATE_LIMITED);
+      const admission429 = Math.min(rawRateLimited, safeNonNegInt(pStats.admission_rate_limited));
+
+      let remBlocked = safeNonNegInt(byCode.UPSTREAM_BLOCKED);
+      const takeBlocked = (raw: unknown): number => {
+        const n = Math.min(remBlocked, safeNonNegInt(raw));
+        remBlocked -= n;
+        return n;
+      };
+      void takeBlocked(pStats.egress_restricted);
+      void takeBlocked(pStats.egress_proxied_blocked);
+      const cbBlocked = takeBlocked(pStats.content_boundary_blocked);
+      const secBlocked = takeBlocked(pStats.security_rejected_blocked);
+      const negCacheBlocked = takeBlocked(pStats.negative_cache_blocked);
+
+      const rawUnavailable = safeNonNegInt(byCode.UPSTREAM_UNAVAILABLE);
+      const platformDisabled = Math.min(rawUnavailable, safeNonNegInt(pStats.platform_disabled));
+      const cbUnavailable = Math.min(
+        Math.max(0, rawUnavailable - platformDisabled),
+        safeNonNegInt(pStats.content_boundary_unavailable),
+      );
+
+      const rawContentUnavailable = safeNonNegInt(byCode.CONTENT_UNAVAILABLE);
+      const negCacheUnavailable = Math.min(
+        rawContentUnavailable,
+        safeNonNegInt(pStats.negative_cache_unavailable),
+      );
+      const coldContentUnavailable = Math.max(0, rawContentUnavailable - negCacheUnavailable);
+      const coldNoMedia = safeNonNegInt(byCode.NO_MEDIA);
+
+      const nonOriginNoise =
+        client4xx +
+        admission429 +
+        serviceUnconfigured +
+        platformDisabled +
+        secBlocked +
+        negCacheBlocked +
+        negCacheUnavailable;
+      const originSampleTotal = Math.max(0, pTotal - nonOriginNoise);
+      if (originSampleTotal < 5) continue;
+
+      const coldBoundaryCount = Math.min(
+        originSampleTotal,
+        coldNoMedia + coldContentUnavailable + cbBlocked + cbUnavailable,
+      );
+      const ratio = coldBoundaryCount / originSampleTotal;
       if (ratio >= 0.8) {
         const label = formatStatsPlatformLabel(plat);
         const pct = Math.min(100, Math.round(ratio * 100));
@@ -967,7 +1019,7 @@ export function evaluateMonitorHealthAndAlerts(
           `PLATFORM_CONTENT_BOUNDARY_SPIKE_${plat.toUpperCase()}`,
           "warn",
           `${label} 今日连续出现高比例内容边界响应`,
-          `今日 ${pTotal} 次请求 0 成功，内容/权限边界（无媒体/不可用/权限受限）占 ${boundaryCount}/${pTotal} (${pct}%)`,
+          `今日 ${originSampleTotal} 次回源解析 0 成功，内容/权限边界（无媒体/不可用/权限受限）占 ${coldBoundaryCount}/${originSampleTotal} (${pct}%)`,
           "核查该平台解析器字段结构是否发生上游变更导致误判 NO_MEDIA 或权限边界，并对照下方巡检矩阵复核黄金样本。",
         );
       }
