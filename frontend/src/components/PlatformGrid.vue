@@ -66,8 +66,8 @@ const platformArtwork = {
   pipigx: { img: pipigxArtwork, desc: "解析搞笑短视频", color: "#25d68a" },
   zuiyou: { img: zuiyouArtwork, desc: "解析最右短视频", color: "#8854d0" },
   pinterest: { img: pinterestArtwork, desc: "解析 Pinterest 视频与图片", color: "#e60023" },
-  tiktok: { img: tiktokArtwork, desc: "解析 TikTok 视频与图文", color: "#0f172a" },
-  x: { img: xArtwork, desc: "解析 X (Twitter) 视频", color: "#0f172a" },
+  tiktok: { img: tiktokArtwork, desc: "解析 TikTok 视频与图文", color: "#0f172a", darkInvert: true },
+  x: { img: xArtwork, desc: "解析 X (Twitter) 视频", color: "#0f172a", darkInvert: true },
   youtube: { img: youtubeArtwork, desc: "解析 YouTube 视频", color: "#ff0003" },
   instagram: {
     img: instagramArtwork,
@@ -83,6 +83,7 @@ const platformArtwork = {
     img: tumblrArtwork,
     desc: "解析 Tumblr 视频",
     color: "#001935",
+    darkInvert: true,
   },
 };
 const allPlatforms = computed(() =>
@@ -175,6 +176,7 @@ const duplicatedPlatforms = computed(() => [
                   :src="platform.img"
                   :alt="getPlatformDisplayName(locale, platform)"
                   class="platform-icon-img"
+                  :class="{ 'platform-icon-img--invert': platform.darkInvert }"
                   loading="lazy"
                   decoding="async"
                   @error="failedArtwork[platform.key] = true"
@@ -357,6 +359,10 @@ const duplicatedPlatforms = computed(() => [
   height: 32px;
   object-fit: contain;
   border-radius: 0.25rem;
+}
+
+.dark .platform-icon-img--invert {
+  filter: brightness(0) invert(0.95);
 }
 
 .platform-glow {

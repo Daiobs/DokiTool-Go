@@ -585,6 +585,10 @@ export function useVideoParser(options: {
       } else if (clientAssistedKind === "tiktok_helper") {
         await parseTikTokWithHelper(url, run, controller);
       } else {
+        parseStatusText.value =
+          options.locale.value === "en"
+            ? "Detecting platform & extracting watermark-free media…"
+            : "正在识别链接并提取无水印媒体信息…";
         const data = await requestStandardParse(url, controller.signal);
         if (run === generation && !controller.signal.aborted)
           videoStore.setResult(data);

@@ -64,7 +64,7 @@ const formatElapsed = (elapsed) => {
   const seconds = Math.floor(rawSeconds)
   return seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`
 }
-const getStatusColor = (status) => ({ downloading: 'text-blue-500', completed: 'text-green-500', failed: 'text-red-500', cancelled: 'text-gray-500', 'handed-off': 'text-blue-500', manual: 'text-amber-600 dark:text-amber-400' }[status] || 'text-slate-500')
+const getStatusColor = (status) => ({ downloading: 'text-blue-700 dark:text-blue-400', completed: 'text-emerald-700 dark:text-emerald-400', failed: 'text-red-700 dark:text-red-400', interrupted: 'text-red-700 dark:text-red-400', cancelled: 'text-slate-600 dark:text-slate-400', 'handed-off': 'text-blue-700 dark:text-blue-400', manual: 'text-amber-800 dark:text-amber-300' }[status] || 'text-slate-600 dark:text-slate-400')
 const getStatusIcon = (status) => ({ downloading: 'fa-spinner fa-spin', completed: 'fa-check-circle', failed: 'fa-exclamation-circle', cancelled: 'fa-times-circle', 'handed-off': 'fa-external-link-alt', manual: 'fa-external-link-alt' }[status] || 'fa-hourglass-half')
 const observationText = (item) => {
   if (isEn.value) {
@@ -272,7 +272,7 @@ onBeforeUnmount(stopCollapseTimer)
   <div v-if="downloads.length" data-download-panel class="download-panel fixed bottom-4 right-4 z-50 w-80 max-w-[calc(100vw-2rem)]"
     @mouseenter="hovered = true" @mouseleave="hovered = false"
     @focusin="focused = true" @focusout="focused = $event.currentTarget.contains($event.relatedTarget)">
-    <section id="download-panel-list" :hidden="!expanded" class="download-panel-list theme-colors bg-white dark:bg-slate-800 border border-slate-100 dark:border-slate-700 rounded-xl shadow-2xl mb-2" :aria-label="isEn ? 'Download tasks' : '下载任务'">
+    <section id="download-panel-list" :hidden="!expanded" class="download-panel-list theme-colors bg-white dark:bg-[#11192c] border border-slate-200 dark:border-slate-400/20 rounded-xl shadow-lg dark:shadow-none mb-2" :aria-label="isEn ? 'Download tasks' : '下载任务'">
       <div
         v-for="item in orderedDownloads"
         :key="item.id"
@@ -283,7 +283,7 @@ onBeforeUnmount(stopCollapseTimer)
         :data-recovery-expired="item.recoveryExpired || undefined"
         :data-download-state="item.observation || item.status"
         :data-download-transport="item.transport"
-        class="download-panel-item theme-colors border-b border-slate-100 dark:border-slate-700 last:border-b-0"
+        class="download-panel-item theme-colors border-b border-slate-200/80 dark:border-slate-400/15 last:border-b-0"
       >
         <div :class="isActive(item) ? 'p-4' : 'px-4 py-3'">
           <div class="flex items-start justify-between gap-2">
@@ -298,14 +298,14 @@ onBeforeUnmount(stopCollapseTimer)
                 </span>
                 <span
                   v-if="item.progressKind === 'bytes' && item.status === 'downloading' && !item.observation && item.extPhase !== 'muxing' && item.extPhase !== 'saving'"
-                  class="text-xs text-slate-400"
+                  class="text-xs text-slate-600 dark:text-slate-300"
                 >
                   {{ formatSpeed(item.speed) }}
                 </span>
                 <span
                   v-if="etaText(item)"
                   data-download-eta
-                  class="text-xs text-slate-400"
+                  class="text-xs text-slate-600 dark:text-slate-300"
                 >
                   · {{ etaText(item) }}
                 </span>
@@ -313,7 +313,7 @@ onBeforeUnmount(stopCollapseTimer)
               <div
                 v-if="isDebug() && hostOf(item)"
                 data-download-host
-                class="mt-1 text-[11px] font-mono text-slate-400 dark:text-slate-500 truncate"
+                class="mt-1 text-[11px] font-mono text-slate-600 dark:text-slate-400 truncate"
                 :title="hostOf(item)"
               >
                 {{ hostOf(item) }}
@@ -326,19 +326,19 @@ onBeforeUnmount(stopCollapseTimer)
                 type="button"
                 data-download-open-folder
                 @click="emit('open-folder', item.id)"
-                class="px-2 py-1 rounded-lg text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition-colors shrink-0"
+                class="px-2 py-1 rounded-lg text-xs font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 transition-colors shrink-0"
                 :title="isEn ? 'Show saved file in folder' : '在文件管理器中打开所在文件夹'"
               >
                 {{ isEn ? 'Show in folder' : '打开文件夹' }}
               </button>
               <button v-if="item.status === 'manual' && item.nativeAvailable && item.url" type="button"
-                @click="emit('handoff', item.id)" class="text-xs text-indigo-600 dark:text-indigo-400 hover:underline">
+                @click="emit('handoff', item.id)" class="text-xs text-indigo-700 dark:text-indigo-300 hover:underline">
                 {{ isEn ? 'Open source link' : '打开源链接' }}
               </button>
               <button
                 v-if="isRowRetryable(item) && ['failed', 'cancelled', 'handed-off', 'interrupted'].includes(item.status)"
                 @click="emit('retry', item.id)"
-                class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-500 hover:text-blue-500 transition-colors"
+                class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-[#1e2c4a] text-slate-600 dark:text-slate-300 hover:text-indigo-700 dark:hover:text-indigo-300 transition-colors"
                 :title="isEn ? 'Retry' : '重试'"
               >
                 <AppIcon class="fas fa-redo text-sm"></AppIcon>
@@ -347,7 +347,7 @@ onBeforeUnmount(stopCollapseTimer)
               <button
                 v-if="isActive(item)"
                 @click="emit('cancel', item.id)"
-                class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-500 hover:text-red-500 transition-colors"
+                class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-[#1e2c4a] text-slate-600 dark:text-slate-300 hover:text-red-700 dark:hover:text-red-400 transition-colors"
                 :title="isEn ? 'Cancel' : '取消'"
               >
                 <AppIcon class="fas fa-times text-sm"></AppIcon>
@@ -356,7 +356,7 @@ onBeforeUnmount(stopCollapseTimer)
               <button
                 v-if="isSettled(item)"
                 @click="emit('clear-completed', item.id)"
-                class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 transition-colors"
+                class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-[#1e2c4a] text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 transition-colors"
                 :title="isEn ? 'Clear' : '清除'"
               >
                 <AppIcon class="fas fa-times text-sm"></AppIcon>
@@ -398,37 +398,37 @@ onBeforeUnmount(stopCollapseTimer)
           </div>
 
           <div v-if="item.status === 'downloading' && !item.recoveryExpired" class="mt-3 mb-2">
-            <div class="flex justify-between text-xs text-slate-500 mb-1">
+            <div class="flex justify-between text-xs text-slate-600 dark:text-slate-300 mb-1">
               <span v-if="item.progressKind === 'bytes'">{{ formatBytes(item.loaded || 0) }}<template v-if="item.total"> / {{ formatBytes(item.total) }}</template><template v-else> / {{ isEn ? 'Size unknown' : '大小未知' }}</template></span>
               <span v-else>{{ item.progressKind === 'archive' ? (isEn ? 'Packaging progress' : '打包进度') : (isEn ? 'Segment progress' : '分片进度') }}</span>
               <span v-if="item.progressKind !== 'bytes' || item.total || (item.percent || 0) > 0">{{ item.percent || 0 }}%</span>
             </div>
-            <div class="h-2 bg-slate-100 dark:bg-slate-700 rounded-full overflow-hidden">
+            <div class="h-2 bg-slate-100 dark:bg-[#17223b] rounded-full overflow-hidden">
               <div
-                class="h-full transition-[width] duration-300 rounded-full bg-blue-500"
+                class="h-full transition-[width] duration-150 rounded-full bg-indigo-600 dark:bg-indigo-400"
                 :style="{ width: (item.percent || 0) + '%' }"
               ></div>
             </div>
           </div>
 
           <details :open="shouldAutoExpandDetails(item)" class="download-details">
-            <summary :hidden="isActive(item)" class="mt-1 text-xs text-slate-500 dark:text-slate-400 cursor-pointer">{{ isEn ? 'View details' : '查看详情' }}</summary>
-            <div v-if="item.status === 'completed'" class="text-xs text-slate-500 mt-2">
+            <summary :hidden="isActive(item)" class="mt-1 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">{{ isEn ? 'View details' : '查看详情' }}</summary>
+            <div v-if="item.status === 'completed'" class="text-xs text-slate-600 dark:text-slate-300 mt-2">
               {{
                 item.savePath === 'extension'
                   ? (isEn ? 'Saved via Chrome extension to your default downloads folder.' : '已通过 Chrome 扩展保存至浏览器默认下载目录。')
                   : (isEn ? 'Transfer complete; please confirm the saved file in your browser.' : '传输完成，请在浏览器确认保存。')
               }}
             </div>
-            <div v-if="item.elapsed !== undefined && item.status !== 'handed-off'" class="text-xs text-slate-500 mt-2"
+            <div v-if="item.elapsed !== undefined && item.status !== 'handed-off'" class="text-xs text-slate-600 dark:text-slate-300 mt-2"
               :title="isEn ? 'Total time includes preparation and queueing; average speed measures delivered data, not disk write completion or bandwidth tests' : '总用时包含准备与排队；传输均速统计交付的数据，不代表文件已保存到磁盘，也不是宽带测速'">
               {{ isEn ? 'Total time' : '总用时' }} {{ formatElapsed(item.elapsed) }}
               <template v-if="item.progressKind === 'bytes' && item.transferred"> · {{ item.transferElapsed === undefined ? (isEn ? 'Avg' : '平均') : (isEn ? 'Transfer avg' : '传输均速') }} {{ formatSpeed(item.averageSpeed) }}</template>
             </div>
-            <div v-if="item.status === 'handed-off'" class="text-xs text-slate-500 mt-2">
+            <div v-if="item.status === 'handed-off'" class="text-xs text-slate-600 dark:text-slate-300 mt-2">
               {{ isEn ? 'Check progress and result in your browser downloads list; this site cannot track it.' : '请在浏览器下载列表确认进度和结果，本站无法追踪。' }}
             </div>
-            <div v-if="item.status === 'manual'" class="text-xs text-slate-500 mt-2">
+            <div v-if="item.status === 'manual'" class="text-xs text-slate-600 dark:text-slate-300 mt-2">
               <template v-if="isEn">
                 {{ isImageManualTask(item) ? 'Click "Open source link", then right-click in the new tab and choose "Save image as…" (or long-press on mobile).' : 'Click "Open source link", then right-click in the new tab and choose "Save video as…" (on mobile, use your browser menu; on iOS Safari save via the Files app to Photos).' }}
               </template>
@@ -442,24 +442,24 @@ onBeforeUnmount(stopCollapseTimer)
               <template v-if="timingId === item.id">
                 <textarea readonly wrap="off" :aria-label="isEn ? 'Download segment timing' : '下载分段计时'" :value="timingReport"
                   class="mt-1 block w-full h-28 text-xs font-mono bg-transparent text-slate-600 dark:text-slate-300"></textarea>
-                <button type="button" @click="copyTiming" class="mt-1 text-indigo-600 dark:text-indigo-400 hover:underline">{{ isEn ? 'Copy timing' : '复制计时' }}</button>
-                <span class="ml-1 text-slate-500" role="status">{{ copyHint }}</span>
+                <button type="button" @click="copyTiming" class="mt-1 text-indigo-700 dark:text-indigo-300 hover:underline">{{ isEn ? 'Copy timing' : '复制计时' }}</button>
+                <span class="ml-1 text-slate-600 dark:text-slate-300" role="status">{{ copyHint }}</span>
               </template>
             </div>
             <button v-if="item.nativeAvailable && !item.observation && ['failed', 'cancelled', 'interrupted'].includes(item.status)"
               @click="emit('handoff', item.id)"
-              class="mt-2 text-xs text-indigo-600 dark:text-indigo-400 hover:underline"
+              class="mt-2 text-xs text-indigo-700 dark:text-indigo-300 hover:underline"
               :title="isEn ? 'Open source file for browser handling; transfer speed is not tracked here' : '打开源文件，由浏览器处理；本站不再显示该次下载速度'">
               {{ isEn ? 'Open source link' : '打开源链接' }}
             </button>
             <button v-if="item.refreshAvailable && !item.observation && ['failed', 'interrupted'].includes(item.status)"
               type="button" @click="emit('refresh', item.id)"
-              class="block mt-2 text-xs text-indigo-600 dark:text-indigo-400 hover:underline"
+              class="block mt-2 text-xs text-indigo-700 dark:text-indigo-300 hover:underline"
               :title="isEn ? 'Re-parse once and verify the original variant and source; will not switch to a different default' : '重新解析一次并核对原版本与来源；不会改用新的默认版本'">
               {{ isEn ? 'Refresh link & retry' : '刷新链接并重试' }}
             </button>
             <div v-if="['failed', 'interrupted', 'cancelled'].includes(item.status) && displayError(item)" class="text-xs mt-1"
-              :class="item.status === 'cancelled' ? 'text-slate-500 dark:text-slate-400' : 'text-red-500'">
+              :class="item.status === 'cancelled' ? 'text-slate-600 dark:text-slate-400' : 'text-red-700 dark:text-red-400'">
               {{ displayError(item) }}
             </div>
           </details>
@@ -468,13 +468,13 @@ onBeforeUnmount(stopCollapseTimer)
     </section>
 
     <div
-      class="theme-colors bg-white dark:bg-slate-800 rounded-xl shadow-2xl border border-slate-100 dark:border-slate-700 px-3 py-2"
+      class="theme-colors bg-white dark:bg-[#11192c] rounded-xl shadow-lg dark:shadow-none border border-slate-200 dark:border-slate-400/20 px-3 py-2"
     >
       <div class="flex items-center justify-between gap-2">
         <button type="button" @click="togglePanel" :aria-expanded="expanded" aria-controls="download-panel-list"
           :aria-label="expanded ? (isEn ? 'Collapse download tasks' : '收起下载任务') : (isEn ? 'Expand download tasks' : '展开下载任务')"
-          class="theme-colors min-w-0 flex-1 flex items-center gap-2 py-1 text-sm text-slate-600 dark:text-slate-300 text-left" :title="summary">
-          <AppIcon class="fas fa-cloud-download-alt text-indigo-500" />
+          class="theme-colors min-w-0 flex-1 flex items-center gap-2 py-1 text-sm text-slate-700 dark:text-slate-200 text-left" :title="summary">
+          <AppIcon class="fas fa-cloud-download-alt text-indigo-600 dark:text-indigo-400" />
           <span class="truncate flex-1" aria-live="polite">{{ summary }}</span>
           <AppIcon :class="['fas text-xs', expanded ? 'fa-chevron-down' : 'fa-chevron-up']" />
         </button>
@@ -485,7 +485,7 @@ onBeforeUnmount(stopCollapseTimer)
           data-download-cancel-all
           :disabled="cancellingAll"
           @click="emit('cancel-all', cancellableActiveIds)"
-          class="px-2 py-0.5 rounded-md text-xs font-medium shrink-0 whitespace-nowrap border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 disabled:opacity-60 disabled:cursor-wait transition-colors"
+          class="px-2 py-0.5 rounded-md text-xs font-medium shrink-0 whitespace-nowrap border border-amber-300 dark:border-amber-400/35 bg-amber-50 dark:bg-amber-500/15 text-amber-900 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-500/25 disabled:opacity-60 disabled:cursor-wait transition-colors"
           :title="isEn ? `Cancel ${cancellableActiveIds.length} active downloads` : `一键取消 ${cancellableActiveIds.length} 个进行中任务`"
         >
           {{ cancellingAll ? (isEn ? 'Cancelling…' : '取消中…') : (isEn ? 'Cancel all' : '全部取消') }}
@@ -497,7 +497,7 @@ onBeforeUnmount(stopCollapseTimer)
           data-download-retry-failed
           :disabled="retryingFailed"
           @click="emit('retry-failed', retryableFailedIds)"
-          class="px-2 py-0.5 rounded-md text-xs font-medium shrink-0 whitespace-nowrap border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 disabled:opacity-60 disabled:cursor-wait transition-colors"
+          class="px-2 py-0.5 rounded-md text-xs font-medium shrink-0 whitespace-nowrap border border-red-300 dark:border-red-400/35 bg-red-50 dark:bg-red-500/15 text-red-800 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-500/25 disabled:opacity-60 disabled:cursor-wait transition-colors"
           :title="isEn ? `Retry ${retryableFailedIds.length} failed downloads` : `一键重试 ${retryableFailedIds.length} 个失败任务`"
         >
           {{
@@ -513,7 +513,7 @@ onBeforeUnmount(stopCollapseTimer)
           @click="emit('clear-completed', 'all')"
           :aria-label="isEn ? 'Clear finished' : '清除已结束'"
           :title="isEn ? 'Clear finished' : '清除已结束'"
-          class="text-xs shrink-0 whitespace-nowrap text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
+          class="text-xs shrink-0 whitespace-nowrap text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100"
         >
           {{ (retryableFailedIds.length >= 2 || cancellableActiveIds.length >= 2) ? (isEn ? 'Clear' : '清除') : (isEn ? 'Clear finished' : '清除已结束') }}
         </button>
@@ -522,14 +522,14 @@ onBeforeUnmount(stopCollapseTimer)
       <div
         v-if="hasDualBatchActions"
         data-download-dual-batch-bar
-        class="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-700/70 flex items-center justify-end gap-1.5"
+        class="mt-1.5 pt-1.5 border-t border-slate-200 dark:border-slate-400/15 flex flex-wrap items-center justify-end gap-1.5"
       >
         <button
           type="button"
           data-download-cancel-all
           :disabled="cancellingAll"
           @click="emit('cancel-all', cancellableActiveIds)"
-          class="px-2 py-0.5 rounded-md text-xs font-medium shrink-0 whitespace-nowrap border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 disabled:opacity-60 disabled:cursor-wait transition-colors"
+          class="px-2 py-0.5 rounded-md text-xs font-medium shrink-0 whitespace-nowrap border border-amber-300 dark:border-amber-400/35 bg-amber-50 dark:bg-amber-500/15 text-amber-900 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-500/25 disabled:opacity-60 disabled:cursor-wait transition-colors"
           :title="isEn ? `Cancel ${cancellableActiveIds.length} active downloads` : `一键取消 ${cancellableActiveIds.length} 个进行中任务`"
         >
           {{ cancellingAll ? (isEn ? 'Cancelling…' : '取消中…') : (isEn ? 'Cancel all' : '全部取消') }}
@@ -539,7 +539,7 @@ onBeforeUnmount(stopCollapseTimer)
           data-download-retry-failed
           :disabled="retryingFailed"
           @click="emit('retry-failed', retryableFailedIds)"
-          class="px-2 py-0.5 rounded-md text-xs font-medium shrink-0 whitespace-nowrap border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 disabled:opacity-60 disabled:cursor-wait transition-colors"
+          class="px-2 py-0.5 rounded-md text-xs font-medium shrink-0 whitespace-nowrap border border-red-300 dark:border-red-400/35 bg-red-50 dark:bg-red-500/15 text-red-800 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-500/25 disabled:opacity-60 disabled:cursor-wait transition-colors"
           :title="isEn ? `Retry ${retryableFailedIds.length} failed downloads` : `一键重试 ${retryableFailedIds.length} 个失败任务`"
         >
           {{

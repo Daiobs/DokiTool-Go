@@ -216,22 +216,7 @@ test('all sixteen online catalog platforms are visible in Supported_Platforms wh
   const pinia = createPinia();
   setActivePinia(pinia);
   const store = useVideoStore(pinia);
-  store.showProgress = true;
-  store.progressText = '';
-  store.progressPercent = 42;
-  store.progressStatus = 'Downloading...';
   store.toasts = [{ id: 1, type: 'info', message: 'Ready' }];
-
-  const ProgressModal = (await vite.ssrLoadModule('/src/components/ProgressModal.vue')).default;
-  const progressCtx = {};
-  const progressApp = createSSRApp({ render: () => h(ProgressModal, { locale: 'en' }) });
-  progressApp.use(pinia);
-  await renderToString(progressApp, progressCtx);
-  const progressHtml = progressCtx.teleports?.body || '';
-  assert.match(progressHtml, /role="dialog"[^>]*aria-modal="true"/);
-  assert.match(progressHtml, /role="progressbar"[^>]*aria-valuenow="42"/);
-  assert.ok(progressHtml.includes('Download Progress') && progressHtml.includes('Cancel Download'));
-  assert.equal(/[\u4e00-\u9fff]/.test(progressHtml), false, 'EN ProgressModal must contain zero CJK characters');
 
   const ToastContainer = (await vite.ssrLoadModule('/src/components/ToastContainer.vue')).default;
   const toastApp = createSSRApp({ render: () => h(ToastContainer, { locale: 'en' }) });

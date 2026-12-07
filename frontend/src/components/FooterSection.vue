@@ -62,6 +62,33 @@ const onExtensionGuideClick = (event) => {
   })
 }
 
+const onSectionAnchorClick = (event, hash) => {
+  if (
+    event.defaultPrevented ||
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  ) {
+    return
+  }
+  const needsHome = props.activeRouteKind === 'extension' || Boolean(props.activePlatformId)
+  if (!needsHome) return
+  event.preventDefault()
+  emit('navigate-route', {
+    locale: props.locale === 'en' ? 'en' : 'zh-CN',
+    platformId: null,
+    routeKind: 'home'
+  })
+  if (typeof window !== 'undefined') {
+    setTimeout(() => {
+      const target = document.querySelector(hash)
+      if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }, 160)
+  }
+}
+
 const content = {
   'zh-CN': {
     version: '由Daiobs维护',
@@ -127,12 +154,22 @@ const getContent = (locale) => content[locale] || content['zh-CN']
               </a>
             </li>
             <li>
-              <a href="#Supported_Platforms" class="footer-link">
+              <a
+                href="#Supported_Platforms"
+                data-footer-anchor="Supported_Platforms"
+                @click="onSectionAnchorClick($event, '#Supported_Platforms')"
+                class="footer-link"
+              >
                 {{ getContent(locale).platforms }}
               </a>
             </li>
             <li>
-              <a href="#course" class="footer-link">
+              <a
+                href="#course"
+                data-footer-anchor="course"
+                @click="onSectionAnchorClick($event, '#course')"
+                class="footer-link"
+              >
                 {{ getContent(locale).course }}
               </a>
             </li>
@@ -146,7 +183,12 @@ const getContent = (locale) => content[locale] || content['zh-CN']
           </h5>
           <ul class="space-y-3">
             <li>
-              <a href="#faq" class="footer-link">
+              <a
+                href="#faq"
+                data-footer-anchor="faq"
+                @click="onSectionAnchorClick($event, '#faq')"
+                class="footer-link"
+              >
                 {{ getContent(locale).faq }}
               </a>
             </li>

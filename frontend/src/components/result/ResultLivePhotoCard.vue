@@ -204,14 +204,14 @@ watch(
       <div class="rs-live-carousel-actions">
         <button
           @click="emit('download-live-video', liveItems[activeLiveIndex])"
-          class="rs-btn rs-btn--ghost rs-btn--sm"
+          class="rs-btn rs-btn--ghost"
         >
           <AppIcon class="fas fa-video"></AppIcon>
           {{ t(locale, "overlayVideo") }}
         </button>
         <button
           @click="emit('download-live-cover', liveItems[activeLiveIndex])"
-          class="rs-btn rs-btn--ghost rs-btn--sm"
+          class="rs-btn rs-btn--ghost"
         >
           <AppIcon class="fas fa-image"></AppIcon>
           {{ t(locale, "overlayCover") }}
@@ -222,7 +222,7 @@ watch(
     <div class="rs-live-bulk-bar">
       <button
         @click="emit('download-all-live')"
-        class="rs-btn rs-btn--primary rs-btn--block"
+        class="rs-btn rs-btn--primary"
       >
         <AppIcon class="fas fa-download"></AppIcon>
         {{ t(locale, "downloadAllLive") }} ({{ totalLivePhotos }}
@@ -230,7 +230,7 @@ watch(
       </button>
       <button
         @click="emit('download-all-live-covers')"
-        class="rs-btn rs-btn--ghost rs-btn--block"
+        class="rs-btn rs-btn--ghost"
       >
         <AppIcon class="fas fa-images"></AppIcon>
         {{ t(locale, "downloadAllCovers") }} ({{ totalLivePhotos }})
@@ -257,74 +257,34 @@ watch(
 </template>
 
 <style scoped>
-.rs-card {
-  background: var(--c-bg-elevated);
-  border: 1px solid var(--c-border);
-  border-radius: var(--r-xl);
-  box-shadow: var(--sh-md);
-  overflow: hidden;
-  transition: all var(--t-base);
-  position: relative;
-}
-.rs-card::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 2px;
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    rgba(108, 92, 231, 0.4) 20%,
-    rgba(168, 85, 247, 0.3) 50%,
-    rgba(236, 72, 153, 0.3) 80%,
-    transparent 100%
-  );
-  opacity: 0;
-  transition: opacity var(--t-base);
-}
-.rs-card:hover {
-  box-shadow: var(--sh-xl);
-  transform: translateY(-2px);
-}
-.rs-card:hover::before {
-  opacity: 1;
-}
-
 .rs-live-dot {
   display: inline-block;
   width: 0.45rem;
   height: 0.45rem;
   border-radius: 50%;
-  background: var(--c-danger);
-  animation: rsPulse 1.8s ease infinite;
+  background: #f87171;
 }
 .rs-live-carousel {
-  background: #0a0a14;
+  background: #060913;
 }
 .rs-live-carousel-hd {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 0.625rem 0.875rem;
-  background: rgba(0, 0, 0, 0.3);
+  background: rgba(0, 0, 0, 0.35);
 }
 .rs-live-badge {
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
   padding: 0.25rem 0.65rem;
-  background-color: #6d28d9;
-  background-image: linear-gradient(
-    135deg,
-    rgba(108, 92, 231, 0.9),
-    rgba(168, 85, 247, 0.9)
-  );
+  background-color: #4f46e5;
+  background-image: linear-gradient(135deg, #4f46e5, #6d28d9);
   border-radius: 999px;
-  font-size: 0.7rem;
+  font-size: 0.72rem;
   font-weight: 600;
-  color: #fff;
+  color: #ffffff;
 }
 .rs-live-toggle {
   display: flex;
@@ -341,19 +301,19 @@ watch(
   border: none;
   background: transparent;
   border-radius: 0.35rem;
-  color: rgba(255, 255, 255, 0.6);
-  font-size: 0.65rem;
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 0.6875rem;
   font-weight: 500;
   cursor: pointer;
-  transition: all var(--t-fast);
+  transition: background-color var(--t-fast), color var(--t-fast);
   font-family: inherit;
 }
 .rs-live-toggle-btn:hover {
-  color: rgba(255, 255, 255, 0.9);
+  color: #ffffff;
 }
 .rs-live-toggle-btn--on {
-  background: rgba(255, 255, 255, 0.15);
-  color: #fff;
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
 }
 .rs-live-toggle-btn:disabled {
   opacity: 0.4;
@@ -372,18 +332,18 @@ watch(
   height: 2.5rem;
   border-radius: 50%;
   border: 1px solid rgba(255, 255, 255, 0.2);
-  background: rgba(0, 0, 0, 0.4);
-  color: #fff;
+  background: rgba(0, 0, 0, 0.45);
+  color: #ffffff;
   font-size: 0.9rem;
   cursor: pointer;
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: all var(--t-fast);
+  transition: background-color var(--t-fast), border-color var(--t-fast);
 }
 .rs-live-nav:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.15);
-  border-color: rgba(255, 255, 255, 0.3);
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.35);
 }
 .rs-live-nav--prev {
   left: 0.5rem;
@@ -417,113 +377,32 @@ watch(
 }
 .rs-live-carousel-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: center;
   gap: 0.5rem;
-  padding: 0.5rem 0.875rem;
-  background: rgba(0, 0, 0, 0.2);
-  border-top: 1px solid rgba(255, 255, 255, 0.05);
+  padding: 0.65rem 0.875rem;
+  background: rgba(0, 0, 0, 0.25);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.rs-live-carousel-actions .rs-btn--ghost {
+  background: rgba(255, 255, 255, 0.1);
+  color: #f1f5f9;
+  border-color: rgba(255, 255, 255, 0.2);
+}
+.rs-live-carousel-actions .rs-btn--ghost:hover {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.32);
+  color: #ffffff;
 }
 .rs-live-bulk-bar {
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 0.5rem;
-  padding: 0.875rem 1.125rem;
+  padding: 0.85rem 1.1rem;
   border-top: 1px solid var(--c-border);
 }
 
-.rs-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.5rem;
-  padding: 0.65rem 1.25rem;
-  font-size: 0.7875rem;
-  font-weight: 600;
-  border-radius: var(--r-lg);
-  border: none;
-  cursor: pointer;
-  font-family: inherit;
-  transition: all var(--t-base);
-  white-space: nowrap;
-  line-height: 1.4;
-  position: relative;
-  overflow: hidden;
-}
-.rs-btn::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(135deg, rgba(255, 255, 255, 0.1) 0%, transparent 50%);
-  opacity: 0;
-  transition: opacity var(--t-base);
-}
-.rs-btn:hover::before {
-  opacity: 1;
-}
-.rs-btn:active {
-  transform: scale(0.96);
-}
-.rs-btn--sm {
-  padding: 0.45rem 0.85rem;
-  font-size: 0.7rem;
-  border-radius: 0.55rem;
-  gap: 0.35rem;
-}
-.rs-btn--block {
-  width: 100%;
-}
-.rs-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-  transform: none;
-}
-.rs-btn--primary {
-  background-color: #4f46e5;
-  background-image: linear-gradient(135deg, #6366f1 0%, #8b5cf6 50%, #a855f7 100%);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  color: #fff;
-  box-shadow: 0 4px 16px rgba(108, 92, 231, 0.35), 0 1px 3px rgba(0, 0, 0, 0.1);
-}
-.rs-btn--primary:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 8px 28px rgba(108, 92, 231, 0.45),
-    0 2px 6px rgba(0, 0, 0, 0.12);
-}
-.rs-btn--ghost {
-  background: var(--c-bg-3);
-  color: var(--c-fg-2);
-  border: 1px solid var(--c-border);
-}
-.rs-btn--ghost:hover {
-  background: var(--c-bg-2);
-  border-color: var(--c-accent);
-  color: var(--c-fg);
-  transform: translateY(-1px);
-}
-.rs-live-carousel-actions .rs-btn--ghost {
-  background: rgba(255, 255, 255, 0.08);
-  color: rgba(255, 255, 255, 0.85);
-  border: 1px solid rgba(255, 255, 255, 0.15);
-  backdrop-filter: blur(8px);
-}
-.rs-live-carousel-actions .rs-btn--ghost:hover {
-  background: rgba(255, 255, 255, 0.15);
-  border-color: rgba(255, 255, 255, 0.25);
-  color: #fff;
-  transform: translateY(-1px);
-}
-
-@keyframes rsPulse {
-  0%,
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.45;
-    transform: scale(0.75);
-  }
-}
 .rs-live-batch-hint {
   margin: 0 1rem 0.9rem;
   font-size: 0.72rem;
@@ -545,11 +424,6 @@ watch(
   text-decoration: underline;
   font-family: inherit;
 }
-@media (prefers-reduced-motion: reduce) {
-  .rs-live-dot {
-    animation: none;
-  }
-}
 @media (max-width: 480px) {
   .rs-live-carousel-body {
     aspect-ratio: auto;
@@ -562,9 +436,6 @@ watch(
     max-height: min(62vh, 460px);
     max-height: min(62dvh, 460px);
   }
-  .rs-card {
-    border-radius: var(--r-lg);
-  }
   .rs-live-carousel-hd {
     padding: 0.5rem 0.625rem;
   }
@@ -574,12 +445,15 @@ watch(
   }
   .rs-live-toggle-btn {
     padding: 0.2rem 0.4rem;
-    font-size: 0.6rem;
+    font-size: 0.625rem;
   }
   .rs-live-nav {
     width: 2rem;
     height: 2rem;
     font-size: 0.75rem;
+  }
+  .rs-live-bulk-bar {
+    flex-direction: column;
   }
 }
 </style>

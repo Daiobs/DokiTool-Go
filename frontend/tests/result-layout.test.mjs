@@ -251,7 +251,7 @@ test('hidden details remeasure on language, selected quality, title wrapping and
       resultData: { ...video, source_url: 'https://www.douyin.com/video/456' } };
     await view.flush();
     assert.equal(view.baseline()['--rs-details-column-height'], '562px', 'a new result replaces the previous baseline');
-    assert.ok(!hasClass(view.details(), 'rs-tab-panel--measure'), 'a new result opens its visible details');
+    assert.ok(hasClass(view.details(), 'rs-tab-panel--measure'), 'multi-quality new result opens backup quality tab while keeping details baseline measurement accurate');
   } finally { view.app.unmount(); }
 });
 
@@ -359,7 +359,7 @@ test('no-default item with selectable variants enables 请先选择画质 CTA to
     assert.equal(Boolean(primaryBtn().props.disabled), false);
     assert.equal(primaryBtn().props['data-select-quality-first'], true);
     assert.equal(textOf(primaryBtn()), '请先选择画质');
-    assert.equal(view.elements('rs-backup-item').length, 0, 'starts on details tab');
+    assert.equal(view.elements('rs-backup-item').length, 2, 'no-default multi-variant result opens quality picker directly without auto-selecting');
 
     // 3. Clicking 请先选择画质 opens the quality tab and emits prompt-select-quality WITHOUT starting an unchosen download
     primaryBtn().props.onClick();
@@ -2689,4 +2689,145 @@ test('Post-#68 Batch 1A: ExtensionDownloadModal switches between 2-step overwrit
   assert.match(liveUpgradeHtml, /data-extension-modal-mode="upgrade"/);
   assert.ok(liveUpgradeHtml.includes(`从 v${LATEST_EXT_VER} 升级至 v9.9.9（保留任务历史与设置）`));
   assert.equal(countStepItems(liveUpgradeHtml), 2);
+});
+
+test('UX & a11y polish: ProgressModal removed, SEO landing dedup, footer anchors, dark icon invert, smart default tab, a11y copy rows, modal focus trap & P3 copy closeout', async () => {
+  const { existsSync, readFileSync } = await import('node:fs');
+  const { resolve, dirname } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const testsDir = dirname(fileURLToPath(import.meta.url));
+  const srcRoot = resolve(testsDir, '../src');
+  const repoRoot = resolve(testsDir, '../..');
+
+  assert.equal(existsSync(resolve(srcRoot, 'components/ProgressModal.vue')), false, 'unused ProgressModal.vue must be removed');
+  assert.equal(existsSync(resolve(srcRoot, 'components/ParticlesCanvas.vue')), true, 'original homepage ParticlesCanvas.vue aesthetic preserved');
+
+  const appSrc = readFileSync(resolve(srcRoot, 'App.vue'), 'utf8');
+  assert.match(appSrc, /<PlatformGrid\s+v-if="!activePlatformId \|\| !platformLanding"/, 'SEO platform landing pages must not duplicate PlatformGrid');
+
+  const gridSrc = readFileSync(resolve(srcRoot, 'components/PlatformGrid.vue'), 'utf8');
+  assert.match(gridSrc, /platform-icon-img--invert/, 'PlatformGrid must adapt dark monochrome icons (TikTok/X/Tumblr)');
+
+  const footerSrc = readFileSync(resolve(srcRoot, 'components/FooterSection.vue'), 'utf8');
+  assert.match(footerSrc, /onSectionAnchorClick/, 'FooterSection must fix cross-route section anchors');
+
+  const resultSrc = readFileSync(resolve(srcRoot, 'components/ResultSection.vue'), 'utf8');
+  assert.doesNotMatch(resultSrc, /rs-copy-toast/, 'ResultSection must retire .rs-copy-toast in favor of ToastContainer');
+  assert.match(resultSrc, /resolveDefaultTab/, 'ResultSection must compute smart default tab');
+  assert.match(resultSrc, /result-new-parse-btn/, 'ResultSection must offer quick re-parse button');
+  assert.match(resultSrc, /:avoid-bottom-right="hasDownloads"/, 'CapabilityUpgradeNotice must dodge active DownloadCard');
+
+  const upgradeNoticeSrc = readFileSync(resolve(srcRoot, 'components/result/CapabilityUpgradeNotice.vue'), 'utf8');
+  assert.match(upgradeNoticeSrc, /rs-upgrade-notice--avoid-br/, 'CapabilityUpgradeNotice must apply dodge layout class');
+
+  const sidebarSrc = readFileSync(resolve(srcRoot, 'components/result/ResultDetailsSidebar.vue'), 'utf8');
+  assert.match(sidebarSrc, /itemType === "live_photo" \|\| itemType === "live"/, 'ResultDetailsSidebar must suppress empty duration on live_photo items');
+  assert.match(sidebarSrc, /@keydown\.enter\.prevent/, 'ResultDetailsSidebar must handle Enter on copyable items');
+  assert.match(sidebarSrc, /@keydown\.space\.prevent/, 'ResultDetailsSidebar must handle Space on copyable items');
+  assert.match(sidebarSrc, /role="button"\s+tabindex="0"/, 'ResultDetailsSidebar copyables must be keyboard focusable');
+
+  const modalSrc = readFileSync(resolve(srcRoot, 'components/ExtensionDownloadModal.vue'), 'utf8');
+  assert.match(modalSrc, /handleKeydown[\s\S]*e\.key === "Tab"/, 'ExtensionDownloadModal must trap Tab focus');
+  assert.match(modalSrc, /<details\b/, 'ExtensionDownloadModal must collapse secondary technical notes into <details> for one-screen desktop fit');
+
+  // Smart default tab runtime behavior: multi-quality -> backup, single-variant+subtitles -> subtitles, plain single-variant -> info
+  const textOf = node => [node.text || '', ...(node.children || []).map(textOf)].join('');
+  const multiQualityData = {
+    platform: 'douyin',
+    content_id: 'SmartTabMQ1',
+    title: 'Multi Quality Default Tab Check',
+    source_url: 'https://www.douyin.com/video/SmartTabMQ1',
+    default_item_id: 'v1',
+    items: [
+      {
+        id: 'v1',
+        type: 'video',
+        state: 'ready',
+        default: { variant_id: 'v-720', url: 'https://media.test/720.mp4' },
+        variants: [
+          fileVariant('v-1080', 'https://media.test/1080.mp4', { width: 1920, height: 1080 }),
+          fileVariant('v-720', 'https://media.test/720.mp4', { width: 1280, height: 720 }),
+        ],
+      },
+    ],
+  };
+  validateMediaEnvelope({ schema_version: '1.0', code: 'OK', data: multiQualityData });
+  const mountedMQ = await mount(multiQualityData);
+  try {
+    const activeTabs = mountedMQ.elements('rs-tab--on');
+    assert.ok(activeTabs.length >= 1, 'active tab should render');
+    assert.match(textOf(activeTabs[0]), /画质/, 'multi-quality result should default to backup/quality tab');
+  } finally {
+    mountedMQ.app.unmount();
+  }
+
+  const subtitleOnlyData = {
+    platform: 'youtube',
+    content_id: 'SmartTabSub1',
+    title: 'Subtitle Default Tab Check',
+    source_url: 'https://www.youtube.com/watch?v=SmartTabSub1',
+    default_item_id: 'v1',
+    items: [
+      {
+        id: 'v1',
+        type: 'video',
+        state: 'ready',
+        default: { variant_id: 'v-720', url: 'https://media.test/720.mp4' },
+        variants: [
+          fileVariant('v-720', 'https://media.test/720.mp4', { width: 1280, height: 720 }),
+        ],
+      },
+    ],
+    attachments: [
+      {
+        id: 'sub-en',
+        role: 'subtitle',
+        title: 'English',
+        language: 'en',
+        track_kind: 'manual',
+        resource: {
+          id: 'r-sub-en',
+          role: 'subtitle',
+          metadata: { format: 'vtt' },
+          delivery: {
+            kind: 'file',
+            sources: [{ id: 's-sub-en', url: 'https://media.test/en.vtt', access: 'direct' }],
+          },
+        },
+      },
+    ],
+  };
+  validateMediaEnvelope({ schema_version: '1.0', code: 'OK', data: subtitleOnlyData });
+  const mountedSub = await mount(subtitleOnlyData);
+  try {
+    const activeTabs = mountedSub.elements('rs-tab--on');
+    assert.ok(activeTabs.length >= 1, 'active tab should render for subtitle result');
+    assert.match(textOf(activeTabs[0]), /字幕/, 'single-variant result with subtitles should default to subtitles tab');
+  } finally {
+    mountedSub.app.unmount();
+  }
+
+  const liveNoDurData = {
+    platform: 'xiaohongshu',
+    content_id: 'LiveNoDur1',
+    title: 'LivePhoto Empty Duration Check',
+    source_url: 'https://www.xiaohongshu.com/explore/LiveNoDur1',
+    default_item_id: liveItem.id,
+    items: [liveItem],
+  };
+  validateMediaEnvelope({ schema_version: '1.0', code: 'OK', data: liveNoDurData });
+  const mountedLive = await mount(liveNoDurData);
+  try {
+    const keys = mountedLive.elements('rs-info-key').map(textOf);
+    assert.equal(keys.includes('时长'), false, 'live_photo with no duration must hide empty duration row');
+  } finally {
+    mountedLive.app.unmount();
+  }
+
+  // P3 legacy copy closeout (MonitorApp.vue 2 places + docs/openapi.json 1 place)
+  const monitorSrc = readFileSync(resolve(srcRoot, 'monitor/MonitorApp.vue'), 'utf8');
+  assert.doesNotMatch(monitorSrc, /仅排除\s*400\/401\/429\/403/, 'MonitorApp must use updated 剔除口径');
+  assert.doesNotMatch(monitorSrc, /含 400\/401\/429\/403、不计/, 'MonitorApp must use accurate J-R1/J-R2 SLA wording');
+  const openapiSrc = readFileSync(resolve(repoRoot, 'docs/openapi.json'), 'utf8');
+  assert.doesNotMatch(openapiSrc, /合成计数（400\/401\/429\/403/, 'docs/openapi.json must drop legacy synthetic_by_code description');
 });

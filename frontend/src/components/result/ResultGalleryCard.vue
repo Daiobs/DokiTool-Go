@@ -299,7 +299,9 @@ onUnmounted(() => {
         <AppIcon class="fas fa-download"></AppIcon>
         <span>{{
           imageItems.length > 1
-            ? `${t(locale, "allImagesZip")} (${imageItems.length})`
+            ? (locale === "en"
+                ? `Download All ${imageItems.length} Images (ZIP)`
+                : `打包下载全部 ${imageItems.length} 张图片 (ZIP)`)
             : `${t(locale, "allImages")} (${imageItems.length})`
         }}</span>
       </button>
@@ -381,75 +383,11 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.rs-card {
-  background: var(--c-bg-elevated);
-  border: 1px solid var(--c-border);
-  border-radius: var(--r-xl);
-  box-shadow: var(--sh-md);
-  overflow: hidden;
-  transition: all var(--t-base);
-  position: relative;
-}
-.rs-card::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 2px;
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    rgba(108, 92, 231, 0.4) 20%,
-    rgba(168, 85, 247, 0.3) 50%,
-    rgba(236, 72, 153, 0.3) 80%,
-    transparent 100%
-  );
-  opacity: 0;
-  transition: opacity var(--t-base);
-}
-.rs-card:hover {
-  box-shadow: var(--sh-xl);
-  transform: translateY(-2px);
-}
-.rs-card:hover::before {
-  opacity: 1;
-}
-.rs-card-hd {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-  padding: 0.875rem 1.125rem;
-  background: var(--c-bg-2);
-  border-bottom: 1px solid var(--c-border);
-  font-size: 0.8125rem;
-  font-weight: 600;
-  color: var(--c-fg-2);
-}
-.rs-card-hd-left {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-}
-.rs-card-icon {
-  font-size: 0.875rem;
-  color: var(--c-accent);
-}
-.rs-card-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-  justify-content: center;
-  padding: 0.875rem 1.125rem;
-  border-top: 1px solid var(--c-border-2);
-}
 .rs-count-tag {
-  font-size: 0.6875rem;
-  padding: 0.15rem 0.55rem;
+  font-size: 0.7rem;
+  padding: 0.18rem 0.6rem;
   border-radius: 999px;
-  background: rgba(236, 72, 153, 0.08);
+  background: var(--dt-pink-soft, rgba(219, 39, 119, 0.09));
   color: var(--c-accent-3);
   font-weight: 600;
 }
@@ -495,19 +433,17 @@ onUnmounted(() => {
   border: 1px solid var(--c-border);
   padding: 0;
   background: var(--c-bg-3);
-  transition: transform var(--t-base), box-shadow var(--t-base);
+  transition: border-color var(--t-fast);
 }
 .rs-gallery--1 .rs-gallery-item {
   width: 100%;
   aspect-ratio: var(--rs-single-img-ratio, 4/3);
   max-height: 70vh;
   max-height: 70dvh;
-  transition: aspect-ratio var(--t-base), transform var(--t-base),
-    box-shadow var(--t-base);
+  transition: aspect-ratio var(--t-fast), border-color var(--t-fast);
 }
 .rs-gallery-item:hover {
-  transform: translateY(-2px);
-  box-shadow: var(--sh-xl);
+  border-color: var(--c-accent);
 }
 .rs-gallery-item:focus-within {
   outline: 2px solid var(--c-accent);
@@ -533,7 +469,7 @@ onUnmounted(() => {
   padding: 0.3rem 0.55rem;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.24);
-  background: rgba(15, 23, 42, 0.78);
+  background: rgba(11, 17, 32, 0.82);
   color: #ffffff;
   font-size: 0.6875rem;
   font-weight: 600;
@@ -567,66 +503,20 @@ onUnmounted(() => {
   color: #fff;
   font-size: 1.25rem;
   opacity: 0;
-  transition: all var(--t-base);
+  transition: opacity var(--t-fast), background var(--t-fast);
 }
 .rs-gallery-item:hover .rs-gallery-mask {
   background: rgba(0, 0, 0, 0.35);
   opacity: 1;
 }
 
-.rs-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.5rem;
-  padding: 0.65rem 1.25rem;
-  font-size: 0.7875rem;
-  font-weight: 600;
-  border-radius: var(--r-lg, 1rem);
-  border: none;
-  cursor: pointer;
-  font-family: inherit;
-  transition: all var(--t-base, 220ms cubic-bezier(0.4, 0, 0.2, 1));
-  white-space: nowrap;
-  line-height: 1.4;
-  position: relative;
-  overflow: hidden;
-}
-.rs-btn::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(135deg, rgba(255, 255, 255, 0.1) 0%, transparent 50%);
-  opacity: 0;
-  transition: opacity var(--t-base, 220ms cubic-bezier(0.4, 0, 0.2, 1));
-}
-.rs-btn:hover::before {
-  opacity: 1;
-}
-.rs-btn:active {
-  transform: scale(0.96);
-}
-.rs-btn--primary {
-  background-color: #4f46e5;
-  background-image: linear-gradient(135deg, #6366f1 0%, #8b5cf6 50%, #a855f7 100%);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  color: #fff;
-  box-shadow: 0 4px 16px rgba(108, 92, 231, 0.35), 0 1px 3px rgba(0, 0, 0, 0.1);
-}
-.rs-btn--primary:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 8px 28px rgba(108, 92, 231, 0.45),
-    0 2px 6px rgba(0, 0, 0, 0.12);
-}
-
 .rs-modal {
-  --t-fast: 150ms cubic-bezier(0.4, 0, 0.2, 1);
-  --t-base: 220ms cubic-bezier(0.4, 0, 0.2, 1);
-  --r-lg: 1rem;
+  --t-fast: 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  --r-lg: 0.875rem;
   position: fixed;
   inset: 0;
   z-index: 10000;
-  background: rgba(0, 0, 0, 0.96);
+  background: rgba(6, 9, 19, 0.96);
   backdrop-filter: blur(10px);
   display: flex;
   align-items: center;
@@ -713,12 +603,6 @@ onUnmounted(() => {
   flex-shrink: 0;
 }
 @media (max-width: 480px) {
-  .rs-card {
-    border-radius: var(--r-lg);
-  }
-  .rs-card-hd {
-    padding: 0.65rem 0.875rem;
-  }
   .rs-card-actions {
     padding: 0.65rem 0.875rem;
   }

@@ -37,7 +37,7 @@ test('built homepage contains the actual content, local visuals and honest contr
     const escapedAlt = platform.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     assert.match(
       supportedSection,
-      new RegExp(`<img[^>]*alt="${escapedAlt}"[^>]*class="platform-icon-img"`),
+      new RegExp(`<img[^>]*alt="${escapedAlt}"[^>]*class="[^"]*\\bplatform-icon-img\\b[^"]*"`),
       `prerendered Supported_Platforms must render brand artwork <img> for core platform ${platform.id} (${platform.name})`,
     );
   }

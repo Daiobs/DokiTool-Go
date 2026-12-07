@@ -122,7 +122,10 @@ const handleNavClick = (event, link) => {
   closeMobileMenu()
   if (link.href && link.href.startsWith('#')) {
     event?.preventDefault?.()
-    if (props.activeRouteKind === 'extension' && link.href !== '#faq' && link.href !== '#ours') {
+    const needsHome =
+      link.href !== '#ours' &&
+      (props.activeRouteKind === 'extension' || Boolean(props.activePlatformId))
+    if (needsHome) {
       emit('navigate-route', {
         locale: props.locale === 'en' ? 'en' : 'zh-CN',
         platformId: null,
@@ -134,7 +137,7 @@ const handleNavClick = (event, link) => {
       if (element) {
         element.scrollIntoView({ behavior: 'smooth', block: 'start' })
       }
-    }, 120)
+    }, needsHome ? 160 : 40)
   }
 }
 
