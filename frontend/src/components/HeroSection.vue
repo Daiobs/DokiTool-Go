@@ -96,11 +96,11 @@ const handleClearInput = () => {
 
 const content = {
   'zh-CN': {
-    badge: 'DokiTool · 支持 16 个主流平台',
-    title1: '视频与图集',
-    title2: '免费',
-    title3: '去水印',
-    desc: '粘贴链接或口令，免费下载无水印视频、原图集、实况照片与字幕，支持抖音、小红书、B站、YouTube 等 16 个平台，免登录、打开即用。',
+    badge: 'DokiTool · 多平台解析',
+    title1: '轻松解析',
+    title2: '无水印',
+    title3: '视频',
+    desc: '抖音 4K 无水印原画网页直接下载，同时支持小红书、快手、B站、YouTube 等 16 个平台的视频、原图集、实况与字幕——完全免费、免登录、打开即用。',
     feature1: '完全免费',
     feature2: '无水印原画',
     feature3: '免登录直用',
@@ -129,11 +129,11 @@ const content = {
     ]
   },
   'en': {
-    badge: 'DokiTool · 16 Platforms Supported',
+    badge: 'DokiTool · Multi-Platform',
     title1: 'Watermark-Free',
     title2: ' Video & Photo ',
     title3: 'Downloader',
-    desc: 'Paste a public share link or copied share text to download watermark-free videos, photo albums, Live Photos, and subtitles across 16 platforms including YouTube, TikTok, Instagram, Douyin, and Xiaohongshu—free, with no sign-up required.',
+    desc: 'Download Douyin 4K watermark-free right in your browser, plus videos, photo albums, Live Photos, and subtitles across 16 platforms including YouTube, TikTok, Instagram, and Xiaohongshu—free, with no login required.',
     feature1: '100% Free',
     feature2: 'Watermark-Free',
     feature3: 'No Login',

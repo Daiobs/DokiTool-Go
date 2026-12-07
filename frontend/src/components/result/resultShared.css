@@ -61,8 +61,8 @@
   --dt-shadow-card: none;
 }
 
-/* Zero-specificity :where(...) base primitives so child component <style scoped> overrides always win cleanly */
-:where(.rs .rs-card) {
+/* Single-class (0,1,0) :where(<scope>) .rs-* primitives: strictly beats unlayered Tailwind Preflight (0,0,1) while yielding to child <style scoped> overrides (0,2,0+) */
+:where(.rs) .rs-card {
   background: var(--c-bg-elevated);
   border: 1px solid var(--c-border);
   border-radius: var(--r-xl);
@@ -72,7 +72,7 @@
   position: relative;
 }
 
-:where(.rs .rs-card-hd) {
+:where(.rs) .rs-card-hd {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -86,18 +86,18 @@
   color: var(--c-fg-2);
 }
 
-:where(.rs .rs-card-hd-left) {
+:where(.rs) .rs-card-hd-left {
   display: flex;
   align-items: center;
   gap: 0.5rem;
 }
 
-:where(.rs .rs-card-icon) {
+:where(.rs) .rs-card-icon {
   font-size: 0.875rem;
   color: var(--c-accent);
 }
 
-:where(.rs .rs-card-actions) {
+:where(.rs) .rs-card-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 0.5rem;
@@ -106,7 +106,7 @@
   border-top: 1px solid var(--c-border-2);
 }
 
-:where(.rs .rs-btn, .rs-modal .rs-btn, .rs-upgrade-notice .rs-btn) {
+:where(.rs, .rs-modal, .rs-upgrade-notice) .rs-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -205,10 +205,10 @@
 }
 
 @media (max-width: 480px) {
-  :where(.rs .rs-card) {
+  :where(.rs) .rs-card {
     border-radius: var(--r-lg);
   }
-  :where(.rs .rs-card-hd) {
+  :where(.rs) .rs-card-hd {
     padding: 0.65rem 0.875rem;
   }
 }

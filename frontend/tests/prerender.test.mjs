@@ -15,7 +15,7 @@ test('built homepage contains the actual content, local visuals and honest contr
     html,
     /<div id="app" data-prerendered="true" data-locale="zh-CN" data-landing-chunk-zh="\/assets\/platformLandingContent\.zh-[^"]+\.js" data-landing-chunk-en="\/assets\/platformLandingContent\.en-[^"]+\.js" data-landing-section-chunk="\/assets\/PlatformLandingSection-[^"]+\.js" data-extension-guide-chunk="\/assets\/ExtensionGuidePage-[^"]+\.js"><div/,
   );
-  for (const content of ['视频与图集', '去水印', '免费', '支持的平台', '解析教程', 'DokiTool']) assert.ok(html.includes(content), `prerendered homepage missing expected copy: ${content}`);
+  for (const content of ['DokiTool · 多平台解析', '轻松解析', '无水印', '抖音 4K', '免费', '支持的平台', '解析教程', 'DokiTool']) assert.ok(html.includes(content), `prerendered homepage missing expected copy: ${content}`);
   const headerAndHeroEnd = html.indexOf('id="Supported_Platforms"');
   assert.ok(headerAndHeroEnd > 0, 'prerendered HTML must contain Supported_Platforms');
   const l1Html = html.slice(html.indexOf('<header'), headerAndHeroEnd);

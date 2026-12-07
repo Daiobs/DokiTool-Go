@@ -2745,9 +2745,15 @@ test('UX & a11y polish (Round 1 + Round 2): P1-1..P1-4, P2-1, GEO Header/Footer 
   const playlistSrc = readFileSync(resolve(srcRoot, 'components/VideoPlaylist.vue'), 'utf8');
   assert.match(playlistSrc, /\.vlib-card:focus-visible\s*\{[\s\S]*var\(--dt-focus-ring,\s*rgba\(/, 'VideoPlaylist focus ring must keep concrete fallback');
 
-  // P1-2: resultShared.css uses low-specificity :where(...) base wrappers so scoped child overrides win
-  assert.match(sharedCss, /:where\(\.rs \.rs-card-actions\)\s*\{/, 'resultShared.css .rs-card-actions must stay 0-specificity so mobile child padding wins');
-  assert.match(sharedCss, /:where\(\.rs \.rs-btn,\s*\.rs-modal \.rs-btn,\s*\.rs-upgrade-notice \.rs-btn\)\s*\{/, 'resultShared.css .rs-btn base must stay 0-specificity so CapabilityUpgradeNotice white-space:normal wins');
+  // P1-2 & P1-R2-1: resultShared.css keeps base primitives at exact (0,1,0) via :where(<scope>) .rs-*
+  // so they strictly beat unlayered Tailwind Preflight element resets (0,0,1) while yielding to child <style scoped> overrides (0,2,0+)
+  assert.doesNotMatch(
+    sharedCss,
+    /:where\([^)]*\.rs-(?:btn|card|card-hd|card-actions)\b[^)]*\)\s*\{/,
+    'resultShared.css must never wrap .rs-btn/.rs-card* inside :where(...) at (0,0,0), which loses to Tailwind Preflight button resets (0,0,1)',
+  );
+  assert.match(sharedCss, /:where\(\.rs\) \.rs-card-actions\s*\{/, 'resultShared.css .rs-card-actions must sit at (0,1,0) so scoped child mobile padding (0,2,0) wins');
+  assert.match(sharedCss, /:where\(\.rs,\s*\.rs-modal,\s*\.rs-upgrade-notice\) \.rs-btn\s*\{/, 'resultShared.css .rs-btn base must sit at (0,1,0) to beat Tailwind Preflight button (0,0,1) while yielding to CapabilityUpgradeNotice scoped CTA (0,2,0)');
   assert.match(sharedCss, /:where\(\.rs\) \.rs-btn--ghost:hover:not\(:disabled\)\s*\{/, 'resultShared.css ghost hover must stay below ResultLivePhotoCard scoped hover specificity');
 
   const resultSrc = readFileSync(resolve(srcRoot, 'components/ResultSection.vue'), 'utf8');
@@ -2822,9 +2828,11 @@ test('UX & a11y polish (Round 1 + Round 2): P1-1..P1-4, P2-1, GEO Header/Footer 
 
   const heroSrc = readFileSync(new URL('../src/components/HeroSection.vue', import.meta.url), 'utf8');
   const heroContentBlock = heroSrc.slice(heroSrc.indexOf('const content = {'), heroSrc.indexOf('const getContent'));
-  assert.match(heroContentBlock, /title1:\s*'视频与图集'/, 'ZH Hero H1 must cover video and photo albums');
-  assert.match(heroContentBlock, /title2:\s*'免费'/, 'ZH Hero H1 must highlight free usage');
-  assert.match(heroContentBlock, /title3:\s*'去水印'/, 'ZH Hero H1 must highlight watermark removal');
+  assert.match(heroContentBlock, /badge:\s*'DokiTool · 多平台解析'/, 'ZH Hero badge should keep concise original phrasing');
+  assert.match(heroContentBlock, /title1:\s*'轻松解析'/, 'ZH Hero H1 must preserve original verb-first slogan rhythm');
+  assert.match(heroContentBlock, /title2:\s*'无水印'/, 'ZH Hero H1 must highlight watermark-free value');
+  assert.match(heroContentBlock, /title3:\s*'视频'/, 'ZH Hero H1 must cover full video scope without narrow short-video limit');
+  assert.match(heroContentBlock, /抖音 4K 无水印原画网页直接下载/, 'ZH Hero subhead must lead with Douyin 4K pure-browser flagship hook');
   assert.match(heroContentBlock, /title3:\s*'Downloader'/, 'EN Hero H1 must use high-intent Downloader term');
   assert.doesNotMatch(heroContentBlock, /Free\s+Watermark-Free/i, 'EN Hero H1 must avoid Free Watermark-Free repetition');
   assert.doesNotMatch(heroContentBlock, /cookie|MV3|DASH|无损合流|纯网页开箱即用|短视频|无限制|[!！]/i, 'Hero L1 copy must stay jargon-free and calm');
