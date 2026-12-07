@@ -4,6 +4,7 @@ import { attachmentFormat } from "../../public/downloads/media-format.js";
 import { openSource } from "./native";
 import { resolveDecodedLength } from "../../public/downloads/decoded-length.js";
 import { isMobileBrowser } from "../ssr/initialState";
+import { formatDownloadText } from "../utils/downloadI18n";
 
 const IDLE_TIMEOUT_MS = 30000;
 export const MOBILE_BLOB_MAX_BYTES = 150 * 1024 * 1024;
@@ -111,7 +112,7 @@ export async function downloadBlob(request: DownloadRequest, signal: AbortSignal
   try {
     release = await acquire(signal);
     const routes = [...new Set([request.url, ...request.routes])].slice(0, 3);
-    let failure: unknown = new Error("没有可用的下载线路");
+    let failure: unknown = new Error(formatDownloadText("err_no_download_route", request.locale));
     for (const route of routes) {
       throwIfAborted(signal);
       const controller = new AbortController();
@@ -132,12 +133,12 @@ export async function downloadBlob(request: DownloadRequest, signal: AbortSignal
         const { total, totalIsExact } = resolveDecodedLength(response, request.sourceSizes?.[url]);
         const isMobile = isMobileBrowser();
         if (isMobile && total > MOBILE_BLOB_MAX_BYTES) {
-          throw new RangeError("文件体积超过移动端内存安全上限（150 MB），请点击「打开源链接」由系统浏览器直接保存");
+          throw new RangeError(formatDownloadText("err_mobile_blob_single_limit", request.locale));
         }
         if (isMobile && (retainedBlobBytes >= MOBILE_BLOB_TOTAL_BUDGET_BYTES || (total > 0 && retainedBlobBytes + total > MOBILE_BLOB_TOTAL_BUDGET_BYTES))) {
           const overflow = Math.max(1, retainedBlobBytes + total - MOBILE_BLOB_TOTAL_BUDGET_BYTES);
           const waitSec = estimateMobileBudgetWaitSeconds(overflow);
-          throw new RangeError(`移动端浏览器仍有刚保存的大文件尚未释放内存（总预算 180 MB），请等待约 ${waitSec} 秒后再试，或点击「打开源链接」直接保存`);
+          throw new RangeError(formatDownloadText("err_mobile_blob_budget_retained", request.locale, { sec: waitSec }));
         }
         const { filename, mime: type } = attachmentFormat(request.filename, response.headers.get("content-type"), request.formatMime);
         reader = response.body.getReader();
@@ -164,11 +165,11 @@ export async function downloadBlob(request: DownloadRequest, signal: AbortSignal
           loaded += value.byteLength;
           lastReceivedAt = Date.now();
           if (isMobile && loaded > MOBILE_BLOB_MAX_BYTES) {
-            throw new RangeError("文件体积超过移动端内存安全上限（150 MB），请点击「打开源链接」由系统浏览器直接保存");
+            throw new RangeError(formatDownloadText("err_mobile_blob_single_limit", request.locale));
           }
           if (isMobile && retainedBlobBytes + loaded > MOBILE_BLOB_TOTAL_BUDGET_BYTES) {
             const waitSec = estimateMobileBudgetWaitSeconds(retainedBlobBytes + loaded - MOBILE_BLOB_TOTAL_BUDGET_BYTES);
-            throw new RangeError(`移动端浏览器累计待释放内存超过安全上限（180 MB），请等待约 ${waitSec} 秒后再试，或点击「打开源链接」直接保存`);
+            throw new RangeError(formatDownloadText("err_mobile_blob_budget_total", request.locale, { sec: waitSec }));
           }
           if (total && loaded > total) throw new Error("下载内容超过声明大小，文件不完整或响应异常");
           // Fetch owns a distinct byte chunk; avoid an extra whole-file copy before Blob construction.

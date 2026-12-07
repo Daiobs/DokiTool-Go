@@ -269,11 +269,11 @@ export async function runYouTubeHelperParse(ctx: {
   let extState: Awaited<ReturnType<typeof pingInstalledExtension>> | null =
     null;
   try {
-    extState = await pingExt({ cacheTtlMs: 3000 });
+    extState = await pingExt({ cacheTtlMs: 3000, signal: ctx.signal });
   } catch {
     extState = null;
   }
-  if (!isCurrent()) return;
+  if (!isCurrent() || ctx.signal.aborted) return;
 
   const extEnv: ClientCapabilityEnvironment = {
     extensionConnected: Boolean(extState?.connected),
@@ -293,12 +293,23 @@ export async function runYouTubeHelperParse(ctx: {
     try {
       resp = await parseViaExt(videoId, {
         locale: ctx.locale === "en" ? "en" : "zh-CN",
+        signal: ctx.signal,
+        onWaitingPreviousCancel: () => {
+          if (isCurrent()) {
+            ctx.onStageChange?.(
+              1,
+              ctx.locale === "en"
+                ? "Waiting for previous cancelled extension parse to release slot…"
+                : "正在等待上一次已取消的扩展解析释放通道…",
+            );
+          }
+        },
       });
     } finally {
       clearTimeout(stage2Timer);
       clearTimeout(stage3Timer);
     }
-    if (!isCurrent()) return;
+    if (!isCurrent() || ctx.signal.aborted || (!resp.ok && resp.code === "ABORTED")) return;
 
     if (resp.ok && resp.data?.media) {
       const normalized = withTbvideoItems(resp.data.media);
@@ -571,11 +582,11 @@ export async function runTikTokHelperParse(ctx: {
   let extState: Awaited<ReturnType<typeof pingInstalledExtension>> | null =
     null;
   try {
-    extState = await pingExt({ cacheTtlMs: 3000 });
+    extState = await pingExt({ cacheTtlMs: 3000, signal: ctx.signal });
   } catch {
     extState = null;
   }
-  if (!isCurrent()) return;
+  if (!isCurrent() || ctx.signal.aborted) return;
 
   const extEnv: ClientCapabilityEnvironment = {
     extensionConnected: Boolean(extState?.connected),
@@ -595,11 +606,22 @@ export async function runTikTokHelperParse(ctx: {
     try {
       resp = await parseViaExt(url, {
         locale: isEn ? "en" : "zh-CN",
+        signal: ctx.signal,
+        onWaitingPreviousCancel: () => {
+          if (isCurrent()) {
+            ctx.onStageChange?.(
+              1,
+              isEn
+                ? "Waiting for previous cancelled extension parse to release slot…"
+                : "正在等待上一次已取消的扩展解析释放通道…",
+            );
+          }
+        },
       });
     } finally {
       clearTimeout(stage2Timer);
     }
-    if (!isCurrent()) return;
+    if (!isCurrent() || ctx.signal.aborted || (!resp.ok && resp.code === "ABORTED")) return;
 
     if (resp.ok && resp.data?.media) {
       ctx.onExtensionAction?.("");

@@ -93,4 +93,13 @@ func TestEJS090PrototypeInheritanceHelperAndPoolCompatibility(t *testing.T) {
 	if gotN2["n_probe_79"] != "PROTO_N_n_probe_79" || gotSig2["abcd"] != "SOLVED_SIG_dcba" {
 		t.Fatalf("oneshot solve mismatch: n=%v sig=%v", gotN2, gotSig2)
 	}
+
+	// Verify Muse Low-A2 cleanup: bundle glue enforces native structuredClone fail-closed
+	// and never ships the semantically broken JSON.parse(JSON.stringify(...)) polyfill.
+	if strings.Contains(poolSB.bundleJS, "JSON.parse(JSON.stringify") {
+		t.Fatal("ejs bundle glue must not contain JSON.parse(JSON.stringify) structuredClone polyfill")
+	}
+	if !strings.Contains(poolSB.bundleJS, "Missing native structuredClone runtime support") {
+		t.Fatal("ejs bundle glue must fail closed if native structuredClone is unavailable")
+	}
 }

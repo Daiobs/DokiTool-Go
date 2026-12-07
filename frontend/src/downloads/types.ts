@@ -17,6 +17,8 @@ export interface DownloadRequest {
   filename: string;
   /** From the selected file's evidenced format, independent of the CDN's Content-Type. */
   formatMime?: string;
+  /** Optional Web UI locale (`zh-CN` | `en`) for localized user-facing transport errors. */
+  locale?: string;
   startedAt?: number;
   probe?: SourceProbe;
   /** Only the fixed-host verified-range Worker may receive this request. */

@@ -1266,6 +1266,207 @@ exec /bin/ln "$@"
             self.assertEqual(rb_ok.returncode, 0, msg=f"stdout:\n{rb_ok.stdout}\nstderr:\n{rb_ok.stderr}")
             self.assertIn(OLD_SHA, (sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8"))  # type: ignore[operator]
 
+    def test_allowlist_runtime_pins_preflight_blocks_secrets_and_fails_closed_before_cutover(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sb = self._setup_sandbox(tmp, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+
+            # Write BOTH allowlisted runtime-pin keys and production-like secrets into a drop-in
+            # and an EnvironmentFile. deploy.sh/rollback.sh MUST ONLY forward allowlisted keys
+            # and MUST NEVER echo secret values or leak secrets into subprocess env.
+            secret_owner = "dokitool-owner-secret-token-xyz-999"
+            secret_proxy = "http://proxyuser:supersecretpass@10.0.0.5:8080"
+            secret_api = "agent:secret-agent-key-abc-777"
+            env_file = tmp / "runtime.env"
+            env_file.write_text(
+                f"DOKITOOL_OWNER_TOKEN={secret_owner}\n"
+                f"DOKITOOL_PROXY_URL={secret_proxy}\n"
+                "DOKITOOL_YTDLP_BINARY=/opt/dokitool/yt-dlp/2026.12.06/yt-dlp\n"
+                "DOKITOOL_DENO_BINARY=/opt/dokitool/deno/2.9.8/deno\n",
+                encoding="utf-8",
+            )
+            env_file.chmod(0o600)
+            dropin_dir = Path(sb["dropin_dir"])  # type: ignore[arg-type]
+            (dropin_dir / "a21-runtime.conf").write_text(
+                "[Service]\n"
+                f"Environment=DOKITOOL_YTDLP_X_ENABLED=true DOKITOOL_API_KEYS={secret_api}\n"
+                "Environment=DOKITOOL_YOUTUBE_HELPER=true DOKITOOL_EJS_DIR=/opt/dokitool/ejs/0.9.0\n"
+                f"EnvironmentFile={env_file}\n",
+                encoding="utf-8",
+            )
+
+            # Build custom mock dokitool binaries that record received env keys on `runtime-pins --verify-env`
+            env_dump = tmp / "state" / "preflight-env.log"
+            fail_marker = tmp / "state" / "fail-preflight"
+
+            def _make_preflight_binary(sha: str) -> bytes:
+                return (
+                    "#!/usr/bin/env bash\n"
+                    f"if [ \"${{1:-}}\" = \"version\" ]; then echo '{sha}'; exit 0; fi\n"
+                    "if [ \"${1:-}\" = \"runtime-pins\" ] && [ \"${2:-}\" = \"--verify-env\" ]; then\n"
+                    f"  env | cut -d= -f1 | sort > '{env_dump}'\n"
+                    f"  if [ -f '{fail_marker}' ]; then\n"
+                    "    printf '{\"verify_env\":{\"ok\":false,\"status\":\"failed\",\"checked_count\":2,\"ytdlp\":{\"status\":\"failed\"},\"youtube_helper\":{\"status\":\"verified\"}}}\\n'\n"
+                    "    exit 1\n"
+                    "  fi\n"
+                    "  printf '{\"verify_env\":{\"ok\":true,\"status\":\"verified\",\"checked_count\":2,\"ytdlp\":{\"status\":\"verified\"},\"youtube_helper\":{\"status\":\"verified\"}}}\\n'\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "exit 0\n"
+                ).encode("utf-8")
+
+            # Update NEW_SHA artifact & manifest SHA/size + OLD_SHA installed binary
+            new_bin = _make_preflight_binary(NEW_SHA)
+            artifacts_dir = tmp / "artifacts"
+            (artifacts_dir / "dokitool").write_bytes(new_bin)
+            manifest_path = artifacts_dir / "release-manifest.json"
+            manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest_doc["artifacts"]["dokitool"]["sha256"] = _sha256_bytes(new_bin)
+            manifest_doc["artifacts"]["dokitool"]["size_bytes"] = len(new_bin)
+            manifest_path.write_text(json.dumps(manifest_doc, indent=2), encoding="utf-8")
+
+            old_bin = _make_preflight_binary(OLD_SHA)
+            old_dir = Path(sb["releases_root"]) / OLD_SHA  # type: ignore[operator]
+            (old_dir / "bin" / "dokitool").write_bytes(old_bin)
+            (old_dir / "bin" / "dokitool").chmod(0o755)
+            old_mf = json.loads((old_dir / "release-manifest.json").read_text(encoding="utf-8"))
+            old_mf["artifacts"]["dokitool"]["sha256"] = _sha256_bytes(old_bin)
+            old_mf["artifacts"]["dokitool"]["size_bytes"] = len(old_bin)
+            (old_dir / "release-manifest.json").write_text(json.dumps(old_mf, indent=2), encoding="utf-8")
+
+            # Also inject a secret into caller environment to verify clean child env isolation
+            run_env = dict(sb["env"])  # type: ignore[arg-type]
+            run_env["DOKITOOL_OWNER_TOKEN"] = secret_owner
+            run_env["GH_TOKEN"] = "ghp_caller_secret_should_not_leak"
+
+            # 1. Fail-closed preflight failure aborts deploy BEFORE touching systemctl stop/start or releases_root
+            fail_marker.write_text("1", encoding="utf-8")
+            (tmp / "state" / "systemctl.log").write_text("", encoding="utf-8")
+            dep_fail = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=run_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(dep_fail.returncode, 0)
+            self.assertIn("runtime-pins --verify-env preflight failed", dep_fail.stderr)
+            self.assertFalse((Path(sb["releases_root"]) / NEW_SHA).exists())  # type: ignore[operator]
+            systemctl_log = (tmp / "state" / "systemctl.log").read_text(encoding="utf-8")
+            self.assertNotIn("stop dokitool-go.service", systemctl_log)
+            self.assertNotIn("start dokitool-go.service", systemctl_log)
+            # Zero secret leakage in stdout/stderr OR child subprocess environment
+            combined = dep_fail.stdout + "\n" + dep_fail.stderr
+            for forbidden in (secret_owner, secret_proxy, secret_api, "ghp_caller_secret_should_not_leak", "/opt/dokitool/yt-dlp/2026.12.06/yt-dlp"):
+                self.assertNotIn(forbidden, combined)
+            seen_keys = set(env_dump.read_text(encoding="utf-8").splitlines())
+            self.assertIn("DOKITOOL_YTDLP_BINARY", seen_keys)
+            self.assertIn("DOKITOOL_YTDLP_X_ENABLED", seen_keys)
+            self.assertIn("DOKITOOL_YOUTUBE_HELPER", seen_keys)
+            self.assertIn("DOKITOOL_DENO_BINARY", seen_keys)
+            self.assertIn("DOKITOOL_EJS_DIR", seen_keys)
+            for forbidden_key in ("DOKITOOL_OWNER_TOKEN", "DOKITOOL_PROXY_URL", "DOKITOOL_API_KEYS", "GH_TOKEN"):
+                self.assertNotIn(forbidden_key, seen_keys)
+
+            # 2. Passing preflight completes deploy cleanly with zero secret echoes
+            fail_marker.unlink()
+            dep_ok = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=run_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(dep_ok.returncode, 0, msg=f"stdout:\n{dep_ok.stdout}\nstderr:\n{dep_ok.stderr}")
+            self.assertIn("Offline runtime-pins preflight passed", dep_ok.stderr)
+            for forbidden in (secret_owner, secret_proxy, secret_api):
+                self.assertNotIn(forbidden, dep_ok.stdout + dep_ok.stderr)
+
+            # 3. Failing preflight on rollback.sh ALSO aborts BEFORE stopping service
+            fail_marker.write_text("1", encoding="utf-8")
+            (tmp / "state" / "systemctl.log").write_text("", encoding="utf-8")
+            rb_fail = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                env=run_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(rb_fail.returncode, 0)
+            self.assertIn("runtime-pins --verify-env preflight failed", rb_fail.stderr)
+            self.assertNotIn("stop dokitool-go.service", (tmp / "state" / "systemctl.log").read_text(encoding="utf-8"))
+
+            fail_marker.unlink()
+            rb_ok = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                env=run_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rb_ok.returncode, 0, msg=f"stdout:\n{rb_ok.stdout}\nstderr:\n{rb_ok.stderr}")
+
+    def test_expect_youtube_helper_auto_dual_signal_and_explicit_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sb = self._setup_sandbox(tmp, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+            conf_path = Path(sb["env"]["DOKITOOL_RELEASE_CONF"])  # type: ignore[index]
+            base_conf = conf_path.read_text(encoding="utf-8")
+            dropin_dir = Path(sb["dropin_dir"])  # type: ignore[arg-type]
+
+            # 1. Light/Shanghai node (no helper drop-in + /api/youtube/finalize returns SERVICE_NOT_CONFIGURED):
+            #    default EXPECT_YOUTUBE_HELPER=auto resolves to 0 and deploys cleanly.
+            env_light = dict(sb["env"])  # type: ignore[arg-type]
+            env_light["MOCK_YT_FINALIZE_CODE"] = "SERVICE_NOT_CONFIGURED"
+            dep_light = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=env_light,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(dep_light.returncode, 0, msg=f"stdout:\n{dep_light.stdout}\nstderr:\n{dep_light.stderr}")
+            self.assertIn("EXPECT_YOUTUBE_HELPER=auto resolved to 0", dep_light.stdout)
+
+        # 2. Tokyo primary node with static drop-in DOKITOOL_YOUTUBE_HELPER=true (Signal 1):
+        #    EVEN WHEN pre-cutover service is already degraded (NOT_FOUND), auto resolves to 1
+        #    and fails closed + auto-rolls back!
+        with tempfile.TemporaryDirectory() as td2:
+            tmp2 = Path(td2)
+            sb2 = self._setup_sandbox(tmp2, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+            conf_path2 = Path(sb2["env"]["DOKITOOL_RELEASE_CONF"])  # type: ignore[index]
+            base_conf2 = conf_path2.read_text(encoding="utf-8")
+            dropin_dir2 = Path(sb2["dropin_dir"])  # type: ignore[arg-type]
+            (dropin_dir2 / "a22-helper.conf").write_text(
+                "[Service]\nEnvironment=DOKITOOL_YOUTUBE_HELPER=true\n",
+                encoding="utf-8",
+            )
+            env_degraded = dict(sb2["env"])  # type: ignore[arg-type]
+            env_degraded["MOCK_YT_FINALIZE_CODE"] = "NOT_FOUND"
+            dep_auto_fail = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=env_degraded,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(dep_auto_fail.returncode, 0)
+            self.assertIn("EXPECT_YOUTUBE_HELPER=auto resolved to 1", dep_auto_fail.stdout)
+            self.assertIn("EXPECT_YOUTUBE_HELPER=1 (mode=auto)", dep_auto_fail.stderr)
+            self.assertIn("automatic rollback", dep_auto_fail.stderr)
+
+            # 3. Explicit EXPECT_YOUTUBE_HELPER=0 in release.conf ALWAYS overrides Signal 1 drop-in.
+            conf_path2.write_text(base_conf2 + "EXPECT_YOUTUBE_HELPER=0\n", encoding="utf-8")
+            conf_path2.chmod(0o644)
+            dep_override = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=env_degraded,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(dep_override.returncode, 0, msg=f"stdout:\n{dep_override.stdout}\nstderr:\n{dep_override.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

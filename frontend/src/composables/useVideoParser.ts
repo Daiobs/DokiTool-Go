@@ -1,4 +1,4 @@
-import { computed, ref, shallowRef, watch, type Ref } from "vue";
+import { computed, getCurrentScope, onScopeDispose, ref, shallowRef, watch, type Ref } from "vue";
 import { detectClientAssistedParseKind } from "../core/platformDomains";
 import { apiConfig } from "../services/apiConfig";
 import { extractShareUrl } from "../utils/urlExtractor";
@@ -300,6 +300,7 @@ export function useVideoParser(options: {
     parseErrorRetryable = shallowRef<boolean | undefined>(undefined),
     parseErrorRetryAfter = shallowRef<number | undefined>(undefined),
     parseStatusText = shallowRef(""),
+    retryCooldownSeconds = shallowRef(0),
     currentPlatform = shallowRef("all"),
     platformMismatchDetected = shallowRef(false),
     extensionErrorAction = shallowRef<"" | "install" | "upgrade">("");
@@ -382,11 +383,37 @@ export function useVideoParser(options: {
     },
   };
   let generation = 0,
-    active: AbortController | null = null;
+    active: AbortController | null = null,
+    cooldownTimer: ReturnType<typeof setInterval> | null = null;
+  const clearRetryCooldown = () => {
+    if (cooldownTimer !== null) {
+      clearInterval(cooldownTimer);
+      cooldownTimer = null;
+    }
+    retryCooldownSeconds.value = 0;
+  };
+  const startRetryCooldown = (seconds: number) => {
+    clearRetryCooldown();
+    const sec = Math.max(0, Math.min(30, Math.ceil(seconds)));
+    if (sec <= 0) return;
+    retryCooldownSeconds.value = sec;
+    cooldownTimer = setInterval(() => {
+      if (retryCooldownSeconds.value <= 1) {
+        clearRetryCooldown();
+      } else {
+        retryCooldownSeconds.value -= 1;
+      }
+    }, 1000);
+    (cooldownTimer as { unref?: () => void })?.unref?.();
+  };
+  if (getCurrentScope()) {
+    onScopeDispose(clearRetryCooldown);
+  }
   const invalidate = () => {
     generation++;
     active?.abort();
     active = null;
+    clearRetryCooldown();
     parseButton.reset();
     parseError.value = "";
     parseErrorCode.value = "";
@@ -514,7 +541,7 @@ export function useVideoParser(options: {
   }
 
   async function parseVideo() {
-    if (active) return;
+    if (active || retryCooldownSeconds.value > 0) return;
     const url = extractShareUrl(inputUrl.value);
     try {
       const parsed = new URL(url);
@@ -564,7 +591,17 @@ export function useVideoParser(options: {
             status: 400,
             isMismatch: true,
           };
-          showToast(parseError.value, "error");
+          if (parseErrorRetryAfter.value && parseErrorRetryAfter.value > 0) {
+        startRetryCooldown(parseErrorRetryAfter.value);
+      } else if (
+        parseErrorStatus.value === 429 ||
+        parseErrorCode.value === "RATE_LIMITED" ||
+        parseErrorCode.value === "UPSTREAM_BLOCKED" ||
+        parseErrorCode.value === "CONTENT_UNAVAILABLE"
+      ) {
+        startRetryCooldown(5);
+      }
+      showToast(parseError.value, "error");
           return;
         }
       }
@@ -589,7 +626,18 @@ export function useVideoParser(options: {
           options.locale.value === "en"
             ? "Detecting platform & extracting watermark-free media…"
             : "正在识别链接并提取无水印媒体信息…";
-        const data = await requestStandardParse(url, controller.signal);
+        const data = await withRateLimitRetry(
+          () => requestStandardParse(url, controller.signal),
+          controller.signal,
+          (sec) => {
+            if (run === generation && !controller.signal.aborted) {
+              parseStatusText.value =
+                options.locale.value === "en"
+                  ? `Rate limited — retrying automatically in ${sec}s…`
+                  : `请求较频繁，${sec} 秒后自动重试…`;
+            }
+          },
+        );
         if (run === generation && !controller.signal.aborted)
           videoStore.setResult(data);
       }
@@ -663,6 +711,16 @@ export function useVideoParser(options: {
           status: parseErrorStatus.value,
           retryAfterSeconds: parseErrorRetryAfter.value,
         };
+      }
+      if (parseErrorRetryAfter.value && parseErrorRetryAfter.value > 0) {
+        startRetryCooldown(parseErrorRetryAfter.value);
+      } else if (
+        parseErrorStatus.value === 429 ||
+        parseErrorCode.value === "RATE_LIMITED" ||
+        parseErrorCode.value === "UPSTREAM_BLOCKED" ||
+        parseErrorCode.value === "CONTENT_UNAVAILABLE"
+      ) {
+        startRetryCooldown(5);
       }
       showToast(parseError.value, "error");
     } finally {
@@ -923,6 +981,7 @@ export function useVideoParser(options: {
     parseErrorRetryable,
     parseErrorRetryAfter,
     parseStatusText,
+    retryCooldownSeconds,
     currentPlatform,
     platformMismatchDetected,
     extensionErrorAction,

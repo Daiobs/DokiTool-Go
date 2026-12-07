@@ -22,6 +22,7 @@ const props = defineProps({
   parseErrorRetryable: { type: Boolean, default: undefined },
   parseErrorRetryAfter: { type: Number, default: undefined },
   parseStatusText: { type: String, default: '' },
+  retryCooldownSeconds: { type: Number, default: 0 },
   platformMismatch: { type: Boolean, default: false },
   extensionAction: { type: String, default: '' },
   locale: String,
@@ -303,7 +304,7 @@ const selectPlatform = (tab) => {
               :value="inputUrl"
               @input="emit('update:inputUrl', $event.target.value)"
               @paste="handlePasteEvent"
-              @keyup.enter="isReady && emit('parse')"
+              @keyup.enter="isReady && retryCooldownSeconds <= 0 && emit('parse')"
               type="text"
               inputmode="url"
               enterkeyhint="go"
@@ -338,12 +339,12 @@ const selectPlatform = (tab) => {
               </button>
               <button
                 @click="isLoading ? emit('cancel') : emit('parse')"
-                :disabled="!isReady"
+                :disabled="!isReady || (!isLoading && retryCooldownSeconds > 0)"
                 :data-cancel-parse="isLoading ? 'true' : undefined"
-                :aria-label="!isReady ? (locale === 'en' ? 'Preparing…' : '正在准备…') : isLoading ? getContent(locale).cancel : getContent(locale).button"
+                :aria-label="!isReady ? (locale === 'en' ? 'Preparing…' : '正在准备…') : isLoading ? getContent(locale).cancel : retryCooldownSeconds > 0 ? (locale === 'en' ? `Retry in ${retryCooldownSeconds}s` : `${retryCooldownSeconds} 秒后可重试`) : getContent(locale).button"
                 class="hero-submit-btn m-1 sm:m-1.5 px-4 sm:px-7 py-2.5 sm:py-3 rounded-xl font-semibold flex items-center justify-center gap-2 whitespace-nowrap sm:min-w-[11rem] enterprise-btn"
-                :class="!isReady
-                  ? 'bg-slate-400 dark:bg-slate-500 cursor-not-allowed opacity-60'
+                :class="!isReady || (!isLoading && retryCooldownSeconds > 0)
+                  ? 'bg-slate-400 dark:bg-slate-500 cursor-not-allowed opacity-60 text-white'
                   : isLoading
                     ? 'bg-slate-600 hover:bg-slate-700 text-white'
                     : isError
@@ -357,12 +358,12 @@ const selectPlatform = (tab) => {
                   class="parse-btn-label parse-btn-label--desktop text-sm"
                   :data-reserve="locale === 'en' ? 'Preparing…' : '正在准备…'"
                   :data-reserve-alt="getContent(locale).button"
-                ><span>{{ !isReady ? (locale === 'en' ? 'Preparing…' : '正在准备…') : isLoading ? getContent(locale).cancel : isError ? getContent(locale).error : getContent(locale).button }}</span></span>
+                ><span>{{ !isReady ? (locale === 'en' ? 'Preparing…' : '正在准备…') : isLoading ? getContent(locale).cancel : retryCooldownSeconds > 0 ? `${getContent(locale).error} (${retryCooldownSeconds}s)` : isError ? getContent(locale).error : getContent(locale).button }}</span></span>
                 <span
                   class="parse-btn-label parse-btn-label--mobile text-sm"
                   :data-reserve="getContent(locale).mobileButton"
                   :data-reserve-alt="getContent(locale).mobileRetry"
-                ><span>{{ !isReady ? (locale === 'en' ? 'Wait' : '准备') : isLoading ? getContent(locale).mobileCancel : isError ? getContent(locale).mobileRetry : getContent(locale).mobileButton }}</span></span>
+                ><span>{{ !isReady ? (locale === 'en' ? 'Wait' : '准备') : isLoading ? getContent(locale).mobileCancel : retryCooldownSeconds > 0 ? `${retryCooldownSeconds}s` : isError ? getContent(locale).mobileRetry : getContent(locale).mobileButton }}</span></span>
               </button>
             </div>
           </div>
@@ -430,12 +431,12 @@ const selectPlatform = (tab) => {
                   v-else-if="errorGuidance?.retryRecommended && safeOriginalErrorUrl"
                   type="button"
                   data-testid="parse-error-retry-btn"
-                  :disabled="!isReady || isLoading"
+                  :disabled="!isReady || isLoading || retryCooldownSeconds > 0"
                   class="theme-colors parse-error-action"
                   @click="emit('parse')"
                 >
                   <AppIcon class="fas fa-redo text-xs"></AppIcon>
-                  <span>{{ getContent(locale).retryAction }}</span>
+                  <span>{{ retryCooldownSeconds > 0 ? `${getContent(locale).retryAction} (${retryCooldownSeconds}s)` : getContent(locale).retryAction }}</span>
                 </button>
                 <a
                   v-if="errorGuidance?.openOriginalRecommended && safeOriginalErrorUrl"

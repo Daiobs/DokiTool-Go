@@ -349,12 +349,22 @@ fi
 # and should configure EXPECTED_PLATFORMS=16 (or DOKITOOL_EXPECTED_PLATFORMS=16) in release.conf.
 MIN_PLATFORMS="${DOKITOOL_MIN_PLATFORMS:-${CONF_MIN_PLATFORMS:-9}}"
 EXPECTED_PLATFORMS="${DOKITOOL_EXPECTED_PLATFORMS:-${CONF_EXPECTED_PLATFORMS:-}}"
-EXPECT_YOUTUBE_HELPER_RAW="${DOKITOOL_EXPECT_YOUTUBE_HELPER:-${CONF_EXPECT_YOUTUBE_HELPER:-0}}"
+EXPECT_YOUTUBE_HELPER_RAW="${DOKITOOL_EXPECT_YOUTUBE_HELPER:-${CONF_EXPECT_YOUTUBE_HELPER:-auto}}"
 case "$EXPECT_YOUTUBE_HELPER_RAW" in
-  1|true|TRUE|True) EXPECT_YOUTUBE_HELPER="1" ;;
-  0|false|FALSE|False|"") EXPECT_YOUTUBE_HELPER="0" ;;
+  1|true|TRUE|True)
+    EXPECT_YOUTUBE_HELPER_MODE="1"
+    EXPECT_YOUTUBE_HELPER="1"
+    ;;
+  0|false|FALSE|False)
+    EXPECT_YOUTUBE_HELPER_MODE="0"
+    EXPECT_YOUTUBE_HELPER="0"
+    ;;
+  auto|AUTO|Auto|"")
+    EXPECT_YOUTUBE_HELPER_MODE="auto"
+    EXPECT_YOUTUBE_HELPER="0"
+    ;;
   *)
-    echo "Error: invalid EXPECT_YOUTUBE_HELPER '${EXPECT_YOUTUBE_HELPER_RAW}' (allowed: 0, 1, false, true)" >&2
+    echo "Error: invalid EXPECT_YOUTUBE_HELPER '${EXPECT_YOUTUBE_HELPER_RAW}' (allowed: auto, 0, 1, false, true)" >&2
     exit 2
     ;;
 esac
@@ -834,6 +844,215 @@ if [ "$VER_CHECK" != "$TARGET_SHA" ]; then
   exit 1
 fi
 
+# Allowlist-only offline runtime-pins preflight & EXPECT_YOUTUBE_HELPER=auto resolution
+# (NEVER sources EnvironmentFile or reads secrets/tokens/proxy URLs; fails closed before
+# stopping the live service if the rollback target binary disagrees with host runtime pins).
+YT_HELPER_SIGNAL1="$(
+  DROPIN_DIR_ENV="$SYSTEMD_DROPIN_DIR" \
+  BIN_PATH_ENV="$BACKEND_BIN_PATH" \
+  "$PYTHON_BIN" - <<'PY'
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+ALLOWED_KEYS = frozenset({
+    "DOKITOOL_YTDLP_BINARY",
+    "DOKITOOL_YTDLP_X_ENABLED",
+    "DOKITOOL_YTDLP_YOUTUBE_ENABLED",
+    "DOKITOOL_YTDLP_INSTAGRAM_ENABLED",
+    "DOKITOOL_YTDLP_GENERIC_ENABLED",
+    "DOKITOOL_YTDLP_SITES",
+    "DOKITOOL_YOUTUBE_HELPER",
+    "DOKITOOL_DENO_BINARY",
+    "DOKITOOL_EJS_DIR",
+})
+
+def strip_outer_quotes(val: str) -> str:
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1]
+    return val
+
+def accept_pair(filtered: dict[str, str], key: str, val: str) -> None:
+    if key not in ALLOWED_KEYS:
+        return
+    if "\x00" in val or "\r" in val or "\n" in val:
+        return
+    filtered[key] = val
+
+def read_env_file_allowlisted(raw_path: str, filtered: dict[str, str]) -> None:
+    spec = raw_path.strip()
+    if not spec:
+        return
+    if spec.startswith("-"):
+        spec = spec[1:].strip()
+    spec = strip_outer_quotes(spec)
+    if not spec:
+        return
+    p = Path(spec)
+    if p.is_symlink() or not p.is_file():
+        return
+    try:
+        lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        if k not in ALLOWED_KEYS:
+            continue
+        accept_pair(filtered, k, strip_outer_quotes(v.strip()))
+
+dropin_dir = Path(os.environ["DROPIN_DIR_ENV"])
+inline_filtered: dict[str, str] = {}
+file_filtered: dict[str, str] = {}
+if dropin_dir.is_dir():
+    for conf in sorted(dropin_dir.glob("*.conf"), key=lambda p: p.name.encode("utf-8")):
+        if conf.is_symlink() or not conf.is_file():
+            continue
+        try:
+            lines = conf.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        in_service = False
+        for raw in lines:
+            line = raw.strip()
+            if not line or line.startswith("#") or line.startswith(";"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                in_service = line.lower() == "[service]"
+                continue
+            if not in_service:
+                continue
+            m_env = re.match(r"^Environment\s*=\s*(.*)$", line)
+            if m_env:
+                rhs = m_env.group(1).strip()
+                if not rhs:
+                    inline_filtered.clear()
+                    continue
+                try:
+                    tokens = shlex.split(rhs, comments=False, posix=True)
+                except ValueError:
+                    tokens = [rhs]
+                for tok in tokens:
+                    if "=" not in tok:
+                        continue
+                    k, v = tok.split("=", 1)
+                    accept_pair(inline_filtered, k.strip(), v)
+                continue
+            m_ef = re.match(r"^EnvironmentFile\s*=\s*(.*)$", line)
+            if m_ef:
+                rhs = m_ef.group(1).strip()
+                if not rhs:
+                    file_filtered.clear()
+                    continue
+                read_env_file_allowlisted(rhs, file_filtered)
+
+# Systemd evaluates Environment= before EnvironmentFile= (later files override earlier).
+filtered: dict[str, str] = {**inline_filtered, **file_filtered}
+
+helper_raw = filtered.get("DOKITOOL_YOUTUBE_HELPER", "").strip().lower()
+if helper_raw in ("1", "t", "true"):
+    signal1 = "1"
+elif helper_raw in ("0", "f", "false"):
+    signal1 = "0"
+elif filtered.get("DOKITOOL_DENO_BINARY", "").strip() or filtered.get("DOKITOOL_EJS_DIR", "").strip():
+    signal1 = "1"
+else:
+    signal1 = "unset"
+
+if filtered:
+    bin_path = os.environ["BIN_PATH_ENV"]
+    clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    clean_env.update(filtered)
+    try:
+        proc = subprocess.run(
+            [bin_path, "runtime-pins", "--verify-env"],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Error: offline runtime-pins preflight failed to execute: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    stderr_text = (proc.stderr or "").strip()
+    if proc.returncode != 0 and 'unknown command "runtime-pins"' in stderr_text:
+        print(
+            "[rollback] Warning: rollback target binary predates 'runtime-pins' subcommand; skipping offline pin preflight.",
+            file=sys.stderr,
+        )
+    else:
+        parsed_ok = True
+        summary = ""
+        raw_out = (proc.stdout or "").strip()
+        if raw_out.startswith("{"):
+            try:
+                doc = json.loads(raw_out)
+                ve = doc.get("verify_env") or {}
+                parsed_ok = bool(ve.get("ok"))
+                status = str(ve.get("status") or ("verified" if parsed_ok else "failed"))
+                checked_cnt = ve.get("checked_count", 0)
+                yt_st = (ve.get("ytdlp") or {}).get("status", "unknown")
+                yh_st = (ve.get("youtube_helper") or {}).get("status", "unknown")
+                summary = f"status={status} checked={checked_cnt} ytdlp={yt_st} youtube_helper={yh_st}"
+            except json.JSONDecodeError:
+                parsed_ok = False
+        if proc.returncode != 0 or not parsed_ok:
+            detail = summary or f"exit={proc.returncode}"
+            print(
+                f"Error: rollback target binary offline runtime-pins --verify-env preflight failed ({detail}); restore matching host runtime symlinks before rolling back.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if summary:
+            print(f"[rollback] Offline runtime-pins preflight passed ({summary}; keys={len(filtered)}).", file=sys.stderr)
+
+print(signal1)
+PY
+)"
+
+if [ "$EXPECT_YOUTUBE_HELPER_MODE" = "auto" ]; then
+  if [ "$YT_HELPER_SIGNAL1" = "1" ]; then
+    EXPECT_YOUTUBE_HELPER="1"
+    log "EXPECT_YOUTUBE_HELPER=auto resolved to 1 (signal: allowlisted service drop-in config)."
+  elif [ "$YT_HELPER_SIGNAL1" = "0" ]; then
+    EXPECT_YOUTUBE_HELPER="0"
+    log "EXPECT_YOUTUBE_HELPER=auto resolved to 0 (signal: DOKITOOL_YOUTUBE_HELPER disabled in service drop-in)."
+  else
+    EXPECT_YOUTUBE_HELPER="0"
+    if "$SYSTEMCTL_BIN" is-active --quiet "$SERVICE_NAME"; then
+      PRE_YT_PROBE="$("$CURL_BIN" -sS --max-time 3 "${LOCAL_API_URL%/}/api/youtube/finalize?schema_version=1.0" 2>/dev/null || true)"
+      if [ -n "$PRE_YT_PROBE" ] && PRE_YT_ENV="$PRE_YT_PROBE" "$PYTHON_BIN" - <<'PY'; then
+import json, os, sys
+try:
+    sys.exit(0 if json.loads(os.environ["PRE_YT_ENV"]).get("code") == "METHOD_NOT_ALLOWED" else 1)
+except Exception:
+    sys.exit(1)
+PY
+        EXPECT_YOUTUBE_HELPER="1"
+        log "EXPECT_YOUTUBE_HELPER=auto resolved to 1 (signal: pre-rollback local /api/youtube/finalize active)."
+      else
+        log "EXPECT_YOUTUBE_HELPER=auto resolved to 0 (no helper drop-in and pre-rollback probe inactive)."
+      fi
+    else
+      log "EXPECT_YOUTUBE_HELPER=auto resolved to 0 (no helper drop-in and service inactive)."
+    fi
+  fi
+fi
+
 PREV_ASSET_SAMPLE=""
 if [ -n "$CUR_FRONTEND_TARGET" ] && [ "$CUR_FRONTEND_TARGET" != "$FRONTEND_TARGET_DIR" ] && [ -d "${CUR_FRONTEND_TARGET}/assets" ]; then
   PREV_ASSET_SAMPLE="$(
@@ -1083,7 +1302,7 @@ PY
       echo "Error: rollback smoke check failed: GET ${PUBLIC_SITE_URL%/}/api/youtube/finalize?schema_version=1.0 returned empty response" >&2
       return 1
     fi
-    if ! YT_HELPER_RESP_ENV="$yt_helper_resp" "$PYTHON_BIN" - <<'PY'; then
+    if ! YT_HELPER_RESP_ENV="$yt_helper_resp" YT_HELPER_MODE_ENV="$EXPECT_YOUTUBE_HELPER_MODE" "$PYTHON_BIN" - <<'PY'; then
 import json
 import os
 import sys
@@ -1095,9 +1314,10 @@ except json.JSONDecodeError as exc:
     sys.exit(1)
 
 code = str(payload.get("code") or "")
+mode = os.environ.get("YT_HELPER_MODE_ENV", "1")
 if code != "METHOD_NOT_ALLOWED":
     print(
-        f"Error: rollback smoke check failed: EXPECT_YOUTUBE_HELPER=1 requires GET /api/youtube/finalize to return code=METHOD_NOT_ALLOWED (got {code!r}; helper disabled or Deno/EJS runtime pin mismatch)",
+        f"Error: rollback smoke check failed: EXPECT_YOUTUBE_HELPER=1 (mode={mode}) requires GET /api/youtube/finalize to return code=METHOD_NOT_ALLOWED (got {code!r}; helper disabled or Deno/EJS runtime pin mismatch)",
         file=sys.stderr,
     )
     sys.exit(1)
