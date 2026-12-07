@@ -74,6 +74,11 @@ def _create_valid_repo(repo: Path) -> None:
         "# DokiTool\nChrome MV3 Extension v0.1.0\nPlatforms: douyin, pinterest, x\nCLI: platforms inspect bundle\n",
     )
     _write(
+        repo / "frontend/public/llms-full.txt",
+        "# DokiTool Full Reference\nChrome MV3 Extension v0.1.0\nPlatforms: douyin, pinterest, x\n"
+        "CLI: platforms inspect bundle\nMCP: dokitool_inspect_media dokitool_build_bundle\n",
+    )
+    _write(
         repo / "README.md",
         "# DokiTool\nGo 1.27.4 | Chrome MV3 v0.1.0 | Mediabunny 1.65.2\nPlatforms: 抖音、Pinterest、X\nSee [Guide](docs/EXTENSION.md#extension-v010)\n",
     )
@@ -571,6 +576,18 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
                 "[docs-facts]",
             ),
             (
+                "llms-full-missing-core-platform",
+                "frontend/public/llms-full.txt",
+                lambda s: s.replace("pinterest, ", ""),
+                "[docs-facts]",
+            ),
+            (
+                "llms-full-missing-mcp-tool",
+                "frontend/public/llms-full.txt",
+                lambda s: s.replace("dokitool_build_bundle", "dokitool_other"),
+                "[docs-facts]",
+            ),
+            (
                 "active-doc-retired-php-path",
                 "docs/API.md",
                 lambda s: s + "\nLegacy entry: backend/lib/gateway.php\n",
@@ -725,6 +742,8 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
             "tools/dokitool-agent/mcp_server.py",
             "tools/dokitool-agent/README.md",
             "tools/dokitool-agent/SKILL.md",
+            "frontend/public/llms.txt",
+            "frontend/public/llms-full.txt",
             "backend/config/platforms.json",
             "docs/PLATFORM-ARCHITECTURE.md",
             "scripts/check-upstream-updates.py",
@@ -751,6 +770,10 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
             _write(repo / "docs/EXTENSION.md", "# Chrome MV3 Extension\n")
             _write(repo / "docs/RELEASE-RECEIPT.md", "# Release Receipt Template\n")
             _write(repo / "frontend/public/llms.txt", "# DokiTool\ndouyin pinterest x | platforms inspect bundle\n")
+            _write(
+                repo / "frontend/public/llms-full.txt",
+                "# DokiTool Full\ndouyin pinterest x | platforms inspect bundle | dokitool_inspect_media dokitool_build_bundle\n",
+            )
             report = SSOT.run_all_checks(repo)
             self.assertTrue(report["passed"], msg=report["violations"])
 

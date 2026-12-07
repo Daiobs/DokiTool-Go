@@ -282,6 +282,7 @@ def check_public_docs_desensitization(root: Path) -> Tuple[Dict[str, int], List[
         Path("SECURITY.md"),
         Path("CHANGELOG.md"),
         Path("frontend/public/llms.txt"),
+        Path("frontend/public/llms-full.txt"),
         Path(".github/PULL_REQUEST_TEMPLATE.md"),
     ):
         candidate = root / rel
@@ -809,12 +810,13 @@ def check_docs_fact_and_capability_parity(root: Path) -> Tuple[Dict[str, int], L
                     if route not in api_text:
                         violations.append(f"[docs-facts] docs/API.md missing OpenAPI path {route!r}")
 
-    # B. Agent CLI subcommands & MCP tools <-> tools/dokitool-agent/{README,SKILL}.md & frontend/public/llms.txt
+    # B. Agent CLI subcommands & MCP tools <-> tools/dokitool-agent/{README,SKILL}.md & frontend/public/llms{,-full}.txt
     cli_py = root / "tools/dokitool-agent/cli.py"
     mcp_py = root / "tools/dokitool-agent/mcp_server.py"
     agent_readme = root / "tools/dokitool-agent/README.md"
     agent_skill = root / "tools/dokitool-agent/SKILL.md"
     llms_path = root / "frontend/public/llms.txt"
+    llms_full_path = root / "frontend/public/llms-full.txt"
 
     cli_src = _read_text(cli_py)
     if cli_src is None:
@@ -833,16 +835,20 @@ def check_docs_fact_and_capability_parity(root: Path) -> Tuple[Dict[str, int], L
                     if not re.search(rf"(?<![A-Za-z0-9_-]){re.escape(cmd)}(?![A-Za-z0-9_-])", readme_txt):
                         violations.append(f"[docs-facts] tools/dokitool-agent/README.md missing CLI subcommand {cmd!r}")
 
-            llms_txt = _read_text(llms_path)
-            if llms_txt is None:
-                violations.append("[docs-facts] missing or unreadable required doc frontend/public/llms.txt")
-            else:
-                for cmd in cli_cmds:
-                    if cmd == "mcp":
-                        continue
-                    facts_checked += 1
-                    if not re.search(rf"(?<![A-Za-z0-9_-]){re.escape(cmd)}(?![A-Za-z0-9_-])", llms_txt):
-                        violations.append(f"[docs-facts] frontend/public/llms.txt missing Agent CLI subcommand {cmd!r}")
+            for llms_rel, target_path, skip_mcp in (
+                ("frontend/public/llms.txt", llms_path, True),
+                ("frontend/public/llms-full.txt", llms_full_path, False),
+            ):
+                llms_txt = _read_text(target_path)
+                if llms_txt is None:
+                    violations.append(f"[docs-facts] missing or unreadable required doc {llms_rel}")
+                else:
+                    for cmd in cli_cmds:
+                        if skip_mcp and cmd == "mcp":
+                            continue
+                        facts_checked += 1
+                        if not re.search(rf"(?<![A-Za-z0-9_-]){re.escape(cmd)}(?![A-Za-z0-9_-])", llms_txt):
+                            violations.append(f"[docs-facts] {llms_rel} missing Agent CLI subcommand {cmd!r}")
 
     mcp_src = _read_text(mcp_py)
     if mcp_src is None:
@@ -856,6 +862,7 @@ def check_docs_fact_and_capability_parity(root: Path) -> Tuple[Dict[str, int], L
             for doc_rel, doc_path in (
                 ("tools/dokitool-agent/README.md", agent_readme),
                 ("tools/dokitool-agent/SKILL.md", agent_skill),
+                ("frontend/public/llms-full.txt", llms_full_path),
             ):
                 doc_txt = _read_text(doc_path)
                 if doc_txt is None:
@@ -873,7 +880,7 @@ def check_docs_fact_and_capability_parity(root: Path) -> Tuple[Dict[str, int], L
                     if mentioned not in mcp_tool_set:
                         violations.append(f"[docs-facts] {doc_rel} references unknown MCP tool {mentioned!r}")
 
-    # C. Core platforms catalog <-> README.md, frontend/public/llms.txt, docs/PLATFORM-ARCHITECTURE.md
+    # C. Core platforms catalog <-> README.md, frontend/public/llms{,-full}.txt, docs/PLATFORM-ARCHITECTURE.md
     catalog, cat_err = _read_json(root / "backend/config/platforms.json")
     if cat_err or not isinstance(catalog, list) or not catalog:
         violations.append(f"[docs-facts] {cat_err or 'backend/config/platforms.json must be a non-empty JSON array'}")
@@ -887,7 +894,12 @@ def check_docs_fact_and_capability_parity(root: Path) -> Tuple[Dict[str, int], L
         if not platforms:
             violations.append("[docs-facts] backend/config/platforms.json extracted 0 valid core platforms")
         else:
-            for doc_rel in ("README.md", "frontend/public/llms.txt", "docs/PLATFORM-ARCHITECTURE.md"):
+            for doc_rel in (
+                "README.md",
+                "frontend/public/llms.txt",
+                "frontend/public/llms-full.txt",
+                "docs/PLATFORM-ARCHITECTURE.md",
+            ):
                 doc_txt = _read_text(root / doc_rel)
                 if doc_txt is None:
                     violations.append(f"[docs-facts] missing or unreadable required doc {doc_rel}")
@@ -926,7 +938,7 @@ def check_docs_fact_and_capability_parity(root: Path) -> Tuple[Dict[str, int], L
 
     # E. Active-docs retired-fact fail-closed ban list
     active_targets: List[Path] = []
-    for rel in (Path("README.md"), Path("frontend/public/llms.txt")):
+    for rel in (Path("README.md"), Path("frontend/public/llms.txt"), Path("frontend/public/llms-full.txt")):
         candidate = root / rel
         if not candidate.is_file():
             violations.append(f"[docs-facts] missing required active doc {rel.as_posix()}")

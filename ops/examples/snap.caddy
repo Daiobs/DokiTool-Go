@@ -122,6 +122,12 @@ snap.example.com {
         header Cache-Control "no-cache"
         file_server
     }
+    handle /llms-full.txt {
+        root * /srv/dokitool/current/frontend/dist
+        header Content-Type "text/plain; charset=utf-8"
+        header Cache-Control "no-cache"
+        file_server
+    }
     handle /social/dokitool-share-v1.png {
         root * /srv/dokitool/current/frontend/dist
         header Content-Type "image/png"

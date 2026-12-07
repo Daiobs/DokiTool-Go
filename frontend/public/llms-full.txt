@@ -1,0 +1,449 @@
+# DokiTool — Complete Product Capability Reference & Self-Hosted / MCP Guide
+
+> Deterministic SSOT-generated reference for DokiTool `v0.1.12` (Chinese Home: https://snap.dokitool.com/ | English Home: https://snap.dokitool.com/en/ | Compact Index: https://snap.dokitool.com/llms.txt).
+> Positioning: Product capability factual manual plus self-hosted Go & authorized Agent CLI / Stdio MCP architecture guide.
+
+## 1. Hosted Service Usage Boundary & Non-Free-API Notice
+
+- **Interactive Public Site Only**: `https://snap.dokitool.com` is operated strictly as an interactive Web and official Chrome MV3 Extension service protected by per-IP anonymous admission rate limits, bounded concurrency, and anti-abuse guardrails.
+- **Not a Free Keyless Public REST API**: Do NOT target `https://snap.dokitool.com` with unauthenticated third-party scripts, automated crawlers, or bulk scraping jobs.
+- **Authorized & Self-Hosted Automation**: All automated API integrations, Agent CLI commands, and MCP server sessions MUST either point to a **self-hosted DokiTool Go instance** (illustrated throughout this manual with the placeholder origin `https://snap.example.com`) or authenticate with an explicitly issued Bearer key (`Authorization: Bearer <DOKITOOL_API_TOKEN>`, supplied via environment variables only — never in URL query parameters).
+- **OpenAPI Specification Distribution**: The machine-readable OpenAPI 3.1.0 contract (`docs/openapi.json`) and `unified-v1` JSON Schema are distributed alongside the DokiTool project package for self-hosted operators and authorized developers; `/openapi.json` is intentionally not mounted on public static routes.
+
+## 2. Architecture, Privacy & Honesty Principles
+
+- **Zero Server Media Proxying (Browser-Direct CDN Downloads)**: The DokiTool backend performs share-link parsing and Unified JSON Contract v1.0 normalization only. Media bytes are fetched directly from upstream platform CDNs by the user's browser or the official Chrome MV3 extension.
+- **Zero Cookies & No Registration/Login (无 Cookie、免注册、免登录)**: DokiTool never requires account registration or platform login, and never reads, collects, or forwards browser site cookies.
+- **Public Content Only & Honest Quality Reporting**: Only publicly accessible share links are supported (private, friends-only, paywalled, DRM-protected, and age-restricted content are rejected honestly). Available variants reflect authentic streams published by upstream platforms with zero fabricated or upscaled resolution claims.
+- **Anti-SSRF & Security Boundaries**: Backend parsers and the `dokitool-agent` CLI enforce public-host validation, secondary DNS verification, and public IP pinning to block loopback, private, link-local, and internal network targets.
+- **Optional Tier-2 Long-Tail Public Sites**: When a self-hosted instance enables `DOKITOOL_YTDLP_GENERIC_ENABLED` and `platform=all` (or omits `platform`), `GET /api/parse` also supports named `yt-dlp` extractors for public third-party media links while keeping blind generic scraping disabled.
+
+## 3. Canonical Multilingual Web Routes (36 Pre-Rendered Routes)
+
+| Route Kind | Chinese (`zh-CN`) | English (`en`) |
+| --- | --- | --- |
+| Homepage | https://snap.dokitool.com/ | https://snap.dokitool.com/en/ |
+| Chrome MV3 Extension Guide | https://snap.dokitool.com/extension/ | https://snap.dokitool.com/en/extension/ |
+| Platform: `douyin` | https://snap.dokitool.com/douyin/ | https://snap.dokitool.com/en/douyin/ |
+| Platform: `kuaishou` | https://snap.dokitool.com/kuaishou/ | https://snap.dokitool.com/en/kuaishou/ |
+| Platform: `bilibili` | https://snap.dokitool.com/bilibili/ | https://snap.dokitool.com/en/bilibili/ |
+| Platform: `xiaohongshu` | https://snap.dokitool.com/xiaohongshu/ | https://snap.dokitool.com/en/xiaohongshu/ |
+| Platform: `toutiao` | https://snap.dokitool.com/toutiao/ | https://snap.dokitool.com/en/toutiao/ |
+| Platform: `weibo` | https://snap.dokitool.com/weibo/ | https://snap.dokitool.com/en/weibo/ |
+| Platform: `pipixia` | https://snap.dokitool.com/pipixia/ | https://snap.dokitool.com/en/pipixia/ |
+| Platform: `pipigx` | https://snap.dokitool.com/pipigx/ | https://snap.dokitool.com/en/pipigx/ |
+| Platform: `zuiyou` | https://snap.dokitool.com/zuiyou/ | https://snap.dokitool.com/en/zuiyou/ |
+| Platform: `pinterest` | https://snap.dokitool.com/pinterest/ | https://snap.dokitool.com/en/pinterest/ |
+| Platform: `tiktok` | https://snap.dokitool.com/tiktok/ | https://snap.dokitool.com/en/tiktok/ |
+| Platform: `x` | https://snap.dokitool.com/x/ | https://snap.dokitool.com/en/x/ |
+| Platform: `youtube` | https://snap.dokitool.com/youtube/ | https://snap.dokitool.com/en/youtube/ |
+| Platform: `instagram` | https://snap.dokitool.com/instagram/ | https://snap.dokitool.com/en/instagram/ |
+| Platform: `facebook` | https://snap.dokitool.com/facebook/ | https://snap.dokitool.com/en/facebook/ |
+| Platform: `tumblr` | https://snap.dokitool.com/tumblr/ | https://snap.dokitool.com/en/tumblr/ |
+
+## 4. Core Platforms Matrix (16 Core Platforms)
+
+All entries below are generated directly from `backend/config/platforms.json` and the bilingual landing SSOT modules.
+
+| Platform ID | Name (EN / ZH) | Delivery Mode | Max Quality | Capabilities | Domains | Landing Pages |
+| --- | --- | --- | --- | --- | --- | --- |
+| `douyin` | Douyin (抖音) | `pure-web` | Up to 4K Watermark-Free Original | `video`, `image`, `live_photo` | douyin.com, iesdouyin.com | [ZH](https://snap.dokitool.com/douyin/) · [EN](https://snap.dokitool.com/en/douyin/) |
+| `kuaishou` | Kuaishou (快手) | `pure-web` | Watermark-Free HD Video & Photo Albums | `video`, `image` | kuaishou.com | [ZH](https://snap.dokitool.com/kuaishou/) · [EN](https://snap.dokitool.com/en/kuaishou/) |
+| `bilibili` | Bilibili (B站) | `web-and-extension` | Login-Free 1080p DASH (AVC/HEVC/AV1) | `video`, `multipart`, `collection` | bilibili.com, b23.tv | [ZH](https://snap.dokitool.com/bilibili/) · [EN](https://snap.dokitool.com/en/bilibili/) |
+| `xiaohongshu` | Xiaohongshu (小红书) | `pure-web` | Watermark-Free Video / HD Photos / Live Photos | `video`, `image`, `live_photo` | xiaohongshu.com, xhslink.com, rednote.com | [ZH](https://snap.dokitool.com/xiaohongshu/) · [EN](https://snap.dokitool.com/en/xiaohongshu/) |
+| `toutiao` | Toutiao (今日头条) | `web-and-extension` | Multi-Quality Original MP4 | `video` | toutiao.com, toutiaoimg.com | [ZH](https://snap.dokitool.com/toutiao/) · [EN](https://snap.dokitool.com/en/toutiao/) |
+| `weibo` | Weibo (微博) | `extension-required` | Multi-Quality Public Original MP4 | `video` | weibo.com, weibo.cn | [ZH](https://snap.dokitool.com/weibo/) · [EN](https://snap.dokitool.com/en/weibo/) |
+| `pipixia` | Pipixia (皮皮虾) | `pure-web` | Watermark-Free Video & HD Images | `video`, `image` | pipix.com | [ZH](https://snap.dokitool.com/pipixia/) · [EN](https://snap.dokitool.com/en/pipixia/) |
+| `pipigx` | Pipigx (皮皮搞笑) | `web-and-extension` | Original Public MP4 Video | `video` | pipigx.com, ippzone.com | [ZH](https://snap.dokitool.com/pipigx/) · [EN](https://snap.dokitool.com/en/pipigx/) |
+| `zuiyou` | Zuiyou (最右) | `web-and-extension` | HD Images & Original Public Video | `video`, `image` | izuiyou.com, share.xiaochuankeji.cn | [ZH](https://snap.dokitool.com/zuiyou/) · [EN](https://snap.dokitool.com/en/zuiyou/) |
+| `pinterest` | Pinterest | `web-and-extension` | Full Originals / Lossless HLS-to-MP4 | `video`, `image` | pinterest.com, pin.it, pinterest.co.uk, pinterest.ca (+7 regional) | [ZH](https://snap.dokitool.com/pinterest/) · [EN](https://snap.dokitool.com/en/pinterest/) |
+| `tiktok` | TikTok | `web-and-extension` | Watermark-Free H.264/HEVC & Photo Mode | `video`, `image` | tiktok.com | [ZH](https://snap.dokitool.com/tiktok/) · [EN](https://snap.dokitool.com/en/tiktok/) |
+| `x` | X (Twitter) | `web-and-extension` | Highest Bitrate MP4 / Original Photos / Lossless HLS | `video`, `image` | x.com, twitter.com, t.co | [ZH](https://snap.dokitool.com/x/) · [EN](https://snap.dokitool.com/en/x/) |
+| `youtube` | YouTube | `extension-required` | Up to 4K60 / 8K Lossless Mux + Bilingual Subtitles | `video` | youtube.com, youtu.be | [ZH](https://snap.dokitool.com/youtube/) · [EN](https://snap.dokitool.com/en/youtube/) |
+| `instagram` | Instagram | `web-and-extension` | Original Photos / Reels MP4 / Lossless DASH | `video`, `image` | instagram.com, instagr.am | [ZH](https://snap.dokitool.com/instagram/) · [EN](https://snap.dokitool.com/en/instagram/) |
+| `facebook` | Facebook | `pure-web` | Public HD / SD MP4 | `video` | facebook.com, fb.watch | [ZH](https://snap.dokitool.com/facebook/) · [EN](https://snap.dokitool.com/en/facebook/) |
+| `tumblr` | Tumblr | `pure-web` | Original Public MP4 (Multi-Video Posts) | `video` | tumblr.com | [ZH](https://snap.dokitool.com/tumblr/) · [EN](https://snap.dokitool.com/en/tumblr/) |
+
+### Platform-by-Platform Capability & Boundary Details
+
+#### Douyin (抖音) — `douyin`
+
+- **Pages**: https://snap.dokitool.com/douyin/ (`zh-CN`) | https://snap.dokitool.com/en/douyin/ (`en`)
+- **Delivery Mode**: Pure Web Ready (`pure-web`) — Pure Web Ready · No Extension Required (纯网页开箱即用 · 无需安装扩展)
+- **Max Quality & Media Types**: Up to 4K Watermark-Free Original | 4K Video / HD Albums / Live Photos / Audio
+- **Supported Domains**: `douyin.com`, `iesdouyin.com` — Supports douyin.com, iesdouyin.com, v.douyin.com short links, and raw share text copied from the Douyin app.
+- **Highlights**:
+  - **Parallel 4K Watermark-Free Source Discovery**: Automatically probes watermark-free 4K original streams in parallel for public Douyin videos and surfaces true high-bitrate masters without re-encoding.
+  - **Pure Web Out of the Box — Paste Raw Share Text**: Zero login, zero cookies, and zero extension setup needed. Paste the entire share snippet copied from the Douyin app and download directly from upstream CDNs.
+  - **Albums, Live Photos & Original Audio Included**: Beyond single videos, extract multi-image Douyin albums with streaming ZIP packing, paired Live Photos (still image + motion clip), and standalone original audio.
+- **Honest Limits (EN)**: Supports public Douyin posts only (private or friends-only accounts are unsupported). All media streams directly from upstream CDNs to your browser with zero server media proxying.
+- **诚实边界 (ZH)**: 仅支持公开可访问的抖音作品，不解析私密账号或仅好友可见内容；所有音视频均由你的浏览器直连上游 CDN 下载，服务端零媒体中转。
+
+#### Kuaishou (快手) — `kuaishou`
+
+- **Pages**: https://snap.dokitool.com/kuaishou/ (`zh-CN`) | https://snap.dokitool.com/en/kuaishou/ (`en`)
+- **Delivery Mode**: Pure Web Ready (`pure-web`) — Pure Web Ready · No Extension Required (纯网页开箱即用 · 无需安装扩展)
+- **Max Quality & Media Types**: Watermark-Free HD Video & Photo Albums | Watermark-Free Video / Photo Albums
+- **Supported Domains**: `kuaishou.com` — Supports kuaishou.com, v.kuaishou.com short links, and standard mobile share redirects.
+- **Highlights**:
+  - **Automatic Short-Link & Share-Text Extraction**: Paste the raw share snippet copied from Kuaishou mobile; DokiTool automatically extracts the URL and normalizes mobile redirect hosts safely.
+  - **Direct Browser Downloads & Streaming ZIP**: Preview and download watermark-free MP4 videos directly or pack entire Kuaishou photo albums into a streaming ZIP archive in memory-safe pure web mode.
+  - **Zero Cookies, Zero Server Media Proxy**: Media transfers run straight from upstream CDNs to your browser without touching user accounts or cookies.
+- **Honest Limits (EN)**: Supports public Kuaishou posts only; private posts, live replays, and login-gated content are excluded.
+- **诚实边界 (ZH)**: 仅支持公开可访问的快手作品，不支持私密作品、直播回放或需登录验证的受限内容。
+
+#### Bilibili (B站) — `bilibili`
+
+- **Pages**: https://snap.dokitool.com/bilibili/ (`zh-CN`) | https://snap.dokitool.com/en/bilibili/ (`en`)
+- **Delivery Mode**: Web + Chrome MV3 Extension (`web-and-extension`) — Web Progressive MP4 · Extension for 1080p DASH & Multi-Part Queue (纯网页支持基础 MP4 · 扩展解锁 1080P DASH 与多 P 队列)
+- **Max Quality & Media Types**: Login-Free 1080p DASH (AVC/HEVC/AV1) | 1080p DASH Video / Standalone M4A Audio / Multi-Part / Collections
+- **Supported Domains**: `bilibili.com`, `b23.tv` — Supports bilibili.com (/video/BV…, ?p= episodes, playlists/collections) and b23.tv short links.
+- **Highlights**:
+  - **Login-Free 1080p DASH Lossless Muxing**: With the Chrome MV3 extension, isolated zero-cookie DNR rules fetch 1080p video streams (AVC, HEVC, or AV1) plus 30280 AAC audio directly into OPFS and remux them into MP4 with zero re-encoding — or save standalone .m4a audio.
+  - **Lazy Multi-Part & Collection Background Queues**: Multi-episode series and collections resolve episodes on demand. Select the exact episodes you want and stream-save them to a subfolder in the background even after closing the side panel.
+  - **Official CDN Preference Over Slow PCDN**: Filters unknown third-party PCDN nodes in favor of official CDN mirrors and accelerates transfers with bounded 4-way range workers inside the extension.
+- **Honest Limits (EN)**: Operates strictly without user cookies or Bilibili login; VIP/login-gated 4K, Dolby, HDR, and region-locked bangumi streams are intentionally out of scope.
+- **诚实边界 (ZH)**: 严格坚持零 Cookie 匿名原则，不读取已登录 B 站账号态，因此不承诺获取需大会员或登录校验的 4K/杜比/HDR 画质；番剧版权受限内容不可解析。
+
+#### Xiaohongshu (小红书) — `xiaohongshu`
+
+- **Pages**: https://snap.dokitool.com/xiaohongshu/ (`zh-CN`) | https://snap.dokitool.com/en/xiaohongshu/ (`en`)
+- **Delivery Mode**: Pure Web Ready (`pure-web`) — Pure Web Ready · No Extension Required (纯网页开箱即用 · 无需安装扩展)
+- **Max Quality & Media Types**: Watermark-Free Video / HD Photos / Live Photos | Video / HD Photo Albums / Live Photos
+- **Supported Domains**: `xiaohongshu.com`, `xhslink.com`, `rednote.com` — Supports xiaohongshu.com, xhslink.com mobile share links, and rednote.com public notes.
+- **Highlights**:
+  - **Paired Live Photo Extraction (Still + Motion)**: Detects every Live Photo inside a note and separates the high-res still cover from its watermark-free motion clip, letting you save video, still, or both together.
+  - **Deterministic Fast CDN Mirror Ordering**: Prioritizes fast direct xhscdn.com mirrors ahead of slower fallback hosts for reliable browser preview and streaming ZIP album downloads.
+  - **Smart Body-Text Naming for Untitled Notes**: Automatically derives clean filenames and archive folder names from the opening line of untitled text notes while trimming trailing hashtag clutter.
+- **Honest Limits (EN)**: Desktop web links typically require a valid xsec_token query parameter; copying the xhslink.com share link directly from the Xiaohongshu / RedNote mobile app includes the token automatically. Public notes only.
+- **诚实边界 (ZH)**: 小红书桌面网页版直链通常必须携带有效 xsec_token 参数才能公开访问；推荐直接从小红书 App 点击分享复制 xhslink.com 短链（天然包含完整令牌）。仅支持公开笔记。
+
+#### Toutiao (今日头条) — `toutiao`
+
+- **Pages**: https://snap.dokitool.com/toutiao/ (`zh-CN`) | https://snap.dokitool.com/en/toutiao/ (`en`)
+- **Delivery Mode**: Web + Chrome MV3 Extension (`web-and-extension`) — Web Direct Save · Extension for One-Click Auto-Named MP4 (网页支持直开保存 · 扩展一键自动命名直下)
+- **Max Quality & Media Types**: Multi-Quality Original MP4 | Public Video (MP4)
+- **Supported Domains**: `toutiao.com`, `toutiaoimg.com` — Supports toutiao.com, m.toutiao.com video pages, and toutiaoimg.com public video shares.
+- **Highlights**:
+  - **Ephemeral Anonymous Parsing (Zero User Cookies)**: Extracts public Toutiao video variants without requiring a Toutiao login or collecting any browser cookies.
+  - **Automatic .mp4 Filename Inference**: Toutiao video CDN paths often omit file extensions; DokiTool detects the media container and outputs clean .mp4 filenames automatically.
+  - **One-Click Background Save via Chrome Extension**: Because toutiaovod.com omits cross-origin CORS headers, installing the free Chrome MV3 extension turns manual browser save-as into a single named download click.
+- **Honest Limits (EN)**: Supports public Toutiao video posts only; text-only news articles and paywalled columns are not supported.
+- **诚实边界 (ZH)**: 仅支持今日头条公开视频内容，不支持纯图文新闻文章或需登录权限的付费专栏。
+
+#### Weibo (微博) — `weibo`
+
+- **Pages**: https://snap.dokitool.com/weibo/ (`zh-CN`) | https://snap.dokitool.com/en/weibo/ (`en`)
+- **Delivery Mode**: Desktop Chrome MV3 Extension Required (`extension-required`) — Requires Chrome MV3 Extension for Referer-Protected Direct Download (需安装 Chrome MV3 官方扩展突破防盗链直下)
+- **Max Quality & Media Types**: Multi-Quality Public Original MP4 | Public Video (Multi-Quality MP4)
+- **Supported Domains**: `weibo.com`, `weibo.cn` — Supports weibo.com, m.weibo.cn, weibo.cn, and /tv/show public video links.
+- **Highlights**:
+  - **Login-Free Anonymous Visitor Parsing**: Resolves public Weibo video metadata and all available resolutions via an in-memory ephemeral visitor session — zero user cookies required.
+  - **Scoped DNR Rule 1003 Direct Downloads**: Weibo media hosts reject plain browser fetches with HTTP 403. The official MV3 extension attaches the expected Referer strictly to its own requests while stripping Cookie and Origin headers.
+  - **Honest Pure-Web Guidance Without Broken Previews**: Without the extension, the web page avoids feeding guaranteed-403 links into video tags and clearly lists parsed qualities alongside a one-click extension install guide.
+- **Honest Limits (EN)**: Supports public Weibo video posts only (not image-only galleries or private/follower-only posts). Downloading video files requires the desktop Chrome MV3 extension because DokiTool never proxies media through its server.
+- **诚实边界 (ZH)**: 仅支持公开微博视频，不支持纯图文/九宫格相册或仅好友/粉丝可见的私密微博；因坚持零服务端媒体中转，视频文件下载需配合桌面 Chrome MV3 官方扩展完成。
+
+#### Pipixia (皮皮虾) — `pipixia`
+
+- **Pages**: https://snap.dokitool.com/pipixia/ (`zh-CN`) | https://snap.dokitool.com/en/pipixia/ (`en`)
+- **Delivery Mode**: Pure Web Ready (`pure-web`) — Pure Web Ready · No Extension Required (纯网页开箱即用 · 无需安装扩展)
+- **Max Quality & Media Types**: Watermark-Free Video & HD Images | Watermark-Free Video / HD Images
+- **Supported Domains**: `pipix.com` — Supports pipix.com and h5.pipix.com public share links.
+- **Highlights**:
+  - **Direct Watermark-Free Video Extraction**: Extracts clean original video streams for direct browser preview and one-click saving on desktop or mobile.
+  - **Streaming ZIP Packing for Image Posts**: Multi-image Pipixia posts can be saved individually or packed into a local streaming ZIP archive.
+  - **Zero Cookies, Zero Server Proxy**: Requires no account login and fetches media directly from upstream CDNs to your device.
+- **Honest Limits (EN)**: Supports public Pipixia share posts only; deleted or restricted posts cannot be parsed.
+- **诚实边界 (ZH)**: 仅支持公开分享的皮皮虾帖子，已删除或受限内容无法解析。
+
+#### Pipigx (皮皮搞笑) — `pipigx`
+
+- **Pages**: https://snap.dokitool.com/pipigx/ (`zh-CN`) | https://snap.dokitool.com/en/pipigx/ (`en`)
+- **Delivery Mode**: Web + Chrome MV3 Extension (`web-and-extension`) — Web Direct / Save-As · Extension One-Click Multi-Route (纯网页支持直下/另存 · 扩展一键多线路直下)
+- **Max Quality & Media Types**: Original Public MP4 Video | Public Short Video (MP4)
+- **Supported Domains**: `pipigx.com`, `ippzone.com` — Supports pipigx.com and ippzone.com public mobile and web share links.
+- **Highlights**:
+  - **Supports Both pipigx.com and ippzone.com**: Recognizes both primary Pipigx URLs and mobile ippzone.com share links automatically.
+  - **Multi-Route Candidate Fallbacks**: Attaches verified fallback routes automatically to keep downloads resilient when an upstream mirror stalls.
+  - **Zero-Cookie Browser-Direct Architecture**: No login required and zero server media proxying across web and extension paths.
+- **Honest Limits (EN)**: Supports public video posts only (not image-only posts). In-memory ZIP packing is disabled for this platform; download single videos directly or via extension subfolder saving.
+- **诚实边界 (ZH)**: 仅支持公开短视频帖子，不支持纯图文帖；该平台视频暂不提供内存 ZIP 打包，建议单文件直下或使用扩展子文件夹保存。
+
+#### Zuiyou (最右) — `zuiyou`
+
+- **Pages**: https://snap.dokitool.com/zuiyou/ (`zh-CN`) | https://snap.dokitool.com/en/zuiyou/ (`en`)
+- **Delivery Mode**: Web + Chrome MV3 Extension (`web-and-extension`) — Web Direct Images · Video via Save-As or Chrome Extension (图片纯网页直下 · 视频支持另存或扩展一键保存)
+- **Max Quality & Media Types**: HD Images & Original Public Video | Public Video / HD Images
+- **Supported Domains**: `izuiyou.com`, `share.xiaochuankeji.cn` — Supports izuiyou.com and the exact share host share.xiaochuankeji.cn.
+- **Highlights**:
+  - **Automatic HTTPS Media Upgrade**: Upgrades legacy HTTP media URLs returned by Zuiyou to HTTPS cleanly so modern browsers preview and download without mixed-content warnings.
+  - **Exact Share Host Allowlist**: Matches izuiyou.com and exact share.xiaochuankeji.cn links while preserving tight anti-SSRF host boundaries.
+  - **Optimal Delivery for Photos & Videos**: Preview, save, or ZIP-pack images directly in the web app, and save videos cleanly in web or one-click via the Chrome MV3 extension.
+- **Honest Limits (EN)**: Supports public Zuiyou posts on izuiyou.com and exact share.xiaochuankeji.cn only; private or deleted posts are unavailable.
+- **诚实边界 (ZH)**: 仅支持最右公开分享帖子，不放宽其他非官方 xiaochuankeji.cn 子域，不解析私密或已删除内容。
+
+#### Pinterest — `pinterest`
+
+- **Pages**: https://snap.dokitool.com/pinterest/ (`zh-CN`) | https://snap.dokitool.com/en/pinterest/ (`en`)
+- **Delivery Mode**: Web + Chrome MV3 Extension (`web-and-extension`) — Web Single Save · Extension for HLS Lossless MP4 & Batch Images (网页支持静图/MP4 保存 · 扩展解锁 HLS 无损 MP4 与批量原图)
+- **Max Quality & Media Types**: Full Originals / Lossless HLS-to-MP4 | Original Images / Progressive MP4 / Adaptive HLS / Story Pins
+- **Supported Domains**: `pinterest.com`, `pin.it`, `pinterest.co.uk`, `pinterest.ca`, `pinterest.jp`, `pinterest.de`, `pinterest.fr`, `pinterest.es`, `pinterest.it`, `pinterest.com.au`, `pinterest.com.mx` — Supports pinterest.com, pin.it, and 9 regional domains (.co.uk, .ca, .jp, .de, .fr, .es, .it, .com.au, .com.mx).
+- **Highlights**:
+  - **True Originals Resolution — Never Thumbnails**: Targets Pinterest's full-resolution originals assets and expands multi-page Story/Idea Pins into every individual image or clip.
+  - **Lossless Adaptive HLS-to-MP4 Remuxing**: Many Pinterest videos deliver adaptive HLS segments (MPEG-TS / .cmfv on v1.pinimg.com). The official Chrome MV3 extension remuxes them locally via Mediabunny into standard MP4 with zero re-encoding.
+  - **Global Regional Domains & pin.it Short Links**: Handles pin.it and 9 regional country domains out of the box with zero login or cookies.
+- **Honest Limits (EN)**: Supports public Pins only (secret boards are unsupported). Because pinimg.com omits CORS headers, batch image downloads and HLS-only video remuxing require the desktop Chrome MV3 extension.
+- **诚实边界 (ZH)**: 仅支持公开 Pin，不支持私密画板；由于 pinimg.com 默认无跨站 CORS 头，批量下载原图及纯 HLS 视频无损封装需配合桌面 Chrome MV3 官方扩展完成。
+
+#### TikTok — `tiktok`
+
+- **Pages**: https://snap.dokitool.com/tiktok/ (`zh-CN`) | https://snap.dokitool.com/en/tiktok/ (`en`)
+- **Delivery Mode**: Web + Chrome MV3 Extension (`web-and-extension`) — Web Direct Photos · Chrome Extension Recommended for Video & Co-Parse (图文纯网页直下 · 强烈推荐 Chrome 扩展直下视频与协同解析)
+- **Max Quality & Media Types**: Watermark-Free H.264/HEVC & Photo Mode | Watermark-Free Video / Photo Mode Albums / Audio
+- **Supported Domains**: `tiktok.com` — Supports tiktok.com (/video/, /photo/, /t/), m.tiktok.com, vm.tiktok.com, and vt.tiktok.com.
+- **Highlights**:
+  - **Dual Native + Zero-Cookie Extension Cooperative Parsing**: Parses natively on the server first and seamlessly hands off to the Chrome MV3 extension's isolated zero-cookie co-parser when upstream anti-bot walls throttle datacenter traffic.
+  - **Zero-Proxy Direct Video Downloads via DNR Rule 1009**: TikTok video CDNs enforce strict Referer headers. The official MV3 extension injects only the required Referer on its own requests while stripping cookies and Origin — zero server media proxying.
+  - **Full Photo Mode Carousels & Background Music**: Extracts every high-resolution image plus the backing audio track from TikTok Photo Mode slideshows, downloadable directly or as a streaming ZIP in pure web.
+- **Honest Limits (EN)**: Supports public TikTok posts only (never bypasses private accounts or login walls). Extension cooperative parsing and direct video downloads require your local network to be able to reach TikTok, and run strictly without user cookies.
+- **诚实边界 (ZH)**: 仅支持公开作品，不绕过私密账号或登录墙；扩展协同解析与视频直下需要用户本机网络可正常访问 TikTok，且不借用任何个人账号 Cookie。
+
+#### X (Twitter) — `x`
+
+- **Pages**: https://snap.dokitool.com/x/ (`zh-CN`) | https://snap.dokitool.com/en/x/ (`en`)
+- **Delivery Mode**: Web + Chrome MV3 Extension (`web-and-extension`) — Pure Web MP4 & Photos · Extension for Adaptive HLS MP4 (纯网页直下 MP4 与原图 · 扩展解锁 HLS 无损封装)
+- **Max Quality & Media Types**: Highest Bitrate MP4 / Original Photos / Lossless HLS | Multi-Bitrate Video / Original Photos / Adaptive HLS
+- **Supported Domains**: `x.com`, `twitter.com`, `t.co` — Supports x.com, twitter.com public status URLs, and controlled single-hop t.co links.
+- **Highlights**:
+  - **Fast Two-Tier Zero-Cookie Parsing**: Uses a fast login-free Syndication path first for instant metadata and falls back to structured extraction for longer or complex media posts.
+  - **Full Bitrate Selection & Multi-Photo Streaming ZIP**: Lists every available MP4 resolution/bitrate variant cleanly and packs multi-photo posts into a browser-local streaming ZIP archive.
+  - **Lossless fMP4 HLS Remuxing & Strict DRM Refusal**: When video.twimg.com delivers split audio/video fMP4 HLS tracks, the Chrome MV3 extension remuxes them losslessly into MP4 while explicitly rejecting DRM-protected streams.
+- **Honest Limits (EN)**: Supports public posts with native media only; protected accounts, text-only posts, login-gated media, and DRM-encrypted streams are explicitly unsupported.
+- **诚实边界 (ZH)**: 仅支持公开推文，不含锁推（Protected）、纯文字无媒体推文或需年龄/登录校验内容；如遇 DRM 保护流将明确提示并阻断，不提供任何 DRM 绕过。
+
+#### YouTube — `youtube`
+
+- **Pages**: https://snap.dokitool.com/youtube/ (`zh-CN`) | https://snap.dokitool.com/en/youtube/ (`en`)
+- **Delivery Mode**: Desktop Chrome MV3 Extension Required (`extension-required`) — Requires Desktop Chrome MV3 Extension (No Userscript) (需安装桌面 Chrome MV3 官方扩展（免油猴）)
+- **Max Quality & Media Types**: Up to 4K60 / 8K Lossless Mux + Bilingual Subtitles | 4K60/8K Video (MP4/WebM) / Audio / VTT & SRT Subtitles
+- **Supported Domains**: `youtube.com`, `youtu.be` — Supports www.youtube.com, m.youtube.com, music.youtube.com (/watch, /shorts/, /embed/) and youtu.be short links.
+- **Highlights**:
+  - **No-Userscript Two-Stage OPFS Lossless Muxing**: The official MV3 extension downloads adaptive video and audio chunks in an isolated Offscreen OPFS sandbox and remuxes them via Mediabunny with zero re-encoding — patching AV1 MP4 av1C boxes for native Apple QuickTime/iOS playback.
+  - **Pure-Client VTT / SRT & Bilingual Subtitle Export**: Lists every manual and auto-generated caption track returned by the video. Export standalone .vtt/.srt files or merge any two languages into a timeline-aligned bilingual subtitle locally.
+  - **Zero Cookies, Zero Server Proxy & Low-Quota Fallback**: Runs strictly without reading your Google cookies. If browser OPFS quota headroom drops below 2.2x, the extension seamlessly falls back to a 1x single-pass download mode without failing.
+- **Honest Limits (EN)**: Because YouTube adaptive streams are IP-bound, standard production deployments require desktop Chrome or Edge with the official DokiTool MV3 extension (no server media proxy). Mobile browsers and age-restricted, members-only, or private videos are not supported.
+- **诚实边界 (ZH)**: 因 YouTube 高画质流地址绑定请求出口 IP，线上标准配置需使用桌面 Chrome/Edge + 官方 MV3 扩展协同完成（纯网页无扩展时不提供服务端中转）。不支持移动端、年龄限制、频道会员专属或私密视频。
+
+#### Instagram — `instagram`
+
+- **Pages**: https://snap.dokitool.com/instagram/ (`zh-CN`) | https://snap.dokitool.com/en/instagram/ (`en`)
+- **Delivery Mode**: Web + Chrome MV3 Extension (`web-and-extension`) — Pure Web Photos & MP4 · Extension for Split DASH Lossless Mux (纯网页直下原图/MP4 · 扩展解锁 DASH 分离流无损合流)
+- **Max Quality & Media Types**: Original Photos / Reels MP4 / Lossless DASH | Reels Video / Single & Carousel Photos / Split DASH Mux
+- **Supported Domains**: `instagram.com`, `instagr.am` — Supports instagram.com (/p/, /reel/, /reels/, /tv/) and instagr.am public links.
+- **Highlights**:
+  - **Three-Tier Zero-Cookie Extraction Engine**: Combines structured extraction, public embed, and GraphQL fallbacks without ever requesting your Instagram login or session cookies.
+  - **Complete Multi-Item Carousel Expansion**: Unpacks mixed photo-and-video Carousel posts in order with single-item downloads and browser-native streaming ZIP archiving.
+  - **Automatic Split DASH Audio+Video Lossless Muxing**: When high-resolution Reels arrive as separate video and audio DASH streams, the Chrome MV3 extension pairs and muxes them losslessly into MP4 locally in OPFS.
+- **Honest Limits (EN)**: Supports public Posts and Reels only. Private accounts and Stories require authenticated Instagram cookies and are intentionally unsupported under DokiTool's zero-cookie guarantee.
+- **诚实边界 (ZH)**: 仅支持公开账号的帖子（Posts）与 Reels；私密账号内容与限时动态（Stories）均要求账号登录鉴权，DokiTool 坚持零 Cookie 原则，明确不支持私密帖与 Stories。
+
+#### Facebook — `facebook`
+
+- **Pages**: https://snap.dokitool.com/facebook/ (`zh-CN`) | https://snap.dokitool.com/en/facebook/ (`en`)
+- **Delivery Mode**: Pure Web Ready (`pure-web`) — Pure Web Ready · Optional Extension Queue (纯网页开箱即用 · 扩展支持后台队列)
+- **Max Quality & Media Types**: Public HD / SD MP4 | Public Videos / Reels (MP4)
+- **Supported Domains**: `facebook.com`, `fb.watch` — Supports exact hosts www.facebook.com, facebook.com, m.facebook.com, web.facebook.com, and fb.watch.
+- **Highlights**:
+  - **Public Watch Videos & Reels Quality Selection**: Surfaces available progressive MP4 variants (HD/SD) with audio included for direct preview and browser download.
+  - **Exact-Host Security Allowlist**: Strictly scopes parsing to official entry hosts without opening arbitrary wildcard subdomains.
+  - **Pure Web Direct Saves With Zero Media Proxying**: Downloads stream directly from fbcdn.net to your browser; connect the optional Chrome MV3 extension for background queuing.
+- **Honest Limits (EN)**: Supports public videos and Reels only (private groups and friends-only posts are unsupported). If an fb.watch short link hits a regional redirect gate, open it once in your browser and paste the expanded facebook.com URL instead.
+- **诚实边界 (ZH)**: 仅支持设为「公开」的视频与 Reels，不支持私密群组、仅好友可见或需登录验证的视频；当个别 fb.watch 短链触发上游风控跳转受限时，请先在浏览器打开展开为 facebook.com 完整地址后再粘贴。
+
+#### Tumblr — `tumblr`
+
+- **Pages**: https://snap.dokitool.com/tumblr/ (`zh-CN`) | https://snap.dokitool.com/en/tumblr/ (`en`)
+- **Delivery Mode**: Pure Web Ready (`pure-web`) — Pure Web Ready · Optional Extension Queue (纯网页开箱即用 · 扩展支持后台队列)
+- **Max Quality & Media Types**: Original Public MP4 (Multi-Video Posts) | Public Video (MP4)
+- **Supported Domains**: `tumblr.com` — Supports tumblr.com and public custom blog subdomains (*.tumblr.com).
+- **Highlights**:
+  - **Supports Main Domain & Custom Blog Subdomains**: Recognizes both modern tumblr.com/<blog>/<id> URLs and classic <blog>.tumblr.com/post/<id> links cleanly.
+  - **Multi-Video Post Extraction (Up to 4 Clips)**: Lists every embedded public MP4 video in a multi-video Tumblr post in order for preview and download.
+  - **Zero-Cookie Direct MP4 Saves**: Streams original MP4 files straight from media.tumblr.com to your browser with zero server proxying.
+- **Honest Limits (EN)**: Supports public Tumblr video posts only; login-gated blogs and image-only posts are not supported.
+- **诚实边界 (ZH)**: 仅支持公开可访问的 Tumblr 视频帖，不支持仅登录后可见的受限博客或非视频纯图文帖。
+
+## 5. Official Chrome MV3 Extension (`v0.1.12`)
+
+- **Current Version**: `v0.1.12` (single source of truth: `frontend/src/core/extensionReleaseMeta.json`)
+- **Fixed Extension ID**: `ihamkldlkdibleacagiejklpfofapkpo` (stable Web-to-Extension handshake and 2-step unpacked overwrite upgrade)
+- **Download & Integrity Checksum**: https://snap.dokitool.com/helper/dokitool-chrome-extension.zip (HTTPS ZIP SHA-256 download-integrity metadata published at `https://snap.dokitool.com/helper/extension-version.json`, alongside direct unpacked `manifest.json` inspection; desktop guide at https://snap.dokitool.com/extension/ and https://snap.dokitool.com/en/extension/)
+- **Zero-Privilege-Creep Boundaries**: Zero `<all_urls>` host wildcards, zero `content_scripts` injection, zero user cookies (`cookies`, `webRequest`, `scripting`, `debugger`, `browsingData`, `history`, and `webNavigation` are strictly forbidden), and a local 16-platform privacy firewall for optional active-tab sync.
+- **Local Lossless Processing**: Runs isolated Offscreen OPFS + Mediabunny stream-copy muxing (no re-encoding; AV1 MP4 `av1C` patching for native Apple QuickTime/iOS playback), whitelisted adaptive HLS lossless MP4 remuxing (Pinterest `v1.pinimg.com` & X `video.twimg.com`, AES-128 supported, DRM rejected), pure-client VTT/SRT single & bilingual subtitle export (5 MiB track cap), multi-part background queue, right-click selected-text parsing, and sanitized persisted task history.
+
+### Declared Minimal Permissions (7 Permissions)
+
+| Permission | Purpose (EN) | 用途说明 (ZH) |
+| --- | --- | --- |
+| `sidePanel` | Renders the native Chrome side panel UI next to your current tab. | 提供原生 Chrome 侧边栏界面，与当前浏览标签页并行工作。 |
+| `offscreen` | Runs OPFS + Mediabunny lossless muxing and HLS remuxing reliably in the background. | 在后台独立上下文中执行 OPFS + Mediabunny 无损合流与 HLS 封装，关闭侧边栏不断流。 |
+| `downloads` | Saves direct or locally muxed MP4/WebM/M4A files to your Downloads folder and powers 'Show in folder'. | 将直连或本地无损合流后的 MP4/WebM/M4A 写入浏览器默认下载目录，并支持「在文件夹中显示」定位已下载文件。 |
+| `storage` | Stores your local preferences and sanitized task history inside browser storage (never uploaded). | 本地保存扩展语言、设置偏好与脱敏任务历史（不上传云端）。 |
+| `contextMenus` | Adds the optional right-click 'Parse link with DokiTool' menu entry. | 提供右键选中链接/文本「使用 DokiTool 解析」快捷入口。 |
+| `tabs` | Used for optional side-panel active-tab sync and focusing DokiTool tabs; a local privacy firewall strictly filters URLs to the 16 whitelisted platforms and discards all other tabs locally without transmission. | 仅在开启侧边栏自动跟随或切换 DokiTool 页面时读取活动标签页地址；本地隐私防火墙严格限定 16 个核心平台白名单，其余网址在本地直接丢弃且绝不上传。 |
+| `declarativeNetRequestWithHostAccess` | Applies strict Referer/Origin headers exclusively to extension-initiated media downloads (never to normal browsing). | 仅对扩展自身发起的防盗链媒体下载请求附加来源头，绝不影响日常网页浏览。 |
+
+### Offscreen Download Engines & Web Bridge Capabilities
+
+- **Advertised Handshake Capabilities**: `dash_mux`, `direct_download`, `hls_download`, `youtube_parse`, `youtube_mux`, `tiktok_parse`
+
+| Offscreen Engine Kind | Web Bridge Enqueue Kind | Required Capability | Execution Channel / Scope |
+| --- | --- | --- | --- |
+| `direct_file` | `direct_download` | `direct_download` | `extension_direct` |
+| `youtube_direct` | `youtube_direct` | `direct_download` | `extension_direct` |
+| `youtube_mux` | `youtube_mux` | `youtube_mux` | `extension_youtube_mux` |
+| `dash_mux` | `dash_mux` | `dash_mux` | `extension_mux` |
+| `hls` | `hls_download` | `hls_download` | `extension_hls` |
+| `segments` | Not web-bridged | Extension side panel only | `unbridged_segments` |
+| `batch_zip` | Not web-bridged | Extension side panel only | `sidepanel_batch_only` |
+
+## 6. Frequently Asked Questions (Site-Wide FAQ)
+
+### English FAQ
+
+- **Is DokiTool really free? Do I need to sign up or log in?**
+  Yes, it is completely free with no account registration or login required. We never collect your account credentials or browser cookies—videos, images, and subtitles are saved directly by your browser from the original platform without server storage or media relay. Beware of third-party paid "premium parsing" scams.
+- **Which platforms work directly in the browser vs with the Chrome extension?**
+  Public posts from Douyin (including 4K), Xiaohongshu, Kuaishou, Facebook, Pipixia, and photo albums work right in any mobile or desktop browser. For desktop downloads of YouTube 4K60 videos and bilingual subtitles, Bilibili 1080p HD, TikTok, or protected Weibo, Pinterest, and X streams, install our free official Chrome extension.
+- **Why are downloads slow for Chinese platforms when using a proxy/VPN?**
+  If global proxy mode is enabled, media traffic from domestic platforms (Douyin, Bilibili, Xiaohongshu, Kuaishou, Weibo, etc.) is detoured through overseas nodes, which can slow downloads by 5–20x. Switch your proxy client to rule-based split routing (direct for domestic CDNs, proxy for overseas platforms) for full speed.
+- **Why can't some videos be parsed?**
+  DokiTool only processes publicly accessible share links—private, followers-only, paywalled, age-restricted, or copyright-restricted content cannot be parsed. Platforms also change protection rules occasionally, which may cause temporary failures while we update.
+- **What if the downloaded video still has a watermark?**
+  If a watermark remains, either the creator baked it into the uploaded video or the platform recently updated its delivery rules. We maintain parsers continuously to handle platform changes.
+
+### 中文常见问题
+
+- **解析和下载真的免费吗？需要注册或登录吗？**
+  完全免费，无需注册账号、登录平台或关注任何公众号。解析与下载过程不会收集你的账号信息或浏览器 Cookie，所有视频、图片和字幕均由浏览器直连原平台保存，不经过本站服务器存储或中转。请警惕仿冒本站的付费「高级解析」陷阱。
+- **哪些平台网页直接就能下？什么时候推荐安装 Chrome 扩展？**
+  抖音（含 4K 原画）、小红书、快手、Facebook、皮皮虾及各平台原图等公开作品，在手机和电脑浏览器里打开网页就能直接预览保存；如需在电脑端下载 YouTube 4K60 高清视频与双语字幕、B 站 1080P 高清、TikTok 或微博高清视频，推荐安装本站免费的 Chrome 官方扩展解锁完整画质。
+- **解析国内平台视频时下载很慢怎么办？**
+  如果你开启了全局代理，抖音、B站、小红书、快手、微博等国内平台的视频流量会被绕行至海外节点，下载速度可能下降 5～20 倍。建议在代理工具中切换为「规则分流（国内直连 / 海外走代理）」，即可直连高速下载国内视频。
+- **为什么有些视频无法解析？**
+  本站仅处理公开可访问的分享链接，私密作品、仅好友可见、付费会员或受版权/年龄限制的内容无法解析。此外部分平台会不定期调整防护策略，可能导致个别链接暂时失败，我们会持续维护跟进。
+- **下载的视频仍有水印怎么办？**
+  若个别作品保存后仍带有水印，可能是原平台近期更新了去水印策略，或作者在上传视频前已将水印压制在画面内；如属平台策略变化，我们会尽快更新适配。
+
+## 7. Unified JSON Contract v1.0 & Complete Error Code Reference
+
+All Unified JSON Contract v1.0 endpoints require `schema_version=1.0`, return `application/json; charset=utf-8` with `Cache-Control: no-store`, and enforce explicit role/rate-limit admission policies.
+
+> **Placeholder Origin Notice**: The examples below use `https://snap.example.com` (representing your self-hosted DokiTool Go instance) with `Authorization: Bearer <DOKITOOL_API_TOKEN>`. Do not run automated scripts without authorization against `https://snap.dokitool.com`.
+
+### Core Endpoints (Self-Hosted & Authorized Usage)
+
+- `GET https://snap.example.com/api/platforms?schema_version=1.0` — List enabled platforms and capability flags.
+- `GET https://snap.example.com/api/parse?schema_version=1.0&url=<encoded_url>` — Parse a share URL or share text into unified media items, variants, attachments (subtitles/audio), and direct CDN sources (optional `platform`, `debug=1`).
+- `GET https://snap.example.com/api/resolve?schema_version=1.0&url=<encoded_url>&item_id=<id>` — Resolve deferred media items on demand (such as Bilibili multi-part episodes).
+- `POST https://snap.example.com/api/youtube/finalize?schema_version=1.0` & `POST https://snap.example.com/api/tiktok/finalize?schema_version=1.0` — Extension cooperative finalize endpoints (used by the official Chrome MV3 extension).
+- `GET https://snap.example.com/api/stats` & `GET https://snap.example.com/api/monitor/patrol` — Strictly `owner`-role Bearer-authenticated read-only monitoring endpoints backing the `noindex` `/monitor` dashboard.
+
+```bash
+# Example authenticated parse call against a self-hosted DokiTool Go instance
+curl -sS -H "Authorization: Bearer <DOKITOOL_API_TOKEN>" \
+  "https://snap.example.com/api/parse?schema_version=1.0&url=https%3A%2F%2Fexample.com%2Fvideo%2F123"
+```
+
+### Unified-v1 Error Codes (19 Frozen Contract Codes)
+
+| Error Code | Category | Meaning (EN) | 含义 (ZH) |
+| --- | --- | --- | --- |
+| `INVALID_INPUT` | `invalid_input` | Invalid link or parameters | 输入链接或参数无效 |
+| `UNAUTHORIZED` | `auth_error` | Invalid or expired credentials | 凭据无效或已过期 |
+| `FORBIDDEN` | `auth_error` | Insufficient role or platform scope | 当前凭据权限不足或平台未授权 |
+| `NOT_FOUND` | `invalid_input` | API endpoint not found | 请求的接口路径不存在 |
+| `METHOD_NOT_ALLOWED` | `invalid_input` | HTTP method not allowed | 不支持的 HTTP 请求方法 |
+| `SCHEMA_VERSION_MISMATCH` | `invalid_input` | API schema version mismatch | 接口契约版本不匹配，请刷新页面 |
+| `ENDPOINT_GONE` | `invalid_input` | Deprecated API endpoint retired | 旧版接口已下线，请刷新页面 |
+| `PAYLOAD_TOO_LARGE` | `invalid_input` | Request payload too large | 请求体体积超出上限 |
+| `UNSUPPORTED_MEDIA_TYPE` | `invalid_input` | Unsupported Content-Type | 请求 Content-Type 不受支持 |
+| `UNSUPPORTED_PLATFORM` | `invalid_input` | Unsupported platform | 暂不支持该平台 |
+| `NO_MEDIA` | `content_unavailable` | No downloadable media found | 未检测到可下载媒体 |
+| `CONTENT_UNAVAILABLE` | `content_unavailable` | Content unavailable or private | 内容不可访问/已删除 |
+| `UPSTREAM_INVALID_RESPONSE` | `service_unavailable` | Unexpected upstream response | 上游返回异常结构 |
+| `UPSTREAM_UNAVAILABLE` | `service_unavailable` | Upstream temporarily unavailable | 上游服务暂不可用 |
+| `UPSTREAM_TIMEOUT` | `timeout_or_network` | Upstream timeout | 上游响应超时 |
+| `UPSTREAM_BLOCKED` | `upstream_blocked` | Upstream risk/egress block | 上游风控/出口受限 |
+| `RATE_LIMITED` | `rate_limited` | Rate limited | 触发频率限制 |
+| `SERVICE_NOT_CONFIGURED` | `service_unavailable` | Server capability disabled | 服务端该能力未启用 |
+| `INTERNAL_ERROR` | `unknown` | Internal service error | 服务内部错误 |
+
+## 8. Self-Hosted Go & `dokitool-agent` CLI / Stdio MCP Architecture (`v0.1.12`)
+
+- **Package & Runtime**: Zero-dependency Python 3.9+ PEP 517 package `dokitool-agent` (`v0.1.12`, stdlib only) distributed inside `tools/dokitool-agent/`.
+- **MCP Protocol Family**: JSON-RPC 2.0 over stdio supporting handshake-based `initialize` protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05` (stateless `2026-07-28` `server/discover` returns `-32601`).
+- **Mandatory Security Guardrails**:
+  - **Env-Only Authentication**: Supply `DOKITOOL_API_TOKEN` via environment variables; passing `--token` / `-t` on CLI `argv` is rejected (exit code `2`) to prevent shell-history and `ps` exposure.
+  - **Fail-Closed Hosted MCP Guard**: Starting `dokitool-agent mcp` against hosted `snap.dokitool.com` without `DOKITOOL_API_TOKEN` fails closed (`rc=2`) to protect the interactive anonymous human pool.
+  - **Read-Only by Default**: `platforms`, `inspect`, `parse`, `triage`, `subtitles` (without `--allow-write`), and default `mcp` perform zero file writes and zero subprocess launches. Any local write requires BOTH `--allow-write` and a jailed `--output-dir`; local `ffmpeg` execution additionally requires `--allow-ffmpeg`.
+  - **Direct Anti-SSRF Transport**: Validates every media, subtitle, and redirect hop URL against private/loopback/internal IP ranges and pins direct connections to validated public IPs while preserving `Host` and TLS SNI (5 MiB hard cap per subtitle track; zero cookies).
+
+### Agent CLI Subcommands (9 Commands)
+
+| Subcommand | Summary |
+| --- | --- |
+| `platforms` | List enabled platforms and capability flags on the target DokiTool instance (read-only). |
+| `inspect` | Context-bounded media perception digest returning title, author, publish time, description/caption, statistics, subtitle catalog, and honest `asr_audio_candidate` with zero raw signed CDN URLs (read-only). |
+| `parse` | Full normalized Unified-v1 parse payload with optional `--item-offset` / `--item-limit` pagination and `--resolve-item` deferred lookup (read-only). |
+| `triage` | Clean, deduplicate, and triage bounded URL batches with per-item failure isolation and HTTP `401` queue abort (`0`=ok, `4`=partial, `1`=all failed, `3`=auth error; read-only). |
+| `subtitles` | Discover and extract public subtitle tracks (VTT/SRT/TTML/SRV3/`json3`) with `[MM:SS]` timestamped output, time-window slicing (`--start-sec`/`--end-sec`), character pagination, and `403/410` auto-refresh (read-only by default; file writes require `--allow-write --output-dir`). |
+| `download` | Explicit opt-in direct CDN media download (`--all-items`, `--item-ids`, `--attachment-id`, concurrent Range/VOD HLS, default no-clobber, anti-SSRF IP pinning; requires `--allow-write --output-dir`, optional `--allow-ffmpeg` for mux). |
+| `bundle` | Explicit opt-in single-parse multimodal raw-material bundle (`manifest.json`, media, subtitles, optional `--allow-ffmpeg` scene-cut keyframes and 16 kHz mono PCM WAV ASR audio; requires `--allow-write --output-dir`). |
+| `verify-auth` | Zero-plaintext Bearer token least-privilege isolation audit (`agent` / `friend` / `owner` role & platform scope check without printing secrets). |
+| `mcp` | Start the JSON-RPC 2.0 stdio MCP server (100% read-only by default; fails closed without `DOKITOOL_API_TOKEN` against hosted `snap.dokitool.com`). |
+
+### Stdio MCP Tools (7 Tools)
+
+| MCP Tool | Mode | Purpose |
+| --- | --- | --- |
+| `dokitool_list_platforms` | read-only (default) | List enabled platforms and declared capabilities on the target DokiTool instance. |
+| `dokitool_inspect_media` | read-only (default) | Recommended first-step media digest: bounded metadata, caption/description, stats, subtitle catalog, and honest `asr_audio_candidate` with zero raw signed CDN URLs. |
+| `dokitool_parse_media` | read-only (default) | Normalized Unified-v1 parse payload with optional `resolve_item_id`, `item_offset`, and `item_limit` pagination. |
+| `dokitool_extract_subtitles` | read-only (default) | Fetch public subtitle tracks (5 MiB/track cap, zero-Cookie, anti-SSRF) with `start_sec`/`end_sec` slicing, `format='timestamped'` `[MM:SS]` anchors, and `offset_chars`/`max_chars` pagination. |
+| `dokitool_triage_urls` | read-only (default) | Clean, deduplicate, and triage up to 10 share URLs/snippets with bounded concurrency, per-URL isolation, and HTTP `401` queue cancellation. |
+| `dokitool_download_media` | opt-in write (`--allow-write --output-dir`) | Download single item, bounded multi-item post (`all_items`/`item_ids`), or standalone audio attachment (`attachment_id`) into the jailed `--output-dir` (no-clobber default; `mux_with_ffmpeg` also requires `--allow-ffmpeg`). |
+| `dokitool_build_bundle` | opt-in write (`--allow-write --output-dir`) | Build a SHA-256-indexed local multimodal bundle in one parse inside the jailed `--output-dir` (`extract_keyframes`, `prepare_asr_audio`, and `mux_with_ffmpeg` additionally require `--allow-ffmpeg`). |
+
+### Self-Hosted CLI & Read-Only MCP Example Configuration
+
+```bash
+export DOKITOOL_API_BASE="https://snap.example.com"
+export DOKITOOL_API_TOKEN="<DOKITOOL_API_TOKEN>"
+
+# High-density media digest (zero raw signed CDN URLs)
+dokitool-agent inspect "https://example.com/video/123" --format text
+
+# Windowed timestamped subtitle extraction (read-only)
+dokitool-agent subtitles "https://example.com/video/123" --lang zh,en --sub-format timestamped --start-sec 0 --end-sec 300 --format text
+```
+
+```json
+{
+  "mcpServers": {
+    "dokitool": {
+      "command": "dokitool-agent",
+      "args": ["mcp"],
+      "env": {
+        "DOKITOOL_API_BASE": "https://snap.example.com",
+        "DOKITOOL_API_TOKEN": "<DOKITOOL_API_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+## 9. Operational Monitoring
+
+- `https://snap.dokitool.com/monitor` is a strictly read-only operational dashboard (`noindex, nofollow, noarchive`, zero public write endpoints) backed by `GET /api/stats` and `GET /api/monitor/patrol`, both requiring an `owner`-role Bearer token.
