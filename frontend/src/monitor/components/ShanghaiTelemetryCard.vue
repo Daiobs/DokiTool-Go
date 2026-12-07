@@ -77,21 +77,29 @@ function barToneClass(ratioPct: number | null): string {
           :key="ver.version"
           class="mon-sh-version-chip mon-mono"
           :class="
-            ver.alignment === 'mismatch'
+            ver.alignment === 'split' || ver.alignment === 'unknown'
               ? 'mon-sh-version-chip--warn'
               : ver.alignment === 'match'
                 ? 'mon-sh-version-chip--ok'
-                : ''
+                : 'mon-sh-version-chip--info'
           "
-          :title="`构建版本 ${ver.version} · ${ver.connectedNodes} 节点 · 空闲 ${ver.waitingWorkers} · 在途 ${ver.pendingTasks}`"
+          :title="
+            ver.alignment === 'independent'
+              ? `构建版本 ${ver.version}（所有上海节点一致，与东京独立发版不同步，属正常状态不告警） · ${ver.connectedNodes} 节点 · 空闲 ${ver.waitingWorkers} · 在途 ${ver.pendingTasks}`
+              : `构建版本 ${ver.version} · ${ver.connectedNodes} 节点 · 空闲 ${ver.waitingWorkers} · 在途 ${ver.pendingTasks}`
+          "
           :data-shanghai-version="ver.version"
           :data-version-alignment="ver.alignment"
         >
           <strong>{{ ver.displayVersion }}</strong>
+          <span class="mon-sh-version-chip__sep" aria-hidden="true">·</span>
           <span>{{ ver.connectedNodes }} 节点</span>
+          <span class="mon-sh-version-chip__sep" aria-hidden="true">·</span>
           <span class="mon-text-muted">空闲 {{ ver.waitingWorkers }} / 在途 {{ ver.pendingTasks }}</span>
-          <span v-if="ver.alignment === 'mismatch'" class="mon-sh-version-chip__tag">版本不一致</span>
-          <span v-else-if="ver.alignment === 'match'" class="mon-sh-version-chip__tag">已对齐</span>
+          <span v-if="ver.alignment === 'split'" class="mon-sh-version-chip__tag">多版本分裂</span>
+          <span v-else-if="ver.alignment === 'unknown'" class="mon-sh-version-chip__tag">未知版本</span>
+          <span v-else-if="ver.alignment === 'match'" class="mon-sh-version-chip__tag">与东京对齐</span>
+          <span v-else class="mon-sh-version-chip__tag">与东京独立</span>
         </span>
       </div>
     </div>
@@ -109,7 +117,7 @@ function barToneClass(ratioPct: number | null): string {
     </div>
 
     <template v-else>
-      <div class="mon-yth-body-grid">
+      <div class="mon-yth-body-grid mon-yth-body-grid--even">
         <!-- Left Panel: 7 Low-Cardinality Fallback Reasons -->
         <div class="mon-yth-panel" data-testid="shanghai-fallback-reasons-panel">
           <div class="mon-yth-panel__head">
@@ -118,7 +126,7 @@ function barToneClass(ratioPct: number | null): string {
               命中 {{ vm.hits }} · 回退 {{ vm.fallbacks }} · 取消 {{ vm.canceled }}
             </span>
           </div>
-          <div class="mon-yth-metrics-grid">
+          <div class="mon-yth-metrics-grid mon-yth-metrics-grid--7-bento">
             <div
               v-for="row in vm.fallbackReasons"
               :key="row.key"
@@ -136,6 +144,49 @@ function barToneClass(ratioPct: number | null): string {
               <span class="mon-yth-stat__sub">{{ row.key }}</span>
             </div>
           </div>
+
+          <div
+            class="mon-yth-lru-usage mon-yth-lru-usage--foot"
+            data-testid="shanghai-hit-rate-box"
+          >
+            <div class="mon-yth-lru-top">
+              <span class="mon-yth-lru-label">上海节点直连命中率</span>
+              <span class="mon-yth-lru-nums">
+                命中 {{ vm.hits }} / 回退 {{ vm.fallbacks }}（{{ vm.hitRateText }}）
+              </span>
+            </div>
+            <svg
+              class="mon-pool-bar-svg"
+              viewBox="0 0 100 8"
+              preserveAspectRatio="none"
+              aria-hidden="true"
+            >
+              <rect
+                class="mon-bar-track"
+                x="0"
+                y="0"
+                width="100"
+                height="8"
+                rx="4"
+              />
+              <rect
+                class="mon-bar-fill"
+                :class="barToneClass(vm.hitRatioPct)"
+                x="0"
+                y="0"
+                :width="vm.hitRatioPct ?? 0"
+                height="8"
+                rx="4"
+              />
+            </svg>
+            <div class="mon-kpi__meta mon-sh-dns-extra">
+              <span>累计调度 {{ vm.totalDispatched }}</span>
+              <span :class="vm.fallbacks > 0 ? 'mon-text-warn' : ''">
+                回退率 {{ vm.fallbackRateText }}
+              </span>
+              <span>客户端取消 {{ vm.canceled }}</span>
+            </div>
+          </div>
         </div>
 
         <!-- Right Panel: Per-Stage Latencies & Validator DNS Cache -->
@@ -147,7 +198,7 @@ function barToneClass(ratioPct: number | null): string {
             </span>
           </div>
 
-          <div class="mon-yth-metrics-grid">
+          <div class="mon-yth-metrics-grid mon-yth-metrics-grid--2">
             <div
               v-for="stage in vm.stageLatencies"
               :key="stage.key"
@@ -162,7 +213,7 @@ function barToneClass(ratioPct: number | null): string {
             </div>
           </div>
 
-          <div class="mon-yth-lru-usage" data-testid="shanghai-dns-cache-box">
+          <div class="mon-yth-lru-usage mon-yth-lru-usage--foot" data-testid="shanghai-dns-cache-box">
             <div class="mon-yth-lru-top">
               <span class="mon-yth-lru-label">校验器公共域 DNS 缓存</span>
               <span class="mon-yth-lru-nums">

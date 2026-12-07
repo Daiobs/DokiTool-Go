@@ -8,7 +8,7 @@ import {
   formatUptimeDuration, resolveYtdlpQueuedCount,
   type AdmissionPoolSnapshot, type AdmissionRejectionsSnapshot,
   type DailyChartGeometry, type DailyChartPoint,
-  type DailyStatsBucket, type HourlyChartGeometry, type HourlyChartPoint,
+  type DailyStatsBucket, type EffectiveExclusionBreakdown, type HourlyChartGeometry, type HourlyChartPoint,
   type MonitorVersionBadge, type PlatformChannelFilter, type PlatformHealthRange,
   type PlatformHealthRow, type RequestFailureAttribution,
   type ShanghaiChannelStats, type ShanghaiFallbackReasons, type ShanghaiStageLatency,
@@ -55,13 +55,16 @@ export interface ShanghaiPlatformBreakdown {
   douyinHits: number; douyinFallbacks: number; bilibiliHits: number; bilibiliFallbacks: number;
 }
 
+export type ShanghaiVersionAlignment = "match" | "independent" | "split" | "unknown";
+export type ShanghaiVersionDriftKind = "none" | "split" | "unknown";
+
 export interface ShanghaiWorkerVersionRow {
   version: string;
   displayVersion: string;
   connectedNodes: number;
   waitingWorkers: number;
   pendingTasks: number;
-  alignment: "match" | "mismatch" | "unknown";
+  alignment: ShanghaiVersionAlignment;
 }
 
 export interface ShanghaiNodeHealthSummary {
@@ -71,6 +74,9 @@ export interface ShanghaiNodeHealthSummary {
   totalHits: number; totalFallbacks: number; hitRateText: string; fallbackRatePct: number | null;
   breakdown: ShanghaiPlatformBreakdown;
   workerVersions: ShanghaiWorkerVersionRow[];
+  hasVersionDrift: boolean;
+  hasPrimaryVersionDelta: boolean;
+  versionDriftKind: ShanghaiVersionDriftKind;
   hasVersionMismatch: boolean;
   summaryText: string;
 }
@@ -117,9 +123,15 @@ export interface TrafficStratificationViewModel {
 
 export interface MonitorKpiViewModel {
   themeButtonLabel: string; credentialSourceLabel: string; formattedFetchedTime: string;
-  todaySummary: TodayVsYesterdaySummary | null; effectiveSuccessRateText: string;
+  todaySummary: TodayVsYesterdaySummary | null;
+  effectiveSuccessRateText: string;
+  rawSuccessRateText: string;
+  slaKpiTone: "success" | "warn" | "danger";
   todayDeltaTotalText: string; todayDeltaTotalTone: "up" | "down" | "flat";
   todayDeltaRateText: string; todayDeltaRateTone: "up" | "down" | "flat";
+  todayDeltaEffectiveRateText: string; todayDeltaEffectiveRateTone: "up" | "down" | "flat";
+  todayExclusionSummaryText: string;
+  todayExclusionTooltipText: string;
   cacheHitRateText: string; cacheStaleHits: number;
   shanghaiHitRateText: string; shanghaiModeLabel: string;
   shanghaiPlatformBreakdown: ShanghaiPlatformBreakdown; shanghaiHealth: ShanghaiNodeHealthSummary;
@@ -243,24 +255,45 @@ export function classifyPoolQueueSeverity(params: {
 function buildShanghaiWorkerVersionRows(
   shanghai: ShanghaiStatsSnapshot | null | undefined,
   primaryVersionRaw: string | null | undefined,
-): { rows: ShanghaiWorkerVersionRow[]; hasMismatch: boolean } {
+): {
+  rows: ShanghaiWorkerVersionRow[];
+  hasVersionDrift: boolean;
+  hasPrimaryVersionDelta: boolean;
+  versionDriftKind: ShanghaiVersionDriftKind;
+} {
   const list = Array.isArray(shanghai?.worker_versions) ? shanghai.worker_versions : [];
-  if (list.length === 0) return { rows: [], hasMismatch: false };
+  if (list.length === 0) {
+    return {
+      rows: [],
+      hasVersionDrift: false,
+      hasPrimaryVersionDelta: false,
+      versionDriftKind: "none",
+    };
+  }
   const primary = typeof primaryVersionRaw === "string" ? primaryVersionRaw.trim() : "";
   const primaryKnown =
     primary.length > 0 && primary !== "unknown" && primary !== "development";
-  let hasMismatch = false;
-  const rows: ShanghaiWorkerVersionRow[] = list.map((item) => {
-    const version = (item.version || "unknown").trim() || "unknown";
+
+  const normalizedVersions = list.map(
+    (item) => (item.version || "unknown").trim() || "unknown",
+  );
+  const distinctVersions = new Set(normalizedVersions);
+  const isSplit = distinctVersions.size > 1;
+  const hasUnknown = normalizedVersions.some((v) => v === "unknown");
+
+  const rows: ShanghaiWorkerVersionRow[] = list.map((item, idx) => {
+    const version = normalizedVersions[idx];
     const badge = formatMonitorVersionBadge(version);
-    let alignment: "match" | "mismatch" | "unknown" = "unknown";
-    if (primaryKnown) {
-      if (version === primary) {
-        alignment = "match";
-      } else {
-        alignment = "mismatch";
-        hasMismatch = true;
-      }
+    let alignment: ShanghaiVersionAlignment;
+    if (version === "unknown") {
+      alignment = "unknown";
+    } else if (isSplit) {
+      alignment = primaryKnown && version === primary ? "match" : "split";
+    } else {
+      // Single unified known version across all connected Shanghai nodes:
+      // differing from primary is expected during Tokyo/frontend-only releases
+      // where Shanghai is intentionally skipped by release-change-surface policy.
+      alignment = primaryKnown && version === primary ? "match" : "independent";
     }
     return {
       version,
@@ -271,7 +304,22 @@ function buildShanghaiWorkerVersionRows(
       alignment,
     };
   });
-  return { rows, hasMismatch };
+
+  const versionDriftKind: ShanghaiVersionDriftKind = isSplit
+    ? "split"
+    : hasUnknown
+      ? "unknown"
+      : "none";
+  const hasPrimaryVersionDelta =
+    versionDriftKind === "none" &&
+    primaryKnown &&
+    rows.some((r) => r.alignment === "independent");
+  return {
+    rows,
+    hasVersionDrift: versionDriftKind !== "none",
+    hasPrimaryVersionDelta,
+    versionDriftKind,
+  };
 }
 
 export function summarizeShanghaiNodeHealth(stats: StatsSnapshot | null): ShanghaiNodeHealthSummary {
@@ -295,8 +343,12 @@ export function summarizeShanghaiNodeHealth(stats: StatsSnapshot | null): Shangh
     bilibiliHits: safeNonNegInt(byPlat?.bilibili?.hits),
     bilibiliFallbacks: safeNonNegInt(byPlat?.bilibili?.fallbacks),
   };
-  const { rows: workerVersions, hasMismatch: hasVersionMismatch } =
-    buildShanghaiWorkerVersionRows(sh, stats?.runtime?.version);
+  const {
+    rows: workerVersions,
+    hasVersionDrift,
+    hasPrimaryVersionDelta,
+    versionDriftKind,
+  } = buildShanghaiWorkerVersionRows(sh, stats?.runtime?.version);
 
   let status: ShanghaiNodeStatus = "off";
   let summaryText = "上海出口未启用";
@@ -334,8 +386,60 @@ export function summarizeShanghaiNodeHealth(stats: StatsSnapshot | null): Shangh
   return {
     mode, modeLabel, status, waitingWorkers, connectedNodes, queuedTasks, pendingTasks,
     queueTimeouts, hasHistoricalQueueTimeouts, totalHits, totalFallbacks,
-    hitRateText, fallbackRatePct, breakdown, workerVersions, hasVersionMismatch, summaryText,
+    hitRateText, fallbackRatePct, breakdown, workerVersions,
+    hasVersionDrift, hasPrimaryVersionDelta, versionDriftKind, hasVersionMismatch: hasVersionDrift,
+    summaryText,
   };
+}
+
+export function formatExclusionBreakdownParts(
+  breakdown: EffectiveExclusionBreakdown | null | undefined,
+): string[] {
+  if (!breakdown) return [];
+  const parts: string[] = [];
+  if (breakdown.egressRestricted > 0) parts.push(`出口受限 ${breakdown.egressRestricted}`);
+  if (breakdown.contentUnavailable > 0) parts.push(`作品不可用 ${breakdown.contentUnavailable}`);
+  if (breakdown.admissionRateLimited > 0) parts.push(`准入 429 ${breakdown.admissionRateLimited}`);
+  if (breakdown.client4xx > 0) parts.push(`调用方 4xx ${breakdown.client4xx}`);
+  return parts;
+}
+
+export function formatExclusionBreakdownTooltip(
+  breakdown: EffectiveExclusionBreakdown | null | undefined,
+): string {
+  if (!breakdown) return "无剔除项";
+  const excluded: string[] = [];
+  if (breakdown.egressRestricted > 0) {
+    excluded.push(`发生时已知出口受限 UPSTREAM_BLOCKED ${breakdown.egressRestricted} 次（无代理 TikTok / Vimeo）`);
+  }
+  if (breakdown.contentUnavailable > 0) {
+    excluded.push(`作品不可用 CONTENT_UNAVAILABLE ${breakdown.contentUnavailable} 次`);
+  }
+  if (breakdown.admissionRateLimited > 0) {
+    excluded.push(`本地准入限流 429 ${breakdown.admissionRateLimited} 次`);
+  }
+  if (breakdown.client4xx > 0) {
+    excluded.push(`调用方无效输入/鉴权 4xx ${breakdown.client4xx} 次`);
+  }
+
+  const notes: string[] = [];
+  if (breakdown.upstreamRateLimited > 0) {
+    notes.push(`上游 429 ${breakdown.upstreamRateLimited} 次保留为真实失败`);
+  }
+  if (breakdown.unattributedRateLimited > 0) {
+    notes.push(`历史未区分来源 429 ${breakdown.unattributedRateLimited} 次保守未剔除`);
+  }
+  if (breakdown.unattributedTikTokBlocked > 0) {
+    notes.push(`历史未记录发生时代理状态的 TikTok 拦截 ${breakdown.unattributedTikTokBlocked} 次保守未回溯剔除`);
+  }
+  if (breakdown.syntheticProbe > 0) {
+    notes.push(`未认证探针 UA ${breakdown.syntheticProbe} 次仅作分层参考，已计入权威主 SLA 与全量账本`);
+  }
+
+  const sections: string[] = [];
+  if (excluded.length > 0) sections.push(`SLA 已剔除：${excluded.join("；")}`);
+  if (notes.length > 0) sections.push(`口径说明：${notes.join("；")}`);
+  return sections.length > 0 ? sections.join(" | ") : "无剔除项";
 }
 
 export function buildMonitorKpiViewModel(
@@ -346,7 +450,15 @@ export function buildMonitorKpiViewModel(
 ): MonitorKpiViewModel {
   const todaySummary = stats ? computeTodayVsYesterday(stats) : null;
   const effectiveSuccessRateText =
-    !todaySummary || todaySummary.effectiveSuccessRate === null ? "—" : `${todaySummary.effectiveSuccessRate.toFixed(1)}%`;
+    !todaySummary || todaySummary.effectiveSuccessRate === null
+      ? "—"
+      : `${todaySummary.effectiveSuccessRate.toFixed(1)}%`;
+  const rawSuccessRateText = todaySummary
+    ? formatPercent(todaySummary.ok, todaySummary.total, 1)
+    : "—";
+  const effTone = rateToneClass(todaySummary?.effectiveSuccessRate ?? null);
+  const slaKpiTone: "success" | "warn" | "danger" =
+    effTone === "danger" ? "danger" : effTone === "warn" ? "warn" : "success";
 
   let todayDeltaTotalText = "较昨日 —";
   let todayDeltaTotalTone: "up" | "down" | "flat" = "flat";
@@ -370,14 +482,37 @@ export function buildMonitorKpiViewModel(
     todayDeltaRateTone = todaySummary.deltaRatePct > 0 ? "up" : todaySummary.deltaRatePct < 0 ? "down" : "flat";
   }
 
+  let todayDeltaEffectiveRateText = "较昨日 —";
+  let todayDeltaEffectiveRateTone: "up" | "down" | "flat" = "flat";
+  if (todaySummary && todaySummary.deltaEffectiveRatePct !== null) {
+    const sign = todaySummary.deltaEffectiveRatePct > 0 ? "+" : "";
+    todayDeltaEffectiveRateText = `较昨日 ${sign}${todaySummary.deltaEffectiveRatePct.toFixed(1)}pp`;
+    todayDeltaEffectiveRateTone =
+      todaySummary.deltaEffectiveRatePct > 0
+        ? "up"
+        : todaySummary.deltaEffectiveRatePct < 0
+          ? "down"
+          : "flat";
+  }
+
+  const exclusionParts = formatExclusionBreakdownParts(todaySummary?.exclusionBreakdown);
+  const todayExclusionSummaryText =
+    exclusionParts.length > 0 ? exclusionParts.join(" · ") : "无剔除项";
+  const todayExclusionTooltipText = formatExclusionBreakdownTooltip(
+    todaySummary?.exclusionBreakdown,
+  );
+
   const cacheTotal = stats?.cache?.total;
   const shanghaiHealth = summarizeShanghaiNodeHealth(stats);
   return {
     themeButtonLabel: formatMonitorThemeLabel(currentTheme),
     credentialSourceLabel: formatCredentialSourceLabel(tokenSource),
     formattedFetchedTime: formatFetchedTimeShanghai(lastFetchedAt),
-    todaySummary, effectiveSuccessRateText, todayDeltaTotalText, todayDeltaTotalTone,
+    todaySummary, effectiveSuccessRateText, rawSuccessRateText, slaKpiTone,
+    todayDeltaTotalText, todayDeltaTotalTone,
     todayDeltaRateText, todayDeltaRateTone,
+    todayDeltaEffectiveRateText, todayDeltaEffectiveRateTone,
+    todayExclusionSummaryText, todayExclusionTooltipText,
     cacheHitRateText: cacheTotal ? formatPercent(cacheTotal.hits, cacheTotal.hits + cacheTotal.misses, 1) : "—",
     cacheStaleHits: safeNonNegInt(cacheTotal?.stale_hits),
     shanghaiHitRateText: shanghaiHealth.hitRateText,
@@ -393,6 +528,7 @@ export function buildRuntimeSwitchRows(stats: StatsSnapshot | null): RuntimeSwit
   const rt = stats?.runtime;
   if (!rt) return [];
   const ver = formatMonitorVersionBadge(rt.version);
+  const ejsMode = (rt.ejs_mode || "off").trim() || "off";
   const flag = (key: string, label: string, on: boolean): RuntimeSwitchRow => ({
     key, label, valueText: on ? "ON" : "OFF", tone: on ? "on" : "off",
   });
@@ -408,6 +544,7 @@ export function buildRuntimeSwitchRows(stats: StatsSnapshot | null): RuntimeSwit
     flag("tbvideo_pipigx", "皮皮搞笑省流直链", rt.tbvideo_pipigx),
     flag("tbvideo_zuiyou", "最右省流直链", rt.tbvideo_zuiyou),
     flag("stats_persistence_enabled", "统计原子落盘", rt.stats_persistence_enabled),
+    { key: "ejs_mode", label: "YouTube EJS 模式", valueText: ejsMode, tone: ejsMode === "pool" ? "on" : ejsMode === "oneshot" ? "accent" : "off" },
   ];
 }
 
@@ -523,13 +660,16 @@ const pickActivePoint = <T>(points: readonly T[], hoveredIndex: number | null): 
   points.length === 0 ? null : hoveredIndex !== null && hoveredIndex >= 0 && hoveredIndex < points.length ? points[hoveredIndex] : points[points.length - 1];
 
 export function buildMonitorDailyChartView(stats: StatsSnapshot | null, days: 7 | 30, hoveredIndex: number | null): MonitorDailyChartView {
-  const chart = buildDailyChartPoints(normalizeDailyTrendBuckets(stats?.daily, days), days);
+  const chart = buildDailyChartPoints(normalizeDailyTrendBuckets(stats?.daily, days), days, {
+    tiktokProxyConfigured: Boolean(stats?.tiktok?.proxy_configured),
+  });
   const ratePoints = chart.points.filter((pt): pt is DailyChartPoint & { rateY: number } => pt.rateY !== null);
   return { chart, ratePoints, activePoint: pickActivePoint(chart.points, hoveredIndex) };
 }
 
 export function buildMonitorHourlyChartView(stats: StatsSnapshot | null, hoveredIndex: number | null): MonitorHourlyChartView {
-  const chart = buildHourlyChartPoints(stats?.hourly ?? []);
+  // Match 1.25fr : 1fr column aspect ratio with daily chart (640 / 1.25 = 512) so both SVGs share identical rendered height
+  const chart = buildHourlyChartPoints(stats?.hourly ?? [], { width: 512, height: 240 });
   return { chart, activePoint: pickActivePoint(chart.points, hoveredIndex) };
 }
 
@@ -786,15 +926,15 @@ export function evaluateMonitorHealthAndAlerts(
 
   if (stats.tiktok) {
     const tkVm = buildTikTokRiskViewModel(stats.tiktok);
-    if (tkVm.statusTone === "danger") {
+    if (tkVm.alertSeverity === "danger") {
       push(
         "TIKTOK_WAF_BLOCKED",
         "danger",
-        "TikTok 出口触发高频 WAF 拦截",
+        "TikTok 专用代理触发高频 WAF 拦截",
         `启动以来 Hydration 成功 ${tkVm.hydrationOk} / WAF 拦截 ${tkVm.wafBlocked}（成功率 ${tkVm.hydrationSuccessRateText}）`,
-        "核查 TikTok 专用出口代理状态，或引导用户在 Chrome 官方扩展内使用 Route C+ 协作解析。",
+        "核查 TikTok 专用出口代理池健康与出口 IP 信誉，同时确认客户端 Chrome 扩展 Route C+ 兜底正常。",
       );
-    } else if (tkVm.statusTone === "warn") {
+    } else if (tkVm.alertSeverity === "warn") {
       push(
         "TIKTOK_RISK_DEGRADED",
         "warn",
@@ -838,18 +978,32 @@ export function evaluateMonitorHealthAndAlerts(
       "当前节点已恢复正常无排队；如需回溯历史原因，请查看下方上海出口细分遥测的回退原因分布。",
     );
   }
-  if (shanghai.mode === "pull" && shanghai.hasVersionMismatch) {
-    const primaryVer = formatMonitorVersionBadge(stats.runtime?.version).display;
-    const mismatched = shanghai.workerVersions
-      .filter((v) => v.alignment === "mismatch")
+  if (shanghai.mode === "pull" && shanghai.versionDriftKind === "split") {
+    const versionsSummary = shanghai.workerVersions
       .map((v) => `${v.displayVersion} (${v.connectedNodes} 节点)`)
       .join("、");
+    const unknownNodes = shanghai.workerVersions
+      .filter((v) => v.alignment === "unknown")
+      .reduce((acc, v) => acc + v.connectedNodes, 0);
+    const unknownSuffix =
+      unknownNodes > 0 ? `（其中 ${unknownNodes} 个节点未上报版本 unknown）` : "";
     push(
-      "SHANGHAI_VERSION_MISMATCH",
+      "SHANGHAI_VERSION_SPLIT",
       "warn",
-      "上海节点与主节点构建版本不一致",
-      `主节点 ${primaryVer}；在线上海节点含 ${mismatched}`,
-      "如本次发布涉及上海拉取协议或解析改动，请同步更新上海节点 shanghai-resolver 正式发行二进制；若为预期免升级批次可忽略。",
+      "上海出口多节点版本分裂",
+      `当前在线上海节点并存多个构建版本：${versionsSummary}${unknownSuffix}`,
+      "将所有上海节点 shanghai-resolver 同步升级至同一正式发行版本，避免多节点行为不一致。",
+    );
+  } else if (shanghai.mode === "pull" && shanghai.versionDriftKind === "unknown") {
+    const unknownNodes = shanghai.workerVersions
+      .filter((v) => v.alignment === "unknown")
+      .reduce((acc, v) => acc + v.connectedNodes, 0);
+    push(
+      "SHANGHAI_VERSION_UNKNOWN",
+      "warn",
+      "存在未上报构建版本的上海节点",
+      `共 ${unknownNodes} 个在线上海节点上报版本为 unknown（可能为旧版二进制或构建元数据缺失）`,
+      "核查上海节点 shanghai-resolver 发行版与启动参数，升级至支持版本上报的正式发行二进制。",
     );
   }
 
@@ -928,6 +1082,8 @@ export type TelemetryTone = "ok" | "warn" | "danger" | "muted";
 
 export interface TikTokRiskViewModel {
   proxyConfigured: boolean;
+  isKnownEgressRestricted: boolean;
+  alertSeverity: "none" | "warn" | "danger";
   transportMode: string;
   transportLabel: string;
   transportTone: TelemetryTone;
@@ -959,6 +1115,7 @@ export function buildTikTokRiskViewModel(
   tiktok: TikTokRiskStatsSnapshot,
 ): TikTokRiskViewModel {
   const proxyConfigured = Boolean(tiktok.proxy_configured);
+  const isKnownEgressRestricted = !proxyConfigured;
   const rawMode =
     typeof tiktok.transport_mode === "string" ? tiktok.transport_mode.trim() : "";
   const transportMode = rawMode || "standard";
@@ -985,30 +1142,59 @@ export function buildTikTokRiskViewModel(
   const finalizeTotal = finalizeOk + finalizeFailed;
   const finalizeSuccessRateText = formatPercent(finalizeOk, finalizeTotal, 1);
 
+  const finalizeDegraded =
+    ((hydrationTotal === 0 && play302Total === 0 && finalizeFailed > 0) ||
+      finalizeFailed >= 3) &&
+    (finalizeOk === 0 || finalizeFailed >= finalizeOk);
+  const play302Degraded = proxyConfigured
+    ? play302Failed > 0 && play302Ok === 0
+    : play302Failed >= 3 && play302Ok === 0;
+
   let statusLabel = "运行正常";
   let statusTone: TelemetryTone = "ok";
+  let alertSeverity: "none" | "warn" | "danger" = "none";
+
   if (hydrationTotal === 0 && play302Total === 0 && finalizeTotal === 0) {
     statusLabel = proxyConfigured ? "代理就绪（待流量）" : "直连待命";
     statusTone = "muted";
-  } else if (wafBlocked > 0 && (hydrationOk === 0 || wafBlocked >= hydrationOk)) {
-    statusLabel = "WAF 高频拦截";
-    statusTone = "danger";
-  } else if (
-    wafBlocked > 0 ||
-    (play302Failed > 0 && play302Ok === 0) ||
-    (((hydrationTotal === 0 && play302Total === 0 && finalizeFailed > 0) ||
-      finalizeFailed >= 3) &&
-      (finalizeOk === 0 || finalizeFailed >= finalizeOk))
-  ) {
-    statusLabel = "存在风控/降级";
-    statusTone = "warn";
-  } else if (hydrationTotal === 0 && play302Total === 0 && finalizeOk > 0) {
-    statusLabel = "扩展协作正常";
-    statusTone = "ok";
+  } else if (proxyConfigured) {
+    if (wafBlocked >= 3 && (hydrationOk === 0 || wafBlocked >= hydrationOk)) {
+      statusLabel = "代理 WAF 高频拦截";
+      statusTone = "danger";
+      alertSeverity = "danger";
+    } else if (wafBlocked > 0 || play302Degraded || finalizeDegraded) {
+      statusLabel = "存在风控/降级";
+      statusTone = "warn";
+      alertSeverity = "warn";
+    } else if (hydrationTotal === 0 && play302Total === 0 && finalizeOk > 0) {
+      statusLabel = "扩展协作正常";
+      statusTone = "ok";
+    }
+  } else {
+    // Server has no dedicated TikTok egress proxy: datacenter direct WAF hits are
+    // an expected egress boundary (handled via Chrome extension Route C+) and must
+    // never flood the top health bar with false critical alarms on 1 patrol probe.
+    if (finalizeDegraded || play302Degraded) {
+      statusLabel = "存在风控/降级";
+      statusTone = "warn";
+      alertSeverity = "warn";
+    } else if (finalizeOk > 0) {
+      statusLabel = wafBlocked > 0 ? "直连受限 · 扩展协作正常" : "扩展协作正常";
+      statusTone = "ok";
+    } else if (wafBlocked > 0) {
+      statusLabel = "直连出口受限（未配代理）";
+      statusTone = "muted";
+    }
   }
 
   const wafTone: TelemetryTone =
-    wafBlocked <= 0 ? "muted" : hydrationOk === 0 || wafBlocked >= hydrationOk ? "danger" : "warn";
+    wafBlocked <= 0
+      ? "muted"
+      : !proxyConfigured
+        ? "muted"
+        : wafBlocked >= 3 && (hydrationOk === 0 || wafBlocked >= hydrationOk)
+          ? "danger"
+          : "warn";
   const play302FailTone: TelemetryTone =
     play302Failed <= 0 ? "muted" : play302Ok === 0 ? "danger" : "warn";
   const finalizeFailTone: TelemetryTone =
@@ -1019,9 +1205,11 @@ export function buildTikTokRiskViewModel(
       ? "muted"
       : hydrationOk / hydrationTotal >= 0.9
         ? "ok"
-        : hydrationOk / hydrationTotal >= 0.6
-          ? "warn"
-          : "danger";
+        : !proxyConfigured
+          ? "muted"
+          : hydrationOk / hydrationTotal >= 0.6
+            ? "warn"
+            : "danger";
   const play302RateTone: TelemetryTone =
     play302Total === 0
       ? "muted"
@@ -1041,6 +1229,8 @@ export function buildTikTokRiskViewModel(
 
   return {
     proxyConfigured,
+    isKnownEgressRestricted,
+    alertSeverity,
     transportMode,
     transportLabel,
     transportTone,
@@ -1104,6 +1294,10 @@ export interface ShanghaiTelemetryViewModel {
   hits: number;
   fallbacks: number;
   canceled: number;
+  totalDispatched: number;
+  hitRateText: string;
+  hitRatioPct: number | null;
+  fallbackRateText: string;
   fallbackReasons: ShanghaiFallbackReasonRow[];
   stageLatencies: ShanghaiStageLatencyRow[];
   dnsCacheHits: number;
@@ -1115,6 +1309,9 @@ export interface ShanghaiTelemetryViewModel {
   dnsHostErrors: number;
   dnsNonPublicRejected: number;
   workerVersions: ShanghaiWorkerVersionRow[];
+  hasVersionDrift: boolean;
+  hasPrimaryVersionDelta: boolean;
+  versionDriftKind: ShanghaiVersionDriftKind;
   hasVersionMismatch: boolean;
 }
 
@@ -1201,15 +1398,34 @@ export function buildShanghaiTelemetryViewModel(
     dnsTotalLookups > 0
       ? Math.max(0, Math.min(100, Math.round((dnsCacheHits / dnsTotalLookups) * 100)))
       : null;
-  const { rows: workerVersions, hasMismatch: hasVersionMismatch } =
-    buildShanghaiWorkerVersionRows(shanghai, primaryVersion);
+  const {
+    rows: workerVersions,
+    hasVersionDrift,
+    hasPrimaryVersionDelta,
+    versionDriftKind,
+  } = buildShanghaiWorkerVersionRows(shanghai, primaryVersion);
+
+  const hits = safeNonNegInt(bucket?.hits);
+  const fallbacks = safeNonNegInt(bucket?.fallbacks);
+  const canceled = safeNonNegInt(bucket?.canceled);
+  const totalDispatched = hits + fallbacks;
+  const hitRateText = formatPercent(hits, totalDispatched, 1);
+  const hitRatioPct =
+    totalDispatched > 0
+      ? Math.max(0, Math.min(100, Math.round((hits / totalDispatched) * 100)))
+      : null;
+  const fallbackRateText = formatPercent(fallbacks, totalDispatched, 1);
 
   return {
     scope,
     hasDetailedTelemetry,
-    hits: safeNonNegInt(bucket?.hits),
-    fallbacks: safeNonNegInt(bucket?.fallbacks),
-    canceled: safeNonNegInt(bucket?.canceled),
+    hits,
+    fallbacks,
+    canceled,
+    totalDispatched,
+    hitRateText,
+    hitRatioPct,
+    fallbackRateText,
     fallbackReasons,
     stageLatencies,
     dnsCacheHits,
@@ -1221,7 +1437,10 @@ export function buildShanghaiTelemetryViewModel(
     dnsHostErrors: safeNonNegInt(bucket?.dns_host_errors),
     dnsNonPublicRejected: safeNonNegInt(bucket?.dns_non_public_rejected),
     workerVersions,
-    hasVersionMismatch,
+    hasVersionDrift,
+    hasPrimaryVersionDelta,
+    versionDriftKind,
+    hasVersionMismatch: hasVersionDrift,
   };
 }
 

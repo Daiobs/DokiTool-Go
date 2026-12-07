@@ -170,64 +170,66 @@ function statusBadgeClass(tone: "ok" | "warn" | "danger" | "muted"): string {
         <span>请检查低频巡检定时任务运行状态，避免依据过期能力状态做判断。</span>
       </div>
 
-      <div class="mon-brand__meta" data-testid="patrol-meta-bar">
-        <span>最近更新：{{ formatPatrolTimestamp(patrol.generated_at_utc) }}</span>
-        <span v-if="patrol.target_host">目标站点：<code class="mon-mono">{{ patrol.target_host }}</code></span>
-        <span>来源：{{ formatPatrolSourceLabel(patrol.source) }}</span>
-        <span>
-          汇总：通过 {{ patrol.summary.pass }} · 受限 {{ patrol.summary.warn }} · 样本失效 {{ patrol.summary.sample_stale }} · 失败 {{ patrol.summary.fail }} · 跳过 {{ patrol.summary.skip }}
-        </span>
-      </div>
+      <div class="mon-patrol-toolbar">
+        <div class="mon-seg" role="tablist" aria-label="巡检平台分层筛选">
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="tierFilter === 'all'"
+            class="mon-seg__btn"
+            :class="{ 'mon-seg__btn--active': tierFilter === 'all' }"
+            data-testid="patrol-filter-all"
+            @click="tierFilter = 'all'"
+          >
+            全部 ({{ patrol.platforms.length }})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="tierFilter === 'tier_a'"
+            class="mon-seg__btn"
+            :class="{ 'mon-seg__btn--active': tierFilter === 'tier_a' }"
+            data-testid="patrol-filter-tier-a"
+            @click="tierFilter = 'tier_a'"
+          >
+            核心平台
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="tierFilter === 'tier_b'"
+            class="mon-seg__btn"
+            :class="{ 'mon-seg__btn--active': tierFilter === 'tier_b' }"
+            data-testid="patrol-filter-tier-b"
+            @click="tierFilter = 'tier_b'"
+          >
+            Tier-B 长尾
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="tierFilter === 'issues'"
+            class="mon-seg__btn"
+            :class="{ 'mon-seg__btn--active': tierFilter === 'issues' }"
+            data-testid="patrol-filter-issues"
+            @click="tierFilter = 'issues'"
+          >
+            异常/受限 ({{ issueCount }})
+          </button>
+        </div>
 
-      <div class="mon-seg" role="tablist" aria-label="巡检平台分层筛选">
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="tierFilter === 'all'"
-          class="mon-seg__btn"
-          :class="{ 'mon-seg__btn--active': tierFilter === 'all' }"
-          data-testid="patrol-filter-all"
-          @click="tierFilter = 'all'"
-        >
-          全部 ({{ patrol.platforms.length }})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="tierFilter === 'tier_a'"
-          class="mon-seg__btn"
-          :class="{ 'mon-seg__btn--active': tierFilter === 'tier_a' }"
-          data-testid="patrol-filter-tier-a"
-          @click="tierFilter = 'tier_a'"
-        >
-          核心平台
-        </button>
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="tierFilter === 'tier_b'"
-          class="mon-seg__btn"
-          :class="{ 'mon-seg__btn--active': tierFilter === 'tier_b' }"
-          data-testid="patrol-filter-tier-b"
-          @click="tierFilter = 'tier_b'"
-        >
-          Tier-B 长尾
-        </button>
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="tierFilter === 'issues'"
-          class="mon-seg__btn"
-          :class="{ 'mon-seg__btn--active': tierFilter === 'issues' }"
-          data-testid="patrol-filter-issues"
-          @click="tierFilter = 'issues'"
-        >
-          异常/受限 ({{ issueCount }})
-        </button>
+        <div class="mon-brand__meta mon-patrol-meta-strip" data-testid="patrol-meta-bar">
+          <span>更新 {{ formatPatrolTimestamp(patrol.generated_at_utc) }}</span>
+          <span v-if="patrol.target_host">站点 <code class="mon-mono">{{ patrol.target_host }}</code></span>
+          <span>来源 {{ formatPatrolSourceLabel(patrol.source) }}</span>
+          <span>
+            通过 {{ patrol.summary.pass }} · 受限 {{ patrol.summary.warn }} · 失效 {{ patrol.summary.sample_stale }} · 失败 {{ patrol.summary.fail }} · 跳过 {{ patrol.summary.skip }}
+          </span>
+        </div>
       </div>
 
       <div class="mon-table-wrap">
-        <table class="mon-table">
+        <table class="mon-table mon-table--patrol">
           <thead>
             <tr>
               <th>平台</th>

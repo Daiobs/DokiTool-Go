@@ -32,16 +32,24 @@ const (
 )
 
 type persistedDailyPlatform struct {
-	Total           uint64            `json:"total"`
-	OK              uint64            `json:"ok"`
-	Failed          uint64            `json:"failed"`
-	CacheHits       uint64            `json:"cache_hits,omitempty"`
-	ByCode          map[string]uint64 `json:"by_code"`
-	LatencyBins     [11]uint64        `json:"latency_bins"`
-	MaxMS           uint64            `json:"max_ms"`
-	ColdOK          uint64            `json:"cold_ok,omitempty"`
-	ColdLatencyBins [11]uint64        `json:"cold_latency_bins,omitempty"`
-	ColdMaxMS       uint64            `json:"cold_max_ms,omitempty"`
+	Total                uint64            `json:"total"`
+	OK                   uint64            `json:"ok"`
+	Failed               uint64            `json:"failed"`
+	CacheHits            uint64            `json:"cache_hits,omitempty"`
+	ByCode               map[string]uint64 `json:"by_code"`
+	AdmissionRateLimited uint64            `json:"admission_rate_limited,omitempty"`
+	UpstreamRateLimited  uint64            `json:"upstream_rate_limited,omitempty"`
+	EgressRestricted     uint64            `json:"egress_restricted,omitempty"`
+	EgressProxiedBlocked uint64            `json:"egress_proxied_blocked,omitempty"`
+	SyntheticTotal       uint64            `json:"synthetic_total,omitempty"`
+	SyntheticOK          uint64            `json:"synthetic_ok,omitempty"`
+	SyntheticFailed      uint64            `json:"synthetic_failed,omitempty"`
+	SyntheticByCode      map[string]uint64 `json:"synthetic_by_code,omitempty"`
+	LatencyBins          [11]uint64        `json:"latency_bins"`
+	MaxMS                uint64            `json:"max_ms"`
+	ColdOK               uint64            `json:"cold_ok,omitempty"`
+	ColdLatencyBins      [11]uint64        `json:"cold_latency_bins,omitempty"`
+	ColdMaxMS            uint64            `json:"cold_max_ms,omitempty"`
 }
 
 type persistedDailyBucket struct {
@@ -261,10 +269,45 @@ func (s *Stats) LoadSnapshot(path string, logf func(string, ...any)) error {
 				continue
 			}
 
+			var synCodeCounts [numOutcomeCodes]uint64
+			var synCodeSum uint64
+			for rawCode, cnt := range pStats.SyntheticByCode {
+				if cnt == 0 {
+					continue
+				}
+				cIdx := outcomeCodeIndex(rawCode)
+				synCodeCounts[cIdx] += cnt
+				synCodeSum += cnt
+			}
+			if synCodeSum == 0 && (pStats.SyntheticOK > 0 || pStats.SyntheticFailed > 0) {
+				synCodeCounts[outcomeOKIdx] += pStats.SyntheticOK
+				synCodeCounts[outcomeInternalErrIdx] += pStats.SyntheticFailed
+			}
+
 			rec := slot.getOrCreatePlatform(normPlat)
 			for c := 0; c < numOutcomeCodes; c++ {
 				rec.byCode[c] += codeCounts[c]
+				synAdd := synCodeCounts[c]
+				if synAdd > codeCounts[c] {
+					synAdd = codeCounts[c]
+				}
+				rec.syntheticByCode[c] += synAdd
+				if rec.syntheticByCode[c] > rec.byCode[c] {
+					rec.syntheticByCode[c] = rec.byCode[c]
+				}
 			}
+			adm429Add, up429Add := clampAttributionPair(pStats.AdmissionRateLimited, pStats.UpstreamRateLimited, codeCounts[outcomeRateLimitedIdx])
+			rec.admissionRateLimited, rec.upstreamRateLimited = clampAttributionPair(
+				rec.admissionRateLimited+adm429Add,
+				rec.upstreamRateLimited+up429Add,
+				rec.byCode[outcomeRateLimitedIdx],
+			)
+			egressRestrAdd, egressProxiedAdd := clampAttributionPair(pStats.EgressRestricted, pStats.EgressProxiedBlocked, codeCounts[outcomeUpstreamBlockedIdx])
+			rec.egressRestricted, rec.egressProxiedBlocked = clampAttributionPair(
+				rec.egressRestricted+egressRestrAdd,
+				rec.egressProxiedBlocked+egressProxiedAdd,
+				rec.byCode[outcomeUpstreamBlockedIdx],
+			)
 			rec.cacheHits += pStats.CacheHits
 			for b := 0; b < len(rec.latencyBins); b++ {
 				rec.latencyBins[b] += pStats.LatencyBins[b]
@@ -390,27 +433,58 @@ func (s *Stats) SaveSnapshot(path string) error {
 			}
 			var pTotal uint64
 			byCode := make(map[string]uint64, 4)
+			var synTotal uint64
+			var synByCode map[string]uint64
 			for c := 0; c < numOutcomeCodes; c++ {
 				if n := rec.byCode[c]; n > 0 {
 					pTotal += n
 					byCode[knownOutcomeCodes[c]] = n
+				}
+				if sn := rec.syntheticByCode[c]; sn > 0 {
+					if sn > rec.byCode[c] {
+						sn = rec.byCode[c]
+					}
+					if sn > 0 {
+						if synByCode == nil {
+							synByCode = make(map[string]uint64, 2)
+						}
+						synTotal += sn
+						synByCode[knownOutcomeCodes[c]] = sn
+					}
 				}
 			}
 			if pTotal == 0 {
 				continue
 			}
 			pOK := rec.byCode[outcomeOKIdx]
+			synOK := rec.syntheticByCode[outcomeOKIdx]
+			if synOK > pOK {
+				synOK = pOK
+			}
+			if synOK > synTotal {
+				synOK = synTotal
+			}
+			adm429, up429 := clampAttributionPair(rec.admissionRateLimited, rec.upstreamRateLimited, rec.byCode[outcomeRateLimitedIdx])
+			egressRestr, egressProxied := clampAttributionPair(rec.egressRestricted, rec.egressProxiedBlocked, rec.byCode[outcomeUpstreamBlockedIdx])
 			byPlat[plat] = persistedDailyPlatform{
-				Total:           pTotal,
-				OK:              pOK,
-				Failed:          pTotal - pOK,
-				CacheHits:       rec.cacheHits,
-				ByCode:          byCode,
-				LatencyBins:     rec.latencyBins,
-				MaxMS:           rec.maxMS,
-				ColdOK:          rec.coldOK,
-				ColdLatencyBins: rec.coldLatencyBins,
-				ColdMaxMS:       rec.coldMaxMS,
+				Total:                pTotal,
+				OK:                   pOK,
+				Failed:               pTotal - pOK,
+				CacheHits:            rec.cacheHits,
+				ByCode:               byCode,
+				AdmissionRateLimited: adm429,
+				UpstreamRateLimited:  up429,
+				EgressRestricted:     egressRestr,
+				EgressProxiedBlocked: egressProxied,
+				SyntheticTotal:       synTotal,
+				SyntheticOK:          synOK,
+				SyntheticFailed:      synTotal - synOK,
+				SyntheticByCode:      synByCode,
+				LatencyBins:          rec.latencyBins,
+				MaxMS:                rec.maxMS,
+				ColdOK:               rec.coldOK,
+				ColdLatencyBins:      rec.coldLatencyBins,
+				ColdMaxMS:            rec.coldMaxMS,
 			}
 		}
 		dailyOut = append(dailyOut, persistedDailyBucket{

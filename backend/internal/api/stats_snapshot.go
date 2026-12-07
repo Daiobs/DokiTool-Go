@@ -145,7 +145,22 @@ func (s *Stats) Snapshot() StatsSnapshot {
 
 	var anonReq, ownerReq uint64
 	cells := make([]PlatformOutcomeCount, 0, 16)
+	var adm429Cells []PlatformChannelCount
 	for p := 0; p < numPlatforms; p++ {
+		if n := s.admission429ByPlatform[p][chAnonIdx].Load(); n > 0 {
+			adm429Cells = append(adm429Cells, PlatformChannelCount{
+				Platform: knownPlatforms[p],
+				Channel:  ChannelAnonymous,
+				Count:    n,
+			})
+		}
+		if n := s.admission429ByPlatform[p][chOwnerIdx].Load(); n > 0 {
+			adm429Cells = append(adm429Cells, PlatformChannelCount{
+				Platform: knownPlatforms[p],
+				Channel:  ChannelOwner,
+				Count:    n,
+			})
+		}
 		for c := 0; c < numOutcomeCodes; c++ {
 			anonCount := s.outcomes[p][c][chAnonIdx].Load()
 			if anonCount > 0 {
@@ -255,6 +270,20 @@ func (s *Stats) Snapshot() StatsSnapshot {
 		slices.Sort(dynKeys)
 		for _, k := range dynKeys {
 			rec := s.dynamicPlatforms[k]
+			if n := rec.admission429[chAnonIdx]; n > 0 {
+				adm429Cells = append(adm429Cells, PlatformChannelCount{
+					Platform: k,
+					Channel:  ChannelAnonymous,
+					Count:    n,
+				})
+			}
+			if n := rec.admission429[chOwnerIdx]; n > 0 {
+				adm429Cells = append(adm429Cells, PlatformChannelCount{
+					Platform: k,
+					Channel:  ChannelOwner,
+					Count:    n,
+				})
+			}
 			for c := 0; c < numOutcomeCodes; c++ {
 				if anonCount := rec.outcomes[c][chAnonIdx]; anonCount > 0 {
 					anonReq += anonCount
@@ -277,6 +306,20 @@ func (s *Stats) Snapshot() StatsSnapshot {
 			}
 		}
 	}
+	if n := s.dynamicOther.admission429[chAnonIdx]; n > 0 {
+		adm429Cells = append(adm429Cells, PlatformChannelCount{
+			Platform: PlatformYTDLPOther,
+			Channel:  ChannelAnonymous,
+			Count:    n,
+		})
+	}
+	if n := s.dynamicOther.admission429[chOwnerIdx]; n > 0 {
+		adm429Cells = append(adm429Cells, PlatformChannelCount{
+			Platform: PlatformYTDLPOther,
+			Channel:  ChannelOwner,
+			Count:    n,
+		})
+	}
 	for c := 0; c < numOutcomeCodes; c++ {
 		if anonCount := s.dynamicOther.outcomes[c][chAnonIdx]; anonCount > 0 {
 			anonReq += anonCount
@@ -296,6 +339,20 @@ func (s *Stats) Snapshot() StatsSnapshot {
 				Count:    ownerCount,
 			})
 		}
+	}
+	if n := s.dynamicUnmatched.admission429[chAnonIdx]; n > 0 {
+		adm429Cells = append(adm429Cells, PlatformChannelCount{
+			Platform: PlatformYTDLPUnmatched,
+			Channel:  ChannelAnonymous,
+			Count:    n,
+		})
+	}
+	if n := s.dynamicUnmatched.admission429[chOwnerIdx]; n > 0 {
+		adm429Cells = append(adm429Cells, PlatformChannelCount{
+			Platform: PlatformYTDLPUnmatched,
+			Channel:  ChannelOwner,
+			Count:    n,
+		})
 	}
 	for c := 0; c < numOutcomeCodes; c++ {
 		if anonCount := s.dynamicUnmatched.outcomes[c][chAnonIdx]; anonCount > 0 {
@@ -388,7 +445,8 @@ func (s *Stats) Snapshot() StatsSnapshot {
 				BilibiliExplicitPartRequests: s.bilibiliExplicitPartRequests.Load(),
 				BilibiliMultiPartParses:      s.bilibiliMultiPartParses.Load(),
 			},
-			ByPlatformCodeChannel: cells,
+			ByPlatformCodeChannel:  cells,
+			Admission429ByPlatform: adm429Cells,
 		},
 		Cache:                 cacheSnap,
 		Admission:             admSnap,

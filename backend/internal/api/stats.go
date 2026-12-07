@@ -78,10 +78,11 @@ const (
 	platformUnknownIdx = 16
 	numPlatforms       = 17
 
-	outcomeOKIdx          = 0
-	outcomeRateLimitedIdx = 9
-	outcomeInternalErrIdx = 11
-	numOutcomeCodes       = 16
+	outcomeOKIdx              = 0
+	outcomeUpstreamBlockedIdx = 8
+	outcomeRateLimitedIdx     = 9
+	outcomeInternalErrIdx     = 11
+	numOutcomeCodes           = 16
 
 	shanghaiOffsetSeconds int64 = 8 * 3600
 )
@@ -381,7 +382,8 @@ func (c *cacheAtomicCounters) snapshot() CacheChannelCounts {
 }
 
 type dynamicPlatformCounters struct {
-	outcomes [numOutcomeCodes][numCh]uint64
+	outcomes     [numOutcomeCodes][numCh]uint64
+	admission429 [numCh]uint64
 }
 
 // Stats collects bounded-cardinality in-process aggregate telemetry across admission,
@@ -391,6 +393,7 @@ type Stats struct {
 	clock     func() time.Time
 
 	outcomes                     [numPlatforms][numOutcomeCodes][numCh]atomic.Uint64
+	admission429ByPlatform       [numPlatforms][numCh]atomic.Uint64
 	roles                        [numRoles]atomic.Uint64
 	trafficSources               [numTrafficSrc]atomic.Uint64
 	trafficSourceOutcomes        [numTrafficSrc]trafficSourceOutcomeAtomics
@@ -756,6 +759,31 @@ func (s *Stats) RecordParse(platform, code, channel string, elapsed time.Duratio
 	s.recordParseWithMeta(platform, code, channel, parseRequestMeta{trafficSource: TrafficSourceOrganic}, elapsed)
 }
 
+func (s *Stats) readTikTokProxyConfigured() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	src := s.tiktokRiskSrc
+	s.mu.RUnlock()
+	if src == nil {
+		return false
+	}
+	return src.TikTokRiskStatsSnapshot().ProxyConfigured
+}
+
+func isTikTokEgressCheckNeeded(cIdx int, platforms ...string) bool {
+	if cIdx != outcomeUpstreamBlockedIdx {
+		return false
+	}
+	for _, p := range platforms {
+		if p == "tiktok" {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Stats) recordParseWithMeta(platform, code, channel string, meta parseRequestMeta, elapsed time.Duration) {
 	if s == nil {
 		return
@@ -763,7 +791,11 @@ func (s *Stats) recordParseWithMeta(platform, code, channel string, meta parseRe
 	pIdx := platformIndex(platform)
 	cIdx := outcomeCodeIndex(code)
 	ch := channelIdx(channel)
+	isAdmission429 := cIdx == outcomeRateLimitedIdx && meta.failureAttr == failureAttrAdmission429
 	s.outcomes[pIdx][cIdx][ch].Add(1)
+	if isAdmission429 {
+		s.admission429ByPlatform[pIdx][ch].Add(1)
+	}
 	isSynthetic := s.recordRequestMeta(meta, channel, cIdx)
 	s.latency[ch].observe(elapsed)
 	if cIdx == outcomeOKIdx {
@@ -772,8 +804,12 @@ func (s *Stats) recordParseWithMeta(platform, code, channel string, meta parseRe
 
 	now := s.now()
 	shHits, shGen, hasSh := s.readShanghaiTotalHits()
+	tiktokProxy := false
+	if isTikTokEgressCheckNeeded(cIdx, knownPlatforms[pIdx]) {
+		tiktokProxy = s.readTikTokProxyConfigured()
+	}
 	s.mu.Lock()
-	s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, isSynthetic, false, true, elapsed)
+	s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, meta.failureAttr, tiktokProxy, isSynthetic, false, true, elapsed)
 	s.applyShanghaiHitsDeltaLocked(now, shHits, shGen, hasSh)
 	s.mu.Unlock()
 }
@@ -789,23 +825,31 @@ func (s *Stats) recordStaleParseWithMeta(routePlatform, dynamicPlatform, code, c
 	}
 	cIdx := outcomeCodeIndex(code)
 	ch := channelIdx(channel)
+	isAdmission429 := cIdx == outcomeRateLimitedIdx && meta.failureAttr == failureAttrAdmission429
 	s.cacheCh[ch].staleHits.Add(1)
 	isSynthetic := s.recordRequestMeta(meta, channel, cIdx)
 	s.latency[ch].observe(elapsed)
 
 	now := s.now()
+	tiktokProxy := false
+	if isTikTokEgressCheckNeeded(cIdx, routePlatform, dynamicPlatform) {
+		tiktokProxy = s.readTikTokProxyConfigured()
+	}
 	if routePlatform == PlatformGeneric {
 		if dynamicPlatform != "" && IsValidDynamicPlatformKey(dynamicPlatform) {
 			if pIdx := corePlatformIndex(dynamicPlatform); pIdx >= 0 {
 				s.outcomes[pIdx][cIdx][ch].Add(1)
+				if isAdmission429 {
+					s.admission429ByPlatform[pIdx][ch].Add(1)
+				}
 				s.mu.Lock()
-				s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, isSynthetic, false, false, elapsed)
+				s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, meta.failureAttr, tiktokProxy, isSynthetic, false, false, elapsed)
 				s.mu.Unlock()
 				return
 			}
 			s.mu.Lock()
-			recordedPlat := s.recordDynamicOutcomeLocked(dynamicPlatform, cIdx, ch)
-			s.recordWindowOutcomeLocked(now, recordedPlat, cIdx, isSynthetic, false, false, elapsed)
+			recordedPlat := s.recordDynamicOutcomeLocked(dynamicPlatform, cIdx, ch, isAdmission429)
+			s.recordWindowOutcomeLocked(now, recordedPlat, cIdx, meta.failureAttr, tiktokProxy, isSynthetic, false, false, elapsed)
 			s.mu.Unlock()
 			return
 		}
@@ -813,8 +857,11 @@ func (s *Stats) recordStaleParseWithMeta(routePlatform, dynamicPlatform, code, c
 	}
 	pIdx := platformIndex(routePlatform)
 	s.outcomes[pIdx][cIdx][ch].Add(1)
+	if isAdmission429 {
+		s.admission429ByPlatform[pIdx][ch].Add(1)
+	}
 	s.mu.Lock()
-	s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, isSynthetic, false, false, elapsed)
+	s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, meta.failureAttr, tiktokProxy, isSynthetic, false, false, elapsed)
 	s.mu.Unlock()
 }
 
@@ -830,27 +877,35 @@ func (s *Stats) recordCachedParseWithMeta(routePlatform, dynamicPlatform, code, 
 	}
 	cIdx := outcomeCodeIndex(code)
 	ch := channelIdx(channel)
+	isAdmission429 := cIdx == outcomeRateLimitedIdx && meta.failureAttr == failureAttrAdmission429
 	s.cacheCh[ch].hits.Add(1)
 	isSynthetic := s.recordRequestMeta(meta, channel, cIdx)
 	s.latency[ch].observe(elapsed)
 
 	now := s.now()
+	tiktokProxy := false
+	if isTikTokEgressCheckNeeded(cIdx, routePlatform, dynamicPlatform) {
+		tiktokProxy = s.readTikTokProxyConfigured()
+	}
 	if routePlatform == PlatformGeneric {
 		if dynamicPlatform != "" && IsValidDynamicPlatformKey(dynamicPlatform) {
 			if pIdx := corePlatformIndex(dynamicPlatform); pIdx >= 0 {
 				s.outcomes[pIdx][cIdx][ch].Add(1)
+				if isAdmission429 {
+					s.admission429ByPlatform[pIdx][ch].Add(1)
+				}
 				s.mu.Lock()
 				s.getDailyBucketLocked(now).cacheHits++
 				s.getHourlyBucketLocked(now).cacheHits++
-				s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, isSynthetic, true, false, elapsed)
+				s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, meta.failureAttr, tiktokProxy, isSynthetic, true, false, elapsed)
 				s.mu.Unlock()
 				return
 			}
 			s.mu.Lock()
 			s.getDailyBucketLocked(now).cacheHits++
 			s.getHourlyBucketLocked(now).cacheHits++
-			recordedPlat := s.recordDynamicOutcomeLocked(dynamicPlatform, cIdx, ch)
-			s.recordWindowOutcomeLocked(now, recordedPlat, cIdx, isSynthetic, true, false, elapsed)
+			recordedPlat := s.recordDynamicOutcomeLocked(dynamicPlatform, cIdx, ch, isAdmission429)
+			s.recordWindowOutcomeLocked(now, recordedPlat, cIdx, meta.failureAttr, tiktokProxy, isSynthetic, true, false, elapsed)
 			s.mu.Unlock()
 			return
 		}
@@ -858,19 +913,28 @@ func (s *Stats) recordCachedParseWithMeta(routePlatform, dynamicPlatform, code, 
 	}
 	pIdx := platformIndex(routePlatform)
 	s.outcomes[pIdx][cIdx][ch].Add(1)
+	if isAdmission429 {
+		s.admission429ByPlatform[pIdx][ch].Add(1)
+	}
 	s.mu.Lock()
 	s.getDailyBucketLocked(now).cacheHits++
 	s.getHourlyBucketLocked(now).cacheHits++
-	s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, isSynthetic, true, false, elapsed)
+	s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, meta.failureAttr, tiktokProxy, isSynthetic, true, false, elapsed)
 	s.mu.Unlock()
 }
 
-func (s *Stats) recordDynamicOutcomeLocked(platform string, cIdx, ch int) string {
+func (s *Stats) recordDynamicOutcomeLocked(platform string, cIdx, ch int, isAdmission429 bool) string {
 	recordedPlat := platform
 	if platform == PlatformYTDLPOther {
 		s.dynamicOther.outcomes[cIdx][ch]++
+		if isAdmission429 {
+			s.dynamicOther.admission429[ch]++
+		}
 	} else if platform == PlatformYTDLPUnmatched {
 		s.dynamicUnmatched.outcomes[cIdx][ch]++
+		if isAdmission429 {
+			s.dynamicUnmatched.admission429[ch]++
+		}
 	} else {
 		if s.dynamicPlatforms == nil {
 			s.dynamicPlatforms = make(map[string]*dynamicPlatformCounters)
@@ -886,8 +950,14 @@ func (s *Stats) recordDynamicOutcomeLocked(platform string, cIdx, ch int) string
 		}
 		if rec != nil {
 			rec.outcomes[cIdx][ch]++
+			if isAdmission429 {
+				rec.admission429[ch]++
+			}
 		} else {
 			s.dynamicOther.outcomes[cIdx][ch]++
+			if isAdmission429 {
+				s.dynamicOther.admission429[ch]++
+			}
 		}
 	}
 	return recordedPlat
@@ -905,6 +975,7 @@ func (s *Stats) recordDynamicParseWithMeta(platform, code, channel string, meta 
 	}
 	cIdx := outcomeCodeIndex(code)
 	ch := channelIdx(channel)
+	isAdmission429 := cIdx == outcomeRateLimitedIdx && meta.failureAttr == failureAttrAdmission429
 	isSynthetic := s.recordRequestMeta(meta, channel, cIdx)
 	s.latency[ch].observe(elapsed)
 	if cIdx == outcomeOKIdx {
@@ -913,27 +984,37 @@ func (s *Stats) recordDynamicParseWithMeta(platform, code, channel string, meta 
 
 	now := s.now()
 	shHits, shGen, hasSh := s.readShanghaiTotalHits()
+	tiktokProxy := false
+	if isTikTokEgressCheckNeeded(cIdx, platform) {
+		tiktokProxy = s.readTikTokProxyConfigured()
+	}
 
 	if pIdx := corePlatformIndex(platform); pIdx >= 0 {
 		s.outcomes[pIdx][cIdx][ch].Add(1)
+		if isAdmission429 {
+			s.admission429ByPlatform[pIdx][ch].Add(1)
+		}
 		s.mu.Lock()
-		s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, isSynthetic, false, true, elapsed)
+		s.recordWindowOutcomeLocked(now, knownPlatforms[pIdx], cIdx, meta.failureAttr, tiktokProxy, isSynthetic, false, true, elapsed)
 		s.applyShanghaiHitsDeltaLocked(now, shHits, shGen, hasSh)
 		s.mu.Unlock()
 		return
 	}
 	if !IsValidDynamicPlatformKey(platform) {
 		s.outcomes[platformUnknownIdx][cIdx][ch].Add(1)
+		if isAdmission429 {
+			s.admission429ByPlatform[platformUnknownIdx][ch].Add(1)
+		}
 		s.mu.Lock()
-		s.recordWindowOutcomeLocked(now, PlatformUnknown, cIdx, isSynthetic, false, true, elapsed)
+		s.recordWindowOutcomeLocked(now, PlatformUnknown, cIdx, meta.failureAttr, tiktokProxy, isSynthetic, false, true, elapsed)
 		s.applyShanghaiHitsDeltaLocked(now, shHits, shGen, hasSh)
 		s.mu.Unlock()
 		return
 	}
 
 	s.mu.Lock()
-	recordedPlat := s.recordDynamicOutcomeLocked(platform, cIdx, ch)
-	s.recordWindowOutcomeLocked(now, recordedPlat, cIdx, isSynthetic, false, true, elapsed)
+	recordedPlat := s.recordDynamicOutcomeLocked(platform, cIdx, ch, isAdmission429)
+	s.recordWindowOutcomeLocked(now, recordedPlat, cIdx, meta.failureAttr, tiktokProxy, isSynthetic, false, true, elapsed)
 	s.applyShanghaiHitsDeltaLocked(now, shHits, shGen, hasSh)
 	s.mu.Unlock()
 }

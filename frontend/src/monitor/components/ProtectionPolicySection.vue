@@ -107,7 +107,7 @@ const runtimePolicyRows = computed<RuntimePolicyRow[]>(() => {
       key: "reload_count",
       label: "热重载次数",
       valueText: `${Math.max(0, p.reload_count || 0)} 次`,
-      subText: reloadedAt ? `最近：${reloadedAt}` : "启动后尚未重载",
+      subText: reloadedAt ? `最近 ${reloadedAt}` : "尚未重载",
       tone: p.reload_count > 0 ? "accent" : "off",
     },
     {
@@ -169,7 +169,7 @@ const runtimePolicyRows = computed<RuntimePolicyRow[]>(() => {
       genericBreakerRow !== null ||
       runtimePolicyRows.length > 0
     "
-    class="mon-split-grid"
+    class="mon-stack-section"
     aria-label="平台熔断状态与运行时热策略摘要"
     data-testid="section-protection-policy"
   >
@@ -340,19 +340,22 @@ const runtimePolicyRows = computed<RuntimePolicyRow[]>(() => {
           :key="item.key"
           class="mon-policy-item"
           :data-policy-key="item.key"
+          :title="item.subText ? `${item.label}：${item.valueText}（${item.subText}）` : undefined"
         >
           <div class="mon-policy-item__head">
             <span class="mon-policy-item__label">{{ item.label }}</span>
-            <span
-              class="mon-policy-pill"
-              :class="`mon-policy-pill--${item.tone}`"
-            >
-              {{ item.valueText }}
-            </span>
+            <div class="mon-policy-item__right">
+              <span v-if="item.subText" class="mon-policy-item__sub">
+                {{ item.subText }}
+              </span>
+              <span
+                class="mon-policy-pill"
+                :class="`mon-policy-pill--${item.tone}`"
+              >
+                {{ item.valueText }}
+              </span>
+            </div>
           </div>
-          <span v-if="item.subText" class="mon-policy-item__sub">
-            {{ item.subText }}
-          </span>
         </div>
       </div>
     </article>

@@ -432,7 +432,35 @@ function isValidDailyBucket(raw: unknown): raw is DailyStatsBucket {
   ) {
     return false;
   }
-  return isRecord(raw.by_platform);
+  if (!isRecord(raw.by_platform)) return false;
+  for (const platStats of Object.values(raw.by_platform)) {
+    if (!isRecord(platStats)) return false;
+    if (
+      (platStats.admission_rate_limited !== undefined &&
+        !isNonNegFiniteNum(platStats.admission_rate_limited)) ||
+      (platStats.upstream_rate_limited !== undefined &&
+        !isNonNegFiniteNum(platStats.upstream_rate_limited)) ||
+      (platStats.egress_restricted !== undefined &&
+        !isNonNegFiniteNum(platStats.egress_restricted)) ||
+      (platStats.egress_proxied_blocked !== undefined &&
+        !isNonNegFiniteNum(platStats.egress_proxied_blocked)) ||
+      (platStats.synthetic_total !== undefined &&
+        !isNonNegFiniteNum(platStats.synthetic_total)) ||
+      (platStats.synthetic_ok !== undefined &&
+        !isNonNegFiniteNum(platStats.synthetic_ok)) ||
+      (platStats.synthetic_failed !== undefined &&
+        !isNonNegFiniteNum(platStats.synthetic_failed))
+    ) {
+      return false;
+    }
+    if (platStats.synthetic_by_code !== undefined) {
+      if (!isRecord(platStats.synthetic_by_code)) return false;
+      for (const cnt of Object.values(platStats.synthetic_by_code)) {
+        if (!isNonNegFiniteNum(cnt)) return false;
+      }
+    }
+  }
+  return true;
 }
 
 function isValidHourlyBucket(raw: unknown): raw is HourlyStatsBucket {
@@ -508,6 +536,20 @@ export function isValidStatsSnapshot(raw: unknown): raw is StatsSnapshot {
         !isNonNegFiniteNum(
           raw.requests.endpoint_signals.bilibili_multi_part_parses,
         )))
+  ) {
+    return false;
+  }
+
+  if (
+    raw.requests.admission_429_by_platform !== undefined &&
+    (!Array.isArray(raw.requests.admission_429_by_platform) ||
+      !raw.requests.admission_429_by_platform.every(
+        (item) =>
+          isRecord(item) &&
+          typeof item.platform === "string" &&
+          typeof item.channel === "string" &&
+          isNonNegFiniteNum(item.count),
+      ))
   ) {
     return false;
   }

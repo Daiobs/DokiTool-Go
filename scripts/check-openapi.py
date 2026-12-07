@@ -160,12 +160,22 @@ EXPECTED_DAILY_LATENCY_REQUIRED = ["p50_ms", "p95_ms", "max_ms"]
 EXPECTED_DAILY_PLATFORM_REQUIRED = ["total", "ok", "failed", "by_code", "p95_ms"]
 EXPECTED_DAILY_PLATFORM_OPTIONAL = (
     "cache_hits",
+    "admission_rate_limited",
+    "upstream_rate_limited",
+    "egress_restricted",
+    "egress_proxied_blocked",
+    "synthetic_total",
+    "synthetic_ok",
+    "synthetic_failed",
     "p50_ms",
     "max_ms",
     "cold_ok",
     "cold_p50_ms",
     "cold_p95_ms",
     "cold_max_ms",
+)
+EXPECTED_DAILY_PLATFORM_OPTIONAL_MAPS = (
+    "synthetic_by_code",
 )
 EXPECTED_DAILY_BUCKET_REQUIRED = [
     "date",
@@ -649,8 +659,11 @@ def check_openapi_structure(
     require(
         daily_plat.get("additionalProperties") is False
         and daily_plat.get("required") == EXPECTED_DAILY_PLATFORM_REQUIRED
-        and set(daily_plat_props.keys()) == set(EXPECTED_DAILY_PLATFORM_REQUIRED) | set(EXPECTED_DAILY_PLATFORM_OPTIONAL),
-        "DailyPlatformStats must require total, ok, failed, by_code, p95_ms plus optional cache/cold latency fields with additionalProperties=false",
+        and set(daily_plat_props.keys())
+        == set(EXPECTED_DAILY_PLATFORM_REQUIRED)
+        | set(EXPECTED_DAILY_PLATFORM_OPTIONAL)
+        | set(EXPECTED_DAILY_PLATFORM_OPTIONAL_MAPS),
+        "DailyPlatformStats must require total, ok, failed, by_code, p95_ms plus optional cache/synthetic/cold latency fields with additionalProperties=false",
     )
     for int_field in ("total", "ok", "failed", "p95_ms") + EXPECTED_DAILY_PLATFORM_OPTIONAL:
         require(
@@ -658,11 +671,12 @@ def check_openapi_structure(
             and daily_plat_props[int_field].get("minimum") == 0,
             f"DailyPlatformStats.{int_field} must be integer with minimum=0",
         )
-    require(
-        daily_plat_props["by_code"].get("type") == "object"
-        and daily_plat_props["by_code"].get("additionalProperties") == {"type": "integer", "minimum": 0},
-        "DailyPlatformStats.by_code must map strings to non-negative integers",
-    )
+    for map_field in ("by_code",) + EXPECTED_DAILY_PLATFORM_OPTIONAL_MAPS:
+        require(
+            daily_plat_props[map_field].get("type") == "object"
+            and daily_plat_props[map_field].get("additionalProperties") == {"type": "integer", "minimum": 0},
+            f"DailyPlatformStats.{map_field} must map strings to non-negative integers",
+        )
 
     daily_bucket = comp_schemas.get("DailyStatsBucket") or {}
     daily_bucket_props = daily_bucket.get("properties") or {}

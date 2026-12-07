@@ -13,8 +13,16 @@ import type {
   YTDLPStatsSnapshot,
 } from "./statsTypes.generated";
 
+import {
+  computeDailyBucketSla,
+  computeEffectiveSuccessRate,
+  type EffectiveExclusionBreakdown,
+  type SyntheticBreakdownStatus,
+} from "./slaMetrics";
+
 export * from "./statsTypes.generated";
 export * from "./statsValidation";
+export * from "./slaMetrics";
 export * from "./chartGeometry";
 
 export interface OwnerStatsResult {
@@ -280,12 +288,6 @@ export interface PlatformErrorBadge {
   severity: ErrorCodeSeverity;
 }
 
-export interface EffectiveSuccessRateSummary {
-  excludedCount: number;
-  effectiveTotal: number;
-  effectiveSuccessRate: number | null;
-}
-
 export interface PlatformHealthRow {
   platform: string;
   label: string;
@@ -294,9 +296,17 @@ export interface PlatformHealthRow {
   failed: number;
   cacheHits: number | null;
   successRate: number | null;
+  syntheticTotal: number;
+  syntheticOk: number | null;
+  syntheticFailed: number | null;
+  syntheticBreakdownComplete: boolean;
+  syntheticStatus: SyntheticBreakdownStatus;
+  organicHeuristicRate: number | null;
   excludedCount: number;
+  effectiveOk: number;
   effectiveTotal: number;
   effectiveSuccessRate: number | null;
+  exclusionBreakdown: EffectiveExclusionBreakdown;
   topErrors: PlatformErrorBadge[];
   p95Ms: number | null;
   coldP95Ms: number | null;
@@ -310,14 +320,19 @@ export interface TodayVsYesterdaySummary {
   failed: number;
   successRate: number | null;
   excludedCount: number;
+  effectiveOk: number;
   effectiveTotal: number;
   effectiveSuccessRate: number | null;
+  exclusionBreakdown: EffectiveExclusionBreakdown;
   syntheticProbeTotal: number;
-  syntheticProbeOk: number;
-  syntheticProbeFailed: number;
+  syntheticProbeOk: number | null;
+  syntheticProbeFailed: number | null;
+  syntheticBreakdownComplete: boolean;
+  syntheticStatus: SyntheticBreakdownStatus;
   organicTotal: number;
-  organicOk: number;
-  organicFailed: number;
+  organicOk: number | null;
+  organicFailed: number | null;
+  organicHeuristicRate: number | null;
   cacheHits: number;
   shanghaiHits: number;
   p50Ms: number;
@@ -325,19 +340,11 @@ export interface TodayVsYesterdaySummary {
   maxMs: number;
   yesterdayTotal: number;
   yesterdaySuccessRate: number | null;
+  yesterdayEffectiveSuccessRate: number | null;
   deltaTotal: number;
   deltaRatePct: number | null;
+  deltaEffectiveRatePct: number | null;
 }
-
-export const EXCLUDED_NON_UPSTREAM_CODES: ReadonlySet<string> = new Set([
-  "RATE_LIMITED",
-  "INVALID_INPUT",
-  "UNSUPPORTED_PLATFORM",
-  "UNAUTHORIZED",
-  "FORBIDDEN",
-  "METHOD_NOT_ALLOWED",
-  "SCHEMA_VERSION_MISMATCH",
-]);
 
 const DANGER_ERROR_CODES = new Set([
   "UPSTREAM_BLOCKED",
@@ -369,39 +376,6 @@ function safeRatePct(ok: number, total: number): number | null {
   return Math.max(0, Math.min(100, pct));
 }
 
-export function computeEffectiveSuccessRate(
-  ok: number,
-  total: number,
-  byCode: Record<string, number> | Map<string, number> | null | undefined,
-): EffectiveSuccessRateSummary {
-  const safeTotal = Number.isFinite(total) ? Math.max(0, total) : 0;
-  const safeOk = Number.isFinite(ok) ? Math.max(0, ok) : 0;
-
-  let excludedCount = 0;
-  const entries =
-    byCode instanceof Map
-      ? byCode.entries()
-      : byCode && typeof byCode === "object"
-        ? Object.entries(byCode)
-        : [];
-  for (const [rawCode, count] of entries) {
-    if (!Number.isFinite(count) || count <= 0) continue;
-    const code = String(rawCode || "").trim().toUpperCase();
-    if (EXCLUDED_NON_UPSTREAM_CODES.has(code)) {
-      excludedCount += count;
-    }
-  }
-
-  const effectiveTotal = Math.max(0, safeTotal - excludedCount);
-  const effectiveSuccessRate = safeRatePct(safeOk, effectiveTotal);
-
-  return {
-    excludedCount,
-    effectiveTotal,
-    effectiveSuccessRate,
-  };
-}
-
 export function computeTodayVsYesterday(
   stats: StatsSnapshot,
 ): TodayVsYesterdaySummary {
@@ -409,68 +383,59 @@ export function computeTodayVsYesterday(
   const today = daily.length > 0 ? daily[daily.length - 1] : undefined;
   const yesterday = daily.length > 1 ? daily[daily.length - 2] : undefined;
 
-  const total = today?.total ?? 0;
-  const ok = today?.ok ?? 0;
-  const failed = today?.failed ?? 0;
-  const successRate = safeRatePct(ok, total);
+  // Point-in-time historical SLA: never pass current `stats.tiktok.proxy_configured`
+  // into historical daily buckets (J-R4).
+  const todaySla = computeDailyBucketSla(today);
+  const yesterdaySla = yesterday ? computeDailyBucketSla(yesterday) : null;
 
-  const todayByCode = new Map<string, number>();
-  const todayPlatforms = today?.by_platform;
-  if (todayPlatforms && typeof todayPlatforms === "object") {
-    for (const pStats of Object.values(todayPlatforms)) {
-      if (!pStats?.by_code || typeof pStats.by_code !== "object") continue;
-      for (const [rawCode, count] of Object.entries(pStats.by_code)) {
-        if (!Number.isFinite(count) || count <= 0) continue;
-        const code = rawCode.trim().toUpperCase();
-        todayByCode.set(code, (todayByCode.get(code) ?? 0) + count);
-      }
-    }
-  }
-  const effective = computeEffectiveSuccessRate(ok, total, todayByCode);
-
-  const yesterdayTotal = yesterday?.total ?? 0;
-  const yesterdaySuccessRate = yesterday
-    ? safeRatePct(yesterday.ok, yesterday.total)
-    : null;
-
-  const deltaTotal = total - yesterdayTotal;
+  const deltaTotal = todaySla.total - (yesterdaySla?.total ?? 0);
   const deltaRatePct =
-    successRate !== null && yesterdaySuccessRate !== null
-      ? Number((successRate - yesterdaySuccessRate).toFixed(1))
+    todaySla.successRate !== null && yesterdaySla && yesterdaySla.successRate !== null
+      ? Number((todaySla.successRate - yesterdaySla.successRate).toFixed(1))
       : null;
-
-  const syntheticProbeTotal = Math.max(0, today?.synthetic_probe_total ?? 0);
-  const syntheticProbeOk = Math.max(0, today?.synthetic_probe_ok ?? 0);
-  const syntheticProbeFailed = Math.max(0, today?.synthetic_probe_failed ?? 0);
-  const organicTotal = Math.max(0, total - syntheticProbeTotal);
-  const organicOk = Math.max(0, ok - syntheticProbeOk);
-  const organicFailed = Math.max(0, failed - syntheticProbeFailed);
+  const deltaEffectiveRatePct =
+    todaySla.effectiveSuccessRate !== null &&
+    yesterdaySla &&
+    yesterdaySla.effectiveSuccessRate !== null
+      ? Number(
+          (
+            todaySla.effectiveSuccessRate - yesterdaySla.effectiveSuccessRate
+          ).toFixed(1),
+        )
+      : null;
 
   return {
     date: today?.date ?? "",
     yesterdayDate: yesterday?.date ?? null,
-    total,
-    ok,
-    failed,
-    successRate,
-    excludedCount: effective.excludedCount,
-    effectiveTotal: effective.effectiveTotal,
-    effectiveSuccessRate: effective.effectiveSuccessRate,
-    syntheticProbeTotal,
-    syntheticProbeOk,
-    syntheticProbeFailed,
-    organicTotal,
-    organicOk,
-    organicFailed,
+    total: todaySla.total,
+    ok: todaySla.ok,
+    failed: todaySla.failed,
+    successRate: todaySla.successRate,
+    excludedCount: todaySla.excludedCount,
+    effectiveOk: todaySla.effectiveOk,
+    effectiveTotal: todaySla.effectiveTotal,
+    effectiveSuccessRate: todaySla.effectiveSuccessRate,
+    exclusionBreakdown: todaySla.exclusionBreakdown,
+    syntheticProbeTotal: todaySla.syntheticProbeTotal,
+    syntheticProbeOk: todaySla.syntheticProbeOk,
+    syntheticProbeFailed: todaySla.syntheticProbeFailed,
+    syntheticBreakdownComplete: todaySla.syntheticBreakdownComplete,
+    syntheticStatus: todaySla.syntheticStatus,
+    organicTotal: todaySla.organicTotal,
+    organicOk: todaySla.organicOk,
+    organicFailed: todaySla.organicFailed,
+    organicHeuristicRate: todaySla.organicHeuristicRate,
     cacheHits: today?.cache_hits ?? 0,
     shanghaiHits: today?.shanghai_hits ?? 0,
     p50Ms: today?.latency_ms?.p50_ms ?? 0,
     p95Ms: today?.latency_ms?.p95_ms ?? 0,
     maxMs: today?.latency_ms?.max_ms ?? 0,
-    yesterdayTotal,
-    yesterdaySuccessRate,
+    yesterdayTotal: yesterdaySla?.total ?? 0,
+    yesterdaySuccessRate: yesterdaySla?.successRate ?? null,
+    yesterdayEffectiveSuccessRate: yesterdaySla?.effectiveSuccessRate ?? null,
     deltaTotal,
     deltaRatePct,
+    deltaEffectiveRatePct,
   };
 }
 
@@ -479,6 +444,16 @@ export function aggregatePlatformHealth(
   range: PlatformHealthRange,
   channelFilter: PlatformChannelFilter = "all",
 ): PlatformHealthRow[] {
+  const tiktokProxyConfigured = Boolean(stats.tiktok?.proxy_configured);
+  const isSinceStart = range === "since_start";
+  const hasSinceStartAdm429Cells = Array.isArray(
+    stats.requests?.admission_429_by_platform,
+  );
+  const sinceStartRateLimitComplete =
+    hasSinceStartAdm429Cells ||
+    (stats.requests?.failure_attribution !== undefined &&
+      (stats.requests.failure_attribution.admission_429 ?? 0) === 0);
+
   const acc = new Map<
     string,
     {
@@ -488,6 +463,15 @@ export function aggregatePlatformHealth(
       cacheHits: number;
       hasCacheHits: boolean;
       byCode: Map<string, number>;
+      admissionRateLimited: number;
+      upstreamRateLimited: number;
+      egressRestricted: number;
+      egressProxiedBlocked: number;
+      syntheticTotal: number;
+      syntheticOk: number;
+      syntheticFailed: number;
+      syntheticIncomplete: boolean;
+      syntheticByCode: Map<string, number>;
       maxP95Ms: number;
       hasP95: boolean;
       maxColdP95Ms: number;
@@ -506,6 +490,15 @@ export function aggregatePlatformHealth(
         cacheHits: 0,
         hasCacheHits: false,
         byCode: new Map<string, number>(),
+        admissionRateLimited: 0,
+        upstreamRateLimited: 0,
+        egressRestricted: 0,
+        egressProxiedBlocked: 0,
+        syntheticTotal: 0,
+        syntheticOk: 0,
+        syntheticFailed: 0,
+        syntheticIncomplete: false,
+        syntheticByCode: new Map<string, number>(),
         maxP95Ms: 0,
         hasP95: false,
         maxColdP95Ms: 0,
@@ -516,7 +509,7 @@ export function aggregatePlatformHealth(
     return entry;
   };
 
-  if (range === "since_start") {
+  if (isSinceStart) {
     const cells = stats.requests?.by_platform_code_channel ?? [];
     for (const cell of cells) {
       if (!cell || !Number.isFinite(cell.count) || cell.count <= 0) continue;
@@ -529,6 +522,16 @@ export function aggregatePlatformHealth(
       } else {
         entry.failed += cell.count;
         entry.byCode.set(code, (entry.byCode.get(code) ?? 0) + cell.count);
+      }
+    }
+    const adm429Cells = stats.requests?.admission_429_by_platform ?? [];
+    for (const cell of adm429Cells) {
+      if (!cell || !Number.isFinite(cell.count) || cell.count <= 0) continue;
+      if (channelFilter !== "all" && cell.channel !== channelFilter) continue;
+      const key = cell.platform.trim().toLowerCase() || "unknown";
+      const entry = acc.get(key);
+      if (entry) {
+        entry.admissionRateLimited += Math.floor(cell.count);
       }
     }
   } else {
@@ -558,6 +561,40 @@ export function aggregatePlatformHealth(
         if (typeof pStats.cache_hits === "number" && Number.isFinite(pStats.cache_hits)) {
           entry.hasCacheHits = true;
           entry.cacheHits += Math.max(0, pStats.cache_hits);
+        }
+        if (typeof pStats.admission_rate_limited === "number" && Number.isFinite(pStats.admission_rate_limited)) {
+          entry.admissionRateLimited += Math.max(0, Math.floor(pStats.admission_rate_limited));
+        }
+        if (typeof pStats.upstream_rate_limited === "number" && Number.isFinite(pStats.upstream_rate_limited)) {
+          entry.upstreamRateLimited += Math.max(0, Math.floor(pStats.upstream_rate_limited));
+        }
+        if (typeof pStats.egress_restricted === "number" && Number.isFinite(pStats.egress_restricted)) {
+          entry.egressRestricted += Math.max(0, Math.floor(pStats.egress_restricted));
+        }
+        if (typeof pStats.egress_proxied_blocked === "number" && Number.isFinite(pStats.egress_proxied_blocked)) {
+          entry.egressProxiedBlocked += Math.max(0, Math.floor(pStats.egress_proxied_blocked));
+        }
+        if (typeof pStats.synthetic_total === "number" && Number.isFinite(pStats.synthetic_total) && pStats.synthetic_total > 0) {
+          const synT = Math.min(pStats.total, Math.max(0, Math.floor(pStats.synthetic_total)));
+          const rawSynO = Math.max(0, Math.floor(pStats.synthetic_ok || 0));
+          const rawSynF = Math.max(0, Math.floor(pStats.synthetic_failed || 0));
+          entry.syntheticTotal += synT;
+          if (rawSynO + rawSynF === synT) {
+            entry.syntheticOk += rawSynO;
+            entry.syntheticFailed += rawSynF;
+          } else {
+            entry.syntheticIncomplete = true;
+          }
+        }
+        if (pStats.synthetic_by_code && typeof pStats.synthetic_by_code === "object") {
+          for (const [rawCode, count] of Object.entries(pStats.synthetic_by_code)) {
+            if (!Number.isFinite(count) || count <= 0) continue;
+            const code = rawCode.trim().toUpperCase();
+            entry.syntheticByCode.set(
+              code,
+              (entry.syntheticByCode.get(code) ?? 0) + count,
+            );
+          }
         }
         if (Number.isFinite(pStats.p95_ms)) {
           entry.hasP95 = true;
@@ -603,6 +640,20 @@ export function aggregatePlatformHealth(
       entry.ok,
       entry.total,
       entry.byCode,
+      {
+        platform,
+        allowCurrentProxyInference: isSinceStart,
+        tiktokProxyConfigured,
+        admissionRateLimited: entry.admissionRateLimited,
+        upstreamRateLimited: entry.upstreamRateLimited,
+        rateLimitAttributionComplete: isSinceStart && sinceStartRateLimitComplete,
+        egressRestricted: entry.egressRestricted,
+        egressProxiedBlocked: entry.egressProxiedBlocked,
+        syntheticTotal: entry.syntheticTotal,
+        syntheticOk: entry.syntheticIncomplete ? undefined : entry.syntheticOk,
+        syntheticFailed: entry.syntheticIncomplete ? undefined : entry.syntheticFailed,
+        syntheticByCode: entry.syntheticIncomplete ? undefined : entry.syntheticByCode,
+      },
     );
 
     rows.push({
@@ -613,9 +664,17 @@ export function aggregatePlatformHealth(
       failed: entry.failed,
       cacheHits: entry.hasCacheHits ? entry.cacheHits : null,
       successRate: safeRatePct(entry.ok, entry.total),
+      syntheticTotal: entry.syntheticTotal,
+      syntheticOk: effective.syntheticBreakdownComplete ? entry.syntheticOk : null,
+      syntheticFailed: effective.syntheticBreakdownComplete ? entry.syntheticFailed : null,
+      syntheticBreakdownComplete: effective.syntheticBreakdownComplete,
+      syntheticStatus: effective.syntheticStatus,
+      organicHeuristicRate: effective.organicHeuristicRate,
       excludedCount: effective.excludedCount,
+      effectiveOk: effective.effectiveOk,
       effectiveTotal: effective.effectiveTotal,
       effectiveSuccessRate: effective.effectiveSuccessRate,
+      exclusionBreakdown: effective.exclusionBreakdown,
       topErrors,
       p95Ms: entry.hasP95 ? entry.maxP95Ms : null,
       coldP95Ms: entry.hasColdP95 ? entry.maxColdP95Ms : null,
