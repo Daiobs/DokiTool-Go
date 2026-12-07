@@ -2848,8 +2848,10 @@ test('UX & a11y polish (Round 1 + Round 2): P1-1..P1-4, P2-1, GEO Header/Footer 
   assert.match(tutorialSrc, /分享口令/, 'TutorialSection should mention share-text pasting');
 
   const faqSrc = readFileSync(new URL('../src/components/FaqSection.vue', import.meta.url), 'utf8');
-  assert.match(faqSrc, /faqs:\s*\[\s*\{\s*q:\s*'解析和下载真的免费吗？需要注册或登录吗？'/, 'ZH FAQ must lead with free + login-free trust question');
-  assert.match(faqSrc, /不会收集你的账号信息或浏览器 Cookie/, 'ZH FAQ privacy answer should include single natural Cookie explanation (3A)');
+  const faqDataSrc = readFileSync(new URL('../src/seo/faqData.ts', import.meta.url), 'utf8');
+  assert.match(faqSrc, /from ['"]\.\.\/seo\/faqData['"]/, 'FaqSection.vue must consume FAQ_CONTENT SSOT from src/seo/faqData.ts');
+  assert.match(faqDataSrc, /faqs:\s*Object\.freeze\(\[\s*\{\s*q:\s*["']解析和下载真的免费吗？需要注册或登录吗？["']/, 'ZH FAQ must lead with free + login-free trust question');
+  assert.match(faqDataSrc, /不会收集你的账号信息或浏览器 Cookie/, 'ZH FAQ privacy answer should include single natural Cookie explanation (3A)');
 
   assert.match(extFooterHtml, /免费 · 免登录 · 浏览器直连/, 'ZH Footer tag should use human-first free + login-free phrasing');
   assert.match(extFooterHtml, /免费、免登录的多平台媒体解析下载工具/, 'ZH Footer bio should lead with free + login-free value');

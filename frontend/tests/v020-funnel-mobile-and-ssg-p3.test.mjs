@@ -289,17 +289,18 @@ test("B-1: ExtensionGuidePage declared permissions stay in exact 1:1 SSOT parity
   assert.equal(guideSrc.includes("downloads.open"), false);
 });
 
-test("B-2 & R20-07: public extension guide, SEO routes, and llms.txt stay honest and private-repo safe", async () => {
-  const [guideSrc, modalSrc, routesSrc, headMetaSrc, llmsSrc, footerSrc, indexHtml] = await Promise.all([
+test("B-2 & R20-07: public extension guide, SEO routes, llms.txt, and llms-full.txt stay honest and private-repo safe", async () => {
+  const [guideSrc, modalSrc, routesSrc, headMetaSrc, llmsSrc, llmsFullSrc, footerSrc, indexHtml] = await Promise.all([
     readFile(new URL("../src/components/ExtensionGuidePage.vue", import.meta.url), "utf8"),
     readFile(new URL("../src/components/ExtensionDownloadModal.vue", import.meta.url), "utf8"),
     readFile(new URL("../src/seo/routes.ts", import.meta.url), "utf8"),
     readFile(new URL("../src/seo/headMeta.ts", import.meta.url), "utf8"),
     readFile(new URL("../public/llms.txt", import.meta.url), "utf8"),
+    readFile(new URL("../public/llms-full.txt", import.meta.url), "utf8"),
     readFile(new URL("../src/components/FooterSection.vue", import.meta.url), "utf8"),
     readFile(new URL("../index.html", import.meta.url), "utf8"),
   ]);
-  const combined = `${guideSrc}\n${modalSrc}\n${routesSrc}\n${headMetaSrc}\n${llmsSrc}\n${footerSrc}\n${indexHtml}`;
+  const combined = `${guideSrc}\n${modalSrc}\n${routesSrc}\n${headMetaSrc}\n${llmsSrc}\n${llmsFullSrc}\n${footerSrc}\n${indexHtml}`;
 
   // R20-07 honesty boundary: never overclaim ZIP signing or standalone publisher auth from fixed ID.
   assert.equal(/\bsigned\s+zip\b/i.test(combined), false, "must NOT claim the ZIP itself is signed");

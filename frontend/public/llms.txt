@@ -1,6 +1,7 @@
 # DokiTool
 
 > DokiTool (Chinese: https://snap.dokitool.com/ | English: https://snap.dokitool.com/en/) is a zero-cookie, multi-platform share-link parser and browser-direct media preview/download tool supporting 16 core platforms plus optional long-tail public sites via a unified JSON contract (v1.0).
+> Complete SSOT-generated product capability manual, 16-platform honest boundary matrix, FAQ, unified error code reference, and self-hosted / authorized MCP architecture guide: https://snap.dokitool.com/llms-full.txt
 
 ## Core Highlights & Dedicated Multilingual Pages
 
@@ -39,19 +40,21 @@ Optional Tier-2 long-tail public sites: when an instance enables `DOKITOOL_YTDLP
 - Zero user cookies or login (无 Cookie、免登录): requests do not read, collect, or forward browser site cookies, and no user account login is required.
 - Chrome MV3 Extension (`v0.1.12`): downloadable at https://snap.dokitool.com/helper/dokitool-chrome-extension.zip (runtime update metadata at `/helper/extension-version.json`). Built with zero `<all_urls>` host wildcards, zero content script injection, and explicit least-privilege permissions (`sidePanel` + `offscreen` OPFS + Mediabunny lossless muxing; legacy Tampermonkey/`GM_xmlhttpRequest` compatibility layer retired). Supports Bilibili 1080p login-free DASH muxing, Instagram split-mux, zero-userscript YouTube HD / 4K60 parsing and lossless muxing, whitelisted adaptive HLS lossless MP4 remuxing (Pinterest `v1.pinimg.com` & X `video.twimg.com`, with AES-128 support, DRM rejection, and Web+Extension `hls_download` delegation when the connected extension advertises `hls_download` in `capabilities`), zero-cookie TikTok cooperative parsing (`tiktok_parse` → `POST /api/tiktok/finalize`, with parse-page host permissions isolated from the media download whitelist), all-channel 403/410 expiry auto-refresh, pure-client VTT/SRT/bilingual subtitle download (5 MiB track cap), multi-P background streaming queue, right-click selected-text link parsing, and G6 sanitized persisted task history.
 
-## Unified JSON Contract v1 API
+## Unified JSON Contract v1 API (Self-Hosted & Authorized Usage)
 
-All public JSON API endpoints require `schema_version=1.0` and return `application/json; charset=utf-8` with `Cache-Control: no-store`:
+**Hosted Service Boundary**: `https://snap.dokitool.com` is an interactive Web and official Chrome MV3 Extension service protected by strict per-IP anonymous rate limits and anti-abuse controls — it is **not** a free keyless public REST API for unauthenticated third-party scripts, crawlers, or bulk scraping. Automated workflows and MCP sessions must target a **self-hosted DokiTool Go instance** (illustrated below with placeholder origin `https://snap.example.com`) or authenticate with an explicitly issued Bearer token (`Authorization: Bearer <DOKITOOL_API_TOKEN>`, supplied via environment variables only).
 
-- `GET /api/platforms?schema_version=1.0`: list enabled core platforms and capabilities.
-- `GET /api/parse?schema_version=1.0&url=<encoded_url>`: parse a share URL or share text into unified media items, variants, and direct CDN sources (optional `platform` and `debug=1`).
-- `GET /api/resolve?schema_version=1.0&url=<encoded_url>&item_id=<id>`: resolve deferred media items on demand (such as Bilibili multipart episodes).
+All Unified JSON Contract v1.0 endpoints require `schema_version=1.0` and return `application/json; charset=utf-8` with `Cache-Control: no-store`:
+
+- `GET https://snap.example.com/api/platforms?schema_version=1.0`: list enabled core platforms and capabilities.
+- `GET https://snap.example.com/api/parse?schema_version=1.0&url=<encoded_url>`: parse a share URL or share text into unified media items, variants, and direct CDN sources (optional `platform` and `debug=1`).
+- `GET https://snap.example.com/api/resolve?schema_version=1.0&url=<encoded_url>&item_id=<id>`: resolve deferred media items on demand (such as Bilibili multipart episodes).
 
 ### Agent Channel & Specifications
 
-- Optional Bearer API key authentication (`Authorization: Bearer <token>`) is available for automated agents and personal batch workflows; tokens must only be sent in the `Authorization` header (never in URL query parameters or forwarded to third-party media CDNs).
+- Bearer API key authentication (`Authorization: Bearer <DOKITOOL_API_TOKEN>`) is required for automated agents against hosted `snap.dokitool.com` and recommended for self-hosted batch workflows; tokens must only be sent in the `Authorization` header (never in URL query parameters or forwarded to third-party media CDNs).
 - Zero-dependency Python 3.9+ Agent CLI and default read-only Stdio MCP Server (PEP 517 installable package `dokitool-agent`): supports `platforms`, `inspect` (context-bounded media digest recovering caption/description, publish time, statistics, subtitle catalog, and honest `asr_audio_candidate` with zero raw signed CDN URLs), `triage` (deduplicated bounded-concurrency batch triage with per-URL isolation and HTTP `401` queue abort), `parse`, `subtitles` (time-windowed `[MM:SS]` timestamped/paginated VTT/SRT/TTML/SRV3/`json3` extraction with `403/410` semantic-identity auto-refresh), opt-in `download` (`--all-items`, `--item-ids`, `--attachment-id`, anti-SSRF IP pinning, concurrent Range/VOD HLS, default no-clobber), opt-in `bundle` / MCP `dokitool_build_bundle` (multimodal raw-material ingestion with `--subtitle-kind`, `--all-items`, stratified `ffmpeg` keyframes, and `--no-keyframes --prepare-asr-audio` ASR-only compact audio selection), `verify-auth`, and `mcp`. Implements the handshake-based legacy MCP `initialize` family (`2024-11-05` through `2025-11-25`) with a fail-closed `DOKITOOL_API_TOKEN` guard on the official hosted `snap.dokitool.com` origin.
-- Machine-readable OpenAPI 3.1.0 specification and Agent integration documentation are distributed alongside the DokiTool project package.
+- Machine-readable OpenAPI 3.1.0 specification and Agent integration documentation are distributed alongside the DokiTool project package for self-hosted operators and authorized developers (not mounted on public static routes).
 
 ## Monitoring
 

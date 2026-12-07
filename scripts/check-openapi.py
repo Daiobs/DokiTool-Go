@@ -1842,13 +1842,28 @@ def check_caddy_whitelist() -> int:
     idx_catchall = caddy.find("handle /api/* {")
     idx_source = caddy.find("handle @source {")
     idx_llms = caddy.find("handle /llms.txt {")
+    idx_llms_full = caddy.find("handle /llms-full.txt {")
     idx_share = caddy.find("handle /social/dokitool-share-v1.png {")
     idx_monitor = caddy.find("handle @monitor {")
     idx_static_handle = caddy.find("\n    handle {", idx_monitor)
     idx_real_404 = caddy.find("respond 404", idx_static_handle) if idx_static_handle > 0 else -1
     require(
-        0 < idx_access < idx_healthz < idx_api < idx_catchall < idx_source < idx_llms < idx_share < idx_monitor < idx_static_handle < idx_real_404,
-        "ops/examples/snap.caddy handle blocks must order snap-access -> /healthz -> @api -> /api/* 404 -> @source -> /llms.txt -> share -> @monitor -> static real-404",
+        0 < idx_access < idx_healthz < idx_api < idx_catchall < idx_source < idx_llms < idx_llms_full < idx_share < idx_monitor < idx_static_handle < idx_real_404,
+        "ops/examples/snap.caddy handle blocks must order snap-access -> /healthz -> @api -> /api/* 404 -> @source -> /llms.txt -> /llms-full.txt -> share -> @monitor -> static real-404",
+    )
+    llms_full_block = caddy[idx_llms_full:idx_share]
+    require(
+        "root * /srv/dokitool/current/frontend/dist" in llms_full_block
+        and 'header Content-Type "text/plain; charset=utf-8"' in llms_full_block
+        and 'header Cache-Control "no-cache"' in llms_full_block
+        and "file_server" in llms_full_block
+        and "try_files" not in llms_full_block
+        and "rewrite" not in llms_full_block,
+        "ops/examples/snap.caddy handle /llms-full.txt must serve static text/plain with no-cache and zero SPA fallback",
+    )
+    require(
+        "/openapi.json" not in caddy,
+        "ops/examples/snap.caddy must NOT mount /openapi.json on public static routes",
     )
     healthz_block = caddy[idx_healthz:idx_api]
     require(

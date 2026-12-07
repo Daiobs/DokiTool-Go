@@ -4,12 +4,15 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { buildSitemapXml } from '../scripts/generate-sitemap.mjs';
+import { renderLlmsFullText } from '../scripts/generate-llms-full.mjs';
 import { PLATFORM_LANDING_ZH } from '../src/seo/platformLandingContent.zh.ts';
 import { PLATFORM_LANDING_EN } from '../src/seo/platformLandingContent.en.ts';
+import { EXTENSION_DECLARED_PERMISSIONS } from '../src/core/extensionPermissions.ts';
 import {
   buildCanonicalUrl,
   buildHreflangAlternates,
   buildRoutePath,
+  getAllSsgRoutes,
   parseAppRoute,
 } from '../src/seo/routes.ts';
 
@@ -182,12 +185,17 @@ test('16-platform ZH/EN landing content is factual, non-doorway, zero-2K, zero-C
   ]);
 });
 
-test('Caddy routes crawler, llms.txt, and share files directly before the final static fallback without SPA soft-404 try_files', async () => {
+test('Caddy routes crawler, llms.txt, llms-full.txt, and share files directly before the final static fallback without SPA soft-404 try_files or public /openapi.json', async () => {
   const caddy = await readFile(new URL('../../ops/examples/snap.caddy', import.meta.url), 'utf8');
   assert.doesNotMatch(
     caddy,
     /try_files\s+\{path\}\s+\/index\.html/,
     'snap.caddy must not contain SPA soft-404 fallback `try_files {path} /index.html`',
+  );
+  assert.equal(
+    caddy.includes('/openapi.json'),
+    false,
+    'snap.caddy must NOT mount /openapi.json on public static routes',
   );
   const fallbackMatch = /\n[ \t]*handle\s*\{\s*\n[ \t]*root \* \/srv\/dokitool\/current\/frontend\/dist/.exec(caddy);
   assert.ok(fallbackMatch, 'snap.caddy must contain the final static fallback `handle {` block');
@@ -195,6 +203,7 @@ test('Caddy routes crawler, llms.txt, and share files directly before the final 
     ['/robots.txt', 'text/plain; charset=utf-8'],
     ['/sitemap.xml', 'application/xml; charset=utf-8'],
     ['/llms.txt', 'text/plain; charset=utf-8'],
+    ['/llms-full.txt', 'text/plain; charset=utf-8'],
     ['/social/dokitool-share-v1.png', 'image/png'],
   ]) {
     const escaped = path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -212,9 +221,27 @@ test('Caddy routes crawler, llms.txt, and share files directly before the final 
   }
 });
 
-test('public/llms.txt exists and accurately documents DokiTool, all core platforms from SSOT, no-cookie architecture, and agent CLI/MCP commands', async () => {
+test('public/llms.txt exists, links to /llms-full.txt, tightens hosted non-free-API notice, and covers SSOT core platforms and agent CLI/MCP commands', async () => {
   const llms = await readFile(new URL('../public/llms.txt', import.meta.url), 'utf8');
   assert.ok(llms.includes('DokiTool'), 'public/llms.txt must mention DokiTool');
+  assert.ok(
+    llms.includes('https://snap.dokitool.com/llms-full.txt'),
+    'public/llms.txt must link to https://snap.dokitool.com/llms-full.txt',
+  );
+  assert.match(
+    llms,
+    /not\*\* a free keyless public REST API|strict per-IP anonymous rate limits/i,
+    'public/llms.txt must clearly declare hosted non-free-API / strict rate-limit boundary',
+  );
+  assert.equal(
+    /https:\/\/snap\.dokitool\.com\/api\//i.test(llms),
+    false,
+    'public/llms.txt must not print runnable https://snap.dokitool.com/api/ endpoints',
+  );
+  assert.ok(
+    llms.includes('https://snap.example.com/api/parse'),
+    'public/llms.txt API examples must use placeholder origin https://snap.example.com',
+  );
   for (const platform of corePlatforms) {
     const escapedId = platform.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const escapedName = platform.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -229,6 +256,63 @@ test('public/llms.txt exists and accurately documents DokiTool, all core platfor
   for (const needle of ['`inspect`', '`triage`', 'dokitool-agent', '2024-11-05']) {
     assert.ok(llms.includes(needle), `public/llms.txt must document ${needle}`);
   }
+});
+
+test('public/llms-full.txt stays deterministically byte-identical to SSOT generator and enforces security & honesty boundaries', async () => {
+  const [tracked, rendered1, rendered2, releaseMetaRaw, unifiedSchemaRaw] = await Promise.all([
+    readFile(new URL('../public/llms-full.txt', import.meta.url), 'utf8'),
+    renderLlmsFullText(),
+    renderLlmsFullText(),
+    readFile(new URL('../src/core/extensionReleaseMeta.json', import.meta.url), 'utf8'),
+    readFile(new URL('../../docs/schema/unified-v1/unified-v1.schema.json', import.meta.url), 'utf8'),
+  ]);
+  assert.equal(rendered1, rendered2, 'generate-llms-full.mjs must be 100% deterministic (zero timestamps)');
+  assert.equal(
+    tracked,
+    rendered1,
+    'frontend/public/llms-full.txt drifted from SSOT sources; run `node frontend/scripts/generate-llms-full.mjs`',
+  );
+
+  const byteLen = Buffer.byteLength(tracked, 'utf8');
+  assert.ok(
+    byteLen >= 20_000 && byteLen <= 80_000,
+    `public/llms-full.txt expected rich factual reference size (20-80 KB), got ${byteLen} bytes`,
+  );
+
+  // SSOT coverage: extension version/ID/permissions, all 36 routes, all 16 platforms, all 19 unified-v1 error codes
+  const releaseMeta = JSON.parse(releaseMetaRaw);
+  assert.ok(tracked.includes(`\`v${releaseMeta.version}\``), 'llms-full.txt must include exact extension version');
+  assert.ok(tracked.includes(`\`${releaseMeta.extensionId}\``), 'llms-full.txt must include fixed Extension ID');
+  for (const perm of EXTENSION_DECLARED_PERMISSIONS) {
+    assert.ok(tracked.includes(`\`${perm.name}\``), `llms-full.txt must document extension permission ${perm.name}`);
+  }
+  for (const route of getAllSsgRoutes()) {
+    assert.ok(
+      tracked.includes(`https://snap.dokitool.com${route.path}`),
+      `llms-full.txt must document canonical route ${route.path}`,
+    );
+  }
+  const errorCodes = JSON.parse(unifiedSchemaRaw).$defs.APIError.properties.code.enum;
+  assert.equal(errorCodes.length, 19, 'unified-v1 frozen APIError.code enum must remain 19 values');
+  for (const code of errorCodes) {
+    assert.ok(tracked.includes(`\`${code}\``), `llms-full.txt must document unified-v1 error code ${code}`);
+  }
+
+  // Hosted safety & anti-abuse framing
+  assert.ok(tracked.includes('Not a Free Keyless Public REST API'), 'llms-full.txt must explicitly disclaim free keyless REST API');
+  assert.ok(tracked.includes('https://snap.example.com/api/parse'), 'llms-full.txt API examples must use placeholder https://snap.example.com');
+  assert.ok(tracked.includes('Authorization: Bearer <DOKITOOL_API_TOKEN>'), 'llms-full.txt must demonstrate env-only Bearer placeholder');
+  assert.equal(
+    /https:\/\/snap\.dokitool\.com\/api\//i.test(tracked),
+    false,
+    'llms-full.txt must NEVER print runnable https://snap.dokitool.com/api/ examples',
+  );
+  assert.equal(/\b2k\b/i.test(tracked), false, 'llms-full.txt must not claim 2K');
+  assert.equal(
+    /Tampermonkey|GM_xmlhttpRequest|Dailymotion|双语字幕提取|\bdaiobs\b/i.test(tracked),
+    false,
+    'llms-full.txt must contain zero retired terms or GitHub owner leaks',
+  );
 });
 
 test('public/llms.txt Chrome extension version matches extensionReleaseMeta.json SSOT', async () => {
