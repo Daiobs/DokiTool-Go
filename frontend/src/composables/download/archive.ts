@@ -1071,32 +1071,38 @@ export function createPublicDownloadActions(deps: {
           : Boolean(handoffOptions?.preferExtensionDirect);
     if (extConnected) {
       if (handoffOptions?.extensionOnlyHandoff) {
-        let accepted = false;
+        let acceptedCount = 0;
         for (const snapshot of snapshots) {
           if (snapshot.item.type === "live_photo") continue;
           const ok = await enqueueItem(snapshot, undefined, false, {
             preferExtensionDirect: true,
             extensionOnly: true,
           });
-          if (ok) accepted = true;
+          if (ok) acceptedCount += 1;
         }
-        if (accepted) {
-          showToast(
-            formatWebZipBlockedMessage(
-              decision.reason,
-              getLocale(),
-              "ext_handoff",
-            ),
-            "info",
-            4000,
+        const skippedCount = snapshots.length - acceptedCount;
+        if (acceptedCount > 0) {
+          const baseMsg = formatWebZipBlockedMessage(
+            decision.reason,
+            getLocale(),
+            "ext_handoff",
           );
+          const msg =
+            skippedCount > 0
+              ? getLocale() === "en"
+                ? `${baseMsg} (${acceptedCount} queued; ${skippedCount} non-whitelisted or Live Photo item(s) skipped)`
+                : `${baseMsg}（已派发 ${acceptedCount} 项，跳过 ${skippedCount} 项非白名单或实况条目）`
+              : baseMsg;
+          showToast(msg, "info", skippedCount > 0 ? 5000 : 4000);
           return true;
         }
-        showToast(
-          formatWebZipBlockedMessage(decision.reason, getLocale(), "toast"),
-          "warning",
-          5000,
-        );
+        const emptyExtMsg =
+          decision.reason === "size_limit_exceeded"
+            ? formatWebZipBlockedMessage(decision.reason, getLocale(), "toast")
+            : getLocale() === "en"
+              ? "Web ZIP is unavailable and no items in this album are eligible for extension direct handoff (non-whitelisted or Live Photos). Open Full Details or copy direct links instead."
+              : "受浏览器 CORS 或防盗链限制无法打包 ZIP，且当前图集没有符合扩展白名单直下的条目（非白名单或实况照片），请打开完整详情或复制直链保存";
+        showToast(emptyExtMsg, "warning", 5000);
         return false;
       }
       showToast(
@@ -1324,6 +1330,22 @@ export function createPublicDownloadActions(deps: {
   const downloadAllImages = () => downloadAllMedia("images");
 
   let batchSnapshotVersion = 1_000_000;
+  const externalMediaVersions = new WeakMap<UnifiedMedia, number>();
+  function versionForExternalMedia(media: UnifiedMedia): number {
+    let ver = externalMediaVersions.get(media);
+    if (ver === undefined) {
+      ver = ++batchSnapshotVersion;
+      externalMediaVersions.set(media, ver);
+    }
+    return ver;
+  }
+  function defaultPairChoiceFor(item: MediaItem): MediaSelection | null {
+    if (item.default || !readyItem(item)) return null;
+    const pairVariant = item.variants.find(
+      (v) => readyVariant(v) && v.delivery.kind === "pair",
+    );
+    return pairVariant ? { variant_id: pairVariant.id } : null;
+  }
   async function downloadExternalMedia(
     media: UnifiedMedia,
     options?: {
@@ -1340,7 +1362,7 @@ export function createPublicDownloadActions(deps: {
     ) {
       return false;
     }
-    const ver = ++batchSnapshotVersion;
+    const ver = versionForExternalMedia(media);
     const primaryItem =
       media.items.find((it) => it.id === media.default_item_id) ??
       media.items[0];
@@ -1377,17 +1399,7 @@ export function createPublicDownloadActions(deps: {
 
     if (isAlbumWork) {
       const snapshots = media.items.map((it) =>
-        snapshotFromMedia(
-          media,
-          it,
-          readyItem(it) &&
-            it.variants.length === 1 &&
-            readyVariant(it.variants[0]) &&
-            it.variants[0].delivery.kind === "pair"
-            ? { variant_id: it.variants[0].id }
-            : null,
-          ver,
-        ),
+        snapshotFromMedia(media, it, defaultPairChoiceFor(it), ver),
       );
       return runZipOrGuard(
         snapshots,
@@ -1405,7 +1417,12 @@ export function createPublicDownloadActions(deps: {
     }
 
     return enqueueItem(
-      snapshotFromMedia(media, primaryItem, options?.selection ?? null, ver),
+      snapshotFromMedia(
+        media,
+        primaryItem,
+        options?.selection ?? defaultPairChoiceFor(primaryItem),
+        ver,
+      ),
       undefined,
       false,
       enqueueOpts,

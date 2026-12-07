@@ -241,12 +241,16 @@ export function healHardWrappedText(rawText: string): {
   const rawLines = cleaned.split(/\r?\n/);
   const healed: string[] = [];
   let healedWrapCount = 0;
+  let sawBlankLine = false;
 
   for (const rawLine of rawLines) {
     const line = rawLine.trim();
-    if (!line) continue;
+    if (!line) {
+      sawBlankLine = true;
+      continue;
+    }
 
-    if (healed.length > 0) {
+    if (healed.length > 0 && !sawBlankLine) {
       const prev = healed[healed.length - 1];
       const tailMatch = LINE_ENDS_WITH_URL_RE.exec(prev);
       if (
@@ -321,6 +325,7 @@ export function healHardWrappedText(rawText: string): {
       }
     }
 
+    sawBlankLine = false;
     healed.push(line);
   }
 

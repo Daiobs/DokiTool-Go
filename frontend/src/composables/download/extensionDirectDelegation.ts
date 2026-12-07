@@ -594,7 +594,25 @@ export function createExtensionDirectDelegation(
       return { handled: true, accepted: false };
     };
 
+    const splitAttachments = snapshot.isExternal
+      ? (snapshot.attachments ?? [])
+      : (snapshot.attachments ?? videoStore.resultData?.attachments ?? []);
+    const hasWhitelistedSplitMuxPair =
+      !options?.separateOnly &&
+      !snapshot.isAttachment &&
+      item.type === "video" &&
+      target.variant.metadata?.has_audio === false &&
+      resolveWhitelistedExtensionSplitMuxSpec(
+        target.variant,
+        readyItem(item) ? item.variants : [],
+        splitAttachments,
+        apiContext,
+        undefined,
+        item.id,
+      ) !== null;
+
     const shouldDelegateDirect =
+      !hasWhitelistedSplitMuxPair &&
       (traits.wantsProactiveExtensionDirect ||
         (Boolean(options?.preferExtensionDirect) &&
           traits.whitelistedForExtension)) &&
@@ -632,7 +650,7 @@ export function createExtensionDirectDelegation(
       if (plan.channel === "extension_direct" || allowForcedExtDirect) {
         const prepared = preparedSnapshot(snapshot, item, target);
         videoRetries.set(id, (forceRefresh = false) =>
-          enqueueItem(prepared, id, forceRefresh),
+          enqueueItem(prepared, id, forceRefresh, options),
         );
         videoStore.updateDownload(id, {
           refreshAvailable: refreshable(prepared),
@@ -811,7 +829,7 @@ export function createExtensionDirectDelegation(
 
     const preparedAdaptive = preparedSnapshot(snapshot, item, target);
     videoRetries.set(id, (forceRefresh = false) =>
-      enqueueItem(preparedAdaptive, id, forceRefresh),
+      enqueueItem(preparedAdaptive, id, forceRefresh, options),
     );
     videoStore.updateDownload(id, {
       refreshAvailable: refreshable(preparedAdaptive),

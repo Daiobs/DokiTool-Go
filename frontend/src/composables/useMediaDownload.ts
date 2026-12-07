@@ -682,7 +682,7 @@ export function useMediaDownload({
       });
     }
     videoRetries.set(id, (forceRefresh = false) =>
-      enqueueItem(snapshot, id, forceRefresh),
+      enqueueItem(snapshot, id, forceRefresh, options),
     );
 
     return (async () => {
@@ -829,7 +829,7 @@ export function useMediaDownload({
 
         const prepared = preparedSnapshot(snapshot, item, target);
         videoRetries.set(id, (forceRefresh = false) =>
-          enqueueItem(prepared, id, forceRefresh),
+          enqueueItem(prepared, id, forceRefresh, options),
         );
         videoStore.updateDownload(id, {
           refreshAvailable: refreshable(prepared),

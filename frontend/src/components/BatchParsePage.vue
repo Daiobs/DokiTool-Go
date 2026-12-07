@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, getCurrentScope, onScopeDispose, ref, watch } from "vue";
 import AppIcon from "./AppIcon.vue";
 import { BATCH_MAX_URLS } from "../core/batchUrlExtractor";
 import type {
@@ -127,6 +127,12 @@ const textareaRef = ref<HTMLTextAreaElement | null>(null);
 const exportFormat = ref<"urls" | "markdown" | "aria2">("urls");
 const sendingAllToExtension = ref(false);
 const brokenCovers = ref<Record<string, boolean>>({});
+let isUnmounted = false;
+if (getCurrentScope()) {
+  onScopeDispose(() => {
+    isUnmounted = true;
+  });
+}
 
 const extensionConnected = computed(() => extStateRef.value.connected);
 const extensionUseSavePicker = computed(
@@ -421,6 +427,7 @@ async function handleSendAllToExtension(): Promise<void> {
   let skippedNonWhitelisted = 0;
   try {
     for (const item of targets) {
+      if (isUnmounted) break;
       if (!item.media || !item.analysis) continue;
       const accepted = await new Promise<boolean>((resolve) => {
         emit("download-batch-media", {
@@ -431,9 +438,11 @@ async function handleSendAllToExtension(): Promise<void> {
           onDone: (ok) => resolve(ok),
         });
       });
+      if (isUnmounted) break;
       if (accepted) sent++;
       else skippedNonWhitelisted++;
     }
+    if (isUnmounted) return;
     if (sent > 0 && skippedNonWhitelisted > 0) {
       emit(
         "show-toast",
@@ -521,6 +530,12 @@ function mediaKindBadge(item: BatchQueueItem): string {
   const a = item.analysis;
   if (!a) return "";
   if (a.primaryKind === "album") {
+    const total = a.imageCount + a.livePhotoCount;
+    if (a.livePhotoCount > 0) {
+      return isEn.value
+        ? `Album · ${total} (${a.livePhotoCount} Live)`
+        : `图集 · ${total} 项（含 ${a.livePhotoCount} 实况）`;
+    }
     return isEn.value ? `Album · ${a.imageCount}` : `图集 · ${a.imageCount} 张`;
   }
   if (a.primaryKind === "live_photo") {
@@ -590,9 +605,15 @@ function primaryDownloadButtonLabel(item: BatchQueueItem): string {
     return isEn.value ? "Send to Extension" : "送入扩展下载";
   }
   if (a.primaryKind === "album") {
+    const total = a.imageCount + a.livePhotoCount;
     return isEn.value
-      ? `Download Album (${a.imageCount})`
-      : `下载图集 (${a.imageCount})`;
+      ? `Download Album (${total})`
+      : `下载图集 (${total})`;
+  }
+  if (a.primaryKind === "live_photo" && a.livePhotoCount > 1) {
+    return isEn.value
+      ? `Download Live Album (${a.livePhotoCount})`
+      : `下载实况图集 (${a.livePhotoCount})`;
   }
   return isEn.value ? "Download" : "下载本条";
 }

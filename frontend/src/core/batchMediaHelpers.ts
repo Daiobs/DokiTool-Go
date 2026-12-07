@@ -14,6 +14,7 @@ import type {
   YouTubeHelperState,
 } from "../types/media";
 import {
+  availableSources,
   getDefaultDownloadTarget,
   getDownloadTarget,
   readyItem,
@@ -32,6 +33,7 @@ import {
   resolveVariantResolution,
   resolveWhitelistedExtensionHlsRoutes,
   resolveWhitelistedExtensionMuxSpec,
+  resolveWhitelistedExtensionSplitMuxSpec,
   sortVariantsCanonical,
 } from "./media";
 import { shouldAutoUpgradeDefaultVariant } from "./media/variantDefaultUpgrade";
@@ -252,7 +254,8 @@ export function selectBestBatchVariant(
       };
     }
     if (variant.delivery.kind === "file") {
-      const src = variant.delivery.sources[0];
+      const availSources = availableSources(variant.delivery.sources);
+      const src = availSources[0] ?? variant.delivery.sources[0];
       const url = src ? sourceUrl(src, apiContext) : "";
       if (!url || isPlaceholderHelperUrl(url)) {
         return {
@@ -266,32 +269,57 @@ export function selectBestBatchVariant(
           canExtensionDirect: false,
         };
       }
-      // Split video-only stream (e.g. YouTube 1080p/4K60)
+      // Split video-only stream (YouTube 1080p/4K60 or Instagram HD split MP4+AAC).
+      // Genuinely silent clips without a muxable audio pair fall through to direct file rules.
       if (variant.metadata?.has_audio === false && item.type === "video") {
-        const pair =
-          ytHelper?.status === "ready"
-            ? selectYouTubeMuxPair(variant, readyVariants, [...attachments])
-            : { ok: false as const };
-        const canSplitMux = Boolean(pair.ok && hasYtMuxCap);
-        return {
+        if (ytHelper) {
+          const pair =
+            ytHelper.status === "ready"
+              ? selectYouTubeMuxPair(variant, readyVariants, [...attachments])
+              : { ok: false as const };
+          const canSplitMux = Boolean(pair.ok && hasYtMuxCap);
+          return {
+            variant,
+            downloadable: canSplitMux,
+            extensionMux: false,
+            extensionHls: false,
+            clientSplitMux: canSplitMux,
+            isAudioOnly: false,
+            requiresExtension: true,
+            canExtensionDirect: canSplitMux,
+            sourceId: src?.id,
+          };
+        }
+        const splitDashMux = resolveWhitelistedExtensionSplitMuxSpec(
           variant,
-          downloadable: canSplitMux,
-          extensionMux: false,
-          extensionHls: false,
-          clientSplitMux: canSplitMux,
-          isAudioOnly: false,
-          requiresExtension: true,
-          canExtensionDirect: canSplitMux,
-          sourceId: src?.id,
-        };
+          readyVariants,
+          [...attachments],
+          apiContext,
+          undefined,
+          item.id,
+        );
+        if (splitDashMux) {
+          const canSplitDashMux = Boolean(hasMuxCap);
+          return {
+            variant,
+            downloadable: canSplitDashMux,
+            extensionMux: canSplitDashMux,
+            extensionHls: false,
+            clientSplitMux: false,
+            isAudioOnly: false,
+            requiresExtension: true,
+            canExtensionDirect: canSplitDashMux,
+            sourceId: src?.id,
+          };
+        }
       }
-      const routes = src
-        ? buildDirectFileRoutesWithTbvideo(
-            sourceRoutes(src, apiContext),
-            item,
-            src.id,
-          )
-        : [];
+      const rawRoutes =
+        availSources.length > 0
+          ? availSources.flatMap((s) => sourceRoutes(s, apiContext))
+          : src
+            ? sourceRoutes(src, apiContext)
+            : [];
+      const routes = buildDirectFileRoutesWithTbvideo(rawRoutes, item, src?.id);
       const traits = inspectDirectFileExtensionTraits({
         routes,
         item,
@@ -308,9 +336,7 @@ export function selectBestBatchVariant(
           hasDirectCap;
       return {
         variant,
-        downloadable: requiresExt
-          ? options.extensionConnected && traits.whitelistedForExtension
-          : true,
+        downloadable: requiresExt ? canExtDirect : true,
         extensionMux: false,
         extensionHls: false,
         clientSplitMux: false,
@@ -350,9 +376,10 @@ export function selectBestBatchVariant(
   const defaultOpt = item.default
     ? scored.find((opt) => opt.variant.id === item.default!.variant_id) ?? null
     : null;
+  const hasNonAudioVariant = scored.some((opt) => !opt.isAudioOnly);
   const bestDownloadable =
     scored.find((opt) => opt.downloadable && !opt.isAudioOnly) ??
-    scored.find((opt) => opt.downloadable) ??
+    (!hasNonAudioVariant ? scored.find((opt) => opt.downloadable) : null) ??
     null;
 
   let chosen: ScoredOpt | null = null;
@@ -541,6 +568,8 @@ export function analyzeBatchMedia(
   let primaryKind: BatchMediaKind = "video";
   if (videoCount > 0) {
     primaryKind = "video";
+  } else if (imageCount > 0 && livePhotoCount > 0) {
+    primaryKind = "album";
   } else if (livePhotoCount > 0) {
     primaryKind = "live_photo";
   } else if (imageCount > 1) {

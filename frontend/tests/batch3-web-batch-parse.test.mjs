@@ -21,7 +21,7 @@ import {
 import { useBatchParser } from "../src/composables/useBatchParser.ts";
 import { getClientInitialState } from "../src/ssr/initialState.ts";
 import { bootstrapHomeApp } from "../src/ssr/bootstrapHomeApp.ts";
-import { loadSfc } from "./helpers/loadSfc.mjs";
+import { loadSfc, loadSfcModule } from "./helpers/loadSfc.mjs";
 
 const PROTOTYPE_SCREENSHOT_PAYLOAD = [
   "https://www.douyin.com/user/self?from_tab_name=main&modal_id=7323177294577552667&showTab=record",
@@ -1410,9 +1410,11 @@ test("downloadExternalMedia routes albums cleanly: Web ZIP for CORS & live-photo
     );
     assert.equal(h.toasts.length, 1);
     assert.equal(h.toasts[0].type, "info");
+    assert.match(h.toasts[0].msg, /已改为通过扩展逐项下载/);
+    assert.match(h.toasts[0].msg, /已派发 1 项，跳过 2 项/);
   }
 
-  // 2c. Non-CORS album where ZERO items are whitelisted for extension (all blocked non-whitelisted) -> returns false + warning toast (no false ext_handoff!)
+  // 2c. Non-CORS album where ZERO items are whitelisted for extension (all blocked non-whitelisted) -> returns false + warning toast (no false ext_handoff and no misleading "install extension" prompt!)
   {
     const h = makeHarness({ extConnected: true });
     const unwhitelistedBlockedAlbum = {
@@ -1433,6 +1435,7 @@ test("downloadExternalMedia routes albums cleanly: Web ZIP for CORS & live-photo
     assert.equal(h.toasts.length, 1);
     assert.equal(h.toasts[0].type, "warning");
     assert.doesNotMatch(h.toasts[0].msg, /已改为通过扩展逐项下载/);
+    assert.doesNotMatch(h.toasts[0].msg, /安装 DokiTool 扩展/);
   }
 
   // 2d. Non-CORS Pinterest album with extension disconnected -> 0 archiveItems, 0 enqueueItem, warning toast + onRequireExtension
@@ -1874,4 +1877,542 @@ test("BatchParsePage handleRetryFailedItems clears brokenCovers symmetrically fo
     collectVNodes(renderTree(), (n) => n.type === "img").map((n) => n.props.src),
     ["https://cdn.example.com/cover2.jpg", "https://cdn.example.com/cover3.jpg"],
   );
+});
+
+test("analyzeBatchMedia handles Instagram HD split MP4+AAC, genuinely silent GIFs, unavailable primary sources, and mixed image+live_photo albums accurately", () => {
+  // 1. Instagram HD split MP4+AAC: never falls back to audio-only .m4a!
+  const igSplitMedia = {
+    platform: "instagram",
+    content_id: "ig-split-1",
+    title: "IG HD Split Reel",
+    default_item_id: "v1",
+    items: [
+      {
+        id: "v1",
+        type: "video",
+        state: "ready",
+        default: null,
+        default_unavailable_reason: "processing_required",
+        variants: [
+          {
+            id: "v-1080",
+            label: "1080p",
+            metadata: {
+              width: 1080,
+              height: 1920,
+              extension: "mp4",
+              mime_type: "video/mp4",
+              video_codec: "avc1",
+              has_audio: false,
+            },
+            delivery: {
+              kind: "file",
+              sources: [
+                {
+                  id: "sv",
+                  url: "https://scontent.cdninstagram.com/v/video1080.mp4",
+                  access: "direct",
+                },
+              ],
+            },
+          },
+          {
+            id: "a-aac",
+            label: "Audio",
+            metadata: {
+              extension: "m4a",
+              mime_type: "audio/mp4",
+              audio_codec: "mp4a.40.2",
+              has_audio: true,
+            },
+            delivery: {
+              kind: "file",
+              sources: [
+                {
+                  id: "sa",
+                  url: "https://scontent.cdninstagram.com/v/audio.m4a",
+                  access: "direct",
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  const igWithExt = analyzeBatchMedia(igSplitMedia, {
+    extensionConnected: true,
+    extensionVersion: "0.1.12",
+    extensionCapabilities: ["direct_download", "dash_mux", "hls_download", "youtube_mux"],
+  });
+  assert.equal(igWithExt.primarySelection?.variant_id, "v-1080");
+  assert.equal(igWithExt.deliveryMode, "extension_ready");
+  assert.equal(igWithExt.requiresExtension, false);
+  assert.equal(igWithExt.canExtensionDownload, true);
+
+  const igWithoutExt = analyzeBatchMedia(igSplitMedia, {
+    extensionConnected: false,
+  });
+  assert.equal(
+    igWithoutExt.primarySelection?.variant_id,
+    "v-1080",
+    "disconnected video with only split-mux video + audio must stay on video variant (never silently select audio-only .m4a)",
+  );
+  assert.equal(igWithoutExt.deliveryMode, "extension_required");
+  assert.equal(igWithoutExt.requiresExtension, true);
+
+  // 2. Genuinely silent MP4 GIF/clip (has_audio: false, NO audio track) is direct-web downloadable
+  const silentGifMedia = {
+    platform: "x",
+    content_id: "x-gif-1",
+    title: "Silent Tweet GIF",
+    default_item_id: "v1",
+    items: [
+      {
+        id: "v1",
+        type: "video",
+        state: "ready",
+        default: {
+          variant_id: "v-gif",
+          source_id: "s1",
+          url: "https://video.twimg.com/tweet_video/abc.mp4",
+        },
+        variants: [
+          {
+            id: "v-gif",
+            label: "MP4",
+            metadata: {
+              width: 640,
+              height: 360,
+              extension: "mp4",
+              mime_type: "video/mp4",
+              has_audio: false,
+            },
+            delivery: {
+              kind: "file",
+              sources: [
+                {
+                  id: "s1",
+                  url: "https://video.twimg.com/tweet_video/abc.mp4",
+                  access: "direct",
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const silentNoExt = analyzeBatchMedia(silentGifMedia, { extensionConnected: false });
+  assert.equal(silentNoExt.deliveryMode, "direct_web");
+  assert.equal(silentNoExt.canDirectWebDownload, true);
+  assert.equal(silentNoExt.requiresExtension, false);
+
+  // 3. Unavailable sources[0] falls back to available sources[1]
+  const multiSourceMedia = {
+    platform: "douyin",
+    content_id: "dy-src-2",
+    title: "Fallback Source Video",
+    default_item_id: "v1",
+    items: [
+      {
+        id: "v1",
+        type: "video",
+        state: "ready",
+        default: {
+          variant_id: "v1080",
+          source_id: "s-ok",
+          url: "https://v26-web.douyinvod.com/ok.mp4",
+        },
+        variants: [
+          {
+            id: "v1080",
+            label: "1080p",
+            metadata: { width: 1080, height: 1920, extension: "mp4", has_audio: true },
+            delivery: {
+              kind: "file",
+              sources: [
+                {
+                  id: "s-dead",
+                  url: "https://dead.example.invalid/bad.mp4",
+                  access: "direct",
+                  availability: "unavailable",
+                },
+                {
+                  id: "s-ok",
+                  url: "https://v26-web.douyinvod.com/ok.mp4",
+                  access: "direct",
+                  availability: "available",
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const srcAnalysis = analyzeBatchMedia(multiSourceMedia, {
+    extensionConnected: true,
+    extensionVersion: "0.1.12",
+    extensionCapabilities: ["direct_download"],
+  });
+  assert.equal(srcAnalysis.primarySelection?.source_id, "s-ok");
+  assert.equal(srcAnalysis.canExtensionDownload, true);
+
+  // 4. Mixed image + live_photo album classifies as primaryKind="album" with accurate counts
+  const mixedAlbum = {
+    platform: "xiaohongshu",
+    content_id: "xhs-mix-kind",
+    title: "Mixed Album",
+    default_item_id: "i1",
+    items: [
+      {
+        id: "i1",
+        type: "image",
+        state: "ready",
+        default: { variant_id: "v1", source_id: "s1", url: "https://sns-webpic-qc.xhscdn.com/1.jpg" },
+        variants: [{ id: "v1", delivery: { kind: "file", sources: [{ id: "s1", url: "https://sns-webpic-qc.xhscdn.com/1.jpg", access: "direct" }] } }],
+      },
+      {
+        id: "lp1",
+        type: "live_photo",
+        state: "ready",
+        default: null,
+        default_unavailable_reason: "processing_required",
+        variants: [
+          {
+            id: "pair-1",
+            delivery: {
+              kind: "pair",
+              resources: [
+                { id: "ri", role: "image", delivery: { kind: "file", sources: [{ id: "si", url: "https://sns-webpic-qc.xhscdn.com/lp.jpg", access: "direct" }] } },
+                { id: "rm", role: "motion", delivery: { kind: "file", sources: [{ id: "sm", url: "https://sns-video-bd.xhscdn.com/lp.mp4", access: "direct" }] } },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const mixedAnalysis = analyzeBatchMedia(mixedAlbum, { extensionConnected: false });
+  assert.equal(mixedAnalysis.primaryKind, "album");
+  assert.equal(mixedAnalysis.imageCount, 1);
+  assert.equal(mixedAnalysis.livePhotoCount, 1);
+});
+
+test("healHardWrappedText preserves paragraph breaks across blank lines while still healing consecutive wrapped lines", () => {
+  const separated = healHardWrappedText(
+    "https://www.xiaohongshu.com/discovery/item/\n\n69fc73730000000001a0367a",
+  );
+  assert.equal(separated.healedWrapCount, 0);
+  assert.equal(separated.lines.length, 2);
+
+  const consecutive = healHardWrappedText(
+    "https://www.xiaohongshu.com/discovery/item/\n69fc73730000000001a0367a?xsec_token=AB123=",
+  );
+  assert.equal(consecutive.healedWrapCount, 1);
+  assert.deepEqual(consecutive.lines, [
+    "https://www.xiaohongshu.com/discovery/item/69fc73730000000001a0367a?xsec_token=AB123=",
+  ]);
+});
+
+test("downloadExternalMedia deduplicates concurrent double-clicks on same media, supports multi-variant live_photo, and real useMediaDownload enforces extension-only split-mux & Pinterest album handoff", async () => {
+  const { createSnapshotHelpers } = await import("../src/composables/download/helpers.ts");
+  const { createPublicDownloadActions } = await import("../src/composables/download/archive.ts");
+
+  const apiOrigin = "https://snap.dokitool.com";
+  const apiContext = { apiOrigin };
+
+  // Part A: Double-click deduplication + multi-variant live_photo without default
+  {
+    let archiveStarts = 0;
+    let releaseArchive;
+    const archivedChoices = [];
+    const videoStore = { resultData: null, resultVersion: 1, downloads: [] };
+    const snapHelpers = createSnapshotHelpers({
+      videoStore,
+      apiContext,
+      resolveItem: async () => {
+        throw new Error("unexpected");
+      },
+      selectionFor: () => null,
+      getLocale: () => "zh-CN",
+    });
+    const actions = createPublicDownloadActions({
+      videoStore,
+      showToast: () => {},
+      getLocale: () => "zh-CN",
+      selection: { selectionFor: () => null },
+      apiContext,
+      snapshotItem: snapHelpers.snapshotItem,
+      snapshotFromMedia: snapHelpers.snapshotFromMedia,
+      snapshotTarget: snapHelpers.snapshotTarget,
+      isExtensionConnected: async () => false,
+      enqueueItem: async () => true,
+      archiveItems: async (snaps) => {
+        archiveStarts++;
+        archivedChoices.push(snaps.map((s) => s.choice));
+        await new Promise((resolve) => {
+          releaseArchive = resolve;
+        });
+      },
+    });
+    const multiPairAlbum = {
+      platform: "douyin",
+      content_id: "dy-mp-1",
+      title: "Multi-Variant Live Album",
+      default_item_id: "img-1",
+      items: [
+        {
+          id: "img-1",
+          type: "image",
+          state: "ready",
+          default: { variant_id: "v1", source_id: "s1", url: "https://p3-sign.douyinpic.com/1.jpg" },
+          variants: [{ id: "v1", delivery: { kind: "file", sources: [{ id: "s1", url: "https://p3-sign.douyinpic.com/1.jpg", access: "direct" }] } }],
+        },
+        {
+          id: "lp-multi",
+          type: "live_photo",
+          state: "ready",
+          default: null,
+          default_unavailable_reason: "processing_required",
+          variants: [
+            {
+              id: "pair-hd",
+              label: "HD",
+              delivery: {
+                kind: "pair",
+                resources: [
+                  { id: "r1", role: "image", delivery: { kind: "file", sources: [{ id: "si1", url: "https://p3-sign.douyinpic.com/lp1.jpg", access: "direct" }] } },
+                  { id: "r2", role: "motion", delivery: { kind: "file", sources: [{ id: "sm1", url: "https://v26-web.douyinvod.com/lp1.mp4", access: "direct" }] } },
+                ],
+              },
+            },
+            {
+              id: "pair-sd",
+              label: "SD",
+              delivery: {
+                kind: "pair",
+                resources: [
+                  { id: "r3", role: "image", delivery: { kind: "file", sources: [{ id: "si2", url: "https://p3-sign.douyinpic.com/lp2.jpg", access: "direct" }] } },
+                  { id: "r4", role: "motion", delivery: { kind: "file", sources: [{ id: "sm2", url: "https://v26-web.douyinvod.com/lp2.mp4", access: "direct" }] } },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const p1 = actions.downloadExternalMedia(multiPairAlbum, { preferExtensionDirect: false });
+    const p2 = actions.downloadExternalMedia(multiPairAlbum, { preferExtensionDirect: false });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(archiveStarts, 1, "concurrent double-click on same album must deduplicate via stable per-media version");
+    assert.deepEqual(archivedChoices[0], [
+      { variant_id: "v1", source_id: "s1" },
+      { variant_id: "pair-hd" },
+    ]);
+    releaseArchive();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1, true);
+    assert.equal(r2, false);
+  }
+
+  // Part B: Real useMediaDownload integration (real enqueueItem + extensionDirectDelegation + extensionBridgeRunner)
+  {
+    const extBridge = await loadSfcModule(
+      new URL("../src/services/extensionBridge.ts", import.meta.url),
+    );
+    const { invalidateExtensionPingCache } = extBridge;
+    const { useVideoSelection } = await loadSfcModule(
+      new URL("../src/composables/useVideoSelection.ts", import.meta.url),
+      { modules: { "../services/apiConfig": { apiConfig: { baseUrl: apiOrigin } } } },
+    );
+    const { useMediaDownload } = await loadSfcModule(
+      new URL("../src/composables/useMediaDownload.ts", import.meta.url),
+      {
+        modules: {
+          "../services/apiConfig": { apiConfig: { baseUrl: apiOrigin } },
+          "../services/extensionBridge": extBridge,
+        },
+      },
+    );
+
+    const makeStore = () => {
+      let nextId = 1;
+      const downloads = [];
+      return {
+        resultData: null,
+        resultVersion: 1,
+        downloads,
+        addDownload(entry) {
+          const id = nextId++;
+          downloads.push({ id, ...entry });
+          return id;
+        },
+        updateDownload(id, patch) {
+          const idx = downloads.findIndex((d) => d.id === id);
+          if (idx >= 0) Object.assign(downloads[idx], patch);
+        },
+        removeDownload(id) {
+          const idx = downloads.findIndex((d) => d.id === id);
+          if (idx >= 0) downloads.splice(idx, 1);
+        },
+      };
+    };
+
+    const prevChrome = globalThis.chrome;
+    try {
+      // B1. Real Pinterest 2-image album with connected extension -> dispatches 2 direct_download payloads via bridge
+      invalidateExtensionPingCache();
+      let taskSeq = 0;
+      const enqueuedPayloads = [];
+      let extCaps = ["direct_download", "dash_mux", "hls_download", "youtube_mux"];
+      globalThis.chrome = {
+        runtime: {
+          lastError: null,
+          sendMessage(_extId, message, cb) {
+            if (message.type === "WEB_EXT_PING") {
+              cb({
+                ok: true,
+                data: {
+                  version: "0.1.12",
+                  extensionId: "ihamkldlkdibleacagiejklpfofapkpo",
+                  capabilities: extCaps,
+                },
+              });
+              return;
+            }
+            if (message.type === "WEB_EXT_ENQUEUE_MEDIA") {
+              enqueuedPayloads.push(message.payload);
+              cb({ ok: true, data: { taskId: `ext-batch-${++taskSeq}` } });
+              return;
+            }
+            if (message.type === "WEB_EXT_GET_TASK_STATUS") {
+              cb({
+                ok: true,
+                data: {
+                  taskId: message.taskId,
+                  status: "completed",
+                  phase: "completed",
+                  filename: "DokiTool/saved.jpg",
+                  progress: 100,
+                },
+              });
+              return;
+            }
+            cb({ ok: true, data: {} });
+          },
+        },
+      };
+
+      const store = makeStore();
+      const selection = useVideoSelection({ videoStore: store });
+      const toasts = [];
+      const dl = useMediaDownload({
+        videoStore: store,
+        showToast: (msg, type) => toasts.push({ msg, type }),
+        selection,
+        locale: ref("zh-CN"),
+        resolveItem: async () => {
+          throw new Error("unexpected resolve");
+        },
+      });
+
+      const pinAlbum = {
+        platform: "pinterest",
+        content_id: "pin-real-1",
+        title: "Pin Real Album",
+        default_item_id: "p1",
+        items: [
+          {
+            id: "p1",
+            type: "image",
+            state: "ready",
+            default: { variant_id: "vp1", source_id: "sp1", url: "https://i.pinimg.com/originals/11/11/a.jpg" },
+            variants: [{ id: "vp1", metadata: { extension: "jpg" }, delivery: { kind: "file", sources: [{ id: "sp1", url: "https://i.pinimg.com/originals/11/11/a.jpg", access: "direct" }] } }],
+          },
+          {
+            id: "p2",
+            type: "image",
+            state: "ready",
+            default: { variant_id: "vp2", source_id: "sp2", url: "https://i.pinimg.com/originals/22/22/b.jpg" },
+            variants: [{ id: "vp2", metadata: { extension: "jpg" }, delivery: { kind: "file", sources: [{ id: "sp2", url: "https://i.pinimg.com/originals/22/22/b.jpg", access: "direct" }] } }],
+          },
+        ],
+      };
+      const pinOk = await dl.downloadExternalMedia(pinAlbum, {
+        preferExtensionDirect: true,
+      });
+      assert.equal(pinOk, true);
+      assert.equal(enqueuedPayloads.length, 2);
+      assert.deepEqual(
+        enqueuedPayloads.map((p) => p.kind),
+        ["direct_download", "direct_download"],
+      );
+      assert.deepEqual(
+        enqueuedPayloads.map((p) => p.routes[0]),
+        [
+          "https://i.pinimg.com/originals/11/11/a.jpg",
+          "https://i.pinimg.com/originals/22/22/b.jpg",
+        ],
+      );
+
+      // B2. Instagram HD split MP4+AAC with extension having dash_mux -> dispatches dash_mux!
+      const igSplitMedia = {
+        platform: "instagram",
+        content_id: "ig-real-1",
+        title: "IG Real Split",
+        default_item_id: "v1",
+        items: [
+          {
+            id: "v1",
+            type: "video",
+            state: "ready",
+            default: null,
+            default_unavailable_reason: "processing_required",
+            variants: [
+              {
+                id: "v-1080",
+                label: "1080p",
+                metadata: { width: 1080, height: 1920, extension: "mp4", mime_type: "video/mp4", video_codec: "avc1", has_audio: false },
+                delivery: { kind: "file", sources: [{ id: "sv", url: "https://scontent.cdninstagram.com/v/video1080.mp4", access: "direct" }] },
+              },
+              {
+                id: "a-aac",
+                label: "Audio",
+                metadata: { extension: "m4a", mime_type: "audio/mp4", audio_codec: "mp4a.40.2", has_audio: true },
+                delivery: { kind: "file", sources: [{ id: "sa", url: "https://scontent.cdninstagram.com/v/audio.m4a", access: "direct" }] },
+              },
+            ],
+          },
+        ],
+      };
+      const igMuxOk = await dl.downloadExternalMedia(igSplitMedia, {
+        selection: { variant_id: "v-1080", source_id: "sv" },
+        preferExtensionDirect: true,
+        extensionOnly: true,
+      });
+      assert.equal(igMuxOk, true);
+      assert.equal(enqueuedPayloads[2]?.kind, "dash_mux");
+
+      // B3. Older extension WITHOUT dash_mux under extensionOnly: true -> MUST NOT downgrade split video to muted direct_download!
+      invalidateExtensionPingCache();
+      extCaps = ["direct_download"];
+      const igSplitNoMux = { ...igSplitMedia, content_id: "ig-real-2" };
+      const beforePayloadCount = enqueuedPayloads.length;
+      const beforeDownloadCount = store.downloads.length;
+      const igRejected = await dl.downloadExternalMedia(igSplitNoMux, {
+        selection: { variant_id: "v-1080", source_id: "sv" },
+        preferExtensionDirect: true,
+        extensionOnly: true,
+      });
+      assert.equal(igRejected, false, "split-mux video must never downgrade to muted direct_download when extension lacks dash_mux");
+      assert.equal(enqueuedPayloads.length, beforePayloadCount, "must send 0 direct_download payloads for unmuxable split video");
+      assert.equal(store.downloads.length, beforeDownloadCount, "placeholder task must be cleaned up");
+    } finally {
+      invalidateExtensionPingCache();
+      globalThis.chrome = prevChrome;
+    }
+  }
 });
