@@ -228,6 +228,11 @@ case "$url" in
     printf '{"code":"OK","data":{"platforms":[{"id":"p0"},{"id":"p1"},{"id":"p2"},{"id":"p3"},{"id":"p4"},{"id":"p5"},{"id":"p6"},{"id":"p7"},{"id":"p8"},{"id":"p9"},{"id":"p10"},{"id":"p11"},{"id":"p12"},{"id":"p13"},{"id":"p14"},{"id":"p15"}]}}\\n'
     exit 0
     ;;
+  *"/api/youtube/finalize"*)
+    yt_code="${MOCK_YT_FINALIZE_CODE:-METHOD_NOT_ALLOWED}"
+    printf '{"schema_version":"1.0","code":"%s","error":{"code":"%s","message":"probe"}}\\n' "$yt_code" "$yt_code"
+    exit 0
+    ;;
   */)
     cat "$MOCK_FRONTEND_SYMLINK/index.html"
     exit 0
@@ -1171,6 +1176,95 @@ exec /bin/ln "$@"
                     f"rollback.sh must fail closed on wildcard/multi principal {bad_principal!r}",
                 )
                 self.assertIn("invalid principal", rb_bypass.stderr)
+
+    def test_expect_youtube_helper_smoke_gate_and_auto_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sb = self._setup_sandbox(tmp, exec_args_conf="inherit")
+
+            conf_path = Path(sb["env"]["DOKITOOL_RELEASE_CONF"])  # type: ignore[index]
+            base_conf = conf_path.read_text(encoding="utf-8")
+
+            # 1. Invalid EXPECT_YOUTUBE_HELPER in release.conf is rejected fail-closed
+            conf_path.write_text(base_conf + "EXPECT_YOUTUBE_HELPER=maybe\n", encoding="utf-8")
+            conf_path.chmod(0o644)
+            bad = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("EXPECT_YOUTUBE_HELPER", bad.stderr)
+
+            # 2. Enable EXPECTED_PLATFORMS=16 + EXPECT_YOUTUBE_HELPER=1; when /api/youtube/finalize
+            #    returns NOT_FOUND (e.g. partial upgrade: new yt-dlp + old ejs), deploy.sh MUST
+            #    fail closed and automatically roll back to OLD_SHA!
+            conf_path.write_text(
+                base_conf + "EXPECT_YOUTUBE_HELPER=1\n",
+                encoding="utf-8",
+            )
+            conf_path.chmod(0o644)
+            env_missing_helper = dict(sb["env"])  # type: ignore[arg-type]
+            env_missing_helper["MOCK_YT_FINALIZE_CODE"] = "NOT_FOUND"
+            dep_fail = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=env_missing_helper,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                dep_fail.returncode,
+                0,
+                "deploy.sh must fail closed when EXPECT_YOUTUBE_HELPER=1 and /api/youtube/finalize returns NOT_FOUND",
+            )
+            self.assertIn("EXPECT_YOUTUBE_HELPER=1", dep_fail.stderr)
+            self.assertIn("automatic rollback", dep_fail.stderr)
+            self.assertFalse(
+                (sb["releases_root"] / NEW_SHA).exists(),  # type: ignore[operator]
+                "failed release directory must be cleaned up after automatic rollback",
+            )
+
+            # 3. When /api/youtube/finalize returns METHOD_NOT_ALLOWED (helper active), deploy.sh SUCCEEDS
+            env_helper_ok = dict(sb["env"])  # type: ignore[arg-type]
+            env_helper_ok["MOCK_YT_FINALIZE_CODE"] = "METHOD_NOT_ALLOWED"
+            dep_ok = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=env_helper_ok,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(dep_ok.returncode, 0, msg=f"stdout:\n{dep_ok.stdout}\nstderr:\n{dep_ok.stderr}")
+
+            # 4. Rollback with EXPECT_YOUTUBE_HELPER=1 fails closed & restores NEW_SHA when
+            #    target rollback runtime lacks matching EJS (NOT_FOUND), and succeeds once restored.
+            rb_fail = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                env=env_missing_helper,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                rb_fail.returncode,
+                0,
+                "rollback.sh must fail closed when EXPECT_YOUTUBE_HELPER=1 and /api/youtube/finalize returns NOT_FOUND",
+            )
+            self.assertIn("EXPECT_YOUTUBE_HELPER=1", rb_fail.stderr)
+            self.assertIn(NEW_SHA, (sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8"))  # type: ignore[operator]
+
+            rb_ok = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                env=env_helper_ok,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rb_ok.returncode, 0, msg=f"stdout:\n{rb_ok.stdout}\nstderr:\n{rb_ok.stderr}")
+            self.assertIn(OLD_SHA, (sb["dropin_dir"] / "zz-release-exec.conf").read_text(encoding="utf-8"))  # type: ignore[operator]
 
 
 if __name__ == "__main__":

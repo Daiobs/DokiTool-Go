@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createRenderer, h, nextTick, ref } from "vue";
+import { createRenderer, h, nextTick, reactive, ref } from "vue";
 import { loadSfc } from "./helpers/loadSfc.mjs";
 import { resolveErrorGuidance } from "../src/core/media/errorGuidance.ts";
 import { formatMediaWarnings } from "../src/core/media/resultFormatters.ts";
@@ -9,6 +9,8 @@ import { localizeApiErrorMessage } from "../src/utils/parseErrorI18n.ts";
 import { localizeExtensionError } from "../src/extension/i18n.ts";
 import { runYouTubeHelperParse } from "../src/utils/parseHelpers.ts";
 import { createTaskControls } from "../src/composables/download/taskControls.ts";
+import { useMediaDownload } from "../src/composables/useMediaDownload.ts";
+import { revokeAllRetainedBlobs } from "../src/downloads/blob.ts";
 import { createWebExternalBridge } from "../src/extension/bg/webExternalBridge.ts";
 
 function createTestHost() {
@@ -57,7 +59,9 @@ function createTestHost() {
     },
   });
   const textOf = (node) =>
-    [node?.text || "", ...(node?.children || []).map(textOf)].join("");
+    !node || node.type === "#comment"
+      ? ""
+      : [node.text || "", ...(node.children || []).map(textOf)].join("");
   const findAll = (node, pred, acc = []) => {
     if (!node) return acc;
     if (pred(node)) acc.push(node);
@@ -265,7 +269,7 @@ test("E-2.4: HeroSection renders inline Retry and safe Open-original-link action
     isMobile: false,
     isLoading: false,
     isError: true,
-    parseError: "上游响应超时，请稍后重试",
+    parseError: "上游解析超时，请稍后重试",
     parseErrorCode: "UPSTREAM_TIMEOUT",
     parseErrorStatus: 504,
     parseErrorRetryable: true,
@@ -527,5 +531,411 @@ test("E-2.7: DownloadCard auto-expands details on failed/manual tasks and keeps 
     app.unmount();
     globalThis.setTimeout = origSetTimeout;
     globalThis.clearTimeout = origClearTimeout;
+  }
+});
+
+test("J-R6.2 [Web/Mobile E2E]: expired 403 CDN download fails cleanly, ordinary retry stays ordinary, and refresh recovery + MV3 MEDIA_URL_EXPIRED retry both fetch fresh 200 bytes end-to-end", async () => {
+  const expiredUrl = "https://cdn.example.test/media/expired-sig.mp4?exp=1";
+  const freshUrl = "https://cdn.example.test/media/fresh-sig.mp4?exp=9999999999";
+  const expectedPayload = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+
+  const makeItem = (url) => ({
+    id: "item-1",
+    index: 1,
+    type: "video",
+    title: "Expiry Recovery Clip",
+    default: { variant_id: "v-720p", source_id: "src-1" },
+    variants: [
+      {
+        id: "v-720p",
+        label: "720p MP4",
+        metadata: { mime_type: "video/mp4", width: 1280, height: 720 },
+        delivery: {
+          kind: "file",
+          sources: [
+            {
+              id: "src-1",
+              url,
+              access: "direct",
+              browser_fetch: "allowed",
+              size_bytes: expectedPayload.byteLength,
+            },
+          ],
+        },
+      },
+    ],
+  });
+
+  let nextTaskId = 1;
+  const videoStore = reactive({
+    resultVersion: 1,
+    resultData: {
+      schema_version: "1.0",
+      platform: "douyin",
+      content_id: "7770001",
+      title: "Expiry Recovery Clip",
+      refresh_url: "/api/parse?url=https%3A%2F%2Fexample.test%2Fv%2F7770001",
+      items: [makeItem(expiredUrl)],
+    },
+    downloads: [],
+    addDownload(init) {
+      const id = nextTaskId++;
+      this.downloads.push({ id, status: "queued", ...init });
+      return id;
+    },
+    updateDownload(id, patch) {
+      const target = this.downloads.find((d) => d.id === id);
+      if (target) Object.assign(target, patch);
+    },
+    cancelDownload(id) {
+      const target = this.downloads.find((d) => d.id === id);
+      if (target) target.status = "cancelled";
+    },
+    removeDownload(id) {
+      const idx = this.downloads.findIndex((d) => d.id === id);
+      if (idx >= 0) this.downloads.splice(idx, 1);
+    },
+  });
+
+  const selection = {
+    currentVideo: ref(videoStore.resultData.items[0]),
+    currentVideoUrl: ref(expiredUrl),
+    currentSelection: ref({ variant_id: "v-720p", source_id: "src-1" }),
+    selectionFor: () => ({ variant_id: "v-720p", source_id: "src-1" }),
+    choose() {},
+  };
+
+  const resolveCalls = [];
+  const fetchCalls = [];
+  const createdBlobs = [];
+  const clickedDownloads = [];
+
+  const origFetch = globalThis.fetch;
+  const origDocument = globalThis.document;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.url;
+    const method = (init?.method || "GET").toUpperCase();
+    fetchCalls.push({ method, url });
+    // probeNative sends HEAD -> decline native attachment so flow runs downloadBlob
+    if (method === "HEAD") {
+      return new Response(null, { status: 405 });
+    }
+    if (url === expiredUrl) {
+      return new Response("Forbidden", { status: 403 });
+    }
+    if (url === freshUrl) {
+      return new Response(expectedPayload, {
+        status: 200,
+        headers: {
+          "content-type": "video/mp4",
+          "content-length": String(expectedPayload.byteLength),
+        },
+      });
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  globalThis.document = {
+    body: {
+      appendChild() {},
+    },
+    createElement(tag) {
+      const el = {
+        tagName: tag.toUpperCase(),
+        href: "",
+        download: "",
+        referrerPolicy: "",
+        style: {},
+        click() {
+          clickedDownloads.push({ href: el.href, download: el.download });
+        },
+        remove() {},
+        addEventListener() {},
+        removeEventListener() {},
+      };
+      return el;
+    },
+  };
+
+  URL.createObjectURL = (blob) => {
+    createdBlobs.push(blob);
+    return `blob:https://snap.example.test/blob-${createdBlobs.length}`;
+  };
+  URL.revokeObjectURL = () => {};
+
+  const waitForStatus = async (id, wantStatuses, timeoutMs = 3000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const task = videoStore.downloads.find((d) => d.id === id);
+      if (task && wantStatuses.includes(task.status) && !task.abortController) {
+        return task;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    throw new Error(
+      `Timed out waiting for task ${id} status in ${JSON.stringify(wantStatuses)}, got ${JSON.stringify(videoStore.downloads.find((d) => d.id === id))}`,
+    );
+  };
+
+  try {
+    const dl = useMediaDownload({
+      videoStore,
+      showToast() {},
+      selection,
+      locale: ref("en"),
+      resolveItem: async (_item, _signal, opts) => {
+        resolveCalls.push(opts?.refreshUrl || "");
+        return makeItem(freshUrl);
+      },
+    });
+
+    // Step 1: Initial download against expired signed URL fails with HTTP 403 and advertises refreshAvailable
+    await dl.downloadMainVideo();
+    assert.equal(videoStore.downloads.length, 1);
+    const taskId = videoStore.downloads[0].id;
+    const failedTask = await waitForStatus(taskId, ["failed"]);
+    assert.equal(failedTask.refreshAvailable, true, "task must advertise refreshAvailable=true for DownloadCard Refresh action");
+    assert.match(String(failedTask.error || ""), /403/);
+    assert.equal(resolveCalls.length, 0, "initial download must not call resolveItem before refresh");
+
+    // Step 2: Ordinary Web retry stays ordinary (never silently re-parses without explicit refresh or MEDIA_URL_EXPIRED code)
+    await dl.handleRetryDownload(taskId);
+    await waitForStatus(taskId, ["failed"]);
+    assert.equal(resolveCalls.length, 0, "ordinary Web retry must not call resolveItem");
+
+    // Step 3: Explicit Refresh link & retry (auto-expanded in DownloadCard on failure) re-parses once
+    // and completes real byte transfer from the fresh 200 URL
+    await dl.handleRefreshDownload(taskId);
+    const recoveredTask = await waitForStatus(taskId, ["completed"]);
+    assert.equal(resolveCalls.length, 1, "handleRefreshDownload must re-parse exactly once");
+    assert.equal(resolveCalls[0], "/api/parse?url=https%3A%2F%2Fexample.test%2Fv%2F7770001");
+    assert.equal(recoveredTask.status, "completed");
+    assert.equal(recoveredTask.percent, 100);
+    assert.equal(recoveredTask.loaded, expectedPayload.byteLength);
+    assert.equal(recoveredTask.url, freshUrl);
+    assert.equal(createdBlobs.length, 1, "must materialize downloaded Blob");
+    const deliveredBytes = new Uint8Array(await createdBlobs[0].arrayBuffer());
+    assert.deepEqual(deliveredBytes, expectedPayload, "delivered Blob bytes must exactly match fresh 200 payload");
+    assert.equal(clickedDownloads.length, 1, "must trigger browser Blob download handoff");
+
+    // Step 4: When a task carries extErrorCode=MEDIA_URL_EXPIRED (e.g. MV3-bridged expiry failure),
+    // single-task handleRetryDownload(id) WITHOUT refresh arg auto-refreshes and completes real byte transfer
+    await dl.handleClearCompleted(taskId);
+    await dl.downloadMainVideo();
+    const taskId2 = videoStore.downloads[0].id;
+    await waitForStatus(taskId2, ["failed"]);
+    videoStore.updateDownload(taskId2, { extErrorCode: "MEDIA_URL_EXPIRED" });
+    await dl.handleRetryDownload(taskId2);
+    const autoRecovered = await waitForStatus(taskId2, ["completed"]);
+    assert.equal(resolveCalls.length, 2, "MEDIA_URL_EXPIRED single-task retry must auto-refresh via resolveItem");
+    assert.equal(autoRecovered.status, "completed");
+    assert.equal(autoRecovered.loaded, expectedPayload.byteLength);
+    assert.equal(createdBlobs.length, 2, "auto-refreshed task must materialize real fresh Blob payload");
+    assert.ok(
+      fetchCalls.some((c) => c.method === "GET" && c.url === expiredUrl) &&
+        fetchCalls.some((c) => c.method === "GET" && c.url === freshUrl),
+      "must first fail on expiredUrl and then succeed on freshUrl",
+    );
+  } finally {
+    revokeAllRetainedBlobs();
+    globalThis.fetch = origFetch;
+    globalThis.document = origDocument;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test("J-R6.2 [Mobile]: HeroSection renders actionable Retry and safe Open-original recovery controls on mobile viewport", async () => {
+  const HeroSection = await loadSfc(
+    new URL("../src/components/HeroSection.vue", import.meta.url),
+    {
+      modules: {
+        "../services/apiConfig": { apiConfig: { baseUrl: "", catalogUrl: "/api/platforms" } },
+        "./AppIcon.vue": { default: { render: (_, { attrs }) => h("i", attrs) } },
+      },
+    },
+  );
+  const { loadParseErrorHelpers } = await import("../src/utils/parseErrorLoader.ts");
+  await loadParseErrorHelpers();
+
+  const { renderer, mkNode, textOf, findAll } = createTestHost();
+  const root = mkNode("root");
+  const parseClicks = [];
+  const propsRef = ref({
+    inputUrl: "https://www.tiktok.com/@demo/video/7400000000000000001",
+    isReady: true,
+    isMobile: true,
+    isLoading: false,
+    isError: true,
+    parseError: "上游解析超时，请稍后重试",
+    parseErrorCode: "UPSTREAM_TIMEOUT",
+    parseErrorStatus: 504,
+    parseErrorRetryable: true,
+    locale: "en",
+    currentPlatform: "all",
+  });
+
+  const app = renderer.createApp({
+    render: () =>
+      h(HeroSection, {
+        ...propsRef.value,
+        onParse: () => parseClicks.push("parse"),
+      }),
+  });
+  app.mount(root);
+  await nextTick();
+  await nextTick();
+
+  try {
+    const retryBtn = findAll(
+      root,
+      (n) => n.props?.["data-testid"] === "parse-error-retry-btn",
+    )[0];
+    assert.ok(retryBtn, "mobile retryable error must expose inline Retry action");
+    assert.equal(/[\u4e00-\u9fff]/.test(textOf(root)), false, "mobile EN error surface must not leak CJK");
+    retryBtn.props.onClick();
+    assert.deepEqual(parseClicks, ["parse"]);
+
+    // Non-retryable restriction on mobile switches to honest Open-original action without Retry
+    propsRef.value = {
+      ...propsRef.value,
+      parseError: "该 YouTube 视频受年龄限制，需登录账号验证；DokiTool 坚持零 Cookie 边界，暂不支持解析受限视频",
+      parseErrorCode: "LOGIN_REQUIRED",
+      parseErrorStatus: 403,
+      parseErrorRetryable: false,
+    };
+    await nextTick();
+    await nextTick();
+    assert.equal(
+      findAll(root, (n) => n.props?.["data-testid"] === "parse-error-retry-btn").length,
+      0,
+      "mobile non-retryable LOGIN_REQUIRED must hide inline Retry button",
+    );
+    const openLink = findAll(
+      root,
+      (n) => n.props?.["data-testid"] === "parse-error-open-original-link",
+    )[0];
+    assert.ok(openLink, "mobile non-retryable restriction must expose safe Open original link");
+    assert.equal(openLink.props.rel, "noopener noreferrer");
+    assert.equal(/[\u4e00-\u9fff]/.test(textOf(root)), false, "mobile EN non-retryable guidance must not leak CJK");
+  } finally {
+    app.unmount();
+  }
+});
+
+test("J-R6.2 [MV3 SidePanel]: SidePanelDownloads localizes expired/failed tasks cleanly, emits retry/batch-retry, and blocks retry on unwhitelisted hosts", async () => {
+  const SidePanelDownloads = await loadSfc(
+    new URL("../src/extension/components/SidePanelDownloads.vue", import.meta.url),
+    {
+      modules: {
+        "../sidePanelHost": {
+          copyTextToClipboard: async () => true,
+          openSafeHttpTab: () => {},
+        },
+      },
+    },
+  );
+  const { renderer, mkNode, textOf, findAll } = createTestHost();
+  const root = mkNode("root");
+  const retrySingle = [];
+  const retryBatch = [];
+
+  const tasks = [
+    {
+      taskId: "t-expired",
+      platform: "youtube",
+      title: "Expired Clip",
+      filename: "expired.mp4",
+      status: "failed",
+      statusText: "下载失败",
+      error: "媒体直链已过期，请刷新重试",
+      lastErrorCode: "MEDIA_URL_EXPIRED",
+      loaded: 0,
+      total: 1024,
+      percent: 0,
+      speed: 0,
+      createdAt: 300,
+    },
+    {
+      taskId: "t-netfail",
+      platform: "douyin",
+      title: "Network Reset Clip",
+      filename: "net.mp4",
+      status: "failed",
+      statusText: "下载失败",
+      error: "上游解析超时，请稍后重试",
+      lastErrorCode: "NETWORK_ERROR",
+      loaded: 512,
+      total: 2048,
+      percent: 25,
+      speed: 0,
+      createdAt: 200,
+    },
+    {
+      taskId: "t-blocked-host",
+      platform: "instagram",
+      title: "Unwhitelisted CDN Clip",
+      filename: "blocked.mp4",
+      status: "failed",
+      statusText: "下载失败",
+      error: "已拦截直连",
+      unwhitelistedHost: "untrusted-cdn.invalid",
+      fallbackUrl: "https://untrusted-cdn.invalid/v.mp4",
+      loaded: 0,
+      total: 0,
+      percent: 0,
+      speed: 0,
+      createdAt: 100,
+    },
+  ];
+
+  const app = renderer.createApp({
+    render: () =>
+      h(SidePanelDownloads, {
+        tasks,
+        expanded: true,
+        locale: "en",
+        onRetryTask: (id) => retrySingle.push(id),
+        onRetryAllFailed: (ids) => retryBatch.push(ids),
+      }),
+  });
+  app.mount(root);
+  await nextTick();
+  await nextTick();
+
+  try {
+    const renderedText = textOf(root);
+    assert.equal(
+      /[\u4e00-\u9fff]/.test(renderedText),
+      false,
+      `MV3 SidePanelDownloads EN mode leaked CJK: ${renderedText}`,
+    );
+    assert.match(renderedText, /Refresh & Retry/);
+    assert.match(renderedText, /untrusted-cdn\.invalid not allowlisted/);
+
+    // Batch retry button only includes the 2 retryable tasks (excluding unwhitelistedHost)
+    const batchBtn = findAll(
+      root,
+      (n) => n.props?.["data-testid"] === "retry-all-failed-btn",
+    )[0];
+    assert.ok(batchBtn, "expected batch retry-all-failed button for 2 retryable tasks");
+    batchBtn.props.onClick();
+    assert.deepEqual(retryBatch, [["t-expired", "t-netfail"]]);
+
+    // Single-task retry buttons appear ONLY for retryable tasks (2 buttons, never for unwhitelistedHost)
+    const singleRetryBtns = findAll(
+      root,
+      (n) =>
+        n.type === "button" &&
+        /^(?:Refresh & Retry|Retry)$/.test(textOf(n).trim()),
+    );
+    assert.equal(singleRetryBtns.length, 2, "unwhitelistedHost task must NOT render a Retry button");
+    singleRetryBtns[0].props.onClick();
+    assert.deepEqual(retrySingle, ["t-expired"]);
+  } finally {
+    app.unmount();
   }
 });

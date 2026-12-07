@@ -2988,3 +2988,96 @@ func TestConfigureShanghaiPullMultiNodeEnvConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestRunRuntimePinsAndVerifyEnv(t *testing.T) {
+	// 1. Default dump returns compiled yt-dlp / Deno / EJS pins without verify_env.
+	var out bytes.Buffer
+	if err := runRuntimePins(nil, func(string) string { return "" }, &out); err != nil {
+		t.Fatalf("runRuntimePins() failed: %v", err)
+	}
+	var report runtimePinsReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("decode runtime-pins output: %v (raw=%q)", err, out.String())
+	}
+	if report.YTDLP.PinnedVersion != ytengine.PinnedVersion {
+		t.Fatalf("ytdlp.pinned_version = %q, want %q", report.YTDLP.PinnedVersion, ytengine.PinnedVersion)
+	}
+	if len(report.YTDLP.OfficialSHA256Sums) != len(ytengine.OfficialSHA256Sums) {
+		t.Fatalf("ytdlp hashes len = %d, want %d", len(report.YTDLP.OfficialSHA256Sums), len(ytengine.OfficialSHA256Sums))
+	}
+	if report.Deno.PinnedVersion != youtube.PinnedDenoVersion {
+		t.Fatalf("deno.pinned_version = %q, want %q", report.Deno.PinnedVersion, youtube.PinnedDenoVersion)
+	}
+	if report.EJS.PinnedVersion != youtube.PinnedEJSVersion ||
+		report.EJS.LibSHA256 != youtube.OfficialEJSLibSHA256 ||
+		report.EJS.CoreSHA256 != youtube.OfficialEJSCoreSHA256 {
+		t.Fatalf("ejs pins mismatch: %+v", report.EJS)
+	}
+	if report.VerifyEnv != nil {
+		t.Fatalf("expected verify_env to be omitted without -verify-env, got %+v", report.VerifyEnv)
+	}
+
+	// 2. -verify-env with all switches off and no asset paths reports disabled + ok=true.
+	out.Reset()
+	if err := runRuntimePins([]string{"-verify-env"}, func(string) string { return "" }, &out); err != nil {
+		t.Fatalf("runRuntimePins(-verify-env) disabled env failed: %v", err)
+	}
+	report = runtimePinsReport{}
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("decode disabled verify_env output: %v", err)
+	}
+	if report.VerifyEnv == nil || !report.VerifyEnv.OK ||
+		report.VerifyEnv.YTDLP.Status != "disabled" ||
+		report.VerifyEnv.YouTubeHelper.Status != "disabled" {
+		t.Fatalf("unexpected disabled verify_env report: %+v", report.VerifyEnv)
+	}
+
+	// 3. -verify-env with mismatched yt-dlp binary and mismatched EJS/Deno fails closed
+	// while still emitting machine-readable JSON diagnostics.
+	tmp := t.TempDir()
+	fakeYTDLP := filepath.Join(tmp, "yt-dlp")
+	if err := os.WriteFile(fakeYTDLP, []byte("#!/bin/sh\necho 2026.11.23\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeDeno := filepath.Join(tmp, "deno")
+	if err := os.WriteFile(fakeDeno, []byte("#!/bin/sh\necho deno 2.9.8\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ejsDir := filepath.Join(tmp, "ejs")
+	if err := os.MkdirAll(ejsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ejsDir, "yt.solver.lib.min.js"), []byte("// old ejs 0.8.0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ejsDir, "yt.solver.core.min.js"), []byte("// old ejs 0.8.0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{
+		"DOKITOOL_YTDLP_X_ENABLED": "true",
+		"DOKITOOL_YTDLP_BINARY":    fakeYTDLP,
+		"DOKITOOL_YOUTUBE_HELPER":  "true",
+		"DOKITOOL_DENO_BINARY":     fakeDeno,
+		"DOKITOOL_EJS_DIR":         ejsDir,
+	}
+	out.Reset()
+	err := runRuntimePins([]string{"--verify-env"}, func(k string) string { return env[k] }, &out)
+	if err == nil || !strings.Contains(err.Error(), "runtime pin verification failed") {
+		t.Fatalf("expected runtime pin verification failure, got err=%v out=%s", err, out.String())
+	}
+	report = runtimePinsReport{}
+	if decErr := json.Unmarshal(out.Bytes(), &report); decErr != nil {
+		t.Fatalf("expected valid JSON on failed verify-env: %v (raw=%q)", decErr, out.String())
+	}
+	if report.VerifyEnv == nil || report.VerifyEnv.OK ||
+		!report.VerifyEnv.YTDLP.Checked || report.VerifyEnv.YTDLP.OK || report.VerifyEnv.YTDLP.Status != "failed" ||
+		!report.VerifyEnv.YouTubeHelper.Checked || report.VerifyEnv.YouTubeHelper.OK || report.VerifyEnv.YouTubeHelper.Status != "failed" {
+		t.Fatalf("expected both ytdlp and youtube_helper to fail verification, got %+v", report.VerifyEnv)
+	}
+
+	// 4. Rejects unexpected positional arguments.
+	out.Reset()
+	if err := runRuntimePins([]string{"extra"}, func(string) string { return "" }, &out); err == nil {
+		t.Fatal("expected error on unexpected positional argument")
+	}
+}
