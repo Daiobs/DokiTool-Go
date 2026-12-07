@@ -40,6 +40,11 @@ export const EXCLUDED_NON_UPSTREAM_CODES: ReadonlySet<string> = new Set([
 
 export const EXCLUDED_CONTENT_BOUNDARY_CODES: ReadonlySet<string> = new Set([
   "CONTENT_UNAVAILABLE",
+  "NO_MEDIA",
+]);
+
+export const EXCLUDED_SERVICE_UNCONFIGURED_CODES: ReadonlySet<string> = new Set([
+  "SERVICE_NOT_CONFIGURED",
 ]);
 
 export type SyntheticBreakdownStatus = "none" | "complete" | "incomplete_legacy";
@@ -50,6 +55,12 @@ export interface EffectiveExclusionBreakdown {
   /** Compatibility aggregate: admissionRateLimited + client4xx */
   nonUpstream: number;
   contentUnavailable: number;
+  noMedia: number;
+  contentBoundaryBlocked: number;
+  serviceUnconfigured: number;
+  platformDisabled: number;
+  securityRejected: number;
+  negativeCacheBlocked: number;
   egressRestricted: number;
   /**
    * Unauthenticated UA heuristic probe volume observed in this window.
@@ -87,6 +98,16 @@ export interface EffectiveSuccessRateOptions {
   egressRestricted?: number;
   /** Point-in-time recorded proxied TikTok UPSTREAM_BLOCKED count (real failure). */
   egressProxiedBlocked?: number;
+  /** Point-in-time recorded explicit single-item content/permission UPSTREAM_BLOCKED count. */
+  contentBoundaryBlocked?: number;
+  /** Point-in-time recorded anti-SSRF / outbound policy UPSTREAM_BLOCKED count. */
+  securityRejectedBlocked?: number;
+  /** Point-in-time recorded 5s negative-cache replay UPSTREAM_BLOCKED count (de-amplification). */
+  negativeCacheBlocked?: number;
+  /** Point-in-time recorded operator-disabled UPSTREAM_UNAVAILABLE count. */
+  platformDisabled?: number;
+  /** Point-in-time recorded single-item permission UPSTREAM_UNAVAILABLE count (e.g. Bilibili -101/-403). */
+  contentBoundaryUnavailable?: number;
   /** Unauthenticated UA heuristic probe counts (stratification/reference only). */
   syntheticTotal?: number;
   syntheticOk?: number;
@@ -195,8 +216,11 @@ export function computeEffectiveSuccessRate(
 
   let client4xx = 0;
   let contentUnavailable = 0;
+  let noMedia = 0;
+  let serviceUnconfigured = 0;
   let totalRateLimited = 0;
   let totalUpstreamBlocked = 0;
+  let totalUpstreamUnavailable = 0;
 
   for (const [rawCode, rawCount] of toEntries(byCode)) {
     const count = safeNonNeg(rawCount);
@@ -205,12 +229,18 @@ export function computeEffectiveSuccessRate(
     if (code === "OK") continue;
     if (EXCLUDED_NON_UPSTREAM_CODES.has(code)) {
       client4xx += count;
-    } else if (EXCLUDED_CONTENT_BOUNDARY_CODES.has(code)) {
+    } else if (code === "CONTENT_UNAVAILABLE") {
       contentUnavailable += count;
+    } else if (code === "NO_MEDIA") {
+      noMedia += count;
+    } else if (EXCLUDED_SERVICE_UNCONFIGURED_CODES.has(code)) {
+      serviceUnconfigured += count;
     } else if (code === "RATE_LIMITED") {
       totalRateLimited += count;
     } else if (code === "UPSTREAM_BLOCKED") {
       totalUpstreamBlocked += count;
+    } else if (code === "UPSTREAM_UNAVAILABLE") {
+      totalUpstreamUnavailable += count;
     }
   }
 
@@ -230,30 +260,34 @@ export function computeEffectiveSuccessRate(
     unattributedRateLimited = Math.max(0, remaining429 - upstreamRateLimited);
   }
 
-  // 2. Egress restriction attribution (J-R4):
-  //    Daily historical records use point-in-time recorded `egressRestricted` /
-  //    `egressProxiedBlocked` counters and NEVER rewrite past days from current
-  //    `tiktokProxyConfigured`. Vimeo is unconditionally datacenter-blocked.
+  // 2. UPSTREAM_BLOCKED mutually exclusive subset attribution (J-R4 + Decision 1A):
+  //    Daily historical records use point-in-time recorded counters and NEVER rewrite
+  //    past days from current `tiktokProxyConfigured`. Vimeo's unattributed remainder
+  //    is unconditionally datacenter egress-restricted.
   let egressRestricted = 0;
+  let contentBoundaryBlocked = 0;
+  let securityRejected = 0;
+  let negativeCacheBlocked = 0;
   let unattributedTikTokBlocked = 0;
   if (totalUpstreamBlocked > 0) {
-    const recordedEgress = Math.min(
-      totalUpstreamBlocked,
-      safeNonNeg(options?.egressRestricted),
-    );
-    const recordedProxied = Math.min(
-      Math.max(0, totalUpstreamBlocked - recordedEgress),
-      safeNonNeg(options?.egressProxiedBlocked),
-    );
-    const remainingBlocked = Math.max(
-      0,
-      totalUpstreamBlocked - recordedEgress - recordedProxied,
-    );
+    let remBlocked = totalUpstreamBlocked;
+    const takeBlocked = (raw: unknown): number => {
+      const n = Math.min(remBlocked, safeNonNeg(raw));
+      remBlocked -= n;
+      return n;
+    };
+    const recordedEgress = takeBlocked(options?.egressRestricted);
+    const recordedProxied = takeBlocked(options?.egressProxiedBlocked);
+    void recordedProxied;
+    contentBoundaryBlocked = takeBlocked(options?.contentBoundaryBlocked);
+    securityRejected = takeBlocked(options?.securityRejectedBlocked);
+    negativeCacheBlocked = takeBlocked(options?.negativeCacheBlocked);
+    const remainingBlocked = remBlocked;
 
     if (isVimeoPlatformKey(normalizedPlatform)) {
-      // Vimeo has never had a dedicated egress proxy, so all Vimeo UPSTREAM_BLOCKED
-      // (both point-in-time recorded and legacy snapshots) is invariant egress boundary.
-      egressRestricted = totalUpstreamBlocked;
+      // Vimeo has never had a dedicated egress proxy, so any remaining unattributed
+      // Vimeo UPSTREAM_BLOCKED (both new and legacy snapshots) is invariant egress boundary.
+      egressRestricted = recordedEgress + remainingBlocked;
     } else if (normalizedPlatform === "tiktok") {
       if (options?.allowCurrentProxyInference && remainingBlocked > 0) {
         // Single-process `since_start` window where proxy_configured is fixed since boot.
@@ -271,19 +305,53 @@ export function computeEffectiveSuccessRate(
     }
   }
 
+  // 2.5 UPSTREAM_UNAVAILABLE mutually exclusive subset attribution:
+  //     Operator-disabled platforms and legacy-wire single-item permission limits
+  //     (e.g. Bilibili -101/-403) are excluded from real upstream outage SLA.
+  let platformDisabled = 0;
+  let contentBoundaryUnavailable = 0;
+  if (totalUpstreamUnavailable > 0) {
+    platformDisabled = Math.min(
+      totalUpstreamUnavailable,
+      safeNonNeg(options?.platformDisabled),
+    );
+    contentBoundaryUnavailable = Math.min(
+      Math.max(0, totalUpstreamUnavailable - platformDisabled),
+      safeNonNeg(options?.contentBoundaryUnavailable),
+    );
+  }
+  const totalContentBoundaryBlocked =
+    contentBoundaryBlocked + contentBoundaryUnavailable;
+
   // 3. Authoritative SLA exclusions (strictly capped against safeFailed; NEVER excludes unauthenticated UA probes).
   let remainingFailed = safeFailed;
-  const cappedAdmission429 = Math.min(admissionRateLimited, remainingFailed);
-  remainingFailed -= cappedAdmission429;
-  const cappedClient4xx = Math.min(client4xx, remainingFailed);
-  remainingFailed -= cappedClient4xx;
-  const cappedContentUnavailable = Math.min(contentUnavailable, remainingFailed);
-  remainingFailed -= cappedContentUnavailable;
-  const cappedEgressRestricted = Math.min(egressRestricted, remainingFailed);
+  const capFail = (n: number): number => {
+    const out = Math.min(n, remainingFailed);
+    remainingFailed -= out;
+    return out;
+  };
+  const cappedAdmission429 = capFail(admissionRateLimited);
+  const cappedClient4xx = capFail(client4xx);
+  const cappedContentUnavailable = capFail(contentUnavailable);
+  const cappedNoMedia = capFail(noMedia);
+  const cappedContentBoundaryBlocked = capFail(totalContentBoundaryBlocked);
+  const cappedServiceUnconfigured = capFail(serviceUnconfigured);
+  const cappedPlatformDisabled = capFail(platformDisabled);
+  const cappedSecurityRejected = capFail(securityRejected);
+  const cappedNegativeCacheBlocked = capFail(negativeCacheBlocked);
+  const cappedEgressRestricted = capFail(egressRestricted);
 
   const nonUpstream = cappedAdmission429 + cappedClient4xx;
   const excludedCount =
-    nonUpstream + cappedContentUnavailable + cappedEgressRestricted;
+    nonUpstream +
+    cappedContentUnavailable +
+    cappedNoMedia +
+    cappedContentBoundaryBlocked +
+    cappedServiceUnconfigured +
+    cappedPlatformDisabled +
+    cappedSecurityRejected +
+    cappedNegativeCacheBlocked +
+    cappedEgressRestricted;
   const effectiveTotal = Math.max(0, safeTotal - excludedCount);
   const effectiveOk = Math.min(safeOk, effectiveTotal);
   const effectiveSuccessRate = safeRatePct(effectiveOk, effectiveTotal);
@@ -356,6 +424,12 @@ export function computeEffectiveSuccessRate(
       client4xx: cappedClient4xx,
       nonUpstream,
       contentUnavailable: cappedContentUnavailable,
+      noMedia: cappedNoMedia,
+      contentBoundaryBlocked: cappedContentBoundaryBlocked,
+      serviceUnconfigured: cappedServiceUnconfigured,
+      platformDisabled: cappedPlatformDisabled,
+      securityRejected: cappedSecurityRejected,
+      negativeCacheBlocked: cappedNegativeCacheBlocked,
       egressRestricted: cappedEgressRestricted,
       syntheticProbe: synTotal,
       upstreamRateLimited,
@@ -466,6 +540,12 @@ export function computeDailyBucketSla(
         client4xx: 0,
         nonUpstream: 0,
         contentUnavailable: 0,
+        noMedia: 0,
+        contentBoundaryBlocked: 0,
+        serviceUnconfigured: 0,
+        platformDisabled: 0,
+        securityRejected: 0,
+        negativeCacheBlocked: 0,
         egressRestricted: 0,
         syntheticProbe: syntheticProbeTotal,
         upstreamRateLimited: 0,
@@ -478,6 +558,12 @@ export function computeDailyBucketSla(
   let admissionRateLimited = 0;
   let client4xx = 0;
   let contentUnavailable = 0;
+  let noMedia = 0;
+  let contentBoundaryBlocked = 0;
+  let serviceUnconfigured = 0;
+  let platformDisabled = 0;
+  let securityRejected = 0;
+  let negativeCacheBlocked = 0;
   let egressRestricted = 0;
   let upstreamRateLimited = 0;
   let unattributedRateLimited = 0;
@@ -496,6 +582,11 @@ export function computeDailyBucketSla(
         upstreamRateLimited: pStats.upstream_rate_limited,
         egressRestricted: pStats.egress_restricted,
         egressProxiedBlocked: pStats.egress_proxied_blocked,
+        contentBoundaryBlocked: pStats.content_boundary_blocked,
+        securityRejectedBlocked: pStats.security_rejected_blocked,
+        negativeCacheBlocked: pStats.negative_cache_blocked,
+        platformDisabled: pStats.platform_disabled,
+        contentBoundaryUnavailable: pStats.content_boundary_unavailable,
         syntheticTotal: pStats.synthetic_total,
         syntheticOk: pStats.synthetic_ok,
         syntheticFailed: pStats.synthetic_failed,
@@ -505,6 +596,12 @@ export function computeDailyBucketSla(
     admissionRateLimited += eff.exclusionBreakdown.admissionRateLimited;
     client4xx += eff.exclusionBreakdown.client4xx;
     contentUnavailable += eff.exclusionBreakdown.contentUnavailable;
+    noMedia += eff.exclusionBreakdown.noMedia;
+    contentBoundaryBlocked += eff.exclusionBreakdown.contentBoundaryBlocked;
+    serviceUnconfigured += eff.exclusionBreakdown.serviceUnconfigured;
+    platformDisabled += eff.exclusionBreakdown.platformDisabled;
+    securityRejected += eff.exclusionBreakdown.securityRejected;
+    negativeCacheBlocked += eff.exclusionBreakdown.negativeCacheBlocked;
     egressRestricted += eff.exclusionBreakdown.egressRestricted;
     upstreamRateLimited += eff.exclusionBreakdown.upstreamRateLimited;
     unattributedRateLimited += eff.exclusionBreakdown.unattributedRateLimited;
@@ -512,17 +609,33 @@ export function computeDailyBucketSla(
   }
 
   let remainingFailed = failed;
-  const cappedAdmission429 = Math.min(admissionRateLimited, remainingFailed);
-  remainingFailed -= cappedAdmission429;
-  const cappedClient4xx = Math.min(client4xx, remainingFailed);
-  remainingFailed -= cappedClient4xx;
-  const cappedContentUnavailable = Math.min(contentUnavailable, remainingFailed);
-  remainingFailed -= cappedContentUnavailable;
-  const cappedEgressRestricted = Math.min(egressRestricted, remainingFailed);
+  const capFail = (n: number): number => {
+    const out = Math.min(n, remainingFailed);
+    remainingFailed -= out;
+    return out;
+  };
+  const cappedAdmission429 = capFail(admissionRateLimited);
+  const cappedClient4xx = capFail(client4xx);
+  const cappedContentUnavailable = capFail(contentUnavailable);
+  const cappedNoMedia = capFail(noMedia);
+  const cappedContentBoundaryBlocked = capFail(contentBoundaryBlocked);
+  const cappedServiceUnconfigured = capFail(serviceUnconfigured);
+  const cappedPlatformDisabled = capFail(platformDisabled);
+  const cappedSecurityRejected = capFail(securityRejected);
+  const cappedNegativeCacheBlocked = capFail(negativeCacheBlocked);
+  const cappedEgressRestricted = capFail(egressRestricted);
 
   const nonUpstream = cappedAdmission429 + cappedClient4xx;
   const excludedCount =
-    nonUpstream + cappedContentUnavailable + cappedEgressRestricted;
+    nonUpstream +
+    cappedContentUnavailable +
+    cappedNoMedia +
+    cappedContentBoundaryBlocked +
+    cappedServiceUnconfigured +
+    cappedPlatformDisabled +
+    cappedSecurityRejected +
+    cappedNegativeCacheBlocked +
+    cappedEgressRestricted;
   const effectiveTotal = Math.max(0, total - excludedCount);
   const effectiveOk = Math.min(ok, effectiveTotal);
   const effectiveSuccessRate = safeRatePct(effectiveOk, effectiveTotal);
@@ -550,6 +663,12 @@ export function computeDailyBucketSla(
       client4xx: cappedClient4xx,
       nonUpstream,
       contentUnavailable: cappedContentUnavailable,
+      noMedia: cappedNoMedia,
+      contentBoundaryBlocked: cappedContentBoundaryBlocked,
+      serviceUnconfigured: cappedServiceUnconfigured,
+      platformDisabled: cappedPlatformDisabled,
+      securityRejected: cappedSecurityRejected,
+      negativeCacheBlocked: cappedNegativeCacheBlocked,
       egressRestricted: cappedEgressRestricted,
       syntheticProbe: syntheticProbeTotal,
       upstreamRateLimited,

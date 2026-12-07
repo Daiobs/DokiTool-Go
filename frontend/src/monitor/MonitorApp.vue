@@ -23,6 +23,7 @@ import {
   formatPercent,
   type PlatformChannelFilter,
   type PlatformHealthRange,
+  type PlatformTrafficView,
   type StatsSnapshot,
 } from "./statsTypes";
 import {
@@ -42,6 +43,7 @@ import {
   getPlatformSortIndicator,
   HEALTH_RANGE_OPTIONS,
   PLATFORM_CHANNEL_OPTIONS,
+  PLATFORM_TRAFFIC_VIEW_OPTIONS,
   rateToneClass,
   roleBadgeClass,
   type PlatformSortKey,
@@ -105,6 +107,7 @@ const hoveredHourlyIndex = ref<number | null>(null);
 // Platform Health table state
 const healthRange = ref<PlatformHealthRange>("today");
 const healthChannelFilter = ref<PlatformChannelFilter>("all");
+const healthTrafficView = ref<PlatformTrafficView>("all");
 const sortKey = ref<PlatformSortKey>("total");
 const sortDir = ref<"asc" | "desc">("desc");
 
@@ -145,6 +148,7 @@ const platformHealthRows = computed(() =>
     sortKey.value,
     sortDir.value,
     healthRange.value === "since_start" ? healthChannelFilter.value : "all",
+    healthRange.value === "since_start" ? "all" : healthTrafficView.value,
   ),
 );
 const trafficStratification = computed(() =>
@@ -980,7 +984,7 @@ onUnmounted(() => {
                 <span>合流 {{ stats.cache.total.singleflight_shared }}</span>
               </div>
               <div class="mon-kpi__meta" data-testid="kpi-cache-stale-hits">
-                <span>过期兜底命中 {{ kpiVm.cacheStaleHits }}</span>
+                <span>过期兜底命中 {{ kpiVm.cacheStaleHits }} · 负缓存拦截 {{ kpiVm.cacheNegativeHits }}</span>
                 <span>不可缓存 {{ stats.cache.total.uncacheable }}</span>
               </div>
             </div>
@@ -1149,15 +1153,15 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <!-- Panel B: 6-Way Failure Attribution & Admission 429 Breakdown -->
+            <!-- Panel B: 10-Way Failure Attribution & Admission 429 Breakdown -->
             <div class="mon-yth-panel" data-testid="failure-attribution-panel">
               <div class="mon-yth-panel__head">
-                <h3 class="mon-yth-panel__title">失败归因（6 类互斥） &amp; 准入 429 原因</h3>
+                <h3 class="mon-yth-panel__title">失败归因（10 类互斥） &amp; 准入 429 原因</h3>
                 <span class="sp-badge sp-badge--muted mon-mono">
                   归因失败 {{ trafficStratification.totalAttributedFailures }} · 准入 429 {{ trafficStratification.totalAdmissionRejections }}
                 </span>
               </div>
-              <div class="mon-yth-metrics-grid mon-yth-metrics-grid--3">
+              <div class="mon-yth-metrics-grid mon-yth-metrics-grid--10-bento">
                 <div
                   v-for="item in trafficStratification.failureAttribution"
                   :key="item.key"
@@ -1822,11 +1826,32 @@ onUnmounted(() => {
             <div class="mon-card__title-group">
               <h2 class="mon-card__title">平台解析健康度总览</h2>
               <span class="mon-card__subtitle">
-                覆盖 16 个核心平台及长尾扩展平台，优先展示有效成功率（SLA 口径：剔除本站准入限流/无效、作品不可用及已知出口受限拦截；巡检探针仅作分层观测，不改写权威 SLA），保留全量原始账本对照
+                覆盖 16 个核心平台及长尾扩展平台，优先展示有效成功率（SLA 口径：剔除准入限流/4xx、作品无媒体与权限边界、未启用/运维禁用、反 SSRF 拦截、负缓存防穿透复用及已知出口受限；巡检探针仅作分层观测，不改写权威 SLA），保留全量原始账本对照
               </span>
             </div>
 
             <div class="mon-health-controls">
+              <div
+                v-if="healthRange !== 'since_start'"
+                class="mon-seg"
+                role="tablist"
+                aria-label="流量视图切换"
+                data-testid="health-traffic-view"
+              >
+                <button
+                  v-for="tv in PLATFORM_TRAFFIC_VIEW_OPTIONS"
+                  :key="tv.key"
+                  type="button"
+                  role="tab"
+                  :aria-selected="healthTrafficView === tv.key"
+                  class="mon-seg__btn"
+                  :class="{ 'mon-seg__btn--active': healthTrafficView === tv.key }"
+                  :data-testid="`health-traffic-${tv.key}`"
+                  @click="healthTrafficView = tv.key"
+                >
+                  {{ tv.label }}
+                </button>
+              </div>
               <div
                 v-if="healthRange === 'since_start'"
                 class="mon-seg"
@@ -1864,6 +1889,14 @@ onUnmounted(() => {
                 </button>
               </div>
             </div>
+          </div>
+
+          <div
+            v-if="healthRange !== 'since_start' && healthTrafficView === 'organic'"
+            class="mon-organic-banner"
+            data-testid="health-organic-notice"
+          >
+            只读自然流量视图：基于未认证 User-Agent 启发式剔除巡检/冒烟探针，隐藏纯探针平台，仅供真实用户交互观测参考，不改写上方权威 SLA 与系统告警。
           </div>
 
           <div class="mon-table-wrap">
@@ -1954,12 +1987,28 @@ onUnmounted(() => {
                       <span>{{ sortIndicator("p95Ms") }}</span>
                     </button>
                   </th>
+                  <th class="is-right">
+                    <button
+                      type="button"
+                      class="mon-sort-btn"
+                      :class="{ 'mon-sort-btn--active': sortKey === 'coldP95Ms' }"
+                      data-testid="sort-cold-p95"
+                      @click="handleToggleSort('coldP95Ms')"
+                    >
+                      <span>冷解析 P95</span>
+                      <span>{{ sortIndicator("coldP95Ms") }}</span>
+                    </button>
+                  </th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-if="platformHealthRows.length === 0">
-                  <td colspan="8" class="mon-empty-cell">
-                    所选时间窗口内暂无平台解析记录
+                  <td colspan="9" class="mon-empty-cell">
+                    {{
+                      healthRange !== "since_start" && healthTrafficView === "organic"
+                        ? "所选时间窗口内暂无自然用户解析记录（仅存在探针流量或无流量）"
+                        : "所选时间窗口内暂无平台解析记录"
+                    }}
                   </td>
                 </tr>
                 <tr
@@ -1994,12 +2043,18 @@ onUnmounted(() => {
                       缓存 {{ row.cacheHits }}
                     </div>
                   </td>
-                  <td class="is-right mon-mono mon-text-ok">{{ row.ok }}</td>
+                  <td class="is-right mon-mono mon-text-ok">
+                    {{ row.organicIncomplete ? "—" : row.ok }}
+                  </td>
                   <td
                     class="is-right mon-mono"
-                    :class="row.failed > 0 ? 'mon-text-danger' : 'mon-text-muted'"
+                    :class="
+                      !row.organicIncomplete && row.failed > 0
+                        ? 'mon-text-danger'
+                        : 'mon-text-muted'
+                    "
                   >
-                    {{ row.failed }}
+                    {{ row.organicIncomplete ? "—" : row.failed }}
                   </td>
                   <td>
                     <div
@@ -2079,7 +2134,7 @@ onUnmounted(() => {
                         />
                       </svg>
                       <span class="mon-mono">
-                        {{ formatPercent(row.ok, row.total, 1) }}
+                        {{ row.organicIncomplete ? "历史快照缺拆分" : formatPercent(row.ok, row.total, 1) }}
                       </span>
                     </div>
                   </td>
@@ -2102,13 +2157,9 @@ onUnmounted(() => {
                   </td>
                   <td class="is-right mon-mono">
                     <div>{{ row.p95Ms !== null ? `${row.p95Ms} ms` : "—" }}</div>
-                    <div
-                      v-if="row.coldP95Ms !== null"
-                      class="mon-patrol-sub"
-                      data-testid="platform-cold-p95"
-                    >
-                      冷 {{ row.coldP95Ms }} ms
-                    </div>
+                  </td>
+                  <td class="is-right mon-mono" data-testid="platform-cold-p95">
+                    <div>{{ row.coldP95Ms !== null ? `${row.coldP95Ms} ms` : "—" }}</div>
                   </td>
                 </tr>
               </tbody>
@@ -2141,6 +2192,14 @@ onUnmounted(() => {
             <span class="sp-badge sp-badge--muted">
               {{ apiKeyRows.length }} 个已注册 Key
             </span>
+          </div>
+
+          <div
+            v-if="healthRange !== 'since_start' && healthTrafficView === 'organic'"
+            class="mon-organic-banner"
+            data-testid="health-organic-notice"
+          >
+            只读自然流量视图：基于未认证 User-Agent 启发式剔除巡检/冒烟探针，隐藏纯探针平台，仅供真实用户交互观测参考，不改写上方权威 SLA 与系统告警。
           </div>
 
           <div class="mon-table-wrap">

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Brilliant666/DokiTool-Go/backend/internal/unified"
 )
 
 const (
@@ -708,11 +710,12 @@ func classifyStderr(stderrText string, runErr error) *Error {
 	case strings.Contains(lower, "upstream blocked by outbound security policy") ||
 		strings.Contains(lower, "tunnel connection failed: 403"):
 		return &Error{
-			Code:      CodeUpstreamBlocked,
-			Message:   "目标地址或重定向跳点超出安全出站边界，已拒绝访问",
-			Retryable: false,
-			Extractor: extractor,
-			Cause:     runErr,
+			Code:          CodeUpstreamBlocked,
+			Message:       "目标地址或重定向跳点超出安全出站边界，已拒绝访问",
+			Retryable:     false,
+			Extractor:     extractor,
+			FailureReason: unified.FailureReasonSecurityRejected,
+			Cause:         runErr,
 		}
 	case strings.Contains(lower, "unsupported url") ||
 		strings.Contains(lower, "no suitable extractor"):
@@ -748,11 +751,12 @@ func classifyStderr(stderrText string, runErr error) *Error {
 		strings.Contains(lower, "playready") ||
 		strings.Contains(lower, "fairplay"):
 		return &Error{
-			Code:      CodeUpstreamBlocked,
-			Message:   "该内容受 DRM 数字版权保护，无法解析下载",
-			Retryable: false,
-			Extractor: extractor,
-			Cause:     runErr,
+			Code:          CodeUpstreamBlocked,
+			Message:       "该内容受 DRM 数字版权保护，无法解析下载",
+			Retryable:     false,
+			Extractor:     extractor,
+			FailureReason: unified.FailureReasonContentBoundary,
+			Cause:         runErr,
 		}
 	case strings.Contains(lower, "not available in your country") ||
 		strings.Contains(lower, "not made this video available in your country") ||
@@ -765,11 +769,12 @@ func classifyStderr(stderrText string, runErr error) *Error {
 		strings.Contains(lower, "not available in your region") ||
 		strings.Contains(lower, "not available from your location"):
 		return &Error{
-			Code:      CodeUpstreamBlocked,
-			Message:   "该内容存在地区访问限制，当前服务节点无法解析",
-			Retryable: false,
-			Extractor: extractor,
-			Cause:     runErr,
+			Code:          CodeUpstreamBlocked,
+			Message:       "该内容存在地区访问限制，当前服务节点无法解析",
+			Retryable:     false,
+			Extractor:     extractor,
+			FailureReason: unified.FailureReasonContentBoundary,
+			Cause:         runErr,
 		}
 	case strings.Contains(lower, "this live event will begin") ||
 		strings.Contains(lower, "premieres in") ||
@@ -803,11 +808,12 @@ func classifyStderr(stderrText string, runErr error) *Error {
 		strings.Contains(lower, "confirm you're not a bot") ||
 		strings.Contains(lower, "confirm you’re not a bot"):
 		return &Error{
-			Code:      CodeUpstreamBlocked,
-			Message:   "上游触发人机验证或风控拦截，暂无法无凭据解析",
-			Retryable: false,
-			Extractor: extractor,
-			Cause:     runErr,
+			Code:          CodeUpstreamBlocked,
+			Message:       "上游触发人机验证或风控拦截，暂无法无凭据解析",
+			Retryable:     false,
+			Extractor:     extractor,
+			FailureReason: unified.FailureReasonPlatformWAF,
+			Cause:         runErr,
 		}
 	case strings.Contains(lower, "protected tweet") ||
 		strings.Contains(lower, "nsfw tweet") ||
@@ -819,8 +825,16 @@ func classifyStderr(stderrText string, runErr error) *Error {
 		strings.Contains(lower, "provide account credentials") ||
 		strings.Contains(lower, "sign in") ||
 		(strings.Contains(lower, "[facebook") && strings.Contains(lower, "cannot parse data")) ||
-		strings.Contains(lower, "facebook said:") ||
-		strings.Contains(lower, "http error 401") ||
+		strings.Contains(lower, "facebook said:"):
+		return &Error{
+			Code:          CodeUpstreamBlocked,
+			Message:       "该内容受访问限制（如私密账号或年龄限制），无法无凭据解析",
+			Retryable:     false,
+			Extractor:     extractor,
+			FailureReason: unified.FailureReasonContentBoundary,
+			Cause:         runErr,
+		}
+	case strings.Contains(lower, "http error 401") ||
 		strings.Contains(lower, "http error 403"):
 		return &Error{
 			Code:      CodeUpstreamBlocked,

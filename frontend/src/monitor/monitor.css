@@ -2546,6 +2546,25 @@ body {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
+.mon-yth-metrics-grid--10-bento {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.mon-yth-metrics-grid--10-bento > :first-child {
+  grid-column: span 3;
+}
+
+.mon-organic-banner {
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border-radius: var(--sp-radius-sm);
+  border: 1px solid var(--sp-border);
+  background: var(--sp-subtle-bg);
+  color: var(--sp-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .mon-yth-metrics-grid--5-bento {
   grid-template-columns: repeat(6, minmax(0, 1fr));
 }
@@ -2780,11 +2799,13 @@ body {
 
   .mon-yth-metrics-grid,
   .mon-yth-metrics-grid--3,
+  .mon-yth-metrics-grid--10-bento,
   .mon-yth-metrics-grid--5-bento,
   .mon-yth-metrics-grid--7-bento {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
+  .mon-yth-metrics-grid--10-bento > :first-child,
   .mon-yth-metrics-grid--5-bento > *,
   .mon-yth-metrics-grid--7-bento > * {
     grid-column: auto;
@@ -2827,6 +2848,7 @@ body {
   .mon-yth-metrics-grid,
   .mon-yth-metrics-grid--2,
   .mon-yth-metrics-grid--3,
+  .mon-yth-metrics-grid--10-bento,
   .mon-yth-metrics-grid--5-bento,
   .mon-yth-metrics-grid--7-bento,
   .mon-yth-lru-stats,
@@ -2835,6 +2857,7 @@ body {
   }
 
   .mon-yth-status-grid--5 > *,
+  .mon-yth-metrics-grid--10-bento > *,
   .mon-yth-metrics-grid--5-bento > *,
   .mon-yth-metrics-grid--7-bento > * {
     grid-column: auto;

@@ -582,6 +582,7 @@ func (p *Parser) handleExtractError(ctx context.Context, err error) (unified.Obj
 	}
 	var engineErr *ytengine.Error
 	if errors.As(err, &engineErr) {
+		unified.MarkFailureReason(ctx, engineErr.FailureReason)
 		resp := unified.ContractError(string(engineErr.Code), engineErr.Message, engineErr.Retryable)
 		if engineErr.Retryable && engineErr.RetryAfter > 0 {
 			unified.Map(resp["error"])["retry_after_seconds"] = engineErr.RetryAfter

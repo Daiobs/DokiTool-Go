@@ -32,24 +32,29 @@ const (
 )
 
 type persistedDailyPlatform struct {
-	Total                uint64            `json:"total"`
-	OK                   uint64            `json:"ok"`
-	Failed               uint64            `json:"failed"`
-	CacheHits            uint64            `json:"cache_hits,omitempty"`
-	ByCode               map[string]uint64 `json:"by_code"`
-	AdmissionRateLimited uint64            `json:"admission_rate_limited,omitempty"`
-	UpstreamRateLimited  uint64            `json:"upstream_rate_limited,omitempty"`
-	EgressRestricted     uint64            `json:"egress_restricted,omitempty"`
-	EgressProxiedBlocked uint64            `json:"egress_proxied_blocked,omitempty"`
-	SyntheticTotal       uint64            `json:"synthetic_total,omitempty"`
-	SyntheticOK          uint64            `json:"synthetic_ok,omitempty"`
-	SyntheticFailed      uint64            `json:"synthetic_failed,omitempty"`
-	SyntheticByCode      map[string]uint64 `json:"synthetic_by_code,omitempty"`
-	LatencyBins          [11]uint64        `json:"latency_bins"`
-	MaxMS                uint64            `json:"max_ms"`
-	ColdOK               uint64            `json:"cold_ok,omitempty"`
-	ColdLatencyBins      [11]uint64        `json:"cold_latency_bins,omitempty"`
-	ColdMaxMS            uint64            `json:"cold_max_ms,omitempty"`
+	Total                      uint64            `json:"total"`
+	OK                         uint64            `json:"ok"`
+	Failed                     uint64            `json:"failed"`
+	CacheHits                  uint64            `json:"cache_hits,omitempty"`
+	ByCode                     map[string]uint64 `json:"by_code"`
+	AdmissionRateLimited       uint64            `json:"admission_rate_limited,omitempty"`
+	UpstreamRateLimited        uint64            `json:"upstream_rate_limited,omitempty"`
+	EgressRestricted           uint64            `json:"egress_restricted,omitempty"`
+	EgressProxiedBlocked       uint64            `json:"egress_proxied_blocked,omitempty"`
+	ContentBoundaryBlocked     uint64            `json:"content_boundary_blocked,omitempty"`
+	SecurityRejectedBlocked    uint64            `json:"security_rejected_blocked,omitempty"`
+	NegativeCacheBlocked       uint64            `json:"negative_cache_blocked,omitempty"`
+	PlatformDisabled           uint64            `json:"platform_disabled,omitempty"`
+	ContentBoundaryUnavailable uint64            `json:"content_boundary_unavailable,omitempty"`
+	SyntheticTotal             uint64            `json:"synthetic_total,omitempty"`
+	SyntheticOK                uint64            `json:"synthetic_ok,omitempty"`
+	SyntheticFailed            uint64            `json:"synthetic_failed,omitempty"`
+	SyntheticByCode            map[string]uint64 `json:"synthetic_by_code,omitempty"`
+	LatencyBins                [11]uint64        `json:"latency_bins"`
+	MaxMS                      uint64            `json:"max_ms"`
+	ColdOK                     uint64            `json:"cold_ok,omitempty"`
+	ColdLatencyBins            [11]uint64        `json:"cold_latency_bins,omitempty"`
+	ColdMaxMS                  uint64            `json:"cold_max_ms,omitempty"`
 }
 
 type persistedDailyBucket struct {
@@ -302,11 +307,31 @@ func (s *Stats) LoadSnapshot(path string, logf func(string, ...any)) error {
 				rec.upstreamRateLimited+up429Add,
 				rec.byCode[outcomeRateLimitedIdx],
 			)
-			egressRestrAdd, egressProxiedAdd := clampAttributionPair(pStats.EgressRestricted, pStats.EgressProxiedBlocked, codeCounts[outcomeUpstreamBlockedIdx])
-			rec.egressRestricted, rec.egressProxiedBlocked = clampAttributionPair(
+			egressRestrAdd, egressProxiedAdd, cbBlockedAdd, secBlockedAdd, negBlockedAdd := clampAttributionFive(
+				pStats.EgressRestricted,
+				pStats.EgressProxiedBlocked,
+				pStats.ContentBoundaryBlocked,
+				pStats.SecurityRejectedBlocked,
+				pStats.NegativeCacheBlocked,
+				codeCounts[outcomeUpstreamBlockedIdx],
+			)
+			rec.egressRestricted, rec.egressProxiedBlocked, rec.contentBoundaryBlocked, rec.securityRejectedBlocked, rec.negativeCacheBlocked = clampAttributionFive(
 				rec.egressRestricted+egressRestrAdd,
 				rec.egressProxiedBlocked+egressProxiedAdd,
+				rec.contentBoundaryBlocked+cbBlockedAdd,
+				rec.securityRejectedBlocked+secBlockedAdd,
+				rec.negativeCacheBlocked+negBlockedAdd,
 				rec.byCode[outcomeUpstreamBlockedIdx],
+			)
+			platDisAdd, cbUnavailAdd := clampAttributionPair(
+				pStats.PlatformDisabled,
+				pStats.ContentBoundaryUnavailable,
+				codeCounts[outcomeUpstreamUnavailableIdx],
+			)
+			rec.platformDisabled, rec.contentBoundaryUnavailable = clampAttributionPair(
+				rec.platformDisabled+platDisAdd,
+				rec.contentBoundaryUnavailable+cbUnavailAdd,
+				rec.byCode[outcomeUpstreamUnavailableIdx],
 			)
 			rec.cacheHits += pStats.CacheHits
 			for b := 0; b < len(rec.latencyBins); b++ {
@@ -465,26 +490,43 @@ func (s *Stats) SaveSnapshot(path string) error {
 				synOK = synTotal
 			}
 			adm429, up429 := clampAttributionPair(rec.admissionRateLimited, rec.upstreamRateLimited, rec.byCode[outcomeRateLimitedIdx])
-			egressRestr, egressProxied := clampAttributionPair(rec.egressRestricted, rec.egressProxiedBlocked, rec.byCode[outcomeUpstreamBlockedIdx])
+			egressRestr, egressProxied, cbBlocked, secBlocked, negBlocked := clampAttributionFive(
+				rec.egressRestricted,
+				rec.egressProxiedBlocked,
+				rec.contentBoundaryBlocked,
+				rec.securityRejectedBlocked,
+				rec.negativeCacheBlocked,
+				rec.byCode[outcomeUpstreamBlockedIdx],
+			)
+			platDisabled, cbUnavailable := clampAttributionPair(
+				rec.platformDisabled,
+				rec.contentBoundaryUnavailable,
+				rec.byCode[outcomeUpstreamUnavailableIdx],
+			)
 			byPlat[plat] = persistedDailyPlatform{
-				Total:                pTotal,
-				OK:                   pOK,
-				Failed:               pTotal - pOK,
-				CacheHits:            rec.cacheHits,
-				ByCode:               byCode,
-				AdmissionRateLimited: adm429,
-				UpstreamRateLimited:  up429,
-				EgressRestricted:     egressRestr,
-				EgressProxiedBlocked: egressProxied,
-				SyntheticTotal:       synTotal,
-				SyntheticOK:          synOK,
-				SyntheticFailed:      synTotal - synOK,
-				SyntheticByCode:      synByCode,
-				LatencyBins:          rec.latencyBins,
-				MaxMS:                rec.maxMS,
-				ColdOK:               rec.coldOK,
-				ColdLatencyBins:      rec.coldLatencyBins,
-				ColdMaxMS:            rec.coldMaxMS,
+				Total:                      pTotal,
+				OK:                         pOK,
+				Failed:                     pTotal - pOK,
+				CacheHits:                  rec.cacheHits,
+				ByCode:                     byCode,
+				AdmissionRateLimited:       adm429,
+				UpstreamRateLimited:        up429,
+				EgressRestricted:           egressRestr,
+				EgressProxiedBlocked:       egressProxied,
+				ContentBoundaryBlocked:     cbBlocked,
+				SecurityRejectedBlocked:    secBlocked,
+				NegativeCacheBlocked:       negBlocked,
+				PlatformDisabled:           platDisabled,
+				ContentBoundaryUnavailable: cbUnavailable,
+				SyntheticTotal:             synTotal,
+				SyntheticOK:                synOK,
+				SyntheticFailed:            synTotal - synOK,
+				SyntheticByCode:            synByCode,
+				LatencyBins:                rec.latencyBins,
+				MaxMS:                      rec.maxMS,
+				ColdOK:                     rec.coldOK,
+				ColdLatencyBins:            rec.coldLatencyBins,
+				ColdMaxMS:                  rec.coldMaxMS,
 			}
 		}
 		dailyOut = append(dailyOut, persistedDailyBucket{

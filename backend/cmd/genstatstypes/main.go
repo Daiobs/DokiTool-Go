@@ -42,6 +42,7 @@ var tsTypeNames = map[reflect.Type]string{
 // fieldOverrides preserves narrow TypeScript union types and rolling-upgrade
 // optionality markers without weakening Go's authoritative field list.
 var fieldOverrides = map[string]fieldOverride{
+	"CacheChannelCounts.negative_hits":                   {optional: true},
 	"CacheChannelCounts.stale_hits":                      {optional: true},
 	"AdmissionStatsSnapshot.resolve":                     {optional: true},
 	"AdmissionStatsSnapshot.coalesce":                    {optional: true},
@@ -83,6 +84,11 @@ var fieldOverrides = map[string]fieldOverride{
 	"DailyPlatformStats.upstream_rate_limited":           {optional: true},
 	"DailyPlatformStats.egress_restricted":               {optional: true},
 	"DailyPlatformStats.egress_proxied_blocked":          {optional: true},
+	"DailyPlatformStats.content_boundary_blocked":        {optional: true},
+	"DailyPlatformStats.security_rejected_blocked":       {optional: true},
+	"DailyPlatformStats.negative_cache_blocked":          {optional: true},
+	"DailyPlatformStats.platform_disabled":               {optional: true},
+	"DailyPlatformStats.content_boundary_unavailable":    {optional: true},
 	"DailyPlatformStats.synthetic_total":                 {optional: true},
 	"DailyPlatformStats.synthetic_ok":                    {optional: true},
 	"DailyPlatformStats.synthetic_failed":                {optional: true},
@@ -97,6 +103,10 @@ var fieldOverrides = map[string]fieldOverride{
 	"RequestStatsSnapshot.by_traffic_source":             {optional: true},
 	"RequestStatsSnapshot.by_traffic_source_outcome":     {optional: true},
 	"RequestStatsSnapshot.failure_attribution":           {optional: true},
+	"RequestFailureAttribution.service_unconfigured":     {optional: true},
+	"RequestFailureAttribution.content_boundary":         {optional: true},
+	"RequestFailureAttribution.negative_cache_hit":       {optional: true},
+	"RequestFailureAttribution.security_rejected":        {optional: true},
 	"RequestStatsSnapshot.endpoint_signals":              {optional: true},
 	"RequestStatsSnapshot.admission_429_by_platform":     {optional: true},
 	"RequestEndpointSignals.bilibili_multi_part_parses":  {optional: true},

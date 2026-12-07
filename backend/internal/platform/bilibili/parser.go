@@ -243,6 +243,7 @@ func (p *Parser) parseLegacyWithShanghai(parent context.Context, source string) 
 		return nil, nil, err
 	}
 	if !strictInteger(view["code"], 0) || !phpArray(view["data"]) {
+		markBilibiliViewFailureReason(parent, view)
 		return failure(view, "视频信息"), nil, nil
 	}
 	detail := unified.Map(view["data"])
@@ -413,6 +414,18 @@ func buildResponse(detail object, bvid string, requested int64, selected, play o
 }
 
 func legacyFailure(code int64, message string) object { return object{"code": code, "msg": message} }
+
+func markBilibiliViewFailureReason(ctx context.Context, response object) {
+	httpStatus := intValue(pick(response["_http_status"], 200))
+	upstream := response["code"]
+	if httpStatus == 412 || httpStatus == 429 || anyStrictInteger(upstream, -352, -412) {
+		unified.MarkPlatformWAFFailure(ctx)
+		return
+	}
+	if anyStrictInteger(upstream, -101, -403) {
+		unified.MarkContentBoundaryFailure(ctx)
+	}
+}
 
 func failure(response object, stage string) object {
 	httpStatus := intValue(pick(response["_http_status"], 200))

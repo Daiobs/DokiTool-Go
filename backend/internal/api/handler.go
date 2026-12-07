@@ -415,6 +415,9 @@ func (h *Handler) tryServeFreshCachedParseProbe(w http.ResponseWriter, r *http.R
 		channel = ChannelOwner
 	}
 	reqMeta := parseRequestMetaForRequest(r, probe.platform)
+	if key != nil && reqMeta.role == "" {
+		reqMeta.role = key.role
+	}
 	if key != nil && !key.AllowsPlatform(probe.platform) {
 		key.recordUnauthorized()
 		h.recordParseTelemetry(probe.platform, "", OutcomeForbidden, ChannelOwner, reqMeta, time.Since(wallStart))
@@ -732,7 +735,19 @@ func encodeResponse(status int, payload unified.Object) (cachedResponse, bool) {
 }
 
 func isStaleFallbackTrigger(res cachedResponse) bool {
-	return isCircuitBreakerOutcomeFailure(res.code, res.retryable)
+	return isCircuitBreakerOutcomeFailureWithReason(res.code, res.retryable, res.failureReason)
+}
+
+func applyFailureReasonToMeta(meta *parseRequestMeta, code string, reason unified.FailureReason) {
+	if meta == nil || code == "" || code == "OK" || meta.failureAttr != failureAttrAuto {
+		return
+	}
+	switch reason {
+	case unified.FailureReasonContentBoundary:
+		meta.failureAttr = failureAttrContentBoundary
+	case unified.FailureReasonSecurityRejected:
+		meta.failureAttr = failureAttrSecurityRejected
+	}
 }
 
 func schemaVersionConflictMessage(ctx context.Context) string {
@@ -899,6 +914,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	platform := h.catalog.PlatformForURL(source)
 	reqMeta := parseRequestMeta{
 		trafficSource:        ClassifyTrafficSource(r.UserAgent()),
+		role:                 AuthRoleFromContext(r.Context()),
 		isResolve:            path == "/api/resolve",
 		bilibiliExplicitPart: platform == "bilibili" && hasBilibiliExplicitPart(source),
 	}
@@ -989,13 +1005,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), parseTimeout)
 		defer cancel()
 		parseCtx, callerScopedFailure := unified.WithCallerScopedFailureTracker(ctx)
+		parseCtx, failureReason := unified.WithFailureReasonTracker(parseCtx)
 		res := h.runUncachedParse(parseCtx, path, platform, parseSource, resolveItemID, debugView)
+		if res.code != "OK" {
+			res.failureReason = failureReason()
+		}
 		cbCode := res.code
 		if r.Context().Err() != nil || callerScopedFailure() {
 			cbCode = ""
 		}
-		h.cb.FinishOutcome(platform, cbCode, res.retryable, halfOpenGen, h.now())
+		h.cb.FinishOutcomeWithReason(platform, cbCode, res.retryable, res.failureReason, halfOpenGen, h.now())
+		if r.Context().Err() != nil {
+			return
+		}
 		reqMeta.bilibiliMultiPart = platform == "bilibili" && res.multiItem
+		applyFailureReasonToMeta(&reqMeta, res.code, res.failureReason)
 		h.recordParseTelemetry(platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
 		writeResponse(w, res)
 		return
@@ -1083,8 +1107,10 @@ func (h *Handler) tryServeNonBilibiliResolveFromParseCache(
 	if !ok {
 		return false
 	}
-	if authKey, _ := authKeyFromContext(r.Context()); authKey != nil {
-		authKey.counters.cacheHits.Add(1)
+	if res.code == "OK" {
+		if authKey, _ := authKeyFromContext(r.Context()); authKey != nil {
+			authKey.counters.cacheHits.Add(1)
+		}
 	}
 	h.stats.recordCachedParseWithMeta(platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
 	w.Header().Set("X-DokiTool-Cache", "hit")
@@ -1103,8 +1129,10 @@ func (h *Handler) serveCachedParse(
 	wallStart time.Time,
 ) {
 	if res, ok := h.cache.getFresh(key, h.now()); ok {
-		if authKey, _ := authKeyFromContext(r.Context()); authKey != nil {
-			authKey.counters.cacheHits.Add(1)
+		if res.code == "OK" {
+			if authKey, _ := authKeyFromContext(r.Context()); authKey != nil {
+				authKey.counters.cacheHits.Add(1)
+			}
 		}
 		reqMeta.bilibiliMultiPart = platform == "bilibili" && res.multiItem
 		h.stats.recordCachedParseWithMeta(platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
@@ -1116,8 +1144,10 @@ func (h *Handler) serveCachedParse(
 	now := h.now()
 	if res, ok := h.cache.getLocked(key, now); ok {
 		h.cache.mu.Unlock()
-		if authKey, _ := authKeyFromContext(r.Context()); authKey != nil {
-			authKey.counters.cacheHits.Add(1)
+		if res.code == "OK" {
+			if authKey, _ := authKeyFromContext(r.Context()); authKey != nil {
+				authKey.counters.cacheHits.Add(1)
+			}
 		}
 		reqMeta.bilibiliMultiPart = platform == "bilibili" && res.multiItem
 		h.stats.recordCachedParseWithMeta(platform, res.platform, res.code, channel, reqMeta, time.Since(wallStart))
@@ -1181,6 +1211,8 @@ func (h *Handler) serveCachedParse(
 		} else {
 			if call.disabledByConfig {
 				reqMeta.failureAttr = failureAttrPlatformDisabled
+			} else {
+				applyFailureReasonToMeta(&reqMeta, call.res.code, call.res.failureReason)
 			}
 			h.recordParseTelemetry(platform, call.res.platform, call.res.code, channel, reqMeta, time.Since(wallStart))
 		}
@@ -1264,7 +1296,7 @@ func (h *Handler) runSingleflight(
 		if abandoned || callerScoped {
 			cbCode = ""
 		}
-		h.cb.FinishOutcome(platform, cbCode, res.retryable, halfOpenGen, finishNow)
+		h.cb.FinishOutcomeWithReason(platform, cbCode, res.retryable, res.failureReason, halfOpenGen, finishNow)
 
 		// Load one lock-free policy snapshot under h.cache.mu so disabled-platform
 		// checks and stale-if-error TTL come from the exact same generation and
@@ -1303,7 +1335,11 @@ func (h *Handler) runSingleflight(
 	)
 	parseCtx, shanghaiFallbackMode := unified.WithShanghaiFallbackModeTracker(ctx)
 	parseCtx, isCallerScoped := unified.WithCallerScopedFailureTracker(parseCtx)
+	parseCtx, failureReason := unified.WithFailureReasonTracker(parseCtx)
 	res, payload, encOK = h.executeParse(parseCtx, path, platform, source, itemID, debug, h.now())
+	if res.code != "OK" {
+		res.failureReason = failureReason()
+	}
 	callerScoped = isCallerScoped()
 	finishNow = h.now()
 	if encOK && payload != nil {

@@ -3070,6 +3070,31 @@ class ProdSmokeUnitTests(unittest.TestCase):
                     by_id_bad = {c["id"]: c for c in json.loads(out_bad)["checks"]}
                     self.assertEqual(by_id_bad["platform:youtube"]["status"], "FAIL")
 
+    def test_no_media_never_degrades_to_sample_stale(self) -> None:
+        """Batch 1A anti-whitewash hard anchor: NO_MEDIA on golden samples must FAIL, never SAMPLE_STALE."""
+        self.assertIn("NO_MEDIA", smoke._NON_STALE_PARSER_ERROR_CODES)
+        for msg in (
+            "作品未提供可用媒体",
+            "作品已删除或下架，无可用媒体",
+            "video unavailable - no media found",
+        ):
+            with self.subTest(msg=msg):
+                body = json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "code": "NO_MEDIA",
+                        "error": {"code": "NO_MEDIA", "message": msg, "retryable": False},
+                    }
+                ).encode("utf-8")
+                is_stale, err_code, _ = smoke.classify_sample_stale(
+                    smoke.RawHttpResponse(status=404, headers={}, body=body, elapsed_ms=12)
+                )
+                self.assertEqual(err_code, "NO_MEDIA")
+                self.assertFalse(
+                    is_stale,
+                    f"NO_MEDIA must never classify as SAMPLE_STALE even with message={msg!r}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

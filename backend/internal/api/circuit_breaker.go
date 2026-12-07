@@ -70,6 +70,27 @@ func isCircuitBreakerOutcomeFailure(code string, retryable bool) bool {
 	return retryable && (code == "RATE_LIMITED" || code == "UPSTREAM_BLOCKED")
 }
 
+// isCircuitBreakerOutcomeFailureWithReason refines outcome classification with
+// parser-supplied internal failure reasons:
+//   - FailureReasonContentBoundary / FailureReasonSecurityRejected stay strictly
+//     neutral even if a legacy frozen wire contract uses UPSTREAM_UNAVAILABLE
+//     (e.g. Bilibili -101/-403 single-video permission limits).
+//   - FailureReasonPlatformWAF trips the circuit breaker and enables stale-if-error
+//     fallback even when the wire error is non-retryable (e.g. Cloudflare / captcha /
+//     bot detection or HTTP 412 WAF).
+func isCircuitBreakerOutcomeFailureWithReason(code string, retryable bool, reason unified.FailureReason) bool {
+	if code == "" || code == "OK" {
+		return false
+	}
+	switch reason {
+	case unified.FailureReasonContentBoundary, unified.FailureReasonSecurityRejected:
+		return false
+	case unified.FailureReasonPlatformWAF:
+		return true
+	}
+	return isCircuitBreakerOutcomeFailure(code, retryable)
+}
+
 type circuitSample struct {
 	failed bool
 	at     time.Time
@@ -347,6 +368,12 @@ func (m *circuitBreakerManager) Finish(platform, code string, halfOpenGen uint64
 // retryable flag so retryable upstream 429 / WAF blocks isolate the affected
 // platform without false-tripping on non-retryable content restrictions.
 func (m *circuitBreakerManager) FinishOutcome(platform, code string, retryable bool, halfOpenGen uint64, now time.Time) {
+	m.FinishOutcomeWithReason(platform, code, retryable, unified.FailureReasonNone, halfOpenGen, now)
+}
+
+// FinishOutcomeWithReason extends FinishOutcome with parser-supplied internal
+// failure reasons (content boundaries stay neutral; explicit platform WAF trips).
+func (m *circuitBreakerManager) FinishOutcomeWithReason(platform, code string, retryable bool, reason unified.FailureReason, halfOpenGen uint64, now time.Time) {
 	if m == nil {
 		return
 	}
@@ -387,10 +414,10 @@ func (m *circuitBreakerManager) FinishOutcome(platform, code string, retryable b
 		return
 	}
 
-	if !isCircuitBreakerOutcomeFailure(code, retryable) {
+	if !isCircuitBreakerOutcomeFailureWithReason(code, retryable, reason) {
 		// Neutral user/content outcomes (NO_MEDIA, CONTENT_UNAVAILABLE, non-retryable
-		// UPSTREAM_BLOCKED, INVALID_INPUT, UNAUTHORIZED, canceled) never trip the
-		// breaker and never break recovery streaks.
+		// UPSTREAM_BLOCKED, content boundaries, SSRF security rejections, INVALID_INPUT,
+		// UNAUTHORIZED, canceled) never trip the breaker and never break recovery streaks.
 		return
 	}
 

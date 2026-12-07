@@ -2635,6 +2635,26 @@
             "minimum": 0,
             "description": "Parse/resolve fast-fail rejections for platforms manually disabled via runtime config."
           },
+          "service_unconfigured": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Parse/resolve requests for node capabilities intentionally disabled by configuration (SERVICE_NOT_CONFIGURED)."
+          },
+          "content_boundary": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Neutral single-item content/permission boundaries (NO_MEDIA, CONTENT_UNAVAILABLE, and explicit login/private/age/DRM/geo/tombstone/missing-token limits)."
+          },
+          "negative_cache_hit": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Duplicate failure replays served from the short negative cache shield (5s UPSTREAM_BLOCKED / 10s CONTENT_UNAVAILABLE)."
+          },
+          "security_rejected": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Caller-supplied targets rejected by anti-SSRF / private-IP / outbound allowlist security boundaries."
+          },
           "client_4xx": {
             "type": "integer",
             "minimum": 0,
@@ -2643,7 +2663,7 @@
           "upstream_failure": {
             "type": "integer",
             "minimum": 0,
-            "description": "Remaining non-OK upstream, content, configuration, or internal failures."
+            "description": "Remaining genuine upstream, parser, WAF, or internal failures."
           }
         }
       },
@@ -2709,7 +2729,12 @@
           "hits": {
             "type": "integer",
             "minimum": 0,
-            "description": "Direct fresh LRU response cache hits (`X-DokiTool-Cache: hit`)."
+            "description": "Direct fresh positive (OK) LRU response cache hits (`X-DokiTool-Cache: hit`)."
+          },
+          "negative_hits": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Short negative cache replays (UPSTREAM_BLOCKED 5s / CONTENT_UNAVAILABLE 10s) shielding upstreams without inflating positive hits."
           },
           "stale_hits": {
             "type": "integer",
@@ -3829,6 +3854,31 @@
             "type": "integer",
             "minimum": 0,
             "description": "Optional subset of by_code.UPSTREAM_BLOCKED recorded at request time for TikTok when a dedicated proxy was configured (distinguishes proxied TikTok failures from legacy unattributed snapshots)."
+          },
+          "content_boundary_blocked": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Optional subset of by_code.UPSTREAM_BLOCKED recorded at request time as an explicit single-item content/permission boundary (login wall, private/protected, age-restricted, DRM, geo-restricted, tombstone, or missing xsec_token)."
+          },
+          "security_rejected_blocked": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Optional subset of by_code.UPSTREAM_BLOCKED recorded at request time as an anti-SSRF / private-IP / outbound allowlist security rejection."
+          },
+          "negative_cache_blocked": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Optional subset of by_code.UPSTREAM_BLOCKED served from the 5s negative cache shield (mutually exclusive with live UPSTREAM_BLOCKED attribution subsets)."
+          },
+          "platform_disabled": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Optional subset of by_code.UPSTREAM_UNAVAILABLE caused by operator runtime platform disablement."
+          },
+          "content_boundary_unavailable": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Optional subset of by_code.UPSTREAM_UNAVAILABLE caused by single-item login/permission limits that preserve legacy wire error codes (e.g. Bilibili -101/-403)."
           },
           "synthetic_total": {
             "type": "integer",

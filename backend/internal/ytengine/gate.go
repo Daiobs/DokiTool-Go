@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/netguard"
+	"github.com/Brilliant666/DokiTool-Go/backend/internal/unified"
 )
 
 // Resolver resolves outbound hostnames to IP addresses for SSRF and DNS-rebinding checks.
@@ -152,11 +153,22 @@ func (e *Engine) verifyPublicTargetHost(ctx context.Context, rawURL string) *Err
 		return &Error{Code: CodeInvalidInput, Message: "请输入对应平台的有效分享链接"}
 	}
 	if e.allowedOutboundHost != nil && !e.allowedOutboundHost(host) {
-		return &Error{Code: CodeUpstreamBlocked, Message: "目标地址不在受控出站白名单内", Retryable: false}
+		return &Error{
+			Code:          CodeUpstreamBlocked,
+			Message:       "目标地址不在受控出站白名单内",
+			Retryable:     false,
+			FailureReason: unified.FailureReasonSecurityRejected,
+		}
 	}
 	if e.resolver != nil || e.allowedOutboundHost != nil {
 		if _, err := resolvePublicHostIPWithCache(ctx, host, e.allowedOutboundHost, e.resolver, e.gatePorts.sharedDNSCache()); err != nil {
-			return &Error{Code: CodeUpstreamBlocked, Message: "目标地址解析到受限网络，已拒绝访问", Retryable: false, Cause: err}
+			return &Error{
+				Code:          CodeUpstreamBlocked,
+				Message:       "目标地址解析到受限网络，已拒绝访问",
+				Retryable:     false,
+				FailureReason: unified.FailureReasonSecurityRejected,
+				Cause:         err,
+			}
 		}
 	}
 	return nil

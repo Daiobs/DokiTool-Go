@@ -206,6 +206,7 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 	shortcode, canonicalURL, ok := ExtractPostTarget(source)
 	if !ok {
 		if requiresLoginInstagramURL(source) {
+			unified.MarkContentBoundaryFailure(ctx)
 			return unified.ContractError("UPSTREAM_BLOCKED", instagramLoginBlockedMessage, false), nil
 		}
 		return unified.ContractError("INVALID_INPUT", "请输入有效的 Instagram 帖子或 Reels 链接", false), nil
@@ -217,6 +218,7 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 	}
 
 	opts := ytengine.AdaptOptions{
+		Context:                      ctx,
 		PlatformID:                   "instagram",
 		ContentID:                    shortcode,
 		SourceURL:                    source,
@@ -359,12 +361,14 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 	var busyEngineErr *ytengine.Error
 	isLocalBusy := errors.As(ytErr, &busyEngineErr) && busyEngineErr.LocalBusy
 	if !isLocalBusy && (nativeLoginRequired || isInstagramLoginRequiredError(ytErr)) {
+		unified.MarkContentBoundaryFailure(ctx)
 		return unified.ContractError("UPSTREAM_BLOCKED", instagramLoginBlockedMessage, false), nil
 	}
 
 	if ytErr != nil {
 		var engineErr *ytengine.Error
 		if errors.As(ytErr, &engineErr) {
+			unified.MarkFailureReason(ctx, engineErr.FailureReason)
 			resp := unified.ContractError(string(engineErr.Code), engineErr.Message, engineErr.Retryable)
 			if engineErr.Retryable && engineErr.RetryAfter > 0 {
 				unified.Map(resp["error"])["retry_after_seconds"] = engineErr.RetryAfter

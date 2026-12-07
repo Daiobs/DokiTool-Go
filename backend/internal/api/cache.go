@@ -139,13 +139,14 @@ type cacheKey struct {
 }
 
 type cachedResponse struct {
-	status     int
-	code       string
-	platform   string
-	body       []byte
-	retryAfter string
-	retryable  bool
-	multiItem  bool
+	status        int
+	code          string
+	platform      string
+	body          []byte
+	retryAfter    string
+	retryable     bool
+	multiItem     bool
+	failureReason unified.FailureReason
 }
 
 type cacheEntry struct {

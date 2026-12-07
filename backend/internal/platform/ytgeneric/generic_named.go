@@ -476,6 +476,7 @@ func (p *GenericParser) ParseWithPlatform(ctx context.Context, source string, no
 			unified.MarkCallerScopedFailure(ctx)
 			return unified.ContractError("UPSTREAM_TIMEOUT", "解析超时，请稍后重试", true), PlatformUnmatched, nil
 		}
+		unified.MarkSecurityRejectedFailure(ctx)
 		return unified.ContractError("UPSTREAM_BLOCKED", "目标地址解析到受限网络，已拒绝访问", false), PlatformUnmatched, nil
 	}
 
@@ -490,6 +491,7 @@ func (p *GenericParser) ParseWithPlatform(ctx context.Context, source string, no
 			if engineErr.UnsupportedURL {
 				return unified.ContractError("UNSUPPORTED_PLATFORM", "暂不支持该平台链接解析", false), attributed, nil
 			}
+			unified.MarkFailureReason(ctx, engineErr.FailureReason)
 			resp := unified.ContractError(string(engineErr.Code), engineErr.Message, engineErr.Retryable)
 			if engineErr.Retryable && engineErr.RetryAfter > 0 {
 				unified.Map(resp["error"])["retry_after_seconds"] = engineErr.RetryAfter
@@ -517,6 +519,7 @@ func (p *GenericParser) ParseWithPlatform(ctx context.Context, source string, no
 	}
 
 	opts := ytengine.AdaptOptions{
+		Context:                      ctx,
 		PlatformID:                   platformID,
 		ContentID:                    contentID,
 		SourceURL:                    source,

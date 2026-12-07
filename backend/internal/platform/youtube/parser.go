@@ -155,6 +155,7 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 		}
 		var engineErr *ytengine.Error
 		if errors.As(err, &engineErr) {
+			unified.MarkFailureReason(ctx, engineErr.FailureReason)
 			resp := unified.ContractError(string(engineErr.Code), engineErr.Message, engineErr.Retryable)
 			if engineErr.Retryable && engineErr.RetryAfter > 0 {
 				unified.Map(resp["error"])["retry_after_seconds"] = engineErr.RetryAfter
@@ -165,6 +166,7 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 	}
 
 	opts := ytengine.AdaptOptions{
+		Context:         ctx,
 		PlatformID:      "youtube",
 		ContentID:       videoID,
 		SourceURL:       source,

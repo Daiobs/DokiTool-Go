@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/Brilliant666/DokiTool-Go/backend/internal/unified"
 )
 
 // DRMStatus models yt-dlp's per-format has_drm tri-state: false/absent, true, or "maybe".
@@ -69,6 +71,7 @@ type Error struct {
 	LocalBusy      bool
 	UnsupportedURL bool
 	Extractor      string
+	FailureReason  unified.FailureReason
 	Cause          error
 }
 
