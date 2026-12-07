@@ -364,6 +364,7 @@ export function createArchiveController(deps: {
     snapshots: ItemSnapshot[],
     filename: string,
     retryId?: number,
+    externalWorkItems?: MediaItem[],
   ): Promise<void> {
     if (!snapshots.length) return;
     if (snapshots.some((s) => isTbvideoVideoItem(s.item))) return;
@@ -375,8 +376,8 @@ export function createArchiveController(deps: {
           choice: s.choice ?? null,
           target: snapshotTarget(s, s.item),
         })),
-        allWorkItems: videoStore.resultData?.items || [],
-        selectionFor: selectionFor || null,
+        allWorkItems: externalWorkItems ?? (videoStore.resultData?.items || []),
+        selectionFor: externalWorkItems ? null : (selectionFor || null),
         apiContext,
         maxArchiveBytes: MAX_ARCHIVE_BYTES,
       });
@@ -965,6 +966,12 @@ export function createPublicDownloadActions(deps: {
   selection: VideoSelection;
   apiContext: { apiOrigin: string };
   snapshotItem: (item: MediaItem, choice?: MediaSelection | null) => ItemSnapshot;
+  snapshotFromMedia?: (
+    media: UnifiedMedia,
+    item: MediaItem,
+    choice?: MediaSelection | null,
+    version?: number,
+  ) => ItemSnapshot;
   snapshotTarget?: (snapshot: ItemSnapshot, item: MediaItem) => DownloadTarget;
   isExtensionConnected?: () => Promise<boolean>;
   onRequireExtension?: () => void;
@@ -972,12 +979,17 @@ export function createPublicDownloadActions(deps: {
     snapshot: ItemSnapshot,
     retryId?: number,
     refresh?: boolean,
-    options?: { separateOnly?: boolean },
+    options?: {
+      separateOnly?: boolean;
+      preferExtensionDirect?: boolean;
+      extensionOnly?: boolean;
+    },
   ) => Promise<boolean>;
   archiveItems: (
     snapshots: ItemSnapshot[],
     filename: string,
     retryId?: number,
+    externalWorkItems?: MediaItem[],
   ) => Promise<void>;
 }) {
   const {
@@ -986,6 +998,7 @@ export function createPublicDownloadActions(deps: {
     selection,
     apiContext,
     snapshotItem,
+    snapshotFromMedia,
     snapshotTarget,
     isExtensionConnected,
     onRequireExtension,
@@ -1001,7 +1014,10 @@ export function createPublicDownloadActions(deps: {
 
   const activeZipPreflights = new Set<string>();
 
-  function zipBatchDecision(snapshots: ItemSnapshot[]): WebZipCapabilityDecision {
+  function zipBatchDecision(
+    snapshots: ItemSnapshot[],
+    externalWorkItems?: MediaItem[],
+  ): WebZipCapabilityDecision {
     return evaluateWebZipBatchCapability({
       entries: snapshots.map((s) => ({
         item: s.item,
@@ -1011,8 +1027,10 @@ export function createPublicDownloadActions(deps: {
             ? snapshotTarget(s, s.item)
             : undefined,
       })),
-      allWorkItems: videoStore.resultData?.items || [],
-      selectionFor: (id) => selection?.selectionFor?.(id) || null,
+      allWorkItems: externalWorkItems ?? (videoStore.resultData?.items || []),
+      selectionFor: externalWorkItems
+        ? null
+        : (id) => selection?.selectionFor?.(id) || null,
       apiContext,
       maxArchiveBytes: MAX_ARCHIVE_BYTES,
     });
@@ -1065,6 +1083,7 @@ export function createPublicDownloadActions(deps: {
   async function runZipOrGuard(
     snapshots: ItemSnapshot[],
     zipName: string,
+    externalWorkItems?: MediaItem[],
   ): Promise<void> {
     const key = zipBatchKey(snapshots);
     if (activeZipPreflights.has(key)) {
@@ -1072,21 +1091,21 @@ export function createPublicDownloadActions(deps: {
     }
     activeZipPreflights.add(key);
     try {
-      const decision = zipBatchDecision(snapshots);
+      const decision = zipBatchDecision(snapshots, externalWorkItems);
       if (!decision.eligible) {
         if (decision.reason === "size_limit_exceeded") {
           const extConnected = isExtensionConnected
             ? await isExtensionConnected()
             : false;
           if (!extConnected) {
-            await archiveItems(snapshots, zipName);
+            await archiveItems(snapshots, zipName, undefined, externalWorkItems);
             return;
           }
         }
         await handleWebZipBlockedBatch(snapshots, decision);
         return;
       }
-      await archiveItems(snapshots, zipName);
+      await archiveItems(snapshots, zipName, undefined, externalWorkItems);
     } finally {
       activeZipPreflights.delete(key);
     }
@@ -1256,6 +1275,91 @@ export function createPublicDownloadActions(deps: {
   }
   const downloadAllImages = () => downloadAllMedia("images");
 
+  let batchSnapshotVersion = 1_000_000;
+  async function downloadExternalMedia(
+    media: UnifiedMedia,
+    options?: {
+      selection?: MediaSelection | null;
+      preferExtensionDirect?: boolean;
+      extensionOnly?: boolean;
+    },
+  ): Promise<boolean> {
+    if (
+      !snapshotFromMedia ||
+      !media ||
+      !Array.isArray(media.items) ||
+      media.items.length === 0
+    ) {
+      return false;
+    }
+    const ver = ++batchSnapshotVersion;
+    const primaryItem =
+      media.items.find((it) => it.id === media.default_item_id) ??
+      media.items[0];
+    if (!primaryItem) return false;
+
+    const isAlbumWork =
+      media.items.length > 1 &&
+      media.items.every(
+        (it) => it.type === "image" || it.type === "live_photo",
+      );
+
+    if (isAlbumWork && !options?.preferExtensionDirect) {
+      const snapshots = media.items.map((it) =>
+        snapshotFromMedia(
+          media,
+          it,
+          readyItem(it) &&
+            it.variants.length === 1 &&
+            readyVariant(it.variants[0]) &&
+            it.variants[0].delivery.kind === "pair"
+            ? { variant_id: it.variants[0].id }
+            : null,
+          ver,
+        ),
+      );
+      await runZipOrGuard(
+        snapshots,
+        archiveFilenameFor(media, snapshots),
+        media.items,
+      );
+      return true;
+    }
+
+    const enqueueOpts = options?.preferExtensionDirect
+      ? {
+          preferExtensionDirect: true,
+          ...(options.extensionOnly ? { extensionOnly: true } : {}),
+        }
+      : undefined;
+
+    if (isAlbumWork && options?.preferExtensionDirect) {
+      let accepted = false;
+      for (const it of media.items) {
+        if (options.extensionOnly && it.type === "live_photo") continue;
+        const ok = await enqueueItem(
+          snapshotFromMedia(media, it, null, ver),
+          undefined,
+          false,
+          enqueueOpts,
+        );
+        if (ok) accepted = true;
+      }
+      return accepted;
+    }
+
+    if (options?.extensionOnly && primaryItem.type === "live_photo") {
+      return false;
+    }
+
+    return enqueueItem(
+      snapshotFromMedia(media, primaryItem, options?.selection ?? null, ver),
+      undefined,
+      false,
+      enqueueOpts,
+    );
+  }
+
   return {
     downloadVideosAsZip,
     downloadSelected,
@@ -1270,5 +1374,6 @@ export function createPublicDownloadActions(deps: {
     downloadLiveCover,
     downloadAllMedia,
     downloadAllImages,
+    downloadExternalMedia,
   };
 }

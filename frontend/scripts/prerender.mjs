@@ -21,6 +21,7 @@ const landingChunks = {
   en: findSingleAsset('platformLandingContent.en-'),
   section: findSingleAsset('PlatformLandingSection-'),
   extensionGuide: findSingleAsset('ExtensionGuidePage-'),
+  batchPage: findSingleAsset('BatchParsePage-'),
 };
 
 let extensionSha256 = '';
@@ -82,11 +83,13 @@ function buildRenderedDocument(baseTemplate, { locale, routeKind, platformId, ma
     'data-prerendered="true"',
     `data-locale="${escapeHtmlAttr(locale)}"`,
     ...(routeKind === 'extension' ? ['data-route-kind="extension"'] : []),
+    ...(routeKind === 'batch' ? ['data-route-kind="batch"'] : []),
     ...(platformId ? [`data-platform-id="${escapeHtmlAttr(platformId)}"`] : []),
     `data-landing-chunk-zh="${escapeHtmlAttr(landingChunks['zh-CN'])}"`,
     `data-landing-chunk-en="${escapeHtmlAttr(landingChunks.en)}"`,
     `data-landing-section-chunk="${escapeHtmlAttr(landingChunks.section)}"`,
     `data-extension-guide-chunk="${escapeHtmlAttr(landingChunks.extensionGuide)}"`,
+    `data-batch-page-chunk="${escapeHtmlAttr(landingChunks.batchPage)}"`,
     ...(platformId
       ? [`data-landing-chunk="${escapeHtmlAttr(landingChunks[locale] || landingChunks['zh-CN'])}"`]
       : []),
@@ -176,7 +179,7 @@ const { getAllSsgRoutes, renderPage } = await import(
   pathToFileURL(path.join(root, '.ssg/entry-server.mjs')).href,
 );
 const routes = getAllSsgRoutes();
-assert.equal(routes.length, 36, `Expected 36 SSG routes (2 home + 2 extension + 16x2 platforms), got ${routes.length}`);
+assert.equal(routes.length, 38, `Expected 38 SSG routes (2 home + 2 batch + 2 extension + 16x2 platforms), got ${routes.length}`);
 
 let homeBytes = 0;
 for (const route of routes) {
@@ -191,6 +194,14 @@ for (const route of routes) {
   if (route.kind === 'extension') {
     assert.ok(markup.includes('data-extension-guide-page="true"'), `Prerendered ${route.path} must render ExtensionGuidePage`);
     assert.ok(markup.includes('data-extension-guide-zip-link'), `Prerendered ${route.path} must expose ZIP download CTA`);
+  } else if (route.kind === 'batch') {
+    assert.ok(markup.includes('data-batch-parse-page="true"'), `Prerendered ${route.path} must render BatchParsePage`);
+    assert.ok(markup.includes('data-batch-input'), `Prerendered ${route.path} must expose the editable batch textarea`);
+    const expectedReadyText = route.locale === 'en' ? 'Preparing' : '正在准备';
+    assert.ok(
+      markup.includes(expectedReadyText),
+      `Prerendered ${route.path} must honestly indicate it is not interactive yet`,
+    );
   } else {
     assert.ok(markup.includes('data-initial-url'), `Prerendered ${route.path} must expose the editable URL input`);
     const expectedReadyText = route.locale === 'en' ? 'Preparing' : '正在准备';

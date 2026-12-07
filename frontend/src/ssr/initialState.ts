@@ -8,7 +8,8 @@ export interface HomeInitialState {
   locale: AppLocale
   isDark: boolean
   inputUrl: string
-  routeKind?: 'home' | 'platform' | 'extension'
+  batchInputText?: string
+  routeKind?: 'home' | 'platform' | 'extension' | 'batch'
   platformId?: CorePlatformId | null
   platformLanding?: PlatformLandingEntry | null
   platformLandingComponent?: Component | null
@@ -21,6 +22,9 @@ export interface HomeInitialState {
   extensionGuideLoadFailed?: boolean
   extensionSha256?: string | null
   extensionZipBytes?: number | null
+  batchPageChunk?: string | null
+  batchPageComponent?: Component | null
+  batchPageLoadFailed?: boolean
 }
 
 export const homeInitialStateKey = 'dokitool-home-initial-state'
@@ -78,7 +82,6 @@ export function getClientInitialState(root: HTMLElement): HomeInitialState {
   const prerendered = root.dataset.prerendered === 'true'
   // Read the live property, not the value attribute: users may already have typed
   // while the JavaScript was downloading. Vue starts with the same live value.
-  const inputUrl = root.querySelector<HTMLInputElement>('[data-initial-url]')?.value ?? ''
   if (prerendered) {
     const datasetLocale = root.dataset.locale
     const datasetPlatform = root.dataset.platformId
@@ -90,10 +93,18 @@ export function getClientInitialState(root: HTMLElement): HomeInitialState {
     const platformId = isCorePlatformId(datasetPlatform)
       ? datasetPlatform
       : (route?.platformId ?? null)
-    const routeKind: 'home' | 'platform' | 'extension' | undefined =
+    const routeKind: 'home' | 'platform' | 'extension' | 'batch' | undefined =
       datasetRouteKind === 'extension' || route?.kind === 'extension'
         ? 'extension'
-        : undefined
+        : datasetRouteKind === 'batch' || route?.kind === 'batch'
+          ? 'batch'
+          : undefined
+    const inputUrl = routeKind === 'batch'
+      ? ''
+      : (root.querySelector<HTMLInputElement>('[data-initial-url]')?.value ?? '')
+    const batchInputText = routeKind === 'batch'
+      ? (root.querySelector<HTMLTextAreaElement>('[data-batch-input]')?.value ?? '')
+      : ''
     const landingChunk = root.dataset.landingChunk || null
     const landingChunkZh = root.dataset.landingChunkZh || null
     const landingChunkEn = root.dataset.landingChunkEn || null
@@ -103,6 +114,7 @@ export function getClientInitialState(root: HTMLElement): HomeInitialState {
     const hasLandingChunks = Object.keys(platformLandingChunks).length > 0
     const landingSectionChunk = root.dataset.landingSectionChunk || null
     const extensionGuideChunk = root.dataset.extensionGuideChunk || null
+    const batchPageChunk = root.dataset.batchPageChunk || null
     const extensionSha256 = root.dataset.extensionSha256 || null
     const rawZipBytes = Number(root.dataset.extensionZipBytes)
     const extensionZipBytes =
@@ -112,24 +124,38 @@ export function getClientInitialState(root: HTMLElement): HomeInitialState {
       locale,
       isDark: false,
       inputUrl,
+      ...(batchInputText ? { batchInputText } : {}),
       ...(routeKind ? { routeKind } : {}),
       ...(platformId ? { platformId } : {}),
       ...(landingChunk ? { platformLandingChunk: landingChunk } : {}),
       ...(hasLandingChunks ? { platformLandingChunks } : {}),
       ...(landingSectionChunk ? { platformLandingSectionChunk: landingSectionChunk } : {}),
       ...(extensionGuideChunk ? { extensionGuideChunk } : {}),
+      ...(batchPageChunk ? { batchPageChunk } : {}),
       ...(extensionSha256 ? { extensionSha256 } : {}),
       ...(extensionZipBytes ? { extensionZipBytes } : {}),
     }
   }
   const route = typeof window !== 'undefined' && window.location?.pathname ? parseAppRoute(window.location.pathname) : null
   const prefs = readBrowserPreferences()
+  const isBatchRoute = route?.kind === 'batch'
+  const inputUrl = isBatchRoute
+    ? ''
+    : (root.querySelector<HTMLInputElement>('[data-initial-url]')?.value ?? '')
+  const batchInputText = isBatchRoute
+    ? (root.querySelector<HTMLTextAreaElement>('[data-batch-input]')?.value ?? '')
+    : ''
   return {
     prerendered: false,
     locale: route ? route.locale : prefs.locale,
     isDark: prefs.isDark,
     inputUrl,
-    ...(route?.kind === 'extension' ? { routeKind: 'extension' as const } : {}),
+    ...(batchInputText ? { batchInputText } : {}),
+    ...(route?.kind === 'extension'
+      ? { routeKind: 'extension' as const }
+      : isBatchRoute
+        ? { routeKind: 'batch' as const }
+        : {}),
     ...(route?.platformId ? { platformId: route.platformId } : {}),
   }
 }

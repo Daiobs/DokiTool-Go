@@ -9,7 +9,7 @@ export const SITE_ORIGIN = "https://snap.dokitool.com";
 const CORE_PLATFORM_ID_SET = new Set<string>(CORE_PLATFORM_IDS);
 
 export interface AppRoute {
-  kind: "home" | "platform" | "extension";
+  kind: "home" | "platform" | "extension" | "batch";
   locale: AppLocale;
   platformId: CorePlatformId | null;
   path: string;
@@ -79,6 +79,24 @@ export function buildExtensionHreflangAlternates(): HreflangAlternate[] {
   ];
 }
 
+export function buildBatchRoutePath(locale: AppLocale): string {
+  return normalizeAppLocale(locale) === "en" ? "/en/batch/" : "/batch/";
+}
+
+export function buildBatchCanonicalUrl(locale: AppLocale): string {
+  return `${SITE_ORIGIN}${buildBatchRoutePath(locale)}`;
+}
+
+export function buildBatchHreflangAlternates(): HreflangAlternate[] {
+  const zhUrl = buildBatchCanonicalUrl("zh-CN");
+  const enUrl = buildBatchCanonicalUrl("en");
+  return [
+    { hreflang: "zh-CN", href: zhUrl },
+    { hreflang: "en", href: enUrl },
+    { hreflang: "x-default", href: enUrl },
+  ];
+}
+
 export function parseAppRoute(pathname: string | null | undefined): AppRoute {
   const raw = typeof pathname === "string" ? pathname.trim() : "/";
   const clean = raw.split(/[?#]/, 1)[0] || "/";
@@ -101,6 +119,14 @@ export function parseAppRoute(pathname: string | null | undefined): AppRoute {
         path: "/en/extension/",
       };
     }
+    if (segments.length === 2 && segments[1] === "batch") {
+      return {
+        kind: "batch",
+        locale: "en",
+        platformId: null,
+        path: "/en/batch/",
+      };
+    }
     if (segments.length === 2 && isCorePlatformId(segments[1])) {
       return {
         kind: "platform",
@@ -121,6 +147,15 @@ export function parseAppRoute(pathname: string | null | undefined): AppRoute {
     };
   }
 
+  if (segments.length === 1 && segments[0] === "batch") {
+    return {
+      kind: "batch",
+      locale: "zh-CN",
+      platformId: null,
+      path: "/batch/",
+    };
+  }
+
   if (segments.length === 1 && isCorePlatformId(segments[0])) {
     return {
       kind: "platform",
@@ -137,6 +172,8 @@ export function getAllSsgRoutes(): AppRoute[] {
   const routes: AppRoute[] = [
     { kind: "home", locale: "zh-CN", platformId: null, path: "/" },
     { kind: "home", locale: "en", platformId: null, path: "/en/" },
+    { kind: "batch", locale: "zh-CN", platformId: null, path: "/batch/" },
+    { kind: "batch", locale: "en", platformId: null, path: "/en/batch/" },
     { kind: "extension", locale: "zh-CN", platformId: null, path: "/extension/" },
     { kind: "extension", locale: "en", platformId: null, path: "/en/extension/" },
   ];

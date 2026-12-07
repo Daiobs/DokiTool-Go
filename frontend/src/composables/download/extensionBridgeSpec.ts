@@ -140,6 +140,8 @@ export interface BridgeEnqueueItemOptions {
   separateOnly?: boolean;
   autoRefreshUsed?: boolean;
   requireSplitMux?: boolean;
+  preferExtensionDirect?: boolean;
+  extensionOnly?: boolean;
 }
 
 export interface BuiltExtensionBridgeSpec {

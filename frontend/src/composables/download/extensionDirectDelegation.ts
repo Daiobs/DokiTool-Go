@@ -510,7 +510,13 @@ export function createExtensionDirectDelegation(
       return { handled: true, accepted: false };
     };
 
-    if (traits.wantsProactiveExtensionDirect && hasExternalExtensionRuntime()) {
+    const shouldDelegateDirect =
+      (traits.wantsProactiveExtensionDirect ||
+        (Boolean(options?.preferExtensionDirect) &&
+          traits.whitelistedForExtension)) &&
+      hasExternalExtensionRuntime();
+
+    if (shouldDelegateDirect) {
       const bridge = await loadExtensionBridge();
       checkAbort(controller.signal);
       if (!ownsTask(id, controller)) return { handled: true, accepted: false };
@@ -534,7 +540,12 @@ export function createExtensionDirectDelegation(
           extensionCapabilities: extState.capabilities,
         },
       );
-      if (plan.channel === "extension_direct") {
+      const allowForcedExtDirect =
+        Boolean(options?.preferExtensionDirect) &&
+        extState.connected &&
+        extState.capabilities.includes("direct_download") &&
+        traits.whitelistedForExtension;
+      if (plan.channel === "extension_direct" || allowForcedExtDirect) {
         const prepared = preparedSnapshot(snapshot, item, target);
         videoRetries.set(id, (forceRefresh = false) =>
           enqueueItem(prepared, id, forceRefresh),
@@ -617,6 +628,15 @@ export function createExtensionDirectDelegation(
       }
     } else if (traits.browserFetchBlocked) {
       return blockForExtensionRequired();
+    }
+
+    if (options?.extensionOnly) {
+      videoStore.removeDownload(id);
+      archiveRetries.delete(id);
+      videoRetries.delete(id);
+      fileTaskSelections.delete(id);
+      sourceContexts.delete(id);
+      return { handled: true, accepted: false };
     }
 
     return { handled: false };

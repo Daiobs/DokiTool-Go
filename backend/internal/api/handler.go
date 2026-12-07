@@ -577,13 +577,52 @@ func (h *Handler) ParsePlatform(rawQuery string) string {
 	return h.catalog.PlatformForURL(InputURL(input))
 }
 
-var shareURL = regexp.MustCompile(`(?i)https?://[^\s"'<>\p{Han}\x{2014}\x{2018}-\x{201D}\x{2026}\x{203B}\x{3000}-\x{303F}\x{FE10}-\x{FE1F}\x{FE30}-\x{FE6F}\x{FF00}-\x{FFEF}]+`)
+var shareURL = regexp.MustCompile(`(?i)https?://[^\s"'<>\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}\p{So}\x{2014}\x{2018}-\x{201D}\x{2026}\x{203B}\x{2600}-\x{27BF}\x{3000}-\x{303F}\x{FE00}-\x{FE1F}\x{FE30}-\x{FE6F}\x{FF00}-\x{FFEF}\x{1F000}-\x{1FAFF}]+`)
+
+func stripZeroWidthChars(input string) string {
+	return strings.Map(func(r rune) rune {
+		if (r >= 0x200B && r <= 0x200F) || r == 0x2060 || r == 0xFEFF {
+			return -1
+		}
+		return r
+	}, input)
+}
+
+func trimTrailingURLPunctuation(raw string) string {
+	s := strings.TrimSpace(raw)
+	for len(s) > 0 {
+		trimmed := strings.TrimRight(s, "'\"`，。；,.;!?！？）")
+		if trimmed != s {
+			s = trimmed
+			continue
+		}
+		last := s[len(s)-1]
+		if last == ')' && strings.Count(s, ")") > strings.Count(s, "(") {
+			s = s[:len(s)-1]
+			continue
+		}
+		if last == ']' && strings.Count(s, "]") > strings.Count(s, "[") {
+			s = s[:len(s)-1]
+			continue
+		}
+		if last == '}' && strings.Count(s, "}") > strings.Count(s, "{") {
+			s = s[:len(s)-1]
+			continue
+		}
+		break
+	}
+	return s
+}
 
 func InputURL(input string) string {
 	if len(input) > 8192 {
 		return ""
 	}
-	return strings.TrimRight(shareURL.FindString(strings.TrimSpace(input)), "'\"，。；,.;!?！？）)")
+	cleaned := stripZeroWidthChars(strings.TrimSpace(input))
+	if cleaned == "" {
+		return ""
+	}
+	return trimTrailingURLPunctuation(shareURL.FindString(cleaned))
 }
 
 // PHP query variables use the last assignment and reject arrays where scalars

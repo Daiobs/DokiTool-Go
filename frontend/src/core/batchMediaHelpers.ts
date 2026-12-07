@@ -1,0 +1,791 @@
+/**
+ * Pure, host-free media analysis, capability classification, stats/filtering,
+ * and multi-format export helpers for the Web Batch Parser (`/batch/`).
+ *
+ * Strictly zero Vue/Pinia/DOM dependencies and zero platform-name hardcoding
+ * (100% driven by Unified-v1 delivery/metadata capabilities and extension state).
+ */
+import type {
+  Attachment,
+  MediaItem,
+  MediaSelection,
+  ReadyVariant,
+  UnifiedMedia,
+  YouTubeHelperState,
+} from "../types/media";
+import {
+  getDefaultDownloadTarget,
+  getDownloadTarget,
+  readyItem,
+  readyVariant,
+  resourceSource,
+  sourceRoutes,
+  sourceUrl,
+  type TargetContext,
+} from "../utils/mediaContract";
+import {
+  buildCanonicalVariantDescriptor,
+  buildDirectFileRoutesWithTbvideo,
+  inspectDirectFileExtensionTraits,
+  isAudioOnlyVariant,
+  resolvePreferredMediaTitle,
+  resolveVariantResolution,
+  resolveWhitelistedExtensionHlsRoutes,
+  resolveWhitelistedExtensionMuxSpec,
+  sortVariantsCanonical,
+} from "./media";
+import { shouldAutoUpgradeDefaultVariant } from "./media/variantDefaultUpgrade";
+import {
+  OFFSCREEN_KIND_BRIDGE_MATRIX,
+  hasClientExtensionCapability,
+} from "./extensionRelease";
+import { selectYouTubeMuxPair } from "../utils/youtube/muxSelector.js";
+
+export type BatchMediaKind = "video" | "image" | "album" | "live_photo" | "audio";
+
+export type BatchDeliveryMode =
+  | "direct_web"
+  | "extension_ready"
+  | "extension_required"
+  | "unavailable";
+
+export interface BatchExportResource {
+  url: string;
+  filenameHint: string;
+  itemType: MediaItem["type"];
+  qualityLabel: string;
+  browserDirect: boolean;
+}
+
+export interface BatchMediaAnalysis {
+  title: string;
+  author: string;
+  coverUrl: string;
+  primaryKind: BatchMediaKind;
+  hasVideo: boolean;
+  hasImage: boolean;
+  itemCount: number;
+  videoCount: number;
+  imageCount: number;
+  livePhotoCount: number;
+  audioCount: number;
+  subtitleCount: number;
+  durationSec: number;
+  qualityLabel: string;
+  deliveryMode: BatchDeliveryMode;
+  canDirectWebDownload: boolean;
+  canExtensionDownload: boolean;
+  requiresExtension: boolean;
+  primaryItem: MediaItem | null;
+  primarySelection: MediaSelection | null;
+  exportResources: BatchExportResource[];
+  primaryDirectUrl: string;
+}
+
+export interface BatchAnalyzeOptions {
+  extensionConnected: boolean;
+  extensionVersion?: string;
+  extensionCapabilities?: readonly string[];
+  apiOrigin?: string;
+}
+
+function sanitizeExportFilename(raw: string, ext: string): string {
+  const cleaned = String(raw || "media")
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+  const base = cleaned || "media";
+  return `${base}.${ext}`;
+}
+
+function formatResolutionBadge(variant: ReadyVariant | null | undefined): string {
+  if (!variant) return "";
+  const res = resolveVariantResolution(variant);
+  if (res.resolutionTier >= 2160) {
+    return res.fps >= 50 ? `4K${Math.round(res.fps)}` : "4K";
+  }
+  if (res.resolutionTier > 0) {
+    const fpsTag = res.fps >= 50 ? `${Math.round(res.fps)}` : "";
+    return `${res.resolutionTier}p${fpsTag}`;
+  }
+  if (variant.label?.trim()) return variant.label.trim();
+  return "";
+}
+
+function isPlaceholderHelperUrl(raw: string): boolean {
+  return /[?&]helper_required=/i.test(raw);
+}
+
+/**
+ * Picks the best default variant selection for a batch item, aligning with
+ * single-link quality upgrade rules (e.g. YouTube 4K60/1080p lossless mux,
+ * Bilibili 1080p DASH mux, Pinterest/X adaptive HLS when extension is connected).
+ */
+export function selectBestBatchVariant(
+  item: MediaItem,
+  attachments: ReadonlyArray<Attachment>,
+  options: BatchAnalyzeOptions,
+  ytHelper?: YouTubeHelperState,
+): {
+  selection: MediaSelection | null;
+  variant: ReadyVariant | null;
+  needsExtension: boolean;
+  extensionReady: boolean;
+} {
+  if (!readyItem(item)) {
+    return {
+      selection: null,
+      variant: null,
+      needsExtension: false,
+      extensionReady: false,
+    };
+  }
+
+  const extEnv = {
+    extensionConnected: options.extensionConnected,
+    extensionVersion: options.extensionVersion || "",
+    extensionCapabilities: [...(options.extensionCapabilities ?? [])],
+  };
+  const hasMuxCap = hasClientExtensionCapability(
+    extEnv,
+    OFFSCREEN_KIND_BRIDGE_MATRIX.dash_mux.requiredCapability,
+  );
+  const hasHlsCap = hasClientExtensionCapability(
+    extEnv,
+    OFFSCREEN_KIND_BRIDGE_MATRIX.hls.requiredCapability,
+  );
+  const hasYtMuxCap = hasClientExtensionCapability(
+    extEnv,
+    OFFSCREEN_KIND_BRIDGE_MATRIX.youtube_mux.requiredCapability,
+  );
+  const apiContext: TargetContext = {
+    apiOrigin: options.apiOrigin,
+    allowAdaptiveHls: hasHlsCap,
+  };
+
+  const readyVariants = item.variants.filter(readyVariant);
+  if (readyVariants.length === 0) {
+    return {
+      selection: null,
+      variant: null,
+      needsExtension: false,
+      extensionReady: false,
+    };
+  }
+
+  type ScoredOpt = {
+    variant: ReadyVariant;
+    downloadable: boolean;
+    extensionMux: boolean;
+    extensionHls: boolean;
+    clientSplitMux: boolean;
+    isAudioOnly: boolean;
+    requiresExtension: boolean;
+    sourceId?: string;
+  };
+
+  const unsortedScored: ScoredOpt[] = readyVariants.map((variant) => {
+    const audioOnly = isAudioOnlyVariant(variant);
+    if (variant.delivery.kind === "mux") {
+      const muxSpec = resolveWhitelistedExtensionMuxSpec(
+        variant,
+        apiContext,
+        undefined,
+        { itemDurationMs: item.duration_ms },
+      );
+      const ready = Boolean(muxSpec && hasMuxCap);
+      return {
+        variant,
+        downloadable: ready,
+        extensionMux: ready,
+        extensionHls: false,
+        clientSplitMux: false,
+        isAudioOnly: audioOnly,
+        requiresExtension: true,
+      };
+    }
+    if (variant.delivery.kind === "hls" && variant.delivery.scope !== "single") {
+      const hlsRoutes = resolveWhitelistedExtensionHlsRoutes(variant, apiContext);
+      const ready = Boolean(hlsRoutes && hlsRoutes.length > 0 && hasHlsCap);
+      return {
+        variant,
+        downloadable: ready,
+        extensionMux: false,
+        extensionHls: ready,
+        clientSplitMux: false,
+        isAudioOnly: audioOnly,
+        requiresExtension: true,
+      };
+    }
+    if (variant.delivery.kind === "pair") {
+      return {
+        variant,
+        downloadable: true,
+        extensionMux: false,
+        extensionHls: false,
+        clientSplitMux: false,
+        isAudioOnly: false,
+        requiresExtension: false,
+      };
+    }
+    if (variant.delivery.kind === "file") {
+      const src = variant.delivery.sources[0];
+      const url = src ? sourceUrl(src, apiContext) : "";
+      if (!url || isPlaceholderHelperUrl(url)) {
+        return {
+          variant,
+          downloadable: false,
+          extensionMux: false,
+          extensionHls: false,
+          clientSplitMux: false,
+          isAudioOnly: audioOnly,
+          requiresExtension: true,
+        };
+      }
+      // Split video-only stream (e.g. YouTube 1080p/4K60)
+      if (variant.metadata?.has_audio === false && item.type === "video") {
+        const pair =
+          ytHelper?.status === "ready"
+            ? selectYouTubeMuxPair(variant, readyVariants, [...attachments])
+            : { ok: false as const };
+        const canSplitMux = Boolean(pair.ok && hasYtMuxCap);
+        return {
+          variant,
+          downloadable: canSplitMux,
+          extensionMux: false,
+          extensionHls: false,
+          clientSplitMux: canSplitMux,
+          isAudioOnly: false,
+          requiresExtension: true,
+          sourceId: src?.id,
+        };
+      }
+      const routes = src
+        ? buildDirectFileRoutesWithTbvideo(
+            sourceRoutes(src, apiContext),
+            item,
+            src.id,
+          )
+        : [];
+      const traits = inspectDirectFileExtensionTraits({
+        routes,
+        item,
+        source: src,
+        context: apiContext,
+      });
+      const requiresExt = traits.requiresRefererOrBlockedFetch;
+      return {
+        variant,
+        downloadable: requiresExt
+          ? options.extensionConnected && traits.whitelistedForExtension
+          : true,
+        extensionMux: false,
+        extensionHls: false,
+        clientSplitMux: false,
+        isAudioOnly: audioOnly,
+        requiresExtension: requiresExt,
+        sourceId: src?.id,
+      };
+    }
+    return {
+      variant,
+      downloadable: true,
+      extensionMux: false,
+      extensionHls: false,
+      clientSplitMux: false,
+      isAudioOnly: audioOnly,
+      requiresExtension: false,
+    };
+  });
+
+  const scored = sortVariantsCanonical(unsortedScored, (opt, originalIndex) =>
+    buildCanonicalVariantDescriptor({
+      variant: opt.variant,
+      downloadable: opt.downloadable,
+      isAudioOnly: opt.isAudioOnly,
+      effectiveHasAudio:
+        opt.isAudioOnly ||
+        opt.extensionMux ||
+        opt.clientSplitMux ||
+        opt.variant.delivery.kind === "mux" ||
+        opt.variant.metadata?.has_audio !== false,
+      originalIndex,
+    }),
+  );
+
+  const defaultOpt = item.default
+    ? scored.find((opt) => opt.variant.id === item.default!.variant_id) ?? null
+    : null;
+  const bestDownloadable =
+    scored.find((opt) => opt.downloadable && !opt.isAudioOnly) ??
+    scored.find((opt) => opt.downloadable) ??
+    null;
+
+  let chosen: ScoredOpt | null = null;
+  if (defaultOpt && shouldAutoUpgradeDefaultVariant(defaultOpt, bestDownloadable)) {
+    chosen = bestDownloadable;
+  } else if (defaultOpt && defaultOpt.downloadable) {
+    chosen = defaultOpt;
+  } else if (bestDownloadable) {
+    chosen = bestDownloadable;
+  } else {
+    // Fallback to highest-ranked non-audio variant so UI still shows honest resolution + "Install Extension" CTA
+    chosen =
+      defaultOpt ??
+      scored.find((opt) => !opt.isAudioOnly) ??
+      scored[0] ??
+      null;
+  }
+
+  if (!chosen) {
+    return {
+      selection: null,
+      variant: null,
+      needsExtension: false,
+      extensionReady: false,
+    };
+  }
+
+  const sourceId =
+    chosen.sourceId ??
+    (chosen.variant.id === item.default?.variant_id
+      ? item.default?.source_id
+      : undefined);
+
+  return {
+    selection: {
+      variant_id: chosen.variant.id,
+      ...(sourceId ? { source_id: sourceId } : {}),
+    },
+    variant: chosen.variant,
+    needsExtension: chosen.requiresExtension,
+    extensionReady: chosen.requiresExtension && chosen.downloadable,
+  };
+}
+
+function extractCoverUrl(media: UnifiedMedia, primaryItem: MediaItem | null): string {
+  if (primaryItem?.cover?.url && /^https?:\/\//i.test(primaryItem.cover.url)) {
+    return primaryItem.cover.url;
+  }
+  for (const item of media.items) {
+    if (item.cover?.url && /^https?:\/\//i.test(item.cover.url)) {
+      return item.cover.url;
+    }
+    if (item.type === "image" && readyItem(item)) {
+      const target = getDefaultDownloadTarget(item);
+      if (target.kind === "file" && /^https?:\/\//i.test(target.url)) {
+        return target.url;
+      }
+    }
+    if (item.type === "live_photo" && readyItem(item)) {
+      const v = item.variants.find(readyVariant);
+      if (v && v.delivery.kind === "pair") {
+        const imgRes = v.delivery.resources.find((r) => r.role === "image");
+        const src = imgRes ? resourceSource(imgRes) : undefined;
+        if (src?.url && /^https?:\/\//i.test(src.url)) return src.url;
+      }
+    }
+  }
+  return "";
+}
+
+function collectExportResources(
+  media: UnifiedMedia,
+  title: string,
+  options: BatchAnalyzeOptions,
+  ytHelper?: YouTubeHelperState,
+): BatchExportResource[] {
+  const apiContext: TargetContext = { apiOrigin: options.apiOrigin };
+  const resources: BatchExportResource[] = [];
+  const seen = new Set<string>();
+  const total = media.items.length;
+
+  media.items.forEach((item, idx) => {
+    if (!readyItem(item)) return;
+    const picked = selectBestBatchVariant(
+      item,
+      media.attachments ?? [],
+      options,
+      ytHelper,
+    );
+    const qualityLabel = formatResolutionBadge(picked.variant);
+    const suffix = total > 1 ? `_${String(idx + 1).padStart(2, "0")}` : "";
+
+    if (picked.variant?.delivery.kind === "pair") {
+      for (const res of picked.variant.delivery.resources) {
+        const src = resourceSource(res, apiContext);
+        if (!src) continue;
+        const url = sourceUrl(src, apiContext);
+        if (!url || isPlaceholderHelperUrl(url) || seen.has(url)) continue;
+        seen.add(url);
+        const ext = res.role === "image" ? "jpg" : "mp4";
+        resources.push({
+          url,
+          filenameHint: sanitizeExportFilename(`${title}${suffix}`, ext),
+          itemType: res.role === "image" ? "image" : "video",
+          qualityLabel,
+          browserDirect: src.browser_fetch !== "blocked",
+        });
+      }
+      return;
+    }
+
+    const target = getDownloadTarget(item, picked.selection, {
+      ...apiContext,
+      allowAdaptiveHls: true,
+    });
+    if (target.kind === "file") {
+      if (!isPlaceholderHelperUrl(target.url) && !seen.has(target.url)) {
+        seen.add(target.url);
+        const ext =
+          target.variant.metadata?.extension ||
+          (item.type === "image" ? "jpg" : item.type === "audio" ? "m4a" : "mp4");
+        resources.push({
+          url: target.url,
+          filenameHint: sanitizeExportFilename(`${title}${suffix}`, ext),
+          itemType: item.type,
+          qualityLabel,
+          browserDirect: target.source.browser_fetch !== "blocked",
+        });
+      }
+      return;
+    }
+
+    // Fallback: if default variant is a playable file (e.g. 360p or non-mux direct file)
+    const fallback = getDefaultDownloadTarget(item, apiContext);
+    if (
+      fallback.kind === "file" &&
+      !isPlaceholderHelperUrl(fallback.url) &&
+      !seen.has(fallback.url)
+    ) {
+      seen.add(fallback.url);
+      const ext =
+        fallback.variant.metadata?.extension ||
+        (item.type === "image" ? "jpg" : item.type === "audio" ? "m4a" : "mp4");
+      resources.push({
+        url: fallback.url,
+        filenameHint: sanitizeExportFilename(`${title}${suffix}`, ext),
+        itemType: item.type,
+        qualityLabel: formatResolutionBadge(fallback.variant),
+        browserDirect: fallback.source.browser_fetch !== "blocked",
+      });
+    }
+  });
+
+  return resources;
+}
+
+export function analyzeBatchMedia(
+  media: UnifiedMedia,
+  options: BatchAnalyzeOptions,
+): BatchMediaAnalysis {
+  const ytHelper = (media.extra as Record<string, unknown> | undefined)
+    ?.youtube_helper as YouTubeHelperState | undefined;
+
+  const primaryItem =
+    media.items.find((it) => it.id === media.default_item_id) ??
+    media.items.find(readyItem) ??
+    media.items[0] ??
+    null;
+
+  let videoCount = 0;
+  let imageCount = 0;
+  let livePhotoCount = 0;
+  let audioCount = 0;
+  for (const item of media.items) {
+    if (item.type === "video") videoCount++;
+    else if (item.type === "image") imageCount++;
+    else if (item.type === "live_photo") livePhotoCount++;
+    else if (item.type === "audio") audioCount++;
+  }
+  const subtitleCount = (media.attachments ?? []).filter(
+    (att) => att.role === "subtitle",
+  ).length;
+
+  let primaryKind: BatchMediaKind = "video";
+  if (videoCount > 0) {
+    primaryKind = "video";
+  } else if (livePhotoCount > 0) {
+    primaryKind = "live_photo";
+  } else if (imageCount > 1) {
+    primaryKind = "album";
+  } else if (imageCount === 1) {
+    primaryKind = "image";
+  } else if (audioCount > 0) {
+    primaryKind = "audio";
+  }
+
+  const title = resolvePreferredMediaTitle({
+    isSingleItem: media.items.length <= 1,
+    itemCount: media.items.length,
+    workTitle: media.title,
+    workDescription: media.description,
+    itemTitle: primaryItem?.title,
+    authorName: media.author?.name,
+    fallback: media.content_id || media.platform || "media",
+  });
+
+  const picked = primaryItem
+    ? selectBestBatchVariant(
+        primaryItem,
+        media.attachments ?? [],
+        options,
+        ytHelper,
+      )
+    : {
+        selection: null,
+        variant: null,
+        needsExtension: false,
+        extensionReady: false,
+      };
+
+  const durationMs =
+    (picked.variant?.metadata?.duration_ms ?? primaryItem?.duration_ms ?? 0);
+  const durationSec =
+    Number.isFinite(durationMs) && durationMs > 0 ? Math.round(durationMs / 1000) : 0;
+
+  let deliveryMode: BatchDeliveryMode = "unavailable";
+  if (primaryItem && readyItem(primaryItem) && picked.variant) {
+    if (!picked.needsExtension) {
+      deliveryMode = "direct_web";
+    } else if (picked.extensionReady) {
+      deliveryMode = "extension_ready";
+    } else {
+      deliveryMode = "extension_required";
+    }
+  } else if (primaryItem?.state === "deferred") {
+    deliveryMode = "direct_web";
+  }
+
+  const exportResources = collectExportResources(media, title, options, ytHelper);
+  const primaryDirectUrl = exportResources[0]?.url ?? "";
+
+  return {
+    title,
+    author: media.author?.name?.trim() || "",
+    coverUrl: extractCoverUrl(media, primaryItem),
+    primaryKind,
+    hasVideo: videoCount > 0 || livePhotoCount > 0,
+    hasImage: imageCount > 0 || livePhotoCount > 0,
+    itemCount: media.items.length,
+    videoCount,
+    imageCount,
+    livePhotoCount,
+    audioCount,
+    subtitleCount,
+    durationSec,
+    qualityLabel: formatResolutionBadge(picked.variant),
+    deliveryMode,
+    canDirectWebDownload: deliveryMode === "direct_web",
+    canExtensionDownload:
+      options.extensionConnected &&
+      (deliveryMode === "extension_ready" || deliveryMode === "direct_web"),
+    requiresExtension: deliveryMode === "extension_required",
+    primaryItem,
+    primarySelection: picked.selection,
+    exportResources,
+    primaryDirectUrl,
+  };
+}
+
+export type BatchExportFormat = "urls" | "markdown" | "aria2" | "json" | "txt";
+
+export interface BatchExportRecord {
+  sourceUrl: string;
+  platform: string;
+  platformLabel: string;
+  title: string;
+  author: string;
+  qualityLabel: string;
+  resources: BatchExportResource[];
+}
+
+export function formatBatchExport(
+  records: ReadonlyArray<BatchExportRecord>,
+  format: BatchExportFormat,
+): string {
+  const withResources = records.filter((rec) => rec.resources.length > 0);
+  if (withResources.length === 0) return "";
+
+  switch (format) {
+    case "urls":
+      return withResources
+        .flatMap((rec) => rec.resources.map((r) => r.url))
+        .join("\n");
+
+    case "markdown":
+      return withResources
+        .flatMap((rec) =>
+          rec.resources.map((res, idx) => {
+            const label =
+              rec.resources.length > 1
+                ? `${rec.title} (#${idx + 1})`
+                : rec.title;
+            const safeLabel = label.replace(/[\[\]]/g, "");
+            const meta = [rec.platformLabel, res.qualityLabel]
+              .filter(Boolean)
+              .join(" · ");
+            return `- [${safeLabel}](${res.url})${meta ? ` — ${meta}` : ""}`;
+          }),
+        )
+        .join("\n");
+
+    case "aria2":
+      return withResources
+        .flatMap((rec) =>
+          rec.resources.map((res) => `${res.url}\n  out=${res.filenameHint}`),
+        )
+        .join("\n");
+
+    case "json":
+      return JSON.stringify(
+        {
+          exported_by: "DokiTool Web Batch Parser",
+          count: withResources.length,
+          items: withResources.map((rec) => ({
+            source_url: rec.sourceUrl,
+            platform: rec.platform,
+            title: rec.title,
+            author: rec.author || undefined,
+            quality: rec.qualityLabel || undefined,
+            resources: rec.resources.map((r) => ({
+              url: r.url,
+              filename: r.filenameHint,
+              type: r.itemType,
+              browser_direct: r.browserDirect,
+            })),
+          })),
+        },
+        null,
+        2,
+      );
+
+    case "txt":
+      return withResources
+        .map((rec, idx) => {
+          const header = `[${idx + 1}] ${rec.title}${rec.platformLabel ? ` (${rec.platformLabel})` : ""}${rec.qualityLabel ? ` [${rec.qualityLabel}]` : ""}`;
+          const urls = rec.resources.map((r) => `  ${r.url}`).join("\n");
+          return `${header}\n  Source: ${rec.sourceUrl}\n${urls}`;
+        })
+        .join("\n\n");
+  }
+}
+
+export type BatchItemStatus =
+  | "queued"
+  | "waiting"
+  | "parsing"
+  | "success"
+  | "failed"
+  | "timeout"
+  | "skipped";
+
+export type BatchFilterKey =
+  | "all"
+  | "success"
+  | "failed"
+  | "timeout"
+  | "skipped"
+  | "video"
+  | "image"
+  | `platform:${string}`;
+
+export interface BatchFilterableItem {
+  status: BatchItemStatus;
+  platform: string;
+  platformLabel: string;
+  analysis?: BatchMediaAnalysis | null;
+}
+
+export interface BatchSummaryStats {
+  total: number;
+  queued: number;
+  active: number;
+  success: number;
+  failed: number;
+  timeout: number;
+  skipped: number;
+  video: number;
+  image: number;
+  platforms: Array<{ id: string; label: string; count: number }>;
+}
+
+export function computeBatchStats(
+  items: ReadonlyArray<BatchFilterableItem>,
+): BatchSummaryStats {
+  let queued = 0;
+  let active = 0;
+  let success = 0;
+  let failed = 0;
+  let timeout = 0;
+  let skipped = 0;
+  let video = 0;
+  let image = 0;
+  const platformMap = new Map<string, { id: string; label: string; count: number }>();
+
+  for (const item of items) {
+    if (item.status === "queued") queued++;
+    else if (item.status === "waiting" || item.status === "parsing") active++;
+    else if (item.status === "success") {
+      success++;
+      if (item.analysis?.hasVideo) video++;
+      if (item.analysis?.hasImage) image++;
+    } else if (item.status === "failed") failed++;
+    else if (item.status === "timeout") timeout++;
+    else if (item.status === "skipped") skipped++;
+
+    const pid = String(item.platform || "generic").toLowerCase();
+    const existing = platformMap.get(pid);
+    if (existing) {
+      existing.count++;
+    } else {
+      platformMap.set(pid, {
+        id: pid,
+        label: item.platformLabel || pid,
+        count: 1,
+      });
+    }
+  }
+
+  return {
+    total: items.length,
+    queued,
+    active,
+    success,
+    failed,
+    timeout,
+    skipped,
+    video,
+    image,
+    platforms: [...platformMap.values()],
+  };
+}
+
+export function filterBatchItems<T extends BatchFilterableItem>(
+  items: ReadonlyArray<T>,
+  filter: BatchFilterKey,
+): T[] {
+  if (filter === "all") return [...items];
+  if (filter === "success") return items.filter((it) => it.status === "success");
+  if (filter === "failed") return items.filter((it) => it.status === "failed");
+  if (filter === "timeout") return items.filter((it) => it.status === "timeout");
+  if (filter === "skipped") return items.filter((it) => it.status === "skipped");
+  if (filter === "video") {
+    return items.filter(
+      (it) => it.status === "success" && Boolean(it.analysis?.hasVideo),
+    );
+  }
+  if (filter === "image") {
+    return items.filter(
+      (it) => it.status === "success" && Boolean(it.analysis?.hasImage),
+    );
+  }
+  if (filter.startsWith("platform:")) {
+    const target = filter.slice("platform:".length).toLowerCase();
+    return items.filter(
+      (it) => String(it.platform || "generic").toLowerCase() === target,
+    );
+  }
+  return [...items];
+}

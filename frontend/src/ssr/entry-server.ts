@@ -4,6 +4,7 @@ import type { AppLocale } from '../types/api'
 import { createHomeApp } from './createHomeApp'
 import { getAllSsgRoutes } from '../seo/routes'
 import {
+  buildBatchHeadMeta,
   buildExtensionHeadMeta,
   buildHomeHeadMeta,
   buildPlatformHeadMeta,
@@ -16,7 +17,7 @@ export { getAllSsgRoutes }
 
 export async function renderPage(options: {
   locale?: AppLocale
-  routeKind?: 'home' | 'platform' | 'extension'
+  routeKind?: 'home' | 'platform' | 'extension' | 'batch'
   platformId?: CorePlatformId | null
   extensionSha256?: string | null
   extensionZipBytes?: number | null
@@ -24,6 +25,28 @@ export async function renderPage(options: {
   const locale: AppLocale = options.locale === 'en' ? 'en' : 'zh-CN'
   const platformId = options.platformId ?? null
   const routeKind = options.routeKind ?? (platformId ? 'platform' : 'home')
+
+  if (routeKind === 'batch') {
+    const batchMod = await import('../components/BatchParsePage.vue')
+    const markup = await renderToString(
+      createHomeApp({
+        prerendered: true,
+        locale,
+        isDark: false,
+        inputUrl: '',
+        batchInputText: '',
+        routeKind: 'batch',
+        platformId: null,
+        platformLanding: null,
+        platformLandingComponent: null,
+        batchPageComponent: batchMod.default,
+      }),
+    )
+    return {
+      markup,
+      head: buildBatchHeadMeta(locale),
+    }
+  }
 
   if (routeKind === 'extension') {
     const guideMod = await import('../components/ExtensionGuidePage.vue')

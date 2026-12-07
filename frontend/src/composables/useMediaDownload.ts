@@ -195,6 +195,7 @@ export function useMediaDownload({
 
   const {
     snapshotItem,
+    snapshotFromMedia,
     refreshable,
     fileSelectionKey,
     snapshotTarget,
@@ -948,6 +949,7 @@ export function useMediaDownload({
     selection,
     apiContext,
     snapshotItem,
+    snapshotFromMedia,
     snapshotTarget,
     isExtensionConnected: async () => {
       if (!hasExternalExtensionRuntime()) return false;

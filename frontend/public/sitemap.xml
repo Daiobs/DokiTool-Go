@@ -13,6 +13,18 @@
     <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/" />
   </url>
   <url>
+    <loc>https://snap.dokitool.com/batch/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/batch/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/batch/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/batch/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/en/batch/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/batch/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/batch/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/batch/" />
+  </url>
+  <url>
     <loc>https://snap.dokitool.com/extension/</loc>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/extension/" />
     <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/extension/" />

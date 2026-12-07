@@ -8,6 +8,7 @@ import {
   resolvePreferredMediaTitle,
 } from "../../core/media";
 import type {
+  Attachment,
   DownloadTask,
   MediaItem,
   MediaSelection,
@@ -15,6 +16,7 @@ import type {
   Source,
   ToastType,
   UnifiedMedia,
+  YouTubeHelperState,
 } from "../../types/media";
 import { buildMediaFilename } from "../../utils/videoFilename";
 import { linkAbortSignals } from "../../downloads/buffered";
@@ -95,6 +97,8 @@ export interface ItemSnapshot {
   platform?: string;
   refreshUrl?: string;
   hasClientHelper?: boolean;
+  youtubeHelper?: YouTubeHelperState;
+  attachments?: Attachment[];
   isAttachment?: boolean;
   attachmentId?: string;
   resource?: {
@@ -790,8 +794,60 @@ export function createSnapshotHelpers(deps: {
     return { item, target };
   }
 
+  const snapshotFromMedia = (
+    media: UnifiedMedia,
+    item: MediaItem,
+    choice: MediaSelection | null = null,
+    version = Date.now(),
+  ): ItemSnapshot => {
+    let pinnedChoice =
+      choice ||
+      (item.default
+        ? {
+            variant_id: item.default.variant_id,
+            source_id: item.default.source_id,
+          }
+        : null);
+    if (pinnedChoice && !pinnedChoice.source_id && readyItem(item)) {
+      const variant = item.variants.find(
+        (candidate) => candidate.id === pinnedChoice!.variant_id,
+      );
+      if (readyVariant(variant) && variant.delivery.kind === "file") {
+        const sources = variant.delivery.sources;
+        if ((choice || sources.length === 1) && sources[0]?.id) {
+          pinnedChoice = { ...pinnedChoice, source_id: sources[0].id };
+        }
+      }
+    }
+    const ytHelper = (media.extra as Record<string, unknown> | undefined)
+      ?.youtube_helper as YouTubeHelperState | undefined;
+    const hasClientHelper = Boolean(ytHelper);
+    const refreshUrl =
+      media.refresh_url?.trim() ||
+      (hasClientHelper ? media.source_url?.trim() : "") ||
+      undefined;
+    return freeze({
+      item,
+      choice: pinnedChoice,
+      pinned: Boolean(choice?.source_id),
+      selectionKey: JSON.stringify([version, item.id, pinnedChoice]),
+      title: media.title,
+      description: media.description,
+      author: media.author?.name,
+      contentId: media.content_id,
+      total: media.items?.length ?? 1,
+      platform: media.platform,
+      ...(refreshUrl ? { refreshUrl } : {}),
+      hasClientHelper,
+      ...(ytHelper ? { youtubeHelper: ytHelper } : {}),
+      ...(media.attachments?.length ? { attachments: media.attachments } : {}),
+      version,
+    });
+  };
+
   return {
     snapshotItem,
+    snapshotFromMedia,
     refreshable,
     fileSelectionKey,
     snapshotTarget,

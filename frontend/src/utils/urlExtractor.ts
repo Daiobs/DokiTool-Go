@@ -2,55 +2,110 @@
  * Pure share-text URL extractor for messy mobile & desktop clipboard payloads
  * (Douyin, Xiaohongshu, Kuaishou, Bilibili, TikTok, X, YouTube, etc.).
  *
+ * Domain matching is derived from `PLATFORM_DOMAIN_SPECS` SSOT (preserving
+ * the frozen gateway exclusion for `xhs.com` and dropping unregistered domains).
+ *
  * Handles:
  * - Zero-width / invisible format characters (`\u200B`, `\uFEFF`, `\u2060`, etc.)
- * - Adjacent Emoji / pictographs (`https://xhslink.com/a/abc🔥`)
- * - Trailing ASCII & CJK punctuation (`.,;!?)}\]}'":`)
- * - Scheme-less known platform short links (`v.douyin.com/xxxx/`, `xhslink.com/a/xxxx`, `b23.tv/xxxx`, etc.)
+ * - Hard-wrapped multi-line share URLs (e.g., Xiaohongshu `...\n?source=webshare&xsec_token=...`)
+ * - Adjacent Emoji / pictographs / CJK / Hiragana / Katakana / Hangul
+ * - Trailing ASCII & CJK punctuation (`.,;!?:`'"\`) while preserving balanced brackets
+ * - Scheme-less known platform short links derived from `PLATFORM_DOMAIN_SPECS`
  * - Multi-URL chat snippets: prefers the first recognized supported-platform URL
  *   over unrelated links (e.g., ads or profiles before the media share link).
  */
+import {
+  PLATFORM_DOMAIN_SPECS,
+  matchPlatformDomainHost,
+} from "../core/platformDomains";
 
 const ZERO_WIDTH_RE = /[\u200B-\u200D\u200E\u200F\u2060\uFEFF]/g;
 
-// Match http(s) URLs while stopping before whitespace, quotes/brackets, CJK/fullwidth punctuation,
-// or Emoji pictographs so adjacent emojis do not corrupt the URL path/token.
+// Match http(s) URLs while stopping before whitespace, quotes/brackets, CJK/Kana/Hangul,
+// fullwidth punctuation, or Emoji pictographs so adjacent text/emojis never corrupt URLs.
 const EXPLICIT_URL_RE =
-  /https?:\/\/[^\s<>"'\p{Script=Han}\p{Extended_Pictographic}\u2014\u2018-\u201D\u2026\u203B\u3000-\u303F\uFE00-\uFE0F\uFE10-\uFE1F\uFE30-\uFE6F\uFF00-\uFFEF]+/giu;
+  /https?:\/\/[^\s<>"'\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Extended_Pictographic}\u2014\u2018-\u201D\u2026\u203B\u2600-\u27BF\u3000-\u303F\uFE00-\uFE0F\uFE10-\uFE1F\uFE30-\uFE6F\uFF00-\uFFEF]+/giu;
 
-// Known share short-link & primary platform hosts that users frequently paste without `https://`.
-const SCHEMELESS_SHORT_RE =
-  /(?:^|[\s:：,，;；(\[（【])((?:(?:www|m|v|h5|vm|vt|mobile|share|live)\.)?(?:douyin\.com|iesdouyin\.com|kuaishou\.com|chenzhongtech\.com|bilibili\.com|b23\.tv|xiaohongshu\.com|xhslink\.com|toutiao\.com|weibo\.com|weibo\.cn|pipix\.com|ippzone\.com|xiaochuankeji\.cn|pinterest\.com|pin\.it|tiktok\.com|x\.com|twitter\.com|t\.co|youtube\.com|youtu\.be|instagram\.com|instagr\.am|facebook\.com|fb\.watch|tumblr\.com)\/[^\s<>"'\p{Script=Han}\p{Extended_Pictographic}\u2014\u2018-\u201D\u2026\u203B\u3000-\u303F\uFE00-\uFE0F\uFE10-\uFE1F\uFE30-\uFE6F\uFF00-\uFFEF]+)/giu;
+const URL_CONTINUATION_TAIL_RE =
+  /(?:https?:\/\/|(?:\b(?:www|m|v|h5|vm|vt|mobile|share|live)\.)?[a-z0-9.-]+\.[a-z]{2,}\/)[^\s<>"']*$/i;
 
-const PREFERRED_PLATFORM_SUFFIXES = [
-  "douyin.com",
-  "iesdouyin.com",
-  "kuaishou.com",
-  "chenzhongtech.com",
-  "bilibili.com",
-  "b23.tv",
-  "xiaohongshu.com",
-  "xhslink.com",
-  "toutiao.com",
-  "weibo.com",
-  "weibo.cn",
-  "pipix.com",
-  "ippzone.com",
-  "xiaochuankeji.cn",
-  "pinterest.com",
-  "pin.it",
-  "tiktok.com",
-  "x.com",
-  "twitter.com",
-  "t.co",
-  "youtube.com",
-  "youtu.be",
-  "instagram.com",
-  "instagr.am",
-  "facebook.com",
-  "fb.watch",
-  "tumblr.com",
-] as const;
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildSchemelessHostRegex(): RegExp {
+  const suffixSet = new Set<string>();
+  const exactSet = new Set<string>();
+  for (const spec of PLATFORM_DOMAIN_SPECS) {
+    for (const d of spec.domains ?? []) {
+      suffixSet.add(d.toLowerCase());
+    }
+    for (const d of spec.exactDomains ?? []) {
+      exactSet.add(d.toLowerCase());
+    }
+  }
+  const suffixAlt = [...suffixSet]
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegExp)
+    .join("|");
+  const exactAlt = [...exactSet]
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegExp)
+    .join("|");
+  const hostPattern = exactAlt
+    ? `(?:(?:${exactAlt})|(?:(?:[a-z0-9-]+\\.)?(?:${suffixAlt})))`
+    : `(?:(?:[a-z0-9-]+\\.)?(?:${suffixAlt}))`;
+  return new RegExp(
+    `(?:^|[\\s:：,，;；(\\[（【])(${hostPattern}\\/[^\\s<>"'\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\p{Extended_Pictographic}\\u2014\\u2018-\\u201D\\u2026\\u203B\\u2600-\\u27BF\\u3000-\\u303F\\uFE00-\\uFE0F\\uFE10-\\uFE1F\\uFE30-\\uFE6F\\uFF00-\\uFFEF]+)`,
+    "giu",
+  );
+}
+
+const SCHEMELESS_SHORT_RE = buildSchemelessHostRegex();
+const STARTS_WITH_NEW_URL_RE = new RegExp(
+  `^(?:https?:\\/\\/|${(() => {
+    const hosts: string[] = [];
+    for (const spec of PLATFORM_DOMAIN_SPECS) {
+      for (const d of spec.exactDomains ?? []) hosts.push(escapeRegExp(d.toLowerCase()));
+      for (const d of spec.domains ?? []) hosts.push(`(?:[a-z0-9-]+\\.)?${escapeRegExp(d.toLowerCase())}`);
+    }
+    return hosts.join("|");
+  })()}\\/)`,
+  "i",
+);
+
+function healSingleShareWrap(raw: string): string {
+  if (!raw.includes("\n") && !raw.includes("\r")) return raw;
+  const lines = raw.split(/\r?\n/);
+  const merged: string[] = [];
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      merged.push("");
+      continue;
+    }
+    if (merged.length > 0 && merged[merged.length - 1]) {
+      const prev = merged[merged.length - 1];
+      const prevTailMatch = URL_CONTINUATION_TAIL_RE.exec(prev);
+      if (prevTailMatch && !STARTS_WITH_NEW_URL_RE.test(trimmed)) {
+        const prevUrl = prevTailMatch[0];
+        const prevEndsContinuation = /[?&=/%]$/.test(prevUrl);
+        const nextStartsQueryCont =
+          prevUrl.includes("?") &&
+          /^(?:&[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+=[^\s<>"']*)/.test(trimmed);
+        const nextStartsAsciiToken =
+          prevEndsContinuation &&
+          /^[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+/.test(trimmed);
+        if (nextStartsQueryCont || nextStartsAsciiToken) {
+          merged[merged.length - 1] = `${prev}${trimmed}`;
+          continue;
+        }
+      }
+    }
+    merged.push(trimmed);
+  }
+  return merged.join("\n");
+}
 
 function stripTrailingPunctuation(raw: string): string {
   let text = raw.trim();
@@ -108,9 +163,7 @@ function normalizeCandidate(candidate: string): string | null {
 function isPreferredPlatformHost(urlStr: string): boolean {
   try {
     const host = new URL(urlStr).hostname.toLowerCase().replace(/\.+$/, "");
-    return PREFERRED_PLATFORM_SUFFIXES.some(
-      (suffix) => host === suffix || host.endsWith(`.${suffix}`),
-    );
+    return matchPlatformDomainHost(host) !== null;
   } catch {
     return false;
   }
@@ -122,8 +175,9 @@ function isPreferredPlatformHost(urlStr: string): boolean {
  * can apply standard validation and error reporting.
  */
 export function extractShareUrl(rawInput: string | null | undefined): string {
-  const raw = String(rawInput ?? "").replace(ZERO_WIDTH_RE, "").trim();
-  if (!raw) return "";
+  const cleaned = String(rawInput ?? "").replace(ZERO_WIDTH_RE, "").trim();
+  if (!cleaned) return "";
+  const raw = healSingleShareWrap(cleaned);
 
   const candidates: string[] = [];
   const seen = new Set<string>();

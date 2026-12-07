@@ -113,6 +113,7 @@ export async function analyzeDistLoadBudget(
   const extensionModalKey = "src/components/ExtensionDownloadModal.vue";
   const platformLandingSectionKey = "src/components/PlatformLandingSection.vue";
   const extensionGuidePageKey = "src/components/ExtensionGuidePage.vue";
+  const batchParsePageKey = "src/components/BatchParsePage.vue";
   const platformLandingZhKey = "src/seo/platformLandingContent.zh.ts";
   const platformLandingEnKey = "src/seo/platformLandingContent.en.ts";
 
@@ -158,6 +159,10 @@ export async function analyzeDistLoadBudget(
     "ExtensionGuidePage must remain an independent async chunk",
   );
   assert.ok(
+    manifest[batchParsePageKey]?.isDynamicEntry,
+    "BatchParsePage must remain an independent async chunk",
+  );
+  assert.ok(
     manifest[platformLandingZhKey]?.isDynamicEntry &&
       manifest[platformLandingEnKey]?.isDynamicEntry,
     "Platform landing ZH/EN SEO copy catalogs must remain independent async chunks",
@@ -189,6 +194,11 @@ export async function analyzeDistLoadBudget(
     "headMeta",
     "PlatformLandingSection",
     "ExtensionGuidePage",
+    "BatchParsePage",
+    "useBatchParser",
+    "batchUrlExtractor",
+    "rateLimitPacer",
+    "batchMediaHelpers",
     "platformLandingContent",
   ];
   for (const token of forbiddenInitialChunkTokens) {

@@ -260,7 +260,7 @@ export function createYouTubeDownloadController(deps: {
     const videoFilename = filenameFor(snapshot, videoExt, videoTarget.variant);
     const audioCand = findBestYouTubeAudioCandidate(
       item,
-      videoStore.resultData?.attachments ?? [],
+      snapshot.attachments ?? videoStore.resultData?.attachments ?? [],
       apiContext,
       preferredAudioVariant,
     );
@@ -460,7 +460,7 @@ export function createYouTubeDownloadController(deps: {
     ) => Promise<boolean>;
   }): Promise<boolean> | null {
     const { snapshot, retryId, refresh, separateOnly } = params;
-    const ytHelper = currentYouTubeHelper();
+    const ytHelper = snapshot.youtubeHelper ?? currentYouTubeHelper();
     if (!ytHelper) return null;
     if (ytHelper.status !== "ready") {
       showToast(
@@ -494,7 +494,7 @@ export function createYouTubeDownloadController(deps: {
     const pair = selectYouTubeMuxPair(
       syncTarget.variant,
       readyItem(snapshot.item) ? snapshot.item.variants : [],
-      videoStore.resultData?.attachments ?? [],
+      snapshot.attachments ?? videoStore.resultData?.attachments ?? [],
     );
     if (separateOnly) {
       return runYouTubeSeparateTrackSave({
