@@ -382,15 +382,31 @@ export function useBatchParser(options: UseBatchParserOptions) {
 
   async function requestStandardBatchParse(
     item: BatchQueueItem,
+    targetUrl: string,
     poolId: BatchRateLimitPoolId,
     signal: AbortSignal,
+    currentRun: number,
   ): Promise<{ media: UnifiedMedia; cacheHit: boolean }> {
     const fetchImpl = options.fetchParse ?? fetchBatchParseJSON;
-    const isEn = locale.value === "en";
+    let attempt = 0;
     const { payload, cacheHit } = await withRateLimitRetry(
       async () => {
+        attempt++;
+        if (attempt > 1) {
+          // A reactive 429 retry consumes the server's newly refilled token;
+          // mirror that consumption so the next batch item does not fire early.
+          pacer.consumeToken(poolId);
+          if (currentRun === runSeq && !signal.aborted) {
+            item.status = "parsing";
+            item.cooldownSeconds = 0;
+            item.stageText =
+              locale.value === "en"
+                ? "Retrying after rate limit…"
+                : "限流冷却结束，正在重试解析…";
+          }
+        }
         try {
-          return await fetchImpl(item.url, signal, locale.value);
+          return await fetchImpl(targetUrl, signal, locale.value);
         } catch (err) {
           const errRec = err as HttpStatusError & { cacheHit?: boolean };
           if (errRec?.cacheHit) {
@@ -404,13 +420,19 @@ export function useBatchParser(options: UseBatchParserOptions) {
       },
       signal,
       (sec) => {
+        if (currentRun !== runSeq || signal.aborted) return;
+        item.status = "waiting";
         item.cooldownSeconds = sec;
-        item.stageText = isEn
-          ? `Rate limited — retrying automatically in ${sec}s…`
-          : `触发服务端限流，${sec} 秒后自动重试…`;
+        item.stageText =
+          locale.value === "en"
+            ? `Rate limited — retrying automatically in ${sec}s…`
+            : `触发服务端限流，${sec} 秒后自动重试…`;
       },
     );
-    item.cooldownSeconds = 0;
+    if (currentRun === runSeq && !signal.aborted) {
+      item.status = "parsing";
+      item.cooldownSeconds = 0;
+    }
     if (cacheHit) {
       pacer.refundToken(poolId);
     }
@@ -436,7 +458,6 @@ export function useBatchParser(options: UseBatchParserOptions) {
     activeController = controller;
     activeItemId.value = item.id;
     const startedAt = now();
-    const isEn = locale.value === "en";
 
     item.errorMessage = "";
     item.errorCode = "";
@@ -447,58 +468,45 @@ export function useBatchParser(options: UseBatchParserOptions) {
     item.cacheHit = false;
 
     const clientAssistedKind = detectClientAssistedParseKind(item.url, "all");
-    const extConnected = Boolean(options.extensionState?.value?.connected);
-    const extCaps = options.extensionState?.value?.capabilities ?? [];
-    const viaYouTubeExtension =
-      clientAssistedKind === "youtube_helper" &&
-      extConnected &&
-      extCaps.includes("youtube_parse");
-    const viaTikTokExtension =
-      clientAssistedKind === "tiktok_helper" &&
-      extConnected &&
-      extCaps.includes("tiktok_parse");
 
-    const poolId = classifyBatchRateLimitPool({
-      platform: item.platform,
-      isGeneric: item.isGeneric,
-      viaYouTubeExtension,
-      viaTikTokExtension,
-    });
-
-    try {
-      // Skip pacer wait for YouTube when no extension is connected (0 backend requests!)
-      const needsBackendQuota = !(
-        clientAssistedKind === "youtube_helper" && !viaYouTubeExtension
-      );
-      if (needsBackendQuota) {
-        await pacer.acquire(poolId, {
-          signal: controller.signal,
-          onWaitTick: (sec) => {
-            if (currentRun !== runSeq || controller.signal.aborted) return;
-            item.status = "waiting";
-            item.cooldownSeconds = sec;
-            item.stageText = isEn
+    const acquirePoolSlot = async (
+      poolId: BatchRateLimitPoolId,
+    ): Promise<boolean> => {
+      await pacer.acquire(poolId, {
+        signal: controller.signal,
+        onWaitTick: (sec) => {
+          if (currentRun !== runSeq || controller.signal.aborted) return;
+          item.status = "waiting";
+          item.cooldownSeconds = sec;
+          item.stageText =
+            locale.value === "en"
               ? `Polite rate-limit pacing (${sec}s remaining)…`
               : `防限流礼貌冷却中（剩余 ${sec}s）…`;
-          },
-        });
-      }
-
-      if (currentRun !== runSeq) {
-        return;
-      }
+        },
+      });
+      if (currentRun !== runSeq) return false;
       if (controller.signal.aborted) {
         item.status = "skipped";
         item.cooldownSeconds = 0;
-        item.stageText = isEn ? "Paused by user" : "已手动停止";
-        return;
+        item.stageText = locale.value === "en" ? "Paused by user" : "已手动停止";
+        return false;
       }
-
       item.status = "parsing";
       item.cooldownSeconds = 0;
-      item.stageText = isEn
-        ? "Detecting platform & extracting media…"
-        : "正在识别链接并提取无水印媒体信息…";
+      item.stageText =
+        locale.value === "en"
+          ? "Detecting platform & extracting media…"
+          : "正在识别链接并提取无水印媒体信息…";
+      return true;
+    };
+
+    try {
+      item.status = "parsing";
+      item.cooldownSeconds = 0;
+      item.stageText =
+        locale.value === "en"
+          ? "Detecting platform & extracting media…"
+          : "正在识别链接并提取无水印媒体信息…";
 
       let resolvedMedia: UnifiedMedia | null = null;
       let cacheHit = false;
@@ -515,6 +523,31 @@ export function useBatchParser(options: UseBatchParserOptions) {
         if (currentRun !== runSeq || controller.signal.aborted) return;
         const videoId = item.youtubeVideoId || extractYouTubeVideoId(item.url);
         if (videoId) {
+          const pacedParseYouTube: typeof parseYouTubeViaExtensionFn = async (
+            targetVideoId,
+            parseOpts,
+          ) => {
+            const acquired = await acquirePoolSlot("youtube_ejs");
+            if (!acquired) {
+              return {
+                ok: false,
+                code: "ABORTED",
+                error: "Aborted",
+              };
+            }
+            const resp = await parseYouTubeViaExtension(
+              targetVideoId,
+              parseOpts,
+            );
+            if (
+              !resp.ok &&
+              (resp.status === 429 || resp.code === "RATE_LIMITED")
+            ) {
+              pacer.recordRateLimit("youtube_ejs", resp.retryAfterSeconds);
+            }
+            return resp;
+          };
+
           await runYouTubeHelperParse({
             videoId,
             locale: locale.value,
@@ -522,10 +555,14 @@ export function useBatchParser(options: UseBatchParserOptions) {
             isCurrent: () =>
               currentRun === runSeq && !controller.signal.aborted,
             pingExtension,
-            parseYouTubeViaExtension,
+            parseYouTubeViaExtension: pacedParseYouTube,
             onHelperReady: () => {},
             onStageChange: (_stage, text) => {
-              if (currentRun === runSeq && !controller.signal.aborted) {
+              if (
+                currentRun === runSeq &&
+                !controller.signal.aborted &&
+                item.status === "parsing"
+              ) {
                 item.stageText = text;
               }
             },
@@ -543,7 +580,7 @@ export function useBatchParser(options: UseBatchParserOptions) {
               ) {
                 helperErrMessage =
                   ytHelper.message ||
-                  (isEn
+                  (locale.value === "en"
                     ? "Install the official DokiTool Chrome extension to parse YouTube."
                     : "需要安装并启用 DokiTool Chrome 官方扩展以解析 YouTube");
                 helperErrCode =
@@ -565,10 +602,17 @@ export function useBatchParser(options: UseBatchParserOptions) {
             },
           });
         } else {
+          const fallbackPool = classifyBatchRateLimitPool({
+            platform: item.platform,
+            isGeneric: item.isGeneric,
+          });
+          if (!(await acquirePoolSlot(fallbackPool))) return;
           const res = await requestStandardBatchParse(
             item,
-            poolId,
+            item.url,
+            fallbackPool,
             controller.signal,
+            currentRun,
           );
           resolvedMedia = res.media;
           cacheHit = res.cacheHit;
@@ -576,24 +620,56 @@ export function useBatchParser(options: UseBatchParserOptions) {
       } else if (clientAssistedKind === "tiktok_helper") {
         const { runTikTokHelperParse } = await import("../utils/parseHelpers");
         if (currentRun !== runSeq || controller.signal.aborted) return;
+        const pacedParseTikTok: typeof parseTikTokViaExtensionFn = async (
+          targetUrl,
+          parseOpts,
+        ) => {
+          const acquired = await acquirePoolSlot("tiktok_finalize");
+          if (!acquired) {
+            return {
+              ok: false,
+              code: "ABORTED",
+              error: "Aborted",
+            };
+          }
+          const resp = await parseTikTokViaExtension(targetUrl, parseOpts);
+          if (
+            !resp.ok &&
+            (resp.status === 429 || resp.code === "RATE_LIMITED")
+          ) {
+            pacer.recordRateLimit("tiktok_finalize", resp.retryAfterSeconds);
+          }
+          return resp;
+        };
+
         await runTikTokHelperParse({
           url: item.url,
           locale: locale.value,
           signal: controller.signal,
           isCurrent: () => currentRun === runSeq && !controller.signal.aborted,
           pingExtension,
-          parseTikTokViaExtension,
+          parseTikTokViaExtension: pacedParseTikTok,
           requestStandardParse: async (targetUrl, sig) => {
+            const acquired = await acquirePoolSlot("parse");
+            if (!acquired) {
+              throw new DOMException("Aborted", "AbortError");
+            }
             const res = await requestStandardBatchParse(
-              { ...item, url: targetUrl },
+              item,
+              targetUrl,
               "parse",
               sig,
+              currentRun,
             );
             cacheHit = res.cacheHit;
             return res.media;
           },
           onStageChange: (_stage, text) => {
-            if (currentRun === runSeq && !controller.signal.aborted) {
+            if (
+              currentRun === runSeq &&
+              !controller.signal.aborted &&
+              item.status === "parsing"
+            ) {
               item.stageText = text;
             }
           },
@@ -609,10 +685,17 @@ export function useBatchParser(options: UseBatchParserOptions) {
           },
         });
       } else {
+        const stdPool = classifyBatchRateLimitPool({
+          platform: item.platform,
+          isGeneric: item.isGeneric,
+        });
+        if (!(await acquirePoolSlot(stdPool))) return;
         const res = await requestStandardBatchParse(
           item,
-          poolId,
+          item.url,
+          stdPool,
           controller.signal,
+          currentRun,
         );
         resolvedMedia = res.media;
         cacheHit = res.cacheHit;
@@ -624,7 +707,7 @@ export function useBatchParser(options: UseBatchParserOptions) {
       if (controller.signal.aborted) {
         item.status = "skipped";
         item.cooldownSeconds = 0;
-        item.stageText = isEn ? "Paused by user" : "已手动停止";
+        item.stageText = locale.value === "en" ? "Paused by user" : "已手动停止";
         return;
       }
 
@@ -650,7 +733,7 @@ export function useBatchParser(options: UseBatchParserOptions) {
       item.errorCode = helperErrCode || "PARSE_FAILED";
       item.errorMessage =
         helperErrMessage ||
-        (isEn
+        (locale.value === "en"
           ? "Parsing failed. Please check the link and retry."
           : "解析执行失败，请检查链接后重试");
       item.extensionAction = helperExtAction;
@@ -661,7 +744,7 @@ export function useBatchParser(options: UseBatchParserOptions) {
       if (isUserAbortError(error, controller.signal)) {
         item.status = "skipped";
         item.cooldownSeconds = 0;
-        item.stageText = isEn ? "Paused by user" : "已手动停止";
+        item.stageText = locale.value === "en" ? "Paused by user" : "已手动停止";
         return;
       }
       await loadParseErrorHelpers().catch(() => null);
@@ -695,10 +778,10 @@ export function useBatchParser(options: UseBatchParserOptions) {
           : "") ||
         rawMsg ||
         (timedOut
-          ? isEn
+          ? locale.value === "en"
             ? "Parse request timed out — please retry."
             : "解析请求超时，请重试"
-          : isEn
+          : locale.value === "en"
             ? "Parsing failed. Please check the link and retry."
             : "解析执行失败，请检查链接后重试");
 
@@ -836,6 +919,10 @@ export function useBatchParser(options: UseBatchParserOptions) {
     target.status = "queued";
     target.stageText = "";
     target.cooldownSeconds = 0;
+    target.elapsedMs = 0;
+    target.cacheHit = false;
+    target.media = null;
+    target.analysis = null;
     target.errorMessage = "";
     target.errorCode = "";
     target.errorStatus = undefined;
@@ -854,6 +941,10 @@ export function useBatchParser(options: UseBatchParserOptions) {
         item.status = "queued";
         item.stageText = "";
         item.cooldownSeconds = 0;
+        item.elapsedMs = 0;
+        item.cacheHit = false;
+        item.media = null;
+        item.analysis = null;
         item.errorMessage = "";
         item.errorCode = "";
         item.errorStatus = undefined;

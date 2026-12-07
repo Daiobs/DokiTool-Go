@@ -834,7 +834,16 @@ export function useMediaDownload({
         videoStore.updateDownload(id, {
           refreshAvailable: refreshable(prepared),
         });
+        const abortForExtensionOnly = () => {
+          videoStore.removeDownload(id);
+          archiveRetries.delete(id);
+          videoRetries.delete(id);
+          fileTaskSelections.delete(id);
+          sourceContexts.delete(id);
+          return false;
+        };
         if (target.kind === "pair") {
+          if (options?.extensionOnly) return abortForExtensionOnly();
           if (delivery.kind !== "pair")
             throw new Error(t("err_pair_incomplete"));
           videoStore.updateDownload(id, { abortController: null });
@@ -849,6 +858,7 @@ export function useMediaDownload({
         const filename = filenameFor(snapshot, resolvedExt, target.variant);
         videoStore.updateDownload(id, { filename });
         if (target.kind === "file") {
+          if (options?.extensionOnly) return abortForExtensionOnly();
           const hints = item.tbvideo;
           const tbvideo =
             isTbvideoVideoItem(item) && hints ? hints : undefined;
@@ -899,6 +909,7 @@ export function useMediaDownload({
             options,
           });
           if (hlsDelegated.handled) return hlsDelegated.accepted;
+          if (options?.extensionOnly) return abortForExtensionOnly();
 
           const { declaredSegments } = await import("../utils/segmentDownload");
           const segments = await declaredSegments(

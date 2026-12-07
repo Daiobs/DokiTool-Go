@@ -56,23 +56,32 @@ function buildSchemelessHostRegex(): RegExp {
     ? `(?:(?:${exactAlt})|(?:(?:[a-z0-9-]+\\.)?(?:${suffixAlt})))`
     : `(?:(?:[a-z0-9-]+\\.)?(?:${suffixAlt}))`;
   return new RegExp(
-    `(?:^|[\\s:：,，;；(\\[（【])(${hostPattern}\\/[^\\s<>"'\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\p{Extended_Pictographic}\\u2014\\u2018-\\u201D\\u2026\\u203B\\u2600-\\u27BF\\u3000-\\u303F\\uFE00-\\uFE0F\\uFE10-\\uFE1F\\uFE30-\\uFE6F\\uFF00-\\uFFEF]+)`,
+    `(?:^|[^A-Za-z0-9._:/@-])(${hostPattern}\\/[^\\s<>"'\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\p{Extended_Pictographic}\\u2014\\u2018-\\u201D\\u2026\\u203B\\u2600-\\u27BF\\u3000-\\u303F\\uFE00-\\uFE0F\\uFE10-\\uFE1F\\uFE30-\\uFE6F\\uFF00-\\uFFEF]+)`,
     "giu",
   );
 }
 
 const SCHEMELESS_SHORT_RE = buildSchemelessHostRegex();
+const PLATFORM_HOST_ALT = (() => {
+  const hosts: string[] = [];
+  for (const spec of PLATFORM_DOMAIN_SPECS) {
+    for (const d of spec.exactDomains ?? []) hosts.push(escapeRegExp(d.toLowerCase()));
+    for (const d of spec.domains ?? []) hosts.push(`(?:[a-z0-9-]+\\.)?${escapeRegExp(d.toLowerCase())}`);
+  }
+  return hosts.join("|");
+})();
 const STARTS_WITH_NEW_URL_RE = new RegExp(
-  `^(?:https?:\\/\\/|${(() => {
-    const hosts: string[] = [];
-    for (const spec of PLATFORM_DOMAIN_SPECS) {
-      for (const d of spec.exactDomains ?? []) hosts.push(escapeRegExp(d.toLowerCase()));
-      for (const d of spec.domains ?? []) hosts.push(`(?:[a-z0-9-]+\\.)?${escapeRegExp(d.toLowerCase())}`);
-    }
-    return hosts.join("|");
-  })()}\\/)`,
+  `^(?:https?:\\/\\/|${PLATFORM_HOST_ALT}\\/)`,
   "i",
 );
+const CONTAINS_SEPARATE_URL_RE = new RegExp(
+  `(?:^|[\\s\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\p{Extended_Pictographic}【「（(\\[])(?:https?:\\/\\/|${PLATFORM_HOST_ALT}\\/)`,
+  "iu",
+);
+const PURE_URL_CONTINUATION_LINE_RE =
+  /^[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+$/;
+const PATH_COLLECTION_TAIL_RE =
+  /\/(?:item|explore|video|note|slides|status|pin|p|reel|reels|tv|shorts|detail|v)\/$/i;
 
 function healSingleShareWrap(raw: string): string {
   if (!raw.includes("\n") && !raw.includes("\r")) return raw;
@@ -87,16 +96,59 @@ function healSingleShareWrap(raw: string): string {
     if (merged.length > 0 && merged[merged.length - 1]) {
       const prev = merged[merged.length - 1];
       const prevTailMatch = URL_CONTINUATION_TAIL_RE.exec(prev);
-      if (prevTailMatch && !STARTS_WITH_NEW_URL_RE.test(trimmed)) {
+      if (
+        prevTailMatch &&
+        !STARTS_WITH_NEW_URL_RE.test(trimmed) &&
+        !CONTAINS_SEPARATE_URL_RE.test(trimmed)
+      ) {
         const prevUrl = prevTailMatch[0];
-        const prevEndsContinuation = /[?&=/%]$/.test(prevUrl);
-        const nextStartsQueryCont =
-          prevUrl.includes("?") &&
-          /^(?:&[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+=[^\s<>"']*)/.test(trimmed);
-        const nextStartsAsciiToken =
-          prevEndsContinuation &&
-          /^[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+/.test(trimmed);
-        if (nextStartsQueryCont || nextStartsAsciiToken) {
+        const prevHasQuery = prevUrl.includes("?");
+        const prevEndsQueryStartOrSep = /[?&]$/.test(prevUrl);
+        const prevEndsAssignOrPct = /[=%]$/.test(prevUrl);
+        const prevEndsSlash = prevUrl.endsWith("/");
+        const isPureUrlLine =
+          PURE_URL_CONTINUATION_LINE_RE.test(trimmed) &&
+          !trimmed.includes("://");
+
+        const nextStartsNewQuery =
+          !prevHasQuery && /^\?[A-Za-z0-9_.-]+=[^\s<>"']*/.test(trimmed);
+        const nextStartsQueryPair =
+          prevEndsQueryStartOrSep &&
+          /^(?:&?[A-Za-z0-9_.-]+=[^\s<>"']*)/.test(trimmed);
+        const nextStartsAmpParam =
+          prevHasQuery && /^&[A-Za-z0-9_.-]+=[^\s<>"']*/.test(trimmed);
+        const nextContinuesAfterAssignOrPct =
+          prevEndsAssignOrPct &&
+          (isPureUrlLine ||
+            /^[A-Za-z0-9._~%+=-]+&[A-Za-z0-9_.-]+=/.test(trimmed) ||
+            /^[A-Za-z0-9._~%+=-]{4,}(?=$|[\s\p{Script=Han}\p{Extended_Pictographic}])/u.test(
+              trimmed,
+            ));
+        const nextContinuesMidQueryValue =
+          prevHasQuery &&
+          !prevEndsQueryStartOrSep &&
+          (/^[A-Za-z0-9._~%+-]+(?:&[A-Za-z0-9_.-]+=|[A-Za-z0-9._~%+-]*=&[A-Za-z0-9_.-]+=)/.test(
+            trimmed,
+          ) ||
+            (isPureUrlLine &&
+              /[A-Za-z0-9_.-]=[^&]*$/.test(prevUrl) &&
+              /^[A-Za-z0-9._~%+-]{6,}={1,2}$/.test(trimmed)));
+        const nextContinuesAfterSlash =
+          prevEndsSlash &&
+          isPureUrlLine &&
+          (/^\?[A-Za-z0-9_.-]+=/.test(trimmed) ||
+            /^[A-Za-z0-9._~%+-]+\?[A-Za-z0-9_.-]+=/.test(trimmed) ||
+            (PATH_COLLECTION_TAIL_RE.test(prevUrl) &&
+              /^[A-Za-z0-9_-]{6,64}(?:\/|\?|$)/.test(trimmed)));
+
+        if (
+          nextStartsNewQuery ||
+          nextStartsQueryPair ||
+          nextStartsAmpParam ||
+          nextContinuesAfterAssignOrPct ||
+          nextContinuesMidQueryValue ||
+          nextContinuesAfterSlash
+        ) {
           merged[merged.length - 1] = `${prev}${trimmed}`;
           continue;
         }

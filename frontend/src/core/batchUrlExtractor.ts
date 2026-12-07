@@ -120,7 +120,7 @@ function buildPlatformHostPattern(): string {
 const PLATFORM_HOST_PATTERN = buildPlatformHostPattern();
 
 const SCHEMELESS_PLATFORM_URL_RE = new RegExp(
-  `(?:^|[\\s:：,，;；(\\[（【])(${PLATFORM_HOST_PATTERN}\\/[^${NON_URL_BOUNDARY_CHARS}]+)`,
+  `(?:^|[^A-Za-z0-9._:/@-])(${PLATFORM_HOST_PATTERN}\\/[^${NON_URL_BOUNDARY_CHARS}]+)`,
   "giu",
 );
 
@@ -129,10 +129,21 @@ const STARTS_WITH_NEW_URL_RE = new RegExp(
   "i",
 );
 
+const CONTAINS_SEPARATE_URL_RE = new RegExp(
+  `(?:^|[\\s\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\p{Extended_Pictographic}【「（(\\[])(?:https?:\\/\\/|${PLATFORM_HOST_PATTERN}\\/)`,
+  "iu",
+);
+
 const LINE_ENDS_WITH_URL_RE = new RegExp(
   `(?:https?:\\/\\/|${PLATFORM_HOST_PATTERN}\\/)[^${NON_URL_BOUNDARY_CHARS}]+$`,
   "iu",
 );
+
+const PURE_URL_CONTINUATION_LINE_RE =
+  /^[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+$/;
+
+const PATH_COLLECTION_TAIL_RE =
+  /\/(?:item|explore|video|note|slides|status|pin|p|reel|reels|tv|shorts|detail|v)\/$/i;
 
 function isTrackingParam(key: string): boolean {
   const lower = key.toLowerCase();
@@ -238,25 +249,70 @@ export function healHardWrappedText(rawText: string): {
     if (healed.length > 0) {
       const prev = healed[healed.length - 1];
       const tailMatch = LINE_ENDS_WITH_URL_RE.exec(prev);
-      if (tailMatch && !STARTS_WITH_NEW_URL_RE.test(line)) {
+      if (
+        tailMatch &&
+        !STARTS_WITH_NEW_URL_RE.test(line) &&
+        !CONTAINS_SEPARATE_URL_RE.test(line)
+      ) {
         const prevUrl = tailMatch[0];
-        const prevEndsDelimiter = /[?&=/%]$/.test(prevUrl);
-        const nextStartsQueryKey =
-          prevUrl.includes("?") &&
-          /^(?:&[A-Za-z0-9._~%+=-]+|[A-Za-z0-9_.-]+=[^\s<>"']*)/.test(line);
-        const nextStartsMidQueryValue =
-          prevUrl.includes("?") &&
-          /^[A-Za-z0-9._~%+-]+(?:&[A-Za-z0-9_.-]+=|[A-Za-z0-9._~%+-]*=&?[A-Za-z0-9_.-]+=)/.test(
+        const prevHasQuery = prevUrl.includes("?");
+        const prevEndsQueryStartOrSep = /[?&]$/.test(prevUrl);
+        const prevEndsAssignOrPct = /[=%]$/.test(prevUrl);
+        const prevEndsSlash = prevUrl.endsWith("/");
+        const isPureUrlLine =
+          PURE_URL_CONTINUATION_LINE_RE.test(line) && !line.includes("://");
+
+        // 1. Wrap right before `?key=value` on a URL without query yet
+        const nextStartsNewQuery =
+          !prevHasQuery && /^\?[A-Za-z0-9_.-]+=[^\s<>"']*/.test(line);
+
+        // 2. Wrap right after `?` or `&` (e.g. `.../item/<id>?\nsource=webshare&xsec_token=...`)
+        const nextStartsQueryPair =
+          prevEndsQueryStartOrSep &&
+          /^(?:&?[A-Za-z0-9_.-]+=[^\s<>"']*)/.test(line);
+
+        // 3. Wrap right before `&key=value` when previous URL already has `?`
+        const nextStartsAmpParam =
+          prevHasQuery && /^&[A-Za-z0-9_.-]+=[^\s<>"']*/.test(line);
+
+        // 4. Wrap right after `=` or `%` (query value split onto next line)
+        const nextContinuesAfterAssignOrPct =
+          prevEndsAssignOrPct &&
+          (isPureUrlLine ||
+            /^[A-Za-z0-9._~%+=-]+&[A-Za-z0-9_.-]+=/.test(line) ||
+            /^[A-Za-z0-9._~%+=-]{4,}(?=$|[\s\p{Script=Han}\p{Extended_Pictographic}])/u.test(
+              line,
+            ));
+
+        // 5. Wrap mid-query-value across 2+ lines (e.g. long xsec_token split mid-token)
+        const nextContinuesMidQueryValue =
+          prevHasQuery &&
+          !prevEndsQueryStartOrSep &&
+          (/^[A-Za-z0-9._~%+-]+(?:&[A-Za-z0-9_.-]+=|[A-Za-z0-9._~%+-]*=&[A-Za-z0-9_.-]+=)/.test(
             line,
-          );
-        const nextStartsDelimiterContinuation =
-          prevEndsDelimiter &&
-          /^[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+/.test(line);
+          ) ||
+            (isPureUrlLine &&
+              /[A-Za-z0-9_.-]=[^&]*$/.test(prevUrl) &&
+              /^[A-Za-z0-9._~%+-]{6,}={1,2}$/.test(line)));
+
+        // 6. Wrap right after `/` ONLY for pure path+query or collection-ID continuations
+        //    (never merge a normal completed link like `https://v.douyin.com/abc/` with
+        //     a following share snippet, date code `09/23 a@b.c`, or plain prose!)
+        const nextContinuesAfterSlash =
+          prevEndsSlash &&
+          isPureUrlLine &&
+          (/^\?[A-Za-z0-9_.-]+=/.test(line) ||
+            /^[A-Za-z0-9._~%+-]+\?[A-Za-z0-9_.-]+=/.test(line) ||
+            (PATH_COLLECTION_TAIL_RE.test(prevUrl) &&
+              /^[A-Za-z0-9_-]{6,64}(?:\/|\?|$)/.test(line)));
 
         if (
-          nextStartsDelimiterContinuation ||
-          nextStartsQueryKey ||
-          nextStartsMidQueryValue
+          nextStartsNewQuery ||
+          nextStartsQueryPair ||
+          nextStartsAmpParam ||
+          nextContinuesAfterAssignOrPct ||
+          nextContinuesMidQueryValue ||
+          nextContinuesAfterSlash
         ) {
           healed[healed.length - 1] = `${prev}${line}`;
           healedWrapCount++;

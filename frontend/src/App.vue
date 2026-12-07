@@ -574,6 +574,13 @@ const handleOpenBatchItemInHome = async ({ url, media }) => {
     scrollTop: true,
     routeKind: "home",
   });
+  parseError.value = "";
+  parseErrorCode.value = "";
+  parseErrorStatus.value = undefined;
+  parseErrorRetryable.value = undefined;
+  parseErrorRetryAfter.value = undefined;
+  platformMismatchDetected.value = false;
+  extensionErrorAction.value = "";
   if (url) {
     inputUrl.value = url;
   }

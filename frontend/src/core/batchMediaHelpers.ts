@@ -132,6 +132,7 @@ export function selectBestBatchVariant(
   variant: ReadyVariant | null;
   needsExtension: boolean;
   extensionReady: boolean;
+  canExtensionDirect: boolean;
 } {
   if (!readyItem(item)) {
     return {
@@ -139,6 +140,7 @@ export function selectBestBatchVariant(
       variant: null,
       needsExtension: false,
       extensionReady: false,
+      canExtensionDirect: false,
     };
   }
 
@@ -159,6 +161,7 @@ export function selectBestBatchVariant(
     extEnv,
     OFFSCREEN_KIND_BRIDGE_MATRIX.youtube_mux.requiredCapability,
   );
+  const hasDirectCap = hasClientExtensionCapability(extEnv, "direct_download");
   const apiContext: TargetContext = {
     apiOrigin: options.apiOrigin,
     allowAdaptiveHls: hasHlsCap,
@@ -171,6 +174,7 @@ export function selectBestBatchVariant(
       variant: null,
       needsExtension: false,
       extensionReady: false,
+      canExtensionDirect: false,
     };
   }
 
@@ -182,6 +186,7 @@ export function selectBestBatchVariant(
     clientSplitMux: boolean;
     isAudioOnly: boolean;
     requiresExtension: boolean;
+    canExtensionDirect: boolean;
     sourceId?: string;
   };
 
@@ -203,6 +208,7 @@ export function selectBestBatchVariant(
         clientSplitMux: false,
         isAudioOnly: audioOnly,
         requiresExtension: true,
+        canExtensionDirect: ready,
       };
     }
     if (variant.delivery.kind === "hls" && variant.delivery.scope !== "single") {
@@ -216,6 +222,21 @@ export function selectBestBatchVariant(
         clientSplitMux: false,
         isAudioOnly: audioOnly,
         requiresExtension: true,
+        canExtensionDirect: ready,
+      };
+    }
+    if (variant.delivery.kind === "hls") {
+      const hlsRoutes = resolveWhitelistedExtensionHlsRoutes(variant, apiContext);
+      const extReady = Boolean(hlsRoutes && hlsRoutes.length > 0 && hasHlsCap);
+      return {
+        variant,
+        downloadable: true,
+        extensionMux: false,
+        extensionHls: extReady,
+        clientSplitMux: false,
+        isAudioOnly: audioOnly,
+        requiresExtension: false,
+        canExtensionDirect: extReady,
       };
     }
     if (variant.delivery.kind === "pair") {
@@ -227,6 +248,7 @@ export function selectBestBatchVariant(
         clientSplitMux: false,
         isAudioOnly: false,
         requiresExtension: false,
+        canExtensionDirect: false,
       };
     }
     if (variant.delivery.kind === "file") {
@@ -241,6 +263,7 @@ export function selectBestBatchVariant(
           clientSplitMux: false,
           isAudioOnly: audioOnly,
           requiresExtension: true,
+          canExtensionDirect: false,
         };
       }
       // Split video-only stream (e.g. YouTube 1080p/4K60)
@@ -258,6 +281,7 @@ export function selectBestBatchVariant(
           clientSplitMux: canSplitMux,
           isAudioOnly: false,
           requiresExtension: true,
+          canExtensionDirect: canSplitMux,
           sourceId: src?.id,
         };
       }
@@ -275,6 +299,13 @@ export function selectBestBatchVariant(
         context: apiContext,
       });
       const requiresExt = traits.requiresRefererOrBlockedFetch;
+      const isYoutubeHelperDirect =
+        ytHelper?.status === "ready" && ytHelper.provider === "extension";
+      const canExtDirect = isYoutubeHelperDirect
+        ? options.extensionConnected
+        : options.extensionConnected &&
+          traits.whitelistedForExtension &&
+          hasDirectCap;
       return {
         variant,
         downloadable: requiresExt
@@ -285,6 +316,7 @@ export function selectBestBatchVariant(
         clientSplitMux: false,
         isAudioOnly: audioOnly,
         requiresExtension: requiresExt,
+        canExtensionDirect: canExtDirect,
         sourceId: src?.id,
       };
     }
@@ -296,6 +328,7 @@ export function selectBestBatchVariant(
       clientSplitMux: false,
       isAudioOnly: audioOnly,
       requiresExtension: false,
+      canExtensionDirect: false,
     };
   });
 
@@ -344,6 +377,7 @@ export function selectBestBatchVariant(
       variant: null,
       needsExtension: false,
       extensionReady: false,
+      canExtensionDirect: false,
     };
   }
 
@@ -361,6 +395,7 @@ export function selectBestBatchVariant(
     variant: chosen.variant,
     needsExtension: chosen.requiresExtension,
     extensionReady: chosen.requiresExtension && chosen.downloadable,
+    canExtensionDirect: chosen.canExtensionDirect,
   };
 }
 
@@ -538,6 +573,7 @@ export function analyzeBatchMedia(
         variant: null,
         needsExtension: false,
         extensionReady: false,
+        canExtensionDirect: false,
       };
 
   const durationMs =
@@ -557,6 +593,26 @@ export function analyzeBatchMedia(
   } else if (primaryItem?.state === "deferred") {
     deliveryMode = "direct_web";
   }
+
+  const isAlbumWork =
+    media.items.length > 1 &&
+    media.items.every(
+      (it) => it.type === "image" || it.type === "live_photo",
+    );
+  const canExtensionDownload =
+    options.extensionConnected &&
+    (isAlbumWork
+      ? media.items.some(
+          (it) =>
+            it.type !== "live_photo" &&
+            selectBestBatchVariant(
+              it,
+              media.attachments ?? [],
+              options,
+              ytHelper,
+            ).canExtensionDirect,
+        )
+      : picked.canExtensionDirect);
 
   const exportResources = collectExportResources(media, title, options, ytHelper);
   const primaryDirectUrl = exportResources[0]?.url ?? "";
@@ -578,9 +634,7 @@ export function analyzeBatchMedia(
     qualityLabel: formatResolutionBadge(picked.variant),
     deliveryMode,
     canDirectWebDownload: deliveryMode === "direct_web",
-    canExtensionDownload:
-      options.extensionConnected &&
-      (deliveryMode === "extension_ready" || deliveryMode === "direct_web"),
+    canExtensionDownload,
     requiresExtension: deliveryMode === "extension_required",
     primaryItem,
     primarySelection: picked.selection,

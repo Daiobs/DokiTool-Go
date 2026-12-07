@@ -58,8 +58,11 @@ export function classifyBatchRateLimitPool(params: {
   const normalized = String(params.platform || "")
     .trim()
     .toLowerCase();
-  if (normalized === "youtube") return "youtube_ejs";
-  if (SOCIAL_SLOW_PLATFORM_IDS.has(normalized)) return "slow_parse";
+  // Standard `/api/parse` treats YouTube as `slowEngine: true` (`slow_parse`);
+  // only cooperative extension finalize hits the dedicated `youtube_ejs` pool.
+  if (normalized === "youtube" || SOCIAL_SLOW_PLATFORM_IDS.has(normalized)) {
+    return "slow_parse";
+  }
   return "parse";
 }
 
@@ -80,6 +83,7 @@ export interface BatchRateLimitPacer {
     poolId: BatchRateLimitPoolId,
     options?: AcquireSlotOptions,
   ): Promise<{ waitedMs: number }>;
+  consumeToken(poolId: BatchRateLimitPoolId): void;
   refundToken(poolId: BatchRateLimitPoolId): void;
   recordRateLimit(poolId: BatchRateLimitPoolId, retryAfterSeconds?: number): void;
   peekTokens(poolId: BatchRateLimitPoolId): number;
@@ -225,6 +229,14 @@ export function createRateLimitPacer(
     }
   }
 
+  function consumeToken(poolId: BatchRateLimitPoolId): void {
+    const currentMs = now();
+    const state = refill(poolId, currentMs);
+    state.tokens = Math.max(0, state.tokens - 1);
+    state.lastRefillAt = currentMs;
+    lastDispatchAt = currentMs;
+  }
+
   function refundToken(poolId: BatchRateLimitPoolId): void {
     const spec = specs[poolId];
     const currentMs = now();
@@ -261,6 +273,7 @@ export function createRateLimitPacer(
 
   return {
     acquire,
+    consumeToken,
     refundToken,
     recordRateLimit,
     peekTokens,

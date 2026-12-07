@@ -97,6 +97,7 @@ export interface ItemSnapshot {
   platform?: string;
   refreshUrl?: string;
   hasClientHelper?: boolean;
+  isExternal?: boolean;
   youtubeHelper?: YouTubeHelperState;
   attachments?: Attachment[];
   isAttachment?: boolean;
@@ -839,6 +840,7 @@ export function createSnapshotHelpers(deps: {
       platform: media.platform,
       ...(refreshUrl ? { refreshUrl } : {}),
       hasClientHelper,
+      isExternal: true,
       ...(ytHelper ? { youtubeHelper: ytHelper } : {}),
       ...(media.attachments?.length ? { attachments: media.attachments } : {}),
       version,

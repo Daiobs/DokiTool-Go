@@ -260,7 +260,9 @@ export function createYouTubeDownloadController(deps: {
     const videoFilename = filenameFor(snapshot, videoExt, videoTarget.variant);
     const audioCand = findBestYouTubeAudioCandidate(
       item,
-      snapshot.attachments ?? videoStore.resultData?.attachments ?? [],
+      snapshot.isExternal
+        ? (snapshot.attachments ?? [])
+        : (snapshot.attachments ?? videoStore.resultData?.attachments ?? []),
       apiContext,
       preferredAudioVariant,
     );
@@ -451,6 +453,8 @@ export function createYouTubeDownloadController(deps: {
       separateOnly?: boolean;
       autoRefreshUsed?: boolean;
       requireSplitMux?: boolean;
+      preferExtensionDirect?: boolean;
+      extensionOnly?: boolean;
     };
     enqueueItem: (
       snapshot: ItemSnapshot,
@@ -460,9 +464,14 @@ export function createYouTubeDownloadController(deps: {
     ) => Promise<boolean>;
   }): Promise<boolean> | null {
     const { snapshot, retryId, refresh, separateOnly } = params;
-    const ytHelper = snapshot.youtubeHelper ?? currentYouTubeHelper();
+    const ytHelper = snapshot.isExternal
+      ? snapshot.youtubeHelper
+      : (snapshot.youtubeHelper ?? currentYouTubeHelper());
     if (!ytHelper) return null;
     if (ytHelper.status !== "ready") {
+      if (params.enqueueOptions?.extensionOnly) {
+        return Promise.resolve(false);
+      }
       showToast(
         ytHelper.message || t("toast_install_ext_first"),
         "warning",
@@ -494,7 +503,9 @@ export function createYouTubeDownloadController(deps: {
     const pair = selectYouTubeMuxPair(
       syncTarget.variant,
       readyItem(snapshot.item) ? snapshot.item.variants : [],
-      snapshot.attachments ?? videoStore.resultData?.attachments ?? [],
+      snapshot.isExternal
+        ? (snapshot.attachments ?? [])
+        : (snapshot.attachments ?? videoStore.resultData?.attachments ?? []),
     );
     if (separateOnly) {
       return runYouTubeSeparateTrackSave({
@@ -510,6 +521,9 @@ export function createYouTubeDownloadController(deps: {
       });
     }
     if (!pair.ok) {
+      if (params.enqueueOptions?.extensionOnly) {
+        return Promise.resolve(false);
+      }
       const fallbackMessage = createLocalizedMessage(
         "toast_yt_separate_fallback",
         { reason: pair.reason },

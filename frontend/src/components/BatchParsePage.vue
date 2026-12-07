@@ -241,6 +241,7 @@ const statusFilterChips = computed<
 
 function handleStart(): void {
   if (!props.isReady || isRunning.value) return;
+  brokenCovers.value = {};
   const result = startBatch();
   if (result.items.length === 0) {
     emit(
@@ -538,10 +539,27 @@ function mediaKindBadge(item: BatchQueueItem): string {
       : "视频";
 }
 
+function handleClearAll(): void {
+  brokenCovers.value = {};
+  clearAll();
+}
+
+function handleRetryItem(id: string): void {
+  if (brokenCovers.value[id]) {
+    const next = { ...brokenCovers.value };
+    delete next[id];
+    brokenCovers.value = next;
+  }
+  retryItem(id);
+}
+
 function primaryDownloadButtonLabel(item: BatchQueueItem): string {
   const a = item.analysis;
   if (!a) return isEn.value ? "Download" : "下载";
   if (a.requiresExtension) {
+    if (extensionConnected.value) {
+      return isEn.value ? "Upgrade Extension to Save" : "升级扩展无损保存";
+    }
     return props.isMobile
       ? isEn.value
         ? "Desktop Extension Required"
@@ -667,7 +685,7 @@ function markCoverBroken(id: string): void {
             type="button"
             :disabled="!isReady || (!rawInput && !hasResults)"
             class="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition"
-            @click="clearAll"
+            @click="handleClearAll"
           >
             {{ isEn ? "Clear" : "清空" }}
           </button>
@@ -1256,7 +1274,7 @@ function markCoverBroken(id: string): void {
                 type="button"
                 data-batch-item-retry
                 class="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white transition ux-focus"
-                @click="retryItem(item.id)"
+                @click="handleRetryItem(item.id)"
               >
                 <AppIcon class="fas fa-redo" aria-hidden="true"></AppIcon>
                 <span>{{ isEn ? "Retry This Link" : "重新解析此链接" }}</span>
