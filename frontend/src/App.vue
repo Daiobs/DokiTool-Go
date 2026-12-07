@@ -909,13 +909,23 @@ const handleNavigateRoute = ({
   locale: targetLocale,
   platformId,
   routeKind,
+  hash,
 }) => {
   const safeLocale = normalizeAppLocale(targetLocale ?? locale.value);
   persistPreference("lang", safeLocale);
+  const safeHash = typeof hash === "string" && hash.startsWith("#") ? hash : "";
   void navigateToRoute(safeLocale, platformId ?? null, {
     historyMode: "push",
-    scrollTop: true,
+    scrollTop: !safeHash,
     routeKind,
+  }).then(() => {
+    if (!safeHash || typeof window === "undefined") return;
+    void nextTick(() => {
+      const target = document.querySelector(safeHash);
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    });
   });
 };
 

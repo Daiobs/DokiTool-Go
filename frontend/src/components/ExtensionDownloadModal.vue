@@ -281,9 +281,13 @@ const getFocusableElements = (): HTMLElement[] => {
   if (!panel) return [];
   return Array.from(
     panel.querySelectorAll<HTMLElement>(
-      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      'a[href], button:not([disabled]), summary, input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
     ),
-  ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+  ).filter((el) => {
+    const closedDetails = el.closest("details:not([open])");
+    if (closedDetails && el.parentElement !== closedDetails) return false;
+    return el.offsetParent !== null || el === document.activeElement;
+  });
 };
 
 const handleKeydown = (e: KeyboardEvent) => {

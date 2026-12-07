@@ -273,8 +273,8 @@ const playlistCards = computed(() =>
   white-space: nowrap;
 }
 .vlib-tab:hover {
-  border-color: var(--dt-border-accent);
-  color: var(--dt-accent-text);
+  border-color: var(--dt-border-accent, rgba(79, 70, 229, 0.42));
+  color: var(--dt-accent-text, #4338ca);
 }
 .vlib-tab--on {
   background-color: #4f46e5;
@@ -312,7 +312,7 @@ const playlistCards = computed(() =>
   color: var(--color-text-secondary);
 }
 .vlib-toolbar-count strong {
-  color: var(--dt-accent-text);
+  color: var(--dt-accent-text, #4338ca);
 }
 .vlib-toolbar-actions {
   display: flex;
@@ -341,10 +341,10 @@ const playlistCards = computed(() =>
   transition: transform var(--transition-fast), box-shadow var(--transition-fast), border-color var(--transition-fast);
 }
 .vlib-card:hover {
-  border-color: var(--dt-border-accent);
+  border-color: var(--dt-border-accent, rgba(79, 70, 229, 0.42));
 }
 .vlib-card:focus-visible {
-  box-shadow: 0 0 0 3px var(--dt-focus-ring);
+  box-shadow: 0 0 0 3px var(--dt-focus-ring, rgba(79, 70, 229, 0.32));
 }
 .vlib-card--current {
   border: 2px solid var(--dt-accent-solid, #4f46e5);
@@ -462,8 +462,8 @@ const playlistCards = computed(() =>
 .vlib-quality {
   font-size: 0.65rem;
   font-weight: 600;
-  color: var(--dt-accent-text);
-  background: var(--dt-accent-soft);
+  color: var(--dt-accent-text, #4338ca);
+  background: var(--dt-accent-soft, rgba(79, 70, 229, 0.08));
   border-radius: 999px;
   padding: 0.1rem 0.45rem;
 }

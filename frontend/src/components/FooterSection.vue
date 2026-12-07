@@ -62,6 +62,14 @@ const onExtensionGuideClick = (event) => {
   })
 }
 
+const sectionHref = (hash) => {
+  const needsHome =
+    (hash === '#Supported_Platforms' &&
+      (props.activeRouteKind === 'extension' || Boolean(props.activePlatformId))) ||
+    (hash === '#course' && props.activeRouteKind === 'extension')
+  return needsHome ? `${homeHref.value}${hash}` : hash
+}
+
 const onSectionAnchorClick = (event, hash) => {
   if (
     event.defaultPrevented ||
@@ -73,26 +81,25 @@ const onSectionAnchorClick = (event, hash) => {
   ) {
     return
   }
-  const needsHome = props.activeRouteKind === 'extension' || Boolean(props.activePlatformId)
-  if (!needsHome) return
   event.preventDefault()
+  const inPageTarget =
+    typeof document !== 'undefined' ? document.querySelector(hash) : null
+  if (inPageTarget) {
+    inPageTarget.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    return
+  }
   emit('navigate-route', {
     locale: props.locale === 'en' ? 'en' : 'zh-CN',
     platformId: null,
-    routeKind: 'home'
+    routeKind: 'home',
+    hash
   })
-  if (typeof window !== 'undefined') {
-    setTimeout(() => {
-      const target = document.querySelector(hash)
-      if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' })
-    }, 160)
-  }
 }
 
 const content = {
   'zh-CN': {
-    version: '由Daiobs维护',
-    desc: '简单易用的短视频解析工具，支持多平台无水印视频与图集解析，让分享更自由。',
+    version: '零 Cookie · 浏览器直连',
+    desc: 'DokiTool 是一款零 Cookie、免登录的多平台媒体解析工具，支持 16 大平台公开分享链接的无水印视频、原图集、实况照片与双语字幕预览，由浏览器直连下载、零服务端中转。仅处理公开链接，与各平台无隶属关系。',
     quickLinks: '快速链接',
     home: '首页',
     course: '使用教程',
@@ -101,11 +108,13 @@ const content = {
     faq: '常见问题',
     extension: 'Chrome 扩展下载',
     about: '关于我们',
-    contact: '项目信息'
+    contact: '站点与边界',
+    privacyBoundary: '零 Cookie · 零服务端中转',
+    publicOnlyBoundary: '仅处理公开链接 · 独立工具'
   },
   'en': {
-    version: 'Maintained by Daiobs',
-    desc: 'Simple & easy video parsing tool. Support multi-platform watermark-free video & album extraction.',
+    version: 'Zero-Cookie · Direct',
+    desc: 'DokiTool is an independent, zero-cookie, login-free multi-platform media parser for public share links across 16 platforms—supporting watermark-free videos, photo albums, Live Photos, and bilingual subtitles via browser-direct downloads with zero server relay.',
     quickLinks: 'Quick Links',
     home: 'Home',
     course: 'Tutorial',
@@ -114,7 +123,9 @@ const content = {
     faq: 'FAQ',
     extension: 'Chrome Extension',
     about: 'About',
-    contact: 'Project'
+    contact: 'Site & Boundaries',
+    privacyBoundary: 'Zero-Cookie · No Media Relay',
+    publicOnlyBoundary: 'Public Links Only · Independent'
   }
 }
 
@@ -155,7 +166,7 @@ const getContent = (locale) => content[locale] || content['zh-CN']
             </li>
             <li>
               <a
-                href="#Supported_Platforms"
+                :href="sectionHref('#Supported_Platforms')"
                 data-footer-anchor="Supported_Platforms"
                 @click="onSectionAnchorClick($event, '#Supported_Platforms')"
                 class="footer-link"
@@ -165,7 +176,7 @@ const getContent = (locale) => content[locale] || content['zh-CN']
             </li>
             <li>
               <a
-                href="#course"
+                :href="sectionHref('#course')"
                 data-footer-anchor="course"
                 @click="onSectionAnchorClick($event, '#course')"
                 class="footer-link"
@@ -184,7 +195,7 @@ const getContent = (locale) => content[locale] || content['zh-CN']
           <ul class="space-y-3">
             <li>
               <a
-                href="#faq"
+                :href="sectionHref('#faq')"
                 data-footer-anchor="faq"
                 @click="onSectionAnchorClick($event, '#faq')"
                 class="footer-link"
@@ -227,12 +238,16 @@ const getContent = (locale) => content[locale] || content['zh-CN']
           </h5>
           <ul class="space-y-3">
             <li class="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-400">
-              <AppIcon class="fas fa-user text-xs text-indigo-400"></AppIcon>
-              <span>Daiobs</span>
-            </li>
-            <li class="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-400">
               <AppIcon class="fas fa-globe text-xs text-emerald-400"></AppIcon>
               <a href="https://snap.dokitool.com/" class="footer-link">snap.dokitool.com</a>
+            </li>
+            <li class="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-400">
+              <AppIcon class="fas fa-check-circle text-xs text-indigo-400"></AppIcon>
+              <span>{{ getContent(locale).privacyBoundary }}</span>
+            </li>
+            <li class="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-400">
+              <AppIcon class="fas fa-info-circle text-xs text-purple-400"></AppIcon>
+              <span>{{ getContent(locale).publicOnlyBoundary }}</span>
             </li>
           </ul>
         </div>

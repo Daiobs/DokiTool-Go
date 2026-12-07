@@ -284,5 +284,8 @@ test('multi-page SSG emits all 36 static HTML pages with unique metadata, bidire
       );
     }
     assert.equal(/\b2k\b/i.test(pageHtml), false, `SSG page ${spec.rel} must not contain 2K marketing copy`);
+    assert.equal(/\bdaiobs\b/i.test(pageHtml), false, `SSG page ${spec.rel} must not expose personal maintainer identifier Daiobs`);
+    assert.ok(pageHtml.includes('Powered by jiuhunwl'), `SSG page ${spec.rel} must preserve upstream Powered by jiuhunwl attribution`);
+    assert.ok(pageHtml.includes('https://github.com/jiuhunwl'), `SSG page ${spec.rel} must preserve upstream jiuhunwl GitHub link`);
   }
 });

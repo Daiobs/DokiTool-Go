@@ -2691,12 +2691,15 @@ test('Post-#68 Batch 1A: ExtensionDownloadModal switches between 2-step overwrit
   assert.equal(countStepItems(liveUpgradeHtml), 2);
 });
 
-test('UX & a11y polish: ProgressModal removed, SEO landing dedup, footer anchors, dark icon invert, smart default tab, a11y copy rows, modal focus trap & P3 copy closeout', async () => {
-  const { existsSync, readFileSync } = await import('node:fs');
-  const { resolve, dirname } = await import('node:path');
+test('UX & a11y polish (Round 1 + Round 2): P1-1..P1-4, P2-1, GEO Header/Footer copy, Daiobs removal & jiuhunwl retention', async () => {
+  const { existsSync, readFileSync, readdirSync } = await import('node:fs');
+  const { resolve, dirname, join } = await import('node:path');
   const { fileURLToPath } = await import('node:url');
+  const { renderToString } = await import('@vue/server-renderer');
+  const { createSSRApp } = await import('vue');
   const testsDir = dirname(fileURLToPath(import.meta.url));
   const srcRoot = resolve(testsDir, '../src');
+  const publicRoot = resolve(testsDir, '../public');
   const repoRoot = resolve(testsDir, '../..');
 
   assert.equal(existsSync(resolve(srcRoot, 'components/ProgressModal.vue')), false, 'unused ProgressModal.vue must be removed');
@@ -2704,12 +2707,48 @@ test('UX & a11y polish: ProgressModal removed, SEO landing dedup, footer anchors
 
   const appSrc = readFileSync(resolve(srcRoot, 'App.vue'), 'utf8');
   assert.match(appSrc, /<PlatformGrid\s+v-if="!activePlatformId \|\| !platformLanding"/, 'SEO platform landing pages must not duplicate PlatformGrid');
+  assert.match(appSrc, /scrollTop:\s*!safeHash/, 'App.vue handleNavigateRoute must suppress scrollTop when navigating to a cross-route hash');
 
   const gridSrc = readFileSync(resolve(srcRoot, 'components/PlatformGrid.vue'), 'utf8');
   assert.match(gridSrc, /platform-icon-img--invert/, 'PlatformGrid must adapt dark monochrome icons (TikTok/X/Tumblr)');
 
-  const footerSrc = readFileSync(resolve(srcRoot, 'components/FooterSection.vue'), 'utf8');
-  assert.match(footerSrc, /onSectionAnchorClick/, 'FooterSection must fix cross-route section anchors');
+  // P1-1: Zero undefined --dt-* custom properties across all frontend/src/**/*.{vue,css}
+  const walkFiles = (dir, out = []) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walkFiles(full, out);
+      else out.push(full);
+    }
+    return out;
+  };
+  const sharedCss = readFileSync(resolve(srcRoot, 'components/result/resultShared.css'), 'utf8');
+  const lightDtBlock = sharedCss.match(/:where\(\.rs,\s*\.rs-modal,\s*\.rs-upgrade-notice\)\s*\{([^}]*)\}/)?.[1] || '';
+  const darkDtBlock = sharedCss.match(/\.dark\s+:where\(\.rs,\s*\.rs-modal,\s*\.rs-upgrade-notice\)\s*\{([^}]*)\}/)?.[1] || '';
+  const lightDefs = new Set([...lightDtBlock.matchAll(/(--dt-[a-z0-9-]+)\s*:/g)].map(m => m[1]));
+  const darkDefs = new Set([...darkDtBlock.matchAll(/(--dt-[a-z0-9-]+)\s*:/g)].map(m => m[1]));
+  const missingLight = [];
+  const missingDark = [];
+  for (const file of walkFiles(srcRoot)) {
+    if (!file.endsWith('.vue') && !file.endsWith('.css')) continue;
+    const text = readFileSync(file, 'utf8');
+    for (const m of text.matchAll(/var\((--dt-[a-z0-9-]+)/g)) {
+      const tok = m[1];
+      if (!lightDefs.has(tok)) missingLight.push(`${file}: ${tok}`);
+      if (!darkDefs.has(tok)) missingDark.push(`${file}: ${tok}`);
+    }
+  }
+  assert.deepEqual(missingLight, [], `Every referenced --dt-* token must be declared in light scope: ${missingLight.join(', ')}`);
+  assert.deepEqual(missingDark, [], `Every referenced --dt-* token must be declared in .dark scope: ${missingDark.join(', ')}`);
+
+  const guideSrc = readFileSync(resolve(srcRoot, 'components/ExtensionGuidePage.vue'), 'utf8');
+  assert.doesNotMatch(guideSrc, /var\(--dt-/, 'ExtensionGuidePage must stay self-contained without --dt-* dependencies');
+  const playlistSrc = readFileSync(resolve(srcRoot, 'components/VideoPlaylist.vue'), 'utf8');
+  assert.match(playlistSrc, /\.vlib-card:focus-visible\s*\{[\s\S]*var\(--dt-focus-ring,\s*rgba\(/, 'VideoPlaylist focus ring must keep concrete fallback');
+
+  // P1-2: resultShared.css uses low-specificity :where(...) base wrappers so scoped child overrides win
+  assert.match(sharedCss, /:where\(\.rs \.rs-card-actions\)\s*\{/, 'resultShared.css .rs-card-actions must stay 0-specificity so mobile child padding wins');
+  assert.match(sharedCss, /:where\(\.rs \.rs-btn,\s*\.rs-modal \.rs-btn,\s*\.rs-upgrade-notice \.rs-btn\)\s*\{/, 'resultShared.css .rs-btn base must stay 0-specificity so CapabilityUpgradeNotice white-space:normal wins');
+  assert.match(sharedCss, /:where\(\.rs\) \.rs-btn--ghost:hover:not\(:disabled\)\s*\{/, 'resultShared.css ghost hover must stay below ResultLivePhotoCard scoped hover specificity');
 
   const resultSrc = readFileSync(resolve(srcRoot, 'components/ResultSection.vue'), 'utf8');
   assert.doesNotMatch(resultSrc, /rs-copy-toast/, 'ResultSection must retire .rs-copy-toast in favor of ToastContainer');
@@ -2726,9 +2765,70 @@ test('UX & a11y polish: ProgressModal removed, SEO landing dedup, footer anchors
   assert.match(sidebarSrc, /@keydown\.space\.prevent/, 'ResultDetailsSidebar must handle Space on copyable items');
   assert.match(sidebarSrc, /role="button"\s+tabindex="0"/, 'ResultDetailsSidebar copyables must be keyboard focusable');
 
+  // P1-3: ExtensionDownloadModal focus trap includes <summary> and skips hidden descendants of closed <details>
   const modalSrc = readFileSync(resolve(srcRoot, 'components/ExtensionDownloadModal.vue'), 'utf8');
   assert.match(modalSrc, /handleKeydown[\s\S]*e\.key === "Tab"/, 'ExtensionDownloadModal must trap Tab focus');
+  assert.match(modalSrc, /querySelectorAll<HTMLElement>\([\s\S]*\bsummary\b/, 'ExtensionDownloadModal focus trap must include <summary>');
+  assert.match(modalSrc, /details:not\(\[open\]\)/, 'ExtensionDownloadModal focus trap must ignore hidden descendants inside closed <details>');
   assert.match(modalSrc, /<details\b/, 'ExtensionDownloadModal must collapse secondary technical notes into <details> for one-screen desktop fit');
+
+  // P1-4: HeaderNav & FooterSection route-aware anchors keep /extension/ #faq & platform #course/#faq in-page,
+  // and emit fallback homepage URLs only for missing anchors
+  const HeaderNavComp = await loadSfc(
+    new URL('../src/components/HeaderNav.vue', import.meta.url),
+    {
+      modules: {
+        './AppIcon.vue': { default: { render: () => h('i') } },
+        './BrandWordmark.vue': { default: { render: () => h('span', 'DokiTool') } },
+      },
+    },
+  );
+  const FooterSectionComp = await loadSfc(
+    new URL('../src/components/FooterSection.vue', import.meta.url),
+    {
+      modules: {
+        './AppIcon.vue': { default: { render: () => h('i') } },
+        './BrandWordmark.vue': { default: { render: () => h('span', 'DokiTool') } },
+      },
+    },
+  );
+  const extHeaderHtml = await renderToString(createSSRApp({ render: () => h(HeaderNavComp, { locale: 'zh-CN', activeRouteKind: 'extension', activePlatformId: null }) }));
+  assert.match(extHeaderHtml, /href="\/#Supported_Platforms"/, '/extension/ HeaderNav Supported_Platforms must point to homepage');
+  assert.match(extHeaderHtml, /href="\/#course"/, '/extension/ HeaderNav course must point to homepage');
+  assert.match(extHeaderHtml, /href="#faq"/, '/extension/ HeaderNav faq must stay in-page');
+
+  const platHeaderHtml = await renderToString(createSSRApp({ render: () => h(HeaderNavComp, { locale: 'en', activeRouteKind: 'home', activePlatformId: 'youtube' }) }));
+  assert.match(platHeaderHtml, /href="\/en\/#Supported_Platforms"/, 'EN platform HeaderNav Supported_Platforms must point to EN homepage');
+  assert.match(platHeaderHtml, /href="#course"/, 'platform HeaderNav course must stay in-page');
+  assert.match(platHeaderHtml, /href="#faq"/, 'platform HeaderNav faq must stay in-page');
+
+  const extFooterHtml = await renderToString(createSSRApp({ render: () => h(FooterSectionComp, { locale: 'zh-CN', activeRouteKind: 'extension', activePlatformId: null }) }));
+  assert.match(extFooterHtml, /href="\/#Supported_Platforms"/, '/extension/ Footer Supported_Platforms must point to homepage');
+  assert.match(extFooterHtml, /href="\/#course"/, '/extension/ Footer course must point to homepage');
+  assert.match(extFooterHtml, /href="#faq"/, '/extension/ Footer faq must stay in-page');
+
+  const platFooterHtml = await renderToString(createSSRApp({ render: () => h(FooterSectionComp, { locale: 'zh-CN', activeRouteKind: 'home', activePlatformId: 'douyin' }) }));
+  assert.match(platFooterHtml, /href="\/#Supported_Platforms"/, 'platform Footer Supported_Platforms must point to homepage');
+  assert.match(platFooterHtml, /href="#course"/, 'platform Footer course must stay in-page');
+  assert.match(platFooterHtml, /href="#faq"/, 'platform Footer faq must stay in-page');
+
+  // Supplemental 1 & 2: Header/Footer GEO copy, zero Daiobs in public frontend, Powered by jiuhunwl preserved
+  assert.match(extHeaderHtml, /多平台媒体解析/, 'ZH HeaderNav brand copy should reflect multi-platform media parser');
+  assert.match(extHeaderHtml, /无水印 · 零 Cookie/, 'ZH HeaderNav subtitle should highlight zero-cookie differentiation');
+  assert.match(platHeaderHtml, /Media Parser/, 'EN HeaderNav brand copy should reflect multi-platform media parser');
+  assert.match(platHeaderHtml, /No Watermark · Zero Cookie/, 'EN HeaderNav subtitle should highlight zero-cookie differentiation');
+  assert.match(extFooterHtml, /零 Cookie、免登录的多平台媒体解析工具/, 'ZH Footer bio should provide factual GEO definition');
+  assert.ok(extFooterHtml.includes('Powered by jiuhunwl'), 'Footer must preserve Powered by jiuhunwl');
+  assert.ok(extFooterHtml.includes('https://github.com/jiuhunwl'), 'Footer must preserve jiuhunwl GitHub link');
+
+  const daiobsHits = [];
+  for (const dir of [srcRoot, publicRoot]) {
+    for (const file of walkFiles(dir)) {
+      if (/\.(png|ico|jpg|jpeg|webp|gif|zip)$/i.test(file)) continue;
+      if (/\bdaiobs\b/i.test(readFileSync(file, 'utf8'))) daiobsHits.push(file);
+    }
+  }
+  assert.deepEqual(daiobsHits, [], `Public frontend src/ and public/ must not contain Daiobs: ${daiobsHits.join(', ')}`);
 
   // Smart default tab runtime behavior: multi-quality -> backup, single-variant+subtitles -> subtitles, plain single-variant -> info
   const textOf = node => [node.text || '', ...(node.children || []).map(textOf)].join('');
@@ -2824,10 +2924,13 @@ test('UX & a11y polish: ProgressModal removed, SEO landing dedup, footer anchors
     mountedLive.app.unmount();
   }
 
-  // P3 legacy copy closeout (MonitorApp.vue 2 places + docs/openapi.json 1 place)
+  // P2-1: Non-vacuous P3 legacy copy closeout (MonitorApp.vue 2 places + docs/openapi.json 1 place)
   const monitorSrc = readFileSync(resolve(srcRoot, 'monitor/MonitorApp.vue'), 'utf8');
-  assert.doesNotMatch(monitorSrc, /仅排除\s*400\/401\/429\/403/, 'MonitorApp must use updated 剔除口径');
-  assert.doesNotMatch(monitorSrc, /含 400\/401\/429\/403、不计/, 'MonitorApp must use accurate J-R1/J-R2 SLA wording');
+  assert.doesNotMatch(monitorSrc, /剔除\/隔离：/, 'MonitorApp must not revert to legacy 剔除/隔离： label');
+  assert.match(monitorSrc, /<span>剔除：\{\{\s*kpiVm\.todayExclusionSummaryText\s*\}\}<\/span>/, 'MonitorApp must render updated 剔除： label');
+  assert.doesNotMatch(monitorSrc, /隔离巡检探针并剔除限流\/无效/, 'MonitorApp must not revert to legacy SLA isolation subtitle');
+  assert.match(monitorSrc, /巡检探针仅作分层观测，不改写权威 SLA/, 'MonitorApp must render accurate J-R1/J-R2 SLA wording');
   const openapiSrc = readFileSync(resolve(repoRoot, 'docs/openapi.json'), 'utf8');
-  assert.doesNotMatch(openapiSrc, /合成计数（400\/401\/429\/403/, 'docs/openapi.json must drop legacy synthetic_by_code description');
+  assert.doesNotMatch(openapiSrc, /\(for SLA isolation without dropping raw audit counts\)/, 'docs/openapi.json must not revert to legacy synthetic_by_code description');
+  assert.match(openapiSrc, /for heuristic probe layering\/observability without modifying authoritative SLA or dropping raw audit counts/, 'docs/openapi.json must keep accurate synthetic_by_code description');
 });

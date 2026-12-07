@@ -798,14 +798,15 @@ onUnmounted(() => {
 
 <style scoped>
 .eg-page {
-  --eg-bg: var(--dt-bg-surface, #ffffff);
-  --eg-bg-soft: var(--dt-bg-elevated, #f1f5f9);
-  --eg-fg: var(--dt-text-primary, #0f172a);
-  --eg-fg-2: var(--dt-text-secondary, #334155);
-  --eg-fg-3: var(--dt-text-muted, #526277);
-  --eg-border: var(--dt-border, rgba(15, 23, 42, 0.1));
-  --eg-accent: var(--dt-accent-text, #4338ca);
-  --eg-accent-solid: var(--dt-accent-solid, #4f46e5);
+  --eg-bg: #ffffff;
+  --eg-bg-soft: #f1f5f9;
+  --eg-fg: #0f172a;
+  --eg-fg-2: #334155;
+  --eg-fg-3: #526277;
+  --eg-border: rgba(15, 23, 42, 0.1);
+  --eg-accent: #4338ca;
+  --eg-accent-solid: #4f46e5;
+  --eg-shadow-card: 0 1px 3px rgba(15, 23, 42, 0.06);
   max-width: 60rem;
   margin: 0 auto 3.5rem;
   padding: 1.25rem 0 0;
@@ -823,6 +824,7 @@ onUnmounted(() => {
   --eg-border: rgba(148, 163, 184, 0.16);
   --eg-accent: #a5b4fc;
   --eg-accent-solid: #4f46e5;
+  --eg-shadow-card: none;
 }
 .eg-breadcrumb {
   display: flex;
@@ -855,7 +857,7 @@ onUnmounted(() => {
   border: 1px solid var(--eg-border);
   border-radius: 1.125rem;
   padding: 1.5rem;
-  box-shadow: var(--dt-shadow-card, 0 1px 3px rgba(15, 23, 42, 0.06));
+  box-shadow: var(--eg-shadow-card);
   display: flex;
   flex-direction: column;
   gap: 1rem;

@@ -65,17 +65,25 @@ const homeHref = computed(() =>
   buildRoutePath(props.locale === 'en' ? 'en' : 'zh-CN', null),
 )
 
+const sectionHref = (hash) => {
+  const needsHome =
+    (hash === '#Supported_Platforms' &&
+      (props.activeRouteKind === 'extension' || Boolean(props.activePlatformId))) ||
+    (hash === '#course' && props.activeRouteKind === 'extension')
+  return needsHome ? `${homeHref.value}${hash}` : hash
+}
+
 const navLinks = computed(() => [
-  { href: homeHref.value, isHome: true, labelKey: 'nav.home' },
-  { href: '#Supported_Platforms', isHome: false, labelKey: 'nav.platforms' },
-  { href: '#course', isHome: false, labelKey: 'nav.course' },
-  { href: '#faq', isHome: false, labelKey: 'nav.faq' },
-  { href: '#ours', isHome: false, labelKey: 'nav.about' }
+  { href: homeHref.value, hash: '', isHome: true, labelKey: 'nav.home' },
+  { href: sectionHref('#Supported_Platforms'), hash: '#Supported_Platforms', isHome: false, labelKey: 'nav.platforms' },
+  { href: sectionHref('#course'), hash: '#course', isHome: false, labelKey: 'nav.course' },
+  { href: sectionHref('#faq'), hash: '#faq', isHome: false, labelKey: 'nav.faq' },
+  { href: '#ours', hash: '#ours', isHome: false, labelKey: 'nav.about' }
 ])
 
 const labels = {
-  'zh-CN': { brand: '短视频解析', subtitle: '无水印 · 免费', home: '首页', course: '解析教程', platforms: '支持平台', faq: '常见问题', about: '关于我们', extShort: 'Chrome 扩展', extConnectedShort: '扩展已连接', extFull: 'Chrome 扩展下载', menu: '菜单', close: '关闭' },
-  'en': { brand: 'Video Parser', subtitle: 'No Watermark · Free', home: 'Home', course: 'Tutorial', platforms: 'Platforms', faq: 'FAQ', about: 'About', extShort: 'Chrome Ext', extConnectedShort: 'Ext Connected', extFull: 'Chrome Extension', menu: 'Menu', close: 'Close' }
+  'zh-CN': { brand: '多平台媒体解析', subtitle: '无水印 · 零 Cookie', home: '首页', course: '解析教程', platforms: '支持平台', faq: '常见问题', about: '关于我们', extShort: 'Chrome 扩展', extConnectedShort: '扩展已连接', extFull: 'Chrome 扩展下载', menu: '菜单', close: '关闭' },
+  'en': { brand: 'Media Parser', subtitle: 'No Watermark · Zero Cookie', home: 'Home', course: 'Tutorial', platforms: 'Platforms', faq: 'FAQ', about: 'About', extShort: 'Chrome Ext', extConnectedShort: 'Ext Connected', extFull: 'Chrome Extension', menu: 'Menu', close: 'Close' }
 }
 
 const getLabel = (locale, key) => labels[locale]?.[key] || labels['zh-CN'][key]
@@ -119,25 +127,33 @@ const handleNavClick = (event, link) => {
     handleHomeClick(event)
     return
   }
+  if (
+    event &&
+    (event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey)
+  ) {
+    return
+  }
   closeMobileMenu()
-  if (link.href && link.href.startsWith('#')) {
+  const hash = link.hash || (link.href?.startsWith('#') ? link.href : '')
+  if (hash) {
     event?.preventDefault?.()
-    const needsHome =
-      link.href !== '#ours' &&
-      (props.activeRouteKind === 'extension' || Boolean(props.activePlatformId))
-    if (needsHome) {
-      emit('navigate-route', {
-        locale: props.locale === 'en' ? 'en' : 'zh-CN',
-        platformId: null,
-        routeKind: 'home',
-      })
+    const inPageTarget =
+      typeof document !== 'undefined' ? document.querySelector(hash) : null
+    if (inPageTarget) {
+      inPageTarget.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      return
     }
-    setTimeout(() => {
-      const element = document.querySelector(link.href)
-      if (element) {
-        element.scrollIntoView({ behavior: 'smooth', block: 'start' })
-      }
-    }, needsHome ? 160 : 40)
+    emit('navigate-route', {
+      locale: props.locale === 'en' ? 'en' : 'zh-CN',
+      platformId: null,
+      routeKind: 'home',
+      hash,
+    })
   }
 }
 
@@ -172,7 +188,7 @@ const handleKeydown = (e) => {
           :href="homeHref"
           @click="handleHomeClick($event)"
           class="flex items-center gap-3 group ux-focus lg:justify-self-start shrink-0"
-          :aria-label="locale === 'en' ? 'DokiTool Video Parser' : 'DokiTool 短视频解析'"
+          :aria-label="locale === 'en' ? 'DokiTool Media Parser' : 'DokiTool 多平台媒体解析'"
         >
           <div class="w-24 h-10 rounded-xl flex items-center justify-center overflow-hidden shrink-0">
             <BrandWordmark />

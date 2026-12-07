@@ -208,7 +208,7 @@ test('all sixteen online catalog platforms are visible in Supported_Platforms wh
 
   const HeaderNav = (await vite.ssrLoadModule('/src/components/HeaderNav.vue')).default;
   const enHeaderHtml = await renderToString(createSSRApp({ render: () => h(HeaderNav, { locale: 'en', isDark: false }) }));
-  assert.match(enHeaderHtml, /aria-label="DokiTool Video Parser"/, 'EN HeaderNav brand link must localize aria-label');
+  assert.match(enHeaderHtml, /aria-label="DokiTool Media Parser"/, 'EN HeaderNav brand link must localize aria-label');
   assert.equal(/aria-label="[^"]*[\u4e00-\u9fff]/.test(enHeaderHtml), false, 'EN HeaderNav must not emit Chinese aria-label');
 
   const { createPinia, setActivePinia } = await import('pinia');
