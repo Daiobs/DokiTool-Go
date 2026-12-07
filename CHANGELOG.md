@@ -4,6 +4,23 @@ All notable user-facing and operational changes to **DokiTool** are documented i
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) starting from the unified `v0.1.0` formal release baseline. Pre-`0.1.0` migration and engineering history is archived in [docs/HISTORY.md](docs/HISTORY.md).
 
+## [0.1.12] - 2026-12-07
+
+Unified `0.1.12` runtime-pin upgrade, cross-node observability & monitor SLA polish, release verification CLI, failure-recovery UX, and frontend result-workbench / homepage copy & a11y refinement release across the Go backend (`dokitool` + `shanghai-resolver`), Web SPA (`dokitool-web`, 36 pre-rendered static pages, initial JS **`83.7 KB` gzip / `72.5 KB` Brotli**, initial CSS **`12.9 KB` gzip**), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, 17-file bundle, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
+
+### Highlights
+- **Runtime Pin Upgrade & Verification CLI (`#176`, `#181`)**:
+  - Upgraded runtime pins to `yt-dlp 2026.12.06` and `yt-dlp/ejs 0.9.0` with `esbuild` loader compatibility.
+  - Added the runtime-pins verification CLI, YouTube Helper production smoke gate (`EXPECT_YOUTUBE_HELPER=1`), and cross-surface recovery regression tests.
+- **Cross-Node Observability, Zero-PII Telemetry & `/monitor` SLA Polish (`#178`, `#180`)**:
+  - Added cross-node worker version visibility and zero-PII scale telemetry across `dokitool` and `shanghai-resolver`.
+  - Upgraded `/monitor` to prioritize SLA primary metrics, isolate synthetic patrol probes from user availability counts, de-noise transient alerts, and polish responsive zero-void grid layout.
+- **OpenSSH Key Lifecycle SOP & Agent Lock Hardening (`#177`)**:
+  - Documented OpenSSH Ed25519 release signing key lifecycle & rotation SOP and bounded `dokitool-agent` file-lock wait timeouts.
+- **Frontend Failure-Recovery UX, Result Workbench, A11y & Layered Homepage Copy (`#179`, `#182`)**:
+  - Polished parse failure recovery UX and trimmed initial bundle footprint.
+  - Consolidated result-workbench styling (`resultShared.css` with scoped `--dt-*` light/dark tokens at `(0,1,0)` base specificity), unified copy toasts onto `ToastContainer`, fixed `DownloadCard` vs `CapabilityUpgradeNotice` bottom-right collision, fixed `ExtensionDownloadModal` `<summary>` focus trap and one-screen layout, fixed route-aware anchors across `/extension/` and 32 SEO platform pages, inverted dark-mode monochrome platform icons, refined layered L1/L2/L3 bilingual homepage copy & Chinese SEO `<title>`, fixed `md` (`768px`–`1023px`) header overflow, and removed personal maintainer identifier from public frontend & all 36 SSG pages while preserving `Powered by jiuhunwl` attribution.
+
 ## [0.1.11] - 2026-12-06
 
 Unified `0.1.11` public-scale anti-abuse & fault-isolation hardening, extension trust-funnel & mobile pure-web UX polish, SSG P3 closure, and release trust-anchor parity release across the Go backend (`dokitool` + `shanghai-resolver` PullBroker isolation), Web SPA (`dokitool-web`, 36 pre-rendered static pages, initial JS **`86.2 KB` gzip / `74.0 KB` Brotli**, initial CSS **`14.4 KB` gzip**), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, 17-file bundle, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
