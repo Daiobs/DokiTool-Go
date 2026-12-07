@@ -77,7 +77,15 @@
      4. 将 GitHub Secret `DOKITOOL_RELEASE_SIGNING_KEY` 切换为 Key B 私钥，立即销毁本地明文；
      5. 显式触发 `release-build.yml` 签发新一版 Release，并以 `scripts/verify-release-signature.py --mode openssh`（公开仓过渡期可用 `--mode both`）验证 Key B 签发与验签闭环；
      6. **旧公钥退场与 `valid-before` 离线回滚说明**：在 Key A 签发的历史版本仍位于宿主机不可变保留窗口（默认 `KEEP_RELEASES=5`）期间，保留 Key A 公钥可保证 `ops/release/rollback.sh` 离线复验历史 `.sig` 不中断。常规轮换过渡期**不建议**为 Key A 过早写入短窗口 `valid-before` 截断时间戳——`ssh-keygen -Y verify` 默认按当前系统时钟校验 `valid-before`，过期时间戳会导致紧急离线回滚合法旧版时被拦截。待 Key A 签发的全部旧版本自然滚出保留窗口后，再通过 PR 移除 Key A 公钥行并同步宿主机 `/etc/dokitool/allowed_signers`。
-4. **私钥疑似或确认泄露应急吊销（立即失效，不等保留窗口）**：
+4. **私钥遗失但确认未泄露（如加密备份损坏或维护设备遗失且确认无外泄风险）应急处置**：
+   - **关键红线：严禁误按第 5 项「私钥泄露」流程立即删除旧公钥 Key A**——在未泄露场景下提前移除 Key A，会立即破坏宿主机上仍在 `KEEP_RELEASES`（默认 `5`）不可变保留窗口内的历史版本 `ops/release/rollback.sh` 离线验签能力；
+   - **标准恢复顺序**：
+     1. 复核运维审计轨迹与备份边界，确认私钥确实仅不可恢复而无泄露风险（若无法排除泄露，必须立即转入第 5 项泄露吊销流程）；
+     2. **保持 `ops/release/allowed_signers` 与全部生产宿主机 `/etc/dokitool/allowed_signers` 中的旧公钥 Key A 原样留存**，确保回滚窗口内已有历史版本可继续完成离线签名复验；
+     3. 按第 1–2 步离线生成新密钥对（Key B）并完成加密离线备份，通过经审查的 PR 将 **Key B 公钥行追加**至 `ops/release/allowed_signers` 并同步至全部目标宿主机（保持 `0644 root:root` 普通文件）；
+     4. 将 GitHub Secret `DOKITOOL_RELEASE_SIGNING_KEY` 替换为 Key B 私钥并立即销毁本地明文，触发 `release-build.yml` 签发新一版基线 Release，确认 Key B 验签通过并完成生产切换；
+     5. 待由已遗失 Key A 签发的旧版本全部自然滚出 `KEEP_RELEASES` 保留窗口（或确认不再需要回滚至旧版）后，再通过独立 PR 移除 Key A 公钥行并同步宿主机 `/etc/dokitool/allowed_signers`。
+5. **私钥疑似或确认泄露应急吊销（立即失效，不等保留窗口）**：
    - **立即切断签发与验签信任**：第一时间删除或轮换 GitHub Secret `DOKITOOL_RELEASE_SIGNING_KEY` 为新生成的 Key B 私钥；**立即**从仓库 `ops/release/allowed_signers` 及全部生产宿主机 `/etc/dokitool/allowed_signers` 中删除泄露的 Key A 公钥行（`deploy.sh` 与 `rollback.sh` 将立刻拒绝由 Key A 签发的任何 `.sig`）；
    - **审计签发轨迹与现网一致性**：核对 `.github/workflows/release-build.yml` 运行历史、GitHub Releases 资产清单与线上运行 `running_sha`，排查是否存在未授权签发或异常产物；
    - **以新密钥重签基线并清理旧目录**：合入仅保留 Key B 的 `allowed_signers` PR，立即通过 `workflow_dispatch` 签发经 Key B 签名的新正式版完成生产切换，随后清理宿主机上由已吊销 Key A 签发的历史不可变释放目录。
@@ -107,7 +115,8 @@
        DOKITOOL_YOUTUBE_HELPER=true \
        <new_release_dir>/bin/dokitool runtime-pins --verify-env
        ```
-     - 确认返回 `verify_env.ok=true` 后再随切换窗口原子更新运行时软链并重启服务；生产节点推荐在 `/etc/dokitool/release.conf` 中同时启用 `EXPECTED_PLATFORMS=16` 与 `EXPECT_YOUTUBE_HELPER=1`，确保任意平台数跌落（如 `16 -> 11`）或 `/api/youtube/finalize` 静默失活（如仅升级 `yt-dlp` 而遗漏 `yt-dlp/ejs`）都能在切换后立即 fail-closed 并自动回滚；
+     - 确认返回 `verify_env.ok=true` 且 `verify_env.status="verified"`（可通过追加 `--require-any` 防止全空环境变量静默跳过校验）后再随切换窗口原子更新运行时软链并重启服务；`deploy.sh` 与 `rollback.sh` 切服前亦会按非敏感白名单（扫描主 unit 文件及 systemd drop-in 中的 9 个 `DOKITOOL_YTDLP_*` / `DOKITOOL_YOUTUBE_HELPER` / `DOKITOOL_DENO_BINARY` / `DOKITOOL_EJS_DIR` 键，绝不 `source` 或读取令牌/代理凭据）离线预检目标二进制的 `runtime-pins --verify-env`；
+     - `EXPECT_YOUTUBE_HELPER` 默认为 `auto`（优先以主 unit 文件及非敏感 drop-in 静态配置为第一信号、切前 `/api/youtube/finalize` 活体探测为第二信号；`/etc/dokitool/release.conf` 中显式配置的 `EXPECT_YOUTUBE_HELPER=1/0/auto` 均受支持且显式 `1/0` 保持最高优先级）；生产主节点仍建议显式配置 `EXPECTED_PLATFORMS=16` 与 `EXPECT_YOUTUBE_HELPER=1`，确保任意平台数跌落（如 `16 -> 11`）或 `/api/youtube/finalize` 静默失活都能在切换后立即 fail-closed 并自动回滚；
      - 回滚涉及 `runtime_pins=true` 的跨版本切换时，**必须先将运行时软链原子切回上一版保留目录**（可用旧版 `<prev_binary> runtime-pins --verify-env` 离线复验匹配），再执行 `ops/release/rollback.sh`。
 2. **产物校验与不可变目录落盘**：
    - 验证 `release-manifest.json` 及全部待部署产物通过 OpenSSH Ed25519 离线验签和/或 SLSA v1 验签与 SHA-256/体积核对；

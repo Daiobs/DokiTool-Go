@@ -283,7 +283,7 @@ func NewEJSSandbox(cfg SandboxConfig) (*EJSSandbox, error) {
 		"  Object.assign(globalThis, lib.lib ?? lib);\n" +
 		"}\n" +
 		"if (typeof structuredClone !== \"function\") {\n" +
-		"  globalThis.structuredClone = (x) => JSON.parse(JSON.stringify(x));\n" +
+		"  throw new Error(\"Missing native structuredClone runtime support\");\n" +
 		"}\n"
 	bundle := libCode + ejsBundleGlue + coreCode + "\n"
 	sb := &EJSSandbox{

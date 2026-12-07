@@ -48,6 +48,7 @@ let nextBridgeRpcSeq = 0;
 let latestAuthoritativeSeq = 0;
 let latestLiveResponseSeq = 0;
 let cacheInvalidationEpoch = 0;
+const inFlightSerializedRpcLocks = new Map<string, Promise<void>>();
 let latestBridgeState: ExtensionBridgeState = {
   connected: false,
   version: "",
@@ -190,6 +191,39 @@ function getChromeExternalRuntime(): ChromeExternalRuntimeLike | null {
   return runtime;
 }
 
+async function waitForSerializedRpcSlot(
+  slotKey: string,
+  signal?: AbortSignal,
+  onWaiting?: () => void,
+): Promise<boolean> {
+  while (true) {
+    if (signal?.aborted) return false;
+    const prev = inFlightSerializedRpcLocks.get(slotKey);
+    if (!prev) return true;
+    onWaiting?.();
+    let onAbort: (() => void) | null = null;
+    try {
+      const aborted = await new Promise<boolean>((resolve) => {
+        if (signal?.aborted) {
+          resolve(true);
+          return;
+        }
+        onAbort = () => resolve(true);
+        signal?.addEventListener("abort", onAbort, { once: true });
+        prev.then(
+          () => resolve(false),
+          () => resolve(false),
+        );
+      });
+      if (aborted || signal?.aborted) return false;
+    } finally {
+      if (onAbort) {
+        signal?.removeEventListener("abort", onAbort);
+      }
+    }
+  }
+}
+
 async function sendExternalExtensionMessageWithSeq<
   T extends WebToExtensionRequest["type"],
 >(
@@ -197,14 +231,24 @@ async function sendExternalExtensionMessageWithSeq<
   options?: {
     timeoutMs?: number;
     extensionId?: string;
+    signal?: AbortSignal;
+    onTransportSettled?: () => void;
   },
 ): Promise<{
   response: ExtensionRpcResponse<WebToExtensionResponseMap[T]>;
   rpcSeq: number;
 }> {
   const rpcSeq = ++nextBridgeRpcSeq;
+  if (options?.signal?.aborted) {
+    options.onTransportSettled?.();
+    return {
+      response: errRpc("已取消扩展解析", { code: "ABORTED" }),
+      rpcSeq,
+    };
+  }
   const runtime = getChromeExternalRuntime();
   if (!runtime?.sendMessage) {
+    options?.onTransportSettled?.();
     commitAuthoritativeBridgeState(rpcSeq, DISCONNECTED_EXTENSION_STATE);
     return {
       response: errRpc("未检测到 Chrome 扩展运行环境", {
@@ -219,28 +263,65 @@ async function sendExternalExtensionMessageWithSeq<
     50,
     options?.timeoutMs ?? EXTENSION_BRIDGE_RPC_TIMEOUT_MS,
   );
+  const signal = options?.signal;
 
   const response = await new Promise<
     ExtensionRpcResponse<WebToExtensionResponseMap[T]>
   >((resolve) => {
-    let settled = false;
+    let callerSettled = false;
+    let transportSettled = false;
+    const markTransportSettled = () => {
+      if (transportSettled) return;
+      transportSettled = true;
+      clearTimeout(timer);
+      options?.onTransportSettled?.();
+    };
+    const cleanupAbort = () => {
+      if (signal) {
+        signal.removeEventListener("abort", handleAbort);
+      }
+    };
     const finish = (
       resp: ExtensionRpcResponse<WebToExtensionResponseMap[T]>,
     ) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
+      markTransportSettled();
+      cleanupAbort();
       if (!resp.ok && resp.code && PING_INVALIDATING_CODES.has(resp.code)) {
         commitAuthoritativeBridgeState(rpcSeq, DISCONNECTED_EXTENSION_STATE);
       } else if (isLiveAuthenticatedBridgeResponse(resp)) {
         recordLiveBridgeResponse(rpcSeq);
       }
+      if (callerSettled) return;
+      callerSettled = true;
       resolve(resp);
+    };
+    const handleAbort = () => {
+      cleanupAbort();
+      if (callerSettled) return;
+      callerSettled = true;
+      // Only unref the background settle watchdog AFTER the caller has aborted so
+      // active timeout tests stay ref'd while awaiting, yet cancelled background
+      // watchers never keep the Node event loop alive.
+      (timer as { unref?: () => void })?.unref?.();
+      // Do NOT invalidate bridge state or prematurely release transport lock:
+      // the underlying Chrome extension RPC may still be finishing its finalize
+      // call in the background, and markTransportSettled() will fire once it settles
+      // or times out.
+      resolve(errRpc("已取消扩展解析", { code: "ABORTED" }));
     };
 
     const timer = setTimeout(() => {
       finish(errRpc("连接 Chrome 扩展超时", { code: "BRIDGE_TIMEOUT" }));
     }, timeoutMs);
+
+    if (signal) {
+      signal.addEventListener("abort", handleAbort, { once: true });
+      if (signal.aborted) {
+        handleAbort();
+        markTransportSettled();
+        return;
+      }
+    }
 
     const normalizeRawResponse = (raw: unknown) => {
       if (
@@ -312,6 +393,7 @@ export async function sendExternalExtensionMessage<
   options?: {
     timeoutMs?: number;
     extensionId?: string;
+    signal?: AbortSignal;
   },
 ): Promise<ExtensionRpcResponse<WebToExtensionResponseMap[T]>> {
   const { response } = await sendExternalExtensionMessageWithSeq(
@@ -321,12 +403,61 @@ export async function sendExternalExtensionMessage<
   return response;
 }
 
+async function sendSerializedExtensionParse<
+  T extends "WEB_EXT_PARSE_YOUTUBE" | "WEB_EXT_PARSE_TIKTOK",
+>(
+  request: Extract<WebToExtensionRequest, { type: T }>,
+  options?: {
+    timeoutMs?: number;
+    extensionId?: string;
+    signal?: AbortSignal;
+    onWaitingPreviousCancel?: () => void;
+  },
+): Promise<ExtensionRpcResponse<WebToExtensionResponseMap[T]>> {
+  const slotKey: string = (request as { type: T }).type;
+  const acquired = await waitForSerializedRpcSlot(
+    slotKey,
+    options?.signal,
+    options?.onWaitingPreviousCancel,
+  );
+  if (!acquired || options?.signal?.aborted) {
+    return errRpc("已取消扩展解析", { code: "ABORTED" });
+  }
+  let releaseLock!: () => void;
+  const lockPromise = new Promise<void>((resolve) => {
+    releaseLock = resolve;
+  });
+  inFlightSerializedRpcLocks.set(slotKey, lockPromise);
+  const onTransportSettled = () => {
+    if (inFlightSerializedRpcLocks.get(slotKey) === lockPromise) {
+      inFlightSerializedRpcLocks.delete(slotKey);
+    }
+    releaseLock();
+  };
+  try {
+    const { response } = await sendExternalExtensionMessageWithSeq(request, {
+      timeoutMs: options?.timeoutMs,
+      extensionId: options?.extensionId,
+      signal: options?.signal,
+      onTransportSettled,
+    });
+    return response;
+  } catch (err) {
+    onTransportSettled();
+    throw err;
+  }
+}
+
 export async function pingInstalledExtension(options?: {
   timeoutMs?: number;
   extensionId?: string;
   force?: boolean;
   cacheTtlMs?: number;
+  signal?: AbortSignal;
 }): Promise<ExtensionBridgeState> {
+  if (options?.signal?.aborted) {
+    return cloneBridgeState(latestBridgeState);
+  }
   const runtime = getChromeExternalRuntime();
   const targetExtensionId = options?.extensionId || DOKITOOL_EXTENSION_ID;
   const cacheTtlMs =
@@ -352,12 +483,13 @@ export async function pingInstalledExtension(options?: {
     {
       timeoutMs: options?.timeoutMs ?? EXTENSION_BRIDGE_PING_TIMEOUT_MS,
       extensionId: options?.extensionId,
+      signal: options?.signal,
     },
   );
 
-  // Drop stale out-of-order ping responses if a newer ping or concurrent RPC
-  // invalidation has already committed authoritative bridge state.
-  if (rpcSeq < latestAuthoritativeSeq) {
+  // Drop stale out-of-order ping responses or caller-aborted pings without
+  // mutating authoritative connected bridge state.
+  if ((!resp.ok && resp.code === "ABORTED") || rpcSeq < latestAuthoritativeSeq) {
     return cloneBridgeState(latestBridgeState);
   }
 
@@ -401,9 +533,11 @@ export async function parseYouTubeViaExtension(
     locale?: "zh-CN" | "en";
     timeoutMs?: number;
     extensionId?: string;
+    signal?: AbortSignal;
+    onWaitingPreviousCancel?: () => void;
   },
 ): Promise<ExtensionRpcResponse<WebExtParseYouTubeData>> {
-  return sendExternalExtensionMessage(
+  return sendSerializedExtensionParse(
     {
       type: "WEB_EXT_PARSE_YOUTUBE",
       videoId,
@@ -412,6 +546,8 @@ export async function parseYouTubeViaExtension(
     {
       timeoutMs: options?.timeoutMs ?? EXTENSION_BRIDGE_YOUTUBE_PARSE_TIMEOUT_MS,
       extensionId: options?.extensionId,
+      signal: options?.signal,
+      onWaitingPreviousCancel: options?.onWaitingPreviousCancel,
     },
   );
 }
@@ -422,9 +558,11 @@ export async function parseTikTokViaExtension(
     locale?: "zh-CN" | "en";
     timeoutMs?: number;
     extensionId?: string;
+    signal?: AbortSignal;
+    onWaitingPreviousCancel?: () => void;
   },
 ): Promise<ExtensionRpcResponse<WebExtParseTikTokData>> {
-  return sendExternalExtensionMessage(
+  return sendSerializedExtensionParse(
     {
       type: "WEB_EXT_PARSE_TIKTOK",
       url,
@@ -433,6 +571,8 @@ export async function parseTikTokViaExtension(
     {
       timeoutMs: options?.timeoutMs ?? EXTENSION_BRIDGE_TIKTOK_PARSE_TIMEOUT_MS,
       extensionId: options?.extensionId,
+      signal: options?.signal,
+      onWaitingPreviousCancel: options?.onWaitingPreviousCancel,
     },
   );
 }

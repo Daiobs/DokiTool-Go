@@ -235,7 +235,11 @@ export type DownloadMessageKey =
   | "err_resolve_missing_entry"
   | "err_resolve_missing_attachment"
   | "err_resolve_missing_item"
-  | "err_yt_login_required";
+  | "err_yt_login_required"
+  | "err_no_download_route"
+  | "err_mobile_blob_single_limit"
+  | "err_mobile_blob_budget_retained"
+  | "err_mobile_blob_budget_total";
 
 export interface LocalizedMessage {
   key: DownloadMessageKey;
@@ -690,6 +694,22 @@ const MESSAGE_TEMPLATES: Record<DownloadMessageKey, { zh: string; en: string }> 
     zh: "当前网络出口被 YouTube 要求验证，请更换节点后重试",
     en: "YouTube requires verification on your current network — switch nodes and retry.",
   },
+  err_no_download_route: {
+    zh: "没有可用的下载线路",
+    en: "No download routes available.",
+  },
+  err_mobile_blob_single_limit: {
+    zh: "文件体积超过移动端内存安全上限（150 MB），请点击「打开源链接」由系统浏览器直接保存",
+    en: "File exceeds the mobile browser memory safety limit (150 MB). Tap \"Open Source Link\" to save directly with your system browser.",
+  },
+  err_mobile_blob_budget_retained: {
+    zh: "移动端浏览器仍有刚保存的大文件尚未释放内存（总预算 180 MB），请等待约 {sec} 秒后再试，或点击「打开源链接」直接保存",
+    en: "Mobile browser is still releasing memory from a recent download (180 MB total budget). Wait about {sec}s and retry, or tap \"Open Source Link\" to save directly.",
+  },
+  err_mobile_blob_budget_total: {
+    zh: "移动端浏览器累计待释放内存超过安全上限（180 MB），请等待约 {sec} 秒后再试，或点击「打开源链接」直接保存",
+    en: "Total pending mobile browser memory exceeds the safety limit (180 MB). Wait about {sec}s and retry, or tap \"Open Source Link\" to save directly.",
+  },
 };
 
 export function createLocalizedMessage(
@@ -934,6 +954,9 @@ const KNOWN_EXACT_ERROR_TO_EN: Record<string, string> = {
   "Chrome 扩展下载失败": "Chrome extension download failed",
   "扩展下载失败": "Extension download failed",
   "请检查浏览器下载列表": "Please check your browser downloads list",
+  "没有可用的下载线路": "No download routes available.",
+  "文件体积超过移动端内存安全上限（150 MB），请点击「打开源链接」由系统浏览器直接保存":
+    "File exceeds the mobile browser memory safety limit (150 MB). Tap \"Open Source Link\" to save directly with your system browser.",
 };
 
 const EXT_ERROR_CODE_TO_EN: Readonly<Record<string, string>> =
@@ -991,6 +1014,20 @@ export function localizeDownloadError(
   }
   if ((m = raw.match(/^扩展版本过旧，请升级至最新版\s*v?([^\s后]+)后重试$/))) {
     return `Chrome extension is outdated — upgrade to v${m[1]} and retry.`;
+  }
+  if (
+    (m = raw.match(
+      /^移动端浏览器仍有刚保存的大文件尚未释放内存（总预算\s*(\d+)\s*MB），请等待约\s*(\d+)\s*秒后再试，或点击「打开源链接」直接保存$/,
+    ))
+  ) {
+    return `Mobile browser is still releasing memory from a recent download (${m[1]} MB total budget). Wait about ${m[2]}s and retry, or tap "Open Source Link" to save directly.`;
+  }
+  if (
+    (m = raw.match(
+      /^移动端浏览器累计待释放内存超过安全上限（(\d+)\s*MB），请等待约\s*(\d+)\s*秒后再试，或点击「打开源链接」直接保存$/,
+    ))
+  ) {
+    return `Total pending mobile browser memory exceeds the safety limit (${m[1]} MB). Wait about ${m[2]}s and retry, or tap "Open Source Link" to save directly.`;
   }
   if (errorCode && EXT_ERROR_CODE_TO_EN[errorCode]) {
     return EXT_ERROR_CODE_TO_EN[errorCode];

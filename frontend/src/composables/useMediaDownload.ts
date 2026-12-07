@@ -478,6 +478,7 @@ export function useMediaDownload({
               filename,
               startedAt,
               formatMime: context.formatMime,
+              locale: getLocale(),
               tbvideo: true,
               tbvideoEvent,
             }
@@ -490,6 +491,7 @@ export function useMediaDownload({
               startedAt,
               probe,
               formatMime: context?.formatMime,
+              locale: getLocale(),
             },
         controller.signal,
         (snapshot) => {

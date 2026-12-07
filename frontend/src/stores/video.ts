@@ -14,12 +14,7 @@ export const useVideoStore = defineStore("video", () => {
   const resultVersion = ref(0);
   const resultData = shallowRef<UnifiedMedia | null>(null),
     toasts = ref<ToastMessage[]>([]),
-    showProgress = shallowRef(false),
-    progressText = shallowRef(""),
-    progressStatus = shallowRef(""),
-    progressPercent = shallowRef(0),
-    downloads = ref<DownloadTask[]>([]),
-    activeDownloads = shallowRef(new Map<number, DownloadTask>());
+    downloads = ref<DownloadTask[]>([]);
   const setResult = (data: UnifiedMedia) => {
     resultData.value = data;
     resolvingItems.value = new Set();
@@ -50,26 +45,6 @@ export const useVideoStore = defineStore("video", () => {
   };
   const removeToast = (id: string) => {
     toasts.value = toasts.value.filter((item) => item.id !== id);
-  };
-  const setProgress = ({
-    text,
-    status,
-    percent = 0,
-  }: {
-    text: string;
-    status: string;
-    percent?: number;
-  }) => {
-    showProgress.value = true;
-    progressText.value = text;
-    progressStatus.value = status;
-    progressPercent.value = percent;
-  };
-  const hideProgress = () => {
-    showProgress.value = false;
-    progressText.value = "";
-    progressStatus.value = "";
-    progressPercent.value = 0;
   };
   const addDownload = (input: DownloadInput) => {
     const id = Date.now() + Math.random();
@@ -190,18 +165,11 @@ export const useVideoStore = defineStore("video", () => {
     resultVersion,
     resultData,
     toasts,
-    showProgress,
-    progressText,
-    progressStatus,
-    progressPercent,
     downloads,
-    activeDownloads,
     setResult,
     clearResult,
     addToast,
     removeToast,
-    setProgress,
-    hideProgress,
     addDownload,
     updateDownload,
     removeDownload,

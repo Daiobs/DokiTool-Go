@@ -356,6 +356,7 @@ const {
   parseErrorRetryable,
   parseErrorRetryAfter,
   parseStatusText,
+  retryCooldownSeconds,
   currentPlatform,
   platformMismatchDetected,
   extensionErrorAction,
@@ -1273,6 +1274,7 @@ onUnmounted(() => {
         :parse-error-retryable="parseErrorRetryable"
         :parse-error-retry-after="parseErrorRetryAfter"
         :parse-status-text="parseStatusText"
+        :retry-cooldown-seconds="retryCooldownSeconds"
         :platform-mismatch="platformMismatchDetected"
         :extension-action="extensionErrorAction"
         :locale="locale"

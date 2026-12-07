@@ -92,7 +92,7 @@ func run(args []string) error {
 		return runHashToken(args, os.Stdin, os.Stdout)
 	}
 	if command == "runtime-pins" {
-		return runRuntimePins(args, os.Getenv, os.Stdout)
+		return runRuntimePinsWithStderr(args, os.Getenv, os.Stdout, os.Stderr)
 	}
 	if command == "validate" {
 		body, err := io.ReadAll(io.LimitReader(os.Stdin, (8<<20)+1))
@@ -538,6 +538,8 @@ type runtimeComponentCheck struct {
 
 type runtimeEnvVerification struct {
 	OK            bool                  `json:"ok"`
+	Status        string                `json:"status"`
+	CheckedCount  int                   `json:"checked_count"`
 	YTDLP         runtimeComponentCheck `json:"ytdlp"`
 	YouTubeHelper runtimeComponentCheck `json:"youtube_helper"`
 }
@@ -562,8 +564,15 @@ func clonePinMap(src map[string]string) map[string]string {
 // deterministic JSON and, when -verify-env is passed, verifies configured host
 // runtime assets offline against those pins before service cutover or rollback.
 func runRuntimePins(args []string, getenv func(string) string, stdout io.Writer) error {
+	return runRuntimePinsWithStderr(args, getenv, stdout, io.Discard)
+}
+
+func runRuntimePinsWithStderr(args []string, getenv func(string) string, stdout, stderr io.Writer) error {
 	if stdout == nil {
 		return errors.New("missing runtime-pins output stream")
+	}
+	if stderr == nil {
+		stderr = io.Discard
 	}
 	if getenv == nil {
 		getenv = os.Getenv
@@ -571,11 +580,15 @@ func runRuntimePins(args []string, getenv func(string) string, stdout io.Writer)
 	fs := flag.NewFlagSet("runtime-pins", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	verifyEnv := fs.Bool("verify-env", false, "verify configured host yt-dlp / Deno / EJS runtime assets offline against compiled pins")
+	requireAny := fs.Bool("require-any", false, "fail closed when -verify-env finds zero enabled yt-dlp or YouTube Helper components")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
 		return fmt.Errorf("unexpected positional arguments")
+	}
+	if *requireAny && !*verifyEnv {
+		return fmt.Errorf("-require-any requires -verify-env")
 	}
 
 	report := runtimePinsReport{
@@ -598,8 +611,15 @@ func runRuntimePins(args []string, getenv func(string) string, stdout io.Writer)
 	var verifyErr error
 	if *verifyEnv {
 		verification := verifyRuntimePinsEnv(getenv)
-		report.VerifyEnv = &verification
-		if !verification.OK {
+		if verification.CheckedCount == 0 {
+			if *requireAny {
+				verification.OK = false
+				verification.Status = "failed"
+				verifyErr = errors.New("runtime pin verification failed (no yt-dlp or YouTube Helper env configured; --require-any requires at least one enabled runtime component)")
+			} else {
+				_, _ = fmt.Fprintln(stderr, "dokitool: warning: runtime-pins --verify-env checked 0 components (all yt-dlp and YouTube Helper switches/paths unset); pass --require-any to fail closed on empty env")
+			}
+		} else if !verification.OK {
 			var failed []string
 			if verification.YTDLP.Checked && !verification.YTDLP.OK {
 				failed = append(failed, "ytdlp: "+verification.YTDLP.Error)
@@ -609,6 +629,7 @@ func runRuntimePins(args []string, getenv func(string) string, stdout io.Writer)
 			}
 			verifyErr = fmt.Errorf("runtime pin verification failed (%s)", strings.Join(failed, "; "))
 		}
+		report.VerifyEnv = &verification
 	}
 
 	encoded, err := json.Marshal(report)
@@ -745,6 +766,23 @@ func verifyRuntimePinsEnv(getenv func(string) string) runtimeEnvVerification {
 			}
 			_ = sb.Close()
 		}
+	}
+
+	checked := 0
+	if res.YTDLP.Checked {
+		checked++
+	}
+	if res.YouTubeHelper.Checked {
+		checked++
+	}
+	res.CheckedCount = checked
+	switch {
+	case !res.OK:
+		res.Status = "failed"
+	case checked == 0:
+		res.Status = "skipped_all_disabled"
+	default:
+		res.Status = "verified"
 	}
 
 	return res

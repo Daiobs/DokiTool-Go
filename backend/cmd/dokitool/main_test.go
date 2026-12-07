@@ -3017,9 +3017,11 @@ func TestRunRuntimePinsAndVerifyEnv(t *testing.T) {
 		t.Fatalf("expected verify_env to be omitted without -verify-env, got %+v", report.VerifyEnv)
 	}
 
-	// 2. -verify-env with all switches off and no asset paths reports disabled + ok=true.
+	// 2. -verify-env with all switches off and no asset paths reports skipped_all_disabled,
+	//    checked_count=0, ok=true, and warns on stderr; -require-any fails closed.
 	out.Reset()
-	if err := runRuntimePins([]string{"-verify-env"}, func(string) string { return "" }, &out); err != nil {
+	var errBuf bytes.Buffer
+	if err := runRuntimePinsWithStderr([]string{"-verify-env"}, func(string) string { return "" }, &out, &errBuf); err != nil {
 		t.Fatalf("runRuntimePins(-verify-env) disabled env failed: %v", err)
 	}
 	report = runtimePinsReport{}
@@ -3027,9 +3029,32 @@ func TestRunRuntimePinsAndVerifyEnv(t *testing.T) {
 		t.Fatalf("decode disabled verify_env output: %v", err)
 	}
 	if report.VerifyEnv == nil || !report.VerifyEnv.OK ||
+		report.VerifyEnv.Status != "skipped_all_disabled" ||
+		report.VerifyEnv.CheckedCount != 0 ||
 		report.VerifyEnv.YTDLP.Status != "disabled" ||
 		report.VerifyEnv.YouTubeHelper.Status != "disabled" {
 		t.Fatalf("unexpected disabled verify_env report: %+v", report.VerifyEnv)
+	}
+	if !strings.Contains(errBuf.String(), "checked 0 components") || !strings.Contains(errBuf.String(), "--require-any") {
+		t.Fatalf("expected stderr warning on 0-component verify-env, got %q", errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := runRuntimePinsWithStderr([]string{"--verify-env", "--require-any"}, func(string) string { return "" }, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "--require-any") {
+		t.Fatalf("expected --require-any to fail closed on empty env, got err=%v out=%s", err, out.String())
+	}
+	report = runtimePinsReport{}
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("decode require-any failure output: %v", err)
+	}
+	if report.VerifyEnv == nil || report.VerifyEnv.OK || report.VerifyEnv.Status != "failed" || report.VerifyEnv.CheckedCount != 0 {
+		t.Fatalf("unexpected require-any verify_env report: %+v", report.VerifyEnv)
+	}
+
+	out.Reset()
+	if err := runRuntimePins([]string{"--require-any"}, func(string) string { return "" }, &out); err == nil {
+		t.Fatal("expected error when --require-any is passed without --verify-env")
 	}
 
 	// 3. -verify-env with mismatched yt-dlp binary and mismatched EJS/Deno fails closed
