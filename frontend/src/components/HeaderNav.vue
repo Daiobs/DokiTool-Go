@@ -82,8 +82,8 @@ const navLinks = computed(() => [
 ])
 
 const labels = {
-  'zh-CN': { brand: '多平台媒体解析', subtitle: '无水印 · 零 Cookie', home: '首页', course: '解析教程', platforms: '支持平台', faq: '常见问题', about: '关于我们', extShort: 'Chrome 扩展', extConnectedShort: '扩展已连接', extFull: 'Chrome 扩展下载', menu: '菜单', close: '关闭' },
-  'en': { brand: 'Media Parser', subtitle: 'No Watermark · Zero Cookie', home: 'Home', course: 'Tutorial', platforms: 'Platforms', faq: 'FAQ', about: 'About', extShort: 'Chrome Ext', extConnectedShort: 'Ext Connected', extFull: 'Chrome Extension', menu: 'Menu', close: 'Close' }
+  'zh-CN': { brand: '多平台媒体解析', subtitle: '免费 · 免登录 · 无水印', home: '首页', course: '解析教程', platforms: '支持平台', faq: '常见问题', about: '关于我们', extShort: 'Chrome 扩展', extConnectedShort: '扩展已连接', extFull: 'Chrome 扩展下载', menu: '菜单', close: '关闭' },
+  'en': { brand: 'Media Parser', subtitle: 'Free · No Login', home: 'Home', course: 'Tutorial', platforms: 'Platforms', faq: 'FAQ', about: 'About', extShort: 'Chrome Ext', extConnectedShort: 'Ext Connected', extFull: 'Chrome Extension', menu: 'Menu', close: 'Close' }
 }
 
 const getLabel = (locale, key) => labels[locale]?.[key] || labels['zh-CN'][key]
@@ -203,7 +203,7 @@ const handleKeydown = (e) => {
           </div>
         </a>
 
-        <nav class="hidden md:flex items-center gap-1 lg:justify-self-center" role="navigation" aria-label="Main navigation">
+        <nav class="hidden lg:flex items-center gap-1 lg:justify-self-center" role="navigation" aria-label="Main navigation">
           <a
             v-for="link in navLinks"
             :key="link.labelKey"
@@ -281,7 +281,7 @@ const handleKeydown = (e) => {
           <button
             type="button"
             @click="toggleMobileMenu"
-            class="header-icon-btn theme-colors md:hidden w-9 h-9 inline-flex items-center justify-center shrink-0 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 ux-focus"
+            class="header-icon-btn theme-colors lg:hidden w-9 h-9 inline-flex items-center justify-center shrink-0 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 ux-focus"
             :aria-expanded="isMobileMenuOpen"
             aria-controls="mobile-menu"
             :aria-label="getLabel(locale, isMobileMenuOpen ? 'close' : 'menu')"
@@ -303,7 +303,7 @@ const handleKeydown = (e) => {
       <div
         v-if="isMobileMenuOpen"
         id="mobile-menu"
-        class="theme-colors md:hidden border-t border-slate-200/50 dark:border-slate-700/50 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xl"
+        class="theme-colors lg:hidden border-t border-slate-200/50 dark:border-slate-700/50 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xl"
         @keydown="handleKeydown"
       >
         <nav class="px-4 py-3 space-y-1" role="navigation" aria-label="Mobile navigation">

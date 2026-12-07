@@ -2812,14 +2812,52 @@ test('UX & a11y polish (Round 1 + Round 2): P1-1..P1-4, P2-1, GEO Header/Footer 
   assert.match(platFooterHtml, /href="#course"/, 'platform Footer course must stay in-page');
   assert.match(platFooterHtml, /href="#faq"/, 'platform Footer faq must stay in-page');
 
-  // Supplemental 1 & 2: Header/Footer GEO copy, zero Daiobs in public frontend, Powered by jiuhunwl preserved
+  // Supplemental 1, 2 & Homepage Copy 1A+3A: L1 jargon-free human copy, L2/L3 layered GEO & copyright boundaries, zero Daiobs, Powered by jiuhunwl preserved
   assert.match(extHeaderHtml, /多平台媒体解析/, 'ZH HeaderNav brand copy should reflect multi-platform media parser');
-  assert.match(extHeaderHtml, /无水印 · 零 Cookie/, 'ZH HeaderNav subtitle should highlight zero-cookie differentiation');
+  assert.match(extHeaderHtml, /免费 · 免登录 · 无水印/, 'ZH HeaderNav subtitle should highlight free, login-free, watermark-free value');
+  assert.doesNotMatch(extHeaderHtml, /cookie/i, 'ZH HeaderNav (L1) must not expose Cookie jargon');
   assert.match(platHeaderHtml, /Media Parser/, 'EN HeaderNav brand copy should reflect multi-platform media parser');
-  assert.match(platHeaderHtml, /No Watermark · Zero Cookie/, 'EN HeaderNav subtitle should highlight zero-cookie differentiation');
-  assert.match(extFooterHtml, /零 Cookie、免登录的多平台媒体解析工具/, 'ZH Footer bio should provide factual GEO definition');
+  assert.match(platHeaderHtml, /Free · No Login/, 'EN HeaderNav subtitle should stay compact and jargon-free');
+  assert.doesNotMatch(platHeaderHtml, /cookie/i, 'EN HeaderNav (L1) must not expose Cookie jargon');
+
+  const heroSrc = readFileSync(new URL('../src/components/HeroSection.vue', import.meta.url), 'utf8');
+  const heroContentBlock = heroSrc.slice(heroSrc.indexOf('const content = {'), heroSrc.indexOf('const getContent'));
+  assert.match(heroContentBlock, /title1:\s*'视频与图集'/, 'ZH Hero H1 must cover video and photo albums');
+  assert.match(heroContentBlock, /title2:\s*'免费'/, 'ZH Hero H1 must highlight free usage');
+  assert.match(heroContentBlock, /title3:\s*'去水印'/, 'ZH Hero H1 must highlight watermark removal');
+  assert.match(heroContentBlock, /title3:\s*'Downloader'/, 'EN Hero H1 must use high-intent Downloader term');
+  assert.doesNotMatch(heroContentBlock, /Free\s+Watermark-Free/i, 'EN Hero H1 must avoid Free Watermark-Free repetition');
+  assert.doesNotMatch(heroContentBlock, /cookie|MV3|DASH|无损合流|纯网页开箱即用|短视频|无限制|[!！]/i, 'Hero L1 copy must stay jargon-free and calm');
+  assert.match(heroSrc, /分享口令/, 'ZH Hero input hint must explain share-text auto extraction');
+  assert.match(heroSrc, /copied share text/, 'EN Hero input hint must explain share-text auto extraction');
+
+  const platformGridSrc = readFileSync(new URL('../src/components/PlatformGrid.vue', import.meta.url), 'utf8');
+  assert.doesNotMatch(platformGridSrc, /短视频|悬停暂停/, 'PlatformGrid must remove legacy short-video copy and hover-pause noise');
+  assert.match(platformGridSrc, /descEn:/, 'PlatformGrid must provide per-platform English descriptions');
+
+  const tutorialSrc = readFileSync(new URL('../src/components/TutorialSection.vue', import.meta.url), 'utf8');
+  assert.doesNotMatch(tutorialSrc, /平台接口/, 'TutorialSection must not leak backend API jargon');
+  assert.match(tutorialSrc, /分享口令/, 'TutorialSection should mention share-text pasting');
+
+  const faqSrc = readFileSync(new URL('../src/components/FaqSection.vue', import.meta.url), 'utf8');
+  assert.match(faqSrc, /faqs:\s*\[\s*\{\s*q:\s*'解析和下载真的免费吗？需要注册或登录吗？'/, 'ZH FAQ must lead with free + login-free trust question');
+  assert.match(faqSrc, /不会收集你的账号信息或浏览器 Cookie/, 'ZH FAQ privacy answer should include single natural Cookie explanation (3A)');
+
+  assert.match(extFooterHtml, /免费 · 免登录 · 浏览器直连/, 'ZH Footer tag should use human-first free + login-free phrasing');
+  assert.match(extFooterHtml, /免费、免登录的多平台媒体解析下载工具/, 'ZH Footer bio should lead with free + login-free value');
+  assert.match(extFooterHtml, /不收集账号与 Cookie/, 'ZH Footer bio should keep concise 3A privacy boundary');
+  assert.match(extFooterHtml, /不存储任何媒体文件，版权归原平台与原作者所有，仅处理公开分享链接/, 'ZH Footer bio must state non-storage, copyright, and public-only boundaries');
   assert.ok(extFooterHtml.includes('Powered by jiuhunwl'), 'Footer must preserve Powered by jiuhunwl');
   assert.ok(extFooterHtml.includes('https://github.com/jiuhunwl'), 'Footer must preserve jiuhunwl GitHub link');
+
+  const indexHtmlSrc = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  const headMetaSrc = readFileSync(new URL('../src/seo/headMeta.ts', import.meta.url), 'utf8');
+  const expectedZhTitle = 'DokiTool | 免费无水印视频与图集下载 - 抖音/小红书/B站/YouTube';
+  assert.ok(indexHtmlSrc.includes(`<title>${expectedZhTitle}</title>`), 'index.html <title> must match refined ZH title');
+  assert.ok(indexHtmlSrc.includes(`property="og:title" content="${expectedZhTitle}"`), 'index.html og:title must stay synced');
+  assert.ok(indexHtmlSrc.includes(`name="twitter:title" content="${expectedZhTitle}"`), 'index.html twitter:title must stay synced');
+  assert.ok(headMetaSrc.includes(`"${expectedZhTitle}"`), 'headMeta.ts ZH home title must match index.html');
+  assert.ok(indexHtmlSrc.includes('https://github.com/jiuhunwl/shortvideo-html'), 'index.html must preserve upstream author comment');
 
   const daiobsHits = [];
   for (const dir of [srcRoot, publicRoot]) {

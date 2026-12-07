@@ -204,7 +204,11 @@ test('all sixteen online catalog platforms are visible in Supported_Platforms wh
   const enFaqHtml = await renderToString(createSSRApp({ render: () => h(FaqSection, { locale: 'en' }) }));
   assert.equal(/[\u4e00-\u9fff]/.test(enFaqHtml), false, `EN FaqSection must contain zero CJK characters, found: ${enFaqHtml.match(/[\u4e00-\u9fff]+/g)}`);
   assert.match(enFaqHtml, /aria-expanded="false"/);
-  assert.ok(enFaqHtml.includes('No login or site cookies'), 'EN FaqSection must include zero-cookie privacy FAQ in SSR');
+  assert.ok(
+    enFaqHtml.includes('no account registration or login required') &&
+      enFaqHtml.includes('never collect your account credentials or browser cookies'),
+    'EN FaqSection must include free/login-free zero-cookie privacy FAQ in SSR',
+  );
 
   const HeaderNav = (await vite.ssrLoadModule('/src/components/HeaderNav.vue')).default;
   const enHeaderHtml = await renderToString(createSSRApp({ render: () => h(HeaderNav, { locale: 'en', isDark: false }) }));

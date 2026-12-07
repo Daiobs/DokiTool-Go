@@ -98,8 +98,8 @@ const onSectionAnchorClick = (event, hash) => {
 
 const content = {
   'zh-CN': {
-    version: '零 Cookie · 浏览器直连',
-    desc: 'DokiTool 是一款零 Cookie、免登录的多平台媒体解析工具，支持 16 大平台公开分享链接的无水印视频、原图集、实况照片与双语字幕预览，由浏览器直连下载、零服务端中转。仅处理公开链接，与各平台无隶属关系。',
+    version: '免费 · 免登录 · 浏览器直连',
+    desc: 'DokiTool 是一款免费、免登录的多平台媒体解析下载工具，支持抖音、小红书、B站、YouTube 等 16 个平台公开链接的无水印视频、原图集、实况照片与双语字幕保存。不收集账号与 Cookie，由浏览器直连下载、不存储任何媒体文件，版权归原平台与原作者所有，仅处理公开分享链接。',
     quickLinks: '快速链接',
     home: '首页',
     course: '使用教程',
@@ -109,12 +109,12 @@ const content = {
     extension: 'Chrome 扩展下载',
     about: '关于我们',
     contact: '站点与边界',
-    privacyBoundary: '零 Cookie · 零服务端中转',
-    publicOnlyBoundary: '仅处理公开链接 · 独立工具'
+    privacyBoundary: '免费使用 · 无需注册登录',
+    publicOnlyBoundary: '不存文件 · 仅处理公开链接'
   },
   'en': {
-    version: 'Zero-Cookie · Direct',
-    desc: 'DokiTool is an independent, zero-cookie, login-free multi-platform media parser for public share links across 16 platforms—supporting watermark-free videos, photo albums, Live Photos, and bilingual subtitles via browser-direct downloads with zero server relay.',
+    version: 'Free · No Login · Direct',
+    desc: 'DokiTool is a free, login-free multi-platform media downloader for public share links across 16 platforms—supporting watermark-free videos, photo albums, Live Photos, and bilingual subtitles. Zero cookies collected and zero media files stored; all rights belong to the original platforms and creators, public links only.',
     quickLinks: 'Quick Links',
     home: 'Home',
     course: 'Tutorial',
@@ -124,8 +124,8 @@ const content = {
     extension: 'Chrome Extension',
     about: 'About',
     contact: 'Site & Boundaries',
-    privacyBoundary: 'Zero-Cookie · No Media Relay',
-    publicOnlyBoundary: 'Public Links Only · Independent'
+    privacyBoundary: 'Free to Use · No Sign-Up',
+    publicOnlyBoundary: 'No File Storage · Public Links Only'
   }
 }
 

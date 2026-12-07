@@ -35,7 +35,7 @@ export function buildHomeHeadMeta(locale: AppLocale): PageHeadMeta {
   const alternates = buildHreflangAlternates(null);
 
   if (safeLocale === "en") {
-    const title = "DokiTool | Watermark-Free Video & Media Parser for 16 Platforms";
+    const title = "DokiTool | Watermark-Free Video & Photo Downloader (16 Platforms)";
     const description =
       "Free zero-cookie share-link parser for Douyin (4K pure web), YouTube (4K60 lossless mux & bilingual subtitles via Chrome MV3 extension), Bilibili, Xiaohongshu, TikTok, X, Instagram, Kuaishou, Weibo, Pinterest, Toutiao, Pipixia, Pipigx, Zuiyou, Facebook, and Tumblr.";
     const ogDescription =
@@ -81,7 +81,7 @@ export function buildHomeHeadMeta(locale: AppLocale): PageHeadMeta {
     };
   }
 
-  const title = "DokiTool | 短视频解析工具";
+  const title = "DokiTool | 免费无水印视频与图集下载 - 抖音/小红书/B站/YouTube";
   const description =
     "DokiTool 零 Cookie 多平台分享链接解析工具：抖音 4K 无水印原画纯网页开箱即用，YouTube 4K60 官方 Chrome MV3 扩展无损合流与双语字幕导出，覆盖快手、B站、小红书、今日头条、微博、皮皮虾、皮皮搞笑、最右、Pinterest、TikTok、X、Instagram、Facebook 和 Tumblr。";
   const ogDescription =

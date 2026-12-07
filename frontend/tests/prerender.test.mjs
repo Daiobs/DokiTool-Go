@@ -15,7 +15,12 @@ test('built homepage contains the actual content, local visuals and honest contr
     html,
     /<div id="app" data-prerendered="true" data-locale="zh-CN" data-landing-chunk-zh="\/assets\/platformLandingContent\.zh-[^"]+\.js" data-landing-chunk-en="\/assets\/platformLandingContent\.en-[^"]+\.js" data-landing-section-chunk="\/assets\/PlatformLandingSection-[^"]+\.js" data-extension-guide-chunk="\/assets\/ExtensionGuidePage-[^"]+\.js"><div/,
   );
-  for (const content of ['轻松解析', '短视频', '支持的平台', '解析教程', 'DokiTool']) assert.ok(html.includes(content));
+  for (const content of ['视频与图集', '去水印', '免费', '支持的平台', '解析教程', 'DokiTool']) assert.ok(html.includes(content), `prerendered homepage missing expected copy: ${content}`);
+  const headerAndHeroEnd = html.indexOf('id="Supported_Platforms"');
+  assert.ok(headerAndHeroEnd > 0, 'prerendered HTML must contain Supported_Platforms');
+  const l1Html = html.slice(html.indexOf('<header'), headerAndHeroEnd);
+  assert.doesNotMatch(l1Html, /cookie|MV3|DASH|无损合流|纯网页开箱即用|短视频/i, 'L1 above-the-fold copy must stay jargon-free');
+  assert.match(html, /<title>DokiTool \| 免费无水印视频与图集下载 - 抖音\/小红书\/B站\/YouTube<\/title>/);
   assert.match(html, /<input[^>]*data-initial-url[^>]*>/);
   const input = html.match(/<input[^>]*data-initial-url[^>]*>/)[0];
   assert.doesNotMatch(input, /\sdisabled(?:[\s=>])/);
@@ -48,9 +53,9 @@ test('built homepage contains the actual content, local visuals and honest contr
   assert.match(faqSection, /aria-expanded="false"/, 'prerendered FAQ triggers must declare aria-expanded');
   assert.match(faqSection, /aria-controls="faq-panel-0"/, 'prerendered FAQ triggers must wire aria-controls');
   for (const faqSnippet of [
-    '部分平台会更新防护策略',
-    '不需要登录，也不读取或上传任何平台 Cookie',
-    'Chrome MV3 官方扩展',
+    '不会收集你的账号信息或浏览器 Cookie',
+    '免费的 Chrome 官方扩展',
+    '仅处理公开可访问的分享链接',
   ]) {
     assert.ok(faqSection.includes(faqSnippet), `prerendered FAQ must expose answer text for crawlers/no-JS: ${faqSnippet}`);
   }

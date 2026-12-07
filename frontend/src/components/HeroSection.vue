@@ -96,16 +96,16 @@ const handleClearInput = () => {
 
 const content = {
   'zh-CN': {
-    badge: 'DokiTool · 多平台解析',
-    title1: '轻松解析',
-    title2: '任何',
-    title3: '短视频',
-    desc: '抖音 4K 无水印原画纯网页开箱即用，YouTube 4K60 官方扩展无损合流与双语字幕，零 Cookie 覆盖 16 大平台。',
-    feature1: '无水印',
-    feature2: '高速解析',
-    feature3: '完全免费',
-    inputLabel: '视频链接',
-    placeholder: '粘贴分享链接或含链接的文本…',
+    badge: 'DokiTool · 支持 16 个主流平台',
+    title1: '视频与图集',
+    title2: '免费',
+    title3: '去水印',
+    desc: '粘贴链接或口令，免费下载无水印视频、原图集、实况照片与字幕，支持抖音、小红书、B站、YouTube 等 16 个平台，免登录、打开即用。',
+    feature1: '完全免费',
+    feature2: '无水印原画',
+    feature3: '免登录直用',
+    inputLabel: '分享链接',
+    placeholder: '粘贴视频或图文链接，或直接粘贴 App 分享口令…',
     button: '开始解析',
     mobileButton: '解析',
     mobileCancel: '取消',
@@ -123,22 +123,22 @@ const content = {
     upgradeExtension: '升级 Chrome 官方扩展',
     mobileExtensionGuide: '查看桌面端 Chrome 扩展指南',
     features: [
-      { icon: 'fa-check-circle', color: 'text-emerald-500', label: '无水印' },
-      { icon: 'fa-bolt', color: 'text-amber-500', label: '高速解析' },
-      { icon: 'fa-gift', color: 'text-indigo-500', label: '完全免费' }
+      { icon: 'fa-gift', color: 'text-indigo-500', label: '完全免费' },
+      { icon: 'fa-check-circle', color: 'text-emerald-500', label: '无水印原画' },
+      { icon: 'fa-bolt', color: 'text-amber-500', label: '免登录直用' }
     ]
   },
   'en': {
-    badge: 'DokiTool · Multi-Platform',
-    title1: 'Parse ',
-    title2: 'Any',
-    title3: ' Short Video',
-    desc: 'Douyin 4K watermark-free in pure web, YouTube 4K60 lossless mux & bilingual subtitles via Chrome MV3 extension — zero cookies across 16 platforms.',
-    feature1: 'No Watermark',
-    feature2: 'Fast Parse',
-    feature3: 'Free',
-    inputLabel: 'Video URL',
-    placeholder: 'Paste a share link or text containing a link…',
+    badge: 'DokiTool · 16 Platforms Supported',
+    title1: 'Watermark-Free',
+    title2: ' Video & Photo ',
+    title3: 'Downloader',
+    desc: 'Paste a public share link or copied share text to download watermark-free videos, photo albums, Live Photos, and subtitles across 16 platforms including YouTube, TikTok, Instagram, Douyin, and Xiaohongshu—free, with no sign-up required.',
+    feature1: '100% Free',
+    feature2: 'Watermark-Free',
+    feature3: 'No Login',
+    inputLabel: 'Share URL',
+    placeholder: 'Paste a share link or copied share text…',
     button: 'Start Parsing',
     mobileButton: 'Parse',
     mobileCancel: 'Stop',
@@ -156,9 +156,9 @@ const content = {
     upgradeExtension: 'Upgrade Chrome Extension',
     mobileExtensionGuide: 'Desktop Chrome Extension Guide',
     features: [
-      { icon: 'fa-check-circle', color: 'text-emerald-500', label: 'No Watermark' },
-      { icon: 'fa-bolt', color: 'text-amber-500', label: 'Fast Parse' },
-      { icon: 'fa-gift', color: 'text-indigo-500', label: 'Free' }
+      { icon: 'fa-gift', color: 'text-indigo-500', label: '100% Free' },
+      { icon: 'fa-check-circle', color: 'text-emerald-500', label: 'Watermark-Free' },
+      { icon: 'fa-bolt', color: 'text-amber-500', label: 'No Login' }
     ]
   }
 }
@@ -455,7 +455,7 @@ const selectPlatform = (tab) => {
 
         <p class="theme-colors text-xs text-slate-400 dark:text-slate-500 mt-3 px-2">
           <AppIcon class="fas fa-info-circle mr-1"></AppIcon>
-          {{ locale === 'zh-CN' ? '支持抖音、快手、B站、小红书等平台' : 'Support Douyin, Kuaishou, Bilibili, Xiaohongshu & more' }}
+          {{ locale === 'zh-CN' ? '支持直接粘贴整段分享口令自动提取链接 · 覆盖抖音、小红书、B站、YouTube、TikTok 等 16 个平台' : 'Auto-extracts links from copied share text · Supports YouTube, TikTok, Instagram, X, Douyin & 11 more' }}
         </p>
       </div>
     </div>

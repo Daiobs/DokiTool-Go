@@ -52,36 +52,102 @@ const getContent = (locale) => content[locale] || content["zh-CN"];
 
 // The shared list controls capabilities; the showcase retains each brand's artwork.
 const platformArtwork = {
-  douyin: { img: douyinArtwork, desc: "解析抖音无水印视频", color: "#fe2c55" },
+  douyin: {
+    img: douyinArtwork,
+    desc: "4K 无水印视频、图集与实况",
+    descEn: "4K clean videos, albums & Live Photos",
+    color: "#fe2c55",
+  },
   kuaishou: {
     img: kuaishouArtwork,
-    desc: "解析快手无水印视频",
+    desc: "无水印视频与高清图集",
+    descEn: "Watermark-free videos & photo albums",
     color: "#ff4906",
   },
-  bilibili: { img: bilibiliArtwork, desc: "解析B站视频", color: "#00a1d6" },
-  xiaohongshu: { img: xhsArtwork, desc: "解析小红书视频", color: "#fe2c55" },
-  toutiao: { img: toutiaoArtwork, desc: "解析今日头条视频", color: "#e6162d" },
-  weibo: { img: weiboArtwork, desc: "解析微博短视频", color: "#e6162d" },
-  pipixia: { img: pipixiaArtwork, desc: "解析皮皮虾视频", color: "#ffc700" },
-  pipigx: { img: pipigxArtwork, desc: "解析搞笑短视频", color: "#25d68a" },
-  zuiyou: { img: zuiyouArtwork, desc: "解析最右短视频", color: "#8854d0" },
-  pinterest: { img: pinterestArtwork, desc: "解析 Pinterest 视频与图片", color: "#e60023" },
-  tiktok: { img: tiktokArtwork, desc: "解析 TikTok 视频与图文", color: "#0f172a", darkInvert: true },
-  x: { img: xArtwork, desc: "解析 X (Twitter) 视频", color: "#0f172a", darkInvert: true },
-  youtube: { img: youtubeArtwork, desc: "解析 YouTube 视频", color: "#ff0003" },
+  bilibili: {
+    img: bilibiliArtwork,
+    desc: "1080P 高清视频与多 P 分集",
+    descEn: "1080p HD videos & multi-part playlists",
+    color: "#00a1d6",
+  },
+  xiaohongshu: {
+    img: xhsArtwork,
+    desc: "无水印视频、原图集与实况",
+    descEn: "Clean videos, HD photos & Live Photos",
+    color: "#fe2c55",
+  },
+  toutiao: {
+    img: toutiaoArtwork,
+    desc: "头条公开高清视频",
+    descEn: "Public HD videos",
+    color: "#e6162d",
+  },
+  weibo: {
+    img: weiboArtwork,
+    desc: "微博高清视频直下",
+    descEn: "HD videos (extension direct)",
+    color: "#e6162d",
+  },
+  pipixia: {
+    img: pipixiaArtwork,
+    desc: "无水印视频与高清图片",
+    descEn: "Watermark-free videos & HD photos",
+    color: "#ffc700",
+  },
+  pipigx: {
+    img: pipigxArtwork,
+    desc: "皮皮搞笑无水印视频",
+    descEn: "Watermark-free videos",
+    color: "#25d68a",
+  },
+  zuiyou: {
+    img: zuiyouArtwork,
+    desc: "最右视频与高清图片",
+    descEn: "Videos & HD photos",
+    color: "#8854d0",
+  },
+  pinterest: {
+    img: pinterestArtwork,
+    desc: "原图与高清视频下载",
+    descEn: "Original images & HD videos",
+    color: "#e60023",
+  },
+  tiktok: {
+    img: tiktokArtwork,
+    desc: "无水印视频与图文轮播",
+    descEn: "Clean videos & Photo Mode carousels",
+    color: "#0f172a",
+    darkInvert: true,
+  },
+  x: {
+    img: xArtwork,
+    desc: "X (Twitter) 视频与图片",
+    descEn: "X (Twitter) videos & images",
+    color: "#0f172a",
+    darkInvert: true,
+  },
+  youtube: {
+    img: youtubeArtwork,
+    desc: "4K60 高清视频与双语字幕",
+    descEn: "4K60 HD videos & bilingual subtitles",
+    color: "#ff0003",
+  },
   instagram: {
     img: instagramArtwork,
-    desc: "解析 Instagram 视频",
+    desc: "Reels 视频与多图轮播",
+    descEn: "Reels videos & photo carousels",
     color: "#e1306c",
   },
   facebook: {
     img: facebookArtwork,
-    desc: "解析 Facebook 视频",
+    desc: "公开视频与 Reels 下载",
+    descEn: "Public videos & Reels",
     color: "#1877f2",
   },
   tumblr: {
     img: tumblrArtwork,
-    desc: "解析 Tumblr 视频",
+    desc: "公开视频帖子下载",
+    descEn: "Public video posts",
     color: "#001935",
     darkInvert: true,
   },
@@ -100,6 +166,7 @@ const allPlatforms = computed(() =>
       url: platform.site_url,
       english: platformEnName(platform.id, platform.name),
       desc: `解析${platform.name}媒体`,
+      descEn: `Download ${platformEnName(platform.id, platform.name)} media`,
       color: "#8854d0",
       ...platformArtwork[platform.icon],
     };
@@ -127,7 +194,7 @@ const getPlatformDisplayName = (locale, platform) =>
   locale === "en" ? platform.english : platform.name;
 const getDesc = (locale, idx) =>
   locale === "en"
-    ? `Parse ${allPlatforms.value[idx].english} media`
+    ? allPlatforms.value[idx].descEn || `Download ${allPlatforms.value[idx].english} media`
     : allPlatforms.value[idx].desc;
 const duplicatedPlatforms = computed(() => [
   ...allPlatforms.value,
@@ -211,13 +278,9 @@ const duplicatedPlatforms = computed(() => [
     <div
       class="platform-marquee-hints theme-colors flex justify-center mt-8 gap-6 text-xs text-slate-400 dark:text-slate-500"
     >
-      <span class="platform-hint-hover flex items-center gap-1">
-        <AppIcon class="fas fa-mouse-pointer text-indigo-400"></AppIcon>
-        {{ locale === "zh-CN" ? "悬停暂停" : "Hover to pause" }}
-      </span>
-      <span class="hidden sm:flex items-center gap-1">
-        <AppIcon class="fas fa-arrows-alt-h text-purple-400"></AppIcon>
-        {{ locale === "zh-CN" ? "自动滚动" : "Auto scroll" }}
+      <span class="flex items-center gap-1.5">
+        <AppIcon class="fas fa-info-circle text-indigo-400"></AppIcon>
+        {{ locale === "zh-CN" ? "点击任意平台卡片查看支持格式与画质说明" : "Click any platform card for format & quality details" }}
       </span>
     </div>
   </section>
@@ -446,12 +509,6 @@ const duplicatedPlatforms = computed(() => [
   }
 
   .platform-card[aria-hidden="true"] {
-    display: none;
-  }
-}
-
-@media (hover: none) {
-  .platform-hint-hover {
     display: none;
   }
 }
