@@ -20,7 +20,7 @@
 以下三个平台**不在 Agent 批量下载主支持范围内**：
 
 1. **YouTube（`youtube`）**：
-   - 线上标准产品路径使用 **Chrome MV3 原生侧边栏扩展（`v0.1.11`）**，由扩展直接请求 `www.youtube.com` 获取流清单并通过 `/api/youtube/context` + `/api/youtube/finalize` 完成签名解算与本地 `offscreen` 自适应两阶段 OPFS（低配额 `< 2.2×` 自动降级 `1×` 拉取）`Mediabunny` `MP4`/`WebM` 无损音视频合并（纯 Web 端在未检测到扩展时合成客户端级 `HELPER_REQUIRED` 提示状态引导安装扩展）。
+   - 线上标准产品路径使用 **Chrome MV3 原生侧边栏扩展（`v0.1.12`）**，由扩展直接请求 `www.youtube.com` 获取流清单并通过 `/api/youtube/context` + `/api/youtube/finalize` 完成签名解算与本地 `offscreen` 自适应两阶段 OPFS（低配额 `< 2.2×` 自动降级 `1×` 拉取）`Mediabunny` `MP4`/`WebM` 无损音视频合并（纯 Web 端在未检测到扩展时合成客户端级 `HELPER_REQUIRED` 提示状态引导安装扩展）。
    - 在默认未开启 `DOKITOOL_YTDLP_YOUTUBE_ENABLED` 的服务端上，对 YouTube 链接调用 `GET /api/parse` 会直接返回 HTTP `503`（`code: "SERVICE_NOT_CONFIGURED"`）；即便在自建实例上开启服务端提取器，`*.googlevideo.com` 媒体直链通常绑定服务端出口 IP，异地客户端直连下载仍会被拒绝。Agent 批量任务应在输入阶段直接过滤或跳过 YouTube 链接。
 2. **TikTok（`tiktok`）出口边界说明**：
    - 独立 Agent API 调用 `GET /api/parse` 时完整保留服务端原生 Go 解析能力（自建配置 `DOKITOOL_TIKTOK_PROXY_URL` 或出口未被风控时可正常返回）；在普通云机房直连部署下，TikTok 上游可能触发 `SlardarWAF` 并返回 `403 UPSTREAM_BLOCKED`，且返回的公开视频直链标注 `browser_fetch: "blocked"`（直连下载须附带 `Referer: https://www.tiktok.com/`、零 `Cookie`）。桌面交互使用场景建议通过 Chrome MV3 官方扩展（`v0.1.0+` `tiktok_parse`）走客户端协同解析与 DNR `1009` 直下，不要求独立 Agent API 提供同等覆盖。
