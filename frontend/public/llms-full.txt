@@ -1,6 +1,6 @@
 # DokiTool — Complete Product Capability Reference & Self-Hosted / MCP Guide
 
-> Deterministic SSOT-generated reference for DokiTool `v0.1.12` (Chinese Home: https://snap.dokitool.com/ | English Home: https://snap.dokitool.com/en/ | Compact Index: https://snap.dokitool.com/llms.txt).
+> Deterministic SSOT-generated reference for DokiTool `v0.1.13` (Chinese Home: https://snap.dokitool.com/ | English Home: https://snap.dokitool.com/en/ | Compact Index: https://snap.dokitool.com/llms.txt).
 > Positioning: Product capability factual manual plus self-hosted Go & authorized Agent CLI / Stdio MCP architecture guide.
 
 ## 1. Hosted Service Usage Boundary & Non-Free-API Notice
@@ -276,9 +276,9 @@ All entries below are generated directly from `backend/config/platforms.json` an
 - **Honest Limits (EN)**: Supports public Tumblr video posts only; login-gated blogs and image-only posts are not supported.
 - **诚实边界 (ZH)**: 仅支持公开可访问的 Tumblr 视频帖，不支持仅登录后可见的受限博客或非视频纯图文帖。
 
-## 5. Official Chrome MV3 Extension (`v0.1.12`)
+## 5. Official Chrome MV3 Extension (`v0.1.13`)
 
-- **Current Version**: `v0.1.12` (single source of truth: `frontend/src/core/extensionReleaseMeta.json`)
+- **Current Version**: `v0.1.13` (single source of truth: `frontend/src/core/extensionReleaseMeta.json`)
 - **Fixed Extension ID**: `ihamkldlkdibleacagiejklpfofapkpo` (stable Web-to-Extension handshake and 2-step unpacked overwrite upgrade)
 - **Download & Integrity Checksum**: https://snap.dokitool.com/helper/dokitool-chrome-extension.zip (HTTPS ZIP SHA-256 download-integrity metadata published at `https://snap.dokitool.com/helper/extension-version.json`, alongside direct unpacked `manifest.json` inspection; desktop guide at https://snap.dokitool.com/extension/ and https://snap.dokitool.com/en/extension/)
 - **Zero-Privilege-Creep Boundaries**: Zero `<all_urls>` host wildcards, zero `content_scripts` injection, zero user cookies (`cookies`, `webRequest`, `scripting`, `debugger`, `browsingData`, `history`, and `webNavigation` are strictly forbidden), and a local 16-platform privacy firewall for optional active-tab sync.
@@ -382,9 +382,9 @@ curl -sS -H "Authorization: Bearer <DOKITOOL_API_TOKEN>" \
 | `SERVICE_NOT_CONFIGURED` | `service_unavailable` | Server capability disabled | 服务端该能力未启用 |
 | `INTERNAL_ERROR` | `unknown` | Internal service error | 服务内部错误 |
 
-## 8. Self-Hosted Go & `dokitool-agent` CLI / Stdio MCP Architecture (`v0.1.12`)
+## 8. Self-Hosted Go & `dokitool-agent` CLI / Stdio MCP Architecture (`v0.1.13`)
 
-- **Package & Runtime**: Zero-dependency Python 3.9+ PEP 517 package `dokitool-agent` (`v0.1.12`, stdlib only) distributed inside `tools/dokitool-agent/`.
+- **Package & Runtime**: Zero-dependency Python 3.9+ PEP 517 package `dokitool-agent` (`v0.1.13`, stdlib only) distributed inside `tools/dokitool-agent/`.
 - **MCP Protocol Family**: JSON-RPC 2.0 over stdio supporting handshake-based `initialize` protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05` (stateless `2026-07-28` `server/discover` returns `-32601`).
 - **Mandatory Security Guardrails**:
   - **Env-Only Authentication**: Supply `DOKITOOL_API_TOKEN` via environment variables; passing `--token` / `-t` on CLI `argv` is rejected (exit code `2`) to prevent shell-history and `ps` exposure.
