@@ -318,10 +318,12 @@ jobs:
             self.assertEqual(verify_l2.returncode, 0, msg=verify_l2.stderr or verify_l2.stdout)
             self.assertEqual(json.loads(verify_l2.stdout)["status"], "upgraded")
 
-            # 5) Real OpenSSH Ed25519 sign + verify + --advance-from-manifest CLI provenance verification
+            # 5) Real OpenSSH Ed25519 sign + verify (and --advance-from-manifest when frontend deps are installed;
+            #    in CI the Python unittest step runs before `npm ci --prefix frontend`, while frontend tests run
+            #    the full `--advance-from-manifest` CLI test right after `npm ci`).
             ssh_keygen = shutil.which("ssh-keygen")
             node_bin = shutil.which("node")
-            if ssh_keygen and node_bin:
+            if ssh_keygen:
                 key_path = tmp / "release_ed25519"
                 subprocess.run([ssh_keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(key_path)], check=True)
                 pub_parts = (tmp / "release_ed25519.pub").read_text(encoding="utf-8").strip().split()
@@ -341,22 +343,23 @@ jobs:
                     ],
                     check=True, capture_output=True, text=True,
                 )
-                adv = subprocess.run(
-                    [
-                        node_bin, str(BASELINE_CHECKER_PATH),
-                        "--advance-from-manifest", str(mf_v14_path),
-                        "--zip", str(zip_v14),
-                        "--sig", str(sig_v14),
-                        "--allowed-signers", str(allowed),
-                        "--baseline", str(baseline_path),
-                        "--write",
-                    ],
-                    capture_output=True, text=True, check=False,
-                )
-                self.assertEqual(adv.returncode, 0, msg=adv.stderr or adv.stdout)
-                updated_baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
-                self.assertEqual(updated_baseline["released_tag"], "v0.1.14")
-                self.assertEqual(updated_baseline["released_extension_version"], "0.1.14")
+                if node_bin and (REPO_ROOT / "frontend" / "node_modules" / "esbuild").exists():
+                    adv = subprocess.run(
+                        [
+                            node_bin, str(BASELINE_CHECKER_PATH),
+                            "--advance-from-manifest", str(mf_v14_path),
+                            "--zip", str(zip_v14),
+                            "--sig", str(sig_v14),
+                            "--allowed-signers", str(allowed),
+                            "--baseline", str(baseline_path),
+                            "--write",
+                        ],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(adv.returncode, 0, msg=adv.stderr or adv.stdout)
+                    updated_baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+                    self.assertEqual(updated_baseline["released_tag"], "v0.1.14")
+                    self.assertEqual(updated_baseline["released_extension_version"], "0.1.14")
 
 
 if __name__ == "__main__":
