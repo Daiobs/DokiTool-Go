@@ -533,6 +533,8 @@ func (h *Handler) tryServeCoalescedParseResult(
 				} else {
 					if cur.disabledByConfig {
 						reqMeta.failureAttr = failureAttrPlatformDisabled
+					} else {
+						applyFailureReasonToMeta(&reqMeta, cur.res.code, cur.res.failureReason)
 					}
 					h.recordParseTelemetry(probe.platform, cur.res.platform, cur.res.code, ChannelAnonymous, reqMeta, time.Since(wallStart))
 				}

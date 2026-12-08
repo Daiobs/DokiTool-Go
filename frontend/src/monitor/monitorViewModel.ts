@@ -954,7 +954,9 @@ export function evaluateMonitorHealthAndAlerts(
       if (!pStats || typeof pStats !== "object") continue;
       const pTotal = safeNonNegInt(pStats.total);
       const pOk = safeNonNegInt(pStats.ok);
-      if (pTotal < 5 || pOk > 0) continue;
+      // Fast-path skip: need at least 5 samples for zero-OK collapse, or >= 20
+      // samples for mid-day / partial regression detection when pOk > 0.
+      if (pTotal < 5 || (pOk > 0 && pTotal < 20)) continue;
       const byCode = pStats.by_code ?? {};
 
       let client4xx = 0;
@@ -1012,14 +1014,22 @@ export function evaluateMonitorHealthAndAlerts(
         coldNoMedia + coldContentUnavailable + cbBlocked + cbUnavailable,
       );
       const ratio = coldBoundaryCount / originSampleTotal;
-      if (ratio >= 0.8) {
+      const isZeroOkSpike = pOk === 0 && originSampleTotal >= 5 && ratio >= 0.8;
+      // Mid-day / partial parser regression guard: even if earlier parses or
+      // daily patrol succeeded (pOk > 0), >= 20 real origin samples with >= 60%
+      // cold content-boundary responses must still surface a soft alert.
+      const isMidDayOrPartialSpike = pOk > 0 && originSampleTotal >= 20 && ratio >= 0.6;
+      if (isZeroOkSpike || isMidDayOrPartialSpike) {
         const label = formatStatsPlatformLabel(plat);
         const pct = Math.min(100, Math.round(ratio * 100));
+        const detail = isZeroOkSpike
+          ? `今日 ${originSampleTotal} 次回源解析 0 成功，内容/权限边界（无媒体/不可用/权限受限）占 ${coldBoundaryCount}/${originSampleTotal} (${pct}%)`
+          : `今日 ${originSampleTotal} 次回源解析中成功 ${pOk} 次，内容/权限边界（无媒体/不可用/权限受限）异常升至 ${coldBoundaryCount}/${originSampleTotal} (${pct}%)`;
         push(
           `PLATFORM_CONTENT_BOUNDARY_SPIKE_${plat.toUpperCase()}`,
           "warn",
           `${label} 今日连续出现高比例内容边界响应`,
-          `今日 ${originSampleTotal} 次回源解析 0 成功，内容/权限边界（无媒体/不可用/权限受限）占 ${coldBoundaryCount}/${originSampleTotal} (${pct}%)`,
+          detail,
           "核查该平台解析器字段结构是否发生上游变更导致误判 NO_MEDIA 或权限边界，并对照下方巡检矩阵复核黄金样本。",
         );
       }

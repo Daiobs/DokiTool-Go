@@ -1580,6 +1580,232 @@ exec /bin/ln "$@"
             self.assertNotIn("DOKITOOL_OWNER_TOKEN", rb_dumped)
             self.assertNotIn(secret_unit, rb_dumped)
 
+    def test_phase35_python_allowlist_systemd_syntax_signal2_public_url_and_checked0_fail_closed(self) -> None:
+        # 1. Verify DOKITOOL_YTDLP_PYTHON allowlisting, backslash line continuations,
+        #    UnsetEnvironment=, quoted `"-/path"` EnvironmentFile, and that setting
+        #    DOKITOOL_DENO_BINARY alone without DOKITOOL_YOUTUBE_HELPER does NOT flip signal1 to 1.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sb = self._setup_sandbox(tmp, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+            dropin_dir = Path(sb["dropin_dir"])  # type: ignore[arg-type]
+            env_file = tmp / "py-runtime.env"
+            env_file.write_text(
+                "DOKITOOL_YTDLP_PYTHON=/opt/dokitool/ytdlp-venv/bin/python3\n"
+                "DOKITOOL_DENO_BINARY=/opt/dokitool/deno/2.9.8/deno\n",
+                encoding="utf-8",
+            )
+            env_file.chmod(0o600)
+            (dropin_dir / "a21-multiline.conf").write_text(
+                "[Service]\n"
+                "Environment=DOKITOOL_YTDLP_X_ENABLED=true \\\n"
+                "  DOKITOOL_YOUTUBE_HELPER=true\n"
+                f'EnvironmentFile="-{env_file}"\n'
+                "UnsetEnvironment=DOKITOOL_YOUTUBE_HELPER\n",
+                encoding="utf-8",
+            )
+
+            env_dump = tmp / "state" / "py-allowlist-env.log"
+            bin_bytes = (
+                "#!/usr/bin/env bash\n"
+                f"if [ \"${{1:-}}\" = \"version\" ]; then echo '{NEW_SHA}'; exit 0; fi\n"
+                "if [ \"${1:-}\" = \"runtime-pins\" ] && [ \"${2:-}\" = \"--verify-env\" ]; then\n"
+                f"  env | sort > '{env_dump}'\n"
+                "  printf '{\"verify_env\":{\"ok\":true,\"status\":\"verified\",\"checked_count\":1,\"ytdlp\":{\"checked\":true,\"ok\":true,\"status\":\"verified\"},\"youtube_helper\":{\"checked\":false,\"ok\":true,\"status\":\"disabled\"}}}\\n'\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n"
+            ).encode("utf-8")
+            (tmp / "artifacts" / "dokitool").write_bytes(bin_bytes)
+            mf_path = tmp / "artifacts" / "release-manifest.json"
+            mf = json.loads(mf_path.read_text(encoding="utf-8"))
+            mf["artifacts"]["dokitool"]["sha256"] = _sha256_bytes(bin_bytes)
+            mf["artifacts"]["dokitool"]["size_bytes"] = len(bin_bytes)
+            mf_path.write_text(json.dumps(mf, indent=2), encoding="utf-8")
+
+            env_run = dict(sb["env"])  # type: ignore[arg-type]
+            env_run["MOCK_YT_FINALIZE_CODE"] = "NOT_FOUND"
+            dep = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=env_run,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(dep.returncode, 0, msg=f"stdout:\n{dep.stdout}\nstderr:\n{dep.stderr}")
+            self.assertIn("EXPECT_YOUTUBE_HELPER=auto resolved to 0", dep.stdout)
+            dumped = env_dump.read_text(encoding="utf-8")
+            self.assertIn("DOKITOOL_YTDLP_PYTHON=/opt/dokitool/ytdlp-venv/bin/python3", dumped)
+            self.assertIn("DOKITOOL_YTDLP_X_ENABLED=true", dumped)
+            self.assertNotIn("DOKITOOL_YOUTUBE_HELPER=", dumped)
+
+        # 2. Verify checked_count=0 (skipped_all_disabled) FAILS CLOSED before cutover on BOTH
+        #    deploy.sh and rollback.sh when EXPECT_YOUTUBE_HELPER=1 or EXPECTED_PLATFORMS=16!
+        with tempfile.TemporaryDirectory() as td2:
+            tmp2 = Path(td2)
+            sb2 = self._setup_sandbox(tmp2, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+            conf_path2 = Path(sb2["env"]["DOKITOOL_RELEASE_CONF"])  # type: ignore[index]
+            base_conf2 = conf_path2.read_text(encoding="utf-8")
+            dropin_dir2 = Path(sb2["dropin_dir"])  # type: ignore[arg-type]
+            (dropin_dir2 / "a21-disabled.conf").write_text(
+                "[Service]\nEnvironment=DOKITOOL_YOUTUBE_HELPER=false\n",
+                encoding="utf-8",
+            )
+
+            def _make_skipped0_bin(sha: str) -> bytes:
+                return (
+                    "#!/usr/bin/env bash\n"
+                    f"if [ \"${{1:-}}\" = \"version\" ]; then echo '{sha}'; exit 0; fi\n"
+                    "if [ \"${1:-}\" = \"runtime-pins\" ] && [ \"${2:-}\" = \"--verify-env\" ]; then\n"
+                    "  printf '{\"verify_env\":{\"ok\":true,\"status\":\"skipped_all_disabled\",\"checked_count\":0,\"ytdlp\":{\"checked\":false,\"ok\":true,\"status\":\"disabled\"},\"youtube_helper\":{\"checked\":false,\"ok\":true,\"status\":\"disabled\"}}}\\n'\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "exit 0\n"
+                ).encode("utf-8")
+
+            nb = _make_skipped0_bin(NEW_SHA)
+            (tmp2 / "artifacts" / "dokitool").write_bytes(nb)
+            mf2_path = tmp2 / "artifacts" / "release-manifest.json"
+            mf2 = json.loads(mf2_path.read_text(encoding="utf-8"))
+            mf2["artifacts"]["dokitool"]["sha256"] = _sha256_bytes(nb)
+            mf2["artifacts"]["dokitool"]["size_bytes"] = len(nb)
+            mf2_path.write_text(json.dumps(mf2, indent=2), encoding="utf-8")
+
+            ob = _make_skipped0_bin(OLD_SHA)
+            old_dir2 = Path(sb2["releases_root"]) / OLD_SHA  # type: ignore[operator]
+            (old_dir2 / "bin" / "dokitool").write_bytes(ob)
+            (old_dir2 / "bin" / "dokitool").chmod(0o755)
+            old_mf2 = json.loads((old_dir2 / "release-manifest.json").read_text(encoding="utf-8"))
+            old_mf2["artifacts"]["dokitool"]["sha256"] = _sha256_bytes(ob)
+            old_mf2["artifacts"]["dokitool"]["size_bytes"] = len(ob)
+            (old_dir2 / "release-manifest.json").write_text(json.dumps(old_mf2, indent=2), encoding="utf-8")
+
+            # Mark another SHA as currently active so rollback.sh OLD_SHA actually enters Phase 3.5 preflight
+            cur_dropin2 = dropin_dir2 / "a33-transport-exp.conf"
+            orig_dropin2_text = cur_dropin2.read_text(encoding="utf-8")
+            cur_dropin2_rollback_text = orig_dropin2_text.replace(OLD_SHA, NEW_SHA)
+
+            # 2a. EXPECT_YOUTUBE_HELPER=1 with skipped_all_disabled -> fail closed before stopping service
+            conf_path2.write_text(base_conf2 + "EXPECT_YOUTUBE_HELPER=1\n", encoding="utf-8")
+            conf_path2.chmod(0o644)
+            for script_path, args, dropin_text in (
+                (DEPLOY_SCRIPT, ["--release", "v0.1.0"], orig_dropin2_text),
+                (ROLLBACK_SCRIPT, [OLD_SHA], cur_dropin2_rollback_text),
+            ):
+                cur_dropin2.write_text(dropin_text, encoding="utf-8")
+                (tmp2 / "state" / "systemctl.log").write_text("", encoding="utf-8")
+                res = subprocess.run(
+                    ["bash", str(script_path), *args],
+                    env=sb2["env"],  # type: ignore[arg-type]
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("EXPECT_YOUTUBE_HELPER=1 requires verified YouTube Helper runtime pins", res.stderr)
+                self.assertNotIn("stop dokitool-go.service", (tmp2 / "state" / "systemctl.log").read_text(encoding="utf-8"))
+
+            # 2b. EXPECTED_PLATFORMS=16 with skipped_all_disabled -> fail closed before stopping service
+            conf_path2.write_text(base_conf2 + "EXPECT_YOUTUBE_HELPER=0\nEXPECTED_PLATFORMS=16\n", encoding="utf-8")
+            conf_path2.chmod(0o644)
+            for script_path, args, dropin_text in (
+                (DEPLOY_SCRIPT, ["--release", "v0.1.0"], orig_dropin2_text),
+                (ROLLBACK_SCRIPT, [OLD_SHA], cur_dropin2_rollback_text),
+            ):
+                cur_dropin2.write_text(dropin_text, encoding="utf-8")
+                (tmp2 / "state" / "systemctl.log").write_text("", encoding="utf-8")
+                res = subprocess.run(
+                    ["bash", str(script_path), *args],
+                    env=sb2["env"],  # type: ignore[arg-type]
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("EXPECTED_PLATFORMS=16 expects yt-dlp platforms", res.stderr)
+                self.assertNotIn("stop dokitool-go.service", (tmp2 / "state" / "systemctl.log").read_text(encoding="utf-8"))
+
+        # 3. Verify Signal 2 probes PUBLIC_SITE_URL (NOT LOCAL_API_URL which returns 503 under -client-identity caddy),
+        #    and deploy.sh automatic rollback invokes `systemctl reset-failed`.
+        with tempfile.TemporaryDirectory() as td3:
+            tmp3 = Path(td3)
+            sb3 = self._setup_sandbox(tmp3, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+            custom_bin = tmp3 / "custom-bin"
+            custom_bin.mkdir()
+            curl_log = tmp3 / "state" / "curl-urls.log"
+            _write_exec(
+                custom_bin / "curl",
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+url="${{!#}}"
+echo "$url" >> '{curl_log}'
+case "$url" in
+  *"/api/youtube/finalize"*)
+    if [[ "$url" == *"127.0.0.1"* ]]; then
+      printf '{{"schema_version":"1.0","code":"SERVICE_NOT_CONFIGURED","error":{{"code":"SERVICE_NOT_CONFIGURED","message":"caddy ingress required"}}}}\\n'
+      exit 0
+    fi
+    if [ "${{MOCK_POST_CUTOVER_FAIL:-0}}" = "1" ] && grep -q 'start dokitool-go.service' '{tmp3}/state/systemctl.log'; then
+      printf '{{"schema_version":"1.0","code":"NOT_FOUND","error":{{"code":"NOT_FOUND","message":"not found"}}}}\\n'
+      exit 0
+    fi
+    printf '{{"schema_version":"1.0","code":"METHOD_NOT_ALLOWED","error":{{"code":"METHOD_NOT_ALLOWED","message":"probe"}}}}\\n'
+    exit 0
+    ;;
+esac
+exec "{sb3["env"]["DOKITOOL_CURL_BIN"]}" "$@"
+""",
+            )
+            env3 = dict(sb3["env"])  # type: ignore[arg-type]
+            env3["DOKITOOL_CURL_BIN"] = str(custom_bin / "curl")
+            env3["MOCK_POST_CUTOVER_FAIL"] = "1"
+            (tmp3 / "state" / "systemctl.log").write_text("", encoding="utf-8")
+            res3 = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=env3,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res3.returncode, 0)
+            self.assertIn("EXPECT_YOUTUBE_HELPER=auto resolved to 1 (signal: pre-cutover /api/youtube/finalize active)", res3.stdout)
+            self.assertIn("reset-failed dokitool-go.service", (tmp3 / "state" / "systemctl.log").read_text(encoding="utf-8"))
+            probed_urls = curl_log.read_text(encoding="utf-8")
+            self.assertIn("https://snap.example.com/api/youtube/finalize?schema_version=1.0", probed_urls)
+            self.assertNotIn("http://127.0.0.1:8080/api/youtube/finalize", probed_urls)
+
+        # 4. Verify deploy.sh gracefully skips preflight on pre-v0.1.12 binaries lacking `runtime-pins`.
+        with tempfile.TemporaryDirectory() as td4:
+            tmp4 = Path(td4)
+            sb4 = self._setup_sandbox(tmp4, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+            (Path(sb4["dropin_dir"]) / "a21-x.conf").write_text(  # type: ignore[arg-type]
+                "[Service]\nEnvironment=DOKITOOL_YTDLP_X_ENABLED=true\n",
+                encoding="utf-8",
+            )
+            legacy_bin = (
+                "#!/usr/bin/env bash\n"
+                f"if [ \"${{1:-}}\" = \"version\" ]; then echo '{NEW_SHA}'; exit 0; fi\n"
+                "if [ \"${1:-}\" = \"runtime-pins\" ]; then\n"
+                "  echo 'unknown command \"runtime-pins\" (serve, catalog, validate, hash-token, version)' >&2\n"
+                "  exit 1\n"
+                "fi\n"
+                "exit 0\n"
+            ).encode("utf-8")
+            (tmp4 / "artifacts" / "dokitool").write_bytes(legacy_bin)
+            mf4_path = tmp4 / "artifacts" / "release-manifest.json"
+            mf4 = json.loads(mf4_path.read_text(encoding="utf-8"))
+            mf4["artifacts"]["dokitool"]["sha256"] = _sha256_bytes(legacy_bin)
+            mf4["artifacts"]["dokitool"]["size_bytes"] = len(legacy_bin)
+            mf4_path.write_text(json.dumps(mf4, indent=2), encoding="utf-8")
+            dep_legacy = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb4["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(dep_legacy.returncode, 0, msg=f"stdout:\n{dep_legacy.stdout}\nstderr:\n{dep_legacy.stderr}")
+            self.assertIn("predates 'runtime-pins' subcommand", dep_legacy.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

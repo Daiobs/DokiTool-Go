@@ -4320,6 +4320,72 @@ test("Batch 1A: Decision 1A SLA attribution, 10-way failure panel, anti-whitewas
     false,
   );
 
+  // Mid-day / partial parser regression guard: even after earlier parses or patrol
+  // succeeded (pOk > 0), >= 20 real origin samples with >= 60% cold content-boundary
+  // responses MUST still surface PLATFORM_CONTENT_BOUNDARY_SPIKE_DOUYIN!
+  const midDayRegressionSnap = {
+    ...whitewashSnap,
+    daily: [
+      {
+        ...whitewashSnap.daily[0],
+        ok: 5,
+        failed: 20,
+        total: 25,
+        by_platform: {
+          douyin: {
+            total: 25,
+            ok: 5,
+            failed: 20,
+            by_code: { OK: 5, NO_MEDIA: 12, CONTENT_UNAVAILABLE: 8 },
+            p50_ms: 35,
+            p95_ms: 85,
+            max_ms: 110,
+          },
+        },
+      },
+    ],
+  };
+  const midDayHealth = monitorViewModel.evaluateMonitorHealthAndAlerts(midDayRegressionSnap);
+  const midDayAlert = midDayHealth.alerts.find(
+    (a) => a.code === "PLATFORM_CONTENT_BOUNDARY_SPIKE_DOUYIN",
+  );
+  assert.ok(
+    midDayAlert,
+    "mid-day parser regression (pOk=5, 20 cold NO_MEDIA/CONTENT_UNAVAILABLE, ratio=80% >= 60%) must trigger anti-whitewash alert",
+  );
+  assert.match(midDayAlert.detail, /成功 5 次.*20\/25 \(80%\)/);
+
+  // Moderate 50% boundary share (10 OK + 10 NO_MEDIA) stays below 60% threshold -> no false alert
+  const moderateSnap = {
+    ...whitewashSnap,
+    daily: [
+      {
+        ...whitewashSnap.daily[0],
+        ok: 10,
+        failed: 10,
+        total: 20,
+        by_platform: {
+          douyin: {
+            total: 20,
+            ok: 10,
+            failed: 10,
+            by_code: { OK: 10, NO_MEDIA: 10 },
+            p50_ms: 35,
+            p95_ms: 85,
+            max_ms: 110,
+          },
+        },
+      },
+    ],
+  };
+  assert.equal(
+    monitorViewModel.evaluateMonitorHealthAndAlerts(moderateSnap).alerts.some(
+      (a) => a.code === "PLATFORM_CONTENT_BOUNDARY_SPIKE_DOUYIN",
+    ),
+    false,
+    "50% boundary ratio with pOk=10 must stay below 60% alert threshold",
+  );
+
   // 5. Round 2 (P1-3): Bidirectional Layer 2 anti-whitewash accuracy + 10s CONTENT_UNAVAILABLE negative cache isolation
   // 5a. False-positive prevention: 1 cold CONTENT_UNAVAILABLE + 4 rapid 10s negative-cache retries
   //     => originSampleTotal = 1 < 5 => MUST NOT trigger PLATFORM_CONTENT_BOUNDARY_SPIKE_DOUYIN,

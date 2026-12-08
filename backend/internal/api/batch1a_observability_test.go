@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -938,5 +939,89 @@ func TestBatch1A_Round2_ContentUnavailable10sNegativeCacheDailyBucketAndPersiste
 	cDy := clamped.Snapshot().Daily[len(clamped.Snapshot().Daily)-1].ByPlatform["douyin"]
 	if cDy.NegativeCacheUnavailable != 2 {
 		t.Fatalf("expected negative_cache_unavailable clamped to 2, got %+v", cDy)
+	}
+}
+
+func TestBatch1A_CoalescedWaitersPreserveFailureReasonAttribution(t *testing.T) {
+	now := time.Date(2026, 12, 7, 7, 0, 0, 0, time.UTC)
+	cat, err := catalog.Load()
+	if err != nil {
+		t.Fatalf("catalog.Load: %v", err)
+	}
+	var upstreamCalls atomic.Int32
+	leaderEntered := make(chan struct{})
+	releaseLeader := make(chan struct{})
+	h, err := NewWithCacheConfig(cat, map[string]Adapter{
+		"douyin": AdapterFunc(func(ctx context.Context, _ string, _ int64) (unified.Object, error) {
+			if upstreamCalls.Add(1) == 1 {
+				close(leaderEntered)
+				<-releaseLeader
+			}
+			unified.MarkContentBoundaryFailure(ctx)
+			return unified.ContractError("UPSTREAM_BLOCKED", "作品需要登录后查看", false), nil
+		}),
+	}, func() time.Time { return now }, nil, DefaultCacheConfig())
+	if err != nil {
+		t.Fatalf("NewWithCacheConfig: %v", err)
+	}
+	h.Stats().clock = func() time.Time { return now }
+
+	admCfg := DefaultAdmissionConfig()
+	admCfg.CoalesceMaxWaitersPerKey = 16
+	entry, err := WithAdmissionConfig(h, nil, "caddy", testEdgeKey, admCfg)
+	if err != nil {
+		t.Fatalf("WithAdmissionConfig: %v", err)
+	}
+
+	targetPath := "/api/parse?schema_version=1.0&url=" + url.QueryEscape("https://www.douyin.com/video/7400000000000000888")
+	var wg sync.WaitGroup
+	// 1 leader
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		rec := call(entry, edgeRequest(targetPath, "198.51.100.10"))
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("leader status=%d, want 403", rec.Code)
+		}
+	}()
+	<-leaderEntered
+
+	// 3 distinct waiter IPs joining the same in-flight singleflight call
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		ip := "198.51.100." + string(rune('2'+i)) + "0"
+		go func(clientIP string) {
+			defer wg.Done()
+			rec := call(entry, edgeRequest(targetPath, clientIP))
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("waiter %s status=%d, want 403", clientIP, rec.Code)
+			}
+		}(ip)
+	}
+
+	// Wait until all 3 waiters have entered the singleflight queue
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if h.Stats().Snapshot().Cache.Total.SingleflightShared >= 3 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(releaseLeader)
+	wg.Wait()
+
+	if upstreamCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 upstream call, got %d", upstreamCalls.Load())
+	}
+	snap := h.Stats().Snapshot()
+	if snap.Cache.Total.SingleflightShared != 3 {
+		t.Fatalf("expected SingleflightShared=3, got %d", snap.Cache.Total.SingleflightShared)
+	}
+	if snap.Requests.FailureAttribution.ContentBoundary != 4 || snap.Requests.FailureAttribution.UpstreamFailure != 0 {
+		t.Fatalf("coalesced waiters must preserve content_boundary attribution without leaking to upstream_failure: %+v", snap.Requests.FailureAttribution)
+	}
+	dy := snap.Daily[len(snap.Daily)-1].ByPlatform["douyin"]
+	if dy.ContentBoundaryBlocked != 4 {
+		t.Fatalf("expected daily douyin content_boundary_blocked=4, got %+v", dy)
 	}
 }

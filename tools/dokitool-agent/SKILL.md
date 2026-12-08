@@ -19,6 +19,7 @@ Use this skill whenever an AI agent or automation script needs to inspect suppor
 3. **Read-only by default**:
    - CLI `platforms`, `inspect`, `parse`, `triage`, and `subtitles` (without `--allow-write`) and MCP server `mcp` perform zero local file writes and zero subprocess executions.
    - Local file writing (`download`, `bundle`, or `subtitles --allow-write`) ALWAYS requires BOTH `--allow-write` and `--output-dir <dir>` (all writes are canonicalized and strictly jailed inside `--output-dir`; `..`, absolute paths, and symlinks are rejected).
+   - **File-lock concurrency boundary**: On POSIX (macOS/Linux), concurrent writes to the same target path serialize via per-path `fcntl.flock` + in-process `RLock` (`DOKITOOL_AGENT_LOCK_TIMEOUT`, default 30s). On **Windows** (no `fcntl`), locking is **in-process thread serialization only** with no cross-OS-process mutual exclusion — avoid launching parallel Windows CLI/MCP processes writing the same `--filename` / `--output-dir`.
    - Local `ffmpeg` muxing for `mux` delivery variants (and optional keyframe/WAV preparation in `bundle`) requires explicit `--allow-ffmpeg` in addition to `--allow-write --output-dir <dir>`.
 4. **Zero-Cookie, zero server media proxying, secondary anti-SSRF & proxy boundary**:
    - Subtitles and media are fetched directly from CDN/timedtext URLs with zero `Cookie` storage/transmission and a hard `5 MiB` cap per subtitle track.
