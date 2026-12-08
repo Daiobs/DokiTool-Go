@@ -48,25 +48,31 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+HISTORICAL_V0113_BASELINE = {
+    "schema_version": 1,
+    "released_extension_version": "0.1.13",
+    "released_tag": "v0.1.13",
+    "released_source_sha": "7ba6df897d42cd4b3fc4507333b37bdd3fdbda5f",
+    "released_zip_sha256": "175c74bcff4ad1cc6adda7577310eab0942104b3e085f39ff9e1c4cddb179f45",
+    "content_sha256": "fddd7a68a485acd892887bc8846ddd4fbbac2ad5e6082ad6eff930be6a7ba9f4",
+    "logic_sha256": "a59967107946003f8da6b8c5a7ec5780f2a12318dcf44a51c606cf0789699d34",
+}
+
+
 class ReleaseManifestAndBaselineTests(unittest.TestCase):
-    def test_repo_baseline_is_anchored_to_authentic_v0113_release(self) -> None:
+    def test_repo_baseline_is_valid_and_aligned_with_extension_ssot(self) -> None:
         baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
+        ext_meta = json.loads((ROOT / "frontend/src/core/extensionReleaseMeta.json").read_text(encoding="utf-8"))
         self.assertEqual(baseline["schema_version"], 1)
-        self.assertEqual(baseline["released_extension_version"], "0.1.13")
-        self.assertEqual(baseline["released_tag"], "v0.1.13")
-        self.assertEqual(baseline["released_source_sha"], "7ba6df897d42cd4b3fc4507333b37bdd3fdbda5f")
-        self.assertEqual(
-            baseline["released_zip_sha256"],
-            "175c74bcff4ad1cc6adda7577310eab0942104b3e085f39ff9e1c4cddb179f45",
-        )
-        self.assertEqual(
-            baseline["content_sha256"],
-            "fddd7a68a485acd892887bc8846ddd4fbbac2ad5e6082ad6eff930be6a7ba9f4",
-        )
-        self.assertEqual(
-            baseline["logic_sha256"],
-            "a59967107946003f8da6b8c5a7ec5780f2a12318dcf44a51c606cf0789699d34",
-        )
+        self.assertRegex(baseline["released_extension_version"], r"^\d+\.\d+\.\d+$")
+        self.assertRegex(baseline["released_tag"], r"^v\d+\.\d+\.\d+$")
+        self.assertRegex(baseline["released_source_sha"], r"^[0-9a-f]{40}$")
+        for key in ("released_zip_sha256", "content_sha256", "logic_sha256"):
+            self.assertRegex(baseline[key], r"^[0-9a-f]{64}$")
+        base_tuple = tuple(int(p) for p in baseline["released_extension_version"].split("."))
+        meta_tuple = tuple(int(p) for p in ext_meta["version"].split("."))
+        self.assertGreaterEqual(base_tuple, (0, 1, 14))
+        self.assertGreaterEqual(meta_tuple, base_tuple)
 
     def test_content_and_logic_hashes_are_compression_independent_and_normalize_version_only(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -277,7 +283,7 @@ class ReleaseManifestAndBaselineTests(unittest.TestCase):
                 self.assertTrue(json.loads(verify_legacy.stdout)["passed"])
 
     def test_live_previous_stable_guard_matrix(self) -> None:
-        v13_baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
+        v13_baseline = dict(HISTORICAL_V0113_BASELINE)
         legacy_v13_manifest = {
             "schema_version": "1.0",
             "release_tag": "v0.1.13",

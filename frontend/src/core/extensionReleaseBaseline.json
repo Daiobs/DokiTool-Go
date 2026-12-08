@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
-  "released_extension_version": "0.1.13",
-  "released_tag": "v0.1.13",
-  "released_source_sha": "7ba6df897d42cd4b3fc4507333b37bdd3fdbda5f",
-  "released_zip_sha256": "175c74bcff4ad1cc6adda7577310eab0942104b3e085f39ff9e1c4cddb179f45",
-  "content_sha256": "fddd7a68a485acd892887bc8846ddd4fbbac2ad5e6082ad6eff930be6a7ba9f4",
-  "logic_sha256": "a59967107946003f8da6b8c5a7ec5780f2a12318dcf44a51c606cf0789699d34"
+  "released_extension_version": "0.1.14",
+  "released_tag": "v0.1.14",
+  "released_source_sha": "440d8654a4b57405ae099cc06e00773644c0063b",
+  "released_zip_sha256": "82a3f1b147bc3669a060357a8fda7ef7c7b3b4b0127d35a60f8321a9c3389ac9",
+  "content_sha256": "57ba2ede3e931586353e86deac8f72d9d75c0990fce7ded3a37c3e45c81636fd",
+  "logic_sha256": "122391a9b419dd11fb9439b854c14a353d1e8e464c165088f77a15ec80dd4e26"
 }
