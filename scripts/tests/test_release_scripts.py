@@ -245,6 +245,24 @@ case "$url" in
     fi
     exit 0
     ;;
+  *"/helper/"*)
+    rel="helper/${url#*/helper/}"
+    rel="${rel%%\?*}"
+    if [ "$rel" = "helper/extension-version.json" ]; then
+      if [ "${MOCK_FAIL_EXT_VERSION_HTTP:-0}" = "1" ]; then
+        exit 22
+      fi
+      if [ "${MOCK_CORRUPT_EXT_VERSION_JSON:-0}" = "1" ]; then
+        printf '{"version":"0.0.1","download_url":"/helper/dokitool-chrome-extension.zip","sha256":"%s"}\\n' "0000000000000000000000000000000000000000000000000000000000000000"
+        exit 0
+      fi
+    fi
+    if [ ! -f "$MOCK_FRONTEND_SYMLINK/$rel" ]; then
+      exit 22
+    fi
+    cat "$MOCK_FRONTEND_SYMLINK/$rel"
+    exit 0
+    ;;
 esac
 exit 22
 """,
@@ -1805,6 +1823,141 @@ exec "{sb3["env"]["DOKITOOL_CURL_BIN"]}" "$@"
             )
             self.assertEqual(dep_legacy.returncode, 0, msg=f"stdout:\n{dep_legacy.stdout}\nstderr:\n{dep_legacy.stderr}")
             self.assertIn("predates 'runtime-pins' subcommand", dep_legacy.stderr)
+
+    def test_deploy_and_rollback_smoke_verify_extension_version_json_and_auto_recover(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            sb = self._setup_sandbox(tmp, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+
+            # Add helper/extension-version.json + helper/dokitool-chrome-extension.zip to OLD_SHA release
+            old_dir = Path(sb["releases_root"]) / OLD_SHA  # type: ignore[arg-type]
+            old_fe = old_dir / "frontend" / "dist"
+            (old_fe / "helper").mkdir(parents=True, exist_ok=True)
+            old_zip_bytes = b"PK\x03\x04old-ext-zip"
+            old_zip_sha = _sha256_bytes(old_zip_bytes)
+            old_ver_bytes = (
+                json.dumps(
+                    {
+                        "version": "0.1.12",
+                        "download_url": "/helper/dokitool-chrome-extension.zip",
+                        "sha256": old_zip_sha,
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+            (old_fe / "helper" / "dokitool-chrome-extension.zip").write_bytes(old_zip_bytes)
+            (old_fe / "helper" / "extension-version.json").write_bytes(old_ver_bytes)
+            old_mf_path = old_dir / "release-manifest.json"
+            old_mf = json.loads(old_mf_path.read_text(encoding="utf-8"))
+            old_mf["frontend_dist_files"] = {
+                "index.html": _sha256_bytes((old_fe / "index.html").read_bytes()),
+                "assets/old-chunk.js": _sha256_bytes((old_fe / "assets" / "old-chunk.js").read_bytes()),
+                "helper/dokitool-chrome-extension.zip": old_zip_sha,
+                "helper/extension-version.json": _sha256_bytes(old_ver_bytes),
+            }
+            old_mf_path.write_text(json.dumps(old_mf, indent=2), encoding="utf-8")
+
+            # Rebuild NEW_SHA frontend tarball & manifest WITH helper/extension-version.json
+            new_zip_bytes = b"PK\x03\x04new-ext-zip"
+            new_zip_sha = _sha256_bytes(new_zip_bytes)
+            new_ver_bytes = (
+                json.dumps(
+                    {
+                        "version": "0.1.13",
+                        "download_url": "/helper/dokitool-chrome-extension.zip",
+                        "sha256": new_zip_sha,
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+            tar_bytes, dist_hashes = _make_frontend_tar(
+                {
+                    "index.html": b'<script src="/assets/new-chunk.js"></script>',
+                    "assets/new-chunk.js": b"console.log('new');",
+                    "helper/dokitool-chrome-extension.zip": new_zip_bytes,
+                    "helper/extension-version.json": new_ver_bytes,
+                }
+            )
+            artifacts_dir = tmp / "artifacts"
+            (artifacts_dir / "frontend-dist.tar.gz").write_bytes(tar_bytes)
+            new_mf_path = artifacts_dir / "release-manifest.json"
+            new_mf = json.loads(new_mf_path.read_text(encoding="utf-8"))
+            new_mf["artifacts"]["frontend-dist.tar.gz"] = {
+                "sha256": _sha256_bytes(tar_bytes),
+                "size_bytes": len(tar_bytes),
+            }
+            new_mf["frontend_dist_files"] = dist_hashes
+            new_mf_path.write_text(json.dumps(new_mf, indent=2), encoding="utf-8")
+
+            # 1. Negative deploy test: corrupted/stale /helper/extension-version.json triggers automatic rollback
+            env_corrupt = dict(sb["env"])  # type: ignore[arg-type]
+            env_corrupt["MOCK_CORRUPT_EXT_VERSION_JSON"] = "1"
+            res_corrupt = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=env_corrupt,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_corrupt.returncode, 0)
+            self.assertIn("/helper/extension-version.json SHA-256 mismatch", res_corrupt.stderr)
+            self.assertIn("triggering automatic rollback", res_corrupt.stderr)
+            fe_link: Path = sb["frontend_symlink"]  # type: ignore[assignment]
+            self.assertEqual(fe_link.resolve(), old_fe.resolve())
+            self.assertFalse((Path(sb["releases_root"]) / NEW_SHA).exists())  # type: ignore[arg-type]
+
+            # 2. Negative deploy test: HTTP failure on /helper/extension-version.json triggers automatic rollback
+            env_http_fail = dict(sb["env"])  # type: ignore[arg-type]
+            env_http_fail["MOCK_FAIL_EXT_VERSION_HTTP"] = "1"
+            res_http_fail = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=env_http_fail,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_http_fail.returncode, 0)
+            self.assertIn("/helper/extension-version.json", res_http_fail.stderr)
+            self.assertIn("triggering automatic rollback", res_http_fail.stderr)
+            self.assertEqual(fe_link.resolve(), old_fe.resolve())
+
+            # 3. Positive deploy test: exact /helper/extension-version.json bytes + ZIP sha256 match succeeds
+            res_ok = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_ok.returncode, 0, msg=f"stdout:\n{res_ok.stdout}\nstderr:\n{res_ok.stderr}")
+            new_fe = Path(sb["releases_root"]) / NEW_SHA / "frontend" / "dist"  # type: ignore[arg-type]
+            self.assertEqual(fe_link.resolve(), new_fe.resolve())
+
+            # 4. Negative rollback test: stale/corrupted /helper/extension-version.json triggers automatic recovery back to NEW_SHA
+            env_rb_corrupt = dict(sb["env"])  # type: ignore[arg-type]
+            env_rb_corrupt["MOCK_CORRUPT_EXT_VERSION_JSON"] = "1"
+            res_rb_fail = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                env=env_rb_corrupt,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_rb_fail.returncode, 0)
+            self.assertIn("/helper/extension-version.json SHA-256 mismatch", res_rb_fail.stderr)
+            self.assertIn("triggering automatic recovery", res_rb_fail.stderr)
+            self.assertEqual(fe_link.resolve(), new_fe.resolve())
+
+            # 5. Positive rollback test: valid /helper/extension-version.json matching OLD_SHA manifest succeeds
+            res_rb_ok = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_rb_ok.returncode, 0, msg=f"stdout:\n{res_rb_ok.stdout}\nstderr:\n{res_rb_ok.stderr}")
+            self.assertEqual(fe_link.resolve(), old_fe.resolve())
 
 
 if __name__ == "__main__":

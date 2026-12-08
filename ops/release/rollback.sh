@@ -22,8 +22,9 @@
 #     root-owned manifest + SHA-256 trust unless --require-signature is explicitly passed.
 # - Merges current hashed frontend assets (/assets/*) into the target release so open tabs never 404.
 # - Runs full post-switch smoke checks (ExecStart binary+args, binary version/SHA-256, systemd active state,
-#   local listener, public /api/platforms, homepage + referenced assets/*, and preserved hashed chunk)
-#   and automatically restores pre-rollback drop-in, frontend symlink, and service state on failure.
+#   local listener, public /api/platforms, homepage + referenced assets/*, preserved hashed chunk, and
+#   /helper/extension-version.json when declared in manifest frontend_dist_files) and automatically restores
+#   pre-rollback drop-in, frontend symlink, and service state on failure.
 
 set -euo pipefail
 umask 022
@@ -1475,6 +1476,88 @@ PY
       return 1
     fi
   fi
+
+  local manifest_file="${RELEASE_TARGET_DIR}/release-manifest.json"
+  if [ -f "$manifest_file" ]; then
+    local ext_meta_check=""
+    if ! ext_meta_check=$(MANIFEST_PATH_ENV="$manifest_file" "$PYTHON_BIN" - <<'PY'
+import json
+import os
+import re
+import sys
+
+with open(os.environ["MANIFEST_PATH_ENV"], "r", encoding="utf-8") as fh:
+    manifest = json.load(fh)
+dist_files = manifest.get("frontend_dist_files")
+if isinstance(dist_files, dict) and "helper/extension-version.json" in dist_files:
+    ver_sha = str(dist_files.get("helper/extension-version.json") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", ver_sha):
+        print("Error: rollback smoke check failed: invalid manifest sha256 for helper/extension-version.json", file=sys.stderr)
+        sys.exit(1)
+    zip_sha = ""
+    if "helper/dokitool-chrome-extension.zip" in dist_files:
+        zip_sha = str(dist_files.get("helper/dokitool-chrome-extension.zip") or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", zip_sha):
+            print("Error: rollback smoke check failed: invalid manifest sha256 for helper/dokitool-chrome-extension.zip", file=sys.stderr)
+            sys.exit(1)
+    print(f"{ver_sha} {zip_sha}")
+PY
+    ); then
+      return 1
+    fi
+    if [ -n "$ext_meta_check" ]; then
+      local expected_ext_version_sha="${ext_meta_check%% *}"
+      local expected_ext_zip_sha="${ext_meta_check#* }"
+      if [ "$expected_ext_zip_sha" = "$ext_meta_check" ]; then
+        expected_ext_zip_sha=""
+      fi
+      if ! "$CURL_BIN" -fsS --max-time 5 "${PUBLIC_SITE_URL%/}/helper/extension-version.json" 2>/dev/null \
+        | EXPECTED_SHA_ENV="$expected_ext_version_sha" EXPECTED_ZIP_SHA_ENV="$expected_ext_zip_sha" "$PYTHON_BIN" -c '
+import hashlib
+import json
+import os
+import re
+import sys
+
+raw = sys.stdin.buffer.read()
+if not raw:
+    print("Error: rollback smoke check failed: GET /helper/extension-version.json returned empty body", file=sys.stderr)
+    sys.exit(1)
+expected_sha = os.environ["EXPECTED_SHA_ENV"]
+actual_sha = hashlib.sha256(raw).hexdigest()
+if actual_sha != expected_sha:
+    print(
+        f"Error: rollback smoke check failed: /helper/extension-version.json SHA-256 mismatch (expected {expected_sha}, got {actual_sha})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+try:
+    payload = json.loads(raw.decode("utf-8"))
+except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    print(f"Error: rollback smoke check failed: /helper/extension-version.json is not valid JSON: {exc}", file=sys.stderr)
+    sys.exit(1)
+version = str(payload.get("version") or "").strip() if isinstance(payload, dict) else ""
+if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+    print(f"Error: rollback smoke check failed: /helper/extension-version.json has invalid SemVer version {version!r}", file=sys.stderr)
+    sys.exit(1)
+expected_zip_sha = os.environ.get("EXPECTED_ZIP_SHA_ENV", "").strip().lower()
+if expected_zip_sha:
+    actual_zip_sha = str(payload.get("sha256") or "").strip().lower()
+    if actual_zip_sha != expected_zip_sha:
+        print(
+            f"Error: rollback smoke check failed: /helper/extension-version.json sha256 mismatch against deployed ZIP (expected {expected_zip_sha}, got {actual_zip_sha})",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+'
+      then
+        echo "Error: rollback smoke check failed: GET ${PUBLIC_SITE_URL%/}/helper/extension-version.json verification failed" >&2
+        return 1
+      fi
+    fi
+  fi
+
+  return 0
 }
 
 if ! run_rollback_smoke_checks; then

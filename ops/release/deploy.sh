@@ -27,8 +27,9 @@
 # - Refuses to overwrite the currently active release SHA or any already-existing ${RELEASES_ROOT}/${TARGET_SHA}.
 # - Preserves previous hashed frontend assets (/assets/*) across releases and never unregisters Service Workers.
 # - Verifies post-switch ExecStart (binary path + inherited args), binary version/SHA-256, systemd active state,
-#   local listener, public /api/platforms, public homepage + referenced assets/*, and preserved previous chunk;
-#   automatically rolls back DROPIN_FILE and FRONTEND_SYMLINK on any failure.
+#   local listener, public /api/platforms, public homepage + referenced assets/*, preserved previous chunk, and
+#   /helper/extension-version.json (when declared in manifest frontend_dist_files); automatically rolls back
+#   DROPIN_FILE and FRONTEND_SYMLINK on any failure.
 # - Only prunes directories containing .method-b-release that are not referenced by any drop-in or FRONTEND_SYMLINK.
 
 set -euo pipefail
@@ -1569,6 +1570,86 @@ PY
     if ! "$CURL_BIN" -fsS --max-time 5 -o /dev/null "${PUBLIC_SITE_URL%/}/assets/${PREV_ASSET_SAMPLE}" 2>/dev/null; then
       echo "Smoke check failed: previous release hashed chunk GET ${PUBLIC_SITE_URL%/}/assets/${PREV_ASSET_SAMPLE} did not return HTTP 200" >&2
       return 1
+    fi
+  fi
+
+  local manifest_file="${RELEASE_TARGET_DIR}/release-manifest.json"
+  if [ -f "$manifest_file" ]; then
+    local ext_meta_check=""
+    if ! ext_meta_check=$(MANIFEST_PATH_ENV="$manifest_file" "$PYTHON_BIN" - <<'PY'
+import json
+import os
+import re
+import sys
+
+with open(os.environ["MANIFEST_PATH_ENV"], "r", encoding="utf-8") as fh:
+    manifest = json.load(fh)
+dist_files = manifest.get("frontend_dist_files")
+if isinstance(dist_files, dict) and "helper/extension-version.json" in dist_files:
+    ver_sha = str(dist_files.get("helper/extension-version.json") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", ver_sha):
+        print("Smoke check failed: invalid manifest sha256 for helper/extension-version.json", file=sys.stderr)
+        sys.exit(1)
+    zip_sha = ""
+    if "helper/dokitool-chrome-extension.zip" in dist_files:
+        zip_sha = str(dist_files.get("helper/dokitool-chrome-extension.zip") or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", zip_sha):
+            print("Smoke check failed: invalid manifest sha256 for helper/dokitool-chrome-extension.zip", file=sys.stderr)
+            sys.exit(1)
+    print(f"{ver_sha} {zip_sha}")
+PY
+    ); then
+      return 1
+    fi
+    if [ -n "$ext_meta_check" ]; then
+      local expected_ext_version_sha="${ext_meta_check%% *}"
+      local expected_ext_zip_sha="${ext_meta_check#* }"
+      if [ "$expected_ext_zip_sha" = "$ext_meta_check" ]; then
+        expected_ext_zip_sha=""
+      fi
+      if ! "$CURL_BIN" -fsS --max-time 5 "${PUBLIC_SITE_URL%/}/helper/extension-version.json" 2>/dev/null \
+        | EXPECTED_SHA_ENV="$expected_ext_version_sha" EXPECTED_ZIP_SHA_ENV="$expected_ext_zip_sha" "$PYTHON_BIN" -c '
+import hashlib
+import json
+import os
+import re
+import sys
+
+raw = sys.stdin.buffer.read()
+if not raw:
+    print("Smoke check failed: GET /helper/extension-version.json returned empty body", file=sys.stderr)
+    sys.exit(1)
+expected_sha = os.environ["EXPECTED_SHA_ENV"]
+actual_sha = hashlib.sha256(raw).hexdigest()
+if actual_sha != expected_sha:
+    print(
+        f"Smoke check failed: /helper/extension-version.json SHA-256 mismatch (expected {expected_sha}, got {actual_sha})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+try:
+    payload = json.loads(raw.decode("utf-8"))
+except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    print(f"Smoke check failed: /helper/extension-version.json is not valid JSON: {exc}", file=sys.stderr)
+    sys.exit(1)
+version = str(payload.get("version") or "").strip() if isinstance(payload, dict) else ""
+if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+    print(f"Smoke check failed: /helper/extension-version.json has invalid SemVer version {version!r}", file=sys.stderr)
+    sys.exit(1)
+expected_zip_sha = os.environ.get("EXPECTED_ZIP_SHA_ENV", "").strip().lower()
+if expected_zip_sha:
+    actual_zip_sha = str(payload.get("sha256") or "").strip().lower()
+    if actual_zip_sha != expected_zip_sha:
+        print(
+            f"Smoke check failed: /helper/extension-version.json sha256 mismatch against deployed ZIP (expected {expected_zip_sha}, got {actual_zip_sha})",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+'
+      then
+        echo "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/helper/extension-version.json verification failed" >&2
+        return 1
+      fi
     fi
   fi
 

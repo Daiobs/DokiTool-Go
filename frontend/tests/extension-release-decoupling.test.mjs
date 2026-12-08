@@ -6,6 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import * as esbuild from "esbuild";
+import { build as viteBuild } from "vite";
+import vue from "@vitejs/plugin-vue";
 
 import {
   DOKITOOL_EXTENSION_MANIFEST_KEY,
@@ -526,4 +529,172 @@ test("PR-A1 identity parity and extensionTaskStateMapper live latest version ove
   assert.equal(updates.length, 1);
   assert.equal(updates[0].patch.error, "toast_ext_upgrade_required:0.9.5");
   assert.equal(toasts[0].msg, "toast_ext_upgrade_required:0.9.5");
+});
+
+test("PR-A2 3-entrypoint extension transitive closure stays decoupled and 100% covered by release-change-surface.py", async () => {
+  const repoRoot = path.resolve(frontendRoot, "..");
+  const extensionSrcDir = path.join(frontendRoot, "src", "extension");
+  const normalizeRepoRel = (absPath) => {
+    const resolved = path.resolve(absPath);
+    const rel = path.relative(repoRoot, resolved).split(path.sep).join("/");
+    if (!rel || rel.startsWith("..") || rel.includes("/node_modules/") || rel.startsWith("node_modules/")) {
+      return null;
+    }
+    return rel;
+  };
+
+  // 1) Collect background.ts + hostWhitelist.ts esbuild transitive dependency graph
+  const bgMeta = await esbuild.build({
+    entryPoints: [path.join(extensionSrcDir, "background.ts")],
+    absWorkingDir: frontendRoot,
+    bundle: true,
+    write: false,
+    metafile: true,
+    format: "esm",
+    platform: "browser",
+    target: "es2022",
+  });
+  const hostWhitelistMeta = await esbuild.build({
+    entryPoints: [path.join(extensionSrcDir, "hostWhitelist.ts")],
+    absWorkingDir: frontendRoot,
+    bundle: true,
+    write: false,
+    metafile: true,
+    format: "esm",
+    platform: "node",
+    target: "es2022",
+  });
+
+  // 2) Collect sidepanel.html + offscreen.html Vite/Rollup transitive module graph
+  const viteBuilt = await viteBuild({
+    configFile: false,
+    root: extensionSrcDir,
+    base: "./",
+    publicDir: false,
+    logLevel: "silent",
+    plugins: [vue()],
+    resolve: {
+      alias: {
+        "@": path.join(frontendRoot, "src"),
+      },
+    },
+    css: {
+      postcss: {
+        plugins: [],
+      },
+    },
+    build: {
+      write: false,
+      assetsInlineLimit: 0,
+      chunkSizeWarningLimit: 1200,
+      target: "es2022",
+      modulePreload: { polyfill: false },
+      rollupOptions: {
+        input: {
+          sidepanel: path.join(extensionSrcDir, "sidepanel.html"),
+          offscreen: path.join(extensionSrcDir, "offscreen.html"),
+        },
+      },
+    },
+  });
+
+  const bundledClosure = new Set();
+  for (const meta of [bgMeta.metafile, hostWhitelistMeta.metafile]) {
+    for (const inputKey of Object.keys(meta?.inputs ?? {})) {
+      const cleanKey = inputKey.split("?")[0];
+      const absPath = path.resolve(frontendRoot, cleanKey);
+      if (!fs.existsSync(absPath)) continue;
+      const rel = normalizeRepoRel(absPath);
+      if (rel) bundledClosure.add(rel);
+    }
+  }
+
+  const rollupOutputs = Array.isArray(viteBuilt) ? viteBuilt : [viteBuilt];
+  for (const out of rollupOutputs) {
+    for (const item of out?.output ?? []) {
+      if (item?.type !== "chunk" || !item.modules) continue;
+      for (const rawId of Object.keys(item.modules)) {
+        if (!rawId || rawId.startsWith("\0")) continue;
+        const cleanId = rawId.split("?")[0];
+        if (!fs.existsSync(cleanId)) continue;
+        const rel = normalizeRepoRel(cleanId);
+        if (rel) bundledClosure.add(rel);
+      }
+    }
+  }
+
+  // Sanity assertions: all 3 entrypoints & known external shared utilities are captured
+  for (const expectedMember of [
+    "frontend/src/extension/background.ts",
+    "frontend/src/extension/SidePanelApp.vue",
+    "frontend/src/extension/offscreen.ts",
+    "frontend/src/services/tbvideo.ts",
+    "frontend/src/utils/youtubeHelperCore.js",
+    "frontend/public/downloads/decoded-length.js",
+  ]) {
+    assert.equal(
+      bundledClosure.has(expectedMember),
+      true,
+      `3-entrypoint closure must contain ${expectedMember}`,
+    );
+  }
+
+  // Assert zero forbidden decoupled modules exist anywhere in the bundled JS/Vue closure
+  const forbiddenInClosure = [...bundledClosure].filter(
+    (rel) =>
+      rel.startsWith("frontend/src/monitor/") ||
+      rel === "frontend/src/core/extensionRelease.ts" ||
+      rel === "frontend/src/core/extensionReleaseMeta.json" ||
+      rel === "frontend/src/core/capabilityHub.ts",
+  );
+  assert.deepEqual(
+    forbiddenInClosure,
+    [],
+    `Extension 3-entrypoint closure must not pull decoupled modules: ${forbiddenInClosure.join(", ")}`,
+  );
+
+  // Union with direct non-JS build inputs read by build-extension.mjs
+  const allExtensionInputs = new Set([
+    ...bundledClosure,
+    "frontend/src/extension/sidepanel.html",
+    "frontend/src/extension/offscreen.html",
+    "frontend/src/core/extensionReleaseMeta.json",
+    "frontend/scripts/build-extension.mjs",
+    "frontend/brand-originals/dokitool-favicon.png",
+    "frontend/public/licenses/mediabunny-MPL-2.0.txt",
+    "frontend/package.json",
+    "frontend/package-lock.json",
+  ]);
+  const sortedInputs = [...allExtensionInputs].sort();
+
+  // Verify every single file in the closure is classified as extension_zip=True by release-change-surface.py
+  const pyCheck = `
+import importlib.util, json, sys
+from pathlib import Path
+script_path = Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("rcs_meta_check", script_path)
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+paths = json.loads(sys.stdin.read())
+uncovered = []
+for p in paths:
+    res = mod.classify_release_surface([p])
+    if res.fail_closed or not res.extension_zip or res.stage2_browser_profile != "full":
+        uncovered.append({"path": p, "fail_closed": res.fail_closed, "extension_zip": res.extension_zip, "stage2": res.stage2_browser_profile})
+print(json.dumps({"checked": len(paths), "uncovered": uncovered}))
+`;
+  const scriptPath = path.join(repoRoot, "scripts", "release-change-surface.py");
+  const pyStdout = execFileSync("python3", ["-B", "-c", pyCheck, scriptPath], {
+    cwd: repoRoot,
+    input: JSON.stringify(sortedInputs),
+    encoding: "utf8",
+  });
+  const result = JSON.parse(pyStdout);
+  assert.equal(result.checked, sortedInputs.length);
+  assert.deepEqual(
+    result.uncovered,
+    [],
+    `Uncovered extension build inputs in release-change-surface.py: ${JSON.stringify(result.uncovered)}`,
+  );
 });

@@ -26,6 +26,12 @@ from typing import Any, Iterable, Mapping, Sequence
 ROOT = Path(__file__).resolve().parent.parent
 COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
+REQUIRED_MANIFEST_ARTIFACTS = (
+    "dokitool",
+    "frontend-dist.tar.gz",
+    "dokitool-chrome-extension.zip",
+)
 
 # Paths that directly execute on the Shanghai pull-worker node.
 SHANGHAI_REQUIRED_PREFIXES = ("backend/cmd/shanghai-resolver/",)
@@ -57,13 +63,25 @@ EXTENSION_PREFIXES = (
     "frontend/src/extension/",
     "frontend/src/core/",
     "frontend/src/downloads/",
+    "frontend/src/utils/youtube/",
 )
 EXTENSION_EXACT = frozenset(
     {
-        "frontend/src/core/extensionReleaseMeta.json",
-        "frontend/scripts/build-extension.mjs",
-        "frontend/brand-originals/dokitool-favicon.png",
+        "frontend/package.json",
+        "frontend/package-lock.json",
+        "frontend/public/downloads/decoded-length.js",
+        "frontend/public/downloads/media-format.js",
         "frontend/public/licenses/mediabunny-MPL-2.0.txt",
+        "frontend/brand-originals/dokitool-favicon.png",
+        "frontend/scripts/build-extension.mjs",
+        "frontend/src/core/extensionReleaseMeta.json",
+        "frontend/src/services/tbvideo.ts",
+        "frontend/src/utils/av1Mp4Patch.js",
+        "frontend/src/utils/mediaContract.ts",
+        "frontend/src/utils/mediaDelivery.ts",
+        "frontend/src/utils/mediaSources.ts",
+        "frontend/src/utils/segmentDownload.ts",
+        "frontend/src/utils/youtubeHelperCore.js",
     }
 )
 
@@ -121,6 +139,7 @@ class ChangeSurface:
     stage2_browser_profile: str  # "skip" | "lite" | "full"
     changed_count: int
     reasons: tuple[str, ...]
+    manifest_digest_mode: str = "none"  # "none" | "single_manifest_skipped" | "both"
     fail_closed: bool = False
     error: str | None = None
 
@@ -128,6 +147,7 @@ class ChangeSurface:
         return {
             "fail_closed": self.fail_closed,
             "error": self.error,
+            "manifest_digest_mode": self.manifest_digest_mode,
             "tokyo_backend": self.tokyo_backend,
             "shanghai_node_upgrade": self.shanghai_node_upgrade,
             "frontend_static": self.frontend_static,
@@ -156,7 +176,12 @@ def _normalize_path(raw: str) -> str | None:
     return normalized
 
 
-def _fail_closed_surface(error: str, changed_count: int = 0) -> ChangeSurface:
+def _fail_closed_surface(
+    error: str,
+    changed_count: int = 0,
+    *,
+    manifest_digest_mode: str = "none",
+) -> ChangeSurface:
     clean_error = error.removeprefix("fail-closed:").strip() or "unknown error"
     return ChangeSurface(
         tokyo_backend=True,
@@ -170,6 +195,7 @@ def _fail_closed_surface(error: str, changed_count: int = 0) -> ChangeSurface:
         stage2_browser_profile="full",
         changed_count=changed_count,
         reasons=(f"fail-closed: {clean_error}",),
+        manifest_digest_mode=manifest_digest_mode,
         fail_closed=True,
         error=clean_error,
     )
@@ -182,6 +208,15 @@ def _validate_manifest_object(manifest: Any, label: str) -> str | None:
     if source_sha is not None:
         if not isinstance(source_sha, str) or not COMMIT_SHA_RE.fullmatch(source_sha.strip()):
             return f"{label} manifest has invalid source_sha: {source_sha!r}"
+    ext_version = manifest.get("extension_version")
+    if ext_version is not None:
+        if not isinstance(ext_version, str) or not SEMVER_RE.fullmatch(ext_version.strip()):
+            return f"{label} manifest has invalid extension_version: {ext_version!r}"
+    for top_hash_key in ("extension_content_sha256", "extension_logic_sha256"):
+        top_hash = manifest.get(top_hash_key)
+        if top_hash is not None:
+            if not isinstance(top_hash, str) or not SHA256_RE.fullmatch(top_hash.strip()):
+                return f"{label} manifest has invalid {top_hash_key}: {top_hash!r}"
     artifacts = manifest.get("artifacts")
     if not isinstance(artifacts, Mapping):
         return f"{label} manifest must contain an 'artifacts' object"
@@ -191,6 +226,31 @@ def _validate_manifest_object(manifest: Any, label: str) -> str | None:
         digest = entry.get("sha256")
         if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest.strip()):
             return f"{label} manifest has invalid sha256 for {name!r}"
+        for opt_hash_key in ("content_sha256", "logic_sha256"):
+            opt_hash = entry.get(opt_hash_key)
+            if opt_hash is not None:
+                if not isinstance(opt_hash, str) or not SHA256_RE.fullmatch(opt_hash.strip()):
+                    return f"{label} manifest has invalid {opt_hash_key} for {name!r}"
+    missing_artifacts = [name for name in REQUIRED_MANIFEST_ARTIFACTS if name not in artifacts]
+    if missing_artifacts:
+        return f"{label} manifest is missing required artifact(s): {', '.join(missing_artifacts)}"
+    ext_entry = artifacts["dokitool-chrome-extension.zip"]
+    top_content = manifest.get("extension_content_sha256")
+    art_content = ext_entry.get("content_sha256")
+    if (
+        isinstance(top_content, str)
+        and isinstance(art_content, str)
+        and top_content.strip().lower() != art_content.strip().lower()
+    ):
+        return f"{label} manifest has mismatched extension_content_sha256 and artifact content_sha256"
+    top_logic = manifest.get("extension_logic_sha256")
+    art_logic = ext_entry.get("logic_sha256")
+    if (
+        isinstance(top_logic, str)
+        and isinstance(art_logic, str)
+        and top_logic.strip().lower() != art_logic.strip().lower()
+    ):
+        return f"{label} manifest has mismatched extension_logic_sha256 and artifact logic_sha256"
     return None
 
 
@@ -204,6 +264,45 @@ def _artifact_sha(manifest: Mapping[str, Any] | None, name: str) -> str:
     if not isinstance(entry, Mapping):
         return ""
     return str(entry.get("sha256") or "").strip().lower()
+
+
+def _manifest_ext_digest(
+    manifest: Mapping[str, Any] | None,
+    top_key: str,
+    artifact_key: str,
+) -> str:
+    if not isinstance(manifest, Mapping):
+        return ""
+    top_val = manifest.get(top_key)
+    if isinstance(top_val, str) and top_val.strip():
+        return top_val.strip().lower()
+    artifacts = manifest.get("artifacts")
+    if isinstance(artifacts, Mapping):
+        entry = artifacts.get("dokitool-chrome-extension.zip")
+        if isinstance(entry, Mapping):
+            art_val = entry.get(artifact_key)
+            if isinstance(art_val, str) and art_val.strip():
+                return art_val.strip().lower()
+    return ""
+
+
+def _manifest_ext_version(manifest: Mapping[str, Any] | None) -> str:
+    if not isinstance(manifest, Mapping):
+        return ""
+    raw = manifest.get("extension_version")
+    if isinstance(raw, str):
+        return raw.strip()
+    return ""
+
+
+def _compare_semver(a: str, b: str) -> int:
+    pa = tuple(int(part) for part in a.split("."))
+    pb = tuple(int(part) for part in b.split("."))
+    if pa < pb:
+        return -1
+    if pa > pb:
+        return 1
+    return 0
 
 
 def classify_release_surface(
@@ -222,9 +321,19 @@ def classify_release_surface(
         if manifest_err is not None:
             return _fail_closed_surface(f"invalid manifest ({manifest_err})")
 
+    if prev_manifest is not None and target_manifest is not None:
+        manifest_digest_mode = "both"
+    elif prev_manifest is not None or target_manifest is not None:
+        manifest_digest_mode = "single_manifest_skipped"
+    else:
+        manifest_digest_mode = "none"
+
     raw_list = list(paths)
     if not raw_list and not allow_empty_paths:
-        return _fail_closed_surface("empty changed file list")
+        return _fail_closed_surface(
+            "empty changed file list",
+            manifest_digest_mode=manifest_digest_mode,
+        )
 
     tokyo_backend = False
     shanghai_required = False
@@ -293,28 +402,84 @@ def classify_release_surface(
             add_reason("patrol-systemd-units")
             continue
 
-    # Cross-check deterministic frontend & extension artifact SHA-256 digests when both manifests
+    # Cross-check deterministic frontend & extension artifact digests when both manifests
     # are supplied (note: Go binaries embed TARGET_SHA via -ldflags, so backend changes are
     # determined strictly from backend/ source paths rather than binary digest equality).
-    if prev_manifest is not None and target_manifest is not None:
+    if manifest_digest_mode == "single_manifest_skipped":
+        add_reason("manifest:single-manifest-digest-skipped")
+    elif prev_manifest is not None and target_manifest is not None:
         prev_fe = _artifact_sha(prev_manifest, "frontend-dist.tar.gz")
         targ_fe = _artifact_sha(target_manifest, "frontend-dist.tar.gz")
-        prev_ext = _artifact_sha(prev_manifest, "dokitool-chrome-extension.zip")
-        targ_ext = _artifact_sha(target_manifest, "dokitool-chrome-extension.zip")
+        prev_ext_zip = _artifact_sha(prev_manifest, "dokitool-chrome-extension.zip")
+        targ_ext_zip = _artifact_sha(target_manifest, "dokitool-chrome-extension.zip")
+        prev_ext_content = _manifest_ext_digest(prev_manifest, "extension_content_sha256", "content_sha256")
+        targ_ext_content = _manifest_ext_digest(target_manifest, "extension_content_sha256", "content_sha256")
+        prev_ext_logic = _manifest_ext_digest(prev_manifest, "extension_logic_sha256", "logic_sha256")
+        targ_ext_logic = _manifest_ext_digest(target_manifest, "extension_logic_sha256", "logic_sha256")
+        prev_ext_ver = _manifest_ext_version(prev_manifest)
+        targ_ext_ver = _manifest_ext_version(target_manifest)
+
+        if prev_ext_ver and targ_ext_ver and _compare_semver(targ_ext_ver, prev_ext_ver) < 0:
+            return _fail_closed_surface(
+                f"manifest:extension-version-regressed ({prev_ext_ver} -> {targ_ext_ver})",
+                len(raw_list),
+                manifest_digest_mode="both",
+            )
 
         fe_identical = bool(prev_fe and targ_fe and prev_fe == targ_fe)
-        ext_identical = bool(prev_ext and targ_ext and prev_ext == targ_ext)
+        if not fe_identical:
+            frontend_static = True
+            add_reason("manifest:frontend-dist-changed")
+        else:
+            frontend_static = False
+            remove_reason("frontend-static")
+            add_reason("manifest:frontend-zero-diff")
 
-        if prev_fe and targ_fe:
-            if not fe_identical:
-                frontend_static = True
-                add_reason("manifest:frontend-dist-changed")
+        if prev_ext_content and targ_ext_content:
+            if prev_ext_logic and targ_ext_logic:
+                if prev_ext_content == targ_ext_content and prev_ext_logic != targ_ext_logic:
+                    return _fail_closed_surface(
+                        "manifest:extension-digest-inconsistent (identical extension_content_sha256 with differing extension_logic_sha256)",
+                        len(raw_list),
+                        manifest_digest_mode="both",
+                    )
+
+            if prev_ext_ver and targ_ext_ver:
+                ver_cmp = _compare_semver(targ_ext_ver, prev_ext_ver)
+                if ver_cmp == 0:
+                    if prev_ext_content != targ_ext_content or (
+                        prev_ext_logic and targ_ext_logic and prev_ext_logic != targ_ext_logic
+                    ):
+                        return _fail_closed_surface(
+                            f"manifest:extension-version-bump-missing (extension content changed while extension_version remained {targ_ext_ver})",
+                            len(raw_list),
+                            manifest_digest_mode="both",
+                        )
+                elif ver_cmp > 0:
+                    if prev_ext_content == targ_ext_content:
+                        return _fail_closed_surface(
+                            f"manifest:extension-digest-inconsistent (extension_version bumped {prev_ext_ver} -> {targ_ext_ver} without extension_content_sha256 change)",
+                            len(raw_list),
+                            manifest_digest_mode="both",
+                        )
+                    if prev_ext_logic and targ_ext_logic and prev_ext_logic == targ_ext_logic:
+                        add_reason("manifest:extension-empty-bump")
+
+            ext_identical = prev_ext_content == targ_ext_content
+            if ext_identical:
+                extension_zip = False
+                remove_reason("extension-zip")
+                add_reason("manifest:extension-content-zero-diff")
+                add_reason("manifest:extension-zero-diff")
             else:
-                frontend_static = False
-                remove_reason("frontend-static")
-                add_reason("manifest:frontend-zero-diff")
-
-        if prev_ext and targ_ext:
+                extension_zip = True
+                stage2_full = True
+                add_reason("manifest:extension-content-changed")
+                add_reason("manifest:extension-zip-changed")
+        else:
+            if bool(prev_ext_content) != bool(targ_ext_content):
+                add_reason("manifest:extension-legacy-zip-digest-fallback")
+            ext_identical = bool(prev_ext_zip and targ_ext_zip and prev_ext_zip == targ_ext_zip)
             if not ext_identical:
                 extension_zip = True
                 stage2_full = True
@@ -354,6 +519,7 @@ def classify_release_surface(
         stage2_browser_profile=stage2_profile,
         changed_count=len(raw_list),
         reasons=tuple(reasons) if reasons else ("no-runtime-change",),
+        manifest_digest_mode=manifest_digest_mode,
     )
 
 
