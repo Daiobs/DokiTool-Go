@@ -1185,3 +1185,179 @@ test('A3/A4-3: HTTP 200 non-Range probe leaves contentRangeExposed undefined so 
     false,
   );
 });
+
+test('small-file routeProbe skip: skips <= 2 MiB known CORS-allowed files, preserves backup routes for dead-primary failover, and never skips unknown-size images or > 2 MiB files', async () => {
+  assert.equal(routeProbe.ROUTE_PROBE_MIN_FILE_BYTES, 2 * 1024 * 1024);
+
+  const mkTarget = (sources, variantMeta) => ({
+    source: sources[0],
+    url: sources[0].url,
+    routes: sources.map(s => s.url),
+    variant: {
+      ...(variantMeta ? { metadata: variantMeta } : {}),
+      delivery: { kind: 'file', sources },
+    },
+  });
+
+  // 1. Known small file (512 KiB & exact 2 MiB) with CORS-allowed primary -> skips probe cleanly (0 fetches, 0 status flicker, backups intact)
+  for (const sz of [512 * 1024, 2 * 1024 * 1024]) {
+    let fetchCalls = 0;
+    const statuses = [];
+    const sources = [
+      { id: 's-0', url: 'https://v11-cold.douyinvod.com/small.mp4', browser_fetch: 'allowed', size_bytes: sz },
+      { id: 's-1', url: 'https://v26-cold.douyinvod.com/small.mp4', browser_fetch: 'allowed', size_bytes: sz },
+    ];
+    const target = mkTarget(sources);
+    const out = await routeProbe.default(
+      target,
+      { type: 'video' },
+      'douyin',
+      {},
+      new AbortController().signal,
+      text => statuses.push(text),
+      { fetchImpl: async () => { fetchCalls++; return rangedStreamResponse(64 * 1024, 1); } },
+    );
+    assert.equal(fetchCalls, 0, `expected 0 probe fetches for ${sz} B file`);
+    assert.deepEqual(statuses, [], 'must not flash route-probing status when skipping small file');
+    assert.equal(out.url, sources[0].url);
+    assert.deepEqual(out.routes, [sources[0].url, sources[1].url], 'must preserve backup routes for transport failover');
+  }
+
+  // 2. Dead primary (403) after skipping routeProbe seamlessly fails over to backup route in real downloadBlob
+  {
+    const { downloadBlob } = await import('../src/downloads/blob.ts');
+    const sources = [
+      { id: 's-dead', url: 'https://dead.example.test/clip.mp4', browser_fetch: 'allowed', size_bytes: 1024 * 1024 },
+      { id: 's-ok', url: 'https://ok.example.test/clip.mp4', browser_fetch: 'allowed', size_bytes: 1024 * 1024 },
+    ];
+    let probeCalls = 0;
+    const target = await routeProbe.default(
+      mkTarget(sources),
+      { type: 'video' },
+      'douyin',
+      {},
+      new AbortController().signal,
+      undefined,
+      { fetchImpl: async () => { probeCalls++; return rangedStreamResponse(64 * 1024, 1); } },
+    );
+    assert.equal(probeCalls, 0);
+
+    const origFetch = globalThis.fetch;
+    const origDoc = globalThis.document;
+    const origCreateUrl = URL.createObjectURL;
+    const origRevokeUrl = URL.revokeObjectURL;
+    const seenUrls = [];
+    try {
+      globalThis.document = {
+        createElement: () => ({ click() {}, remove() {}, set href(_) {}, set download(_) {} }),
+        body: { appendChild() {} },
+      };
+      URL.createObjectURL = () => 'blob:failover-test';
+      URL.revokeObjectURL = () => {};
+      globalThis.fetch = async (url) => {
+        seenUrls.push(String(url));
+        if (String(url).includes('dead.example.test')) {
+          return new Response('Forbidden', { status: 403 });
+        }
+        return new Response(new Uint8Array(4096).fill(0x2a), {
+          status: 200,
+          headers: { 'content-type': 'video/mp4', 'content-length': '4096' },
+        });
+      };
+      const snap = await downloadBlob(
+        { id: 'failover-1', url: target.url, routes: target.routes, filename: 'clip.mp4' },
+        new AbortController().signal,
+        () => {},
+      );
+      assert.equal(snap.status, 'completed');
+      assert.equal(snap.loaded, 4096);
+      assert.deepEqual(seenUrls, [sources[0].url, sources[1].url]);
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.document = origDoc;
+      URL.createObjectURL = origCreateUrl;
+      URL.revokeObjectURL = origRevokeUrl;
+    }
+  }
+
+  // 3. NEVER skip unknown-size images (e.g. XHS overseas image / 15 MiB lossless PNG with size_bytes unset)
+  {
+    let fetchCalls = 0;
+    const sources = [
+      { id: 'img-domestic', url: 'https://sns-webpic-qc.xhscdn.com/photo.png', browser_fetch: 'allowed' },
+      { id: 'img-overseas', url: 'https://sns-webpic-qc.rednotecdn.com/photo.png', browser_fetch: 'allowed' },
+    ];
+    const out = await routeProbe.default(
+      mkTarget(sources),
+      { type: 'image' },
+      'xiaohongshu',
+      {},
+      new AbortController().signal,
+      undefined,
+      {
+        fetchImpl: async (url) => {
+          fetchCalls++;
+          return rangedStreamResponse(64 * 1024, String(url).includes('rednotecdn') ? 1 : 20);
+        },
+      },
+    );
+    assert.equal(fetchCalls, 2, 'unknown-size image MUST still run routeProbe');
+    assert.equal(out.source.id, 'img-overseas');
+  }
+
+  // 4. NEVER skip > 2 MiB (2 MiB + 1 byte), conflicting larger sibling source, non-CORS primary, or explicit options.probeBytes
+  const mustProbeCases = [
+    {
+      name: '2 MiB + 1 byte',
+      sources: [
+        { id: 's0', url: 'https://a.example.test/v.mp4', browser_fetch: 'allowed', size_bytes: 2 * 1024 * 1024 + 1 },
+        { id: 's1', url: 'https://b.example.test/v.mp4', browser_fetch: 'allowed', size_bytes: 2 * 1024 * 1024 + 1 },
+      ],
+      expectedFetches: 2,
+    },
+    {
+      name: 'conflicting larger sibling source (> 2 MiB)',
+      sources: [
+        { id: 's0', url: 'https://a.example.test/v.mp4', browser_fetch: 'allowed', size_bytes: 1024 * 1024 },
+        { id: 's1', url: 'https://b.example.test/v.mp4', browser_fetch: 'allowed', size_bytes: 12 * 1024 * 1024 },
+      ],
+      expectedFetches: 2,
+    },
+    {
+      name: 'non-CORS primary ahead of CORS-allowed backup (<= 2 MiB)',
+      sources: [
+        { id: 's0', url: 'https://dispatch.example.test/v.mp4', browser_fetch: 'unknown', size_bytes: 512 * 1024 },
+        { id: 's1', url: 'https://cdn.example.test/v.mp4', browser_fetch: 'allowed', size_bytes: 512 * 1024 },
+      ],
+      expectedFetches: 1,
+    },
+    {
+      name: 'explicit options.probeBytes overrides small-file skip',
+      sources: [
+        { id: 's0', url: 'https://a.example.test/v.mp4', browser_fetch: 'allowed', size_bytes: 512 * 1024 },
+        { id: 's1', url: 'https://b.example.test/v.mp4', browser_fetch: 'allowed', size_bytes: 512 * 1024 },
+      ],
+      options: { probeBytes: 128 * 1024 },
+      expectedFetches: 2,
+    },
+  ];
+  for (const tc of mustProbeCases) {
+    let fetchCalls = 0;
+    await routeProbe.default(
+      mkTarget(tc.sources),
+      { type: 'video' },
+      'douyin',
+      {},
+      new AbortController().signal,
+      undefined,
+      {
+        ...(tc.options || {}),
+        fetchImpl: async () => {
+          fetchCalls++;
+          return rangedStreamResponse(64 * 1024, 1);
+        },
+      },
+    );
+    assert.equal(fetchCalls, tc.expectedFetches, `must probe for case: ${tc.name}`);
+  }
+});
