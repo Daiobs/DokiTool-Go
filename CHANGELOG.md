@@ -4,6 +4,24 @@ All notable user-facing and operational changes to **DokiTool** are documented i
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) starting from the unified `v0.1.0` formal release baseline. Pre-`0.1.0` migration and engineering history is archived in [docs/HISTORY.md](docs/HISTORY.md).
 
+## [0.1.13] - 2026-12-08
+
+Unified `0.1.13` Web batch parsing (`/batch/` & `/en/batch/`), `/monitor` SLA & explicit failure-attribution closure, deterministic SSOT `/llms-full.txt` generation, operational robustness & release preflight hardening, and lightweight Web UX polish release across the Go backend (`dokitool` + `shanghai-resolver`), Web SPA (`dokitool-web`, 38 pre-rendered static pages, initial JS **`86.3 KB` gzip / `74.8 KB` Brotli**, initial CSS **`13.7 KB` gzip**), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, 17-file bundle, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` and all 19 `APIError.code` enum values unchanged).
+
+### Highlights
+- **Explicit Failure Attribution, `/monitor` SLA Closure & Coalesce Hardening (`#184`, `#188`)**:
+  - Excluded `NO_MEDIA` alongside `CONTENT_UNAVAILABLE` and client/admission noise from effective SLA calculations across backend stats, daily snapshots, generated TypeScript stats types, and `/monitor`.
+  - Decoupled content/permission boundaries, unconfigured/disabled platform states, negative cache hits, client cancellations, and anti-SSRF rejections from real `upstream_failure` attribution, and fixed `agent`/`friend` role accounting and singleflight coalesced-waiter failure attribution.
+  - Added mid-day partial regression alerting for `PLATFORM_CONTENT_BOUNDARY_SPIKE_*` on `/monitor` without triggering false positives on low samples.
+- **Operational Robustness, Release Preflight Hardening & Lightweight Web Polish (`#185`, `#188`)**:
+  - Removed dead exports in `stores/video.ts`, removed the redundant `structuredClone` polyfill in `youtube/ejs_sandbox.go`, hardened `ops/release/deploy.sh` & `rollback.sh` Phase 3.5 `runtime-pins` preflight (10-key `DOKITOOL_YTDLP_PYTHON` allowlist, systemd line continuation / `UnsetEnvironment=` / quoted `EnvironmentFile` / vendor unit fallback, fail-closed `EXPECT_YOUTUBE_HELPER=1` & `EXPECTED_PLATFORMS > 11` guard, Caddy-routed Signal 2 YouTube finalize probe, `systemctl reset-failed` rollback cleanup, and pre-`v0.1.12` compatibility), and documented `dokitool-agent` Windows file-lock boundaries.
+  - Hardened cooperative extension parse cancellation serialization (`RSI-06`), homepage 429 retry/cooldown UX (`RSI-07`), and English localization for mobile Blob memory-limit errors (`RSI-10`).
+- **Deterministic SSOT `/llms-full.txt` & Hosted Boundary Tightening (`#186`)**:
+  - Added build-time deterministic generator (`frontend/scripts/generate-llms-full.mjs`) verified in CI, tightened `/llms.txt` hosted public boundaries, and added exact `handle /llms-full.txt` routing in `ops/examples/snap.caddy`.
+- **Bilingual Web Batch Parsing `/batch/` & `/en/batch/` (`#187`)**:
+  - Added dedicated SSG bilingual Web batch parsing pages (`/batch/` and `/en/batch/`, bringing total SSG pages to 38) with responsive header navigation, 8-URL hard cap, sequential `concurrency=1` queue, 5-pool client rate-limit pacing, stop/resume/single-retry controls, status/type/platform filters, pure-Web single download & multi-format export (blocking split video-only tracks from leaking while preserving native silent MP4 GIFs), and Phase 1 zero-modification official Chrome MV3 extension cooperation.
+  - Unified bounded linear-time hard-wrap healing (fixing Xiaohongshu split `xsec_token`, Douyin `modal_id`, scheme-less short links, emojis, zero-width chars, and eliminating ReDoS / quadratic bracket stripping across both single-link and batch extractors) and added in-place tokenized Xiaohongshu deduplication.
+
 ## [0.1.12] - 2026-12-07
 
 Unified `0.1.12` runtime-pin upgrade, cross-node observability & monitor SLA polish, release verification CLI, failure-recovery UX, and frontend result-workbench / homepage copy & a11y refinement release across the Go backend (`dokitool` + `shanghai-resolver`), Web SPA (`dokitool-web`, 36 pre-rendered static pages, initial JS **`83.7 KB` gzip / `72.5 KB` Brotli**, initial CSS **`12.9 KB` gzip**), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, 17-file bundle, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` unchanged).
