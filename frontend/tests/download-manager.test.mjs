@@ -17,32 +17,57 @@ function harness(overrides = {}) {
   return { manager, calls };
 }
 
-test('a verified attachment is handed off without starting SW or Blob', async () => {
-  const { manager, calls } = harness({ probeNative: async () => ({ url: request().url, filename: '附件.mp4' }) });
+test('streaming-first starts SW directly without firing a redundant pre-SW native GET probe', async () => {
+  const { manager, calls } = harness({ probeNative: async () => { calls.push('probe'); return { url: request().url, filename: '附件.mp4' }; } });
   const result = await manager.run(request(), new AbortController().signal, () => {});
-  assert.deepEqual(calls, ['native']);
-  assert.equal(result.status, 'handed-off');
-  assert.equal(result.filename, '附件.mp4');
+  assert.deepEqual(calls, ['sw']);
+  assert.equal(result.transport, 'browser_streaming');
+  assert.equal(result.status, 'completed');
 });
 
-test('unknown native eligibility chooses streaming', async () => {
-  const { manager, calls } = harness();
-  await manager.run(request(), new AbortController().signal, () => {});
-  assert.deepEqual(calls, ['probe', 'sw']);
-});
-
-test('the same-attempt complete-response probe avoids a second GET for both attachment and inline media', async () => {
+test('a same-attempt complete-response probe hands off verified attachment directly without extra GET, and skips re-probe for inline media', async () => {
   for (const attachment of [null, { url: request().url, filename: '附件.mp4' }]) {
     const { manager, calls } = harness();
-    await manager.run({ ...request(), probe: { url: request().url, attachment } }, new AbortController().signal, () => {});
+    const result = await manager.run({ ...request(), probe: { url: request().url, attachment } }, new AbortController().signal, () => {});
     assert.deepEqual(calls, attachment ? ['native'] : ['sw']);
+    if (attachment) {
+      assert.equal(result.transport, 'browser_native');
+      assert.equal(result.status, 'handed-off');
+      assert.equal(result.filename, '附件.mp4');
+    }
   }
 });
 
-test('metadata from a different URL never skips the real native check', async () => {
-  const { manager, calls } = harness();
+test('when SW is unavailable, a verified native attachment hands off before RAM-buffered Blob; matching null completeProbe skips redundant GET', async () => {
+  const { manager: mAttach, calls: cAttach } = harness({
+    downloadStreaming: async () => { throw new StreamingUnavailableError('unsupported'); },
+    probeNative: async () => { cAttach.push('probe'); return { url: request().url, filename: '附件.mp4' }; },
+  });
+  const resAttach = await mAttach.run(request(), new AbortController().signal, () => {});
+  assert.deepEqual(cAttach, ['probe', 'native']);
+  assert.equal(resAttach.transport, 'browser_native');
+  assert.equal(resAttach.status, 'handed-off');
+  assert.equal(resAttach.filename, '附件.mp4');
+
+  // Same-URL null completeProbe already proved non-attachment -> skip second probe before Blob
+  const { manager: mCachedNull, calls: cCachedNull } = harness({
+    downloadStreaming: async () => { throw new StreamingUnavailableError('unsupported'); },
+  });
+  const resCachedNull = await mCachedNull.run(
+    { ...request(), probe: { url: request().url, attachment: null } },
+    new AbortController().signal,
+    () => {},
+  );
+  assert.deepEqual(cCachedNull, ['blob']);
+  assert.equal(resCachedNull.transport, 'browser_blob');
+});
+
+test('metadata from a different URL never skips the real native fallback check when SW is unavailable', async () => {
+  const { manager, calls } = harness({
+    downloadStreaming: async () => { throw new StreamingUnavailableError('unsupported'); },
+  });
   await manager.run({ ...request(), probe: { url: 'https://other.test/video.mp4', attachment: null } }, new AbortController().signal, () => {});
-  assert.deepEqual(calls, ['probe', 'sw']);
+  assert.deepEqual(calls, ['probe', 'blob']);
 });
 
 test('the original click time reaches the transport and includes preparation in total elapsed time', async () => {
@@ -73,7 +98,7 @@ for (const message of ['下载连接页面无效（404）', '下载连接页面�
     const failure = new Error(message), observed = [];
     const { manager, calls } = harness({ downloadStreaming: async () => { throw failure; } });
     await assert.rejects(manager.run(request(), new AbortController().signal, snapshot => observed.push(snapshot)), error => error === failure);
-    assert.deepEqual(calls, ['probe']);
+    assert.deepEqual(calls, []);
     assert.equal(observed.at(-1).status, 'failed');
     assert.equal(observed.at(-1).error, message);
     assert.equal(observed.some(snapshot => snapshot.transport === 'browser_blob'), false);
@@ -81,27 +106,36 @@ for (const message of ['下载连接页面无效（404）', '下载连接页面�
 }
 
 test('two preparations run, cancelling a queued task never probes or transfers it', async () => {
-  const probed = [], release = [];
-  const { manager } = harness({ probeNative: input => { probed.push(input.id); return new Promise(resolve => release.push(resolve)); } });
+  const started = [], release = [];
+  const { manager } = harness({
+    downloadStreaming: input => {
+      started.push(input.id);
+      return new Promise(resolve => release.push(() => resolve(done(input))));
+    },
+  });
   const first = manager.run(request('first'), new AbortController().signal, () => {});
   const second = manager.run(request('second'), new AbortController().signal, () => {});
   const controller = new AbortController();
   const third = manager.run(request('third'), controller.signal, () => {});
   await Promise.resolve(); await Promise.resolve();
-  assert.deepEqual(probed, ['first', 'second']);
+  assert.deepEqual(started, ['first', 'second']);
   controller.abort();
   await assert.rejects(third, { name: 'AbortError' });
-  release.forEach(resolve => resolve(null));
+  release.forEach(fn => fn());
   await Promise.all([first, second]);
-  assert.deepEqual(probed, ['first', 'second']);
+  assert.deepEqual(started, ['first', 'second']);
 });
 
-test('cancellation during eligibility probing cannot start a transfer afterwards', async () => {
-  let finish;
+test('cancellation during SW-unavailable native fallback probing cannot start a transfer afterwards', async () => {
+  let finish, entered;
+  const probing = new Promise(resolve => { entered = resolve; });
   const controller = new AbortController();
-  const { manager, calls } = harness({ probeNative: () => new Promise(resolve => { finish = resolve; }) });
+  const { manager, calls } = harness({
+    downloadStreaming: async () => { throw new StreamingUnavailableError('unsupported'); },
+    probeNative: () => { entered(); return new Promise(resolve => { finish = resolve; }); },
+  });
   const running = manager.run(request(), controller.signal, () => {});
-  await Promise.resolve(); await Promise.resolve();
+  await probing;
   controller.abort(); finish(null);
   await assert.rejects(running, { name: 'AbortError' });
   assert.deepEqual(calls, []);
@@ -154,7 +188,7 @@ test('Issue #48 [P0-1]: onStreamingUnavailable delegates to extension when handl
   });
   assert.equal(delegatedCalls, 1);
   assert.equal(res1.status, 'handed-off');
-  assert.deepEqual(c1, ['probe'], 'must not invoke downloadBlob when external delegation handled it');
+  assert.deepEqual(c1, [], 'must not invoke probeNative or downloadBlob when external delegation handled it');
 
   const { manager: m2, calls: c2 } = harness({
     downloadStreaming: async () => { throw new StreamingUnavailableError('下载服务激活超时'); },

@@ -2,7 +2,7 @@ import { probeNative, handoffNative } from "./native";
 import { downloadBlob } from "./blob";
 import { downloadStreaming } from "./streaming";
 import { extensionOf, extensionsFor, mediaUrl } from "./file";
-import { StreamingUnavailableError, type DownloadObserver, type DownloadRequest, type DownloadSnapshot } from "./types";
+import { StreamingUnavailableError, type DownloadObserver, type DownloadRequest, type DownloadSnapshot, type SourceProbe } from "./types";
 
 const transports = { probeNative, handoffNative, downloadStreaming, downloadBlob };
 type Transports = typeof transports;
@@ -73,18 +73,42 @@ export function createDownloadManager(implementations: Transports = transports) 
         publish(manual);
         return manual;
       }
-      // The format check may already have examined this exact complete GET response.
-      // Never infer native eligibility from a partial/failed probe or another source.
-      const attachment = request.probe?.url === mediaUrl(request.url)
-        ? request.probe.attachment : await implementations.probeNative(request, signal);
-      signal.throwIfAborted();
-      // A native handoff can't change the CDN's filename after the browser takes over.
-      if (attachment && (!request.formatMime || extensionsFor(request.formatMime).includes(extensionOf(attachment.filename)))) {
-        implementations.handoffNative(attachment.url, attachment.filename);
-        const result: DownloadSnapshot = { ...snapshot, ...attachment, transport: "browser_native", status: "handed-off" };
-        publish(result);
-        return result;
+      const tryHandoffEligibleAttachment = (
+        attachment: SourceProbe["attachment"],
+      ): DownloadSnapshot | null => {
+        // A native handoff can't change the CDN's filename after the browser takes over.
+        if (
+          attachment &&
+          (!request.formatMime ||
+            extensionsFor(request.formatMime).includes(
+              extensionOf(attachment.filename),
+            ))
+        ) {
+          implementations.handoffNative(attachment.url, attachment.filename);
+          const result: DownloadSnapshot = {
+            ...snapshot,
+            ...attachment,
+            transport: "browser_native",
+            status: "handed-off",
+          };
+          publish(result);
+          return result;
+        }
+        return null;
+      };
+
+      const targetUrl = mediaUrl(request.url);
+      const hasMatchingCompleteProbe = request.probe?.url === targetUrl;
+      // Fast path (0 extra network requests): if an earlier complete HTTP 200
+      // probe for this exact URL already confirmed an eligible attachment, hand
+      // it off directly without starting SW or buffering in Blob.
+      if (hasMatchingCompleteProbe) {
+        const handedOff = tryHandoffEligibleAttachment(request.probe!.attachment);
+        if (handedOff) return handedOff;
       }
+
+      // Streaming-first: go straight to Service Worker streaming without firing a
+      // redundant unbounded full GET (`probeNative`) ahead of every Web download.
       try {
         return await implementations.downloadStreaming(request, signal, publish);
       } catch (error) {
@@ -99,6 +123,15 @@ export function createDownloadManager(implementations: Transports = transports) 
             return { ...snapshot, status: "handed-off" };
           }
           signal.throwIfAborted();
+        }
+        // Only when SW streaming is unavailable and no extension took over — right
+        // before falling back to RAM-buffered Blob — probe for a verified native
+        // attachment so eligible large files avoid full-memory buffering.
+        if (!hasMatchingCompleteProbe) {
+          const attachment = await implementations.probeNative(request, signal);
+          signal.throwIfAborted();
+          const handedOff = tryHandoffEligibleAttachment(attachment);
+          if (handedOff) return handedOff;
         }
         return await implementations.downloadBlob(request, signal, publish);
       }
