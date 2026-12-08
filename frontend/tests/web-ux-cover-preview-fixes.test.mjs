@@ -15,12 +15,17 @@ import {
   writeWebQualityPreference,
 } from "../src/components/result/webQualityPreference.ts";
 import {
+  DEFAULT_COVER_FETCH_TIMEOUT_MS,
   buildCoverFilename,
   classifyWebCoverDelivery,
   downloadWebCoverAsset,
   inferCoverImageExtension,
 } from "../src/composables/download/coverDownload.ts";
-import { createPublicDownloadActions } from "../src/composables/download/archive.ts";
+import {
+  buildZipBatchKey,
+  createPublicDownloadActions,
+} from "../src/composables/download/archive.ts";
+import { t as resultT } from "../src/components/result/resultI18n.ts";
 import { createSnapshotHelpers } from "../src/composables/download/helpers.ts";
 import { useVideoSelection } from "../src/composables/useVideoSelection.ts";
 import { loadSfc } from "./helpers/loadSfc.mjs";
@@ -866,6 +871,401 @@ test("W3: classifyWebCoverDelivery and downloadWebCoverAsset handle CORS-open, P
   assert.equal(resNonWhitelistCors.route, "fallback_open_tab");
   assert.equal(nonWhitelistOpens.length, 1);
   assert.equal(nonWhitelistOpens[0].newTab, true);
+});
+
+test("R191-01: downloadWebCoverAsset enforces fetch/stream timeouts, external cancellation with reader.cancel(), and accurate handoff/browser-download wording", async () => {
+  const apiContext = { apiOrigin: PROD_ORIGIN };
+  assert.ok(DEFAULT_COVER_FETCH_TIMEOUT_MS >= 10_000);
+
+  // Copy Cover button i18n accurately states Copy Cover URL (not bitmap copy)
+  assert.equal(resultT("zh-CN", "copyCover"), "复制封面链接");
+  assert.equal(resultT("en", "copyCover"), "Copy Cover URL");
+
+  // 1) Normal Web Blob download toast accurately says browser download started (never claims disk save completed)
+  const zhToasts = [];
+  const enToasts = [];
+  for (const [loc, bucket] of [
+    ["zh-CN", zhToasts],
+    ["en", enToasts],
+  ]) {
+    const res = await downloadWebCoverAsset(
+      {
+        url: "https://i2.hdslb.com/bfs/archive/honest.jpg",
+        title: "Honest Cover",
+        fallback: "h1",
+      },
+      {
+        apiContext,
+        getLocale: () => loc,
+        showToast: (msg, type) => bucket.push({ msg, type }),
+        isExtensionConnected: async () => false,
+        fetchImpl: async (_url, init) => {
+          assert.ok(init?.signal instanceof AbortSignal, "must wire AbortSignal into fetch");
+          return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), {
+            status: 200,
+            headers: { "content-type": "image/jpeg" },
+          });
+        },
+        urlApi: {
+          createObjectURL: () => "blob:https://snap.dokitool.com/honest",
+          revokeObjectURL: () => {},
+        },
+        triggerDownload: () => true,
+        scheduleRevoke: (fn) => fn(),
+      },
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.route, "web_blob_fetch");
+  }
+  assert.match(zhToasts[0].msg, /已发起浏览器下载封面/);
+  assert.doesNotMatch(zhToasts[0].msg, /已保存封面/);
+  assert.match(enToasts[0].msg, /Browser download started for cover/);
+  assert.doesNotMatch(enToasts[0].msg, /Saved cover/);
+
+  // 2) triggerDownload returning false revokes blob URL immediately and reports honest failure
+  const immediateRevoked = [];
+  const failTriggerToasts = [];
+  const resTriggerFail = await downloadWebCoverAsset(
+    {
+      url: "https://i2.hdslb.com/bfs/archive/fail-trigger.jpg",
+      title: "Blocked Anchor",
+      fallback: "f1",
+    },
+    {
+      apiContext,
+      getLocale: () => "zh-CN",
+      showToast: (msg, type) => failTriggerToasts.push({ msg, type }),
+      isExtensionConnected: async () => false,
+      fetchImpl: async () =>
+        new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), {
+          status: 200,
+          headers: { "content-type": "image/jpeg" },
+        }),
+      urlApi: {
+        createObjectURL: () => "blob:https://snap.dokitool.com/fail-trigger",
+        revokeObjectURL: (u) => immediateRevoked.push(u),
+      },
+      triggerDownload: () => false,
+    },
+  );
+  assert.equal(resTriggerFail.ok, false);
+  assert.equal(resTriggerFail.route, "failed");
+  assert.deepEqual(immediateRevoked, ["blob:https://snap.dokitool.com/fail-trigger"]);
+  assert.match(failTriggerToasts[0].msg, /未能发起封面下载/);
+
+  // 3) Stalled fetch() times out cleanly (no hung promise, no false CORS new-tab popup)
+  let fetchSignalAborted = false;
+  const timeoutToasts = [];
+  let timeoutTabOpened = 0;
+  const resFetchTimeout = await downloadWebCoverAsset(
+    {
+      url: "https://i2.hdslb.com/bfs/archive/stalled.jpg",
+      title: "Stalled",
+      fallback: "t1",
+    },
+    {
+      apiContext,
+      getLocale: () => "zh-CN",
+      timeoutMs: 35,
+      showToast: (msg, type) => timeoutToasts.push({ msg, type }),
+      isExtensionConnected: async () => false,
+      fetchImpl: (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            fetchSignalAborted = true;
+            reject(init.signal.reason || new DOMException("Aborted", "AbortError"));
+          });
+        }),
+      urlApi: {
+        createObjectURL: () => "blob:never",
+        revokeObjectURL: () => {},
+      },
+      triggerDownload: () => {
+        timeoutTabOpened += 1;
+        return true;
+      },
+    },
+  );
+  assert.equal(fetchSignalAborted, true);
+  assert.equal(resFetchTimeout.ok, false);
+  assert.equal(resFetchTimeout.route, "timed_out");
+  assert.equal(timeoutTabOpened, 0, "timeout must NOT open a blank fallback tab");
+  assert.match(timeoutToasts[0].msg, /超时/);
+
+  // 4) Mid-stream hung reader.read() times out and invokes reader.cancel() + releaseLock()
+  let readerCancelled = false;
+  let readerReleased = false;
+  const streamTimeoutToasts = [];
+  const resStreamTimeout = await downloadWebCoverAsset(
+    {
+      url: "https://i2.hdslb.com/bfs/archive/slow-body.jpg",
+      title: "Slow Body",
+      fallback: "t2",
+    },
+    {
+      apiContext,
+      getLocale: () => "en",
+      timeoutMs: 40,
+      showToast: (msg, type) => streamTimeoutToasts.push({ msg, type }),
+      isExtensionConnected: async () => false,
+      fetchImpl: async () => {
+        let reads = 0;
+        const fakeResp = {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "image/jpeg" }),
+          body: {
+            getReader() {
+              return {
+                read() {
+                  reads += 1;
+                  if (reads === 1) {
+                    return Promise.resolve({
+                      done: false,
+                      value: new Uint8Array([0xff, 0xd8]),
+                    });
+                  }
+                  return new Promise(() => {}); // hangs forever until cancelled
+                },
+                cancel() {
+                  readerCancelled = true;
+                  return Promise.resolve();
+                },
+                releaseLock() {
+                  readerReleased = true;
+                },
+              };
+            },
+          },
+        };
+        return fakeResp;
+      },
+      urlApi: {
+        createObjectURL: () => "blob:never",
+        revokeObjectURL: () => {},
+      },
+      triggerDownload: () => {
+        throw new Error("must not open tab on stream timeout");
+      },
+    },
+  );
+  assert.equal(resStreamTimeout.ok, false);
+  assert.equal(resStreamTimeout.route, "timed_out");
+  assert.equal(readerCancelled, true, "must cancel hung stream reader on timeout");
+  assert.equal(readerReleased, true, "must release reader lock in finally");
+  assert.match(streamTimeoutToasts[0].msg, /timed out/i);
+
+  // 5) External AbortSignal cancellation aborts mid-read cleanly with reader.cancel(), 0 toasts, 0 fallback tabs
+  const externalAc = new AbortController();
+  let cancelReaderCancelled = false;
+  const cancelToasts = [];
+  const cancelPromise = downloadWebCoverAsset(
+    {
+      url: "https://i2.hdslb.com/bfs/archive/cancelled.jpg",
+      title: "Cancel Me",
+      fallback: "c-ext",
+    },
+    {
+      apiContext,
+      getLocale: () => "zh-CN",
+      timeoutMs: 5000,
+      signal: externalAc.signal,
+      showToast: (msg, type) => cancelToasts.push({ msg, type }),
+      isExtensionConnected: async () => false,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "image/jpeg" }),
+        body: {
+          getReader() {
+            return {
+              read() {
+                setTimeout(() => externalAc.abort(), 15);
+                return new Promise(() => {});
+              },
+              cancel() {
+                cancelReaderCancelled = true;
+                return Promise.resolve();
+              },
+              releaseLock() {},
+            };
+          },
+        },
+      }),
+      urlApi: {
+        createObjectURL: () => "blob:never",
+        revokeObjectURL: () => {},
+      },
+      triggerDownload: () => {
+        throw new Error("must not trigger fallback download on external cancel");
+      },
+    },
+  );
+  const resCancelled = await cancelPromise;
+  assert.equal(resCancelled.ok, false);
+  assert.equal(resCancelled.route, "cancelled");
+  assert.equal(cancelReaderCancelled, true);
+  assert.equal(cancelToasts.length, 0);
+
+  // 6) Weibo extension queue handoff shows accurate queued wording (not saved) in zh-CN & en
+  const extToasts = [];
+  for (const loc of ["zh-CN", "en"]) {
+    const resExt = await downloadWebCoverAsset(
+      {
+        url: "https://wx1.sinaimg.cn/large/weibo-queue.jpg",
+        title: "Weibo Queue",
+        fallback: "wq1",
+      },
+      {
+        apiContext,
+        getLocale: () => loc,
+        showToast: (msg, type) => extToasts.push({ loc, msg, type }),
+        isExtensionConnected: async () => true,
+        delegateToExtension: async () => true,
+      },
+    );
+    assert.equal(resExt.ok, true);
+    assert.equal(resExt.route, "extension_direct");
+  }
+  assert.match(extToasts[0].msg, /扩展下载队列/);
+  assert.match(extToasts[1].msg, /queued in the Chrome extension/i);
+});
+
+test("R191-02: zipBatchKey isolates concurrent delivery intents (Live Photos vs Covers) while still deduplicating identical double-clicks", async () => {
+  const makeLiveItem = (idx) => ({
+    id: `live-conc-${idx}`,
+    index: idx,
+    type: "live_photo",
+    variants: [
+      {
+        id: "pair-1",
+        delivery: {
+          kind: "pair",
+          resources: [
+            {
+              id: `img-${idx}`,
+              role: "image",
+              metadata: { extension: "jpg", mime_type: "image/jpeg" },
+              delivery: {
+                kind: "file",
+                sources: [
+                  {
+                    id: `s-img-${idx}`,
+                    url: `https://sns-webpic-qc.xhscdn.com/conc-cover-${idx}.jpg`,
+                    size_bytes: 50_000,
+                  },
+                ],
+              },
+            },
+            {
+              id: `mov-${idx}`,
+              role: "motion",
+              metadata: { extension: "mp4", mime_type: "video/mp4" },
+              delivery: {
+                kind: "file",
+                sources: [
+                  {
+                    id: `s-mov-${idx}`,
+                    url: `https://sns-video-qn.xhscdn.com/conc-motion-${idx}.mp4`,
+                    size_bytes: 1_200_000,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    ],
+    default: { variant_id: "pair-1" },
+  });
+
+  // 1) Pure buildZipBatchKey unit invariant: different resource.role / resource.id / batchIntent produce distinct keys
+  const baseSnap = {
+    item: { id: "live-1", type: "live_photo" },
+    choice: { variant_id: "pair-1" },
+    version: 1,
+  };
+  const imgSnap = {
+    ...baseSnap,
+    resource: { id: "img-1", role: "image", source_id: "s-img-1" },
+  };
+  const movSnap = {
+    ...baseSnap,
+    resource: { id: "mov-1", role: "motion", source_id: "s-mov-1" },
+  };
+  assert.notEqual(
+    buildZipBatchKey([baseSnap], "media:live"),
+    buildZipBatchKey([imgSnap], "media:covers"),
+  );
+  assert.notEqual(
+    buildZipBatchKey([imgSnap]),
+    buildZipBatchKey([movSnap]),
+    "must distinguish resource.role/id even under identical default batchIntent",
+  );
+  assert.notEqual(
+    buildZipBatchKey([baseSnap], "media:live"),
+    buildZipBatchKey([baseSnap], "media:all"),
+  );
+
+  // 2) Deterministic concurrent race: firing downloadAllMedia('live') and downloadAllMedia('covers')
+  // simultaneously while archiveItems is still pending MUST run BOTH (zero collision drop)
+  const apiContext = { apiOrigin: PROD_ORIGIN };
+  const videoStore = reactive({
+    resultVersion: 7,
+    resultData: {
+      platform: "xiaohongshu",
+      title: "Concurrent Live Album",
+      content_id: "conc-1",
+      items: [makeLiveItem(1), makeLiveItem(2)],
+    },
+    downloads: [],
+  });
+  const selection = useVideoSelection({ videoStore });
+  const snapHelpers = createSnapshotHelpers({
+    videoStore,
+    selection,
+    resolveItem: async (it) => it,
+    apiContext,
+  });
+
+  const archiveLog = [];
+  const releaseGates = [];
+  const actions = createPublicDownloadActions({
+    videoStore,
+    showToast: () => {},
+    getLocale: () => "zh-CN",
+    selection,
+    apiContext,
+    snapshotItem: snapHelpers.snapshotItem,
+    snapshotFromMedia: snapHelpers.snapshotFromMedia,
+    snapshotTarget: snapHelpers.snapshotTarget,
+    isExtensionConnected: async () => false,
+    enqueueItem: async () => true,
+    archiveItems: async (snaps, filename) => {
+      archiveLog.push({
+        filename,
+        roles: snaps.map((s) => s.resource?.role ?? "pair"),
+      });
+      await new Promise((resolve) => releaseGates.push(resolve));
+    },
+  });
+
+  // Fire 'live' + 'covers' + duplicate 'covers' concurrently while in-flight
+  const pLive = actions.downloadAllMedia("live");
+  const pCovers1 = actions.downloadAllMedia("covers");
+  const pCovers2 = actions.downloadAllMedia("covers");
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(
+    archiveLog.length,
+    2,
+    "live + covers must both run concurrently while duplicate covers click is deduplicated",
+  );
+  assert.deepEqual(archiveLog[0].roles, ["pair", "pair"]);
+  assert.deepEqual(archiveLog[1].roles, ["image", "image"]);
+
+  for (const release of releaseGates) release();
+  await Promise.all([pLive, pCovers1, pCovers2]);
 });
 
 test("W3: downloadAllMedia('covers') packs multi-item Live Photo covers into a single ZIP via runZipOrGuard instead of 180ms scattered loop", async () => {

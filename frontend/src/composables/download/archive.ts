@@ -962,6 +962,28 @@ export function createArchiveController(deps: {
   };
 }
 
+export function buildZipBatchKey(
+  snapshots: ReadonlyArray<ItemSnapshot>,
+  batchIntent = "default",
+): string {
+  const itemsKey = snapshots
+    .map((s) =>
+      [
+        s.item.id,
+        s.choice?.variant_id || "",
+        s.choice?.source_id || "",
+        s.resource?.role || "",
+        s.resource?.id || "",
+        s.resource?.source_id || "",
+        s.isAttachment ? `att:${s.attachmentId || ""}` : "",
+        s.isExternal ? "ext" : "",
+        s.version ?? 0,
+      ].join(":"),
+    )
+    .join("|");
+  return `${batchIntent}::${itemsKey}`;
+}
+
 export function createPublicDownloadActions(deps: {
   videoStore: ReturnType<typeof useVideoStore>;
   showToast: (message: string, type?: ToastType, duration?: number) => unknown;
@@ -1039,13 +1061,11 @@ export function createPublicDownloadActions(deps: {
     });
   }
 
-  function zipBatchKey(snapshots: ItemSnapshot[]): string {
-    return snapshots
-      .map(
-        (s) =>
-          `${s.item.id}:${s.choice?.variant_id || ""}:${s.choice?.source_id || ""}:${s.version ?? 0}`,
-      )
-      .join("|");
+  function zipBatchKey(
+    snapshots: ItemSnapshot[],
+    batchIntent?: string,
+  ): string {
+    return buildZipBatchKey(snapshots, batchIntent);
   }
 
   async function handleWebZipBlockedBatch(
@@ -1136,9 +1156,10 @@ export function createPublicDownloadActions(deps: {
     handoffOptions?: {
       extensionOnlyHandoff?: boolean;
       preferExtensionDirect?: boolean;
+      batchIntent?: string;
     },
   ): Promise<boolean> {
-    const key = zipBatchKey(snapshots);
+    const key = zipBatchKey(snapshots, handoffOptions?.batchIntent);
     if (activeZipPreflights.has(key)) {
       return false;
     }
@@ -1179,6 +1200,8 @@ export function createPublicDownloadActions(deps: {
     await runZipOrGuard(
       snapshots,
       zipName || archiveFilenameFor(videoStore.resultData, snapshots),
+      undefined,
+      { batchIntent: "videos:zip" },
     );
   }
   async function downloadSelected() {
@@ -1302,7 +1325,10 @@ export function createPublicDownloadActions(deps: {
   }
   const downloadLiveVideo = (item: MediaItem) => pairResource(item, "motion");
   const downloadLiveCover = (item: MediaItem) => pairResource(item, "image");
-  async function downloadCover(rawUrl?: string): Promise<boolean> {
+  async function downloadCover(
+    rawUrl?: string,
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<boolean> {
     const currentVideo = selection.currentVideo.value;
     const coverSource = currentVideo?.cover || videoStore.resultData?.cover;
     const resolvedUrl = rawUrl?.trim()
@@ -1332,6 +1358,10 @@ export function createPublicDownloadActions(deps: {
         showToast,
         isExtensionConnected,
         onRequireExtension,
+        ...(options?.signal ? { signal: options.signal } : {}),
+        ...(options?.timeoutMs !== undefined
+          ? { timeoutMs: options.timeoutMs }
+          : {}),
         delegateToExtension: (coverItem) => {
           const baseSnap = snapshotItem(coverItem, {
             variant_id: "cover",
@@ -1400,6 +1430,8 @@ export function createPublicDownloadActions(deps: {
       await runZipOrGuard(
         coverSnapshots,
         archiveFilenameFor(videoStore.resultData, coverSnapshots),
+        undefined,
+        { batchIntent: "media:covers" },
       );
       return;
     }
@@ -1426,6 +1458,8 @@ export function createPublicDownloadActions(deps: {
     await runZipOrGuard(
       snapshots,
       archiveFilenameFor(videoStore.resultData, snapshots),
+      undefined,
+      { batchIntent: `media:${mode}` },
     );
   }
   const downloadAllImages = () => downloadAllMedia("images");
@@ -1509,6 +1543,9 @@ export function createPublicDownloadActions(deps: {
         {
           extensionOnlyHandoff: true,
           preferExtensionDirect: Boolean(options?.preferExtensionDirect),
+          batchIntent: options?.preferExtensionDirect
+            ? "external:ext-prefer"
+            : "external:album",
         },
       );
     }
