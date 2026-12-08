@@ -1214,11 +1214,9 @@ print(json.dumps(mod.compute_extension_zip_content_hashes(Path(sys.argv[2]))))
         buildAdvancedBaselineFromVerifiedRelease({
           manifest: {
             ...fakeStableV14Manifest,
-            artifacts: { "dokitool-chrome-extension.zip": { sha256: built.zip.sha256, size_bytes: built.zip.sizeBytes } },
-            frontend_dist_files: { "helper/dokitool-chrome-extension.zip": built.zip.sha256 },
-            extension_content_sha256: nodeHashes.contentSha256,
+            extension_version: "0.1.15",
           },
-          zipPath, // built with version 0.1.13 != manifest extension_version 0.1.14
+          zipPath: zipV14Path, // built with explicit manifestVersionOverride 0.1.14 != manifest extension_version 0.1.15
           previousBaseline: baseline,
         }),
       /manifest\.json version/,

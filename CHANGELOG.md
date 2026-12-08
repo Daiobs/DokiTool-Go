@@ -4,6 +4,24 @@ All notable user-facing and operational changes to **DokiTool** are documented i
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) starting from the unified `v0.1.0` formal release baseline. Pre-`0.1.0` migration and engineering history is archived in [docs/HISTORY.md](docs/HISTORY.md).
 
+## [0.1.14] - 2026-12-08
+
+Independent release architecture, Chrome MV3 extension bundle decoupling, Web UX & batch cover fixes, and Web streaming-first download & refresh-recovery release across the Go backend (`dokitool` + `shanghai-resolver`), Web SPA (`dokitool-web`, 38 pre-rendered static pages, initial JS **`86.7 KB` gzip / `75.3 KB` Brotli**, initial CSS **`13.7 KB` gzip**), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, `0.1.14`, 17-file bundle, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` and all 19 `APIError.code` enum values unchanged).
+
+### Highlights
+- **Chrome MV3 Extension Bundle Decoupling & Release Surface Hardening (`#190`)**:
+  - Decoupled the Chrome MV3 extension bundle from `/monitor` runtime internals (`monitor/*`) and compile-time version metadata via a dedicated owner health-pill module (`frontend/src/extension/ownerStatsCapsule.ts`) with fail-closed fallback, keeping `sidepanel` and `background` isolated from Web dashboard churn while preserving all `item.tbvideo` consumers.
+  - Hardened `scripts/release-change-surface.py` extension surface closure and content-hash transitions, and added live helper ZIP smoke verification to `ops/release/deploy.sh` and `ops/release/rollback.sh`.
+- **Independent Product/Extension Versioning, Two-Layer Release Guards & Rollback Sync (`#192`)**:
+  - Introduced root `VERSION` as the independent product version SSOT while keeping `frontend/src/core/extensionReleaseMeta.json` as the independent extension version SSOT, enabling future Web/Backend-only releases (`product_version > extension_version`) without bumping or forcing Chrome extension updates.
+  - Added two-layer extension release integrity guards (`frontend/src/core/extensionReleaseBaseline.json`, `frontend/scripts/check-extension-release-baseline.mjs`, and `scripts/build-release-manifest.py --verify-against-prev`) with deterministic `content_sha256` / `logic_sha256` hashes to block unbumped extension code changes and empty extension version bumps, plus signature-verified `--advance-from-manifest` baseline advancement (`scripts/verify-release-signature.py`).
+  - Added `scripts/check-workflows.py --require-pyyaml` to CI to fail-closed on workflow YAML/shell/heredoc regressions, and hardened long-lived tab runtime metadata sync (`useExtensionRuntime.ts` / `extensionRelease.ts`) with three-state atomic rollback convergence (including clearing stale `size_bytes` when rolling back to pre-`0.1.14` payloads).
+- **Web UX, Batch Anti-Hotlink Cover, Preview Clarity & Quality Preference (`#191`)**:
+  - Fixed batch Weibo cover `ERR_BLOCKED_BY_ORB` broken thumbnails via `referrerpolicy="no-referrer"`, aligned honest preview labels across single-link and batch results, added direct Web cover saving (`coverDownload.ts` + batch ZIP cover support with isolated `zipBatchKey` intents), and persisted user Web quality preference (`webQualityPreference.ts`).
+- **Non-File Refresh Recovery & Streaming-First Web Downloads (`#193`)**:
+  - Preserved declared delivery kind (`pair` / `hls` / `segments`) on `403/410` expiry refresh recovery so non-file deliveries do not collapse into plain file descriptors.
+  - Adopted `streaming-first` Web download delivery to eliminate the redundant pre-SW full-GET probe and preserved native attachment fallback on pre-`START` Service Worker failures.
+
 ## [0.1.13] - 2026-12-08
 
 Unified `0.1.13` Web batch parsing (`/batch/` & `/en/batch/`), `/monitor` SLA & explicit failure-attribution closure, deterministic SSOT `/llms-full.txt` generation, operational robustness & release preflight hardening, and lightweight Web UX polish release across the Go backend (`dokitool` + `shanghai-resolver`), Web SPA (`dokitool-web`, 38 pre-rendered static pages, initial JS **`86.3 KB` gzip / `74.8 KB` Brotli**, initial CSS **`13.7 KB` gzip**), Chrome MV3 Extension (ID `ihamkldlkdibleacagiejklpfofapkpo`, 17-file bundle, zero permission-surface changes), and `tools/dokitool-agent` CLI & Stdio MCP server (keeping Unified Media API `schema_version: "1.0"` and all 19 `APIError.code` enum values unchanged).
