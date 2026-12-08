@@ -16,6 +16,11 @@ import {
   computeExtensionContentHashes,
   deriveExtensionIdFromManifestKey,
 } from "../scripts/build-extension.mjs";
+import {
+  DEFAULT_BASELINE_PATH,
+  buildAdvancedBaselineFromVerifiedRelease,
+  evaluateExtensionReleaseBaseline,
+} from "../scripts/check-extension-release-baseline.mjs";
 import { runArchitectureBoundaryCheck } from "../scripts/check-architecture-boundaries.mjs";
 import { EXTENSION_RELEASE_ID } from "../src/core/extensionIdentity.ts";
 import { LATEST_EXTENSION_VERSION } from "../src/core/extensionRelease.ts";
@@ -1006,4 +1011,184 @@ print(json.dumps({"checked": len(paths), "uncovered": uncovered}))
     [],
     `Uncovered extension build inputs in release-change-surface.py: ${JSON.stringify(result.uncovered)}`,
   );
+});
+
+test("PR-A3 D2-M1+B1: authentic v0.1.13 baseline blocks unbumped post-PR-#190 release, supports multi-PR batching, trusted advancement, and Python/Node hash parity", async () => {
+  const repoRoot = path.resolve(frontendRoot, "..");
+  const baseline = JSON.parse(await fsp.readFile(DEFAULT_BASELINE_PATH, "utf8"));
+  assert.equal(baseline.released_tag, "v0.1.13");
+  assert.equal(baseline.released_extension_version, "0.1.13");
+
+  const tmpRoot = await fsp.mkdtemp(
+    path.join(os.tmpdir(), "dokitool-d2-baseline-test-"),
+  );
+  try {
+    const outDir = path.join(tmpRoot, "unpacked");
+    const zipPath = path.join(tmpRoot, "dokitool-chrome-extension.zip");
+    const built = await buildExtension({ outDir, zipOut: zipPath, quiet: true });
+    const nodeHashes = await computeExtensionContentHashes(zipPath);
+
+    // 1) Cross-language Python vs Node contentSha256 & logicSha256 exact parity
+    const pyScript = `
+import importlib.util, json, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("brm_parity", Path(sys.argv[1]))
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+print(json.dumps(mod.compute_extension_zip_content_hashes(Path(sys.argv[2]))))
+`;
+    const pyOut = JSON.parse(
+      execFileSync(
+        "python3",
+        ["-B", "-c", pyScript, path.join(repoRoot, "scripts", "build-release-manifest.py"), zipPath],
+        { encoding: "utf8" },
+      ),
+    );
+    assert.equal(pyOut.content_sha256, nodeHashes.contentSha256);
+    assert.equal(pyOut.logic_sha256, nodeHashes.logicSha256);
+    assert.equal(pyOut.file_count, nodeHashes.fileCount);
+
+    // 2) Initial migration (R190-02): post-PR-#190 HEAD differs from v0.1.13 authentic baseline ->
+    //    release mode MUST FAIL CLOSED while extension_version stays 0.1.13!
+    assert.notEqual(
+      nodeHashes.logicSha256,
+      baseline.logic_sha256,
+      "post-PR-#190 extension logic must differ from authentic v0.1.13 baseline",
+    );
+    const releaseUnbumped = evaluateExtensionReleaseBaseline({
+      currentVersion: "0.1.13",
+      currentContentSha256: nodeHashes.contentSha256,
+      currentLogicSha256: nodeHashes.logicSha256,
+      baseline,
+      mode: "release",
+    });
+    assert.equal(releaseUnbumped.passed, false);
+    assert.equal(releaseUnbumped.status, "unbumped_extension_change");
+
+    // CI mode passes with explicit bump_required_before_release advisory (enabling multi-PR feature batches)
+    const ciUnbumped = evaluateExtensionReleaseBaseline({
+      currentVersion: "0.1.13",
+      currentContentSha256: nodeHashes.contentSha256,
+      currentLogicSha256: nodeHashes.logicSha256,
+      baseline,
+      mode: "ci",
+    });
+    assert.equal(ciUnbumped.passed, true);
+    assert.equal(ciUnbumped.status, "bump_required_before_release");
+
+    // build-<7hex> candidate prerelease allows unbumped snapshot when explicitly opted in
+    const candidateUnbumped = evaluateExtensionReleaseBaseline({
+      currentVersion: "0.1.13",
+      currentContentSha256: nodeHashes.contentSha256,
+      currentLogicSha256: nodeHashes.logicSha256,
+      baseline,
+      mode: "release",
+      allowUnbumpedCandidate: true,
+    });
+    assert.equal(candidateUnbumped.passed, true);
+    assert.equal(candidateUnbumped.status, "unbumped_candidate_allowed");
+
+    // 3) Bumping extension_version to 0.1.14 unblocks release mode AND supports multi-PR batching
+    const bumpedPr1 = evaluateExtensionReleaseBaseline({
+      currentVersion: "0.1.14",
+      currentContentSha256: nodeHashes.contentSha256,
+      currentLogicSha256: nodeHashes.logicSha256,
+      baseline,
+      mode: "release",
+    });
+    assert.equal(bumpedPr1.passed, true);
+    assert.equal(bumpedPr1.status, "pending_release_bump");
+
+    // PR 2 in same release batch further modifies extension logic while staying at 0.1.14 -> STILL PASSES!
+    const bumpedPr2 = evaluateExtensionReleaseBaseline({
+      currentVersion: "0.1.14",
+      currentContentSha256: "a".repeat(64),
+      currentLogicSha256: "b".repeat(64),
+      baseline,
+      mode: "release",
+    });
+    assert.equal(bumpedPr2.passed, true);
+    assert.equal(bumpedPr2.status, "pending_release_bump");
+
+    // 4) Trusted post-release baseline advancement from verified stable release v0.1.14
+    const fakeStableV14Manifest = {
+      schema_version: "1.0",
+      release_channel: "stable",
+      release_tag: "v0.1.14",
+      source_sha: "c".repeat(40),
+      product_version: "0.1.14",
+      extension_version: "0.1.14",
+      extension_content_sha256: nodeHashes.contentSha256,
+      extension_logic_sha256: nodeHashes.logicSha256,
+      artifacts: {
+        "dokitool-chrome-extension.zip": { sha256: built.zip.sha256, size_bytes: built.zip.sizeBytes },
+      },
+    };
+    const advanced = await buildAdvancedBaselineFromVerifiedRelease({
+      manifest: fakeStableV14Manifest,
+      zipPath,
+      previousBaseline: baseline,
+    });
+    assert.equal(advanced.released_extension_version, "0.1.14");
+    assert.equal(advanced.released_tag, "v0.1.14");
+    assert.equal(advanced.logic_sha256, nodeHashes.logicSha256);
+
+    // Rejects prerelease, tampered ZIP, or version regression during baseline advancement
+    await assert.rejects(
+      () =>
+        buildAdvancedBaselineFromVerifiedRelease({
+          manifest: { ...fakeStableV14Manifest, release_channel: "prerelease", release_tag: "v0.1.14-rc.1" },
+          zipPath,
+          previousBaseline: baseline,
+        }),
+      /non-stable/,
+    );
+    await assert.rejects(
+      () =>
+        buildAdvancedBaselineFromVerifiedRelease({
+          manifest: {
+            ...fakeStableV14Manifest,
+            artifacts: { "dokitool-chrome-extension.zip": { sha256: "0".repeat(64) } },
+          },
+          zipPath,
+          previousBaseline: baseline,
+        }),
+      /SHA-256 mismatch/,
+    );
+    await assert.rejects(
+      () =>
+        buildAdvancedBaselineFromVerifiedRelease({
+          manifest: { ...fakeStableV14Manifest, extension_version: "0.1.12" },
+          zipPath,
+          previousBaseline: baseline,
+        }),
+      /regress baseline/,
+    );
+
+    // 5) After baseline advances to v0.1.14: pure product release v0.1.15 passes with 0 extension bump;
+    //    empty extension bump (0.1.14 -> 0.1.15 with unchanged logic) FAILS CLOSED in BOTH ci and release!
+    const pureProduct = evaluateExtensionReleaseBaseline({
+      currentVersion: "0.1.14",
+      currentContentSha256: nodeHashes.contentSha256,
+      currentLogicSha256: nodeHashes.logicSha256,
+      baseline: advanced,
+      mode: "release",
+    });
+    assert.equal(pureProduct.passed, true);
+    assert.equal(pureProduct.status, "unchanged");
+
+    for (const mode of ["ci", "release"]) {
+      const emptyBump = evaluateExtensionReleaseBaseline({
+        currentVersion: "0.1.15",
+        currentContentSha256: "d".repeat(64),
+        currentLogicSha256: nodeHashes.logicSha256,
+        baseline: advanced,
+        mode,
+      });
+      assert.equal(emptyBump.passed, false, `empty bump must fail closed in ${mode} mode`);
+      assert.equal(emptyBump.status, "empty_bump");
+    }
+  } finally {
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
 });

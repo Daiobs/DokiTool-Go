@@ -158,11 +158,56 @@ def check_extension_and_web_ssot(root: Path) -> Tuple[Dict[str, str], List[str]]
                     f"[ext-ssot] {ext_doc_rel.as_posix()} ({label}): v{m.group(1)} != extension version v{ext_ver}"
                 )
 
-    return {
+    baseline_rel = Path("frontend/src/core/extensionReleaseBaseline.json")
+    baseline, base_err = _read_json(root / baseline_rel)
+    baseline_ver = ""
+    if base_err or not isinstance(baseline, dict):
+        violations.append(
+            f"[ext-baseline-ssot] {base_err or 'extensionReleaseBaseline.json must be a JSON object'}"
+        )
+    else:
+        if baseline.get("schema_version") != 1:
+            violations.append(
+                f"[ext-baseline-ssot] {baseline_rel.as_posix()}: schema_version must be 1, got {baseline.get('schema_version')!r}"
+            )
+        raw_base_ver = baseline.get("released_extension_version")
+        if not isinstance(raw_base_ver, str) or not SEMVER_RE.fullmatch(raw_base_ver):
+            violations.append(
+                f"[ext-baseline-ssot] {baseline_rel.as_posix()}: invalid released_extension_version {raw_base_ver!r}"
+            )
+        else:
+            baseline_ver = raw_base_ver
+            ext_tuple = tuple(int(p) for p in ext_ver.split("."))
+            base_tuple = tuple(int(p) for p in baseline_ver.split("."))
+            if ext_tuple < base_tuple:
+                violations.append(
+                    f"[ext-baseline-ssot] extension version {ext_ver} regressed below released baseline {baseline_ver}"
+                )
+        raw_base_tag = baseline.get("released_tag")
+        if not isinstance(raw_base_tag, str) or not re.fullmatch(r"v\d+\.\d+\.\d+", raw_base_tag):
+            violations.append(
+                f"[ext-baseline-ssot] {baseline_rel.as_posix()}: invalid released_tag {raw_base_tag!r}"
+            )
+        raw_base_sha = baseline.get("released_source_sha")
+        if not isinstance(raw_base_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", raw_base_sha):
+            violations.append(
+                f"[ext-baseline-ssot] {baseline_rel.as_posix()}: invalid released_source_sha {raw_base_sha!r}"
+            )
+        for hash_key in ("released_zip_sha256", "content_sha256", "logic_sha256"):
+            hv = baseline.get(hash_key)
+            if not isinstance(hv, str) or not re.fullmatch(r"[0-9a-f]{64}", hv):
+                violations.append(
+                    f"[ext-baseline-ssot] {baseline_rel.as_posix()}: invalid {hash_key} {hv!r}"
+                )
+
+    summary_out = {
         "product_version": product_ver,
         "extension_version": ext_ver,
         "extension_id": ext_id,
-    }, violations
+    }
+    if baseline_ver:
+        summary_out["extension_baseline_version"] = baseline_ver
+    return summary_out, violations
 
 
 def check_mediabunny_parity(root: Path) -> Tuple[Dict[str, str], List[str]]:

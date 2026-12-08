@@ -351,7 +351,10 @@ jobs:
       - name: Build frontend production bundle and enforce load budget
         if: steps.classify.outputs.run_frontend == 'true'
         working-directory: frontend
-        run: VITE_API_BASE_URL='' npm run build:bundle
+        run: |
+          set -euo pipefail
+          VITE_API_BASE_URL='' npm run build:bundle
+          node scripts/check-extension-release-baseline.mjs --mode ci --zip dist/helper/dokitool-chrome-extension.zip
 
       - name: Start the isolated browser delivery fixtures
         if: steps.classify.outputs.run_frontend == 'true'

@@ -398,6 +398,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
         manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
 
+        opt_ext_ver = manifest_data.get("extension_version")
+        if opt_ext_ver is not None:
+            if not isinstance(opt_ext_ver, str) or not re.fullmatch(r"\d+\.\d+\.\d+", opt_ext_ver.strip()):
+                raise VerificationError(f"invalid extension_version in release-manifest.json: {opt_ext_ver!r}")
+        for opt_hash_key in ("extension_content_sha256", "extension_logic_sha256"):
+            opt_hash_val = manifest_data.get(opt_hash_key)
+            if opt_hash_val is not None:
+                if not isinstance(opt_hash_val, str) or not SHA256_RE.fullmatch(opt_hash_val.strip().lower()):
+                    raise VerificationError(f"invalid {opt_hash_key} in release-manifest.json: {opt_hash_val!r}")
+
         verified_artifacts: Dict[str, Dict[str, Any]] = {}
         if args.artifacts_dir:
             req_list = [x.strip() for x in args.require_artifacts.split(",") if x.strip()]
@@ -417,6 +427,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "checks": checks,
             "verified_artifacts": verified_artifacts,
         }
+        if isinstance(opt_ext_ver, str):
+            report["extension_version"] = opt_ext_ver.strip()
+        for opt_hash_key in ("extension_content_sha256", "extension_logic_sha256"):
+            opt_hash_val = manifest_data.get(opt_hash_key)
+            if isinstance(opt_hash_val, str):
+                report[opt_hash_key] = opt_hash_val.strip().lower()
         if args.json:
             print(json.dumps(report, indent=2, sort_keys=True))
         else:

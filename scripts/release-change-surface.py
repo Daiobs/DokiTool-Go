@@ -85,6 +85,13 @@ EXTENSION_EXACT = frozenset(
     }
 )
 
+EXTENSION_EXCLUDED_EXACT = frozenset(
+    {
+        # Release-baseline metadata is never bundled into the Web SPA or Chrome MV3 extension.
+        "frontend/src/core/extensionReleaseBaseline.json",
+    }
+)
+
 STAGE2_FULL_PREFIXES = (
     "frontend/src/core/",
     "frontend/src/downloads/",
@@ -394,10 +401,14 @@ def classify_release_surface(
         if path.startswith("frontend/"):
             frontend_static = True
             add_reason("frontend-static")
-            if path.startswith(EXTENSION_PREFIXES) or path in EXTENSION_EXACT:
+            if path not in EXTENSION_EXCLUDED_EXACT and (
+                path.startswith(EXTENSION_PREFIXES) or path in EXTENSION_EXACT
+            ):
                 extension_zip = True
                 add_reason("extension-zip")
-            if path.startswith(STAGE2_FULL_PREFIXES) or path in STAGE2_FULL_EXACT:
+            if path not in EXTENSION_EXCLUDED_EXACT and (
+                path.startswith(STAGE2_FULL_PREFIXES) or path in STAGE2_FULL_EXACT
+            ):
                 stage2_full = True
                 add_reason("stage2-full-core")
             continue

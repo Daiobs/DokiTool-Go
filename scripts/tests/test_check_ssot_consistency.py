@@ -42,6 +42,22 @@ def _create_valid_repo(repo: Path) -> None:
         json.dumps({"version": "0.1.0", "extensionId": ext_id}, indent=2) + "\n",
     )
     _write(
+        repo / "frontend/src/core/extensionReleaseBaseline.json",
+        json.dumps(
+            {
+                "schema_version": 1,
+                "released_extension_version": "0.1.0",
+                "released_tag": "v0.1.0",
+                "released_source_sha": "a" * 40,
+                "released_zip_sha256": "b" * 64,
+                "content_sha256": "c" * 64,
+                "logic_sha256": "d" * 64,
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    _write(
         repo / "frontend/package.json",
         json.dumps(
             {
@@ -811,6 +827,16 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
             bad_ext_badge = SSOT.run_all_checks(repo)
             self.assertFalse(bad_ext_badge["passed"])
             self.assertTrue(any("Chrome_MV3 badge" in v for v in bad_ext_badge["violations"]))
+
+            # Baseline version higher than extensionReleaseMeta.json -> fails closed (regression guard)
+            _create_valid_repo(repo)
+            base_path = repo / "frontend/src/core/extensionReleaseBaseline.json"
+            base_obj = json.loads(base_path.read_text(encoding="utf-8"))
+            base_obj["released_extension_version"] = "0.1.5"
+            base_path.write_text(json.dumps(base_obj, indent=2) + "\n", encoding="utf-8")
+            regressed = SSOT.run_all_checks(repo)
+            self.assertFalse(regressed["passed"])
+            self.assertTrue(any("[ext-baseline-ssot]" in v for v in regressed["violations"]))
 
 
 if __name__ == "__main__":
