@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const REPO_ROOT_URL = new URL("../../", import.meta.url);
+const PRODUCT_VERSION_PATH = new URL("../../VERSION", import.meta.url);
 const PLATFORMS_PATH = new URL("../../backend/config/platforms.json", import.meta.url);
 const EXT_META_PATH = new URL("../src/core/extensionReleaseMeta.json", import.meta.url);
 const UNIFIED_SCHEMA_PATH = new URL(
@@ -226,6 +227,7 @@ function formatDeliveryModeLabel(mode) {
 export async function renderLlmsFullText() {
   const [
     tsSsot,
+    productVersionRaw,
     platformsRaw,
     extMetaRaw,
     unifiedSchemaRaw,
@@ -234,6 +236,7 @@ export async function renderLlmsFullText() {
     agentMcpSrc,
   ] = await Promise.all([
     loadTsSsotModules(),
+    readFile(PRODUCT_VERSION_PATH, "utf8"),
     readFile(PLATFORMS_PATH, "utf8"),
     readFile(EXT_META_PATH, "utf8"),
     readFile(UNIFIED_SCHEMA_PATH, "utf8"),
@@ -256,6 +259,10 @@ export async function renderLlmsFullText() {
     classifyErrorCategory,
   } = tsSsot;
 
+  const productVersion = productVersionRaw.trim();
+  if (!/^\d+\.\d+\.\d+$/.test(productVersion)) {
+    throw new Error(`Invalid root VERSION semver: ${JSON.stringify(productVersionRaw)}`);
+  }
   const platforms = JSON.parse(platformsRaw);
   const extMeta = JSON.parse(extMetaRaw);
   const unifiedSchema = JSON.parse(unifiedSchemaRaw);
@@ -283,7 +290,7 @@ export async function renderLlmsFullText() {
   push(
     "# DokiTool — Complete Product Capability Reference & Self-Hosted / MCP Guide",
     "",
-    `> Deterministic SSOT-generated reference for DokiTool \`v${extMeta.version}\` (Chinese Home: ${SITE_ORIGIN}/ | English Home: ${SITE_ORIGIN}/en/ | Compact Index: ${SITE_ORIGIN}/llms.txt).`,
+    `> Deterministic SSOT-generated reference for DokiTool \`v${productVersion}\` (Chinese Home: ${SITE_ORIGIN}/ | English Home: ${SITE_ORIGIN}/en/ | Compact Index: ${SITE_ORIGIN}/llms.txt).`,
     "> Positioning: Product capability factual manual plus self-hosted Go & authorized Agent CLI / Stdio MCP architecture guide.",
     "",
     "## 1. Hosted Service Usage Boundary & Non-Free-API Notice",

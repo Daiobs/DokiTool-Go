@@ -134,6 +134,7 @@ class ClassifyPathsTests(unittest.TestCase):
             ".github/workflows/ci.yml",
             ".github/workflows/gateway-isolation.yml",
             ".gitignore",
+            "VERSION",
             "docs/schema/unified-v1/unified-v1.schema.json",
             "docs/schema/unified-v1/examples/01-douyin-quality-and-cdn.json",
             "tests/golden-fixtures/bilibili/ugc-season-single-p.json",

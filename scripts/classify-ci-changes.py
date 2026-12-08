@@ -38,6 +38,7 @@ COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 FULL_EXACT_PATHS = frozenset(
     {
         ".gitignore",
+        "VERSION",
         "backend/config/platforms.json",
         "frontend/src/monitor/statsTypes.generated.ts",
         "frontend/scripts/test-pipixia-representation.mjs",

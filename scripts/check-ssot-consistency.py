@@ -68,12 +68,28 @@ def _load_upstream_watch(root: Path):
     return module
 
 
+def _read_product_version(root: Path) -> Tuple[Optional[str], Optional[str]]:
+    ver_rel = Path("VERSION")
+    raw = _read_text(root / ver_rel)
+    if raw is None:
+        return None, f"missing or unreadable root {ver_rel.as_posix()} product version SSOT"
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if len(lines) != 1 or not SEMVER_RE.fullmatch(lines[0]):
+        return None, f"{ver_rel.as_posix()}: invalid semver product version {raw.strip()!r}"
+    return lines[0], None
+
+
 def check_extension_and_web_ssot(root: Path) -> Tuple[Dict[str, str], List[str]]:
     violations: List[str] = []
+    product_ver, prod_err = _read_product_version(root)
+    if prod_err or product_ver is None:
+        violations.append(f"[product-ssot] {prod_err}")
+
     meta_rel = Path("frontend/src/core/extensionReleaseMeta.json")
     meta, err = _read_json(root / meta_rel)
     if err or not isinstance(meta, dict):
-        return {}, [f"[ext-ssot] {err or 'extensionReleaseMeta.json must be a JSON object'}"]
+        violations.append(f"[ext-ssot] {err or 'extensionReleaseMeta.json must be a JSON object'}")
+        return {}, violations
 
     ext_ver = meta.get("version")
     ext_id = meta.get("extensionId")
@@ -84,6 +100,7 @@ def check_extension_and_web_ssot(root: Path) -> Tuple[Dict[str, str], List[str]]
     if violations:
         return {}, violations
 
+    assert product_ver is not None
     pkg_rel = Path("frontend/package.json")
     pkg, pkg_err = _read_json(root / pkg_rel)
     if pkg_err or not isinstance(pkg, dict):
@@ -91,9 +108,9 @@ def check_extension_and_web_ssot(root: Path) -> Tuple[Dict[str, str], List[str]]
     else:
         if pkg.get("name") != "dokitool-web":
             violations.append(f"[ext-ssot] {pkg_rel.as_posix()}: name must be 'dokitool-web', got {pkg.get('name')!r}")
-        if pkg.get("version") != ext_ver:
+        if pkg.get("version") != product_ver:
             violations.append(
-                f"[ext-ssot] {pkg_rel.as_posix()}: version {pkg.get('version')!r} != extensionReleaseMeta {ext_ver!r}"
+                f"[ext-ssot] {pkg_rel.as_posix()}: version {pkg.get('version')!r} != VERSION product_version {product_ver!r}"
             )
         deps = pkg.get("dependencies") if isinstance(pkg.get("dependencies"), dict) else {}
         dev_deps = pkg.get("devDependencies") if isinstance(pkg.get("devDependencies"), dict) else {}
@@ -108,15 +125,15 @@ def check_extension_and_web_ssot(root: Path) -> Tuple[Dict[str, str], List[str]]
     if lock_err or not isinstance(lock, dict):
         violations.append(f"[ext-ssot] {lock_err or 'frontend/package-lock.json must be a JSON object'}")
     else:
-        if lock.get("name") != "dokitool-web" or lock.get("version") != ext_ver:
+        if lock.get("name") != "dokitool-web" or lock.get("version") != product_ver:
             violations.append(
                 f"[ext-ssot] {lock_rel.as_posix()}: top-level name/version ({lock.get('name')!r}, {lock.get('version')!r}) "
-                f"!= ('dokitool-web', {ext_ver!r})"
+                f"!= ('dokitool-web', {product_ver!r})"
             )
         root_pkg = (lock.get("packages") or {}).get("") if isinstance(lock.get("packages"), dict) else None
-        if not isinstance(root_pkg, dict) or root_pkg.get("name") != "dokitool-web" or root_pkg.get("version") != ext_ver:
+        if not isinstance(root_pkg, dict) or root_pkg.get("name") != "dokitool-web" or root_pkg.get("version") != product_ver:
             violations.append(
-                f"[ext-ssot] {lock_rel.as_posix()}: packages[''] name/version mismatch against ('dokitool-web', {ext_ver!r})"
+                f"[ext-ssot] {lock_rel.as_posix()}: packages[''] name/version mismatch against ('dokitool-web', {product_ver!r})"
             )
 
     readme_rel = Path("README.md")
@@ -125,7 +142,7 @@ def check_extension_and_web_ssot(root: Path) -> Tuple[Dict[str, str], List[str]]
         badge_match = re.search(r"Chrome_MV3-v(\d+\.\d+\.\d+)-", readme_text)
         if badge_match and badge_match.group(1) != ext_ver:
             violations.append(
-                f"[ext-ssot] {readme_rel.as_posix()}: Chrome_MV3 badge v{badge_match.group(1)} != unified product version v{ext_ver}"
+                f"[ext-ssot] {readme_rel.as_posix()}: Chrome_MV3 badge v{badge_match.group(1)} != extension version v{ext_ver}"
             )
 
     ext_doc_rel = Path("docs/EXTENSION.md")
@@ -138,10 +155,14 @@ def check_extension_and_web_ssot(root: Path) -> Tuple[Dict[str, str], List[str]]
             m = re.search(pat, ext_doc_text, re.MULTILINE)
             if m and m.group(1) != ext_ver:
                 violations.append(
-                    f"[ext-ssot] {ext_doc_rel.as_posix()} ({label}): v{m.group(1)} != unified product version v{ext_ver}"
+                    f"[ext-ssot] {ext_doc_rel.as_posix()} ({label}): v{m.group(1)} != extension version v{ext_ver}"
                 )
 
-    return {"extension_version": ext_ver, "extension_id": ext_id}, violations
+    return {
+        "product_version": product_ver,
+        "extension_version": ext_ver,
+        "extension_id": ext_id,
+    }, violations
 
 
 def check_mediabunny_parity(root: Path) -> Tuple[Dict[str, str], List[str]]:
@@ -240,13 +261,11 @@ def check_agent_version_ssot(root: Path) -> Tuple[Dict[str, str], List[str]]:
     elif re.search(r'"version"\s*:\s*"\d+\.\d+\.\d+"', mcp_text):
         violations.append(f"[agent-ssot] {mcp_rel.as_posix()} must not hardcode a literal serverInfo version string")
 
-    meta, meta_err = _read_json(root / "frontend/src/core/extensionReleaseMeta.json")
-    if not meta_err and isinstance(meta, dict):
-        ext_ver = meta.get("version")
-        if isinstance(ext_ver, str) and SEMVER_RE.fullmatch(ext_ver) and agent_ver != ext_ver:
-            violations.append(
-                f"[agent-ssot] {sec_rel.as_posix()} AGENT_VERSION {agent_ver!r} != unified product version {ext_ver!r}"
-            )
+    product_ver, prod_err = _read_product_version(root)
+    if not prod_err and product_ver is not None and agent_ver != product_ver:
+        violations.append(
+            f"[agent-ssot] {sec_rel.as_posix()} AGENT_VERSION {agent_ver!r} != VERSION product_version {product_ver!r}"
+        )
 
     pyproj_rel = Path("tools/dokitool-agent/pyproject.toml")
     pyproj_text = _read_text(root / pyproj_rel)
