@@ -1098,7 +1098,9 @@ export function createPublicDownloadActions(deps: {
         }
         const emptyExtMsg =
           decision.reason === "size_limit_exceeded"
-            ? formatWebZipBlockedMessage(decision.reason, getLocale(), "toast")
+            ? getLocale() === "en"
+              ? "Album exceeds the 500 MB Web ZIP limit and contains only Live Photos or non-whitelisted sources unavailable for extension batch handoff. Open Full Details to save in smaller batches or individually."
+              : "所选图集超过 500 MB 网页 ZIP 上限，且条目均为实况照片或非扩展白名单源，无法通过扩展批量直下；请打开完整详情分批勾选或逐项保存"
             : getLocale() === "en"
               ? "Web ZIP is unavailable and no items in this album are eligible for extension direct handoff (non-whitelisted or Live Photos). Open Full Details or copy direct links instead."
               : "受浏览器 CORS 或防盗链限制无法打包 ZIP，且当前图集没有符合扩展白名单直下的条目（非白名单或实况照片），请打开完整详情或复制直链保存";

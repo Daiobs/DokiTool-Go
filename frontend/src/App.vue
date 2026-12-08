@@ -941,6 +941,9 @@ const navigateToRoute = async (
   const nextRouteKey = `${safeRouteKind}:${safePlatformId || ""}`;
   locale.value = safeLocale;
   activeRouteKind.value = safeRouteKind;
+  if (safeRouteKind !== "batch") {
+    initialBatchInput.value = "";
+  }
   activePlatformId.value = safePlatformId;
   platformLanding.value = loadedLanding;
   platformLandingLoadFailed.value = landingFailed;
@@ -1361,6 +1364,7 @@ onUnmounted(() => {
           @show-toast="(msg, type, duration) => showToast(msg, type, duration)"
           @download-batch-media="handleDownloadBatchMedia"
           @open-in-home="handleOpenBatchItemInHome"
+          @consume-initial-input="initialBatchInput = ''"
         />
         <section
           v-else

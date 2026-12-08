@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createSSRApp, h, ref } from "vue";
 import { renderToString } from "vue/server-renderer";
 import {
@@ -847,6 +850,28 @@ test("useBatchParser Phase 1 extension cooperation succeeds for YouTube and TikT
   assert.equal(batch.items.value[0].status, "success");
   assert.equal(batch.items.value[0].analysis.qualityLabel, "4K60");
   assert.equal(batch.items.value[0].analysis.deliveryMode, "extension_ready");
+  // P1-187-1: YouTube 4K60 split video-only track MUST NOT leak into direct URL export;
+  // export must fall back to the self-contained 360p (has_audio: true) stream.
+  assert.equal(
+    batch.items.value[0].analysis.primaryDirectUrl,
+    "https://rr1---sn.googlevideo.com/videoplayback?itag=18",
+  );
+  assert.deepEqual(
+    batch.items.value[0].analysis.exportResources.map((r) => ({
+      url: r.url,
+      qualityLabel: r.qualityLabel,
+    })),
+    [
+      {
+        url: "https://rr1---sn.googlevideo.com/videoplayback?itag=18",
+        qualityLabel: "360p",
+      },
+    ],
+  );
+  const exportedTxt = batch.buildExportText("txt");
+  assert.doesNotMatch(exportedTxt, /itag=313/, "muted 4K60 video-only stream must never appear in export");
+  assert.match(exportedTxt, /itag=18/);
+  assert.match(exportedTxt, /\[360p\]/, "exported quality label must match actual exported direct stream, not 4K60");
   assert.equal(batch.items.value[1].status, "success");
 });
 
@@ -1950,6 +1975,12 @@ test("analyzeBatchMedia handles Instagram HD split MP4+AAC, genuinely silent GIF
   assert.equal(igWithExt.deliveryMode, "extension_ready");
   assert.equal(igWithExt.requiresExtension, false);
   assert.equal(igWithExt.canExtensionDownload, true);
+  assert.deepEqual(
+    igWithExt.exportResources,
+    [],
+    "Instagram HD split silent video track must never leak into exportResources when connected",
+  );
+  assert.equal(igWithExt.primaryDirectUrl, "");
 
   const igWithoutExt = analyzeBatchMedia(igSplitMedia, {
     extensionConnected: false,
@@ -1961,6 +1992,12 @@ test("analyzeBatchMedia handles Instagram HD split MP4+AAC, genuinely silent GIF
   );
   assert.equal(igWithoutExt.deliveryMode, "extension_required");
   assert.equal(igWithoutExt.requiresExtension, true);
+  assert.deepEqual(
+    igWithoutExt.exportResources,
+    [],
+    "Instagram HD split silent video track must never leak into exportResources when disconnected",
+  );
+  assert.equal(igWithoutExt.primaryDirectUrl, "");
 
   // 2. Genuinely silent MP4 GIF/clip (has_audio: false, NO audio track) is direct-web downloadable
   const silentGifMedia = {
@@ -2008,6 +2045,12 @@ test("analyzeBatchMedia handles Instagram HD split MP4+AAC, genuinely silent GIF
   assert.equal(silentNoExt.deliveryMode, "direct_web");
   assert.equal(silentNoExt.canDirectWebDownload, true);
   assert.equal(silentNoExt.requiresExtension, false);
+  assert.equal(
+    silentNoExt.primaryDirectUrl,
+    "https://video.twimg.com/tweet_video/abc.mp4",
+    "genuinely silent MP4 GIF without paired audio must keep direct URL export",
+  );
+  assert.equal(silentNoExt.exportResources.length, 1);
 
   // 3. Unavailable sources[0] falls back to available sources[1]
   const multiSourceMedia = {
@@ -2415,4 +2458,446 @@ test("downloadExternalMedia deduplicates concurrent double-clicks on same media,
       globalThis.chrome = prevChrome;
     }
   }
+});
+
+test("P1-187-1: collectExportResources never leaks split video-only tracks across YouTube, Instagram, and attachment-paired streams", () => {
+  // 1. YouTube with 4K60 split + 720p complete + 360p default complete:
+  //    extension selects 4K60 for lossless mux, but exportResources falls back to highest self-contained complete stream (720p).
+  const ytMulti = {
+    platform: "youtube",
+    content_id: "yt-p1-1",
+    title: "YouTube 4K60 Plus 720p",
+    default_item_id: "v1",
+    extra: { youtube_helper: { status: "ready", provider: "extension" } },
+    items: [
+      {
+        id: "v1",
+        type: "video",
+        state: "ready",
+        default: {
+          variant_id: "v-360",
+          source_id: "s-360",
+          url: "https://rr1---sn.googlevideo.com/videoplayback?itag=18",
+        },
+        variants: [
+          {
+            id: "v-360",
+            label: "360p",
+            metadata: { width: 640, height: 360, has_audio: true, extension: "mp4" },
+            delivery: {
+              kind: "file",
+              sources: [{ id: "s-360", url: "https://rr1---sn.googlevideo.com/videoplayback?itag=18" }],
+            },
+          },
+          {
+            id: "v-720",
+            label: "720p",
+            metadata: { width: 1280, height: 720, has_audio: true, extension: "mp4" },
+            delivery: {
+              kind: "file",
+              sources: [{ id: "s-720", url: "https://rr1---sn.googlevideo.com/videoplayback?itag=22" }],
+            },
+          },
+          {
+            id: "v-2160",
+            label: "4K60",
+            metadata: { width: 3840, height: 2160, fps: 60, has_audio: false, video_codec: "avc1", extension: "mp4" },
+            delivery: {
+              kind: "file",
+              sources: [{ id: "s-2160", url: "https://rr1---sn.googlevideo.com/videoplayback?itag=313" }],
+            },
+          },
+          {
+            id: "a-140",
+            label: "Audio",
+            metadata: { has_audio: true, audio_codec: "mp4a", mime_type: "audio/mp4", extension: "m4a" },
+            delivery: {
+              kind: "file",
+              sources: [{ id: "s-a140", url: "https://rr1---sn.googlevideo.com/videoplayback?itag=140" }],
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const ytMultiAnalysis = analyzeBatchMedia(ytMulti, {
+    extensionConnected: true,
+    extensionVersion: "0.1.12",
+    extensionCapabilities: ["direct_download", "dash_mux", "hls_download", "youtube_mux"],
+  });
+  assert.equal(ytMultiAnalysis.primarySelection?.variant_id, "v-2160");
+  assert.equal(ytMultiAnalysis.qualityLabel, "4K60");
+  assert.equal(
+    ytMultiAnalysis.primaryDirectUrl,
+    "https://rr1---sn.googlevideo.com/videoplayback?itag=22",
+    "export must pick highest self-contained complete stream (720p) rather than muted 4K60",
+  );
+  assert.equal(ytMultiAnalysis.exportResources[0]?.qualityLabel, "720p");
+
+  // 2. YouTube with ONLY split video + standalone audio (no progressive fallback)
+  const ytSplitOnly = {
+    ...ytMulti,
+    content_id: "yt-p1-2",
+    items: [
+      {
+        ...ytMulti.items[0],
+        default: null,
+        variants: ytMulti.items[0].variants.filter((v) => v.id === "v-2160" || v.id === "a-140"),
+      },
+    ],
+  };
+  const ytSplitOnlyAnalysis = analyzeBatchMedia(ytSplitOnly, {
+    extensionConnected: true,
+    extensionVersion: "0.1.12",
+    extensionCapabilities: ["direct_download", "dash_mux", "hls_download", "youtube_mux"],
+  });
+  assert.deepEqual(ytSplitOnlyAnalysis.exportResources, []);
+  assert.equal(ytSplitOnlyAnalysis.primaryDirectUrl, "");
+
+  // 3. Instagram HD split video where `default` ALSO points to the muted 1080p stream + audio in attachments
+  const igAttachmentSplit = {
+    platform: "instagram",
+    content_id: "ig-p1-att",
+    title: "IG Attachment Split",
+    default_item_id: "v1",
+    attachments: [
+      {
+        id: "mux-audio-v1",
+        role: "audio",
+        title: "Audio Track",
+        resource: {
+          id: "res-a1",
+          role: "audio",
+          metadata: { extension: "m4a", mime_type: "audio/mp4", audio_codec: "mp4a.40.2", has_audio: true },
+          delivery: {
+            kind: "file",
+            sources: [{ id: "sa", url: "https://scontent.cdninstagram.com/v/audio.m4a", access: "direct" }],
+          },
+        },
+      },
+    ],
+    items: [
+      {
+        id: "v1",
+        type: "video",
+        state: "ready",
+        default: {
+          variant_id: "v-1080",
+          source_id: "sv",
+          url: "https://scontent.cdninstagram.com/v/silent-1080p.mp4",
+        },
+        variants: [
+          {
+            id: "v-1080",
+            label: "1080p",
+            metadata: { width: 1080, height: 1920, extension: "mp4", mime_type: "video/mp4", video_codec: "avc1", has_audio: false },
+            delivery: {
+              kind: "file",
+              sources: [{ id: "sv", url: "https://scontent.cdninstagram.com/v/silent-1080p.mp4", access: "direct" }],
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const igAttDisconnected = analyzeBatchMedia(igAttachmentSplit, { extensionConnected: false });
+  assert.deepEqual(igAttDisconnected.exportResources, []);
+  assert.equal(igAttDisconnected.primaryDirectUrl, "");
+  assert.equal(igAttDisconnected.deliveryMode, "extension_required");
+});
+
+test("P2-187-1: pausing batch then retrying single/failed items preserves paused state while skipped items remain", async () => {
+  const locale = ref("zh-CN");
+  let resolveItem4 = null;
+  let item3Attempts = 0;
+
+  const batch = useBatchParser({
+    locale,
+    pacer: createRateLimitPacer({
+      now: () => 0,
+      sleep: async () => {},
+      pools: {
+        parse: { capacity: 10, refillIntervalMs: 100, minGapMs: 0 },
+        slow_parse: { capacity: 10, refillIntervalMs: 100, minGapMs: 0 },
+        generic_slow: { capacity: 10, refillIntervalMs: 100, minGapMs: 0 },
+        youtube_ejs: { capacity: 10, refillIntervalMs: 100, minGapMs: 0 },
+        tiktok_finalize: { capacity: 10, refillIntervalMs: 100, minGapMs: 0 },
+      },
+    }),
+    fetchParse: async (url, signal) => {
+      if (url.includes("/3")) {
+        item3Attempts++;
+        if (item3Attempts === 1) {
+          const err = new Error("temporary fail");
+          err.code = "UPSTREAM_ERROR";
+          throw err;
+        }
+      }
+      if (url.includes("/4") && !resolveItem4) {
+        await new Promise((resolve, reject) => {
+          resolveItem4 = resolve;
+          signal.addEventListener("abort", () => {
+            const abortErr = new Error("Aborted");
+            abortErr.name = "AbortError";
+            reject(abortErr);
+          });
+        });
+      }
+      const id = url.slice(-1);
+      return {
+        payload: makeVideoEnvelope(`v-${id}`, "douyin", `https://cdn.example.com/${id}.mp4`),
+        cacheHit: true,
+      };
+    },
+  });
+
+  batch.startBatch([
+    "https://v.douyin.com/1",
+    "https://v.douyin.com/2",
+    "https://v.douyin.com/3",
+    "https://v.douyin.com/4",
+    "https://v.douyin.com/5",
+  ].join("\n"));
+
+  // Wait until item #4 is in-flight
+  for (let i = 0; i < 60 && !resolveItem4; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.ok(resolveItem4, "item 4 should be in-flight");
+  batch.stopBatch();
+
+  assert.equal(batch.wasStopped.value, true);
+  assert.equal(batch.hasSkipped.value, true);
+  assert.deepEqual(
+    batch.items.value.map((it) => it.status),
+    ["success", "success", "failed", "skipped", "skipped"],
+  );
+
+  // Retry failed item #3 while items #4 and #5 are still skipped
+  batch.retryItem(batch.items.value[2].id);
+  for (let i = 0; i < 60 && batch.isRunning.value; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.deepEqual(
+    batch.items.value.map((it) => it.status),
+    ["success", "success", "success", "skipped", "skipped"],
+  );
+  assert.equal(batch.hasSkipped.value, true);
+  assert.equal(
+    batch.wasStopped.value,
+    true,
+    "single-item retry finishing with remaining skipped items must preserve paused state",
+  );
+
+  // Also test retryItem on one skipped item (still leaving 1 skipped) vs final skipped item
+  batch.retryItem(batch.items.value[3].id);
+  for (let i = 0; i < 60 && batch.isRunning.value; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(batch.hasSkipped.value, true);
+  assert.equal(batch.wasStopped.value, true);
+
+  batch.retryItem(batch.items.value[4].id);
+  for (let i = 0; i < 60 && batch.isRunning.value; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(batch.hasSkipped.value, false);
+  assert.equal(
+    batch.wasStopped.value,
+    false,
+    "once the final skipped item finishes, wasStopped must clear so banner shows completed",
+  );
+
+  // Also verify retryFailedItems preserves paused state while skipped items remain
+  batch.items.value[1].status = "failed";
+  batch.items.value[4].status = "skipped";
+  batch.wasStopped.value = true;
+  batch.retryFailedItems();
+  for (let i = 0; i < 60 && batch.isRunning.value; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(batch.items.value[1].status, "success");
+  assert.equal(batch.hasSkipped.value, true);
+  assert.equal(batch.wasStopped.value, true, "retryFailedItems must preserve paused state when skipped items remain");
+
+  batch.resumeBatch();
+  for (let i = 0; i < 60 && batch.isRunning.value; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(batch.hasSkipped.value, false);
+  assert.equal(batch.wasStopped.value, false);
+});
+
+test("P2-187-2: size_limit_exceeded non-whitelisted album gives accurate guidance when extension is connected and enforces 500 MiB cap when disconnected", async () => {
+  const { useMediaDownload } = await import("../src/composables/useMediaDownload.ts");
+  const { useVideoSelection } = await import("../src/composables/useVideoSelection.ts");
+  const { invalidateExtensionPingCache } = await import("../src/services/extensionBridge.ts");
+
+  const makeStore = () => {
+    const state = {
+      resultData: null,
+      resultVersion: 1,
+      downloads: [],
+      nextId: 1,
+      addDownload(entry) {
+        const id = state.nextId++;
+        const task = { id, ...entry };
+        state.downloads.push(task);
+        return id;
+      },
+      updateDownload(id, patch) {
+        const idx = state.downloads.findIndex((t) => t.id === id);
+        if (idx >= 0) Object.assign(state.downloads[idx], patch);
+      },
+      removeDownload(id) {
+        const idx = state.downloads.findIndex((t) => t.id === id);
+        if (idx >= 0) state.downloads.splice(idx, 1);
+      },
+    };
+    return state;
+  };
+
+  const oversizedNonWhitelistedAlbum = {
+    platform: "generic",
+    content_id: "big-album-1",
+    title: "Oversized Generic Album",
+    default_item_id: "i1",
+    items: [1, 2].map((idx) => ({
+      id: `i${idx}`,
+      type: "image",
+      state: "ready",
+      default: {
+        variant_id: `v${idx}`,
+        source_id: `s${idx}`,
+        url: `https://images.example-unlisted.test/photo-${idx}.jpg`,
+      },
+      variants: [
+        {
+          id: `v${idx}`,
+          metadata: { extension: "jpg" },
+          delivery: {
+            kind: "file",
+            sources: [
+              {
+                id: `s${idx}`,
+                url: `https://images.example-unlisted.test/photo-${idx}.jpg`,
+                access: "direct",
+                size_bytes: 300 * 1024 * 1024, // 600 MiB total > 500 MiB cap
+              },
+            ],
+          },
+        },
+      ],
+    })),
+  };
+
+  // 1. Extension connected: no items eligible for extension handoff -> returns false with honest connected-extension toast (not telling user to install/use extension)
+  const prevChrome = globalThis.chrome;
+  try {
+    invalidateExtensionPingCache();
+    globalThis.chrome = {
+      runtime: {
+        lastError: null,
+        sendMessage(_id, msg, cb) {
+          if (msg.type === "WEB_EXT_PING") {
+            cb({
+              ok: true,
+              data: { version: "0.1.12", capabilities: ["direct_download", "dash_mux", "hls_download", "youtube_mux"] },
+            });
+            return;
+          }
+          cb({ ok: true, data: {} });
+        },
+      },
+    };
+    const store = makeStore();
+    const toasts = [];
+    const dl = useMediaDownload({
+      videoStore: store,
+      showToast: (msg, type) => toasts.push({ msg, type }),
+      selection: useVideoSelection({ videoStore: store }),
+      locale: ref("zh-CN"),
+      resolveItem: async () => {
+        throw new Error("unexpected resolve");
+      },
+    });
+    const ok = await dl.downloadExternalMedia(oversizedNonWhitelistedAlbum, {
+      preferExtensionDirect: true,
+    });
+    assert.equal(ok, false);
+    assert.equal(toasts.length, 1);
+    assert.equal(toasts[0].type, "warning");
+    assert.match(toasts[0].msg, /500\s*MB/);
+    assert.match(toasts[0].msg, /完整详情/);
+    assert.doesNotMatch(
+      toasts[0].msg,
+      /或使用官方 Chrome 扩展/,
+      "must not advise an already-connected extension user to use the Chrome extension",
+    );
+
+    // 2. Extension disconnected: runZipOrGuard delegates to archiveItems which aborts immediately at 500 MiB with 0 fetches
+    invalidateExtensionPingCache();
+    delete globalThis.chrome;
+    let fetchCount = 0;
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      fetchCount++;
+      throw new Error("should not fetch");
+    };
+    try {
+      const store2 = makeStore();
+      const dl2 = useMediaDownload({
+        videoStore: store2,
+        showToast: () => {},
+        selection: useVideoSelection({ videoStore: store2 }),
+        locale: ref("zh-CN"),
+        resolveItem: async () => {
+          throw new Error("unexpected resolve");
+        },
+      });
+      await dl2.downloadExternalMedia(oversizedNonWhitelistedAlbum);
+      assert.equal(fetchCount, 0, "disconnected oversized ZIP must abort before any network fetch");
+      assert.equal(store2.downloads[0]?.status, "failed");
+      assert.match(store2.downloads[0]?.error || "", /500\s*MB/);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  } finally {
+    invalidateExtensionPingCache();
+    globalThis.chrome = prevChrome;
+  }
+});
+
+test("P2-187-3: App.vue clears initialBatchInput on consume and route exit; extensionDirectDelegation uses snapshot.version for SW fallback", () => {
+  const frontendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const appSource = readFileSync(path.join(frontendRoot, "src/App.vue"), "utf8");
+  const batchVueSource = readFileSync(
+    path.join(frontendRoot, "src/components/BatchParsePage.vue"),
+    "utf8",
+  );
+  const extDelegationSource = readFileSync(
+    path.join(frontendRoot, "src/composables/download/extensionDirectDelegation.ts"),
+    "utf8",
+  );
+
+  assert.match(
+    batchVueSource,
+    /emit\(["']consume-initial-input["']\)/,
+    "BatchParsePage.vue must emit consume-initial-input after consuming initialBatchInput on mount",
+  );
+  assert.match(
+    appSource,
+    /@consume-initial-input="initialBatchInput = ''"/,
+    "App.vue must clear initialBatchInput once BatchParsePage consumes it",
+  );
+  assert.match(
+    appSource,
+    /if\s*\(\s*safeRouteKind\s*!==\s*["']batch["']\s*\)\s*\{\s*initialBatchInput\.value\s*=\s*["']["']/,
+    "App.vue must also clear initialBatchInput when leaving the /batch/ route",
+  );
+  assert.match(
+    extDelegationSource,
+    /context\?\.snapshot\?\.version\s*\?\?\s*videoStore\.resultVersion/,
+    "tryDelegateSwFallbackExtensionDirect must prefer context.snapshot.version over videoStore.resultVersion",
+  );
 });

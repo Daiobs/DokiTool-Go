@@ -452,6 +452,61 @@ function extractCoverUrl(media: UnifiedMedia, primaryItem: MediaItem | null): st
   return "";
 }
 
+function isSplitVideoOnlyVariant(
+  variant: ReadyVariant,
+  item: MediaItem,
+  readyVariants: ReadonlyArray<ReadyVariant>,
+  attachments: ReadonlyArray<Attachment>,
+  apiContext: TargetContext,
+  ytHelper?: YouTubeHelperState,
+): boolean {
+  if (
+    item.type !== "video" ||
+    variant.delivery.kind !== "file" ||
+    variant.metadata?.has_audio !== false
+  ) {
+    return false;
+  }
+  if (ytHelper) {
+    return true;
+  }
+  if (
+    resolveWhitelistedExtensionSplitMuxSpec(
+      variant,
+      readyVariants,
+      [...attachments],
+      apiContext,
+      undefined,
+      item.id,
+    )
+  ) {
+    return true;
+  }
+  if (
+    readyVariants.some(
+      (candidate) => candidate.id !== variant.id && isAudioOnlyVariant(candidate),
+    )
+  ) {
+    return true;
+  }
+  const normalizedItemId = typeof item.id === "string" ? item.id.trim() : "";
+  return attachments.some((att) => {
+    if (att.resource?.role !== "audio") return false;
+    const attId = typeof att.id === "string" ? att.id.trim() : "";
+    for (const prefix of ["mux-audio-", "bilibili-audio-"]) {
+      if (!attId.startsWith(prefix)) continue;
+      const scopedSuffix = attId.slice(prefix.length);
+      if (!scopedSuffix) return false;
+      return (
+        !normalizedItemId ||
+        scopedSuffix === normalizedItemId ||
+        normalizedItemId.endsWith(`-${scopedSuffix}`)
+      );
+    }
+    return false;
+  });
+}
+
 function collectExportResources(
   media: UnifiedMedia,
   title: string,
@@ -462,12 +517,14 @@ function collectExportResources(
   const resources: BatchExportResource[] = [];
   const seen = new Set<string>();
   const total = media.items.length;
+  const attachments = media.attachments ?? [];
 
   media.items.forEach((item, idx) => {
     if (!readyItem(item)) return;
+    const readyVariants = item.variants.filter(readyVariant);
     const picked = selectBestBatchVariant(
       item,
-      media.attachments ?? [],
+      attachments,
       options,
       ytHelper,
     );
@@ -493,12 +550,24 @@ function collectExportResources(
       return;
     }
 
-    const target = getDownloadTarget(item, picked.selection, {
-      ...apiContext,
-      allowAdaptiveHls: true,
-    });
-    if (target.kind === "file") {
-      if (!isPlaceholderHelperUrl(target.url) && !seen.has(target.url)) {
+    const tryPushDirectFileTarget = (
+      target: ReturnType<typeof getDownloadTarget>,
+    ): boolean => {
+      if (
+        target.kind !== "file" ||
+        isPlaceholderHelperUrl(target.url) ||
+        isSplitVideoOnlyVariant(
+          target.variant,
+          item,
+          readyVariants,
+          attachments,
+          apiContext,
+          ytHelper,
+        )
+      ) {
+        return false;
+      }
+      if (!seen.has(target.url)) {
         seen.add(target.url);
         const ext =
           target.variant.metadata?.extension ||
@@ -507,32 +576,79 @@ function collectExportResources(
           url: target.url,
           filenameHint: sanitizeExportFilename(`${title}${suffix}`, ext),
           itemType: item.type,
-          qualityLabel,
+          qualityLabel: formatResolutionBadge(target.variant),
           browserDirect: target.source.browser_fetch !== "blocked",
         });
       }
+      return true;
+    };
+
+    const target = getDownloadTarget(item, picked.selection, {
+      ...apiContext,
+      allowAdaptiveHls: true,
+    });
+    if (tryPushDirectFileTarget(target)) {
       return;
     }
 
-    // Fallback: if default variant is a playable file (e.g. 360p or non-mux direct file)
-    const fallback = getDefaultDownloadTarget(item, apiContext);
-    if (
-      fallback.kind === "file" &&
-      !isPlaceholderHelperUrl(fallback.url) &&
-      !seen.has(fallback.url)
-    ) {
-      seen.add(fallback.url);
-      const ext =
-        fallback.variant.metadata?.extension ||
-        (item.type === "image" ? "jpg" : item.type === "audio" ? "m4a" : "mp4");
-      resources.push({
-        url: fallback.url,
-        filenameHint: sanitizeExportFilename(`${title}${suffix}`, ext),
-        itemType: item.type,
-        qualityLabel: formatResolutionBadge(fallback.variant),
-        browserDirect: fallback.source.browser_fetch !== "blocked",
-      });
+    // Fallback: when the selected variant requires muxing or is a split video-only
+    // stream (e.g. YouTube 4K60, Bilibili DASH, Instagram HD), pick the best
+    // self-contained direct `file` variant instead of leaking a muted video track.
+    const hasNonAudioVariant = readyVariants.some((v) => !isAudioOnlyVariant(v));
+    const directCandidates = readyVariants.filter((variant) => {
+      if (variant.delivery.kind !== "file") return false;
+      if (hasNonAudioVariant && isAudioOnlyVariant(variant)) return false;
+      if (
+        isSplitVideoOnlyVariant(
+          variant,
+          item,
+          readyVariants,
+          attachments,
+          apiContext,
+          ytHelper,
+        )
+      ) {
+        return false;
+      }
+      const availSources = availableSources(variant.delivery.sources);
+      const src = availSources[0] ?? variant.delivery.sources[0];
+      const url = src ? sourceUrl(src, apiContext) : "";
+      return Boolean(url && !isPlaceholderHelperUrl(url));
+    });
+    const rankedDirect = sortVariantsCanonical(
+      directCandidates,
+      (variant, originalIndex) =>
+        buildCanonicalVariantDescriptor({
+          variant,
+          downloadable: true,
+          isAudioOnly: isAudioOnlyVariant(variant),
+          effectiveHasAudio:
+            isAudioOnlyVariant(variant) || variant.metadata?.has_audio !== false,
+          originalIndex,
+        }),
+    );
+    for (const candidate of rankedDirect) {
+      if (candidate.delivery.kind !== "file") continue;
+      const availSources = availableSources(candidate.delivery.sources);
+      const preferredSourceId =
+        candidate.id === item.default?.variant_id && item.default.source_id
+          ? item.default.source_id
+          : availSources[0]?.id;
+      const candidateTarget = getDownloadTarget(
+        item,
+        {
+          variant_id: candidate.id,
+          ...(preferredSourceId ? { source_id: preferredSourceId } : {}),
+        },
+        apiContext,
+      );
+      if (tryPushDirectFileTarget(candidateTarget)) {
+        return;
+      }
     }
+
+    const fallback = getDefaultDownloadTarget(item, apiContext);
+    tryPushDirectFileTarget(fallback);
   });
 
   return resources;

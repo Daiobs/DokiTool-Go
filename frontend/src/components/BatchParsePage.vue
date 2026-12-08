@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, getCurrentScope, onScopeDispose, ref, watch } from "vue";
+import { computed, getCurrentInstance, getCurrentScope, onMounted, onScopeDispose, ref, watch } from "vue";
 import AppIcon from "./AppIcon.vue";
 import { BATCH_MAX_URLS } from "../core/batchUrlExtractor";
 import type {
@@ -60,6 +60,7 @@ const emit = defineEmits<{
     e: "open-in-home",
     payload: { url: string; media?: UnifiedMedia | null },
   ): void;
+  (e: "consume-initial-input"): void;
 }>();
 
 const isEn = computed(() => props.locale === "en");
@@ -99,7 +100,14 @@ const {
   extensionState: extStateRef,
 });
 
-if (props.initialBatchInput) {
+if (getCurrentInstance()) {
+  onMounted(() => {
+    if (props.initialBatchInput) {
+      rawInput.value = props.initialBatchInput;
+      emit("consume-initial-input");
+    }
+  });
+} else if (props.initialBatchInput) {
   rawInput.value = props.initialBatchInput;
 }
 

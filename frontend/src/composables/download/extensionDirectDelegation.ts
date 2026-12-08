@@ -179,7 +179,7 @@ export function createExtensionDirectDelegation(
     const selectionKey =
       fileTaskSelections.get(downloadId) ||
       JSON.stringify([
-        videoStore.resultVersion,
+        context?.snapshot?.version ?? videoStore.resultVersion,
         comparableUrl(whitelistedRoutes[0]),
         "ext-sw-fallback",
       ]);

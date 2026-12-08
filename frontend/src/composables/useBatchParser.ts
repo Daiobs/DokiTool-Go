@@ -367,7 +367,9 @@ export function useBatchParser(options: UseBatchParserOptions) {
         ).label,
         title: it.analysis!.title,
         author: it.analysis!.author,
-        qualityLabel: it.analysis!.qualityLabel,
+        qualityLabel:
+          it.analysis!.exportResources[0]?.qualityLabel ||
+          it.analysis!.qualityLabel,
         resources: it.analysis!.exportResources,
       })),
   );
@@ -812,7 +814,6 @@ export function useBatchParser(options: UseBatchParserOptions) {
 
   async function drainQueue(currentRun: number): Promise<void> {
     isRunning.value = true;
-    wasStopped.value = false;
     void loadParseErrorHelpers().catch(() => {});
 
     try {
@@ -826,6 +827,9 @@ export function useBatchParser(options: UseBatchParserOptions) {
         isRunning.value = false;
         activeItemId.value = null;
         activeController = null;
+        if (!hasSkipped.value) {
+          wasStopped.value = false;
+        }
       }
     }
   }
@@ -908,6 +912,7 @@ export function useBatchParser(options: UseBatchParserOptions) {
       }
     }
     if (requeued === 0) return;
+    wasStopped.value = false;
     const currentRun = ++runSeq;
     void drainQueue(currentRun);
   }
