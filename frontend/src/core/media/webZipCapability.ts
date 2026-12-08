@@ -18,7 +18,8 @@ import {
 import { isCorsBlockedDirectUrl, isTbvideoVideoItem } from "./cdnTransportHints";
 
 /**
- * Single Source of Truth for Web-browser in-memory ZIP capability pre-checking.
+ * Single Source of Truth for Web-browser ZIP capability pre-checking
+ * (streaming OPFS disk sink with append-only Blob fallback, capped at 500 MiB).
  *
  * Shared by ResultSection UI visibility/hints and archive.ts execution guards
  * so button state and click execution can never drift apart. Pure module:
@@ -129,9 +130,10 @@ function knownBytesForTarget(
 }
 
 /**
- * Evaluates a single resolved or pending item target for Web browser in-memory
- * ZIP eligibility. Focuses strictly on the item's selected/active target so an
- * unselected optional sibling mux variant does NOT disable safe ready file ZIPs.
+ * Evaluates a single resolved or pending item target for Web browser ZIP
+ * eligibility (OPFS streaming sink with Blob fallback). Focuses strictly on the
+ * item's selected/active target so an unselected optional sibling mux variant
+ * does NOT disable safe ready file ZIPs.
  */
 export function evaluateSingleTargetForWebZip(
   item: MediaItem,
@@ -275,8 +277,9 @@ const EXTENSION_FALLBACK_REASONS = new Set<WebZipBlockReason>([
 ]);
 
 /**
- * Evaluates a selected batch snapshot for Web in-memory ZIP eligibility.
- * Used identically by UI button visibility/hints and click execution guards.
+ * Evaluates a selected batch snapshot for Web ZIP eligibility (OPFS streaming
+ * sink with Blob fallback). Used identically by UI button visibility/hints and
+ * click execution guards.
  */
 export function evaluateWebZipBatchCapability(params: {
   entries: readonly WebZipBatchEntry[];

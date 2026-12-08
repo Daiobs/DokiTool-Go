@@ -504,6 +504,7 @@ export function createArchiveController(deps: {
                 signal,
                 maxArchiveBytes: MAX_ARCHIVE_BYTES,
                 currentBytes: archiveBytes,
+                segmentConcurrency: segmentMod.ZIP_LOW_BATCH_SEGMENT_CONCURRENCY,
               });
               for (const entry of collected.entries) {
                 const n = await writeArchiveEntryToZip(
@@ -645,6 +646,10 @@ export function createArchiveController(deps: {
                     signal: batchAbort.signal,
                     maxArchiveBytes: MAX_ARCHIVE_BYTES,
                     currentBytes: archiveBytes + bufferedWindowBytes,
+                    segmentConcurrency:
+                      runPrepared.length <= 2
+                        ? segmentMod.ZIP_LOW_BATCH_SEGMENT_CONCURRENCY
+                        : 1,
                     onDeltaBytes: async (delta) => {
                       if (delta < 0) {
                         const release = Math.min(itemLiveDelta, -delta);
@@ -867,7 +872,7 @@ export function createArchiveController(deps: {
       downloadId,
       abortController,
       startedAt,
-      false,
+      true,
     );
     let release: (() => void) | undefined;
     try {
@@ -891,6 +896,9 @@ export function createArchiveController(deps: {
       const ok = await mergeAndDownload(segments, {
         signal: abortController.signal,
         filename,
+        onDeltaBytes: (delta) => {
+          if (delta > 0) monitor.receive(delta);
+        },
         onProgress: (p) => {
           const msg = createLocalizedMessage("status_segments_progress", {
             segment: p.segment,

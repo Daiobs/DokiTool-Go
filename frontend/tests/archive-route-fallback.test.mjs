@@ -998,7 +998,6 @@ test("expired and unavailable sources are skipped via availableSources without m
     `GET:${hlsDead}`,
     `GET:${hlsFallback}`,
     `GET:${hlsGood}`,
-    `HEAD:${hlsClip}`,
     `GET:${hlsClip}`,
   ]);
   assert.equal(hlsRes.entries[0].filename, "001_hls.ts");
