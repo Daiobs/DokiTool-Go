@@ -7,6 +7,9 @@ import { isMobileBrowser } from "../ssr/initialState";
 import { formatDownloadText } from "../utils/downloadI18n";
 
 const IDLE_TIMEOUT_MS = 30000;
+export const SMALL_FAILOVER_HEADER_MS = 5_000;
+export const SMALL_FAILOVER_TRICKLE_BYTES = 64 * 1024;
+export const SMALL_FAILOVER_TRICKLE_MS = 1_500;
 export const MOBILE_BLOB_MAX_BYTES = 150 * 1024 * 1024;
 export const MOBILE_BLOB_TOTAL_BUDGET_BYTES = 180 * 1024 * 1024;
 export const BLOB_URL_REVOKE_DELAY_MS = 45_000;
@@ -113,7 +116,9 @@ export async function downloadBlob(request: DownloadRequest, signal: AbortSignal
     release = await acquire(signal);
     const routes = [...new Set([request.url, ...request.routes])].slice(0, 3);
     let failure: unknown = new Error(formatDownloadText("err_no_download_route", request.locale));
-    for (const route of routes) {
+    for (let routeIdx = 0; routeIdx < routes.length; routeIdx++) {
+      const route = routes[routeIdx];
+      const guardSlowRoute = request.smallRouteFailover === true && routeIdx < routes.length - 1;
       throwIfAborted(signal);
       const controller = new AbortController();
       const abort = () => controller.abort();
@@ -127,7 +132,12 @@ export async function downloadBlob(request: DownloadRequest, signal: AbortSignal
         const url = mediaUrl(route);
         transferStartedAt = undefined;
         publish({ status: "preparing", url, loaded: 0, total: 0, totalIsExact: false, speed: 0, averageSpeed: 0, error: undefined });
-        response = await networkWait(fetch(url, { method: "GET", mode: "cors", credentials: mediaCredentials(url), referrerPolicy: "no-referrer", signal: controller.signal }), controller, IDLE_TIMEOUT_MS);
+        const headerDeadline = guardSlowRoute ? Date.now() + SMALL_FAILOVER_HEADER_MS : 0;
+        response = await networkWait(
+          fetch(url, { method: "GET", mode: "cors", credentials: mediaCredentials(url), referrerPolicy: "no-referrer", signal: controller.signal }),
+          controller,
+          guardSlowRoute ? SMALL_FAILOVER_HEADER_MS : IDLE_TIMEOUT_MS,
+        );
         throwIfAborted(signal);
         if (response.status !== 200 || response.type === "opaque" || response.headers.has("content-range") || !response.body) throw new Error(`资源不是完整文件响应（HTTP ${response.status}）`);
         const { total, totalIsExact } = resolveDecodedLength(response, request.sourceSizes?.[url]);
@@ -144,6 +154,7 @@ export async function downloadBlob(request: DownloadRequest, signal: AbortSignal
         reader = response.body.getReader();
         let loaded = 0, sampleBytes = 0, sampleTime = Date.now();
         let lastReceivedAt = 0;
+        let trickleDeadline = 0;
         publish({ status: "downloading", filename, total, totalIsExact });
         progressTimer = setInterval(() => {
           const now = Date.now();
@@ -153,7 +164,15 @@ export async function downloadBlob(request: DownloadRequest, signal: AbortSignal
           sampleBytes = loaded; sampleTime = now;
         }, 500);
         while (true) {
-          const { done, value } = await networkWait(reader.read(), controller, IDLE_TIMEOUT_MS);
+          let readTimeoutMs = IDLE_TIMEOUT_MS;
+          if (guardSlowRoute && loaded === 0) {
+            readTimeoutMs = headerDeadline - Date.now();
+            if (readTimeoutMs <= 0) throw new Error("主线路响应过慢，切换备用线路");
+          } else if (guardSlowRoute && loaded < SMALL_FAILOVER_TRICKLE_BYTES) {
+            readTimeoutMs = trickleDeadline - Date.now();
+            if (readTimeoutMs <= 0) throw new Error("主线路传输过慢，切换备用线路");
+          }
+          const { done, value } = await networkWait(reader.read(), controller, readTimeoutMs);
           throwIfAborted(signal);
           if (done) break;
           if (!value.byteLength) continue;
@@ -161,6 +180,7 @@ export async function downloadBlob(request: DownloadRequest, signal: AbortSignal
             const prefix = new TextDecoder().decode(value.subarray(0, 100)).trimStart();
             if (/^(?:<!doctype|<html|#EXTM3U|\{"|\[\{)/i.test(prefix)) throw new Error("资源返回了页面或播放清单，不能作为完整视频保存");
             transferStartedAt = Date.now();
+            if (guardSlowRoute) trickleDeadline = transferStartedAt + SMALL_FAILOVER_TRICKLE_MS;
           }
           loaded += value.byteLength;
           lastReceivedAt = Date.now();

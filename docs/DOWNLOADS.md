@@ -15,12 +15,13 @@ Referer-protected videos (such as TikTok and Weibo) emit `browser_fetch: "blocke
 
 1. **切换画质保留多线路并发测速**：
    - 用户在结果区点击画质卡片切换清晰度时，前端仅更新所选 `variant_id`，**不锁死单个 `source_id`**（仅在 `<video>` 播放器当前地址报错自动故障转移，或下载中途切换可用线路回写时才绑定 `source_id`）。
-   - 点击下载时，只要所选清晰度包含多条来源且存在支持跨域读取（`browser_fetch: "allowed"`）的线路，下载器会先对最多 **3 条**候选线路并发发起 `0–512 KiB`（最长 `3s`）的 Range 测速（面板提示「`正在优选下载线路...`」），自动择优走最快 CDN（如抖音上海 `*.douyinvod.com` 国内线路与海外源同组竞速）。
+   - 点击下载时，只要所选清晰度包含多条来源且存在支持跨域读取（`browser_fetch: "allowed"`）的线路，下载器会对体积未知或大于 **`2 MiB`** 的多线路文件并发探测最多 **3 条**候选线路（`<= 50 MiB` 或未知大小探测 `0–512 KiB`，`> 50 MiB` 探测 `0–2 MiB`，最长 `3s`，面板提示「`正在优选下载线路...`」），自动择优走最快 CDN（如抖音上海 `*.douyinvod.com` 国内线路与海外源同组竞速）；对已知体积 `<= 2 MiB` 且首源已支持跨域直连的小文件则跳过测速直接进入流式下载（保留全部备用线路供首源失败时自动切源），同时绝不对未知体积图片跳过测速。
    - 画质卡片直接展示后端确认的画质名称（如 `原画` / `Original`、`1080p` 等）与文件体积，不再展示「N 条线路」角标；当同清晰度档位存在多种编解码变体（含单文件与 `delivery.kind === "mux"` 分离合流变体，如 B 站 1080p 的 H.264 / HEVC / AV1）时，Web 主站与扩展侧边栏统一默认精简折叠展示最优变体（附 `+N 变体` 角标），一键展开「全部版本」自由切换，切回精简态绝不隐藏或改写当前已选变体。
 2. **单张图片直接保存原图，无标题正文命名回退，多图/多集打包命名与 `500 MiB` 上限**：
    - **单张图片不打 ZIP**：作品仅含 **1 张图片**（`type: "image"`）时，点击「保存全部图片」直接下载单张原图文件，不再额外包裹成 `.zip`（实况照片 `live_photo` 因包含静图与动态视频成对资源，单组下载仍按实况配对包或单资源按钮处理）。
    - **无标题作品正文回退与 ZIP 命名**：当作品缺少正式 `title`（如小红书纯正文笔记）时，Web 与扩展统一优先提取正文 `description` 首行摘要作为文件名与卡片标题（文件名在 `#` 前已有 `>= 4` 个有效字符时自动剥离尾随 `#话题标签`，纯噪点则回退作者名 `author.name` 或 `<平台>_<ID>`）。多图或多集批量打包统一命名为 **`<标题、正文摘要或作者>_<N>P.zip`**（均缺失时回退 `<哈希>_<N>P.zip`）；基础文件名按 **Unicode 码点**截断（上限 64 个码点），避免切断 UTF-16 代理对产生乱码。
-   - **`500 MiB` 打包体积上限（`MAX_ARCHIVE_BYTES`）**：打包前先按已知 `size_bytes` 预检总和，流式拉取成员期间再实时累加实际字节数；任一环节累计超过 **`500 MiB`** 立即中止并提示分批保存，防止单标签页内存溢出。
+   - **`500 MiB` 打包体积上限（`MAX_ARCHIVE_BYTES`）**：打包前先按已知 `size_bytes` 预检总和，流式拉取成员期间优先写入 OPFS 流式归档（不支持 OPFS 时自动降级为 append-only Blob）并实时累加实际字节数；任一环节累计超过 **`500 MiB`** 立即中止并提示分批保存，防止浏览器配额或内存溢出。
+   - **分段媒体受控并发与原子字节预算（`segmentDownload.ts`）**：单任务 HLS / 字节分片拼接取消启动前阻塞全量 `HEAD` 预扫，直接以受控并发（默认 `4` 路，严格低于浏览器 HTTP/1.1 同源 6 连接上限；ZIP 批量内按条目数自动降为 `2` 路或 `1` 路）拉取并按索引精确重组，通过共享原子 `maxBytes` 预算、单分片多线路切源/重试、全量 `AbortSignal` 即刻清理与单调不倒退进度百分比保证完整性与低资源峰值。
    - **多 P / 打包遇 `429` 自动退避重试**：批量或按需调用 `/api/resolve` 收到 `429 RATE_LIMITED` 且 `0 < retry_after_seconds <= 15` 时，任务卡片展示 `请求受限，等待 N 秒后重试...` 倒计时并自动重试（最多重试 2 次）。
 3. **调试开关（默认隐藏诊断信息）**：
    - 普通访问默认隐藏底层 CDN 域名与流分段耗时。
@@ -255,6 +256,13 @@ neither message nor fetch events wait for the whole file through `waitUntil`.
   upstream read or header wait (45 seconds), not downstream backpressure. Blob
   uses 30-second network waits. Neither defines a total-duration limit; browser
   event-lifetime limits are separate (see the historical investigation below).
+  Worker build `downloads-20261208.1` (and Blob symmetrically) adds an opt-in
+  `smallRouteFailover` guard used strictly for non-last routes when known small
+  multi-route files (`<= 2 MiB`) skip upfront `routeProbe`: a 5-second combined
+  header/first-byte deadline plus a pre-commit 64 KiB / 1.5-second trickle floor
+  whose buffered chunks are forwarded verbatim with zero wasted bytes on healthy
+  sources; single-route downloads and the final fallback route always retain the
+  full 45s / 30s timeout and zero trickle abort so weak networks never false-fail.
 - The attachment Request abort signal and response-stream cancellation both stop
   the task and release its queue slot. Fifteen seconds without downstream demand
   reports stalled observation without cancelling a normal browser pause. If the

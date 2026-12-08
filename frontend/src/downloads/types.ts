@@ -19,6 +19,8 @@ export interface DownloadRequest {
   formatMime?: string;
   /** Optional Web UI locale (`zh-CN` | `en`) for localized user-facing transport errors. */
   locale?: string;
+  /** Bounded non-last-route header + pre-commit trickle guard when small-file route probing was skipped. */
+  smallRouteFailover?: boolean;
   startedAt?: number;
   probe?: SourceProbe;
   /** Only the fixed-host verified-range Worker may receive this request. */

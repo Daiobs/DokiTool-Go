@@ -11,6 +11,7 @@ import {
 } from "../utils/mediaContract";
 
 export const ROUTE_PROBE_MAX_SOURCES = 3;
+export const ROUTE_PROBE_MIN_FILE_BYTES = 2 * 1024 * 1024;
 export const ROUTE_PROBE_BYTES = 512 * 1024;
 export const ROUTE_PROBE_LARGE_FILE_THRESHOLD_BYTES = 50 * 1024 * 1024;
 export const ROUTE_PROBE_LARGE_BYTES = 2 * 1024 * 1024;
@@ -302,6 +303,38 @@ export function shouldProbeRoutes(
   const eligible = available.filter(isDirectCorsAllowed);
   if (eligible.length === 0) return false;
   if (eligible.length === 1 && eligible[0] === available[0]) return false;
+  return true;
+}
+
+/**
+ * Known small complete files (<= 2 MiB) skip multi-route Range probing when
+ * `available[0]` is already a CORS-readable direct CDN source, avoiding
+ * 1.5 MiB (up to 3 x 512 KiB) probe traffic amplification and 350–900ms
+ * early-settle wait while preserving all backup routes in `target.routes` for
+ * fast failover on primary failure. Unknown-size files/images NEVER skip.
+ */
+export function shouldSkipSmallFileRouteProbe(params: {
+  available: Source[];
+  sizeBytes?: number;
+  probeBytes?: number;
+}): boolean {
+  const { available, sizeBytes, probeBytes } = params;
+  if (probeBytes !== undefined && Number.isFinite(probeBytes)) {
+    return false;
+  }
+  const primary = available[0];
+  if (!primary || !isDirectCorsAllowed(primary)) {
+    return false;
+  }
+  const knownSize =
+    positiveSizeBytes(sizeBytes) ?? positiveSizeBytes(primary.size_bytes);
+  if (knownSize === undefined || knownSize > ROUTE_PROBE_MIN_FILE_BYTES) {
+    return false;
+  }
+  const maxDeclared = maxPositiveSourceSize(available);
+  if (maxDeclared !== undefined && maxDeclared > ROUTE_PROBE_MIN_FILE_BYTES) {
+    return false;
+  }
   return true;
 }
 
@@ -754,7 +787,7 @@ export async function probeFileTarget<
   signal: AbortSignal,
   onStatus?: (statusText: string) => unknown,
   options: RouteProbeOptions = {},
-): Promise<T & { probeObservation?: RouteProbeObservation }> {
+): Promise<T & { probeObservation?: RouteProbeObservation; skippedSmallFileProbe?: boolean }> {
   throwIfAborted(signal);
   // Pair resources (live_photo motion/cover) keep single-save source selection
   // aligned with pair-ZIP archiving (first available source, retaining backups
@@ -778,6 +811,9 @@ export async function probeFileTarget<
     Math.max(0, rawMaxSources),
   );
   if (!shouldProbeRoutes(sources, context, maxSources)) return target;
+  const available = sources.filter((source) =>
+    sourceAvailable(source, context.now),
+  );
   const metadataSize =
     target.variant.metadata && typeof target.variant.metadata === "object"
       ? positiveSizeBytes(
@@ -788,6 +824,15 @@ export async function probeFileTarget<
     positiveSizeBytes(options.sizeBytes) ??
     positiveSizeBytes(target.source?.size_bytes) ??
     metadataSize;
+  if (
+    shouldSkipSmallFileRouteProbe({
+      available,
+      sizeBytes,
+      probeBytes: options.probeBytes,
+    })
+  ) {
+    return { ...target, skippedSmallFileProbe: true };
+  }
   onStatus?.("正在优选下载线路...");
   const probed = await probeAndOrderSources(sources, context, signal, {
     ...options,

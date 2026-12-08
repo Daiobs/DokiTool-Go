@@ -142,6 +142,9 @@ export type DownloadMessageKey =
   | "status_archive_failed"
   | "status_segments_downloading"
   | "status_segments_progress"
+  | "status_segments_retrying"
+  | "status_segments_switching_route"
+  | "status_segments_waiting"
   | "status_yt_preparing_video"
   | "status_yt_preparing_audio"
   | "status_ext_connecting"
@@ -341,6 +344,18 @@ const MESSAGE_TEMPLATES: Record<DownloadMessageKey, { zh: string; en: string }> 
   status_segments_progress: {
     zh: "下载分片 {segment}/{total}（{percent}%）",
     en: "Downloading segment {segment}/{total} ({percent}%)",
+  },
+  status_segments_retrying: {
+    zh: "分片 {segment}/{total} 重试中（{percent}%）...",
+    en: "Retrying segment {segment}/{total} ({percent}%)…",
+  },
+  status_segments_switching_route: {
+    zh: "分片 {segment}/{total} 切换备用线路（{percent}%）...",
+    en: "Switching route for segment {segment}/{total} ({percent}%)…",
+  },
+  status_segments_waiting: {
+    zh: "分片 {segment}/{total} 等待响应（{percent}%）...",
+    en: "Waiting for segment {segment}/{total} ({percent}%)…",
   },
   status_yt_preparing_video: {
     zh: "准备下载视频轨...",
@@ -862,6 +877,15 @@ export function translateStatusTextForLocale(
   }
   if ((m = raw.match(/^下载分片\s*(\d+)\/(\d+)（(\d+)%）/))) {
     return `Downloading segment ${m[1]}/${m[2]} (${m[3]}%)`;
+  }
+  if ((m = raw.match(/^分片\s*(\d+)\/(\d+)\s*重试中（(\d+)%）/))) {
+    return `Retrying segment ${m[1]}/${m[2]} (${m[3]}%)…`;
+  }
+  if ((m = raw.match(/^分片\s*(\d+)\/(\d+)\s*切换备用线路（(\d+)%）/))) {
+    return `Switching route for segment ${m[1]}/${m[2]} (${m[3]}%)…`;
+  }
+  if ((m = raw.match(/^分片\s*(\d+)\/(\d+)\s*等待响应（(\d+)%）/))) {
+    return `Waiting for segment ${m[1]}/${m[2]} (${m[3]}%)…`;
   }
   if ((m = raw.match(/^正在下载分片\s*(\d+)\/(\d+)/))) {
     return `Downloading segment ${m[1]}/${m[2]}…`;

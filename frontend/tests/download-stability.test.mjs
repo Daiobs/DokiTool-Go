@@ -11,20 +11,23 @@ before(async () => {
 after(async () => { globalThis.fetch = originalFetch; await vite?.close(); });
 beforeEach(() => { globalThis.fetch = async () => { throw new Error('unexpected request'); }; });
 
-test('segment metadata probes never exceed four concurrent requests', async () => {
-  let active = 0, peak = 0, count = 0;
+test('segment downloads avoid blocking HEAD pre-scans and never exceed four concurrent GET requests', async () => {
+  let active = 0, peak = 0, headCount = 0, getCount = 0;
   globalThis.fetch = async (_url, options) => {
     if (options.method === 'HEAD') {
-      count++; active++; peak = Math.max(peak, active);
-      await new Promise(resolve => setTimeout(resolve, 5));
-      active--;
+      headCount++;
       return new Response(null, { headers: { 'Content-Length': '1' } });
     }
+    getCount++; active++; peak = Math.max(peak, active);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    active--;
     return new Response(new Uint8Array([1]), { headers: { 'Content-Length': '1' } });
   };
   await segments.mergeSegments(Array.from({ length: 16 }, (_, i) => `https://cdn.test/segment-${i}`));
-  assert.equal(count, 16);
-  assert.ok(peak <= 4, `unbounded HEAD fan-out: ${peak}`);
+  assert.equal(headCount, 0, 'must not block startup with HEAD pre-scans');
+  assert.equal(getCount, 16);
+  assert.ok(peak <= 4, `unbounded segment GET fan-out: ${peak}`);
+  assert.ok(peak >= 2, `expected bounded concurrent segment GETs, got peak=${peak}`);
 });
 
 test('segment output is an ordered Blob, without allocating a complete contiguous Uint8Array', async () => {
@@ -150,18 +153,22 @@ test('metadata failure leaves the total unknown without blocking the actual GET'
   assert.equal(progress.at(-1).loaded, 4); assert.equal(progress.at(-1).total, 4);
 });
 
-test('cancelling metadata probes never starts segment GETs or queued probes', async () => {
-  const parent = new AbortController(); let count = 0, entered;
+test('cancelling concurrent segment GETs aborts active workers and never starts queued segments', async () => {
+  const parent = new AbortController(); let count = 0, abortedCount = 0, entered;
   const started = new Promise(resolve => { entered = resolve; });
   globalThis.fetch = (_url, options) => {
-    assert.equal(options.method, 'HEAD'); count++; if (count === 4) entered();
-    return new Promise((_resolve, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true }));
+    assert.equal(options.method, 'GET'); count++; if (count === 4) entered();
+    return new Promise((_resolve, reject) => options.signal.addEventListener('abort', () => {
+      abortedCount++;
+      reject(options.signal.reason);
+    }, { once: true }));
   };
-  const reason = new Error('cancel probes');
+  const reason = new Error('cancel segments');
   const pending = segments.mergeSegments(Array.from({ length: 20 }, (_, i) => `https://cdn.test/${i}`), { signal: parent.signal });
   const rejected = assert.rejects(pending, error => error === reason);
   await started; parent.abort(reason); await rejected;
   assert.equal(count, 4);
+  assert.equal(abortedCount, 4);
 });
 
 test('one buffered job runs; queued cancellation and double release cannot create extra slots', async () => {

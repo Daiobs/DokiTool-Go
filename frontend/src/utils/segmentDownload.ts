@@ -16,7 +16,6 @@
 import {
   fetchMediaBlob,
   fetchMediaBlobWithMeta,
-  probeMediaLength,
   linkAbortSignals,
   streamMediaToSink,
 } from "../downloads/buffered";
@@ -36,6 +35,11 @@ import type { Resource, Source } from "../types/media";
 export { declaredSegments };
 export const ARCHIVE_LIMIT_ERROR = "打包总大小超过 500 MB 上限，请分批或单文件下载";
 export const WEB_ZIP_DIRECT_STREAM_THRESHOLD_BYTES = 8 * 1024 * 1024; // 8 MiB
+export const DEFAULT_SEGMENT_CONCURRENCY = 4;
+export const MAX_SEGMENT_CONCURRENCY = 4;
+export const ZIP_LOW_BATCH_SEGMENT_CONCURRENCY = 2;
+export const SEGMENT_NON_LAST_ROUTE_TIMEOUT_MS = 8_000;
+export const SEGMENT_BACKUP_TRANSIENT_RETRIES = 1;
 
 /** 带可选字节区间的分片描述（HLS BYTERANGE / 普通整文件分片通用） */
 export interface HlsSegment {
@@ -57,10 +61,29 @@ export interface SegmentProgress {
   segmentCount: number;
 }
 
+export interface SegmentRetryInfo {
+  /** 正在重试或切换线路的分片序号（1 起始） */
+  segment: number;
+  segmentCount: number;
+  /** 当前单调总百分比（0..99） */
+  percent: number;
+  kind: "retry" | "route_switch";
+  /** 当前线路的尝试次数（1 起始，如 2 表示首次重试） */
+  attempt: number;
+  maxAttempts: number;
+  /** 当前候选线路序号（1 起始） */
+  routeIndex: number;
+  routeCount: number;
+}
+
 export interface MergeOptions {
   signal?: AbortSignal;
   filename: string;
   onProgress?: (progress: SegmentProgress) => void | Promise<void>;
+  onRetry?: (info: SegmentRetryInfo) => void | Promise<void>;
+  onDeltaBytes?: (delta: number) => void | Promise<void>;
+  concurrency?: number;
+  nonLastRouteTimeoutMs?: number;
 }
 
 function triggerDownload(blob: Blob, filename: string): void {
@@ -101,6 +124,39 @@ function isAbortFailure(error: unknown, signal?: AbortSignal): boolean {
   );
 }
 
+function isNonRetryableRouteError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    /\bHTTP\s+(?:401|403|404|410)\b/i.test(error.message)
+  );
+}
+
+async function waitRetryDelay(
+  delayMs: number,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal ? abortReason(signal) : new DOMException("Aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }, delayMs);
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+  });
+}
+
+interface FetchSegmentRetryEvent {
+  kind: "retry" | "route_switch";
+  attempt: number;
+  maxAttempts: number;
+  routeIndex: number;
+  routeCount: number;
+}
+
 /** Retain the existing bounded retry count; cancellation never retries. */
 async function fetchSegmentBlob(
   urlOrRoutes: string | string[],
@@ -111,6 +167,8 @@ async function fetchSegmentBlob(
   maxBytes?: number,
   maxBytesError?: string,
   onDeltaBytes?: (delta: number) => void | Promise<void>,
+  onRetry?: (event: FetchSegmentRetryEvent) => void | Promise<void>,
+  nonLastRouteTimeoutMs = SEGMENT_NON_LAST_ROUTE_TIMEOUT_MS,
 ): Promise<Blob> {
   const routes = Array.isArray(urlOrRoutes)
     ? [...new Set(urlOrRoutes.filter(Boolean))]
@@ -124,11 +182,19 @@ async function fetchSegmentBlob(
         error.message === maxBytesError,
     ) ||
     error instanceof RangeError;
-  const runAttempt = async (candidateUrl: string): Promise<Blob> => {
+  const notifyRetry = async (event: FetchSegmentRetryEvent): Promise<void> => {
+    if (!onRetry || signal?.aborted) return;
+    await Promise.resolve(onRetry(event)).catch(() => {});
+  };
+  const runAttempt = async (
+    candidateUrl: string,
+    timeoutMs?: number,
+  ): Promise<Blob> => {
     let attemptReported = 0;
     try {
       return await fetchMediaBlob(candidateUrl, {
         signal,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         onChunk:
           onChunk || onDeltaBytes
             ? async (loaded, total) => {
@@ -159,16 +225,51 @@ async function fetchSegmentBlob(
   };
   let lastError: unknown;
   if (routes.length > 1) {
-    for (const candidateUrl of routes) {
+    const maxLastRetries = Math.min(
+      Math.max(0, retries),
+      SEGMENT_BACKUP_TRANSIENT_RETRIES,
+    );
+    for (let routeIdx = 0; routeIdx < routes.length; routeIdx++) {
       throwIfAborted(signal);
-      try {
-        return await runAttempt(candidateUrl);
-      } catch (error) {
-        if (isFatal(error)) {
-          if (signal?.aborted) throw abortReason(signal);
-          throw error;
+      const candidateUrl = routes[routeIdx];
+      const isLastRoute = routeIdx === routes.length - 1;
+      const routeMaxAttempts = isLastRoute ? 1 + maxLastRetries : 1;
+      if (routeIdx > 0) {
+        await notifyRetry({
+          kind: "route_switch",
+          attempt: 1,
+          maxAttempts: routeMaxAttempts,
+          routeIndex: routeIdx + 1,
+          routeCount: routes.length,
+        });
+      }
+      for (let attempt = 0; attempt < routeMaxAttempts; attempt++) {
+        throwIfAborted(signal);
+        try {
+          return await runAttempt(
+            candidateUrl,
+            isLastRoute ? undefined : nonLastRouteTimeoutMs,
+          );
+        } catch (error) {
+          if (isFatal(error)) {
+            if (signal?.aborted) throw abortReason(signal);
+            throw error;
+          }
+          lastError = error;
+          const canRetryLast =
+            isLastRoute &&
+            attempt + 1 < routeMaxAttempts &&
+            !isNonRetryableRouteError(error);
+          if (!canRetryLast) break;
+          await notifyRetry({
+            kind: "retry",
+            attempt: attempt + 2,
+            maxAttempts: routeMaxAttempts,
+            routeIndex: routeIdx + 1,
+            routeCount: routes.length,
+          });
+          await waitRetryDelay(400 * (attempt + 1), signal);
         }
-        lastError = error;
       }
     }
     throw lastError instanceof Error ? lastError : new Error("分片下载失败");
@@ -184,12 +285,16 @@ async function fetchSegmentBlob(
         throw error;
       }
       lastError = error;
-      if (attempt < retries) await new Promise<void>((resolve, reject) => {
-        const abort = () => { clearTimeout(timer); reject(signal ? abortReason(signal) : new DOMException("Aborted", "AbortError")); };
-        const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, 400 * (attempt + 1));
-        signal?.addEventListener("abort", abort, { once: true });
-        if (signal?.aborted) abort();
-      });
+      if (attempt < retries) {
+        await notifyRetry({
+          kind: "retry",
+          attempt: attempt + 2,
+          maxAttempts: retries + 1,
+          routeIndex: 1,
+          routeCount: 1,
+        });
+        await waitRetryDelay(400 * (attempt + 1), signal);
+      }
     }
   }
   throw lastError instanceof Error ? lastError : new Error("分片下载失败");
@@ -284,99 +389,271 @@ function normalizeSegments(segments: (HlsSegment | string)[]): HlsSegment[] {
     .filter((s) => Boolean(s.url));
 }
 
-/** Optional sizes share a five-second budget and at most four in-flight HEADs. */
-async function measureSegments(segments: HlsSegment[], signal?: AbortSignal): Promise<number[]> {
-  const lengths = segments.map(s => s.length || 0);
-  if (lengths.every(size => size > 0)) return lengths;
-  const linked = linkAbortSignals([signal]);
-  const timer = setTimeout(() => linked.controller.abort(new Error("分片元数据探测超时")), 5000);
-  let next = 0, unknown = false;
-  try {
-    await Promise.all(Array.from({ length: Math.min(4, segments.length) }, async () => {
-      while (!unknown && !linked.signal.aborted && next < segments.length) {
-        const i = next++;
-        if (lengths[i]) continue;
-        try { lengths[i] = await probeMediaLength(segments[i].url, linked.signal); }
-        catch { lengths[i] = 0; }
-        if (!lengths[i]) unknown = true;
-      }
-    }));
-    if (signal?.aborted) throw signal.reason;
-    return lengths;
-  } finally { clearTimeout(timer); linked.dispose(); linked.controller.abort(); }
+function resolveSegmentConcurrency(
+  requested: number | undefined,
+  segmentCount: number,
+): number {
+  const base =
+    typeof requested === "number" && Number.isFinite(requested)
+      ? Math.floor(requested)
+      : DEFAULT_SEGMENT_CONCURRENCY;
+  return Math.max(1, Math.min(MAX_SEGMENT_CONCURRENCY, base, segmentCount));
 }
 
 /** Join byte-concatenable segments as ordered Blob parts, not a second full array.
- * Awaits async `onProgress` / `onDeltaBytes` hooks so streaming ZIP producers
- * maintain true ReadableStream backpressure across concurrent HLS/segment items.
+ * Starts bounded concurrent GET workers immediately (zero blocking pre-scan HEADs),
+ * enforces a shared atomic `maxBytes` budget across all concurrent workers, keeps
+ * progress strictly monotonic, and awaits async `onProgress` / `onDeltaBytes` hooks
+ * so streaming ZIP producers maintain true ReadableStream backpressure.
  */
 export async function mergeSegments(
   segments: (HlsSegment | string)[],
   options?: {
     signal?: AbortSignal;
     onProgress?: (progress: SegmentProgress) => void | Promise<void>;
+    onRetry?: (info: SegmentRetryInfo) => void | Promise<void>;
     onDeltaBytes?: (delta: number) => void | Promise<void>;
     maxBytes?: number;
     maxBytesError?: string;
+    concurrency?: number;
+    nonLastRouteTimeoutMs?: number;
   },
 ): Promise<Blob> {
   const usable = normalizeSegments(segments);
   if (!usable.length || usable.length > 2000) throw new Error("分片数量无效");
-  const { signal, onProgress, onDeltaBytes, maxBytes = Number.MAX_SAFE_INTEGER, maxBytesError } = options || {};
-  const lengths = await measureSegments(usable, signal);
-  let totalBytes = lengths.every(size => size > 0) ? lengths.reduce((a, b) => a + b, 0) : 0;
-  if (!Number.isSafeInteger(totalBytes)) totalBytes = 0;
-  if (totalBytes > maxBytes) throw new Error(maxBytesError || "资源超过允许的读取范围");
-  const parts: Blob[] = [];
-  let totalLoaded = 0;
-  for (let i = 0; i < usable.length; i++) {
-    const segment = usable[i];
-    const remaining = maxBytes - totalLoaded;
-    if (remaining <= 0) throw new Error(maxBytesError || "资源超过允许的读取范围");
-    const part = await fetchSegmentBlob(
-      segment.routes?.length ? [segment.url, ...segment.routes] : segment.url,
-      signal,
-      onProgress
-        ? async (loaded) => {
-            await onProgress({
-              loaded: totalLoaded + loaded,
-              total: totalBytes,
-              percent: totalBytes
-                ? Math.min(99, Math.floor(((totalLoaded + loaded) / totalBytes) * 100))
-                : Math.floor((i / usable.length) * 100),
-              segment: i + 1,
-              segmentCount: usable.length,
-            });
-          }
-        : undefined,
-      segment.start !== undefined && segment.length !== undefined
-        ? { start: segment.start, length: segment.length }
-        : undefined,
-      2,
-      remaining,
-      maxBytesError,
-      onDeltaBytes,
-    );
-    parts.push(part);
-    totalLoaded += part.size;
-    // HEAD is advisory, not proof of a later GET's byte length.
-    if (totalBytes && part.size !== lengths[i]) totalBytes = 0;
-    if (onProgress) {
-      await onProgress({
-        loaded: totalLoaded,
-        total: totalBytes,
-        percent: Math.min(99, Math.floor(((i + 1) / usable.length) * 100)),
-        segment: i + 1,
-        segmentCount: usable.length,
-      });
+  const {
+    signal,
+    onProgress,
+    onRetry,
+    onDeltaBytes,
+    maxBytes = Number.MAX_SAFE_INTEGER,
+    maxBytesError,
+    concurrency,
+    nonLastRouteTimeoutMs = SEGMENT_NON_LAST_ROUTE_TIMEOUT_MS,
+  } = options || {};
+  throwIfAborted(signal);
+  if (maxBytes <= 0) {
+    throw new Error(maxBytesError || "资源超过允许的读取范围");
+  }
+
+  // Known explicit BYTERANGE lengths are checked synchronously with 0 HEAD requests.
+  const segDeclared = usable.map((s) =>
+    typeof s.length === "number" &&
+    Number.isSafeInteger(s.length) &&
+    s.length > 0
+      ? s.length
+      : 0,
+  );
+  if (segDeclared.every((size) => size > 0)) {
+    const explicitTotal = segDeclared.reduce((a, b) => a + b, 0);
+    if (Number.isSafeInteger(explicitTotal) && explicitTotal > maxBytes) {
+      throw new Error(maxBytesError || "资源超过允许的读取范围");
     }
   }
-  if (signal?.aborted) throw abortReason(signal);
-  const result = new Blob(parts);
+
+  const workerCount = resolveSegmentConcurrency(concurrency, usable.length);
+  const parts: Array<Blob | undefined> = new Array(usable.length);
+  const segLoaded = new Array<number>(usable.length).fill(0);
+  const segDone = new Array<boolean>(usable.length).fill(false);
+
+  const linked = linkAbortSignals([signal]);
+  let hasError = false;
+  let firstError: unknown = null;
+  let nextIndex = 0;
+  let liveBytes = 0;
+  let completedBytes = 0;
+  let completedCount = 0;
+  let maxPercent = 0;
+
+  const failAll = (err: unknown) => {
+    if (!hasError) {
+      hasError = true;
+      firstError = err;
+      linked.controller.abort(err);
+    }
+  };
+
+  const emitProgress = async () => {
+    if (!onProgress || hasError || linked.signal.aborted) return;
+    // Final 100% snapshot is emitted once after Blob assembly.
+    if (completedCount >= usable.length) return;
+    let knownSum = 0;
+    let knownCount = 0;
+    let fractionalDone = 0;
+    for (let idx = 0; idx < usable.length; idx++) {
+      if (segDone[idx]) {
+        const sz = parts[idx]!.size;
+        knownSum += sz;
+        knownCount += 1;
+        fractionalDone += 1;
+      } else {
+        const dec = segDeclared[idx];
+        const ld = segLoaded[idx];
+        if (dec > 0) {
+          knownSum += dec;
+          knownCount += 1;
+          fractionalDone += Math.min(0.99, ld / dec);
+        } else if (ld > 0) {
+          fractionalDone += 0.5;
+        }
+      }
+    }
+    const allKnown =
+      knownCount === usable.length &&
+      Number.isSafeInteger(knownSum) &&
+      knownSum > 0;
+    const total = allKnown ? knownSum : 0;
+    const rawPercent = allKnown
+      ? Math.floor((liveBytes / knownSum) * 100)
+      : Math.floor((fractionalDone / usable.length) * 100);
+    const clamped = Math.min(99, Math.max(0, rawPercent));
+    if (clamped > maxPercent) maxPercent = clamped;
+    await onProgress({
+      loaded: liveBytes,
+      total,
+      percent: maxPercent,
+      segment: Math.min(usable.length, completedCount + 1),
+      segmentCount: usable.length,
+    });
+  };
+
+  const runWorker = async () => {
+    while (!hasError && !linked.signal.aborted) {
+      const i = nextIndex++;
+      if (i >= usable.length) return;
+      const segment = usable[i];
+      const remaining = maxBytes - completedBytes;
+      if (remaining <= 0 || liveBytes >= maxBytes) {
+        failAll(new Error(maxBytesError || "资源超过允许的读取范围"));
+        return;
+      }
+      try {
+        const part = await fetchSegmentBlob(
+          segment.routes?.length ? [segment.url, ...segment.routes] : segment.url,
+          linked.signal,
+          onProgress
+            ? async (_loaded, declared) => {
+                if (declared > 0 && segDeclared[i] === 0) {
+                  segDeclared[i] = declared;
+                }
+                if (declared > 0 && completedBytes + declared > maxBytes) {
+                  const capErr = new Error(
+                    maxBytesError || "资源超过允许的读取范围",
+                  );
+                  failAll(capErr);
+                  throw capErr;
+                }
+                await emitProgress();
+              }
+            : async (_loaded, declared) => {
+                if (declared > 0 && segDeclared[i] === 0) {
+                  segDeclared[i] = declared;
+                }
+                if (declared > 0 && completedBytes + declared > maxBytes) {
+                  const capErr = new Error(
+                    maxBytesError || "资源超过允许的读取范围",
+                  );
+                  failAll(capErr);
+                  throw capErr;
+                }
+              },
+          segment.start !== undefined && segment.length !== undefined
+            ? { start: segment.start, length: segment.length }
+            : undefined,
+          2,
+          remaining,
+          maxBytesError,
+          async (delta) => {
+            if (delta < 0) {
+              const release = Math.min(segLoaded[i], -delta);
+              segLoaded[i] -= release;
+              liveBytes = Math.max(0, liveBytes - release);
+              if (onDeltaBytes) {
+                await onDeltaBytes(delta);
+              }
+              return;
+            }
+            liveBytes += delta;
+            segLoaded[i] += delta;
+            if (liveBytes > maxBytes) {
+              const capErr = new Error(
+                maxBytesError || "资源超过允许的读取范围",
+              );
+              failAll(capErr);
+              throw capErr;
+            }
+            if (onDeltaBytes) {
+              try {
+                await onDeltaBytes(delta);
+              } catch (err) {
+                failAll(err);
+                throw err;
+              }
+            }
+          },
+          onRetry
+            ? async (event) => {
+                if (hasError || linked.signal.aborted) return;
+                await onRetry({
+                  segment: i + 1,
+                  segmentCount: usable.length,
+                  percent: maxPercent,
+                  ...event,
+                });
+              }
+            : undefined,
+          nonLastRouteTimeoutMs,
+        );
+        if (hasError || linked.signal.aborted) return;
+        const deltaAdjust = part.size - segLoaded[i];
+        if (deltaAdjust !== 0) {
+          liveBytes = Math.max(0, liveBytes + deltaAdjust);
+          segLoaded[i] = part.size;
+        }
+        if (liveBytes > maxBytes) {
+          failAll(new Error(maxBytesError || "资源超过允许的读取范围"));
+          return;
+        }
+        parts[i] = part;
+        segDeclared[i] = part.size;
+        segDone[i] = true;
+        completedBytes += part.size;
+        completedCount += 1;
+        if (completedBytes > maxBytes) {
+          failAll(new Error(maxBytesError || "资源超过允许的读取范围"));
+          return;
+        }
+        await emitProgress();
+      } catch (err) {
+        failAll(err);
+        return;
+      }
+    }
+  };
+
+  try {
+    await Promise.allSettled(
+      Array.from({ length: workerCount }, () => runWorker()),
+    );
+  } finally {
+    linked.dispose();
+  }
+
+  if (signal?.aborted) {
+    parts.length = 0;
+    throw abortReason(signal);
+  }
+  if (hasError) {
+    parts.length = 0;
+    throw firstError instanceof Error ? firstError : new Error("分片下载失败");
+  }
+
+  const orderedParts = parts as Blob[];
+  const result = new Blob(orderedParts);
   if (onProgress) {
     await onProgress({
-      loaded: totalLoaded,
-      total: totalLoaded,
+      loaded: result.size,
+      total: result.size,
       percent: 100,
       segment: usable.length,
       segmentCount: usable.length,
@@ -398,6 +675,10 @@ export async function mergeAndDownload(
   const merged = await mergeSegments(segments, {
     signal,
     onProgress: options.onProgress,
+    onRetry: options.onRetry,
+    onDeltaBytes: options.onDeltaBytes,
+    concurrency: options.concurrency,
+    nonLastRouteTimeoutMs: options.nonLastRouteTimeoutMs,
   });
   if (signal?.aborted) throw signal.reason;
   triggerDownload(merged, filename);
@@ -533,6 +814,7 @@ async function archiveResourceEntry(
   signal: AbortSignal,
   maxBytes: number,
   onDeltaBytes?: (delta: number) => void | Promise<void>,
+  segmentConcurrency = 1,
 ): Promise<ArchiveEntryItem> {
   const delivery = resource.delivery;
   if (delivery.kind === "file") {
@@ -559,6 +841,7 @@ async function archiveResourceEntry(
         maxBytes,
         maxBytesError: ARCHIVE_LIMIT_ERROR,
         onDeltaBytes,
+        concurrency: segmentConcurrency,
       }),
     };
   }
@@ -717,8 +1000,18 @@ export async function collectArchiveTargetEntries(params: {
   maxArchiveBytes: number;
   currentBytes: number;
   onDeltaBytes?: (delta: number) => void | Promise<void>;
+  segmentConcurrency?: number;
 }): Promise<{ entries: ArchiveEntryItem[]; totalBytes: number }> {
-  const { itemId, target, base, apiContext, signal, maxArchiveBytes, onDeltaBytes } = params;
+  const {
+    itemId,
+    target,
+    base,
+    apiContext,
+    signal,
+    maxArchiveBytes,
+    onDeltaBytes,
+    segmentConcurrency = 1,
+  } = params;
   throwIfAborted(signal);
   let archiveBytes = params.currentBytes;
   const entries: ArchiveEntryItem[] = [];
@@ -773,6 +1066,7 @@ export async function collectArchiveTargetEntries(params: {
           signal,
           remaining,
           onDeltaBytes,
+          segmentConcurrency,
         ),
       );
     }
@@ -787,6 +1081,7 @@ export async function collectArchiveTargetEntries(params: {
         signal,
         remaining,
         onDeltaBytes,
+        segmentConcurrency,
       ),
     );
   } else {
