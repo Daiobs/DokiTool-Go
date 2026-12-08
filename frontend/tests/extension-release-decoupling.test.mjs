@@ -1029,11 +1029,29 @@ print(json.dumps({"checked": len(paths), "uncovered": uncovered}))
   );
 });
 
-test("PR-A3 D2-M1+B1: authentic v0.1.13 baseline blocks unbumped post-PR-#190 release, supports multi-PR batching, trusted advancement, and Python/Node hash parity", async () => {
+test("PR-A3 D2-M1+B1: live baseline integrity, historical v0.1.13 migration guard, multi-PR batching, trusted advancement, and Python/Node hash parity", async () => {
   const repoRoot = path.resolve(frontendRoot, "..");
-  const baseline = JSON.parse(await fsp.readFile(DEFAULT_BASELINE_PATH, "utf8"));
-  assert.equal(baseline.released_tag, "v0.1.13");
-  assert.equal(baseline.released_extension_version, "0.1.13");
+  const liveBaseline = JSON.parse(await fsp.readFile(DEFAULT_BASELINE_PATH, "utf8"));
+  const extMeta = JSON.parse(
+    await fsp.readFile(path.join(frontendRoot, "src/core/extensionReleaseMeta.json"), "utf8"),
+  );
+  assert.equal(liveBaseline.schema_version, 1);
+  assert.match(liveBaseline.released_tag, /^v\d+\.\d+\.\d+$/);
+  assert.match(liveBaseline.released_extension_version, /^\d+\.\d+\.\d+$/);
+  assert.match(liveBaseline.released_source_sha, /^[0-9a-f]{40}$/);
+  assert.match(liveBaseline.released_zip_sha256, /^[0-9a-f]{64}$/);
+  assert.match(liveBaseline.content_sha256, /^[0-9a-f]{64}$/);
+  assert.match(liveBaseline.logic_sha256, /^[0-9a-f]{64}$/);
+
+  const baseline = {
+    schema_version: 1,
+    released_extension_version: "0.1.13",
+    released_tag: "v0.1.13",
+    released_source_sha: "7ba6df897d42cd4b3fc4507333b37bdd3fdbda5f",
+    released_zip_sha256: "175c74bcff4ad1cc6adda7577310eab0942104b3e085f39ff9e1c4cddb179f45",
+    content_sha256: "fddd7a68a485acd892887bc8846ddd4fbbac2ad5e6082ad6eff930be6a7ba9f4",
+    logic_sha256: "a59967107946003f8da6b8c5a7ec5780f2a12318dcf44a51c606cf0789699d34",
+  };
 
   const tmpRoot = await fsp.mkdtemp(
     path.join(os.tmpdir(), "dokitool-d2-baseline-test-"),
@@ -1043,6 +1061,12 @@ test("PR-A3 D2-M1+B1: authentic v0.1.13 baseline blocks unbumped post-PR-#190 re
     const zipPath = path.join(tmpRoot, "dokitool-chrome-extension.zip");
     const built = await buildExtension({ outDir, zipOut: zipPath, quiet: true });
     const nodeHashes = await computeExtensionContentHashes(zipPath);
+
+    // 0) Live baseline matches current build when extension_version == released_extension_version
+    if (extMeta.version === liveBaseline.released_extension_version) {
+      assert.equal(nodeHashes.contentSha256, liveBaseline.content_sha256);
+      assert.equal(nodeHashes.logicSha256, liveBaseline.logic_sha256);
+    }
 
     // 1) Cross-language Python vs Node contentSha256 & logicSha256 exact parity
     const pyScript = `
