@@ -31,6 +31,10 @@ import {
   loadParseErrorI18n,
   parseErrorModulesVersion,
 } from "../utils/parseErrorLoader";
+import {
+  createBatchPoolCoordinator,
+  type BatchPoolCoordinator,
+} from "../utils/batchPoolCoordinator";
 import { resolvePlatformPresentation } from "../utils/platforms";
 import type {
   ExtensionBridgeState,
@@ -69,10 +73,24 @@ export interface BatchFetchResult {
   cacheHit: boolean;
 }
 
+export const DEFAULT_BATCH_MAX_CONCURRENCY = 3;
+const MAX_BATCH_GLOBAL_CONCURRENCY = 5;
+
 export interface UseBatchParserOptions {
   locale: Ref<string>;
   extensionState?: Readonly<Ref<ExtensionBridgeState>>;
   pacer?: BatchRateLimitPacer;
+  /**
+   * Maximum concurrent in-flight parses across independent server admission pools.
+   * Each individual pool strictly enforces concurrency = 1 across the browser.
+   * Defaults to 3 (clamped to [1, 5]).
+   */
+  maxGlobalConcurrency?: number;
+  /**
+   * Optional cross-tab / per-pool exclusive coordinator override (defaults to
+   * Web Locks + same-origin BroadcastChannel pacer sync with graceful in-tab fallback).
+   */
+  poolCoordinator?: BatchPoolCoordinator;
   fetchParse?: (
     url: string,
     signal: AbortSignal,
@@ -268,6 +286,16 @@ export function useBatchParser(options: UseBatchParserOptions) {
   const { locale } = options;
   const now = options.now ?? (() => Date.now());
   const pacer = options.pacer ?? createRateLimitPacer({ now });
+  const maxGlobalConcurrency = Math.max(
+    1,
+    Math.min(
+      MAX_BATCH_GLOBAL_CONCURRENCY,
+      Math.floor(options.maxGlobalConcurrency ?? DEFAULT_BATCH_MAX_CONCURRENCY),
+    ),
+  );
+  const ownsCoordinator = !options.poolCoordinator;
+  const coordinator =
+    options.poolCoordinator ?? createBatchPoolCoordinator({ pacer, now });
 
   const pingExtension: typeof pingInstalledExtension =
     options.pingExtension ??
@@ -303,7 +331,8 @@ export function useBatchParser(options: UseBatchParserOptions) {
   const batchBannerText = shallowRef("");
 
   let runSeq = 0;
-  let activeController: AbortController | null = null;
+  let activeRunController: AbortController | null = null;
+  let activeScheduleMore: (() => void) | null = null;
   let itemIdSeq = 0;
 
   // Keep normal inputs (<= 4 KiB) 100% synchronous while lightly debouncing huge
@@ -379,6 +408,60 @@ export function useBatchParser(options: UseBatchParserOptions) {
         ["success", "failed", "timeout", "skipped"].includes(it.status),
       ).length,
   );
+  const activeItemIds = computed(() =>
+    items.value
+      .filter((it) => it.status === "parsing" || it.status === "waiting")
+      .map((it) => it.id),
+  );
+
+  function syncActiveItemId(currentRun: number): void {
+    if (currentRun !== runSeq) return;
+    const firstActive = items.value.find(
+      (it) => it.status === "parsing" || it.status === "waiting",
+    );
+    activeItemId.value = firstActive ? firstActive.id : null;
+  }
+
+  function predictInitialBatchPool(item: BatchQueueItem): BatchRateLimitPoolId {
+    const clientAssistedKind = detectClientAssistedParseKind(item.url, "all");
+    if (clientAssistedKind === "youtube_helper") {
+      return item.youtubeVideoId
+        ? "youtube_ejs"
+        : classifyBatchRateLimitPool({
+            platform: item.platform,
+            isGeneric: item.isGeneric,
+          });
+    }
+    if (clientAssistedKind === "tiktok_helper") {
+      const ext = options.extensionState?.value;
+      const canUseTikTokExt =
+        Boolean(ext?.connected) &&
+        (ext?.capabilities ?? []).includes("tiktok_parse");
+      return canUseTikTokExt ? "tiktok_finalize" : "parse";
+    }
+    return classifyBatchRateLimitPool({
+      platform: item.platform,
+      isGeneric: item.isGeneric,
+    });
+  }
+
+  function consumeTokenAndNotify(poolId: BatchRateLimitPoolId): void {
+    pacer.consumeToken(poolId);
+    coordinator.notifyTokenConsumed(poolId);
+  }
+
+  function refundTokenAndNotify(poolId: BatchRateLimitPoolId): void {
+    pacer.refundToken(poolId);
+    coordinator.notifyTokenRefunded(poolId);
+  }
+
+  function recordRateLimitAndNotify(
+    poolId: BatchRateLimitPoolId,
+    retryAfterSeconds?: number,
+  ): void {
+    pacer.recordRateLimit(poolId, retryAfterSeconds);
+    coordinator.notifyRateLimited(poolId, retryAfterSeconds);
+  }
 
   const exportRecords = computed<BatchExportRecord[]>(() =>
     items.value
@@ -421,8 +504,8 @@ export function useBatchParser(options: UseBatchParserOptions) {
         attempt++;
         if (attempt > 1) {
           // A reactive 429 retry consumes the server's newly refilled token;
-          // mirror that consumption so the next batch item does not fire early.
-          pacer.consumeToken(poolId);
+          // mirror that consumption so the next batch item (and peer tabs) do not fire early.
+          consumeTokenAndNotify(poolId);
           if (currentRun === runSeq && !signal.aborted) {
             item.status = "parsing";
             item.cooldownSeconds = 0;
@@ -430,6 +513,7 @@ export function useBatchParser(options: UseBatchParserOptions) {
               locale.value === "en"
                 ? "Retrying after rate limit…"
                 : "限流冷却结束，正在重试解析…";
+            syncActiveItemId(currentRun);
           }
         }
         try {
@@ -437,10 +521,10 @@ export function useBatchParser(options: UseBatchParserOptions) {
         } catch (err) {
           const errRec = err as HttpStatusError & { cacheHit?: boolean };
           if (errRec?.cacheHit) {
-            pacer.refundToken(poolId);
+            refundTokenAndNotify(poolId);
           }
           if (errRec?.status === 429) {
-            pacer.recordRateLimit(poolId, errRec.retry_after_seconds);
+            recordRateLimitAndNotify(poolId, errRec.retry_after_seconds);
           }
           throw err;
         }
@@ -454,14 +538,16 @@ export function useBatchParser(options: UseBatchParserOptions) {
           locale.value === "en"
             ? `Rate limited — retrying automatically in ${sec}s…`
             : `触发服务端限流，${sec} 秒后自动重试…`;
+        syncActiveItemId(currentRun);
       },
     );
     if (currentRun === runSeq && !signal.aborted) {
       item.status = "parsing";
       item.cooldownSeconds = 0;
+      syncActiveItemId(currentRun);
     }
     if (cacheHit) {
-      pacer.refundToken(poolId);
+      refundTokenAndNotify(poolId);
     }
     const [
       { validateMediaEnvelope, withEnvelopeWarnings },
@@ -480,10 +566,9 @@ export function useBatchParser(options: UseBatchParserOptions) {
   async function parseSingleItem(
     item: BatchQueueItem,
     currentRun: number,
+    runSignal: AbortSignal,
   ): Promise<void> {
-    const controller = new AbortController();
-    activeController = controller;
-    activeItemId.value = item.id;
+    if (currentRun !== runSeq || runSignal.aborted) return;
     const startedAt = now();
 
     item.errorMessage = "";
@@ -499,33 +584,90 @@ export function useBatchParser(options: UseBatchParserOptions) {
     const acquirePoolSlot = async (
       poolId: BatchRateLimitPoolId,
     ): Promise<boolean> => {
-      await pacer.acquire(poolId, {
-        signal: controller.signal,
-        onWaitTick: (sec) => {
-          if (currentRun !== runSeq || controller.signal.aborted) return;
-          item.status = "waiting";
-          item.cooldownSeconds = sec;
-          item.stageText =
-            locale.value === "en"
-              ? `Polite rate-limit pacing (${sec}s remaining)…`
-              : `防限流礼貌冷却中（剩余 ${sec}s）…`;
-        },
+      const onWaitTick = (sec: number) => {
+        if (currentRun !== runSeq || runSignal.aborted) return;
+        item.status = "waiting";
+        item.cooldownSeconds = sec;
+        item.stageText =
+          locale.value === "en"
+            ? `Polite rate-limit pacing (${sec}s remaining)…`
+            : `防限流礼貌冷却中（剩余 ${sec}s）…`;
+        syncActiveItemId(currentRun);
+      };
+      await coordinator.waitForPersistedPacing?.(poolId, {
+        signal: runSignal,
+        onWaitTick,
       });
       if (currentRun !== runSeq) return false;
-      if (controller.signal.aborted) {
+      if (runSignal.aborted) {
         item.status = "skipped";
         item.cooldownSeconds = 0;
         item.stageText = locale.value === "en" ? "Paused by user" : "已手动停止";
         return false;
       }
+      await pacer.acquire(poolId, {
+        signal: runSignal,
+        onWaitTick,
+      });
+      if (currentRun !== runSeq) return false;
+      if (runSignal.aborted) {
+        item.status = "skipped";
+        item.cooldownSeconds = 0;
+        item.stageText = locale.value === "en" ? "Paused by user" : "已手动停止";
+        return false;
+      }
+      coordinator.notifyTokenConsumed(poolId);
       item.status = "parsing";
       item.cooldownSeconds = 0;
       item.stageText =
         locale.value === "en"
           ? "Detecting platform & extracting media…"
           : "正在识别链接并提取无水印媒体信息…";
+      syncActiveItemId(currentRun);
       return true;
     };
+
+    /**
+     * Executes a single backend-pool phase under a strict exclusive per-pool lock
+     * (`ClientConcurrency = 1` across same-origin tabs). Callers MUST never nest
+     * two `runWithPool` calls so pool transitions (e.g. TikTok finalize -> parse)
+     * release the original pool lease before acquiring the fallback pool.
+     */
+    const runWithPool = <T>(
+      poolId: BatchRateLimitPoolId,
+      fn: () => Promise<T>,
+    ): Promise<T> =>
+      coordinator.withPoolLock(
+        poolId,
+        {
+          signal: runSignal,
+          onWaitingForLock: () => {
+            if (currentRun !== runSeq || runSignal.aborted) return;
+            item.status = "waiting";
+            item.cooldownSeconds = 0;
+            item.stageText =
+              locale.value === "en"
+                ? "Waiting for active parse in same pool…"
+                : "等待同通道解析完成…";
+            syncActiveItemId(currentRun);
+          },
+        },
+        async () => {
+          if (currentRun !== runSeq || runSignal.aborted) {
+            throw runSignal.reason ?? new DOMException("Aborted", "AbortError");
+          }
+          if (item.status === "waiting") {
+            item.status = "parsing";
+            item.cooldownSeconds = 0;
+            item.stageText =
+              locale.value === "en"
+                ? "Detecting platform & extracting media…"
+                : "正在识别链接并提取无水印媒体信息…";
+            syncActiveItemId(currentRun);
+          }
+          return fn();
+        },
+      );
 
     try {
       item.status = "parsing";
@@ -534,6 +676,7 @@ export function useBatchParser(options: UseBatchParserOptions) {
         locale.value === "en"
           ? "Detecting platform & extracting media…"
           : "正在识别链接并提取无水印媒体信息…";
+      syncActiveItemId(currentRun);
 
       let resolvedMedia: UnifiedMedia | null = null;
       let cacheHit = false;
@@ -547,47 +690,48 @@ export function useBatchParser(options: UseBatchParserOptions) {
             import("../utils/youtube/helperValidation.js"),
             import("../utils/parseHelpers"),
           ]);
-        if (currentRun !== runSeq || controller.signal.aborted) return;
+        if (currentRun !== runSeq || runSignal.aborted) return;
         const videoId = item.youtubeVideoId || extractYouTubeVideoId(item.url);
         if (videoId) {
           const pacedParseYouTube: typeof parseYouTubeViaExtensionFn = async (
             targetVideoId,
             parseOpts,
-          ) => {
-            const acquired = await acquirePoolSlot("youtube_ejs");
-            if (!acquired) {
-              return {
-                ok: false,
-                code: "ABORTED",
-                error: "Aborted",
-              };
-            }
-            const resp = await parseYouTubeViaExtension(
-              targetVideoId,
-              parseOpts,
-            );
-            if (
-              !resp.ok &&
-              (resp.status === 429 || resp.code === "RATE_LIMITED")
-            ) {
-              pacer.recordRateLimit("youtube_ejs", resp.retryAfterSeconds);
-            }
-            return resp;
-          };
+          ) =>
+            runWithPool("youtube_ejs", async () => {
+              const acquired = await acquirePoolSlot("youtube_ejs");
+              if (!acquired) {
+                return {
+                  ok: false,
+                  code: "ABORTED",
+                  error: "Aborted",
+                };
+              }
+              const resp = await parseYouTubeViaExtension(
+                targetVideoId,
+                parseOpts,
+              );
+              if (
+                !resp.ok &&
+                (resp.status === 429 || resp.code === "RATE_LIMITED")
+              ) {
+                recordRateLimitAndNotify("youtube_ejs", resp.retryAfterSeconds);
+              }
+              return resp;
+            });
 
           await runYouTubeHelperParse({
             videoId,
             locale: locale.value,
-            signal: controller.signal,
+            signal: runSignal,
             isCurrent: () =>
-              currentRun === runSeq && !controller.signal.aborted,
+              currentRun === runSeq && !runSignal.aborted,
             pingExtension,
             parseYouTubeViaExtension: pacedParseYouTube,
             onHelperReady: () => {},
             onStageChange: (_stage, text) => {
               if (
                 currentRun === runSeq &&
-                !controller.signal.aborted &&
+                !runSignal.aborted &&
                 item.status === "parsing"
               ) {
                 item.stageText = text;
@@ -629,72 +773,82 @@ export function useBatchParser(options: UseBatchParserOptions) {
             },
           });
         } else {
+          // Non-video YouTube URL (playlist/channel): routes directly to `slow_parse`
+          // without ever touching the `youtube_ejs` lock or bucket.
           const fallbackPool = classifyBatchRateLimitPool({
             platform: item.platform,
             isGeneric: item.isGeneric,
           });
-          if (!(await acquirePoolSlot(fallbackPool))) return;
-          const res = await requestStandardBatchParse(
-            item,
-            item.url,
-            fallbackPool,
-            controller.signal,
-            currentRun,
-          );
+          const res = await runWithPool(fallbackPool, async () => {
+            if (!(await acquirePoolSlot(fallbackPool))) return null;
+            return requestStandardBatchParse(
+              item,
+              item.url,
+              fallbackPool,
+              runSignal,
+              currentRun,
+            );
+          });
+          if (!res) return;
           resolvedMedia = res.media;
           cacheHit = res.cacheHit;
         }
       } else if (clientAssistedKind === "tiktok_helper") {
         const { runTikTokHelperParse } = await import("../utils/parseHelpers");
-        if (currentRun !== runSeq || controller.signal.aborted) return;
+        if (currentRun !== runSeq || runSignal.aborted) return;
         const pacedParseTikTok: typeof parseTikTokViaExtensionFn = async (
           targetUrl,
           parseOpts,
-        ) => {
-          const acquired = await acquirePoolSlot("tiktok_finalize");
-          if (!acquired) {
-            return {
-              ok: false,
-              code: "ABORTED",
-              error: "Aborted",
-            };
-          }
-          const resp = await parseTikTokViaExtension(targetUrl, parseOpts);
-          if (
-            !resp.ok &&
-            (resp.status === 429 || resp.code === "RATE_LIMITED")
-          ) {
-            pacer.recordRateLimit("tiktok_finalize", resp.retryAfterSeconds);
-          }
-          return resp;
-        };
+        ) =>
+          // Releases `tiktok_finalize` lock in `finally` BEFORE returning so any
+          // fallback into `requestStandardParse` acquires `parse` non-nestedly.
+          runWithPool("tiktok_finalize", async () => {
+            const acquired = await acquirePoolSlot("tiktok_finalize");
+            if (!acquired) {
+              return {
+                ok: false,
+                code: "ABORTED",
+                error: "Aborted",
+              };
+            }
+            const resp = await parseTikTokViaExtension(targetUrl, parseOpts);
+            if (
+              !resp.ok &&
+              (resp.status === 429 || resp.code === "RATE_LIMITED")
+            ) {
+              recordRateLimitAndNotify("tiktok_finalize", resp.retryAfterSeconds);
+            }
+            return resp;
+          });
 
         await runTikTokHelperParse({
           url: item.url,
           locale: locale.value,
-          signal: controller.signal,
-          isCurrent: () => currentRun === runSeq && !controller.signal.aborted,
+          signal: runSignal,
+          isCurrent: () => currentRun === runSeq && !runSignal.aborted,
           pingExtension,
           parseTikTokViaExtension: pacedParseTikTok,
           requestStandardParse: async (targetUrl, sig) => {
-            const acquired = await acquirePoolSlot("parse");
-            if (!acquired) {
-              throw new DOMException("Aborted", "AbortError");
-            }
-            const res = await requestStandardBatchParse(
-              item,
-              targetUrl,
-              "parse",
-              sig,
-              currentRun,
-            );
+            const res = await runWithPool("parse", async () => {
+              const acquired = await acquirePoolSlot("parse");
+              if (!acquired) {
+                throw new DOMException("Aborted", "AbortError");
+              }
+              return requestStandardBatchParse(
+                item,
+                targetUrl,
+                "parse",
+                sig,
+                currentRun,
+              );
+            });
             cacheHit = res.cacheHit;
             return res.media;
           },
           onStageChange: (_stage, text) => {
             if (
               currentRun === runSeq &&
-              !controller.signal.aborted &&
+              !runSignal.aborted &&
               item.status === "parsing"
             ) {
               item.stageText = text;
@@ -716,14 +870,17 @@ export function useBatchParser(options: UseBatchParserOptions) {
           platform: item.platform,
           isGeneric: item.isGeneric,
         });
-        if (!(await acquirePoolSlot(stdPool))) return;
-        const res = await requestStandardBatchParse(
-          item,
-          item.url,
-          stdPool,
-          controller.signal,
-          currentRun,
-        );
+        const res = await runWithPool(stdPool, async () => {
+          if (!(await acquirePoolSlot(stdPool))) return null;
+          return requestStandardBatchParse(
+            item,
+            item.url,
+            stdPool,
+            runSignal,
+            currentRun,
+          );
+        });
+        if (!res) return;
         resolvedMedia = res.media;
         cacheHit = res.cacheHit;
       }
@@ -731,7 +888,7 @@ export function useBatchParser(options: UseBatchParserOptions) {
       if (currentRun !== runSeq) {
         return;
       }
-      if (controller.signal.aborted) {
+      if (runSignal.aborted) {
         item.status = "skipped";
         item.cooldownSeconds = 0;
         item.stageText = locale.value === "en" ? "Paused by user" : "已手动停止";
@@ -768,7 +925,7 @@ export function useBatchParser(options: UseBatchParserOptions) {
       if (currentRun !== runSeq) {
         return;
       }
-      if (isUserAbortError(error, controller.signal)) {
+      if (isUserAbortError(error, runSignal)) {
         item.status = "skipped";
         item.cooldownSeconds = 0;
         item.stageText = locale.value === "en" ? "Paused by user" : "已手动停止";
@@ -828,30 +985,79 @@ export function useBatchParser(options: UseBatchParserOptions) {
         typeof errRec?.retryable === "boolean" ? errRec.retryable : undefined;
       item.errorMessage = localized;
     } finally {
-      if (activeController === controller) {
-        activeController = null;
-        if (activeItemId.value === item.id) {
-          activeItemId.value = null;
-        }
-      }
+      syncActiveItemId(currentRun);
     }
   }
 
   async function drainQueue(currentRun: number): Promise<void> {
     isRunning.value = true;
+    const runController = new AbortController();
+    activeRunController = runController;
     void loadParseErrorHelpers().catch(() => {});
 
+    const occupiedLanes = new Set<BatchRateLimitPoolId>();
+    let activeWorkers = 0;
+
     try {
-      while (currentRun === runSeq) {
-        const nextItem = items.value.find((it) => it.status === "queued");
-        if (!nextItem) break;
-        await parseSingleItem(nextItem, currentRun);
-      }
+      await new Promise<void>((resolveQueue) => {
+        let settled = false;
+        const finishIfDone = (): boolean => {
+          if (settled) return true;
+          const staleOrStopped =
+            currentRun !== runSeq || runController.signal.aborted;
+          const hasQueued = items.value.some((it) => it.status === "queued");
+          if (staleOrStopped || (activeWorkers === 0 && !hasQueued)) {
+            settled = true;
+            resolveQueue();
+            return true;
+          }
+          return false;
+        };
+
+        const scheduleMore = (): void => {
+          if (finishIfDone()) return;
+          while (
+            currentRun === runSeq &&
+            !runController.signal.aborted &&
+            activeWorkers < maxGlobalConcurrency
+          ) {
+            const nextItem = items.value.find(
+              (it) =>
+                it.status === "queued" &&
+                !occupiedLanes.has(predictInitialBatchPool(it)),
+            );
+            if (!nextItem) break;
+            const lane = predictInitialBatchPool(nextItem);
+            occupiedLanes.add(lane);
+            activeWorkers++;
+            // Mark parsing synchronously before launching so no sibling scan can pick it twice.
+            nextItem.status = "parsing";
+            syncActiveItemId(currentRun);
+
+            void parseSingleItem(nextItem, currentRun, runController.signal)
+              .finally(() => {
+                occupiedLanes.delete(lane);
+                activeWorkers--;
+                scheduleMore();
+              });
+          }
+          finishIfDone();
+        };
+
+        activeScheduleMore = scheduleMore;
+        runController.signal.addEventListener("abort", () => finishIfDone(), {
+          once: true,
+        });
+        scheduleMore();
+      });
     } finally {
       if (currentRun === runSeq) {
         isRunning.value = false;
         activeItemId.value = null;
-        activeController = null;
+        if (activeRunController === runController) {
+          activeRunController = null;
+        }
+        activeScheduleMore = null;
         if (!hasSkipped.value) {
           wasStopped.value = false;
         }
@@ -874,8 +1080,9 @@ export function useBatchParser(options: UseBatchParserOptions) {
     }
 
     runSeq++;
-    activeController?.abort();
-    activeController = null;
+    activeRunController?.abort();
+    activeRunController = null;
+    activeScheduleMore = null;
     wasStopped.value = false;
     activeFilter.value = "all";
 
@@ -912,8 +1119,9 @@ export function useBatchParser(options: UseBatchParserOptions) {
     if (!isRunning.value) return;
     runSeq++;
     wasStopped.value = true;
-    activeController?.abort();
-    activeController = null;
+    activeRunController?.abort();
+    activeRunController = null;
+    activeScheduleMore = null;
     isRunning.value = false;
     activeItemId.value = null;
     const pausedText = locale.value === "en" ? "Paused — click Resume to continue" : "已停止，可点击继续解析";
@@ -966,6 +1174,8 @@ export function useBatchParser(options: UseBatchParserOptions) {
     if (!isRunning.value) {
       const currentRun = ++runSeq;
       void drainQueue(currentRun);
+    } else {
+      activeScheduleMore?.();
     }
   }
 
@@ -988,16 +1198,21 @@ export function useBatchParser(options: UseBatchParserOptions) {
         count++;
       }
     }
-    if (count > 0 && !isRunning.value) {
-      const currentRun = ++runSeq;
-      void drainQueue(currentRun);
+    if (count > 0) {
+      if (!isRunning.value) {
+        const currentRun = ++runSeq;
+        void drainQueue(currentRun);
+      } else {
+        activeScheduleMore?.();
+      }
     }
   }
 
   function clearAll(): void {
     runSeq++;
-    activeController?.abort();
-    activeController = null;
+    activeRunController?.abort();
+    activeRunController = null;
+    activeScheduleMore = null;
     isRunning.value = false;
     wasStopped.value = false;
     activeItemId.value = null;
@@ -1014,8 +1229,12 @@ export function useBatchParser(options: UseBatchParserOptions) {
         previewDebounceTimer = null;
       }
       runSeq++;
-      activeController?.abort();
-      activeController = null;
+      activeRunController?.abort();
+      activeRunController = null;
+      activeScheduleMore = null;
+      if (ownsCoordinator) {
+        coordinator.dispose();
+      }
     });
   }
 
@@ -1029,6 +1248,7 @@ export function useBatchParser(options: UseBatchParserOptions) {
     isRunning,
     wasStopped,
     activeItemId,
+    activeItemIds,
     hasResults,
     hasSkipped,
     failedOrTimeoutCount,

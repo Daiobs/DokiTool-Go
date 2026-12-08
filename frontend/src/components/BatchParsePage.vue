@@ -174,29 +174,65 @@ const previewHasProfileWarning = computed(() =>
   ),
 );
 
-const activeItem = computed(() =>
-  items.value.find(
-    (it) => it.status === "waiting" || it.status === "parsing",
-  ),
+const parsingItems = computed(() =>
+  items.value.filter((it) => it.status === "parsing"),
+);
+
+const waitingItems = computed(() =>
+  items.value.filter((it) => it.status === "waiting"),
 );
 
 const statusBanner = computed(() => {
   if (!hasResults.value) return null;
   if (isRunning.value) {
-    const cur = activeItem.value;
-    if (cur?.status === "waiting" && cur.cooldownSeconds > 0) {
+    const activeParsing = parsingItems.value;
+    const activeWaiting = waitingItems.value;
+    if (activeParsing.length > 1) {
+      const waitingSuffix =
+        activeWaiting.length > 0
+          ? isEn.value
+            ? ` (${activeWaiting.length} pacing)`
+            : `（另 ${activeWaiting.length} 条等待限流/通道）`
+          : "";
+      return {
+        tone: "indigo" as const,
+        text: isEn.value
+          ? `Parsing ${activeParsing.length} links across independent pools (${completedCount.value}/${stats.value.total} completed)${waitingSuffix}…`
+          : `正在跨通道并行解析 ${activeParsing.length} 条（已完成 ${completedCount.value}/${stats.value.total}）${waitingSuffix}…`,
+      };
+    }
+    if (activeParsing.length === 1) {
+      const cur = activeParsing[0];
+      return {
+        tone: "indigo" as const,
+        text: isEn.value
+          ? `Parsing #${cur.index} (${completedCount.value}/${stats.value.total} completed)${cur.stageText ? ` — ${cur.stageText}` : "…"}`
+          : `正在解析第 ${cur.index} 条（已完成 ${completedCount.value}/${stats.value.total}）${cur.stageText ? ` · ${cur.stageText}` : "…"}`,
+      };
+    }
+    const coolingItem = activeWaiting.find((it) => it.cooldownSeconds > 0);
+    if (coolingItem) {
       return {
         tone: "amber" as const,
         text: isEn.value
-          ? `Rate-limit pacing before item #${cur.index} (${cur.cooldownSeconds}s remaining) — ${completedCount.value}/${stats.value.total} done.`
-          : `防限流礼貌冷却中（第 ${cur.index} 条，剩余 ${cur.cooldownSeconds}s）· 已完成 ${completedCount.value}/${stats.value.total}。`,
+          ? `Rate-limit pacing before item #${coolingItem.index} (${coolingItem.cooldownSeconds}s remaining) — ${completedCount.value}/${stats.value.total} done.`
+          : `防限流礼貌冷却中（第 ${coolingItem.index} 条，剩余 ${coolingItem.cooldownSeconds}s）· 已完成 ${completedCount.value}/${stats.value.total}。`,
+      };
+    }
+    const waitingLockItem = activeWaiting[0];
+    if (waitingLockItem) {
+      return {
+        tone: "amber" as const,
+        text: isEn.value
+          ? `Waiting for active parse in same pool before item #${waitingLockItem.index} (${completedCount.value}/${stats.value.total} done)…`
+          : `等待同通道解析完成后继续第 ${waitingLockItem.index} 条（已完成 ${completedCount.value}/${stats.value.total}）…`,
       };
     }
     return {
       tone: "indigo" as const,
       text: isEn.value
-        ? `Parsing sequentially (${completedCount.value}/${stats.value.total} completed)${cur?.stageText ? ` — ${cur.stageText}` : "…"}`
-        : `正在逐条解析（已完成 ${completedCount.value}/${stats.value.total}）${cur?.stageText ? ` · ${cur.stageText}` : "…"}`,
+        ? `Parsing batch (${completedCount.value}/${stats.value.total} completed)…`
+        : `正在解析队列（已完成 ${completedCount.value}/${stats.value.total}）…`,
     };
   }
   if (wasStopped.value && hasSkipped.value) {
@@ -511,9 +547,12 @@ function statusBadgeLabel(item: BatchQueueItem): string {
     case "queued":
       return isEn.value ? "Queued" : "排队中";
     case "waiting":
-      return isEn.value
-        ? `Pacing ${item.cooldownSeconds}s`
-        : `冷却 ${item.cooldownSeconds}s`;
+      if (item.cooldownSeconds > 0) {
+        return isEn.value
+          ? `Pacing ${item.cooldownSeconds}s`
+          : `冷却 ${item.cooldownSeconds}s`;
+      }
+      return isEn.value ? "Waiting…" : "等待通道…";
     case "parsing":
       return isEn.value ? "Parsing…" : "解析中…";
     case "success":
@@ -659,8 +698,8 @@ function markCoverBroken(id: string): void {
       <p class="mt-2.5 text-sm sm:text-base text-slate-600 dark:text-slate-400 max-w-2xl mx-auto">
         {{
           isEn
-            ? `One link per line, up to ${BATCH_MAX_URLS} links per batch — parsed sequentially with independent status per item.`
-            : `一行一个链接，一次最多 ${BATCH_MAX_URLS} 条；逐条解析并保留每条素材的独立状态。`
+            ? `One link per line, up to ${BATCH_MAX_URLS} links per batch — independent platforms parse in parallel with rate-limit pacing.`
+            : `一行一个链接，一次最多 ${BATCH_MAX_URLS} 条；跨平台智能并行解析并保留每条素材的独立状态。`
         }}
       </p>
 
@@ -1199,8 +1238,8 @@ function markCoverBroken(id: string): void {
               item.stageText ||
               (item.status === "queued"
                 ? isEn
-                  ? "Waiting in sequential queue…"
-                  : "已在单队列排队等待解析…"
+                  ? "Waiting in queue…"
+                  : "正在排队等待解析…"
                 : isEn
                   ? "Processing…"
                   : "正在处理…")

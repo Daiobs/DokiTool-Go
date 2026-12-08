@@ -376,7 +376,7 @@ function makeVideoEnvelope(id, platform = "douyin", url = "https://cdn.example.c
   };
 }
 
-test("useBatchParser enforces concurrency=1, handles Stop->Skipped->Resume, single-item retry, timeout, cache refund, and YouTube extension honesty", async () => {
+test("useBatchParser enforces per-pool concurrency=1, runs independent YouTube pool without HoL block, handles Stop->Skipped->Resume, single-item retry, timeout, cache refund, and YouTube extension honesty", async () => {
   const locale = ref("zh-CN");
   const extensionState = ref({
     connected: false,
@@ -425,12 +425,15 @@ test("useBatchParser enforces concurrency=1, handles Stop->Skipped->Resume, sing
           }
           return { payload: makeVideoEnvelope("222", "douyin", "https://cdn.example.com/222.mp4"), cacheHit: false };
         }
-        // Hold 3rd item so we can test Stop -> Skipped -> Resume
+        // Hold 3rd item so we can test Stop -> Skipped -> Resume across in-flight #3 and queued same-pool #4
         if (url.includes("3333333333333333333") && resolvers.length === 0) {
           await new Promise((resolve, reject) => {
             resolvers.push(resolve);
             signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
           });
+        }
+        if (url.includes("4444444444444444444")) {
+          return { payload: makeVideoEnvelope("444", "douyin", "https://cdn.example.com/444.mp4"), cacheHit: true };
         }
         return { payload: makeVideoEnvelope("333", "douyin", "https://cdn.example.com/333.mp4"), cacheHit: true };
       } finally {
@@ -443,42 +446,46 @@ test("useBatchParser enforces concurrency=1, handles Stop->Skipped->Resume, sing
     "https://www.douyin.com/video/1111111111111111111",
     "https://www.douyin.com/video/2222222222222222222",
     "https://www.douyin.com/video/3333333333333333333",
+    "https://www.douyin.com/video/4444444444444444444",
     "https://youtu.be/dQw4w9WgXcQ",
   ].join("\n");
 
   const extracted = batch.startBatch(input);
-  assert.equal(extracted.items.length, 4);
+  assert.equal(extracted.items.length, 5);
 
-  // Wait until item #3 is actively parsing (blocked on our resolver)
-  for (let i = 0; i < 40 && batch.items.value[2].status !== "parsing"; i++) {
+  // Wait until item #3 is actively parsing (blocked on our resolver) and independent YouTube #5 has settled
+  for (let i = 0; i < 40 && (batch.items.value[2].status !== "parsing" || batch.items.value[4].status !== "failed"); i++) {
     await new Promise((r) => setTimeout(r, 10));
   }
-  assert.equal(maxInFlight, 1, "batch queue must strictly enforce concurrency = 1");
+  assert.equal(maxInFlight, 1, "same-pool parse queue must strictly enforce concurrency = 1");
   assert.equal(batch.items.value[0].status, "success");
   assert.equal(batch.items.value[0].cacheHit, true);
   assert.equal(batch.items.value[1].status, "timeout");
   assert.equal(batch.items.value[2].status, "parsing");
   assert.equal(batch.items.value[3].status, "queued");
+  assert.equal(batch.items.value[4].status, "failed");
+  assert.equal(batch.items.value[4].errorCode, "HELPER_REQUIRED");
+  assert.equal(batch.items.value[4].extensionAction, "install");
 
-  // Stop mid-batch -> items #3 and #4 become skipped; #1 & #2 preserved
+  // Stop mid-batch -> items #3 (parsing) and #4 (queued) become skipped; #1, #2 & #5 preserved
   batch.stopBatch();
   assert.equal(batch.isRunning.value, false);
   assert.equal(batch.items.value[0].status, "success");
   assert.equal(batch.items.value[1].status, "timeout");
   assert.equal(batch.items.value[2].status, "skipped");
   assert.equal(batch.items.value[3].status, "skipped");
+  assert.equal(batch.items.value[4].status, "failed");
   assert.equal(batch.hasSkipped.value, true);
 
-  // Resume -> parses skipped items #3 (succeeds) and #4 (YouTube without extension -> honest failed + install CTA)
+  // Resume -> parses skipped same-pool items #3 and #4 sequentially
   batch.resumeBatch();
   for (let i = 0; i < 60 && batch.isRunning.value; i++) {
     await new Promise((r) => setTimeout(r, 10));
   }
   assert.equal(batch.isRunning.value, false);
+  assert.equal(maxInFlight, 1, "resumed same-pool items must maintain concurrency = 1");
   assert.equal(batch.items.value[2].status, "success");
-  assert.equal(batch.items.value[3].status, "failed");
-  assert.equal(batch.items.value[3].errorCode, "HELPER_REQUIRED");
-  assert.equal(batch.items.value[3].extensionAction, "install");
+  assert.equal(batch.items.value[3].status, "success");
 
   // Single-item retry on timed-out item #2 -> now succeeds
   batch.retryItem(batch.items.value[1].id);
@@ -486,20 +493,20 @@ test("useBatchParser enforces concurrency=1, handles Stop->Skipped->Resume, sing
     await new Promise((r) => setTimeout(r, 10));
   }
   assert.equal(batch.items.value[1].status, "success");
-  assert.equal(batch.stats.value.success, 3);
+  assert.equal(batch.stats.value.success, 4);
   assert.equal(batch.stats.value.failed, 1);
   assert.equal(batch.stats.value.timeout, 0);
 
   // Export formats only include genuinely succeeded items (zero helper_required placeholder leaks!)
   const urlsExport = batch.buildExportText("urls");
-  assert.equal(urlsExport.split("\n").length, 3);
+  assert.equal(urlsExport.split("\n").length, 4);
   assert.equal(urlsExport.includes("helper_required"), false);
   const mdExport = batch.buildExportText("markdown");
   assert.ok(mdExport.includes("[Demo 111](https://cdn.example.com/111.mp4)"));
   const aria2Export = batch.buildExportText("aria2");
   assert.ok(aria2Export.includes("  out=Demo 111.mp4"));
   const jsonExport = JSON.parse(batch.buildExportText("json"));
-  assert.equal(jsonExport.count, 3);
+  assert.equal(jsonExport.count, 4);
 });
 
 test("analyzeBatchMedia classifies pure-web vs extension-required vs extension-ready honestly and filters work", () => {
@@ -1023,7 +1030,8 @@ test("useBatchParser acquires exact backend pools on TikTok fallback & YouTube n
   // Item 1 (YT video without extension) must NOT consume `youtube_ejs`;
   // Item 2 (YT playlist -> /api/parse) must acquire `slow_parse`;
   // Item 3 (TikTok without extension -> /api/parse) must acquire `parse`.
-  assert.deepEqual(acquiredPools, ["slow_parse", "parse"]);
+  // Both independent pools may acquire concurrently, so compare sorted multiset.
+  assert.deepEqual([...acquiredPools].sort(), ["parse", "slow_parse"]);
   assert.deepEqual(consumedPools, []);
 });
 
