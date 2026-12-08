@@ -9,6 +9,9 @@ import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
 import { build as viteBuild } from "vite";
 import vue from "@vitejs/plugin-vue";
+import { createSSRApp, h } from "vue";
+import { renderToString } from "@vue/server-renderer";
+import { loadSfc } from "./helpers/loadSfc.mjs";
 
 import {
   DOKITOOL_EXTENSION_MANIFEST_KEY,
@@ -23,8 +26,18 @@ import {
 } from "../scripts/check-extension-release-baseline.mjs";
 import { runArchitectureBoundaryCheck } from "../scripts/check-architecture-boundaries.mjs";
 import { EXTENSION_RELEASE_ID } from "../src/core/extensionIdentity.ts";
-import { LATEST_EXTENSION_VERSION } from "../src/core/extensionRelease.ts";
+import {
+  LATEST_EXTENSION_VERSION,
+  buildExtensionDownloadFilename,
+  createCompiledDownloadableExtensionRelease,
+  evaluateExtensionVersionRelation,
+  parseExtensionVersionPayload,
+  resolveDownloadableExtensionRelease,
+  resolveEffectiveLatestExtensionVersion,
+} from "../src/core/extensionRelease.ts";
+import { useExtensionRuntime } from "../src/composables/useExtensionRuntime.ts";
 import { createExtensionTaskStateMapper } from "../src/composables/download/extensionTaskStateMapper.ts";
+import { formatDownloadText } from "../src/utils/downloadI18n.ts";
 import {
   OWNER_CAPSULE_EXCLUDED_CONTENT_BOUNDARY_CODES,
   OWNER_CAPSULE_EXCLUDED_NON_UPSTREAM_CODES,
@@ -1191,4 +1204,346 @@ print(json.dumps(mod.compute_extension_zip_content_hashes(Path(sys.argv[2]))))
   } finally {
     await fsp.rm(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("D3-B (R190-03): three-state bidirectional rollback sync binds filename/SHA-256/size atomically and never prompts ahead users to downgrade", async () => {
+  const sha14 = "a".repeat(64);
+  const sha13 = "b".repeat(64);
+  const sha12 = "c".repeat(64);
+  const origin = "https://snap.dokitool.com";
+
+  // 1) Pure bidirectional version & relation contracts
+  assert.equal(resolveEffectiveLatestExtensionVersion("0.1.13", "0.1.14"), "0.1.14");
+  assert.equal(resolveEffectiveLatestExtensionVersion("0.1.14", "0.1.13"), "0.1.13");
+  assert.equal(resolveEffectiveLatestExtensionVersion("0.1.14", "bad-ver"), "0.1.14");
+  assert.equal(resolveEffectiveLatestExtensionVersion("0.1.14", null), "0.1.14");
+
+  assert.equal(evaluateExtensionVersionRelation("0.1.14", "0.1.13", false), "disconnected");
+  assert.equal(evaluateExtensionVersionRelation("0.1.12", "0.1.13", true), "outdated");
+  assert.equal(evaluateExtensionVersionRelation("0.1.13", "0.1.13", true), "current");
+  assert.equal(evaluateExtensionVersionRelation("0.1.14", "0.1.13", true), "ahead");
+  assert.equal(evaluateExtensionVersionRelation("invalid", "0.1.13", true), "current");
+  assert.equal(buildExtensionDownloadFilename("0.1.13"), "dokitool-chrome-extension-v0.1.13.zip");
+  assert.equal(buildExtensionDownloadFilename("invalid"), "dokitool-chrome-extension.zip");
+
+  // parseExtensionVersionPayload strictly parses optional positive safe integer size_bytes
+  const parsedWithSize = parseExtensionVersionPayload(
+    {
+      version: "0.1.13",
+      download_url: "/helper/dokitool-chrome-extension.zip",
+      sha256: sha13.toUpperCase(),
+      size_bytes: 545381,
+    },
+    origin,
+  );
+  assert.deepEqual(parsedWithSize, {
+    version: "0.1.13",
+    downloadUrl: `${origin}/helper/dokitool-chrome-extension.zip`,
+    sha256: sha13,
+    sizeBytes: 545381,
+  });
+  const parsedBadSize = parseExtensionVersionPayload(
+    {
+      version: "0.1.13",
+      download_url: "/helper/dokitool-chrome-extension.zip",
+      sha256: sha13,
+      size_bytes: -12,
+    },
+    origin,
+  );
+  assert.equal(parsedBadSize?.version, "0.1.13");
+  assert.equal("sizeBytes" in (parsedBadSize || {}), false);
+
+  // Atomic tuple transitions: upgrade, rollback, legacy-omitted-field clearing, invalid fail-safe
+  const compiled14 = createCompiledDownloadableExtensionRelease({
+    version: "0.1.14",
+    sha256: sha14,
+    sizeBytes: 560000,
+  });
+  assert.equal(compiled14.filename, "dokitool-chrome-extension-v0.1.14.zip");
+  assert.equal(compiled14.source, "compiled");
+
+  const rolledBack13 = resolveDownloadableExtensionRelease(compiled14, parsedWithSize);
+  assert.deepEqual(rolledBack13, {
+    version: "0.1.13",
+    downloadUrl: "/helper/dokitool-chrome-extension.zip",
+    filename: "dokitool-chrome-extension-v0.1.13.zip",
+    sha256: sha13,
+    sizeBytes: 545381,
+    source: "live",
+  });
+
+  // Legacy rollback payload without size_bytes or sha256 MUST clear stale 0.1.13/0.1.14 metadata!
+  const legacyRollback12 = resolveDownloadableExtensionRelease(rolledBack13, {
+    version: "0.1.12",
+    downloadUrl: `${origin}/helper/dokitool-chrome-extension.zip`,
+  });
+  assert.equal(legacyRollback12.version, "0.1.12");
+  assert.equal(legacyRollback12.filename, "dokitool-chrome-extension-v0.1.12.zip");
+  assert.equal(legacyRollback12.sha256, "");
+  assert.equal(legacyRollback12.sizeBytes, null);
+
+  // Same-version SHA change without size_bytes clears stale sizeBytes
+  const sameVerNewSha = resolveDownloadableExtensionRelease(rolledBack13, {
+    version: "0.1.13",
+    downloadUrl: `${origin}/helper/dokitool-chrome-extension.zip`,
+    sha256: sha12,
+  });
+  assert.equal(sameVerNewSha.sha256, sha12);
+  assert.equal(sameVerNewSha.sizeBytes, null);
+
+  // Invalid / null remote preserves previous release atomically
+  assert.deepEqual(resolveDownloadableExtensionRelease(rolledBack13, null), rolledBack13);
+
+  // 2) Live useExtensionRuntime long-lived tab counterfactual (0.1.14 tab -> rollback 0.1.13 -> legacy 0.1.12 -> error)
+  const prevWin = globalThis.window;
+  globalThis.window = { location: { origin } };
+  const responses = [
+    () =>
+      new Response(
+        JSON.stringify({
+          version: "0.1.13",
+          download_url: "/helper/dokitool-chrome-extension.zip",
+          sha256: sha13,
+          size_bytes: 545381,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    () =>
+      new Response(
+        JSON.stringify({
+          version: "0.1.12",
+          download_url: "/helper/dokitool-chrome-extension.zip",
+          sha256: sha12,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    () => new Response("upstream error", { status: 503 }),
+  ];
+  let fetchStep = 0;
+  const runtime = useExtensionRuntime({
+    initialVersion: "0.1.14",
+    initialSha256: sha14,
+    initialZipBytes: 560000,
+    pingImpl: async () => ({
+      connected: true,
+      version: "0.1.14",
+      extensionId: EXTENSION_RELEASE_ID,
+      capabilities: ["dash_mux", "direct_download", "youtube_parse", "youtube_mux"],
+      useSaveFilePicker: false,
+    }),
+    fetchImpl: async () => responses[Math.min(fetchStep++, responses.length - 1)](),
+  });
+  try {
+    await runtime.probeExtension();
+    assert.equal(runtime.extensionState.value.version, "0.1.14");
+    assert.equal(runtime.latestExtensionVersion.value, "0.1.14");
+    assert.equal(runtime.latestExtensionSha256.value, sha14);
+    assert.equal(runtime.latestExtensionZipBytes.value, 560000);
+
+    // Server rolls back 0.1.14 -> 0.1.13: downloadable tuple switches atomically, installed state untouched
+    await runtime.refreshLatestExtensionVersion({ force: true });
+    assert.equal(runtime.latestExtensionVersion.value, "0.1.13");
+    assert.equal(runtime.latestExtensionSha256.value, sha13);
+    assert.equal(runtime.latestExtensionZipBytes.value, 545381);
+    assert.equal(runtime.downloadableRelease.value.filename, "dokitool-chrome-extension-v0.1.13.zip");
+    assert.equal(runtime.downloadableRelease.value.source, "live");
+    assert.equal(runtime.extensionState.value.version, "0.1.14");
+
+    // Legacy rollback to 0.1.12 without size_bytes clears stale 545381 to null
+    await runtime.refreshLatestExtensionVersion({ force: true });
+    assert.equal(runtime.latestExtensionVersion.value, "0.1.12");
+    assert.equal(runtime.latestExtensionSha256.value, sha12);
+    assert.equal(runtime.latestExtensionZipBytes.value, null);
+    assert.equal(runtime.extensionState.value.version, "0.1.14");
+
+    // Network/HTTP 503 failure retains previous valid 0.1.12 state without corruption
+    await runtime.refreshLatestExtensionVersion({ force: true });
+    assert.equal(runtime.latestExtensionVersion.value, "0.1.12");
+    assert.equal(runtime.latestExtensionSha256.value, sha12);
+    assert.equal(runtime.latestExtensionZipBytes.value, null);
+  } finally {
+    runtime.dispose();
+    globalThis.window = prevWin;
+  }
+
+  // 3) Mounted SFC anti-downgrade & atomic filename/SHA-256 verification
+  const appIconStub = { default: { render: (_, { attrs }) => h("i", attrs) } };
+  const HeaderNav = await loadSfc(
+    new URL("../src/components/HeaderNav.vue", import.meta.url),
+    {
+      modules: {
+        "./AppIcon.vue": appIconStub,
+        "./BrandWordmark.vue": { default: { render: () => h("span", "DokiTool") } },
+      },
+    },
+  );
+  const headerAheadHtml = await renderToString(
+    createSSRApp({
+      render: () =>
+        h(HeaderNav, {
+          locale: "zh-CN",
+          extensionConnected: true,
+          extensionVersion: "0.1.14",
+          latestExtensionVersion: "0.1.13",
+        }),
+    }),
+  );
+  assert.ok(headerAheadHtml.includes('data-extension-connected="true"'));
+  assert.equal(headerAheadHtml.includes("data-extension-outdated"), false);
+  assert.equal(headerAheadHtml.includes("有新版"), false);
+
+  const headerOutdatedHtml = await renderToString(
+    createSSRApp({
+      render: () =>
+        h(HeaderNav, {
+          locale: "zh-CN",
+          extensionConnected: true,
+          extensionVersion: "0.1.12",
+          latestExtensionVersion: "0.1.13",
+        }),
+    }),
+  );
+  assert.ok(headerOutdatedHtml.includes('data-extension-outdated="true"'));
+  assert.ok(headerOutdatedHtml.includes("有新版 v0.1.13"));
+
+  const ExtensionDownloadModal = await loadSfc(
+    new URL("../src/components/ExtensionDownloadModal.vue", import.meta.url),
+  );
+  const renderModal = async (props) => {
+    const ctx = {};
+    await renderToString(createSSRApp({ render: () => h(ExtensionDownloadModal, props) }), ctx);
+    return String(ctx.teleports?.body || "");
+  };
+  for (const [locale, expectedSnippet] of [
+    ["zh-CN", "无需降级"],
+    ["en", "no downgrade"],
+  ]) {
+    const modalAhead = await renderModal({
+      locale,
+      extensionConnected: true,
+      extensionVersion: "0.1.14",
+      latestExtensionVersion: "0.1.13",
+      latestExtensionSha256: sha13,
+    });
+    assert.ok(modalAhead.includes('data-extension-modal-mode="install"'));
+    assert.ok(modalAhead.includes('data-extension-version-relation="ahead"'));
+    assert.ok(modalAhead.includes("data-extension-up-to-date"));
+    assert.ok(modalAhead.includes(expectedSnippet));
+    assert.ok(modalAhead.includes('download="dokitool-chrome-extension-v0.1.13.zip"'));
+    assert.ok(modalAhead.includes(sha13));
+    assert.equal(modalAhead.includes("dokitool-chrome-extension-v0.1.14.zip"), false);
+    assert.equal(modalAhead.includes("data-extension-overwrite-tip"), false);
+  }
+  const modalOutdated = await renderModal({
+    locale: "zh-CN",
+    extensionConnected: true,
+    extensionVersion: "0.1.12",
+    latestExtensionVersion: "0.1.13",
+    latestExtensionSha256: sha13,
+  });
+  assert.ok(modalOutdated.includes('data-extension-modal-mode="upgrade"'));
+  assert.ok(modalOutdated.includes('data-extension-version-relation="outdated"'));
+  assert.ok(modalOutdated.includes("从 v0.1.12 升级至 v0.1.13"));
+
+  const ExtensionGuidePage = await loadSfc(
+    new URL("../src/components/ExtensionGuidePage.vue", import.meta.url),
+    { modules: { "./AppIcon.vue": appIconStub } },
+  );
+  const guideAheadHtml = await renderToString(
+    createSSRApp({
+      render: () =>
+        h(ExtensionGuidePage, {
+          locale: "zh-CN",
+          extensionConnected: true,
+          extensionVersion: "0.1.14",
+          latestExtensionVersion: "0.1.13",
+          latestExtensionSha256: sha13,
+          extensionZipBytes: null,
+        }),
+    }),
+  );
+  assert.ok(guideAheadHtml.includes('data-extension-guide-status="connected"'));
+  assert.ok(guideAheadHtml.includes('data-extension-version-relation="ahead"'));
+  assert.ok(guideAheadHtml.includes("无需降级"));
+  assert.ok(guideAheadHtml.includes('download="dokitool-chrome-extension-v0.1.13.zip"'));
+  assert.ok(guideAheadHtml.includes(sha13));
+  assert.equal(guideAheadHtml.includes("dokitool-chrome-extension-v0.1.14.zip"), false);
+  assert.equal(guideAheadHtml.includes("547 KB"), false);
+
+  const CapabilityUpgradeNotice = await loadSfc(
+    new URL("../src/components/result/CapabilityUpgradeNotice.vue", import.meta.url),
+    { modules: { "../AppIcon.vue": appIconStub } },
+  );
+  const noticeAheadZh = await renderToString(
+    createSSRApp({
+      render: () =>
+        h(CapabilityUpgradeNotice, {
+          open: true,
+          isClientMounted: false,
+          mode: "client_session",
+          locale: "zh-CN",
+          latestExtensionVersion: "0.1.13",
+          youtubeHelper: {
+            status: "outdated",
+            extensionVersion: "0.1.14",
+            min_version: "0.1.15",
+          },
+        }),
+    }),
+  );
+  assert.ok(noticeAheadZh.includes('data-upgrade-reason="capability_unavailable"'));
+  assert.ok(noticeAheadZh.includes("无需降级"));
+  assert.equal(noticeAheadZh.includes("升级 DokiTool 扩展至"), false);
+
+  const noticeOutdatedEn = await renderToString(
+    createSSRApp({
+      render: () =>
+        h(CapabilityUpgradeNotice, {
+          open: true,
+          isClientMounted: false,
+          mode: "client_session",
+          locale: "en",
+          latestExtensionVersion: "0.1.13",
+          youtubeHelper: {
+            status: "outdated",
+            extensionVersion: "0.1.12",
+            min_version: "0.1.13",
+          },
+        }),
+    }),
+  );
+  assert.ok(noticeOutdatedEn.includes('data-upgrade-reason="outdated_extension"'));
+  assert.ok(noticeOutdatedEn.includes("Upgrade DokiTool Extension to v0.1.13"));
+
+  // 4) extensionTaskStateMapper anti-downgrade guard (ahead=0.1.14 vs hosted=0.1.13 vs outdated=0.1.12)
+  const updates = [];
+  const toasts = [];
+  let modalPrompts = 0;
+  const mapper = createExtensionTaskStateMapper({
+    videoStore: { updateDownload: (id, patch) => updates.push({ id, patch }) },
+    getLocale: () => "zh-CN",
+    t: (key, params) => formatDownloadText(key, "zh-CN", params),
+    showToast: (message, type) => toasts.push({ message, type }),
+    onRequireExtension: () => {
+      modalPrompts++;
+    },
+    taskFor: () => undefined,
+    ownsTask: () => true,
+    refreshable: () => false,
+    unconfirmedExtTasks: new Map(),
+    getLatestExtensionVersion: () => "0.1.13",
+  });
+
+  mapper.markExtensionUpgradeRequired(101, "UNSUPPORTED_CAPABILITY", "0.1.14");
+  assert.equal(modalPrompts, 0, "ahead user (0.1.14 >= hosted 0.1.13) must NOT receive downgrade modal prompt");
+  assert.equal(updates[0].patch.statusMessage.key, "status_ext_failed");
+  assert.equal(updates[0].patch.errorMessage.key, "toast_ext_capability_unavailable");
+  assert.ok(toasts[0].message.includes("无需降级"));
+
+  mapper.markExtensionUpgradeRequired(102, "UNSUPPORTED_CAPABILITY", "0.1.12");
+  assert.equal(modalPrompts, 1, "genuinely outdated user (0.1.12 < hosted 0.1.13) MUST receive upgrade prompt");
+  assert.equal(updates[1].patch.statusMessage.key, "status_ext_outdated");
+  assert.equal(updates[1].patch.errorMessage.key, "toast_ext_upgrade_required");
+  assert.ok(toasts[1].message.includes("v0.1.13"));
 });

@@ -2647,6 +2647,23 @@ async function runHttpChecks({ client, target, manifestData, skipHttpChecks }) {
         if (zipSha && manifestZipSha && zipSha !== manifestZipSha) {
           fails.push("extension-version.json sha256 mismatch vs release-manifest");
         }
+        if (obj?.size_bytes !== undefined) {
+          if (!Number.isSafeInteger(obj.size_bytes) || obj.size_bytes <= 0) {
+            fails.push("invalid size_bytes format");
+          } else {
+            const manifestZipSize =
+              manifestData?.artifacts?.["dokitool-chrome-extension.zip"]?.size_bytes;
+            if (
+              Number.isSafeInteger(manifestZipSize) &&
+              manifestZipSize > 0 &&
+              obj.size_bytes !== manifestZipSize
+            ) {
+              fails.push(
+                `extension-version.json size_bytes (${obj.size_bytes}) != release-manifest (${manifestZipSize})`,
+              );
+            }
+          }
+        }
         const manifestExtVer =
           typeof manifestData?.extension_version === "string"
             ? manifestData.extension_version.trim()

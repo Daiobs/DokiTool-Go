@@ -224,7 +224,7 @@ test("useMediaDownload blocks browser_fetch=blocked without extension (0 Web fet
     assert.equal(store.downloads.length, 0, "placeholder task must be removed");
     assert.equal(toasts.length, 1);
 
-    // Case 2: Outdated extension (< 4.6.0) connected -> ping succeeds, enqueue returns UNWHITELISTED_CDN -> upgrade toast + callback
+    // Case 2: Outdated extension (< LATEST_EXTENSION_VERSION) connected -> ping succeeds, enqueue returns UNWHITELISTED_CDN -> upgrade toast + callback
     const sentMessages = [];
     globalThis.chrome = {
       runtime: {
@@ -235,7 +235,7 @@ test("useMediaDownload blocks browser_fetch=blocked without extension (0 Web fet
             cb({
               ok: true,
               data: {
-                version: "4.5.2",
+                version: "0.0.9",
                 capabilities: ["direct_download"],
               },
             });
@@ -302,11 +302,13 @@ test("CapabilityUpgradeNotice renders bilingual extension_direct copy", async ()
   const require = createRequire(import.meta.url);
   const resultI18n = await import("../src/components/result/resultI18n.ts");
   const capabilityHub = await import("../src/core/capabilityHub.ts");
+  const extensionRelease = await import("../src/core/extensionRelease.ts");
   new Function("require", "module", "exports", js.code)(
     (id) => {
       if (id === "../AppIcon.vue") return { default: { render: () => h("i") } };
       if (id === "./resultI18n") return resultI18n;
       if (id === "../../core/capabilityHub") return capabilityHub;
+      if (id === "../../core/extensionRelease") return extensionRelease;
       return require(id);
     },
     mod,

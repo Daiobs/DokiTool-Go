@@ -180,6 +180,7 @@ export type DownloadMessageKey =
   | "toast_route_switched"
   | "toast_ext_saved"
   | "toast_ext_upgrade_required"
+  | "toast_ext_capability_unavailable"
   | "toast_ext_protected_source"
   | "toast_open_folder_failed"
   | "toast_archive_done"
@@ -488,6 +489,10 @@ const MESSAGE_TEMPLATES: Record<DownloadMessageKey, { zh: string; en: string }> 
   toast_ext_upgrade_required: {
     zh: "扩展版本过旧，请升级至最新版 v{version} 后重试",
     en: "Chrome extension is outdated — upgrade to v{version} and retry.",
+  },
+  toast_ext_capability_unavailable: {
+    zh: "当前已连接扩展（v{installed}）已不低于站点托管版本（v{hosted}），暂不支持该下载能力，无需降级安装",
+    en: "Connected extension (v{installed}) is already at or above the hosted package (v{hosted}); this download capability is unavailable — no downgrade needed.",
   },
   toast_ext_protected_source: {
     zh: "该视频源受防盗链保护，请安装或启用最新版 DokiTool Chrome 扩展以零中转直下",

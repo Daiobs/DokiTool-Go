@@ -26,6 +26,7 @@ import {
   VISIBILITY_VERSION_CHECK_COOLDOWN_MS,
   useExtensionRuntime,
 } from "./composables/useExtensionRuntime";
+import { buildExtensionDownloadFilename } from "./core/extensionRelease";
 import { refreshPlatformCatalog } from "./utils/platforms";
 import {
   homeInitialStateKey,
@@ -164,9 +165,9 @@ const ExtensionDownloadModal = defineAsyncComponent({
                 "a",
                 {
                   href: "/helper/dokitool-chrome-extension.zip",
-                  download: latestExtensionVersion.value
-                    ? `dokitool-chrome-extension-v${latestExtensionVersion.value}.zip`
-                    : "dokitool-chrome-extension.zip",
+                  download: buildExtensionDownloadFilename(
+                    latestExtensionVersion.value,
+                  ),
                   class:
                     "rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-700",
                 },
@@ -683,6 +684,7 @@ const focusHeroInput = () => {
 const resultAnchorRef = ref(null);
 const extRuntime = useExtensionRuntime({
   initialSha256: initialState.extensionSha256 || "",
+  initialZipBytes: initialState.extensionZipBytes ?? null,
   onStateChange: (state) => {
     void import("./downloads/saveFilePicker")
       .then(({ syncWebSaveFilePickerPreference }) =>
@@ -697,7 +699,8 @@ const extensionState = extRuntime.extensionState;
 const latestExtensionVersion = extRuntime.latestExtensionVersion;
 const latestExtensionSha256 =
   extRuntime.latestExtensionSha256 ?? ref(initialState.extensionSha256 || "");
-const extensionZipBytes = ref(initialState.extensionZipBytes ?? null);
+const extensionZipBytes =
+  extRuntime.latestExtensionZipBytes ?? ref(initialState.extensionZipBytes ?? null);
 const extensionConnected = computed(() => extensionState.value.connected);
 const extensionVersion = computed(() => extensionState.value.version);
 
@@ -1442,7 +1445,7 @@ onUnmounted(() => {
             <div class="flex shrink-0 flex-wrap items-center gap-2">
               <a
                 href="/helper/dokitool-chrome-extension.zip"
-                :download="latestExtensionVersion ? `dokitool-chrome-extension-v${latestExtensionVersion}.zip` : 'dokitool-chrome-extension.zip'"
+                :download="buildExtensionDownloadFilename(latestExtensionVersion)"
                 class="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white"
               >
                 {{ locale === "en" ? "Download (.zip)" : "直接下载 (.zip)" }}

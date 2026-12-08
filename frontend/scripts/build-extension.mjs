@@ -1345,6 +1345,7 @@ export async function buildExtension({
       version: verification.manifest.version,
       download_url: "/helper/dokitool-chrome-extension.zip",
       sha256: packaged.sha256,
+      size_bytes: packaged.sizeBytes,
     };
     versionMetaPath = path.join(
       path.dirname(resolvedZipOut),

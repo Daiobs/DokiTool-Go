@@ -291,6 +291,7 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
     return (async () => {
       let extTaskId: string | null = null;
       let cancelListener: (() => void) | null = null;
+      let observedInstalledVersion = "";
       try {
         const bridge = await loadExtensionBridge();
         ensureBridgeReconnectSubscription(bridge);
@@ -300,6 +301,7 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
         if (params.verifyRequiredCapability) {
           const requiredCap = WEB_ENQUEUE_KIND_TO_CAPABILITY[payload.kind];
           const extState = await pingExtensionForDownload(bridge);
+          observedInstalledVersion = extState.version;
           checkAbort(controller.signal);
           if (!ownsTask(id, controller)) return false;
           if (!extState.connected) {
@@ -365,7 +367,11 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
               }
               return await params.onBridgeUnavailable();
             }
-            markExtensionUpgradeRequired(id, "UNSUPPORTED_CAPABILITY");
+            markExtensionUpgradeRequired(
+              id,
+              "UNSUPPORTED_CAPABILITY",
+              extState.version,
+            );
             return false;
           }
         }
@@ -392,6 +398,10 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
 
         const enq = await bridge.enqueueMediaViaExtension(payload);
         if (!enq.ok) {
+          const fallbackInstalledVersion =
+            observedInstalledVersion ||
+            bridge.getLatestExtensionBridgeState?.().version ||
+            "";
           bridge.invalidateExtensionPingCache();
           checkAbort(controller.signal);
           if (!ownsTask(id, controller)) return false;
@@ -409,7 +419,11 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
               filterWhitelistedExtensionRoutes(payloadRoutes, apiContext)
                 .length > 0
             ) {
-              markExtensionUpgradeRequired(id, enq.code);
+              markExtensionUpgradeRequired(
+                id,
+                enq.code,
+                fallbackInstalledVersion,
+              );
               return false;
             }
           }

@@ -2,9 +2,10 @@ import { ref, type Ref } from "vue";
 import {
   EXTENSION_VERSION_PATH,
   LATEST_EXTENSION_VERSION,
-  compareSemver,
+  createCompiledDownloadableExtensionRelease,
   parseExtensionVersionPayload,
-  resolveEffectiveLatestExtensionVersion,
+  resolveDownloadableExtensionRelease,
+  type DownloadableExtensionRelease,
   type KnownExtensionCapability,
 } from "../core/extensionRelease";
 import type { ExtensionBridgeState } from "../services/extensionBridge";
@@ -59,14 +60,18 @@ export interface UseExtensionRuntimeOptions {
   fetchImpl?: typeof fetch;
   pingImpl?: () => Promise<ExtensionBridgeState>;
   now?: () => number;
+  initialVersion?: string;
   initialSha256?: string;
+  initialZipBytes?: number | null;
   onStateChange?: (state: WebExtensionRuntimeState) => void;
 }
 
 export interface UseExtensionRuntimeReturn {
   extensionState: Ref<WebExtensionRuntimeState>;
+  downloadableRelease: Ref<DownloadableExtensionRelease>;
   latestExtensionVersion: Ref<string>;
   latestExtensionSha256: Ref<string>;
+  latestExtensionZipBytes: Ref<number | null>;
   probeExtension: () => Promise<WebExtensionRuntimeState>;
   refreshLatestExtensionVersion: (opts?: {
     force?: boolean;
@@ -78,13 +83,21 @@ export interface UseExtensionRuntimeReturn {
 
 /**
  * Single source of truth for Web SPA extension runtime state & live
- * `/helper/extension-version.json` version synchronization.
+ * `/helper/extension-version.json` downloadable-release synchronization.
+ *
+ * Strictly separates three states:
+ * 1. `downloadableRelease` (synced bidirectionally — both upgrade AND rollback —
+ *    atomically from same-origin `/helper/extension-version.json`, binding
+ *    `version`, `downloadUrl`, `filename`, `sha256`, and `sizeBytes`).
+ * 2. `extensionState` (user's installed extension observed via `WEB_EXT_PING`;
+ *    never mutated by `/helper/extension-version.json`).
+ * 3. Upgrade/capability relation computed downstream via
+ *    `evaluateExtensionVersionRelation` so a rolled-back server (`0.1.13`)
+ *    never prompts a user running `0.1.14` to downgrade.
  *
  * - Zero `setInterval` polling.
  * - Coalesces concurrent `WEB_EXT_PING` probes and version checks via in-flight
  *   Promise locks (prevents double pings on rapid `visibilitychange` + `focus`).
- * - Monotonically raises `latestExtensionVersion` only when same-origin
- *   `/helper/extension-version.json` returns a strictly newer SemVer.
  */
 export function useExtensionRuntime(
   options: UseExtensionRuntimeOptions = {},
@@ -93,13 +106,15 @@ export function useExtensionRuntime(
   const extensionState = ref<WebExtensionRuntimeState>(
     createEmptyExtensionRuntimeState(),
   );
-  const latestExtensionVersion = ref<string>(LATEST_EXTENSION_VERSION);
-  const latestExtensionSha256 = ref<string>(
-    typeof options.initialSha256 === "string" &&
-      /^[a-f0-9]{64}$/i.test(options.initialSha256.trim())
-      ? options.initialSha256.trim().toLowerCase()
-      : "",
-  );
+  const initialRelease = createCompiledDownloadableExtensionRelease({
+    version: options.initialVersion,
+    sha256: options.initialSha256,
+    sizeBytes: options.initialZipBytes,
+  });
+  const downloadableRelease = ref<DownloadableExtensionRelease>(initialRelease);
+  const latestExtensionVersion = ref<string>(initialRelease.version);
+  const latestExtensionSha256 = ref<string>(initialRelease.sha256);
+  const latestExtensionZipBytes = ref<number | null>(initialRelease.sizeBytes);
 
   let disposed = false;
   let probeInFlight: Promise<WebExtensionRuntimeState> | null = null;
@@ -250,19 +265,16 @@ export function useExtensionRuntime(
           currentOrigin,
         );
         if (!disposed && parsed) {
-          const nextVersion = resolveEffectiveLatestExtensionVersion(
-            latestExtensionVersion.value,
-            parsed.version,
+          const nextRelease = resolveDownloadableExtensionRelease(
+            downloadableRelease.value,
+            parsed,
           );
-          latestExtensionVersion.value = nextVersion;
+          downloadableRelease.value = nextRelease;
+          latestExtensionVersion.value = nextRelease.version;
+          latestExtensionSha256.value = nextRelease.sha256;
+          latestExtensionZipBytes.value = nextRelease.sizeBytes;
           if (isClientSingletonRuntime) {
-            sharedClientLatestExtensionVersion.value = nextVersion;
-          }
-          if (
-            parsed.sha256 &&
-            compareSemver(parsed.version, nextVersion) >= 0
-          ) {
-            latestExtensionSha256.value = parsed.sha256;
+            sharedClientLatestExtensionVersion.value = nextRelease.version;
           }
         }
       } catch {
@@ -326,8 +338,10 @@ export function useExtensionRuntime(
 
   return {
     extensionState,
+    downloadableRelease,
     latestExtensionVersion,
     latestExtensionSha256,
+    latestExtensionZipBytes,
     probeExtension,
     refreshLatestExtensionVersion,
     scheduleIdleVersionCheck,
