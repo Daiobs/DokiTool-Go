@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { extractShareUrl } from "../src/utils/urlExtractor.ts";
 import {
+  buildBatchCanonicalUrl,
+  buildBatchHreflangAlternates,
+  buildBatchRoutePath,
   buildExtensionCanonicalUrl,
   buildExtensionHreflangAlternates,
   buildExtensionRoutePath,
@@ -10,6 +13,7 @@ import {
   parseAppRoute,
 } from "../src/seo/routes.ts";
 import {
+  buildBatchHeadMeta,
   buildExtensionHeadMeta,
   buildPlatformFallbackHeadMeta,
 } from "../src/seo/headMeta.ts";
@@ -89,9 +93,41 @@ test("P3 #2: buildPlatformFallbackHeadMeta preserves platform canonical, hreflan
   assert.equal(/[\u4e00-\u9fff]/.test(JSON.stringify(enMeta)), false, "EN fallback head meta must not leak CJK");
 });
 
-test("36 SSG routes include /extension/ and /en/extension/ with valid metadata and zero CJK in EN", () => {
+test("38 SSG routes include /batch/, /en/batch/, /extension/, and /en/extension/ with valid metadata and zero CJK in EN", () => {
   const routes = getAllSsgRoutes();
-  assert.equal(routes.length, 36);
+  assert.equal(routes.length, 38);
+  assert.deepEqual(parseAppRoute("/batch/"), {
+    kind: "batch",
+    locale: "zh-CN",
+    platformId: null,
+    path: "/batch/",
+  });
+  assert.deepEqual(parseAppRoute("/batch"), {
+    kind: "batch",
+    locale: "zh-CN",
+    platformId: null,
+    path: "/batch/",
+  });
+  assert.deepEqual(parseAppRoute("/en/batch/"), {
+    kind: "batch",
+    locale: "en",
+    platformId: null,
+    path: "/en/batch/",
+  });
+  assert.equal(buildBatchRoutePath("zh-CN"), "/batch/");
+  assert.equal(buildBatchRoutePath("en"), "/en/batch/");
+  assert.equal(buildBatchCanonicalUrl("en"), "https://snap.dokitool.com/en/batch/");
+  assert.deepEqual(buildBatchHreflangAlternates(), [
+    { hreflang: "zh-CN", href: "https://snap.dokitool.com/batch/" },
+    { hreflang: "en", href: "https://snap.dokitool.com/en/batch/" },
+    { hreflang: "x-default", href: "https://snap.dokitool.com/en/batch/" },
+  ]);
+  const zhBatch = buildBatchHeadMeta("zh-CN");
+  const enBatch = buildBatchHeadMeta("en");
+  assert.ok(zhBatch.title.includes("批量解析"));
+  assert.ok(enBatch.title.includes("Batch"));
+  assert.equal(/[\u4e00-\u9fff]/.test(JSON.stringify(enBatch)), false, "EN batch head meta must have zero CJK");
+  assert.equal(/\b2k\b/i.test(JSON.stringify(zhBatch) + JSON.stringify(enBatch)), false);
   assert.deepEqual(parseAppRoute("/extension/"), {
     kind: "extension",
     locale: "zh-CN",

@@ -299,6 +299,7 @@ export async function renderLlmsFullText() {
     "- **Zero Cookies & No Registration/Login (无 Cookie、免注册、免登录)**: DokiTool never requires account registration or platform login, and never reads, collects, or forwards browser site cookies.",
     "- **Public Content Only & Honest Quality Reporting**: Only publicly accessible share links are supported (private, friends-only, paywalled, DRM-protected, and age-restricted content are rejected honestly). Available variants reflect authentic streams published by upstream platforms with zero fabricated or upscaled resolution claims.",
     "- **Anti-SSRF & Security Boundaries**: Backend parsers and the `dokitool-agent` CLI enforce public-host validation, secondary DNS verification, and public IP pinning to block loopback, private, link-local, and internal network targets.",
+    "- **Web Batch Parsing (`/batch/` & `/en/batch/`)**: Supports up to 8 share links per batch with automatic wrapped-URL healing, canonical deduplication, sequential single-concurrency client pacing (mirroring backend admission pools with cache-hit token refund), per-item status/retry/filtering, one-click link export (URLs / Markdown / aria2 / TXT / JSON), and official Chrome MV3 extension handoff.",
     "- **Optional Tier-2 Long-Tail Public Sites**: When a self-hosted instance enables `DOKITOOL_YTDLP_GENERIC_ENABLED` and `platform=all` (or omits `platform`), `GET /api/parse` also supports named `yt-dlp` extractors for public third-party media links while keeping blind generic scraping disabled.",
     "",
     `## 3. Canonical Multilingual Web Routes (${ssgRoutes.length} Pre-Rendered Routes)`,
@@ -319,7 +320,9 @@ export async function renderLlmsFullText() {
         ? `Platform: \`${zhRoute.platformId}\``
         : zhRoute.kind === "extension"
           ? "Chrome MV3 Extension Guide"
-          : "Homepage";
+          : zhRoute.kind === "batch"
+            ? "Web Batch Parser (Up to 8 Links)"
+            : "Homepage";
     push(`| ${label} | ${SITE_ORIGIN}${zhRoute.path} | ${SITE_ORIGIN}${enRoute.path} |`);
   }
 

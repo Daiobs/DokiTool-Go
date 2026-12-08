@@ -11,6 +11,7 @@ export interface BootstrapHomeAppDeps {
   ) => Promise<PlatformLandingEntry>
   loadPlatformLandingSection: () => Promise<{ default: Component }>
   loadExtensionGuide?: () => Promise<{ default: Component }>
+  loadBatchPage?: () => Promise<{ default: Component }>
   mountApp: (state: HomeInitialState, root: HTMLElement) => unknown
 }
 
@@ -42,6 +43,38 @@ export async function bootstrapHomeApp(
         prerendered: false,
         extensionGuideComponent: null,
         extensionGuideLoadFailed: true,
+      }
+      deps.mountApp(fallbackState, root)
+      return { mounted: true, degraded: true, state: fallbackState }
+    }
+  }
+
+  if (initialState.routeKind === 'batch' && deps.loadBatchPage) {
+    try {
+      const batchMod = await deps.loadBatchPage()
+      const latestBatchInput =
+        root.querySelector<HTMLTextAreaElement>('[data-batch-input]')?.value ??
+        initialState.batchInputText ??
+        ''
+      const hydratedState: HomeInitialState = {
+        ...initialState,
+        ...(latestBatchInput ? { batchInputText: latestBatchInput } : {}),
+        batchPageComponent: batchMod.default,
+        batchPageLoadFailed: false,
+      }
+      deps.mountApp(hydratedState, root)
+      return { mounted: true, degraded: false, state: hydratedState }
+    } catch {
+      const latestBatchInput =
+        root.querySelector<HTMLTextAreaElement>('[data-batch-input]')?.value ??
+        initialState.batchInputText ??
+        ''
+      const fallbackState: HomeInitialState = {
+        ...initialState,
+        prerendered: false,
+        ...(latestBatchInput ? { batchInputText: latestBatchInput } : {}),
+        batchPageComponent: null,
+        batchPageLoadFailed: true,
       }
       deps.mountApp(fallbackState, root)
       return { mounted: true, degraded: true, state: fallbackState }

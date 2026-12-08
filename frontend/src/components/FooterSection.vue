@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import BrandWordmark from './BrandWordmark.vue'
 import AppIcon from './AppIcon.vue'
-import { buildExtensionRoutePath, buildRoutePath } from '../seo/routes'
+import { buildBatchRoutePath, buildExtensionRoutePath, buildRoutePath } from '../seo/routes'
 
 const props = defineProps({
   locale: String,
@@ -14,6 +14,9 @@ const emit = defineEmits(['open-extension', 'navigate-route'])
 
 const homeHref = computed(() =>
   buildRoutePath(props.locale === 'en' ? 'en' : 'zh-CN', null)
+)
+const batchHref = computed(() =>
+  buildBatchRoutePath(props.locale === 'en' ? 'en' : 'zh-CN')
 )
 const extensionGuideHref = computed(() =>
   buildExtensionRoutePath(props.locale === 'en' ? 'en' : 'zh-CN')
@@ -31,7 +34,11 @@ const onHomeClick = (event) => {
     return
   }
   event.preventDefault()
-  if (props.activePlatformId || props.activeRouteKind === 'extension') {
+  if (
+    props.activePlatformId ||
+    props.activeRouteKind === 'extension' ||
+    props.activeRouteKind === 'batch'
+  ) {
     emit('navigate-route', {
       locale: props.locale === 'en' ? 'en' : 'zh-CN',
       platformId: null,
@@ -41,6 +48,25 @@ const onHomeClick = (event) => {
   if (typeof window !== 'undefined') {
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
+}
+
+const onBatchClick = (event) => {
+  if (
+    event.defaultPrevented ||
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  ) {
+    return
+  }
+  event.preventDefault()
+  emit('navigate-route', {
+    locale: props.locale === 'en' ? 'en' : 'zh-CN',
+    platformId: null,
+    routeKind: 'batch'
+  })
 }
 
 const onExtensionGuideClick = (event) => {
@@ -65,8 +91,13 @@ const onExtensionGuideClick = (event) => {
 const sectionHref = (hash) => {
   const needsHome =
     (hash === '#Supported_Platforms' &&
-      (props.activeRouteKind === 'extension' || Boolean(props.activePlatformId))) ||
-    (hash === '#course' && props.activeRouteKind === 'extension')
+      (props.activeRouteKind === 'extension' ||
+        props.activeRouteKind === 'batch' ||
+        Boolean(props.activePlatformId))) ||
+    (hash === '#course' &&
+      (props.activeRouteKind === 'extension' ||
+        props.activeRouteKind === 'batch')) ||
+    (hash === '#faq' && props.activeRouteKind === 'batch')
   return needsHome ? `${homeHref.value}${hash}` : hash
 }
 
@@ -102,6 +133,7 @@ const content = {
     desc: 'DokiTool 是一款免费、免登录的多平台媒体解析下载工具，支持抖音、小红书、B站、YouTube 等 16 个平台公开链接的无水印视频、原图集、实况照片与双语字幕保存。不收集账号与 Cookie，由浏览器直连下载、不存储任何媒体文件，版权归原平台与原作者所有，仅处理公开分享链接。',
     quickLinks: '快速链接',
     home: '首页',
+    batch: '批量解析',
     course: '使用教程',
     platforms: '支持平台',
     help: '帮助与支持',
@@ -117,6 +149,7 @@ const content = {
     desc: 'DokiTool is a free, login-free multi-platform media downloader for public share links across 16 platforms—supporting watermark-free videos, photo albums, Live Photos, and bilingual subtitles. Zero cookies collected and zero media files stored; all rights belong to the original platforms and creators, public links only.',
     quickLinks: 'Quick Links',
     home: 'Home',
+    batch: 'Batch Parser',
     course: 'Tutorial',
     platforms: 'Platforms',
     help: 'Help & Support',
@@ -162,6 +195,16 @@ const getContent = (locale) => content[locale] || content['zh-CN']
             <li>
               <a :href="homeHref" @click="onHomeClick($event)" class="footer-link">
                 {{ getContent(locale).home }}
+              </a>
+            </li>
+            <li>
+              <a
+                :href="batchHref"
+                data-batch-page-link="footer"
+                @click="onBatchClick($event)"
+                class="footer-link"
+              >
+                {{ getContent(locale).batch }}
               </a>
             </li>
             <li>

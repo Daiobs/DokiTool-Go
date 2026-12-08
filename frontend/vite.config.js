@@ -6,7 +6,7 @@ import vue from '@vitejs/plugin-vue'
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
 const SSG_DEV_ROUTE_RE =
-  /^\/(?:en(?:\/(?:extension|douyin|kuaishou|bilibili|xiaohongshu|toutiao|weibo|pipixia|pipigx|zuiyou|pinterest|tiktok|x|youtube|instagram|facebook|tumblr))?|(?:extension|douyin|kuaishou|bilibili|xiaohongshu|toutiao|weibo|pipixia|pipigx|zuiyou|pinterest|tiktok|x|youtube|instagram|facebook|tumblr))\/?$/
+  /^\/(?:en(?:\/(?:batch|extension|douyin|kuaishou|bilibili|xiaohongshu|toutiao|weibo|pipixia|pipigx|zuiyou|pinterest|tiktok|x|youtube|instagram|facebook|tumblr))?|(?:batch|extension|douyin|kuaishou|bilibili|xiaohongshu|toutiao|weibo|pipixia|pipigx|zuiyou|pinterest|tiktok|x|youtube|instagram|facebook|tumblr))\/?$/
 
 function rewriteMonitorRoute(req, _res, next) {
   if (typeof req.url === 'string') {

@@ -36,6 +36,7 @@ import {
   persistPreference,
 } from "./ssr/initialState";
 import {
+  buildBatchRoutePath,
   buildExtensionRoutePath,
   buildRoutePath,
   isCorePlatformId,
@@ -58,6 +59,7 @@ const initialState = inject(homeInitialStateKey, {
   locale: "zh-CN",
   isDark: false,
   inputUrl: "",
+  batchInputText: "",
   routeKind: "home",
   platformId: null,
   platformLanding: null,
@@ -67,6 +69,8 @@ const initialState = inject(homeInitialStateKey, {
   extensionGuideLoadFailed: false,
   extensionSha256: null,
   extensionZipBytes: null,
+  batchPageComponent: null,
+  batchPageLoadFailed: false,
 });
 const isReady = ref(!initialState.prerendered);
 const showInAppBanner = ref(false);
@@ -235,6 +239,9 @@ const AsyncPlatformLandingSection = defineAsyncComponent(
 const AsyncExtensionGuidePage = defineAsyncComponent(
   () => import("./components/ExtensionGuidePage.vue"),
 );
+const AsyncBatchParsePage = defineAsyncComponent(
+  () => import("./components/BatchParsePage.vue"),
+);
 const preloadedPlatformLandingComponent = shallowRef(
   initialState.platformLandingComponent
     ? markRaw(initialState.platformLandingComponent)
@@ -251,15 +258,25 @@ const preloadedExtensionGuideComponent = shallowRef(
 const activeExtensionGuideComponent = computed(
   () => preloadedExtensionGuideComponent.value || AsyncExtensionGuidePage,
 );
+const preloadedBatchParseComponent = shallowRef(
+  initialState.batchPageComponent
+    ? markRaw(initialState.batchPageComponent)
+    : null,
+);
+const activeBatchParseComponent = computed(
+  () => preloadedBatchParseComponent.value || AsyncBatchParsePage,
+);
 const activePlatformId = ref(
   isCorePlatformId(initialState.platformId) ? initialState.platformId : null,
 );
 const activeRouteKind = ref(
   initialState.routeKind === "extension"
     ? "extension"
-    : activePlatformId.value
-      ? "platform"
-      : "home",
+    : initialState.routeKind === "batch"
+      ? "batch"
+      : activePlatformId.value
+        ? "platform"
+        : "home",
 );
 const platformLanding = shallowRef(initialState.platformLanding ?? null);
 const platformLandingLoadFailed = ref(
@@ -268,12 +285,15 @@ const platformLandingLoadFailed = ref(
 const extensionGuideLoadFailed = ref(
   Boolean(initialState.extensionGuideLoadFailed),
 );
+const batchPageLoadFailed = ref(Boolean(initialState.batchPageLoadFailed));
+const initialBatchInput = ref(initialState.batchInputText || "");
 const platformLandingRetrying = ref(false);
 let platformLandingRetryCount = 0;
 let platformLandingSectionBareFailed = Boolean(
   initialState.platformLandingLoadFailed,
 );
 let extensionGuideBareFailed = Boolean(initialState.extensionGuideLoadFailed);
+let batchPageBareFailed = Boolean(initialState.batchPageLoadFailed);
 let routeNavSeq = 0;
 
 const getFallbackCatalogChunk = (targetLocale) => {
@@ -320,6 +340,24 @@ const importExtensionGuidePage = async (retryAttempt = 0) => {
     return await import("./components/ExtensionGuidePage.vue");
   } catch (error) {
     extensionGuideBareFailed = true;
+    throw error;
+  }
+};
+
+const importBatchParsePage = async (retryAttempt = 0) => {
+  const batchChunk = initialState.batchPageChunk;
+  const shouldBypass =
+    (retryAttempt > 0 || batchPageBareFailed) &&
+    isSafeLocalAssetChunkUrl(batchChunk);
+  if (shouldBypass) {
+    const attempt =
+      retryAttempt > 0 ? retryAttempt : ++platformLandingRetryCount;
+    return import(/* @vite-ignore */ `${batchChunk}?retry=${attempt}`);
+  }
+  try {
+    return await import("./components/BatchParsePage.vue");
+  } catch (error) {
+    batchPageBareFailed = true;
     throw error;
   }
 };
@@ -504,6 +542,56 @@ const handleClearCompleted = forwardDownloadAction("handleClearCompleted");
 const handleOpenDownloadFolder = forwardDownloadAction(
   "handleOpenDownloadFolder",
 );
+const downloadExternalMedia = forwardDownloadAction("downloadExternalMedia");
+
+const handleDownloadBatchMedia = async ({
+  media,
+  selection,
+  preferExtensionDirect,
+  extensionOnly,
+  onDone,
+}) => {
+  void loadDownloadCard().catch(() => {});
+  let accepted = false;
+  try {
+    accepted = Boolean(
+      await downloadExternalMedia(media, {
+        selection,
+        preferExtensionDirect,
+        extensionOnly,
+      }),
+    );
+  } catch {
+    accepted = false;
+  }
+  onDone?.(accepted);
+};
+
+const handleOpenBatchItemInHome = async ({ url, media }) => {
+  const safeLocale = normalizeAppLocale(locale.value);
+  await navigateToRoute(safeLocale, null, {
+    historyMode: "push",
+    scrollTop: true,
+    routeKind: "home",
+  });
+  parseError.value = "";
+  parseErrorCode.value = "";
+  parseErrorStatus.value = undefined;
+  parseErrorRetryable.value = undefined;
+  parseErrorRetryAfter.value = undefined;
+  platformMismatchDetected.value = false;
+  extensionErrorAction.value = "";
+  if (url) {
+    inputUrl.value = url;
+  }
+  if (media) {
+    void loadResultSection().catch(() => {});
+    void loadDownloadCard().catch(() => {});
+    void ensureVideoSelection().catch(() => {});
+    void ensureMediaDownload().catch(() => {});
+    videoStore.setResult(media);
+  }
+};
 
 // Start fetching the result UI and media download controller alongside a valid
 // parse request, not on the initial visit and not only after the API finishes.
@@ -748,9 +836,11 @@ const navigateToRoute = async (
   const safeRouteKind =
     routeKind === "extension"
       ? "extension"
-      : isCorePlatformId(nextPlatformId)
-        ? "platform"
-        : "home";
+      : routeKind === "batch"
+        ? "batch"
+        : isCorePlatformId(nextPlatformId)
+          ? "platform"
+          : "home";
   const safePlatformId =
     safeRouteKind === "platform" && isCorePlatformId(nextPlatformId)
       ? nextPlatformId
@@ -762,8 +852,33 @@ const navigateToRoute = async (
   let landingFailed = false;
   let loadedGuide = preloadedExtensionGuideComponent.value;
   let guideFailed = false;
+  let loadedBatch = preloadedBatchParseComponent.value;
+  let batchFailed = false;
 
-  if (safeRouteKind === "extension") {
+  if (safeRouteKind === "batch") {
+    if (!loadedBatch) {
+      try {
+        const batchMod = await importBatchParsePage(0);
+        if (seq !== routeNavSeq) return;
+        if (batchMod?.default) {
+          loadedBatch = markRaw(batchMod.default);
+          preloadedBatchParseComponent.value = loadedBatch;
+        }
+      } catch {
+        if (seq !== routeNavSeq) return;
+        const isOnline =
+          typeof navigator === "undefined" || navigator.onLine !== false;
+        const hasActiveSession = Boolean(
+          videoStore.resultData || isDownloading.value || inputUrl.value.trim(),
+        );
+        if (isOnline && !hasActiveSession && typeof window !== "undefined") {
+          window.location.assign(buildBatchRoutePath(safeLocale));
+          return;
+        }
+        batchFailed = true;
+      }
+    }
+  } else if (safeRouteKind === "extension") {
     if (!loadedGuide) {
       try {
         const guideMod = await importExtensionGuidePage(0);
@@ -826,15 +941,21 @@ const navigateToRoute = async (
   const nextRouteKey = `${safeRouteKind}:${safePlatformId || ""}`;
   locale.value = safeLocale;
   activeRouteKind.value = safeRouteKind;
+  if (safeRouteKind !== "batch") {
+    initialBatchInput.value = "";
+  }
   activePlatformId.value = safePlatformId;
   platformLanding.value = loadedLanding;
   platformLandingLoadFailed.value = landingFailed;
   extensionGuideLoadFailed.value = guideFailed;
+  batchPageLoadFailed.value = batchFailed;
 
   const targetPath =
     safeRouteKind === "extension"
       ? buildExtensionRoutePath(safeLocale)
-      : buildRoutePath(safeLocale, safePlatformId);
+      : safeRouteKind === "batch"
+        ? buildBatchRoutePath(safeLocale)
+        : buildRoutePath(safeLocale, safePlatformId);
   if (
     historyMode !== "none" &&
     typeof window !== "undefined" &&
@@ -864,6 +985,8 @@ const navigateToRoute = async (
         if (routeSeq !== routeNavSeq) return;
         if (kind === "extension") {
           headMod.applyClientHeadMeta(headMod.buildExtensionHeadMeta(targetLocale));
+        } else if (kind === "batch") {
+          headMod.applyClientHeadMeta(headMod.buildBatchHeadMeta(targetLocale));
         } else if (platformId) {
           headMod.applyClientHeadMeta(
             landing
@@ -886,6 +1009,8 @@ const navigateToRoute = async (
     void extRuntime.refreshLatestExtensionVersion({
       cooldownMs: MODAL_VERSION_CHECK_COOLDOWN_MS,
     });
+  } else if (safeRouteKind === "batch") {
+    updateHeadForRoute(seq, "batch", safeLocale, null, null);
   } else if (safePlatformId) {
     updateHeadForRoute(seq, "platform", safeLocale, safePlatformId, loadedLanding);
   } else {
@@ -933,6 +1058,35 @@ const handleNavigateRoute = ({
 const retryPlatformLanding = async () => {
   if (platformLandingRetrying.value) return;
   const targetLocale = normalizeAppLocale(locale.value);
+  if (activeRouteKind.value === "batch") {
+    const seq = ++routeNavSeq;
+    const attempt = ++platformLandingRetryCount;
+    platformLandingRetrying.value = true;
+    try {
+      const batchMod = await importBatchParsePage(attempt);
+      if (seq !== routeNavSeq) return;
+      if (batchMod?.default) {
+        preloadedBatchParseComponent.value = markRaw(batchMod.default);
+      }
+      batchPageLoadFailed.value = false;
+      void loadSeoHeadMeta()
+        .then((headMod) => {
+          if (seq === routeNavSeq) {
+            headMod.applyClientHeadMeta(
+              headMod.buildBatchHeadMeta(targetLocale),
+            );
+          }
+        })
+        .catch(() => {});
+    } catch {
+      if (seq !== routeNavSeq) return;
+      batchPageLoadFailed.value = true;
+    } finally {
+      platformLandingRetrying.value = false;
+    }
+    return;
+  }
+
   if (activeRouteKind.value === "extension") {
     const seq = ++routeNavSeq;
     const attempt = ++platformLandingRetryCount;
@@ -1008,7 +1162,8 @@ const reloadCurrentPage = () => {
 const onNetworkOnline = () => {
   if (
     (platformLandingLoadFailed.value && activePlatformId.value) ||
-    (extensionGuideLoadFailed.value && activeRouteKind.value === "extension")
+    (extensionGuideLoadFailed.value && activeRouteKind.value === "extension") ||
+    (batchPageLoadFailed.value && activeRouteKind.value === "batch")
   ) {
     void retryPlatformLanding();
   }
@@ -1194,7 +1349,68 @@ onUnmounted(() => {
     />
 
     <main class="max-w-7xl mx-auto px-4 pb-8 pt-0 relative z-10">
-      <template v-if="activeRouteKind === 'extension'">
+      <template v-if="activeRouteKind === 'batch'">
+        <component
+          :is="activeBatchParseComponent"
+          v-if="!batchPageLoadFailed"
+          :locale="locale"
+          :is-ready="isReady"
+          :is-mobile="isMobile"
+          :initial-batch-input="initialBatchInput"
+          :extension-state="extensionState"
+          :latest-extension-version="latestExtensionVersion"
+          @open-extension="openExtensionModal"
+          @copy-feedback="handleCopyFeedback"
+          @show-toast="(msg, type, duration) => showToast(msg, type, duration)"
+          @download-batch-media="handleDownloadBatchMedia"
+          @open-in-home="handleOpenBatchItemInHome"
+          @consume-initial-input="initialBatchInput = ''"
+        />
+        <section
+          v-else
+          data-batch-page-fallback="true"
+          role="status"
+          class="mx-auto my-8 max-w-4xl rounded-2xl border border-amber-200/80 bg-amber-50/70 px-5 py-4 text-sm text-amber-900 shadow-sm dark:border-amber-700/50 dark:bg-amber-950/30 dark:text-amber-100"
+        >
+          <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <p class="leading-relaxed">
+              {{
+                locale === "en"
+                  ? "Batch parser assets could not be loaded right now. You can retry or reload the page."
+                  : "批量解析页面资源暂时未能加载，可重试加载或刷新页面。"
+              }}
+            </p>
+            <div class="flex shrink-0 flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-batch-page-retry="true"
+                :disabled="platformLandingRetrying"
+                class="rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-amber-700 disabled:opacity-60"
+                @click="retryPlatformLanding"
+              >
+                {{
+                  platformLandingRetrying
+                    ? locale === "en"
+                      ? "Retrying..."
+                      : "重试中..."
+                    : locale === "en"
+                      ? "Retry"
+                      : "重试加载"
+                }}
+              </button>
+              <button
+                type="button"
+                class="rounded-lg border border-amber-300 px-3.5 py-1.5 text-xs font-medium text-amber-900 transition hover:bg-amber-100/70 dark:border-amber-600 dark:text-amber-100 dark:hover:bg-amber-900/40"
+                @click="reloadCurrentPage"
+              >
+                {{ locale === "en" ? "Reload page" : "刷新页面" }}
+              </button>
+            </div>
+          </div>
+        </section>
+      </template>
+
+      <template v-else-if="activeRouteKind === 'extension'">
         <component
           :is="activeExtensionGuideComponent"
           v-if="!extensionGuideLoadFailed"

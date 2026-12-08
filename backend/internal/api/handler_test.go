@@ -202,6 +202,42 @@ func TestInputURLTruncatesAdjacentHanziAndFullwidthPunctuation(t *testing.T) {
 			input: "看这个视频https://v.douyin.com/iYabc123/复制此链接打开抖音",
 			want:  "https://v.douyin.com/iYabc123/",
 		},
+		{
+			input: "小红书好物分享 https://xhslink.com/a/abc123🔥快来围观",
+			want:  "https://xhslink.com/a/abc123",
+		},
+		{
+			input: "52 【笔记】 😆 https://www.xiaohongshu.com/discovery/item/6a0d9ad20000000006037a46?source=webshare&xsec_token=AB0e8Y7k=&xsec_source=pc_share😆",
+			want:  "https://www.xiaohongshu.com/discovery/item/6a0d9ad20000000006037a46?source=webshare&xsec_token=AB0e8Y7k=&xsec_source=pc_share",
+		},
+		{
+			input: "8.43 复制打开抖音\u200B https://v.douyin.com/iRNBho6u/\uFEFF\u2060 看看视频",
+			want:  "https://v.douyin.com/iRNBho6u/",
+		},
+		{
+			input: "https://x.com/user/status/1234567890すごい！",
+			want:  "https://x.com/user/status/1234567890",
+		},
+		{
+			input: "https://www.tiktok.com/@creator/video/7123456789012345678대박",
+			want:  "https://www.tiktok.com/@creator/video/7123456789012345678",
+		},
+		{
+			input: "Check (https://youtu.be/dQw4w9WgXcQ?t=10).",
+			want:  "https://youtu.be/dQw4w9WgXcQ?t=10",
+		},
+		{
+			input: "https://example.com/wiki/Video_(format)!!",
+			want:  "https://example.com/wiki/Video_(format)",
+		},
+		{
+			input: "https://www.xiaohongshu.com/discovery/item/69fc73730000000001a0367a1?",
+			want:  "https://www.xiaohongshu.com/discovery/item/69fc73730000000001a0367a1",
+		},
+		{
+			input: "https://vimeo.com/123456#t=10",
+			want:  "https://vimeo.com/123456#t=10",
+		},
 	}
 	for _, tc := range cases {
 		if got := InputURL(tc.input); got != tc.want {

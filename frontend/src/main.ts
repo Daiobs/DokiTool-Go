@@ -11,5 +11,6 @@ void bootstrapHomeApp(root, {
   loadPlatformLanding,
   loadPlatformLandingSection: () => import('./components/PlatformLandingSection.vue'),
   loadExtensionGuide: () => import('./components/ExtensionGuidePage.vue'),
+  loadBatchPage: () => import('./components/BatchParsePage.vue'),
   mountApp: (state, target) => createHomeApp(state).mount(target),
 })

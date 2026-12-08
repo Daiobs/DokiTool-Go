@@ -179,7 +179,7 @@ export function createExtensionDirectDelegation(
     const selectionKey =
       fileTaskSelections.get(downloadId) ||
       JSON.stringify([
-        videoStore.resultVersion,
+        context?.snapshot?.version ?? videoStore.resultVersion,
         comparableUrl(whitelistedRoutes[0]),
         "ext-sw-fallback",
       ]);
@@ -192,8 +192,16 @@ export function createExtensionDirectDelegation(
         filename,
         payload: {
           kind: "direct_download",
-          platform: videoStore.resultData?.platform || "media",
-          title: videoStore.resultData?.title || filename,
+          platform:
+            context?.snapshot?.platform ||
+            (context?.snapshot?.isExternal
+              ? "media"
+              : videoStore.resultData?.platform || "media"),
+          title:
+            context?.snapshot?.title ||
+            (context?.snapshot?.isExternal
+              ? filename
+              : videoStore.resultData?.title || filename),
           filename,
           routes: whitelistedRoutes,
           ...(knownSize ? { sizeBytes: knownSize } : {}),
@@ -257,7 +265,9 @@ export function createExtensionDirectDelegation(
     const refreshedAttachments =
       refreshedMedia !== null
         ? (refreshedMedia.attachments ?? [])
-        : (videoStore.resultData?.attachments ?? []);
+        : snapshot.isExternal
+          ? (snapshot.attachments ?? [])
+          : (snapshot.attachments ?? videoStore.resultData?.attachments ?? []);
     const pair = selectYouTubeMuxPair(
       target.variant,
       readyItem(item) ? item.variants : [],
@@ -356,7 +366,9 @@ export function createExtensionDirectDelegation(
     const splitAttachments =
       refreshedMedia !== null
         ? (refreshedMedia.attachments ?? [])
-        : (videoStore.resultData?.attachments ?? []);
+        : snapshot.isExternal
+          ? (snapshot.attachments ?? [])
+          : (snapshot.attachments ?? videoStore.resultData?.attachments ?? []);
     const splitMux = resolveWhitelistedExtensionSplitMuxSpec(
       target.variant,
       readyItem(item) ? item.variants : [],
@@ -473,11 +485,81 @@ export function createExtensionDirectDelegation(
       options,
     } = params;
     const delivery = target.variant.delivery;
-    if (
-      target.kind !== "file" ||
-      delivery.kind !== "file" ||
-      snapshot.hasClientHelper
-    ) {
+    if (target.kind !== "file" || delivery.kind !== "file") {
+      return { handled: false };
+    }
+    if (snapshot.hasClientHelper) {
+      // Progressive YouTube direct streams (`has_audio !== false`) can be sent
+      // directly to the connected extension via `youtube_direct` when requested
+      // (e.g., Batch "Send All to Extension" with `extensionOnly: true`).
+      if (options?.preferExtensionDirect || options?.extensionOnly) {
+        const ytHelper = snapshot.youtubeHelper;
+        if (
+          ytHelper?.status === "ready" &&
+          ytHelper.provider === "extension" &&
+          hasExternalExtensionRuntime()
+        ) {
+          const prepared = preparedSnapshot(snapshot, item, target);
+          videoRetries.set(id, (forceRefresh = false) =>
+            enqueueItem(prepared, id, forceRefresh, options),
+          );
+          videoStore.updateDownload(id, {
+            refreshAvailable: refreshable(prepared),
+          });
+          const { resolvedExt, formatMime } = resolveFinalMediaExtension(
+            target,
+            item,
+            snapshot.platform,
+          );
+          const filename = filenameFor(snapshot, resolvedExt, target.variant);
+          videoStore.updateDownload(id, { filename });
+          const knownSize = target.source.size_bytes ?? 0;
+          const selectionKey =
+            selected ||
+            JSON.stringify([
+              snapshot.version,
+              item.id,
+              target.variant.id,
+              "ext-yt-direct",
+            ]);
+          const ytDirectRes = await tryDelegateOptionalExtensionBridge({
+            downloadId: id,
+            controller,
+            runParams: {
+              snapshot: prepared,
+              filename,
+              payload: {
+                kind: "youtube_direct",
+                platform: snapshot.platform || "media",
+                title: snapshot.title || item.title || filename,
+                filename,
+                url: target.url,
+                ...(knownSize ? { sizeBytes: knownSize } : {}),
+                ...(formatMime ? { mimeType: formatMime } : {}),
+              },
+              savePathKey: "ext_direct",
+              savePathLabel: formatSavePathLabel("ext_direct", getLocale()),
+              startStatusKey: "status_ext_bg_saving",
+              startStatusText: t("status_ext_bg_saving"),
+              selectionKey,
+              autoRefreshUsed: Boolean(refresh || options?.autoRefreshUsed),
+              enqueueOptions: options,
+            },
+          });
+          if (ytDirectRes.delegated) {
+            return { handled: true, accepted: ytDirectRes.accepted };
+          }
+          if (!ownsTask(id, controller)) return { handled: true, accepted: false };
+        }
+        if (options?.extensionOnly) {
+          videoStore.removeDownload(id);
+          archiveRetries.delete(id);
+          videoRetries.delete(id);
+          fileTaskSelections.delete(id);
+          sourceContexts.delete(id);
+          return { handled: true, accepted: false };
+        }
+      }
       return { handled: false };
     }
 
@@ -505,12 +587,38 @@ export function createExtensionDirectDelegation(
       videoRetries.delete(id);
       fileTaskSelections.delete(id);
       sourceContexts.delete(id);
-      showToast(t("toast_ext_protected_source"), "warning", 6000);
-      onRequireExtension?.();
+      if (!options?.extensionOnly) {
+        showToast(t("toast_ext_protected_source"), "warning", 6000);
+        onRequireExtension?.();
+      }
       return { handled: true, accepted: false };
     };
 
-    if (traits.wantsProactiveExtensionDirect && hasExternalExtensionRuntime()) {
+    const splitAttachments = snapshot.isExternal
+      ? (snapshot.attachments ?? [])
+      : (snapshot.attachments ?? videoStore.resultData?.attachments ?? []);
+    const hasWhitelistedSplitMuxPair =
+      !options?.separateOnly &&
+      !snapshot.isAttachment &&
+      item.type === "video" &&
+      target.variant.metadata?.has_audio === false &&
+      resolveWhitelistedExtensionSplitMuxSpec(
+        target.variant,
+        readyItem(item) ? item.variants : [],
+        splitAttachments,
+        apiContext,
+        undefined,
+        item.id,
+      ) !== null;
+
+    const shouldDelegateDirect =
+      !hasWhitelistedSplitMuxPair &&
+      (traits.wantsProactiveExtensionDirect ||
+        (Boolean(options?.preferExtensionDirect) &&
+          traits.whitelistedForExtension)) &&
+      hasExternalExtensionRuntime();
+
+    if (shouldDelegateDirect) {
       const bridge = await loadExtensionBridge();
       checkAbort(controller.signal);
       if (!ownsTask(id, controller)) return { handled: true, accepted: false };
@@ -534,10 +642,15 @@ export function createExtensionDirectDelegation(
           extensionCapabilities: extState.capabilities,
         },
       );
-      if (plan.channel === "extension_direct") {
+      const allowForcedExtDirect =
+        Boolean(options?.preferExtensionDirect) &&
+        extState.connected &&
+        extState.capabilities.includes("direct_download") &&
+        traits.whitelistedForExtension;
+      if (plan.channel === "extension_direct" || allowForcedExtDirect) {
         const prepared = preparedSnapshot(snapshot, item, target);
         videoRetries.set(id, (forceRefresh = false) =>
-          enqueueItem(prepared, id, forceRefresh),
+          enqueueItem(prepared, id, forceRefresh, options),
         );
         videoStore.updateDownload(id, {
           refreshAvailable: refreshable(prepared),
@@ -617,6 +730,15 @@ export function createExtensionDirectDelegation(
       }
     } else if (traits.browserFetchBlocked) {
       return blockForExtensionRequired();
+    }
+
+    if (options?.extensionOnly) {
+      videoStore.removeDownload(id);
+      archiveRetries.delete(id);
+      videoRetries.delete(id);
+      fileTaskSelections.delete(id);
+      sourceContexts.delete(id);
+      return { handled: true, accepted: false };
     }
 
     return { handled: false };
@@ -707,7 +829,7 @@ export function createExtensionDirectDelegation(
 
     const preparedAdaptive = preparedSnapshot(snapshot, item, target);
     videoRetries.set(id, (forceRefresh = false) =>
-      enqueueItem(preparedAdaptive, id, forceRefresh),
+      enqueueItem(preparedAdaptive, id, forceRefresh, options),
     );
     videoStore.updateDownload(id, {
       refreshAvailable: refreshable(preparedAdaptive),

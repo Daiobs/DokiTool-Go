@@ -109,7 +109,10 @@ export async function handleCorsBlockedDirectDownload(
     return { handedOffToExtension: false };
   }
 
-  const ytHelper = currentYouTubeHelper();
+  const ctx = sourceContexts.get(downloadId);
+  const ytHelper = ctx?.snapshot?.isExternal
+    ? ctx.snapshot.youtubeHelper
+    : (ctx?.snapshot?.youtubeHelper ?? currentYouTubeHelper());
   if (ytHelper && ytHelper.status !== "ready") {
     videoStore.removeDownload(downloadId);
     showToast(
@@ -121,7 +124,6 @@ export async function handleCorsBlockedDirectDownload(
   }
 
   if (ytHelper?.status === "ready" && ytHelper.provider === "extension") {
-    const ctx = sourceContexts.get(downloadId);
     const matchedSource = (ctx?.sources ?? []).find(
       (s) => comparableUrl(sourceUrl(s, apiContext)) === comparableUrl(url),
     );
@@ -130,7 +132,7 @@ export async function handleCorsBlockedDirectDownload(
     const selectionKey =
       fileTaskSelections.get(downloadId) ||
       JSON.stringify([
-        videoStore.resultVersion,
+        ctx?.snapshot?.version ?? videoStore.resultVersion,
         comparableUrl(url),
         "ext-yt-direct",
       ]);
@@ -142,8 +144,16 @@ export async function handleCorsBlockedDirectDownload(
         filename,
         payload: {
           kind: "youtube_direct",
-          platform: videoStore.resultData?.platform || "media",
-          title: videoStore.resultData?.title || filename,
+          platform:
+            ctx?.snapshot?.platform ||
+            (ctx?.snapshot?.isExternal
+              ? "media"
+              : videoStore.resultData?.platform || "media"),
+          title:
+            ctx?.snapshot?.title ||
+            (ctx?.snapshot?.isExternal
+              ? filename
+              : videoStore.resultData?.title || filename),
           filename,
           url,
           ...(knownSize ? { sizeBytes: knownSize } : {}),
@@ -266,7 +276,7 @@ export async function handleCorsBlockedDirectDownload(
         const selectionKey =
           fileTaskSelections.get(downloadId) ||
           JSON.stringify([
-            videoStore.resultVersion,
+            ctx?.snapshot?.version ?? videoStore.resultVersion,
             comparableUrl(whitelistedRoutes[0]),
             "ext-cors-direct",
           ]);
@@ -278,8 +288,16 @@ export async function handleCorsBlockedDirectDownload(
             filename,
             payload: {
               kind: "direct_download",
-              platform: videoStore.resultData?.platform || "media",
-              title: videoStore.resultData?.title || filename,
+              platform:
+                ctx?.snapshot?.platform ||
+                (ctx?.snapshot?.isExternal
+                  ? "media"
+                  : videoStore.resultData?.platform || "media"),
+              title:
+                ctx?.snapshot?.title ||
+                (ctx?.snapshot?.isExternal
+                  ? filename
+                  : videoStore.resultData?.title || filename),
               filename,
               routes: whitelistedRoutes,
               ...(knownSize ? { sizeBytes: knownSize } : {}),

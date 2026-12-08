@@ -3,7 +3,7 @@ import AppIcon from './AppIcon.vue'
 import { computed, ref, onMounted, onUnmounted } from 'vue'
 import BrandWordmark from './BrandWordmark.vue'
 import { LATEST_EXTENSION_VERSION, isExtensionVersionOutdated } from '../core/extensionRelease'
-import { buildRoutePath } from '../seo/routes'
+import { buildBatchRoutePath, buildRoutePath } from '../seo/routes'
 
 const props = defineProps({
   isDark: Boolean,
@@ -37,6 +37,12 @@ const desktopExtLabel = computed(() => {
   return getLabel(props.locale, props.extensionConnected ? 'extConnectedShort' : 'extShort')
 })
 
+const desktopExtOutdatedPrefix = computed(() =>
+  props.locale === 'en'
+    ? `Ext v${props.extensionVersion} · `
+    : `扩展 v${props.extensionVersion} · `,
+)
+
 const mobileExtOutdatedBadge = computed(() =>
   props.locale === 'en'
     ? `Update v${effectiveLatestVersion.value}`
@@ -65,25 +71,35 @@ const homeHref = computed(() =>
   buildRoutePath(props.locale === 'en' ? 'en' : 'zh-CN', null),
 )
 
+const batchHref = computed(() =>
+  buildBatchRoutePath(props.locale === 'en' ? 'en' : 'zh-CN'),
+)
+
 const sectionHref = (hash) => {
   const needsHome =
     (hash === '#Supported_Platforms' &&
-      (props.activeRouteKind === 'extension' || Boolean(props.activePlatformId))) ||
-    (hash === '#course' && props.activeRouteKind === 'extension')
+      (props.activeRouteKind === 'extension' ||
+        props.activeRouteKind === 'batch' ||
+        Boolean(props.activePlatformId))) ||
+    (hash === '#course' &&
+      (props.activeRouteKind === 'extension' ||
+        props.activeRouteKind === 'batch')) ||
+    (hash === '#faq' && props.activeRouteKind === 'batch')
   return needsHome ? `${homeHref.value}${hash}` : hash
 }
 
 const navLinks = computed(() => [
-  { href: homeHref.value, hash: '', isHome: true, labelKey: 'nav.home' },
-  { href: sectionHref('#Supported_Platforms'), hash: '#Supported_Platforms', isHome: false, labelKey: 'nav.platforms' },
-  { href: sectionHref('#course'), hash: '#course', isHome: false, labelKey: 'nav.course' },
-  { href: sectionHref('#faq'), hash: '#faq', isHome: false, labelKey: 'nav.faq' },
-  { href: '#ours', hash: '#ours', isHome: false, labelKey: 'nav.about' }
+  { href: homeHref.value, hash: '', isHome: true, isBatch: false, labelKey: 'nav.home' },
+  { href: batchHref.value, hash: '', isHome: false, isBatch: true, labelKey: 'nav.batch' },
+  { href: sectionHref('#Supported_Platforms'), hash: '#Supported_Platforms', isHome: false, isBatch: false, labelKey: 'nav.platforms' },
+  { href: sectionHref('#course'), hash: '#course', isHome: false, isBatch: false, labelKey: 'nav.course' },
+  { href: sectionHref('#faq'), hash: '#faq', isHome: false, isBatch: false, labelKey: 'nav.faq' },
+  { href: '#ours', hash: '#ours', isHome: false, isBatch: false, labelKey: 'nav.about' }
 ])
 
 const labels = {
-  'zh-CN': { brand: '多平台媒体解析', subtitle: '免费 · 免登录 · 无水印', home: '首页', course: '解析教程', platforms: '支持平台', faq: '常见问题', about: '关于我们', extShort: 'Chrome 扩展', extConnectedShort: '扩展已连接', extFull: 'Chrome 扩展下载', menu: '菜单', close: '关闭' },
-  'en': { brand: 'Media Parser', subtitle: 'Free · No Login', home: 'Home', course: 'Tutorial', platforms: 'Platforms', faq: 'FAQ', about: 'About', extShort: 'Chrome Ext', extConnectedShort: 'Ext Connected', extFull: 'Chrome Extension', menu: 'Menu', close: 'Close' }
+  'zh-CN': { brand: '多平台媒体解析', subtitle: '免费 · 免登录 · 无水印', home: '首页', batch: '批量解析', course: '解析教程', platforms: '支持平台', faq: '常见问题', about: '关于我们', extShort: 'Chrome 扩展', extConnectedShort: '扩展已连接', extFull: 'Chrome 扩展下载', menu: '菜单', close: '关闭' },
+  'en': { brand: 'Media Parser', subtitle: 'Free · No Login', home: 'Home', batch: 'Batch', course: 'Tutorial', platforms: 'Platforms', faq: 'FAQ', about: 'About', extShort: 'Chrome Ext', extConnectedShort: 'Ext Connected', extFull: 'Chrome Extension', menu: 'Menu', close: 'Close' }
 }
 
 const getLabel = (locale, key) => labels[locale]?.[key] || labels['zh-CN'][key]
@@ -110,7 +126,11 @@ const handleHomeClick = (event) => {
   }
   event?.preventDefault?.()
   closeMobileMenu()
-  if (props.activePlatformId || props.activeRouteKind === 'extension') {
+  if (
+    props.activePlatformId ||
+    props.activeRouteKind === 'extension' ||
+    props.activeRouteKind === 'batch'
+  ) {
     emit('navigate-route', {
       locale: props.locale === 'en' ? 'en' : 'zh-CN',
       platformId: null,
@@ -122,9 +142,39 @@ const handleHomeClick = (event) => {
   }
 }
 
+const handleBatchClick = (event) => {
+  if (
+    event &&
+    (event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey)
+  ) {
+    return
+  }
+  event?.preventDefault?.()
+  closeMobileMenu()
+  if (props.activeRouteKind !== 'batch') {
+    emit('navigate-route', {
+      locale: props.locale === 'en' ? 'en' : 'zh-CN',
+      platformId: null,
+      routeKind: 'batch',
+    })
+  }
+  if (typeof window !== 'undefined') {
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+}
+
 const handleNavClick = (event, link) => {
   if (link.isHome) {
     handleHomeClick(event)
+    return
+  }
+  if (link.isBatch) {
+    handleBatchClick(event)
     return
   }
   if (
@@ -182,8 +232,8 @@ const handleKeydown = (e) => {
         :style="{ width: scrollProgress + '%' }"
       ></div>
     </div>
-    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-      <div class="flex items-center justify-between lg:grid lg:grid-cols-[1fr_auto_1fr] h-16">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-5 xl:px-8">
+      <div class="flex items-center justify-between lg:grid lg:grid-cols-[1fr_auto_1fr] lg:gap-2 h-16">
         <a
           :href="homeHref"
           @click="handleHomeClick($event)"
@@ -193,7 +243,7 @@ const handleKeydown = (e) => {
           <div class="w-24 h-10 rounded-xl flex items-center justify-center overflow-hidden shrink-0">
             <BrandWordmark />
           </div>
-          <div class="hidden sm:block sm:min-w-[7.5rem] whitespace-nowrap">
+          <div class="hidden sm:block lg:hidden xl:block sm:min-w-[7.5rem] whitespace-nowrap">
             <p class="theme-colors font-bold text-lg text-slate-800 dark:text-white tracking-tight">
               {{ getLabel(locale, 'brand') }}
             </p>
@@ -203,13 +253,20 @@ const handleKeydown = (e) => {
           </div>
         </a>
 
-        <nav class="hidden lg:flex items-center gap-1 lg:justify-self-center" role="navigation" aria-label="Main navigation">
+        <nav class="hidden lg:flex items-center gap-0.5 xl:gap-1 lg:justify-self-center" role="navigation" aria-label="Main navigation">
           <a
             v-for="link in navLinks"
             :key="link.labelKey"
             :href="link.href"
+            :data-nav-key="link.labelKey.split('.')[1]"
+            :aria-current="(link.isBatch && activeRouteKind === 'batch') || (link.isHome && activeRouteKind === 'home' && !activePlatformId) ? 'page' : undefined"
             @click="handleNavClick($event, link)"
-            class="nav-link-stable theme-colors px-3 xl:px-4 py-2 text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800/50 ux-focus"
+            :class="[
+              'nav-link-stable theme-colors px-2 xl:px-3.5 py-2 text-[13px] xl:text-sm font-medium rounded-lg ux-focus',
+              (link.isBatch && activeRouteKind === 'batch')
+                ? 'text-indigo-600 dark:text-indigo-400 bg-indigo-50/80 dark:bg-indigo-500/15'
+                : 'text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-slate-100 dark:hover:bg-slate-800/50',
+            ]"
             :data-reserve-zh="getLabel('zh-CN', link.labelKey.split('.')[1])"
             :data-reserve-en="getLabel('en', link.labelKey.split('.')[1])"
           >
@@ -217,7 +274,7 @@ const handleKeydown = (e) => {
           </a>
         </nav>
 
-        <div class="flex items-center gap-2 sm:gap-3 lg:justify-self-end shrink-0">
+        <div class="flex items-center gap-1.5 xl:gap-3 lg:justify-self-end shrink-0">
           <button
             type="button"
             data-extension-modal-trigger="header"
@@ -226,7 +283,7 @@ const handleKeydown = (e) => {
             :title="extensionConnected && extensionVersion ? `DokiTool Extension v${extensionVersion}` : undefined"
             @click="emit('open-extension')"
             :class="[
-              'theme-colors hidden sm:inline-flex items-center justify-center gap-1.5 min-w-[8rem] px-3 py-1.5 rounded-full text-xs font-medium border whitespace-nowrap ux-focus',
+              'theme-colors hidden sm:inline-flex items-center justify-center gap-1.5 min-w-[8rem] px-2.5 xl:px-3 py-1.5 rounded-full text-xs font-medium border whitespace-nowrap ux-focus',
               isExtensionOutdated
                 ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-400/35 dark:hover:bg-amber-500/25'
                 : extensionConnected
@@ -253,7 +310,8 @@ const handleKeydown = (e) => {
             >
               <path :d="EXT_ICON_PATH" />
             </svg>
-            <span>{{ desktopExtLabel }}</span>
+            <span v-if="isExtensionOutdated"><span class="hidden xl:inline">{{ desktopExtOutdatedPrefix }}</span><span>{{ mobileExtOutdatedBadge }}</span></span>
+            <span v-else>{{ desktopExtLabel }}</span>
           </button>
 
           <div class="relative">
@@ -311,8 +369,14 @@ const handleKeydown = (e) => {
             v-for="link in navLinks"
             :key="link.labelKey"
             :href="link.href"
+            :aria-current="(link.isBatch && activeRouteKind === 'batch') || (link.isHome && activeRouteKind === 'home' && !activePlatformId) ? 'page' : undefined"
             @click="handleNavClick($event, link)"
-            class="theme-colors block px-4 py-3 text-sm font-medium text-slate-700 dark:text-slate-200 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 ux-focus"
+            :class="[
+              'theme-colors block px-4 py-3 text-sm font-medium rounded-lg ux-focus',
+              (link.isBatch && activeRouteKind === 'batch')
+                ? 'text-indigo-600 dark:text-indigo-400 bg-indigo-50/80 dark:bg-indigo-500/15'
+                : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800',
+            ]"
           >
             {{ getLabel(locale, link.labelKey.split('.')[1]) }}
           </a>

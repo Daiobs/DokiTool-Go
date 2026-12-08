@@ -6,6 +6,8 @@ import {
 import {
   SITE_ORIGIN,
   type HreflangAlternate,
+  buildBatchCanonicalUrl,
+  buildBatchHreflangAlternates,
   buildCanonicalUrl,
   buildExtensionCanonicalUrl,
   buildExtensionHreflangAlternates,
@@ -573,6 +575,135 @@ export function buildExtensionHeadMeta(locale: AppLocale): PageHeadMeta {
             name: faq.q,
             acceptedAnswer: { "@type": "Answer", text: faq.a },
           })),
+        },
+      ],
+    },
+  };
+}
+
+export function buildBatchHeadMeta(locale: AppLocale): PageHeadMeta {
+  const safeLocale = normalizeAppLocale(locale);
+  const canonical = buildBatchCanonicalUrl(safeLocale);
+  const homeUrl = buildCanonicalUrl(safeLocale, null);
+  const alternates = buildBatchHreflangAlternates();
+
+  if (safeLocale === "en") {
+    const title = "DokiTool Batch Parser | Parse Up to 8 Share Links Sequentially";
+    const description =
+      "Paste up to 8 share links or messy app share snippets from Douyin, Xiaohongshu, YouTube, Bilibili, TikTok, X, Instagram, and 16 supported platforms. Sequential rate-limit-aware parsing, per-item status & retry, one-click link export, and official Chrome MV3 extension handoff.";
+    const ogDescription =
+      "Free zero-cookie batch media link parser (up to 8 links per batch): auto-heals wrapped share links, keeps independent status per item, exports clean URLs, and pairs with the official Chrome extension.";
+    return {
+      locale: "en",
+      htmlLang: "en",
+      ogLocale: "en_US",
+      title,
+      description,
+      keywords:
+        "DokiTool batch parser,batch video downloader,multi-link share parser,Douyin batch download,Xiaohongshu batch parser,YouTube batch extension,watermark-free batch links",
+      canonical,
+      ogDescription,
+      ogImageAlt:
+        "DokiTool Web Batch Parser for up to 8 multi-platform share links with per-item status and export.",
+      alternates,
+      jsonLd: {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebPage",
+            "@id": `${canonical}#webpage`,
+            url: canonical,
+            name: title,
+            description,
+            inLanguage: "en",
+            isPartOf: { "@id": `${SITE_ORIGIN}/#website` },
+            breadcrumb: { "@id": `${canonical}#breadcrumb` },
+          },
+          {
+            "@type": "WebApplication",
+            "@id": `${canonical}#application`,
+            name: "DokiTool Batch Parser",
+            url: canonical,
+            description,
+            applicationCategory: "MultimediaApplication",
+            operatingSystem: "Web",
+            isAccessibleForFree: true,
+            inLanguage: "en",
+            isPartOf: { "@id": `${SITE_ORIGIN}/#website` },
+          },
+          {
+            "@type": "BreadcrumbList",
+            "@id": `${canonical}#breadcrumb`,
+            itemListElement: [
+              { "@type": "ListItem", position: 1, name: "Home", item: homeUrl },
+              {
+                "@type": "ListItem",
+                position: 2,
+                name: "Batch Parser",
+                item: canonical,
+              },
+            ],
+          },
+        ],
+      },
+    };
+  }
+
+  const title = "批量解析 | DokiTool 多平台无水印视频与图集批量解析工具";
+  const description =
+    "DokiTool 网页端批量解析：支持一次粘贴最多 8 条抖音、小红书、B站、YouTube、TikTok、X 等多平台链接或 App 分享口令，自动修复换行截断与去重，单队列防限流逐条解析、保留独立状态与单条重试，支持一键复制导出全部直链或联动 Chrome 官方扩展后台无损下载。";
+  const ogDescription =
+    "免费免登录网页批量解析工具：单批最多 8 条链接，自动提取分享口令与修复折行，逐条展示状态并支持一键复制资源直链及扩展协同下载。";
+  return {
+    locale: "zh-CN",
+    htmlLang: "zh-CN",
+    ogLocale: "zh_CN",
+    title,
+    description,
+    keywords:
+      "DokiTool批量解析,批量视频解析,批量无水印下载,抖音批量解析,小红书批量提取,YouTube批量扩展下载,分享口令批量解析",
+    canonical,
+    ogDescription,
+    ogImageAlt:
+      "DokiTool 网页端多平台批量解析工具，单批最多 8 条链接逐条解析并保留独立状态。",
+    alternates,
+    jsonLd: {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "WebPage",
+          "@id": `${canonical}#webpage`,
+          url: canonical,
+          name: title,
+          description,
+          inLanguage: "zh-CN",
+          isPartOf: { "@id": `${SITE_ORIGIN}/#website` },
+          breadcrumb: { "@id": `${canonical}#breadcrumb` },
+        },
+        {
+          "@type": "WebApplication",
+          "@id": `${canonical}#application`,
+          name: "DokiTool 批量解析",
+          url: canonical,
+          description,
+          applicationCategory: "MultimediaApplication",
+          operatingSystem: "Web",
+          isAccessibleForFree: true,
+          inLanguage: "zh-CN",
+          isPartOf: { "@id": `${SITE_ORIGIN}/#website` },
+        },
+        {
+          "@type": "BreadcrumbList",
+          "@id": `${canonical}#breadcrumb`,
+          itemListElement: [
+            { "@type": "ListItem", position: 1, name: "首页", item: homeUrl },
+            {
+              "@type": "ListItem",
+              position: 2,
+              name: "批量解析",
+              item: canonical,
+            },
+          ],
         },
       ],
     },
