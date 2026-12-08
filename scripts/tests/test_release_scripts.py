@@ -256,6 +256,18 @@ case "$url" in
         printf '{"version":"0.0.1","download_url":"/helper/dokitool-chrome-extension.zip","sha256":"%s"}\\n' "0000000000000000000000000000000000000000000000000000000000000000"
         exit 0
       fi
+    elif [ "$rel" = "helper/dokitool-chrome-extension.zip" ]; then
+      if [ "${MOCK_FAIL_EXT_ZIP_HTTP:-0}" = "1" ]; then
+        exit 22
+      fi
+      if [ "${MOCK_NON_ZIP_EXT_ZIP:-0}" = "1" ]; then
+        printf '<html>302 Found</html>'
+        exit 0
+      fi
+      if [ "${MOCK_CORRUPT_EXT_ZIP:-0}" = "1" ]; then
+        printf 'PK\\003\\004stale-cached-zip'
+        exit 0
+      fi
     fi
     if [ ! -f "$MOCK_FRONTEND_SYMLINK/$rel" ]; then
       exit 22
@@ -1921,7 +1933,52 @@ exec "{sb3["env"]["DOKITOOL_CURL_BIN"]}" "$@"
             self.assertIn("triggering automatic rollback", res_http_fail.stderr)
             self.assertEqual(fe_link.resolve(), old_fe.resolve())
 
-            # 3. Positive deploy test: exact /helper/extension-version.json bytes + ZIP sha256 match succeeds
+            # 2b. Negative deploy test (R190-01 JSON/ZIP tear): valid JSON + stale/corrupt public ZIP triggers rollback
+            env_zip_tear = dict(sb["env"])  # type: ignore[arg-type]
+            env_zip_tear["MOCK_CORRUPT_EXT_ZIP"] = "1"
+            res_zip_tear = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=env_zip_tear,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_zip_tear.returncode, 0)
+            self.assertIn("/helper/dokitool-chrome-extension.zip SHA-256 mismatch", res_zip_tear.stderr)
+            self.assertIn("triggering automatic rollback", res_zip_tear.stderr)
+            self.assertEqual(fe_link.resolve(), old_fe.resolve())
+
+            # 2c. Negative deploy test (R190-01 non-ZIP redirect/HTML body): triggers rollback
+            env_zip_html = dict(sb["env"])  # type: ignore[arg-type]
+            env_zip_html["MOCK_NON_ZIP_EXT_ZIP"] = "1"
+            res_zip_html = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=env_zip_html,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_zip_html.returncode, 0)
+            self.assertIn("ZIP magic header", res_zip_html.stderr)
+            self.assertIn("triggering automatic rollback", res_zip_html.stderr)
+            self.assertEqual(fe_link.resolve(), old_fe.resolve())
+
+            # 2d. Negative deploy test (R190-01 ZIP HTTP 404/error): triggers rollback
+            env_zip_http = dict(sb["env"])  # type: ignore[arg-type]
+            env_zip_http["MOCK_FAIL_EXT_ZIP_HTTP"] = "1"
+            res_zip_http = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=env_zip_http,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_zip_http.returncode, 0)
+            self.assertIn("/helper/dokitool-chrome-extension.zip", res_zip_http.stderr)
+            self.assertIn("triggering automatic rollback", res_zip_http.stderr)
+            self.assertEqual(fe_link.resolve(), old_fe.resolve())
+
+            # 3. Positive deploy test: exact /helper/extension-version.json + live ZIP bytes match succeeds
             res_ok = subprocess.run(
                 ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
                 env=sb["env"],  # type: ignore[arg-type]
@@ -1948,7 +2005,22 @@ exec "{sb3["env"]["DOKITOOL_CURL_BIN"]}" "$@"
             self.assertIn("triggering automatic recovery", res_rb_fail.stderr)
             self.assertEqual(fe_link.resolve(), new_fe.resolve())
 
-            # 5. Positive rollback test: valid /helper/extension-version.json matching OLD_SHA manifest succeeds
+            # 4b. Negative rollback test (R190-01 JSON/ZIP tear): valid JSON + stale public ZIP triggers automatic recovery
+            env_rb_zip_tear = dict(sb["env"])  # type: ignore[arg-type]
+            env_rb_zip_tear["MOCK_CORRUPT_EXT_ZIP"] = "1"
+            res_rb_zip_fail = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                env=env_rb_zip_tear,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_rb_zip_fail.returncode, 0)
+            self.assertIn("/helper/dokitool-chrome-extension.zip SHA-256 mismatch", res_rb_zip_fail.stderr)
+            self.assertIn("triggering automatic recovery", res_rb_zip_fail.stderr)
+            self.assertEqual(fe_link.resolve(), new_fe.resolve())
+
+            # 5. Positive rollback test: valid /helper/extension-version.json + live ZIP matching OLD_SHA manifest succeeds
             res_rb_ok = subprocess.run(
                 ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
                 env=sb["env"],  # type: ignore[arg-type]

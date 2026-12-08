@@ -561,14 +561,16 @@ class ReleaseChangeSurfaceTests(unittest.TestCase):
         self.assertIn("manifest:extension-content-changed", res_real_bump.reasons)
         self.assertNotIn("manifest:extension-empty-bump", res_real_bump.reasons)
 
-        # 7. Legacy -> new transition (prev lacks content_sha256, target has it) MUST NOT false fail-closed
+        # 7. Legacy -> new transition (prev lacks content_sha256, target has it)
         legacy_prev = {
+            "product_version": "0.1.13",
             "artifacts": {
                 "dokitool": {"sha256": "a" * 64},
                 "frontend-dist.tar.gz": {"sha256": "b" * 64},
                 "dokitool-chrome-extension.zip": {"sha256": "c" * 64},
-            }
+            },
         }
+        # 7a. Same raw ZIP bytes + same version 0.1.13 -> clean zero-diff transition
         res_transition_same = MOD.classify_release_surface(
             ["README.md"],
             prev_manifest=legacy_prev,
@@ -579,6 +581,7 @@ class ReleaseChangeSurfaceTests(unittest.TestCase):
         self.assertIn("manifest:extension-legacy-zip-digest-fallback", res_transition_same.reasons)
         self.assertIn("manifest:extension-zero-diff", res_transition_same.reasons)
 
+        # 7b. Changed raw ZIP bytes + bumped version 0.2.0 -> clean upgraded transition
         res_transition_diff = MOD.classify_release_surface(
             ["frontend/src/extension/protocol.ts"],
             prev_manifest=legacy_prev,
@@ -588,6 +591,60 @@ class ReleaseChangeSurfaceTests(unittest.TestCase):
         self.assertTrue(res_transition_diff.extension_zip)
         self.assertIn("manifest:extension-legacy-zip-digest-fallback", res_transition_diff.reasons)
         self.assertIn("manifest:extension-zip-changed", res_transition_diff.reasons)
+
+        # 7c. R190-02: Changed raw ZIP bytes across legacy(product_version=0.1.13) -> new(extension_version=0.1.13) MUST fail closed
+        res_transition_missed_bump = MOD.classify_release_surface(
+            ["frontend/src/extension/protocol.ts"],
+            prev_manifest=legacy_prev,
+            target_manifest=target_missed_bump,
+        )
+        self.assertTrue(res_transition_missed_bump.fail_closed)
+        self.assertIn("extension-version-bump-missing-on-legacy-transition", res_transition_missed_bump.error or "")
+
+        # 7d. R190-02: Legacy(0.1.13) -> new(0.1.12) version regression MUST fail closed
+        res_transition_regressed = MOD.classify_release_surface(
+            ["frontend/src/extension/protocol.ts"],
+            prev_manifest=legacy_prev,
+            target_manifest=target_regressed,
+        )
+        self.assertTrue(res_transition_regressed.fail_closed)
+        self.assertIn("extension-version-regressed", res_transition_regressed.error or "")
+
+        # 7e. R190-02: Legacy(0.1.13) -> new(0.2.0) with IDENTICAL raw ZIP sha256 MUST fail closed (inconsistent)
+        target_bumped_same_zip = {
+            "extension_version": "0.2.0",
+            "extension_content_sha256": "7" * 64,
+            "extension_logic_sha256": "6" * 64,
+            "artifacts": {
+                "dokitool": {"sha256": "a" * 64},
+                "frontend-dist.tar.gz": {"sha256": "e" * 64},
+                "dokitool-chrome-extension.zip": {"sha256": "c" * 64},
+            },
+        }
+        res_transition_inconsistent = MOD.classify_release_surface(
+            ["frontend/src/core/extensionReleaseMeta.json"],
+            prev_manifest=legacy_prev,
+            target_manifest=target_bumped_same_zip,
+        )
+        self.assertTrue(res_transition_inconsistent.fail_closed)
+        self.assertIn("extension-digest-inconsistent", res_transition_inconsistent.error or "")
+
+        # 7f. Legacy-to-legacy comparison (e.g. RC builds with same product_version=0.1.13) stays backward-compatible
+        legacy_next_rc = {
+            "product_version": "0.1.13",
+            "artifacts": {
+                "dokitool": {"sha256": "d" * 64},
+                "frontend-dist.tar.gz": {"sha256": "e" * 64},
+                "dokitool-chrome-extension.zip": {"sha256": "f" * 64},
+            },
+        }
+        res_legacy_pair = MOD.classify_release_surface(
+            ["frontend/src/extension/protocol.ts"],
+            prev_manifest=legacy_prev,
+            target_manifest=legacy_next_rc,
+        )
+        self.assertFalse(res_legacy_pair.fail_closed)
+        self.assertTrue(res_legacy_pair.extension_zip)
 
         # 8. Artifact-nested content_sha256/logic_sha256 supported identically to top-level keys
         nested_prev = {

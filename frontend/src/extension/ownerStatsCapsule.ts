@@ -85,18 +85,21 @@ export interface OwnerTodayCapsuleSummary {
   rateBasis: OwnerCapsuleRateBasis;
 }
 
-const EXCLUDED_NON_UPSTREAM_CODES: ReadonlySet<string> = new Set([
-  "INVALID_INPUT",
-  "UNSUPPORTED_PLATFORM",
-  "UNAUTHORIZED",
-  "FORBIDDEN",
-  "METHOD_NOT_ALLOWED",
-  "SCHEMA_VERSION_MISMATCH",
-]);
+export const OWNER_CAPSULE_EXCLUDED_NON_UPSTREAM_CODES: ReadonlySet<string> =
+  new Set([
+    "INVALID_INPUT",
+    "UNSUPPORTED_PLATFORM",
+    "UNAUTHORIZED",
+    "FORBIDDEN",
+    "METHOD_NOT_ALLOWED",
+    "SCHEMA_VERSION_MISMATCH",
+  ]);
 
-const EXCLUDED_SERVICE_UNCONFIGURED_CODES: ReadonlySet<string> = new Set([
-  "SERVICE_NOT_CONFIGURED",
-]);
+export const OWNER_CAPSULE_EXCLUDED_CONTENT_BOUNDARY_CODES: ReadonlySet<string> =
+  new Set(["CONTENT_UNAVAILABLE", "NO_MEDIA"]);
+
+export const OWNER_CAPSULE_EXCLUDED_SERVICE_UNCONFIGURED_CODES: ReadonlySet<string> =
+  new Set(["SERVICE_NOT_CONFIGURED"]);
 
 function isRecord(raw: unknown): raw is Record<string, unknown> {
   return Boolean(raw) && typeof raw === "object" && !Array.isArray(raw);
@@ -106,14 +109,14 @@ function isNonNegFiniteNum(raw: unknown): raw is number {
   return typeof raw === "number" && Number.isFinite(raw) && raw >= 0;
 }
 
+function isNonNegSafeInt(raw: unknown): raw is number {
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0;
+}
+
 function safeNonNegInt(raw: unknown): number {
   return typeof raw === "number" && Number.isFinite(raw) && raw > 0
     ? Math.floor(raw)
     : 0;
-}
-
-function optionalNonNegInt(raw: unknown): number | undefined {
-  return isNonNegFiniteNum(raw) ? Math.floor(raw) : undefined;
 }
 
 function safeRatePct(ok: number, total: number): number | null {
@@ -127,68 +130,144 @@ function isVimeoPlatformKey(platform: string): boolean {
   return key === "vimeo" || key.startsWith("vimeo_");
 }
 
-function parseCodeCounts(raw: unknown): Record<string, number> | undefined {
-  if (!isRecord(raw)) return undefined;
+function parseStrictCodeCounts(
+  raw: unknown,
+  expectedFailed: number,
+): Record<string, number> | null {
+  if (raw === undefined) {
+    return expectedFailed === 0 ? {} : null;
+  }
+  if (!isRecord(raw)) return null;
   const out: Record<string, number> = {};
-  let hasAny = false;
+  let nonOkSum = 0;
   for (const [k, v] of Object.entries(raw)) {
-    if (isNonNegFiniteNum(v)) {
-      out[k] = Math.floor(v);
-      hasAny = true;
+    if (!isNonNegSafeInt(v)) return null;
+    out[k] = v;
+    if (String(k || "").trim().toUpperCase() !== "OK") {
+      nonOkSum += v;
     }
   }
-  return hasAny ? out : {};
+  if (expectedFailed > 0 && nonOkSum !== expectedFailed) {
+    return null;
+  }
+  return out;
+}
+
+function parseStrictOptionalFailureSubCounter(
+  raw: unknown,
+  failed: number,
+): { ok: true; value: number | undefined } | { ok: false } {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (!isNonNegSafeInt(raw) || raw > failed) return { ok: false };
+  return { ok: true, value: raw };
 }
 
 function parseDailyPlatformEntry(
   raw: unknown,
 ): OwnerCapsuleDailyPlatformEntry | null {
   if (!isRecord(raw)) return null;
-  if (!isNonNegFiniteNum(raw.total) || !isNonNegFiniteNum(raw.ok)) {
+  if (!isNonNegSafeInt(raw.total) || !isNonNegSafeInt(raw.ok)) {
     return null;
   }
-  const total = Math.floor(raw.total);
-  const ok = Math.min(total, Math.floor(raw.ok));
-  const failed = isNonNegFiniteNum(raw.failed)
-    ? Math.floor(raw.failed)
-    : Math.max(0, total - ok);
+  if (raw.failed !== undefined && !isNonNegSafeInt(raw.failed)) {
+    return null;
+  }
+  const total = raw.total;
+  const ok = raw.ok;
+  if (ok > total) return null;
+  const failed = raw.failed !== undefined ? raw.failed : total - ok;
+  if (failed > total || ok + failed !== total) {
+    return null;
+  }
 
-  const byCode = parseCodeCounts(raw.by_code);
-  const adm429 = optionalNonNegInt(raw.admission_rate_limited);
-  const up429 = optionalNonNegInt(raw.upstream_rate_limited);
-  const egress = optionalNonNegInt(raw.egress_restricted);
-  const egressProxied = optionalNonNegInt(raw.egress_proxied_blocked);
-  const contentBoundary = optionalNonNegInt(raw.content_boundary_blocked);
-  const secRejected = optionalNonNegInt(raw.security_rejected_blocked);
-  const negBlocked = optionalNonNegInt(raw.negative_cache_blocked);
-  const negUnavail = optionalNonNegInt(raw.negative_cache_unavailable);
-  const platDisabled = optionalNonNegInt(raw.platform_disabled);
-  const contentUnavail = optionalNonNegInt(raw.content_boundary_unavailable);
+  const byCode = parseStrictCodeCounts(raw.by_code, failed);
+  if (byCode === null) return null;
+
+  const adm429 = parseStrictOptionalFailureSubCounter(
+    raw.admission_rate_limited,
+    failed,
+  );
+  const up429 = parseStrictOptionalFailureSubCounter(
+    raw.upstream_rate_limited,
+    failed,
+  );
+  const egress = parseStrictOptionalFailureSubCounter(
+    raw.egress_restricted,
+    failed,
+  );
+  const egressProxied = parseStrictOptionalFailureSubCounter(
+    raw.egress_proxied_blocked,
+    failed,
+  );
+  const contentBoundary = parseStrictOptionalFailureSubCounter(
+    raw.content_boundary_blocked,
+    failed,
+  );
+  const secRejected = parseStrictOptionalFailureSubCounter(
+    raw.security_rejected_blocked,
+    failed,
+  );
+  const negBlocked = parseStrictOptionalFailureSubCounter(
+    raw.negative_cache_blocked,
+    failed,
+  );
+  const negUnavail = parseStrictOptionalFailureSubCounter(
+    raw.negative_cache_unavailable,
+    failed,
+  );
+  const platDisabled = parseStrictOptionalFailureSubCounter(
+    raw.platform_disabled,
+    failed,
+  );
+  const contentUnavail = parseStrictOptionalFailureSubCounter(
+    raw.content_boundary_unavailable,
+    failed,
+  );
+  if (
+    !adm429.ok ||
+    !up429.ok ||
+    !egress.ok ||
+    !egressProxied.ok ||
+    !contentBoundary.ok ||
+    !secRejected.ok ||
+    !negBlocked.ok ||
+    !negUnavail.ok ||
+    !platDisabled.ok ||
+    !contentUnavail.ok
+  ) {
+    return null;
+  }
 
   return {
     total,
     ok,
     failed,
-    ...(byCode !== undefined ? { by_code: byCode } : {}),
-    ...(adm429 !== undefined ? { admission_rate_limited: adm429 } : {}),
-    ...(up429 !== undefined ? { upstream_rate_limited: up429 } : {}),
-    ...(egress !== undefined ? { egress_restricted: egress } : {}),
-    ...(egressProxied !== undefined
-      ? { egress_proxied_blocked: egressProxied }
+    by_code: byCode,
+    ...(adm429.value !== undefined
+      ? { admission_rate_limited: adm429.value }
       : {}),
-    ...(contentBoundary !== undefined
-      ? { content_boundary_blocked: contentBoundary }
+    ...(up429.value !== undefined ? { upstream_rate_limited: up429.value } : {}),
+    ...(egress.value !== undefined ? { egress_restricted: egress.value } : {}),
+    ...(egressProxied.value !== undefined
+      ? { egress_proxied_blocked: egressProxied.value }
       : {}),
-    ...(secRejected !== undefined
-      ? { security_rejected_blocked: secRejected }
+    ...(contentBoundary.value !== undefined
+      ? { content_boundary_blocked: contentBoundary.value }
       : {}),
-    ...(negBlocked !== undefined ? { negative_cache_blocked: negBlocked } : {}),
-    ...(negUnavail !== undefined
-      ? { negative_cache_unavailable: negUnavail }
+    ...(secRejected.value !== undefined
+      ? { security_rejected_blocked: secRejected.value }
       : {}),
-    ...(platDisabled !== undefined ? { platform_disabled: platDisabled } : {}),
-    ...(contentUnavail !== undefined
-      ? { content_boundary_unavailable: contentUnavail }
+    ...(negBlocked.value !== undefined
+      ? { negative_cache_blocked: negBlocked.value }
+      : {}),
+    ...(negUnavail.value !== undefined
+      ? { negative_cache_unavailable: negUnavail.value }
+      : {}),
+    ...(platDisabled.value !== undefined
+      ? { platform_disabled: platDisabled.value }
+      : {}),
+    ...(contentUnavail.value !== undefined
+      ? { content_boundary_unavailable: contentUnavail.value }
       : {}),
   };
 }
@@ -196,30 +275,49 @@ function parseDailyPlatformEntry(
 function parseDailyBucket(raw: unknown): OwnerCapsuleDailyBucket | null {
   if (!isRecord(raw)) return null;
   if (
-    !isNonNegFiniteNum(raw.total) ||
-    !isNonNegFiniteNum(raw.ok) ||
-    (raw.failed !== undefined && !isNonNegFiniteNum(raw.failed))
+    !isNonNegSafeInt(raw.total) ||
+    !isNonNegSafeInt(raw.ok) ||
+    (raw.failed !== undefined && !isNonNegSafeInt(raw.failed))
   ) {
     return null;
   }
-  const total = Math.floor(raw.total);
-  const ok = Math.min(total, Math.floor(raw.ok));
-  const failed = isNonNegFiniteNum(raw.failed)
-    ? Math.floor(raw.failed)
-    : Math.max(0, total - ok);
+  const total = raw.total;
+  const ok = raw.ok;
+  if (ok > total) return null;
+  const failed = raw.failed !== undefined ? raw.failed : total - ok;
+  if (failed > total || ok + failed !== total) {
+    return null;
+  }
   const date = typeof raw.date === "string" ? raw.date.trim() : "";
 
   let byPlatform: Record<string, OwnerCapsuleDailyPlatformEntry> | undefined;
   let byPlatformDegraded = false;
   if (isRecord(raw.by_platform)) {
     const parsedMap: Record<string, OwnerCapsuleDailyPlatformEntry> = {};
+    let sumTotal = 0;
+    let sumOk = 0;
+    let sumFailed = 0;
+    let entryCount = 0;
     for (const [platKey, platVal] of Object.entries(raw.by_platform)) {
       const parsedEntry = parseDailyPlatformEntry(platVal);
       if (parsedEntry) {
         parsedMap[platKey] = parsedEntry;
+        sumTotal += parsedEntry.total;
+        sumOk += parsedEntry.ok;
+        sumFailed += parsedEntry.failed;
+        entryCount += 1;
       } else {
         byPlatformDegraded = true;
       }
+    }
+    if (
+      total > 0 &&
+      (entryCount === 0 ||
+        sumTotal !== total ||
+        sumOk !== ok ||
+        sumFailed !== failed)
+    ) {
+      byPlatformDegraded = true;
     }
     byPlatform = parsedMap;
   } else {
@@ -338,13 +436,19 @@ function computePlatformExclusions(
       if (count <= 0) continue;
       const code = String(rawCode || "").trim().toUpperCase();
       if (code === "OK") continue;
-      if (EXCLUDED_NON_UPSTREAM_CODES.has(code)) {
+      if (OWNER_CAPSULE_EXCLUDED_NON_UPSTREAM_CODES.has(code)) {
         client4xx += count;
-      } else if (code === "CONTENT_UNAVAILABLE") {
+      } else if (
+        OWNER_CAPSULE_EXCLUDED_CONTENT_BOUNDARY_CODES.has(code) &&
+        code === "CONTENT_UNAVAILABLE"
+      ) {
         contentUnavailable += count;
-      } else if (code === "NO_MEDIA") {
+      } else if (
+        OWNER_CAPSULE_EXCLUDED_CONTENT_BOUNDARY_CODES.has(code) &&
+        code === "NO_MEDIA"
+      ) {
         noMedia += count;
-      } else if (EXCLUDED_SERVICE_UNCONFIGURED_CODES.has(code)) {
+      } else if (OWNER_CAPSULE_EXCLUDED_SERVICE_UNCONFIGURED_CODES.has(code)) {
         serviceUnconfigured += count;
       } else if (code === "RATE_LIMITED") {
         totalRateLimited += count;
@@ -442,12 +546,25 @@ export function computeOwnerTodayCapsuleSummary(
   const daily = Array.isArray(stats.daily) ? stats.daily : [];
   const today = daily.length > 0 ? daily[daily.length - 1] : undefined;
 
-  const total = safeNonNegInt(today?.total);
-  const ok = Math.min(total, safeNonNegInt(today?.ok));
-  const failed =
-    typeof today?.failed === "number" && Number.isFinite(today.failed)
-      ? Math.max(0, Math.floor(today.failed))
-      : Math.max(0, total - ok);
+  const rawTotal = today?.total;
+  const rawOk = today?.ok;
+  const rawFailed = today?.failed;
+  const bucketCountsConsistent =
+    isNonNegSafeInt(rawTotal) &&
+    isNonNegSafeInt(rawOk) &&
+    rawOk <= rawTotal &&
+    (rawFailed === undefined ||
+      (isNonNegSafeInt(rawFailed) &&
+        rawFailed <= rawTotal &&
+        rawOk + rawFailed === rawTotal));
+
+  const total = safeNonNegInt(rawTotal);
+  const ok = Math.min(total, safeNonNegInt(rawOk));
+  const failed = bucketCountsConsistent
+    ? rawFailed !== undefined
+      ? rawFailed
+      : total - ok
+    : Math.max(0, total - ok);
   const successRate = safeRatePct(ok, total);
 
   if (total <= 0) {
@@ -466,6 +583,7 @@ export function computeOwnerTodayCapsuleSummary(
   }
 
   const hasUsablePlatformBreakdown =
+    bucketCountsConsistent &&
     !today?.by_platform_degraded &&
     today?.by_platform !== undefined &&
     typeof today.by_platform === "object";
@@ -473,7 +591,41 @@ export function computeOwnerTodayCapsuleSummary(
     ? Object.entries(today.by_platform as Record<string, OwnerCapsuleDailyPlatformEntry>)
     : [];
 
-  if (!hasUsablePlatformBreakdown) {
+  let sumPlatTotal = 0;
+  let sumPlatOk = 0;
+  let sumPlatFailed = 0;
+  let platformBreakdownConsistent =
+    hasUsablePlatformBreakdown && platformEntries.length > 0;
+  if (platformBreakdownConsistent) {
+    for (const [, pStats] of platformEntries) {
+      if (
+        !pStats ||
+        typeof pStats !== "object" ||
+        !isNonNegSafeInt(pStats.total) ||
+        !isNonNegSafeInt(pStats.ok) ||
+        !isNonNegSafeInt(pStats.failed) ||
+        pStats.ok > pStats.total ||
+        pStats.failed > pStats.total ||
+        pStats.ok + pStats.failed !== pStats.total ||
+        (pStats.failed > 0 && !isRecord(pStats.by_code))
+      ) {
+        platformBreakdownConsistent = false;
+        break;
+      }
+      sumPlatTotal += pStats.total;
+      sumPlatOk += pStats.ok;
+      sumPlatFailed += pStats.failed;
+    }
+    if (
+      sumPlatTotal !== total ||
+      sumPlatOk !== ok ||
+      sumPlatFailed !== failed
+    ) {
+      platformBreakdownConsistent = false;
+    }
+  }
+
+  if (!platformBreakdownConsistent) {
     return {
       date: today?.date ?? "",
       total,
@@ -485,21 +637,6 @@ export function computeOwnerTodayCapsuleSummary(
       effectiveTotal: total,
       effectiveSuccessRate: successRate,
       rateBasis: "raw",
-    };
-  }
-
-  if (platformEntries.length === 0) {
-    return {
-      date: today?.date ?? "",
-      total,
-      ok,
-      failed,
-      successRate,
-      excludedCount: 0,
-      effectiveOk: ok,
-      effectiveTotal: total,
-      effectiveSuccessRate: successRate,
-      rateBasis: "effective",
     };
   }
 

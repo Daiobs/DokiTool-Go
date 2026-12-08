@@ -286,13 +286,29 @@ def _manifest_ext_digest(
     return ""
 
 
-def _manifest_ext_version(manifest: Mapping[str, Any] | None) -> str:
+def _manifest_effective_ext_version(manifest: Mapping[str, Any] | None) -> tuple[str, bool]:
+    """Returns `(version, inferred_from_legacy_product_version)`.
+
+    Pre-D1 manifests (v0.1.0–v0.1.13) coupled extension and product versions in
+    `product_version` without explicit `extension_*` fields. Inferring the legacy
+    extension version only when all explicit `extension_*` fields are absent
+    closes the legacy->new migration missed-bump blind spot while keeping pure
+    legacy-vs-legacy comparisons backward-compatible.
+    """
     if not isinstance(manifest, Mapping):
-        return ""
+        return "", False
     raw = manifest.get("extension_version")
-    if isinstance(raw, str):
-        return raw.strip()
-    return ""
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip(), False
+    has_new_ext_hashes = bool(
+        _manifest_ext_digest(manifest, "extension_content_sha256", "content_sha256")
+        or _manifest_ext_digest(manifest, "extension_logic_sha256", "logic_sha256")
+    )
+    if not has_new_ext_hashes:
+        raw_prod = manifest.get("product_version")
+        if isinstance(raw_prod, str) and SEMVER_RE.fullmatch(raw_prod.strip()):
+            return raw_prod.strip(), True
+    return "", False
 
 
 def _compare_semver(a: str, b: str) -> int:
@@ -416,8 +432,11 @@ def classify_release_surface(
         targ_ext_content = _manifest_ext_digest(target_manifest, "extension_content_sha256", "content_sha256")
         prev_ext_logic = _manifest_ext_digest(prev_manifest, "extension_logic_sha256", "logic_sha256")
         targ_ext_logic = _manifest_ext_digest(target_manifest, "extension_logic_sha256", "logic_sha256")
-        prev_ext_ver = _manifest_ext_version(prev_manifest)
-        targ_ext_ver = _manifest_ext_version(target_manifest)
+        prev_ext_ver, prev_ver_inferred = _manifest_effective_ext_version(prev_manifest)
+        targ_ext_ver, targ_ver_inferred = _manifest_effective_ext_version(target_manifest)
+        has_explicit_ext_ver = bool(
+            (prev_ext_ver and not prev_ver_inferred) or (targ_ext_ver and not targ_ver_inferred)
+        )
 
         if prev_ext_ver and targ_ext_ver and _compare_semver(targ_ext_ver, prev_ext_ver) < 0:
             return _fail_closed_surface(
@@ -480,6 +499,20 @@ def classify_release_surface(
             if bool(prev_ext_content) != bool(targ_ext_content):
                 add_reason("manifest:extension-legacy-zip-digest-fallback")
             ext_identical = bool(prev_ext_zip and targ_ext_zip and prev_ext_zip == targ_ext_zip)
+            if has_explicit_ext_ver and prev_ext_ver and targ_ext_ver:
+                ver_cmp = _compare_semver(targ_ext_ver, prev_ext_ver)
+                if not ext_identical and ver_cmp == 0:
+                    return _fail_closed_surface(
+                        f"manifest:extension-version-bump-missing-on-legacy-transition (extension ZIP digest changed across legacy->new transition while extension_version remained {targ_ext_ver})",
+                        len(raw_list),
+                        manifest_digest_mode="both",
+                    )
+                if ext_identical and ver_cmp > 0:
+                    return _fail_closed_surface(
+                        f"manifest:extension-digest-inconsistent (extension_version bumped {prev_ext_ver} -> {targ_ext_ver} across legacy->new transition with identical ZIP sha256)",
+                        len(raw_list),
+                        manifest_digest_mode="both",
+                    )
             if not ext_identical:
                 extension_zip = True
                 stage2_full = True

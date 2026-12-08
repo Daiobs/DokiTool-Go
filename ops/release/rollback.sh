@@ -23,8 +23,9 @@
 # - Merges current hashed frontend assets (/assets/*) into the target release so open tabs never 404.
 # - Runs full post-switch smoke checks (ExecStart binary+args, binary version/SHA-256, systemd active state,
 #   local listener, public /api/platforms, homepage + referenced assets/*, preserved hashed chunk, and
-#   /helper/extension-version.json when declared in manifest frontend_dist_files) and automatically restores
-#   pre-rollback drop-in, frontend symlink, and service state on failure.
+#   /helper/extension-version.json + /helper/dokitool-chrome-extension.zip live delivery bytes when declared in
+#   manifest frontend_dist_files) and automatically restores pre-rollback drop-in, frontend symlink, and service
+#   state on failure.
 
 set -euo pipefail
 umask 022
@@ -1489,30 +1490,31 @@ import sys
 with open(os.environ["MANIFEST_PATH_ENV"], "r", encoding="utf-8") as fh:
     manifest = json.load(fh)
 dist_files = manifest.get("frontend_dist_files")
-if isinstance(dist_files, dict) and "helper/extension-version.json" in dist_files:
-    ver_sha = str(dist_files.get("helper/extension-version.json") or "").strip().lower()
-    if not re.fullmatch(r"[0-9a-f]{64}", ver_sha):
-        print("Error: rollback smoke check failed: invalid manifest sha256 for helper/extension-version.json", file=sys.stderr)
-        sys.exit(1)
+if isinstance(dist_files, dict):
+    ver_sha = ""
     zip_sha = ""
+    if "helper/extension-version.json" in dist_files:
+        ver_sha = str(dist_files.get("helper/extension-version.json") or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", ver_sha):
+            print("Error: rollback smoke check failed: invalid manifest sha256 for helper/extension-version.json", file=sys.stderr)
+            sys.exit(1)
     if "helper/dokitool-chrome-extension.zip" in dist_files:
         zip_sha = str(dist_files.get("helper/dokitool-chrome-extension.zip") or "").strip().lower()
         if not re.fullmatch(r"[0-9a-f]{64}", zip_sha):
             print("Error: rollback smoke check failed: invalid manifest sha256 for helper/dokitool-chrome-extension.zip", file=sys.stderr)
             sys.exit(1)
-    print(f"{ver_sha} {zip_sha}")
+    if ver_sha or zip_sha:
+        print(f"{ver_sha}|{zip_sha}")
 PY
     ); then
       return 1
     fi
     if [ -n "$ext_meta_check" ]; then
-      local expected_ext_version_sha="${ext_meta_check%% *}"
-      local expected_ext_zip_sha="${ext_meta_check#* }"
-      if [ "$expected_ext_zip_sha" = "$ext_meta_check" ]; then
-        expected_ext_zip_sha=""
-      fi
-      if ! "$CURL_BIN" -fsS --max-time 5 "${PUBLIC_SITE_URL%/}/helper/extension-version.json" 2>/dev/null \
-        | EXPECTED_SHA_ENV="$expected_ext_version_sha" EXPECTED_ZIP_SHA_ENV="$expected_ext_zip_sha" "$PYTHON_BIN" -c '
+      local expected_ext_version_sha="${ext_meta_check%%|*}"
+      local expected_ext_zip_sha="${ext_meta_check#*|}"
+      if [ -n "$expected_ext_version_sha" ]; then
+        if ! "$CURL_BIN" -fsS --max-time 5 "${PUBLIC_SITE_URL%/}/helper/extension-version.json" 2>/dev/null \
+          | EXPECTED_SHA_ENV="$expected_ext_version_sha" EXPECTED_ZIP_SHA_ENV="$expected_ext_zip_sha" "$PYTHON_BIN" -c '
 import hashlib
 import json
 import os
@@ -1550,9 +1552,48 @@ if expected_zip_sha:
         )
         sys.exit(1)
 '
-      then
-        echo "Error: rollback smoke check failed: GET ${PUBLIC_SITE_URL%/}/helper/extension-version.json verification failed" >&2
-        return 1
+        then
+          echo "Error: rollback smoke check failed: GET ${PUBLIC_SITE_URL%/}/helper/extension-version.json verification failed" >&2
+          return 1
+        fi
+      fi
+      if [ -n "$expected_ext_zip_sha" ]; then
+        if ! "$CURL_BIN" -fsS --max-time 15 "${PUBLIC_SITE_URL%/}/helper/dokitool-chrome-extension.zip" 2>/dev/null \
+          | EXPECTED_ZIP_SHA_ENV="$expected_ext_zip_sha" "$PYTHON_BIN" -c '
+import hashlib
+import os
+import sys
+
+hasher = hashlib.sha256()
+header = b""
+total_bytes = 0
+while True:
+    chunk = sys.stdin.buffer.read(65536)
+    if not chunk:
+        break
+    if len(header) < 4:
+        header += chunk[: 4 - len(header)]
+    total_bytes += len(chunk)
+    hasher.update(chunk)
+if total_bytes == 0:
+    print("Error: rollback smoke check failed: GET /helper/dokitool-chrome-extension.zip returned empty body", file=sys.stderr)
+    sys.exit(1)
+if not header.startswith(b"PK\x03\x04"):
+    print("Error: rollback smoke check failed: /helper/dokitool-chrome-extension.zip did not start with ZIP magic header (possible HTML/redirect/error body)", file=sys.stderr)
+    sys.exit(1)
+expected_zip_sha = os.environ["EXPECTED_ZIP_SHA_ENV"]
+actual_zip_sha = hasher.hexdigest()
+if actual_zip_sha != expected_zip_sha:
+    print(
+        f"Error: rollback smoke check failed: /helper/dokitool-chrome-extension.zip SHA-256 mismatch (expected {expected_zip_sha}, got {actual_zip_sha})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+'
+        then
+          echo "Error: rollback smoke check failed: GET ${PUBLIC_SITE_URL%/}/helper/dokitool-chrome-extension.zip verification failed" >&2
+          return 1
+        fi
       fi
     fi
   fi

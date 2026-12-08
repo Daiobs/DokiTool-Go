@@ -21,9 +21,18 @@ import { EXTENSION_RELEASE_ID } from "../src/core/extensionIdentity.ts";
 import { LATEST_EXTENSION_VERSION } from "../src/core/extensionRelease.ts";
 import { createExtensionTaskStateMapper } from "../src/composables/download/extensionTaskStateMapper.ts";
 import {
+  OWNER_CAPSULE_EXCLUDED_CONTENT_BOUNDARY_CODES,
+  OWNER_CAPSULE_EXCLUDED_NON_UPSTREAM_CODES,
+  OWNER_CAPSULE_EXCLUDED_SERVICE_UNCONFIGURED_CODES,
   computeOwnerTodayCapsuleSummary,
   parseOwnerCapsuleStats,
 } from "../src/extension/ownerStatsCapsule.ts";
+import {
+  EXCLUDED_CONTENT_BOUNDARY_CODES,
+  EXCLUDED_NON_UPSTREAM_CODES,
+  EXCLUDED_SERVICE_UNCONFIGURED_CODES,
+  computeDailyBucketSla,
+} from "../src/monitor/slaMetrics.ts";
 import {
   computeTodayVsYesterday,
   isValidStatsSnapshot,
@@ -360,7 +369,7 @@ test("PR-A1 Owner capsule: SLA parity with monitor/statsTypes, forward schema to
     monitorSummary.effectiveSuccessRate,
   );
 
-  // 3) Malformed payloads must still be rejected cleanly
+  // 3) Malformed payloads & corrupt arithmetic invariants (R190-04a) must be rejected fail-closed
   for (const bad of [
     null,
     undefined,
@@ -371,6 +380,12 @@ test("PR-A1 Owner capsule: SLA parity with monitor/statsTypes, forward schema to
     { daily: "bad" },
     { daily: [{ bad: true }] },
     { daily: [] }, // no valid stats anchor
+    { started_at: "2026-12-08T00:00:00Z", daily: [{ date: "2026-12-08", total: 10, ok: 11, failed: 0 }] }, // ok > total
+    { started_at: "2026-12-08T00:00:00Z", daily: [{ date: "2026-12-08", total: 10, ok: 8, failed: 50 }] }, // failed > total
+    { started_at: "2026-12-08T00:00:00Z", daily: [{ date: "2026-12-08", total: 10, ok: 6, failed: 3 }] }, // ok + failed !== total
+    { started_at: "2026-12-08T00:00:00Z", daily: [{ date: "2026-12-08", total: 10.5, ok: 8, failed: 2 }] }, // fractional float
+    { started_at: "2026-12-08T00:00:00Z", daily: [{ date: "2026-12-08", total: -1, ok: 0, failed: 0 }] }, // negative total
+    { started_at: "2026-12-08T00:00:00Z", daily: [{ date: "2026-12-08", total: Number.NaN, ok: 0, failed: 0 }] }, // NaN
   ]) {
     assert.equal(
       parseOwnerCapsuleStats(bad),
@@ -391,20 +406,273 @@ test("PR-A1 Owner capsule: SLA parity with monitor/statsTypes, forward schema to
   assert.equal(freshSummary.total, 0);
   assert.equal(freshSummary.effectiveSuccessRate, null);
 
-  // 5) Missing or reshaped by_platform degrades honestly to raw rate without fabricating 100%
-  const degraded = parseOwnerCapsuleStats({
-    started_at: "2026-12-08T00:00:00Z",
-    daily: [{ date: "2026-12-08", total: 100, ok: 85, failed: 15 }],
+  // 5) Missing, empty, corrupted, or sum-mismatched by_platform degrades honestly to raw rate (R190-04b/c)
+  const degradationCases = [
+    {
+      label: "missing by_platform",
+      bucket: { date: "2026-12-08", total: 100, ok: 85, failed: 15 },
+    },
+    {
+      label: "empty by_platform object when total > 0",
+      bucket: { date: "2026-12-08", total: 100, ok: 85, failed: 15, by_platform: {} },
+    },
+    {
+      label: "platform missing by_code when failed > 0",
+      bucket: {
+        date: "2026-12-08",
+        total: 100,
+        ok: 85,
+        failed: 15,
+        by_platform: { bilibili: { total: 100, ok: 85, failed: 15 } },
+      },
+    },
+    {
+      label: "platform by_code contains negative/non-integer count",
+      bucket: {
+        date: "2026-12-08",
+        total: 100,
+        ok: 85,
+        failed: 15,
+        by_platform: {
+          bilibili: { total: 100, ok: 85, failed: 15, by_code: { OK: 85, INVALID_INPUT: -1, UPSTREAM_TIMEOUT: 15 } },
+        },
+      },
+    },
+    {
+      label: "platform by_code non-OK sum does not match platform failed",
+      bucket: {
+        date: "2026-12-08",
+        total: 100,
+        ok: 85,
+        failed: 15,
+        by_platform: {
+          bilibili: { total: 100, ok: 85, failed: 15, by_code: { OK: 85, INVALID_INPUT: 5 } },
+        },
+      },
+    },
+    {
+      label: "platform exclusion sub-counter corrupted (negative or > failed)",
+      bucket: {
+        date: "2026-12-08",
+        total: 100,
+        ok: 85,
+        failed: 15,
+        by_platform: {
+          bilibili: {
+            total: 100,
+            ok: 85,
+            failed: 15,
+            by_code: { OK: 85, RATE_LIMITED: 15 },
+            admission_rate_limited: 99,
+          },
+        },
+      },
+    },
+    {
+      label: "platform failed field invalid string",
+      bucket: {
+        date: "2026-12-08",
+        total: 100,
+        ok: 85,
+        failed: 15,
+        by_platform: {
+          bilibili: {
+            total: 100,
+            ok: 85,
+            failed: "bad",
+            by_code: { OK: 85, UPSTREAM_TIMEOUT: 15 },
+          },
+        },
+      },
+    },
+    {
+      label: "platform totals sum mismatch against bucket totals",
+      bucket: {
+        date: "2026-12-08",
+        total: 100,
+        ok: 85,
+        failed: 15,
+        by_platform: {
+          bilibili: {
+            total: 50,
+            ok: 45,
+            failed: 5,
+            by_code: { OK: 45, UPSTREAM_TIMEOUT: 5 },
+          },
+        },
+      },
+    },
+  ];
+  for (const { label, bucket } of degradationCases) {
+    const parsedDegraded = parseOwnerCapsuleStats({
+      started_at: "2026-12-08T00:00:00Z",
+      daily: [bucket],
+    });
+    assert.ok(parsedDegraded, `expected valid top-level bucket to parse for degradation case: ${label}`);
+    const sum = computeOwnerTodayCapsuleSummary(parsedDegraded);
+    assert.equal(sum.rateBasis, "raw", `case "${label}" MUST degrade to raw rateBasis`);
+    assert.equal(sum.successRate, 85);
+    assert.equal(sum.effectiveSuccessRate, 85);
+    assert.equal(sum.excludedCount, 0);
+  }
+
+  // Direct defensive guard: manually constructed corrupt stats (failed > total) must NEVER fabricate 100%
+  const directCorruptSummary = computeOwnerTodayCapsuleSummary({
+    daily: [
+      {
+        date: "2026-12-08",
+        total: 10,
+        ok: 8,
+        failed: 50,
+        by_platform: {
+          unknown: {
+            total: 10,
+            ok: 8,
+            failed: 2,
+            by_code: { OK: 8, INVALID_INPUT: 2 },
+          },
+        },
+      },
+    ],
   });
-  assert.ok(degraded);
-  const degradedSummary = computeOwnerTodayCapsuleSummary(degraded);
-  assert.equal(degradedSummary.rateBasis, "raw");
-  assert.equal(degradedSummary.successRate, 85);
-  assert.equal(degradedSummary.effectiveSuccessRate, 85);
-  assert.equal(degradedSummary.excludedCount, 0);
+  assert.equal(directCorruptSummary.rateBasis, "raw");
+  assert.equal(directCorruptSummary.effectiveSuccessRate, 80);
+
+  // 6) R190-04d: Long-term SLA taxonomy drift guard against monitor/slaMetrics.ts (test-time only)
+  assert.deepEqual(
+    [...OWNER_CAPSULE_EXCLUDED_NON_UPSTREAM_CODES].sort(),
+    [...EXCLUDED_NON_UPSTREAM_CODES].sort(),
+    "EXCLUDED_NON_UPSTREAM_CODES drifted from monitor/slaMetrics.ts",
+  );
+  assert.deepEqual(
+    [...OWNER_CAPSULE_EXCLUDED_CONTENT_BOUNDARY_CODES].sort(),
+    [...EXCLUDED_CONTENT_BOUNDARY_CODES].sort(),
+    "EXCLUDED_CONTENT_BOUNDARY_CODES drifted from monitor/slaMetrics.ts",
+  );
+  assert.deepEqual(
+    [...OWNER_CAPSULE_EXCLUDED_SERVICE_UNCONFIGURED_CODES].sort(),
+    [...EXCLUDED_SERVICE_UNCONFIGURED_CODES].sort(),
+    "EXCLUDED_SERVICE_UNCONFIGURED_CODES drifted from monitor/slaMetrics.ts",
+  );
+
+  // Multi-vector per-code & attribution matrix cross-checked directly against computeDailyBucketSla
+  const parityVectors = [
+    ...[...EXCLUDED_NON_UPSTREAM_CODES].map((code) => ({
+      name: `non-upstream:${code}`,
+      platform: "unknown",
+      entry: { total: 20, ok: 15, failed: 5, by_code: { OK: 15, [code]: 3, UPSTREAM_TIMEOUT: 2 } },
+    })),
+    ...[...EXCLUDED_CONTENT_BOUNDARY_CODES].map((code) => ({
+      name: `content-boundary:${code}`,
+      platform: "youtube",
+      entry: { total: 20, ok: 14, failed: 6, by_code: { OK: 14, [code]: 4, UPSTREAM_TIMEOUT: 2 } },
+    })),
+    ...[...EXCLUDED_SERVICE_UNCONFIGURED_CODES].map((code) => ({
+      name: `service-unconfigured:${code}`,
+      platform: "youtube",
+      entry: { total: 20, ok: 16, failed: 4, by_code: { OK: 16, [code]: 3, UPSTREAM_TIMEOUT: 1 } },
+    })),
+    {
+      name: "rate-limit-split",
+      platform: "douyin",
+      entry: {
+        total: 20,
+        ok: 10,
+        failed: 10,
+        by_code: { OK: 10, RATE_LIMITED: 10 },
+        admission_rate_limited: 4,
+        upstream_rate_limited: 6,
+      },
+    },
+    {
+      name: "upstream-blocked-full-attribution",
+      platform: "tiktok",
+      entry: {
+        total: 30,
+        ok: 15,
+        failed: 15,
+        by_code: { OK: 15, UPSTREAM_BLOCKED: 15 },
+        egress_restricted: 3,
+        egress_proxied_blocked: 2,
+        content_boundary_blocked: 2,
+        security_rejected_blocked: 1,
+        negative_cache_blocked: 2,
+      },
+    },
+    {
+      name: "vimeo-blocked-fallback",
+      platform: "vimeo",
+      entry: {
+        total: 20,
+        ok: 12,
+        failed: 8,
+        by_code: { OK: 12, UPSTREAM_BLOCKED: 8 },
+        egress_restricted: 2,
+      },
+    },
+    {
+      name: "upstream-unavailable-attribution",
+      platform: "bilibili",
+      entry: {
+        total: 20,
+        ok: 11,
+        failed: 9,
+        by_code: { OK: 11, UPSTREAM_UNAVAILABLE: 9 },
+        platform_disabled: 3,
+        content_boundary_unavailable: 2,
+      },
+    },
+    {
+      name: "content-unavailable-negative-cache",
+      platform: "xhs",
+      entry: {
+        total: 20,
+        ok: 14,
+        failed: 6,
+        by_code: { OK: 14, CONTENT_UNAVAILABLE: 6 },
+        negative_cache_unavailable: 2,
+      },
+    },
+  ];
+  for (const vec of parityVectors) {
+    const bucket = {
+      date: "2026-12-08",
+      total: vec.entry.total,
+      ok: vec.entry.ok,
+      failed: vec.entry.failed,
+      cache_hits: 0,
+      shanghai_hits: 0,
+      latency_ms: { p50_ms: 100, p95_ms: 200, max_ms: 300 },
+      by_platform: {
+        [vec.platform]: {
+          ...vec.entry,
+          cache_hits: 0,
+          p50_ms: 100,
+          p95_ms: 200,
+          max_ms: 300,
+          cold_ok: 0,
+          cold_p50_ms: 0,
+          cold_p95_ms: 0,
+          cold_max_ms: 0,
+        },
+      },
+    };
+    const parsedVec = parseOwnerCapsuleStats({
+      started_at: "2026-12-08T00:00:00Z",
+      daily: [bucket],
+    });
+    assert.ok(parsedVec, `vector ${vec.name} must parse cleanly`);
+    const cap = computeOwnerTodayCapsuleSummary(parsedVec);
+    const mon = computeDailyBucketSla(bucket);
+    assert.equal(cap.rateBasis, "effective", `vector ${vec.name} should be effective`);
+    assert.equal(cap.excludedCount, mon.excludedCount, `excludedCount drift on ${vec.name}`);
+    assert.equal(cap.effectiveOk, mon.effectiveOk, `effectiveOk drift on ${vec.name}`);
+    assert.equal(cap.effectiveTotal, mon.effectiveTotal, `effectiveTotal drift on ${vec.name}`);
+    assert.equal(cap.effectiveSuccessRate, mon.effectiveSuccessRate, `effectiveSuccessRate drift on ${vec.name}`);
+  }
 });
 
-test("PR-A1 Architecture Boundary Gate 4f: rejects src/extension/** imports from monitor/* and compile-time version modules", () => {
+test("PR-A1/R190-05 Architecture Boundary Gate 4f: blocks relative & @/ runtime imports from monitor/* and version modules while allowing import type and shared src/core/*", () => {
   const tmpRoot = fs.mkdtempSync(
     path.join(os.tmpdir(), "dokitool-ext-iso-gate-"),
   );
@@ -427,6 +695,10 @@ test("PR-A1 Architecture Boundary Gate 4f: rejects src/extension/** imports from
       'import { isValidStatsSnapshot } from "../monitor/statsTypes";\nexport const x = isValidStatsSnapshot;\n',
     );
     writeRel(
+      "src/extension/badMonitorAlias.ts",
+      'import { computeDailyBucketSla } from "@/monitor/slaMetrics";\nexport const y = computeDailyBucketSla;\n',
+    );
+    writeRel(
       "src/extension/BadMonitor.vue",
       '<script setup lang="ts">\nimport { computeDailyBucketSla } from "../monitor/slaMetrics";\nvoid computeDailyBucketSla;\n</script>\n',
     );
@@ -439,8 +711,26 @@ test("PR-A1 Architecture Boundary Gate 4f: rejects src/extension/** imports from
       'import meta from "../core/extensionReleaseMeta.json";\nexport const m = meta;\n',
     );
     writeRel(
+      "src/extension/badMetaAlias.ts",
+      'import meta from "@/core/extensionReleaseMeta.json";\nexport const m2 = meta;\n',
+    );
+    writeRel(
       "src/extension/badHub.ts",
       'import { LATEST_EXTENSION_VERSION } from "../core/capabilityHub";\nexport const h = LATEST_EXTENSION_VERSION;\n',
+    );
+    // Allowed zero-runtime type imports & pure shared src/core/* contracts (MUST NOT trigger 4f)
+    writeRel(
+      "src/extension/goodSharedAndTypes.ts",
+      [
+        'import type { StatsSnapshot } from "@/monitor/statsTypes";',
+        'import { type KnownExtensionCapability } from "../core/extensionRelease";',
+        'import { compareSemver } from "@/core/extensionRuntimeContract";',
+        'import { EXTENSION_RELEASE_ID } from "../core/extensionIdentity";',
+        "export type S = StatsSnapshot;",
+        "export type K = KnownExtensionCapability;",
+        "export const ok = [compareSemver, EXTENSION_RELEASE_ID];",
+        "",
+      ].join("\n"),
     );
 
     const res = runArchitectureBoundaryCheck({
@@ -453,6 +743,13 @@ test("PR-A1 Architecture Boundary Gate 4f: rejects src/extension/** imports from
         (v) =>
           v.includes("[extension-monitor-isolation]") &&
           v.includes("badMonitor.ts"),
+      ),
+    );
+    assert.ok(
+      res.violations.some(
+        (v) =>
+          v.includes("[extension-monitor-isolation]") &&
+          v.includes("badMonitorAlias.ts"),
       ),
     );
     assert.ok(
@@ -480,8 +777,20 @@ test("PR-A1 Architecture Boundary Gate 4f: rejects src/extension/** imports from
       res.violations.some(
         (v) =>
           v.includes("[extension-version-isolation]") &&
+          v.includes("badMetaAlias.ts"),
+      ),
+    );
+    assert.ok(
+      res.violations.some(
+        (v) =>
+          v.includes("[extension-version-isolation]") &&
           v.includes("badHub.ts"),
       ),
+    );
+    assert.equal(
+      res.violations.some((v) => v.includes("goodSharedAndTypes.ts")),
+      false,
+      `type-only and pure shared core imports must NOT be rejected: ${JSON.stringify(res.violations)}`,
     );
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });

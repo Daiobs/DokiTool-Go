@@ -1388,7 +1388,15 @@ function createOwnerStatsFixture() {
         cache_hits: 20,
         shanghai_hits: 10,
         latency_ms: { p50_ms: 150, p95_ms: 800, max_ms: 2000 },
-        by_platform: {},
+        by_platform: {
+          bilibili: {
+            total: 100,
+            ok: 90,
+            failed: 10,
+            by_code: { OK: 90, UPSTREAM_TIMEOUT: 10 },
+            p95_ms: 800,
+          },
+        },
       },
       {
         date: "2026-11-22",
@@ -1398,7 +1406,15 @@ function createOwnerStatsFixture() {
         cache_hits: 38,
         shanghai_hits: 24,
         latency_ms: { p50_ms: 140, p95_ms: 820, max_ms: 3100 },
-        by_platform: {},
+        by_platform: {
+          bilibili: {
+            total: 120,
+            ok: 114,
+            failed: 6,
+            by_code: { OK: 114, UPSTREAM_TIMEOUT: 6 },
+            p95_ms: 820,
+          },
+        },
       },
     ],
     hourly: [
