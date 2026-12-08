@@ -22,12 +22,15 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
+import subprocess
 import sys
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 import zipfile
 
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
+STABLE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 INSTALL_GUIDE_VERSION_LINE_RE = re.compile(
     r"^(DokiTool Chrome MV3 Extension v)\d+\.\d+\.\d+(\b)"
 )
@@ -221,6 +224,147 @@ def _compare_semver(a: str, b: str) -> int:
     return 0
 
 
+def read_repo_versions(repo_root: Path) -> Tuple[str, str]:
+    """Reads and validates independent product (VERSION) and extension SemVer SSOT files."""
+    ver_file = repo_root / "VERSION"
+    if not ver_file.is_file():
+        raise ValueError(f"missing required product VERSION SSOT file: {ver_file}")
+    product_ver = ver_file.read_text(encoding="utf-8").strip()
+    if not SEMVER_RE.fullmatch(product_ver):
+        raise ValueError(f"invalid SemVer in VERSION: {product_ver!r}")
+
+    meta_file = repo_root / "frontend" / "src" / "core" / "extensionReleaseMeta.json"
+    if not meta_file.is_file():
+        raise ValueError(f"missing required extensionReleaseMeta.json: {meta_file}")
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    if not isinstance(meta, dict):
+        raise ValueError("extensionReleaseMeta.json must be a JSON object")
+    ext_ver = str(meta.get("version") or "").strip()
+    if not SEMVER_RE.fullmatch(ext_ver):
+        raise ValueError(f"invalid SemVer in extensionReleaseMeta.json: {ext_ver!r}")
+    return product_ver, ext_ver
+
+
+def select_previous_stable_tag(
+    releases: Sequence[Mapping[str, Any]],
+    *,
+    current_tag: str = "",
+) -> str:
+    """Selects the highest SemVer stable `vX.Y.Z` tag excluding `current_tag`."""
+    cur = current_tag.strip()
+    candidates: list[Tuple[Tuple[int, int, int], str]] = []
+    for item in releases:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("isDraft") is True or item.get("isPrerelease") is True:
+            continue
+        tag = str(item.get("tagName") or "").strip()
+        if not tag or tag == cur:
+            continue
+        m = STABLE_TAG_RE.fullmatch(tag)
+        if m:
+            candidates.append(((int(m.group(1)), int(m.group(2)), int(m.group(3))), tag))
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    return candidates[0][1]
+
+
+def validate_baseline_anchor(baseline: Any) -> bool:
+    if not isinstance(baseline, Mapping):
+        return False
+    if baseline.get("schema_version") != 1:
+        return False
+    if not STABLE_TAG_RE.fullmatch(str(baseline.get("released_tag") or "").strip()):
+        return False
+    if not SEMVER_RE.fullmatch(str(baseline.get("released_extension_version") or "").strip()):
+        return False
+    if not SHA40_RE.fullmatch(str(baseline.get("released_source_sha") or "").strip().lower()):
+        return False
+    for key in ("released_zip_sha256", "content_sha256", "logic_sha256"):
+        if not SHA256_RE.fullmatch(str(baseline.get(key) or "").strip().lower()):
+            return False
+    return True
+
+
+def classify_prev_release_ancestry(
+    prev_manifest: Mapping[str, Any],
+    *,
+    target_sha: str,
+    repo_dir: Path,
+) -> Tuple[bool, str, Optional[str]]:
+    """Fail-closed git ancestry classification between previous stable release and target commit.
+
+    Strictly distinguishes:
+    - `(True, "descendant_or_same", None)`: `prev_sha` is an ancestor of (or equal to) `target_sha`
+      -> Layer 2 bump verification MUST execute.
+    - `(True, "historical_ancestor_of_prev", None)`: BOTH commits exist in `repo_dir` AND
+      `target_sha` is a verified historical ancestor of `prev_sha` -> safe explicit skip.
+    - `(False, <error_status>, <reason>)`: missing/invalid `source_sha`, missing git object
+      (e.g. shallow clone), divergent non-linear history, or unexpected git exit code -> FAIL CLOSED.
+    """
+    prev_tag = str(prev_manifest.get("release_tag") or "").strip() or "unknown"
+    prev_sha = str(prev_manifest.get("source_sha") or "").strip().lower()
+    if not SHA40_RE.fullmatch(prev_sha):
+        return (
+            False,
+            "invalid_prev_source_sha",
+            f"previous stable release manifest ({prev_tag}) missing valid 40-hex source_sha: {prev_sha!r}",
+        )
+    targ_sha = target_sha.strip().lower()
+    if not SHA40_RE.fullmatch(targ_sha):
+        return (
+            False,
+            "invalid_target_sha",
+            f"invalid target_sha (expected 40-hex): {target_sha!r}",
+        )
+
+    def _run_git(*git_args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "-C", str(repo_dir), *git_args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    for label, sha in (("previous stable release", prev_sha), ("target", targ_sha)):
+        exists = _run_git("cat-file", "-e", f"{sha}^{{commit}}")
+        if exists.returncode != 0:
+            detail = (exists.stderr or exists.stdout).strip()
+            return (
+                False,
+                "git_commit_missing",
+                f"{label} commit {sha} is not present in git repository {repo_dir} (shallow clone or corrupt history): {detail}",
+            )
+
+    prev_is_anc = _run_git("merge-base", "--is-ancestor", prev_sha, targ_sha)
+    if prev_is_anc.returncode == 0:
+        return True, "descendant_or_same", None
+    if prev_is_anc.returncode != 1:
+        detail = (prev_is_anc.stderr or prev_is_anc.stdout).strip()
+        return (
+            False,
+            "git_ancestry_error",
+            f"git merge-base --is-ancestor {prev_sha} {targ_sha} failed with exit {prev_is_anc.returncode}: {detail}",
+        )
+
+    targ_is_anc = _run_git("merge-base", "--is-ancestor", targ_sha, prev_sha)
+    if targ_is_anc.returncode == 0:
+        return True, "historical_ancestor_of_prev", None
+    if targ_is_anc.returncode == 1:
+        return (
+            False,
+            "divergent_history",
+            f"target commit {targ_sha} is neither a descendant nor an ancestor of previous stable release {prev_tag} ({prev_sha})",
+        )
+    detail = (targ_is_anc.stderr or targ_is_anc.stdout).strip()
+    return (
+        False,
+        "git_ancestry_error",
+        f"git merge-base --is-ancestor {targ_sha} {prev_sha} failed with exit {targ_is_anc.returncode}: {detail}",
+    )
+
+
 def verify_extension_bump_against_previous_manifest(
     prev_manifest: Mapping[str, Any],
     target_manifest: Mapping[str, Any],
@@ -244,7 +388,8 @@ def verify_extension_bump_against_previous_manifest(
     prev_logic = str(prev_manifest.get("extension_logic_sha256") or "").strip().lower()
 
     # Legacy pre-D2 manifest (e.g. v0.1.13): resolve extension version from product_version
-    # and anchor logic/content hashes from verified baseline when tag, version, and ZIP SHA match.
+    # and anchor logic/content hashes from verified baseline ONLY when tag, version, and
+    # BOTH non-empty 64-hex ZIP SHA-256 values strictly match.
     if not prev_ver and not prev_content and not prev_logic:
         raw_prod = str(prev_manifest.get("product_version") or "").strip()
         if SEMVER_RE.fullmatch(raw_prod):
@@ -253,18 +398,19 @@ def verify_extension_bump_against_previous_manifest(
             (prev_manifest.get("artifacts") or {}).get("dokitool-chrome-extension.zip", {}).get("sha256") or ""
         ).strip().lower()
         base_zip_sha = str(baseline.get("released_zip_sha256") or "").strip().lower() if isinstance(baseline, Mapping) else ""
-        zip_anchor_matches = (not prev_art_zip_sha) or (not base_zip_sha) or (prev_art_zip_sha == base_zip_sha)
+        zip_anchor_matches = (
+            bool(SHA256_RE.fullmatch(prev_art_zip_sha))
+            and bool(SHA256_RE.fullmatch(base_zip_sha))
+            and prev_art_zip_sha == base_zip_sha
+        )
         if (
-            isinstance(baseline, Mapping)
+            validate_baseline_anchor(baseline)
             and zip_anchor_matches
             and str(baseline.get("released_tag") or "").strip() == prev_tag
             and str(baseline.get("released_extension_version") or "").strip() == prev_ver
         ):
-            base_content = str(baseline.get("content_sha256") or "").strip().lower()
-            base_logic = str(baseline.get("logic_sha256") or "").strip().lower()
-            if SHA256_RE.fullmatch(base_content) and SHA256_RE.fullmatch(base_logic):
-                prev_content = base_content
-                prev_logic = base_logic
+            prev_content = str(baseline.get("content_sha256") or "").strip().lower()
+            prev_logic = str(baseline.get("logic_sha256") or "").strip().lower()
 
     if not prev_ver:
         return False, "invalid_prev_manifest", f"previous release manifest ({prev_tag or 'unknown'}) lacks valid extension/product version"
@@ -321,9 +467,22 @@ def verify_extension_bump_against_previous_manifest(
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--read-version",
+        choices=("product", "extension"),
+        help="Read validated SemVer from VERSION (product) or extensionReleaseMeta.json (extension).",
+    )
+    parser.add_argument(
+        "--select-prev-stable-tag",
+        action="store_true",
+        help="Read `gh release list --json tagName` JSON from stdin and print highest SemVer vX.Y.Z != --current-tag.",
+    )
+    parser.add_argument("--current-tag", default="", help="Current release tag to exclude when selecting previous stable tag.")
     parser.add_argument("--verify-against-prev", type=Path, help="Verify --manifest against a previous stable release-manifest.json.")
     parser.add_argument("--manifest", type=Path, help="Target release-manifest.json path (output path when building, input when verifying).")
     parser.add_argument("--baseline", type=Path, help="Optional extensionReleaseBaseline.json anchor for legacy prev manifests.")
+    parser.add_argument("--target-sha", help="Target 40-hex commit SHA for fail-closed git ancestry classification during --verify-against-prev.")
+    parser.add_argument("--repo-dir", type=Path, default=Path("."), help="Git repository root for --read-version / ancestry checks.")
     parser.add_argument("--allow-unbumped-candidate", action="store_true")
     parser.add_argument("--out-dir", type=Path)
     parser.add_argument("--dist-dir", type=Path)
@@ -337,6 +496,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--node-version")
     args = parser.parse_args(argv)
 
+    if args.read_version is not None:
+        product_ver, ext_ver = read_repo_versions(args.repo_dir)
+        print(product_ver if args.read_version == "product" else ext_ver)
+        return 0
+
+    if args.select_prev_stable_tag:
+        raw_stdin = sys.stdin.read()
+        items = json.loads(raw_stdin)
+        if not isinstance(items, list):
+            print("Error: --select-prev-stable-tag expects a JSON array on stdin", file=sys.stderr)
+            return 1
+        tag = select_previous_stable_tag(items, current_tag=args.current_tag)
+        if tag:
+            print(tag)
+        return 0
+
     if args.verify_against_prev is not None:
         if args.manifest is None:
             parser.error("--verify-against-prev requires --manifest")
@@ -347,6 +522,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.baseline is not None and args.baseline.is_file()
             else None
         )
+        if args.target_sha is not None:
+            anc_ok, anc_status, anc_err = classify_prev_release_ancestry(
+                prev_m,
+                target_sha=args.target_sha,
+                repo_dir=args.repo_dir,
+            )
+            if not anc_ok:
+                print(json.dumps({"passed": False, "status": anc_status, "error": anc_err}, ensure_ascii=False, indent=2))
+                print(f"Error: {anc_err}", file=sys.stderr)
+                return 1
+            if anc_status == "historical_ancestor_of_prev":
+                print(
+                    json.dumps(
+                        {
+                            "passed": True,
+                            "status": anc_status,
+                            "error": None,
+                            "note": (
+                                f"Target {args.target_sha} is a verified historical ancestor of previous stable release "
+                                f"{prev_m.get('release_tag') or 'unknown'} ({prev_m.get('source_sha')}); skipping live bump comparison."
+                            ),
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 0
         passed, status, err = verify_extension_bump_against_previous_manifest(
             prev_m,
             targ_m,

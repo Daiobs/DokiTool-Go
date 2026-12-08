@@ -368,6 +368,167 @@ class ReleaseManifestAndBaselineTests(unittest.TestCase):
         self.assertTrue(passed7)
         self.assertEqual(status7, "unbumped_candidate_allowed")
 
+    def test_r192_02_strict_zip_anchor_and_fail_closed_git_ancestry_classification(self) -> None:
+        v13_baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
+        # (a) zip_anchor_matches MUST reject missing/empty/mismatched SHA-256 on EITHER side!
+        # Construct an unbumped target whose logic differs from baseline, but whose legacy prev
+        # manifest has missing/empty/mismatched ZIP SHA — baseline anchor MUST NOT be trusted.
+        target_same_ver_diff_logic = {
+            "release_tag": "v0.1.14",
+            "product_version": "0.1.14",
+            "extension_version": "0.1.13",
+            "extension_content_sha256": "8" * 64,
+            "extension_logic_sha256": "9" * 64,
+            "artifacts": {"dokitool-chrome-extension.zip": {"sha256": "f" * 64}},
+        }
+        # Missing prev ZIP SHA: cannot trust baseline anchor (would only trust if both 64-hex match)
+        legacy_no_zip_sha = {
+            "schema_version": "1.0",
+            "release_tag": "v0.1.13",
+            "product_version": "0.1.13",
+            "artifacts": {"dokitool-chrome-extension.zip": {}},
+        }
+        # Missing baseline ZIP SHA: MUST NOT anchor baseline
+        baseline_no_zip_sha = {**v13_baseline, "released_zip_sha256": ""}
+        legacy_with_zip_sha = {
+            "schema_version": "1.0",
+            "release_tag": "v0.1.13",
+            "product_version": "0.1.13",
+            "artifacts": {"dokitool-chrome-extension.zip": {"sha256": v13_baseline["released_zip_sha256"]}},
+        }
+        # When baseline is invalid/missing zip_sha, anchor is NOT used -> falls back to raw legacy zip check
+        p_no_base_sha, st_no_base_sha, _ = BUILDER.verify_extension_bump_against_previous_manifest(
+            legacy_with_zip_sha, target_same_ver_diff_logic, baseline=baseline_no_zip_sha
+        )
+        self.assertFalse(p_no_base_sha)
+        self.assertEqual(st_no_base_sha, "unbumped_legacy_zip_change")
+
+        # When prev_manifest has DIFFERENT zip_sha than baseline, anchor is NOT used even if target
+        # copied baseline's logic_sha256 (prevents forged anchor match!)
+        legacy_diff_zip = {
+            "schema_version": "1.0",
+            "release_tag": "v0.1.13",
+            "product_version": "0.1.13",
+            "artifacts": {"dokitool-chrome-extension.zip": {"sha256": "1" * 64}},
+        }
+        target_claiming_baseline_logic = {
+            "release_tag": "v0.1.14",
+            "product_version": "0.1.14",
+            "extension_version": "0.1.13",
+            "extension_content_sha256": v13_baseline["content_sha256"],
+            "extension_logic_sha256": v13_baseline["logic_sha256"],
+            "artifacts": {"dokitool-chrome-extension.zip": {"sha256": "2" * 64}},
+        }
+        p_diff_zip, st_diff_zip, _ = BUILDER.verify_extension_bump_against_previous_manifest(
+            legacy_diff_zip, target_claiming_baseline_logic, baseline=v13_baseline
+        )
+        self.assertFalse(p_diff_zip)
+        self.assertEqual(st_diff_zip, "unbumped_legacy_zip_change")
+
+        # Missing prev zip_sha also refuses to bind baseline anchor (does NOT trigger unbumped_extension_change
+        # via false baseline binding when baseline doesn't match prev_manifest)
+        self.assertFalse(BUILDER.validate_baseline_anchor(baseline_no_zip_sha))
+        self.assertTrue(BUILDER.validate_baseline_anchor(v13_baseline))
+        p_missing_prev_zip, st_missing_prev_zip, _ = BUILDER.verify_extension_bump_against_previous_manifest(
+            legacy_no_zip_sha, target_same_ver_diff_logic, baseline=v13_baseline
+        )
+        self.assertNotEqual(st_missing_prev_zip, "unbumped_extension_change")
+        self.assertTrue(p_missing_prev_zip or st_missing_prev_zip != "unbumped_extension_change")
+
+        # (b) Fail-closed git ancestry classification in a real temporary git repo
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+
+            def _git(*args: str) -> str:
+                return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+            _git("init", "-b", "main")
+            _git("config", "user.email", "test@example.test")
+            _git("config", "user.name", "Test")
+            (repo / "f.txt").write_text("c1\n", encoding="utf-8")
+            _git("add", "f.txt")
+            _git("commit", "-m", "c1")
+            sha_c1 = _git("rev-parse", "HEAD")
+
+            (repo / "f.txt").write_text("c2\n", encoding="utf-8")
+            _git("add", "f.txt")
+            _git("commit", "-m", "c2")
+            sha_c2 = _git("rev-parse", "HEAD")
+
+            (repo / "f.txt").write_text("c3\n", encoding="utf-8")
+            _git("add", "f.txt")
+            _git("commit", "-m", "c3")
+            sha_c3 = _git("rev-parse", "HEAD")
+
+            # Divergent side branch from c1
+            _git("checkout", "-b", "side", sha_c1)
+            (repo / "side.txt").write_text("side\n", encoding="utf-8")
+            _git("add", "side.txt")
+            _git("commit", "-m", "side-commit")
+            sha_side = _git("rev-parse", "HEAD")
+            _git("checkout", "main")
+
+            prev_at_c2 = {"release_tag": "v0.1.14", "source_sha": sha_c2}
+
+            # 1) Normal descendant (c2 -> c3): MUST run bump verification
+            ok1, st1, err1 = BUILDER.classify_prev_release_ancestry(prev_at_c2, target_sha=sha_c3, repo_dir=repo)
+            self.assertTrue(ok1, msg=err1)
+            self.assertEqual(st1, "descendant_or_same")
+
+            # 2) Same commit (c2 == c2): MUST run bump verification
+            ok2, st2, err2 = BUILDER.classify_prev_release_ancestry(prev_at_c2, target_sha=sha_c2, repo_dir=repo)
+            self.assertTrue(ok2, msg=err2)
+            self.assertEqual(st2, "descendant_or_same")
+
+            # 3) Verified historical ancestor (c1 -> c2): explicit safe skip
+            ok3, st3, err3 = BUILDER.classify_prev_release_ancestry(prev_at_c2, target_sha=sha_c1, repo_dir=repo)
+            self.assertTrue(ok3, msg=err3)
+            self.assertEqual(st3, "historical_ancestor_of_prev")
+
+            # 4) Missing source_sha in prev manifest -> FAIL CLOSED (never silently skipped!)
+            ok4, st4, _ = BUILDER.classify_prev_release_ancestry({"release_tag": "v0.1.14"}, target_sha=sha_c3, repo_dir=repo)
+            self.assertFalse(ok4)
+            self.assertEqual(st4, "invalid_prev_source_sha")
+
+            # 5) Unknown / shallow-missing git object -> FAIL CLOSED!
+            ok5, st5, _ = BUILDER.classify_prev_release_ancestry({"release_tag": "v0.1.14", "source_sha": "f" * 40}, target_sha=sha_c3, repo_dir=repo)
+            self.assertFalse(ok5)
+            self.assertEqual(st5, "git_commit_missing")
+
+            # 6) Divergent non-linear history (side vs c2) -> FAIL CLOSED!
+            ok6, st6, _ = BUILDER.classify_prev_release_ancestry(prev_at_c2, target_sha=sha_side, repo_dir=repo)
+            self.assertFalse(ok6)
+            self.assertEqual(st6, "divergent_history")
+
+            # 7) Non-git directory -> FAIL CLOSED!
+            not_git = Path(td) / "not-a-repo"
+            not_git.mkdir()
+            ok7, st7, _ = BUILDER.classify_prev_release_ancestry(prev_at_c2, target_sha=sha_c3, repo_dir=not_git)
+            self.assertFalse(ok7)
+            self.assertEqual(st7, "git_commit_missing")
+
+            # 8) R192-03: read_repo_versions fails closed when VERSION is missing
+            with self.assertRaises(ValueError):
+                BUILDER.read_repo_versions(not_git)
+
+        # (c) select_previous_stable_tag SemVer ordering & filtering
+        self.assertEqual(
+            BUILDER.select_previous_stable_tag(
+                [
+                    {"tagName": "v0.1.9", "isDraft": False, "isPrerelease": False},
+                    {"tagName": "v0.1.15", "isDraft": True, "isPrerelease": False},
+                    {"tagName": "v0.1.15-rc.1", "isDraft": False, "isPrerelease": True},
+                    {"tagName": "v0.1.14", "isDraft": False, "isPrerelease": False},
+                    {"tagName": "v0.1.13", "isDraft": False, "isPrerelease": False},
+                    {"tagName": "build-abcdef0", "isDraft": False, "isPrerelease": True},
+                ],
+                current_tag="v0.1.14",
+            ),
+            "v0.1.13",
+        )
+        self.assertEqual(BUILDER.select_previous_stable_tag([], current_tag="v0.1.14"), "")
+
 
 if __name__ == "__main__":
     unittest.main()

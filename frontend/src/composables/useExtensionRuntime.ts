@@ -235,7 +235,6 @@ export function useExtensionRuntime(
     }
     if (versionFetchInFlight) return versionFetchInFlight;
 
-    lastVersionCheckAt = now;
     versionFetchInFlight = (async () => {
       const controller = new AbortController();
       versionAbortController = controller;
@@ -265,6 +264,7 @@ export function useExtensionRuntime(
           currentOrigin,
         );
         if (!disposed && parsed) {
+          lastVersionCheckAt = nowFn();
           const nextRelease = resolveDownloadableExtensionRelease(
             downloadableRelease.value,
             parsed,
@@ -278,7 +278,8 @@ export function useExtensionRuntime(
           }
         }
       } catch {
-        // Silent fail-safe: retain compile-time LATEST_EXTENSION_VERSION
+        // Silent fail-safe: retain previous downloadableRelease without locking
+        // cooldown so the next modal open / visibility return retries cleanly.
       } finally {
         clearTimeout(timer);
         if (versionAbortController === controller) {

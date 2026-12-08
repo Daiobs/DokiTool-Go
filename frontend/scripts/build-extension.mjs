@@ -1183,8 +1183,18 @@ export async function computeExtensionContentHashes(source) {
     logicHash.update("\n", "utf8");
   }
 
+  let manifestVersion = "";
+  const rawManifestBuf = entryMap.get("manifest.json");
+  if (rawManifestBuf) {
+    const parsedManifest = JSON.parse(rawManifestBuf.toString("utf8"));
+    if (parsedManifest && typeof parsedManifest.version === "string") {
+      manifestVersion = parsedManifest.version.trim();
+    }
+  }
+
   return {
     fileCount: sortedPaths.length,
+    version: manifestVersion,
     contentSha256: contentHash.digest("hex"),
     logicSha256: logicHash.digest("hex"),
     entries,

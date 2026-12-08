@@ -18,12 +18,15 @@ import {
   buildExtension,
   computeExtensionContentHashes,
   deriveExtensionIdFromManifestKey,
+  packageExtensionZip,
 } from "../scripts/build-extension.mjs";
 import {
   DEFAULT_BASELINE_PATH,
   buildAdvancedBaselineFromVerifiedRelease,
   evaluateExtensionReleaseBaseline,
+  verifyOfficialReleaseManifestProvenance,
 } from "../scripts/check-extension-release-baseline.mjs";
+import { checkForExtensionUpdate } from "../src/extension/versionCheck.ts";
 import { runArchitectureBoundaryCheck } from "../scripts/check-architecture-boundaries.mjs";
 import { EXTENSION_RELEASE_ID } from "../src/core/extensionIdentity.ts";
 import {
@@ -1124,34 +1127,51 @@ print(json.dumps(mod.compute_extension_zip_content_hashes(Path(sys.argv[2]))))
     assert.equal(bumpedPr2.status, "pending_release_bump");
 
     // 4) Trusted post-release baseline advancement from verified stable release v0.1.14
+    const extV14Dir = path.join(tmpRoot, "ext-v14");
+    const zipV14Path = path.join(tmpRoot, "dokitool-chrome-extension-v14.zip");
+    await buildExtension({
+      outDir: extV14Dir,
+      manifestVersionOverride: "0.1.14",
+      quiet: true,
+    });
+    const packagedV14 = await packageExtensionZip(extV14Dir, zipV14Path);
+    const builtV14 = { zip: packagedV14 };
+    const hashesV14 = await computeExtensionContentHashes(zipV14Path);
+    assert.equal(hashesV14.logicSha256, nodeHashes.logicSha256);
+
     const fakeStableV14Manifest = {
       schema_version: "1.0",
       release_channel: "stable",
       release_tag: "v0.1.14",
+      source_ref: "refs/heads/main",
       source_sha: "c".repeat(40),
+      source_tree: "d".repeat(40),
       product_version: "0.1.14",
       extension_version: "0.1.14",
-      extension_content_sha256: nodeHashes.contentSha256,
-      extension_logic_sha256: nodeHashes.logicSha256,
+      extension_content_sha256: hashesV14.contentSha256,
+      extension_logic_sha256: hashesV14.logicSha256,
       artifacts: {
-        "dokitool-chrome-extension.zip": { sha256: built.zip.sha256, size_bytes: built.zip.sizeBytes },
+        "dokitool-chrome-extension.zip": { sha256: builtV14.zip.sha256, size_bytes: builtV14.zip.sizeBytes },
+      },
+      frontend_dist_files: {
+        "helper/dokitool-chrome-extension.zip": builtV14.zip.sha256,
       },
     };
     const advanced = await buildAdvancedBaselineFromVerifiedRelease({
       manifest: fakeStableV14Manifest,
-      zipPath,
+      zipPath: zipV14Path,
       previousBaseline: baseline,
     });
     assert.equal(advanced.released_extension_version, "0.1.14");
     assert.equal(advanced.released_tag, "v0.1.14");
-    assert.equal(advanced.logic_sha256, nodeHashes.logicSha256);
+    assert.equal(advanced.logic_sha256, hashesV14.logicSha256);
 
-    // Rejects prerelease, tampered ZIP, or version regression during baseline advancement
+    // Rejects prerelease, non-main source_ref, tampered ZIP, size_bytes mismatch, internal version mismatch, or regression
     await assert.rejects(
       () =>
         buildAdvancedBaselineFromVerifiedRelease({
           manifest: { ...fakeStableV14Manifest, release_channel: "prerelease", release_tag: "v0.1.14-rc.1" },
-          zipPath,
+          zipPath: zipV14Path,
           previousBaseline: baseline,
         }),
       /non-stable/,
@@ -1159,11 +1179,20 @@ print(json.dumps(mod.compute_extension_zip_content_hashes(Path(sys.argv[2]))))
     await assert.rejects(
       () =>
         buildAdvancedBaselineFromVerifiedRelease({
+          manifest: { ...fakeStableV14Manifest, source_ref: "refs/heads/evil-branch" },
+          zipPath: zipV14Path,
+          previousBaseline: baseline,
+        }),
+      /non-main/,
+    );
+    await assert.rejects(
+      () =>
+        buildAdvancedBaselineFromVerifiedRelease({
           manifest: {
             ...fakeStableV14Manifest,
-            artifacts: { "dokitool-chrome-extension.zip": { sha256: "0".repeat(64) } },
+            artifacts: { "dokitool-chrome-extension.zip": { sha256: "0".repeat(64), size_bytes: builtV14.zip.sizeBytes } },
           },
-          zipPath,
+          zipPath: zipV14Path,
           previousBaseline: baseline,
         }),
       /SHA-256 mismatch/,
@@ -1171,19 +1200,144 @@ print(json.dumps(mod.compute_extension_zip_content_hashes(Path(sys.argv[2]))))
     await assert.rejects(
       () =>
         buildAdvancedBaselineFromVerifiedRelease({
-          manifest: { ...fakeStableV14Manifest, extension_version: "0.1.12" },
-          zipPath,
+          manifest: {
+            ...fakeStableV14Manifest,
+            artifacts: { "dokitool-chrome-extension.zip": { sha256: builtV14.zip.sha256, size_bytes: 123 } },
+          },
+          zipPath: zipV14Path,
           previousBaseline: baseline,
         }),
+      /size_bytes mismatch/,
+    );
+    await assert.rejects(
+      () =>
+        buildAdvancedBaselineFromVerifiedRelease({
+          manifest: {
+            ...fakeStableV14Manifest,
+            artifacts: { "dokitool-chrome-extension.zip": { sha256: built.zip.sha256, size_bytes: built.zip.sizeBytes } },
+            frontend_dist_files: { "helper/dokitool-chrome-extension.zip": built.zip.sha256 },
+            extension_content_sha256: nodeHashes.contentSha256,
+          },
+          zipPath, // built with version 0.1.13 != manifest extension_version 0.1.14
+          previousBaseline: baseline,
+        }),
+      /manifest\.json version/,
+    );
+    await assert.rejects(
+      () =>
+        buildAdvancedBaselineFromVerifiedRelease({
+          manifest: fakeStableV14Manifest,
+          zipPath: zipV14Path,
+          previousBaseline: { ...baseline, released_extension_version: "0.1.15" },
+        }),
       /regress baseline/,
+    );
+
+    // 4b) R192-02b: Real OpenSSH Ed25519 provenance verification on --advance-from-manifest CLI
+    const provDir = path.join(tmpRoot, "prov");
+    await fsp.mkdir(provDir, { recursive: true });
+    const mfPath = path.join(provDir, "release-manifest.json");
+    await fsp.writeFile(mfPath, `${JSON.stringify(fakeStableV14Manifest, null, 2)}\n`, "utf8");
+    const unsignedBaselineOut = path.join(provDir, "baseline-out.json");
+    await fsp.writeFile(unsignedBaselineOut, `${JSON.stringify(baseline, null, 2)}\n`, "utf8");
+
+    // Unsigned manifest MUST fail closed!
+    await assert.rejects(
+      () =>
+        verifyOfficialReleaseManifestProvenance({
+          manifestPath: mfPath,
+          zipPath: zipV14Path,
+          verifyMode: "openssh",
+        }),
+      /unsigned manifest|missing signature/,
+    );
+
+    // Sign with a real ephemeral Ed25519 key + verify CLI passes with matching allowed_signers and rejects wrong key / tampering
+    const keyPath = path.join(provDir, "release_ed25519");
+    const wrongKeyPath = path.join(provDir, "wrong_ed25519");
+    execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", keyPath]);
+    execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", wrongKeyPath]);
+    const pubParts = (await fsp.readFile(`${keyPath}.pub`, "utf8")).trim().split(/\s+/);
+    const wrongPubParts = (await fsp.readFile(`${wrongKeyPath}.pub`, "utf8")).trim().split(/\s+/);
+    const allowedSigners = path.join(provDir, "allowed_signers");
+    const wrongAllowedSigners = path.join(provDir, "wrong_allowed_signers");
+    await fsp.writeFile(
+      allowedSigners,
+      `release@dokitool.com namespaces="dokitool-release" ${pubParts[0]} ${pubParts[1]}\n`,
+      "utf8",
+    );
+    await fsp.writeFile(
+      wrongAllowedSigners,
+      `release@dokitool.com namespaces="dokitool-release" ${wrongPubParts[0]} ${wrongPubParts[1]}\n`,
+      "utf8",
+    );
+    execFileSync("ssh-keygen", ["-Y", "sign", "-f", keyPath, "-n", "dokitool-release", mfPath], {
+      stdio: "ignore",
+    });
+    const sigPath = `${mfPath}.sig`;
+
+    // Wrong allowed_signers key MUST fail closed
+    await assert.rejects(
+      () =>
+        verifyOfficialReleaseManifestProvenance({
+          manifestPath: mfPath,
+          zipPath: zipV14Path,
+          verifyMode: "openssh",
+          sigPath,
+          allowedSignersPath: wrongAllowedSigners,
+        }),
+      /provenance verification failed/,
+    );
+
+    // Authentic signed manifest + matching allowed_signers succeeds via real CLI
+    const cliOut = execFileSync(
+      process.execPath,
+      [
+        path.join(frontendRoot, "scripts", "check-extension-release-baseline.mjs"),
+        "--advance-from-manifest",
+        mfPath,
+        "--zip",
+        zipV14Path,
+        "--sig",
+        sigPath,
+        "--allowed-signers",
+        allowedSigners,
+        "--baseline",
+        unsignedBaselineOut,
+        "--write",
+      ],
+      { encoding: "utf8" },
+    );
+    const writtenBaseline = JSON.parse(await fsp.readFile(unsignedBaselineOut, "utf8"));
+    assert.equal(writtenBaseline.released_tag, "v0.1.14");
+    assert.equal(writtenBaseline.released_extension_version, "0.1.14");
+    assert.equal(writtenBaseline.logic_sha256, hashesV14.logicSha256);
+    assert.equal(JSON.parse(cliOut).released_tag, "v0.1.14");
+
+    // Tampering manifest after signing MUST fail closed even with same .sig
+    await fsp.writeFile(
+      mfPath,
+      `${JSON.stringify({ ...fakeStableV14Manifest, extension_logic_sha256: "0".repeat(64) }, null, 2)}\n`,
+      "utf8",
+    );
+    await assert.rejects(
+      () =>
+        verifyOfficialReleaseManifestProvenance({
+          manifestPath: mfPath,
+          zipPath: zipV14Path,
+          verifyMode: "openssh",
+          sigPath,
+          allowedSignersPath: allowedSigners,
+        }),
+      /provenance verification failed/,
     );
 
     // 5) After baseline advances to v0.1.14: pure product release v0.1.15 passes with 0 extension bump;
     //    empty extension bump (0.1.14 -> 0.1.15 with unchanged logic) FAILS CLOSED in BOTH ci and release!
     const pureProduct = evaluateExtensionReleaseBaseline({
       currentVersion: "0.1.14",
-      currentContentSha256: nodeHashes.contentSha256,
-      currentLogicSha256: nodeHashes.logicSha256,
+      currentContentSha256: hashesV14.contentSha256,
+      currentLogicSha256: hashesV14.logicSha256,
       baseline: advanced,
       mode: "release",
     });
@@ -1291,6 +1445,46 @@ test("D3-B (R190-03): three-state bidirectional rollback sync binds filename/SHA
   });
   assert.equal(sameVerNewSha.sha256, sha12);
   assert.equal(sameVerNewSha.sizeBytes, null);
+
+  // R192-04a(i): Same version with SHA transitioning from unknown ("") -> known (sha13)
+  // WITHOUT size_bytes MUST NOT retain unverified SSR sizeBytes; WITH size_bytes binds atomically!
+  const compiledUnknownSha = createCompiledDownloadableExtensionRelease({
+    version: "0.1.13",
+    sha256: "",
+    sizeBytes: 545381,
+  });
+  const unknownToKnownNoSize = resolveDownloadableExtensionRelease(compiledUnknownSha, {
+    version: "0.1.13",
+    downloadUrl: `${origin}/helper/dokitool-chrome-extension.zip`,
+    sha256: sha13,
+  });
+  assert.equal(unknownToKnownNoSize.sha256, sha13);
+  assert.equal(unknownToKnownNoSize.sizeBytes, null);
+  const unknownToKnownWithSize = resolveDownloadableExtensionRelease(compiledUnknownSha, {
+    version: "0.1.13",
+    downloadUrl: `${origin}/helper/dokitool-chrome-extension.zip`,
+    sha256: sha13,
+    sizeBytes: 538958,
+  });
+  assert.equal(unknownToKnownWithSize.sha256, sha13);
+  assert.equal(unknownToKnownWithSize.sizeBytes, 538958);
+
+  // R192-04a(ii): Same version where remote omits BOTH sha256 and size_bytes MUST clear unproven sha/size,
+  // while same version with CONFIRMED identical sha256 preserves verified SSR sizeBytes!
+  const sameVerNoShaOrSize = resolveDownloadableExtensionRelease(rolledBack13, {
+    version: "0.1.13",
+    downloadUrl: `${origin}/helper/dokitool-chrome-extension.zip`,
+  });
+  assert.equal(sameVerNoShaOrSize.sha256, "");
+  assert.equal(sameVerNoShaOrSize.sizeBytes, null);
+
+  const sameVerSameShaLegacyNoSize = resolveDownloadableExtensionRelease(rolledBack13, {
+    version: "0.1.13",
+    downloadUrl: `${origin}/helper/dokitool-chrome-extension.zip`,
+    sha256: sha13,
+  });
+  assert.equal(sameVerSameShaLegacyNoSize.sha256, sha13);
+  assert.equal(sameVerSameShaLegacyNoSize.sizeBytes, 545381);
 
   // Invalid / null remote preserves previous release atomically
   assert.deepEqual(resolveDownloadableExtensionRelease(rolledBack13, null), rolledBack13);
@@ -1546,4 +1740,98 @@ test("D3-B (R190-03): three-state bidirectional rollback sync binds filename/SHA
   assert.equal(updates[1].patch.statusMessage.key, "status_ext_outdated");
   assert.equal(updates[1].patch.errorMessage.key, "toast_ext_upgrade_required");
   assert.ok(toasts[1].message.includes("v0.1.13"));
+
+  // 5) R192-04b: Failed version check (HTTP 502 / network error / invalid JSON) MUST NOT lock
+  //    cooldown, so immediate modal open retries with cache:"no-store" and syncs rollback cleanly!
+  {
+    const prevWin2 = globalThis.window;
+    globalThis.window = { location: { origin } };
+    let nowMs = 1_000_000;
+    let calls = 0;
+    const observedCacheModes = [];
+    const rt2 = useExtensionRuntime({
+      now: () => nowMs,
+      initialVersion: "0.1.14",
+      initialSha256: sha14,
+      initialZipBytes: 560000,
+      pingImpl: async () => ({
+        connected: true,
+        version: "0.1.14",
+        extensionId: EXTENSION_RELEASE_ID,
+        capabilities: ["dash_mux", "direct_download", "youtube_parse", "youtube_mux"],
+        useSaveFilePicker: false,
+      }),
+      fetchImpl: async (_url, init) => {
+        calls++;
+        observedCacheModes.push({ cache: init?.cache, credentials: init?.credentials });
+        if (calls === 1) return new Response("bad gateway", { status: 502 });
+        if (calls === 2) throw new Error("network down");
+        return new Response(
+          JSON.stringify({
+            version: "0.1.13",
+            download_url: "/helper/dokitool-chrome-extension.zip",
+            sha256: sha13,
+            size_bytes: 545381,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+    try {
+      // Attempt 1 (502): retains 0.1.14, does NOT lock 60s cooldown
+      await rt2.refreshLatestExtensionVersion({ cooldownMs: 60_000 });
+      assert.equal(calls, 1);
+      assert.equal(rt2.latestExtensionVersion.value, "0.1.14");
+
+      // 1s later: attempt 2 (network throw) STILL runs immediately (not blocked by 60s cooldown)
+      nowMs += 1_000;
+      await rt2.refreshLatestExtensionVersion({ cooldownMs: 60_000 });
+      assert.equal(calls, 2);
+      assert.equal(rt2.latestExtensionVersion.value, "0.1.14");
+
+      // 1s later: attempt 3 (200 OK rollback to 0.1.13) runs immediately and syncs atomically!
+      nowMs += 1_000;
+      await rt2.refreshLatestExtensionVersion({ cooldownMs: 60_000 });
+      assert.equal(calls, 3);
+      assert.equal(rt2.latestExtensionVersion.value, "0.1.13");
+      assert.equal(rt2.latestExtensionSha256.value, sha13);
+      assert.equal(rt2.latestExtensionZipBytes.value, 545381);
+
+      // 5s later (within 60s cooldown AFTER success): throttled -> no 4th fetch!
+      nowMs += 5_000;
+      await rt2.refreshLatestExtensionVersion({ cooldownMs: 60_000 });
+      assert.equal(calls, 3);
+
+      // Every single fetch strictly used cache: "no-store" & credentials: "omit"
+      assert.equal(observedCacheModes.length, 3);
+      for (const req of observedCacheModes) {
+        assert.equal(req.cache, "no-store");
+        assert.equal(req.credentials, "omit");
+      }
+    } finally {
+      rt2.dispose();
+      globalThis.window = prevWin2;
+    }
+  }
+
+  // 6) R192-04c: Existing v0.1.0–v0.1.13 extension versionCheck.ts compatibility with both
+  //    new extension-version.json (with size_bytes) and legacy payload (without size_bytes)
+  for (const payload of [
+    { version: "0.1.13", download_url: "/helper/dokitool-chrome-extension.zip", sha256: sha13, size_bytes: 545381 },
+    { version: "0.1.13", download_url: "/helper/dokitool-chrome-extension.zip", sha256: sha13 },
+  ]) {
+    const mockFetch = async () =>
+      new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    const u0 = await checkForExtensionUpdate({ installedVersion: "0.1.0", fetchImpl: mockFetch });
+    assert.equal(u0?.latestVersion, "0.1.13");
+    const u12 = await checkForExtensionUpdate({ installedVersion: "0.1.12", fetchImpl: mockFetch });
+    assert.equal(u12?.latestVersion, "0.1.13");
+    const u13 = await checkForExtensionUpdate({ installedVersion: "0.1.13", fetchImpl: mockFetch });
+    assert.equal(u13, null);
+    const u14 = await checkForExtensionUpdate({ installedVersion: "0.1.14", fetchImpl: mockFetch });
+    assert.equal(u14, null, "ahead extension v0.1.14 must never get downgrade badge when server serves v0.1.13");
+  }
 });

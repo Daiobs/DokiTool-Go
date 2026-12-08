@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -13,12 +14,27 @@ import {
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const frontendRoot = path.resolve(scriptDir, "..");
+const repoRoot = path.resolve(frontendRoot, "..");
 export const DEFAULT_BASELINE_PATH = path.join(
   frontendRoot,
   "src",
   "core",
   "extensionReleaseBaseline.json",
 );
+export const DEFAULT_ALLOWED_SIGNERS_PATH = path.join(
+  repoRoot,
+  "ops",
+  "release",
+  "allowed_signers",
+);
+export const DEFAULT_SIGNATURE_VERIFIER_PATH = path.join(
+  repoRoot,
+  "scripts",
+  "verify-release-signature.py",
+);
+export const DEFAULT_SIGNER_PRINCIPAL = "release@dokitool.com";
+export const DEFAULT_SIGNING_NAMESPACE = "dokitool-release";
+export const DEFAULT_RELEASE_REPO = "Daiobs/DokiTool-Go";
 
 const SEMVER_RE = /^\d+\.\d+\.\d+$/;
 const STABLE_TAG_RE = /^v\d+\.\d+\.\d+$/;
@@ -232,6 +248,115 @@ export function evaluateExtensionReleaseBaseline({
  * stable GitHub Release `release-manifest.json` + matching `dokitool-chrome-extension.zip`.
  * Refuses prereleases, tampered archives, mismatched hashes, or version regressions.
  */
+export async function verifyOfficialReleaseManifestProvenance({
+  manifestPath,
+  zipPath,
+  verifyMode = "openssh",
+  sigPath = "",
+  allowedSignersPath = DEFAULT_ALLOWED_SIGNERS_PATH,
+  principal = DEFAULT_SIGNER_PRINCIPAL,
+  namespace = DEFAULT_SIGNING_NAMESPACE,
+  repo = DEFAULT_RELEASE_REPO,
+  verifierScriptPath = DEFAULT_SIGNATURE_VERIFIER_PATH,
+  pythonBin = process.env.PYTHON || "python3",
+}) {
+  if (!["openssh", "slsa", "both", "auto"].includes(verifyMode)) {
+    throw new Error(
+      `unsupported --verify-mode=${JSON.stringify(verifyMode)} (expected openssh, slsa, both, or auto)`,
+    );
+  }
+  const absManifest = path.resolve(manifestPath);
+  const absZip = path.resolve(zipPath);
+  const absVerifier = path.resolve(verifierScriptPath);
+  if (!fs.existsSync(absManifest)) {
+    throw new Error(`manifest file not found: ${absManifest}`);
+  }
+  if (!fs.existsSync(absZip)) {
+    throw new Error(`extension ZIP file not found: ${absZip}`);
+  }
+  if (!fs.existsSync(absVerifier)) {
+    throw new Error(`release signature verifier not found: ${absVerifier}`);
+  }
+
+  const effectiveSigPath = path.resolve(sigPath || `${absManifest}.sig`);
+  const effectiveAllowedSigners = path.resolve(allowedSignersPath);
+  if (verifyMode === "openssh" || verifyMode === "both") {
+    if (!fs.existsSync(effectiveSigPath)) {
+      throw new Error(
+        `refusing to advance baseline from unsigned manifest: missing signature file ${effectiveSigPath}`,
+      );
+    }
+    if (!fs.existsSync(effectiveAllowedSigners)) {
+      throw new Error(
+        `refusing to advance baseline: missing allowed_signers trust root ${effectiveAllowedSigners}`,
+      );
+    }
+  }
+
+  // Stage dokitool-chrome-extension.zip in an isolated temp artifacts dir so
+  // verify-release-signature.py binds the exact ZIP bytes even when --zip has
+  // a custom filename or resides outside the manifest's directory.
+  const stagingDir = await fsp.mkdtemp(
+    path.join(os.tmpdir(), "dokitool-baseline-verify-"),
+  );
+  try {
+    await fsp.copyFile(
+      absZip,
+      path.join(stagingDir, "dokitool-chrome-extension.zip"),
+    );
+    const args = [
+      "-B",
+      absVerifier,
+      "--mode",
+      verifyMode,
+      "--manifest",
+      absManifest,
+      "--artifacts-dir",
+      stagingDir,
+      "--require-artifacts",
+      "dokitool-chrome-extension.zip",
+      "--json",
+    ];
+    if (verifyMode !== "slsa") {
+      args.push(
+        "--sig",
+        effectiveSigPath,
+        "--allowed-signers",
+        effectiveAllowedSigners,
+        "--principal",
+        principal,
+        "--namespace",
+        namespace,
+      );
+    }
+    if (verifyMode === "slsa" || verifyMode === "both" || verifyMode === "auto") {
+      args.push("--repo", repo);
+    }
+    let rawOut = "";
+    try {
+      rawOut = execFileSync(pythonBin, args, {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      const stderr = String(err?.stderr || "").trim();
+      const stdout = String(err?.stdout || "").trim();
+      throw new Error(
+        `official release provenance verification failed (${verifyMode}): ${stderr || stdout || err?.message || err}`,
+      );
+    }
+    const report = JSON.parse(rawOut);
+    if (!report || report.passed !== true) {
+      throw new Error(
+        `official release provenance verification did not pass: ${JSON.stringify(report)}`,
+      );
+    }
+    return report;
+  } finally {
+    await fsp.rm(stagingDir, { recursive: true, force: true });
+  }
+}
+
 export async function buildAdvancedBaselineFromVerifiedRelease({
   manifest,
   zipPath,
@@ -243,6 +368,12 @@ export async function buildAdvancedBaselineFromVerifiedRelease({
   if (manifest.release_channel !== "stable") {
     throw new Error(
       `refusing to advance baseline from non-stable release_channel=${JSON.stringify(manifest.release_channel)}`,
+    );
+  }
+  const sourceRef = String(manifest.source_ref || "").trim();
+  if (sourceRef !== "refs/heads/main") {
+    throw new Error(
+      `refusing to advance baseline from non-main source_ref=${JSON.stringify(manifest.source_ref)}`,
     );
   }
   const releaseTag = String(manifest.release_tag || "").trim();
@@ -261,9 +392,8 @@ export async function buildAdvancedBaselineFromVerifiedRelease({
     throw new Error(`invalid manifest extension_version=${JSON.stringify(extVer)}`);
   }
 
-  const expectedZipSha = String(
-    manifest.artifacts?.["dokitool-chrome-extension.zip"]?.sha256 || "",
-  )
+  const zipArtifactMeta = manifest.artifacts?.["dokitool-chrome-extension.zip"];
+  const expectedZipSha = String(zipArtifactMeta?.sha256 || "")
     .trim()
     .toLowerCase();
   if (!SHA256_RE.test(expectedZipSha)) {
@@ -277,8 +407,34 @@ export async function buildAdvancedBaselineFromVerifiedRelease({
       `extension ZIP SHA-256 mismatch vs manifest (expected=${expectedZipSha}, actual=${actualZipSha})`,
     );
   }
+  if (zipArtifactMeta?.size_bytes !== undefined) {
+    if (
+      typeof zipArtifactMeta.size_bytes !== "number" ||
+      !Number.isSafeInteger(zipArtifactMeta.size_bytes) ||
+      zipArtifactMeta.size_bytes !== zipBuf.length
+    ) {
+      throw new Error(
+        `extension ZIP size_bytes mismatch vs manifest (expected=${zipArtifactMeta.size_bytes}, actual=${zipBuf.length})`,
+      );
+    }
+  }
+  const distZipSha = String(
+    manifest.frontend_dist_files?.["helper/dokitool-chrome-extension.zip"] || "",
+  )
+    .trim()
+    .toLowerCase();
+  if (distZipSha && distZipSha !== actualZipSha) {
+    throw new Error(
+      `manifest frontend_dist_files['helper/dokitool-chrome-extension.zip'] mismatch (expected=${distZipSha}, actual=${actualZipSha})`,
+    );
+  }
 
   const hashes = await computeExtensionContentHashes(zipBuf);
+  if (!SEMVER_RE.test(String(hashes.version || "")) || hashes.version !== extVer) {
+    throw new Error(
+      `extension ZIP manifest.json version (${hashes.version || "missing"}) != release manifest extension_version (${extVer})`,
+    );
+  }
   const manifestContentSha = String(manifest.extension_content_sha256 || "")
     .trim()
     .toLowerCase();
@@ -341,6 +497,12 @@ function parseCliArgs(argv) {
     baseline: DEFAULT_BASELINE_PATH,
     allowUnbumpedCandidate: false,
     advanceFromManifest: "",
+    sig: "",
+    allowedSigners: DEFAULT_ALLOWED_SIGNERS_PATH,
+    verifyMode: "openssh",
+    principal: DEFAULT_SIGNER_PRINCIPAL,
+    namespace: DEFAULT_SIGNING_NAMESPACE,
+    repo: DEFAULT_RELEASE_REPO,
     write: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -357,6 +519,18 @@ function parseCliArgs(argv) {
       opts.allowUnbumpedCandidate = true;
     } else if (arg === "--advance-from-manifest") {
       opts.advanceFromManifest = argv[++i] || "";
+    } else if (arg === "--sig") {
+      opts.sig = argv[++i] || "";
+    } else if (arg === "--allowed-signers") {
+      opts.allowedSigners = argv[++i] || "";
+    } else if (arg === "--verify-mode") {
+      opts.verifyMode = argv[++i] || "";
+    } else if (arg === "--principal") {
+      opts.principal = argv[++i] || "";
+    } else if (arg === "--namespace") {
+      opts.namespace = argv[++i] || "";
+    } else if (arg === "--repo") {
+      opts.repo = argv[++i] || "";
     } else if (arg === "--write") {
       opts.write = true;
     } else {
@@ -374,6 +548,18 @@ async function main() {
     if (!opts.zip) {
       throw new Error("--advance-from-manifest requires --zip <path/to/dokitool-chrome-extension.zip>");
     }
+    // Fail-closed cryptographic provenance verification via scripts/verify-release-signature.py
+    // before trusting ANY manifest to advance extensionReleaseBaseline.json.
+    await verifyOfficialReleaseManifestProvenance({
+      manifestPath: opts.advanceFromManifest,
+      zipPath: opts.zip,
+      verifyMode: opts.verifyMode,
+      sigPath: opts.sig,
+      allowedSignersPath: opts.allowedSigners,
+      principal: opts.principal,
+      namespace: opts.namespace,
+      repo: opts.repo,
+    });
     const manifest = JSON.parse(
       await fsp.readFile(path.resolve(opts.advanceFromManifest), "utf8"),
     );

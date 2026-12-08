@@ -209,9 +209,14 @@ export function createCompiledDownloadableExtensionRelease(opts?: {
  * a single validated `/helper/extension-version.json` response.
  *
  * - Invalid / null `remote` retains `current` safely (fail-safe on network/404).
- * - Whenever `version` OR `sha256` changes (upgrade OR rollback), any optional
- *   field omitted by a legacy payload (`size_bytes` / `sha256`) is cleared to
- *   `null` / `""` rather than mixing metadata from two different releases.
+ * - Preserves `current.sizeBytes` when `remote` omits `size_bytes` ONLY IF both
+ *   `version` AND non-empty 64-hex `sha256` match `current` (proving the same
+ *   underlying ZIP artifact, e.g. fresh SSR page synced against legacy v0.1.13
+ *   `/helper/extension-version.json`).
+ * - Whenever `version` changes (upgrade OR rollback), `sha256` transitions from
+ *   unknown (`""`) to known, `sha256` changes at the same version, OR `remote`
+ *   omits `sha256`, any omitted field is atomically cleared (`""` / `null`)
+ *   rather than mixing unproven metadata across artifacts.
  */
 export function resolveDownloadableExtensionRelease(
   current: DownloadableExtensionRelease,
@@ -226,20 +231,23 @@ export function resolveDownloadableExtensionRelease(
   );
   const remoteSha = normalizeSha256(remote.sha256);
   const versionChanged = nextVersion !== current.version;
-  const shaChanged =
+  const provenSameArtifact =
+    !versionChanged &&
     Boolean(remoteSha) &&
     Boolean(current.sha256) &&
-    remoteSha !== current.sha256;
-  const artifactChanged = versionChanged || shaChanged;
-  const nextSha = remoteSha || (versionChanged ? "" : current.sha256);
+    remoteSha === current.sha256;
   const remoteSize = normalizePositiveSafeInt(remote.sizeBytes);
   const nextSize =
-    remoteSize !== null ? remoteSize : artifactChanged ? null : current.sizeBytes;
+    remoteSize !== null
+      ? remoteSize
+      : provenSameArtifact
+        ? current.sizeBytes
+        : null;
   return {
     version: nextVersion,
     downloadUrl: EXTENSION_ZIP_PATH,
     filename: buildExtensionDownloadFilename(nextVersion),
-    sha256: nextSha,
+    sha256: remoteSha,
     sizeBytes: nextSize,
     source: "live",
   };

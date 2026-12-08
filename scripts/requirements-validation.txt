@@ -1,3 +1,4 @@
 # Development/CI contract validation only; not an application runtime dependency.
 jsonschema>=4.17.3,<5
+PyYAML>=6.0.1,<7
 deno==2.9.8
