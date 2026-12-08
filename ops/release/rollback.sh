@@ -852,6 +852,8 @@ YT_HELPER_SIGNAL1="$(
   DROPIN_DIR_ENV="$SYSTEMD_DROPIN_DIR" \
   SERVICE_NAME_ENV="$SERVICE_NAME" \
   BIN_PATH_ENV="$BACKEND_BIN_PATH" \
+  EXPECT_YOUTUBE_HELPER_MODE_ENV="$EXPECT_YOUTUBE_HELPER_MODE" \
+  EXPECTED_PLATFORMS_ENV="$EXPECTED_PLATFORMS" \
   "$PYTHON_BIN" - <<'PY'
 import json
 import os
@@ -863,6 +865,7 @@ from pathlib import Path
 
 ALLOWED_KEYS = frozenset({
     "DOKITOOL_YTDLP_BINARY",
+    "DOKITOOL_YTDLP_PYTHON",
     "DOKITOOL_YTDLP_X_ENABLED",
     "DOKITOOL_YTDLP_YOUTUBE_ENABLED",
     "DOKITOOL_YTDLP_INSTAGRAM_ENABLED",
@@ -878,6 +881,25 @@ def strip_outer_quotes(val: str) -> str:
         return val[1:-1]
     return val
 
+def join_systemd_continuations(raw_lines: list[str]) -> list[str]:
+    joined: list[str] = []
+    buf = ""
+    for raw in raw_lines:
+        stripped = raw.strip()
+        if not buf and (not stripped or stripped.startswith("#") or stripped.startswith(";")):
+            continue
+        if buf and (stripped.startswith("#") or stripped.startswith(";")):
+            continue
+        if raw.rstrip("\r").endswith("\\"):
+            chunk = raw.rstrip("\r")[:-1]
+            buf = f"{buf}{chunk}" if buf else chunk
+        else:
+            joined.append(f"{buf}{raw}" if buf else raw)
+            buf = ""
+    if buf:
+        joined.append(buf)
+    return joined
+
 def accept_pair(filtered: dict[str, str], key: str, val: str) -> None:
     if key not in ALLOWED_KEYS:
         return
@@ -886,22 +908,32 @@ def accept_pair(filtered: dict[str, str], key: str, val: str) -> None:
     filtered[key] = val
 
 def read_env_file_allowlisted(raw_path: str, filtered: dict[str, str]) -> None:
-    spec = raw_path.strip()
+    spec = strip_outer_quotes(raw_path.strip())
     if not spec:
         return
-    if spec.startswith("-"):
-        spec = spec[1:].strip()
-    spec = strip_outer_quotes(spec)
+    optional = spec.startswith("-")
+    if optional:
+        spec = strip_outer_quotes(spec[1:].strip())
     if not spec:
         return
     p = Path(spec)
     if p.is_symlink() or not p.is_file():
+        if not optional:
+            print(
+                "[rollback] Warning: mandatory EnvironmentFile entry could not be read during allowlisted preflight (missing, unreadable, or symlink).",
+                file=sys.stderr,
+            )
         return
     try:
-        lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+        raw_lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
     except OSError:
+        if not optional:
+            print(
+                "[rollback] Warning: mandatory EnvironmentFile entry failed to open during allowlisted preflight.",
+                file=sys.stderr,
+            )
         return
-    for raw in lines:
+    for raw in join_systemd_continuations(raw_lines):
         line = raw.strip()
         if not line or line.startswith("#") or line.startswith(";"):
             continue
@@ -923,6 +955,12 @@ if service_name and "/" not in service_name and "\\" not in service_name and ser
         base_unit = dropin_dir.parent / service_name
         if not base_unit.is_symlink() and base_unit.is_file():
             unit_files.append(base_unit)
+        elif str(dropin_dir.parent) == "/etc/systemd/system":
+            for vendor_dir in (Path("/lib/systemd/system"), Path("/usr/lib/systemd/system")):
+                vendor_unit = vendor_dir / service_name
+                if not vendor_unit.is_symlink() and vendor_unit.is_file():
+                    unit_files.append(vendor_unit)
+                    break
 if dropin_dir.is_dir():
     for conf in sorted(dropin_dir.glob("*.conf"), key=lambda p: p.name.encode("utf-8")):
         if not conf.is_symlink() and conf.is_file():
@@ -930,13 +968,14 @@ if dropin_dir.is_dir():
 
 inline_filtered: dict[str, str] = {}
 file_filtered: dict[str, str] = {}
+unset_keys: set[str] = set()
 for conf in unit_files:
     try:
-        lines = conf.read_text(encoding="utf-8", errors="ignore").splitlines()
+        raw_lines = conf.read_text(encoding="utf-8", errors="ignore").splitlines()
     except OSError:
         continue
     in_service = False
-    for raw in lines:
+    for raw in join_systemd_continuations(raw_lines):
         line = raw.strip()
         if not line or line.startswith("#") or line.startswith(";"):
             continue
@@ -968,21 +1007,47 @@ for conf in unit_files:
                 file_filtered.clear()
                 continue
             read_env_file_allowlisted(rhs, file_filtered)
+            continue
+        m_unset = re.match(r"^UnsetEnvironment\s*=\s*(.*)$", line)
+        if m_unset:
+            rhs = m_unset.group(1).strip()
+            if not rhs:
+                unset_keys.clear()
+                continue
+            try:
+                tokens = shlex.split(rhs, comments=False, posix=True)
+            except ValueError:
+                tokens = rhs.split()
+            for tok in tokens:
+                k = tok.split("=", 1)[0].strip()
+                if k in ALLOWED_KEYS:
+                    unset_keys.add(k)
 
-# Systemd evaluates Environment= before EnvironmentFile= (later files override earlier).
+# Systemd evaluates Environment= before EnvironmentFile=, then applies UnsetEnvironment=.
 filtered: dict[str, str] = {**inline_filtered, **file_filtered}
+for uk in unset_keys:
+    filtered.pop(uk, None)
 
+# Align strictly with `configureYouTubeHelperWithState` in `backend/cmd/dokitool/main.go`.
 helper_raw = filtered.get("DOKITOOL_YOUTUBE_HELPER", "").strip().lower()
 if helper_raw in ("1", "t", "true"):
     signal1 = "1"
 elif helper_raw in ("0", "f", "false"):
     signal1 = "0"
-elif filtered.get("DOKITOOL_DENO_BINARY", "").strip() or filtered.get("DOKITOOL_EJS_DIR", "").strip():
-    signal1 = "1"
 else:
     signal1 = "unset"
 
-if filtered:
+expect_helper_mode = os.environ.get("EXPECT_YOUTUBE_HELPER_MODE_ENV", "auto").strip().lower()
+expected_platforms_raw = os.environ.get("EXPECTED_PLATFORMS_ENV", "").strip()
+expected_platforms = int(expected_platforms_raw) if expected_platforms_raw.isdigit() else 0
+
+if not filtered:
+    if expect_helper_mode == "1":
+        print(
+            "[rollback] Warning: EXPECT_YOUTUBE_HELPER=1 but no allowlisted runtime-pin env keys were found in unit/drop-ins; offline pin preflight skipped (live smoke gate remains enforced).",
+            file=sys.stderr,
+        )
+else:
     bin_path = os.environ["BIN_PATH_ENV"]
     clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
     clean_env.update(filtered)
@@ -1008,6 +1073,10 @@ if filtered:
     else:
         parsed_ok = True
         summary = ""
+        checked_cnt = None
+        status = ""
+        yt_checked = None
+        yh_checked = None
         raw_out = (proc.stdout or "").strip()
         if raw_out.startswith("{"):
             try:
@@ -1015,10 +1084,19 @@ if filtered:
                 ve = doc.get("verify_env") or {}
                 parsed_ok = bool(ve.get("ok"))
                 status = str(ve.get("status") or ("verified" if parsed_ok else "failed"))
-                checked_cnt = ve.get("checked_count", 0)
-                yt_st = (ve.get("ytdlp") or {}).get("status", "unknown")
-                yh_st = (ve.get("youtube_helper") or {}).get("status", "unknown")
-                summary = f"status={status} checked={checked_cnt} ytdlp={yt_st} youtube_helper={yh_st}"
+                yt_obj = ve.get("ytdlp") if isinstance(ve.get("ytdlp"), dict) else None
+                yh_obj = ve.get("youtube_helper") if isinstance(ve.get("youtube_helper"), dict) else None
+                if yt_obj is not None:
+                    yt_checked = bool(yt_obj.get("checked")) if "checked" in yt_obj else (yt_obj.get("status") not in (None, "disabled", "unknown"))
+                if yh_obj is not None:
+                    yh_checked = bool(yh_obj.get("checked")) if "checked" in yh_obj else (yh_obj.get("status") not in (None, "disabled", "unknown"))
+                if "checked_count" in ve and isinstance(ve.get("checked_count"), int):
+                    checked_cnt = int(ve["checked_count"])
+                elif yt_checked is not None or yh_checked is not None:
+                    checked_cnt = (1 if yt_checked else 0) + (1 if yh_checked else 0)
+                yt_st = (yt_obj or {}).get("status", "unknown")
+                yh_st = (yh_obj or {}).get("status", "unknown")
+                summary = f"status={status} checked={checked_cnt if checked_cnt is not None else 'unknown'} ytdlp={yt_st} youtube_helper={yh_st}"
             except json.JSONDecodeError:
                 parsed_ok = False
         if proc.returncode != 0 or not parsed_ok:
@@ -1028,7 +1106,24 @@ if filtered:
                 file=sys.stderr,
             )
             sys.exit(1)
-        if summary:
+        if expect_helper_mode == "1" and (checked_cnt == 0 or yh_checked is False):
+            print(
+                f"Error: EXPECT_YOUTUBE_HELPER=1 requires verified YouTube Helper runtime pins, but rollback target offline preflight reported ({summary}); restore matching host runtime symlinks before rolling back.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if checked_cnt == 0 or status == "skipped_all_disabled":
+            if expected_platforms > 11:
+                print(
+                    f"Error: EXPECTED_PLATFORMS={expected_platforms} expects yt-dlp platforms, but rollback target offline preflight checked 0 components ({summary}); aborting rollback before cutover.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            print(
+                f"[rollback] Warning: offline runtime-pins preflight checked 0 components ({summary}; keys={len(filtered)}).",
+                file=sys.stderr,
+            )
+        elif summary:
             print(f"[rollback] Offline runtime-pins preflight passed ({summary}; keys={len(filtered)}).", file=sys.stderr)
 
 print(signal1)
@@ -1045,7 +1140,11 @@ if [ "$EXPECT_YOUTUBE_HELPER_MODE" = "auto" ]; then
   else
     EXPECT_YOUTUBE_HELPER="0"
     if "$SYSTEMCTL_BIN" is-active --quiet "$SERVICE_NAME"; then
-      PRE_YT_PROBE="$("$CURL_BIN" -sS --max-time 3 "${LOCAL_API_URL%/}/api/youtube/finalize?schema_version=1.0" 2>/dev/null || true)"
+      # Probe via PUBLIC_SITE_URL (same Caddy ingress path as live smoke) so
+      # nodes using `-client-identity caddy` do not reject the direct local probe
+      # with HTTP 503 SERVICE_NOT_CONFIGURED before reaching /api/youtube/finalize.
+      PRE_YT_PROBE_BASE="${PUBLIC_SITE_URL:-$LOCAL_API_URL}"
+      PRE_YT_PROBE="$("$CURL_BIN" -sS --max-time 3 "${PRE_YT_PROBE_BASE%/}/api/youtube/finalize?schema_version=1.0" 2>/dev/null || true)"
       if [ -n "$PRE_YT_PROBE" ] && PRE_YT_ENV="$PRE_YT_PROBE" "$PYTHON_BIN" - <<'PY'; then
 import json, os, sys
 try:
@@ -1054,7 +1153,7 @@ except Exception:
     sys.exit(1)
 PY
         EXPECT_YOUTUBE_HELPER="1"
-        log "EXPECT_YOUTUBE_HELPER=auto resolved to 1 (signal: pre-rollback local /api/youtube/finalize active)."
+        log "EXPECT_YOUTUBE_HELPER=auto resolved to 1 (signal: pre-rollback /api/youtube/finalize active)."
       else
         log "EXPECT_YOUTUBE_HELPER=auto resolved to 0 (no helper drop-in and pre-rollback probe inactive)."
       fi
