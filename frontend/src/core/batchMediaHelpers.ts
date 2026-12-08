@@ -29,6 +29,7 @@ import {
   buildDirectFileRoutesWithTbvideo,
   inspectDirectFileExtensionTraits,
   isAudioOnlyVariant,
+  isRefererBlockedWebImageUrl,
   resolvePreferredMediaTitle,
   resolveVariantResolution,
   resolveWhitelistedExtensionHlsRoutes,
@@ -426,17 +427,26 @@ export function selectBestBatchVariant(
   };
 }
 
+function isRenderableBatchCoverUrl(raw: string | undefined): raw is string {
+  return Boolean(
+    raw && /^https?:\/\//i.test(raw) && !isRefererBlockedWebImageUrl(raw),
+  );
+}
+
 function extractCoverUrl(media: UnifiedMedia, primaryItem: MediaItem | null): string {
-  if (primaryItem?.cover?.url && /^https?:\/\//i.test(primaryItem.cover.url)) {
+  if (isRenderableBatchCoverUrl(primaryItem?.cover?.url)) {
     return primaryItem.cover.url;
   }
+  if (isRenderableBatchCoverUrl(media.cover?.url)) {
+    return media.cover.url;
+  }
   for (const item of media.items) {
-    if (item.cover?.url && /^https?:\/\//i.test(item.cover.url)) {
+    if (isRenderableBatchCoverUrl(item.cover?.url)) {
       return item.cover.url;
     }
     if (item.type === "image" && readyItem(item)) {
       const target = getDefaultDownloadTarget(item);
-      if (target.kind === "file" && /^https?:\/\//i.test(target.url)) {
+      if (target.kind === "file" && isRenderableBatchCoverUrl(target.url)) {
         return target.url;
       }
     }
@@ -445,7 +455,7 @@ function extractCoverUrl(media: UnifiedMedia, primaryItem: MediaItem | null): st
       if (v && v.delivery.kind === "pair") {
         const imgRes = v.delivery.resources.find((r) => r.role === "image");
         const src = imgRes ? resourceSource(imgRes) : undefined;
-        if (src?.url && /^https?:\/\//i.test(src.url)) return src.url;
+        if (isRenderableBatchCoverUrl(src?.url)) return src.url;
       }
     }
   }

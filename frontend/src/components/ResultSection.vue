@@ -37,11 +37,9 @@ import {
   isSplitSilentVideoVariant,
   isTbvideoVideoItem,
   listSubtitleTracks,
-  resolveEffectiveDefaultVariant,
   resolveWhitelistedExtensionHlsRoutes,
   resolveWhitelistedExtensionMuxSpec,
   resolveWhitelistedExtensionSplitMuxSpec,
-  shouldAutoUpgradeDefaultVariant,
 } from "../core/media";
 import {
   formatMediaWarnings,
@@ -62,10 +60,16 @@ import {
   formatHeaderReadyStatus,
   formatHeaderReadyTitle,
   buildPlayerQualityTagText,
+  resolveCompactPreviewQualityLabel,
   resolvePrimaryDownloadCtaLabel,
   extractMuxVariants,
   summarizeMuxTiers,
 } from "./result/resultPresentation";
+import {
+  readWebQualityPreference,
+  selectWebPreferredQualityOption,
+  writeWebQualityPreference,
+} from "./result/webQualityPreference";
 
 const props = defineProps({
   resultData: Object,
@@ -91,6 +95,7 @@ const emit = defineEmits([
   "download-music",
   "download-live-video",
   "download-live-cover",
+  "download-cover",
   "download-all-live",
   "download-all-live-covers",
   "copy-url",
@@ -291,14 +296,18 @@ const isActiveExtensionHls = computed(() =>
         null,
   ),
 );
-const playableFallbackVideoUrl = computed(() => {
-  if (!readyItem(currentItem.value)) return "";
+const playableFallbackPreview = computed(() => {
+  if (!readyItem(currentItem.value)) return null;
   const defaultDecision = getDownloadTarget(currentItem.value, null, context);
   if (
     defaultDecision.kind === "file" &&
     defaultDecision.variant.metadata?.has_audio !== false
   ) {
-    return defaultDecision.url;
+    return {
+      url: defaultDecision.url,
+      variant: defaultDecision.variant,
+      hasAudio: true,
+    };
   }
   const audibleVariant = currentItem.value.variants.find(
     (v) =>
@@ -313,29 +322,54 @@ const playableFallbackVideoUrl = computed(() => {
       { variant_id: audibleVariant.id },
       context,
     );
-    if (decision.kind === "file") return decision.url;
+    if (decision.kind === "file") {
+      return {
+        url: decision.url,
+        variant: decision.variant,
+        hasAudio: true,
+      };
+    }
   }
-  if (defaultDecision.kind === "file") return defaultDecision.url;
+  if (defaultDecision.kind === "file") {
+    return {
+      url: defaultDecision.url,
+      variant: defaultDecision.variant,
+      hasAudio: defaultDecision.variant.metadata?.has_audio !== false,
+    };
+  }
   const fileVariant = currentItem.value.variants.find(
     (v) => readyVariant(v) && v.delivery.kind === "file",
   );
-  if (!fileVariant) return "";
+  if (!fileVariant) return null;
   const decision = getDownloadTarget(
     currentItem.value,
     { variant_id: fileVariant.id },
     context,
   );
-  return decision.kind === "file" ? decision.url : "";
+  return decision.kind === "file"
+    ? {
+        url: decision.url,
+        variant: decision.variant,
+        hasAudio: decision.variant.metadata?.has_audio !== false,
+      }
+    : null;
 });
-const playableAudibleFallbackVideoUrl = computed(() => {
-  if (!readyItem(currentItem.value)) return "";
+const playableFallbackVideoUrl = computed(
+  () => playableFallbackPreview.value?.url || "",
+);
+const playableAudibleFallbackPreview = computed(() => {
+  if (!readyItem(currentItem.value)) return null;
   const defaultDecision = getDownloadTarget(currentItem.value, null, context);
   if (
     defaultDecision.kind === "file" &&
     !isAudioOnlyVariant(defaultDecision.variant) &&
     defaultDecision.variant.metadata?.has_audio !== false
   ) {
-    return defaultDecision.url;
+    return {
+      url: defaultDecision.url,
+      variant: defaultDecision.variant,
+      hasAudio: true,
+    };
   }
   const audibleVariant = currentItem.value.variants.find(
     (v) =>
@@ -344,14 +378,23 @@ const playableAudibleFallbackVideoUrl = computed(() => {
       !isAudioOnlyVariant(v) &&
       v.metadata?.has_audio !== false,
   );
-  if (!audibleVariant) return "";
+  if (!audibleVariant) return null;
   const decision = getDownloadTarget(
     currentItem.value,
     { variant_id: audibleVariant.id },
     context,
   );
-  return decision.kind === "file" ? decision.url : "";
+  return decision.kind === "file"
+    ? {
+        url: decision.url,
+        variant: decision.variant,
+        hasAudio: true,
+      }
+    : null;
 });
+const playableAudibleFallbackVideoUrl = computed(
+  () => playableAudibleFallbackPreview.value?.url || "",
+);
 const isActiveRefererProtectedVideo = computed(() =>
   Boolean(
     target.value?.kind === "file" &&
@@ -359,21 +402,42 @@ const isActiveRefererProtectedVideo = computed(() =>
       currentItem.value?.type === "video",
   ),
 );
-const activeVideoUrl = computed(() => {
-  if (isYouTubeHelperBlocked.value) return "";
-  if (isActiveRefererProtectedVideo.value) return "";
+const activePreviewResolution = computed(() => {
+  if (isYouTubeHelperBlocked.value || isActiveRefererProtectedVideo.value) {
+    return { url: "", isCompatibleFallbackPreview: false, previewVariant: null, previewHasAudio: true };
+  }
   if (
     target.value?.kind === "file" &&
     ((isActiveYouTubeSplitVideo.value && activeYouTubeMuxPair.value) ||
       activeSplitMuxSpec.value) &&
-    playableAudibleFallbackVideoUrl.value
+    playableAudibleFallbackPreview.value
   ) {
-    return playableAudibleFallbackVideoUrl.value;
+    return {
+      url: playableAudibleFallbackPreview.value.url,
+      isCompatibleFallbackPreview: true,
+      previewVariant: playableAudibleFallbackPreview.value.variant,
+      previewHasAudio: true,
+    };
   }
-  if (target.value?.kind === "file") return target.value.url;
-  if (isActiveExtensionDashMux.value) return playableFallbackVideoUrl.value;
-  return "";
+  if (target.value?.kind === "file") {
+    return {
+      url: target.value.url,
+      isCompatibleFallbackPreview: false,
+      previewVariant: target.value.variant,
+      previewHasAudio: target.value.variant?.metadata?.has_audio !== false,
+    };
+  }
+  if (isActiveExtensionDashMux.value && playableFallbackPreview.value) {
+    return {
+      url: playableFallbackPreview.value.url,
+      isCompatibleFallbackPreview: true,
+      previewVariant: playableFallbackPreview.value.variant,
+      previewHasAudio: playableFallbackPreview.value.hasAudio,
+    };
+  }
+  return { url: "", isCompatibleFallbackPreview: false, previewVariant: null, previewHasAudio: true };
 });
+const activeVideoUrl = computed(() => activePreviewResolution.value.url);
 const copyVideoUrl = computed(() => {
   if (isActiveExtensionDashMux.value || isYouTubeHelperBlocked.value) {
     return "";
@@ -798,6 +862,15 @@ const allQualityOptions = computed(() =>
     },
   ),
 );
+const webQualityPreference = ref("best");
+const updateWebQualityPreference = (nextPref) => {
+  const normalized = writeWebQualityPreference(nextPref);
+  webQualityPreference.value = normalized;
+  const item = currentItem.value;
+  if (item && typeof props.selection?.resetDefault === "function") {
+    props.selection.resetDefault(item.id);
+  }
+};
 watch(
   () => [
     props.resultVersion,
@@ -809,6 +882,7 @@ watch(
     canExtensionHls.value,
     isYouTubeHelperReady.value,
     youtubeMuxPairsByVariantId.value.size,
+    webQualityPreference.value,
   ],
   () => {
     const item = currentItem.value;
@@ -831,17 +905,20 @@ watch(
       props.selection.resetDefault(item.id);
       currentVariantId = item.default?.variant_id;
     }
-    const best = resolveEffectiveDefaultVariant(options, null);
     const defaultOption = item.default?.variant_id
       ? options.find((opt) => opt.variant.id === item.default?.variant_id) ||
         null
       : null;
-    if (!shouldAutoUpgradeDefaultVariant(defaultOption, best)) return;
-    if (best && best.variant.id !== currentVariantId) {
+    const preferred = selectWebPreferredQualityOption(
+      options,
+      defaultOption,
+      webQualityPreference.value,
+    );
+    if (preferred && preferred.variant.id !== currentVariantId) {
       props.selection.applyAutoChoice(
         {
-          variant_id: best.variant.id,
-          ...(best.source?.id ? { source_id: best.source.id } : {}),
+          variant_id: preferred.variant.id,
+          ...(preferred.source?.id ? { source_id: preferred.source.id } : {}),
         },
         item.id,
       );
@@ -1014,14 +1091,24 @@ const headerStatusTitle = computed(() =>
     ? formatHeaderReadyTitle(youtubeHelperDisplayVersion.value, props.locale)
     : undefined,
 );
-const playerQualityTagText = computed(() =>
-  buildPlayerQualityTagText(
+const playerQualityTagText = computed(() => {
+  const preview = activePreviewResolution.value;
+  return buildPlayerQualityTagText(
     activeVariant.value,
     displayVariantLabel(activeVariant.value),
     Boolean(activeYouTubeMuxPair.value || activeSplitMuxSpec.value),
     props.locale,
-  ),
-);
+    preview.isCompatibleFallbackPreview
+      ? {
+          isCompatibleFallbackPreview: true,
+          previewQualityLabel: resolveCompactPreviewQualityLabel(
+            preview.previewVariant,
+          ),
+          previewHasAudio: preview.previewHasAudio,
+        }
+      : undefined,
+  );
+});
 const primaryDownloadLabel = computed(() => {
   if (isActiveRefererProtectedVideo.value && !needsQualitySelection.value) {
     return t(
@@ -1122,8 +1209,12 @@ const playerKey = computed(() =>
     manualSelection.value,
   ]),
 );
-const mainPosterUrl = computed(() =>
-  safeImageUrl(urlOf(currentItem.value?.cover || props.resultData?.cover)),
+const rawCoverUrl = computed(() =>
+  urlOf(currentItem.value?.cover || props.resultData?.cover),
+);
+const mainPosterUrl = computed(() => safeImageUrl(rawCoverUrl.value));
+const isCoverRefererBlocked = computed(() =>
+  Boolean(rawCoverUrl.value && isRefererBlockedWebImageUrl(rawCoverUrl.value)),
 );
 
 const attemptedSources = new Set();
@@ -1292,6 +1383,7 @@ const handleStandaloneWindowReturn = () => {
 
 onMounted(() => {
   isClientMounted.value = true;
+  webQualityPreference.value = readWebQualityPreference();
   syncBodyScrollLock();
   if (fallbackRuntime) {
     void fallbackRuntime.probeExtension().then((state) => {
@@ -1569,6 +1661,8 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
           :copy-video-url="copyVideoUrl"
           :player-key="playerKey"
           :main-poster-url="mainPosterUrl"
+          :cover-url="rawCoverUrl"
+          :is-cover-referer-blocked="isCoverRefererBlocked"
           :player-quality-tag-text="playerQualityTagText"
           :primary-download-label="primaryDownloadLabel"
           :is-resolving="Boolean(isResolving)"
@@ -1610,6 +1704,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
           @download-selected="emit('download-selected')"
           @download-all-videos="emit('download-all-videos')"
           @download-selected-zip="emit('download-selected-zip', $event)"
+          @download-cover="emit('download-cover', $event)"
           @copy-url="emit('copy-url', $event)"
           @select-video="emit('select-video', $event)"
           @toggle-video="emit('toggle-video', $event)"
@@ -1687,10 +1782,12 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
         :is-extension-connected="isExtensionConnected"
         :bilibili-dash-summary="bilibiliDashSummary"
         :detected-duration-seconds="detectedDurationSeconds"
+        :quality-preference="webQualityPreference"
         @toggle-show-all-qualities="
           showAllQualityVariants = !showAllQualityVariants
         "
         @select-quality="selectQuality"
+        @update-quality-preference="updateWebQualityPreference"
         @open-extension="emit('open-extension')"
         @copy-text="copyToClipboard"
         @copy-url="emit('copy-url', $event)"

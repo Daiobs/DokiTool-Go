@@ -477,17 +477,17 @@ test('quality selection badge shows 当前已选 / Selected across platforms and
       '7.0 MB · 仅音频 M4A (128 kbps)',
     ]);
 
-    // Select 2026p60 (4K) -> .rs-quality-tag shows silent-preview/audio-download hint and primary button shows 下载 4K 有声视频
+    // Select 2026p60 (4K) -> .rs-quality-tag truthfully notes 360p compatible preview + lossless mux download (never "Silent preview" when 360p audible stream is playing)
     view.elements('rs-backup-item')[0].props.onClick();
     await view.flush();
-    assert.equal(textOf(view.elements('rs-quality-tag')[0]), '2026p60 · 4K（预览无声 · 下载含音频）');
+    assert.equal(textOf(view.elements('rs-quality-tag')[0]), '2026p60 · 4K（预览 360p · 下载无损合流）');
     assert.equal(textOf(view.elements('rs-btn--primary')[0]), '下载 4K 有声视频');
     assert.equal(view.elements('rs-btn--primary')[0].props['data-youtube-mux-save'], true);
 
     // Select 4K tier-only label -> no duplicate "4K · 4K" in .rs-quality-tag
     view.elements('rs-backup-item')[1].props.onClick();
     await view.flush();
-    assert.equal(textOf(view.elements('rs-quality-tag')[0]), '4K（预览无声 · 下载含音频）');
+    assert.equal(textOf(view.elements('rs-quality-tag')[0]), '4K（预览 360p · 下载无损合流）');
 
     // Switch locale to English -> Selected badge, ~97.0 MB, English header pill, English .rs-quality-tag & primary CTA
     view.elements('rs-backup-item')[0].props.onClick();
@@ -497,7 +497,7 @@ test('quality selection badge shows 当前已选 / Selected across platforms and
     assert.match(view.elements('rs-header-hint')[0].props.title, /DokiTool Extension \(v4\.5\.0\) is ready/);
     assert.equal(textOf(view.elements('rs-backup-playing')[0]), 'Selected');
     assert.equal(textOf(view.elements('rs-backup-name')[0]), '~97.0 MB · 2026p60 (4K)');
-    assert.equal(textOf(view.elements('rs-quality-tag')[0]), '2026p60 · 4K (Silent preview · Audio included on download)');
+    assert.equal(textOf(view.elements('rs-quality-tag')[0]), '2026p60 · 4K (Preview 360p · Lossless mux on download)');
     assert.equal(textOf(view.elements('rs-btn--primary')[0]), 'Download 4K Video with Audio');
   } finally {
     view.app.unmount();

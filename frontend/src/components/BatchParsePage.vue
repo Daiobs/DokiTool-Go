@@ -2,6 +2,7 @@
 import { computed, getCurrentInstance, getCurrentScope, onMounted, onScopeDispose, ref, watch } from "vue";
 import AppIcon from "./AppIcon.vue";
 import { BATCH_MAX_URLS } from "../core/batchUrlExtractor";
+import { isRefererBlockedWebImageUrl } from "../core/media";
 import type {
   BatchExportFormat,
   BatchFilterKey,
@@ -636,6 +637,10 @@ function primaryDownloadButtonLabel(item: BatchQueueItem): string {
   return isEn.value ? "Download" : "下载本条";
 }
 
+function safeBatchCoverUrl(raw: string | undefined): string {
+  return raw && !isRefererBlockedWebImageUrl(raw) ? raw : "";
+}
+
 function markCoverBroken(id: string): void {
   brokenCovers.value = { ...brokenCovers.value, [id]: true };
 }
@@ -1208,11 +1213,11 @@ function markCoverBroken(id: string): void {
             class="mt-3.5 flex flex-col sm:flex-row gap-4"
           >
             <div
-              v-if="item.analysis.coverUrl && !brokenCovers[item.id]"
+              v-if="safeBatchCoverUrl(item.analysis.coverUrl) && !brokenCovers[item.id]"
               class="w-full sm:w-40 h-40 sm:h-24 shrink-0 rounded-xl overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200/70 dark:border-slate-700/70"
             >
               <img
-                :src="item.analysis.coverUrl"
+                :src="safeBatchCoverUrl(item.analysis.coverUrl)"
                 :alt="item.analysis.title"
                 loading="lazy"
                 referrerpolicy="no-referrer"

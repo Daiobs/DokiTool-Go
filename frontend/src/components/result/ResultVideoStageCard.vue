@@ -16,6 +16,8 @@ defineProps({
   copyVideoUrl: { type: String, default: undefined },
   playerKey: String,
   mainPosterUrl: String,
+  coverUrl: { type: String, default: "" },
+  isCoverRefererBlocked: Boolean,
   playerQualityTagText: String,
   primaryDownloadLabel: String,
   isResolving: Boolean,
@@ -60,6 +62,7 @@ const emit = defineEmits([
   "download-selected",
   "download-all-videos",
   "download-selected-zip",
+  "download-cover",
   "copy-url",
   "select-video",
   "toggle-video",
@@ -272,6 +275,29 @@ const emit = defineEmits([
       >
         <AppIcon class="fas fa-copy" /><span>{{
           t(locale, "copyVideo")
+        }}</span>
+      </button>
+      <button
+        v-if="coverUrl && !isYouTubeHelperBlocked"
+        type="button"
+        data-download-cover-btn
+        :data-cover-referer-blocked="isCoverRefererBlocked || undefined"
+        class="rs-btn rs-btn--ghost-light"
+        @click="emit('download-cover', coverUrl)"
+      >
+        <AppIcon class="fas fa-image" /><span>{{
+          t(locale, "downloadCover")
+        }}</span>
+      </button>
+      <button
+        v-if="coverUrl && !isYouTubeHelperBlocked"
+        type="button"
+        data-copy-cover-btn
+        class="rs-btn rs-btn--ghost-light"
+        @click="emit('copy-url', coverUrl)"
+      >
+        <AppIcon class="fas fa-link" /><span>{{
+          t(locale, "copyCover")
         }}</span>
       </button>
     </div>
