@@ -295,7 +295,7 @@ export function useBatchParser(options: UseBatchParserOptions) {
   );
   const ownsCoordinator = !options.poolCoordinator;
   const coordinator =
-    options.poolCoordinator ?? createBatchPoolCoordinator({ pacer });
+    options.poolCoordinator ?? createBatchPoolCoordinator({ pacer, now });
 
   const pingExtension: typeof pingInstalledExtension =
     options.pingExtension ??
@@ -584,18 +584,30 @@ export function useBatchParser(options: UseBatchParserOptions) {
     const acquirePoolSlot = async (
       poolId: BatchRateLimitPoolId,
     ): Promise<boolean> => {
+      const onWaitTick = (sec: number) => {
+        if (currentRun !== runSeq || runSignal.aborted) return;
+        item.status = "waiting";
+        item.cooldownSeconds = sec;
+        item.stageText =
+          locale.value === "en"
+            ? `Polite rate-limit pacing (${sec}s remaining)…`
+            : `防限流礼貌冷却中（剩余 ${sec}s）…`;
+        syncActiveItemId(currentRun);
+      };
+      await coordinator.waitForPersistedPacing?.(poolId, {
+        signal: runSignal,
+        onWaitTick,
+      });
+      if (currentRun !== runSeq) return false;
+      if (runSignal.aborted) {
+        item.status = "skipped";
+        item.cooldownSeconds = 0;
+        item.stageText = locale.value === "en" ? "Paused by user" : "已手动停止";
+        return false;
+      }
       await pacer.acquire(poolId, {
         signal: runSignal,
-        onWaitTick: (sec) => {
-          if (currentRun !== runSeq || runSignal.aborted) return;
-          item.status = "waiting";
-          item.cooldownSeconds = sec;
-          item.stageText =
-            locale.value === "en"
-              ? `Polite rate-limit pacing (${sec}s remaining)…`
-              : `防限流礼貌冷却中（剩余 ${sec}s）…`;
-          syncActiveItemId(currentRun);
-        },
+        onWaitTick,
       });
       if (currentRun !== runSeq) return false;
       if (runSignal.aborted) {

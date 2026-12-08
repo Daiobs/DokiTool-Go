@@ -6,6 +6,7 @@ import { createRateLimitPacer } from "../src/core/rateLimitPacer.ts";
 import {
   createBatchPoolCoordinator,
   BATCH_POOL_LOCK_PREFIX,
+  BATCH_PACER_STORAGE_KEY_PREFIX,
 } from "../src/utils/batchPoolCoordinator.ts";
 import {
   DEFAULT_BATCH_MAX_CONCURRENCY,
@@ -910,4 +911,296 @@ test("BatchParsePage renders honest parallel multi-pool banner, waiting-for-pool
   assert.match(enHtml, /Waiting…/);
   assert.doesNotMatch(enHtml, /Pacing 0s/);
   assert.doesNotMatch(enHtml, /Parsing sequentially/);
+});
+
+function createMemoryStorage() {
+  const map = new Map();
+  return {
+    map,
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => {
+      map.set(k, String(v));
+    },
+    removeItem: (k) => {
+      map.delete(k);
+    },
+  };
+}
+
+test("R196-01: late-opening / refreshed tab honors persisted burst & 429 cooldown snapshots with 0 avoidable 429s and 0 false cache throttle", async () => {
+  const clockRef = { now: 200_000 };
+  const sharedLocks = createMockWebLocks();
+  const sharedStorage = createMemoryStorage();
+  const bcHub = createMockBroadcastHub();
+  const sleepVirtual = async (ms, signal) => {
+    if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    clockRef.now += ms;
+    await Promise.resolve();
+  };
+
+  // Faithful server pools for `parse` and `youtube_ejs` (burst=4, 12/min, clientSlots=1)
+  const serverPools = {
+    parse: { tokens: 4, at: clockRef.now, active: 0, r429Rate: 0, r429Conc: 0 },
+    youtube_ejs: { tokens: 4, at: clockRef.now, active: 0, r429Rate: 0, r429Conc: 0 },
+  };
+  const refillSrv = (poolId) => {
+    const p = serverPools[poolId];
+    const dtSec = Math.max(0, (clockRef.now - p.at) / 1000);
+    p.tokens = Math.min(4, p.tokens + dtSec * (12 / 60));
+    p.at = clockRef.now;
+  };
+
+  const createLateCapableTab = (tabId, extensionConnected = true) => {
+    const extState = ref({
+      connected: extensionConnected,
+      version: "0.1.14",
+      extensionId: "ihamkldlkdibleacagiejklpfofapkpo",
+      capabilities: extensionConnected ? ["youtube_parse"] : [],
+      useSaveFilePicker: false,
+    });
+    const pacer = createRateLimitPacer({
+      interItemGapMs: 0,
+      now: () => clockRef.now,
+      sleep: sleepVirtual,
+    });
+    const coordinator = createBatchPoolCoordinator({
+      pacer,
+      now: () => clockRef.now,
+      sleep: sleepVirtual,
+      webLocks: sharedLocks,
+      createBroadcastChannel: bcHub.factory,
+      storage: sharedStorage,
+      tabId,
+    });
+    const batch = useBatchParser({
+      locale: ref("en"),
+      extensionState: extState,
+      pacer,
+      poolCoordinator: coordinator,
+      now: () => clockRef.now,
+      pingExtension: async () => ({ ...extState.value }),
+      fetchParse: async (url) => {
+        if (url.includes("cached")) {
+          clockRef.now += 50;
+          return { payload: makeEnvelope("c", "douyin"), cacheHit: true };
+        }
+        refillSrv("parse");
+        const p = serverPools.parse;
+        if (p.tokens < 1) {
+          p.r429Rate++;
+          throw new HttpStatusError("Rate limited", 429, 5, "RATE_LIMITED");
+        }
+        if (p.active >= 1) {
+          p.r429Conc++;
+          throw new HttpStatusError("Concurrency limited", 429, 1, "RATE_LIMITED");
+        }
+        p.tokens -= 1;
+        p.active++;
+        clockRef.now += 200;
+        p.active--;
+        return { payload: makeEnvelope(url.slice(-4), "douyin"), cacheHit: false };
+      },
+      parseYouTubeViaExtension: async (videoId) => {
+        refillSrv("youtube_ejs");
+        const p = serverPools.youtube_ejs;
+        if (p.tokens < 1) {
+          p.r429Rate++;
+          return { ok: false, status: 429, code: "RATE_LIMITED", retryAfterSeconds: 5, error: "Rate limited" };
+        }
+        p.tokens -= 1;
+        clockRef.now += 200;
+        return { ok: true, data: { media: makeEnvelope(videoId, "youtube").data } };
+      },
+    });
+    return { batch, coordinator };
+  };
+
+  // 1. Tab A exhausts full `parse` burst (4 cold links) and CLOSES before Tab B even exists
+  const tabA1 = createLateCapableTab("A1", false);
+  tabA1.batch.startBatch(
+    [
+      "https://www.douyin.com/video/1111111111111111001",
+      "https://www.douyin.com/video/1111111111111111002",
+      "https://www.douyin.com/video/1111111111111111003",
+      "https://www.douyin.com/video/1111111111111111004",
+    ].join("\n"),
+  );
+  await waitUntil(() => !tabA1.batch.isRunning.value);
+  tabA1.coordinator.dispose();
+
+  // Persisted storage value must contain ONLY minimal numeric keys {v, t, a, b} (zero URLs / PII)
+  const storedRaw = sharedStorage.getItem(`${BATCH_PACER_STORAGE_KEY_PREFIX}parse`);
+  assert.ok(storedRaw, "exhausted parse pool must persist numeric snapshot");
+  const storedObj = JSON.parse(storedRaw);
+  assert.deepEqual(Object.keys(storedObj).sort(), ["a", "b", "t", "v"]);
+  assert.equal(storedRaw.includes("douyin"), false, "persisted snapshot must never contain URLs or PII");
+
+  // 200ms later, late Tab B1 opens fresh (missed all BroadcastChannel events) and runs 3 cold parse links
+  clockRef.now += 200;
+  const tabB1 = createLateCapableTab("B1", false);
+  tabB1.batch.startBatch(
+    [
+      "https://www.douyin.com/video/2222222222222222001",
+      "https://www.douyin.com/video/2222222222222222002",
+      "https://www.douyin.com/video/2222222222222222003",
+    ].join("\n"),
+  );
+  await waitUntil(() => !tabB1.batch.isRunning.value);
+  tabB1.coordinator.dispose();
+  assert.equal(tabB1.batch.stats.value.success, 3);
+  assert.equal(serverPools.parse.r429Rate, 0, "late Tab B must incur 0 rate-limit 429s after Tab A exhausted burst");
+  assert.equal(serverPools.parse.r429Conc, 0);
+
+  // 2. Non-retried `youtube_ejs`: Tab A exhausts 4 YouTube links & closes -> late Tab B runs 2 YouTube links with 100% success!
+  const tabA2 = createLateCapableTab("A2", true);
+  tabA2.batch.startBatch(
+    [
+      "https://youtu.be/aaaaaaaaaa1",
+      "https://youtu.be/aaaaaaaaaa2",
+      "https://youtu.be/aaaaaaaaaa3",
+      "https://youtu.be/aaaaaaaaaa4",
+    ].join("\n"),
+  );
+  await waitUntil(() => !tabA2.batch.isRunning.value);
+  tabA2.coordinator.dispose();
+
+  clockRef.now += 200;
+  const tabB2 = createLateCapableTab("B2", true);
+  tabB2.batch.startBatch(
+    [
+      "https://youtu.be/bbbbbbbbbb1",
+      "https://youtu.be/bbbbbbbbbb2",
+    ].join("\n"),
+  );
+  await waitUntil(() => !tabB2.batch.isRunning.value);
+  tabB2.coordinator.dispose();
+  assert.equal(tabB2.batch.stats.value.success, 2, "late Tab B YouTube batch must achieve 100% success (0 hard 429 failures)");
+  assert.equal(serverPools.youtube_ejs.r429Rate, 0);
+
+  // 3. Zero false throttling after cache hits: refill fully, Tab A3 runs 4 CACHED links -> storage cleans up -> Tab B3 runs 4 cold links with 0ms pacing wait!
+  clockRef.now += 60_000;
+  const tabA3 = createLateCapableTab("A3", false);
+  tabA3.batch.startBatch(
+    [
+      "https://www.douyin.com/video/cached00000000001",
+      "https://www.douyin.com/video/cached00000000002",
+      "https://www.douyin.com/video/cached00000000003",
+      "https://www.douyin.com/video/cached00000000004",
+    ].join("\n"),
+  );
+  await waitUntil(() => !tabA3.batch.isRunning.value);
+  tabA3.coordinator.dispose();
+  assert.equal(
+    sharedStorage.getItem(`${BATCH_PACER_STORAGE_KEY_PREFIX}parse`),
+    null,
+    "fully refunded cache hits must auto-clean persisted storage entry",
+  );
+
+  const beforeB3 = clockRef.now;
+  const tabB3 = createLateCapableTab("B3", false);
+  tabB3.batch.startBatch(
+    [
+      "https://www.douyin.com/video/3333333333333333001",
+      "https://www.douyin.com/video/3333333333333333002",
+      "https://www.douyin.com/video/3333333333333333003",
+      "https://www.douyin.com/video/3333333333333333004",
+    ].join("\n"),
+  );
+  await waitUntil(() => !tabB3.batch.isRunning.value);
+  tabB3.coordinator.dispose();
+  assert.equal(tabB3.batch.stats.value.success, 4);
+  assert.equal(
+    clockRef.now - beforeB3,
+    800,
+    "4 cold links after refunded cache hits must incur 0ms false pacing wait (4 * 200ms fetch only)",
+  );
+});
+
+test("R196-01: persisted storage validates TTL, clock skew, malformed JSON, storage SecurityError, and AbortSignal cancellation", async () => {
+  const clockRef = { now: 500_000 };
+  const pacer = makeFastPacer(clockRef);
+  const storage = createMemoryStorage();
+  const key = `${BATCH_PACER_STORAGE_KEY_PREFIX}parse`;
+
+  const coordinator = createBatchPoolCoordinator({
+    pacer,
+    now: () => clockRef.now,
+    sleep: async (ms, signal) => {
+      if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+      clockRef.now += ms;
+    },
+    webLocks: null,
+    createBroadcastChannel: null,
+    storage,
+  });
+
+  // 1. Corrupt JSON -> discarded & cleaned without error
+  storage.setItem(key, "{not-valid-json");
+  await coordinator.waitForPersistedPacing("parse");
+  assert.equal(storage.getItem(key), null);
+
+  // 2. Stale TTL (> 180s) -> discarded & cleaned with 0ms wait
+  storage.setItem(key, JSON.stringify({ v: 1, t: 0, a: clockRef.now - 200_000, b: clockRef.now + 5000 }));
+  const tBeforeStale = clockRef.now;
+  await coordinator.waitForPersistedPacing("parse");
+  assert.equal(clockRef.now, tBeforeStale);
+  assert.equal(storage.getItem(key), null);
+
+  // 3. Future clock skew (> 5s ahead) -> discarded & cleaned with 0ms wait
+  storage.setItem(key, JSON.stringify({ v: 1, t: 0, a: clockRef.now + 20_000, b: clockRef.now + 30_000 }));
+  const tBeforeFuture = clockRef.now;
+  await coordinator.waitForPersistedPacing("parse");
+  assert.equal(clockRef.now, tBeforeFuture);
+  assert.equal(storage.getItem(key), null);
+
+  // 4. AbortSignal during persisted cooldown wait rejects immediately
+  storage.setItem(key, JSON.stringify({ v: 1, t: 0, a: clockRef.now, b: clockRef.now + 10_000 }));
+  const abortCtrl = new AbortController();
+  const ticks = [];
+  const blockingCoord = createBatchPoolCoordinator({
+    pacer: makeFastPacer(clockRef),
+    now: () => clockRef.now,
+    sleep: async (_ms, signal) =>
+      new Promise((_res, rej) => {
+        signal?.addEventListener("abort", () => rej(signal.reason ?? new DOMException("Aborted", "AbortError")), {
+          once: true,
+        });
+      }),
+    webLocks: null,
+    createBroadcastChannel: null,
+    storage,
+  });
+  const waitP = blockingCoord.waitForPersistedPacing("parse", {
+    signal: abortCtrl.signal,
+    onWaitTick: (s) => ticks.push(s),
+  });
+  await waitUntil(() => ticks.length >= 1);
+  abortCtrl.abort(new DOMException("Stopped", "AbortError"));
+  await assert.rejects(() => waitP, (err) => err?.name === "AbortError");
+  blockingCoord.dispose();
+
+  // 5. Blocked storage (private mode / SecurityError / QuotaExceededError) degrades silently
+  const throwingStorage = {
+    getItem: () => {
+      throw new DOMException("SecurityError", "SecurityError");
+    },
+    setItem: () => {
+      throw new DOMException("QuotaExceededError", "QuotaExceededError");
+    },
+    removeItem: () => {
+      throw new DOMException("SecurityError", "SecurityError");
+    },
+  };
+  const safeCoord = createBatchPoolCoordinator({
+    pacer: makeFastPacer(clockRef),
+    webLocks: null,
+    createBroadcastChannel: null,
+    storage: throwingStorage,
+  });
+  safeCoord.notifyTokenConsumed("parse");
+  safeCoord.notifyRateLimited("parse", 5);
+  safeCoord.notifyTokenRefunded("parse");
+  await safeCoord.waitForPersistedPacing("parse");
+  safeCoord.dispose();
+  coordinator.dispose();
 });
