@@ -1,4 +1,4 @@
-import { computed, getCurrentScope, onScopeDispose, ref, shallowRef, type Ref } from "vue";
+import { computed, getCurrentScope, onScopeDispose, ref, shallowRef, watch, type Ref } from "vue";
 import { detectClientAssistedParseKind } from "../core/platformDomains";
 import {
   BATCH_MAX_URLS,
@@ -306,8 +306,33 @@ export function useBatchParser(options: UseBatchParserOptions) {
   let activeController: AbortController | null = null;
   let itemIdSeq = 0;
 
+  // Keep normal inputs (<= 4 KiB) 100% synchronous while lightly debouncing huge
+  // pasted text so rapid typing/editing never blocks the main thread per keystroke.
+  const PREVIEW_SYNC_CHAR_LIMIT = 4096;
+  const PREVIEW_DEBOUNCE_MS = 120;
+  const previewInput = shallowRef("");
+  let previewDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  watch(
+    rawInput,
+    (nextVal) => {
+      if (previewDebounceTimer !== null) {
+        clearTimeout(previewDebounceTimer);
+        previewDebounceTimer = null;
+      }
+      if (nextVal.length <= PREVIEW_SYNC_CHAR_LIMIT || !previewInput.value) {
+        previewInput.value = nextVal;
+        return;
+      }
+      previewDebounceTimer = setTimeout(() => {
+        previewDebounceTimer = null;
+        previewInput.value = rawInput.value;
+      }, PREVIEW_DEBOUNCE_MS);
+    },
+    { flush: "sync", immediate: true },
+  );
+
   const preview = computed<BatchExtractResult>(() =>
-    extractBatchUrls(rawInput.value, BATCH_MAX_URLS),
+    extractBatchUrls(previewInput.value, BATCH_MAX_URLS),
   );
 
   const currentExtContext = () => {
@@ -838,6 +863,11 @@ export function useBatchParser(options: UseBatchParserOptions) {
     if (typeof inputText === "string") {
       rawInput.value = inputText;
     }
+    if (previewDebounceTimer !== null) {
+      clearTimeout(previewDebounceTimer);
+      previewDebounceTimer = null;
+    }
+    previewInput.value = rawInput.value;
     const extracted = extractBatchUrls(rawInput.value, BATCH_MAX_URLS);
     if (extracted.items.length === 0) {
       return extracted;
@@ -979,6 +1009,10 @@ export function useBatchParser(options: UseBatchParserOptions) {
 
   if (getCurrentScope()) {
     onScopeDispose(() => {
+      if (previewDebounceTimer !== null) {
+        clearTimeout(previewDebounceTimer);
+        previewDebounceTimer = null;
+      }
       runSeq++;
       activeController?.abort();
       activeController = null;

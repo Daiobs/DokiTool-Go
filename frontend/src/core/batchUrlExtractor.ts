@@ -14,6 +14,11 @@ import {
 } from "./platformDomains";
 
 export const BATCH_MAX_URLS = 8 as const;
+export const BATCH_MAX_SCAN_CHARS = 120_000 as const;
+export const BATCH_MAX_SCAN_LINES = 1_500 as const;
+export const BATCH_MAX_OVERFLOW_STORE = 64 as const;
+export const BATCH_MAX_TRACKED_KEYS = 256 as const;
+const MAX_HEALED_LINE_LENGTH = 4096;
 
 export type BatchUrlWarningCode =
   | "likely_feed_or_profile"
@@ -32,11 +37,13 @@ export interface BatchExtractedItem {
 export interface BatchExtractResult {
   items: BatchExtractedItem[];
   overflowItems: BatchExtractedItem[];
+  overflowCount: number;
   duplicateCount: number;
   ignoredLineCount: number;
   healedWrapCount: number;
   totalUniqueCount: number;
   maxUrls: number;
+  inputTruncated: boolean;
 }
 
 const ZERO_WIDTH_RE = /[\u200B-\u200D\u200E\u200F\u2060\uFEFF]/g;
@@ -234,14 +241,26 @@ function stripTrailingPunctuation(raw: string): string {
 export function healHardWrappedText(rawText: string): {
   lines: string[];
   healedWrapCount: number;
+  inputTruncated: boolean;
 } {
-  const cleaned = String(rawText ?? "").replace(ZERO_WIDTH_RE, "");
-  if (!cleaned.trim()) return { lines: [], healedWrapCount: 0 };
+  let sourceText = String(rawText ?? "");
+  let inputTruncated = false;
+  if (sourceText.length > BATCH_MAX_SCAN_CHARS) {
+    inputTruncated = true;
+    const slice = sourceText.slice(0, BATCH_MAX_SCAN_CHARS);
+    const lastBreak = slice.lastIndexOf("\n");
+    sourceText = lastBreak > 0 ? slice.slice(0, lastBreak) : slice;
+  }
+  const cleaned = sourceText.replace(ZERO_WIDTH_RE, "");
+  if (!cleaned.trim()) {
+    return { lines: [], healedWrapCount: 0, inputTruncated };
+  }
 
   const rawLines = cleaned.split(/\r?\n/);
   const healed: string[] = [];
   let healedWrapCount = 0;
   let sawBlankLine = false;
+  let nonEmptySeen = 0;
 
   for (const rawLine of rawLines) {
     const line = rawLine.trim();
@@ -250,77 +269,88 @@ export function healHardWrappedText(rawText: string): {
       continue;
     }
 
+    if (nonEmptySeen >= BATCH_MAX_SCAN_LINES) {
+      inputTruncated = true;
+      break;
+    }
+    nonEmptySeen++;
+
     if (healed.length > 0 && !sawBlankLine) {
       const prev = healed[healed.length - 1];
-      const tailMatch = LINE_ENDS_WITH_URL_RE.exec(prev);
       if (
-        tailMatch &&
-        !STARTS_WITH_NEW_URL_RE.test(line) &&
-        !CONTAINS_SEPARATE_URL_RE.test(line)
+        prev.length <= MAX_HEALED_LINE_LENGTH &&
+        line.length <= MAX_HEALED_LINE_LENGTH &&
+        prev.length + line.length <= MAX_HEALED_LINE_LENGTH
       ) {
-        const prevUrl = tailMatch[0];
-        const prevHasQuery = prevUrl.includes("?");
-        const prevEndsQueryStartOrSep = /[?&]$/.test(prevUrl);
-        const prevEndsAssignOrPct = /[=%]$/.test(prevUrl);
-        const prevEndsSlash = prevUrl.endsWith("/");
-        const isPureUrlLine =
-          PURE_URL_CONTINUATION_LINE_RE.test(line) && !line.includes("://");
-
-        // 1. Wrap right before `?key=value` on a URL without query yet
-        const nextStartsNewQuery =
-          !prevHasQuery && /^\?[A-Za-z0-9_.-]+=[^\s<>"']*/.test(line);
-
-        // 2. Wrap right after `?` or `&` (e.g. `.../item/<id>?\nsource=webshare&xsec_token=...`)
-        const nextStartsQueryPair =
-          prevEndsQueryStartOrSep &&
-          /^(?:&?[A-Za-z0-9_.-]+=[^\s<>"']*)/.test(line);
-
-        // 3. Wrap right before `&key=value` when previous URL already has `?`
-        const nextStartsAmpParam =
-          prevHasQuery && /^&[A-Za-z0-9_.-]+=[^\s<>"']*/.test(line);
-
-        // 4. Wrap right after `=` or `%` (query value split onto next line)
-        const nextContinuesAfterAssignOrPct =
-          prevEndsAssignOrPct &&
-          (isPureUrlLine ||
-            /^[A-Za-z0-9._~%+=-]+&[A-Za-z0-9_.-]+=/.test(line) ||
-            /^[A-Za-z0-9._~%+=-]{4,}(?=$|[\s\p{Script=Han}\p{Extended_Pictographic}])/u.test(
-              line,
-            ));
-
-        // 5. Wrap mid-query-value across 2+ lines (e.g. long xsec_token split mid-token)
-        const nextContinuesMidQueryValue =
-          prevHasQuery &&
-          !prevEndsQueryStartOrSep &&
-          (/^[A-Za-z0-9._~%+-]+(?:&[A-Za-z0-9_.-]+=|[A-Za-z0-9._~%+-]*=&[A-Za-z0-9_.-]+=)/.test(
-            line,
-          ) ||
-            (isPureUrlLine &&
-              /[A-Za-z0-9_.-]=[^&]*$/.test(prevUrl) &&
-              /^[A-Za-z0-9._~%+-]{6,}={1,2}$/.test(line)));
-
-        // 6. Wrap right after `/` ONLY for pure path+query or collection-ID continuations
-        //    (never merge a normal completed link like `https://v.douyin.com/abc/` with
-        //     a following share snippet, date code `09/23 a@b.c`, or plain prose!)
-        const nextContinuesAfterSlash =
-          prevEndsSlash &&
-          isPureUrlLine &&
-          (/^\?[A-Za-z0-9_.-]+=/.test(line) ||
-            /^[A-Za-z0-9._~%+-]+\?[A-Za-z0-9_.-]+=/.test(line) ||
-            (PATH_COLLECTION_TAIL_RE.test(prevUrl) &&
-              /^[A-Za-z0-9_-]{6,64}(?:\/|\?|$)/.test(line)));
-
+        const tailMatch = LINE_ENDS_WITH_URL_RE.exec(prev);
         if (
-          nextStartsNewQuery ||
-          nextStartsQueryPair ||
-          nextStartsAmpParam ||
-          nextContinuesAfterAssignOrPct ||
-          nextContinuesMidQueryValue ||
-          nextContinuesAfterSlash
+          tailMatch &&
+          !STARTS_WITH_NEW_URL_RE.test(line) &&
+          !CONTAINS_SEPARATE_URL_RE.test(line)
         ) {
-          healed[healed.length - 1] = `${prev}${line}`;
-          healedWrapCount++;
-          continue;
+          const prevUrl = tailMatch[0];
+          const prevHasQuery = prevUrl.includes("?");
+          const prevEndsQueryStartOrSep = /[?&]$/.test(prevUrl);
+          const prevEndsAssignOrPct = /[=%]$/.test(prevUrl);
+          const prevEndsSlash = prevUrl.endsWith("/");
+          const isPureUrlLine =
+            PURE_URL_CONTINUATION_LINE_RE.test(line) && !line.includes("://");
+
+          // 1. Wrap right before `?key=value` on a URL without query yet
+          const nextStartsNewQuery =
+            !prevHasQuery && /^\?[A-Za-z0-9_.-]+=[^\s<>"']*/.test(line);
+
+          // 2. Wrap right after `?` or `&` (e.g. `.../item/<id>?\nsource=webshare&xsec_token=...`)
+          const nextStartsQueryPair =
+            prevEndsQueryStartOrSep &&
+            /^(?:&?[A-Za-z0-9_.-]+=[^\s<>"']*)/.test(line);
+
+          // 3. Wrap right before `&key=value` when previous URL already has `?`
+          const nextStartsAmpParam =
+            prevHasQuery && /^&[A-Za-z0-9_.-]+=[^\s<>"']*/.test(line);
+
+          // 4. Wrap right after `=` or `%` (query value split onto next line)
+          const nextContinuesAfterAssignOrPct =
+            prevEndsAssignOrPct &&
+            (isPureUrlLine ||
+              /^[A-Za-z0-9._~%+=-]+&[A-Za-z0-9_.-]+=/.test(line) ||
+              /^[A-Za-z0-9._~%+=-]{4,}(?=$|[\s\p{Script=Han}\p{Extended_Pictographic}])/u.test(
+                line,
+              ));
+
+          // 5. Wrap mid-query-value across 2+ lines (e.g. long xsec_token split mid-token).
+          //    Strictly linear-time regex (no overlapping quantifiers -> zero ReDoS risk).
+          const nextContinuesMidQueryValue =
+            prevHasQuery &&
+            !prevEndsQueryStartOrSep &&
+            (/^[A-Za-z0-9._~%+-]+=?&[A-Za-z0-9_.-]+=/.test(line) ||
+              (isPureUrlLine &&
+                /[A-Za-z0-9_.-]=[^&]*$/.test(prevUrl) &&
+                /^[A-Za-z0-9._~%+-]{6,}={1,2}$/.test(line)));
+
+          // 6. Wrap right after `/` ONLY for pure path+query or collection-ID continuations
+          //    (never merge a normal completed link like `https://v.douyin.com/abc/` with
+          //     a following share snippet, date code `09/23 a@b.c`, or plain prose!)
+          const nextContinuesAfterSlash =
+            prevEndsSlash &&
+            isPureUrlLine &&
+            (/^\?[A-Za-z0-9_.-]+=/.test(line) ||
+              /^[A-Za-z0-9._~%+-]+\?[A-Za-z0-9_.-]+=/.test(line) ||
+              (PATH_COLLECTION_TAIL_RE.test(prevUrl) &&
+                /^[A-Za-z0-9_-]{6,64}(?:\/|\?|$)/.test(line)));
+
+          if (
+            nextStartsNewQuery ||
+            nextStartsQueryPair ||
+            nextStartsAmpParam ||
+            nextContinuesAfterAssignOrPct ||
+            nextContinuesMidQueryValue ||
+            nextContinuesAfterSlash
+          ) {
+            healed[healed.length - 1] = `${prev}${line}`;
+            healedWrapCount++;
+            continue;
+          }
         }
       }
     }
@@ -329,7 +359,7 @@ export function healHardWrappedText(rawText: string): {
     healed.push(line);
   }
 
-  return { lines: healed, healedWrapCount };
+  return { lines: healed, healedWrapCount, inputTruncated };
 }
 
 function validateAndParseHttpUrl(raw: string): { parsed: URL; cleanUrl: string } | null {
@@ -713,15 +743,23 @@ function extractCandidatesFromLine(line: string): string[] {
     found.push({ index: start, value: match[0] });
   }
 
+  let rangeIdx = 0;
   for (const match of line.matchAll(SCHEMELESS_PLATFORM_URL_RE)) {
     const bare = match[1];
     if (!bare) continue;
     const matchStart = match.index ?? 0;
     const bareStart = matchStart + (match[0].length - bare.length);
     const bareEnd = bareStart + bare.length;
-    const overlapsExplicit = explicitRanges.some(
-      ([s, e]) => bareStart >= s && bareEnd <= e,
-    );
+    while (
+      rangeIdx < explicitRanges.length &&
+      explicitRanges[rangeIdx][1] <= bareStart
+    ) {
+      rangeIdx++;
+    }
+    const overlapsExplicit =
+      rangeIdx < explicitRanges.length &&
+      bareStart >= explicitRanges[rangeIdx][0] &&
+      bareEnd <= explicitRanges[rangeIdx][1];
     if (overlapsExplicit) continue;
     const prefix = line.slice(Math.max(0, bareStart - 8), bareStart);
     if (/:\/\/$/i.test(prefix)) continue;
@@ -733,29 +771,63 @@ function extractCandidatesFromLine(line: string): string[] {
 }
 
 /**
+ * Decides whether a later duplicate candidate carries strictly richer access
+ * context than an earlier candidate with the same canonical `dedupeKey`.
+ *
+ * Currently scoped strictly to Xiaohongshu `xsec_token` presence:
+ * - Earlier missing `xsec_token` + later carrying non-empty `xsec_token` -> upgrade in place.
+ * - Earlier already carrying `xsec_token` (or both carrying different tokens) -> keep first-seen
+ *   deterministically without guessing token freshness or modifying signed query parameters.
+ */
+function shouldPreferDuplicateCandidate(
+  existing: BatchExtractedItem,
+  candidate: BatchExtractedItem,
+): boolean {
+  if (
+    existing.platform === "xiaohongshu" &&
+    candidate.platform === "xiaohongshu"
+  ) {
+    const existingMissingToken = existing.warnings.includes(
+      "xhs_missing_xsec_token",
+    );
+    const candidateMissingToken = candidate.warnings.includes(
+      "xhs_missing_xsec_token",
+    );
+    return existingMissingToken && !candidateMissingToken;
+  }
+  return false;
+}
+
+/**
  * Extracts, heals hard wraps, validates, and deduplicates share links from
- * multi-line pasted text, enforcing the hard batch cap (`maxUrls = 8`).
+ * multi-line pasted text, enforcing the hard batch cap (`maxUrls = 8`) while
+ * keeping scan time and memory strictly bounded on huge pasted inputs.
  */
 export function extractBatchUrls(
   rawText: string,
   maxUrls: number = BATCH_MAX_URLS,
 ): BatchExtractResult {
   const safeMax = Math.max(1, Math.min(BATCH_MAX_URLS, Math.floor(maxUrls)));
-  const { lines, healedWrapCount } = healHardWrappedText(rawText);
+  const { lines, healedWrapCount, inputTruncated } = healHardWrappedText(rawText);
   if (lines.length === 0) {
     return {
       items: [],
       overflowItems: [],
+      overflowCount: 0,
       duplicateCount: 0,
       ignoredLineCount: 0,
       healedWrapCount: 0,
       totalUniqueCount: 0,
       maxUrls: safeMax,
+      inputTruncated,
     };
   }
 
-  const allUnique: BatchExtractedItem[] = [];
-  const seenKeys = new Set<string>();
+  const items: BatchExtractedItem[] = [];
+  const overflowItems: BatchExtractedItem[] = [];
+  const seenIndexByKey = new Map<string, number>();
+  let totalUniqueCount = 0;
+  let overflowCount = 0;
   let duplicateCount = 0;
   let ignoredLineCount = 0;
 
@@ -771,11 +843,37 @@ export function extractBatchUrls(
       const matched = matchBatchCandidateUrl(candidate);
       if (!matched) continue;
       matchedAnyInLine = true;
-      if (seenKeys.has(matched.dedupeKey)) {
+      const existingIdx = seenIndexByKey.get(matched.dedupeKey);
+      if (existingIdx !== undefined) {
         duplicateCount++;
+        if (existingIdx < items.length) {
+          if (shouldPreferDuplicateCandidate(items[existingIdx], matched)) {
+            items[existingIdx] = matched;
+          }
+        } else {
+          const overflowIdx = existingIdx - items.length;
+          if (
+            overflowIdx < overflowItems.length &&
+            shouldPreferDuplicateCandidate(overflowItems[overflowIdx], matched)
+          ) {
+            overflowItems[overflowIdx] = matched;
+          }
+        }
       } else {
-        seenKeys.add(matched.dedupeKey);
-        allUnique.push(matched);
+        const assignedIdx = totalUniqueCount;
+        totalUniqueCount++;
+        if (items.length < safeMax) {
+          items.push(matched);
+          seenIndexByKey.set(matched.dedupeKey, assignedIdx);
+        } else {
+          overflowCount++;
+          if (overflowItems.length < BATCH_MAX_OVERFLOW_STORE) {
+            overflowItems.push(matched);
+          }
+          if (seenIndexByKey.size < BATCH_MAX_TRACKED_KEYS) {
+            seenIndexByKey.set(matched.dedupeKey, assignedIdx);
+          }
+        }
       }
     }
 
@@ -785,12 +883,14 @@ export function extractBatchUrls(
   }
 
   return {
-    items: allUnique.slice(0, safeMax),
-    overflowItems: allUnique.slice(safeMax),
+    items,
+    overflowItems,
+    overflowCount,
     duplicateCount,
     ignoredLineCount,
     healedWrapCount,
-    totalUniqueCount: allUnique.length,
+    totalUniqueCount,
     maxUrls: safeMax,
+    inputTruncated,
   };
 }

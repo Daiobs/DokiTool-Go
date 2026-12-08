@@ -6,6 +6,9 @@ import { fileURLToPath } from "node:url";
 import { createSSRApp, h, ref } from "vue";
 import { renderToString } from "vue/server-renderer";
 import {
+  BATCH_MAX_OVERFLOW_STORE,
+  BATCH_MAX_SCAN_CHARS,
+  BATCH_MAX_SCAN_LINES,
   BATCH_MAX_URLS,
   extractBatchUrls,
   healHardWrappedText,
@@ -2900,4 +2903,134 @@ test("P2-187-3: App.vue clears initialBatchInput on consume and route exit; exte
     /context\?\.snapshot\?\.version\s*\?\?\s*videoStore\.resultVersion/,
     "tryDelegateSwFallbackExtensionDirect must prefer context.snapshot.version over videoStore.resultVersion",
   );
+});
+
+test("R187-01: Xiaohongshu dedup upgrades tokenless duplicate in place without mutating signed URLs across all 5 edge cases", () => {
+  const noteId = "6a0d9ad20000000006037a46";
+  const bareUrl = `https://www.xiaohongshu.com/explore/${noteId}`;
+  const emptyTokenUrl = `https://www.xiaohongshu.com/explore/${noteId}?xsec_token=`;
+  const tokenUrlA = `https://www.xiaohongshu.com/discovery/item/${noteId}?source=webshare&xsec_token=AB0e8Y7kJEvOsA5Ou79MLy92FA0G51sLTVTrsykTlyLmU=&xsec_source=pc_share`;
+  const tokenUrlB = `https://www.xiaohongshu.com/explore/${noteId}?xsec_token=CD9x1Z2kJEvOsA5Ou79MLy92FA0G51sLTVTrsykTlyLmU=&xsec_source=app_share`;
+  const shortUrl = "http://xhslink.com/a/K9xAbCdEfGh";
+
+  // Case 1: First has no xsec_token, second has full xsec_token -> upgrade in place, keep original signed query verbatim, clear warning
+  const c1 = extractBatchUrls(`${bareUrl}\n${tokenUrlA}`);
+  assert.equal(c1.items.length, 1);
+  assert.equal(c1.duplicateCount, 1);
+  assert.equal(c1.items[0].url, tokenUrlA, "must upgrade to full xsec_token URL verbatim");
+  assert.deepEqual(c1.items[0].warnings, [], "xhs_missing_xsec_token warning must clear after upgrade");
+
+  // Also covers empty `xsec_token=` upgraded by non-empty token
+  const c1Empty = extractBatchUrls(`${emptyTokenUrl}\n${tokenUrlA}`);
+  assert.equal(c1Empty.items.length, 1);
+  assert.equal(c1Empty.items[0].url, tokenUrlA);
+  assert.deepEqual(c1Empty.items[0].warnings, []);
+
+  // Case 2: First has xsec_token, second has no token -> keep first untouched
+  const c2 = extractBatchUrls(`${tokenUrlA}\n${bareUrl}`);
+  assert.equal(c2.items.length, 1);
+  assert.equal(c2.duplicateCount, 1);
+  assert.equal(c2.items[0].url, tokenUrlA);
+  assert.deepEqual(c2.items[0].warnings, []);
+
+  // Case 3: Both carry different tokens -> deterministically keep first without guessing validity or rewriting URL
+  const c3 = extractBatchUrls(`${tokenUrlA}\n${tokenUrlB}`);
+  assert.equal(c3.items.length, 1);
+  assert.equal(c3.duplicateCount, 1);
+  assert.equal(c3.items[0].url, tokenUrlA, "when both duplicates carry xsec_token, must keep first deterministically");
+
+  // Case 4a: Duplicate at the 8-item cap edge — tokenless XHS at slot #1, 7 other URLs fill cap 8, tokenized XHS at line #9
+  const filler7 = Array.from(
+    { length: 7 },
+    (_, i) => `https://www.douyin.com/video/${7323177294577552660n + BigInt(i)}`,
+  );
+  const c4a = extractBatchUrls([bareUrl, ...filler7, tokenUrlA].join("\n"));
+  assert.equal(c4a.items.length, 8);
+  assert.equal(c4a.overflowCount, 0, "upgrading an existing item in top-8 must not create an overflow entry");
+  assert.equal(c4a.duplicateCount, 1);
+  assert.equal(c4a.items[0].url, tokenUrlA, "slot #1 must be upgraded in place preserving original queue order");
+  assert.equal(c4a.items[1].url, filler7[0]);
+  assert.deepEqual(c4a.items[0].warnings, []);
+
+  // Case 4b: Duplicate in overflow beyond 8-item cap (slot #9 tokenless, line #10 tokenized)
+  const filler8 = [
+    ...filler7,
+    "https://www.douyin.com/video/7323177294577552699",
+  ];
+  const c4b = extractBatchUrls([...filler8, bareUrl, tokenUrlA].join("\n"));
+  assert.equal(c4b.items.length, 8);
+  assert.equal(c4b.overflowCount, 1);
+  assert.equal(c4b.overflowItems.length, 1);
+  assert.equal(c4b.overflowItems[0].url, tokenUrlA);
+  assert.equal(c4b.duplicateCount, 1);
+
+  // Case 5: Short xhslink.com URL + expanded full URL coexist without false merging (client has no network expansion)
+  const c5 = extractBatchUrls(`${shortUrl}\n${tokenUrlA}`);
+  assert.equal(c5.items.length, 2);
+  assert.equal(c5.duplicateCount, 0);
+  assert.equal(c5.items[0].dedupeKey, "xiaohongshu:short:a/K9xAbCdEfGh");
+  assert.equal(c5.items[1].dedupeKey, `xiaohongshu:note:${noteId}`);
+  assert.deepEqual(c5.items[0].warnings, []);
+});
+
+test("R187-02: extractBatchUrls stays linear and memory-bounded under ReDoS probes, huge wrap chains, and 10,000-link pastes", () => {
+  // 1. ReDoS probe: URL with query followed by 40,000 ASCII chars without `=&` must finish in < 50ms (was ~770ms+)
+  const redosPayload =
+    "https://www.xiaohongshu.com/explore/6a0d9ad20000000006037a46?a=1\n" +
+    "a".repeat(40_000) +
+    "!";
+  const t0 = performance.now();
+  const rRedos = extractBatchUrls(redosPayload);
+  const redosMs = performance.now() - t0;
+  assert.equal(rRedos.items.length, 1);
+  assert.ok(redosMs < 80, `ReDoS probe took ${redosMs.toFixed(1)}ms (expected linear < 80ms)`);
+
+  // 2. Massive hard-wrap chain (5,000 lines) is capped cleanly by MAX_HEALED_LINE_LENGTH and scan line limit
+  const wrapChain = [
+    "https://www.xiaohongshu.com/explore/6a0d9ad20000000006037a46?",
+    ...Array.from({ length: 5000 }, (_, i) => `&k${i}=v${i}`),
+  ].join("\n");
+  const t1 = performance.now();
+  const rWrap = extractBatchUrls(wrapChain);
+  const wrapMs = performance.now() - t1;
+  assert.equal(rWrap.inputTruncated, true);
+  assert.ok(wrapMs < 150, `wrapChain took ${wrapMs.toFixed(1)}ms (expected bounded < 150ms)`);
+
+  // 3. 10,000 candidate links: bounded scan + bounded overflowItems array (<= BATCH_MAX_OVERFLOW_STORE) + accurate overflowCount
+  const links10k = Array.from(
+    { length: 10_000 },
+    (_, i) => `https://www.douyin.com/video/${7000000000000000000n + BigInt(i)}`,
+  ).join("\n");
+  assert.ok(links10k.length > BATCH_MAX_SCAN_CHARS);
+  const t2 = performance.now();
+  const r10k = extractBatchUrls(links10k);
+  const links10kMs = performance.now() - t2;
+  assert.equal(r10k.items.length, 8);
+  assert.equal(r10k.inputTruncated, true);
+  assert.ok(
+    r10k.overflowItems.length <= BATCH_MAX_OVERFLOW_STORE,
+    `overflowItems must be capped at ${BATCH_MAX_OVERFLOW_STORE}, got ${r10k.overflowItems.length}`,
+  );
+  assert.ok(r10k.overflowCount > BATCH_MAX_OVERFLOW_STORE, "overflowCount preserves scanned excess count");
+  assert.ok(links10kMs < 150, `10k links scan took ${links10kMs.toFixed(1)}ms (expected bounded < 150ms)`);
+
+  // 4. Mid-query-value hard wrap healing still works accurately after linear regex fix
+  const wrappedMidToken = [
+    "https://www.xiaohongshu.com/discovery/item/6a0d9ad20000000006037a46?source=webshare&xsec_token=AB0e8Y7kJEvOsA5",
+    "Ou79MLy92FA0G51sLTVTrsykTlyLmU=&xsec_source=pc_share",
+  ].join("\n");
+  const rMid = extractBatchUrls(wrappedMidToken);
+  assert.equal(rMid.healedWrapCount, 1);
+  assert.equal(rMid.items.length, 1);
+  assert.equal(
+    rMid.items[0].url,
+    "https://www.xiaohongshu.com/discovery/item/6a0d9ad20000000006037a46?source=webshare&xsec_token=AB0e8Y7kJEvOsA5Ou79MLy92FA0G51sLTVTrsykTlyLmU=&xsec_source=pc_share",
+  );
+  assert.deepEqual(rMid.items[0].warnings, []);
+
+  // 5. Line-limit truncation (> BATCH_MAX_SCAN_LINES short lines)
+  const manyShortLines = Array.from({ length: BATCH_MAX_SCAN_LINES + 500 }, () => "noise").join("\n");
+  const rLines = extractBatchUrls(manyShortLines);
+  assert.equal(rLines.inputTruncated, true);
+  assert.equal(rLines.items.length, 0);
 });

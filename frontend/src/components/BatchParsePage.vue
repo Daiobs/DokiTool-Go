@@ -135,6 +135,7 @@ const textareaRef = ref<HTMLTextAreaElement | null>(null);
 const exportFormat = ref<"urls" | "markdown" | "aria2">("urls");
 const sendingAllToExtension = ref(false);
 const brokenCovers = ref<Record<string, boolean>>({});
+let batchSessionGen = 0;
 let isUnmounted = false;
 if (getCurrentScope()) {
   onScopeDispose(() => {
@@ -155,6 +156,10 @@ const extensionDownloadableItems = computed(() =>
       it.analysis &&
       it.analysis.canExtensionDownload,
   ),
+);
+
+const previewOverflowCount = computed(
+  () => preview.value.overflowCount ?? preview.value.overflowItems.length,
 );
 
 const previewHasXhsTokenWarning = computed(() =>
@@ -255,6 +260,7 @@ const statusFilterChips = computed<
 
 function handleStart(): void {
   if (!props.isReady || isRunning.value) return;
+  batchSessionGen++;
   brokenCovers.value = {};
   const result = startBatch();
   if (result.items.length === 0) {
@@ -268,12 +274,14 @@ function handleStart(): void {
     textareaRef.value?.focus();
     return;
   }
-  if (result.overflowItems.length > 0) {
+  const extraCount = result.overflowCount ?? result.overflowItems.length;
+  if (extraCount > 0 || result.inputTruncated) {
+    const suffix = result.inputTruncated ? "+" : "";
     emit(
       "show-toast",
       isEn.value
-        ? `Batch limit is ${BATCH_MAX_URLS} links: queued the first ${BATCH_MAX_URLS} and ignored ${result.overflowItems.length}.`
-        : `单批最多支持 ${BATCH_MAX_URLS} 条链接，已自动解析前 ${BATCH_MAX_URLS} 条并忽略其余 ${result.overflowItems.length} 条`,
+        ? `Batch limit is ${BATCH_MAX_URLS} links: queued the first ${BATCH_MAX_URLS} and ignored ${extraCount}${suffix}.`
+        : `单批最多支持 ${BATCH_MAX_URLS} 条链接，已自动解析前 ${BATCH_MAX_URLS} 条并忽略其余 ${extraCount}${suffix} 条`,
       "info",
       4500,
     );
@@ -430,12 +438,13 @@ async function handleSendAllToExtension(): Promise<void> {
     return;
   }
 
+  const dispatchGen = batchSessionGen;
   sendingAllToExtension.value = true;
   let sent = 0;
   let skippedNonWhitelisted = 0;
   try {
     for (const item of targets) {
-      if (isUnmounted) break;
+      if (isUnmounted || dispatchGen !== batchSessionGen) break;
       if (!item.media || !item.analysis) continue;
       const accepted = await new Promise<boolean>((resolve) => {
         emit("download-batch-media", {
@@ -446,11 +455,11 @@ async function handleSendAllToExtension(): Promise<void> {
           onDone: (ok) => resolve(ok),
         });
       });
-      if (isUnmounted) break;
+      if (isUnmounted || dispatchGen !== batchSessionGen) break;
       if (accepted) sent++;
       else skippedNonWhitelisted++;
     }
-    if (isUnmounted) return;
+    if (isUnmounted || dispatchGen !== batchSessionGen) return;
     if (sent > 0 && skippedNonWhitelisted > 0) {
       emit(
         "show-toast",
@@ -563,6 +572,7 @@ function mediaKindBadge(item: BatchQueueItem): string {
 }
 
 function handleClearAll(): void {
+  batchSessionGen++;
   brokenCovers.value = {};
   clearAll();
 }
@@ -711,7 +721,7 @@ function markCoverBroken(id: string): void {
             data-batch-detected-count
             :class="[
               'inline-flex items-center px-2 py-0.5 rounded-full font-medium',
-              preview.overflowItems.length > 0
+              previewOverflowCount > 0 || preview.inputTruncated
                 ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
                 : preview.items.length > 0
                   ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300'
@@ -791,13 +801,23 @@ function markCoverBroken(id: string): void {
           }}
         </span>
         <span
-          v-if="preview.overflowItems.length > 0"
+          v-if="previewOverflowCount > 0"
           class="inline-flex items-center px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300 font-medium"
         >
           {{
             isEn
-              ? `Cap ${BATCH_MAX_URLS}: ${preview.overflowItems.length} extra link(s) ignored`
-              : `超出 ${BATCH_MAX_URLS} 条上限，将忽略后 ${preview.overflowItems.length} 条`
+              ? `Cap ${BATCH_MAX_URLS}: ${previewOverflowCount}${preview.inputTruncated ? "+" : ""} extra link(s) ignored`
+              : `超出 ${BATCH_MAX_URLS} 条上限，将忽略后 ${previewOverflowCount}${preview.inputTruncated ? "+" : ""} 条`
+          }}
+        </span>
+        <span
+          v-if="preview.inputTruncated"
+          class="inline-flex items-center px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300"
+        >
+          {{
+            isEn
+              ? "Large input truncated during preview scan (first 8 valid links still queued)"
+              : "粘贴内容较长，预检仅扫描前部内容（前 8 条有效链接正常解析）"
           }}
         </span>
         <span
