@@ -2,7 +2,7 @@ import { probeNative, handoffNative } from "./native";
 import { downloadBlob } from "./blob";
 import { downloadStreaming } from "./streaming";
 import { extensionOf, extensionsFor, mediaUrl } from "./file";
-import { StreamingUnavailableError, type DownloadObserver, type DownloadRequest, type DownloadSnapshot } from "./types";
+import { StreamingPreStartError, StreamingUnavailableError, type DownloadObserver, type DownloadRequest, type DownloadSnapshot, type SourceProbe } from "./types";
 
 const transports = { probeNative, handoffNative, downloadStreaming, downloadBlob };
 type Transports = typeof transports;
@@ -73,33 +73,73 @@ export function createDownloadManager(implementations: Transports = transports) 
         publish(manual);
         return manual;
       }
-      // The format check may already have examined this exact complete GET response.
-      // Never infer native eligibility from a partial/failed probe or another source.
-      const attachment = request.probe?.url === mediaUrl(request.url)
-        ? request.probe.attachment : await implementations.probeNative(request, signal);
-      signal.throwIfAborted();
-      // A native handoff can't change the CDN's filename after the browser takes over.
-      if (attachment && (!request.formatMime || extensionsFor(request.formatMime).includes(extensionOf(attachment.filename)))) {
-        implementations.handoffNative(attachment.url, attachment.filename);
-        const result: DownloadSnapshot = { ...snapshot, ...attachment, transport: "browser_native", status: "handed-off" };
-        publish(result);
-        return result;
+      const tryHandoffEligibleAttachment = (
+        attachment: SourceProbe["attachment"],
+      ): DownloadSnapshot | null => {
+        // A native handoff can't change the CDN's filename after the browser takes over.
+        if (
+          attachment &&
+          (!request.formatMime ||
+            extensionsFor(request.formatMime).includes(
+              extensionOf(attachment.filename),
+            ))
+        ) {
+          implementations.handoffNative(attachment.url, attachment.filename);
+          const result: DownloadSnapshot = {
+            ...snapshot,
+            ...attachment,
+            transport: "browser_native",
+            status: "handed-off",
+          };
+          publish(result);
+          return result;
+        }
+        return null;
+      };
+
+      const targetUrl = mediaUrl(request.url);
+      const hasMatchingCompleteProbe = request.probe?.url === targetUrl;
+      // Fast path (0 extra network requests): if an earlier complete HTTP 200
+      // probe for this exact URL already confirmed an eligible attachment, hand
+      // it off directly without starting SW or buffering in Blob.
+      if (hasMatchingCompleteProbe) {
+        const handedOff = tryHandoffEligibleAttachment(request.probe!.attachment);
+        if (handedOff) return handedOff;
       }
+
+      // Streaming-first: go straight to Service Worker streaming without firing a
+      // redundant unbounded full GET (`probeNative`) ahead of every Web download.
       try {
         return await implementations.downloadStreaming(request, signal, publish);
       } catch (error) {
         if (error instanceof Error && error.name === "StreamingStateUnknownError") throw error;
         signal.throwIfAborted();
+        if (error instanceof Error && error.name === "AbortError") throw error;
+        const isStreamingUnavailable = error instanceof StreamingUnavailableError;
+        const isPreStartFailure = error instanceof StreamingPreStartError;
         // A failed source, a lost START acknowledgement or an interrupted stream
         // is never permission to create a second download behind the user's back.
-        if (!(error instanceof StreamingUnavailableError)) throw error;
-        if (options?.onStreamingUnavailable) {
+        if (!isStreamingUnavailable && !isPreStartFailure) throw error;
+        if (isStreamingUnavailable && options?.onStreamingUnavailable) {
           const delegated = await options.onStreamingUnavailable();
           if (delegated) {
             return { ...snapshot, status: "handed-off" };
           }
           signal.throwIfAborted();
         }
+        // Before START no SW download was initiated, so checking for a verified
+        // native attachment cannot cause a duplicate transfer and preserves native
+        // attachment eligibility across both capability and pre-START setup failures.
+        if (!hasMatchingCompleteProbe) {
+          const attachment = await implementations.probeNative(request, signal);
+          signal.throwIfAborted();
+          const handedOff = tryHandoffEligibleAttachment(attachment);
+          if (handedOff) return handedOff;
+        }
+        // Only genuine streaming capability/policy unavailability permits falling
+        // back to RAM-buffered Blob; operational pre-START SW failures rethrow the
+        // original error when no native attachment is available.
+        if (!isStreamingUnavailable) throw error;
         return await implementations.downloadBlob(request, signal, publish);
       }
     } catch (error) {

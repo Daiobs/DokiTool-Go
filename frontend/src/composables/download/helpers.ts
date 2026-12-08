@@ -587,7 +587,7 @@ export function createSnapshotHelpers(deps: {
         variant.delivery.kind === "pair" &&
         variant.delivery.resources.some(
           (res) =>
-            res.id === snapshot.resource!.id ||
+            res.id === snapshot.resource!.id &&
             res.role === snapshot.resource!.role,
         )
       );
@@ -764,6 +764,38 @@ export function createSnapshotHelpers(deps: {
     }
   }
 
+  function expectedRefreshTargetKind(
+    snapshot: ItemSnapshot,
+  ): "file" | "hls" | "segments" | "pair" | null {
+    if (!readyItem(snapshot.item)) return null;
+    const variantId =
+      snapshot.choice?.variant_id || snapshot.item.default?.variant_id;
+    const variant = variantId
+      ? snapshot.item.variants.find((candidate) => candidate.id === variantId)
+      : undefined;
+    if (!readyVariant(variant)) return null;
+    if (snapshot.resource) {
+      if (variant.delivery.kind !== "pair") return null;
+      const resource = variant.delivery.resources.find(
+        (candidate) =>
+          candidate.id === snapshot.resource!.id &&
+          candidate.role === snapshot.resource!.role,
+      );
+      if (!resource) return null;
+      const kind = resource.delivery.kind;
+      return kind === "file" || kind === "hls" || kind === "segments"
+        ? kind
+        : null;
+    }
+    const kind = variant.delivery.kind;
+    return kind === "file" ||
+      kind === "hls" ||
+      kind === "segments" ||
+      kind === "pair"
+      ? kind
+      : null;
+  }
+
   async function resolvedTarget(
     snapshot: ItemSnapshot,
     signal: AbortSignal,
@@ -774,13 +806,15 @@ export function createSnapshotHelpers(deps: {
     checkAbort(signal);
     let item = snapshot.item;
     let target = snapshotTarget(snapshot, item);
+    const initialKind = target.kind;
     if (
       refresh ||
-      target.kind === "needs_resolve" ||
-      target.kind === "needs_refresh"
+      initialKind === "needs_resolve" ||
+      initialKind === "needs_refresh"
     ) {
       if (refresh && !refreshable(snapshot))
         throw new Error(t("err_refresh_missing_entry"));
+      const expectedKind = expectedRefreshTargetKind(snapshot);
       item = await refreshSnapshotItem(
         snapshot,
         signal,
@@ -788,8 +822,17 @@ export function createSnapshotHelpers(deps: {
         onRefreshedMedia,
       );
       target = snapshotTarget(snapshot, item);
-      if (refresh && target.kind !== "file" && "variant" in target)
-        throw new Error(t("err_refresh_not_complete_file"));
+      const enforceDeclaredKind =
+        refresh || (initialKind === "needs_refresh" && expectedKind !== null);
+      if (enforceDeclaredKind && "variant" in target) {
+        if (!expectedKind || target.kind !== expectedKind) {
+          throw new Error(
+            expectedKind === "file"
+              ? t("err_refresh_not_complete_file")
+              : t("err_refresh_work_mismatch"),
+          );
+        }
+      }
     }
     if (!("variant" in target)) throw new Error(target.message);
     return { item, target };

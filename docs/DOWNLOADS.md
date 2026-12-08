@@ -105,11 +105,22 @@ different quality. Multi-part resolution uses the backend's opaque item ID.
 
 New download plans freeze the selected item, version, source, filename and routes
 before entering the existing manager. Later parsing and resolution cannot rewrite
-an active plan. File delivery continues to use native attachment eligibility,
-Service Worker streaming and capability-only Blob fallback. The unified schema
+an active plan. File delivery uses a **streaming-first** order: Service Worker
+streaming runs directly without firing a redundant pre-SW full-GET attachment
+probe (`probeNative`) on every Web download (while still honoring a zero-extra-cost
+verified attachment already captured by a complete HTTP 200 `routeProbe`). If
+Service Worker setup fails strictly before `START` (`StreamingUnavailableError`
+when the browser lacks or restricts SW capability, or `StreamingPreStartError`
+for operational pre-`START` registration/bridge/protocol setup errors), `manager.ts`
+still probes for an eligible native attachment (`handoffNative`) unless a matching
+complete probe already ruled it out. Only genuine capability/policy unavailability
+(`StreamingUnavailableError`, after any declined/absent extension takeover) falls
+back further to RAM-buffered `downloadBlob`; operational pre-`START` failures
+rethrow without silently choosing `downloadBlob`, and post-`START` failures never
+fall back to `probeNative` or `downloadBlob`. The unified schema
 switch retained PR #7 lifecycle behavior; the current recovery change adds durable
 outcome records and bounded observation, without changing frozen media plans,
-admission, transport selection or natural Worker upgrades.
+admission, or natural Worker upgrades.
 
 Explicit HLS, validated byte-concatenable segments and live-photo pairs use their
 corresponding media preparation paths. In pure Web mode without the official
@@ -123,24 +134,28 @@ parser or of any real platform's current availability.
 
 ## Policy and modules
 
-1. `native.ts`: visible attachment headers and a safe filename with the correct
-   media extension establish eligibility. Video format detection shares its
-   complete HTTP 200 GET response with this check: it reads the first chunk, then
-   cancels. Partial, failed, opaque or non-media responses cannot supply a cached
-   decision. Other entry points use a three-second GET probe. Hidden or unavailable
-   headers mean unknown eligibility.
-   Qualified attachments use a hidden, sandboxed iframe, avoiding an asynchronous
-   popup. The server chooses the actual filename. Status is **handed off**, never
-   verified completion; the iframe remains until the document is destroyed because
-   native completion cannot be observed safely.
-2. `streaming.ts`, `session.ts`, `bridge.ts`, `public/downloads/worker.js` and `task-store.js`: other readable complete files
-   use a download-only Service Worker. It supplies an attachment filename and
-   forwards bytes with backpressure; it never buffers the entire file. Only the
+1. `streaming.ts`, `session.ts`, `bridge.ts`, `public/downloads/worker.js` and `task-store.js`: primary **streaming-first** transport for readable complete files using a download-only Service Worker. It supplies a clean sanitized attachment filename, forwards bytes with backpressure and optional 4-way Range acceleration, reports honest speed/ETA/completion, and never buffers the entire file. Only the
    `/downloads/` scope is controlled, not the application or API. Sources still
    require CORS; no new proxy is introduced.
    A separate hidden `public/downloads/bridge.html` is a real controlled document,
    retained while tasks are preparing, active or uncertain. It carries no media
    bytes and uses no heartbeat or whole-transfer `waitUntil`.
+2. `native.ts`: visible attachment headers and a safe filename with the correct
+   media extension establish native handoff eligibility. If an earlier complete
+   HTTP 200 `routeProbe` response for the exact target URL already confirmed an
+   eligible attachment, `manager.ts` takes that zero-extra-cost fast path directly;
+   otherwise `probeNative` (a bounded three-second GET probe) runs only when
+   Service Worker streaming fails strictly before `START` — either on capability/
+   policy unavailability (`StreamingUnavailableError`, after any declined/absent
+   extension takeover and immediately before falling back to RAM-buffered `blob.ts`)
+   or on operational pre-`START` setup failure (`StreamingPreStartError`, which
+   preserves native attachment handoff without silently falling back to `blob.ts`).
+   Partial, failed, opaque or non-media responses cannot supply a cached decision,
+   and hidden or unavailable headers mean unknown eligibility.
+   Qualified attachments use a hidden, sandboxed iframe, avoiding an asynchronous
+   popup. The server chooses the actual filename. Status is **handed off**, never
+   verified completion; the iframe remains until the document is destroyed because
+   native completion cannot be observed safely.
 3. `blob.ts`: a compatibility path only when streaming capability is definitely
    unavailable before START. There is no fixed file-size cutoff; unknown or encoded
    lengths can download without fabricated percentages. Known decoded lengths are

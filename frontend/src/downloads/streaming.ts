@@ -1,4 +1,4 @@
-import { type DownloadObserver, type DownloadRequest, type DownloadSnapshot } from "./types";
+import { StreamingPreStartError, StreamingUnavailableError, type DownloadObserver, type DownloadRequest, type DownloadSnapshot } from "./types";
 import { releaseBridge, retainBridge } from "./bridge";
 import { existingWorker, PROTOCOL, rpc, WorkerRequestError, workerSession, type WorkerSession } from "./session";
 
@@ -255,7 +255,24 @@ export async function downloadStreaming(request: DownloadRequest, signal: AbortS
     if (!selected) throw new Error("下载服务未就绪，请重试");
     if (request.tbvideo && !selected.tbvideo) throw new Error("下载服务版本不兼容");
     owner = selected;
-  } catch (error) { releaseBridge(request.id); throw error; }
+  } catch (error) {
+    releaseBridge(request.id);
+    if (signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+      throw error instanceof Error && error.name === "AbortError" ? error : abortError();
+    }
+    if (
+      request.tbvideo ||
+      error instanceof StreamingUnavailableError ||
+      error instanceof StreamingPreStartError
+    ) {
+      throw error;
+    }
+    const message =
+      error instanceof Error && error.message
+        ? error.message
+        : "下载服务初始化失败";
+    throw new StreamingPreStartError(message, { cause: error });
+  }
   listen();
   const task = record({ id: request.id, token: crypto.randomUUID().replaceAll("-", ""), filename: request.filename, savedAt: Date.now() });
   task.owner = owner;

@@ -17,6 +17,10 @@ async function harness(t, respond, options = {}) {
   const iso = `isolate=${++isolateSeq}`;
   const streamingMod = await import(`../src/downloads/streaming.ts?${iso}`);
   let api = streamingMod;
+  if (options.withManager) {
+    const managerMod = await import(`../src/downloads/manager.ts?${iso}`);
+    api = { ...api, createDownloadManager: managerMod.createDownloadManager };
+  }
   if (options.withStore) {
     const [mediaDl, videoSel, videoStore, piniaMod] = await Promise.all([
       import(`../src/composables/useMediaDownload.ts?${iso}`),
@@ -1250,4 +1254,299 @@ test('v0.1.4 PR-3: persists ping workerInstance before START so lost START ACK +
   const afterRestart = observed.at(-1);
   assert.equal(afterRestart?.ownerGone, true, 'SW restart after lost START ACK must set ownerGone: true');
   assert.equal(afterRestart?.observation, 'unknown');
+});
+
+test('R193-01: browser SW policy denial (SecurityError/InvalidStateError/NotSupportedError or getter throw) maps to StreamingUnavailableError and preserves full fallback chain', async t => {
+  const cases = [
+    {
+      label: 'getRegistration rejects SecurityError',
+      setup: () => {
+        globalThis.navigator.serviceWorker.getRegistration = async () => {
+          throw new DOMException('The operation is insecure.', 'SecurityError');
+        };
+      },
+    },
+    {
+      label: 'register throws SecurityError synchronously',
+      setup: () => {
+        globalThis.navigator.serviceWorker.getRegistration = async () => undefined;
+        globalThis.navigator.serviceWorker.register = () => {
+          throw new DOMException('Permission denied', 'SecurityError');
+        };
+      },
+    },
+    {
+      label: 'register rejects InvalidStateError',
+      setup: () => {
+        globalThis.navigator.serviceWorker.getRegistration = async () => undefined;
+        globalThis.navigator.serviceWorker.register = async () => {
+          throw new DOMException('Invalid state', 'InvalidStateError');
+        };
+      },
+    },
+    {
+      label: 'register rejects NotSupportedError (module SW unsupported)',
+      setup: () => {
+        globalThis.navigator.serviceWorker.getRegistration = async () => undefined;
+        globalThis.navigator.serviceWorker.register = async () => {
+          throw new DOMException('Module worker unsupported', 'NotSupportedError');
+        };
+      },
+    },
+    {
+      label: 'navigator.serviceWorker getter throws SecurityError',
+      setup: h => {
+        const nav = {};
+        Object.defineProperty(nav, 'serviceWorker', {
+          configurable: true,
+          get() { throw new DOMException('Storage restricted', 'SecurityError'); },
+        });
+        h.setGlobal('navigator', nav);
+      },
+    },
+  ];
+
+  for (let i = 0; i < cases.length; i++) {
+    const tc = cases[i];
+    const h = await harness(t, undefined, { withManager: true });
+    tc.setup(h);
+    const req = { ...request, id: `policy0000000000${i}` };
+
+    // 1. Direct downloadStreaming exposes StreamingUnavailableError (safeToFallback === true) before START
+    await assert.rejects(
+      h.api.downloadStreaming(req, new AbortController().signal, () => {}),
+      error => error.name === 'StreamingUnavailableError' && error.safeToFallback === true,
+      tc.label,
+    );
+    assert.equal(h.api.hasStreamingTask(req.id), false, tc.label);
+    assert.equal(h.messages.length, 0, tc.label);
+
+    // 2. Through real createDownloadManager: eligible attachment hands off natively before Blob
+    const attachCalls = [];
+    const mAttach = h.api.createDownloadManager({
+      downloadStreaming: h.api.downloadStreaming,
+      probeNative: async () => { attachCalls.push('probe'); return { url: req.url, filename: '附件.mp4' }; },
+      handoffNative: () => attachCalls.push('native'),
+      downloadBlob: async input => { attachCalls.push('blob'); return { ...input, transport: 'browser_blob', status: 'completed', loaded: 4, total: 4, speed: 0, elapsed: 1, averageSpeed: 4 }; },
+    });
+    const resAttach = await mAttach.run(req, new AbortController().signal, () => {});
+    assert.equal(resAttach.transport, 'browser_native', tc.label);
+    assert.equal(resAttach.status, 'handed-off', tc.label);
+    assert.deepEqual(attachCalls, ['probe', 'native'], tc.label);
+
+    // 3. Through real createDownloadManager: non-attachment falls back to Blob when extension declines
+    const blobCalls = [];
+    const mBlob = h.api.createDownloadManager({
+      downloadStreaming: h.api.downloadStreaming,
+      probeNative: async () => { blobCalls.push('probe'); return null; },
+      handoffNative: () => blobCalls.push('native'),
+      downloadBlob: async input => { blobCalls.push('blob'); return { ...input, transport: 'browser_blob', status: 'completed', loaded: 4, total: 4, speed: 0, elapsed: 1, averageSpeed: 4 }; },
+    });
+    const resBlob = await mBlob.run(req, new AbortController().signal, () => {}, {
+      async onStreamingUnavailable() { blobCalls.push('ext'); return false; },
+    });
+    assert.equal(resBlob.transport, 'browser_blob', tc.label);
+    assert.deepEqual(blobCalls, ['ext', 'probe', 'blob'], tc.label);
+  }
+});
+
+test('R193-01: operational pre-START SW failures rescue native attachments via real manager while preserving no-silent-Blob invariant', async t => {
+  const scenarios = [
+    {
+      label: 'register rejects TypeError (worker script fetch failure)',
+      messageMatch: /Failed to fetch worker script/,
+      run: async (h, runFn) => {
+        globalThis.navigator.serviceWorker.getRegistration = async () => undefined;
+        globalThis.navigator.serviceWorker.register = async () => { throw new TypeError('Failed to fetch worker script'); };
+        return runFn();
+      },
+    },
+    {
+      label: 'getRegistration lookup timeout',
+      messageMatch: /查询或注册超时/,
+      run: async (h, runFn) => {
+        globalThis.navigator.serviceWorker.getRegistration = () => new Promise(() => {});
+        const p = runFn();
+        await flush();
+        h.tick(8000);
+        return p;
+      },
+    },
+    {
+      label: 'bridge iframe load error',
+      messageMatch: /下载连接页面加载失败/,
+      options: { autoLoadBridge: false },
+      run: async (h, runFn) => {
+        const p = runFn();
+        await flush();
+        h.bridges.at(-1).dispatch('error');
+        return p;
+      },
+    },
+    {
+      label: 'activating worker turns redundant',
+      messageMatch: /下载服务安装失败/,
+      run: async (h, runFn) => {
+        h.worker.state = 'activating';
+        const p = runFn();
+        await flush();
+        h.transition('redundant');
+        return p;
+      },
+    },
+    {
+      label: 'ping protocol mismatch',
+      messageMatch: /版本不兼容/,
+      respond: msg => (msg.action === 'ping' ? { protocol: 2, workerBuild: build } : undefined),
+      run: async (_h, runFn) => runFn(),
+    },
+  ];
+
+  for (let i = 0; i < scenarios.length; i++) {
+    const sc = scenarios[i];
+    // Subcase A: eligible attachment -> rescued by native handoff, 0 START, 0 Blob, 0 onStreamingUnavailable
+    {
+      const h = await harness(t, sc.respond, { ...sc.options, withManager: true });
+      const req = { ...request, id: `prestarta0000000${i}` };
+      const calls = [];
+      let extCalls = 0;
+      const manager = h.api.createDownloadManager({
+        downloadStreaming: h.api.downloadStreaming,
+        probeNative: async () => { calls.push('probe'); return { url: req.url, filename: '附件.mp4' }; },
+        handoffNative: () => calls.push('native'),
+        downloadBlob: async input => { calls.push('blob'); return { ...input, transport: 'browser_blob', status: 'completed', loaded: 4, total: 4, speed: 0, elapsed: 1, averageSpeed: 4 }; },
+      });
+      const res = await sc.run(h, () =>
+        manager.run(req, new AbortController().signal, () => {}, {
+          async onStreamingUnavailable() { extCalls++; return true; },
+        }),
+      );
+      assert.equal(res.transport, 'browser_native', sc.label);
+      assert.equal(res.status, 'handed-off', sc.label);
+      assert.deepEqual(calls, ['probe', 'native'], sc.label);
+      assert.equal(extCalls, 0, sc.label);
+      assert.equal(h.api.hasStreamingTask(req.id), false, sc.label);
+      assert.equal(h.messages.some(m => m.action === 'start'), false, sc.label);
+    }
+
+    // Subcase B: non-attachment -> rethrows original operational SW error (safeToFallback !== true), 0 Blob
+    {
+      const h = await harness(t, sc.respond, { ...sc.options, withManager: true });
+      const req = { ...request, id: `prestartb0000000${i}` };
+      const calls = [];
+      const manager = h.api.createDownloadManager({
+        downloadStreaming: h.api.downloadStreaming,
+        probeNative: async () => { calls.push('probe'); return null; },
+        handoffNative: () => calls.push('native'),
+        downloadBlob: async input => { calls.push('blob'); return { ...input, transport: 'browser_blob', status: 'completed', loaded: 4, total: 4, speed: 0, elapsed: 1, averageSpeed: 4 }; },
+      });
+      await assert.rejects(
+        sc.run(h, () => manager.run(req, new AbortController().signal, () => {})),
+        err => err.name === 'StreamingPreStartError' && err.safeForNativeFallback === true && err.safeToFallback !== true && sc.messageMatch.test(err.message),
+        sc.label,
+      );
+      assert.deepEqual(calls, ['probe'], sc.label);
+      assert.equal(h.api.hasStreamingTask(req.id), false, sc.label);
+    }
+
+    // Subcase C: matching null completeProbe -> skips duplicate probeNative and rethrows without Blob
+    {
+      const h = await harness(t, sc.respond, { ...sc.options, withManager: true });
+      const req = { ...request, id: `prestartc0000000${i}`, probe: { url: request.url, attachment: null } };
+      const calls = [];
+      const manager = h.api.createDownloadManager({
+        downloadStreaming: h.api.downloadStreaming,
+        probeNative: async () => { calls.push('probe'); return { url: req.url, filename: '附件.mp4' }; },
+        handoffNative: () => calls.push('native'),
+        downloadBlob: async input => { calls.push('blob'); return { ...input, transport: 'browser_blob', status: 'completed', loaded: 4, total: 4, speed: 0, elapsed: 1, averageSpeed: 4 }; },
+      });
+      await assert.rejects(
+        sc.run(h, () => manager.run(req, new AbortController().signal, () => {})),
+        err => err.name === 'StreamingPreStartError' && err.safeToFallback !== true && sc.messageMatch.test(err.message),
+        sc.label,
+      );
+      assert.deepEqual(calls, [], sc.label);
+    }
+  }
+});
+
+test('R193-01: post-START failures and pre-START aborts never invoke probeNative or Blob through real manager', async t => {
+  // 1. Explicit START refusal (WorkerRequestError) -> 0 probeNative, 0 Blob
+  {
+    const h = await harness(t, msg =>
+      msg.action === 'ping' ? admissionPing
+        : msg.action === 'start' ? { error: '下载任务过多，请清理后重试' } : undefined, { withManager: true });
+    const calls = [];
+    const manager = h.api.createDownloadManager({
+      downloadStreaming: h.api.downloadStreaming,
+      probeNative: async () => { calls.push('probe'); return { url: request.url, filename: '附件.mp4' }; },
+      handoffNative: () => calls.push('native'),
+      downloadBlob: async input => { calls.push('blob'); return { ...input, transport: 'browser_blob', status: 'completed', loaded: 4, total: 4, speed: 0, elapsed: 1, averageSpeed: 4 }; },
+    });
+    await assert.rejects(manager.run(request, new AbortController().signal, () => {}), /下载任务过多/);
+    assert.deepEqual(calls, []);
+  }
+
+  // 2. Lost START ACK (StreamingStateUnknownError) -> 0 probeNative, 0 Blob
+  {
+    const h = await harness(t, msg => (msg.action === 'ping' ? admissionPing : undefined), { withManager: true });
+    const calls = [];
+    const manager = h.api.createDownloadManager({
+      downloadStreaming: h.api.downloadStreaming,
+      probeNative: async () => { calls.push('probe'); return { url: request.url, filename: '附件.mp4' }; },
+      handoffNative: () => calls.push('native'),
+      downloadBlob: async input => { calls.push('blob'); return { ...input, transport: 'browser_blob', status: 'completed', loaded: 4, total: 4, speed: 0, elapsed: 1, averageSpeed: 4 }; },
+    });
+    const run = manager.run({ ...request, id: 'poststart00000002' }, new AbortController().signal, () => {});
+    const rejected = assert.rejects(run, err => err.name === 'StreamingStateUnknownError');
+    await flush();
+    h.tick(8000);
+    await rejected;
+    assert.deepEqual(calls, []);
+    assert.equal(h.api.hasStreamingTask('poststart00000002'), true);
+  }
+
+  // 3. Post-START mid-stream source failure -> 0 probeNative, 0 Blob
+  {
+    const req = { ...request, id: 'poststart00000003' };
+    const h = await harness(t, msg =>
+      msg.action === 'ping' ? admissionPing
+        : msg.action === 'start' ? { snapshot: admittedState('claimed', 1, { id: req.id }) } : undefined, { withManager: true });
+    const calls = [];
+    const manager = h.api.createDownloadManager({
+      downloadStreaming: h.api.downloadStreaming,
+      probeNative: async () => { calls.push('probe'); return { url: req.url, filename: '附件.mp4' }; },
+      handoffNative: () => calls.push('native'),
+      downloadBlob: async input => { calls.push('blob'); return { ...input, transport: 'browser_blob', status: 'completed', loaded: 4, total: 4, speed: 0, elapsed: 1, averageSpeed: 4 }; },
+    });
+    const run = manager.run(req, new AbortController().signal, () => {});
+    const rejected = assert.rejects(run, /HTTP 403/);
+    await flush();
+    h.update(admittedState('claimed', 2, { id: req.id, status: 'failed', error: 'HTTP 403' }));
+    await rejected;
+    assert.deepEqual(calls, []);
+  }
+
+  // 4. User abort while pre-START register/bridge is pending AND then rejects -> AbortError, 0 probeNative, 0 Blob, 0 START
+  {
+    const h = await harness(t, undefined, { autoLoadBridge: false, withManager: true });
+    const req = { ...request, id: 'prestartabort0001' };
+    const calls = [];
+    const controller = new AbortController();
+    const manager = h.api.createDownloadManager({
+      downloadStreaming: h.api.downloadStreaming,
+      probeNative: async () => { calls.push('probe'); return { url: req.url, filename: '附件.mp4' }; },
+      handoffNative: () => calls.push('native'),
+      downloadBlob: async input => { calls.push('blob'); return { ...input, transport: 'browser_blob', status: 'completed', loaded: 4, total: 4, speed: 0, elapsed: 1, averageSpeed: 4 }; },
+    });
+    const run = manager.run(req, controller.signal, () => {});
+    const rejected = assert.rejects(run, { name: 'AbortError' });
+    await flush();
+    controller.abort();
+    h.bridges[0].dispatch('error');
+    await rejected;
+    assert.deepEqual(calls, []);
+    assert.equal(h.messages.some(m => m.action === 'start'), false);
+    assert.equal(h.api.hasStreamingTask(req.id), false);
+  }
 });
