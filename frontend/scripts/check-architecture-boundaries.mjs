@@ -190,6 +190,13 @@ export function extractModuleSpecifiers(strippedSource) {
   return results;
 }
 
+const EXTENSION_FORBIDDEN_TARGETS = new Set([
+  "core/extensionRelease",
+  "core/extensionReleaseMeta",
+  "core/extensionReleaseMeta.json",
+  "core/capabilityHub",
+]);
+
 function normalizeResolvedModuleTarget(targetSrcRoot, filePath, specifier) {
   if (!specifier.startsWith(".")) {
     return { isRelative: false, normalized: specifier };
@@ -426,6 +433,35 @@ function checkExtensionImportDirections(
   for (const node of [...nodeMap.keys()].sort()) {
     if ((visitState.get(node) ?? 0) === 0) {
       dfs(node);
+    }
+  }
+
+  // 4f. Extension release & monitor isolation gate:
+  // `src/extension/**/*.{ts,js,vue}` MUST NEVER import `src/monitor/**` (prevents
+  // `/monitor` dashboard changes from churning the extension bundle or breaking the
+  // Owner capsule) and MUST NEVER import compile-time `core/extensionRelease`,
+  // `core/extensionReleaseMeta.json`, or `core/capabilityHub` (use `core/extensionRuntimeContract`
+  // or `core/extensionBridgeContract` + `chrome.runtime.getManifest().version` instead).
+  const allExtensionSourceFiles = walkFiles(extensionDir, [".ts", ".js", ".vue"]);
+  for (const filePath of allExtensionSourceFiles) {
+    const rel = toPosixRel(targetFrontendRoot, filePath);
+    const stripped = stripCommentsPreserveLines(fs.readFileSync(filePath, "utf8"));
+    for (const { specifier, lineNo } of extractModuleSpecifiers(stripped)) {
+      const target = normalizeResolvedModuleTarget(
+        targetSrcRoot,
+        filePath,
+        specifier,
+      );
+      if (!target.isRelative) continue;
+      if (target.normalized === "monitor" || target.normalized.startsWith("monitor/")) {
+        violations.push(
+          `[extension-monitor-isolation] ${rel}:${lineNo}: extension module must not import "${specifier}" (${target.normalized}); use extension/ownerStatsCapsule.ts instead`,
+        );
+      } else if (EXTENSION_FORBIDDEN_TARGETS.has(target.normalized)) {
+        violations.push(
+          `[extension-version-isolation] ${rel}:${lineNo}: extension module must not import "${specifier}" (${target.normalized}); import from core/extensionRuntimeContract or core/extensionBridgeContract and read chrome.runtime.getManifest().version at runtime`,
+        );
+      }
     }
   }
 

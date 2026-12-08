@@ -1,7 +1,7 @@
 import {
   deriveAdvertisedBridgeCapabilities,
   type BridgedWebEnqueueKind,
-} from "../../core/extensionRelease";
+} from "../../core/extensionBridgeContract";
 import type { UnifiedMedia } from "../../types/media";
 import {
   buildSafeDownloadPath,

@@ -34,6 +34,7 @@ export function createEmptyExtensionRuntimeState(): WebExtensionRuntimeState {
 const sharedClientExtensionState = ref<WebExtensionRuntimeState>(
   createEmptyExtensionRuntimeState(),
 );
+const sharedClientLatestExtensionVersion = ref<string>(LATEST_EXTENSION_VERSION);
 
 /**
  * Client-only shared reactive snapshot kept in sync with the primary browser
@@ -43,6 +44,15 @@ export function getSharedClientExtensionRuntimeState(): Readonly<
   Ref<WebExtensionRuntimeState>
 > {
   return sharedClientExtensionState;
+}
+
+/**
+ * Returns the latest extension SemVer observed by the primary browser
+ * `useExtensionRuntime` instance, falling back to compile-time
+ * `LATEST_EXTENSION_VERSION` before runtime sync completes or during SSR.
+ */
+export function getSharedLatestExtensionVersion(): string {
+  return sharedClientLatestExtensionVersion.value || LATEST_EXTENSION_VERSION;
 }
 
 export interface UseExtensionRuntimeOptions {
@@ -245,6 +255,9 @@ export function useExtensionRuntime(
             parsed.version,
           );
           latestExtensionVersion.value = nextVersion;
+          if (isClientSingletonRuntime) {
+            sharedClientLatestExtensionVersion.value = nextVersion;
+          }
           if (
             parsed.sha256 &&
             compareSemver(parsed.version, nextVersion) >= 0

@@ -1,5 +1,6 @@
 import type { DownloadTask } from "../../types/media";
 import { LATEST_EXTENSION_VERSION } from "../../core/extensionRelease";
+import { getSharedLatestExtensionVersion } from "../useExtensionRuntime";
 import type {
   WebExtEnqueuePayload,
   WebExtTaskPhase,
@@ -69,6 +70,7 @@ export interface ExtensionTaskStateMapperDeps {
   ownsTask: (id: number, controller: AbortController) => boolean;
   refreshable: (snapshot: ItemSnapshot) => boolean;
   unconfirmedExtTasks: Map<number, UnconfirmedExtTaskRecord>;
+  getLatestExtensionVersion?: () => string;
 }
 
 export function createExtensionTaskStateMapper(
@@ -84,6 +86,7 @@ export function createExtensionTaskStateMapper(
     ownsTask,
     refreshable,
     unconfirmedExtTasks,
+    getLatestExtensionVersion,
   } = deps;
 
   function applyCompletedExtensionStatus(
@@ -244,12 +247,16 @@ export function createExtensionTaskStateMapper(
     id: number,
     errorCode?: string,
   ): void {
+    const targetVersion =
+      (getLatestExtensionVersion?.() || "").trim() ||
+      getSharedLatestExtensionVersion() ||
+      LATEST_EXTENSION_VERSION;
     const upgradeMessage = createLocalizedMessage(
       "toast_ext_upgrade_required",
-      { version: LATEST_EXTENSION_VERSION },
+      { version: targetVersion },
     );
     const upgradeMsg = t("toast_ext_upgrade_required", {
-      version: LATEST_EXTENSION_VERSION,
+      version: targetVersion,
     });
     videoStore.updateDownload(id, {
       status: "failed",

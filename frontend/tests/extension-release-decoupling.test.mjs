@@ -1,0 +1,529 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  DOKITOOL_EXTENSION_MANIFEST_KEY,
+  buildExtension,
+  computeExtensionContentHashes,
+  deriveExtensionIdFromManifestKey,
+} from "../scripts/build-extension.mjs";
+import { runArchitectureBoundaryCheck } from "../scripts/check-architecture-boundaries.mjs";
+import { EXTENSION_RELEASE_ID } from "../src/core/extensionIdentity.ts";
+import { LATEST_EXTENSION_VERSION } from "../src/core/extensionRelease.ts";
+import { createExtensionTaskStateMapper } from "../src/composables/download/extensionTaskStateMapper.ts";
+import {
+  computeOwnerTodayCapsuleSummary,
+  parseOwnerCapsuleStats,
+} from "../src/extension/ownerStatsCapsule.ts";
+import {
+  computeTodayVsYesterday,
+  isValidStatsSnapshot,
+} from "../src/monitor/statsTypes.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const frontendRoot = path.resolve(__dirname, "..");
+const repoRoot = path.resolve(frontendRoot, "..");
+
+test("PR-A1 counterfactual: changing extension version produces 0 JS/CSS/HTML/chunk drift and identical logicSha256", async () => {
+  const tmpRoot = await fsp.mkdtemp(
+    path.join(os.tmpdir(), "dokitool-ext-decouple-"),
+  );
+  try {
+    const outA = path.join(tmpRoot, "ext-a");
+    const outB = path.join(tmpRoot, "ext-b");
+    const zipA = path.join(tmpRoot, "pkg", "dokitool-chrome-extension.zip");
+
+    const resA = await buildExtension({
+      outDir: outA,
+      quiet: true,
+      manifestVersionOverride: "0.1.13",
+    });
+    const resB = await buildExtension({
+      outDir: outB,
+      quiet: true,
+      manifestVersionOverride: "9.9.9",
+    });
+
+    assert.equal(resA.manifest.version, "0.1.13");
+    assert.equal(resB.manifest.version, "9.9.9");
+
+    const hashesA = await computeExtensionContentHashes(outA);
+    const hashesB = await computeExtensionContentHashes(outB);
+
+    assert.equal(hashesA.fileCount, hashesB.fileCount);
+    assert.notEqual(
+      hashesA.contentSha256,
+      hashesB.contentSha256,
+      "contentSha256 must change when manifest.json.version changes",
+    );
+    assert.equal(
+      hashesA.logicSha256,
+      hashesB.logicSha256,
+      "logicSha256 must be strictly 0 diff when only version changes",
+    );
+
+    const pathsA = Object.keys(hashesA.entries).sort();
+    const pathsB = Object.keys(hashesB.entries).sort();
+    assert.deepEqual(
+      pathsA,
+      pathsB,
+      "Chunk filenames and file inventory must remain 100% identical across version-only changes",
+    );
+
+    const diffPaths = pathsA.filter(
+      (rel) => hashesA.entries[rel] !== hashesB.entries[rel],
+    );
+    assert.deepEqual(
+      diffPaths,
+      ["INSTALL-UPGRADE.txt", "manifest.json"],
+      `Only manifest.json and INSTALL-UPGRADE.txt may change across version-only changes; got: ${diffPaths.join(", ")}`,
+    );
+
+    for (const rel of pathsA) {
+      if (!rel.endsWith(".js") && !rel.endsWith(".mjs")) continue;
+      const jsA = await fsp.readFile(path.join(outA, rel), "utf8");
+      const jsB = await fsp.readFile(path.join(outB, rel), "utf8");
+      assert.equal(
+        jsA.includes("0.1.13"),
+        false,
+        `${rel} must not inline version literal "0.1.13"`,
+      );
+      assert.equal(
+        jsB.includes("9.9.9"),
+        false,
+        `${rel} must not inline version literal "9.9.9"`,
+      );
+    }
+
+    // manifestVersionOverride + zipOut must fail closed
+    await assert.rejects(
+      () =>
+        buildExtension({
+          outDir: path.join(tmpRoot, "ext-reject"),
+          zipOut: path.join(tmpRoot, "reject.zip"),
+          quiet: true,
+          manifestVersionOverride: "9.9.9",
+        }),
+      /Refusing to package a manifestVersionOverride/,
+    );
+
+    // Production packaged ZIP hashes must match unpacked directory hashes identically
+    const outProd = path.join(tmpRoot, "ext-prod");
+    await buildExtension({ outDir: outProd, zipOut: zipA, quiet: true });
+    const dirHashes = await computeExtensionContentHashes(outProd);
+    const zipPathHashes = await computeExtensionContentHashes(zipA);
+    const zipBufHashes = await computeExtensionContentHashes(
+      await fsp.readFile(zipA),
+    );
+    assert.equal(zipPathHashes.contentSha256, dirHashes.contentSha256);
+    assert.equal(zipPathHashes.logicSha256, dirHashes.logicSha256);
+    assert.equal(zipBufHashes.contentSha256, dirHashes.contentSha256);
+    assert.equal(zipBufHashes.logicSha256, dirHashes.logicSha256);
+  } finally {
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("PR-A1 CWD independence: invoking build-extension.mjs from repo root vs frontend/ produces byte-identical outputs", async () => {
+  const tmpRoot = await fsp.mkdtemp(
+    path.join(os.tmpdir(), "dokitool-ext-cwd-"),
+  );
+  try {
+    const outFromRepo = path.join(tmpRoot, "from-repo");
+    const outFromFrontend = path.join(tmpRoot, "from-frontend");
+
+    execFileSync(
+      process.execPath,
+      [
+        path.join("frontend", "scripts", "build-extension.mjs"),
+        "--quiet",
+        "--out-dir",
+        outFromRepo,
+      ],
+      { cwd: repoRoot, stdio: "pipe" },
+    );
+    execFileSync(
+      process.execPath,
+      [
+        path.join("scripts", "build-extension.mjs"),
+        "--quiet",
+        "--out-dir",
+        outFromFrontend,
+      ],
+      { cwd: frontendRoot, stdio: "pipe" },
+    );
+
+    const hRepo = await computeExtensionContentHashes(outFromRepo);
+    const hFe = await computeExtensionContentHashes(outFromFrontend);
+    assert.equal(
+      hRepo.entries["background.js"],
+      hFe.entries["background.js"],
+      "background.js must be 100% CWD-independent (esbuild absWorkingDir)",
+    );
+    assert.equal(hRepo.contentSha256, hFe.contentSha256);
+    assert.equal(hRepo.logicSha256, hFe.logicSha256);
+  } finally {
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("PR-A1 Owner capsule: SLA parity with monitor/statsTypes, forward schema tolerance, malformed rejection, and raw degradation", () => {
+  const richSnapshot = {
+    started_at: "2026-12-08T00:00:00Z",
+    generated_at: "2026-12-08T08:00:00Z",
+    uptime_seconds: 28800,
+    requests: {
+      total: 200,
+      by_channel: { anonymous: 150, owner: 50 },
+      by_platform_code_channel: [],
+    },
+    cache: {
+      enabled: true,
+      entries: 12,
+      bytes: 4096,
+      max_entries: 1000,
+      max_bytes: 10485760,
+      total: { hits: 10, misses: 20, singleflight_shared: 1, uncacheable: 0 },
+      by_channel: {
+        anonymous: { hits: 8, misses: 15, singleflight_shared: 1, uncacheable: 0 },
+        owner: { hits: 2, misses: 5, singleflight_shared: 0, uncacheable: 0 },
+      },
+    },
+    admission: {
+      fast: { active: 0, queued: 0, concurrency_limit: 10, queue_limit: 20, waited: 0, granted: 0, timeout: 0, full: 0, canceled: 0, wait_ms_total: 0, wait_ms_max: 0 },
+      slow: { active: 0, queued: 0, concurrency_limit: 2, queue_limit: 4, waited: 0, granted: 0, timeout: 0, full: 0, canceled: 0, wait_ms_total: 0, wait_ms_max: 0 },
+      owner: { active: 0, queued: 0, concurrency_limit: 4, queue_limit: 8, waited: 0, granted: 0, timeout: 0, full: 0, canceled: 0, wait_ms_total: 0, wait_ms_max: 0 },
+    },
+    api_keys: [],
+    ytdlp: {
+      active: 0,
+      concurrency_limit: 2,
+      total: { acquired_count: 0, wait_count: 0, canceled_count: 0, wait_ms_total: 0, wait_ms_max: 0, wait_ms: { count: 0, sum_ms: 0, max_ms: 0, buckets: { "<=10": 0, "<=50": 0, "<=100": 0, "<=250": 0, "<=500": 0, "<=1000": 0, "<=2500": 0, "<=5000": 0, "<=10000": 0, "<=30000": 0, "+Inf": 0 } } },
+      by_channel: {
+        anonymous: { acquired_count: 0, wait_count: 0, canceled_count: 0, wait_ms_total: 0, wait_ms_max: 0, wait_ms: { count: 0, sum_ms: 0, max_ms: 0, buckets: { "<=10": 0, "<=50": 0, "<=100": 0, "<=250": 0, "<=500": 0, "<=1000": 0, "<=2500": 0, "<=5000": 0, "<=10000": 0, "<=30000": 0, "+Inf": 0 } } },
+        owner: { acquired_count: 0, wait_count: 0, canceled_count: 0, wait_ms_total: 0, wait_ms_max: 0, wait_ms: { count: 0, sum_ms: 0, max_ms: 0, buckets: { "<=10": 0, "<=50": 0, "<=100": 0, "<=250": 0, "<=500": 0, "<=1000": 0, "<=2500": 0, "<=5000": 0, "<=10000": 0, "<=30000": 0, "+Inf": 0 } } },
+      },
+    },
+    shanghai: {
+      enabled: true,
+      mode: "pull",
+      waiting_workers: 3,
+      queued_tasks: 0,
+      pending_tasks: 0,
+      total: { hits: 0, fallbacks: 0, canceled: 0, queue_waits: 0, queue_granted: 0, queue_timeouts: 0, queue_wait_ms_total: 0, queue_wait_ms_max: 0 },
+      by_channel: {
+        anonymous: { hits: 0, fallbacks: 0, canceled: 0, queue_waits: 0, queue_granted: 0, queue_timeouts: 0, queue_wait_ms_total: 0, queue_wait_ms_max: 0 },
+        owner: { hits: 0, fallbacks: 0, canceled: 0, queue_waits: 0, queue_granted: 0, queue_timeouts: 0, queue_wait_ms_total: 0, queue_wait_ms_max: 0 },
+      },
+      by_platform: {
+        douyin: { hits: 0, fallbacks: 0, canceled: 0, queue_waits: 0, queue_granted: 0, queue_timeouts: 0, queue_wait_ms_total: 0, queue_wait_ms_max: 0 },
+        bilibili: { hits: 0, fallbacks: 0, canceled: 0, queue_waits: 0, queue_granted: 0, queue_timeouts: 0, queue_wait_ms_total: 0, queue_wait_ms_max: 0 },
+      },
+    },
+    parse_latency_ms: {
+      total: { count: 0, sum_ms: 0, max_ms: 0, buckets: { "<=10": 0, "<=50": 0, "<=100": 0, "<=250": 0, "<=500": 0, "<=1000": 0, "<=2500": 0, "<=5000": 0, "<=10000": 0, "<=30000": 0, "+Inf": 0 } },
+      by_channel: {
+        anonymous: { count: 0, sum_ms: 0, max_ms: 0, buckets: { "<=10": 0, "<=50": 0, "<=100": 0, "<=250": 0, "<=500": 0, "<=1000": 0, "<=2500": 0, "<=5000": 0, "<=10000": 0, "<=30000": 0, "+Inf": 0 } },
+        owner: { count: 0, sum_ms: 0, max_ms: 0, buckets: { "<=10": 0, "<=50": 0, "<=100": 0, "<=250": 0, "<=500": 0, "<=1000": 0, "<=2500": 0, "<=5000": 0, "<=10000": 0, "<=30000": 0, "+Inf": 0 } },
+      },
+    },
+    runtime: {
+      version: "7ba6df8",
+      shanghai_mode: "pull",
+      shanghai_bilibili: true,
+      bilibili_dash: true,
+      youtube_helper: true,
+      xhs_transport: "chrome131",
+      ytdlp_enabled: true,
+      ytdlp_generic_enabled: false,
+      tbvideo_pipigx: true,
+      tbvideo_zuiyou: true,
+      stats_persistence_enabled: true,
+    },
+    daily: [
+      {
+        date: "2026-12-08",
+        total: 150,
+        ok: 118,
+        failed: 32,
+        cache_hits: 20,
+        shanghai_hits: 15,
+        latency_ms: { p50_ms: 120, p95_ms: 600, max_ms: 2100 },
+        by_platform: {
+          bilibili: {
+            total: 60,
+            ok: 55,
+            failed: 5,
+            by_code: { OK: 55, UPSTREAM_UNAVAILABLE: 3, UPSTREAM_BLOCKED: 2 },
+            content_boundary_unavailable: 2,
+            platform_disabled: 1,
+            negative_cache_blocked: 1,
+            p95_ms: 500,
+          },
+          tiktok: {
+            total: 30,
+            ok: 20,
+            failed: 10,
+            by_code: { OK: 20, UPSTREAM_BLOCKED: 6, RATE_LIMITED: 4 },
+            egress_restricted: 4,
+            egress_proxied_blocked: 1,
+            security_rejected_blocked: 1,
+            admission_rate_limited: 2,
+            upstream_rate_limited: 2,
+            p95_ms: 700,
+          },
+          vimeo_ondemand: {
+            total: 10,
+            ok: 6,
+            failed: 4,
+            by_code: { OK: 6, UPSTREAM_BLOCKED: 4 },
+            p95_ms: 400,
+          },
+          youtube: {
+            total: 30,
+            ok: 25,
+            failed: 5,
+            by_code: {
+              OK: 25,
+              CONTENT_UNAVAILABLE: 3,
+              NO_MEDIA: 1,
+              SERVICE_NOT_CONFIGURED: 1,
+            },
+            negative_cache_unavailable: 1,
+            p95_ms: 900,
+          },
+          unknown: {
+            total: 20,
+            ok: 12,
+            failed: 8,
+            by_code: { OK: 12, INVALID_INPUT: 5, UPSTREAM_TIMEOUT: 3 },
+            p95_ms: 20,
+          },
+        },
+      },
+    ],
+    hourly: [],
+  };
+
+  // 1) Golden cross-equivalence with monitor/statsTypes.computeTodayVsYesterday
+  assert.equal(isValidStatsSnapshot(richSnapshot), true);
+  const parsed = parseOwnerCapsuleStats(richSnapshot);
+  assert.ok(parsed);
+  const capsuleSummary = computeOwnerTodayCapsuleSummary(parsed);
+  const monitorSummary = computeTodayVsYesterday(richSnapshot);
+  assert.equal(capsuleSummary.rateBasis, "effective");
+  assert.equal(capsuleSummary.total, monitorSummary.total);
+  assert.equal(capsuleSummary.ok, monitorSummary.ok);
+  assert.equal(capsuleSummary.failed, monitorSummary.failed);
+  assert.equal(capsuleSummary.excludedCount, monitorSummary.excludedCount);
+  assert.equal(capsuleSummary.effectiveOk, monitorSummary.effectiveOk);
+  assert.equal(capsuleSummary.effectiveTotal, monitorSummary.effectiveTotal);
+  assert.equal(capsuleSummary.successRate, monitorSummary.successRate);
+  assert.equal(
+    capsuleSummary.effectiveSuccessRate,
+    monitorSummary.effectiveSuccessRate,
+  );
+
+  // 2) Forward schema evolution resilience (mutating unrelated monitor subtrees must NOT 502)
+  const evolvedSnapshot = {
+    started_at: "2026-12-08T00:00:00Z",
+    circuit_breakers: [{ platform: "x", state: "future_quarantined_enum" }],
+    youtube_helper: { enabled: true, active_variant: "future_ios_variant" },
+    hourly: null,
+    ytdlp_pools: null,
+    runtime_policy: { future_field: 42 },
+    shanghai: { mode: "pull", waiting_workers: 4, extra_future_field: "ok" },
+    daily: richSnapshot.daily,
+  };
+  assert.equal(
+    isValidStatsSnapshot(evolvedSnapshot),
+    false,
+    "legacy strict monitor validator would reject evolved subtrees",
+  );
+  const parsedEvolved = parseOwnerCapsuleStats(evolvedSnapshot);
+  assert.ok(
+    parsedEvolved,
+    "tolerant Owner capsule parser must accept evolved unrelated subtrees",
+  );
+  assert.equal(parsedEvolved.shanghai?.waiting_workers, 4);
+  assert.equal(
+    computeOwnerTodayCapsuleSummary(parsedEvolved).effectiveSuccessRate,
+    monitorSummary.effectiveSuccessRate,
+  );
+
+  // 3) Malformed payloads must still be rejected cleanly
+  for (const bad of [
+    null,
+    undefined,
+    "str",
+    [],
+    {},
+    { broken: true },
+    { daily: "bad" },
+    { daily: [{ bad: true }] },
+    { daily: [] }, // no valid stats anchor
+  ]) {
+    assert.equal(
+      parseOwnerCapsuleStats(bad),
+      null,
+      `expected malformed payload ${JSON.stringify(bad)} to be rejected`,
+    );
+  }
+
+  // 4) Fresh-boot empty daily with valid anchor succeeds cleanly
+  const freshBoot = parseOwnerCapsuleStats({
+    started_at: "2026-12-08T00:00:00Z",
+    daily: [],
+    shanghai: { mode: "pull", waiting_workers: 1 },
+  });
+  assert.ok(freshBoot);
+  const freshSummary = computeOwnerTodayCapsuleSummary(freshBoot);
+  assert.equal(freshSummary.rateBasis, "empty");
+  assert.equal(freshSummary.total, 0);
+  assert.equal(freshSummary.effectiveSuccessRate, null);
+
+  // 5) Missing or reshaped by_platform degrades honestly to raw rate without fabricating 100%
+  const degraded = parseOwnerCapsuleStats({
+    started_at: "2026-12-08T00:00:00Z",
+    daily: [{ date: "2026-12-08", total: 100, ok: 85, failed: 15 }],
+  });
+  assert.ok(degraded);
+  const degradedSummary = computeOwnerTodayCapsuleSummary(degraded);
+  assert.equal(degradedSummary.rateBasis, "raw");
+  assert.equal(degradedSummary.successRate, 85);
+  assert.equal(degradedSummary.effectiveSuccessRate, 85);
+  assert.equal(degradedSummary.excludedCount, 0);
+});
+
+test("PR-A1 Architecture Boundary Gate 4f: rejects src/extension/** imports from monitor/* and compile-time version modules", () => {
+  const tmpRoot = fs.mkdtempSync(
+    path.join(os.tmpdir(), "dokitool-ext-iso-gate-"),
+  );
+  try {
+    const writeRel = (rel, content) => {
+      const abs = path.join(tmpRoot, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, content, "utf8");
+    };
+    writeRel(
+      "src/style.css",
+      "@media (forced-colors: active) { .btn { border: 1px solid ButtonText; } }\n",
+    );
+    writeRel(
+      "src/assets/design-system.css",
+      "@media (forced-colors: active) { .ux-btn-primary { border: 1px solid ButtonText; } }\n",
+    );
+    writeRel(
+      "src/extension/badMonitor.ts",
+      'import { isValidStatsSnapshot } from "../monitor/statsTypes";\nexport const x = isValidStatsSnapshot;\n',
+    );
+    writeRel(
+      "src/extension/BadMonitor.vue",
+      '<script setup lang="ts">\nimport { computeDailyBucketSla } from "../monitor/slaMetrics";\nvoid computeDailyBucketSla;\n</script>\n',
+    );
+    writeRel(
+      "src/extension/badRelease.ts",
+      'import { LATEST_EXTENSION_VERSION } from "../core/extensionRelease";\nexport const v = LATEST_EXTENSION_VERSION;\n',
+    );
+    writeRel(
+      "src/extension/badMeta.ts",
+      'import meta from "../core/extensionReleaseMeta.json";\nexport const m = meta;\n',
+    );
+    writeRel(
+      "src/extension/badHub.ts",
+      'import { LATEST_EXTENSION_VERSION } from "../core/capabilityHub";\nexport const h = LATEST_EXTENSION_VERSION;\n',
+    );
+
+    const res = runArchitectureBoundaryCheck({
+      frontendRoot: tmpRoot,
+      legacyRatchets: {},
+    });
+    assert.equal(res.passed, false);
+    assert.ok(
+      res.violations.some(
+        (v) =>
+          v.includes("[extension-monitor-isolation]") &&
+          v.includes("badMonitor.ts"),
+      ),
+    );
+    assert.ok(
+      res.violations.some(
+        (v) =>
+          v.includes("[extension-monitor-isolation]") &&
+          v.includes("BadMonitor.vue"),
+      ),
+    );
+    assert.ok(
+      res.violations.some(
+        (v) =>
+          v.includes("[extension-version-isolation]") &&
+          v.includes("badRelease.ts"),
+      ),
+    );
+    assert.ok(
+      res.violations.some(
+        (v) =>
+          v.includes("[extension-version-isolation]") &&
+          v.includes("badMeta.ts"),
+      ),
+    );
+    assert.ok(
+      res.violations.some(
+        (v) =>
+          v.includes("[extension-version-isolation]") &&
+          v.includes("badHub.ts"),
+      ),
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("PR-A1 identity parity and extensionTaskStateMapper live latest version override", async () => {
+  const releaseMeta = JSON.parse(
+    await fsp.readFile(
+      path.join(frontendRoot, "src", "core", "extensionReleaseMeta.json"),
+      "utf8",
+    ),
+  );
+  assert.equal(EXTENSION_RELEASE_ID, releaseMeta.extensionId);
+  assert.equal(
+    EXTENSION_RELEASE_ID,
+    deriveExtensionIdFromManifestKey(DOKITOOL_EXTENSION_MANIFEST_KEY),
+  );
+  assert.equal(LATEST_EXTENSION_VERSION, releaseMeta.version);
+
+  const updates = [];
+  const toasts = [];
+  let requiredCalled = 0;
+  const mapper = createExtensionTaskStateMapper({
+    videoStore: {
+      updateDownload(id, patch) {
+        updates.push({ id, patch });
+      },
+    },
+    getLocale: () => "en",
+    t: (key, params) => `${key}:${params?.version ?? ""}`,
+    showToast: (msg, type) => toasts.push({ msg, type }),
+    onRequireExtension: () => {
+      requiredCalled += 1;
+    },
+    taskFor: () => undefined,
+    ownsTask: () => true,
+    refreshable: () => false,
+    unconfirmedExtTasks: new Map(),
+    getLatestExtensionVersion: () => "0.9.5",
+  });
+
+  mapper.markExtensionUpgradeRequired(42, "UNSUPPORTED_KIND");
+  assert.equal(requiredCalled, 1);
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].patch.error, "toast_ext_upgrade_required:0.9.5");
+  assert.equal(toasts[0].msg, "toast_ext_upgrade_required:0.9.5");
+});

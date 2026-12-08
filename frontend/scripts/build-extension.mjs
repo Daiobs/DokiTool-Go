@@ -131,6 +131,7 @@ async function loadHostWhitelistModule() {
   const hostWhitelistEntry = path.join(extensionSrcDir, "hostWhitelist.ts");
   const bundled = await esbuild.build({
     entryPoints: [hostWhitelistEntry],
+    absWorkingDir: frontendRoot,
     bundle: true,
     write: false,
     platform: "node",
@@ -146,8 +147,20 @@ async function loadHostWhitelistModule() {
   );
 }
 
-export async function createExtensionManifest({ devLoopback = false } = {}) {
+export async function createExtensionManifest({
+  devLoopback = false,
+  manifestVersionOverride = null,
+} = {}) {
   const { version: releaseMetaVersion } = loadExtensionReleaseMetaSync();
+  const effectiveVersion =
+    manifestVersionOverride === null || manifestVersionOverride === undefined
+      ? releaseMetaVersion
+      : String(manifestVersionOverride).trim();
+  if (!/^\d+\.\d+\.\d+$/.test(effectiveVersion)) {
+    throw new Error(
+      `Invalid manifestVersionOverride: ${JSON.stringify(manifestVersionOverride)}`,
+    );
+  }
   const hostWhitelist = await loadHostWhitelistModule();
   const { host_permissions, optional_host_permissions } =
     hostWhitelist.buildManifestHostPermissions({ devLoopback });
@@ -165,7 +178,7 @@ export async function createExtensionManifest({ devLoopback = false } = {}) {
     default_locale: EXTENSION_DEFAULT_LOCALE,
     name: "__MSG_extName__",
     short_name: "__MSG_extShortName__",
-    version: releaseMetaVersion,
+    version: effectiveVersion,
     description: "__MSG_extDescription__",
     permissions: [...EXPECTED_PERMISSIONS],
     icons: iconMap,
@@ -1075,11 +1088,115 @@ export async function verifyExtensionZip(zipPath, expectedOutDir) {
   };
 }
 
+const INSTALL_GUIDE_VERSION_LINE_RE =
+  /^(DokiTool Chrome MV3 Extension v)\d+\.\d+\.\d+(\b)/;
+
+function normalizeExtensionLogicEntryBytes(relPosix, rawBuf) {
+  if (relPosix === "manifest.json") {
+    const parsed = JSON.parse(rawBuf.toString("utf8"));
+    const normalized = { ...parsed, version: "<VERSION>" };
+    return Buffer.from(JSON.stringify(normalized, null, 2) + "\n", "utf8");
+  }
+  if (relPosix === "INSTALL-UPGRADE.txt") {
+    const text = rawBuf.toString("utf8");
+    const normalized = text.replace(
+      INSTALL_GUIDE_VERSION_LINE_RE,
+      "$1<VERSION>$2",
+    );
+    return Buffer.from(normalized, "utf8");
+  }
+  return rawBuf;
+}
+
+/**
+ * Computes OS- and zlib-independent SHA-256 content digests over an unpacked
+ * extension directory, a `.zip` file path, or a ZIP `Buffer`/`Uint8Array`.
+ *
+ * - `contentSha256`: deterministic hash of all uncompressed entry paths & raw bytes.
+ * - `logicSha256`: identical tree hash after normalizing only `manifest.json.version`
+ *   and the header version token in `INSTALL-UPGRADE.txt`.
+ */
+export async function computeExtensionContentHashes(source) {
+  const entryMap = new Map();
+
+  if (Buffer.isBuffer(source) || source instanceof Uint8Array) {
+    const zipBuf = Buffer.isBuffer(source)
+      ? source
+      : Buffer.from(source.buffer, source.byteOffset, source.byteLength);
+    const archive = await JSZip.loadAsync(zipBuf);
+    for (const [entryName, zipEntry] of Object.entries(archive.files)) {
+      if (zipEntry.dir) continue;
+      const relPosix = normalizeZipEntryPath(entryName);
+      entryMap.set(relPosix, await zipEntry.async("nodebuffer"));
+    }
+  } else if (typeof source === "string" && source.trim() !== "") {
+    const resolved = path.resolve(source);
+    const st = await fsp.stat(resolved);
+    if (st.isDirectory()) {
+      const allFiles = await collectFilesRecursive(resolved);
+      for (const absFile of allFiles) {
+        const relPosix = normalizeZipEntryPath(
+          path.relative(resolved, absFile).split(path.sep).join("/"),
+        );
+        entryMap.set(relPosix, await fsp.readFile(absFile));
+      }
+    } else if (st.isFile()) {
+      const zipBuf = await fsp.readFile(resolved);
+      const archive = await JSZip.loadAsync(zipBuf);
+      for (const [entryName, zipEntry] of Object.entries(archive.files)) {
+        if (zipEntry.dir) continue;
+        const relPosix = normalizeZipEntryPath(entryName);
+        entryMap.set(relPosix, await zipEntry.async("nodebuffer"));
+      }
+    } else {
+      throw new Error(`Unsupported extension hash source: ${resolved}`);
+    }
+  } else {
+    throw new Error(
+      "computeExtensionContentHashes requires a directory path, ZIP path, or ZIP Buffer",
+    );
+  }
+
+  if (entryMap.size === 0) {
+    throw new Error("Cannot compute extension content hashes for empty input");
+  }
+
+  const sortedPaths = [...entryMap.keys()].sort((a, b) =>
+    Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")),
+  );
+
+  const contentHash = crypto.createHash("sha256");
+  const logicHash = crypto.createHash("sha256");
+  const entries = {};
+
+  for (const relPosix of sortedPaths) {
+    const rawBuf = entryMap.get(relPosix);
+    const logicBuf = normalizeExtensionLogicEntryBytes(relPosix, rawBuf);
+    entries[relPosix] = crypto.createHash("sha256").update(rawBuf).digest("hex");
+
+    contentHash.update(Buffer.from(`${relPosix}\0${rawBuf.length}\0`, "utf8"));
+    contentHash.update(rawBuf);
+    contentHash.update("\n", "utf8");
+
+    logicHash.update(Buffer.from(`${relPosix}\0${logicBuf.length}\0`, "utf8"));
+    logicHash.update(logicBuf);
+    logicHash.update("\n", "utf8");
+  }
+
+  return {
+    fileCount: sortedPaths.length,
+    contentSha256: contentHash.digest("hex"),
+    logicSha256: logicHash.digest("hex"),
+    entries,
+  };
+}
+
 export async function buildExtension({
   devLoopback = false,
   outDir = defaultOutDir,
   zipOut = null,
   quiet = false,
+  manifestVersionOverride = null,
 } = {}) {
   const resolvedZipOut =
     typeof zipOut === "string" && zipOut.trim() !== ""
@@ -1089,6 +1206,11 @@ export async function buildExtension({
   if (devLoopback && resolvedZipOut) {
     throw new Error(
       "Refusing to package a --dev-loopback test build into a distributable ZIP archive",
+    );
+  }
+  if (manifestVersionOverride !== null && manifestVersionOverride !== undefined && resolvedZipOut) {
+    throw new Error(
+      "Refusing to package a manifestVersionOverride test build into a distributable ZIP archive",
     );
   }
 
@@ -1135,6 +1257,7 @@ export async function buildExtension({
   // 2. Bundle MV3 Service Worker (`background.ts` -> `background.js`, ESM ES2022)
   await esbuild.build({
     entryPoints: [path.join(extensionSrcDir, "background.ts")],
+    absWorkingDir: frontendRoot,
     outfile: path.join(resolvedOutDir, "background.js"),
     bundle: true,
     format: "esm",
@@ -1159,7 +1282,10 @@ export async function buildExtension({
   await copyExtensionLocales(resolvedOutDir);
 
   // 5. Emit manifest.json and bilingual offline install/upgrade guide
-  const manifest = await createExtensionManifest({ devLoopback });
+  const manifest = await createExtensionManifest({
+    devLoopback,
+    manifestVersionOverride,
+  });
   await fsp.writeFile(
     path.join(resolvedOutDir, "manifest.json"),
     JSON.stringify(manifest, null, 2) + "\n",

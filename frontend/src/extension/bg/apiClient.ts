@@ -1,9 +1,6 @@
-import {
-  LATEST_EXTENSION_VERSION,
-  MIN_EXTENSION_YOUTUBE_VERSION,
-} from "../../core/capabilityHub";
+import { MIN_EXTENSION_YOUTUBE_VERSION } from "../../core/extensionRuntimeContract";
 import { projectYouTubeCaptionsForFinalize } from "../../core/media/subtitleEngine";
-import { isValidStatsSnapshot } from "../../monitor/statsTypes";
+import { parseOwnerCapsuleStats } from "../ownerStatsCapsule";
 import { withTbvideoItems } from "../../services/tbvideo";
 import type {
   Attachment,
@@ -524,15 +521,17 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
       });
       const payload = await resp.json().catch(() => null);
 
-      if (
+      const parsedCapsuleStats =
         resp.status === 200 &&
         payload &&
         typeof payload === "object" &&
-        (payload as { code?: unknown }).code === "OK" &&
-        isValidStatsSnapshot((payload as { data?: unknown }).data)
-      ) {
+        (payload as { code?: unknown }).code === "OK"
+          ? parseOwnerCapsuleStats((payload as { data?: unknown }).data)
+          : null;
+
+      if (parsedCapsuleStats) {
         return okRpc({
-          stats: (payload as { data: OwnerStatsResult["stats"] }).data,
+          stats: parsedCapsuleStats,
           apiOrigin: validated.origin,
           fetchedAt: nowFn(),
         });
@@ -900,7 +899,7 @@ export function createApiClient(deps: ApiClientDeps): BackgroundApiClient {
         videoId: matched.youtubeVideoId,
         apiOrigin,
         authSettings: settings,
-        helperVersion: manifestVersion || LATEST_EXTENSION_VERSION,
+        helperVersion: manifestVersion,
         ...(manifestVersion ? { extensionVersion: manifestVersion } : {}),
         signal,
         onContextNotFound: requestStandardParse,

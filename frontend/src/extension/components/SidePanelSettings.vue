@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { LATEST_EXTENSION_VERSION } from "../../core/extensionRelease";
 import {
   buildSafeDownloadPath,
   sanitizeSubfolderPrefix,
@@ -78,7 +77,7 @@ const installedExtensionVersion = computed(() => {
     chrome?: { runtime?: { getManifest?: () => { version?: string } } };
   };
   const raw = String(
-    g.chrome?.runtime?.getManifest?.()?.version || LATEST_EXTENSION_VERSION || "",
+    g.chrome?.runtime?.getManifest?.()?.version || "",
   )
     .trim()
     .replace(/^v/i, "");
