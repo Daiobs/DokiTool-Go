@@ -8,17 +8,24 @@
  * frozen gateway exclusion for `xhs.com`).
  */
 import {
-  PLATFORM_DOMAIN_SPECS,
   matchPlatformDomainHost,
   type PlatformId,
 } from "./platformDomains";
+import {
+  DEFAULT_MAX_SCAN_CHARS,
+  DEFAULT_MAX_SCAN_LINES,
+  EXPLICIT_URL_RE,
+  MAX_HEALED_LINE_LENGTH,
+  SCHEMELESS_PLATFORM_URL_RE,
+  healHardWrappedShareText,
+  stripTrailingPunctuation,
+} from "../utils/urlExtractor";
 
 export const BATCH_MAX_URLS = 8 as const;
-export const BATCH_MAX_SCAN_CHARS = 120_000 as const;
-export const BATCH_MAX_SCAN_LINES = 1_500 as const;
+export const BATCH_MAX_SCAN_CHARS = DEFAULT_MAX_SCAN_CHARS;
+export const BATCH_MAX_SCAN_LINES = DEFAULT_MAX_SCAN_LINES;
 export const BATCH_MAX_OVERFLOW_STORE = 64 as const;
 export const BATCH_MAX_TRACKED_KEYS = 256 as const;
-const MAX_HEALED_LINE_LENGTH = 4096;
 
 export type BatchUrlWarningCode =
   | "likely_feed_or_profile"
@@ -46,18 +53,9 @@ export interface BatchExtractResult {
   inputTruncated: boolean;
 }
 
-const ZERO_WIDTH_RE = /[\u200B-\u200D\u200E\u200F\u2060\uFEFF]/g;
 const HOSTNAME_SYNTAX = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
 const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const MAX_ACTIVE_GENERIC_URL_LENGTH = 2048;
-
-const NON_URL_BOUNDARY_CHARS =
-  `\\s<>"'\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\p{Extended_Pictographic}\\u2014\\u2018-\\u201D\\u2026\\u203B\\u2600-\\u27BF\\u3000-\\u303F\\uFE00-\\uFE0F\\uFE10-\\uFE1F\\uFE30-\\uFE6F\\uFF00-\\uFFEF`;
-
-const EXPLICIT_URL_RE = new RegExp(
-  `https?:\\/\\/[^${NON_URL_BOUNDARY_CHARS}]+`,
-  "giu",
-);
 
 const TRACKING_QUERY_PARAMS: ReadonlySet<string> = new Set([
   "spm",
@@ -95,62 +93,6 @@ const TRACKING_QUERY_PARAMS: ReadonlySet<string> = new Set([
   "enter_from",
   "xsec_source",
 ]);
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function buildPlatformHostPattern(): string {
-  const exact: string[] = [];
-  const suffixes: string[] = [];
-  for (const spec of PLATFORM_DOMAIN_SPECS) {
-    for (const d of spec.exactDomains ?? []) {
-      exact.push(d.toLowerCase());
-    }
-    for (const d of spec.domains ?? []) {
-      suffixes.push(d.toLowerCase());
-    }
-  }
-  const exactAlt = [...new Set(exact)]
-    .sort((a, b) => b.length - a.length)
-    .map(escapeRegExp)
-    .join("|");
-  const suffixAlt = [...new Set(suffixes)]
-    .sort((a, b) => b.length - a.length)
-    .map(escapeRegExp)
-    .join("|");
-  return exactAlt
-    ? `(?:(?:${exactAlt})|(?:(?:[a-z0-9-]+\\.)?(?:${suffixAlt})))`
-    : `(?:(?:[a-z0-9-]+\\.)?(?:${suffixAlt}))`;
-}
-
-const PLATFORM_HOST_PATTERN = buildPlatformHostPattern();
-
-const SCHEMELESS_PLATFORM_URL_RE = new RegExp(
-  `(?:^|[^A-Za-z0-9._:/@-])(${PLATFORM_HOST_PATTERN}\\/[^${NON_URL_BOUNDARY_CHARS}]+)`,
-  "giu",
-);
-
-const STARTS_WITH_NEW_URL_RE = new RegExp(
-  `^(?:https?:\\/\\/|${PLATFORM_HOST_PATTERN}\\/)`,
-  "i",
-);
-
-const CONTAINS_SEPARATE_URL_RE = new RegExp(
-  `(?:^|[\\s\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\p{Extended_Pictographic}【「（(\\[])(?:https?:\\/\\/|${PLATFORM_HOST_PATTERN}\\/)`,
-  "iu",
-);
-
-const LINE_ENDS_WITH_URL_RE = new RegExp(
-  `(?:https?:\\/\\/|${PLATFORM_HOST_PATTERN}\\/)[^${NON_URL_BOUNDARY_CHARS}]+$`,
-  "iu",
-);
-
-const PURE_URL_CONTINUATION_LINE_RE =
-  /^[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+$/;
-
-const PATH_COLLECTION_TAIL_RE =
-  /\/(?:item|explore|video|note|slides|status|pin|p|reel|reels|tv|shorts|detail|v)\/$/i;
 
 function isTrackingParam(key: string): boolean {
   const lower = key.toLowerCase();
@@ -194,172 +136,24 @@ function isBlockedHost(host: string): boolean {
   return false;
 }
 
-function stripTrailingPunctuation(raw: string): string {
-  let text = raw.trim();
-  while (text.length > 0) {
-    const last = text[text.length - 1];
-    if (/[.,;!?:`'"\\]/.test(last)) {
-      text = text.slice(0, -1);
-      continue;
-    }
-    if (last === ")") {
-      const opens = (text.match(/\(/g) || []).length;
-      const closes = (text.match(/\)/g) || []).length;
-      if (closes > opens) {
-        text = text.slice(0, -1);
-        continue;
-      }
-    }
-    if (last === "]") {
-      const opens = (text.match(/\[/g) || []).length;
-      const closes = (text.match(/\]/g) || []).length;
-      if (closes > opens) {
-        text = text.slice(0, -1);
-        continue;
-      }
-    }
-    if (last === "}") {
-      const opens = (text.match(/\{/g) || []).length;
-      const closes = (text.match(/\}/g) || []).length;
-      if (closes > opens) {
-        text = text.slice(0, -1);
-        continue;
-      }
-    }
-    break;
-  }
-  return text;
-}
-
 /**
  * Heals hard-wrapped URLs broken across consecutive lines by notes/chat apps,
  * such as Xiaohongshu share links split right after `?` / `&` / `=` / `/`
  * (`https://www.xiaohongshu.com/discovery/item/<id>?\nsource=webshare&xsec_token=...=`).
  *
- * Strictly avoids merging separate URLs or unrelated plain-text lines.
+ * Delegates directly to `healHardWrappedShareText` in `utils/urlExtractor.ts`
+ * so single-link and batch-link hard-wrap healing share one hardened SSOT.
  */
 export function healHardWrappedText(rawText: string): {
   lines: string[];
   healedWrapCount: number;
   inputTruncated: boolean;
 } {
-  let sourceText = String(rawText ?? "");
-  let inputTruncated = false;
-  if (sourceText.length > BATCH_MAX_SCAN_CHARS) {
-    inputTruncated = true;
-    const slice = sourceText.slice(0, BATCH_MAX_SCAN_CHARS);
-    const lastBreak = slice.lastIndexOf("\n");
-    sourceText = lastBreak > 0 ? slice.slice(0, lastBreak) : slice;
-  }
-  const cleaned = sourceText.replace(ZERO_WIDTH_RE, "");
-  if (!cleaned.trim()) {
-    return { lines: [], healedWrapCount: 0, inputTruncated };
-  }
-
-  const rawLines = cleaned.split(/\r?\n/);
-  const healed: string[] = [];
-  let healedWrapCount = 0;
-  let sawBlankLine = false;
-  let nonEmptySeen = 0;
-
-  for (const rawLine of rawLines) {
-    const line = rawLine.trim();
-    if (!line) {
-      sawBlankLine = true;
-      continue;
-    }
-
-    if (nonEmptySeen >= BATCH_MAX_SCAN_LINES) {
-      inputTruncated = true;
-      break;
-    }
-    nonEmptySeen++;
-
-    if (healed.length > 0 && !sawBlankLine) {
-      const prev = healed[healed.length - 1];
-      if (
-        prev.length <= MAX_HEALED_LINE_LENGTH &&
-        line.length <= MAX_HEALED_LINE_LENGTH &&
-        prev.length + line.length <= MAX_HEALED_LINE_LENGTH
-      ) {
-        const tailMatch = LINE_ENDS_WITH_URL_RE.exec(prev);
-        if (
-          tailMatch &&
-          !STARTS_WITH_NEW_URL_RE.test(line) &&
-          !CONTAINS_SEPARATE_URL_RE.test(line)
-        ) {
-          const prevUrl = tailMatch[0];
-          const prevHasQuery = prevUrl.includes("?");
-          const prevEndsQueryStartOrSep = /[?&]$/.test(prevUrl);
-          const prevEndsAssignOrPct = /[=%]$/.test(prevUrl);
-          const prevEndsSlash = prevUrl.endsWith("/");
-          const isPureUrlLine =
-            PURE_URL_CONTINUATION_LINE_RE.test(line) && !line.includes("://");
-
-          // 1. Wrap right before `?key=value` on a URL without query yet
-          const nextStartsNewQuery =
-            !prevHasQuery && /^\?[A-Za-z0-9_.-]+=[^\s<>"']*/.test(line);
-
-          // 2. Wrap right after `?` or `&` (e.g. `.../item/<id>?\nsource=webshare&xsec_token=...`)
-          const nextStartsQueryPair =
-            prevEndsQueryStartOrSep &&
-            /^(?:&?[A-Za-z0-9_.-]+=[^\s<>"']*)/.test(line);
-
-          // 3. Wrap right before `&key=value` when previous URL already has `?`
-          const nextStartsAmpParam =
-            prevHasQuery && /^&[A-Za-z0-9_.-]+=[^\s<>"']*/.test(line);
-
-          // 4. Wrap right after `=` or `%` (query value split onto next line)
-          const nextContinuesAfterAssignOrPct =
-            prevEndsAssignOrPct &&
-            (isPureUrlLine ||
-              /^[A-Za-z0-9._~%+=-]+&[A-Za-z0-9_.-]+=/.test(line) ||
-              /^[A-Za-z0-9._~%+=-]{4,}(?=$|[\s\p{Script=Han}\p{Extended_Pictographic}])/u.test(
-                line,
-              ));
-
-          // 5. Wrap mid-query-value across 2+ lines (e.g. long xsec_token split mid-token).
-          //    Strictly linear-time regex (no overlapping quantifiers -> zero ReDoS risk).
-          const nextContinuesMidQueryValue =
-            prevHasQuery &&
-            !prevEndsQueryStartOrSep &&
-            (/^[A-Za-z0-9._~%+-]+=?&[A-Za-z0-9_.-]+=/.test(line) ||
-              (isPureUrlLine &&
-                /[A-Za-z0-9_.-]=[^&]*$/.test(prevUrl) &&
-                /^[A-Za-z0-9._~%+-]{6,}={1,2}$/.test(line)));
-
-          // 6. Wrap right after `/` ONLY for pure path+query or collection-ID continuations
-          //    (never merge a normal completed link like `https://v.douyin.com/abc/` with
-          //     a following share snippet, date code `09/23 a@b.c`, or plain prose!)
-          const nextContinuesAfterSlash =
-            prevEndsSlash &&
-            isPureUrlLine &&
-            (/^\?[A-Za-z0-9_.-]+=/.test(line) ||
-              /^[A-Za-z0-9._~%+-]+\?[A-Za-z0-9_.-]+=/.test(line) ||
-              (PATH_COLLECTION_TAIL_RE.test(prevUrl) &&
-                /^[A-Za-z0-9_-]{6,64}(?:\/|\?|$)/.test(line)));
-
-          if (
-            nextStartsNewQuery ||
-            nextStartsQueryPair ||
-            nextStartsAmpParam ||
-            nextContinuesAfterAssignOrPct ||
-            nextContinuesMidQueryValue ||
-            nextContinuesAfterSlash
-          ) {
-            healed[healed.length - 1] = `${prev}${line}`;
-            healedWrapCount++;
-            continue;
-          }
-        }
-      }
-    }
-
-    sawBlankLine = false;
-    healed.push(line);
-  }
-
-  return { lines: healed, healedWrapCount, inputTruncated };
+  return healHardWrappedShareText(rawText, {
+    maxScanChars: BATCH_MAX_SCAN_CHARS,
+    maxScanLines: BATCH_MAX_SCAN_LINES,
+    maxHealedLineLength: MAX_HEALED_LINE_LENGTH,
+  });
 }
 
 function validateAndParseHttpUrl(raw: string): { parsed: URL; cleanUrl: string } | null {

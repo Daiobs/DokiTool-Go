@@ -13,7 +13,10 @@ import {
   extractBatchUrls,
   healHardWrappedText,
 } from "../src/core/batchUrlExtractor.ts";
-import { extractShareUrl } from "../src/utils/urlExtractor.ts";
+import {
+  MAX_HEALED_LINE_LENGTH,
+  extractShareUrl,
+} from "../src/utils/urlExtractor.ts";
 import {
   classifyBatchRateLimitPool,
   createRateLimitPacer,
@@ -3033,4 +3036,98 @@ test("R187-02: extractBatchUrls stays linear and memory-bounded under ReDoS prob
   const rLines = extractBatchUrls(manyShortLines);
   assert.equal(rLines.inputTruncated, true);
   assert.equal(rLines.items.length, 0);
+});
+
+test("P1-187-2: extractShareUrl & shared healer stay strictly linear and bounded under ReDoS, wrap chains, dotted lines, and unbalanced bracket probes", () => {
+  const xhsBase = "https://www.xiaohongshu.com/discovery/item/6a0d9ad20000000006037a46?xsec_token=abc";
+
+  // 1. ReDoS 40KB mid-query probe (previously ~739ms in urlExtractor.ts#L130)
+  const t0 = performance.now();
+  const resRedos40k = extractShareUrl(`${xhsBase}\n${"a".repeat(40_000)}`);
+  const msRedos40k = performance.now() - t0;
+  assert.equal(resRedos40k, xhsBase);
+  assert.ok(msRedos40k < 80, `extractShareUrl 40KB ReDoS probe took ${msRedos40k.toFixed(1)}ms`);
+
+  // 2. ReDoS 3,900B probe strictly inside MAX_HEALED_LINE_LENGTH (directly exercises linear regex, not just length guard)
+  const t1 = performance.now();
+  const resRedos3900 = extractShareUrl(`${xhsBase}\n${"a".repeat(3_900)}`);
+  const msRedos3900 = performance.now() - t1;
+  assert.equal(resRedos3900, xhsBase);
+  assert.ok(msRedos3900 < 80, `extractShareUrl 3.9KB mid-query probe took ${msRedos3900.toFixed(1)}ms`);
+
+  // 3. Unbounded 5,000-line continuation wrap chain must stay capped <= MAX_HEALED_LINE_LENGTH
+  const wrapChain5k = [
+    "https://www.xiaohongshu.com/discovery/item/6a0d9ad20000000006037a46?a=1",
+    ...Array.from({ length: 5_000 }, (_, i) => `&k${i}=v${i}`),
+  ].join("\n");
+  const t2 = performance.now();
+  const resWrap5k = extractShareUrl(wrapChain5k);
+  const msWrap5k = performance.now() - t2;
+  assert.ok(
+    resWrap5k.length <= MAX_HEALED_LINE_LENGTH,
+    `healed single URL must stay <= ${MAX_HEALED_LINE_LENGTH}, got ${resWrap5k.length}`,
+  );
+  assert.ok(msWrap5k < 100, `extractShareUrl 5,000-line wrap chain took ${msWrap5k.toFixed(1)}ms`);
+
+  // 4. Long dotted non-URL line & trailing '=' + 40KB probe (previously ~473ms / ~748ms)
+  const t3 = performance.now();
+  extractShareUrl(`${"a.".repeat(15_000)}\n?foo=bar`);
+  const msDotted = performance.now() - t3;
+  assert.ok(msDotted < 80, `extractShareUrl dotted non-URL probe took ${msDotted.toFixed(1)}ms`);
+
+  const t4 = performance.now();
+  const resAssign = extractShareUrl(`https://example.com/?a=\n${"a".repeat(40_000)}!`);
+  const msAssign = performance.now() - t4;
+  assert.equal(resAssign, "https://example.com/?a=");
+  assert.ok(msAssign < 80, `extractShareUrl '=' + 40KB probe took ${msAssign.toFixed(1)}ms`);
+
+  // 5. Linear stripTrailingPunctuation on 40K/20K trailing parens in BOTH single & batch extractors
+  const t5 = performance.now();
+  assert.equal(extractShareUrl(")".repeat(40_000)), "");
+  const resUrlParens = extractShareUrl(`https://example.com/a${")".repeat(20_000)}`);
+  const batchParens = extractBatchUrls(`https://example.com/a${")".repeat(20_000)}`);
+  const msParens = performance.now() - t5;
+  assert.equal(resUrlParens, "https://example.com/a");
+  assert.equal(batchParens.items.length, 1);
+  assert.equal(batchParens.items[0].url, "https://example.com/a");
+  assert.ok(msParens < 100, `trailing-paren linear stripping took ${msParens.toFixed(1)}ms`);
+
+  // Balanced brackets still preserved cleanly
+  assert.equal(
+    extractShareUrl("https://example.com/wiki/Video_(format)!!"),
+    "https://example.com/wiki/Video_(format)",
+  );
+  assert.equal(
+    extractShareUrl("https://example.com/wiki/Video_(format)))"),
+    "https://example.com/wiki/Video_(format)",
+  );
+
+  // 6. Positive healing verification for single-link Xiaohongshu hard wraps (single '=' and double '==' base64 padding)
+  assert.equal(
+    extractShareUrl(
+      "https://www.xiaohongshu.com/discovery/item/6a0d9ad20000000006037a46?source=webshare&xsec_token=AB0e8Y7kJEvOsA5\nOu79MLy92FA0G51sLTVTrsykTlyLmU=&xsec_source=pc_share",
+    ),
+    "https://www.xiaohongshu.com/discovery/item/6a0d9ad20000000006037a46?source=webshare&xsec_token=AB0e8Y7kJEvOsA5Ou79MLy92FA0G51sLTVTrsykTlyLmU=&xsec_source=pc_share",
+  );
+  assert.equal(
+    extractShareUrl(
+      "https://www.xiaohongshu.com/discovery/item/6a0d9ad20000000006037a46?source=webshare&xsec_token=AB0e8Y7kJEvOsA5\nOu79MLy92FA0G51sLTVTrsykTlyLm==&xsec_source=pc_share",
+    ),
+    "https://www.xiaohongshu.com/discovery/item/6a0d9ad20000000006037a46?source=webshare&xsec_token=AB0e8Y7kJEvOsA5Ou79MLy92FA0G51sLTVTrsykTlyLm==&xsec_source=pc_share",
+  );
+
+  // 7. SSOT structural guard: batchUrlExtractor delegates to urlExtractor's shared hardened healer (no duplicate ReDoS copy)
+  const frontendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const singleSrc = readFileSync(path.join(frontendRoot, "src/utils/urlExtractor.ts"), "utf8");
+  const batchSrc = readFileSync(path.join(frontendRoot, "src/core/batchUrlExtractor.ts"), "utf8");
+  assert.doesNotMatch(
+    singleSrc,
+    /\[A-Za-z0-9\._~%\+-\]\+[^/\n]*\[A-Za-z0-9\._~%\+-\]\*/,
+    "urlExtractor.ts must never reintroduce overlapping quantifier ReDoS regexes",
+  );
+  assert.match(
+    batchSrc,
+    /healHardWrappedShareText[\s\S]*from\s+["']\.\.\/utils\/urlExtractor["']/,
+    "batchUrlExtractor.ts must share healHardWrappedShareText from utils/urlExtractor.ts",
+  );
 });

@@ -19,63 +19,66 @@ import {
   matchPlatformDomainHost,
 } from "../core/platformDomains";
 
-const ZERO_WIDTH_RE = /[\u200B-\u200D\u200E\u200F\u2060\uFEFF]/g;
+export const ZERO_WIDTH_RE = /[\u200B-\u200D\u200E\u200F\u2060\uFEFF]/g;
+export const MAX_HEALED_LINE_LENGTH = 4096 as const;
+export const DEFAULT_MAX_SCAN_CHARS = 120_000 as const;
+export const DEFAULT_MAX_SCAN_LINES = 1_500 as const;
+
+export const NON_URL_BOUNDARY_CHARS =
+  `\\s<>"'\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\p{Extended_Pictographic}\\u2014\\u2018-\\u201D\\u2026\\u203B\\u2600-\\u27BF\\u3000-\\u303F\\uFE00-\\uFE0F\\uFE10-\\uFE1F\\uFE30-\\uFE6F\\uFF00-\\uFFEF`;
 
 // Match http(s) URLs while stopping before whitespace, quotes/brackets, CJK/Kana/Hangul,
 // fullwidth punctuation, or Emoji pictographs so adjacent text/emojis never corrupt URLs.
-const EXPLICIT_URL_RE =
-  /https?:\/\/[^\s<>"'\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Extended_Pictographic}\u2014\u2018-\u201D\u2026\u203B\u2600-\u27BF\u3000-\u303F\uFE00-\uFE0F\uFE10-\uFE1F\uFE30-\uFE6F\uFF00-\uFFEF]+/giu;
-
-const URL_CONTINUATION_TAIL_RE =
-  /(?:https?:\/\/|(?:\b(?:www|m|v|h5|vm|vt|mobile|share|live)\.)?[a-z0-9.-]+\.[a-z]{2,}\/)[^\s<>"']*$/i;
+export const EXPLICIT_URL_RE = new RegExp(
+  `https?:\\/\\/[^${NON_URL_BOUNDARY_CHARS}]+`,
+  "giu",
+);
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function buildSchemelessHostRegex(): RegExp {
-  const suffixSet = new Set<string>();
-  const exactSet = new Set<string>();
+function buildPlatformHostPattern(): string {
+  const exact: string[] = [];
+  const suffixes: string[] = [];
   for (const spec of PLATFORM_DOMAIN_SPECS) {
-    for (const d of spec.domains ?? []) {
-      suffixSet.add(d.toLowerCase());
-    }
     for (const d of spec.exactDomains ?? []) {
-      exactSet.add(d.toLowerCase());
+      exact.push(d.toLowerCase());
+    }
+    for (const d of spec.domains ?? []) {
+      suffixes.push(d.toLowerCase());
     }
   }
-  const suffixAlt = [...suffixSet]
+  const exactAlt = [...new Set(exact)]
     .sort((a, b) => b.length - a.length)
     .map(escapeRegExp)
     .join("|");
-  const exactAlt = [...exactSet]
+  const suffixAlt = [...new Set(suffixes)]
     .sort((a, b) => b.length - a.length)
     .map(escapeRegExp)
     .join("|");
-  const hostPattern = exactAlt
+  return exactAlt
     ? `(?:(?:${exactAlt})|(?:(?:[a-z0-9-]+\\.)?(?:${suffixAlt})))`
     : `(?:(?:[a-z0-9-]+\\.)?(?:${suffixAlt}))`;
-  return new RegExp(
-    `(?:^|[^A-Za-z0-9._:/@-])(${hostPattern}\\/[^\\s<>"'\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\p{Extended_Pictographic}\\u2014\\u2018-\\u201D\\u2026\\u203B\\u2600-\\u27BF\\u3000-\\u303F\\uFE00-\\uFE0F\\uFE10-\\uFE1F\\uFE30-\\uFE6F\\uFF00-\\uFFEF]+)`,
-    "giu",
-  );
 }
 
-const SCHEMELESS_SHORT_RE = buildSchemelessHostRegex();
-const PLATFORM_HOST_ALT = (() => {
-  const hosts: string[] = [];
-  for (const spec of PLATFORM_DOMAIN_SPECS) {
-    for (const d of spec.exactDomains ?? []) hosts.push(escapeRegExp(d.toLowerCase()));
-    for (const d of spec.domains ?? []) hosts.push(`(?:[a-z0-9-]+\\.)?${escapeRegExp(d.toLowerCase())}`);
-  }
-  return hosts.join("|");
-})();
+export const PLATFORM_HOST_PATTERN = buildPlatformHostPattern();
+
+export const SCHEMELESS_PLATFORM_URL_RE = new RegExp(
+  `(?:^|[^A-Za-z0-9._:/@-])(${PLATFORM_HOST_PATTERN}\\/[^${NON_URL_BOUNDARY_CHARS}]+)`,
+  "giu",
+);
+
 const STARTS_WITH_NEW_URL_RE = new RegExp(
-  `^(?:https?:\\/\\/|${PLATFORM_HOST_ALT}\\/)`,
+  `^(?:https?:\\/\\/|${PLATFORM_HOST_PATTERN}\\/)`,
   "i",
 );
 const CONTAINS_SEPARATE_URL_RE = new RegExp(
-  `(?:^|[\\s\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\p{Extended_Pictographic}【「（(\\[])(?:https?:\\/\\/|${PLATFORM_HOST_ALT}\\/)`,
+  `(?:^|[\\s\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\p{Extended_Pictographic}【「（(\\[])(?:https?:\\/\\/|${PLATFORM_HOST_PATTERN}\\/)`,
+  "iu",
+);
+const LINE_ENDS_WITH_URL_RE = new RegExp(
+  `(?:https?:\\/\\/|${PLATFORM_HOST_PATTERN}\\/)[^${NON_URL_BOUNDARY_CHARS}]+$`,
   "iu",
 );
 const PURE_URL_CONTINUATION_LINE_RE =
@@ -83,117 +86,234 @@ const PURE_URL_CONTINUATION_LINE_RE =
 const PATH_COLLECTION_TAIL_RE =
   /\/(?:item|explore|video|note|slides|status|pin|p|reel|reels|tv|shorts|detail|v)\/$/i;
 
-function healSingleShareWrap(raw: string): string {
-  if (!raw.includes("\n") && !raw.includes("\r")) return raw;
-  const lines = raw.split(/\r?\n/);
-  const merged: string[] = [];
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) {
-      merged.push("");
+const SIMPLE_TRAILING_PUNCT = new Set([
+  ".",
+  ",",
+  ";",
+  "!",
+  "?",
+  ":",
+  "`",
+  "'",
+  "\"",
+  "\\",
+]);
+
+function hasTrailingQueryAssign(prevUrl: string): boolean {
+  const sepIdx = Math.max(prevUrl.lastIndexOf("&"), prevUrl.lastIndexOf("?"));
+  if (sepIdx < 0) return false;
+  return /[A-Za-z0-9_.-]=/.test(prevUrl.slice(sepIdx + 1));
+}
+
+function shouldHealWrappedContinuation(prevUrl: string, line: string): boolean {
+  const prevHasQuery = prevUrl.includes("?");
+  const prevEndsQueryStartOrSep = /[?&]$/.test(prevUrl);
+
+  // 1. Wrap right before `?key=value` on a URL without query yet
+  if (!prevHasQuery && /^\?[A-Za-z0-9_.-]+=[^\s<>"']*/.test(line)) {
+    return true;
+  }
+
+  // 2. Wrap right after `?` or `&` (e.g. `.../item/<id>?\nsource=webshare&xsec_token=...`)
+  if (
+    prevEndsQueryStartOrSep &&
+    /^(?:&?[A-Za-z0-9_.-]+=[^\s<>"']*)/.test(line)
+  ) {
+    return true;
+  }
+
+  // 3. Wrap right before `&key=value` when previous URL already has `?`
+  if (prevHasQuery && /^&[A-Za-z0-9_.-]+=[^\s<>"']*/.test(line)) {
+    return true;
+  }
+
+  const isPureUrlLine =
+    PURE_URL_CONTINUATION_LINE_RE.test(line) && !line.includes("://");
+
+  // 4. Wrap right after `=` or `%` (query value split onto next line)
+  if (
+    /[=%]$/.test(prevUrl) &&
+    (isPureUrlLine ||
+      /^[A-Za-z0-9._~%+=-]+&[A-Za-z0-9_.-]+=/.test(line) ||
+      /^[A-Za-z0-9._~%+=-]{4,}(?=$|[\s\p{Script=Han}\p{Extended_Pictographic}])/u.test(
+        line,
+      ))
+  ) {
+    return true;
+  }
+
+  // 5. Wrap mid-query-value across 2+ lines (e.g. long xsec_token split mid-token).
+  //    Strictly linear-time regexes (no overlapping quantifiers -> zero ReDoS risk).
+  if (
+    prevHasQuery &&
+    !prevEndsQueryStartOrSep &&
+    (/^[A-Za-z0-9._~%+-]+={0,2}&[A-Za-z0-9_.-]+=/.test(line) ||
+      (isPureUrlLine &&
+        hasTrailingQueryAssign(prevUrl) &&
+        /^[A-Za-z0-9._~%+-]{6,}={1,2}$/.test(line)))
+  ) {
+    return true;
+  }
+
+  // 6. Wrap right after `/` ONLY for pure path+query or collection-ID continuations
+  //    (never merge a normal completed link like `https://v.douyin.com/abc/` with
+  //     a following share snippet, date code `09/23 a@b.c`, or plain prose!)
+  if (
+    prevUrl.endsWith("/") &&
+    isPureUrlLine &&
+    (/^\?[A-Za-z0-9_.-]+=/.test(line) ||
+      /^[A-Za-z0-9._~%+-]+\?[A-Za-z0-9_.-]+=/.test(line) ||
+      (PATH_COLLECTION_TAIL_RE.test(prevUrl) &&
+        /^[A-Za-z0-9_-]{6,64}(?:\/|\?|$)/.test(line)))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Shared bounded hard-wrap line healer used by both single-link (`extractShareUrl`)
+ * and batch (`/batch/`) extractors so neither path can drift on ReDoS or line caps.
+ */
+export function healHardWrappedShareText(
+  rawText: string,
+  options?: {
+    maxScanChars?: number;
+    maxScanLines?: number;
+    maxHealedLineLength?: number;
+  },
+): {
+  lines: string[];
+  healedWrapCount: number;
+  inputTruncated: boolean;
+} {
+  const maxScanChars = options?.maxScanChars ?? DEFAULT_MAX_SCAN_CHARS;
+  const maxScanLines = options?.maxScanLines ?? DEFAULT_MAX_SCAN_LINES;
+  const maxHealedLineLength =
+    options?.maxHealedLineLength ?? MAX_HEALED_LINE_LENGTH;
+
+  let sourceText = String(rawText ?? "");
+  let inputTruncated = false;
+  if (sourceText.length > maxScanChars) {
+    inputTruncated = true;
+    const slice = sourceText.slice(0, maxScanChars);
+    const lastBreak = slice.lastIndexOf("\n");
+    sourceText = lastBreak > 0 ? slice.slice(0, lastBreak) : slice;
+  }
+  const cleaned = sourceText.replace(ZERO_WIDTH_RE, "");
+  if (!cleaned.trim()) {
+    return { lines: [], healedWrapCount: 0, inputTruncated };
+  }
+  if (!cleaned.includes("\n") && !cleaned.includes("\r")) {
+    return { lines: [cleaned.trim()], healedWrapCount: 0, inputTruncated };
+  }
+
+  const rawLines = cleaned.split(/\r?\n/);
+  const healed: string[] = [];
+  let healedWrapCount = 0;
+  let sawBlankLine = false;
+  let nonEmptySeen = 0;
+
+  for (const rawLine of rawLines) {
+    const line = rawLine.trim();
+    if (!line) {
+      sawBlankLine = true;
       continue;
     }
-    if (merged.length > 0 && merged[merged.length - 1]) {
-      const prev = merged[merged.length - 1];
-      const prevTailMatch = URL_CONTINUATION_TAIL_RE.exec(prev);
+
+    if (nonEmptySeen >= maxScanLines) {
+      inputTruncated = true;
+      break;
+    }
+    nonEmptySeen++;
+
+    if (healed.length > 0 && !sawBlankLine) {
+      const prev = healed[healed.length - 1];
       if (
-        prevTailMatch &&
-        !STARTS_WITH_NEW_URL_RE.test(trimmed) &&
-        !CONTAINS_SEPARATE_URL_RE.test(trimmed)
+        prev.length <= maxHealedLineLength &&
+        line.length <= maxHealedLineLength &&
+        prev.length + line.length <= maxHealedLineLength &&
+        prev.includes("/")
       ) {
-        const prevUrl = prevTailMatch[0];
-        const prevHasQuery = prevUrl.includes("?");
-        const prevEndsQueryStartOrSep = /[?&]$/.test(prevUrl);
-        const prevEndsAssignOrPct = /[=%]$/.test(prevUrl);
-        const prevEndsSlash = prevUrl.endsWith("/");
-        const isPureUrlLine =
-          PURE_URL_CONTINUATION_LINE_RE.test(trimmed) &&
-          !trimmed.includes("://");
-
-        const nextStartsNewQuery =
-          !prevHasQuery && /^\?[A-Za-z0-9_.-]+=[^\s<>"']*/.test(trimmed);
-        const nextStartsQueryPair =
-          prevEndsQueryStartOrSep &&
-          /^(?:&?[A-Za-z0-9_.-]+=[^\s<>"']*)/.test(trimmed);
-        const nextStartsAmpParam =
-          prevHasQuery && /^&[A-Za-z0-9_.-]+=[^\s<>"']*/.test(trimmed);
-        const nextContinuesAfterAssignOrPct =
-          prevEndsAssignOrPct &&
-          (isPureUrlLine ||
-            /^[A-Za-z0-9._~%+=-]+&[A-Za-z0-9_.-]+=/.test(trimmed) ||
-            /^[A-Za-z0-9._~%+=-]{4,}(?=$|[\s\p{Script=Han}\p{Extended_Pictographic}])/u.test(
-              trimmed,
-            ));
-        const nextContinuesMidQueryValue =
-          prevHasQuery &&
-          !prevEndsQueryStartOrSep &&
-          (/^[A-Za-z0-9._~%+-]+(?:&[A-Za-z0-9_.-]+=|[A-Za-z0-9._~%+-]*=&[A-Za-z0-9_.-]+=)/.test(
-            trimmed,
-          ) ||
-            (isPureUrlLine &&
-              /[A-Za-z0-9_.-]=[^&]*$/.test(prevUrl) &&
-              /^[A-Za-z0-9._~%+-]{6,}={1,2}$/.test(trimmed)));
-        const nextContinuesAfterSlash =
-          prevEndsSlash &&
-          isPureUrlLine &&
-          (/^\?[A-Za-z0-9_.-]+=/.test(trimmed) ||
-            /^[A-Za-z0-9._~%+-]+\?[A-Za-z0-9_.-]+=/.test(trimmed) ||
-            (PATH_COLLECTION_TAIL_RE.test(prevUrl) &&
-              /^[A-Za-z0-9_-]{6,64}(?:\/|\?|$)/.test(trimmed)));
-
+        const tailMatch = LINE_ENDS_WITH_URL_RE.exec(prev);
         if (
-          nextStartsNewQuery ||
-          nextStartsQueryPair ||
-          nextStartsAmpParam ||
-          nextContinuesAfterAssignOrPct ||
-          nextContinuesMidQueryValue ||
-          nextContinuesAfterSlash
+          tailMatch &&
+          !STARTS_WITH_NEW_URL_RE.test(line) &&
+          !CONTAINS_SEPARATE_URL_RE.test(line) &&
+          shouldHealWrappedContinuation(tailMatch[0], line)
         ) {
-          merged[merged.length - 1] = `${prev}${trimmed}`;
+          healed[healed.length - 1] = `${prev}${line}`;
+          healedWrapCount++;
           continue;
         }
       }
     }
-    merged.push(trimmed);
+
+    sawBlankLine = false;
+    healed.push(line);
   }
-  return merged.join("\n");
+
+  return { lines: healed, healedWrapCount, inputTruncated };
 }
 
-function stripTrailingPunctuation(raw: string): string {
-  let text = raw.trim();
-  while (text.length > 0) {
-    const last = text[text.length - 1];
-    if (/[.,;!?:`'"\\]/.test(last)) {
-      text = text.slice(0, -1);
+export function stripTrailingPunctuation(raw: string): string {
+  const text = raw.trim();
+  if (!text) return "";
+
+  const lastCh = text[text.length - 1];
+  if (
+    !SIMPLE_TRAILING_PUNCT.has(lastCh) &&
+    lastCh !== ")" &&
+    lastCh !== "]" &&
+    lastCh !== "}"
+  ) {
+    return text;
+  }
+
+  let openParen = 0;
+  let closeParen = 0;
+  let openBracket = 0;
+  let closeBracket = 0;
+  let openBrace = 0;
+  let closeBrace = 0;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "(") openParen++;
+    else if (ch === ")") closeParen++;
+    else if (ch === "[") openBracket++;
+    else if (ch === "]") closeBracket++;
+    else if (ch === "{") openBrace++;
+    else if (ch === "}") closeBrace++;
+  }
+
+  let end = text.length;
+  while (end > 0) {
+    const last = text[end - 1];
+    if (SIMPLE_TRAILING_PUNCT.has(last)) {
+      end--;
       continue;
     }
-    if (last === ")") {
-      const opens = (text.match(/\(/g) || []).length;
-      const closes = (text.match(/\)/g) || []).length;
-      if (closes > opens) {
-        text = text.slice(0, -1);
-        continue;
-      }
+    if (last === ")" && closeParen > openParen) {
+      closeParen--;
+      end--;
+      continue;
     }
-    if (last === "]") {
-      const opens = (text.match(/\[/g) || []).length;
-      const closes = (text.match(/\]/g) || []).length;
-      if (closes > opens) {
-        text = text.slice(0, -1);
-        continue;
-      }
+    if (last === "]" && closeBracket > openBracket) {
+      closeBracket--;
+      end--;
+      continue;
     }
-    if (last === "}") {
-      const opens = (text.match(/\{/g) || []).length;
-      const closes = (text.match(/\}/g) || []).length;
-      if (closes > opens) {
-        text = text.slice(0, -1);
-        continue;
-      }
+    if (last === "}" && closeBrace > openBrace) {
+      closeBrace--;
+      end--;
+      continue;
     }
     break;
   }
-  return text;
+
+  return end === text.length ? text : text.slice(0, end);
 }
 
 function normalizeCandidate(candidate: string): string | null {
@@ -227,9 +347,9 @@ function isPreferredPlatformHost(urlStr: string): boolean {
  * can apply standard validation and error reporting.
  */
 export function extractShareUrl(rawInput: string | null | undefined): string {
-  const cleaned = String(rawInput ?? "").replace(ZERO_WIDTH_RE, "").trim();
-  if (!cleaned) return "";
-  const raw = healSingleShareWrap(cleaned);
+  const { lines } = healHardWrappedShareText(String(rawInput ?? ""));
+  if (lines.length === 0) return "";
+  const raw = lines.join("\n");
 
   const candidates: string[] = [];
   const seen = new Set<string>();
@@ -245,7 +365,7 @@ export function extractShareUrl(rawInput: string | null | undefined): string {
     if (match[0]) pushCandidate(match[0]);
   }
 
-  for (const match of raw.matchAll(SCHEMELESS_SHORT_RE)) {
+  for (const match of raw.matchAll(SCHEMELESS_PLATFORM_URL_RE)) {
     const bare = match[1];
     if (!bare) continue;
     // Skip matches that are already part of an explicit `http(s)://` match.
