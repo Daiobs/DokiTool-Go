@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createDownloadManager } from '../src/downloads/manager.ts';
-import { StreamingUnavailableError } from '../src/downloads/types.ts';
+import { StreamingPreStartError, StreamingUnavailableError } from '../src/downloads/types.ts';
 
 const request = (id = 'one') => ({ id, url: 'https://media.test/video.mp4', routes: [], filename: '作品.mp4' });
 const done = (input, transport = 'browser_streaming') => ({ ...input, transport, status: 'completed', loaded: 4, total: 4, speed: 0, elapsed: 1, averageSpeed: 4 });
@@ -85,11 +85,21 @@ test('only explicit pre-start capability failure permits Blob', async () => {
   assert.deepEqual(calls, ['probe', 'blob']);
 });
 
-test('CORS, source failures and lost START acknowledgements never start Blob', async () => {
+test('CORS, source failures and lost START acknowledgements never start probeNative or Blob', async () => {
   for (const error of [new TypeError('Failed to fetch'), new Error('HTTP 403'), Object.assign(new Error('unknown START'), { name: 'StreamingStateUnknownError' })]) {
-    const { manager, calls } = harness({ downloadStreaming: async () => { throw error; } });
-    await assert.rejects(manager.run(request(), new AbortController().signal, () => {}), err => err === error);
-    assert.ok(!calls.includes('blob'));
+    const { manager, calls } = harness({
+      downloadStreaming: async () => { throw error; },
+      probeNative: async () => { calls.push('probe'); return { url: request().url, filename: '附件.mp4' }; },
+    });
+    let delegatedCalls = 0;
+    await assert.rejects(
+      manager.run(request(), new AbortController().signal, () => {}, {
+        async onStreamingUnavailable() { delegatedCalls++; return true; },
+      }),
+      err => err === error,
+    );
+    assert.deepEqual(calls, []);
+    assert.equal(delegatedCalls, 0);
   }
 });
 
@@ -223,4 +233,80 @@ test('Issue #48 [B2-Polish-2]: tbvideo StreamingUnavailableError delegates to on
     async onStreamingUnavailable() { return false; },
   });
   assert.equal(res2.status, 'manual', 'declined tbvideo delegation must preserve manual fallback');
+});
+
+test('R193-01: StreamingPreStartError rescues eligible native attachments without silently choosing Blob or extension delegation', async () => {
+  // 1. Eligible attachment -> hands off natively without calling onStreamingUnavailable or downloadBlob
+  let delegatedCalls = 0;
+  const { manager: mAttach, calls: cAttach } = harness({
+    downloadStreaming: async () => { throw new StreamingPreStartError('下载连接页面加载失败'); },
+    probeNative: async () => { cAttach.push('probe'); return { url: request().url, filename: '附件.mp4' }; },
+  });
+  const resAttach = await mAttach.run(request(), new AbortController().signal, () => {}, {
+    async onStreamingUnavailable() { delegatedCalls++; return true; },
+  });
+  assert.deepEqual(cAttach, ['probe', 'native']);
+  assert.equal(delegatedCalls, 0);
+  assert.equal(resAttach.transport, 'browser_native');
+  assert.equal(resAttach.status, 'handed-off');
+  assert.equal(resAttach.filename, '附件.mp4');
+
+  // 2. Non-attachment -> rethrows original operational error without falling back to RAM-buffered Blob
+  const preStartErr = new StreamingPreStartError('下载服务查询或注册超时');
+  const observed = [];
+  const { manager: mInline, calls: cInline } = harness({
+    downloadStreaming: async () => { throw preStartErr; },
+  });
+  await assert.rejects(
+    mInline.run(request(), new AbortController().signal, snap => observed.push(snap)),
+    err => err === preStartErr,
+  );
+  assert.deepEqual(cInline, ['probe']);
+  assert.equal(observed.at(-1).status, 'failed');
+  assert.equal(observed.at(-1).error, '下载服务查询或注册超时');
+  assert.equal(observed.some(snap => snap.transport === 'browser_blob'), false);
+
+  // 3. Matching null completeProbe -> skips duplicate probeNative and rethrows without Blob
+  const cachedNullErr = new StreamingPreStartError('下载服务版本不兼容');
+  const { manager: mCachedNull, calls: cCachedNull } = harness({
+    downloadStreaming: async () => { throw cachedNullErr; },
+  });
+  await assert.rejects(
+    mCachedNull.run(
+      { ...request(), probe: { url: request().url, attachment: null } },
+      new AbortController().signal,
+      () => {},
+    ),
+    err => err === cachedNullErr,
+  );
+  assert.deepEqual(cCachedNull, []);
+
+  // 4. Abort during pre-START native fallback probing -> cancels cleanly without handoff or Blob
+  let finish, entered;
+  const probing = new Promise(resolve => { entered = resolve; });
+  const controller = new AbortController();
+  const { manager: mAbort, calls: cAbort } = harness({
+    downloadStreaming: async () => { throw new StreamingPreStartError('下载服务安装失败'); },
+    probeNative: () => { entered(); return new Promise(resolve => { finish = resolve; }); },
+  });
+  const abortRun = mAbort.run(request(), controller.signal, () => {});
+  await probing;
+  controller.abort();
+  finish({ url: request().url, filename: '附件.mp4' });
+  await assert.rejects(abortRun, { name: 'AbortError' });
+  assert.deepEqual(cAbort, []);
+
+  // 5. tbvideo never probes native or runs Blob on StreamingPreStartError
+  const tbReq = { ...request('tb-prestart'), tbvideo: true };
+  let tbDelegated = 0;
+  const { manager: mTb, calls: cTb } = harness({
+    downloadStreaming: async () => { throw new StreamingPreStartError('下载连接页面加载失败'); },
+    probeNative: async () => { cTb.push('probe'); return { url: tbReq.url, filename: '附件.mp4' }; },
+  });
+  const resTb = await mTb.run(tbReq, new AbortController().signal, () => {}, {
+    async onStreamingUnavailable() { tbDelegated++; return true; },
+  });
+  assert.equal(resTb.status, 'manual');
+  assert.deepEqual(cTb, []);
+  assert.equal(tbDelegated, 0);
 });

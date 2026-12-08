@@ -39,8 +39,23 @@ export function rpc(worker: ServiceWorker, message: object): Promise<WorkerReply
 }
 
 function supported(): boolean {
-  return typeof navigator !== "undefined" && globalThis.isSecureContext && "serviceWorker" in navigator
-    && typeof MessageChannel !== "undefined" && !!globalThis.crypto?.randomUUID;
+  try {
+    return typeof navigator !== "undefined" && globalThis.isSecureContext && "serviceWorker" in navigator
+      && !!navigator.serviceWorker
+      && typeof MessageChannel !== "undefined" && !!globalThis.crypto?.randomUUID;
+  } catch {
+    return false;
+  }
+}
+
+function isServiceWorkerPolicyDenied(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const name = (error as { name?: unknown }).name;
+  return (
+    name === "SecurityError" ||
+    name === "InvalidStateError" ||
+    name === "NotSupportedError"
+  );
 }
 
 function bounded<T>(request: Promise<T>): Promise<T> {
@@ -51,7 +66,7 @@ function bounded<T>(request: Promise<T>): Promise<T> {
 }
 
 function registration(): Promise<ServiceWorkerRegistration | undefined> {
-  discovery ??= bounded(navigator.serviceWorker.getRegistration(SCOPE))
+  discovery ??= bounded(Promise.resolve().then(() => navigator.serviceWorker.getRegistration(SCOPE)))
     .then(value => value && new URL(value.scope).pathname === SCOPE ? value : undefined)
     .finally(() => { discovery = undefined; });
   return discovery;
@@ -60,7 +75,12 @@ function registration(): Promise<ServiceWorkerRegistration | undefined> {
 /** Terminal-history cleanup does not create a worker, bind a task, or retain a bridge. */
 export async function existingWorker(): Promise<ServiceWorker | null> {
   if (!supported()) return null;
-  return (await registration())?.active || null;
+  try {
+    return (await registration())?.active || null;
+  } catch (error) {
+    if (isServiceWorkerPolicyDenied(error)) return null;
+    throw error;
+  }
 }
 
 const ACTIVATION_TIMEOUT_MS = 8000;
@@ -118,13 +138,22 @@ function activated(
 }
 
 async function registerWorker(): Promise<ServiceWorkerRegistration> {
-  return bounded(
-    navigator.serviceWorker.register("/downloads/worker.js", {
-      scope: SCOPE,
-      type: "module",
-      updateViaCache: "none",
-    }),
-  );
+  try {
+    return await bounded(
+      Promise.resolve().then(() =>
+        navigator.serviceWorker.register("/downloads/worker.js", {
+          scope: SCOPE,
+          type: "module",
+          updateViaCache: "none",
+        }),
+      ),
+    );
+  } catch (error) {
+    if (isServiceWorkerPolicyDenied(error)) {
+      throw new StreamingUnavailableError("当前浏览器限制使用流式下载服务", { cause: error });
+    }
+    throw error;
+  }
 }
 
 async function ensureActivatedRegistration(
@@ -170,7 +199,16 @@ async function ensureActivatedRegistration(
 }
 
 async function connect(create: boolean): Promise<WorkerSession | null> {
-  let reg = await registration();
+  let reg: ServiceWorkerRegistration | undefined;
+  try {
+    reg = await registration();
+  } catch (error) {
+    if (isServiceWorkerPolicyDenied(error)) {
+      if (create) throw new StreamingUnavailableError("当前浏览器限制使用流式下载服务", { cause: error });
+      return null;
+    }
+    throw error;
+  }
   if (!reg && create) reg = await registerWorker();
   if (!reg) return null;
   reg = await ensureActivatedRegistration(reg, create);

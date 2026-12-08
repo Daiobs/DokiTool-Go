@@ -2,7 +2,7 @@ import { probeNative, handoffNative } from "./native";
 import { downloadBlob } from "./blob";
 import { downloadStreaming } from "./streaming";
 import { extensionOf, extensionsFor, mediaUrl } from "./file";
-import { StreamingUnavailableError, type DownloadObserver, type DownloadRequest, type DownloadSnapshot, type SourceProbe } from "./types";
+import { StreamingPreStartError, StreamingUnavailableError, type DownloadObserver, type DownloadRequest, type DownloadSnapshot, type SourceProbe } from "./types";
 
 const transports = { probeNative, handoffNative, downloadStreaming, downloadBlob };
 type Transports = typeof transports;
@@ -114,25 +114,32 @@ export function createDownloadManager(implementations: Transports = transports) 
       } catch (error) {
         if (error instanceof Error && error.name === "StreamingStateUnknownError") throw error;
         signal.throwIfAborted();
+        if (error instanceof Error && error.name === "AbortError") throw error;
+        const isStreamingUnavailable = error instanceof StreamingUnavailableError;
+        const isPreStartFailure = error instanceof StreamingPreStartError;
         // A failed source, a lost START acknowledgement or an interrupted stream
         // is never permission to create a second download behind the user's back.
-        if (!(error instanceof StreamingUnavailableError)) throw error;
-        if (options?.onStreamingUnavailable) {
+        if (!isStreamingUnavailable && !isPreStartFailure) throw error;
+        if (isStreamingUnavailable && options?.onStreamingUnavailable) {
           const delegated = await options.onStreamingUnavailable();
           if (delegated) {
             return { ...snapshot, status: "handed-off" };
           }
           signal.throwIfAborted();
         }
-        // Only when SW streaming is unavailable and no extension took over — right
-        // before falling back to RAM-buffered Blob — probe for a verified native
-        // attachment so eligible large files avoid full-memory buffering.
+        // Before START no SW download was initiated, so checking for a verified
+        // native attachment cannot cause a duplicate transfer and preserves native
+        // attachment eligibility across both capability and pre-START setup failures.
         if (!hasMatchingCompleteProbe) {
           const attachment = await implementations.probeNative(request, signal);
           signal.throwIfAborted();
           const handedOff = tryHandoffEligibleAttachment(attachment);
           if (handedOff) return handedOff;
         }
+        // Only genuine streaming capability/policy unavailability permits falling
+        // back to RAM-buffered Blob; operational pre-START SW failures rethrow the
+        // original error when no native attachment is available.
+        if (!isStreamingUnavailable) throw error;
         return await implementations.downloadBlob(request, signal, publish);
       }
     } catch (error) {

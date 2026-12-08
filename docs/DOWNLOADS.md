@@ -108,11 +108,16 @@ before entering the existing manager. Later parsing and resolution cannot rewrit
 an active plan. File delivery uses a **streaming-first** order: Service Worker
 streaming runs directly without firing a redundant pre-SW full-GET attachment
 probe (`probeNative`) on every Web download (while still honoring a zero-extra-cost
-verified attachment already captured by a complete HTTP 200 `routeProbe`). Only
-when Service Worker streaming is unavailable (`StreamingUnavailableError`) and no
-extension takes over does `manager.ts` run `probeNative` right before falling back
-to RAM-buffered `downloadBlob`, so eligible attachments still hand off natively
-without buffering the full file in memory. The unified schema
+verified attachment already captured by a complete HTTP 200 `routeProbe`). If
+Service Worker setup fails strictly before `START` (`StreamingUnavailableError`
+when the browser lacks or restricts SW capability, or `StreamingPreStartError`
+for operational pre-`START` registration/bridge/protocol setup errors), `manager.ts`
+still probes for an eligible native attachment (`handoffNative`) unless a matching
+complete probe already ruled it out. Only genuine capability/policy unavailability
+(`StreamingUnavailableError`, after any declined/absent extension takeover) falls
+back further to RAM-buffered `downloadBlob`; operational pre-`START` failures
+rethrow without silently choosing `downloadBlob`, and post-`START` failures never
+fall back to `probeNative` or `downloadBlob`. The unified schema
 switch retained PR #7 lifecycle behavior; the current recovery change adds durable
 outcome records and bounded observation, without changing frozen media plans,
 admission, or natural Worker upgrades.
@@ -139,9 +144,12 @@ parser or of any real platform's current availability.
    media extension establish native handoff eligibility. If an earlier complete
    HTTP 200 `routeProbe` response for the exact target URL already confirmed an
    eligible attachment, `manager.ts` takes that zero-extra-cost fast path directly;
-   otherwise `probeNative` (a bounded three-second GET probe) runs **only when
-   Service Worker streaming is unavailable (`StreamingUnavailableError`) and no
-   extension took over**, immediately before falling back to RAM-buffered `blob.ts`.
+   otherwise `probeNative` (a bounded three-second GET probe) runs only when
+   Service Worker streaming fails strictly before `START` — either on capability/
+   policy unavailability (`StreamingUnavailableError`, after any declined/absent
+   extension takeover and immediately before falling back to RAM-buffered `blob.ts`)
+   or on operational pre-`START` setup failure (`StreamingPreStartError`, which
+   preserves native attachment handoff without silently falling back to `blob.ts`).
    Partial, failed, opaque or non-media responses cannot supply a cached decision,
    and hidden or unavailable headers mean unknown eligibility.
    Qualified attachments use a hidden, sandboxed iframe, avoiding an asynchronous

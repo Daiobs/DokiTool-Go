@@ -65,5 +65,19 @@ export type DownloadObserver = (snapshot: DownloadSnapshot) => void;
 
 export class StreamingUnavailableError extends Error {
   readonly safeToFallback = true;
-  constructor(message: string) { super(message); this.name = "StreamingUnavailableError"; }
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "StreamingUnavailableError";
+  }
+}
+
+/** Operational failure strictly before START (no task record, no START RPC, no transfer).
+ * Does not set `safeToFallback` (never authorizes RAM-buffered Blob fallback),
+ * while proving zero duplicate-download risk for native attachment handoff. */
+export class StreamingPreStartError extends Error {
+  readonly safeForNativeFallback = true;
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "StreamingPreStartError";
+  }
 }
