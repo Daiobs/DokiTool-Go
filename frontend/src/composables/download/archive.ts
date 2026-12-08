@@ -899,6 +899,22 @@ export function createArchiveController(deps: {
         onDeltaBytes: (delta) => {
           if (delta > 0) monitor.receive(delta);
         },
+        onRetry: (info) => {
+          if (!ownsTask(downloadId, abortController)) return;
+          const key =
+            info.kind === "route_switch"
+              ? "status_segments_switching_route"
+              : "status_segments_retrying";
+          const msg = createLocalizedMessage(key, {
+            segment: info.segment,
+            total: info.segmentCount,
+            percent: info.percent,
+          });
+          videoStore.updateDownload(downloadId, {
+            statusText: t(msg.key, msg.params),
+            statusMessage: msg,
+          });
+        },
         onProgress: (p) => {
           const msg = createLocalizedMessage("status_segments_progress", {
             segment: p.segment,

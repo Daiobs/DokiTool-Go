@@ -321,3 +321,273 @@ test('archive.ts lowers segment concurrency to <= 2 in single-item ZIP and keeps
     Object.defineProperty(globalThis, 'navigator', { value: origNav, configurable: true });
   }
 });
+
+test('segment multi-route resilience: backup recovers transient 503 once, 403 fails fast, non-last timeout switches quickly, and tail retry UX preserves context + speed', async () => {
+  const origFetch = globalThis.fetch;
+  const origDoc = globalThis.document;
+  const origCreateUrl = URL.createObjectURL;
+  const origRevokeUrl = URL.revokeObjectURL;
+
+  try {
+    URL.createObjectURL = () => 'blob:tail-retry-ux';
+    URL.revokeObjectURL = () => {};
+    globalThis.document = {
+      createElement: () => ({ click() {}, remove() {}, set href(_) {}, set download(_) {} }),
+      body: { appendChild() {} },
+    };
+
+    // 1. Multi-route segment: primary=403, backup hits transient 503 once -> recovers via bounded backup retry (no 95% fatal crash)
+    {
+      let backupHits = 0;
+      const retryEvents = [];
+      globalThis.fetch = async (url) => {
+        if (String(url).includes('primary')) return new Response('Forbidden', { status: 403 });
+        backupHits++;
+        if (backupHits === 1) return new Response('Unavailable', { status: 503 });
+        return new Response(new Uint8Array(1024).fill(0x55), {
+          status: 200,
+          headers: { 'content-type': 'video/mp2t', 'content-length': '1024' },
+        });
+      };
+      const blob = await segMod.mergeSegments(
+        [{ url: 'https://primary.example.test/seg24.ts', routes: ['https://backup.example.test/seg24.ts'] }],
+        { onRetry: ev => retryEvents.push(ev) },
+      );
+      assert.equal(blob.size, 1024);
+      assert.equal(backupHits, 2, 'backup route must get 1 bounded retry on transient 503');
+      assert.deepEqual(
+        retryEvents.map(e => `${e.kind}:${e.routeIndex}/${e.routeCount}:${e.attempt}/${e.maxAttempts}`),
+        ['route_switch:2/2:1/2', 'retry:2/2:2/2'],
+      );
+    }
+
+    // 2. Permanent 403 on backup route fails fast with ZERO retry delay
+    {
+      let backupHits = 0;
+      const retryEvents = [];
+      globalThis.fetch = async (url) => {
+        if (String(url).includes('primary')) return new Response('Forbidden', { status: 403 });
+        backupHits++;
+        return new Response('Forbidden', { status: 403 });
+      };
+      await assert.rejects(
+        segMod.mergeSegments(
+          [{ url: 'https://primary.example.test/dead.ts', routes: ['https://backup.example.test/dead.ts'] }],
+          { onRetry: ev => retryEvents.push(ev) },
+        ),
+        /HTTP 403/,
+      );
+      assert.equal(backupHits, 1, 'permanent HTTP 403 on last route must NOT retry');
+      assert.deepEqual(retryEvents.map(e => e.kind), ['route_switch']);
+    }
+
+    // 3. Stalled primary switches to backup after nonLastRouteTimeoutMs (instead of waiting 30s)
+    {
+      let primaryAborted = false;
+      const retryEvents = [];
+      globalThis.fetch = async (url, init) => {
+        if (String(url).includes('stall')) {
+          return new Promise((_res, rej) => {
+            init.signal.addEventListener('abort', () => {
+              primaryAborted = true;
+              rej(init.signal.reason || new DOMException('Aborted', 'AbortError'));
+            }, { once: true });
+          });
+        }
+        return new Response(new Uint8Array(512).fill(0x2a), {
+          status: 200,
+          headers: { 'content-type': 'video/mp2t', 'content-length': '512' },
+        });
+      };
+      const t0 = Date.now();
+      const blob = await segMod.mergeSegments(
+        [{ url: 'https://stall.example.test/seg.ts', routes: ['https://ok.example.test/seg.ts'] }],
+        { nonLastRouteTimeoutMs: 40, onRetry: ev => retryEvents.push(ev) },
+      );
+      assert.equal(blob.size, 512);
+      assert.equal(primaryAborted, true);
+      assert.ok(Date.now() - t0 < 2000, 'non-last stalled segment route must switch promptly');
+      assert.deepEqual(retryEvents.map(e => e.kind), ['route_switch']);
+    }
+
+    // 4. Tail retry UX + monitorTransfer status preservation + DownloadCard segments speed & EN zero-CJK parity
+    {
+      const { createTransferMonitor } = await import('../src/composables/download/helpers.ts');
+      const { translateStatusTextForLocale, createLocalizedMessage, formatDownloadText } = await import('../src/utils/downloadI18n.ts');
+      const { createSSRApp, h } = await import('vue');
+      const { renderToString } = await import('vue/server-renderer');
+      const { loadSfc } = await import('./helpers/loadSfc.mjs');
+
+      // 4a) monitorTransfer must preserve active retry/route_switch status and keep segment context on >=3s wait
+      const origDateNow = Date.now;
+      const origSetInterval = globalThis.setInterval;
+      const origClearInterval = globalThis.clearInterval;
+      let fakeNow = 5_000_000;
+      let intervalCb = null;
+      try {
+        Date.now = () => fakeNow;
+        globalThis.setInterval = (cb) => { intervalCb = cb; return 1; };
+        globalThis.clearInterval = () => { intervalCb = null; };
+
+        const downloads = [{
+          id: 1,
+          status: 'downloading',
+          progressKind: 'segments',
+          statusText: '分片 24/24 重试中（95%）...',
+          statusMessage: createLocalizedMessage('status_segments_retrying', { segment: 24, total: 24, percent: 95 }),
+        }];
+        const videoStore = {
+          downloads,
+          updateDownload: (id, patch) => Object.assign(downloads.find(d => d.id === id), patch),
+        };
+        const monitorTransfer = createTransferMonitor(
+          videoStore,
+          id => downloads.find(d => d.id === id),
+          () => true,
+          () => 'zh-CN',
+        );
+        const mon = monitorTransfer(1, new AbortController(), fakeNow, true);
+        mon.receive(4096);
+        fakeNow += 500;
+        intervalCb();
+        assert.ok(downloads[0].speed > 0, 'active segment burst reports non-zero speed');
+        fakeNow += 3500;
+        intervalCb();
+        assert.equal(downloads[0].statusMessage.key, 'status_segments_retrying', 'monitorTransfer must NOT overwrite active segment retry status with generic waiting');
+        assert.equal(downloads[0].statusText, '分片 24/24 重试中（95%）...');
+        assert.equal(downloads[0].speed, 0, 'speed must decay cleanly to 0 during retry stall');
+
+        // Normal downloading segment idle >= 3s transitions to status_segments_waiting (preserving 24/24 95%)
+        downloads[0].statusMessage = createLocalizedMessage('status_segments_progress', { segment: 24, total: 24, percent: 95 });
+        downloads[0].statusText = formatDownloadText('status_segments_progress', 'zh-CN', { segment: 24, total: 24, percent: 95 });
+        fakeNow += 3500;
+        intervalCb();
+        assert.equal(downloads[0].statusMessage.key, 'status_segments_waiting');
+        assert.equal(downloads[0].statusText, '分片 24/24 等待响应（95%）...');
+        mon.finish();
+      } finally {
+        Date.now = origDateNow;
+        globalThis.setInterval = origSetInterval;
+        globalThis.clearInterval = origClearInterval;
+      }
+
+      // 4a-ii) archive.ts downloadSegments wires onRetry into videoStore statusText/statusMessage
+      {
+        const statusLog = [];
+        const dlList = [{ id: 1, filename: 'wired.mp4', status: 'queued' }];
+        const store = {
+          resultData: null,
+          downloads: dlList,
+          addDownload: e => { dlList.push({ id: dlList.length + 1, ...e }); return dlList.length; },
+          updateDownload: (id, patch) => {
+            Object.assign(dlList.find(d => d.id === id), patch);
+            if (patch.statusMessage?.key) statusLog.push(`${patch.statusMessage.key}:${patch.statusText}`);
+          },
+        };
+        const ctrl = createArchiveController({
+          videoStore: store,
+          showToast: () => {},
+          apiContext: { apiOrigin: 'https://api.example.test' },
+          archiveRetries: new Map(),
+          ownsTask: () => true,
+          monitorTransfer: () => ({ receive: () => {}, finish: () => {} }),
+          snapshotTarget: (s, item) => getDownloadTarget(item, s.choice ?? null, {}),
+          preparedSnapshot: (s, item) => ({ ...s, item }),
+          resolvedTarget: async snap => ({ item: snap.item, target: getDownloadTarget(snap.item, snap.choice ?? null, {}) }),
+        });
+        let backupCalls = 0;
+        globalThis.fetch = async (url) => {
+          if (String(url).includes('seg1-p')) return new Response('Forbidden', { status: 403 });
+          if (String(url).includes('seg1-b')) {
+            backupCalls++;
+            if (backupCalls === 1) return new Response('Unavailable', { status: 503 });
+          }
+          return new Response(new Uint8Array(512).fill(0x41), {
+            status: 200,
+            headers: { 'content-type': 'video/mp2t', 'content-length': '512' },
+          });
+        };
+        await ctrl.downloadSegments(
+          [
+            'https://ok.example.test/seg0.ts',
+            { url: 'https://bad.example.test/seg1-p.ts', routes: ['https://ok.example.test/seg1-b.ts'] },
+          ],
+          'wired.mp4',
+          1,
+        );
+        assert.ok(
+          statusLog.some(s => s.startsWith('status_segments_switching_route:')),
+          `downloadSegments must publish status_segments_switching_route, got: ${JSON.stringify(statusLog)}`,
+        );
+        assert.ok(
+          statusLog.some(s => s.startsWith('status_segments_retrying:')),
+          `downloadSegments must publish status_segments_retrying, got: ${JSON.stringify(statusLog)}`,
+        );
+        assert.equal(dlList[0].status, 'completed');
+      }
+
+      // 4b) DownloadCard renders live speed (and 0 B/s during stall) for progressKind='segments' and zero CJK leaks in EN
+      const DownloadCard = await loadSfc(new URL('../src/components/DownloadCard.vue', import.meta.url));
+      const segTasks = [
+        {
+          id: 11,
+          filename: 'tail_retry.mp4',
+          status: 'downloading',
+          progressKind: 'segments',
+          percent: 95,
+          transferred: 23 * 65536,
+          speed: 0,
+          averageSpeed: 512 * 1024,
+          elapsed: 6.2,
+          statusText: '分片 24/24 重试中（95%）...',
+          statusMessage: createLocalizedMessage('status_segments_retrying', { segment: 24, total: 24, percent: 95 }),
+        },
+        {
+          id: 12,
+          filename: 'tail_switch.mp4',
+          status: 'downloading',
+          progressKind: 'segments',
+          percent: 96,
+          transferred: 24 * 65536,
+          speed: 2 * 1024 * 1024,
+          averageSpeed: 1024 * 1024,
+          elapsed: 3.1,
+          statusText: '分片 24/24 切换备用线路（96%）...',
+        },
+        {
+          id: 13,
+          filename: 'tail_wait.mp4',
+          status: 'downloading',
+          progressKind: 'segments',
+          percent: 95,
+          transferred: 23 * 65536,
+          speed: 0,
+          averageSpeed: 256 * 1024,
+          elapsed: 4.0,
+          statusText: '分片 24/24 等待响应（95%）...',
+        },
+      ];
+      const zhHtml = await renderToString(createSSRApp({ render: () => h(DownloadCard, { downloads: segTasks, locale: 'zh-CN' }) }));
+      assert.match(zhHtml, /分片 24\/24 重试中（95%）\.\.\./);
+      assert.match(zhHtml, /分片 24\/24 切换备用线路（96%）\.\.\./);
+      assert.match(zhHtml, /分片 24\/24 等待响应（95%）\.\.\./);
+      assert.match(zhHtml, /2 MB\/s/, 'DownloadCard must display live speed for progressKind=segments');
+      assert.match(zhHtml, /0 B\/s/, 'DownloadCard must show honest 0 B/s during tail retry stall once bytes were transferred');
+
+      const enHtml = await renderToString(createSSRApp({ render: () => h(DownloadCard, { downloads: segTasks, locale: 'en' }) }));
+      assert.match(enHtml, /Retrying segment 24\/24 \(95%\)/);
+      assert.match(enHtml, /Switching route for segment 24\/24 \(96%\)/);
+      assert.match(enHtml, /Waiting for segment 24\/24 \(95%\)/);
+      assert.doesNotMatch(enHtml, /[\u4e00-\u9fff]/, 'EN DownloadCard segment tail statuses must have 0 CJK leaks');
+      assert.equal(
+        translateStatusTextForLocale('分片 24/24 切换备用线路（95%）...', undefined, 'en'),
+        'Switching route for segment 24/24 (95%)…',
+      );
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.document = origDoc;
+    URL.createObjectURL = origCreateUrl;
+    URL.revokeObjectURL = origRevokeUrl;
+  }
+});

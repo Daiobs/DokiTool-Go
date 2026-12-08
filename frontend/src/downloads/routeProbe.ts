@@ -787,7 +787,7 @@ export async function probeFileTarget<
   signal: AbortSignal,
   onStatus?: (statusText: string) => unknown,
   options: RouteProbeOptions = {},
-): Promise<T & { probeObservation?: RouteProbeObservation }> {
+): Promise<T & { probeObservation?: RouteProbeObservation; skippedSmallFileProbe?: boolean }> {
   throwIfAborted(signal);
   // Pair resources (live_photo motion/cover) keep single-save source selection
   // aligned with pair-ZIP archiving (first available source, retaining backups
@@ -831,7 +831,7 @@ export async function probeFileTarget<
       probeBytes: options.probeBytes,
     })
   ) {
-    return target;
+    return { ...target, skippedSmallFileProbe: true };
   }
   onStatus?.("正在优选下载线路...");
   const probed = await probeAndOrderSources(sources, context, signal, {

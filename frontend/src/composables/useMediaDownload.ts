@@ -493,6 +493,9 @@ export function useMediaDownload({
               probe,
               formatMime: context?.formatMime,
               locale: getLocale(),
+              ...(context?.smallRouteFailover && routes.length > 1
+                ? { smallRouteFailover: true }
+                : {}),
             },
         controller.signal,
         (snapshot) => {
@@ -784,6 +787,7 @@ export function useMediaDownload({
         let probedObservation:
           | import("../downloads/routeProbe").RouteProbeObservation
           | undefined;
+        let skippedSmallFileProbe = false;
         if (
           !snapshot.pinned &&
           target.kind === "file" &&
@@ -808,6 +812,7 @@ export function useMediaDownload({
           );
           target = probedTarget;
           probedObservation = probedTarget.probeObservation;
+          skippedSmallFileProbe = Boolean(probedTarget.skippedSmallFileProbe);
           if (!ownsTask(id, controller)) return false;
 
           const adaptiveOpfs =
@@ -880,6 +885,7 @@ export function useMediaDownload({
             selectionKey: snapshot.selectionKey,
             sources: delivery.kind === "file" ? delivery.sources : [],
             formatMime,
+            ...(skippedSmallFileProbe ? { smallRouteFailover: true } : {}),
             snapshot,
             autoRefreshUsed: Boolean(refresh || options?.autoRefreshUsed),
             enqueueOptions: options,

@@ -4,11 +4,16 @@ import { attachmentFormat, cleanFilename } from "./media-format.js";
 import { resolveDecodedLength } from "./decoded-length.js";
 import { readCandidate, validCandidate, reportTbvideo } from "./tbvideo.js";
 const PROTOCOL = 1;
-const BUILD = "downloads-20261124.3";
+const BUILD = "downloads-20261208.1";
 const INSTANCE = crypto.randomUUID();
 const store = createTaskStore();
 const MAX_ACTIVE = 2;
 const IDLE_MS = 45_000;
+// Bounded non-last-route guard used ONLY when small-file (<= 2 MiB) route probing was skipped.
+// Never applied on the last route or single-route downloads so weak networks never false-fail.
+const SMALL_FAILOVER_HEADER_MS = 5_000;
+const SMALL_FAILOVER_TRICKLE_BYTES = 64 * 1024;
+const SMALL_FAILOVER_TRICKLE_MS = 1_500;
 // Bound attachment-response preparation below browser extended-event limits.
 // Legacy clients also queue inside that response; admission-aware clients do not.
 const RESPONSE_MS = 120_000;
@@ -505,7 +510,7 @@ function prune() {
   if (oldest) historyTimer = setTimeout(prune, Math.max(1, oldest.finishedAt + RETAIN_MS - now));
 }
 
-async function timed(task, operation) {
+async function timed(task, operation, timeoutMs = IDLE_MS, timeoutMessage = "来源超过 45 秒没有返回数据，请重新下载") {
   if (task.controller.signal.aborted) throw abortError();
   task.pendingUpstream = (task.pendingUpstream || 0) + 1;
   let timer;
@@ -516,7 +521,7 @@ async function timed(task, operation) {
       new Promise((_, reject) => {
         onAbort = () => reject(abortError());
         task.controller.signal.addEventListener("abort", onAbort, { once: true });
-        timer = setTimeout(() => reject(new Error("来源超过 45 秒没有返回数据，请重新下载")), IDLE_MS);
+        timer = setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
       }),
     ]);
   } finally {
@@ -854,7 +859,9 @@ function mediaHeaders(response, filename, formatMime, sourceSize) {
 async function prepare(task) {
   let lastError;
   // Only before returning the attachment response can another route replace this one.
-  for (const url of task.routes) {
+  for (let routeIdx = 0; routeIdx < task.routes.length; routeIdx++) {
+    const url = task.routes[routeIdx];
+    const guardSlowRoute = task.smallRouteFailover === true && routeIdx < task.routes.length - 1;
     const attempt = new AbortController();
     const abortAttempt = () => attempt.abort();
     task.controller.signal.addEventListener("abort", abortAttempt, { once: true });
@@ -863,20 +870,54 @@ async function prepare(task) {
       task.state.url = url;
       publish(task, true);
       const credentials = new URL(url).origin === self.location.origin ? "same-origin" : "omit";
-      response = await timed(task, () => fetch(url, {
-        signal: attempt.signal, mode: "cors", credentials,
-        referrerPolicy: "no-referrer", cache: "no-store",
-      }));
+      const headerDeadline = guardSlowRoute ? Date.now() + SMALL_FAILOVER_HEADER_MS : 0;
+      const headerTimeoutMsg = guardSlowRoute ? "主线路响应过慢，切换备用线路" : undefined;
+      response = await timed(
+        task,
+        () => fetch(url, {
+          signal: attempt.signal, mode: "cors", credentials,
+          referrerPolicy: "no-referrer", cache: "no-store",
+        }),
+        guardSlowRoute ? SMALL_FAILOVER_HEADER_MS : IDLE_MS,
+        headerTimeoutMsg,
+      );
       if (response?.url) {
         sourceUrl(response.url);
       }
       const metadata = mediaHeaders(response, task.state.filename, task.formatMime, task.sourceSizes?.[url]);
       task.reader = response.body.getReader();
-      const first = await timed(task, () => task.reader.read());
+      let firstTimeoutMs = IDLE_MS;
+      if (guardSlowRoute) {
+        firstTimeoutMs = headerDeadline - Date.now();
+        if (firstTimeoutMs <= 0) throw new Error(headerTimeoutMsg);
+      }
+      const first = await timed(task, () => task.reader.read(), firstTimeoutMs, headerTimeoutMsg);
       if (first.done || !first.value?.length) throw new Error("资源为空");
       const prefix = new TextDecoder().decode(first.value.subarray(0, 100)).trimStart();
       if (/^(?:<!doctype|<html|#EXTM3U|\{"|\[\{)/i.test(prefix)) throw new Error("资源返回了页面或播放清单，不能作为完整视频保存");
       if (metadata.total && first.value.length > metadata.total) throw new Error("下载长度与来源声明不一致");
+      const initialChunks = [first.value];
+      let initialBytes = first.value.length;
+      let reachedEof = false;
+      if (guardSlowRoute && initialBytes < SMALL_FAILOVER_TRICKLE_BYTES) {
+        const trickleDeadline = Date.now() + SMALL_FAILOVER_TRICKLE_MS;
+        while (initialBytes < SMALL_FAILOVER_TRICKLE_BYTES) {
+          const remainingMs = trickleDeadline - Date.now();
+          if (remainingMs <= 0) throw new Error("主线路传输过慢，切换备用线路");
+          const next = await timed(task, () => task.reader.read(), remainingMs, "主线路传输过慢，切换备用线路");
+          if (next.done) {
+            reachedEof = true;
+            break;
+          }
+          if (!next.value?.length) continue;
+          initialBytes += next.value.length;
+          if (metadata.total && initialBytes > metadata.total) throw new Error("下载长度与来源声明不一致");
+          initialChunks.push(next.value);
+        }
+        if (reachedEof && metadata.total && initialBytes !== metadata.total) {
+          throw new Error("下载不完整，请重新下载");
+        }
+      }
       if (task.controller.signal.aborted) throw abortError();
       Object.assign(task.state, metadata);
       task.initialAttempt = attempt;
@@ -889,11 +930,12 @@ async function prepare(task) {
         ? metadata.total
         : (rangeAllowedByHeaders ? parsePositiveIntHeader(response.headers, "content-length") : 0);
       const rangeEligible =
+        !reachedEof &&
         rangeAllowedByHeaders &&
         rangeCandidateTotal >= RANGE_THRESHOLD_BYTES &&
-        first.value.length < rangeCandidateTotal;
+        initialBytes < rangeCandidateTotal;
       const chunk0End = rangeEligible
-        ? Math.min(rangeCandidateTotal, Math.max(RANGE_INITIAL_CHUNK_BYTES, first.value.length))
+        ? Math.min(rangeCandidateTotal, Math.max(RANGE_INITIAL_CHUNK_BYTES, initialBytes))
         : 0;
       const rangeConfig = rangeEligible && chunk0End < rangeCandidateTotal ? {
         url,
@@ -902,7 +944,7 @@ async function prepare(task) {
         initialETag: strongETag(response.headers.get("etag")),
       } : null;
       // Keep this attempt alive; cancelling the task aborts its source request as well.
-      return { first: first.value, mime: metadata.mime, rangeConfig };
+      return { initialChunks, reachedEof, mime: metadata.mime, rangeConfig };
     } catch (error) {
       lastError = error;
       attempt.abort();
@@ -934,7 +976,9 @@ async function attachment(task) {
   const prepared = await prepare(task);
   if (task.controller.signal.aborted) throw abortError();
   task.timing = transferTiming(prepareStarted, performance.now());
-  let first = prepared.first;
+  const initialChunks = prepared.initialChunks;
+  let initialIndex = 0;
+  const initialReachedEof = prepared.reachedEof === true;
   const range = prepared.rangeConfig ? createRangeScheduler(task, prepared.rangeConfig) : null;
   task.range = range;
   let deliveryMode = "initial";
@@ -949,7 +993,7 @@ async function attachment(task) {
         if (task.controller.signal.aborted) throw abortError();
         if (range?.getFatalError?.()) throw range.getFatalError();
         task.lastPullAt = Date.now();
-        if (deliveryMode === "initial" && range && !first && task.state.loaded === range.chunk0End) {
+        if (deliveryMode === "initial" && range && initialIndex >= initialChunks.length && task.state.loaded === range.chunk0End) {
           if (range.isProbing()) {
             await range.waitProbeSettled();
             if (task.controller.signal.aborted) throw abortError();
@@ -971,11 +1015,18 @@ async function attachment(task) {
           item = range.nextSlice();
           if (!item) throw new Error("分片调度状态异常");
         } else {
-          if (first && range) range.startProbe();
-          task.timing?.pull(!!first);
-          item = first ? { value: first, done: false } : await timed(task, () => task.reader.read());
+          const hasBuffered = initialIndex < initialChunks.length;
+          if (initialIndex === 0 && hasBuffered && range) range.startProbe();
+          task.timing?.pull(hasBuffered || initialReachedEof);
+          if (hasBuffered) {
+            item = { value: initialChunks[initialIndex], done: false };
+            initialChunks[initialIndex++] = undefined;
+          } else if (initialReachedEof) {
+            item = { done: true };
+          } else {
+            item = await timed(task, () => task.reader.read());
+          }
           task.timing?.received();
-          first = undefined;
           if (range?.getFatalError?.()) throw range.getFatalError();
           if (!item.done && range && task.state.loaded + item.value.length >= range.chunk0End) {
             if (range.isProbing() && task.state.loaded + item.value.length > range.chunk0End) {
@@ -1117,7 +1168,8 @@ self.addEventListener("message", event => {
           const now = Date.now();
           const startedAt = Number.isFinite(request.startedAt) && request.startedAt > 0 && request.startedAt <= now ? request.startedAt : now;
           task = {
-            token: message.token, routes, tbvideo, tbvideoEvent: tbvideo ? request.tbvideoEvent : undefined, sourceSizes: request.sourceSizes, formatMime: request.formatMime,
+            token: message.token, routes, smallRouteFailover: request.smallRouteFailover === true && routes.length > 1,
+            tbvideo, tbvideoEvent: tbvideo ? request.tbvideoEvent : undefined, sourceSizes: request.sourceSizes, formatMime: request.formatMime,
             controller: new AbortController(), subscribers: new Set(),
             startedAt, publishedAt: now, revision: 0, admission: message.admission === true,
             state: { id: request.id, transport: "browser_streaming", status: "queued", filename: cleanFilename(request.filename), url: tbvideo ? "" : routes[0], loaded: 0, total: 0, totalIsExact: false, speed: 0, elapsed: 0, averageSpeed: 0,

@@ -590,7 +590,7 @@ test('finished elapsed time and average speed remain stable across later queries
 test('worker reports its build and separates total elapsed time from transfer speed', async t => {
   const h = harness(async () => media()); t.after(() => h.close());
   const ping = await h.send({ action: 'ping' });
-  assert.equal(ping.workerBuild, 'downloads-20261124.3');
+  assert.equal(ping.workerBuild, 'downloads-20261208.1');
   assert.equal(ping.capabilities.admission, true);
   await h.start(1, [], { startedAt: 995_000 });
   assert.equal((await h.query(1)).elapsed, 5);
@@ -2261,5 +2261,162 @@ test('PR #39 F1+Low-11: prepare() and fetchChunk() allow valid public CDN 302 re
       assert.equal(evilAttempts, 1, `fetchChunk() must NOT retry malicious redirect to ${evilUrl} (postSwitch=${failOnPostSwitch})`);
       assert.equal(evilCancelled, 1, `fetchChunk() must cancel response body for malicious redirect to ${evilUrl} (postSwitch=${failOnPostSwitch})`);
     }
+  }
+});
+
+test('smallRouteFailover: pre-header blackhole (5s) and pre-commit trickle (1.5s) fail over cleanly while preserving 0-waste healthy & weak-network last-route safety', async t => {
+  const s0 = 'https://cdn-primary.test/small.mp4';
+  const s1 = 'https://cdn-backup.test/small.mp4';
+
+  // 1. Pre-header blackhole on S0 switches to S1 at 5_000ms (not 45_000ms) and delivers exact S1 bytes
+  {
+    const s1Payload = new Uint8Array(80 * 1024).fill(0x5a);
+    let s0Aborted = false;
+    const seen = [];
+    const h = harness(async (url, init) => {
+      seen.push(url);
+      if (url === s0) {
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            s0Aborted = true;
+            reject(new DOMException('Aborted', 'AbortError'));
+          }, { once: true });
+        });
+      }
+      return new Response(s1Payload, {
+        headers: { 'content-type': 'video/mp4', 'content-length': String(s1Payload.length) },
+      });
+    });
+    t.after(() => h.close());
+    await h.start(1, [s1], { url: s0, smallRouteFailover: true });
+    const dlPromise = h.download(1);
+    await new Promise(r => setImmediate(r));
+    assert.ok([...h.timers.values()].some(tm => tm.delay === 5000), 'non-last small route must arm 5000ms header timer');
+    h.advance(5000);
+    h.tick(5000);
+    const resp = await dlPromise;
+    assert.equal(resp.status, 200);
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    assert.equal(buf.length, s1Payload.length);
+    assert.equal(buf[0], 0x5a);
+    assert.equal(s0Aborted, true, 'blackholed S0 fetch must be aborted on switch');
+    assert.deepEqual(seen, [s0, s1]);
+    const snap = await h.query(1);
+    assert.equal(snap.status, 'completed');
+    assert.equal(snap.url, s1);
+  }
+
+  // 2. Slow trickle on S0 (< 64 KiB in 1.5s) aborts S0 pre-commit and completes via S1 with exact bytes
+  {
+    const s1Payload = new Uint8Array(96 * 1024).fill(0x3c);
+    let s0Cancelled = false;
+    let s0Pulls = 0;
+    const seen = [];
+    const h = harness(async (url) => {
+      seen.push(url);
+      if (url === s0) {
+        return new Response(new ReadableStream({
+          pull(controller) {
+            s0Pulls++;
+            if (s0Pulls === 1) {
+              controller.enqueue(new Uint8Array(16 * 1024).fill(0x11));
+            }
+            // Subsequent pulls stall past the 1500ms trickle deadline
+          },
+          cancel() { s0Cancelled = true; },
+        }, { highWaterMark: 0 }), {
+          headers: { 'content-type': 'video/mp4', 'content-length': String(s1Payload.length) },
+        });
+      }
+      return new Response(s1Payload, {
+        headers: { 'content-type': 'video/mp4', 'content-length': String(s1Payload.length) },
+      });
+    });
+    t.after(() => h.close());
+    await h.start(2, [s1], { url: s0, smallRouteFailover: true });
+    const dlPromise = h.download(2);
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    assert.ok([...h.timers.values()].some(tm => tm.delay === 1500), 'non-last small route must arm 1500ms trickle timer');
+    h.advance(1500);
+    h.tick(1500);
+    const resp = await dlPromise;
+    assert.equal(resp.status, 200);
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    assert.equal(buf.length, s1Payload.length);
+    assert.equal(buf[0], 0x3c, 'delivered bytes must come strictly from S1 with zero S0 prefix contamination');
+    assert.equal(s0Cancelled, true);
+    assert.deepEqual(seen, [s0, s1]);
+    assert.equal((await h.query(2)).url, s1);
+  }
+
+  // 3. Healthy S0 (multi-chunk >= 64 KiB and tiny < 64 KiB EOF) forwards buffered chunks verbatim with 0 backup hits
+  for (const [taskNum, parts] of [
+    [3, [new Uint8Array(24 * 1024).fill(1), new Uint8Array(40 * 1024).fill(2), new Uint8Array(16 * 1024).fill(3)]],
+    [4, [new Uint8Array(12 * 1024).fill(7)]],
+  ]) {
+    const totalLen = parts.reduce((a, b) => a + b.length, 0);
+    const seen = [];
+    const h = harness(async (url) => {
+      seen.push(url);
+      let idx = 0;
+      return new Response(new ReadableStream({
+        pull(controller) { idx < parts.length ? controller.enqueue(parts[idx++]) : controller.close(); },
+      }, { highWaterMark: 0 }), {
+        headers: { 'content-type': 'video/mp4', 'content-length': String(totalLen) },
+      });
+    });
+    t.after(() => h.close());
+    await h.start(taskNum, [s1], { url: s0, smallRouteFailover: true });
+    const resp = await h.download(taskNum);
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    assert.equal(buf.length, totalLen);
+    assert.equal(buf[0], parts[0][0]);
+    assert.equal(buf[buf.length - 1], parts[parts.length - 1][0]);
+    assert.deepEqual(seen, [s0], 'healthy S0 must never touch backup S1');
+    assert.equal((await h.query(taskNum)).status, 'completed');
+  }
+
+  // 4. Counterfactual weak-network safety: single-route & last-route NEVER get 5s/1.5s aborts (keep full 45s)
+  {
+    let s1Pulls = 0;
+    let releaseS1Tail;
+    const h = harness(async (url) => {
+      if (url === s0) return new Response('Forbidden', { status: 403 });
+      return new Response(new ReadableStream({
+        async pull(controller) {
+          s1Pulls++;
+          if (s1Pulls === 1) {
+            controller.enqueue(new Uint8Array(8 * 1024).fill(0x22));
+            return;
+          }
+          if (s1Pulls === 2) {
+            await new Promise(r => { releaseS1Tail = r; });
+            controller.enqueue(new Uint8Array(8 * 1024).fill(0x44));
+            return;
+          }
+          controller.close();
+        },
+      }, { highWaterMark: 0 }), {
+        headers: { 'content-type': 'video/mp4', 'content-length': String(16 * 1024) },
+      });
+    });
+    t.after(() => h.close());
+    await h.start(5, [s1], { url: s0, smallRouteFailover: true });
+    const resp = await h.download(5);
+    assert.equal(resp.status, 200, 'last route S1 must commit on first chunk without pre-commit trickle guard');
+    const reader = resp.body.getReader();
+    const c1 = await reader.read();
+    assert.equal(c1.value.length, 8 * 1024);
+    const c2Promise = reader.read();
+    await new Promise(r => setImmediate(r));
+    assert.ok([...h.timers.values()].some(tm => tm.delay === 45000), 'last route S1 must retain full 45000ms idle timer');
+    assert.ok(![...h.timers.values()].some(tm => tm.delay === 1500 || tm.delay === 5000), 'last route S1 must NEVER arm short failover timers');
+    h.advance(10000);
+    releaseS1Tail();
+    const c2 = await c2Promise;
+    assert.equal(c2.value.length, 8 * 1024);
+    assert.equal((await reader.read()).done, true);
+    assert.equal((await h.query(5)).status, 'completed');
   }
 });

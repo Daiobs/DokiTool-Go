@@ -72,6 +72,7 @@ export interface SourceContext {
   variantId?: string;
   sources?: Source[];
   formatMime?: string;
+  smallRouteFailover?: boolean;
   tbvideo?: { item: TbvideoItem; candidate: string };
   selectionKey?: string;
   snapshot?: ItemSnapshot;
@@ -372,6 +373,42 @@ export function createTransferMonitor(
       const waitingKey = received
         ? "status_waiting_data"
         : "status_waiting_server";
+      const isIdleDownload =
+        !finished &&
+        bytes &&
+        task?.status === "downloading" &&
+        now - lastReceivedAt >= 3000;
+      const segKey = task?.statusMessage?.key;
+      const isSegmentRecovering =
+        task?.progressKind === "segments" &&
+        (segKey === "status_segments_retrying" ||
+          segKey === "status_segments_switching_route");
+      const segWaitParams =
+        task?.progressKind === "segments" &&
+        (segKey === "status_segments_progress" ||
+          segKey === "status_segments_waiting") &&
+        task.statusMessage?.params
+          ? task.statusMessage.params
+          : null;
+      const idleStatusPatch =
+        !isIdleDownload || isSegmentRecovering
+          ? {}
+          : segWaitParams
+            ? {
+                statusText: formatDownloadText(
+                  "status_segments_waiting",
+                  getLocale(),
+                  segWaitParams,
+                ),
+                statusMessage: createLocalizedMessage(
+                  "status_segments_waiting",
+                  segWaitParams,
+                ),
+              }
+            : {
+                statusText: formatDownloadText(waitingKey, getLocale()),
+                statusMessage: createLocalizedMessage(waitingKey),
+              };
       videoStore.updateDownload(id, {
         elapsed,
         speed:
@@ -382,15 +419,7 @@ export function createTransferMonitor(
               averageSpeed: received / Math.max(elapsed, 0.001),
             }
           : {}),
-        ...(!finished &&
-        bytes &&
-        task?.status === "downloading" &&
-        now - lastReceivedAt >= 3000
-          ? {
-              statusText: formatDownloadText(waitingKey, getLocale()),
-              statusMessage: createLocalizedMessage(waitingKey),
-            }
-          : {}),
+        ...idleStatusPatch,
       });
       sampleBytes = received;
       sampleTime = now;

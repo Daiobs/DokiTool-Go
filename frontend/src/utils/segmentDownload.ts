@@ -38,6 +38,8 @@ export const WEB_ZIP_DIRECT_STREAM_THRESHOLD_BYTES = 8 * 1024 * 1024; // 8 MiB
 export const DEFAULT_SEGMENT_CONCURRENCY = 4;
 export const MAX_SEGMENT_CONCURRENCY = 4;
 export const ZIP_LOW_BATCH_SEGMENT_CONCURRENCY = 2;
+export const SEGMENT_NON_LAST_ROUTE_TIMEOUT_MS = 8_000;
+export const SEGMENT_BACKUP_TRANSIENT_RETRIES = 1;
 
 /** 带可选字节区间的分片描述（HLS BYTERANGE / 普通整文件分片通用） */
 export interface HlsSegment {
@@ -59,12 +61,29 @@ export interface SegmentProgress {
   segmentCount: number;
 }
 
+export interface SegmentRetryInfo {
+  /** 正在重试或切换线路的分片序号（1 起始） */
+  segment: number;
+  segmentCount: number;
+  /** 当前单调总百分比（0..99） */
+  percent: number;
+  kind: "retry" | "route_switch";
+  /** 当前线路的尝试次数（1 起始，如 2 表示首次重试） */
+  attempt: number;
+  maxAttempts: number;
+  /** 当前候选线路序号（1 起始） */
+  routeIndex: number;
+  routeCount: number;
+}
+
 export interface MergeOptions {
   signal?: AbortSignal;
   filename: string;
   onProgress?: (progress: SegmentProgress) => void | Promise<void>;
+  onRetry?: (info: SegmentRetryInfo) => void | Promise<void>;
   onDeltaBytes?: (delta: number) => void | Promise<void>;
   concurrency?: number;
+  nonLastRouteTimeoutMs?: number;
 }
 
 function triggerDownload(blob: Blob, filename: string): void {
@@ -105,6 +124,39 @@ function isAbortFailure(error: unknown, signal?: AbortSignal): boolean {
   );
 }
 
+function isNonRetryableRouteError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    /\bHTTP\s+(?:401|403|404|410)\b/i.test(error.message)
+  );
+}
+
+async function waitRetryDelay(
+  delayMs: number,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal ? abortReason(signal) : new DOMException("Aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }, delayMs);
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+  });
+}
+
+interface FetchSegmentRetryEvent {
+  kind: "retry" | "route_switch";
+  attempt: number;
+  maxAttempts: number;
+  routeIndex: number;
+  routeCount: number;
+}
+
 /** Retain the existing bounded retry count; cancellation never retries. */
 async function fetchSegmentBlob(
   urlOrRoutes: string | string[],
@@ -115,6 +167,8 @@ async function fetchSegmentBlob(
   maxBytes?: number,
   maxBytesError?: string,
   onDeltaBytes?: (delta: number) => void | Promise<void>,
+  onRetry?: (event: FetchSegmentRetryEvent) => void | Promise<void>,
+  nonLastRouteTimeoutMs = SEGMENT_NON_LAST_ROUTE_TIMEOUT_MS,
 ): Promise<Blob> {
   const routes = Array.isArray(urlOrRoutes)
     ? [...new Set(urlOrRoutes.filter(Boolean))]
@@ -128,11 +182,19 @@ async function fetchSegmentBlob(
         error.message === maxBytesError,
     ) ||
     error instanceof RangeError;
-  const runAttempt = async (candidateUrl: string): Promise<Blob> => {
+  const notifyRetry = async (event: FetchSegmentRetryEvent): Promise<void> => {
+    if (!onRetry || signal?.aborted) return;
+    await Promise.resolve(onRetry(event)).catch(() => {});
+  };
+  const runAttempt = async (
+    candidateUrl: string,
+    timeoutMs?: number,
+  ): Promise<Blob> => {
     let attemptReported = 0;
     try {
       return await fetchMediaBlob(candidateUrl, {
         signal,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         onChunk:
           onChunk || onDeltaBytes
             ? async (loaded, total) => {
@@ -163,16 +225,51 @@ async function fetchSegmentBlob(
   };
   let lastError: unknown;
   if (routes.length > 1) {
-    for (const candidateUrl of routes) {
+    const maxLastRetries = Math.min(
+      Math.max(0, retries),
+      SEGMENT_BACKUP_TRANSIENT_RETRIES,
+    );
+    for (let routeIdx = 0; routeIdx < routes.length; routeIdx++) {
       throwIfAborted(signal);
-      try {
-        return await runAttempt(candidateUrl);
-      } catch (error) {
-        if (isFatal(error)) {
-          if (signal?.aborted) throw abortReason(signal);
-          throw error;
+      const candidateUrl = routes[routeIdx];
+      const isLastRoute = routeIdx === routes.length - 1;
+      const routeMaxAttempts = isLastRoute ? 1 + maxLastRetries : 1;
+      if (routeIdx > 0) {
+        await notifyRetry({
+          kind: "route_switch",
+          attempt: 1,
+          maxAttempts: routeMaxAttempts,
+          routeIndex: routeIdx + 1,
+          routeCount: routes.length,
+        });
+      }
+      for (let attempt = 0; attempt < routeMaxAttempts; attempt++) {
+        throwIfAborted(signal);
+        try {
+          return await runAttempt(
+            candidateUrl,
+            isLastRoute ? undefined : nonLastRouteTimeoutMs,
+          );
+        } catch (error) {
+          if (isFatal(error)) {
+            if (signal?.aborted) throw abortReason(signal);
+            throw error;
+          }
+          lastError = error;
+          const canRetryLast =
+            isLastRoute &&
+            attempt + 1 < routeMaxAttempts &&
+            !isNonRetryableRouteError(error);
+          if (!canRetryLast) break;
+          await notifyRetry({
+            kind: "retry",
+            attempt: attempt + 2,
+            maxAttempts: routeMaxAttempts,
+            routeIndex: routeIdx + 1,
+            routeCount: routes.length,
+          });
+          await waitRetryDelay(400 * (attempt + 1), signal);
         }
-        lastError = error;
       }
     }
     throw lastError instanceof Error ? lastError : new Error("分片下载失败");
@@ -188,12 +285,16 @@ async function fetchSegmentBlob(
         throw error;
       }
       lastError = error;
-      if (attempt < retries) await new Promise<void>((resolve, reject) => {
-        const abort = () => { clearTimeout(timer); reject(signal ? abortReason(signal) : new DOMException("Aborted", "AbortError")); };
-        const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, 400 * (attempt + 1));
-        signal?.addEventListener("abort", abort, { once: true });
-        if (signal?.aborted) abort();
-      });
+      if (attempt < retries) {
+        await notifyRetry({
+          kind: "retry",
+          attempt: attempt + 2,
+          maxAttempts: retries + 1,
+          routeIndex: 1,
+          routeCount: 1,
+        });
+        await waitRetryDelay(400 * (attempt + 1), signal);
+      }
     }
   }
   throw lastError instanceof Error ? lastError : new Error("分片下载失败");
@@ -310,10 +411,12 @@ export async function mergeSegments(
   options?: {
     signal?: AbortSignal;
     onProgress?: (progress: SegmentProgress) => void | Promise<void>;
+    onRetry?: (info: SegmentRetryInfo) => void | Promise<void>;
     onDeltaBytes?: (delta: number) => void | Promise<void>;
     maxBytes?: number;
     maxBytesError?: string;
     concurrency?: number;
+    nonLastRouteTimeoutMs?: number;
   },
 ): Promise<Blob> {
   const usable = normalizeSegments(segments);
@@ -321,10 +424,12 @@ export async function mergeSegments(
   const {
     signal,
     onProgress,
+    onRetry,
     onDeltaBytes,
     maxBytes = Number.MAX_SAFE_INTEGER,
     maxBytesError,
     concurrency,
+    nonLastRouteTimeoutMs = SEGMENT_NON_LAST_ROUTE_TIMEOUT_MS,
   } = options || {};
   throwIfAborted(signal);
   if (maxBytes <= 0) {
@@ -486,6 +591,18 @@ export async function mergeSegments(
               }
             }
           },
+          onRetry
+            ? async (event) => {
+                if (hasError || linked.signal.aborted) return;
+                await onRetry({
+                  segment: i + 1,
+                  segmentCount: usable.length,
+                  percent: maxPercent,
+                  ...event,
+                });
+              }
+            : undefined,
+          nonLastRouteTimeoutMs,
         );
         if (hasError || linked.signal.aborted) return;
         const deltaAdjust = part.size - segLoaded[i];
@@ -558,8 +675,10 @@ export async function mergeAndDownload(
   const merged = await mergeSegments(segments, {
     signal,
     onProgress: options.onProgress,
+    onRetry: options.onRetry,
     onDeltaBytes: options.onDeltaBytes,
     concurrency: options.concurrency,
+    nonLastRouteTimeoutMs: options.nonLastRouteTimeoutMs,
   });
   if (signal?.aborted) throw signal.reason;
   triggerDownload(merged, filename);

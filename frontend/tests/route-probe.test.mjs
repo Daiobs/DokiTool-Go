@@ -1219,6 +1219,7 @@ test('small-file routeProbe skip: skips <= 2 MiB known CORS-allowed files, prese
     );
     assert.equal(fetchCalls, 0, `expected 0 probe fetches for ${sz} B file`);
     assert.deepEqual(statuses, [], 'must not flash route-probing status when skipping small file');
+    assert.equal(out.skippedSmallFileProbe, true, 'must flag skippedSmallFileProbe so transport arms bounded non-last-route failover');
     assert.equal(out.url, sources[0].url);
     assert.deepEqual(out.routes, [sources[0].url, sources[1].url], 'must preserve backup routes for transport failover');
   }
@@ -1359,5 +1360,133 @@ test('small-file routeProbe skip: skips <= 2 MiB known CORS-allowed files, prese
       },
     );
     assert.equal(fetchCalls, tc.expectedFetches, `must probe for case: ${tc.name}`);
+  }
+
+  // 5. Blob transport smallRouteFailover: pre-header blackhole (5s) and trickle (<64KiB/1.5s) fail over cleanly while last route keeps full 30s
+  {
+    const { downloadBlob } = await import('../src/downloads/blob.ts');
+    const origFetch = globalThis.fetch;
+    const origDoc = globalThis.document;
+    const origCreateUrl = URL.createObjectURL;
+    const origRevokeUrl = URL.revokeObjectURL;
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const origDateNow = Date.now;
+    let fakeNow = 2_000_000;
+    const pendingTimers = new Map();
+    let timerSeq = 0;
+    try {
+      globalThis.document = {
+        createElement: () => ({ click() {}, remove() {}, set href(_) {}, set download(_) {} }),
+        body: { appendChild() {} },
+      };
+      URL.createObjectURL = () => 'blob:small-failover-test';
+      URL.revokeObjectURL = () => {};
+      Date.now = () => fakeNow;
+      globalThis.setTimeout = (fn, ms = 0) => {
+        const id = ++timerSeq;
+        pendingTimers.set(id, { fn, ms });
+        return id;
+      };
+      globalThis.clearTimeout = (id) => pendingTimers.delete(id);
+      const fireDelay = (ms) => {
+        for (const [id, t] of [...pendingTimers]) {
+          if (t.ms === ms) {
+            pendingTimers.delete(id);
+            t.fn();
+          }
+        }
+      };
+
+      // 5a) Pre-header blackhole on S0 switches at 5000ms to S1
+      const s0 = 'https://slow-blackhole.example.test/clip.mp4';
+      const s1 = 'https://fast-backup.example.test/clip.mp4';
+      const seenA = [];
+      globalThis.fetch = async (url, init) => {
+        seenA.push(String(url));
+        if (String(url) === s0) {
+          return new Promise((_res, rej) => {
+            init.signal.addEventListener('abort', () => rej(init.signal.reason || new DOMException('Aborted', 'AbortError')), { once: true });
+          });
+        }
+        return new Response(new Uint8Array(8192).fill(0x61), {
+          status: 200,
+          headers: { 'content-type': 'video/mp4', 'content-length': '8192' },
+        });
+      };
+      const runA = downloadBlob(
+        { id: 'blob-sf-a', url: s0, routes: [s0, s1], filename: 'clip.mp4', smallRouteFailover: true },
+        new AbortController().signal,
+        () => {},
+      );
+      await new Promise(r => setImmediate(r));
+      assert.ok([...pendingTimers.values()].some(t => t.ms === 5000), 'downloadBlob must arm 5000ms header timer on non-last route');
+      fakeNow += 5000;
+      fireDelay(5000);
+      const snapA = await runA;
+      assert.equal(snapA.status, 'completed');
+      assert.equal(snapA.loaded, 8192);
+      assert.deepEqual(seenA, [s0, s1]);
+
+      // 5b) Trickle S0 (< 64 KiB within 1.5s) switches to slow last-route S1, which keeps full 30s and succeeds
+      const seenB = [];
+      let releaseS1LastChunk;
+      globalThis.fetch = async (url) => {
+        seenB.push(String(url));
+        if (String(url) === s0) {
+          let pulls = 0;
+          return new Response(new ReadableStream({
+            pull(ctrl) {
+              pulls++;
+              if (pulls === 1) ctrl.enqueue(new Uint8Array(16 * 1024).fill(0x11));
+            },
+          }), { status: 200, headers: { 'content-type': 'video/mp4', 'content-length': String(96 * 1024) } });
+        }
+        let pulls = 0;
+        return new Response(new ReadableStream({
+          async pull(ctrl) {
+            pulls++;
+            if (pulls === 1) {
+              ctrl.enqueue(new Uint8Array(16 * 1024).fill(0x77));
+              return;
+            }
+            if (pulls === 2) {
+              await new Promise(r => { releaseS1LastChunk = r; });
+              ctrl.enqueue(new Uint8Array(16 * 1024).fill(0x88));
+              return;
+            }
+            ctrl.close();
+          },
+        }), { status: 200, headers: { 'content-type': 'video/mp4', 'content-length': String(32 * 1024) } });
+      };
+      const runB = downloadBlob(
+        { id: 'blob-sf-b', url: s0, routes: [s0, s1], filename: 'clip.mp4', smallRouteFailover: true },
+        new AbortController().signal,
+        () => {},
+      );
+      await new Promise(r => setImmediate(r));
+      await new Promise(r => setImmediate(r));
+      await new Promise(r => setImmediate(r));
+      assert.ok([...pendingTimers.values()].some(t => t.ms === 1500), 'downloadBlob must arm 1500ms trickle timer on non-last route');
+      fakeNow += 1500;
+      fireDelay(1500);
+      for (let k = 0; k < 6; k++) await new Promise(r => setImmediate(r));
+      assert.ok(![...pendingTimers.values()].some(t => t.ms === 1500 || t.ms === 5000), 'last route S1 must NEVER arm short failover timers in Blob');
+      assert.ok([...pendingTimers.values()].some(t => t.ms === 30000), 'last route S1 must keep full 30000ms idle timer in Blob');
+      fakeNow += 10000;
+      releaseS1LastChunk();
+      const snapB = await runB;
+      assert.equal(snapB.status, 'completed');
+      assert.equal(snapB.loaded, 32 * 1024);
+      assert.deepEqual(seenB, [s0, s1]);
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.document = origDoc;
+      URL.createObjectURL = origCreateUrl;
+      URL.revokeObjectURL = origRevokeUrl;
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+      Date.now = origDateNow;
+    }
   }
 });

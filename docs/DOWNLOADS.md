@@ -256,6 +256,13 @@ neither message nor fetch events wait for the whole file through `waitUntil`.
   upstream read or header wait (45 seconds), not downstream backpressure. Blob
   uses 30-second network waits. Neither defines a total-duration limit; browser
   event-lifetime limits are separate (see the historical investigation below).
+  Worker build `downloads-20261208.1` (and Blob symmetrically) adds an opt-in
+  `smallRouteFailover` guard used strictly for non-last routes when known small
+  multi-route files (`<= 2 MiB`) skip upfront `routeProbe`: a 5-second combined
+  header/first-byte deadline plus a pre-commit 64 KiB / 1.5-second trickle floor
+  whose buffered chunks are forwarded verbatim with zero wasted bytes on healthy
+  sources; single-route downloads and the final fallback route always retain the
+  full 45s / 30s timeout and zero trickle abort so weak networks never false-fail.
 - The attachment Request abort signal and response-stream cancellation both stop
   the task and release its queue slot. Fifteen seconds without downstream demand
   reports stalled observation without cancelling a normal browser pause. If the

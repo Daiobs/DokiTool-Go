@@ -297,7 +297,7 @@ onBeforeUnmount(stopCollapseTimer)
                   {{ statusText(item) }}
                 </span>
                 <span
-                  v-if="item.progressKind === 'bytes' && item.status === 'downloading' && !item.observation && item.extPhase !== 'muxing' && item.extPhase !== 'saving'"
+                  v-if="(item.progressKind === 'bytes' || (item.progressKind === 'segments' && ((item.speed || 0) > 0 || (item.transferred || 0) > 0))) && item.status === 'downloading' && !item.observation && item.extPhase !== 'muxing' && item.extPhase !== 'saving'"
                   class="text-xs text-slate-600 dark:text-slate-300"
                 >
                   {{ formatSpeed(item.speed) }}
@@ -423,7 +423,7 @@ onBeforeUnmount(stopCollapseTimer)
             <div v-if="item.elapsed !== undefined && item.status !== 'handed-off'" class="text-xs text-slate-600 dark:text-slate-300 mt-2"
               :title="isEn ? 'Total time includes preparation and queueing; average speed measures delivered data, not disk write completion or bandwidth tests' : '总用时包含准备与排队；传输均速统计交付的数据，不代表文件已保存到磁盘，也不是宽带测速'">
               {{ isEn ? 'Total time' : '总用时' }} {{ formatElapsed(item.elapsed) }}
-              <template v-if="item.progressKind === 'bytes' && item.transferred"> · {{ item.transferElapsed === undefined ? (isEn ? 'Avg' : '平均') : (isEn ? 'Transfer avg' : '传输均速') }} {{ formatSpeed(item.averageSpeed) }}</template>
+              <template v-if="(item.progressKind === 'bytes' || item.progressKind === 'segments') && item.transferred"> · {{ item.transferElapsed === undefined ? (isEn ? 'Avg' : '平均') : (isEn ? 'Transfer avg' : '传输均速') }} {{ formatSpeed(item.averageSpeed) }}</template>
             </div>
             <div v-if="item.status === 'handed-off'" class="text-xs text-slate-600 dark:text-slate-300 mt-2">
               {{ isEn ? 'Check progress and result in your browser downloads list; this site cannot track it.' : '请在浏览器下载列表确认进度和结果，本站无法追踪。' }}
