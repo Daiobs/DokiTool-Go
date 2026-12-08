@@ -45,12 +45,14 @@ const props = defineProps({
   isExtensionConnected: Boolean,
   bilibiliDashSummary: { type: Object, default: null },
   detectedDurationSeconds: { type: Number, default: 0 },
+  qualityPreference: { type: String, default: "best" },
 });
 
 const emit = defineEmits([
   "update:active-tab",
   "toggle-show-all-qualities",
   "select-quality",
+  "update-quality-preference",
   "open-extension",
   "copy-text",
   "copy-url",
@@ -661,8 +663,10 @@ onUnmounted(() => {
         :bilibili-dash-summary="bilibiliDashSummary"
         :display-variant-label="displayVariantLabel"
         :format-option-size="formatOptionSize"
+        :quality-preference="qualityPreference"
         @select-quality="emit('select-quality', $event)"
         @toggle-show-all="emit('toggle-show-all-qualities')"
+        @update-quality-preference="emit('update-quality-preference', $event)"
         @copy-url="emit('copy-url', $event)"
         @open-extension="emit('open-extension')"
       />

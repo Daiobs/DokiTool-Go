@@ -4,6 +4,7 @@ import {
   evaluateWebZipBatchCapability,
   extractDescriptionTitleFallback,
   formatWebZipBlockedMessage,
+  isRefererBlockedWebImageUrl,
   isTbvideoVideoItem,
   type WebZipCapabilityDecision,
 } from "../../core/media";
@@ -19,6 +20,7 @@ import {
   readyItem,
   readyVariant,
   resourceSource,
+  sourceUrl,
   type DownloadTarget,
 } from "../../utils/mediaContract";
 import type { HlsSegment } from "../../utils/segmentDownload";
@@ -44,6 +46,7 @@ import {
 } from "./helpers";
 import type { StreamingStoreZipWriter } from "../../core/zip/streamingStoreZip";
 import type { WebZipSink } from "../../core/zip/webOpfsZipSink";
+import { downloadWebCoverAsset } from "./coverDownload";
 
 const WEB_ZIP_CONCURRENCY = 6;
 const WEB_ZIP_MAX_WINDOW_BYTES = 16 * 1024 * 1024; // 16 MiB bounded in-flight window
@@ -1245,46 +1248,112 @@ export function createPublicDownloadActions(deps: {
       attachment.id,
     );
   }
-  function pairResource(item: MediaItem, role: "image" | "motion") {
-    if (!readyItem(item)) return;
-    const choice = selection.selectionFor(item.id);
+  function buildPairResourceSnapshot(
+    item: MediaItem,
+    role: "image" | "motion",
+  ): ItemSnapshot | null {
+    if (!readyItem(item)) return null;
+    const choice =
+      selection.selectionFor(item.id) ||
+      (item.default?.variant_id
+        ? { variant_id: item.default.variant_id }
+        : defaultPairChoiceFor(item));
     const variant = choice
       ? item.variants.find((candidate) => candidate.id === choice.variant_id)
       : item.variants.length === 1
         ? item.variants[0]
         : undefined;
     if (!readyVariant(variant) || variant.delivery.kind !== "pair") {
+      return null;
+    }
+    const resource = variant.delivery.resources.find(
+      (candidate) => candidate.role === role,
+    );
+    if (!resource) return null;
+    const source =
+      resourceSource(resource, apiContext) ||
+      ("sources" in resource.delivery
+        ? resource.delivery.sources[0]
+        : undefined);
+    return freeze({
+      ...snapshotItem(item, { variant_id: variant.id }),
+      resource: {
+        id: resource.id,
+        role: resource.role,
+        ...(source?.id ? { source_id: source.id } : {}),
+      },
+    });
+  }
+
+  function pairResource(item: MediaItem, role: "image" | "motion"): Promise<boolean> {
+    if (!readyItem(item)) return Promise.resolve(false);
+    const choice = selection.selectionFor(item.id);
+    const snapshot = buildPairResourceSnapshot(item, role);
+    if (!snapshot) {
       showToast(
         choice
           ? t("toast_live_version_unavailable")
           : t("toast_live_select_first"),
         "warning",
       );
-      return;
+      return Promise.resolve(false);
     }
-    const resource = variant.delivery.resources.find(
-      (candidate) => candidate.role === role,
-    );
-    if (resource) {
-      const source =
-        resourceSource(resource, apiContext) ||
-        ("sources" in resource.delivery
-          ? resource.delivery.sources[0]
-          : undefined);
-      void enqueueItem(
-        freeze({
-          ...snapshotItem(item, { variant_id: variant.id }),
-          resource: {
-            id: resource.id,
-            role: resource.role,
-            ...(source?.id ? { source_id: source.id } : {}),
-          },
-        }),
-      );
-    }
+    return enqueueItem(snapshot);
   }
   const downloadLiveVideo = (item: MediaItem) => pairResource(item, "motion");
   const downloadLiveCover = (item: MediaItem) => pairResource(item, "image");
+  async function downloadCover(rawUrl?: string): Promise<boolean> {
+    const currentVideo = selection.currentVideo.value;
+    const coverSource = currentVideo?.cover || videoStore.resultData?.cover;
+    const resolvedUrl = rawUrl?.trim()
+      ? rawUrl.trim()
+      : coverSource
+        ? sourceUrl(coverSource, apiContext)
+        : "";
+    const title =
+      videoStore.resultData?.title?.trim() ||
+      currentVideo?.title?.trim() ||
+      extractDescriptionTitleFallback(videoStore.resultData?.description);
+    const outcome = await downloadWebCoverAsset(
+      {
+        url: resolvedUrl,
+        title,
+        fallback:
+          videoStore.resultData?.content_id ||
+          currentVideo?.id ||
+          videoStore.resultData?.source_url ||
+          "cover",
+        index: selection.isMulti.value ? currentVideo?.index : undefined,
+        total: videoStore.resultData?.items?.length,
+      },
+      {
+        apiContext,
+        getLocale,
+        showToast,
+        isExtensionConnected,
+        onRequireExtension,
+        delegateToExtension: (coverItem) => {
+          const baseSnap = snapshotItem(coverItem, {
+            variant_id: "cover",
+            source_id: "cover-src",
+          });
+          return enqueueItem(
+            freeze({
+              ...baseSnap,
+              title: coverItem.title,
+              description: undefined,
+              refreshUrl: undefined,
+              total: 1,
+            }),
+            undefined,
+            false,
+            { preferExtensionDirect: true },
+          );
+        },
+      },
+    );
+    return outcome.ok;
+  }
   async function downloadAllMedia(
     mode: "all" | "images" | "live" | "covers" = "all",
   ) {
@@ -1296,12 +1365,42 @@ export function createPublicDownloadActions(deps: {
           (["live", "covers"].includes(mode) && item.type === "live_photo"),
       ) || [];
     if (mode === "covers") {
-      for (let i = 0; i < items.length; i++) {
-        await downloadLiveCover(items[i]);
-        if (i + 1 < items.length) {
-          await new Promise((resolve) => setTimeout(resolve, 180));
-        }
+      const coverSnapshots = items
+        .map((item) => buildPairResourceSnapshot(item, "image"))
+        .filter((s): s is ItemSnapshot => s !== null);
+      if (!coverSnapshots.length) {
+        showToast(t("toast_no_downloadable_items"), "warning");
+        return;
       }
+      if (coverSnapshots.length === 1) {
+        await enqueueItem(coverSnapshots[0]);
+        return;
+      }
+      const hasRefererBlockedCover = coverSnapshots.some((snap) => {
+        const snapTarget =
+          typeof snapshotTarget === "function"
+            ? snapshotTarget(snap, snap.item)
+            : null;
+        return (
+          snapTarget?.kind === "file" &&
+          isRefererBlockedWebImageUrl(snapTarget.url)
+        );
+      });
+      if (hasRefererBlockedCover) {
+        await handleWebZipBlockedBatch(coverSnapshots, {
+          eligible: false,
+          reason: "cors_or_referer_blocked",
+          deferredCount: 0,
+          knownBytes: 0,
+          hasUnknownSize: true,
+          canOfferExtensionFallback: true,
+        });
+        return;
+      }
+      await runZipOrGuard(
+        coverSnapshots,
+        archiveFilenameFor(videoStore.resultData, coverSnapshots),
+      );
       return;
     }
     const snapshots = items.map((item) =>
@@ -1443,6 +1542,7 @@ export function createPublicDownloadActions(deps: {
     downloadMusic,
     downloadLiveVideo,
     downloadLiveCover,
+    downloadCover,
     downloadAllMedia,
     downloadAllImages,
     downloadExternalMedia,

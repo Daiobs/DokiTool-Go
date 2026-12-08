@@ -24,14 +24,22 @@ const props = defineProps({
   bilibiliDashSummary: { type: Object, default: null },
   displayVariantLabel: Function,
   formatOptionSize: Function,
+  qualityPreference: { type: String, default: "best" },
 });
 
 const emit = defineEmits([
   "select-quality",
   "toggle-show-all",
+  "update-quality-preference",
   "copy-url",
   "open-extension",
 ]);
+
+const QUALITY_PREF_OPTIONS = [
+  { value: "best", labelKey: "qualityPrefBest" },
+  { value: "1080p", labelKey: "qualityPref1080p" },
+  { value: "audio", labelKey: "qualityPrefAudio" },
+];
 
 const panelEl = ref(null);
 const showAllLockedOptions = ref(false);
@@ -134,6 +142,31 @@ defineExpose({ focusFirstOption });
               : `全部可下载版本 (${downloadableCount})`
         }}
       </button>
+    </div>
+    <div
+      v-if="downloadableCount > 1"
+      class="rs-quality-pref-row"
+      data-testid="web-quality-preference"
+    >
+      <span class="rs-quality-pref-label">{{ t(locale, "qualityPrefLabel") }}</span>
+      <div
+        class="rs-quality-pref-group"
+        role="group"
+        :aria-label="t(locale, 'qualityPrefLabel')"
+      >
+        <button
+          v-for="pref in QUALITY_PREF_OPTIONS"
+          :key="pref.value"
+          type="button"
+          class="rs-quality-pref-btn"
+          :class="{ 'rs-quality-pref-btn--on': qualityPreference === pref.value }"
+          :data-quality-pref="pref.value"
+          :aria-pressed="qualityPreference === pref.value"
+          @click="emit('update-quality-preference', pref.value)"
+        >
+          {{ t(locale, pref.labelKey) }}
+        </button>
+      </div>
     </div>
     <p
       v-if="unavailableQualityReason"
@@ -596,6 +629,42 @@ defineExpose({ focusFirstOption });
 .rs-locked-more-btn {
   align-self: flex-start;
   margin-top: 0.2rem;
+}
+.rs-quality-pref-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.5rem;
+}
+.rs-quality-pref-label {
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--c-fg-3);
+}
+.rs-quality-pref-group {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 0.5rem;
+  background: var(--c-bg-2);
+  border: 1px solid var(--c-border);
+}
+.rs-quality-pref-btn {
+  border: none;
+  background: transparent;
+  color: var(--c-fg-2);
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 0.2rem 0.5rem;
+  border-radius: 0.375rem;
+  cursor: pointer;
+  font-family: inherit;
+  transition: background-color var(--t-fast), color var(--t-fast);
+}
+.rs-quality-pref-btn--on {
+  background: var(--c-accent-solid, #4f46e5);
+  color: #ffffff;
 }
 @keyframes rsFadeIn {
   from {

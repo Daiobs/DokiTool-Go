@@ -11,6 +11,7 @@ import {
   buildCanonicalVariantDescriptor,
   extractWhitelistedMuxVariants,
   isAudioOnlyVariant,
+  resolveVariantResolution,
   resolveWhitelistedExtensionHlsRoutes,
   resolveWhitelistedExtensionMuxSpec,
   resolveWhitelistedExtensionSplitMuxSpec,
@@ -214,14 +215,41 @@ export function formatHeaderReadyTitle(
     : `DokiTool 扩展${ver}已就绪：零 Cookie 本地解析，高画质下载自动后台无损合流原声至浏览器默认下载目录。`;
 }
 
+export interface PlayerPreviewNoticeOptions {
+  /** True when the player falls back to a compatible stream instead of playing the selected variant directly. */
+  isCompatibleFallbackPreview?: boolean;
+  /** Compact resolution/tier label of the fallback preview stream (e.g. "360p", "720p"). */
+  previewQualityLabel?: string;
+  /** True when the fallback preview stream carries audio (not silent). */
+  previewHasAudio?: boolean;
+}
+
+/**
+ * Derives a concise preview tier label (e.g. "360p", "720p", "1080p") for
+ * compatible fallback preview transparency, matching SidePanel's compact badge style.
+ */
+export function resolveCompactPreviewQualityLabel(variant: any): string {
+  if (!variant || variant.state === "deferred") return "";
+  const res = resolveVariantResolution(variant);
+  if (res.resolutionTier >= 4320) return "8K";
+  if (res.resolutionTier >= 2160) return "4K";
+  if (res.resolutionTier >= 1440) return "2K";
+  if (res.resolutionTier > 0) return `${res.resolutionTier}p`;
+  const rawLabel = typeof variant.label === "string" ? variant.label.trim() : "";
+  const match = /\b(\d{3,4}p(?:\d{2})?|[248]K)\b/i.exec(rawLabel);
+  return match ? match[1] : "";
+}
+
 export function buildPlayerQualityTagText(
   activeVariant: any,
   baseLabel: string,
   hasActiveMuxPair: boolean,
   locale?: string,
+  previewOptions?: PlayerPreviewNoticeOptions,
 ): string {
   if (!activeVariant) return "";
-  if (!hasActiveMuxPair) return baseLabel;
+  const isFallbackPreview = Boolean(previewOptions?.isCompatibleFallbackPreview);
+  if (!hasActiveMuxPair && !isFallbackPreview) return baseLabel;
   const tokens: string[] = [];
   const addToken = (tok: string) => {
     const tVal = String(tok || "").trim();
@@ -254,6 +282,20 @@ export function buildPlayerQualityTagText(
     addToken(highTier);
   }
   const specPrefix = tokens.join(" · ") || baseLabel;
+  if (isFallbackPreview && previewOptions?.previewHasAudio !== false) {
+    const previewTier = String(previewOptions?.previewQualityLabel || "").trim();
+    const showDistinctPreviewTier =
+      Boolean(previewTier) &&
+      previewTier.toLowerCase() !== specPrefix.toLowerCase();
+    if (showDistinctPreviewTier) {
+      return locale === "en"
+        ? `${specPrefix} (Preview ${previewTier} · Lossless mux on download)`
+        : `${specPrefix}（预览 ${previewTier} · 下载无损合流）`;
+    }
+    return locale === "en"
+      ? `${specPrefix} (Compat preview · Lossless mux on download)`
+      : `${specPrefix}（兼容流预览 · 下载无损合流）`;
+  }
   return locale === "en"
     ? `${specPrefix} (Silent preview · Audio included on download)`
     : `${specPrefix}（预览无声 · 下载含音频）`;

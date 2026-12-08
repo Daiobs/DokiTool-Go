@@ -2816,35 +2816,37 @@ describe("YouTube frontend parser, ResultSection UI states, and download flows",
       const qualityTag = () => view.byClass("rs-quality-tag")[0];
 
       // Dynamic primary CTA + .rs-quality-tag across tiers and audio formats
+      // Note: pairedData contains an audible 360p stream (v-360), so the player previews
+      // the 360p compatible stream while download muxes the chosen high-res video+audio.
       for (const [variantId, expectedBtnZh, expectedTagZh, expectedBtnEn] of [
         [
           "v-4k",
           "下载 4K 有声视频",
-          "2026p60 · 4K（预览无声 · 下载含音频）",
+          "2026p60 · 4K（预览 360p · 下载无损合流）",
           "Download 4K Video with Audio",
         ],
         [
           "v-2k-webm",
           "下载 2K 有声视频",
-          "1440p60 · 2K（预览无声 · 下载含音频）",
+          "1440p60 · 2K（预览 360p · 下载无损合流）",
           "Download 2K Video with Audio",
         ],
         [
           "v-1080-crop",
           "下载 1080p 有声视频",
-          "1012p60（预览无声 · 下载含音频）",
+          "1012p60（预览 360p · 下载无损合流）",
           "Download 1080p Video with Audio",
         ],
         [
           "v-720",
           "下载 720p 有声视频",
-          "720p（预览无声 · 下载含音频）",
+          "720p（预览 360p · 下载无损合流）",
           "Download 720p Video with Audio",
         ],
         [
           "v-adaptive",
           "下载有声视频",
-          "自适应（预览无声 · 下载含音频）",
+          "自适应（预览 360p · 下载无损合流）",
           "Download Video with Audio",
         ],
         [
