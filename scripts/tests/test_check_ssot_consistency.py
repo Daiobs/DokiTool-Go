@@ -36,9 +36,26 @@ def _create_valid_repo(repo: Path) -> None:
     WATCH_TESTS.write_synthetic_lock_files(repo)
 
     ext_id = "ihamkldlkdibleacagiejklpfofapkpo"
+    _write(repo / "VERSION", "0.1.0\n")
     _write(
         repo / "frontend/src/core/extensionReleaseMeta.json",
         json.dumps({"version": "0.1.0", "extensionId": ext_id}, indent=2) + "\n",
+    )
+    _write(
+        repo / "frontend/src/core/extensionReleaseBaseline.json",
+        json.dumps(
+            {
+                "schema_version": 1,
+                "released_extension_version": "0.1.0",
+                "released_tag": "v0.1.0",
+                "released_source_sha": "a" * 40,
+                "released_zip_sha256": "b" * 64,
+                "content_sha256": "c" * 64,
+                "logic_sha256": "d" * 64,
+            },
+            indent=2,
+        )
+        + "\n",
     )
     _write(
         repo / "frontend/package.json",
@@ -348,6 +365,7 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
             self.assertTrue(report["passed"], msg=report["violations"])
             self.assertEqual(report["checks"], 11)
             self.assertEqual(report["summary"]["core_platforms"], 3)
+            self.assertEqual(report["summary"]["product_version"], "0.1.0")
             self.assertEqual(report["summary"]["extension_version"], "0.1.0")
             self.assertEqual(report["summary"]["mediabunny_version"], "1.65.2")
             self.assertEqual(report["summary"]["go_toolchain"], "1.27.4")
@@ -780,6 +798,45 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
     def test_real_repo_passes_ssot_consistency(self) -> None:
         report = SSOT.run_all_checks(ROOT)
         self.assertTrue(report["passed"], msg=report["violations"])
+
+    def test_independent_product_and_extension_versions_ssot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _create_valid_repo(repo)
+            # Bump product version to 0.2.0 while keeping extension_version pinned at 0.1.0 -> MUST PASS
+            _write(repo / "VERSION", "0.2.0\n")
+            for rel in ("frontend/package.json", "frontend/package-lock.json", "tools/dokitool-agent/security.py"):
+                p = repo / rel
+                p.write_text(p.read_text(encoding="utf-8").replace("0.1.0", "0.2.0"), encoding="utf-8")
+            report = SSOT.run_all_checks(repo)
+            self.assertTrue(report["passed"], msg=report["violations"])
+            self.assertEqual(report["summary"]["product_version"], "0.2.0")
+            self.assertEqual(report["summary"]["extension_version"], "0.1.0")
+            self.assertEqual(report["summary"]["agent_version"], "0.2.0")
+
+            # Missing or invalid VERSION fails closed
+            _write(repo / "VERSION", "v0.2.0\n")
+            bad_ver = SSOT.run_all_checks(repo)
+            self.assertFalse(bad_ver["passed"])
+            self.assertTrue(any("[product-ssot]" in v for v in bad_ver["violations"]))
+
+            # Restore VERSION, break README Chrome_MV3 badge against extension_version -> fails closed
+            _write(repo / "VERSION", "0.2.0\n")
+            readme = repo / "README.md"
+            readme.write_text(readme.read_text(encoding="utf-8") + "\n![Chrome](Chrome_MV3-v0.2.0-blue)\n", encoding="utf-8")
+            bad_ext_badge = SSOT.run_all_checks(repo)
+            self.assertFalse(bad_ext_badge["passed"])
+            self.assertTrue(any("Chrome_MV3 badge" in v for v in bad_ext_badge["violations"]))
+
+            # Baseline version higher than extensionReleaseMeta.json -> fails closed (regression guard)
+            _create_valid_repo(repo)
+            base_path = repo / "frontend/src/core/extensionReleaseBaseline.json"
+            base_obj = json.loads(base_path.read_text(encoding="utf-8"))
+            base_obj["released_extension_version"] = "0.1.5"
+            base_path.write_text(json.dumps(base_obj, indent=2) + "\n", encoding="utf-8")
+            regressed = SSOT.run_all_checks(repo)
+            self.assertFalse(regressed["passed"])
+            self.assertTrue(any("[ext-baseline-ssot]" in v for v in regressed["violations"]))
 
 
 if __name__ == "__main__":

@@ -3460,6 +3460,7 @@ test('#91 PR1 item 5: App.vue renders top open-in-system-browser banner only for
   const routesMod = await vite.ssrLoadModule('/src/seo/routes.ts');
   const headMetaMod = await vite.ssrLoadModule('/src/seo/headMeta.ts');
   const landingLoaderMod = await vite.ssrLoadModule('/src/seo/platformLandingLoader.ts');
+  const extensionReleaseMod = await vite.ssrLoadModule('/src/core/extensionRelease.ts');
   const appSource = await readFile(new URL('../src/App.vue', import.meta.url), 'utf8');
   const { descriptor } = parse(appSource);
   const script = compileScript(descriptor, {
@@ -3498,6 +3499,7 @@ test('#91 PR1 item 5: App.vue renders top open-in-system-browser banner only for
     if (id === './seo/routes') return routesMod;
     if (id === './seo/headMeta') return headMetaMod;
     if (id === './seo/platformLandingLoader') return landingLoaderMod;
+    if (id === './core/extensionRelease') return extensionReleaseMod;
     return req(id);
   }, mod, mod.exports);
   const App = mod.exports.default;
@@ -3601,6 +3603,7 @@ test('App.vue lazy-loads youtubeHelperCore, useMediaDownload, and DownloadCard w
   const routesMod = await vite.ssrLoadModule('/src/seo/routes.ts');
   const headMetaMod = await vite.ssrLoadModule('/src/seo/headMeta.ts');
   const landingLoaderMod = await vite.ssrLoadModule('/src/seo/platformLandingLoader.ts');
+  const extensionReleaseMod = await vite.ssrLoadModule('/src/core/extensionRelease.ts');
   const appSource = await readFile(new URL('../src/App.vue', import.meta.url), 'utf8');
   const { descriptor } = parse(appSource);
   const script = compileScript(descriptor, {
@@ -3676,6 +3679,7 @@ test('App.vue lazy-loads youtubeHelperCore, useMediaDownload, and DownloadCard w
       if (id === './seo/routes') return routesMod;
       if (id === './seo/headMeta') return headMetaMod;
       if (id === './seo/platformLandingLoader') return landingLoaderMod;
+      if (id === './core/extensionRelease') return extensionReleaseMod;
       return req(id);
     }, mod, mod.exports);
     return mod.exports.default;

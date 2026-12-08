@@ -261,10 +261,11 @@ test('public/llms.txt exists, links to /llms-full.txt, tightens hosted non-free-
 });
 
 test('public/llms-full.txt stays deterministically byte-identical to SSOT generator and enforces security & honesty boundaries', async () => {
-  const [tracked, rendered1, rendered2, releaseMetaRaw, unifiedSchemaRaw] = await Promise.all([
+  const [tracked, rendered1, rendered2, productVersionRaw, releaseMetaRaw, unifiedSchemaRaw] = await Promise.all([
     readFile(new URL('../public/llms-full.txt', import.meta.url), 'utf8'),
     renderLlmsFullText(),
     renderLlmsFullText(),
+    readFile(new URL('../../VERSION', import.meta.url), 'utf8'),
     readFile(new URL('../src/core/extensionReleaseMeta.json', import.meta.url), 'utf8'),
     readFile(new URL('../../docs/schema/unified-v1/unified-v1.schema.json', import.meta.url), 'utf8'),
   ]);
@@ -281,7 +282,10 @@ test('public/llms-full.txt stays deterministically byte-identical to SSOT genera
     `public/llms-full.txt expected rich factual reference size (20-80 KB), got ${byteLen} bytes`,
   );
 
-  // SSOT coverage: extension version/ID/permissions, all 36 routes, all 16 platforms, all 19 unified-v1 error codes
+  // SSOT coverage: product version, extension version/ID/permissions, all 36 routes, all 16 platforms, all 19 unified-v1 error codes
+  const productVersion = productVersionRaw.trim();
+  assert.match(productVersion, /^\d+\.\d+\.\d+$/, `root VERSION must be semver: ${productVersion}`);
+  assert.ok(tracked.includes(`DokiTool \`v${productVersion}\``), 'llms-full.txt must include exact product version from VERSION');
   const releaseMeta = JSON.parse(releaseMetaRaw);
   assert.ok(tracked.includes(`\`v${releaseMeta.version}\``), 'llms-full.txt must include exact extension version');
   assert.ok(tracked.includes(`\`${releaseMeta.extensionId}\``), 'llms-full.txt must include fixed Extension ID');

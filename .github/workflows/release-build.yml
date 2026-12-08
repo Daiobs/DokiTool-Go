@@ -121,19 +121,17 @@ jobs:
           fi
           TREE_SHA="$(git rev-parse HEAD^{tree})"
 
-          PRODUCT_VERSION="$(python3 -B - <<'PY'
-          import json
-          from pathlib import Path
-          meta = json.loads(Path("frontend/src/core/extensionReleaseMeta.json").read_text(encoding="utf-8"))
-          ver = str(meta.get("version") or "").strip()
-          if not ver:
-              raise SystemExit("missing version in frontend/src/core/extensionReleaseMeta.json")
-          print(ver)
-          PY
-          )"
+          # Note (R192-03 historical boundary): the `.github/workflows` tree check above
+          # rejects any pre-D1/D2 historical commit whose workflow tree differs from main HEAD;
+          # all eligible commits on or after the independent-release contract MUST provide
+          # `VERSION`, `frontend/src/core/extensionReleaseMeta.json`, and
+          # `scripts/build-release-manifest.py` (fail-closed if missing).
+          test -f scripts/build-release-manifest.py
+          PRODUCT_VERSION="$(python3 -B scripts/build-release-manifest.py --read-version product)"
+          EXTENSION_VERSION="$(python3 -B scripts/build-release-manifest.py --read-version extension)"
 
           if [ -n "$EXPECTED_PRODUCT_VERSION" ] && [ "$PRODUCT_VERSION" != "$EXPECTED_PRODUCT_VERSION" ]; then
-            echo "Error: release_tag '${RAW_TAG}' expects product version '${EXPECTED_PRODUCT_VERSION}', but repository SSOT declares '${PRODUCT_VERSION}'" >&2
+            echo "Error: release_tag '${RAW_TAG}' expects product version '${EXPECTED_PRODUCT_VERSION}', but repository VERSION SSOT declares '${PRODUCT_VERSION}'" >&2
             exit 1
           fi
 
@@ -144,6 +142,7 @@ jobs:
             echo "release_tag=${RAW_TAG}"
             echo "release_channel=${RELEASE_CHANNEL}"
             echo "product_version=${PRODUCT_VERSION}"
+            echo "extension_version=${EXTENSION_VERSION}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Verify repository SSOT and public-file guards
@@ -239,11 +238,13 @@ jobs:
 
       - name: Build backend binaries, frontend dist archive, and release manifest
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET_SHA: ${{ steps.target.outputs.sha }}
           TREE_SHA: ${{ steps.target.outputs.tree_sha }}
           RELEASE_TAG: ${{ steps.target.outputs.release_tag }}
           RELEASE_CHANNEL: ${{ steps.target.outputs.release_channel }}
           PRODUCT_VERSION: ${{ steps.target.outputs.product_version }}
+          EXTENSION_VERSION: ${{ steps.target.outputs.extension_version }}
           GOTOOLCHAIN: local
           CGO_ENABLED: '0'
           GOOS: linux
@@ -285,53 +286,50 @@ jobs:
 
           GO_VER="$(go version)"
           NODE_VER="$(node --version)"
-          export OUT_DIR GO_VER NODE_VER
-          python3 -B - <<'PY'
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
 
-          out_dir = Path(os.environ["OUT_DIR"])
-          dist_dir = Path("frontend/dist")
+          # Layer 1 (D2-B1): Enforce extension release baseline gate against last released stable extension
+          test -f frontend/src/core/extensionReleaseBaseline.json
+          test -f frontend/scripts/check-extension-release-baseline.mjs
+          BASELINE_FLAGS=(--mode release --zip "$OUT_DIR/dokitool-chrome-extension.zip")
+          if [[ "$RELEASE_TAG" =~ ^build-[0-9a-f]{7}$ ]]; then
+            BASELINE_FLAGS+=(--allow-unbumped-candidate)
+          fi
+          node frontend/scripts/check-extension-release-baseline.mjs "${BASELINE_FLAGS[@]}"
 
-          def sha256_file(path: Path) -> str:
-              h = hashlib.sha256()
-              with path.open("rb") as f:
-                  for chunk in iter(lambda: f.read(65536), b""):
-                      h.update(chunk)
-              return h.hexdigest()
+          test -f scripts/build-release-manifest.py
+          python3 -B scripts/build-release-manifest.py \
+            --out-dir "$OUT_DIR" \
+            --dist-dir frontend/dist \
+            --manifest "$OUT_DIR/release-manifest.json" \
+            --product-version "$PRODUCT_VERSION" \
+            --extension-version "$EXTENSION_VERSION" \
+            --release-channel "$RELEASE_CHANNEL" \
+            --source-sha "$TARGET_SHA" \
+            --source-tree "$TREE_SHA" \
+            --release-tag "$RELEASE_TAG" \
+            --go-version "$GO_VER" \
+            --node-version "$NODE_VER"
 
-          artifacts = {}
-          for name in ("dokitool", "shanghai-resolver", "frontend-dist.tar.gz", "dokitool-chrome-extension.zip"):
-              fpath = out_dir / name
-              artifacts[name] = {
-                  "sha256": sha256_file(fpath),
-                  "size_bytes": fpath.stat().st_size,
-              }
-
-          dist_files = {}
-          for fpath in sorted(p for p in dist_dir.rglob("*") if p.is_file()):
-              rel = fpath.relative_to(dist_dir).as_posix()
-              dist_files[rel] = sha256_file(fpath)
-
-          manifest = {
-              "schema_version": "1.0",
-              "product_version": os.environ["PRODUCT_VERSION"],
-              "release_channel": os.environ["RELEASE_CHANNEL"],
-              "source_ref": "refs/heads/main",
-              "source_sha": os.environ["TARGET_SHA"],
-              "source_tree": os.environ["TREE_SHA"],
-              "release_tag": os.environ["RELEASE_TAG"],
-              "go_version": os.environ["GO_VER"],
-              "node_version": os.environ["NODE_VER"],
-              "artifacts": artifacts,
-              "frontend_dist_files": dist_files,
-          }
-
-          manifest_path = out_dir / "release-manifest.json"
-          manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-          PY
+          # Layer 2 (D2-M1): Live anti-stale-baseline safeguard against latest published stable release.
+          # Delegates SemVer tag selection and fail-closed git ancestry classification to the
+          # unit-tested `scripts/build-release-manifest.py` CLI (zero inline YAML Python blocks).
+          if [[ ! "$RELEASE_TAG" =~ ^build-[0-9a-f]{7}$ ]]; then
+            PREV_STABLE_TAG="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 30 --json tagName,isDraft,isPrerelease \
+              | python3 -B scripts/build-release-manifest.py --select-prev-stable-tag --current-tag "$RELEASE_TAG")"
+            if [ -n "$PREV_STABLE_TAG" ]; then
+              PREV_MF_DIR="$RUNNER_TEMP/prev-stable-manifest"
+              rm -rf "$PREV_MF_DIR"
+              mkdir -p "$PREV_MF_DIR"
+              gh release download "$PREV_STABLE_TAG" --repo "$GITHUB_REPOSITORY" --pattern release-manifest.json --dir "$PREV_MF_DIR"
+              python3 -B scripts/build-release-manifest.py \
+                --verify-against-prev "$PREV_MF_DIR/release-manifest.json" \
+                --manifest "$OUT_DIR/release-manifest.json" \
+                --baseline frontend/src/core/extensionReleaseBaseline.json \
+                --target-sha "$TARGET_SHA" \
+                --repo-dir .
+              rm -rf "$PREV_MF_DIR"
+            fi
+          fi
 
       - name: Sign release-manifest.json with OpenSSH Ed25519
         id: openssh_sign
@@ -458,6 +456,7 @@ jobs:
           RELEASE_TAG: ${{ steps.target.outputs.release_tag }}
           RELEASE_CHANNEL: ${{ steps.target.outputs.release_channel }}
           PRODUCT_VERSION: ${{ steps.target.outputs.product_version }}
+          EXTENSION_VERSION: ${{ steps.target.outputs.extension_version }}
           OPENSSH_SIGNED: ${{ steps.openssh_sign.outputs.signed }}
           SIGNER_IDENTITY: ${{ steps.openssh_sign.outputs.signer_identity || 'release@dokitool.com' }}
           SIGNING_NAMESPACE: ${{ steps.openssh_sign.outputs.signing_namespace || 'dokitool-release' }}
@@ -485,6 +484,7 @@ jobs:
           release_tag = os.environ["RELEASE_TAG"]
           channel = os.environ["RELEASE_CHANNEL"]
           product_ver = os.environ["PRODUCT_VERSION"]
+          extension_ver = os.environ.get("EXTENSION_VERSION") or product_ver
           target_sha = os.environ["TARGET_SHA"]
           tree_sha = os.environ["TREE_SHA"]
           openssh_signed = os.environ.get("OPENSSH_SIGNED") == "true"
@@ -515,7 +515,12 @@ jobs:
           else:
               lines.append(f"## DokiTool Pre-release `{release_tag}`")
           lines.append("")
-          lines.append(f"- **Product Version**: `{product_ver}` (Web / Chrome MV3 Extension / Agent CLI & MCP; API `schema_version: \"1.0\"`)")
+          lines.append(f"- **Product Version**: `{product_ver}` (Web / Backend / Agent CLI & MCP; API `schema_version: \"1.0\"`)")
+          lines.append(f"- **Chrome MV3 Extension Version**: `{extension_ver}`")
+          if manifest.get("extension_content_sha256") and manifest.get("extension_logic_sha256"):
+              lines.append(
+                  f"- **Extension Content / Logic SHA-256**: `{manifest['extension_content_sha256'][:16]}…` / `{manifest['extension_logic_sha256'][:16]}…`"
+              )
           lines.append(f"- **Channel**: `{channel}`")
           lines.append(f"- **Commit SHA**: `{target_sha}`")
           lines.append(f"- **Tree SHA**: `{tree_sha}`")

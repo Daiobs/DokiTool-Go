@@ -5,7 +5,8 @@ import {
   EXTENSION_RELEASE_ID,
   EXTENSION_ZIP_PATH,
   LATEST_EXTENSION_VERSION,
-  isExtensionVersionOutdated,
+  buildExtensionDownloadFilename,
+  evaluateExtensionVersionRelation,
 } from "../core/extensionRelease";
 import { EXTENSION_DECLARED_PERMISSIONS } from "../core/extensionPermissions";
 import { copyTextToClipboard } from "../utils/clipboard";
@@ -51,19 +52,21 @@ const isEn = computed(() => props.locale === "en");
 const effectiveLatestVersion = computed(
   () => (props.latestExtensionVersion || "").trim() || LATEST_EXTENSION_VERSION,
 );
-const isUpgradeMode = computed(
-  () =>
-    Boolean(props.extensionConnected) &&
-    isExtensionVersionOutdated(
-      props.extensionVersion,
-      effectiveLatestVersion.value,
-    ),
+const versionRelation = computed(() =>
+  evaluateExtensionVersionRelation(
+    props.extensionVersion,
+    effectiveLatestVersion.value,
+    Boolean(props.extensionConnected),
+  ),
 );
+const isUpgradeMode = computed(() => versionRelation.value === "outdated");
+const isAheadOfHosted = computed(() => versionRelation.value === "ahead");
 const isUpToDate = computed(
-  () => Boolean(props.extensionConnected) && !isUpgradeMode.value,
+  () =>
+    versionRelation.value === "current" || versionRelation.value === "ahead",
 );
-const zipFilename = computed(
-  () => `dokitool-chrome-extension-v${effectiveLatestVersion.value}.zip`,
+const zipFilename = computed(() =>
+  buildExtensionDownloadFilename(effectiveLatestVersion.value),
 );
 const formattedZipSize = computed(() => {
   const bytes = Number(props.extensionZipBytes || 0);
@@ -329,12 +332,17 @@ onUnmounted(() => {
         <span
           v-if="isUpToDate"
           data-extension-guide-status="connected"
+          :data-extension-version-relation="versionRelation"
           class="eg-pill eg-pill--emerald"
         >
           {{
-            isEn
-              ? `Connected v${extensionVersion || effectiveLatestVersion} (Up to date)`
-              : `已检测到扩展 v${extensionVersion || effectiveLatestVersion}（最新版）`
+            isAheadOfHosted
+              ? isEn
+                ? `Connected v${extensionVersion} (Newer than hosted v${effectiveLatestVersion} · no downgrade needed)`
+                : `已检测到扩展 v${extensionVersion}（高于当前托管 v${effectiveLatestVersion}，无需降级）`
+              : isEn
+                ? `Connected v${extensionVersion || effectiveLatestVersion} (Up to date)`
+                : `已检测到扩展 v${extensionVersion || effectiveLatestVersion}（最新版）`
           }}
         </span>
         <span

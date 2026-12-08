@@ -1,6 +1,12 @@
 import type { DownloadTask } from "../../types/media";
-import { LATEST_EXTENSION_VERSION } from "../../core/extensionRelease";
-import { getSharedLatestExtensionVersion } from "../useExtensionRuntime";
+import {
+  LATEST_EXTENSION_VERSION,
+  evaluateExtensionVersionRelation,
+} from "../../core/extensionRelease";
+import {
+  getSharedClientExtensionRuntimeState,
+  getSharedLatestExtensionVersion,
+} from "../useExtensionRuntime";
 import type {
   WebExtEnqueuePayload,
   WebExtTaskPhase,
@@ -71,6 +77,7 @@ export interface ExtensionTaskStateMapperDeps {
   refreshable: (snapshot: ItemSnapshot) => boolean;
   unconfirmedExtTasks: Map<number, UnconfirmedExtTaskRecord>;
   getLatestExtensionVersion?: () => string;
+  getInstalledExtensionVersion?: () => string;
 }
 
 export function createExtensionTaskStateMapper(
@@ -87,6 +94,7 @@ export function createExtensionTaskStateMapper(
     refreshable,
     unconfirmedExtTasks,
     getLatestExtensionVersion,
+    getInstalledExtensionVersion,
   } = deps;
 
   function applyCompletedExtensionStatus(
@@ -246,11 +254,56 @@ export function createExtensionTaskStateMapper(
   function markExtensionUpgradeRequired(
     id: number,
     errorCode?: string,
+    installedVersionOverride?: string,
   ): void {
     const targetVersion =
       (getLatestExtensionVersion?.() || "").trim() ||
       getSharedLatestExtensionVersion() ||
       LATEST_EXTENSION_VERSION;
+    const installedVersion = (
+      installedVersionOverride ||
+      getInstalledExtensionVersion?.() ||
+      getSharedClientExtensionRuntimeState().value.version ||
+      ""
+    ).trim();
+    const versionRelation = installedVersion
+      ? evaluateExtensionVersionRelation(installedVersion, targetVersion, true)
+      : "outdated";
+
+    // Never prompt users to "upgrade" to an equal or lower hosted version
+    // (e.g. after a production rollback from 0.1.14 -> 0.1.13 while the user
+    // already runs 0.1.14).
+    if (
+      installedVersion &&
+      (versionRelation === "ahead" || versionRelation === "current")
+    ) {
+      const unavailableParams = {
+        installed: installedVersion,
+        hosted: targetVersion,
+      };
+      const unavailableMessage = createLocalizedMessage(
+        "toast_ext_capability_unavailable",
+        unavailableParams,
+      );
+      const unavailableMsg = t(
+        "toast_ext_capability_unavailable",
+        unavailableParams,
+      );
+      videoStore.updateDownload(id, {
+        status: "failed",
+        statusText: t("status_ext_failed"),
+        statusMessage: createLocalizedMessage("status_ext_failed"),
+        extPhase: "failed",
+        extErrorCode: errorCode,
+        error: unavailableMsg,
+        errorMessage: unavailableMessage,
+        speed: 0,
+        abortController: null,
+      });
+      showToast(unavailableMsg, "warning", 6000);
+      return;
+    }
+
     const upgradeMessage = createLocalizedMessage(
       "toast_ext_upgrade_required",
       { version: targetVersion },

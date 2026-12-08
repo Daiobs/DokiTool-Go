@@ -149,7 +149,7 @@ jobs:
           if [ "$RUN_GO" = "true" ]; then
             "$RUNNER_TEMP/dokitool-validation/bin/python" -m pip install -r scripts/requirements-validation.txt
           else
-            "$RUNNER_TEMP/dokitool-validation/bin/python" -m pip install "jsonschema>=4.17.3,<5"
+            "$RUNNER_TEMP/dokitool-validation/bin/python" -m pip install "jsonschema>=4.17.3,<5" "PyYAML>=6.0.1,<7"
           fi
 
       - name: Verify reviewed source inventory
@@ -164,6 +164,7 @@ jobs:
           python3 -B -X utf8 -m unittest discover -s scripts/tests -v
           python3 -B scripts/check-upstream-updates.py --check-local-pins
           python3 -B scripts/check-ssot-consistency.py
+          "$RUNNER_TEMP/dokitool-validation/bin/python" -B scripts/check-workflows.py --require-pyyaml
           "$RUNNER_TEMP/dokitool-validation/bin/python" -B -X utf8 scripts/test-unified-schema.py
           "$RUNNER_TEMP/dokitool-validation/bin/python" -B -X utf8 scripts/check-openapi.py --require-jsonschema
 
@@ -351,7 +352,10 @@ jobs:
       - name: Build frontend production bundle and enforce load budget
         if: steps.classify.outputs.run_frontend == 'true'
         working-directory: frontend
-        run: VITE_API_BASE_URL='' npm run build:bundle
+        run: |
+          set -euo pipefail
+          VITE_API_BASE_URL='' npm run build:bundle
+          node scripts/check-extension-release-baseline.mjs --mode ci --zip dist/helper/dokitool-chrome-extension.zip
 
       - name: Start the isolated browser delivery fixtures
         if: steps.classify.outputs.run_frontend == 'true'

@@ -520,6 +520,22 @@ describe("Chrome auto-discovery, ZIP validation, and --sync-local-extension safe
     assert.equal(info.fileCount, 8);
     assert.equal(info.manifestVerifiedAgainstRelease, true);
 
+    // D2-M1: manifestData.extension_version defaults expectedExtVersion when CLI flag is omitted
+    const infoFromManifestExtVer = validateExtensionArchive(validZip, {
+      target: prodTarget,
+      manifestData: { ...manifestData, extension_version: REPO_EXT_VERSION },
+      expectedExtFiles: 8,
+    });
+    assert.equal(infoFromManifestExtVer.version, REPO_EXT_VERSION);
+    assert.throws(
+      () =>
+        validateExtensionArchive(validZip, {
+          target: prodTarget,
+          manifestData: { ...manifestData, extension_version: "9.9.9" },
+        }),
+      /extension version mismatch \(expected=9\.9\.9/,
+    );
+
     // NV-11: release-manifest missing digest keys fails closed instead of silently passing.
     assert.throws(
       () => validateExtensionArchive(validZip, { target: prodTarget, manifestData: {} }),

@@ -3,7 +3,8 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import {
   EXTENSION_RELEASE_ID,
   LATEST_EXTENSION_VERSION,
-  isExtensionVersionOutdated,
+  buildExtensionDownloadFilename,
+  evaluateExtensionVersionRelation,
 } from "../core/extensionRelease";
 import { buildExtensionRoutePath } from "../seo/routes";
 
@@ -66,21 +67,25 @@ const effectiveLatestVersion = computed(
   () => (props.latestExtensionVersion || "").trim() || LATEST_EXTENSION_VERSION,
 );
 
-const isUpgradeMode = computed(
-  () =>
-    Boolean(props.extensionConnected) &&
-    isExtensionVersionOutdated(
-      props.extensionVersion,
-      effectiveLatestVersion.value,
-    ),
+const versionRelation = computed(() =>
+  evaluateExtensionVersionRelation(
+    props.extensionVersion,
+    effectiveLatestVersion.value,
+    Boolean(props.extensionConnected),
+  ),
 );
+
+const isUpgradeMode = computed(() => versionRelation.value === "outdated");
+
+const isAheadOfHosted = computed(() => versionRelation.value === "ahead");
 
 const isUpToDate = computed(
-  () => Boolean(props.extensionConnected) && !isUpgradeMode.value,
+  () =>
+    versionRelation.value === "current" || versionRelation.value === "ahead",
 );
 
-const zipDownloadFilename = computed(
-  () => `dokitool-chrome-extension-v${effectiveLatestVersion.value}.zip`,
+const zipDownloadFilename = computed(() =>
+  buildExtensionDownloadFilename(effectiveLatestVersion.value),
 );
 
 const copy = computed(() => {
@@ -131,7 +136,9 @@ const copy = computed(() => {
       updateLabel: "Privacy & Updates:",
       updateNote:
         "Zero cookies, zero page script injection, zero <all_urls>. Direct files hand off to Chrome's native downloader with scoped DNR rules (1006–1009, initiator-locked). If you previously installed an early random-ID test build, remove the old card in chrome://extensions once before dragging the new folder; future updates only require overwriting and refreshing.",
-      upToDateNotice: `Connected extension v${currentVersion || latestVer} is already up to date — no reinstall needed.`,
+      upToDateNotice: isAheadOfHosted.value
+        ? `Connected extension v${currentVersion} is newer than the currently hosted package v${latestVer} — no downgrade or reinstall needed.`
+        : `Connected extension v${currentVersion || latestVer} is already up to date — no reinstall needed.`,
       overwriteTip:
         'Tip: Avoid extracting into a duplicate "(1)" folder. Check "Details" → "Source" in chrome://extensions if unsure.',
     };
@@ -173,7 +180,9 @@ const copy = computed(() => {
     updateLabel: "隐私与更新：",
     updateNote:
       "零 Cookie、零网页脚本注入、零 <all_urls>；直链大文件交由浏览器原生下载器承接（DNR 规则 1006–1009 仅限扩展自身发起）。如之前安装过早期随机 ID 测试版，请先在 chrome://extensions 移除旧卡片再拖入一次；此后均可直接覆盖刷新升级。",
-    upToDateNotice: `当前已连接的扩展 v${currentVersion || latestVer} 已是最新版本，无需重复安装。`,
+    upToDateNotice: isAheadOfHosted.value
+      ? `当前已连接的扩展 v${currentVersion} 高于站点当前托管版本 v${latestVer}，无需降级或重新安装。`
+      : `当前已连接的扩展 v${currentVersion || latestVer} 已是最新版本，无需重复安装。`,
     overwriteTip:
       "防踩坑：请直接覆盖原目录避免生成 (1) 重复文件夹；忘了路径可在 chrome://extensions 点「详情」→ 查看「来源」。",
   };
@@ -352,6 +361,7 @@ onUnmounted(() => {
         <div
           ref="dialogPanelRef"
           :data-extension-modal-mode="isUpgradeMode ? 'upgrade' : 'install'"
+          :data-extension-version-relation="versionRelation"
           class="theme-colors relative w-full max-w-lg max-h-[92vh] overflow-y-auto rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-400/20 dark:bg-[#11192c]"
         >
           <div class="p-4 sm:p-5">

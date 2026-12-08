@@ -348,12 +348,16 @@ class ReleaseChangeSurfaceTests(unittest.TestCase):
             self.assertTrue(res.extension_zip, f"{ext_path} should set extension_zip=True")
             self.assertEqual(res.stage2_browser_profile, "full", f"{ext_path} should require full stage2")
 
-        # Decoupled monitor/* changes stay Web-only (lite), never forcing extension_zip
-        res_monitor = MOD.classify_release_surface(["frontend/src/monitor/slaMetrics.ts"])
-        self.assertFalse(res_monitor.fail_closed)
-        self.assertTrue(res_monitor.frontend_static)
-        self.assertFalse(res_monitor.extension_zip)
-        self.assertEqual(res_monitor.stage2_browser_profile, "lite")
+        # Decoupled monitor/* and release-baseline metadata never force extension_zip or full stage2
+        for non_ext_fe_path in (
+            "frontend/src/monitor/slaMetrics.ts",
+            "frontend/src/core/extensionReleaseBaseline.json",
+        ):
+            res_non_ext = MOD.classify_release_surface([non_ext_fe_path])
+            self.assertFalse(res_non_ext.fail_closed)
+            self.assertTrue(res_non_ext.frontend_static)
+            self.assertFalse(res_non_ext.extension_zip, f"{non_ext_fe_path} should not set extension_zip")
+            self.assertEqual(res_non_ext.stage2_browser_profile, "lite")
 
     def test_single_manifest_mode_and_missing_required_artifacts_fail_closed(self) -> None:
         valid_manifest = {

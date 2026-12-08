@@ -221,6 +221,8 @@ const EXTENSION_FORBIDDEN_TARGETS = new Set([
   "core/extensionRelease",
   "core/extensionReleaseMeta",
   "core/extensionReleaseMeta.json",
+  "core/extensionReleaseBaseline",
+  "core/extensionReleaseBaseline.json",
   "core/capabilityHub",
 ]);
 

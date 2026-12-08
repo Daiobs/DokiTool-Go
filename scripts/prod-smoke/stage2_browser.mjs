@@ -1259,9 +1259,14 @@ export function validateExtensionArchive(zipBuffer, options = {}) {
   if (!/^\d+\.\d+\.\d+$/.test(version)) {
     throw new Stage2Error(`invalid extension version: ${sanitizeText(version)}`);
   }
-  if (expectedExtVersion && version !== expectedExtVersion) {
+  const manifestExtVersion =
+    typeof manifestData?.extension_version === "string"
+      ? manifestData.extension_version.trim()
+      : "";
+  const effectiveExpectedExtVersion = expectedExtVersion || manifestExtVersion;
+  if (effectiveExpectedExtVersion && version !== effectiveExpectedExtVersion) {
     throw new Stage2Error(
-      `extension version mismatch (expected=${expectedExtVersion}, actual=${version})`,
+      `extension version mismatch (expected=${effectiveExpectedExtVersion}, actual=${version})`,
     );
   }
   if (extManifest.content_scripts !== undefined) {
@@ -2641,6 +2646,32 @@ async function runHttpChecks({ client, target, manifestData, skipHttpChecks }) {
           manifestData?.artifacts?.["dokitool-chrome-extension.zip"]?.sha256?.toLowerCase() || "";
         if (zipSha && manifestZipSha && zipSha !== manifestZipSha) {
           fails.push("extension-version.json sha256 mismatch vs release-manifest");
+        }
+        if (obj?.size_bytes !== undefined) {
+          if (!Number.isSafeInteger(obj.size_bytes) || obj.size_bytes <= 0) {
+            fails.push("invalid size_bytes format");
+          } else {
+            const manifestZipSize =
+              manifestData?.artifacts?.["dokitool-chrome-extension.zip"]?.size_bytes;
+            if (
+              Number.isSafeInteger(manifestZipSize) &&
+              manifestZipSize > 0 &&
+              obj.size_bytes !== manifestZipSize
+            ) {
+              fails.push(
+                `extension-version.json size_bytes (${obj.size_bytes}) != release-manifest (${manifestZipSize})`,
+              );
+            }
+          }
+        }
+        const manifestExtVer =
+          typeof manifestData?.extension_version === "string"
+            ? manifestData.extension_version.trim()
+            : "";
+        if (manifestExtVer && ver !== manifestExtVer) {
+          fails.push(
+            `extension-version.json version (${ver}) != release-manifest extension_version (${manifestExtVer})`,
+          );
         }
         discoveredExtVersionMeta = { version: ver, sha256: zipSha };
         note = `v${ver || "-"}, ${matchedCc || "no-store"}, XFO=${xfo}${zipSha ? `, zipSha[:12]=${zipSha.slice(0, 12)}` : ""}`;

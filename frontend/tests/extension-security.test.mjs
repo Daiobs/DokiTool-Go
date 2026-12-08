@@ -3930,15 +3930,17 @@ test("Batch 1A (v4.4.1): build-extension --zip-out emits extension-version.json,
   assert.equal(existsSync(sharedProd.versionJsonPath), true, "expected sibling extension-version.json");
 
   const expectedZipSha256 = sharedProd.zipSha256;
+  const expectedZipSizeBytes = sharedProd.zipBytes.length;
   const rawVersionJson = await readFile(sharedProd.versionJsonPath, "utf8");
   assert.equal(
     rawVersionJson,
-    `${JSON.stringify({ version: releaseMeta.version, download_url: "/helper/dokitool-chrome-extension.zip", sha256: expectedZipSha256 })}\n`,
+    `${JSON.stringify({ version: releaseMeta.version, download_url: "/helper/dokitool-chrome-extension.zip", sha256: expectedZipSha256, size_bytes: expectedZipSizeBytes })}\n`,
   );
   const parsedVersionJson = JSON.parse(rawVersionJson);
   assert.equal(parsedVersionJson.version, releaseMeta.version);
   assert.equal(parsedVersionJson.download_url, "/helper/dokitool-chrome-extension.zip");
   assert.equal(parsedVersionJson.sha256, expectedZipSha256);
+  assert.equal(parsedVersionJson.size_bytes, expectedZipSizeBytes);
 
   // (b) versionCheck.ts static & runtime security checks
   const versionCheckSrc = await readFile(
