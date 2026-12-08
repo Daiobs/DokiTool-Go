@@ -3,7 +3,7 @@ import {
   EXTENSION_ZIP_PATH,
   isExtensionVersionOutdated,
   parseExtensionVersionPayload,
-} from "../core/capabilityHub";
+} from "../core/extensionRuntimeContract";
 import { PROD_API_ORIGIN, isWhitelistedMediaUrl, validateApiBaseUrl } from "./hostWhitelist";
 
 export { EXTENSION_VERSION_PATH, EXTENSION_ZIP_PATH };

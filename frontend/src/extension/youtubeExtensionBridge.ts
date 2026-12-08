@@ -1,5 +1,4 @@
 import * as mediabunny from "mediabunny";
-import { LATEST_EXTENSION_VERSION } from "../core/capabilityHub";
 import { projectYouTubeCaptionsForFinalize } from "../core/media/subtitleEngine";
 import {
   createYouTubeOffscreenRuntime,
@@ -362,7 +361,10 @@ export function createYouTubeExtensionBridge(
 
   return {
     getHelperVersion(): string {
-      return LATEST_EXTENSION_VERSION;
+      const g = globalThis as unknown as {
+        chrome?: { runtime?: { getManifest?: () => { version?: string } } };
+      };
+      return String(g.chrome?.runtime?.getManifest?.()?.version || "").trim();
     },
 
     requestPrefetch(

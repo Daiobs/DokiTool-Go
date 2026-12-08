@@ -4,7 +4,7 @@ import {
   type BridgedWebEnqueueKind,
   type KnownExtensionCapability,
   type OffscreenDownloadKind,
-} from "../core/extensionRelease";
+} from "../core/extensionRuntimeContract";
 import type { UnifiedMedia } from "../types/media";
 import type {
   YouTubeHelperPlayerPayload,
@@ -29,9 +29,9 @@ import type {
   SavedWorkRecord,
 } from "./storage";
 import type {
+  OwnerCapsuleStats,
   OwnerStatsResult,
-  StatsSnapshot,
-} from "../monitor/statsTypes";
+} from "./ownerStatsCapsule";
 import type {
   BatchUrlExtractResult,
   MatchedPlatformUrl,
@@ -47,13 +47,13 @@ export type {
   ExtensionSettingsPatch,
   ExtensionThemeMode,
   MatchedPlatformUrl,
+  OwnerCapsuleStats,
   OwnerStatsResult,
   PanelIntentMode,
   PendingPanelIntent,
   PlatformId,
   QualityPreference,
   SavedWorkRecord,
-  StatsSnapshot,
 };
 
 export const SIDEPANEL_PORT_NAME = "dokitool-sidepanel" as const;

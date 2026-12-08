@@ -24,9 +24,9 @@ import {
   type TabSyncState,
 } from "./protocol";
 import {
-  computeTodayVsYesterday,
-  type TodayVsYesterdaySummary,
-} from "../monitor/statsTypes";
+  computeOwnerTodayCapsuleSummary,
+  type OwnerTodayCapsuleSummary,
+} from "./ownerStatsCapsule";
 import {
   DEFAULT_EXTENSION_SETTINGS,
   buildWorkFingerprint,
@@ -159,8 +159,10 @@ const showOwnerStatsPill = computed<boolean>(() =>
   Boolean(settings.value.bearerToken.trim() && ownerStats.value),
 );
 
-const ownerTodaySummary = computed<TodayVsYesterdaySummary | null>(() =>
-  ownerStats.value ? computeTodayVsYesterday(ownerStats.value.stats) : null,
+const ownerTodaySummary = computed<OwnerTodayCapsuleSummary | null>(() =>
+  ownerStats.value
+    ? computeOwnerTodayCapsuleSummary(ownerStats.value.stats)
+    : null,
 );
 
 function formatOwnerRatePct(rate: number | null): string {
@@ -208,12 +210,18 @@ const ownerMetricsTitle = computed<string>(() => {
       !sh || sh.mode === "off"
         ? "Shanghai relay off"
         : `Shanghai (${sh.mode}) · ${ownerShanghaiWorkers.value} online`;
+    if (s.rateBasis === "raw") {
+      return `Raw rate ${rawText} (${s.ok} ok / ${s.failed} failed · open dashboard for SLA details) · ${shPart} · Click to refresh`;
+    }
     return `Effective rate ${effText} (excluded ${s.excludedCount}) · Raw rate ${rawText} (${s.ok} ok / ${s.failed} failed) · ${shPart} · Click to refresh`;
   }
   const shPart =
     !sh || sh.mode === "off"
       ? "上海出口未启用"
       : `上海出口 (${sh.mode}) · 在线 ${ownerShanghaiWorkers.value} 节点`;
+  if (s.rateBasis === "raw") {
+    return `原始口径成功率 ${rawText}（成功 ${s.ok} / 失败 ${s.failed} · 有效率详情见大盘） · ${shPart} · 点击刷新`;
+  }
   return `有效成功率 ${effText}（剔除限流/无效 ${s.excludedCount} 次） · 原始成功率 ${rawText}（成功 ${s.ok} / 失败 ${s.failed}） · ${shPart} · 点击刷新`;
 });
 

@@ -2,7 +2,7 @@ import {
   OFFSCREEN_KIND_BRIDGE_MATRIX,
   hasClientExtensionCapability,
   type ClientCapabilityEnvironment,
-} from "../extensionRelease";
+} from "../extensionRuntimeContract";
 
 /**
  * Strictly async-only pre-action & runtime execution planner.

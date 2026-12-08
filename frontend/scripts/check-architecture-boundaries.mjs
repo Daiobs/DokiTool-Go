@@ -175,31 +175,73 @@ function stripCommentsPreserveLines(source) {
 export function extractModuleSpecifiers(strippedSource) {
   const results = [];
   const patterns = [
-    /\b(?:import|export)\s+(?:type\s+)?(?:[^;'"`]*?)\bfrom\s*["']([^"'\n]+)["']/g,
-    /(?:^|[;\n])\s*import\s*["']([^"'\n]+)["']/g,
-    /\bimport\s*\(\s*["']([^"'\n]+)["']\s*\)/g,
+    {
+      re: /\b(?:import|export)\s+(type\s+)?([^;'"`]*?)\bfrom\s*["']([^"'\n]+)["']/g,
+      kind: "from",
+    },
+    {
+      re: /(?:^|[;\n])\s*import\s*["']([^"'\n]+)["']/g,
+      kind: "side-effect",
+    },
+    {
+      re: /\bimport\s*\(\s*["']([^"'\n]+)["']\s*\)/g,
+      kind: "dynamic",
+    },
   ];
-  for (const re of patterns) {
+  for (const { re, kind } of patterns) {
     let match;
     while ((match = re.exec(strippedSource)) !== null) {
       const lineNo =
         strippedSource.slice(0, match.index).split("\n").length;
-      results.push({ specifier: match[1], lineNo });
+      if (kind === "from") {
+        const typeKeyword = Boolean(match[1]);
+        const clause = String(match[2] || "").trim();
+        const specifier = match[3];
+        // Recognize both `import type ... from "..."` and inline all-type named
+        // imports like `import { type Foo, type Bar } from "..."`.
+        const inlineAllTypeNamed =
+          !typeKeyword &&
+          /^\{\s*(?:type\s+[A-Za-z_$][\w$]*(?:\s+as\s+[A-Za-z_$][\w$]*)?\s*,?\s*)+\}$/.test(
+            clause,
+          );
+        results.push({
+          specifier,
+          lineNo,
+          isTypeOnly: typeKeyword || inlineAllTypeNamed,
+        });
+      } else {
+        results.push({ specifier: match[1], lineNo, isTypeOnly: false });
+      }
     }
   }
   return results;
 }
 
+const EXTENSION_FORBIDDEN_TARGETS = new Set([
+  "core/extensionRelease",
+  "core/extensionReleaseMeta",
+  "core/extensionReleaseMeta.json",
+  "core/capabilityHub",
+]);
+
 function normalizeResolvedModuleTarget(targetSrcRoot, filePath, specifier) {
+  if (specifier.startsWith("@/")) {
+    const absResolved = path.resolve(targetSrcRoot, specifier.slice(2));
+    const relPosix = toPosixRel(targetSrcRoot, absResolved).replace(
+      /\.(?:mts|cts|tsx|ts|mjs|cjs|jsx|js|vue)$/i,
+      "",
+    );
+    return { isRelative: true, isAlias: true, normalized: relPosix };
+  }
   if (!specifier.startsWith(".")) {
-    return { isRelative: false, normalized: specifier };
+    return { isRelative: false, isAlias: false, normalized: specifier };
   }
   const absResolved = path.resolve(path.dirname(filePath), specifier);
   const relPosix = toPosixRel(targetSrcRoot, absResolved).replace(
     /\.(?:mts|cts|tsx|ts|mjs|cjs|jsx|js|vue)$/i,
     "",
   );
-  return { isRelative: true, normalized: relPosix };
+  return { isRelative: true, isAlias: false, normalized: relPosix };
 }
 
 function checkExtensionImportDirections(
@@ -426,6 +468,41 @@ function checkExtensionImportDirections(
   for (const node of [...nodeMap.keys()].sort()) {
     if ((visitState.get(node) ?? 0) === 0) {
       dfs(node);
+    }
+  }
+
+  // 4f. Extension release & monitor runtime-isolation gate:
+  // Blocks ONLY runtime value imports from `src/extension/**/*.{ts,js,vue}` that
+  // pull in `/monitor` dashboard implementation (`src/monitor/**`) or compile-time
+  // release version metadata (`core/extensionRelease`, `core/extensionReleaseMeta.json`,
+  // and compatibility barrel `core/capabilityHub`), whether via relative paths or
+  // the `@/` Vite alias. Zero-runtime `import type` / `export type` statements are
+  // exempt, and pure shared cross-end contracts/algorithms under `src/core/` (e.g.
+  // `core/extensionRuntimeContract`, `core/extensionIdentity`, `core/extensionBridgeContract`,
+  // `core/media/*`) and `src/types/` remain explicitly allowed and encouraged.
+  const allExtensionSourceFiles = walkFiles(extensionDir, [".ts", ".js", ".vue"]);
+  for (const filePath of allExtensionSourceFiles) {
+    const rel = toPosixRel(targetFrontendRoot, filePath);
+    const stripped = stripCommentsPreserveLines(fs.readFileSync(filePath, "utf8"));
+    for (const { specifier, lineNo, isTypeOnly } of extractModuleSpecifiers(
+      stripped,
+    )) {
+      if (isTypeOnly) continue;
+      const target = normalizeResolvedModuleTarget(
+        targetSrcRoot,
+        filePath,
+        specifier,
+      );
+      if (!target.isRelative) continue;
+      if (target.normalized === "monitor" || target.normalized.startsWith("monitor/")) {
+        violations.push(
+          `[extension-monitor-isolation] ${rel}:${lineNo}: extension runtime code must not import "${specifier}" (${target.normalized}); keep /monitor dashboard code isolated and place shared pure logic in src/core/ or src/extension/ownerStatsCapsule.ts`,
+        );
+      } else if (EXTENSION_FORBIDDEN_TARGETS.has(target.normalized)) {
+        violations.push(
+          `[extension-version-isolation] ${rel}:${lineNo}: extension runtime code must not import compile-time version module "${specifier}" (${target.normalized}); import shared runtime contracts from src/core/ (e.g. core/extensionRuntimeContract, core/extensionIdentity, core/extensionBridgeContract) and read chrome.runtime.getManifest().version at runtime`,
+        );
+      }
     }
   }
 
