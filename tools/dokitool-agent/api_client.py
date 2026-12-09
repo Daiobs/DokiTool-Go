@@ -135,9 +135,11 @@ def classify_error_category(
     msg = str(message or "")
     if norm_code in ("UNAUTHORIZED", "FORBIDDEN") or status == 401:
         return "auth_error"
+    if norm_code == "CLIENT_EGRESS_BLOCKED":
+        return "upstream_blocked"
     if norm_code == "RATE_LIMITED" or status == 429:
         return "rate_limited"
-    if norm_code in ("UPSTREAM_BLOCKED", "LOGIN_REQUIRED", "CLIENT_EGRESS_BLOCKED") or status == 403:
+    if norm_code in ("UPSTREAM_BLOCKED", "LOGIN_REQUIRED") or status == 403:
         return "upstream_blocked"
     if norm_code in ("UPSTREAM_TIMEOUT", "BRIDGE_TIMEOUT", "NETWORK_ERROR", "IPC_ERROR", "CLIENT_EGRESS_UNREACHABLE") or status in (504, 0):
         return "timeout_or_network"
@@ -845,7 +847,8 @@ class DokiToolClient:
             self.invalidate_parse_cache(source_url)
         if isinstance(item_resolve_url, str) and item_resolve_url.strip():
             return self.resolve(item_resolve_url)
-        target_url = fallback_url or source_url
+        canonical_source = source_url.strip() if isinstance(source_url, str) and source_url.strip() else None
+        target_url = canonical_source or fallback_url
         data_platform = str(data.get("platform") or "").strip().lower()
         if target_url:
             detected = detect_cooperative_platform(target_url)

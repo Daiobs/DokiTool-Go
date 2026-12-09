@@ -810,10 +810,169 @@ class SecurityTests(unittest.TestCase):
                 self.assertEqual(op_redir.status, 302)
                 self.assertEqual(op_redir.body, b"")
                 self.assertEqual(op_redir.headers.get("location"), "https://v16.tiktokcdn.com/x.mp4")
+
+                # 5) P2-205-3: open_url(..., return_redirect=True) _EmptyResponse supports context manager protocol
+                empty_resp, _ = op_fetcher.open_url(
+                    "https://www.tiktok.com/aweme/v1/play/?video_id=abc",
+                    allow_redirects=False,
+                    media_mode=False,
+                    return_redirect=True,
+                )
+                with empty_resp as cm_resp:
+                    self.assertEqual(cm_resp.status, 302)
+                    self.assertEqual(cm_resp.read(), b"")
+                    self.assertEqual(cm_resp.read1(), b"")
         finally:
             server.shutdown()
             server.server_close()
             thread.join(timeout=2.0)
+
+    def test_p0_real_proxy_handler_never_bypasses_ssrf_and_p1_malformed_proxy_redaction(self) -> None:
+        import traceback
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        recorded_proxy_reqs: list[tuple[str, str, str, str]] = []
+
+        class _LoopbackProxyHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                recorded_proxy_reqs.append((
+                    "GET",
+                    self.path,
+                    self.headers.get("Host", ""),
+                    self.headers.get("Proxy-Authorization", ""),
+                ))
+                payload = b"via-real-loopback-proxy"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_CONNECT(self) -> None:
+                recorded_proxy_reqs.append((
+                    "CONNECT",
+                    self.path,
+                    self.headers.get("Host", ""),
+                    self.headers.get("Proxy-Authorization", ""),
+                ))
+                self.send_response(502, "Recorded Connect Tunnel")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        proxy_srv = ThreadingHTTPServer(("127.0.0.1", 0), _LoopbackProxyHandler)
+        proxy_port = proxy_srv.server_address[1]
+        proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+        proxy_thread.start()
+        try:
+            # 1) P0-205-1 Scenario A: REQUEST_METHOD set + HTTP_PROXY (NOT mocking build_safe_opener!):
+            #    Real opener MUST connect to our loopback proxy and NEVER consult stdlib proxy_bypass / OS sysconf.
+            with mock.patch.dict(
+                "os.environ",
+                _clean_proxy_env({
+                    "HTTP_PROXY": f"http://127.0.0.1:{proxy_port}",
+                    "REQUEST_METHOD": "GET",
+                }),
+                clear=True,
+            ), mock.patch("urllib.request.proxy_bypass", return_value=True):
+                fetcher = http_transport.SafeHTTPFetcher(timeout=5.0)
+                resp = fetcher.fetch_bytes("http://example.com/proxy-check", max_bytes=1024, media_mode=False)
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.body, b"via-real-loopback-proxy")
+            self.assertEqual(len(recorded_proxy_reqs), 1)
+            self.assertEqual(recorded_proxy_reqs[0][0], "GET")
+            self.assertEqual(recorded_proxy_reqs[0][1], "http://example.com/proxy-check")
+
+            # 2) P0-205-1 Scenario B: Authenticated HTTPS_PROXY + REQUEST_METHOD=GET sends CONNECT with
+            #    Basic Proxy-Authorization to real loopback proxy, never falling back to direct dial.
+            recorded_proxy_reqs.clear()
+            with mock.patch.dict(
+                "os.environ",
+                _clean_proxy_env({
+                    "HTTPS_PROXY": f"http://alice:SecretPass@127.0.0.1:{proxy_port}",
+                    "REQUEST_METHOD": "GET",
+                }),
+                clear=True,
+            ), mock.patch("urllib.request.proxy_bypass", return_value=True):
+                fetcher = http_transport.SafeHTTPFetcher(timeout=5.0)
+                with self.assertRaises(http_transport.urllib.error.URLError):
+                    fetcher.fetch_bytes("https://example.com/tunnel-check", max_bytes=1024, media_mode=False)
+            self.assertEqual(len(recorded_proxy_reqs), 1)
+            self.assertEqual(recorded_proxy_reqs[0][0], "CONNECT")
+            self.assertEqual(recorded_proxy_reqs[0][1], "example.com:443")
+            self.assertEqual(recorded_proxy_reqs[0][3], "Basic YWxpY2U6U2VjcmV0UGFzcw==")
+
+            # 3) P0-205-1 Scenario C: NO_PROXY trailing dot ("ssrf.example.com.") and leading-zero port
+            #    ("ssrf.example.com:0443") MUST be treated identically as bypassed -> run local DNS anti-SSRF
+            #    and fail closed on private/metadata IPs instead of unpinned direct connections.
+            for no_proxy_val, target_url in (
+                ("ssrf.example.com.", "https://ssrf.example.com./latest/meta-data/"),
+                ("ssrf.example.com:0443", "https://ssrf.example.com/latest/meta-data/"),
+            ):
+                recorded_proxy_reqs.clear()
+                with mock.patch.dict(
+                    "os.environ",
+                    _clean_proxy_env({
+                        "HTTPS_PROXY": f"http://127.0.0.1:{proxy_port}",
+                        "NO_PROXY": no_proxy_val,
+                    }),
+                    clear=True,
+                ):
+                    fetcher = http_transport.SafeHTTPFetcher(
+                        timeout=5.0,
+                        resolver=_make_private_resolver("169.254.169.254"),
+                    )
+                    with self.assertRaises(security.SecurityError, msg=no_proxy_val):
+                        fetcher.fetch_bytes(target_url, max_bytes=1024, media_mode=False)
+                self.assertEqual(recorded_proxy_reqs, [])
+
+            # 4) P0-205-1 Layer 2 fail-closed defense: explicit proxy_map missing target scheme MUST refuse
+            #    unpinned direct connection with SecurityError.
+            opener = http_transport.build_safe_opener(
+                bypass_proxy=False,
+                proxy_map={"http": f"http://127.0.0.1:{proxy_port}"},
+            )
+            with self.assertRaises(security.SecurityError):
+                opener.open(http_transport.urllib.request.Request("https://example.com/must-refuse"), timeout=2.0)
+        finally:
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+            proxy_thread.join(timeout=2.0)
+
+        # 5) P1-205-1: Malformed proxy URLs (missing @host credentials & malformed IPv6 brackets)
+        #    MUST raise credential-free SecurityError with __cause__ suppressed (never raw ValueError).
+        for bad_cred_proxy in ("http://alice:SuperSecret99", "alice:SuperSecret99"):
+            with self.assertRaises(security.SecurityError) as ctx:
+                http_transport._validate_proxy_url(bad_cred_proxy, env_var="HTTPS_PROXY")
+            self.assertIsNone(ctx.exception.__cause__)
+            tb_text = "".join(traceback.format_exception(type(ctx.exception), ctx.exception, ctx.exception.__traceback__))
+            self.assertNotIn("SuperSecret99", str(ctx.exception))
+            self.assertNotIn("SuperSecret99", tb_text)
+
+        for bad_ipv6_proxy in ("http://[invalid", "[bad", "socks5://[invalid"):
+            with self.assertRaises(security.SecurityError) as ctx_v6:
+                http_transport._validate_proxy_url(bad_ipv6_proxy, env_var="HTTPS_PROXY")
+            self.assertIsNone(ctx_v6.exception.__cause__)
+            with mock.patch.dict("os.environ", _clean_proxy_env({"HTTPS_PROXY": bad_ipv6_proxy}), clear=True):
+                self.assertEqual(http_transport._get_env_proxies(), {})
+
+        # 6) P2-205-2: Deterministic env-only NO_PROXY matching (wildcards, CIDR, whitespace, *, default port, IPv6, env=)
+        custom_env = {
+            "HTTPS_PROXY": "http://127.0.0.1:7890",
+            "HTTP_PROXY": "http://127.0.0.1:7890",
+            "NO_PROXY": " *.sub.example.com , 10.0.0.0/8 , 2001:db8::/32 , portonly.test:443 , ::1 ",
+        }
+        self.assertTrue(http_transport._is_proxy_bypassed("a.sub.example.com", 443, env=custom_env))
+        self.assertFalse(http_transport._is_proxy_bypassed("sub.example.com", 443, env=custom_env))
+        self.assertTrue(http_transport._is_proxy_bypassed("10.2.3.4", 80, env=custom_env))
+        self.assertTrue(http_transport._is_proxy_bypassed("2001:db8::42", 443, env=custom_env))
+        self.assertTrue(http_transport._is_proxy_bypassed("[::1]", 8080, env=custom_env))
+        self.assertIsNone(http_transport._resolve_raw_env_proxy_for_scheme("https", "portonly.test", None, env=custom_env))
+        self.assertIsNotNone(http_transport._resolve_raw_env_proxy_for_scheme("http", "portonly.test", None, env=custom_env))
+        star_env = {"HTTPS_PROXY": "http://127.0.0.1:7890", "NO_PROXY": "foo.test, *"}
+        self.assertIsNone(http_transport._resolve_raw_env_proxy_for_scheme("https", "anywhere.example.org", None, env=star_env))
 
 
 if __name__ == "__main__":

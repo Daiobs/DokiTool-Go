@@ -24,8 +24,10 @@ if str(AGENT_DIR) not in sys.path:
 import api_client  # noqa: E402
 import cli  # noqa: E402
 import client_parse  # noqa: E402
+import downloader  # noqa: E402
 from mcp_server import DokiToolMCPServer  # noqa: E402
-from security import DEFAULT_USER_AGENT, FetchResponse, HTTPStatusError, SecurityError  # noqa: E402
+import media_bundle  # noqa: E402
+from security import DEFAULT_USER_AGENT, FetchResponse, HTTPStatusError, SecurityError, SizeLimitExceededError  # noqa: E402
 
 
 class _FakeCoopFetcher:
@@ -645,6 +647,382 @@ class ClientCooperativeParseTests(unittest.TestCase):
         self.assertEqual(ns_parse.client_parse, "off")
         ns_mcp = parser.parse_args(["mcp", "--client-parse", "off"])
         self.assertEqual(ns_mcp.client_parse, "off")
+
+    def test_round2_size_limits_tiktok_parity_waf_redirects_youtube_truncation_and_p2s(self) -> None:
+        token = "agent_tok_round2_" + ("r" * 32)
+
+        # 1) P1-205-4: SizeLimitExceededError must NOT be swallowed as SecurityError:
+        #    - oversized hydration/player/shortlink -> 502 UPSTREAM_INVALID_RESPONSE
+        #    - oversized sw.js_data / oembed -> graceful degrade (YouTube still succeeds)
+        #    - single TikTok /aweme/v1/play/ tier >16 KiB -> skip bad tier, keep surviving tier!
+        tt_item_id = "7400000000000000777"
+        tt_detail = {
+            "statusCode": 0,
+            "itemInfo": {
+                "itemStruct": {
+                    "id": tt_item_id,
+                    "desc": "Size limit test",
+                    "video": {
+                        "width": 1080,
+                        "height": 1920,
+                        "bitrateInfo": [
+                            {
+                                "CodecType": "h264",
+                                "Bitrate": 2500000,
+                                "PlayAddr": {
+                                    "Width": 1080,
+                                    "Height": 1920,
+                                    "UrlList": ["https://www.tiktok.com/aweme/v1/play/?video_id=oversized_tier"],
+                                },
+                            },
+                            {
+                                "CodecType": "h264",
+                                "Bitrate": 1000000,
+                                "PlayAddr": {
+                                    "Width": 720,
+                                    "Height": 1280,
+                                    "UrlList": ["https://www.tiktok.com/aweme/v1/play/?video_id=good_tier"],
+                                },
+                            },
+                        ],
+                    },
+                }
+            },
+        }
+        tt_html = (
+            '<html><head><script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">'
+            + json.dumps({"__DEFAULT_SCOPE__": {"webapp.video-detail": tt_detail}})
+            + "</script></head></html>"
+        ).encode("utf-8")
+
+        def _tt_size_handler(rec: dict) -> FetchResponse:
+            u = rec["url"]
+            b = rec["body"]
+            if "oversized_tier" in u:
+                raise SizeLimitExceededError("Response body exceeded 16384 byte limit")
+            if "good_tier" in u:
+                return FetchResponse(302, u, {"location": "https://v19-web-newkey.tiktokcdn.com/good.mp4"}, b"")
+            if "vm.tiktok.com/SIZEOVER" in u:
+                raise SizeLimitExceededError("Response body exceeded 4194304 byte limit")
+            if "/@i/video/7400000000000000888" in u:
+                raise SizeLimitExceededError("Response body exceeded 4194304 byte limit")
+            if f"/@i/video/{tt_item_id}" in u:
+                return FetchResponse(200, u, {}, tt_html)
+            if "/api/tiktok/finalize" in u:
+                payload = json.loads((b or b"{}").decode("utf-8"))
+                self.assertEqual(len(payload["resolved_tiers"]), 1)
+                self.assertIn("good_tier", payload["resolved_tiers"][0]["play_url"])
+                return FetchResponse(200, u, {}, json.dumps({"schema_version": "1.0", "code": "OK", "data": {"platform": "tiktok"}}).encode("utf-8"))
+            raise AssertionError(f"Unexpected URL: {u}")
+
+        tt_client = api_client.DokiToolClient(
+            api_base="https://snap.dokitool.com", token=token, client_parse_mode="auto",
+            fetcher=_FakeCoopFetcher(_tt_size_handler), sleep_fn=lambda _: None,
+        )
+        # Single oversized play302 tier skipped cleanly, surviving tier succeeds!
+        ok_tt = tt_client.parse(f"https://www.tiktok.com/@i/video/{tt_item_id}")
+        self.assertEqual(ok_tt["code"], "OK")
+        # Oversized hydration -> 502 UPSTREAM_INVALID_RESPONSE (not SecurityError)
+        with self.assertRaises(api_client.DokiToolAPIError) as ctx_hyd_sz:
+            tt_client.parse("https://www.tiktok.com/@i/video/7400000000000000888")
+        self.assertEqual(ctx_hyd_sz.exception.code, "UPSTREAM_INVALID_RESPONSE")
+        self.assertEqual(ctx_hyd_sz.exception.status, 502)
+        # Oversized shortlink -> 502 UPSTREAM_INVALID_RESPONSE (not SecurityError)
+        with self.assertRaises(api_client.DokiToolAPIError) as ctx_sl_sz:
+            tt_client.parse("https://vm.tiktok.com/SIZEOVER/")
+        self.assertEqual(ctx_sl_sz.exception.code, "UPSTREAM_INVALID_RESPONSE")
+
+        # YouTube oversized sw.js_data & oembed degrade gracefully; oversized player -> 502 UPSTREAM_INVALID_RESPONSE
+        yt_mode = {"player_oversize": False}
+        def _yt_size_handler(rec: dict) -> FetchResponse:
+            u = rec["url"]
+            if "/api/youtube/context" in u:
+                return FetchResponse(200, u, {}, json.dumps({
+                    "schema_version": "1.0", "code": "OK",
+                    "data": {"player_id": "a1b2c3d4", "signature_timestamp": 20793, "client": {"name": "TVHTML5", "version": "7.20260211.15.00"}},
+                }).encode("utf-8"))
+            if "/sw.js_data" in u or "/oembed" in u:
+                raise SizeLimitExceededError("optional response exceeded byte cap")
+            if "/youtubei/v1/player" in u:
+                if yt_mode["player_oversize"]:
+                    raise SizeLimitExceededError("player exceeded 4 MiB")
+                return FetchResponse(200, u, {}, json.dumps({
+                    "playabilityStatus": {"status": "OK"},
+                    "videoDetails": {"title": ""},
+                    "streamingData": {"formats": [{"itag": 18, "mimeType": "video/mp4", "url": "https://rr1---sn-a.googlevideo.com/videoplayback?itag=18"}]},
+                }).encode("utf-8"))
+            if "/api/youtube/finalize" in u:
+                return FetchResponse(200, u, {}, json.dumps({"schema_version": "1.0", "code": "OK", "data": {"platform": "youtube"}}).encode("utf-8"))
+            raise AssertionError(f"Unexpected URL: {u}")
+
+        yt_client = api_client.DokiToolClient(
+            api_base="https://snap.dokitool.com", token=token, client_parse_mode="auto",
+            fetcher=_FakeCoopFetcher(_yt_size_handler), sleep_fn=lambda _: None,
+        )
+        self.assertEqual(yt_client.parse("https://youtu.be/I9JvDaciaFk")["code"], "OK")
+        yt_mode["player_oversize"] = True
+        with self.assertRaises(api_client.DokiToolAPIError) as ctx_yt_sz:
+            yt_client.parse("https://youtu.be/dQw4w9WgXcQ")
+        self.assertEqual(ctx_yt_sz.exception.code, "UPSTREAM_INVALID_RESPONSE")
+        self.assertEqual(ctx_yt_sz.exception.status, 502)
+
+        # 2) P1-205-5 & P2-205-6: TikTok AllowedMediaURL competition + numeric clamps + NaN/Inf safety
+        mixed_video = {
+            "width": 1080,
+            "height": 1920,
+            "bitrateInfo": [
+                # Tier A: highest resolution, AllowedMediaURL only (wins slot 1 in Go play302.go!)
+                {
+                    "CodecType": "h265",
+                    "Bitrate": 5000000,
+                    "PlayAddr": {"Width": 2160, "Height": 3840, "UrlList": ["https://v19-web-newkey.tiktokcdn.com/4k-direct.mp4"]},
+                },
+                # Tier B: 1080p h264 play302 (wins slot 2: second distinct resolution + h264)
+                {
+                    "CodecType": "h264",
+                    "Bitrate": 3000000,
+                    "PlayAddr": {"Width": 1080, "Height": 1920, "UrlList": ["https://www.tiktok.com/aweme/v1/play/?video_id=t1080_h264"]},
+                },
+                # Tier C: 720p h265 play302 (wins slot 4 fill after lowest)
+                {
+                    "CodecType": "h265",
+                    "Bitrate": 1500000,
+                    "PlayAddr": {"Width": 720, "Height": 1280, "UrlList": ["https://www.tiktok.com/aweme/v1/play/?video_id=t720_h265"]},
+                },
+                # Tier D: 720p h264 play302 (wins slot 3: highest unused h264)
+                {
+                    "CodecType": "h264",
+                    "Bitrate": 1400000,
+                    "PlayAddr": {"Width": 720, "Height": 1280, "UrlList": ["https://www.tiktok.com/aweme/v1/play/?video_id=t720_h264"]},
+                },
+                # Tier E: 540p h265 play302 (wins slot 4: lowest bitrate)
+                {
+                    "CodecType": "h265",
+                    "Bitrate": 400000,
+                    "PlayAddr": {"Width": 540, "Height": 960, "UrlList": ["https://www.tiktok.com/aweme/v1/play/?video_id=t540_low"]},
+                },
+            ],
+        }
+        # Go selects [Tier A (direct), Tier B (1080 h264), Tier D (720 h264), Tier E (540 low)] -> drops Tier C!
+        # Python must return ONLY the surviving /aweme/v1/play/ URLs [B, D, E] and NOT Tier C!
+        selected_mixed = client_parse.select_tiktok_video_play_urls(mixed_video)
+        self.assertEqual(
+            selected_mixed,
+            [
+                "https://www.tiktok.com/aweme/v1/play/?video_id=t1080_h264",
+                "https://www.tiktok.com/aweme/v1/play/?video_id=t720_h264",
+                "https://www.tiktok.com/aweme/v1/play/?video_id=t540_low",
+            ],
+        )
+        # Negative/out-of-range dimensions fall back to base_w/base_h; out-of-range bitrate clamps to 0; NaN/Inf safe
+        self.assertEqual(client_parse._parse_flex_int(float("nan")), 0)
+        self.assertEqual(client_parse._parse_flex_int(float("inf")), 0)
+        self.assertEqual(client_parse._parse_flex_int("NaN"), 0)
+        self.assertEqual(client_parse._parse_flex_int("-inf"), 0)
+        clamped_video = {
+            "width": 720,
+            "height": 1280,
+            "bitrateInfo": [
+                {
+                    "CodecType": "h264",
+                    "Bitrate": 999_999_999,  # >500M -> clamped to 0
+                    "PlayAddr": {"Width": -100, "Height": 99999, "UrlList": ["https://www.tiktok.com/aweme/v1/play/?video_id=clamped"]},
+                },
+                {
+                    "CodecType": "h264",
+                    "Bitrate": 1_000_000,
+                    "PlayAddr": {"Width": 720, "Height": 1280, "UrlList": ["https://www.tiktok.com/aweme/v1/play/?video_id=valid_higher_br"]},
+                },
+            ],
+        }
+        # Both resolve to 720x1280, but valid_higher_br has bitrate 1M vs clamped 0 -> valid_higher_br sorts first!
+        self.assertEqual(
+            client_parse.select_tiktok_video_play_urls(clamped_video),
+            [
+                "https://www.tiktok.com/aweme/v1/play/?video_id=valid_higher_br",
+                "https://www.tiktok.com/aweme/v1/play/?video_id=clamped",
+            ],
+        )
+
+        # 3) P1-205-6 & P2-205-6: >=16 KiB WAF shell, extract-before-WAF, homepage/login redirects, and HTTP 410
+        big_waf_body = ("<html><head><script>var x='slardar_us_waf';</script></head><body>" + ("A" * 24000) + "</body></html>").encode("utf-8")
+        self.assertTrue(client_parse.is_slardar_waf_page(200, big_waf_body.decode("utf-8")))
+        valid_html_with_waf_word = (
+            '<html><head><script>/* byted_acrawler telemetry */</script>'
+            '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">'
+            + json.dumps({"__DEFAULT_SCOPE__": {"webapp.video-detail": tt_detail}})
+            + "</script></head></html>"
+        ).encode("utf-8")
+
+        def _tt_edge_handler(rec: dict) -> FetchResponse:
+            u = rec["url"]
+            if "vm.tiktok.com/BIGWAF" in u:
+                return FetchResponse(200, u, {}, big_waf_body)
+            if "vm.tiktok.com/EXPIREDHOME" in u:
+                return FetchResponse(302, u, {"location": "https://www.tiktok.com/?_r=1"}, b"")
+            if "vm.tiktok.com/LOGINCHAL" in u:
+                return FetchResponse(302, u, {"location": "https://www.tiktok.com/login?redirect_url=x"}, b"")
+            if "vm.tiktok.com/GONE410" in u:
+                raise HTTPStatusError(410, u, {}, b"gone")
+            if "/@i/video/7400000000000000901" in u:
+                return FetchResponse(302, u, {"location": "https://www.tiktok.com/?_r=1"}, b"")
+            if "/@i/video/7400000000000000902" in u:
+                return FetchResponse(302, u, {"location": "https://www.tiktok.com/login"}, b"")
+            if "/@i/video/7400000000000000903" in u:
+                raise HTTPStatusError(410, u, {}, b"gone")
+            if "/@i/video/7400000000000000904" in u:
+                return FetchResponse(200, u, {}, big_waf_body)
+            if "/@i/video/7400000000000000905" in u:
+                return FetchResponse(200, u, {}, valid_html_with_waf_word)
+            if "good_tier" in u or "oversized_tier" in u:
+                return FetchResponse(302, u, {"location": "https://v19-web-newkey.tiktokcdn.com/ok.mp4"}, b"")
+            if "/api/tiktok/finalize" in u:
+                return FetchResponse(200, u, {}, json.dumps({"schema_version": "1.0", "code": "OK", "data": {"platform": "tiktok"}}).encode("utf-8"))
+            raise AssertionError(f"Unexpected URL: {u}")
+
+        tt_edge_client = api_client.DokiToolClient(
+            api_base="https://snap.dokitool.com", token=token, client_parse_mode="auto",
+            fetcher=_FakeCoopFetcher(_tt_edge_handler), sleep_fn=lambda _: None,
+        )
+        # >=16 KiB WAF on shortlink & hydration -> 403 CLIENT_EGRESS_BLOCKED
+        for waf_url in ("https://vm.tiktok.com/BIGWAF/", "https://www.tiktok.com/@i/video/7400000000000000904"):
+            with self.assertRaises(api_client.DokiToolAPIError) as c_waf:
+                tt_edge_client.parse(waf_url)
+            self.assertEqual(c_waf.exception.code, "CLIENT_EGRESS_BLOCKED")
+            self.assertEqual(c_waf.exception.egress_scope, "client_egress")
+        # Homepage redirects (deleted post / expired shortlink) & HTTP 410 -> 404 CONTENT_UNAVAILABLE (not blocked!)
+        for gone_url in (
+            "https://vm.tiktok.com/EXPIREDHOME/",
+            "https://vm.tiktok.com/GONE410/",
+            "https://www.tiktok.com/@i/video/7400000000000000901",
+            "https://www.tiktok.com/@i/video/7400000000000000903",
+        ):
+            with self.assertRaises(api_client.DokiToolAPIError) as c_gone:
+                tt_edge_client.parse(gone_url)
+            self.assertEqual(c_gone.exception.code, "CONTENT_UNAVAILABLE")
+            self.assertEqual(c_gone.exception.status, 404)
+            self.assertFalse(c_gone.exception.retryable)
+            self.assertIsNone(c_gone.exception.egress_scope)
+        # Login challenge redirects -> 403 CLIENT_EGRESS_BLOCKED
+        for login_url in ("https://vm.tiktok.com/LOGINCHAL/", "https://www.tiktok.com/@i/video/7400000000000000902"):
+            with self.assertRaises(api_client.DokiToolAPIError) as c_login:
+                tt_edge_client.parse(login_url)
+            self.assertEqual(c_login.exception.code, "CLIENT_EGRESS_BLOCKED")
+            self.assertEqual(c_login.exception.egress_scope, "client_egress")
+        # Extract-before-WAF: valid hydration page mentioning byted_acrawler still succeeds!
+        self.assertEqual(tt_edge_client.parse("https://www.tiktok.com/@i/video/7400000000000000905")["code"], "OK")
+
+        # 4) P1-205-7 & P2-205-5: YouTube sanitize_youtube_formats strict validation + audio-preserving truncation
+        sanitized_yt = client_parse.sanitize_youtube_formats([
+            {"itag": 18, "url": "", "mimeType": "video/mp4"},  # empty url -> drop
+            {"itag": 18, "url": "https://a", "signatureCipher": "url=https://a&s=x", "mimeType": "video/mp4"},  # both -> drop
+            {"itag": 18, "url": "https://a", "mimeType": ""},  # empty mimeType -> drop
+            {"itag": 137, "url": "https://rr1---sn-a.googlevideo.com/videoplayback?itag=137", "mimeType": 'video/mp4; codecs="avc1"'},
+            {"itag": 140, "url": "https://rr1---sn-a.googlevideo.com/videoplayback?itag=140", "mimeType": 'audio/mp4; codecs="mp4a"', "bitrate": 128000},
+        ])
+        self.assertEqual([e["itag"] for e in sanitized_yt], [137, 140])
+
+        # >256 entries: adaptive audio tracks at tail must NOT be dropped!
+        many_video = [
+            {"itag": 1000 + i, "mimeType": "video/mp4", "url": f"https://rr1---sn-a.googlevideo.com/videoplayback?itag={1000+i}"}
+            for i in range(260)
+        ]
+        many_audio = [
+            {"itag": 200 + i, "mimeType": "audio/mp4", "bitrate": 64000 + i * 16000, "url": f"https://rr1---sn-a.googlevideo.com/videoplayback?itag={200+i}"}
+            for i in range(6)
+        ]
+        capped_fmts, capped_ad = client_parse._cap_youtube_format_entries(
+            [{"itag": 18, "mimeType": "video/mp4", "url": "https://rr1---sn-a.googlevideo.com/videoplayback?itag=18"}],
+            many_video + many_audio,
+        )
+        self.assertLessEqual(len(capped_fmts) + len(capped_ad), client_parse.YOUTUBE_MAX_FORMAT_ENTRIES)
+        kept_audio_in_cap = [e for e in capped_ad if e["mimeType"].startswith("audio/")]
+        self.assertEqual(len(kept_audio_in_cap), 6)
+
+        # >500 KiB adaptive payload trims video while preserving adaptive audio!
+        huge_pad = "x" * 5000
+        big_ad_body: dict[str, object] = {
+            "video_id": "I9JvDaciaFk",
+            "player_id": "a1b2c3d4",
+            "formats": [],
+            "adaptiveFormats": (
+                [{"itag": 1000 + i, "mimeType": "video/mp4", "url": f"https://rr1---sn-a.googlevideo.com/videoplayback?itag={1000+i}&p={huge_pad}"} for i in range(120)]
+                + [{"itag": 140, "mimeType": "audio/mp4", "bitrate": 128000, "url": "https://rr1---sn-a.googlevideo.com/videoplayback?itag=140"}]
+            ),
+        }
+        self.assertTrue(client_parse._trim_youtube_finalize_to_budget(big_ad_body))
+        self.assertLessEqual(client_parse._json_byte_len(big_ad_body), client_parse.YOUTUBE_MAX_FINALIZE_BYTES)
+        self.assertTrue(any(e["itag"] == 140 for e in big_ad_body["adaptiveFormats"]))
+
+        # >500 KiB progressive formats trims formats while preserving adaptive video+audio!
+        big_fmt_body: dict[str, object] = {
+            "video_id": "I9JvDaciaFk",
+            "player_id": "a1b2c3d4",
+            "formats": [{"itag": 18 + i, "mimeType": "video/mp4", "url": f"https://rr1---sn-a.googlevideo.com/videoplayback?itag={18+i}&p={huge_pad}"} for i in range(120)],
+            "adaptiveFormats": [
+                {"itag": 137, "mimeType": "video/mp4", "url": "https://rr1---sn-a.googlevideo.com/videoplayback?itag=137"},
+                {"itag": 140, "mimeType": "audio/mp4", "url": "https://rr1---sn-a.googlevideo.com/videoplayback?itag=140"},
+            ],
+        }
+        self.assertTrue(client_parse._trim_youtube_finalize_to_budget(big_fmt_body))
+        self.assertLessEqual(client_parse._json_byte_len(big_fmt_body), client_parse.YOUTUBE_MAX_FINALIZE_BYTES)
+        self.assertEqual([e["itag"] for e in big_fmt_body["adaptiveFormats"]], [137, 140])
+
+        # Pathological single >500 KiB entry returns False (prevents blind 413 POST)
+        impossible_body: dict[str, object] = {
+            "video_id": "I9JvDaciaFk",
+            "player_id": "a1b2c3d4",
+            "formats": [{"itag": 18, "mimeType": "video/mp4", "url": "https://rr1---sn-a.googlevideo.com/videoplayback?p=" + ("z" * 550000)}],
+            "adaptiveFormats": [],
+        }
+        self.assertFalse(client_parse._trim_youtube_finalize_to_budget(impossible_body))
+
+        # 5) P2-205-4, P2-205-7, P2-205-8: error taxonomy, refresh source_url preference, downloader egress_scope, media_bundle --client-parse
+        self.assertEqual(
+            api_client.classify_error_category(code="CLIENT_EGRESS_BLOCKED", status=429),
+            "upstream_blocked",
+        )
+        self.assertEqual(
+            api_client.classify_error_category(code="RATE_LIMITED", status=429),
+            "rate_limited",
+        )
+
+        # DokiToolClient.refresh prefers canonical data["source_url"] over shortlink fallback_url
+        refresh_seen: list[str] = []
+        def _refresh_handler(rec: dict) -> FetchResponse:
+            u = rec["url"]
+            refresh_seen.append(u)
+            if f"/@i/video/{tt_item_id}" in u:
+                return FetchResponse(200, u, {}, tt_html)
+            if "good_tier" in u or "oversized_tier" in u:
+                return FetchResponse(302, u, {"location": "https://v19-web-newkey.tiktokcdn.com/ref.mp4"}, b"")
+            if "/api/tiktok/finalize" in u:
+                return FetchResponse(200, u, {}, json.dumps({"schema_version": "1.0", "code": "OK", "data": {"platform": "tiktok"}}).encode("utf-8"))
+            raise AssertionError(f"Shortlink must not be re-requested when source_url is canonical: {u}")
+
+        ref_client = api_client.DokiToolClient(
+            api_base="https://snap.dokitool.com", token=token, client_parse_mode="auto",
+            fetcher=_FakeCoopFetcher(_refresh_handler), sleep_fn=lambda _: None,
+        )
+        ref_client.refresh(
+            {"platform": "tiktok", "source_url": f"https://www.tiktok.com/@i/video/{tt_item_id}"},
+            fallback_url="https://vm.tiktok.com/EXPIRED_SHORT/",
+        )
+        self.assertFalse(any("vm.tiktok.com" in u for u in refresh_seen))
+
+        # downloader._structured_item_error preserves egress_scope="client_egress"
+        egress_err = api_client.DokiToolAPIError(
+            429, "CLIENT_EGRESS_BLOCKED", "blocked", retryable=True, egress_scope="client_egress"
+        )
+        formatted = downloader._structured_item_error(egress_err)
+        self.assertEqual(formatted["egress_scope"], "client_egress")
+        self.assertEqual(formatted["category"], "upstream_blocked")
+
+        # media_bundle standalone CLI exposes --client-parse
+        mb_ns = media_bundle._build_parser().parse_args(
+            ["https://youtu.be/I9JvDaciaFk", "--output-dir", "/tmp/out", "--client-parse", "off"]
+        )
+        self.assertEqual(mb_ns.client_parse, "off")
 
 
 if __name__ == "__main__":

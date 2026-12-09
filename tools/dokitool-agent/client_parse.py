@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import math
 import os
 import re
 import threading
@@ -81,6 +82,8 @@ TIKTOK_MAX_HYDRATION_HOPS = 2
 TIKTOK_MAX_VIDEO_TIERS = 4
 TIKTOK_PLAY302_WORKERS = 3
 TIKTOK_WAF_INSPECT_CHARS = 16 * 1024
+TIKTOK_MAX_DIMENSION = 16384
+TIKTOK_MAX_BITRATE = 500_000_000
 
 _TIKTOK_HYDRATION_MARKER = '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"'
 _TIKTOK_HYDRATION_CLOSE = "</script>"
@@ -602,6 +605,11 @@ def _sanitize_audio_track(raw_track: Any) -> dict[str, Any] | None:
     return out or None
 
 
+def _is_youtube_audio_format(entry: Mapping[str, Any]) -> bool:
+    mt = entry.get("mimeType")
+    return isinstance(mt, str) and mt.strip().lower().startswith("audio/")
+
+
 def sanitize_youtube_formats(raw_list: Any) -> list[dict[str, Any]]:
     """Whitelist-project YouTube formats/adaptiveFormats and prefer original/default audio."""
     if not isinstance(raw_list, list):
@@ -610,28 +618,55 @@ def sanitize_youtube_formats(raw_list: Any) -> list[dict[str, Any]]:
     for item in raw_list:
         if not isinstance(item, dict):
             continue
-        clean: dict[str, Any] = {}
-        for key in _YOUTUBE_ALLOWED_FORMAT_KEYS:
-            val = item.get(key)
-            if val is not None:
-                clean[key] = val
+        itag = item.get("itag")
+        if type(itag) is not int or itag <= 0:
+            continue
+        raw_mime = item.get("mimeType")
+        mime_str = raw_mime.strip() if isinstance(raw_mime, str) else ""
+        if not mime_str:
+            continue
+        raw_url = item.get("url")
+        raw_cipher = item.get("signatureCipher")
+        url_str = raw_url.strip() if isinstance(raw_url, str) else ""
+        cipher_str = raw_cipher.strip() if isinstance(raw_cipher, str) else ""
+        # Match backend finalize.go: strictly XOR (exactly one non-empty url or signatureCipher).
+        if bool(url_str) == bool(cipher_str):
+            continue
+
+        clean: dict[str, Any] = {
+            "itag": itag,
+            "mimeType": mime_str,
+        }
+        if url_str:
+            clean["url"] = url_str
+        else:
+            clean["signatureCipher"] = cipher_str
+
+        for int_key in ("width", "height", "bitrate", "audioChannels"):
+            val = item.get(int_key)
+            if type(val) is int:
+                clean[int_key] = val
+        fps_val = item.get("fps")
+        if not isinstance(fps_val, bool) and isinstance(fps_val, (int, float)) and math.isfinite(fps_val):
+            clean["fps"] = fps_val
+        for digit_key in ("contentLength", "audioSampleRate"):
+            val = item.get(digit_key)
+            if type(val) is int and val >= 0:
+                clean[digit_key] = str(val)
+            elif isinstance(val, str):
+                stripped = val.strip()
+                if stripped and stripped.isascii() and stripped.isdigit():
+                    clean[digit_key] = stripped
+        aq_val = item.get("audioQuality")
+        if isinstance(aq_val, str) and aq_val.strip():
+            clean["audioQuality"] = aq_val.strip()
         at = _sanitize_audio_track(item.get("audioTrack"))
         if at is not None:
             clean["audioTrack"] = at
-        itag = clean.get("itag")
-        if (
-            type(itag) is int
-            and itag > 0
-            and (isinstance(clean.get("url"), str) or isinstance(clean.get("signatureCipher"), str))
-        ):
-            out.append(clean)
+        out.append(clean)
 
-    def _is_audio_only(e: dict[str, Any]) -> bool:
-        mt = e.get("mimeType")
-        return isinstance(mt, str) and mt.strip().lower().startswith("audio/")
-
-    non_audio = [e for e in out if not _is_audio_only(e)]
-    audio = [e for e in out if _is_audio_only(e)]
+    non_audio = [e for e in out if not _is_youtube_audio_format(e)]
+    audio = [e for e in out if _is_youtube_audio_format(e)]
 
     classified: list[dict[str, Any]] = []
     has_any_hint = False
@@ -670,6 +705,123 @@ def sanitize_youtube_formats(raw_list: Any) -> list[dict[str, Any]]:
         return non_audio + kept_audio
 
     return out
+
+
+def _json_byte_len(obj: Any) -> int:
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _cap_youtube_format_entries(
+    formats: list[dict[str, Any]],
+    adaptive: list[dict[str, Any]],
+    *,
+    max_entries: int = YOUTUBE_MAX_FORMAT_ENTRIES,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Cap total formats + adaptiveFormats <= max_entries while protecting adaptive audio tracks."""
+    if len(formats) + len(adaptive) <= max_entries:
+        return formats, adaptive
+    ad_video = [e for e in adaptive if not _is_youtube_audio_format(e)]
+    ad_audio = [e for e in adaptive if _is_youtube_audio_format(e)]
+
+    audio_reserve = min(len(ad_audio), max(8, max_entries // 16))
+    video_min_reserve = min(len(ad_video), max(16, max_entries // 8))
+    formats_cap = min(len(formats), max(1, max_entries - audio_reserve - video_min_reserve)) if formats else 0
+    kept_formats = formats[:formats_cap]
+    remaining = max_entries - len(kept_formats)
+
+    if len(ad_video) + len(ad_audio) <= remaining:
+        kept_ad_video = ad_video
+        kept_ad_audio = ad_audio
+    else:
+        kept_audio_count = min(len(ad_audio), max(audio_reserve, remaining - len(ad_video)))
+        kept_audio_count = min(kept_audio_count, remaining)
+        kept_video_count = max(0, remaining - kept_audio_count)
+        if kept_audio_count < len(ad_audio):
+            sorted_audio = sorted(
+                ad_audio,
+                key=lambda e: -(e.get("bitrate") if type(e.get("bitrate")) is int else 0),
+            )
+            kept_ad_audio = sorted_audio[:kept_audio_count]
+        else:
+            kept_ad_audio = ad_audio
+        kept_ad_video = ad_video[:kept_video_count]
+
+    return kept_formats, kept_ad_video + kept_ad_audio
+
+
+def _trim_youtube_finalize_to_budget(
+    finalize_body: dict[str, Any],
+    *,
+    max_bytes: int = YOUTUBE_MAX_FINALIZE_BYTES,
+) -> bool:
+    """Trim finalize_body in-place below max_bytes while preserving adaptive audio/video pairing."""
+    encoded_size = _json_byte_len(finalize_body)
+    if encoded_size <= max_bytes:
+        return bool(finalize_body.get("formats") or finalize_body.get("adaptiveFormats"))
+
+    if "captions" in finalize_body:
+        del finalize_body["captions"]
+        encoded_size = _json_byte_len(finalize_body)
+        if encoded_size <= max_bytes:
+            return bool(finalize_body.get("formats") or finalize_body.get("adaptiveFormats"))
+
+    formats = list(finalize_body.get("formats") or [])
+    adaptive = list(finalize_body.get("adaptiveFormats") or [])
+    ad_video = [e for e in adaptive if not _is_youtube_audio_format(e)]
+    ad_audio = [e for e in adaptive if _is_youtube_audio_format(e)]
+    if len(ad_audio) > 1:
+        ad_audio.sort(key=lambda e: -(e.get("bitrate") if type(e.get("bitrate")) is int else 0))
+
+    fmt_sizes = [_json_byte_len(e) + 1 for e in formats]
+    vid_sizes = [_json_byte_len(e) + 1 for e in ad_video]
+    aud_sizes = [_json_byte_len(e) + 1 for e in ad_audio]
+    est_size = encoded_size
+
+    def _pop_from(items: list[dict[str, Any]], sizes: list[int]) -> None:
+        nonlocal est_size
+        items.pop()
+        est_size -= sizes.pop()
+
+    while est_size > max_bytes:
+        if len(ad_audio) > 4 and len(ad_audio) >= len(ad_video):
+            _pop_from(ad_audio, aud_sizes)
+        elif len(ad_video) > 1:
+            _pop_from(ad_video, vid_sizes)
+        elif len(formats) > 1:
+            _pop_from(formats, fmt_sizes)
+        elif len(ad_audio) > 1:
+            _pop_from(ad_audio, aud_sizes)
+        elif len(formats) == 1 and (len(ad_video) + len(ad_audio) >= 1):
+            _pop_from(formats, fmt_sizes)
+        else:
+            break
+
+    finalize_body["formats"] = formats
+    finalize_body["adaptiveFormats"] = ad_video + ad_audio
+
+    encoded_size = _json_byte_len(finalize_body)
+    while encoded_size > max_bytes:
+        if len(ad_audio) > 4 and len(ad_audio) >= len(ad_video):
+            ad_audio.pop()
+        elif len(ad_video) > 1:
+            ad_video.pop()
+        elif len(formats) > 1:
+            formats.pop()
+        elif len(ad_audio) > 1:
+            ad_audio.pop()
+        elif len(formats) == 1 and (len(ad_video) + len(ad_audio) >= 1):
+            formats.pop()
+        elif "thumbnail" in finalize_body:
+            del finalize_body["thumbnail"]
+        elif "author" in finalize_body:
+            del finalize_body["author"]
+        else:
+            break
+        finalize_body["formats"] = formats
+        finalize_body["adaptiveFormats"] = ad_video + ad_audio
+        encoded_size = _json_byte_len(finalize_body)
+
+    return encoded_size <= max_bytes and bool(formats or ad_video or ad_audio)
 
 
 def sanitize_youtube_video_details(raw_details: Any) -> dict[str, Any]:
@@ -792,6 +944,8 @@ def _fetch_youtube_visitor_data(client: Any, state: CooperativeParseState) -> st
         if token:
             state.set_youtube_visitor_data(token)
         return token
+    except SizeLimitExceededError:
+        return ""
     except SecurityError:
         raise
     except Exception:
@@ -818,6 +972,8 @@ def _fetch_youtube_oembed(client: Any, video_id: str) -> dict[str, Any] | None:
         )
         parsed = json.loads(resp.body.decode("utf-8", errors="replace"))
         return parsed if isinstance(parsed, dict) else None
+    except SizeLimitExceededError:
+        return None
     except SecurityError:
         raise
     except Exception:
@@ -907,6 +1063,15 @@ def parse_youtube_cooperative(
                 timeout=min(float(client.timeout), 20.0),
                 hop_validator=validate_youtube_parse_hop,
             )
+        except SizeLimitExceededError as exc:
+            raise DokiToolAPIError(
+                502,
+                "UPSTREAM_INVALID_RESPONSE",
+                "YouTube player response exceeded the 4 MiB safety limit.",
+                retryable=False,
+                egress_scope="client_egress",
+                extra_secrets=secrets_tuple,
+            ) from exc
         except SecurityError:
             raise
         except HTTPStatusError as exc:
@@ -1020,10 +1185,7 @@ def parse_youtube_cooperative(
                 retryable=False,
                 extra_secrets=secrets_tuple,
             )
-        if len(formats) + len(adaptive) > YOUTUBE_MAX_FORMAT_ENTRIES:
-            formats = formats[:YOUTUBE_MAX_FORMAT_ENTRIES]
-            remaining = max(0, YOUTUBE_MAX_FORMAT_ENTRIES - len(formats))
-            adaptive = adaptive[:remaining]
+        formats, adaptive = _cap_youtube_format_entries(formats, adaptive, max_entries=YOUTUBE_MAX_FORMAT_ENTRIES)
 
         vd = sanitize_youtube_video_details(player_json.get("videoDetails"))
         if not vd.get("title"):
@@ -1058,14 +1220,16 @@ def parse_youtube_cooperative(
             if projected_caps is not None:
                 finalize_body["captions"] = projected_caps
 
-        # Keep body strictly below the backend 512 KiB finalize cap.
-        encoded_size = len(json.dumps(finalize_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        if encoded_size > YOUTUBE_MAX_FINALIZE_BYTES and "captions" in finalize_body:
-            del finalize_body["captions"]
-            encoded_size = len(json.dumps(finalize_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        while encoded_size > YOUTUBE_MAX_FINALIZE_BYTES and len(finalize_body["adaptiveFormats"]) > 1:
-            finalize_body["adaptiveFormats"] = finalize_body["adaptiveFormats"][:-1]
-            encoded_size = len(json.dumps(finalize_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        # Keep body strictly below the backend 512 KiB finalize cap without dropping all adaptive audio.
+        if not _trim_youtube_finalize_to_budget(finalize_body, max_bytes=YOUTUBE_MAX_FINALIZE_BYTES):
+            raise DokiToolAPIError(
+                502,
+                "UPSTREAM_INVALID_RESPONSE",
+                "Projected YouTube finalize payload exceeded the 512 KiB safety budget.",
+                retryable=False,
+                egress_scope="client_egress",
+                extra_secrets=secrets_tuple,
+            )
 
         finalize_qs = f"schema_version={SCHEMA_VERSION}" + ("&debug=1" if debug else "")
         try:
@@ -1091,16 +1255,39 @@ def _parse_flex_int(raw: Any) -> int:
     if isinstance(raw, int):
         return raw
     if isinstance(raw, float):
+        if not math.isfinite(raw):
+            return 0
         return int(raw)
     if isinstance(raw, str):
         text = raw.strip()
         if not text:
             return 0
         try:
-            return int(float(text))
+            f = float(text)
         except ValueError:
             return 0
+        if not math.isfinite(f):
+            return 0
+        try:
+            return int(f)
+        except (ValueError, OverflowError):
+            return 0
     return 0
+
+
+def _clamp_tiktok_int(v: int, max_val: int) -> int:
+    if v < 0 or v > max_val:
+        return 0
+    return v
+
+
+def _sanitize_tiktok_codec_text(raw: Any, max_chars: int = 64) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = _YT_CTRL_RE.sub(lambda m: " " if m.group(0) in ("\n", "\r", "\t") else "", raw).strip()
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].strip()
+    return cleaned
 
 
 def _is_unsupported_tiktok_codec(raw: Any) -> bool:
@@ -1119,60 +1306,77 @@ def _normalize_tiktok_codec(raw: Any) -> str:
     return ""
 
 
-def _find_play_redirect_url(url_list: Any) -> str:
+def _find_play_or_media_url(url_list: Any) -> str:
+    """Mirror Go play302.go findPlayRedirectURL: prefer /aweme/v1/play/, fallback to AllowedMediaURL."""
     if not isinstance(url_list, list):
         return ""
     for raw in url_list:
         if isinstance(raw, str) and is_tiktok_play_redirect_source_url(raw):
             return raw.strip()
+    for raw in url_list:
+        if isinstance(raw, str) and is_tiktok_media_host(raw):
+            return raw.strip()
     return ""
 
 
 def select_tiktok_video_play_urls(raw_video: Any) -> list[str]:
-    """Select up to 4 representative /aweme/v1/play/ URLs mirroring backend play302.go."""
+    """Select representative /aweme/v1/play/ URLs mirroring backend finalize.go + play302.go.
+
+    Mirrors Go's sanitizeFinalizeItemStruct numeric clamps + AllowedMediaURL top-4 competition
+    before filtering to /aweme/v1/play/ entries so every submitted resolved_tier.play_url is
+    guaranteed to belong to Go's candidateSet.
+    """
     if not isinstance(raw_video, dict):
         return []
     bitrate_info = raw_video.get("bitrateInfo")
     if not isinstance(bitrate_info, list):
         bitrate_info = []
-    base_w = _parse_flex_int(raw_video.get("width"))
-    base_h = _parse_flex_int(raw_video.get("height"))
+    base_w = _clamp_tiktok_int(_parse_flex_int(raw_video.get("width")), TIKTOK_MAX_DIMENSION)
+    base_h = _clamp_tiktok_int(_parse_flex_int(raw_video.get("height")), TIKTOK_MAX_DIMENSION)
 
     all_cands: list[dict[str, Any]] = []
     seen_play: set[str] = set()
     for info in bitrate_info:
         if not isinstance(info, dict):
             continue
-        if _is_unsupported_tiktok_codec(info.get("CodecType")):
+        codec_raw = _sanitize_tiktok_codec_text(info.get("CodecType"), 64)
+        if _is_unsupported_tiktok_codec(codec_raw):
             continue
         play_addr = info.get("PlayAddr")
         if not isinstance(play_addr, dict):
             continue
-        play_url = _find_play_redirect_url(play_addr.get("UrlList"))
+        play_url = _find_play_or_media_url(play_addr.get("UrlList"))
         if not play_url or play_url in seen_play:
             continue
         seen_play.add(play_url)
-        w = _parse_flex_int(play_addr.get("Width")) or base_w
-        h = _parse_flex_int(play_addr.get("Height")) or base_h
+        w = _clamp_tiktok_int(_parse_flex_int(play_addr.get("Width")), TIKTOK_MAX_DIMENSION)
+        if w <= 0:
+            w = base_w
+        h = _clamp_tiktok_int(_parse_flex_int(play_addr.get("Height")), TIKTOK_MAX_DIMENSION)
+        if h <= 0:
+            h = base_h
+        bitrate = _clamp_tiktok_int(_parse_flex_int(info.get("Bitrate")), TIKTOK_MAX_BITRATE)
         all_cands.append({
             "play_url": play_url,
             "width": w,
             "height": h,
             "area": (w * h) if (w > 0 and h > 0) else 0,
-            "bitrate": _parse_flex_int(info.get("Bitrate")),
-            "codec": _normalize_tiktok_codec(info.get("CodecType")),
+            "bitrate": bitrate,
+            "codec": _normalize_tiktok_codec(codec_raw),
         })
 
     if not all_cands:
         top_play = raw_video.get("playAddr")
-        if isinstance(top_play, str) and is_tiktok_play_redirect_source_url(top_play):
+        if isinstance(top_play, str) and (
+            is_tiktok_play_redirect_source_url(top_play) or is_tiktok_media_host(top_play)
+        ):
             all_cands.append({
                 "play_url": top_play.strip(),
                 "width": base_w,
                 "height": base_h,
                 "area": (base_w * base_h) if (base_w > 0 and base_h > 0) else 0,
-                "bitrate": _parse_flex_int(raw_video.get("bitrate")),
-                "codec": _normalize_tiktok_codec(raw_video.get("codecType")),
+                "bitrate": _clamp_tiktok_int(_parse_flex_int(raw_video.get("bitrate")), TIKTOK_MAX_BITRATE),
+                "codec": _normalize_tiktok_codec(_sanitize_tiktok_codec_text(raw_video.get("codecType"), 64)),
             })
 
     if not all_cands:
@@ -1181,60 +1385,67 @@ def select_tiktok_video_play_urls(raw_video: Any) -> list[str]:
     # Python's list.sort is Timsort (stable), matching Go's slices.SortStableFunc.
     all_cands.sort(key=lambda c: (-c["area"], -c["bitrate"], 0 if c["codec"] == "h264" else 1))
     if len(all_cands) <= TIKTOK_MAX_VIDEO_TIERS:
-        return [c["play_url"] for c in all_cands]
+        selected = all_cands
+    else:
+        picked_idx: list[int] = []
+        used: set[int] = set()
 
-    picked_idx: list[int] = []
-    used: set[int] = set()
+        def _add_idx(idx: int) -> None:
+            if 0 <= idx < len(all_cands) and idx not in used and len(picked_idx) < TIKTOK_MAX_VIDEO_TIERS:
+                used.add(idx)
+                picked_idx.append(idx)
 
-    def _add_idx(idx: int) -> None:
-        if 0 <= idx < len(all_cands) and idx not in used and len(picked_idx) < TIKTOK_MAX_VIDEO_TIERS:
-            used.add(idx)
-            picked_idx.append(idx)
+        # 1. Highest resolution tier
+        _add_idx(0)
+        # 2. Second highest distinct resolution tier (fallback to index 1)
+        top_area = all_cands[0]["area"]
+        second_idx = next((i for i in range(1, len(all_cands)) if all_cands[i]["area"] != top_area), -1)
+        _add_idx(second_idx if second_idx >= 0 else 1)
+        # 3. Highest resolution H.264 tier
+        for i, c in enumerate(all_cands):
+            if i not in used and c["codec"] == "h264":
+                _add_idx(i)
+                break
+        # 4. Lowest bitrate / smallest resolution tier
+        lowest_idx = -1
+        for i in range(len(all_cands) - 1, -1, -1):
+            if i in used:
+                continue
+            if lowest_idx < 0:
+                lowest_idx = i
+                continue
+            cur = all_cands[i]
+            best = all_cands[lowest_idx]
+            if (cur["bitrate"] > 0 and (best["bitrate"] <= 0 or cur["bitrate"] < best["bitrate"])) or (
+                cur["bitrate"] == best["bitrate"] and cur["area"] < best["area"]
+            ):
+                lowest_idx = i
+        _add_idx(lowest_idx)
 
-    # 1. Highest resolution tier
-    _add_idx(0)
-    # 2. Second highest distinct resolution tier (fallback to index 1)
-    top_area = all_cands[0]["area"]
-    second_idx = next((i for i in range(1, len(all_cands)) if all_cands[i]["area"] != top_area), -1)
-    _add_idx(second_idx if second_idx >= 0 else 1)
-    # 3. Highest resolution H.264 tier
-    for i, c in enumerate(all_cands):
-        if i not in used and c["codec"] == "h264":
+        for i in range(len(all_cands)):
+            if len(picked_idx) >= TIKTOK_MAX_VIDEO_TIERS:
+                break
             _add_idx(i)
-            break
-    # 4. Lowest bitrate / smallest resolution tier
-    lowest_idx = -1
-    for i in range(len(all_cands) - 1, -1, -1):
-        if i in used:
-            continue
-        if lowest_idx < 0:
-            lowest_idx = i
-            continue
-        cur = all_cands[i]
-        best = all_cands[lowest_idx]
-        if (cur["bitrate"] > 0 and (best["bitrate"] <= 0 or cur["bitrate"] < best["bitrate"])) or (
-            cur["bitrate"] == best["bitrate"] and cur["area"] < best["area"]
-        ):
-            lowest_idx = i
-    _add_idx(lowest_idx)
 
-    for i in range(len(all_cands)):
-        if len(picked_idx) >= TIKTOK_MAX_VIDEO_TIERS:
-            break
-        _add_idx(i)
+        picked_idx.sort()
+        selected = [all_cands[i] for i in picked_idx]
 
-    picked_idx.sort()
-    return [all_cands[i]["play_url"] for i in picked_idx]
+    return [c["play_url"] for c in selected if is_tiktok_play_redirect_source_url(c["play_url"])]
 
 
 def is_slardar_waf_page(status: int, body_text: str) -> bool:
-    """Detect TikTok Slardar WAF / JS challenge responses."""
+    """Detect TikTok Slardar WAF / JS challenge responses (inspecting leading 16 KiB)."""
     if status in (403, 429):
         return True
-    if not body_text or len(body_text) >= TIKTOK_WAF_INSPECT_CHARS:
+    if not body_text:
         return False
-    lower = body_text.lower()
+    lower = body_text[:TIKTOK_WAF_INSPECT_CHARS].lower()
     return any(marker in lower for marker in _TIKTOK_WAF_MARKERS)
+
+
+def _is_tiktok_challenge_redirect(url_str: str) -> bool:
+    loc_lower = (url_str or "").strip().lower()
+    return any(tok in loc_lower for tok in ("/login", "verify", "captcha", "challenge", "not-available"))
 
 
 def extract_tiktok_video_detail_from_html(html_text: str) -> tuple[bool, dict[str, Any] | None]:
@@ -1332,6 +1543,15 @@ def _resolve_tiktok_shortlink(client: Any, short_url: str) -> tuple[TikTokTarget
                 hop_validator=validate_tiktok_parse_hop,
                 return_redirect=True,
             )
+        except SizeLimitExceededError as exc:
+            raise DokiToolAPIError(
+                502,
+                "UPSTREAM_INVALID_RESPONSE",
+                "TikTok shortlink response exceeded the 4 MiB safety limit.",
+                retryable=False,
+                egress_scope="client_egress",
+                extra_secrets=secrets_tuple,
+            ) from exc
         except SecurityError:
             raise
         except HTTPStatusError as exc:
@@ -1344,7 +1564,7 @@ def _resolve_tiktok_shortlink(client: Any, short_url: str) -> tuple[TikTokTarget
                     egress_scope="client_egress",
                     extra_secrets=secrets_tuple,
                 ) from exc
-            if exc.status == 404:
+            if exc.status in (404, 410):
                 raise DokiToolAPIError(
                     404,
                     "CONTENT_UNAVAILABLE",
@@ -1379,10 +1599,38 @@ def _resolve_tiktok_shortlink(client: Any, short_url: str) -> tuple[TikTokTarget
             extracted = extract_tiktok_target(next_url)
             if extracted is not None and extracted.kind == "item":
                 return extracted, None
-            current = next_url
-            continue
+            if extracted is not None and extracted.kind == "shortlink":
+                current = next_url
+                continue
+            if _is_tiktok_challenge_redirect(next_url):
+                raise DokiToolAPIError(
+                    403,
+                    "CLIENT_EGRESS_BLOCKED",
+                    "TikTok shortlink redirected to a login or verification challenge on this agent's outbound IP "
+                    "(client-egress risk control, not a DokiTool server outage).",
+                    retryable=True,
+                    egress_scope="client_egress",
+                    extra_secrets=secrets_tuple,
+                )
+            break
 
         body_text = resp.body.decode("utf-8", errors="replace")
+        extracted = extract_tiktok_target(resp.url)
+        if extracted is not None and extracted.kind == "item":
+            found_pre, detail_pre = extract_tiktok_video_detail_from_html(body_text)
+            if found_pre and detail_pre is not None:
+                return extracted, body_text
+            if is_slardar_waf_page(resp.status, body_text):
+                raise DokiToolAPIError(
+                    403,
+                    "CLIENT_EGRESS_BLOCKED",
+                    "TikTok returned a Slardar WAF challenge on this agent's outbound IP "
+                    "(client-egress risk control, not a DokiTool server outage).",
+                    retryable=True,
+                    egress_scope="client_egress",
+                    extra_secrets=secrets_tuple,
+                )
+            return extracted, body_text
         if is_slardar_waf_page(resp.status, body_text):
             raise DokiToolAPIError(
                 403,
@@ -1393,9 +1641,6 @@ def _resolve_tiktok_shortlink(client: Any, short_url: str) -> tuple[TikTokTarget
                 egress_scope="client_egress",
                 extra_secrets=secrets_tuple,
             )
-        extracted = extract_tiktok_target(resp.url)
-        if extracted is not None and extracted.kind == "item":
-            return extracted, body_text
         break
 
     raise DokiToolAPIError(
@@ -1407,7 +1652,7 @@ def _resolve_tiktok_shortlink(client: Any, short_url: str) -> tuple[TikTokTarget
     )
 
 
-def _fetch_tiktok_hydration_html(client: Any, canonical_url: str) -> str:
+def _fetch_tiktok_hydration_html(client: Any, canonical_url: str) -> tuple[int, str]:
     if __package__:
         from .api_client import DokiToolAPIError
     else:
@@ -1430,8 +1675,6 @@ def _fetch_tiktok_hydration_html(client: Any, canonical_url: str) -> str:
                 hop_validator=validate_tiktok_parse_hop,
                 return_redirect=True,
             )
-        except SecurityError:
-            raise
         except SizeLimitExceededError as exc:
             raise DokiToolAPIError(
                 502,
@@ -1441,6 +1684,8 @@ def _fetch_tiktok_hydration_html(client: Any, canonical_url: str) -> str:
                 egress_scope="client_egress",
                 extra_secrets=secrets_tuple,
             ) from exc
+        except SecurityError:
+            raise
         except HTTPStatusError as exc:
             if exc.status in (403, 429):
                 raise DokiToolAPIError(
@@ -1451,7 +1696,7 @@ def _fetch_tiktok_hydration_html(client: Any, canonical_url: str) -> str:
                     egress_scope="client_egress",
                     extra_secrets=secrets_tuple,
                 ) from exc
-            if exc.status == 404:
+            if exc.status in (404, 410):
                 raise DokiToolAPIError(
                     404,
                     "CONTENT_UNAVAILABLE",
@@ -1479,7 +1724,7 @@ def _fetch_tiktok_hydration_html(client: Any, canonical_url: str) -> str:
 
         if resp.status in (301, 302, 303, 307, 308):
             loc = resp.headers.get("location", "").strip()
-            if not loc or hop >= TIKTOK_MAX_HYDRATION_HOPS:
+            if not loc:
                 raise DokiToolAPIError(
                     502,
                     "UPSTREAM_INVALID_RESPONSE",
@@ -1490,21 +1735,39 @@ def _fetch_tiktok_hydration_html(client: Any, canonical_url: str) -> str:
                 )
             next_url = urllib.parse.urljoin(current, loc)
             validate_tiktok_parse_hop(next_url, hop + 1)
-            current = next_url
-            continue
-
-        body_text = resp.body.decode("utf-8", errors="replace")
-        if is_slardar_waf_page(resp.status, body_text):
+            extracted = extract_tiktok_target(next_url)
+            if extracted is not None and extracted.kind == "item":
+                if hop >= TIKTOK_MAX_HYDRATION_HOPS:
+                    raise DokiToolAPIError(
+                        502,
+                        "UPSTREAM_INVALID_RESPONSE",
+                        "TikTok hydration page exceeded maximum redirect hops.",
+                        retryable=True,
+                        egress_scope="client_egress",
+                        extra_secrets=secrets_tuple,
+                    )
+                current = next_url
+                continue
+            if _is_tiktok_challenge_redirect(next_url):
+                raise DokiToolAPIError(
+                    403,
+                    "CLIENT_EGRESS_BLOCKED",
+                    "TikTok redirected to a login or verification challenge on this agent's outbound IP "
+                    "(client-egress risk control, not a DokiTool server outage).",
+                    retryable=True,
+                    egress_scope="client_egress",
+                    extra_secrets=secrets_tuple,
+                )
             raise DokiToolAPIError(
-                403,
-                "CLIENT_EGRESS_BLOCKED",
-                "TikTok returned a Slardar WAF challenge on this agent's outbound IP "
-                "(client-egress risk control, not a DokiTool server outage).",
-                retryable=True,
-                egress_scope="client_egress",
+                404,
+                "CONTENT_UNAVAILABLE",
+                "This TikTok post was not found or has been removed.",
+                retryable=False,
                 extra_secrets=secrets_tuple,
             )
-        return body_text
+
+        body_text = resp.body.decode("utf-8", errors="replace")
+        return resp.status, body_text
 
     raise DokiToolAPIError(
         502,
@@ -1520,7 +1783,7 @@ def _resolve_single_tiktok_play302(client: Any, play_url: str) -> tuple[str | No
     """Resolve one /aweme/v1/play/ candidate to an allowlisted zero-cookie CDN direct URL.
 
     Returns (direct_url_or_none, failure_kind_or_none) where failure_kind is
-    'blocked', 'network', or 'invalid'. SecurityError propagates immediately.
+    'blocked', 'network', or 'invalid'. Non-size-limit SecurityError propagates immediately.
     """
     try:
         resp = client.fetcher.fetch_bytes(
@@ -1540,6 +1803,8 @@ def _resolve_single_tiktok_play302(client: Any, play_url: str) -> tuple[str | No
             hop_validator=validate_tiktok_play_hop,
             return_redirect=True,
         )
+    except SizeLimitExceededError:
+        return None, "invalid"
     except SecurityError:
         raise
     except HTTPStatusError as exc:
@@ -1580,18 +1845,37 @@ def parse_tiktok_cooperative(
     if resolved_target.kind == "shortlink":
         resolved_target, prefetched_html = _resolve_tiktok_shortlink(client, resolved_target.canonical_url)
 
-    html_text = prefetched_html
+    html_status = 200
+    html_text = prefetched_html or ""
     found, detail = extract_tiktok_video_detail_from_html(html_text) if html_text else (False, None)
     if not found or detail is None:
-        html_text = _fetch_tiktok_hydration_html(client, resolved_target.canonical_url)
+        html_status, html_text = _fetch_tiktok_hydration_html(client, resolved_target.canonical_url)
         found, detail = extract_tiktok_video_detail_from_html(html_text)
 
-    if not found or detail is None:
+    if not found:
+        if is_slardar_waf_page(html_status, html_text):
+            raise DokiToolAPIError(
+                403,
+                "CLIENT_EGRESS_BLOCKED",
+                "TikTok returned a Slardar WAF challenge on this agent's outbound IP "
+                "(client-egress risk control, not a DokiTool server outage).",
+                retryable=True,
+                egress_scope="client_egress",
+                extra_secrets=secrets_tuple,
+            )
         raise DokiToolAPIError(
             502,
-            "CLIENT_EGRESS_BLOCKED",
-            "TikTok page did not include __UNIVERSAL_DATA_FOR_REHYDRATION__ on this agent's outbound IP "
-            "(likely WAF or regional restriction, not a DokiTool server outage).",
+            "UPSTREAM_INVALID_RESPONSE",
+            "TikTok page did not include __UNIVERSAL_DATA_FOR_REHYDRATION__ on this agent's outbound IP.",
+            retryable=True,
+            egress_scope="client_egress",
+            extra_secrets=secrets_tuple,
+        )
+    if detail is None:
+        raise DokiToolAPIError(
+            502,
+            "UPSTREAM_INVALID_RESPONSE",
+            "TikTok hydration payload was invalid or missing webapp.video-detail.",
             retryable=True,
             egress_scope="client_egress",
             extra_secrets=secrets_tuple,

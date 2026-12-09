@@ -235,6 +235,7 @@ func WithAdmissionWithRegistry(next, pullControl http.Handler, mode, edgeKey str
 		resolve:            resolvePool,
 		tiktokFinalize:     newConfiguredPool(tiktokFinalizeCfg, config.MaxClients),
 		bodyGate:           newFinalizeBodyGate(32, 2),
+		authBodyGate:       newFinalizeBodyGate(32, 2),
 		coalesce:           newCoalescePool(config.Coalesce),
 		fastBudget:         fastBudget,
 		coalesceMaxWaiters: config.CoalesceMaxWaitersPerKey,
@@ -273,6 +274,7 @@ type admission struct {
 	stats                                                                                                *Stats
 	public, resolve, tiktokFinalize, youtubeSlow, slow, genericSlow, youtubeEJS, catalog, relay, reports *pool
 	bodyGate                                                                                             *finalizeBodyGate
+	authBodyGate                                                                                         *finalizeBodyGate
 	coalesce                                                                                             *coalescePool
 	fastBudget                                                                                           *fastPlatformBudget
 	coalesceMaxWaiters                                                                                   int
@@ -665,8 +667,10 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			rejectAdmission(w, r, kind, http.StatusTooManyRequests, 1)
 			return
 		}
-		body, readOK := readBoundedFinalizeBody(w, r, maxBytes, a.finalizeReadTimeout())
-		releaseBody()
+		body, readOK := func() ([]byte, bool) {
+			defer releaseBody()
+			return readBoundedFinalizeBody(w, r, maxBytes, a.finalizeReadTimeout())
+		}()
 		if !readOK {
 			_ = targetPool.chargeClient(client, a.now())
 			return
@@ -870,24 +874,41 @@ func (a *admission) serveAuthenticated(
 		}
 	}
 
-	// 2. Zero-slot fast-path for /api/platforms and cached /api/youtube/context.
-	if kind == catalogRoute || (kind == youtubeHelper && r.Method == http.MethodGet && path == "/api/youtube/context" && a.hasCachedYouTubeContext()) {
+	// 2. Zero-slot fast-path for /api/platforms and cached or invalid/disabled /api/youtube/context.
+	if kind == catalogRoute {
 		if retry := key.pool.chargeFastRead(a.now()); retry > 0 {
 			key.recordRateLimited()
 			a.rejections.record(admRejectAuthKeyLimit)
 			rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
 			return
 		}
-		if kind == youtubeHelper {
+		a.next.ServeHTTP(w, r)
+		return
+	}
+	if kind == youtubeHelper && path == "/api/youtube/context" {
+		version, scalarVer := queryValue(r.URL.RawQuery, "schema_version")
+		contextInvalid := !a.hasYouTubeHelper() ||
+			a.isPlatformDisabled("youtube") ||
+			r.Method != http.MethodGet ||
+			!scalarVer || version != unified.SchemaVersion
+		if contextInvalid || a.hasCachedYouTubeContext() {
+			if retry := key.pool.chargeFastRead(a.now()); retry > 0 {
+				key.recordRateLimited()
+				a.rejections.record(admRejectAuthKeyLimit)
+				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
+				return
+			}
 			recW := &parseStatusWriter{ResponseWriter: w}
 			a.next.ServeHTTP(recW, r)
 			if recW.wrote {
-				key.recordCachedParseStatus(recW.status)
+				if contextInvalid {
+					key.recordParseStatus(recW.status)
+				} else {
+					key.recordCachedParseStatus(recW.status)
+				}
 			}
 			return
 		}
-		a.next.ServeHTTP(w, r)
-		return
 	}
 
 	// 2.5. Pre-admission header validation and bounded body pre-read for
@@ -922,11 +943,17 @@ func (a *admission) serveAuthenticated(
 			}
 			return
 		}
+		if retry := key.pool.peekParseRetry(a.now()); retry > 0 {
+			key.recordRateLimited()
+			a.rejections.record(admRejectAuthKeyLimit)
+			rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
+			return
+		}
 		keyBodyLimit := max(2, key.pool.currentConcurrency())
 		if keyBodyLimit > 8 {
 			keyBodyLimit = 8
 		}
-		releaseBody, ok := a.bodyGate.tryAcquireKey(key.id, keyBodyLimit)
+		releaseBody, ok := a.authBodyGate.tryAcquireKey(key.id, keyBodyLimit)
 		if !ok {
 			key.recordRateLimited()
 			a.rejections.record(admRejectFinalizeBodyGate)
@@ -934,10 +961,12 @@ func (a *admission) serveAuthenticated(
 			return
 		}
 		recW := &parseStatusWriter{ResponseWriter: w}
-		body, readOK := readBoundedFinalizeBody(recW, r, maxBytes, a.finalizeReadTimeout())
-		releaseBody()
+		body, readOK := func() ([]byte, bool) {
+			defer releaseBody()
+			return readBoundedFinalizeBody(recW, r, maxBytes, a.finalizeReadTimeout())
+		}()
 		if !readOK {
-			_ = key.pool.chargeFastRead(a.now())
+			_ = key.pool.chargeParseRate(a.now())
 			if recW.wrote {
 				key.recordParseStatus(recW.status)
 			}

@@ -146,6 +146,25 @@ class PinnedHTTPSHandler(urllib.request.HTTPSHandler):
 
 
 _SUPPORTED_PROXY_SCHEMES = frozenset({"http"})
+_B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+
+def _b64encode_ascii(data: bytes) -> str:
+    """Pure-Python RFC 4648 Base64 encoder (keeps http_transport within narrow AST stdlib allowlist)."""
+    if not data:
+        return ""
+    out: list[str] = []
+    n = len(data)
+    for i in range(0, n, 3):
+        b0 = data[i]
+        b1 = data[i + 1] if i + 1 < n else 0
+        b2 = data[i + 2] if i + 2 < n else 0
+        triple = (b0 << 16) | (b1 << 8) | b2
+        out.append(_B64_ALPHABET[(triple >> 18) & 0x3F])
+        out.append(_B64_ALPHABET[(triple >> 12) & 0x3F])
+        out.append(_B64_ALPHABET[(triple >> 6) & 0x3F] if i + 1 < n else "=")
+        out.append(_B64_ALPHABET[triple & 0x3F] if i + 2 < n else "=")
+    return "".join(out)
 
 
 def _lookup_env_proxy_var(
@@ -164,8 +183,9 @@ def _validate_proxy_url(raw_proxy: str, *, env_var: str) -> str:
     """Validate an opt-in environment proxy URL for Python stdlib HTTP transport.
 
     Supports http://[user:pass@]host[:port] and bare host:port (normalized to http://).
-    Fails closed with a clear, credential-free SecurityError on unsupported schemes
-    (such as socks5://, socks5h://, socks4://, or https://) or malformed proxy values.
+    Fails closed with a clear, credential-free SecurityError (with __cause__ suppressed)
+    on unsupported schemes (such as socks5://, socks5h://, socks4://, or https://) or
+    malformed proxy values (including malformed IPv6 brackets or missing @host).
     """
     val = (raw_proxy or "").strip()
     if not val:
@@ -173,7 +193,10 @@ def _validate_proxy_url(raw_proxy: str, *, env_var: str) -> str:
     if len(val) > 2048 or any(ord(ch) <= 0x20 or ord(ch) >= 0x7F or ch in ("\\", "#") for ch in val):
         raise SecurityError(f"Invalid proxy URL in {env_var}: contains forbidden control, whitespace, or fragment characters")
     if "://" in val:
-        parsed = urllib.parse.urlsplit(val)
+        try:
+            parsed = urllib.parse.urlsplit(val)
+        except ValueError:
+            raise SecurityError(f"Invalid HTTP proxy URL in {env_var}: expected http://host:port") from None
         scheme = parsed.scheme.lower()
         if scheme not in _SUPPORTED_PROXY_SCHEMES:
             raise SecurityError(
@@ -183,14 +206,17 @@ def _validate_proxy_url(raw_proxy: str, *, env_var: str) -> str:
             )
         normalized = val
     else:
-        parsed = urllib.parse.urlsplit(f"http://{val}")
+        try:
+            parsed = urllib.parse.urlsplit(f"http://{val}")
+        except ValueError:
+            raise SecurityError(f"Invalid HTTP proxy URL in {env_var}: expected http://host:port") from None
         normalized = f"http://{val}"
     if not parsed.hostname:
         raise SecurityError(f"Invalid HTTP proxy URL in {env_var}: expected http://host:port")
     try:
         port = parsed.port
-    except ValueError as exc:
-        raise SecurityError(f"Invalid HTTP proxy port in {env_var}: expected http://host:port") from exc
+    except ValueError:
+        raise SecurityError(f"Invalid HTTP proxy port in {env_var}: expected http://host:port") from None
     if port is not None and not (1 <= port <= 65535):
         raise SecurityError(f"Invalid HTTP proxy port in {env_var}: port out of range")
     if parsed.query or parsed.path not in ("", "/"):
@@ -198,15 +224,108 @@ def _validate_proxy_url(raw_proxy: str, *, env_var: str) -> str:
     return normalized
 
 
-def _is_proxy_bypassed(host: str, port: int | None = None) -> bool:
-    norm_host = (host or "").strip().lower().rstrip(".")
+def _parse_no_proxy_entry(raw_entry: str) -> tuple[str, int | None, bool] | None:
+    """Parse one NO_PROXY token into (pattern_host, optional_port, is_wildcard_subdomain)."""
+    entry = raw_entry.strip().lower()
+    if not entry:
+        return None
+    if entry == "*":
+        return "*", None, False
+    entry_port: int | None = None
+    host_part = entry
+    if entry.startswith("["):
+        close_idx = entry.find("]")
+        if close_idx <= 1:
+            return None
+        host_part = entry[1:close_idx]
+        rest = entry[close_idx + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                return None
+            port_str = rest[1:]
+            if not port_str.isascii() or not port_str.isdigit():
+                return None
+            p = int(port_str)
+            if not (1 <= p <= 65535):
+                return None
+            entry_port = p
+    elif "/" not in entry and entry.count(":") == 1:
+        h, port_str = entry.rsplit(":", 1)
+        if not port_str.isascii() or not port_str.isdigit():
+            return None
+        p = int(port_str)
+        if not (1 <= p <= 65535):
+            return None
+        host_part = h
+        entry_port = p
+    is_glob_sub = False
+    if host_part.startswith("*."):
+        host_part = host_part[2:]
+        is_glob_sub = True
+    host_part = host_part.rstrip(".")
+    if not host_part:
+        return None
+    return host_part, entry_port, is_glob_sub
+
+
+def _is_proxy_bypassed(
+    host: str,
+    port: int | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Evaluate process env no_proxy / NO_PROXY deterministically without OS sysconf/registry fallback."""
+    defined, raw_no_proxy, _ = _lookup_env_proxy_var("no_proxy", "NO_PROXY", env=env)
+    if not defined or not raw_no_proxy:
+        return False
+    norm_host = (host or "").strip().lower()
+    if norm_host.startswith("[") and norm_host.endswith("]"):
+        norm_host = norm_host[1:-1]
+    norm_host = norm_host.rstrip(".")
     if not norm_host:
         return False
-    if port is not None:
-        hostport = f"[{norm_host}]:{port}" if ":" in norm_host else f"{norm_host}:{port}"
-    else:
-        hostport = norm_host
-    return bool(urllib.request.proxy_bypass_environment(hostport))
+    target_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None
+    try:
+        target_ip = ipaddress.ip_address(norm_host)
+    except ValueError:
+        target_ip = None
+
+    for raw_token in raw_no_proxy.split(","):
+        parsed = _parse_no_proxy_entry(raw_token)
+        if parsed is None:
+            continue
+        pat_host, pat_port, is_glob_sub = parsed
+        if pat_host == "*":
+            return True
+        if pat_port is not None:
+            if port is None or int(port) != pat_port:
+                continue
+        if "/" in pat_host:
+            if target_ip is not None:
+                try:
+                    net = ipaddress.ip_network(pat_host, strict=False)
+                except ValueError:
+                    continue
+                if target_ip in net:
+                    return True
+            continue
+        try:
+            pat_ip = ipaddress.ip_address(pat_host)
+        except ValueError:
+            pat_ip = None
+        if pat_ip is not None:
+            if target_ip is not None and target_ip == pat_ip:
+                return True
+            continue
+        if is_glob_sub:
+            base = pat_host.lstrip(".")
+            if base and norm_host.endswith("." + base):
+                return True
+        else:
+            base = pat_host.lstrip(".")
+            if base and (norm_host == base or norm_host.endswith("." + base)):
+                return True
+    return False
 
 
 def _resolve_raw_env_proxy_for_scheme(
@@ -216,7 +335,8 @@ def _resolve_raw_env_proxy_for_scheme(
     norm_scheme = (scheme or "").strip().lower()
     if norm_scheme not in ("http", "https"):
         return None
-    if _is_proxy_bypassed(host, port):
+    eff_port = port if port is not None else (443 if norm_scheme == "https" else 80)
+    if _is_proxy_bypassed(host, eff_port, env=env):
         return None
     defined, val, var_name = _lookup_env_proxy_var(f"{norm_scheme}_proxy", f"{norm_scheme.upper()}_PROXY", env=env)
     if defined:
@@ -274,6 +394,71 @@ def has_env_proxy_for(scheme: str, host: str, port: int | None = None) -> bool:
     return _resolve_raw_env_proxy_for_scheme(scheme, host, port) is not None
 
 
+def _extract_request_host_port(req: urllib.request.Request) -> tuple[str, int | None]:
+    try:
+        parsed = urllib.parse.urlsplit(req.full_url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+        if port is None:
+            scheme = parsed.scheme.lower()
+            if scheme == "https":
+                port = 443
+            elif scheme == "http":
+                port = 80
+        return host, port
+    except ValueError:
+        return (req.host or "").lower().rstrip("."), None
+
+
+class _ExplicitProxyHandler(urllib.request.ProxyHandler):
+    """ProxyHandler using explicit validated proxies and env-only NO_PROXY (never stdlib proxy_bypass / OS sysconf)."""
+
+    def __init__(self, proxies: Mapping[str, str], *, honor_env_bypass: bool = False) -> None:
+        self._honor_env_bypass = bool(honor_env_bypass)
+        super().__init__(dict(proxies))
+
+    def proxy_open(self, req: urllib.request.Request, proxy: str, type: str) -> Any:
+        if self._honor_env_bypass:
+            req_host, req_port = _extract_request_host_port(req)
+            if _is_proxy_bypassed(req_host, req_port):
+                return None
+        normalized = _validate_proxy_url(proxy, env_var="proxy_map")
+        parsed = urllib.parse.urlsplit(normalized)
+        proxy_scheme = parsed.scheme.lower()
+        p_host = parsed.hostname or ""
+        p_port = parsed.port
+        if ":" in p_host:
+            hostport = f"[{p_host}]:{p_port}" if p_port is not None else f"[{p_host}]"
+        else:
+            hostport = f"{p_host}:{p_port}" if p_port is not None else p_host
+        if parsed.username is not None:
+            raw_user = urllib.parse.unquote(parsed.username)
+            raw_pass = urllib.parse.unquote(parsed.password or "")
+            creds = _b64encode_ascii(f"{raw_user}:{raw_pass}".encode("utf-8"))
+            req.add_unredirected_header("Proxy-authorization", "Basic " + creds)
+        req.set_proxy(hostport, proxy_scheme)
+        setattr(req, "_dokitool_proxy_applied", True)
+        return None
+
+
+class _ProxyRequiredHTTPHandler(urllib.request.HTTPHandler):
+    """Fail-closed HTTPHandler when explicit proxy routing is mandatory (refuses unpinned direct fallback)."""
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        if not getattr(req, "_dokitool_proxy_applied", False) or not req.has_proxy():
+            raise SecurityError("Refusing unpinned direct HTTP connection when explicit proxy is required")
+        return super().http_open(req)
+
+
+class _ProxyRequiredHTTPSHandler(urllib.request.HTTPSHandler):
+    """Fail-closed HTTPSHandler when explicit proxy routing is mandatory (refuses unpinned direct fallback)."""
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        if not getattr(req, "_dokitool_proxy_applied", False) or not getattr(req, "_tunnel_host", None):
+            raise SecurityError("Refusing unpinned direct HTTPS connection when explicit proxy is required")
+        return super().https_open(req)
+
+
 def build_safe_opener(
     *,
     bypass_proxy: bool,
@@ -284,12 +469,23 @@ def build_safe_opener(
     """Build OpenerDirector with NO cookies, NO auto-redirects, NO file/ftp handlers, NO OS proxies."""
     opener = urllib.request.OpenerDirector()
     ctx = ssl_context if ssl_context is not None else ssl.create_default_context()
-    use_pin = bypass_proxy and bool(pinned_ips)
+    explicit_proxy_mode = (not bypass_proxy) and (proxy_map is not None)
     effective_proxies = {} if bypass_proxy else (dict(proxy_map) if proxy_map is not None else _get_env_proxies())
+    require_proxy = explicit_proxy_mode and bool(effective_proxies)
+    use_pin = bool(pinned_ips) and (bypass_proxy or not effective_proxies)
+    if require_proxy:
+        http_handler: urllib.request.BaseHandler = _ProxyRequiredHTTPHandler()
+        https_handler: urllib.request.BaseHandler = _ProxyRequiredHTTPSHandler(context=ctx)
+    elif use_pin:
+        http_handler = PinnedHTTPHandler(pinned_ips)
+        https_handler = PinnedHTTPSHandler(context=ctx, pinned_ips=pinned_ips)
+    else:
+        http_handler = urllib.request.HTTPHandler()
+        https_handler = urllib.request.HTTPSHandler(context=ctx)
     handlers = (
-        urllib.request.ProxyHandler(effective_proxies),
-        PinnedHTTPHandler(pinned_ips) if use_pin else urllib.request.HTTPHandler(),
-        PinnedHTTPSHandler(context=ctx, pinned_ips=pinned_ips) if use_pin else urllib.request.HTTPSHandler(context=ctx),
+        _ExplicitProxyHandler(effective_proxies, honor_env_bypass=not explicit_proxy_mode),
+        http_handler,
+        https_handler,
         urllib.request.HTTPDefaultErrorHandler(),
         urllib.request.HTTPErrorProcessor(),
     )
@@ -707,6 +903,12 @@ class _EmptyResponse:
 
     def close(self) -> None:
         pass
+
+    def __enter__(self) -> _EmptyResponse:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
 
 class SafeHTTPFetcher:

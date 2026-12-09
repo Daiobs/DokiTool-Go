@@ -43,6 +43,7 @@ if __package__:
         classify_audio_track_role,
         is_audio_only_variant,
     )
+    from .client_parse import CLIENT_PARSE_MODES, load_client_parse_mode
     from .downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media
     from .file_lock import FileLockTimeoutError, acquire_path_lock
     from .hls_downloader import sanitized_subprocess_env
@@ -70,6 +71,7 @@ else:
         classify_audio_track_role,
         is_audio_only_variant,
     )
+    from client_parse import CLIENT_PARSE_MODES, load_client_parse_mode
     from downloader import DownloadError, MAX_MULTI_ITEM_DOWNLOAD, download_media
     from file_lock import FileLockTimeoutError, acquire_path_lock
     from hls_downloader import sanitized_subprocess_env
@@ -1471,6 +1473,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--subtitle-lang", default=None)
     p.add_argument("--no-subtitles", action="store_true")
+    p.add_argument(
+        "--client-parse",
+        choices=CLIENT_PARSE_MODES,
+        default=None,
+        help="Client-egress cooperative parsing for YouTube/TikTok: auto (default) or off (env: DOKITOOL_AGENT_CLIENT_PARSE).",
+    )
     p.add_argument("--no-proxy", action="store_true")
     return p
 
@@ -1485,7 +1493,13 @@ def main(argv: list[str] | None = None) -> int:
     client: DokiToolClient | None = None
     try:
         api_base = validate_api_base(args.api_base)
-        client = DokiToolClient(api_base=api_base, token=None, no_proxy=args.no_proxy)
+        client_parse_mode = load_client_parse_mode(args.client_parse)
+        client = DokiToolClient(
+            api_base=api_base,
+            token=None,
+            no_proxy=args.no_proxy,
+            client_parse_mode=client_parse_mode,
+        )
         res = build_multimodal_bundle(
             client,
             args.url,

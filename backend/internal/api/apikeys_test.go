@@ -1338,3 +1338,242 @@ func TestAuthenticatedFinalizePreReadsBodyOutsideSlowSlotAndTracksPerKeyStats(t 
 		t.Fatalf("unexpected daily finalize stats (400/415 must not increment failed): %+v", today)
 	}
 }
+
+type failOnReadBody struct {
+	readCalled atomic.Bool
+}
+
+func (b *failOnReadBody) Read(_ []byte) (int, error) {
+	b.readCalled.Store(true)
+	return 0, io.EOF
+}
+
+func (b *failOnReadBody) Close() error { return nil }
+
+type errBodyReader struct{}
+
+func (errBodyReader) Read(_ []byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+func (errBodyReader) Close() error               { return nil }
+
+func TestAuthenticatedFinalizePreReadRateLimitChannelIsolationAndContextFastReject(t *testing.T) {
+	ownerTok := randomPrintableToken(t, 48)
+	agentTok := randomPrintableToken(t, 48)
+	edgeKey := randomPrintableToken(t, 48)
+
+	// Part 1 (P1-205-2): Pre-read rate limit blocks exhausted key BEFORE reading body,
+	// and repeated 413/400 body read failures deplete parseRate instead of bypassing rate limits.
+	t.Run("pre_read_rate_limit_and_413_400_charge", func(t *testing.T) {
+		c := makeStatsTestCatalog(t)
+		h, err := NewWithCacheConfig(c, map[string]Adapter{}, time.Now, nil, CacheConfig{Disabled: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.SetTikTokFinalizer(stubHelperFinalizer{status: http.StatusOK})
+
+		cfg := DefaultAdmissionConfig()
+		ownerAuth, _ := NewOwnerAuth(ownerTok)
+		manifest := fmt.Sprintf(`{
+			"keys": [{
+				"id": "limited-bot",
+				"role": "agent",
+				"token_sha256": %q,
+				"concurrency": 2,
+				"rps": 0.01,
+				"burst": 2,
+				"queue_size": 0,
+				"queue_wait": "0s"
+			}]
+		}`, sha256HexOf(agentTok))
+		reg, err := ParseAPIKeyRegistry([]byte(manifest), true, ownerAuth, cfg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		router, err := WithAdmissionWithRegistry(h, nil, "caddy", edgeKey, cfg, reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		postTT := func(body io.Reader) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", body)
+			req.RemoteAddr = "127.0.0.1:49221"
+			req.Header.Set(edgeHeader, edgeKey)
+			req.Header.Set(clientHeader, "198.51.100.126")
+			req.Header.Set("Authorization", "Bearer "+agentTok)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			return rec
+		}
+
+		// 1st failure: >512 KiB -> 413 (charges parseRate: 2 -> 1)
+		oversized := bytes.NewReader(bytes.Repeat([]byte("a"), maxTikTokFinalizeBodyBytes+64))
+		if rec := postTT(oversized); rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized finalize got %d, want 413", rec.Code)
+		}
+		// 2nd failure: truncated body -> 400 (charges parseRate: 1 -> 0)
+		if rec := postTT(errBodyReader{}); rec.Code != http.StatusBadRequest {
+			t.Fatalf("truncated finalize got %d, want 400", rec.Code)
+		}
+		// 3rd request: parseRate exhausted -> MUST get 429 BEFORE reading r.Body!
+		guard := &failOnReadBody{}
+		if rec := postTT(guard); rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("post-exhaustion finalize got %d, want 429; body=%s", rec.Code, rec.Body.String())
+		}
+		if guard.readCalled.Load() {
+			t.Fatalf("rate-limited authenticated finalize must reject BEFORE reading r.Body")
+		}
+	})
+
+	// Part 2 (P1-205-3): Anonymous bodyGate saturation (32/32) must NEVER starve authenticated finalize.
+	t.Run("anonymous_body_gate_flood_cannot_starve_authenticated", func(t *testing.T) {
+		c := makeStatsTestCatalog(t)
+		h, err := NewWithCacheConfig(c, map[string]Adapter{}, time.Now, nil, CacheConfig{Disabled: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.SetTikTokFinalizer(stubHelperFinalizer{status: http.StatusOK})
+
+		cfg := DefaultAdmissionConfig()
+		ownerAuth, _ := NewOwnerAuth(ownerTok)
+		manifest := fmt.Sprintf(`{
+			"keys": [{
+				"id": "isolated-bot",
+				"role": "agent",
+				"token_sha256": %q,
+				"concurrency": 2,
+				"rps": 10,
+				"burst": 10,
+				"queue_size": 0,
+				"queue_wait": "0s"
+			}]
+		}`, sha256HexOf(agentTok))
+		reg, err := ParseAPIKeyRegistry([]byte(manifest), true, ownerAuth, cfg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		router, err := WithAdmissionWithRegistry(h, nil, "caddy", edgeKey, cfg, reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		releaseAll := make(chan struct{})
+		doneCh := make(chan int, 32)
+		// 16 distinct anonymous IPs x 2 slow connections = 32/32 anonymous bodyGate slots saturated.
+		for i := 0; i < 16; i++ {
+			ip := fmt.Sprintf("198.51.100.%d", 10+i)
+			for j := 0; j < 2; j++ {
+				br := &blockingBodyReader{
+					started: make(chan struct{}),
+					release: releaseAll,
+					data:    []byte(`{"ok":true}`),
+				}
+				go func(clientIP string, reader *blockingBodyReader) {
+					req := httptest.NewRequest(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", reader)
+					req.RemoteAddr = "127.0.0.1:49222"
+					req.Header.Set(edgeHeader, edgeKey)
+					req.Header.Set(clientHeader, clientIP)
+					req.Header.Set("Content-Type", "application/json")
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					doneCh <- rec.Code
+				}(ip, br)
+				<-br.started
+			}
+		}
+
+		// Confirm a 33rd anonymous finalize IS rejected by anonymous bodyGate.
+		anonExtra := httptest.NewRequest(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", strings.NewReader(`{"ok":true}`))
+		anonExtra.RemoteAddr = "127.0.0.1:49223"
+		anonExtra.Header.Set(edgeHeader, edgeKey)
+		anonExtra.Header.Set(clientHeader, "198.51.100.200")
+		anonExtra.Header.Set("Content-Type", "application/json")
+		anonRec := httptest.NewRecorder()
+		router.ServeHTTP(anonRec, anonExtra)
+		if anonRec.Code != http.StatusTooManyRequests {
+			close(releaseAll)
+			t.Fatalf("33rd anonymous finalize expected 429 when anon bodyGate is full, got %d", anonRec.Code)
+		}
+
+		// Authenticated agent finalize MUST still succeed via physically isolated authBodyGate!
+		authReq := httptest.NewRequest(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", strings.NewReader(`{"ok":true}`))
+		authReq.RemoteAddr = "127.0.0.1:49224"
+		authReq.Header.Set(edgeHeader, edgeKey)
+		authReq.Header.Set(clientHeader, "198.51.100.201")
+		authReq.Header.Set("Authorization", "Bearer "+agentTok)
+		authReq.Header.Set("Content-Type", "application/json")
+		authRec := httptest.NewRecorder()
+		router.ServeHTTP(authRec, authReq)
+		close(releaseAll)
+		for i := 0; i < 32; i++ {
+			<-doneCh
+		}
+		if authRec.Code != http.StatusOK {
+			t.Fatalf("authenticated finalize must NOT be starved by anonymous bodyGate flood; got %d (%s)", authRec.Code, authRec.Body.String())
+		}
+	})
+
+	// Part 3 (P2-205-1): Invalid/unconfigured/disabled /api/youtube/context takes fastRead fast-path
+	// and never consumes parseRate or slow_concurrency slots.
+	t.Run("invalid_youtube_context_uses_fast_read", func(t *testing.T) {
+		c := makeStatsTestCatalog(t)
+		h, err := NewWithCacheConfig(c, map[string]Adapter{}, time.Now, nil, CacheConfig{Disabled: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ytHelper := &stubAuthCoopHelper{cachedContext: false}
+		h.SetYouTubeHelper(ytHelper)
+
+		cfg := DefaultAdmissionConfig()
+		ownerAuth, _ := NewOwnerAuth(ownerTok)
+		manifest := fmt.Sprintf(`{
+			"keys": [{
+				"id": "ctx-fast-bot",
+				"role": "agent",
+				"token_sha256": %q,
+				"concurrency": 2,
+				"slow_concurrency": 1,
+				"rps": 0.01,
+				"burst": 1,
+				"queue_size": 0,
+				"queue_wait": "0s"
+			}]
+		}`, sha256HexOf(agentTok))
+		reg, err := ParseAPIKeyRegistry([]byte(manifest), true, ownerAuth, cfg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		router, err := WithAdmissionWithRegistry(h, nil, "caddy", edgeKey, cfg, reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sendCtx := func(method, target string) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(method, target, nil)
+			req.RemoteAddr = "127.0.0.1:49225"
+			req.Header.Set(edgeHeader, edgeKey)
+			req.Header.Set(clientHeader, "198.51.100.129")
+			req.Header.Set("Authorization", "Bearer "+agentTok)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			return rec
+		}
+
+		// Exhaust parseRate burst=1 via one valid uncached GET /api/youtube/context.
+		if rec := sendCtx(http.MethodGet, "/api/youtube/context?schema_version=1.0"); rec.Code != http.StatusOK {
+			t.Fatalf("valid uncached context got %d, want 200", rec.Code)
+		}
+		// Subsequent invalid method (405) and wrong schema_version (409) MUST still take fastRead
+		// rather than returning 429 from exhausted parseRate or blocking slow_concurrency.
+		if rec := sendCtx(http.MethodPost, "/api/youtube/context?schema_version=1.0"); rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("POST /api/youtube/context got %d, want 405 via fastRead", rec.Code)
+		}
+		if rec := sendCtx(http.MethodGet, "/api/youtube/context?schema_version=9.9"); rec.Code != http.StatusConflict {
+			t.Fatalf("bad schema_version /api/youtube/context got %d, want 409 via fastRead", rec.Code)
+		}
+		_, snap := fetchStatsSnapshot(t, router, edgeKey, ownerTok, "198.51.100.99", "")
+		botSnap := lookupAPIKeySnap(t, snap, "ctx-fast-bot")
+		if botSnap.OK != 1 || botSnap.Errors != 2 || botSnap.CacheHits != 0 {
+			t.Fatalf("invalid context rejections must record errors with cache_hits=0: %+v", botSnap)
+		}
+	})
+}
