@@ -19,6 +19,19 @@ import urllib.error
 import urllib.parse
 
 if __package__:
+    from .client_parse import (
+        CLIENT_PARSE_ENV_VAR,
+        CLIENT_PARSE_MODES,
+        CooperativeFallback,
+        CooperativeParseState,
+        TikTokTarget,
+        YouTubeTarget,
+        detect_cooperative_platform,
+        load_client_parse_mode,
+        parse_tiktok_cooperative,
+        parse_youtube_cooperative,
+        should_enable_cooperative_parse,
+    )
     from .security import (
         DEFAULT_API_BASE,
         DEFAULT_USER_AGENT,
@@ -35,6 +48,19 @@ if __package__:
         validate_token,
     )
 else:
+    from client_parse import (
+        CLIENT_PARSE_ENV_VAR,
+        CLIENT_PARSE_MODES,
+        CooperativeFallback,
+        CooperativeParseState,
+        TikTokTarget,
+        YouTubeTarget,
+        detect_cooperative_platform,
+        load_client_parse_mode,
+        parse_tiktok_cooperative,
+        parse_youtube_cooperative,
+        should_enable_cooperative_parse,
+    )
     from security import (
         DEFAULT_API_BASE,
         DEFAULT_USER_AGENT,
@@ -52,7 +78,8 @@ else:
     )
 
 SCHEMA_VERSION = "1.0"
-_VALID_API_PATHS = frozenset({"/api/platforms", "/api/parse", "/api/resolve"})
+_VALID_API_PATHS = frozenset({"/api/platforms", "/api/parse", "/api/resolve", "/api/youtube/context"})
+_VALID_POST_API_PATHS = frozenset({"/api/youtube/finalize", "/api/tiktok/finalize"})
 _VALID_PROBE_PATHS = frozenset({"/api/platforms", "/api/parse", "/api/resolve", "/api/stats", "/api/monitor/patrol"})
 
 _TIMEOUT_OR_NET_RE = re.compile(r"(超时|timeout|timed out|网络|network|fetch failed|failed to fetch|load failed)", re.IGNORECASE)
@@ -110,9 +137,9 @@ def classify_error_category(
         return "auth_error"
     if norm_code == "RATE_LIMITED" or status == 429:
         return "rate_limited"
-    if norm_code in ("UPSTREAM_BLOCKED", "LOGIN_REQUIRED") or status == 403:
+    if norm_code in ("UPSTREAM_BLOCKED", "LOGIN_REQUIRED", "CLIENT_EGRESS_BLOCKED") or status == 403:
         return "upstream_blocked"
-    if norm_code in ("UPSTREAM_TIMEOUT", "BRIDGE_TIMEOUT", "NETWORK_ERROR", "IPC_ERROR") or status in (504, 0):
+    if norm_code in ("UPSTREAM_TIMEOUT", "BRIDGE_TIMEOUT", "NETWORK_ERROR", "IPC_ERROR", "CLIENT_EGRESS_UNREACHABLE") or status in (504, 0):
         return "timeout_or_network"
     if (
         norm_code in (
@@ -148,13 +175,35 @@ def build_error_guidance(
     message: str | None = None,
     retryable: bool = False,
     retry_after: int | None = None,
+    egress_scope: str | None = None,
 ) -> dict[str, Any]:
     """Return structured, honest next-step guidance aligned with Web & Chrome MV3 Extension."""
     norm_code = str(code or "").strip().upper()
     category = classify_error_category(code=norm_code, status=status, message=message)
     retry_after_val = retry_after if isinstance(retry_after, int) and retry_after >= 1 else None
 
-    if category == "auth_error":
+    if norm_code == "CLIENT_EGRESS_BLOCKED":
+        summary = (
+            "Agent client egress IP was restricted by the upstream platform (bot check, sign-in challenge, "
+            "or Slardar WAF) — this is an outbound client network limitation, not a DokiTool server outage."
+        )
+        steps = [
+            "Run dokitool-agent from a local/residential IP, configure an opt-in HTTP proxy via HTTPS_PROXY/HTTP_PROXY (http://host:port), or bridge your cloud agent to a local MCP instance.",
+            f"Pass --client-parse off (or {CLIENT_PARSE_ENV_VAR}=off) to disable direct client-egress upstream fetches in restricted sandboxes.",
+            "Confirm the original share link is publicly accessible without logging in.",
+        ]
+        retry_rec = bool(retryable)
+    elif norm_code == "CLIENT_EGRESS_UNREACHABLE":
+        summary = (
+            "Agent client egress could not reach the upstream platform directly (sandbox network isolation, "
+            "DNS restriction, TLS reset, or timeout) — not a DokiTool server outage."
+        )
+        steps = [
+            "In cloud sandboxes without direct external access, configure an opt-in HTTP proxy via HTTPS_PROXY/HTTP_PROXY (http://host:port) or bridge to a local MCP instance.",
+            f"Pass --client-parse off (or {CLIENT_PARSE_ENV_VAR}=off) if outbound upstream fetches are intentionally disabled.",
+        ]
+        retry_rec = True
+    elif category == "auth_error":
         summary = "Authentication or platform scope rejected."
         steps = [
             "Verify DOKITOOL_API_TOKEN (or DOKITOOL_OWNER_TOKEN) in the environment.",
@@ -224,6 +273,8 @@ def build_error_guidance(
         "summary": summary,
         "next_steps": steps,
     }
+    if egress_scope:
+        out["egress_scope"] = egress_scope
     if retry_after_val is not None:
         out["retry_after_seconds"] = retry_after_val
     return out
@@ -240,6 +291,7 @@ class DokiToolAPIError(RuntimeError):
         *,
         retryable: bool = False,
         retry_after: int | None = None,
+        egress_scope: str | None = None,
         extra_secrets: Sequence[str] = (),
     ) -> None:
         clean_code = redact_sensitive(code, extra_secrets=extra_secrets)
@@ -250,22 +302,27 @@ class DokiToolAPIError(RuntimeError):
         self.api_message = clean_msg
         self.retryable = retryable
         self.retry_after = retry_after
+        self.egress_scope = str(egress_scope).strip() if isinstance(egress_scope, str) and egress_scope.strip() else None
         self.guidance = build_error_guidance(
             code,
             status=status,
             message=clean_msg,
             retryable=retryable,
             retry_after=retry_after,
+            egress_scope=self.egress_scope,
         )
 
     def to_error_dict(self) -> dict[str, Any]:
-        return {
+        err: dict[str, Any] = {
             "code": self.code,
             "message": self.api_message,
             "category": self.guidance["category"],
             "retryable": self.guidance["retryable"],
             "next_steps": list(self.guidance["next_steps"]),
         }
+        if self.egress_scope:
+            err["egress_scope"] = self.egress_scope
+        return err
 
 
 class DokiToolAuthError(DokiToolAPIError):
@@ -354,6 +411,7 @@ class DokiToolClient:
         timeout: float = 60.0,
         max_retries: int = 3,
         no_proxy: bool = False,
+        client_parse_mode: str | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         fetcher: SafeHTTPFetcher | None = None,
         parse_cache_ttl: float = 0.0,
@@ -374,8 +432,10 @@ class DokiToolClient:
         self.timeout = timeout
         self.max_retries = max(0, int(max_retries))
         self.no_proxy = bool(no_proxy)
+        self.client_parse_mode = load_client_parse_mode(client_parse_mode)
         self._sleep = sleep_fn
         self.fetcher = fetcher or SafeHTTPFetcher(timeout=timeout, no_proxy=self.no_proxy)
+        self._coop_state = CooperativeParseState()
         self._parse_cache_ttl = max(0.0, float(parse_cache_ttl))
         self._parse_cache_max = max(1, int(parse_cache_max_entries))
         self._parse_cache_lock = threading.Lock()
@@ -460,6 +520,10 @@ class DokiToolClient:
             for k in [k for k in self._parse_cache if k[0] == cleaned]:
                 del self._parse_cache[k]
 
+    def invalidate_cooperative_caches(self) -> None:
+        """Clear cached YouTube helper context and anonymous visitorData."""
+        self._coop_state.invalidate_all()
+
     @property
     def has_token(self) -> bool:
         return bool(self._token)
@@ -470,8 +534,16 @@ class DokiToolClient:
             headers["Authorization"] = f"Bearer {self._token}"
         return headers
 
-    def api_get(self, path_and_query: str) -> dict[str, Any]:
-        rel = _validate_api_relative_path(path_and_query)
+    def _api_request(
+        self,
+        method: str,
+        path_and_query: str,
+        *,
+        allowed_paths: frozenset[str],
+        body: bytes | None = None,
+        content_type: str | None = None,
+    ) -> dict[str, Any]:
+        rel = _validate_api_relative_path(path_and_query, allowed_paths=allowed_paths)
         url = f"{self.api_base}{rel}"
         rate_attempts = 0
         transient_attempts = 0
@@ -480,15 +552,20 @@ class DokiToolClient:
         while True:
             self._check_auth_circuit()
             seen_rate_epoch = self._pace_shared_rate_limit(seen_rate_epoch)
+            req_headers = self._auth_headers()
+            if content_type:
+                req_headers["Content-Type"] = content_type
             try:
                 resp = self.fetcher.fetch_bytes(
                     url,
                     max_bytes=MAX_JSON_BYTES,
-                    headers=self._auth_headers(),
+                    headers=req_headers,
                     allow_loopback=True,
                     allow_redirects=False,
                     media_mode=False,
                     timeout=self.timeout,
+                    method=method,
+                    body=body,
                 )
             except HTTPStatusError as exc:
                 secrets_tuple = self._extra_secrets()
@@ -496,6 +573,7 @@ class DokiToolClient:
                     exc.body, exc.status, extra_secrets=secrets_tuple
                 )
                 if exc.status == 401:
+                    self._coop_state.invalidate_youtube_context(self.api_base)
                     self._trip_auth_circuit(code, message)
                     raise DokiToolAuthError(
                         401,
@@ -586,6 +664,19 @@ class DokiToolClient:
                 )
             return payload
 
+    def api_get(self, path_and_query: str) -> dict[str, Any]:
+        return self._api_request("GET", path_and_query, allowed_paths=_VALID_API_PATHS)
+
+    def api_post(self, path_and_query: str, json_body: dict[str, Any]) -> dict[str, Any]:
+        raw_body = json.dumps(json_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return self._api_request(
+            "POST",
+            path_and_query,
+            allowed_paths=_VALID_POST_API_PATHS,
+            body=raw_body,
+            content_type="application/json",
+        )
+
     def list_platforms(self) -> dict[str, Any]:
         qs = urllib.parse.urlencode({"schema_version": SCHEMA_VERSION})
         return self.api_get(f"/api/platforms?{qs}")
@@ -642,7 +733,26 @@ class DokiToolClient:
                 return copy.deepcopy(flight.payload)
         qs = urllib.parse.urlencode(params)
         try:
-            payload = self.api_get(f"/api/parse?{qs}")
+            payload: dict[str, Any] | None = None
+            detected = detect_cooperative_platform(cleaned)
+            if detected is not None:
+                det_plat, det_target = detected
+                if should_enable_cooperative_parse(
+                    client_parse_mode=self.client_parse_mode,
+                    api_base=self.api_base,
+                    has_token=self.has_token,
+                    requested_platform=norm_platform,
+                    detected_platform=det_plat,
+                ):
+                    try:
+                        if det_plat == "youtube" and isinstance(det_target, YouTubeTarget):
+                            payload = parse_youtube_cooperative(self, det_target, self._coop_state, debug=debug)
+                        elif det_plat == "tiktok" and isinstance(det_target, TikTokTarget):
+                            payload = parse_tiktok_cooperative(self, det_target, debug=debug)
+                    except CooperativeFallback:
+                        payload = None
+            if payload is None:
+                payload = self.api_get(f"/api/parse?{qs}")
         except BaseException as exc:
             if flight is not None:
                 flight.error = exc
@@ -735,11 +845,30 @@ class DokiToolClient:
             self.invalidate_parse_cache(source_url)
         if isinstance(item_resolve_url, str) and item_resolve_url.strip():
             return self.resolve(item_resolve_url)
+        target_url = fallback_url or source_url
+        data_platform = str(data.get("platform") or "").strip().lower()
+        if target_url:
+            detected = detect_cooperative_platform(target_url)
+            if detected is not None:
+                det_plat, det_target = detected
+                if (not data_platform or data_platform == det_plat) and should_enable_cooperative_parse(
+                    client_parse_mode=self.client_parse_mode,
+                    api_base=self.api_base,
+                    has_token=self.has_token,
+                    requested_platform=data_platform or None,
+                    detected_platform=det_plat,
+                ):
+                    try:
+                        if det_plat == "youtube" and isinstance(det_target, YouTubeTarget):
+                            return parse_youtube_cooperative(self, det_target, self._coop_state, debug=False)
+                        if det_plat == "tiktok" and isinstance(det_target, TikTokTarget):
+                            return parse_tiktok_cooperative(self, det_target, debug=False)
+                    except CooperativeFallback:
+                        pass
         refresh_url = data.get("refresh_url")
         if isinstance(refresh_url, str) and refresh_url.strip():
             rel = _validate_api_relative_path(refresh_url, required_path="/api/parse", require_query=True)
             return self.api_get(rel)
-        target_url = fallback_url or source_url
         if target_url:
             return self.parse(target_url, bypass_cache=True)
         raise DokiToolAPIError(400, "REFRESH_UNAVAILABLE", "No resolve_url, refresh_url, or source_url available")

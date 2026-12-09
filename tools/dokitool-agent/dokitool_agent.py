@@ -81,10 +81,17 @@ def create_client(
     timeout: float = 60.0,
     max_retries: int = 3,
     no_proxy: bool = False,
+    client_parse_mode: str | None = None,
 ) -> DokiToolClient:
     """Create an env-authenticated DokiToolClient using DOKITOOL_API_BASE/DOKITOOL_API_TOKEN."""
     resolved_base = api_base or os.environ.get("DOKITOOL_API_BASE", DEFAULT_API_BASE)
-    return DokiToolClient(api_base=resolved_base, timeout=timeout, max_retries=max_retries, no_proxy=no_proxy)
+    return DokiToolClient(
+        api_base=resolved_base,
+        timeout=timeout,
+        max_retries=max_retries,
+        no_proxy=no_proxy,
+        client_parse_mode=client_parse_mode,
+    )
 
 
 def create_mcp_server(
@@ -92,6 +99,7 @@ def create_mcp_server(
     api_base: str | None = None,
     timeout: float = 60.0,
     no_proxy: bool = False,
+    client_parse_mode: str | None = None,
     allow_write: bool = False,
     output_dir: str | Path | None = None,
     allow_ffmpeg: bool = False,
@@ -99,7 +107,12 @@ def create_mcp_server(
     max_concurrency: int = DEFAULT_MCP_MAX_CONCURRENCY,
 ) -> DokiToolMCPServer:
     """Create a read-only-by-default stdio MCP server (writes/ffmpeg require explicit opt-in)."""
-    client = create_client(api_base=api_base, timeout=timeout, no_proxy=no_proxy)
+    client = create_client(
+        api_base=api_base,
+        timeout=timeout,
+        no_proxy=no_proxy,
+        client_parse_mode=client_parse_mode,
+    )
     resolved_out = Path(output_dir) if output_dir is not None else None
     return DokiToolMCPServer(
         client,
