@@ -8,9 +8,9 @@
  * frozen gateway exclusion for `xhs.com`).
  */
 import {
-  matchPlatformDomainHost,
-  type PlatformId,
-} from "./platformDomains";
+  matchWebPlatformDomainHost,
+  type WebPlatformId,
+} from "../utils/webPlatformDomains";
 import {
   DEFAULT_MAX_SCAN_CHARS,
   DEFAULT_MAX_SCAN_LINES,
@@ -33,7 +33,7 @@ export type BatchUrlWarningCode =
 
 export interface BatchExtractedItem {
   url: string;
-  platform: PlatformId | "generic";
+  platform: WebPlatformId | "generic";
   platformLabel: string;
   dedupeKey: string;
   youtubeVideoId?: string;
@@ -243,7 +243,7 @@ function extractYouTubeId(url: URL): string | undefined {
   return YOUTUBE_VIDEO_ID_RE.test(candidate) ? candidate : undefined;
 }
 
-function fallbackDedupeKey(platform: PlatformId | "generic", url: URL): string {
+function fallbackDedupeKey(platform: WebPlatformId | "generic", url: URL): string {
   const host = url.hostname.toLowerCase();
   const cleanPath =
     url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : "/";
@@ -265,7 +265,7 @@ function fallbackDedupeKey(platform: PlatformId | "generic", url: URL): string {
 }
 
 function analyzePlatformUrl(
-  platform: PlatformId,
+  platform: WebPlatformId,
   url: URL,
 ): {
   dedupeKey: string;
@@ -475,6 +475,47 @@ function analyzePlatformUrl(
       return { dedupeKey: fallbackDedupeKey(platform, url), warnings };
     }
 
+    case "jimeng": {
+      if (
+        segments.length >= 2 &&
+        segments[0].toLowerCase() === "s" &&
+        /^[A-Za-z0-9_-]{4,64}$/.test(segments[1])
+      ) {
+        return { dedupeKey: `jimeng:short:${host}:${segments[1]}`, warnings };
+      }
+      if (
+        segments.length >= 3 &&
+        segments[0].toLowerCase() === "ai-tool" &&
+        segments[1].toLowerCase() === "work-detail" &&
+        /^\d{15,22}$/.test(segments[2])
+      ) {
+        return { dedupeKey: `jimeng:item:${host}:${segments[2]}`, warnings };
+      }
+      const qId =
+        url.searchParams.get("id")?.trim() ||
+        url.searchParams.get("item_id")?.trim() ||
+        url.searchParams.get("work_id")?.trim() ||
+        url.searchParams.get("published_item_id")?.trim() ||
+        "";
+      if (/^\d{15,22}$/.test(qId)) {
+        return { dedupeKey: `jimeng:item:${host}:${qId}`, warnings };
+      }
+      warnings.push("likely_feed_or_profile");
+      return { dedupeKey: fallbackDedupeKey(platform, url), warnings };
+    }
+
+    case "doubao": {
+      if (
+        segments.length === 2 &&
+        segments[0].toLowerCase() === "thread" &&
+        /^[A-Za-z0-9_-]{8,64}$/.test(segments[1])
+      ) {
+        return { dedupeKey: `doubao:thread:${segments[1]}`, warnings };
+      }
+      warnings.push("likely_feed_or_profile");
+      return { dedupeKey: fallbackDedupeKey(platform, url), warnings };
+    }
+
     default: {
       if (segments.length === 0 && !url.search) {
         warnings.push("likely_feed_or_profile");
@@ -492,7 +533,7 @@ export function matchBatchCandidateUrl(
   const { parsed, cleanUrl } = checked;
   const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
 
-  const spec = matchPlatformDomainHost(host);
+  const spec = matchWebPlatformDomainHost(host);
   if (spec) {
     const analyzed = analyzePlatformUrl(spec.id, parsed);
     return {

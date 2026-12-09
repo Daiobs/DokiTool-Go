@@ -27,7 +27,7 @@ const BUSINESS_SCAN_DIRS = [
 ];
 
 const KNOWN_PLATFORM_LITERALS =
-  "bilibili|youtube|douyin|xiaohongshu|weibo|kuaishou|pipixia|pipigx|zuiyou|pinterest|tiktok|x|instagram|facebook|tumblr|toutiao";
+  "bilibili|youtube|douyin|xiaohongshu|weibo|kuaishou|pipixia|pipigx|zuiyou|pinterest|tiktok|jimeng|doubao|x|instagram|facebook|tumblr|toutiao";
 
 const PLATFORM_HARDCODE_PATTERNS = [
   {

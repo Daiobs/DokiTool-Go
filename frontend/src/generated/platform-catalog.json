@@ -114,6 +114,26 @@
         ]
       },
       {
+        "id": "jimeng",
+        "name": "即梦",
+        "site_url": "https://jimeng.jianying.com/",
+        "icon": "jimeng",
+        "capabilities": [
+          "video",
+          "image"
+        ]
+      },
+      {
+        "id": "doubao",
+        "name": "豆包",
+        "site_url": "https://www.doubao.com/",
+        "icon": "doubao",
+        "capabilities": [
+          "video",
+          "image"
+        ]
+      },
+      {
         "id": "x",
         "name": "X",
         "site_url": "https://x.com/",

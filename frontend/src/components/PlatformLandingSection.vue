@@ -278,7 +278,7 @@ const onRouteLinkClick = (
           @click="onRouteLinkClick($event, null)"
           class="px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium text-indigo-600 dark:text-indigo-400 hover:underline"
         >
-          {{ isEn ? "All 16 Platforms →" : "全部 16 平台 →" }}
+          {{ isEn ? "All 18 Platforms →" : "全部 18 平台 →" }}
         </a>
       </div>
     </div>

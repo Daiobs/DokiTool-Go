@@ -12,6 +12,8 @@ export const CORE_PLATFORM_IDS = [
   "zuiyou",
   "pinterest",
   "tiktok",
+  "jimeng",
+  "doubao",
   "x",
   "youtube",
   "instagram",

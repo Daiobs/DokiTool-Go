@@ -37,11 +37,11 @@ export function buildHomeHeadMeta(locale: AppLocale): PageHeadMeta {
   const alternates = buildHreflangAlternates(null);
 
   if (safeLocale === "en") {
-    const title = "DokiTool | Watermark-Free Video & Photo Downloader (16 Platforms)";
+    const title = "DokiTool | Watermark-Free Video & Photo Downloader (18 Platforms)";
     const description =
-      "Free zero-cookie share-link parser for Douyin (4K pure web), YouTube (4K60 lossless mux & bilingual subtitles via Chrome MV3 extension), Bilibili, Xiaohongshu, TikTok, X, Instagram, Kuaishou, Weibo, Pinterest, Toutiao, Pipixia, Pipigx, Zuiyou, Facebook, and Tumblr.";
+      "Free zero-cookie share-link parser for Douyin (4K pure web), YouTube (4K60 lossless mux & bilingual subtitles via Chrome MV3 extension), Bilibili, Xiaohongshu, TikTok, Jimeng, Doubao, X, Instagram, Kuaishou, Weibo, Pinterest, Toutiao, Pipixia, Pipigx, Zuiyou, Facebook, and Tumblr.";
     const ogDescription =
-      "Zero-cookie browser-direct video, album, live photo, and subtitle parser across 16 platforms with Douyin 4K pure-web downloads and YouTube 4K60 Chrome MV3 lossless muxing.";
+      "Zero-cookie browser-direct video, album, live photo, and subtitle parser across 18 platforms with Douyin 4K pure-web downloads and YouTube 4K60 Chrome MV3 lossless muxing.";
     return {
       locale: "en",
       htmlLang: "en",
@@ -49,7 +49,7 @@ export function buildHomeHeadMeta(locale: AppLocale): PageHeadMeta {
       title,
       description,
       keywords:
-        "DokiTool,video downloader,watermark-free video parser,Douyin 4K,YouTube 4K60,Bilibili 1080p DASH,Xiaohongshu Live Photo,TikTok,X,Instagram,Kuaishou,Weibo,Pinterest,Toutiao,Pipixia,Pipigx,Zuiyou,Facebook,Tumblr",
+        "DokiTool,video downloader,watermark-free video parser,Douyin 4K,YouTube 4K60,Bilibili 1080p DASH,Xiaohongshu Live Photo,TikTok,Jimeng,Doubao,X,Instagram,Kuaishou,Weibo,Pinterest,Toutiao,Pipixia,Pipigx,Zuiyou,Facebook,Tumblr",
       canonical,
       ogDescription,
       ogImageAlt:
@@ -85,9 +85,9 @@ export function buildHomeHeadMeta(locale: AppLocale): PageHeadMeta {
 
   const title = "DokiTool | 免费无水印视频与图集下载 - 抖音/小红书/B站/YouTube";
   const description =
-    "DokiTool 零 Cookie 多平台分享链接解析工具：抖音 4K 无水印原画纯网页开箱即用，YouTube 4K60 官方 Chrome MV3 扩展无损合流与双语字幕导出，覆盖快手、B站、小红书、今日头条、微博、皮皮虾、皮皮搞笑、最右、Pinterest、TikTok、X、Instagram、Facebook 和 Tumblr。";
+    "DokiTool 零 Cookie 多平台分享链接解析工具：抖音 4K 无水印原画纯网页开箱即用，YouTube 4K60 官方 Chrome MV3 扩展无损合流与双语字幕导出，覆盖快手、B站、小红书、今日头条、微博、皮皮虾、皮皮搞笑、最右、Pinterest、TikTok、即梦、豆包、X、Instagram、Facebook 和 Tumblr。";
   const ogDescription =
-    "零 Cookie 多平台分享链接解析工具：抖音 4K 无水印纯网页直下、YouTube 4K60 扩展无损合流与双语字幕，支持 16 大平台视频与图集直连下载。";
+    "零 Cookie 多平台分享链接解析工具：抖音 4K 无水印纯网页直下、YouTube 4K60 扩展无损合流与双语字幕，支持 18 大平台视频与图集直连下载。";
   return {
     locale: "zh-CN",
     htmlLang: "zh-CN",
@@ -95,7 +95,7 @@ export function buildHomeHeadMeta(locale: AppLocale): PageHeadMeta {
     title,
     description,
     keywords:
-      "DokiTool,分享链接解析,视频解析,图片解析,抖音4K无水印,YouTube 4K60,抖音,快手,B站,小红书,今日头条,微博,皮皮虾,皮皮搞笑,最右,Pinterest,TikTok,X,YouTube,Instagram,Facebook,Tumblr",
+      "DokiTool,分享链接解析,视频解析,图片解析,抖音4K无水印,YouTube 4K60,抖音,快手,B站,小红书,今日头条,微博,皮皮虾,皮皮搞笑,最右,Pinterest,TikTok,即梦,豆包,X,YouTube,Instagram,Facebook,Tumblr",
     canonical,
     ogDescription,
     ogImageAlt:
@@ -118,7 +118,7 @@ export function buildHomeHeadMeta(locale: AppLocale): PageHeadMeta {
           name: "DokiTool",
           url: canonical,
           description:
-            "支持抖音、快手、B站、小红书、今日头条、微博、皮皮虾、皮皮搞笑、最右、Pinterest、TikTok、X、YouTube、Instagram、Facebook 和 Tumblr 的分享链接解析、资源预览与浏览器直连下载。",
+            "支持抖音、快手、B站、小红书、今日头条、微博、皮皮虾、皮皮搞笑、最右、Pinterest、TikTok、即梦、豆包、X、YouTube、Instagram、Facebook 和 Tumblr 的分享链接解析、资源预览与浏览器直连下载。",
           applicationCategory: "MultimediaApplication",
           operatingSystem: "Web",
           isAccessibleForFree: true,
@@ -293,6 +293,8 @@ const FALLBACK_PLATFORM_NAMES: Readonly<
   zuiyou: { zh: "最右", en: "Zuiyou" },
   pinterest: { zh: "Pinterest", en: "Pinterest" },
   tiktok: { zh: "TikTok", en: "TikTok" },
+  jimeng: { zh: "即梦", en: "Jimeng" },
+  doubao: { zh: "豆包", en: "Doubao" },
   x: { zh: "X (Twitter)", en: "X (Twitter)" },
   youtube: { zh: "YouTube", en: "YouTube" },
   instagram: { zh: "Instagram", en: "Instagram" },
@@ -590,7 +592,7 @@ export function buildBatchHeadMeta(locale: AppLocale): PageHeadMeta {
   if (safeLocale === "en") {
     const title = "DokiTool Batch Parser | Parse Up to 8 Share Links Sequentially";
     const description =
-      "Paste up to 8 share links or messy app share snippets from Douyin, Xiaohongshu, YouTube, Bilibili, TikTok, X, Instagram, and 16 supported platforms. Sequential rate-limit-aware parsing, per-item status & retry, one-click link export, and official Chrome MV3 extension handoff.";
+      "Paste up to 8 share links or messy app share snippets from Douyin, Xiaohongshu, YouTube, Bilibili, TikTok, Jimeng, Doubao, X, Instagram, and 18 supported platforms. Sequential rate-limit-aware parsing, per-item status & retry, one-click link export, and official Chrome MV3 extension handoff.";
     const ogDescription =
       "Free zero-cookie batch media link parser (up to 8 links per batch): auto-heals wrapped share links, keeps independent status per item, exports clean URLs, and pairs with the official Chrome extension.";
     return {

@@ -15,9 +15,9 @@
  *   over unrelated links (e.g., ads or profiles before the media share link).
  */
 import {
-  PLATFORM_DOMAIN_SPECS,
-  matchPlatformDomainHost,
-} from "../core/platformDomains";
+  WEB_PLATFORM_DOMAIN_SPECS,
+  matchWebPlatformDomainHost,
+} from "./webPlatformDomains";
 
 export const ZERO_WIDTH_RE = /[\u200B-\u200D\u200E\u200F\u2060\uFEFF]/g;
 export const MAX_HEALED_LINE_LENGTH = 4096 as const;
@@ -41,7 +41,7 @@ function escapeRegExp(value: string): string {
 function buildPlatformHostPattern(): string {
   const exact: string[] = [];
   const suffixes: string[] = [];
-  for (const spec of PLATFORM_DOMAIN_SPECS) {
+  for (const spec of WEB_PLATFORM_DOMAIN_SPECS) {
     for (const d of spec.exactDomains ?? []) {
       exact.push(d.toLowerCase());
     }
@@ -84,7 +84,7 @@ const LINE_ENDS_WITH_URL_RE = new RegExp(
 const PURE_URL_CONTINUATION_LINE_RE =
   /^[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+$/;
 const PATH_COLLECTION_TAIL_RE =
-  /\/(?:item|explore|video|note|slides|status|pin|p|reel|reels|tv|shorts|detail|v)\/$/i;
+  /\/(?:item|explore|video|note|slides|status|pin|p|reel|reels|tv|shorts|detail|v|work-detail|thread|s)\/$/i;
 
 const SIMPLE_TRAILING_PUNCT = new Set([
   ".",
@@ -335,7 +335,7 @@ function normalizeCandidate(candidate: string): string | null {
 function isPreferredPlatformHost(urlStr: string): boolean {
   try {
     const host = new URL(urlStr).hostname.toLowerCase().replace(/\.+$/, "");
-    return matchPlatformDomainHost(host) !== null;
+    return matchWebPlatformDomainHost(host) !== null;
   } catch {
     return false;
   }

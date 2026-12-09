@@ -47,6 +47,8 @@ const CORE_PLATFORM_LABEL_MAP = new Map<string, string>([
   ["xiaohongshu", "小红书"],
   ["pinterest", "Pinterest"],
   ["tiktok", "TikTok"],
+  ["jimeng", "即梦"],
+  ["doubao", "豆包"],
   ["x", "X / Twitter"],
   ["youtube", "YouTube"],
   ["instagram", "Instagram"],

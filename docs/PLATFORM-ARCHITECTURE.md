@@ -1,6 +1,6 @@
 # 多平台能力架构、执行路由与新平台准入规范
 
-本文档定义 DokiTool 的多平台长期架构基线、六维解耦模型、16 核心平台与 Tier-2 静态能力档案、三层平台观测体系，以及未来新增平台的统一准入流程与能力卡规范。
+本文档定义 DokiTool 的多平台长期架构基线、六维解耦模型、18 核心平台与 Tier-2 静态能力档案、三层平台观测体系，以及未来新增平台的统一准入流程与能力卡规范。
 
 > **文档边界说明**：
 > - 本文档既沉淀**当前已实现基线（`v0.1.16`）**，也明确保留**远期可演进方向**（如多区域拉取节点、可选网络出口与定期跨出口观测）。
@@ -67,17 +67,17 @@ flowchart TB
 | 约束项 | 性质 | 精确边界说明 |
 | --- | --- | --- |
 | **零服务端媒体中转** | 项目核心红线 | 自 `v4.6.0` 彻底移除 `/api/media/weibo` 后，服务端不代理任何完整媒体下载流；仅保留受控的容器头/体积有限 Range 探测（`probe.go` 上限 `1 MiB`、前缀 `64 KiB`、`<= 12` 请求）。 |
-| **绝不借用用户浏览器登录态** | 项目核心红线 | 「零 Cookie 原则」的产品含义是**不依赖用户的第三方平台登录态、不获取用户登录凭据**，而非禁止所有符合访问授权的服务端匿名会话与必要协议状态。扩展禁止申请 `cookies` 权限，全部 16 核心平台白名单下载与协同请求在 `offscreen` 内强制 `credentials: "omit"` 并由隔离 DNR 规则剥离 `Cookie`/`Origin`。服务端独立内存匿名访客票据（微博 `SUB/SUBP`、头条即弃 `ttwid`）仅由服务端匿名生成，与用户账号完全隔离。 |
-| **Tier-2 非白名单原生移交边界** | 权限权衡边界 | 为坚持不申请 `<all_urls>`，不在 16 核心平台白名单内的 Tier-2 长尾渐进式单文件直链交由 `chrome.downloads.download` 原生下载（扩展不代理请求、不读响应体；原生 HTTP(S) 下载遵循 Chrome 自身下载会话行为）。 |
+| **绝不借用用户浏览器登录态** | 项目核心红线 | 「零 Cookie 原则」的产品含义是**不依赖用户的第三方平台登录态、不获取用户登录凭据**，而非禁止所有符合访问授权的服务端匿名会话与必要协议状态。扩展禁止申请 `cookies` 权限，白名单下载与协同请求在 `offscreen` 内强制 `credentials: "omit"` 并由隔离 DNR 规则剥离 `Cookie`/`Origin`。服务端独立匿名访客票据（微博内存 `SUB/SUBP`、头条与豆包单次按需即弃 `ttwid`）仅由服务端匿名生成，与用户账号完全隔离。 |
+| **Tier-2 非白名单原生移交边界** | 权限权衡边界 | 为坚持不申请 `<all_urls>`，不在扩展白名单内的渐进式单文件直链（含纯网页免扩展直下的新核心平台与 Tier-2 长尾站点）交由 `chrome.downloads.download` 原生下载（扩展不代理请求、不读响应体；原生 HTTP(S) 下载遵循 Chrome 自身下载会话行为）。 |
 | **扩展最小显式权限与白名单隔离** | 商店规范 + 构建门禁 | `frontend/scripts/build-extension.mjs` 强制锁死 7 项权限并禁用 `cookies`/`webRequest`/`webRequestBlocking`/`scripting`/`debugger`/全局 `declarativeNetRequest`/`<all_urls>`/`content_scripts`。**白名单物理隔离（已落地）**：客户端解析域权限声明在独立的 `CLIENT_PARSE_PAGE_HOST_PERMISSIONS`（合并 TikTok `www/vm/vt/m.tiktok.com` 与 YouTube `youtube.com`/`www.youtube.com`/`*.youtube.com`），仅并入 `manifest.host_permissions`，与媒体下载白名单（`PRODUCTION_HOST_PERMISSIONS` / `isWhitelistedMediaUrl` / `CDN_REQUEST_DOMAINS`）完全物理隔离，防止解析域污染媒体直下白名单。 |
 | **MV3 静态合规（无远程代码执行）** | 浏览器与商店硬约束 | 禁止 `eval`、`new Function` 与拉取远程 JS 执行；采用「客户端零 Cookie 取数 → 服务端 `finalize` 校验与规范化」协同架构，避免双端维护完整解析器。 |
 | **浏览器 Fetch 沙箱限制** | WHATWG Fetch 规范硬约束 | ① `fetch(..., { redirect: "manual" })` 跨源返回 `opaqueredirect`，JS 不可读 `Location`——因此扩展短链与 `/aweme/v1/play/` 使用 `redirect: "follow"` 并在落点后严格校验 `response.url` 域名白名单，但**明确不宣称事后落点检查等价于服务端逐跳事前 SSRF 校验**；② `Set-Cookie` 为 forbidden response-header，扩展零 Cookie `fetch` 无法构建类似 Go 的隔离匿名 `CookieJar`（这是微博不宜迁入零 Cookie 扩展解析的底层原因）；③ 扩展 `fetch()` 固定发送 `Sec-Fetch-Mode: cors`/`Sec-Fetch-Dest: empty`，无法伪造浏览器顶级导航头。 |
 
 ---
 
-## 三、静态能力档案：16 核心平台 + Tier-2 基线（`v0.1.16`）
+## 三、静态能力档案：18 核心平台 + Tier-2 基线（`v0.1.16`+）
 
-唯一目录真值表：`backend/config/platforms.json`（11 默认 + 5 `optional` = 16 核心平台）；准入分池真值：`backend/internal/api/platform_traits.go`。
+唯一目录真值表：`backend/config/platforms.json`（13 默认 + 5 `optional` = 18 核心平台）；准入分池真值：`backend/internal/api/platform_traits.go`。
 
 | 平台 ID | 目录级别 / 池 | 解析引擎与协议路径 | 会话 / 出口 / 传输 | 媒体源增强与交付边界 | 备注与当前约束 |
 | --- | --- | --- | --- | --- | --- |
@@ -92,12 +92,14 @@ flowchart TB
 | `zuiyou` | 默认 / `fast` | Go 原生（视频/图片）；`PreparePublic` 升 HTTPS | 零 Cookie | 图片 `allowed`；视频可选 `tbvideo` 或新标签页保存 | 仅公开分享帖 |
 | `pinterest` | 默认 / `fast` | Go 原生；`pin.it` `<= 3` 跳 + 免鉴权 `PinResource/get/` | 零 Cookie | `*.pinimg.com` 无 CORS：静图/MP4 扩展逐项直下、Web 单项新标签页保存；`v1.pinimg.com` 自适应 HLS（MPEG-TS / `.cmfv`）由扩展 `Offscreen` + `Mediabunny` 无损封装 MP4 | 静图、MP4 视频、Story Pin 图集与自适应 HLS 视频 |
 | `tiktok` | 默认 / `fast` | **双路径并存**：① **服务端原生 Go 解析（`GET /api/parse`）**：短链（5 域白名单 + 1h LRU）→ 水合页 → Photo 零 302 / Video `play302`（现有原生服务端能力，后续重点持续提升实际可用性、降低扩展依赖）；<br>② **扩展协同补充路径（`v0.1.0+` `tiktok_parse`，Route C+）**：扩展 Offscreen 零 Cookie 展短链 + 水合（`<= 4 MiB`）+ Photo 零 302 / Video 并发 `play302`（`<= 4` 档，DNR `1010`/`1011`）→ `POST /api/tiktok/finalize`（服务端纯 CPU 零出站校验与 `unified-v1` 规范化，不入缓存） | 零用户登录态；扩展独立解析域权限（`CLIENT_PARSE_PAGE_HOST_PERMISSIONS`，与媒体下载白名单物理隔离）；服务端可选 `DOKITOOL_TIKTOK_PROXY_URL` + `-tiktok-page-transport` + 6 RPM 护栏 | 图/封面/配乐 `allowed`；视频 `blocked`（扩展 DNR `1009`，拒 `webapp-prime`/`tt_chain_token`） | 云机房直连 `GET /api/parse` 易遇 `SlardarWAF`（`403 UPSTREAM_BLOCKED`）；无扩展或旧版扩展（缺少 `tiktok_parse`）先试服务端，仅在服务端 TikTok 访问受限（`UPSTREAM_BLOCKED`）或未配置直连解析时精准引导安装/升级扩展，不误归因无效链接或已删作品；扩展协同依赖用户本机可访问 TikTok 的网络出口，不构成全出口可用性承诺 |
+| `jimeng` | 默认 / `fast` | Go 原生；`/s/` 精确同域 `<= 3` 跳展开 → 公开 `mweb/v1/mget_item_info` + 按需 `community/v1/mget_item_info` 互补覆盖 5 类公开形态（8011/210/53/9/109）；同源兼容海外 `dreamina.capcut.com` 公开分享页 SSR `__MODERN_ROUTER_DATA__` | 零 Cookie；精确域名白名单（`jimeng.jianying.com`、`dreamina.capcut.com`）；内置 HTTP 200 空响应 `bdms` 风控守卫 | 原画视频与无损 PNG 原图优先，原字节保留原生元数据（如 `TC260:AIGC`），不做水印/标识增删；`vlabvod.com`/`byteimg.com`/`tiktokcdn.com`/`ibyteimg.com` 均原生支持 `no-referrer` + CORS，`browser_fetch: "allowed"` 纯网页免扩展直下（扩展零变动） | 仅公开作品；不存在/私密/失效 Fail-Closed |
+| `doubao` | 默认 / `fast` | Go 原生；主路纯 L0 按前缀直调公开 JSON API（`x*`/`w*`/`c*`/`d*`/mobile，免疫机房 SSR 空壳），仅在可重试传输异常时回退双形态 SSR；严格限定 `user_type == 2` AI 成品并隔离 `user_type == 1` 用户参考图附件与 `10010` 缩略图镜像 | 主解析零 Cookie；仅当需调用 `get_play_info`（视频 7 天 H.264 刷新）或 `refresh_file_url`（`p11` 冷节点 / 过期封面与图片刷新）时单次按需获取隔离匿名 `ttwid`（零跨请求 CookieJar、零会话轮换） | AI 生图首选原生无可见水印 PNG 原图（`image_ori_raw`），`p11` 冷节点刷新后优先前置非冷节点双线备份；视频以 `get_play_info` H.264 为主并保留未过期更高像素 SSR 流，原生无标识优先、仅有平台原版流则原样交付；`browser_fetch: "allowed"` 纯网页免扩展直下（扩展零变动） | 精确限 `/thread/<token>`；失效（如 `621000008`）、企业内部分享、纯文对话与非 `/thread/` 路由 Fail-Closed；`c*`/`d*` 公开零流通按降级兼容/Fail-Closed 处理 |
 | `x` | 可选 / `slow` | Stage 1 官方免登录 Syndication → Stage 2 `yt-dlp`（5 提取器，内置 `DRMConfirmed` 格式守门）→ 可选 `-x-tombstone-fallback=fxtwitter`（默认 `off`） | 零 Cookie；`t.co` 受控单跳 | `*.twimg.com` MP4 直链 Web/扩展均可；`video.twimg.com` 分离音视频自适应 HLS（fMP4 `.m4s`）由扩展 `Offscreen` + `Mediabunny` 无损封装 MP4 | 纯文推文返回 `NO_MEDIA`；DRM 保护流显式识别并阻断 |
 | `youtube` | 可选 / `slow` + `ejs` | **扩展有限协同主路**：3 路并发预取（`/api/youtube/context` + `sw.js_data` + `oembed`）→ 零 Cookie `TVHTML5` `player`（DNR `1001`）→ `POST /api/youtube/finalize`（服务端无权限 Deno+EJS 解算，不入缓存）；`DOKITOOL_YTDLP_YOUTUBE_ENABLED` 默认 `false` | 零 Cookie；DNR `1001/1002` | 分离高画质统一走 `dashMuxEngine` 两阶段 OPFS 无损合流（`mp4`/`webm`，AV1 MP4 自动补齐 `av1C` `configOBUs` 兼容 Apple VideoToolbox，单任务并发预算 `8 MiB × 4` + `4 MiB × 2` `<= 6` 连接，低配额 `< 2.2×` 自动降级原生 Offscreen `1×` 64 MiB 大缓存拉取；历史 `GM_xmlhttpRequest` 油猴兼容层已退役）；纯客户端 VTT/SRT/双语字幕 | 生产标准配置下外部直调 `GET /api/parse` 返回 `503 SERVICE_NOT_CONFIGURED`，已明确作为扩展优先协同范例 |
 | `instagram` | 可选 / `slow` | 3 级引擎：`yt-dlp` + 零 Cookie 原生 Embed（非 Reel 并发补图集）+ 零 Cookie 原生 GraphQL | 零 Cookie | `*.cdninstagram.com` / `*.fbcdn.net`（含 DASH `mux`） | Stories 与私密帖返回 `UPSTREAM_BLOCKED` |
 | `facebook` | 可选 / `slow` | `ytgeneric` 表驱动（`facebook` / `facebook:reel`） | 零 Cookie；仅 `www.facebook.com` | `*.fbcdn.net` MP4 | `fb.watch` 提示浏览器展开 |
 | `tumblr` | 可选 / `slow` | `ytgeneric` 表驱动（`Tumblr`，单帖 `<= 4` 视频） | 零 Cookie | `*.media.tumblr.com` MP4 | 仅公开视频帖 |
-| **Tier-2（`ytdlp_generic`）** | 可选 / `generic_slow` | `generic_named.go`：`--use-extractors default,-generic,-<core16>...`；仅 `GET /api/parse` 且 `platform=all`/省略，并发 `2`，缓存 `<= 60s`，不进 `/api/platforms` | 零 Cookie；公网 DNS 防 SSRF；禁 `--impersonate`；仅音视频 | 非白名单 `direct_file` 交原生 `chrome.downloads`；非白名单 HLS/合流/ZIP 拒代理给外链 | 非对外 SLA；代表哨兵样本 `dailymotion`/`vimeo`/`soundcloud`；严格排除全部 16 核心平台及子提取器 |
+| **Tier-2（`ytdlp_generic`）** | 可选 / `generic_slow` | `generic_named.go`：`--use-extractors default,-generic,-<core18>...`；仅 `GET /api/parse` 且 `platform=all`/省略，并发 `2`，缓存 `<= 60s`，不进 `/api/platforms` | 零 Cookie；公网 DNS 防 SSRF；禁 `--impersonate`；仅音视频 | 非白名单 `direct_file` 交原生 `chrome.downloads`；非白名单 HLS/合流/ZIP 拒代理给外链 | 非对外 SLA；代表哨兵样本 `dailymotion`/`vimeo`/`soundcloud`；严格排除全部 18 核心平台及子提取器 |
 
 ---
 

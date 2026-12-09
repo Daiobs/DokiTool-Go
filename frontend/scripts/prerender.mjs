@@ -179,7 +179,7 @@ const { getAllSsgRoutes, renderPage } = await import(
   pathToFileURL(path.join(root, '.ssg/entry-server.mjs')).href,
 );
 const routes = getAllSsgRoutes();
-assert.equal(routes.length, 38, `Expected 38 SSG routes (2 home + 2 batch + 2 extension + 16x2 platforms), got ${routes.length}`);
+assert.equal(routes.length, 42, `Expected 42 SSG routes (2 home + 2 batch + 2 extension + 18x2 platforms), got ${routes.length}`);
 
 let homeBytes = 0;
 for (const route of routes) {

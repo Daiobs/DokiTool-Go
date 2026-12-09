@@ -169,6 +169,30 @@
     <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/tiktok/" />
   </url>
   <url>
+    <loc>https://snap.dokitool.com/jimeng/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/jimeng/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/jimeng/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/jimeng/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/en/jimeng/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/jimeng/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/jimeng/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/jimeng/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/doubao/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/doubao/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/doubao/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/doubao/" />
+  </url>
+  <url>
+    <loc>https://snap.dokitool.com/en/doubao/</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/doubao/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/doubao/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://snap.dokitool.com/en/doubao/" />
+  </url>
+  <url>
     <loc>https://snap.dokitool.com/x/</loc>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://snap.dokitool.com/x/" />
     <xhtml:link rel="alternate" hreflang="en" href="https://snap.dokitool.com/en/x/" />

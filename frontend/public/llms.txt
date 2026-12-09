@@ -1,7 +1,7 @@
 # DokiTool
 
-> DokiTool (Chinese: https://snap.dokitool.com/ | English: https://snap.dokitool.com/en/) is a zero-cookie, multi-platform share-link parser and browser-direct media preview/download tool supporting 16 core platforms plus optional long-tail public sites via a unified JSON contract (v1.0).
-> Complete SSOT-generated product capability manual, 16-platform honest boundary matrix, FAQ, unified error code reference, and self-hosted / authorized MCP architecture guide: https://snap.dokitool.com/llms-full.txt
+> DokiTool (Chinese: https://snap.dokitool.com/ | English: https://snap.dokitool.com/en/) is a zero-cookie, multi-platform share-link parser and browser-direct media preview/download tool supporting 18 core platforms plus optional long-tail public sites via a unified JSON contract (v1.0).
+> Complete SSOT-generated product capability manual, 18-platform honest boundary matrix, FAQ, unified error code reference, and self-hosted / authorized MCP architecture guide: https://snap.dokitool.com/llms-full.txt
 
 ## Core Highlights & Dedicated Multilingual Pages
 
@@ -12,7 +12,7 @@
 - **Domestic Flagship — Douyin 4K Pure Web Out-of-the-Box**: https://snap.dokitool.com/douyin/ (`zh-CN`) | https://snap.dokitool.com/en/douyin/ (`en`) — watermark-free 4K original videos, HD photo albums, Live Photos, and audio directly in the browser with zero extension installation and zero cookies.
 - **Global Flagship — YouTube 4K60 Lossless Muxing & Bilingual Subtitles**: https://snap.dokitool.com/youtube/ (`zh-CN`) | https://snap.dokitool.com/en/youtube/ (`en`) — official zero-cookie Chrome side panel extension (no userscript) with two-stage OPFS + Mediabunny lossless MP4/WebM muxing and pure-client VTT/SRT single & bilingual subtitle export.
 
-## Supported Platforms (16 Core Platforms / 16 个核心平台)
+## Supported Platforms (18 Core Platforms / 18 个核心平台)
 
 Each core platform has dedicated, factual Chinese (`/<id>/`) and English (`/en/<id>/`) landing pages detailing supported formats, real resolution caps, pure-web vs Chrome MV3 extension delivery modes, and honest boundaries:
 
@@ -27,6 +27,8 @@ Each core platform has dedicated, factual Chinese (`/<id>/`) and English (`/en/<
 - Zuiyou (最右): video, image — https://snap.dokitool.com/zuiyou/ | https://snap.dokitool.com/en/zuiyou/
 - Pinterest: video (adaptive HLS lossless MP4 via extension), image (originals & Story Pins) — https://snap.dokitool.com/pinterest/ | https://snap.dokitool.com/en/pinterest/
 - TikTok: video (zero-cookie cooperative parsing & DNR direct save via extension), image (Photo Mode) — https://snap.dokitool.com/tiktok/ | https://snap.dokitool.com/en/tiktok/
+- Jimeng (即梦 / Dreamina): video (public original MP4 across template/showcase/short clips & Dreamina compatibility), image (lossless PNG originals & multi-image sets, pure web) — https://snap.dokitool.com/jimeng/ | https://snap.dokitool.com/en/jimeng/
+- Doubao (豆包): video (Seedance AI videos with expired-URL refresh), image (watermark-free original PNGs & mixed threads with user reference isolation, pure web) — https://snap.dokitool.com/doubao/ | https://snap.dokitool.com/en/doubao/
 - X (Twitter): video (progressive MP4 & adaptive HLS lossless MP4 via extension), image — https://snap.dokitool.com/x/ | https://snap.dokitool.com/en/x/
 - YouTube: video (4K60 / 8K lossless muxing & bilingual subtitle export via Chrome MV3 extension) — https://snap.dokitool.com/youtube/ | https://snap.dokitool.com/en/youtube/
 - Instagram: video (Reels & split DASH lossless mux via extension), image (Posts & Carousels) — https://snap.dokitool.com/instagram/ | https://snap.dokitool.com/en/instagram/

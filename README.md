@@ -16,7 +16,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.27.4-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.27.4" />
   <img src="https://img.shields.io/badge/Vue-3_%2B_Vite-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white" alt="Vue 3 + Vite" />
-  <img src="https://img.shields.io/badge/Platforms-16_Core_%2B_1000%2B_Long--Tail-ec4899?style=flat-square" alt="Platforms" />
+  <img src="https://img.shields.io/badge/Platforms-18_Core_%2B_1000%2B_Long--Tail-ec4899?style=flat-square" alt="Platforms" />
   <img src="https://img.shields.io/badge/Privacy-Zero--Cookie-16a34a?style=flat-square" alt="Zero-Cookie" />
   <img src="https://img.shields.io/badge/Supply_Chain-OpenSSH_Ed25519_%2B_SLSA_v1-f59e0b?style=flat-square" alt="OpenSSH Ed25519 and SLSA v1" />
   <img src="https://img.shields.io/badge/Tests-L1--L4_Regression-6366f1?style=flat-square" alt="L1-L4 Tests" />
@@ -35,7 +35,7 @@
 
 ## ✨ 核心亮点
 
-- **🌐 16 个核心平台 + 1000+ Tier-2 长尾站点**：主目录覆盖抖音、快手、B 站、小红书、今日头条、微博、皮皮虾、皮皮搞笑、最右、Pinterest、TikTok、X、YouTube、Instagram、Facebook、Tumblr；可选开启 `DOKITOOL_YTDLP_GENERIC_ENABLED` 后，未命中核心目录的合法公网链接自动走受控具名提取器隔离池（严禁盲抓 `generic`）。
+- **🌐 18 个核心平台 + 1000+ Tier-2 长尾站点**：主目录覆盖抖音、快手、B 站、小红书、今日头条、微博、皮皮虾、皮皮搞笑、最右、Pinterest、TikTok、即梦（Jimeng / Dreamina）、豆包（Doubao）、X、YouTube、Instagram、Facebook、Tumblr；可选开启 `DOKITOOL_YTDLP_GENERIC_ENABLED` 后，未命中核心目录的合法公网链接自动走受控具名提取器隔离池（严禁盲抓 `generic`）。
 - **🎬 免油猴 4K60、B 站 1080P DASH 与自适应 HLS 统一无损封装**：Chrome MV3 扩展 `v0.1.14` 采用 `sidePanel` + `background` + `offscreen` 架构（已彻底退役历史油猴/`GM_xmlhttpRequest` 兼容壳），YouTube（`MP4`/`WebM`）、B 站/Instagram DASH 与白名单自适应 HLS（Pinterest `v1.pinimg.com`、X `video.twimg.com`）共用 OPFS + `Mediabunny 1.65.2` 无损封装内核（YouTube 低磁盘配额 `< 2.2×` 时自动无缝降级 `1×` 大缓存拉取；自适应 HLS 内置 AES-128 与 DRM 阻断及任务级 2,500 请求 / 8 GiB 硬预算），连接新版扩展后 Web 端与侧边栏均可无缝委托执行，关闭侧边栏不断流。
 - **💬 纯客户端 VTT / SRT / 双语字幕导出 & Agent 语义身份刷新**：侧边栏支持单轨 VTT/SRT 转换与双语主副字幕时间轴合并；Agent CLI/MCP 支持多语种轨道筛选、时间窗/分页导出、VTT/SRT/TTML/SRV3/`json3` 转换与 403/410 语义身份守恒自动刷新，以及多模态素材包（`bundle` / `dokitool_build_bundle`）与 ASR 最小音频优先选轨，零服务端字幕代理。
 - **🚀 日本主解析 + 上海国内线路补充**：主后端与上海 `shanghai-resolver` 节点通过出站 `pull` 长轮询（`v2` 协议）协同补充抖音国内 `*.douyinvod.com` 4K 原画及可选 B 站国内线路，前端自动对多条线路并发 Range 测速择优。
@@ -49,7 +49,7 @@
 | 能力维度 | 🌐 纯 Web SPA（零安装） | 🔗 Web SPA + 已连接扩展桥接（`WEB_EXT_*`） | 🧩 Chrome MV3 侧边栏原生（`Offscreen`） | 🤖 Agent CLI & Stdio MCP（`v0.1.16`） |
 | --- | --- | --- | --- | --- |
 | **安装与依赖** | 打开网页即用 | 网页 + 解压加载 `dokitool-chrome-extension.zip`（按握手 `capabilities` 驱动能力） | 解压加载 `dokitool-chrome-extension.zip`（Chrome/Edge 116+） | Python 3.9+ 标准库（零第三方 `pip` 依赖） |
-| **16 核心平台 + 长尾站点** | 支持（16 核心 + 服务端开启时支持长尾） | 同纯 Web，且自动接管白名单防盗链直下与协同解析 | 支持（标签页自动跟随严格限 16 核心，主动输入/右键支持长尾） | 支持（受 Key `platforms` 白名单与预算控制） |
+| **18 核心平台 + 长尾站点** | 支持（18 核心 + 服务端开启时支持长尾；即梦/豆包纯网页免扩展直下） | 同纯 Web，且自动接管白名单防盗链直下与协同解析 | 支持（标签页自动跟随限已签发扩展内建目录，主动输入/右键支持即梦、豆包及长尾直下） | 支持（受 Key `platforms` 白名单与预算控制） |
 | **YouTube HD / 4K60** | 引导安装 Chrome MV3 官方扩展（纯 Web 不内置油猴） | **支持**：经 `WEB_EXT_PARSE_YOUTUBE` + `youtube_mux` / `youtube_direct` 桥接完成零 Cookie 解析与无损合流 | **内置免油猴**（`TVHTML5` + Deno 沙箱解算 + 自适应两阶段 OPFS / `1×` 降级 `Mediabunny` `MP4`/`WebM` 无损合流） | 默认跳过（YouTube 流通常绑定出口 IP，优先走扩展） |
 | **TikTok 视频 / 图文** | 优先试服务端解析；服务端遇 WAF 受限时引导安装/升级扩展 | **支持**：经 `WEB_EXT_PARSE_TIKTOK` 协同解析 + `direct_file` 走扩展 DNR `1009` 防盗链直下 | **零 Cookie 协同解析（`tiktok_parse`）+ DNR `1009` 防盗链直下** | 保留服务端 `GET /api/parse`（云机房直连可能受 WAF 限制） |
 | **B 站 / Instagram DASH 合流** | 锁定态画质预览 + 渐进式 MP4 预览与下载；预操作提示装扩展 | **支持**：同档画质折叠 + `dash_mux` 桥接至扩展 OPFS + `Mediabunny` 无损合流 | **免登录 1080P（AVC/HEVC/AV1）+ 30280 AAC 无损合流 & 独立 M4A** | 支持渐进式直链、多 P `/api/resolve` 与显式 `--allow-ffmpeg` 本地混流 |
