@@ -12,6 +12,110 @@ import {
 } from "../../utils/downloadI18n";
 import type { useVideoStore } from "../../stores/video";
 
+export const SAVE_PICKER_SPEED_TICK_MS = 500;
+export const SAVE_PICKER_SPEED_WINDOW_MS = 2_000;
+export const SAVE_PICKER_IDLE_STATUS_MS = 3_000;
+const SAVE_PICKER_BUCKET_COALESCE_MS = 50;
+
+interface SavePickerSpeedSample {
+  at: number;
+  bytes: number;
+}
+
+/**
+ * Tracks honest sliding-window live speed for streaming `showSaveFilePicker`
+ * writes while keeping cumulative `averageSpeed` separate. When chunks stop
+ * arriving, old window buckets age out and live `speed` decays cleanly to `0`.
+ */
+export function createSavePickerSpeedTracker(
+  startedAt: number,
+  options?: { windowMs?: number },
+) {
+  const safeStartedAt = Number.isFinite(startedAt) ? startedAt : 0;
+  const rawWindowMs = options?.windowMs;
+  const windowMs =
+    typeof rawWindowMs === "number" && Number.isFinite(rawWindowMs)
+      ? Math.max(200, rawWindowMs)
+      : SAVE_PICKER_SPEED_WINDOW_MS;
+  const samples: SavePickerSpeedSample[] = [];
+  let windowBytes = 0;
+  let totalLoaded = 0;
+  let lastMonotonicNow = safeStartedAt;
+  let lastReceivedAt = safeStartedAt;
+
+  function clampNow(nowMs: number): number {
+    const t =
+      Number.isFinite(nowMs) && nowMs > lastMonotonicNow
+        ? nowMs
+        : lastMonotonicNow;
+    lastMonotonicNow = t;
+    return t;
+  }
+
+  function prune(t: number): void {
+    const cutoff = t - windowMs;
+    while (samples.length > 0 && samples[0].at <= cutoff) {
+      windowBytes -= samples[0].bytes;
+      samples.shift();
+    }
+    if (windowBytes < 0 || samples.length === 0) {
+      windowBytes = 0;
+    }
+  }
+
+  function recordLoaded(loaded: number, nowMs: number): void {
+    const t = clampNow(nowMs);
+    const safeLoaded = Number.isFinite(loaded) && loaded > 0 ? loaded : 0;
+    const delta = safeLoaded - totalLoaded;
+    if (delta > 0) {
+      totalLoaded = safeLoaded;
+      lastReceivedAt = t;
+      const last = samples[samples.length - 1];
+      if (last && t - last.at < SAVE_PICKER_BUCKET_COALESCE_MS) {
+        // Keep `last.at` fixed as the bucket start timestamp so continuous
+        // high-frequency chunks still age out cleanly after `windowMs`.
+        last.bytes += delta;
+      } else {
+        samples.push({ at: t, bytes: delta });
+      }
+      windowBytes += delta;
+    }
+    prune(t);
+  }
+
+  function snapshot(nowMs: number): {
+    speed: number;
+    averageSpeed: number;
+    elapsed: number;
+    idleMs: number;
+    loaded: number;
+  } {
+    const t = clampNow(nowMs);
+    prune(t);
+    const elapsed = Math.max(0, (t - safeStartedAt) / 1000);
+    const averageSpeed =
+      totalLoaded > 0 ? totalLoaded / Math.max(0.05, elapsed) : 0;
+    const idleMs = Math.max(0, t - lastReceivedAt);
+    if (windowBytes <= 0 || samples.length === 0) {
+      return { speed: 0, averageSpeed, elapsed, idleMs, loaded: totalLoaded };
+    }
+    const windowStartMs = Math.max(safeStartedAt, t - windowMs);
+    const windowSec = Math.max(0.05, (t - windowStartMs) / 1000);
+    return {
+      speed: windowBytes / windowSec,
+      averageSpeed,
+      elapsed,
+      idleMs,
+      loaded: totalLoaded,
+    };
+  }
+
+  return {
+    recordLoaded,
+    snapshot,
+  };
+}
+
 export interface SavePickerTransferDeps {
   videoStore: ReturnType<typeof useVideoStore>;
   getLocale: () => string;
@@ -86,6 +190,12 @@ export async function tryRunSavePickerTransfer(
     new Set([url, ...(savePickerCtx?.routes ?? [])]),
   ).slice(0, 3);
   const startedAt = Date.now();
+  const speedTracker = createSavePickerSpeedTracker(startedAt);
+  let latestLoaded = 0;
+  let latestTotal = savePickerCtx?.sources?.[0]?.size_bytes ?? 0;
+  let latestTotalIsExact = false;
+  let latestPercent = 0;
+
   videoStore.updateDownload(downloadId, {
     filename: promptRes.suggestedName,
     status: "downloading",
@@ -97,9 +207,55 @@ export async function tryRunSavePickerTransfer(
     progressKind: "bytes",
     percent: 0,
     loaded: 0,
-    total: savePickerCtx?.sources?.[0]?.size_bytes ?? 0,
+    total: latestTotal,
     totalIsExact: false,
+    transferred: 0,
+    elapsed: 0,
+    speed: 0,
+    averageSpeed: 0,
   });
+
+  let ticker: ReturnType<typeof setInterval> | null = null;
+  const stopTicker = () => {
+    if (ticker !== null) {
+      clearInterval(ticker);
+      ticker = null;
+    }
+  };
+
+  const publishLiveSnapshot = (nowMs: number, fromProgress: boolean) => {
+    if (controller.signal.aborted || !ownsTask(downloadId, controller)) {
+      stopTicker();
+      return;
+    }
+    const snap = speedTracker.snapshot(nowMs);
+    const isIdle = !fromProgress && snap.idleMs >= SAVE_PICKER_IDLE_STATUS_MS;
+    const statusKey: DownloadMessageKey = isIdle
+      ? snap.loaded > 0
+        ? "status_waiting_data"
+        : "status_waiting_server"
+      : "status_save_picker_writing";
+    videoStore.updateDownload(downloadId, {
+      status: "downloading",
+      statusText: t(statusKey),
+      statusMessage: createLocalizedMessage(statusKey),
+      loaded: latestLoaded,
+      total: latestTotal,
+      totalIsExact: latestTotalIsExact,
+      transferred: latestLoaded,
+      percent: latestPercent,
+      elapsed: snap.elapsed,
+      speed: snap.speed,
+      averageSpeed: snap.averageSpeed,
+    });
+  };
+
+  controller.signal.addEventListener("abort", stopTicker, { once: true });
+  if (!controller.signal.aborted) {
+    ticker = setInterval(() => {
+      publishLiveSnapshot(Date.now(), false);
+    }, SAVE_PICKER_SPEED_TICK_MS);
+  }
 
   try {
     const result = await streamRoutesToFileHandle({
@@ -107,25 +263,28 @@ export async function tryRunSavePickerTransfer(
       routes: directRoutes,
       signal: controller.signal,
       onProgress: ({ loaded, total, totalIsExact, percent }) => {
-        if (!ownsTask(downloadId, controller)) return;
-        const elapsed = Math.max(0.05, (Date.now() - startedAt) / 1000);
-        videoStore.updateDownload(downloadId, {
-          status: "downloading",
-          statusText: t("status_save_picker_writing"),
-          statusMessage: createLocalizedMessage("status_save_picker_writing"),
-          loaded,
-          total,
-          totalIsExact: Boolean(totalIsExact),
-          transferred: loaded,
-          percent,
-          elapsed,
-          speed: loaded / elapsed,
-          averageSpeed: loaded / elapsed,
-        });
+        if (controller.signal.aborted || !ownsTask(downloadId, controller)) {
+          stopTicker();
+          return;
+        }
+        const nowMs = Date.now();
+        latestLoaded = loaded;
+        latestTotal = total;
+        latestTotalIsExact = Boolean(totalIsExact);
+        latestPercent = percent;
+        speedTracker.recordLoaded(loaded, nowMs);
+        publishLiveSnapshot(nowMs, true);
       },
     });
+    stopTicker();
     if (!ownsTask(downloadId, controller)) return true;
-    const elapsed = Math.max(0.05, (Date.now() - startedAt) / 1000);
+    if (controller.signal.aborted) {
+      throw controller.signal.reason ?? new DOMException("Aborted", "AbortError");
+    }
+    const completedAt = Date.now();
+    speedTracker.recordLoaded(result.loaded, completedAt);
+    const finalSnap = speedTracker.snapshot(completedAt);
+    const elapsed = Math.max(0.05, finalSnap.elapsed);
     deliveryTasks.delete(deliveryId);
     videoStore.updateDownload(downloadId, {
       filename: promptRes.suggestedName,
@@ -147,6 +306,7 @@ export async function tryRunSavePickerTransfer(
     );
     return true;
   } catch (err) {
+    stopTicker();
     if (!ownsTask(downloadId, controller)) return true;
     if (
       controller.signal.aborted ||
@@ -169,7 +329,11 @@ export async function tryRunSavePickerTransfer(
       savePath: undefined,
       savePathKey: undefined,
       savePathLabel: undefined,
+      speed: 0,
     });
     return false;
+  } finally {
+    controller.signal.removeEventListener("abort", stopTicker);
+    stopTicker();
   }
 }

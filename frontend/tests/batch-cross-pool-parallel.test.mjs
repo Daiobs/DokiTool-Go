@@ -1204,3 +1204,785 @@ test("R196-01: persisted storage validates TTL, clock skew, malformed JSON, stor
   safeCoord.dispose();
   coordinator.dispose();
 });
+
+test("P1-Batch429: YouTube & TikTok helpers auto-retry explicit 429/RATE_LIMITED lock-free with zero double-wait, zero double-deduction, and peer-tab race safety", async () => {
+  const clockRef = { now: 300_000 };
+  const sharedLocks = createMockWebLocks();
+  const sharedStorage = createMemoryStorage();
+  const bcHub = createMockBroadcastHub();
+
+  // Subcase 1: YouTube 429 (Retry-After: 5) releases `youtube_ejs` lock during cooldown,
+  // allows peer tab immediate lock acquisition, incurs exact 5250ms wait (0 double-wait),
+  // and keeps local pacer + persisted snapshot consistent so item #2 waits 1 full refill.
+  {
+    let lockObservedFreeDuringSleep = false;
+    let peerAcquiredLockDuringSleep = false;
+    let sleepHookFired = false;
+    const ytSleep = async (ms, signal) => {
+      if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+      if (!sleepHookFired && sharedStorage.getItem(`${BATCH_PACER_STORAGE_KEY_PREFIX}youtube_ejs`)) {
+        const snap = JSON.parse(sharedStorage.getItem(`${BATCH_PACER_STORAGE_KEY_PREFIX}youtube_ejs`));
+        if (snap.b > clockRef.now) {
+          sleepHookFired = true;
+          lockObservedFreeDuringSleep = !sharedLocks.held.has(`${BATCH_POOL_LOCK_PREFIX}youtube_ejs`);
+          await sharedLocks.request(`${BATCH_POOL_LOCK_PREFIX}youtube_ejs`, {}, async () => {
+            peerAcquiredLockDuringSleep = true;
+          });
+        }
+      }
+      clockRef.now += ms;
+      await Promise.resolve();
+    };
+
+    const pacer = createRateLimitPacer({
+      interItemGapMs: 0,
+      now: () => clockRef.now,
+      sleep: ytSleep,
+    });
+    const coordinator = createBatchPoolCoordinator({
+      pacer,
+      now: () => clockRef.now,
+      sleep: ytSleep,
+      webLocks: sharedLocks,
+      createBroadcastChannel: bcHub.factory,
+      storage: sharedStorage,
+      tabId: "yt-tab-1",
+    });
+    const extState = ref({
+      connected: true,
+      version: "0.1.14",
+      extensionId: "ihamkldlkdibleacagiejklpfofapkpo",
+      capabilities: ["youtube_parse", "tiktok_parse"],
+      useSaveFilePicker: false,
+    });
+
+    const ytCallTimes = [];
+    let ytFirst429 = true;
+    const batch = useBatchParser({
+      locale: ref("zh-CN"),
+      extensionState: extState,
+      pacer,
+      poolCoordinator: coordinator,
+      now: () => clockRef.now,
+      sleep: ytSleep,
+      pingExtension: async () => ({ ...extState.value }),
+      parseYouTubeViaExtension: async (videoId) => {
+        assert.equal(
+          sharedLocks.held.has(`${BATCH_POOL_LOCK_PREFIX}youtube_ejs`),
+          true,
+          "RPC itself must execute under exclusive youtube_ejs pool lock",
+        );
+        ytCallTimes.push({ videoId, at: clockRef.now });
+        if (videoId === "yt429aaaa01" && ytFirst429) {
+          ytFirst429 = false;
+          return {
+            ok: false,
+            status: 429,
+            code: "RATE_LIMITED",
+            retryAfterSeconds: 5,
+            error: "Too many requests",
+          };
+        }
+        clockRef.now += 100;
+        return { ok: true, data: { media: makeEnvelope(videoId, "youtube").data } };
+      },
+    });
+
+    batch.startBatch(
+      [
+        "https://youtu.be/yt429aaaa01",
+        "https://youtu.be/yt429aaaa02",
+      ].join("\n"),
+    );
+    await waitUntil(() => !batch.isRunning.value);
+
+    assert.equal(batch.stats.value.success, 2);
+    assert.equal(lockObservedFreeDuringSleep, true, "youtube_ejs lock MUST be released during 429 cooldown wait");
+    assert.equal(peerAcquiredLockDuringSleep, true, "peer tab must be able to acquire youtube_ejs lock while Tab A sleeps");
+    assert.equal(ytCallTimes.length, 3, "expected 1x 429 + 1x retry for #1 + 1x call for #2");
+    assert.equal(
+      ytCallTimes[1].at - ytCallTimes[0].at,
+      5250,
+      `YouTube 429 Retry-After=5 must wait exact 5250ms (0 double-wait), got ${ytCallTimes[1].at - ytCallTimes[0].at}ms`,
+    );
+    assert.equal(
+      ytCallTimes[2].at - ytCallTimes[1].at,
+      5200,
+      `Item #2 after 429 retry must dispatch exact 1 refillIntervalMs (5200ms) after Attempt 2 (100ms RPC + 5100ms remaining refill; no early fire, no double-deduction), got ${ytCallTimes[2].at - ytCallTimes[1].at}ms`,
+    );
+    const persistedAfter = JSON.parse(sharedStorage.getItem(`${BATCH_PACER_STORAGE_KEY_PREFIX}youtube_ejs`));
+    assert.equal(persistedAfter.t, 0, "persisted snapshot must reflect 0 tokens remaining after item #2");
+    assert.equal(persistedAfter.b, 0, "persisted blockedUntil must clear after successful consume");
+    assert.equal(sharedLocks.held.size, 0);
+    coordinator.dispose();
+  }
+
+  // Subcase 2: TikTok short Retry-After=2 (< refillIntervalMs=5200) AND omitted Retry-After
+  // both release `tiktok_finalize` lock during cooldown and incur 0 double-wait!
+  {
+    sharedStorage.map.clear();
+    clockRef.now = 400_000;
+    const lockHeldDuringTikTokSleep = [];
+    const ttSleep = async (ms, signal) => {
+      if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+      lockHeldDuringTikTokSleep.push(sharedLocks.held.has(`${BATCH_POOL_LOCK_PREFIX}tiktok_finalize`));
+      clockRef.now += ms;
+      await Promise.resolve();
+    };
+    const pacer = createRateLimitPacer({
+      interItemGapMs: 0,
+      now: () => clockRef.now,
+      sleep: ttSleep,
+    });
+    const coordinator = createBatchPoolCoordinator({
+      pacer,
+      now: () => clockRef.now,
+      sleep: ttSleep,
+      webLocks: sharedLocks,
+      createBroadcastChannel: bcHub.factory,
+      storage: sharedStorage,
+      tabId: "tt-tab-1",
+    });
+    const extState = ref({
+      connected: true,
+      version: "0.1.14",
+      extensionId: "ihamkldlkdibleacagiejklpfofapkpo",
+      capabilities: ["tiktok_parse"],
+      useSaveFilePicker: false,
+    });
+
+    const ttCallTimes = [];
+    let failCount = 0;
+    const batch = useBatchParser({
+      locale: ref("en"),
+      extensionState: extState,
+      pacer,
+      poolCoordinator: coordinator,
+      now: () => clockRef.now,
+      sleep: ttSleep,
+      pingExtension: async () => ({ ...extState.value }),
+      parseTikTokViaExtension: async (url) => {
+        ttCallTimes.push({ url, at: clockRef.now });
+        failCount++;
+        if (failCount === 1) {
+          // Short Retry-After=2 (< 5.2s refillIntervalMs!)
+          return {
+            ok: false,
+            status: 429,
+            code: "RATE_LIMITED",
+            retryAfterSeconds: 2,
+            error: "Rate limited",
+          };
+        }
+        if (failCount === 2) {
+          // Explicit RATE_LIMITED with omitted retryAfterSeconds -> fallback to refillIntervalMs (5200ms)
+          return {
+            ok: false,
+            status: 429,
+            code: "RATE_LIMITED",
+            error: "Rate limited",
+          };
+        }
+        return { ok: true, data: { media: makeEnvelope("tt-ok", "tiktok").data } };
+      },
+    });
+
+    batch.startBatch("https://www.tiktok.com/@demo/video/7234567890123456789");
+    await waitUntil(() => !batch.isRunning.value);
+
+    assert.equal(batch.stats.value.success, 1);
+    assert.equal(ttCallTimes.length, 3, "expected 2 bounded retries then success on 3rd attempt");
+    assert.equal(
+      ttCallTimes[1].at - ttCallTimes[0].at,
+      2250,
+      `short Retry-After=2 must wait exact 2250ms (never inflated to 5200ms), got ${ttCallTimes[1].at - ttCallTimes[0].at}ms`,
+    );
+    assert.equal(
+      ttCallTimes[2].at - ttCallTimes[1].at,
+      5200,
+      `omitted retryAfterSeconds must fall back cleanly to 5200ms refillIntervalMs, got ${ttCallTimes[2].at - ttCallTimes[1].at}ms`,
+    );
+    assert.ok(lockHeldDuringTikTokSleep.length > 0);
+    assert.equal(
+      lockHeldDuringTikTokSleep.every((held) => held === false),
+      true,
+      "tiktok_finalize lock must NEVER be held during any cooldown sleep",
+    );
+    assert.equal(sharedLocks.held.size, 0);
+    coordinator.dispose();
+  }
+
+  // Subcase 3: Two tabs racing on `youtube_ejs` after Tab A's 429 cooldown:
+  // Tab B consumes the refilled token first; Tab A releases lock when it discovers
+  // Tab B consumed the token, waits outside lock for the next refill, and finishes with 0 avoidable 429s!
+  {
+    sharedStorage.map.clear();
+    clockRef.now = 500_000;
+    const srv = { tokens: 4, at: clockRef.now, active: 0, maxActive: 0, r429: 0 };
+    const refillSrv = () => {
+      const dt = Math.max(0, (clockRef.now - srv.at) / 1000);
+      srv.tokens = Math.min(4, srv.tokens + dt * (12 / 60));
+      srv.at = clockRef.now;
+    };
+    const makeTab = (tabId, injectFirst429) => {
+      let didInject = false;
+      const tabSleep = async (ms, signal) => {
+        if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+        clockRef.now += ms;
+        await new Promise((r) => setTimeout(r, 2));
+      };
+      const pacer = createRateLimitPacer({
+        interItemGapMs: 0,
+        now: () => clockRef.now,
+        sleep: tabSleep,
+      });
+      const coordinator = createBatchPoolCoordinator({
+        pacer,
+        now: () => clockRef.now,
+        sleep: tabSleep,
+        webLocks: sharedLocks,
+        createBroadcastChannel: bcHub.factory,
+        storage: sharedStorage,
+        tabId,
+      });
+      const extState = ref({
+        connected: true,
+        version: "0.1.14",
+        extensionId: "ihamkldlkdibleacagiejklpfofapkpo",
+        capabilities: ["youtube_parse"],
+        useSaveFilePicker: false,
+      });
+      const batch = useBatchParser({
+        locale: ref("en"),
+        extensionState: extState,
+        pacer,
+        poolCoordinator: coordinator,
+        now: () => clockRef.now,
+        sleep: tabSleep,
+        pingExtension: async () => ({ ...extState.value }),
+        parseYouTubeViaExtension: async (videoId) => {
+          refillSrv();
+          if (injectFirst429 && !didInject) {
+            didInject = true;
+            srv.tokens = 0;
+            return {
+              ok: false,
+              status: 429,
+              code: "RATE_LIMITED",
+              retryAfterSeconds: 5,
+              error: "Shared NAT rate limited",
+            };
+          }
+          if (srv.tokens < 1 || srv.active >= 1) {
+            srv.r429++;
+            return {
+              ok: false,
+              status: 429,
+              code: "RATE_LIMITED",
+              retryAfterSeconds: 5,
+              error: "Avoidable 429",
+            };
+          }
+          srv.tokens -= 1;
+          srv.active++;
+          srv.maxActive = Math.max(srv.maxActive, srv.active);
+          await new Promise((r) => setTimeout(r, 4));
+          clockRef.now += 200;
+          srv.active--;
+          return { ok: true, data: { media: makeEnvelope(videoId, "youtube").data } };
+        },
+      });
+      return { batch, coordinator };
+    };
+
+    const tabA = makeTab("race-A", true);
+    const tabB = makeTab("race-B", false);
+    tabA.batch.startBatch("https://youtu.be/raceaaaaaa1");
+    tabB.batch.startBatch("https://youtu.be/racebbbbbb2");
+    await waitUntil(() => !tabA.batch.isRunning.value && !tabB.batch.isRunning.value);
+
+    assert.equal(tabA.batch.stats.value.success, 1);
+    assert.equal(tabB.batch.stats.value.success, 1);
+    assert.equal(srv.maxActive, 1, "cross-tab exclusive lock must keep youtube_ejs concurrency <= 1");
+    assert.equal(srv.r429, 0, "coordinated lock-free retry + persisted snapshot must produce 0 avoidable 429s");
+    assert.equal(sharedLocks.held.size, 0);
+    tabA.coordinator.dispose();
+    tabB.coordinator.dispose();
+  }
+});
+
+test("P1-Batch429: bounded retry caps at 3 attempts, fails fast on Retry-After>15 / retryable=false / non-429 errors, releases standard parse lock on 429, and aborts cleanly", async () => {
+  const clockRef = { now: 600_000 };
+  const sharedLocks = createMockWebLocks();
+  const sharedStorage = createMemoryStorage();
+  const fastSleep = async (ms, signal) => {
+    if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    clockRef.now += ms;
+    await Promise.resolve();
+  };
+  const extState = ref({
+    connected: true,
+    version: "0.1.14",
+    extensionId: "ihamkldlkdibleacagiejklpfofapkpo",
+    capabilities: ["youtube_parse", "tiktok_parse"],
+    useSaveFilePicker: false,
+  });
+
+  // 1. Exhausted 429 retries cap strictly at 3 total calls (1 initial + 2 retries)
+  {
+    let calls = 0;
+    const pacer = createRateLimitPacer({ interItemGapMs: 0, now: () => clockRef.now, sleep: fastSleep });
+    const coord = createBatchPoolCoordinator({
+      pacer,
+      now: () => clockRef.now,
+      sleep: fastSleep,
+      webLocks: sharedLocks,
+      createBroadcastChannel: null,
+      storage: sharedStorage,
+    });
+    const batch = useBatchParser({
+      locale: ref("en"),
+      extensionState: extState,
+      pacer,
+      poolCoordinator: coord,
+      now: () => clockRef.now,
+      sleep: fastSleep,
+      pingExtension: async () => ({ ...extState.value }),
+      parseYouTubeViaExtension: async () => {
+        calls++;
+        return { ok: false, status: 429, code: "RATE_LIMITED", retryAfterSeconds: 2, error: "Still limited" };
+      },
+    });
+    batch.startBatch("https://youtu.be/exhaust0001");
+    await waitUntil(() => !batch.isRunning.value);
+    assert.equal(calls, 3, "bounded 429 retry must stop after 1 initial + 2 retries = 3 total attempts");
+    assert.equal(batch.items.value[0].status, "failed");
+    assert.equal(batch.items.value[0].errorCode, "RATE_LIMITED");
+    assert.equal(batch.items.value[0].errorStatus, 429);
+    assert.equal(sharedLocks.held.size, 0);
+    coord.dispose();
+  }
+
+  // 2. Retry-After > 15, retryable=false, and non-rate-limit errors (403 UPSTREAM_BLOCKED, 503, LOGIN_REQUIRED, 429+LOGIN_REQUIRED) make 0 retries
+  const noRetryCases = [
+    {
+      name: "yt-retryAfter-30",
+      url: "https://youtu.be/noretry0001",
+      kind: "yt",
+      resp: { ok: false, status: 429, code: "RATE_LIMITED", retryAfterSeconds: 30, error: "Long cooldown" },
+      expectPersistedBlock: true,
+    },
+    {
+      name: "yt-retryable-false",
+      url: "https://youtu.be/noretry0002",
+      kind: "yt",
+      resp: { ok: false, status: 429, code: "RATE_LIMITED", retryable: false, retryAfterSeconds: 2, error: "Blocked" },
+      expectPersistedBlock: true,
+    },
+    {
+      name: "yt-login-required",
+      url: "https://youtu.be/noretry0003",
+      kind: "yt",
+      resp: { ok: false, status: 429, code: "LOGIN_REQUIRED", retryable: false, error: "Sign in required" },
+      expectPersistedBlock: false,
+    },
+    {
+      name: "yt-503-non-rate-limit",
+      url: "https://youtu.be/noretry0004",
+      kind: "yt",
+      resp: { ok: false, status: 503, code: "UPSTREAM_UNAVAILABLE", retryAfterSeconds: 2, error: "503" },
+      expectPersistedBlock: false,
+    },
+    {
+      name: "tt-403-waf-upstream-blocked",
+      url: "https://www.tiktok.com/@demo/video/7000000000000000001",
+      kind: "tt",
+      resp: { ok: false, status: 403, code: "UPSTREAM_BLOCKED", error: "WAF" },
+      expectPersistedBlock: false,
+    },
+    {
+      name: "tt-retryAfter-20",
+      url: "https://www.tiktok.com/@demo/video/7000000000000000002",
+      kind: "tt",
+      resp: { ok: false, status: 429, code: "RATE_LIMITED", retryAfterSeconds: 20, error: "Long cooldown" },
+      expectPersistedBlock: true,
+    },
+  ];
+  for (const tc of noRetryCases) {
+    sharedStorage.map.clear();
+    let calls = 0;
+    const pacer = createRateLimitPacer({ interItemGapMs: 0, now: () => clockRef.now, sleep: fastSleep });
+    const coord = createBatchPoolCoordinator({
+      pacer,
+      now: () => clockRef.now,
+      sleep: fastSleep,
+      webLocks: sharedLocks,
+      createBroadcastChannel: null,
+      storage: sharedStorage,
+    });
+    const batch = useBatchParser({
+      locale: ref("en"),
+      extensionState: extState,
+      pacer,
+      poolCoordinator: coord,
+      now: () => clockRef.now,
+      sleep: fastSleep,
+      pingExtension: async () => ({ ...extState.value }),
+      parseYouTubeViaExtension: async () => {
+        calls++;
+        return tc.resp;
+      },
+      parseTikTokViaExtension: async () => {
+        calls++;
+        return tc.resp;
+      },
+    });
+    batch.startBatch(tc.url);
+    await waitUntil(() => !batch.isRunning.value);
+    assert.equal(calls, 1, `${tc.name} must NOT auto-retry (got ${calls} calls)`);
+    assert.equal(batch.items.value[0].status, "failed", `${tc.name} must settle failed`);
+    const poolKey = `${BATCH_PACER_STORAGE_KEY_PREFIX}${tc.kind === "yt" ? "youtube_ejs" : "tiktok_finalize"}`;
+    const snap = JSON.parse(sharedStorage.getItem(poolKey));
+    if (tc.expectPersistedBlock) {
+      assert.ok(snap.b > clockRef.now, `${tc.name} must still record pool cooldown in persisted snapshot`);
+    } else {
+      assert.equal(snap.b, 0, `${tc.name} must not poison pool cooldown`);
+    }
+    assert.equal(sharedLocks.held.size, 0);
+    coord.dispose();
+  }
+
+  // 3. stopBatch() during 429 retry cooldown cancels immediately with 0 further calls & 0 held locks
+  {
+    sharedStorage.map.clear();
+    let calls = 0;
+    let enteredCooldown = false;
+    const blockingSleep = (_ms, signal) =>
+      new Promise((_res, rej) => {
+        enteredCooldown = true;
+        const onAbort = () => rej(signal.reason ?? new DOMException("Aborted", "AbortError"));
+        if (signal?.aborted) onAbort();
+        else signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    const pacer = createRateLimitPacer({ interItemGapMs: 0, now: () => clockRef.now, sleep: blockingSleep });
+    const coord = createBatchPoolCoordinator({
+      pacer,
+      now: () => clockRef.now,
+      sleep: blockingSleep,
+      webLocks: sharedLocks,
+      createBroadcastChannel: null,
+      storage: sharedStorage,
+    });
+    const batch = useBatchParser({
+      locale: ref("zh-CN"),
+      extensionState: extState,
+      pacer,
+      poolCoordinator: coord,
+      now: () => clockRef.now,
+      sleep: blockingSleep,
+      pingExtension: async () => ({ ...extState.value }),
+      parseYouTubeViaExtension: async () => {
+        calls++;
+        return { ok: false, status: 429, code: "RATE_LIMITED", retryAfterSeconds: 8, error: "Rate limited" };
+      },
+    });
+    batch.startBatch("https://youtu.be/abort429001");
+    await waitUntil(() => enteredCooldown);
+    assert.equal(sharedLocks.held.size, 0, "lock must NOT be held while waiting for 429 retry");
+    batch.stopBatch();
+    await waitUntil(() => !batch.isRunning.value);
+    assert.equal(calls, 1, "aborted 429 cooldown must not trigger retry");
+    assert.equal(batch.items.value[0].status, "skipped");
+    assert.equal(sharedLocks.held.size, 0);
+    coord.dispose();
+  }
+
+  // 4. Standard `/api/parse` 429 retry ALSO releases cross-tab pool lock during cooldown
+  {
+    sharedStorage.map.clear();
+    let stdLockFreeDuringSleep = false;
+    let stdCalls = 0;
+    const stdSleep = async (ms, signal) => {
+      if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+      stdLockFreeDuringSleep = !sharedLocks.held.has(`${BATCH_POOL_LOCK_PREFIX}slow_parse`);
+      clockRef.now += ms;
+      await Promise.resolve();
+    };
+    const pacer = createRateLimitPacer({ interItemGapMs: 0, now: () => clockRef.now, sleep: stdSleep });
+    const coord = createBatchPoolCoordinator({
+      pacer,
+      now: () => clockRef.now,
+      sleep: stdSleep,
+      webLocks: sharedLocks,
+      createBroadcastChannel: null,
+      storage: sharedStorage,
+    });
+    const batch = useBatchParser({
+      locale: ref("en"),
+      pacer,
+      poolCoordinator: coord,
+      now: () => clockRef.now,
+      sleep: stdSleep,
+      fetchParse: async () => {
+        stdCalls++;
+        if (stdCalls === 1) {
+          throw new HttpStatusError("Rate limited", 429, 5, "RATE_LIMITED");
+        }
+        return { payload: makeEnvelope("x-rec", "x"), cacheHit: false };
+      },
+    });
+    batch.startBatch("https://x.com/user/status/1900000000000000001");
+    await waitUntil(() => !batch.isRunning.value);
+    assert.equal(batch.stats.value.success, 1);
+    assert.equal(stdCalls, 2);
+    assert.equal(stdLockFreeDuringSleep, true, "standard /api/parse 429 retry must also release slow_parse lock during cooldown");
+    assert.equal(sharedLocks.held.size, 0);
+    coord.dispose();
+  }
+});
+
+test("P1-Batch429-Hardening: active 429 cooldown survives consume sync, default interItemGapMs incurs 0 in-lock trim sleep, waits react to mid-sleep refund/429, and deferral avoids parsing flicker", async () => {
+  // 1. Out-of-order consumeToken / notifyTokenConsumed never shortens an active 15s 429 cooldown
+  {
+    let now = 800_000;
+    const storage = createMemoryStorage();
+    const pacer = createRateLimitPacer({
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+    });
+    const coord = createBatchPoolCoordinator({
+      pacer,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+      webLocks: null,
+      createBroadcastChannel: null,
+      storage,
+    });
+    pacer.recordRateLimit("youtube_ejs", 15);
+    coord.notifyRateLimited("youtube_ejs", 15);
+    now += 100;
+    pacer.consumeToken("youtube_ejs");
+    coord.notifyTokenConsumed("youtube_ejs");
+    assert.equal(
+      pacer.getWaitMs("youtube_ejs"),
+      15_150,
+      "local pacer must never shorten active 15s 429 cooldown on consumeToken",
+    );
+    assert.equal(
+      coord.getPoolWaitMs("youtube_ejs"),
+      15_150,
+      "persisted storage must never erase active 15s 429 cooldown on notifyTokenConsumed",
+    );
+    coord.dispose();
+  }
+
+  // 2. Fresh-tab burst trim with real default interItemGapMs=150 incurs 0ms spurious in-lock sleep
+  {
+    let now = 850_000;
+    let inLockSleepMs = 0;
+    const storage = createMemoryStorage();
+    storage.setItem(
+      `${BATCH_PACER_STORAGE_KEY_PREFIX}youtube_ejs`,
+      JSON.stringify({ v: 1, t: 2, a: now, b: 0 }),
+    );
+    const pacer = createRateLimitPacer({
+      // Real default interItemGapMs (150ms)
+      now: () => now,
+      sleep: async (ms) => {
+        inLockSleepMs += ms;
+        now += ms;
+      },
+    });
+    const coord = createBatchPoolCoordinator({
+      pacer,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+      webLocks: null,
+      createBroadcastChannel: null,
+      storage,
+    });
+    await coord.waitForPersistedPacing("youtube_ejs");
+    await pacer.acquire("youtube_ejs");
+    assert.equal(
+      inLockSleepMs,
+      0,
+      "fresh-tab burst trim must not pollute lastDispatchAt or force spurious 150ms in-lock sleep",
+    );
+    coord.dispose();
+  }
+
+  // 3. waitForPersistedPacing & waitForCooldown react dynamically on each 1s tick to peer cache refund AND extended 429
+  {
+    let now = 900_000;
+    const storage = createMemoryStorage();
+    storage.setItem(
+      `${BATCH_PACER_STORAGE_KEY_PREFIX}parse`,
+      JSON.stringify({ v: 1, t: 0, a: now, b: 0 }),
+    );
+    let sleptRefundMs = 0;
+    const pacer = createRateLimitPacer({
+      interItemGapMs: 0,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+    });
+    const coord = createBatchPoolCoordinator({
+      pacer,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+        sleptRefundMs += ms;
+        if (sleptRefundMs === 1000) {
+          storage.setItem(
+            `${BATCH_PACER_STORAGE_KEY_PREFIX}parse`,
+            JSON.stringify({ v: 1, t: 1, a: now, b: 0 }),
+          );
+        }
+      },
+      webLocks: null,
+      createBroadcastChannel: null,
+      storage,
+    });
+    await coord.waitForPersistedPacing("parse");
+    assert.equal(
+      sleptRefundMs,
+      1000,
+      "waitForPersistedPacing must wake on next 1s tick after peer cache-hit refund",
+    );
+    coord.dispose();
+
+    // Extended 429 during cooldown updates countdown ticks smoothly without waiting out old deadline
+    now = 920_000;
+    const storage2 = createMemoryStorage();
+    storage2.setItem(
+      `${BATCH_PACER_STORAGE_KEY_PREFIX}youtube_ejs`,
+      JSON.stringify({ v: 1, t: 0, a: now, b: now + 5250 }),
+    );
+    let sleptExtMs = 0;
+    const ticks = [];
+    const pacer2 = createRateLimitPacer({
+      interItemGapMs: 0,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+    });
+    const coord2 = createBatchPoolCoordinator({
+      pacer: pacer2,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+        sleptExtMs += ms;
+        if (sleptExtMs === 1000) {
+          storage2.setItem(
+            `${BATCH_PACER_STORAGE_KEY_PREFIX}youtube_ejs`,
+            JSON.stringify({ v: 1, t: 0, a: now, b: now + 10_250 }),
+          );
+        }
+      },
+      webLocks: null,
+      createBroadcastChannel: null,
+      storage: storage2,
+    });
+    await coord2.waitForPersistedPacing("youtube_ejs", {
+      onWaitTick: (sec) => ticks.push(sec),
+    });
+    assert.equal(ticks[0], 6);
+    assert.equal(
+      ticks[1],
+      11,
+      `extended 429 at t+1s must update countdown immediately on next tick (got ${JSON.stringify(ticks)})`,
+    );
+    assert.equal(sleptExtMs, 11_250);
+    coord2.dispose();
+  }
+
+  // 4. Lock deferral (inLockWaitMs >= 500ms) never flickers item status/stageText to parsing before slot acquisition
+  {
+    let now = 960_000;
+    const storage = createMemoryStorage();
+    let releasePeerLock;
+    const peerLockHeld = new Promise((r) => {
+      releasePeerLock = r;
+    });
+    const customLocks = {
+      async request(_name, _opts, cb) {
+        await peerLockHeld;
+        return cb({});
+      },
+    };
+    let sawFalseParsingStageBeforeRpc = false;
+    let rpcCalled = false;
+    let itemRef;
+    const checkFlicker = () => {
+      if (
+        !rpcCalled &&
+        itemRef?.status === "parsing" &&
+        itemRef?.stageText === "Detecting platform & extracting media…"
+      ) {
+        sawFalseParsingStageBeforeRpc = true;
+      }
+    };
+    const sleep = async (ms) => {
+      checkFlicker();
+      now += ms;
+      await Promise.resolve();
+    };
+    const pacer = createRateLimitPacer({
+      interItemGapMs: 0,
+      now: () => now,
+      sleep,
+    });
+    const coord = createBatchPoolCoordinator({
+      pacer,
+      now: () => now,
+      sleep,
+      webLocks: customLocks,
+      createBroadcastChannel: null,
+      storage,
+    });
+    const extState = ref({
+      connected: true,
+      version: "0.1.14",
+      extensionId: "ihamkldlkdibleacagiejklpfofapkpo",
+      capabilities: ["youtube_parse"],
+      useSaveFilePicker: false,
+    });
+    const batch = useBatchParser({
+      locale: ref("en"),
+      extensionState: extState,
+      pacer,
+      poolCoordinator: coord,
+      now: () => now,
+      sleep,
+      pingExtension: async () => ({ ...extState.value }),
+      parseYouTubeViaExtension: async () => {
+        rpcCalled = true;
+        return { ok: true, data: { media: makeEnvelope("defer-ok", "youtube").data } };
+      },
+    });
+    batch.startBatch("https://youtu.be/deferflick1");
+    await waitUntil(() => batch.items.value[0]?.status === "waiting");
+    itemRef = batch.items.value[0];
+    storage.setItem(
+      `${BATCH_PACER_STORAGE_KEY_PREFIX}youtube_ejs`,
+      JSON.stringify({ v: 1, t: 0, a: now, b: now + 600 }),
+    );
+    releasePeerLock();
+    await waitUntil(() => !batch.isRunning.value);
+    assert.equal(batch.stats.value.success, 1);
+    assert.equal(
+      sawFalseParsingStageBeforeRpc,
+      false,
+      "deferring out of pool lock must never flicker item into parsing stage before acquiring slot",
+    );
+    coord.dispose();
+  }
+});

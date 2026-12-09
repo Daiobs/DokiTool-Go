@@ -40,6 +40,8 @@ export const MAX_SEGMENT_CONCURRENCY = 4;
 export const ZIP_LOW_BATCH_SEGMENT_CONCURRENCY = 2;
 export const SEGMENT_NON_LAST_ROUTE_TIMEOUT_MS = 8_000;
 export const SEGMENT_BACKUP_TRANSIENT_RETRIES = 1;
+export const ARCHIVE_NON_LAST_ROUTE_TIMEOUT_MS = SEGMENT_NON_LAST_ROUTE_TIMEOUT_MS;
+export const ARCHIVE_LAST_ROUTE_TRANSIENT_RETRIES = SEGMENT_BACKUP_TRANSIENT_RETRIES;
 
 /** 带可选字节区间的分片描述（HLS BYTERANGE / 普通整文件分片通用） */
 export interface HlsSegment {
@@ -124,11 +126,18 @@ function isAbortFailure(error: unknown, signal?: AbortSignal): boolean {
   );
 }
 
+const NON_RETRYABLE_ROUTE_HTTP_STATUSES = new Set([401, 403, 404, 410]);
+
 function isNonRetryableRouteError(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    /\bHTTP\s+(?:401|403|404|410)\b/i.test(error.message)
-  );
+  if (!(error instanceof Error)) return false;
+  const status = (error as Error & { status?: unknown }).status;
+  if (
+    typeof status === "number" &&
+    NON_RETRYABLE_ROUTE_HTTP_STATUSES.has(status)
+  ) {
+    return true;
+  }
+  return /\bHTTP\s+(?:401|403|404|410)\b/i.test(error.message);
 }
 
 async function waitRetryDelay(
@@ -285,7 +294,7 @@ async function fetchSegmentBlob(
         throw error;
       }
       lastError = error;
-      if (attempt < retries) {
+      if (attempt < retries && !isNonRetryableRouteError(error)) {
         await notifyRetry({
           kind: "retry",
           attempt: attempt + 2,
@@ -294,6 +303,8 @@ async function fetchSegmentBlob(
           routeCount: 1,
         });
         await waitRetryDelay(400 * (attempt + 1), signal);
+      } else {
+        break;
       }
     }
   }
@@ -758,48 +769,68 @@ async function fetchArchiveFileWithFallback(
   signal: AbortSignal,
   maxBytes: number,
   onDeltaBytes?: (delta: number) => void | Promise<void>,
+  nonLastRouteTimeoutMs = ARCHIVE_NON_LAST_ROUTE_TIMEOUT_MS,
 ): Promise<Blob> {
   throwIfAborted(signal);
   if (maxBytes <= 0) throw new Error(ARCHIVE_LIMIT_ERROR);
   if (!candidates.length) throw new Error("资源没有可用来源，请重新解析");
   let lastError: unknown;
-  for (const candidate of candidates) {
+  const hasMultipleRoutes = candidates.length > 1;
+  for (let routeIdx = 0; routeIdx < candidates.length; routeIdx++) {
     throwIfAborted(signal);
+    const candidate = candidates[routeIdx];
     if ((candidate.expectedSize || 0) > maxBytes) {
       throw new Error(ARCHIVE_LIMIT_ERROR);
     }
-    let attemptReported = 0;
-    try {
-      return await fetchMediaBlob(candidate.url, {
-        signal,
-        expectedSize: candidate.expectedSize,
-        maxBytes,
-        maxBytesError: ARCHIVE_LIMIT_ERROR,
-        onChunk: onDeltaBytes
-          ? async (loaded) => {
-              const delta = loaded - attemptReported;
-              if (delta > 0) {
-                attemptReported = loaded;
-                await onDeltaBytes(delta);
+    const isLastRoute = routeIdx === candidates.length - 1;
+    const routeMaxAttempts =
+      hasMultipleRoutes && isLastRoute
+        ? 1 + ARCHIVE_LAST_ROUTE_TRANSIENT_RETRIES
+        : 1;
+    for (let attempt = 0; attempt < routeMaxAttempts; attempt++) {
+      throwIfAborted(signal);
+      let attemptReported = 0;
+      try {
+        return await fetchMediaBlob(candidate.url, {
+          signal,
+          ...(isLastRoute ? {} : { timeoutMs: nonLastRouteTimeoutMs }),
+          expectedSize: candidate.expectedSize,
+          maxBytes,
+          maxBytesError: ARCHIVE_LIMIT_ERROR,
+          onChunk: onDeltaBytes
+            ? async (loaded) => {
+                const delta = loaded - attemptReported;
+                if (delta > 0) {
+                  attemptReported = loaded;
+                  await onDeltaBytes(delta);
+                }
               }
-            }
-          : undefined,
-      });
-    } catch (error) {
-      if (attemptReported > 0 && onDeltaBytes) {
-        await Promise.resolve(onDeltaBytes(-attemptReported)).catch(() => {});
+            : undefined,
+        });
+      } catch (error) {
+        if (attemptReported > 0 && onDeltaBytes) {
+          const rollback = attemptReported;
+          attemptReported = 0;
+          await Promise.resolve(onDeltaBytes(-rollback)).catch(() => {});
+        }
+        if (isAbortFailure(error, signal)) {
+          if (signal.aborted) throw abortReason(signal);
+          throw error;
+        }
+        if (
+          (error instanceof Error && error.message === ARCHIVE_LIMIT_ERROR) ||
+          error instanceof RangeError
+        ) {
+          throw error;
+        }
+        lastError = error;
+        const canRetryLast =
+          isLastRoute &&
+          attempt + 1 < routeMaxAttempts &&
+          !isNonRetryableRouteError(error);
+        if (!canRetryLast) break;
+        await waitRetryDelay(400 * (attempt + 1), signal);
       }
-      if (isAbortFailure(error, signal)) {
-        if (signal.aborted) throw abortReason(signal);
-        throw error;
-      }
-      if (
-        (error instanceof Error && error.message === ARCHIVE_LIMIT_ERROR) ||
-        error instanceof RangeError
-      ) {
-        throw error;
-      }
-      lastError = error;
     }
   }
   throw lastError instanceof Error
@@ -815,6 +846,7 @@ async function archiveResourceEntry(
   maxBytes: number,
   onDeltaBytes?: (delta: number) => void | Promise<void>,
   segmentConcurrency = 1,
+  nonLastRouteTimeoutMs = ARCHIVE_NON_LAST_ROUTE_TIMEOUT_MS,
 ): Promise<ArchiveEntryItem> {
   const delivery = resource.delivery;
   if (delivery.kind === "file") {
@@ -825,6 +857,7 @@ async function archiveResourceEntry(
       signal,
       maxBytes,
       onDeltaBytes,
+      nonLastRouteTimeoutMs,
     );
     return {
       filename: `${name}.${mediaExtension(resource.metadata, delivery, data.type)}`,
@@ -842,6 +875,7 @@ async function archiveResourceEntry(
         maxBytesError: ARCHIVE_LIMIT_ERROR,
         onDeltaBytes,
         concurrency: segmentConcurrency,
+        nonLastRouteTimeoutMs,
       }),
     };
   }
@@ -887,6 +921,7 @@ export async function streamArchiveFileToZipWriter(params: {
   currentBytes: number;
   zipWriter: StreamingStoreZipWriter;
   onBytesWritten?: (deltaBytes: number) => void;
+  nonLastRouteTimeoutMs?: number;
 }): Promise<{ totalBytes: number; entryCount: number }> {
   const {
     target,
@@ -896,6 +931,7 @@ export async function streamArchiveFileToZipWriter(params: {
     maxArchiveBytes,
     zipWriter,
     onBytesWritten,
+    nonLastRouteTimeoutMs = ARCHIVE_NON_LAST_ROUTE_TIMEOUT_MS,
   } = params;
   throwIfAborted(signal);
   const remaining = maxArchiveBytes - params.currentBytes;
@@ -926,64 +962,94 @@ export async function streamArchiveFileToZipWriter(params: {
   }
 
   let lastError: unknown;
-  for (const candidate of candidates) {
+  const hasMultipleRoutes = candidates.length > 1;
+  for (let routeIdx = 0; routeIdx < candidates.length; routeIdx++) {
     throwIfAborted(signal);
+    const candidate = candidates[routeIdx];
     if ((candidate.expectedSize || 0) > remaining) {
       throw new Error(ARCHIVE_LIMIT_ERROR);
     }
-    let entryOpened = false;
-    let prevLoaded = 0;
-    try {
-      const streamed = await streamMediaToSink(candidate.url, {
-        signal,
-        expectedSize: candidate.expectedSize,
-        maxBytes: remaining,
-        maxBytesError: ARCHIVE_LIMIT_ERROR,
-        onStart: async ({ contentType }) => {
-          const ext = mediaExtension(
-            target.variant.metadata,
-            delivery.kind === "file" ? delivery : undefined,
-            contentType,
-          );
-          await zipWriter.beginEntry(`${base}.${ext}`);
-          entryOpened = true;
-        },
-        writeChunk: async (chunk) => {
-          await zipWriter.writeChunk(chunk);
-        },
-        onChunk: (loaded) => {
-          const delta = loaded - prevLoaded;
-          if (delta > 0) {
-            prevLoaded = loaded;
-            onBytesWritten?.(delta);
+    const isLastRoute = routeIdx === candidates.length - 1;
+    const routeMaxAttempts =
+      hasMultipleRoutes && isLastRoute
+        ? 1 + ARCHIVE_LAST_ROUTE_TRANSIENT_RETRIES
+        : 1;
+    for (let attempt = 0; attempt < routeMaxAttempts; attempt++) {
+      throwIfAborted(signal);
+      let entryOpened = false;
+      let entryFinishing = false;
+      let prevLoaded = 0;
+      try {
+        const streamed = await streamMediaToSink(candidate.url, {
+          signal,
+          ...(isLastRoute ? {} : { timeoutMs: nonLastRouteTimeoutMs }),
+          expectedSize: candidate.expectedSize,
+          maxBytes: remaining,
+          maxBytesError: ARCHIVE_LIMIT_ERROR,
+          onStart: async ({ contentType }) => {
+            const ext = mediaExtension(
+              target.variant.metadata,
+              delivery.kind === "file" ? delivery : undefined,
+              contentType,
+            );
+            await zipWriter.beginEntry(`${base}.${ext}`);
+            entryOpened = true;
+          },
+          writeChunk: async (chunk) => {
+            await zipWriter.writeChunk(chunk);
+          },
+          onChunk: (loaded) => {
+            const delta = loaded - prevLoaded;
+            if (delta > 0) {
+              prevLoaded = loaded;
+              onBytesWritten?.(delta);
+            }
+          },
+        });
+        entryFinishing = true;
+        await zipWriter.finishEntry();
+        const totalBytes = params.currentBytes + streamed.bytes;
+        if (totalBytes > maxArchiveBytes) {
+          throw new Error(ARCHIVE_LIMIT_ERROR);
+        }
+        return { totalBytes, entryCount: 1 };
+      } catch (error) {
+        let rollbackOk = !entryOpened;
+        if (entryOpened && !entryFinishing) {
+          try {
+            await zipWriter.rollbackEntry();
+            rollbackOk = true;
+          } catch {
+            rollbackOk = false;
           }
-        },
-      });
-      await zipWriter.finishEntry();
-      const totalBytes = params.currentBytes + streamed.bytes;
-      if (totalBytes > maxArchiveBytes) {
-        throw new Error(ARCHIVE_LIMIT_ERROR);
+        }
+        if (isAbortFailure(error, signal)) {
+          if (signal.aborted) throw abortReason(signal);
+          throw error;
+        }
+        if (
+          (error instanceof Error && error.message === ARCHIVE_LIMIT_ERROR) ||
+          error instanceof RangeError
+        ) {
+          throw error;
+        }
+        if (
+          entryFinishing ||
+          (entryOpened && (!zipWriter.supportsRollback || !rollbackOk))
+        ) {
+          // Without a confirmed clean rollback (or when finishEntry itself failed
+          // after consuming the active entry), partial entry bytes cannot be safely
+          // overwritten on the ZIP sink; fail closed immediately.
+          throw error;
+        }
+        lastError = error;
+        const canRetryLast =
+          isLastRoute &&
+          attempt + 1 < routeMaxAttempts &&
+          !isNonRetryableRouteError(error);
+        if (!canRetryLast) break;
+        await waitRetryDelay(400 * (attempt + 1), signal);
       }
-      return { totalBytes, entryCount: 1 };
-    } catch (error) {
-      if (entryOpened) {
-        await zipWriter.rollbackEntry().catch(() => {});
-      }
-      if (isAbortFailure(error, signal)) {
-        if (signal.aborted) throw abortReason(signal);
-        throw error;
-      }
-      if (
-        (error instanceof Error && error.message === ARCHIVE_LIMIT_ERROR) ||
-        error instanceof RangeError
-      ) {
-        throw error;
-      }
-      if (!zipWriter.supportsRollback && entryOpened) {
-        // Without rollback support, partial entry bytes cannot be truncated; fail closed.
-        throw error;
-      }
-      lastError = error;
     }
   }
   throw lastError instanceof Error
@@ -1001,6 +1067,7 @@ export async function collectArchiveTargetEntries(params: {
   currentBytes: number;
   onDeltaBytes?: (delta: number) => void | Promise<void>;
   segmentConcurrency?: number;
+  nonLastRouteTimeoutMs?: number;
 }): Promise<{ entries: ArchiveEntryItem[]; totalBytes: number }> {
   const {
     itemId,
@@ -1011,6 +1078,7 @@ export async function collectArchiveTargetEntries(params: {
     maxArchiveBytes,
     onDeltaBytes,
     segmentConcurrency = 1,
+    nonLastRouteTimeoutMs = ARCHIVE_NON_LAST_ROUTE_TIMEOUT_MS,
   } = params;
   throwIfAborted(signal);
   let archiveBytes = params.currentBytes;
@@ -1049,6 +1117,7 @@ export async function collectArchiveTargetEntries(params: {
       signal,
       remaining,
       onDeltaBytes,
+      nonLastRouteTimeoutMs,
     );
     push({
       filename: `${base}.${mediaExtension(target.variant.metadata, delivery.kind === "file" ? delivery : undefined, data.type)}`,
@@ -1067,6 +1136,7 @@ export async function collectArchiveTargetEntries(params: {
           remaining,
           onDeltaBytes,
           segmentConcurrency,
+          nonLastRouteTimeoutMs,
         ),
       );
     }
@@ -1082,6 +1152,7 @@ export async function collectArchiveTargetEntries(params: {
         remaining,
         onDeltaBytes,
         segmentConcurrency,
+        nonLastRouteTimeoutMs,
       ),
     );
   } else {

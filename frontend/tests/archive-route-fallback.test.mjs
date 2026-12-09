@@ -1006,3 +1006,556 @@ test("expired and unavailable sources are skipped via availableSources without m
     bytes,
   );
 });
+
+test("i) fetchArchiveFileWithFallback switches stalled non-last route after nonLastRouteTimeoutMs, retries last-route transient 503/reset with exact delta rollback, and fast-fails on 401/403/404/410", async () => {
+  const payload = new Uint8Array(4096).fill(0x5a);
+
+  // 1. Stalled non-last route switches promptly after nonLastRouteTimeoutMs instead of waiting 30s
+  {
+    fetched = [];
+    const stalledUrl = "https://cdn-stalled.example.test/file.mp4";
+    const fastBackupUrl = "https://cdn-fast.example.test/file.mp4";
+    let primaryAborted = false;
+    const item = makeFileItem({
+      sources: [
+        { id: "s0", url: stalledUrl, size_bytes: payload.byteLength },
+        { id: "s1", url: fastBackupUrl, size_bytes: payload.byteLength },
+      ],
+    });
+    const target = mediaContract.getDownloadTarget(item, null, {});
+    globalThis.fetch = async (url, init) => {
+      fetched.push(String(url));
+      if (String(url) === stalledUrl) {
+        return new Promise((_res, rej) => {
+          init.signal.addEventListener(
+            "abort",
+            () => {
+              primaryAborted = true;
+              rej(init.signal.reason || new DOMException("Aborted", "AbortError"));
+            },
+            { once: true },
+          );
+        });
+      }
+      return new Response(payload, {
+        status: 200,
+        headers: {
+          "content-type": "video/mp4",
+          "content-length": String(payload.byteLength),
+        },
+      });
+    };
+    const t0 = Date.now();
+    const res = await segmentDownload.collectArchiveTargetEntries({
+      itemId: item.id,
+      target,
+      base: "001_fast_switch",
+      apiContext: {},
+      signal: new AbortController().signal,
+      maxArchiveBytes: 500 * 1024 * 1024,
+      currentBytes: 0,
+      nonLastRouteTimeoutMs: 40,
+    });
+    assert.equal(primaryAborted, true, "stalled non-last route must be aborted on fast timeout");
+    assert.ok(Date.now() - t0 < 2000, "non-last stalled archive file must switch quickly");
+    assert.deepEqual(fetched, [stalledUrl, fastBackupUrl]);
+    assert.equal(res.totalBytes, payload.byteLength);
+  }
+
+  // 2. Multi-route last-route transient 503 recovers on 1 bounded retry; mid-stream reset rolls back onDeltaBytes cleanly
+  {
+    fetched = [];
+    const primaryUrl = "https://cdn-p.example.test/clip.mp4";
+    const backupUrl = "https://cdn-b.example.test/clip.mp4";
+    let backupAttempt = 0;
+    const deltas = [];
+    const item = makeFileItem({
+      sources: [
+        { id: "s0", url: primaryUrl, size_bytes: payload.byteLength },
+        { id: "s1", url: backupUrl, size_bytes: payload.byteLength },
+      ],
+    });
+    const target = mediaContract.getDownloadTarget(item, null, {});
+    globalThis.fetch = async (url) => {
+      fetched.push(String(url));
+      if (String(url) === primaryUrl) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      backupAttempt++;
+      if (backupAttempt === 1) {
+        let sent = false;
+        const stream = new ReadableStream({
+          pull(ctrl) {
+            if (!sent) {
+              sent = true;
+              ctrl.enqueue(new Uint8Array(1024).fill(0x11));
+            } else {
+              ctrl.error(new Error("transient mid-stream reset"));
+            }
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            "content-type": "video/mp4",
+            "content-length": String(payload.byteLength),
+          },
+        });
+      }
+      return new Response(payload, {
+        status: 200,
+        headers: {
+          "content-type": "video/mp4",
+          "content-length": String(payload.byteLength),
+        },
+      });
+    };
+    const res = await segmentDownload.collectArchiveTargetEntries({
+      itemId: item.id,
+      target,
+      base: "001_backup_retry",
+      apiContext: {},
+      signal: new AbortController().signal,
+      maxArchiveBytes: 500 * 1024 * 1024,
+      currentBytes: 0,
+      onDeltaBytes: (d) => deltas.push(d),
+    });
+    assert.deepEqual(fetched, [primaryUrl, backupUrl, backupUrl]);
+    assert.equal(res.totalBytes, payload.byteLength);
+    assert.ok(deltas.includes(-1024), `failed partial attempt must emit negative rollback delta, got ${JSON.stringify(deltas)}`);
+    assert.equal(deltas.reduce((a, b) => a + b, 0), payload.byteLength, "net onDeltaBytes must equal exact final file size");
+  }
+
+  // 3. Last-route transient 503 exhausted stops cleanly after 1 + 1 = 2 attempts (bounded)
+  {
+    fetched = [];
+    const primaryUrl = "https://cdn-p503.example.test/clip.mp4";
+    const backupUrl = "https://cdn-b503.example.test/clip.mp4";
+    const item = makeFileItem({
+      sources: [
+        { id: "s0", url: primaryUrl, size_bytes: 64 },
+        { id: "s1", url: backupUrl, size_bytes: 64 },
+      ],
+    });
+    const target = mediaContract.getDownloadTarget(item, null, {});
+    globalThis.fetch = async (url) => {
+      fetched.push(String(url));
+      return new Response("Service Unavailable", { status: 503 });
+    };
+    await assert.rejects(
+      segmentDownload.collectArchiveTargetEntries({
+        itemId: item.id,
+        target,
+        base: "001_503_exhaust",
+        apiContext: {},
+        signal: new AbortController().signal,
+        maxArchiveBytes: 500 * 1024 * 1024,
+        currentBytes: 0,
+      }),
+      /HTTP 503/,
+    );
+    assert.deepEqual(fetched, [primaryUrl, backupUrl, backupUrl]);
+  }
+
+  // 4. Permanent HTTP 401/403/404/410 on last route (both multi-route & single-route) fast-fail with 0 retries
+  for (const status of [401, 403, 404, 410]) {
+    for (const singleRoute of [false, true]) {
+      fetched = [];
+      const u0 = `https://cdn-perm-${status}-0.example.test/f.mp4`;
+      const u1 = `https://cdn-perm-${status}-1.example.test/f.mp4`;
+      const item = makeFileItem({
+        sources: singleRoute
+          ? [{ id: "s0", url: u1, size_bytes: 64 }]
+          : [
+              { id: "s0", url: u0, size_bytes: 64 },
+              { id: "s1", url: u1, size_bytes: 64 },
+            ],
+      });
+      const target = mediaContract.getDownloadTarget(item, null, {});
+      globalThis.fetch = async (url) => {
+        fetched.push(String(url));
+        return new Response("Denied", { status });
+      };
+      const t0 = Date.now();
+      await assert.rejects(
+        segmentDownload.collectArchiveTargetEntries({
+          itemId: item.id,
+          target,
+          base: `001_perm_${status}`,
+          apiContext: {},
+          signal: new AbortController().signal,
+          maxArchiveBytes: 500 * 1024 * 1024,
+          currentBytes: 0,
+        }),
+        new RegExp(`HTTP ${status}`),
+      );
+      assert.deepEqual(
+        fetched,
+        singleRoute ? [u1] : [u0, u1],
+        `HTTP ${status} (${singleRoute ? "single" : "multi"}-route) must fast-fail with 0 retries`,
+      );
+      assert.ok(Date.now() - t0 < 250, `HTTP ${status} must not sleep through retry backoff`);
+    }
+  }
+
+  // 5. Multi-route last-route AbortSignal cancels immediately during retry delay, while single-route stays single-attempt (preserving deferred manual-retry contract)
+  {
+    fetched = [];
+    const primaryUrl = "https://cdn-abort-retry-0.example.test/photo.jpg";
+    const backupUrl = "https://cdn-abort-retry-1.example.test/photo.jpg";
+    const item = makeFileItem({
+      type: "image",
+      extension: "jpg",
+      mimeType: "image/jpeg",
+      sources: [
+        { id: "s0", url: primaryUrl, size_bytes: payload.byteLength },
+        { id: "s1", url: backupUrl, size_bytes: payload.byteLength },
+      ],
+    });
+    const target = mediaContract.getDownloadTarget(item, null, {});
+
+    // Abort during the 400ms last-route retry delay
+    const abortCtrl = new AbortController();
+    globalThis.fetch = async (url) => {
+      fetched.push(String(url));
+      if (String(url) === primaryUrl) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      setTimeout(() => abortCtrl.abort(new DOMException("Cancelled", "AbortError")), 15);
+      return new Response("Unavailable", { status: 503 });
+    };
+    await assert.rejects(
+      segmentDownload.collectArchiveTargetEntries({
+        itemId: item.id,
+        target,
+        base: "001_abort_retry_delay",
+        apiContext: {},
+        signal: abortCtrl.signal,
+        maxArchiveBytes: 500 * 1024 * 1024,
+        currentBytes: 0,
+      }),
+      { name: "AbortError" },
+    );
+    assert.deepEqual(
+      fetched,
+      [primaryUrl, backupUrl],
+      "aborting during last-route retry delay must issue 0 retry fetches",
+    );
+
+    // Single-route archive file keeps 1 attempt (0 hidden auto-retries)
+    fetched = [];
+    const singleUrl = "https://cdn-single-503.example.test/photo.jpg";
+    const singleItem = makeFileItem({
+      type: "image",
+      extension: "jpg",
+      mimeType: "image/jpeg",
+      sources: [{ id: "s0", url: singleUrl, size_bytes: payload.byteLength }],
+    });
+    const singleTarget = mediaContract.getDownloadTarget(singleItem, null, {});
+    globalThis.fetch = async (url) => {
+      fetched.push(String(url));
+      return new Response("Unavailable", { status: 503 });
+    };
+    await assert.rejects(
+      segmentDownload.collectArchiveTargetEntries({
+        itemId: singleItem.id,
+        target: singleTarget,
+        base: "001_single_503",
+        apiContext: {},
+        signal: new AbortController().signal,
+        maxArchiveBytes: 500 * 1024 * 1024,
+        currentBytes: 0,
+      }),
+      /HTTP 503/,
+    );
+    assert.deepEqual(fetched, [singleUrl], "single-route archive file keeps single attempt contract");
+  }
+});
+
+test("j) streamArchiveFileToZipWriter mirrors non-last fast timeout, last-route transient retry with rollback, 403 fast-fail, and non-rollback fail-closed", async () => {
+  const payload = new Uint8Array(2048).fill(0x6b);
+  const makeMockWriter = (supportsRollback) => {
+    const entries = [];
+    let current = null;
+    let rollbacks = 0;
+    return {
+      supportsRollback,
+      entries,
+      get rollbacks() {
+        return rollbacks;
+      },
+      async beginEntry(name) {
+        current = { name, chunks: [] };
+      },
+      async writeChunk(chunk) {
+        current.chunks.push(new Uint8Array(chunk));
+      },
+      async finishEntry() {
+        entries.push(current);
+        current = null;
+      },
+      async rollbackEntry() {
+        rollbacks++;
+        current = null;
+      },
+      async finalize() {
+        return { entryCount: entries.length, totalBytes: 0 };
+      },
+    };
+  };
+
+  // 1. Stalled primary switches quickly + last-route mid-stream failure rolls back & recovers on 1 retry
+  {
+    fetched = [];
+    const u0 = "https://cdn-stream-stall.example.test/big.mp4";
+    const u1 = "https://cdn-stream-bak.example.test/big.mp4";
+    let bakHits = 0;
+    const item = makeFileItem({
+      sources: [
+        { id: "s0", url: u0, size_bytes: payload.byteLength },
+        { id: "s1", url: u1, size_bytes: payload.byteLength },
+      ],
+    });
+    const target = mediaContract.getDownloadTarget(item, null, {});
+    const writer = makeMockWriter(true);
+    globalThis.fetch = async (url, init) => {
+      fetched.push(String(url));
+      if (String(url) === u0) {
+        return new Promise((_res, rej) => {
+          init.signal.addEventListener(
+            "abort",
+            () => rej(init.signal.reason || new DOMException("Aborted", "AbortError")),
+            { once: true },
+          );
+        });
+      }
+      bakHits++;
+      if (bakHits === 1) {
+        let sent = false;
+        return new Response(
+          new ReadableStream({
+            pull(ctrl) {
+              if (!sent) {
+                sent = true;
+                ctrl.enqueue(new Uint8Array(512).fill(0xff));
+              } else {
+                ctrl.error(new Error("stream reset"));
+              }
+            },
+          }),
+          { status: 200, headers: { "content-type": "video/mp4", "content-length": String(payload.byteLength) } },
+        );
+      }
+      return new Response(payload, {
+        status: 200,
+        headers: { "content-type": "video/mp4", "content-length": String(payload.byteLength) },
+      });
+    };
+
+    const res = await segmentDownload.streamArchiveFileToZipWriter({
+      target,
+      base: "001_big",
+      apiContext: {},
+      signal: new AbortController().signal,
+      maxArchiveBytes: 500 * 1024 * 1024,
+      currentBytes: 0,
+      zipWriter: writer,
+      nonLastRouteTimeoutMs: 40,
+    });
+    assert.deepEqual(fetched, [u0, u1, u1]);
+    assert.equal(writer.rollbacks, 1);
+    assert.equal(writer.entries.length, 1);
+    assert.equal(res.totalBytes, payload.byteLength);
+  }
+
+  // 2. Multi-route last-route HTTP 403 fast-fails with 0 retries
+  {
+    fetched = [];
+    const u0 = "https://cdn-stream-403-0.example.test/big.mp4";
+    const u1 = "https://cdn-stream-403-1.example.test/big.mp4";
+    const item = makeFileItem({
+      sources: [
+        { id: "s0", url: u0, size_bytes: payload.byteLength },
+        { id: "s1", url: u1, size_bytes: payload.byteLength },
+      ],
+    });
+    const target = mediaContract.getDownloadTarget(item, null, {});
+    const writer = makeMockWriter(true);
+    globalThis.fetch = async (url) => {
+      fetched.push(String(url));
+      return new Response("Forbidden", { status: 403 });
+    };
+    await assert.rejects(
+      segmentDownload.streamArchiveFileToZipWriter({
+        target,
+        base: "001_big403",
+        apiContext: {},
+        signal: new AbortController().signal,
+        maxArchiveBytes: 500 * 1024 * 1024,
+        currentBytes: 0,
+        zipWriter: writer,
+      }),
+      /HTTP 403/,
+    );
+    assert.deepEqual(fetched, [u0, u1]);
+  }
+
+  // 3. Append-only writer (supportsRollback=false) still fails closed after entryOpened with 0 retries even on multi-route last route
+  {
+    fetched = [];
+    const u0 = "https://cdn-stream-norb-0.example.test/big.mp4";
+    const u1 = "https://cdn-stream-norb-1.example.test/big.mp4";
+    const item = makeFileItem({
+      sources: [
+        { id: "s0", url: u0, size_bytes: payload.byteLength },
+        { id: "s1", url: u1, size_bytes: payload.byteLength },
+      ],
+    });
+    const target = mediaContract.getDownloadTarget(item, null, {});
+    const writer = makeMockWriter(false);
+    globalThis.fetch = async (url) => {
+      fetched.push(String(url));
+      if (String(url) === u0) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      let sent = false;
+      return new Response(
+        new ReadableStream({
+          pull(ctrl) {
+            if (!sent) {
+              sent = true;
+              ctrl.enqueue(new Uint8Array(256));
+            } else {
+              ctrl.error(new Error("mid-stream disconnect"));
+            }
+          },
+        }),
+        { status: 200, headers: { "content-type": "video/mp4", "content-length": String(payload.byteLength) } },
+      );
+    };
+    await assert.rejects(
+      segmentDownload.streamArchiveFileToZipWriter({
+        target,
+        base: "001_norb",
+        apiContext: {},
+        signal: new AbortController().signal,
+        maxArchiveBytes: 500 * 1024 * 1024,
+        currentBytes: 0,
+        zipWriter: writer,
+      }),
+      /mid-stream disconnect/,
+    );
+    assert.deepEqual(fetched, [u0, u1], "unrollbackable opened entry must fail closed with 0 retries");
+  }
+
+  // 4. Rollback I/O failure or finishEntry I/O failure on a rollback-capable writer MUST fail closed with 0 fallback routes or retries
+  {
+    fetched = [];
+    const u0 = "https://cdn-stream-rberr-0.example.test/big.mp4";
+    const u1 = "https://cdn-stream-rberr-1.example.test/big.mp4";
+    const item = makeFileItem({
+      sources: [
+        { id: "s0", url: u0, size_bytes: payload.byteLength },
+        { id: "s1", url: u1, size_bytes: payload.byteLength },
+      ],
+    });
+    const target = mediaContract.getDownloadTarget(item, null, {});
+
+    // 4a: rollbackEntry() rejects after partial write -> fail closed immediately (0 requests to u1)
+    const failingRollbackWriter = {
+      supportsRollback: true,
+      async beginEntry(name) {
+        return name;
+      },
+      async writeChunk() {},
+      async finishEntry() {
+        return { entryName: "x", bytes: 0, crc32: 0 };
+      },
+      async rollbackEntry() {
+        throw new Error("OPFS truncate I/O failure");
+      },
+      async finalize() {
+        return { totalArchiveBytes: 0, entryCount: 0 };
+      },
+    };
+    globalThis.fetch = async (url) => {
+      fetched.push(String(url));
+      let sent = false;
+      return new Response(
+        new ReadableStream({
+          pull(ctrl) {
+            if (!sent) {
+              sent = true;
+              ctrl.enqueue(new Uint8Array(256));
+            } else {
+              ctrl.error(new Error("transient mid-stream reset"));
+            }
+          },
+        }),
+        { status: 200, headers: { "content-type": "video/mp4", "content-length": String(payload.byteLength) } },
+      );
+    };
+    await assert.rejects(
+      segmentDownload.streamArchiveFileToZipWriter({
+        target,
+        base: "001_rberr",
+        apiContext: {},
+        signal: new AbortController().signal,
+        maxArchiveBytes: 500 * 1024 * 1024,
+        currentBytes: 0,
+        zipWriter: failingRollbackWriter,
+      }),
+      /transient mid-stream reset/,
+    );
+    assert.deepEqual(
+      fetched,
+      [u0],
+      "failed rollbackEntry must fail closed immediately without touching backup route",
+    );
+
+    // 4b: finishEntry() rejects after streamMediaToSink succeeded -> fail closed immediately (0 requests to u1)
+    fetched = [];
+    let rollbackCalls = 0;
+    const failingFinishWriter = {
+      supportsRollback: true,
+      async beginEntry(name) {
+        return name;
+      },
+      async writeChunk() {},
+      async finishEntry() {
+        throw new Error("OPFS header patch I/O failure");
+      },
+      async rollbackEntry() {
+        rollbackCalls++;
+      },
+      async finalize() {
+        return { totalArchiveBytes: 0, entryCount: 0 };
+      },
+    };
+    globalThis.fetch = async (url) => {
+      fetched.push(String(url));
+      return new Response(payload, {
+        status: 200,
+        headers: { "content-type": "video/mp4", "content-length": String(payload.byteLength) },
+      });
+    };
+    await assert.rejects(
+      segmentDownload.streamArchiveFileToZipWriter({
+        target,
+        base: "001_finerr",
+        apiContext: {},
+        signal: new AbortController().signal,
+        maxArchiveBytes: 500 * 1024 * 1024,
+        currentBytes: 0,
+        zipWriter: failingFinishWriter,
+      }),
+      /OPFS header patch I\/O failure/,
+    );
+    assert.deepEqual(
+      fetched,
+      [u0],
+      "finishEntry disk I/O failure must fail closed without retrying or switching CDN routes",
+    );
+    assert.equal(rollbackCalls, 0);
+  }
+});

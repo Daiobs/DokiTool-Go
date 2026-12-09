@@ -591,3 +591,88 @@ test('segment multi-route resilience: backup recovers transient 503 once, 403 fa
     URL.revokeObjectURL = origRevokeUrl;
   }
 });
+
+test('single-route fetchSegmentBlob fast-fails on permanent HTTP 401/403/404/410 with 0 retries while still retrying transient 503', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    for (const status of [401, 403, 404, 410]) {
+      let calls = 0;
+      const retryEvents = [];
+      globalThis.fetch = async () => {
+        calls++;
+        return new Response('Denied', { status });
+      };
+      const t0 = Date.now();
+      await assert.rejects(
+        segMod.mergeSegments([`https://single.example.test/seg-${status}.ts`], {
+          onRetry: (ev) => retryEvents.push(ev),
+        }),
+        new RegExp(`HTTP ${status}`),
+      );
+      assert.equal(calls, 1, `single-route HTTP ${status} must fast-fail with 0 retries (got ${calls})`);
+      assert.equal(retryEvents.length, 0, `single-route HTTP ${status} must emit 0 onRetry events`);
+      assert.ok(Date.now() - t0 < 250, `single-route HTTP ${status} must not wait through retry backoff`);
+    }
+
+    // Transient 503 on single-route still retries (up to 2 retries = 3 attempts) and recovers cleanly
+    let transientCalls = 0;
+    const retryEvents = [];
+    globalThis.fetch = async () => {
+      transientCalls++;
+      if (transientCalls <= 2) return new Response('Unavailable', { status: 503 });
+      return new Response(new Uint8Array(512).fill(0x7c), {
+        status: 200,
+        headers: { 'content-type': 'video/mp2t', 'content-length': '512' },
+      });
+    };
+    const blob = await segMod.mergeSegments(['https://single.example.test/seg-503.ts'], {
+      onRetry: (ev) => retryEvents.push(ev),
+    });
+    assert.equal(blob.size, 512);
+    assert.equal(transientCalls, 3, 'single-route transient 503 must preserve full bounded retries');
+    assert.deepEqual(
+      retryEvents.map((e) => `${e.kind}:${e.attempt}/${e.maxAttempts}`),
+      ['retry:2/3', 'retry:3/3'],
+    );
+
+    // BYTERANGE segments also fast-fail on permanent HTTP 401/403/404/410 via buffered.ts status propagation
+    for (const status of [401, 403, 404, 410]) {
+      let rangeCalls = 0;
+      const rangeRetries = [];
+      globalThis.fetch = async () => {
+        rangeCalls++;
+        return new Response('Denied', { status });
+      };
+      await assert.rejects(
+        segMod.mergeSegments([{ url: `https://single.example.test/range-${status}.m4s`, start: 0, length: 64 }], {
+          onRetry: (ev) => rangeRetries.push(ev),
+        }),
+        /字节范围/,
+      );
+      assert.equal(rangeCalls, 1, `BYTERANGE HTTP ${status} must fast-fail with 0 retries (got ${rangeCalls})`);
+      assert.equal(rangeRetries.length, 0, `BYTERANGE HTTP ${status} must emit 0 onRetry events`);
+    }
+
+    // BYTERANGE transient 503 still retries and recovers cleanly on 206 Content-Range
+    let rangeTransientCalls = 0;
+    globalThis.fetch = async () => {
+      rangeTransientCalls++;
+      if (rangeTransientCalls === 1) return new Response('Unavailable', { status: 503 });
+      return new Response(new Uint8Array(64).fill(0x55), {
+        status: 206,
+        headers: {
+          'content-type': 'video/mp4',
+          'content-length': '64',
+          'content-range': 'bytes 0-63/1024',
+        },
+      });
+    };
+    const rangeBlob = await segMod.mergeSegments([
+      { url: 'https://single.example.test/range-503.m4s', start: 0, length: 64 },
+    ]);
+    assert.equal(rangeBlob.size, 64);
+    assert.equal(rangeTransientCalls, 2, 'BYTERANGE transient 503 must still retry and recover');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

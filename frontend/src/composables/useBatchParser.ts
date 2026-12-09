@@ -7,6 +7,8 @@ import {
   type BatchUrlWarningCode,
 } from "../core/batchUrlExtractor";
 import {
+  DEFAULT_BATCH_POOL_SPECS,
+  abortableSleep,
   classifyBatchRateLimitPool,
   createRateLimitPacer,
   type BatchRateLimitPacer,
@@ -24,7 +26,7 @@ import {
   type BatchMediaAnalysis,
 } from "../core/batchMediaHelpers";
 import { apiConfig } from "../services/apiConfig";
-import { HttpStatusError, withRateLimitRetry } from "./useVideoParser";
+import { HttpStatusError } from "./useVideoParser";
 import {
   getLoadedParseErrorI18n,
   loadParseErrorHelpers,
@@ -75,6 +77,9 @@ export interface BatchFetchResult {
 
 export const DEFAULT_BATCH_MAX_CONCURRENCY = 3;
 const MAX_BATCH_GLOBAL_CONCURRENCY = 5;
+const MAX_BATCH_RATE_LIMIT_RETRIES = 2;
+const MAX_AUTO_RETRY_AFTER_SECONDS = 15;
+const IN_LOCK_DEFER_WAIT_THRESHOLD_MS = 500;
 
 export interface UseBatchParserOptions {
   locale: Ref<string>;
@@ -100,6 +105,7 @@ export interface UseBatchParserOptions {
   parseYouTubeViaExtension?: typeof parseYouTubeViaExtensionFn;
   parseTikTokViaExtension?: typeof parseTikTokViaExtensionFn;
   now?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 function parseRetryAfterSeconds(
@@ -282,10 +288,47 @@ function isUserAbortError(error: unknown, signal: AbortSignal): boolean {
   return false;
 }
 
+function isRateLimitExtensionResponse(resp: {
+  ok: boolean;
+  status?: number;
+  code?: string;
+}): boolean {
+  if (resp.ok) return false;
+  if (resp.code === "RATE_LIMITED") return true;
+  return resp.status === 429 && !resp.code;
+}
+
+function resolveHelperRateLimitRetryWaitMs(
+  resp: {
+    ok: boolean;
+    status?: number;
+    code?: string;
+    retryable?: boolean;
+    retryAfterSeconds?: number;
+  },
+  poolId: BatchRateLimitPoolId,
+): number | null {
+  if (!isRateLimitExtensionResponse(resp)) return null;
+  if (resp.retryable === false) return null;
+  if (resp.retryAfterSeconds === undefined) {
+    return DEFAULT_BATCH_POOL_SPECS[poolId].refillIntervalMs;
+  }
+  if (
+    typeof resp.retryAfterSeconds !== "number" ||
+    !Number.isFinite(resp.retryAfterSeconds) ||
+    resp.retryAfterSeconds <= 0 ||
+    resp.retryAfterSeconds > MAX_AUTO_RETRY_AFTER_SECONDS
+  ) {
+    return null;
+  }
+  return Math.ceil(resp.retryAfterSeconds) * 1000 + 250;
+}
+
 export function useBatchParser(options: UseBatchParserOptions) {
   const { locale } = options;
   const now = options.now ?? (() => Date.now());
-  const pacer = options.pacer ?? createRateLimitPacer({ now });
+  const sleep = options.sleep ?? abortableSleep;
+  const pacer = options.pacer ?? createRateLimitPacer({ now, sleep });
   const maxGlobalConcurrency = Math.max(
     1,
     Math.min(
@@ -295,7 +338,8 @@ export function useBatchParser(options: UseBatchParserOptions) {
   );
   const ownsCoordinator = !options.poolCoordinator;
   const coordinator =
-    options.poolCoordinator ?? createBatchPoolCoordinator({ pacer, now });
+    options.poolCoordinator ??
+    createBatchPoolCoordinator({ pacer, now, sleep });
 
   const pingExtension: typeof pingInstalledExtension =
     options.pingExtension ??
@@ -445,11 +489,6 @@ export function useBatchParser(options: UseBatchParserOptions) {
     });
   }
 
-  function consumeTokenAndNotify(poolId: BatchRateLimitPoolId): void {
-    pacer.consumeToken(poolId);
-    coordinator.notifyTokenConsumed(poolId);
-  }
-
   function refundTokenAndNotify(poolId: BatchRateLimitPoolId): void {
     pacer.refundToken(poolId);
     coordinator.notifyTokenRefunded(poolId);
@@ -461,6 +500,30 @@ export function useBatchParser(options: UseBatchParserOptions) {
   ): void {
     pacer.recordRateLimit(poolId, retryAfterSeconds);
     coordinator.notifyRateLimited(poolId, retryAfterSeconds);
+  }
+
+  async function waitFallbackCooldown(
+    waitMs: number,
+    signal: AbortSignal,
+    onTick: (remainingSeconds: number) => void,
+  ): Promise<void> {
+    let remainingMs = Math.max(0, Math.ceil(waitMs));
+    let lastReportedSec = -1;
+    while (remainingMs > 0) {
+      if (signal.aborted) {
+        throw signal.reason ?? new DOMException("Aborted", "AbortError");
+      }
+      const remainingSec = Math.max(1, Math.ceil(remainingMs / 1000));
+      if (remainingSec !== lastReportedSec) {
+        lastReportedSec = remainingSec;
+        onTick(remainingSec);
+      }
+      const stepMs = Math.min(1000, remainingMs);
+      const beforeMs = now();
+      await sleep(stepMs, signal);
+      const elapsedMs = Math.max(0, now() - beforeMs);
+      remainingMs -= elapsedMs > 0 ? elapsedMs : stepMs;
+    }
   }
 
   const exportRecords = computed<BatchExportRecord[]>(() =>
@@ -490,64 +553,94 @@ export function useBatchParser(options: UseBatchParserOptions) {
     return formatBatchExport(exportRecords.value, format);
   }
 
+  type RunPacedInPoolFn = <T>(
+    poolId: BatchRateLimitPoolId,
+    opts: {
+      signal: AbortSignal;
+      isRateLimitRetry?: boolean;
+      fallbackWaitMs?: number;
+      parsingStageText?: string;
+    },
+    fn: () => Promise<T>,
+  ) => Promise<{ ok: true; value: T } | { ok: false }>;
+
   async function requestStandardBatchParse(
     item: BatchQueueItem,
     targetUrl: string,
     poolId: BatchRateLimitPoolId,
     signal: AbortSignal,
     currentRun: number,
-  ): Promise<{ media: UnifiedMedia; cacheHit: boolean }> {
+    runPaced: RunPacedInPoolFn,
+  ): Promise<{ media: UnifiedMedia; cacheHit: boolean } | null> {
     const fetchImpl = options.fetchParse ?? fetchBatchParseJSON;
-    let attempt = 0;
-    const { payload, cacheHit } = await withRateLimitRetry(
-      async () => {
-        attempt++;
-        if (attempt > 1) {
-          // A reactive 429 retry consumes the server's newly refilled token;
-          // mirror that consumption so the next batch item (and peer tabs) do not fire early.
-          consumeTokenAndNotify(poolId);
-          if (currentRun === runSeq && !signal.aborted) {
-            item.status = "parsing";
-            item.cooldownSeconds = 0;
-            item.stageText =
-              locale.value === "en"
+    let pendingFallbackWaitMs = 0;
+    let fetchResult: BatchFetchResult | null = null;
+
+    for (let attempt = 0; ; attempt++) {
+      let retryWaitMs: number | null = null;
+      const res = await runPaced(
+        poolId,
+        {
+          signal,
+          isRateLimitRetry: attempt > 0,
+          fallbackWaitMs: pendingFallbackWaitMs,
+          parsingStageText:
+            attempt > 0
+              ? locale.value === "en"
                 ? "Retrying after rate limit…"
-                : "限流冷却结束，正在重试解析…";
-            syncActiveItemId(currentRun);
+                : "限流冷却结束，正在重试解析…"
+              : undefined,
+        },
+        async () => {
+          try {
+            const fetched = await fetchImpl(targetUrl, signal, locale.value);
+            if (fetched.cacheHit) {
+              refundTokenAndNotify(poolId);
+            }
+            return fetched;
+          } catch (err) {
+            const errRec = err as HttpStatusError & { cacheHit?: boolean };
+            if (errRec?.cacheHit) {
+              refundTokenAndNotify(poolId);
+            }
+            if (errRec?.status === 429) {
+              recordRateLimitAndNotify(poolId, errRec.retry_after_seconds);
+              const waitSec = errRec.retry_after_seconds;
+              if (
+                !errRec.rateLimitRetried &&
+                errRec.retryable !== false &&
+                attempt < MAX_BATCH_RATE_LIMIT_RETRIES &&
+                typeof waitSec === "number" &&
+                Number.isFinite(waitSec) &&
+                waitSec > 0 &&
+                waitSec <= MAX_AUTO_RETRY_AFTER_SECONDS
+              ) {
+                retryWaitMs = Math.ceil(waitSec) * 1000 + 250;
+                return null;
+              }
+              if (!Object.isFrozen(errRec)) {
+                errRec.rateLimitRetried = true;
+              }
+            }
+            throw err;
           }
-        }
-        try {
-          return await fetchImpl(targetUrl, signal, locale.value);
-        } catch (err) {
-          const errRec = err as HttpStatusError & { cacheHit?: boolean };
-          if (errRec?.cacheHit) {
-            refundTokenAndNotify(poolId);
-          }
-          if (errRec?.status === 429) {
-            recordRateLimitAndNotify(poolId, errRec.retry_after_seconds);
-          }
-          throw err;
-        }
-      },
-      signal,
-      (sec) => {
-        if (currentRun !== runSeq || signal.aborted) return;
-        item.status = "waiting";
-        item.cooldownSeconds = sec;
-        item.stageText =
-          locale.value === "en"
-            ? `Rate limited — retrying automatically in ${sec}s…`
-            : `触发服务端限流，${sec} 秒后自动重试…`;
-        syncActiveItemId(currentRun);
-      },
-    );
+        },
+      );
+      if (!res.ok) {
+        return null;
+      }
+      if (res.value !== null) {
+        fetchResult = res.value;
+        break;
+      }
+      pendingFallbackWaitMs = retryWaitMs ?? 0;
+    }
+
+    if (!fetchResult) return null;
     if (currentRun === runSeq && !signal.aborted) {
       item.status = "parsing";
       item.cooldownSeconds = 0;
       syncActiveItemId(currentRun);
-    }
-    if (cacheHit) {
-      refundTokenAndNotify(poolId);
     }
     const [
       { validateMediaEnvelope, withEnvelopeWarnings },
@@ -557,10 +650,10 @@ export function useBatchParser(options: UseBatchParserOptions) {
       import("../services/tbvideo"),
     ]);
     const media = withEnvelopeWarnings(
-      withTbvideoItems(validateMediaEnvelope(payload)),
-      payload,
+      withTbvideoItems(validateMediaEnvelope(fetchResult.payload)),
+      fetchResult.payload,
     );
-    return { media, cacheHit };
+    return { media, cacheHit: fetchResult.cacheHit };
   }
 
   async function parseSingleItem(
@@ -581,36 +674,92 @@ export function useBatchParser(options: UseBatchParserOptions) {
 
     const clientAssistedKind = detectClientAssistedParseKind(item.url, "all");
 
-    const acquirePoolSlot = async (
-      poolId: BatchRateLimitPoolId,
-    ): Promise<boolean> => {
-      const onWaitTick = (sec: number) => {
+    const formatPacingTick =
+      (isRateLimitRetry: boolean) => (sec: number) => {
         if (currentRun !== runSeq || runSignal.aborted) return;
         item.status = "waiting";
         item.cooldownSeconds = sec;
-        item.stageText =
-          locale.value === "en"
+        item.stageText = isRateLimitRetry
+          ? locale.value === "en"
+            ? `Rate limited — retrying automatically in ${sec}s…`
+            : `触发服务端限流，${sec} 秒后自动重试…`
+          : locale.value === "en"
             ? `Polite rate-limit pacing (${sec}s remaining)…`
             : `防限流礼貌冷却中（剩余 ${sec}s）…`;
         syncActiveItemId(currentRun);
       };
+
+    const getRemainingPoolWaitMs = (poolId: BatchRateLimitPoolId): number => {
+      const coordWait = coordinator.getPoolWaitMs?.(poolId) ?? 0;
+      const localWait = pacer.getWaitMs?.(poolId) ?? 0;
+      return Math.max(coordWait, localWait);
+    };
+
+    const waitOutsidePoolLock = async (
+      poolId: BatchRateLimitPoolId,
+      signal: AbortSignal,
+      onWaitTick: (sec: number) => void,
+      fallbackWaitMs = 0,
+    ): Promise<boolean> => {
+      const beforeWaitMs = now();
       await coordinator.waitForPersistedPacing?.(poolId, {
-        signal: runSignal,
+        signal,
         onWaitTick,
       });
       if (currentRun !== runSeq) return false;
-      if (runSignal.aborted) {
+      if (signal.aborted) {
+        item.status = "skipped";
+        item.cooldownSeconds = 0;
+        item.stageText = locale.value === "en" ? "Paused by user" : "已手动停止";
+        return false;
+      }
+      if (pacer.waitForCooldown) {
+        await pacer.waitForCooldown(poolId, {
+          signal,
+          onWaitTick,
+        });
+      } else if (fallbackWaitMs > 0) {
+        const elapsed = Math.max(0, now() - beforeWaitMs);
+        if (elapsed < fallbackWaitMs) {
+          await waitFallbackCooldown(fallbackWaitMs - elapsed, signal, onWaitTick);
+        }
+      }
+      if (currentRun !== runSeq) return false;
+      if (signal.aborted) {
+        item.status = "skipped";
+        item.cooldownSeconds = 0;
+        item.stageText = locale.value === "en" ? "Paused by user" : "已手动停止";
+        return false;
+      }
+      return true;
+    };
+
+    const acquirePoolSlot = async (
+      poolId: BatchRateLimitPoolId,
+      slotOpts: {
+        signal: AbortSignal;
+        onWaitTick: (sec: number) => void;
+        parsingStageText?: string;
+      },
+    ): Promise<boolean> => {
+      const { signal, onWaitTick, parsingStageText } = slotOpts;
+      await coordinator.waitForPersistedPacing?.(poolId, {
+        signal,
+        onWaitTick,
+      });
+      if (currentRun !== runSeq) return false;
+      if (signal.aborted) {
         item.status = "skipped";
         item.cooldownSeconds = 0;
         item.stageText = locale.value === "en" ? "Paused by user" : "已手动停止";
         return false;
       }
       await pacer.acquire(poolId, {
-        signal: runSignal,
+        signal,
         onWaitTick,
       });
       if (currentRun !== runSeq) return false;
-      if (runSignal.aborted) {
+      if (signal.aborted) {
         item.status = "skipped";
         item.cooldownSeconds = 0;
         item.stageText = locale.value === "en" ? "Paused by user" : "已手动停止";
@@ -620,9 +769,10 @@ export function useBatchParser(options: UseBatchParserOptions) {
       item.status = "parsing";
       item.cooldownSeconds = 0;
       item.stageText =
-        locale.value === "en"
+        parsingStageText ??
+        (locale.value === "en"
           ? "Detecting platform & extracting media…"
-          : "正在识别链接并提取无水印媒体信息…";
+          : "正在识别链接并提取无水印媒体信息…");
       syncActiveItemId(currentRun);
       return true;
     };
@@ -636,13 +786,14 @@ export function useBatchParser(options: UseBatchParserOptions) {
     const runWithPool = <T>(
       poolId: BatchRateLimitPoolId,
       fn: () => Promise<T>,
+      signal: AbortSignal = runSignal,
     ): Promise<T> =>
       coordinator.withPoolLock(
         poolId,
         {
-          signal: runSignal,
+          signal,
           onWaitingForLock: () => {
-            if (currentRun !== runSeq || runSignal.aborted) return;
+            if (currentRun !== runSeq || signal.aborted) return;
             item.status = "waiting";
             item.cooldownSeconds = 0;
             item.stageText =
@@ -653,21 +804,141 @@ export function useBatchParser(options: UseBatchParserOptions) {
           },
         },
         async () => {
-          if (currentRun !== runSeq || runSignal.aborted) {
-            throw runSignal.reason ?? new DOMException("Aborted", "AbortError");
-          }
-          if (item.status === "waiting") {
-            item.status = "parsing";
-            item.cooldownSeconds = 0;
-            item.stageText =
-              locale.value === "en"
-                ? "Detecting platform & extracting media…"
-                : "正在识别链接并提取无水印媒体信息…";
-            syncActiveItemId(currentRun);
+          if (currentRun !== runSeq || signal.aborted) {
+            throw signal.reason ?? new DOMException("Aborted", "AbortError");
           }
           return fn();
         },
       );
+
+    /**
+     * Acquires a paced slot in `poolId` while keeping all long cooldown and
+     * reactive 429 backoff waits OUTSIDE the cross-tab exclusive pool lock so
+     * sleeping items never block peer tabs in the same pool.
+     */
+    const runPacedInPool: RunPacedInPoolFn = async <T>(
+      poolId: BatchRateLimitPoolId,
+      opts: {
+        signal: AbortSignal;
+        isRateLimitRetry?: boolean;
+        fallbackWaitMs?: number;
+        parsingStageText?: string;
+      },
+      fn: () => Promise<T>,
+    ): Promise<{ ok: true; value: T } | { ok: false }> => {
+      const onWaitTick = formatPacingTick(Boolean(opts.isRateLimitRetry));
+      let pendingFallbackWaitMs = opts.fallbackWaitMs ?? 0;
+      let lastDeferredNow = -1;
+
+      while (true) {
+        if (currentRun !== runSeq) {
+          return { ok: false };
+        }
+        if (opts.signal.aborted) {
+          item.status = "skipped";
+          item.cooldownSeconds = 0;
+          item.stageText = locale.value === "en" ? "Paused by user" : "已手动停止";
+          return { ok: false };
+        }
+        const preWaitMs = getRemainingPoolWaitMs(poolId);
+        if (preWaitMs > 0 || pendingFallbackWaitMs > 0) {
+          const ready = await waitOutsidePoolLock(
+            poolId,
+            opts.signal,
+            onWaitTick,
+            pendingFallbackWaitMs,
+          );
+          pendingFallbackWaitMs = 0;
+          if (!ready) return { ok: false };
+        }
+
+        let deferredToOutsideWait = false;
+        const lockResult = await runWithPool(
+          poolId,
+          async (): Promise<{ ok: true; value: T } | { ok: false }> => {
+            const inLockWaitMs = getRemainingPoolWaitMs(poolId);
+            const currentNow = now();
+            if (
+              inLockWaitMs >= IN_LOCK_DEFER_WAIT_THRESHOLD_MS &&
+              currentNow !== lastDeferredNow
+            ) {
+              deferredToOutsideWait = true;
+              lastDeferredNow = currentNow;
+              return { ok: false };
+            }
+            const acquired = await acquirePoolSlot(poolId, {
+              signal: opts.signal,
+              onWaitTick,
+              parsingStageText: opts.parsingStageText,
+            });
+            if (!acquired) return { ok: false };
+            return { ok: true, value: await fn() };
+          },
+          opts.signal,
+        );
+
+        if (deferredToOutsideWait) {
+          continue;
+        }
+        return lockResult;
+      }
+    };
+
+    const runExtensionHelperWithRateLimitRetry = async <
+      T extends {
+        ok: boolean;
+        error?: string;
+        code?: string;
+        status?: number;
+        retryable?: boolean;
+        retryAfterSeconds?: number;
+      },
+    >(
+      poolId: BatchRateLimitPoolId,
+      signal: AbortSignal,
+      invoke: () => Promise<T>,
+    ): Promise<T> => {
+      let pendingFallbackWaitMs = 0;
+      for (let attempt = 0; ; attempt++) {
+        const res = await runPacedInPool(
+          poolId,
+          {
+            signal,
+            isRateLimitRetry: attempt > 0,
+            fallbackWaitMs: pendingFallbackWaitMs,
+            parsingStageText:
+              attempt > 0
+                ? locale.value === "en"
+                  ? "Retrying after rate limit…"
+                  : "限流冷却结束，正在重试解析…"
+                : undefined,
+          },
+          async () => {
+            const resp = await invoke();
+            if (isRateLimitExtensionResponse(resp)) {
+              recordRateLimitAndNotify(poolId, resp.retryAfterSeconds);
+            }
+            return resp;
+          },
+        );
+        if (!res.ok) {
+          return {
+            ok: false,
+            code: "ABORTED",
+            error: "Aborted",
+          } as T;
+        }
+        const resp = res.value;
+        if (resp.ok || attempt >= MAX_BATCH_RATE_LIMIT_RETRIES) {
+          return resp;
+        }
+        const retryWaitMs = resolveHelperRateLimitRetryWaitMs(resp, poolId);
+        if (retryWaitMs === null) {
+          return resp;
+        }
+        pendingFallbackWaitMs = retryWaitMs;
+      }
+    };
 
     try {
       item.status = "parsing";
@@ -697,27 +968,11 @@ export function useBatchParser(options: UseBatchParserOptions) {
             targetVideoId,
             parseOpts,
           ) =>
-            runWithPool("youtube_ejs", async () => {
-              const acquired = await acquirePoolSlot("youtube_ejs");
-              if (!acquired) {
-                return {
-                  ok: false,
-                  code: "ABORTED",
-                  error: "Aborted",
-                };
-              }
-              const resp = await parseYouTubeViaExtension(
-                targetVideoId,
-                parseOpts,
-              );
-              if (
-                !resp.ok &&
-                (resp.status === 429 || resp.code === "RATE_LIMITED")
-              ) {
-                recordRateLimitAndNotify("youtube_ejs", resp.retryAfterSeconds);
-              }
-              return resp;
-            });
+            runExtensionHelperWithRateLimitRetry(
+              "youtube_ejs",
+              parseOpts?.signal ?? runSignal,
+              () => parseYouTubeViaExtension(targetVideoId, parseOpts),
+            );
 
           await runYouTubeHelperParse({
             videoId,
@@ -779,16 +1034,14 @@ export function useBatchParser(options: UseBatchParserOptions) {
             platform: item.platform,
             isGeneric: item.isGeneric,
           });
-          const res = await runWithPool(fallbackPool, async () => {
-            if (!(await acquirePoolSlot(fallbackPool))) return null;
-            return requestStandardBatchParse(
-              item,
-              item.url,
-              fallbackPool,
-              runSignal,
-              currentRun,
-            );
-          });
+          const res = await requestStandardBatchParse(
+            item,
+            item.url,
+            fallbackPool,
+            runSignal,
+            currentRun,
+            runPacedInPool,
+          );
           if (!res) return;
           resolvedMedia = res.media;
           cacheHit = res.cacheHit;
@@ -801,25 +1054,13 @@ export function useBatchParser(options: UseBatchParserOptions) {
           parseOpts,
         ) =>
           // Releases `tiktok_finalize` lock in `finally` BEFORE returning so any
-          // fallback into `requestStandardParse` acquires `parse` non-nestedly.
-          runWithPool("tiktok_finalize", async () => {
-            const acquired = await acquirePoolSlot("tiktok_finalize");
-            if (!acquired) {
-              return {
-                ok: false,
-                code: "ABORTED",
-                error: "Aborted",
-              };
-            }
-            const resp = await parseTikTokViaExtension(targetUrl, parseOpts);
-            if (
-              !resp.ok &&
-              (resp.status === 429 || resp.code === "RATE_LIMITED")
-            ) {
-              recordRateLimitAndNotify("tiktok_finalize", resp.retryAfterSeconds);
-            }
-            return resp;
-          });
+          // 429 cooldown wait runs lock-free and any 404 fallback into
+          // `requestStandardParse` acquires `parse` non-nestedly.
+          runExtensionHelperWithRateLimitRetry(
+            "tiktok_finalize",
+            parseOpts?.signal ?? runSignal,
+            () => parseTikTokViaExtension(targetUrl, parseOpts),
+          );
 
         await runTikTokHelperParse({
           url: item.url,
@@ -829,19 +1070,17 @@ export function useBatchParser(options: UseBatchParserOptions) {
           pingExtension,
           parseTikTokViaExtension: pacedParseTikTok,
           requestStandardParse: async (targetUrl, sig) => {
-            const res = await runWithPool("parse", async () => {
-              const acquired = await acquirePoolSlot("parse");
-              if (!acquired) {
-                throw new DOMException("Aborted", "AbortError");
-              }
-              return requestStandardBatchParse(
-                item,
-                targetUrl,
-                "parse",
-                sig,
-                currentRun,
-              );
-            });
+            const res = await requestStandardBatchParse(
+              item,
+              targetUrl,
+              "parse",
+              sig,
+              currentRun,
+              runPacedInPool,
+            );
+            if (!res) {
+              throw sig.reason ?? new DOMException("Aborted", "AbortError");
+            }
             cacheHit = res.cacheHit;
             return res.media;
           },
@@ -870,16 +1109,14 @@ export function useBatchParser(options: UseBatchParserOptions) {
           platform: item.platform,
           isGeneric: item.isGeneric,
         });
-        const res = await runWithPool(stdPool, async () => {
-          if (!(await acquirePoolSlot(stdPool))) return null;
-          return requestStandardBatchParse(
-            item,
-            item.url,
-            stdPool,
-            runSignal,
-            currentRun,
-          );
-        });
+        const res = await requestStandardBatchParse(
+          item,
+          item.url,
+          stdPool,
+          runSignal,
+          currentRun,
+          runPacedInPool,
+        );
         if (!res) return;
         resolvedMedia = res.media;
         cacheHit = res.cacheHit;
