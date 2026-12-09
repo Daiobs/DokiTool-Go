@@ -4,7 +4,7 @@
   "info": {
     "title": "DokiTool Unified Media & Personal Agent API",
     "summary": "Unified Media v1 (schema_version=1.0) parsing, lazy item resolution, platform catalog, and owner telemetry API.",
-    "description": "Machine-readable contract for DokiTool's public Unified Media v1 endpoints and Bearer API Channels (`Authorization: Bearer <token>`, supporting both `DOKITOOL_OWNER_TOKEN` and named SHA-256 keys from `DOKITOOL_API_KEYS_FILE` across `owner`, `agent`, and `friend` roles). Never pass tokens in query parameters: query-parameter tokens are ignored without error on `/api/parse`, `/api/resolve`, and `/api/platforms` (treating the request as an anonymous visitor while leaking the secret into access logs and shell history), and rejected on `/api/stats`. Never forward `Authorization` or `Cookie` headers to third-party media CDNs. Scope: this OpenAPI document targets general-purpose clients and personal agents, covering the public Unified Media v1 endpoints and owner telemetry endpoint (`/api/platforms`, `/api/parse`, `/api/resolve`, `/api/stats`); same-origin browser helper handshake endpoints (`/api/youtube/context`, `POST /api/youtube/finalize`) are internal companion interfaces intentionally omitted from generic OpenAPI client codegen, documented in `docs/API.md`, and continuously reconciled against Caddy routing by `scripts/check-openapi.py`. Zero server media proxying is performed across all platforms.",
+    "description": "Machine-readable contract for DokiTool's public Unified Media v1 endpoints and Bearer API Channels (`Authorization: Bearer <token>`, supporting both `DOKITOOL_OWNER_TOKEN` and named SHA-256 keys from `DOKITOOL_API_KEYS_FILE` across `owner`, `agent`, and `friend` roles). Never pass tokens in query parameters: query-parameter tokens are ignored without error on `/api/parse`, `/api/resolve`, and `/api/platforms` (treating the request as an anonymous visitor while leaking the secret into access logs and shell history), and rejected on `/api/stats`. Never forward `Authorization` or `Cookie` headers to third-party media CDNs. Scope: this OpenAPI document targets general-purpose clients and personal agents, covering the public Unified Media v1 endpoints and owner telemetry endpoints (`/api/platforms`, `/api/parse`, `/api/resolve`, `/api/stats`, `/api/monitor/patrol`); same-origin client cooperative handshake/finalize endpoints (`/api/youtube/context`, `POST /api/youtube/finalize`, `POST /api/tiktok/finalize`, used by the official Chrome MV3 extension and Bearer-authenticated `tools/dokitool-agent`) are companion interfaces intentionally omitted from generic OpenAPI client codegen, documented in `docs/API.md`, and continuously reconciled against Caddy routing by `scripts/check-openapi.py`. Zero server media proxying is performed across all platforms.",
     "version": "1.0.0",
     "license": {
       "name": "MIT",
@@ -70,7 +70,7 @@
       "get": {
         "operationId": "parseMedia",
         "summary": "Parse a share URL or share text into Unified Media v1 items",
-        "description": "Extracts normalized media items, variants, and direct CDN delivery sources for a supported public post using two-tier routing: Tier-1 matches registered core catalog domains first with unchanged platform adapters and quotas; when `DOKITOOL_YTDLP_GENERIC_ENABLED` is active and `platform` is omitted or `all`, Tier-2 routes valid public non-catalog URLs (<= 2048 bytes, no fragment/localhost/internal/self-domain/empty path+query) through an isolated generic slow admission pool (`PARSE_GENERIC`) to named yt-dlp extractors (strictly disabling the blind `generic` web scraper), returning a normalized dynamic `data.platform` (cached up to 60s; unsupported sites return 400 `UNSUPPORTED_PLATFORM`). Explicit `platform=<id>` and `/api/resolve` never trigger Tier-2 generic fallback. Accepts optional Bearer credentials (`DOKITOOL_OWNER_TOKEN` or named SHA-256 keys from `DOKITOOL_API_KEYS_FILE` with `owner`, `agent`, or `friend` roles): each key uses an isolated per-key execution pool (`concurrency`, `slow_concurrency`, rate bucket, and FIFO queue) instead of the anonymous per-IP rate limiter, enforces optional per-key `platforms` scope (non-empty allowlists must explicitly include `\"ytdlp_generic\"` to access Tier-2 generic fallback, returning HTTP 401 `INVALID_INPUT` for disallowed platforms/scopes), and serves fresh in-process cache hits via the post-auth zero-slot cache fast-path without consuming per-key concurrency slots. Tokens passed in query parameters (e.g. `?token=...`) are ignored without error and processed as anonymous visitor requests.",
+        "description": "Extracts normalized media items, variants, and direct CDN delivery sources for a supported public post using two-tier routing: Tier-1 matches registered core catalog domains first with unchanged platform adapters and quotas; when `DOKITOOL_YTDLP_GENERIC_ENABLED` is active and `platform` is omitted or `all`, Tier-2 routes valid public non-catalog URLs (<= 2048 bytes, no fragment/localhost/internal/self-domain/empty path+query) through an isolated generic slow admission pool (`PARSE_GENERIC`) to named yt-dlp extractors (strictly disabling the blind `generic` web scraper), returning a normalized dynamic `data.platform` (cached up to 60s; unsupported sites return 400 `UNSUPPORTED_PLATFORM`). Explicit `platform=<id>` and `/api/resolve` never trigger Tier-2 generic fallback. Accepts optional Bearer credentials (`DOKITOOL_OWNER_TOKEN` or named SHA-256 keys from `DOKITOOL_API_KEYS_FILE` with `owner`, `agent`, or `friend` roles): each key uses an isolated per-key execution pool (`concurrency`, `slow_concurrency`, rate bucket, and FIFO queue) instead of the anonymous per-IP rate limiter, enforces optional per-key `platforms` scope (non-empty allowlists must explicitly include `\"ytdlp_generic\"` to access Tier-2 generic fallback, returning HTTP 403 `FORBIDDEN` for disallowed platforms/scopes), and serves fresh in-process cache hits via the post-auth zero-slot cache fast-path without consuming per-key concurrency slots. Tokens passed in query parameters (e.g. `?token=...`) are ignored without error and processed as anonymous visitor requests.",
         "security": [
           {},
           {
@@ -142,7 +142,7 @@
       "get": {
         "operationId": "resolveDeferredItem",
         "summary": "Lazily resolve a deferred multipart item (e.g. Bilibili P2..Pn)",
-        "description": "Resolves a specific `deferred` item using the exact `resolve_url` parameters (`url`, `item_id`, `platform`) returned by `/api/parse`. Accepts optional `owner`, `agent`, and `friend` Bearer credentials (`DOKITOOL_OWNER_TOKEN` or `DOKITOOL_API_KEYS_FILE`), enforcing optional per-key `platforms` scope (HTTP 401 `INVALID_INPUT` when disallowed), serving fresh cache hits via the post-auth zero-slot cache fast-path without consuming per-key concurrency slots, and isolating uncached resolutions in the caller key's pool.",
+        "description": "Resolves a specific `deferred` item using the exact `resolve_url` parameters (`url`, `item_id`, `platform`) returned by `/api/parse`. Accepts optional `owner`, `agent`, and `friend` Bearer credentials (`DOKITOOL_OWNER_TOKEN` or `DOKITOOL_API_KEYS_FILE`), enforcing optional per-key `platforms` scope (HTTP 403 `FORBIDDEN` when disallowed), serving fresh cache hits via the post-auth zero-slot cache fast-path without consuming per-key concurrency slots, and isolating uncached resolutions in the caller key's pool.",
         "security": [
           {},
           {
@@ -217,7 +217,7 @@
       "get": {
         "operationId": "getStats",
         "summary": "Read in-process aggregate runtime telemetry snapshot (owner role required)",
-        "description": "Returns bounded-cardinality aggregate request, cache, admission queue, per-key API key pool (`api_keys`), yt-dlp slot, Shanghai resolver, parse latency, read-only runtime configuration switches (`runtime`), and rolling Asia/Shanghai (UTC+8) 30-day (`daily`) and 24-hour (`hourly`) bucket metrics. Strictly requires an `owner`-role Bearer credential (`DOKITOOL_OWNER_TOKEN` or an `owner`-role key in `DOKITOOL_API_KEYS_FILE`); valid `agent` or `friend` keys receive HTTP 401 (`code: \"INVALID_INPUT\"`, `retryable: false`) without charging the anonymous IP bucket, while missing, disabled, or invalid tokens return HTTP 401 and charge the anonymous per-IP burst bucket. Authenticated `owner` calls do not consume a concurrency slot or increment parse request counters, and any unrecognized query parameter or trailing bare `?` returns HTTP 400 (`INVALID_INPUT`).",
+        "description": "Returns bounded-cardinality aggregate request, cache, admission queue, per-key API key pool (`api_keys`), yt-dlp slot, Shanghai resolver, parse latency, read-only runtime configuration switches (`runtime`), and rolling Asia/Shanghai (UTC+8) 30-day (`daily`) and 24-hour (`hourly`) bucket metrics. Strictly requires an `owner`-role Bearer credential (`DOKITOOL_OWNER_TOKEN` or an `owner`-role key in `DOKITOOL_API_KEYS_FILE`); valid `agent` or `friend` keys receive HTTP 403 (`code: \"FORBIDDEN\"`, `retryable: false`) without charging the anonymous IP bucket, while missing, disabled, or invalid tokens return HTTP 401 and charge the anonymous per-IP burst bucket. Authenticated `owner` calls do not consume a concurrency slot or increment parse request counters, and any unrecognized query parameter or trailing bare `?` returns HTTP 400 (`INVALID_INPUT`).",
         "security": [
           {
             "BearerAuth": []
@@ -3654,7 +3654,7 @@
           "unauthorized": {
             "type": "integer",
             "minimum": 0,
-            "description": "Cumulative requests rejected with HTTP 401 due to role restriction (/api/stats) or per-key platform allowlist."
+            "description": "Cumulative requests rejected with HTTP 403 FORBIDDEN due to role restriction (/api/stats, /api/monitor/patrol) or per-key platform allowlist."
           },
           "waited": {
             "type": "integer",
@@ -4014,12 +4014,12 @@
           "youtube_finalize_ok": {
             "type": "integer",
             "minimum": 0,
-            "description": "POST /api/youtube/finalize executions returning HTTP 200 and code='OK' after passing HTTP/policy pre-checks (persisted across restarts; excludes 404 unconfigured, 401/503 policy rejections, 405, 409, and 400 body-read/limit failures)."
+            "description": "POST /api/youtube/finalize executions returning HTTP 200 and code='OK' after passing HTTP/policy pre-checks (persisted across restarts; excludes 404 unconfigured, 401/403/503 policy rejections, 405, 409, 415, 413, and body-read/limit failures)."
           },
           "youtube_finalize_failed": {
             "type": "integer",
             "minimum": 0,
-            "description": "POST /api/youtube/finalize executions failing inside Helper.Finalize after passing HTTP/policy pre-checks (persisted across restarts; 1:1 aligned with youtube_helper.finalize_errors)."
+            "description": "POST /api/youtube/finalize executions failing with server-side HTTP >= 500 inside Helper.Finalize after passing HTTP/policy pre-checks (persisted across restarts; excludes client-scoped 4xx rejections; 1:1 aligned with youtube_helper.finalize_errors)."
           },
           "tiktok_finalize_ok": {
             "type": "integer",
@@ -4029,7 +4029,7 @@
           "tiktok_finalize_failed": {
             "type": "integer",
             "minimum": 0,
-            "description": "POST /api/tiktok/finalize executions failing inside TikTok Finalize after passing HTTP/policy pre-checks (persisted across restarts; 1:1 aligned with tiktok.finalize_failed)."
+            "description": "POST /api/tiktok/finalize executions failing with server-side HTTP 500/503/504 inside TikTok Finalize after passing HTTP/policy pre-checks (persisted across restarts; excludes client-scoped 4xx and client-submitted non-zero detail.StatusCode 502; 1:1 aligned with tiktok.finalize_failed)."
           },
           "latency_ms": {
             "$ref": "#/components/schemas/DailyLatencySummary"
@@ -4602,7 +4602,7 @@
           "finalize_requests": {
             "type": "integer",
             "minimum": 0,
-            "description": "Cumulative POST /api/youtube/finalize calls entering Helper.Finalize after HTTP/policy pre-checks (excludes 404 unconfigured, 401/503 policy/breaker rejections, 405, 409, and 400 body-read/limit failures)."
+            "description": "Cumulative POST /api/youtube/finalize calls entering Helper.Finalize after HTTP/policy pre-checks (excludes 404 unconfigured, 401/403/503 policy/breaker rejections, 405, 409, 415, 413, and body-read/limit failures)."
           },
           "finalize_ok": {
             "type": "integer",
@@ -4612,7 +4612,7 @@
           "finalize_errors": {
             "type": "integer",
             "minimum": 0,
-            "description": "Cumulative Helper.Finalize calls returning any non-OK outcome including disabled kill-switch, unconfigured sandbox, bad JSON, or solver error (1:1 aligned with daily youtube_finalize_failed)."
+            "description": "Cumulative Helper.Finalize calls returning server-side HTTP >= 500 outcomes such as disabled kill-switch, unconfigured sandbox, solver failure, or timeout (excludes client-scoped 4xx rejections; 1:1 aligned with daily youtube_finalize_failed)."
           },
           "finalize_latency_sum_ms": {
             "type": "integer",

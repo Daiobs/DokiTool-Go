@@ -14,11 +14,11 @@
 | `GET /api/platforms` | `schema_version=1.0`（必填）；返回当前已启用平台的公开目录。 |
 | `GET /api/stats` | 可选 `schema_version=1.0`；仅限 `owner` 角色 Bearer 凭据访问（`DOKITOOL_OWNER_TOKEN` 或 `DOKITOOL_API_KEYS_FILE` 中的 `role: "owner"` 密钥），返回进程内请求、缓存、准入池（`admission.{fast,slow,generic_slow,owner}`）、`ytdlp` 与 `ytdlp_generic` 并发槽位、各 API 密钥池（`data.api_keys`）、冷/全量延迟直方图（`parse_latency_cold_ms` / `parse_latency_ms`）、只读脱敏运行开关（`data.runtime`）以及按 `Asia/Shanghai`（UTC+8）统计的近 30 天日桶（`data.daily`）与近 24 小时时桶（`data.hourly`）快照；缺失或无效凭据返回 HTTP `401 UNAUTHORIZED`（`WWW-Authenticate: Bearer realm="dokitool"`），`agent` / `friend` 角色密钥访问返回 HTTP `403 FORBIDDEN`（`retryable: false`）。 |
 | `GET /api/monitor/patrol` | 可选 `schema_version=1.0`；仅限 `owner` 角色 Bearer 凭据访问，只读返回由独立宿主机定时巡检进程（`scripts/prod-smoke/patrol.py`）写入的脱敏平台巡检快照（未配置快照路径时返回 `configured: false`）；`agent` / `friend` 角色密钥访问返回 HTTP `403 FORBIDDEN`。 |
-| `GET /api/youtube/context` | `schema_version=1.0`（必填）；在启用 `DOKITOOL_YOUTUBE_HELPER` 时返回当前缓存的 YouTube `player_id`、`signature_timestamp` 与固定客户端参数，供官方 Chrome MV3 扩展在浏览器端请求播放清单。未启用时返回 `404 NOT_FOUND`。 |
-| `POST /api/youtube/finalize` | `schema_version=1.0`（必填），可选 `debug=1`；要求 `Content-Type: application/json`（拒绝 `Sec-Fetch-Site: cross-site`），接收官方 Chrome MV3 扩展提交的流清单载荷（`<= 512 KiB`），在无权限 Deno `ejs` 沙箱内完成签名解算并返回标准统一媒体 v1 结果。未启用时返回 `404 NOT_FOUND`。 |
-| `POST /api/tiktok/finalize` | `schema_version=1.0`（必填），可选 `debug=1`；要求 `Content-Type: application/json`（拒绝 `Sec-Fetch-Site: cross-site`），接收官方 Chrome MV3 扩展（`v0.1.0+` `tiktok_parse`）提交的已展开 `source_url`、`webapp.video-detail` 水合数据与客户端解析出的 `resolved_tiers`（`<= 512 KiB`），在服务端以**纯 CPU、零出站网络请求**完成严格白名单校验与标准统一媒体 v1 格式化（不写入共享解析缓存）。 |
+| `GET /api/youtube/context` | `schema_version=1.0`（必填）；在启用 `DOKITOOL_YOUTUBE_HELPER` 时返回当前缓存的 YouTube `player_id`、`signature_timestamp` 与固定客户端参数，供官方 Chrome MV3 扩展与携带有效 Bearer Token 的 `tools/dokitool-agent`（CLI / MCP）在客户端出口请求播放清单。未启用时返回 `404 NOT_FOUND`。 |
+| `POST /api/youtube/finalize` | `schema_version=1.0`（必填），可选 `debug=1`；要求 `Content-Type: application/json`（拒绝 `Sec-Fetch-Site: cross-site`），接收官方 Chrome MV3 扩展或 Bearer 鉴权 `tools/dokitool-agent` 提交的流清单载荷（`<= 512 KiB`），在无权限 Deno `ejs` 沙箱内完成签名解算并返回标准统一媒体 v1 结果。未启用时返回 `404 NOT_FOUND`。 |
+| `POST /api/tiktok/finalize` | `schema_version=1.0`（必填），可选 `debug=1`；要求 `Content-Type: application/json`（拒绝 `Sec-Fetch-Site: cross-site`），接收官方 Chrome MV3 扩展（`v0.1.0+` `tiktok_parse`）或 Bearer 鉴权 `tools/dokitool-agent` 提交的已展开 `source_url`、`webapp.video-detail` 水合数据与客户端解析出的 `resolved_tiers`（`<= 512 KiB`），在服务端以**纯 CPU、零出站网络请求**完成严格白名单校验与标准统一媒体 v1 格式化（不写入共享解析缓存）。 |
 
-> **OpenAPI 契约覆盖范围**：[docs/openapi.json](openapi.json) 面向通用客户端与个人 Agent，覆盖统一媒体 v1 公开接口与 Owner 监控统计接口（`/api/platforms`、`/api/parse`、`/api/resolve`、`/api/stats`、`/api/monitor/patrol`）；Chrome MV3 官方扩展内部协作端点（`/api/youtube/context`、`POST /api/youtube/finalize`、`POST /api/tiktok/finalize`）属于内部专用配套接口，不在通用 OpenAPI 客户端生成契约内暴露，其协议规范见本文档并由 `scripts/check-openapi.py` 的 Caddy 路由对账门禁持续校验。全站所有平台均坚持零服务端媒体流中转。
+> **OpenAPI 契约覆盖范围**：[docs/openapi.json](openapi.json) 面向通用客户端与个人 Agent，覆盖统一媒体 v1 公开接口与 Owner 监控统计接口（`/api/platforms`、`/api/parse`、`/api/resolve`、`/api/stats`、`/api/monitor/patrol`）；同源客户端协同端点（`/api/youtube/context`、`POST /api/youtube/finalize`、`POST /api/tiktok/finalize`，供官方 Chrome MV3 扩展与 Bearer 鉴权 `tools/dokitool-agent` 使用）属于配套协作接口，不在通用 OpenAPI 客户端生成契约内暴露，其协议规范见本文档并由 `scripts/check-openapi.py` 的 Caddy 路由对账门禁持续校验。全站所有平台均坚持零服务端媒体流中转。
 
 ```sh
 curl --get 'https://snap.example.com/api/parse' \
@@ -104,12 +104,12 @@ variant 的 `state:"deferred"` 是待解析能力预留，只有 ID、可选标�
 - `access` 省略表示 `direct`；`relay` 必须是 API-relative 地址，前端按配置的 API origin 展开。source 不能携带 Cookie、Authorization 或任意请求头。`browser_fetch` 描述可读取性，不等同于默认文件资格，也不是服务器中转指令。
 - 已知有效期写 `expires_at`，同时响应提供 `generated_at`。过期来源不能作为默认；既有选择过期不能静默换成另一版本。
 
-## YouTube 浏览器助手接口
+## YouTube 客户端协同接口（扩展 & Bearer Agent）
 
-当服务端启用 `DOKITOOL_YOUTUBE_HELPER` 且 Deno 与 `yt-dlp-ejs` 脚本通过启动期 SHA-256 校验时，开放以下同源协作接口（服务端全程只访问 `https://www.youtube.com` 获取播放器脚本，绝不请求 `*.googlevideo.com`）：
+当服务端启用 `DOKITOOL_YOUTUBE_HELPER` 且 Deno 与 `yt-dlp-ejs` 脚本通过启动期 SHA-256 校验时，开放以下同源协作接口（服务端全程只访问 `https://www.youtube.com` 获取播放器脚本，绝不请求 `*.googlevideo.com`），供官方 Chrome MV3 扩展及携带有效 Bearer Token 的 `tools/dokitool-agent`（CLI / Stdio MCP）使用：
 
 1. **`GET /api/youtube/context?schema_version=1.0`**
-   - 内存缓存命中未过期播放器上下文时走 `CATALOG` 准入池，缓存未命中触发刷新时走 `PARSE_SLOW` 准入池（播放器缓存默认有效期 6 小时，刷新失败时允许最多 1 小时陈旧回退）。
+   - 匿名请求命中内存缓存时走 `CATALOG` 准入池，缓存未命中触发刷新时走 `PARSE_SLOW` 准入池；携带有效 Bearer 密钥时受密钥 `platforms` 白名单校验（未包含 `"youtube"` 返回 `403 FORBIDDEN`），命中新鲜缓存走零槽位快路径（播放器缓存默认有效期 6 小时，刷新失败时允许最多 1 小时陈旧回退）。
    - 成功返回 HTTP `200`：
      ```json
      {
@@ -125,20 +125,21 @@ variant 的 `state:"deferred"` 是待解析能力预留，只有 ID、可选标�
      }
      ```
 2. **`POST /api/youtube/finalize?schema_version=1.0`**（可选 `&debug=1`）
-   - 走 `PARSE_SLOW` 准入池；请求体上限为 **`512 KiB`**，`formats` 与 `adaptiveFormats` 条目总数上限为 **`256`**。
-   - 请求 JSON 字段：`video_id`（11 位视频 ID）、`player_id`（8 位十六进制播放器 ID）、可选元数据（`title`、`author`、`duration_seconds`、`thumbnail`）、客户端从 `www.youtube.com` 取回的 `formats` / `adaptiveFormats` 数组，以及可选的 `captions`（含 `playerCaptionsTracklistRenderer.captionTracks`；服务端仅白名单校验 `https://www.youtube.com/api/timedtext` 元数据直链，绝不在服务端拉取字幕正文）。
-   - 服务端在零权限 Deno 沙箱中批量解算 `s` / `n` 挑战参数，严格校验生成的直链必须为 `https://*.googlevideo.com/videoplayback`（无凭据、无自定义端口、无片段锚点），最终返回标准统一媒体 v1 响应（`extra.youtube_helper.status = "ready"`）。
+   - **治理与准入边界**：要求 `Content-Type: application/json`（非 JSON 返回 `415 UNSUPPORTED_MEDIA_TYPE`）、拒绝 `Sec-Fetch-Site: cross-site`（返回 `403 FORBIDDEN`）、请求体硬上限 **`512 KiB`**（超限返回 `413 PAYLOAD_TOO_LARGE`）且有界预读超时 `5s`；预读阶段由独立 `finalizeBodyGate` 门控并严格位于并发槽位获取之前，防止慢速上传占用 `YOUTUBE_EJS` 池或 Bearer 密钥 `slow_concurrency` 槽位。匿名请求通过预读后进入独立 `YOUTUBE_EJS` 准入池；Bearer 请求在校验 `platforms` 白名单后进入该密钥独立并发池并计入单 Key 统计。
+   - **运维防误告警边界**：`youtube_helper.finalize_errors` 与 `daily[].youtube_finalize_failed` 仅统计服务端 `>= 500` 异常（如 Deno 沙箱解算失败或超时），客户端提交畸形载荷导致的 `4xx`（`400 INVALID_INPUT`、`404 NO_MEDIA` 等）不污染服务端 SLA 失败指标。
+   - 请求 JSON 字段：`video_id`（11 位视频 ID）、`player_id`（8 位十六进制播放器 ID）、可选元数据（`title`、`author`、`duration_seconds`、`thumbnail`）、客户端从 `www.youtube.com` 取回的 `formats` / `adaptiveFormats` 数组（合计条目上限 **`256`**），以及可选的 `captions`（含 `playerCaptionsTracklistRenderer.captionTracks`；服务端仅白名单校验 `https://www.youtube.com/api/timedtext` 元数据直链，绝不在服务端拉取字幕正文）。
+   - 服务端在零权限 Deno 沙箱中批量解算 `s` / `n` 挑战参数，严格校验生成的直链必须为 `https://*.googlevideo.com/videoplayback`（无凭据、无自定义端口、无片段锚点），最终返回标准统一媒体 v1 响应。
 
-## TikTok 扩展协同定型接口
+## TikTok 客户端协同定型接口（扩展 & Bearer Agent）
 
-当后端注册了 `tiktok` 平台适配器时，开放 **`POST /api/tiktok/finalize?schema_version=1.0`**（可选 `&debug=1`），供官方 Chrome MV3 扩展（`v0.1.0+` 声明 `tiktok_parse` 能力）执行 Route C+ 零 Cookie 协同解析；现有服务端 `GET /api/parse` 原生 TikTok 解析通道及其可选配置完整保留。
+当后端注册了 `tiktok` 平台适配器时，开放 **`POST /api/tiktok/finalize?schema_version=1.0`**（可选 `&debug=1`），供官方 Chrome MV3 扩展（`v0.1.0+` 声明 `tiktok_parse` 能力）与携带有效 Bearer Token 的 `tools/dokitool-agent`（CLI / Stdio MCP）执行 Route C+ 零 Cookie 客户端出口协同解析；现有服务端 `GET /api/parse` 原生 TikTok 解析通道及其可选配置完整保留。
 
-- **治理与准入边界**：走 `fast` 快解析准入池（单平台舱壁 `"tiktok"`），受运行时 `circuit_breaker.disabled_platforms: ["tiktok"]` 秒级停用与 Bearer 密钥 `platforms` 白名单统一管控；**全程零出站网络请求、零外部进程，不读写共享 `parseCache`**，杜绝客户端提交内容污染服务端缓存或伪造服务端直连风控统计。
+- **治理与准入边界**：要求 `Content-Type: application/json`（`415`）、拒绝 `Sec-Fetch-Site: cross-site`（`403`），请求体通过独立 `finalizeBodyGate` 在进入并发池前完成 `<= 512 KiB` / `5s` 有界预读；匿名请求进入独立 `tiktokFinalize` 准入池，Bearer 请求校验 `platforms` 白名单后进入该密钥独立并发池并计入单 Key 统计。受运行时 `circuit_breaker.disabled_platforms: ["tiktok"]` 秒级停用统一管控；**全程零出站网络请求、零外部进程，不读写共享 `parseCache`**。`tiktok.finalize_failed` 与 `daily[].tiktok_finalize_failed` 仅统计服务端 `500`/`503`/`504` 异常，客户端提交非法载荷（`4xx`）或非零 `detail.StatusCode`（`502`）不会触发 `/monitor` 误报 `TIKTOK_RISK_DEGRADED`。
 - **不可信输入强校验（Fail-Closed）**：
   - 请求体上限 **`512 KiB`**、读超时 `5s`、`DisallowUnknownFields` 且拒绝尾随 JSON；
   - `source_url` 必须为已展开的合法 TikTok 作品长链（拒绝短链、主页/用户页与非 TikTok 域），并与 `video_detail.itemInfo.itemStruct.id` 一致性交叉校验；
   - `resolved_tiers`（上限 `16` 项，禁止重复 `play_url`）每项均须满足 `play_url` 为 `https://www.tiktok.com/aweme/v1/play/...` 且严格属于当前作品的候选视频档位（Photo Mode 拒绝非空 `resolved_tiers`），`direct_url` 须通过 `AllowedMediaURL` 校验（仅限 4 个无 Cookie TikTok CDN 后缀，拒绝 `*-webapp-prime.tiktok.com`、`tk=tt_chain_token`、明文 HTTP、非 443 端口、凭据、片段与 IP 字面量）；
-  - 输出与原生 Go `GET /api/parse` 完全一致的 `unified-v1` 契约（视频 `browser_fetch: "blocked"` 交由扩展 DNR `1009` 零 Cookie 直下；图文/封面/配乐 `browser_fetch: "allowed"`）。
+  - 输出与原生 Go `GET /api/parse` 完全一致的 `unified-v1` 契约（视频 `browser_fetch: "blocked"` 交由扩展 DNR `1009` 或 `tools/dokitool-agent` 附带 `Referer: https://www.tiktok.com/` 零 Cookie 直下；图文/封面/配乐 `browser_fetch: "allowed"`）。
 
 ## 错误码、限流退避与分 P 语义
 
