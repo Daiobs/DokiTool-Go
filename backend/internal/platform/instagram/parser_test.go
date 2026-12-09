@@ -1287,10 +1287,11 @@ func TestParseInstagramPostVideoParallelNativeSupplementTimeoutAndErrorFallback(
 		t.Fatalf("expected yt-dlp post_video_720.mp4 result on supplement timeout, got %+v", videoItems)
 	}
 
-	// 4. Non-429 native failures (HTTP 500, login-wall HTML/JSON, malformed body)
-	// on a /p/ video post proceed to yt-dlp and return the video result without failing.
-	// (HTTP 429 on embed intentionally short-circuits to avoid rate-limit amplification;
-	// covered separately in TestInstagramRateLimitRecoveryAndDualBucketCooldown.)
+	// 4. Native failures (HTTP 500, login-wall HTML/JSON, malformed body) on a /p/
+	// video post proceed to yt-dlp and return the video result without failing.
+	// (HTTP 429 on embed trips embedCooldown and symmetrically falls through to a
+	// healthy yt-dlp bucket while blocking GraphQL fan-out; covered separately in
+	// TestInstagramRateLimitRecoveryAndDualBucketCooldown.)
 	nativeFailureCases := []struct {
 		name    string
 		fetchFn func(context.Context, fetch.Request) (fetch.Response, error)
@@ -2363,32 +2364,36 @@ func TestInstagramRateLimitRecoveryAndDualBucketCooldown(t *testing.T) {
 		)
 		p.nowFn = func() time.Time { return clock }
 
-		// Call 1 (/p/): embed HTTP 429 -> trips 25s embedCooldown, 0 yt-dlp, 0 GraphQL!
+		// Call 1 (/p/): embed HTTP 429 (25s) falls through to healthy yt-dlp, which also hits 429 (60s) ->
+		// trips BOTH embedCooldown (25s) and apiCooldown (60s), 0 GraphQL, returns earliest recovery (25s)!
 		env1, err := p.Parse(context.Background(), "https://www.instagram.com/p/Embed429Post/", now)
 		if err != nil {
 			t.Fatalf("call 1 error: %v", err)
 		}
 		if unified.Str(env1["code"]) != "RATE_LIMITED" {
-			t.Fatalf("expected RATE_LIMITED on embed 429, got %+v", env1)
+			t.Fatalf("expected RATE_LIMITED on dual embed+yt-dlp 429, got %+v", env1)
 		}
 		if ra, ok := unified.PHPInt(unified.Map(env1["error"])["retry_after_seconds"]); !ok || ra != 25 {
-			t.Fatalf("expected retry_after_seconds=25 from Retry-After header, got %+v", env1["error"])
+			t.Fatalf("expected retry_after_seconds=25 (min of 25s embed and 60s api cooldown), got %+v", env1["error"])
 		}
-		if embedHits.Load() != 1 || ytHits.Load() != 0 || gqlHits.Load() != 0 {
-			t.Fatalf("embed 429 must not fan out to yt-dlp or GraphQL: embed=%d yt=%d gql=%d", embedHits.Load(), ytHits.Load(), gqlHits.Load())
+		if embedHits.Load() != 1 || ytHits.Load() != 1 || gqlHits.Load() != 0 {
+			t.Fatalf("dual 429 must probe each bucket once with 0 GraphQL: embed=%d yt=%d gql=%d", embedHits.Load(), ytHits.Load(), gqlHits.Load())
 		}
 
-		// Call 2 (/reel/): embedCooldown is active so only yt-dlp runs, which also hits 429 -> trips 60s apiCooldown!
+		// Call 2 (/reel/, 5s later): BOTH embedCooldown (20s left) and apiCooldown (55s left) active -> ZERO outbound calls!
 		clock = clock.Add(5 * time.Second)
 		env2, err := p.Parse(context.Background(), "https://www.instagram.com/reel/Both429Reel/", now+5)
 		if err != nil || unified.Str(env2["code"]) != "RATE_LIMITED" {
 			t.Fatalf("call 2 expected RATE_LIMITED, got env=%+v err=%v", env2, err)
 		}
+		if ra, ok := unified.PHPInt(unified.Map(env2["error"])["retry_after_seconds"]); !ok || ra != 20 {
+			t.Fatalf("call 2 expected min remaining cooldown 20s, got %+v", env2["error"])
+		}
 		if embedHits.Load() != 1 || ytHits.Load() != 1 || gqlHits.Load() != 0 {
-			t.Fatalf("call 2 counts embed=%d yt=%d gql=%d, want 1/1/0", embedHits.Load(), ytHits.Load(), gqlHits.Load())
+			t.Fatalf("call 2 must make 0 outbound calls during dual cooldown: embed=%d yt=%d gql=%d", embedHits.Load(), ytHits.Load(), gqlHits.Load())
 		}
 
-		// Call 3: BOTH embedCooldown (20s left) and apiCooldown (60s left) active -> ZERO outbound calls!
+		// Call 3 (/p/, still inside dual cooldown): ALSO makes ZERO outbound calls!
 		env3, err := p.Parse(context.Background(), "https://www.instagram.com/p/ZeroHitPost/", now+5)
 		if err != nil || unified.Str(env3["code"]) != "RATE_LIMITED" {
 			t.Fatalf("call 3 expected RATE_LIMITED, got env=%+v err=%v", env3, err)
@@ -2398,6 +2403,177 @@ func TestInstagramRateLimitRecoveryAndDualBucketCooldown(t *testing.T) {
 		}
 		if embedHits.Load() != 1 || ytHits.Load() != 1 || gqlHits.Load() != 0 {
 			t.Fatalf("call 3 must make 0 outbound calls during dual cooldown: embed=%d yt=%d gql=%d", embedHits.Load(), ytHits.Load(), gqlHits.Load())
+		}
+	})
+
+	t.Run("p_embed_429_symmetrically_recovers_video_via_healthy_ytdlp_on_first_call_with_zero_graphql", func(t *testing.T) {
+		clock := time.Unix(now, 0)
+		var embedHits, ytHits, gqlHits atomic.Int32
+		p := NewWithFetcher(
+			&stubExtractor{
+				enabled: true,
+				extract: func(context.Context, string) (*ytengine.Info, error) {
+					ytHits.Add(1)
+					return &ytengine.Info{
+						ID:        "FirstCallVid1",
+						Title:     "First-Call /p/ Video Rescued",
+						Thumbnail: "https://scontent-nrt1-1.cdninstagram.com/v/t51.2885-15/first_vid_thumb.jpg",
+						Formats: []ytengine.Format{{
+							FormatID: "0",
+							URL:      "https://scontent-nrt1-1.cdninstagram.com/o1/v/t16/f2/m69/first_vid.mp4",
+							Ext:      "mp4",
+							Protocol: "https",
+							Width:    int64Ptr(720),
+							Height:   int64Ptr(1280),
+						}},
+					}, nil
+				},
+			},
+			nil,
+			fakeFetcher{
+				fn: func(_ context.Context, req fetch.Request) (fetch.Response, error) {
+					if strings.HasSuffix(req.URL, "/embed/captioned/") {
+						embedHits.Add(1)
+						hdr := make(http.Header)
+						hdr.Set("Retry-After", "25")
+						return fetch.Response{StatusCode: http.StatusTooManyRequests, Header: hdr, URL: req.URL}, nil
+					}
+					gqlHits.Add(1)
+					return fetch.Response{StatusCode: http.StatusOK, URL: req.URL}, nil
+				},
+			},
+		)
+		p.nowFn = func() time.Time { return clock }
+
+		// Call 1 (/p/ video): embed hits 429 -> trips 25s embedCooldown, skips GraphQL, and immediately recovers 200 OK via healthy yt-dlp!
+		env1, err := p.Parse(context.Background(), "https://www.instagram.com/p/FirstCallVid1/", now)
+		if err != nil || unified.Str(env1["code"]) != "OK" {
+			t.Fatalf("call 1 expected 200 OK rescue via healthy yt-dlp on embed 429, got env=%+v err=%v", env1, err)
+		}
+		if embedHits.Load() != 1 || ytHits.Load() != 1 || gqlHits.Load() != 0 {
+			t.Fatalf("call 1 counts embed=%d yt=%d gql=%d, want 1/1/0", embedHits.Load(), ytHits.Load(), gqlHits.Load())
+		}
+
+		// Call 2 (5s later, still inside embedCooldown): skips embed completely and still succeeds via yt-dlp!
+		clock = clock.Add(5 * time.Second)
+		env2, err := p.Parse(context.Background(), "https://www.instagram.com/p/FirstCallVid2/", now+5)
+		if err != nil || unified.Str(env2["code"]) != "OK" {
+			t.Fatalf("call 2 expected 200 OK via yt-dlp while embed cools down, got env=%+v err=%v", env2, err)
+		}
+		if embedHits.Load() != 1 || ytHits.Load() != 2 || gqlHits.Load() != 0 {
+			t.Fatalf("call 2 counts embed=%d yt=%d gql=%d, want 1/2/0", embedHits.Load(), ytHits.Load(), gqlHits.Load())
+		}
+
+		// Fetcher-only parser (no yt-dlp): embed 429 still short-circuits immediately with 0 GraphQL!
+		var fetcherOnlyEmbed, fetcherOnlyGql atomic.Int32
+		pOnly := NewWithFetcher(nil, nil, fakeFetcher{
+			fn: func(_ context.Context, req fetch.Request) (fetch.Response, error) {
+				if strings.HasSuffix(req.URL, "/embed/captioned/") {
+					fetcherOnlyEmbed.Add(1)
+					hdr := make(http.Header)
+					hdr.Set("Retry-After", "22")
+					return fetch.Response{StatusCode: http.StatusTooManyRequests, Header: hdr, URL: req.URL}, nil
+				}
+				fetcherOnlyGql.Add(1)
+				return fetch.Response{StatusCode: http.StatusOK, URL: req.URL}, nil
+			},
+		})
+		pOnly.nowFn = func() time.Time { return clock }
+		envOnly, err := pOnly.Parse(context.Background(), "https://www.instagram.com/p/FetcherOnly429/", now+5)
+		if err != nil || unified.Str(envOnly["code"]) != "RATE_LIMITED" {
+			t.Fatalf("fetcher-only expected RATE_LIMITED, got env=%+v err=%v", envOnly, err)
+		}
+		if ra, ok := unified.PHPInt(unified.Map(envOnly["error"])["retry_after_seconds"]); !ok || ra != 22 {
+			t.Fatalf("fetcher-only expected retry_after_seconds=22, got %+v", envOnly["error"])
+		}
+		if fetcherOnlyEmbed.Load() != 1 || fetcherOnlyGql.Load() != 0 {
+			t.Fatalf("fetcher-only embed 429 must skip GraphQL: embed=%d gql=%d", fetcherOnlyEmbed.Load(), fetcherOnlyGql.Load())
+		}
+	})
+
+	t.Run("ytdlp_hyphenated_rate_limit_with_cookies_hint_trips_api_cooldown_and_never_misclassifies_as_login_wall", func(t *testing.T) {
+		clock := time.Unix(now, 0)
+		var ytHits, embedHits, gqlHits atomic.Int32
+		rateLimitCause := errors.New("ERROR: [Instagram] ReelRL1: The webpage request was redirected to the login page. You have exceeded the rate-limit for accessing posts anonymously. Use --cookies-from-browser or --cookies for the authentication.")
+
+		// Subcase A: /reel/ yt-dlp hits hyphenated rate-limit -> classified as CodeRateLimited (even with "Use --cookies" in Cause),
+		// trips apiCooldown, skips GraphQL completely, and surfaces retryable RATE_LIMITED when embed has no media (NOT UPSTREAM_BLOCKED/ContentBoundary).
+		p := NewWithFetcher(
+			&stubExtractor{
+				enabled: true,
+				extract: func(context.Context, string) (*ytengine.Info, error) {
+					ytHits.Add(1)
+					return nil, &ytengine.Error{
+						Code:      ytengine.CodeRateLimited,
+						Message:   "上游访问频率受限，请稍后重试",
+						Retryable: true,
+						Cause:     rateLimitCause,
+					}
+				},
+			},
+			nil,
+			fakeFetcher{
+				fn: func(_ context.Context, req fetch.Request) (fetch.Response, error) {
+					if strings.HasSuffix(req.URL, "/embed/captioned/") {
+						embedHits.Add(1)
+						return fetch.Response{StatusCode: http.StatusOK, Body: []byte(`<html>no media</html>`), URL: req.URL}, nil
+					}
+					gqlHits.Add(1)
+					return fetch.Response{StatusCode: http.StatusOK, URL: req.URL}, nil
+				},
+			},
+		)
+		p.nowFn = func() time.Time { return clock }
+
+		ctx1, reason1 := unified.WithFailureReasonTracker(context.Background())
+		env1, err := p.Parse(ctx1, "https://www.instagram.com/reel/ReelRL1/", now)
+		if err != nil {
+			t.Fatalf("subcase A error: %v", err)
+		}
+		if unified.Str(env1["code"]) != "RATE_LIMITED" {
+			t.Fatalf("subcase A expected RATE_LIMITED (not UPSTREAM_BLOCKED login wall), got %+v", env1)
+		}
+		if reason1() == unified.FailureReasonContentBoundary {
+			t.Fatalf("subcase A must NOT mark FailureReasonContentBoundary on rate-limit")
+		}
+		if ytHits.Load() != 1 || embedHits.Load() != 1 || gqlHits.Load() != 0 {
+			t.Fatalf("subcase A counts yt=%d embed=%d gql=%d, want 1/1/0", ytHits.Load(), embedHits.Load(), gqlHits.Load())
+		}
+		if rem := p.cooldown.apiRemaining(clock); rem <= 0 {
+			t.Fatalf("subcase A expected active apiCooldown, got %ds", rem)
+		}
+
+		// Subcase B: genuine private / login-required post (no rate-limit phrase) still returns UPSTREAM_BLOCKED + ContentBoundary!
+		pLogin := NewWithFetcher(
+			&stubExtractor{
+				enabled: true,
+				extract: func(context.Context, string) (*ytengine.Info, error) {
+					return nil, &ytengine.Error{
+						Code:          ytengine.CodeUpstreamBlocked,
+						Message:       "该内容受访问限制（如私密账号或年龄限制），无法无凭据解析",
+						Retryable:     false,
+						FailureReason: unified.FailureReasonContentBoundary,
+						Cause:         errors.New("ERROR: [Instagram] Priv1: This content is only available for registered users who follow this account. Use --cookies-from-browser or --cookies for the authentication."),
+					}
+				},
+			},
+			nil,
+			fakeFetcher{
+				fn: func(_ context.Context, req fetch.Request) (fetch.Response, error) {
+					return fetch.Response{StatusCode: http.StatusOK, Body: []byte(`<html>This account is private</html>`), URL: req.URL}, nil
+				},
+			},
+		)
+		ctx2, reason2 := unified.WithFailureReasonTracker(context.Background())
+		env2, err := pLogin.Parse(ctx2, "https://www.instagram.com/reel/Priv1/", now)
+		if err != nil {
+			t.Fatalf("subcase B error: %v", err)
+		}
+		if unified.Str(env2["code"]) != "UPSTREAM_BLOCKED" || unified.Map(env2["error"])["retryable"] == true {
+			t.Fatalf("subcase B expected non-retryable UPSTREAM_BLOCKED, got %+v", env2)
+		}
+		if reason2() != unified.FailureReasonContentBoundary {
+			t.Fatalf("subcase B expected FailureReasonContentBoundary, got %v", reason2())
 		}
 	})
 
@@ -2599,10 +2775,18 @@ func TestInstagramRateLimitRecoveryAndDualBucketCooldown(t *testing.T) {
 		)
 		p.nowFn = func() time.Time { return clock }
 
-		// Call 1: Embed hits HTTP 429 -> trips 25s embedCooldown (apiCooldown stays inactive).
+		// Call 1: Embed hits HTTP 429 -> trips 25s embedCooldown (apiCooldown stays inactive),
+		// tries healthy yt-dlp (which returns CONTENT_UNAVAILABLE on pure photo), skips GraphQL,
+		// and still surfaces retryable RATE_LIMITED (25s) rather than 404 CONTENT_UNAVAILABLE.
 		env1, err := p.Parse(context.Background(), "https://www.instagram.com/p/TripEmbed1/", now)
 		if err != nil || unified.Str(env1["code"]) != "RATE_LIMITED" {
 			t.Fatalf("call 1 expected RATE_LIMITED, got env=%+v err=%v", env1, err)
+		}
+		if ra, ok := unified.PHPInt(unified.Map(env1["error"])["retry_after_seconds"]); !ok || ra != 25 {
+			t.Fatalf("call 1 expected retry_after_seconds=25, got %+v", env1["error"])
+		}
+		if embedHits.Load() != 1 || ytHits.Load() != 1 || gqlHits.Load() != 0 {
+			t.Fatalf("call 1 counts embed=%d yt=%d gql=%d, want 1/1/0", embedHits.Load(), ytHits.Load(), gqlHits.Load())
 		}
 
 		// Call 2 (5s later, embedCoolActive=true, apiCoolActive=false): pure photo /p/ post where yt-dlp
@@ -2622,8 +2806,8 @@ func TestInstagramRateLimitRecoveryAndDualBucketCooldown(t *testing.T) {
 		if ra, ok := unified.PHPInt(errObj2["retry_after_seconds"]); !ok || ra != 20 {
 			t.Fatalf("call 2 expected retry_after_seconds=20, got %+v", errObj2)
 		}
-		if embedHits.Load() != 1 || ytHits.Load() != 1 || gqlHits.Load() != 0 {
-			t.Fatalf("call 2 counts embed=%d yt=%d gql=%d, want 1/1/0", embedHits.Load(), ytHits.Load(), gqlHits.Load())
+		if embedHits.Load() != 1 || ytHits.Load() != 2 || gqlHits.Load() != 0 {
+			t.Fatalf("call 2 counts embed=%d yt=%d gql=%d, want 1/2/0", embedHits.Load(), ytHits.Load(), gqlHits.Load())
 		}
 
 		// Call 3 (still inside embedCooldown): /p/ video post still succeeds via yt-dlp!
@@ -2631,8 +2815,8 @@ func TestInstagramRateLimitRecoveryAndDualBucketCooldown(t *testing.T) {
 		if err != nil || unified.Str(env3["code"]) != "OK" {
 			t.Fatalf("call 3 expected /p/ video post to succeed via yt-dlp during embedCooldown, got env=%+v err=%v", env3, err)
 		}
-		if embedHits.Load() != 1 || ytHits.Load() != 2 || gqlHits.Load() != 0 {
-			t.Fatalf("call 3 counts embed=%d yt=%d gql=%d, want 1/2/0", embedHits.Load(), ytHits.Load(), gqlHits.Load())
+		if embedHits.Load() != 1 || ytHits.Load() != 3 || gqlHits.Load() != 0 {
+			t.Fatalf("call 3 counts embed=%d yt=%d gql=%d, want 1/3/0", embedHits.Load(), ytHits.Load(), gqlHits.Load())
 		}
 
 		// Call 4 (after 25s embedCooldown expires): pure photo /p/ post succeeds cleanly via embed (0 extra yt-dlp).
@@ -2641,8 +2825,8 @@ func TestInstagramRateLimitRecoveryAndDualBucketCooldown(t *testing.T) {
 		if err != nil || unified.Str(env4["code"]) != "OK" {
 			t.Fatalf("call 4 expected OK after embedCooldown expiry, got env=%+v err=%v", env4, err)
 		}
-		if embedHits.Load() != 2 || ytHits.Load() != 2 || gqlHits.Load() != 0 {
-			t.Fatalf("call 4 counts embed=%d yt=%d gql=%d, want 2/2/0", embedHits.Load(), ytHits.Load(), gqlHits.Load())
+		if embedHits.Load() != 2 || ytHits.Load() != 3 || gqlHits.Load() != 0 {
+			t.Fatalf("call 4 counts embed=%d yt=%d gql=%d, want 2/3/0", embedHits.Load(), ytHits.Load(), gqlHits.Load())
 		}
 	})
 

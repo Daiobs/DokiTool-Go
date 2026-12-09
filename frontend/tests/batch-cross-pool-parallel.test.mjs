@@ -2,7 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createSSRApp, effectScope, h, ref } from "vue";
 import { renderToString } from "vue/server-renderer";
-import { createRateLimitPacer } from "../src/core/rateLimitPacer.ts";
+import {
+  MAX_PACER_RETRY_AFTER_SECONDS,
+  RATE_LIMIT_SAFETY_MARGIN_MS,
+  createRateLimitPacer,
+} from "../src/core/rateLimitPacer.ts";
 import {
   createBatchPoolCoordinator,
   BATCH_POOL_LOCK_PREFIX,
@@ -1985,4 +1989,110 @@ test("P1-Batch429-Hardening: active 429 cooldown survives consume sync, default 
     );
     coord.dispose();
   }
+});
+
+test("R200-01: local pacer and cross-tab coordinator share exact 120s + 250ms Retry-After cap without boundary drift or cross-pool interference", async () => {
+  const expectedMaxWaitMs =
+    MAX_PACER_RETRY_AFTER_SECONDS * 1000 + RATE_LIMIT_SAFETY_MARGIN_MS;
+  assert.equal(MAX_PACER_RETRY_AFTER_SECONDS, 120);
+  assert.equal(expectedMaxWaitMs, 120_250);
+
+  let now = 500_000;
+  const storageMap = new Map();
+  const storage = {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: (k) => storageMap.delete(k),
+  };
+  const listeners = new Set();
+  const makeChannel = () => {
+    const ch = {
+      onmessage: null,
+      postMessage(data) {
+        for (const peer of listeners) {
+          if (peer !== ch) peer.onmessage?.({ data });
+        }
+      },
+      close() {
+        listeners.delete(ch);
+      },
+    };
+    listeners.add(ch);
+    return ch;
+  };
+  const sleep = async (ms) => {
+    now += ms;
+  };
+
+  // 1. Exact 120s boundary (Instagram API max): zero 250ms tail drift across local pacer, live peer tab, and late-opening tab!
+  const pacerA = createRateLimitPacer({ interItemGapMs: 0, now: () => now, sleep });
+  const pacerB = createRateLimitPacer({ interItemGapMs: 0, now: () => now, sleep });
+  const coordA = createBatchPoolCoordinator({
+    pacer: pacerA,
+    now: () => now,
+    sleep,
+    webLocks: null,
+    createBroadcastChannel: makeChannel,
+    storage,
+  });
+  const coordB = createBatchPoolCoordinator({
+    pacer: pacerB,
+    now: () => now,
+    sleep,
+    webLocks: null,
+    createBroadcastChannel: makeChannel,
+    storage,
+  });
+
+  pacerA.recordRateLimit("slow_parse", 120);
+  coordA.notifyRateLimited("slow_parse", 120);
+
+  assert.equal(pacerA.getWaitMs("slow_parse"), expectedMaxWaitMs);
+  assert.equal(coordA.getPoolWaitMs("slow_parse"), expectedMaxWaitMs);
+  assert.equal(pacerB.getWaitMs("slow_parse"), expectedMaxWaitMs);
+  assert.equal(coordB.getPoolWaitMs("slow_parse"), expectedMaxWaitMs);
+
+  // Late-opening Tab C reads persisted storage only: must observe the exact same 120_250ms wait!
+  const pacerC = createRateLimitPacer({ interItemGapMs: 0, now: () => now, sleep });
+  const coordC = createBatchPoolCoordinator({
+    pacer: pacerC,
+    now: () => now,
+    sleep,
+    webLocks: null,
+    createBroadcastChannel: null,
+    storage,
+  });
+  assert.equal(coordC.getPoolWaitMs("slow_parse"), expectedMaxWaitMs);
+
+  // 2. Extreme Retry-After (> 120s, e.g., proxy returning 3600s): BOTH local pacer and cross-tab sync clamp identically to 120_250ms!
+  now += 50_000;
+  pacerA.recordRateLimit("parse", 3600);
+  coordA.notifyRateLimited("parse", 3600);
+  assert.equal(pacerA.getWaitMs("parse"), expectedMaxWaitMs);
+  assert.equal(pacerB.getWaitMs("parse"), expectedMaxWaitMs);
+  assert.equal(coordA.getPoolWaitMs("parse"), expectedMaxWaitMs);
+  assert.equal(coordB.getPoolWaitMs("parse"), expectedMaxWaitMs);
+  assert.equal(coordC.getPoolWaitMs("parse"), expectedMaxWaitMs);
+
+  // 3. Cross-pool independence & cache refund unaffected during clamped 120s block on `parse`
+  assert.equal(pacerA.getWaitMs("youtube_ejs"), 0);
+  assert.equal(coordC.getPoolWaitMs("youtube_ejs"), 0);
+  pacerA.consumeToken("youtube_ejs");
+  coordA.notifyTokenConsumed("youtube_ejs");
+  pacerA.refundToken("youtube_ejs");
+  coordA.notifyTokenRefunded("youtube_ejs");
+  assert.equal(coordC.getPoolWaitMs("youtube_ejs"), 0);
+  assert.equal(coordC.getPoolWaitMs("parse"), expectedMaxWaitMs);
+
+  // 4. Abort during clamped 120s wait exits immediately
+  const abortCtrl = new AbortController();
+  abortCtrl.abort(new DOMException("Cancelled", "AbortError"));
+  await assert.rejects(
+    () => coordC.waitForPersistedPacing("parse", { signal: abortCtrl.signal }),
+    (err) => err?.name === "AbortError",
+  );
+
+  coordA.dispose();
+  coordB.dispose();
+  coordC.dispose();
 });

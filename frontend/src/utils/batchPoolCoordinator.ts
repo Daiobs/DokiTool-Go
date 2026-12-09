@@ -1,5 +1,7 @@
 import {
   DEFAULT_BATCH_POOL_SPECS,
+  MAX_PACER_RETRY_AFTER_SECONDS,
+  RATE_LIMIT_SAFETY_MARGIN_MS,
   abortableSleep,
   type BatchRateLimitPacer,
   type BatchRateLimitPoolId,
@@ -19,7 +21,9 @@ const VALID_BATCH_POOL_IDS: ReadonlySet<string> = new Set<BatchRateLimitPoolId>(
 ]);
 
 const DEFAULT_WAITING_NOTIFY_DELAY_MS = 80;
-const MAX_SYNC_RETRY_AFTER_SECONDS = 120;
+const MAX_SYNC_RETRY_AFTER_SECONDS = MAX_PACER_RETRY_AFTER_SECONDS;
+const MAX_SYNC_BLOCKED_WAIT_MS =
+  MAX_SYNC_RETRY_AFTER_SECONDS * 1000 + RATE_LIMIT_SAFETY_MARGIN_MS;
 const MAX_PERSISTED_STATE_TTL_MS = 180_000;
 const MAX_PERSISTED_CLOCK_SKEW_MS = 5_000;
 
@@ -358,7 +362,7 @@ export function createBatchPoolCoordinator(
     const spec = specs[poolId];
     const clampedT = Math.min(spec.capacity, Math.max(0, rec.t));
     const clampedB = Math.min(
-      nowMs + MAX_SYNC_RETRY_AFTER_SECONDS * 1000,
+      nowMs + MAX_SYNC_BLOCKED_WAIT_MS,
       Math.max(0, rec.b),
     );
     const refilledTokens =
@@ -422,7 +426,7 @@ export function createBatchPoolCoordinator(
         retryAfterSeconds > 0
           ? Math.min(MAX_SYNC_RETRY_AFTER_SECONDS, Math.ceil(retryAfterSeconds)) *
               1000 +
-            250
+            RATE_LIMIT_SAFETY_MARGIN_MS
           : spec.refillIntervalMs;
       nextB = Math.max(prev.blockedUntil, nowMs + waitMs);
     }

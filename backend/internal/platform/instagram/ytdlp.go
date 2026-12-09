@@ -30,8 +30,16 @@ func isInstagramLoginRequiredError(err error) bool {
 	if !errors.As(err, &engineErr) {
 		return false
 	}
+	if engineErr.Code == ytengine.CodeRateLimited {
+		return false
+	}
 	checkLoginPhrases := func(s string, includeGenericLogin bool) bool {
 		lower := strings.ToLower(s)
+		if strings.Contains(lower, "exceeded the rate-limit") ||
+			strings.Contains(lower, "rate-limit exceeded") ||
+			strings.Contains(lower, "rate-limited") {
+			return false
+		}
 		if strings.Contains(lower, "without being logged-in") ||
 			strings.Contains(lower, "empty media response") ||
 			strings.Contains(lower, "use --cookies") ||

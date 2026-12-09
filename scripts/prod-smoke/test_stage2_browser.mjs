@@ -28,6 +28,7 @@ import {
   RedactionViolationError,
   Stage2Error,
   assertPathNotGitTracked,
+  buildCapabilityCoverage,
   discoverChromeBinary,
   isYoutubeLocalEgressVerificationAlert,
   parseCliArgs,
@@ -461,11 +462,52 @@ describe("Fail-closed redaction scanner & receipt rendering", () => {
       media_hostnames: [],
       note: "local egress LOGIN_REQUIRED (server /api/youtube/context ok: playerId=2a1b3c4d, sts=20793, client=TVHTML5; extBadge=true, biliLiveParse=PASS, csp=0; re-run on clean node or --strict-youtube-egress to assert YouTube live media)",
     });
+    warnReport.capability_coverage = buildCapabilityCoverage(warnReport.checks, {
+      withMuxSave: false,
+      strictYoutubeEgress: false,
+    });
     const warnJson = renderJsonReport(warnReport, { homeDir: "/Users/fakeuser" });
     const warnMd = renderMarkdownReport(warnReport, { homeDir: "/Users/fakeuser" });
     assert.ok(warnMd.includes("PASS=2, WARN=1, FAIL=0, SKIP=0"));
     assert.ok(warnMd.includes("| `full_parse_youtube` | `full_live_parse` | **WARN** |"));
-    assert.equal(JSON.parse(warnJson).passed, true);
+    assert.ok(warnMd.includes("**能力覆盖**"));
+    assert.ok(warnMd.includes("ytLiveMedia=false"));
+    assert.ok(warnMd.includes("fullYoutubeProven=false"));
+    assert.ok(warnMd.includes("--strict-youtube-egress"));
+    const parsedWarnJson = JSON.parse(warnJson);
+    assert.equal(parsedWarnJson.passed, true);
+    assert.deepEqual(parsedWarnJson.capability_coverage, {
+      extension_bridge: true,
+      bilibili_live_parse: false,
+      youtube_server_context: true,
+      youtube_live_media: false,
+      mux_save: false,
+      mux_save_source: "not_run",
+      strict_youtube_egress: false,
+      full_youtube_proven: false,
+      degraded_checks: ["full_parse_youtube"],
+    });
+
+    const cleanFullCoverage = buildCapabilityCoverage(
+      [
+        { id: "ext_bridge_handshake", status: "PASS", note: "ok" },
+        { id: "full_parse_bilibili", status: "PASS", note: "ok" },
+        { id: "full_parse_youtube", status: "PASS", note: "ok" },
+        { id: "full_mux_save", status: "PASS", note: "saved=10240B, container=mp4(ftyp)" },
+      ],
+      { withMuxSave: true, strictYoutubeEgress: true },
+    );
+    assert.deepEqual(cleanFullCoverage, {
+      extension_bridge: true,
+      bilibili_live_parse: true,
+      youtube_server_context: true,
+      youtube_live_media: true,
+      mux_save: true,
+      mux_save_source: "youtube_mux",
+      strict_youtube_egress: true,
+      full_youtube_proven: true,
+      degraded_checks: [],
+    });
   });
 
   test("classifies YouTube egress verification alerts fail-closed and verifies /api/youtube/context", async () => {
@@ -1791,12 +1833,25 @@ describe("Loopback mock end-to-end headless Chrome verification", () => {
       assert.match(byId.get("full_parse_youtube")?.note || "", /sts=20793/);
       assert.equal(byId.get("full_mux_save")?.status, "PASS");
       assert.match(byId.get("full_mux_save")?.note || "", /fallbackSource=bilibili_dash_mux/);
+      assert.deepEqual(report.capability_coverage, {
+        extension_bridge: true,
+        bilibili_live_parse: true,
+        youtube_server_context: true,
+        youtube_live_media: false,
+        mux_save: true,
+        mux_save_source: "bilibili_dash_mux",
+        strict_youtube_egress: false,
+        full_youtube_proven: false,
+        degraded_checks: ["full_parse_youtube"],
+      });
 
       const jsonText = renderJsonReport(report);
       const mdText = renderMarkdownReport(report);
       assert.doesNotThrow(() => verifyRedactedOutput(jsonText));
       assert.doesNotThrow(() => verifyRedactedOutput(mdText));
       assert.ok(mdText.includes("WARN=1, FAIL=0"));
+      assert.ok(mdText.includes("ytServerContext=true, ytLiveMedia=false"));
+      assert.ok(mdText.includes("source=bilibili_dash_mux"));
 
       // 2. --strict-youtube-egress forces FAIL on the exact same mock!
       const strictReport = await runStage2({
@@ -1810,6 +1865,9 @@ describe("Loopback mock end-to-end headless Chrome verification", () => {
       assert.equal(strictReport.passed, false);
       assert.equal(strictReport.summary.warn, 0);
       assert.equal(strictReport.environment.residual_chrome, 0);
+      assert.equal(strictReport.capability_coverage.strict_youtube_egress, true);
+      assert.equal(strictReport.capability_coverage.youtube_live_media, false);
+      assert.equal(strictReport.capability_coverage.full_youtube_proven, false);
       const strictYt = strictReport.checks.find((c) => c.id === "full_parse_youtube");
       assert.equal(strictYt?.status, "FAIL");
       assert.match(strictYt?.note || "", /--strict-youtube-egress/);
@@ -1841,6 +1899,17 @@ describe("Loopback mock end-to-end headless Chrome verification", () => {
       assert.equal(byId.get("full_parse_youtube")?.status, "WARN");
       assert.equal(byId.get("full_mux_save")?.status, "WARN");
       assert.match(byId.get("full_mux_save")?.note || "", /muxAttr=false/);
+      assert.deepEqual(progReport.capability_coverage, {
+        extension_bridge: true,
+        bilibili_live_parse: true,
+        youtube_server_context: true,
+        youtube_live_media: false,
+        mux_save: false,
+        mux_save_source: "unverified",
+        strict_youtube_egress: false,
+        full_youtube_proven: false,
+        degraded_checks: ["full_parse_youtube", "full_mux_save"],
+      });
       assert.doesNotThrow(() => verifyRedactedOutput(renderJsonReport(progReport)));
       assert.doesNotThrow(() => verifyRedactedOutput(renderMarkdownReport(progReport)));
     } finally {

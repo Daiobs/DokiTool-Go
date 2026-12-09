@@ -322,6 +322,11 @@ func (p *Parser) effectiveSupplementTimeout() time.Duration {
 // posts complete in a single lightweight GET with zero yt-dlp or GraphQL hits;
 // video and mixed posts still upgrade via yt-dlp when the API bucket is not
 // cooling down, and fall back to the already-fetched embed media on upstream 429.
+// When Captioned Embed itself hits HTTP 429 while the yt-dlp API bucket is still
+// healthy, the embed cooldown is tripped immediately (blocking GraphQL fan-out)
+// and /p/ falls through symmetrically to yt-dlp so video posts recover on the
+// first call while pure-photo posts still surface retryable RATE_LIMITED and an
+// IP-wide dual 429 immediately seals both buckets to zero outbound requests.
 //
 // For /reel/ and /tv/ posts, yt-dlp runs first when the API bucket is healthy
 // to preserve HD/DASH variants, falling back to Captioned Embed (a separate
@@ -410,7 +415,13 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 			var rlErr *instagramRateLimitedError
 			if errors.As(embedErr, &rlErr) {
 				waitSec := p.cooldown.tripEmbed(p.nowTime(), rlErr.retryAfter)
-				return rateLimitedEnvelope(waitSec), nil
+				noteCooldownSkip(waitSec)
+				if !engineReady {
+					return rateLimitedEnvelope(waitSec), nil
+				}
+				if apiRem := p.cooldown.apiRemaining(p.nowTime()); apiRem > 0 {
+					return rateLimitedEnvelope(minPositiveInt(waitSec, apiRem)), nil
+				}
 			}
 			if errors.Is(embedErr, errInstagramLoginRequired) {
 				nativeLoginRequired = true
@@ -468,7 +479,7 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 									return env, nil
 								}
 							}
-							return rateLimitedEnvelope(ytRetryAfter), nil
+							return rateLimitedEnvelope(minPositiveInt(p.cooldown.embedRemaining(p.nowTime()), ytRetryAfter)), nil
 						}
 					}
 				}

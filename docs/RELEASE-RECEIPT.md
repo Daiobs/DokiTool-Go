@@ -290,7 +290,11 @@ sudo sha256sum "/proc/${PID}/exe"
 | --- | --- | --- |
 | **`skip`** | 纯后端 Go / 运行时配置 / `yt-dlp` 升级 / 运维脚本发布，且 `frontend-dist.tar.gz`、`dokitool-chrome-extension.zip` 与 `snap.caddy` 与当前线上版本 **`0 diff`（字节级一致）** | **免跑浏览器**；在私有运维台账核对阶段一回执、记录前端与 Caddy `0 diff` 证据即可收口 |
 | **`lite`**（默认） | 日常前端页面/样式、`/monitor`、Caddy 安全头/CSP/预压缩或下载 SW 改动（未改动下载合流内核、扩展通信协议或核心解析交互） | 并行执行：① 扩展 ZIP 与安全头/预压缩/真 `404` 核验（已过阶段一时可加 `--skip-http-checks`）；② 纯网页无头 Chrome（`/` 水合 + SW iframe `ping` + `/monitor` 桌面/`390×844` 零溢出）；③ 零修改官方扩展无头 Chrome（`WEB_EXT_PING` + 无「有新版」 + 零油猴 + `0` 报错）。总耗时约 **10–15s** |
-| **`full`** | 改动下载调度、Mediabunny 合流、Chrome 扩展源码/协议、YouTube 免油猴链路或前端解析结果交互 | 在 `lite` 全部检查基础上追加真实解析抽测（国内 B 站 + 强制间隔 `>= 8.5s` 后的海外 YouTube 零油猴链路），校验扩展连接徽标、主下载按钮与 `0` CSP/报错；改动合流或文件名逻辑时追加 `--with-mux-save` 实测 Mediabunny 双轨落盘与非 36 位 UUID 文件名 |
+| **`full`** | 改动下载调度、Mediabunny 合流、Chrome 扩展源码/协议、YouTube 免油猴链路或前端解析结果交互 | 在 `lite` 全部检查基础上追加真实解析抽测（国内 B 站 + 强制间隔 `>= 8.5s` 后的海外 YouTube 零油猴链路），校验扩展连接徽标、主下载按钮与 `0` CSP/报错；改动合流或文件名逻辑时追加 `--with-mux-save` 实测 Mediabunny 双轨落盘与非 36 位 UUID 文件名；若部署机出口遭遇 YouTube 匿名验证墙，仅允许在满足全部 5 项 Fail-Closed 条件下将 `full_parse_youtube` 降级为 `WARN`（详见下方能力证明边界与 `--strict-youtube-egress` 放行红线） |
+
+> **Stage-2 `WARN` 能力证明边界与 `--strict-youtube-egress` 放行红线**：
+> - `full_parse_youtube=WARN`（以及 B 站默认流 `muxAttr=false` 时的 `full_mux_save=WARN`）会在报告顶层输出 `capability_coverage`（`youtube_live_media=false`、`full_youtube_proven=false`、`degraded_checks=[...]`）。该状态**仅证明**官方扩展桥接（`extension_bridge`）、B 站真实解析（`bilibili_live_parse`）、东京服务端 `/api/youtube/context` 健康（`youtube_server_context`）以及（若回落 B 站 DASH 成功时的）B 站双轨合流（`mux_save_source="bilibili_dash_mux"`），**绝不证明** YouTube `POST /api/youtube/finalize`（Deno/EJS 解密）与 YouTube 真实媒体解析/合流可用。
+> - **强制严格模式红线**：凡涉及 YouTube 解析/协同链路、Deno/EJS、`POST /api/youtube/finalize`、官方扩展 `youtube_parse`/`youtube_mux` 逻辑或 Mediabunny 合流内核的发版，**禁止**以 `WARN` 作为 YouTube 全能力验收通过依据，必须在已验证的干净出口执行 `--profile full --with-mux-save --strict-youtube-egress` 并确认 `WARN=0`、`full_youtube_proven=true`。仅在非 YouTube 改动且部署机遭遇共享代理匿名验证墙时，才可依据 `WARN` 放行并如实留档 `degraded_checks`。
 
 ### 3.4 标准执行命令
 
@@ -311,11 +315,13 @@ node scripts/prod-smoke/stage2_browser.mjs \
   --manifest "<WORK_DIR>/release-manifest.json" \
   --md-out "<WORK_DIR>/stage2-receipt.md"
 
-# 3. 高风险 full 档（下载/合流/扩展/解析交互改动必跑；涉及合流落盘时追加 --with-mux-save）
+# 3. 高风险 full 档（下载/合流/扩展/解析交互改动必跑；涉及合流落盘时追加 --with-mux-save；
+#    涉及 YouTube/扩展/合流改动时须在干净出口追加 --strict-youtube-egress 确认 WARN=0）
 node scripts/prod-smoke/stage2_browser.mjs \
   --base-url https://snap.dokitool.com \
   --profile full \
   --with-mux-save \
+  --strict-youtube-egress \
   --manifest "<WORK_DIR>/release-manifest.json" \
   --sync-local-extension frontend/dist-extension \
   --md-out "<WORK_DIR>/stage2-receipt.md" \
@@ -327,10 +333,11 @@ node scripts/prod-smoke/stage2_browser.mjs \
 ````markdown
 ## 发布回执（阶段二：无头静默浏览器复测） — `<RELEASE_TAG>` (`<SHORT_SHA>`)
 
-- **目标站点**: `snap.dokitool.com` | **风险档位**: `<lite|full>` (`--skip-http-checks=<false|true>`) | **生成时间 (UTC)**: `YYYY-MM-DDTHH:MM:SSZ` | **总耗时**: `<X.XX>s`
+- **目标站点**: `snap.dokitool.com` | **风险档位**: `<lite|full>` (`--skip-http-checks=<false|true>`, `--strict-youtube-egress=<false|true>`) | **生成时间 (UTC)**: `YYYY-MM-DDTHH:MM:SSZ` | **总耗时**: `<X.XX>s`
 - **执行环境**: `darwin/arm64 | HeadlessChrome/<ver> (--headless=new --no-first-run --no-default-browser-check --use-mock-keychain --password-store=basic) | Official Extension v<ver> (id=ihamkldlkdibleacagiejklpfofapkpo, diff: 0, zero Tampermonkey)`
 - **网络与资源清理**: `proxy=<direct|env-proxy|cli-proxy> (no-credentials) | RESIDUAL_CHROME=0 | 脱敏扫描: 0 敏感项`
-- **汇总**: `PASS=<n>, FAIL=0, SKIP=<k>`
+- **汇总**: `PASS=<n>, WARN=<w>, FAIL=0, SKIP=<k>`
+- **能力覆盖**（`full` 档或 `WARN>0` 时输出）: `extensionBridge=<true|false>, biliLiveParse=<true|false>, ytServerContext=<true|false>, ytLiveMedia=<true|false>, muxSave=<true|false> (source=<youtube_mux|bilibili_dash_mux|unverified|not_run>), fullYoutubeProven=<true|false>, degradedChecks=<none|...>`
 
 | 检查项 (`id`) | 分组 (`group`) | 结论 (`status`) | 耗时 (ms) | 媒体域名 (`media_hostnames`) | 关键核对摘要 (`note`) |
 | --- | --- | --- | ---: | --- | --- |

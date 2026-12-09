@@ -3606,6 +3606,45 @@ export function renderJsonReport(report, options = {}) {
   return rendered;
 }
 
+export function buildCapabilityCoverage(checks, options = {}) {
+  const list = Array.isArray(checks) ? checks : [];
+  const byId = new Map(list.map((c) => [c.id, c]));
+  const extBridge = byId.get("ext_bridge_handshake")?.status === "PASS";
+  const biliLiveParse = byId.get("full_parse_bilibili")?.status === "PASS";
+  const ytCheck = byId.get("full_parse_youtube");
+  const ytLiveMedia = ytCheck?.status === "PASS";
+  const ytServerContext =
+    ytLiveMedia ||
+    (ytCheck?.status === "WARN" &&
+      /server \/api\/youtube\/context ok/.test(String(ytCheck.note || "")));
+  const muxCheck = byId.get("full_mux_save");
+  const muxSave = muxCheck?.status === "PASS";
+  const muxSaveSource = !muxCheck
+    ? "not_run"
+    : !muxSave
+      ? "unverified"
+      : /fallbackSource=bilibili_dash_mux/.test(String(muxCheck.note || ""))
+        ? "bilibili_dash_mux"
+        : "youtube_mux";
+  const degradedChecks = list.filter((c) => c.status === "WARN").map((c) => c.id);
+  const withMuxSave =
+    typeof options.withMuxSave === "boolean"
+      ? options.withMuxSave
+      : Boolean(muxCheck);
+  return {
+    extension_bridge: extBridge,
+    bilibili_live_parse: biliLiveParse,
+    youtube_server_context: ytServerContext,
+    youtube_live_media: ytLiveMedia,
+    mux_save: muxSave,
+    mux_save_source: muxSaveSource,
+    strict_youtube_egress: Boolean(options.strictYoutubeEgress),
+    full_youtube_proven:
+      ytLiveMedia && (!withMuxSave || muxSaveSource === "youtube_mux"),
+    degraded_checks: degradedChecks,
+  };
+}
+
 export function renderMarkdownReport(report, options = {}) {
   const summary = report.summary;
   const env = report.environment || {};
@@ -3613,18 +3652,39 @@ export function renderMarkdownReport(report, options = {}) {
   const shortSha = report.source_sha ? report.source_sha.slice(0, 7) : "<SHORT_SHA>";
   const totalSec = (Number(report.elapsed_ms || 0) / 1000).toFixed(2);
   const flagsStr = (env.headless_flags || MANDATORY_HEADLESS_FLAGS).join(" ");
+  const coverage =
+    report.capability_coverage ||
+    buildCapabilityCoverage(report.checks, {
+      strictYoutubeEgress: report.strict_youtube_egress,
+    });
+  const warnCount = Number(summary.warn ?? 0);
 
   const lines = [
     `## 发布回执（阶段二：无头静默浏览器复测） — \`${escapeMdCell(releaseTag)}\` (\`${escapeMdCell(shortSha)}\`)`,
     "",
-    `- **目标站点**: \`${escapeMdCell(report.target_host)}\` | **风险档位**: \`${escapeMdCell(report.profile)}\` (\`--skip-http-checks=${Boolean(report.skip_http_checks)}\`) | **生成时间 (UTC)**: \`${escapeMdCell(report.generated_at_utc)}\` | **总耗时**: \`${totalSec}s\``,
+    `- **目标站点**: \`${escapeMdCell(report.target_host)}\` | **风险档位**: \`${escapeMdCell(report.profile)}\` (\`--skip-http-checks=${Boolean(report.skip_http_checks)}\`, \`--strict-youtube-egress=${Boolean(coverage.strict_youtube_egress)}\`) | **生成时间 (UTC)**: \`${escapeMdCell(report.generated_at_utc)}\` | **总耗时**: \`${totalSec}s\``,
     `- **执行环境**: \`${escapeMdCell(env.platform || process.platform)}/${escapeMdCell(env.arch || process.arch)} | ${escapeMdCell(env.browser_version || "Chrome")} (${escapeMdCell(flagsStr)}) | Official Extension v${escapeMdCell(env.extension_version || "-")} (id=${escapeMdCell(env.extension_id || DOKITOOL_EXTENSION_ID)}, diff: 0, zero Tampermonkey)\``,
     `- **网络与资源清理**: \`proxy=${escapeMdCell(env.proxy_mode || "direct")} (no-credentials) | RESIDUAL_CHROME=${Number(env.residual_chrome ?? 0)} | 脱敏扫描: ${Number(report.redaction_scan?.sensitive_items ?? 0)} 敏感项\``,
-    `- **汇总**: \`PASS=${summary.pass}, WARN=${Number(summary.warn ?? 0)}, FAIL=${summary.fail}, SKIP=${summary.skip}\``,
+    `- **汇总**: \`PASS=${summary.pass}, WARN=${warnCount}, FAIL=${summary.fail}, SKIP=${summary.skip}\``,
+  ];
+  if (report.profile === "full" || warnCount > 0) {
+    const degradedList =
+      coverage.degraded_checks && coverage.degraded_checks.length > 0
+        ? coverage.degraded_checks.join(",")
+        : "none";
+    const proofSuffix =
+      warnCount > 0 && !coverage.youtube_live_media
+        ? "；WARN 未证实 /api/youtube/finalize 与 YouTube 真实媒体解析，涉及 YouTube/扩展/合流改动须在干净出口执行 --strict-youtube-egress"
+        : "";
+    lines.push(
+      `- **能力覆盖**: \`extensionBridge=${Boolean(coverage.extension_bridge)}, biliLiveParse=${Boolean(coverage.bilibili_live_parse)}, ytServerContext=${Boolean(coverage.youtube_server_context)}, ytLiveMedia=${Boolean(coverage.youtube_live_media)}, muxSave=${Boolean(coverage.mux_save)} (source=${escapeMdCell(coverage.mux_save_source || "not_run")}), fullYoutubeProven=${Boolean(coverage.full_youtube_proven)}, degradedChecks=${escapeMdCell(degradedList)}\`${proofSuffix}`,
+    );
+  }
+  lines.push(
     "",
     "| 检查项 (`id`) | 分组 (`group`) | 结论 (`status`) | 耗时 (ms) | 媒体域名 (`media_hostnames`) | 关键核对摘要 (`note`) |",
     "| --- | --- | --- | ---: | --- | --- |",
-  ];
+  );
 
   for (const item of report.checks) {
     const hostsCell =
@@ -4028,6 +4088,11 @@ async function _executeTracks({
     skip: checks.filter((c) => c.status === "SKIP").length,
   };
 
+  const capabilityCoverage = buildCapabilityCoverage(checks, {
+    withMuxSave: Boolean(options.withMuxSave),
+    strictYoutubeEgress: Boolean(options.strictYoutubeEgress),
+  });
+
   return {
     schema_version: SCHEMA_VERSION,
     tool: "stage2_browser",
@@ -4039,6 +4104,7 @@ async function _executeTracks({
     target_host: target.targetHost,
     elapsed_ms: Math.max(0, Date.now() - startedAt),
     passed: summary.fail === 0 && residualChrome === 0,
+    capability_coverage: capabilityCoverage,
     environment: {
       platform: process.platform,
       arch: process.arch,
