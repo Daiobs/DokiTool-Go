@@ -145,23 +145,133 @@ class PinnedHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_PinnedHTTPSConnection, req, context=self._context, pinned_ips=self._pinned_ips)
 
 
+_SUPPORTED_PROXY_SCHEMES = frozenset({"http"})
+
+
+def _lookup_env_proxy_var(
+    lower_name: str, upper_name: str, env: Mapping[str, str] | None = None
+) -> tuple[bool, str, str]:
+    """Return (explicitly_defined, stripped_value, env_var_name) honoring lowercase empty overrides."""
+    source = os.environ if env is None else env
+    if lower_name in source:
+        return True, str(source[lower_name]).strip(), lower_name
+    if upper_name in source:
+        return True, str(source[upper_name]).strip(), upper_name
+    return False, "", upper_name
+
+
+def _validate_proxy_url(raw_proxy: str, *, env_var: str) -> str:
+    """Validate an opt-in environment proxy URL for Python stdlib HTTP transport.
+
+    Supports http://[user:pass@]host[:port] and bare host:port (normalized to http://).
+    Fails closed with a clear, credential-free SecurityError on unsupported schemes
+    (such as socks5://, socks5h://, socks4://, or https://) or malformed proxy values.
+    """
+    val = (raw_proxy or "").strip()
+    if not val:
+        raise SecurityError(f"Empty proxy URL in {env_var}")
+    if len(val) > 2048 or any(ord(ch) <= 0x20 or ord(ch) >= 0x7F or ch in ("\\", "#") for ch in val):
+        raise SecurityError(f"Invalid proxy URL in {env_var}: contains forbidden control, whitespace, or fragment characters")
+    if "://" in val:
+        parsed = urllib.parse.urlsplit(val)
+        scheme = parsed.scheme.lower()
+        if scheme not in _SUPPORTED_PROXY_SCHEMES:
+            raise SecurityError(
+                f"Unsupported proxy scheme '{scheme}://' in {env_var}: Python stdlib transport "
+                "supports HTTP proxies (http://host:port) only; SOCKS/HTTPS proxies require a local "
+                "HTTP proxy adapter (or pass --no-proxy)."
+            )
+        normalized = val
+    else:
+        parsed = urllib.parse.urlsplit(f"http://{val}")
+        normalized = f"http://{val}"
+    if not parsed.hostname:
+        raise SecurityError(f"Invalid HTTP proxy URL in {env_var}: expected http://host:port")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise SecurityError(f"Invalid HTTP proxy port in {env_var}: expected http://host:port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise SecurityError(f"Invalid HTTP proxy port in {env_var}: port out of range")
+    if parsed.query or parsed.path not in ("", "/"):
+        raise SecurityError(f"Invalid HTTP proxy URL in {env_var}: unexpected path or query")
+    return normalized
+
+
+def _is_proxy_bypassed(host: str, port: int | None = None) -> bool:
+    norm_host = (host or "").strip().lower().rstrip(".")
+    if not norm_host:
+        return False
+    if port is not None:
+        hostport = f"[{norm_host}]:{port}" if ":" in norm_host else f"{norm_host}:{port}"
+    else:
+        hostport = norm_host
+    return bool(urllib.request.proxy_bypass_environment(hostport))
+
+
+def _resolve_raw_env_proxy_for_scheme(
+    scheme: str, host: str, port: int | None = None, *, env: Mapping[str, str] | None = None
+) -> tuple[str, str] | None:
+    """Return (raw_proxy_value, env_var_name) for scheme/host, or None when unset or NO_PROXY-bypassed."""
+    norm_scheme = (scheme or "").strip().lower()
+    if norm_scheme not in ("http", "https"):
+        return None
+    if _is_proxy_bypassed(host, port):
+        return None
+    defined, val, var_name = _lookup_env_proxy_var(f"{norm_scheme}_proxy", f"{norm_scheme.upper()}_PROXY", env=env)
+    if defined:
+        # Lowercase empty override (e.g., http_proxy="") explicitly disables proxying for this scheme.
+        if not val:
+            if var_name == f"{norm_scheme}_proxy":
+                return None
+        else:
+            return val, var_name
+    all_defined, all_val, all_var = _lookup_env_proxy_var("all_proxy", "ALL_PROXY", env=env)
+    if all_defined and all_val:
+        return all_val, all_var
+    return None
+
+
+def resolve_env_proxy_for(scheme: str, host: str, port: int | None = None) -> str | None:
+    """Resolve and validate the opt-in environment HTTP proxy for (scheme, host, port).
+
+    Precedence: <scheme>_proxy > <SCHEME>_PROXY > all_proxy > ALL_PROXY, honoring NO_PROXY/no_proxy
+    and explicit lowercase empty overrides. Raises SecurityError on unsupported schemes (e.g. socks5://).
+    """
+    resolved = _resolve_raw_env_proxy_for_scheme(scheme, host, port)
+    if resolved is None:
+        return None
+    raw_proxy, env_var = resolved
+    return _validate_proxy_url(raw_proxy, env_var=env_var)
+
+
 def _get_env_proxies() -> dict[str, str]:
-    """Read HTTP(S) proxies strictly from process environment variables, never OS system settings."""
-    raw = urllib.request.getproxies_environment()
-    return {
-        k.lower(): v
-        for k, v in raw.items()
-        if k.lower() in ("http", "https") and isinstance(v, str) and v.strip()
-    }
+    """Read validated HTTP(S) proxies strictly from process env vars (incl. HTTP-form ALL_PROXY)."""
+    proxies: dict[str, str] = {}
+    for scheme in ("http", "https"):
+        defined, val, var_name = _lookup_env_proxy_var(f"{scheme}_proxy", f"{scheme.upper()}_PROXY")
+        raw_val = ""
+        src_var = var_name
+        if defined:
+            if not val and var_name == f"{scheme}_proxy":
+                continue
+            raw_val = val
+        if not raw_val:
+            all_defined, all_val, all_var = _lookup_env_proxy_var("all_proxy", "ALL_PROXY")
+            if all_defined and all_val:
+                raw_val = all_val
+                src_var = all_var
+        if raw_val:
+            try:
+                proxies[scheme] = _validate_proxy_url(raw_val, env_var=src_var)
+            except SecurityError:
+                continue
+    return proxies
 
 
 def has_env_proxy_for(scheme: str, host: str, port: int | None = None) -> bool:
-    """Return True if an environment HTTP(S) proxy applies to the target host."""
-    proxies = _get_env_proxies()
-    if not proxies.get(scheme.lower()):
-        return False
-    hostport = f"{host}:{port}" if port is not None else host
-    return not urllib.request.proxy_bypass_environment(hostport)
+    """Return True if an environment proxy applies to the target host (respecting NO_PROXY)."""
+    return _resolve_raw_env_proxy_for_scheme(scheme, host, port) is not None
 
 
 def build_safe_opener(
@@ -169,14 +279,15 @@ def build_safe_opener(
     bypass_proxy: bool,
     pinned_ips: Sequence[str] = (),
     ssl_context: ssl.SSLContext | None = None,
+    proxy_map: Mapping[str, str] | None = None,
 ) -> urllib.request.OpenerDirector:
     """Build OpenerDirector with NO cookies, NO auto-redirects, NO file/ftp handlers, NO OS proxies."""
     opener = urllib.request.OpenerDirector()
     ctx = ssl_context if ssl_context is not None else ssl.create_default_context()
     use_pin = bypass_proxy and bool(pinned_ips)
-    proxy_map = {} if bypass_proxy else _get_env_proxies()
+    effective_proxies = {} if bypass_proxy else (dict(proxy_map) if proxy_map is not None else _get_env_proxies())
     handlers = (
-        urllib.request.ProxyHandler(proxy_map),
+        urllib.request.ProxyHandler(effective_proxies),
         PinnedHTTPHandler(pinned_ips) if use_pin else urllib.request.HTTPHandler(),
         PinnedHTTPSHandler(context=ctx, pinned_ips=pinned_ips) if use_pin else urllib.request.HTTPSHandler(context=ctx),
         urllib.request.HTTPDefaultErrorHandler(),
@@ -581,6 +692,23 @@ def _stream_bounded(
         raise
 
 
+class _EmptyResponse:
+    """Closed zero-body response stub returned when return_redirect=True."""
+
+    def __init__(self, status: int, headers: Mapping[str, str]) -> None:
+        self.status = int(status)
+        self.headers = dict(headers)
+
+    def read(self, amt: int | None = None) -> bytes:
+        return b""
+
+    def read1(self, n: int = -1) -> bytes:
+        return b""
+
+    def close(self) -> None:
+        pass
+
+
 class SafeHTTPFetcher:
     """Zero-Cookie, anti-SSRF, IP-pinning, redirect-validating, size-bounded HTTP fetcher."""
 
@@ -626,96 +754,114 @@ class SafeHTTPFetcher:
             for k in [k for k in self._dns_cache if k[0] == norm]:
                 del self._dns_cache[k]
 
+    def _resolve_hop_dns(
+        self,
+        url: str,
+        parsed_no_dns: urllib.parse.SplitResult,
+        literal_ips: tuple[str, ...],
+        *,
+        allow_loopback: bool,
+        ports: frozenset[int] | None,
+        deadline: float | None = None,
+    ) -> tuple[urllib.parse.SplitResult, tuple[str, ...]]:
+        """Resolve and validate public/loopback IPs for direct (non-proxied) connections."""
+        if self._resolver is None:
+            host = (parsed_no_dns.hostname or "").lower().rstrip(".")
+            eff_port = parsed_no_dns.port or (443 if parsed_no_dns.scheme.lower() == "https" else 80)
+            if literal_ips and not is_loopback_host(host):
+                return parsed_no_dns, literal_ips
+            if not is_loopback_host(host):
+                cache_key = (host, eff_port)
+                now = time.monotonic()
+                flight: _InflightDNS | None = None
+                is_leader = False
+                start_gen = 0
+                with self._dns_lock:
+                    cached = self._dns_cache.get(cache_key)
+                    if cached is not None:
+                        ips, exp = cached
+                        del self._dns_cache[cache_key]
+                        if now < exp:
+                            valid_ips = tuple(
+                                ip for ip in ips if is_public_ip(ipaddress.ip_address(ip))
+                            )
+                            if valid_ips and len(valid_ips) == len(ips):
+                                self._dns_cache[cache_key] = (valid_ips, exp)
+                                return parsed_no_dns, valid_ips
+                    existing = self._dns_inflight.get(cache_key)
+                    if existing is not None and existing.generation == self._dns_generation:
+                        flight = existing
+                    else:
+                        start_gen = self._dns_generation
+                        flight = _InflightDNS(start_gen)
+                        self._dns_inflight[cache_key] = flight
+                        is_leader = True
+                if not is_leader:
+                    wait_timeout: float | None = None
+                    if deadline is not None:
+                        wait_timeout = max(0.0, deadline - time.monotonic())
+                    if not flight.done.wait(timeout=wait_timeout):
+                        raise TimeoutError("DNS resolution exceeded total time budget")
+                    if flight.error is not None:
+                        raise flight.error
+                    valid_shared = tuple(
+                        ip for ip in flight.ips if is_public_ip(ipaddress.ip_address(ip))
+                    )
+                    if valid_shared and len(valid_shared) == len(flight.ips):
+                        return parsed_no_dns, valid_shared
+                    raise SecurityError(f"Host {host} resolved to non-public IP address")
+                try:
+                    parsed, resolved_ips = validate_and_resolve_remote_url(
+                        url, allow_loopback=allow_loopback, resolve_dns=True,
+                        resolver=None, allowed_ports=ports,
+                        allowed_loopback_origin=self._allowed_loopback_origin,
+                    )
+                    if resolved_ips and all(is_public_ip(ipaddress.ip_address(ip)) for ip in resolved_ips):
+                        flight.ips = resolved_ips
+                        with self._dns_lock:
+                            if self._dns_generation == start_gen:
+                                self._dns_cache.pop(cache_key, None)
+                                self._dns_cache[cache_key] = (resolved_ips, time.monotonic() + _DNS_CACHE_TTL_SECONDS)
+                                while len(self._dns_cache) > _DNS_CACHE_MAX_ENTRIES:
+                                    del self._dns_cache[next(iter(self._dns_cache))]
+                    else:
+                        flight.ips = ()
+                    return parsed, resolved_ips
+                except BaseException as exc:
+                    flight.error = exc
+                    raise
+                finally:
+                    with self._dns_lock:
+                        if self._dns_inflight.get(cache_key) is flight:
+                            del self._dns_inflight[cache_key]
+                    flight.done.set()
+        return validate_and_resolve_remote_url(
+            url, allow_loopback=allow_loopback, resolve_dns=True,
+            resolver=self._resolver, allowed_ports=ports,
+            allowed_loopback_origin=self._allowed_loopback_origin,
+        )
+
     def _validate_hop(
         self, url: str, *, allow_loopback: bool, media_mode: bool,
         enforce_standard_ports: bool | None = None,
         deadline: float | None = None,
+        resolve_dns: bool = True,
     ) -> tuple[urllib.parse.SplitResult, tuple[str, ...]]:
         if self._url_validator is None:
             use_std_ports = media_mode if enforce_standard_ports is None else enforce_standard_ports
             ports = self._allowed_media_ports if use_std_ports else None
-            # Only use short-lived public-IP DNS cache + singleflight when default system resolver is active.
-            if self._resolver is None:
-                parsed_no_dns, literal_ips = validate_and_resolve_remote_url(
-                    url, allow_loopback=allow_loopback, resolve_dns=False,
-                    resolver=None, allowed_ports=ports,
-                    allowed_loopback_origin=self._allowed_loopback_origin,
-                )
-                host = (parsed_no_dns.hostname or "").lower().rstrip(".")
-                eff_port = parsed_no_dns.port or (443 if parsed_no_dns.scheme.lower() == "https" else 80)
-                if literal_ips and not is_loopback_host(host):
-                    return parsed_no_dns, literal_ips
-                if not is_loopback_host(host):
-                    cache_key = (host, eff_port)
-                    now = time.monotonic()
-                    flight: _InflightDNS | None = None
-                    is_leader = False
-                    start_gen = 0
-                    with self._dns_lock:
-                        cached = self._dns_cache.get(cache_key)
-                        if cached is not None:
-                            ips, exp = cached
-                            del self._dns_cache[cache_key]
-                            if now < exp:
-                                valid_ips = tuple(
-                                    ip for ip in ips if is_public_ip(ipaddress.ip_address(ip))
-                                )
-                                if valid_ips and len(valid_ips) == len(ips):
-                                    self._dns_cache[cache_key] = (valid_ips, exp)
-                                    return parsed_no_dns, valid_ips
-                        existing = self._dns_inflight.get(cache_key)
-                        if existing is not None and existing.generation == self._dns_generation:
-                            flight = existing
-                        else:
-                            start_gen = self._dns_generation
-                            flight = _InflightDNS(start_gen)
-                            self._dns_inflight[cache_key] = flight
-                            is_leader = True
-                    if not is_leader:
-                        wait_timeout: float | None = None
-                        if deadline is not None:
-                            wait_timeout = max(0.0, deadline - time.monotonic())
-                        if not flight.done.wait(timeout=wait_timeout):
-                            raise TimeoutError("DNS resolution exceeded total time budget")
-                        if flight.error is not None:
-                            raise flight.error
-                        valid_shared = tuple(
-                            ip for ip in flight.ips if is_public_ip(ipaddress.ip_address(ip))
-                        )
-                        if valid_shared and len(valid_shared) == len(flight.ips):
-                            return parsed_no_dns, valid_shared
-                        raise SecurityError(f"Host {host} resolved to non-public IP address")
-                    try:
-                        parsed, resolved_ips = validate_and_resolve_remote_url(
-                            url, allow_loopback=allow_loopback, resolve_dns=True,
-                            resolver=None, allowed_ports=ports,
-                            allowed_loopback_origin=self._allowed_loopback_origin,
-                        )
-                        if resolved_ips and all(is_public_ip(ipaddress.ip_address(ip)) for ip in resolved_ips):
-                            flight.ips = resolved_ips
-                            with self._dns_lock:
-                                if self._dns_generation == start_gen:
-                                    self._dns_cache.pop(cache_key, None)
-                                    self._dns_cache[cache_key] = (resolved_ips, time.monotonic() + _DNS_CACHE_TTL_SECONDS)
-                                    while len(self._dns_cache) > _DNS_CACHE_MAX_ENTRIES:
-                                        del self._dns_cache[next(iter(self._dns_cache))]
-                        else:
-                            flight.ips = ()
-                        return parsed, resolved_ips
-                    except BaseException as exc:
-                        flight.error = exc
-                        raise
-                    finally:
-                        with self._dns_lock:
-                            if self._dns_inflight.get(cache_key) is flight:
-                                del self._dns_inflight[cache_key]
-                        flight.done.set()
-            return validate_and_resolve_remote_url(
-                url, allow_loopback=allow_loopback, resolve_dns=True,
-                resolver=self._resolver, allowed_ports=ports,
+            parsed_no_dns, literal_ips = validate_and_resolve_remote_url(
+                url, allow_loopback=allow_loopback, resolve_dns=False,
+                resolver=None, allowed_ports=ports,
                 allowed_loopback_origin=self._allowed_loopback_origin,
             )
-        res = self._url_validator(url, allow_loopback=allow_loopback, resolve_dns=True, resolver=self._resolver)
+            if not resolve_dns:
+                return parsed_no_dns, literal_ips
+            return self._resolve_hop_dns(
+                url, parsed_no_dns, literal_ips,
+                allow_loopback=allow_loopback, ports=ports, deadline=deadline,
+            )
+        res = self._url_validator(url, allow_loopback=allow_loopback, resolve_dns=resolve_dns, resolver=self._resolver)
         return (res[0], tuple(res[1])) if (isinstance(res, tuple) and len(res) == 2) else (res, ())
 
     def _open_direct_pooled(
@@ -724,6 +870,9 @@ class SafeHTTPFetcher:
         pinned_ips: tuple[str, ...],
         req_headers: Mapping[str, str],
         hop_timeout: float,
+        *,
+        method: str = "GET",
+        body: bytes | None = None,
     ) -> _PooledHTTPResponse:
         scheme = parsed.scheme.lower()
         host = (parsed.hostname or "").lower().rstrip(".")
@@ -732,11 +881,19 @@ class SafeHTTPFetcher:
         if parsed.query:
             target = f"{target}?{parsed.query}"
 
+        is_post = method == "POST"
         send_headers = {k: v for k, v in req_headers.items() if k.lower() != "connection"}
-        send_headers["Connection"] = "keep-alive"
+        send_headers["Connection"] = "close" if is_post else "keep-alive"
+        if is_post and body is not None and not any(k.lower() == "content-length" for k in send_headers):
+            send_headers["Content-Length"] = str(len(body))
 
-        for attempt in range(2):
-            borrowed = self._pool.borrow(scheme, host, port, pinned_ips) if attempt == 0 else None
+        max_attempts = 1 if is_post else 2
+        for attempt in range(max_attempts):
+            borrowed = (
+                self._pool.borrow(scheme, host, port, pinned_ips)
+                if (not is_post and attempt == 0)
+                else None
+            )
             reused = borrowed is not None
             if borrowed is not None:
                 conn, connected_ip = borrowed
@@ -759,7 +916,7 @@ class SafeHTTPFetcher:
                 connected_ip = ""
 
             try:
-                conn.request("GET", target, headers=send_headers)
+                conn.request(method, target, body=body if is_post else None, headers=send_headers)
                 raw_resp = conn.getresponse()
                 effective_ip = connected_ip or getattr(conn, "connected_ip", None) or (pinned_ips[0] if pinned_ips else "")
                 pool_key = (scheme, host, port, effective_ip)
@@ -802,7 +959,16 @@ class SafeHTTPFetcher:
         media_mode: bool = True, enforce_standard_ports: bool | None = None,
         timeout: float | None = None,
         deadline: float | None = None,
+        method: str = "GET",
+        body: bytes | None = None,
+        hop_validator: Callable[[str, int], None] | None = None,
+        return_redirect: bool = False,
     ) -> tuple[Any, str]:
+        req_method = (method or "GET").strip().upper()
+        if req_method not in ("GET", "POST"):
+            raise SecurityError(f"Unsupported HTTP method: {req_method}")
+        if req_method == "POST" and allow_redirects and not return_redirect:
+            raise SecurityError("Redirects are forbidden for POST requests")
         current, hops, req_timeout = url, 0, (self.timeout if timeout is None else timeout)
         prev_scheme: str | None = None
         while True:
@@ -812,27 +978,68 @@ class SafeHTTPFetcher:
                 if self._allowed_loopback_origin is None
                 else True
             )
-            parsed, pinned_ips = self._validate_hop(
-                current, allow_loopback=hop_allow_loopback, media_mode=media_mode,
-                enforce_standard_ports=enforce_standard_ports,
-                deadline=deadline,
-            )
-            curr_scheme = parsed.scheme.lower()
-            if hops > 0 and prev_scheme == "https" and curr_scheme != "https":
-                raise SecurityError("Refusing HTTPS-to-HTTP redirect downgrade")
-            prev_scheme = curr_scheme
+            if self._url_validator is None:
+                # 1) Unconditional protocol-level anti-SSRF validation BEFORE any proxy or DNS step.
+                use_std_ports = media_mode if enforce_standard_ports is None else enforce_standard_ports
+                ports = self._allowed_media_ports if use_std_ports else None
+                parsed_no_dns, literal_ips = validate_and_resolve_remote_url(
+                    current, allow_loopback=hop_allow_loopback, resolve_dns=False,
+                    resolver=None, allowed_ports=ports,
+                    allowed_loopback_origin=self._allowed_loopback_origin,
+                )
+                curr_scheme = parsed_no_dns.scheme.lower()
+                if hops > 0 and prev_scheme == "https" and curr_scheme != "https":
+                    raise SecurityError("Refusing HTTPS-to-HTTP redirect downgrade")
+                prev_scheme = curr_scheme
+                if hop_validator is not None:
+                    hop_validator(current, hops)
+                host = (parsed_no_dns.hostname or "").lower().rstrip(".")
+                effective_proxy: str | None = None
+                if (not self.no_proxy) and (not is_loopback_host(host)):
+                    effective_proxy = resolve_env_proxy_for(curr_scheme, host, parsed_no_dns.port)
+                use_proxy = effective_proxy is not None
+                if use_proxy:
+                    # Trust boundary: opt-in HTTP proxy owns remote DNS resolution (works in no-direct-DNS
+                    # cloud sandboxes & Fake-IP environments), while all protocol-level anti-SSRF checks above ran.
+                    parsed, pinned_ips = parsed_no_dns, ()
+                else:
+                    parsed, pinned_ips = self._resolve_hop_dns(
+                        current, parsed_no_dns, literal_ips,
+                        allow_loopback=hop_allow_loopback, ports=ports, deadline=deadline,
+                    )
+            else:
+                parsed, pinned_ips = self._validate_hop(
+                    current, allow_loopback=hop_allow_loopback, media_mode=media_mode,
+                    enforce_standard_ports=enforce_standard_ports,
+                    deadline=deadline, resolve_dns=True,
+                )
+                curr_scheme = parsed.scheme.lower()
+                if hops > 0 and prev_scheme == "https" and curr_scheme != "https":
+                    raise SecurityError("Refusing HTTPS-to-HTTP redirect downgrade")
+                prev_scheme = curr_scheme
+                if hop_validator is not None:
+                    hop_validator(current, hops)
+                host = (parsed.hostname or "").lower().rstrip(".")
+                effective_proxy = None
+                if (not self.no_proxy) and (not is_loopback_host(host)):
+                    effective_proxy = resolve_env_proxy_for(curr_scheme, host, parsed.port)
+                use_proxy = effective_proxy is not None
+                if use_proxy:
+                    pinned_ips = ()
+
             stripped = ("cookie", "authorization", "proxy-authorization") if hops > 0 else ("cookie",)
             raw_headers = headers_fn(current, hops) if headers_fn is not None else headers
             req_headers = build_media_headers(current, extra_headers=raw_headers) if media_mode else {
                 k: v for k, v in (raw_headers or {}).items() if k.lower().strip() not in stripped
             }
-            host = (parsed.hostname or "").lower().rstrip(".")
-            use_proxy = (not self.no_proxy) and (not is_loopback_host(host)) and has_env_proxy_for(curr_scheme, host, parsed.port)
             bypass = not use_proxy
             hop_timeout = _remaining_timeout(req_timeout, deadline)
             if self._opener_factory is None and bypass and pinned_ips:
                 try:
-                    resp = self._open_direct_pooled(parsed, pinned_ips, req_headers, hop_timeout)
+                    resp = self._open_direct_pooled(
+                        parsed, pinned_ips, req_headers, hop_timeout,
+                        method=req_method, body=body if req_method == "POST" else None,
+                    )
                 except (socket.timeout, TimeoutError) as exc:
                     raise TimeoutError("HTTP request exceeded total time budget") from exc
                 except urllib.error.URLError as exc:
@@ -847,6 +1054,9 @@ class SafeHTTPFetcher:
                 status = int(getattr(resp, "status", 200))
                 hdrs = _lower_headers(getattr(resp, "headers", None))
                 if status in (301, 302, 303, 307, 308):
+                    if return_redirect:
+                        resp.close()
+                        return _EmptyResponse(status, hdrs), current
                     if allow_redirects:
                         cl_raw = hdrs.get("content-length", "").strip()
                         if cl_raw.isdigit() and int(cl_raw) <= 4096:
@@ -890,10 +1100,17 @@ class SafeHTTPFetcher:
                     bypass_proxy=bypass,
                     pinned_ips=pinned_ips if bypass else (),
                     ssl_context=self._get_ssl_context() if curr_scheme == "https" else None,
+                    proxy_map={curr_scheme: effective_proxy} if effective_proxy is not None else None,
                 )
             )
             try:
-                resp = opener.open(urllib.request.Request(current, headers=req_headers, method="GET"), timeout=hop_timeout)
+                req_obj = urllib.request.Request(
+                    current,
+                    data=body if req_method == "POST" else None,
+                    headers=req_headers,
+                    method=req_method,
+                )
+                resp = opener.open(req_obj, timeout=hop_timeout)
                 if deadline is not None and time.monotonic() >= deadline:
                     resp.close()
                     raise TimeoutError("HTTP request exceeded total time budget")
@@ -902,6 +1119,8 @@ class SafeHTTPFetcher:
                 hdrs = _lower_headers(exc.headers)
                 if exc.code in (301, 302, 303, 307, 308):
                     exc.close()
+                    if return_redirect:
+                        return _EmptyResponse(exc.code, hdrs), current
                     current = self._redirects.resolve_next_url(current, exc.code, hdrs, hops=hops, allow_redirects=allow_redirects)
                     hops += 1
                     continue
@@ -942,27 +1161,41 @@ class SafeHTTPFetcher:
         media_mode: bool = True, enforce_standard_ports: bool | None = None,
         timeout: float | None = None,
         deadline: float | None = None,
+        method: str = "GET",
+        body: bytes | None = None,
+        hop_validator: Callable[[str, int], None] | None = None,
+        return_redirect: bool = False,
     ) -> tuple[Any, str]:
         """Open a validated, IP-pinned HTTP(S) response stream with redirect enforcement."""
         return self._open_with_redirects(
             url, headers=headers, headers_fn=headers_fn, allow_loopback=allow_loopback,
             allow_redirects=allow_redirects, media_mode=media_mode,
             enforce_standard_ports=enforce_standard_ports, timeout=timeout, deadline=deadline,
+            method=method, body=body, hop_validator=hop_validator, return_redirect=return_redirect,
         )
 
     def fetch_bytes(
         self, url: str, *, max_bytes: int, headers: Mapping[str, str] | None = None,
         allow_loopback: bool = False, allow_redirects: bool = True, media_mode: bool = True,
+        enforce_standard_ports: bool | None = None,
         timeout: float | None = None, deadline: float | None = None,
+        method: str = "GET",
+        body: bytes | None = None,
+        hop_validator: Callable[[str, int], None] | None = None,
+        return_redirect: bool = False,
     ) -> FetchResponse:
         req_timeout = self.timeout if timeout is None else timeout
         resp, final_url = self._open_with_redirects(
             url, headers=headers, allow_loopback=allow_loopback, allow_redirects=allow_redirects,
-            media_mode=media_mode, timeout=req_timeout, deadline=deadline,
+            media_mode=media_mode, enforce_standard_ports=enforce_standard_ports,
+            timeout=req_timeout, deadline=deadline,
+            method=method, body=body, hop_validator=hop_validator, return_redirect=return_redirect,
         )
         try:
-            chunks: list[bytes] = []
             status_code = int(getattr(resp, "status", 200))
+            if return_redirect and status_code in (301, 302, 303, 307, 308):
+                return FetchResponse(status_code, final_url, _lower_headers(getattr(resp, "headers", None)), b"")
+            chunks: list[bytes] = []
             _, hdrs = _stream_bounded(
                 resp,
                 max_bytes,
