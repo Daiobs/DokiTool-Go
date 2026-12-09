@@ -3027,13 +3027,75 @@ async function runPureWebChromeChecks({ pool, target, expectedWorkerBuild, timeo
   }
 }
 
+export async function verifyYoutubeServerContext(client) {
+  if (!client || typeof client.get !== "function") {
+    return { ok: false, reason: "missing HTTP client for /api/youtube/context verification" };
+  }
+  let res;
+  try {
+    res = await client.get("/api/youtube/context?schema_version=1.0", {
+      accept: "application/json",
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `context probe error: ${sanitizeText(err?.message || String(err))}`,
+    };
+  }
+  if (res.status !== 200) {
+    return { ok: false, reason: `HTTP ${res.status}` };
+  }
+  let obj;
+  try {
+    obj = JSON.parse(res.body.toString("utf8"));
+  } catch {
+    return { ok: false, reason: "invalid JSON body" };
+  }
+  if (!obj || typeof obj !== "object") {
+    return { ok: false, reason: "non-object JSON body" };
+  }
+  if (obj.schema_version !== SCHEMA_VERSION) {
+    return { ok: false, reason: `unexpected schema_version=${sanitizeText(obj.schema_version)}` };
+  }
+  if (obj.code !== "OK") {
+    return { ok: false, reason: `unexpected code=${sanitizeText(obj.code)}` };
+  }
+  const playerId = typeof obj.data?.player_id === "string" ? obj.data.player_id.trim() : "";
+  if (!/^[0-9a-fA-F]{8}$/.test(playerId)) {
+    return { ok: false, reason: "missing or invalid player_id" };
+  }
+  const sts = obj.data?.signature_timestamp;
+  if (!Number.isSafeInteger(sts) || sts <= 0) {
+    return { ok: false, reason: "missing or invalid sts" };
+  }
+  const clientName = typeof obj.data?.client?.name === "string" ? obj.data.client.name.trim() : "";
+  if (clientName !== "TVHTML5") {
+    return { ok: false, reason: `unexpected client=${sanitizeText(clientName)}` };
+  }
+  return { ok: true, playerId, sts, clientName };
+}
+
+export function isYoutubeLocalEgressVerificationAlert(outcome) {
+  if (!outcome || !outcome.hasYtAlert) return false;
+  const kind = String(outcome.ytAlertKind || "").trim();
+  if (kind === "egress_verification") return true;
+  if (kind === "restricted_content") return false;
+  if (kind !== "") return false;
+  const text = String(outcome.ytAlertText || "");
+  return /当前网络出口被 YouTube 要求验证|YouTube requested verification for your current network exit/i.test(
+    text,
+  );
+}
+
 async function runExtensionChromeChecks({
   pool,
+  client,
   target,
   extDir,
   archiveInfo,
   profile,
   withMuxSave,
+  strictYoutubeEgress = false,
   samples,
   timeoutMs,
   parsePacingMs,
@@ -3152,13 +3214,14 @@ async function runExtensionChromeChecks({
       extFails.push(sanitizeText(err.message));
     }
 
+    const extHandshakeOk = extFails.length === 0;
     checks.push(
       makeCheck({
         id: "ext_bridge_handshake",
         group: "official_extension_chrome",
-        status: extFails.length === 0 ? "PASS" : "FAIL",
+        status: extHandshakeOk ? "PASS" : "FAIL",
         elapsedMs: Date.now() - extStart,
-        note: extFails.length === 0 ? extSummary : extFails.join("; "),
+        note: extHandshakeOk ? extSummary : extFails.join("; "),
       }),
     );
 
@@ -3170,9 +3233,17 @@ async function runExtensionChromeChecks({
     }
 
     // 2. Full profile: live parse Bilibili -> wait >= 8.5s -> live parse YouTube (zero Tampermonkey)
-    const runLiveParse = async ({ id, expectedPlatform, sampleUrl, waitBudgetMs }) => {
+    const runLiveParse = async ({
+      id,
+      expectedPlatform,
+      sampleUrl,
+      waitBudgetMs,
+      allowYoutubeEgressWarn = false,
+      recordCheck = true,
+    }) => {
       const started = Date.now();
       const fails = [];
+      let status = "FAIL";
       let mediaHosts = [];
       let summary = "";
       let primaryHasMuxAttr = false;
@@ -3224,6 +3295,8 @@ async function runExtensionChromeChecks({
                 hasExtConnectedBadge: Boolean(extBadge),
                 hasUpdateBadge: Boolean(updateBadge),
                 hasYtAlert: Boolean(ytAlert),
+                ytAlertKind: ytAlert ? (ytAlert.getAttribute('data-yt-alert-kind') || '') : '',
+                ytAlertText: ytAlert ? (ytAlert.textContent || '').trim().slice(0, 240) : '',
                 hasPrimaryBtn: Boolean(primaryBtn),
                 primaryDisabled: primaryBtn ? Boolean(primaryBtn.disabled) : true,
                 primaryLabel: primaryBtn ? (primaryBtn.textContent || '').trim() : '',
@@ -3263,30 +3336,63 @@ async function runExtensionChromeChecks({
         } else {
           mediaHosts = outcome.mediaHosts || [];
           primaryHasMuxAttr = Boolean(outcome.hasDashMuxAttr || outcome.hasYtMuxAttr);
-          if (!outcome.hasExtConnectedBadge) {
-            fails.push("missing extension-connected-badge");
-          }
-          if (outcome.hasUpdateBadge) {
-            fails.push("unexpected extension-update-badge");
-          }
-          if (outcome.hasYtAlert) {
-            fails.push("unexpected youtube helper alert");
-          }
-          if (!outcome.hasPrimaryBtn || outcome.primaryDisabled) {
-            fails.push("primary download button missing or disabled");
-          }
-          if (outcome.hasYtHelperGlobal) {
-            fails.push("unexpected window.__DOKITOOL_YT_HELPER__ truthy");
-          }
           const errs = await page.collectErrors();
-          if (errs.csp.length > 0) fails.push(`CSP violations=${errs.csp.length}`);
-          if (errs.consoleErrors.length > 0) {
-            fails.push(`console errors=${errs.consoleErrors.length}: ${errs.consoleErrors[0]}`);
+          const hasRuntimeErrors =
+            errs.csp.length > 0 || errs.consoleErrors.length > 0 || errs.pageErrors.length > 0;
+
+          if (
+            allowYoutubeEgressWarn &&
+            !strictYoutubeEgress &&
+            outcome.platform === "youtube" &&
+            outcome.hasExtConnectedBadge &&
+            !outcome.hasUpdateBadge &&
+            !outcome.hasYtHelperGlobal &&
+            !hasRuntimeErrors &&
+            isYoutubeLocalEgressVerificationAlert(outcome)
+          ) {
+            const ctxCheck = await verifyYoutubeServerContext(client);
+            if (ctxCheck.ok) {
+              status = "WARN";
+              summary = `local egress LOGIN_REQUIRED (server /api/youtube/context ok: playerId=${ctxCheck.playerId}, sts=${ctxCheck.sts}, client=${ctxCheck.clientName}; extBadge=true, biliLiveParse=PASS, csp=0; re-run on clean node or --strict-youtube-egress to assert YouTube live media)`;
+            } else {
+              fails.push(
+                `youtube local egress LOGIN_REQUIRED and /api/youtube/context verification failed (${ctxCheck.reason})`,
+              );
+            }
+          } else {
+            if (!outcome.hasExtConnectedBadge) {
+              fails.push("missing extension-connected-badge");
+            }
+            if (outcome.hasUpdateBadge) {
+              fails.push("unexpected extension-update-badge");
+            }
+            if (outcome.hasYtAlert) {
+              if (outcome.ytAlertKind === "restricted_content") {
+                fails.push("youtube helper alert: restricted_content (sign-in/age/members/private)");
+              } else if (strictYoutubeEgress && isYoutubeLocalEgressVerificationAlert(outcome)) {
+                fails.push("youtube local egress LOGIN_REQUIRED (--strict-youtube-egress enabled)");
+              } else {
+                fails.push("unexpected youtube helper alert");
+              }
+            }
+            if (!outcome.hasPrimaryBtn || outcome.primaryDisabled) {
+              fails.push("primary download button missing or disabled");
+            }
+            if (outcome.hasYtHelperGlobal) {
+              fails.push("unexpected window.__DOKITOOL_YT_HELPER__ truthy");
+            }
+            if (errs.csp.length > 0) fails.push(`CSP violations=${errs.csp.length}`);
+            if (errs.consoleErrors.length > 0) {
+              fails.push(`console errors=${errs.consoleErrors.length}: ${errs.consoleErrors[0]}`);
+            }
+            if (errs.pageErrors.length > 0) {
+              fails.push(`page errors=${errs.pageErrors.length}: ${errs.pageErrors[0]}`);
+            }
+            if (fails.length === 0) {
+              status = "PASS";
+              summary = `platform=${outcome.platform}, extBadge=true, primaryBtn=enabled (${sanitizeText(outcome.primaryLabel)}), muxAttr=${primaryHasMuxAttr}, ytHelperGlobal=false, csp=0`;
+            }
           }
-          if (errs.pageErrors.length > 0) {
-            fails.push(`page errors=${errs.pageErrors.length}: ${errs.pageErrors[0]}`);
-          }
-          summary = `platform=${outcome.platform}, extBadge=true, primaryBtn=enabled (${sanitizeText(outcome.primaryLabel)}), muxAttr=${primaryHasMuxAttr}, ytHelperGlobal=false, csp=0`;
         }
       } catch (err) {
         fails.push(sanitizeText(err.message));
@@ -3295,12 +3401,14 @@ async function runExtensionChromeChecks({
       const check = makeCheck({
         id,
         group: "full_live_parse",
-        status: fails.length === 0 ? "PASS" : "FAIL",
+        status: status === "WARN" ? "WARN" : fails.length === 0 ? "PASS" : "FAIL",
         elapsedMs: Date.now() - started,
         mediaHostnames: mediaHosts,
-        note: fails.length === 0 ? summary : fails.join("; "),
+        note: status === "WARN" || fails.length === 0 ? summary : fails.join("; "),
       });
-      checks.push(check);
+      if (recordCheck) {
+        checks.push(check);
+      }
       return { check, completedAt: Date.now(), primaryHasMuxAttr };
     };
 
@@ -3322,14 +3430,42 @@ async function runExtensionChromeChecks({
       expectedPlatform: "youtube",
       sampleUrl: samples.youtubeUrl,
       waitBudgetMs: Math.max(timeoutMs, 60_000),
+      allowYoutubeEgressWarn: extHandshakeOk && biliRes.check.status === "PASS",
     });
 
     if (withMuxSave) {
       const muxStart = Date.now();
       const muxFails = [];
       let muxSummary = "";
+      let fallbackSource = "";
       try {
-        // Trigger primary download on current result (YouTube mux if available, else current enabled primary btn).
+        // When YouTube degraded to local-egress WARN but Bilibili DASH mux passed,
+        // reload the Bilibili result so real Mediabunny OPFS dual-track save is still verified.
+        if (
+          ytRes.check.status === "WARN" &&
+          biliRes.check.status === "PASS" &&
+          biliRes.primaryHasMuxAttr
+        ) {
+          const sinceLast = Date.now() - ytRes.completedAt;
+          if (sinceLast < parsePacingMs) {
+            await delay(parsePacingMs - sinceLast);
+          }
+          const biliReload = await runLiveParse({
+            id: "full_mux_save_bilibili_reload",
+            expectedPlatform: "bilibili",
+            sampleUrl: samples.bilibiliUrl,
+            waitBudgetMs: Math.max(timeoutMs, 45_000),
+            recordCheck: false,
+          });
+          if (biliReload.check.status !== "PASS" || !biliReload.primaryHasMuxAttr) {
+            throw new Stage2Error(
+              `failed to reload Bilibili DASH mux target after YouTube WARN (${biliReload.check.note})`,
+            );
+          }
+          fallbackSource = "bilibili_dash_mux";
+        }
+
+        // Trigger primary download on current result (YouTube mux if available, else Bilibili fallback).
         const clicked = await page.evaluate(
           `(() => {
             const btn = document.querySelector('button.rs-btn--primary:not([disabled])');
@@ -3395,7 +3531,7 @@ async function runExtensionChromeChecks({
           muxFails.push(`page errors=${errs.pageErrors.length}`);
         }
         const ext = path.extname(savedFile.filename) || "(none)";
-        muxSummary = `saved=${savedFile.size}B, ext=${ext}, container=${isMp4 ? "mp4(ftyp)" : "ebml"}, nonUuidFilename=true, csp=0`;
+        muxSummary = `saved=${savedFile.size}B, ext=${ext}, container=${isMp4 ? "mp4(ftyp)" : "ebml"}, nonUuidFilename=true${fallbackSource ? `, fallbackSource=${fallbackSource}` : ""}, csp=0`;
       } catch (err) {
         muxFails.push(sanitizeText(err.message));
       }
@@ -3453,7 +3589,7 @@ export function renderMarkdownReport(report, options = {}) {
     `- **目标站点**: \`${escapeMdCell(report.target_host)}\` | **风险档位**: \`${escapeMdCell(report.profile)}\` (\`--skip-http-checks=${Boolean(report.skip_http_checks)}\`) | **生成时间 (UTC)**: \`${escapeMdCell(report.generated_at_utc)}\` | **总耗时**: \`${totalSec}s\``,
     `- **执行环境**: \`${escapeMdCell(env.platform || process.platform)}/${escapeMdCell(env.arch || process.arch)} | ${escapeMdCell(env.browser_version || "Chrome")} (${escapeMdCell(flagsStr)}) | Official Extension v${escapeMdCell(env.extension_version || "-")} (id=${escapeMdCell(env.extension_id || DOKITOOL_EXTENSION_ID)}, diff: 0, zero Tampermonkey)\``,
     `- **网络与资源清理**: \`proxy=${escapeMdCell(env.proxy_mode || "direct")} (no-credentials) | RESIDUAL_CHROME=${Number(env.residual_chrome ?? 0)} | 脱敏扫描: ${Number(report.redaction_scan?.sensitive_items ?? 0)} 敏感项\``,
-    `- **汇总**: \`PASS=${summary.pass}, FAIL=${summary.fail}, SKIP=${summary.skip}\``,
+    `- **汇总**: \`PASS=${summary.pass}, WARN=${Number(summary.warn ?? 0)}, FAIL=${summary.fail}, SKIP=${summary.skip}\``,
     "",
     "| 检查项 (`id`) | 分组 (`group`) | 结论 (`status`) | 耗时 (ms) | 媒体域名 (`media_hostnames`) | 关键核对摘要 (`note`) |",
     "| --- | --- | --- | ---: | --- | --- |",
@@ -3545,6 +3681,9 @@ export async function runStage2(options = {}) {
   }
   if (options.withMuxSave && profile !== "full") {
     throw new Stage2Error("--with-mux-save requires --profile full");
+  }
+  if (options.strictYoutubeEgress && profile !== "full") {
+    throw new Stage2Error("--strict-youtube-egress requires --profile full");
   }
 
   const target = validateBaseUrl(options.baseUrl || DEFAULT_BASE_URL);
@@ -3714,11 +3853,13 @@ async function _executeTracks({
       // Run Extension Chrome verification FIRST, then sync locally ONLY if all Chrome checks pass.
       const chromeRes = await runExtensionChromeChecks({
         pool,
+        client,
         target,
         extDir,
         archiveInfo,
         profile,
         withMuxSave: Boolean(options.withMuxSave),
+        strictYoutubeEgress: Boolean(options.strictYoutubeEgress),
         samples: fullSamples,
         timeoutMs,
         parsePacingMs,
@@ -3851,6 +3992,7 @@ async function _executeTracks({
   const summary = {
     total: checks.length,
     pass: checks.filter((c) => c.status === "PASS").length,
+    warn: checks.filter((c) => c.status === "WARN").length,
     fail: checks.filter((c) => c.status === "FAIL").length,
     skip: checks.filter((c) => c.status === "SKIP").length,
   };
@@ -3895,6 +4037,7 @@ export function parseCliArgs(argv) {
     youtubeUrl: "",
     skipHttpChecks: false,
     withMuxSave: false,
+    strictYoutubeEgress: false,
     syncLocalExtension: "",
     chromeBin: "",
     proxy: "",
@@ -3926,6 +4069,10 @@ export function parseCliArgs(argv) {
     }
     if (arg === "--with-mux-save") {
       opts.withMuxSave = true;
+      continue;
+    }
+    if (arg === "--strict-youtube-egress") {
+      opts.strictYoutubeEgress = true;
       continue;
     }
 
@@ -4018,6 +4165,9 @@ export function parseCliArgs(argv) {
   if (opts.withMuxSave && opts.profile !== "full") {
     throw new Stage2Error("--with-mux-save requires --profile full");
   }
+  if (opts.strictYoutubeEgress && opts.profile !== "full") {
+    throw new Stage2Error("--strict-youtube-egress requires --profile full");
+  }
   return opts;
 }
 
@@ -4030,6 +4180,7 @@ Options:
   --manifest <path>              release-manifest.json for SHA-256 verification
   --skip-http-checks             Skip HTTP header/artifact checks already verified in Stage 1
   --with-mux-save                (--profile full only) Also verify Mediabunny dual-track save
+  --strict-youtube-egress        (--profile full only) Fail instead of WARN on local YouTube LOGIN_REQUIRED egress wall
   --sync-local-extension <dir>   Atomically extract verified extension into an untracked dir
   --samples <path>               samples.json path for --profile full
   --bilibili-url <url>           Override Bilibili sample URL for --profile full

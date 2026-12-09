@@ -6,11 +6,12 @@ package instagram
 import (
 	"context"
 	"errors"
-	"log"
+	"math"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/fetch"
@@ -25,10 +26,105 @@ var (
 )
 
 const (
-	instagramLoginBlockedMessage = "需要登录，暂不支持"
-	nativeSupplementTimeout      = 3 * time.Second
-	maxCarouselEntries           = 10
+	instagramLoginBlockedMessage  = "需要登录，暂不支持"
+	instagramRateLimitedMessage   = "上游平台访问频率受限，请稍后重试"
+	nativeSupplementTimeout       = 3 * time.Second
+	maxCarouselEntries            = 10
+	instagramAPICooldownDefault   = 60 * time.Second
+	instagramAPICooldownMin       = 15 * time.Second
+	instagramAPICooldownMax       = 120 * time.Second
+	instagramEmbedCooldownDefault = 30 * time.Second
+	instagramEmbedCooldownMin     = 15 * time.Second
+	instagramEmbedCooldownMax     = 60 * time.Second
 )
+
+// instagramCooldown tracks independent bounded cooldown windows for Instagram's
+// API/GraphQL bucket (yt-dlp + POST /api/graphql) and Captioned Embed iframe bucket.
+// Stored by pointer on Parser so shallow copies in WithFetcher never copy a mutex.
+type instagramCooldown struct {
+	mu                 sync.Mutex
+	apiCooldownUntil   time.Time
+	embedCooldownUntil time.Time
+}
+
+func clampCooldownDuration(retryAfterSec int, def, minD, maxD time.Duration) time.Duration {
+	d := def
+	if retryAfterSec > 0 {
+		d = time.Duration(retryAfterSec) * time.Second
+	}
+	if d < minD {
+		return minD
+	}
+	if d > maxD {
+		return maxD
+	}
+	return d
+}
+
+func remainingSeconds(now, until time.Time) int {
+	if !now.Before(until) {
+		return 0
+	}
+	secs := int(math.Ceil(until.Sub(now).Seconds()))
+	if secs < 1 {
+		return 1
+	}
+	return secs
+}
+
+func (c *instagramCooldown) apiRemaining(now time.Time) int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return remainingSeconds(now, c.apiCooldownUntil)
+}
+
+func (c *instagramCooldown) embedRemaining(now time.Time) int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return remainingSeconds(now, c.embedCooldownUntil)
+}
+
+func (c *instagramCooldown) tripAPI(now time.Time, retryAfterSec int) int {
+	d := clampCooldownDuration(retryAfterSec, instagramAPICooldownDefault, instagramAPICooldownMin, instagramAPICooldownMax)
+	if c == nil {
+		return int(d / time.Second)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	until := now.Add(d)
+	if until.After(c.apiCooldownUntil) {
+		c.apiCooldownUntil = until
+	}
+	return remainingSeconds(now, c.apiCooldownUntil)
+}
+
+func (c *instagramCooldown) tripEmbed(now time.Time, retryAfterSec int) int {
+	d := clampCooldownDuration(retryAfterSec, instagramEmbedCooldownDefault, instagramEmbedCooldownMin, instagramEmbedCooldownMax)
+	if c == nil {
+		return int(d / time.Second)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	until := now.Add(d)
+	if until.After(c.embedCooldownUntil) {
+		c.embedCooldownUntil = until
+	}
+	return remainingSeconds(now, c.embedCooldownUntil)
+}
+
+func rateLimitedEnvelope(retryAfter int) unified.Object {
+	resp := unified.ContractError("RATE_LIMITED", instagramRateLimitedMessage, true)
+	if retryAfter > 0 {
+		unified.Map(resp["error"])["retry_after_seconds"] = retryAfter
+	}
+	return resp
+}
 
 // Parser adapts yt-dlp -J metadata and anonymous native Instagram responses
 // (Captioned Embed + GraphQL) for Reels, Posts, and Carousels into unified-v1.
@@ -37,23 +133,25 @@ type Parser struct {
 	sizeProber        ytengine.SizeProber
 	fetcher           fetch.Executor
 	supplementTimeout time.Duration
+	cooldown          *instagramCooldown
+	nowFn             func() time.Time
 }
 
 // New creates an Instagram platform parser bound to the given ytengine.Extractor.
 func New(engine ytengine.Extractor) *Parser {
-	return &Parser{engine: engine}
+	return &Parser{engine: engine, cooldown: &instagramCooldown{}}
 }
 
 // NewWithSizeProber creates an Instagram platform parser that probes exact byte
 // lengths for progressive MP4 formats on cdninstagram.com.
 func NewWithSizeProber(engine ytengine.Extractor, prober ytengine.SizeProber) *Parser {
-	return &Parser{engine: engine, sizeProber: prober}
+	return &Parser{engine: engine, sizeProber: prober, cooldown: &instagramCooldown{}}
 }
 
 // NewWithFetcher creates an Instagram platform parser with both yt-dlp extraction
 // and SSRF-safe anonymous native extraction (Embed Captioned + GraphQL).
 func NewWithFetcher(engine ytengine.Extractor, prober ytengine.SizeProber, fetcher fetch.Executor) *Parser {
-	return &Parser{engine: engine, sizeProber: prober, fetcher: fetcher}
+	return &Parser{engine: engine, sizeProber: prober, fetcher: fetcher, cooldown: &instagramCooldown{}}
 }
 
 // WithFetcher returns a copy of the Parser configured with an SSRF-safe fetch.Executor
@@ -61,11 +159,21 @@ func NewWithFetcher(engine ytengine.Extractor, prober ytengine.SizeProber, fetch
 // encounters photo/carousel posts or login walls.
 func (p *Parser) WithFetcher(fetcher fetch.Executor) *Parser {
 	if p == nil {
-		return &Parser{fetcher: fetcher}
+		return &Parser{fetcher: fetcher, cooldown: &instagramCooldown{}}
 	}
 	cp := *p
 	cp.fetcher = fetcher
+	if cp.cooldown == nil {
+		cp.cooldown = &instagramCooldown{}
+	}
 	return &cp
+}
+
+func (p *Parser) nowTime() time.Time {
+	if p != nil && p.nowFn != nil {
+		return p.nowFn()
+	}
+	return time.Now()
 }
 
 // ExtractPostTarget validates an Instagram Post/Reel URL and returns:
@@ -196,9 +304,18 @@ func (p *Parser) effectiveSupplementTimeout() time.Duration {
 	return nativeSupplementTimeout
 }
 
-// Parse extracts Instagram Reel/Post/Carousel metadata via the 3-tier pipeline
-// (ytengine yt-dlp -> anonymous Captioned Embed -> anonymous GraphQL) and
+// Parse extracts Instagram Reel/Post/Carousel metadata via the rate-limit-aware
+// 3-tier pipeline (Captioned Embed / ytengine yt-dlp / anonymous GraphQL) and
 // formats a unified-v1 envelope.
+//
+// For /p/ posts, Captioned Embed runs first so pure-photo and photo-carousel
+// posts complete in a single lightweight GET with zero yt-dlp or GraphQL hits;
+// video and mixed posts still upgrade via yt-dlp when the API bucket is not
+// cooling down, and fall back to the already-fetched embed media on upstream 429.
+//
+// For /reel/ and /tv/ posts, yt-dlp runs first when the API bucket is healthy
+// to preserve HD/DASH variants, falling back to Captioned Embed (a separate
+// Instagram rate-limit bucket) on upstream 429 without amplifying POST /api/graphql.
 func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.Object, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -217,6 +334,29 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 		return unified.ContractError("SERVICE_NOT_CONFIGURED", "当前平台解析服务暂不可用", false), nil
 	}
 
+	needVideo := isReelOrTVCanonical(canonicalURL)
+	nowTime := p.nowTime()
+	apiCoolRem := p.cooldown.apiRemaining(nowTime)
+	embedCoolRem := p.cooldown.embedRemaining(nowTime)
+	apiCoolActive := apiCoolRem > 0
+	embedCoolActive := embedCoolRem > 0
+
+	canRunEngine := engineReady && !apiCoolActive
+	canRunEmbed := fetcherReady && !embedCoolActive
+	canRunGraphQL := fetcherReady && !apiCoolActive && !embedCoolActive
+
+	// If every enabled upstream bucket is currently cooling down, short-circuit
+	// immediately with zero outbound requests to avoid extending Instagram's 429 window.
+	if !canRunEngine && !canRunEmbed && !canRunGraphQL {
+		waitSec := 0
+		for _, candidate := range []int{embedCoolRem, apiCoolRem} {
+			if candidate > 0 && (waitSec == 0 || candidate < waitSec) {
+				waitSec = candidate
+			}
+		}
+		return rateLimitedEnvelope(waitSec), nil
+	}
+
 	opts := ytengine.AdaptOptions{
 		Context:                      ctx,
 		PlatformID:                   "instagram",
@@ -229,61 +369,94 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 		AllowCodecLessProgressiveMP4: true,
 	}
 
-	type nativeFetchResult struct {
-		post     *nativePost
-		loginReq bool
-		ok       bool
-		err      error
-	}
 	var (
-		nativeCh        chan nativeFetchResult
-		cancelNative    context.CancelFunc
-		supplementTimer *time.Timer
+		embedPost           *nativePost
+		embedErr            error
+		embedTimedOut       bool
+		embedPanicked       bool
+		nativeLoginRequired bool
+		ytErr               error
+		ytAdapted           unified.Object
+		ytAdaptedReason     unified.FailureReason
+		ytRateLimited       bool
+		ytRetryAfter        int
 	)
-	if engineReady && fetcherReady && !isReelOrTVCanonical(canonicalURL) {
-		var nativeCtx context.Context
-		nativeCtx, cancelNative = context.WithCancel(ctx)
-		defer cancelNative()
-		nativeCh = make(chan nativeFetchResult, 1)
-		supplementTimer = time.NewTimer(p.effectiveSupplementTimeout())
-		defer supplementTimer.Stop()
-		go func() {
-			var completed bool
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					log.Printf("instagram: native fetch goroutine panic recovered: panic_type=%T", recovered)
-					nativeCh <- nativeFetchResult{err: errors.New("instagram native fetch internal panic")}
-				} else if !completed {
-					nativeCh <- nativeFetchResult{err: errors.New("instagram native fetch internal panic")}
+
+	// Path A (/p/ posts): Embed-First so pure photo / photo-carousel posts finish in
+	// 1 lightweight GET (zero yt-dlp, zero GraphQL) and video posts already hold an
+	// instant fallback if yt-dlp hits 429 or LocalBusy.
+	if !needVideo && canRunEmbed {
+		embedCtx := ctx
+		var cancelEmbed context.CancelFunc
+		if canRunEngine {
+			embedCtx, cancelEmbed = context.WithTimeout(ctx, p.effectiveSupplementTimeout())
+		}
+		embedPost, embedErr = p.safeFetchEmbedCaptioned(embedCtx, shortcode)
+		embedCtxErr := embedCtx.Err()
+		if cancelEmbed != nil {
+			cancelEmbed()
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(ctxErr, context.Canceled) {
+			return nil, ctxErr
+		}
+		var rlErr *instagramRateLimitedError
+		if errors.As(embedErr, &rlErr) {
+			waitSec := p.cooldown.tripEmbed(p.nowTime(), rlErr.retryAfter)
+			return rateLimitedEnvelope(waitSec), nil
+		}
+		if errors.Is(embedErr, errInstagramLoginRequired) {
+			nativeLoginRequired = true
+		}
+		if errors.Is(embedErr, errNativeFetchPanicked) {
+			embedPanicked = true
+		}
+		if canRunEngine && ctx.Err() == nil && errors.Is(embedCtxErr, context.DeadlineExceeded) {
+			embedTimedOut = true
+		}
+		if embedErr == nil && embedPost != nil && len(embedPost.Items) > 0 && embedPost.FromContextJSON {
+			if !embedPost.hasVideo() || !canRunEngine {
+				if env := p.buildNativeEnvelope(ctx, embedPost, shortcode, source, now); unified.Str(env["code"]) == "OK" {
+					return env, nil
 				}
-			}()
-			post, loginReq, ok := p.fetchNativePost(nativeCtx, shortcode, false)
-			completed = true
-			nativeCh <- nativeFetchResult{post: post, loginReq: loginReq, ok: ok}
-		}()
+			}
+		}
 	}
 
-	var (
-		ytErr           error
-		ytAdapted       unified.Object
-		ytAdaptedReason unified.FailureReason
-	)
-	if engineReady {
+	// yt-dlp stage: runs first on /reel/ & /tv/, and runs on /p/ when embed had video,
+	// lacked contextJSON, failed (non-429), or was skipped due to embed cooldown.
+	if canRunEngine {
 		info, err := p.engine.Extract(ctx, canonicalURL)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(ctxErr, context.Canceled) {
 				return nil, ctxErr
 			}
 			var engineErr *ytengine.Error
-			if errors.As(err, &engineErr) && engineErr.LocalBusy {
-				// Only short-circuit when no parallel native fetch is already running;
-				// for /p/ posts, let the already-launched nativeCh resolve or fall back.
-				if nativeCh == nil {
+			if errors.As(err, &engineErr) {
+				if engineErr.LocalBusy {
+					// Never trip upstream API cooldown on local slot pressure.
+					if !needVideo && embedErr == nil && embedPost != nil && len(embedPost.Items) > 0 {
+						if env := p.buildNativeEnvelope(ctx, embedPost, shortcode, source, now); unified.Str(env["code"]) == "OK" {
+							return env, nil
+						}
+					}
 					resp := unified.ContractError(string(engineErr.Code), engineErr.Message, engineErr.Retryable)
 					if engineErr.Retryable && engineErr.RetryAfter > 0 {
 						unified.Map(resp["error"])["retry_after_seconds"] = engineErr.RetryAfter
 					}
 					return resp, nil
+				}
+				if engineErr.Code == ytengine.CodeRateLimited {
+					ytRateLimited = true
+					ytRetryAfter = p.cooldown.tripAPI(p.nowTime(), engineErr.RetryAfter)
+					apiCoolActive = true
+					if !needVideo {
+						if embedErr == nil && embedPost != nil && len(embedPost.Items) > 0 {
+							if env := p.buildNativeEnvelope(ctx, embedPost, shortcode, source, now); unified.Str(env["code"]) == "OK" {
+								return env, nil
+							}
+						}
+						return rateLimitedEnvelope(ytRetryAfter), nil
+					}
 				}
 			}
 			ytErr = err
@@ -296,35 +469,12 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 			adaptOpts.Context = adaptCtx
 			adapted := ytengine.AdaptInfo(info, adaptOpts, now)
 			if unified.Str(adapted["code"]) == "OK" {
-				if nativeCh != nil {
+				if !needVideo && embedErr == nil && embedPost != nil && len(embedPost.Items) > 1 {
 					ytItems := unified.Slice(unified.Map(adapted["data"])["items"])
-					if len(ytItems) < maxCarouselEntries {
-						var res nativeFetchResult
-						var gotNative bool
-						select {
-						case res = <-nativeCh:
-							gotNative = true
-						default:
-							select {
-							case res = <-nativeCh:
-								gotNative = true
-							case <-supplementTimer.C:
-								cancelNative()
-							case <-ctx.Done():
-								cancelNative()
-							}
+					if len(ytItems) < maxCarouselEntries && (embedPost.hasImage() || len(embedPost.Items) > len(ytItems)) {
+						if merged := p.buildNativeEnvelopeWithYTVideos(ctx, embedPost, ytItems, shortcode, source, now); unified.Str(merged["code"]) == "OK" {
+							return merged, nil
 						}
-						if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(ctxErr, context.Canceled) {
-							return nil, ctxErr
-						}
-						if gotNative && res.err == nil && res.ok && res.post != nil &&
-							len(res.post.Items) > 1 && (res.post.hasImage() || len(res.post.Items) > len(ytItems)) {
-							if merged := p.buildNativeEnvelopeWithYTVideos(ctx, res.post, ytItems, shortcode, source, now); unified.Str(merged["code"]) == "OK" {
-								return merged, nil
-							}
-						}
-					} else {
-						cancelNative()
 					}
 				}
 				return adapted, nil
@@ -338,41 +488,112 @@ func (p *Parser) Parse(ctx context.Context, source string, now int64) (unified.O
 		}
 	}
 
-	var nativeLoginRequired bool
+	// Native fallback / completion stage when yt-dlp did not return an OK envelope.
 	if fetcherReady {
-		var (
-			nativeEnv unified.Object
-			loginReq  bool
-			nativeOK  bool
-		)
-		if nativeCh != nil {
-			select {
-			case res := <-nativeCh:
-				loginReq = res.loginReq
-				if res.err == nil && res.ok && res.post != nil && len(res.post.Items) > 0 {
-					if env := p.buildNativeEnvelope(ctx, res.post, shortcode, source, now); unified.Str(env["code"]) == "OK" {
-						nativeEnv = env
-						nativeOK = true
+		if !needVideo {
+			// /p/ already ran embed above; if it succeeded with contextJSON (e.g., mixed
+			// carousel where yt-dlp returned CONTENT_UNAVAILABLE), use it without GraphQL.
+			if embedErr == nil && embedPost != nil && len(embedPost.Items) > 0 && embedPost.FromContextJSON {
+				if env := p.buildNativeEnvelope(ctx, embedPost, shortcode, source, now); unified.Str(env["code"]) == "OK" {
+					return env, nil
+				}
+			}
+			// If the bounded 3s pre-yt-dlp embed probe timed out and yt-dlp did not yield
+			// a video, retry embed once with the full request timeout before giving up.
+			if embedTimedOut && !embedPanicked && !embedCoolActive && ctx.Err() == nil {
+				embedPost, embedErr = p.safeFetchEmbedCaptioned(ctx, shortcode)
+				if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(ctxErr, context.Canceled) {
+					return nil, ctxErr
+				}
+				var rlErr *instagramRateLimitedError
+				if errors.As(embedErr, &rlErr) {
+					waitSec := p.cooldown.tripEmbed(p.nowTime(), rlErr.retryAfter)
+					return rateLimitedEnvelope(waitSec), nil
+				}
+				if errors.Is(embedErr, errInstagramLoginRequired) {
+					nativeLoginRequired = true
+				}
+				if errors.Is(embedErr, errNativeFetchPanicked) {
+					embedPanicked = true
+				}
+				if embedErr == nil && embedPost != nil && len(embedPost.Items) > 0 && embedPost.FromContextJSON {
+					if env := p.buildNativeEnvelope(ctx, embedPost, shortcode, source, now); unified.Str(env["code"]) == "OK" {
+						return env, nil
 					}
 				}
-			case <-ctx.Done():
-				cancelNative()
 			}
-		} else {
-			nativeEnv, loginReq, nativeOK = p.extractNativeWithStatus(ctx, shortcode, canonicalURL, source, now)
+		} else if canRunEmbed {
+			// Path B (/reel/ & /tv/): run Captioned Embed after yt-dlp failed or while
+			// API cooldown is active. Embed uses a separate Instagram rate-limit bucket
+			// and can still recover playable MP4s when yt-dlp/GraphQL are 429-throttled.
+			embedPost, embedErr = p.safeFetchEmbedCaptioned(ctx, shortcode)
+			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(ctxErr, context.Canceled) {
+				return nil, ctxErr
+			}
+			var rlErr *instagramRateLimitedError
+			if errors.As(embedErr, &rlErr) {
+				waitSec := p.cooldown.tripEmbed(p.nowTime(), rlErr.retryAfter)
+				return rateLimitedEnvelope(waitSec), nil
+			}
+			if errors.Is(embedErr, errInstagramLoginRequired) {
+				nativeLoginRequired = true
+			}
+			if errors.Is(embedErr, errNativeFetchPanicked) {
+				embedPanicked = true
+			}
+			if embedErr == nil && embedPost != nil && len(embedPost.Items) > 0 && embedPost.FromContextJSON && embedPost.hasVideo() {
+				if env := p.buildNativeEnvelope(ctx, embedPost, shortcode, source, now); unified.Str(env["code"]) == "OK" {
+					return env, nil
+				}
+			}
 		}
-		if nativeOK {
-			return nativeEnv, nil
+
+		// Tier 2: Anonymous GraphQL — ONLY invoked when neither API nor Embed hit 429
+		// or is cooling down, preventing upstream rate-limit amplification.
+		if !embedPanicked && !apiCoolActive && !embedCoolActive && !ytRateLimited && ctx.Err() == nil {
+			gqlPost, gqlErr := p.safeFetchAnonymousGraphQL(ctx, shortcode)
+			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(ctxErr, context.Canceled) {
+				return nil, ctxErr
+			}
+			var rlErr *instagramRateLimitedError
+			if errors.As(gqlErr, &rlErr) {
+				waitSec := p.cooldown.tripAPI(p.nowTime(), rlErr.retryAfter)
+				if embedErr == nil && embedPost != nil && len(embedPost.Items) > 0 && (!needVideo || embedPost.hasVideo()) {
+					if env := p.buildNativeEnvelope(ctx, embedPost, shortcode, source, now); unified.Str(env["code"]) == "OK" {
+						return env, nil
+					}
+				}
+				return rateLimitedEnvelope(waitSec), nil
+			}
+			if errors.Is(gqlErr, errInstagramLoginRequired) {
+				nativeLoginRequired = true
+			}
+			if gqlErr == nil && gqlPost != nil && len(gqlPost.Items) > 0 && (!needVideo || gqlPost.hasVideo() || embedPost == nil) {
+				if env := p.buildNativeEnvelope(ctx, gqlPost, shortcode, source, now); unified.Str(env["code"]) == "OK" {
+					return env, nil
+				}
+			}
 		}
-		nativeLoginRequired = loginReq
+
+		// Non-contextJSON embed fallback (e.g., direct EmbeddedMediaImage or regex video_url).
+		if embedErr == nil && embedPost != nil && len(embedPost.Items) > 0 && (!needVideo || embedPost.hasVideo()) {
+			if env := p.buildNativeEnvelope(ctx, embedPost, shortcode, source, now); unified.Str(env["code"]) == "OK" {
+				return env, nil
+			}
+		}
 		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(ctxErr, context.Canceled) {
 			return nil, ctxErr
 		}
 	}
 
-	var busyEngineErr *ytengine.Error
-	isLocalBusy := errors.As(ytErr, &busyEngineErr) && busyEngineErr.LocalBusy
-	if !isLocalBusy && (nativeLoginRequired || isInstagramLoginRequiredError(ytErr)) {
+	if ytRateLimited {
+		return rateLimitedEnvelope(ytRetryAfter), nil
+	}
+	if apiCoolActive && ytErr == nil && ytAdapted == nil && !nativeLoginRequired {
+		return rateLimitedEnvelope(apiCoolRem), nil
+	}
+
+	if nativeLoginRequired || isInstagramLoginRequiredError(ytErr) {
 		unified.MarkContentBoundaryFailure(ctx)
 		return unified.ContractError("UPSTREAM_BLOCKED", instagramLoginBlockedMessage, false), nil
 	}

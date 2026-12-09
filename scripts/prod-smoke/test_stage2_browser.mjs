@@ -29,6 +29,7 @@ import {
   Stage2Error,
   assertPathNotGitTracked,
   discoverChromeBinary,
+  isYoutubeLocalEgressVerificationAlert,
   parseCliArgs,
   parseZipBuffer,
   renderJsonReport,
@@ -43,6 +44,7 @@ import {
   validateExtensionArchive,
   validateProxyUrl,
   verifyRedactedOutput,
+  verifyYoutubeServerContext,
 } from "./stage2_browser.mjs";
 
 const TEST_MANIFEST_PUBLIC_KEY =
@@ -202,11 +204,13 @@ describe("CLI parsing and URL/proxy security boundaries", () => {
     assert.equal(def.profile, "lite");
     assert.equal(def.skipHttpChecks, false);
     assert.equal(def.withMuxSave, false);
+    assert.equal(def.strictYoutubeEgress, false);
     assert.equal(def.format, "both");
 
     const full = parseCliArgs([
       "--profile=full",
       "--with-mux-save",
+      "--strict-youtube-egress",
       "--skip-http-checks",
       "--timeout",
       "45",
@@ -215,6 +219,7 @@ describe("CLI parsing and URL/proxy security boundaries", () => {
     ]);
     assert.equal(full.profile, "full");
     assert.equal(full.withMuxSave, true);
+    assert.equal(full.strictYoutubeEgress, true);
     assert.equal(full.skipHttpChecks, true);
     assert.equal(full.timeoutSeconds, 45);
     assert.equal(full.expectedExtFiles, 13);
@@ -222,6 +227,7 @@ describe("CLI parsing and URL/proxy security boundaries", () => {
 
     assert.throws(() => parseCliArgs(["--profile", "turbo"]), Stage2Error);
     assert.throws(() => parseCliArgs(["--with-mux-save"]), /requires --profile full/);
+    assert.throws(() => parseCliArgs(["--strict-youtube-egress"]), /requires --profile full/);
     assert.throws(() => parseCliArgs(["--unknown-flag"]), Stage2Error);
     assert.throws(() => parseCliArgs(["--timeout", "0"]), Stage2Error);
     assert.throws(() => parseCliArgs(["--expected-ext-files", "0"]), Stage2Error);
@@ -443,6 +449,138 @@ describe("Fail-closed redaction scanner & receipt rendering", () => {
       () => renderMarkdownReport(tainted, { homeDir: "/Users/fakeuser" }),
       RedactionViolationError,
     );
+
+    const warnReport = structuredClone(baseReport);
+    warnReport.profile = "full";
+    warnReport.summary = { total: 3, pass: 2, warn: 1, fail: 0, skip: 0 };
+    warnReport.checks.push({
+      id: "full_parse_youtube",
+      group: "full_live_parse",
+      status: "WARN",
+      elapsed_ms: 4200,
+      media_hostnames: [],
+      note: "local egress LOGIN_REQUIRED (server /api/youtube/context ok: playerId=2a1b3c4d, sts=20793, client=TVHTML5; extBadge=true, biliLiveParse=PASS, csp=0; re-run on clean node or --strict-youtube-egress to assert YouTube live media)",
+    });
+    const warnJson = renderJsonReport(warnReport, { homeDir: "/Users/fakeuser" });
+    const warnMd = renderMarkdownReport(warnReport, { homeDir: "/Users/fakeuser" });
+    assert.ok(warnMd.includes("PASS=2, WARN=1, FAIL=0, SKIP=0"));
+    assert.ok(warnMd.includes("| `full_parse_youtube` | `full_live_parse` | **WARN** |"));
+    assert.equal(JSON.parse(warnJson).passed, true);
+  });
+
+  test("classifies YouTube egress verification alerts fail-closed and verifies /api/youtube/context", async () => {
+    assert.equal(
+      isYoutubeLocalEgressVerificationAlert({
+        hasYtAlert: true,
+        ytAlertKind: "egress_verification",
+        ytAlertText: "",
+      }),
+      true,
+    );
+    assert.equal(
+      isYoutubeLocalEgressVerificationAlert({
+        hasYtAlert: true,
+        ytAlertKind: "restricted_content",
+        ytAlertText: "当前网络出口被 YouTube 要求验证，请更换节点后重试",
+      }),
+      false,
+    );
+    assert.equal(
+      isYoutubeLocalEgressVerificationAlert({
+        hasYtAlert: true,
+        ytAlertKind: "",
+        ytAlertText: "当前网络出口被 YouTube 要求验证，请更换节点后重试",
+      }),
+      true,
+    );
+    assert.equal(
+      isYoutubeLocalEgressVerificationAlert({
+        hasYtAlert: true,
+        ytAlertKind: "",
+        ytAlertText: "YouTube requested verification for your current network exit. Switch nodes and retry.",
+      }),
+      true,
+    );
+    assert.equal(
+      isYoutubeLocalEgressVerificationAlert({
+        hasYtAlert: true,
+        ytAlertKind: "",
+        ytAlertText: "该 YouTube 视频受账号或权限限制，零 Cookie 模式暂不支持解析",
+      }),
+      false,
+    );
+    assert.equal(
+      isYoutubeLocalEgressVerificationAlert({
+        hasYtAlert: false,
+        ytAlertKind: "egress_verification",
+        ytAlertText: "",
+      }),
+      false,
+    );
+
+    const makeMockClient = (status, bodyObj) => ({
+      async get(urlPath) {
+        assert.equal(urlPath, "/api/youtube/context?schema_version=1.0");
+        return {
+          status,
+          body: Buffer.from(
+            typeof bodyObj === "string" ? bodyObj : JSON.stringify(bodyObj),
+            "utf8",
+          ),
+        };
+      },
+    });
+
+    const okRes = await verifyYoutubeServerContext(
+      makeMockClient(200, {
+        schema_version: "1.0",
+        code: "OK",
+        data: {
+          player_id: "2a1b3c4d",
+          signature_timestamp: 20793,
+          client: { name: "TVHTML5", version: "5.20260707" },
+        },
+      }),
+    );
+    assert.deepEqual(okRes, {
+      ok: true,
+      playerId: "2a1b3c4d",
+      sts: 20793,
+      clientName: "TVHTML5",
+    });
+
+    for (const [label, client] of [
+      ["http-502", makeMockClient(502, { schema_version: "1.0", code: "UPSTREAM_UNAVAILABLE" })],
+      ["bad-json", makeMockClient(200, "{not-json")],
+      ["bad-code", makeMockClient(200, { schema_version: "1.0", code: "SERVICE_NOT_CONFIGURED" })],
+      [
+        "bad-player-id",
+        makeMockClient(200, {
+          schema_version: "1.0",
+          code: "OK",
+          data: { player_id: "nothex!", signature_timestamp: 20793, client: { name: "TVHTML5" } },
+        }),
+      ],
+      [
+        "bad-sts",
+        makeMockClient(200, {
+          schema_version: "1.0",
+          code: "OK",
+          data: { player_id: "2a1b3c4d", signature_timestamp: 0, client: { name: "TVHTML5" } },
+        }),
+      ],
+      [
+        "bad-client",
+        makeMockClient(200, {
+          schema_version: "1.0",
+          code: "OK",
+          data: { player_id: "2a1b3c4d", signature_timestamp: 20793, client: { name: "WEB" } },
+        }),
+      ],
+    ]) {
+      const bad = await verifyYoutubeServerContext(client);
+      assert.equal(bad.ok, false, `expected ${label} to fail context verification`);
+    }
   });
 });
 
@@ -931,7 +1069,11 @@ describe("Chrome auto-discovery, ZIP validation, and --sync-local-extension safe
 // 2. Local Loopback Mock End-to-End Headless Chrome Tests
 // ============================================================================
 
-async function startMockSiteServer({ injectHomeCspViolation = false } = {}) {
+async function startMockSiteServer({
+  injectHomeCspViolation = false,
+  youtubeMode = "ok",
+  youtubeContextStatus = 200,
+} = {}) {
   const themeBootstrapCode =
     "(()=>{document.documentElement.style.colorScheme='light'})()";
   const themeHash = crypto
@@ -949,11 +1091,70 @@ input.setAttribute('data-initial-url', '');
 const btn = document.createElement('button');
 btn.className = 'parse-state-btn';
 btn.textContent = '开始解析';
+const resultHost = document.createElement('div');
+resultHost.id = 'mock-result-host';
+btn.addEventListener('click', () => {
+  const raw = (input.value || '').trim();
+  resultHost.innerHTML = '';
+  const sec = document.createElement('section');
+  sec.className = 'rs';
+  const extBadge = document.createElement('span');
+  extBadge.setAttribute('data-testid', 'extension-connected-badge');
+  extBadge.textContent = '扩展已连接';
+  sec.appendChild(extBadge);
+  if (/bilibili\\.com/i.test(raw)) {
+    const badge = document.createElement('span');
+    badge.setAttribute('data-testid', 'result-platform-badge');
+    badge.setAttribute('data-platform', 'bilibili');
+    badge.textContent = 'Bilibili';
+    const dl = document.createElement('button');
+    dl.className = 'rs-btn--primary';
+    dl.setAttribute('data-extension-dash-mux-save', 'true');
+    dl.textContent = '合成并下载 1080P';
+    dl.addEventListener('click', () => {
+      const a = document.createElement('a');
+      a.href = '/mock-media/bili-mux.mp4';
+      a.download = 'mock-bilibili-1080p.mp4';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    });
+    sec.append(badge, dl);
+  } else if (/youtube\\.com|youtu\\.be/i.test(raw)) {
+    const badge = document.createElement('span');
+    badge.setAttribute('data-testid', 'result-platform-badge');
+    badge.setAttribute('data-platform', 'youtube');
+    badge.textContent = 'YouTube';
+    sec.appendChild(badge);
+    const ytMode = ${JSON.stringify(youtubeMode)};
+    if (ytMode === 'egress_verification' || ytMode === 'restricted_content') {
+      const alertEl = document.createElement('div');
+      alertEl.className = 'rs-yt-helper-alert';
+      alertEl.setAttribute('data-yt-alert-kind', ytMode);
+      alertEl.textContent =
+        ytMode === 'restricted_content'
+          ? '该 YouTube 视频受账号或权限限制，零 Cookie 模式暂不支持解析'
+          : '当前网络出口被 YouTube 要求验证，请更换节点后重试';
+      sec.appendChild(alertEl);
+    } else {
+      const dl = document.createElement('button');
+      dl.className = 'rs-btn--primary';
+      dl.setAttribute('data-youtube-mux-save', 'true');
+      dl.textContent = '下载 1080P';
+      sec.appendChild(dl);
+    }
+  }
+  resultHost.appendChild(sec);
+});
 box.append(input, btn);
-app.append(header, box);
+app.append(header, box, resultHost);
 `,
     "utf8",
   );
+  const mockMp4Bytes = Buffer.concat([
+    Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x02, 0x00]),
+    Buffer.alloc(2048, 0x00),
+  ]);
   const mainJsBr = zlib.brotliCompressSync(mainJsRaw);
 
   const monitorJsRaw = Buffer.from(
@@ -1214,6 +1415,61 @@ self.addEventListener("message", (event) => {
       return;
     }
 
+    if (pathname === "/api/youtube/context") {
+      if (youtubeContextStatus === 200) {
+        res.writeHead(200, {
+          ...baseHeaders,
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Frame-Options": "DENY",
+        });
+        res.end(
+          JSON.stringify({
+            schema_version: "1.0",
+            code: "OK",
+            data: {
+              player_id: "2a1b3c4d",
+              signature_timestamp: 20793,
+              client: { name: "TVHTML5", version: "5.20260707" },
+              expires_at: "2026-12-09T00:00:00Z",
+              supports_captions: true,
+            },
+          }),
+        );
+      } else {
+        res.writeHead(youtubeContextStatus, {
+          ...baseHeaders,
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Frame-Options": "DENY",
+        });
+        res.end(
+          JSON.stringify({
+            schema_version: "1.0",
+            code: "UPSTREAM_UNAVAILABLE",
+            error: {
+              code: "UPSTREAM_UNAVAILABLE",
+              message: "无法获取 YouTube 播放器上下文",
+              retryable: true,
+            },
+          }),
+        );
+      }
+      return;
+    }
+
+    if (pathname === "/mock-media/bili-mux.mp4") {
+      res.writeHead(200, {
+        ...baseHeaders,
+        "Content-Type": "video/mp4",
+        "Content-Disposition": 'attachment; filename="mock-bilibili-1080p.mp4"',
+        "Cache-Control": "no-store",
+        "X-Frame-Options": "DENY",
+      });
+      res.end(mockMp4Bytes);
+      return;
+    }
+
     if (pathname === "/api/stats") {
       res.writeHead(401, {
         ...baseHeaders,
@@ -1459,6 +1715,137 @@ describe("Loopback mock end-to-end headless Chrome verification", () => {
     } finally {
       await mock.close();
       await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("degrades YouTube local egress LOGIN_REQUIRED to WARN with healthy /api/youtube/context and falls back --with-mux-save to Bilibili DASH", async (t) => {
+    if (skipBrowser) {
+      t.skip("browser tests disabled via DOKITOOL_STAGE2_SKIP_BROWSER=1");
+      return;
+    }
+    if (!discoveredChrome) {
+      if (requireBrowser) {
+        assert.fail("Chrome binary required (DOKITOOL_STAGE2_REQUIRE_BROWSER=1) but not found");
+      }
+      t.skip("Chrome binary not available in local environment");
+      return;
+    }
+
+    const mock = await startMockSiteServer({
+      youtubeMode: "egress_verification",
+      youtubeContextStatus: 200,
+    });
+    try {
+      // 1. Default full profile + --with-mux-save: YouTube -> WARN, Bilibili -> PASS, mux save falls back to Bilibili -> PASS!
+      const report = await runStage2({
+        baseUrl: mock.baseUrl,
+        profile: "full",
+        skipHttpChecks: true,
+        withMuxSave: true,
+        parsePacingMs: 50,
+        timeoutSeconds: 20,
+      });
+
+      assert.equal(
+        report.passed,
+        true,
+        `expected WARN report to pass: ${JSON.stringify(report.checks, null, 2)}`,
+      );
+      assert.equal(report.summary.fail, 0);
+      assert.equal(report.summary.warn, 1);
+      assert.equal(report.environment.residual_chrome, 0);
+      const byId = new Map(report.checks.map((c) => [c.id, c]));
+      assert.equal(byId.get("full_parse_bilibili")?.status, "PASS");
+      assert.equal(byId.get("full_parse_youtube")?.status, "WARN");
+      assert.match(byId.get("full_parse_youtube")?.note || "", /local egress LOGIN_REQUIRED/);
+      assert.match(byId.get("full_parse_youtube")?.note || "", /playerId=2a1b3c4d/);
+      assert.match(byId.get("full_parse_youtube")?.note || "", /sts=20793/);
+      assert.equal(byId.get("full_mux_save")?.status, "PASS");
+      assert.match(byId.get("full_mux_save")?.note || "", /fallbackSource=bilibili_dash_mux/);
+
+      const jsonText = renderJsonReport(report);
+      const mdText = renderMarkdownReport(report);
+      assert.doesNotThrow(() => verifyRedactedOutput(jsonText));
+      assert.doesNotThrow(() => verifyRedactedOutput(mdText));
+      assert.ok(mdText.includes("WARN=1, FAIL=0"));
+
+      // 2. --strict-youtube-egress forces FAIL on the exact same mock!
+      const strictReport = await runStage2({
+        baseUrl: mock.baseUrl,
+        profile: "full",
+        skipHttpChecks: true,
+        strictYoutubeEgress: true,
+        parsePacingMs: 50,
+        timeoutSeconds: 20,
+      });
+      assert.equal(strictReport.passed, false);
+      assert.equal(strictReport.summary.warn, 0);
+      assert.equal(strictReport.environment.residual_chrome, 0);
+      const strictYt = strictReport.checks.find((c) => c.id === "full_parse_youtube");
+      assert.equal(strictYt?.status, "FAIL");
+      assert.match(strictYt?.note || "", /--strict-youtube-egress/);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  test("fails closed on YouTube WARN when /api/youtube/context is broken or alert is restricted_content", async (t) => {
+    if (skipBrowser) {
+      t.skip("browser tests disabled via DOKITOOL_STAGE2_SKIP_BROWSER=1");
+      return;
+    }
+    if (!discoveredChrome) {
+      if (requireBrowser) {
+        assert.fail("Chrome binary required (DOKITOOL_STAGE2_REQUIRE_BROWSER=1) but not found");
+      }
+      t.skip("Chrome binary not available in local environment");
+      return;
+    }
+
+    // 1. Broken /api/youtube/context (HTTP 502) must remain HARD FAIL
+    const brokenCtxMock = await startMockSiteServer({
+      youtubeMode: "egress_verification",
+      youtubeContextStatus: 502,
+    });
+    try {
+      const report = await runStage2({
+        baseUrl: brokenCtxMock.baseUrl,
+        profile: "full",
+        skipHttpChecks: true,
+        parsePacingMs: 50,
+        timeoutSeconds: 20,
+      });
+      assert.equal(report.passed, false);
+      assert.equal(report.summary.warn, 0);
+      assert.equal(report.environment.residual_chrome, 0);
+      const ytCheck = report.checks.find((c) => c.id === "full_parse_youtube");
+      assert.equal(ytCheck?.status, "FAIL");
+      assert.match(ytCheck?.note || "", /context verification failed/);
+    } finally {
+      await brokenCtxMock.close();
+    }
+
+    // 2. restricted_content (age/members/private) must remain HARD FAIL even with healthy context
+    const restrictedMock = await startMockSiteServer({
+      youtubeMode: "restricted_content",
+      youtubeContextStatus: 200,
+    });
+    try {
+      const report = await runStage2({
+        baseUrl: restrictedMock.baseUrl,
+        profile: "full",
+        skipHttpChecks: true,
+        parsePacingMs: 50,
+        timeoutSeconds: 20,
+      });
+      assert.equal(report.passed, false);
+      assert.equal(report.summary.warn, 0);
+      assert.equal(report.environment.residual_chrome, 0);
+      const ytCheck = report.checks.find((c) => c.id === "full_parse_youtube");
+      assert.equal(ytCheck?.status, "FAIL");
+      assert.match(ytCheck?.note || "", /restricted_content/);
+    } finally {
+      await restrictedMock.close();
     }
   });
 });

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"log"
 	"math"
 	"net/http"
 	"net/url"
@@ -28,13 +29,83 @@ var (
 	embedWidthAttrPattern     = regexp.MustCompile(`(?is)(?:^|[\s/])width\s*=\s*(?:"([0-9]+)"|'([0-9]+)'|([0-9]+)(?:[\s/>]|$))`)
 	embedHeightAttrPattern    = regexp.MustCompile(`(?is)(?:^|[\s/])height\s*=\s*(?:"([0-9]+)"|'([0-9]+)'|([0-9]+)(?:[\s/>]|$))`)
 	errInstagramLoginRequired = errors.New("instagram login required")
+	errInstagramRateLimited   = errors.New("instagram upstream rate limited")
+	errNativeFetchPanicked    = errors.New("instagram native fetch internal panic")
 )
+
+type instagramRateLimitedError struct {
+	retryAfter int
+}
+
+func (e *instagramRateLimitedError) Error() string {
+	return errInstagramRateLimited.Error()
+}
+
+func (e *instagramRateLimitedError) Unwrap() error {
+	return errInstagramRateLimited
+}
+
+func parseRetryAfterSeconds(raw string, now time.Time) int {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(trimmed); err == nil {
+		if secs > 0 {
+			return secs
+		}
+		return 0
+	}
+	if t, err := http.ParseTime(trimmed); err == nil {
+		delta := int(math.Ceil(t.Sub(now).Seconds()))
+		if delta > 0 {
+			return delta
+		}
+	}
+	return 0
+}
+
+func isInstagramRateLimitPhrase(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "rate limit") ||
+		strings.Contains(lower, "too many requests") ||
+		strings.Contains(lower, "please wait a few minutes")
+}
+
+func isInstagramGraphQLRateLimit(root map[string]any) bool {
+	if root == nil {
+		return false
+	}
+	if isInstagramRateLimitPhrase(strField(root, "message")) {
+		return true
+	}
+	errs, ok := root["errors"].([]any)
+	if !ok {
+		return false
+	}
+	for _, entry := range errs {
+		em, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, key := range []string{"message", "summary", "description"} {
+			if isInstagramRateLimitPhrase(strField(em, key)) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 const (
 	instagramAppID      = "936619743392459"
 	instagramASBDID     = "129477"
 	instagramDefaultLSD = "AVqbxe3J_YA"
 	instagramGraphDocID = "8845758582119845"
+	instagramEmbedUA    = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	nativeFetchTimeout  = 10 * time.Second
 	nativeMaxBodyBytes  = 2 << 20 // 2 MiB
 )
@@ -90,61 +161,37 @@ func (np *nativePost) hasImage() bool {
 	return false
 }
 
-func (p *Parser) extractNativeWithStatus(ctx context.Context, shortcode, canonicalURL, sourceURL string, now int64) (unified.Object, bool, bool) {
-	needVideo := isReelOrTVCanonical(canonicalURL)
-	post, loginReq, ok := p.fetchNativePost(ctx, shortcode, needVideo)
-	if !ok || post == nil || len(post.Items) == 0 {
-		return nil, loginReq, false
-	}
-	if env := p.buildNativeEnvelope(ctx, post, shortcode, sourceURL, now); unified.Str(env["code"]) == "OK" {
-		return env, false, true
-	}
-	return nil, loginReq, false
+func (p *Parser) safeFetchEmbedCaptioned(ctx context.Context, shortcode string) (post *nativePost, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			log.Printf("instagram: native fetch panic recovered: panic_type=%T", recovered)
+			post = nil
+			err = errNativeFetchPanicked
+		}
+	}()
+	return p.fetchEmbedCaptioned(ctx, shortcode)
 }
 
-func (p *Parser) fetchNativePost(ctx context.Context, shortcode string, needVideo bool) (*nativePost, bool, bool) {
-	var loginReq bool
-
-	// Tier 1: Captioned Embed endpoint (GET /p/{shortcode}/embed/captioned/)
-	embedPost, embedErr := p.fetchEmbedCaptioned(ctx, shortcode)
-	if errors.Is(embedErr, errInstagramLoginRequired) {
-		loginReq = true
-	}
-	if embedErr == nil && embedPost != nil && len(embedPost.Items) > 0 {
-		if embedPost.FromContextJSON && (!needVideo || embedPost.hasVideo()) {
-			return embedPost, false, true
+func (p *Parser) safeFetchAnonymousGraphQL(ctx context.Context, shortcode string) (post *nativePost, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			log.Printf("instagram: native fetch panic recovered: panic_type=%T", recovered)
+			post = nil
+			err = errNativeFetchPanicked
 		}
-	}
-
-	if ctx.Err() != nil {
-		return nil, loginReq, false
-	}
-
-	// Tier 2: Anonymous GraphQL endpoint (POST /api/graphql PolarisPostActionLoadPostQueryQuery)
-	// Invoked when Embed lacked contextJSON (e.g., single-image post missing width/height/caption
-	// or Reel poster-only fallback) or failed altogether.
-	gqlPost, gqlErr := p.fetchAnonymousGraphQL(ctx, shortcode)
-	if gqlErr == nil && gqlPost != nil && len(gqlPost.Items) > 0 {
-		if !needVideo || gqlPost.hasVideo() || embedPost == nil {
-			return gqlPost, false, true
-		}
-	}
-	if errors.Is(gqlErr, errInstagramLoginRequired) {
-		loginReq = true
-	}
-
-	if embedErr == nil && embedPost != nil && len(embedPost.Items) > 0 && (!needVideo || embedPost.hasVideo()) {
-		return embedPost, false, true
-	}
-	return nil, loginReq, false
+	}()
+	return p.fetchAnonymousGraphQL(ctx, shortcode)
 }
 
 func (p *Parser) fetchEmbedCaptioned(ctx context.Context, shortcode string) (*nativePost, error) {
 	embedURL := "https://www.instagram.com/p/" + shortcode + "/embed/captioned/"
 	hdr := make(http.Header)
-	hdr.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	hdr.Set("User-Agent", instagramEmbedUA)
+	hdr.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
 	hdr.Set("Accept-Language", "en-US,en;q=0.9")
-	hdr.Set("Referer", "https://www.instagram.com/")
+	hdr.Set("Sec-Fetch-Dest", "iframe")
+	hdr.Set("Sec-Fetch-Mode", "navigate")
+	hdr.Set("Sec-Fetch-Site", "cross-site")
 	resp, err := p.fetcher.Do(ctx, fetch.Request{
 		Method: http.MethodGet,
 		URL:    embedURL,
@@ -158,8 +205,16 @@ func (p *Parser) fetchEmbedCaptioned(ctx context.Context, shortcode string) (*na
 			MaxRedirects:    3,
 		},
 	})
-	if err != nil || resp.StatusCode != http.StatusOK || len(resp.Body) == 0 {
-		return nil, fmt.Errorf("embed request failed")
+	if err != nil {
+		return nil, fmt.Errorf("embed request failed: %w", err)
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil, &instagramRateLimitedError{
+			retryAfter: parseRetryAfterSeconds(resp.Header.Get("Retry-After"), p.nowTime()),
+		}
+	}
+	if resp.StatusCode != http.StatusOK || len(resp.Body) == 0 {
+		return nil, fmt.Errorf("embed request failed: status=%d", resp.StatusCode)
 	}
 	return parseInstagramEmbedHTML(string(resp.Body), shortcode)
 }
@@ -204,8 +259,16 @@ func (p *Parser) fetchAnonymousGraphQL(ctx context.Context, shortcode string) (*
 			FollowRedirects: false,
 		},
 	})
-	if err != nil || resp.StatusCode != http.StatusOK || len(resp.Body) == 0 {
-		return nil, fmt.Errorf("graphql request failed")
+	if err != nil {
+		return nil, fmt.Errorf("graphql request failed: %w", err)
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil, &instagramRateLimitedError{
+			retryAfter: parseRetryAfterSeconds(resp.Header.Get("Retry-After"), p.nowTime()),
+		}
+	}
+	if resp.StatusCode != http.StatusOK || len(resp.Body) == 0 {
+		return nil, fmt.Errorf("graphql request failed: status=%d", resp.StatusCode)
 	}
 	return parseInstagramGraphQLJSON(resp.Body, shortcode)
 }
@@ -372,13 +435,18 @@ func parseInstagramGraphQLJSON(body []byte, shortcode string) (*nativePost, erro
 		return nil, err
 	}
 	data, _ := root["data"].(map[string]any)
+	if data != nil {
+		for _, key := range []string{"xdt_shortcode_media", "shortcode_media"} {
+			if node, ok := data[key].(map[string]any); ok && node != nil {
+				return parseGraphMediaNode(node, shortcode)
+			}
+		}
+	}
+	if isInstagramGraphQLRateLimit(root) {
+		return nil, &instagramRateLimitedError{}
+	}
 	if data == nil {
 		return nil, errors.New("missing graphql data")
-	}
-	for _, key := range []string{"xdt_shortcode_media", "shortcode_media"} {
-		if node, ok := data[key].(map[string]any); ok && node != nil {
-			return parseGraphMediaNode(node, shortcode)
-		}
 	}
 	if _, hasErrors := root["errors"]; !hasErrors {
 		for _, key := range []string{"xdt_shortcode_media", "shortcode_media"} {
