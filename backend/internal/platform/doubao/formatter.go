@@ -5,10 +5,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/netip"
 	"net/url"
-	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -21,8 +21,8 @@ import (
 const (
 	maxDoubaoItems   = 30
 	maxSafeJSInt     = int64(9007199254740991)
-	minValidUnixTime = int64(1000000000)
-	maxValidUnixTime = int64(9999999999)
+	minValidUnixTime = int64(1700000000)
+	maxValidUnixTime = int64(2500000000)
 	maxExpandDepth   = 18
 )
 
@@ -34,7 +34,8 @@ var (
 		".douyin.com",
 		".snssdk.com",
 	}
-	hex8PathSegmentRE = regexp.MustCompile(`^[0-9a-fA-F]{8}$`)
+	hex32PathSegmentRE = regexp.MustCompile(`^[0-9a-fA-F]{32}$`)
+	hex8PathSegmentRE  = regexp.MustCompile(`^[0-9a-fA-F]{8}$`)
 )
 
 // flexInt64 accepts JSON integers, floats, or numeric strings.
@@ -158,9 +159,10 @@ type extractedVideo struct {
 }
 
 type extractedMedia struct {
-	images    []extractedImage
-	videos    []extractedVideo
-	truncated bool
+	images     []extractedImage
+	videos     []extractedVideo
+	totalCount int
+	truncated  bool
 }
 
 func extractCreationsFromSnapshot(snap map[string]any, now int64) extractedMedia {
@@ -230,11 +232,12 @@ func extractCreationsFromSnapshot(snap map[string]any, now int64) extractedMedia
 					if seenImages[key] {
 						continue
 					}
+					seenImages[key] = true
+					result.totalCount++
 					if totalCollected >= maxDoubaoItems {
 						result.truncated = true
 						continue
 					}
-					seenImages[key] = true
 					totalCollected++
 					result.images = append(result.images, extractedImage{
 						key:        key,
@@ -252,11 +255,12 @@ func extractCreationsFromSnapshot(snap map[string]any, now int64) extractedMedia
 					if vidID == "" || seenVideos[vidID] {
 						continue
 					}
+					seenVideos[vidID] = true
+					result.totalCount++
 					if totalCollected >= maxDoubaoItems {
 						result.truncated = true
 						continue
 					}
-					seenVideos[vidID] = true
 					totalCollected++
 
 					vm := expandObjectField(vidMap["video_model"])
@@ -346,11 +350,13 @@ func collectCreationObjects(content map[string]any) []map[string]any {
 func formatDoubaoResult(media extractedMedia, info *doubaoShareInfo, shareID, canonicalURL string, now int64) unified.Object {
 	items := unified.Array{}
 	itemIdx := 0
+	builtVideos := 0
 
 	// Order videos before images so mixed threads default to video while exposing all images in the album group.
 	for _, v := range media.videos {
 		if item := buildDoubaoVideoItem(v, itemIdx+1, canonicalURL, now); item != nil {
 			itemIdx++
+			builtVideos++
 			items = append(items, item)
 		}
 	}
@@ -394,26 +400,32 @@ func formatDoubaoResult(media extractedMedia, info *doubaoShareInfo, shareID, ca
 		for _, it := range items {
 			itemIDs = append(itemIDs, unified.Str(unified.Map(it)["id"]))
 		}
+		droppedVideos := len(media.videos) - builtVideos
+		totalCount := media.totalCount - droppedVideos
+		if totalCount < len(items) {
+			totalCount = len(items)
+		}
 		data["groups"] = unified.Array{
 			unified.Object{
 				"id":          "album",
 				"kind":        "album",
 				"item_ids":    itemIDs,
-				"total_count": int64(len(items)),
+				"total_count": int64(totalCount),
 				"complete":    !media.truncated,
 			},
 		}
 	}
+
+	env := unified.FinalizeData(data, now)
 	if media.truncated {
-		data["warnings"] = unified.Array{
+		env["warnings"] = unified.Array{
 			unified.Object{
 				"code":    "ITEMS_TRUNCATED",
 				"message": "该豆包分享包含超过 30 个媒体项，已按顺序保留前 30 项",
 			},
 		}
 	}
-
-	return unified.FinalizeData(data, now)
+	return env
 }
 
 func buildDoubaoVideoItem(v extractedVideo, index int, sourceURL string, now int64) unified.Object {
@@ -526,28 +538,35 @@ func buildDoubaoVideoItem(v extractedVideo, index int, sourceURL string, now int
 	})
 
 	variants := make(unified.Array, 0, len(cands))
-	for _, c := range cands {
+	for candIdx, c := range cands {
 		meta := unified.Object{
 			"container": "mp4",
 			"extension": "mp4",
 			"mime_type": "video/mp4",
-			"has_audio": true,
-			"evidence":  "upstream",
 		}
+		hasTechnical := false
 		if c.width > 0 {
 			meta["width"] = c.width
+			hasTechnical = true
 		}
 		if c.height > 0 {
 			meta["height"] = c.height
+			hasTechnical = true
 		}
 		if c.durationMS > 0 {
 			meta["duration_ms"] = c.durationMS
+			hasTechnical = true
 		}
 		if c.fps > 0 && !math.IsNaN(c.fps) && !math.IsInf(c.fps, 0) {
 			meta["fps"] = c.fps
+			hasTechnical = true
 		}
 		if c.bitrateBPS > 0 {
 			meta["bitrate_bps"] = c.bitrateBPS
+			hasTechnical = true
+		}
+		if hasTechnical {
+			meta["evidence"] = "upstream"
 		}
 		sources := make(unified.Array, 0, len(c.urls))
 		for idx, rawU := range c.urls {
@@ -566,7 +585,10 @@ func buildDoubaoVideoItem(v extractedVideo, index int, sourceURL string, now int
 			sources = append(sources, src)
 		}
 		variants = append(variants, unified.Object{
-			"id":       "mp4-" + shortHash(c.urls[0]),
+			// Encode deterministic priority rank prefix so unified.FinalizeData's
+			// lexical same-resolution tie-breaker preserves H.264/priority ordering
+			// instead of falling back to SHA-256 hash lottery.
+			"id":       fmt.Sprintf("mp4-%02d-%s", candIdx+1, shortHash(c.urls[0])),
 			"label":    c.label,
 			"metadata": meta,
 			"delivery": unified.Object{
@@ -671,17 +693,21 @@ func buildDoubaoImageItem(img extractedImage, index int, sourceURL string, now i
 
 func sanitizeDoubaoMediaURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || len(trimmed) > 4096 || unified.MediaURL(trimmed) != trimmed {
+	if trimmed == "" || len(trimmed) > 4096 || strings.ContainsRune(trimmed, '\\') || unified.MediaURL(trimmed) != trimmed {
 		return ""
 	}
 	u, err := url.Parse(trimmed)
-	if err != nil || u.User != nil || u.Opaque != "" || strings.ToLower(u.Scheme) != "https" {
+	if err != nil || u.User != nil || u.Opaque != "" || strings.HasSuffix(u.Host, ":") || strings.ToLower(u.Scheme) != "https" {
 		return ""
 	}
 	if port := u.Port(); port != "" && port != "443" {
 		return ""
 	}
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	rawHost := strings.ToLower(u.Hostname())
+	if strings.HasSuffix(rawHost, "..") {
+		return ""
+	}
+	host := strings.TrimSuffix(rawHost, ".")
 	if host == "" || host == "localhost" || host == "doubao.com" || host == "www.doubao.com" {
 		return ""
 	}
@@ -751,7 +777,7 @@ func extractByteDanceExpiryUnix(rawURL string) int64 {
 		}
 	}
 	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
-	if len(segs) >= 2 && hex8PathSegmentRE.MatchString(segs[1]) {
+	if len(segs) >= 2 && hex32PathSegmentRE.MatchString(segs[0]) && hex8PathSegmentRE.MatchString(segs[1]) {
 		if ts, parseErr := strconv.ParseInt(segs[1], 16, 64); parseErr == nil && ts >= minValidUnixTime && ts <= maxValidUnixTime {
 			return ts
 		}
@@ -784,17 +810,14 @@ func inferDoubaoImageExtAndMime(rawURL string) (string, string) {
 		switch {
 		case strings.HasSuffix(lowerPath, ".png") || strings.Contains(lowerPath, ":png"):
 			return "png", "image/png"
-		case strings.HasSuffix(lowerPath, ".webp") || strings.Contains(lowerPath, ".webp"):
+		case strings.HasSuffix(lowerPath, ".jpg") || strings.HasSuffix(lowerPath, ".jpeg"):
+			return "jpg", "image/jpeg"
+		case strings.HasSuffix(lowerPath, ".webp"):
 			return "webp", "image/webp"
 		case strings.HasSuffix(lowerPath, ".gif"):
 			return "gif", "image/gif"
-		case strings.HasSuffix(lowerPath, ".jpg") || strings.HasSuffix(lowerPath, ".jpeg"):
-			// Doubao image_ori_raw paths end with .jpeg~tplv-a9rns2rl98-image_raw_b.png
-			ext := strings.TrimPrefix(strings.ToLower(path.Ext(lowerPath)), ".")
-			if ext == "png" {
-				return "png", "image/png"
-			}
-			return "jpg", "image/jpeg"
+		case strings.Contains(lowerPath, ".webp"):
+			return "webp", "image/webp"
 		}
 	}
 	return "png", "image/png"

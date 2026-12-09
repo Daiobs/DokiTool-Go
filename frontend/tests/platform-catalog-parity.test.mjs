@@ -15,6 +15,7 @@ import * as webPlatformDomains from "../src/utils/webPlatformDomains.ts";
 import { detectUrlPlatform, detectClientAssistedParseKind } from "../src/utils/parseHelpers.ts";
 import { extractShareUrl } from "../src/utils/urlExtractor.ts";
 import { extractBatchUrls } from "../src/core/batchUrlExtractor.ts";
+import { localizeApiErrorMessage } from "../src/utils/parseErrorI18n.ts";
 import { KNOWN_EXTENSION_CAPABILITIES } from "../src/core/capabilityHub.ts";
 import { WEB_BRIDGE_CAPABILITIES } from "../src/extension/protocol.ts";
 
@@ -420,6 +421,119 @@ test("jimeng/dreamina and doubao exact-host detection, share extraction, and bat
     batch.items.map((it) => it.platform),
     ["jimeng", "doubao"],
   );
+
+  // P2 #6: batchUrlExtractor Jimeng parity with backend urlpolicy/jimeng.go
+  const jimengQueryFallthrough = extractBatchUrls(
+    "https://jimeng.jianying.com/activities/reflux/mproject?id=notanid&work_id=7000000000000000005",
+  );
+  assert.equal(jimengQueryFallthrough.items.length, 1);
+  assert.deepEqual(jimengQueryFallthrough.items[0].warnings, []);
+
+  const jimengBadCases = extractBatchUrls([
+    "https://jimeng.jianying.com/s/TestCode001/extra",
+    "https://jimeng.jianying.com/random-page?id=7000000000000000006",
+    "https://jimeng.jianying.com/ai-tool/work-detail/0000700000000000000001",
+  ].join("\n"));
+  assert.equal(jimengBadCases.items.length, 3);
+  for (const item of jimengBadCases.items) {
+    assert.ok(
+      item.warnings.includes("likely_feed_or_profile"),
+      `expected likely_feed_or_profile warning for ${item.rawUrl}, got ${JSON.stringify(item.warnings)}`,
+    );
+  }
+});
+
+test("parseErrorI18n localizes all jimeng/dreamina/doubao backend errors in EN with zero CJK leakage and vite SSG dev route includes jimeng|doubao", async () => {
+  const cjkRe = /[\u3400-\u9fff]/;
+  const backendMessages = [
+    "请输入有效的即梦（Jimeng / Dreamina）作品链接或 /s/ 短链",
+    "即梦作品 ID 无效",
+    "即梦作品参数无效",
+    "该即梦作品未提供可下载的视频或图片",
+    "该即梦作品不存在或已下架",
+    "该即梦作品不存在、已删除或不可公开访问",
+    "该即梦作品为私密内容，无法公开解析",
+    "该即梦作品需要登录权限或受限访问",
+    "该即梦短链已失效或作品不存在",
+    "该即梦短链已失效或未指向公开作品",
+    "无法从即梦短链识别有效作品 ID，可能已失效",
+    "即梦短链解析超时，请稍后重试",
+    "即梦短链暂时无法解析，请稍后重试",
+    "即梦短链服务暂时不可用，请稍后重试",
+    "即梦短链返回异常状态，请稍后重试",
+    "即梦短链返回空响应（可能触发风控限制），请稍后重试",
+    "即梦短链跳转目标无效或缺失",
+    "即梦短链跳转目标异常",
+    "即梦短链跳转次数超过限制",
+    "即梦触发访问验证，请稍后重试",
+    "即梦请求过于频繁，请稍后重试",
+    "即梦暂时拒绝访问，请稍后重试",
+    "即梦上游请求超时，请稍后重试",
+    "即梦上游暂时不可用，请稍后重试",
+    "即梦上游服务暂时不可用，请稍后重试",
+    "即梦上游返回空响应（可能触发风控限制），请稍后重试",
+    "即梦作品元数据解析失败，请稍后重试",
+    "即梦社区作品元数据解析失败，请稍后重试",
+    "即梦业务接口返回异常格式，请稍后重试",
+    "即梦业务接口返回异常，请稍后重试",
+    "该 Dreamina 分享页未提供可下载媒体",
+    "该 Dreamina 作品未提供可用视频流",
+    "该 Dreamina 作品不存在或已下架",
+    "该 Dreamina 作品不存在或暂不支持此分享页形态",
+    "该 Dreamina 作品已失效或不可公开访问",
+    "Dreamina 请求过于频繁，请稍后重试",
+    "Dreamina 暂时拒绝访问，请稍后重试",
+    "Dreamina 上游请求超时，请稍后重试",
+    "Dreamina 上游暂时不可用，请稍后重试",
+    "Dreamina 上游服务暂时不可用，请稍后重试",
+    "Dreamina 上游返回空响应（可能触发风控限制），请稍后重试",
+    "Dreamina 分享页未包含有效作品数据",
+    "Dreamina 分享页数据解析失败",
+    "请输入有效的豆包（Doubao）公开分享链接（https://www.doubao.com/thread/...）",
+    "该豆包分享中未包含可下载的 AI 生成图片或视频",
+    "该豆包分享中的媒体地址已过期或暂不可用，请稍后重试",
+    "该豆包分享已失效",
+    "该豆包分享不存在或已失效",
+    "该豆包分享不存在、已失效或暂不支持公开解析",
+    "该豆包分享不存在、已撤回或暂不支持公开访问",
+    "该豆包分享不存在或未返回公开内容",
+    "该豆包分享未包含公开对话内容或类型暂不支持",
+    "该豆包分享当前不可公开访问或已失效",
+    "该豆包分享属于企业内部内容，无法公开解析",
+    "豆包请求过于频繁，请稍后重试",
+    "豆包暂时拒绝访问，请稍后重试",
+    "豆包上游访问受限，请稍后重试",
+    "豆包上游请求超时，请稍后重试",
+    "豆包上游暂时不可用，请稍后重试",
+    "豆包上游返回异常状态，请稍后重试",
+    "豆包分享数据解析失败，请稍后重试",
+    "豆包页面请求超时，请稍后重试",
+    "豆包页面暂时无法访问，请稍后重试",
+    "豆包页面返回异常，请稍后重试",
+    "豆包业务接口返回异常，请稍后重试",
+  ];
+  for (const msg of backendMessages) {
+    const en = localizeApiErrorMessage(msg, { locale: "en" });
+    assert.ok(en.length > 0 && !cjkRe.test(en), `CJK leaked in EN localization for ${msg}: got ${en}`);
+  }
+  assert.equal(
+    localizeApiErrorMessage("豆包请求过于频繁，请稍后重试", {
+      locale: "en",
+      code: "RATE_LIMITED",
+      status: 429,
+      retryAfterSeconds: 18,
+    }),
+    "Too many requests — please retry in 18s.",
+  );
+
+  // P2 #6: vite.config.js SSG_DEV_ROUTE_RE covers jimeng and doubao
+  const viteConfigSrc = await readFile(path.join(FRONTEND_ROOT, "vite.config.js"), "utf8");
+  const reMatch = viteConfigSrc.match(/const SSG_DEV_ROUTE_RE\s*=\s*(\/[^\n]+\/)/);
+  assert.ok(reMatch, "SSG_DEV_ROUTE_RE must exist in vite.config.js");
+  const devRe = new RegExp(reMatch[1].slice(1, -1));
+  for (const route of ["/jimeng/", "/en/jimeng/", "/doubao/", "/en/doubao/"]) {
+    assert.ok(devRe.test(route), `SSG_DEV_ROUTE_RE must match ${route}`);
+  }
 });
 
 test("extension capability SSOT constant is shared identically between capabilityHub and protocol", () => {

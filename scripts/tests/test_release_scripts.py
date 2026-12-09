@@ -14,6 +14,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -2030,6 +2031,168 @@ exec "{sb3["env"]["DOKITOOL_CURL_BIN"]}" "$@"
             )
             self.assertEqual(res_rb_ok.returncode, 0, msg=f"stdout:\n{res_rb_ok.stdout}\nstderr:\n{res_rb_ok.stderr}")
             self.assertEqual(fe_link.resolve(), old_fe.resolve())
+
+    def test_cross_catalog_18_to_16_rollback_and_threshold_boundary(self) -> None:
+        """P1-203-10: verify >13 yt-dlp threshold boundary and 18->16 cross-catalog rollback safety."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            pins_skipped_flag = tmp / "pins-skipped.flag"
+
+            def make_catalog_binary(sha: str, default_count: int) -> bytes:
+                items = ",".join(f'{{"id":"p{i}"}}' for i in range(default_count))
+                body = (
+                    "#!/usr/bin/env bash\n"
+                    'if [ "${1:-}" = "version" ]; then\n'
+                    f'  echo "{sha}"\n'
+                    "  exit 0\n"
+                    "fi\n"
+                    'if [ "${1:-}" = "catalog" ]; then\n'
+                    f"  printf '{{\"code\":\"OK\",\"data\":{{\"platforms\":[{items}]}}}}\\n'\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    'if [ "${1:-}" = "runtime-pins" ]; then\n'
+                    f'  if [ -f "{pins_skipped_flag}" ]; then\n'
+                    '    printf \'{"verify_env":{"ok":true,"status":"skipped_all_disabled","checked_count":0,"ytdlp":{"status":"disabled","checked":false},"youtube_helper":{"status":"disabled","checked":false}}}\\n\'\n'
+                    "  else\n"
+                    '    printf \'{"verify_env":{"ok":true,"status":"verified","checked_count":2,"ytdlp":{"status":"verified","checked":true},"youtube_helper":{"status":"verified","checked":true}}}\\n\'\n'
+                    "  fi\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "exit 0\n"
+                )
+                return body.encode("utf-8")
+
+            sb = self._setup_sandbox(
+                tmp,
+                extra_dropins={
+                    "50-runtime.conf": "[Service]\nEnvironment=DOKITOOL_YTDLP_BINARY=/usr/local/bin/yt-dlp\n"
+                },
+            )
+            releases_root = Path(sb["releases_root"])  # type: ignore[arg-type]
+            old_bin = releases_root / OLD_SHA / "bin" / "dokitool"
+            old_bytes = make_catalog_binary(OLD_SHA, 11)
+            old_bin.write_bytes(old_bytes)
+            old_bin.chmod(0o755)
+            old_manifest_path = releases_root / OLD_SHA / "release-manifest.json"
+            old_manifest = json.loads(old_manifest_path.read_text(encoding="utf-8"))
+            old_manifest["artifacts"]["dokitool"]["sha256"] = _sha256_bytes(old_bytes)
+            old_manifest_path.write_text(json.dumps(old_manifest), encoding="utf-8")
+
+            # Stage an active 18-platform release (NEW_SHA, 13 default + 5 optional)
+            new_dir = releases_root / NEW_SHA
+            new_bin = new_dir / "bin" / "dokitool"
+            new_bin.parent.mkdir(parents=True, exist_ok=True)
+            new_bytes = make_catalog_binary(NEW_SHA, 13)
+            new_bin.write_bytes(new_bytes)
+            new_bin.chmod(0o755)
+            new_fe = new_dir / "frontend" / "dist"
+            (new_fe / "assets").mkdir(parents=True, exist_ok=True)
+            (new_fe / "index.html").write_text('<script src="/assets/new-chunk.js"></script>', encoding="utf-8")
+            (new_fe / "assets" / "new-chunk.js").write_text("console.log('new');", encoding="utf-8")
+
+            dropin_dir = Path(sb["dropin_dir"])  # type: ignore[arg-type]
+            (dropin_dir / "a33-transport-exp.conf").write_text(
+                f"[Service]\nExecStart=\nExecStart={new_bin} {ACTIVE_FLAGS}\n"
+                "ExecReload=\nExecReload=/bin/kill -HUP $MAINPID\n",
+                encoding="utf-8",
+            )
+            fe_link = Path(sb["frontend_symlink"])  # type: ignore[arg-type]
+            fe_link.unlink()
+            fe_link.symlink_to(new_fe)
+
+            # Configure host release.conf with EXPECTED_PLATFORMS=18 (post-v0.1.17 production config)
+            conf_path = Path(sb["env"]["DOKITOOL_RELEASE_CONF"])  # type: ignore[index]
+            base_conf = re.sub(r"^EXPECTED_PLATFORMS=.*\n", "", conf_path.read_text(encoding="utf-8"), flags=re.M)
+            conf_path.write_text(base_conf + "EXPECTED_PLATFORMS=18\nEXPECT_YOUTUBE_HELPER=0\n", encoding="utf-8")
+            conf_path.chmod(0o644)
+
+            # Use a test-local curl wrapper (never mutate class-level shared_bin/curl) with configurable MOCK_PLATFORM_COUNT
+            orig_curl = Path(sb["env"]["DOKITOOL_CURL_BIN"]).read_text(encoding="utf-8")  # type: ignore[index]
+            custom_curl = tmp / "custom-curl"
+            dynamic_platforms = (
+                '    cnt="${MOCK_PLATFORM_COUNT:-16}"\n'
+                '    CNT="$cnt" python3 -c \'import json,os; n=int(os.environ["CNT"]); print(json.dumps({"code":"OK","data":{"platforms":[{"id":f"p{i}"} for i in range(n)]}}))\'\n'
+            )
+            custom_curl.write_text(
+                re.sub(r"    printf '\{\"code\":\"OK\",\"data\":\{\"platforms\":.*?\n", dynamic_platforms, orig_curl),
+                encoding="utf-8",
+            )
+            custom_curl.chmod(0o755)
+
+            base_env = dict(sb["env"])  # type: ignore[arg-type]
+            base_env["DOKITOOL_CURL_BIN"] = str(custom_curl)
+
+            # 1a) Threshold boundary: EXPECTED_PLATFORMS=14 with 0 checked pins fails closed before stopping service
+            pins_skipped_flag.write_text("1", encoding="utf-8")
+            env_pins_14 = dict(base_env)
+            env_pins_14["DOKITOOL_EXPECTED_PLATFORMS"] = "14"
+            res_pins_14 = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                env=env_pins_14,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            pins_skipped_flag.unlink()
+            self.assertNotEqual(res_pins_14.returncode, 0)
+            self.assertIn("EXPECTED_PLATFORMS=14 expects yt-dlp platforms", res_pins_14.stderr)
+
+            # 1b) Stage NEW_SHA catalog binary in artifacts for deploy.sh >13 check below
+            artifacts_dir = Path(base_env["MOCK_ARTIFACTS_DIR"])
+            art_bin_bytes = make_catalog_binary(NEW_SHA, 13)
+            (artifacts_dir / "dokitool").write_bytes(art_bin_bytes)
+            art_manifest_path = artifacts_dir / "release-manifest.json"
+            art_manifest = json.loads(art_manifest_path.read_text(encoding="utf-8"))
+            art_manifest["artifacts"]["dokitool"]["sha256"] = _sha256_bytes(art_bin_bytes)
+            art_manifest["artifacts"]["dokitool"]["size_bytes"] = len(art_bin_bytes)
+            art_manifest_path.write_text(json.dumps(art_manifest, indent=2), encoding="utf-8")
+
+            # 2) Degraded 18->16 rollback (yt-dlp down: target only returns 11 platforms instead of 16) MUST fail closed with explicit stderr
+            env_degraded = dict(base_env)
+            env_degraded["MOCK_PLATFORM_COUNT"] = "11"
+            res_degraded = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                env=env_degraded,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_degraded.returncode, 0)
+            self.assertIn("Adjusted EXPECTED_PLATFORMS 18 -> 16", res_degraded.stderr)
+            self.assertIn("public /api/platforms count 11 != expected 16", res_degraded.stderr)
+            self.assertIn("triggering automatic recovery", res_degraded.stderr)
+            self.assertEqual(fe_link.resolve(), new_fe.resolve())
+
+            # 3) Healthy 18->16 rollback (target returns 16 platforms) MUST succeed without self-locking!
+            env_ok = dict(base_env)
+            env_ok["MOCK_PLATFORM_COUNT"] = "16"
+            res_ok = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                env=env_ok,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_ok.returncode, 0, msg=f"stdout:\n{res_ok.stdout}\nstderr:\n{res_ok.stderr}")
+            self.assertIn("Adjusted EXPECTED_PLATFORMS 18 -> 16", res_ok.stderr)
+            self.assertEqual(fe_link.resolve(), (releases_root / OLD_SHA / "frontend" / "dist").resolve())
+
+            # 4) Verify deploy.sh threshold >13: EXPECTED_PLATFORMS=13 with skipped_all_disabled deploys cleanly when /api/platforms returns 13
+            pins_skipped_flag.write_text("1", encoding="utf-8")
+            env_deploy_13 = dict(base_env)
+            env_deploy_13["DOKITOOL_EXPECTED_PLATFORMS"] = "13"
+            env_deploy_13["MOCK_PLATFORM_COUNT"] = "13"
+            shutil.rmtree(new_dir)
+            res_deploy_13 = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=env_deploy_13,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            pins_skipped_flag.unlink()
+            self.assertEqual(res_deploy_13.returncode, 0, msg=f"stdout:\n{res_deploy_13.stdout}\nstderr:\n{res_deploy_13.stderr}")
+            self.assertIn("offline runtime-pins preflight checked 0 components", res_deploy_13.stderr)
 
 
 if __name__ == "__main__":

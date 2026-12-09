@@ -13,7 +13,7 @@
 
 ### 1.1 主支持范围（Agent 批量直下目标）
 
-个人 Agent 通道的核心设计目标是**抖音（`douyin`）、X（`x`）及其他返回公开 CDN 直链的平台**（如快手 `kuaishou`、哔哩哔哩 `bilibili`、小红书 `xiaohongshu`、今日头条 `toutiao`、皮皮虾 `pipixia`、皮皮搞笑 `pipigx`、最右图片 `zuiyou`、Pinterest `pinterest`、TikTok `tiktok`、Instagram `instagram`、Facebook `facebook`、Tumblr `tumblr`）。当服务端启用 `DOKITOOL_YTDLP_GENERIC_ENABLED` 时，`GET /api/parse` 在 `platform=all`（或省略 `platform`）模式下还支持第二级通用具名提取器兜底（覆盖 Vimeo、Reddit、SoundCloud 等长尾公网站点，严格禁用 `generic` 盲抓提取器，返回规范化动态 `data.platform` 标识）；若密钥配置了非空 `platforms` 白名单，须在白名单中显式包含 `"ytdlp_generic"` 方可访问第二级通用兜底（未配置 `platforms` 的密钥默认允许全部核心平台与第二级通用兜底）。这些平台的媒体字节由客户端直接向平台 CDN 拉取，服务端仅负责解析与统一契约输出，不中转任何媒体流量。
+个人 Agent 通道的核心设计目标是**抖音（`douyin`）、X（`x`）及其他返回公开 CDN 直链的平台**（如快手 `kuaishou`、哔哩哔哩 `bilibili`、小红书 `xiaohongshu`、今日头条 `toutiao`、皮皮虾 `pipixia`、皮皮搞笑 `pipigx`、最右图片 `zuiyou`、Pinterest `pinterest`、TikTok `tiktok`、即梦 `jimeng`、豆包 `doubao`、Instagram `instagram`、Facebook `facebook`、Tumblr `tumblr`）。当服务端启用 `DOKITOOL_YTDLP_GENERIC_ENABLED` 时，`GET /api/parse` 在 `platform=all`（或省略 `platform`）模式下还支持第二级通用具名提取器兜底（覆盖 Vimeo、Reddit、SoundCloud 等长尾公网站点，严格禁用 `generic` 盲抓提取器，返回规范化动态 `data.platform` 标识）；若密钥配置了非空 `platforms` 白名单，须在白名单中显式包含 `"ytdlp_generic"` 方可访问第二级通用兜底（未配置 `platforms` 的密钥默认允许全部核心平台与第二级通用兜底）。这些平台的媒体字节由客户端直接向平台 CDN 拉取，服务端仅负责解析与统一契约输出，不中转任何媒体流量。
 
 ### 1.2 不在主批量范围内的平台
 

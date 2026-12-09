@@ -99,7 +99,7 @@ const copy = computed(() => {
         : `Chrome MV3 Native Side Panel v${latestVer} · Anonymous Ready`,
       title: "DokiTool Chrome Extension",
       subtitle:
-        "18 core platforms + 1,000+ long-tail sites: Bilibili 1080P & YouTube 4K60 lossless local muxing without Tampermonkey, plus automatic Web page handshake.",
+        "16 core platforms + 1,000+ long-tail sites: Bilibili 1080P & YouTube 4K60 lossless local muxing without Tampermonkey, plus automatic Web page handshake.",
       closeLabel: "Close dialog",
       ctaLabel: upgrade
         ? `Download Latest Extension v${latestVer} (.zip)`
@@ -149,7 +149,7 @@ const copy = computed(() => {
       : `Chrome MV3 侧边栏原生扩展 v${latestVer} · 匿名直用`,
     title: "DokiTool Chrome 扩展",
     subtitle:
-      "18 核心平台 + 1000+ 长尾站点：B 站 1080P & YouTube 4K60 免油猴本地无损合流、防盗链直下与网页端自动联动。",
+      "16 核心平台 + 1000+ 长尾站点：B 站 1080P & YouTube 4K60 免油猴本地无损合流、防盗链直下与网页端自动联动。",
     closeLabel: "关闭弹窗",
     ctaLabel: upgrade
       ? `下载新版 Chrome 扩展包 v${latestVer}（.zip）`

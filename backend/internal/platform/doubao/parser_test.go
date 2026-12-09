@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -13,15 +15,19 @@ import (
 )
 
 type stubExecutor struct {
-	handler func(req fetch.Request) (fetch.Response, error)
-	calls   []fetch.Request
+	handler    func(req fetch.Request) (fetch.Response, error)
+	ctxHandler func(ctx context.Context, req fetch.Request) (fetch.Response, error)
+	calls      []fetch.Request
 }
 
-func (s *stubExecutor) Do(_ context.Context, req fetch.Request) (fetch.Response, error) {
+func (s *stubExecutor) Do(ctx context.Context, req fetch.Request) (fetch.Response, error) {
 	if req.Policy.AllowedURL != nil && !req.Policy.AllowedURL(req.URL) {
 		return fetch.Response{}, fetch.ErrPolicy
 	}
 	s.calls = append(s.calls, req)
+	if s.ctxHandler != nil {
+		return s.ctxHandler(ctx, req)
+	}
 	return s.handler(req)
 }
 
@@ -504,5 +510,359 @@ func TestDoubaoSSRFallbackOnL0UpstreamUnavailable(t *testing.T) {
 	data := unified.Map(out["data"])
 	if unified.Str(data["title"]) != "SSR 回退验证" || len(unified.Slice(data["items"])) != 1 {
 		t.Fatalf("unexpected SSR fallback output: %#v", data)
+	}
+}
+
+func TestDoubaoOver30ItemsTopLevelWarningPassesContractValidation(t *testing.T) {
+	const now = int64(1800000000)
+	creations := make([]any, 0, 35)
+	for i := 1; i <= 35; i++ {
+		creations = append(creations, map[string]any{
+			"type": 1,
+			"image": map[string]any{
+				"status": 2,
+				"key":    fmt.Sprintf("img-%02d", i),
+				"image_ori_raw": map[string]any{
+					"url":    fmt.Sprintf("https://p3-flow-imagex-sign.byteimg.com/tos-cn-i-synthetic/i-%02d.png?x-expires=1896800000", i),
+					"width":  1024,
+					"height": 1024,
+				},
+			},
+		})
+	}
+	bodyBytes, _ := json.Marshal(map[string]any{
+		"code": 0,
+		"data": map[string]any{
+			"share_info": map[string]any{"share_id": "x00000000000000000000000000000035", "share_name": "35图分享", "share_status": 2, "share_biz_type": 1},
+			"message_snapshot": map[string]any{
+				"message_list": []any{
+					map[string]any{
+						"user_type": 2,
+						"content_block": []any{
+							map[string]any{"block_type": 2074, "content": map[string]any{"creations": creations}},
+						},
+					},
+				},
+			},
+		},
+	})
+	exec := &stubExecutor{
+		handler: func(req fetch.Request) (fetch.Response, error) {
+			return fetch.Response{StatusCode: 200, Body: bodyBytes}, nil
+		},
+	}
+	env, err := New(exec).Parse(context.Background(), "https://www.doubao.com/thread/x00000000000000000000000000000035", now)
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+	if err := unified.ValidateEnvelopeAt(env, now); err != nil {
+		t.Fatalf("ValidateEnvelopeAt failed on >30 items envelope: %v", err)
+	}
+	pub := unified.PublicView(env, false, now)
+	if err := unified.ValidateEnvelopeAt(pub, now); err != nil {
+		t.Fatalf("PublicView ValidateEnvelopeAt failed on >30 items envelope: %v", err)
+	}
+	data := unified.Map(pub["data"])
+	if _, leaked := data["warnings"]; leaked {
+		t.Fatalf("warnings must not be inside data object")
+	}
+	if len(unified.Slice(data["items"])) != 30 {
+		t.Fatalf("expected 30 capped items, got %d", len(unified.Slice(data["items"])))
+	}
+	grp := unified.Map(unified.Slice(data["groups"])[0])
+	if grp["complete"] != false || grp["total_count"] != int64(35) {
+		t.Fatalf("expected group complete=false total_count=35, got %#v", grp)
+	}
+	warnings := unified.Slice(pub["warnings"])
+	if len(warnings) != 1 || unified.Str(unified.Map(warnings[0])["code"]) != "ITEMS_TRUNCATED" {
+		t.Fatalf("expected top-level ITEMS_TRUNCATED warning, got %#v", pub["warnings"])
+	}
+}
+
+func TestDoubaoSameResolutionDefaultDeterminismAndHonestAudio(t *testing.T) {
+	const now = int64(1800000000)
+	// Choose URLs whose raw hashes would sort HEVC before H.264 if unranked.
+	hevcURL := "https://v3-show.douyinvod.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/70000000/hevc_same_res.mp4"
+	h264URL := "https://v9-show.douyinvod.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/70000000/h264_same_res.mp4"
+	exec := &stubExecutor{
+		handler: func(req fetch.Request) (fetch.Response, error) {
+			switch {
+			case strings.Contains(req.URL, "/samantha/thread/share/snapshot/get"):
+				return fetch.Response{
+					StatusCode: 200,
+					Body:       []byte(`{"code":0,"data":{"share_info":{"share_id":"w0000000000000099","share_name":"同分辨率双编码","share_status":2,"share_biz_type":1},"message_snapshot":{"message_list":[{"user_type":2,"content_block":[{"block_type":2074,"content":{"creations":[{"type":2,"video":{"status":3,"vid":"v-same-res","duration":5,"video_model":"{\"url_expire\":1799000000}"}}]}}]}]}}}`),
+				}, nil
+			case req.Method == http.MethodGet && strings.Contains(req.URL, "/thread/w0000000000000099"):
+				return fetch.Response{StatusCode: 200, Header: http.Header{"Set-Cookie": {"ttwid=1%7Csynthetic_token%7C1800000000%7Cabcdef; Path=/"}}, Body: []byte("<html></html>")}, nil
+			case strings.Contains(req.URL, "/samantha/video/get_play_info"):
+				return fetch.Response{
+					StatusCode: 200,
+					Body: []byte(`{"code":0,"data":{"play_infos":[
+						{"main":"` + hevcURL + `","definition":"720p","codec_type":"bytevc1","width":720,"height":1280,"bitrate":1500000,"size":900000},
+						{"main":"` + h264URL + `","definition":"720p","codec_type":"h264","width":720,"height":1280,"bitrate":1200000,"size":800000}
+					]}}`),
+				}, nil
+			default:
+				t.Fatalf("unexpected request: %s", req.URL)
+				return fetch.Response{}, nil
+			}
+		},
+	}
+	env, err := New(exec).Parse(context.Background(), "https://www.doubao.com/thread/w0000000000000099", now)
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+	if err := unified.ValidateEnvelopeAt(env, now); err != nil {
+		t.Fatalf("ValidateEnvelopeAt failed: %v", err)
+	}
+	item0 := unified.Map(unified.Slice(unified.Map(env["data"])["items"])[0])
+	def := unified.Map(item0["default"])
+	if unified.Str(def["url"]) != h264URL {
+		t.Fatalf("expected H.264 variant deterministically selected as default, got %q", unified.Str(def["url"]))
+	}
+	for _, rawV := range unified.Slice(item0["variants"]) {
+		meta := unified.Map(unified.Map(rawV)["metadata"])
+		if _, exists := meta["has_audio"]; exists {
+			t.Fatalf("doubao must not fabricate has_audio, got %#v", meta["has_audio"])
+		}
+	}
+}
+
+func TestDoubaoStreamingSSRNullPlaceholdersAndEnterprisePermission(t *testing.T) {
+	const now = int64(1800000000)
+
+	t.Run("leading_null_placeholders_and_gt_inside_quoted_attr_still_extract_payload", func(t *testing.T) {
+		chunk1 := `{"loaderData":{"a_placeholder":{"message_snapshot":null,"share_info":null,"shareErrorCode":0}}}`
+		chunk2 := `{"loaderData":{"z_real":{"share_info":{"share_id":"x00000000000000000000000000000081","share_name":"A > B 流式块","share_status":2,"share_biz_type":1},"message_snapshot":{"message_list":[{"user_type":2,"content_block":[{"block_type":2074,"content":{"creations":[{"type":1,"image":{"status":2,"key":"k1","image_ori_raw":{"url":"https://p3-flow-imagex-sign.byteimg.com/tos-cn-i-synthetic/ok.png?x-expires=1896800000","width":1024,"height":1024}}}]}}]}]}}}}`
+		html := `<script DATA-FN-ARGS='` + chunk1 + `'></script><script DATA-FN-ARGS='` + chunk2 + `'></script>`
+		snap, info, errCode := parseDoubaoSSRHTML(html)
+		if snap == nil || info == nil || info.ShareID != "x00000000000000000000000000000081" || errCode != 0 {
+			t.Fatalf("expected valid second-chunk snapshot & share_info, got snap=%v info=%+v errCode=%d", snap != nil, info, errCode)
+		}
+	})
+
+	t.Run("leading_null_share_info_cannot_bypass_enterprise_share_biz_type_2", func(t *testing.T) {
+		chunk1 := `{"loaderData":{"a_placeholder":{"share_info":null,"shareErrorCode":0}}}`
+		chunk2 := `{"loaderData":{"z_real":{"share_info":{"share_id":"x00000000000000000000000000000082","share_status":2,"share_biz_type":2},"message_snapshot":{"message_list":[{"user_type":2,"content_block":[{"block_type":2074,"content":{"creations":[{"type":1,"image":{"status":2,"key":"k1","image_ori_raw":{"url":"https://p3-flow-imagex-sign.byteimg.com/tos-cn-i-synthetic/secret.png?x-expires=1896800000","width":1024,"height":1024}}}]}}]}]}}}}`
+		html := `<script data-fn-args='` + chunk1 + `'></script><script data-fn-args='` + chunk2 + `'></script>`
+		exec := &stubExecutor{
+			handler: func(req fetch.Request) (fetch.Response, error) {
+				if strings.Contains(req.URL, "/im/message/share/get") {
+					return fetch.Response{StatusCode: 503, Body: []byte("temp")}, nil
+				}
+				return fetch.Response{StatusCode: 200, Body: []byte(html)}, nil
+			},
+		}
+		ctx, getReason := unified.WithFailureReasonTracker(context.Background())
+		out, err := New(exec).Parse(ctx, "https://www.doubao.com/thread/x00000000000000000000000000000082", now)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if unified.Str(unified.Map(out["error"])["code"]) != "UPSTREAM_BLOCKED" || getReason() != unified.FailureReasonContentBoundary {
+			t.Fatalf("expected UPSTREAM_BLOCKED + ContentBoundary, got out=%#v reason=%v", out, getReason())
+		}
+	})
+
+	t.Run("leading_zero_shareErrorCode_propagates_later_621000008_over_l0_503", func(t *testing.T) {
+		chunk1 := `{"loaderData":{"a_placeholder":{"shareErrorCode":0}}}`
+		chunk2 := `{"loaderData":{"z_real":{"shareErrorCode":621000008}}}`
+		html := `<script data-fn-args='` + chunk1 + `'></script><script data-fn-args='` + chunk2 + `'></script>`
+		exec := &stubExecutor{
+			handler: func(req fetch.Request) (fetch.Response, error) {
+				if strings.Contains(req.URL, "/im/message/share/get") {
+					return fetch.Response{StatusCode: 503, Body: []byte("temp")}, nil
+				}
+				return fetch.Response{StatusCode: 200, Body: []byte(html)}, nil
+			},
+		}
+		out, err := New(exec).Parse(context.Background(), "https://www.doubao.com/thread/x00000000000000000000000000000083", now)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if unified.Str(unified.Map(out["error"])["code"]) != "CONTENT_UNAVAILABLE" {
+			t.Fatalf("expected SSR terminal CONTENT_UNAVAILABLE propagated over L0 503, got %#v", out)
+		}
+	})
+
+	t.Run("l0_429_does_not_amplify_to_ssr_and_propagates_retry_after", func(t *testing.T) {
+		exec := &stubExecutor{
+			handler: func(req fetch.Request) (fetch.Response, error) {
+				return fetch.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"19"}}}, nil
+			},
+		}
+		out, err := New(exec).Parse(context.Background(), "https://www.doubao.com/thread/x00000000000000000000000000000084", now)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if len(exec.calls) != 1 {
+			t.Fatalf("HTTP 429 on L0 must not amplify to SSR fallback, got %d calls", len(exec.calls))
+		}
+		if unified.Str(unified.Map(out["error"])["code"]) != "RATE_LIMITED" || unified.Map(out["error"])["retry_after_seconds"] != 19 {
+			t.Fatalf("expected RATE_LIMITED retry_after_seconds=19, got %#v", out)
+		}
+	})
+
+	t.Run("ssr_429_propagated_over_l0_503", func(t *testing.T) {
+		exec := &stubExecutor{
+			handler: func(req fetch.Request) (fetch.Response, error) {
+				if strings.Contains(req.URL, "/im/message/share/get") {
+					return fetch.Response{StatusCode: 503, Body: []byte("temp")}, nil
+				}
+				return fetch.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"33"}}}, nil
+			},
+		}
+		out, err := New(exec).Parse(context.Background(), "https://www.doubao.com/thread/x00000000000000000000000000000085", now)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if unified.Str(unified.Map(out["error"])["code"]) != "RATE_LIMITED" || unified.Map(out["error"])["retry_after_seconds"] != 33 {
+			t.Fatalf("expected SSR RATE_LIMITED retry_after_seconds=33, got %#v", out)
+		}
+	})
+}
+
+func TestDoubaoEnrichmentBudgetAndContextCancellation(t *testing.T) {
+	const now = int64(1800000000)
+
+	t.Run("shared_enrichment_budget_caps_get_play_info_and_refresh_at_12", func(t *testing.T) {
+		creations := make([]any, 0, 15)
+		for i := 1; i <= 15; i++ {
+			creations = append(creations, map[string]any{
+				"type": 2,
+				"video": map[string]any{
+					"status":      3,
+					"vid":         fmt.Sprintf("v-%02d", i),
+					"duration":    5,
+					"video_model": fmt.Sprintf(`{"url_expire":1896800000,"poster_url":"https://p11-flow-imagex-sign.byteimg.com/tos-cn-i/p-%02d.png?x-expires=1896800000","video_list":{"video_1":{"definition":"720p","codec_type":"h264","vwidth":720,"vheight":1280,"main_url":"https://v9-show.douyinvod.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/70000000/v-%02d.mp4"}}}`, i, i),
+				},
+			})
+		}
+		l0Body, _ := json.Marshal(map[string]any{
+			"code": 0,
+			"data": map[string]any{
+				"share_info":       map[string]any{"share_id": "x00000000000000000000000000000090", "share_status": 2, "share_biz_type": 1},
+				"message_snapshot": map[string]any{"message_list": []any{map[string]any{"user_type": 2, "content_block": []any{map[string]any{"block_type": 2074, "content": map[string]any{"creations": creations}}}}}},
+			},
+		})
+		enrichmentCalls := 0
+		exec := &stubExecutor{
+			handler: func(req fetch.Request) (fetch.Response, error) {
+				switch {
+				case strings.Contains(req.URL, "/im/message/share/get"):
+					return fetch.Response{StatusCode: 200, Body: l0Body}, nil
+				case req.Method == http.MethodGet && strings.Contains(req.URL, "/thread/"):
+					return fetch.Response{StatusCode: 200, Header: http.Header{"Set-Cookie": {"ttwid=valid_tok_budget; Path=/"}}, Body: []byte("<html></html>")}, nil
+				case strings.Contains(req.URL, "/samantha/video/get_play_info"), strings.Contains(req.URL, "/alice/upload/refresh_file_url"):
+					enrichmentCalls++
+					return fetch.Response{StatusCode: 200, Body: []byte(`{"code":0,"data":{"play_infos":[]}}`)}, nil
+				default:
+					t.Fatalf("unexpected request: %s", req.URL)
+					return fetch.Response{}, nil
+				}
+			},
+		}
+		env, err := New(exec).Parse(context.Background(), "https://www.doubao.com/thread/x00000000000000000000000000000090", now)
+		if err != nil {
+			t.Fatalf("Parse error: %v", err)
+		}
+		if unified.Str(env["code"]) != "OK" {
+			t.Fatalf("expected OK, got %#v", env)
+		}
+		if enrichmentCalls != maxRefreshCalls {
+			t.Fatalf("expected enrichment calls strictly capped at %d, got %d", maxRefreshCalls, enrichmentCalls)
+		}
+	})
+
+	t.Run("enrichment_context_timeout_propagates_instead_of_no_media", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		exec := &stubExecutor{
+			ctxHandler: func(ctx context.Context, req fetch.Request) (fetch.Response, error) {
+				switch {
+				case strings.Contains(req.URL, "/im/message/share/get"):
+					// Video with expired SSR stream so formatDoubaoResult would return NO_MEDIA if ctx.Err() were swallowed.
+					return fetch.Response{
+						StatusCode: 200,
+						Body:       []byte(`{"code":0,"data":{"share_info":{"share_id":"x00000000000000000000000000000091","share_status":2,"share_biz_type":1},"message_snapshot":{"message_list":[{"user_type":2,"content_block":[{"block_type":2074,"content":{"creations":[{"type":2,"video":{"status":3,"vid":"v-expired","duration":5,"video_model":"{\"url_expire\":1700000001}"}}]}}]}]}}}`),
+					}, nil
+				case req.Method == http.MethodGet && strings.Contains(req.URL, "/thread/"):
+					return fetch.Response{StatusCode: 200, Header: http.Header{"Set-Cookie": {"ttwid=valid_tok_cancel; Path=/"}}, Body: []byte("<html></html>")}, nil
+				case strings.Contains(req.URL, "/samantha/video/get_play_info"):
+					cancel()
+					return fetch.Response{}, context.Canceled
+				default:
+					t.Fatalf("unexpected request: %s", req.URL)
+					return fetch.Response{}, nil
+				}
+			},
+		}
+		_, err := New(exec).Parse(ctx, "https://www.doubao.com/thread/x00000000000000000000000000000091", now)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled propagated (not NO_MEDIA), got %v", err)
+		}
+	})
+}
+
+func TestDoubaoTTWIDValidationSanitizerAndRoutes(t *testing.T) {
+	// P1-203-7: strict RFC 6265 cookie-octet + max length validation.
+	invalidHeaders := []http.Header{
+		{"Set-Cookie": {"ttwid=   ; Path=/"}},
+		{"Set-Cookie": {"ttwid=abc\x01def; Path=/"}},
+		{"Set-Cookie": {"ttwid=abc def; Path=/"}},
+		{"Set-Cookie": {"ttwid=中文token; Path=/"}},
+		{"Set-Cookie": {"ttwid=bad\"quote; Path=/"}},
+		{"Set-Cookie": {"ttwid=bad,comma; Path=/"}},
+		{"Set-Cookie": {"ttwid=bad\\slash; Path=/"}},
+		{"Set-Cookie": {"ttwid=" + strings.Repeat("a", maxTTWIDLen+1) + "; Path=/"}},
+	}
+	for i, h := range invalidHeaders {
+		if got := extractTTWIDFromHeaders(h); got != "" {
+			t.Fatalf("case %d: expected malformed ttwid rejected, got %q", i, got)
+		}
+	}
+	multiHeader := http.Header{
+		"Set-Cookie": {
+			"other=1; Path=/",
+			"ttwid=bad value; Path=/",
+			"ttwid=1%7Cvalid_token_ok%7C1800000000%7Cdeadbeef; Path=/; HttpOnly",
+		},
+	}
+	if got := extractTTWIDFromHeaders(multiHeader); got != "1%7Cvalid_token_ok%7C1800000000%7Cdeadbeef" {
+		t.Fatalf("expected valid second ttwid selected, got %q", got)
+	}
+
+	// P1-203-3: media sanitizer rejects \, dangling :, .., non-443 port, suffix bypass.
+	for _, raw := range []string{
+		`https://p3-flow-imagex-sign.byteimg.com/tos-cn-i/a\b.png`,
+		"https://p3-flow-imagex-sign.byteimg.com:/a.png",
+		"https://p3-flow-imagex-sign.byteimg.com../a.png",
+		"https://p3-flow-imagex-sign.byteimg.com:8443/a.png",
+		"https://evilbyteimg.com/a.png",
+		"https://byteimg.com/a.png",
+	} {
+		if got := sanitizeDoubaoMediaURL(raw); got != "" {
+			t.Fatalf("sanitizeDoubaoMediaURL(%q) = %q, want empty", raw, got)
+		}
+	}
+
+	// P2 #3: image extension precedence (.webp~...jpeg -> jpg, .jpeg~...png -> png).
+	if ext, mime := inferDoubaoImageExtAndMime("https://p3-flow-imagex-sign.byteimg.com/a.webp~tplv-raw.jpeg"); ext != "jpg" || mime != "image/jpeg" {
+		t.Fatalf("expected .webp~...jpeg -> jpg, got %s %s", ext, mime)
+	}
+	if ext, mime := inferDoubaoImageExtAndMime("https://p3-flow-imagex-sign.byteimg.com/a.jpeg~tplv-raw.png"); ext != "png" || mime != "image/png" {
+		t.Fatalf("expected .jpeg~...png -> png, got %s %s", ext, mime)
+	}
+
+	// d* bookmark prefix route + HTTP 403/404 status mapping.
+	exec := &stubExecutor{
+		handler: func(req fetch.Request) (fetch.Response, error) {
+			if req.Method != http.MethodPost || !strings.Contains(req.URL, "/samantha/bookmark/dir/share/conversation/get") {
+				t.Fatalf("unexpected d* route: %s %s", req.Method, req.URL)
+			}
+			return fetch.Response{StatusCode: http.StatusNotFound, Body: []byte("not found")}, nil
+		},
+	}
+	out, err := New(exec).Parse(context.Background(), "https://www.doubao.com/thread/d000000000001", 1800000000)
+	if err != nil || unified.Str(unified.Map(out["error"])["code"]) != "CONTENT_UNAVAILABLE" {
+		t.Fatalf("expected CONTENT_UNAVAILABLE on d* 404, got out=%#v err=%v", out, err)
 	}
 }

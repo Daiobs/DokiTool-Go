@@ -81,6 +81,45 @@ func TestExtractDoubaoTarget(t *testing.T) {
 			raw:    "https://user:pass@www.doubao.com:8443/thread/x00000000000000000000000000000001",
 			wantOK: false,
 		},
+		{
+			name:   "reject_double_trailing_dot_host",
+			raw:    "https://www.doubao.com../thread/x00000000000000000000000000000001",
+			wantOK: false,
+		},
+		{
+			name:      "accept_single_fqdn_trailing_dot",
+			raw:       "https://www.doubao.com./thread/x00000000000000000000000000000001",
+			wantID:    "x00000000000000000000000000000001",
+			wantCanon: "https://www.doubao.com/thread/x00000000000000000000000000000001",
+			wantOK:    true,
+		},
+		{
+			name:   "reject_dangling_colon_host",
+			raw:    "https://www.doubao.com:/thread/x00000000000000000000000000000001",
+			wantOK: false,
+		},
+		{
+			name:   "reject_backslash_and_extra_segment",
+			raw:    "https://www.doubao.com/thread/x00000000000000000000000000000001/extra",
+			wantOK: false,
+		},
+		{
+			name:   "reject_token_over_64_chars",
+			raw:    "https://www.doubao.com/thread/x00000000000000000000000000000000000000000000000000000000000000001",
+			wantOK: false,
+		},
+		{
+			name:   "reject_non_ascii_or_control",
+			raw:    "https://www.doubao.com/thread/x00000000000000000000000000000001?q=中文",
+			wantOK: false,
+		},
+		{
+			name:      "accept_standard_https_443_port",
+			raw:       "https://www.doubao.com:443/thread/d000000000001",
+			wantID:    "d000000000001",
+			wantCanon: "https://www.doubao.com/thread/d000000000001",
+			wantOK:    true,
+		},
 	}
 
 	for _, tc := range tests {

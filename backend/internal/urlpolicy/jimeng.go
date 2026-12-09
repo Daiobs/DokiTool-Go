@@ -9,8 +9,8 @@ import (
 
 var (
 	jimengShortPathPattern  = regexp.MustCompile(`^/s/([A-Za-z0-9_-]{4,64})/?$`)
-	jimengWorkDetailPattern = regexp.MustCompile(`^/ai-tool/work-detail/([0-9]{15,22})(?:/|$)`)
-	jimengNumericIDPattern  = regexp.MustCompile(`^[0-9]{15,22}$`)
+	jimengWorkDetailPattern = regexp.MustCompile(`^/ai-tool/work-detail/([1-9][0-9]{14,18})(?:/|$)`)
+	jimengNumericIDPattern  = regexp.MustCompile(`^[1-9][0-9]{14,18}$`)
 	jimengShortTypePattern  = regexp.MustCompile(`^[0-9]{1,8}$`)
 	dreaminaScenePattern    = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 )
@@ -27,7 +27,7 @@ func IsDreaminaHost(host string) bool {
 	return h == "dreamina.capcut.com"
 }
 
-// ValidJimengItemID reports whether id is a valid 15..22-digit positive signed int64 Jimeng work ID.
+// ValidJimengItemID reports whether id is a valid 15..19-digit positive signed int64 Jimeng work ID without leading zeros.
 func ValidJimengItemID(id string) bool {
 	if !jimengNumericIDPattern.MatchString(id) {
 		return false
@@ -80,7 +80,7 @@ func ExtractJimengTarget(raw string) (itemID string, canonicalURL string, isShor
 		}
 	}
 
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	host := u.Hostname()
 	p := u.EscapedPath()
 	q := u.Query()
 

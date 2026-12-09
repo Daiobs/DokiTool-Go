@@ -653,7 +653,7 @@ export function buildBatchHeadMeta(locale: AppLocale): PageHeadMeta {
 
   const title = "批量解析 | DokiTool 多平台无水印视频与图集批量解析工具";
   const description =
-    "DokiTool 网页端批量解析：支持一次粘贴最多 8 条抖音、小红书、B站、YouTube、TikTok、X 等多平台链接或 App 分享口令，自动修复换行截断与去重，单队列防限流逐条解析、保留独立状态与单条重试，支持一键复制导出全部直链或联动 Chrome 官方扩展后台无损下载。";
+    "DokiTool 网页端批量解析：支持一次粘贴最多 8 条抖音、小红书、B站、即梦、豆包、YouTube、TikTok、X 等 18 个核心平台链接或 App 分享口令，自动修复换行截断与去重，单队列防限流逐条解析、保留独立状态与单条重试，支持一键复制导出全部直链或联动 Chrome 官方扩展后台无损下载。";
   const ogDescription =
     "免费免登录网页批量解析工具：单批最多 8 条链接，自动提取分享口令与修复折行，逐条展示状态并支持一键复制资源直链及扩展协同下载。";
   return {

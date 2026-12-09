@@ -82,6 +82,43 @@ func TestExtractJimengTarget(t *testing.T) {
 			raw:    "https://user:pass@jimeng.jianying.com:8443/s/AbCdEf12345/",
 			wantOK: false,
 		},
+		{
+			name:   "reject_double_trailing_dot_host",
+			raw:    "https://jimeng.jianying.com../ai-tool/work-detail/7000000000000000001",
+			wantOK: false,
+		},
+		{
+			name:   "reject_dreamina_double_trailing_dot_host",
+			raw:    "https://dreamina.capcut.com../activities/share/mproject?id=7000000000000000003",
+			wantOK: false,
+		},
+		{
+			name:      "accept_single_fqdn_trailing_dot",
+			raw:       "https://jimeng.jianying.com./ai-tool/work-detail/7000000000000000001",
+			wantID:    "7000000000000000001",
+			wantCanon: "https://jimeng.jianying.com/ai-tool/work-detail/7000000000000000001",
+			wantOK:    true,
+		},
+		{
+			name:   "reject_leading_zero_work_id",
+			raw:    "https://jimeng.jianying.com/ai-tool/work-detail/0000700000000000000001",
+			wantOK: false,
+		},
+		{
+			name:   "reject_leading_zero_query_id",
+			raw:    "https://jimeng.jianying.com/activities/reflux/mproject?id=0000700000000000000001",
+			wantOK: false,
+		},
+		{
+			name:   "reject_dangling_colon_host",
+			raw:    "https://jimeng.jianying.com:/ai-tool/work-detail/7000000000000000001",
+			wantOK: false,
+		},
+		{
+			name:   "reject_backslash_in_url",
+			raw:    "https://jimeng.jianying.com/ai-tool/work-detail/7000000000000000001?a=\\b",
+			wantOK: false,
+		},
 	}
 
 	for _, tc := range tests {

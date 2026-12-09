@@ -476,8 +476,17 @@ function analyzePlatformUrl(
     }
 
     case "jimeng": {
+      const isValidJimengId = (candidate: string): boolean => {
+        if (!/^[1-9]\d{14,18}$/.test(candidate)) return false;
+        try {
+          const parsedId = BigInt(candidate);
+          return parsedId > 0n && parsedId <= 9223372036854775807n;
+        } catch {
+          return false;
+        }
+      };
       if (
-        segments.length >= 2 &&
+        segments.length === 2 &&
         segments[0].toLowerCase() === "s" &&
         /^[A-Za-z0-9_-]{4,64}$/.test(segments[1])
       ) {
@@ -487,18 +496,22 @@ function analyzePlatformUrl(
         segments.length >= 3 &&
         segments[0].toLowerCase() === "ai-tool" &&
         segments[1].toLowerCase() === "work-detail" &&
-        /^\d{15,22}$/.test(segments[2])
+        isValidJimengId(segments[2])
       ) {
         return { dedupeKey: `jimeng:item:${host}:${segments[2]}`, warnings };
       }
-      const qId =
-        url.searchParams.get("id")?.trim() ||
-        url.searchParams.get("item_id")?.trim() ||
-        url.searchParams.get("work_id")?.trim() ||
-        url.searchParams.get("published_item_id")?.trim() ||
-        "";
-      if (/^\d{15,22}$/.test(qId)) {
-        return { dedupeKey: `jimeng:item:${host}:${qId}`, warnings };
+      const pathname = url.pathname;
+      if (
+        pathname.startsWith("/activities/") ||
+        pathname.startsWith("/ai-tool/") ||
+        pathname.startsWith("/share")
+      ) {
+        for (const key of ["id", "item_id", "work_id", "published_item_id"]) {
+          const candidate = url.searchParams.get(key)?.trim() || "";
+          if (isValidJimengId(candidate)) {
+            return { dedupeKey: `jimeng:item:${host}:${candidate}`, warnings };
+          }
+        }
       }
       warnings.push("likely_feed_or_profile");
       return { dedupeKey: fallbackDedupeKey(platform, url), warnings };

@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -39,14 +41,13 @@ const (
 	ssrMaxBytes     = 6 << 20
 	refreshMaxBytes = 1 << 20
 	maxRefreshCalls = 12
+	maxTTWIDLen     = 512
 	expiryMarginSec = 60
 )
 
 var (
-	scriptTagRE  = regexp.MustCompile(`(?is)<script([^>]*)>(.*?)</script>`)
 	fnArgsSingle = regexp.MustCompile(`(?i)data-fn-args='([^']*)'`)
 	fnArgsDouble = regexp.MustCompile(`(?i)data-fn-args="([^"]*)"`)
-	ttwidPairRE  = regexp.MustCompile(`(?i)^ttwid=([^;\r\n]+)`)
 )
 
 type Parser struct {
@@ -88,9 +89,9 @@ func (p *Parser) Parse(ctx context.Context, input string, now int64) (unified.Ob
 		return nil, apiErr
 	}
 
-	// Only fall back to SSR HTML on non-business transport/parse failures (never override confirmed
-	// business errors like expired/deleted/enterprise share).
-	if snap == nil && (apiProblem == nil || isRetryableAPIProblem(apiProblem)) {
+	// Only fall back to SSR HTML on non-business, non-rate-limit transport/parse failures
+	// (never override confirmed business errors or amplify traffic during upstream HTTP 429).
+	if snap == nil && shouldFallbackToSSR(apiProblem) {
 		ssrSnap, ssrInfo, ssrTTWID, ssrProblem, ssrErr := p.fetchShareViaSSR(ctx, canonicalURL)
 		ssrFetched = true
 		if ssrTTWID != "" {
@@ -105,14 +106,18 @@ func (p *Parser) Parse(ctx context.Context, input string, now int64) (unified.Ob
 				shareInfo = ssrInfo
 			}
 			apiProblem = nil
-		} else if apiProblem == nil && ssrProblem != nil {
-			apiProblem = ssrProblem
+		} else if ssrProblem != nil {
+			// Propagate authoritative terminal SSR errors (e.g. shareErrorCode 621000008,
+			// HTTP 404/410) or explicit upstream rate-limits instead of retaining a stale L0 failure.
+			if apiProblem == nil || !isRetryableAPIProblem(ssrProblem) || errorCodeOf(ssrProblem) == "RATE_LIMITED" {
+				apiProblem = ssrProblem
+			}
 		}
 	}
 
 	if snap == nil {
 		if apiProblem != nil {
-			if unified.Str(unified.Map(apiProblem["error"])["code"]) == "CONTENT_UNAVAILABLE" {
+			if errorCodeOf(apiProblem) == "CONTENT_UNAVAILABLE" {
 				unified.MarkCallerScopedFailure(ctx)
 			}
 			return apiProblem, nil
@@ -123,6 +128,9 @@ func (p *Parser) Parse(ctx context.Context, input string, now int64) (unified.Ob
 
 	if shareInfo != nil {
 		if bizErr := classifyShareInfoAccess(shareInfo); bizErr != nil {
+			if errorCodeOf(bizErr) == "UPSTREAM_BLOCKED" {
+				unified.MarkContentBoundaryFailure(ctx)
+			}
 			unified.MarkCallerScopedFailure(ctx)
 			return bizErr, nil
 		}
@@ -145,42 +153,93 @@ func (p *Parser) Parse(ctx context.Context, input string, now int64) (unified.Ob
 		}
 	}
 	if needsTTWID && anonTTWID == "" && !ssrFetched {
-		if tok, err := p.acquireAnonymousTTWID(ctx, canonicalURL); err == nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		tok, err := p.acquireAnonymousTTWID(ctx, canonicalURL)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		} else {
 			anonTTWID = tok
 		}
 	}
 
 	// Enrich videos via get_play_info (7-day H.264 primary + keep higher-pixel unexpired SSR stream)
-	// and refresh expired/p11 covers and p11/expired images via refresh_file_url.
-	refreshBudget := maxRefreshCalls
+	// and refresh expired/p11 covers and p11/expired images via refresh_file_url under one shared
+	// call budget so high-item threads cannot trigger unbounded serial upstream fan-out.
+	enrichmentBudget := maxRefreshCalls
 	if anonTTWID != "" {
+		// Pass 1: video play_info first so video playback streams get budget priority over posters.
 		for i := range extracted.videos {
+			if enrichmentBudget <= 0 {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			v := &extracted.videos[i]
-			if v.vid != "" {
-				if playInfos, err := p.fetchVideoPlayInfo(ctx, v.vid, anonTTWID); err == nil && len(playInfos) > 0 {
-					v.playInfos = playInfos
-				}
-			}
-			if refreshBudget > 0 && v.posterURL != "" && needsImageRefresh(v.posterURL, now) {
-				refreshBudget--
-				if mainU, backU, ok := p.refreshFileURL(ctx, v.posterURL, anonTTWID); ok {
-					v.refreshedPosterURL = pickNonColdURL(mainU, backU)
-				}
-			}
-		}
-		for i := range extracted.images {
-			img := &extracted.images[i]
-			if refreshBudget <= 0 || !needsImageRefresh(img.primaryURL, now) {
+			if v.vid == "" {
 				continue
 			}
-			refreshBudget--
-			if mainU, backU, ok := p.refreshFileURL(ctx, img.primaryURL, anonTTWID); ok {
+			enrichmentBudget--
+			playInfos, err := p.fetchVideoPlayInfo(ctx, v.vid, anonTTWID)
+			if err != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if err == nil && len(playInfos) > 0 {
+				v.playInfos = playInfos
+			}
+		}
+		// Pass 2: expired or cold-p11 video posters.
+		for i := range extracted.videos {
+			if enrichmentBudget <= 0 {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			v := &extracted.videos[i]
+			if v.posterURL == "" || !needsImageRefresh(v.posterURL, now) {
+				continue
+			}
+			enrichmentBudget--
+			mainU, backU, ok, err := p.refreshFileURL(ctx, v.posterURL, anonTTWID)
+			if err != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if ok {
+				v.refreshedPosterURL = pickNonColdURL(mainU, backU)
+			}
+		}
+		// Pass 3: expired or cold-p11 images.
+		for i := range extracted.images {
+			if enrichmentBudget <= 0 {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			img := &extracted.images[i]
+			if !needsImageRefresh(img.primaryURL, now) {
+				continue
+			}
+			enrichmentBudget--
+			mainU, backU, ok, err := p.refreshFileURL(ctx, img.primaryURL, anonTTWID)
+			if err != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if ok {
 				img.refreshedMainURL = mainU
 				img.refreshedBackURL = backU
 			}
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return formatDoubaoResult(extracted, shareInfo, shareID, canonicalURL, now), nil
 }
 
@@ -265,7 +324,7 @@ func (p *Parser) fetchShareViaL0API(ctx context.Context, shareID string) (map[st
 
 	switch {
 	case resp.StatusCode == http.StatusTooManyRequests:
-		return nil, nil, unified.ContractError("RATE_LIMITED", "豆包请求过于频繁，请稍后重试", true), nil
+		return nil, nil, p.rateLimitedError("豆包请求过于频繁，请稍后重试", resp.Header.Get("Retry-After")), nil
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		return nil, nil, unified.ContractError("UPSTREAM_BLOCKED", "豆包暂时拒绝访问，请稍后重试", true), nil
 	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone:
@@ -327,7 +386,7 @@ func (p *Parser) fetchShareViaSSR(ctx context.Context, canonicalURL string) (map
 		return nil, nil, ttwid, unified.ContractError("CONTENT_UNAVAILABLE", "该豆包分享不存在或已失效", false), nil
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, nil, ttwid, unified.ContractError("RATE_LIMITED", "豆包请求过于频繁，请稍后重试", true), nil
+		return nil, nil, ttwid, p.rateLimitedError("豆包请求过于频繁，请稍后重试", resp.Header.Get("Retry-After")), nil
 	}
 	if resp.StatusCode != http.StatusOK || len(resp.Body) == 0 {
 		return nil, nil, ttwid, unified.ContractError("UPSTREAM_UNAVAILABLE", "豆包页面返回异常，请稍后重试", true), nil
@@ -364,6 +423,9 @@ func (p *Parser) acquireAnonymousTTWID(ctx context.Context, canonicalURL string)
 }
 
 func (p *Parser) fetchVideoPlayInfo(ctx context.Context, vid, ttwid string) ([]doubaoPlayInfo, error) {
+	if !isValidTTWIDValue(ttwid) {
+		return nil, nil
+	}
 	body, err := json.Marshal(map[string]string{"vid": vid})
 	if err != nil {
 		return nil, err
@@ -396,10 +458,13 @@ func (p *Parser) fetchVideoPlayInfo(ctx context.Context, vid, ttwid string) ([]d
 	return env.Data.PlayInfos, nil
 }
 
-func (p *Parser) refreshFileURL(ctx context.Context, rawURL, ttwid string) (mainURL string, backURL string, ok bool) {
+func (p *Parser) refreshFileURL(ctx context.Context, rawURL, ttwid string) (mainURL string, backURL string, ok bool, err error) {
+	if !isValidTTWIDValue(ttwid) {
+		return "", "", false, nil
+	}
 	body, err := json.Marshal(map[string]string{"url": rawURL})
 	if err != nil {
-		return "", "", false
+		return "", "", false, err
 	}
 	resp, err := p.executor.Do(ctx, fetch.Request{
 		URL:    doubaoRefreshURL,
@@ -419,40 +484,117 @@ func (p *Parser) refreshFileURL(ctx context.Context, rawURL, ttwid string) (main
 			FollowRedirects: false,
 		},
 	})
-	if err != nil || resp.StatusCode != http.StatusOK || len(resp.Body) == 0 {
-		return "", "", false
+	if err != nil {
+		return "", "", false, err
+	}
+	if resp.StatusCode != http.StatusOK || len(resp.Body) == 0 {
+		return "", "", false, nil
 	}
 	var env doubaoRefreshEnvelope
 	if jsonErr := json.Unmarshal(resp.Body, &env); jsonErr != nil || env.Code != 0 || env.Data == nil || len(env.Data.FileURLs) == 0 {
-		return "", "", false
+		return "", "", false, nil
 	}
 	first := env.Data.FileURLs[0]
 	mainU := sanitizeDoubaoMediaURL(first.MainURL)
 	backU := sanitizeDoubaoMediaURL(first.BackURL)
 	if mainU == "" && backU == "" {
-		return "", "", false
+		return "", "", false, nil
 	}
-	return mainU, backU, true
+	return mainU, backU, true, nil
+}
+
+// isValidTTWIDValue validates RFC 6265 cookie-octet syntax and a tight length cap
+// so blank, control-character, non-ASCII, or oversized Set-Cookie values are never
+// forwarded into outbound Cookie headers.
+func isValidTTWIDValue(val string) bool {
+	if len(val) == 0 || len(val) > maxTTWIDLen {
+		return false
+	}
+	for i := 0; i < len(val); i++ {
+		b := val[i]
+		if b <= 0x20 || b >= 0x7f || b == '"' || b == ',' || b == ';' || b == '\\' {
+			return false
+		}
+	}
+	return true
 }
 
 func extractTTWIDFromHeaders(h http.Header) string {
 	for _, sc := range h.Values("Set-Cookie") {
-		trimmed := strings.TrimSpace(sc)
-		if m := ttwidPairRE.FindStringSubmatch(trimmed); m != nil && m[1] != "" {
-			return m[1]
+		pair := sc
+		if idx := strings.IndexByte(pair, ';'); idx >= 0 {
+			pair = pair[:idx]
+		}
+		eq := strings.IndexByte(pair, '=')
+		if eq <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(pair[:eq])
+		if !strings.EqualFold(name, "ttwid") {
+			continue
+		}
+		val := pair[eq+1:]
+		if isValidTTWIDValue(val) {
+			return val
 		}
 	}
 	return ""
 }
 
+// extractScriptOpenAttrs scans <script ...> opening tag attribute slices while respecting
+// quoted attribute values so unescaped '>' inside data-fn-args never truncates the tag.
+func extractScriptOpenAttrs(htmlText string) []string {
+	var out []string
+	lower := strings.ToLower(htmlText)
+	n := len(htmlText)
+	i := 0
+	for i < n {
+		rel := strings.Index(lower[i:], "<script")
+		if rel < 0 {
+			break
+		}
+		start := i + rel + len("<script")
+		if start < n {
+			next := lower[start]
+			if next != '>' && next != ' ' && next != '\t' && next != '\n' && next != '\r' && next != '/' {
+				i = start
+				continue
+			}
+		}
+		var quote byte
+		end := -1
+		for j := start; j < n; j++ {
+			ch := htmlText[j]
+			if quote != 0 {
+				if ch == quote {
+					quote = 0
+				}
+				continue
+			}
+			if ch == '\'' || ch == '"' {
+				quote = ch
+				continue
+			}
+			if ch == '>' {
+				end = j
+				break
+			}
+		}
+		if end < 0 {
+			break
+		}
+		out = append(out, htmlText[start:end])
+		i = end + 1
+	}
+	return out
+}
+
 func parseDoubaoSSRHTML(htmlText string) (map[string]any, *doubaoShareInfo, int) {
 	var parsedChunks []any
-	matches := scriptTagRE.FindAllStringSubmatch(htmlText, -1)
-	for _, m := range matches {
-		if len(m) < 2 || !strings.Contains(m[1], "data-fn-args") {
+	for _, attrs := range extractScriptOpenAttrs(htmlText) {
+		if !strings.Contains(strings.ToLower(attrs), "data-fn-args") {
 			continue
 		}
-		attrs := m[1]
 		var argMatch []string
 		if sm := fnArgsSingle.FindStringSubmatch(attrs); sm != nil {
 			argMatch = sm
@@ -474,23 +616,56 @@ func parseDoubaoSSRHTML(htmlText string) (map[string]any, *doubaoShareInfo, int)
 	expanded := deepExpandJSON(parsedChunks, 0)
 
 	var snap map[string]any
-	if snaps := findNodesByKey(expanded, "message_snapshot"); len(snaps) > 0 {
-		if m, ok := snaps[0].(map[string]any); ok {
+	var fallbackSnap map[string]any
+	for _, node := range findNodesByKey(expanded, "message_snapshot") {
+		m, ok := node.(map[string]any)
+		if !ok || len(m) == 0 {
+			continue
+		}
+		if _, hasList := m["message_list"]; hasList {
 			snap = m
+			break
+		}
+		if fallbackSnap == nil {
+			fallbackSnap = m
 		}
 	}
+	if snap == nil {
+		snap = fallbackSnap
+	}
+
 	var shareInfo *doubaoShareInfo
-	if infos := findNodesByKey(expanded, "share_info"); len(infos) > 0 {
-		if rawBytes, err := json.Marshal(infos[0]); err == nil {
-			var si doubaoShareInfo
-			if json.Unmarshal(rawBytes, &si) == nil {
-				shareInfo = &si
-			}
+	for _, node := range findNodesByKey(expanded, "share_info") {
+		m, ok := node.(map[string]any)
+		if !ok || len(m) == 0 {
+			continue
+		}
+		rawBytes, err := json.Marshal(m)
+		if err != nil {
+			continue
+		}
+		var si doubaoShareInfo
+		if json.Unmarshal(rawBytes, &si) != nil {
+			continue
+		}
+		// Fail closed: never allow an earlier zero-value/placeholder share_info node
+		// to shadow a later restricted/enterprise or unavailable share_info node.
+		if classifyShareInfoAccess(&si) != nil {
+			shareInfo = &si
+			break
+		}
+		if shareInfo == nil || (shareInfo.ShareID == "" && si.ShareID != "") {
+			siCopy := si
+			shareInfo = &siCopy
 		}
 	}
+
 	errCode := 0
-	if codes := findNodesByKey(expanded, "shareErrorCode"); len(codes) > 0 {
-		errCode = int(anyToInt64(codes[0]))
+	for _, node := range findNodesByKey(expanded, "shareErrorCode") {
+		if c := int(anyToInt64(node)); c != 0 {
+			errCode = c
+			break
+		}
 	}
 	return snap, shareInfo, errCode
 }
@@ -524,6 +699,51 @@ func classifyShareInfoAccess(info *doubaoShareInfo) unified.Object {
 		return unified.ContractError("CONTENT_UNAVAILABLE", "该豆包分享当前不可公开访问或已失效", false)
 	}
 	return nil
+}
+
+func (p *Parser) rateLimitedError(message, rawRetryAfter string) unified.Object {
+	payload := unified.ContractError("RATE_LIMITED", message, true)
+	if secs := parseRetryAfterSeconds(rawRetryAfter, p.clock()); secs > 0 {
+		unified.Map(payload["error"])["retry_after_seconds"] = secs
+	}
+	return payload
+}
+
+func parseRetryAfterSeconds(raw string, now time.Time) int {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(trimmed); err == nil {
+		if secs > 0 {
+			return secs
+		}
+		return 0
+	}
+	if t, err := http.ParseTime(trimmed); err == nil {
+		delta := int(math.Ceil(t.Sub(now).Seconds()))
+		if delta > 0 {
+			return delta
+		}
+	}
+	return 0
+}
+
+func errorCodeOf(prob unified.Object) string {
+	if prob == nil {
+		return ""
+	}
+	return unified.Str(unified.Map(prob["error"])["code"])
+}
+
+func shouldFallbackToSSR(apiProblem unified.Object) bool {
+	if apiProblem == nil {
+		return true
+	}
+	if errorCodeOf(apiProblem) == "RATE_LIMITED" {
+		return false
+	}
+	return isRetryableAPIProblem(apiProblem)
 }
 
 func isRetryableAPIProblem(prob unified.Object) bool {

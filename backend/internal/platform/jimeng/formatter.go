@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/netip"
 	"net/url"
@@ -20,8 +21,8 @@ import (
 const (
 	maxJimengItems   = 50
 	maxSafeJSInt     = int64(9007199254740991)
-	minValidUnixTime = int64(1000000000)
-	maxValidUnixTime = int64(9999999999)
+	minValidUnixTime = int64(1700000000)
+	maxValidUnixTime = int64(2500000000)
 )
 
 var (
@@ -32,7 +33,7 @@ var (
 	}
 	jimengCNMediaHostPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`^v[0-9a-z-]+-dreamina-[a-z0-9-]+\.jianying\.com$`),
-		regexp.MustCompile(`^v[0-9a-z-]+-dreamn?ia\.jimeng\.com$`),
+		regexp.MustCompile(`^v[0-9a-z-]+-dreamina(?:-[a-z0-9-]+)?\.jimeng\.com$`),
 	}
 	dreaminaMediaSuffixes = []string{
 		".tiktokcdn.com",
@@ -42,7 +43,8 @@ var (
 		".vlabvod.com",
 		".byteimg.com",
 	}
-	hex8SegmentPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}$`)
+	hex32SegmentPattern = regexp.MustCompile(`^[0-9a-fA-F]{32}$`)
+	hex8SegmentPattern  = regexp.MustCompile(`^[0-9a-fA-F]{8}$`)
 )
 
 // flexString decodes JSON string or numeric scalar values as string.
@@ -177,7 +179,8 @@ type mwebImageSpec struct {
 	Width    int64  `json:"width"`
 	Height   int64  `json:"height"`
 	Format   string `json:"format"`
-	Size     int64  `json:"size"`
+	// Upstream `size` on mweb large_images can disagree with served PNG bytes;
+	// omit size_bytes intentionally to avoid client progress/integrity mismatch.
 }
 
 type mwebCollection struct {
@@ -395,17 +398,21 @@ func sanitizeDreaminaMediaURL(raw string) string {
 
 func sanitizeMediaURLWithPolicy(raw string, suffixes []string, patterns []*regexp.Regexp) string {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || len(trimmed) > 4096 || unified.MediaURL(trimmed) != trimmed {
+	if trimmed == "" || len(trimmed) > 4096 || strings.ContainsRune(trimmed, '\\') || unified.MediaURL(trimmed) != trimmed {
 		return ""
 	}
 	u, err := url.Parse(trimmed)
-	if err != nil || u.User != nil || u.Opaque != "" || strings.ToLower(u.Scheme) != "https" {
+	if err != nil || u.User != nil || u.Opaque != "" || strings.HasSuffix(u.Host, ":") || strings.ToLower(u.Scheme) != "https" {
 		return ""
 	}
 	if port := u.Port(); port != "" && port != "443" {
 		return ""
 	}
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	rawHost := strings.ToLower(u.Hostname())
+	if strings.HasSuffix(rawHost, "..") {
+		return ""
+	}
+	host := strings.TrimSuffix(rawHost, ".")
 	if host == "" || host == "localhost" || host == "jimeng.jianying.com" || host == "jianying.com" || host == "jimeng.com" || host == "dreamina.capcut.com" {
 		return ""
 	}
@@ -425,6 +432,15 @@ func sanitizeMediaURLWithPolicy(raw string, suffixes []string, patterns []*regex
 	return ""
 }
 
+func firstValidJimengMediaURL(candidates ...string) string {
+	for _, raw := range candidates {
+		if clean := sanitizeJimengMediaURL(raw); clean != "" {
+			return clean
+		}
+	}
+	return ""
+}
+
 func extractByteDanceExpiryRFC3339(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -436,7 +452,7 @@ func extractByteDanceExpiryRFC3339(rawURL string) string {
 		}
 	}
 	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
-	if len(segs) >= 2 && hex8SegmentPattern.MatchString(segs[1]) {
+	if len(segs) >= 2 && hex32SegmentPattern.MatchString(segs[0]) && hex8SegmentPattern.MatchString(segs[1]) {
 		if ts, parseErr := strconv.ParseInt(segs[1], 16, 64); parseErr == nil && ts >= minValidUnixTime && ts <= maxValidUnixTime {
 			return time.Unix(ts, 0).UTC().Format(time.RFC3339)
 		}
@@ -504,6 +520,7 @@ type videoCandidate struct {
 	durationMS  int64
 	sizeBytes   int64
 	bitrateBPS  int64
+	hasAudio    *bool
 	watermarked bool
 	priority    int // higher is preferred
 }
@@ -522,7 +539,9 @@ func collectJimengVideoCandidates(et int, mwebItem *mwebEffectItem, commEntry *c
 	seenURL := map[string]bool{}
 
 	defaultDurMS := int64(0)
+	var workHasAudio *bool
 	if mwebItem != nil && mwebItem.Video != nil {
+		workHasAudio = mwebItem.Video.HasAudio
 		if mwebItem.Video.DurationMS > 0 {
 			defaultDurMS = mwebItem.Video.DurationMS
 		} else if mwebItem.Video.Duration > 0 {
@@ -593,6 +612,7 @@ func collectJimengVideoCandidates(et int, mwebItem *mwebEffectItem, commEntry *c
 				durationMS:  safeDurationMS(ov.Duration * 1000),
 				sizeBytes:   ov.Size,
 				bitrateBPS:  ov.Bitrate,
+				hasAudio:    workHasAudio,
 				watermarked: wm,
 				priority:    prio,
 			})
@@ -606,6 +626,12 @@ func collectJimengVideoCandidates(et int, mwebItem *mwebEffectItem, commEntry *c
 		sort.Strings(tvKeys)
 		for _, k := range tvKeys {
 			r := mv.TranscodedVideo[k]
+			cleanPrimary := sanitizeJimengMediaURL(r.VideoURL)
+			if cleanPrimary == "" {
+				// Never borrow commOriginURL under an empty/invalid mweb stub, which
+				// would drop commOriginMeta's real dimensions, fps, and size.
+				continue
+			}
 			wm := isWatermarkedLogoType(r.LogoType) || isWatermarkedMetaKey(k)
 			isOriginKey := strings.EqualFold(k, "origin") || strings.EqualFold(r.Definition, "origin")
 			prio := 60
@@ -619,7 +645,7 @@ func collectJimengVideoCandidates(et int, mwebItem *mwebEffectItem, commEntry *c
 			if wm {
 				prio -= 40
 			}
-			urls := []string{r.VideoURL}
+			urls := []string{cleanPrimary}
 			// On 8011, attach comm origin as backup CDN route for the identical origin file.
 			if isOriginKey && !wm && et == 8011 && commOriginURL != "" {
 				urls = append(urls, commOriginURL)
@@ -634,6 +660,7 @@ func collectJimengVideoCandidates(et int, mwebItem *mwebEffectItem, commEntry *c
 				durationMS:  safeDurationMS(r.Duration * 1000),
 				sizeBytes:   r.Size,
 				bitrateBPS:  r.Bitrate,
+				hasAudio:    workHasAudio,
 				watermarked: wm,
 				priority:    prio,
 			})
@@ -670,6 +697,7 @@ func collectJimengVideoCandidates(et int, mwebItem *mwebEffectItem, commEntry *c
 					durationMS:  vm.DurationMS,
 					sizeBytes:   vm.Size,
 					bitrateBPS:  vm.Bitrate,
+					hasAudio:    workHasAudio,
 					watermarked: wm,
 					priority:    prio,
 				})
@@ -685,7 +713,22 @@ func collectJimengVideoCandidates(et int, mwebItem *mwebEffectItem, commEntry *c
 				durationMS: commOriginMeta.DurationMS,
 				sizeBytes:  commOriginMeta.Size,
 				bitrateBPS: commOriginMeta.Bitrate,
+				hasAudio:   workHasAudio,
 				priority:   85,
+			})
+		}
+		if len(out) == 0 && cm.VideoInfo != nil && cm.VideoInfo.PlayURL != "" {
+			addCandidate(videoCandidate{
+				key:        "comm-play",
+				label:      buildVideoLabel(cm.Width, cm.Height, "", false),
+				urls:       []string{cm.VideoInfo.PlayURL},
+				width:      cm.Width,
+				height:     cm.Height,
+				fps:        cm.FPS,
+				durationMS: cm.VideoInfo.VideoDurationMS,
+				sizeBytes:  cm.VideoInfo.Size,
+				hasAudio:   workHasAudio,
+				priority:   35,
 			})
 		}
 		if len(out) == 0 && cm.VideoURL != "" {
@@ -697,6 +740,7 @@ func collectJimengVideoCandidates(et int, mwebItem *mwebEffectItem, commEntry *c
 				height:     cm.Height,
 				fps:        cm.FPS,
 				durationMS: cm.DurationMS,
+				hasAudio:   workHasAudio,
 				priority:   30,
 			})
 		}
@@ -758,16 +802,20 @@ func formatJimengCN(mwebItem *mwebEffectItem, commEntry *commCreativeEntry, item
 	rootCover := extractJimengCover(mwebItem, commEntry)
 
 	items := unified.Array{}
+	totalGroupCount := 0
+	itemsTruncated := false
 	isCollection := et == 109 || (mwebItem != nil && mwebItem.Collection != nil && len(mwebItem.Collection.ItemList) > 0)
 	isImageWork := et == 9 || isCollection || (commEntry != nil && commEntry.Image != nil && (mwebItem == nil || mwebItem.Video == nil))
 
 	if isImageWork {
-		items = buildJimengImageItems(mwebItem, commEntry, sourceURL)
+		items, totalGroupCount, itemsTruncated = buildJimengImageItems(mwebItem, commEntry, sourceURL)
 	}
 	if len(items) == 0 {
 		vCands := collectJimengVideoCandidates(et, mwebItem, commEntry)
 		if len(vCands) > 0 {
 			items = append(items, buildVideoItem(vCands, rootCover, 1, sourceURL))
+			totalGroupCount = len(items)
+			itemsTruncated = false
 		}
 	}
 	if len(items) == 0 {
@@ -809,32 +857,48 @@ func formatJimengCN(mwebItem *mwebEffectItem, commEntry *commCreativeEntry, item
 		for _, it := range items {
 			itemIDs = append(itemIDs, unified.Str(unified.Map(it)["id"]))
 		}
+		if totalGroupCount < len(items) {
+			totalGroupCount = len(items)
+		}
 		data["groups"] = unified.Array{
 			unified.Object{
 				"id":          "album",
 				"kind":        "album",
 				"item_ids":    itemIDs,
-				"total_count": int64(len(items)),
-				"complete":    true,
+				"total_count": int64(totalGroupCount),
+				"complete":    !itemsTruncated,
 			},
 		}
 	}
 
-	return unified.FinalizeData(data, now)
+	env := unified.FinalizeData(data, now)
+	if itemsTruncated {
+		env["warnings"] = unified.Array{
+			unified.Object{
+				"code":    "ITEMS_TRUNCATED",
+				"message": "该即梦图集包含超过 50 张图片，已按顺序保留前 50 张",
+			},
+		}
+	}
+	return env
 }
 
-func buildJimengImageItems(mwebItem *mwebEffectItem, commEntry *commCreativeEntry, sourceURL string) unified.Array {
+func buildJimengImageItems(mwebItem *mwebEffectItem, commEntry *commCreativeEntry, sourceURL string) (unified.Array, int, bool) {
 	items := unified.Array{}
 	seenURL := map[string]bool{}
+	totalCount := 0
+	truncated := false
 	appendSpec := func(rawURL string, w, h int64, formatHint string) {
-		if len(items) >= maxJimengItems {
-			return
-		}
 		clean := sanitizeJimengMediaURL(rawURL)
 		if clean == "" || seenURL[clean] {
 			return
 		}
 		seenURL[clean] = true
+		totalCount++
+		if len(items) >= maxJimengItems {
+			truncated = true
+			return
+		}
 		items = append(items, buildImageItem(clean, w, h, formatHint, len(items)+1, sourceURL))
 	}
 
@@ -858,11 +922,14 @@ func buildJimengImageItems(mwebItem *mwebEffectItem, commEntry *commCreativeEntr
 			if sub.Resource == nil {
 				continue
 			}
-			u := firstNonEmpty(sub.Resource.OriginURL, sub.Resource.ImageURL, sub.Resource.URL)
+			u := firstValidJimengMediaURL(sub.Resource.OriginURL, sub.Resource.ImageURL, sub.Resource.URL)
+			if u == "" {
+				continue
+			}
 			appendSpec(u, sub.Resource.Width, sub.Resource.Height, sub.Resource.Format)
 		}
 	}
-	return items
+	return items, totalCount, truncated
 }
 
 func formatDreaminaLanding(landing *dreaminaShareLanding, itemID, sourceURL string, now int64) unified.Object {
@@ -912,6 +979,7 @@ func formatDreaminaLanding(landing *dreaminaShareLanding, itemID, sourceURL stri
 		ogTitle = landing.Data.PageInfo.OgCard.Title
 	}
 	title := firstNonEmpty(ogTitle, cr.Description.String(), "Dreamina Work")
+	displayTitle := truncateRunes(title, 120)
 	contentID := firstNonEmpty(meta.VideoID, itemID)
 
 	data := unified.Object{
@@ -919,11 +987,11 @@ func formatDreaminaLanding(landing *dreaminaShareLanding, itemID, sourceURL stri
 		"content_id":      contentID,
 		"source_url":      sourceURL,
 		"refresh_url":     "/api/parse?schema_version=1.0&url=" + unified.RFC3986Query(sourceURL),
-		"title":           truncateRunes(title, 120),
+		"title":           displayTitle,
 		"items":           items,
 		"default_item_id": unified.Str(unified.Map(items[0])["id"]),
 	}
-	if desc := strings.TrimSpace(cr.Description.String()); desc != "" && desc != title {
+	if desc := strings.TrimSpace(cr.Description.String()); desc != "" && desc != displayTitle {
 		data["description"] = desc
 	}
 	if cover != nil {
@@ -954,7 +1022,7 @@ func formatDreaminaLanding(landing *dreaminaShareLanding, itemID, sourceURL stri
 func buildVideoItem(cands []videoCandidate, cover unified.Object, index int, sourceURL string) unified.Object {
 	variants := make(unified.Array, 0, len(cands))
 	var durMS int64
-	for _, c := range cands {
+	for candIdx, c := range cands {
 		if durMS == 0 && c.durationMS > 0 {
 			durMS = c.durationMS
 		}
@@ -962,23 +1030,34 @@ func buildVideoItem(cands []videoCandidate, cover unified.Object, index int, sou
 			"container": "mp4",
 			"extension": "mp4",
 			"mime_type": "video/mp4",
-			"has_audio": true,
-			"evidence":  "upstream",
+		}
+		hasTechnical := false
+		if c.hasAudio != nil {
+			meta["has_audio"] = *c.hasAudio
+			hasTechnical = true
 		}
 		if c.width > 0 {
 			meta["width"] = c.width
+			hasTechnical = true
 		}
 		if c.height > 0 {
 			meta["height"] = c.height
+			hasTechnical = true
 		}
 		if c.durationMS > 0 {
 			meta["duration_ms"] = c.durationMS
+			hasTechnical = true
 		}
 		if c.fps > 0 && !math.IsNaN(c.fps) && !math.IsInf(c.fps, 0) {
 			meta["fps"] = c.fps
+			hasTechnical = true
 		}
 		if c.bitrateBPS > 0 {
 			meta["bitrate_bps"] = c.bitrateBPS
+			hasTechnical = true
+		}
+		if hasTechnical {
+			meta["evidence"] = "upstream"
 		}
 		sources := make(unified.Array, 0, len(c.urls))
 		for idx, rawURL := range c.urls {
@@ -997,7 +1076,10 @@ func buildVideoItem(cands []videoCandidate, cover unified.Object, index int, sou
 			sources = append(sources, src)
 		}
 		variants = append(variants, unified.Object{
-			"id":       "mp4-" + shortHash(c.urls[0]),
+			// Encode deterministic priority rank prefix so unified.FinalizeData's
+			// lexical same-resolution tie-breaker preserves parser preference order
+			// instead of falling back to SHA-256 hash lottery.
+			"id":       fmt.Sprintf("mp4-%02d-%s", candIdx+1, shortHash(c.urls[0])),
 			"label":    c.label,
 			"metadata": meta,
 			"delivery": unified.Object{

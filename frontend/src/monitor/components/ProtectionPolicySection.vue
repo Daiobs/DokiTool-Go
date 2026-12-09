@@ -183,7 +183,7 @@ const runtimePolicyRows = computed<RuntimePolicyRow[]>(() => {
         <div class="mon-card__title-group">
           <h2 class="mon-card__title">平台熔断状态（只读）</h2>
           <span class="mon-card__subtitle">
-            仅实时展示 16 核心平台及长尾链路的上游故障保护状态，公网零写接口
+            仅实时展示 18 核心平台及长尾链路的上游故障保护状态，公网零写接口
           </span>
         </div>
         <div class="mon-cb-summary">

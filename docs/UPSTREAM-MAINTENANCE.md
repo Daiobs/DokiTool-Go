@@ -1,6 +1,6 @@
 # 上游来源与运行时锁定维护
 
-> **架构说明**：DokiTool 早期源自 PHP 后端与 Vue 3/Vite 前端的初始快照整合，现已由 Go 后端（`backend/`，统一媒体 v1 `schema_version=1.0`、16 核心平台 + 可选长尾具名提取器）全面接管；历史 PHP 后端源码已永久封存于标签 `archive/php-oracle-final`（见 [HISTORY.md](HISTORY.md)）。本文档前半部分保留原始上游归属与许可证记录，后半部分说明现役 `DokiTool-Go` 运行时（`yt-dlp`、`Deno`、`yt-dlp/ejs`）的锁定与升级流程。
+> **架构说明**：DokiTool 早期源自 PHP 后端与 Vue 3/Vite 前端的初始快照整合，现已由 Go 后端（`backend/`，统一媒体 v1 `schema_version=1.0`、18 核心平台 + 可选长尾具名提取器）全面接管；历史 PHP 后端源码已永久封存于标签 `archive/php-oracle-final`（见 [HISTORY.md](HISTORY.md)）。本文档前半部分保留原始上游归属与许可证记录，后半部分说明现役 `DokiTool-Go` 运行时（`yt-dlp`、`Deno`、`yt-dlp/ejs`）的锁定与升级流程。
 
 ## 一、原始上游来源与版权归属（历史基线留存）
 
@@ -17,7 +17,7 @@
 
 公开仓库仅收录可审查的源码、依赖锁定与许可声明、离线回归测试及脱敏运维/架构文档：
 
-- **现役核心平台真值源**：`backend/config/platforms.json` 注册全部 16 个核心平台（11 默认 + 5 `optional`），可选通过 `DOKITOOL_YTDLP_GENERIC_ENABLED` 启用受控 Tier-2 具名提取器隔离池（严禁盲抓 `generic`）；新平台准入流程见 [PLATFORM-ARCHITECTURE.md](PLATFORM-ARCHITECTURE.md)。
+- **现役核心平台真值源**：`backend/config/platforms.json` 注册全部 18 个核心平台（13 默认 + 5 `optional`），可选通过 `DOKITOOL_YTDLP_GENERIC_ENABLED` 启用受控 Tier-2 具名提取器隔离池（严禁盲抓 `generic`）；新平台准入流程见 [PLATFORM-ARCHITECTURE.md](PLATFORM-ARCHITECTURE.md)。
 - **严格排除项**：绝不纳入真实 Cookie、账号凭据、API Token、私有环境文件、服务器地址或个人运维记录；开放媒体代理、Cookie 主页入口与非受控代理脚本均不属于本项目范围。
 
 ## 三、现役 Go 期上游运行时锁定与升级（`yt-dlp` / `Deno` / `yt-dlp/ejs`）

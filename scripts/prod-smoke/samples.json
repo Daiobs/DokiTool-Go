@@ -120,12 +120,12 @@
       "server_parse": "egress_restricted"
     },
     "jimeng": {
-      "url": "https://jimeng.jianying.com/ai-tool/work-detail/7000000000000000001",
+      "url": "https://jimeng.jianying.com/ai-tool/work-detail/7713978560788221246",
       "pool": "parse",
       "tier": "tier_a"
     },
     "doubao": {
-      "url": "https://www.doubao.com/thread/x00000000000000000000000000000001",
+      "url": "https://www.doubao.com/thread/aef4c7a4c78c2",
       "pool": "parse",
       "tier": "tier_a"
     },

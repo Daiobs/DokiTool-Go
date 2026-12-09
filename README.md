@@ -96,7 +96,7 @@ flowchart LR
     Agent -. "无 Cookie + IP Pinning 直连" .-> CDN
 ```
 
-- **浏览器/客户端直连 CDN，服务端仅解析**：Go 后端只处理输入校验、平台解析与统一契约 `schema_version=1.0` 输出；音视频与图片字节由用户端或官方扩展直接拉取，**全站 16 核心平台坚持零服务端媒体流中转**（防盗链视频通过扩展隔离 DNR 规则零 Cookie 直下）。
+- **浏览器/客户端直连 CDN，服务端仅解析**：Go 后端只处理输入校验、平台解析与统一契约 `schema_version=1.0` 输出；音视频与图片字节由用户端或官方扩展直接拉取，**全站 18 核心平台坚持零服务端媒体流中转**（防盗链视频通过扩展隔离 DNR 规则零 Cookie 直下）。
 - **运行态版本单源同步**：前端与扩展共享 `frontend/src/core/extensionReleaseMeta.json` 与线上 `/helper/extension-version.json`（含 `version`、`extensionId` 与 ZIP `sha256`），长驻未刷新的 Web 页面打开下载弹窗或切回前台即可实时感知新版本并准确区分「2 步覆盖升级」与「3 步全新安装」。
 
 ---
@@ -151,13 +151,13 @@ make build             # 本地构建：注入 Commit SHA 的 Go 双二进制 + 
 
 ---
 
-## 🌐 平台支持范围（16 核心平台 + 1000+ 长尾站点）
+## 🌐 平台支持范围（18 核心平台 + 1000+ 长尾站点）
 
-- **核心目录 SSOT**：`backend/config/platforms.json`（唯一内嵌 16 平台真值表，同步驱动后端路由、CLI 导出、OpenAPI 与前端平台快照）。
+- **核心目录 SSOT**：`backend/config/platforms.json`（唯一内嵌 18 平台真值表，同步驱动后端路由、CLI 导出、OpenAPI 与前端平台快照）。
 - **Tier-2 长尾兜底**：启用 `DOKITOOL_YTDLP_GENERIC_ENABLED=true` 后，`GET /api/parse` 在 `platform=all`（或省略）模式下可将合法公网长尾链接路由至独立 `PARSE_GENERIC` 隔离池（覆盖 Vimeo、Twitch、Reddit、SoundCloud 等 1000+ 具名提取器，严格禁用盲抓 `generic`）。
 
 <details>
-<summary><strong>点击展开：16 个核心平台链接形式、交付方式与已知限制明细表</strong></summary>
+<summary><strong>点击展开：18 个核心平台链接形式、交付方式与已知限制明细表</strong></summary>
 
 | 平台 | 支持媒体类型 | 接受的链接形式（含短链与域名归一化） | 交付方式与已知限制 |
 | --- | --- | --- | --- |
@@ -172,6 +172,8 @@ make build             # 本地构建：注入 Commit SHA 的 Go 双二进制 + 
 | 最右（`zuiyou`） | 视频 / 图片 | `izuiyou.com`、`share.xiaochuankeji.cn` | 线上关闭视频 `tbvideo` 改写，视频通过「打开源链接」手动保存；图片支持直下与打包 |
 | Pinterest（`pinterest`） | 视频 / 图片 | `pinterest.com` / 区域子域 `/pin/<id>`、`pin.it/<code>` | 原生 Go 零 Cookie 解析，支持静图、MP4 视频与 Story Pin 图集；`v1.pinimg.com` 自适应 HLS 视频可由扩展 `Offscreen` + `Mediabunny` 无损封装 MP4；无扩展时 `*.pinimg.com` 静图/单文件支持新标签页保存 |
 | TikTok（`tiktok`） | 视频 / 图片 | `tiktok.com`（`/@user/video/<id>`、`/@user/photo/<id>`、`/share/`、`m.tiktok.com`）、`vm`/`vt.tiktok.com` | **Chrome 扩展 `v0.1.0+` 零 Cookie 协同解析（`tiktok_parse` → `POST /api/tiktok/finalize`）**，并保留服务端原生 `GET /api/parse`；图文与配乐纯 Web 直下，防盗链视频（`browser_fetch: "blocked"`）由扩展 DNR Rule `1009` 零中转直下 |
+| 即梦（`jimeng`） | 视频 / 图片 | `jimeng.jianying.com`（`/s/` 短链、`/ai-tool/work-detail/<id>`、`/activities/`）、`dreamina.capcut.com`（`/activities/share/mproject?id=...`） | 原生 Go 零 Cookie 解析，覆盖国内 5 类公开作品（8011/210/53/9/109）与海外 Dreamina 分享页；原画 PNG / 最高画质 MP4 纯 Web 无 Referer 直下（免扩展），原字节保留平台原生元数据 |
+| 豆包（`doubao`） | 视频 / 图片 | `doubao.com` / `www.doubao.com` 的公开 `/thread/<token>` 分享页 | 原生 Go 公开 L0 API 解析与双形态 SSR 回退，仅提取 AI 生成成品（严格隔离用户上传参考图），按需单请求局部匿名 `ttwid` 刷新视频/冷节点链接；纯 Web 无 Referer 直下（免扩展），不支持私密或企业内部分享 |
 | X（`x`） | 视频 / 图片 | `x.com`、`twitter.com`（状态页、`/photo/<N>`、`/video/<N>`）、`t.co`（受控单跳） | 纯文字推文返回 `NO_MEDIA`；内置 `DRMConfirmed` 格式守门；`video.twimg.com` 自适应 HLS 支持扩展 `Offscreen` 无损封装 MP4；受限推文（`TweetTombstone`）需启用 `-x-tombstone-fallback=fxtwitter` |
 | YouTube（`youtube`） | 视频 / 字幕 | `youtube.com`（`www.`、`m.`、`music.` 的 `/watch`、`/shorts/`、`/live/`、`/embed/`）、`youtu.be` | **使用 Chrome MV3 官方扩展 `v0.1.14` 本地解析、4K60 无损合流与双语字幕导出**（独立油猴脚本及历史 `GM_xmlhttpRequest` 运行时兼容壳均已退役归档至 `archive/youtube-userscript-final`） |
 | Instagram（`instagram`） | 视频 / 图片 | `instagram.com`（`www.`、`m.`）、`instagr.am`（`/p/`、`/reel/`、`/reels/`、`/tv/`） | 支持渐进式视频、图集与 DASH 分离流（扩展无损合流）；不支持 Stories（`/stories/`）及私密/需登录帖（返回 `UPSTREAM_BLOCKED`） |
@@ -184,7 +186,7 @@ make build             # 本地构建：注入 Commit SHA 的 Go 双二进制 + 
 
 ## 📊 监控大盘与运维热配置
 
-- **宽屏只读监控面板（`/monitor`）**：纯原生 SVG + CSS 渲染（零第三方图表库、严格 `noindex`、零写入端点），需携带 `owner` 角色 Bearer Token 查询 `GET /api/stats` 与 `GET /api/monitor/patrol`；令牌仅存页面内存或可选单标签页 `sessionStorage`（绝不写入 `localStorage` / Cookie / URL 参数）。集中展示 **10 大只读观测区块**：核心指标卡、11 项脱敏运行开关与准入/`yt-dlp` 分舱水位、YouTube 助手状态、TikTok 风控观测、上海节点遥测、16 平台熔断器与热策略、近 30 天日趋势 / 近 24 小时时趋势、平台健康度排行、低频宿主机巡检快照（Patrol）与多 Key 统计表。
+- **宽屏只读监控面板（`/monitor`）**：纯原生 SVG + CSS 渲染（零第三方图表库、严格 `noindex`、零写入端点），需携带 `owner` 角色 Bearer Token 查询 `GET /api/stats` 与 `GET /api/monitor/patrol`；令牌仅存页面内存或可选单标签页 `sessionStorage`（绝不写入 `localStorage` / Cookie / URL 参数）。集中展示 **10 大只读观测区块**：核心指标卡、11 项脱敏运行开关与准入/`yt-dlp` 分舱水位、YouTube 助手状态、TikTok 风控观测、上海节点遥测、18 平台熔断器与热策略、近 30 天日趋势 / 近 24 小时时趋势、平台健康度排行、低频宿主机巡检快照（Patrol）与多 Key 统计表。
 - **`SIGHUP` 无损热重载**：配置 `DOKITOOL_API_KEYS_FILE` 或 `DOKITOOL_RUNTIME_CONFIG_FILE` 后，执行 `kill -HUP <PID>` 或 `systemctl reload dokitool-go` 即可原地热更新多角色密钥、分舱并发、单平台熔断与 `disabled_platforms` 秒级止血策略，新配置校验失败自动回退保留原内存策略。
 
 <details>
@@ -208,7 +210,7 @@ make build             # 本地构建：注入 Commit SHA 的 Go 双二进制 + 
 ## 🛡️ 安全与隐私红线
 
 - **零 Cookie 与逐跳防 SSRF**：服务端与三端客户端均不采集或转发平台账号 Cookie；服务端出站请求执行逐跳公网 IP 绑定拨号、标准端口校验与跨站或 `https -> http` 重定向强制剥离敏感头，`tools/dokitool-agent` 与示例批量下载器进一步在逐跳重验与公网 IP 绑定拨号基础上直接阻断 `https -> http` 降级（拦截回环、私网、链路本地与云元数据地址）。
-- **零服务端媒体中转**：全站 16 个核心平台全部坚持零服务端媒体流中转；音视频、图片与字幕字节均由用户端或官方扩展零 Cookie 直连上游 CDN 拉取（历史 `/api/media/weibo` 已在 `v4.6.0` 退役）。
+- **零服务端媒体中转**：全站 18 个核心平台全部坚持零服务端媒体流中转；音视频、图片与字幕字节均由用户端或官方扩展零 Cookie 直连上游 CDN 拉取（历史 `/api/media/weibo` 已在 `v4.6.0` 退役）。
 - **Chrome MV3 最小权限隔离**：零 `content_scripts`、零 `<all_urls>`、零 `cookies` 权限；客户端解析域权限（`CLIENT_PARSE_PAGE_HOST_PERMISSIONS`，包含 TikTok 与 YouTube 解析页域名）与媒体下载白名单（`isWhitelistedMediaUrl`）物理隔离；11 条动态 DNR 规则（YouTube Rule `1001–1002`、微博 Rule `1003`、B 站国内 Rule `1004`、通用 CDN 剥离 Rule `1005`、海外 Akamai UPOS 窄匹配 Rule `1006–1008`、TikTok 媒体 Rule `1009` 与解析 XHR Rule `1010–1011`）严格限定 `initiatorDomains: [chrome.runtime.id]`；本机调试回环地址采用宿主级可选回环授权 + 应用层单端口精确源站隔离并在切换源站时自动回收；被动落盘执行严格安全后缀白名单。
 - **Agent 与运维脚本边界**：`tools/dokitool-agent` 默认只读 MCP、下载默认 `overwrite=False`（原子 `os.link` 防静默覆盖）、字幕与多轨解析带深度/字节/墙钟上限；阶段二无头验收工具 `stage2_browser.mjs` 强制 `--headless=new`、`--remote-debugging-pipe` 私有管道与 Fail-Closed 脱敏扫描。
 - **供应链与生产治理**：`yt-dlp`、`Deno` 与 `yt-dlp/ejs` 全仓 6 处锁定文件 SHA-256 强门禁、GitHub Actions 40 位 commit SHA 引脚、npm SRI 禁弱 `sha1-`、`.github/workflows/release-build.yml`（显式 `workflow_dispatch` on `refs/heads/main`）静态 `CGO_ENABLED=0` + OpenSSH Ed25519 离线清单签名 / SLSA v1 构件溯源；**合入 `main` 不自动上线，一切生产变更基于经加密验签的正式 Release（`release-manifest.json`）受控执行**。
@@ -222,7 +224,7 @@ make build             # 本地构建：注入 Commit SHA 的 Go 双二进制 + 
 | **L1 离线契约 & 单测** | Go `-race` 全量包单测、统一 Schema v1、OpenAPI 3.1.0、6 文件运行时锁、SSOT 全栈一致性门禁（含文档内链/锚点与事实对账）、供应链离线审计、前端全量单测、架构边界零环检与双层首屏体积预算（`120 KB` 软告警 / `150 KB` 硬阻断 + `npm run bench:load-perf`） | `make test` · `make check` · `.github/workflows/ci.yml` |
 | **L2 无头浏览器 E2E** | 真实 `--headless=new` Chrome（`--remote-debugging-pipe`）加载扩展与 SW：水合、主题、桥接握手、OPFS 合流、文件名冲突对抗、黄金任务验收、零残余进程 `RESIDUAL_CHROME=0` | `make golden-tasks` · `scripts/test-extension-e2e.mjs` · `scripts/test-download-browser.mjs` · `scripts/prod-smoke/test_stage2_browser.mjs` |
 | **L3 定时线上巡检** | 每日 `yt-dlp` / `Deno` / `yt-dlp/ejs` 正式版监控（`upstream-watch.yml`）+ 每 12 小时零权限 Deno/EJS `tv`+`main` 变体与只读接口低噪 Canary（`upstream-canary.yml`）+ 宿主机低频离峰 Patrol（`patrol.py`） | `scripts/check-upstream-updates.py` · `scripts/check-upstream-canary.py` · `scripts/prod-smoke/patrol.py` |
-| **L4 发布后生产验收** | 阶段一服务端/静态全量 SHA-256 + 16 平台 API 冒烟（`smoke.py`）+ 阶段二零修改官方扩展无头 Chrome 复测（`stage2_browser.mjs`） | `scripts/prod-smoke/smoke.py` · `scripts/prod-smoke/stage2_browser.mjs` · [docs/RELEASE-RECEIPT.md](docs/RELEASE-RECEIPT.md) |
+| **L4 发布后生产验收** | 阶段一服务端/静态全量 SHA-256 + 18 平台 API 冒烟（`smoke.py`）+ 阶段二零修改官方扩展无头 Chrome 复测（`stage2_browser.mjs`） | `scripts/prod-smoke/smoke.py` · `scripts/prod-smoke/stage2_browser.mjs` · [docs/RELEASE-RECEIPT.md](docs/RELEASE-RECEIPT.md) |
 
 <details>
 <summary><strong>点击展开：仓库目录结构</strong></summary>

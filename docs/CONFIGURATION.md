@@ -280,7 +280,7 @@
     - 微博自 `v4.6.0` 起对所有匿名与鉴权角色统一输出原始 CDN 直链（`browser_fetch: "blocked"`）并接入进程内解析缓存，不再签发服务端中转票据。
   - `enabled`（可选布尔值，省略时默认 `true`）：设为 `false` 时立即停用该密钥的鉴权能力（携带已停用密钥的请求按无效凭据返回 HTTP `401` 并扣减匿名单 IP 突发桶），但该密钥条目仍以 `enabled: false` 展示在 `/api/stats` 的 `data.api_keys` 中。
   - `slow_concurrency`（可选整数）：慢解析子并发上限（覆盖依赖外部提取器的海外慢解析平台、第二级通用具名提取器兜底以及未命中缓存的 YouTube 助手接口），必须满足 `0 <= slow_concurrency <= concurrency`（`0` 表示不单独设子上限，共享 `concurrency`）。队列唤醒采用非队头阻塞（non-HOL-blocking）机制：当慢解析子并发满载而总并发仍有空余时，排在后面的国内纯 Go 快解析请求可直接越过等待中的慢解析请求立即获槽执行。
-  - `platforms`（可选字符串数组）：按密钥限制允许访问的平台白名单。省略或空数组表示允许全部已启用平台（含已开启的第二级通用具名提取器兜底）；非空时每个元素须属于 16 个内置平台 ID（`douyin`、`bilibili`、`weibo`、`toutiao`、`kuaishou`、`pipixia`、`pipigx`、`zuiyou`、`xiaohongshu`、`pinterest`、`tiktok`、`x`、`youtube`、`instagram`、`facebook`、`tumblr`）或内部通用兜底作用域标识 `"ytdlp_generic"`，禁止重复或未知平台名。未包含 `"ytdlp_generic"` 的非空白名单密钥会拒绝第二级通用兜底请求；请求未授权平台或作用域时（无论缓存命中与否）一律返回 HTTP `403`（`code: "FORBIDDEN"`，`retryable: false`）。`"ytdlp_generic"` 仅用于内部路由与鉴权范围，绝不会出现在 `/api/platforms` 或响应的 `data.platform` 中。
+  - `platforms`（可选字符串数组）：按密钥限制允许访问的平台白名单。省略或空数组表示允许全部已启用平台（含已开启的第二级通用具名提取器兜底）；非空时每个元素须属于 18 个内置平台 ID（`douyin`、`bilibili`、`weibo`、`toutiao`、`kuaishou`、`pipixia`、`pipigx`、`zuiyou`、`xiaohongshu`、`pinterest`、`tiktok`、`jimeng`、`doubao`、`x`、`youtube`、`instagram`、`facebook`、`tumblr`）或内部通用兜底作用域标识 `"ytdlp_generic"`，禁止重复或未知平台名。未包含 `"ytdlp_generic"` 的非空白名单密钥会拒绝第二级通用兜底请求；请求未授权平台或作用域时（无论缓存命中与否）一律返回 HTTP `403`（`code: "FORBIDDEN"`，`retryable: false`）。`"ytdlp_generic"` 仅用于内部路由与鉴权范围，绝不会出现在 `/api/platforms` 或响应的 `data.platform` 中。
 
 ### 3. 角色默认值与参数合法范围
 
@@ -333,7 +333,7 @@
 | `circuit_breaker.failure_rate_threshold` | `0.6` | `(0.0, 1.0]` | 滑动窗口失败率熔断阈值 |
 | `circuit_breaker.open_duration` | `"30s"` | `5s..600s` | 熔断打开后进入 `half_open` 探活前的冷却时长 |
 | `circuit_breaker.half_open_max_probes` | `2` | `1..16` | `half_open` 状态下允许并发放行的探活请求上限 |
-| `circuit_breaker.disabled_platforms` | `[]` | 16 核心平台 ID 或 `"ytdlp_generic"` | 手动强制紧急下线列表（自动去重；即使 `enabled: false` 也生效；热重载时立即清理该平台存量缓存，并在查缓存前直接拦截返回 `503` 快速失败，绝不返回 `fresh` 或 `stale` 缓存） |
+| `circuit_breaker.disabled_platforms` | `[]` | 18 核心平台 ID 或 `"ytdlp_generic"` | 手动强制紧急下线列表（自动去重；即使 `enabled: false` 也生效；热重载时立即清理该平台存量缓存，并在查缓存前直接拦截返回 `503` 快速失败，绝不返回 `fresh` 或 `stale` 缓存） |
 | `cache.youtube_parse_ttl` | `"120s"` | `0s..600s` | YouTube 服务端 `/api/parse` 缓存上限（受 `earliest_expires_at - 60s` 收缩；`"0s"` 可一键停用 YouTube 服务端缓存） |
 | `cache.stale_if_error_ttl` | `"600s"` | `0s..3600s` | `stale-if-error` 过期兜底窗口（铁律：含 `expires_at` 的响应硬顶绝不超过 `earliest_expires_at - 15s`；`"0s"` 关闭） |
 | `cache.upstream_blocked_neg_ttl` | `"5s"` | `0s..60s` | `UPSTREAM_BLOCKED` 短负缓存时长（`"0s"` 关闭；负缓存绝不作为过期兜底返回） |
