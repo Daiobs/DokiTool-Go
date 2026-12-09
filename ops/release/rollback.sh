@@ -1115,7 +1115,7 @@ else:
             )
             sys.exit(1)
         if checked_cnt == 0 or status == "skipped_all_disabled":
-            if expected_platforms > 11:
+            if expected_platforms > 13:
                 print(
                     f"Error: EXPECTED_PLATFORMS={expected_platforms} expects yt-dlp platforms, but rollback target offline preflight checked 0 components ({summary}); aborting rollback before cutover.",
                     file=sys.stderr,

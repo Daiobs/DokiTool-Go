@@ -406,8 +406,8 @@ if [ "$BINARY_NAME" != "dokitool" ] && [ "$BINARY_NAME" != "dokitool-go" ]; then
   exit 2
 fi
 
-# Compatibility minimum smoke floor (9 legacy core platforms); production runs 16 core platforms
-# and should configure EXPECTED_PLATFORMS=16 (or DOKITOOL_EXPECTED_PLATFORMS=16) in release.conf.
+# Compatibility minimum smoke floor (9 legacy core platforms); production runs 18 core platforms
+# and should configure EXPECTED_PLATFORMS=18 (or DOKITOOL_EXPECTED_PLATFORMS=18) in release.conf.
 MIN_PLATFORMS="${DOKITOOL_MIN_PLATFORMS:-${CONF_MIN_PLATFORMS:-9}}"
 EXPECTED_PLATFORMS="${DOKITOOL_EXPECTED_PLATFORMS:-${CONF_EXPECTED_PLATFORMS:-}}"
 EXPECT_YOUTUBE_HELPER_RAW="${DOKITOOL_EXPECT_YOUTUBE_HELPER:-${CONF_EXPECT_YOUTUBE_HELPER:-auto}}"
@@ -1218,7 +1218,7 @@ else:
             )
             sys.exit(1)
         if checked_cnt == 0 or status == "skipped_all_disabled":
-            if expected_platforms > 11:
+            if expected_platforms > 13:
                 print(
                     f"Error: EXPECTED_PLATFORMS={expected_platforms} expects yt-dlp platforms, but offline runtime-pins preflight checked 0 components ({summary}); aborting before service cutover.",
                     file=sys.stderr,

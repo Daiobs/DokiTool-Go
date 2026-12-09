@@ -74,9 +74,9 @@ const (
 	srcSmokeIdx   = 2
 	numTrafficSrc = 3
 
-	numCorePlatforms   = 16
-	platformUnknownIdx = 16
-	numPlatforms       = 17
+	numCorePlatforms   = 18
+	platformUnknownIdx = 18
+	numPlatforms       = 19
 
 	outcomeOKIdx                  = 0
 	outcomeContentUnavailableIdx  = 4
@@ -173,6 +173,8 @@ var knownPlatforms = [numPlatforms]string{
 	"xiaohongshu",
 	"pinterest",
 	"tiktok",
+	"jimeng",
+	"doubao",
 	"x",
 	"youtube",
 	"instagram",
@@ -200,7 +202,7 @@ var knownOutcomeCodes = [numOutcomeCodes]string{
 	"SCHEMA_VERSION_MISMATCH",
 }
 
-// KnownPlatforms returns a copy of the closed 17-element platform vocabulary (16 core platforms + "unknown").
+// KnownPlatforms returns a copy of the closed 19-element platform vocabulary (18 core platforms + "unknown").
 func KnownPlatforms() []string {
 	out := make([]string, len(knownPlatforms))
 	copy(out, knownPlatforms[:])
@@ -238,16 +240,20 @@ func corePlatformIndex(raw string) int {
 		return 9
 	case "tiktok":
 		return 10
-	case "x":
+	case "jimeng":
 		return 11
-	case "youtube":
+	case "doubao":
 		return 12
-	case "instagram":
+	case "x":
 		return 13
-	case "facebook":
+	case "youtube":
 		return 14
-	case "tumblr":
+	case "instagram":
 		return 15
+	case "facebook":
+		return 16
+	case "tumblr":
+		return 17
 	default:
 		return -1
 	}

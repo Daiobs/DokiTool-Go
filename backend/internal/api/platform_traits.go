@@ -141,6 +141,24 @@ func normalizeYouTubeCacheURL(source string) (string, string, string, string, bo
 	return "", "", "", "", false, false
 }
 
+func normalizeJimengCacheURL(source string) (string, string, string, string, bool, bool) {
+	if _, canonical, _, _, ok := urlpolicy.ExtractJimengTarget(source); ok {
+		if cu, parseErr := url.Parse(canonical); parseErr == nil {
+			return "https", cu.Hostname(), cu.EscapedPath(), cu.RawQuery, true, true
+		}
+	}
+	return "", "", "", "", false, false
+}
+
+func normalizeDoubaoCacheURL(source string) (string, string, string, string, bool, bool) {
+	if _, canonical, ok := urlpolicy.ExtractDoubaoTarget(source); ok {
+		if cu, parseErr := url.Parse(canonical); parseErr == nil {
+			return "https", "www.doubao.com", cu.EscapedPath(), "", true, true
+		}
+	}
+	return "", "", "", "", false, false
+}
+
 var platformTraits = map[string]platformTrait{
 	"douyin": {
 		shanghaiFallbackShortTTL: true,
@@ -155,6 +173,12 @@ var platformTraits = map[string]platformTrait{
 	},
 	"tiktok": {
 		normalizeCacheURL: normalizeTikTokCacheURL,
+	},
+	"jimeng": {
+		normalizeCacheURL: normalizeJimengCacheURL,
+	},
+	"doubao": {
+		normalizeCacheURL: normalizeDoubaoCacheURL,
 	},
 	"weibo": {
 		normalizeCacheURL: normalizeWeiboCacheURL,

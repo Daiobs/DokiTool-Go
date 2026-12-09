@@ -76,6 +76,8 @@ def make_envelope(
         "zuiyou": ("https://tbvideo.ixiaochuan.cn/zy/video.mp4", None),
         "pinterest": ("https://v1.pinimg.com/videos/mc/720p/aa/bb/pin.mp4", None),
         "tiktok": ("https://v16-web-newkey.tiktokcdn.com/video/tos/tt.mp4", "blocked"),
+        "jimeng": ("https://v26-artist.vlabvod.com/tos-cn-v-synthetic/jm.mp4?x-expires=4102444800", "allowed"),
+        "doubao": ("https://p3-flow-imagex-sign.byteimg.com/tos-cn-i-synthetic/db.png?x-expires=4102444800", "allowed"),
         "x": ("https://video.twimg.com/ext_tw_video/1/pu/vid/1280x720/x.mp4?tag=12", None),
         "youtube": ("https://rr1---sn-abc.googlevideo.com/videoplayback?expire=999&sig=ytsig", None),
         "instagram": ("https://scontent.cdninstagram.com/v/t50.2886-16/ig.mp4?_nc_ht=ig", None),
@@ -369,6 +371,9 @@ class FakeDokiServer:
             "pinterest.com": "pinterest",
             "pin.it": "pinterest",
             "tiktok.com": "tiktok",
+            "jimeng.jianying.com": "jimeng",
+            "dreamina.capcut.com": "jimeng",
+            "doubao.com": "doubao",
             "x.com": "x",
             "youtube.com": "youtube",
             "instagram.com": "instagram",
@@ -450,8 +455,8 @@ class ProdSmokeUnitTests(unittest.TestCase):
             self.assertEqual(report["summary"]["fail"], 0)
             # tier_b_platforms and rate_limit are SKIP by default under --tier tier-a
             self.assertEqual(report["summary"]["skip"], 2)
-            # 1 frontend + 1 platforms + 1 youtube_context + 1 cache + 1 x + 1 dy_dom + 4 dm + 16 platforms + 2 api_boundary = 28 PASS
-            self.assertEqual(report["summary"]["pass"], 28)
+            # 1 frontend + 1 platforms + 1 youtube_context + 1 cache + 1 x + 1 dy_dom + 4 dm + 18 platforms + 2 api_boundary = 30 PASS
+            self.assertEqual(report["summary"]["pass"], 30)
 
             # Verify api_boundary runs strictly AFTER all parse check groups and BEFORE rate_limit
             groups_in_order = [c["group"] for c in report["checks"]]
@@ -472,12 +477,12 @@ class ProdSmokeUnitTests(unittest.TestCase):
             self.assertEqual(by_id["api_boundary:unlisted_api_404"]["status"], "PASS")
             self.assertEqual(by_id["api_boundary:unlisted_api_404"]["http_status"], 404)
 
-            # Verify per-pool pacing across all 17 /api/parse calls (2 cache + 15 unique platforms):
+            # Verify per-pool pacing across all 19 /api/parse calls (2 cache + 17 unique platforms):
             # - cache 2nd GET waits >= 2.0s after 1st GET
             # - every subsequent call within the same pool respects its steady-state interval
             #   (parse=5.0s, slow_parse=5.0s, youtube_slow=5.0s, generic_slow=10.0s)
             # - cross-pool interleaving avoids unnecessary global 8s waits across distinct pools
-            self.assertEqual(len(srv.parse_Requests), 17)
+            self.assertEqual(len(srv.parse_Requests), 19)
             samples_cfg = smoke.load_samples(smoke.DEFAULT_SAMPLES_PATH)
             pool_by_plat = {
                 pid: str(entry.get("pool") or "parse")
@@ -1987,7 +1992,7 @@ class ProdSmokeUnitTests(unittest.TestCase):
             rep_all = json.loads(out_all)
             self.assertEqual(
                 sum(1 for c in rep_all["checks"] if c["group"] == "all_platforms" and c["status"] == "PASS"),
-                16,
+                18,
             )
             self.assertEqual(
                 sum(1 for c in rep_all["checks"] if c["group"] == "tier_b_platforms" and c["status"] == "PASS"),
@@ -2070,8 +2075,8 @@ class ProdSmokeUnitTests(unittest.TestCase):
             self.assertEqual(rep["summary"]["fail"], 0)
             self.assertEqual(rep["summary"]["warn"], 1)
             self.assertEqual(rep["summary"]["skip"], 1)
-            # 1 platforms + 1 youtube_context + 14 required platforms = 16 PASS
-            self.assertEqual(rep["summary"]["pass"], 16)
+            # 1 platforms + 1 youtube_context + 16 required platforms = 18 PASS
+            self.assertEqual(rep["summary"]["pass"], 18)
 
             by_id = {c["id"]: c for c in rep["checks"]}
             self.assertEqual(by_id["platforms"]["status"], "PASS")

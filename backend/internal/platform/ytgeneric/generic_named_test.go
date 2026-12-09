@@ -66,6 +66,9 @@ func TestGenericExtractorArgs(t *testing.T) {
 		"-rednote.*",
 		"-pinterest.*",
 		"-tiktok.*",
+		"-jimeng.*",
+		"-dreamina.*",
+		"-doubao.*",
 		"-twitter.*",
 		"-youtube.*",
 		"-instagram.*",
@@ -99,8 +102,8 @@ func TestGenericExcludesAllCoreCatalogPlatforms(t *testing.T) {
 	if err := json.Unmarshal(raw, &entries); err != nil {
 		t.Fatalf("unmarshal platforms.json: %v", err)
 	}
-	if len(entries) < 16 {
-		t.Fatalf("expected >= 16 core platforms in platforms.json, got %d", len(entries))
+	if len(entries) < 18 {
+		t.Fatalf("expected >= 18 core platforms in platforms.json, got %d", len(entries))
 	}
 
 	args := GenericExtractorArgs()
