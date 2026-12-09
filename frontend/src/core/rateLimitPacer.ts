@@ -83,6 +83,11 @@ export interface BatchRateLimitPacer {
     poolId: BatchRateLimitPoolId,
     options?: AcquireSlotOptions,
   ): Promise<{ waitedMs: number }>;
+  getWaitMs?(poolId: BatchRateLimitPoolId): number;
+  waitForCooldown?(
+    poolId: BatchRateLimitPoolId,
+    options?: AcquireSlotOptions,
+  ): Promise<{ waitedMs: number }>;
   consumeToken(poolId: BatchRateLimitPoolId): void;
   refundToken(poolId: BatchRateLimitPoolId): void;
   recordRateLimit(poolId: BatchRateLimitPoolId, retryAfterSeconds?: number): void;
@@ -141,6 +146,25 @@ export function createRateLimitPacer(
   function refill(poolId: BatchRateLimitPoolId, currentMs: number): PoolBucketState {
     const spec = specs[poolId];
     const state = getBucket(poolId);
+    if (state.blockedUntil > 0) {
+      if (currentMs < state.blockedUntil) {
+        state.tokens = 0;
+        if (currentMs > state.lastRefillAt) {
+          state.lastRefillAt = currentMs;
+        }
+        return state;
+      }
+      // Once an explicit server Retry-After cooldown elapses, 1 token is unlocked
+      // and subsequent tokens continue refilling at the steady rate (matching
+      // persisted cross-tab snapshot semantics in `batchPoolCoordinator.ts`).
+      state.tokens = Math.min(
+        spec.capacity,
+        1 + (currentMs - state.blockedUntil) / spec.refillIntervalMs,
+      );
+      state.lastRefillAt = currentMs;
+      state.blockedUntil = 0;
+      return state;
+    }
     if (currentMs > state.lastRefillAt) {
       const elapsed = currentMs - state.lastRefillAt;
       const gained = elapsed / spec.refillIntervalMs;
@@ -148,6 +172,27 @@ export function createRateLimitPacer(
       state.lastRefillAt = currentMs;
     }
     return state;
+  }
+
+  function computeRequiredWaitMs(
+    poolId: BatchRateLimitPoolId,
+    currentMs: number,
+  ): number {
+    const spec = specs[poolId];
+    const state = refill(poolId, currentMs);
+    const blockedWaitMs =
+      state.blockedUntil > currentMs ? state.blockedUntil - currentMs : 0;
+    if (blockedWaitMs > 0) {
+      return blockedWaitMs;
+    }
+    return state.tokens < 1
+      ? Math.ceil((1 - state.tokens) * spec.refillIntervalMs)
+      : 0;
+  }
+
+  function getWaitMs(poolId: BatchRateLimitPoolId): number {
+    if (!buckets.has(poolId)) return 0;
+    return computeRequiredWaitMs(poolId, now());
   }
 
   async function waitWithCountdown(
@@ -175,6 +220,34 @@ export function createRateLimitPacer(
     return Math.max(0, now() - startMs);
   }
 
+  async function waitForCooldown(
+    poolId: BatchRateLimitPoolId,
+    acquireOptions?: AcquireSlotOptions,
+  ): Promise<{ waitedMs: number }> {
+    const abortErr = () =>
+      acquireOptions?.signal?.reason ?? new DOMException("Aborted", "AbortError");
+    if (acquireOptions?.signal?.aborted) throw abortErr();
+
+    let waitedMs = 0;
+    while (true) {
+      if (acquireOptions?.signal?.aborted) throw abortErr();
+      const requiredWaitMs = computeRequiredWaitMs(poolId, now());
+      if (requiredWaitMs <= 0) {
+        return { waitedMs };
+      }
+      if (requiredWaitMs >= 1000) {
+        waitedMs += await waitWithCountdown(
+          requiredWaitMs,
+          poolId,
+          acquireOptions,
+        );
+      } else {
+        await sleep(requiredWaitMs, acquireOptions?.signal);
+        waitedMs += requiredWaitMs;
+      }
+    }
+  }
+
   async function acquire(
     poolId: BatchRateLimitPoolId,
     acquireOptions?: AcquireSlotOptions,
@@ -184,7 +257,6 @@ export function createRateLimitPacer(
     if (acquireOptions?.signal?.aborted) throw abortErr();
 
     let waitedMs = 0;
-    const spec = specs[poolId];
 
     // Polite micro-gap between consecutive requests (including cache hits)
     if (interItemGapMs > 0 && lastDispatchAt > 0) {
@@ -199,17 +271,10 @@ export function createRateLimitPacer(
     while (true) {
       if (acquireOptions?.signal?.aborted) throw abortErr();
       const currentMs = now();
-      const state = refill(poolId, currentMs);
-
-      const blockedWaitMs =
-        state.blockedUntil > currentMs ? state.blockedUntil - currentMs : 0;
-      const tokenWaitMs =
-        state.tokens < 1
-          ? Math.ceil((1 - state.tokens) * spec.refillIntervalMs)
-          : 0;
-      const requiredWaitMs = Math.max(blockedWaitMs, tokenWaitMs);
+      const requiredWaitMs = computeRequiredWaitMs(poolId, currentMs);
 
       if (requiredWaitMs <= 0) {
+        const state = getBucket(poolId);
         state.tokens = Math.max(0, state.tokens - 1);
         state.lastRefillAt = currentMs;
         lastDispatchAt = currentMs;
@@ -234,6 +299,7 @@ export function createRateLimitPacer(
     const state = refill(poolId, currentMs);
     state.tokens = Math.max(0, state.tokens - 1);
     state.lastRefillAt = currentMs;
+    state.blockedUntil = 0;
     lastDispatchAt = currentMs;
   }
 
@@ -273,6 +339,8 @@ export function createRateLimitPacer(
 
   return {
     acquire,
+    getWaitMs,
+    waitForCooldown,
     consumeToken,
     refundToken,
     recordRateLimit,

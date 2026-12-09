@@ -99,6 +99,11 @@ export interface BatchPoolCoordinator {
     poolId: BatchRateLimitPoolId,
     options?: PersistedPacingWaitOptions,
   ): Promise<void>;
+  /**
+   * Returns the current non-mutating remaining wait time (in ms) for `poolId`
+   * across both the cross-tab persisted snapshot and the local in-memory pacer.
+   */
+  getPoolWaitMs?(poolId: BatchRateLimitPoolId): number;
   notifyTokenConsumed(poolId: BatchRateLimitPoolId): void;
   notifyTokenRefunded(poolId: BatchRateLimitPoolId): void;
   notifyRateLimited(
@@ -439,6 +444,28 @@ export function createBatchPoolCoordinator(
     }
   }
 
+  function computePersistedWaitMs(
+    poolId: BatchRateLimitPoolId,
+    snap: PersistedPoolSnapshot,
+    nowMs: number,
+  ): number {
+    if (snap.blockedUntil > nowMs) {
+      return snap.blockedUntil - nowMs;
+    }
+    return snap.tokens < 1
+      ? Math.ceil((1 - snap.tokens) * specs[poolId].refillIntervalMs)
+      : 0;
+  }
+
+  function getPoolWaitMs(poolId: BatchRateLimitPoolId): number {
+    if (disposed) return 0;
+    const nowMs = now();
+    const snap = readPersistedPoolState(poolId, nowMs);
+    const persistedWaitMs = snap ? computePersistedWaitMs(poolId, snap, nowMs) : 0;
+    const localWaitMs = pacer?.getWaitMs?.(poolId) ?? 0;
+    return Math.max(persistedWaitMs, localWaitMs);
+  }
+
   async function waitForPersistedPacing(
     poolId: BatchRateLimitPoolId,
     waitOptions: PersistedPacingWaitOptions = {},
@@ -449,22 +476,42 @@ export function createBatchPoolCoordinator(
       throw createAbortError(signal);
     }
 
-    const spec = specs[poolId];
-    const nowMs = now();
-    const snap = readPersistedPoolState(poolId, nowMs);
-    if (!snap) return;
+    let waitedAny = false;
+    let lastReportedSec = -1;
+    while (true) {
+      if (signal?.aborted) {
+        throw createAbortError(signal);
+      }
+      const nowMs = now();
+      const snap = readPersistedPoolState(poolId, nowMs);
+      if (!snap) return;
 
-    const blockedWaitMs =
-      snap.blockedUntil > nowMs ? snap.blockedUntil - nowMs : 0;
-    const tokenWaitMs =
-      snap.tokens < 1
-        ? Math.ceil((1 - snap.tokens) * spec.refillIntervalMs)
-        : 0;
-    const requiredWaitMs = Math.max(blockedWaitMs, tokenWaitMs);
+      const requiredWaitMs = computePersistedWaitMs(poolId, snap, nowMs);
+      if (requiredWaitMs <= 0) {
+        if (waitedAny) {
+          // After waiting until 1 token is available on the server, trim any excess
+          // fresh-tab burst tokens down to 1 so the immediately following pacer.acquire
+          // leaves 0 tokens instead of letting a late-opening tab burst further.
+          const excessTokens = Math.floor(pacer.peekTokens(poolId) - 1 + 0.0001);
+          for (let i = 0; i < excessTokens; i++) {
+            pacer.consumeToken(poolId);
+          }
+          return;
+        }
+        // Persisted snapshot has >= 1 token available now; align fresh-tab burst down
+        // if another tab already spent part of this pool's burst.
+        const localTokens = pacer.peekTokens(poolId);
+        const deficit = Math.ceil(Math.max(0, localTokens - snap.tokens - 0.001));
+        const maxSafeDeduct = Math.max(0, Math.floor(localTokens - 1 + 0.0001));
+        const deduct = Math.min(deficit, maxSafeDeduct);
+        for (let i = 0; i < deduct; i++) {
+          pacer.consumeToken(poolId);
+        }
+        return;
+      }
 
-    if (requiredWaitMs > 0) {
+      waitedAny = true;
       const deadlineMs = nowMs + requiredWaitMs;
-      let lastReportedSec = -1;
       while (true) {
         if (signal?.aborted) {
           throw createAbortError(signal);
@@ -482,27 +529,6 @@ export function createBatchPoolCoordinator(
           await sleep(remainingMs, signal);
         }
       }
-      if (signal?.aborted) {
-        throw createAbortError(signal);
-      }
-      // After waiting until 1 token is available on the server, trim any excess
-      // fresh-tab burst tokens down to 1 so the immediately following pacer.acquire
-      // leaves 0 tokens instead of letting a late-opening tab burst further.
-      const excessTokens = Math.floor(pacer.peekTokens(poolId) - 1 + 0.0001);
-      for (let i = 0; i < excessTokens; i++) {
-        pacer.consumeToken(poolId);
-      }
-      return;
-    }
-
-    // Persisted snapshot has >= 1 token available now; align fresh-tab burst down
-    // if another tab already spent part of this pool's burst.
-    const localTokens = pacer.peekTokens(poolId);
-    const deficit = Math.ceil(Math.max(0, localTokens - snap.tokens - 0.001));
-    const maxSafeDeduct = Math.max(0, Math.floor(localTokens - 1 + 0.0001));
-    const deduct = Math.min(deficit, maxSafeDeduct);
-    for (let i = 0; i < deduct; i++) {
-      pacer.consumeToken(poolId);
     }
   }
 
@@ -692,6 +718,7 @@ export function createBatchPoolCoordinator(
   return {
     withPoolLock,
     waitForPersistedPacing,
+    getPoolWaitMs,
     notifyTokenConsumed: (poolId) => postSync("consume", poolId),
     notifyTokenRefunded: (poolId) => postSync("refund", poolId),
     notifyRateLimited: (poolId, retryAfterSeconds) =>

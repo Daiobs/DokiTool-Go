@@ -591,3 +591,50 @@ test('segment multi-route resilience: backup recovers transient 503 once, 403 fa
     URL.revokeObjectURL = origRevokeUrl;
   }
 });
+
+test('single-route fetchSegmentBlob fast-fails on permanent HTTP 401/403/404/410 with 0 retries while still retrying transient 503', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    for (const status of [401, 403, 404, 410]) {
+      let calls = 0;
+      const retryEvents = [];
+      globalThis.fetch = async () => {
+        calls++;
+        return new Response('Denied', { status });
+      };
+      const t0 = Date.now();
+      await assert.rejects(
+        segMod.mergeSegments([`https://single.example.test/seg-${status}.ts`], {
+          onRetry: (ev) => retryEvents.push(ev),
+        }),
+        new RegExp(`HTTP ${status}`),
+      );
+      assert.equal(calls, 1, `single-route HTTP ${status} must fast-fail with 0 retries (got ${calls})`);
+      assert.equal(retryEvents.length, 0, `single-route HTTP ${status} must emit 0 onRetry events`);
+      assert.ok(Date.now() - t0 < 250, `single-route HTTP ${status} must not wait through retry backoff`);
+    }
+
+    // Transient 503 on single-route still retries (up to 2 retries = 3 attempts) and recovers cleanly
+    let transientCalls = 0;
+    const retryEvents = [];
+    globalThis.fetch = async () => {
+      transientCalls++;
+      if (transientCalls <= 2) return new Response('Unavailable', { status: 503 });
+      return new Response(new Uint8Array(512).fill(0x7c), {
+        status: 200,
+        headers: { 'content-type': 'video/mp2t', 'content-length': '512' },
+      });
+    };
+    const blob = await segMod.mergeSegments(['https://single.example.test/seg-503.ts'], {
+      onRetry: (ev) => retryEvents.push(ev),
+    });
+    assert.equal(blob.size, 512);
+    assert.equal(transientCalls, 3, 'single-route transient 503 must preserve full bounded retries');
+    assert.deepEqual(
+      retryEvents.map((e) => `${e.kind}:${e.attempt}/${e.maxAttempts}`),
+      ['retry:2/3', 'retry:3/3'],
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
