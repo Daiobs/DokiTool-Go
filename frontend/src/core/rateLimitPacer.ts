@@ -23,6 +23,9 @@ export interface PoolBucketSpec {
   readonly refillIntervalMs: number;
 }
 
+export const MAX_PACER_RETRY_AFTER_SECONDS = 120;
+export const RATE_LIMIT_SAFETY_MARGIN_MS = 250;
+
 export const DEFAULT_BATCH_POOL_SPECS: Readonly<
   Record<BatchRateLimitPoolId, PoolBucketSpec>
 > = Object.freeze({
@@ -314,7 +317,9 @@ export function createRateLimitPacer(
       typeof retryAfterSeconds === "number" &&
       Number.isFinite(retryAfterSeconds) &&
       retryAfterSeconds > 0
-        ? Math.ceil(retryAfterSeconds) * 1000 + 250
+        ? Math.min(MAX_PACER_RETRY_AFTER_SECONDS, Math.ceil(retryAfterSeconds)) *
+            1000 +
+          RATE_LIMIT_SAFETY_MARGIN_MS
         : spec.refillIntervalMs;
     state.blockedUntil = Math.max(state.blockedUntil, currentMs + waitMs);
   }

@@ -211,6 +211,9 @@ sleep 10
 		{"ERROR: [facebook] 637842556329505: This video is only available for registered users. Use --cookies-from-browser or --cookies for the authentication.", CodeUpstreamBlocked, false, ""},
 		{"ERROR: [facebook] 123456: The video is not available, Facebook said: \"You must log in to continue.\"", CodeUpstreamBlocked, false, ""},
 		{"ERROR: [facebook] 123456: Cannot parse data; please report this issue on https://github.com/yt-dlp/yt-dlp/issues", CodeUpstreamBlocked, false, ""},
+		{"ERROR: [Instagram] CTApqC8BGWd: The webpage request was redirected to the login page. You have exceeded the rate-limit for accessing posts anonymously. Use --cookies-from-browser or --cookies for the authentication.", CodeRateLimited, true, ""},
+		{"ERROR: [Instagram] abc123: Requested content is not available, rate-limit reached or login required.", CodeUpstreamBlocked, false, ""},
+		{"ERROR: [Instagram] private123: This content is only available for registered users who follow this account. Use --cookies-from-browser or --cookies for the authentication.", CodeUpstreamBlocked, false, ""},
 	}
 	// Verify stderr classification (pure unit check + single parameterized subprocess fixture to avoid 9x script exec overhead)
 	var caseBranches strings.Builder

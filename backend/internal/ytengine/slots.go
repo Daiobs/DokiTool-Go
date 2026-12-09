@@ -729,7 +729,10 @@ func classifyStderr(stderrText string, runErr error) *Error {
 		}
 	case strings.Contains(lower, "429") ||
 		strings.Contains(lower, "too many requests") ||
-		strings.Contains(lower, "rate limit"):
+		strings.Contains(lower, "rate limit") ||
+		strings.Contains(lower, "exceeded the rate-limit") ||
+		strings.Contains(lower, "rate-limit exceeded") ||
+		strings.Contains(lower, "rate-limited"):
 		return &Error{
 			Code:      CodeRateLimited,
 			Message:   "上游访问频率受限，请稍后重试",
