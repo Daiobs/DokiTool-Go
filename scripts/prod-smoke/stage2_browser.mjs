@@ -3274,15 +3274,26 @@ async function runExtensionChromeChecks({
               const loading = Boolean(document.querySelector('[data-cancel-parse="true"]'));
               if (loading) return null;
               const errEl = document.querySelector('.parse-error-panel');
-              if (errEl) {
-                return { kind: 'error', message: (errEl.textContent || '').trim().slice(0, 200) };
-              }
+              const hasParseErrorPanel = Boolean(errEl);
+              const parseErrorMessage = errEl ? (errEl.textContent || '').trim().slice(0, 200) : '';
               const badge = document.querySelector('[data-testid="result-platform-badge"]');
               const platform = badge?.getAttribute('data-platform') || '';
+              const ytAlert = document.querySelector('.rs-yt-helper-alert');
+              const hasYtAlert = Boolean(ytAlert);
+              // In the real SPA, YouTube local-egress LOGIN_REQUIRED mounts BOTH .parse-error-panel
+              // (HeroSection) and ResultSection (.rs-yt-helper-alert + platform="youtube") in the
+              // same render. Only allow that specific YouTube alert combination to proceed to the
+              // ready snapshot (preserving hasParseErrorPanel for fail-closed handling if WARN does
+              // not qualify); all other .parse-error-panel states immediately fail closed as error.
+              if (
+                hasParseErrorPanel &&
+                !(${JSON.stringify(expectedPlatform)} === 'youtube' && platform === 'youtube' && hasYtAlert)
+              ) {
+                return { kind: 'error', message: parseErrorMessage };
+              }
               if (platform !== ${JSON.stringify(expectedPlatform)}) return null;
               const extBadge = document.querySelector('[data-testid="extension-connected-badge"]');
               const updateBadge = document.querySelector('[data-testid="extension-update-badge"]');
-              const ytAlert = document.querySelector('.rs-yt-helper-alert');
               const primaryBtn = document.querySelector('button.rs-btn--primary');
               const mediaUrls = [];
               for (const el of document.querySelectorAll('section.rs video[src], section.rs audio[src], section.rs img[src]')) {
@@ -3292,9 +3303,11 @@ async function runExtensionChromeChecks({
               return {
                 kind: 'ready',
                 platform,
+                hasParseErrorPanel,
+                parseErrorMessage,
                 hasExtConnectedBadge: Boolean(extBadge),
                 hasUpdateBadge: Boolean(updateBadge),
-                hasYtAlert: Boolean(ytAlert),
+                hasYtAlert,
                 ytAlertKind: ytAlert ? (ytAlert.getAttribute('data-yt-alert-kind') || '') : '',
                 ytAlertText: ytAlert ? (ytAlert.textContent || '').trim().slice(0, 240) : '',
                 hasPrimaryBtn: Boolean(primaryBtn),
@@ -3360,6 +3373,9 @@ async function runExtensionChromeChecks({
               );
             }
           } else {
+            if (outcome.hasParseErrorPanel) {
+              fails.push(`parse error panel: ${sanitizeText(outcome.parseErrorMessage)}`);
+            }
             if (!outcome.hasExtConnectedBadge) {
               fails.push("missing extension-connected-badge");
             }
@@ -3436,113 +3452,128 @@ async function runExtensionChromeChecks({
     if (withMuxSave) {
       const muxStart = Date.now();
       const muxFails = [];
+      let muxStatus = "FAIL";
       let muxSummary = "";
       let fallbackSource = "";
-      try {
-        // When YouTube degraded to local-egress WARN but Bilibili DASH mux passed,
-        // reload the Bilibili result so real Mediabunny OPFS dual-track save is still verified.
-        if (
-          ytRes.check.status === "WARN" &&
-          biliRes.check.status === "PASS" &&
-          biliRes.primaryHasMuxAttr
-        ) {
-          const sinceLast = Date.now() - ytRes.completedAt;
-          if (sinceLast < parsePacingMs) {
-            await delay(parsePacingMs - sinceLast);
-          }
-          const biliReload = await runLiveParse({
-            id: "full_mux_save_bilibili_reload",
-            expectedPlatform: "bilibili",
-            sampleUrl: samples.bilibiliUrl,
-            waitBudgetMs: Math.max(timeoutMs, 45_000),
-            recordCheck: false,
-          });
-          if (biliReload.check.status !== "PASS" || !biliReload.primaryHasMuxAttr) {
-            throw new Stage2Error(
-              `failed to reload Bilibili DASH mux target after YouTube WARN (${biliReload.check.note})`,
-            );
-          }
-          fallbackSource = "bilibili_dash_mux";
-        }
-
-        // Trigger primary download on current result (YouTube mux if available, else Bilibili fallback).
-        const clicked = await page.evaluate(
-          `(() => {
-            const btn = document.querySelector('button.rs-btn--primary:not([disabled])');
-            if (!btn) return { ok: false, reason: 'no enabled primary download button' };
-            btn.click();
-            return {
-              ok: true,
-              label: (btn.textContent || '').trim(),
-              muxAttr: Boolean(btn.hasAttribute('data-youtube-mux-save') || btn.hasAttribute('data-extension-dash-mux-save')),
-            };
-          })()`,
-          { userGesture: true },
-        );
-        if (!clicked?.ok) {
-          throw new Stage2Error(clicked?.reason || "failed to click primary download");
-        }
-
-        const savedFile = await until(
-          async () => {
-            const files = await fsp.readdir(downloadDir).catch(() => []);
-            const ready = files.filter(
-              (f) => !f.endsWith(".crdownload") && !f.endsWith(".tmp") && !f.startsWith("."),
-            );
-            for (const f of ready) {
-              const full = path.join(downloadDir, f);
-              const st = await fsp.stat(full).catch(() => null);
-              if (st && st.isFile() && st.size > 1024) {
-                return { filename: f, fullPath: full, size: st.size };
-              }
-            }
-            return null;
-          },
-          "Mediabunny mux download file on disk",
-          120_000,
-        );
-
-        const stem = path.basename(savedFile.filename, path.extname(savedFile.filename));
-        if (UUID_36_RE.test(stem)) {
-          muxFails.push("saved filename fell back to a 36-char UUID");
-        }
-        const fh = await fsp.open(savedFile.fullPath, "r");
-        const headerBuf = Buffer.alloc(16);
+      if (
+        ytRes.check.status === "WARN" &&
+        (!biliRes.primaryHasMuxAttr || biliRes.check.status !== "PASS")
+      ) {
+        // Honest fail-closed WARN: never claim a progressive download proved Mediabunny mux,
+        // and never fail the release when YouTube degraded cleanly to local-egress WARN.
+        muxStatus = "WARN";
+        muxSummary =
+          "skipped Mediabunny mux save: YouTube degraded to local-egress WARN and Bilibili default variant has muxAttr=false (re-run on clean node or --strict-youtube-egress to assert YouTube mux save)";
+      } else {
         try {
-          await fh.read(headerBuf, 0, 16, 0);
-        } finally {
-          await fh.close();
+          // When YouTube degraded to local-egress WARN and Bilibili DASH mux passed,
+          // reload the Bilibili result so real Mediabunny OPFS dual-track save is still verified.
+          if (
+            ytRes.check.status === "WARN" &&
+            biliRes.check.status === "PASS" &&
+            biliRes.primaryHasMuxAttr
+          ) {
+            const sinceLast = Date.now() - ytRes.completedAt;
+            if (sinceLast < parsePacingMs) {
+              await delay(parsePacingMs - sinceLast);
+            }
+            const biliReload = await runLiveParse({
+              id: "full_mux_save_bilibili_reload",
+              expectedPlatform: "bilibili",
+              sampleUrl: samples.bilibiliUrl,
+              waitBudgetMs: Math.max(timeoutMs, 45_000),
+              recordCheck: false,
+            });
+            if (biliReload.check.status !== "PASS" || !biliReload.primaryHasMuxAttr) {
+              throw new Stage2Error(
+                `failed to reload Bilibili DASH mux target after YouTube WARN (${biliReload.check.note})`,
+              );
+            }
+            fallbackSource = "bilibili_dash_mux";
+          }
+
+          // Trigger primary download on current result (YouTube mux if available, else Bilibili DASH fallback).
+          const clicked = await page.evaluate(
+            `(() => {
+              const btn = document.querySelector('button.rs-btn--primary:not([disabled])');
+              if (!btn) return { ok: false, reason: 'no enabled primary download button' };
+              btn.click();
+              return {
+                ok: true,
+                label: (btn.textContent || '').trim(),
+                muxAttr: Boolean(btn.hasAttribute('data-youtube-mux-save') || btn.hasAttribute('data-extension-dash-mux-save')),
+              };
+            })()`,
+            { userGesture: true },
+          );
+          if (!clicked?.ok) {
+            throw new Stage2Error(clicked?.reason || "failed to click primary download");
+          }
+
+          const savedFile = await until(
+            async () => {
+              const files = await fsp.readdir(downloadDir).catch(() => []);
+              const ready = files.filter(
+                (f) => !f.endsWith(".crdownload") && !f.endsWith(".tmp") && !f.startsWith("."),
+              );
+              for (const f of ready) {
+                const full = path.join(downloadDir, f);
+                const st = await fsp.stat(full).catch(() => null);
+                if (st && st.isFile() && st.size > 1024) {
+                  return { filename: f, fullPath: full, size: st.size };
+                }
+              }
+              return null;
+            },
+            "Mediabunny mux download file on disk",
+            120_000,
+          );
+
+          const stem = path.basename(savedFile.filename, path.extname(savedFile.filename));
+          if (UUID_36_RE.test(stem)) {
+            muxFails.push("saved filename fell back to a 36-char UUID");
+          }
+          const fh = await fsp.open(savedFile.fullPath, "r");
+          const headerBuf = Buffer.alloc(16);
+          try {
+            await fh.read(headerBuf, 0, 16, 0);
+          } finally {
+            await fh.close();
+          }
+          const isMp4 = headerBuf.subarray(4, 8).toString("ascii") === "ftyp";
+          const isEbml =
+            headerBuf[0] === 0x1a &&
+            headerBuf[1] === 0x45 &&
+            headerBuf[2] === 0xdf &&
+            headerBuf[3] === 0xa3;
+          if (!isMp4 && !isEbml) {
+            muxFails.push("saved file lacks valid MP4/WebM container magic");
+          }
+          const errs = await page.collectErrors();
+          if (errs.csp.length > 0) muxFails.push(`CSP violations=${errs.csp.length}`);
+          if (errs.consoleErrors.length > 0) {
+            muxFails.push(`console errors=${errs.consoleErrors.length}`);
+          }
+          if (errs.pageErrors.length > 0) {
+            muxFails.push(`page errors=${errs.pageErrors.length}`);
+          }
+          const ext = path.extname(savedFile.filename) || "(none)";
+          if (muxFails.length === 0) {
+            muxStatus = "PASS";
+            muxSummary = `saved=${savedFile.size}B, ext=${ext}, container=${isMp4 ? "mp4(ftyp)" : "ebml"}, nonUuidFilename=true${fallbackSource ? `, fallbackSource=${fallbackSource}` : ""}, csp=0`;
+          }
+        } catch (err) {
+          muxFails.push(sanitizeText(err.message));
         }
-        const isMp4 = headerBuf.subarray(4, 8).toString("ascii") === "ftyp";
-        const isEbml =
-          headerBuf[0] === 0x1a &&
-          headerBuf[1] === 0x45 &&
-          headerBuf[2] === 0xdf &&
-          headerBuf[3] === 0xa3;
-        if (!isMp4 && !isEbml) {
-          muxFails.push("saved file lacks valid MP4/WebM container magic");
-        }
-        const errs = await page.collectErrors();
-        if (errs.csp.length > 0) muxFails.push(`CSP violations=${errs.csp.length}`);
-        if (errs.consoleErrors.length > 0) {
-          muxFails.push(`console errors=${errs.consoleErrors.length}`);
-        }
-        if (errs.pageErrors.length > 0) {
-          muxFails.push(`page errors=${errs.pageErrors.length}`);
-        }
-        const ext = path.extname(savedFile.filename) || "(none)";
-        muxSummary = `saved=${savedFile.size}B, ext=${ext}, container=${isMp4 ? "mp4(ftyp)" : "ebml"}, nonUuidFilename=true${fallbackSource ? `, fallbackSource=${fallbackSource}` : ""}, csp=0`;
-      } catch (err) {
-        muxFails.push(sanitizeText(err.message));
       }
 
       checks.push(
         makeCheck({
           id: "full_mux_save",
           group: "full_live_parse",
-          status: muxFails.length === 0 ? "PASS" : "FAIL",
+          status: muxStatus,
           elapsedMs: Date.now() - muxStart,
-          note: muxFails.length === 0 ? muxSummary : muxFails.join("; "),
+          note: muxStatus === "PASS" || muxStatus === "WARN" ? muxSummary : muxFails.join("; "),
         }),
       );
     }

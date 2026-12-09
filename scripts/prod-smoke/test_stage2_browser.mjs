@@ -1071,6 +1071,7 @@ describe("Chrome auto-discovery, ZIP validation, and --sync-local-extension safe
 
 async function startMockSiteServer({
   injectHomeCspViolation = false,
+  bilibiliMode = "ok",
   youtubeMode = "ok",
   youtubeContextStatus = 200,
 } = {}) {
@@ -1091,10 +1092,21 @@ input.setAttribute('data-initial-url', '');
 const btn = document.createElement('button');
 btn.className = 'parse-state-btn';
 btn.textContent = '开始解析';
+const heroErrorHost = document.createElement('div');
+heroErrorHost.id = 'mock-hero-error-host';
 const resultHost = document.createElement('div');
 resultHost.id = 'mock-result-host';
+const renderParseErrorPanel = (msg) => {
+  heroErrorHost.innerHTML = '';
+  const panel = document.createElement('div');
+  panel.className = 'parse-error-panel';
+  panel.setAttribute('role', 'alert');
+  panel.textContent = msg;
+  heroErrorHost.appendChild(panel);
+};
 btn.addEventListener('click', () => {
   const raw = (input.value || '').trim();
+  heroErrorHost.innerHTML = '';
   resultHost.innerHTML = '';
   const sec = document.createElement('section');
   sec.className = 'rs';
@@ -1103,14 +1115,23 @@ btn.addEventListener('click', () => {
   extBadge.textContent = '扩展已连接';
   sec.appendChild(extBadge);
   if (/bilibili\\.com/i.test(raw)) {
+    const biliMode = ${JSON.stringify(bilibiliMode)};
+    if (biliMode === 'parse_error') {
+      renderParseErrorPanel('Bilibili upstream parse failed');
+      return;
+    }
     const badge = document.createElement('span');
     badge.setAttribute('data-testid', 'result-platform-badge');
     badge.setAttribute('data-platform', 'bilibili');
     badge.textContent = 'Bilibili';
     const dl = document.createElement('button');
     dl.className = 'rs-btn--primary';
-    dl.setAttribute('data-extension-dash-mux-save', 'true');
-    dl.textContent = '合成并下载 1080P';
+    if (biliMode !== 'progressive') {
+      dl.setAttribute('data-extension-dash-mux-save', 'true');
+      dl.textContent = '合成并下载 1080P';
+    } else {
+      dl.textContent = '下载视频';
+    }
     dl.addEventListener('click', () => {
       const a = document.createElement('a');
       a.href = '/mock-media/bili-mux.mp4';
@@ -1121,20 +1142,28 @@ btn.addEventListener('click', () => {
     });
     sec.append(badge, dl);
   } else if (/youtube\\.com|youtu\\.be/i.test(raw)) {
+    const ytMode = ${JSON.stringify(youtubeMode)};
+    if (ytMode === 'parse_error_only') {
+      renderParseErrorPanel('YouTube helper bridge failed unexpectedly');
+      return;
+    }
     const badge = document.createElement('span');
     badge.setAttribute('data-testid', 'result-platform-badge');
     badge.setAttribute('data-platform', 'youtube');
     badge.textContent = 'YouTube';
     sec.appendChild(badge);
-    const ytMode = ${JSON.stringify(youtubeMode)};
     if (ytMode === 'egress_verification' || ytMode === 'restricted_content') {
-      const alertEl = document.createElement('div');
-      alertEl.className = 'rs-yt-helper-alert';
-      alertEl.setAttribute('data-yt-alert-kind', ytMode);
-      alertEl.textContent =
+      const msg =
         ytMode === 'restricted_content'
           ? '该 YouTube 视频受账号或权限限制，零 Cookie 模式暂不支持解析'
           : '当前网络出口被 YouTube 要求验证，请更换节点后重试';
+      // Mirror real SPA coexistence: parseHelpers.ts calls both setResult() and setError(),
+      // mounting HeroSection .parse-error-panel alongside ResultSection .rs-yt-helper-alert.
+      renderParseErrorPanel(msg);
+      const alertEl = document.createElement('div');
+      alertEl.className = 'rs-yt-helper-alert';
+      alertEl.setAttribute('data-yt-alert-kind', ytMode);
+      alertEl.textContent = msg;
       sec.appendChild(alertEl);
     } else {
       const dl = document.createElement('button');
@@ -1146,7 +1175,7 @@ btn.addEventListener('click', () => {
   }
   resultHost.appendChild(sec);
 });
-box.append(input, btn);
+box.append(input, btn, heroErrorHost);
 app.append(header, box, resultHost);
 `,
     "utf8",
@@ -1787,6 +1816,36 @@ describe("Loopback mock end-to-end headless Chrome verification", () => {
     } finally {
       await mock.close();
     }
+
+    // 3. When YouTube is WARN and Bilibili default variant is progressive (muxAttr=false),
+    // --with-mux-save honestly degrades full_mux_save to WARN (never false PASS, never false FAIL).
+    const progMock = await startMockSiteServer({
+      bilibiliMode: "progressive",
+      youtubeMode: "egress_verification",
+      youtubeContextStatus: 200,
+    });
+    try {
+      const progReport = await runStage2({
+        baseUrl: progMock.baseUrl,
+        profile: "full",
+        skipHttpChecks: true,
+        withMuxSave: true,
+        parsePacingMs: 50,
+        timeoutSeconds: 20,
+      });
+      assert.equal(progReport.passed, true);
+      assert.equal(progReport.summary.fail, 0);
+      assert.equal(progReport.summary.warn, 2);
+      assert.equal(progReport.environment.residual_chrome, 0);
+      const byId = new Map(progReport.checks.map((c) => [c.id, c]));
+      assert.equal(byId.get("full_parse_youtube")?.status, "WARN");
+      assert.equal(byId.get("full_mux_save")?.status, "WARN");
+      assert.match(byId.get("full_mux_save")?.note || "", /muxAttr=false/);
+      assert.doesNotThrow(() => verifyRedactedOutput(renderJsonReport(progReport)));
+      assert.doesNotThrow(() => verifyRedactedOutput(renderMarkdownReport(progReport)));
+    } finally {
+      await progMock.close();
+    }
   });
 
   test("fails closed on YouTube WARN when /api/youtube/context is broken or alert is restricted_content", async (t) => {
@@ -1825,7 +1884,7 @@ describe("Loopback mock end-to-end headless Chrome verification", () => {
       await brokenCtxMock.close();
     }
 
-    // 2. restricted_content (age/members/private) must remain HARD FAIL even with healthy context
+    // 2. restricted_content (age/members/private) with coexisting .parse-error-panel must remain HARD FAIL
     const restrictedMock = await startMockSiteServer({
       youtubeMode: "restricted_content",
       youtubeContextStatus: 200,
@@ -1844,8 +1903,58 @@ describe("Loopback mock end-to-end headless Chrome verification", () => {
       const ytCheck = report.checks.find((c) => c.id === "full_parse_youtube");
       assert.equal(ytCheck?.status, "FAIL");
       assert.match(ytCheck?.note || "", /restricted_content/);
+      assert.match(ytCheck?.note || "", /parse error panel:/);
     } finally {
       await restrictedMock.close();
+    }
+
+    // 3. Pure .parse-error-panel (no .rs-yt-helper-alert) and Bilibili .parse-error-panel stay HARD FAIL
+    const ytErrOnlyMock = await startMockSiteServer({
+      youtubeMode: "parse_error_only",
+      youtubeContextStatus: 200,
+    });
+    try {
+      const report = await runStage2({
+        baseUrl: ytErrOnlyMock.baseUrl,
+        profile: "full",
+        skipHttpChecks: true,
+        parsePacingMs: 50,
+        timeoutSeconds: 20,
+      });
+      assert.equal(report.passed, false);
+      assert.equal(report.summary.warn, 0);
+      assert.equal(report.environment.residual_chrome, 0);
+      const ytCheck = report.checks.find((c) => c.id === "full_parse_youtube");
+      assert.equal(ytCheck?.status, "FAIL");
+      assert.match(ytCheck?.note || "", /parse error panel: YouTube helper bridge failed unexpectedly/);
+    } finally {
+      await ytErrOnlyMock.close();
+    }
+
+    const biliErrMock = await startMockSiteServer({
+      bilibiliMode: "parse_error",
+      youtubeMode: "egress_verification",
+      youtubeContextStatus: 200,
+    });
+    try {
+      const report = await runStage2({
+        baseUrl: biliErrMock.baseUrl,
+        profile: "full",
+        skipHttpChecks: true,
+        parsePacingMs: 50,
+        timeoutSeconds: 20,
+      });
+      assert.equal(report.passed, false);
+      assert.equal(report.summary.warn, 0);
+      assert.equal(report.environment.residual_chrome, 0);
+      const biliCheck = report.checks.find((c) => c.id === "full_parse_bilibili");
+      const ytCheck = report.checks.find((c) => c.id === "full_parse_youtube");
+      assert.equal(biliCheck?.status, "FAIL");
+      assert.match(biliCheck?.note || "", /parse error panel: Bilibili upstream parse failed/);
+      // When Bilibili failed, YouTube egress verification must NOT degrade to WARN!
+      assert.equal(ytCheck?.status, "FAIL");
+    } finally {
+      await biliErrMock.close();
     }
   });
 });
