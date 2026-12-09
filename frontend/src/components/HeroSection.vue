@@ -101,7 +101,7 @@ const content = {
     title1: '轻松解析',
     title2: '无水印',
     title3: '视频',
-    desc: '抖音 4K 无水印原画网页直接下载，同时支持小红书、快手、B站、YouTube 等 16 个平台的视频、原图集、实况与字幕——完全免费、免登录、打开即用。',
+    desc: '抖音 4K 无水印原画网页直接下载，同时支持小红书、快手、B站、YouTube、即梦、豆包等 18 个平台的视频、原图集、实况与字幕——完全免费、免登录、打开即用。',
     feature1: '完全免费',
     feature2: '无水印原画',
     feature3: '免登录直用',
@@ -134,7 +134,7 @@ const content = {
     title1: 'Watermark-Free',
     title2: ' Video & Photo ',
     title3: 'Downloader',
-    desc: 'Download Douyin 4K watermark-free right in your browser, plus videos, photo albums, Live Photos, and subtitles across 16 platforms including YouTube, TikTok, Instagram, and Xiaohongshu—free, with no login required.',
+    desc: 'Download Douyin 4K watermark-free right in your browser, plus videos, photo albums, Live Photos, and subtitles across 18 platforms including YouTube, TikTok, Instagram, Xiaohongshu, Jimeng, and Doubao—free, with no login required.',
     feature1: '100% Free',
     feature2: 'Watermark-Free',
     feature3: 'No Login',
@@ -456,7 +456,7 @@ const selectPlatform = (tab) => {
 
         <p class="theme-colors text-xs text-slate-400 dark:text-slate-500 mt-3 px-2">
           <AppIcon class="fas fa-info-circle mr-1"></AppIcon>
-          {{ locale === 'zh-CN' ? '支持直接粘贴整段分享口令自动提取链接 · 覆盖抖音、小红书、B站、YouTube、TikTok 等 16 个平台' : 'Auto-extracts links from copied share text · Supports YouTube, TikTok, Instagram, X, Douyin & 11 more' }}
+          {{ locale === 'zh-CN' ? '支持直接粘贴整段分享口令自动提取链接 · 覆盖抖音、小红书、B站、YouTube、TikTok、即梦、豆包等 18 个平台' : 'Auto-extracts links from copied share text · Supports YouTube, TikTok, Instagram, X, Douyin & 13 more' }}
         </p>
       </div>
     </div>

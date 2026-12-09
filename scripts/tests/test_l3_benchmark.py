@@ -26,9 +26,9 @@ bm = _load_benchmark_module()
 
 
 class L3BenchmarkCorpusAndSanitizationTests(unittest.TestCase):
-    def test_independent_corpus_covers_16_core_and_3_tier_b_scenarios(self) -> None:
+    def test_independent_corpus_covers_18_core_and_3_tier_b_scenarios(self) -> None:
         scenarios = bm.load_corpus(CORPUS_PATH)
-        self.assertEqual(len(scenarios), 19)
+        self.assertEqual(len(scenarios), 21)
 
         platforms_cfg = json.loads(PLATFORMS_JSON_PATH.read_text(encoding="utf-8"))
         core_list = platforms_cfg["platforms"] if isinstance(platforms_cfg, dict) else platforms_cfg

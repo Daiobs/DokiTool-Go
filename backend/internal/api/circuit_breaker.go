@@ -32,6 +32,8 @@ var platformChineseNames = map[string]string{
 	"xiaohongshu":   "小红书",
 	"pinterest":     "Pinterest",
 	"tiktok":        "TikTok",
+	"jimeng":        "即梦",
+	"doubao":        "豆包",
 	"x":             "X",
 	"youtube":       "YouTube",
 	"instagram":     "Instagram",

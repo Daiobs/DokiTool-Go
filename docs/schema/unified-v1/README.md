@@ -80,7 +80,7 @@ variant 的 `state:"deferred"` 用于已经知道有能力缺口、尚不能交�
 
 ## 实现与验证
 
-平台目录唯一真值为 `backend/config/platforms.json`（当前注册 16 个核心平台，详见 [平台架构规范](../../PLATFORM-ARCHITECTURE.md)）。现役后端全部采用 Go 实现：`backend/internal/platform/*` 负责各平台解析与统一 item/delivery 映射，`backend/internal/unified` 负责结构校验、默认选择计算、能力保护与普通/诊断视图过滤，`backend/internal/api` 负责公开 HTTP 入口（`/api/platforms`、`/api/parse`、`/api/resolve`、`/api/stats`、`/api/monitor/patrol` 等）。早期 PHP 后端实现已于 Go 全量接管后退役，永久封存于标签 `archive/php-oracle-final`（见 [HISTORY.md](../../HISTORY.md)）。
+平台目录唯一真值为 `backend/config/platforms.json`（当前注册 18 个核心平台，详见 [平台架构规范](../../PLATFORM-ARCHITECTURE.md)）。现役后端全部采用 Go 实现：`backend/internal/platform/*` 负责各平台解析与统一 item/delivery 映射，`backend/internal/unified` 负责结构校验、默认选择计算、能力保护与普通/诊断视图过滤，`backend/internal/api` 负责公开 HTTP 入口（`/api/platforms`、`/api/parse`、`/api/resolve`、`/api/stats`、`/api/monitor/patrol` 等）。早期 PHP 后端实现已于 Go 全量接管后退役，永久封存于标签 `archive/php-oracle-final`（见 [HISTORY.md](../../HISTORY.md)）。
 
 前端使用 `frontend/src/utils/mediaContract.ts` 校验与读取合同，`useVideoParser.ts` 统一 parse/resolve，`useVideoSelection.ts` 保存显式选择，`core/executionPlanner.ts` 与 `useMediaDownload.ts` 结合扩展实时握手能力决定 Web 直下、SW 流式下载或扩展桥接无损合流/自适应 HLS 封装。
 

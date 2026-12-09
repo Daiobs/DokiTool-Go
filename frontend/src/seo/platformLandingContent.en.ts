@@ -803,6 +803,140 @@ export const PLATFORM_LANDING_EN: Readonly<
     relatedPlatformIds: ["douyin", "youtube", "instagram", "x", "pinterest"],
   },
 
+  jimeng: {
+    id: "jimeng",
+    locale: "en",
+    displayName: "Jimeng",
+    title: "Jimeng (Dreamina) Original Video & Lossless PNG Parser | DokiTool",
+    metaDescription:
+      "Zero-cookie Jimeng & Dreamina public media parser supporting jimeng.jianying.com /s/ short links, work detail pages, and dreamina.capcut.com share pages. Download original-quality videos and lossless PNG images directly in pure web.",
+    metaKeywords:
+      "Jimeng video downloader,Jimeng original PNG,Dreamina downloader,jimeng.jianying.com,dreamina.capcut.com,DokiTool",
+    ogDescription:
+      "Pure-web zero-cookie parser for Jimeng (Dreamina) public original videos and lossless PNG image sets with automatic /s/ short-link expansion.",
+    heroBadge: "Jimeng (Dreamina) · Original Video & Lossless PNG · Pure Web",
+    heroH1: "Jimeng & Dreamina Original Video and Lossless Image Parser",
+    heroDesc:
+      "Parse public Jimeng (jimeng.jianying.com) template videos, AI showcase clips, short videos, single images, and multi-image collections alongside overseas Dreamina (dreamina.capcut.com) share pages. Locks onto highest-quality original video streams and lossless PNGs directly in your browser with no extension required.",
+    inputPlaceholder: "Paste a jimeng.jianying.com/s/… or dreamina.capcut.com share URL…",
+    deliveryMode: "pure-web",
+    deliveryBadge: "Pure Web Direct Download · Zero Login",
+    maxQualityBadge: "Original MP4 Video & Lossless PNG",
+    mediaTypesLabel: "Original MP4 Video / Lossless PNG / Multi-Image Sets",
+    supportedDomainsNote:
+      "Exact support for jimeng.jianying.com (/s/ short links, /ai-tool/work-detail/, /activities/ shares) and overseas dreamina.capcut.com share pages.",
+    highlights: [
+      {
+        title: "All 5 Public Work Types & Automatic /s/ Short-Link Expansion",
+        detail:
+          "Covers template videos, showcase videos, AI short clips, single images, and multi-image collections, automatically expanding /s/ short links into canonical work IDs.",
+      },
+      {
+        title: "Original Quality First with Intact Native Bytes",
+        detail:
+          "Prioritizes lossless full-resolution PNG images over lossy thumbnails and highest-quality origin video streams with backup CDN failover — zero re-encoding and native metadata preserved untouched.",
+      },
+      {
+        title: "Overseas Dreamina Compatibility in Pure Web",
+        detail:
+          "Supports dreamina.capcut.com share pages alongside Jimeng CN, delivering direct browser downloads via no-referrer + CORS and streaming ZIP packing with zero extension required.",
+      },
+    ],
+    honestLimits:
+      "Supports publicly accessible Jimeng and Dreamina share links only (private drafts and removed items fail closed). Original platform metadata and native content identifiers are preserved untouched; no watermark or AI-label stripping is performed.",
+    steps: [
+      "Copy any public Jimeng work URL, /s/ short link, or overseas Dreamina share URL.",
+      "Paste it above and click Start Parsing to extract original videos or lossless PNG sets.",
+      "Preview and save individual files directly in your browser or pack multi-image sets as a ZIP.",
+    ],
+    faqs: [
+      {
+        q: "Do I need the Chrome extension or a Jimeng account to download?",
+        a: "No. Both Jimeng CN and overseas Dreamina CDNs allow direct browser no-referrer CORS downloads, so pure web works out of the box with zero login.",
+      },
+      {
+        q: "Are Jimeng images downloaded as thumbnails or full lossless PNGs?",
+        a: "DokiTool extracts the full-resolution lossless PNG originals returned by the upstream API rather than compressed feed thumbnails.",
+      },
+      {
+        q: "Does it support overseas Dreamina (dreamina.capcut.com) links?",
+        a: "Yes. Public dreamina.capcut.com share pages are parsed natively into direct MP4 and cover downloads in the browser.",
+      },
+      {
+        q: "Why do deleted or private draft links return an unavailable notice?",
+        a: "DokiTool operates strictly without user login and only parses publicly accessible works, failing closed cleanly when a work is private or removed.",
+      },
+    ],
+    relatedPlatformIds: ["doubao", "douyin", "xiaohongshu", "pinterest", "tiktok"],
+  },
+
+  doubao: {
+    id: "doubao",
+    locale: "en",
+    displayName: "Doubao",
+    title: "Doubao Public Share Image & AI Video Downloader | DokiTool",
+    metaDescription:
+      "Login-free Doubao /thread/ share parser for watermark-free original PNG images, vertical posters, Seedance AI videos, and mixed image+video threads. Pure-web direct downloads with user reference isolation and expired signature refresh.",
+    metaKeywords:
+      "Doubao image downloader,Doubao watermark-free PNG,Doubao video downloader,doubao.com thread,DokiTool",
+    ogDescription:
+      "Parse public Doubao /thread/ shares into watermark-free PNG originals, Seedance videos, and mixed media albums directly in pure web.",
+    heroBadge: "Doubao · Watermark-Free PNG & AI Video · Pure Web",
+    heroH1: "Doubao Public Share Image & Video Parser",
+    heroDesc:
+      "Extract watermark-free original PNG images (including multi-image grids and vertical posters), Seedance AI videos, and mixed image+video creations from public www.doubao.com/thread/ links. Strictly isolates user-uploaded reference images and refreshes expired video URLs automatically in pure web.",
+    inputPlaceholder: "Paste a https://www.doubao.com/thread/… public share URL…",
+    deliveryMode: "pure-web",
+    deliveryBadge: "Pure Web Direct Download · Zero User Login",
+    maxQualityBadge: "Native Watermark-Free PNG / 720p–1080p MP4",
+    mediaTypesLabel: "Watermark-Free PNG / Seedance Video / Mixed Albums",
+    supportedDomainsNote:
+      "Exact support for public /thread/ share links on doubao.com and www.doubao.com (excludes document, drive, and podcast share paths).",
+    highlights: [
+      {
+        title: "Watermark-Free Original PNGs & User Reference Isolation",
+        detail:
+          "Targets native watermark-free PNG originals (image_ori_raw) for AI-generated images and structurally filters out human-uploaded reference attachments so only AI creations are exported.",
+      },
+      {
+        title: "Automatic Expired-Signature & Cold-Node Recovery",
+        detail:
+          "When historical share snapshots carry expired video URLs, expired posters, or slow cold-node image hosts, the server refreshes fresh direct CDN routes using an isolated anonymous visitor session — zero user login required.",
+      },
+      {
+        title: "Mixed Media Albums & One-Click ZIP Downloads in Pure Web",
+        detail:
+          "Captures multi-turn mixed image and video threads (up to 30 items), places playable videos first, and supports browser-direct saving or streaming ZIP archiving without installing an extension.",
+      },
+    ],
+    honestLimits:
+      "Supports active public /thread/ shares only (expired, revoked, enterprise-internal, text-only, and non-thread document/drive/podcast shares fail closed). When upstream only provides platform-marked video streams, DokiTool delivers the original stream as-is without stripping or altering native marks.",
+    steps: [
+      "Open a public Doubao share page and copy its https://www.doubao.com/thread/... link.",
+      "Paste the link above and click Start Parsing to inspect all AI-generated images and videos.",
+      "Download individual watermark-free PNGs and MP4 videos directly in your browser or export the whole set as a ZIP.",
+    ],
+    faqs: [
+      {
+        q: "Do I need to log into a Doubao account to use this parser?",
+        a: "No. End users never log in and DokiTool never reads browser cookies. Refreshing expired video URLs or cold-node images uses a per-request isolated anonymous visitor session on the server.",
+      },
+      {
+        q: "Will my uploaded reference images in image-to-image threads be included?",
+        a: "No. The parser restricts extraction strictly to AI creation blocks and skips human-role attachment blocks and local reference items.",
+      },
+      {
+        q: "Do downloaded Doubao images or videos have watermarks?",
+        a: "AI images prioritize native watermark-free PNG originals. Videos follow a native-unmarked-first policy: if upstream only provides platform-marked streams, the original video is delivered as-is without re-encoding or mark removal.",
+      },
+      {
+        q: "Why does a link report that the Doubao share has expired or is unavailable?",
+        a: "Revoked or expired shares, enterprise-only links, pure-text threads, and non-/thread/ routes (such as documents, drive files, or podcasts) fail closed with a clear status message.",
+      },
+    ],
+    relatedPlatformIds: ["jimeng", "douyin", "xiaohongshu", "kuaishou", "pinterest"],
+  },
+
   x: {
     id: "x",
     locale: "en",

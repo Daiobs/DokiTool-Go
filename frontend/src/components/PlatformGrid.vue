@@ -12,6 +12,8 @@ import pipigxArtwork from "../assets/platforms/pipigx.ico";
 import zuiyouArtwork from "../assets/platforms/zuiyou.png";
 import pinterestArtwork from "../assets/platforms/pinterest.svg";
 import tiktokArtwork from "../assets/platforms/tiktok.svg";
+import jimengArtwork from "../assets/platforms/jimeng.svg";
+import doubaoArtwork from "../assets/platforms/doubao.svg";
 import xArtwork from "../assets/platforms/x.svg";
 import youtubeArtwork from "../assets/platforms/youtube.svg";
 import facebookArtwork from "../assets/platforms/facebook.svg";
@@ -118,6 +120,18 @@ const platformArtwork = {
     descEn: "Clean videos & Photo Mode carousels",
     color: "#0f172a",
     darkInvert: true,
+  },
+  jimeng: {
+    img: jimengArtwork,
+    desc: "公开原画视频与无损 PNG 原图",
+    descEn: "Public original videos & lossless PNG images",
+    color: "#4f46e5",
+  },
+  doubao: {
+    img: doubaoArtwork,
+    desc: "AI 无水印原图与分享视频直下",
+    descEn: "AI watermark-free PNGs & shared videos",
+    color: "#3b82f6",
   },
   x: {
     img: xArtwork,

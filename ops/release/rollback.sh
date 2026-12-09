@@ -347,10 +347,15 @@ if [ "$BINARY_NAME" != "dokitool" ] && [ "$BINARY_NAME" != "dokitool-go" ]; then
   exit 2
 fi
 
-# Compatibility minimum smoke floor (9 legacy core platforms); production runs 16 core platforms
-# and should configure EXPECTED_PLATFORMS=16 (or DOKITOOL_EXPECTED_PLATFORMS=16) in release.conf.
+# Compatibility minimum smoke floor (9 legacy core platforms); production runs 18 core platforms
+# and should configure EXPECTED_PLATFORMS=18 (or DOKITOOL_EXPECTED_PLATFORMS=18) in release.conf.
+# During cross-version rollback (e.g. 18 -> 16 platforms), release.conf EXPECTED_PLATFORMS is
+# automatically adjusted by the offline `<binary> catalog` default-platform delta unless explicitly
+# pinned via DOKITOOL_EXPECTED_PLATFORMS.
 MIN_PLATFORMS="${DOKITOOL_MIN_PLATFORMS:-${CONF_MIN_PLATFORMS:-9}}"
 EXPECTED_PLATFORMS="${DOKITOOL_EXPECTED_PLATFORMS:-${CONF_EXPECTED_PLATFORMS:-}}"
+ROLLBACK_EXPECTED_PLATFORMS="$EXPECTED_PLATFORMS"
+TARGET_BASE_PLATFORMS=""
 EXPECT_YOUTUBE_HELPER_RAW="${DOKITOOL_EXPECT_YOUTUBE_HELPER:-${CONF_EXPECT_YOUTUBE_HELPER:-auto}}"
 case "$EXPECT_YOUTUBE_HELPER_RAW" in
   1|true|TRUE|True)
@@ -846,6 +851,72 @@ if [ "$VER_CHECK" != "$TARGET_SHA" ]; then
   exit 1
 fi
 
+# Resolve rollback target default platform catalog count offline and adjust release.conf
+# EXPECTED_PLATFORMS when rolling back across catalog expansions (e.g. 18-platform -> 16-platform)
+# so emergency rollback never self-locks while still failing closed on yt-dlp degradation.
+CATALOG_ADJUST_OUT="$(
+  ACTIVE_BIN_ENV="$ACTIVE_EXEC_PATH" \
+  TARGET_BIN_ENV="$BACKEND_BIN_PATH" \
+  CONF_EXPECTED_ENV="$CONF_EXPECTED_PLATFORMS" \
+  EXPLICIT_ENV_OVERRIDE="${DOKITOOL_EXPECTED_PLATFORMS:-}" \
+  "$PYTHON_BIN" - <<'PY'
+import json
+import os
+import subprocess
+import sys
+
+
+def read_catalog_count(bin_path: str) -> int:
+    if not bin_path or not os.path.isfile(bin_path) or not os.access(bin_path, os.X_OK):
+        return 0
+    try:
+        proc = subprocess.run(
+            [bin_path, "catalog"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    if proc.returncode != 0:
+        return 0
+    raw = (proc.stdout or "").strip()
+    if not raw.startswith("{"):
+        return 0
+    try:
+        doc = json.loads(raw)
+    except json.JSONDecodeError:
+        return 0
+    if doc.get("code") != "OK":
+        return 0
+    platforms = (doc.get("data") or {}).get("platforms")
+    return len(platforms) if isinstance(platforms, list) else 0
+
+
+target_base = read_catalog_count(os.environ.get("TARGET_BIN_ENV", ""))
+explicit_override = os.environ.get("EXPLICIT_ENV_OVERRIDE", "").strip()
+conf_expected_raw = os.environ.get("CONF_EXPECTED_ENV", "").strip()
+effective_expected = explicit_override or conf_expected_raw
+
+if not explicit_override and conf_expected_raw.isdigit() and target_base > 0:
+    active_base = read_catalog_count(os.environ.get("ACTIVE_BIN_ENV", ""))
+    conf_expected = int(conf_expected_raw)
+    if active_base > target_base and conf_expected >= active_base:
+        adjusted = conf_expected - (active_base - target_base)
+        effective_expected = str(adjusted)
+        print(
+            f"[rollback] Adjusted EXPECTED_PLATFORMS {conf_expected} -> {adjusted} for target release catalog (default platforms {active_base} -> {target_base}).",
+            file=sys.stderr,
+        )
+
+print(effective_expected)
+print(target_base if target_base > 0 else "")
+PY
+)"
+ROLLBACK_EXPECTED_PLATFORMS="$(printf '%s\n' "$CATALOG_ADJUST_OUT" | sed -n '1p')"
+TARGET_BASE_PLATFORMS="$(printf '%s\n' "$CATALOG_ADJUST_OUT" | sed -n '2p')"
+
 # Allowlist-only offline runtime-pins preflight & EXPECT_YOUTUBE_HELPER=auto resolution
 # (inspects main unit base layer + static drop-ins; NEVER sources EnvironmentFile or reads
 # secrets/tokens/proxy URLs; fails closed before stopping the live service if the rollback
@@ -855,7 +926,8 @@ YT_HELPER_SIGNAL1="$(
   SERVICE_NAME_ENV="$SERVICE_NAME" \
   BIN_PATH_ENV="$BACKEND_BIN_PATH" \
   EXPECT_YOUTUBE_HELPER_MODE_ENV="$EXPECT_YOUTUBE_HELPER_MODE" \
-  EXPECTED_PLATFORMS_ENV="$EXPECTED_PLATFORMS" \
+  EXPECTED_PLATFORMS_ENV="$ROLLBACK_EXPECTED_PLATFORMS" \
+  TARGET_BASE_PLATFORMS_ENV="$TARGET_BASE_PLATFORMS" \
   "$PYTHON_BIN" - <<'PY'
 import json
 import os
@@ -1042,6 +1114,8 @@ else:
 expect_helper_mode = os.environ.get("EXPECT_YOUTUBE_HELPER_MODE_ENV", "auto").strip().lower()
 expected_platforms_raw = os.environ.get("EXPECTED_PLATFORMS_ENV", "").strip()
 expected_platforms = int(expected_platforms_raw) if expected_platforms_raw.isdigit() else 0
+target_base_raw = os.environ.get("TARGET_BASE_PLATFORMS_ENV", "").strip()
+target_base_threshold = int(target_base_raw) if target_base_raw.isdigit() and int(target_base_raw) > 0 else 13
 
 if not filtered:
     if expect_helper_mode == "1":
@@ -1115,7 +1189,7 @@ else:
             )
             sys.exit(1)
         if checked_cnt == 0 or status == "skipped_all_disabled":
-            if expected_platforms > 11:
+            if expected_platforms > target_base_threshold:
                 print(
                     f"Error: EXPECTED_PLATFORMS={expected_platforms} expects yt-dlp platforms, but rollback target offline preflight checked 0 components ({summary}); aborting rollback before cutover.",
                     file=sys.stderr,
@@ -1388,20 +1462,32 @@ PY
     return 1
   fi
 
-  if ! PLATFORMS_JSON_ENV="$public_platforms_json" MIN_PLATFORMS_ENV="$MIN_PLATFORMS" EXPECTED_PLATFORMS_ENV="$EXPECTED_PLATFORMS" "$PYTHON_BIN" - <<'PY'; then
+  if ! PLATFORMS_JSON_ENV="$public_platforms_json" MIN_PLATFORMS_ENV="$MIN_PLATFORMS" EXPECTED_PLATFORMS_ENV="$ROLLBACK_EXPECTED_PLATFORMS" "$PYTHON_BIN" - <<'PY'; then
 import json
 import os
 import sys
 
-payload = json.loads(os.environ["PLATFORMS_JSON_ENV"])
+try:
+    payload = json.loads(os.environ["PLATFORMS_JSON_ENV"])
+except json.JSONDecodeError as exc:
+    print(f"Error: rollback smoke check failed: /api/platforms returned non-JSON: {exc}", file=sys.stderr)
+    sys.exit(1)
 if payload.get("code") != "OK":
+    print(f"Error: rollback smoke check failed: public /api/platforms code={payload.get('code')}", file=sys.stderr)
     sys.exit(1)
 count = len(payload.get("data", {}).get("platforms", []))
+min_p = int(os.environ["MIN_PLATFORMS_ENV"])
 exp_p = os.environ["EXPECTED_PLATFORMS_ENV"].strip()
 if exp_p:
     if count != int(exp_p):
+        print(
+            f"Error: rollback smoke check failed: public /api/platforms count {count} != expected {exp_p} "
+            f"(set DOKITOOL_EXPECTED_PLATFORMS={count} explicitly if rolling back across catalog size changes)",
+            file=sys.stderr,
+        )
         sys.exit(1)
-elif count < int(os.environ["MIN_PLATFORMS_ENV"]):
+elif count < min_p:
+    print(f"Error: rollback smoke check failed: public /api/platforms count {count} < minimum {min_p}", file=sys.stderr)
     sys.exit(1)
 PY
     return 1

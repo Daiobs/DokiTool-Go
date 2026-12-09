@@ -603,6 +603,8 @@ func TestChannelDependentPublicMediaMustDisableParseCache(t *testing.T) {
 		"xiaohongshu": {"https://www.xiaohongshu.com/explore/66a1b2c3d4e5f6a7b8c9d0e1", "http://sns-video-bd.xhscdn.com/stream/demo.mp4"},
 		"pinterest":   {"https://www.pinterest.com/pin/858146903966145191/", "https://v1.pinimg.com/videos/mc/720p/aa/bb/demo.mp4"},
 		"tiktok":      {"https://www.tiktok.com/@demo/video/7345678901234567890", "https://v16-web-newkey.tiktokcdn.com/demo/video.mp4"},
+		"jimeng":      {"https://jimeng.jianying.com/ai-tool/work-detail/7000000000000000001", "https://v26-artist.vlabvod.com/demo/video.mp4"},
+		"doubao":      {"https://www.doubao.com/thread/x00000000000000000000000000000001", "https://p3-flow-imagex-sign.byteimg.com/demo/image.png"},
 		"x":           {"https://x.com/user/status/1800000000000000001", "https://video.twimg.com/ext_tw_video/1/pu/vid/avc1/demo.mp4"},
 		"youtube":     {"https://www.youtube.com/watch?v=dQw4w9WgXcQ", "https://rr1---sn-npoe7n7r.googlevideo.com/videoplayback?itag=18"},
 		"instagram":   {"https://www.instagram.com/reel/C123456/", "https://scontent.cdninstagram.com/v/demo.mp4"},

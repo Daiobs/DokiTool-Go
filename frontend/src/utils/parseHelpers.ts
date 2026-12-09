@@ -2,11 +2,11 @@ import { supportedPlatforms } from "./platforms";
 import { isMobileBrowser as detectMobileBrowser } from "../ssr/initialState";
 import { withTbvideoItems } from "../services/tbvideo";
 import {
-  PLATFORM_DOMAIN_SPEC_IDS,
+  WEB_PLATFORM_DOMAIN_SPEC_IDS,
   detectClientAssistedParseKind,
-  matchPlatformDomainHost,
+  matchWebPlatformDomainHost,
   type ClientAssistedParseKind,
-} from "../core/platformDomains";
+} from "./webPlatformDomains";
 
 export { detectClientAssistedParseKind, type ClientAssistedParseKind };
 import {
@@ -48,13 +48,13 @@ export function detectUrlPlatform(rawUrl: string): string | null {
     }
     const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
     if (!host) return null;
-    const spec = matchPlatformDomainHost(host);
+    const spec = matchWebPlatformDomainHost(host);
     if (spec) return spec.id;
     const matchHost = (d: string) => host === d || host.endsWith(`.${d}`);
     for (const p of supportedPlatforms.value) {
       // Never widen core platforms that have explicit exact/suffix rules in SSOT
-      // (e.g. facebook exact_domains or zuiyou share.xiaochuankeji.cn).
-      if (PLATFORM_DOMAIN_SPEC_IDS.has(p.id)) continue;
+      // (e.g. facebook/jimeng/doubao exact_domains or zuiyou share.xiaochuankeji.cn).
+      if (WEB_PLATFORM_DOMAIN_SPEC_IDS.has(p.id)) continue;
       const d = new URL(p.site_url)
         .hostname.replace(/^(?:www|h5)\./i, "")
         .toLowerCase()

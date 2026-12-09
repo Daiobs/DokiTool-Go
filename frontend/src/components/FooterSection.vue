@@ -130,7 +130,7 @@ const onSectionAnchorClick = (event, hash) => {
 const content = {
   'zh-CN': {
     version: '免费 · 免登录 · 浏览器直连',
-    desc: 'DokiTool 是一款免费、免登录的多平台媒体解析下载工具，支持抖音、小红书、B站、YouTube 等 16 个平台公开链接的无水印视频、原图集、实况照片与双语字幕保存。不收集账号与 Cookie，由浏览器直连下载、不存储任何媒体文件，版权归原平台与原作者所有，仅处理公开分享链接。',
+    desc: 'DokiTool 是一款免费、免登录的多平台媒体解析下载工具，支持抖音、小红书、B站、YouTube、即梦、豆包等 18 个平台公开链接的无水印视频、原图集、实况照片与双语字幕保存。不收集账号与 Cookie，由浏览器直连下载、不存储任何媒体文件，版权归原平台与原作者所有，仅处理公开分享链接。',
     quickLinks: '快速链接',
     home: '首页',
     batch: '批量解析',
@@ -146,7 +146,7 @@ const content = {
   },
   'en': {
     version: 'Free · No Login · Direct',
-    desc: 'DokiTool is a free, login-free multi-platform media downloader for public share links across 16 platforms—supporting watermark-free videos, photo albums, Live Photos, and bilingual subtitles. Zero cookies collected and zero media files stored; all rights belong to the original platforms and creators, public links only.',
+    desc: 'DokiTool is a free, login-free multi-platform media downloader for public share links across 18 platforms—supporting watermark-free videos, photo albums, Live Photos, and bilingual subtitles. Zero cookies collected and zero media files stored; all rights belong to the original platforms and creators, public links only.',
     quickLinks: 'Quick Links',
     home: 'Home',
     batch: 'Batch Parser',

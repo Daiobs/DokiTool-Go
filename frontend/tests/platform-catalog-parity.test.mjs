@@ -11,7 +11,11 @@ import {
   resolveDisplayDomains,
 } from "../scripts/generate-platform-catalog.mjs";
 import * as urlMatcher from "../src/extension/urlMatcher.ts";
+import * as webPlatformDomains from "../src/utils/webPlatformDomains.ts";
 import { detectUrlPlatform, detectClientAssistedParseKind } from "../src/utils/parseHelpers.ts";
+import { extractShareUrl } from "../src/utils/urlExtractor.ts";
+import { extractBatchUrls } from "../src/core/batchUrlExtractor.ts";
+import { localizeApiErrorMessage } from "../src/utils/parseErrorI18n.ts";
 import { KNOWN_EXTENSION_CAPABILITIES } from "../src/core/capabilityHub.ts";
 import { WEB_BRIDGE_CAPABILITIES } from "../src/extension/protocol.ts";
 
@@ -39,7 +43,7 @@ test("generate-platform-catalog.mjs --check passes on committed snapshot and rej
     0,
     `expected --check exit 0, got ${res.status}\nstdout: ${res.stdout}\nstderr: ${res.stderr}`,
   );
-  assert.match(res.stdout, /PASSED \(16 platforms\)/);
+  assert.match(res.stdout, /PASSED \(18 platforms\)/);
 
   // Unknown CLI flag must fail closed.
   const badFlag = spawnSync(process.execPath, [GENERATOR_SCRIPT, "--bogus"], {
@@ -70,7 +74,7 @@ test("generate-platform-catalog.mjs --check passes on committed snapshot and rej
 test("single-source backend/config/platforms.json matches generated platform-catalog.json with zero private field leakage", async () => {
   const { registry, corePlatforms, optionalPlatforms } =
     await loadSingleSourcePlatformConfigs();
-  assert.equal(corePlatforms.length, 11, "platforms.json must contain 11 default core platforms");
+  assert.equal(corePlatforms.length, 13, "platforms.json must contain 13 default core platforms");
   assert.deepEqual(
     optionalPlatforms.map((p) => p.id),
     ["x", "youtube", "instagram", "facebook", "tumblr"],
@@ -103,7 +107,7 @@ test("single-source backend/config/platforms.json matches generated platform-cat
   const diskCatalog = JSON.parse(await readFile(GENERATED_CATALOG_PATH, "utf8"));
   assert.equal(diskCatalog.schema_version, "1.0");
   assert.equal(diskCatalog.code, "OK");
-  assert.equal(diskCatalog.data.platforms.length, 16);
+  assert.equal(diskCatalog.data.platforms.length, 18);
   assert.deepEqual(
     diskCatalog.data.platforms,
     registry.map(({ id, name, site_url, icon, capabilities }) => ({
@@ -124,19 +128,58 @@ test("single-source backend/config/platforms.json matches generated platform-cat
   }
 });
 
-test("urlMatcher.ts PLATFORM_DOMAIN_SPECS stays in 100% parity with unified backend/config/platforms.json", async () => {
+test("webPlatformDomains.ts stays in 100% parity with 18-platform backend/config/platforms.json while frozen urlMatcher.ts stays exact 16-platform extension subset", async () => {
   const { registry } = await loadSingleSourcePlatformConfigs();
 
   assert.deepEqual(
-    [...urlMatcher.SUPPORTED_PLATFORM_IDS],
+    [...webPlatformDomains.WEB_SUPPORTED_PLATFORM_IDS],
     registry.map((p) => p.id),
   );
-  assert.equal(urlMatcher.PLATFORM_DOMAIN_SPECS.length, 16);
+  assert.equal(webPlatformDomains.WEB_PLATFORM_DOMAIN_SPECS.length, 18);
 
+  const registryById = new Map(registry.map((p) => [p.id, p]));
   for (let i = 0; i < registry.length; i++) {
     const src = registry[i];
-    const spec = urlMatcher.PLATFORM_DOMAIN_SPECS[i];
+    const spec = webPlatformDomains.WEB_PLATFORM_DOMAIN_SPECS[i];
     assert.equal(spec.id, src.id);
+    assert.equal(spec.label, src.name);
+
+    const expectedDomains = Array.isArray(src.domains) ? src.domains : [];
+    const expectedExact = Array.isArray(src.exact_domains)
+      ? src.exact_domains
+      : [];
+
+    assert.deepEqual(
+      spec.domains ? [...spec.domains] : [],
+      expectedDomains,
+      `web domains drift for platform ${src.id}`,
+    );
+    assert.deepEqual(
+      spec.exactDomains ? [...spec.exactDomains] : [],
+      expectedExact,
+      `web exactDomains drift for platform ${src.id}`,
+    );
+
+    for (const exactHost of expectedExact) {
+      assert.equal(
+        webPlatformDomains.matchWebPlatformDomainHost(exactHost)?.id,
+        src.id,
+        `web exact host ${exactHost} must match ${src.id}`,
+      );
+      assert.equal(
+        webPlatformDomains.matchWebPlatformDomainHost(`sub.${exactHost}`),
+        null,
+        `subdomain of web exact host ${exactHost} must be rejected`,
+      );
+    }
+  }
+
+  // Shipped Chrome MV3 extension v0.1.14 intentionally remains frozen on its 16-platform subset
+  // (pure-Web platforms jimeng/doubao require zero extension diff).
+  assert.equal(urlMatcher.PLATFORM_DOMAIN_SPECS.length, 16);
+  for (const spec of urlMatcher.PLATFORM_DOMAIN_SPECS) {
+    const src = registryById.get(spec.id);
+    assert.ok(src, `extension platform ${spec.id} must exist in backend/config/platforms.json`);
     assert.equal(spec.label, src.name);
 
     const expectedDomains = Array.isArray(src.domains) ? src.domains : [];
@@ -155,7 +198,6 @@ test("urlMatcher.ts PLATFORM_DOMAIN_SPECS stays in 100% parity with unified back
       `exactDomains drift for platform ${src.id}`,
     );
 
-    // Every configured suffix domain must match apex + subdomains and reject lookalikes.
     for (const domain of expectedDomains) {
       assert.equal(
         urlMatcher.matchSupportedPlatformUrl(`https://${domain}/item/123`)?.platform,
@@ -179,7 +221,6 @@ test("urlMatcher.ts PLATFORM_DOMAIN_SPECS stays in 100% parity with unified back
       );
     }
 
-    // Every configured exact domain must match itself ONLY and reject arbitrary subdomains.
     for (const exactHost of expectedExact) {
       assert.equal(
         urlMatcher.matchSupportedPlatformUrl(`https://${exactHost}/item/123`)?.platform,
@@ -345,6 +386,154 @@ test("parseHelpers.detectUrlPlatform stays in 100% parity with backend/config/pl
   assert.equal(detectClientAssistedParseKind("https://vm.tiktok.com/ZM8abc/", "tiktok"), "tiktok_helper");
   assert.equal(detectClientAssistedParseKind("https://www.tiktok.com/@i/video/123", "bilibili"), null);
   assert.equal(detectClientAssistedParseKind("https://evil.example/?q=youtube.com", "all"), null);
+});
+
+test("jimeng/dreamina and doubao exact-host detection, share extraction, and batch deduplication work in pure Web", () => {
+  assert.equal(detectUrlPlatform("https://jimeng.jianying.com/s/TestCode001/?t=8011"), "jimeng");
+  assert.equal(detectUrlPlatform("https://jimeng.jianying.com/ai-tool/work-detail/7000000000000000001"), "jimeng");
+  assert.equal(detectUrlPlatform("https://dreamina.capcut.com/activities/share/mproject?id=7000000000000000002"), "jimeng");
+  assert.equal(detectUrlPlatform("https://sub.jimeng.jianying.com/s/TestCode001/"), null);
+  assert.equal(detectUrlPlatform("https://jianying.com/ai-tool/work-detail/7000000000000000001"), null);
+
+  assert.equal(detectUrlPlatform("https://www.doubao.com/thread/x00000000000000000000000000000001"), "doubao");
+  assert.equal(detectUrlPlatform("https://doubao.com/thread/a000000000001"), "doubao");
+  assert.equal(detectUrlPlatform("https://api.doubao.com/thread/x00000000000000000000000000000001"), null);
+  assert.equal(detectUrlPlatform("https://evil-doubao.com/thread/x00000000000000000000000000000001"), null);
+
+  assert.equal(
+    extractShareUrl("看看这个即梦模板 jimeng.jianying.com/s/TestCode001/?t=8011 太棒了"),
+    "https://jimeng.jianying.com/s/TestCode001/?t=8011",
+  );
+  assert.equal(
+    extractShareUrl("豆包分享 https://www.doubao.com/thread/x00000000000000000000000000000001/ 快来查看"),
+    "https://www.doubao.com/thread/x00000000000000000000000000000001/",
+  );
+
+  const batch = extractBatchUrls([
+    "https://jimeng.jianying.com/ai-tool/work-detail/7000000000000000001?itemType=9",
+    "https://jimeng.jianying.com/activities/reflux/mproject?id=7000000000000000001&scene=cast",
+    "https://www.doubao.com/thread/x00000000000000000000000000000001?from=copy",
+    "https://doubao.com/thread/x00000000000000000000000000000001/",
+  ].join("\n"));
+  assert.equal(batch.items.length, 2, "equivalent Jimeng and Doubao share URLs must deduplicate");
+  assert.equal(batch.duplicateCount, 2);
+  assert.deepEqual(
+    batch.items.map((it) => it.platform),
+    ["jimeng", "doubao"],
+  );
+
+  // P2 #6: batchUrlExtractor Jimeng parity with backend urlpolicy/jimeng.go
+  const jimengQueryFallthrough = extractBatchUrls(
+    "https://jimeng.jianying.com/activities/reflux/mproject?id=notanid&work_id=7000000000000000005",
+  );
+  assert.equal(jimengQueryFallthrough.items.length, 1);
+  assert.deepEqual(jimengQueryFallthrough.items[0].warnings, []);
+
+  const jimengBadCases = extractBatchUrls([
+    "https://jimeng.jianying.com/s/TestCode001/extra",
+    "https://jimeng.jianying.com/random-page?id=7000000000000000006",
+    "https://jimeng.jianying.com/ai-tool/work-detail/0000700000000000000001",
+  ].join("\n"));
+  assert.equal(jimengBadCases.items.length, 3);
+  for (const item of jimengBadCases.items) {
+    assert.ok(
+      item.warnings.includes("likely_feed_or_profile"),
+      `expected likely_feed_or_profile warning for ${item.rawUrl}, got ${JSON.stringify(item.warnings)}`,
+    );
+  }
+});
+
+test("parseErrorI18n localizes all jimeng/dreamina/doubao backend errors in EN with zero CJK leakage and vite SSG dev route includes jimeng|doubao", async () => {
+  const cjkRe = /[\u3400-\u9fff]/;
+  const backendMessages = [
+    "请输入有效的即梦（Jimeng / Dreamina）作品链接或 /s/ 短链",
+    "即梦作品 ID 无效",
+    "即梦作品参数无效",
+    "该即梦作品未提供可下载的视频或图片",
+    "该即梦作品不存在或已下架",
+    "该即梦作品不存在、已删除或不可公开访问",
+    "该即梦作品为私密内容，无法公开解析",
+    "该即梦作品需要登录权限或受限访问",
+    "该即梦短链已失效或作品不存在",
+    "该即梦短链已失效或未指向公开作品",
+    "无法从即梦短链识别有效作品 ID，可能已失效",
+    "即梦短链解析超时，请稍后重试",
+    "即梦短链暂时无法解析，请稍后重试",
+    "即梦短链服务暂时不可用，请稍后重试",
+    "即梦短链返回异常状态，请稍后重试",
+    "即梦短链返回空响应（可能触发风控限制），请稍后重试",
+    "即梦短链跳转目标无效或缺失",
+    "即梦短链跳转目标异常",
+    "即梦短链跳转次数超过限制",
+    "即梦触发访问验证，请稍后重试",
+    "即梦请求过于频繁，请稍后重试",
+    "即梦暂时拒绝访问，请稍后重试",
+    "即梦上游请求超时，请稍后重试",
+    "即梦上游暂时不可用，请稍后重试",
+    "即梦上游服务暂时不可用，请稍后重试",
+    "即梦上游返回空响应（可能触发风控限制），请稍后重试",
+    "即梦作品元数据解析失败，请稍后重试",
+    "即梦社区作品元数据解析失败，请稍后重试",
+    "即梦业务接口返回异常格式，请稍后重试",
+    "即梦业务接口返回异常，请稍后重试",
+    "该 Dreamina 分享页未提供可下载媒体",
+    "该 Dreamina 作品未提供可用视频流",
+    "该 Dreamina 作品不存在或已下架",
+    "该 Dreamina 作品不存在或暂不支持此分享页形态",
+    "该 Dreamina 作品已失效或不可公开访问",
+    "Dreamina 请求过于频繁，请稍后重试",
+    "Dreamina 暂时拒绝访问，请稍后重试",
+    "Dreamina 上游请求超时，请稍后重试",
+    "Dreamina 上游暂时不可用，请稍后重试",
+    "Dreamina 上游服务暂时不可用，请稍后重试",
+    "Dreamina 上游返回空响应（可能触发风控限制），请稍后重试",
+    "Dreamina 分享页未包含有效作品数据",
+    "Dreamina 分享页数据解析失败",
+    "请输入有效的豆包（Doubao）公开分享链接（https://www.doubao.com/thread/...）",
+    "该豆包分享中未包含可下载的 AI 生成图片或视频",
+    "该豆包分享中的媒体地址已过期或暂不可用，请稍后重试",
+    "该豆包分享已失效",
+    "该豆包分享不存在或已失效",
+    "该豆包分享不存在、已失效或暂不支持公开解析",
+    "该豆包分享不存在、已撤回或暂不支持公开访问",
+    "该豆包分享不存在或未返回公开内容",
+    "该豆包分享未包含公开对话内容或类型暂不支持",
+    "该豆包分享当前不可公开访问或已失效",
+    "该豆包分享属于企业内部内容，无法公开解析",
+    "豆包请求过于频繁，请稍后重试",
+    "豆包暂时拒绝访问，请稍后重试",
+    "豆包上游访问受限，请稍后重试",
+    "豆包上游请求超时，请稍后重试",
+    "豆包上游暂时不可用，请稍后重试",
+    "豆包上游返回异常状态，请稍后重试",
+    "豆包分享数据解析失败，请稍后重试",
+    "豆包页面请求超时，请稍后重试",
+    "豆包页面暂时无法访问，请稍后重试",
+    "豆包页面返回异常，请稍后重试",
+    "豆包业务接口返回异常，请稍后重试",
+  ];
+  for (const msg of backendMessages) {
+    const en = localizeApiErrorMessage(msg, { locale: "en" });
+    assert.ok(en.length > 0 && !cjkRe.test(en), `CJK leaked in EN localization for ${msg}: got ${en}`);
+  }
+  assert.equal(
+    localizeApiErrorMessage("豆包请求过于频繁，请稍后重试", {
+      locale: "en",
+      code: "RATE_LIMITED",
+      status: 429,
+      retryAfterSeconds: 18,
+    }),
+    "Too many requests — please retry in 18s.",
+  );
+
+  // P2 #6: vite.config.js SSG_DEV_ROUTE_RE covers jimeng and doubao
+  const viteConfigSrc = await readFile(path.join(FRONTEND_ROOT, "vite.config.js"), "utf8");
+  const reMatch = viteConfigSrc.match(/const SSG_DEV_ROUTE_RE\s*=\s*(\/[^\n]+\/)/);
+  assert.ok(reMatch, "SSG_DEV_ROUTE_RE must exist in vite.config.js");
+  const devRe = new RegExp(reMatch[1].slice(1, -1));
+  for (const route of ["/jimeng/", "/en/jimeng/", "/doubao/", "/en/doubao/"]) {
+    assert.ok(devRe.test(route), `SSG_DEV_ROUTE_RE must match ${route}`);
+  }
 });
 
 test("extension capability SSOT constant is shared identically between capabilityHub and protocol", () => {

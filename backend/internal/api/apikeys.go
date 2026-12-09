@@ -87,6 +87,8 @@ var allowedKeyPlatforms = map[string]struct{}{
 	"xiaohongshu":   {},
 	"pinterest":     {},
 	"tiktok":        {},
+	"jimeng":        {},
+	"doubao":        {},
 	"x":             {},
 	"youtube":       {},
 	"instagram":     {},

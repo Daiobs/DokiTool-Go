@@ -204,7 +204,7 @@ test('Post-#37 precompressed static assets: dist/assets/*.js.br and .gz sidecars
   }
 });
 
-test('multi-page SSG emits all 38 static HTML pages with unique metadata, bidirectional hreflang, single H1, identical CSP bootstrap hash, and zero CJK on EN pages', async () => {
+test('multi-page SSG emits all 42 static HTML pages with unique metadata, bidirectional hreflang, single H1, identical CSP bootstrap hash, and zero CJK on EN pages', async () => {
   const corePlatforms = JSON.parse(await readFile(new URL('../../backend/config/platforms.json', import.meta.url), 'utf8'));
   const homeBootstrap = html.match(/<script id="dokitool-theme-bootstrap">([\s\S]*?)<\/script>/)?.[1];
   assert.ok(homeBootstrap, 'home page must contain theme bootstrap');
@@ -221,7 +221,7 @@ test('multi-page SSG emits all 38 static HTML pages with unique metadata, bidire
       { rel: `en/${p.id}/index.html`, kind: 'platform', locale: 'en', platformId: p.id, canonical: `https://snap.dokitool.com/en/${p.id}/`, zhUrl: `https://snap.dokitool.com/${p.id}/`, enUrl: `https://snap.dokitool.com/en/${p.id}/` },
     ]),
   ];
-  assert.equal(routeSpecs.length, 38);
+  assert.equal(routeSpecs.length, 42);
 
   const seenTitles = new Set();
   for (const spec of routeSpecs) {

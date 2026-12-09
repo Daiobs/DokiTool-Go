@@ -32,11 +32,11 @@ curl --get 'https://snap.example.com/api/parse' \
 - **角色与平台白名单边界**：`/api/stats` 与 `/api/monitor/patrol` 严格仅允许 `owner` 角色访问（`agent` / `friend` 密钥访问返回 HTTP `403 FORBIDDEN`）；若密钥配置了非空 `platforms` 平台白名单，请求白名单外的平台（以及未在白名单中显式声明 `"ytdlp_generic"` 时触发的第二级通用具名提取器兜底，无论缓存命中与否）同样返回 HTTP `403`（`code: "FORBIDDEN"`，`retryable: false`）。
 - **两级解析路由与独立长尾隔离池（`DOKITOOL_YTDLP_GENERIC_ENABLED`）**：
   - **第一级（核心目录优先）**：命中 `/api/platforms` 已注册核心平台的链接始终走各自专用解析器与快/慢池，行为与配额完全不变；
-  - **第二级（通用具名提取器兜底）**：仅在 `DOKITOOL_YTDLP_GENERIC_ENABLED=true`、路由为 `GET /api/parse` 且 `platform` 省略或为 `all` 时启用（`/api/resolve` 与显式指定 `platform=<id>` 绝不触发）。未命中核心目录的输入须通过严格公网分享链接校验（拒绝 `#fragment`、IP 字面量、`localhost` / `*.local` / `*.internal` / `*.invalid` / `*.lan` / `*.corp` / `*.intranet` / `*.private`、本站域名、非 80/443 端口、空路径与空查询参数及超过 `2048` 字节的链接；不合法时直接返回 `400 INVALID_INPUT`）。合法链接路由至独立隔离的 `PARSE_GENERIC` 准入池（在 `/api/stats` 中由 `admission.generic_slow` 暴露）与受限子进程并发槽位（在 `/api/stats` 中由 `ytdlp_generic` 暴露，与核心快/慢池完全隔离），严格禁用 `generic` 盲抓提取器及全部 16 个核心平台提取器家族；解析成功后 `data.platform` 返回规范化动态平台标识（如 `vimeo`、`reddit`、`soundcloud`、`twitch` 等，绝不暴露内部路由标识 `"ytdlp_generic"`），成功结果进入进程内短时缓存（TTL 上限 `60s`），无法识别的站点返回 `400 UNSUPPORTED_PLATFORM`（不污染动态统计桶）。
+  - **第二级（通用具名提取器兜底）**：仅在 `DOKITOOL_YTDLP_GENERIC_ENABLED=true`、路由为 `GET /api/parse` 且 `platform` 省略或为 `all` 时启用（`/api/resolve` 与显式指定 `platform=<id>` 绝不触发）。未命中核心目录的输入须通过严格公网分享链接校验（拒绝 `#fragment`、IP 字面量、`localhost` / `*.local` / `*.internal` / `*.invalid` / `*.lan` / `*.corp` / `*.intranet` / `*.private`、本站域名、非 80/443 端口、空路径与空查询参数及超过 `2048` 字节的链接；不合法时直接返回 `400 INVALID_INPUT`）。合法链接路由至独立隔离的 `PARSE_GENERIC` 准入池（在 `/api/stats` 中由 `admission.generic_slow` 暴露）与受限子进程并发槽位（在 `/api/stats` 中由 `ytdlp_generic` 暴露，与核心快/慢池完全隔离），严格禁用 `generic` 盲抓提取器及全部 18 个核心平台提取器家族；解析成功后 `data.platform` 返回规范化动态平台标识（如 `vimeo`、`reddit`、`soundcloud`、`twitch` 等，绝不暴露内部路由标识 `"ytdlp_generic"`），成功结果进入进程内短时缓存（TTL 上限 `60s`），无法识别的站点返回 `400 UNSUPPORTED_PLATFORM`（不污染动态统计桶）。
 - **鉴权后零槽位缓存快路径（Post-Auth Zero-Slot Cache Fast-Path）**：通过鉴权与平台白名单校验后，命中进程内新鲜缓存的 `GET /api/parse` 与 `GET /api/resolve` 请求，以及 `GET /api/platforms` 与命中缓存的 `GET /api/youtube/context` 请求，仅校验该密钥的快读速率桶即直接返回响应，**占用 `0` 个密钥并发槽位**，不会因该密钥并发池被慢请求占满而排队阻塞。
 - **`GET /api/stats` 监控扩展字段（`admission.generic_slow` / `ytdlp_generic` / `runtime` / `daily` / `hourly`）**：除累计请求、缓存、准入池（`admission.{fast,slow,generic_slow,owner}`）、`ytdlp`、`ytdlp_generic`、`shanghai`、`parse_latency_ms` 与 `api_keys` 外，`data` 同步返回三组只读脱敏字段（完整 Schema 见 [docs/openapi.json](openapi.json)）：
   - `data.runtime`：当前进程 12 项只读运行开关（`version`、`shanghai_mode`、`shanghai_bilibili`、`bilibili_dash`、`youtube_helper`、`ejs_mode`、`xhs_transport`、`ytdlp_enabled`、`ytdlp_generic_enabled`、`tbvideo_pipigx`、`tbvideo_zuiyou`、`stats_persistence_enabled`），绝不暴露任何 URL、IP、路径或凭据；
-  - `data.daily`：按 `Asia/Shanghai`（UTC+8）自然日升序排列的滚动日桶数组（最多 30 天），每项含 `date`（`YYYY-MM-DD`）、`total`、`ok`、`failed`、`cache_hits`、`shanghai_hits`、`latency_ms`（`p50_ms` / `p95_ms` / `max_ms`）及 `by_platform`（按平台汇总总量、成功/失败数、`by_code` 错误分布与 `p95_ms`；平台键覆盖 16 个核心平台、`unknown`、受控上限 64 个规范化长尾提取器标识及溢出桶 `ytdlp_other`）；
+  - `data.daily`：按 `Asia/Shanghai`（UTC+8）自然日升序排列的滚动日桶数组（最多 30 天），每项含 `date`（`YYYY-MM-DD`）、`total`、`ok`、`failed`、`cache_hits`、`shanghai_hits`、`latency_ms`（`p50_ms` / `p95_ms` / `max_ms`）及 `by_platform`（按平台汇总总量、成功/失败数、`by_code` 错误分布与 `p95_ms`；平台键覆盖 18 个核心平台、`unknown`、受控上限 64 个规范化长尾提取器标识及溢出桶 `ytdlp_other`）；
   - `data.hourly`：按 `Asia/Shanghai`（`+08:00`）整点升序排列的滚动时桶数组（最多 24 小时），每项含 `hour_start`（RFC 3339）、`total`、`ok`、`failed`、`cache_hits`。配置 `DOKITOOL_STATS_SNAPSHOT_PATH` 后，日桶与时桶会按原子写盘跨重启保留（见 [CONFIGURATION.md](CONFIGURATION.md)）。
 
 目录响应为 `{"schema_version":"1.0","code":"OK","data":{"platforms":[...]}}`。每个平台包含 `id/name/site_url/capabilities`，可选 `icon`；不会返回内部文件路径。唯一注册源是 `backend/config/platforms.json`，同时供后端路由、CLI 导出和前端构建快照使用。运行中的页面也会获取目录，失败时保留构建快照。没有专用展示图标的新平台使用通用图标，不影响解析。
@@ -162,7 +162,7 @@ variant 的 `state:"deferred"` 是待解析能力预留，只有 ID、可选标�
 
 ## 零服务端媒体中转与防盗链视频直连边界
 
-自 `v4.6.0` 起，历史 `/api/media/weibo` 签名媒体中转路由已全面退役（请求返回 `404`），全站 16 个核心平台全部坚持**零服务端媒体中转**：
+自 `v4.6.0` 起，历史 `/api/media/weibo` 签名媒体中转路由已全面退役（请求返回 `404`），全站 18 个核心平台全部坚持**零服务端媒体中转**：
 - 微博与 TikTok 等校验 `Referer` 防盗链的视频 CDN 源统一由公开层校验域名白名单并标注 `access: "direct"` 与 `browser_fetch: "blocked"`（微博接入进程内 `parseCache` 与 `singleflight`）；
 - 桌面 Chrome MV3 官方扩展（`v0.1.14`）通过仅绑定扩展自身（`initiatorDomains: [chrome.runtime.id]`）的零 Cookie 动态 DNR 规则（微博 `RULE 1003`、TikTok 媒体下载 `RULE 1009` 及协同解析 `RULE 1010/1011`）在浏览器本地完成协同解析与满血直下；未安装扩展的纯 Web 页面展示封面蒙层与一键安装扩展引导，不再向 `<video>` 喂入必然 `403` 的防盗链链接。
 

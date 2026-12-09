@@ -101,6 +101,26 @@
     "domains": ["tiktok.com"]
   },
   {
+    "id": "jimeng",
+    "name": "即梦",
+    "site_url": "https://jimeng.jianying.com/",
+    "icon": "jimeng",
+    "capabilities": ["video", "image"],
+    "domains": [],
+    "exact_domains": ["jimeng.jianying.com", "dreamina.capcut.com"],
+    "display_domains": ["jimeng.jianying.com", "dreamina.capcut.com"]
+  },
+  {
+    "id": "doubao",
+    "name": "豆包",
+    "site_url": "https://www.doubao.com/",
+    "icon": "doubao",
+    "capabilities": ["video", "image"],
+    "domains": [],
+    "exact_domains": ["doubao.com", "www.doubao.com"],
+    "display_domains": ["doubao.com"]
+  },
+  {
     "id": "x",
     "name": "X",
     "site_url": "https://x.com/",

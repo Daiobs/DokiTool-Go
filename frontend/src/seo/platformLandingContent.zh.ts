@@ -805,6 +805,140 @@ export const PLATFORM_LANDING_ZH: Readonly<
     relatedPlatformIds: ["douyin", "youtube", "instagram", "x", "pinterest"],
   },
 
+  jimeng: {
+    id: "jimeng",
+    locale: "zh-CN",
+    displayName: "即梦",
+    title: "即梦（Jimeng / Dreamina）原画视频与无损 PNG 原图解析下载 | DokiTool",
+    metaDescription:
+      "DokiTool 即梦公开作品解析工具，支持 jimeng.jianying.com /s/ 短链、作品详情页及海外 Dreamina 分享页。纯网页零 Cookie 免扩展直下公开原画视频与无损 PNG 单图/多图合集，完整保留原始字节与画质。",
+    metaKeywords:
+      "即梦视频下载,即梦无水印原图,Dreamina下载,jimeng.jianying.com,dreamina.capcut.com,DokiTool",
+    ogDescription:
+      "零 Cookie 纯网页直下即梦（Jimeng / Dreamina）公开原画视频与无损 PNG 原图合集，支持 /s/ 短链自动展开，无需安装扩展。",
+    heroBadge: "即梦（Jimeng / Dreamina）· 原画视频 & 无损 PNG · 纯网页直下",
+    heroH1: "即梦公开原画视频与无损原图解析下载",
+    heroDesc:
+      "支持即梦（jimeng.jianying.com）公开模板视频、AI 展示视频、短视频、单图与多图合集，以及海外版 Dreamina（dreamina.capcut.com）公开分享页。优先锁定源站最高画质原画视频与无损 PNG 原图，纯网页开箱直连保存。",
+    inputPlaceholder: "粘贴 jimeng.jianying.com/s/… 或 dreamina.capcut.com 公开分享链接…",
+    deliveryMode: "pure-web",
+    deliveryBadge: "纯网页免扩展直下 · 无需登录",
+    maxQualityBadge: "原画视频 & 无损 PNG 原图",
+    mediaTypesLabel: "原画 MP4 视频 / 无损 PNG 单图 / 多图合集",
+    supportedDomainsNote:
+      "精确支持 jimeng.jianying.com（/s/ 短链、/ai-tool/work-detail/、/activities/ 分享页）与海外 dreamina.capcut.com 公开分享页。",
+    highlights: [
+      {
+        title: "覆盖 5 类公开作品形态与 /s/ 短链自动展开",
+        detail:
+          "支持模板视频、展示视频、AI 短视频、无损单图及多图合集，粘贴即梦 App 或网页分享的 /s/ 短链即可自动展开并识别全部公开媒体。",
+      },
+      {
+        title: "原画优先，原字节保留原始画质与元数据",
+        detail:
+          "图片优先提取最高分辨率无损 PNG 原图，视频优先提取源站原画流并提供双线备份；全程零重编码、原字节交付并保留平台原生元数据。",
+      },
+      {
+        title: "兼容海外 Dreamina 分享页，纯网页免扩展保存",
+        detail:
+          "同源支持 dreamina.capcut.com 公开模板分享页，且全链路支持浏览器 no-referrer + CORS 直连下载与多图 ZIP 打包，无需安装扩展或登录账号。",
+      },
+    ],
+    honestLimits:
+      "仅支持公开可访问的即梦与 Dreamina 分享作品，不支持私密草稿或已下架链接；原字节保留平台自带的原生内容标识与元数据，不提供水印或 AI 标识擦除功能。",
+    steps: [
+      "在即梦网页端、App 或 Dreamina 复制公开作品详情链接或 /s/ 分享短链。",
+      "粘贴至上方输入框并点击「开始解析」，自动获取原画视频或无损 PNG 图集。",
+      "在浏览器中直接预览并点击下载单个文件或一键打包下载全部原图。",
+    ],
+    faqs: [
+      {
+        q: "下载即梦视频和图片需要安装 Chrome 扩展或登录即梦账号吗？",
+        a: "不需要。即梦与 Dreamina 公开媒体 CDN 原生支持浏览器 no-referrer 直连与跨域读取，在网页端免登录、免扩展即可直接预览和保存原文件。",
+      },
+      {
+        q: "即梦多图作品下载下来是压缩后的缩略图还是原图？",
+        a: "DokiTool 优先提取接口返回的原始无损 PNG 大图而非缩略图，并支持一键流式打包为 ZIP 保留全部原图字节。",
+      },
+      {
+        q: "支持海外版 Dreamina（dreamina.capcut.com）的分享链接吗？",
+        a: "支持。直接粘贴 dreamina.capcut.com 的公开分享页链接即可同源解析高清视频流与封面，纯网页直接下载。",
+      },
+      {
+        q: "为什么部分已删除或私密草稿链接会提示无法访问？",
+        a: "DokiTool 坚持零登录、仅解析公开内容原则。对不存在、已下架或设为私密的作品会直接给出明确提示，不绕过任何访问权限。",
+      },
+    ],
+    relatedPlatformIds: ["doubao", "douyin", "xiaohongshu", "pinterest", "tiktok"],
+  },
+
+  doubao: {
+    id: "doubao",
+    locale: "zh-CN",
+    displayName: "豆包",
+    title: "豆包（Doubao）分享原图与 AI 视频解析下载 | DokiTool",
+    metaDescription:
+      "DokiTool 豆包公开分享解析工具，支持 www.doubao.com/thread/ 公开链接的多图、单图（含竖版海报）、Seedance 视频与图文混排。免登录零 Cookie 纯网页直下无可见水印 PNG 原图与高清视频，严格隔离用户参考图并支持过期签名自动刷新。",
+    metaKeywords:
+      "豆包图片下载,豆包无水印原图,豆包视频下载,doubao.com/thread,DokiTool",
+    ogDescription:
+      "免登录解析豆包公开 /thread/ 分享页的无可见水印 PNG 原图、Seedance 视频与图文混排，纯网页直连下载无需扩展。",
+    heroBadge: "豆包（Doubao）· 无水印原图 & AI 视频 · 纯网页直下",
+    heroH1: "豆包公开分享原图与视频解析下载",
+    heroDesc:
+      "支持豆包公开 /thread/ 分享链接（单图、多图、竖版海报、Seedance 视频及图文混排）。自动提取无可见水印的原生 PNG 原图，并隔离用户上传参考图；针对历史分享签名过期或冷节点自动刷新可播地址，纯网页直接保存。",
+    inputPlaceholder: "粘贴 https://www.doubao.com/thread/… 豆包公开分享链接…",
+    deliveryMode: "pure-web",
+    deliveryBadge: "纯网页免扩展直下 · 终端免登录",
+    maxQualityBadge: "原生无可见水印 PNG 原图 / 720p–1080p MP4",
+    mediaTypesLabel: "无可见水印 PNG 原图 / Seedance 视频 / 图文混排",
+    supportedDomainsNote:
+      "精确支持 doubao.com 与 www.doubao.com 的公开 /thread/ 对话分享链接（不含文档、云盘或播客分享路径）。",
+    highlights: [
+      {
+        title: "优先无可见水印 PNG 原图，严格隔离用户参考图",
+        detail:
+          "针对 AI 生图作品优先锁定源站原生无可见水印的 PNG 原图（image_ori_raw），并通过消息角色结构严格排除用户上传的参考附件，只交付 AI 生成成品。",
+      },
+      {
+        title: "历史分享签名过期与冷节点自动刷新恢复",
+        detail:
+          "当旧分享链接中的视频播放地址或封面签名已过期，或命中冷节点时，后端自动通过独立匿名访客会话刷新有效直链并输出多线路备选，无需用户登录豆包账号。",
+      },
+      {
+        title: "图文混排与多图网格一键打包直下",
+        detail:
+          "完整提取多轮对话中的图文混排与全部生成图（上限 30 项），支持视频优先预览、多图流式 ZIP 打包，纯网页端无需扩展即可完成保存。",
+      },
+    ],
+    honestLimits:
+      "仅支持公开有效的 /thread/ 对话分享链接，不支持已失效/撤回分享、企业内部分享、纯文字对话以及文档/云盘/播客分享；若源站视频仅提供平台原版带标识流，则按原始视频直接交付，不额外去除或篡改平台标识。",
+    steps: [
+      "在豆包网页端或 App 中打开公开分享页面，复制 https://www.doubao.com/thread/... 链接。",
+      "粘贴到上方输入框点击「开始解析」，自动识别全部 AI 生成原图与视频。",
+      "点击直接保存单张无可见水印 PNG 原图、视频文件，或一键打包全部媒体为 ZIP。",
+    ],
+    faqs: [
+      {
+        q: "使用 DokiTool 下载豆包分享的图片和视频需要登录豆包账号吗？",
+        a: "不需要。终端用户全程免登录，DokiTool 不读取也不会收集你的浏览器 Cookie；仅在刷新过期视频地址或冷节点图片时按需使用隔离的匿名访客会话。",
+      },
+      {
+        q: "豆包图生图分享里我自己上传的参考图会被一起抓取吗？",
+        a: "不会。解析器按豆包数据结构严格限定仅提取 AI 生成成品块，自动跳过人类消息中的上传附件（attachment_block）与本地参考项。",
+      },
+      {
+        q: "下载的豆包图片和视频带有水印吗？",
+        a: "图片优先提取源站原生提供的无可见水印 PNG 原图；视频遵循「有原生无标识优先、仅有平台原版流则原样交付」原则，保留完整画质且不做二次转码或擦除处理。",
+      },
+      {
+        q: "为什么粘贴的链接提示「该豆包分享已失效」或无法解析？",
+        a: "若原作者取消了分享、链接已过期，或属于企业内部分享及非 /thread/ 路由（如文档、云盘、播客），解析器会按 Fail-Closed 原则直接提示不可用。",
+      },
+    ],
+    relatedPlatformIds: ["jimeng", "douyin", "xiaohongshu", "kuaishou", "pinterest"],
+  },
+
   x: {
     id: "x",
     locale: "zh-CN",

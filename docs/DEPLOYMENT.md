@@ -116,7 +116,7 @@
        <new_release_dir>/bin/dokitool runtime-pins --verify-env
        ```
      - 确认返回 `verify_env.ok=true` 且 `verify_env.status="verified"`（可通过追加 `--require-any` 防止全空环境变量静默跳过校验）后再随切换窗口原子更新运行时软链并重启服务；`deploy.sh` 与 `rollback.sh` 切服前亦会按非敏感白名单（扫描主 unit 文件及 systemd drop-in 中的 9 个 `DOKITOOL_YTDLP_*` / `DOKITOOL_YOUTUBE_HELPER` / `DOKITOOL_DENO_BINARY` / `DOKITOOL_EJS_DIR` 键，绝不 `source` 或读取令牌/代理凭据）离线预检目标二进制的 `runtime-pins --verify-env`；
-     - `EXPECT_YOUTUBE_HELPER` 默认为 `auto`（优先以主 unit 文件及非敏感 drop-in 静态配置为第一信号、切前 `/api/youtube/finalize` 活体探测为第二信号；`/etc/dokitool/release.conf` 中显式配置的 `EXPECT_YOUTUBE_HELPER=1/0/auto` 均受支持且显式 `1/0` 保持最高优先级）；生产主节点仍建议显式配置 `EXPECTED_PLATFORMS=16` 与 `EXPECT_YOUTUBE_HELPER=1`，确保任意平台数跌落（如 `16 -> 11`）或 `/api/youtube/finalize` 静默失活都能在切换后立即 fail-closed 并自动回滚；
+     - `EXPECT_YOUTUBE_HELPER` 默认为 `auto`（优先以主 unit 文件及非敏感 drop-in 静态配置为第一信号、切前 `/api/youtube/finalize` 活体探测为第二信号；`/etc/dokitool/release.conf` 中显式配置的 `EXPECT_YOUTUBE_HELPER=1/0/auto` 均受支持且显式 `1/0` 保持最高优先级）；生产主节点仍建议显式配置 `EXPECTED_PLATFORMS=18` 与 `EXPECT_YOUTUBE_HELPER=1`，确保任意平台数跌落（如 `18 -> 13`）或 `/api/youtube/finalize` 静默失活都能在切换后立即 fail-closed 并自动回滚；
      - 回滚涉及 `runtime_pins=true` 的跨版本切换时，**必须先将运行时软链原子切回上一版保留目录**（可用旧版 `<prev_binary> runtime-pins --verify-env` 离线复验匹配），再执行 `ops/release/rollback.sh`。
 2. **产物校验与不可变目录落盘**：
    - 验证 `release-manifest.json` 及全部待部署产物通过 OpenSSH Ed25519 离线验签和/或 SLSA v1 验签与 SHA-256/体积核对；
@@ -141,7 +141,7 @@
 1. **切换后即时冒烟（阶段一）**：
    - 校验 `/proc/$PID/exe` SHA-256、`systemctl show -p ExecStart` 继承参数、journal 零 `preflight failed / fatal / panic / error`；
    - 运行 `scripts/check-download-headers.py`（18 项静态与安全头契约，含 `/` 与 `/helper/extension-version.json` 唯一 `Cache-Control: no-store`、条件请求返回 `200` 零 `304`、精确 `/downloads/bridge.html` 唯一 `X-Frame-Options: SAMEORIGIN`）；
-   - 运行 `scripts/prod-smoke/smoke.py --base-url https://snap.dokitool.com --manifest <release-manifest.json>`，校验 `frontend_dist_files`、16 核心平台目录、缓存、X 快路径、抖音国内源、直连标记与接口边界。
+   - 运行 `scripts/prod-smoke/smoke.py --base-url https://snap.dokitool.com --manifest <release-manifest.json>`，校验 `frontend_dist_files`、18 核心平台目录、缓存、X 快路径、抖音国内源、直连标记与接口边界。
 2. **阶段二无头静默浏览器复测**：按 `scripts/release-change-surface.py` 与 [RELEASE-RECEIPT.md](RELEASE-RECEIPT.md) §3 风险分档（`skip` / `lite` / `full`）在隔离无头 Chrome 上使用零修改官方扩展执行 `scripts/prod-smoke/stage2_browser.mjs`。
 3. **私有运维台账归档（零公开仓污染）**：阶段一与阶段二脱敏回执（仍强制执行 `redaction_scan` 零敏感项门禁）统一归档至**私有运维台账 / 本地持久化运维目录**，不再在公开代码仓开启部署 Issue 或张贴主机运行状态。
 4. **Monitor 持续低频平台巡检闭环（推荐东京主站启用）**：
@@ -173,7 +173,7 @@ Caddy 站点配置（通用示例见 `ops/examples/snap.caddy`）需满足以下
 
 ## 零服务端媒体中转与防盗链视频直连（微博 / TikTok）
 
-全站 16 个核心平台统一坚持零服务端媒体中转（历史 `/api/media/weibo` 签名媒体中转路由与 `SNAP_MEDIA_SIGNING_KEY` 已彻底移除）：
+全站 18 个核心平台统一坚持零服务端媒体中转（历史 `/api/media/weibo` 签名媒体中转路由与 `SNAP_MEDIA_SIGNING_KEY` 已彻底移除）：
 
 1. 微博（`*.weibocdn.com`）与 TikTok（`*.tiktokcdn.com` / `*.tiktokcdn-us.com` / `*.tiktokcdn-eu.com` / `*.tiktokv.com`）视频均在公开边界完成官方 CDN 白名单校验后直接输出 `access: "direct"` + `browser_fetch: "blocked"`；
 2. 桌面浏览器通过 Chrome MV3 官方扩展的隔离 DNR 规则（`RULE 1003` / `RULE 1009`，严格绑定 `initiatorDomains: [extensionId]` 且移除 `Cookie` 与 `Origin`）完成零中转直连下载；

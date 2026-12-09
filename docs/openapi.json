@@ -2124,6 +2124,8 @@
           "zuiyou",
           "pinterest",
           "tiktok",
+          "jimeng",
+          "doubao",
           "x",
           "youtube",
           "instagram",
@@ -2373,7 +2375,7 @@
         "type": "string",
         "pattern": "^[a-z0-9][a-z0-9_:-]{0,31}$",
         "maxLength": 32,
-        "description": "Core 16 platform identifier, 'unknown', bounded normalized long-tail extractor identifier (up to 64 distinct keys), 'ytdlp_unmatched', or 'ytdlp_other'."
+        "description": "Core 18 platform identifier, 'unknown', bounded normalized long-tail extractor identifier (up to 64 distinct keys), 'ytdlp_unmatched', or 'ytdlp_other'."
       },
       "StatsOutcomeCode": {
         "type": "string",
@@ -4282,6 +4284,8 @@
               "xiaohongshu",
               "pinterest",
               "tiktok",
+              "jimeng",
+              "doubao",
               "x",
               "youtube",
               "instagram",
@@ -4418,6 +4422,8 @@
           "xiaohongshu",
           "pinterest",
           "tiktok",
+          "jimeng",
+          "doubao",
           "x",
           "youtube",
           "instagram",
@@ -4799,9 +4805,9 @@
           },
           "circuit_breakers": {
             "type": "array",
-            "minItems": 16,
-            "maxItems": 16,
-            "description": "Current circuit breaker state for all 16 core platforms in fixed canonical order.",
+            "minItems": 18,
+            "maxItems": 18,
+            "description": "Current circuit breaker state for all 18 core platforms in fixed canonical order.",
             "items": {
               "$ref": "#/components/schemas/CircuitBreakerPlatformSnapshot"
             }

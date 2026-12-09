@@ -31,7 +31,7 @@ func TestCatalogUsesSingleRegistry(t *testing.T) {
 	}
 	expectedRows := unified.Slice(unified.Map(unified.Map(oracle["expected"])["data"])["platforms"])
 	rows := unified.Slice(unified.Map(c.Envelope()["data"])["platforms"])
-	if len(rows) != 11 || unified.Map(rows[0])["id"] != "douyin" || unified.Map(rows[10])["id"] != "tiktok" {
+	if len(rows) != 13 || unified.Map(rows[0])["id"] != "douyin" || unified.Map(rows[11])["id"] != "jimeng" || unified.Map(rows[12])["id"] != "doubao" {
 		t.Fatalf("catalog order/size changed: len=%d", len(rows))
 	}
 	if !unified.Equal(rows[:len(expectedRows)], expectedRows) {
@@ -53,16 +53,24 @@ func TestInputDomainBoundary(t *testing.T) {
 		"https://www.douyin.com/video/中文": "", "https://www.douyin.com/video/%E4%B8%AD": "douyin",
 		"https://v.douyin.com/share/": "douyin", "https://WWW.DOUYIN.COM:443/video/123": "douyin", "http://b23.tv/x?p=2": "bilibili", "https://www.rednote.com/explore/a": "xiaohongshu",
 		"https://douyin.com.evil.example/video/1": "", "https://notdouyin.com/": "", "https://evil.example/?next=https://douyin.com": "", "https://user@douyin.com/": "", "https://douyin.com:8443/": "", "https://douyin.com\\@evil.example/": "", "file://douyin.com/": "", "https://douyin.com./": "",
-		"https://share.xiaochuankeji.cn/hybrid/share/post?pid=163566379": "zuiyou",
-		"http://SHARE.XIAOCHUANKEJI.CN:80/detail/163566379":              "zuiyou",
-		"https://sub.share.xiaochuankeji.cn/hybrid/share/post?pid=1":     "",
-		"https://www.share.xiaochuankeji.cn/hybrid/share/post?pid=1":     "",
-		"https://xiaochuankeji.cn/hybrid/share/post?pid=1":               "",
-		"https://evilshare.xiaochuankeji.cn/hybrid/share/post?pid=1":     "",
-		"https://share.xiaochuankeji.cn.evil.com/hybrid/share/post":      "",
-		"https://user:pass@share.xiaochuankeji.cn/hybrid/share/post":     "",
-		"https://share.xiaochuankeji.cn:8080/hybrid/share/post":          "",
-		"https://share.xiaochuankeji.cn:8443/hybrid/share/post":          "",
+		"https://share.xiaochuankeji.cn/hybrid/share/post?pid=163566379":               "zuiyou",
+		"http://SHARE.XIAOCHUANKEJI.CN:80/detail/163566379":                            "zuiyou",
+		"https://sub.share.xiaochuankeji.cn/hybrid/share/post?pid=1":                   "",
+		"https://www.share.xiaochuankeji.cn/hybrid/share/post?pid=1":                   "",
+		"https://xiaochuankeji.cn/hybrid/share/post?pid=1":                             "",
+		"https://evilshare.xiaochuankeji.cn/hybrid/share/post?pid=1":                   "",
+		"https://share.xiaochuankeji.cn.evil.com/hybrid/share/post":                    "",
+		"https://user:pass@share.xiaochuankeji.cn/hybrid/share/post":                   "",
+		"https://share.xiaochuankeji.cn:8080/hybrid/share/post":                        "",
+		"https://share.xiaochuankeji.cn:8443/hybrid/share/post":                        "",
+		"https://jimeng.jianying.com/s/AbCdEf12345/?t=8011":                            "jimeng",
+		"https://dreamina.capcut.com/activities/share/mproject?id=7000000000000000001": "jimeng",
+		"https://sub.jimeng.jianying.com/s/AbCdEf12345/":                               "",
+		"https://jianying.com/ai-tool/work-detail/7000000000000000001":                 "",
+		"https://www.doubao.com/thread/x00000000000000000000000000000001":              "doubao",
+		"https://doubao.com/thread/a000000000001":                                      "doubao",
+		"https://api.doubao.com/thread/x00000000000000000000000000000001":              "",
+		"https://evil-doubao.com/thread/x00000000000000000000000000000001":             "",
 	} {
 		if actual := c.PlatformForURL(raw); actual != expected {
 			t.Errorf("%s => %q want %q", raw, actual, expected)
@@ -154,8 +162,8 @@ func TestCatalogExtraRegistryAndFacebookExactHost(t *testing.T) {
 	}
 
 	rows := unified.Slice(unified.Map(c.Envelope()["data"])["platforms"])
-	if len(rows) != 16 {
-		t.Fatalf("expected 16 registered platforms, got %d", len(rows))
+	if len(rows) != 18 {
+		t.Fatalf("expected 18 registered platforms, got %d", len(rows))
 	}
 	for _, value := range rows {
 		row := unified.Map(value)

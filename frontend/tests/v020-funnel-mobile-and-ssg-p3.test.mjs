@@ -93,9 +93,9 @@ test("P3 #2: buildPlatformFallbackHeadMeta preserves platform canonical, hreflan
   assert.equal(/[\u4e00-\u9fff]/.test(JSON.stringify(enMeta)), false, "EN fallback head meta must not leak CJK");
 });
 
-test("38 SSG routes include /batch/, /en/batch/, /extension/, and /en/extension/ with valid metadata and zero CJK in EN", () => {
+test("42 SSG routes include /batch/, /en/batch/, /extension/, and /en/extension/ with valid metadata and zero CJK in EN", () => {
   const routes = getAllSsgRoutes();
-  assert.equal(routes.length, 38);
+  assert.equal(routes.length, 42);
   assert.deepEqual(parseAppRoute("/batch/"), {
     kind: "batch",
     locale: "zh-CN",

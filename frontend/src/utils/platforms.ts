@@ -61,6 +61,8 @@ const tabIcons: Record<string, string> = {
   zuiyou: "fa-comments",
   pinterest: "fa-pinterest",
   tiktok: "fa-tiktok",
+  jimeng: "fa-wand-magic-sparkles",
+  doubao: "fa-comment-dots",
   x: "fa-x-twitter",
   youtube: "fa-youtube",
   instagram: "fa-instagram",

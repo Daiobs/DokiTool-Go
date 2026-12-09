@@ -27,7 +27,7 @@ const PlatformUnmatched = "ytdlp_unmatched"
 // GenericExtractorArgs returns the hardened --use-extractors selector list for
 // Tier-2 generic named extraction: allow all named yt-dlp extractors ("default")
 // while explicitly disabling the catch-all generic HTML scraper ("-generic") and
-// all Tier-1 core-16 extractor families so core platforms never route through Tier-2.
+// all Tier-1 core-18 extractor families so core platforms never route through Tier-2.
 func GenericExtractorArgs() []string {
 	return []string{
 		"default",
@@ -45,6 +45,9 @@ func GenericExtractorArgs() []string {
 		"-rednote.*",
 		"-pinterest.*",
 		"-tiktok.*",
+		"-jimeng.*",
+		"-dreamina.*",
+		"-doubao.*",
 		"-twitter.*",
 		"-youtube.*",
 		"-instagram.*",
@@ -238,6 +241,9 @@ var blockedCoreExtractorFamilies = []string{
 	"rednote",
 	"pinterest",
 	"tiktok",
+	"jimeng",
+	"dreamina",
+	"doubao",
 	"twitter",
 	"youtube",
 	"instagram",
@@ -266,6 +272,9 @@ var blockedNormalizedPlatforms = map[string]bool{
 	"rednote":         true,
 	"pinterest":       true,
 	"tiktok":          true,
+	"jimeng":          true,
+	"dreamina":        true,
+	"doubao":          true,
 	"twitter":         true,
 	"x":               true,
 	"youtube":         true,

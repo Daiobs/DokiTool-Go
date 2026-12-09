@@ -120,6 +120,132 @@ const KNOWN_API_ERROR_TO_EN: Readonly<Record<string, string>> = {
     "YouTube helper session expired — please retry parsing.",
   "媒体流条目数量超出限制": "Media stream count exceeds the allowed limit.",
   "YouTube 媒体签名挑战解密失败": "Failed to decode YouTube media signature challenge.",
+  // Jimeng / Dreamina backend error messages (pure-Web EN localization)
+  "请输入有效的即梦（Jimeng / Dreamina）作品链接或 /s/ 短链":
+    "Please enter a valid Jimeng / Dreamina work link or /s/ short link.",
+  "即梦作品 ID 无效": "Invalid Jimeng work ID.",
+  "即梦作品参数无效": "Invalid Jimeng work parameters.",
+  "该即梦作品未提供可下载的视频或图片":
+    "No downloadable video or image was found in this Jimeng work.",
+  "该即梦作品不存在或已下架": "This Jimeng work does not exist or has been removed.",
+  "该即梦作品不存在、已删除或不可公开访问":
+    "This Jimeng work does not exist, was deleted, or is not publicly accessible.",
+  "该即梦作品为私密内容，无法公开解析":
+    "This Jimeng work is private and cannot be parsed publicly.",
+  "该即梦作品需要登录权限或受限访问":
+    "This Jimeng work requires sign-in or has restricted access.",
+  "该即梦短链已失效或作品不存在":
+    "This Jimeng short link has expired or the work does not exist.",
+  "该即梦短链已失效或未指向公开作品":
+    "This Jimeng short link has expired or does not point to a public work.",
+  "无法从即梦短链识别有效作品 ID，可能已失效":
+    "Could not identify a valid work ID from this Jimeng short link; it may have expired.",
+  "即梦短链解析超时，请稍后重试":
+    "Jimeng short link resolution timed out — please retry shortly.",
+  "即梦短链暂时无法解析，请稍后重试":
+    "Jimeng short link could not be resolved right now — please retry shortly.",
+  "即梦短链服务暂时不可用，请稍后重试":
+    "Jimeng short link service is temporarily unavailable — please retry shortly.",
+  "即梦短链返回异常状态，请稍后重试":
+    "Jimeng short link returned an unexpected status — please retry shortly.",
+  "即梦短链返回空响应（可能触发风控限制），请稍后重试":
+    "Jimeng short link returned an empty response (possible risk-control restriction) — please retry later.",
+  "即梦短链跳转目标无效或缺失":
+    "Jimeng short link redirect target is missing or invalid.",
+  "即梦短链跳转目标异常": "Jimeng short link returned an invalid redirect target.",
+  "即梦短链跳转次数超过限制": "Jimeng short link exceeded the redirect limit.",
+  "即梦触发访问验证，请稍后重试":
+    "Jimeng triggered an access verification challenge — please retry later.",
+  "即梦请求过于频繁，请稍后重试":
+    "Jimeng rate limit reached — please retry shortly.",
+  "即梦暂时拒绝访问，请稍后重试":
+    "Jimeng temporarily blocked access — please retry later.",
+  "即梦上游请求超时，请稍后重试":
+    "Jimeng upstream request timed out — please retry shortly.",
+  "即梦上游暂时不可用，请稍后重试":
+    "Jimeng upstream is temporarily unavailable — please retry shortly.",
+  "即梦上游服务暂时不可用，请稍后重试":
+    "Jimeng upstream service is temporarily unavailable — please retry shortly.",
+  "即梦上游返回空响应（可能触发风控限制），请稍后重试":
+    "Jimeng upstream returned an empty response (possible risk-control restriction) — please retry later.",
+  "即梦作品元数据解析失败，请稍后重试":
+    "Failed to parse Jimeng work metadata — please retry shortly.",
+  "即梦社区作品元数据解析失败，请稍后重试":
+    "Failed to parse Jimeng community work metadata — please retry shortly.",
+  "即梦业务接口返回异常格式，请稍后重试":
+    "Jimeng API returned an unexpected format — please retry shortly.",
+  "即梦业务接口返回异常，请稍后重试":
+    "Jimeng API returned an error — please retry shortly.",
+  "该 Dreamina 分享页未提供可下载媒体":
+    "No downloadable media was found on this Dreamina share page.",
+  "该 Dreamina 作品未提供可用视频流":
+    "No downloadable video stream was found in this Dreamina work.",
+  "该 Dreamina 作品不存在或已下架":
+    "This Dreamina work does not exist or has been removed.",
+  "该 Dreamina 作品不存在或暂不支持此分享页形态":
+    "This Dreamina work does not exist or this share page format is not yet supported.",
+  "该 Dreamina 作品已失效或不可公开访问":
+    "This Dreamina work has expired or is not publicly accessible.",
+  "Dreamina 请求过于频繁，请稍后重试":
+    "Dreamina rate limit reached — please retry shortly.",
+  "Dreamina 暂时拒绝访问，请稍后重试":
+    "Dreamina temporarily blocked access — please retry later.",
+  "Dreamina 上游请求超时，请稍后重试":
+    "Dreamina upstream request timed out — please retry shortly.",
+  "Dreamina 上游暂时不可用，请稍后重试":
+    "Dreamina upstream is temporarily unavailable — please retry shortly.",
+  "Dreamina 上游服务暂时不可用，请稍后重试":
+    "Dreamina upstream service is temporarily unavailable — please retry shortly.",
+  "Dreamina 上游返回空响应（可能触发风控限制），请稍后重试":
+    "Dreamina upstream returned an empty response (possible risk-control restriction) — please retry later.",
+  "Dreamina 分享页未包含有效作品数据":
+    "Dreamina share page did not include valid work data.",
+  "Dreamina 分享页数据解析失败":
+    "Failed to parse Dreamina share page data.",
+  // Doubao backend error messages (pure-Web EN localization)
+  "请输入有效的豆包（Doubao）公开分享链接（https://www.doubao.com/thread/...）":
+    "Please enter a valid public Doubao share link (https://www.doubao.com/thread/...).",
+  "该豆包分享中未包含可下载的 AI 生成图片或视频":
+    "No downloadable AI-generated images or videos were found in this Doubao share.",
+  "该豆包分享中的媒体地址已过期或暂不可用，请稍后重试":
+    "Media links in this Doubao share have expired or are temporarily unavailable — please retry shortly.",
+  "该豆包分享已失效": "This Doubao share link has expired.",
+  "该豆包分享不存在或已失效":
+    "This Doubao share link does not exist or has expired.",
+  "该豆包分享不存在、已失效或暂不支持公开解析":
+    "This Doubao share does not exist, has expired, or is not supported for public parsing.",
+  "该豆包分享不存在、已撤回或暂不支持公开访问":
+    "This Doubao share does not exist, was withdrawn, or is not publicly accessible.",
+  "该豆包分享不存在或未返回公开内容":
+    "This Doubao share does not exist or returned no public content.",
+  "该豆包分享未包含公开对话内容或类型暂不支持":
+    "This Doubao share has no public thread content or its format is not supported.",
+  "该豆包分享当前不可公开访问或已失效":
+    "This Doubao share is currently not publicly accessible or has expired.",
+  "该豆包分享属于企业内部内容，无法公开解析":
+    "This Doubao share belongs to an internal enterprise workspace and cannot be parsed publicly.",
+  "豆包请求过于频繁，请稍后重试":
+    "Doubao rate limit reached — please retry shortly.",
+  "豆包暂时拒绝访问，请稍后重试":
+    "Doubao temporarily blocked access — please retry later.",
+  "豆包上游访问受限，请稍后重试":
+    "Doubao upstream access is restricted — please retry later.",
+  "豆包上游请求超时，请稍后重试":
+    "Doubao upstream request timed out — please retry shortly.",
+  "豆包上游暂时不可用，请稍后重试":
+    "Doubao upstream is temporarily unavailable — please retry shortly.",
+  "豆包上游返回异常状态，请稍后重试":
+    "Doubao upstream returned an unexpected status — please retry shortly.",
+  "豆包分享数据解析失败，请稍后重试":
+    "Failed to parse Doubao share data — please retry shortly.",
+  "豆包页面请求超时，请稍后重试":
+    "Doubao page request timed out — please retry shortly.",
+  "豆包页面暂时无法访问，请稍后重试":
+    "Doubao page is temporarily unreachable — please retry shortly.",
+  "豆包页面返回异常，请稍后重试":
+    "Doubao page returned an unexpected response — please retry shortly.",
+  "豆包业务接口返回异常，请稍后重试":
+    "Doubao API returned an error — please retry shortly.",
 };
 
 const KNOWN_API_CODE_FALLBACK_EN: Readonly<Record<string, string>> = {

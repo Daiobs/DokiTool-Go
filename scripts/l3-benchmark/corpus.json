@@ -102,6 +102,24 @@
       "notes": "Overseas TikTok video (server egress / client-assisted comparison)"
     },
     {
+      "scenario_id": "l3_jimeng_work",
+      "platform": "jimeng",
+      "tier": "core",
+      "pool": "parse",
+      "access_region": "domestic",
+      "url": "https://jimeng.jianying.com/ai-tool/work-detail/7000000000000000001",
+      "notes": "Domestic Jimeng public original work (override locally for live runs)"
+    },
+    {
+      "scenario_id": "l3_doubao_thread",
+      "platform": "doubao",
+      "tier": "core",
+      "pool": "parse",
+      "access_region": "domestic",
+      "url": "https://www.doubao.com/thread/x00000000000000000000000000000001",
+      "notes": "Domestic Doubao public /thread/ share (override locally for live runs)"
+    },
+    {
       "scenario_id": "l3_x_status",
       "platform": "x",
       "tier": "core",
