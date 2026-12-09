@@ -536,10 +536,24 @@ func TestFinalizeTelemetryCountersIsolatedFromServerStats(t *testing.T) {
 		t.Fatalf("expected OK finalize, got status=%d payload=%+v", status, payload)
 	}
 
-	// Bad payload and canceled context must both increment FinalizeFailed.
+	// Client-scoped malformed 400 and forged non-zero statusCode 502 payloads must NOT
+	// pollute FinalizeFailed or trigger false TIKTOK_RISK_DEGRADED monitor alerts;
+	// genuine server-side 504/500 failures MUST still increment FinalizeFailed.
 	_, badStatus := p.Finalize(context.Background(), []byte(`{"bad":true}`), false)
 	if badStatus != http.StatusBadRequest {
 		t.Fatalf("bad finalize status = %d, want 400", badStatus)
+	}
+	forgedStatusBody, err := json.Marshal(map[string]any{
+		"source_url":     "https://www.tiktok.com/@i/video/7671176369300327700",
+		"video_detail":   map[string]any{"statusCode": 99999},
+		"resolved_tiers": []any{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, forgedStatus := p.Finalize(context.Background(), forgedStatusBody, false)
+	if forgedStatus != http.StatusBadGateway {
+		t.Fatalf("forged statusCode finalize status = %d, want 502", forgedStatus)
 	}
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -549,8 +563,8 @@ func TestFinalizeTelemetryCountersIsolatedFromServerStats(t *testing.T) {
 	}
 
 	snap := p.TikTokRiskStatsSnapshot()
-	if snap.FinalizeOK != 1 || snap.FinalizeFailed != 2 {
-		t.Fatalf("finalize telemetry = (ok=%d, failed=%d), want (1, 2)", snap.FinalizeOK, snap.FinalizeFailed)
+	if snap.FinalizeOK != 1 || snap.FinalizeFailed != 1 {
+		t.Fatalf("finalize telemetry = (ok=%d, failed=%d), want (1, 1)", snap.FinalizeOK, snap.FinalizeFailed)
 	}
 	if snap.HydrationOK != 0 || snap.WAFBlocked != 0 || snap.ContentNotFound != 0 || snap.Play302OK != 0 || snap.Play302Failed != 0 {
 		t.Fatalf("server parse/WAF/302 counters polluted by Finalize: %+v", snap)

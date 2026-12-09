@@ -100,11 +100,11 @@ func (p *Parser) Parse(ctx context.Context, input string, now int64) (unified.Ob
 		if ssrErr != nil {
 			return nil, ssrErr
 		}
+		if ssrInfo != nil && (shareInfo == nil || classifyShareInfoAccess(ssrInfo) != nil) {
+			shareInfo = ssrInfo
+		}
 		if ssrSnap != nil {
 			snap = ssrSnap
-			if shareInfo == nil {
-				shareInfo = ssrInfo
-			}
 			apiProblem = nil
 		} else if ssrProblem != nil {
 			// Propagate authoritative terminal SSR errors (e.g. shareErrorCode 621000008,
@@ -112,6 +112,19 @@ func (p *Parser) Parse(ctx context.Context, input string, now int64) (unified.Ob
 			if apiProblem == nil || !isRetryableAPIProblem(ssrProblem) || errorCodeOf(ssrProblem) == "RATE_LIMITED" {
 				apiProblem = ssrProblem
 			}
+		}
+	}
+
+	// Check explicit share_info access restrictions (e.g. enterprise-only share_biz_type=2
+	// or revoked/expired share_status) BEFORE treating missing message_snapshot as generic
+	// CONTENT_UNAVAILABLE so no-snapshot enterprise shares return accurate wording.
+	if shareInfo != nil {
+		if bizErr := classifyShareInfoAccess(shareInfo); bizErr != nil {
+			if errorCodeOf(bizErr) == "UPSTREAM_BLOCKED" {
+				unified.MarkContentBoundaryFailure(ctx)
+			}
+			unified.MarkCallerScopedFailure(ctx)
+			return bizErr, nil
 		}
 	}
 
@@ -124,16 +137,6 @@ func (p *Parser) Parse(ctx context.Context, input string, now int64) (unified.Ob
 		}
 		unified.MarkCallerScopedFailure(ctx)
 		return unified.ContractError("CONTENT_UNAVAILABLE", "该豆包分享不存在、已失效或暂不支持公开解析", false), nil
-	}
-
-	if shareInfo != nil {
-		if bizErr := classifyShareInfoAccess(shareInfo); bizErr != nil {
-			if errorCodeOf(bizErr) == "UPSTREAM_BLOCKED" {
-				unified.MarkContentBoundaryFailure(ctx)
-			}
-			unified.MarkCallerScopedFailure(ctx)
-			return bizErr, nil
-		}
 	}
 
 	extracted := extractCreationsFromSnapshot(snap, now)

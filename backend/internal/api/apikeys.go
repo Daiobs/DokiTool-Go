@@ -226,6 +226,16 @@ func (p *keyPool) currentQueueWait() time.Duration {
 	return d
 }
 
+func (p *keyPool) currentConcurrency() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	c := p.concurrency
+	p.mu.Unlock()
+	return c
+}
+
 // reconfigure updates quota parameters in-place under p.mu so SIGHUP reloads
 // preserve active concurrency leases, queued FIFO waiters, and rate buckets.
 func (p *keyPool) reconfigure(concurrency, slowConcurrency int, rps float64, burst, queueSize int, queueWait time.Duration) {

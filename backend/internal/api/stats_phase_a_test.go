@@ -214,7 +214,9 @@ func TestDailyFinalizeAndSyntheticProbePersistence(t *testing.T) {
 	}
 	h.stats.clock = func() time.Time { return fixedNow }
 
-	// Record YouTube finalize (1 OK + 1 error) and TikTok finalize (1 OK + 1 error) with ZERO /api/parse requests!
+	// Record YouTube finalize (1 OK + 1 client 400 ignored + 1 server 502 counted)
+	// and TikTok finalize (1 OK + 1 client 400 ignored + 1 forged client 502 ignored + 1 server 504 counted)
+	// with ZERO /api/parse requests!
 	h.SetYouTubeHelper(stubHelperFinalizer{status: http.StatusOK})
 	reqYT1 := httptest.NewRequest(http.MethodPost, "/api/youtube/finalize?schema_version=1.0", bytes.NewReader([]byte(`{}`)))
 	reqYT1.Header.Set("Content-Type", "application/json")
@@ -224,12 +226,20 @@ func TestDailyFinalizeAndSyntheticProbePersistence(t *testing.T) {
 		t.Fatalf("youtube finalize OK status = %d", recYT1.Code)
 	}
 	h.SetYouTubeHelper(stubHelperFinalizer{status: http.StatusBadRequest})
+	reqYT400 := httptest.NewRequest(http.MethodPost, "/api/youtube/finalize?schema_version=1.0", bytes.NewReader([]byte(`{}`)))
+	reqYT400.Header.Set("Content-Type", "application/json")
+	recYT400 := httptest.NewRecorder()
+	h.ServeHTTP(recYT400, reqYT400)
+	if recYT400.Code != http.StatusBadRequest {
+		t.Fatalf("youtube finalize 400 status = %d", recYT400.Code)
+	}
+	h.SetYouTubeHelper(stubHelperFinalizer{status: http.StatusBadGateway})
 	reqYT2 := httptest.NewRequest(http.MethodPost, "/api/youtube/finalize?schema_version=1.0", bytes.NewReader([]byte(`{}`)))
 	reqYT2.Header.Set("Content-Type", "application/json")
 	recYT2 := httptest.NewRecorder()
 	h.ServeHTTP(recYT2, reqYT2)
-	if recYT2.Code != http.StatusBadRequest {
-		t.Fatalf("youtube finalize err status = %d", recYT2.Code)
+	if recYT2.Code != http.StatusBadGateway {
+		t.Fatalf("youtube finalize 502 status = %d", recYT2.Code)
 	}
 
 	h.SetTikTokFinalizer(stubHelperFinalizer{status: http.StatusOK})
@@ -241,12 +251,28 @@ func TestDailyFinalizeAndSyntheticProbePersistence(t *testing.T) {
 		t.Fatalf("tiktok finalize OK status = %d", recTT1.Code)
 	}
 	h.SetTikTokFinalizer(stubHelperFinalizer{status: http.StatusBadRequest})
+	reqTT400 := httptest.NewRequest(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", bytes.NewReader([]byte(`{}`)))
+	reqTT400.Header.Set("Content-Type", "application/json")
+	recTT400 := httptest.NewRecorder()
+	h.ServeHTTP(recTT400, reqTT400)
+	if recTT400.Code != http.StatusBadRequest {
+		t.Fatalf("tiktok finalize 400 status = %d", recTT400.Code)
+	}
+	h.SetTikTokFinalizer(stubHelperFinalizer{status: http.StatusBadGateway})
+	reqTT502 := httptest.NewRequest(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", bytes.NewReader([]byte(`{}`)))
+	reqTT502.Header.Set("Content-Type", "application/json")
+	recTT502 := httptest.NewRecorder()
+	h.ServeHTTP(recTT502, reqTT502)
+	if recTT502.Code != http.StatusBadGateway {
+		t.Fatalf("tiktok finalize 502 status = %d", recTT502.Code)
+	}
+	h.SetTikTokFinalizer(stubHelperFinalizer{status: http.StatusGatewayTimeout})
 	reqTT2 := httptest.NewRequest(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", bytes.NewReader([]byte(`{}`)))
 	reqTT2.Header.Set("Content-Type", "application/json")
 	recTT2 := httptest.NewRecorder()
 	h.ServeHTTP(recTT2, reqTT2)
-	if recTT2.Code != http.StatusBadRequest {
-		t.Fatalf("tiktok finalize err status = %d", recTT2.Code)
+	if recTT2.Code != http.StatusGatewayTimeout {
+		t.Fatalf("tiktok finalize 504 status = %d", recTT2.Code)
 	}
 
 	snapPath := filepath.Join(t.TempDir(), "stats-snapshot.json")

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1179,4 +1180,161 @@ func TestKeyPoolConcurrentAcquireChargeFastReadAndReconfigureRace(t *testing.T) 
 		}(g)
 	}
 	wg.Wait()
+}
+
+type blockingBodyReader struct {
+	started chan struct{}
+	release chan struct{}
+	data    []byte
+	sent    bool
+}
+
+func (b *blockingBodyReader) Read(p []byte) (int, error) {
+	if !b.sent {
+		b.sent = true
+		close(b.started)
+		<-b.release
+		n := copy(p, b.data)
+		b.data = b.data[n:]
+		return n, nil
+	}
+	if len(b.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data)
+	b.data = b.data[n:]
+	return n, nil
+}
+
+func (b *blockingBodyReader) Close() error { return nil }
+
+type stubAuthCoopHelper struct {
+	cachedContext bool
+	finalizeCalls int
+}
+
+func (s *stubAuthCoopHelper) Context(context.Context) (unified.Object, int) {
+	return unified.Object{"code": "OK", "data": unified.Object{"player_id": "a1b2c3d4"}}, http.StatusOK
+}
+
+func (s *stubAuthCoopHelper) HasCachedContext() bool { return s.cachedContext }
+
+func (s *stubAuthCoopHelper) Finalize(_ context.Context, body []byte, _ bool) (unified.Object, int) {
+	s.finalizeCalls++
+	if bytes.Contains(body, []byte(`"bad"`)) {
+		return unified.ContractError("INVALID_INPUT", "bad payload", false), http.StatusBadRequest
+	}
+	return unified.Object{"code": "OK", "data": unified.Object{"platform": "youtube"}}, http.StatusOK
+}
+
+func TestAuthenticatedFinalizePreReadsBodyOutsideSlowSlotAndTracksPerKeyStats(t *testing.T) {
+	ownerTok := randomPrintableToken(t, 48)
+	agentTok := randomPrintableToken(t, 48)
+	edgeKey := randomPrintableToken(t, 48)
+
+	c := makeStatsTestCatalog(t)
+	h, err := NewWithCacheConfig(c, map[string]Adapter{}, time.Now, nil, CacheConfig{Disabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ytHelper := &stubAuthCoopHelper{cachedContext: true}
+	h.SetYouTubeHelper(ytHelper)
+	h.SetTikTokFinalizer(stubHelperFinalizer{status: http.StatusOK})
+
+	cfg := DefaultAdmissionConfig()
+	ownerAuth, _ := NewOwnerAuth(ownerTok)
+	manifest := fmt.Sprintf(`{
+		"keys": [{
+			"id": "bot-coop",
+			"role": "agent",
+			"token_sha256": %q,
+			"concurrency": 4,
+			"slow_concurrency": 1,
+			"rps": 50,
+			"burst": 20,
+			"queue_size": 0,
+			"queue_wait": "0s"
+		}]
+	}`, sha256HexOf(agentTok))
+	reg, err := ParseAPIKeyRegistry([]byte(manifest), true, ownerAuth, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router, err := WithAdmissionWithRegistry(h, nil, "caddy", edgeKey, cfg, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeReq := func(method, target string, body io.Reader, contentType string) *http.Request {
+		req := httptest.NewRequest(method, target, body)
+		req.RemoteAddr = "127.0.0.1:49220"
+		req.Header.Set(edgeHeader, edgeKey)
+		req.Header.Set(clientHeader, "198.51.100.125")
+		req.Header.Set("Authorization", "Bearer "+agentTok)
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		return req
+	}
+
+	// 1. Slow-drip POST /api/youtube/finalize must NOT hold slow_concurrency=1 while reading r.Body.
+	slowReader := &blockingBodyReader{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		data:    []byte(`{"ok":true}`),
+	}
+	slowDone := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, makeReq(http.MethodPost, "/api/youtube/finalize?schema_version=1.0", slowReader, "application/json"))
+		slowDone <- rec.Code
+	}()
+	<-slowReader.started
+
+	// While slowReader is blocked in pre-admission body read, a second fast POST /api/youtube/finalize
+	// must NOT be rejected by slow_concurrency=1 (queue_size=0)!
+	fastRec := httptest.NewRecorder()
+	router.ServeHTTP(fastRec, makeReq(http.MethodPost, "/api/youtube/finalize?schema_version=1.0", strings.NewReader(`{"ok":true}`), "application/json"))
+	if fastRec.Code != http.StatusOK {
+		close(slowReader.release)
+		t.Fatalf("concurrent fast auth youtube finalize got %d while slow upload was reading body, want 200", fastRec.Code)
+	}
+	close(slowReader.release)
+	if slowCode := <-slowDone; slowCode != http.StatusOK {
+		t.Fatalf("slow auth youtube finalize got %d, want 200", slowCode)
+	}
+
+	// 2. Cached GET /api/youtube/context, invalid-content-type 415, bad-payload 400, and POST /api/tiktok/finalize
+	// must all be accurately accounted in api_keys[] per-key stats without polluting finalize_failed.
+	ctxRec := httptest.NewRecorder()
+	router.ServeHTTP(ctxRec, makeReq(http.MethodGet, "/api/youtube/context?schema_version=1.0", nil, ""))
+	if ctxRec.Code != http.StatusOK {
+		t.Fatalf("cached youtube context got %d, want 200", ctxRec.Code)
+	}
+	badCTRec := httptest.NewRecorder()
+	router.ServeHTTP(badCTRec, makeReq(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", strings.NewReader(`{}`), "text/plain"))
+	if badCTRec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("invalid content-type tiktok finalize got %d, want 415", badCTRec.Code)
+	}
+	badPayloadRec := httptest.NewRecorder()
+	router.ServeHTTP(badPayloadRec, makeReq(http.MethodPost, "/api/youtube/finalize?schema_version=1.0", strings.NewReader(`{"bad":true}`), "application/json"))
+	if badPayloadRec.Code != http.StatusBadRequest {
+		t.Fatalf("bad payload youtube finalize got %d, want 400", badPayloadRec.Code)
+	}
+	ttRec := httptest.NewRecorder()
+	router.ServeHTTP(ttRec, makeReq(http.MethodPost, "/api/tiktok/finalize?schema_version=1.0", strings.NewReader(`{"ok":true}`), "application/json"))
+	if ttRec.Code != http.StatusOK {
+		t.Fatalf("tiktok finalize got %d, want 200", ttRec.Code)
+	}
+
+	_, snap := fetchStatsSnapshot(t, router, edgeKey, ownerTok, "198.51.100.99", "")
+	botSnap := lookupAPIKeySnap(t, snap, "bot-coop")
+	// 2x YT finalize OK + 1x cached YT context OK (cache_hit) + 1x TT 415 error + 1x YT 400 error + 1x TT finalize OK = 6 total, 4 OK, 2 errors, 1 cache hit.
+	if botSnap.RequestsTotal != 6 || botSnap.OK != 4 || botSnap.Errors != 2 || botSnap.CacheHits != 1 {
+		t.Fatalf("unexpected per-key cooperative stats: %+v", botSnap)
+	}
+	today := snap.Daily[len(snap.Daily)-1]
+	if today.YouTubeFinalizeOK != 2 || today.YouTubeFinalizeFailed != 0 || today.TikTokFinalizeOK != 1 || today.TikTokFinalizeFailed != 0 {
+		t.Fatalf("unexpected daily finalize stats (400/415 must not increment failed): %+v", today)
+	}
 }
