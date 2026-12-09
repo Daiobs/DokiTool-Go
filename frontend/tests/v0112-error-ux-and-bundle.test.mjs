@@ -939,3 +939,20 @@ test("J-R6.2 [MV3 SidePanel]: SidePanelDownloads localizes expired/failed tasks 
     app.unmount();
   }
 });
+
+test("YouTube helper alert exposes semantic data-yt-alert-kind for Stage-2 egress attribution without altering extension bundle", () => {
+  const src = readFileSync(
+    new URL("../src/components/ResultSection.vue", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    src,
+    /class="rs-yt-helper-alert"[\s\S]{0,160}:data-yt-alert-kind="[\s\S]*?'restricted_content'\s*:\s*'egress_verification'/,
+    "ResultSection.vue must expose semantic data-yt-alert-kind distinguishing restricted_content vs egress_verification",
+  );
+  assert.match(
+    src,
+    /DokiTool 服务端与 Chrome 扩展工作正常/,
+    "retryable YouTube alert should clearly attribute local/proxy egress verification vs healthy server/extension",
+  );
+});

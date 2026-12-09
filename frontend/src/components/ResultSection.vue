@@ -1597,6 +1597,9 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
     <div
       v-if="youtubeHelper?.status === 'login_required'"
       class="rs-yt-helper-alert"
+      :data-yt-alert-kind="
+        youtubeHelper?.retryable === false ? 'restricted_content' : 'egress_verification'
+      "
       role="alert"
     >
       <div class="rs-yt-helper-alert-title">
@@ -1618,8 +1621,8 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
               ? "DokiTool stays strictly zero-cookie and never asks for YouTube sign-in or cookies. Open the original link on YouTube to view this video."
               : "本站与 Chrome 扩展均坚持零 Cookie 匿名边界，不支持解析受年龄、会员或私密权限限制的视频，请直接打开原视频观看。"
             : locale === "en"
-              ? "This site and helper use cookie-free anonymous requests and never ask for YouTube sign-in or cookies. Switch to an unblocked network exit and parse again."
-              : "本站与 Chrome 扩展均采用无 Cookie 匿名请求，不提供也不要求登录 YouTube 账号或导入 Cookie。请切换至未被风控的网络出口节点后重新点击解析。"
+              ? "DokiTool server and the Chrome extension are working normally; YouTube requested anonymous verification for your current local or proxy network exit IP. DokiTool stays cookie-free and never asks for YouTube sign-in — switch to an unblocked network node and parse again."
+              : "DokiTool 服务端与 Chrome 扩展工作正常，本次拦截来自您当前本地或代理网络出口 IP 被 YouTube 触发匿名验证。本站坚持零 Cookie 匿名边界，无需登录 YouTube 账号，请切换至未被风控的网络节点后重新点击解析。"
         }}
       </p>
     </div>

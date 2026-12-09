@@ -78,7 +78,7 @@ python3 -B scripts/prod-smoke/test_smoke.py
 3. **只读默认与受控同步**：默认只读不修改 Git 跟踪文件、不执行 GitHub 写操作；可选 `--sync-local-extension <dir>` 仅在扩展 ZIP 验签通过且目标目录未被 Git 跟踪（如 gitignored 的 `frontend/dist-extension`）时原子解压同步。
 4. **并行提速与三级风险分档**（详见 [`docs/RELEASE-RECEIPT.md` §3](../../docs/RELEASE-RECEIPT.md)）：
    - **`lite`（默认，约 10–15s）**：并行运行 ① 官方扩展 ZIP 安全边界验签 + 可选 HTTP 安全头/预压缩 `br`/`/llms.txt`/真 `404`/`/api/stats` 匿名 `401` 核验；② 纯网页无头 Chrome（`/` 水合 + 主题启动 + `/downloads/` 模块 SW 注册与 `/downloads/bridge.html` iframe `MessageChannel` `ping` + `/monitor` 桌面/`390×844` 零横向溢出 + `0` CSP/报错）；③ 零修改官方扩展无头 Chrome（`WEB_EXT_PING`、无「有新版」提示、零油猴全局、`0` CSP/报错）。
-   - **`full`**：在 `lite` 基础上复用已验签的扩展 Chrome 实例追加线上 B 站 + 间隔 `>= 8.5s` 后的 YouTube 零油猴真实解析抽测；可选 `--with-mux-save` 进一步校验 Mediabunny 双轨落盘容器头与非 36 位 UUID 文件名。
+   - **`full`**：在 `lite` 基础上复用已验签的扩展 Chrome 实例追加线上 B 站 + 间隔 `>= 8.5s` 后的 YouTube 零油猴真实解析抽测；可选 `--with-mux-save` 进一步校验 Mediabunny 双轨落盘容器头与非 36 位 UUID 文件名。若部署机本地/代理出口被 YouTube 触发匿名验证（`LOGIN_REQUIRED`），仅在扩展握手通过、B 站实测通过、零 CSP/控制台报错且线上 `/api/youtube/context?schema_version=1.0` 实测返回有效 `TVHTML5` 上下文时才降级为 `WARN`（不误触发回滚；若启用 `--with-mux-save`，当 B 站默认流具备 DASH 合流能力时自动回落至 B 站实测双轨落盘，否则诚实记为 `WARN` 而非伪造合流通过）；任何服务端异常或受限视频仍严格 `FAIL`。
 5. **Fail-Closed 脱敏与一键出回执**：写入 `--json-out` / `--md-out` 或 stdout 前强制扫描完整 URL、IPv4/IPv6、`xsec_token`/`owner_token`/`Bearer`、`ticket=`/`sign=`/`sig=`、查询串、`/api/media/` 路径及 `/Users/`、`/home/`、`C:\Users\` 本机路径，命中即报错退出非零。
 
 ### 参数表
@@ -90,6 +90,7 @@ python3 -B scripts/prod-smoke/test_smoke.py
 | `--manifest <path>` | 无 | `release-manifest.json` 路径，用于核对扩展 ZIP 大小与 SHA-256 及关键静态文件摘要 |
 | `--skip-http-checks` | 关闭 | 跳过阶段一已核验的 HTTP 响应头/预压缩/404 子项（仍保留扩展 ZIP 下载与验签） |
 | `--with-mux-save` | 关闭 | 仅限 `--profile full`，触发 Mediabunny 双轨落盘并验证容器头与非 36 位 UUID 文件名 |
+| `--strict-youtube-egress` | 关闭 | 仅限 `--profile full`，遇本地出口 YouTube `LOGIN_REQUIRED` 验证墙时强制按 `FAIL` 处理而非降级 `WARN` |
 | `--sync-local-extension <dir>` | 无 | 验签通过后原子同步解压官方扩展至指定未跟踪目录（拒绝 Git 已跟踪路径） |
 | `--samples <path>` | `scripts/prod-smoke/samples.json` | `--profile full` 默认样本清单路径 |
 | `--bilibili-url <url>` / `--youtube-url <url>` | 取自 `samples.json` | 临时覆盖 `--profile full` 的 B 站 / YouTube 公开样本 URL |
