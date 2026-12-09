@@ -126,11 +126,18 @@ function isAbortFailure(error: unknown, signal?: AbortSignal): boolean {
   );
 }
 
+const NON_RETRYABLE_ROUTE_HTTP_STATUSES = new Set([401, 403, 404, 410]);
+
 function isNonRetryableRouteError(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    /\bHTTP\s+(?:401|403|404|410)\b/i.test(error.message)
-  );
+  if (!(error instanceof Error)) return false;
+  const status = (error as Error & { status?: unknown }).status;
+  if (
+    typeof status === "number" &&
+    NON_RETRYABLE_ROUTE_HTTP_STATUSES.has(status)
+  ) {
+    return true;
+  }
+  return /\bHTTP\s+(?:401|403|404|410)\b/i.test(error.message);
 }
 
 async function waitRetryDelay(
@@ -970,6 +977,7 @@ export async function streamArchiveFileToZipWriter(params: {
     for (let attempt = 0; attempt < routeMaxAttempts; attempt++) {
       throwIfAborted(signal);
       let entryOpened = false;
+      let entryFinishing = false;
       let prevLoaded = 0;
       try {
         const streamed = await streamMediaToSink(candidate.url, {
@@ -998,6 +1006,7 @@ export async function streamArchiveFileToZipWriter(params: {
             }
           },
         });
+        entryFinishing = true;
         await zipWriter.finishEntry();
         const totalBytes = params.currentBytes + streamed.bytes;
         if (totalBytes > maxArchiveBytes) {
@@ -1005,8 +1014,14 @@ export async function streamArchiveFileToZipWriter(params: {
         }
         return { totalBytes, entryCount: 1 };
       } catch (error) {
-        if (entryOpened) {
-          await zipWriter.rollbackEntry().catch(() => {});
+        let rollbackOk = !entryOpened;
+        if (entryOpened && !entryFinishing) {
+          try {
+            await zipWriter.rollbackEntry();
+            rollbackOk = true;
+          } catch {
+            rollbackOk = false;
+          }
         }
         if (isAbortFailure(error, signal)) {
           if (signal.aborted) throw abortReason(signal);
@@ -1018,8 +1033,13 @@ export async function streamArchiveFileToZipWriter(params: {
         ) {
           throw error;
         }
-        if (!zipWriter.supportsRollback && entryOpened) {
-          // Without rollback support, partial entry bytes cannot be truncated; fail closed.
+        if (
+          entryFinishing ||
+          (entryOpened && (!zipWriter.supportsRollback || !rollbackOk))
+        ) {
+          // Without a confirmed clean rollback (or when finishEntry itself failed
+          // after consuming the active entry), partial entry bytes cannot be safely
+          // overwritten on the ZIP sink; fail closed immediately.
           throw error;
         }
         lastError = error;

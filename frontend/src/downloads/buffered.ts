@@ -62,9 +62,16 @@ export async function fetchMediaBlobWithMeta(url: string, options: BufferedReadO
     if (range) {
       const declared = /^bytes (\d+)-(\d+)\/(?:\d+|\*)$/.exec(response.headers.get("Content-Range") || "");
       if (response.status !== 206 || !declared || Number(declared[1]) !== range.start ||
-        Number(declared[2]) !== range.start + range.length - 1) throw new Error("分片服务器没有返回请求的字节范围");
+        Number(declared[2]) !== range.start + range.length - 1) {
+        throw Object.assign(new Error("分片服务器没有返回请求的字节范围"), {
+          status: response.status,
+        });
+      }
     } else if (response.status !== 200 || response.headers.has("Content-Range")) {
-      throw new Error(`资源请求未返回完整文件（HTTP ${response.status}）`);
+      throw Object.assign(
+        new Error(`资源请求未返回完整文件（HTTP ${response.status}）`),
+        { status: response.status },
+      );
     }
     const type = response.headers.get("Content-Type") || "";
     if (/text\/html|application\/json/i.test(type)) throw new Error("资源地址返回了错误页面");
@@ -179,10 +186,15 @@ export async function streamMediaToSink(
         Number(declared[1]) !== range.start ||
         Number(declared[2]) !== range.start + range.length - 1
       ) {
-        throw new Error("分片服务器没有返回请求的字节范围");
+        throw Object.assign(new Error("分片服务器没有返回请求的字节范围"), {
+          status: response.status,
+        });
       }
     } else if (response.status !== 200 || response.headers.has("Content-Range")) {
-      throw new Error(`资源请求未返回完整文件（HTTP ${response.status}）`);
+      throw Object.assign(
+        new Error(`资源请求未返回完整文件（HTTP ${response.status}）`),
+        { status: response.status },
+      );
     }
     const type = response.headers.get("Content-Type") || "";
     if (/text\/html|application\/json/i.test(type)) {

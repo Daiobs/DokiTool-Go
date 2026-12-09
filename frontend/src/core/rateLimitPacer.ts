@@ -186,7 +186,7 @@ export function createRateLimitPacer(
       return blockedWaitMs;
     }
     return state.tokens < 1
-      ? Math.ceil((1 - state.tokens) * spec.refillIntervalMs)
+      ? Math.ceil(Math.max(0, (1 - state.tokens) * spec.refillIntervalMs - 1e-9))
       : 0;
   }
 
@@ -195,57 +195,50 @@ export function createRateLimitPacer(
     return computeRequiredWaitMs(poolId, now());
   }
 
-  async function waitWithCountdown(
-    totalWaitMs: number,
+  async function waitPoolReady(
     poolId: BatchRateLimitPoolId,
-    options?: AcquireSlotOptions,
+    acquireOptions?: AcquireSlotOptions,
   ): Promise<number> {
-    const startMs = now();
-    const deadlineMs = startMs + totalWaitMs;
+    const abortErr = () =>
+      acquireOptions?.signal?.reason ?? new DOMException("Aborted", "AbortError");
+    if (acquireOptions?.signal?.aborted) throw abortErr();
+
+    let waitedMs = 0;
+    let showCountdown = false;
     let lastReportedSec = -1;
     while (true) {
-      if (options?.signal?.aborted) {
-        throw options.signal.reason ?? new DOMException("Aborted", "AbortError");
+      if (acquireOptions?.signal?.aborted) throw abortErr();
+      const currentMs = now();
+      const requiredWaitMs = computeRequiredWaitMs(poolId, currentMs);
+      if (requiredWaitMs <= 0) {
+        return waitedMs;
       }
-      const remainingMs = deadlineMs - now();
-      if (remainingMs <= 0) break;
-      const remainingSec = Math.max(1, Math.ceil(remainingMs / 1000));
-      if (remainingSec !== lastReportedSec) {
-        lastReportedSec = remainingSec;
-        options?.onWaitTick?.(remainingSec, poolId);
+      if (requiredWaitMs >= 1000) {
+        showCountdown = true;
       }
-      const stepMs = Math.min(1000, remainingMs);
-      await sleep(stepMs, options?.signal);
+      const stepMs = showCountdown
+        ? Math.min(1000, requiredWaitMs)
+        : requiredWaitMs;
+      if (showCountdown) {
+        const remainingSec = Math.max(1, Math.ceil(requiredWaitMs / 1000));
+        if (remainingSec !== lastReportedSec) {
+          lastReportedSec = remainingSec;
+          acquireOptions?.onWaitTick?.(remainingSec, poolId);
+        }
+      }
+      const beforeMs = now();
+      await sleep(stepMs, acquireOptions?.signal);
+      const elapsedMs = Math.max(0, now() - beforeMs);
+      waitedMs += elapsedMs > 0 ? elapsedMs : stepMs;
     }
-    return Math.max(0, now() - startMs);
   }
 
   async function waitForCooldown(
     poolId: BatchRateLimitPoolId,
     acquireOptions?: AcquireSlotOptions,
   ): Promise<{ waitedMs: number }> {
-    const abortErr = () =>
-      acquireOptions?.signal?.reason ?? new DOMException("Aborted", "AbortError");
-    if (acquireOptions?.signal?.aborted) throw abortErr();
-
-    let waitedMs = 0;
-    while (true) {
-      if (acquireOptions?.signal?.aborted) throw abortErr();
-      const requiredWaitMs = computeRequiredWaitMs(poolId, now());
-      if (requiredWaitMs <= 0) {
-        return { waitedMs };
-      }
-      if (requiredWaitMs >= 1000) {
-        waitedMs += await waitWithCountdown(
-          requiredWaitMs,
-          poolId,
-          acquireOptions,
-        );
-      } else {
-        await sleep(requiredWaitMs, acquireOptions?.signal);
-        waitedMs += requiredWaitMs;
-      }
-    }
+    const waitedMs = await waitPoolReady(poolId, acquireOptions);
+    return { waitedMs };
   }
 
   async function acquire(
@@ -281,16 +274,7 @@ export function createRateLimitPacer(
         return { waitedMs };
       }
 
-      if (requiredWaitMs >= 1000) {
-        waitedMs += await waitWithCountdown(
-          requiredWaitMs,
-          poolId,
-          acquireOptions,
-        );
-      } else {
-        await sleep(requiredWaitMs, acquireOptions?.signal);
-        waitedMs += requiredWaitMs;
-      }
+      waitedMs += await waitPoolReady(poolId, acquireOptions);
     }
   }
 
@@ -299,8 +283,15 @@ export function createRateLimitPacer(
     const state = refill(poolId, currentMs);
     state.tokens = Math.max(0, state.tokens - 1);
     state.lastRefillAt = currentMs;
-    state.blockedUntil = 0;
-    lastDispatchAt = currentMs;
+    if (state.blockedUntil > currentMs) {
+      // Never shorten an active server Retry-After cooldown; if a consume
+      // occurs near the end of cooldown, ensure at least one full refill
+      // interval remains before the next dispatch.
+      state.blockedUntil = Math.max(
+        state.blockedUntil,
+        currentMs + specs[poolId].refillIntervalMs,
+      );
+    }
   }
 
   function refundToken(poolId: BatchRateLimitPoolId): void {

@@ -807,15 +807,6 @@ export function useBatchParser(options: UseBatchParserOptions) {
           if (currentRun !== runSeq || signal.aborted) {
             throw signal.reason ?? new DOMException("Aborted", "AbortError");
           }
-          if (item.status === "waiting") {
-            item.status = "parsing";
-            item.cooldownSeconds = 0;
-            item.stageText =
-              locale.value === "en"
-                ? "Detecting platform & extracting media…"
-                : "正在识别链接并提取无水印媒体信息…";
-            syncActiveItemId(currentRun);
-          }
           return fn();
         },
       );
@@ -840,7 +831,13 @@ export function useBatchParser(options: UseBatchParserOptions) {
       let lastDeferredNow = -1;
 
       while (true) {
-        if (currentRun !== runSeq || opts.signal.aborted) {
+        if (currentRun !== runSeq) {
+          return { ok: false };
+        }
+        if (opts.signal.aborted) {
+          item.status = "skipped";
+          item.cooldownSeconds = 0;
+          item.stageText = locale.value === "en" ? "Paused by user" : "已手动停止";
           return { ok: false };
         }
         const preWaitMs = getRemainingPoolWaitMs(poolId);

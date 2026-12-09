@@ -316,6 +316,164 @@ test("tryRunSavePickerTransfer decays speed honestly to 0 B/s on stall, hides st
         assert.equal(res2, true);
       }
     }
+
+    // Phase 6: Non-finite windowMs/startedAt sanitization, immediate abort ticker cleanup during pending writable.abort(),
+    // and monotonic completion elapsed under backward clock skew
+    {
+      const nanTracker = createSavePickerSpeedTracker(1_000, { windowMs: Number.NaN });
+      nanTracker.recordLoaded(2048, 2_000);
+      assert.equal(nanTracker.snapshot(2_000).speed, 2048);
+      assert.equal(nanTracker.snapshot(10_000).speed, 0);
+
+      // Abort while writable.abort() is still pending: ticker clears immediately and never reverts status to downloading
+      let resolveAbortWritable;
+      const abortWritableStarted = new Promise((r) => {
+        globalThis.showSaveFilePicker = async () => ({
+          name: "cancel-slow.mp4",
+          async createWritable() {
+            return {
+              async write() {},
+              async close() {},
+              abort() {
+                r();
+                return new Promise((done) => {
+                  resolveAbortWritable = done;
+                });
+              },
+            };
+          },
+        });
+      });
+      let slowStreamCtrl;
+      globalThis.fetch = async (_u, init) =>
+        new Response(
+          new ReadableStream({
+            start(c) {
+              slowStreamCtrl = c;
+              init.signal.addEventListener(
+                "abort",
+                () => {
+                  try {
+                    c.error(new DOMException("Aborted", "AbortError"));
+                  } catch {}
+                },
+                { once: true },
+              );
+            },
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "video/mp4", "content-length": "4096" },
+          },
+        );
+      const abortCtrl = new AbortController();
+      const abortRow = { id: 3, filename: "cancel-slow.mp4", status: "preparing", abortController: abortCtrl };
+      const abortPromise = tryRunSavePickerTransfer(
+        {
+          url: "https://cdn.example.test/cancel-slow.mp4",
+          filename: "cancel-slow.mp4",
+          downloadId: 3,
+          deliveryId: "del-3",
+          controller: abortCtrl,
+          savePickerCtx: {
+            routes: ["https://cdn.example.test/cancel-slow.mp4"],
+            resultVersion: 1,
+            selectedUrl: "https://cdn.example.test/cancel-slow.mp4",
+          },
+        },
+        {
+          videoStore: {
+            downloads: [abortRow],
+            updateDownload: (_id, patch) => Object.assign(abortRow, patch),
+          },
+          getLocale: () => "en",
+          t: (key, params) => formatDownloadText(key, "en", params),
+          showToast: () => {},
+          ownsTask: (_id, ctrl) => abortRow.abortController === ctrl,
+          deliveryTasks: new Map([["del-3", 3]]),
+        },
+      );
+      for (let i = 0; i < 30 && (!slowStreamCtrl || activeTimers.size === 0); i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      slowStreamCtrl.enqueue(new Uint8Array(512).fill(0x33));
+      await new Promise((r) => setTimeout(r, 15));
+      abortCtrl.abort();
+      abortRow.status = "cancelled";
+      assert.equal(activeTimers.size, 0, "abort event must stop ticker immediately even before writable.abort() resolves");
+      fireIntervals();
+      assert.equal(abortRow.status, "cancelled", "cancelled row must never revert to downloading");
+      await abortWritableStarted;
+      resolveAbortWritable();
+      assert.equal(await abortPromise, true);
+      assert.equal(abortRow.status, "cancelled");
+
+      // Backward clock skew right before completion preserves monotonic elapsed & honest averageSpeed
+      fakeNow = 20_000_000;
+      globalThis.showSaveFilePicker = async () => ({
+        name: "skew.mp4",
+        async createWritable() {
+          return {
+            async write() {},
+            async close() {
+              fakeNow = 19_990_000; // NTP clock step backward by 10s
+            },
+            async abort() {},
+          };
+        },
+      });
+      let skewCtrl;
+      globalThis.fetch = async () =>
+        new Response(
+          new ReadableStream({
+            start(c) {
+              skewCtrl = c;
+            },
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "video/mp4", "content-length": "10000" },
+          },
+        );
+      const skewAbort = new AbortController();
+      const skewRow = { id: 4, filename: "skew.mp4", status: "preparing", abortController: skewAbort };
+      const skewPromise = tryRunSavePickerTransfer(
+        {
+          url: "https://cdn.example.test/skew.mp4",
+          filename: "skew.mp4",
+          downloadId: 4,
+          deliveryId: "del-4",
+          controller: skewAbort,
+          savePickerCtx: {
+            routes: ["https://cdn.example.test/skew.mp4"],
+            resultVersion: 1,
+            selectedUrl: "https://cdn.example.test/skew.mp4",
+          },
+        },
+        {
+          videoStore: {
+            downloads: [skewRow],
+            updateDownload: (_id, patch) => Object.assign(skewRow, patch),
+          },
+          getLocale: () => "en",
+          t: (key, params) => formatDownloadText(key, "en", params),
+          showToast: () => {},
+          ownsTask: (_id, ctrl) => skewRow.abortController === ctrl,
+          deliveryTasks: new Map([["del-4", 4]]),
+        },
+      );
+      for (let i = 0; i < 30 && !skewCtrl; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      fakeNow = 20_010_000; // 10s elapsed
+      skewCtrl.enqueue(new Uint8Array(10_000).fill(0x44));
+      skewCtrl.close();
+      assert.equal(await skewPromise, true);
+      assert.equal(skewRow.status, "completed");
+      assert.equal(skewRow.elapsed, 10, "completion elapsed must remain monotonic under backward clock skew");
+      assert.equal(skewRow.averageSpeed, 1000, "completion averageSpeed must stay honest under backward clock skew");
+      assert.equal(activeTimers.size, 0);
+    }
   } finally {
     syncWebSaveFilePickerPreference(false);
     globalThis.fetch = origFetch;

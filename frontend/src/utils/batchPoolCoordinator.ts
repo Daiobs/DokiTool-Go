@@ -407,7 +407,10 @@ export function createBatchPoolCoordinator(
     let nextB = prev.blockedUntil;
     if (op === "consume") {
       nextT = Math.max(0, prev.tokens - 1);
-      nextB = 0;
+      nextB =
+        prev.blockedUntil > nowMs
+          ? Math.max(prev.blockedUntil, nowMs + spec.refillIntervalMs)
+          : 0;
     } else if (op === "refund") {
       nextT = Math.min(spec.capacity, prev.tokens + 1);
       if (nextB <= nowMs) nextB = 0;
@@ -453,7 +456,9 @@ export function createBatchPoolCoordinator(
       return snap.blockedUntil - nowMs;
     }
     return snap.tokens < 1
-      ? Math.ceil((1 - snap.tokens) * specs[poolId].refillIntervalMs)
+      ? Math.ceil(
+          Math.max(0, (1 - snap.tokens) * specs[poolId].refillIntervalMs - 1e-9),
+        )
       : 0;
   }
 
@@ -477,6 +482,7 @@ export function createBatchPoolCoordinator(
     }
 
     let waitedAny = false;
+    let showCountdown = false;
     let lastReportedSec = -1;
     while (true) {
       if (signal?.aborted) {
@@ -511,23 +517,18 @@ export function createBatchPoolCoordinator(
       }
 
       waitedAny = true;
-      const deadlineMs = nowMs + requiredWaitMs;
-      while (true) {
-        if (signal?.aborted) {
-          throw createAbortError(signal);
+      if (requiredWaitMs >= 1000) {
+        showCountdown = true;
+      }
+      if (showCountdown) {
+        const remainingSec = Math.max(1, Math.ceil(requiredWaitMs / 1000));
+        if (remainingSec !== lastReportedSec) {
+          lastReportedSec = remainingSec;
+          waitOptions.onWaitTick?.(remainingSec, poolId);
         }
-        const remainingMs = deadlineMs - now();
-        if (remainingMs <= 0) break;
-        if (requiredWaitMs >= 1000) {
-          const remainingSec = Math.max(1, Math.ceil(remainingMs / 1000));
-          if (remainingSec !== lastReportedSec) {
-            lastReportedSec = remainingSec;
-            waitOptions.onWaitTick?.(remainingSec, poolId);
-          }
-          await sleep(Math.min(1000, remainingMs), signal);
-        } else {
-          await sleep(remainingMs, signal);
-        }
+        await sleep(Math.min(1000, requiredWaitMs), signal);
+      } else {
+        await sleep(requiredWaitMs, signal);
       }
     }
   }

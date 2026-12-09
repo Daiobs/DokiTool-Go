@@ -31,15 +31,17 @@ export function createSavePickerSpeedTracker(
   startedAt: number,
   options?: { windowMs?: number },
 ) {
-  const windowMs = Math.max(
-    200,
-    options?.windowMs ?? SAVE_PICKER_SPEED_WINDOW_MS,
-  );
+  const safeStartedAt = Number.isFinite(startedAt) ? startedAt : 0;
+  const rawWindowMs = options?.windowMs;
+  const windowMs =
+    typeof rawWindowMs === "number" && Number.isFinite(rawWindowMs)
+      ? Math.max(200, rawWindowMs)
+      : SAVE_PICKER_SPEED_WINDOW_MS;
   const samples: SavePickerSpeedSample[] = [];
   let windowBytes = 0;
   let totalLoaded = 0;
-  let lastMonotonicNow = startedAt;
-  let lastReceivedAt = startedAt;
+  let lastMonotonicNow = safeStartedAt;
+  let lastReceivedAt = safeStartedAt;
 
   function clampNow(nowMs: number): number {
     const t =
@@ -90,14 +92,14 @@ export function createSavePickerSpeedTracker(
   } {
     const t = clampNow(nowMs);
     prune(t);
-    const elapsed = Math.max(0, (t - startedAt) / 1000);
+    const elapsed = Math.max(0, (t - safeStartedAt) / 1000);
     const averageSpeed =
       totalLoaded > 0 ? totalLoaded / Math.max(0.05, elapsed) : 0;
     const idleMs = Math.max(0, t - lastReceivedAt);
     if (windowBytes <= 0 || samples.length === 0) {
       return { speed: 0, averageSpeed, elapsed, idleMs, loaded: totalLoaded };
     }
-    const windowStartMs = Math.max(startedAt, t - windowMs);
+    const windowStartMs = Math.max(safeStartedAt, t - windowMs);
     const windowSec = Math.max(0.05, (t - windowStartMs) / 1000);
     return {
       speed: windowBytes / windowSec,
@@ -222,7 +224,7 @@ export async function tryRunSavePickerTransfer(
   };
 
   const publishLiveSnapshot = (nowMs: number, fromProgress: boolean) => {
-    if (!ownsTask(downloadId, controller)) {
+    if (controller.signal.aborted || !ownsTask(downloadId, controller)) {
       stopTicker();
       return;
     }
@@ -248,9 +250,12 @@ export async function tryRunSavePickerTransfer(
     });
   };
 
-  ticker = setInterval(() => {
-    publishLiveSnapshot(Date.now(), false);
-  }, SAVE_PICKER_SPEED_TICK_MS);
+  controller.signal.addEventListener("abort", stopTicker, { once: true });
+  if (!controller.signal.aborted) {
+    ticker = setInterval(() => {
+      publishLiveSnapshot(Date.now(), false);
+    }, SAVE_PICKER_SPEED_TICK_MS);
+  }
 
   try {
     const result = await streamRoutesToFileHandle({
@@ -258,7 +263,7 @@ export async function tryRunSavePickerTransfer(
       routes: directRoutes,
       signal: controller.signal,
       onProgress: ({ loaded, total, totalIsExact, percent }) => {
-        if (!ownsTask(downloadId, controller)) {
+        if (controller.signal.aborted || !ownsTask(downloadId, controller)) {
           stopTicker();
           return;
         }
@@ -273,7 +278,13 @@ export async function tryRunSavePickerTransfer(
     });
     stopTicker();
     if (!ownsTask(downloadId, controller)) return true;
-    const elapsed = Math.max(0.05, (Date.now() - startedAt) / 1000);
+    if (controller.signal.aborted) {
+      throw controller.signal.reason ?? new DOMException("Aborted", "AbortError");
+    }
+    const completedAt = Date.now();
+    speedTracker.recordLoaded(result.loaded, completedAt);
+    const finalSnap = speedTracker.snapshot(completedAt);
+    const elapsed = Math.max(0.05, finalSnap.elapsed);
     deliveryTasks.delete(deliveryId);
     videoStore.updateDownload(downloadId, {
       filename: promptRes.suggestedName,
@@ -322,6 +333,7 @@ export async function tryRunSavePickerTransfer(
     });
     return false;
   } finally {
+    controller.signal.removeEventListener("abort", stopTicker);
     stopTicker();
   }
 }

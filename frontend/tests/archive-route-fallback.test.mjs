@@ -1447,4 +1447,115 @@ test("j) streamArchiveFileToZipWriter mirrors non-last fast timeout, last-route 
     );
     assert.deepEqual(fetched, [u0, u1], "unrollbackable opened entry must fail closed with 0 retries");
   }
+
+  // 4. Rollback I/O failure or finishEntry I/O failure on a rollback-capable writer MUST fail closed with 0 fallback routes or retries
+  {
+    fetched = [];
+    const u0 = "https://cdn-stream-rberr-0.example.test/big.mp4";
+    const u1 = "https://cdn-stream-rberr-1.example.test/big.mp4";
+    const item = makeFileItem({
+      sources: [
+        { id: "s0", url: u0, size_bytes: payload.byteLength },
+        { id: "s1", url: u1, size_bytes: payload.byteLength },
+      ],
+    });
+    const target = mediaContract.getDownloadTarget(item, null, {});
+
+    // 4a: rollbackEntry() rejects after partial write -> fail closed immediately (0 requests to u1)
+    const failingRollbackWriter = {
+      supportsRollback: true,
+      async beginEntry(name) {
+        return name;
+      },
+      async writeChunk() {},
+      async finishEntry() {
+        return { entryName: "x", bytes: 0, crc32: 0 };
+      },
+      async rollbackEntry() {
+        throw new Error("OPFS truncate I/O failure");
+      },
+      async finalize() {
+        return { totalArchiveBytes: 0, entryCount: 0 };
+      },
+    };
+    globalThis.fetch = async (url) => {
+      fetched.push(String(url));
+      let sent = false;
+      return new Response(
+        new ReadableStream({
+          pull(ctrl) {
+            if (!sent) {
+              sent = true;
+              ctrl.enqueue(new Uint8Array(256));
+            } else {
+              ctrl.error(new Error("transient mid-stream reset"));
+            }
+          },
+        }),
+        { status: 200, headers: { "content-type": "video/mp4", "content-length": String(payload.byteLength) } },
+      );
+    };
+    await assert.rejects(
+      segmentDownload.streamArchiveFileToZipWriter({
+        target,
+        base: "001_rberr",
+        apiContext: {},
+        signal: new AbortController().signal,
+        maxArchiveBytes: 500 * 1024 * 1024,
+        currentBytes: 0,
+        zipWriter: failingRollbackWriter,
+      }),
+      /transient mid-stream reset/,
+    );
+    assert.deepEqual(
+      fetched,
+      [u0],
+      "failed rollbackEntry must fail closed immediately without touching backup route",
+    );
+
+    // 4b: finishEntry() rejects after streamMediaToSink succeeded -> fail closed immediately (0 requests to u1)
+    fetched = [];
+    let rollbackCalls = 0;
+    const failingFinishWriter = {
+      supportsRollback: true,
+      async beginEntry(name) {
+        return name;
+      },
+      async writeChunk() {},
+      async finishEntry() {
+        throw new Error("OPFS header patch I/O failure");
+      },
+      async rollbackEntry() {
+        rollbackCalls++;
+      },
+      async finalize() {
+        return { totalArchiveBytes: 0, entryCount: 0 };
+      },
+    };
+    globalThis.fetch = async (url) => {
+      fetched.push(String(url));
+      return new Response(payload, {
+        status: 200,
+        headers: { "content-type": "video/mp4", "content-length": String(payload.byteLength) },
+      });
+    };
+    await assert.rejects(
+      segmentDownload.streamArchiveFileToZipWriter({
+        target,
+        base: "001_finerr",
+        apiContext: {},
+        signal: new AbortController().signal,
+        maxArchiveBytes: 500 * 1024 * 1024,
+        currentBytes: 0,
+        zipWriter: failingFinishWriter,
+      }),
+      /OPFS header patch I\/O failure/,
+    );
+    assert.deepEqual(
+      fetched,
+      [u0],
+      "finishEntry disk I/O failure must fail closed without retrying or switching CDN routes",
+    );
+    assert.equal(rollbackCalls, 0);
+  }
 });

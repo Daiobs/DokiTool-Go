@@ -1740,3 +1740,249 @@ test("P1-Batch429: bounded retry caps at 3 attempts, fails fast on Retry-After>1
     coord.dispose();
   }
 });
+
+test("P1-Batch429-Hardening: active 429 cooldown survives consume sync, default interItemGapMs incurs 0 in-lock trim sleep, waits react to mid-sleep refund/429, and deferral avoids parsing flicker", async () => {
+  // 1. Out-of-order consumeToken / notifyTokenConsumed never shortens an active 15s 429 cooldown
+  {
+    let now = 800_000;
+    const storage = createMemoryStorage();
+    const pacer = createRateLimitPacer({
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+    });
+    const coord = createBatchPoolCoordinator({
+      pacer,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+      webLocks: null,
+      createBroadcastChannel: null,
+      storage,
+    });
+    pacer.recordRateLimit("youtube_ejs", 15);
+    coord.notifyRateLimited("youtube_ejs", 15);
+    now += 100;
+    pacer.consumeToken("youtube_ejs");
+    coord.notifyTokenConsumed("youtube_ejs");
+    assert.equal(
+      pacer.getWaitMs("youtube_ejs"),
+      15_150,
+      "local pacer must never shorten active 15s 429 cooldown on consumeToken",
+    );
+    assert.equal(
+      coord.getPoolWaitMs("youtube_ejs"),
+      15_150,
+      "persisted storage must never erase active 15s 429 cooldown on notifyTokenConsumed",
+    );
+    coord.dispose();
+  }
+
+  // 2. Fresh-tab burst trim with real default interItemGapMs=150 incurs 0ms spurious in-lock sleep
+  {
+    let now = 850_000;
+    let inLockSleepMs = 0;
+    const storage = createMemoryStorage();
+    storage.setItem(
+      `${BATCH_PACER_STORAGE_KEY_PREFIX}youtube_ejs`,
+      JSON.stringify({ v: 1, t: 2, a: now, b: 0 }),
+    );
+    const pacer = createRateLimitPacer({
+      // Real default interItemGapMs (150ms)
+      now: () => now,
+      sleep: async (ms) => {
+        inLockSleepMs += ms;
+        now += ms;
+      },
+    });
+    const coord = createBatchPoolCoordinator({
+      pacer,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+      webLocks: null,
+      createBroadcastChannel: null,
+      storage,
+    });
+    await coord.waitForPersistedPacing("youtube_ejs");
+    await pacer.acquire("youtube_ejs");
+    assert.equal(
+      inLockSleepMs,
+      0,
+      "fresh-tab burst trim must not pollute lastDispatchAt or force spurious 150ms in-lock sleep",
+    );
+    coord.dispose();
+  }
+
+  // 3. waitForPersistedPacing & waitForCooldown react dynamically on each 1s tick to peer cache refund AND extended 429
+  {
+    let now = 900_000;
+    const storage = createMemoryStorage();
+    storage.setItem(
+      `${BATCH_PACER_STORAGE_KEY_PREFIX}parse`,
+      JSON.stringify({ v: 1, t: 0, a: now, b: 0 }),
+    );
+    let sleptRefundMs = 0;
+    const pacer = createRateLimitPacer({
+      interItemGapMs: 0,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+    });
+    const coord = createBatchPoolCoordinator({
+      pacer,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+        sleptRefundMs += ms;
+        if (sleptRefundMs === 1000) {
+          storage.setItem(
+            `${BATCH_PACER_STORAGE_KEY_PREFIX}parse`,
+            JSON.stringify({ v: 1, t: 1, a: now, b: 0 }),
+          );
+        }
+      },
+      webLocks: null,
+      createBroadcastChannel: null,
+      storage,
+    });
+    await coord.waitForPersistedPacing("parse");
+    assert.equal(
+      sleptRefundMs,
+      1000,
+      "waitForPersistedPacing must wake on next 1s tick after peer cache-hit refund",
+    );
+    coord.dispose();
+
+    // Extended 429 during cooldown updates countdown ticks smoothly without waiting out old deadline
+    now = 920_000;
+    const storage2 = createMemoryStorage();
+    storage2.setItem(
+      `${BATCH_PACER_STORAGE_KEY_PREFIX}youtube_ejs`,
+      JSON.stringify({ v: 1, t: 0, a: now, b: now + 5250 }),
+    );
+    let sleptExtMs = 0;
+    const ticks = [];
+    const pacer2 = createRateLimitPacer({
+      interItemGapMs: 0,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+    });
+    const coord2 = createBatchPoolCoordinator({
+      pacer: pacer2,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+        sleptExtMs += ms;
+        if (sleptExtMs === 1000) {
+          storage2.setItem(
+            `${BATCH_PACER_STORAGE_KEY_PREFIX}youtube_ejs`,
+            JSON.stringify({ v: 1, t: 0, a: now, b: now + 10_250 }),
+          );
+        }
+      },
+      webLocks: null,
+      createBroadcastChannel: null,
+      storage: storage2,
+    });
+    await coord2.waitForPersistedPacing("youtube_ejs", {
+      onWaitTick: (sec) => ticks.push(sec),
+    });
+    assert.equal(ticks[0], 6);
+    assert.equal(
+      ticks[1],
+      11,
+      `extended 429 at t+1s must update countdown immediately on next tick (got ${JSON.stringify(ticks)})`,
+    );
+    assert.equal(sleptExtMs, 11_250);
+    coord2.dispose();
+  }
+
+  // 4. Lock deferral (inLockWaitMs >= 500ms) never flickers item status/stageText to parsing before slot acquisition
+  {
+    let now = 960_000;
+    const storage = createMemoryStorage();
+    let releasePeerLock;
+    const peerLockHeld = new Promise((r) => {
+      releasePeerLock = r;
+    });
+    const customLocks = {
+      async request(_name, _opts, cb) {
+        await peerLockHeld;
+        return cb({});
+      },
+    };
+    let sawFalseParsingStageBeforeRpc = false;
+    let rpcCalled = false;
+    let itemRef;
+    const checkFlicker = () => {
+      if (
+        !rpcCalled &&
+        itemRef?.status === "parsing" &&
+        itemRef?.stageText === "Detecting platform & extracting media…"
+      ) {
+        sawFalseParsingStageBeforeRpc = true;
+      }
+    };
+    const sleep = async (ms) => {
+      checkFlicker();
+      now += ms;
+      await Promise.resolve();
+    };
+    const pacer = createRateLimitPacer({
+      interItemGapMs: 0,
+      now: () => now,
+      sleep,
+    });
+    const coord = createBatchPoolCoordinator({
+      pacer,
+      now: () => now,
+      sleep,
+      webLocks: customLocks,
+      createBroadcastChannel: null,
+      storage,
+    });
+    const extState = ref({
+      connected: true,
+      version: "0.1.14",
+      extensionId: "ihamkldlkdibleacagiejklpfofapkpo",
+      capabilities: ["youtube_parse"],
+      useSaveFilePicker: false,
+    });
+    const batch = useBatchParser({
+      locale: ref("en"),
+      extensionState: extState,
+      pacer,
+      poolCoordinator: coord,
+      now: () => now,
+      sleep,
+      pingExtension: async () => ({ ...extState.value }),
+      parseYouTubeViaExtension: async () => {
+        rpcCalled = true;
+        return { ok: true, data: { media: makeEnvelope("defer-ok", "youtube").data } };
+      },
+    });
+    batch.startBatch("https://youtu.be/deferflick1");
+    await waitUntil(() => batch.items.value[0]?.status === "waiting");
+    itemRef = batch.items.value[0];
+    storage.setItem(
+      `${BATCH_PACER_STORAGE_KEY_PREFIX}youtube_ejs`,
+      JSON.stringify({ v: 1, t: 0, a: now, b: now + 600 }),
+    );
+    releasePeerLock();
+    await waitUntil(() => !batch.isRunning.value);
+    assert.equal(batch.stats.value.success, 1);
+    assert.equal(
+      sawFalseParsingStageBeforeRpc,
+      false,
+      "deferring out of pool lock must never flicker item into parsing stage before acquiring slot",
+    );
+    coord.dispose();
+  }
+});
