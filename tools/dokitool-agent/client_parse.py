@@ -27,7 +27,7 @@ import os
 import re
 import threading
 import time
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 import urllib.error
 import urllib.parse
 
@@ -52,8 +52,10 @@ else:
         redact_sensitive,
     )
 
-CLIENT_PARSE_MODES = ("auto", "off")
+CLIENT_PARSE_MODES = ("auto", "only", "off")
 CLIENT_PARSE_ENV_VAR = "DOKITOOL_AGENT_CLIENT_PARSE"
+CLIENT_EGRESS_SKIP_COOLDOWN_SECONDS = 60.0
+SERVER_FALLBACK_COOLDOWN_SECONDS = 60.0
 
 YOUTUBE_SW_DATA_URL = "https://www.youtube.com/sw.js_data"
 YOUTUBE_OEMBED_BASE_URL = "https://www.youtube.com/oembed"
@@ -165,7 +167,7 @@ def load_client_parse_mode(
     *,
     env: Mapping[str, str] | None = None,
 ) -> str:
-    """Resolve process-level client cooperative parse policy ('auto' or 'off')."""
+    """Resolve process-level client cooperative parse policy ('auto', 'only', or 'off')."""
     source = os.environ if env is None else env
     raw = cli_value if (cli_value is not None and str(cli_value).strip()) else source.get(CLIENT_PARSE_ENV_VAR, "auto")
     mode = str(raw or "auto").strip().lower()
@@ -324,7 +326,7 @@ def should_enable_cooperative_parse(
     - Keeps anonymous callers against hosted snap.dokitool.com on the server path so
       cooperative parsing is scoped to Bearer-authenticated callers or self-hosted/loopback instances.
     """
-    if client_parse_mode != "auto":
+    if client_parse_mode not in ("auto", "only"):
         return False
     req_plat = (requested_platform or "").strip().lower()
     if req_plat and req_plat != "all" and req_plat != detected_platform:
@@ -376,13 +378,59 @@ def validate_tiktok_play_hop(url: str, hop_idx: int) -> None:
         raise SecurityError("TikTok play redirect URL outside allowlist")
 
 
+def is_client_egress_fallback_error(exc: Any) -> bool:
+    """Return True strictly for client-egress block/unreachability errors eligible for bounded server fallback."""
+    return (
+        getattr(exc, "code", None) in ("CLIENT_EGRESS_BLOCKED", "CLIENT_EGRESS_UNREACHABLE")
+        and getattr(exc, "egress_scope", None) == "client_egress"
+    )
+
+
+def is_server_fallback_suppressed_error(exc: Any) -> bool:
+    """Return True when server /api/parse fallback also failed due to upstream/capacity/network issues.
+
+    Used to preserve the original client_egress attribution and open a bounded 60s server-fallback
+    cooldown (preventing request amplification), while still surfacing authoritative server errors
+    such as 401 UNAUTHORIZED, 403 FORBIDDEN, 400 INVALID_INPUT, or 404 CONTENT_UNAVAILABLE.
+    """
+    code = str(getattr(exc, "code", "") or "").strip().upper()
+    status = getattr(exc, "status", None)
+    return code in (
+        "UPSTREAM_BLOCKED",
+        "RATE_LIMITED",
+        "SERVICE_NOT_CONFIGURED",
+        "UPSTREAM_UNAVAILABLE",
+        "UPSTREAM_TIMEOUT",
+        "UPSTREAM_INVALID_RESPONSE",
+        "NETWORK_ERROR",
+    ) or status in (0, 429, 502, 503, 504)
+
+
+class _InflightCoopSlot:
+    """Singleflight slot coalescing concurrent cold-start context or visitorData fetches."""
+
+    __slots__ = ("done", "generation", "value", "error")
+
+    def __init__(self, generation: int) -> None:
+        self.done = threading.Event()
+        self.generation = generation
+        self.value: Any = None
+        self.error: BaseException | None = None
+
+
 class CooperativeParseState:
-    """Thread-safe per-client cache for YouTube helper context and anonymous visitorData."""
+    """Thread-safe per-client singleflight cache and bounded fallback cooldown state."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._yt_context: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._yt_ctx_inflight: dict[str, _InflightCoopSlot] = {}
+        self._yt_ctx_gen = 0
         self._yt_visitor_data: tuple[float, str] | None = None
+        self._yt_vd_inflight: _InflightCoopSlot | None = None
+        self._yt_vd_gen = 0
+        self._client_egress_cooldown: dict[tuple[str, str], float] = {}
+        self._server_fallback_cooldown: dict[tuple[str, str], float] = {}
 
     def get_youtube_context(self, api_base: str) -> dict[str, Any] | None:
         now = time.monotonic()
@@ -403,8 +451,64 @@ class CooperativeParseState:
         with self._lock:
             self._yt_context[api_base] = (time.monotonic() + ttl, dict(data))
 
+    def get_or_fetch_youtube_context(
+        self,
+        api_base: str,
+        fetch_fn: Callable[[], dict[str, Any]],
+        *,
+        allow_cached: bool = True,
+    ) -> tuple[dict[str, Any], bool]:
+        """Return (context_dict, from_cache_or_shared), coalescing concurrent cold fetches."""
+        now = time.monotonic()
+        flight: _InflightCoopSlot | None = None
+        is_leader = False
+        start_gen = 0
+        with self._lock:
+            if allow_cached:
+                entry = self._yt_context.get(api_base)
+                if entry is not None:
+                    exp, data = entry
+                    if now < exp:
+                        return dict(data), True
+                    del self._yt_context[api_base]
+            existing = self._yt_ctx_inflight.get(api_base)
+            if existing is not None and existing.generation == self._yt_ctx_gen:
+                flight = existing
+                is_leader = False
+            else:
+                start_gen = self._yt_ctx_gen
+                flight = _InflightCoopSlot(start_gen)
+                self._yt_ctx_inflight[api_base] = flight
+                is_leader = True
+
+        if not is_leader:
+            flight.done.wait()
+            if flight.error is not None:
+                raise flight.error
+            return dict(flight.value), True
+
+        try:
+            data = fetch_fn()
+            ttl = _compute_context_ttl_seconds(data.get("expires_at"))
+            flight.value = dict(data)
+            with self._lock:
+                if ttl > 0.0 and self._yt_ctx_gen == start_gen:
+                    self._yt_context[api_base] = (time.monotonic() + ttl, dict(data))
+                if self._yt_ctx_inflight.get(api_base) is flight:
+                    del self._yt_ctx_inflight[api_base]
+            flight.done.set()
+            return dict(data), False
+        except BaseException as exc:
+            flight.error = exc
+            with self._lock:
+                if self._yt_ctx_inflight.get(api_base) is flight:
+                    del self._yt_ctx_inflight[api_base]
+            flight.done.set()
+            raise
+
     def invalidate_youtube_context(self, api_base: str | None = None) -> None:
         with self._lock:
+            self._yt_ctx_gen += 1
             if api_base is None:
                 self._yt_context.clear()
             else:
@@ -428,14 +532,114 @@ class CooperativeParseState:
         with self._lock:
             self._yt_visitor_data = (time.monotonic() + YOUTUBE_VISITOR_DATA_TTL_SECONDS, cleaned)
 
+    def get_or_fetch_youtube_visitor_data(self, fetch_fn: Callable[[], str]) -> str:
+        """Return cached/shared anonymous visitorData, coalescing concurrent cold sw.js_data fetches."""
+        now = time.monotonic()
+        flight: _InflightCoopSlot | None = None
+        is_leader = False
+        start_gen = 0
+        with self._lock:
+            if self._yt_visitor_data is not None:
+                exp, token = self._yt_visitor_data
+                if now < exp:
+                    return token
+                self._yt_visitor_data = None
+            existing = self._yt_vd_inflight
+            if existing is not None and existing.generation == self._yt_vd_gen:
+                flight = existing
+                is_leader = False
+            else:
+                start_gen = self._yt_vd_gen
+                flight = _InflightCoopSlot(start_gen)
+                self._yt_vd_inflight = flight
+                is_leader = True
+
+        if not is_leader:
+            flight.done.wait()
+            if flight.error is not None:
+                raise flight.error
+            return str(flight.value or "")
+
+        try:
+            token = (fetch_fn() or "").strip()
+            valid_token = token if (token and _YT_VISITOR_EXACT_RE.match(token)) else ""
+            flight.value = valid_token
+            with self._lock:
+                if valid_token and self._yt_vd_gen == start_gen:
+                    self._yt_visitor_data = (time.monotonic() + YOUTUBE_VISITOR_DATA_TTL_SECONDS, valid_token)
+                if self._yt_vd_inflight is flight:
+                    self._yt_vd_inflight = None
+            flight.done.set()
+            return valid_token
+        except BaseException as exc:
+            flight.error = exc
+            with self._lock:
+                if self._yt_vd_inflight is flight:
+                    self._yt_vd_inflight = None
+            flight.done.set()
+            raise
+
     def invalidate_youtube_visitor_data(self) -> None:
         with self._lock:
+            self._yt_vd_gen += 1
             self._yt_visitor_data = None
+
+    def is_client_egress_in_cooldown(self, api_base: str, platform: str) -> bool:
+        key = (api_base, platform)
+        now = time.monotonic()
+        with self._lock:
+            exp = self._client_egress_cooldown.get(key)
+            if exp is None:
+                return False
+            if now < exp:
+                return True
+            del self._client_egress_cooldown[key]
+            return False
+
+    def mark_client_egress_cooldown(
+        self, api_base: str, platform: str, ttl_seconds: float = CLIENT_EGRESS_SKIP_COOLDOWN_SECONDS
+    ) -> None:
+        if ttl_seconds <= 0.0:
+            return
+        with self._lock:
+            self._client_egress_cooldown[(api_base, platform)] = time.monotonic() + ttl_seconds
+
+    def clear_client_egress_cooldown(self, api_base: str, platform: str) -> None:
+        with self._lock:
+            self._client_egress_cooldown.pop((api_base, platform), None)
+
+    def is_server_fallback_in_cooldown(self, api_base: str, platform: str) -> bool:
+        key = (api_base, platform)
+        now = time.monotonic()
+        with self._lock:
+            exp = self._server_fallback_cooldown.get(key)
+            if exp is None:
+                return False
+            if now < exp:
+                return True
+            del self._server_fallback_cooldown[key]
+            return False
+
+    def mark_server_fallback_cooldown(
+        self, api_base: str, platform: str, ttl_seconds: float = SERVER_FALLBACK_COOLDOWN_SECONDS
+    ) -> None:
+        if ttl_seconds <= 0.0:
+            return
+        with self._lock:
+            self._server_fallback_cooldown[(api_base, platform)] = time.monotonic() + ttl_seconds
+
+    def clear_server_fallback_cooldown(self, api_base: str, platform: str) -> None:
+        with self._lock:
+            self._server_fallback_cooldown.pop((api_base, platform), None)
 
     def invalidate_all(self) -> None:
         with self._lock:
+            self._yt_ctx_gen += 1
+            self._yt_vd_gen += 1
             self._yt_context.clear()
             self._yt_visitor_data = None
+            self._client_egress_cooldown.clear()
+            self._server_fallback_cooldown.clear()
 
 
 def _compute_context_ttl_seconds(expires_at_raw: Any) -> float:
@@ -920,36 +1124,33 @@ def _is_youtube_player_id_error(exc: Any) -> bool:
 
 
 def _fetch_youtube_visitor_data(client: Any, state: CooperativeParseState) -> str:
-    cached = state.get_youtube_visitor_data()
-    if cached:
-        return cached
-    try:
-        resp = client.fetcher.fetch_bytes(
-            YOUTUBE_SW_DATA_URL,
-            max_bytes=YOUTUBE_MAX_SW_BYTES,
-            headers={
-                "User-Agent": YOUTUBE_TVHTML5_USER_AGENT,
-                "Accept": "*/*",
-                "Accept-Encoding": "identity",
-                "Accept-Language": "en-US,en;q=0.9",
-            },
-            allow_loopback=False,
-            allow_redirects=False,
-            media_mode=False,
-            enforce_standard_ports=True,
-            timeout=min(float(client.timeout), 8.0),
-            hop_validator=validate_youtube_parse_hop,
-        )
-        token = extract_visitor_data_from_sw_response(resp.body.decode("utf-8", errors="replace"))
-        if token:
-            state.set_youtube_visitor_data(token)
-        return token
-    except SizeLimitExceededError:
-        return ""
-    except SecurityError:
-        raise
-    except Exception:
-        return ""
+    def _do_fetch() -> str:
+        try:
+            resp = client.fetcher.fetch_bytes(
+                YOUTUBE_SW_DATA_URL,
+                max_bytes=YOUTUBE_MAX_SW_BYTES,
+                headers={
+                    "User-Agent": YOUTUBE_TVHTML5_USER_AGENT,
+                    "Accept": "*/*",
+                    "Accept-Encoding": "identity",
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+                allow_loopback=False,
+                allow_redirects=False,
+                media_mode=False,
+                enforce_standard_ports=True,
+                timeout=min(float(client.timeout), 8.0),
+                hop_validator=validate_youtube_parse_hop,
+            )
+            return extract_visitor_data_from_sw_response(resp.body.decode("utf-8", errors="replace"))
+        except SizeLimitExceededError:
+            return ""
+        except SecurityError:
+            raise
+        except Exception:
+            return ""
+
+    return state.get_or_fetch_youtube_visitor_data(_do_fetch)
 
 
 def _fetch_youtube_oembed(client: Any, video_id: str) -> dict[str, Any] | None:
@@ -994,11 +1195,7 @@ def parse_youtube_cooperative(
         from api_client import DokiToolAPIError, SCHEMA_VERSION
 
     def _run_attempt(*, allow_cached_context: bool) -> dict[str, Any]:
-        used_cached = False
-        ctx_data = state.get_youtube_context(client.api_base) if allow_cached_context else None
-        if ctx_data is not None:
-            used_cached = True
-        else:
+        def _fetch_ctx() -> dict[str, Any]:
             try:
                 ctx_env = client.api_get(f"/api/youtube/context?schema_version={SCHEMA_VERSION}")
             except DokiToolAPIError as exc:
@@ -1008,8 +1205,11 @@ def parse_youtube_cooperative(
             raw_data = ctx_env.get("data")
             if not isinstance(raw_data, dict):
                 raise DokiToolAPIError(502, "INVALID_RESPONSE", "YouTube helper context response missing data object")
-            ctx_data = raw_data
-            state.set_youtube_context(client.api_base, ctx_data)
+            return raw_data
+
+        ctx_data, used_cached = state.get_or_fetch_youtube_context(
+            client.api_base, _fetch_ctx, allow_cached=allow_cached_context
+        )
 
         player_id = str(ctx_data.get("player_id") or "").strip()
         sig_ts = ctx_data.get("signature_timestamp")

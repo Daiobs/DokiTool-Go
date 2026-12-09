@@ -130,8 +130,9 @@ python3 tools/dokitool-agent/dokitool_agent.py inspect 'https://www.douyin.com/v
 #      自建实例或显式测试可指定 --api-base 或 --allow-anonymous，后者仍受服务端匿名限流约束）
 python3 tools/dokitool-agent/dokitool_agent.py mcp
 
-# 4. 或以 PEP 517 零依赖包本地安装为独立命令 `dokitool-agent`
+# 4. 或以 PEP 517 零依赖包本地安装为独立命令 `dokitool-agent`（拉取新版本后用 --upgrade --force-reinstall 更新并重启长驻 MCP）
 pip install --no-deps ./tools/dokitool-agent && dokitool-agent --version
+# 已安装旧版升级：pip install --no-deps --upgrade --force-reinstall ./tools/dokitool-agent（或使用 -e 可编辑安装）
 ```
 
 更多子命令（`platforms`、`inspect`、`parse`、`triage`、`subtitles`、`download`、`bundle`、`verify-auth`、`mcp`；多 P 分集按需解析通过 `inspect`/`parse --resolve-item` 触发）与 MCP 写操作显式开启参数见 [tools/dokitool-agent/README.md](tools/dokitool-agent/README.md) 与 [tools/dokitool-agent/SKILL.md](tools/dokitool-agent/SKILL.md)。

@@ -167,7 +167,7 @@ def _add_shared_args(parser: argparse.ArgumentParser) -> None:
         "--client-parse",
         choices=CLIENT_PARSE_MODES,
         default=None,
-        help=f"Client-egress cooperative parsing for YouTube/TikTok (auto|off; default: ${CLIENT_PARSE_ENV_VAR} or auto)",
+        help=f"Client-egress cooperative parsing for YouTube/TikTok (auto|only|off; default: ${CLIENT_PARSE_ENV_VAR} or auto)",
     )
 
 
@@ -346,7 +346,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--client-parse",
         choices=CLIENT_PARSE_MODES,
         default=None,
-        help=f"Client-egress cooperative parsing for YouTube/TikTok (auto|off; default: ${CLIENT_PARSE_ENV_VAR} or auto)",
+        help=f"Client-egress cooperative parsing for YouTube/TikTok (auto|only|off; default: ${CLIENT_PARSE_ENV_VAR} or auto)",
     )
     p_mcp.add_argument("--allow-write", action="store_true", help="Explicit opt-in to expose dokitool_download_media and dokitool_build_bundle")
     p_mcp.add_argument("--output-dir", type=Path, help="Jailed output root for opt-in writes (requires --allow-write)")

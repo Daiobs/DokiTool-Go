@@ -393,6 +393,8 @@ class ClientCooperativeParseTests(unittest.TestCase):
                 if mode["case"] == "socks_err":
                     raise SecurityError("Unsupported proxy scheme 'socks5://' in HTTPS_PROXY")
             if u.startswith("https://snap.dokitool.com/api/parse"):
+                if mode["case"] in ("bot_check", "net_err"):
+                    raise HTTPStatusError(403, u, {}, json.dumps({"code": "UPSTREAM_BLOCKED", "error": {"code": "UPSTREAM_BLOCKED", "message": "server blocked", "retryable": True}}).encode())
                 return FetchResponse(200, u, {}, _ok_envelope("youtube", "I9JvDaciaFk", "Legacy Fallback", "https://www.youtube.com/watch?v=I9JvDaciaFk", "https://rr1---sn-demo.googlevideo.com/videoplayback?itag=18"))
             raise AssertionError(f"Unexpected URL: {u}")
 
@@ -529,6 +531,8 @@ class ClientCooperativeParseTests(unittest.TestCase):
                     ),
                 )
             if u.startswith("https://snap.dokitool.com/api/parse"):
+                if scenario["kind"] == "waf":
+                    raise HTTPStatusError(403, u, {}, json.dumps({"code": "UPSTREAM_BLOCKED", "error": {"code": "UPSTREAM_BLOCKED", "message": "server waf", "retryable": True}}).encode())
                 return FetchResponse(200, u, {}, _ok_envelope("tiktok", "7400000000000000099", "TikTok Legacy", "https://www.tiktok.com/@i/video/7400000000000000099", "https://v19.tiktokcdn.com/a.mp4"))
             raise AssertionError(f"Unexpected URL: {u}")
 
@@ -613,8 +617,14 @@ class ClientCooperativeParseTests(unittest.TestCase):
         self.assertTrue(all("snap.dokitool.com/api/parse" in u for u in seen_urls))
 
         # 2) MCP tools do NOT expose client_parse argument (prompts cannot override process policy)
-        #    and propagate egress_scope="client_egress" on CLIENT_EGRESS_BLOCKED.
-        fetcher_on = _FakeCoopFetcher(_handler)
+        #    and propagate egress_scope="client_egress" on CLIENT_EGRESS_BLOCKED when server also blocks.
+        def _handler_blocked(rec: dict) -> FetchResponse:
+            u = rec["url"]
+            if "/api/parse" in u:
+                raise HTTPStatusError(403, u, {}, json.dumps({"code": "UPSTREAM_BLOCKED", "error": {"code": "UPSTREAM_BLOCKED", "message": "server blocked", "retryable": True}}).encode())
+            return _handler(rec)
+
+        fetcher_on = _FakeCoopFetcher(_handler_blocked)
         client_on = api_client.DokiToolClient(
             api_base="https://snap.dokitool.com", token=token, client_parse_mode="auto", fetcher=fetcher_on, sleep_fn=lambda _: None
         )
@@ -641,10 +651,12 @@ class ClientCooperativeParseTests(unittest.TestCase):
         self.assertEqual(triage_out["results"][0]["error"]["code"], "CLIENT_EGRESS_BLOCKED")
         self.assertEqual(triage_out["results"][0]["error"]["egress_scope"], "client_egress")
 
-        # 4) CLI parser accepts --client-parse auto|off on parse and mcp subcommands
+        # 4) CLI parser accepts --client-parse auto|only|off on parse and mcp subcommands
         parser = cli.build_parser()
         ns_parse = parser.parse_args(["parse", "--client-parse", "off", "https://youtu.be/I9JvDaciaFk"])
         self.assertEqual(ns_parse.client_parse, "off")
+        ns_only = parser.parse_args(["parse", "--client-parse", "only", "https://youtu.be/I9JvDaciaFk"])
+        self.assertEqual(ns_only.client_parse, "only")
         ns_mcp = parser.parse_args(["mcp", "--client-parse", "off"])
         self.assertEqual(ns_mcp.client_parse, "off")
 
@@ -881,7 +893,7 @@ class ClientCooperativeParseTests(unittest.TestCase):
             raise AssertionError(f"Unexpected URL: {u}")
 
         tt_edge_client = api_client.DokiToolClient(
-            api_base="https://snap.dokitool.com", token=token, client_parse_mode="auto",
+            api_base="https://snap.dokitool.com", token=token, client_parse_mode="only",
             fetcher=_FakeCoopFetcher(_tt_edge_handler), sleep_fn=lambda _: None,
         )
         # >=16 KiB WAF on shortlink & hydration -> 403 CLIENT_EGRESS_BLOCKED
@@ -1023,6 +1035,161 @@ class ClientCooperativeParseTests(unittest.TestCase):
             ["https://youtu.be/I9JvDaciaFk", "--output-dir", "/tmp/out", "--client-parse", "off"]
         )
         self.assertEqual(mb_ns.client_parse, "off")
+
+    def test_r205_01_bounded_server_fallback_cooldowns_and_r205_02_cold_singleflight(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        import time
+
+        token = "agent_tok_r205_final_" + ("f" * 32)
+
+        # 1) R205-01a: Client egress unreachable + healthy server -> auto mode recovers via /api/parse
+        #    and opens 60s client_egress_cooldown so subsequent batch URLs skip dead client egress!
+        counts_a = {"client_tt": 0, "server_parse": 0}
+        def _handler_a(rec: dict) -> FetchResponse:
+            u = rec["url"]
+            host = (urllib.parse.urlsplit(u).hostname or "").lower()
+            if host.endswith("tiktok.com"):
+                counts_a["client_tt"] += 1
+                raise urllib.error.URLError("client firewall blocks tiktok.com")
+            if "/api/parse" in u:
+                counts_a["server_parse"] += 1
+                return FetchResponse(
+                    200, u, {},
+                    _ok_envelope("tiktok", "7400000000000000101", "Server Proxy OK", "https://www.tiktok.com/@i/video/7400000000000000101", "https://v19.tiktokcdn.com/ok.mp4"),
+                )
+            raise AssertionError(f"Unexpected URL: {u}")
+
+        c_a = api_client.DokiToolClient(
+            api_base="https://selfhosted.example.com", token=token, client_parse_mode="auto",
+            fetcher=_FakeCoopFetcher(_handler_a), sleep_fn=lambda _: None,
+        )
+        res1 = c_a.parse("https://www.tiktok.com/@i/video/7400000000000000101")
+        self.assertEqual(res1["data"]["title"], "Server Proxy OK")
+        self.assertEqual(counts_a["client_tt"], 1)
+        self.assertEqual(counts_a["server_parse"], 1)
+        # Second distinct TikTok URL during 60s cooldown goes straight to server (zero client hang!)
+        res2 = c_a.parse("https://www.tiktok.com/@i/video/7400000000000000102")
+        self.assertEqual(res2["data"]["title"], "Server Proxy OK")
+        self.assertEqual(counts_a["client_tt"], 1)
+        self.assertEqual(counts_a["server_parse"], 2)
+
+        # 2) R205-01b: Client egress blocked + server ALSO blocked -> preserves CLIENT_EGRESS_BLOCKED
+        #    with egress_scope="client_egress" AND opens 60s server_fallback_cooldown (0 amplification!).
+        counts_b = {"client_tt": 0, "server_parse": 0}
+        def _handler_b(rec: dict) -> FetchResponse:
+            u = rec["url"]
+            host = (urllib.parse.urlsplit(u).hostname or "").lower()
+            if host.endswith("tiktok.com"):
+                counts_b["client_tt"] += 1
+                return FetchResponse(200, u, {}, b"<html>slardar_us_waf _wafchallengeid</html>")
+            if "/api/parse" in u:
+                counts_b["server_parse"] += 1
+                raise HTTPStatusError(
+                    403, u, {},
+                    json.dumps({"code": "UPSTREAM_BLOCKED", "error": {"code": "UPSTREAM_BLOCKED", "message": "server waf", "retryable": True}}).encode(),
+                )
+            raise AssertionError(f"Unexpected URL: {u}")
+
+        c_b = api_client.DokiToolClient(
+            api_base="https://snap.dokitool.com", token=token, client_parse_mode="auto",
+            fetcher=_FakeCoopFetcher(_handler_b), sleep_fn=lambda _: None,
+        )
+        with self.assertRaises(api_client.DokiToolAPIError) as err_b1:
+            c_b.parse("https://www.tiktok.com/@i/video/7400000000000000201")
+        self.assertEqual(err_b1.exception.code, "CLIENT_EGRESS_BLOCKED")
+        self.assertEqual(err_b1.exception.egress_scope, "client_egress")
+        self.assertIn("UPSTREAM_BLOCKED", err_b1.exception.api_message)
+        self.assertEqual(counts_b["server_parse"], 1)
+        # Second distinct URL within 60s MUST NOT hit server /api/parse again!
+        with self.assertRaises(api_client.DokiToolAPIError) as err_b2:
+            c_b.parse("https://www.tiktok.com/@i/video/7400000000000000202")
+        self.assertEqual(err_b2.exception.code, "CLIENT_EGRESS_BLOCKED")
+        self.assertEqual(err_b2.exception.egress_scope, "client_egress")
+        self.assertEqual(counts_b["server_parse"], 1)
+
+        # 3) R205-01c: `--client-parse only` NEVER falls back to /api/parse even when server would return 200 OK
+        counts_only = {"server_parse": 0}
+        def _handler_only(rec: dict) -> FetchResponse:
+            u = rec["url"]
+            if "/api/parse" in u:
+                counts_only["server_parse"] += 1
+                return FetchResponse(200, u, {}, _ok_envelope("tiktok", "7400000000000000301", "Server", u, "https://v19.tiktokcdn.com/a.mp4"))
+            raise urllib.error.URLError("blocked")
+
+        c_only = api_client.DokiToolClient(
+            api_base="https://selfhosted.example.com", token=token, client_parse_mode="only",
+            fetcher=_FakeCoopFetcher(_handler_only), sleep_fn=lambda _: None,
+        )
+        with self.assertRaises(api_client.DokiToolAPIError) as err_only:
+            c_only.parse("https://www.tiktok.com/@i/video/7400000000000000301")
+        self.assertEqual(err_only.exception.code, "CLIENT_EGRESS_UNREACHABLE")
+        self.assertEqual(counts_only["server_parse"], 0)
+
+        # 4) R205-01d: refresh() in auto mode falls back cleanly to data["refresh_url"] on CLIENT_EGRESS_UNREACHABLE
+        refresh_urls: list[str] = []
+        def _handler_ref(rec: dict) -> FetchResponse:
+            u = rec["url"]
+            host = (urllib.parse.urlsplit(u).hostname or "").lower()
+            if host.endswith("tiktok.com"):
+                raise urllib.error.URLError("egress down")
+            refresh_urls.append(u)
+            return FetchResponse(200, u, {}, _ok_envelope("tiktok", "7400000000000000401", "Refreshed Server", "https://www.tiktok.com/@i/video/7400000000000000401", "https://v19.tiktokcdn.com/r.mp4"))
+
+        c_ref = api_client.DokiToolClient(
+            api_base="https://selfhosted.example.com", token=token, client_parse_mode="auto",
+            fetcher=_FakeCoopFetcher(_handler_ref), sleep_fn=lambda _: None,
+        )
+        ref_out = c_ref.refresh({
+            "platform": "tiktok",
+            "source_url": "https://www.tiktok.com/@i/video/7400000000000000401",
+            "refresh_url": "/api/parse?schema_version=1.0&url=https%3A%2F%2Fwww.tiktok.com%2F%40i%2Fvideo%2F7400000000000000401&refresh=1",
+        })
+        self.assertEqual(ref_out["data"]["title"], "Refreshed Server")
+        self.assertEqual(len(refresh_urls), 1)
+        self.assertIn("refresh=1", refresh_urls[0])
+
+        # 5) R205-02: 8 concurrent cold-start YouTube parses coalesce to 1 /api/youtube/context & 1 /sw.js_data!
+        sf_counts = {"context": 0, "sw_data": 0, "player": 0, "finalize": 0}
+        sf_lock = threading.Lock()
+
+        def _handler_sf(rec: dict) -> FetchResponse:
+            u = rec["url"]
+            if "/api/youtube/context" in u:
+                with sf_lock:
+                    sf_counts["context"] += 1
+                time.sleep(0.05)
+                return FetchResponse(200, u, {}, _yt_context_body())
+            if u == client_parse.YOUTUBE_SW_DATA_URL:
+                with sf_lock:
+                    sf_counts["sw_data"] += 1
+                time.sleep(0.05)
+                return FetchResponse(200, u, {}, b')]}\'\n[[null,null,[null,null,null,null,null,null,"Cgt1234567890abcd"]]]')
+            if u == client_parse.YOUTUBE_PLAYER_API_URL:
+                with sf_lock:
+                    sf_counts["player"] += 1
+                vid = json.loads(rec["body"].decode("utf-8"))["videoId"]
+                return FetchResponse(200, u, {}, _yt_player_body(video_id=vid, title=f"Vid {vid}"))
+            if "/api/youtube/finalize" in u:
+                with sf_lock:
+                    sf_counts["finalize"] += 1
+                vid = json.loads(rec["body"].decode("utf-8"))["video_id"]
+                return FetchResponse(200, u, {}, _ok_envelope("youtube", vid, f"Vid {vid}", f"https://www.youtube.com/watch?v={vid}", "https://rr1---sn-a.googlevideo.com/videoplayback?itag=18"))
+            raise AssertionError(f"Unexpected URL: {u}")
+
+        c_sf = api_client.DokiToolClient(
+            api_base="https://snap.dokitool.com", token=token, client_parse_mode="auto",
+            fetcher=_FakeCoopFetcher(_handler_sf), sleep_fn=lambda _: None,
+        )
+        urls_8 = [f"https://www.youtube.com/watch?v=SfVid00000{i}" for i in range(8)]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(c_sf.parse, u) for u in urls_8]
+            outs = [f.result() for f in futs]
+        self.assertEqual(len(outs), 8)
+        self.assertEqual(sf_counts["context"], 1)
+        self.assertEqual(sf_counts["sw_data"], 1)
+        self.assertEqual(sf_counts["player"], 8)
+        self.assertEqual(sf_counts["finalize"], 8)
 
 
 if __name__ == "__main__":

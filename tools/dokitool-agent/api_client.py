@@ -27,6 +27,8 @@ if __package__:
         TikTokTarget,
         YouTubeTarget,
         detect_cooperative_platform,
+        is_client_egress_fallback_error,
+        is_server_fallback_suppressed_error,
         load_client_parse_mode,
         parse_tiktok_cooperative,
         parse_youtube_cooperative,
@@ -56,6 +58,8 @@ else:
         TikTokTarget,
         YouTubeTarget,
         detect_cooperative_platform,
+        is_client_egress_fallback_error,
+        is_server_fallback_suppressed_error,
         load_client_parse_mode,
         parse_tiktok_cooperative,
         parse_youtube_cooperative,
@@ -683,6 +687,75 @@ class DokiToolClient:
         qs = urllib.parse.urlencode({"schema_version": SCHEMA_VERSION})
         return self.api_get(f"/api/platforms?{qs}")
 
+    def _try_cooperative_parse(
+        self,
+        det_plat: str,
+        det_target: YouTubeTarget | TikTokTarget,
+        *,
+        debug: bool,
+        server_fallback_fn: Callable[[], dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Run client-egress cooperative parse with bounded server fallback in `auto` mode.
+
+        In `auto` mode:
+        - When client egress recently failed while server fallback succeeded (60s cooldown),
+          route straight to the healthy server to avoid per-URL connect-timeout hangs.
+        - On CLIENT_EGRESS_BLOCKED / CLIENT_EGRESS_UNREACHABLE, attempt at most one bounded
+          server fallback per platform per 60s window; if the server also fails with an
+          upstream/capacity error, open the 60s server-fallback cooldown and preserve the
+          original client_egress attribution so users are never misled into blaming a server outage.
+        - SecurityError, LOGIN_REQUIRED, CONTENT_UNAVAILABLE, NO_MEDIA, and `--client-parse only`
+          NEVER fall back to server `/api/parse`.
+        """
+        if (
+            self.client_parse_mode == "auto"
+            and self._coop_state.is_client_egress_in_cooldown(self.api_base, det_plat)
+        ):
+            try:
+                return server_fallback_fn()
+            except DokiToolAPIError as srv_exc:
+                if is_server_fallback_suppressed_error(srv_exc):
+                    self._coop_state.clear_client_egress_cooldown(self.api_base, det_plat)
+                raise
+
+        try:
+            if det_plat == "youtube" and isinstance(det_target, YouTubeTarget):
+                res = parse_youtube_cooperative(self, det_target, self._coop_state, debug=debug)
+            elif det_plat == "tiktok" and isinstance(det_target, TikTokTarget):
+                res = parse_tiktok_cooperative(self, det_target, debug=debug)
+            else:
+                return None
+            self._coop_state.clear_client_egress_cooldown(self.api_base, det_plat)
+            self._coop_state.clear_server_fallback_cooldown(self.api_base, det_plat)
+            return res
+        except CooperativeFallback:
+            return None
+        except DokiToolAPIError as coop_exc:
+            if (
+                self.client_parse_mode != "auto"
+                or not is_client_egress_fallback_error(coop_exc)
+            ):
+                raise
+            if self._coop_state.is_server_fallback_in_cooldown(self.api_base, det_plat):
+                raise
+            try:
+                srv_payload = server_fallback_fn()
+            except DokiToolAPIError as srv_exc:
+                if is_server_fallback_suppressed_error(srv_exc):
+                    self._coop_state.mark_server_fallback_cooldown(self.api_base, det_plat)
+                    raise DokiToolAPIError(
+                        coop_exc.status,
+                        coop_exc.code,
+                        f"{coop_exc.api_message} (server /api/parse fallback also returned {srv_exc.code})",
+                        retryable=coop_exc.retryable,
+                        retry_after=coop_exc.retry_after,
+                        egress_scope=coop_exc.egress_scope,
+                        extra_secrets=self._extra_secrets(),
+                    ) from coop_exc
+                raise
+            self._coop_state.mark_client_egress_cooldown(self.api_base, det_plat)
+            return srv_payload
+
     def parse(
         self,
         url: str,
@@ -746,13 +819,12 @@ class DokiToolClient:
                     requested_platform=norm_platform,
                     detected_platform=det_plat,
                 ):
-                    try:
-                        if det_plat == "youtube" and isinstance(det_target, YouTubeTarget):
-                            payload = parse_youtube_cooperative(self, det_target, self._coop_state, debug=debug)
-                        elif det_plat == "tiktok" and isinstance(det_target, TikTokTarget):
-                            payload = parse_tiktok_cooperative(self, det_target, debug=debug)
-                    except CooperativeFallback:
-                        payload = None
+                    payload = self._try_cooperative_parse(
+                        det_plat,
+                        det_target,
+                        debug=debug,
+                        server_fallback_fn=lambda: self.api_get(f"/api/parse?{qs}"),
+                    )
             if payload is None:
                 payload = self.api_get(f"/api/parse?{qs}")
         except BaseException as exc:
@@ -850,6 +922,21 @@ class DokiToolClient:
         canonical_source = source_url.strip() if isinstance(source_url, str) and source_url.strip() else None
         target_url = canonical_source or fallback_url
         data_platform = str(data.get("platform") or "").strip().lower()
+        refresh_url = data.get("refresh_url")
+        validated_refresh_rel: str | None = None
+        if isinstance(refresh_url, str) and refresh_url.strip():
+            validated_refresh_rel = _validate_api_relative_path(refresh_url, required_path="/api/parse", require_query=True)
+
+        def _server_refresh_fallback() -> dict[str, Any]:
+            if validated_refresh_rel is not None:
+                return self.api_get(validated_refresh_rel)
+            if target_url:
+                params: dict[str, str] = {"schema_version": SCHEMA_VERSION, "url": target_url}
+                if data_platform and data_platform != "all":
+                    params["platform"] = data_platform
+                return self.api_get(f"/api/parse?{urllib.parse.urlencode(params)}")
+            raise DokiToolAPIError(400, "REFRESH_UNAVAILABLE", "No resolve_url, refresh_url, or source_url available")
+
         if target_url:
             detected = detect_cooperative_platform(target_url)
             if detected is not None:
@@ -861,17 +948,16 @@ class DokiToolClient:
                     requested_platform=data_platform or None,
                     detected_platform=det_plat,
                 ):
-                    try:
-                        if det_plat == "youtube" and isinstance(det_target, YouTubeTarget):
-                            return parse_youtube_cooperative(self, det_target, self._coop_state, debug=False)
-                        if det_plat == "tiktok" and isinstance(det_target, TikTokTarget):
-                            return parse_tiktok_cooperative(self, det_target, debug=False)
-                    except CooperativeFallback:
-                        pass
-        refresh_url = data.get("refresh_url")
-        if isinstance(refresh_url, str) and refresh_url.strip():
-            rel = _validate_api_relative_path(refresh_url, required_path="/api/parse", require_query=True)
-            return self.api_get(rel)
+                    coop_res = self._try_cooperative_parse(
+                        det_plat,
+                        det_target,
+                        debug=False,
+                        server_fallback_fn=_server_refresh_fallback,
+                    )
+                    if coop_res is not None:
+                        return coop_res
+        if validated_refresh_rel is not None:
+            return self.api_get(validated_refresh_rel)
         if target_url:
             return self.parse(target_url, bypass_cache=True)
         raise DokiToolAPIError(400, "REFRESH_UNAVAILABLE", "No resolve_url, refresh_url, or source_url available")

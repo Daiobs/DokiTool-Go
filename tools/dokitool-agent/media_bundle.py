@@ -1477,7 +1477,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--client-parse",
         choices=CLIENT_PARSE_MODES,
         default=None,
-        help="Client-egress cooperative parsing for YouTube/TikTok: auto (default) or off (env: DOKITOOL_AGENT_CLIENT_PARSE).",
+        help="Client-egress cooperative parsing for YouTube/TikTok: auto (default), only, or off (env: DOKITOOL_AGENT_CLIENT_PARSE).",
     )
     p.add_argument("--no-proxy", action="store_true")
     return p
