@@ -185,10 +185,12 @@ func TestJimeng53CommOnlyFallback(t *testing.T) {
 					"data":{"creative_list":[{
 						"media_type":1,
 						"creation":{
-							"description":"AI 短视频样本",
+							"description":{"prompt":[{"item_type":1,"text":"AI 短视频样本"}]},
+							"creator_info":{"creator":{"user_id":"1002","user_name":"创作者B"}},
 							"published_facts":{"is_private":false,"raw_item_type":53},
 							"metadata":{
 								"video_id":"` + itemID + `",
+								"sharing_info":{"share_title":"AI 分享标题"},
 								"cover_url":"https://p3-heycan-hgt-sign.byteimg.com/tos/cov.png",
 								"video_info":{
 									"video_duration_ms":6000,
@@ -265,6 +267,7 @@ func TestDreaminaOverseasSSRCompatibility(t *testing.T) {
 	const itemID = "7000000000000009999"
 	payload := map[string]any{
 		"loaderData": map[string]any{
+			"dreamina-share-mproject_layout": nil,
 			"dreamina-share-mproject_page": map[string]any{
 				"pageData": map[string]any{
 					"shareLandingPage": map[string]any{
@@ -275,6 +278,19 @@ func TestDreaminaOverseasSSRCompatibility(t *testing.T) {
 							"page_info": map[string]any{
 								"og_card": map[string]any{"title": "Dreamina AI · Demo"},
 								"creation": map[string]any{
+									"description": map[string]any{
+										"prompt": []any{
+											map[string]any{"item_type": 2, "id": "123"},
+											map[string]any{"item_type": 1, "text": "Cast video demo"},
+										},
+									},
+									"creator_info": map[string]any{
+										"creator": map[string]any{
+											"user_id":     "u-demo",
+											"user_name":   "DemoCreator",
+											"user_avatar": "https://p16-dreamina-sign-sg.ibyteimg.com/tos/avatar.jpg",
+										},
+									},
 									"metadata": map[string]any{
 										"video_id":    itemID,
 										"video_url":   "https://v16m-default.tiktokcdn.com/abc/6b19770e/clean.mp4",

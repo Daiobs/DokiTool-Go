@@ -70,6 +70,47 @@ func (f *flexString) UnmarshalJSON(data []byte) error {
 
 func (f flexString) String() string { return string(f) }
 
+// commDescription decodes either a plain JSON string or Jimeng/Dreamina's
+// structured {"prompt":[{"item_type":1,"text":"..."}]} object into plain text.
+type commDescription string
+
+func (d *commDescription) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*d = ""
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		*d = commDescription(strings.TrimSpace(s))
+		return nil
+	}
+	var obj struct {
+		Text   string `json:"text"`
+		Prompt []struct {
+			Text string `json:"text"`
+		} `json:"prompt"`
+	}
+	if err := json.Unmarshal(data, &obj); err == nil {
+		if t := strings.TrimSpace(obj.Text); t != "" {
+			*d = commDescription(t)
+			return nil
+		}
+		var parts []string
+		for _, item := range obj.Prompt {
+			if t := strings.TrimSpace(item.Text); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		*d = commDescription(strings.Join(parts, " "))
+		return nil
+	}
+	*d = ""
+	return nil
+}
+
+func (d commDescription) String() string { return string(d) }
+
 type mwebMgetEnvelope struct {
 	Ret    flexString `json:"ret"`
 	ErrMsg string     `json:"errmsg"`
@@ -177,26 +218,55 @@ type commCreatorInfo struct {
 	Nickname  string `json:"nickname"`
 	Name      string `json:"name"`
 	AvatarURL string `json:"avatar_url"`
+	Creator   *struct {
+		UserID     string `json:"user_id"`
+		UserName   string `json:"user_name"`
+		UserAvatar string `json:"user_avatar"`
+	} `json:"creator"`
+}
+
+func (ci *commCreatorInfo) resolved() (uid, name, avatar string) {
+	if ci == nil {
+		return "", "", ""
+	}
+	uid = strings.TrimSpace(ci.UID)
+	name = firstNonEmpty(ci.Nickname, ci.Name)
+	avatar = strings.TrimSpace(ci.AvatarURL)
+	if ci.Creator != nil {
+		if uid == "" {
+			uid = strings.TrimSpace(ci.Creator.UserID)
+		}
+		if name == "" {
+			name = strings.TrimSpace(ci.Creator.UserName)
+		}
+		if avatar == "" {
+			avatar = strings.TrimSpace(ci.Creator.UserAvatar)
+		}
+	}
+	return uid, name, avatar
 }
 
 type commCreation struct {
-	Description    string              `json:"description"`
+	Description    commDescription     `json:"description"`
 	CreatorInfo    *commCreatorInfo    `json:"creator_info"`
 	PublishedFacts *commPublishedFacts `json:"published_facts"`
 	Metadata       *commCreationMeta   `json:"metadata"`
 }
 
 type commCreationMeta struct {
-	VideoID    string         `json:"video_id"`
-	Title      string         `json:"title"`
-	CoverURL   string         `json:"cover_url"`
-	VideoURL   string         `json:"video_url"`
-	Width      int64          `json:"width"`
-	Height     int64          `json:"height"`
-	DurationMS int64          `json:"duration_ms"`
-	FPS        float64        `json:"fps"`
-	CreatedAt  int64          `json:"created_at"`
-	VideoInfo  *commVideoInfo `json:"video_info"`
+	VideoID     string         `json:"video_id"`
+	Title       string         `json:"title"`
+	CoverURL    string         `json:"cover_url"`
+	VideoURL    string         `json:"video_url"`
+	Width       int64          `json:"width"`
+	Height      int64          `json:"height"`
+	DurationMS  int64          `json:"duration_ms"`
+	FPS         float64        `json:"fps"`
+	CreatedAt   int64          `json:"created_at"`
+	VideoInfo   *commVideoInfo `json:"video_info"`
+	SharingInfo *struct {
+		ShareTitle string `json:"share_title"`
+	} `json:"sharing_info"`
 }
 
 type commVideoInfo struct {
@@ -219,7 +289,7 @@ type commVideoMeta struct {
 }
 
 type commImageEntry struct {
-	Description    string              `json:"description"`
+	Description    commDescription     `json:"description"`
 	CreatorInfo    *commCreatorInfo    `json:"creator_info"`
 	PublishedFacts *commPublishedFacts `json:"published_facts"`
 	Metadata       *struct {
@@ -256,7 +326,7 @@ type dreaminaShareLanding struct {
 		PageType int `json:"page_type"`
 		PageInfo *struct {
 			Creation *struct {
-				Description string           `json:"description"`
+				Description commDescription  `json:"description"`
 				CreatorInfo *commCreatorInfo `json:"creator_info"`
 				Metadata    *struct {
 					VideoID      string `json:"video_id"`
@@ -841,7 +911,7 @@ func formatDreaminaLanding(landing *dreaminaShareLanding, itemID, sourceURL stri
 	if landing.Data.PageInfo.OgCard != nil {
 		ogTitle = landing.Data.PageInfo.OgCard.Title
 	}
-	title := firstNonEmpty(cr.Description, ogTitle, "Dreamina Work")
+	title := firstNonEmpty(ogTitle, cr.Description.String(), "Dreamina Work")
 	contentID := firstNonEmpty(meta.VideoID, itemID)
 
 	data := unified.Object{
@@ -849,22 +919,26 @@ func formatDreaminaLanding(landing *dreaminaShareLanding, itemID, sourceURL stri
 		"content_id":      contentID,
 		"source_url":      sourceURL,
 		"refresh_url":     "/api/parse?schema_version=1.0&url=" + unified.RFC3986Query(sourceURL),
-		"title":           title,
+		"title":           truncateRunes(title, 120),
 		"items":           items,
 		"default_item_id": unified.Str(unified.Map(items[0])["id"]),
+	}
+	if desc := strings.TrimSpace(cr.Description.String()); desc != "" && desc != title {
+		data["description"] = desc
 	}
 	if cover != nil {
 		data["cover"] = cover
 	}
 	if cr.CreatorInfo != nil {
+		uid, name, rawAvatar := cr.CreatorInfo.resolved()
 		author := unified.Object{}
-		if uid := strings.TrimSpace(cr.CreatorInfo.UID); uid != "" {
+		if uid != "" {
 			author["id"] = uid
 		}
-		if name := firstNonEmpty(cr.CreatorInfo.Nickname, cr.CreatorInfo.Name); name != "" {
+		if name != "" {
 			author["name"] = name
 		}
-		if av := sanitizeDreaminaMediaURL(cr.CreatorInfo.AvatarURL); av != "" {
+		if av := sanitizeDreaminaMediaURL(rawAvatar); av != "" {
 			author["avatar"] = buildCoverObject(av)
 		}
 		if len(author) > 0 {
@@ -1014,15 +1088,18 @@ func extractJimengTitle(mwebItem *mwebEffectItem, commEntry *commCreativeEntry) 
 	if commEntry != nil {
 		if commEntry.Creation != nil {
 			if commEntry.Creation.Metadata != nil {
+				if commEntry.Creation.Metadata.SharingInfo != nil {
+					candidates = append(candidates, commEntry.Creation.Metadata.SharingInfo.ShareTitle)
+				}
 				candidates = append(candidates, commEntry.Creation.Metadata.Title)
 			}
-			candidates = append(candidates, commEntry.Creation.Description)
+			candidates = append(candidates, commEntry.Creation.Description.String())
 		}
 		if commEntry.Image != nil {
 			if commEntry.Image.Metadata != nil {
 				candidates = append(candidates, commEntry.Image.Metadata.Title)
 			}
-			candidates = append(candidates, commEntry.Image.Description)
+			candidates = append(candidates, commEntry.Image.Description.String())
 		}
 	}
 	if t := firstNonEmpty(candidates...); t != "" {
@@ -1038,10 +1115,10 @@ func extractJimengDescription(mwebItem *mwebEffectItem, commEntry *commCreativeE
 	}
 	if commEntry != nil {
 		if commEntry.Creation != nil {
-			candidates = append(candidates, commEntry.Creation.Description)
+			candidates = append(candidates, commEntry.Creation.Description.String())
 		}
 		if commEntry.Image != nil {
-			candidates = append(candidates, commEntry.Image.Description)
+			candidates = append(candidates, commEntry.Image.Description.String())
 		}
 	}
 	return firstNonEmpty(candidates...)
@@ -1100,13 +1177,14 @@ func buildJimengAuthor(mwebItem *mwebEffectItem, commEntry *commCreativeEntry) u
 			ci = commEntry.Image.CreatorInfo
 		}
 		if ci != nil {
-			if uid := strings.TrimSpace(ci.UID); uid != "" {
+			uid, name, rawAvatar := ci.resolved()
+			if uid != "" {
 				author["id"] = uid
 			}
-			if name := firstNonEmpty(ci.Nickname, ci.Name); name != "" {
+			if name != "" {
 				author["name"] = name
 			}
-			if av := sanitizeJimengMediaURL(ci.AvatarURL); av != "" {
+			if av := sanitizeJimengMediaURL(rawAvatar); av != "" {
 				author["avatar"] = buildCoverObject(av)
 			}
 		}
