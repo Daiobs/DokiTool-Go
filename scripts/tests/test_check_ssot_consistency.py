@@ -844,6 +844,13 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
     def test_real_repo_passes_ssot_consistency(self) -> None:
         report = SSOT.run_all_checks(ROOT)
         self.assertTrue(report["passed"], msg=report["violations"])
+        agents_lf = (ROOT / "AGENTS.md").read_bytes().replace(b"\r\n", b"\n")
+        agents_crlf = agents_lf.replace(b"\n", b"\r\n")
+        self.assertLessEqual(
+            len(agents_crlf),
+            SSOT.MAX_AGENTS_MD_BYTES,
+            msg=f"AGENTS.md exceeds {SSOT.MAX_AGENTS_MD_BYTES} bytes under Windows CRLF ({len(agents_crlf)} bytes)",
+        )
 
     def test_independent_product_and_extension_versions_ssot(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -934,6 +941,15 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
             ("empty-description-quoted", '---\nname: dokitool-dev-delivery\ndescription: "   "\n---\n'),
             ("empty-block-scalar", "---\nname: dokitool-dev-delivery\ndescription: >-\n\n---\n"),
             ("name-dir-mismatch", "---\nname: wrong-name\ndescription: valid\n---\n"),
+            ("missing-space-after-colon", "---\nname:dokitool-dev-delivery\ndescription:ok\n---\n"),
+            ("tab-after-colon", "---\nname:\tdokitool-dev-delivery\ndescription: ok\n---\n"),
+            ("comment-only-description", "---\nname: dokitool-dev-delivery\ndescription: # just a comment\n---\n"),
+            ("unquoted-null-lower", "---\nname: dokitool-dev-delivery\ndescription: null\n---\n"),
+            ("unquoted-null-upper", "---\nname: dokitool-dev-delivery\ndescription: NULL\n---\n"),
+            ("unquoted-null-tilde", "---\nname: dokitool-dev-delivery\ndescription: ~\n---\n"),
+            ("unquoted-null-with-comment", "---\nname: dokitool-dev-delivery\ndescription: null # empty\n---\n"),
+            ("unquoted-bool-description", "---\nname: dokitool-dev-delivery\ndescription: true\n---\n"),
+            ("trailing-colon-plain-scalar", "---\nname: dokitool-dev-delivery\ndescription: bad:\n---\n"),
             ("tab-indent", "---\nname: dokitool-dev-delivery\ndescription: >-\n\tindented\n---\n"),
             ("inconsistent-block-indent", "---\nname: dokitool-dev-delivery\ndescription: >-\n    line1\n  line2\n---\n"),
             ("bad-block-header", "---\nname: dokitool-dev-delivery\ndescription: >- bogus\n  line1\n---\n"),
@@ -954,6 +970,8 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
         valid_frontmatters = [
             '---\nname: "dokitool-dev-delivery"\ndescription: \'Single quoted \'\'ok\'\' text\'\n---\n',
             "---\n# comment\nname: dokitool-dev-delivery\ndescription: |\n  Line 1\n\n  Line 2\n---\n",
+            "---\nname: dokitool-dev-delivery\ndescription: Valid plain scalar # trailing comment\n---\n",
+            '---\nname: dokitool-dev-delivery\ndescription: "null"\n---\n',
         ]
         for idx, fm_head in enumerate(valid_frontmatters):
             with self.subTest(valid_fm=idx), tempfile.TemporaryDirectory() as tmp:
@@ -1126,15 +1144,24 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
         positive_cases = [
             ("macos-home-slash", "/Users/alice/workspace/repo", "macos-home-path"),
             ("macos-home-bare", "cd /Users/alice", "macos-home-path"),
+            ("macos-home-after-colon", "1:/Users/alice/bin", "macos-home-path"),
             ("linux-home-slash", "/home/bob/work/repo", "linux-home-path"),
             ("linux-home-bare", "cd /home/bob", "linux-home-path"),
+            ("linux-home-after-colon", "PATH=/usr/bin:/home/bob/bin", "linux-home-path"),
             ("win-user-backslash", "C:\\Users\\alice\\repo", "windows-user-path"),
+            ("win-user-json-escaped", '"C:\\\\Users\\\\alice\\\\repo"', "windows-user-path"),
             ("win-user-slash", "D:/Users/alice/repo", "windows-user-path"),
             ("win-unc-user", "\\\\HOST01\\Users\\alice\\repo", "windows-user-path"),
+            ("win-unc-no-trailing-slash", "\\\\HOST01\\Users\\alice", "windows-user-path"),
+            ("win-unc-json-escaped", '"\\\\\\\\HOST01\\\\Users\\\\alice"', "windows-user-path"),
             ("file-uri-triple-slash", "file" + ":///etc/passwd", "file-uri"),
             ("file-uri-localhost", "file" + "://localhost/tmp/secret.txt", "file-uri"),
+            ("file-uri-bare-localhost", "file" + "://localhost", "file-uri"),
+            ("file-uri-tilde", "file" + "://~/secret.txt", "file-uri"),
+            ("file-uri-encoded-slash", "file" + "://%2Fetc%2Fpasswd", "file-uri"),
             ("file-uri-win-drive", "file" + "://C:/temp/secret.txt", "file-uri"),
             ("file-uri-smb-host", "file" + "://fileserver/share/secret.txt", "file-uri"),
+            ("file-uri-unc-backslash", "file" + "://server\\share\\secret.txt", "file-uri"),
             ("gemini-dir-unix", "~/.gemini/config/settings.json", "gemini-dir"),
             ("gemini-dir-win", "C:\\temp\\.gemini\\antigravity", "gemini-dir"),
             ("session-brain-uuid", f"brain/{fake_uuid}/notes.md", "agent-session-path"),

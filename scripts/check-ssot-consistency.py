@@ -63,21 +63,21 @@ FORBIDDEN_AUTO_EXEC_BASENAMES = frozenset(
 FORBIDDEN_REGISTRY_BASENAMES = frozenset({"plugins.json", "skills.json", "rules.json"})
 
 DESENSITIZATION_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
-    ("macos-home-path", re.compile(r"(?<![A-Za-z0-9._:/-])/Users/[A-Za-z0-9._-]+(?:/|(?![A-Za-z0-9._-]))")),
-    ("linux-home-path", re.compile(r"(?<![A-Za-z0-9._:/-])/home/[A-Za-z0-9._-]+(?:/|(?![A-Za-z0-9._-]))")),
+    ("macos-home-path", re.compile(r"(?<![A-Za-z0-9._/-])/Users/[A-Za-z0-9._-]+(?:/|(?![A-Za-z0-9._-]))")),
+    ("linux-home-path", re.compile(r"(?<![A-Za-z0-9._/-])/home/[A-Za-z0-9._-]+(?:/|(?![A-Za-z0-9._-]))")),
     (
         "windows-user-path",
         re.compile(
-            r"(?i)(?:[A-Z]:\\Users\\[A-Za-z0-9._-]+(?:\\|(?![A-Za-z0-9._-]))"
-            r"|[A-Z]:/Users/[A-Za-z0-9._-]+(?:/|(?![A-Za-z0-9._-]))"
-            r"|\\\\[A-Za-z0-9._-]+\\Users\\[A-Za-z0-9._-]+\\)"
+            r"(?i)(?:[A-Z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)[A-Za-z0-9._-]+(?:\\{1,2}|/|(?![A-Za-z0-9._-]))"
+            r"|\\{2,4}[A-Za-z0-9._-]+\\{1,2}Users\\{1,2}[A-Za-z0-9._-]+(?:\\{1,2}|(?![A-Za-z0-9._-])))"
         ),
     ),
     (
         "file-uri",
         re.compile(
-            r"(?i)\bfile://(?:/|localhost/[^\s`'\"<>)\]]+"
-            r"|[A-Za-z]:[/\\][^\s`'\"<>)\]]+|[A-Za-z0-9._-]+/[^\s`'\"<>)\]]+)"
+            r"(?i)\bfile://(?:/|\\|localhost(?![A-Za-z0-9._-])|~[/\\]|%2f"
+            r"|[A-Za-z]:[/\\][^\s`'\"<>)\]]+"
+            r"|[A-Za-z0-9._-]+[/\\][^\s`'\"<>)\]]+)"
         ),
     ),
     ("gemini-dir", re.compile(r"(?i)(?:^|[\s`'\"(/\\~])\.gemini[/\\]")),
@@ -1452,19 +1452,19 @@ def _parse_skill_frontmatter(text: str, rel_path: str) -> Tuple[Optional[Dict[st
         if line[0] == " ":
             return None, [f"[agent-governance] {rel_path}: unexpected indented line {i + 2} outside block scalar"]
 
-        m_key = re.match(r"^([A-Za-z0-9_-]+):(.*)$", line)
+        m_key = re.match(r"^([A-Za-z0-9_-]+):(?:[ ](.*)|())$", line)
         if not m_key:
             return None, [f"[agent-governance] {rel_path}: malformed YAML frontmatter line {i + 2}: {line!r}"]
         key = m_key.group(1)
-        rest = m_key.group(2)
+        rest = m_key.group(2) if m_key.group(2) is not None else ""
         if key in data:
             return None, [f"[agent-governance] {rel_path}: duplicate YAML frontmatter key {key!r}"]
 
         rest_stripped = rest.strip()
-        if not rest_stripped:
-            return None, [f"[agent-governance] {rel_path}: empty value for frontmatter key {key!r}"]
+        if not rest_stripped or rest_stripped.startswith("#"):
+            return None, [f"[agent-governance] {rel_path}: empty or comment-only value for frontmatter key {key!r}"]
 
-        m_block = re.fullmatch(r"([>|])([1-9])?([+-])?(?:\s+#.*)?", rest_stripped)
+        m_block = re.fullmatch(r"([>|])([1-9])?([+-])?(?:[ \t]+#.*)?", rest_stripped)
         if m_block:
             style = m_block.group(1)
             explicit_indent = int(m_block.group(2)) if m_block.group(2) else None
@@ -1518,12 +1518,25 @@ def _parse_skill_frontmatter(text: str, rel_path: str) -> Tuple[Optional[Dict[st
             i += 1
             continue
 
-        if rest_stripped[0] in ">|[{&*!%@`" or rest_stripped.startswith("- ") or ": " in rest_stripped:
+        plain_val = re.sub(r"[ \t]+#.*$", "", rest_stripped).strip()
+        if not plain_val:
+            return None, [f"[agent-governance] {rel_path}: empty or comment-only value for frontmatter key {key!r}"]
+        if plain_val == "~" or plain_val.lower() in ("null", "true", "false"):
+            return None, [
+                f"[agent-governance] {rel_path}: unquoted YAML non-string literal {plain_val!r} forbidden for key {key!r}"
+            ]
+        if (
+            plain_val[0] in ">|[{]},#&*!%@`'\""
+            or plain_val in ("-", "?", ":")
+            or plain_val.startswith(("- ", "? ", ": "))
+            or ": " in plain_val
+            or plain_val.endswith(":")
+        ):
             return None, [
                 f"[agent-governance] {rel_path}: unsupported or malformed YAML value for key {key!r}: {rest_stripped!r}"
             ]
 
-        data[key] = rest_stripped
+        data[key] = plain_val
         i += 1
 
     if not data:

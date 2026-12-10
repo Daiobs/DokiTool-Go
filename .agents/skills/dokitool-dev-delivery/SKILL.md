@@ -55,5 +55,5 @@ Before pushing or requesting review, apply `docs/RSI-PLAYBOOK.md` (`L1–L6`) pl
 ## Step 6: Delivery Receipt & 5-Tuple SHA Discipline
 
 1. Deliver a structured receipt following [references/task-contracts.md](references/task-contracts.md), including `PR Number`, branch, `Base SHA`, `Head SHA`, `CI Run ID`s, falsification/pivot evidence, answers to `Q1..Qn`, local gate output, protected-path `0 diff` proof, and residual risks.
-2. **Post-Approval Governance Check**: Any substantive commit pushed after an external `Approved` verdict invalidates that prior verdict (and any `Base SHA` change requires re-checking baseline impact). Always declare prior approval invalidated and request incremental external re-review — never ask the Maintainer to skip re-review.
+2. **Post-Approval Governance Check**: **Any `Head SHA` change** after an external `Approved` verdict invalidates that prior verdict and requires incremental external re-review (and any `Base SHA` change requires re-checking baseline impact). Because GitHub does not automatically revoke archived conversation comments, enforce this as a **mandatory pre-merge governance check** — never ask the Maintainer to skip re-review.
 3. Stop after remote CI turns green; respect every Hard Stop in `AGENTS.md` (never self-merge, bump `VERSION` unilaterally, or trigger releases without explicit authorization).
