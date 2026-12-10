@@ -1797,6 +1797,8 @@ def _structured_item_error(exc: Exception, *, extra_secrets: Sequence[str] = ())
         }
         if isinstance(exc.retry_after, int) and exc.retry_after >= 1:
             err_dict["retry_after_seconds"] = exc.retry_after
+        if raw.get("egress_scope"):
+            err_dict["egress_scope"] = str(raw["egress_scope"])
         raw_steps = [
             redact_sensitive(str(step), extra_secrets=extra_secrets)
             for step in (raw.get("next_steps") or [])

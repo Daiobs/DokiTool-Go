@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -29,7 +30,8 @@ import socket
 import stat
 import threading
 import time
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
+import urllib.parse
 
 if __package__:
     from .file_lock import acquire_path_lock
@@ -79,6 +81,70 @@ MAX_SUBREQUESTS_PER_TASK = 2048
 
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_GOOGLEVIDEO_MET_LEAD_SECONDS = 4.5
+_GOOGLEVIDEO_MET_MAX_WAIT_SECONDS = 15.0
+
+
+def extract_googlevideo_met_seconds(raw_url: str) -> float:
+    """Extract the leading `met` epoch timestamp from an https://*.googlevideo.com/videoplayback URL."""
+    if not isinstance(raw_url, str) or not raw_url:
+        return 0.0
+    try:
+        parsed = urllib.parse.urlsplit(raw_url)
+    except ValueError:
+        return 0.0
+    if parsed.scheme.lower() != "https":
+        return 0.0
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not (host.endswith(".googlevideo.com") and len(host) > len(".googlevideo.com")):
+        return 0.0
+    if parsed.path != "/videoplayback":
+        return 0.0
+    params = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+    met_vals = params.get("met")
+    if not met_vals:
+        return 0.0
+    first_token = met_vals[0].split(",", 1)[0].strip()
+    if not first_token:
+        return 0.0
+    try:
+        met_sec = float(first_token)
+    except ValueError:
+        return 0.0
+    if not math.isfinite(met_sec) or met_sec <= 0:
+        return 0.0
+    return met_sec
+
+
+def wait_for_googlevideo_readiness(
+    raw_url: str,
+    *,
+    now_fn: Callable[[], float] | None = None,
+    sleep_fn: Callable[[float], Any] | None = None,
+    deadline: float | None = None,
+) -> float:
+    """Wait briefly until a freshly minted googlevideo.com/videoplayback URL clears edge propagation.
+
+    Mirrors the official MV3 extension's readiness window (met + 4.5s, bounded to <= 15s to
+    ignore clock skew) and always honors the caller's monotonic deadline.
+    Returns the actual seconds slept (0.0 when no wait was needed).
+    """
+    met_sec = extract_googlevideo_met_seconds(raw_url)
+    if met_sec <= 0:
+        return 0.0
+    wall_now = (now_fn or time.time)()
+    wait_s = (met_sec + _GOOGLEVIDEO_MET_LEAD_SECONDS) - wall_now
+    if not (0.0 < wait_s <= _GOOGLEVIDEO_MET_MAX_WAIT_SECONDS):
+        return 0.0
+    if deadline is not None:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("Download exceeded total time budget before media edge readiness")
+        wait_s = min(wait_s, rem)
+    if wait_s > 0:
+        (sleep_fn or time.sleep)(wait_s)
+        return wait_s
+    return 0.0
 
 
 class ChunkedDownloadExpiredError(RuntimeError):
@@ -439,6 +505,7 @@ def _download_url_chunked_or_stream_locked(
 ) -> tuple[int, dict[str, str], str, dict[str, Any]]:
     clamped_conns = max(1, min(MAX_CONNECTIONS, int(connections)))
     req_timeout = fetcher.timeout if timeout is None else timeout
+    wait_for_googlevideo_readiness(url, deadline=deadline)
 
     if not resume and (
         clamped_conns <= 1

@@ -61,13 +61,13 @@ func TestHelperFinalizeStatsSnapshotTracksCountsAndLatency(t *testing.T) {
 		t.Fatalf("valid Finalize status = %d, want 200", statusOK)
 	}
 
-	// 2. Invalid JSON body -> counted as FinalizeErrors.
+	// 2. Client-scoped invalid JSON body (400) -> must NOT pollute FinalizeErrors.
 	_, statusBad := h.Finalize(context.Background(), []byte("{not-json"), false)
 	if statusBad != http.StatusBadRequest {
 		t.Fatalf("bad JSON Finalize status = %d, want 400", statusBad)
 	}
 
-	// 3. Disabled kill-switch -> counted as FinalizeErrors.
+	// 3. Disabled kill-switch (503) -> counted as FinalizeErrors.
 	h.SetEnabled(false)
 	_, statusDisabled := h.Finalize(context.Background(), validBody, false)
 	if statusDisabled != http.StatusServiceUnavailable {
@@ -75,8 +75,8 @@ func TestHelperFinalizeStatsSnapshotTracksCountsAndLatency(t *testing.T) {
 	}
 
 	snap := h.HelperStatsSnapshot()
-	if snap.FinalizeRequests != 3 || snap.FinalizeOK != 1 || snap.FinalizeErrors != 2 {
-		t.Fatalf("finalize counts = (req=%d ok=%d err=%d), want (3, 1, 2)",
+	if snap.FinalizeRequests != 2 || snap.FinalizeOK != 1 || snap.FinalizeErrors != 1 {
+		t.Fatalf("finalize counts = (req=%d ok=%d err=%d), want (2, 1, 1)",
 			snap.FinalizeRequests, snap.FinalizeOK, snap.FinalizeErrors)
 	}
 
@@ -84,8 +84,8 @@ func TestHelperFinalizeStatsSnapshotTracksCountsAndLatency(t *testing.T) {
 	h.recordFinalize(true, 125*time.Millisecond)
 	h.recordFinalize(false, 40*time.Millisecond)
 	snap2 := h.HelperStatsSnapshot()
-	if snap2.FinalizeRequests != 5 || snap2.FinalizeOK != 2 || snap2.FinalizeErrors != 3 {
-		t.Fatalf("after synthetic recordFinalize counts = (req=%d ok=%d err=%d), want (5, 2, 3)",
+	if snap2.FinalizeRequests != 4 || snap2.FinalizeOK != 2 || snap2.FinalizeErrors != 2 {
+		t.Fatalf("after synthetic recordFinalize counts = (req=%d ok=%d err=%d), want (4, 2, 2)",
 			snap2.FinalizeRequests, snap2.FinalizeOK, snap2.FinalizeErrors)
 	}
 	if snap2.FinalizeLatencySumMS < 165 || snap2.FinalizeLatencyMaxMS < 125 {

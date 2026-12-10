@@ -235,6 +235,7 @@ func WithAdmissionWithRegistry(next, pullControl http.Handler, mode, edgeKey str
 		resolve:            resolvePool,
 		tiktokFinalize:     newConfiguredPool(tiktokFinalizeCfg, config.MaxClients),
 		bodyGate:           newFinalizeBodyGate(32, 2),
+		authBodyGate:       newFinalizeBodyGate(32, 2),
 		coalesce:           newCoalescePool(config.Coalesce),
 		fastBudget:         fastBudget,
 		coalesceMaxWaiters: config.CoalesceMaxWaitersPerKey,
@@ -273,6 +274,7 @@ type admission struct {
 	stats                                                                                                *Stats
 	public, resolve, tiktokFinalize, youtubeSlow, slow, genericSlow, youtubeEJS, catalog, relay, reports *pool
 	bodyGate                                                                                             *finalizeBodyGate
+	authBodyGate                                                                                         *finalizeBodyGate
 	coalesce                                                                                             *coalescePool
 	fastBudget                                                                                           *fastPlatformBudget
 	coalesceMaxWaiters                                                                                   int
@@ -319,6 +321,7 @@ type finalizeBodyGate struct {
 	perIPLimit   int
 	activeGlobal int
 	activeByIP   map[netip.Addr]int
+	activeByKey  map[string]int
 }
 
 func newFinalizeBodyGate(globalLimit, perIPLimit int) *finalizeBodyGate {
@@ -326,6 +329,7 @@ func newFinalizeBodyGate(globalLimit, perIPLimit int) *finalizeBodyGate {
 		globalLimit: globalLimit,
 		perIPLimit:  perIPLimit,
 		activeByIP:  make(map[netip.Addr]int),
+		activeByKey: make(map[string]int),
 	}
 }
 
@@ -352,6 +356,41 @@ func (g *finalizeBodyGate) tryAcquire(ip netip.Addr) (func(), bool) {
 				g.activeByIP[ip] = cur - 1
 			} else {
 				delete(g.activeByIP, ip)
+			}
+			g.mu.Unlock()
+		})
+	}, true
+}
+
+func (g *finalizeBodyGate) tryAcquireKey(keyID string, keyLimit int) (func(), bool) {
+	if g == nil {
+		return func() {}, true
+	}
+	if keyLimit < 1 {
+		keyLimit = g.perIPLimit
+	}
+	if keyLimit < 1 {
+		keyLimit = 1
+	}
+	g.mu.Lock()
+	if g.activeGlobal >= g.globalLimit || g.activeByKey[keyID] >= keyLimit {
+		g.mu.Unlock()
+		return nil, false
+	}
+	g.activeGlobal++
+	g.activeByKey[keyID]++
+	g.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.mu.Lock()
+			if g.activeGlobal > 0 {
+				g.activeGlobal--
+			}
+			if cur := g.activeByKey[keyID]; cur > 1 {
+				g.activeByKey[keyID] = cur - 1
+			} else {
+				delete(g.activeByKey, keyID)
 			}
 			g.mu.Unlock()
 		})
@@ -628,8 +667,10 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			rejectAdmission(w, r, kind, http.StatusTooManyRequests, 1)
 			return
 		}
-		body, readOK := readBoundedFinalizeBody(w, r, maxBytes, a.finalizeReadTimeout())
-		releaseBody()
+		body, readOK := func() ([]byte, bool) {
+			defer releaseBody()
+			return readBoundedFinalizeBody(w, r, maxBytes, a.finalizeReadTimeout())
+		}()
 		if !readOK {
 			_ = targetPool.chargeClient(client, a.now())
 			return
@@ -833,8 +874,8 @@ func (a *admission) serveAuthenticated(
 		}
 	}
 
-	// 2. Zero-slot fast-path for /api/platforms and cached /api/youtube/context.
-	if kind == catalogRoute || (kind == youtubeHelper && r.Method == http.MethodGet && path == "/api/youtube/context" && a.hasCachedYouTubeContext()) {
+	// 2. Zero-slot fast-path for /api/platforms and cached or invalid/disabled /api/youtube/context.
+	if kind == catalogRoute {
 		if retry := key.pool.chargeFastRead(a.now()); retry > 0 {
 			key.recordRateLimited()
 			a.rejections.record(admRejectAuthKeyLimit)
@@ -843,6 +884,95 @@ func (a *admission) serveAuthenticated(
 		}
 		a.next.ServeHTTP(w, r)
 		return
+	}
+	if kind == youtubeHelper && path == "/api/youtube/context" {
+		version, scalarVer := queryValue(r.URL.RawQuery, "schema_version")
+		contextInvalid := !a.hasYouTubeHelper() ||
+			a.isPlatformDisabled("youtube") ||
+			r.Method != http.MethodGet ||
+			!scalarVer || version != unified.SchemaVersion
+		if contextInvalid || a.hasCachedYouTubeContext() {
+			if retry := key.pool.chargeFastRead(a.now()); retry > 0 {
+				key.recordRateLimited()
+				a.rejections.record(admRejectAuthKeyLimit)
+				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
+				return
+			}
+			recW := &parseStatusWriter{ResponseWriter: w}
+			a.next.ServeHTTP(recW, r)
+			if recW.wrote {
+				if contextInvalid {
+					key.recordParseStatus(recW.status)
+				} else {
+					key.recordCachedParseStatus(recW.status)
+				}
+			}
+			return
+		}
+	}
+
+	// 2.5. Pre-admission header validation and bounded body pre-read for
+	// authenticated POST finalize endpoints (/api/youtube/finalize, /api/tiktok/finalize)
+	// so slow uploads or invalid headers never occupy per-key execution/slow slots.
+	if (kind == youtubeHelper && path == "/api/youtube/finalize") || (kind == tiktokHelper && path == "/api/tiktok/finalize") {
+		maxBytes := int64(maxYouTubeFinalizeBodyBytes)
+		endpointReady := a.hasYouTubeHelper()
+		disabled := a.isPlatformDisabled("youtube")
+		if kind == tiktokHelper {
+			maxBytes = int64(maxTikTokFinalizeBodyBytes)
+			endpointReady = a.hasTikTokFinalizer()
+			disabled = a.isPlatformDisabled("tiktok")
+		}
+		version, scalarVer := queryValue(r.URL.RawQuery, "schema_version")
+		headerInvalid := !endpointReady || disabled ||
+			r.Method != http.MethodPost ||
+			!scalarVer || version != unified.SchemaVersion ||
+			isCrossSiteFetch(r) ||
+			!isJSONContentType(r.Header.Get("Content-Type"))
+		if headerInvalid {
+			if retry := key.pool.chargeFastRead(a.now()); retry > 0 {
+				key.recordRateLimited()
+				a.rejections.record(admRejectAuthKeyLimit)
+				rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
+				return
+			}
+			recW := &parseStatusWriter{ResponseWriter: w}
+			a.next.ServeHTTP(recW, r)
+			if recW.wrote {
+				key.recordParseStatus(recW.status)
+			}
+			return
+		}
+		if retry := key.pool.peekParseRetry(a.now()); retry > 0 {
+			key.recordRateLimited()
+			a.rejections.record(admRejectAuthKeyLimit)
+			rejectAdmission(w, r, kind, http.StatusTooManyRequests, retry)
+			return
+		}
+		keyBodyLimit := max(2, key.pool.currentConcurrency())
+		if keyBodyLimit > 8 {
+			keyBodyLimit = 8
+		}
+		releaseBody, ok := a.authBodyGate.tryAcquireKey(key.id, keyBodyLimit)
+		if !ok {
+			key.recordRateLimited()
+			a.rejections.record(admRejectFinalizeBodyGate)
+			rejectAdmission(w, r, kind, http.StatusTooManyRequests, 1)
+			return
+		}
+		recW := &parseStatusWriter{ResponseWriter: w}
+		body, readOK := func() ([]byte, bool) {
+			defer releaseBody()
+			return readBoundedFinalizeBody(recW, r, maxBytes, a.finalizeReadTimeout())
+		}()
+		if !readOK {
+			_ = key.pool.chargeParseRate(a.now())
+			if recW.wrote {
+				key.recordParseStatus(recW.status)
+			}
+			return
+		}
+		r = r.WithContext(withPreReadFinalizeBody(r.Context(), body))
 	}
 
 	// 3. Zero-TOCTOU post-auth cache fast-path for fresh GET /api/parse and /api/resolve hits.
@@ -899,8 +1029,10 @@ func (a *admission) serveAuthenticated(
 	if qWait > 0 {
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(serverWriteWindow))
 	}
-	if kind == parser {
-		r = r.WithContext(withParseWallStart(r.Context(), wallStart))
+	if kind == parser || kind == youtubeHelper || kind == tiktokHelper {
+		if kind == parser {
+			r = r.WithContext(withParseWallStart(r.Context(), wallStart))
+		}
 		recW := &parseStatusWriter{ResponseWriter: w}
 		a.next.ServeHTTP(recW, r)
 		if recW.wrote {

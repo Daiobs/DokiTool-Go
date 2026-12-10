@@ -406,6 +406,7 @@ def _tool_error(
     category: str | None = None,
     retryable: bool | None = None,
     next_steps: list[str] | None = None,
+    egress_scope: str | None = None,
     extra_secrets: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     safe_msg = redact_sensitive(message, extra_secrets=extra_secrets)
@@ -414,6 +415,8 @@ def _tool_error(
         err_obj["category"] = category
     if retryable is not None:
         err_obj["retryable"] = bool(retryable)
+    if egress_scope:
+        err_obj["egress_scope"] = egress_scope
     if next_steps:
         err_obj["next_steps"] = [
             redact_sensitive(str(step), extra_secrets=extra_secrets)
@@ -919,6 +922,7 @@ class DokiToolMCPServer:
                     category=guidance.get("category"),
                     retryable=guidance.get("retryable"),
                     next_steps=guidance.get("next_steps"),
+                    egress_scope=getattr(exc, "egress_scope", None),
                     extra_secrets=secrets_tuple,
                 )
             except ValueError as exc:
@@ -990,6 +994,7 @@ class DokiToolMCPServer:
         mode = "read-write" if self.allow_write else "read-only"
         err_stream.write(
             f"[dokitool-agent] MCP stdio server ready (mode={mode}, ffmpeg={self.allow_ffmpeg}, "
+            f"client_parse={getattr(self.client, 'client_parse_mode', 'auto')}, "
             f"max_concurrency={self.max_concurrency}, api={self.client.api_base})\n"
         )
         err_stream.flush()

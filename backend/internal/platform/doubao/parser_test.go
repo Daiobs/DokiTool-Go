@@ -866,3 +866,44 @@ func TestDoubaoTTWIDValidationSanitizerAndRoutes(t *testing.T) {
 		t.Fatalf("expected CONTENT_UNAVAILABLE on d* 404, got out=%#v err=%v", out, err)
 	}
 }
+
+func TestDoubaoNoSnapshotEnterpriseShareClassification(t *testing.T) {
+	// P3-203-1 (L0 API path): share_biz_type=2 with message_snapshot=null must return
+	// 403 UPSTREAM_BLOCKED enterprise message rather than generic missing-snapshot 404.
+	l0Exec := &stubExecutor{
+		handler: func(req fetch.Request) (fetch.Response, error) {
+			return fetch.Response{
+				StatusCode: http.StatusOK,
+				Body:       []byte(`{"code":0,"data":{"message_snapshot":null,"share_info":{"share_biz_type":2,"share_status":2}}}`),
+			}, nil
+		},
+	}
+	l0Out, l0Err := New(l0Exec).Parse(context.Background(), "https://www.doubao.com/thread/x1234567890abcdef", 1800000000)
+	if l0Err != nil {
+		t.Fatalf("L0 no-snapshot enterprise Parse err = %v", l0Err)
+	}
+	l0ErrObj := unified.Map(l0Out["error"])
+	if unified.Str(l0ErrObj["code"]) != "UPSTREAM_BLOCKED" || !strings.Contains(unified.Str(l0ErrObj["message"]), "企业内部内容") {
+		t.Fatalf("expected L0 enterprise UPSTREAM_BLOCKED, got %#v", l0Out)
+	}
+
+	// P3-203-1 (SSR fallback path): L0 returns 500, SSR contains share_info.share_biz_type=2
+	// with no message_snapshot -> must preserve ssrInfo and return enterprise UPSTREAM_BLOCKED.
+	ssrExec := &stubExecutor{
+		handler: func(req fetch.Request) (fetch.Response, error) {
+			if req.Method == http.MethodPost {
+				return fetch.Response{StatusCode: http.StatusInternalServerError, Body: []byte("err")}, nil
+			}
+			html := `<html><script data-fn-args='{"share_info":{"share_biz_type":2,"share_status":2}}'></script></html>`
+			return fetch.Response{StatusCode: http.StatusOK, Body: []byte(html)}, nil
+		},
+	}
+	ssrOut, ssrErr := New(ssrExec).Parse(context.Background(), "https://www.doubao.com/thread/x1234567890abcdef", 1800000000)
+	if ssrErr != nil {
+		t.Fatalf("SSR no-snapshot enterprise Parse err = %v", ssrErr)
+	}
+	ssrErrObj := unified.Map(ssrOut["error"])
+	if unified.Str(ssrErrObj["code"]) != "UPSTREAM_BLOCKED" || !strings.Contains(unified.Str(ssrErrObj["message"]), "企业内部内容") {
+		t.Fatalf("expected SSR enterprise UPSTREAM_BLOCKED, got %#v", ssrOut)
+	}
+}

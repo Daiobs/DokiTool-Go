@@ -60,7 +60,7 @@ func (p *Parser) Finalize(ctx context.Context, body []byte, debug bool) (unified
 	if p != nil {
 		if status == http.StatusOK && unified.Str(payload["code"]) == "OK" {
 			p.finalizeOK.Add(1)
-		} else {
+		} else if status == http.StatusInternalServerError || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout {
 			p.finalizeFailed.Add(1)
 		}
 	}

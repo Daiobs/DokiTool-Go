@@ -226,6 +226,16 @@ func (p *keyPool) currentQueueWait() time.Duration {
 	return d
 }
 
+func (p *keyPool) currentConcurrency() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	c := p.concurrency
+	p.mu.Unlock()
+	return c
+}
+
 // reconfigure updates quota parameters in-place under p.mu so SIGHUP reloads
 // preserve active concurrency leases, queued FIFO waiters, and rate buckets.
 func (p *keyPool) reconfigure(concurrency, slowConcurrency int, rps float64, burst, queueSize int, queueWait time.Duration) {
@@ -280,6 +290,51 @@ func (p *keyPool) chargeFastRead(now time.Time) int {
 		return boundedRetrySeconds(1-avail, p.fastRPS)
 	}
 	p.fastRate = bucket{tokens: avail - 1, at: now}
+	return 0
+}
+
+// peekParseRetry reports the retry delay when the key's parseRate bucket is
+// currently exhausted, without consuming a token. Used before pre-admission
+// finalize body buffering so rate-limited keys are rejected before reading 512 KiB.
+func (p *keyPool) peekParseRetry(now time.Time) int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.rps <= 0 {
+		return 0
+	}
+	if now.Before(p.parseRate.at) {
+		now = p.parseRate.at
+	}
+	avail := p.parseRate.available(now, p.burst, p.rps)
+	if avail < 1 {
+		return boundedRetrySeconds(1-avail, p.rps)
+	}
+	return 0
+}
+
+// chargeParseRate deducts one token from the key's parseRate bucket (used when
+// a pre-admission finalize body read fails with 413/400 so failed uploads
+// cannot bypass per-key rate limits).
+func (p *keyPool) chargeParseRate(now time.Time) int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.rps <= 0 {
+		return 0
+	}
+	if now.Before(p.parseRate.at) {
+		now = p.parseRate.at
+	}
+	avail := p.parseRate.available(now, p.burst, p.rps)
+	if avail < 1 {
+		return boundedRetrySeconds(1-avail, p.rps)
+	}
+	p.parseRate = bucket{tokens: avail - 1, at: now}
 	return 0
 }
 

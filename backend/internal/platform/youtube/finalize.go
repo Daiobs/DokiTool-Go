@@ -260,8 +260,11 @@ func (h *Helper) Finalize(ctx context.Context, body []byte, debug bool) (resp un
 	}
 	start := time.Now()
 	defer func() {
-		ok := status == http.StatusOK && unified.Str(resp["code"]) == "OK"
-		h.recordFinalize(ok, time.Since(start))
+		if status == http.StatusOK && unified.Str(resp["code"]) == "OK" {
+			h.recordFinalize(true, time.Since(start))
+		} else if status >= http.StatusInternalServerError {
+			h.recordFinalize(false, time.Since(start))
+		}
 	}()
 	if h.sandbox == nil {
 		return unified.ContractError("SERVICE_NOT_CONFIGURED", "YouTube 助手服务尚未配置", false), http.StatusServiceUnavailable

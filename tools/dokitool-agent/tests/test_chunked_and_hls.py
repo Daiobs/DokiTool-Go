@@ -1228,6 +1228,108 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_googlevideo_met_readiness_wait_bounds_and_host_scope(self) -> None:
+        sleeps: list[float] = []
+        base_now = 1776000000.0
+        # 1) Fresh googlevideo URL (met == now, comma-separated): sleeps ~4.5s
+        u_fresh = f"https://rr2---sn-test.googlevideo.com/videoplayback?itag=137&met={int(base_now)},"
+        slept = chunked_downloader.wait_for_googlevideo_readiness(
+            u_fresh, now_fn=lambda: base_now + 1.0, sleep_fn=sleeps.append
+        )
+        self.assertAlmostEqual(slept, 3.5, places=3)
+        self.assertEqual(len(sleeps), 1)
+
+        # 2) Already propagated (met + 4.5 <= now) -> zero sleep
+        sleeps.clear()
+        self.assertEqual(
+            chunked_downloader.wait_for_googlevideo_readiness(
+                u_fresh, now_fn=lambda: base_now + 5.0, sleep_fn=sleeps.append
+            ),
+            0.0,
+        )
+        self.assertEqual(sleeps, [])
+
+        # 3) Wild future clock skew (> 15s wait) -> ignored safely (zero sleep)
+        u_skew = f"https://rr2---sn-test.googlevideo.com/videoplayback?itag=137&met={int(base_now + 120)}"
+        self.assertEqual(
+            chunked_downloader.wait_for_googlevideo_readiness(
+                u_skew, now_fn=lambda: base_now, sleep_fn=sleeps.append
+            ),
+            0.0,
+        )
+        self.assertEqual(sleeps, [])
+
+        # 4) Non-googlevideo host or non-/videoplayback path or plaintext http -> zero sleep
+        for other in (
+            f"https://cdn.example.com/videoplayback?met={int(base_now)}",
+            f"https://rr2---sn-test.googlevideo.com/other?met={int(base_now)}",
+            f"http://rr2---sn-test.googlevideo.com/videoplayback?met={int(base_now)}",
+        ):
+            self.assertEqual(
+                chunked_downloader.wait_for_googlevideo_readiness(
+                    other, now_fn=lambda: base_now, sleep_fn=sleeps.append
+                ),
+                0.0,
+            )
+        self.assertEqual(sleeps, [])
+
+        # 5) Already-expired deadline raises TimeoutError instead of sleeping past budget
+        import time as _time
+        with self.assertRaises(TimeoutError):
+            chunked_downloader.wait_for_googlevideo_readiness(
+                u_fresh,
+                now_fn=lambda: base_now,
+                sleep_fn=sleeps.append,
+                deadline=_time.monotonic() - 0.1,
+            )
+
+        # 6) P2-205-8: NaN, -inf, and negative met values return 0.0 safely
+        for bad_met in ("NaN", "nan", "-inf", "inf", "-100", "0", "abc"):
+            self.assertEqual(
+                chunked_downloader.extract_googlevideo_met_seconds(
+                    f"https://rr2---sn-test.googlevideo.com/videoplayback?itag=137&met={bad_met}"
+                ),
+                0.0,
+                msg=bad_met,
+            )
+
+        # 7) P2-205-8: Single-stream (<4 MiB / connections=1) path also invokes wait_for_googlevideo_readiness before fetching
+        body = b"0123456789abcdef" * 64
+        order: list[str] = []
+        class _FakeSingleFetcher:
+            timeout = 5.0
+            def download_to_file(
+                self, u: str, dest_path: Path, output_dir: Path, **kwargs: object
+            ) -> tuple[int, dict[str, str], str]:
+                order.append("download")
+                dest_path.write_bytes(body)
+                return len(body), {"content-length": str(len(body))}, u
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = Path(tmpdir) / "small.mp4"
+            readiness_calls: list[str] = []
+            def _record_ready(u: str, **kw: object) -> float:
+                order.append("ready")
+                readiness_calls.append(u)
+                return 0.0
+            with mock.patch.object(
+                chunked_downloader,
+                "wait_for_googlevideo_readiness",
+                side_effect=_record_ready,
+            ):
+                nbytes, _hdrs, _final_url, stats = chunked_downloader.download_url_chunked_or_stream(
+                    _FakeSingleFetcher(),  # type: ignore[arg-type]
+                    u_fresh,
+                    out_path,
+                    Path(tmpdir),
+                    connections=1,
+                    min_chunked_bytes=4 * 1024 * 1024,
+                )
+            self.assertEqual(nbytes, len(body))
+            self.assertEqual(stats["mode"], "stream")
+            self.assertEqual(readiness_calls, [u_fresh])
+            self.assertEqual(order, ["ready", "download"])
+
 
 if __name__ == "__main__":
     unittest.main()

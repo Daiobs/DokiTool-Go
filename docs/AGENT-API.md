@@ -15,15 +15,15 @@
 
 个人 Agent 通道的核心设计目标是**抖音（`douyin`）、X（`x`）及其他返回公开 CDN 直链的平台**（如快手 `kuaishou`、哔哩哔哩 `bilibili`、小红书 `xiaohongshu`、今日头条 `toutiao`、皮皮虾 `pipixia`、皮皮搞笑 `pipigx`、最右图片 `zuiyou`、Pinterest `pinterest`、TikTok `tiktok`、即梦 `jimeng`、豆包 `doubao`、Instagram `instagram`、Facebook `facebook`、Tumblr `tumblr`）。当服务端启用 `DOKITOOL_YTDLP_GENERIC_ENABLED` 时，`GET /api/parse` 在 `platform=all`（或省略 `platform`）模式下还支持第二级通用具名提取器兜底（覆盖 Vimeo、Reddit、SoundCloud 等长尾公网站点，严格禁用 `generic` 盲抓提取器，返回规范化动态 `data.platform` 标识）；若密钥配置了非空 `platforms` 白名单，须在白名单中显式包含 `"ytdlp_generic"` 方可访问第二级通用兜底（未配置 `platforms` 的密钥默认允许全部核心平台与第二级通用兜底）。这些平台的媒体字节由客户端直接向平台 CDN 拉取，服务端仅负责解析与统一契约输出，不中转任何媒体流量。
 
-### 1.2 不在主批量范围内的平台
-
-以下三个平台**不在 Agent 批量下载主支持范围内**：
+### 1.2 客户端出口协同平台（YouTube / TikTok）与微博边界
 
 1. **YouTube（`youtube`）**：
-   - 线上标准产品路径使用 **Chrome MV3 原生侧边栏扩展（`v0.1.14`）**，由扩展直接请求 `www.youtube.com` 获取流清单并通过 `/api/youtube/context` + `/api/youtube/finalize` 完成签名解算与本地 `offscreen` 自适应两阶段 OPFS（低配额 `< 2.2×` 自动降级 `1×` 拉取）`Mediabunny` `MP4`/`WebM` 无损音视频合并（纯 Web 端在未检测到扩展时合成客户端级 `HELPER_REQUIRED` 提示状态引导安装扩展）。
-   - 在默认未开启 `DOKITOOL_YTDLP_YOUTUBE_ENABLED` 的服务端上，对 YouTube 链接调用 `GET /api/parse` 会直接返回 HTTP `503`（`code: "SERVICE_NOT_CONFIGURED"`）；即便在自建实例上开启服务端提取器，`*.googlevideo.com` 媒体直链通常绑定服务端出口 IP，异地客户端直连下载仍会被拒绝。Agent 批量任务应在输入阶段直接过滤或跳过 YouTube 链接。
-2. **TikTok（`tiktok`）出口边界说明**：
-   - 独立 Agent API 调用 `GET /api/parse` 时完整保留服务端原生 Go 解析能力（自建配置 `DOKITOOL_TIKTOK_PROXY_URL` 或出口未被风控时可正常返回）；在普通云机房直连部署下，TikTok 上游可能触发 `SlardarWAF` 并返回 `403 UPSTREAM_BLOCKED`，且返回的公开视频直链标注 `browser_fetch: "blocked"`（直连下载须附带 `Referer: https://www.tiktok.com/`、零 `Cookie`）。桌面交互使用场景建议通过 Chrome MV3 官方扩展（`v0.1.0+` `tiktok_parse`）走客户端协同解析与 DNR `1009` 直下，不要求独立 Agent API 提供同等覆盖。
+   - **Bearer 鉴权 `tools/dokitool-agent`（CLI / Stdio MCP）现已支持零 Cookie 客户端出口协同解析（默认 `--client-parse auto`）**：携带有效 `DOKITOOL_API_TOKEN`（或指向自建/回环实例）时，`dokitool-agent` 自动通过 `GET /api/youtube/context` → 客户端出口零 Cookie 请求 `www.youtube.com`（`sw.js_data`、`TVHTML5` `youtubei/v1/player`、按需 `oembed`）→ `POST /api/youtube/finalize` 完成签名解算，无需启动 Chrome 浏览器即可获取标准统一媒体 v1 视频/音频/字幕直链，并支持 `googlevideo.com` `met` 就绪门控、`403/410` 协同刷新以及显式 `--allow-ffmpeg` 下的高画质分离流本地无损合流、字幕切片与多模态 `bundle`。
+   - **本机出口 vs 云端沙盒出口边界与有界回退**：个人/住宅本机 IP 或未受限出口可直接跑通端到端协同解析与下载（8 路冷启动并发通过 Singleflight 合并 `context` 与 `visitorData` 拉取）；若运行在受限云机房/容器出厂 IP 或区域直连受限环境下命中 `CLIENT_EGRESS_BLOCKED` / `CLIENT_EGRESS_UNREACHABLE`，默认 `--client-parse auto` 会按平台每 60s 执行至多一次有界服务端 `/api/parse` 回退（服务端可用时保持零可用性回退并自动跳过失效客户端出口 60s；若服务端同样受限则保留原始 `CLIENT_EGRESS_*` 与 `egress_scope: "client_egress"` 归因，防止托管池请求放大与误判服务端故障）。用户可通过自配 HTTP 出口代理（`HTTPS_PROXY`/`HTTP_PROXY` 或 HTTP 形态 `ALL_PROXY`，`http://host:port`；stdlib 不支持 `socks5://` 并会快速失败关闭）或桥接至本机 MCP 恢复客户端出口，或显式使用 `--client-parse only`（严格仅客户端协同不回退）/ `--client-parse off`（或 `DOKITOOL_AGENT_CLIENT_PARSE=off`，严格仅服务端 `/api/parse`；不承诺托管服务端代理兜底）。
+   - **原始 `curl` / `GET /api/parse` 行为**：在未启用 `DOKITOOL_YTDLP_YOUTUBE_ENABLED` 的服务端上，直接调用 `GET /api/parse` 解析 YouTube 仍返回 HTTP `503`（`code: "SERVICE_NOT_CONFIGURED"`）；即使自建开启服务端提取器，`*.googlevideo.com` 仍通常绑定出口 IP，因此推荐优先通过 `tools/dokitool-agent` 协同解析或桌面 Chrome MV3 官方扩展（`v0.1.14`）执行。
+2. **TikTok（`tiktok`）**：
+   - **Bearer 鉴权 `tools/dokitool-agent`（CLI / Stdio MCP）现已支持零 Cookie 客户端出口协同解析（默认 `--client-parse auto`）**：支持公开视频、Photo Mode 图文与 `vm.tiktok.com`/`vt.tiktok.com`/`www.tiktok.com/t/` 短链展开，在客户端出口以诚实 `DokiToolAgent` UA（严禁伪装 Chrome UA 触发 TLS/UA JA3 不匹配 WAF）拉取水合页并并发解算 `/aweme/v1/play/` 302 跳转至白名单无 Cookie TikTok CDN（拒绝 `tk=tt_chain_token` 与 `*-webapp-prime.tiktok.com`），再经 `POST /api/tiktok/finalize` 完成纯 CPU 校验格式化，下游下载自动附带 `Referer: https://www.tiktok.com/` 零 Cookie 直下与 `403/410` 协同刷新。
+   - **出口差异与有界回退**：本机住宅出口可稳定跑通协同解析与直下；若云端沙盒或区域受限出口命中 `SlardarWAF` / 不可达，默认 `--client-parse auto` 每 60s 至多执行一次有界 `/api/parse` 回退（兼容自建 `DOKITOOL_TIKTOK_PROXY_URL` 与可用服务端节点），若服务端同样受限则进入 60s 冷却并保留原始 `CLIENT_EGRESS_BLOCKED` / `CLIENT_EGRESS_UNREACHABLE`（`egress_scope: "client_egress"`），用户可自配 HTTP 代理、桥接本机 MCP 或使用 `--client-parse only|off` 显式控制。
 3. **微博（`weibo`）**：
    - 微博不在主批量支持范围内：DokiTool 注册的微博能力仅为 `["video"]`（不支持纯图片微博图文提取；非视频微博状态帖会返回 `404 CONTENT_UNAVAILABLE` 或因上游状态接口访客限制返回 `403 UPSTREAM_BLOCKED`）。
    - **统一零中转直链服务端行为（`v4.6.0+`）**：无论匿名访客还是携带有效 Bearer 密钥（`owner`、`agent`、`friend`），调用 `/api/parse` 解析公开微博视频（例如 `https://weibo.com/tv/show/1034:...`）时，服务端均走统一 `PreparePublic` 分支，**不签发任何本站中转票据**（历史 `/api/media/weibo` 已退役），直接返回原始 CDN 直链（视频流位于 `*.weibocdn.com` 并标注 `browser_fetch: "blocked"`，封面与头像位于 `*.sinaimg.cn`）并接入服务端进程内解析缓存。
