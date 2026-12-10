@@ -306,12 +306,12 @@ All entries below are generated directly from `backend/config/platforms.json` an
 - **Honest Limits (EN)**: Supports public Tumblr video posts only; login-gated blogs and image-only posts are not supported.
 - **诚实边界 (ZH)**: 仅支持公开可访问的 Tumblr 视频帖，不支持仅登录后可见的受限博客或非视频纯图文帖。
 
-## 5. Official Chrome MV3 Extension (`v0.1.14`)
+## 5. Official Chrome MV3 Extension (`v0.1.19`)
 
-- **Current Version**: `v0.1.14` (single source of truth: `frontend/src/core/extensionReleaseMeta.json`)
+- **Current Version**: `v0.1.19` (single source of truth: `frontend/src/core/extensionReleaseMeta.json`)
 - **Fixed Extension ID**: `ihamkldlkdibleacagiejklpfofapkpo` (stable Web-to-Extension handshake and 2-step unpacked overwrite upgrade)
 - **Download & Integrity Checksum**: https://snap.dokitool.com/helper/dokitool-chrome-extension.zip (HTTPS ZIP SHA-256 download-integrity metadata published at `https://snap.dokitool.com/helper/extension-version.json`, alongside direct unpacked `manifest.json` inspection; desktop guide at https://snap.dokitool.com/extension/ and https://snap.dokitool.com/en/extension/)
-- **Zero-Privilege-Creep Boundaries**: Zero `<all_urls>` host wildcards, zero `content_scripts` injection, zero user cookies (`cookies`, `webRequest`, `scripting`, `debugger`, `browsingData`, `history`, and `webNavigation` are strictly forbidden), and a local 16-platform privacy firewall for optional active-tab sync.
+- **Zero-Privilege-Creep Boundaries**: Zero `<all_urls>` host wildcards, zero `content_scripts` injection, zero user cookies (`cookies`, `webRequest`, `scripting`, `debugger`, `browsingData`, `history`, and `webNavigation` are strictly forbidden), and a local 18-platform privacy firewall for optional active-tab sync.
 - **Local Lossless Processing**: Runs isolated Offscreen OPFS + Mediabunny stream-copy muxing (no re-encoding; AV1 MP4 `av1C` patching for native Apple QuickTime/iOS playback), whitelisted adaptive HLS lossless MP4 remuxing (Pinterest `v1.pinimg.com` & X `video.twimg.com`, AES-128 supported, DRM rejected), pure-client VTT/SRT single & bilingual subtitle export (5 MiB track cap), multi-part background queue, right-click selected-text parsing, and sanitized persisted task history.
 
 ### Declared Minimal Permissions (7 Permissions)
@@ -323,7 +323,7 @@ All entries below are generated directly from `backend/config/platforms.json` an
 | `downloads` | Saves direct or locally muxed MP4/WebM/M4A files to your Downloads folder and powers 'Show in folder'. | 将直连或本地无损合流后的 MP4/WebM/M4A 写入浏览器默认下载目录，并支持「在文件夹中显示」定位已下载文件。 |
 | `storage` | Stores your local preferences and sanitized task history inside browser storage (never uploaded). | 本地保存扩展语言、设置偏好与脱敏任务历史（不上传云端）。 |
 | `contextMenus` | Adds the optional right-click 'Parse link with DokiTool' menu entry. | 提供右键选中链接/文本「使用 DokiTool 解析」快捷入口。 |
-| `tabs` | Used for optional side-panel active-tab sync and focusing DokiTool tabs; a local privacy firewall strictly filters URLs to the 16 whitelisted platforms and discards all other tabs locally without transmission. | 仅在开启侧边栏自动跟随或切换 DokiTool 页面时读取活动标签页地址；本地隐私防火墙严格限定 16 个核心平台白名单，其余网址在本地直接丢弃且绝不上传。 |
+| `tabs` | Used for optional side-panel active-tab sync and focusing DokiTool tabs; a local privacy firewall strictly filters URLs to the 18 whitelisted platforms and discards all other tabs locally without transmission. | 仅在开启侧边栏自动跟随或切换 DokiTool 页面时读取活动标签页地址；本地隐私防火墙严格限定 18 个核心平台白名单，其余网址在本地直接丢弃且绝不上传。 |
 | `declarativeNetRequestWithHostAccess` | Applies strict Referer/Origin headers exclusively to extension-initiated media downloads (never to normal browsing). | 仅对扩展自身发起的防盗链媒体下载请求附加来源头，绝不影响日常网页浏览。 |
 
 ### Offscreen Download Engines & Web Bridge Capabilities

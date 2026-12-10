@@ -717,7 +717,7 @@ test("dnrRules: pins initiatorDomains=[extensionId] on every rule, configures Ru
   assert.deepEqual(tabSim.matchedIds, []);
 });
 
-test("urlMatcher: matches all 14 platforms & shortlinks and strictly blocks non-supported/private URLs", () => {
+test("urlMatcher: matches all 18 platforms & shortlinks and strictly blocks non-supported/private URLs", () => {
   const validSamples = [
     ["douyin", "https://www.douyin.com/jingxuan?modal_id=7704056737233449610"],
     ["douyin", "https://v.douyin.com/iYabcd/"],
@@ -744,6 +744,13 @@ test("urlMatcher: matches all 14 platforms & shortlinks and strictly blocks non-
     ["zuiyou", "https://h5.izuiyou.com/hybrid/share/post?pid=163566379"],
     ["pinterest", "https://www.pinterest.com/pin/858146903966145191/"],
     ["pinterest", "https://pin.it/3abcXYZ"],
+    ["tiktok", "https://www.tiktok.com/@creator/video/7399999999999999999"],
+    ["tiktok", "https://vm.tiktok.com/ZM8abc123/"],
+    ["jimeng", "https://jimeng.jianying.com/s/TestCode001/?t=8011"],
+    ["jimeng", "https://jimeng.jianying.com/ai-tool/work-detail/7000000000000000001"],
+    ["jimeng", "https://dreamina.capcut.com/activities/share/mproject?id=7000000000000000002"],
+    ["doubao", "https://www.doubao.com/thread/x00000000000000000000000000000001"],
+    ["doubao", "https://doubao.com/thread/a000000000001"],
     ["x", "https://x.com/i/status/1575560063510810624"],
     ["x", "https://twitter.com/jack/status/20"],
     ["x", "https://t.co/AbCdEf123"],
@@ -773,7 +780,7 @@ test("urlMatcher: matches all 14 platforms & shortlinks and strictly blocks non-
     );
     matchedPlatforms.add(matched.platform);
   }
-  assert.equal(matchedPlatforms.size, 15, "all 15 platforms must be covered");
+  assert.equal(matchedPlatforms.size, 18, "all 18 core platforms must be covered");
 
   // Preserve xsec_token in matched.url while normalizing dedupeKey
   const xhs1 = urlMatcher.matchSupportedPlatformUrl(
@@ -4833,4 +4840,175 @@ test("Post-#71 PR-2 (NV-08, NV-09, P0-1, P1-5 & Hardening): single-port loopback
     parseHelpers.detectUrlPlatform("https://share.xiaochuankeji.cn/hybrid/share/post?pid=12345"),
     "zuiyou",
   );
+});
+
+test("v0.1.19 Q2/Q3/Q4: minimal pure-HTTPS Jimeng/Dreamina permissions, page-domain isolation, G6 history & DNR parity, and 0.1.14 -> 0.1.19 upgrade", async () => {
+  const [taskHistoryMod, extReleaseMod, versionCheckMod] = await Promise.all([
+    import("../src/extension/bg/taskHistoryStore.ts"),
+    import("../src/core/extensionRelease.ts"),
+    import("../src/extension/versionCheck.ts"),
+  ]);
+
+  // Q2: Real built production manifest artifact has exact minimal permissions, fixed ID,
+  // pure-HTTPS Jimeng/Dreamina media delta (+vlabvod.com, +ibyteimg.com), ZERO extra doubao permissions,
+  // ZERO cleartext HTTP additions, and strict page-domain isolation.
+  const built = await getSharedProdExtensionBuild();
+  const manifest = built.manifest;
+  assert.equal(manifest.version, "0.1.19");
+  assert.equal(deriveExtensionIdFromManifestKey(manifest.key), "ihamkldlkdibleacagiejklpfofapkpo");
+  assert.equal(manifest.content_scripts, undefined);
+  assert.deepEqual(manifest.permissions, [
+    "sidePanel",
+    "offscreen",
+    "downloads",
+    "storage",
+    "contextMenus",
+    "tabs",
+    "declarativeNetRequestWithHostAccess",
+  ]);
+  for (const forbidden of ["<all_urls>", "*://*/*", "http://*/*", "https://*/*"]) {
+    assert.equal(manifest.host_permissions.includes(forbidden), false);
+  }
+  assert.ok(manifest.host_permissions.includes("https://*.vlabvod.com/*"));
+  assert.ok(manifest.host_permissions.includes("https://*.ibyteimg.com/*"));
+  assert.equal(manifest.host_permissions.includes("http://*.vlabvod.com/*"), false);
+  assert.equal(manifest.host_permissions.includes("http://*.ibyteimg.com/*"), false);
+  for (const pattern of manifest.host_permissions) {
+    assert.equal(/jianying\.com|capcut\.com|jimeng\.com|doubao\.com/i.test(pattern), false, `page/parent host must NEVER enter host_permissions: ${pattern}`);
+  }
+  assert.deepEqual([...hostWhitelist.CLIENT_PARSE_PAGE_HOST_PERMISSIONS], [
+    "https://www.tiktok.com/*",
+    "https://vm.tiktok.com/*",
+    "https://vt.tiktok.com/*",
+    "https://m.tiktok.com/*",
+    "https://youtube.com/*",
+    "https://www.youtube.com/*",
+    "https://*.youtube.com/*",
+  ]);
+
+  // Non-mock whitelist checks: allow pure-HTTPS Jimeng/Dreamina/Doubao media CDNs;
+  // reject cleartext HTTP on new CDNs AND reject all Jimeng/Dreamina/Doubao page/parent hosts.
+  for (const okMedia of [
+    "https://v26-artist.vlabvod.com/51d9f/video.mp4",
+    "https://p16-dreamina-sign-sg.ibyteimg.com/tos-alisg-i-tb4s082cfz-sg/cover.jpeg",
+    "https://p6-heycan-hgt-sign.byteimg.com/tos-cn-i-3jr8j4ixpe/orig.png",
+    "https://p9-flow-imagex-sign.byteimg.com/ocean-cloud-tos/image.png",
+  ]) {
+    assert.equal(
+      hostWhitelist.isWhitelistedMediaUrl(okMedia).allowed,
+      true,
+      `expected media CDN allowed: ${okMedia}`,
+    );
+  }
+  for (const blockedMedia of [
+    "http://v26-artist.vlabvod.com/51d9f/video.mp4",
+    "http://p16-dreamina-sign-sg.ibyteimg.com/cover.jpeg",
+    "https://jimeng.jianying.com/s/TestCode001/?t=8011",
+    "https://jimeng.jianying.com/ai-tool/work-detail/7000000000000000001",
+    "https://v3-dreamina-de.jianying.com/video.mp4",
+    "https://jianying.com/video.mp4",
+    "https://dreamina.capcut.com/activities/share/mproject?id=7000000000000000002",
+    "https://capcut.com/video.mp4",
+    "https://doubao.com/thread/x00000000000000000000000000000001",
+    "https://www.doubao.com/thread/x00000000000000000000000000000001",
+  ]) {
+    assert.equal(
+      hostWhitelist.isWhitelistedMediaUrl(blockedMedia).allowed,
+      false,
+      `must reject page/parent/cleartext host from media whitelist: ${blockedMedia}`,
+    );
+  }
+  // Secondary non-whitelisted fallback host remains safely handoff-eligible for Chrome native downloads
+  assert.equal(
+    hostWhitelist.isSafeNativeBrowserDownloadUrl("https://v3-dreamina-de.jianying.com/video.mp4").safe,
+    true,
+  );
+
+  // Q3: DNR Rule 1005 strips Origin/Cookie (zero Referer) for vlabvod.com & ibyteimg.com;
+  // Rule 1009 keeps TikTok/Dreamina tiktokcdn.com intact; G6 preserves CN Jimeng, overseas Dreamina,
+  // and Doubao canonical work pages while stripping CDN URLs & hyphenated ByteDance signing params.
+  const rules = dnrRules.buildExtensionDnrRules(DOKITOOL_EXTENSION_ID);
+  const rule1005 = rules.find((r) => r.id === 1005);
+  const rule1009 = rules.find((r) => r.id === 1009);
+  assert.ok(rule1005 && rule1009);
+  assert.ok(rule1005.condition.requestDomains.includes("vlabvod.com"));
+  assert.ok(rule1005.condition.requestDomains.includes("ibyteimg.com"));
+  assert.equal(rule1005.condition.requestDomains.includes("jianying.com"), false);
+  assert.equal(rule1005.condition.requestDomains.includes("capcut.com"), false);
+  assert.equal(rule1005.condition.requestDomains.includes("doubao.com"), false);
+  assert.equal(
+    rule1005.action.requestHeaders.some((h) => h.header.toLowerCase() === "referer"),
+    false,
+    "Rule 1005 must not inject Referer for vlabvod.com/ibyteimg.com",
+  );
+  assert.ok(rule1009.condition.requestDomains.includes("tiktokcdn.com"));
+
+  for (const canonicalPage of [
+    "https://jimeng.jianying.com/s/TestCode001/?t=8011",
+    "https://jimeng.jianying.com/ai-tool/work-detail/7000000000000000001",
+    "https://dreamina.capcut.com/activities/share/mproject?id=7000000000000000002&scene=cast_template_draft",
+    "https://www.doubao.com/thread/x00000000000000000000000000000001",
+  ]) {
+    assert.equal(
+      taskHistoryMod.sanitizeCanonicalSourcePageUrl(canonicalPage),
+      canonicalPage,
+      `G6 must preserve canonical work page for retry/history: ${canonicalPage}`,
+    );
+  }
+  for (const blockedCdnOrSigned of [
+    "https://v26-artist.vlabvod.com/51d9f/video.mp4",
+    "https://p16-dreamina-sign-sg.ibyteimg.com/cover.jpeg",
+    "https://p9-flow-imagex-sign.byteimg.com/image.png",
+    "https://v16m-default.tiktokcdn.com/video/tos/v.mp4",
+    "https://jimeng.jianying.com/s/TestCode001/?t=8011&x-signature=deadbeef",
+    "https://dreamina.capcut.com/activities/share/mproject?id=7000000000000000002&x-expires=1799999999",
+  ]) {
+    assert.equal(
+      taskHistoryMod.sanitizeCanonicalSourcePageUrl(blockedCdnOrSigned),
+      undefined,
+      `G6 must block CDN/signed URL from history persistence: ${blockedCdnOrSigned}`,
+    );
+  }
+  const scrubbedErr = taskHistoryMod.sanitizePersistedText(
+    "fetch failed x-signature=secret123 x-expires=1799999999 https://v26-artist.vlabvod.com/a.mp4",
+  );
+  assert.ok(scrubbedErr && !scrubbedErr.includes("secret123") && !scrubbedErr.includes("vlabvod.com"));
+
+  // Q4: Self-hosted 0.1.14 -> 0.1.19 upgrade prompt & rollback safety
+  assert.equal(extReleaseMod.evaluateExtensionVersionRelation("0.1.14", "0.1.19", true), "outdated");
+  assert.equal(extReleaseMod.evaluateExtensionVersionRelation("0.1.19", "0.1.19", true), "current");
+  assert.equal(extReleaseMod.evaluateExtensionVersionRelation("0.1.19", "0.1.14", true), "ahead");
+  const updateFrom0114 = await versionCheckMod.checkForExtensionUpdate({
+    installedVersion: "0.1.14",
+    apiBaseUrl: "https://snap.dokitool.com",
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          version: "0.1.19",
+          download_url: "/helper/dokitool-chrome-extension.zip",
+          sha256: built.zipSha256,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+  });
+  assert.ok(updateFrom0114, "installed v0.1.14 must see upgrade notice for hosted v0.1.19");
+  assert.equal(updateFrom0114.latestVersion, "0.1.19");
+  assert.equal(
+    updateFrom0114.downloadUrl,
+    "https://snap.dokitool.com/helper/dokitool-chrome-extension.zip",
+  );
+  const updateFrom0119 = await versionCheckMod.checkForExtensionUpdate({
+    installedVersion: "0.1.19",
+    apiBaseUrl: "https://snap.dokitool.com",
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          version: "0.1.19",
+          download_url: "/helper/dokitool-chrome-extension.zip",
+          sha256: built.zipSha256,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+  });
+  assert.equal(updateFrom0119, null, "installed v0.1.19 must not show spurious upgrade notice");
 });

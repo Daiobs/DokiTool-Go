@@ -16,6 +16,11 @@ import { detectUrlPlatform, detectClientAssistedParseKind } from "../src/utils/p
 import { extractShareUrl } from "../src/utils/urlExtractor.ts";
 import { extractBatchUrls } from "../src/core/batchUrlExtractor.ts";
 import { localizeApiErrorMessage } from "../src/utils/parseErrorI18n.ts";
+import {
+  localizeExtensionError,
+  localizeExtensionPlatformLabel,
+} from "../src/extension/i18n.ts";
+import { extractFirstValidSelectionUrl } from "../src/extension/bg/tabSyncPrivacyFirewall.ts";
 import { KNOWN_EXTENSION_CAPABILITIES } from "../src/core/capabilityHub.ts";
 import { WEB_BRIDGE_CAPABILITIES } from "../src/extension/protocol.ts";
 
@@ -128,7 +133,7 @@ test("single-source backend/config/platforms.json matches generated platform-cat
   }
 });
 
-test("webPlatformDomains.ts stays in 100% parity with 18-platform backend/config/platforms.json while frozen urlMatcher.ts stays exact 16-platform extension subset", async () => {
+test("webPlatformDomains.ts and extension urlMatcher.ts both stay in 100% 18-platform parity with backend/config/platforms.json", async () => {
   const { registry } = await loadSingleSourcePlatformConfigs();
 
   assert.deepEqual(
@@ -136,6 +141,11 @@ test("webPlatformDomains.ts stays in 100% parity with 18-platform backend/config
     registry.map((p) => p.id),
   );
   assert.equal(webPlatformDomains.WEB_PLATFORM_DOMAIN_SPECS.length, 18);
+  assert.deepEqual(
+    [...urlMatcher.SUPPORTED_PLATFORM_IDS],
+    registry.map((p) => p.id),
+  );
+  assert.equal(urlMatcher.PLATFORM_DOMAIN_SPECS.length, 18);
 
   const registryById = new Map(registry.map((p) => [p.id, p]));
   for (let i = 0; i < registry.length; i++) {
@@ -174,12 +184,11 @@ test("webPlatformDomains.ts stays in 100% parity with 18-platform backend/config
     }
   }
 
-  // Shipped Chrome MV3 extension v0.1.14 intentionally remains frozen on its 16-platform subset
-  // (pure-Web platforms jimeng/doubao require zero extension diff).
-  assert.equal(urlMatcher.PLATFORM_DOMAIN_SPECS.length, 16);
-  for (const spec of urlMatcher.PLATFORM_DOMAIN_SPECS) {
-    const src = registryById.get(spec.id);
-    assert.ok(src, `extension platform ${spec.id} must exist in backend/config/platforms.json`);
+  for (let i = 0; i < registry.length; i++) {
+    const src = registry[i];
+    const spec = urlMatcher.PLATFORM_DOMAIN_SPECS[i];
+    assert.equal(spec.id, src.id);
+    assert.ok(registryById.get(spec.id), `extension platform ${spec.id} must exist in backend/config/platforms.json`);
     assert.equal(spec.label, src.name);
 
     const expectedDomains = Array.isArray(src.domains) ? src.domains : [];
@@ -252,6 +261,11 @@ test("urlMatcher.ts intentional shortlink/subdomain rules and Facebook exact-hos
     ["https://vm.tiktok.com/ZM8abc123/", "tiktok", false],
     ["https://vt.tiktok.com/ZS9xyz789/", "tiktok", false],
     ["https://www.tiktok.com/@creator/photo/7399999999999999999", "tiktok", false],
+    ["https://jimeng.jianying.com/s/TestCode001/?t=8011", "jimeng", false],
+    ["https://jimeng.jianying.com/ai-tool/work-detail/7000000000000000001", "jimeng", false],
+    ["https://dreamina.capcut.com/activities/share/mproject?id=7000000000000000002&scene=cast_template_draft", "jimeng", false],
+    ["https://www.doubao.com/thread/x00000000000000000000000000000001", "doubao", false],
+    ["https://doubao.com/thread/a000000000001", "doubao", false],
     ["https://fb.watch/vtkorrRM0p/", "facebook", false],
     ["https://maskofthedragon.tumblr.com/post/626907179849564160", "tumblr", false],
   ];
@@ -515,7 +529,92 @@ test("parseErrorI18n localizes all jimeng/dreamina/doubao backend errors in EN w
   for (const msg of backendMessages) {
     const en = localizeApiErrorMessage(msg, { locale: "en" });
     assert.ok(en.length > 0 && !cjkRe.test(en), `CJK leaked in EN localization for ${msg}: got ${en}`);
+    const extEn = localizeExtensionError(msg, "en");
+    assert.ok(
+      extEn.length > 0 && !cjkRe.test(extEn),
+      `CJK leaked in Extension EN localization for ${msg}: got ${extEn}`,
+    );
+    assert.equal(extEn, en, `Extension EN error localization must stay in SSOT parity with Web for: ${msg}`);
   }
+  assert.equal(localizeExtensionPlatformLabel("jimeng", "en"), "Jimeng");
+  assert.equal(localizeExtensionPlatformLabel("doubao", "en"), "Doubao");
+  assert.equal(localizeExtensionPlatformLabel("即梦", "en"), "Jimeng");
+  assert.equal(localizeExtensionPlatformLabel("豆包", "en"), "Doubao");
+  assert.equal(
+    localizeExtensionError("条目源链接不在受支持的 18 个平台白名单内", "en"),
+    "Item source link is outside the 18 supported core platforms.",
+  );
+  assert.equal(
+    localizeExtensionError("未识别到支持的 18 个核心平台链接（本地隐私保护：未向后端发送任何请求）", "en"),
+    "No supported core platform link detected (local privacy guard: 0 requests sent).",
+  );
+
+  // Extension share-link cleaning parity: zero-width chars, hard-wrapped URLs, scheme-less
+  // jimeng/dreamina/doubao URLs, canonical deduplication, feed/home detection, and right-click selection.
+  const messyExtBatch = [
+    "看看这个即梦模板 \u200Bjimeng.jianying.com/s/TestCode001/?t=8011）太棒了",
+    "https://jimeng.jianying.com/ai-tool/work-detail/7000000000000000001?itemType=9",
+    "https://jimeng.jianying.com/activities/reflux/mproject?\nid=7000000000000000001&scene=cast",
+    "海外模板 https://dreamina.capcut.com/activities/share/mproject?\nid=7000000000000000002&scene=cast_template_draft",
+    "\uFEFF豆包分享 www.doubao.com/thread/x00000000000000000000000000000001/ 快来查看",
+    "https://doubao.com/thread/x00000000000000000000000000000001?from=copy",
+  ].join("\n");
+  const extExtracted = urlMatcher.extractSupportedUrlsFromText(messyExtBatch);
+  assert.equal(extExtracted.items.length, 4, "expected 4 deduplicated jimeng/dreamina/doubao works");
+  assert.equal(extExtracted.duplicateCount, 2);
+  assert.deepEqual(
+    extExtracted.items.map((it) => it.platform),
+    ["jimeng", "jimeng", "jimeng", "doubao"],
+  );
+  assert.equal(extExtracted.items[0].url, "https://jimeng.jianying.com/s/TestCode001/?t=8011");
+  assert.equal(
+    extExtracted.items[2].url,
+    "https://dreamina.capcut.com/activities/share/mproject?id=7000000000000000002&scene=cast_template_draft",
+  );
+  assert.equal(
+    extExtracted.items[3].url,
+    "https://www.doubao.com/thread/x00000000000000000000000000000001/",
+  );
+
+  // Feed/home suppression for auto-follow tab sync on jimeng/dreamina/doubao
+  for (const feedUrl of [
+    "https://jimeng.jianying.com/",
+    "https://jimeng.jianying.com/ai-tool/home",
+    "https://dreamina.capcut.com/",
+    "https://www.doubao.com/",
+    "https://www.doubao.com/chat/",
+  ]) {
+    const matched = urlMatcher.matchSupportedPlatformUrl(feedUrl);
+    assert.ok(matched, `expected core platform match for ${feedUrl}`);
+    assert.equal(matched.isLikelyFeedOrHome, true, `expected isLikelyFeedOrHome=true for ${feedUrl}`);
+  }
+  for (const nonExact of [
+    "https://sub.jimeng.jianying.com/s/TestCode001/",
+    "https://jianying.com/ai-tool/work-detail/7000000000000000001",
+    "https://sub.dreamina.capcut.com/activities/share/mproject?id=7000000000000000002",
+    "https://api.doubao.com/thread/x00000000000000000000000000000001",
+  ]) {
+    assert.equal(urlMatcher.matchSupportedPlatformUrl(nonExact), null, `exact-host boundary must reject ${nonExact}`);
+  }
+
+  // Right-click selection extractor: prefers 18-platform URL over unrelated generic URL,
+  // heals wrapped query lines, cleans zero-width chars, and supports scheme-less links.
+  assert.equal(
+    extractFirstValidSelectionUrl(
+      "访问 https://promo.example.com/ad 看即梦 \u200Bjimeng.jianying.com/s/TestCode001/?t=8011）",
+    ),
+    "https://jimeng.jianying.com/s/TestCode001/?t=8011",
+  );
+  assert.equal(
+    extractFirstValidSelectionUrl(
+      "https://dreamina.capcut.com/activities/share/mproject?\nid=7000000000000000002&scene=cast_template_draft",
+    ),
+    "https://dreamina.capcut.com/activities/share/mproject?id=7000000000000000002&scene=cast_template_draft",
+  );
+  assert.equal(
+    extractFirstValidSelectionUrl("豆包 \uFEFFwww.doubao.com/thread/x00000000000000000000000000000001"),
+    "https://www.doubao.com/thread/x00000000000000000000000000000001",
+  );
   assert.equal(
     localizeApiErrorMessage("豆包请求过于频繁，请稍后重试", {
       locale: "en",

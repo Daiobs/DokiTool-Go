@@ -1656,7 +1656,7 @@ test('P1 PR-2: ExtensionDownloadModal displays v4.2.0 badge, 14+1000+ & Bilibili
   try {
     const zhText = textOf(portal);
     assert.ok(zhText.includes(`v${LATEST_EXT_VER}`), `expected v${LATEST_EXT_VER} badge in zh-CN modal, got: ${zhText}`);
-    assert.ok(zhText.includes('16 核心平台 + 1000+ 长尾站点'));
+    assert.ok(zhText.includes('18 核心平台 + 1000+ 长尾站点'));
     assert.ok(zhText.includes('B 站 1080P & YouTube 4K60 免油猴本地无损合流'));
     assert.ok(zhText.includes('网页端自动联动'));
     assert.ok(zhText.includes('如之前安装过早期随机 ID 测试版，请先在 chrome://extensions 移除旧卡片再拖入一次；此后均可直接覆盖刷新升级。'));
@@ -1666,7 +1666,7 @@ test('P1 PR-2: ExtensionDownloadModal displays v4.2.0 badge, 14+1000+ & Bilibili
     await nextTick();
     const enText = textOf(portal);
     assert.ok(enText.includes(`v${LATEST_EXT_VER}`), `expected v${LATEST_EXT_VER} badge in en modal, got: ${enText}`);
-    assert.ok(enText.includes('16 core platforms + 1,000+ long-tail sites'));
+    assert.ok(enText.includes('18 core platforms + 1,000+ long-tail sites'));
     assert.ok(enText.includes('Bilibili 1080P & YouTube 4K60 lossless local muxing without Tampermonkey'));
     assert.ok(enText.includes('automatic Web page handshake'));
     assert.ok(enText.includes('If you previously installed an early random-ID test build, remove the old card in chrome://extensions once before dragging the new folder; future updates only require overwriting and refreshing.'));

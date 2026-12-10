@@ -396,7 +396,11 @@ function extractFirstActiveParseUrl(
   const direct = matchActiveParseUrl(rawText.trim());
   if (direct) return direct;
   const extracted = extractActiveParseUrlsFromText(rawText);
-  return extracted.items[0] ?? null;
+  return (
+    extracted.items.find((item) => !item.isGeneric) ??
+    extracted.items[0] ??
+    null
+  );
 }
 
 function hasActiveDownloadTasks(): boolean {
@@ -439,7 +443,7 @@ async function runParseUrl(
     parseErrorRetryAfter.value = undefined;
     parseError.value =
       origin === "tab"
-        ? "未识别到支持的 16 个核心平台链接（本地隐私保护：未向后端发送任何请求）"
+        ? "未识别到支持的 18 个核心平台链接（本地隐私保护：未向后端发送任何请求）"
         : "未识别到有效的公开媒体链接（已本地拦截内网、IP 与浏览器内部地址）";
     return;
   }
@@ -1562,8 +1566,8 @@ onUnmounted(() => {
               class="sp-input sp-url-bar__input"
               :placeholder="
                 isEn
-                  ? 'Paste post link or share text (16 core + long-tail sites)'
-                  : '粘贴作品链接或分享口令（支持 16 核心及长尾站点）'
+                  ? 'Paste post link or share text (18 core + long-tail sites)'
+                  : '粘贴作品链接或分享口令（支持 18 核心及长尾站点）'
               "
             />
             <button
@@ -1710,10 +1714,10 @@ onUnmounted(() => {
           </div>
           <ul class="sp-empty-guide__list">
             <li v-if="isEn">
-              Supports 16 core platforms (YouTube 4K60, TikTok, X, Instagram, Bilibili, Douyin, Xiaohongshu, Pinterest, etc.) plus manual paste for Vimeo, Reddit, SoundCloud, and more
+              Supports 18 core platforms (YouTube 4K60, TikTok, X, Instagram, Bilibili, Douyin, Xiaohongshu, Jimeng, Doubao, Pinterest, etc.) plus manual paste for Vimeo, Reddit, SoundCloud, and more
             </li>
             <li v-else>
-              支持抖音、小红书、B站、微博、Pinterest、TikTok、YouTube 4K60、X、IG 等 16 核心平台，并支持主动粘贴解析 Vimeo、Reddit、SoundCloud 等长尾站点
+              支持抖音、小红书、B站、微博、Pinterest、TikTok、即梦、豆包、YouTube 4K60、X、IG 等 18 核心平台，并支持主动粘贴解析 Vimeo、Reddit、SoundCloud 等长尾站点
             </li>
             <li v-if="isEn">
               Right-click any media card for "Quick Download", or press <kbd>Alt+Shift+D</kbd> to toggle this panel

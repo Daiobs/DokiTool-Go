@@ -1,5 +1,6 @@
-// Single-source-of-truth 16-platform domain matching table shared by Web SPA
-// (`parseHelpers.ts`) and Chrome MV3 Extension (`urlMatcher.ts`).
+// Single-source-of-truth 18-platform domain matching table shared by Web SPA
+// (`parseHelpers.ts`, `batchUrlExtractor.ts`) and Chrome MV3 Extension
+// (`urlMatcher.ts`).
 //
 // Parity with `backend/config/platforms.json` is enforced by
 // `frontend/tests/platform-catalog-parity.test.mjs`.
@@ -16,6 +17,8 @@ export const SUPPORTED_PLATFORM_IDS = [
   "zuiyou",
   "pinterest",
   "tiktok",
+  "jimeng",
+  "doubao",
   "x",
   "youtube",
   "instagram",
@@ -102,6 +105,16 @@ export const PLATFORM_DOMAIN_SPECS: readonly PlatformDomainSpec[] = [
     domains: ["tiktok.com"],
   },
   {
+    id: "jimeng",
+    label: "即梦",
+    exactDomains: ["jimeng.jianying.com", "dreamina.capcut.com"],
+  },
+  {
+    id: "doubao",
+    label: "豆包",
+    exactDomains: ["doubao.com", "www.doubao.com"],
+  },
+  {
     id: "x",
     label: "X",
     domains: ["x.com", "twitter.com", "t.co"],
@@ -146,7 +159,7 @@ export const PLATFORM_DOMAIN_SPEC_IDS: ReadonlySet<string> = new Set(
 export function matchPlatformDomainHost(
   rawHost: string,
 ): PlatformDomainSpec | null {
-  const host = rawHost.toLowerCase().replace(/\.+$/, "");
+  const host = rawHost.trim().toLowerCase().replace(/\.+$/, "");
   if (!host) return null;
   for (const spec of PLATFORM_DOMAIN_SPECS) {
     if (spec.exactDomains?.some((exact) => host === exact)) {

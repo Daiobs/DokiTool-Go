@@ -36,6 +36,7 @@ const BLOCKED_CDN_HOST_SUFFIXES: readonly string[] = [
   "ixiaochuan.cn", "szsttkj.com",
   "twimg.com", "cdninstagram.com", "fbcdn.net", "media.tumblr.com",
   "pinimg.com", "tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com", "tiktokv.com",
+  "vlabvod.com", "ibyteimg.com",
 ];
 
 const BLOCKED_CDN_EXACT_HOSTS = new Set<string>([
@@ -50,7 +51,7 @@ const SENSITIVE_QUERY_KEYS = new Set<string>([
   "auth_key", "authorization", "ip", "expire", "expires", "sign", "lsig",
   "sparams", "cookie", "cookies", "session", "sapisid", "sid", "hsid",
   "ssid", "apisid", "secret", "x-amz-signature", "x-amz-credential",
-  "x-amz-security-token", "x-goog-signature",
+  "x-amz-security-token", "x-goog-signature", "x-signature", "x-expires",
 ]);
 
 const DIRECT_MEDIA_PATH_RE =
@@ -65,7 +66,7 @@ const isSensitiveQueryKey = (rawKey: string): boolean => {
   return Boolean(
     lower &&
       (SENSITIVE_QUERY_KEYS.has(lower) ||
-        /_(?:sig|sign|ticket|secret|token)$/.test(lower)),
+        /[-_](?:sig|signature|sign|ticket|secret|token)$/.test(lower)),
   );
 };
 
