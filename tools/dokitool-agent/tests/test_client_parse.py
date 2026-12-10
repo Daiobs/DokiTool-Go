@@ -1191,6 +1191,381 @@ class ClientCooperativeParseTests(unittest.TestCase):
         self.assertEqual(sf_counts["player"], 8)
         self.assertEqual(sf_counts["finalize"], 8)
 
+    def test_round3_concurrency_bounds_generation_invalidation_and_only_mode_strictness(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        import time
+
+        token = "agent_tok_r3_conc_" + ("e" * 32)
+
+        # 1) P1-205-8 (cold start): 6 concurrent YouTube parses hit persistent 400 player_id mismatch.
+        #    Followers MUST NOT treat a fresh singleflight context as stale cache -> 1 attempt each, 0 recursion!
+        cold_lock = threading.Lock()
+        cold_counts = {"context": 0, "player": 0, "finalize": 0}
+        cold_per_vid: dict[str, int] = {}
+
+        def _cold_400_handler(rec: dict) -> FetchResponse:
+            u = rec["url"]
+            if "/api/youtube/context" in u:
+                with cold_lock:
+                    cold_counts["context"] += 1
+                time.sleep(0.05)
+                return FetchResponse(200, u, {}, _yt_context_body(player_id="1111aaaa"))
+            if u == client_parse.YOUTUBE_SW_DATA_URL:
+                return FetchResponse(200, u, {}, b')]}\'\n[[null,null,[null,null,null,null,null,null,"Cgt1234567890abcd"]]]')
+            if u == client_parse.YOUTUBE_PLAYER_API_URL:
+                vid = json.loads(rec["body"].decode("utf-8"))["videoId"]
+                with cold_lock:
+                    cold_counts["player"] += 1
+                    cold_per_vid[vid] = cold_per_vid.get(vid, 0) + 1
+                return FetchResponse(200, u, {}, _yt_player_body(video_id=vid, title=f"Vid {vid}"))
+            if "/api/youtube/finalize" in u:
+                with cold_lock:
+                    cold_counts["finalize"] += 1
+                raise HTTPStatusError(
+                    400, u, {},
+                    json.dumps({"code": "INVALID_INPUT", "error": {"code": "INVALID_INPUT", "message": "player_id mismatch"}}).encode(),
+                )
+            raise AssertionError(f"Unexpected URL: {u}")
+
+        c_cold = api_client.DokiToolClient(
+            api_base="https://snap.dokitool.com", token=token, client_parse_mode="only",
+            fetcher=_FakeCoopFetcher(_cold_400_handler), sleep_fn=lambda _: None,
+        )
+        vids_6 = [f"RecVid0000{i}" for i in range(6)]
+        cold_errs: list[api_client.DokiToolAPIError] = []
+
+        def _call_expect_400(client_obj: api_client.DokiToolClient, vid: str) -> api_client.DokiToolAPIError:
+            try:
+                client_obj.parse(f"https://www.youtube.com/watch?v={vid}")
+            except api_client.DokiToolAPIError as exc:
+                return exc
+            raise AssertionError(f"Expected 400 for {vid}")
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            cold_errs = list(pool.map(lambda v: _call_expect_400(c_cold, v), vids_6))
+        self.assertEqual(len(cold_errs), 6)
+        self.assertTrue(all(e.status == 400 and e.code == "INVALID_INPUT" for e in cold_errs))
+        self.assertEqual(cold_counts["context"], 1)
+        self.assertEqual(cold_counts["player"], 6)
+        self.assertEqual(cold_counts["finalize"], 6)
+        self.assertEqual(max(cold_per_vid.values()), 1)
+
+        # 2) P2-205-9 + P1-205-8 (warm cache rotation): 6 concurrent workers all read stale cached player_id="aaaaaaaa",
+        #    all hit 400 -> generation-aware invalidation refreshes /api/youtube/context EXACTLY ONCE (not 6x!),
+        #    all 6 retry once with "bbbbbbbb" and succeed!
+        rot_lock = threading.Lock()
+        rot_counts = {"context": 0, "finalize_old": 0, "finalize_new": 0}
+        rot_barrier = threading.Barrier(6)
+
+        def _rot_handler(rec: dict) -> FetchResponse:
+            u = rec["url"]
+            if "/api/youtube/context" in u:
+                with rot_lock:
+                    rot_counts["context"] += 1
+                time.sleep(0.04)
+                return FetchResponse(200, u, {}, _yt_context_body(player_id="bbbbbbbb"))
+            if u == client_parse.YOUTUBE_SW_DATA_URL:
+                return FetchResponse(200, u, {}, b')]}\'\n[[null,null,[null,null,null,null,null,null,"Cgt1234567890abcd"]]]')
+            if u == client_parse.YOUTUBE_PLAYER_API_URL:
+                vid = json.loads(rec["body"].decode("utf-8"))["videoId"]
+                return FetchResponse(200, u, {}, _yt_player_body(video_id=vid, title=f"Rot {vid}"))
+            if "/api/youtube/finalize" in u:
+                body = json.loads(rec["body"].decode("utf-8"))
+                pid = body["player_id"]
+                if pid == "aaaaaaaa":
+                    # Synchronize so all 6 workers hit 400 with stale cached gen=0 concurrently
+                    rot_barrier.wait(timeout=5.0)
+                    with rot_lock:
+                        rot_counts["finalize_old"] += 1
+                    raise HTTPStatusError(
+                        400, u, {},
+                        json.dumps({"code": "INVALID_INPUT", "error": {"code": "INVALID_INPUT", "message": "player_id expired"}}).encode(),
+                    )
+                with rot_lock:
+                    rot_counts["finalize_new"] += 1
+                vid = body["video_id"]
+                return FetchResponse(200, u, {}, _ok_envelope("youtube", vid, f"Rot {vid}", f"https://www.youtube.com/watch?v={vid}", "https://rr1---sn-a.googlevideo.com/videoplayback?itag=18"))
+            raise AssertionError(f"Unexpected URL: {u}")
+
+        c_rot = api_client.DokiToolClient(
+            api_base="https://snap.dokitool.com", token=token, client_parse_mode="only",
+            fetcher=_FakeCoopFetcher(_rot_handler), sleep_fn=lambda _: None,
+        )
+        c_rot._coop_state.set_youtube_context(
+            "https://snap.dokitool.com",
+            json.loads(_yt_context_body(player_id="aaaaaaaa").decode("utf-8"))["data"],
+        )
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            rot_outs = list(pool.map(lambda v: c_rot.parse(f"https://www.youtube.com/watch?v={v}"), vids_6))
+        self.assertEqual(len(rot_outs), 6)
+        self.assertEqual(rot_counts["context"], 1)
+        self.assertEqual(rot_counts["finalize_old"], 6)
+        self.assertEqual(rot_counts["finalize_new"], 6)
+
+        # 3) P1-205-8 (warm cache persistent 400): even if refreshed context STILL returns 400 player_id,
+        #    every worker is strictly bounded to <= 2 total attempts (1 stale + 1 fresh), never recursive!
+        warm_lock = threading.Lock()
+        warm_counts = {"context": 0, "finalize": 0}
+        warm_per_vid: dict[str, int] = {}
+        warm_barrier = threading.Barrier(6)
+
+        def _warm_400_handler(rec: dict) -> FetchResponse:
+            u = rec["url"]
+            if "/api/youtube/context" in u:
+                with warm_lock:
+                    warm_counts["context"] += 1
+                time.sleep(0.04)
+                return FetchResponse(200, u, {}, _yt_context_body(player_id="cccccccc"))
+            if u == client_parse.YOUTUBE_SW_DATA_URL:
+                return FetchResponse(200, u, {}, b')]}\'\n[[null,null,[null,null,null,null,null,null,"Cgt1234567890abcd"]]]')
+            if u == client_parse.YOUTUBE_PLAYER_API_URL:
+                vid = json.loads(rec["body"].decode("utf-8"))["videoId"]
+                return FetchResponse(200, u, {}, _yt_player_body(video_id=vid, title=f"Warm {vid}"))
+            if "/api/youtube/finalize" in u:
+                body = json.loads(rec["body"].decode("utf-8"))
+                vid = body["video_id"]
+                if body["player_id"] == "aaaaaaaa":
+                    warm_barrier.wait(timeout=5.0)
+                with warm_lock:
+                    warm_counts["finalize"] += 1
+                    warm_per_vid[vid] = warm_per_vid.get(vid, 0) + 1
+                raise HTTPStatusError(
+                    400, u, {},
+                    json.dumps({"code": "INVALID_INPUT", "error": {"code": "INVALID_INPUT", "message": "player_id mismatch"}}).encode(),
+                )
+            raise AssertionError(f"Unexpected URL: {u}")
+
+        c_warm = api_client.DokiToolClient(
+            api_base="https://snap.dokitool.com", token=token, client_parse_mode="only",
+            fetcher=_FakeCoopFetcher(_warm_400_handler), sleep_fn=lambda _: None,
+        )
+        c_warm._coop_state.set_youtube_context(
+            "https://snap.dokitool.com",
+            json.loads(_yt_context_body(player_id="aaaaaaaa").decode("utf-8"))["data"],
+        )
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            warm_errs = list(pool.map(lambda v: _call_expect_400(c_warm, v), vids_6))
+        self.assertEqual(len(warm_errs), 6)
+        self.assertEqual(warm_counts["context"], 1)
+        self.assertEqual(max(warm_per_vid.values()), 2)
+        self.assertEqual(warm_counts["finalize"], 12)
+
+        # 4) P1-205-9 (concurrent triage_media_urls, 10 TikTok URLs, max_workers=6):
+        #    (a) server 403 UPSTREAM_BLOCKED -> EXACTLY 1 /api/parse hit (not 6!)
+        #    (b) server retryable 503 UPSTREAM_UNAVAILABLE -> EXACTLY 1 /api/parse hit (not 24!) & 0 sleeps
+        tt_10 = [f"https://www.tiktok.com/@i/video/74000000000000005{i:02d}" for i in range(10)]
+        for srv_status, srv_code, srv_retryable in (
+            (403, "UPSTREAM_BLOCKED", True),
+            (503, "UPSTREAM_UNAVAILABLE", True),
+        ):
+            t5_lock = threading.Lock()
+            t5_counts = {"server_parse": 0, "sleeps": 0}
+
+            def _make_t5_handler(st: int, cd: str, ret: bool):
+                def _h(rec: dict) -> FetchResponse:
+                    u = rec["url"]
+                    host = (urllib.parse.urlsplit(u).hostname or "").lower()
+                    if host.endswith("tiktok.com"):
+                        return FetchResponse(200, u, {}, b"<html>slardar_us_waf _wafchallengeid</html>")
+                    if "/api/parse" in u:
+                        with t5_lock:
+                            t5_counts["server_parse"] += 1
+                        time.sleep(0.04)
+                        raise HTTPStatusError(
+                            st, u, {},
+                            json.dumps({"code": cd, "error": {"code": cd, "message": "server failed", "retryable": ret}}).encode(),
+                        )
+                    raise AssertionError(f"Unexpected URL: {u}")
+                return _h
+
+            def _count_sleep(_sec: float) -> None:
+                with t5_lock:
+                    t5_counts["sleeps"] += 1
+
+            c_t5 = api_client.DokiToolClient(
+                api_base="https://snap.dokitool.com", token=token, client_parse_mode="auto",
+                fetcher=_FakeCoopFetcher(_make_t5_handler(srv_status, srv_code, srv_retryable)),
+                sleep_fn=_count_sleep,
+            )
+            triage_res = api_client.triage_media_urls(c_t5, tt_10, max_workers=6)
+            self.assertEqual(t5_counts["server_parse"], 1)
+            self.assertEqual(t5_counts["sleeps"], 0)
+            self.assertEqual(triage_res["error_count"], 10)
+            for item in triage_res["results"]:
+                self.assertEqual(item["error"]["code"], "CLIENT_EGRESS_BLOCKED")
+                self.assertEqual(item["error"]["egress_scope"], "client_egress")
+
+        # 5) P1-205-9 (mixed batch: 8 TikTok blocked + server 429 Retry-After: 30, plus 4 healthy Douyin URLs):
+        #    TikTok fallback probe hits /api/parse ONCE (zero retries, zero _record_shared_rate_limit poisoning!),
+        #    and all 4 Douyin URLs succeed with ZERO sleep!
+        mix_lock = threading.Lock()
+        mix_counts = {"tt_server": 0, "dy_server": 0, "sleeps": 0}
+
+        def _mix_handler(rec: dict) -> FetchResponse:
+            u = rec["url"]
+            host = (urllib.parse.urlsplit(u).hostname or "").lower()
+            if host.endswith("tiktok.com"):
+                return FetchResponse(200, u, {}, b"<html>slardar_us_waf _wafchallengeid</html>")
+            if "/api/parse" in u:
+                qs_url = urllib.parse.parse_qs(urllib.parse.urlsplit(u).query).get("url", [""])[0]
+                if "tiktok.com" in qs_url:
+                    with mix_lock:
+                        mix_counts["tt_server"] += 1
+                    time.sleep(0.03)
+                    raise HTTPStatusError(
+                        429, u, {"Retry-After": "30"},
+                        json.dumps({"code": "RATE_LIMITED", "error": {"code": "RATE_LIMITED", "message": "busy", "retryable": True, "retry_after": 30}}).encode(),
+                    )
+                with mix_lock:
+                    mix_counts["dy_server"] += 1
+                return FetchResponse(
+                    200, u, {},
+                    _ok_envelope("douyin", "7400001", "Douyin OK", qs_url, "https://v26-web.douyinvod.com/ok.mp4"),
+                )
+            raise AssertionError(f"Unexpected URL: {u}")
+
+        def _mix_sleep(_sec: float) -> None:
+            with mix_lock:
+                mix_counts["sleeps"] += 1
+
+        c_mix = api_client.DokiToolClient(
+            api_base="https://snap.dokitool.com", token=token, client_parse_mode="auto",
+            fetcher=_FakeCoopFetcher(_mix_handler), sleep_fn=_mix_sleep,
+        )
+        mixed_urls = tt_10[:8] + [f"https://www.douyin.com/video/74000000000000009{i:02d}" for i in range(4)]
+        mix_res = api_client.triage_media_urls(c_mix, mixed_urls, max_workers=6)
+        self.assertEqual(mix_counts["tt_server"], 1)
+        self.assertEqual(mix_counts["dy_server"], 4)
+        self.assertEqual(mix_counts["sleeps"], 0)
+        self.assertEqual(mix_res["ok_count"], 4)
+        self.assertEqual(mix_res["error_count"], 8)
+
+        # 6) P1-205-9 (concurrent healthy server recovery + concurrent 401 fail-closed):
+        rec_lock = threading.Lock()
+        rec_counts = {"client_tt": 0, "server_parse": 0}
+
+        def _healthy_srv_handler(rec: dict) -> FetchResponse:
+            u = rec["url"]
+            host = (urllib.parse.urlsplit(u).hostname or "").lower()
+            if host.endswith("tiktok.com"):
+                with rec_lock:
+                    rec_counts["client_tt"] += 1
+                raise urllib.error.URLError("client firewall")
+            if "/api/parse" in u:
+                with rec_lock:
+                    rec_counts["server_parse"] += 1
+                time.sleep(0.02)
+                qs_url = urllib.parse.parse_qs(urllib.parse.urlsplit(u).query).get("url", [""])[0]
+                return FetchResponse(
+                    200, u, {},
+                    _ok_envelope("tiktok", "7400002", "Server Recovered", qs_url, "https://v19.tiktokcdn.com/ok.mp4"),
+                )
+            raise AssertionError(f"Unexpected URL: {u}")
+
+        c_rec = api_client.DokiToolClient(
+            api_base="https://selfhosted.example.com", token=token, client_parse_mode="auto",
+            fetcher=_FakeCoopFetcher(_healthy_srv_handler), sleep_fn=lambda _: None,
+        )
+        rec_res = api_client.triage_media_urls(c_rec, tt_10, max_workers=6)
+        self.assertEqual(rec_res["ok_count"], 10)
+        self.assertEqual(rec_counts["server_parse"], 10)
+        self.assertLess(rec_counts["client_tt"], 10)
+
+        # Concurrent 401 UNAUTHORIZED during fallback probe: 1 /api/parse hit + immediate DokiToolAuthError abort
+        auth_lock = threading.Lock()
+        auth_counts = {"server_parse": 0}
+
+        def _auth_401_handler(rec: dict) -> FetchResponse:
+            u = rec["url"]
+            host = (urllib.parse.urlsplit(u).hostname or "").lower()
+            if host.endswith("tiktok.com"):
+                raise urllib.error.URLError("client firewall")
+            if "/api/parse" in u:
+                with auth_lock:
+                    auth_counts["server_parse"] += 1
+                time.sleep(0.03)
+                raise HTTPStatusError(
+                    401, u, {},
+                    json.dumps({"code": "UNAUTHORIZED", "error": {"code": "UNAUTHORIZED", "message": "bad token"}}).encode(),
+                )
+            raise AssertionError(f"Unexpected URL: {u}")
+
+        c_auth = api_client.DokiToolClient(
+            api_base="https://snap.dokitool.com", token=token, client_parse_mode="auto",
+            fetcher=_FakeCoopFetcher(_auth_401_handler), sleep_fn=lambda _: None,
+        )
+        with self.assertRaises(api_client.DokiToolAuthError):
+            api_client.triage_media_urls(c_auth, tt_10[:6], max_workers=6)
+        self.assertEqual(auth_counts["server_parse"], 1)
+
+        # 7) P2-205-10: `--client-parse only` NEVER falls back to GET /api/parse on CooperativeFallback
+        #    (both YouTube /api/youtube/context 503/404 and TikTok /api/tiktok/finalize 404, in parse() & refresh()).
+        only_fb_counts = {"server_parse": 0}
+
+        def _only_fb_handler(rec: dict) -> FetchResponse:
+            u = rec["url"]
+            if "/api/parse" in u:
+                only_fb_counts["server_parse"] += 1
+                return FetchResponse(200, u, {}, _ok_envelope("youtube", "I9JvDaciaFk", "Should Not Fallback", "https://www.youtube.com/watch?v=I9JvDaciaFk", "https://rr1---sn-a.googlevideo.com/v"))
+            if "/api/youtube/context" in u:
+                raise HTTPStatusError(
+                    503, u, {},
+                    json.dumps({"code": "SERVICE_NOT_CONFIGURED", "error": {"code": "SERVICE_NOT_CONFIGURED", "message": "helper disabled", "retryable": False}}).encode(),
+                )
+            if "/@i/video/7400000000000000888" in u:
+                detail = {
+                    "itemInfo": {
+                        "itemStruct": {
+                            "id": "7400000000000000888",
+                            "desc": "Legacy backend test",
+                            "author": {"uniqueId": "u", "nickname": "U"},
+                            "imagePost": {"images": [{"imageURL": {"urlList": ["https://p16-sign-sg.tiktokcdn.com/img.jpeg"]}}]},
+                        }
+                    }
+                }
+                html = ('<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">'
+                        + json.dumps({"__DEFAULT_SCOPE__": {"webapp.video-detail": detail}})
+                        + "</script>").encode("utf-8")
+                return FetchResponse(200, u, {}, html)
+            if "/api/tiktok/finalize" in u:
+                raise HTTPStatusError(
+                    404, u, {},
+                    json.dumps({"code": "NOT_FOUND", "error": {"code": "NOT_FOUND", "message": "legacy backend"}}).encode(),
+                )
+            raise AssertionError(f"Unexpected URL: {u}")
+
+        c_only_strict = api_client.DokiToolClient(
+            api_base="https://selfhosted.example.com", token=token, client_parse_mode="only",
+            fetcher=_FakeCoopFetcher(_only_fb_handler), sleep_fn=lambda _: None,
+        )
+        with self.assertRaises(api_client.DokiToolAPIError) as exc_yt_only:
+            c_only_strict.parse("https://www.youtube.com/watch?v=I9JvDaciaFk")
+        self.assertEqual(exc_yt_only.exception.status, 503)
+        self.assertEqual(exc_yt_only.exception.code, "SERVICE_NOT_CONFIGURED")
+        with self.assertRaises(api_client.DokiToolAPIError) as exc_yt_ref:
+            c_only_strict.refresh({
+                "platform": "youtube",
+                "source_url": "https://www.youtube.com/watch?v=I9JvDaciaFk",
+                "refresh_url": "/api/parse?schema_version=1.0&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DI9JvDaciaFk",
+            })
+        self.assertEqual(exc_yt_ref.exception.status, 503)
+        self.assertEqual(exc_yt_ref.exception.code, "SERVICE_NOT_CONFIGURED")
+        with self.assertRaises(api_client.DokiToolAPIError) as exc_tt_only:
+            c_only_strict.parse("https://www.tiktok.com/@i/video/7400000000000000888")
+        self.assertEqual(exc_tt_only.exception.status, 404)
+        self.assertEqual(exc_tt_only.exception.code, "NOT_FOUND")
+        self.assertEqual(only_fb_counts["server_parse"], 0)
+
+        # Confirm `auto` mode still falls back cleanly on 503 SERVICE_NOT_CONFIGURED
+        c_auto_fb = api_client.DokiToolClient(
+            api_base="https://selfhosted.example.com", token=token, client_parse_mode="auto",
+            fetcher=_FakeCoopFetcher(_only_fb_handler), sleep_fn=lambda _: None,
+        )
+        auto_fb_out = c_auto_fb.parse("https://www.youtube.com/watch?v=I9JvDaciaFk")
+        self.assertEqual(auto_fb_out["code"], "OK")
+        self.assertEqual(only_fb_counts["server_parse"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

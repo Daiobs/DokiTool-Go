@@ -548,9 +548,12 @@ class DokiToolClient:
         allowed_paths: frozenset[str],
         body: bytes | None = None,
         content_type: str | None = None,
+        max_retries_override: int | None = None,
+        record_shared_rate_limit: bool = True,
     ) -> dict[str, Any]:
         rel = _validate_api_relative_path(path_and_query, allowed_paths=allowed_paths)
         url = f"{self.api_base}{rel}"
+        eff_max_retries = self.max_retries if max_retries_override is None else max(0, int(max_retries_override))
         rate_attempts = 0
         transient_attempts = 0
         seen_rate_epoch = 0
@@ -599,18 +602,20 @@ class DokiToolClient:
                     ) from exc
                 if exc.status == 429:
                     rate_attempts += 1
-                    if rate_attempts <= self.max_retries:
+                    if rate_attempts <= eff_max_retries:
                         wait_s = _compute_backoff(rate_attempts, retry_after=retry_after, headers=exc.headers)
-                        seen_rate_epoch = self._record_shared_rate_limit(wait_s)
+                        if record_shared_rate_limit:
+                            seen_rate_epoch = self._record_shared_rate_limit(wait_s)
                         self._sleep(wait_s)
                         continue
+                    err_msg = f"{message} (rate limit retries exhausted)" if eff_max_retries > 0 else message
                     raise DokiToolAPIError(
-                        429, code, f"{message} (rate limit retries exhausted)",
+                        429, code, err_msg,
                         retryable=True, retry_after=retry_after, extra_secrets=secrets_tuple,
                     ) from exc
                 if exc.status == 503 and retryable and code != "SERVICE_NOT_CONFIGURED":
                     transient_attempts += 1
-                    if transient_attempts <= self.max_retries:
+                    if transient_attempts <= eff_max_retries:
                         self._sleep(
                             _compute_backoff(
                                 transient_attempts,
@@ -622,7 +627,7 @@ class DokiToolClient:
                         continue
                 if exc.status in (502, 504) and retryable:
                     transient_attempts += 1
-                    if transient_attempts <= min(2, self.max_retries):
+                    if transient_attempts <= min(2, eff_max_retries):
                         self._sleep(
                             _compute_backoff(
                                 transient_attempts,
@@ -638,7 +643,7 @@ class DokiToolClient:
                 ) from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 transient_attempts += 1
-                if transient_attempts <= min(2, self.max_retries):
+                if transient_attempts <= min(2, eff_max_retries):
                     self._sleep(min(10.0, 1.0 * (2 ** (transient_attempts - 1))))
                     continue
                 secrets_tuple = self._extra_secrets()
@@ -673,6 +678,16 @@ class DokiToolClient:
     def api_get(self, path_and_query: str) -> dict[str, Any]:
         return self._api_request("GET", path_and_query, allowed_paths=_VALID_API_PATHS)
 
+    def _api_get_probe(self, path_and_query: str) -> dict[str, Any]:
+        """Single-shot zero-retry GET used for bounded fallback probes without poisoning shared 429 pacing."""
+        return self._api_request(
+            "GET",
+            path_and_query,
+            allowed_paths=_VALID_API_PATHS,
+            max_retries_override=0,
+            record_shared_rate_limit=False,
+        )
+
     def api_post(self, path_and_query: str, json_body: dict[str, Any]) -> dict[str, Any]:
         raw_body = json.dumps(json_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         return self._api_request(
@@ -687,6 +702,29 @@ class DokiToolClient:
         qs = urllib.parse.urlencode({"schema_version": SCHEMA_VERSION})
         return self.api_get(f"/api/platforms?{qs}")
 
+    def _wrap_fallback_suppressed_error(self, coop_exc: DokiToolAPIError, server_code: str) -> DokiToolAPIError:
+        return DokiToolAPIError(
+            coop_exc.status,
+            coop_exc.code,
+            f"{coop_exc.api_message} (server /api/parse fallback also returned {server_code})",
+            retryable=coop_exc.retryable,
+            retry_after=coop_exc.retry_after,
+            egress_scope=coop_exc.egress_scope,
+            extra_secrets=self._extra_secrets(),
+        )
+
+    def _clone_terminal_error(self, exc: DokiToolAPIError) -> DokiToolAPIError:
+        cls = DokiToolAuthError if isinstance(exc, DokiToolAuthError) else DokiToolAPIError
+        return cls(
+            exc.status,
+            exc.code,
+            exc.api_message,
+            retryable=exc.retryable,
+            retry_after=exc.retry_after,
+            egress_scope=exc.egress_scope,
+            extra_secrets=self._extra_secrets(),
+        )
+
     def _try_cooperative_parse(
         self,
         det_plat: str,
@@ -694,19 +732,23 @@ class DokiToolClient:
         *,
         debug: bool,
         server_fallback_fn: Callable[[], dict[str, Any]],
+        server_probe_fn: Callable[[], dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         """Run client-egress cooperative parse with bounded server fallback in `auto` mode.
 
         In `auto` mode:
         - When client egress recently failed while server fallback succeeded (60s cooldown),
           route straight to the healthy server to avoid per-URL connect-timeout hangs.
-        - On CLIENT_EGRESS_BLOCKED / CLIENT_EGRESS_UNREACHABLE, attempt at most one bounded
-          server fallback per platform per 60s window; if the server also fails with an
-          upstream/capacity error, open the 60s server-fallback cooldown and preserve the
-          original client_egress attribution so users are never misled into blaming a server outage.
+        - On CLIENT_EGRESS_BLOCKED / CLIENT_EGRESS_UNREACHABLE, atomically elect a single in-flight
+          leader to perform at most one zero-retry `/api/parse` probe per platform per 60s window
+          (never amplifying 429/503 retries or poisoning other healthy platforms' shared rate-limit
+          pacing). If the server probe also fails with an upstream/capacity error, open the 60s
+          server-fallback cooldown and preserve the original client_egress attribution for both
+          leader and waiting concurrent workers.
         - SecurityError, LOGIN_REQUIRED, CONTENT_UNAVAILABLE, NO_MEDIA, and `--client-parse only`
           NEVER fall back to server `/api/parse`.
         """
+        probe_fn = server_probe_fn or server_fallback_fn
         if (
             self.client_parse_mode == "auto"
             and self._coop_state.is_client_egress_in_cooldown(self.api_base, det_plat)
@@ -728,7 +770,19 @@ class DokiToolClient:
             self._coop_state.clear_client_egress_cooldown(self.api_base, det_plat)
             self._coop_state.clear_server_fallback_cooldown(self.api_base, det_plat)
             return res
-        except CooperativeFallback:
+        except CooperativeFallback as fb_exc:
+            if self.client_parse_mode == "only":
+                cause = fb_exc.__cause__
+                if isinstance(cause, DokiToolAPIError):
+                    raise cause from None
+                raise DokiToolAPIError(
+                    503,
+                    "SERVICE_NOT_CONFIGURED",
+                    f"Client-egress cooperative parse for {det_plat} is unavailable on this server "
+                    "(--client-parse only forbids fallback to /api/parse).",
+                    retryable=False,
+                    extra_secrets=self._extra_secrets(),
+                ) from None
             return None
         except DokiToolAPIError as coop_exc:
             if (
@@ -736,25 +790,83 @@ class DokiToolClient:
                 or not is_client_egress_fallback_error(coop_exc)
             ):
                 raise
-            if self._coop_state.is_server_fallback_in_cooldown(self.api_base, det_plat):
-                raise
-            try:
-                srv_payload = server_fallback_fn()
-            except DokiToolAPIError as srv_exc:
-                if is_server_fallback_suppressed_error(srv_exc):
-                    self._coop_state.mark_server_fallback_cooldown(self.api_base, det_plat)
-                    raise DokiToolAPIError(
-                        coop_exc.status,
-                        coop_exc.code,
-                        f"{coop_exc.api_message} (server /api/parse fallback also returned {srv_exc.code})",
-                        retryable=coop_exc.retryable,
-                        retry_after=coop_exc.retry_after,
-                        egress_scope=coop_exc.egress_scope,
-                        extra_secrets=self._extra_secrets(),
-                    ) from coop_exc
-                raise
-            self._coop_state.mark_client_egress_cooldown(self.api_base, det_plat)
-            return srv_payload
+            while True:
+                action, probe = self._coop_state.acquire_server_fallback_probe(self.api_base, det_plat)
+                if action == "cooldown":
+                    raise coop_exc
+                if action == "use_server":
+                    try:
+                        return server_fallback_fn()
+                    except DokiToolAPIError as srv_exc:
+                        if is_server_fallback_suppressed_error(srv_exc):
+                            self._coop_state.clear_client_egress_cooldown(self.api_base, det_plat)
+                            self._coop_state.mark_server_fallback_cooldown(self.api_base, det_plat)
+                            raise self._wrap_fallback_suppressed_error(coop_exc, srv_exc.code) from coop_exc
+                        raise
+                if action == "wait":
+                    assert probe is not None
+                    probe.done.wait()
+                    if probe.outcome == "suppressed":
+                        if probe.suppressed_code:
+                            raise self._wrap_fallback_suppressed_error(coop_exc, probe.suppressed_code) from coop_exc
+                        raise coop_exc
+                    if probe.outcome == "terminal_error" and isinstance(probe.terminal_error, DokiToolAPIError):
+                        raise self._clone_terminal_error(probe.terminal_error)
+                    if probe.outcome == "healthy":
+                        try:
+                            return server_fallback_fn()
+                        except DokiToolAPIError as srv_exc:
+                            if is_server_fallback_suppressed_error(srv_exc):
+                                self._coop_state.clear_client_egress_cooldown(self.api_base, det_plat)
+                                self._coop_state.mark_server_fallback_cooldown(self.api_base, det_plat)
+                                raise self._wrap_fallback_suppressed_error(coop_exc, srv_exc.code) from coop_exc
+                            raise
+                    # Leader probe was inconclusive (e.g. 400 INVALID_INPUT or cancellation); re-acquire.
+                    continue
+
+                assert probe is not None
+                finished = False
+                try:
+                    srv_payload = probe_fn()
+                    self._coop_state.finish_server_fallback_probe(
+                        self.api_base, det_plat, probe, outcome="healthy"
+                    )
+                    finished = True
+                    return srv_payload
+                except DokiToolAPIError as srv_exc:
+                    if is_server_fallback_suppressed_error(srv_exc):
+                        self._coop_state.finish_server_fallback_probe(
+                            self.api_base, det_plat, probe, outcome="suppressed", suppressed_code=srv_exc.code
+                        )
+                        finished = True
+                        raise self._wrap_fallback_suppressed_error(coop_exc, srv_exc.code) from coop_exc
+                    if srv_exc.status == 401 or (srv_exc.status == 403 and srv_exc.code == "FORBIDDEN"):
+                        self._coop_state.finish_server_fallback_probe(
+                            self.api_base, det_plat, probe, outcome="terminal_error", terminal_error=srv_exc
+                        )
+                        finished = True
+                        raise
+                    if srv_exc.status in (403, 404) and srv_exc.code in (
+                        "CONTENT_UNAVAILABLE",
+                        "NO_MEDIA",
+                        "LOGIN_REQUIRED",
+                    ):
+                        # Server successfully queried upstream and gave an authoritative item-level verdict.
+                        self._coop_state.finish_server_fallback_probe(
+                            self.api_base, det_plat, probe, outcome="healthy"
+                        )
+                        finished = True
+                        raise
+                    self._coop_state.finish_server_fallback_probe(
+                        self.api_base, det_plat, probe, outcome="inconclusive"
+                    )
+                    finished = True
+                    raise
+                finally:
+                    if not finished:
+                        self._coop_state.finish_server_fallback_probe(
+                            self.api_base, det_plat, probe, outcome="inconclusive"
+                        )
 
     def parse(
         self,
@@ -824,6 +936,7 @@ class DokiToolClient:
                         det_target,
                         debug=debug,
                         server_fallback_fn=lambda: self.api_get(f"/api/parse?{qs}"),
+                        server_probe_fn=lambda: self._api_get_probe(f"/api/parse?{qs}"),
                     )
             if payload is None:
                 payload = self.api_get(f"/api/parse?{qs}")
@@ -927,14 +1040,15 @@ class DokiToolClient:
         if isinstance(refresh_url, str) and refresh_url.strip():
             validated_refresh_rel = _validate_api_relative_path(refresh_url, required_path="/api/parse", require_query=True)
 
-        def _server_refresh_fallback() -> dict[str, Any]:
+        def _server_refresh_request(*, probe: bool) -> dict[str, Any]:
+            getter = self._api_get_probe if probe else self.api_get
             if validated_refresh_rel is not None:
-                return self.api_get(validated_refresh_rel)
+                return getter(validated_refresh_rel)
             if target_url:
                 params: dict[str, str] = {"schema_version": SCHEMA_VERSION, "url": target_url}
                 if data_platform and data_platform != "all":
                     params["platform"] = data_platform
-                return self.api_get(f"/api/parse?{urllib.parse.urlencode(params)}")
+                return getter(f"/api/parse?{urllib.parse.urlencode(params)}")
             raise DokiToolAPIError(400, "REFRESH_UNAVAILABLE", "No resolve_url, refresh_url, or source_url available")
 
         if target_url:
@@ -952,7 +1066,8 @@ class DokiToolClient:
                         det_plat,
                         det_target,
                         debug=False,
-                        server_fallback_fn=_server_refresh_fallback,
+                        server_fallback_fn=lambda: _server_refresh_request(probe=False),
+                        server_probe_fn=lambda: _server_refresh_request(probe=True),
                     )
                     if coop_res is not None:
                         return coop_res
