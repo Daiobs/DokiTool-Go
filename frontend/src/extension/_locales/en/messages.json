@@ -8,7 +8,7 @@
     "description": "Short display name (<= 12 characters)."
   },
   "extDescription": {
-    "message": "Zero-cookie side panel downloader for 16 platforms: lossless YouTube 4K60, Bilibili DASH & adaptive HLS muxing.",
+    "message": "Zero-cookie side panel downloader for 18 platforms: lossless YouTube 4K60, Bilibili DASH & adaptive HLS muxing.",
     "description": "Extension summary shown in Chrome extensions list (<= 132 characters)."
   },
   "actionDefaultTitle": {

@@ -229,8 +229,8 @@ function handleRetryFailed() {
         class="sp-textarea sp-batch-textarea"
         :placeholder="
           isEn
-            ? 'Paste share captions or multiple URLs (supports 16 core platforms plus long-tail sites like Vimeo/Reddit/SoundCloud; deduplicates and filters private links locally)…'
-            : '粘贴整段分享口令或多行链接（支持 16 核心平台及 Vimeo/Reddit/SoundCloud 等长尾站点混贴，本地自动去重并忽略无关文字与内网地址）...'
+            ? 'Paste share captions or multiple URLs (supports 18 core platforms plus long-tail sites like Vimeo/Reddit/SoundCloud; deduplicates and filters private links locally)…'
+            : '粘贴整段分享口令或多行链接（支持 18 核心平台及 Vimeo/Reddit/SoundCloud 等长尾站点混贴，本地自动去重并忽略无关文字与内网地址）...'
         "
         @input="onTextInput"
       />

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { SUPPORTED_PLATFORM_IDS } from "../../core/platformDomains";
 import {
   buildSafeDownloadPath,
   sanitizeSubfolderPrefix,
@@ -186,7 +187,7 @@ function formatConnectionBanner(res: ConnectionCheckResult): {
   text: string;
 } {
   if (res.ok) {
-    const count = res.platformCount ?? 16;
+    const count = res.platformCount ?? SUPPORTED_PLATFORM_IDS.length;
     if (isEn.value) {
       const modeLabel =
         res.authMode === "authenticated" ? "Bearer auth" : "Anonymous";

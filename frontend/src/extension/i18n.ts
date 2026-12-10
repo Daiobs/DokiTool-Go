@@ -61,6 +61,8 @@ const PLATFORM_LABEL_EN_BY_ID: Readonly<Record<string, string>> = {
   zuiyou: "Zuiyou",
   pinterest: "Pinterest",
   tiktok: "TikTok",
+  jimeng: "Jimeng",
+  doubao: "Doubao",
   x: "X",
   youtube: "YouTube",
   instagram: "Instagram",
@@ -82,6 +84,8 @@ const PLATFORM_LABEL_ZH_TO_EN: Readonly<Record<string, string>> = {
   "皮皮虾": "Pipixia",
   "皮皮搞笑": "Pipigx",
   "最右": "Zuiyou",
+  "即梦": "Jimeng",
+  "豆包": "Doubao",
   "通用站点": "Generic site",
   "未知平台": "Unknown",
 };
@@ -372,8 +376,8 @@ const KNOWN_EXTENSION_ERROR_TO_EN: Readonly<Record<string, string>> = {
   "未找到可重试的任务记录": "Retryable task record not found.",
   "重试链接无效": "Retry link is invalid.",
   "条目解析地址无效": "Episode resolve URL is invalid.",
-  "条目源链接不在受支持的 16 个平台白名单内":
-    "Item source link is outside the 16 supported core platforms.",
+  "条目源链接不在受支持的 18 个平台白名单内":
+    "Item source link is outside the 18 supported core platforms.",
   "请输入有效的公开媒体链接（已本地拦截内网、IP 与浏览器内部地址）":
     "Please enter a valid public media link (private/IP/browser-internal URLs blocked locally).",
   "请求后端超时，请稍后重试": "Backend request timed out — please retry shortly.",
@@ -455,7 +459,7 @@ const KNOWN_EXTENSION_ERROR_TO_EN: Readonly<Record<string, string>> = {
   "重新解析后未找到可用音频轨，无法无损合流":
     "No matching audio track found after refresh; lossless muxing aborted.",
   // SidePanel local validation errors
-  "未识别到支持的 16 个核心平台链接（本地隐私保护：未向后端发送任何请求）":
+  "未识别到支持的 18 个核心平台链接（本地隐私保护：未向后端发送任何请求）":
     "No supported core platform link detected (local privacy guard: 0 requests sent).",
   "未识别到有效的公开媒体链接（已本地拦截内网、IP 与浏览器内部地址）":
     "No valid public media link detected (private/IP/browser-internal URLs blocked locally).",

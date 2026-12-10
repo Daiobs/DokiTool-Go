@@ -1,25 +1,22 @@
 /**
  * Shared pure batch share-link extractor, hard-wrap healer, canonical deduplicator,
- * and preflight validator for DokiTool Web `/batch/` (and ready for Batch 4 extension reuse).
+ * and preflight validator for DokiTool Web `/batch/`.
  *
- * Notice: In Batch 3 (Phase 1), this module is intentionally consumed ONLY by Web `/batch/`
- * so the shipped Chrome MV3 extension bundle remains byte-for-byte identical (`diff: 0`).
- * Domain registration is derived read-only from `PLATFORM_DOMAIN_SPECS` (preserving the
- * frozen gateway exclusion for `xhs.com`).
+ * Domain registration is derived read-only from `PLATFORM_DOMAIN_SPECS` (18 core
+ * platforms, preserving the frozen gateway exclusion for `xhs.com`).
  */
 import {
-  matchWebPlatformDomainHost,
-  type WebPlatformId,
-} from "../utils/webPlatformDomains";
+  matchPlatformDomainHost,
+  type PlatformId,
+} from "./platformDomains";
 import {
   DEFAULT_MAX_SCAN_CHARS,
   DEFAULT_MAX_SCAN_LINES,
-  EXPLICIT_URL_RE,
   MAX_HEALED_LINE_LENGTH,
-  SCHEMELESS_PLATFORM_URL_RE,
+  extractUrlCandidatesFromLine,
   healHardWrappedShareText,
   stripTrailingPunctuation,
-} from "../utils/urlExtractor";
+} from "./urlExtractor";
 
 export const BATCH_MAX_URLS = 8 as const;
 export const BATCH_MAX_SCAN_CHARS = DEFAULT_MAX_SCAN_CHARS;
@@ -33,7 +30,7 @@ export type BatchUrlWarningCode =
 
 export interface BatchExtractedItem {
   url: string;
-  platform: WebPlatformId | "generic";
+  platform: PlatformId | "generic";
   platformLabel: string;
   dedupeKey: string;
   youtubeVideoId?: string;
@@ -243,7 +240,7 @@ function extractYouTubeId(url: URL): string | undefined {
   return YOUTUBE_VIDEO_ID_RE.test(candidate) ? candidate : undefined;
 }
 
-function fallbackDedupeKey(platform: WebPlatformId | "generic", url: URL): string {
+function fallbackDedupeKey(platform: PlatformId | "generic", url: URL): string {
   const host = url.hostname.toLowerCase();
   const cleanPath =
     url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : "/";
@@ -265,7 +262,7 @@ function fallbackDedupeKey(platform: WebPlatformId | "generic", url: URL): strin
 }
 
 function analyzePlatformUrl(
-  platform: WebPlatformId,
+  platform: PlatformId,
   url: URL,
 ): {
   dedupeKey: string;
@@ -546,7 +543,7 @@ export function matchBatchCandidateUrl(
   const { parsed, cleanUrl } = checked;
   const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
 
-  const spec = matchWebPlatformDomainHost(host);
+  const spec = matchPlatformDomainHost(host);
   if (spec) {
     const analyzed = analyzePlatformUrl(spec.id, parsed);
     return {
@@ -577,45 +574,6 @@ export function matchBatchCandidateUrl(
     isGeneric: true,
     warnings: [],
   };
-}
-
-function extractCandidatesFromLine(line: string): string[] {
-  const found: Array<{ index: number; value: string }> = [];
-  const explicitRanges: Array<[number, number]> = [];
-
-  for (const match of line.matchAll(EXPLICIT_URL_RE)) {
-    if (!match[0]) continue;
-    const start = match.index ?? 0;
-    const end = start + match[0].length;
-    explicitRanges.push([start, end]);
-    found.push({ index: start, value: match[0] });
-  }
-
-  let rangeIdx = 0;
-  for (const match of line.matchAll(SCHEMELESS_PLATFORM_URL_RE)) {
-    const bare = match[1];
-    if (!bare) continue;
-    const matchStart = match.index ?? 0;
-    const bareStart = matchStart + (match[0].length - bare.length);
-    const bareEnd = bareStart + bare.length;
-    while (
-      rangeIdx < explicitRanges.length &&
-      explicitRanges[rangeIdx][1] <= bareStart
-    ) {
-      rangeIdx++;
-    }
-    const overlapsExplicit =
-      rangeIdx < explicitRanges.length &&
-      bareStart >= explicitRanges[rangeIdx][0] &&
-      bareEnd <= explicitRanges[rangeIdx][1];
-    if (overlapsExplicit) continue;
-    const prefix = line.slice(Math.max(0, bareStart - 8), bareStart);
-    if (/:\/\/$/i.test(prefix)) continue;
-    found.push({ index: bareStart, value: `https://${bare}` });
-  }
-
-  found.sort((a, b) => a.index - b.index);
-  return found.map((entry) => entry.value);
 }
 
 /**
@@ -680,7 +638,7 @@ export function extractBatchUrls(
   let ignoredLineCount = 0;
 
   for (const line of lines) {
-    const rawCandidates = extractCandidatesFromLine(line);
+    const rawCandidates = extractUrlCandidatesFromLine(line);
     if (rawCandidates.length === 0) {
       ignoredLineCount++;
       continue;

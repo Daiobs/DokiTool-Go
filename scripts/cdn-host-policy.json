@@ -42,7 +42,9 @@
       "tiktokcdn.com",
       "tiktokcdn-us.com",
       "tiktokcdn-eu.com",
-      "tiktokv.com"
+      "tiktokv.com",
+      "vlabvod.com",
+      "ibyteimg.com"
     ],
     "pure_media_cdn_exact_hosts": [
       "cdn.xiaochuankeji.cn",

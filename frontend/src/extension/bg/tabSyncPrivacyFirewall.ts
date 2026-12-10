@@ -23,6 +23,7 @@ import {
 } from "../protocol";
 import type { ExtensionStorageController } from "../storage";
 import {
+  extractFirstActiveParseUrl,
   matchActiveParseUrl,
   matchSupportedPlatformUrl,
 } from "../urlMatcher";
@@ -33,30 +34,13 @@ import type {
   ChromeTabLike,
 } from "./types";
 
-const SELECTION_URL_TOKEN_RE =
-  /https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+/gi;
-const SELECTION_TRAILING_PUNCT_RE = /[.,;:!?'"\]}>]+$/;
-
-function trimSelectionUrlCandidate(rawToken: string): string {
-  let candidate = rawToken.replace(SELECTION_TRAILING_PUNCT_RE, "");
-  while (candidate.endsWith(")")) {
-    const opens = (candidate.match(/\(/g) ?? []).length;
-    const closes = (candidate.match(/\)/g) ?? []).length;
-    if (closes > opens) {
-      candidate = candidate
-        .slice(0, -1)
-        .replace(SELECTION_TRAILING_PUNCT_RE, "");
-    } else {
-      break;
-    }
-  }
-  return candidate;
-}
-
 /**
- * Extracts the first valid public HTTP(S) link from right-clicked selected text,
- * stripping trailing punctuation and fragments while rejecting non-http(s) schemes
- * (`javascript:`, `file:`, `chrome:`) and private/internal hosts.
+ * Extracts the best valid public HTTP(S) link from right-clicked selected text,
+ * sharing the unified zero-width cleaning, hard-wrap healing, balanced-bracket
+ * trimming, and scheme-less 18-platform recognition pipeline while rejecting
+ * non-http(s) schemes (`javascript:`, `file:`, `chrome:`) and private/internal hosts.
+ * Prefers recognized 18-platform links over unrelated generic URLs when multiple
+ * links appear in a single share snippet.
  */
 export function extractFirstValidSelectionUrl(
   selectionText: unknown,
@@ -64,16 +48,7 @@ export function extractFirstValidSelectionUrl(
   if (typeof selectionText !== "string") return null;
   const bounded = selectionText.slice(0, 8_192);
   if (!bounded.trim()) return null;
-  const tokens = bounded.match(SELECTION_URL_TOKEN_RE);
-  if (!tokens || tokens.length === 0) return null;
-  for (const rawToken of tokens) {
-    const candidate = trimSelectionUrlCandidate(rawToken);
-    const matched = matchActiveParseUrl(candidate);
-    if (matched?.url) {
-      return matched.url;
-    }
-  }
-  return null;
+  return extractFirstActiveParseUrl(bounded)?.url ?? null;
 }
 
 export interface TabSyncPrivacyFirewallDeps {

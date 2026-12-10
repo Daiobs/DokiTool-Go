@@ -47,9 +47,9 @@ export const EXTENSION_DECLARED_PERMISSIONS: readonly ExtensionPermissionEntry[]
     {
       name: "tabs",
       purposeZh:
-        "仅在开启侧边栏自动跟随或切换 DokiTool 页面时读取活动标签页地址；本地隐私防火墙严格限定 16 个核心平台白名单，其余网址在本地直接丢弃且绝不上传。",
+        "仅在开启侧边栏自动跟随或切换 DokiTool 页面时读取活动标签页地址；本地隐私防火墙严格限定 18 个核心平台白名单，其余网址在本地直接丢弃且绝不上传。",
       purposeEn:
-        "Used for optional side-panel active-tab sync and focusing DokiTool tabs; a local privacy firewall strictly filters URLs to the 16 whitelisted platforms and discards all other tabs locally without transmission.",
+        "Used for optional side-panel active-tab sync and focusing DokiTool tabs; a local privacy firewall strictly filters URLs to the 18 whitelisted platforms and discards all other tabs locally without transmission.",
     },
     {
       name: "declarativeNetRequestWithHostAccess",

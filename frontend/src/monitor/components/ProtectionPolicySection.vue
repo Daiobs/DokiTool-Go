@@ -173,7 +173,7 @@ const runtimePolicyRows = computed<RuntimePolicyRow[]>(() => {
     aria-label="平台熔断状态与运行时热策略摘要"
     data-testid="section-protection-policy"
   >
-    <!-- Read-Only Circuit Breaker Status Grid (16 Core + Dedicated Tier-2 Generic) -->
+    <!-- Read-Only Circuit Breaker Status Grid (18 Core + Dedicated Tier-2 Generic) -->
     <article
       v-if="circuitBreakerRows.length > 0 || genericBreakerRow !== null"
       class="mon-card"

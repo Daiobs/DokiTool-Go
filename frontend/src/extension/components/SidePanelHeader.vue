@@ -508,8 +508,8 @@ const authStatus = computed<{
         :aria-pressed="settings.autoFollowTab"
         :title="
           isEn
-            ? 'Automatically sync & parse supported posts on 16 core platforms; 0 outbound requests on other sites'
-            : '开启后，切换到 16 个支持平台作品页时自动同步解析；无关网页零外发请求'
+            ? 'Automatically sync & parse supported posts on 18 core platforms; 0 outbound requests on other sites'
+            : '开启后，切换到 18 个支持平台作品页时自动同步解析；无关网页零外发请求'
         "
         @click="emit('toggle-auto-follow')"
       >

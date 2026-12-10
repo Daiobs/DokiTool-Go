@@ -1,10 +1,11 @@
-// Local 16-platform URL matcher & batch text extractor (privacy firewall).
+// Local 18-platform URL matcher & batch text extractor (privacy firewall).
 //
 // Parity contract:
-// Matches ONLY the exact 16 platforms registered in `backend/internal/catalog/catalog.go`
-// (`backend/config/platforms.json` + `zuiyou` exact `share.xiaochuankeji.cn` + `x` +
-// `youtube` + `instagram`) and `backend/internal/platform/ytgeneric/sites.go`
-// (`facebook` exact hosts + `tumblr`).
+// Matches ONLY the exact 18 platforms registered in `backend/internal/catalog/catalog.go`
+// (`backend/config/platforms.json`, including `zuiyou` exact `share.xiaochuankeji.cn`,
+// `jimeng` exact `jimeng.jianying.com` / `dreamina.capcut.com`, `doubao` exact
+// `doubao.com` / `www.doubao.com`, `x`, `youtube`, `instagram`, `facebook` exact hosts,
+// and `tumblr`).
 //
 // Any non-supported website, browser internal scheme (`chrome://`, `file://`, `about:`),
 // IP literal, userinfo URL, non-standard port, or `snap.dokitool.com` strictly returns `null`
@@ -16,6 +17,11 @@ import {
   type PlatformDomainSpec,
   type PlatformId,
 } from "../core/platformDomains";
+import {
+  extractUrlCandidatesFromLine,
+  healHardWrappedShareText,
+  stripTrailingPunctuation,
+} from "../core/urlExtractor";
 
 export {
   PLATFORM_DOMAIN_SPECS,
@@ -816,6 +822,76 @@ function analyzePlatformDetails(
       };
     }
 
+    case "jimeng": {
+      const isValidJimengId = (candidate: string): boolean => {
+        if (!/^[1-9]\d{14,18}$/.test(candidate)) return false;
+        try {
+          const parsedId = BigInt(candidate);
+          return parsedId > 0n && parsedId <= 9223372036854775807n;
+        } catch {
+          return false;
+        }
+      };
+      if (
+        segments.length === 2 &&
+        segments[0].toLowerCase() === "s" &&
+        /^[A-Za-z0-9_-]{4,64}$/.test(segments[1])
+      ) {
+        return {
+          dedupeKey: `jimeng:short:${host}:${segments[1]}`,
+          isLikelyFeedOrHome: false,
+        };
+      }
+      if (
+        segments.length >= 3 &&
+        segments[0].toLowerCase() === "ai-tool" &&
+        segments[1].toLowerCase() === "work-detail" &&
+        isValidJimengId(segments[2])
+      ) {
+        return {
+          dedupeKey: `jimeng:item:${host}:${segments[2]}`,
+          isLikelyFeedOrHome: false,
+        };
+      }
+      const pathname = url.pathname;
+      if (
+        pathname.startsWith("/activities/") ||
+        pathname.startsWith("/ai-tool/") ||
+        pathname.startsWith("/share")
+      ) {
+        for (const key of ["id", "item_id", "work_id", "published_item_id"]) {
+          const candidate = url.searchParams.get(key)?.trim() ?? "";
+          if (isValidJimengId(candidate)) {
+            return {
+              dedupeKey: `jimeng:item:${host}:${candidate}`,
+              isLikelyFeedOrHome: false,
+            };
+          }
+        }
+      }
+      return {
+        dedupeKey: fallbackDedupeKey(platform, url),
+        isLikelyFeedOrHome: true,
+      };
+    }
+
+    case "doubao": {
+      if (
+        segments.length === 2 &&
+        segments[0].toLowerCase() === "thread" &&
+        /^[A-Za-z0-9_-]{8,64}$/.test(segments[1])
+      ) {
+        return {
+          dedupeKey: `doubao:thread:${segments[1]}`,
+          isLikelyFeedOrHome: false,
+        };
+      }
+      return {
+        dedupeKey: fallbackDedupeKey(platform, url),
+        isLikelyFeedOrHome: true,
+      };
+    }
+
     case "tumblr": {
       const postIdx = segments.findIndex((s) => s.toLowerCase() === "post");
       if (
@@ -878,7 +954,7 @@ function analyzePlatformDetails(
 }
 
 /**
- * Matches a candidate URL against the 14 supported platforms locally.
+ * Matches a candidate URL against the 18 supported core platforms locally.
  * Returns `null` for any non-supported domain, internal browser URL, IP literal,
  * userinfo URL, non-standard port, or `snap.dokitool.com`.
  */
@@ -903,37 +979,65 @@ export function matchSupportedPlatformUrl(
   };
 }
 
-// Strict RFC 3986 ASCII URL token finder so trailing Chinese share text
-// (e.g. `http://xhslink.com/o/ATlAvhS71F8，快来看`) cleanly stops at the URL boundary.
-const EMBEDDED_URL_TOKEN_RE = /https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+/gi;
-const TRAILING_PUNCTUATION_RE = /[.,;:!?)'"\]]+$/;
-
 function cleanCandidateToken(token: string): string {
-  return token.replace(TRAILING_PUNCTUATION_RE, "");
+  const hashIdx = token.indexOf("#");
+  const withoutHash = hashIdx >= 0 ? token.slice(0, hashIdx) : token;
+  return stripTrailingPunctuation(withoutHash).trim();
+}
+
+function isXiaohongshuMissingXsecToken(item: MatchedPlatformUrl): boolean {
+  if (item.platform !== "xiaohongshu") return false;
+  try {
+    const parsed = new URL(item.url);
+    const host = parsed.hostname.toLowerCase();
+    if (host === "xhslink.com" || host.endsWith(".xhslink.com")) {
+      return false;
+    }
+    return !(parsed.searchParams.get("xsec_token")?.trim());
+  } catch {
+    return false;
+  }
 }
 
 /**
- * Extracts and deduplicates all supported 16-platform URLs from multi-line text
- * or mixed Chinese/English share copy for the SidePanel batch queue.
+ * Mirrors Web `batchUrlExtractor.ts` duplicate preference policy:
+ * when the same Xiaohongshu note appears first without `xsec_token` and later
+ * with a non-empty `xsec_token`, upgrade the kept entry in place while keeping
+ * original list ordering and counting the duplicate.
  */
-export function extractSupportedUrlsFromText(
+function shouldPreferDuplicateMatch(
+  existing: MatchedPlatformUrl,
+  candidate: MatchedPlatformUrl,
+): boolean {
+  return (
+    existing.platform === "xiaohongshu" &&
+    candidate.platform === "xiaohongshu" &&
+    isXiaohongshuMissingXsecToken(existing) &&
+    !isXiaohongshuMissingXsecToken(candidate)
+  );
+}
+
+function extractMatchedUrlsFromText(
   text: string,
+  matcher: (rawUrl: string) => MatchedPlatformUrl | null,
 ): BatchUrlExtractResult {
   if (typeof text !== "string" || !text.trim()) {
     return { items: [], ignoredLineCount: 0, duplicateCount: 0 };
   }
 
+  const { lines } = healHardWrappedShareText(text);
+  if (lines.length === 0) {
+    return { items: [], ignoredLineCount: 0, duplicateCount: 0 };
+  }
+
   const items: MatchedPlatformUrl[] = [];
-  const seenKeys = new Set<string>();
+  const seenIndexByKey = new Map<string, number>();
   let ignoredLineCount = 0;
   let duplicateCount = 0;
 
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-
-    const tokens = line.match(EMBEDDED_URL_TOKEN_RE);
-    if (!tokens || tokens.length === 0) {
+  for (const line of lines) {
+    const tokens = extractUrlCandidatesFromLine(line);
+    if (tokens.length === 0) {
       ignoredLineCount++;
       continue;
     }
@@ -941,14 +1045,18 @@ export function extractSupportedUrlsFromText(
     let matchedAnyInLine = false;
     for (const rawToken of tokens) {
       const candidate = cleanCandidateToken(rawToken);
-      const matched = matchSupportedPlatformUrl(candidate);
+      const matched = matcher(candidate);
       if (!matched) continue;
 
       matchedAnyInLine = true;
-      if (seenKeys.has(matched.dedupeKey)) {
+      const existingIdx = seenIndexByKey.get(matched.dedupeKey);
+      if (existingIdx !== undefined) {
         duplicateCount++;
+        if (shouldPreferDuplicateMatch(items[existingIdx], matched)) {
+          items[existingIdx] = matched;
+        }
       } else {
-        seenKeys.add(matched.dedupeKey);
+        seenIndexByKey.set(matched.dedupeKey, items.length);
         items.push(matched);
       }
     }
@@ -959,6 +1067,29 @@ export function extractSupportedUrlsFromText(
   }
 
   return { items, ignoredLineCount, duplicateCount };
+}
+
+/**
+ * Extracts and deduplicates all supported 18-platform URLs from multi-line text
+ * or mixed Chinese/English share copy for the SidePanel batch queue.
+ */
+export function extractSupportedUrlsFromText(
+  text: string,
+): BatchUrlExtractResult {
+  return extractMatchedUrlsFromText(text, matchSupportedPlatformUrl);
+}
+
+/**
+ * Extracts the first supported 18-platform URL from raw input or share text
+ * through the full shared `core/urlExtractor.ts` cleaning pipeline (zero-width
+ * stripping, hard-wrap healing, CJK/fullwidth boundary splitting, balanced
+ * bracket trimming, and scheme-less platform recognition).
+ */
+export function extractFirstSupportedUrl(
+  rawText: string,
+): MatchedPlatformUrl | null {
+  const extracted = extractSupportedUrlsFromText(rawText);
+  return extracted.items[0] ?? null;
 }
 
 const MAX_ACTIVE_GENERIC_URL_LENGTH = 2048;
@@ -990,7 +1121,7 @@ function isBlockedGenericHost(host: string): boolean {
  * Matches a user-initiated active parse URL (manual paste, batch queue,
  * right-click inspect/quick-download, or retry/refresh).
  *
- * 1. Tries `matchSupportedPlatformUrl(rawUrl)` first (exact 14 core platforms).
+ * 1. Tries `matchSupportedPlatformUrl(rawUrl)` first (exact 18 core platforms).
  * 2. Otherwise accepts a valid public HTTP/HTTPS media page URL (standard port,
  *    public multi-label DNS host, non-empty path or query, length <= 2048) while
  *    locally blocking browser schemes, IP literals, userinfo, `localhost` /
@@ -1034,51 +1165,32 @@ export function matchActiveParseUrl(rawUrl: string): MatchedPlatformUrl | null {
 }
 
 /**
- * Extracts and deduplicates all actively parseable URLs (14 core platforms plus
+ * Extracts and deduplicates all actively parseable URLs (18 core platforms plus
  * valid public long-tail media page URLs) from multi-line text or mixed share copy,
  * while ignoring plain text, browser schemes, IPs, local/private hosts, and `dokitool.com`.
  */
 export function extractActiveParseUrlsFromText(
   text: string,
 ): BatchUrlExtractResult {
-  if (typeof text !== "string" || !text.trim()) {
-    return { items: [], ignoredLineCount: 0, duplicateCount: 0 };
-  }
+  return extractMatchedUrlsFromText(text, matchActiveParseUrl);
+}
 
-  const items: MatchedPlatformUrl[] = [];
-  const seenKeys = new Set<string>();
-  let ignoredLineCount = 0;
-  let duplicateCount = 0;
-
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-
-    const tokens = line.match(EMBEDDED_URL_TOKEN_RE);
-    if (!tokens || tokens.length === 0) {
-      ignoredLineCount++;
-      continue;
-    }
-
-    let matchedAnyInLine = false;
-    for (const rawToken of tokens) {
-      const candidate = cleanCandidateToken(rawToken);
-      const matched = matchActiveParseUrl(candidate);
-      if (!matched) continue;
-
-      matchedAnyInLine = true;
-      if (seenKeys.has(matched.dedupeKey)) {
-        duplicateCount++;
-      } else {
-        seenKeys.add(matched.dedupeKey);
-        items.push(matched);
-      }
-    }
-
-    if (!matchedAnyInLine) {
-      ignoredLineCount++;
-    }
-  }
-
-  return { items, ignoredLineCount, duplicateCount };
+/**
+ * Extracts the best actively parseable URL (preferring recognized 18-platform
+ * links over unrelated generic URLs) from single-line or multi-line pasted text
+ * via the full shared `core/urlExtractor.ts` cleaning pipeline.
+ *
+ * Intentionally never pre-short-circuits through `matchActiveParseUrl(rawText.trim())`,
+ * so trailing zero-width chars, adjacent CJK text, fullwidth brackets, or trailing
+ * ASCII punctuation are always sanitized instead of percent-encoded into the URL.
+ */
+export function extractFirstActiveParseUrl(
+  rawText: string,
+): MatchedPlatformUrl | null {
+  const extracted = extractActiveParseUrlsFromText(rawText);
+  return (
+    extracted.items.find((item) => !item.isGeneric) ??
+    extracted.items[0] ??
+    null
+  );
 }

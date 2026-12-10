@@ -1,4 +1,4 @@
-// Explicit API & 16-platform media CDN host whitelist for the Chrome MV3 extension.
+// Explicit API & 18-platform media CDN host whitelist for the Chrome MV3 extension.
 //
 // Security invariants:
 // - NEVER emit `<all_urls>`, `*://*/*`, `http://*/*`, or `https://*/*`.
@@ -200,6 +200,15 @@ const PLATFORM_CDN_GROUPS: readonly PlatformCdnGroup[] = [
       "*.tiktokcdn-eu.com",
       "*.tiktokv.com",
     ],
+  },
+  // Pure-HTTPS media CDNs for Jimeng CN (`*.vlabvod.com`) and overseas Dreamina
+  // (`*.ibyteimg.com`); page hosts (`jimeng.jianying.com`, `dreamina.capcut.com`,
+  // `doubao.com`, `www.doubao.com`) are strictly excluded to preserve page-domain
+  // isolation, and Doubao (`*.byteimg.com` / `*.douyin*` / `*.snssdk.com`) needs
+  // zero extra host permissions.
+  {
+    group: "jimeng-dreamina",
+    httpsHosts: ["*.vlabvod.com", "*.ibyteimg.com"],
   },
 ] as const;
 

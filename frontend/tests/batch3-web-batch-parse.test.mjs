@@ -3126,16 +3126,25 @@ test("P1-187-2: extractShareUrl & shared healer stay strictly linear and bounded
 
   // 7. SSOT structural guard: batchUrlExtractor delegates to urlExtractor's shared hardened healer (no duplicate ReDoS copy)
   const frontendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  const singleSrc = readFileSync(path.join(frontendRoot, "src/utils/urlExtractor.ts"), "utf8");
+  const singleSrc = readFileSync(path.join(frontendRoot, "src/core/urlExtractor.ts"), "utf8");
   const batchSrc = readFileSync(path.join(frontendRoot, "src/core/batchUrlExtractor.ts"), "utf8");
   assert.doesNotMatch(
     singleSrc,
     /\[A-Za-z0-9\._~%\+-\]\+[^/\n]*\[A-Za-z0-9\._~%\+-\]\*/,
-    "urlExtractor.ts must never reintroduce overlapping quantifier ReDoS regexes",
+    "core/urlExtractor.ts must never reintroduce overlapping quantifier ReDoS regexes",
   );
   assert.match(
     batchSrc,
-    /healHardWrappedShareText[\s\S]*from\s+["']\.\.\/utils\/urlExtractor["']/,
-    "batchUrlExtractor.ts must share healHardWrappedShareText from utils/urlExtractor.ts",
+    /healHardWrappedShareText[\s\S]*from\s+["']\.\/urlExtractor["']/,
+    "batchUrlExtractor.ts must share healHardWrappedShareText from core/urlExtractor.ts",
+  );
+  const extMatcherSrc = readFileSync(
+    path.join(frontendRoot, "src/extension/urlMatcher.ts"),
+    "utf8",
+  );
+  assert.match(
+    extMatcherSrc,
+    /healHardWrappedShareText[\s\S]*from\s+["']\.\.\/core\/urlExtractor["']/,
+    "extension/urlMatcher.ts must share healHardWrappedShareText from core/urlExtractor.ts",
   );
 });
