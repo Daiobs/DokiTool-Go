@@ -60,6 +60,29 @@
         ".byteimg.com"
       ],
       "require_all_direct_https": false
+    },
+    "jimeng": {
+      "sample_key": "jimeng",
+      "expected_allowed_suffixes": [
+        ".vlabvod.com",
+        ".byteimg.com",
+        ".ibyteimg.com",
+        ".douyinpic.com",
+        ".jianying.com",
+        ".jimeng.com"
+      ],
+      "require_all_direct_https": true
+    },
+    "doubao": {
+      "sample_key": "doubao",
+      "expected_allowed_suffixes": [
+        ".byteimg.com",
+        ".douyinpic.com",
+        ".douyinvod.com",
+        ".douyin.com",
+        ".snssdk.com"
+      ],
+      "require_all_direct_https": true
     }
   },
   "platforms": {

@@ -234,6 +234,48 @@ case "$url" in
     printf '{"schema_version":"1.0","code":"%s","error":{"code":"%s","message":"probe"}}\\n' "$yt_code" "$yt_code"
     exit 0
     ;;
+  *"/en/batch/")
+    if [ "${MOCK_FAIL_STATIC_ROUTE:-}" = "/en/batch/" ]; then exit 22; fi
+    if [ "${MOCK_CORRUPT_STATIC_ROUTE:-}" = "/en/batch/" ]; then printf 'corrupted'; exit 0; fi
+    if [ ! -f "$MOCK_FRONTEND_SYMLINK/en/batch/index.html" ]; then exit 22; fi
+    cat "$MOCK_FRONTEND_SYMLINK/en/batch/index.html"
+    exit 0
+    ;;
+  *"/batch/")
+    if [ "${MOCK_FAIL_STATIC_ROUTE:-}" = "/batch/" ]; then exit 22; fi
+    if [ "${MOCK_CORRUPT_STATIC_ROUTE:-}" = "/batch/" ]; then printf 'corrupted'; exit 0; fi
+    if [ ! -f "$MOCK_FRONTEND_SYMLINK/batch/index.html" ]; then exit 22; fi
+    cat "$MOCK_FRONTEND_SYMLINK/batch/index.html"
+    exit 0
+    ;;
+  *"/en/extension/")
+    if [ "${MOCK_FAIL_STATIC_ROUTE:-}" = "/en/extension/" ]; then exit 22; fi
+    if [ "${MOCK_CORRUPT_STATIC_ROUTE:-}" = "/en/extension/" ]; then printf 'corrupted'; exit 0; fi
+    if [ ! -f "$MOCK_FRONTEND_SYMLINK/en/extension/index.html" ]; then exit 22; fi
+    cat "$MOCK_FRONTEND_SYMLINK/en/extension/index.html"
+    exit 0
+    ;;
+  *"/extension/")
+    if [ "${MOCK_FAIL_STATIC_ROUTE:-}" = "/extension/" ]; then exit 22; fi
+    if [ "${MOCK_CORRUPT_STATIC_ROUTE:-}" = "/extension/" ]; then printf 'corrupted'; exit 0; fi
+    if [ ! -f "$MOCK_FRONTEND_SYMLINK/extension/index.html" ]; then exit 22; fi
+    cat "$MOCK_FRONTEND_SYMLINK/extension/index.html"
+    exit 0
+    ;;
+  *"/monitor")
+    if [ "${MOCK_FAIL_STATIC_ROUTE:-}" = "/monitor" ]; then exit 22; fi
+    if [ ! -f "$MOCK_FRONTEND_SYMLINK/monitor.html" ]; then exit 22; fi
+    cat "$MOCK_FRONTEND_SYMLINK/monitor.html"
+    exit 0
+    ;;
+  *"/downloads/"*)
+    rel="downloads/${url#*/downloads/}"
+    rel="${rel%%\?*}"
+    if [ "${MOCK_FAIL_STATIC_ROUTE:-}" = "/${rel}" ]; then exit 22; fi
+    if [ ! -f "$MOCK_FRONTEND_SYMLINK/$rel" ]; then exit 22; fi
+    cat "$MOCK_FRONTEND_SYMLINK/$rel"
+    exit 0
+    ;;
   */)
     cat "$MOCK_FRONTEND_SYMLINK/index.html"
     exit 0
@@ -2193,6 +2235,88 @@ exec "{sb3["env"]["DOKITOOL_CURL_BIN"]}" "$@"
             pins_skipped_flag.unlink()
             self.assertEqual(res_deploy_13.returncode, 0, msg=f"stdout:\n{res_deploy_13.stdout}\nstderr:\n{res_deploy_13.stderr}")
             self.assertIn("offline runtime-pins preflight checked 0 components", res_deploy_13.stderr)
+
+    def test_deploy_and_rollback_manifest_gated_static_entry_route_liveness(self) -> None:
+        """Area D: deploy.sh and rollback.sh verify manifest-listed /batch/, /extension/, /monitor, /downloads/* routes and auto-rollback on broken route/chunk while staying compatible with legacy manifests."""
+        with tempfile.TemporaryDirectory(prefix="dokitool-static-routes-") as td:
+            tmp = Path(td)
+            sb = self._setup_sandbox(tmp)
+            artifacts_dir = Path(sb["env"]["MOCK_ARTIFACTS_DIR"])  # type: ignore[index]
+            releases_root = Path(sb["releases_root"])  # type: ignore[arg-type]
+            fe_link = Path(sb["frontend_symlink"])  # type: ignore[arg-type]
+
+            # Build NEW_SHA frontend bundle containing /batch/, /en/batch/, /extension/, /en/extension/, /monitor, /downloads/* + lazy chunks
+            rich_files = {
+                "index.html": b'<html><script src="/assets/main-new.js"></script></html>',
+                "assets/main-new.js": b"console.log('main-new');\n",
+                "assets/batch-chunk-new.js": b"console.log('batch-new');\n",
+                "assets/ext-chunk-new.js": b"console.log('ext-new');\n",
+                "batch/index.html": b'<html><div data-batch-page-chunk="/assets/batch-chunk-new.js">batch-zh</div></html>\n',
+                "en/batch/index.html": b'<html><div data-batch-page-chunk="/assets/batch-chunk-new.js">batch-en</div></html>\n',
+                "extension/index.html": b'<html><div data-extension-guide-chunk="/assets/ext-chunk-new.js">ext-zh</div></html>\n',
+                "en/extension/index.html": b'<html><div data-extension-guide-chunk="/assets/ext-chunk-new.js">ext-en</div></html>\n',
+                "monitor.html": b"<html><body>monitor</body></html>\n",
+                "downloads/worker.js": b'const BUILD = "test-worker";\n',
+                "downloads/bridge.html": b'<html><body id="dokitool-download-bridge"></body></html>\n',
+            }
+            tar_bytes, dist_hashes = _make_frontend_tar(rich_files)
+            (artifacts_dir / "frontend-dist.tar.gz").write_bytes(tar_bytes)
+            art_manifest_path = artifacts_dir / "release-manifest.json"
+            art_manifest = json.loads(art_manifest_path.read_text(encoding="utf-8"))
+            art_manifest["artifacts"]["frontend-dist.tar.gz"]["sha256"] = _sha256_bytes(tar_bytes)
+            art_manifest["artifacts"]["frontend-dist.tar.gz"]["size_bytes"] = len(tar_bytes)
+            art_manifest["frontend_dist_files"] = dist_hashes
+            art_manifest_path.write_text(json.dumps(art_manifest, indent=2), encoding="utf-8")
+
+            # 1) Fault injection: /batch/ returns 404 -> deploy.sh fails smoke and auto-rolls back to OLD_SHA!
+            env_fail_batch = dict(sb["env"])  # type: ignore[arg-type]
+            env_fail_batch["MOCK_FAIL_STATIC_ROUTE"] = "/batch/"
+            res_fail = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=env_fail_batch,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_fail.returncode, 0)
+            self.assertIn("/batch/", res_fail.stderr)
+            self.assertEqual(fe_link.resolve(), (releases_root / OLD_SHA / "frontend" / "dist").resolve())
+
+            # 2) Fault injection: /extension/ SHA-256 mismatch -> deploy.sh fails smoke and auto-rolls back!
+            env_corrupt_ext = dict(sb["env"])  # type: ignore[arg-type]
+            env_corrupt_ext["MOCK_CORRUPT_STATIC_ROUTE"] = "/extension/"
+            res_corrupt = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=env_corrupt_ext,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_corrupt.returncode, 0)
+            self.assertIn("/extension/ SHA-256 mismatch", res_corrupt.stderr)
+            self.assertEqual(fe_link.resolve(), (releases_root / OLD_SHA / "frontend" / "dist").resolve())
+
+            # 3) Healthy deploy with all static routes + lazy chunks -> succeeds!
+            res_ok = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_ok.returncode, 0, msg=f"stdout:\n{res_ok.stdout}\nstderr:\n{res_ok.stderr}")
+            self.assertEqual(fe_link.resolve(), (releases_root / NEW_SHA / "frontend" / "dist").resolve())
+
+            # 4) Rollback to legacy OLD_SHA (whose manifest omits /batch/ and /extension/) stays 100% backward-compatible!
+            res_rb = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_rb.returncode, 0, msg=f"stdout:\n{res_rb.stdout}\nstderr:\n{res_rb.stderr}")
+            self.assertEqual(fe_link.resolve(), (releases_root / OLD_SHA / "frontend" / "dist").resolve())
 
 
 if __name__ == "__main__":

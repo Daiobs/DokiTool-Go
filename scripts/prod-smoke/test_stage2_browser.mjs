@@ -25,6 +25,7 @@ import {
   DOKITOOL_EXTENSION_ID,
   EXPECTED_BRIDGE_CAPABILITIES,
   MANDATORY_HEADLESS_FLAGS,
+  REQUIRED_STATIC_ENTRY_ROUTES,
   RedactionViolationError,
   Stage2Error,
   assertPathNotGitTracked,
@@ -627,6 +628,25 @@ describe("Fail-closed redaction scanner & receipt rendering", () => {
 });
 
 describe("Chrome auto-discovery, ZIP validation, and --sync-local-extension safety", () => {
+  test("EXPECTED_BRIDGE_CAPABILITIES stays in 1:1 parity with KNOWN_EXTENSION_CAPABILITIES (including hls_download) and covers all 4 static entry routes", () => {
+    const contractPath = path.resolve(
+      REPO_ROOT,
+      "frontend/src/core/extensionBridgeContract.ts",
+    );
+    const contractSrc = fs.readFileSync(contractPath, "utf8");
+    const blockMatch = contractSrc.match(
+      /export const KNOWN_EXTENSION_CAPABILITIES\s*=\s*\[([\s\S]*?)\]\s*as const/,
+    );
+    assert.ok(blockMatch, "must locate KNOWN_EXTENSION_CAPABILITIES in extensionBridgeContract.ts");
+    const knownCaps = [...blockMatch[1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1]);
+    assert.ok(knownCaps.includes("hls_download"));
+    assert.deepEqual([...EXPECTED_BRIDGE_CAPABILITIES].sort(), [...knownCaps].sort());
+    assert.deepEqual(
+      REQUIRED_STATIC_ENTRY_ROUTES.map((r) => r.route),
+      ["/batch/", "/en/batch/", "/extension/", "/en/extension/"],
+    );
+  });
+
   test("discovers highest Playwright chromium revision before system fallback", () => {
     const fakeHome = "/virtual-home";
     const cacheRoot = path.join(fakeHome, "Library", "Caches", "ms-playwright");
@@ -1116,6 +1136,7 @@ async function startMockSiteServer({
   bilibiliMode = "ok",
   youtubeMode = "ok",
   youtubeContextStatus = 200,
+  breakStaticRoute = "",
 } = {}) {
   const themeBootstrapCode =
     "(()=>{document.documentElement.style.colorScheme='light'})()";
@@ -1321,6 +1342,87 @@ self.addEventListener("message", (event) => {
     "utf8",
   );
 
+  const batchHtmlZh = Buffer.from(
+    `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DokiTool Batch Mock</title>
+  <script id="dokitool-theme-bootstrap">${themeBootstrapCode}</script>
+</head>
+<body>
+  <div id="app">
+    <section data-batch-parse-page="true">
+      <textarea></textarea>
+      <button type="button" data-batch-start-btn>开始解析</button>
+    </section>
+  </div>
+</body>
+</html>`,
+    "utf8",
+  );
+  const batchHtmlEn = Buffer.from(
+    `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DokiTool Batch Mock EN</title>
+  <script id="dokitool-theme-bootstrap">${themeBootstrapCode}</script>
+</head>
+<body>
+  <div id="app">
+    <section data-batch-parse-page="true">
+      <textarea></textarea>
+      <button type="button" data-batch-start-btn>Start Batch Parse</button>
+    </section>
+  </div>
+</body>
+</html>`,
+    "utf8",
+  );
+  const extGuideHtmlZh = Buffer.from(
+    `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DokiTool Extension Guide Mock</title>
+  <script id="dokitool-theme-bootstrap">${themeBootstrapCode}</script>
+</head>
+<body>
+  <div id="app">
+    <article data-extension-guide-page="true">
+      <a href="/helper/dokitool-chrome-extension.zip" data-extension-guide-zip-link>Download</a>
+      <code data-extension-pinned-id>${DOKITOOL_EXTENSION_ID}</code>
+    </article>
+  </div>
+</body>
+</html>`,
+    "utf8",
+  );
+  const extGuideHtmlEn = Buffer.from(
+    `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DokiTool Extension Guide Mock EN</title>
+  <script id="dokitool-theme-bootstrap">${themeBootstrapCode}</script>
+</head>
+<body>
+  <div id="app">
+    <article data-extension-guide-page="true">
+      <a href="/helper/dokitool-chrome-extension.zip" data-extension-guide-zip-link>Download</a>
+      <code data-extension-pinned-id>${DOKITOOL_EXTENSION_ID}</code>
+    </article>
+  </div>
+</body>
+</html>`,
+    "utf8",
+  );
+
   const manifestObj = {
     schema_version: "1.0",
     release_tag: "build-mock123",
@@ -1334,6 +1436,10 @@ self.addEventListener("message", (event) => {
     frontend_dist_files: {
       "assets/main-Mock1234.js": sha256(mainJsRaw),
       "assets/main-Mock1234.js.br": sha256(mainJsBr),
+      "batch/index.html": sha256(batchHtmlZh),
+      "en/batch/index.html": sha256(batchHtmlEn),
+      "extension/index.html": sha256(extGuideHtmlZh),
+      "en/extension/index.html": sha256(extGuideHtmlEn),
       "downloads/worker.js": sha256(workerJsRaw),
       "helper/dokitool-chrome-extension.zip": sha256(extZip),
       "helper/extension-version.json": sha256(extVersionJson),
@@ -1359,6 +1465,29 @@ self.addEventListener("message", (event) => {
         "Content-Security-Policy": `default-src 'self'; script-src 'self' 'sha256-${themeHash}'; style-src 'self' 'unsafe-inline'; worker-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'`,
       });
       res.end(homeHtml);
+      return;
+    }
+
+    const staticRouteBodies = {
+      "/batch/": batchHtmlZh,
+      "/en/batch/": batchHtmlEn,
+      "/extension/": extGuideHtmlZh,
+      "/en/extension/": extGuideHtmlEn,
+    };
+    if (Object.hasOwn(staticRouteBodies, pathname)) {
+      if (breakStaticRoute === pathname) {
+        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("not found");
+        return;
+      }
+      res.writeHead(200, {
+        ...baseHeaders,
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-cache",
+        "X-Frame-Options": "DENY",
+        "Content-Security-Policy": `default-src 'self'; script-src 'self' 'sha256-${themeHash}'; style-src 'self' 'unsafe-inline'; worker-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'`,
+      });
+      res.end(staticRouteBodies[pathname]);
       return;
     }
 
@@ -1634,6 +1763,7 @@ describe("Loopback mock end-to-end headless Chrome verification", () => {
         "http_worker_build",
         "http_home_headers",
         "http_monitor_headers",
+        "http_static_routes",
         "http_precompressed_br",
         "http_llms_txt",
         "http_extension_version_json",
@@ -1642,6 +1772,8 @@ describe("Loopback mock end-to-end headless Chrome verification", () => {
         "web_home_hydration",
         "web_sw_bridge",
         "web_monitor_responsive",
+        "web_batch_hydration",
+        "web_extension_guide_hydration",
         "ext_bridge_handshake",
       ]) {
         assert.equal(byId.get(id)?.status, "PASS", `expected check ${id} to PASS`);
@@ -1687,15 +1819,36 @@ describe("Loopback mock end-to-end headless Chrome verification", () => {
       assert.equal(report.environment.residual_chrome, 0);
       const byId = new Map(report.checks.map((c) => [c.id, c]));
       assert.equal(byId.get("http_home_headers")?.status, "SKIP");
+      assert.equal(byId.get("http_static_routes")?.status, "SKIP");
       assert.equal(byId.get("http_true_404")?.status, "SKIP");
       assert.equal(byId.get("web_home_hydration")?.status, "FAIL");
       assert.match(byId.get("web_home_hydration")?.note || "", /CSP violations=/);
       assert.equal(byId.get("web_sw_bridge")?.status, "PASS");
       assert.equal(byId.get("web_monitor_responsive")?.status, "PASS");
+      assert.equal(byId.get("web_batch_hydration")?.status, "PASS");
+      assert.equal(byId.get("web_extension_guide_hydration")?.status, "PASS");
       assert.equal(byId.get("ext_bridge_handshake")?.status, "FAIL");
       assert.match(byId.get("ext_bridge_handshake")?.note || "", /CSP violations=/);
     } finally {
       await mock.close();
+    }
+
+    // Also prove http_static_routes & web_batch_hydration fail closed when /batch/ returns 404
+    const brokenBatchMock = await startMockSiteServer({ breakStaticRoute: "/batch/" });
+    try {
+      const brokenReport = await runStage2({
+        baseUrl: brokenBatchMock.baseUrl,
+        profile: "lite",
+        timeoutSeconds: 20,
+      });
+      assert.equal(brokenReport.passed, false);
+      assert.equal(brokenReport.environment.residual_chrome, 0);
+      const brokenById = new Map(brokenReport.checks.map((c) => [c.id, c]));
+      assert.equal(brokenById.get("http_static_routes")?.status, "FAIL");
+      assert.match(brokenById.get("http_static_routes")?.note || "", /\/batch\/ HTTP 404/);
+      assert.equal(brokenById.get("web_batch_hydration")?.status, "FAIL");
+    } finally {
+      await brokenBatchMock.close();
     }
   });
 

@@ -1797,6 +1797,14 @@ class SmokeRunner:
         targets: list[tuple[str, str, str]] = []
         if "index.html" in dist_files:
             targets.append(("/", "/", str(dist_files["index.html"]).lower()))
+        for entry_route, manifest_key in (
+            ("/batch/", "batch/index.html"),
+            ("/en/batch/", "en/batch/index.html"),
+            ("/extension/", "extension/index.html"),
+            ("/en/extension/", "en/extension/index.html"),
+        ):
+            if manifest_key in dist_files:
+                targets.append((entry_route, entry_route, str(dist_files[manifest_key]).lower()))
         for rel_path in sorted(dist_files.keys()):
             rel_str = str(rel_path).lstrip("/")
             encoded_segments = "/".join(
@@ -2859,7 +2867,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--profile",
         choices=VALID_PROFILES,
         default="full",
-        help="Smoke execution profile: full (default, all 16 Tier-A platforms) or lite (control-plane + optional --platforms)",
+        help="Smoke execution profile: full (default, all 18 Tier-A platforms) or lite (control-plane + optional --platforms)",
     )
     parser.add_argument(
         "--platforms",
@@ -2871,7 +2879,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--tier",
         choices=VALID_TIERS,
         default="tier-a",
-        help="Platform tier selection: tier-a (16 core release platforms, default), tier-b (long-tail pool), or all",
+        help="Platform tier selection: tier-a (18 core release platforms, default), tier-b (long-tail pool), or all",
     )
     parser.add_argument(
         "--tier-b-limit",

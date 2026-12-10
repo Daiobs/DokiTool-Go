@@ -1682,6 +1682,84 @@ if actual_zip_sha != expected_zip_sha:
         fi
       fi
     fi
+
+    # Manifest-gated static entry-route liveness checks (backward-compatible with
+    # legacy releases whose manifest omits newer routes).
+    local static_route_specs=""
+    if ! static_route_specs=$(MANIFEST_PATH_ENV="$manifest_file" "$PYTHON_BIN" - <<'PY'
+import json
+import os
+import re
+import sys
+
+with open(os.environ["MANIFEST_PATH_ENV"], "r", encoding="utf-8") as fh:
+    manifest = json.load(fh)
+dist_files = manifest.get("frontend_dist_files")
+if isinstance(dist_files, dict):
+    routes = (
+        ("batch/index.html", "/batch/", "1"),
+        ("en/batch/index.html", "/en/batch/", "0"),
+        ("extension/index.html", "/extension/", "1"),
+        ("en/extension/index.html", "/en/extension/", "0"),
+        ("monitor.html", "/monitor", "0"),
+        ("downloads/worker.js", "/downloads/worker.js", "0"),
+        ("downloads/bridge.html", "/downloads/bridge.html", "0"),
+    )
+    for key, route, check_assets in routes:
+        if key in dist_files:
+            sha = str(dist_files.get(key) or "").strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{64}", sha):
+                print(f"Error: rollback smoke check failed: invalid manifest sha256 for {key}", file=sys.stderr)
+                sys.exit(1)
+            print(f"{route}|{sha}|{check_assets}")
+PY
+    ); then
+      return 1
+    fi
+    if [ -n "$static_route_specs" ]; then
+      local route_path route_sha route_check_assets route_assets route_asset
+      while IFS='|' read -r route_path route_sha route_check_assets; do
+        [ -n "$route_path" ] || continue
+        if ! route_assets=$("$CURL_BIN" -fsS --max-time 5 "${PUBLIC_SITE_URL%/}${route_path}" 2>/dev/null \
+          | ROUTE_PATH_ENV="$route_path" EXPECTED_SHA_ENV="$route_sha" CHECK_ASSETS_ENV="$route_check_assets" "$PYTHON_BIN" -c '
+import hashlib
+import os
+import re
+import sys
+
+raw = sys.stdin.buffer.read()
+route_path = os.environ["ROUTE_PATH_ENV"]
+if not raw:
+    print(f"Error: rollback smoke check failed: GET {route_path} returned empty body", file=sys.stderr)
+    sys.exit(1)
+actual = hashlib.sha256(raw).hexdigest()
+expected = os.environ["EXPECTED_SHA_ENV"]
+if actual != expected:
+    print(
+        f"Error: rollback smoke check failed: {route_path} SHA-256 mismatch (expected {expected}, got {actual})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+if os.environ.get("CHECK_ASSETS_ENV") == "1":
+    html = raw.decode("utf-8", errors="replace")
+    for ref in sorted(set(re.findall(r"(?:^|/|[(\s\x22\x27=])(assets/[A-Za-z0-9._/-]+)", html))):
+        print(ref)
+'
+        ); then
+          echo "Error: rollback smoke check failed: GET ${PUBLIC_SITE_URL%/}${route_path} verification failed" >&2
+          return 1
+        fi
+        if [ -n "$route_assets" ]; then
+          while IFS= read -r route_asset; do
+            [ -n "$route_asset" ] || continue
+            if ! "$CURL_BIN" -fsS --max-time 5 -o /dev/null "${PUBLIC_SITE_URL%/}/${route_asset}" 2>/dev/null; then
+              echo "Error: rollback smoke check failed: ${route_path} asset GET ${PUBLIC_SITE_URL%/}/${route_asset} failed" >&2
+              return 1
+            fi
+          done <<< "$route_assets"
+        fi
+      done <<< "$static_route_specs"
+    fi
   fi
 
   return 0
