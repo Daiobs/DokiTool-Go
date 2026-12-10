@@ -64,6 +64,8 @@ export interface BatchQueueItem {
   media: UnifiedMedia | null;
   analysis: BatchMediaAnalysis | null;
   errorMessage: string;
+  errorLocalized?: { zh: string; en: string };
+  errorRawMessage?: string;
   errorCode: string;
   errorStatus?: number;
   errorRetryable?: boolean;
@@ -952,7 +954,9 @@ export function useBatchParser(options: UseBatchParserOptions) {
       let resolvedMedia: UnifiedMedia | null = null;
       let cacheHit = false;
       let helperErrMessage = "";
+      let helperErrLocalized: { zh: string; en: string } | undefined;
       let helperErrCode = "";
+      let helperErrRetryable: boolean | undefined;
       let helperExtAction: "" | "install" | "upgrade" = "";
 
       if (clientAssistedKind === "youtube_helper") {
@@ -1013,6 +1017,7 @@ export function useBatchParser(options: UseBatchParserOptions) {
                   ytHelper.status === "login_required"
                     ? "LOGIN_REQUIRED"
                     : "HELPER_REQUIRED";
+                helperErrRetryable = false;
                 helperExtAction =
                   ytHelper.status === "outdated"
                     ? "upgrade"
@@ -1023,8 +1028,13 @@ export function useBatchParser(options: UseBatchParserOptions) {
               }
               resolvedMedia = media;
             },
-            setError: (msg) => {
+            setError: (msg, _duration, meta) => {
               helperErrMessage = msg;
+              if (meta?.code) helperErrCode = meta.code;
+              if (typeof meta?.retryable === "boolean") {
+                helperErrRetryable = meta.retryable;
+              }
+              if (meta?.localized) helperErrLocalized = meta.localized;
             },
           });
         } else {
@@ -1099,9 +1109,14 @@ export function useBatchParser(options: UseBatchParserOptions) {
           setResult: (media) => {
             resolvedMedia = media;
           },
-          setError: (msg) => {
+          setError: (msg, _duration, meta) => {
             helperErrMessage = msg;
-            helperErrCode = helperExtAction ? "UPSTREAM_BLOCKED" : "";
+            helperErrCode =
+              meta?.code || (helperExtAction ? "UPSTREAM_BLOCKED" : "");
+            if (typeof meta?.retryable === "boolean") {
+              helperErrRetryable = meta.retryable;
+            }
+            if (meta?.localized) helperErrLocalized = meta.localized;
           },
         });
       } else {
@@ -1152,6 +1167,9 @@ export function useBatchParser(options: UseBatchParserOptions) {
       item.status = "failed";
       item.stageText = "";
       item.errorCode = helperErrCode || "PARSE_FAILED";
+      item.errorRetryable = helperErrRetryable;
+      item.errorLocalized = helperErrLocalized;
+      item.errorRawMessage = helperErrMessage || undefined;
       item.errorMessage =
         helperErrMessage ||
         (locale.value === "en"
@@ -1220,6 +1238,8 @@ export function useBatchParser(options: UseBatchParserOptions) {
         typeof errRec?.status === "number" ? errRec.status : undefined;
       item.errorRetryable =
         typeof errRec?.retryable === "boolean" ? errRec.retryable : undefined;
+      item.errorLocalized = undefined;
+      item.errorRawMessage = rawMsg || undefined;
       item.errorMessage = localized;
     } finally {
       syncActiveItemId(currentRun);
@@ -1404,6 +1424,8 @@ export function useBatchParser(options: UseBatchParserOptions) {
     target.media = null;
     target.analysis = null;
     target.errorMessage = "";
+    target.errorLocalized = undefined;
+    target.errorRawMessage = undefined;
     target.errorCode = "";
     target.errorStatus = undefined;
     target.errorRetryable = undefined;
@@ -1428,6 +1450,8 @@ export function useBatchParser(options: UseBatchParserOptions) {
         item.media = null;
         item.analysis = null;
         item.errorMessage = "";
+        item.errorLocalized = undefined;
+        item.errorRawMessage = undefined;
         item.errorCode = "";
         item.errorStatus = undefined;
         item.errorRetryable = undefined;
@@ -1458,6 +1482,38 @@ export function useBatchParser(options: UseBatchParserOptions) {
     items.value = [];
     activeFilter.value = "all";
   }
+
+  function relocalizeItemsForLocale(nextLocale: string): void {
+    const isEnLocale = nextLocale === "en";
+    const i18n = getLoadedParseErrorI18n();
+    for (const item of items.value) {
+      item.platformLabel = resolvePlatformPresentation(
+        item.media?.platform || item.platform,
+        nextLocale,
+      ).label;
+      if (item.status === "failed" || item.status === "timeout") {
+        if (item.errorLocalized) {
+          item.errorMessage = isEnLocale
+            ? item.errorLocalized.en
+            : item.errorLocalized.zh;
+        } else if (i18n && (item.errorRawMessage || item.errorCode)) {
+          const localized = i18n.localizeApiErrorMessage(
+            item.errorRawMessage || "",
+            {
+              code: item.errorCode,
+              status: item.errorStatus,
+              locale: nextLocale,
+            },
+          );
+          if (localized) item.errorMessage = localized;
+        }
+      }
+    }
+  }
+
+  watch(locale, (nextLocale) => {
+    relocalizeItemsForLocale(nextLocale);
+  });
 
   if (getCurrentScope()) {
     onScopeDispose(() => {
@@ -1494,6 +1550,7 @@ export function useBatchParser(options: UseBatchParserOptions) {
     totalExportableResources,
     buildExportText,
     recomputeAnalysisForItems,
+    relocalizeItemsForLocale,
     startBatch,
     stopBatch,
     resumeBatch,

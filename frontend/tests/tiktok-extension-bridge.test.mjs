@@ -106,6 +106,7 @@ test("capabilityHub resolveExecutionPlan blocks browserFetchBlocked without exte
     canDownload: false,
     usesExtension: false,
     requiresUpgradeNotice: true,
+    preActionNotice: "extension_direct_required",
     reason: "extension_direct_required",
   });
 

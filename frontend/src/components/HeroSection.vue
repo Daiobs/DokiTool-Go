@@ -189,9 +189,32 @@ const displayParseError = computed(() => {
 const errorGuidance = computed(() => {
   void parseErrorModulesVersion.value
   if (!props.parseError) return null
+  const isEnLocale = props.locale === 'en'
+  const normalizedCode = String(props.parseErrorCode || '').trim().toUpperCase()
+  if (normalizedCode === 'HELPER_REQUIRED') {
+    return {
+      category: 'extension_required',
+      title: isEnLocale
+        ? props.isMobile
+          ? 'Desktop Chrome Extension Required'
+          : 'Chrome Extension Required'
+        : props.isMobile
+          ? '需使用桌面端 Chrome 扩展'
+          : '需要 Chrome 官方扩展',
+      hint: isEnLocale
+        ? props.isMobile
+          ? 'This platform requires the desktop Chrome/Edge DokiTool extension. Open this link on a computer or view the desktop extension guide.'
+          : 'Install or upgrade the official DokiTool Chrome extension and try again.'
+        : props.isMobile
+          ? '该平台需要桌面端 Chrome/Edge 的 DokiTool 官方扩展，建议在电脑上打开或查看桌面端扩展指南。'
+          : '请先安装或升级 DokiTool Chrome 官方扩展后再试。',
+      retryRecommended: false,
+      openOriginalRecommended: true,
+    }
+  }
   const mod = getLoadedErrorGuidance()
   if (!mod) return null
-  return mod.resolveErrorGuidance({
+  const base = mod.resolveErrorGuidance({
     code: props.parseErrorCode,
     status: props.parseErrorStatus,
     message: props.parseError,
@@ -202,6 +225,20 @@ const errorGuidance = computed(() => {
     extensionAction: props.extensionAction || '',
     platformMismatch: props.platformMismatch,
   })
+  if (
+    props.isMobile &&
+    (normalizedCode === 'UPSTREAM_BLOCKED' ||
+      props.extensionAction === 'install' ||
+      props.extensionAction === 'upgrade')
+  ) {
+    return {
+      ...base,
+      hint: isEnLocale
+        ? 'Direct server access is currently restricted and cooperative parsing requires desktop Chrome/Edge with the DokiTool extension. Open this link on a computer or try again later.'
+        : '当前服务端访问受限，协同解析需在桌面端 Chrome/Edge 使用 DokiTool 官方扩展；建议在电脑上打开或稍后重试。',
+    }
+  }
+  return base
 })
 
 const safeOriginalErrorUrl = computed(() => {
@@ -400,6 +437,7 @@ const selectPlatform = (tab) => {
                   platformMismatch ||
                   extensionAction === 'install' ||
                   extensionAction === 'upgrade' ||
+                  parseErrorCode === 'HELPER_REQUIRED' ||
                   (errorGuidance?.retryRecommended && safeOriginalErrorUrl) ||
                   (errorGuidance?.openOriginalRecommended && safeOriginalErrorUrl)
                 "
@@ -417,7 +455,11 @@ const selectPlatform = (tab) => {
                   <span>{{ getContent(locale).switchAllRetry }}</span>
                 </button>
                 <button
-                  v-else-if="extensionAction === 'install' || extensionAction === 'upgrade'"
+                  v-else-if="
+                    extensionAction === 'install' ||
+                    extensionAction === 'upgrade' ||
+                    parseErrorCode === 'HELPER_REQUIRED'
+                  "
                   type="button"
                   data-testid="parse-error-extension-btn"
                   :disabled="!isReady || isLoading"

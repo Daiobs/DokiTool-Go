@@ -549,8 +549,10 @@ const downloadExternalMedia = forwardDownloadAction("downloadExternalMedia");
 const handleDownloadBatchMedia = async ({
   media,
   selection,
+  itemSelections,
   preferExtensionDirect,
   extensionOnly,
+  onOutcome,
   onDone,
 }) => {
   void loadDownloadCard().catch(() => {});
@@ -559,8 +561,10 @@ const handleDownloadBatchMedia = async ({
     accepted = Boolean(
       await downloadExternalMedia(media, {
         selection,
+        itemSelections,
         preferExtensionDirect,
         extensionOnly,
+        onOutcome,
       }),
     );
   } catch {
@@ -1518,6 +1522,7 @@ onUnmounted(() => {
           :result-version="videoStore.resultVersion"
           :is-downloading="isDownloading"
           :has-downloads="hasDownloads"
+          :is-mobile="isMobile"
           :locale="locale"
           :selection="selectionRef"
           :format-number="formatNumber"

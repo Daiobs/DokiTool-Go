@@ -284,6 +284,7 @@ export function useVideoParser(options: {
   type ParseErrorSource =
     | { kind: "none" }
     | { kind: "message"; message: ParseLocalizedMessage }
+    | { kind: "bilingual"; zh: string; en: string }
     | {
         kind: "api";
         rawMessage: string;
@@ -318,6 +319,9 @@ export function useVideoParser(options: {
       if (src.kind === "message") {
         if (i18n) return i18n.formatParseErrorMessage(src.message, curLocale);
         return curLocale === "en" ? "Parse failed" : "解析失败";
+      }
+      if (src.kind === "bilingual") {
+        return curLocale === "en" ? src.en : src.zh;
       }
       if (src.isMismatch) {
         return curLocale === "en"
@@ -487,11 +491,27 @@ export function useVideoParser(options: {
         }
       },
       setResult: (media) => videoStore.setResult(media),
-      setError: (msg, duration) => {
-        if (!parseErrorCode.value && /验证|登录|login/i.test(msg)) {
+      setError: (msg, duration, meta) => {
+        if (meta?.code) {
+          parseErrorCode.value = meta.code;
+        } else if (
+          !parseErrorCode.value &&
+          /验证|登录|login|sign[- ]?in|verification/i.test(msg)
+        ) {
           parseErrorCode.value = "LOGIN_REQUIRED";
         }
-        parseError.value = msg;
+        if (typeof meta?.retryable === "boolean") {
+          parseErrorRetryable.value = meta.retryable;
+        }
+        if (meta?.localized) {
+          parseErrorSource.value = {
+            kind: "bilingual",
+            zh: meta.localized.zh,
+            en: meta.localized.en,
+          };
+        } else {
+          parseError.value = msg;
+        }
         showToast(msg, "error", duration);
       },
     });
@@ -545,18 +565,31 @@ export function useVideoParser(options: {
         }
       },
       setResult: (media) => videoStore.setResult(media),
-      setError: (msg, duration) => {
-        if (!parseErrorCode.value) {
+      setError: (msg, duration, meta) => {
+        if (meta?.code) {
+          parseErrorCode.value = meta.code;
+        } else if (!parseErrorCode.value) {
           if (
             extensionErrorAction.value ||
             /服务端访问受限|服务端直连访问受限|access is currently restricted/i.test(msg)
           ) {
             parseErrorCode.value = "UPSTREAM_BLOCKED";
-          } else if (/验证|登录|login/i.test(msg)) {
+          } else if (/验证|登录|login|sign[- ]?in|verification/i.test(msg)) {
             parseErrorCode.value = "LOGIN_REQUIRED";
           }
         }
-        parseError.value = msg;
+        if (typeof meta?.retryable === "boolean") {
+          parseErrorRetryable.value = meta.retryable;
+        }
+        if (meta?.localized) {
+          parseErrorSource.value = {
+            kind: "bilingual",
+            zh: meta.localized.zh,
+            en: meta.localized.en,
+          };
+        } else {
+          parseError.value = msg;
+        }
         showToast(msg, "error", duration);
       },
     });

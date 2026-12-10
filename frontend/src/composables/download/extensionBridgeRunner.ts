@@ -412,6 +412,36 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
           ) {
             return await params.onBridgeUnavailable();
           }
+          if (enq.code === "UNSUPPORTED_ACTION") {
+            markExtensionUpgradeRequired(
+              id,
+              enq.code,
+              fallbackInstalledVersion,
+            );
+            return false;
+          }
+          if (
+            enq.code === "NO_CHROME_RUNTIME" ||
+            enq.code === "EXTENSION_UNAVAILABLE"
+          ) {
+            const toastKey =
+              params.missingCapabilityToastKey ?? "toast_install_ext_first";
+            const msg = t(toastKey);
+            videoStore.updateDownload(id, {
+              status: "failed",
+              statusText: t("status_ext_failed"),
+              statusMessage: createLocalizedMessage("status_ext_failed"),
+              extPhase: "failed",
+              extErrorCode: enq.code,
+              error: msg,
+              errorMessage: createLocalizedMessage(toastKey),
+              speed: 0,
+              abortController: null,
+            });
+            showToast(msg, "warning", 6000);
+            onRequireExtension?.();
+            return false;
+          }
           if (enq.code === "UNWHITELISTED_CDN") {
             const payloadRoutes = extractPayloadCandidateRoutes(payload);
             if (
@@ -564,7 +594,7 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
         snapshot,
         retryId,
         ...initialSpec,
-        verifyRequiredCapability: initialSpec.payload.kind === "hls_download",
+        verifyRequiredCapability: true,
         autoRefreshUsed: Boolean(options?.autoRefreshUsed),
         enqueueOptions: options,
       });
@@ -644,7 +674,7 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
           retryId: id,
           controller,
           ...freshSpec,
-          verifyRequiredCapability: freshSpec.payload.kind === "hls_download",
+          verifyRequiredCapability: true,
           autoRefreshUsed: true,
           enqueueOptions: options,
         });

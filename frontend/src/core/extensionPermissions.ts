@@ -54,8 +54,50 @@ export const EXTENSION_DECLARED_PERMISSIONS: readonly ExtensionPermissionEntry[]
     {
       name: "declarativeNetRequestWithHostAccess",
       purposeZh:
-        "仅对扩展自身发起的防盗链媒体下载请求附加来源头，绝不影响日常网页浏览。",
+        "全部 11 条 DNR 规则（1001–1011）均锁定为扩展自身发起，主动剥离 Cookie，仅作用于防盗链媒体下载与零 Cookie YouTube/TikTok 解析请求，绝不影响日常网页浏览。",
       purposeEn:
-        "Applies strict Referer/Origin headers exclusively to extension-initiated media downloads (never to normal browsing).",
+        "All 11 scoped DNR rules (1001–1011) are initiator-locked to the extension, strip cookies, and apply exclusively to extension-initiated media downloads and zero-cookie YouTube/TikTok parse requests (never to normal browsing).",
     },
   ]);
+
+export type DesktopGuideOs = "macos" | "windows";
+
+/**
+ * Pure SSR-safe desktop OS detector for `/extension/` install & upgrade guides.
+ * Always defaults to `"windows"` when `navigator` is unavailable (SSR) or on
+ * non-macOS systems so SSR HTML and initial client render stay deterministic.
+ */
+export function detectDesktopGuideOs(
+  nav?: {
+    platform?: string;
+    userAgent?: string;
+    userAgentData?: { platform?: string; mobile?: boolean };
+  } | null,
+): DesktopGuideOs {
+  const source =
+    nav !== undefined
+      ? nav
+      : typeof navigator !== "undefined"
+        ? (navigator as {
+            platform?: string;
+            userAgent?: string;
+            userAgentData?: { platform?: string; mobile?: boolean };
+          })
+        : null;
+  if (!source) return "windows";
+  const uadPlatform = String(source.userAgentData?.platform || "").toLowerCase();
+  if (uadPlatform) {
+    return uadPlatform.includes("mac") && !source.userAgentData?.mobile
+      ? "macos"
+      : "windows";
+  }
+  const ua = String(source.userAgent || "");
+  if (/\b(?:iphone|ipad|ipod|android)\b/i.test(ua)) {
+    return "windows";
+  }
+  const platform = String(source.platform || "").toLowerCase();
+  if (platform.includes("mac") || /\bmacintosh\b|\bmac os x\b/i.test(ua)) {
+    return "macos";
+  }
+  return "windows";
+}

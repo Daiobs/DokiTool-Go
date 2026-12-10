@@ -78,6 +78,7 @@ const props = defineProps({
   selection: Object,
   isDownloading: Boolean,
   hasDownloads: { type: Boolean, default: false },
+  isMobile: { type: Boolean, default: undefined },
   resolvingIds: Object,
   formatNumber: Function,
   formatDuration: Function,
@@ -195,9 +196,12 @@ const isYouTubeHelperInstallRequired = computed(
 const isClientMounted = ref(false);
 const ytHelperModalDismissed = ref(false);
 const imageModalOpen = ref(false);
+const effectiveIsMobile = computed(() =>
+  props.isMobile !== undefined ? Boolean(props.isMobile) : isMobileBrowser(),
+);
 const ytHelperModalOpen = computed(
   () =>
-    !isMobileBrowser() &&
+    !effectiveIsMobile.value &&
     isYouTubeHelperInstallRequired.value &&
     !ytHelperModalDismissed.value,
 );
@@ -260,8 +264,7 @@ const activeVariant = computed(() =>
         )
       : null,
 );
-const activeSplitMuxSpec = computed(() =>
-  canExtensionDashMux.value &&
+const activePotentialSplitMuxSpec = computed(() =>
   currentItem.value?.type === "video" &&
   readyItem(currentItem.value) &&
   activeVariant.value &&
@@ -276,6 +279,9 @@ const activeSplitMuxSpec = computed(() =>
         currentItem.value.id,
       )
     : null,
+);
+const activeSplitMuxSpec = computed(() =>
+  canExtensionDashMux.value ? activePotentialSplitMuxSpec.value : null,
 );
 const isActiveExtensionDashMux = computed(() =>
   Boolean(
@@ -612,6 +618,7 @@ const galleryBatchHint = computed(() => {
     return formatPreActionNoticeMessage("cors_manual_save", props.locale, {
       isExtensionConnected: false,
       whitelistedForExtension: traits.whitelistedForExtension,
+      isMobile: effectiveIsMobile.value,
     });
   }
   if (galleryZipDecision.value.eligible) return "";
@@ -663,13 +670,32 @@ const activeExecutionPlan = computed(() => {
   if (!hasVideo.value || !currentItem.value || isYouTubeHelperBlocked.value) {
     return null;
   }
-  const tVal = target.value;
-  if (!tVal) return null;
   const env = {
     extensionConnected: isExtensionConnected.value,
     extensionVersion: extensionBridgeState.value.version,
     extensionCapabilities: extensionBridgeState.value.capabilities,
   };
+  if (
+    activeVariant.value &&
+    readyVariant(activeVariant.value) &&
+    activeVariant.value.delivery.kind === "mux"
+  ) {
+    const whitelistedForExtension =
+      resolveWhitelistedExtensionMuxSpec(activeVariant.value, context) !== null;
+    return {
+      plan: resolveExecutionPlan(
+        {
+          deliveryKind: "mux",
+          requiresClientSession: Boolean(youtubeHelper.value),
+          whitelistedForExtension,
+        },
+        env,
+      ),
+      whitelistedForExtension,
+    };
+  }
+  const tVal = target.value;
+  if (!tVal) return null;
   if (tVal.kind === "file") {
     const traits = inspectDirectFileExtensionTraits({
       routes: tVal.routes,
@@ -677,12 +703,20 @@ const activeExecutionPlan = computed(() => {
       context,
       item: currentItem.value,
     });
+    const hasSplitMuxPair = Boolean(
+      activeYouTubeMuxPair.value || activePotentialSplitMuxSpec.value,
+    );
+    const whitelistedForExtension =
+      activePotentialSplitMuxSpec.value !== null
+        ? true
+        : traits.whitelistedForExtension;
     return {
       plan: resolveExecutionPlan(
         {
           deliveryKind: "file",
+          hasSplitMuxPair,
           requiresClientSession: Boolean(youtubeHelper.value),
-          whitelistedForExtension: traits.whitelistedForExtension,
+          whitelistedForExtension,
           browserFetchBlocked: traits.browserFetchBlocked,
           requiresRefererOrBlockedFetch: traits.requiresRefererOrBlockedFetch,
           corsBlockedDirect: traits.corsBlockedDirect,
@@ -692,7 +726,7 @@ const activeExecutionPlan = computed(() => {
         },
         env,
       ),
-      whitelistedForExtension: traits.whitelistedForExtension,
+      whitelistedForExtension,
     };
   }
   if (
@@ -787,9 +821,13 @@ const preActionDeliveryHint = computed(() => {
     const parts = [];
     if (batch.blockedExtCount > 0) {
       parts.push(
-        en
-          ? `${batch.blockedExtCount} referer-protected item${batch.blockedExtCount > 1 ? "s" : ""} (requires Chrome extension)`
-          : `${batch.blockedExtCount} 项受防盗链保护视频（需 Chrome 扩展直下）`,
+        effectiveIsMobile.value
+          ? en
+            ? `${batch.blockedExtCount} referer-protected item${batch.blockedExtCount > 1 ? "s" : ""} (requires desktop Chrome extension)`
+            : `${batch.blockedExtCount} 项受防盗链保护视频（需桌面端 Chrome 扩展直下）`
+          : en
+            ? `${batch.blockedExtCount} referer-protected item${batch.blockedExtCount > 1 ? "s" : ""} (requires Chrome extension)`
+            : `${batch.blockedExtCount} 项受防盗链保护视频（需 Chrome 扩展直下）`,
       );
     }
     if (batch.corsManualCount > 0) {
@@ -831,6 +869,7 @@ const preActionDeliveryHint = computed(() => {
   return formatPreActionNoticeMessage(entry.plan.preActionNotice, props.locale, {
     isExtensionConnected: isExtensionConnected.value,
     whitelistedForExtension: entry.whitelistedForExtension,
+    isMobile: effectiveIsMobile.value,
   });
 });
 const preActionOfferExtension = computed(() =>
@@ -1111,6 +1150,11 @@ const playerQualityTagText = computed(() => {
 });
 const primaryDownloadLabel = computed(() => {
   if (isActiveRefererProtectedVideo.value && !needsQualitySelection.value) {
+    if (!isExtensionConnected.value && effectiveIsMobile.value) {
+      return props.locale === "en"
+        ? "Desktop Extension Required"
+        : "需桌面端扩展下载";
+    }
     return t(
       props.locale,
       isExtensionConnected.value
@@ -1654,6 +1698,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
         <ResultVideoStageCard
           :has-video="Boolean(hasVideo)"
           :is-multi="Boolean(isMulti)"
+          :is-mobile="effectiveIsMobile"
           :align-details="hasDetailsBaseline"
           :locale="locale"
           :platform="resultData?.platform"
@@ -1720,6 +1765,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
           v-if="hasImages"
           :image-items="imageItems"
           :locale="locale"
+          :is-mobile="effectiveIsMobile"
           :selection="selection"
           :result-version="resultVersion"
           :suspend-keys="false"
@@ -1738,6 +1784,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
           v-if="hasLivePhotos"
           :live-items="liveItems"
           :locale="locale"
+          :is-mobile="effectiveIsMobile"
           :selection="selection"
           :result-version="resultVersion"
           :safe-image-url="safeImageUrl"
@@ -1759,6 +1806,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
         v-model:active-tab="activeTab"
         :result-data="resultData"
         :locale="locale"
+        :is-mobile="effectiveIsMobile"
         :current-item="currentItem"
         :active-variant="activeVariant"
         :metadata="metadata"
@@ -1812,7 +1860,13 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
         data-extension-install-cta
         @click="emit('open-extension')"
       >
-        {{ t(locale, "extInstallHintCta") }}
+        {{
+          effectiveIsMobile
+            ? locale === "en"
+              ? "Desktop Chrome Extension Guide"
+              : "查看桌面端扩展指南"
+            : t(locale, "extInstallHintCta")
+        }}
       </button>
     </div>
 

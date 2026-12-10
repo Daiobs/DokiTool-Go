@@ -44,7 +44,13 @@ import {
 } from "./extensionRelease";
 import { selectYouTubeMuxPair } from "../utils/youtube/muxSelector.js";
 
-export type BatchMediaKind = "video" | "image" | "album" | "live_photo" | "audio";
+export type BatchMediaKind =
+  | "video"
+  | "image"
+  | "album"
+  | "live_photo"
+  | "audio"
+  | "mixed";
 
 export type BatchDeliveryMode =
   | "direct_web"
@@ -68,6 +74,8 @@ export interface BatchMediaAnalysis {
   hasVideo: boolean;
   hasImage: boolean;
   itemCount: number;
+  readyItemCount: number;
+  unavailableItemCount: number;
   videoCount: number;
   imageCount: number;
   livePhotoCount: number;
@@ -79,10 +87,44 @@ export interface BatchMediaAnalysis {
   canDirectWebDownload: boolean;
   canExtensionDownload: boolean;
   requiresExtension: boolean;
+  extensionEligibleCount: number;
+  extensionSkippedLivePhotoCount: number;
+  extensionRequiredItemCount: number;
+  exportOmittedReadyCount: number;
+  refererProtectedExportCount: number;
   primaryItem: MediaItem | null;
   primarySelection: MediaSelection | null;
+  itemSelections: Record<string, MediaSelection>;
   exportResources: BatchExportResource[];
   primaryDirectUrl: string;
+}
+
+/**
+ * Picks the canonical primary item for a batch work.
+ * Prefers `default_item_id` when it is ready or deferred, then falls back to
+ * the first ready or deferred item before unavailable placeholders so display
+ * metadata and download delivery never disagree when `items[0]` is unavailable.
+ */
+export function pickPrimaryBatchItem(media: UnifiedMedia): MediaItem | null {
+  if (!media || !Array.isArray(media.items) || media.items.length === 0) {
+    return null;
+  }
+  const defaultItem = media.default_item_id
+    ? media.items.find((it) => it.id === media.default_item_id)
+    : undefined;
+  if (
+    defaultItem &&
+    (readyItem(defaultItem) || defaultItem.state === "deferred")
+  ) {
+    return defaultItem;
+  }
+  return (
+    media.items.find(readyItem) ??
+    media.items.find((it) => it.state === "deferred") ??
+    defaultItem ??
+    media.items[0] ??
+    null
+  );
 }
 
 export interface BatchAnalyzeOptions {
@@ -522,15 +564,17 @@ function collectExportResources(
   title: string,
   options: BatchAnalyzeOptions,
   ytHelper?: YouTubeHelperState,
-): BatchExportResource[] {
+): { resources: BatchExportResource[]; omittedReadyCount: number } {
   const apiContext: TargetContext = { apiOrigin: options.apiOrigin };
   const resources: BatchExportResource[] = [];
   const seen = new Set<string>();
   const total = media.items.length;
   const attachments = media.attachments ?? [];
+  let omittedReadyCount = 0;
 
   media.items.forEach((item, idx) => {
     if (!readyItem(item)) return;
+    const beforeCount = resources.length;
     const readyVariants = item.variants.filter(readyVariant);
     const picked = selectBestBatchVariant(
       item,
@@ -557,6 +601,7 @@ function collectExportResources(
           browserDirect: src.browser_fetch !== "blocked",
         });
       }
+      if (resources.length === beforeCount) omittedReadyCount++;
       return;
     }
 
@@ -658,10 +703,12 @@ function collectExportResources(
     }
 
     const fallback = getDefaultDownloadTarget(item, apiContext);
-    tryPushDirectFileTarget(fallback);
+    if (!tryPushDirectFileTarget(fallback) && resources.length === beforeCount) {
+      omittedReadyCount++;
+    }
   });
 
-  return resources;
+  return { resources, omittedReadyCount };
 }
 
 export function analyzeBatchMedia(
@@ -671,28 +718,71 @@ export function analyzeBatchMedia(
   const ytHelper = (media.extra as Record<string, unknown> | undefined)
     ?.youtube_helper as YouTubeHelperState | undefined;
 
-  const primaryItem =
-    media.items.find((it) => it.id === media.default_item_id) ??
-    media.items.find(readyItem) ??
-    media.items[0] ??
-    null;
+  const primaryItem = pickPrimaryBatchItem(media);
+  const attachments = media.attachments ?? [];
 
   let videoCount = 0;
   let imageCount = 0;
   let livePhotoCount = 0;
   let audioCount = 0;
+  let readyItemCount = 0;
+  let extensionEligibleCount = 0;
+  let extensionSkippedLivePhotoCount = 0;
+  let extensionRequiredItemCount = 0;
+  let extensionReadyItemCount = 0;
+  let directWebItemCount = 0;
+  const itemSelections: Record<string, MediaSelection> = {};
+  const pickedByItemId = new Map<
+    string,
+    ReturnType<typeof selectBestBatchVariant>
+  >();
+
   for (const item of media.items) {
     if (item.type === "video") videoCount++;
     else if (item.type === "image") imageCount++;
     else if (item.type === "live_photo") livePhotoCount++;
     else if (item.type === "audio") audioCount++;
+
+    if (readyItem(item)) {
+      const itemPick = selectBestBatchVariant(
+        item,
+        attachments,
+        options,
+        ytHelper,
+      );
+      pickedByItemId.set(item.id, itemPick);
+      if (itemPick.selection) {
+        itemSelections[item.id] = itemPick.selection;
+      }
+      if (itemPick.variant) {
+        readyItemCount++;
+        if (item.type === "live_photo") {
+          extensionSkippedLivePhotoCount++;
+        } else if (itemPick.canExtensionDirect) {
+          extensionEligibleCount++;
+        }
+        if (!itemPick.needsExtension) {
+          directWebItemCount++;
+        } else if (itemPick.extensionReady) {
+          extensionReadyItemCount++;
+        } else {
+          extensionRequiredItemCount++;
+        }
+      }
+    } else if (item.state === "deferred") {
+      readyItemCount++;
+      directWebItemCount++;
+    }
   }
-  const subtitleCount = (media.attachments ?? []).filter(
+  const unavailableItemCount = Math.max(0, media.items.length - readyItemCount);
+  const subtitleCount = attachments.filter(
     (att) => att.role === "subtitle",
   ).length;
 
   let primaryKind: BatchMediaKind = "video";
-  if (videoCount > 0) {
+  if (videoCount > 0 && (imageCount > 0 || livePhotoCount > 0)) {
+    primaryKind = "mixed";
+  } else if (videoCount > 0) {
     primaryKind = "video";
   } else if (imageCount > 0 && livePhotoCount > 0) {
     primaryKind = "album";
@@ -716,61 +806,54 @@ export function analyzeBatchMedia(
     fallback: media.content_id || media.platform || "media",
   });
 
-  const picked = primaryItem
-    ? selectBestBatchVariant(
-        primaryItem,
-        media.attachments ?? [],
-        options,
-        ytHelper,
-      )
-    : {
-        selection: null,
-        variant: null,
-        needsExtension: false,
-        extensionReady: false,
-        canExtensionDirect: false,
-      };
+  const picked =
+    (primaryItem ? pickedByItemId.get(primaryItem.id) : undefined) ?? {
+      selection: null,
+      variant: null,
+      needsExtension: false,
+      extensionReady: false,
+      canExtensionDirect: false,
+    };
 
   const durationMs =
-    (picked.variant?.metadata?.duration_ms ?? primaryItem?.duration_ms ?? 0);
+    picked.variant?.metadata?.duration_ms ?? primaryItem?.duration_ms ?? 0;
   const durationSec =
-    Number.isFinite(durationMs) && durationMs > 0 ? Math.round(durationMs / 1000) : 0;
+    Number.isFinite(durationMs) && durationMs > 0
+      ? Math.round(durationMs / 1000)
+      : 0;
 
   let deliveryMode: BatchDeliveryMode = "unavailable";
-  if (primaryItem && readyItem(primaryItem) && picked.variant) {
-    if (!picked.needsExtension) {
-      deliveryMode = "direct_web";
-    } else if (picked.extensionReady) {
+  if (readyItemCount > 0) {
+    if (
+      directWebItemCount === 0 &&
+      extensionReadyItemCount === 0 &&
+      extensionRequiredItemCount > 0
+    ) {
+      deliveryMode = "extension_required";
+    } else if (
+      primaryItem &&
+      readyItem(primaryItem) &&
+      picked.variant &&
+      picked.needsExtension &&
+      picked.extensionReady
+    ) {
+      deliveryMode = "extension_ready";
+    } else if (directWebItemCount === 0 && extensionReadyItemCount > 0) {
       deliveryMode = "extension_ready";
     } else {
-      deliveryMode = "extension_required";
+      deliveryMode = "direct_web";
     }
-  } else if (primaryItem?.state === "deferred") {
-    deliveryMode = "direct_web";
   }
 
-  const isAlbumWork =
-    media.items.length > 1 &&
-    media.items.every(
-      (it) => it.type === "image" || it.type === "live_photo",
-    );
   const canExtensionDownload =
-    options.extensionConnected &&
-    (isAlbumWork
-      ? media.items.some(
-          (it) =>
-            it.type !== "live_photo" &&
-            selectBestBatchVariant(
-              it,
-              media.attachments ?? [],
-              options,
-              ytHelper,
-            ).canExtensionDirect,
-        )
-      : picked.canExtensionDirect);
+    options.extensionConnected && extensionEligibleCount > 0;
 
-  const exportResources = collectExportResources(media, title, options, ytHelper);
+  const { resources: exportResources, omittedReadyCount: exportOmittedReadyCount } =
+    collectExportResources(media, title, options, ytHelper);
   const primaryDirectUrl = exportResources[0]?.url ?? "";
+  const refererProtectedExportCount = exportResources.filter(
+    (res) => !res.browserDirect,
+  ).length;
 
   return {
     title,
@@ -780,6 +863,8 @@ export function analyzeBatchMedia(
     hasVideo: videoCount > 0 || livePhotoCount > 0,
     hasImage: imageCount > 0 || livePhotoCount > 0,
     itemCount: media.items.length,
+    readyItemCount,
+    unavailableItemCount,
     videoCount,
     imageCount,
     livePhotoCount,
@@ -791,8 +876,14 @@ export function analyzeBatchMedia(
     canDirectWebDownload: deliveryMode === "direct_web",
     canExtensionDownload,
     requiresExtension: deliveryMode === "extension_required",
+    extensionEligibleCount,
+    extensionSkippedLivePhotoCount,
+    extensionRequiredItemCount,
+    exportOmittedReadyCount,
+    refererProtectedExportCount,
     primaryItem,
     primarySelection: picked.selection,
+    itemSelections,
     exportResources,
     primaryDirectUrl,
   };

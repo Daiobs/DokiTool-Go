@@ -52,6 +52,23 @@ const WEB_ZIP_CONCURRENCY = 6;
 const WEB_ZIP_MAX_WINDOW_BYTES = 16 * 1024 * 1024; // 16 MiB bounded in-flight window
 const WEB_ZIP_STREAM_CHUNK_BYTES = 256 * 1024;
 
+export interface ExternalMediaDownloadOutcome {
+  totalItems: number;
+  readyItems: number;
+  queuedCount: number;
+  skippedLivePhotoCount: number;
+  skippedUnavailableCount: number;
+  skippedUnsupportedCount: number;
+  viaZip: boolean;
+  deduped?: boolean;
+}
+
+type HandoffBatchSummary = {
+  queuedCount: number;
+  skippedLivePhotoCount: number;
+  skippedUnsupportedCount: number;
+};
+
 type StreamingArchiveBuilder = (
   signal: AbortSignal,
   progress: (done: number, total: number) => void,
@@ -1099,6 +1116,7 @@ export function createPublicDownloadActions(deps: {
       extensionOnlyHandoff?: boolean;
       preferExtensionDirect?: boolean;
       resolvedExtensionConnected?: boolean;
+      onHandoffSummary?: (summary: HandoffBatchSummary) => void;
     },
   ): Promise<boolean> {
     if (!decision.canOfferExtensionFallback) {
@@ -1108,6 +1126,11 @@ export function createPublicDownloadActions(deps: {
         "toast",
       );
       if (msg) showToast(msg, "warning", 5000);
+      handoffOptions?.onHandoffSummary?.({
+        queuedCount: 0,
+        skippedLivePhotoCount: 0,
+        skippedUnsupportedCount: snapshots.length,
+      });
       return false;
     }
     const extConnected =
@@ -1119,15 +1142,26 @@ export function createPublicDownloadActions(deps: {
     if (extConnected) {
       if (handoffOptions?.extensionOnlyHandoff) {
         let acceptedCount = 0;
+        let skippedLivePhotoCount = 0;
+        let skippedUnsupportedCount = 0;
         for (const snapshot of snapshots) {
-          if (snapshot.item.type === "live_photo") continue;
+          if (snapshot.item.type === "live_photo") {
+            skippedLivePhotoCount += 1;
+            continue;
+          }
           const ok = await enqueueItem(snapshot, undefined, false, {
             preferExtensionDirect: true,
             extensionOnly: true,
           });
           if (ok) acceptedCount += 1;
+          else skippedUnsupportedCount += 1;
         }
-        const skippedCount = snapshots.length - acceptedCount;
+        handoffOptions.onHandoffSummary?.({
+          queuedCount: acceptedCount,
+          skippedLivePhotoCount,
+          skippedUnsupportedCount,
+        });
+        const skippedCount = skippedLivePhotoCount + skippedUnsupportedCount;
         if (acceptedCount > 0) {
           const baseMsg = formatWebZipBlockedMessage(
             decision.reason,
@@ -1159,16 +1193,30 @@ export function createPublicDownloadActions(deps: {
         "info",
         4000,
       );
+      let queuedCount = 0;
+      let skippedUnsupportedCount = 0;
       for (const snapshot of snapshots) {
-        await enqueueItem(snapshot);
+        const ok = await enqueueItem(snapshot);
+        if (ok) queuedCount += 1;
+        else skippedUnsupportedCount += 1;
       }
-      return true;
+      handoffOptions?.onHandoffSummary?.({
+        queuedCount,
+        skippedLivePhotoCount: 0,
+        skippedUnsupportedCount,
+      });
+      return queuedCount > 0;
     }
     showToast(
       formatWebZipBlockedMessage(decision.reason, getLocale(), "toast"),
       "warning",
       5000,
     );
+    handoffOptions?.onHandoffSummary?.({
+      queuedCount: 0,
+      skippedLivePhotoCount: 0,
+      skippedUnsupportedCount: snapshots.length,
+    });
     onRequireExtension?.();
     return false;
   }
@@ -1181,10 +1229,14 @@ export function createPublicDownloadActions(deps: {
       extensionOnlyHandoff?: boolean;
       preferExtensionDirect?: boolean;
       batchIntent?: string;
+      onHandoffSummary?: (summary: HandoffBatchSummary) => void;
+      onZipArchiveAccepted?: () => void;
+      onDeduped?: () => void;
     },
   ): Promise<boolean> {
     const key = zipBatchKey(snapshots, handoffOptions?.batchIntent);
     if (activeZipPreflights.has(key)) {
+      handoffOptions?.onDeduped?.();
       return false;
     }
     activeZipPreflights.add(key);
@@ -1198,6 +1250,7 @@ export function createPublicDownloadActions(deps: {
             : Boolean(handoffOptions?.preferExtensionDirect);
           if (!resolvedExtensionConnected) {
             await archiveItems(snapshots, zipName, undefined, externalWorkItems);
+            handoffOptions?.onZipArchiveAccepted?.();
             return true;
           }
         }
@@ -1209,6 +1262,7 @@ export function createPublicDownloadActions(deps: {
         });
       }
       await archiveItems(snapshots, zipName, undefined, externalWorkItems);
+      handoffOptions?.onZipArchiveAccepted?.();
       return true;
     } finally {
       activeZipPreflights.delete(key);
@@ -1509,8 +1563,10 @@ export function createPublicDownloadActions(deps: {
     media: UnifiedMedia,
     options?: {
       selection?: MediaSelection | null;
+      itemSelections?: Record<string, MediaSelection | null | undefined>;
       preferExtensionDirect?: boolean;
       extensionOnly?: boolean;
+      onOutcome?: (outcome: ExternalMediaDownloadOutcome) => void;
     },
   ): Promise<boolean> {
     if (
@@ -1522,16 +1578,37 @@ export function createPublicDownloadActions(deps: {
       return false;
     }
     const ver = versionForExternalMedia(media);
-    const primaryItem =
-      media.items.find((it) => it.id === media.default_item_id) ??
-      media.items[0];
-    if (!primaryItem) return false;
+    const deliverableItems = media.items.filter(
+      (it) => readyItem(it) || it.state === "deferred",
+    );
+    const skippedUnavailableCount =
+      media.items.length - deliverableItems.length;
 
-    const isAlbumWork =
-      media.items.length > 1 &&
-      media.items.every(
-        (it) => it.type === "image" || it.type === "live_photo",
-      );
+    if (deliverableItems.length === 0) {
+      options?.onOutcome?.({
+        totalItems: media.items.length,
+        readyItems: 0,
+        queuedCount: 0,
+        skippedLivePhotoCount: 0,
+        skippedUnavailableCount: media.items.length,
+        skippedUnsupportedCount: 0,
+        viaZip: false,
+      });
+      if (!options?.extensionOnly) {
+        showToast(t("toast_no_downloadable_items"), "warning");
+      }
+      return false;
+    }
+
+    const defaultDeliverable = media.default_item_id
+      ? deliverableItems.find((it) => it.id === media.default_item_id)
+      : undefined;
+    const primaryItem = defaultDeliverable ?? deliverableItems[0];
+
+    const selectionForItem = (item: MediaItem): MediaSelection | null =>
+      options?.itemSelections?.[item.id] ??
+      (item.id === primaryItem.id ? options?.selection : null) ??
+      defaultPairChoiceFor(item);
 
     const enqueueOpts =
       options?.preferExtensionDirect || options?.extensionOnly
@@ -1541,54 +1618,148 @@ export function createPublicDownloadActions(deps: {
           }
         : undefined;
 
-    if (isAlbumWork && options?.extensionOnly) {
-      let accepted = false;
-      for (const it of media.items) {
-        if (it.type === "live_photo") continue;
+    if (options?.extensionOnly) {
+      let queuedCount = 0;
+      let skippedLivePhotoCount = 0;
+      let skippedUnsupportedCount = 0;
+      for (const it of deliverableItems) {
+        if (it.type === "live_photo") {
+          skippedLivePhotoCount += 1;
+          continue;
+        }
         const ok = await enqueueItem(
-          snapshotFromMedia(media, it, null, ver),
+          snapshotFromMedia(media, it, selectionForItem(it), ver),
           undefined,
           false,
           { preferExtensionDirect: true, extensionOnly: true },
         );
-        if (ok) accepted = true;
+        if (ok) queuedCount += 1;
+        else skippedUnsupportedCount += 1;
       }
-      return accepted;
+      options.onOutcome?.({
+        totalItems: media.items.length,
+        readyItems: deliverableItems.length,
+        queuedCount,
+        skippedLivePhotoCount,
+        skippedUnavailableCount,
+        skippedUnsupportedCount,
+        viaZip: false,
+      });
+      return queuedCount > 0;
     }
 
-    if (isAlbumWork) {
-      const snapshots = media.items.map((it) =>
-        snapshotFromMedia(media, it, defaultPairChoiceFor(it), ver),
+    const isAlbumWork =
+      deliverableItems.length > 1 &&
+      deliverableItems.every(
+        (it) => it.type === "image" || it.type === "live_photo",
       );
-      return runZipOrGuard(
+
+    if (isAlbumWork) {
+      const snapshots = deliverableItems.map((it) =>
+        snapshotFromMedia(media, it, selectionForItem(it), ver),
+      );
+      let handoffSummary: HandoffBatchSummary | null = null;
+      let zipAccepted = false;
+      let deduped = false;
+      const accepted = await runZipOrGuard(
         snapshots,
         archiveFilenameFor(media, snapshots),
-        media.items,
+        deliverableItems,
         {
           extensionOnlyHandoff: true,
           preferExtensionDirect: Boolean(options?.preferExtensionDirect),
           batchIntent: options?.preferExtensionDirect
             ? "external:ext-prefer"
             : "external:album",
+          onHandoffSummary: (summary) => {
+            handoffSummary = summary;
+          },
+          onZipArchiveAccepted: () => {
+            zipAccepted = true;
+          },
+          onDeduped: () => {
+            deduped = true;
+          },
         },
       );
+      if (deduped) {
+        options?.onOutcome?.({
+          totalItems: media.items.length,
+          readyItems: deliverableItems.length,
+          queuedCount: 0,
+          skippedLivePhotoCount: 0,
+          skippedUnavailableCount,
+          skippedUnsupportedCount: 0,
+          viaZip: false,
+          deduped: true,
+        });
+        return false;
+      }
+      const summary = handoffSummary as HandoffBatchSummary | null;
+      options?.onOutcome?.({
+        totalItems: media.items.length,
+        readyItems: deliverableItems.length,
+        queuedCount: zipAccepted
+          ? deliverableItems.length
+          : summary
+            ? summary.queuedCount
+            : accepted
+              ? deliverableItems.length
+              : 0,
+        skippedLivePhotoCount: summary?.skippedLivePhotoCount ?? 0,
+        skippedUnavailableCount,
+        skippedUnsupportedCount: summary
+          ? summary.skippedUnsupportedCount
+          : accepted
+            ? 0
+            : deliverableItems.length,
+        viaZip: zipAccepted,
+      });
+      return accepted;
     }
 
-    if (options?.extensionOnly && primaryItem.type === "live_photo") {
-      return false;
+    if (deliverableItems.length > 1) {
+      let queuedCount = 0;
+      let skippedUnsupportedCount = 0;
+      for (const it of deliverableItems) {
+        const ok = await enqueueItem(
+          snapshotFromMedia(media, it, selectionForItem(it), ver),
+          undefined,
+          false,
+          enqueueOpts,
+        );
+        if (ok) queuedCount += 1;
+        else skippedUnsupportedCount += 1;
+      }
+      options?.onOutcome?.({
+        totalItems: media.items.length,
+        readyItems: deliverableItems.length,
+        queuedCount,
+        skippedLivePhotoCount: 0,
+        skippedUnavailableCount,
+        skippedUnsupportedCount,
+        viaZip: false,
+      });
+      return queuedCount > 0;
     }
 
-    return enqueueItem(
-      snapshotFromMedia(
-        media,
-        primaryItem,
-        options?.selection ?? defaultPairChoiceFor(primaryItem),
-        ver,
-      ),
+    const singleItem = deliverableItems[0];
+    const ok = await enqueueItem(
+      snapshotFromMedia(media, singleItem, selectionForItem(singleItem), ver),
       undefined,
       false,
       enqueueOpts,
     );
+    options?.onOutcome?.({
+      totalItems: media.items.length,
+      readyItems: 1,
+      queuedCount: ok ? 1 : 0,
+      skippedLivePhotoCount: 0,
+      skippedUnavailableCount,
+      skippedUnsupportedCount: ok ? 0 : 1,
+      viaZip: false,
+    });
+    return ok;
   }
 
   return {
