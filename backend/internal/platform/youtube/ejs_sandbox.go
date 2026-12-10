@@ -27,7 +27,7 @@ import (
 // PinnedDenoVersion and PinnedEJSVersion lock the Deno runtime and yt-dlp/ejs
 // solver assets corresponding to the pinned production yt-dlp release.
 const (
-	PinnedDenoVersion = "2.9.8"
+	PinnedDenoVersion = "2.9.9"
 	PinnedEJSVersion  = "0.9.0"
 
 	OfficialEJSLibSHA256  = "e6fe4b2737342acc9d89fa5f92d396327f70e4eb440502559dd10698db4eeb92"
@@ -48,10 +48,10 @@ const (
 // OfficialDenoSHA256Sums maps the SHA-256 digests of the extracted official
 // Deno binaries for PinnedDenoVersion to their release asset identifiers.
 var OfficialDenoSHA256Sums = map[string]string{
-	"368bca08999e02c6911b8f248167b582276b1f547db5712b6e736d7eda1dbda7": "deno-x86_64-unknown-linux-gnu",
-	"b484f780e5149ca05c673f1f79f7fb466f12a2295933bdad917af4a8a5c020e8": "deno-aarch64-unknown-linux-gnu",
-	"d1e99265e5e6ee096c5780d88ff7d3e6cfdf33b1953a118b4889cab8ca6980ba": "deno-aarch64-apple-darwin",
-	"5d206ba69742549cc161db06e86f1d93c5622e1dbc8ba9d15a618e538fbc92f4": "deno-x86_64-apple-darwin",
+	"db2a5857522380eb5181819a52be76d0d2dec03145873e0da95a322bf9ebd730": "deno-x86_64-unknown-linux-gnu",
+	"f09244447cc8b457198f4979fd1533b7ad6d65816ac5260aecbe8d1d508e12a5": "deno-aarch64-unknown-linux-gnu",
+	"ae2721a7c8ab143131475fe3c28f36ac8b8a0fc0570821cb441e39e2f9e7f98d": "deno-aarch64-apple-darwin",
+	"020cfa102189d8da4f8d4f0b74490edec1d8211033a55af2eba144740b51a9f1": "deno-x86_64-apple-darwin",
 }
 
 // SandboxConfig configures the zero-permission Deno + yt-dlp/ejs runner.

@@ -15,7 +15,7 @@ GitHub Actions 的 **Upstream canary probe**（[`.github/workflows/upstream-cana
 ### 1. 零权限 Deno / `yt-dlp/ejs` 实时兼容性探针（`tv` + `main`）
 
 - 源码位于 [`backend/internal/platform/youtube/canary_live_test.go`](../backend/internal/platform/youtube/canary_live_test.go)，以 `//go:build canary` 编译标签隔离，默认 `go test ./...` 与 PR 离线门禁绝不访问外网。
-- 使用与 [`.github/workflows/release-build.yml`](../.github/workflows/release-build.yml) 与 [`backend/internal/platform/youtube/ejs_sandbox.go`](../backend/internal/platform/youtube/ejs_sandbox.go) 一致的锁定 Deno `2.9.8`（严格校验 Linux x86_64 二进制 SHA-256 `368bca08999e02c6911b8f248167b582276b1f547db5712b6e736d7eda1dbda7` 与 `--version` 首行）及仓库锁定 `yt-dlp/ejs` 脚本资产。
+- 使用与 [`.github/workflows/release-build.yml`](../.github/workflows/release-build.yml) 与 [`backend/internal/platform/youtube/ejs_sandbox.go`](../backend/internal/platform/youtube/ejs_sandbox.go) 一致的锁定 Deno `2.9.9`（严格校验 Linux x86_64 二进制 SHA-256 `db2a5857522380eb5181819a52be76d0d2dec03145873e0da95a322bf9ebd730` 与 `--version` 首行）及仓库锁定 `yt-dlp/ejs` 脚本资产。
 - 探针拉取 `https://www.youtube.com/iframe_api` 获取当前 8 位十六进制 `player_id`，随后独立拉取并调用 `EJSSandbox.PreprocessAndProbePlayer` 验证 **`tv`（主路径）与 `main`（回退路径）两个变体**。
 - `overall_ok` 要求 `tv_ok && main_ok`；状态字段明确区分：
   - `ok`：`tv` 与 `main` 均通过
@@ -60,7 +60,7 @@ GitHub Actions 的 **Upstream canary probe**（[`.github/workflows/upstream-cana
 ## 安全红线与零新增 Secret 约束
 
 - **零新增 Secret**：工作流仅使用 GitHub Actions 默认提供的 `GITHUB_TOKEN`，权限收紧至 `contents: read`、`issues: write`、`actions: read`；不使用 `DOKITOOL_OWNER_TOKEN`、不使用 Cookie、不启用 `persist-credentials`。
-- **固定 SHA 引脚**：所有第三方 Action（`actions/checkout`、`actions/setup-go`）均固定至 40 位完整 commit SHA；Deno 2.9.8 二进制经官方 SHA-256 严格校验后才进入零权限沙箱（`--deny-net --deny-read --deny-write --deny-env --deny-run --deny-ffi --deny-sys --deny-import`）。
+- **固定 SHA 引脚**：所有第三方 Action（`actions/checkout`、`actions/setup-go`）均固定至 40 位完整 commit SHA；Deno 2.9.9 二进制经官方 SHA-256 严格校验后才进入零权限沙箱（`--deny-net --deny-read --deny-write --deny-env --deny-run --deny-ffi --deny-sys --deny-import`）。
 - **Fail-Closed 脱敏门禁**：`scripts/check-upstream-canary.py` 在渲染正文与发送任何 GitHub API 写入前均强制校验 `assert_desensitized`，拒绝任何含本机路径、IPv4/IPv6、令牌/认证头、签名查询参数（`sig=`、`upsig=`、`ticket=`、`ip=` 等）或非白名单 URL 的输出。
 - **只检测不自动变更**：本巡检不会自动修改仓库代码、提交 PR 或触发生产部署；若告警确认由上游变更引起，仍须通过人工审查的 PR 与经 OpenSSH Ed25519 / SLSA v1 签名的正式 Release 受控部署处理（本工作流已纳入全仓 6 文件 Deno 锁，升级 Deno 时使用 `scripts/bump-runtime-pins.py` 自动同步更新并由 `check-upstream-updates.py --check-local-pins` 强门禁校验）。
 

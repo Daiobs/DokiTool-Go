@@ -77,7 +77,7 @@ flowchart LR
 
     subgraph Backend["主后端服务 (Go 1.27.4)"]
         GoAPI["dokitool serve\n(统一契约 v1.0 · 5 核心准入池 + 缓存 + 熔断)"]
-        Deno["零权限 Deno 2.9.8 沙箱\n(yt-dlp/ejs 签名解算)"]
+        Deno["零权限 Deno 2.9.9 沙箱\n(yt-dlp/ejs 签名解算)"]
         YTDLP["受锁 yt-dlp 回环网关\n(分舱池: youtube/social/generic)"]
         SH["上海节点 shanghai-resolver\n(出站 pull v2 补充国内线路)"]
     end

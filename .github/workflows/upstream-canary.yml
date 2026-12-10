@@ -48,12 +48,12 @@ jobs:
             backend/go.mod
             backend/go.sum
 
-      - name: Install pinned Deno 2.9.8
+      - name: Install pinned Deno 2.9.9
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/deno"
           curl --fail --silent --show-error --location \
-            https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-unknown-linux-gnu.zip \
+            https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-unknown-linux-gnu.zip \
             --output "$RUNNER_TEMP/deno/deno.zip"
           python3 -B - "$RUNNER_TEMP/deno/deno.zip" "$RUNNER_TEMP/deno/deno" "backend/internal/platform/youtube/ejs_sandbox.go" <<'PY'
           import hashlib, os, pathlib, re, stat, sys, zipfile
@@ -89,12 +89,12 @@ jobs:
               dst.write(data)
           PY
           rm -f "$RUNNER_TEMP/deno/deno.zip"
-          echo "368bca08999e02c6911b8f248167b582276b1f547db5712b6e736d7eda1dbda7  $RUNNER_TEMP/deno/deno" | sha256sum --check --strict
+          echo "db2a5857522380eb5181819a52be76d0d2dec03145873e0da95a322bf9ebd730  $RUNNER_TEMP/deno/deno" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/deno/deno"
           first_line="$("$RUNNER_TEMP/deno/deno" --version | head -n 1)"
           printf '%s\n' "$first_line"
           case "$first_line" in
-            "deno 2.9.8"|"deno 2.9.8 "*) ;;
+            "deno 2.9.9"|"deno 2.9.9 "*) ;;
             *)
               echo "Error: unexpected deno --version first line: $first_line" >&2
               exit 1
