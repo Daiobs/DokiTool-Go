@@ -23,7 +23,7 @@ import {
 } from "../protocol";
 import type { ExtensionStorageController } from "../storage";
 import {
-  extractActiveParseUrlsFromText,
+  extractFirstActiveParseUrl,
   matchActiveParseUrl,
   matchSupportedPlatformUrl,
 } from "../urlMatcher";
@@ -48,10 +48,7 @@ export function extractFirstValidSelectionUrl(
   if (typeof selectionText !== "string") return null;
   const bounded = selectionText.slice(0, 8_192);
   if (!bounded.trim()) return null;
-  const extracted = extractActiveParseUrlsFromText(bounded);
-  const preferred =
-    extracted.items.find((item) => !item.isGeneric) ?? extracted.items[0];
-  return preferred?.url ?? null;
+  return extractFirstActiveParseUrl(bounded)?.url ?? null;
 }
 
 export interface TabSyncPrivacyFirewallDeps {

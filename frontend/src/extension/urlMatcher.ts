@@ -985,6 +985,38 @@ function cleanCandidateToken(token: string): string {
   return stripTrailingPunctuation(withoutHash).trim();
 }
 
+function isXiaohongshuMissingXsecToken(item: MatchedPlatformUrl): boolean {
+  if (item.platform !== "xiaohongshu") return false;
+  try {
+    const parsed = new URL(item.url);
+    const host = parsed.hostname.toLowerCase();
+    if (host === "xhslink.com" || host.endsWith(".xhslink.com")) {
+      return false;
+    }
+    return !(parsed.searchParams.get("xsec_token")?.trim());
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Mirrors Web `batchUrlExtractor.ts` duplicate preference policy:
+ * when the same Xiaohongshu note appears first without `xsec_token` and later
+ * with a non-empty `xsec_token`, upgrade the kept entry in place while keeping
+ * original list ordering and counting the duplicate.
+ */
+function shouldPreferDuplicateMatch(
+  existing: MatchedPlatformUrl,
+  candidate: MatchedPlatformUrl,
+): boolean {
+  return (
+    existing.platform === "xiaohongshu" &&
+    candidate.platform === "xiaohongshu" &&
+    isXiaohongshuMissingXsecToken(existing) &&
+    !isXiaohongshuMissingXsecToken(candidate)
+  );
+}
+
 function extractMatchedUrlsFromText(
   text: string,
   matcher: (rawUrl: string) => MatchedPlatformUrl | null,
@@ -999,7 +1031,7 @@ function extractMatchedUrlsFromText(
   }
 
   const items: MatchedPlatformUrl[] = [];
-  const seenKeys = new Set<string>();
+  const seenIndexByKey = new Map<string, number>();
   let ignoredLineCount = 0;
   let duplicateCount = 0;
 
@@ -1017,10 +1049,14 @@ function extractMatchedUrlsFromText(
       if (!matched) continue;
 
       matchedAnyInLine = true;
-      if (seenKeys.has(matched.dedupeKey)) {
+      const existingIdx = seenIndexByKey.get(matched.dedupeKey);
+      if (existingIdx !== undefined) {
         duplicateCount++;
+        if (shouldPreferDuplicateMatch(items[existingIdx], matched)) {
+          items[existingIdx] = matched;
+        }
       } else {
-        seenKeys.add(matched.dedupeKey);
+        seenIndexByKey.set(matched.dedupeKey, items.length);
         items.push(matched);
       }
     }
@@ -1041,6 +1077,19 @@ export function extractSupportedUrlsFromText(
   text: string,
 ): BatchUrlExtractResult {
   return extractMatchedUrlsFromText(text, matchSupportedPlatformUrl);
+}
+
+/**
+ * Extracts the first supported 18-platform URL from raw input or share text
+ * through the full shared `core/urlExtractor.ts` cleaning pipeline (zero-width
+ * stripping, hard-wrap healing, CJK/fullwidth boundary splitting, balanced
+ * bracket trimming, and scheme-less platform recognition).
+ */
+export function extractFirstSupportedUrl(
+  rawText: string,
+): MatchedPlatformUrl | null {
+  const extracted = extractSupportedUrlsFromText(rawText);
+  return extracted.items[0] ?? null;
 }
 
 const MAX_ACTIVE_GENERIC_URL_LENGTH = 2048;
@@ -1124,4 +1173,24 @@ export function extractActiveParseUrlsFromText(
   text: string,
 ): BatchUrlExtractResult {
   return extractMatchedUrlsFromText(text, matchActiveParseUrl);
+}
+
+/**
+ * Extracts the best actively parseable URL (preferring recognized 18-platform
+ * links over unrelated generic URLs) from single-line or multi-line pasted text
+ * via the full shared `core/urlExtractor.ts` cleaning pipeline.
+ *
+ * Intentionally never pre-short-circuits through `matchActiveParseUrl(rawText.trim())`,
+ * so trailing zero-width chars, adjacent CJK text, fullwidth brackets, or trailing
+ * ASCII punctuation are always sanitized instead of percent-encoded into the URL.
+ */
+export function extractFirstActiveParseUrl(
+  rawText: string,
+): MatchedPlatformUrl | null {
+  const extracted = extractActiveParseUrlsFromText(rawText);
+  return (
+    extracted.items.find((item) => !item.isGeneric) ??
+    extracted.items[0] ??
+    null
+  );
 }

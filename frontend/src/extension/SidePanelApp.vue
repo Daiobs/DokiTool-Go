@@ -64,9 +64,8 @@ import {
 import { isWhitelistedMediaUrl } from "./hostWhitelist";
 import {
   extractActiveParseUrlsFromText,
-  extractSupportedUrlsFromText,
-  matchActiveParseUrl,
-  matchSupportedPlatformUrl,
+  extractFirstActiveParseUrl,
+  extractFirstSupportedUrl,
 } from "./urlMatcher";
 
 // ============================================================================
@@ -382,26 +381,6 @@ function handleOpenMonitorDashboard() {
 // ============================================================================
 // Core Parse & Sync Engine
 // ============================================================================
-
-function extractFirstSupportedUrl(rawText: string): MatchedPlatformUrl | null {
-  const direct = matchSupportedPlatformUrl(rawText.trim());
-  if (direct) return direct;
-  const extracted = extractSupportedUrlsFromText(rawText);
-  return extracted.items[0] ?? null;
-}
-
-function extractFirstActiveParseUrl(
-  rawText: string,
-): MatchedPlatformUrl | null {
-  const direct = matchActiveParseUrl(rawText.trim());
-  if (direct) return direct;
-  const extracted = extractActiveParseUrlsFromText(rawText);
-  return (
-    extracted.items.find((item) => !item.isGeneric) ??
-    extracted.items[0] ??
-    null
-  );
-}
 
 function hasActiveDownloadTasks(): boolean {
   return tasks.value.some(

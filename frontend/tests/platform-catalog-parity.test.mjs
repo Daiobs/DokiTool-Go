@@ -649,3 +649,157 @@ test("extension capability SSOT constant is shared identically between capabilit
     ],
   );
 });
+
+test("PR #208 Round 2: P1-208-1 single-URL SidePanel sanitization, P2-208-1 dynamic platformCount fallback, and P2-208-2 XHS xsec_token duplicate upgrade", async () => {
+  // P1-208-1: single-link extractors MUST run through shared core/urlExtractor.ts
+  // (never bypassing via raw matchActiveParseUrl(rawText.trim()) which percent-encodes dirty suffixes).
+  const singleLinkCases = [
+    [
+      "https://jimeng.jianying.com/s/TestCode001/）",
+      "https://jimeng.jianying.com/s/TestCode001/",
+      "jimeng",
+      false,
+    ],
+    [
+      "https://www.doubao.com/thread/x00000000000000000000000000000001\u200B",
+      "https://www.doubao.com/thread/x00000000000000000000000000000001",
+      "doubao",
+      false,
+    ],
+    [
+      "https://jimeng.jianying.com/s/TestCode001/太棒了",
+      "https://jimeng.jianying.com/s/TestCode001/",
+      "jimeng",
+      false,
+    ],
+    [
+      "https://jimeng.jianying.com/s/TestCode001/)",
+      "https://jimeng.jianying.com/s/TestCode001/",
+      "jimeng",
+      false,
+    ],
+    [
+      "https://www.xiaohongshu.com/discovery/item/6a0d9ad20000000006037a46?xsec_token=abc.",
+      "https://www.xiaohongshu.com/discovery/item/6a0d9ad20000000006037a46?xsec_token=abc",
+      "xiaohongshu",
+      false,
+    ],
+    [
+      "https://www.xiaohongshu.com/discovery/item/6a0d9ad20000000006037a46?xsec_token=abc=",
+      "https://www.xiaohongshu.com/discovery/item/6a0d9ad20000000006037a46?xsec_token=abc=",
+      "xiaohongshu",
+      false,
+    ],
+    [
+      "https://www.xiaohongshu.com/discovery/item/6a0d9ad20000000006037a46?\nsource=webshare&xsec_token=TOKEN123==",
+      "https://www.xiaohongshu.com/discovery/item/6a0d9ad20000000006037a46?source=webshare&xsec_token=TOKEN123==",
+      "xiaohongshu",
+      false,
+    ],
+    [
+      "\u200Bjimeng.jianying.com/s/TestCode001/?t=8011）",
+      "https://jimeng.jianying.com/s/TestCode001/?t=8011",
+      "jimeng",
+      false,
+    ],
+  ];
+
+  for (const [raw, wantUrl, wantPlatform, wantFeed] of singleLinkCases) {
+    const active = urlMatcher.extractFirstActiveParseUrl(raw);
+    assert.ok(active, `extractFirstActiveParseUrl must match ${JSON.stringify(raw)}`);
+    assert.equal(active.url, wantUrl, `extractFirstActiveParseUrl cleaned URL mismatch for ${JSON.stringify(raw)}`);
+    assert.equal(active.platform, wantPlatform);
+    assert.equal(active.isLikelyFeedOrHome, wantFeed);
+
+    const supported = urlMatcher.extractFirstSupportedUrl(raw);
+    assert.ok(supported, `extractFirstSupportedUrl must match ${JSON.stringify(raw)}`);
+    assert.equal(supported.url, wantUrl, `extractFirstSupportedUrl cleaned URL mismatch for ${JSON.stringify(raw)}`);
+    assert.equal(supported.platform, wantPlatform);
+    assert.equal(supported.isLikelyFeedOrHome, wantFeed);
+  }
+
+  // Balanced parentheses in generic URLs remain preserved; multi-URL snippets still prefer core platforms
+  assert.equal(
+    urlMatcher.extractFirstActiveParseUrl("https://en.wikipedia.org/wiki/Media_(arts)")?.url,
+    "https://en.wikipedia.org/wiki/Media_(arts)",
+  );
+  assert.equal(
+    urlMatcher.extractFirstActiveParseUrl(
+      "https://promo.example.com/ad 看作品 https://jimeng.jianying.com/s/TestCode001/）",
+    )?.url,
+    "https://jimeng.jianying.com/s/TestCode001/",
+  );
+
+  // Privacy & anti-SSRF boundaries stay intact on single-link extractors
+  for (const unsafe of [
+    "https://user:pass@www.youtube.com/watch?v=I9JvDaciaFk",
+    "https://www.youtube.com:8443/watch?v=I9JvDaciaFk",
+    `${"file"}:///tmp/www.youtube.com/watch?v=I9JvDaciaFk`,
+    "http://127.0.0.1:8080/watch?v=I9JvDaciaFk",
+    "https://snap.dokitool.com/api/parse",
+    "chrome://extensions",
+  ]) {
+    assert.equal(
+      urlMatcher.extractFirstActiveParseUrl(unsafe),
+      null,
+      `extractFirstActiveParseUrl must reject unsafe input: ${unsafe}`,
+    );
+    assert.equal(
+      urlMatcher.extractFirstSupportedUrl(unsafe),
+      null,
+      `extractFirstSupportedUrl must reject unsafe input: ${unsafe}`,
+    );
+  }
+
+  // Structural guard: SidePanelApp.vue consumes urlMatcher's shared single-URL extractors directly
+  const sidePanelSrc = await readFile(
+    path.join(FRONTEND_ROOT, "src", "extension", "SidePanelApp.vue"),
+    "utf8",
+  );
+  assert.match(sidePanelSrc, /extractFirstActiveParseUrl[\s\S]*from\s+["']\.\/urlMatcher["']/);
+  assert.match(sidePanelSrc, /extractFirstSupportedUrl[\s\S]*from\s+["']\.\/urlMatcher["']/);
+  assert.doesNotMatch(
+    sidePanelSrc,
+    /matchActiveParseUrl\s*\(\s*rawText\.trim\(\)/,
+    "SidePanelApp.vue must not bypass core/urlExtractor.ts with direct matchActiveParseUrl(rawText.trim())",
+  );
+
+  // P2-208-1: SidePanelSettings.vue uses dynamic SUPPORTED_PLATFORM_IDS.length instead of hardcoded ?? 16
+  const settingsSrc = await readFile(
+    path.join(FRONTEND_ROOT, "src", "extension", "components", "SidePanelSettings.vue"),
+    "utf8",
+  );
+  assert.match(settingsSrc, /res\.platformCount\s*\?\?\s*SUPPORTED_PLATFORM_IDS\.length/);
+  assert.doesNotMatch(settingsSrc, /res\.platformCount\s*\?\?\s*16\b/);
+
+  // P2-208-2: Xiaohongshu duplicate in-place upgrade when later copy carries xsec_token
+  const xhsBareFirst = [
+    "https://www.xiaohongshu.com/explore/66a1b2c3d4e5f6a7b8c9d0e1",
+    "https://jimeng.jianying.com/s/TestCode001/?t=8011",
+    "https://www.xiaohongshu.com/discovery/item/66a1b2c3d4e5f6a7b8c9d0e1?xsec_token=REAL_TOK_123&xsec_source=pc_share",
+  ].join("\n");
+  for (const fn of [
+    urlMatcher.extractSupportedUrlsFromText,
+    urlMatcher.extractActiveParseUrlsFromText,
+  ]) {
+    const res = fn(xhsBareFirst);
+    assert.equal(res.items.length, 2);
+    assert.equal(res.duplicateCount, 1);
+    assert.equal(res.items[0].platform, "xiaohongshu", "upgraded item must stay in its original position");
+    assert.ok(
+      res.items[0].url.includes("xsec_token=REAL_TOK_123"),
+      `expected duplicate XHS entry to upgrade in place with xsec_token, got ${res.items[0].url}`,
+    );
+    assert.equal(res.items[1].platform, "jimeng");
+
+    // When the first copy already carries xsec_token, keep first-seen deterministically
+    const xhsBothToken = [
+      "https://www.xiaohongshu.com/explore/66a1b2c3d4e5f6a7b8c9d0e1?xsec_token=FIRST_TOK",
+      "https://www.xiaohongshu.com/explore/66a1b2c3d4e5f6a7b8c9d0e1?xsec_token=SECOND_TOK",
+    ].join("\n");
+    const resBoth = fn(xhsBothToken);
+    assert.equal(resBoth.items.length, 1);
+    assert.equal(resBoth.duplicateCount, 1);
+    assert.ok(resBoth.items[0].url.includes("xsec_token=FIRST_TOK"));
+  }
+});
