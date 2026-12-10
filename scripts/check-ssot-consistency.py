@@ -10,8 +10,9 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
+import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import unicodedata
@@ -23,20 +24,213 @@ SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 EXT_ID_RE = re.compile(r"^[a-p]{32}$")
 GO_TOOLCHAIN_RE = re.compile(r"^[ \t]*toolchain[ \t]+go(\d+\.\d+\.\d+)[ \t]*$", re.MULTILINE)
 AGENT_VER_RE = re.compile(r"^AGENT_VERSION(?:\s*:\s*str)?\s*=\s*['\"](\d+\.\d+\.\d+)['\"]", re.MULTILINE)
+MAX_AGENTS_MD_BYTES = 4096
+INLINE_AT_EXPANSION_RE = re.compile(r"@\[[^\]]*\]\([^)]*\)")
+SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+SAFE_MD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.md$")
+REQUIRED_GOVERNANCE_SKILLS = ("dokitool-dev-delivery", "dokitool-independent-review")
+SHARED_HIGH_RISK_REF = ".agents/references/high-risk-boundaries.md"
+FORBIDDEN_TOP_LEVEL_AGENT_DIRS = frozenset(
+    {
+        ".agent",
+        "_agents",
+        "_agent",
+        "plugins",
+        "sidecars",
+        ".antigravity-plugin",
+        ".gemini-plugin",
+        ".claude-plugin",
+    }
+)
+FORBIDDEN_NESTED_PLUGIN_DIRS = frozenset(
+    {
+        ".antigravity-plugin",
+        ".gemini-plugin",
+        ".claude-plugin",
+    }
+)
+FORBIDDEN_AUTO_EXEC_BASENAMES = frozenset(
+    {
+        ".mcp.json",
+        "hooks.json",
+        "mcp_config.json",
+        "sidecar.json",
+        "workflows.json",
+        "workflow.json",
+        "gemini-extension.json",
+    }
+)
+FORBIDDEN_REGISTRY_BASENAMES = frozenset({"plugins.json", "skills.json", "rules.json"})
 
 DESENSITIZATION_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
-    ("macos-home-path", re.compile(r"/Users/[A-Za-z0-9._-]+/")),
-    ("linux-home-path", re.compile(r"/home/[A-Za-z0-9._-]+/")),
-    ("windows-user-path", re.compile(r"C:\\Users\\[A-Za-z0-9._-]+\\")),
-    ("file-uri", re.compile(r"file:///")),
-    ("gemini-dir", re.compile(r"\.gemini/")),
+    ("macos-home-path", re.compile(r"(?<![A-Za-z0-9._:/-])/Users/[A-Za-z0-9._-]+(?:/|(?![A-Za-z0-9._-]))")),
+    ("linux-home-path", re.compile(r"(?<![A-Za-z0-9._:/-])/home/[A-Za-z0-9._-]+(?:/|(?![A-Za-z0-9._-]))")),
+    (
+        "windows-user-path",
+        re.compile(
+            r"(?i)(?:[A-Z]:\\Users\\[A-Za-z0-9._-]+(?:\\|(?![A-Za-z0-9._-]))"
+            r"|[A-Z]:/Users/[A-Za-z0-9._-]+(?:/|(?![A-Za-z0-9._-]))"
+            r"|\\\\[A-Za-z0-9._-]+\\Users\\[A-Za-z0-9._-]+\\)"
+        ),
+    ),
+    (
+        "file-uri",
+        re.compile(
+            r"(?i)\bfile://(?:/|localhost/[^\s`'\"<>)\]]+"
+            r"|[A-Za-z]:[/\\][^\s`'\"<>)\]]+|[A-Za-z0-9._-]+/[^\s`'\"<>)\]]+)"
+        ),
+    ),
+    ("gemini-dir", re.compile(r"(?i)(?:^|[\s`'\"(/\\~])\.gemini[/\\]")),
+    (
+        "agent-session-path",
+        re.compile(
+            r"(?i)(?:\bbrain[/\\][0-9a-f]{8}-[0-9a-f]{4}-"
+            r"|[/\\]\.system_generated[/\\]logs[/\\]"
+            r"|[/\\]antigravity[/\\]brain[/\\])"
+        ),
+    ),
+    (
+        "local-private-dir",
+        re.compile(r"(?i)(?<![A-Za-z0-9_-])(?:ops-private|dev-loopback-extension)(?:[/\\]|(?![A-Za-z0-9_-]))"),
+    ),
     ("local-proxy-port", re.compile(r"127\.0\.0\.1:7897")),
-    ("brain-uuid-path", re.compile(r"brain/[0-9a-f]{8}-[0-9a-f]{4}-")),
     (
         "raw-bearer-token",
-        re.compile(r"Authorization:\s*Bearer\s+(?!<|\$|EXAMPLE|YOUR|TOKEN|REDACTED)[A-Za-z0-9._-]{24,}"),
+        re.compile(
+            r"(?i)(?:Authorization:\s*Bearer\s+"
+            r"(?!<|\$|EXAMPLE|YOUR|TOKEN|REDACTED|PLACEHOLDER|DUMMY|FAKE|TEST[_-])[A-Za-z0-9._~+/=-]{24,}"
+            r"|\bBearer\s+(?!<|\$|EXAMPLE|YOUR|TOKEN|REDACTED|PLACEHOLDER|DUMMY|FAKE|TEST[_-])"
+            r"(?:eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}"
+            r"|(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{24,}))"
+        ),
     ),
 )
+
+
+def _git_tracked_files(root: Path, pathspecs: Sequence[str] = ()) -> Tuple[Optional[List[str]], Optional[str]]:
+    """Return sorted Git-tracked POSIX paths iff ``root`` itself is that Git repo's toplevel.
+
+    Supports both standard checkouts and Git worktrees while preventing temporary test
+    directories nested inside a parent repository from inheriting the parent's index.
+    Returns ``(None, None)`` when ``root`` is not a Git repository root, and ``(None, err)``
+    if ``root`` IS a Git root but ``git ls-files`` fails (fail-closed).
+    """
+    resolved_root = root.resolve()
+    try:
+        top = subprocess.run(
+            ["git", "-c", f"safe.directory={resolved_root.as_posix()}", "rev-parse", "--show-toplevel"],
+            cwd=resolved_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None, None
+    if top.returncode != 0 or not top.stdout.strip():
+        return None, None
+    if Path(top.stdout.strip()).resolve() != resolved_root:
+        return None, None
+
+    cmd = [
+        "git",
+        "-c",
+        f"safe.directory={resolved_root.as_posix()}",
+        "-c",
+        "core.quotepath=false",
+        "ls-files",
+        "-z",
+    ]
+    if pathspecs:
+        cmd.append("--")
+        cmd.extend(pathspecs)
+    try:
+        proc = subprocess.run(cmd, cwd=resolved_root, capture_output=True, check=False)
+    except OSError as exc:
+        return None, f"git ls-files failed: {exc}"
+    if proc.returncode != 0:
+        stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+        return None, f"git ls-files failed: {stderr or proc.returncode}"
+
+    entries: List[str] = []
+    for raw in proc.stdout.split(b"\x00"):
+        if not raw:
+            continue
+        entries.append(raw.decode("utf-8", errors="surrogateescape"))
+    return sorted(set(entries)), None
+
+
+def _has_symlink_in_rel_path(root: Path, rel_posix: str) -> bool:
+    cur = root
+    for part in PurePosixPath(rel_posix).parts:
+        cur = cur / part
+        if cur.is_symlink() or (hasattr(cur, "is_junction") and cur.is_junction()):
+            return True
+    return False
+
+
+def _read_strict_utf8_regular_file(
+    root: Path, rel_posix: str
+) -> Tuple[Optional[bytes], Optional[str], Optional[str]]:
+    """Fail-closed reader rejecting symlinks, missing files, directories, NUL bytes, and non-UTF-8."""
+    if not rel_posix or "\\" in rel_posix or rel_posix.startswith("/"):
+        return None, None, f"invalid path {rel_posix!r}"
+    rel = PurePosixPath(rel_posix)
+    if any(part in ("", ".", "..") for part in rel.parts):
+        return None, None, f"invalid path {rel_posix!r}"
+    if _has_symlink_in_rel_path(root, rel_posix):
+        return None, None, f"{rel_posix}: symlink or symlink ancestor is forbidden"
+    path = root / rel
+    if not path.exists():
+        return None, None, f"{rel_posix}: missing from working tree"
+    if not path.is_file():
+        return None, None, f"{rel_posix}: not a regular file"
+    resolved_root = root.resolve()
+    try:
+        path.resolve().relative_to(resolved_root)
+    except ValueError:
+        return None, None, f"{rel_posix}: resolves outside repository root"
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        return None, None, f"{rel_posix}: unreadable ({exc})"
+    if b"\x00" in raw:
+        return None, None, f"{rel_posix}: contains NUL byte (binary/non-text file forbidden)"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return None, None, f"{rel_posix}: invalid UTF-8 ({exc})"
+    return raw, text, None
+
+
+def _collect_synthetic_tree_rel_paths(root: Path, sub_rel: str) -> Tuple[List[str], List[str]]:
+    """Collect repo-relative POSIX paths under ``root / sub_rel`` without following symlinks."""
+    base = root / sub_rel
+    if base.is_symlink() or (hasattr(base, "is_junction") and base.is_junction()):
+        return [], [f"{sub_rel}: symlink directory is forbidden"]
+    if not base.exists():
+        return [], []
+    if not base.is_dir():
+        return [sub_rel], []
+    found: List[str] = []
+    errors: List[str] = []
+    stack: List[Path] = [base]
+    while stack:
+        current = stack.pop()
+        try:
+            children = sorted(current.iterdir(), key=lambda p: p.name)
+        except OSError as exc:
+            errors.append(f"{current.relative_to(root).as_posix()}: unreadable directory ({exc})")
+            continue
+        for child in children:
+            rel_str = child.relative_to(root).as_posix()
+            if child.is_symlink() or (hasattr(child, "is_junction") and child.is_junction()):
+                found.append(rel_str)
+                continue
+            if child.is_dir():
+                stack.append(child)
+            else:
+                found.append(rel_str)
+    return sorted(set(found)), errors
 
 
 def _read_text(path: Path) -> Optional[str]:
@@ -340,6 +534,10 @@ def check_agent_version_ssot(root: Path) -> Tuple[Dict[str, str], List[str]]:
 def check_public_docs_desensitization(root: Path) -> Tuple[Dict[str, int], List[str]]:
     violations: List[str] = []
     targets: List[Path] = []
+    tracked_all, git_err = _git_tracked_files(root)
+    if git_err is not None:
+        violations.append(f"[docs-desensitize] {git_err}")
+
     for rel in (
         Path("README.md"),
         Path("NOTICE"),
@@ -355,11 +553,24 @@ def check_public_docs_desensitization(root: Path) -> Tuple[Dict[str, int], List[
     issue_tpl_dir = root / ".github/ISSUE_TEMPLATE"
     if issue_tpl_dir.is_dir():
         targets.extend(sorted(p for p in issue_tpl_dir.rglob("*") if p.is_file()))
-    for folder in (root / "docs", root / "tools/dokitool-agent", root / "scripts", root / "backend/docs"):
-        if folder.is_dir():
-            targets.extend(sorted(p for p in folder.rglob("*.md") if p.is_file()))
 
+    if tracked_all is not None:
+        doc_prefixes = ("docs/", "tools/dokitool-agent/", "scripts/", "backend/docs/")
+        for rel_str in tracked_all:
+            if rel_str.startswith(doc_prefixes) and rel_str.endswith(".md"):
+                targets.append(root / rel_str)
+    else:
+        for folder in (root / "docs", root / "tools/dokitool-agent", root / "scripts", root / "backend/docs"):
+            if folder.is_dir():
+                targets.extend(sorted(p for p in folder.rglob("*.md") if p.is_file()))
+
+    seen_non_gov: Set[Path] = set()
+    scanned_count = 0
     for path in targets:
+        if path in seen_non_gov:
+            continue
+        seen_non_gov.add(path)
+        scanned_count += 1
         text = _read_text(path)
         rel_str = path.relative_to(root).as_posix()
         if text is None:
@@ -369,7 +580,35 @@ def check_public_docs_desensitization(root: Path) -> Tuple[Dict[str, int], List[
             if pattern.search(text):
                 violations.append(f"[docs-desensitize] {rel_str} matched prohibited pattern '{label}'")
 
-    return {"docs_scanned": len(targets)}, violations
+    # Governed AI files (AGENTS.md + all files under .agents/): strictly fail-closed on
+    # symlinks, missing working-tree files, NUL bytes, and non-UTF-8 (never silently skip).
+    gov_rel_paths: List[str] = []
+    if tracked_all is not None:
+        for rel_str in tracked_all:
+            if rel_str == "AGENTS.md" or rel_str.startswith(".agents/"):
+                gov_rel_paths.append(rel_str)
+    else:
+        agents_md = root / "AGENTS.md"
+        if agents_md.exists() or agents_md.is_symlink():
+            gov_rel_paths.append("AGENTS.md")
+        syn_agents, syn_errs = _collect_synthetic_tree_rel_paths(root, ".agents")
+        for err in syn_errs:
+            violations.append(f"[docs-desensitize] {err}")
+        gov_rel_paths.extend(syn_agents)
+
+    gov_scanned = 0
+    for rel_str in sorted(set(gov_rel_paths)):
+        gov_scanned += 1
+        scanned_count += 1
+        _, text, read_err = _read_strict_utf8_regular_file(root, rel_str)
+        if read_err is not None or text is None:
+            violations.append(f"[docs-desensitize] {read_err or f'unable to read {rel_str}'}")
+            continue
+        for label, pattern in DESENSITIZATION_PATTERNS:
+            if pattern.search(text):
+                violations.append(f"[docs-desensitize] {rel_str} matched prohibited pattern '{label}'")
+
+    return {"docs_scanned": scanned_count, "governance_docs_scanned": gov_scanned}, violations
 
 
 def check_platform_catalog_ssot(root: Path) -> Tuple[Dict[str, Any], List[str]]:
@@ -525,13 +764,25 @@ def check_docs_internal_links(root: Path) -> Tuple[Dict[str, int], List[str]]:
     """Verify relative local Markdown links and #fragment heading anchors resolve cleanly."""
     violations: List[str] = []
     targets: List[Path] = []
-    for rel in (Path("README.md"), Path("CHANGELOG.md"), Path("SECURITY.md")):
+    tracked_all, git_err = _git_tracked_files(root)
+    if git_err is not None:
+        violations.append(f"[docs-links] {git_err}")
+
+    for rel in (Path("README.md"), Path("CHANGELOG.md"), Path("SECURITY.md"), Path("AGENTS.md")):
         candidate = root / rel
         if candidate.is_file():
             targets.append(candidate)
-    for folder in (root / "docs", root / "tools/dokitool-agent", root / "scripts"):
-        if folder.is_dir():
-            targets.extend(sorted(p for p in folder.rglob("*.md") if p.is_file()))
+    if tracked_all is not None:
+        link_prefixes = ("docs/", "tools/dokitool-agent/", "scripts/", ".agents/")
+        for rel_str in tracked_all:
+            if rel_str.startswith(link_prefixes) and rel_str.endswith(".md"):
+                candidate = root / rel_str
+                if candidate.is_file():
+                    targets.append(candidate)
+    else:
+        for folder in (root / "docs", root / "tools/dokitool-agent", root / "scripts", root / ".agents"):
+            if folder.is_dir():
+                targets.extend(sorted(p for p in folder.rglob("*.md") if p.is_file()))
 
     resolved_root = root.resolve()
     links_checked = 0
@@ -1092,6 +1343,537 @@ def check_release_signing_ssot(root: Path) -> Tuple[Dict[str, Any], List[str]]:
     return {"release_signing_active_keys": active_keys}, violations
 
 
+def _parse_single_quoted_yaml_scalar(raw: str) -> Tuple[Optional[str], Optional[str]]:
+    out: List[str] = []
+    i = 1
+    n = len(raw)
+    closed = False
+    while i < n:
+        ch = raw[i]
+        if ch == "'":
+            if i + 1 < n and raw[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            closed = True
+            i += 1
+            break
+        out.append(ch)
+        i += 1
+    if not closed:
+        return None, "unclosed single-quoted scalar"
+    trailing = raw[i:].strip()
+    if trailing and not trailing.startswith("#"):
+        return None, f"unexpected trailing text after single-quoted scalar: {trailing!r}"
+    return "".join(out), None
+
+
+def _parse_double_quoted_yaml_scalar(raw: str) -> Tuple[Optional[str], Optional[str]]:
+    decoder = json.JSONDecoder()
+    try:
+        val, end_idx = decoder.raw_decode(raw)
+    except json.JSONDecodeError as exc:
+        return None, f"invalid double-quoted scalar: {exc}"
+    if not isinstance(val, str):
+        return None, "double-quoted scalar did not decode to string"
+    trailing = raw[end_idx:].strip()
+    if trailing and not trailing.startswith("#"):
+        return None, f"unexpected trailing text after double-quoted scalar: {trailing!r}"
+    return val, None
+
+
+def _fold_yaml_block_lines(lines: Sequence[str], style: str, chomp: str) -> str:
+    body = list(lines)
+    trailing_blanks = 0
+    while body and body[-1] == "":
+        body.pop()
+        trailing_blanks += 1
+
+    if style == "|":
+        rendered = "\n".join(body)
+    else:
+        chunks: List[str] = []
+        idx = 0
+        while idx < len(body):
+            line = body[idx]
+            if line == "":
+                blank_run = 0
+                while idx < len(body) and body[idx] == "":
+                    blank_run += 1
+                    idx += 1
+                if chunks:
+                    chunks.append("\n" * blank_run)
+                continue
+            if chunks and not chunks[-1].endswith("\n"):
+                chunks.append(" ")
+            chunks.append(line)
+            idx += 1
+        rendered = "".join(chunks)
+
+    if chomp == "-":
+        return rendered
+    if chomp == "+":
+        return rendered + ("\n" * (1 + trailing_blanks))
+    return rendered + "\n"
+
+
+def _parse_skill_frontmatter(text: str, rel_path: str) -> Tuple[Optional[Dict[str, str]], List[str]]:
+    """Fail-closed Python 3.9+ stdlib YAML frontmatter parser for SKILL.md files."""
+    if text.startswith("\ufeff"):
+        return None, [f"[agent-governance] {rel_path}: UTF-8 BOM before frontmatter is forbidden"]
+    norm = text.replace("\r\n", "\n")
+    if "\r" in norm:
+        return None, [f"[agent-governance] {rel_path}: bare CR line ending is forbidden"]
+    lines = norm.split("\n")
+    if not lines or lines[0].rstrip(" ") != "---":
+        return None, [f"[agent-governance] {rel_path}: missing opening '---' YAML frontmatter delimiter"]
+
+    close_idx: Optional[int] = None
+    for idx in range(1, len(lines)):
+        if lines[idx].rstrip(" ") == "---":
+            close_idx = idx
+            break
+    if close_idx is None:
+        return None, [f"[agent-governance] {rel_path}: missing closing '---' YAML frontmatter delimiter"]
+
+    fm_lines = lines[1:close_idx]
+    data: Dict[str, str] = {}
+    i = 0
+    while i < len(fm_lines):
+        line = fm_lines[i]
+        if re.match(r"^[ ]*\t", line):
+            return None, [f"[agent-governance] {rel_path}: tab indentation in YAML frontmatter (line {i + 2})"]
+        if not line.strip():
+            i += 1
+            continue
+        if line.startswith("#"):
+            i += 1
+            continue
+        if line[0] == " ":
+            return None, [f"[agent-governance] {rel_path}: unexpected indented line {i + 2} outside block scalar"]
+
+        m_key = re.match(r"^([A-Za-z0-9_-]+):(.*)$", line)
+        if not m_key:
+            return None, [f"[agent-governance] {rel_path}: malformed YAML frontmatter line {i + 2}: {line!r}"]
+        key = m_key.group(1)
+        rest = m_key.group(2)
+        if key in data:
+            return None, [f"[agent-governance] {rel_path}: duplicate YAML frontmatter key {key!r}"]
+
+        rest_stripped = rest.strip()
+        if not rest_stripped:
+            return None, [f"[agent-governance] {rel_path}: empty value for frontmatter key {key!r}"]
+
+        m_block = re.fullmatch(r"([>|])([1-9])?([+-])?(?:\s+#.*)?", rest_stripped)
+        if m_block:
+            style = m_block.group(1)
+            explicit_indent = int(m_block.group(2)) if m_block.group(2) else None
+            chomp = m_block.group(3) or ""
+            j = i + 1
+            collected: List[Tuple[Optional[int], str]] = []
+            while j < len(fm_lines):
+                cand = fm_lines[j]
+                if re.match(r"^[ ]*\t", cand):
+                    return None, [
+                        f"[agent-governance] {rel_path}: tab indentation in block scalar for {key!r} (line {j + 2})"
+                    ]
+                if not cand.strip():
+                    collected.append((None, ""))
+                    j += 1
+                    continue
+                indent = len(cand) - len(cand.lstrip(" "))
+                if indent == 0:
+                    break
+                collected.append((indent, cand))
+                j += 1
+
+            non_blank_indents = [ind for ind, _ in collected if ind is not None]
+            if not non_blank_indents:
+                return None, [f"[agent-governance] {rel_path}: empty block scalar for key {key!r}"]
+            base_indent = explicit_indent if explicit_indent is not None else non_blank_indents[0]
+            if any(ind < base_indent for ind in non_blank_indents):
+                return None, [
+                    f"[agent-governance] {rel_path}: inconsistent block scalar indentation for key {key!r}"
+                ]
+            stripped_lines = [
+                "" if ind is None else raw_line[base_indent:] for ind, raw_line in collected
+            ]
+            data[key] = _fold_yaml_block_lines(stripped_lines, style, chomp)
+            i = j
+            continue
+
+        if rest_stripped.startswith('"'):
+            val, err = _parse_double_quoted_yaml_scalar(rest_stripped)
+            if err is not None or val is None:
+                return None, [f"[agent-governance] {rel_path}: key {key!r} {err}"]
+            data[key] = val
+            i += 1
+            continue
+
+        if rest_stripped.startswith("'"):
+            val, err = _parse_single_quoted_yaml_scalar(rest_stripped)
+            if err is not None or val is None:
+                return None, [f"[agent-governance] {rel_path}: key {key!r} {err}"]
+            data[key] = val
+            i += 1
+            continue
+
+        if rest_stripped[0] in ">|[{&*!%@`" or rest_stripped.startswith("- ") or ": " in rest_stripped:
+            return None, [
+                f"[agent-governance] {rel_path}: unsupported or malformed YAML value for key {key!r}: {rest_stripped!r}"
+            ]
+
+        data[key] = rest_stripped
+        i += 1
+
+    if not data:
+        return None, [f"[agent-governance] {rel_path}: empty YAML frontmatter"]
+    return data, []
+
+
+def _is_allowed_agents_rel_path(rel_posix: str) -> bool:
+    """Strict fail-closed allowlist for files tracked under .agents/."""
+    parts = PurePosixPath(rel_posix).parts
+    if not parts or parts[0] != ".agents":
+        return False
+    if len(parts) == 3 and parts[1] == "references":
+        fname = parts[2]
+        return bool(SAFE_MD_NAME_RE.fullmatch(fname)) and not fname[:-3].endswith(".")
+    if len(parts) == 4 and parts[1] == "skills":
+        return bool(SKILL_NAME_RE.fullmatch(parts[2])) and parts[3] == "SKILL.md"
+    if len(parts) == 5 and parts[1] == "skills" and parts[3] == "references":
+        fname = parts[4]
+        return (
+            bool(SKILL_NAME_RE.fullmatch(parts[2]))
+            and bool(SAFE_MD_NAME_RE.fullmatch(fname))
+            and not fname[:-3].endswith(".")
+        )
+    return False
+
+
+def _validate_gov_reference_target(
+    root: Path,
+    source_rel: str,
+    raw_target: str,
+    *,
+    is_backtick_ref: bool = False,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Validate a governance document link/reference target fail-closed."""
+    if "\\" in raw_target:
+        return None, f"[agent-governance] {source_rel}: backslash path separator forbidden in reference {raw_target!r}"
+    if raw_target.startswith("/") or re.match(r"^[A-Za-z]:", raw_target):
+        return None, f"[agent-governance] {source_rel}: absolute path forbidden in reference {raw_target!r}"
+
+    path_part = raw_target.split("#", 1)[0].split("?", 1)[0].strip()
+    if not path_part:
+        return None, None
+    if "\\" in path_part or path_part.startswith("/") or re.match(r"^[A-Za-z]:", path_part):
+        return None, f"[agent-governance] {source_rel}: invalid reference path {raw_target!r}"
+
+    resolved_root = root.resolve()
+    # Walk the unresolved path step-by-step so symlink ancestors (including symlinked
+    # parent dirs crossed before `..`) are rejected fail-closed before resolution.
+    if is_backtick_ref and path_part.startswith(".agents/"):
+        cur = root
+        base_parts: Tuple[str, ...] = ()
+    else:
+        src_parent_parts = PurePosixPath(source_rel).parent.parts
+        cur = root
+        for part in src_parent_parts:
+            cur = cur / part
+            if cur.is_symlink() or (hasattr(cur, "is_junction") and cur.is_junction()):
+                return None, f"[agent-governance] {source_rel}: symlink ancestor forbidden in reference {raw_target!r}"
+        base_parts = src_parent_parts
+
+    rel_stack: List[str] = list(base_parts)
+    for part in PurePosixPath(path_part).parts:
+        if part == ".":
+            continue
+        if part == "..":
+            if cur.is_symlink() or (hasattr(cur, "is_junction") and cur.is_junction()):
+                return None, f"[agent-governance] {source_rel}: reference {raw_target!r} traverses a symlink"
+            if not rel_stack:
+                return None, f"[agent-governance] {source_rel}: reference {raw_target!r} escapes repository root"
+            rel_stack.pop()
+            cur = root.joinpath(*rel_stack) if rel_stack else root
+            continue
+        rel_stack.append(part)
+        cur = cur / part
+        if cur.is_symlink() or (hasattr(cur, "is_junction") and cur.is_junction()):
+            return None, f"[agent-governance] {source_rel}: reference {raw_target!r} resolves through a symlink"
+
+    candidate = cur
+    try:
+        resolved = candidate.resolve()
+        rel_resolved = resolved.relative_to(resolved_root).as_posix()
+    except (OSError, ValueError):
+        return None, f"[agent-governance] {source_rel}: reference {raw_target!r} escapes repository root"
+
+    if _has_symlink_in_rel_path(root, rel_resolved):
+        return None, f"[agent-governance] {source_rel}: reference {raw_target!r} resolves through a symlink"
+    if not candidate.exists():
+        return None, f"[agent-governance] {source_rel}: broken reference {raw_target!r}"
+    if candidate.is_symlink() or not candidate.is_file():
+        return None, f"[agent-governance] {source_rel}: reference {raw_target!r} must point to a regular file (not directory/symlink)"
+
+    src_parts = PurePosixPath(source_rel).parts
+    is_skill_doc = len(src_parts) >= 4 and src_parts[0] == ".agents" and src_parts[1] == "skills"
+    target_under_agents = rel_resolved.startswith(".agents/") or "references/" in path_part
+    if target_under_agents:
+        allowed_prefixes = [".agents/references/"]
+        if is_skill_doc:
+            allowed_prefixes.append(f".agents/skills/{src_parts[2]}/references/")
+        if not any(rel_resolved.startswith(pref) for pref in allowed_prefixes) or not _is_allowed_agents_rel_path(rel_resolved):
+            return (
+                None,
+                f"[agent-governance] {source_rel}: reference {raw_target!r} ({rel_resolved}) is outside allowed reference scope",
+            )
+    return rel_resolved, None
+
+
+def check_agent_governance_ssot(root: Path) -> Tuple[Dict[str, Any], List[str]]:
+    """Deterministic fail-closed verification of AGENTS.md, .agents/ allowlist, skills, and shared references."""
+    violations: List[str] = []
+
+    # 1. Root AGENTS.md existence, regular file, UTF-8, <= 4096 bytes, no @[...](...) expansion
+    agents_bytes, agents_text, agents_err = _read_strict_utf8_regular_file(root, "AGENTS.md")
+    agents_size = 0
+    if agents_err is not None or agents_bytes is None or agents_text is None:
+        violations.append(f"[agent-governance] {agents_err or 'missing AGENTS.md'}")
+    else:
+        agents_size = len(agents_bytes)
+        if agents_size == 0 or agents_size > MAX_AGENTS_MD_BYTES:
+            violations.append(
+                f"[agent-governance] AGENTS.md size {agents_size} bytes outside allowed range (1..{MAX_AGENTS_MD_BYTES})"
+            )
+        if INLINE_AT_EXPANSION_RE.search(agents_text):
+            violations.append("[agent-governance] AGENTS.md must not use inline '@[...](...)' file expansion syntax")
+
+    # 2. Discover tracked (Git mode) or synthetic (non-Git fixture) governance & auto-exec files
+    tracked_all, git_err = _git_tracked_files(root)
+    if git_err is not None:
+        violations.append(f"[agent-governance] {git_err}")
+        return {}, violations
+
+    discovered_paths: List[str] = []
+    if tracked_all is not None:
+        discovered_paths = tracked_all
+    else:
+        for folder in (
+            ".agents",
+            ".agent",
+            "_agents",
+            "_agent",
+            "plugins",
+            "sidecars",
+            ".antigravity-plugin",
+            ".gemini-plugin",
+            ".claude-plugin",
+        ):
+            entries, walk_errs = _collect_synthetic_tree_rel_paths(root, folder)
+            for err in walk_errs:
+                violations.append(f"[agent-governance] {err}")
+            discovered_paths.extend(entries)
+            # Also catch an empty forbidden directory in synthetic fixtures (e.g., empty .agents/rules/)
+            if folder != ".agents":
+                cand_dir = root / folder
+                if cand_dir.is_dir() and not entries:
+                    violations.append(f"[agent-governance] forbidden directory present: {folder}/")
+        if (root / ".agents/rules").exists() or (root / ".agents/rules").is_symlink():
+            violations.append("[agent-governance] .agents/rules/ is forbidden (3B zero-glob-rule architecture)")
+        for fname in sorted(FORBIDDEN_AUTO_EXEC_BASENAMES | FORBIDDEN_REGISTRY_BASENAMES):
+            cand = root / fname
+            if cand.exists() or cand.is_symlink():
+                discovered_paths.append(fname)
+        if (root / "AGENTS.md").exists() or (root / "AGENTS.md").is_symlink():
+            discovered_paths.append("AGENTS.md")
+        if (root / "tools/dokitool-agent/SKILL.md").exists() or (root / "tools/dokitool-agent/SKILL.md").is_symlink():
+            discovered_paths.append("tools/dokitool-agent/SKILL.md")
+        discovered_paths = sorted(set(discovered_paths))
+
+    # 3. Repo-wide unauthorized auto-execution / alias ban + strict .agents/ fail-closed allowlist
+    agents_files: List[str] = []
+    for rel_str in discovered_paths:
+        parts = PurePosixPath(rel_str).parts
+        if not parts:
+            continue
+        top = parts[0]
+        base = parts[-1]
+        if top in FORBIDDEN_TOP_LEVEL_AGENT_DIRS:
+            violations.append(f"[agent-governance] unauthorized auto-execution or alias path forbidden: {rel_str}")
+            continue
+        if any(part in FORBIDDEN_NESTED_PLUGIN_DIRS for part in parts):
+            violations.append(f"[agent-governance] unauthorized plugin manifest path forbidden: {rel_str}")
+            continue
+        if base in FORBIDDEN_AUTO_EXEC_BASENAMES:
+            violations.append(f"[agent-governance] unauthorized auto-execution config forbidden: {rel_str}")
+            continue
+        if len(parts) == 1 and base in FORBIDDEN_REGISTRY_BASENAMES:
+            violations.append(f"[agent-governance] unauthorized registry config forbidden: {rel_str}")
+            continue
+        if top == ".agents":
+            if not _is_allowed_agents_rel_path(rel_str):
+                violations.append(
+                    f"[agent-governance] unauthorized path under .agents/ rejected by fail-closed allowlist: {rel_str}"
+                )
+                continue
+            agents_files.append(rel_str)
+
+    # 4. Validate all allowed .agents/ files (strict UTF-8, non-symlink, frontmatter, references)
+    skill_md_files = sorted(
+        p for p in agents_files if len(PurePosixPath(p).parts) == 4 and PurePosixPath(p).parts[3] == "SKILL.md"
+    )
+    ref_md_files = sorted(p for p in agents_files if p not in skill_md_files)
+    seen_skill_names: Dict[str, str] = {}
+    skill_shared_refs: Dict[str, Set[str]] = {}
+    gov_refs_checked = 0
+    md_link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+    backtick_re = re.compile(r"`([^`\n]+)`")
+
+    def _check_doc_references(source_rel: str, text: str, check_backticks: bool) -> Set[str]:
+        nonlocal gov_refs_checked
+        resolved_shared: Set[str] = set()
+        no_fences = re.sub(r"```[\s\S]*?```", "", text)
+        for m in md_link_re.finditer(no_fences):
+            raw_target = m.group(1).strip()
+            if not raw_target:
+                continue
+            if raw_target.startswith("<") and ">" in raw_target:
+                raw_target = raw_target[1 : raw_target.index(">")].strip()
+            else:
+                raw_target = raw_target.split()[0]
+            if not raw_target or raw_target.startswith(("http://", "https://", "mailto:", "data:", "#")):
+                continue
+            gov_refs_checked += 1
+            resolved, ref_err = _validate_gov_reference_target(root, source_rel, raw_target, is_backtick_ref=False)
+            if ref_err is not None:
+                violations.append(ref_err)
+            elif resolved is not None and resolved.startswith(".agents/references/"):
+                resolved_shared.add(resolved)
+
+        if check_backticks:
+            for m in backtick_re.finditer(no_fences):
+                tok = m.group(1).strip()
+                if not tok or " " in tok or "*" in tok or "<" in tok or ">" in tok or "..." in tok:
+                    continue
+                if tok.startswith(("http://", "https://", "mailto:", "data:")):
+                    continue
+                if (
+                    "references/" in tok
+                    or "references\\" in tok
+                    or tok == "references"
+                    or tok.endswith(("/references", "\\references"))
+                ):
+                    gov_refs_checked += 1
+                    resolved, ref_err = _validate_gov_reference_target(root, source_rel, tok, is_backtick_ref=True)
+                    if ref_err is not None:
+                        violations.append(ref_err)
+                    elif resolved is not None and resolved.startswith(".agents/references/"):
+                        resolved_shared.add(resolved)
+        return resolved_shared
+
+    if agents_text is not None:
+        _check_doc_references("AGENTS.md", agents_text, check_backticks=False)
+
+    for rel_str in ref_md_files:
+        _, ref_text, ref_err = _read_strict_utf8_regular_file(root, rel_str)
+        if ref_err is not None or ref_text is None:
+            violations.append(f"[agent-governance] {ref_err or f'unreadable {rel_str}'}")
+            continue
+        _check_doc_references(rel_str, ref_text, check_backticks=False)
+
+    for skill_rel in skill_md_files:
+        _, skill_text, skill_err = _read_strict_utf8_regular_file(root, skill_rel)
+        if skill_err is not None or skill_text is None:
+            violations.append(f"[agent-governance] {skill_err or f'unreadable {skill_rel}'}")
+            continue
+        fm, fm_errs = _parse_skill_frontmatter(skill_text, skill_rel)
+        if fm_errs or fm is None:
+            violations.extend(fm_errs)
+            continue
+        expected_dir = PurePosixPath(skill_rel).parts[2]
+        name = fm.get("name", "").strip()
+        desc = fm.get("description", "").strip()
+        if not name or not SKILL_NAME_RE.fullmatch(name):
+            violations.append(f"[agent-governance] {skill_rel}: invalid or missing frontmatter 'name': {name!r}")
+        elif name != expected_dir:
+            violations.append(
+                f"[agent-governance] {skill_rel}: frontmatter name {name!r} != directory name {expected_dir!r}"
+            )
+        else:
+            if name in seen_skill_names:
+                violations.append(
+                    f"[agent-governance] duplicate skill name {name!r} in {skill_rel} and {seen_skill_names[name]}"
+                )
+            else:
+                seen_skill_names[name] = skill_rel
+        if not desc:
+            violations.append(f"[agent-governance] {skill_rel}: frontmatter 'description' must be non-empty")
+
+        skill_shared_refs[expected_dir] = _check_doc_references(skill_rel, skill_text, check_backticks=True)
+
+    # 5. Cross-repo skill uniqueness against tools/dokitool-agent/SKILL.md ONLY (never rglob SKILL.md)
+    agent_skill_rel = "tools/dokitool-agent/SKILL.md"
+    _, agent_skill_text, agent_skill_err = _read_strict_utf8_regular_file(root, agent_skill_rel)
+    if agent_skill_err is not None or agent_skill_text is None:
+        violations.append(f"[agent-governance] {agent_skill_err or f'missing {agent_skill_rel}'}")
+    else:
+        afm, afm_errs = _parse_skill_frontmatter(agent_skill_text, agent_skill_rel)
+        if afm_errs or afm is None:
+            violations.extend(afm_errs)
+        else:
+            aname = afm.get("name", "").strip()
+            adesc = afm.get("description", "").strip()
+            if not aname or not SKILL_NAME_RE.fullmatch(aname):
+                violations.append(f"[agent-governance] {agent_skill_rel}: invalid or missing frontmatter 'name': {aname!r}")
+            elif aname in seen_skill_names:
+                violations.append(
+                    f"[agent-governance] duplicate skill name {aname!r} in {agent_skill_rel} and {seen_skill_names[aname]}"
+                )
+            else:
+                seen_skill_names[aname] = agent_skill_rel
+            if not adesc:
+                violations.append(f"[agent-governance] {agent_skill_rel}: frontmatter 'description' must be non-empty")
+
+    # 6. Verify required governance skills + shared single source of truth for high-risk boundaries
+    for req_skill in REQUIRED_GOVERNANCE_SKILLS:
+        if req_skill not in seen_skill_names:
+            violations.append(f"[agent-governance] missing required governance skill {req_skill!r}")
+
+    shared_bytes, _, shared_err = _read_strict_utf8_regular_file(root, SHARED_HIGH_RISK_REF)
+    if shared_err is not None or shared_bytes is None:
+        violations.append(f"[agent-governance] missing shared high-risk reference {SHARED_HIGH_RISK_REF}: {shared_err}")
+    else:
+        for req_skill in REQUIRED_GOVERNANCE_SKILLS:
+            refs = skill_shared_refs.get(req_skill, set())
+            if SHARED_HIGH_RISK_REF not in refs:
+                violations.append(
+                    f"[agent-governance] skill {req_skill!r} must reference shared high-risk truth source {SHARED_HIGH_RISK_REF}"
+                )
+        # Reject duplicated high-risk-boundaries.md inside per-skill references/
+        for rel_str in ref_md_files:
+            parts = PurePosixPath(rel_str).parts
+            if len(parts) == 5 and parts[1] == "skills" and parts[3] == "references":
+                if parts[4] == "high-risk-boundaries.md":
+                    violations.append(
+                        f"[agent-governance] duplicated high-risk reference forbidden inside skill directory: {rel_str}"
+                    )
+                else:
+                    cand_bytes, _, _ = _read_strict_utf8_regular_file(root, rel_str)
+                    if cand_bytes is not None and cand_bytes == shared_bytes:
+                        violations.append(
+                            f"[agent-governance] {rel_str} duplicates shared truth source {SHARED_HIGH_RISK_REF}"
+                        )
+
+    return {
+        "agents_md_bytes": agents_size,
+        "governance_skills": len(skill_md_files),
+        "repo_unique_skills": len(seen_skill_names),
+        "governance_refs_checked": gov_refs_checked,
+        "shared_high_risk_ref": SHARED_HIGH_RISK_REF,
+    }, violations
+
+
 def run_all_checks(root: Path = ROOT) -> Dict[str, Any]:
     root = Path(root)
     summary: Dict[str, Any] = {}
@@ -1108,6 +1890,7 @@ def run_all_checks(root: Path = ROOT) -> Dict[str, Any]:
         check_cross_surface_cdn_host_parity,
         check_docs_fact_and_capability_parity,
         check_release_signing_ssot,
+        check_agent_governance_ssot,
     )
     for fn in check_fns:
         part, errs = fn(root)

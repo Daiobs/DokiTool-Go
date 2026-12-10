@@ -42,6 +42,7 @@ class ClassifyPathsTests(unittest.TestCase):
             ],
             [
                 "Makefile",
+                "AGENTS.md",
                 "README.md",
                 "LICENSE",
                 "NOTICE",
@@ -54,6 +55,15 @@ class ClassifyPathsTests(unittest.TestCase):
                 ".github/ISSUE_TEMPLATE/bug_report.yml",
                 "ops/examples/api-keys.example.json",
                 "examples/agent_batch_download.py",
+            ],
+            [
+                "AGENTS.md",
+                ".agents/references/high-risk-boundaries.md",
+                ".agents/skills/dokitool-dev-delivery/SKILL.md",
+                ".agents/skills/dokitool-dev-delivery/references/task-contracts.md",
+                ".agents/skills/dokitool-independent-review/SKILL.md",
+                ".agents/skills/dokitool-independent-review/references/review-rubric.md",
+                ".github/PULL_REQUEST_TEMPLATE.md",
             ],
         ]
         for paths in cases:
@@ -187,6 +197,103 @@ class ClassifyPathsTests(unittest.TestCase):
                 self.assertTrue(res.run_l2_e2e)
                 self.assertTrue(res.reason.startswith("fail-closed:"))
 
+    def test_agents_non_markdown_scripts_configs_empty_stems_and_aliases_fail_closed(self) -> None:
+        fail_closed_cases = [
+            [".agents/hooks.json"],
+            [".agents/mcp_config.json"],
+            [".agents/workflows.json"],
+            [".agents/workflow.json"],
+            [".agents/plugins.json"],
+            [".agents/skills/dokitool-dev-delivery/scripts/run.py"],
+            [".agents/skills/dokitool-dev-delivery/scripts/helper.mjs"],
+            [".agents/skills/dokitool-dev-delivery/scripts/check.sh"],
+            [".agents/skills/dokitool-dev-delivery/scripts/notes.md"],
+            [".agents/skills/dokitool-dev-delivery/helper.py"],
+            [".agents/skills/dokitool-dev-delivery/helper.mjs"],
+            [".agents/skills/dokitool-dev-delivery/helper.sh"],
+            [".agents/skills/dokitool-dev-delivery/config.json"],
+            [".agents/skills/dokitool-dev-delivery/meta.yaml"],
+            [".agents/skills/dokitool-dev-delivery/README"],
+            [".agents/skills/dokitool-dev-delivery/NOTE.MD"],
+            [".agents/.md"],
+            [".agents/skills/dokitool-dev-delivery/.md"],
+            [".agents/skills/dokitool-dev-delivery/.hidden.md"],
+            [".agents/skills/dokitool-dev-delivery/bad..md"],
+            [".agents/ .md"],
+            [".agents/rules/high-risk-boundaries.md"],
+            [".agents/agents/custom.md"],
+            [".agents/sidecars/demo/sidecar.json"],
+            [".agents/plugins/demo/plugin.json"],
+            [".agent/SKILL.md"],
+            ["_agents/SKILL.md"],
+            ["_agent/SKILL.md"],
+            [".mcp.json"],
+            ["AGENTS.md", ".agents/hooks.json"],
+        ]
+        for paths in fail_closed_cases:
+            with self.subTest(paths=paths):
+                res = MOD.classify_paths(paths)
+                self.assertTrue(res.run_go)
+                self.assertTrue(res.run_frontend)
+                self.assertTrue(res.run_l2_e2e)
+                self.assertTrue(res.reason.startswith("fail-closed:"), msg=res.reason)
+
+    def test_governance_markdown_mixed_with_code_or_workflows_preserves_required_gates(self) -> None:
+        mixed_backend = MOD.classify_paths([
+            "AGENTS.md",
+            ".agents/skills/dokitool-dev-delivery/SKILL.md",
+            "backend/internal/api/handler.go",
+        ])
+        self.assertTrue(mixed_backend.run_go)
+        self.assertFalse(mixed_backend.run_frontend)
+        self.assertFalse(mixed_backend.run_l2_e2e)
+
+        mixed_frontend = MOD.classify_paths([
+            "AGENTS.md",
+            ".agents/references/high-risk-boundaries.md",
+            "frontend/src/App.vue",
+        ])
+        self.assertFalse(mixed_frontend.run_go)
+        self.assertTrue(mixed_frontend.run_frontend)
+        self.assertFalse(mixed_frontend.run_l2_e2e)
+
+        mixed_frontend_core = MOD.classify_paths([
+            ".agents/skills/dokitool-independent-review/SKILL.md",
+            "frontend/src/core/capabilityHub.ts",
+        ])
+        self.assertFalse(mixed_frontend_core.run_go)
+        self.assertTrue(mixed_frontend_core.run_frontend)
+        self.assertTrue(mixed_frontend_core.run_l2_e2e)
+
+        mixed_workflow = MOD.classify_paths([
+            "AGENTS.md",
+            ".github/workflows/ci.yml",
+        ])
+        self.assertTrue(mixed_workflow.run_go)
+        self.assertTrue(mixed_workflow.run_frontend)
+        self.assertTrue(mixed_workflow.run_l2_e2e)
+
+    def test_ci_workflow_runs_repo_contracts_unconditionally_in_repo_only_mode(self) -> None:
+        ci_text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        # Locate the repo-contracts block and confirm its steps have no run_go/run_frontend skip condition.
+        start = ci_text.index("- name: Verify reviewed source inventory")
+        end = ci_text.index("- name: Install locked frontend dependencies")
+        repo_contracts_block = ci_text[start:end]
+        for required_cmd in (
+            "scripts/check-public-files.py --staged",
+            "scripts/prod-smoke/test_smoke.py",
+            "scripts/prod-smoke/test_patrol.py",
+            "unittest discover -s scripts/tests",
+            "scripts/check-upstream-updates.py --check-local-pins",
+            "scripts/check-ssot-consistency.py",
+            "scripts/check-workflows.py --require-pyyaml",
+            "scripts/test-unified-schema.py",
+            "scripts/check-openapi.py --require-jsonschema",
+            "scripts/check-supply-chain.py --offline",
+        ):
+            self.assertIn(required_cmd, repo_contracts_block)
+        self.assertNotIn("if:", repo_contracts_block)
+
 
 class GitIntegrationTests(unittest.TestCase):
     def _git(self, repo: Path, *args: str) -> str:
@@ -305,6 +412,67 @@ class GitIntegrationTests(unittest.TestCase):
                     self.assertIn("run_go=true\n", gh_out.read_text(encoding="utf-8"))
                     self.assertIn("run_frontend=true\n", gh_out.read_text(encoding="utf-8"))
                     self.assertIn("run_l2_e2e=true\n", gh_out.read_text(encoding="utf-8"))
+
+    def test_git_add_delete_and_rename_for_agent_governance_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._git(repo, "init", "-b", "main")
+            self._git(repo, "config", "user.name", "Test")
+            self._git(repo, "config", "user.email", "test@example.invalid")
+
+            (repo / ".agents/skills/demo/references").mkdir(parents=True)
+            (repo / ".agents/skills/demo/scripts").mkdir(parents=True)
+            (repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            (repo / ".agents/skills/demo/SKILL.md").write_text("---\nname: demo\ndescription: x\n---\n", encoding="utf-8")
+            (repo / ".agents/skills/demo/references/a.md").write_text("# A\n", encoding="utf-8")
+            (repo / ".agents/skills/demo/scripts/tool.py").write_text("print(1)\n", encoding="utf-8")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "init")
+            base_sha = self._git(repo, "rev-parse", "HEAD")
+
+            # 1) Add + rename + delete pure governance markdown -> repo-only
+            self._git(repo, "checkout", "-b", "pr-gov-md-ops", base_sha)
+            (repo / ".agents/skills/demo/references/b.md").write_text("# B\n", encoding="utf-8")
+            self._git(repo, "mv", ".agents/skills/demo/references/a.md", ".agents/skills/demo/references/a-renamed.md")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "add and rename gov md")
+            self._git(repo, "rm", ".agents/skills/demo/references/b.md")
+            self._git(repo, "commit", "-m", "delete added gov md")
+            gov_head = self._git(repo, "rev-parse", "HEAD")
+            paths, err = MOD.changed_files_from_git(repo, base_sha, gov_head)
+            self.assertIsNone(err)
+            assert paths is not None
+            res = MOD.classify_paths(paths)
+            self.assertFalse(res.run_go)
+            self.assertFalse(res.run_frontend)
+            self.assertFalse(res.run_l2_e2e)
+            self.assertEqual(res.reason, "repo-only")
+
+            # 2) Adding .agents/hooks.json -> fail closed
+            self._git(repo, "checkout", "-b", "pr-gov-hooks", base_sha)
+            (repo / ".agents/hooks.json").write_text("{}\n", encoding="utf-8")
+            self._git(repo, "add", ".agents/hooks.json")
+            self._git(repo, "commit", "-m", "add hooks")
+            hooks_head = self._git(repo, "rev-parse", "HEAD")
+            paths, err = MOD.changed_files_from_git(repo, base_sha, hooks_head)
+            self.assertIsNone(err)
+            assert paths is not None
+            res = MOD.classify_paths(paths)
+            self.assertTrue(res.run_go and res.run_frontend and res.run_l2_e2e)
+            self.assertTrue(res.reason.startswith("fail-closed:"))
+
+            # 3) Renaming an executable script under .agents/.../scripts/ to .md still fails closed via --no-renames
+            self._git(repo, "checkout", "-b", "pr-gov-rename-script", base_sha)
+            self._git(repo, "mv", ".agents/skills/demo/scripts/tool.py", ".agents/skills/demo/references/tool.md")
+            self._git(repo, "commit", "-m", "rename script to md")
+            mv_head = self._git(repo, "rev-parse", "HEAD")
+            paths, err = MOD.changed_files_from_git(repo, base_sha, mv_head)
+            self.assertIsNone(err)
+            assert paths is not None
+            self.assertIn(".agents/skills/demo/scripts/tool.py", paths)
+            res = MOD.classify_paths(paths)
+            self.assertTrue(res.run_go and res.run_frontend and res.run_l2_e2e)
+            self.assertTrue(res.reason.startswith("fail-closed:"))
 
 
 if __name__ == "__main__":

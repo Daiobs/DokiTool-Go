@@ -196,7 +196,53 @@ def _create_valid_repo(repo: Path) -> None:
     )
     _write(
         repo / "tools/dokitool-agent/SKILL.md",
+        "---\n"
+        "name: dokitool-agent\n"
+        "description: Zero-dependency DokiTool Agent CLI and stdio MCP skill.\n"
+        "---\n\n"
         "# Skill\nTools: `dokitool_inspect_media`, `dokitool_build_bundle`\n",
+    )
+    _write(
+        repo / "AGENTS.md",
+        "# DokiTool-Go AI Agent Governance\n\n"
+        "Public-repo AI rules only; grants zero authority.\n"
+        "See `SECURITY.md` and `docs/PLATFORM-ARCHITECTURE.md`.\n",
+    )
+    _write(
+        repo / ".agents/references/high-risk-boundaries.md",
+        "# High-Risk Guardrails\n\nShared single source of truth for high-risk subsystems.\n",
+    )
+    _write(
+        repo / ".agents/skills/dokitool-dev-delivery/SKILL.md",
+        "---\n"
+        "name: dokitool-dev-delivery\n"
+        "description: >-\n"
+        "  Autonomous development and delivery workflow\n"
+        "  for DokiTool-Go.\n"
+        "---\n\n"
+        "# Dev Delivery\n"
+        "See [references/task-contracts.md](references/task-contracts.md) and "
+        "[../../references/high-risk-boundaries.md](../../references/high-risk-boundaries.md).\n",
+    )
+    _write(
+        repo / ".agents/skills/dokitool-dev-delivery/references/task-contracts.md",
+        "# Task Contracts\n\n3+1 contract reference.\n",
+    )
+    _write(
+        repo / ".agents/skills/dokitool-independent-review/SKILL.md",
+        "---\n"
+        "name: dokitool-independent-review\n"
+        "description: |-\n"
+        "  Read-only independent cross-review workflow\n"
+        "  for DokiTool-Go pull requests.\n"
+        "---\n\n"
+        "# Independent Review\n"
+        "See [references/review-rubric.md](references/review-rubric.md) and "
+        "[../../references/high-risk-boundaries.md](../../references/high-risk-boundaries.md).\n",
+    )
+    _write(
+        repo / ".agents/skills/dokitool-independent-review/references/review-rubric.md",
+        "# Review Rubric\n\n5-tuple SHA binding reference.\n",
     )
     _write(
         repo / "tools/dokitool-agent/pyproject.toml",
@@ -363,7 +409,7 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
             _create_valid_repo(repo)
             report = SSOT.run_all_checks(repo)
             self.assertTrue(report["passed"], msg=report["violations"])
-            self.assertEqual(report["checks"], 11)
+            self.assertEqual(report["checks"], 12)
             self.assertEqual(report["summary"]["core_platforms"], 3)
             self.assertEqual(report["summary"]["product_version"], "0.1.0")
             self.assertEqual(report["summary"]["extension_version"], "0.1.0")
@@ -837,6 +883,386 @@ class CheckSSOTConsistencyTests(unittest.TestCase):
             regressed = SSOT.run_all_checks(repo)
             self.assertFalse(regressed["passed"])
             self.assertTrue(any("[ext-baseline-ssot]" in v for v in regressed["violations"]))
+
+    def test_agent_governance_agents_md_and_frontmatter_fail_closed(self) -> None:
+        # 1. AGENTS.md boundary failures
+        with self.subTest(case="agents-md-missing"), tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _create_valid_repo(repo)
+            (repo / "AGENTS.md").unlink()
+            _, errs = SSOT.check_agent_governance_ssot(repo)
+            self.assertTrue(any("[agent-governance]" in e and "AGENTS.md" in e for e in errs), msg=errs)
+
+        with self.subTest(case="agents-md-oversized"), tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _create_valid_repo(repo)
+            _write(repo / "AGENTS.md", "# Oversized\n" + ("a" * 4100) + "\n")
+            _, errs = SSOT.check_agent_governance_ssot(repo)
+            self.assertTrue(any("outside allowed range" in e for e in errs), msg=errs)
+
+        with self.subTest(case="agents-md-inline-at-expansion"), tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _create_valid_repo(repo)
+            _write(repo / "AGENTS.md", "# Bad\nInclude " + "@" + "[sec](SECURITY.md)\n")
+            _, errs = SSOT.check_agent_governance_ssot(repo)
+            self.assertTrue(any("expansion syntax" in e for e in errs), msg=errs)
+
+        with self.subTest(case="agents-md-symlink"), tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _create_valid_repo(repo)
+            real = repo / "REAL_AGENTS.md"
+            real.write_text((repo / "AGENTS.md").read_text(encoding="utf-8"), encoding="utf-8")
+            (repo / "AGENTS.md").unlink()
+            (repo / "AGENTS.md").symlink_to(real)
+            _, errs = SSOT.check_agent_governance_ssot(repo)
+            self.assertTrue(any("symlink" in e for e in errs), msg=errs)
+
+        with self.subTest(case="agents-md-non-utf8"), tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _create_valid_repo(repo)
+            (repo / "AGENTS.md").write_bytes(b"\xff\xfe# bad utf8\n")
+            _, errs = SSOT.check_agent_governance_ssot(repo)
+            self.assertTrue(any("invalid UTF-8" in e for e in errs), msg=errs)
+
+        # 2. Frontmatter parser fail-closed matrix (pure Python stdlib)
+        bad_frontmatters = [
+            ("missing-opening", "name: dokitool-dev-delivery\ndescription: x\n---\n# Body\n"),
+            ("missing-closing", "---\nname: dokitool-dev-delivery\ndescription: x\n# Body\n"),
+            ("utf8-bom", "\ufeff---\nname: dokitool-dev-delivery\ndescription: x\n---\n"),
+            ("duplicate-name", "---\nname: dokitool-dev-delivery\nname: other\ndescription: x\n---\n"),
+            ("duplicate-description", "---\nname: dokitool-dev-delivery\ndescription: a\ndescription: b\n---\n"),
+            ("empty-description-quoted", '---\nname: dokitool-dev-delivery\ndescription: "   "\n---\n'),
+            ("empty-block-scalar", "---\nname: dokitool-dev-delivery\ndescription: >-\n\n---\n"),
+            ("name-dir-mismatch", "---\nname: wrong-name\ndescription: valid\n---\n"),
+            ("tab-indent", "---\nname: dokitool-dev-delivery\ndescription: >-\n\tindented\n---\n"),
+            ("inconsistent-block-indent", "---\nname: dokitool-dev-delivery\ndescription: >-\n    line1\n  line2\n---\n"),
+            ("bad-block-header", "---\nname: dokitool-dev-delivery\ndescription: >- bogus\n  line1\n---\n"),
+            ("malformed-no-colon", "---\nname: dokitool-dev-delivery\nnot_a_kv_pair\ndescription: ok\n---\n"),
+            ("nested-mapping-rejected", "---\nname: dokitool-dev-delivery\ndescription:\n  nested: bad\n---\n"),
+            ("unquoted-colon-space", "---\nname: dokitool-dev-delivery\ndescription: bad: value\n---\n"),
+        ]
+        skill_rel = "dokitool-dev-delivery/SKILL.md"
+        for label, fm_text in bad_frontmatters:
+            with self.subTest(frontmatter=label), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                _create_valid_repo(repo)
+                _write(repo / ".agents/skills" / skill_rel, fm_text)
+                _, errs = SSOT.check_agent_governance_ssot(repo)
+                self.assertTrue(any("[agent-governance]" in e for e in errs), msg=f"{label}: {errs}")
+
+        # Valid quoted & multiline styles pass
+        valid_frontmatters = [
+            '---\nname: "dokitool-dev-delivery"\ndescription: \'Single quoted \'\'ok\'\' text\'\n---\n',
+            "---\n# comment\nname: dokitool-dev-delivery\ndescription: |\n  Line 1\n\n  Line 2\n---\n",
+        ]
+        for idx, fm_head in enumerate(valid_frontmatters):
+            with self.subTest(valid_fm=idx), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                _create_valid_repo(repo)
+                _write(
+                    repo / ".agents/skills" / skill_rel,
+                    fm_head
+                    + "[references/task-contracts.md](references/task-contracts.md) "
+                    + "[../../references/high-risk-boundaries.md](../../references/high-risk-boundaries.md)\n",
+                )
+                _, errs = SSOT.check_agent_governance_ssot(repo)
+                self.assertEqual(errs, [], msg=errs)
+
+    def test_agent_governance_auto_exec_allowlist_and_aliases_fail_closed(self) -> None:
+        forbidden_files = [
+            ".agents/rules/high-risk-boundaries.md",
+            ".agents/hooks.json",
+            ".agents/mcp_config.json",
+            ".agents/agents/custom-worker.md",
+            ".agents/skills/dokitool-dev-delivery/scripts/run.py",
+            ".agents/skills/dokitool-dev-delivery/extra.txt",
+            ".agents/workflows.json",
+            ".agents/workflow.json",
+            ".agents/plugins.json",
+            ".agents/skills.json",
+            ".agents/rules.json",
+            ".agents/sidecars/demo/sidecar.json",
+            ".mcp.json",
+            "hooks.json",
+            "mcp_config.json",
+            "workflows.json",
+            "workflow.json",
+            "plugins.json",
+            "skills.json",
+            "rules.json",
+            "gemini-extension.json",
+            "sidecars/demo/sidecar.json",
+            "plugins/demo/plugin.json",
+            ".antigravity-plugin/plugin.json",
+            ".gemini-plugin/plugin.json",
+            ".claude-plugin/plugin.json",
+            ".agent/rules.md",
+            "_agents/rules.md",
+            "_agent/rules.md",
+        ]
+        for rel in forbidden_files:
+            with self.subTest(forbidden=rel), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                _create_valid_repo(repo)
+                _write(repo / rel, "{}\n")
+                _, errs = SSOT.check_agent_governance_ssot(repo)
+                self.assertTrue(any("[agent-governance]" in e for e in errs), msg=f"{rel}: {errs}")
+
+        # Even an empty .agents/rules/ directory must fail closed in synthetic check
+        with self.subTest(forbidden="empty-.agents/rules"), tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _create_valid_repo(repo)
+            (repo / ".agents/rules").mkdir(parents=True)
+            _, errs = SSOT.check_agent_governance_ssot(repo)
+            self.assertTrue(any(".agents/rules/" in e for e in errs), msg=errs)
+
+    def test_agent_governance_skill_uniqueness_and_build_artifact_immunity(self) -> None:
+        # Duplicate skill name colliding with tools/dokitool-agent/SKILL.md fails closed
+        with self.subTest(case="duplicate-with-tools-skill"), tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _create_valid_repo(repo)
+            _write(
+                repo / ".agents/skills/dokitool-agent/SKILL.md",
+                "---\nname: dokitool-agent\ndescription: Duplicate skill name\n---\n",
+            )
+            _, errs = SSOT.check_agent_governance_ssot(repo)
+            self.assertTrue(any("duplicate skill name 'dokitool-agent'" in e for e in errs), msg=errs)
+
+        # Presence of untracked build artifact tools/dokitool-agent/build/lib/dokitool_agent/SKILL.md MUST NOT false-positive
+        with self.subTest(case="build-artifact-skill-ignored"), tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _create_valid_repo(repo)
+            _write(
+                repo / "tools/dokitool-agent/build/lib/dokitool_agent/SKILL.md",
+                (repo / "tools/dokitool-agent/SKILL.md").read_text(encoding="utf-8"),
+            )
+            report = SSOT.run_all_checks(repo)
+            self.assertTrue(report["passed"], msg=report["violations"])
+            self.assertEqual(report["summary"]["repo_unique_skills"], 3)
+
+    def test_agent_governance_references_scope_symlinks_and_shared_truth(self) -> None:
+        skill_path = Path(".agents/skills/dokitool-dev-delivery/SKILL.md")
+        bad_ref_injections = [
+            ("broken-md-link", "\nSee [missing](references/does-not-exist.md)\n"),
+            ("broken-backtick-ref", "\nSee `references/does-not-exist.md`\n"),
+            ("backslash-md-link", "\nSee [win](references\\task-contracts.md)\n"),
+            ("backslash-backtick", "\nSee `references\\task-contracts.md`\n"),
+            ("abs-posix-md-link", "\nSee [abs](/AGENTS.md)\n"),
+            ("abs-win-md-link", "\nSee [win](C:/temp/task-contracts.md)\n"),
+            ("abs-backtick-ref", "\nSee `/abs/references/task-contracts.md`\n"),
+            ("directory-md-link", "\nSee [dir](references)\n"),
+            ("directory-backtick", "\nSee `../../references`\n"),
+            ("escape-root-link", "\nSee [escape](../../../../outside.md)\n"),
+            ("cross-skill-private-ref", "\nSee [other](../dokitool-independent-review/references/review-rubric.md)\n"),
+            ("cross-skill-backtick-ref", "\nSee `../dokitool-independent-review/references/review-rubric.md`\n"),
+        ]
+        for label, snippet in bad_ref_injections:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                _create_valid_repo(repo)
+                target = repo / skill_path
+                target.write_text(target.read_text(encoding="utf-8") + snippet, encoding="utf-8")
+                _, errs = SSOT.check_agent_governance_ssot(repo)
+                self.assertTrue(any("[agent-governance]" in e for e in errs), msg=f"{label}: {errs}")
+
+        # Symlink target file inside references/
+        with self.subTest(case="symlink-ref-file"), tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _create_valid_repo(repo)
+            link_path = repo / ".agents/skills/dokitool-dev-delivery/references/alias.md"
+            link_path.symlink_to(repo / ".agents/references/high-risk-boundaries.md")
+            target = repo / skill_path
+            target.write_text(target.read_text(encoding="utf-8") + "\nSee [alias](references/alias.md)\n", encoding="utf-8")
+            _, errs = SSOT.check_agent_governance_ssot(repo)
+            self.assertTrue(any("symlink" in e for e in errs), msg=errs)
+
+        # Symlink ancestor directory crossed via `..`
+        with self.subTest(case="symlink-ancestor-traversal"), tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _create_valid_repo(repo)
+            sym_dir = repo / ".agents/skills/dokitool-dev-delivery/references/linkdir"
+            sym_dir.symlink_to(repo / ".agents/references")
+            target = repo / skill_path
+            target.write_text(
+                target.read_text(encoding="utf-8") + "\nSee [sneaky](references/linkdir/high-risk-boundaries.md)\n",
+                encoding="utf-8",
+            )
+            _, errs = SSOT.check_agent_governance_ssot(repo)
+            self.assertTrue(any("symlink" in e for e in errs), msg=errs)
+
+        # Missing shared high-risk reference in one skill fails closed
+        with self.subTest(case="missing-shared-ref-in-skill"), tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _create_valid_repo(repo)
+            target = repo / skill_path
+            target.write_text(
+                target.read_text(encoding="utf-8").replace(
+                    "[../../references/high-risk-boundaries.md](../../references/high-risk-boundaries.md)",
+                    "none",
+                ),
+                encoding="utf-8",
+            )
+            _, errs = SSOT.check_agent_governance_ssot(repo)
+            self.assertTrue(any("must reference shared high-risk truth source" in e for e in errs), msg=errs)
+
+        # Duplicating high-risk-boundaries.md inside a skill's references/ fails closed
+        with self.subTest(case="duplicated-high-risk-ref"), tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _create_valid_repo(repo)
+            _write(
+                repo / ".agents/skills/dokitool-dev-delivery/references/high-risk-boundaries.md",
+                "# Copy\n",
+            )
+            _, errs = SSOT.check_agent_governance_ssot(repo)
+            self.assertTrue(any("duplicated high-risk reference" in e for e in errs), msg=errs)
+
+    def test_desensitization_patterns_positive_and_benign_zero_false_positives(self) -> None:
+        # Assemble synthetic tokens/paths at runtime so static secret scanners do not false-positive.
+        auth_hdr = "Authorization: " + "Bearer " + ("AbCdEf123456" * 3)
+        standalone_jwt = "Bearer " + "eyJ" + "hbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0." + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6y"
+        standalone_tok = "Bearer " + "dkt_" + ("9a8b7c6d" * 3)
+        fake_uuid = "12345678-1234-5678-9abc-def012345678"
+
+        positive_cases = [
+            ("macos-home-slash", "/Users/alice/workspace/repo", "macos-home-path"),
+            ("macos-home-bare", "cd /Users/alice", "macos-home-path"),
+            ("linux-home-slash", "/home/bob/work/repo", "linux-home-path"),
+            ("linux-home-bare", "cd /home/bob", "linux-home-path"),
+            ("win-user-backslash", "C:\\Users\\alice\\repo", "windows-user-path"),
+            ("win-user-slash", "D:/Users/alice/repo", "windows-user-path"),
+            ("win-unc-user", "\\\\HOST01\\Users\\alice\\repo", "windows-user-path"),
+            ("file-uri-triple-slash", "file" + ":///etc/passwd", "file-uri"),
+            ("file-uri-localhost", "file" + "://localhost/tmp/secret.txt", "file-uri"),
+            ("file-uri-win-drive", "file" + "://C:/temp/secret.txt", "file-uri"),
+            ("file-uri-smb-host", "file" + "://fileserver/share/secret.txt", "file-uri"),
+            ("gemini-dir-unix", "~/.gemini/config/settings.json", "gemini-dir"),
+            ("gemini-dir-win", "C:\\temp\\.gemini\\antigravity", "gemini-dir"),
+            ("session-brain-uuid", f"brain/{fake_uuid}/notes.md", "agent-session-path"),
+            ("session-brain-win", f"brain\\{fake_uuid}\\notes.md", "agent-session-path"),
+            ("session-sys-logs", "/tmp/.system_generated/logs/transcript.jsonl", "agent-session-path"),
+            ("session-ag-brain", "/tmp/antigravity/brain/session", "agent-session-path"),
+            ("private-dir-ops", "see ops-private/notes.md", "local-private-dir"),
+            ("private-dir-loopback", "load dev-loopback-extension/", "local-private-dir"),
+            ("local-proxy-port", "http://127.0.0.1:7897", "local-proxy-port"),
+            ("auth-bearer-secret", auth_hdr, "raw-bearer-token"),
+            ("standalone-jwt-bearer", standalone_jwt, "raw-bearer-token"),
+            ("standalone-alnum-bearer", standalone_tok, "raw-bearer-token"),
+        ]
+        target_files = (
+            "AGENTS.md",
+            ".agents/references/high-risk-boundaries.md",
+            ".agents/skills/dokitool-dev-delivery/SKILL.md",
+        )
+        for idx, (label, payload, expected_pattern) in enumerate(positive_cases):
+            rel = target_files[idx % len(target_files)]
+            with self.subTest(case=label, file=rel), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                _create_valid_repo(repo)
+                path = repo / rel
+                path.write_text(path.read_text(encoding="utf-8") + f"\nLeak: {payload}\n", encoding="utf-8")
+                _, errs = SSOT.check_public_docs_desensitization(repo)
+                self.assertTrue(
+                    any(expected_pattern in e and rel in e for e in errs),
+                    msg=f"{label} ({rel}): expected {expected_pattern} in {errs}",
+                )
+
+        # Benign normal content (mirroring real tracked docs) must have ZERO false positives
+        with self.subTest(case="benign-docs-zero-false-positives"), tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _create_valid_repo(repo)
+            _write(
+                repo / "docs/EXTENSION.md",
+                "# Extension v0.1.0\n拒绝 `chrome://`、`file://`、IP、内网主机名。\n",
+            )
+            _write(
+                repo / "scripts/prod-smoke/README.md",
+                "# Prod Smoke\n扫描 `/Users/`、`/home/`、`C:\\Users\\` 本机路径与 `Bearer` 令牌。\n",
+            )
+            _write(
+                repo / "docs/API.md",
+                "# API\n- `GET /api/platforms`\n- `GET /api/monitor/patrol`\n"
+                "- `Authorization: Bearer <DOKITOOL_API_TOKEN>`\n"
+                "- `Authorization: Bearer $DOKITOOL_API_TOKEN`\n"
+                "- `Authorization: Bearer YOUR_TOKEN_PLACEHOLDER_VALUE`\n"
+                "- Supports Bearer token authentication and https://example.com/home/page links.\n",
+            )
+            _, errs = SSOT.check_public_docs_desensitization(repo)
+            self.assertEqual(errs, [], msg=errs)
+
+    def test_desensitization_and_governance_real_git_repo_worktree_and_forced_ds_store(self) -> None:
+        def _git(cwd: Path, *args: str) -> str:
+            proc = subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+            return proc.stdout.strip()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            _create_valid_repo(repo)
+            _write(repo / ".gitignore", ".DS_Store\ntools/dokitool-agent/build/\n")
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.name", "Test")
+            _git(repo, "config", "user.email", "test@example.invalid")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "init")
+
+            # 1) Untracked .gitignore junk (.DS_Store + build/lib/.../SKILL.md) MUST NOT fail
+            (repo / ".agents/.DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1\xff\xfe")
+            _write(
+                repo / "tools/dokitool-agent/build/lib/dokitool_agent/SKILL.md",
+                (repo / "tools/dokitool-agent/SKILL.md").read_text(encoding="utf-8"),
+            )
+            report = SSOT.run_all_checks(repo)
+            self.assertTrue(report["passed"], msg=report["violations"])
+
+            # 2) Git worktree support: check runs cleanly inside a real git worktree
+            wt = base / "wt"
+            _git(repo, "worktree", "add", "-b", "wt-branch", str(wt), "HEAD")
+            try:
+                wt_report = SSOT.run_all_checks(wt)
+                self.assertTrue(wt_report["passed"], msg=wt_report["violations"])
+                # Leak inside worktree AGENTS.md is caught
+                (wt / "AGENTS.md").write_text(
+                    (wt / "AGENTS.md").read_text(encoding="utf-8") + "\nSee /Users/mallory/secret\n",
+                    encoding="utf-8",
+                )
+                _, wt_errs = SSOT.check_public_docs_desensitization(wt)
+                self.assertTrue(any("macos-home-path" in e and "AGENTS.md" in e for e in wt_errs), msg=wt_errs)
+            finally:
+                _git(repo, "worktree", "remove", "--force", str(wt))
+
+            # 3) Nested non-Git synthetic directory inside a Git repo does NOT inherit parent's index
+            nested = repo / "tmp-nested-synthetic"
+            nested.mkdir()
+            _create_valid_repo(nested)
+            _write(nested / "AGENTS.md", "# Nested\nLeak: /Users/nested/private\n")
+            _, nested_errs = SSOT.check_public_docs_desensitization(nested)
+            self.assertTrue(any("macos-home-path" in e and "AGENTS.md" in e for e in nested_errs), msg=nested_errs)
+
+            # 4) Force-tracking .agents/.DS_Store via `git add -f` MUST fail closed (never silently skipped!)
+            _git(repo, "add", "-f", ".agents/.DS_Store")
+            _, ds_desens_errs = SSOT.check_public_docs_desensitization(repo)
+            _, ds_gov_errs = SSOT.check_agent_governance_ssot(repo)
+            self.assertTrue(any("NUL byte" in e and ".DS_Store" in e for e in ds_desens_errs), msg=ds_desens_errs)
+            self.assertTrue(any("allowlist" in e and ".DS_Store" in e for e in ds_gov_errs), msg=ds_gov_errs)
+            _git(repo, "rm", "--cached", "-f", ".agents/.DS_Store")
+
+            # 5) Tracked non-UTF-8 file under .agents/ MUST fail closed in desensitization
+            bad_utf8 = repo / ".agents/notes.txt"
+            bad_utf8.write_bytes(b"\xff\xfe\xfdnot-utf8")
+            _git(repo, "add", "-f", ".agents/notes.txt")
+            _, utf8_errs = SSOT.check_public_docs_desensitization(repo)
+            self.assertTrue(any("invalid UTF-8" in e and "notes.txt" in e for e in utf8_errs), msg=utf8_errs)
+
+            # 6) Tracked text file of non-.md extension with leak MUST be scanned & fail closed
+            bad_utf8.write_text("hidden ops-private reference\n", encoding="utf-8")
+            _, txt_errs = SSOT.check_public_docs_desensitization(repo)
+            self.assertTrue(any("local-private-dir" in e and "notes.txt" in e for e in txt_errs), msg=txt_errs)
+
+            # 7) Tracked file deleted from working tree MUST fail closed (not silently skipped)
+            bad_utf8.unlink()
+            _, missing_errs = SSOT.check_public_docs_desensitization(repo)
+            self.assertTrue(any("missing from working tree" in e and "notes.txt" in e for e in missing_errs), msg=missing_errs)
 
 
 if __name__ == "__main__":
