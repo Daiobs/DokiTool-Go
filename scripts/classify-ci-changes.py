@@ -112,6 +112,7 @@ FRONTEND_EXACT_PATHS = frozenset(
 # Paths covered completely by repo-contracts (inventory/scripts/OpenAPI/docs).
 REPO_ONLY_EXACT_PATHS = frozenset(
     {
+        "AGENTS.md",
         "Makefile",
         "README.md",
         "LICENSE",
@@ -132,6 +133,32 @@ REPO_ONLY_PREFIXES = (
     "docs/",
     "tools/dokitool-agent/",
 )
+# Subdirectories under .agents/ representing rules, custom subagents, or
+# auto-execution surfaces that must ALWAYS fail closed to full CI.
+FORBIDDEN_AGENTS_SUBPREFIXES = (
+    ".agents/rules/",
+    ".agents/agents/",
+    ".agents/sidecars/",
+    ".agents/plugins/",
+)
+
+
+def _is_repo_only_agent_markdown(path: str) -> bool:
+    """Allow repo-only routing strictly for valid non-empty-stem Markdown under .agents/."""
+    if not path.startswith(".agents/"):
+        return False
+    if path.startswith(FORBIDDEN_AGENTS_SUBPREFIXES):
+        return False
+    parts = path.split("/")
+    if "scripts" in parts[1:-1]:
+        return False
+    filename = parts[-1]
+    if not filename.endswith(".md"):
+        return False
+    stem = filename[:-3]
+    if not stem or stem.startswith(".") or stem.endswith(".") or stem.strip() != stem:
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -229,7 +256,11 @@ def classify_paths(paths: Iterable[str]) -> Classification:
             add_reason("frontend")
             continue
 
-        if path in REPO_ONLY_EXACT_PATHS or path.startswith(REPO_ONLY_PREFIXES):
+        if (
+            path in REPO_ONLY_EXACT_PATHS
+            or path.startswith(REPO_ONLY_PREFIXES)
+            or _is_repo_only_agent_markdown(path)
+        ):
             add_reason("repo-only")
             continue
 
