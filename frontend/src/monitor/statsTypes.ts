@@ -318,7 +318,9 @@ export interface PlatformHealthRow {
   exclusionBreakdown: EffectiveExclusionBreakdown;
   topErrors: PlatformErrorBadge[];
   p95Ms: number | null;
+  coldP50Ms: number | null;
   coldP95Ms: number | null;
+  coldOk: number;
 }
 
 export interface TodayVsYesterdaySummary {
@@ -491,8 +493,11 @@ export function aggregatePlatformHealth(
       syntheticByCode: Map<string, number>;
       maxP95Ms: number;
       hasP95: boolean;
+      maxColdP50Ms: number;
+      hasColdP50: boolean;
       maxColdP95Ms: number;
       hasColdP95: boolean;
+      coldOk: number;
     }
   >();
 
@@ -524,8 +529,11 @@ export function aggregatePlatformHealth(
         syntheticByCode: new Map<string, number>(),
         maxP95Ms: 0,
         hasP95: false,
+        maxColdP50Ms: 0,
+        hasColdP50: false,
         maxColdP95Ms: 0,
         hasColdP95: false,
+        coldOk: 0,
       };
       acc.set(key, entry);
     }
@@ -643,6 +651,19 @@ export function aggregatePlatformHealth(
             entry.maxP95Ms = pStats.p95_ms;
           }
         }
+        if (typeof pStats.cold_ok === "number" && Number.isFinite(pStats.cold_ok) && pStats.cold_ok > 0) {
+          entry.coldOk += Math.floor(pStats.cold_ok);
+        }
+        if (
+          typeof pStats.cold_p50_ms === "number" &&
+          Number.isFinite(pStats.cold_p50_ms) &&
+          (pStats.cold_ok ?? 0) > 0
+        ) {
+          entry.hasColdP50 = true;
+          if (pStats.cold_p50_ms > entry.maxColdP50Ms) {
+            entry.maxColdP50Ms = pStats.cold_p50_ms;
+          }
+        }
         if (
           typeof pStats.cold_p95_ms === "number" &&
           Number.isFinite(pStats.cold_p95_ms) &&
@@ -699,7 +720,9 @@ export function aggregatePlatformHealth(
           exclusionBreakdown: incompleteEffective.exclusionBreakdown,
           topErrors: [],
           p95Ms: entry.hasP95 ? entry.maxP95Ms : null,
+          coldP50Ms: entry.hasColdP50 ? entry.maxColdP50Ms : null,
           coldP95Ms: entry.hasColdP95 ? entry.maxColdP95Ms : null,
+          coldOk: entry.coldOk,
         });
         continue;
       }
@@ -798,7 +821,9 @@ export function aggregatePlatformHealth(
         },
         topErrors: orgTopErrors,
         p95Ms: entry.hasP95 ? entry.maxP95Ms : null,
+        coldP50Ms: entry.hasColdP50 ? entry.maxColdP50Ms : null,
         coldP95Ms: entry.hasColdP95 ? entry.maxColdP95Ms : null,
+        coldOk: entry.coldOk,
       });
       continue;
     }
@@ -860,7 +885,9 @@ export function aggregatePlatformHealth(
       exclusionBreakdown: effective.exclusionBreakdown,
       topErrors,
       p95Ms: entry.hasP95 ? entry.maxP95Ms : null,
+      coldP50Ms: entry.hasColdP50 ? entry.maxColdP50Ms : null,
       coldP95Ms: entry.hasColdP95 ? entry.maxColdP95Ms : null,
+      coldOk: entry.coldOk,
     });
   }
 

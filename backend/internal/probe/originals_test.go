@@ -216,3 +216,90 @@ func TestOriginalsDoesNotShortCircuitSilentSub4KWhenAttempt2ReturnsAudible4K(t *
 		t.Fatalf("recovered candidate lost 4K audible metadata: %+v", got[0])
 	}
 }
+
+// Regression + latency proof: when attempt 1 confirms an audible tail-moov 4K
+// original, attempt 2 verifies the failover mirror strictly via a single 0..64 KiB
+// prefix read (zero second cold-storage tail moov seeks) while rejecting any mirror
+// whose object path, total size, or prefix SHA-256 diverges.
+func TestOriginals4KSkipsSecondTailMoovAndRejectsMismatchedMirror(t *testing.T) {
+	audible4K := originalMovie(true)
+	cdn1 := shCDN
+	cdn2 := strings.Replace(shCDN, "v26-cold", "v3-cold", 1)
+
+	t.Run("matching_mirror_zero_second_tail_reads", func(t *testing.T) {
+		starts := 0
+		tailReads := 0
+		prefixReads := 0
+		ex := executorFunc(func(_ context.Context, q fetch.Request) (fetch.Response, error) {
+			if q.URL == testOriginal {
+				starts++
+				if starts == 1 {
+					return fetch.Response{StatusCode: 302, Header: http.Header{"Location": {cdn1}}}, nil
+				}
+				return fetch.Response{StatusCode: 302, Header: http.Header{"Location": {cdn2}}}, nil
+			}
+			if q.Header.Get("Range") == "bytes=0-65535" {
+				prefixReads++
+			} else {
+				tailReads++
+			}
+			return audible4K.response(t, q), nil
+		})
+		got, err := New(ex, testAllowedURL).Originals(context.Background(), testOriginal)
+		if err != nil {
+			t.Fatalf("Originals failed: %v", err)
+		}
+		if starts != 2 || len(got) != 2 {
+			t.Fatalf("starts=%d len(got)=%d want (2, 2)", starts, len(got))
+		}
+		if prefixReads != 2 {
+			t.Fatalf("prefixReads=%d want 2", prefixReads)
+		}
+		// Tail moov (16B header + moov body = 2 requests) must execute ONLY on attempt 1!
+		if tailReads != 2 {
+			t.Fatalf("tailReads=%d want 2 (attempt 1 only; attempt 2 must perform 0 tail seeks)", tailReads)
+		}
+		if unified.Str(got[0]["url"]) != cdn1 || unified.Str(got[1]["url"]) != cdn2 {
+			t.Fatalf("unexpected mirror URLs: %+v", got)
+		}
+		if unified.Str(got[0]["prefix_sha256"]) != unified.Str(got[1]["prefix_sha256"]) ||
+			!unified.Equal(got[0]["metadata"], got[1]["metadata"]) {
+			t.Fatalf("mirror metadata/prefix mismatch: %+v", got)
+		}
+	})
+
+	t.Run("divergent_mirror_prefix_or_object_rejected_fail_closed", func(t *testing.T) {
+		for _, mismatch := range []string{"prefix", "object"} {
+			t.Run(mismatch, func(t *testing.T) {
+				starts := 0
+				ex := executorFunc(func(_ context.Context, q fetch.Request) (fetch.Response, error) {
+					if q.URL == testOriginal {
+						starts++
+						if starts == 1 {
+							return fetch.Response{StatusCode: 302, Header: http.Header{"Location": {cdn1}}}, nil
+						}
+						target := cdn2
+						if mismatch == "object" {
+							target = strings.Replace(cdn2, "test-object", "other-object", 1)
+						}
+						return fetch.Response{StatusCode: 302, Header: http.Header{"Location": {target}}}, nil
+					}
+					resp := audible4K.response(t, q)
+					if mismatch == "prefix" && q.URL == cdn2 && len(resp.Body) > 20 {
+						cp := append([]byte(nil), resp.Body...)
+						cp[len(cp)-1] ^= 0xff
+						resp.Body = cp
+					}
+					return resp, nil
+				})
+				got, err := New(ex, testAllowedURL).Originals(context.Background(), testOriginal)
+				if err != nil {
+					t.Fatalf("Originals failed: %v", err)
+				}
+				if len(got) != 1 || unified.Str(got[0]["url"]) != cdn1 {
+					t.Fatalf("mismatch=%s expected only verified cdn1 candidate, got %+v", mismatch, got)
+				}
+			})
+		}
+	})
+}

@@ -18,13 +18,13 @@ func (f executorFunc) Do(ctx context.Context, request fetch.Request) (fetch.Resp
 	return f(ctx, request)
 }
 
-func TestCallerCancellationStopsAfterHEAD(t *testing.T) {
+func TestCallerCancellationStopsAfterPageGET(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	calls := 0
 	parser := New(executorFunc(func(ctx context.Context, request fetch.Request) (fetch.Response, error) {
 		calls++
-		if request.Method != http.MethodHead {
-			t.Fatal("page request started after caller cancellation")
+		if request.Method != http.MethodGet {
+			t.Fatalf("expected single GET, got %s", request.Method)
 		}
 		cancel()
 		return fetch.Response{StatusCode: 200, URL: "https://www.kuaishou.com/short-video/test"}, nil
@@ -69,36 +69,30 @@ func TestShortShareCanReachOfficialMobilePhotoPage(t *testing.T) {
 	calls := 0
 	parser := New(executorFunc(func(ctx context.Context, request fetch.Request) (fetch.Response, error) {
 		calls++
-		if request.Method == http.MethodHead {
-			if request.URL != share || !request.Policy.AllowedURL(page) {
-				return fetch.Response{}, fetch.ErrPolicy
-			}
-			for _, unsafe := range []string{
-				"http://sample.m.chenzhongtech.com/fw/photo/id",
-				"https://sample.m.chenzhongtech.com:444/fw/photo/id",
-				"https://user@sample.m.chenzhongtech.com/fw/photo/id",
-				"https://sample.m.chenzhongtech.com.example.org/fw/photo/id",
-				"https://sample.m.chenzhongtech.com/private/path",
-				"https://sample.m.chenzhongtech.com/fw/photo/%2e%2e",
-				"https://sample.m.chenzhongtech.com/fw/photo/id#fragment",
-			} {
-				if request.Policy.AllowedURL(unsafe) {
-					t.Fatal("mobile page policy admitted a non-work destination")
-				}
-			}
-			return fetch.Response{StatusCode: 200, URL: page, History: []string{page}}, nil
+		if request.Method != http.MethodGet || request.URL != share || !request.Policy.AllowedURL(page) {
+			return fetch.Response{}, fetch.ErrPolicy
 		}
-		if request.Method != http.MethodGet || request.URL != page || !request.Policy.AllowedURL(page) {
-			t.Fatal("page GET did not preserve the approved redirect and query")
+		for _, unsafe := range []string{
+			"http://sample.m.chenzhongtech.com/fw/photo/id",
+			"https://sample.m.chenzhongtech.com:444/fw/photo/id",
+			"https://user@sample.m.chenzhongtech.com/fw/photo/id",
+			"https://sample.m.chenzhongtech.com.example.org/fw/photo/id",
+			"https://sample.m.chenzhongtech.com/private/path",
+			"https://sample.m.chenzhongtech.com/fw/photo/%2e%2e",
+			"https://sample.m.chenzhongtech.com/fw/photo/id#fragment",
+		} {
+			if request.Policy.AllowedURL(unsafe) {
+				t.Fatal("mobile page policy admitted a non-work destination")
+			}
 		}
-		return fetch.Response{StatusCode: 200, URL: page, Body: []byte(html)}, nil
+		return fetch.Response{StatusCode: 200, URL: page, History: []string{page}, Body: []byte(html)}, nil
 	}))
 	payload, err := parser.Parse(context.Background(), share, 1793361600)
-	if err != nil || payload["code"] != "OK" || calls != 2 {
-		t.Fatalf("mobile work was not parsed: calls=%d code=%v err=%v", calls, payload["code"], err)
+	if err != nil || payload["code"] != "OK" || calls != 1 {
+		t.Fatalf("mobile work was not parsed in single GET: calls=%d code=%v err=%v", calls, payload["code"], err)
 	}
 	payload, err = parser.Parse(context.Background(), page, 1793361600)
-	if err != nil || payload["code"] != "INVALID_INPUT" || calls != 2 {
+	if err != nil || payload["code"] != "INVALID_INPUT" || calls != 1 {
 		t.Fatal("mobile landing page became a directly accepted input")
 	}
 }
@@ -119,9 +113,6 @@ func TestDesktopShortVideoSkipsFirstHopAndStripsQuery(t *testing.T) {
 			return fetch.Response{}, fetch.ErrPolicy
 		}
 		wireCalls = append(wireCalls, request.Method+" "+request.URL)
-		if request.Method == http.MethodHead && request.URL == rewrittenPhoto {
-			return fetch.Response{StatusCode: 200, URL: request.URL}, nil
-		}
 		if request.Method == http.MethodGet && request.URL == rewrittenPhoto {
 			return fetch.Response{StatusCode: 200, URL: request.URL, Body: []byte(html)}, nil
 		}
@@ -134,7 +125,6 @@ func TestDesktopShortVideoSkipsFirstHopAndStripsQuery(t *testing.T) {
 		t.Fatalf("desktop short-video direct rewrite failed: code=%v err=%v", payload["code"], err)
 	}
 	wantCalls := []string{
-		"HEAD " + rewrittenPhoto,
 		"GET " + rewrittenPhoto,
 	}
 	if strings.Join(wireCalls, "\n") != strings.Join(wantCalls, "\n") {
@@ -168,17 +158,14 @@ func TestShareRedirectsToDesktopShortVideoOrGifshowMobilePhotoPage(t *testing.T)
 						return fetch.Response{}, fetch.ErrPolicy
 					}
 					wireCalls = append(wireCalls, request.Method+" "+current)
-					if request.Method == http.MethodHead && current == share {
+					if request.Method == http.MethodGet && current == share {
 						next := request.Policy.RewriteRedirect(redirectTarget)
 						history = append(history, next)
 						current = next
 						continue
 					}
-					if request.Method == http.MethodHead && current == rewrittenPhoto {
-						return fetch.Response{StatusCode: 200, URL: current, History: history}, nil
-					}
 					if request.Method == http.MethodGet && current == rewrittenPhoto {
-						return fetch.Response{StatusCode: 200, URL: current, Body: []byte(html)}, nil
+						return fetch.Response{StatusCode: 200, URL: current, History: history, Body: []byte(html)}, nil
 					}
 					t.Fatalf("unexpected outbound hop %d: %s %s", hop, request.Method, current)
 				}
@@ -189,8 +176,7 @@ func TestShareRedirectsToDesktopShortVideoOrGifshowMobilePhotoPage(t *testing.T)
 				t.Fatalf("redirect rewrite failed for %q: code=%v err=%v", redirectTarget, payload["code"], err)
 			}
 			wantCalls := []string{
-				"HEAD " + share,
-				"HEAD " + rewrittenPhoto,
+				"GET " + share,
 				"GET " + rewrittenPhoto,
 			}
 			if strings.Join(wireCalls, "\n") != strings.Join(wantCalls, "\n") {
@@ -306,7 +292,7 @@ func TestDesktopShareCodeDirectAndRedirectRewrite(t *testing.T) {
 	)
 
 	// 1. Direct input https://www.kuaishou.com/f/<shortcode>?... skips www.kuaishou.com first hop
-	// and sends HEAD https://c.kuaishou.com/f/<shortcode> directly.
+	// and sends single GET https://c.kuaishou.com/f/<shortcode> directly (following redirect to mobileLanding).
 	var directCalls []string
 	directParser := New(executorFunc(func(ctx context.Context, request fetch.Request) (fetch.Response, error) {
 		if strings.Contains(request.URL, "www.kuaishou.com") {
@@ -316,16 +302,13 @@ func TestDesktopShareCodeDirectAndRedirectRewrite(t *testing.T) {
 			return fetch.Response{}, fetch.ErrPolicy
 		}
 		directCalls = append(directCalls, request.Method+" "+request.URL)
-		if request.Method == http.MethodHead && request.URL == rewrittenShare {
+		if request.Method == http.MethodGet && request.URL == rewrittenShare {
 			next := request.Policy.RewriteRedirect(mobileLanding)
 			if !request.Policy.AllowedURL(next) {
 				return fetch.Response{}, fetch.ErrPolicy
 			}
 			directCalls = append(directCalls, request.Method+" "+next)
-			return fetch.Response{StatusCode: http.StatusOK, URL: next, History: []string{next}}, nil
-		}
-		if request.Method == http.MethodGet && request.URL == mobileLanding {
-			return fetch.Response{StatusCode: http.StatusOK, URL: mobileLanding, Body: []byte(html)}, nil
+			return fetch.Response{StatusCode: http.StatusOK, URL: next, History: []string{next}, Body: []byte(html)}, nil
 		}
 		t.Fatalf("unexpected outbound request: %s %s", request.Method, request.URL)
 		return fetch.Response{}, nil
@@ -345,8 +328,7 @@ func TestDesktopShareCodeDirectAndRedirectRewrite(t *testing.T) {
 		}
 	}
 	wantDirectCalls := []string{
-		"HEAD " + rewrittenShare,
-		"HEAD " + mobileLanding,
+		"GET " + rewrittenShare,
 		"GET " + mobileLanding,
 	}
 	if strings.Join(directCalls, "\n") != strings.Join(wantDirectCalls, "\n") {
@@ -370,23 +352,20 @@ func TestDesktopShareCodeDirectAndRedirectRewrite(t *testing.T) {
 				return fetch.Response{}, fetch.ErrPolicy
 			}
 			redirectCalls = append(redirectCalls, request.Method+" "+current)
-			if request.Method == http.MethodHead && current == vShare {
+			if request.Method == http.MethodGet && current == vShare {
 				next := request.Policy.RewriteRedirect(desktopShareWithQ)
 				history = append(history, next)
 				current = next
 				continue
 			}
-			if request.Method == http.MethodHead && current == rewrittenShare {
+			if request.Method == http.MethodGet && current == rewrittenShare {
 				next := request.Policy.RewriteRedirect(mobileLanding)
 				history = append(history, next)
 				current = next
 				continue
 			}
-			if request.Method == http.MethodHead && current == mobileLanding {
-				return fetch.Response{StatusCode: http.StatusOK, URL: current, History: history}, nil
-			}
 			if request.Method == http.MethodGet && current == mobileLanding {
-				return fetch.Response{StatusCode: http.StatusOK, URL: current, Body: []byte(html)}, nil
+				return fetch.Response{StatusCode: http.StatusOK, URL: current, History: history, Body: []byte(html)}, nil
 			}
 			t.Fatalf("unexpected outbound hop %d: %s %s", hop, request.Method, current)
 		}
@@ -397,9 +376,8 @@ func TestDesktopShareCodeDirectAndRedirectRewrite(t *testing.T) {
 		t.Fatalf("redirect to desktop /f/ rewrite failed: code=%v err=%v", redirectPayload["code"], err)
 	}
 	wantRedirectCalls := []string{
-		"HEAD " + vShare,
-		"HEAD " + rewrittenShare,
-		"HEAD " + mobileLanding,
+		"GET " + vShare,
+		"GET " + rewrittenShare,
 		"GET " + mobileLanding,
 	}
 	if strings.Join(redirectCalls, "\n") != strings.Join(wantRedirectCalls, "\n") {
@@ -458,28 +436,22 @@ func TestDesktopShareCodeDirectAndRedirectRewrite(t *testing.T) {
 	}
 }
 
-func TestParseKeepsHEADAndGETRequestBoundaries(t *testing.T) {
+func TestParseKeepsSingleGETRequestBoundaries(t *testing.T) {
 	const target = "https://www.kuaishou.com/short-video/test"
 	calls := 0
 	parser := New(executorFunc(func(ctx context.Context, request fetch.Request) (fetch.Response, error) {
 		calls++
 		deadline, ok := ctx.Deadline()
-		if !ok || time.Until(deadline) > 40*time.Second || request.Policy.Timeout != 20*time.Second || request.Policy.MaxBytes != 8<<20 || !request.Policy.FollowRedirects || request.Policy.MaxRedirects != 5 {
-			t.Error("original bounded request semantics changed")
+		if !ok || time.Until(deadline) > 20*time.Second || request.Policy.Timeout != 20*time.Second || request.Policy.MaxBytes != 8<<20 || !request.Policy.FollowRedirects || request.Policy.MaxRedirects != 5 {
+			t.Error("bounded request semantics changed")
 		}
-		if calls == 1 {
-			if request.Method != http.MethodHead || request.Policy.AutoReferer || len(request.Header.Values("Cookie")) != 0 {
-				t.Error("HEAD acquired page settings")
-			}
-			return fetch.Response{StatusCode: 200, URL: target}, nil
-		}
-		if request.Method != http.MethodGet || !request.Policy.AutoReferer || request.Header.Get("Cookie") != "" || len(request.Header.Values("Cookie")) != 1 || request.URL != target {
-			t.Error("GET lost effective target, automatic Referer or empty configured Cookie")
+		if request.Method != http.MethodGet || !request.Policy.AutoReferer || request.Header.Get("Cookie") != "" || len(request.Header.Values("Cookie")) != 1 || request.URL != "https://v.kuaishou.com/test" {
+			t.Error("GET lost automatic Referer, empty configured Cookie, or initial share URL")
 		}
 		return fetch.Response{StatusCode: 200, URL: target, Body: []byte("<html>no metadata</html>")}, nil
 	}))
 	payload, err := parser.Parse(context.Background(), "https://v.kuaishou.com/test", 1793361600)
-	if err != nil || payload["code"] != "CONTENT_UNAVAILABLE" || calls != 2 {
+	if err != nil || payload["code"] != "CONTENT_UNAVAILABLE" || calls != 1 {
 		t.Fatalf("bounded flow: calls=%d payload=%v err=%v", calls, payload, err)
 	}
 }
@@ -504,14 +476,10 @@ func TestOversizedInjectedPageRemainsRejected(t *testing.T) {
 	calls := 0
 	parser := New(executorFunc(func(ctx context.Context, request fetch.Request) (fetch.Response, error) {
 		calls++
-		response := fetch.Response{StatusCode: 200, URL: target}
-		if request.Method == http.MethodGet {
-			response.Body = []byte(strings.Repeat("x", (8<<20)+1))
-		}
-		return response, nil
+		return fetch.Response{StatusCode: 200, URL: target, Body: []byte(strings.Repeat("x", (8<<20)+1))}, nil
 	}))
 	payload, err := parser.Parse(context.Background(), target, 1793361600)
-	if err != nil || payload["code"] != "UPSTREAM_UNAVAILABLE" || calls != 2 {
+	if err != nil || payload["code"] != "UPSTREAM_UNAVAILABLE" || calls != 1 {
 		t.Fatalf("oversized metadata was parsed: calls=%d payload=%v err=%v", calls, payload, err)
 	}
 }
@@ -565,9 +533,6 @@ func TestPreparePublicMarksKuaishouCDNSources(t *testing.T) {
 		html         = `<script>window.INIT_STATE = {"tusjoh-a":{"photo":{"photoType":"VIDEO","caption":"multi route","music":{"name":"bgm","audioUrls":[{"url":"https://hw.a.yximgs.com/bgm.m4a"}]},"mainMvUrls":[{"url":"https://v1.kwaicdn.com/main1.mp4"},{"url":"https://v23-3.kwaicdn.com/main2.mp4"},{"url":"https://txmov2.a.kwimgs.com/main3.mp4"},{"url":"http://txmov2.a.kwimgs.com/plain-http.mp4"},{"url":"https://media.example.test/unverified.mp4"}]}}};</script>`
 	)
 	parser := New(executorFunc(func(_ context.Context, req fetch.Request) (fetch.Response, error) {
-		if req.Method == http.MethodHead {
-			return fetch.Response{StatusCode: 200, URL: target}, nil
-		}
 		return fetch.Response{StatusCode: 200, URL: target, Body: []byte(html)}, nil
 	}))
 	parsed, err := parser.Parse(context.Background(), "https://www.kuaishou.com/short-video/3xngkmw8vacriqu", now)

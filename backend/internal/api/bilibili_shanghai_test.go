@@ -34,6 +34,7 @@ type bilibiliShanghaiHarness struct {
 	edgeKey    string
 	pullToken  string
 	ownerToken string
+	jpExec     fetch.Executor
 	broker     *shresolver.PullBroker
 	router     http.Handler
 	mu         sync.Mutex
@@ -66,6 +67,7 @@ func newBilibiliShanghaiHarnessWithSwitch(
 		edgeKey:    edgeKey,
 		pullToken:  pullToken,
 		ownerToken: ownerToken,
+		jpExec:     jpExec,
 		nowTime:    startNow.UTC(),
 	}
 	clock := func() time.Time {
@@ -221,7 +223,18 @@ func (h *bilibiliShanghaiHarness) startPullWorker(shBiliExec fetch.Executor, shD
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	worker.WithBilibili(shBiliExec)
+	wrappedBiliExec := shBiliExec
+	if shBiliExec != nil && h.jpExec != nil {
+		rawBili := shBiliExec
+		jpFallback := h.jpExec
+		wrappedBiliExec = fetchFunc(func(ctx context.Context, req fetch.Request) (fetch.Response, error) {
+			if req.Policy.Purpose == "bilibili-view" {
+				return jpFallback.Do(ctx, req)
+			}
+			return rawBili.Do(ctx, req)
+		})
+	}
+	worker.WithBilibili(wrappedBiliExec)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -1285,6 +1298,8 @@ func TestBilibiliShanghaiDASHFlagConvergenceEndToEnd(t *testing.T) {
 
 			shExec := fetchFunc(func(_ context.Context, req fetch.Request) (fetch.Response, error) {
 				switch req.Policy.Purpose {
+				case "bilibili-view":
+					return fetch.Response{StatusCode: 200, URL: req.URL, Body: makeBilibiliViewJSON(bvid, cid)}, nil
 				case "bilibili-play":
 					shPlayCalls.Add(1)
 					body, _ := json.Marshal(map[string]any{
@@ -1513,6 +1528,8 @@ func TestBilibiliShanghaiCNNodesFilteredAndFallbackToJapan(t *testing.T) {
 
 			shExec := fetchFunc(func(_ context.Context, req fetch.Request) (fetch.Response, error) {
 				switch req.Policy.Purpose {
+				case "bilibili-view":
+					return fetch.Response{StatusCode: 200, URL: req.URL, Body: makeBilibiliViewJSON(bvid, cid)}, nil
 				case "bilibili-play":
 					body, _ := json.Marshal(map[string]any{
 						"code": 0,

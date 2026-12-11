@@ -111,3 +111,67 @@ func TestWeiboMandatoryRequestInternalDeadlineStillFails(t *testing.T) {
 		t.Fatalf("mandatory timeout became success: result=%#v calls=%d err=%v", got, calls, err)
 	}
 }
+
+func TestWeiboTVSupplementalStatusTimeoutBoundedAndFastEnrichmentPreserved(t *testing.T) {
+	if defaultSupplementalTimeout != 600*time.Millisecond {
+		t.Fatalf("defaultSupplementalTimeout = %v, want 600ms", defaultSupplementalTimeout)
+	}
+
+	// 1. Slow supplemental ajax/statuses/show (> supplementalTimeout) is cut off
+	//    promptly while returning the already-complete TV component video cleanly
+	//    without burning the 35s outer parse budget.
+	t.Run("slow_supplemental_capped_and_keeps_component", func(t *testing.T) {
+		parent := context.Background()
+		budget, cancel := context.WithTimeout(parent, 10*time.Second)
+		defer cancel()
+		var suppDeadline time.Time
+		session, calls := budgetTVSession(t, func(ctx context.Context) error {
+			var ok bool
+			suppDeadline, ok = ctx.Deadline()
+			if !ok {
+				t.Error("expected tight deadline on supplemental statuses/show ctx")
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		session.supplementalTimeout = 70 * time.Millisecond
+
+		start := time.Now()
+		got, err := parseWithSession(parent, budget, session, &Target{Kind: "video", ID: "1034:1234567890123456"}, "https://weibo.com/tv/show/1034:1234567890123456", 1730000000)
+		elapsed := time.Since(start)
+		if err != nil || got["code"] != "OK" || *calls != 2 {
+			t.Fatalf("slow supplemental broke component parse: got=%#v calls=%d err=%v", got, *calls, err)
+		}
+		if elapsed > 400*time.Millisecond {
+			t.Fatalf("slow supplemental took %v, expected bounded near 70ms", elapsed)
+		}
+		if suppDeadline.Sub(start) > 200*time.Millisecond {
+			t.Fatalf("supplemental deadline was not bounded: %v", suppDeadline.Sub(start))
+		}
+		if budget.Err() != nil {
+			t.Fatalf("outer parse budget should remain alive after supplemental timeout: %v", budget.Err())
+		}
+	})
+
+	// 2. Fast supplemental statuses/show (< supplementalTimeout) preserves enrichment.
+	t.Run("fast_supplemental_keeps_enrichment", func(t *testing.T) {
+		calls := 0
+		session := newGuestSession(func(_ context.Context, address string, post *string, _ string) (unified.Object, error) {
+			calls++
+			if calls == 1 {
+				return unified.Object{"status": 200, "error": false, "body": budgetComponent, "url": address}, nil
+			}
+			return unified.Object{
+				"status": 200,
+				"error":  false,
+				"body":   `{"ok":1,"text_raw":"enriched text","page_info":{"media_info":{"stream_url_hd":"https://f.video.weibocdn.com/enriched.mp4"}}}`,
+				"url":    address,
+			}, nil
+		})
+		session.supplementalTimeout = 300 * time.Millisecond
+		got, err := parseWithSession(context.Background(), context.Background(), session, &Target{Kind: "video", ID: "1034:1234567890123456"}, "https://weibo.com/tv/show/1034:1234567890123456", 1730000000)
+		if err != nil || got["code"] != "OK" || calls != 2 {
+			t.Fatalf("fast supplemental failed: got=%#v calls=%d err=%v", got, calls, err)
+		}
+	})
+}

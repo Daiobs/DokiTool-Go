@@ -717,6 +717,91 @@ export function buildMonitorHourlyChartView(stats: StatsSnapshot | null, hovered
   return { chart, activePoint: pickActivePoint(chart.points, hoveredIndex) };
 }
 
+export type ColdLatencyTier = "native_go" | "dual_node_original" | "ytdlp";
+
+export interface ColdLatencySloEvaluation {
+  tier: ColdLatencyTier;
+  tierLabel: string;
+  p50BudgetMs: number;
+  p95BudgetMs: number;
+  status: "ok" | "warn" | "unknown";
+  badgeText: string;
+  tooltipText: string;
+}
+
+const DUAL_NODE_COLD_LATENCY_PLATFORMS = new Set(["douyin", "bilibili"]);
+const YTDLP_COLD_LATENCY_PLATFORMS = new Set([
+  "facebook",
+  "instagram",
+  "tumblr",
+  "youtube",
+  "ytdlp_generic",
+  "ytdlp_other",
+  "ytdlp_unmatched",
+  "dailymotion",
+  "vimeo",
+  "soundcloud",
+]);
+
+const COLD_LATENCY_TIER_BUDGETS: Readonly<
+  Record<ColdLatencyTier, { label: string; p50BudgetMs: number; p95BudgetMs: number }>
+> = {
+  native_go: { label: "原生 Go", p50BudgetMs: 1200, p95BudgetMs: 2500 },
+  dual_node_original: { label: "双节点/高画质", p50BudgetMs: 2200, p95BudgetMs: 3800 },
+  ytdlp: { label: "yt-dlp 提取", p50BudgetMs: 3000, p95BudgetMs: 5000 },
+};
+
+export function resolvePlatformColdLatencyTier(platform: string): ColdLatencyTier {
+  const key = typeof platform === "string" ? platform.trim().toLowerCase() : "";
+  if (DUAL_NODE_COLD_LATENCY_PLATFORMS.has(key)) return "dual_node_original";
+  if (YTDLP_COLD_LATENCY_PLATFORMS.has(key)) return "ytdlp";
+  if (key && !CORE_PLATFORM_IDS.has(key) && key !== "unknown") return "ytdlp";
+  return "native_go";
+}
+
+export function evaluatePlatformColdLatencySlo(
+  row: Pick<PlatformHealthRow, "platform" | "coldP50Ms" | "coldP95Ms">,
+): ColdLatencySloEvaluation {
+  const tier = resolvePlatformColdLatencyTier(row.platform);
+  const meta = COLD_LATENCY_TIER_BUDGETS[tier];
+  const hasP50 = typeof row.coldP50Ms === "number" && Number.isFinite(row.coldP50Ms);
+  const hasP95 = typeof row.coldP95Ms === "number" && Number.isFinite(row.coldP95Ms);
+  const p50Exceeded = hasP50 && (row.coldP50Ms as number) > meta.p50BudgetMs;
+  const p95Exceeded = hasP95 && (row.coldP95Ms as number) > meta.p95BudgetMs;
+  const baseTooltip = `${meta.label}冷解析参考基线：P50 ≤ ${meta.p50BudgetMs} ms / P95 ≤ ${meta.p95BudgetMs} ms`;
+  if (!hasP50 && !hasP95) {
+    return {
+      tier,
+      tierLabel: meta.label,
+      p50BudgetMs: meta.p50BudgetMs,
+      p95BudgetMs: meta.p95BudgetMs,
+      status: "unknown",
+      badgeText: "",
+      tooltipText: baseTooltip,
+    };
+  }
+  if (p50Exceeded || p95Exceeded) {
+    return {
+      tier,
+      tierLabel: meta.label,
+      p50BudgetMs: meta.p50BudgetMs,
+      p95BudgetMs: meta.p95BudgetMs,
+      status: "warn",
+      badgeText: "超基线",
+      tooltipText: `${baseTooltip}（当前冷解析耗时偏高，建议排查上游 RTT 或串行退化）`,
+    };
+  }
+  return {
+    tier,
+    tierLabel: meta.label,
+    p50BudgetMs: meta.p50BudgetMs,
+    p95BudgetMs: meta.p95BudgetMs,
+    status: "ok",
+    badgeText: "",
+    tooltipText: `${baseTooltip}（达标）`,
+  };
+}
+
 export function sortPlatformHealthRows(rows: readonly PlatformHealthRow[], sortKey: PlatformSortKey, sortDir: SortDirection): PlatformHealthRow[] {
   const dir = sortDir === "asc" ? 1 : -1;
   return [...rows].sort((a, b) => {
@@ -965,6 +1050,35 @@ export function evaluateMonitorHealthAndAlerts(
       .sort(([a], [b]) => a.localeCompare(b));
     for (const [plat, pStats] of sortedCorePlatforms) {
       if (!pStats || typeof pStats !== "object") continue;
+
+      // Tiered cold-parse latency regression soft alert (P50 median with >= 5
+      // cold successes so isolated tail outliers do not cause alert noise).
+      const coldOk = safeNonNegInt(pStats.cold_ok);
+      const coldP50 = typeof pStats.cold_p50_ms === "number" && Number.isFinite(pStats.cold_p50_ms)
+        ? Math.floor(pStats.cold_p50_ms)
+        : null;
+      const coldP95 = typeof pStats.cold_p95_ms === "number" && Number.isFinite(pStats.cold_p95_ms)
+        ? Math.floor(pStats.cold_p95_ms)
+        : null;
+      if (coldOk >= 5 && coldP50 !== null) {
+        const slo = evaluatePlatformColdLatencySlo({
+          platform: plat,
+          coldP50Ms: coldP50,
+          coldP95Ms: coldP95,
+        });
+        if (coldP50 > slo.p50BudgetMs) {
+          const label = formatStatsPlatformLabel(plat);
+          const p95Part = coldP95 !== null ? `，P95 ${coldP95} ms` : "";
+          push(
+            `PLATFORM_COLD_LATENCY_SLO_WARN_${plat.toUpperCase()}`,
+            "warn",
+            `${label} 今日冷解析中位耗时超基线`,
+            `今日 ${coldOk} 次冷解析成功中位耗时 P50 ${coldP50} ms${p95Part}（${slo.tierLabel}参考基线 P50 ≤ ${slo.p50BudgetMs} ms）`,
+            "排查近期改动是否引入串行网络探测、上海校验 DNS 抖动或上游 RTT 劣化。",
+          );
+        }
+      }
+
       const pTotal = safeNonNegInt(pStats.total);
       const pOk = safeNonNegInt(pStats.ok);
       // Fast-path skip: need at least 5 samples for zero-OK collapse, or >= 20

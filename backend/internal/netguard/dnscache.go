@@ -56,6 +56,7 @@ type dnsFlight struct {
 type PublicDNSCache struct {
 	mu            sync.Mutex
 	ttl           time.Duration
+	staleTTL      time.Duration
 	maxEntries    int
 	flightTimeout time.Duration
 	orderIPv4     bool
@@ -164,6 +165,26 @@ func (c *PublicDNSCache) SetMaxEntries(limit int) {
 	c.mu.Unlock()
 }
 
+// WithStaleWhileRevalidate enables an opt-in soft stale window beyond ttl
+// (strictly for client-direct validator domains; server-side dialers keep 0).
+func (c *PublicDNSCache) WithStaleWhileRevalidate(staleWindow time.Duration) *PublicDNSCache {
+	if c == nil {
+		return nil
+	}
+	if staleWindow < 0 {
+		staleWindow = 0
+	}
+	c.mu.Lock()
+	c.staleTTL = staleWindow
+	c.mu.Unlock()
+	return c
+}
+
+// SetStaleWhileRevalidate adjusts the opt-in stale-while-revalidate window.
+func (c *PublicDNSCache) SetStaleWhileRevalidate(staleWindow time.Duration) {
+	c.WithStaleWhileRevalidate(staleWindow)
+}
+
 // SetTTL updates the cache TTL, clears pre-existing entries, and detaches/cancels
 // any active in-flight lookups so lowered or disabled TTL takes effect immediately.
 func (c *PublicDNSCache) SetTTL(ttl time.Duration) {
@@ -175,6 +196,9 @@ func (c *PublicDNSCache) SetTTL(ttl time.Duration) {
 	}
 	c.mu.Lock()
 	c.ttl = ttl
+	if ttl == 0 {
+		c.staleTTL = 0
+	}
 	c.clearLocked()
 	c.cancelInflightLocked()
 	c.mu.Unlock()
@@ -254,6 +278,145 @@ func (c *PublicDNSCache) Get(host string, now time.Time) ([]netip.Addr, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.getLocked(key, now)
+}
+
+// GetWithStale returns a defensive copy of valid cached public IPs for host at now.
+// When opt-in stale-while-revalidate is configured (staleTTL > 0) and now falls
+// within [expiresAt, expiresAt+staleTTL), it returns (ips, true, true) so the
+// caller can serve the verified public result without blocking while triggering
+// a bounded asynchronous refresh. Beyond expiresAt+staleTTL or on any non-public
+// entry, it evicts fail-closed and returns (nil, false, false).
+func (c *PublicDNSCache) GetWithStale(host string, now time.Time) ([]netip.Addr, bool, bool) {
+	if c == nil {
+		return nil, false, false
+	}
+	key := NormalizeHost(host)
+	if key == "" {
+		return nil, false, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ttl <= 0 || c.entries == nil {
+		return nil, false, false
+	}
+	elem, ok := c.entries[key]
+	if !ok {
+		return nil, false, false
+	}
+	entry := elem.Value.(*dnsCacheEntry)
+	if !AllPublicIPs(entry.ips) {
+		c.lru.Remove(elem)
+		delete(c.entries, key)
+		return nil, false, false
+	}
+	if now.Before(entry.expiresAt) {
+		c.lru.MoveToFront(elem)
+		return append([]netip.Addr(nil), entry.ips...), true, false
+	}
+	if c.staleTTL > 0 && now.Before(entry.expiresAt.Add(c.staleTTL)) {
+		c.lru.MoveToFront(elem)
+		return append([]netip.Addr(nil), entry.ips...), true, true
+	}
+	c.lru.Remove(elem)
+	delete(c.entries, key)
+	return nil, false, false
+}
+
+// RefreshAsync triggers at most one singleflight-deduplicated background DNS
+// refresh for host under flightBudget. Non-public results or active DNS errors
+// immediately evict the cached entry fail-closed.
+func (c *PublicDNSCache) RefreshAsync(host string, lookup LookupFunc, flightBudget time.Duration) bool {
+	if c == nil {
+		return false
+	}
+	key := NormalizeHost(host)
+	if key == "" {
+		return false
+	}
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupNetIP
+	}
+	if flightBudget <= 0 {
+		flightBudget = DefaultDNSFlightTimeout
+	}
+
+	c.mu.Lock()
+	if c.ttl <= 0 {
+		c.mu.Unlock()
+		return false
+	}
+	if c.inflight == nil {
+		c.inflight = make(map[string]*dnsFlight)
+	}
+	if _, existing := c.inflight[key]; existing {
+		c.mu.Unlock()
+		return false
+	}
+	orderIPv4 := c.orderIPv4
+	flightCtx, flightCancel := context.WithTimeout(context.Background(), flightBudget)
+	f := &dnsFlight{
+		done:   make(chan struct{}),
+		cancel: flightCancel,
+	}
+	c.inflight[key] = f
+	c.mu.Unlock()
+
+	go func() {
+		defer flightCancel()
+		var (
+			ips       []netip.Addr
+			err       error
+			completed bool
+		)
+		defer func() {
+			c.mu.Lock()
+			stillActive := c.inflight[key] == f
+			if stillActive {
+				delete(c.inflight, key)
+			}
+			flightErr := flightCtx.Err()
+			if !completed {
+				err = ErrLookupAborted
+				ips = nil
+				if stillActive {
+					c.evictLocked(key)
+				}
+			} else if err != nil || len(ips) == 0 {
+				if err == nil {
+					err = ErrNoPublicIPs
+				}
+				ips = nil
+				if stillActive && !errors.Is(err, context.Canceled) {
+					c.evictLocked(key)
+				}
+			} else if !AllPublicIPs(ips) {
+				err = ErrNonPublicIP
+				ips = nil
+				if stillActive {
+					c.evictLocked(key)
+				}
+			} else if flightErr != nil {
+				ips = nil
+				err = flightErr
+			} else {
+				if orderIPv4 {
+					ips = OrderIPv4First(ips)
+				} else {
+					ips = append([]netip.Addr(nil), ips...)
+				}
+				if stillActive && c.ttl > 0 {
+					c.putLocked(key, ips, c.nowLocked())
+				}
+			}
+			f.ips = append([]netip.Addr(nil), ips...)
+			f.err = err
+			close(f.done)
+			c.mu.Unlock()
+		}()
+		ips, err = lookup(flightCtx, "ip", key)
+		completed = true
+	}()
+	return true
 }
 
 // Put stores validated public IPs for host anchored at now.

@@ -224,25 +224,44 @@ func (p *Parser) parseLegacyWithShanghai(parent context.Context, source string) 
 	if bvid == "" {
 		return legacyFailure(404, "获取视频ID失败"), nil, nil
 	}
-	var view object
+	var (
+		view    object
+		viewHit bool
+		shCall  *shanghaiCall
+	)
 	if p.viewCache != nil {
-		var viewErr error
-		view, viewErr = p.viewCache.getOrFetch(ctx, bvid, p.nowTime, func(fetchCtx context.Context) object {
-			return p.apiRequest(fetchCtx, viewRequest(bvid, remaining(fetchCtx, 20*time.Second)))
-		})
-		if viewErr != nil {
-			if err := parent.Err(); err != nil {
-				return nil, nil, err
+		view, viewHit = p.viewCache.get(bvid, p.nowTime())
+	}
+	// On a cold /view miss, dispatch Shanghai by (bvid, part) immediately in
+	// parallel with Tokyo's overseas /view so domestic view+playurl overlaps the
+	// cross-border RTT. When viewCache already hits in 0ms or only legacy workers
+	// are connected, shCall stays nil here and falls through to the CID dispatch.
+	if !viewHit && p.shanghai != nil && ValidBVID(bvid) && ValidPart(requested) {
+		shCall = startShanghaiCallByBVID(parent, p.shanghai, bvid, requested)
+	}
+	if !viewHit {
+		if p.viewCache != nil {
+			var viewErr error
+			view, viewErr = p.viewCache.getOrFetch(ctx, bvid, p.nowTime, func(fetchCtx context.Context) object {
+				return p.apiRequest(fetchCtx, viewRequest(bvid, remaining(fetchCtx, 20*time.Second)))
+			})
+			if viewErr != nil {
+				if err := parent.Err(); err != nil {
+					shCall.abort()
+					return nil, nil, err
+				}
+				view = decodeResponse(nil, 0, 28)
 			}
-			view = decodeResponse(nil, 0, 28)
+		} else {
+			view = p.apiRequest(ctx, viewRequest(bvid, remaining(ctx, 20*time.Second)))
 		}
-	} else {
-		view = p.apiRequest(ctx, viewRequest(bvid, remaining(ctx, 20*time.Second)))
 	}
 	if err := parent.Err(); err != nil {
+		shCall.abort()
 		return nil, nil, err
 	}
 	if !strictInteger(view["code"], 0) || !phpArray(view["data"]) {
+		shCall.abort()
 		markBilibiliViewFailureReason(parent, view)
 		return failure(view, "视频信息"), nil, nil
 	}
@@ -256,10 +275,10 @@ func (p *Parser) parseLegacyWithShanghai(parent context.Context, source string) 
 		}
 	}
 	if len(selected) == 0 || !truthy(selected["cid"]) {
+		shCall.abort()
 		return legacyFailure(404, "请求的分P不存在"), nil, nil
 	}
-	var shCall *shanghaiCall
-	if p.shanghai != nil {
+	if shCall == nil && p.shanghai != nil {
 		if cidInt, ok := parsePositiveCID(selected["cid"]); ok && ValidBVID(bvid) {
 			shCall = startShanghaiCall(parent, p.shanghai, bvid, cidInt)
 		}

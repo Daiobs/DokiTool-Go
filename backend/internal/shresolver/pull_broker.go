@@ -87,6 +87,7 @@ type PullJob struct {
 	AwemeID    string `json:"aweme_id,omitempty"`
 	BVID       string `json:"bvid,omitempty"`
 	CID        int64  `json:"cid,omitempty"`
+	Part       int64  `json:"part,omitempty"`
 	DeadlineMS int64  `json:"deadline_ms"`
 }
 
@@ -101,14 +102,15 @@ type pullDispatch struct {
 }
 
 type pullWaiter struct {
-	ctx      context.Context
-	protocol int
-	douyin   bool
-	bilibili bool
-	nodeID   string
-	region   string
-	version  string
-	job      chan pullDispatch
+	ctx          context.Context
+	protocol     int
+	douyin       bool
+	bilibili     bool
+	bilibiliBVID bool
+	nodeID       string
+	region       string
+	version      string
+	job          chan pullDispatch
 }
 
 type nodeHealthKey struct {
@@ -145,6 +147,7 @@ type pullQueueEntry struct {
 	awemeID  string
 	bvid     string
 	cid      int64
+	part     int64
 	ready    chan pullQueueOutcome
 	done     bool
 }
@@ -161,7 +164,10 @@ func supportsTask(headerVal, want string) bool {
 	return false
 }
 
-func waiterMatchesTask(proto int, douyinCap, bilibiliCap bool, taskProto int, taskType string) bool {
+func waiterMatchesTask(proto int, douyinCap, bilibiliCap, bilibiliBVIDCap bool, taskProto int, taskType string) bool {
+	if taskType == TaskBilibiliBVID {
+		return proto >= ProtocolV2 && bilibiliBVIDCap
+	}
 	if taskType == TaskBilibili {
 		return proto >= ProtocolV2 && bilibiliCap
 	}
@@ -175,7 +181,7 @@ func waiterMatchesTask(proto int, douyinCap, bilibiliCap bool, taskProto int, ta
 }
 
 func normalizeHealthTaskType(taskType string) string {
-	if taskType == TaskBilibili {
+	if taskType == TaskBilibili || taskType == TaskBilibiliBVID {
 		return TaskBilibili
 	}
 	return TaskDouyin
@@ -201,6 +207,7 @@ type PullBroker struct {
 	mu                      sync.Mutex
 	lastClaimAt             time.Time
 	lastBilibiliClaimAt     time.Time
+	lastBilibiliBVIDClaimAt time.Time
 	dispatchSeq             uint64
 	nodeLastDispatch        map[string]uint64
 	activeClaims            map[string]int
@@ -362,11 +369,36 @@ func (b *PullBroker) hasRecentBilibiliClaimLocked() bool {
 	return b.currentTime().Sub(b.lastBilibiliClaimAt) <= PullWait+PullStaleClaimGrace
 }
 
-func (b *PullBroker) newPullTaskLocked(ctx context.Context, protocol int, taskType, videoID, awemeID, bvid string, cid int64, nodeID string) *pullTask {
-	return b.newPullTaskWithVersionLocked(ctx, protocol, taskType, videoID, awemeID, bvid, cid, nodeID, UnknownWorkerVersion)
+func (b *PullBroker) hasRecentBilibiliBVIDClaimLocked() bool {
+	if b.lastBilibiliBVIDClaimAt.IsZero() {
+		return false
+	}
+	return b.currentTime().Sub(b.lastBilibiliBVIDClaimAt) <= PullWait+PullStaleClaimGrace
 }
 
-func (b *PullBroker) newPullTaskWithVersionLocked(ctx context.Context, protocol int, taskType, videoID, awemeID, bvid string, cid int64, nodeID, version string) *pullTask {
+// SupportsBilibiliByBVID reports whether at least one connected or recently active
+// Shanghai worker advertises TaskBilibiliBVID ("bilibili_bvid"), enabling parallel
+// early Bilibili dispatch alongside Tokyo's /x/web-interface/view while remaining
+// 100% rolling-upgrade compatible with older workers.
+func (b *PullBroker) SupportsBilibiliByBVID() bool {
+	if !b.BilibiliEnabled() {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, w := range b.waiting {
+		if w.ctx.Err() == nil && w.bilibiliBVID {
+			return true
+		}
+	}
+	return b.hasRecentBilibiliBVIDClaimLocked()
+}
+
+func (b *PullBroker) newPullTaskLocked(ctx context.Context, protocol int, taskType, videoID, awemeID, bvid string, cid, part int64, nodeID string) *pullTask {
+	return b.newPullTaskWithVersionLocked(ctx, protocol, taskType, videoID, awemeID, bvid, cid, part, nodeID, UnknownWorkerVersion)
+}
+
+func (b *PullBroker) newPullTaskWithVersionLocked(ctx context.Context, protocol int, taskType, videoID, awemeID, bvid string, cid, part int64, nodeID, version string) *pullTask {
 	var ids [32]byte
 	rand.Read(ids[:])
 	deadline, _ := ctx.Deadline()
@@ -377,6 +409,11 @@ func (b *PullBroker) newPullTaskWithVersionLocked(ctx context.Context, protocol 
 		DeadlineMS: deadline.UnixMilli(),
 	}
 	switch {
+	case taskType == TaskBilibiliBVID:
+		job.Protocol = ProtocolV2
+		job.TaskType = TaskBilibiliBVID
+		job.BVID = bvid
+		job.Part = part
 	case taskType == TaskBilibili:
 		job.Protocol = ProtocolV2
 		job.TaskType = TaskBilibili
@@ -666,7 +703,7 @@ func (b *PullBroker) hasHealthySiblingLocked(excludeNodeID, taskType string, now
 		if w.ctx.Err() != nil || w.nodeID == excludeNodeID {
 			continue
 		}
-		if (normTask == TaskBilibili && !w.bilibili) || (normTask == TaskDouyin && !w.douyin) {
+		if (normTask == TaskBilibili && !w.bilibili && !w.bilibiliBVID) || (normTask == TaskDouyin && !w.douyin) {
 			continue
 		}
 		if _, cooling := b.nodeCooldownUntilLocked(w.nodeID, normTask, now); !cooling {
@@ -705,7 +742,7 @@ func (b *PullBroker) selectMatchingWaiterLocked(protocol int, taskType string) i
 	bestLastSeq := uint64(0)
 
 	for i, w := range b.waiting {
-		if !waiterMatchesTask(w.protocol, w.douyin, w.bilibili, protocol, taskType) {
+		if !waiterMatchesTask(w.protocol, w.douyin, w.bilibili, w.bilibiliBVID, protocol, taskType) {
 			continue
 		}
 		if inflightByNode == nil {
@@ -783,18 +820,18 @@ func (b *PullBroker) drainQueueToWaitingLocked() {
 		b.waiting = slices.Delete(b.waiting, idx, idx+1)
 		e.done = true
 		b.queue = slices.Delete(b.queue, i, i+1)
-		t := b.newPullTaskWithVersionLocked(e.ctx, e.protocol, e.taskType, e.videoID, e.awemeID, e.bvid, e.cid, w.nodeID, w.version)
+		t := b.newPullTaskWithVersionLocked(e.ctx, e.protocol, e.taskType, e.videoID, e.awemeID, e.bvid, e.cid, e.part, w.nodeID, w.version)
 		w.job <- pullDispatch{job: t.job, deadlineMS: t.deadlineMS}
 		e.ready <- pullQueueOutcome{task: t}
 	}
 }
 
-func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, videoID, awemeID, bvid string, cid int64) (*pullTask, fallbackReason, error) {
+func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, videoID, awemeID, bvid string, cid, part int64) (*pullTask, fallbackReason, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fallbackReasonWorkerTimeout, err
 	}
 	platIdx := platDouyinIdx
-	if taskType == TaskBilibili {
+	if taskType == TaskBilibili || taskType == TaskBilibiliBVID {
 		platIdx = platBilibiliIdx
 	}
 
@@ -810,7 +847,7 @@ func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, vi
 			_, cooling := b.nodeCooldownUntilLocked(w.nodeID, taskType, now)
 			if !cooling || !b.hasHealthySiblingLocked(w.nodeID, taskType, now) {
 				b.waiting = slices.Delete(b.waiting, idx, idx+1)
-				t := b.newPullTaskWithVersionLocked(ctx, protocol, taskType, videoID, awemeID, bvid, cid, w.nodeID, w.version)
+				t := b.newPullTaskWithVersionLocked(ctx, protocol, taskType, videoID, awemeID, bvid, cid, part, w.nodeID, w.version)
 				w.job <- pullDispatch{job: t.job, deadlineMS: t.deadlineMS}
 				b.mu.Unlock()
 				return t, fallbackReasonNone, nil
@@ -835,7 +872,10 @@ func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, vi
 
 	wait := b.queueWait
 	hasRecent := b.hasRecentClaimLocked()
-	if taskType == TaskBilibili {
+	switch taskType {
+	case TaskBilibiliBVID:
+		hasRecent = b.hasRecentBilibiliBVIDClaimLocked()
+	case TaskBilibili:
 		hasRecent = b.hasRecentBilibiliClaimLocked()
 	}
 	if !hasRecent {
@@ -854,6 +894,7 @@ func (b *PullBroker) acquireTask(ctx context.Context, protocol int, taskType, vi
 		awemeID:  awemeID,
 		bvid:     bvid,
 		cid:      cid,
+		part:     part,
 		ready:    make(chan pullQueueOutcome, 1),
 	}
 	b.queue = append(b.queue, entry)
@@ -954,7 +995,7 @@ func (b *PullBroker) ResolveOriginal(parent context.Context, videoID string) (ro
 	}
 	ctx, cancel := context.WithTimeout(parent, clientTimeout)
 	defer cancel()
-	task, acqReason, err := b.acquireTask(ctx, 0, "", videoID, "", "", 0)
+	task, acqReason, err := b.acquireTask(ctx, 0, "", videoID, "", "", 0, 0)
 	if err != nil {
 		reason = acqReason
 		if acqReason == fallbackReasonQueueTimeout {
@@ -1020,7 +1061,7 @@ func (b *PullBroker) ResolveWork(parent context.Context, awemeID string) (work *
 	}
 	ctx, cancel := context.WithTimeout(parent, WorkTimeout)
 	defer cancel()
-	task, acqReason, err := b.acquireTask(ctx, ProtocolV2, "", "", awemeID, "", 0)
+	task, acqReason, err := b.acquireTask(ctx, ProtocolV2, "", "", awemeID, "", 0, 0)
 	if err != nil {
 		reason = acqReason
 		if acqReason == fallbackReasonQueueTimeout {
@@ -1090,6 +1131,21 @@ func (b *PullBroker) ResolveBilibiliPending(parent context.Context, bvid string,
 	if !b.BilibiliEnabled() {
 		return nil, nil, errUnavailable
 	}
+	return b.resolveBilibiliPendingTask(parent, TaskBilibili, bvid, cid, 0)
+}
+
+// ResolveBilibiliByBVIDPending dispatches TaskBilibiliBVID ("bilibili_bvid")
+// before Tokyo's /x/web-interface/view completes, allowing Shanghai to resolve
+// (view -> cid -> playurl) domestically in parallel with Tokyo while still
+// enforcing strict BVID/CID/UPOS/public-IP validation on receipt.
+func (b *PullBroker) ResolveBilibiliByBVIDPending(parent context.Context, bvid string, part int64) (play *bilibili.ShanghaiPlay, finish func(bool), err error) {
+	if !b.BilibiliEnabled() {
+		return nil, nil, errUnavailable
+	}
+	return b.resolveBilibiliPendingTask(parent, TaskBilibiliBVID, bvid, 0, part)
+}
+
+func (b *PullBroker) resolveBilibiliPendingTask(parent context.Context, taskType, bvid string, cid, part int64) (play *bilibili.ShanghaiPlay, finish func(bool), err error) {
 	totalStart := time.Now()
 	reason := fallbackReasonValidationFailed
 	defer func() {
@@ -1101,12 +1157,19 @@ func (b *PullBroker) ResolveBilibiliPending(parent context.Context, bvid string,
 	if err = parent.Err(); err != nil {
 		return nil, nil, err
 	}
-	if !bilibili.ValidBVID(bvid) || !bilibili.ValidCID(cid) {
+	if !bilibili.ValidBVID(bvid) {
+		return nil, nil, errUnavailable
+	}
+	if taskType == TaskBilibiliBVID {
+		if !bilibili.ValidPart(part) {
+			return nil, nil, errUnavailable
+		}
+	} else if !bilibili.ValidCID(cid) {
 		return nil, nil, errUnavailable
 	}
 	ctx, cancel := context.WithTimeout(parent, b.biliTimeout())
 	defer cancel()
-	task, acqReason, err := b.acquireTask(ctx, ProtocolV2, TaskBilibili, "", "", bvid, cid)
+	task, acqReason, err := b.acquireTask(ctx, ProtocolV2, taskType, "", "", bvid, cid, part)
 	if err != nil {
 		reason = acqReason
 		if acqReason == fallbackReasonQueueTimeout {
@@ -1351,6 +1414,7 @@ func (b *PullBroker) claim(w http.ResponseWriter, r *http.Request) {
 	tasksHdr := strings.TrimSpace(r.Header.Get(TasksHeader))
 	douyinCap := tasksHdr == "" || supportsTask(tasksHdr, TaskDouyin)
 	bilibiliCap := b.BilibiliEnabled() && proto >= ProtocolV2 && supportsTask(tasksHdr, TaskBilibili)
+	bilibiliBVIDCap := b.BilibiliEnabled() && proto >= ProtocolV2 && supportsTask(tasksHdr, TaskBilibiliBVID)
 	nodeID := NormalizeNodeSlug(r.Header.Get(NodeIDHeader))
 	if nodeID == "" {
 		nodeID = DefaultPullNodeID
@@ -1403,6 +1467,12 @@ func (b *PullBroker) claim(w http.ResponseWriter, r *http.Request) {
 		b.lastBilibiliClaimAt = now
 		b.recordNodeClaimLocked(nodeID, TaskBilibili, now)
 	}
+	if bilibiliBVIDCap {
+		b.lastBilibiliBVIDClaimAt = now
+		if !bilibiliCap {
+			b.recordNodeClaimLocked(nodeID, TaskBilibili, now)
+		}
+	}
 	for i := 0; i < len(b.queue); {
 		e := b.queue[i]
 		if e.done {
@@ -1425,7 +1495,7 @@ func (b *PullBroker) claim(w http.ResponseWriter, r *http.Request) {
 	}
 	if nodePending < perNodeLimit && len(b.pending) < b.MaxCapacity() {
 		for i, e := range b.queue {
-			if !waiterMatchesTask(proto, douyinCap, bilibiliCap, e.protocol, e.taskType) {
+			if !waiterMatchesTask(proto, douyinCap, bilibiliCap, bilibiliBVIDCap, e.protocol, e.taskType) {
 				continue
 			}
 			// If this node is in cooldown for this task type and a healthy sibling node is active,
@@ -1435,7 +1505,7 @@ func (b *PullBroker) claim(w http.ResponseWriter, r *http.Request) {
 			}
 			e.done = true
 			b.queue = slices.Delete(b.queue, i, i+1)
-			t := b.newPullTaskWithVersionLocked(e.ctx, e.protocol, e.taskType, e.videoID, e.awemeID, e.bvid, e.cid, nodeID, workerVer)
+			t := b.newPullTaskWithVersionLocked(e.ctx, e.protocol, e.taskType, e.videoID, e.awemeID, e.bvid, e.cid, e.part, nodeID, workerVer)
 			e.ready <- pullQueueOutcome{task: t}
 			remMS := max(int64(1), t.deadlineMS-now.UnixMilli())
 			b.mu.Unlock()
@@ -1447,7 +1517,7 @@ func (b *PullBroker) claim(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	waiter := &pullWaiter{ctx: ctx, protocol: proto, douyin: douyinCap, bilibili: bilibiliCap, nodeID: nodeID, region: region, version: workerVer, job: make(chan pullDispatch, 1)}
+	waiter := &pullWaiter{ctx: ctx, protocol: proto, douyin: douyinCap, bilibili: bilibiliCap, bilibiliBVID: bilibiliBVIDCap, nodeID: nodeID, region: region, version: workerVer, job: make(chan pullDispatch, 1)}
 	b.waiting = append(b.waiting, waiter)
 	if douyinCap && proto < ProtocolV2 && len(b.pending) < b.MaxCapacity() {
 		for i, e := range b.queue {
@@ -1514,7 +1584,7 @@ func (b *PullBroker) receive(w http.ResponseWriter, r *http.Request) {
 	}
 	switch result.TaskType {
 	case "":
-		if result.BVID != "" || result.CID != 0 {
+		if result.BVID != "" || result.CID != 0 || result.Part != 0 {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -1539,7 +1609,7 @@ func (b *PullBroker) receive(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	case TaskBilibili:
-		if !b.BilibiliEnabled() || result.Protocol != ProtocolV2 || result.VideoID != "" || result.AwemeID != "" ||
+		if !b.BilibiliEnabled() || result.Protocol != ProtocolV2 || result.VideoID != "" || result.AwemeID != "" || result.Part != 0 ||
 			!bilibili.ValidBVID(result.BVID) || !bilibili.ValidCID(result.CID) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -1550,6 +1620,22 @@ func (b *PullBroker) receive(w http.ResponseWriter, r *http.Request) {
 				CID  int64  `json:"cid"`
 			}
 			if json.Unmarshal(result.Result, &play) != nil || play.BVID != result.BVID || play.CID != result.CID {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+		}
+	case TaskBilibiliBVID:
+		if !b.BilibiliEnabled() || result.Protocol != ProtocolV2 || result.VideoID != "" || result.AwemeID != "" || result.CID != 0 ||
+			!bilibili.ValidBVID(result.BVID) || !bilibili.ValidPart(result.Part) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if !bytes.Equal(result.Result, []byte("null")) {
+			var play struct {
+				BVID string `json:"bvid"`
+				CID  int64  `json:"cid"`
+			}
+			if json.Unmarshal(result.Result, &play) != nil || play.BVID != result.BVID || !bilibili.ValidCID(play.CID) {
 				w.WriteHeader(http.StatusConflict)
 				return
 			}
@@ -1576,8 +1662,12 @@ func (b *PullBroker) finish(job PullJob, payload json.RawMessage) bool {
 	}
 	task.received = true
 	delete(b.pending, job.TaskID)
-	if job.TaskType == TaskBilibili {
-		b.lastBilibiliClaimAt = b.currentTime()
+	if job.TaskType == TaskBilibili || job.TaskType == TaskBilibiliBVID {
+		now := b.currentTime()
+		b.lastBilibiliClaimAt = now
+		if job.TaskType == TaskBilibiliBVID {
+			b.lastBilibiliBVIDClaimAt = now
+		}
 	}
 	b.drainQueueToWaitingLocked()
 	task.result <- payload

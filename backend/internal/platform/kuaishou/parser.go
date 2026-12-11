@@ -5,6 +5,7 @@ package kuaishou
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -21,6 +22,8 @@ type Parser struct{ executor fetch.Executor }
 func New(executor fetch.Executor) *Parser { return &Parser{executor: executor} }
 
 const userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1 Edg/122.0.0.0"
+
+var errOversizedPage = errors.New("kuaishou response exceeded size limit")
 
 var allowedInput = fetch.AllowHosts(".kuaishou.com")
 var mobilePageHost = fetch.AllowHosts(".m.chenzhongtech.com")
@@ -139,28 +142,25 @@ func (p *Parser) parseLegacy(parent context.Context, input string) (unified.Obje
 	if p == nil || p.executor == nil {
 		return nil, fmt.Errorf("kuaishou request executor is not configured")
 	}
-	// Original HEAD and GET each have a 20-second budget including redirects.
-	// The combined real deadline cannot outlive both bounded requests.
-	ctx, cancel := context.WithTimeout(parent, 40*time.Second)
+	// Single GET follows up to 5 validated redirects (rewriting unstable desktop/gifshow
+	// hops to c.kuaishou.com) and returns both the final effective URL and page HTML in
+	// one round-trip, eliminating the redundant pre-GET HEAD trip.
+	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
-	head, err := p.request(ctx, rewriteKuaishouDirectInput(input), http.MethodHead)
-	if cancelled := parent.Err(); cancelled != nil {
-		return nil, cancelled
-	}
-	if err != nil || head.URL == "" {
-		return failure(400, "无法获取有效链接"), nil
-	}
-	page, err := p.request(ctx, head.URL, http.MethodGet)
+	page, err := p.request(ctx, rewriteKuaishouDirectInput(input))
 	if cancelled := parent.Err(); cancelled != nil {
 		return nil, cancelled
 	}
 	if err != nil {
+		if errors.Is(err, fetch.ErrPolicy) {
+			return failure(400, "无法获取有效链接"), nil
+		}
 		return failure(500, "页面内容获取失败"), nil
 	}
-	// PHP extracts from the HEAD effective URL after retrieving the page. It
-	// does not silently normalize a trailing slash or select another work from
-	// the GET redirect's URL.
-	kind, id := contentID(head.URL)
+	if page.URL == "" {
+		return failure(400, "无法获取有效链接"), nil
+	}
+	kind, id := contentID(page.URL)
 	if id == "" || id == "0" {
 		return failure(400, "无法识别的链接类型"), nil
 	}
@@ -173,41 +173,38 @@ func (p *Parser) parseLegacy(parent context.Context, input string) (unified.Obje
 	return failure(404, "未找到有效媒体信息"), nil
 }
 
-func (p *Parser) request(ctx context.Context, target, method string) (fetch.Response, error) {
+func (p *Parser) request(ctx context.Context, target string) (fetch.Response, error) {
 	if !allowedPageURL(target) {
 		return fetch.Response{}, fetch.ErrPolicy
 	}
-	headers := http.Header{"User-Agent": {userAgent}, "Accept": {"*/*"}}
-	if method == http.MethodGet {
-		headers = http.Header{
-			"User-Agent":                {userAgent},
-			"Accept":                    {"text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"},
-			"Accept-Language":           {"zh-CN,zh;q=0.9"},
-			"Cache-Control":             {"no-cache"},
-			"Connection":                {"keep-alive"},
-			"Pragma":                    {"no-cache"},
-			"Sec-Fetch-Dest":            {"document"},
-			"Sec-Fetch-Mode":            {"navigate"},
-			"Sec-Fetch-Site":            {"none"},
-			"Sec-Fetch-User":            {"?1"},
-			"Upgrade-Insecure-Requests": {"1"},
-			"Sec-Ch-Ua":                 {`"Google Chrome";v="143", "Chromium";v="143", "Not A(Brand";v="24"`},
-			"Sec-Ch-Ua-Mobile":          {"?0"},
-			"Sec-Ch-Ua-Platform":        {`"Windows"`},
-			"Cookie":                    {""},
-		}
+	headers := http.Header{
+		"User-Agent":                {userAgent},
+		"Accept":                    {"text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"},
+		"Accept-Language":           {"zh-CN,zh;q=0.9"},
+		"Cache-Control":             {"no-cache"},
+		"Connection":                {"keep-alive"},
+		"Pragma":                    {"no-cache"},
+		"Sec-Fetch-Dest":            {"document"},
+		"Sec-Fetch-Mode":            {"navigate"},
+		"Sec-Fetch-Site":            {"none"},
+		"Sec-Fetch-User":            {"?1"},
+		"Upgrade-Insecure-Requests": {"1"},
+		"Sec-Ch-Ua":                 {`"Google Chrome";v="143", "Chromium";v="143", "Not A(Brand";v="24"`},
+		"Sec-Ch-Ua-Mobile":          {"?0"},
+		"Sec-Ch-Ua-Platform":        {`"Windows"`},
+		"Cookie":                    {""},
 	}
-	request := fetch.Request{URL: target, Method: method, Header: headers,
+	request := fetch.Request{URL: target, Method: http.MethodGet, Header: headers,
 		Policy: fetch.Policy{Purpose: "kuaishou-page", AllowedURL: allowedPageURL, RewriteRedirect: rewriteKuaishouRedirect, Timeout: 20 * time.Second,
-			MaxBytes: 8 << 20, FollowRedirects: true, AutoReferer: method == http.MethodGet, MaxRedirects: 5}}
-	if method == http.MethodHead {
-		request.Policy.Purpose = "kuaishou-share"
-	}
+			MaxBytes: 8 << 20, FollowRedirects: true, AutoReferer: true, MaxRedirects: 5}}
 	result, err := p.executor.Do(ctx, request)
 	if err != nil {
 		return fetch.Response{}, err
 	}
-	if !allowedPageURL(result.URL) || int64(len(result.Body)) > request.Policy.MaxBytes {
+	if int64(len(result.Body)) > request.Policy.MaxBytes {
+		return fetch.Response{}, errOversizedPage
+	}
+	if !allowedPageURL(result.URL) {
 		return fetch.Response{}, fetch.ErrPolicy
 	}
 	for _, hop := range result.History {

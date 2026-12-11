@@ -4861,3 +4861,102 @@ test("MonitorApp feedback screenshot loading survives concurrent inbox refresh w
     globalThis.localStorage.clear();
   }
 });
+
+test("Wave 3: /monitor exposes coldP50Ms alongside coldP95Ms, evaluates 3-tier cold latency SLO badges, and raises soft alert on systemic P50 regressions", () => {
+  // 1. Pure 3-tier SLO evaluation
+  const fastNative = monitorViewModel.evaluatePlatformColdLatencySlo({
+    platform: "kuaishou",
+    coldP50Ms: 880,
+    coldP95Ms: 1450,
+  });
+  assert.equal(fastNative.tier, "native_go");
+  assert.equal(fastNative.status, "ok");
+
+  const slowNative = monitorViewModel.evaluatePlatformColdLatencySlo({
+    platform: "kuaishou",
+    coldP50Ms: 1650,
+    coldP95Ms: 2800,
+  });
+  assert.equal(slowNative.status, "warn");
+  assert.equal(slowNative.badgeText, "超基线");
+
+  const healthyDual = monitorViewModel.evaluatePlatformColdLatencySlo({
+    platform: "douyin",
+    coldP50Ms: 1950,
+    coldP95Ms: 3200,
+  });
+  assert.equal(healthyDual.tier, "dual_node_original");
+  assert.equal(healthyDual.status, "ok");
+
+  const healthyYtdlp = monitorViewModel.evaluatePlatformColdLatencySlo({
+    platform: "facebook",
+    coldP50Ms: 2600,
+    coldP95Ms: 4100,
+  });
+  assert.equal(healthyYtdlp.tier, "ytdlp");
+  assert.equal(healthyYtdlp.status, "ok");
+
+  // 2. aggregatePlatformHealth preserves coldP50Ms & coldOk, and evaluateMonitorHealthAndAlerts
+  //    emits PLATFORM_COLD_LATENCY_SLO_WARN_KUAISHOU only when cold_ok >= 5 and cold_p50_ms > budget.
+  const stats = createRichStatsSnapshot({
+    daily: [
+      {
+        date: "2026-12-11",
+        total: 30,
+        ok: 30,
+        failed: 0,
+        cache_hits: 5,
+        shanghai_hits: 5,
+        latency_ms: { p50_ms: 950, p95_ms: 2900, max_ms: 3200 },
+        by_platform: {
+          kuaishou: {
+            total: 10,
+            ok: 10,
+            failed: 0,
+            p95_ms: 2850,
+            cold_ok: 8,
+            cold_p50_ms: 1750,
+            cold_p95_ms: 2900,
+            by_code: { OK: 10 },
+          },
+          toutiao: {
+            total: 3,
+            ok: 3,
+            failed: 0,
+            p95_ms: 2900,
+            cold_ok: 3, // < 5 samples -> must NOT fire noisy soft alert
+            cold_p50_ms: 1900,
+            cold_p95_ms: 2900,
+            by_code: { OK: 3 },
+          },
+          douyin: {
+            total: 10,
+            ok: 10,
+            failed: 0,
+            p95_ms: 3100,
+            cold_ok: 8,
+            cold_p50_ms: 1900,
+            cold_p95_ms: 3200,
+            by_code: { OK: 10 },
+          },
+        },
+      },
+    ],
+  });
+
+  const rows = statsTypes.aggregatePlatformHealth(stats, "today");
+  const ksRow = rows.find((r) => r.platform === "kuaishou");
+  assert.ok(ksRow);
+  assert.equal(ksRow.coldP50Ms, 1750);
+  assert.equal(ksRow.coldP95Ms, 2900);
+  assert.equal(ksRow.coldOk, 8);
+
+  const health = monitorViewModel.evaluateMonitorHealthAndAlerts(stats, null, null);
+  const sloAlerts = health.alerts.filter((a) => a.code.startsWith("PLATFORM_COLD_LATENCY_SLO_WARN_"));
+  assert.deepEqual(
+    sloAlerts.map((a) => a.code),
+    ["PLATFORM_COLD_LATENCY_SLO_WARN_KUAISHOU"],
+    "only kuaishou (>= 5 cold samples & P50 > 1200ms) should trigger cold latency SLO soft alert",
+  );
+  assert.equal(sloAlerts[0].severity, "warn");
+});

@@ -23,26 +23,28 @@ func testPage(id, title string) string {
 	return `<script id="RENDER_DATA">{"data":{"itemId":"` + id + `","initialVideo":{"title":"` + title + `","userInfo":{"name":"author","description":"profile"},"diggCount":0,"videoPlayInfo":{"video_list":{"only":{"main_url":"https://media.example/video.mp4","video_meta":{"vwidth":1920,"vheight":1080}}}}}}}</script>`
 }
 
-func TestConcurrentParsesDoNotShareAnonymousCookie(t *testing.T) {
+func TestConcurrentParsesCoalesceAnonymousTTWIDAndIsolateResults(t *testing.T) {
 	type sessionKey struct{}
-	barrier := make(chan struct{})
-	registrations := make(chan struct{}, 2)
+	enteredReg := make(chan struct{}, 2)
+	releaseReg := make(chan struct{})
+	var regCount int
 	executor := executorFunc(func(ctx context.Context, request fetch.Request) (fetch.Response, error) {
 		id := ctx.Value(sessionKey{}).(string)
 		if request.URL == registrationURL {
 			if request.Header.Get("Cookie") != "" || request.Method != http.MethodPost || string(request.Body) != registrationBody {
 				return fetch.Response{}, fmt.Errorf("anonymous registration reused a cookie or changed its request")
 			}
-			registrations <- struct{}{}
+			regCount++
+			enteredReg <- struct{}{}
 			select {
-			case <-barrier:
+			case <-releaseReg:
 			case <-ctx.Done():
 				return fetch.Response{}, ctx.Err()
 			}
-			return fetch.Response{StatusCode: 200, Header: http.Header{"Set-Cookie": {"ttwid=for-" + id + "; Path=/"}}, URL: request.URL}, nil
+			return fetch.Response{StatusCode: 200, Header: http.Header{"Set-Cookie": {"ttwid=anon_shared_sf_1; Path=/"}}, URL: request.URL}, nil
 		}
-		if request.URL != "https://www.toutiao.com/video/"+id+"/" || request.Header.Get("Cookie") != "ttwid=for-"+id {
-			return fetch.Response{}, fmt.Errorf("parse %s received another parse's identity or cookie", id)
+		if request.URL != "https://www.toutiao.com/video/"+id+"/" || request.Header.Get("Cookie") != "ttwid=anon_shared_sf_1" {
+			return fetch.Response{}, fmt.Errorf("parse %s received unexpected URL or cookie: %s %q", id, request.URL, request.Header.Get("Cookie"))
 		}
 		return fetch.Response{StatusCode: 200, Body: []byte(testPage(id, id)), URL: request.URL}, nil
 	})
@@ -58,26 +60,29 @@ func TestConcurrentParsesDoNotShareAnonymousCookie(t *testing.T) {
 			}
 			if err == nil {
 				encoded, _ := unified.Encode(payload)
-				if strings.Contains(string(encoded), "for-"+id) {
+				if strings.Contains(string(encoded), "anon_shared_sf_1") {
 					err = fmt.Errorf("anonymous cookie leaked into public data")
 				}
 			}
 			result <- err
 		}(id)
 	}
-	for range 2 {
-		select {
-		case <-registrations:
-		case <-time.After(5 * time.Second):
-			close(barrier)
-			t.Fatal("concurrent parsers did not both reach isolated registration")
-		}
+	select {
+	case <-enteredReg:
+	case <-time.After(5 * time.Second):
+		close(releaseReg)
+		t.Fatal("leader registration never started")
 	}
-	close(barrier)
+	// Give follower goroutine a brief moment to join singleflight before releasing leader.
+	time.Sleep(30 * time.Millisecond)
+	close(releaseReg)
 	for range 2 {
 		if err := <-result; err != nil {
 			t.Fatal(err)
 		}
+	}
+	if regCount != 1 {
+		t.Fatalf("expected singleflight to coalesce concurrent anonymous registrations to 1, got %d", regCount)
 	}
 }
 

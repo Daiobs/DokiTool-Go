@@ -249,3 +249,38 @@ func TestGateDNSCacheCanceledStaleLookupDoesNotClobberFreshCache(t *testing.T) {
 		})
 	}
 }
+
+func TestSizeProbeTailWaitTightlyCappedAndSingleWaveParallel(t *testing.T) {
+	if sizeProbeTotalTimeout != 350*time.Millisecond {
+		t.Fatalf("sizeProbeTotalTimeout = %v, want 350ms", sizeProbeTotalTimeout)
+	}
+	if sizeProbeConcurrency != 6 || maxProbedURLs != 8 {
+		t.Fatalf("unexpected sizeProbe bounds: concurrency=%d maxProbedURLs=%d", sizeProbeConcurrency, maxProbedURLs)
+	}
+	// 5 hanging CDNs + 1 fast CDN all run in the same first wave (concurrency=6):
+	// fast CDN populates exact size while hanging CDNs abort promptly at 350ms
+	// (instead of stalling cold parse tail by 1500ms).
+	urls := []string{
+		"https://cdn.example.com/slow1.mp4",
+		"https://cdn.example.com/slow2.mp4",
+		"https://cdn.example.com/slow3.mp4",
+		"https://cdn.example.com/slow4.mp4",
+		"https://cdn.example.com/slow5.mp4",
+		"https://cdn.example.com/fast6.mp4",
+	}
+	start := time.Now()
+	got := ProbeURLSizes(context.Background(), urls, func(ctx context.Context, rawURL string) (int64, bool) {
+		if rawURL == "https://cdn.example.com/fast6.mp4" {
+			return 42_000_000, true
+		}
+		<-ctx.Done()
+		return 0, false
+	})
+	elapsed := time.Since(start)
+	if got["https://cdn.example.com/fast6.mp4"] != 42_000_000 || len(got) != 1 {
+		t.Fatalf("expected fast 6th URL in first wave to populate size, got %+v", got)
+	}
+	if elapsed < 300*time.Millisecond || elapsed > 700*time.Millisecond {
+		t.Fatalf("size probe tail wait elapsed=%v, want bounded near 350ms (well below legacy 1500ms)", elapsed)
+	}
+}

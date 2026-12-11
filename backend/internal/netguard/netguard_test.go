@@ -224,3 +224,85 @@ func TestPublicDNSCacheLookupWithTimeoutIsolation(t *testing.T) {
 		t.Fatalf("primary caller failed after backup timeout: ips=%v err=%v calls=%d", primaryIPs, primaryErr, calls.Load())
 	}
 }
+
+func TestPublicDNSCacheStaleWhileRevalidateAndFailClosedEviction(t *testing.T) {
+	var nowMu sync.Mutex
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+
+	// Default cache (server-side dialer trust domain) keeps staleTTL = 0 (strict hard expiry).
+	strictCache := NewPublicDNSCache(DefaultDNSCacheTTL, 8).WithClock(clock)
+	strictCache.Put("dialer.example.com", []netip.Addr{netip.MustParseAddr("1.1.1.1")}, clock())
+	advance(DefaultDNSCacheTTL + time.Second)
+	if ips, fresh, stale := strictCache.GetWithStale("dialer.example.com", clock()); fresh || stale || len(ips) != 0 {
+		t.Fatalf("default cache must not serve stale entries: ips=%v fresh=%v stale=%v", ips, fresh, stale)
+	}
+
+	// Opt-in SWR cache: 10m fresh + 20m stale (30m hard cap).
+	swr := NewPublicDNSCache(10*time.Minute, 16).
+		WithStaleWhileRevalidate(20 * time.Minute).
+		WithClock(clock)
+	swr.Put("cdn.example.com", []netip.Addr{netip.MustParseAddr("1.1.1.1")}, clock())
+
+	// 1. Fresh hit at +5m.
+	advance(5 * time.Minute)
+	if ips, ok, stale := swr.GetWithStale("cdn.example.com", clock()); !ok || stale || len(ips) != 1 || ips[0] != netip.MustParseAddr("1.1.1.1") {
+		t.Fatalf("expected fresh hit at +5m: ips=%v ok=%v stale=%v", ips, ok, stale)
+	}
+
+	// 2. Stale hit at +12m -> async refresh updates entry with new public IP & fresh TTL.
+	advance(7 * time.Minute)
+	if ips, ok, stale := swr.GetWithStale("cdn.example.com", clock()); !ok || !stale || len(ips) != 1 {
+		t.Fatalf("expected stale hit at +12m: ips=%v ok=%v stale=%v", ips, ok, stale)
+	}
+	refreshed := make(chan struct{})
+	swr.RefreshAsync("cdn.example.com", func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+		defer close(refreshed)
+		return []netip.Addr{netip.MustParseAddr("8.8.8.8")}, nil
+	}, 2*time.Second)
+	<-refreshed
+	// Wait for flight cleanup so entry write is visible.
+	for swr.InflightDone("cdn.example.com") != nil {
+		time.Sleep(1 * time.Millisecond)
+	}
+	if ips, ok, stale := swr.GetWithStale("cdn.example.com", clock()); !ok || stale || len(ips) != 1 || ips[0] != netip.MustParseAddr("8.8.8.8") {
+		t.Fatalf("expected refreshed fresh hit after SWR: ips=%v ok=%v stale=%v", ips, ok, stale)
+	}
+
+	// 3. Stale hit at +15m from refresh -> async refresh sees private IP -> immediate fail-closed eviction!
+	advance(15 * time.Minute)
+	if _, ok, stale := swr.GetWithStale("cdn.example.com", clock()); !ok || !stale {
+		t.Fatalf("expected stale hit before poison test: ok=%v stale=%v", ok, stale)
+	}
+	poisonDone := make(chan struct{})
+	swr.RefreshAsync("cdn.example.com", func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+		defer close(poisonDone)
+		return []netip.Addr{netip.MustParseAddr("10.0.0.1")}, nil
+	}, 2*time.Second)
+	<-poisonDone
+	for swr.InflightDone("cdn.example.com") != nil {
+		time.Sleep(1 * time.Millisecond)
+	}
+	if swr.Has("cdn.example.com") {
+		t.Fatal("stale entry was NOT evicted after async refresh returned non-public IP")
+	}
+
+	// 4. Hard expiry beyond ttl + staleTTL (30m) returns miss and evicts.
+	swr.Put("hard-exp.example.com", []netip.Addr{netip.MustParseAddr("1.1.1.1")}, clock())
+	advance(31 * time.Minute)
+	if ips, fresh, stale := swr.GetWithStale("hard-exp.example.com", clock()); fresh || stale || len(ips) != 0 {
+		t.Fatalf("expected hard expiry at +31m: ips=%v fresh=%v stale=%v", ips, fresh, stale)
+	}
+	if swr.Has("hard-exp.example.com") {
+		t.Fatal("hard-expired entry was not evicted")
+	}
+}

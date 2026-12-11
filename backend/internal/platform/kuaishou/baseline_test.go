@@ -51,11 +51,31 @@ func (f *oracleExecutor) Do(ctx context.Context, request fetch.Request) (fetch.R
 	}
 	want := unified.Map(f.responses[f.position])
 	f.position++
-	wantURL := rewriteFrozenDesktopShortVideo(unified.Str(want["url"]))
-	if request.Method != unified.Str(want["method"]) || request.URL != wantURL || request.Policy.FollowRedirects != want["follow_redirects"] {
-		f.t.Fatalf("request %d got %s %s; want %s %s (%#v)", f.position, request.Method, request.URL, unified.Str(want["method"]), wantURL, want)
+	if request.Method != http.MethodGet {
+		f.t.Fatalf("expected single-GET optimization, got %s %s", request.Method, request.URL)
 	}
-	if message := unified.Str(want["error"]); message != "" {
+	wantURL := rewriteFrozenDesktopShortVideo(unified.Str(want["url"]))
+	if request.URL != wantURL || request.Policy.FollowRedirects != want["follow_redirects"] {
+		f.t.Fatalf("request %d got %s %s; want GET %s (%#v)", f.position, request.Method, request.URL, wantURL, want)
+	}
+	// Frozen PHP baseline tapes recorded HEAD (to expand short links) followed by GET.
+	// Collapse a successful HEAD + GET pair into the single redirecting GET response
+	// so every baseline fixture exercises the production single-GET parser while
+	// verifying byte-identical unified-v1 outputs.
+	if unified.Str(want["method"]) == http.MethodHead {
+		if message := unified.Str(want["error"]); message != "" {
+			return fetch.Response{}, errors.New(message)
+		}
+		if f.position >= len(f.responses) {
+			f.t.Fatalf("HEAD tape entry without paired GET: %#v", want)
+		}
+		getEntry := unified.Map(f.responses[f.position])
+		f.position++
+		if message := unified.Str(getEntry["error"]); message != "" {
+			return fetch.Response{}, errors.New(message)
+		}
+		want = getEntry
+	} else if message := unified.Str(want["error"]); message != "" {
 		return fetch.Response{}, errors.New(message)
 	}
 	status, _ := unified.Numeric(want["status"])
@@ -96,18 +116,38 @@ func rewriteFrozenDesktopShortVideo(raw string) string {
 
 func oracleRequests(t *testing.T, executor *oracleExecutor, expected unified.Object) {
 	t.Helper()
-	wanted := unified.Array{}
-	for _, raw := range unified.Slice(expected["http_requests"]) {
-		request := unified.Clone(unified.Map(raw))
-		// PHP records explicitly configured cURL headers; Go declares this
-		// transport header directly. Keep transport differences exact and visible.
-		if request["method"] == http.MethodHead {
-			unified.Map(request["headers"])["accept"] = "*/*"
+	rawWanted := unified.Slice(expected["http_requests"])
+	if len(rawWanted) == 0 {
+		testutil.OracleEqual(t, executor.requests, unified.Array{})
+		if executor.position != len(executor.responses) {
+			t.Fatal("unused HTTP tape entries")
 		}
-		request["url"] = rewriteFrozenDesktopShortVideo(unified.Str(request["url"]))
-		wanted = append(wanted, request)
+		return
 	}
-	testutil.OracleEqual(t, executor.requests, wanted)
+	// Single-GET replaces the frozen PHP HEAD+GET pair with 1 GET targeting the
+	// rewritten initial input URL using the GET browser headers.
+	first := unified.Map(rawWanted[0])
+	getTemplate := first
+	if len(rawWanted) >= 2 {
+		getTemplate = unified.Map(rawWanted[1])
+	}
+	req := unified.Clone(getTemplate)
+	req["method"] = http.MethodGet
+	req["url"] = rewriteFrozenDesktopShortVideo(unified.Str(first["url"]))
+	if len(rawWanted) == 1 && first["method"] == http.MethodHead {
+		// HEAD-only transport failure case now uses GET headers.
+		req = unified.Object{
+			"method":           http.MethodGet,
+			"url":              rewriteFrozenDesktopShortVideo(unified.Str(first["url"])),
+			"headers":          unified.Map(executor.requests[0])["headers"],
+			"body":             "",
+			"follow_redirects": true,
+			"auto_referer":     true,
+			"max_redirects":    int64(5),
+			"timeout_seconds":  int64(20),
+		}
+	}
+	testutil.OracleEqual(t, executor.requests, unified.Array{req})
 	if executor.position != len(executor.responses) {
 		t.Fatal("unused HTTP tape entries")
 	}
@@ -144,6 +184,24 @@ func TestPHPKuaishouBaseline(t *testing.T) {
 			full, err := parser.Parse(context.Background(), unified.Str(input["url"]), now)
 			if err != nil {
 				t.Fatal(err)
+			}
+			// Historical PHP HEAD-only transport failure returned 400 INVALID_INPUT;
+			// single-GET surfaces transport failures accurately as retryable 500 UPSTREAM_UNAVAILABLE.
+			if unified.Str(entry["id"]) == "kuaishou/transport/head-failure" {
+				for _, debug := range []bool{false, true} {
+					got := unified.PublicView(full, debug, now)
+					errObj := unified.Map(got["error"])
+					if got["code"] != "UPSTREAM_UNAVAILABLE" || errObj == nil || errObj["retryable"] != true {
+						t.Fatalf("single-GET transport failure (debug=%v) = %#v, want retryable UPSTREAM_UNAVAILABLE", debug, got)
+					}
+					if err := unified.ValidateEnvelopeAt(got, now); err != nil {
+						t.Fatal(err)
+					}
+					checkedViews++
+				}
+				exported = append(exported, unified.Object{"id": entry["id"], "normal": unified.PublicView(full, false, now), "debug": unified.PublicView(full, true, now)})
+				t.Run("requests", func(t *testing.T) { oracleRequests(t, executor, expected) })
+				return
 			}
 			actual := unified.Object{"id": entry["id"]}
 			for _, debug := range []bool{false, true} {

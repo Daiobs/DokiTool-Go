@@ -3198,6 +3198,82 @@ class ProdSmokeUnitTests(unittest.TestCase):
             self.assertEqual(by_id_mon["frontend_hashes"]["status"], "FAIL")
             self.assertIn("/monitor:HTTP_404", by_id_mon["frontend_hashes"]["note"])
 
+    def test_wave3_cold_latency_slo_advisories_and_douyin_4k_resolution_reporting(self) -> None:
+        samples = smoke.load_samples(smoke.DEFAULT_SAMPLES_PATH)
+        # 1. Verify 3-tier platform mapping from samples.json
+        self.assertEqual(smoke.resolve_cold_latency_slo_budget(samples, "kuaishou"), ("native_go", 2500))
+        self.assertEqual(smoke.resolve_cold_latency_slo_budget(samples, "douyin"), ("dual_node_original", 3800))
+        self.assertEqual(smoke.resolve_cold_latency_slo_budget(samples, "bilibili"), ("dual_node_original", 3800))
+        self.assertEqual(smoke.resolve_cold_latency_slo_budget(samples, "facebook"), ("ytdlp", 5000))
+
+        # 1b. Verify _is_high_res_2k4k mirrors backend probe.IsHighResOriginalDimensions
+        self.assertTrue(smoke._is_high_res_2k4k(3840, 2160))
+        self.assertTrue(smoke._is_high_res_2k4k(2160, 3840))
+        self.assertTrue(smoke._is_high_res_2k4k(2560, 1440))
+        self.assertTrue(smoke._is_high_res_2k4k(1440, 1440))
+        self.assertTrue(smoke._is_high_res_2k4k(2560, 1080))
+        self.assertTrue(smoke._is_high_res_2k4k(3840, 1600))
+        self.assertFalse(smoke._is_high_res_2k4k(1920, 1080))
+        self.assertFalse(smoke._is_high_res_2k4k(2560, 480))
+        self.assertFalse(smoke._is_high_res_2k4k(3840, 720))
+        self.assertFalse(smoke._is_high_res_2k4k(20000, 10000))
+        self.assertFalse(smoke._is_high_res_2k4k(0, 2160))
+
+        # 2. Fast cold parse or reused parse -> zero advisory
+        self.assertIsNone(smoke.evaluate_cold_latency_advisory(samples, "platform:kuaishou", 1200, "items=1"))
+        self.assertIsNone(smoke.evaluate_cold_latency_advisory(samples, "platform:kuaishou", 4000, "items=1 (reused)"))
+
+        # 3. Slow cold parse -> advisory returned, PASS preserved (non-blocking)
+        adv = smoke.evaluate_cold_latency_advisory(samples, "platform:kuaishou", 3200, "items=1")
+        self.assertIsNotNone(adv)
+        assert adv is not None
+        self.assertEqual(adv["tier"], "native_go")
+        self.assertEqual(adv["budget_ms"], 2500)
+        self.assertEqual(adv["elapsed_ms"], 3200)
+
+        # 4. End-to-end CLI: slow kuaishou stays PASS with SLO advisory in JSON & Markdown,
+        #    and douyin_domestic reports 4K resolution when present.
+        clock = FakeClock()
+        with FakeDokiServer(clock) as srv:
+            def custom_parse(url: str, _plat: str | None) -> tuple[int, dict[str, Any]]:
+                if "kuaishou.com" in url:
+                    clock.advance(3.1)
+                    return 200, make_envelope("kuaishou")
+                if "douyin.com" in url:
+                    env = make_envelope("douyin")
+                    env["data"]["items"][0]["variants"][0]["metadata"]["width"] = 3840
+                    env["data"]["items"][0]["variants"][0]["metadata"]["height"] = 2160
+                    return 200, env
+                return 200, make_envelope("bilibili")
+
+            srv.custom_parse_handler = custom_parse
+            rc, out, err = self._run_cli(
+                [
+                    "--base-url",
+                    srv.base_url,
+                    "--only",
+                    "all_platforms,douyin_domestic",
+                    "--platforms",
+                    "kuaishou,douyin",
+                    "--format",
+                    "json",
+                ],
+                clock,
+            )
+            self.assertEqual(rc, 0, msg=err or out)
+            rep = json.loads(out)
+            self.assertTrue(rep["passed"])
+            by_id = {c["id"]: c for c in rep["checks"]}
+            self.assertEqual(by_id["platform:kuaishou"]["status"], "PASS")
+            self.assertIn("SLO_ADVISORY", by_id["platform:kuaishou"]["note"])
+            self.assertIn("max_res=3840x2160 (2K/4K)", by_id["douyin_domestic"]["note"])
+            advisories = rep["summary"].get("cold_latency_advisories", [])
+            self.assertEqual(len(advisories), 1)
+            self.assertEqual(advisories[0]["platform"], "kuaishou")
+            md = smoke.render_markdown_report(rep)
+            self.assertIn("冷解析耗时参考超阈", md)
+            self.assertIn("`kuaishou`", md)
+
 
 if __name__ == "__main__":
     unittest.main()

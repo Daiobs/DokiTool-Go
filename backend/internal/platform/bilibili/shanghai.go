@@ -98,6 +98,14 @@ type shanghaiPendingResolver interface {
 	ResolveBilibiliPending(ctx context.Context, bvid string, cid int64) (*ShanghaiPlay, func(bool), error)
 }
 
+// shanghaiBVIDResolver is an optional capability implemented by Shanghai brokers
+// with workers that advertise TaskBilibiliBVID ("bilibili_bvid"), allowing Tokyo
+// to dispatch Shanghai in parallel with Tokyo's overseas /x/web-interface/view.
+type shanghaiBVIDResolver interface {
+	SupportsBilibiliByBVID() bool
+	ResolveBilibiliByBVIDPending(ctx context.Context, bvid string, part int64) (*ShanghaiPlay, func(bool), error)
+}
+
 type shanghaiBilibiliSwitch interface {
 	BilibiliEnabled() bool
 }
@@ -128,6 +136,29 @@ func startShanghaiCall(parent context.Context, resolver ShanghaiResolver, bvid s
 	if !shanghaiResolverEnabled(resolver) || !ValidBVID(bvid) || !ValidCID(cid) {
 		return nil
 	}
+	return launchShanghaiCall(parent, func(ctx context.Context) (*ShanghaiPlay, func(bool), error) {
+		if pending, ok := resolver.(shanghaiPendingResolver); ok {
+			return pending.ResolveBilibiliPending(ctx, bvid, cid)
+		}
+		play, err := resolver.ResolveBilibili(ctx, bvid, cid)
+		return play, nil, err
+	})
+}
+
+func startShanghaiCallByBVID(parent context.Context, resolver ShanghaiResolver, bvid string, part int64) *shanghaiCall {
+	if !shanghaiResolverEnabled(resolver) || !ValidBVID(bvid) || !ValidPart(part) {
+		return nil
+	}
+	bvidRes, ok := resolver.(shanghaiBVIDResolver)
+	if !ok || !bvidRes.SupportsBilibiliByBVID() {
+		return nil
+	}
+	return launchShanghaiCall(parent, func(ctx context.Context) (*ShanghaiPlay, func(bool), error) {
+		return bvidRes.ResolveBilibiliByBVIDPending(ctx, bvid, part)
+	})
+}
+
+func launchShanghaiCall(parent context.Context, run func(ctx context.Context) (*ShanghaiPlay, func(bool), error)) *shanghaiCall {
 	if parent == nil {
 		parent = context.Background()
 	}
@@ -173,16 +204,7 @@ func startShanghaiCall(parent context.Context, resolver ShanghaiResolver, bvid s
 		}
 		call.cancel = cancel
 		call.mu.Unlock()
-		var (
-			play   *ShanghaiPlay
-			finish func(bool)
-			err    error
-		)
-		if pending, ok := resolver.(shanghaiPendingResolver); ok {
-			play, finish, err = pending.ResolveBilibiliPending(ctx, bvid, cid)
-		} else {
-			play, err = resolver.ResolveBilibili(ctx, bvid, cid)
-		}
+		play, finish, err := run(ctx)
 		call.mu.Lock()
 		if call.closed {
 			completed = true
@@ -483,6 +505,11 @@ func ValidCID(cid int64) bool {
 	return cid > 0
 }
 
+// ValidPart reports whether part is a valid 1-based Bilibili part index (matching partNumber).
+func ValidPart(part int64) bool {
+	return part >= 1 && part <= 999999
+}
+
 // AllowedBrowserFetchURL reports whether raw is a direct HTTPS Bilibili CDN URL
 // under a subdomain of .bilivideo.com (*.bilivideo.com, excluding apex bilivideo.com).
 func AllowedBrowserFetchURL(raw string) bool {
@@ -635,6 +662,39 @@ type shanghaiPlayFetchResult struct {
 // to opt in.
 func FetchShanghaiPlay(ctx context.Context, executor fetch.Executor, bvid string, cid int64) (*ShanghaiPlay, error) {
 	return FetchShanghaiPlayWithOptions(ctx, executor, bvid, cid, ShanghaiPlayOptions{})
+}
+
+// FetchShanghaiPlayByBVIDWithOptions resolves part's CID domestically via
+// Bilibili's anonymous /x/web-interface/view endpoint (zero cookies, no redirects)
+// and immediately fetches domestic playurl streams under the remaining ctx budget.
+// Japan still fetches its own authoritative /view and enforces strict (BVID, CID,
+// object-path) matching before merging any Shanghai URL.
+func FetchShanghaiPlayByBVIDWithOptions(ctx context.Context, executor fetch.Executor, bvid string, part int64, opts ShanghaiPlayOptions) (*ShanghaiPlay, error) {
+	if executor == nil || !ValidBVID(bvid) || !ValidPart(part) {
+		return nil, errInvalidShanghaiInput
+	}
+	timeout, err := shanghaiPlayBudget(ctx)
+	if err != nil {
+		return nil, err
+	}
+	viewData, err := fetchShanghaiPlayData(ctx, executor, shanghaiViewRequest(bvid, timeout))
+	if err != nil {
+		return nil, err
+	}
+	var cid int64
+	for i, value := range unified.Slice(viewData["pages"]) {
+		page := unified.Map(value)
+		if page != nil && intValue(pick(page["page"], i+1)) == part {
+			if parsed, ok := parsePositiveCID(page["cid"]); ok {
+				cid = parsed
+			}
+			break
+		}
+	}
+	if !ValidCID(cid) {
+		return nil, errShanghaiPlayFailed
+	}
+	return FetchShanghaiPlayWithOptions(ctx, executor, bvid, cid, opts)
 }
 
 // FetchShanghaiPlayWithOptions queries Bilibili's official non-VIP playurl

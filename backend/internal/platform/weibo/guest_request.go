@@ -8,10 +8,17 @@ import (
 	"math/big"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/fetch"
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/unified"
 )
+
+// defaultSupplementalTimeout bounds the optional ajax/statuses/show enrichment
+// call after a Weibo /tv/show/ component response already produced playable
+// video candidates, preventing slow status enrichment from inflating cold parse
+// tail latency while preserving full enrichment on fast responses.
+const defaultSupplementalTimeout = 600 * time.Millisecond
 
 // guestExchange is a narrow, injected interface for the frozen PHP request
 // control flow. The eventual HTTP adapter owns the 35-second budget, bounded
@@ -19,12 +26,20 @@ import (
 type guestExchange func(context.Context, string, *string, string) (unified.Object, error)
 
 type guestSession struct {
-	exchange        guestExchange
-	attempted       bool
-	nonce           func() string
-	lastRawJSON     string
-	seededFromCache bool
-	refreshGuest    func(ctx context.Context, referer string) bool
+	exchange            guestExchange
+	attempted           bool
+	nonce               func() string
+	lastRawJSON         string
+	seededFromCache     bool
+	refreshGuest        func(ctx context.Context, referer string) bool
+	supplementalTimeout time.Duration
+}
+
+func (s *guestSession) effectiveSupplementalTimeout() time.Duration {
+	if s != nil && s.supplementalTimeout > 0 {
+		return s.supplementalTimeout
+	}
+	return defaultSupplementalTimeout
 }
 
 func newGuestSession(exchange guestExchange) *guestSession {
