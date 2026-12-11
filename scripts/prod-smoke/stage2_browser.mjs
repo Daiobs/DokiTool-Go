@@ -61,9 +61,33 @@ export const DOKITOOL_EXTENSION_ID = REPO_EXTENSION_ID;
 export const EXPECTED_BRIDGE_CAPABILITIES = Object.freeze([
   "dash_mux",
   "direct_download",
+  "hls_download",
   "youtube_parse",
   "youtube_mux",
   "tiktok_parse",
+]);
+
+export const REQUIRED_STATIC_ENTRY_ROUTES = Object.freeze([
+  Object.freeze({
+    route: "/batch/",
+    manifestKey: "batch/index.html",
+    marker: "data-batch-parse-page",
+  }),
+  Object.freeze({
+    route: "/en/batch/",
+    manifestKey: "en/batch/index.html",
+    marker: "data-batch-parse-page",
+  }),
+  Object.freeze({
+    route: "/extension/",
+    manifestKey: "extension/index.html",
+    marker: "data-extension-guide-page",
+  }),
+  Object.freeze({
+    route: "/en/extension/",
+    manifestKey: "en/extension/index.html",
+    marker: "data-extension-guide-page",
+  }),
 ]);
 
 export const MANDATORY_HEADLESS_FLAGS = Object.freeze([
@@ -2291,6 +2315,7 @@ async function runHttpChecks({ client, target, manifestData, skipHttpChecks }) {
     "http_worker_build",
     "http_home_headers",
     "http_monitor_headers",
+    "http_static_routes",
     "http_precompressed_br",
     "http_llms_txt",
     "http_extension_version_json",
@@ -2329,6 +2354,7 @@ async function runHttpChecks({ client, target, manifestData, skipHttpChecks }) {
     missingRootRes,
     missingAssetRes,
     statsRes,
+    ...staticRouteResponses
   ] = await Promise.all([
     client.get("/downloads/worker.js").catch((e) => ({ error: e })),
     client.get("/", { accept: "text/html" }).catch((e) => ({ error: e })),
@@ -2341,6 +2367,9 @@ async function runHttpChecks({ client, target, manifestData, skipHttpChecks }) {
     client
       .get("/api/stats?schema_version=1.0", { accept: "application/json" })
       .catch((e) => ({ error: e })),
+    ...REQUIRED_STATIC_ENTRY_ROUTES.map((spec) =>
+      client.get(spec.route, { accept: "text/html" }).catch((e) => ({ error: e })),
+    ),
   ]);
 
   const checks = [];
@@ -2722,6 +2751,79 @@ async function runHttpChecks({ client, target, manifestData, skipHttpChecks }) {
     );
   }
 
+  // 3b. /batch/, /en/batch/, /extension/, /en/extension/ SSG entry routes, security headers & manifest hashes
+  {
+    const fails = [];
+    let elapsed = 0;
+    let verifiedCount = 0;
+    for (let i = 0; i < REQUIRED_STATIC_ENTRY_ROUTES.length; i++) {
+      const spec = REQUIRED_STATIC_ENTRY_ROUTES[i];
+      const res = staticRouteResponses[i];
+      elapsed += res?.elapsedMs || 0;
+      if (!res || res.error) {
+        fails.push(`${spec.route}: ${sanitizeText(res?.error?.message || "request failed")}`);
+        continue;
+      }
+      if (res.status !== 200) {
+        fails.push(`${spec.route} HTTP ${res.status}`);
+        continue;
+      }
+      const h = res.headers;
+      if ((h["x-content-type-options"] || "").toLowerCase() !== "nosniff") {
+        fails.push(`${spec.route} missing nosniff`);
+      }
+      if ((h["referrer-policy"] || "").toLowerCase() !== "no-referrer") {
+        fails.push(`${spec.route} missing no-referrer`);
+      }
+      if ((h["x-frame-options"] || "").toUpperCase() !== "DENY") {
+        fails.push(`${spec.route} X-Frame-Options != DENY`);
+      }
+      if (!h["permissions-policy"]) {
+        fails.push(`${spec.route} missing Permissions-Policy`);
+      }
+      if (
+        target.protocol === "https:" &&
+        !(h["strict-transport-security"] || "").toLowerCase().includes("max-age=")
+      ) {
+        fails.push(`${spec.route} missing HSTS`);
+      }
+      const csp = h["content-security-policy"] || "";
+      if (!csp.includes("frame-ancestors 'none'")) {
+        fails.push(`${spec.route} CSP missing frame-ancestors 'none'`);
+      }
+      if (!csp.includes("object-src 'none'")) {
+        fails.push(`${spec.route} CSP missing object-src 'none'`);
+      }
+      if (/unsafe-eval/i.test(csp)) {
+        fails.push(`${spec.route} CSP contains unsafe-eval`);
+      }
+      const html = res.body.toString("utf8");
+      if (!html.includes(spec.marker)) {
+        fails.push(`${spec.route} missing ${spec.marker} SSG marker`);
+      }
+      const expectedSha = manifestData?.frontend_dist_files?.[spec.manifestKey];
+      if (expectedSha) {
+        const actualSha = crypto.createHash("sha256").update(res.body).digest("hex");
+        if (actualSha !== String(expectedSha).toLowerCase()) {
+          fails.push(`${spec.route} sha256 mismatch (${actualSha.slice(0, 12)})`);
+        }
+      }
+      verifiedCount++;
+    }
+    checks.push(
+      makeCheck({
+        id: "http_static_routes",
+        group: "http_security",
+        status: fails.length === 0 ? "PASS" : "FAIL",
+        elapsedMs: elapsed,
+        note:
+          fails.length === 0
+            ? `verified ${verifiedCount}/${REQUIRED_STATIC_ENTRY_ROUTES.length} routes (/batch/, /en/batch/, /extension/, /en/extension/) with DENY + CSP + SSG markers`
+            : fails.join("; "),
+      }),
+    );
+  }
+
   // 7. /api/stats anonymous 401
   {
     const fails = [];
@@ -2941,11 +3043,43 @@ async function runPureWebChromeChecks({ pool, target, expectedWorkerBuild, timeo
       }),
     );
 
+    // Shared layout overflow probe: under Chromium CDP mobile:true emulation,
+    // shrink-to-fit widens window.innerWidth to match scrollWidth so
+    // scrollWidth - window.innerWidth stays 0 even on severe overflow.
+    // Measure against the target CSS viewport width and clientWidth instead.
+    async function measureViewportOverflow(targetWidth) {
+      return page.evaluate(`(() => {
+        const target = ${Number(targetWidth)};
+        const docEl = document.documentElement;
+        const body = document.body;
+        if (docEl) void docEl.offsetWidth;
+        const scrollWidth = Math.max(
+          docEl ? docEl.scrollWidth : 0,
+          body ? body.scrollWidth : 0,
+        );
+        const clientWidth = docEl ? docEl.clientWidth : target;
+        const innerWidth = window.innerWidth;
+        const effectiveViewport = Math.min(clientWidth || target, target);
+        const overflow = Math.max(
+          scrollWidth - effectiveViewport,
+          innerWidth - target,
+        );
+        return {
+          scrollWidth,
+          clientWidth,
+          innerWidth,
+          targetWidth: target,
+          overflow,
+        };
+      })()`);
+    }
+
     // 3. /monitor desktop (1440x900) + mobile (390x844) zero horizontal overflow & zero CSP/errors
     const monStart = Date.now();
     const monFails = [];
     let monSummary = "";
     try {
+      await page.resetAllErrors();
       await page.send("Emulation.setDeviceMetricsOverride", {
         width: 1440,
         height: 900,
@@ -2953,23 +3087,19 @@ async function runPureWebChromeChecks({ pool, target, expectedWorkerBuild, timeo
         mobile: false,
       });
       await page.navigate(`${target.origin}/monitor`, timeoutMs);
-      const desktop = await until(
+      await until(
         async () =>
           page.evaluate(`(() => {
             const app = document.getElementById('app');
-            if (!app || app.childElementCount === 0) return null;
-            return {
-              scrollWidth: document.documentElement.scrollWidth,
-              innerWidth: window.innerWidth,
-              overflow: document.documentElement.scrollWidth - window.innerWidth,
-            };
+            return Boolean(app && app.childElementCount > 0);
           })()`),
         "/monitor desktop render",
         timeoutMs,
       );
+      const desktop = await measureViewportOverflow(1440);
       if (desktop.overflow > 1) {
         monFails.push(
-          `desktop overflow=${desktop.overflow}px (${desktop.scrollWidth}>${desktop.innerWidth})`,
+          `desktop overflow=${desktop.overflow}px (scroll=${desktop.scrollWidth}, client=${desktop.clientWidth}, inner=${desktop.innerWidth}, target=1440)`,
         );
       }
 
@@ -2982,14 +3112,10 @@ async function runPureWebChromeChecks({ pool, target, expectedWorkerBuild, timeo
       await page.evaluate(
         "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))",
       );
-      const mobile = await page.evaluate(`({
-        scrollWidth: document.documentElement.scrollWidth,
-        innerWidth: window.innerWidth,
-        overflow: document.documentElement.scrollWidth - window.innerWidth,
-      })`);
+      const mobile = await measureViewportOverflow(390);
       if (mobile.overflow > 1) {
         monFails.push(
-          `mobile 390x844 overflow=${mobile.overflow}px (${mobile.scrollWidth}>${mobile.innerWidth})`,
+          `mobile 390x844 overflow=${mobile.overflow}px (scroll=${mobile.scrollWidth}, client=${mobile.clientWidth}, inner=${mobile.innerWidth}, target=390)`,
         );
       }
 
@@ -3015,6 +3141,230 @@ async function runPureWebChromeChecks({ pool, target, expectedWorkerBuild, timeo
         status: monFails.length === 0 ? "PASS" : "FAIL",
         elapsedMs: Date.now() - monStart,
         note: monFails.length === 0 ? monSummary : monFails.join("; "),
+      }),
+    );
+
+    // 4. /batch/ desktop (1440x900) + mobile (390x844) real Vue hydration, interactivity, zero overflow & zero CSP/errors
+    const batchStart = Date.now();
+    const batchFails = [];
+    let batchSummary = "";
+    try {
+      await page.resetAllErrors();
+      await page.send("Emulation.setDeviceMetricsOverride", {
+        width: 1440,
+        height: 900,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await page.navigate(`${target.origin}/batch/`, timeoutMs);
+      const batchHydration = await until(
+        async () =>
+          page.evaluate(`(() => {
+            if (document.querySelector('[data-batch-page-fallback]')) {
+              return { failed: 'batch page degraded to [data-batch-page-fallback] (lazy chunk load failed)' };
+            }
+            const app = document.getElementById('app');
+            const canvas = app && app.querySelector('canvas.particle-canvas, canvas');
+            const root = document.querySelector('[data-batch-parse-page]');
+            const textarea = document.querySelector('[data-batch-input], textarea');
+            const startBtn = document.querySelector('[data-batch-start-btn]');
+            if (!canvas || !root || !textarea || !startBtn) return null;
+            const btnText = (startBtn.textContent || '').trim();
+            if (!btnText || /正在准备|Preparing/i.test(btnText)) return null;
+            return { ready: true };
+          })()`),
+        "/batch/ hydration",
+        timeoutMs,
+      );
+      if (batchHydration?.failed) {
+        throw new Stage2Error(batchHydration.failed);
+      }
+
+      // Prove live Vue reactivity on the hydrated BatchParsePage chunk (zero network calls)
+      const batchInteractive = await page.evaluate(`(async () => {
+        const textarea = document.querySelector('[data-batch-input], textarea');
+        const startBtn = document.querySelector('[data-batch-start-btn]');
+        if (!textarea || !startBtn) return { ok: false, reason: 'missing textarea or start button' };
+        const initialDisabled = Boolean(startBtn.disabled);
+        textarea.value = 'https://www.douyin.com/video/7000000000000000001';
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const enabledAfterInput = !startBtn.disabled;
+        textarea.value = '';
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const disabledAfterClear = Boolean(startBtn.disabled);
+        if (document.querySelector('[data-batch-page-fallback]')) {
+          return { ok: false, reason: 'batch page degraded to fallback after hydration' };
+        }
+        if (!initialDisabled || !enabledAfterInput || !disabledAfterClear) {
+          return {
+            ok: false,
+            reason: 'Vue input reactivity check failed (initialDisabled=' + initialDisabled + ', enabledAfterInput=' + enabledAfterInput + ', disabledAfterClear=' + disabledAfterClear + ')',
+          };
+        }
+        return { ok: true };
+      })()`);
+      if (!batchInteractive?.ok) {
+        batchFails.push(sanitizeText(batchInteractive?.reason || "batch interactivity probe failed"));
+      }
+
+      const desktop = await measureViewportOverflow(1440);
+      if (desktop.overflow > 1) {
+        batchFails.push(
+          `desktop overflow=${desktop.overflow}px (scroll=${desktop.scrollWidth}, client=${desktop.clientWidth}, inner=${desktop.innerWidth}, target=1440)`,
+        );
+      }
+
+      await page.send("Emulation.setDeviceMetricsOverride", {
+        width: 390,
+        height: 844,
+        deviceScaleFactor: 2,
+        mobile: true,
+      });
+      await page.evaluate(
+        "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))",
+      );
+      const mobile = await measureViewportOverflow(390);
+      if (mobile.overflow > 1) {
+        batchFails.push(
+          `mobile 390x844 overflow=${mobile.overflow}px (scroll=${mobile.scrollWidth}, client=${mobile.clientWidth}, inner=${mobile.innerWidth}, target=390)`,
+        );
+      }
+
+      const errs = await page.collectErrors();
+      if (errs.csp.length > 0) {
+        batchFails.push(`CSP violations=${errs.csp.length} (${errs.csp.map((c) => c.directive).join(",")})`);
+      }
+      if (errs.consoleErrors.length > 0) {
+        batchFails.push(`console errors=${errs.consoleErrors.length}: ${errs.consoleErrors[0]}`);
+      }
+      if (errs.pageErrors.length > 0) {
+        batchFails.push(`page errors=${errs.pageErrors.length}: ${errs.pageErrors[0]}`);
+      }
+      batchSummary = `hydrated=true, interactive=true, desktop overflow=${desktop.overflow}px, mobile(390x844) overflow=${mobile.overflow}px, csp=0, consoleErr=0, pageErr=0`;
+    } catch (err) {
+      batchFails.push(sanitizeText(err.message));
+    }
+    checks.push(
+      makeCheck({
+        id: "web_batch_hydration",
+        group: "pure_web_chrome",
+        status: batchFails.length === 0 ? "PASS" : "FAIL",
+        elapsedMs: Date.now() - batchStart,
+        note: batchFails.length === 0 ? batchSummary : batchFails.join("; "),
+      }),
+    );
+
+    // 5. /extension/ desktop (1440x900) + mobile (390x844) real Vue hydration, interactivity, zero overflow & zero CSP/errors
+    const extGuideStart = Date.now();
+    const extGuideFails = [];
+    let extGuideSummary = "";
+    try {
+      await page.resetAllErrors();
+      await page.send("Emulation.setDeviceMetricsOverride", {
+        width: 1440,
+        height: 900,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await page.navigate(`${target.origin}/extension/`, timeoutMs);
+      const extHydration = await until(
+        async () =>
+          page.evaluate(`(() => {
+            if (document.querySelector('[data-extension-guide-fallback]')) {
+              return { failed: 'extension guide degraded to [data-extension-guide-fallback] (lazy chunk load failed)' };
+            }
+            const app = document.getElementById('app');
+            const canvas = app && app.querySelector('canvas.particle-canvas, canvas');
+            const root = document.querySelector('[data-extension-guide-page]');
+            const zipLink = document.querySelector('[data-extension-guide-zip-link]');
+            const pinnedId = document.querySelector('[data-extension-pinned-id]');
+            if (!canvas || !root || !zipLink || !pinnedId) return null;
+            return { ready: true };
+          })()`),
+        "/extension/ hydration",
+        timeoutMs,
+      );
+      if (extHydration?.failed) {
+        throw new Stage2Error(extHydration.failed);
+      }
+
+      // Prove live Vue event bindings on the hydrated ExtensionGuidePage chunk (zero network calls)
+      const extInteractive = await page.evaluate(`(async () => {
+        const root = document.querySelector('[data-extension-guide-page]');
+        if (!root) return { ok: false, reason: 'missing [data-extension-guide-page]' };
+        const tabs = Array.from(root.querySelectorAll('[role="tablist"] button[role="tab"]'));
+        const activeTab = tabs.find((t) => t.getAttribute('aria-selected') === 'true');
+        const inactiveTab = tabs.find((t) => t.getAttribute('aria-selected') === 'false');
+        if (!activeTab || !inactiveTab) {
+          return { ok: false, reason: 'missing install/upgrade role=tab controls' };
+        }
+        inactiveTab.click();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const toggledOn = inactiveTab.getAttribute('aria-selected') === 'true' && activeTab.getAttribute('aria-selected') === 'false';
+        activeTab.click();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const restored = activeTab.getAttribute('aria-selected') === 'true' && inactiveTab.getAttribute('aria-selected') === 'false';
+        if (document.querySelector('[data-extension-guide-fallback]')) {
+          return { ok: false, reason: 'extension guide degraded to fallback after hydration' };
+        }
+        if (!toggledOn || !restored) {
+          return {
+            ok: false,
+            reason: 'Vue tab click reactivity check failed (toggledOn=' + toggledOn + ', restored=' + restored + ')',
+          };
+        }
+        return { ok: true };
+      })()`);
+      if (!extInteractive?.ok) {
+        extGuideFails.push(sanitizeText(extInteractive?.reason || "extension guide interactivity probe failed"));
+      }
+
+      const desktop = await measureViewportOverflow(1440);
+      if (desktop.overflow > 1) {
+        extGuideFails.push(
+          `desktop overflow=${desktop.overflow}px (scroll=${desktop.scrollWidth}, client=${desktop.clientWidth}, inner=${desktop.innerWidth}, target=1440)`,
+        );
+      }
+
+      await page.send("Emulation.setDeviceMetricsOverride", {
+        width: 390,
+        height: 844,
+        deviceScaleFactor: 2,
+        mobile: true,
+      });
+      await page.evaluate(
+        "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))",
+      );
+      const mobile = await measureViewportOverflow(390);
+      if (mobile.overflow > 1) {
+        extGuideFails.push(
+          `mobile 390x844 overflow=${mobile.overflow}px (scroll=${mobile.scrollWidth}, client=${mobile.clientWidth}, inner=${mobile.innerWidth}, target=390)`,
+        );
+      }
+
+      const errs = await page.collectErrors();
+      if (errs.csp.length > 0) {
+        extGuideFails.push(`CSP violations=${errs.csp.length} (${errs.csp.map((c) => c.directive).join(",")})`);
+      }
+      if (errs.consoleErrors.length > 0) {
+        extGuideFails.push(`console errors=${errs.consoleErrors.length}: ${errs.consoleErrors[0]}`);
+      }
+      if (errs.pageErrors.length > 0) {
+        extGuideFails.push(`page errors=${errs.pageErrors.length}: ${errs.pageErrors[0]}`);
+      }
+      extGuideSummary = `hydrated=true, interactive=true, desktop overflow=${desktop.overflow}px, mobile(390x844) overflow=${mobile.overflow}px, csp=0, consoleErr=0, pageErr=0`;
+    } catch (err) {
+      extGuideFails.push(sanitizeText(err.message));
+    }
+    checks.push(
+      makeCheck({
+        id: "web_extension_guide_hydration",
+        group: "pure_web_chrome",
+        status: extGuideFails.length === 0 ? "PASS" : "FAIL",
+        elapsedMs: Date.now() - extGuideStart,
+        note: extGuideFails.length === 0 ? extGuideSummary : extGuideFails.join("; "),
       }),
     );
 

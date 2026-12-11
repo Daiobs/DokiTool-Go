@@ -52,10 +52,13 @@
 | 检查项 (`id`) | 分组 (`group`) | 结论 (`status`) | 耗时 (ms) | 媒体域名 (`media_hostnames`) | 关键核对摘要 (`note`) |
 | --- | --- | --- | ---: | --- | --- |
 | `artifact_extension_zip` | `artifact_verify` | `PASS` / `SKIP` | 0 | - | 大小、SHA-256、文件数、`manifest.json` 边界校验 |
+| `http_static_routes` | `http_security` | `PASS` / `SKIP` | 0 | - | `/batch/`、`/en/batch/`、`/extension/`、`/en/extension/` 安全头、CSP、SSG 标记与 Manifest SHA-256 |
 | `web_home_hydration` | `pure_web_chrome` | `PASS` / `SKIP` | 0 | - | `/` 首屏水合、主题启动、`0` CSP/控制台/页面报错 |
 | `web_sw_bridge` | `pure_web_chrome` | `PASS` / `SKIP` | 0 | - | `{ scope: '/downloads/', type: 'module' }` SW 与 `/downloads/bridge.html` iframe `ping` |
 | `web_monitor_responsive` | `pure_web_chrome` | `PASS` / `SKIP` | 0 | - | `/monitor` 桌面 + `390×844` 零横向溢出、`0` CSP/报错 |
-| `ext_bridge_handshake` | `official_extension_chrome` | `PASS` / `SKIP` | 0 | - | 零修改官方扩展 `WEB_EXT_PING`、无「有新版」、无油猴全局、`0` CSP/报错 |
+| `web_batch_hydration` | `pure_web_chrome` | `PASS` / `SKIP` | 0 | - | `/batch/` 真实 Vue 水合与输入响应、桌面 + `390×844` 零横向溢出、`0` CSP/报错 |
+| `web_extension_guide_hydration` | `pure_web_chrome` | `PASS` / `SKIP` | 0 | - | `/extension/` 真实 Vue 水合与选项卡交互、桌面 + `390×844` 零横向溢出、`0` CSP/报错 |
+| `ext_bridge_handshake` | `official_extension_chrome` | `PASS` / `SKIP` | 0 | - | 零修改官方扩展 `WEB_EXT_PING`（6 项能力含 `hls_download`）、无「有新版」、无油猴全局、`0` CSP/报错 |
 | `full_parse_bilibili` / `full_parse_youtube` | `full_live_parse` | `PASS` / `SKIP` | 0 | `*.bilivideo.com`, `*.googlevideo.com` | 仅 `full` 档运行（间隔 `>= 8.5s`）；可选 `full_mux_save` 核验双轨落盘 |
 
 ### 1.3 新增/变更配置 Drop-in（密钥已脱敏）与 SHA-256

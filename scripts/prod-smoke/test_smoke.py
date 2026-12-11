@@ -455,8 +455,8 @@ class ProdSmokeUnitTests(unittest.TestCase):
             self.assertEqual(report["summary"]["fail"], 0)
             # tier_b_platforms and rate_limit are SKIP by default under --tier tier-a
             self.assertEqual(report["summary"]["skip"], 2)
-            # 1 frontend + 1 platforms + 1 youtube_context + 1 cache + 1 x + 1 dy_dom + 4 dm + 18 platforms + 2 api_boundary = 30 PASS
-            self.assertEqual(report["summary"]["pass"], 30)
+            # 1 frontend + 1 platforms + 1 youtube_context + 1 cache + 1 x + 1 dy_dom + 6 dm (+jimeng,+doubao) + 18 platforms + 2 api_boundary = 32 PASS
+            self.assertEqual(report["summary"]["pass"], 32)
 
             # Verify api_boundary runs strictly AFTER all parse check groups and BEFORE rate_limit
             groups_in_order = [c["group"] for c in report["checks"]]
@@ -3099,6 +3099,104 @@ class ProdSmokeUnitTests(unittest.TestCase):
                     is_stale,
                     f"NO_MEDIA must never classify as SAMPLE_STALE even with message={msg!r}",
                 )
+
+    def test_frontend_hashes_probes_clean_static_entry_routes_and_direct_marker_covers_jimeng_doubao(self) -> None:
+        """Area D: frontend_hashes verifies /batch/, /en/batch/, /extension/, /en/extension/, /monitor clean URLs and direct_marker covers jimeng & doubao."""
+        clock = FakeClock()
+        with tempfile.TemporaryDirectory() as tmp, FakeDokiServer(clock) as srv:
+            batch_zh = b"<!doctype html><section data-batch-parse-page='true'>zh</section>"
+            batch_en = b"<!doctype html><section data-batch-parse-page='true'>en</section>"
+            ext_zh = b"<!doctype html><article data-extension-guide-page='true'>zh</article>"
+            ext_en = b"<!doctype html><article data-extension-guide-page='true'>en</article>"
+            monitor_html = b"<!doctype html><div id='app'>monitor</div>"
+            srv.static_files.update({
+                "batch/": batch_zh,
+                "batch/index.html": batch_zh,
+                "en/batch/": batch_en,
+                "en/batch/index.html": batch_en,
+                "extension/": ext_zh,
+                "extension/index.html": ext_zh,
+                "en/extension/": ext_en,
+                "en/extension/index.html": ext_en,
+                "monitor": monitor_html,
+                "monitor.html": monitor_html,
+            })
+            manifest_obj = {
+                "schema_version": "1.0",
+                "release_tag": "v0.1.19-test",
+                "frontend_dist_files": {
+                    "index.html": hashlib.sha256(srv.static_files["index.html"]).hexdigest(),
+                    "batch/index.html": hashlib.sha256(batch_zh).hexdigest(),
+                    "en/batch/index.html": hashlib.sha256(batch_en).hexdigest(),
+                    "extension/index.html": hashlib.sha256(ext_zh).hexdigest(),
+                    "en/extension/index.html": hashlib.sha256(ext_en).hexdigest(),
+                    "monitor.html": hashlib.sha256(monitor_html).hexdigest(),
+                },
+            }
+            manifest_path = Path(tmp) / "release-manifest.json"
+            manifest_path.write_text(json.dumps(manifest_obj), encoding="utf-8")
+
+            # 1) All 5 clean entry URLs + direct_marker:jimeng & direct_marker:doubao PASS
+            rc, out, err = self._run_cli(
+                [
+                    "--base-url",
+                    srv.base_url,
+                    "--manifest",
+                    str(manifest_path),
+                    "--only",
+                    "frontend_hashes,direct_markers",
+                    "--format",
+                    "json",
+                ],
+                clock,
+            )
+            self.assertEqual(rc, 0, msg=err)
+            rep = json.loads(out)
+            by_id = {c["id"]: c for c in rep["checks"]}
+            self.assertEqual(by_id["frontend_hashes"]["status"], "PASS")
+            self.assertEqual(by_id["direct_markers:jimeng"]["status"], "PASS")
+            self.assertEqual(by_id["direct_markers:doubao"]["status"], "PASS")
+
+            # 2) Breaking clean route /batch/ (even while /batch/index.html remains valid) MUST fail closed
+            del srv.static_files["batch/"]
+            rc_fail, out_fail, _ = self._run_cli(
+                [
+                    "--base-url",
+                    srv.base_url,
+                    "--manifest",
+                    str(manifest_path),
+                    "--only",
+                    "frontend_hashes",
+                    "--format",
+                    "json",
+                ],
+                clock,
+            )
+            self.assertEqual(rc_fail, 1)
+            by_id_fail = {c["id"]: c for c in json.loads(out_fail)["checks"]}
+            self.assertEqual(by_id_fail["frontend_hashes"]["status"], "FAIL")
+            self.assertIn("/batch/:HTTP_404", by_id_fail["frontend_hashes"]["note"])
+
+            # 3) Restoring /batch/ and breaking clean route /monitor MUST also fail closed
+            srv.static_files["batch/"] = batch_zh
+            del srv.static_files["monitor"]
+            rc_mon, out_mon, _ = self._run_cli(
+                [
+                    "--base-url",
+                    srv.base_url,
+                    "--manifest",
+                    str(manifest_path),
+                    "--only",
+                    "frontend_hashes",
+                    "--format",
+                    "json",
+                ],
+                clock,
+            )
+            self.assertEqual(rc_mon, 1)
+            by_id_mon = {c["id"]: c for c in json.loads(out_mon)["checks"]}
+            self.assertEqual(by_id_mon["frontend_hashes"]["status"], "FAIL")
+            self.assertIn("/monitor:HTTP_404", by_id_mon["frontend_hashes"]["note"])
 
 
 if __name__ == "__main__":
