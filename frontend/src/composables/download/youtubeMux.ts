@@ -205,6 +205,10 @@ export function createYouTubeDownloadController(deps: {
       requireSplitMux?: boolean;
     };
   }) => Promise<boolean>;
+  onEnqueueReject?: (
+    reason: "in_flight" | "extension_unavailable",
+    snapshot?: ItemSnapshot,
+  ) => void;
 }) {
   const {
     videoStore,
@@ -469,6 +473,7 @@ export function createYouTubeDownloadController(deps: {
       : (snapshot.youtubeHelper ?? currentYouTubeHelper());
     if (!ytHelper) return null;
     if (ytHelper.status !== "ready") {
+      deps.onEnqueueReject?.("extension_unavailable", snapshot);
       if (params.enqueueOptions?.extensionOnly) {
         return Promise.resolve(false);
       }
@@ -497,6 +502,7 @@ export function createYouTubeDownloadController(deps: {
 
     const selectedKey = fileSelectionKey(snapshot);
     if (selectionInFlight(selectedKey, retryId)) {
+      deps.onEnqueueReject?.("in_flight", snapshot);
       selectionBusyNotice();
       return Promise.resolve(false);
     }

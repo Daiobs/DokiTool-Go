@@ -25,6 +25,7 @@ const props = defineProps({
   retryCooldownSeconds: { type: Number, default: 0 },
   platformMismatch: { type: Boolean, default: false },
   extensionAction: { type: String, default: '' },
+  desktopExtensionGuide: { type: Boolean, default: false },
   locale: String,
   currentPlatform: String,
   landingContent: { type: Object, default: null },
@@ -189,9 +190,32 @@ const displayParseError = computed(() => {
 const errorGuidance = computed(() => {
   void parseErrorModulesVersion.value
   if (!props.parseError) return null
+  const isEnLocale = props.locale === 'en'
+  const normalizedCode = String(props.parseErrorCode || '').trim().toUpperCase()
+  if (normalizedCode === 'HELPER_REQUIRED') {
+    return {
+      category: 'extension_required',
+      title: isEnLocale
+        ? props.isMobile
+          ? 'Desktop Chrome Extension Required'
+          : 'Chrome Extension Required'
+        : props.isMobile
+          ? '需使用桌面端 Chrome 扩展'
+          : '需要 Chrome 官方扩展',
+      hint: isEnLocale
+        ? props.isMobile
+          ? 'This platform requires the desktop Chrome/Edge DokiTool extension. Open this link on a computer or view the desktop extension guide.'
+          : 'Install or upgrade the official DokiTool Chrome extension and try again.'
+        : props.isMobile
+          ? '该平台需要桌面端 Chrome/Edge 的 DokiTool 官方扩展，建议在电脑上打开或查看桌面端扩展指南。'
+          : '请先安装或升级 DokiTool Chrome 官方扩展后再试。',
+      retryRecommended: false,
+      openOriginalRecommended: true,
+    }
+  }
   const mod = getLoadedErrorGuidance()
   if (!mod) return null
-  return mod.resolveErrorGuidance({
+  const base = mod.resolveErrorGuidance({
     code: props.parseErrorCode,
     status: props.parseErrorStatus,
     message: props.parseError,
@@ -202,6 +226,41 @@ const errorGuidance = computed(() => {
     extensionAction: props.extensionAction || '',
     platformMismatch: props.platformMismatch,
   })
+  if (
+    props.isMobile &&
+    (props.extensionAction === 'install' ||
+      props.extensionAction === 'upgrade' ||
+      props.desktopExtensionGuide)
+  ) {
+    return {
+      ...base,
+      hint: isEnLocale
+        ? 'Direct server access is currently restricted and cooperative parsing requires desktop Chrome/Edge with the DokiTool extension. Open this link on a computer or open the original post.'
+        : '当前服务端访问受限，协同解析需在桌面端 Chrome/Edge 使用 DokiTool 官方扩展；建议在电脑上打开或直接打开原作品。',
+    }
+  }
+  // On mobile without an extensionAction, strictly preserve DRM, fb.watch,
+  // region-restricted, and zero-cookie login/age guidance verbatim; only adapt
+  // the generic retryable UPSTREAM_BLOCKED hint that mentions Chrome MV3 extension.
+  if (props.isMobile && normalizedCode === 'UPSTREAM_BLOCKED') {
+    const mentionsExtension = /Chrome MV3 extension|官方 Chrome 扩展/i.test(base.hint || '')
+    if (mentionsExtension) {
+      const isCooperativeUrl = /(?:tiktok\.com|youtube\.com|youtu\.be)/i.test(
+        `${props.inputUrl || ''} ${props.parseError || ''}`,
+      )
+      return {
+        ...base,
+        hint: isCooperativeUrl
+          ? isEnLocale
+            ? 'Direct server access is currently restricted and cooperative parsing requires desktop Chrome/Edge with the DokiTool extension. Open this link on a computer or try again later.'
+            : '当前服务端访问受限，协同解析需在桌面端 Chrome/Edge 使用 DokiTool 官方扩展；建议在电脑上打开或稍后重试。'
+          : isEnLocale
+            ? 'The platform restricted this anonymous server request. Try retrying shortly or open the original post.'
+            : '上游平台限制了当前无 Cookie 解析请求；可稍后重试或直接打开原作品。',
+      }
+    }
+  }
+  return base
 })
 
 const safeOriginalErrorUrl = computed(() => {
@@ -400,6 +459,8 @@ const selectPlatform = (tab) => {
                   platformMismatch ||
                   extensionAction === 'install' ||
                   extensionAction === 'upgrade' ||
+                  parseErrorCode === 'HELPER_REQUIRED' ||
+                  (isMobile && desktopExtensionGuide) ||
                   (errorGuidance?.retryRecommended && safeOriginalErrorUrl) ||
                   (errorGuidance?.openOriginalRecommended && safeOriginalErrorUrl)
                 "
@@ -417,7 +478,12 @@ const selectPlatform = (tab) => {
                   <span>{{ getContent(locale).switchAllRetry }}</span>
                 </button>
                 <button
-                  v-else-if="extensionAction === 'install' || extensionAction === 'upgrade'"
+                  v-else-if="
+                    extensionAction === 'install' ||
+                    extensionAction === 'upgrade' ||
+                    parseErrorCode === 'HELPER_REQUIRED' ||
+                    (isMobile && desktopExtensionGuide)
+                  "
                   type="button"
                   data-testid="parse-error-extension-btn"
                   :disabled="!isReady || isLoading"

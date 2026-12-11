@@ -18,6 +18,7 @@ import { t, formatDate } from "./resultI18n";
 const props = defineProps({
   resultData: Object,
   locale: String,
+  isMobile: { type: Boolean, default: false },
   currentItem: Object,
   activeVariant: Object,
   metadata: { type: Object, default: () => ({}) },
@@ -650,6 +651,7 @@ onUnmounted(() => {
         v-if="activeTab === 'backup'"
         ref="variantPickerRef"
         :locale="locale"
+        :is-mobile="isMobile"
         :current-item-id="currentItem?.id"
         :quality-options="qualityOptions"
         :downloadable-count="downloadableCount"
@@ -724,7 +726,13 @@ onUnmounted(() => {
             role="status"
           >
             <p class="rs-bili-audio-guide-text">
-              {{ t(locale, "biliDashAudioExplain") }}
+              {{
+                isMobile
+                  ? locale === "en"
+                    ? "This audio stream is Referer-protected and requires the desktop Chrome/Edge DokiTool extension to download directly."
+                    : "该原声音频受防盗链保护，直接保存需在桌面端 Chrome/Edge 使用 DokiTool 官方扩展。"
+                  : t(locale, "biliDashAudioExplain")
+              }}
             </p>
             <button
               type="button"
@@ -744,7 +752,13 @@ onUnmounted(() => {
               >
                 <path :d="EXT_ICON_PATH" />
               </svg>
-              <span>{{ t(locale, "biliDashAudioCta") }}</span>
+              <span>{{
+                isMobile
+                  ? locale === "en"
+                    ? "Desktop Chrome Extension Guide"
+                    : "查看桌面端扩展指南"
+                  : t(locale, "biliDashAudioCta")
+              }}</span>
             </button>
           </div>
           <template v-else>

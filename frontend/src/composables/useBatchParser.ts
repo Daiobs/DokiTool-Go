@@ -64,10 +64,13 @@ export interface BatchQueueItem {
   media: UnifiedMedia | null;
   analysis: BatchMediaAnalysis | null;
   errorMessage: string;
+  errorLocalized?: { zh: string; en: string };
+  errorRawMessage?: string;
   errorCode: string;
   errorStatus?: number;
   errorRetryable?: boolean;
   extensionAction: "" | "install" | "upgrade";
+  desktopExtensionGuide?: boolean;
 }
 
 export interface BatchFetchResult {
@@ -952,8 +955,11 @@ export function useBatchParser(options: UseBatchParserOptions) {
       let resolvedMedia: UnifiedMedia | null = null;
       let cacheHit = false;
       let helperErrMessage = "";
+      let helperErrLocalized: { zh: string; en: string } | undefined;
       let helperErrCode = "";
+      let helperErrRetryable: boolean | undefined;
       let helperExtAction: "" | "install" | "upgrade" = "";
+      let helperDesktopExtGuide = false;
 
       if (clientAssistedKind === "youtube_helper") {
         const [{ extractYouTubeVideoId }, { runYouTubeHelperParse }] =
@@ -1004,15 +1010,33 @@ export function useBatchParser(options: UseBatchParserOptions) {
                 ytHelper &&
                 ytHelper.status !== "ready"
               ) {
+                const ytFallbackZh =
+                  ytHelper.status === "outdated"
+                    ? "当前 DokiTool Chrome 官方扩展版本过旧，请升级后再解析 YouTube"
+                    : ytHelper.status === "login_required"
+                      ? "该 YouTube 视频受账号或验证限制，零 Cookie 模式暂不支持解析"
+                      : "需要安装并启用 DokiTool Chrome 官方扩展以解析 YouTube";
+                const ytFallbackEn =
+                  ytHelper.status === "outdated"
+                    ? "Your DokiTool Chrome extension is outdated — upgrade to parse YouTube."
+                    : ytHelper.status === "login_required"
+                      ? "This YouTube video requires sign-in or verification and cannot be parsed in zero-cookie mode."
+                      : "Install and enable the official DokiTool Chrome extension to parse YouTube.";
+                const rawYtMsg = (ytHelper.message || "").trim();
+                const hasCjk = /[\u4e00-\u9fff]/.test(rawYtMsg);
+                helperErrLocalized = {
+                  zh: rawYtMsg && hasCjk ? rawYtMsg : ytFallbackZh,
+                  en: rawYtMsg && !hasCjk ? rawYtMsg : ytFallbackEn,
+                };
                 helperErrMessage =
-                  ytHelper.message ||
-                  (locale.value === "en"
-                    ? "Install the official DokiTool Chrome extension to parse YouTube."
-                    : "需要安装并启用 DokiTool Chrome 官方扩展以解析 YouTube");
+                  locale.value === "en"
+                    ? helperErrLocalized.en
+                    : helperErrLocalized.zh;
                 helperErrCode =
                   ytHelper.status === "login_required"
                     ? "LOGIN_REQUIRED"
                     : "HELPER_REQUIRED";
+                helperErrRetryable = false;
                 helperExtAction =
                   ytHelper.status === "outdated"
                     ? "upgrade"
@@ -1023,8 +1047,14 @@ export function useBatchParser(options: UseBatchParserOptions) {
               }
               resolvedMedia = media;
             },
-            setError: (msg) => {
+            setError: (msg, _duration, meta) => {
               helperErrMessage = msg;
+              if (meta?.code) helperErrCode = meta.code;
+              if (typeof meta?.retryable === "boolean") {
+                helperErrRetryable = meta.retryable;
+              }
+              if (meta?.localized) helperErrLocalized = meta.localized;
+              if (meta?.desktopExtensionGuide) helperDesktopExtGuide = true;
             },
           });
         } else {
@@ -1099,9 +1129,15 @@ export function useBatchParser(options: UseBatchParserOptions) {
           setResult: (media) => {
             resolvedMedia = media;
           },
-          setError: (msg) => {
+          setError: (msg, _duration, meta) => {
             helperErrMessage = msg;
-            helperErrCode = helperExtAction ? "UPSTREAM_BLOCKED" : "";
+            helperErrCode =
+              meta?.code || (helperExtAction ? "UPSTREAM_BLOCKED" : "");
+            if (typeof meta?.retryable === "boolean") {
+              helperErrRetryable = meta.retryable;
+            }
+            if (meta?.localized) helperErrLocalized = meta.localized;
+            if (meta?.desktopExtensionGuide) helperDesktopExtGuide = true;
           },
         });
       } else {
@@ -1152,12 +1188,17 @@ export function useBatchParser(options: UseBatchParserOptions) {
       item.status = "failed";
       item.stageText = "";
       item.errorCode = helperErrCode || "PARSE_FAILED";
+      item.errorRetryable = helperErrRetryable;
+      item.errorLocalized = helperErrLocalized;
+      item.errorRawMessage = helperErrMessage || undefined;
       item.errorMessage =
         helperErrMessage ||
         (locale.value === "en"
           ? "Parsing failed. Please check the link and retry."
           : "解析执行失败，请检查链接后重试");
       item.extensionAction = helperExtAction;
+      item.desktopExtensionGuide =
+        helperDesktopExtGuide || helperErrCode === "HELPER_REQUIRED";
     } catch (error) {
       if (currentRun !== runSeq) {
         return;
@@ -1220,7 +1261,11 @@ export function useBatchParser(options: UseBatchParserOptions) {
         typeof errRec?.status === "number" ? errRec.status : undefined;
       item.errorRetryable =
         typeof errRec?.retryable === "boolean" ? errRec.retryable : undefined;
+      item.errorLocalized = undefined;
+      item.errorRawMessage = rawMsg || undefined;
       item.errorMessage = localized;
+      item.extensionAction = "";
+      item.desktopExtensionGuide = false;
     } finally {
       syncActiveItemId(currentRun);
     }
@@ -1404,10 +1449,13 @@ export function useBatchParser(options: UseBatchParserOptions) {
     target.media = null;
     target.analysis = null;
     target.errorMessage = "";
+    target.errorLocalized = undefined;
+    target.errorRawMessage = undefined;
     target.errorCode = "";
     target.errorStatus = undefined;
     target.errorRetryable = undefined;
     target.extensionAction = "";
+    target.desktopExtensionGuide = false;
     if (!isRunning.value) {
       const currentRun = ++runSeq;
       void drainQueue(currentRun);
@@ -1428,10 +1476,13 @@ export function useBatchParser(options: UseBatchParserOptions) {
         item.media = null;
         item.analysis = null;
         item.errorMessage = "";
+        item.errorLocalized = undefined;
+        item.errorRawMessage = undefined;
         item.errorCode = "";
         item.errorStatus = undefined;
         item.errorRetryable = undefined;
         item.extensionAction = "";
+        item.desktopExtensionGuide = false;
         count++;
       }
     }
@@ -1458,6 +1509,70 @@ export function useBatchParser(options: UseBatchParserOptions) {
     items.value = [];
     activeFilter.value = "all";
   }
+
+  const ZH_FALLBACK_BY_ERROR_CODE: Record<string, string> = {
+    HELPER_REQUIRED: "该平台需使用桌面端 Chrome 官方扩展解析",
+    UPSTREAM_BLOCKED: "上游平台访问受限，请稍后重试或打开原链接",
+    UPSTREAM_TIMEOUT: "解析请求超时，请重试",
+    UPSTREAM_ERROR: "上游平台返回异常，请稍后重试",
+    RATE_LIMITED: "请求过于频繁，请稍后重试",
+    CONTENT_UNAVAILABLE: "该内容当前不可访问或已被删除",
+    LOGIN_REQUIRED: "该内容需要登录或验证，零 Cookie 模式暂不支持解析",
+    SERVICE_NOT_CONFIGURED: "当前服务暂未开启该解析通道",
+    NO_MEDIA: "未从该链接解析到可下载的媒体资源",
+    NOT_FOUND: "未找到该作品或内容已被删除",
+    INVALID_INPUT: "链接格式无效，请检查后重试",
+    UNSUPPORTED_PLATFORM: "暂不支持解析该平台链接",
+    INTERNAL_ERROR: "服务内部异常，请稍后重试",
+    PARSE_FAILED: "解析执行失败，请检查链接后重试",
+  };
+
+  function relocalizeItemsForLocale(nextLocale: string): void {
+    const isEnLocale = nextLocale === "en";
+    const i18n = getLoadedParseErrorI18n();
+    for (const item of items.value) {
+      item.platformLabel = resolvePlatformPresentation(
+        item.media?.platform || item.platform,
+        nextLocale,
+      ).label;
+      if (item.status === "failed" || item.status === "timeout") {
+        if (item.errorLocalized) {
+          item.errorMessage = isEnLocale
+            ? item.errorLocalized.en
+            : item.errorLocalized.zh;
+        } else if (isEnLocale) {
+          if (i18n && (item.errorRawMessage || item.errorCode)) {
+            const localized = i18n.localizeApiErrorMessage(
+              item.errorRawMessage || "",
+              {
+                code: item.errorCode,
+                status: item.errorStatus,
+                locale: nextLocale,
+              },
+            );
+            if (localized) item.errorMessage = localized;
+          }
+        } else {
+          const raw = (item.errorRawMessage || "").trim();
+          const hasCjk = /[\u4e00-\u9fff]/.test(raw);
+          if (raw && hasCjk) {
+            item.errorMessage = raw;
+          } else {
+            const codeKey = String(item.errorCode || "").trim().toUpperCase();
+            if (codeKey && ZH_FALLBACK_BY_ERROR_CODE[codeKey]) {
+              item.errorMessage = ZH_FALLBACK_BY_ERROR_CODE[codeKey];
+            } else if (raw) {
+              item.errorMessage = raw;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  watch(locale, (nextLocale) => {
+    relocalizeItemsForLocale(nextLocale);
+  });
 
   if (getCurrentScope()) {
     onScopeDispose(() => {
@@ -1494,6 +1609,7 @@ export function useBatchParser(options: UseBatchParserOptions) {
     totalExportableResources,
     buildExportText,
     recomputeAnalysisForItems,
+    relocalizeItemsForLocale,
     startBatch,
     stopBatch,
     resumeBatch,

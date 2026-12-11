@@ -324,7 +324,7 @@ All entries below are generated directly from `backend/config/platforms.json` an
 | `storage` | Stores your local preferences and sanitized task history inside browser storage (never uploaded). | 本地保存扩展语言、设置偏好与脱敏任务历史（不上传云端）。 |
 | `contextMenus` | Adds the optional right-click 'Parse link with DokiTool' menu entry. | 提供右键选中链接/文本「使用 DokiTool 解析」快捷入口。 |
 | `tabs` | Used for optional side-panel active-tab sync and focusing DokiTool tabs; a local privacy firewall strictly filters URLs to the 18 whitelisted platforms and discards all other tabs locally without transmission. | 仅在开启侧边栏自动跟随或切换 DokiTool 页面时读取活动标签页地址；本地隐私防火墙严格限定 18 个核心平台白名单，其余网址在本地直接丢弃且绝不上传。 |
-| `declarativeNetRequestWithHostAccess` | Applies strict Referer/Origin headers exclusively to extension-initiated media downloads (never to normal browsing). | 仅对扩展自身发起的防盗链媒体下载请求附加来源头，绝不影响日常网页浏览。 |
+| `declarativeNetRequestWithHostAccess` | All 11 scoped DNR rules (1001–1011) are initiator-locked to the extension, strip cookies, and apply exclusively to extension-initiated media downloads and zero-cookie YouTube/TikTok parse requests (never to normal browsing). | 全部 11 条 DNR 规则（1001–1011）均锁定为扩展自身发起，主动剥离 Cookie，仅作用于防盗链媒体下载与零 Cookie YouTube/TikTok 解析请求，绝不影响日常网页浏览。 |
 
 ### Offscreen Download Engines & Web Bridge Capabilities
 

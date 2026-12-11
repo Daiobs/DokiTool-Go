@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref } from "vue";
+import { computed, getCurrentInstance, onMounted, onUnmounted, ref } from "vue";
 import AppIcon from "./AppIcon.vue";
 import {
   EXTENSION_RELEASE_ID,
@@ -8,7 +8,11 @@ import {
   buildExtensionDownloadFilename,
   evaluateExtensionVersionRelation,
 } from "../core/extensionRelease";
-import { EXTENSION_DECLARED_PERMISSIONS } from "../core/extensionPermissions";
+import {
+  EXTENSION_DECLARED_PERMISSIONS,
+  detectDesktopGuideOs,
+  type DesktopGuideOs,
+} from "../core/extensionPermissions";
 import { copyTextToClipboard } from "../utils/clipboard";
 import { buildRoutePath } from "../seo/routes";
 import type { CorePlatformId } from "../seo/platformLandingTypes";
@@ -80,11 +84,27 @@ const normalizedSha256 = computed(() =>
     : "",
 );
 
-const selectedOs = ref<"macos" | "windows">("windows");
-const guideMode = ref<"install" | "upgrade">("install");
-const activeGuideMode = computed(() =>
-  isUpgradeMode.value ? "upgrade" : guideMode.value,
+const selectedOs = ref<DesktopGuideOs>("windows");
+let userSelectedOs = false;
+const selectOs = (os: DesktopGuideOs) => {
+  userSelectedOs = true;
+  selectedOs.value = os;
+};
+const userSelectedGuideMode = ref<"install" | "upgrade" | null>(null);
+const activeGuideMode = computed<"install" | "upgrade">(
+  () =>
+    userSelectedGuideMode.value ?? (isUpgradeMode.value ? "upgrade" : "install"),
 );
+const selectGuideMode = (mode: "install" | "upgrade") => {
+  userSelectedGuideMode.value = mode;
+};
+if (getCurrentInstance()) {
+  onMounted(() => {
+    if (!userSelectedOs) {
+      selectedOs.value = detectDesktopGuideOs();
+    }
+  });
+}
 const openFaqIndex = ref<number | null>(0);
 const copiedKey = ref("");
 const checking = ref(false);
@@ -140,14 +160,14 @@ const forbiddenGuarantees = computed(() =>
     ? [
         { name: "Zero cookies permission", detail: "Never reads, exports, or forwards any site login cookies." },
         { name: "Zero content_scripts", detail: "Never injects scripts into web pages or modifies third-party DOM." },
-        { name: "Zero <all_urls> wildcard", detail: "host_permissions are explicitly pinned to whitelisted media CDNs and snap.dokitool.com." },
+        { name: "Zero <all_urls> wildcard", detail: "host_permissions are explicitly pinned to whitelisted media CDNs, zero-cookie YouTube/TikTok parse endpoints, and snap.dokitool.com." },
         { name: "Zero scripting / debugger API", detail: "Cannot execute arbitrary code in your tabs or inspect private pages." },
         { name: "Zero history / browsing tracking", detail: "Does not read your browsing history or send analytics beacons." },
       ]
     : [
         { name: "零 cookies 权限", detail: "绝不读取、收集或转发任何网站的登录态 Cookie。" },
         { name: "零 content_scripts 注入", detail: "不向任何网页注入脚本，不篡改第三方站点 DOM。" },
-        { name: "零 <all_urls> 通配权限", detail: "host_permissions 严格白名单限定于媒体 CDN 与 snap.dokitool.com。" },
+        { name: "零 <all_urls> 通配权限", detail: "host_permissions 严格白名单限定于媒体 CDN、零 Cookie YouTube/TikTok 解析端点与 snap.dokitool.com。" },
         { name: "零 scripting / debugger 权限", detail: "无法在你的标签页中注入执行任意代码或窥探私密页面。" },
         { name: "零浏览历史与遥测追踪", detail: "不读取浏览器历史记录，不附带第三方埋点或广告脚本。" },
       ],
@@ -202,7 +222,7 @@ const faqs = computed(() =>
         },
         {
           q: "Does the extension read my browser cookies or inject scripts into web pages?",
-          a: "No. manifest.json declares zero cookies permission, zero content_scripts, and zero <all_urls> host wildcards. Referer DNR rules only scope to extension-initiated media requests.",
+          a: "No. manifest.json declares zero cookies permission, zero content_scripts, and zero <all_urls> host wildcards. All 11 scoped DNR rules (1001–1011) are initiator-locked to the extension, strip cookies, and only apply to extension-initiated media downloads and zero-cookie YouTube/TikTok parse requests.",
         },
         {
           q: "Can I install the Chrome extension on iPhone or Android?",
@@ -220,7 +240,7 @@ const faqs = computed(() =>
         },
         {
           q: "开启开发者模式加载扩展安全吗？会读取 Cookie 或注入脚本吗？",
-          a: "仅开启开发者模式本身不会降低浏览器安全性。DokiTool 扩展 manifest.json 声明零 cookies 权限、零 content_scripts、零 <all_urls> 通配符，DNR 规则仅作用于扩展自身发起的媒体下载请求。",
+          a: "仅开启开发者模式本身不会降低浏览器安全性。DokiTool 扩展 manifest.json 声明零 cookies 权限、零 content_scripts、零 <all_urls> 通配符，全部 11 条 DNR 规则（1001–1011）均锁定为扩展自身发起，主动剥离 Cookie 且仅作用于媒体下载与零 Cookie YouTube/TikTok 解析请求。",
         },
         {
           q: "手机端（iPhone / Android）可以安装这个 Chrome 扩展吗？",
@@ -500,7 +520,8 @@ onUnmounted(() => {
           <div class="eg-cmd-list">
             <button
               type="button"
-              class="eg-cmd-chip"
+              data-verify-cmd="macos"
+              :class="['eg-cmd-chip', { 'eg-cmd-chip--active': selectedOs === 'macos' }]"
               @click="copyWithFeedback('cmd-mac', verifyCommandMac)"
             >
               <span>macOS / Linux: <code>shasum -a 256</code></span>
@@ -510,7 +531,8 @@ onUnmounted(() => {
             </button>
             <button
               type="button"
-              class="eg-cmd-chip"
+              data-verify-cmd="windows"
+              :class="['eg-cmd-chip', { 'eg-cmd-chip--active': selectedOs === 'windows' }]"
               @click="copyWithFeedback('cmd-win', verifyCommandWin)"
             >
               <span>Windows: <code>certutil -hashfile ... SHA256</code></span>
@@ -546,42 +568,46 @@ onUnmounted(() => {
           }}
         </h2>
         <div class="eg-switch-group">
-          <div v-if="!isUpgradeMode" class="eg-segmented" role="tablist">
+          <div class="eg-segmented" role="tablist" :aria-label="isEn ? 'Guide mode' : '指引模式'">
             <button
               type="button"
               role="tab"
+              data-guide-mode-tab="install"
               :aria-selected="activeGuideMode === 'install'"
               :class="['eg-seg-btn', { 'eg-seg-btn--on': activeGuideMode === 'install' }]"
-              @click="guideMode = 'install'"
+              @click="selectGuideMode('install')"
             >
               {{ isEn ? "First Install" : "首次安装" }}
             </button>
             <button
               type="button"
               role="tab"
+              data-guide-mode-tab="upgrade"
               :aria-selected="activeGuideMode === 'upgrade'"
               :class="['eg-seg-btn', { 'eg-seg-btn--on': activeGuideMode === 'upgrade' }]"
-              @click="guideMode = 'upgrade'"
+              @click="selectGuideMode('upgrade')"
             >
               {{ isEn ? "Upgrade" : "覆盖升级" }}
             </button>
           </div>
-          <div class="eg-segmented" role="tablist">
+          <div class="eg-segmented" role="tablist" :aria-label="isEn ? 'Operating system' : '操作系统'">
             <button
               type="button"
               role="tab"
+              data-guide-os-tab="windows"
               :aria-selected="selectedOs === 'windows'"
               :class="['eg-seg-btn', { 'eg-seg-btn--on': selectedOs === 'windows' }]"
-              @click="selectedOs = 'windows'"
+              @click="selectOs('windows')"
             >
               Windows
             </button>
             <button
               type="button"
               role="tab"
+              data-guide-os-tab="macos"
               :aria-selected="selectedOs === 'macos'"
               :class="['eg-seg-btn', { 'eg-seg-btn--on': selectedOs === 'macos' }]"
-              @click="selectedOs = 'macos'"
+              @click="selectOs('macos')"
             >
               macOS
             </button>
@@ -589,7 +615,7 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <ol class="eg-steps">
+      <ol class="eg-steps" :data-guide-active-mode="activeGuideMode" :data-guide-active-os="selectedOs">
         <li class="eg-step">
           <span class="eg-step-num">1</span>
           <div class="eg-step-body">
@@ -604,12 +630,19 @@ onUnmounted(() => {
                     : "下载并完整解压 ZIP 压缩包"
               }}
             </h3>
-            <p class="eg-p">
-              <template v-if="activeGuideMode === 'upgrade'">
+            <p class="eg-p" data-guide-step1-desc>
+              <template v-if="activeGuideMode === 'upgrade' && selectedOs === 'windows'">
                 {{
                   isEn
-                    ? `Download ${zipFilename} above and extract all files directly over your existing DokiTool extension folder.`
-                    : `点击上方按钮下载 ${zipFilename}，将其中的文件解压并直接覆盖你原先加载的 DokiTool 扩展目录。`
+                    ? `Download ${zipFilename} above, right-click it in File Explorer → "Extract All…", and choose your existing DokiTool extension folder to overwrite files in place (avoid creating a "(1)" duplicate folder; check Details → Source in chrome://extensions if unsure).`
+                    : `点击上方按钮下载 ${zipFilename}，在文件资源管理器右键选择「全部解压缩…」，并将目标路径设为原先加载的 DokiTool 扩展目录直接替换原文件（避免生成 (1) 重复目录；忘了原目录可在 chrome://extensions 点「详情」→ 查看「来源」）。`
+                }}
+              </template>
+              <template v-else-if="activeGuideMode === 'upgrade' && selectedOs === 'macos'">
+                {{
+                  isEn
+                    ? `Download ${zipFilename} above, double-click it in Finder to extract, then copy and replace the contents into your existing DokiTool extension folder (note: unzipping beside the old folder in Finder creates a sibling copy instead of overwriting; check Details → Source in chrome://extensions if unsure).`
+                    : `点击上方按钮下载 ${zipFilename}，在访达（Finder）中双击解压后，将新文件夹内的全部文件复制并替换到原先加载的 DokiTool 扩展目录中（注意：访达直接在同级解压会新建副本目录而不会自动覆盖；忘了原目录可在 chrome://extensions 点「详情」→ 查看「来源」）。`
                 }}
               </template>
               <template v-else-if="selectedOs === 'windows'">
@@ -1083,6 +1116,10 @@ onUnmounted(() => {
   font-size: 0.75rem;
   cursor: pointer;
   font-family: inherit;
+}
+.eg-cmd-chip--active {
+  border-color: var(--eg-accent);
+  background: var(--eg-accent-soft);
 }
 .eg-cmd-chip:hover {
   border-color: var(--eg-accent);

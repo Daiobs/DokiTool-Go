@@ -7,6 +7,7 @@ import type {
   BatchExportFormat,
   BatchFilterKey,
 } from "../core/batchMediaHelpers";
+import type { ExternalMediaDownloadOutcome } from "../composables/download/archive";
 import { useBatchParser, type BatchQueueItem } from "../composables/useBatchParser";
 import { copyTextToClipboard } from "../utils/clipboard";
 import { resolvePlatformPresentation } from "../utils/platforms";
@@ -52,8 +53,10 @@ const emit = defineEmits<{
     payload: {
       media: UnifiedMedia;
       selection?: MediaSelection | null;
+      itemSelections?: Record<string, MediaSelection>;
       preferExtensionDirect?: boolean;
       extensionOnly?: boolean;
+      onOutcome?: (outcome: ExternalMediaDownloadOutcome) => void;
       onDone?: (accepted: boolean) => void;
     },
   ): void;
@@ -158,6 +161,26 @@ const extensionDownloadableItems = computed(() =>
       it.analysis.canExtensionDownload,
   ),
 );
+
+const extensionEligibleResourceCount = computed(() =>
+  extensionDownloadableItems.value.reduce(
+    (sum, it) => sum + (it.analysis?.extensionEligibleCount ?? 0),
+    0,
+  ),
+);
+
+const exportHonestySummary = computed(() => {
+  let omittedReady = 0;
+  let omittedDeferred = 0;
+  let refererProtected = 0;
+  for (const it of items.value) {
+    if (it.status !== "success" || !it.analysis) continue;
+    omittedReady += it.analysis.exportOmittedReadyCount;
+    omittedDeferred += it.analysis.deferredItemCount;
+    refererProtected += it.analysis.refererProtectedExportCount;
+  }
+  return { omittedReady, omittedDeferred, refererProtected };
+});
 
 const previewOverflowCount = computed(
   () => preview.value.overflowCount ?? preview.value.overflowItems.length,
@@ -370,6 +393,56 @@ async function copyText(text: string): Promise<void> {
   emit("copy-feedback", ok);
 }
 
+async function handleCopyCardDirectUrls(item: BatchQueueItem): Promise<void> {
+  const analysis = item.analysis;
+  if (!analysis || analysis.exportResources.length === 0) {
+    emit("copy-feedback", false);
+    return;
+  }
+  const text = analysis.exportResources.map((r) => r.url).join("\n");
+  const ok = await copyTextToClipboard(text);
+  if (!ok) {
+    emit("copy-feedback", false);
+    return;
+  }
+  const count = analysis.exportResources.length;
+  const omitted = analysis.exportOmittedReadyCount;
+  const deferred = analysis.deferredItemCount;
+  const protectedCount = analysis.refererProtectedExportCount;
+  if (omitted > 0 || deferred > 0 || protectedCount > 0) {
+    const notesEn: string[] = [];
+    const notesZh: string[] = [];
+    if (omitted > 0) {
+      notesEn.push(
+        `${omitted} item(s) omitted (require local mux/HLS remux)`,
+      );
+      notesZh.push(`${omitted} 项需合流/HLS 封装未包含在纯直链中`);
+    }
+    if (deferred > 0) {
+      notesEn.push(
+        `${deferred} deferred part(s) not yet resolved (open Full Details)`,
+      );
+      notesZh.push(`${deferred} 个分 P 尚未解析（请打开完整详情加载）`);
+    }
+    if (protectedCount > 0) {
+      notesEn.push(
+        `${protectedCount} link(s) are Referer-protected (require extension or Referer header)`,
+      );
+      notesZh.push(`${protectedCount} 条链接受防盗链保护（浏览器直接打开可能 403，需扩展或带 Referer）`);
+    }
+    emit(
+      "show-toast",
+      isEn.value
+        ? `Copied ${count} direct URL(s); ${notesEn.join("; ")}.`
+        : `已复制 ${count} 条直链（${notesZh.join("；")}）`,
+      "info",
+      5500,
+    );
+    return;
+  }
+  emit("copy-feedback", true);
+}
+
 async function handleCopyAllResources(): Promise<void> {
   const output = buildExportText(exportFormat.value);
   if (!output) {
@@ -384,6 +457,33 @@ async function handleCopyAllResources(): Promise<void> {
   }
   const ok = await copyTextToClipboard(output);
   if (ok) {
+    const { omittedReady, omittedDeferred, refererProtected } =
+      exportHonestySummary.value;
+    if (omittedReady > 0 || omittedDeferred > 0 || refererProtected > 0) {
+      const notesEn: string[] = [];
+      const notesZh: string[] = [];
+      if (omittedReady > 0) {
+        notesEn.push(`${omittedReady} mux/HLS-only item(s) omitted`);
+        notesZh.push(`另有 ${omittedReady} 项仅支持合流/HLS 封装未导出直链`);
+      }
+      if (omittedDeferred > 0) {
+        notesEn.push(`${omittedDeferred} deferred part(s) require Full Details`);
+        notesZh.push(`另有 ${omittedDeferred} 个待解析分 P 需在完整详情加载`);
+      }
+      if (refererProtected > 0) {
+        notesEn.push(`${refererProtected} link(s) Referer-protected`);
+        notesZh.push(`其中 ${refererProtected} 条受防盗链保护`);
+      }
+      emit(
+        "show-toast",
+        isEn.value
+          ? `Copied ${totalExportableResources.value} direct link(s) (${exportFormat.value.toUpperCase()}); ${notesEn.join("; ")}.`
+          : `已复制 ${totalExportableResources.value} 条直链（${notesZh.join("；")}）`,
+        omittedReady > 0 || omittedDeferred > 0 ? "info" : "success",
+        5500,
+      );
+      return;
+    }
     emit(
       "show-toast",
       isEn.value
@@ -435,6 +535,33 @@ function handleExportFile(format: Extract<BatchExportFormat, "txt" | "json">): v
       ? "application/json;charset=utf-8"
       : "text/plain;charset=utf-8";
   triggerClientTextDownload(output, `dokitool-batch-links.${ext}`, mime);
+  const { omittedReady, omittedDeferred, refererProtected } =
+    exportHonestySummary.value;
+  if (omittedReady > 0 || omittedDeferred > 0 || refererProtected > 0) {
+    const notesEn: string[] = [];
+    const notesZh: string[] = [];
+    if (omittedReady > 0) {
+      notesEn.push(`${omittedReady} mux/HLS-only item(s) omitted`);
+      notesZh.push(`另有 ${omittedReady} 项仅支持合流/HLS 封装未写入直链清单`);
+    }
+    if (omittedDeferred > 0) {
+      notesEn.push(`${omittedDeferred} deferred part(s) require Full Details`);
+      notesZh.push(`另有 ${omittedDeferred} 个待解析分 P 需在完整详情加载`);
+    }
+    if (refererProtected > 0) {
+      notesEn.push(`${refererProtected} link(s) Referer-protected`);
+      notesZh.push(`其中 ${refererProtected} 条受防盗链保护`);
+    }
+    emit(
+      "show-toast",
+      isEn.value
+        ? `Exported manifest (dokitool-batch-links.${ext}); ${notesEn.join("; ")}.`
+        : `已导出清单文件（dokitool-batch-links.${ext}；${notesZh.join("；")}）`,
+      omittedReady > 0 || omittedDeferred > 0 ? "info" : "success",
+      5500,
+    );
+    return;
+  }
   emit(
     "show-toast",
     isEn.value
@@ -444,16 +571,128 @@ function handleExportFile(format: Extract<BatchExportFormat, "txt" | "json">): v
   );
 }
 
+function formatPartialSkipDetails(
+  counts: {
+    skippedLivePhotos?: number;
+    skippedUnavailable?: number;
+    skippedDeferred?: number;
+    skippedExtensionRequired?: number;
+    skippedUnsupported?: number;
+  },
+  en: boolean,
+): string {
+  const parts: string[] = [];
+  const live = counts.skippedLivePhotos ?? 0;
+  const unavail = counts.skippedUnavailable ?? 0;
+  const deferred = counts.skippedDeferred ?? 0;
+  const extReq = counts.skippedExtensionRequired ?? 0;
+  const unsupported = counts.skippedUnsupported ?? 0;
+  if (live > 0) {
+    parts.push(
+      en
+        ? `${live} Live Photo item(s) (use per-card Download to save ZIP)`
+        : `${live} 项实况照片（请单卡下载保存 ZIP）`,
+    );
+  }
+  if (deferred > 0) {
+    parts.push(
+      en
+        ? `${deferred} deferred part(s) (open Full Details to resolve & select quality)`
+        : `${deferred} 个待解析分 P（请打开完整详情按需加载并选择清晰度）`,
+    );
+  }
+  if (unavail > 0) {
+    parts.push(
+      en
+        ? `${unavail} unavailable item(s)`
+        : `${unavail} 项不可用资源`,
+    );
+  }
+  if (extReq > 0) {
+    parts.push(
+      en
+        ? `${extReq} item(s) require connected/updated Chrome extension`
+        : `${extReq} 项需连接或升级 Chrome 官方扩展`,
+    );
+  }
+  if (unsupported > 0) {
+    parts.push(
+      en
+        ? `${unsupported} non-whitelisted/unsupported item(s)`
+        : `${unsupported} 项非白名单或不支持条目`,
+    );
+  }
+  return parts.join(en ? "; " : "、");
+}
+
 function handleDownloadCard(item: BatchQueueItem): void {
   if (!item.media || !item.analysis) return;
+  if (
+    item.analysis.readyItemCount === 0 &&
+    item.analysis.deferredItemCount > 0
+  ) {
+    emit("open-in-home", { url: item.url, media: item.media });
+    return;
+  }
+  if (item.analysis.deliveryMode === "unavailable") {
+    emit(
+      "show-toast",
+      isEn.value
+        ? "No downloadable media resources are available in this post."
+        : "该作品暂无可下载的媒体资源。",
+      "warning",
+    );
+    return;
+  }
   if (item.analysis.requiresExtension) {
     emit("open-extension");
     return;
   }
+  const isAlbumCard =
+    item.analysis.primaryKind === "album" ||
+    (item.analysis.primaryKind === "live_photo" &&
+      item.analysis.livePhotoCount > 1);
   emit("download-batch-media", {
     media: item.media,
     selection: item.analysis.primarySelection,
+    itemSelections: item.analysis.itemSelections,
     preferExtensionDirect: extensionConnected.value,
+    onOutcome: (outcome) => {
+      if (outcome.deduped || outcome.notifiedByArchive) return;
+      const deferred = outcome.skippedDeferredCount ?? 0;
+      const extReq = outcome.skippedExtensionRequiredCount ?? 0;
+      const unsupported = isAlbumCard ? 0 : outcome.skippedUnsupportedCount;
+      const skippedExtra =
+        outcome.skippedUnavailableCount + deferred + extReq + unsupported;
+      if (outcome.queuedCount > 0 && skippedExtra > 0) {
+        const detail = formatPartialSkipDetails(
+          {
+            skippedUnavailable: outcome.skippedUnavailableCount,
+            skippedDeferred: deferred,
+            skippedExtensionRequired: extReq,
+            skippedUnsupported: unsupported,
+          },
+          isEn.value,
+        );
+        emit(
+          "show-toast",
+          isEn.value
+            ? `Queued ${outcome.queuedCount}/${outcome.totalItems} item(s); skipped ${detail}.`
+            : `已提交 ${outcome.queuedCount}/${outcome.totalItems} 项下载；跳过 ${detail}。`,
+          "info",
+          5500,
+        );
+      } else if (outcome.queuedCount === 0 && extReq > 0) {
+        emit(
+          "show-toast",
+          isEn.value
+            ? "Connected DokiTool Chrome extension is unavailable or needs an update to save these streams."
+            : "DokiTool Chrome 扩展未连接或需要升级后才能保存当前流媒体。",
+          "warning",
+          5500,
+        );
+      }
+    },
   });
 }
 
@@ -477,44 +716,126 @@ async function handleSendAllToExtension(): Promise<void> {
 
   const dispatchGen = batchSessionGen;
   sendingAllToExtension.value = true;
-  let sent = 0;
-  let skippedNonWhitelisted = 0;
+  let queuedResources = 0;
+  let skippedLivePhotos = 0;
+  let skippedUnavailable = 0;
+  let skippedDeferred = 0;
+  let skippedExtensionRequired = 0;
+  let skippedInFlight = 0;
+  let skippedUnsupported = 0;
   try {
     for (const item of targets) {
       if (isUnmounted || dispatchGen !== batchSessionGen) break;
       if (!item.media || !item.analysis) continue;
+      let outcome: ExternalMediaDownloadOutcome | null = null;
       const accepted = await new Promise<boolean>((resolve) => {
         emit("download-batch-media", {
           media: item.media!,
           selection: item.analysis!.primarySelection,
+          itemSelections: item.analysis!.itemSelections,
           preferExtensionDirect: true,
           extensionOnly: true,
+          onOutcome: (res) => {
+            outcome = res;
+          },
           onDone: (ok) => resolve(ok),
         });
       });
       if (isUnmounted || dispatchGen !== batchSessionGen) break;
-      if (accepted) sent++;
-      else skippedNonWhitelisted++;
+      const resolvedOutcome = outcome as ExternalMediaDownloadOutcome | null;
+      if (resolvedOutcome) {
+        queuedResources += resolvedOutcome.queuedCount;
+        skippedLivePhotos += resolvedOutcome.skippedLivePhotoCount;
+        skippedUnavailable += resolvedOutcome.skippedUnavailableCount;
+        skippedDeferred += resolvedOutcome.skippedDeferredCount ?? 0;
+        skippedExtensionRequired +=
+          resolvedOutcome.skippedExtensionRequiredCount ?? 0;
+        skippedInFlight += resolvedOutcome.skippedInFlightCount ?? 0;
+        skippedUnsupported += resolvedOutcome.skippedUnsupportedCount;
+      } else if (accepted) {
+        queuedResources += Math.max(1, item.analysis.extensionEligibleCount);
+        skippedLivePhotos += item.analysis.extensionSkippedLivePhotoCount;
+        skippedUnavailable += item.analysis.unavailableItemCount;
+        skippedDeferred += item.analysis.deferredItemCount;
+      } else {
+        skippedUnsupported += Math.max(1, item.analysis.readyItemCount);
+      }
     }
     if (isUnmounted || dispatchGen !== batchSessionGen) return;
-    if (sent > 0 && skippedNonWhitelisted > 0) {
-      emit(
-        "show-toast",
-        isEn.value
-          ? `Sent ${sent} item(s) to extension background queue; ${skippedNonWhitelisted} non-whitelisted or Live Photo item(s) can be downloaded individually.`
-          : `已将 ${sent} 条送入扩展后台下载队列，其余 ${skippedNonWhitelisted} 条非白名单或实况条目请单条下载或导出清单`,
-        "info",
-        5500,
+    const totalSkipped =
+      skippedLivePhotos +
+      skippedUnavailable +
+      skippedDeferred +
+      skippedExtensionRequired +
+      skippedUnsupported;
+    if (queuedResources > 0 && totalSkipped > 0) {
+      const skipDetail = formatPartialSkipDetails(
+        {
+          skippedLivePhotos,
+          skippedUnavailable,
+          skippedDeferred,
+          skippedExtensionRequired,
+          skippedUnsupported,
+        },
+        isEn.value,
       );
-    } else if (sent > 0) {
       emit(
         "show-toast",
         isEn.value
-          ? `Sent ${sent} item(s) to the extension background queue (up to 3 concurrent).`
-          : `已将 ${sent} 条素材送入扩展后台队列（最多 3 并发合流落盘）`,
+          ? `Sent ${queuedResources} resource(s) to the extension queue; skipped ${skipDetail}.`
+          : `已将 ${queuedResources} 项资源送入扩展后台队列；已跳过 ${skipDetail}。`,
+        "info",
+        6000,
+      );
+    } else if (queuedResources > 0) {
+      emit(
+        "show-toast",
+        isEn.value
+          ? `Sent ${queuedResources} item(s) to the extension background queue (up to 3 concurrent).`
+          : `已将 ${queuedResources} 项素材送入扩展后台队列（最多 3 并发合流落盘）`,
         "success",
         4500,
       );
+    } else if (skippedExtensionRequired > 0) {
+      emit(
+        "show-toast",
+        isEn.value
+          ? "DokiTool Chrome extension disconnected or requires an update — reconnect or upgrade and try again."
+          : "DokiTool Chrome 扩展已断开或版本过旧，请重新连接或升级扩展后再试。",
+        "warning",
+        5500,
+      );
+      emit("open-extension");
+    } else if (skippedInFlight > 0) {
+      if (totalSkipped > 0) {
+        const skipDetail = formatPartialSkipDetails(
+          {
+            skippedLivePhotos,
+            skippedUnavailable,
+            skippedDeferred,
+            skippedExtensionRequired,
+            skippedUnsupported,
+          },
+          isEn.value,
+        );
+        emit(
+          "show-toast",
+          isEn.value
+            ? `${skippedInFlight} resource(s) are already downloading in the queue; skipped ${skipDetail}.`
+            : `${skippedInFlight} 项资源已在下载队列中；已跳过 ${skipDetail}。`,
+          "info",
+          5500,
+        );
+      } else {
+        emit(
+          "show-toast",
+          isEn.value
+            ? "All selected resources are already downloading in the queue."
+            : "当前条目均已在下载队列中，无需重复提交。",
+          "info",
+          4000,
+        );
+      }
     } else {
       emit(
         "show-toast",
@@ -586,6 +907,25 @@ function statusBadgeClass(item: BatchQueueItem): string {
 function mediaKindBadge(item: BatchQueueItem): string {
   const a = item.analysis;
   if (!a) return "";
+  if (a.primaryKind === "mixed") {
+    const partsEn: string[] = [];
+    const partsZh: string[] = [];
+    if (a.videoCount > 0) {
+      partsEn.push(`${a.videoCount} video`);
+      partsZh.push(`${a.videoCount} 视频`);
+    }
+    if (a.imageCount > 0) {
+      partsEn.push(`${a.imageCount} image${a.imageCount > 1 ? "s" : ""}`);
+      partsZh.push(`${a.imageCount} 图片`);
+    }
+    if (a.livePhotoCount > 0) {
+      partsEn.push(`${a.livePhotoCount} Live`);
+      partsZh.push(`${a.livePhotoCount} 实况`);
+    }
+    return isEn.value
+      ? `Mixed · ${partsEn.join(" + ")}`
+      : `混排 · ${partsZh.join(" + ")}`;
+  }
   if (a.primaryKind === "album") {
     const total = a.imageCount + a.livePhotoCount;
     if (a.livePhotoCount > 0) {
@@ -647,6 +987,14 @@ function handleRetryFailedItems(): void {
 function primaryDownloadButtonLabel(item: BatchQueueItem): string {
   const a = item.analysis;
   if (!a) return isEn.value ? "Download" : "下载";
+  if (a.readyItemCount === 0 && a.deferredItemCount > 0) {
+    return isEn.value
+      ? `Open Details (${a.deferredItemCount} parts)`
+      : `完整详情加载 (${a.deferredItemCount} P)`;
+  }
+  if (a.deliveryMode === "unavailable") {
+    return isEn.value ? "Unavailable" : "暂不可下载";
+  }
   if (a.requiresExtension) {
     if (extensionConnected.value) {
       return isEn.value ? "Upgrade Extension to Save" : "升级扩展无损保存";
@@ -660,18 +1008,34 @@ function primaryDownloadButtonLabel(item: BatchQueueItem): string {
         : "安装扩展无损保存";
   }
   if (a.deliveryMode === "extension_ready") {
+    if (a.readyItemCount > 1) {
+      return isEn.value
+        ? `Send to Extension (${a.readyItemCount})`
+        : `送入扩展下载 (${a.readyItemCount})`;
+    }
     return isEn.value ? "Send to Extension" : "送入扩展下载";
   }
+  if (a.primaryKind === "mixed") {
+    return isEn.value
+      ? `Download All (${a.readyItemCount})`
+      : `下载全部 (${a.readyItemCount})`;
+  }
   if (a.primaryKind === "album") {
-    const total = a.imageCount + a.livePhotoCount;
+    const total = a.readyItemCount > 0 ? a.readyItemCount : a.imageCount + a.livePhotoCount;
     return isEn.value
       ? `Download Album (${total})`
       : `下载图集 (${total})`;
   }
   if (a.primaryKind === "live_photo" && a.livePhotoCount > 1) {
+    const total = a.readyItemCount > 0 ? a.readyItemCount : a.livePhotoCount;
     return isEn.value
-      ? `Download Live Album (${a.livePhotoCount})`
-      : `下载实况图集 (${a.livePhotoCount})`;
+      ? `Download Live Album (${total})`
+      : `下载实况图集 (${total})`;
+  }
+  if (a.primaryKind === "video" && a.readyItemCount > 1) {
+    return isEn.value
+      ? `Download All (${a.readyItemCount})`
+      : `下载全部 (${a.readyItemCount} P)`;
   }
   return isEn.value ? "Download" : "下载本条";
 }
@@ -1023,9 +1387,13 @@ function markCoverBroken(id: string): void {
             ></AppIcon>
             <span>
               {{
-                isEn
-                  ? `Send All to Extension (${extensionDownloadableItems.length})`
-                  : `全部送入扩展下载 (${extensionDownloadableItems.length})`
+                extensionEligibleResourceCount > extensionDownloadableItems.length
+                  ? isEn
+                    ? `Send All to Extension (${extensionDownloadableItems.length} · ${extensionEligibleResourceCount} items)`
+                    : `全部送入扩展下载 (${extensionDownloadableItems.length} 条 · ${extensionEligibleResourceCount} 项)`
+                  : isEn
+                    ? `Send All to Extension (${extensionDownloadableItems.length})`
+                    : `全部送入扩展下载 (${extensionDownloadableItems.length})`
               }}
             </span>
           </button>
@@ -1280,11 +1648,48 @@ function markCoverBroken(id: string): void {
                       : `含 ${item.analysis.subtitleCount} 条字幕轨`
                   }}
                 </span>
-                <span v-if="item.analysis.requiresExtension" class="text-amber-700 dark:text-amber-300 font-medium">
+                <span
+                  v-if="item.analysis.deliveryMode === 'unavailable' && item.analysis.deferredItemCount === 0"
+                  data-batch-item-unavailable-note
+                  class="text-rose-700 dark:text-rose-300 font-medium"
+                >
                   {{
                     isEn
-                      ? "Lossless mux / protected stream requires official Chrome extension"
-                      : "高画质合流或防盗链流需通过 Chrome 官方扩展下载"
+                      ? "No downloadable media resources in this post"
+                      : "该作品暂无可下载的媒体资源"
+                  }}
+                </span>
+                <span
+                  v-else-if="item.analysis.unavailableItemCount > 0"
+                  data-batch-item-partial-unavailable
+                  class="text-amber-700 dark:text-amber-300 font-medium"
+                >
+                  {{
+                    isEn
+                      ? `${item.analysis.readyItemCount}/${item.analysis.itemCount} available (${item.analysis.unavailableItemCount} unavailable)`
+                      : `可用 ${item.analysis.readyItemCount}/${item.analysis.itemCount} 项（${item.analysis.unavailableItemCount} 项不可用）`
+                  }}
+                </span>
+                <span
+                  v-if="item.analysis.deferredItemCount > 0"
+                  data-batch-item-deferred-note
+                  class="text-indigo-700 dark:text-indigo-300 font-medium"
+                >
+                  {{
+                    isEn
+                      ? `${item.analysis.deferredItemCount} deferred part(s) — open Full Details to select`
+                      : `${item.analysis.deferredItemCount} 个待解析分 P（点击完整详情按需选画质）`
+                  }}
+                </span>
+                <span v-if="item.analysis.requiresExtension" class="text-amber-700 dark:text-amber-300 font-medium">
+                  {{
+                    props.isMobile
+                      ? isEn
+                        ? "Lossless mux / protected stream requires the desktop Chrome/Edge extension"
+                        : "高画质合流或防盗链流需在桌面端 Chrome/Edge 使用官方扩展"
+                      : isEn
+                        ? "Lossless mux / protected stream requires official Chrome extension"
+                        : "高画质合流或防盗链流需通过 Chrome 官方扩展下载"
                   }}
                 </span>
               </div>
@@ -1293,11 +1698,15 @@ function markCoverBroken(id: string): void {
                 <button
                   type="button"
                   data-batch-item-download
+                  :disabled="item.analysis.deliveryMode === 'unavailable' && item.analysis.deferredItemCount === 0"
+                  :aria-disabled="item.analysis.deliveryMode === 'unavailable' && item.analysis.deferredItemCount === 0 ? 'true' : undefined"
                   :class="[
                     'inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ux-focus',
-                    item.analysis.requiresExtension
-                      ? 'border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-200'
-                      : 'bg-indigo-600 hover:bg-indigo-700 text-white',
+                    item.analysis.deliveryMode === 'unavailable' && item.analysis.deferredItemCount === 0
+                      ? 'border border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed dark:border-slate-700 dark:bg-slate-800 dark:text-slate-500'
+                      : item.analysis.requiresExtension
+                        ? 'border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-200'
+                        : 'bg-indigo-600 hover:bg-indigo-700 text-white',
                   ]"
                   @click="handleDownloadCard(item)"
                 >
@@ -1310,10 +1719,20 @@ function markCoverBroken(id: string): void {
                   type="button"
                   data-batch-item-copy-direct
                   class="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition ux-focus"
-                  @click="copyText(item.analysis.exportResources.map((r) => r.url).join('\n'))"
+                  @click="handleCopyCardDirectUrls(item)"
                 >
                   <AppIcon class="fas fa-link" aria-hidden="true"></AppIcon>
-                  <span>{{ isEn ? "Copy Direct URL" : "复制直链" }}</span>
+                  <span>
+                    {{
+                      item.analysis.exportResources.length > 1
+                        ? isEn
+                          ? `Copy ${item.analysis.exportResources.length} Direct URLs`
+                          : `复制 ${item.analysis.exportResources.length} 条直链`
+                        : isEn
+                          ? "Copy Direct URL"
+                          : "复制直链"
+                    }}
+                  </span>
                 </button>
 
                 <button
@@ -1391,20 +1810,29 @@ function markCoverBroken(id: string): void {
                 <span>{{ isEn ? "Retry This Link" : "重新解析此链接" }}</span>
               </button>
               <button
-                v-if="item.extensionAction"
+                v-if="
+                  item.extensionAction ||
+                  (props.isMobile &&
+                    (item.desktopExtensionGuide ||
+                      item.errorCode === 'HELPER_REQUIRED'))
+                "
                 type="button"
                 data-batch-item-ext-action
                 class="px-3 py-1.5 rounded-lg text-xs font-semibold border border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/40 dark:bg-indigo-500/15 dark:text-indigo-200 transition ux-focus"
                 @click="emit('open-extension')"
               >
                 {{
-                  item.extensionAction === "upgrade"
+                  props.isMobile
                     ? isEn
-                      ? "Upgrade Chrome Extension"
-                      : "升级 Chrome 官方扩展"
-                    : isEn
-                      ? "Install Chrome Extension"
-                      : "安装 Chrome 官方扩展"
+                      ? "Desktop Chrome Extension Guide"
+                      : "查看桌面端扩展指南"
+                    : item.extensionAction === "upgrade"
+                      ? isEn
+                        ? "Upgrade Chrome Extension"
+                        : "升级 Chrome 官方扩展"
+                      : isEn
+                        ? "Install Chrome Extension"
+                        : "安装 Chrome 官方扩展"
                 }}
               </button>
             </div>

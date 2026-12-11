@@ -234,6 +234,13 @@ export function formatYouTubeParseStageText(
     : "正在解密高画质签名 (3/3)…";
 }
 
+export interface HelperParseErrorMeta {
+  code?: string;
+  retryable?: boolean;
+  localized?: { zh: string; en: string };
+  desktopExtensionGuide?: boolean;
+}
+
 export async function runYouTubeHelperParse(ctx: {
   videoId: string;
   locale: string;
@@ -244,7 +251,11 @@ export async function runYouTubeHelperParse(ctx: {
   onHelperReady: () => void;
   onStageChange?: (stage: 1 | 2 | 3, statusText: string) => void;
   setResult: (media: UnifiedMedia) => void;
-  setError: (message: string, duration?: number) => void;
+  setError: (
+    message: string,
+    duration?: number,
+    meta?: HelperParseErrorMeta,
+  ) => void;
 }): Promise<void> {
   const { videoId, isCurrent } = ctx;
   const emitStage = (stage: 1 | 2 | 3) => {
@@ -449,11 +460,16 @@ export async function runYouTubeHelperParse(ctx: {
     !extEnv.extensionCapabilities.includes("youtube_parse");
   const isEn = ctx.locale === "en";
   if (!hasOutdatedExtension && isMobileBrowser()) {
-    ctx.setError(
-      isEn
-        ? "YouTube requires the desktop Chrome/Edge DokiTool extension. Using a computer is recommended on mobile."
-        : "YouTube 需要桌面端 Chrome/Edge 的 DokiTool 官方扩展，手机上建议改用电脑",
-    );
+    const localized = {
+      en: "YouTube requires the desktop Chrome/Edge DokiTool extension. Using a computer is recommended on mobile.",
+      zh: "YouTube 需要桌面端 Chrome/Edge 的 DokiTool 官方扩展，手机上建议改用电脑",
+    };
+    ctx.setError(isEn ? localized.en : localized.zh, undefined, {
+      code: "HELPER_REQUIRED",
+      retryable: false,
+      localized,
+      desktopExtensionGuide: true,
+    });
     return;
   }
 
@@ -557,7 +573,11 @@ export async function runTikTokHelperParse(ctx: {
   onStageChange?: (stage: 1 | 2, statusText: string) => void;
   onExtensionAction?: (action: "" | "install" | "upgrade") => void;
   setResult: (media: UnifiedMedia) => void;
-  setError: (message: string, duration?: number) => void;
+  setError: (
+    message: string,
+    duration?: number,
+    meta?: HelperParseErrorMeta,
+  ) => void;
 }): Promise<void> {
   const { url, isCurrent } = ctx;
   const isEn = ctx.locale === "en";
@@ -719,11 +739,15 @@ export async function runTikTokHelperParse(ctx: {
 
     if (finalizeMissingOnOlderServer) {
       ctx.onExtensionAction?.("");
-      ctx.setError(
-        isEn
-          ? "The server has not enabled the TikTok cooperative finalize endpoint yet, and direct server access is currently restricted. Please try again shortly."
-          : "当前服务端尚未启用 TikTok 协同解析接口，且服务端直连访问受限，请稍后重试",
-      );
+      const localized = {
+        en: "The server has not enabled the TikTok cooperative finalize endpoint yet, and direct server access is currently restricted. Please try again shortly.",
+        zh: "当前服务端尚未启用 TikTok 协同解析接口，且服务端直连访问受限，请稍后重试",
+      };
+      ctx.setError(isEn ? localized.en : localized.zh, undefined, {
+        code: "UPSTREAM_BLOCKED",
+        retryable: true,
+        localized,
+      });
       return;
     }
 
@@ -735,35 +759,46 @@ export async function runTikTokHelperParse(ctx: {
       const normalizedExtVer = (extState?.version || "")
         .trim()
         .replace(/^v/i, "");
-      const extVerDisplay = normalizedExtVer
-        ? `v${normalizedExtVer}`
-        : isEn
-          ? "unknown"
-          : "未知";
+      const extVerEn = normalizedExtVer ? `v${normalizedExtVer}` : "unknown";
+      const extVerZh = normalizedExtVer ? `v${normalizedExtVer}` : "未知";
       ctx.onExtensionAction?.("upgrade");
-      ctx.setError(
-        isEn
-          ? `Server-side TikTok access is currently restricted, and your DokiTool extension (${extVerDisplay}) is outdated. Upgrade to v${MIN_EXTENSION_TIKTOK_VERSION}+ for cooperative TikTok parsing.`
-          : `TikTok 当前服务端访问受限，已连接的扩展版本（${extVerDisplay}）暂不支持 TikTok 协同解析，升级至 v${MIN_EXTENSION_TIKTOK_VERSION}+ 即可解析下载`,
-      );
+      const localized = {
+        en: `Server-side TikTok access is currently restricted, and your DokiTool extension (${extVerEn}) is outdated. Upgrade to v${MIN_EXTENSION_TIKTOK_VERSION}+ for cooperative TikTok parsing.`,
+        zh: `TikTok 当前服务端访问受限，已连接的扩展版本（${extVerZh}）暂不支持 TikTok 协同解析，升级至 v${MIN_EXTENSION_TIKTOK_VERSION}+ 即可解析下载`,
+      };
+      ctx.setError(isEn ? localized.en : localized.zh, undefined, {
+        code: "UPSTREAM_BLOCKED",
+        retryable: false,
+        localized,
+        desktopExtensionGuide: true,
+      });
       return;
     }
 
     if (isMobileBrowser()) {
       ctx.onExtensionAction?.("");
-      ctx.setError(
-        isEn
-          ? "Server-side TikTok access is currently restricted. Cooperative TikTok parsing requires the desktop Chrome/Edge DokiTool extension."
-          : "TikTok 当前服务端访问受限，协同解析需要桌面端 Chrome/Edge 的 DokiTool 官方扩展，手机上建议改用电脑",
-      );
+      const localized = {
+        en: "Server-side TikTok access is currently restricted. Cooperative TikTok parsing requires the desktop Chrome/Edge DokiTool extension.",
+        zh: "TikTok 当前服务端访问受限，协同解析需要桌面端 Chrome/Edge 的 DokiTool 官方扩展，手机上建议改用电脑",
+      };
+      ctx.setError(isEn ? localized.en : localized.zh, undefined, {
+        code: "UPSTREAM_BLOCKED",
+        retryable: false,
+        localized,
+        desktopExtensionGuide: true,
+      });
       return;
     }
 
     ctx.onExtensionAction?.("install");
-    ctx.setError(
-      isEn
-        ? `Server-side TikTok access is currently restricted. Install and enable the official DokiTool Chrome extension (v${MIN_EXTENSION_TIKTOK_VERSION}+) for cooperative TikTok parsing and download.`
-        : `TikTok 当前服务端访问受限，安装并启用 DokiTool Chrome 官方扩展（v${MIN_EXTENSION_TIKTOK_VERSION}+）即可协同解析与下载`,
-    );
+    const localized = {
+      en: `Server-side TikTok access is currently restricted. Install and enable the official DokiTool Chrome extension (v${MIN_EXTENSION_TIKTOK_VERSION}+) for cooperative TikTok parsing and download.`,
+      zh: `TikTok 当前服务端访问受限，安装并启用 DokiTool Chrome 官方扩展（v${MIN_EXTENSION_TIKTOK_VERSION}+）即可协同解析与下载`,
+    };
+    ctx.setError(isEn ? localized.en : localized.zh, undefined, {
+      code: "UPSTREAM_BLOCKED",
+      retryable: false,
+      localized,
+    });
   }
 }

@@ -210,6 +210,30 @@ export function useMediaDownload({
     getLocale,
   });
 
+  const enqueueRejectReasons = new WeakMap<
+    object,
+    "in_flight" | "extension_unavailable"
+  >();
+  let lastEnqueueRejectReason: "in_flight" | "extension_unavailable" | null =
+    null;
+  const recordEnqueueReject = (
+    reason: "in_flight" | "extension_unavailable",
+    snapshot?: ItemSnapshot,
+  ) => {
+    if (snapshot) enqueueRejectReasons.set(snapshot, reason);
+    lastEnqueueRejectReason = reason;
+  };
+  const consumeLastEnqueueRejectReason = (snapshot?: ItemSnapshot) => {
+    if (snapshot) {
+      const scoped = enqueueRejectReasons.get(snapshot) ?? null;
+      enqueueRejectReasons.delete(snapshot);
+      return scoped;
+    }
+    const r = lastEnqueueRejectReason;
+    lastEnqueueRejectReason = null;
+    return r;
+  };
+
   const { archiveItems, downloadSegments } = createArchiveController({
     videoStore,
     showToast,
@@ -248,6 +272,7 @@ export function useMediaDownload({
     videoRetries,
     enqueueItem,
     downloadFile,
+    onEnqueueReject: recordEnqueueReject,
   });
 
   const extDelegation = createExtensionDirectDelegation({
@@ -270,6 +295,7 @@ export function useMediaDownload({
     pingExtensionForDownload,
     runExtensionBridgeDownload,
     tryDelegateOptionalExtensionBridge,
+    onEnqueueReject: recordEnqueueReject,
   });
 
   const ytController = createYouTubeDownloadController({
@@ -287,6 +313,7 @@ export function useMediaDownload({
     selectionBusyNotice,
     downloadFile,
     runExtensionBridgeDownload,
+    onEnqueueReject: recordEnqueueReject,
   });
 
   async function downloadFile(
@@ -615,6 +642,7 @@ export function useMediaDownload({
     refresh = false,
     options?: EnqueueItemOptions,
   ): Promise<boolean> {
+    lastEnqueueRejectReason = null;
     const ytSplitTask = ytController.tryHandleYouTubeSplitEnqueue({
       snapshot,
       retryId,
@@ -636,6 +664,7 @@ export function useMediaDownload({
 
     const selected = fileSelectionKey(snapshot);
     if (selectionInFlight(selected, retryId)) {
+      recordEnqueueReject("in_flight", snapshot);
       selectionBusyNotice();
       return Promise.resolve(false);
     }
@@ -759,6 +788,7 @@ export function useMediaDownload({
 
         const splitDashMux = await extDelegation.tryDelegateSplitDashMux({
           id,
+          retryId,
           controller,
           snapshot,
           item,
@@ -773,6 +803,7 @@ export function useMediaDownload({
         const proactiveDirect =
           await extDelegation.tryDelegateProactiveExtensionDirect({
             id,
+            retryId,
             controller,
             snapshot,
             item,
@@ -930,6 +961,14 @@ export function useMediaDownload({
         return true;
       } catch (error) {
         if (!ownsTask(id, controller)) return false;
+        if (options?.extensionOnly) {
+          videoStore.removeDownload(id);
+          archiveRetries.delete(id);
+          videoRetries.delete(id);
+          fileTaskSelections.delete(id);
+          sourceContexts.delete(id);
+          return false;
+        }
         const cancelled =
           controller.signal.aborted ||
           (error instanceof Error && error.name === "AbortError");
@@ -979,6 +1018,7 @@ export function useMediaDownload({
       }
     },
     onRequireExtension,
+    consumeLastEnqueueRejectReason,
     enqueueItem,
     archiveItems,
   });

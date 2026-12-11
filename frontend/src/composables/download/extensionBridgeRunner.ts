@@ -115,6 +115,10 @@ export interface ExtensionBridgeRunnerDeps {
     controller: AbortController,
     startedAt: number,
   ) => Promise<void>;
+  onEnqueueReject?: (
+    reason: "in_flight" | "extension_unavailable",
+    snapshot?: ItemSnapshot,
+  ) => void;
 }
 
 export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
@@ -135,6 +139,7 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
     videoRetries,
     enqueueItem,
     downloadFile,
+    onEnqueueReject,
   } = deps;
 
   const unconfirmedExtTasks = new Map<number, UnconfirmedExtTaskRecord>();
@@ -214,6 +219,7 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
     } = params;
 
     if (selectionInFlight(selectionKey, retryId)) {
+      onEnqueueReject?.("in_flight", snapshot);
       selectionBusyNotice();
       return Promise.resolve(false);
     }
@@ -298,6 +304,44 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
         checkAbort(controller.signal);
         if (!ownsTask(id, controller)) return false;
 
+        const suppressPerItemExtFailure = Boolean(
+          retryId === undefined &&
+            (params.enqueueOptions?.extensionOnly || snapshot?.isExternal),
+        );
+        const failExtUnavailable = (code: string): boolean => {
+          onEnqueueReject?.("extension_unavailable", snapshot);
+          if (suppressPerItemExtFailure) {
+            if (ownsTask(id, controller)) {
+              videoStore.removeDownload?.(id);
+              fileTaskSelections.delete(id);
+              videoRetries.delete(id);
+            }
+            return false;
+          }
+          const toastKey = params.missingCapabilityToastKey ?? "toast_install_ext_first";
+          const msg = t(toastKey);
+          videoStore.updateDownload(id, {
+            status: "failed",
+            statusText: t("status_ext_failed"),
+            statusMessage: createLocalizedMessage("status_ext_failed"),
+            extPhase: "failed",
+            extErrorCode: code,
+            error: msg,
+            errorMessage: createLocalizedMessage(toastKey),
+            speed: 0,
+            abortController: null,
+          });
+          showToast(msg, "warning", 6000);
+          onRequireExtension?.();
+          return false;
+        };
+        const failExtUpgrade = (code: string, ver: string): boolean => {
+          onEnqueueReject?.("extension_unavailable", snapshot);
+          if (suppressPerItemExtFailure) return failExtUnavailable(code);
+          markExtensionUpgradeRequired(id, code, ver);
+          return false;
+        };
+
         if (params.verifyRequiredCapability) {
           const requiredCap = WEB_ENQUEUE_KIND_TO_CAPABILITY[payload.kind];
           const extState = await pingExtensionForDownload(bridge);
@@ -319,23 +363,7 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
             if (params.onBridgeUnavailable) {
               return await params.onBridgeUnavailable();
             }
-            const toastKey =
-              params.missingCapabilityToastKey ?? "toast_install_ext_first";
-            const msg = t(toastKey);
-            videoStore.updateDownload(id, {
-              status: "failed",
-              statusText: t("status_ext_failed"),
-              statusMessage: createLocalizedMessage("status_ext_failed"),
-              extPhase: "failed",
-              extErrorCode: "EXTENSION_UNAVAILABLE",
-              error: msg,
-              errorMessage: createLocalizedMessage(toastKey),
-              speed: 0,
-              abortController: null,
-            });
-            showToast(msg, "warning", 6000);
-            onRequireExtension?.();
-            return false;
+            return failExtUnavailable("EXTENSION_UNAVAILABLE");
           }
           if (
             !hasClientExtensionCapability(
@@ -367,12 +395,7 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
               }
               return await params.onBridgeUnavailable();
             }
-            markExtensionUpgradeRequired(
-              id,
-              "UNSUPPORTED_CAPABILITY",
-              extState.version,
-            );
-            return false;
+            return failExtUpgrade("UNSUPPORTED_CAPABILITY", extState.version);
           }
         }
 
@@ -412,6 +435,15 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
           ) {
             return await params.onBridgeUnavailable();
           }
+          if (enq.code === "UNSUPPORTED_ACTION") {
+            return failExtUpgrade(enq.code, fallbackInstalledVersion);
+          }
+          if (
+            enq.code === "NO_CHROME_RUNTIME" ||
+            enq.code === "EXTENSION_UNAVAILABLE"
+          ) {
+            return failExtUnavailable(enq.code);
+          }
           if (enq.code === "UNWHITELISTED_CDN") {
             const payloadRoutes = extractPayloadCandidateRoutes(payload);
             if (
@@ -419,12 +451,7 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
               filterWhitelistedExtensionRoutes(payloadRoutes, apiContext)
                 .length > 0
             ) {
-              markExtensionUpgradeRequired(
-                id,
-                enq.code,
-                fallbackInstalledVersion,
-              );
-              return false;
+              return failExtUpgrade(enq.code, fallbackInstalledVersion);
             }
           }
           const rawEnqErr = enq.error || "";
@@ -564,13 +591,14 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
         snapshot,
         retryId,
         ...initialSpec,
-        verifyRequiredCapability: initialSpec.payload.kind === "hls_download",
+        verifyRequiredCapability: true,
         autoRefreshUsed: Boolean(options?.autoRefreshUsed),
         enqueueOptions: options,
       });
     }
 
     if (selectionInFlight(initialSpec.selectionKey, retryId)) {
+      onEnqueueReject?.("in_flight", snapshot);
       selectionBusyNotice();
       return Promise.resolve(false);
     }
@@ -644,7 +672,7 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
           retryId: id,
           controller,
           ...freshSpec,
-          verifyRequiredCapability: freshSpec.payload.kind === "hls_download",
+          verifyRequiredCapability: true,
           autoRefreshUsed: true,
           enqueueOptions: options,
         });

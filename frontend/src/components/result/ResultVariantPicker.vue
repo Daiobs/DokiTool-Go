@@ -11,6 +11,7 @@ import { t, qualityBitrates, formatBitrate } from "./resultI18n";
 
 const props = defineProps({
   locale: String,
+  isMobile: { type: Boolean, default: false },
   currentItemId: String,
   qualityOptions: { type: Array, default: () => [] },
   downloadableCount: { type: Number, default: 0 },
@@ -228,9 +229,13 @@ defineExpose({ focusFirstOption });
                   ? locale === "en"
                     ? "Extension Direct"
                     : "扩展直下"
-                  : locale === "en"
-                    ? "Extension Required"
-                    : "需扩展直下"
+                  : isMobile
+                    ? locale === "en"
+                      ? "Desktop Extension"
+                      : "需桌面端扩展"
+                    : locale === "en"
+                      ? "Extension Required"
+                      : "需扩展直下"
               }}</span
             ><span
               v-if="
@@ -327,13 +332,17 @@ defineExpose({ focusFirstOption });
               @click="emit('open-extension')"
             >
               {{
-                option.lockedAdaptiveHls && isExtensionConnected
+                isMobile
                   ? locale === "en"
-                    ? "Upgrade extension"
-                    : "升级扩展解锁"
-                  : locale === "en"
-                    ? "Unlock with extension"
-                    : "装扩展解锁"
+                    ? "Desktop extension"
+                    : "需桌面端扩展"
+                  : option.lockedAdaptiveHls && isExtensionConnected
+                    ? locale === "en"
+                      ? "Upgrade extension"
+                      : "升级扩展解锁"
+                    : locale === "en"
+                      ? "Unlock with extension"
+                      : "装扩展解锁"
               }}
             </button>
           </div>

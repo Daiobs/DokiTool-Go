@@ -76,6 +76,12 @@ const versionRelation = computed(() =>
 );
 
 const isUpgradeMode = computed(() => versionRelation.value === "outdated");
+const userSelectedModalMode = ref<"install" | "upgrade" | null>(null);
+const activeModalMode = computed<"install" | "upgrade">(
+  () =>
+    userSelectedModalMode.value ?? (isUpgradeMode.value ? "upgrade" : "install"),
+);
+const showingUpgradeSteps = computed(() => activeModalMode.value === "upgrade");
 
 const isAheadOfHosted = computed(() => versionRelation.value === "ahead");
 
@@ -89,19 +95,19 @@ const zipDownloadFilename = computed(() =>
 );
 
 const copy = computed(() => {
-  const upgrade = isUpgradeMode.value;
+  const upgrade = showingUpgradeSteps.value;
   const latestVer = effectiveLatestVersion.value;
   const currentVersion = props.extensionVersion || "";
   if (props.locale === "en") {
     return {
-      badge: upgrade
+      badge: isUpgradeMode.value
         ? `Upgrade v${currentVersion} → v${latestVer} (keeps history & settings)`
         : `Chrome MV3 Native Side Panel v${latestVer} · Anonymous Ready`,
       title: "DokiTool Chrome Extension",
       subtitle:
         "18 core platforms + 1,000+ long-tail sites: Bilibili 1080P & YouTube 4K60 lossless local muxing without Tampermonkey, plus automatic Web page handshake.",
       closeLabel: "Close dialog",
-      ctaLabel: upgrade
+      ctaLabel: isUpgradeMode.value
         ? `Download Latest Extension v${latestVer} (.zip)`
         : "Download Extension (.zip)",
       ctaHint:
@@ -135,7 +141,7 @@ const copy = computed(() => {
       updateSummary: "Privacy, download behavior & legacy upgrade notes",
       updateLabel: "Privacy & Updates:",
       updateNote:
-        "Zero cookies, zero page script injection, zero <all_urls>. Direct files hand off to Chrome's native downloader with scoped DNR rules (1006–1009, initiator-locked). If you previously installed an early random-ID test build, remove the old card in chrome://extensions once before dragging the new folder; future updates only require overwriting and refreshing.",
+        "Zero cookies, zero page script injection, zero <all_urls>. Direct files hand off to Chrome's native downloader, while all 11 scoped DNR rules (1001–1011, initiator-locked, cookie-stripped) apply exclusively to extension-initiated media downloads and zero-cookie parse requests. If you previously installed an early random-ID test build, remove the old card in chrome://extensions once before dragging the new folder; future updates only require overwriting and refreshing.",
       upToDateNotice: isAheadOfHosted.value
         ? `Connected extension v${currentVersion} is newer than the currently hosted package v${latestVer} — no downgrade or reinstall needed.`
         : `Connected extension v${currentVersion || latestVer} is already up to date — no reinstall needed.`,
@@ -144,14 +150,14 @@ const copy = computed(() => {
     };
   }
   return {
-    badge: upgrade
+    badge: isUpgradeMode.value
       ? `从 v${currentVersion} 升级至 v${latestVer}（保留任务历史与设置）`
       : `Chrome MV3 侧边栏原生扩展 v${latestVer} · 匿名直用`,
     title: "DokiTool Chrome 扩展",
     subtitle:
       "18 核心平台 + 1000+ 长尾站点：B 站 1080P & YouTube 4K60 免油猴本地无损合流、防盗链直下与网页端自动联动。",
     closeLabel: "关闭弹窗",
-    ctaLabel: upgrade
+    ctaLabel: isUpgradeMode.value
       ? `下载新版 Chrome 扩展包 v${latestVer}（.zip）`
       : "下载 Chrome 扩展包（.zip）",
     ctaHint:
@@ -179,7 +185,7 @@ const copy = computed(() => {
     updateSummary: "隐私边界、下载器与旧版升级说明",
     updateLabel: "隐私与更新：",
     updateNote:
-      "零 Cookie、零网页脚本注入、零 <all_urls>；直链大文件交由浏览器原生下载器承接（DNR 规则 1006–1009 仅限扩展自身发起）。如之前安装过早期随机 ID 测试版，请先在 chrome://extensions 移除旧卡片再拖入一次；此后均可直接覆盖刷新升级。",
+      "零 Cookie、零网页脚本注入、零 <all_urls>；直链大文件交由浏览器原生下载器承接，全部 11 条 DNR 规则（1001–1011，仅限扩展自身发起并主动剥离 Cookie）仅作用于扩展发起的防盗链媒体下载与零 Cookie 解析请求。如之前安装过早期随机 ID 测试版，请先在 chrome://extensions 移除旧卡片再拖入一次；此后均可直接覆盖刷新升级。",
     upToDateNotice: isAheadOfHosted.value
       ? `当前已连接的扩展 v${currentVersion} 高于站点当前托管版本 v${latestVer}，无需降级或重新安装。`
       : `当前已连接的扩展 v${currentVersion || latestVer} 已是最新版本，无需重复安装。`,
@@ -360,7 +366,7 @@ onUnmounted(() => {
       >
         <div
           ref="dialogPanelRef"
-          :data-extension-modal-mode="isUpgradeMode ? 'upgrade' : 'install'"
+          :data-extension-modal-mode="activeModalMode"
           :data-extension-version-relation="versionRelation"
           class="theme-colors relative w-full max-w-lg max-h-[92vh] overflow-y-auto rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-400/20 dark:bg-[#11192c]"
         >
@@ -538,16 +544,53 @@ onUnmounted(() => {
             </div>
 
             <div class="mt-3.5">
-              <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-                {{ copy.guideTitle }}
-              </h3>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
+                  {{ copy.guideTitle }}
+                </h3>
+                <div
+                  class="inline-flex rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 text-[11px] dark:border-slate-700 dark:bg-[#0d1526]"
+                  role="tablist"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    data-modal-guide-mode="install"
+                    :aria-selected="!showingUpgradeSteps"
+                    :class="[
+                      'rounded-md px-2 py-0.5 font-medium transition-colors',
+                      !showingUpgradeSteps
+                        ? 'bg-white text-indigo-700 shadow-sm dark:bg-[#17223b] dark:text-indigo-300'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200',
+                    ]"
+                    @click="userSelectedModalMode = 'install'"
+                  >
+                    {{ locale === "en" ? "First Install" : "首次安装" }}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    data-modal-guide-mode="upgrade"
+                    :aria-selected="showingUpgradeSteps"
+                    :class="[
+                      'rounded-md px-2 py-0.5 font-medium transition-colors',
+                      showingUpgradeSteps
+                        ? 'bg-white text-amber-800 shadow-sm dark:bg-[#17223b] dark:text-amber-300'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200',
+                    ]"
+                    @click="userSelectedModalMode = 'upgrade'"
+                  >
+                    {{ locale === "en" ? "Upgrade" : "覆盖升级" }}
+                  </button>
+                </div>
+              </div>
 
               <ol class="mt-2 space-y-2">
                 <li class="flex gap-2.5 rounded-xl border border-slate-200/80 bg-slate-50/80 p-2.5 dark:border-slate-400/15 dark:bg-[#17223b]">
                   <span
                     :class="[
                       'flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white mt-0.5',
-                      isUpgradeMode ? 'bg-amber-700' : 'bg-indigo-600',
+                      showingUpgradeSteps ? 'bg-amber-700' : 'bg-indigo-600',
                     ]"
                   >
                     1
@@ -560,7 +603,7 @@ onUnmounted(() => {
                       {{ copy.step1Prefix }}<code class="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[11px] text-slate-800 dark:bg-[#0d1526] dark:text-slate-100">{{ zipDownloadFilename }}</code>{{ copy.step1Suffix }}
                     </p>
                     <p
-                      v-if="isUpgradeMode"
+                      v-if="showingUpgradeSteps"
                       data-extension-overwrite-tip
                       class="mt-1.5 rounded-lg border border-amber-200/80 bg-amber-50/80 px-2.5 py-1 text-[11px] leading-relaxed text-amber-900 dark:border-amber-400/30 dark:bg-amber-500/15 dark:text-amber-200"
                     >
@@ -573,7 +616,7 @@ onUnmounted(() => {
                   <span
                     :class="[
                       'flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white mt-0.5',
-                      isUpgradeMode ? 'bg-amber-700' : 'bg-indigo-600',
+                      showingUpgradeSteps ? 'bg-amber-700' : 'bg-indigo-600',
                     ]"
                   >
                     2
@@ -634,7 +677,7 @@ onUnmounted(() => {
                 </li>
 
                 <li
-                  v-if="!isUpgradeMode"
+                  v-if="!showingUpgradeSteps"
                   class="flex gap-2.5 rounded-xl border border-slate-200/80 bg-slate-50/80 p-2.5 dark:border-slate-400/15 dark:bg-[#17223b]"
                 >
                   <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-xs font-bold text-white mt-0.5">

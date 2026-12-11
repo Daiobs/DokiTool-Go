@@ -6,6 +6,7 @@ import { t } from "./resultI18n";
 defineProps({
   hasVideo: Boolean,
   isMulti: Boolean,
+  isMobile: { type: Boolean, default: false },
   alignDetails: Boolean,
   locale: String,
   platform: String,
@@ -163,7 +164,11 @@ const emit = defineEmits([
           @click="emit('open-extension')"
         >
           <AppIcon class="fas fa-download" /><span>{{
-            t(locale, "extInstallHintCta")
+            isMobile
+              ? locale === "en"
+                ? "Desktop Chrome Extension Guide"
+                : "查看桌面端扩展指南"
+              : t(locale, "extInstallHintCta")
           }}</span></button
         ><button
           v-if="
@@ -309,13 +314,25 @@ const emit = defineEmits([
     >
       <span>{{ preActionDeliveryHint }}</span>
       <button
-        v-if="preActionOfferExtension && !isExtensionConnected"
+        v-if="preActionOfferExtension"
         type="button"
         class="rs-preaction-ext-link"
         data-preaction-install-cta
         @click="emit('open-extension')"
       >
-        {{ locale === "en" ? "Install extension" : "安装扩展" }}
+        {{
+          isMobile
+            ? locale === "en"
+              ? "Desktop extension guide"
+              : "查看桌面端扩展指南"
+            : isExtensionConnected
+              ? locale === "en"
+                ? "Upgrade extension"
+                : "升级扩展"
+              : locale === "en"
+                ? "Install extension"
+                : "安装扩展"
+        }}
       </button>
     </p>
     <p

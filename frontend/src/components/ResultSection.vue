@@ -78,6 +78,7 @@ const props = defineProps({
   selection: Object,
   isDownloading: Boolean,
   hasDownloads: { type: Boolean, default: false },
+  isMobile: { type: Boolean, default: undefined },
   resolvingIds: Object,
   formatNumber: Function,
   formatDuration: Function,
@@ -195,9 +196,12 @@ const isYouTubeHelperInstallRequired = computed(
 const isClientMounted = ref(false);
 const ytHelperModalDismissed = ref(false);
 const imageModalOpen = ref(false);
+const effectiveIsMobile = computed(() =>
+  props.isMobile !== undefined ? Boolean(props.isMobile) : isMobileBrowser(),
+);
 const ytHelperModalOpen = computed(
   () =>
-    !isMobileBrowser() &&
+    !effectiveIsMobile.value &&
     isYouTubeHelperInstallRequired.value &&
     !ytHelperModalDismissed.value,
 );
@@ -260,8 +264,7 @@ const activeVariant = computed(() =>
         )
       : null,
 );
-const activeSplitMuxSpec = computed(() =>
-  canExtensionDashMux.value &&
+const activePotentialSplitMuxSpec = computed(() =>
   currentItem.value?.type === "video" &&
   readyItem(currentItem.value) &&
   activeVariant.value &&
@@ -276,6 +279,9 @@ const activeSplitMuxSpec = computed(() =>
         currentItem.value.id,
       )
     : null,
+);
+const activeSplitMuxSpec = computed(() =>
+  canExtensionDashMux.value ? activePotentialSplitMuxSpec.value : null,
 );
 const isActiveExtensionDashMux = computed(() =>
   Boolean(
@@ -402,6 +408,17 @@ const isActiveRefererProtectedVideo = computed(() =>
       currentItem.value?.type === "video",
   ),
 );
+const isActiveRefererProtectedWhitelisted = computed(() => {
+  if (!isActiveRefererProtectedVideo.value || target.value?.kind !== "file") {
+    return false;
+  }
+  return inspectDirectFileExtensionTraits({
+    routes: target.value.routes,
+    source: target.value.source,
+    context,
+    item: currentItem.value,
+  }).whitelistedForExtension;
+});
 const activePreviewResolution = computed(() => {
   if (isYouTubeHelperBlocked.value || isActiveRefererProtectedVideo.value) {
     return { url: "", isCompatibleFallbackPreview: false, previewVariant: null, previewHasAudio: true };
@@ -564,6 +581,29 @@ const batchZipDecision = computed(() => {
     apiContext: context,
   });
 });
+function formatResultWebZipBlockedHint(reason, surface) {
+  if (!reason) return "";
+  if (effectiveIsMobile.value && surface === "ui") {
+    const en = props.locale === "en";
+    if (reason === "cors_or_referer_blocked") {
+      return en
+        ? "Web ZIP is unavailable due to CDN CORS/Referer restrictions — save items individually or use desktop Chrome/Edge with the DokiTool extension."
+        : "受源站 CORS/防盗链限制无法网页打包 ZIP；手机端请逐项保存，或在桌面端 Chrome/Edge 使用 DokiTool 扩展批量下载。";
+    }
+    if (reason === "size_limit_exceeded") {
+      return en
+        ? "Selected items exceed the 500 MB Web ZIP limit — save items in smaller batches or use desktop Chrome/Edge with the DokiTool extension."
+        : "所选条目超过 500 MB 网页 ZIP 上限；手机端请分批保存，或在桌面端 Chrome/Edge 使用 DokiTool 扩展批量下载。";
+    }
+    if (reason === "requires_mux") {
+      return en
+        ? "Includes split audio/video streams — lossless muxing requires desktop Chrome/Edge with the DokiTool extension."
+        : "包含音视频分离流，本地无损合流需在桌面端 Chrome/Edge 使用 DokiTool 扩展。";
+    }
+  }
+  return formatWebZipBlockedMessage(reason, props.locale, surface);
+}
+
 const batchZipAvailable = computed(() => batchZipDecision.value.eligible);
 const batchZipBlockedHint = computed(() => {
   if (
@@ -573,11 +613,7 @@ const batchZipBlockedHint = computed(() => {
   ) {
     return "";
   }
-  return formatWebZipBlockedMessage(
-    batchZipDecision.value.reason,
-    props.locale,
-    "ui",
-  );
+  return formatResultWebZipBlockedHint(batchZipDecision.value.reason, "ui");
 });
 
 const galleryZipDecision = computed(() => {
@@ -612,12 +648,12 @@ const galleryBatchHint = computed(() => {
     return formatPreActionNoticeMessage("cors_manual_save", props.locale, {
       isExtensionConnected: false,
       whitelistedForExtension: traits.whitelistedForExtension,
+      isMobile: effectiveIsMobile.value,
     });
   }
   if (galleryZipDecision.value.eligible) return "";
-  return formatWebZipBlockedMessage(
+  return formatResultWebZipBlockedHint(
     galleryZipDecision.value.reason,
-    props.locale,
     isExtensionConnected.value ? "ext_handoff" : "ui",
   );
 });
@@ -644,9 +680,8 @@ const liveZipDecision = computed(() => {
 });
 const liveBatchHint = computed(() => {
   if (!liveItems.value.length || liveZipDecision.value.eligible) return "";
-  return formatWebZipBlockedMessage(
+  return formatResultWebZipBlockedHint(
     liveZipDecision.value.reason,
-    props.locale,
     isExtensionConnected.value ? "ext_handoff" : "ui",
   );
 });
@@ -663,13 +698,38 @@ const activeExecutionPlan = computed(() => {
   if (!hasVideo.value || !currentItem.value || isYouTubeHelperBlocked.value) {
     return null;
   }
-  const tVal = target.value;
-  if (!tVal) return null;
   const env = {
     extensionConnected: isExtensionConnected.value,
     extensionVersion: extensionBridgeState.value.version,
     extensionCapabilities: extensionBridgeState.value.capabilities,
   };
+  const plannedMuxVariant =
+    activeVariant.value &&
+    readyVariant(activeVariant.value) &&
+    activeVariant.value.delivery.kind === "mux"
+      ? activeVariant.value
+      : !activeVariant.value && readyItem(currentItem.value)
+        ? currentItem.value.variants.find(
+            (v) => readyVariant(v) && v.delivery.kind === "mux",
+          ) ?? null
+        : null;
+  if (plannedMuxVariant) {
+    const whitelistedForExtension =
+      resolveWhitelistedExtensionMuxSpec(plannedMuxVariant, context) !== null;
+    return {
+      plan: resolveExecutionPlan(
+        {
+          deliveryKind: "mux",
+          requiresClientSession: Boolean(youtubeHelper.value),
+          whitelistedForExtension,
+        },
+        env,
+      ),
+      whitelistedForExtension,
+    };
+  }
+  const tVal = target.value;
+  if (!tVal) return null;
   if (tVal.kind === "file") {
     const traits = inspectDirectFileExtensionTraits({
       routes: tVal.routes,
@@ -677,12 +737,20 @@ const activeExecutionPlan = computed(() => {
       context,
       item: currentItem.value,
     });
+    const hasSplitMuxPair = Boolean(
+      activeYouTubeMuxPair.value || activePotentialSplitMuxSpec.value,
+    );
+    const whitelistedForExtension =
+      activePotentialSplitMuxSpec.value !== null
+        ? true
+        : traits.whitelistedForExtension;
     return {
       plan: resolveExecutionPlan(
         {
           deliveryKind: "file",
+          hasSplitMuxPair,
           requiresClientSession: Boolean(youtubeHelper.value),
-          whitelistedForExtension: traits.whitelistedForExtension,
+          whitelistedForExtension,
           browserFetchBlocked: traits.browserFetchBlocked,
           requiresRefererOrBlockedFetch: traits.requiresRefererOrBlockedFetch,
           corsBlockedDirect: traits.corsBlockedDirect,
@@ -692,7 +760,7 @@ const activeExecutionPlan = computed(() => {
         },
         env,
       ),
-      whitelistedForExtension: traits.whitelistedForExtension,
+      whitelistedForExtension,
     };
   }
   if (
@@ -787,9 +855,13 @@ const preActionDeliveryHint = computed(() => {
     const parts = [];
     if (batch.blockedExtCount > 0) {
       parts.push(
-        en
-          ? `${batch.blockedExtCount} referer-protected item${batch.blockedExtCount > 1 ? "s" : ""} (requires Chrome extension)`
-          : `${batch.blockedExtCount} 项受防盗链保护视频（需 Chrome 扩展直下）`,
+        effectiveIsMobile.value
+          ? en
+            ? `${batch.blockedExtCount} referer-protected item${batch.blockedExtCount > 1 ? "s" : ""} (requires desktop Chrome extension)`
+            : `${batch.blockedExtCount} 项受防盗链保护视频（需桌面端 Chrome 扩展直下）`
+          : en
+            ? `${batch.blockedExtCount} referer-protected item${batch.blockedExtCount > 1 ? "s" : ""} (requires Chrome extension)`
+            : `${batch.blockedExtCount} 项受防盗链保护视频（需 Chrome 扩展直下）`,
       );
     }
     if (batch.corsManualCount > 0) {
@@ -821,16 +893,19 @@ const preActionDeliveryHint = computed(() => {
   }
   const entry = activeExecutionPlan.value;
   if (!entry?.plan.preActionNotice) return "";
-  // Referer-protected video already displays dedicated CTA/notice via isActiveRefererProtectedVideo
+  // Whitelisted referer-protected video already displays dedicated extension CTA/notice
+  // via isActiveRefererProtectedVideo; non-whitelisted hosts must surface the allowlist notice.
   if (
     entry.plan.preActionNotice === "extension_direct_required" &&
-    isActiveRefererProtectedVideo.value
+    isActiveRefererProtectedVideo.value &&
+    isActiveRefererProtectedWhitelisted.value
   ) {
     return "";
   }
   return formatPreActionNoticeMessage(entry.plan.preActionNotice, props.locale, {
     isExtensionConnected: isExtensionConnected.value,
     whitelistedForExtension: entry.whitelistedForExtension,
+    isMobile: effectiveIsMobile.value,
   });
 });
 const preActionOfferExtension = computed(() =>
@@ -1020,7 +1095,9 @@ const isTargetBlocked = computed(
     (!target.value ||
       target.value.kind === "unsupported" ||
       target.value.kind === "unavailable" ||
-      target.value.kind === "invalid"),
+      target.value.kind === "invalid" ||
+      (isActiveRefererProtectedVideo.value &&
+        !isActiveRefererProtectedWhitelisted.value)),
 );
 const needsQualitySelection = computed(
   () =>
@@ -1042,6 +1119,11 @@ const targetMessage = computed(() => {
       : "请先安装并启用 DokiTool Chrome 官方扩展后再下载";
   }
   if (isActiveRefererProtectedVideo.value) {
+    if (!isActiveRefererProtectedWhitelisted.value) {
+      return props.locale === "en"
+        ? "This Referer-protected CDN host is outside the extension download allowlist — copy the link or open the original post instead."
+        : "该防盗链媒体域名不在官方扩展下载白名单内，请复制直链或打开原作品保存。";
+    }
     return t(
       props.locale,
       isExtensionConnected.value
@@ -1110,7 +1192,16 @@ const playerQualityTagText = computed(() => {
   );
 });
 const primaryDownloadLabel = computed(() => {
-  if (isActiveRefererProtectedVideo.value && !needsQualitySelection.value) {
+  if (
+    isActiveRefererProtectedVideo.value &&
+    isActiveRefererProtectedWhitelisted.value &&
+    !needsQualitySelection.value
+  ) {
+    if (!isExtensionConnected.value && effectiveIsMobile.value) {
+      return props.locale === "en"
+        ? "Desktop Extension Required"
+        : "需桌面端扩展下载";
+    }
     return t(
       props.locale,
       isExtensionConnected.value
@@ -1430,7 +1521,11 @@ const handlePrimaryDownloadClick = () => {
     openQualityPicker(true);
     return;
   }
-  if (isActiveRefererProtectedVideo.value && !isExtensionConnected.value) {
+  if (
+    isActiveRefererProtectedVideo.value &&
+    isActiveRefererProtectedWhitelisted.value &&
+    !isExtensionConnected.value
+  ) {
     emit("open-extension");
     return;
   }
@@ -1654,6 +1749,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
         <ResultVideoStageCard
           :has-video="Boolean(hasVideo)"
           :is-multi="Boolean(isMulti)"
+          :is-mobile="effectiveIsMobile"
           :align-details="hasDetailsBaseline"
           :locale="locale"
           :platform="resultData?.platform"
@@ -1678,7 +1774,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
           :is-active-you-tube-split-video="isActiveYouTubeSplitVideo"
           :is-active-you-tube-audio-only="isActiveYouTubeAudioOnly"
           :is-active-extension-dash-mux="isActiveExtensionDashMux"
-          :is-active-referer-protected-video="isActiveRefererProtectedVideo"
+          :is-active-referer-protected-video="isActiveRefererProtectedWhitelisted"
           :is-extension-connected="isExtensionConnected"
           :is-you-tube-helper-blocked="isYouTubeHelperBlocked"
           :is-target-blocked="isTargetBlocked"
@@ -1720,6 +1816,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
           v-if="hasImages"
           :image-items="imageItems"
           :locale="locale"
+          :is-mobile="effectiveIsMobile"
           :selection="selection"
           :result-version="resultVersion"
           :suspend-keys="false"
@@ -1738,6 +1835,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
           v-if="hasLivePhotos"
           :live-items="liveItems"
           :locale="locale"
+          :is-mobile="effectiveIsMobile"
           :selection="selection"
           :result-version="resultVersion"
           :safe-image-url="safeImageUrl"
@@ -1759,6 +1857,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
         v-model:active-tab="activeTab"
         :result-data="resultData"
         :locale="locale"
+        :is-mobile="effectiveIsMobile"
         :current-item="currentItem"
         :active-variant="activeVariant"
         :metadata="metadata"
@@ -1801,18 +1900,36 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
     </div>
 
     <div
-      v-if="!isExtensionConnected && extInstallMuxSummary"
+      v-if="(!isExtensionConnected || !canExtensionDashMux) && extInstallMuxSummary"
       class="rs-ext-hint"
       data-testid="extension-install-hint"
     >
-      <span class="rs-ext-hint-text">{{ extInstallHintText }}</span>
+      <span class="rs-ext-hint-text">
+        {{
+          isExtensionConnected && !canExtensionDashMux
+            ? locale === "en"
+              ? "Your connected DokiTool extension version does not support local lossless muxing — upgrade to the latest version to unlock HD streams."
+              : "当前已连接的 DokiTool 扩展版本暂不支持本地无损合流，请升级至最新版以解锁高画质视频。"
+            : extInstallHintText
+        }}
+      </span>
       <button
         type="button"
         class="rs-ext-hint-link"
         data-extension-install-cta
         @click="emit('open-extension')"
       >
-        {{ t(locale, "extInstallHintCta") }}
+        {{
+          effectiveIsMobile
+            ? locale === "en"
+              ? "Desktop Chrome Extension Guide"
+              : "查看桌面端扩展指南"
+            : isExtensionConnected && !canExtensionDashMux
+              ? locale === "en"
+                ? "Upgrade Chrome Extension"
+                : "升级 Chrome 官方扩展"
+              : t(locale, "extInstallHintCta")
+        }}
       </button>
     </div>
 

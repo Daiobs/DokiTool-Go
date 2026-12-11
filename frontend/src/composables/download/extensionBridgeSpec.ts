@@ -136,6 +136,8 @@ export function buildHlsWebBridgePayload(params: {
   };
 }
 
+export type EnqueueRejectReason = "in_flight" | "extension_unavailable";
+
 export interface BridgeEnqueueItemOptions {
   separateOnly?: boolean;
   autoRefreshUsed?: boolean;

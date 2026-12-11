@@ -399,6 +399,7 @@ const {
   currentPlatform,
   platformMismatchDetected,
   extensionErrorAction,
+  desktopExtensionGuide,
   parseButton,
   parseVideo,
   switchToAllAndRetry,
@@ -549,8 +550,10 @@ const downloadExternalMedia = forwardDownloadAction("downloadExternalMedia");
 const handleDownloadBatchMedia = async ({
   media,
   selection,
+  itemSelections,
   preferExtensionDirect,
   extensionOnly,
+  onOutcome,
   onDone,
 }) => {
   void loadDownloadCard().catch(() => {});
@@ -559,8 +562,10 @@ const handleDownloadBatchMedia = async ({
     accepted = Boolean(
       await downloadExternalMedia(media, {
         selection,
+        itemSelections,
         preferExtensionDirect,
         extensionOnly,
+        onOutcome,
       }),
     );
   } catch {
@@ -583,6 +588,7 @@ const handleOpenBatchItemInHome = async ({ url, media }) => {
   parseErrorRetryAfter.value = undefined;
   platformMismatchDetected.value = false;
   extensionErrorAction.value = "";
+  desktopExtensionGuide.value = false;
   if (url) {
     inputUrl.value = url;
   }
@@ -1497,6 +1503,7 @@ onUnmounted(() => {
         :retry-cooldown-seconds="retryCooldownSeconds"
         :platform-mismatch="platformMismatchDetected"
         :extension-action="extensionErrorAction"
+        :desktop-extension-guide="desktopExtensionGuide"
         :locale="locale"
         :current-platform="currentPlatform"
         :landing-content="platformLanding"
@@ -1518,6 +1525,7 @@ onUnmounted(() => {
           :result-version="videoStore.resultVersion"
           :is-downloading="isDownloading"
           :has-downloads="hasDownloads"
+          :is-mobile="isMobile"
           :locale="locale"
           :selection="selectionRef"
           :format-number="formatNumber"

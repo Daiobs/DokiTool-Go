@@ -2414,7 +2414,7 @@ test('PR-B1: adaptive HLS/DASH streamCopyUrl copy button, single-HLS copyVideoUr
     vUnavailStream.app.unmount();
   }
 
-  // 3) ExtensionDownloadModal.vue reflects Q5A native_direct disclosure & G1/Phase 2 DNR rules 1006–1009 in zh-CN & en
+  // 3) ExtensionDownloadModal.vue reflects Q5A native_direct disclosure & all 11 scoped DNR rules 1001–1011 in zh-CN & en
   const zhCtx = {};
   await renderToString(
     createSSRApp({ render: () => h(ExtensionDownloadModal, { locale: 'zh-CN' }) }),
@@ -2422,7 +2422,7 @@ test('PR-B1: adaptive HLS/DASH streamCopyUrl copy button, single-HLS copyVideoUr
   );
   const zhModalHtml = String(zhCtx.teleports?.body || '');
   assert.match(zhModalHtml, /浏览器原生下载器/);
-  assert.match(zhModalHtml, /1006–1009/);
+  assert.match(zhModalHtml, /1001–1011/);
   const enCtx = {};
   await renderToString(
     createSSRApp({ render: () => h(ExtensionDownloadModal, { locale: 'en' }) }),
@@ -2430,7 +2430,7 @@ test('PR-B1: adaptive HLS/DASH streamCopyUrl copy button, single-HLS copyVideoUr
   );
   const enModalHtml = String(enCtx.teleports?.body || '');
   assert.match(enModalHtml, /native downloader/i);
-  assert.match(enModalHtml, /1006–1009/);
+  assert.match(enModalHtml, /1001–1011/);
 });
 
 test('Post-#68 Batch 1A: HeaderNav renders 3 states (disconnected, outdated 4.4.0 < 4.4.1 amber desktop+mobile, up-to-date 4.4.1 green dot with zero update notice)', async () => {

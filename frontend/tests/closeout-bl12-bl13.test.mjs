@@ -593,6 +593,17 @@ test("BL-12 Part 4: protected Bilibili audio attachment supports refreshAvailabl
   globalThis.chrome = {
     runtime: {
       sendMessage(_extId, msg, cb) {
+        if (msg.type === "WEB_EXT_PING") {
+          cb({
+            ok: true,
+            data: {
+              version: "0.1.1",
+              extensionId: "ihamkldlkdibleacagiejklpfofapkpo",
+              capabilities: ["dash_mux", "direct_download"],
+            },
+          });
+          return;
+        }
         if (msg.type === "WEB_EXT_ENQUEUE_MEDIA") {
           extTaskSeq += 1;
           const tid = `att-ext-${extTaskSeq}`;
@@ -639,6 +650,8 @@ test("BL-12 Part 4: protected Bilibili audio attachment supports refreshAvailabl
       },
     },
   };
+
+  invalidateExtensionPingCache();
 
   try {
     const mediaV1 = makeBilibiliMuxMedia(1);

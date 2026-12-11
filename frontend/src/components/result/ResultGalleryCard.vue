@@ -12,6 +12,7 @@ import { t } from "./resultI18n";
 const props = defineProps({
   imageItems: { type: Array, default: () => [] },
   locale: String,
+  isMobile: { type: Boolean, default: false },
   selection: Object,
   resultVersion: Number,
   suspendKeys: Boolean,
@@ -320,7 +321,15 @@ onUnmounted(() => {
         data-gallery-install-cta
         @click="emit('open-extension')"
       >
-        {{ locale === "en" ? "Install extension" : "安装扩展" }}
+        {{
+          isMobile
+            ? locale === "en"
+              ? "Desktop extension guide"
+              : "查看桌面端扩展指南"
+            : locale === "en"
+              ? "Install extension"
+              : "安装扩展"
+        }}
       </button>
     </p>
   </div>

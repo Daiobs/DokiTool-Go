@@ -5830,7 +5830,7 @@ test('Phase 2: pure-contract browser_fetch=blocked video renders extension guide
               sources: [
                 {
                   id: 's-1',
-                  url: 'https://v16-webapp-prime.tiktok.com/video/tos/demo.mp4',
+                  url: 'https://v16-webapp-prime.tiktokcdn.com/video/tos/demo.mp4',
                   access: 'direct',
                   browser_fetch: 'blocked',
                   recommended_referer: 'https://www.tiktok.com/',
@@ -5843,7 +5843,7 @@ test('Phase 2: pure-contract browser_fetch=blocked video renders extension guide
         default: {
           variant_id: 'v-1',
           source_id: 's-1',
-          url: 'https://v16-webapp-prime.tiktok.com/video/tos/demo.mp4',
+          url: 'https://v16-webapp-prime.tiktokcdn.com/video/tos/demo.mp4',
           access: 'direct',
         },
       },
