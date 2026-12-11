@@ -50,6 +50,9 @@ export interface UseMediaDownloadOptions {
   locale?: { readonly value: string };
   onRetryingFailedChange?: (retrying: boolean) => void;
   onCancellingAllChange?: (cancelling: boolean) => void;
+  onMobileBlobActionsChange?: (
+    actions: Record<number, { canShare: boolean }>,
+  ) => void;
   onRequireExtension?: () => unknown;
   resolveItem: (
     item: MediaItem,

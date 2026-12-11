@@ -1,8 +1,55 @@
 import { probeNative, handoffNative } from "./native";
-import { downloadBlob } from "./blob";
+import { downloadBlob, MOBILE_BLOB_MAX_BYTES, MobileBlobSizeLimitError } from "./blob";
 import { downloadStreaming } from "./streaming";
 import { extensionOf, extensionsFor, mediaUrl } from "./file";
 import { StreamingPreStartError, StreamingUnavailableError, type DownloadObserver, type DownloadRequest, type DownloadSnapshot, type SourceProbe } from "./types";
+import { isInAppBrowser, isMobileBrowser } from "../ssr/initialState";
+import { formatDownloadText } from "../utils/downloadI18n";
+
+const ANDROID_EXTERNAL_DL_MANAGER_RE =
+  /;\s*wv\)|\bMiuiBrowser\b|\bXiaoMi\/|\bVivoBrowser\b|\bHeyTapBrowser\b|\bOPPOBrowser\b|\bHuaweiBrowser\b|\bHMSCore\b|\bHonorBrowser\b|\bQuark\b|\bUCBrowser\b|\bUBrowser\b|\bMQQBrowser\b|\bSogouMobileBrowser\b|\bQHBrowser\b|\b360 Aphone\b/i;
+
+/**
+ * Identifies mobile Android OEM browsers, Android WebViews, and in-app browsers
+ * whose out-of-process DownloadListener/DownloadManager hijacks Service Worker
+ * virtual `/downloads/file/<id>/<token>` URLs and stalls at `<unknown> 0%` (404).
+ */
+export function isAndroidExternalDownloadManagerBrowser(
+  ua = typeof navigator === "undefined" ? "" : navigator.userAgent,
+): boolean {
+  if (!ua) return false;
+  if (isInAppBrowser(ua)) return true;
+  if (ANDROID_EXTERNAL_DL_MANAGER_RE.test(ua)) return true;
+  // Standard Android WebView signature (`Android` + `Version/x.y Chrome/...`).
+  return /Android/i.test(ua) && /\bVersion\/\d+(?:\.\d+)*\s+Chrome\//i.test(ua);
+}
+
+function resolveKnownRequestBytes(request: DownloadRequest, targetUrl: string): number {
+  const sizes = request.sourceSizes;
+  if (!sizes) return 0;
+  const candidate = sizes[targetUrl] ?? sizes[request.url] ?? 0;
+  return typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0 ? candidate : 0;
+}
+
+export function shouldBypassStreamingOnMobile(
+  request: DownloadRequest,
+  ua?: string,
+): { bypass: boolean; knownBytes: number; externalDownloadManager: boolean } {
+  const externalDownloadManager = isAndroidExternalDownloadManagerBrowser(ua);
+  if (request.tbvideo || !isMobileBrowser(ua)) {
+    return { bypass: false, knownBytes: 0, externalDownloadManager };
+  }
+  const targetUrl = mediaUrl(request.url);
+  const knownBytes = resolveKnownRequestBytes(request, targetUrl);
+  // On mobile: bypass SW virtual iframe for all files <= MOBILE_BLOB_MAX_BYTES
+  // (or unknown size bounded inside downloadBlob), and ALWAYS bypass SW on
+  // Android OEM/WebView browsers where virtual SW URLs cannot survive DownloadManager.
+  const bypass =
+    externalDownloadManager ||
+    knownBytes === 0 ||
+    knownBytes <= MOBILE_BLOB_MAX_BYTES;
+  return { bypass, knownBytes, externalDownloadManager };
+}
 
 const transports = { probeNative, handoffNative, downloadStreaming, downloadBlob };
 type Transports = typeof transports;
@@ -105,6 +152,48 @@ export function createDownloadManager(implementations: Transports = transports) 
       if (hasMatchingCompleteProbe) {
         const handedOff = tryHandoffEligibleAttachment(request.probe!.attachment);
         if (handedOff) return handedOff;
+      }
+
+      // Mobile Blob-first: bypass Service Worker virtual iframe URLs
+      // (`/downloads/file/<id>/<token>`) which Android OEM browsers / WebViews
+      // hand off to out-of-process DownloadManagers (resulting in HTTP 404 and
+      // `<unknown> 0%`). Desktop browsers remain strictly streaming-first.
+      const mobilePolicy = shouldBypassStreamingOnMobile(request);
+      if (mobilePolicy.bypass) {
+        if (mobilePolicy.knownBytes > MOBILE_BLOB_MAX_BYTES) {
+          if (!hasMatchingCompleteProbe) {
+            const attachment = await implementations.probeNative(request, signal);
+            signal.throwIfAborted();
+            const handedOff = tryHandoffEligibleAttachment(attachment);
+            if (handedOff) return handedOff;
+          }
+          throw new MobileBlobSizeLimitError(
+            formatDownloadText("err_mobile_blob_single_limit", request.locale),
+          );
+        }
+        try {
+          return await implementations.downloadBlob(request, signal, publish);
+        } catch (blobError) {
+          if (signal.aborted || (blobError instanceof Error && blobError.name === "AbortError")) {
+            throw blobError;
+          }
+          if (blobError instanceof MobileBlobSizeLimitError) {
+            if (!hasMatchingCompleteProbe) {
+              const attachment = await implementations.probeNative(request, signal);
+              signal.throwIfAborted();
+              const handedOff = tryHandoffEligibleAttachment(attachment);
+              if (handedOff) return handedOff;
+            }
+            if (mobilePolicy.externalDownloadManager) {
+              throw blobError;
+            }
+            // Standard mobile browsers (e.g. Android Chrome / iOS Safari) can
+            // fall through to SW streaming when an unknown-size file turns out
+            // to exceed the 150 MiB in-RAM Blob cap.
+          } else {
+            throw blobError;
+          }
+        }
       }
 
       // Streaming-first: go straight to Service Worker streaming without firing a

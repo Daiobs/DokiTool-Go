@@ -34,6 +34,7 @@ import {
 } from "./download/extensionBridgeRunner";
 import { createYouTubeDownloadController } from "./download/youtubeMux";
 import { createTaskControls } from "./download/taskControls";
+import { createMobileBlobRescue } from "./download/mobileBlobRescue";
 import { handleCorsBlockedDirectDownload } from "./download/corsDirectFallback";
 import { tryRunSavePickerTransfer } from "./download/savePickerTransfer";
 import { createExtensionDirectDelegation } from "./download/extensionDirectDelegation";
@@ -57,6 +58,7 @@ export function useMediaDownload({
   locale,
   onRetryingFailedChange,
   onCancellingAllChange,
+  onMobileBlobActionsChange,
   onRequireExtension,
   resolveItem,
 }: UseMediaDownloadOptions) {
@@ -181,8 +183,9 @@ export function useMediaDownload({
         id !== exceptId &&
         selected === key &&
         (pendingTaskActions.has(id) ||
-          task.observation === "unknown" ||
-          ["queued", "preparing", "downloading"].includes(task.status))
+          (!task.recoveryExpired &&
+            (task.observation === "unknown" ||
+              ["queued", "preparing", "downloading"].includes(task.status))))
       )
         return true;
     }
@@ -342,7 +345,7 @@ export function useMediaDownload({
       isCorsBlockedDirectCdn(task.url);
     let duplicate = matchingTasks().some(
       (task) =>
-        (active(task.status) && !task.ownerGone) ||
+        (active(task.status) && !task.ownerGone && !task.recoveryExpired) ||
         isCorsBlockedManualTask(task),
     );
     if (
@@ -355,7 +358,7 @@ export function useMediaDownload({
         const { hasStreamingTask } = await loadStreaming();
         duplicate = matchingTasks().some(
           (task) =>
-            (active(task.status) && !task.ownerGone) ||
+            (active(task.status) && !task.ownerGone && !task.recoveryExpired) ||
             isCorsBlockedManualTask(task) ||
             (task.status === "interrupted" &&
               task.deliveryId &&
@@ -557,6 +560,9 @@ export function useMediaDownload({
       );
       if (delegatedToExtension) return;
       if (!ownsTask(downloadId, controller)) return;
+      if (result.status === "completed" && result.transport === "browser_blob") {
+        void mobileBlobRescue.attachCompletedBlob(downloadId, deliveryId);
+      }
       if (context?.tbvideo) {
         if (result.status === "manual" && result.tbvideoAttempted === undefined)
           void reportTbvideo(tbvideoEvent, result);
@@ -1023,24 +1029,13 @@ export function useMediaDownload({
     archiveItems,
   });
 
+  const mobileBlobRescue = createMobileBlobRescue({ taskFor, getLocale, showToast, onMobileBlobActionsChange });
   const taskControls = createTaskControls({
-    videoStore,
-    showToast,
-    getLocale,
-    onRetryingFailedChange,
-    onCancellingAllChange,
-    loadStreaming,
-    taskFor,
-    pendingTaskActions,
-    deliveryTasks,
-    archiveRetries,
-    videoRetries,
-    fileTaskSelections,
-    sourceContexts,
-    selectionInFlight,
-    selectionBusyNotice,
-    downloadFile,
-    downloadSegments,
+    videoStore, showToast, getLocale, onRetryingFailedChange, onCancellingAllChange,
+    onReleaseRetainedBlob: mobileBlobRescue.releaseForDownload,
+    loadStreaming, taskFor, pendingTaskActions, deliveryTasks, archiveRetries,
+    videoRetries, fileTaskSelections, sourceContexts, selectionInFlight,
+    selectionBusyNotice, downloadFile, downloadSegments,
   });
 
   async function handleOpenDownloadFolder(id: number): Promise<void> {
@@ -1080,6 +1075,9 @@ export function useMediaDownload({
     restoreDownloads,
     downloadFile,
     handleOpenDownloadFolder,
+    mobileBlobActions: mobileBlobRescue.mobileBlobActions,
+    handleShareMobileDownload: mobileBlobRescue.handleShareMobileDownload,
+    handleResaveMobileDownload: mobileBlobRescue.handleResaveMobileDownload,
     ...publicActions,
     ...taskControls,
   };

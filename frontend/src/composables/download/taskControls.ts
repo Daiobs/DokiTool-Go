@@ -51,6 +51,7 @@ export function createTaskControls(deps: {
   getLocale?: () => string;
   onRetryingFailedChange?: (retrying: boolean) => void;
   onCancellingAllChange?: (cancelling: boolean) => void;
+  onReleaseRetainedBlob?: (id: number, deliveryId?: string) => void;
   loadStreaming: StreamingLoader;
   taskFor: (id: number) => DownloadTask | undefined;
   pendingTaskActions: Set<number>;
@@ -479,9 +480,22 @@ export function createTaskControls(deps: {
       return;
     if (
       task.observation ||
-      !["failed", "cancelled", "interrupted", "manual"].includes(task.status)
+      !(
+        ["failed", "cancelled", "interrupted", "manual"].includes(
+          task.status,
+        ) ||
+        (task.status === "completed" && task.transport === "browser_blob")
+      )
     )
       return;
+    if (task.status === "completed" && task.transport === "browser_blob") {
+      if (!triggerBrowserDownload(task.url, task.filename, true)) {
+        showToast(t("toast_popup_blocked_allow_retry"), "warning", 6000);
+        return;
+      }
+      showToast(t("toast_handed_off_browser"), "info", 5000);
+      return;
+    }
     task.abortController?.abort();
     if (!triggerBrowserDownload(task.url, task.filename, true)) {
       videoStore.updateDownload(id, {
@@ -580,6 +594,7 @@ export function createTaskControls(deps: {
         }
         if (!matchesSettledAttempt(task)) continue;
         if (task.deliveryId) deliveryTasks.delete(task.deliveryId);
+        deps.onReleaseRetainedBlob?.(task.id, task.deliveryId);
         archiveRetries.delete(task.id);
         videoRetries.delete(task.id);
         fileTaskSelections.delete(task.id);

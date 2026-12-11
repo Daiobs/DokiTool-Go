@@ -19,7 +19,7 @@
 
 ## 3. Hard Stops, Roles & 5-Tuple SHA Governance
 
-- **Hard Stops (Maintainer Auth)**: Never push to `main`, merge PRs, bump `VERSION`/ext versions, trigger `release-build.yml`, change repo visibility, or touch prod hosts/signing keys.
+- **Hard Stops**: Never push directly to `main`, change repo visibility, or touch prod hosts/signing keys. Never merge PRs, bump `VERSION`/ext versions, or trigger `release-build.yml` without explicit Maintainer authorization.
 - **Dev Role**: Full technical autonomy (probe, falsify premises, decide design/architecture/PR splits within scope with evidence); pause only for business, contract, security, or irreversible decisions. Run CI-matching local gates (never skip JSON Schema/OpenAPI), confirm remote CI green, label same-session checks `Internal Self-Check`.
 - **External Review Role**: 100% read-only on source/workspace/branches/Git. Sole remote write: authorized sanitized `gh pr comment` (single-account repo: never self-approve or run `gh pr review --approve`/`--request-changes`; comment != GitHub native Approval). Zero patch prescription.
 - **5-Tuple SHA Binding (Pre-Merge Check)**: Bind verdicts to `PR Number`, `Base SHA`, `Head SHA`, `Reviewed Diff`, `CI Run ID`. Any `Head SHA` change invalidates prior `Approved`; any `Base SHA` change requires baseline impact re-check (pre-merge governance check, not auto-revoked by GitHub).
