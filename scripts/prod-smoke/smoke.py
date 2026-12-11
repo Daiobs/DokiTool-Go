@@ -1223,6 +1223,54 @@ def _matches_parse_error_contract(
     return True, sanitize_text(err_msg)[:160]
 
 
+def _validate_direct_marker_platform_cfg(
+    plat_key: str,
+    cfg: dict[str, Any],
+) -> tuple[str, ...]:
+    """Validate optional excluded_host_suffixes in direct_marker_platforms fail-closed."""
+    raw = cfg.get("excluded_host_suffixes")
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise SmokeError(
+            f"invalid excluded_host_suffixes for direct_markers '{sanitize_text(plat_key)}': "
+            "must be a list of host suffixes"
+        )
+    cleaned: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise SmokeError(
+                f"invalid excluded_host_suffixes entry for direct_markers '{sanitize_text(plat_key)}': "
+                "entries must be non-empty strings"
+            )
+        suf = item.strip().lower().rstrip(".")
+        if not suf or any(ch.isspace() or ch in "/:\\@" for ch in suf) or suf in (".", "-"):
+            raise SmokeError(
+                f"invalid excluded_host_suffixes entry for direct_markers '{sanitize_text(plat_key)}': "
+                f"{sanitize_text(item)!r}"
+            )
+        cleaned.append(suf)
+    return tuple(cleaned)
+
+
+def _matches_excluded_host_suffix(host: str, excluded_suffixes: tuple[str, ...]) -> bool:
+    """Return True if host matches any configured excluded CDN host suffix."""
+    norm_host = host.lower().rstrip(".")
+    if not norm_host or not excluded_suffixes:
+        return False
+    for raw_suf in excluded_suffixes:
+        suf = raw_suf.strip().lower().rstrip(".")
+        if not suf:
+            continue
+        if suf.startswith((".", "-")):
+            if norm_host.endswith(suf) and len(norm_host) > len(suf):
+                return True
+        else:
+            if norm_host == suf or norm_host.endswith("." + suf):
+                return True
+    return False
+
+
 def load_samples(samples_path: Path, overrides: Iterable[str] = ()) -> dict[str, Any]:
     """Load samples.json and apply any --set-sample <key>=<url> overrides."""
     try:
@@ -1242,6 +1290,12 @@ def load_samples(samples_path: Path, overrides: Iterable[str] = ()) -> dict[str,
             for plat_key, entry in bucket.items():
                 if isinstance(entry, dict):
                     _validate_sample_server_parse_policy(str(plat_key), entry)
+
+    dm_cfg = config.get("direct_marker_platforms")
+    if isinstance(dm_cfg, dict):
+        for plat_key, entry in dm_cfg.items():
+            if isinstance(entry, dict):
+                _validate_direct_marker_platform_cfg(str(plat_key), entry)
 
     for entry in overrides:
         if "=" not in entry:
@@ -2197,11 +2251,13 @@ class SmokeRunner:
                 continue
             sample_key = str(cfg.get("sample_key") or plat)
             suffixes = tuple(str(s).lower() for s in cfg.get("expected_allowed_suffixes", []))
+            excluded_suffixes = _validate_direct_marker_platform_cfg(str(plat), cfg)
             require_all_https = bool(cfg.get("require_all_direct_https"))
 
             def make_assertion(
                 platform_name: str,
                 allowed_suffixes: tuple[str, ...],
+                excluded_host_suffixes: tuple[str, ...],
                 strict_https: bool,
             ) -> Callable[[dict[str, Any], list[str]], str]:
                 def _assert(payload: dict[str, Any], _hosts: list[str]) -> str:
@@ -2209,6 +2265,8 @@ class SmokeRunner:
                     variant_sources = 0
                     http_cleartext = 0
                     missing_marker = 0
+                    excluded_sources = 0
+                    excluded_marked_allowed = 0
                     for item in payload["data"]["items"]:
                         for raw_url, src_meta, loc in iter_item_media_urls(item):
                             if raw_url.startswith("/api/"):
@@ -2228,14 +2286,25 @@ class SmokeRunner:
                                     host.endswith(suf if suf.startswith(".") else "." + suf)
                                     for suf in allowed_suffixes
                                 )
-                                if scheme == "https" and matches_suffix:
-                                    if src_meta.get("browser_fetch") == "allowed":
-                                        allowed_sources += 1
-                                    else:
-                                        missing_marker += 1
+                                if scheme == "https":
+                                    if _matches_excluded_host_suffix(host, excluded_host_suffixes):
+                                        if src_meta.get("browser_fetch") == "allowed":
+                                            excluded_marked_allowed += 1
+                                        else:
+                                            excluded_sources += 1
+                                    elif matches_suffix:
+                                        if src_meta.get("browser_fetch") == "allowed":
+                                            allowed_sources += 1
+                                        else:
+                                            missing_marker += 1
                     if strict_https and http_cleartext > 0:
                         raise AssertionError(
                             f"{platform_name} returned {http_cleartext} http:// media URLs (expected 100% https://)"
+                        )
+                    if excluded_marked_allowed > 0:
+                        raise AssertionError(
+                            f"{platform_name} illegally marked browser_fetch='allowed' on "
+                            f"{excluded_marked_allowed} excluded CDN sources"
                         )
                     if missing_marker > 0:
                         raise AssertionError(
@@ -2246,7 +2315,13 @@ class SmokeRunner:
                             f"{platform_name} had 0 https:// sources with browser_fetch='allowed'"
                         )
                     https_note = ", 100% https" if strict_https else ""
-                    return f"browser_fetch=allowed on {allowed_sources}/{variant_sources} variant sources{https_note}"
+                    excluded_note = (
+                        f" ({excluded_sources} excluded withheld)" if excluded_sources > 0 else ""
+                    )
+                    return (
+                        f"browser_fetch=allowed on {allowed_sources}/{variant_sources} "
+                        f"variant sources{excluded_note}{https_note}"
+                    )
 
                 return _assert
 
@@ -2256,7 +2331,9 @@ class SmokeRunner:
                     group="direct_markers",
                     sample_key=sample_key,
                     expected_platform=plat,
-                    extra_assertion=make_assertion(plat, suffixes, require_all_https),
+                    extra_assertion=make_assertion(
+                        plat, suffixes, excluded_suffixes, require_all_https
+                    ),
                 )
             )
         if not results and self._selected_platform_set:
