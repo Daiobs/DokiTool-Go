@@ -25,6 +25,7 @@ const props = defineProps({
   retryCooldownSeconds: { type: Number, default: 0 },
   platformMismatch: { type: Boolean, default: false },
   extensionAction: { type: String, default: '' },
+  desktopExtensionGuide: { type: Boolean, default: false },
   locale: String,
   currentPlatform: String,
   landingContent: { type: Object, default: null },
@@ -227,7 +228,9 @@ const errorGuidance = computed(() => {
   })
   if (
     props.isMobile &&
-    (props.extensionAction === 'install' || props.extensionAction === 'upgrade')
+    (props.extensionAction === 'install' ||
+      props.extensionAction === 'upgrade' ||
+      props.desktopExtensionGuide)
   ) {
     return {
       ...base,
@@ -457,6 +460,7 @@ const selectPlatform = (tab) => {
                   extensionAction === 'install' ||
                   extensionAction === 'upgrade' ||
                   parseErrorCode === 'HELPER_REQUIRED' ||
+                  (isMobile && desktopExtensionGuide) ||
                   (errorGuidance?.retryRecommended && safeOriginalErrorUrl) ||
                   (errorGuidance?.openOriginalRecommended && safeOriginalErrorUrl)
                 "
@@ -477,7 +481,8 @@ const selectPlatform = (tab) => {
                   v-else-if="
                     extensionAction === 'install' ||
                     extensionAction === 'upgrade' ||
-                    parseErrorCode === 'HELPER_REQUIRED'
+                    parseErrorCode === 'HELPER_REQUIRED' ||
+                    (isMobile && desktopExtensionGuide)
                   "
                   type="button"
                   data-testid="parse-error-extension-btn"

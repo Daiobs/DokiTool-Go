@@ -806,15 +806,36 @@ async function handleSendAllToExtension(): Promise<void> {
         5500,
       );
       emit("open-extension");
-    } else if (skippedInFlight > 0 && totalSkipped === 0) {
-      emit(
-        "show-toast",
-        isEn.value
-          ? "All selected resources are already downloading in the queue."
-          : "当前条目均已在下载队列中，无需重复提交。",
-        "info",
-        4000,
-      );
+    } else if (skippedInFlight > 0) {
+      if (totalSkipped > 0) {
+        const skipDetail = formatPartialSkipDetails(
+          {
+            skippedLivePhotos,
+            skippedUnavailable,
+            skippedDeferred,
+            skippedExtensionRequired,
+            skippedUnsupported,
+          },
+          isEn.value,
+        );
+        emit(
+          "show-toast",
+          isEn.value
+            ? `${skippedInFlight} resource(s) are already downloading in the queue; skipped ${skipDetail}.`
+            : `${skippedInFlight} 项资源已在下载队列中；已跳过 ${skipDetail}。`,
+          "info",
+          5500,
+        );
+      } else {
+        emit(
+          "show-toast",
+          isEn.value
+            ? "All selected resources are already downloading in the queue."
+            : "当前条目均已在下载队列中，无需重复提交。",
+          "info",
+          4000,
+        );
+      }
     } else {
       emit(
         "show-toast",

@@ -408,6 +408,17 @@ const isActiveRefererProtectedVideo = computed(() =>
       currentItem.value?.type === "video",
   ),
 );
+const isActiveRefererProtectedWhitelisted = computed(() => {
+  if (!isActiveRefererProtectedVideo.value || target.value?.kind !== "file") {
+    return false;
+  }
+  return inspectDirectFileExtensionTraits({
+    routes: target.value.routes,
+    source: target.value.source,
+    context,
+    item: currentItem.value,
+  }).whitelistedForExtension;
+});
 const activePreviewResolution = computed(() => {
   if (isYouTubeHelperBlocked.value || isActiveRefererProtectedVideo.value) {
     return { url: "", isCompatibleFallbackPreview: false, previewVariant: null, previewHasAudio: true };
@@ -882,10 +893,12 @@ const preActionDeliveryHint = computed(() => {
   }
   const entry = activeExecutionPlan.value;
   if (!entry?.plan.preActionNotice) return "";
-  // Referer-protected video already displays dedicated CTA/notice via isActiveRefererProtectedVideo
+  // Whitelisted referer-protected video already displays dedicated extension CTA/notice
+  // via isActiveRefererProtectedVideo; non-whitelisted hosts must surface the allowlist notice.
   if (
     entry.plan.preActionNotice === "extension_direct_required" &&
-    isActiveRefererProtectedVideo.value
+    isActiveRefererProtectedVideo.value &&
+    isActiveRefererProtectedWhitelisted.value
   ) {
     return "";
   }
@@ -1082,7 +1095,9 @@ const isTargetBlocked = computed(
     (!target.value ||
       target.value.kind === "unsupported" ||
       target.value.kind === "unavailable" ||
-      target.value.kind === "invalid"),
+      target.value.kind === "invalid" ||
+      (isActiveRefererProtectedVideo.value &&
+        !isActiveRefererProtectedWhitelisted.value)),
 );
 const needsQualitySelection = computed(
   () =>
@@ -1104,6 +1119,11 @@ const targetMessage = computed(() => {
       : "请先安装并启用 DokiTool Chrome 官方扩展后再下载";
   }
   if (isActiveRefererProtectedVideo.value) {
+    if (!isActiveRefererProtectedWhitelisted.value) {
+      return props.locale === "en"
+        ? "This Referer-protected CDN host is outside the extension download allowlist — copy the link or open the original post instead."
+        : "该防盗链媒体域名不在官方扩展下载白名单内，请复制直链或打开原作品保存。";
+    }
     return t(
       props.locale,
       isExtensionConnected.value
@@ -1172,7 +1192,11 @@ const playerQualityTagText = computed(() => {
   );
 });
 const primaryDownloadLabel = computed(() => {
-  if (isActiveRefererProtectedVideo.value && !needsQualitySelection.value) {
+  if (
+    isActiveRefererProtectedVideo.value &&
+    isActiveRefererProtectedWhitelisted.value &&
+    !needsQualitySelection.value
+  ) {
     if (!isExtensionConnected.value && effectiveIsMobile.value) {
       return props.locale === "en"
         ? "Desktop Extension Required"
@@ -1497,7 +1521,11 @@ const handlePrimaryDownloadClick = () => {
     openQualityPicker(true);
     return;
   }
-  if (isActiveRefererProtectedVideo.value && !isExtensionConnected.value) {
+  if (
+    isActiveRefererProtectedVideo.value &&
+    isActiveRefererProtectedWhitelisted.value &&
+    !isExtensionConnected.value
+  ) {
     emit("open-extension");
     return;
   }
@@ -1746,7 +1774,7 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
           :is-active-you-tube-split-video="isActiveYouTubeSplitVideo"
           :is-active-you-tube-audio-only="isActiveYouTubeAudioOnly"
           :is-active-extension-dash-mux="isActiveExtensionDashMux"
-          :is-active-referer-protected-video="isActiveRefererProtectedVideo"
+          :is-active-referer-protected-video="isActiveRefererProtectedWhitelisted"
           :is-extension-connected="isExtensionConnected"
           :is-you-tube-helper-blocked="isYouTubeHelperBlocked"
           :is-target-blocked="isTargetBlocked"

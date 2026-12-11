@@ -304,7 +304,8 @@ export function useVideoParser(options: {
     retryCooldownSeconds = shallowRef(0),
     currentPlatform = shallowRef("all"),
     platformMismatchDetected = shallowRef(false),
-    extensionErrorAction = shallowRef<"" | "install" | "upgrade">("");
+    extensionErrorAction = shallowRef<"" | "install" | "upgrade">(""),
+    desktopExtensionGuide = shallowRef(false);
 
   const parseError = computed<string>({
     get() {
@@ -427,6 +428,7 @@ export function useVideoParser(options: {
     parseStatusText.value = "";
     platformMismatchDetected.value = false;
     extensionErrorAction.value = "";
+    desktopExtensionGuide.value = false;
     videoStore.clearResult();
   };
   watch([inputUrl, currentPlatform], invalidate, { flush: "sync" });
@@ -503,6 +505,7 @@ export function useVideoParser(options: {
         if (typeof meta?.retryable === "boolean") {
           parseErrorRetryable.value = meta.retryable;
         }
+        desktopExtensionGuide.value = Boolean(meta?.desktopExtensionGuide);
         if (meta?.localized) {
           parseErrorSource.value = {
             kind: "bilingual",
@@ -581,6 +584,7 @@ export function useVideoParser(options: {
         if (typeof meta?.retryable === "boolean") {
           parseErrorRetryable.value = meta.retryable;
         }
+        desktopExtensionGuide.value = Boolean(meta?.desktopExtensionGuide);
         if (meta?.localized) {
           parseErrorSource.value = {
             kind: "bilingual",
@@ -627,6 +631,7 @@ export function useVideoParser(options: {
     parseStatusText.value = "";
     platformMismatchDetected.value = false;
     extensionErrorAction.value = "";
+    desktopExtensionGuide.value = false;
     parseButton.setLoading(true);
     try {
       if (currentPlatform.value !== "all") {
@@ -1019,6 +1024,7 @@ export function useVideoParser(options: {
     currentPlatform,
     platformMismatchDetected,
     extensionErrorAction,
+    desktopExtensionGuide,
     parseButton,
     parseVideo,
     switchToAllAndRetry,

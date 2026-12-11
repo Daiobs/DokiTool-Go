@@ -418,6 +418,7 @@ test("Area A4: Mobile YouTube & TikTok preserve HELPER_REQUIRED / UPSTREAM_BLOCK
   }
 });
 
+
 test("Area A5: BatchParsePage UI disables unavailable cards, discloses skipped Live Photos honestly, and discloses omitted/protected export links", async () => {
   const BatchParsePage = await loadSfc(
     new URL("../src/components/BatchParsePage.vue", import.meta.url),
@@ -1524,14 +1525,16 @@ test("Round 2 [212-P1-3]: HeroSection mobile preserves DRM, fb.watch, geo, zero-
   assert.doesNotMatch(douyinHtml, /cooperative parsing requires desktop Chrome/i);
   assert.doesNotMatch(douyinHtml, /Chrome MV3 extension/i);
 
-  // 6) Cooperative TikTok with extensionAction="install" DOES show mobile desktop Chrome/Edge guidance
+  // 6) Cooperative mobile TikTok (runtime state: extensionAction="", desktopExtensionGuide=true) shows mobile desktop Chrome/Edge guidance + guide button
   const tiktokHtml = await renderMobileHero({
     inputUrl: "https://www.tiktok.com/@demo/video/7400000000000000001",
-    parseError: "Server egress blocked",
+    parseError: "Server-side TikTok access is currently restricted. Cooperative TikTok parsing requires the desktop Chrome/Edge DokiTool extension.",
     parseErrorRetryable: false,
-    extensionAction: "install",
+    extensionAction: "",
+    desktopExtensionGuide: true,
   });
   assert.match(tiktokHtml, /desktop Chrome\/Edge/i);
+  assert.match(tiktokHtml, /data-testid="parse-error-extension-btn"/);
 });
 
 test("Round 2 [212-P1-4], [212-P2-3] & [212-P2-6]: executionPlanner precedence/unwhitelisted guard & ResultSection mux-only default:null + mobile ZIP notice", async () => {
@@ -1723,8 +1726,21 @@ test("Round 2 [212-P1-4], [212-P2-3] & [212-P2-6]: executionPlanner precedence/u
         }),
     }),
   );
+  assert.match(unwlHtml, /data-preaction-delivery-hint/);
+  assert.match(unwlHtml, /outside the extension download allowlist/i);
   assert.doesNotMatch(unwlHtml, /Upgrade extension/i);
   assert.doesNotMatch(unwlHtml, /upgrade your DokiTool Chrome extension/i);
+  assert.doesNotMatch(unwlHtml, /Download via Extension/i);
+  assert.doesNotMatch(unwlHtml, /Install Chrome Extension/i);
+
+  // Also verify /batch/ analyzeBatchMedia never marks non-whitelisted browser_fetch:blocked as requiresExtension
+  const unwlBatch = analyzeBatchMedia(unwhitelistedMedia, {
+    extensionConnected: true,
+    extensionVersion: "0.1.19",
+    extensionCapabilities: ["dash_mux", "direct_download", "hls_download"],
+  });
+  assert.equal(unwlBatch.requiresExtension, false);
+  assert.equal(unwlBatch.deliveryMode, "unavailable");
 
   // 3c) [212-P2-6] Mobile multi-image CORS-blocked album shows desktop Chrome/Edge mobile copy
   const pinGallery = {
@@ -1904,6 +1920,520 @@ test("Round 2 [212-P2-1], [212-P2-2] & [212-P2-4]: album parity & single toast, 
       assert.equal(it.desktopExtensionGuide, true, `mobile ${it.platform} item must set desktopExtensionGuide=true`);
     }
   } finally {
+    if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
+    else delete globalThis.navigator;
+  }
+});
+
+test("Round 3 [212-P1-1 Residual] & [212-R2-P1-1]: warm-ping enqueue fallback blocks silent split video, and download-drawer retry preserves task card + toast + retry handle", async () => {
+  const igSplitVideoUrl = "https://scontent-lax3-1.cdninstagram.com/v/t50.2886-16/r3-split-hd.mp4";
+  const igSplitAudioUrl = "https://scontent-lax3-1.cdninstagram.com/v/t50.2886-16/r3-split-audio.m4a";
+  const directImgUrl = "https://pbs.twimg.com/media/r3-img.jpg";
+
+  const mixedSplitMedia = {
+    platform: "instagram",
+    content_id: "ig-r3-1",
+    title: "IG R3 Split Mix",
+    source_url: "https://www.instagram.com/p/r3demo/",
+    default_item_id: "v-split",
+    attachments: [
+      {
+        id: "mux-audio-v-split",
+        role: "background_audio",
+        title: "Original Audio",
+        resource: {
+          id: "aud-1",
+          role: "audio",
+          metadata: { extension: "m4a", mime_type: "audio/mp4", audio_codec: "mp4a.40.2" },
+          delivery: {
+            kind: "file",
+            sources: [{ id: "sa1", url: igSplitAudioUrl, access: "direct", browser_fetch: "allowed" }],
+          },
+        },
+      },
+    ],
+    items: [
+      {
+        id: "v-split",
+        index: 1,
+        type: "video",
+        state: "ready",
+        default: { variant_id: "vv-720", source_id: "sv1", url: igSplitVideoUrl },
+        variants: [
+          {
+            id: "vv-720",
+            state: "ready",
+            label: "720p",
+            metadata: { extension: "mp4", mime_type: "video/mp4", height: 720, has_audio: false },
+            delivery: {
+              kind: "file",
+              sources: [{ id: "sv1", url: igSplitVideoUrl, access: "direct", browser_fetch: "allowed" }],
+            },
+          },
+        ],
+      },
+      {
+        id: "img-2",
+        index: 2,
+        type: "image",
+        state: "ready",
+        default: { variant_id: "vi-2", source_id: "si2", url: directImgUrl },
+        variants: [
+          {
+            id: "vi-2",
+            state: "ready",
+            label: "orig",
+            metadata: { extension: "jpg", mime_type: "image/jpeg" },
+            delivery: {
+              kind: "file",
+              sources: [{ id: "si2", url: directImgUrl, access: "direct", browser_fetch: "allowed" }],
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  const biliMuxWork = {
+    platform: "bilibili",
+    content_id: "BV1r3mux",
+    title: "Bili R3 Mux",
+    source_url: "https://www.bilibili.com/video/BV1r3mux",
+    default_item_id: "p1",
+    items: [
+      {
+        id: "p1",
+        index: 1,
+        type: "video",
+        state: "ready",
+        default: { variant_id: "mux-1080" },
+        variants: [
+          {
+            id: "mux-1080",
+            state: "ready",
+            label: "1080p",
+            metadata: { extension: "mp4", height: 1080, has_audio: true },
+            delivery: {
+              kind: "mux",
+              output_container: "mp4",
+              resources: [
+                { id: "v", role: "video", delivery: { kind: "file", sources: [{ id: "vs", url: "https://upos-sz-mirrorcos.bilivideo.com/r3-v.m4s" }] } },
+                { id: "a", role: "audio", delivery: { kind: "file", sources: [{ id: "as", url: "https://upos-sz-mirrorcos.bilivideo.com/r3-a.m4s" }] } },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  const prevChrome = globalThis.chrome;
+  const prevFetch = globalThis.fetch;
+  const fetchedUrls = [];
+  let pingConnected = true;
+  let enqueueMode = "fail_unavail"; // "ok" | "fail_unavail" | "fail_timeout"
+  let statusMode = "failed"; // "failed" | "completed"
+  let taskCounter = 0;
+
+  globalThis.fetch = async (input) => {
+    const url = typeof input === "string" ? input : String(input?.url || "");
+    fetchedUrls.push(url);
+    return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), {
+      status: 200,
+      headers: { "content-type": "image/jpeg", "content-length": "4" },
+    });
+  };
+  globalThis.chrome = {
+    runtime: {
+      lastError: null,
+      sendMessage(_extId, msg, cb) {
+        if (msg.type === "WEB_EXT_PING") {
+          if (!pingConnected) {
+            cb({ ok: false, error: "disconnected" });
+            return;
+          }
+          cb({
+            ok: true,
+            data: {
+              version: "0.1.19",
+              extensionId: "ihamkldlkdibleacagiejklpfofapkpo",
+              capabilities: ["dash_mux", "direct_download", "hls_download"],
+            },
+          });
+          return;
+        }
+        if (msg.type === "WEB_EXT_ENQUEUE_MEDIA") {
+          if (enqueueMode === "fail_unavail") {
+            cb({ ok: false, code: "EXTENSION_UNAVAILABLE", error: "sw asleep" });
+            return;
+          }
+          if (enqueueMode === "fail_timeout") {
+            cb({ ok: false, code: "BRIDGE_TIMEOUT", error: "timed out" });
+            return;
+          }
+          taskCounter += 1;
+          cb({ ok: true, data: { taskId: `r3-task-${taskCounter}` } });
+          return;
+        }
+        if (msg.type === "WEB_EXT_GET_TASK_STATUS") {
+          if (statusMode === "failed") {
+            cb({ ok: true, data: { status: "failed", phase: "failed", error: "transient cdn drop" } });
+          } else {
+            cb({ ok: true, data: { status: "completed", phase: "completed", progress: 100 } });
+          }
+          return;
+        }
+        cb({ ok: false, error: "unexpected" });
+      },
+    },
+  };
+
+  try {
+    // 1) [212-P1-1 Residual] /batch/ mixedSplitMedia: ping succeeds (warm cache) -> WEB_EXT_ENQUEUE_MEDIA returns EXTENSION_UNAVAILABLE -> MUST NOT fetch silent split video!
+    invalidateExtensionPingCache();
+    const store1 = makeRealDownloadStore();
+    const sel1 = useVideoSelection({ videoStore: store1 });
+    const dl1 = useMediaDownload({
+      videoStore: store1,
+      selection: sel1,
+      resolveItem: async (it) => it,
+      showToast: () => {},
+    });
+    const analysis1 = analyzeBatchMedia(mixedSplitMedia, {
+      extensionConnected: true,
+      extensionCapabilities: ["dash_mux", "direct_download"],
+    });
+    let outcome1 = null;
+    await dl1.downloadExternalMedia(mixedSplitMedia, {
+      selection: analysis1.primarySelection,
+      itemSelections: analysis1.itemSelections,
+      preferExtensionDirect: true,
+      onOutcome: (o) => {
+        outcome1 = o;
+      },
+    });
+    assert.equal(
+      fetchedUrls.some((u) => u.includes("r3-split-hd.mp4")),
+      false,
+      "warm-ping enqueue fallback must NEVER download unmerged silent split video",
+    );
+    assert.equal(outcome1.skippedExtensionRequiredCount, 1);
+    assert.equal(outcome1.skippedUnsupportedCount, 0);
+
+    // 2) [212-P1-1 Residual] & [212-R2-P1-1] Homepage split-mux task fails -> drawer retry under BRIDGE_TIMEOUT (warm ping) AND under disconnected extension -> never downloads silent video, NEVER deletes card, preserves retry handle!
+    fetchedUrls.length = 0;
+    invalidateExtensionPingCache();
+    pingConnected = true;
+    enqueueMode = "ok";
+    statusMode = "failed";
+    const store2 = makeRealDownloadStore(mixedSplitMedia);
+    const sel2 = useVideoSelection({ videoStore: store2 });
+    sel2.reset();
+    const toasts2 = [];
+    let reqExt2 = 0;
+    const dl2 = useMediaDownload({
+      videoStore: store2,
+      selection: sel2,
+      resolveItem: async (it) => it,
+      showToast: (msg, type) => toasts2.push({ msg, type }),
+      onRequireExtension: () => {
+        reqExt2 += 1;
+      },
+    });
+    await dl2.downloadMainVideo();
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(store2.downloads.length, 1);
+    assert.equal(store2.downloads[0].status, "failed");
+    const splitTaskId = store2.downloads[0].id;
+
+    // 2a) Retry while ping cache warm, enqueue returns BRIDGE_TIMEOUT -> blocked, card KEPT, toast + onRequireExtension fired, 0 silent fetch!
+    toasts2.length = 0;
+    reqExt2 = 0;
+    enqueueMode = "fail_timeout";
+    await dl2.handleRetryDownload(splitTaskId, false);
+    assert.equal(fetchedUrls.some((u) => u.includes("r3-split-hd.mp4")), false);
+    assert.equal(store2.downloads.length, 1, "drawer retry must NEVER delete split-mux task card");
+    assert.equal(store2.downloads[0].status, "failed");
+    assert.ok(toasts2.length >= 1, "drawer retry must surface toast");
+    assert.ok(reqExt2 >= 1, "drawer retry must trigger onRequireExtension");
+
+    // 2b) Retry while extension fully disconnected -> card STILL kept, toast + onRequireExtension fired!
+    toasts2.length = 0;
+    reqExt2 = 0;
+    pingConnected = false;
+    invalidateExtensionPingCache();
+    await dl2.handleRetryDownload(splitTaskId, false);
+    assert.equal(store2.downloads.length, 1, "disconnected drawer retry must NEVER delete split-mux card");
+    assert.equal(store2.downloads[0].status, "failed");
+    assert.ok(toasts2.length >= 1);
+    assert.ok(reqExt2 >= 1);
+
+    // 2c) Reconnect extension -> retry handle is STILL intact and succeeds!
+    pingConnected = true;
+    enqueueMode = "ok";
+    statusMode = "completed";
+    invalidateExtensionPingCache();
+    await dl2.handleRetryDownload(splitTaskId, false);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(store2.downloads[0].status, "completed");
+
+    // 3) [212-R2-P1-1] /batch/ mux task in download drawer -> fails -> extension disconnects -> drawer retry MUST keep card, emit toast + onRequireExtension, and succeed after reconnect!
+    pingConnected = true;
+    enqueueMode = "ok";
+    statusMode = "failed";
+    invalidateExtensionPingCache();
+    const store3 = makeRealDownloadStore();
+    const sel3 = useVideoSelection({ videoStore: store3 });
+    const toasts3 = [];
+    let reqExt3 = 0;
+    const dl3 = useMediaDownload({
+      videoStore: store3,
+      selection: sel3,
+      resolveItem: async (it) => it,
+      showToast: (msg, type) => toasts3.push({ msg, type }),
+      onRequireExtension: () => {
+        reqExt3 += 1;
+      },
+    });
+    const biliAnalysis = analyzeBatchMedia(biliMuxWork, {
+      extensionConnected: true,
+      extensionCapabilities: ["dash_mux", "direct_download"],
+    });
+    const sentBili = await dl3.downloadExternalMedia(biliMuxWork, {
+      selection: biliAnalysis.primarySelection,
+      itemSelections: biliAnalysis.itemSelections,
+      preferExtensionDirect: true,
+      extensionOnly: true,
+    });
+    assert.equal(sentBili, true);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(store3.downloads.length, 1);
+    assert.equal(store3.downloads[0].status, "failed");
+    const biliTaskId = store3.downloads[0].id;
+
+    // Disconnect extension and retry from download drawer
+    toasts3.length = 0;
+    reqExt3 = 0;
+    pingConnected = false;
+    invalidateExtensionPingCache();
+    await dl3.handleRetryDownload(biliTaskId, false);
+    assert.equal(store3.downloads.length, 1, "retrying /batch/ extension task when disconnected must NEVER delete card");
+    assert.equal(store3.downloads[0].status, "failed");
+    assert.ok(toasts3.length >= 1, "retrying /batch/ extension task must show toast");
+    assert.ok(reqExt3 >= 1, "retrying /batch/ extension task must trigger onRequireExtension");
+
+    // Reconnect and retry again -> succeeds!
+    pingConnected = true;
+    statusMode = "completed";
+    invalidateExtensionPingCache();
+    await dl3.handleRetryDownload(biliTaskId, false);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(store3.downloads[0].status, "completed");
+  } finally {
+    globalThis.chrome = prevChrome;
+    globalThis.fetch = prevFetch;
+    invalidateExtensionPingCache();
+  }
+});
+
+test("Round 3 [212-P2-5], [212-P2-4] & [212-R2-P2-2]: non-mux extensionOnly disconnect classification, WeakMap concurrency isolation, mobile retry guide reset, and backend ZH error fallback", async () => {
+  // 1) [212-P2-5] Non-mux whitelisted extensionOnly disconnects classify as skippedExtensionRequiredCount (never skippedUnsupportedCount), while truly unwhitelisted stays skippedUnsupportedCount
+  const prevChrome = globalThis.chrome;
+  globalThis.chrome = undefined;
+  try {
+    invalidateExtensionPingCache();
+    const store = makeRealDownloadStore();
+    const sel = useVideoSelection({ videoStore: store });
+    const dl = useMediaDownload({
+      videoStore: store,
+      selection: sel,
+      resolveItem: async (it) => it,
+      showToast: () => {},
+    });
+
+    // 1a) Whitelisted direct file (Douyin CDN) with extensionOnly while disconnected -> skippedExtensionRequiredCount = 1
+    const whitelistedDirect = {
+      platform: "douyin",
+      content_id: "dy-wl-1",
+      title: "Douyin Direct",
+      default_item_id: "v1",
+      items: [
+        {
+          id: "v1",
+          type: "video",
+          state: "ready",
+          default: { variant_id: "vv1", source_id: "s1", url: "https://v26-web.douyinvod.com/demo.mp4" },
+          variants: [{ id: "vv1", state: "ready", delivery: { kind: "file", sources: [{ id: "s1", url: "https://v26-web.douyinvod.com/demo.mp4", access: "direct", browser_fetch: "allowed" }] } }],
+        },
+      ],
+    };
+    let outDirect = null;
+    await dl.downloadExternalMedia(whitelistedDirect, { extensionOnly: true, preferExtensionDirect: true, onOutcome: (o) => { outDirect = o; } });
+    assert.equal(outDirect.skippedExtensionRequiredCount, 1);
+    assert.equal(outDirect.skippedUnsupportedCount, 0);
+
+    // 1b) Whitelisted referer-blocked direct file (Weibo CDN) -> skippedExtensionRequiredCount = 1
+    const whitelistedBlocked = {
+      platform: "weibo",
+      content_id: "wb-blk-1",
+      title: "Weibo Blocked",
+      default_item_id: "v1",
+      items: [
+        {
+          id: "v1",
+          type: "video",
+          state: "ready",
+          default: { variant_id: "vv1", source_id: "s1", url: "https://f.video.weibocdn.com/demo.mp4" },
+          variants: [{ id: "vv1", state: "ready", delivery: { kind: "file", sources: [{ id: "s1", url: "https://f.video.weibocdn.com/demo.mp4", access: "direct", browser_fetch: "blocked" }] } }],
+        },
+      ],
+    };
+    let outBlocked = null;
+    await dl.downloadExternalMedia(whitelistedBlocked, { extensionOnly: true, preferExtensionDirect: true, onOutcome: (o) => { outBlocked = o; } });
+    assert.equal(outBlocked.skippedExtensionRequiredCount, 1);
+    assert.equal(outBlocked.skippedUnsupportedCount, 0);
+
+    // 1c) Whitelisted single-stream HLS (video.twimg.com) -> skippedExtensionRequiredCount = 1
+    const whitelistedHls = {
+      platform: "x",
+      content_id: "x-hls-1",
+      title: "X HLS",
+      default_item_id: "v1",
+      items: [
+        {
+          id: "v1",
+          type: "video",
+          state: "ready",
+          default: { variant_id: "vh1" },
+          variants: [{ id: "vh1", state: "ready", delivery: { kind: "hls", scope: "single", sources: [{ id: "sh1", url: "https://video.twimg.com/ext_tw_video/1/pl/master.m3u8", access: "direct" }] } }],
+        },
+      ],
+    };
+    let outHls = null;
+    await dl.downloadExternalMedia(whitelistedHls, { extensionOnly: true, preferExtensionDirect: true, onOutcome: (o) => { outHls = o; } });
+    assert.equal(outHls.skippedExtensionRequiredCount, 1);
+    assert.equal(outHls.skippedUnsupportedCount, 0);
+
+    // 1d) Truly non-whitelisted CDN -> skippedUnsupportedCount = 1, skippedExtensionRequiredCount = 0
+    const nonWhitelisted = {
+      platform: "ytgeneric",
+      content_id: "nonwl-1",
+      title: "Other CDN",
+      default_item_id: "v1",
+      items: [
+        {
+          id: "v1",
+          type: "video",
+          state: "ready",
+          default: { variant_id: "vv1", source_id: "s1", url: "https://obscure-cdn.example.org/video.mp4" },
+          variants: [{ id: "vv1", state: "ready", delivery: { kind: "file", sources: [{ id: "s1", url: "https://obscure-cdn.example.org/video.mp4", access: "direct", browser_fetch: "allowed" }] } }],
+        },
+      ],
+    };
+    let outNonWl = null;
+    await dl.downloadExternalMedia(nonWhitelisted, { extensionOnly: true, preferExtensionDirect: true, onOutcome: (o) => { outNonWl = o; } });
+    assert.equal(outNonWl.skippedUnsupportedCount, 1);
+    assert.equal(outNonWl.skippedExtensionRequiredCount, 0);
+    assert.equal(store.downloads.length, 0);
+
+    // 1e) [212-R2-P2-2] Concurrent Promise.all WeakMap isolation: interleaved rejections never clobber each other
+    let concWl = null;
+    let concNonWl = null;
+    await Promise.all([
+      dl.downloadExternalMedia(whitelistedDirect, { extensionOnly: true, preferExtensionDirect: true, onOutcome: (o) => { concWl = o; } }),
+      dl.downloadExternalMedia(nonWhitelisted, { extensionOnly: true, preferExtensionDirect: true, onOutcome: (o) => { concNonWl = o; } }),
+    ]);
+    assert.equal(concWl.skippedExtensionRequiredCount, 1);
+    assert.equal(concWl.skippedUnsupportedCount, 0);
+    assert.equal(concNonWl.skippedUnsupportedCount, 1);
+    assert.equal(concNonWl.skippedExtensionRequiredCount, 0);
+  } finally {
+    globalThis.chrome = prevChrome;
+    invalidateExtensionPingCache();
+  }
+
+  // 2) [212-P2-4] Mobile TikTok retry turning into CONTENT_UNAVAILABLE clears desktopExtensionGuide + [212-R2-P2-2] ZH fallback & homepage useVideoParser propagation!
+  const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const origFetch = globalThis.fetch;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) Mobile/15E148 Safari/604.1", maxTouchPoints: 5 },
+  });
+  try {
+    const locale = ref("en");
+    let clock = 1000;
+    let attempt = 0;
+    const batch = useBatchParser({
+      locale,
+      extensionState: ref({ connected: false, version: "", extensionId: "", capabilities: [], useSaveFilePicker: false }),
+      pacer: createRateLimitPacer({ interItemGapMs: 0, now: () => clock, sleep: async (ms) => { clock += ms; } }),
+      now: () => clock,
+      pingExtension: async () => ({ connected: false, version: "", extensionId: "", capabilities: [], useSaveFilePicker: false }),
+      fetchParse: async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          throw Object.assign(new Error("Upstream blocked"), { code: "UPSTREAM_BLOCKED", status: 403 });
+        }
+        throw Object.assign(new Error("Content unavailable"), { code: "CONTENT_UNAVAILABLE", status: 404 });
+      },
+    });
+    batch.startBatch("https://www.tiktok.com/@demo/video/7400000000000000001");
+    for (let i = 0; i < 60 && batch.isRunning.value; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const tkItem = batch.items.value[0];
+    assert.equal(tkItem.errorCode, "UPSTREAM_BLOCKED");
+    assert.equal(tkItem.desktopExtensionGuide, true);
+
+    // Retry -> now fails with CONTENT_UNAVAILABLE in catch branch -> desktopExtensionGuide MUST be cleared!
+    batch.retryItem(tkItem.id);
+    for (let i = 0; i < 60 && batch.isRunning.value; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(tkItem.errorCode, "CONTENT_UNAVAILABLE");
+    assert.equal(tkItem.desktopExtensionGuide, false, "retrying into unrelated CONTENT_UNAVAILABLE must clear stale desktopExtensionGuide");
+    assert.equal(tkItem.extensionAction, "");
+
+    // Switch locale en -> zh-CN: CONTENT_UNAVAILABLE maps cleanly to Chinese fallback!
+    locale.value = "zh-CN";
+    await nextTick();
+    assert.equal(CJK_RE.test(tkItem.errorMessage), true, `expected ZH fallback for CONTENT_UNAVAILABLE, got: ${tkItem.errorMessage}`);
+
+    // 2b) Homepage useVideoParser mobile TikTok runtime propagation + reset on non-extension error
+    let parseStep = 0;
+    globalThis.fetch = async () => {
+      parseStep += 1;
+      if (parseStep === 1) {
+        return new Response(
+          JSON.stringify({ schema_version: "1.0", code: "UPSTREAM_BLOCKED", message: "Upstream blocked" }),
+          { status: 403, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ schema_version: "1.0", code: "CONTENT_UNAVAILABLE", message: "Not found" }),
+        { status: 404, headers: { "content-type": "application/json" } },
+      );
+    };
+    const hpLocale = ref("en");
+    const hpStore = reactive({ resultData: null, resultVersion: 0, setResult(m) { this.resultData = m; }, clearResult() { this.resultData = null; } });
+    const hpParser = useVideoParser({
+      videoStore: hpStore,
+      locale: hpLocale,
+      showToast: () => {},
+      pingExtension: async () => ({ connected: false, version: "", extensionId: "", capabilities: [], useSaveFilePicker: false }),
+    });
+    hpParser.inputUrl.value = "https://www.tiktok.com/@demo/video/7400000000000000001";
+    await hpParser.parseVideo();
+    assert.equal(hpParser.parseErrorCode.value, "UPSTREAM_BLOCKED");
+    assert.equal(hpParser.extensionErrorAction.value, "");
+    assert.equal(hpParser.desktopExtensionGuide.value, true, "homepage mobile TikTok must expose desktopExtensionGuide=true");
+
+    hpParser.inputUrl.value = "https://v.douyin.com/removed-clip/";
+    await hpParser.parseVideo();
+    assert.equal(hpParser.parseErrorCode.value, "CONTENT_UNAVAILABLE");
+    assert.equal(hpParser.desktopExtensionGuide.value, false, "non-extension error must reset desktopExtensionGuide=false");
+  } finally {
+    globalThis.fetch = origFetch;
     if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
     else delete globalThis.navigator;
   }

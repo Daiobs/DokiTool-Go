@@ -1264,6 +1264,8 @@ export function useBatchParser(options: UseBatchParserOptions) {
       item.errorLocalized = undefined;
       item.errorRawMessage = rawMsg || undefined;
       item.errorMessage = localized;
+      item.extensionAction = "";
+      item.desktopExtensionGuide = false;
     } finally {
       syncActiveItemId(currentRun);
     }
@@ -1453,6 +1455,7 @@ export function useBatchParser(options: UseBatchParserOptions) {
     target.errorStatus = undefined;
     target.errorRetryable = undefined;
     target.extensionAction = "";
+    target.desktopExtensionGuide = false;
     if (!isRunning.value) {
       const currentRun = ++runSeq;
       void drainQueue(currentRun);
@@ -1479,6 +1482,7 @@ export function useBatchParser(options: UseBatchParserOptions) {
         item.errorStatus = undefined;
         item.errorRetryable = undefined;
         item.extensionAction = "";
+        item.desktopExtensionGuide = false;
         count++;
       }
     }
@@ -1510,11 +1514,16 @@ export function useBatchParser(options: UseBatchParserOptions) {
     HELPER_REQUIRED: "该平台需使用桌面端 Chrome 官方扩展解析",
     UPSTREAM_BLOCKED: "上游平台访问受限，请稍后重试或打开原链接",
     UPSTREAM_TIMEOUT: "解析请求超时，请重试",
+    UPSTREAM_ERROR: "上游平台返回异常，请稍后重试",
     RATE_LIMITED: "请求过于频繁，请稍后重试",
+    CONTENT_UNAVAILABLE: "该内容当前不可访问或已被删除",
+    LOGIN_REQUIRED: "该内容需要登录或验证，零 Cookie 模式暂不支持解析",
+    SERVICE_NOT_CONFIGURED: "当前服务暂未开启该解析通道",
     NO_MEDIA: "未从该链接解析到可下载的媒体资源",
     NOT_FOUND: "未找到该作品或内容已被删除",
-    UNSUPPORTED_URL: "暂不支持解析该链接",
-    INVALID_URL: "链接格式无效，请检查后重试",
+    INVALID_INPUT: "链接格式无效，请检查后重试",
+    UNSUPPORTED_PLATFORM: "暂不支持解析该平台链接",
+    INTERNAL_ERROR: "服务内部异常，请稍后重试",
     PARSE_FAILED: "解析执行失败，请检查链接后重试",
   };
 

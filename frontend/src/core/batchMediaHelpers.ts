@@ -178,6 +178,7 @@ export function selectBestBatchVariant(
   variant: ReadyVariant | null;
   needsExtension: boolean;
   extensionReady: boolean;
+  unwhitelistedBlocked: boolean;
   canExtensionDirect: boolean;
 } {
   if (!readyItem(item)) {
@@ -186,6 +187,7 @@ export function selectBestBatchVariant(
       variant: null,
       needsExtension: false,
       extensionReady: false,
+      unwhitelistedBlocked: false,
       canExtensionDirect: false,
     };
   }
@@ -220,6 +222,7 @@ export function selectBestBatchVariant(
       variant: null,
       needsExtension: false,
       extensionReady: false,
+      unwhitelistedBlocked: false,
       canExtensionDirect: false,
     };
   }
@@ -232,6 +235,7 @@ export function selectBestBatchVariant(
     clientSplitMux: boolean;
     isAudioOnly: boolean;
     requiresExtension: boolean;
+    unwhitelistedBlocked?: boolean;
     canExtensionDirect: boolean;
     sourceId?: string;
   };
@@ -245,7 +249,8 @@ export function selectBestBatchVariant(
         undefined,
         { itemDurationMs: item.duration_ms },
       );
-      const ready = Boolean(muxSpec && hasMuxCap);
+      const whitelisted = muxSpec !== null;
+      const ready = Boolean(whitelisted && hasMuxCap);
       return {
         variant,
         downloadable: ready,
@@ -253,13 +258,15 @@ export function selectBestBatchVariant(
         extensionHls: false,
         clientSplitMux: false,
         isAudioOnly: audioOnly,
-        requiresExtension: true,
+        requiresExtension: whitelisted,
+        unwhitelistedBlocked: !whitelisted,
         canExtensionDirect: ready,
       };
     }
     if (variant.delivery.kind === "hls" && variant.delivery.scope !== "single") {
       const hlsRoutes = resolveWhitelistedExtensionHlsRoutes(variant, apiContext);
-      const ready = Boolean(hlsRoutes && hlsRoutes.length > 0 && hasHlsCap);
+      const whitelisted = Boolean(hlsRoutes && hlsRoutes.length > 0);
+      const ready = Boolean(whitelisted && hasHlsCap);
       return {
         variant,
         downloadable: ready,
@@ -267,7 +274,8 @@ export function selectBestBatchVariant(
         extensionHls: ready,
         clientSplitMux: false,
         isAudioOnly: audioOnly,
-        requiresExtension: true,
+        requiresExtension: whitelisted,
+        unwhitelistedBlocked: !whitelisted,
         canExtensionDirect: ready,
       };
     }
@@ -370,9 +378,12 @@ export function selectBestBatchVariant(
         source: src,
         context: apiContext,
       });
-      const requiresExt = traits.requiresRefererOrBlockedFetch;
+      const blockedByReferer = traits.requiresRefererOrBlockedFetch;
       const isYoutubeHelperDirect =
         ytHelper?.status === "ready" && ytHelper.provider === "extension";
+      const whitelisted = isYoutubeHelperDirect || traits.whitelistedForExtension;
+      const requiresExt = blockedByReferer && whitelisted;
+      const unwhitelistedBlocked = blockedByReferer && !whitelisted;
       const canExtDirect = isYoutubeHelperDirect
         ? options.extensionConnected
         : options.extensionConnected &&
@@ -380,12 +391,13 @@ export function selectBestBatchVariant(
           hasDirectCap;
       return {
         variant,
-        downloadable: requiresExt ? canExtDirect : true,
+        downloadable: blockedByReferer ? canExtDirect : true,
         extensionMux: false,
         extensionHls: false,
         clientSplitMux: false,
         isAudioOnly: audioOnly,
         requiresExtension: requiresExt,
+        unwhitelistedBlocked,
         canExtensionDirect: canExtDirect,
         sourceId: src?.id,
       };
@@ -448,6 +460,7 @@ export function selectBestBatchVariant(
       variant: null,
       needsExtension: false,
       extensionReady: false,
+      unwhitelistedBlocked: false,
       canExtensionDirect: false,
     };
   }
@@ -466,6 +479,7 @@ export function selectBestBatchVariant(
     variant: chosen.variant,
     needsExtension: chosen.requiresExtension,
     extensionReady: chosen.requiresExtension && chosen.downloadable,
+    unwhitelistedBlocked: Boolean(chosen.unwhitelistedBlocked),
     canExtensionDirect: chosen.canExtensionDirect,
   };
 }
@@ -772,7 +786,11 @@ export function analyzeBatchMedia(
         } else if (itemPick.canExtensionDirect) {
           extensionEligibleCount++;
         }
-        if (!itemPick.needsExtension) {
+        if (itemPick.unwhitelistedBlocked) {
+          // Non-whitelisted referer-blocked / mux / adaptive-HLS host: cannot
+          // be saved by upgrading or installing the extension, so never count
+          // it as directWeb or extensionRequired.
+        } else if (!itemPick.needsExtension) {
           directWebItemCount++;
         } else if (itemPick.extensionReady) {
           extensionReadyItemCount++;
@@ -865,8 +883,10 @@ export function analyzeBatchMedia(
       extensionReadyItemCount > 0
     ) {
       deliveryMode = "extension_ready";
-    } else {
+    } else if (directWebItemCount > 0) {
       deliveryMode = "direct_web";
+    } else {
+      deliveryMode = "unavailable";
     }
   }
 

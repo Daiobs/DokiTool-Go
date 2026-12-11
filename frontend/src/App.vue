@@ -399,6 +399,7 @@ const {
   currentPlatform,
   platformMismatchDetected,
   extensionErrorAction,
+  desktopExtensionGuide,
   parseButton,
   parseVideo,
   switchToAllAndRetry,
@@ -587,6 +588,7 @@ const handleOpenBatchItemInHome = async ({ url, media }) => {
   parseErrorRetryAfter.value = undefined;
   platformMismatchDetected.value = false;
   extensionErrorAction.value = "";
+  desktopExtensionGuide.value = false;
   if (url) {
     inputUrl.value = url;
   }
@@ -1501,6 +1503,7 @@ onUnmounted(() => {
         :retry-cooldown-seconds="retryCooldownSeconds"
         :platform-mismatch="platformMismatchDetected"
         :extension-action="extensionErrorAction"
+        :desktop-extension-guide="desktopExtensionGuide"
         :locale="locale"
         :current-platform="currentPlatform"
         :landing-content="platformLanding"

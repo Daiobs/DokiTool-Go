@@ -115,7 +115,10 @@ export interface ExtensionBridgeRunnerDeps {
     controller: AbortController,
     startedAt: number,
   ) => Promise<void>;
-  onEnqueueReject?: (reason: "in_flight" | "extension_unavailable") => void;
+  onEnqueueReject?: (
+    reason: "in_flight" | "extension_unavailable",
+    snapshot?: ItemSnapshot,
+  ) => void;
 }
 
 export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
@@ -216,7 +219,7 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
     } = params;
 
     if (selectionInFlight(selectionKey, retryId)) {
-      onEnqueueReject?.("in_flight");
+      onEnqueueReject?.("in_flight", snapshot);
       selectionBusyNotice();
       return Promise.resolve(false);
     }
@@ -302,10 +305,11 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
         if (!ownsTask(id, controller)) return false;
 
         const suppressPerItemExtFailure = Boolean(
-          params.enqueueOptions?.extensionOnly || snapshot?.isExternal,
+          retryId === undefined &&
+            (params.enqueueOptions?.extensionOnly || snapshot?.isExternal),
         );
         const failExtUnavailable = (code: string): boolean => {
-          onEnqueueReject?.("extension_unavailable");
+          onEnqueueReject?.("extension_unavailable", snapshot);
           if (suppressPerItemExtFailure) {
             if (ownsTask(id, controller)) {
               videoStore.removeDownload?.(id);
@@ -332,7 +336,7 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
           return false;
         };
         const failExtUpgrade = (code: string, ver: string): boolean => {
-          onEnqueueReject?.("extension_unavailable");
+          onEnqueueReject?.("extension_unavailable", snapshot);
           if (suppressPerItemExtFailure) return failExtUnavailable(code);
           markExtensionUpgradeRequired(id, code, ver);
           return false;
@@ -594,7 +598,7 @@ export function createExtensionBridgeRunner(deps: ExtensionBridgeRunnerDeps) {
     }
 
     if (selectionInFlight(initialSpec.selectionKey, retryId)) {
-      onEnqueueReject?.("in_flight");
+      onEnqueueReject?.("in_flight", snapshot);
       selectionBusyNotice();
       return Promise.resolve(false);
     }

@@ -210,13 +210,25 @@ export function useMediaDownload({
     getLocale,
   });
 
-  let lastEnqueueRejectReason: "in_flight" | "extension_unavailable" | null = null;
+  const enqueueRejectReasons = new WeakMap<
+    object,
+    "in_flight" | "extension_unavailable"
+  >();
+  let lastEnqueueRejectReason: "in_flight" | "extension_unavailable" | null =
+    null;
   const recordEnqueueReject = (
     reason: "in_flight" | "extension_unavailable",
+    snapshot?: ItemSnapshot,
   ) => {
+    if (snapshot) enqueueRejectReasons.set(snapshot, reason);
     lastEnqueueRejectReason = reason;
   };
-  const consumeLastEnqueueRejectReason = () => {
+  const consumeLastEnqueueRejectReason = (snapshot?: ItemSnapshot) => {
+    if (snapshot) {
+      const scoped = enqueueRejectReasons.get(snapshot) ?? null;
+      enqueueRejectReasons.delete(snapshot);
+      return scoped;
+    }
     const r = lastEnqueueRejectReason;
     lastEnqueueRejectReason = null;
     return r;
@@ -301,6 +313,7 @@ export function useMediaDownload({
     selectionBusyNotice,
     downloadFile,
     runExtensionBridgeDownload,
+    onEnqueueReject: recordEnqueueReject,
   });
 
   async function downloadFile(
@@ -651,7 +664,7 @@ export function useMediaDownload({
 
     const selected = fileSelectionKey(snapshot);
     if (selectionInFlight(selected, retryId)) {
-      recordEnqueueReject("in_flight");
+      recordEnqueueReject("in_flight", snapshot);
       selectionBusyNotice();
       return Promise.resolve(false);
     }
@@ -775,6 +788,7 @@ export function useMediaDownload({
 
         const splitDashMux = await extDelegation.tryDelegateSplitDashMux({
           id,
+          retryId,
           controller,
           snapshot,
           item,
@@ -789,6 +803,7 @@ export function useMediaDownload({
         const proactiveDirect =
           await extDelegation.tryDelegateProactiveExtensionDirect({
             id,
+            retryId,
             controller,
             snapshot,
             item,

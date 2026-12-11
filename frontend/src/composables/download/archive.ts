@@ -1048,10 +1048,9 @@ export function createPublicDownloadActions(deps: {
   snapshotTarget?: (snapshot: ItemSnapshot, item: MediaItem) => DownloadTarget;
   isExtensionConnected?: () => Promise<boolean>;
   onRequireExtension?: () => void;
-  consumeLastEnqueueRejectReason?: () =>
-    | "in_flight"
-    | "extension_unavailable"
-    | null;
+  consumeLastEnqueueRejectReason?: (
+    snapshot?: ItemSnapshot,
+  ) => "in_flight" | "extension_unavailable" | null;
   enqueueItem: (
     snapshot: ItemSnapshot,
     retryId?: number,
@@ -1172,7 +1171,7 @@ export function createPublicDownloadActions(deps: {
           });
           if (ok) acceptedCount += 1;
           else {
-            const reason = consumeLastEnqueueRejectReason?.();
+            const reason = consumeLastEnqueueRejectReason?.(snapshot);
             if (reason === "in_flight") skippedInFlightCount += 1;
             else if (reason === "extension_unavailable")
               skippedExtensionRequiredCount += 1;
@@ -1247,6 +1246,21 @@ export function createPublicDownloadActions(deps: {
           showToast(msg, "info", skipNotes.length > 0 ? 5500 : 4000);
           return true;
         }
+        if (
+          skippedInFlightCount > 0 &&
+          skippedExtensionRequiredCount === 0 &&
+          skippedUnsupportedCount === 0 &&
+          skippedLivePhotoCount === 0
+        ) {
+          showToast(
+            en
+              ? "All eligible items in this album are already downloading in the queue."
+              : "该图集可下载条目均已在下载队列中，无需重复提交。",
+            "info",
+            4000,
+          );
+          return false;
+        }
         const emptyExtMsg =
           skippedExtensionRequiredCount > 0
             ? en
@@ -1275,7 +1289,7 @@ export function createPublicDownloadActions(deps: {
         const ok = await enqueueItem(snapshot);
         if (ok) queuedCount += 1;
         else {
-          const reason = consumeLastEnqueueRejectReason?.();
+          const reason = consumeLastEnqueueRejectReason?.(snapshot);
           if (reason === "in_flight") skippedInFlightCount += 1;
           else if (reason === "extension_unavailable")
             skippedExtensionRequiredCount += 1;
@@ -1738,15 +1752,16 @@ export function createPublicDownloadActions(deps: {
           skippedLivePhotoCount += 1;
           continue;
         }
+        const snap = snapshotFromMedia(media, it, selectionForItem(it), ver);
         const ok = await enqueueItem(
-          snapshotFromMedia(media, it, selectionForItem(it), ver),
+          snap,
           undefined,
           false,
           { preferExtensionDirect: true, extensionOnly: true },
         );
         if (ok) queuedCount += 1;
         else {
-          const reason = consumeLastEnqueueRejectReason?.();
+          const reason = consumeLastEnqueueRejectReason?.(snap);
           if (reason === "in_flight") skippedInFlightCount += 1;
           else if (reason === "extension_unavailable")
             skippedExtensionRequiredCount += 1;
@@ -1854,15 +1869,16 @@ export function createPublicDownloadActions(deps: {
       let skippedInFlightCount = 0;
       let skippedExtensionRequiredCount = 0;
       for (const it of deliverableItems) {
+        const snap = snapshotFromMedia(media, it, selectionForItem(it), ver);
         const ok = await enqueueItem(
-          snapshotFromMedia(media, it, selectionForItem(it), ver),
+          snap,
           undefined,
           false,
           enqueueOpts,
         );
         if (ok) queuedCount += 1;
         else {
-          const reason = consumeLastEnqueueRejectReason?.();
+          const reason = consumeLastEnqueueRejectReason?.(snap);
           if (reason === "in_flight") skippedInFlightCount += 1;
           else if (reason === "extension_unavailable")
             skippedExtensionRequiredCount += 1;
@@ -1888,13 +1904,19 @@ export function createPublicDownloadActions(deps: {
     }
 
     const singleItem = deliverableItems[0];
+    const singleSnap = snapshotFromMedia(
+      media,
+      singleItem,
+      selectionForItem(singleItem),
+      ver,
+    );
     const ok = await enqueueItem(
-      snapshotFromMedia(media, singleItem, selectionForItem(singleItem), ver),
+      singleSnap,
       undefined,
       false,
       enqueueOpts,
     );
-    const singleReason = ok ? null : consumeLastEnqueueRejectReason?.();
+    const singleReason = ok ? null : consumeLastEnqueueRejectReason?.(singleSnap);
     const singleInFlight = singleReason === "in_flight";
     const singleExtUnavailable = singleReason === "extension_unavailable";
     if (!ok && singleExtUnavailable) {
